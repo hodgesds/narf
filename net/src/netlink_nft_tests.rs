@@ -5,6 +5,7 @@
 //! nf_tables from the netlink bytes a program sends to the verdict on a
 //! packet, each test in a network namespace of its own.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
@@ -18,7 +19,8 @@ use crate::netfilter::{
 use crate::netlink_netfilter::{
     answer, build_replies_authorized, frame, push_attr, push_string_attr, Alone, Answer, Sender,
     NFNL_SUBSYS_NFTABLES, NLMSG_DONE, NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_DUMP,
-    NLM_F_ECHO, NLM_F_EXCL, NLM_F_MULTI, NLM_F_NONREC, NLM_F_REPLACE, NLM_F_REQUEST,
+    NLM_F_DUMP_INTR, NLM_F_ECHO, NLM_F_EXCL, NLM_F_MULTI, NLM_F_NONREC, NLM_F_REPLACE,
+    NLM_F_REQUEST,
 };
 use crate::netlink_nft::*;
 use crate::nft_expr::Expr;
@@ -1547,31 +1549,50 @@ fn rule_counter(rules: &[Vec<u8>]) -> Option<(u64, u64)> {
     Some((number(2)?, number(1)?))
 }
 
-/// `netlink_dump`: a listing is made in pieces as it is read, and goes on with
-/// the ruleset that it began with when that was changed.
+/// `netlink_dump`: a listing is made in pieces as it is read, each from the
+/// ruleset of its moment. In between it keeps none, and when it is no longer
+/// the one that the listing began with, the messages say so
+/// (`nl_dump_check_consistent`).
 fn nft_listing_in_pieces() -> TestResult {
+    const NO_DUMP: TestResult = TestResult::Fail("a dump is no listing");
     let nft = Nft::with_input(0x7566_7730);
+    let start = |kind: u16, attrs: &Attrs| {
+        let request = message(kind, NLM_F_DUMP, nft.family, 1, attrs);
+        match answer(nft.ns, &request, Some(&nft.admin), &Alone) {
+            Answer::Dump(dump) => Some(dump),
+            _ => None,
+        }
+    };
+    let flags = |message: &[u8]| u16::from_ne_bytes([message[6], message[7]]);
     let long = rule("in", &[verdict(NFT_CONTINUE)]).raw(NFTA_RULE_USERDATA, &[7; 200]);
     let rules: Vec<_> = (0..300)
         .map(|_| (NFT_MSG_NEWRULE, APPEND, long.clone()))
         .collect();
     kt_assert!(nft.send(&rules).is_empty());
-    let request = message(NFT_MSG_GETRULE, NLM_F_DUMP, nft.family, 1, &Attrs::new());
-    let Answer::Dump(mut dump) = answer(nft.ns, &request, Some(&nft.admin), &Alone) else {
-        return TestResult::Fail("a dump is no listing");
+    let Some(mut dump) = start(NFT_MSG_GETRULE, &Attrs::new()) else {
+        return NO_DUMP;
     };
-    let mut seen = dump.fill(&Alone);
+    let seen = dump.fill(&Alone);
     kt_assert!(!dump.ended() && seen.len() < 100);
-    kt_assert_eq!(nft.call(NFT_MSG_DELRULE, 0, &rule("in", &[])), 0);
+    let marks = NLM_F_MULTI | NLM_F_APPEND;
+    kt_assert!(seen.iter().all(|rule| flags(rule) == marks));
+
+    let old = Arc::downgrade(&namespace::get(nft.ns).filter.snapshot());
+    kt_assert_eq!(nft.call(NFT_MSG_NEWRULE, APPEND, &long), 0);
+    kt_assert!(old.upgrade().is_none());
+    let mut rest = Vec::new();
     while !dump.ended() {
-        seen.append(&mut dump.fill(&Alone));
+        rest.append(&mut dump.fill(&Alone));
     }
-    kt_assert_eq!(seen.len(), 301);
-    let flags = (NLM_F_MULTI | NLM_F_APPEND).to_ne_bytes();
-    kt_assert!(seen[..300].iter().all(|rule| rule[6..8] == flags));
+    let done = rest.pop().unwrap_or_default();
+    kt_assert_eq!(seen.len() + rest.len(), 301);
+    let marks = marks | NLM_F_DUMP_INTR;
+    kt_assert!(rest.iter().all(|rule| flags(rule) == marks));
+    kt_assert_eq!(flags(&done), NLM_F_MULTI | NLM_F_DUMP_INTR);
+    kt_assert_eq!(&done[16..20], &[0; 4]);
     kt_assert!(dump.fill(&Alone).is_empty());
 
-    // A set takes as many messages.
+    // A set takes as many messages, each beginning behind the last key.
     let numbers = set("s", 1, 0, 4);
     kt_assert_eq!(nft.call(NFT_MSG_NEWSET, NLM_F_CREATE, &numbers), 0);
     for part in 0..3u32 {
@@ -1584,13 +1605,35 @@ fn nft_listing_in_pieces() -> TestResult {
     let of = Attrs::new()
         .str(NFTA_SET_ELEM_LIST_TABLE, "t")
         .str(NFTA_SET_ELEM_LIST_SET, "s");
-    let listed = nft.dump(NFT_MSG_GETSETELEM, &of);
-    kt_assert!(listed.len() > 2);
+    let Some(mut dump) = start(NFT_MSG_GETSETELEM, &of) else {
+        return NO_DUMP;
+    };
+    let mut listed = dump.fill(&Alone);
+    kt_assert!(!dump.ended());
+    let other = set("other", 1, 0, 4);
+    kt_assert_eq!(nft.call(NFT_MSG_NEWSET, NLM_F_CREATE, &other), 0);
+    while !dump.ended() {
+        listed.append(&mut dump.fill(&Alone));
+    }
+    kt_assert!(listed.len() > 3);
     let sum: usize = listed
         .iter()
         .map(|message| list_len(message, NFTA_SET_ELEM_LIST_ELEMENTS))
         .sum();
     kt_assert_eq!(sum, 3000);
+
+    // `nf_tables_dump_set`: with the set gone, the listing ends in an error.
+    let Some(mut dump) = start(NFT_MSG_GETSETELEM, &of) else {
+        return NO_DUMP;
+    };
+    dump.fill(&Alone);
+    let gone = Attrs::new()
+        .str(NFTA_SET_TABLE, "t")
+        .str(NFTA_SET_NAME, "s");
+    kt_assert_eq!(nft.call(NFT_MSG_DELSET, 0, &gone), 0);
+    let end = dump.fill(&Alone);
+    kt_assert!(dump.ended() && end.len() == 1);
+    kt_assert_eq!(&end[0][16..20], &(-ENOENT).to_ne_bytes());
     TestResult::Pass
 }
 kernel_test_in!("net/netlink_nft", nft_listing_in_pieces);
@@ -1971,3 +2014,177 @@ kernel_test_in!(
     "net/netlink_nft",
     nft_chains_run_around_tracking_and_translation
 );
+
+/// A copy of the ruleset shares what a batch does not change, and what it
+/// replaced is freed once nobody reads it.
+fn nft_changes_copy_what_they_touch() -> TestResult {
+    let nft = Nft::new(0x7566_7741);
+    let other = Attrs::new().str(NFTA_TABLE_NAME, "other");
+    kt_assert!(nft
+        .send(&[
+            (NFT_MSG_NEWTABLE, NLM_F_CREATE, table()),
+            (NFT_MSG_NEWTABLE, NLM_F_CREATE, other),
+            (NFT_MSG_NEWCHAIN, NLM_F_CREATE, chain("a", None, None)),
+            (NFT_MSG_NEWCHAIN, NLM_F_CREATE, chain("b", None, None)),
+            (NFT_MSG_NEWRULE, APPEND, rule("a", &[verdict(NF_DROP)])),
+            (NFT_MSG_NEWRULE, APPEND, rule("b", &[verdict(NF_DROP)])),
+        ])
+        .is_empty());
+    let namespace = namespace::get(nft.ns);
+    let filter = &namespace.filter;
+    let old = filter.snapshot();
+    let accept = |chain: &str| rule(chain, &[verdict(NF_ACCEPT)]);
+    kt_assert_eq!(nft.call(NFT_MSG_NEWRULE, APPEND, &accept("a")), 0);
+    let new = filter.snapshot();
+    kt_assert_eq!((old.len(), new.len()), (2, 2));
+    // Not even looked at again: that would have been another copy.
+    kt_assert!(Arc::ptr_eq(&old[1], &new[1]));
+    let chains = |name: &str| Some((old[0].find_chain(name)?, new[0].find_chain(name)?));
+    let (Some((a, new_a)), Some((b, new_b))) = (chains("a"), chains("b")) else {
+        return TestResult::Fail("no chain");
+    };
+    kt_assert_eq!((a.rules.len(), new_a.rules.len()), (1, 2));
+    kt_assert!(Arc::ptr_eq(&a.rules[0], &new_a.rules[0]));
+    kt_assert!(Arc::ptr_eq(b, new_b));
+
+    // A reader keeps what it reads, and nobody else does.
+    let watched = Arc::downgrade(&old);
+    kt_assert_eq!(nft.call(NFT_MSG_NEWRULE, APPEND, &accept("b")), 0);
+    kt_assert_eq!(old[0].chains.len(), 2);
+    drop(old);
+    kt_assert!(watched.upgrade().is_none());
+    TestResult::Pass
+}
+kernel_test_in!("net/netlink_nft", nft_changes_copy_what_they_touch);
+
+/// A namespace has no netfilter state because somebody listed its ruleset or
+/// its connections.
+fn nft_listing_creates_no_state() -> TestResult {
+    let nft = Nft::new(0x7566_7742);
+    for kind in [
+        NFT_MSG_GETTABLE,
+        NFT_MSG_GETCHAIN,
+        NFT_MSG_GETRULE,
+        NFT_MSG_GETSET,
+    ] {
+        let request = message(kind, NLM_F_DUMP, NFPROTO_UNSPEC, 1, &Attrs::new());
+        let replies = nft.raw(&request);
+        kt_assert!(replies.len() == 1 && errors(&replies).is_empty());
+    }
+    let request = message(NFT_MSG_GETTABLE, 0, NFPROTO_IPV4, 2, &table());
+    kt_assert_eq!(errors(&nft.raw(&request)), alloc::vec![(2, ENOENT)]);
+    let request = message(NFT_MSG_GETGEN, 0, NFPROTO_UNSPEC, 3, &Attrs::new());
+    kt_assert_eq!(nft.raw(&request).len(), 1);
+    kt_assert!(conntrack::snapshot_in(nft.ns).is_empty());
+    kt_assert!(conntrack::snapshot6_in(nft.ns).is_empty());
+    kt_assert!(namespace::lookup(nft.ns).is_none());
+    // The first change is the second generation, as in any other.
+    kt_assert_eq!(nft.call(NFT_MSG_NEWTABLE, NLM_F_CREATE, &table()), 0);
+    kt_assert_eq!(nft.state().0, 2);
+    TestResult::Pass
+}
+kernel_test_in!("net/netlink_nft", nft_listing_creates_no_state);
+
+/// What a program leaves with a table, chain, set or rule is listed with it,
+/// up to `NFT_USERDATA_MAXLEN` bytes.
+fn nft_userdata_is_kept() -> TestResult {
+    let nft = Nft::new(0x7566_7743);
+    let kept: Vec<u8> = (0..=255).collect();
+    let too_long = [1u8; 257];
+    let drop_rule = rule("a", &[verdict(NF_DROP)]);
+    for (make, list, kind, attrs) in [
+        (
+            NFT_MSG_NEWTABLE,
+            NFT_MSG_GETTABLE,
+            NFTA_TABLE_USERDATA,
+            table(),
+        ),
+        (
+            NFT_MSG_NEWCHAIN,
+            NFT_MSG_GETCHAIN,
+            NFTA_CHAIN_USERDATA,
+            chain("a", None, None),
+        ),
+        (
+            NFT_MSG_NEWSET,
+            NFT_MSG_GETSET,
+            NFTA_SET_USERDATA,
+            set("s", 1, 0, 2),
+        ),
+        (
+            NFT_MSG_NEWRULE,
+            NFT_MSG_GETRULE,
+            NFTA_RULE_USERDATA,
+            drop_rule,
+        ),
+    ] {
+        let longer = attrs.clone().raw(kind, &too_long);
+        kt_assert_eq!(nft.call(make, APPEND, &longer), ERANGE);
+        kt_assert_eq!(nft.call(make, APPEND, &attrs.raw(kind, &kept)), 0);
+        let listed = nft.dump(list, &table());
+        kt_assert_eq!(listed.len(), 1);
+        kt_assert_eq!(attr(&listed[0][20..], kind), Some(&kept[..]));
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/netlink_nft", nft_userdata_is_kept);
+
+/// `nft_flush`: the tables of one name go, of every family where none is
+/// given, with their base chains and the rules that need tracking; the others
+/// stay as they were.
+fn nft_flush_by_name_leaves_the_others() -> TestResult {
+    let nft = Nft::new(0x7566_7744);
+    let make = |family: u8, name: &str, policy: i32| {
+        let hook = Attrs::new()
+            .num(NFTA_HOOK_HOOKNUM, 1)
+            .num(NFTA_HOOK_PRIORITY, 0);
+        let chain = Attrs::new()
+            .str(NFTA_CHAIN_TABLE, name)
+            .str(NFTA_CHAIN_NAME, "in")
+            .nest(NFTA_CHAIN_HOOK, hook)
+            .num(NFTA_CHAIN_POLICY, policy as u32);
+        let rule = Attrs::new()
+            .str(NFTA_RULE_TABLE, name)
+            .str(NFTA_RULE_CHAIN, "in")
+            .nest(
+                NFTA_RULE_EXPRESSIONS,
+                Attrs::new().nest(NFTA_LIST_ELEM, ct_state()),
+            );
+        let table = Attrs::new().str(NFTA_TABLE_NAME, name);
+        let request = batch(&[
+            message(NFT_MSG_NEWTABLE, NLM_F_CREATE, family, 1, &table),
+            message(NFT_MSG_NEWCHAIN, NLM_F_CREATE, family, 2, &chain),
+            message(NFT_MSG_NEWRULE, APPEND, family, 3, &rule),
+        ]);
+        nft.raw(&request).is_empty()
+    };
+    let tracked = || {
+        let filter = &namespace::get(nft.ns).filter;
+        [NFPROTO_IPV4, NFPROTO_IPV6].map(|nfproto| filter.uses_conntrack(nfproto))
+    };
+    let flush = |attrs: &Attrs| {
+        let request = message(NFT_MSG_DELTABLE, NLM_F_ACK, NFPROTO_UNSPEC, 1, attrs);
+        errors(&nft.raw(&batch(&[request]))) == [(1, 0)]
+    };
+    kt_assert!(make(NFPROTO_IPV4, "one", NF_ACCEPT));
+    kt_assert!(make(NFPROTO_IPV4, "two", NF_DROP));
+    kt_assert!(make(NFPROTO_INET, "two", NF_DROP));
+    kt_assert!(make(NFPROTO_IPV4, "three", NF_ACCEPT));
+    kt_assert_eq!(nft.eval(HookPoint::LocalIn, &tcp(22)), Verdict::Drop);
+    kt_assert_eq!(tracked(), [true, true]);
+
+    let two = Attrs::new().str(NFTA_TABLE_NAME, "two");
+    kt_assert!(flush(&two));
+    let (generation, tables, ..) = nft.state();
+    kt_assert_eq!(tables, 2);
+    kt_assert_eq!(nft.eval(HookPoint::LocalIn, &tcp(22)), Verdict::Accept);
+    kt_assert_eq!(tracked(), [true, false]);
+    // There is nothing left of that name to change.
+    kt_assert!(flush(&two));
+    kt_assert_eq!(nft.state().0, generation);
+    kt_assert!(flush(&Attrs::new()));
+    kt_assert_eq!(nft.state().1, 0);
+    kt_assert_eq!(tracked(), [false, false]);
+    TestResult::Pass
+}
+kernel_test_in!("net/netlink_nft", nft_flush_by_name_leaves_the_others);
