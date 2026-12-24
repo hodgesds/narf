@@ -991,8 +991,9 @@ impl State {
         }
         Some((self.own, self.peer()?, self.associated_aid?))
     }
-    /// Receive-only native prefix consumption. Preserve DATA/EAPOL for normal
-    /// processing after confirmed awake; never emit a reply while in LPS.
+    /// Receive-only native prefix consumption. Preserve up to 64 DATA/EAPOL
+    /// frames for normal processing after confirmed awake and drop later ones;
+    /// never emit a reply while in LPS.
     pub(super) fn lps_collect(
         &mut self,
         io: &mut impl Io,
@@ -1022,8 +1023,10 @@ impl State {
                 if frame.bytes().len() > super::packet_format::MAX_MPDU {
                     continue;
                 }
-                if self.incoming.len() == 64 {
-                    return Err(Error::State);
+                // Nothing works the queue off during a nap, so drop what
+                // does not fit instead of ending the connection.
+                if self.incoming.len() >= 64 {
+                    continue;
                 }
                 let now = self.now()?;
                 self.cache(&frame, now);
@@ -1362,6 +1365,17 @@ impl State {
         }
         result
     }
+    /// A reply in flight, its uncommitted receipt or an uncommitted peer:
+    /// queued input waits for it.
+    fn receive_blocked(&self) -> bool {
+        self.pending.is_some()
+            || self.delivered_reply.is_some()
+            || self.peer_commit.is_some()
+            || self
+                .security
+                .as_ref()
+                .is_some_and(|s| s.pending_frame().is_some())
+    }
     async fn progress(&mut self, io: &mut impl Io) -> Result<Vec<Vec<u8>>, Error> {
         if self.admission.closed()
             || matches!(self.phase, Phase::Prepared | Phase::Failed | Phase::Stopped)
@@ -1372,6 +1386,12 @@ impl State {
         let now = self.now()?;
         let mut idle = false;
         for _ in 0..RX_POLL_BUDGET {
+            // An A-MSDU or reorder backlog can outlast the previous step.
+            // Leave later frames in the ring until this step works it off;
+            // while a reply holds the queue, keep polling for its receipt.
+            if self.incoming.len() >= 64 && !self.receive_blocked() {
+                break;
+            }
             let step = io.packet_poll()?;
             if let Some(receipt) = step.receipt {
                 self.delivery(receipt)?;
@@ -1466,8 +1486,12 @@ impl State {
                     self.channel_switch_ie(io, frame.bytes(), now)?;
                 }
                 if self.phase != Phase::Passive {
-                    if self.incoming.len() == 64 {
-                        return Err(Error::State);
+                    // Full only while a reply blocks the queue (see the check
+                    // above). Drop the frame, as `rtw_pci_rx_napi` does when
+                    // it has no buffer to pass up. The peer retries what it
+                    // needs an answer to.
+                    if self.incoming.len() >= 64 {
+                        continue;
                     }
                     let admitted =
                         self.established && self.security.as_ref().is_none_or(Security::port_open);
@@ -1527,17 +1551,7 @@ impl State {
         // window and one out of it, so a full receive step needs twice its
         // budget here.
         for _ in 0..2 * RX_POLL_BUDGET {
-            if self.received.len() >= RX_POLL_BUDGET {
-                break;
-            }
-            if self.pending.is_some()
-                || self.delivered_reply.is_some()
-                || self.peer_commit.is_some()
-                || self
-                    .security
-                    .as_ref()
-                    .is_some_and(|s| s.pending_frame().is_some())
-            {
+            if self.received.len() >= RX_POLL_BUDGET || self.receive_blocked() {
                 break;
             }
             let (frame, mut data_admitted, epoch, captured, ordered) =
@@ -2010,10 +2024,11 @@ impl State {
                 return Err(Error::Timeout);
             }
         }
-        // Without `idle` the receive loop used its whole budget. Those frames
-        // go up now, as `rtw_pci_rx_napi` hands up each frame it polled and
-        // leaves the rest to the next poll. Waiting for an idle ring would
-        // hold them back for as long as traffic keeps the ring busy.
+        // Without `idle` the receive loop used its whole budget, or stopped
+        // for a backlog. Those frames go up now, as `rtw_pci_rx_napi` hands
+        // up each frame it polled and leaves the rest to the next poll.
+        // Waiting for an idle ring would hold them back for as long as
+        // traffic keeps the ring busy.
         if self.established && self.security.as_ref().is_none_or(Security::port_open) {
             io.station_publication()?
                 .invoke(|| {

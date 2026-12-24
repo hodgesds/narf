@@ -381,8 +381,24 @@ pub(super) fn original_amsdu<F: Fixture>() -> Result<(), &'static str> {
     }
     Ok(())
 }
+/// One `station_poll()`, without the interface above it.
+fn station_step<F: Fixture>(f: &F) -> Result<Vec<Vec<u8>>, &'static str> {
+    let mut retained = f
+        .device()
+        .lifecycle
+        .retained
+        .try_lock()
+        .ok_or("station step owner lock")?;
+    crate::rtw88::firmware_transport::now(
+        retained
+            .as_mut()
+            .ok_or("station step native owner")?
+            .station_poll(),
+    )
+    .map_err(|_| "station step native receive")
+}
 /// One station step drains exactly `RX_POLL_BUDGET` (Linux NAPI poll weight)
-/// frames, no more: queue budget + 6 ordinary data frames and read three
+/// frames, no more: queue 2 * budget + 6 ordinary data frames and read four
 /// consecutive `station_poll()` steps. This pins the per-step RX drain cap,
 /// not the number itself — the test reads the constant, so a later change of
 /// the constant does not break it. (Caps audit
@@ -396,35 +412,86 @@ pub(super) fn poll_budget<F: Fixture>() -> Result<(), &'static str> {
     f.peer().lock().data_sequence = 0;
     let budget = super::station::RX_POLL_BUDGET;
     let mut expected = Vec::new();
+    for label in 0..2 * budget + 6 {
+        let (e, b) = raw(&f, label as u8)?;
+        expected.push(e);
+        f.inject(&b, 19, 0);
+    }
+    let first = station_step(&f)?;
+    let second = station_step(&f)?;
+    let third = station_step(&f)?;
+    let fourth = station_step(&f)?;
+    // Two full steps in a row: the second must not find a backlog.
+    if first.len() != budget || second.len() != budget || third.len() != 6 || !fourth.is_empty() {
+        return Err("one station step did not drain exactly RX_POLL_BUDGET frames");
+    }
+    let drained: Vec<Vec<u8>> = first.into_iter().chain(second).chain(third).collect();
+    if drained != expected {
+        return Err("poll-budget drain lost or reordered frames");
+    }
+    Ok(())
+}
+/// A receive queue that outlasts a step never ends the connection. A-MSDUs fill
+/// a step's output long before its frames run out, so later steps start with a
+/// backlog and read the ring only up to 64 queued; none is lost. A reply in flight
+/// holds the queue while the ring is still read for its receipt, so only what
+/// does not fit is dropped.
+pub(super) fn receive_backlog<F: Fixture>() -> Result<(), &'static str> {
+    let budget = super::station::RX_POLL_BUDGET;
+    let (f, _) = fixture::<F>(true)?;
+    agreement(&f, 7, 1, 0, 64, 0)?;
+    let mut expected = Vec::new();
+    for n in 0..2 * budget {
+        let mut group = Vec::new();
+        for part in 0..3 {
+            let mut e = OWN.to_vec();
+            e.extend_from_slice(&AP);
+            e.extend_from_slice(&[0x88, 0xb5, n as u8, part]);
+            e.resize(60, 0);
+            group.push(e);
+        }
+        let b = ht::aggregate_sequence(&f, &group, n as u64 + 1, 7, n as u16)?;
+        f.inject(&b, 19, 0);
+        expected.extend(group);
+    }
+    let mut drained = Vec::new();
+    for _ in 0..8 {
+        drained.extend(station_step(&f)?);
+    }
+    if drained != expected {
+        return Err("A-MSDU backlog was lost, reordered or not worked off");
+    }
+    // The fixtures allow one live interface at a time.
+    drop(f);
+
+    let (f, _) = fixture::<F>(true)?;
+    agreement(&f, 0, 3, 0, 64, 0)?;
+    f.peer().lock().hold_decline = true;
+    f.inject(&request(0, 3, 0, 64, 0), 0, 0);
+    f.pump();
+    if !f.controls().held.load(Ordering::Acquire) {
+        return Err("backlog reply was not held");
+    }
+    f.peer().lock().data_sequence = 0;
+    let mut expected = Vec::new();
     for label in 0..budget + 6 {
         let (e, b) = raw(&f, label as u8)?;
         expected.push(e);
         f.inject(&b, 19, 0);
     }
-    let step = || -> Result<Vec<Vec<u8>>, &'static str> {
-        let mut retained = f
-            .device()
-            .lifecycle
-            .retained
-            .try_lock()
-            .ok_or("poll-budget owner lock")?;
-        crate::rtw88::firmware_transport::now(
-            retained
-                .as_mut()
-                .ok_or("poll-budget native owner")?
-                .station_poll(),
-        )
-        .map_err(|_| "poll-budget native receive")
-    };
-    let first = step()?;
-    let second = step()?;
-    let third = step()?;
-    if first.len() != budget || second.len() != 6 || !third.is_empty() {
-        return Err("one station step did not drain exactly RX_POLL_BUDGET frames");
+    for _ in 0..3 {
+        if !station_step(&f)?.is_empty() {
+            return Err("receive queue was worked off before the reply's receipt");
+        }
     }
-    let drained: Vec<Vec<u8>> = first.into_iter().chain(second).collect();
-    if drained != expected {
-        return Err("poll-budget drain lost or reordered frames");
+    f.peer().lock().hold_decline = false;
+    f.controls().release.store(true, Ordering::Release);
+    let mut drained = Vec::new();
+    for _ in 0..4 {
+        drained.extend(station_step(&f)?);
+    }
+    if drained != expected[..64] || !f.device().link_up() {
+        return Err("frames queued behind a held reply were lost or ended the connection");
     }
     Ok(())
 }

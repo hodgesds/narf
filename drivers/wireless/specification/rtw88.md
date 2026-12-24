@@ -190,7 +190,7 @@ when the original signature-gated firmware feature advertises it; TCR must
 actually clear and RX must reach idle before DATA resumes. Original RF/TXAGC/
 automatic-response readbacks must match before entry and after awake. No host write
 fabricates a wake receipt. Captured DATA/EAPOL/CCMP remains private until
-confirmed awake, with original keys/PN untouched. Peer loss, source/UP/key
+confirmed awake (up to 64 frames; later ones are dropped), with original keys/PN untouched. Peer loss, source/UP/key
 loss, cancellation or failed wake closes the old station; confirmed reset/
 rejoin supplies any replacement.
 
@@ -1498,10 +1498,12 @@ the live sources/current policy and actual BME/MEM/INTX state before enclosing
 the carrier or frame publication. The station uses it after the last native
 RX-idle read, before M4 key admission, established state and releasing received
 Ethernet. A step that used its whole 64-frame receive budget releases its
-Ethernet without that idle read, through the same scope; key admission and
-established state still wait for idle. The interface independently uses it for activation, post-await
-carrier, TX/RX ring publication after allocation and each final network-stack
-callback. The stack callback retains no device/ring/admission locks, so an
+Ethernet without that idle read, through the same scope, as does one that
+reached 64 queued frames and left the rest in the ring. While a reply awaits its
+receipt the ring is still read for it, and frames beyond 64 queued are dropped;
+key admission and established state still wait for idle. The interface
+independently uses it for activation, post-await carrier, TX/RX ring publication
+after allocation and each final network-stack callback. The stack callback retains no device/ring/admission locks, so an
 ARP/ND reply can reenter enqueue safely. Native read success and earlier
 qualification snapshots cannot authorize these later publications. Two exact
 native-idle hooks revoke either signed source or current policy only after
@@ -1995,11 +1997,12 @@ CPU staging can be dropped; no such transition reclaims native DMA without
 terminal ownership. Under R without the separate T extension, TX AGG_EN/count
 stay zero and host TX stays BE/TID0.
 
-Twenty-two native smokes: ten per chip plus literal protocol
+Twenty-six native smokes: twelve per chip plus literal protocol
 and native separate-grant/CCX cases. They cover Open/WPA2 real DHCP through
 out-of-order native replies and exact IP; explicit SSN/wrap/windows/BAR/100ms/
 TU inactivity; original3839 A-MSDU, bad PHY/MIC-to-same-PN retry, independent
 TID replay and many-subframe admission; held success/peer DELBA/old-capture;
+the per-step receive budget and a receive backlog behind A-MSDUs or a held reply;
 signed asset refusal/retry/H fallback; every preceding source, R/policy loss,
 cancel/uncertain payload and retained DMA; and a genuine held group-key reply
 retiring an old window. Two additional native reply-epoch regressions, one per chip, inject a real
@@ -3460,7 +3463,7 @@ by the live N2xV record). Data path: `get_rate_id` WIRELESS_OFDM|VHT
 RA_MASK_OFDM_IN_VHT` (HT dropped), VHT_EN 1 and BW_MODE 2
 (`DataProfile::{ra_mask,bw_mode}`), TX descriptor W5_DATA_BW 2, SHORT =
 SGI80, DATARATE `get_highest_vht_tx_rate` (0x2c + highest stream/MCS); RX
-admits VHT rates 0x2c.. within the advertised RX set and MPDUs up to 3895
+admits VHT rates 0x2c.. within the advertised RX set and MPDUs up to 11454
 bytes (`receive_rates`). Readback at 80MHz (`ht::Wide::Eighty`): C22
 `vht::check_power` over the CCK/2SS checks, C21
 `radio::c21::operating_readback_vht` (legacy + HT20 words unchanged, VHT words
