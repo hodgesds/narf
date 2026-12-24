@@ -3497,9 +3497,16 @@ offers no user counter access
 On x86_64, sampled hardware events arm the owned GP counter for
 interrupt-on-overflow and route LVT-PC through the normal IRQ dispatcher. The
 hard-IRQ handler acknowledges/reloads the counter and captures task, IP, time,
-the native user register snapshot, up to 8 KiB of resident user
-stack, counter identity, and the overflow's exact period into a bounded
-64-entry per-CPU ring without allocation or user faults. A dedicated task is
+the interrupted registers, the call chain, the block of user stack that a
+`STACK_USER` event asks for, counter identity, and the overflow's exact period
+into a bounded 64-entry per-CPU ring without allocation or user faults
+(`perf_callchain.rs`). A slot holds chains of up to 127 kernel and 127 user
+frames itself; longer ones and stack copies take a buffer (8 to 64 KiB, 512 KiB
+of each size per CPU, allocated by the first event that can need the size and
+kept). A sample for which no buffer is free is lost and counted. The locks
+involved, those of the running address space, are only tried, in the clock and
+PMI interrupts as in an NMI: when one is held, the user chain is the interrupted
+address alone and the stack copy is empty. A dedicated task is
 woken through an IRQ-safe readiness cell; timer and PMI callbacks do not call
 the allocating global I/O-waiter wake hook. Tracepoint producers, including
 loss-only publications, wake the same task. A release/acquire CPU mask limits
@@ -3586,21 +3593,42 @@ Sample records also serialize `ADDR`, `CALLCHAIN`, `RAW`, `REGS_USER`,
 field order. In particular, `ID`, `STREAM_ID`, `CPU` and `PERIOD` precede the
 variable-length `READ` and `CALLCHAIN` blocks, regardless of sample-bit order.
 Counting PMUs provide no sampled memory address or load/store
-metadata, so those fields carry Linux's unavailable value (`0`). Callchains
-start at the exact interrupted IP and walk validated, monotonically increasing
-x86 RBP or aarch64 X29 frames only within the captured stack. The register and
-stack payload also gives upstream perf the real input needed for offline DWARF
-and symbol unwind; mapping records name the corresponding ELF images.
+metadata, so those fields carry Linux's unavailable value (`0`).
+A call chain is Linux's `get_perf_callchain`: for a sample of the kernel,
+`PERF_CONTEXT_KERNEL`, the interrupted IP and the return addresses that
+`narf_scheduler::unwind::walk_kernel` finds; then, for every task that has a user
+mode, `PERF_CONTEXT_USER`, its user IP (of the entry into the kernel, for a
+sample of the kernel) and its callers by frame pointer. The addresses of both
+parts together are at most `sample_max_stack`, the marks at most
+`kernel.perf_event_max_contexts_per_stack`. User frames are read in the
+interrupt, two words each, up to the first that cannot be read; x86 follows RBP
+wherever it points, 32-bit tasks with the bases of their CS and SS, and aarch64
+follows X29 only upwards and strips pointer authentication codes. The register
+and stack payload also gives upstream perf the real input needed for offline
+DWARF and symbol unwind; mapping records name the corresponding ELF images.
+A `sample_max_stack` of 0 is `kernel.perf_event_max_stack`, and one above it is
+`EOVERFLOW` for an event that samples call chains; such an event keeps both
+limits from being changed (`PerfCallchainUser`). The kernel's part of a chain,
+like a physical address, needs what sampling the kernel needs, also for an event
+that excludes the kernel. `defer_callchain` and `defer_output` are accepted as in
+Linux without `CONFIG_UNWIND_USER`: the user's frames are in the sample itself.
 The exporter translates the compact x86 trap register image to Linux indices:
 AX..SS at 0..11, R8..R15 at 16..23 (mask `0xff0fff`); DS/ES/FS/GS and XMM
-registers remain unsupported. Native 64-bit register records use Linux's
-`PERF_SAMPLE_REGS_ABI_64` tag (2). Without a captured user image, the record
-contains `ABI_NONE` (0) and no register words, preserving the kernel sample.
+registers remain unsupported. Register records carry Linux's
+`PERF_SAMPLE_REGS_ABI_64` tag (2), or `ABI_32` (1) for a task in 32-bit code and,
+as x86's `perf_reg_abi` goes by the user CS, for an x86 kernel thread.
+`REGS_USER` of a kernel sample are the registers the task entered the kernel
+with; a task without a user mode has `ABI_NONE` (0) and no register words.
+`REGS_INTR` are the interrupted registers, the kernel's too. An event that
+excludes the kernel but whose interrupt arrives there reports IP 0 and
+`ABI_NONE` for them.
 Callchain user/kernel exclusions suppress only the selected callchain context,
 independently of register/stack collection and counting exclusions. In
 particular, DWARF's `exclude_callchain_user` keeps the requested user register
-and stack payload. Stack records never exceed `sample_stack_user`; an empty
-stack omits Linux's conditional `dyn_size` word.
+and stack payload. `sample_stack_user` is a multiple of 8 below 65535, else
+`EINVAL`. The dump has that size, less what lies past the end of the address
+space or does not fit a record's 16-bit size; bytes past `dyn_size`, which could
+not be read, are zero. An empty dump omits the `dyn_size` word, as in Linux.
 Sample headers identify user versus kernel context through `misc`, and their
 CPU field identifies the captured source CPU even when another CPU drains it.
 Sample and COMM/MMAP/FORK/EXIT records export Linux process/thread IDs;
