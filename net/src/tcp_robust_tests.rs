@@ -4831,3 +4831,52 @@ fn smoke_filled_gap_is_acknowledged_at_once() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tcp/robust", smoke_filled_gap_is_acknowledged_at_once);
+
+/// Both ends close at once while we still have more to send than the
+/// congestion window takes. In CLOSING every ACK sends on
+/// (`tcp_rcv_state_process` ends in `tcp_data_snd_check` in every state); the
+/// rest of the data and the FIN never went out.
+fn smoke_closing_sends_the_rest_of_its_data() -> TestResult {
+    const PORT: u16 = 40_238;
+    let local = [10, 117, 0, 1];
+    let (id, peer, mss) = sack_conn("tcpclosing", local, PORT);
+    let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 2 * mss as u32);
+    let _ = send(id, &pattern(5 * mss));
+    if close(id).is_err() || data_sent().len() != 2 {
+        return TestResult::Fail("setup: want two segments sent and three waiting");
+    }
+    hold_timer(id);
+    inject(Seg {
+        flags: FLAG_ACK | FLAG_FIN,
+        ack: 0x10000,
+        ..syn(local, PORT, peer, 80, 0x20000)
+    });
+    if __with_tcb(id, |t| t.state) != Some(TcpState::Closing) {
+        return TestResult::Fail("setup: a FIN that crosses ours leads to CLOSING");
+    }
+    let _ = drain();
+    // The bytes that the peer's ACK of `acked` bytes makes us send.
+    let answer = |acked: usize| -> usize {
+        inject(Seg {
+            flags: FLAG_ACK,
+            ack: 0x10000 + acked as u32,
+            ..syn(local, PORT, peer, 80, 0x20001)
+        });
+        hold_timer(id);
+        data_sent().iter().map(|(_, len)| len).sum()
+    };
+    let mut arrived = 2 * mss;
+    for _ in 0..3 {
+        arrived += answer(arrived);
+    }
+    if arrived != 5 * mss {
+        return TestResult::Fail("a connection in CLOSING did not send the rest of its data");
+    }
+    // The FIN is the last thing in the stream.
+    let _ = answer(arrived + 1);
+    match __with_tcb(id, |t| t.state) {
+        Some(TcpState::TimeWait) => TestResult::Pass,
+        _ => TestResult::Fail("the FIN was not sent, or its ACK did not lead to TIME-WAIT"),
+    }
+}
+kernel_test_in!("net/tcp/robust", smoke_closing_sends_the_rest_of_its_data);

@@ -7205,6 +7205,10 @@ fn handle_in_closing(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, parsed: &
     if our_fin_acked {
         let mut t = arc.lock();
         enter_time_wait(&mut t);
+    } else {
+        // Data queued before close() is still draining (`tcp_data_snd_check`
+        // at the end of `tcp_rcv_state_process`).
+        pump_send(arc);
     }
 }
 
