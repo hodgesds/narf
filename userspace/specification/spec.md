@@ -4629,9 +4629,11 @@ coredump socket) never creates a file; NARF cannot yet serve a coredump
 socket, so such a dump is reported on the console and skipped. Any other
 pattern is a file name template (`%%`, `%p`, `%P`, `%i`, `%I`, `%u`, `%g`,
 `%d`, `%s`, `%t`, `%h`, `%e`, `%f`, `%E`, `%c`, `%C`; substituted names
-have `/` replaced by `!`), relative to the crashing task's working
-directory, with `.<tgid>` appended when `kernel.core_uses_pid` is set and
-the pattern has no `%p`. A process that is not dumpable writes no core.
+have `/` replaced by `!`, and so has the first character of one that is `.`,
+`..` or empty), relative to the crashing task's working
+directory, with `.` and the `%p` id appended when `kernel.core_uses_pid` is set
+and the pattern has no `%p`. `%p` and `%i` are the ids in the PID namespace of
+the crashing task, `%P` and `%I` those in the initial one. A process that is not dumpable writes no core.
 `PR_SET_DUMPABLE` is the process's, whichever thread asks. A system call that
 gives a thread another effective or file system id, or a capability it did not
 have, clears it and the thread's parent-death signal (`commit_creds`); an `execve`
@@ -4639,8 +4641,10 @@ sets it again.
 The old file is unlinked and the new one created `0600`, owned by the task's
 fsuid/fsgid, only where the task itself may delete and create in that
 directory. `kernel.core_uses_pid` and `kernel.core_pipe_limit` are published
-(0644). Still not Linux: the wait status carries `WCOREDUMP` for every
-core-dumping signal, whether or not a core was written.
+(0644). The wait status carries `WCOREDUMP` only if a core was begun and SIGKILL
+did not end it (`coredump_finish`). LINUX-GAP: the `PTRACE_EVENT_EXIT` stop comes
+before the dump, so the status it reports carries it for every core-dumping
+signal.
 A file name whose directory cannot be looked up from the crashing task's root
 and working directory leaves no core: no other directory is tried.
 

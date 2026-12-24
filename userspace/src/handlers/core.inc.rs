@@ -14546,7 +14546,9 @@ pub(crate) fn terminate_current_task(
             if core_dumped {
                 let mut fp = [0u8; crate::syscall::USER_FP_BYTES];
                 let fp = ctx.user_fp_state(&mut fp).then_some(&fp);
-                crate::coredump::write_coredump(task, signum, &*uc.state.get(), fp);
+                if !crate::coredump::write_coredump(task, signum, &*uc.state.get(), fp) {
+                    stage_no_core(pid);
+                }
             }
             *uc.exit_reason.get() = crate::user_task::EXIT_REASON_EXITED;
             if narf_scheduler::stackful::user_own_stack_enabled() {
@@ -14573,7 +14575,9 @@ pub(crate) fn terminate_current_task(
                 ctx.save_user_state(uc.state.get() as *mut u8);
                 let mut fp = [0u8; crate::syscall::USER_FP_BYTES];
                 let fp = ctx.user_fp_state(&mut fp).then_some(&fp);
-                crate::coredump::write_coredump(task, signum, &*uc.state.get(), fp);
+                if !crate::coredump::write_coredump(task, signum, &*uc.state.get(), fp) {
+                    stage_no_core(pid);
+                }
             }
         }
     }
@@ -17694,6 +17698,15 @@ pub fn stage_pending_termination(task: u64, status: i32) {
                 group: true,
             };
         }
+    }
+}
+
+/// No core was made of process `pid`, so its staged status does not say that
+/// there is one: `coredump_finish` sets `0x80` only for a core.
+pub(crate) fn stage_no_core(pid: u64) {
+    let mut g = PENDING_TERMINATION.lock();
+    if let Some(slot) = g.as_mut().and_then(|m| m.get_mut(&pid)) {
+        slot.status &= !0x80;
     }
 }
 
