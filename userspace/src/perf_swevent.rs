@@ -17,6 +17,7 @@
 
 use super::{capture_sample, queue_sample_drain, rate, Overflows, PerfEventFile};
 use super::{Needs, SAMPLE_CPU_SLOTS};
+use core::sync::atomic::Ordering;
 use narf_linux_perf_uapi::{
     PerfEventAttr, PERF_ATTR_FLAG_EXCLUDE_KERNEL, PERF_ATTR_FLAG_EXCLUDE_USER,
     PERF_COUNT_SW_CGROUP_SWITCHES, PERF_COUNT_SW_CONTEXT_SWITCHES, PERF_COUNT_SW_CPU_MIGRATIONS,
@@ -78,10 +79,8 @@ pub(super) fn sample(event: &PerfEventFile, task: u64, cpu: usize, addr: u64) {
         overflow.periods[0] = period;
         overflow.addr = addr;
         overflow.task = Some(task);
-        let stage = || {
-            let _ = capture_sample(cpu, &overflow, Some((event.id, needs, event.clock)));
-        };
-        if in_scheduler(event.attr.config) {
+        let stage = || capture_sample(cpu, &overflow, Some((event.id, needs, event.clock)));
+        let staged = if in_scheduler(event.attr.config) {
             // perf_fetch_caller_regs, with no frame pointer to go on from.
             let here = super::note_task_sw_event as fn(u64, usize, u64) as usize as u64;
             let kernel = narf_interrupts::InterruptedUserState {
@@ -91,14 +90,20 @@ pub(super) fn sample(event: &PerfEventFile, task: u64, cpu: usize, addr: u64) {
                 sp: 0,
                 regs: [0; 34],
             };
-            narf_interrupts::with_interrupted_state(here, Some(&kernel), stage);
+            narf_interrupts::with_interrupted_state(here, Some(&kernel), stage)
         } else {
-            stage();
-        }
+            stage()
+        };
         if spent {
-            // The drain, which finds the end of the budget with the sample, has
-            // the rest of the group follow.
-            event.stop_counting();
+            if staged {
+                // The drain, which finds the end of the budget with the sample,
+                // has the rest of the group follow.
+                event.stop_counting();
+            } else {
+                // With no sample for the drain, nothing would disable the event:
+                // the next one is the last.
+                event.with_budget(|limit| limit.fetch_add(1, Ordering::AcqRel));
+            }
             break;
         }
     }

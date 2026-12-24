@@ -496,6 +496,7 @@ fn perf_cgroup_switch(cpu: usize, registry: &EventRegistry, now: u64) {
         }
         irq_put(cpu, event);
     }
+    breakpoint::on_cgroup_switch(registry, task, cpu);
 }
 
 /// No cgroup event can be opened without cgroups.
@@ -915,7 +916,8 @@ fn perf_hook_idle(task: u64) -> bool {
             && CGROUP_PERF_EVENTS.load(Ordering::Relaxed) == 0)
 }
 
-/// Live task-bound or sampling events per software-counter config (indexed by the
+/// Live events per software-counter config that count at the site of what they
+/// count, task-bound, sampling or of one mode (indexed by the
 /// `PERF_COUNT_SW_*` config value; only the seven real counters use slots).
 /// Lets a phenomenon's hook skip the registry walk entirely when no
 /// such event of its config exists — the same fast-gate shape as
@@ -938,9 +940,18 @@ fn sw_event_live_slot(config: u64) -> Option<&'static AtomicUsize> {
     }
 }
 
-/// [`sw_event_live_slot`] of a software event of a CPU that samples.
+/// Whether `attr` leaves out what happens in user mode or in the kernel. The
+/// counters of a CPU have both.
+const fn excludes_a_mode(attr: &PerfEventAttr) -> bool {
+    attr.flags & (PERF_ATTR_FLAG_EXCLUDE_USER | PERF_ATTR_FLAG_EXCLUDE_KERNEL) != 0
+}
+
+/// [`sw_event_live_slot`] of a software event of a CPU that samples, or that
+/// counts one mode.
 fn sampled_sw_event_slot(file: &PerfEventFile) -> Option<&'static AtomicUsize> {
-    if file.attr.type_ != PERF_TYPE_SOFTWARE || file.attr.sample_period_or_freq == 0 {
+    if file.attr.type_ != PERF_TYPE_SOFTWARE
+        || (file.attr.sample_period_or_freq == 0 && !excludes_a_mode(&file.attr))
+    {
         return None;
     }
     sw_event_live_slot(file.attr.config)
@@ -950,8 +961,8 @@ fn sampled_sw_event_slot(file: &PerfEventFile) -> Option<&'static AtomicUsize> {
 /// just produced the phenomenon on `cpu`) to every enabled task-bound event
 /// tracking `task` with that config. Called through the `narf_lib::perf`
 /// hook cell (`note_sw_event`), which already moved the per-CPU counter —
-/// this is the task-bound half, and that of every sampling event. A CPU-pinned
-/// task event counts only occurrences on its CPU.
+/// this is the task-bound half, and that of every event that samples or counts
+/// one mode. A CPU-pinned task event counts only occurrences on its CPU.
 ///
 /// Runs at the phenomenon's site (trap handler, switch hook, cgroup move),
 /// so it must stay cheap when nothing is listening: the per-config live
@@ -988,9 +999,12 @@ pub(crate) fn note_task_sw_event(task: u64, cpu: usize, config: u64) {
         {
             continue;
         }
-        // An event of the CPU reads the CPU's own counter.
-        if !of_cpu {
+        // An event of the CPU reads the CPU's own counter, unless it is to
+        // leave out a mode.
+        if !of_cpu || excludes_a_mode(&event.attr) {
             event.count_accumulated.fetch_add(1, Ordering::AcqRel);
+        }
+        if !of_cpu {
             event.count_for_thread(task, 1);
         }
         if event.sample_period.load(Ordering::Acquire) != 0 {
@@ -3346,7 +3360,8 @@ impl PerfEventFile {
                 // machinery as the clocks; a task-bound event reads 0 here
                 // because its occurrences are counted straight into
                 // `count_accumulated` by the phenomenon's hook (see
-                // `note_task_sw_event`).
+                // `note_task_sw_event`), and so are those of a CPU-wide event
+                // that leaves out a mode.
                 PERF_COUNT_SW_PAGE_FAULTS
                 | PERF_COUNT_SW_CONTEXT_SWITCHES
                 | PERF_COUNT_SW_CPU_MIGRATIONS
@@ -3354,7 +3369,7 @@ impl PerfEventFile {
                 | PERF_COUNT_SW_PAGE_FAULTS_MAJ
                 | PERF_COUNT_SW_ALIGNMENT_FAULTS
                 | PERF_COUNT_SW_CGROUP_SWITCHES => {
-                    if self.target_task() != u64::MAX {
+                    if self.target_task() != u64::MAX || excludes_a_mode(&self.attr) {
                         0
                     } else {
                         narf_lib::perf::snapshot_cpu_config(
@@ -4459,6 +4474,17 @@ impl PerfEventFile {
         }
     }
 
+    /// What `task` alone counted for this event, if the event keeps the count of
+    /// each thread that inherited it and `task` is one of them.
+    fn thread_count(&self, task: u64) -> Option<u64> {
+        let count = self.thread_counts.lock().get(&task).copied()?;
+        Some(if self.is_task_software_clock() {
+            self.selected_task_time(task)
+        } else {
+            count
+        })
+    }
+
     /// `perf_event_pid` and `perf_event_tid`: the ids `pid` and `tid` as the pid
     /// namespace of whoever opened the event has them, 0 for a task that is not
     /// in it.
@@ -4556,7 +4582,7 @@ impl PerfEventFile {
         // PERIOD precede READ and CALLCHAIN. Otherwise perf interprets a
         // sample period as the callchain length and rejects the record.
         if sample_type & PERF_SAMPLE_READ != 0 {
-            self.append_sample_read(&mut record);
+            self.append_read(&mut record, None);
         }
         if sample_type & PERF_SAMPLE_CALLCHAIN != 0 {
             push_u64(&mut record, callchain_len as u64);
@@ -4670,11 +4696,16 @@ impl PerfEventFile {
     }
 
     /// `perf_output_read`: the event, or its whole group from the leader on,
-    /// with the times of the event itself.
-    fn append_sample_read(&self, payload: &mut Vec<u8>) {
+    /// with the times of the event itself. The counts are those of `thread`
+    /// alone, if given ([`Self::thread_count`]).
+    fn append_read(&self, payload: &mut Vec<u8>, thread: Option<u64>) {
         let mut push = |value: u64| payload.extend_from_slice(&value.to_ne_bytes());
         let format = self.attr.read_format;
-        let (value, time_enabled, time_running) = self.snapshot();
+        let (all, time_enabled, time_running) = self.snapshot();
+        let count_of = |event: &PerfEventFile| match thread {
+            Some(thread) => event.thread_count(thread).unwrap_or(0),
+            None => event.snapshot().0,
+        };
         let times = [
             (PERF_FORMAT_TOTAL_TIME_ENABLED, time_enabled),
             (PERF_FORMAT_TOTAL_TIME_RUNNING, time_running),
@@ -4696,7 +4727,11 @@ impl PerfEventFile {
         };
         if format & PERF_FORMAT_GROUP == 0 {
             // perf_output_read_one
-            push(value);
+            push(if thread.is_some() {
+                count_of(self)
+            } else {
+                all
+            });
             push_times(&mut push);
             push_identity(&mut push, self);
             return;
@@ -4706,10 +4741,10 @@ impl PerfEventFile {
         let members = leader.member_files();
         push(1 + members.len() as u64);
         push_times(&mut push);
-        push(leader.snapshot().0);
+        push(count_of(leader));
         push_identity(&mut push, leader);
         for member in members.iter().filter_map(as_perf_event) {
-            push(member.snapshot().0);
+            push(count_of(member));
             push_identity(&mut push, member);
         }
     }
@@ -5746,20 +5781,21 @@ pub(crate) fn on_thread_exit(pid: u64, tid: u64) {
         }
     }
     // perf_event_exit_event -> sync_child_event: "We can however still get a few
-    // PERF_RECORD_READ events".
+    // PERF_RECORD_READ events". One can be about a whole group, so the counts go
+    // after the last.
     for event in registry
         .list(EventList::Task(tid))
         .filter_map(Weak::upgrade)
     {
-        let counted = event.thread_counts.lock().remove(&tid);
-        if let Some(count) = counted {
-            let count = if event.is_task_software_clock() {
-                event.selected_task_time(tid)
-            } else {
-                count
-            };
-            let _ = event.read_record(tid, count);
+        if event.thread_counts.lock().contains_key(&tid) {
+            let _ = event.read_record(tid);
         }
+    }
+    for event in registry
+        .list(EventList::Task(tid))
+        .filter_map(Weak::upgrade)
+    {
+        event.thread_counts.lock().remove(&tid);
     }
     let mut left = false;
     let mut inherited_ids = Vec::new();
@@ -5968,11 +6004,12 @@ fn ensure_trace_observers() {
     }
 }
 
-/// How many ptrace breakpoints the thread `task` can have beside the perf events
-/// that there are (`reserve_bp_slot`).
+/// Run `change`, which makes ptrace breakpoints of the thread `task`, with how
+/// many it can have beside the perf events that there are (`reserve_bp_slot`).
+/// `change` runs with a spinlock held that comes before the ptrace code's.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn room_for_ptrace_breakpoints(task: u64) -> usize {
-    breakpoint::room_for_ptrace(task)
+pub(crate) fn with_room_for_ptrace_breakpoints<R>(task: u64, change: impl FnOnce(usize) -> R) -> R {
+    breakpoint::with_room_for_ptrace(task, change)
 }
 
 /// `hw_breakpoint_handler` for the perf breakpoints `numbers` of this CPU, which
@@ -5999,14 +6036,22 @@ pub fn on_kernel_breakpoints(numbers: u8) {
 /// `perf_sigtrap` for a sample of `event` about `task` and the address `addr`.
 fn deliver_sigtrap(event: &PerfEventFile, task: u64, addr: u64) {
     if event.attr.flags & PERF_ATTR_FLAG_SIGTRAP != 0 {
-        send_sigtrap(task, addr, event.attr.type_, event.attr.sig_data);
+        let sig_data = event
+            .breakpoint
+            .as_ref()
+            .map_or(event.attr.sig_data, breakpoint::Breakpoint::sig_data);
+        send_sigtrap(task, addr, event.attr.type_, sig_data);
     }
 }
 
-/// `send_sig_perf`: a SIGTRAP with `si_addr`, `si_perf_type` and `si_perf_data`.
+/// `send_sig_perf`: a SIGTRAP with `si_addr`, `si_perf_type`, `si_perf_data` and
+/// `si_perf_flags`, which say whether the task had the signal blocked.
 fn send_sigtrap(task: u64, addr: u64, event_type: u32, sig_data: u64) {
     const SIGTRAP: u32 = 5;
     const TRAP_PERF: i32 = 6;
+    const TRAP_PERF_FLAG_ASYNC: u32 = 1;
+    let blocked = crate::handlers::signal_mask_of(task) & (1 << (SIGTRAP - 1)) != 0;
+    let flags = if blocked { TRAP_PERF_FLAG_ASYNC } else { 0 };
     // `struct kernel_siginfo`: si_signo, si_errno, si_code, then the members of
     // `_sigfault` with `_perf`.
     let mut raw = [0u8; 48];
@@ -6015,6 +6060,7 @@ fn send_sigtrap(task: u64, addr: u64, event_type: u32, sig_data: u64) {
     raw[16..24].copy_from_slice(&addr.to_ne_bytes());
     raw[24..32].copy_from_slice(&sig_data.to_ne_bytes());
     raw[32..36].copy_from_slice(&event_type.to_ne_bytes());
+    raw[36..40].copy_from_slice(&flags.to_ne_bytes());
     let info = crate::handlers::QueuedSiginfo {
         extra: crate::handlers::SiginfoExtra::Raw(raw),
         ..crate::handlers::QueuedSiginfo::generic(TRAP_PERF, sig_data, 0)
@@ -7618,7 +7664,7 @@ impl FileOps for PerfEventFile {
                 self.for_group(arg, |event| {
                     // An overflow that ended a `PERF_EVENT_IOC_REFRESH` budget
                     // has disabled its event by now, not only stopped it.
-                    if event.enabled.load(Ordering::Acquire)
+                    if event.wanted.load(Ordering::Acquire)
                         && event.sample_period.load(Ordering::Acquire) != 0
                     {
                         flush_irq_samples();
@@ -7781,6 +7827,8 @@ impl FileOps for PerfEventFile {
                 };
                 // perf_event_modify_breakpoint
                 self.disable();
+                // No CPU has it while it changes.
+                breakpoint::settle();
                 let changed = breakpoint.modify(&self.attr, &attr);
                 if breakpoint.starts_enabled() {
                     self.enable();
@@ -8243,8 +8291,10 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     };
 
     // Sampling and tracepoint events stage records into per-CPU rings from
-    // IRQ context, which cannot allocate them.
-    if (attr.type_ == PERF_TYPE_TRACEPOINT || attr.sample_period_or_freq != 0)
+    // IRQ context, which cannot allocate them, and so does a task switch.
+    if (attr.type_ == PERF_TYPE_TRACEPOINT
+        || attr.sample_period_or_freq != 0
+        || attr.flags & PERF_ATTR_FLAG_CONTEXT_SWITCH != 0)
         && !ensure_sample_rings()
     {
         ctx.set_return(errno_ret(ENOMEM));
@@ -8465,7 +8515,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     };
 
     // Allocate an fd
-    if sample_period != 0 {
+    if sample_period != 0 || attr.flags & records::DRAINED != 0 {
         ensure_sample_drain_task();
     }
     if cgroup || !is_software_type(attr.type_) {

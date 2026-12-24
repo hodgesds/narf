@@ -116,7 +116,8 @@ pub fn bpext() -> bool {
 fn set_address_mask(n: usize, mask: u64) {
     /// `MSR_F16H_DR0_ADDR_MASK` to `MSR_F16H_DR3_ADDR_MASK`.
     const MASKS: [u32; 4] = [0xc001_1027, 0xc001_1019, 0xc001_101a, 0xc001_101b];
-    let _ = super::msr::wrmsr_or_gp(MASKS[n], mask);
+    // From an interrupt or a call of another CPU as well.
+    let _ = super::msr::wrmsr_or_gp_nested(MASKS[n], mask);
 }
 
 /// DR0..DR3 and DR7 for the user task's `task_addr` and `task_dr7` with the perf
@@ -369,6 +370,24 @@ pub unsafe fn switch_out(cpu: usize) {
 /// The DR7 this CPU has armed.
 pub fn armed() -> u64 {
     ARMED[narf_lib::percpu::current_cpu()].load(Ordering::Relaxed)
+}
+
+/// Arm this CPU's breakpoints again after a guest ran on it
+/// (`hw_breakpoint_restore`): #VMEXIT leaves DR7 with none enabled, and DR6 as
+/// the guest had it. DR0..DR3 are still the host's.
+///
+/// # Safety
+/// CPL0, where no interrupt comes in.
+pub unsafe fn rearm() {
+    let dr7 = armed();
+    if dr7 != 0 {
+        // SAFETY: the caller's contract; `dr7` is what `reload` loaded, for the
+        // addresses that DR0..DR3 have.
+        unsafe {
+            let _ = read_reset_dr6();
+            write_dr(7, dr7);
+        }
+    }
 }
 
 /// The processor cleared `DEBUGCTL.BTF` for a #DB from user mode (SDM:

@@ -84,7 +84,12 @@ pub(super) fn copy_attr(uattr: u64) -> Result<PerfEventAttr, i64> {
     let too_big = || {
         // SAFETY: `uattr` is the user's pointer; the helper checks the range,
         // and a fault is not reported, as `put_user`'s result is not.
-        let _ = unsafe { copy_to_user(uattr + ATTR_SIZE_OFFSET, &(KNOWN as u32).to_ne_bytes()) };
+        let _ = unsafe {
+            copy_to_user(
+                uattr.wrapping_add(ATTR_SIZE_OFFSET),
+                &(KNOWN as u32).to_ne_bytes(),
+            )
+        };
         E2BIG
     };
     if uattr == 0 {
@@ -92,7 +97,7 @@ pub(super) fn copy_attr(uattr: u64) -> Result<PerfEventAttr, i64> {
     }
     let mut word = [0u8; 4];
     // SAFETY: `uattr` is the user's pointer; the helper checks the range.
-    if unsafe { copy_from_user(&mut word, uattr + ATTR_SIZE_OFFSET) }.is_err() {
+    if unsafe { copy_from_user(&mut word, uattr.wrapping_add(ATTR_SIZE_OFFSET)) }.is_err() {
         return Err(EFAULT);
     }
     // "ABI compatibility quirk"

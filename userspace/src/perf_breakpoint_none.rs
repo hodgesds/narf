@@ -37,6 +37,10 @@ impl Breakpoint {
         match *self {}
     }
 
+    pub(super) fn sig_data(&self) -> u64 {
+        match *self {}
+    }
+
     pub(super) fn set_period(&self, _: u64) {
         match *self {}
     }
@@ -49,3 +53,6 @@ impl Breakpoint {
 pub(super) fn settle() {}
 
 pub(super) fn on_switch(_: u64, _: bool, _: usize) {}
+
+#[cfg(feature = "cgroup")]
+pub(super) fn on_cgroup_switch(_: &super::EventRegistry, _: u64, _: usize) {}

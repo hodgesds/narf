@@ -868,6 +868,8 @@ pub mod debugreg {
     pub fn perf_hits(dr6: u64) -> (u8, u64);
     pub fn task_dr7() -> u64;   // the running task's own
     pub fn armed() -> u64;      // everything
+    /// Arm them again after a guest ran here: #VMEXIT leaves none enabled.
+    pub unsafe fn rearm();
     pub unsafe fn user_trap_cleared_btf();
     pub unsafe fn read_reset_dr6() -> u64;
     /// A kernel-mode #DB's reasons (DR6 read and reset), with the trap bits

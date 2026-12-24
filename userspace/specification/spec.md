@@ -3408,8 +3408,10 @@ on (`max_bp_pinned_slots`). ptrace's breakpoints find the same count, and
 `ENOSPC`. A hit counts, samples by period with the breakpoint's address as
 `PERF_SAMPLE_ADDR`, and with `sigtrap` raises SIGTRAP before the task goes on; it
 is no SIGTRAP otherwise. `PERF_EVENT_IOC_MODIFY_ATTRIBUTES` changes the address,
-type, length and `disabled` of such an event and nothing else. On aarch64 the
-type is `ENOENT`.
+type, length, `disabled` and `sig_data` of such an event and nothing else;
+`sig_data` changes even if the rest is refused (`perf_event_modify_copy_attr`).
+The registers of a CPU change only while none of its breakpoints is armed and its
+#DB handler is not going through them. On aarch64 the type is `ENOENT`.
 
 Pinned task groups are scheduled atomically before flexible groups and are
 never multiplexed; failure to place the complete group enters Linux's
@@ -3614,8 +3616,9 @@ made when the next one is known, with the time at which it left. `namespaces`
 gives `PERF_RECORD_NAMESPACES` at fork, `unshare` and `setns`. `ksymbol` and
 `bpf_event` give a record for each BPF program that is loaded or goes. With
 `inherit` and `inherit_stat`, a thread that inherited the event leaves its own
-count in a `PERF_RECORD_READ` when it exits. `text_poke` is accepted, and nothing
-makes its record: no NARF code is patched while it runs.
+count in a `PERF_RECORD_READ` when it exits, or its counts for the whole group
+with `PERF_FORMAT_GROUP`. `text_poke` is accepted, and nothing makes its record:
+no NARF code is patched while it runs.
 All of them name tasks by their numbers in the pid namespace of the task that
 opened the event (`perf_event_pid`, `perf_event_tid`), 0 for a task outside it.
 Variable records are eight-byte aligned;
@@ -3888,15 +3891,10 @@ period and has no frequency, else every `sample_period`th.
 Arbitrary Linux kprobe/uprobe PMU types remain unsupported and fail explicitly;
 NARF does not patch a probe merely because an event fd was opened.
 `sigtrap` sampling requires a task target plus `remove_on_exec`; each overflow
-queues SIGTRAP with `TRAP_PERF` and the exact `sig_data`. Cgroup, filter, and
-BPF features fail explicitly.
+queues SIGTRAP with `TRAP_PERF` and the exact `sig_data`, and
+`TRAP_PERF_FLAG_ASYNC` in `si_perf_flags` if the task has SIGTRAP blocked
+(`send_sig_perf`). Cgroup, filter, and BPF features fail explicitly.
 `exclude_guest` is accepted because NARF never executes nested guest context.
-The `ksymbol` and `bpf_event` record selectors are also accepted as empty
-domains: NARF has neither a runtime kernel-symbol loader nor a BPF VM, so no
-such lifecycle event can occur. A software-dummy event selecting only that
-empty BPF sideband domain may also request watermark wakeups: with no possible
-records, every watermark has the same observable empty-ring semantics. This
-does not suppress an implemented event.
 The adapter must not synthesize plausible values for an unavailable hardware
 event. The audited command matrix and remaining gaps live in
 `observability/PERF_LINUX_COMPAT_AUDIT.md`.
@@ -3932,10 +3930,10 @@ ledgers), and `PERF_COUNT_SW_PAGE_FAULTS`, `PERF_COUNT_SW_CONTEXT_SWITCHES`,
 `PERF_COUNT_SW_CPU_MIGRATIONS`, `PERF_COUNT_SW_PAGE_FAULTS_MIN`,
 `PERF_COUNT_SW_PAGE_FAULTS_MAJ`, `PERF_COUNT_SW_ALIGNMENT_FAULTS`,
 `PERF_COUNT_SW_CGROUP_SWITCHES` (per-CPU counters in `narf_lib::perf` for
-CPU-wide events, direct attribution to task-bound events through the
-`note_sw_event` hook — fault entry for page faults, trap-handler heal sites
-for minor/major, the switch hook for context switches, migrations and cgroup
-switches). A cgroup switch is a context switch between tasks of different
+CPU-wide events, direct attribution to task-bound events, and to CPU-wide ones
+with `exclude_user` or `exclude_kernel`, through the `note_sw_event` hook — fault
+entry for page faults, trap-handler heal sites for minor/major, the switch hook
+for context switches, migrations and cgroup switches). A cgroup switch is a context switch between tasks of different
 cgroups, counted for the outgoing one; the idle task is in the root, and moving
 a task counts nothing (`perf_event_task_sched_out`). All seven sample too (§3.1).
 A minor or major fault that demand paging resolved has no registers and no

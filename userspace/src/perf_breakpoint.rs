@@ -15,8 +15,9 @@
 //!
 //! What the handler needs of an event is in a [`Core`] of its own, since it can
 //! interrupt code that holds the locks of the events. A CPU changes its list
-//! with interrupts masked and none of the listed breakpoints armed, so its
-//! handler never sees a list that changes.
+//! with interrupts masked and none of the listed breakpoints armed, and not
+//! while the handler goes through it ([`IN_HITS`]), so the handler never sees a
+//! list that changes.
 //!
 //! A breakpoint on a kernel address is refused as one that Linux has on its
 //! list of places that must not trap (`within_cpu_entry`,
@@ -120,7 +121,9 @@ struct Slots {
     task: BTreeMap<(u64, i32), usize>,
 }
 
-/// Lock order: a leaf.
+/// Lock order: before the table of the ptrace breakpoints, and nothing else.
+/// Both kinds are counted and made with it held, so that no two of them take the
+/// same register.
 static SLOTS: IrqSafeSpinLock<Slots> = IrqSafeSpinLock::new(Slots {
     cpu: BTreeMap::new(),
     task: BTreeMap::new(),
@@ -215,12 +218,14 @@ fn release_in<K: Ord>(counts: &mut BTreeMap<K, usize>, key: K) {
     }
 }
 
-/// How many ptrace breakpoints the thread `task` may have beside the perf
-/// events that there are.
-pub(super) fn room_for_ptrace(task: u64) -> usize {
+/// Run `change`, which makes ptrace breakpoints of the thread `task`, with how
+/// many it may have beside the perf events that there are. No perf breakpoint is
+/// reserved meanwhile.
+pub(super) fn with_room_for_ptrace<R>(task: u64, change: impl FnOnce(usize) -> R) -> R {
     let cpus = narf_lib::smp::cpu_id_bound();
-    let taken = SLOTS.lock().taken(Some(task), -1, cpus, &BTreeMap::new());
-    REGISTERS.saturating_sub(taken)
+    let slots = SLOTS.lock();
+    let taken = slots.taken(Some(task), -1, cpus, &BTreeMap::new());
+    change(REGISTERS.saturating_sub(taken))
 }
 
 /// What the #DB handler knows of an event.
@@ -228,6 +233,8 @@ struct Core {
     id: u64,
     clock: PerfClock,
     attr: PerfEventAttr,
+    /// `attr.sig_data`, which [`Breakpoint::modify`] can change.
+    sig_data: AtomicU64,
     needs: Needs,
     /// [`PerfBreakpoint`], which only changes while the event is off.
     addr: AtomicU64,
@@ -305,6 +312,12 @@ impl Core {
             }
             signal |= direct;
             if spent {
+                if !staged {
+                    // With no sample for the drain, nothing would disable the
+                    // event: the next one is the last.
+                    self.limit.fetch_add(1, Ordering::AcqRel);
+                    self.spent.store(false, Ordering::Release);
+                }
                 break;
             }
         }
@@ -347,6 +360,7 @@ impl Breakpoint {
             id: 0,
             clock: PerfClock::Local,
             attr: *attr,
+            sig_data: AtomicU64::new(attr.sig_data),
             needs: Needs::of(attr),
             addr: AtomicU64::new(0),
             control: AtomicU8::new(0),
@@ -364,9 +378,12 @@ impl Breakpoint {
             cpus: AtomicCpuMask::new(),
         })
         .map_err(|_| ENOMEM)?;
-        let ptrace = crate::ptrace::debugreg::breakpoints();
         let cpus = narf_lib::smp::cpu_id_bound();
-        SLOTS.lock().reserve(task, cpu, cpus, &ptrace)?;
+        {
+            let mut slots = SLOTS.lock();
+            let ptrace = crate::ptrace::debugreg::breakpoints();
+            slots.reserve(task, cpu, cpus, &ptrace)?;
+        }
         OPEN.fetch_add(1, Ordering::AcqRel);
         // Gives the register back if the rest fails.
         let breakpoint = Self {
@@ -388,15 +405,18 @@ impl Breakpoint {
     }
 
     /// `modify_user_hw_breakpoint_check` of the event opened with `old`, which
-    /// is off: only the address, type and length may differ, and the `disabled`
-    /// bit ([`Self::starts_enabled`]).
+    /// is off: only the address, type and length may differ, the `disabled` bit
+    /// ([`Self::starts_enabled`]), and `sig_data`, which is taken even if the
+    /// rest is refused (`perf_event_modify_copy_attr`).
     pub(super) fn modify(&self, old: &PerfEventAttr, new: &PerfEventAttr) -> Result<(), i64> {
+        self.core.sig_data.store(new.sig_data, Ordering::Release);
         let registers = parse(new)?;
         let same = PerfEventAttr {
             bp_type: new.bp_type,
             bp_addr_or_config1: new.bp_addr_or_config1,
             bp_len_or_config2: new.bp_len_or_config2,
             flags: (old.flags & !PERF_ATTR_FLAG_DISABLED) | (new.flags & PERF_ATTR_FLAG_DISABLED),
+            sig_data: new.sig_data,
             ..*old
         };
         if same != *new {
@@ -432,6 +452,11 @@ impl Breakpoint {
         &self.core.limit
     }
 
+    /// `attr.sig_data` as it is now.
+    pub(super) fn sig_data(&self) -> u64 {
+        self.core.sig_data.load(Ordering::Acquire)
+    }
+
     /// `__perf_event_period`: a period, or a frequency if it has one.
     pub(super) fn set_period(&self, value: u64) {
         self.core.meter.lock().set(value);
@@ -453,15 +478,9 @@ impl Drop for Breakpoint {
         fence(Ordering::SeqCst);
         let core = Arc::as_ptr(&self.core) as u64;
         for cpu in self.core.cpus.load(Ordering::Acquire).iter() {
-            narf_lib::sync::without_interrupts(|| {
-                if cpu == narf_lib::percpu::current_cpu() {
-                    let _ = remove_here(core);
-                } else {
-                    // A CPU that does not answer keeps the entry until it
-                    // installs another list. It counts no more.
-                    let _ = narf_lib::smp_call::call_on_cpu(cpu as u32, remove_here, core);
-                }
-            });
+            // A CPU that does not answer keeps the entry until it installs
+            // another list. It counts no more.
+            on_cpu(cpu, remove_here, core);
         }
         SLOTS.lock().release(self.task, self.cpu);
         OPEN.fetch_sub(1, Ordering::AcqRel);
@@ -484,6 +503,36 @@ static INSTALLED: [Installed; narf_lib::percpu::MAX_CPUS] =
 /// How many breakpoints each CPU's entry has.
 static INSTALLED_LEN: [AtomicUsize; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicUsize::new(0) }; narf_lib::percpu::MAX_CPUS];
+
+/// Whether each CPU is in [`hits`]. A CPU that waits for a lock runs the calls
+/// that others make to it ([`narf_lib::smp_call`]), so a call can come in the
+/// middle of the #DB handler: it leaves the list and the registers alone then,
+/// and answers [`AGAIN`].
+static IN_HITS: [AtomicBool; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; narf_lib::percpu::MAX_CPUS];
+
+/// The answer of [`sync_here`] and [`remove_here`] when they have to be called
+/// again.
+const AGAIN: u64 = 1;
+
+/// Have CPU `cpu` run `function` until it answers something else than
+/// [`AGAIN`], or not at all.
+fn on_cpu(cpu: usize, function: fn(u64) -> u64, arg: u64) {
+    loop {
+        let answer = narf_lib::sync::without_interrupts(|| {
+            if cpu == narf_lib::percpu::current_cpu() {
+                Ok(function(arg))
+            } else {
+                narf_lib::smp_call::call_on_cpu(cpu as u32, function, arg)
+            }
+        });
+        if answer != Ok(AGAIN) {
+            return;
+        }
+        narf_lib::sync::service_masked_spin();
+        core::hint::spin_loop();
+    }
+}
 
 /// Make `list` the breakpoints of this CPU, `cpu`. Interrupts are masked.
 fn apply(cpu: usize, list: List) {
@@ -512,17 +561,22 @@ fn apply(cpu: usize, list: List) {
     unsafe { debugreg::set_perf_breakpoints(cpu, &registers[..len]) };
     // SAFETY: a shared look at what this CPU has just written.
     let now = unsafe { &*INSTALLED[cpu].0.get() };
-    for gone in old.into_iter().flatten() {
-        if !now.iter().flatten().any(|core| Arc::ptr_eq(core, &gone)) {
+    for gone in old.iter().flatten() {
+        if !now.iter().flatten().any(|core| Arc::ptr_eq(core, gone)) {
             gone.cpus.clear(cpu, Ordering::AcqRel);
         }
     }
+    // Last, since the allocator's locks can have this CPU run a call.
+    drop(old);
 }
 
 /// Take the [`Core`] at `core` out of this CPU's registers. Takes no lock, for
-/// [`narf_lib::smp_call`]; the caller keeps the core.
+/// [`narf_lib::smp_call`]; the caller keeps the core. [`AGAIN`] in [`hits`].
 fn remove_here(core: u64) -> u64 {
     let cpu = narf_lib::percpu::current_cpu();
+    if IN_HITS[cpu].load(Ordering::Acquire) {
+        return AGAIN;
+    }
     // SAFETY: this CPU's entry, with interrupts masked.
     let mut list = unsafe { &*INSTALLED[cpu].0.get() }.clone();
     let mut found = false;
@@ -580,12 +634,13 @@ fn sync(registry: &EventRegistry, task: u64, cpu: usize, wait: bool) -> bool {
     true
 }
 
-/// The answer of [`sync_here`] when it has to be called again.
-const AGAIN: u64 = 1;
-
 /// [`sync`] for what runs on this CPU, as a [`narf_lib::smp_call`] function.
+/// [`AGAIN`] in [`hits`], and when a lock is taken.
 fn sync_here(_: u64) -> u64 {
     let cpu = narf_lib::percpu::current_cpu();
+    if IN_HITS[cpu].load(Ordering::Acquire) {
+        return AGAIN;
+    }
     let Some(registry) = PERF_EVENT_REGISTRY.try_lock() else {
         return AGAIN;
     };
@@ -604,22 +659,9 @@ pub(super) fn settle() {
     }
     let online = narf_lib::smp::online_bitmap();
     for cpu in online.iter() {
-        loop {
-            let answer = narf_lib::sync::without_interrupts(|| {
-                if cpu == narf_lib::percpu::current_cpu() {
-                    Ok(sync_here(0))
-                } else {
-                    narf_lib::smp_call::call_on_cpu(cpu as u32, sync_here, 0)
-                }
-            });
-            // A CPU that does not answer has its registers follow when it next
-            // switches tasks.
-            if answer != Ok(AGAIN) {
-                break;
-            }
-            narf_lib::sync::service_masked_spin();
-            core::hint::spin_loop();
-        }
+        // A CPU that does not answer has its registers follow when it next
+        // switches tasks.
+        on_cpu(cpu, sync_here, 0);
     }
 }
 
@@ -633,14 +675,24 @@ pub(super) fn on_switch(task: u64, running: bool, cpu: usize) {
     let _ = sync(&registry, if running { task } else { NO_TASK }, cpu, true);
 }
 
+/// The cgroup events of this CPU, `cpu`, followed `task`, which runs there, to
+/// another cgroup. In the mux timer's interrupt.
+#[cfg(feature = "cgroup")]
+pub(super) fn on_cgroup_switch(registry: &EventRegistry, task: u64, cpu: usize) {
+    if OPEN.load(Ordering::Acquire) != 0 {
+        let _ = sync(registry, task, cpu, true);
+    }
+}
+
 /// `perf_bp_event` for each of this CPU's breakpoints in `numbers`, which code
 /// in the mode `user` hit. `step`: a single step came with it, after which an
 /// instruction breakpoint fires again. Calls `signal` for each that the task is
 /// owed a SIGTRAP for. Returns whether an instruction breakpoint was among them.
 fn hits(numbers: u8, step: bool, user: bool, mut signal: impl FnMut(&Core)) -> bool {
     let cpu = narf_lib::percpu::current_cpu();
-    // SAFETY: this CPU's entry, in its #DB handler: it does not change until
-    // the handler returns.
+    IN_HITS[cpu].store(true, Ordering::Release);
+    // SAFETY: this CPU's entry, in its #DB handler: it does not change while
+    // `IN_HITS` is set.
     let list = unsafe { &*INSTALLED[cpu].0.get() };
     let mut resume = false;
     for (n, core) in list.iter().enumerate() {
@@ -656,6 +708,7 @@ fn hits(numbers: u8, step: bool, user: bool, mut signal: impl FnMut(&Core)) -> b
             signal(core);
         }
     }
+    IN_HITS[cpu].store(false, Ordering::Release);
     resume
 }
 
@@ -702,7 +755,10 @@ pub(super) fn on_user_hits(numbers: u8, step: bool, state: &narf_scheduler::User
             let mut free = signals.iter_mut();
             hits(numbers, step, true, |core| {
                 if let Some(slot) = free.next() {
-                    *slot = Some((core.addr.load(Ordering::Acquire), core.attr.sig_data));
+                    *slot = Some((
+                        core.addr.load(Ordering::Acquire),
+                        core.sig_data.load(Ordering::Acquire),
+                    ));
                 }
             })
         })

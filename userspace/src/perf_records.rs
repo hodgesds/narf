@@ -48,6 +48,10 @@ const MAP_PRIVATE: u32 = 0x02;
 const MAP_LOCKED: u32 = 0x2000;
 const MAP_HUGETLB: u32 = 0x4_0000;
 
+/// The kinds of records that the drain task has to write, or may have to.
+pub(super) const DRAINED: u64 =
+    PERF_ATTR_FLAG_CONTEXT_SWITCH | PERF_ATTR_FLAG_KSYMBOL | PERF_ATTR_FLAG_BPF_EVENT;
+
 /// `BUILD_ID_SIZE_MAX`.
 const BUILD_ID_SIZE_MAX: usize = 20;
 
@@ -256,29 +260,14 @@ impl PerfEventFile {
     }
 
     /// `perf_event_read_event`: what `task`, which exits, counted for this
-    /// event (`count`), if the event keeps the count of each thread that
-    /// inherited it (`attr.inherit_stat`).
-    pub(super) fn read_record(&self, task: u64, count: u64) -> bool {
-        use narf_linux_perf_uapi::{
-            PERF_FORMAT_ID, PERF_FORMAT_LOST, PERF_FORMAT_TOTAL_TIME_ENABLED,
-            PERF_FORMAT_TOTAL_TIME_RUNNING,
-        };
+    /// event, or for its group with `PERF_FORMAT_GROUP`, if the event keeps the
+    /// count of each thread that inherited it (`attr.inherit_stat`).
+    pub(super) fn read_record(&self, task: u64) -> bool {
         let identity = self.identity_of(task);
-        let (_, time_enabled, time_running) = self.snapshot();
         let mut body = Vec::with_capacity(48);
         body.extend_from_slice(&identity.pid.to_ne_bytes());
         body.extend_from_slice(&identity.tid.to_ne_bytes());
-        body.extend_from_slice(&count.to_ne_bytes());
-        for (bit, value) in [
-            (PERF_FORMAT_TOTAL_TIME_ENABLED, time_enabled),
-            (PERF_FORMAT_TOTAL_TIME_RUNNING, time_running),
-            (PERF_FORMAT_ID, self.id),
-            (PERF_FORMAT_LOST, self.lost_samples.load(Ordering::Acquire)),
-        ] {
-            if self.attr.read_format & bit != 0 {
-                body.extend_from_slice(&value.to_ne_bytes());
-            }
-        }
+        self.append_read(&mut body, Some(task));
         let cpu = narf_lib::percpu::current_cpu();
         self.side_band(PERF_RECORD_READ, 0, &body, identity, cpu)
     }
@@ -769,7 +758,9 @@ fn stage_for(
     let mut staged = false;
     let registry = PERF_EVENT_REGISTRY.lock();
     for event in registry.visible_to(end.task, cpu).filter_map(Weak::upgrade) {
+        // The record of a departure is made when the next task arrives.
         if event.attr.flags & PERF_ATTR_FLAG_CONTEXT_SWITCH != 0
+            && event.was_enabled_at(time.0)
             && takes(&event)
             && event.takes_sideband(end.task, cpu)
         {

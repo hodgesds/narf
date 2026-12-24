@@ -224,12 +224,13 @@ impl Needs {
         }
     }
 
-    /// Without what lies in the memory of the program, for when its address
-    /// space is not in place any more.
+    /// Without the registers and the memory of the program, for when another
+    /// task's are in place already.
     pub(super) fn without_user(self) -> Self {
         Self {
             user_frames: 0,
             user_stack: 0,
+            user_regs: false,
             ..self
         }
     }

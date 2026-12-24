@@ -253,9 +253,53 @@ fn smoke_abi_perf_read_record() -> TestResult {
 }
 kernel_test_in!("syscall_abi/perf_records", smoke_abi_perf_read_record);
 
+/// With `PERF_FORMAT_GROUP` that record has what the thread counted for each
+/// event of the group (`perf_output_read_group`).
+fn smoke_abi_perf_read_record_of_a_group() -> TestResult {
+    with_setup(|| {
+        narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
+        let cpu = narf_lib::percpu::current_cpu() as i32;
+        let child = FAKE_TASK + 1;
+        let major = PerfEventAttr {
+            read_format: PERF_FORMAT_GROUP,
+            ..attr_of(
+                PERF_TYPE_SOFTWARE,
+                PERF_COUNT_SW_PAGE_FAULTS_MAJ,
+                PERF_ATTR_FLAG_INHERIT | PERF_ATTR_FLAG_INHERIT_STAT,
+            )
+        };
+        let minor = PerfEventAttr {
+            config: PERF_COUNT_SW_PAGE_FAULTS_MIN,
+            ..major
+        };
+        let leader = open_fd(&major, 0, cpu, -1)?;
+        let member = open_fd(&minor, 0, cpu, leader as i32)?;
+        let ring = map(leader)?;
+        crate::perf_event::on_fork(FAKE_TASK, child, FAKE_TASK, child);
+        narf_lib::perf::note_sw_event(child, PERF_COUNT_SW_PAGE_FAULTS_MAJ);
+        for _ in 0..2 {
+            narf_lib::perf::note_sw_event(child, PERF_COUNT_SW_PAGE_FAULTS_MIN);
+        }
+        crate::perf_event::on_thread_exit(child, child);
+        let found = header(&ring, 0);
+        let values = [16, 24, 32].map(|at| word(&ring, 1, at));
+        drop(ring);
+        close(member);
+        close(leader);
+        if found != (PERF_RECORD_READ, 0, 40) || values != [2, 1, 2] {
+            return Err("a PERF_RECORD_READ has not the counts of the group");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf_records",
+    smoke_abi_perf_read_record_of_a_group
+);
+
 /// A software event with a period samples what it counts, with the address and
 /// the registers of what caused it, and one that excludes that mode does not
-/// count it (`perf_exclude_event`).
+/// count it (`perf_exclude_event`), whether it is of a task or of a CPU.
 fn smoke_abi_perf_software_events_sample() -> TestResult {
     const IP: u64 = 0x1234_5000;
     const ADDR: u64 = 0x7000;
@@ -273,6 +317,13 @@ fn smoke_abi_perf_software_events_sample() -> TestResult {
         );
         let fd = open_fd(&sampled, 0, -1, -1)?;
         let kernel_fd = open_fd(&kernel_only, 0, -1, -1)?;
+        let user_only = PerfEventAttr {
+            flags: PERF_ATTR_FLAG_EXCLUDE_KERNEL,
+            ..kernel_only
+        };
+        let cpu = narf_lib::percpu::current_cpu() as i32;
+        let cpu_kernel_fd = open_fd(&kernel_only, -1, cpu, -1)?;
+        let cpu_user_fd = open_fd(&user_only, -1, cpu, -1)?;
         let ring = map(fd)?;
         let state = narf_interrupts::InterruptedUserState {
             user: true,
@@ -292,11 +343,17 @@ fn smoke_abi_perf_software_events_sample() -> TestResult {
         let samples = head(&ring);
         let first = (header(&ring, 0), word(&ring, 1, 8), word(&ring, 1, 16));
         let counts = (read_words::<1>(fd), read_words::<1>(kernel_fd));
+        let cpu_counts = (read_words::<1>(cpu_user_fd), read_words::<1>(cpu_kernel_fd));
         drop(ring);
+        close(cpu_user_fd);
+        close(cpu_kernel_fd);
         close(kernel_fd);
         close(fd);
         if counts != (Some([5]), Some([0])) {
             return Err("a software event counted what it excludes, or not what it takes");
+        }
+        if cpu_counts != (Some([5]), Some([0])) {
+            return Err("a CPU's software event does not count the mode it is for");
         }
         // PERF_RECORD_MISC_USER
         if samples != 48 || first != ((PERF_RECORD_SAMPLE, 2, 24), IP, ADDR) {
@@ -440,7 +497,12 @@ fn smoke_abi_perf_breakpoints() -> TestResult {
         if counts != (Some([1]), Some([1])) {
             return Err("a breakpoint did not count its hits");
         }
-        let modified = watch(HW_BREAKPOINT_W, 0x3_0000, 4);
+        // `sig_data` can change with the breakpoint
+        // (`perf_event_modify_copy_attr`).
+        let modified = PerfEventAttr {
+            sig_data: 7,
+            ..watch(HW_BREAKPOINT_W, 0x3_0000, 4)
+        };
         let differs = PerfEventAttr {
             sample_type: PERF_SAMPLE_IP,
             ..modified

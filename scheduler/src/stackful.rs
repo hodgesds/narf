@@ -2303,10 +2303,6 @@ unsafe fn finish_direct_handoff(cpu: usize, current: *mut KernelTask, preempted:
     current_ref
         .domain_byte
         .store(narf_arch::current_domain_byte(), Ordering::Relaxed);
-    if preempted {
-        current_ref.preempted.store(false, Ordering::Release);
-        root_ref.preempted.store(true, Ordering::Release);
-    }
     if current_ref.completed.load(Ordering::Acquire) {
         // SAFETY: same owned target-cell reference established above.
         unsafe { (*target).flag.store(true, Ordering::Release) };
@@ -2328,6 +2324,11 @@ unsafe fn finish_direct_handoff(cpu: usize, current: *mut KernelTask, preempted:
     // SAFETY: same owned target-cell reference established above.
     user_perf_switch(unsafe { (*target).task }, false, current_ref);
     user_perf_switch(root_cell.task, true, root_ref);
+    // Only now, since the first of the two looks at the target's flag.
+    if preempted {
+        current_ref.preempted.store(false, Ordering::Release);
+        root_ref.preempted.store(true, Ordering::Release);
+    }
     // Whether the next switch lands in the root itself or in its executor
     // continuation, the root's own accounting context is the one to resume.
     current_ref
