@@ -2805,7 +2805,7 @@ kernel_test_in!(
 ///
 ///   1. Startup + SelfTest, the probe's order;
 ///   2. `shutdown(CLEAR)`, the teardown form the hook submits
-///      (the suspend path owns Shutdown(STATE), #1003);
+///      (Shutdown(STATE) belongs to the chip's suspend callback);
 ///   3. after Shutdown the device refuses commands with
 ///      TPM_RC_INITIALIZE and is no longer started;
 ///   4. `registry::unregister` removes exactly that device, and
@@ -4340,8 +4340,10 @@ fn slow_chip() -> Option<SlowChip> {
         },
         wire: tpm::Wire::Crb {
             cmd: tpm::SendBufPtr::new(cmd_ptr),
+            cmd_dma: cmd_ptr as u64,
             cmd_len: 4096,
             rsp: tpm::SendBufPtr::new(rsp_ptr),
+            rsp_dma: rsp_ptr as u64,
             rsp_len: 4096,
         },
         _buffers: [cmd_mem, rsp_mem],
@@ -4510,6 +4512,48 @@ fn smoke_tpm_suspend_and_shutdown_take_the_chip() -> TestResult {
 kernel_test_in!(
     "drivers/platform/tpm-ops",
     smoke_tpm_suspend_and_shutdown_take_the_chip
+);
+
+/// A resume touches no register: a kernel task may have a command in
+/// progress that the suspend could not wait for, and it gets its answer.
+/// The next command tells the chip again where the buffers are, which it
+/// lost with its power.
+fn smoke_tpm_resume_leaves_a_command_alone() -> TestResult {
+    let Some(chip) = slow_chip() else {
+        return TestResult::Fail("CRB model did not start");
+    };
+    let (regs, wire) = (&chip.regs, chip.wire);
+    let ops = tpm::ChipOps::new();
+    {
+        let cmd = narf_tpm::tpm2::get_random(8);
+        let mut held = core::pin::pin!(ops.submit(regs, wire, &cmd));
+        let mut cx = Context::from_waker(Waker::noop());
+        if held.as_mut().poll(&mut cx).is_ready() || regs.busy.load(Ordering::SeqCst) == 0 {
+            return TestResult::Fail("the command did not stay in progress");
+        }
+        ops.resume();
+        if regs.mixed.load(Ordering::SeqCst) {
+            return TestResult::Fail("the resume wrote a register during a command");
+        }
+        let resp = narf_scheduler::block_on_spin(held);
+        if !answers_random(&resp, 8) || regs.mixed.load(Ordering::SeqCst) {
+            return TestResult::Fail("a command across a resume did not get its answer");
+        }
+    }
+    regs.wr32(tpm::REG_CRB_CMD_LO, 0);
+    regs.wr32(tpm::REG_CRB_RSP_LO, 0);
+    let cmd = narf_tpm::tpm2::get_random(24);
+    for _ in 0..2 {
+        let resp = narf_scheduler::block_on_spin(ops.submit(regs, wire, &cmd));
+        if !answers_random(&resp, 24) || regs.dev.bad_buffer_addr() {
+            return TestResult::Fail("the chip was not told of its buffers after a resume");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/tpm-ops",
+    smoke_tpm_resume_leaves_a_command_alone
 );
 
 /// Which chips are hwrng sources (Linux `crb_acpi_probe`'s "Disabling

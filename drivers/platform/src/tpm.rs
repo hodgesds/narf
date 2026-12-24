@@ -238,11 +238,14 @@ async fn poll_sleeping_until<F: FnMut() -> bool>(
 /// How a command reaches the chip.
 #[derive(Copy, Clone)]
 pub(crate) enum Wire {
-    /// The host-owned CRB buffers ([`submit_crb_over`]'s contract).
+    /// The host-owned CRB buffers ([`submit_crb_over`]'s contract), and
+    /// their addresses as the chip sees them.
     Crb {
         cmd: SendBufPtr,
+        cmd_dma: u64,
         cmd_len: usize,
         rsp: SendBufPtr,
+        rsp_dma: u64,
         rsp_len: usize,
     },
     /// The TIS data FIFO.
@@ -261,15 +264,32 @@ pub(crate) struct ChipState {
 
 impl ChipState {
     /// Put `cmd` on the wire and wait for the answer, after taking
-    /// back a command that never ended.
+    /// back a command that never ended and, if `buffers_lost`, telling a
+    /// CRB chip where its buffers are.
     async fn transmit<R: CrbRegs>(
         &mut self,
+        buffers_lost: &AtomicBool,
         regs: &R,
         wire: Wire,
         cmd: &[u8],
     ) -> Result<Vec<u8>, TpmError> {
         if self.in_command {
             cancel(regs, wire).await?;
+            self.in_command = false;
+        }
+        match wire {
+            Wire::Crb {
+                cmd_dma,
+                cmd_len,
+                rsp_dma,
+                rsp_len,
+                ..
+            } if buffers_lost.load(Ordering::Acquire) => {
+                crb_request_locality(regs).await?;
+                buffers_lost.store(false, Ordering::Release);
+                crb_program_buffers(regs, cmd_dma, cmd_len as u32, rsp_dma, rsp_len as u32);
+            }
+            _ => {}
         }
         self.in_command = true;
         let resp = match wire {
@@ -278,6 +298,7 @@ impl ChipState {
                 cmd_len,
                 rsp,
                 rsp_len,
+                ..
             } => submit_crb_over(regs, cmd_buf, cmd_len, rsp, rsp_len, cmd).await,
             Wire::Tis => submit_tis_over(regs, cmd).await,
         };
@@ -341,6 +362,9 @@ pub(crate) struct ChipOps {
     suspended: AtomicBool,
     /// `chip->ops == NULL`: `tpm_class_shutdown` ran.
     shut_down: AtomicBool,
+    /// The system slept: a CRB chip may no longer know where its buffers
+    /// are. The next command tells it, once it has the chip.
+    buffers_lost: AtomicBool,
 }
 
 impl ChipOps {
@@ -349,6 +373,7 @@ impl ChipOps {
             state: Mutex::new(ChipState { in_command: false }),
             suspended: AtomicBool::new(false),
             shut_down: AtomicBool::new(false),
+            buffers_lost: AtomicBool::new(false),
         }
     }
 
@@ -370,7 +395,7 @@ impl ChipOps {
         cmd: &[u8],
     ) -> Result<Vec<u8>, TpmError> {
         let mut chip = self.try_get().await?;
-        chip.transmit(regs, wire, cmd).await
+        chip.transmit(&self.buffers_lost, regs, wire, cmd).await
     }
 
     /// `tpm_pm_suspend` (drivers/char/tpm/tpm-interface.c): wait for
@@ -381,7 +406,10 @@ impl ChipOps {
     pub(crate) async fn suspend<R: CrbRegs>(&self, regs: &R, wire: Wire) -> Result<(), TpmError> {
         let mut chip = self.try_get().await?;
         let cmd = narf_tpm::tpm2::shutdown(narf_tpm::tpm2::TPM_SU_STATE);
-        let saved = chip.transmit(regs, wire, &cmd).await.map(drop);
+        let saved = chip
+            .transmit(&self.buffers_lost, regs, wire, &cmd)
+            .await
+            .map(drop);
         self.mark_suspended();
         saved
     }
@@ -392,8 +420,17 @@ impl ChipOps {
         self.suspended.store(true, Ordering::Release);
     }
 
-    /// `tpm_pm_resume`: the firmware has restored the TPM's state.
+    /// `tpm_pm_resume`: the firmware has restored the TPM's state. As in
+    /// Linux no register is touched: a kernel task that the suspend did not
+    /// get the chip from may have a command in progress.
+    ///
+    /// Linux uses the CRB buffers the firmware set up. This driver sets up
+    /// its own, so the chip has to hear of them again: it may have lost
+    /// power, or, after a hibernation, still have the buffers of the kernel
+    /// that restored the image. The next command does that, under the
+    /// mutex.
     pub(crate) fn resume(&self) {
+        self.buffers_lost.store(true, Ordering::Release);
         self.suspended.store(false, Ordering::Release);
     }
 
@@ -420,7 +457,7 @@ impl ChipOps {
             return Err(TpmError::NotPresent);
         }
         let cmd = narf_tpm::tpm2::shutdown(narf_tpm::tpm2::TPM_SU_CLEAR);
-        let resp = chip.transmit(regs, wire, &cmd).await;
+        let resp = chip.transmit(&self.buffers_lost, regs, wire, &cmd).await;
         self.shut_down.store(true, Ordering::Release);
         resp
     }
@@ -548,16 +585,44 @@ pub(crate) fn crb_acquire_and_program<R: CrbRegs>(
     if !granted {
         return Err(TpmError::LocalityTimeout);
     }
-    // The buffer registers are host-programmed (module doc): write
-    // all six. Nothing is read back as a precondition — firmware
-    // leaving them zero is the normal, expected state.
+    crb_program_buffers(regs, cmd_phys, cmd_size, rsp_phys, rsp_size);
+    Ok(())
+}
+
+/// Tell the chip where its buffers are, holding locality 0. The buffer
+/// registers are host-programmed (module doc): write all six. Nothing is
+/// read back as a precondition — firmware leaving them zero is the
+/// normal, expected state.
+fn crb_program_buffers<R: CrbRegs>(
+    regs: &R,
+    cmd_phys: u64,
+    cmd_size: u32,
+    rsp_phys: u64,
+    rsp_size: u32,
+) {
     regs.wr32(REG_CRB_CMD_SIZE, cmd_size);
     regs.wr32(REG_CRB_CMD_LO, cmd_phys as u32);
     regs.wr32(REG_CRB_CMD_HI, (cmd_phys >> 32) as u32);
     regs.wr32(REG_CRB_RSP_SIZE, rsp_size);
     regs.wr32(REG_CRB_RSP_LO, rsp_phys as u32);
     regs.wr32(REG_CRB_RSP_HI, (rsp_phys >> 32) as u32);
-    Ok(())
+}
+
+/// Request locality 0 and wait for the grant: 750 ms, TIMEOUT_A (Linux
+/// `__crb_request_locality`).
+async fn crb_request_locality<R: CrbRegs>(regs: &R) -> Result<(), TpmError> {
+    regs.wr32(REG_LOC_CTRL, LOC_CTRL_REQ_ACCESS);
+    let granted = poll_sleeping_until(
+        || regs.rd32(REG_LOC_STATE) & LOC_STATE_LOC_ASSIGNED != 0,
+        narf_time::Deadline::after_ms(TIMEOUT_A_MS),
+        CRB_REG_POLL_US,
+    )
+    .await;
+    if granted {
+        Ok(())
+    } else {
+        Err(TpmError::LocalityTimeout)
+    }
 }
 
 #[derive(Debug)]
@@ -715,8 +780,10 @@ impl Tpm {
         // chip's mutex, which is what `SendBufPtr` asks for.
         Ok(Wire::Crb {
             cmd: SendBufPtr::new(cmd_buf.cpu_mut_ptr::<u8>()),
+            cmd_dma: cmd_buf.dma_addr().raw(),
             cmd_len: cmd_buf.len(),
             rsp: SendBufPtr::new(rsp_buf.cpu_mut_ptr::<u8>()),
+            rsp_dma: rsp_buf.dma_addr().raw(),
             rsp_len: rsp_buf.len(),
         })
     }
@@ -726,31 +793,6 @@ impl Tpm {
         let wire = self.wire()?;
         let regs = self.regs();
         self.ops.suspend(&regs, wire).await
-    }
-
-    /// Linux `tpm_pm_resume`. Linux uses the CRB buffers the firmware
-    /// set up; this driver sets up its own, so it says again where they
-    /// are: the chip may have lost power, or, after a hibernation, still
-    /// have the buffers of the kernel that restored the image.
-    fn pm_resume(&self) -> Result<(), TpmError> {
-        let told = match (self.cmd_buf.as_ref(), self.rsp_buf.as_ref()) {
-            (Some(cmd_buf), Some(rsp_buf)) => {
-                let regs = self.regs();
-                let told = crb_acquire_and_program(
-                    &regs,
-                    cmd_buf.dma_addr().raw(),
-                    CRB_BUFFER_LEN as u32,
-                    rsp_buf.dma_addr().raw(),
-                    CRB_BUFFER_LEN as u32,
-                    narf_time::Deadline::after_ms(750),
-                );
-                regs.wr32(REG_LOC_CTRL, LOC_CTRL_RELINQUISH);
-                told
-            }
-            _ => Ok(()),
-        };
-        self.ops.resume();
-        told
     }
 
     /// Linux `tpm_class_shutdown`: TPM2_Shutdown(CLEAR), and no
@@ -898,18 +940,7 @@ pub(crate) async fn submit_crb_over<R: CrbRegs>(
     // that lost the grant between commands — a peer locality
     // seized it, or the previous submit released it — is
     // re-acquired here instead of submitting without one.
-    // 750 ms TIMEOUT_A, the same budget the probe's bring-up
-    // uses for the locality grant.
-    regs.wr32(REG_LOC_CTRL, LOC_CTRL_REQ_ACCESS);
-    let granted = poll_sleeping_until(
-        || regs.rd32(REG_LOC_STATE) & LOC_STATE_LOC_ASSIGNED != 0,
-        narf_time::Deadline::after_ms(750),
-        CRB_REG_POLL_US,
-    )
-    .await;
-    if !granted {
-        return Err(TpmError::LocalityTimeout);
-    }
+    crb_request_locality(regs).await?;
     // 1. Set CMD_READY.
     regs.wr32(REG_CRB_CTRL_REQ, CTRL_REQ_CMD_READY);
     // Wait until idle clears (TPM is in command-ready state).
@@ -1555,8 +1586,8 @@ pub fn try_init_default() {
 /// transport (so `/dev/tpm0` writes fail cleanly instead of
 /// submitting to a shut-down TPM), and the devfs nodes. CLEAR is
 /// the power-off form: the machine is going away, so no state is
-/// saved for a resume — the suspend path owns Shutdown(STATE)
-/// (#1003) and never goes through this hook. A refused Shutdown
+/// saved for a resume — Shutdown(STATE) belongs to the chip's
+/// suspend callback ([`TpmPm`]), not to this hook. A refused Shutdown
 /// still unregisters: a shut-down-or-gone TPM must not stay
 /// dispatchable.
 ///
@@ -1603,8 +1634,10 @@ struct TpmPm {
 
 impl DevicePmOps for TpmPm {
     fn suspend(&self) -> Result<(), DevicePmError> {
-        // The tasks are frozen and the hwrng feeder is stopped, so
-        // nobody is in the middle of a command.
+        // The user tasks are frozen and the hwrng feeder is stopped, so
+        // the chip is free. A kernel task that is not frozen may still have
+        // it: if that task is of this CPU, this wait ends at the deadline,
+        // and the task's command goes on after the resume.
         let deadline = narf_time::Deadline::after_ms(CHIP_WAIT_MS);
         let saved = spin_for_chip(self.dev.pm_suspend(), deadline);
         if !matches!(saved, Some(Ok(()))) {
@@ -1619,13 +1652,7 @@ impl DevicePmOps for TpmPm {
     }
 
     fn resume(&self) -> Result<(), DevicePmError> {
-        if let Err(e) = self.dev.pm_resume() {
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::Writer,
-                "  tpm: the command buffers were not set up again: {e:?}"
-            );
-        }
+        self.dev.ops.resume();
         Ok(())
     }
 }

@@ -234,9 +234,10 @@ contract:
 - **System sleep.** The chip is a `narf_power::device_pm` device. Its
   suspend callback takes the mutex, submits `TPM2_Shutdown(STATE)` and
   refuses commands (`NotPresent`) until the resume (`tpm_pm_suspend`,
-  `tpm_pm_resume`), which also programs the CRB buffers again: the chip
-  may have lost them, or have those of the kernel that restored a
-  hibernation image. As in Linux the same callbacks serve suspend to
+  `tpm_pm_resume`). The resume touches no register. The next command
+  programs the CRB buffers again before it goes out: the chip may have
+  lost them, or have those of the kernel that restored a hibernation
+  image. As in Linux the same callbacks serve suspend to
   idle and RAM, hibernation's freeze and poweroff (suspend) and its thaw
   and restore (resume). The image key is sealed after the thaw, while
   the chip is usable; a hibernation that ends in suspend to RAM suspends
