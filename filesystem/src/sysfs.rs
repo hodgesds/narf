@@ -2694,36 +2694,29 @@ fn pci_net_dir(devices: &Arc<Kobject>, parent: &NetPciParent) -> Option<Arc<Kobj
         .and_then(|device| device.get_child("net"))
 }
 
-fn find_net_kobjects(devices: &Arc<Kobject>, name: &str) -> Vec<(Arc<Kobject>, Arc<Kobject>)> {
-    let mut found = Vec::new();
-    if let Some(vnet) = devices
+/// The directories that hold the net devices: `virtual/net`, and `net` of
+/// each PCI function that has one.
+fn net_dirs(devices: &Arc<Kobject>) -> Vec<Arc<Kobject>> {
+    let virtual_net = devices
         .get_child("virtual")
-        .and_then(|virtual_devices| virtual_devices.get_child("net"))
-    {
-        if let Some(kobj) = vnet.get_child(name) {
-            found.push((vnet, kobj));
-        }
+        .and_then(|virtual_devices| virtual_devices.get_child("net"));
+    let mut dirs: Vec<Arc<Kobject>> = virtual_net.into_iter().collect();
+    let hosts = devices.children.lock().clone();
+    for host in hosts.iter().filter(|host| host.name.starts_with("pci")) {
+        let functions = host.children.lock().clone();
+        dirs.extend(functions.iter().filter_map(|dev| dev.get_child("net")));
     }
-    for host_name in devices.child_names() {
-        if !host_name.starts_with("pci") {
-            continue;
-        }
-        let Some(host) = devices.get_child(&host_name) else {
-            continue;
-        };
-        for slot_name in host.child_names() {
-            let Some(net_dir) = host
-                .get_child(&slot_name)
-                .and_then(|device| device.get_child("net"))
-            else {
-                continue;
-            };
-            if let Some(kobj) = net_dir.get_child(name) {
-                found.push((net_dir, kobj));
-            }
-        }
-    }
-    found
+    dirs
+}
+
+fn find_net_kobjects(devices: &Arc<Kobject>, name: &str) -> Vec<(Arc<Kobject>, Arc<Kobject>)> {
+    net_dirs(devices)
+        .into_iter()
+        .filter_map(|dir| {
+            let kobj = dir.get_child(name)?;
+            Some((dir, kobj))
+        })
+        .collect()
 }
 
 fn remove_phy0_if_unused(root: &Arc<Kobject>, devices: &Arc<Kobject>) {
@@ -2922,17 +2915,33 @@ fn publish_net_links(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, name: &str) {
     let Some(links_of) = hook else {
         return;
     };
-    let links = links_of(name);
+    let links: BTreeMap<String, String> = links_of(name).into_iter().collect();
     for old in kobj.symlink_names() {
         let adjacent = old == "master" || old.starts_with("upper_") || old.starts_with("lower_");
-        if adjacent && !links.iter().any(|(link, _)| *link == old) {
+        if adjacent && !links.contains_key(&old) {
             kobj.remove_symlink(&old);
         }
     }
-    let from = kobj.path();
+    if links.is_empty() {
+        return;
+    }
+    // A bond has one link per slave, and interrupts are off here: one pass
+    // over the net devices finds all targets.
+    let mut wanted: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (link, device) in links {
-        if let Some((_, target)) = find_net_kobjects(devices, &device).pop() {
-            kobj.add_symlink(link, relative_path(&from, &target.path()));
+        wanted.entry(device).or_default().push(link);
+    }
+    let from = kobj.path();
+    for dir in net_dirs(devices) {
+        let targets = dir.children.lock().clone();
+        for target in targets {
+            let Some(links) = wanted.get(&target.name) else {
+                continue;
+            };
+            let path = relative_path(&from, &target.path());
+            for link in links {
+                kobj.add_symlink(link.as_str(), path.as_str());
+            }
         }
     }
 }
