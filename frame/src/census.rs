@@ -678,6 +678,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "rtsx",
         "usbfs-devfs",
         "usb-serial-devfs",
+        "usb-bus-pm",
         "usb-serial-pm",
         "usb-ccid-devfs",
         "usb-fp-devfs",

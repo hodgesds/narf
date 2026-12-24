@@ -4123,6 +4123,14 @@ fn amdgpu_suspend_handler() -> Result<(), narf_power::device_pm::DeviceSuspendEr
     if !is_probed() {
         return Ok(());
     }
+    if let Some(intact) = crate::amdgpu_platform::left_on() {
+        // amdgpu_pmops_suspend without s0ix or S3: the device is left alone.
+        return if intact {
+            Ok(())
+        } else {
+            Err(narf_power::device_pm::DeviceSuspendError::Busy)
+        };
+    }
     if !crate::amdgpu_usbc::suspend() {
         return Err(narf_power::device_pm::DeviceSuspendError::Busy);
     }
@@ -4132,9 +4140,8 @@ fn amdgpu_suspend_handler() -> Result<(), narf_power::device_pm::DeviceSuspendEr
     if let Some(Some(m)) = mode {
         *SAVED_MODE.lock() = Some(m);
     }
-    // 2. Tell the SMU to power-gate GFX. PPSMC_MSG_PowerDownGfx is
-    //    stable across Renoir (SMU 12.0) and Phoenix (SMU 13.0.4)
-    //    per crate::amdgpu_smu — no-op return value, void wrapper.
+    // 2. Tell the SMU to power-gate GFX (PPSMC_MSG_PowerDownGfx, whose
+    //    return value is not used).
     //
     //    The PSP TMR is intentionally NOT torn down here: it
     //    survives S3, and tearing it down would force a full
@@ -4142,6 +4149,10 @@ fn amdgpu_suspend_handler() -> Result<(), narf_power::device_pm::DeviceSuspendEr
     //    haven't stashed). Modern AMI BIOSes preserve TMR across
     //    S3 so this is the right shape for the bring-up targets.
     let _ = with_controller(|d| {
+        // PMFW 13.0.4 has no such message: 0x15 is SetSoftMinVcn there.
+        if d.chip.family == Family::Phoenix {
+            return;
+        }
         let mp1_base = match d.mp1_mailbox_base() {
             Some(b) => b,
             None => return,
@@ -4197,6 +4208,9 @@ fn amdgpu_resume_handler() -> Result<(), narf_power::device_pm::DeviceSuspendErr
     // 2. Tell SMU to power-up GFX before DCN re-init touches
     //    display clocks. Inverse of the PowerDownGfx above.
     let _ = with_controller(|d| {
+        if d.chip.family == Family::Phoenix {
+            return None;
+        }
         let mp1_base = d.mp1_mailbox_base()?;
         let mut adapter = SmuRegsAdapter { regs: &d.regs };
         crate::amdgpu_smu::send_message_void(

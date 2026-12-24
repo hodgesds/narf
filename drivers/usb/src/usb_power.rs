@@ -32,8 +32,8 @@
 //! Gaps against Linux (each `// LINUX-GAP` below): "auto" on a HID
 //! device behind a hub is recorded but the pass still leaves the
 //! device running; `persist` is recorded but NARF has no
-//! reset-resume across system sleep, which re-enumerates every
-//! device.
+//! reset-resume across system sleep: a device whose port lost its
+//! power is enumerated again.
 
 use alloc::format;
 use alloc::string::String;
@@ -70,7 +70,9 @@ struct Entry {
     root_port: u8,
     /// Device slot (for remote-wakeup arming on root suspend).
     slot: u8,
-    /// Config `bmAttributes` remote-wakeup bit, when known.
+    /// The device can wake the host (`device_can_wakeup(&udev->dev)`): the
+    /// remote-wakeup bit of its config `bmAttributes`, without
+    /// `USB_QUIRK_IGNORE_REMOTE_WAKEUP`.
     remote_wakeup: bool,
     /// Explicit `control` / `level` choice; `None` keeps NARF's default.
     runtime_auto: Option<bool>,
@@ -159,10 +161,11 @@ pub(crate) fn track(dev: &UsbDev) {
         hub_port,
         root_port: dev.root_port,
         slot: dev.slot,
-        remote_wakeup: dev
-            .configs
-            .first()
-            .is_some_and(|c| c.get(7).is_some_and(|a| a & 0x20 != 0)),
+        remote_wakeup: quirks & crate::usb_quirks::flags::IGNORE_REMOTE_WAKEUP == 0
+            && dev
+                .configs
+                .first()
+                .is_some_and(|c| c.get(7).is_some_and(|a| a & 0x20 != 0)),
         runtime_auto: None,
         delay_ms: AUTOSUSPEND_DELAY_S
             .load(Ordering::Relaxed)
@@ -283,6 +286,24 @@ pub(crate) fn note_root_port_suspend(controller: u8, root_port: u8, suspended: b
         e.suspended = suspended;
         e.since_ns = now;
     }
+}
+
+/// Whether the device in `slot` can wake the host.
+pub(crate) fn can_wakeup(controller: u8, slot: u8) -> bool {
+    DEVICES
+        .lock()
+        .iter()
+        .any(|e| (e.key.0, e.slot) == (controller, slot) && e.remote_wakeup)
+}
+
+/// The hub slot and port that the device in `slot` sits on; `None` on a
+/// root port.
+pub(crate) fn hub_port_of(controller: u8, slot: u8) -> Option<(u8, u8)> {
+    DEVICES
+        .lock()
+        .iter()
+        .find(|e| (e.key.0, e.slot) == (controller, slot))
+        .and_then(|e| e.hub_port)
 }
 
 /// Resume every suspended device of `xhci` whose policy no longer allows

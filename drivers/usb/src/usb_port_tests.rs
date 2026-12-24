@@ -393,6 +393,7 @@ fn smoke_usb_ports_disable_and_walk() -> TestResult {
                 read: 0b1110,
                 powered: 0b0110,
                 over_current: 0b0100,
+                dropped: 0,
             },
         );
         if show(&port(3), "disable") != "1\n" || show(&port(2), "disable") != "0\n" {
