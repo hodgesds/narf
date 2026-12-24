@@ -1509,7 +1509,8 @@ pub struct TaskSpec {
   keeps a burst of siblings spread when earlier children park during setup.
   Core priorities are not read (`update_pick_idlest`: `group_asym_packing` is
   "not used in the slow wakeup path"). A CPU of an isolated partition has no
-  domain: what is forked there starts there.
+  domain: what is forked there starts there. Kernel tasks spawned there start
+  from the rotation's CPU instead, as Linux forks them from `kthreadd`.
   The result is only an `Affinity.preferred` hint; admission, hard affinity,
   CPU lifecycle, and dispatch-time security-state restoration remain
   authoritative.

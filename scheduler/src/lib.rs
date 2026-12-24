@@ -5606,13 +5606,15 @@ pub fn online_cpu_set() -> CpuSet {
 /// soon as it is observed, and normal affinity validation, stealing, and CPU
 /// lifecycle checks remain authoritative when the task is admitted.
 pub fn select_fork_cpu(allowed: CpuSet, first: CpuId) -> Option<CpuId> {
-    select_balanced_cpu(allowed, first, None, None)
+    let here = narf_lib::percpu::current_cpu();
+    select_balanced_cpu(here, allowed, first, None, None)
 }
 
 /// [`select_fork_cpu`] for a task that shares the memory of its parent, which
 /// NUMA balancing prefers to have on `node` (`p->numa_preferred_nid`).
 pub fn select_fork_cpu_near(allowed: CpuSet, first: CpuId, node: Option<u32>) -> Option<CpuId> {
-    select_balanced_cpu(allowed, first, node, None)
+    let here = narf_lib::percpu::current_cpu();
+    select_balanced_cpu(here, allowed, first, node, None)
 }
 
 /// What the task that execs adds to the averages of its CPU.
@@ -5622,11 +5624,12 @@ struct ExecLoad {
     util: u64,
 }
 
-/// Linux `select_task_rq`: [`fork_balance::find_dst_cpu`], and
-/// `select_fallback_rq` when its answer is not allowed. `exec` is the load of
-/// the running task when that task itself is to be placed (`WF_EXEC`).
+/// Linux `select_task_rq`: [`fork_balance::find_dst_cpu`] from the CPU `from`,
+/// and `select_fallback_rq` when its answer is not allowed. `exec` is the load
+/// of the running task when that task itself is to be placed (`WF_EXEC`).
 #[inline(never)]
 fn select_balanced_cpu(
+    from: usize,
     allowed: CpuSet,
     first: CpuId,
     numa_preferred: Option<u32>,
@@ -5642,7 +5645,7 @@ fn select_balanced_cpu(
         topology: topology::current(),
         domain: isolation::balanced(schedulable_cpu_bits(CpuSet::ALL)),
         allowed: allowed.mask(),
-        cpu: here,
+        cpu: from,
         first: first.0 as usize,
         // A child has its parent's policy.
         idle_policy: current_is_sched_idle(here),
@@ -5652,7 +5655,7 @@ fn select_balanced_cpu(
     if eligible.contains(cpu) {
         return Some(CpuId(cpu as u32));
     }
-    fork_balance::fallback_cpu(topology::current(), here, &eligible).map(|cpu| CpuId(cpu as u32))
+    fork_balance::fallback_cpu(topology::current(), from, &eligible).map(|cpu| CpuId(cpu as u32))
 }
 
 /// Linux `sched_exec`: a task that is about to replace its program has the
@@ -5679,7 +5682,7 @@ pub fn sched_exec(node: Option<u32>) -> bool {
     let here = narf_lib::percpu::current_cpu();
     let first = CpuId(here as u32);
     let exec = Some(ExecLoad { load, util });
-    match select_balanced_cpu(affinity.allowed, first, node, exec) {
+    match select_balanced_cpu(here, affinity.allowed, first, node, exec) {
         Some(target) if target != first => stackful::migrate_current(target.0),
         _ => false,
     }
@@ -6428,7 +6431,16 @@ fn target_cpu(spec: &TaskSpec) -> usize {
         if schedulable.count() > 1 {
             let seq = NEXT_KERNEL_CPU.fetch_add(1, Ordering::Relaxed) as usize;
             if let Some(first) = nth_set_cpu(&schedulable, seq) {
-                if let Some(chosen) = select_fork_cpu(spec.affinity.allowed, first) {
+                // Linux forks a kernel thread from `kthreadd`, which keeps off
+                // isolated CPUs. A spawner on one has no domain to search in,
+                // so the search starts from the rotation's CPU.
+                let from = if isolation::is_isolated(here) {
+                    first.0 as usize
+                } else {
+                    here
+                };
+                let allowed = spec.affinity.allowed;
+                if let Some(chosen) = select_balanced_cpu(from, allowed, first, None, None) {
                     return chosen.0 as usize;
                 }
             }

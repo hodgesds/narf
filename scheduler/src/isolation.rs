@@ -194,4 +194,66 @@ mod tests {
         "scheduler/isolation",
         smoke_isolated_cpu_sheds_unbound_kernel_tasks
     );
+
+    /// Kernel tasks spawned on an isolated CPU are spread over the others, not
+    /// all put on the lowest one.
+    fn smoke_isolated_cpu_spreads_the_kernel_tasks_it_spawns() -> TestResult {
+        use core::sync::atomic::Ordering;
+
+        use crate::policy::{cpu_state, CpuState, __test_set_cpu_state};
+        use crate::{Affinity, TaskSpec};
+
+        let me = narf_lib::percpu::current_cpu();
+        crate::__reset_queues_for_test();
+        // Without real other CPUs, pretend that there are two.
+        let fake = !narf_lib::smp::any_ap_ever_online();
+        let states = [1, 2].map(|cpu| cpu_state(CpuId(cpu)));
+        if fake {
+            for cpu in [1, 2] {
+                narf_lib::smp::__test_fake_online(cpu);
+                __test_set_cpu_state(CpuId(cpu), CpuState::Active);
+            }
+        }
+        let others = crate::schedulable_cpu_bits(CpuSet::ALL).without(me);
+        let stealing = crate::STEAL_ENABLED.swap(true, Ordering::AcqRel);
+        set_isolated_cpus(&CpuMask::single(me));
+        // What registration leaves of `TaskSpec::kernel_any`.
+        let spec = TaskSpec {
+            affinity: Affinity {
+                allowed: CpuSet::from_mask(CpuMask::FULL.without(me)),
+                preferred: None,
+            },
+            ..TaskSpec::kernel_any()
+        };
+        let mut chosen = CpuMask::EMPTY;
+        if others.count() >= 2 {
+            for _ in 0..others.count() {
+                chosen.set(crate::target_cpu(&spec));
+            }
+        }
+        set_isolated_cpus(&CpuMask::EMPTY);
+        crate::STEAL_ENABLED.store(stealing, Ordering::Release);
+        if fake {
+            for (cpu, state) in [1, 2].into_iter().zip(states) {
+                narf_lib::smp::mark_offline(cpu);
+                __test_set_cpu_state(CpuId(cpu), state);
+            }
+        }
+        crate::__reset_queues_for_test();
+
+        if others.count() < 2 {
+            return TestResult::Skip("needs two CPUs besides the isolated one");
+        }
+        if chosen.contains(me) {
+            return TestResult::Fail("a kernel task started on an isolated CPU");
+        }
+        if chosen.count() < 2 {
+            return TestResult::Fail("an isolated CPU put all its kernel tasks on one other CPU");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/isolation",
+        smoke_isolated_cpu_spreads_the_kernel_tasks_it_spawns
+    );
 }
