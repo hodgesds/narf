@@ -343,46 +343,62 @@ kernel_test_in!(
     "drivers/wireless/ath9k/rx-ba",
     smoke_ar9285_rx_ba_native_ack_idle_admission_delba_and_cancel_retire_originals
 );
-fn smoke_ar9285_rx_ba_native_invalid_phy_ppdu_tid_and_key_reply_never_seed_context() -> TestResult {
+/// `ath_rx_tasklet` drops a subframe with a CRC error and passes the others: the
+/// MAC has put them into its Block Ack, so the peer repeats only the bad one.
+fn smoke_ar9285_rx_ba_bad_subframe_costs_only_itself() -> TestResult {
     let _policy = ht::tests::Policy::install();
     let mut f = fixture(true, 64);
     begin(&mut f, 15, 1, 64, 0, true);
-    let (wire, expected) = raw(&f, 1, 15, 1, 0x60, None);
-    inject(&f, &wire, AGGR | FIRST | MORE);
+    let (first, first_ethernet) = raw(&f, 1, 15, 1, 0x60, None);
+    let (second, second_ethernet) = raw(&f, 2, 15, 2, 0x60, None);
+    let (third, third_ethernet) = raw(&f, 3, 15, 3, 0x60, None);
+    inject(&f, &first, AGGR | FIRST | MORE);
     let d = f.model.last_rx.get().unwrap();
-    f.model.put(d + 28, 1).unwrap();
-    assert!(f.radio.poll().unwrap().is_empty());
-    inject(&f, &wire, AGGR);
-    assert!(f.radio.poll().unwrap().is_empty());
+    // AR_RxDone and AR_CRCErr without AR_RxFrameOK.
+    f.model.put(d + 48, 5 | AGGR | FIRST | MORE).unwrap();
+    inject(&f, &second, AGGR | MORE);
+    inject(&f, &third, AGGR);
+    if !f.radio.poll().unwrap().is_empty() {
+        return TestResult::Fail("a frame passed the hole that the bad subframe left");
+    }
+    inject(&f, &first, AGGR | FIRST);
+    if f.radio.poll().unwrap() != vec![first_ethernet, second_ethernet, third_ethernet] {
+        return TestResult::Fail("a bad subframe took the rest of its A-MPDU along");
+    }
+    // What arrives while a key reply is out waits for it: mac80211 goes on with
+    // data and with its sessions, and a group key touches neither.
     f.peer.lock().hold_group = true;
     let group = f.peer.lock().group_rekey();
     f.model.inject(&group, 0).unwrap();
     f.radio.poll().unwrap();
-    inject(&f, &wire, AGGR | FIRST | MORE);
+    let (fourth, fourth_ethernet) = raw(&f, 4, 15, 4, 0x60, None);
+    inject(&f, &fourth, AGGR | FIRST | MORE);
     assert!(f.radio.poll().unwrap().is_empty());
     f.model.complete(true).unwrap();
-    f.radio.poll().unwrap();
-    inject(&f, &wire, AGGR);
-    assert!(f.radio.poll().unwrap().is_empty());
-    inject(&f, &wire, AGGR | FIRST);
-    if f.radio.poll().unwrap() != vec![expected] {
-        return TestResult::Fail("closed-port/invalid PHY FIRST seeded native PPDU or advanced PN");
+    if f.radio.poll().unwrap() != vec![fourth_ethernet] {
+        return TestResult::Fail("a frame that came during a key exchange was lost");
     }
-    let (other, _) = raw(&f, 2, 14, 2, 0x60, None);
+    inject(&f, &fourth, AGGR);
+    if !f.radio.poll().unwrap().is_empty() {
+        return TestResult::Fail("a frame that came during a key exchange came twice");
+    }
+    // `ieee80211_rx_reorder_ampdu` without a session: deliver, do not reorder.
+    let (other, ethernet) = raw(&f, 2, 14, 2, 0x60, None);
     inject(&f, &other, AGGR | FIRST | MORE);
-    assert!(f.radio.poll().unwrap().is_empty());
-    let (next, expected) = raw(&f, 2, 15, 2, 0x60, None);
-    inject(&f, &next, AGGR);
-    assert!(f.radio.poll().unwrap().is_empty());
-    inject(&f, &next, AGGR | FIRST);
-    if f.radio.poll().unwrap() != vec![expected] {
-        return TestResult::Fail("foreign TID PPDU context authorized orphan LAST");
+    if f.radio.poll().unwrap() != vec![ethernet] {
+        return TestResult::Fail("aggregated data without a session was dropped");
+    }
+    // Its DELBA goes out behind it.
+    f.radio.poll().unwrap();
+    let delbas = f.peer.lock().delbas.clone();
+    if delbas.len() != 1 || delbas[0][24..30] != [3, 2, 0, 0xe0, 38, 0] {
+        return TestResult::Fail("aggregated data without a session got no DELBA");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/wireless/ath9k/rx-ba",
-    smoke_ar9285_rx_ba_native_invalid_phy_ppdu_tid_and_key_reply_never_seed_context
+    smoke_ar9285_rx_ba_bad_subframe_costs_only_itself
 );
 fn smoke_ar9285_rx_ba_original_full3839_amsdu_normal_and_block_ack_are_ordered_atomically(
 ) -> TestResult {
@@ -425,7 +441,7 @@ kernel_test_in!(
     "drivers/wireless/ath9k/rx-ba",
     smoke_ar9285_rx_ba_original_full3839_amsdu_normal_and_block_ack_are_ordered_atomically
 );
-fn smoke_ar9285_rx_ba_stbc1_whole3839_coding_context_before_original_ccmp() -> TestResult {
+fn smoke_ar9285_rx_ba_stbc1_whole3839_each_subframe_by_its_own_status() -> TestResult {
     let _policy = ht::tests::Policy::install();
     for protected in [false, true] {
         for ack in [0, 0x60] {
@@ -459,19 +475,15 @@ fn smoke_ar9285_rx_ba_stbc1_whole3839_coding_context_before_original_ccmp() -> T
                 return TestResult::Fail("source-backed STBC1 FIRST was not delivered");
             }
             let (fourth, _) = raw(&f, 4, 15, 4, ack, Some(&body));
-            inject(&f, &fourth, AGGR); // Native coding changes inside the PPDU.
-            if !f.radio.poll().unwrap().is_empty() {
-                return TestResult::Fail("mixed STBC coding context reached PN");
-            }
-            inject(&f, &fourth, AGGR); // The rejected member also retired context.
-            f.model.put(f.model.last_rx.get().unwrap() + 28, 8).unwrap();
-            if !f.radio.poll().unwrap().is_empty() {
-                return TestResult::Fail("orphan LAST reused old STBC context");
+            // Linux judges each MPDU by its own status, not by its neighbours.
+            inject(&f, &fourth, AGGR);
+            if f.radio.poll().unwrap() != expected {
+                return TestResult::Fail("a good subframe was dropped for another's coding");
             }
             inject(&f, &fourth, AGGR | FIRST);
             f.model.put(f.model.last_rx.get().unwrap() + 28, 8).unwrap();
-            if f.radio.poll().unwrap() != expected {
-                return TestResult::Fail("mixed/orphan coding committed CCMP PN or BA sequence");
+            if !f.radio.poll().unwrap().is_empty() {
+                return TestResult::Fail("a repeated subframe was delivered twice");
             }
         }
     }
@@ -479,7 +491,7 @@ fn smoke_ar9285_rx_ba_stbc1_whole3839_coding_context_before_original_ccmp() -> T
 }
 kernel_test_in!(
     "drivers/wireless/ath9k/rx-ba",
-    smoke_ar9285_rx_ba_stbc1_whole3839_coding_context_before_original_ccmp
+    smoke_ar9285_rx_ba_stbc1_whole3839_each_subframe_by_its_own_status
 );
 fn smoke_ar9285_rx_ba_native_tu_activity_bar_refresh_and_delba_receipt_are_real() -> TestResult {
     let _policy = ht::tests::Policy::install();
@@ -545,10 +557,57 @@ kernel_test_in!(
     "drivers/wireless/ath9k/rx-ba",
     smoke_ar9285_rx_ba_native_tu_activity_bar_refresh_and_delba_receipt_are_real
 );
+/// mac80211 sends its ADDBA responses, DELBAs and key replies without asking
+/// whether they were acknowledged. The peer repeats what it needs an answer to.
+fn smoke_ar9285_rx_ba_unacknowledged_control_frames_keep_the_link() -> TestResult {
+    let _policy = ht::tests::Policy::install();
+    let mut f = fixture(true, 64);
+    f.peer.lock().hold_ba = true;
+    f.model.inject(&addba(7, 1, 64, 1, false), 0).unwrap();
+    f.radio.poll().unwrap();
+    let (wire, expected) = raw(&f, 1, 7, 1, 0x60, None);
+    inject(&f, &wire, AGGR | FIRST);
+    assert!(f.radio.poll().unwrap().is_empty());
+    f.model.complete(false).unwrap();
+    if f.radio.poll().ok() != Some(vec![expected]) {
+        return TestResult::Fail("an ADDBA response without an ACK ended its session or the link");
+    }
+    f.peer.lock().hold_ba = false;
+    f.peer.lock().hold_delba = true;
+    tick(&f, 2);
+    f.radio.poll().unwrap();
+    if f.peer.lock().delbas.len() != 1 {
+        return TestResult::Fail("an idle session sent no DELBA");
+    }
+    f.model.complete(false).unwrap();
+    if f.radio.poll().is_err() || f.radio.peer().is_none() {
+        return TestResult::Fail("a DELBA without an ACK ended the link");
+    }
+    f.peer.lock().hold_delba = false;
+    f.peer.lock().hold_group = true;
+    let group = f.peer.lock().group_rekey();
+    f.model.inject(&group, 0).unwrap();
+    f.radio.poll().unwrap();
+    f.model.complete(false).unwrap();
+    if f.radio.poll().is_err() || !f.radio.receive_open() {
+        return TestResult::Fail("a key reply without an ACK ended the link");
+    }
+    begin(&mut f, 7, 2, 64, 0, false);
+    let (wire, expected) = raw(&f, 2, 7, 2, 0, None);
+    inject(&f, &wire, 0);
+    if f.radio.poll().unwrap() != vec![expected] {
+        return TestResult::Fail("no new session after control frames without an ACK");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/rx-ba",
+    smoke_ar9285_rx_ba_unacknowledged_control_frames_keep_the_link
+);
 fn smoke_ar9285_rx_ba_native_failed_response_delba_source_and_mutated_receipts_close() -> TestResult
 {
     let _policy = ht::tests::Policy::install();
-    for mode in 0..5 {
+    for mode in 1..5 {
         let mut f = fixture(true, 64);
         let cap = f.model.ba.borrow().as_ref().unwrap().cap;
         f.peer.lock().hold_ba = true;
@@ -570,7 +629,6 @@ fn smoke_ar9285_rx_ba_native_failed_response_delba_source_and_mutated_receipts_c
             .map(|r| (r.bus, r.cpu, r.len))
             .collect::<Vec<_>>();
         match mode {
-            0 => f.model.complete(false).unwrap(),
             1 => {
                 let addr = f.model.word(d + 4).unwrap();
                 let old = f.model.word(addr + 28).unwrap();
@@ -601,16 +659,14 @@ fn smoke_ar9285_rx_ba_native_failed_response_delba_source_and_mutated_receipts_c
             return TestResult::Fail("restored BA policy reopened or released retained owner");
         }
     }
-    for fault in 0..3 {
+    for fault in 1..3 {
         let mut f = fixture(true, 64);
         begin(&mut f, 7, 1, 64, 1, false);
         f.peer.lock().hold_delba = true;
         tick(&f, 2);
         f.radio.poll().unwrap();
         assert!(!f.peer.lock().delbas.is_empty());
-        if fault == 0 {
-            f.model.complete(false).unwrap();
-        } else if fault == 1 {
+        if fault == 1 {
             f.model.ba.borrow().as_ref().unwrap().cap.revoke();
         } else {
             f.model.allowed.set(false);
@@ -625,12 +681,11 @@ kernel_test_in!(
     "drivers/wireless/ath9k/rx-ba",
     smoke_ar9285_rx_ba_native_failed_response_delba_source_and_mutated_receipts_close
 );
-fn smoke_ar9285_rx_ba_native_foreign_malformed_addba_and_unnegotiated_amsdu_stay_closed(
-) -> TestResult {
+fn smoke_ar9285_rx_ba_native_foreign_malformed_addba_stay_closed() -> TestResult {
     let _policy = ht::tests::Policy::install();
     let mut f = fixture(true, 64);
     let valid = addba(3, 1, 64, 0, false);
-    for (at, mask) in [(4, 2), (10, 2), (16, 2), (22, 1), (27, 2), (31, 1)] {
+    for (at, mask) in [(4, 2), (10, 2), (16, 2), (22, 1)] {
         let mut bad = valid.clone();
         bad[at] ^= mask;
         let n = f.model.transmitted.borrow().len();
@@ -649,24 +704,177 @@ fn smoke_ar9285_rx_ba_native_foreign_malformed_addba_and_unnegotiated_amsdu_stay
         return TestResult::Fail("HT buffer>64 did not receive real decline");
     }
     begin(&mut f, 3, 1, 64, 0, false);
-    let (body, _) = ht::tests::aggregate_body(OWN);
-    let (bad, _) = raw(&f, 1, 3, 1, 0x60, Some(&body));
-    inject(&f, &bad, AGGR | FIRST);
-    if !f.radio.poll().unwrap().is_empty() {
-        return TestResult::Fail("A-MSDU inside AMPDU bypassed actual ADDBA negotiation");
+    // mac80211 does not hold the peer to the A-MSDU bit of the agreement.
+    let (body, frames) = ht::tests::aggregate_body(OWN);
+    let (aggregate, _) = raw(&f, 1, 3, 1, 0x60, Some(&body));
+    inject(&f, &aggregate, AGGR | FIRST);
+    if f.radio.poll().unwrap() != frames {
+        return TestResult::Fail("an A-MSDU inside an A-MPDU was dropped");
     }
-    let (valid, expected) = raw(&f, 1, 3, 1, 0x60, None);
+    let (valid, expected) = raw(&f, 2, 3, 2, 0x60, None);
     inject(&f, &valid, AGGR | FIRST);
     if f.radio.poll().unwrap() != vec![expected] {
-        return TestResult::Fail("unnegotiated subframe drop advanced sequence/PN");
+        return TestResult::Fail("the frame after an A-MSDU was dropped");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/wireless/ath9k/rx-ba",
-    smoke_ar9285_rx_ba_native_foreign_malformed_addba_and_unnegotiated_amsdu_stay_closed
+    smoke_ar9285_rx_ba_native_foreign_malformed_addba_stay_closed
 );
-fn smoke_ar9285_rx_ba_pending_first_burst_delba_and_key_epoch_drop_opaque_stage() -> TestResult {
+/// `__ieee80211_start_rx_ba_session`, `ieee80211_rx_h_ctrl` and the start of
+/// `ieee80211_sta_manage_reorder_buf`.
+fn smoke_ar9285_rx_ba_repeats_replacement_and_refusals() -> TestResult {
+    let _policy = ht::tests::Policy::install();
+    let mut f = fixture(true, 64);
+    begin(&mut f, 5, 1, 64, 0, false);
+    let (before, before_ethernet) = raw(&f, 0, 5, 1, 0, None);
+    inject(&f, &before, 0);
+    if f.radio.poll().unwrap() != vec![before_ethernet] {
+        return TestResult::Fail("a frame from before the session was dropped");
+    }
+    let (first, first_ethernet) = raw(&f, 1, 5, 2, 0, None);
+    let (second, second_ethernet) = raw(&f, 2, 5, 3, 0, None);
+    inject(&f, &second, 0);
+    assert!(f.radio.poll().unwrap().is_empty());
+    // The same token, sent again and with an ADDBA Extension element.
+    let mut again = addba(5, 1, 64, 0, false);
+    again[1] = 8;
+    again[22] = 0x10; // The first copy of this one was lost.
+    again.extend_from_slice(&[159, 1, 1]);
+    f.model.inject(&again, 0).unwrap();
+    f.radio.poll().unwrap();
+    f.radio.poll().unwrap();
+    if f.peer.lock().ba_accepts.len() != 2 {
+        return TestResult::Fail("a repeated request got no answer");
+    }
+    inject(&f, &first, 0);
+    if f.radio.poll().unwrap() != vec![first_ethernet, second_ethernet] {
+        return TestResult::Fail("a repeated request lost the frame that was held");
+    }
+    let mut delayed = addba(3, 1, 64, 0, false);
+    delayed[27] &= !2;
+    for (bytes, answer) in [
+        (addba(5, 1, 64, 100, false), [12, 37]),
+        (delayed, [10, 38]),
+        (addba(3, 1, 65, 0, false), [10, 38]),
+    ] {
+        f.model.inject(&bytes, 0).unwrap();
+        f.radio.poll().unwrap();
+        f.radio.poll().unwrap();
+        let decline = f.peer.lock().declines.last().cloned();
+        if decline.is_none_or(|b| b[26..28] != answer) {
+            return TestResult::Fail("a refused request got another status than in mac80211");
+        }
+    }
+    // Another token replaces the session and its window.
+    let mut other = addba(5, 100, 64, 0, false);
+    other[26] = 99;
+    f.model.inject(&other, 0).unwrap();
+    f.radio.poll().unwrap();
+    f.radio.poll().unwrap();
+    let accepted = f.peer.lock().ba_accepts.last().cloned();
+    let (next, ethernet) = raw(&f, 100, 5, 4, 0, None);
+    inject(&f, &next, 0);
+    if accepted.is_none_or(|b| b[26..29] != [99, 0, 0]) || f.radio.poll().unwrap() != vec![ethernet]
+    {
+        return TestResult::Fail("a new token did not replace the live session");
+    }
+    // A BlockAckReq without a session gets one DELBA, reason 38.
+    for _ in 0..2 {
+        f.model.inject(&bar(3, 5), 0).unwrap();
+        for _ in 0..3 {
+            f.radio.poll().unwrap();
+        }
+    }
+    let delbas = f.peer.lock().delbas.clone();
+    if delbas.len() != 1 || delbas[0][24..30] != [3, 2, 0, 0x30, 38, 0] {
+        return TestResult::Fail("a BlockAckReq without a session was not refused once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/rx-ba",
+    smoke_ar9285_rx_ba_repeats_replacement_and_refusals
+);
+/// A fragmented frame ends its TID's session and is lost. The next one passes.
+fn smoke_ar9285_rx_ba_fragments_are_put_together() -> TestResult {
+    let _policy = ht::tests::Policy::install();
+    let mut f = fixture(false, 64);
+    begin(&mut f, 5, 1, 64, 0, false);
+    for n in 1..=2u16 {
+        let (wire, ethernet) = raw(&f, n, 5, u64::from(n), 0, None);
+        let (mut first, mut last) = (wire[..46].to_vec(), wire[..26].to_vec());
+        first[1] |= 4;
+        last[22] |= 1;
+        last.extend_from_slice(&wire[46..]);
+        inject(&f, &first, 0);
+        inject(&f, &last, 0);
+        let mut received = f.radio.poll().unwrap();
+        for _ in 0..3 {
+            received.extend(f.radio.poll().unwrap());
+        }
+        let expected = if n == 1 { Vec::new() } else { vec![ethernet] };
+        if received != expected {
+            return TestResult::Fail("fragments and the session differ from mac80211");
+        }
+    }
+    let delbas = f.peer.lock().delbas.clone();
+    if delbas.len() != 1 || delbas[0][24..30] != [3, 2, 0, 0x50, 38, 0] {
+        return TestResult::Fail("a fragment did not end its session with one DELBA");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/rx-ba",
+    smoke_ar9285_rx_ba_fragments_are_put_together
+);
+/// mac80211 has the session before the answer to its ADDBA is out, so a later
+/// fragment ends it then too, and never passes what came before it.
+fn smoke_ar9285_rx_ba_later_fragment_ends_a_proposal_in_order() -> TestResult {
+    let _policy = ht::tests::Policy::install();
+    let mut f = fixture(false, 64);
+    f.peer.lock().hold_ba = true;
+    f.model.inject(&addba(5, 1, 64, 0, false), 0).unwrap();
+    f.radio.poll().unwrap();
+    let (whole, ethernet) = raw(&f, 1, 5, 1, 0, None);
+    inject(&f, &whole, 0);
+    let mut expected = vec![ethernet];
+    let mut early = f.radio.poll().unwrap();
+    // The first fragmented frame loses its later piece, the next one passes.
+    for n in 2..=3u16 {
+        let (wire, ethernet) = raw(&f, n, 5, u64::from(n), 0, None);
+        let (mut first, mut last) = (wire[..46].to_vec(), wire[..26].to_vec());
+        first[1] |= 4;
+        last[22] |= 1;
+        last.extend_from_slice(&wire[46..]);
+        inject(&f, &first, 0);
+        inject(&f, &last, 0);
+        early.extend(f.radio.poll().unwrap());
+        if n == 3 {
+            expected.push(ethernet);
+        }
+    }
+    if !early.is_empty() {
+        return TestResult::Fail("data of a proposed session passed the answer to its ADDBA");
+    }
+    f.peer.lock().hold_ba = false;
+    f.model.complete(true).unwrap();
+    let mut received = f.radio.poll().unwrap();
+    for _ in 0..3 {
+        received.extend(f.radio.poll().unwrap());
+    }
+    let delbas = f.peer.lock().delbas.clone();
+    if received != expected || delbas.len() != 1 || delbas[0][24..30] != [3, 2, 0, 0x50, 38, 0] {
+        return TestResult::Fail("a later fragment did not end the proposed session in order");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/rx-ba",
+    smoke_ar9285_rx_ba_later_fragment_ends_a_proposal_in_order
+);
+fn smoke_ar9285_rx_ba_pending_first_burst_delba_drops_and_group_key_keeps() -> TestResult {
     let _policy = ht::tests::Policy::install();
     for key_change in [false, true] {
         let mut f = fixture(true, 64);
@@ -683,16 +891,17 @@ fn smoke_ar9285_rx_ba_pending_first_burst_delba_and_key_epoch_drop_opaque_stage(
             assert!(f.radio.poll().unwrap().is_empty());
             f.model.complete(true).unwrap();
             if !f.radio.poll().unwrap().is_empty() || f.peer.lock().group_replies != 1 {
-                return TestResult::Fail("key marker authenticated/published stale proposal stage");
+                return TestResult::Fail("staged data did not wait for the group key reply");
             }
             f.model.complete(true).unwrap();
-            assert!(f.radio.poll().unwrap().is_empty());
-            let (fresh, _) = raw(&f, 2, 15, 1, 0x60, None);
-            inject(&f, &fresh, AGGR | FIRST);
+            // mac80211 keeps its sessions, and what they hold, over a group key.
             if f.radio.poll().unwrap() != vec![expected] {
-                return TestResult::Fail(
-                    "retired stage consumed sequence/PN across current group key epoch",
-                );
+                return TestResult::Fail("a group key exchange lost the data of a new session");
+            }
+            let (fresh, next) = raw(&f, 2, 15, 2, 0x60, None);
+            inject(&f, &fresh, AGGR | FIRST);
+            if f.radio.poll().unwrap() != vec![next] {
+                return TestResult::Fail("a group key exchange ended a new session");
             }
         } else {
             f.model.inject(&peer_delba(15), 0).unwrap();
@@ -717,7 +926,7 @@ fn smoke_ar9285_rx_ba_pending_first_burst_delba_and_key_epoch_drop_opaque_stage(
 }
 kernel_test_in!(
     "drivers/wireless/ath9k/rx-ba",
-    smoke_ar9285_rx_ba_pending_first_burst_delba_and_key_epoch_drop_opaque_stage
+    smoke_ar9285_rx_ba_pending_first_burst_delba_drops_and_group_key_keeps
 );
 fn smoke_ar9285_rx_ba_current_recipient_session_preserves_native_group_key_path() -> TestResult {
     let _policy = ht::tests::Policy::install();
@@ -908,6 +1117,17 @@ fn smoke_ar9285_rx_ba_delba_keeps_the_frames_ahead_of_it() -> TestResult {
     inject(&f, &later, 0);
     if f.radio.poll().unwrap() != vec![ethernet] {
         return TestResult::Fail("the DELBA did not end the session");
+    }
+    // The access point missed the ACK and sends a frame again. Without crypto
+    // only the sequence number tells.
+    let mut open = fixture(false, 64);
+    let (mut wire, ethernet) = raw(&open, 9, 5, 3, 0, None);
+    inject(&open, &wire, 0);
+    let first = open.radio.poll().unwrap();
+    wire[1] |= 8;
+    inject(&open, &wire, 0);
+    if first != vec![ethernet] || !open.radio.poll().unwrap().is_empty() {
+        return TestResult::Fail("a retransmitted frame was not delivered exactly once");
     }
     TestResult::Pass
 }

@@ -27,7 +27,8 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
-use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat};
+use narf_filesystem::write_count::WriteCount;
+use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat, SuperActive};
 use narf_lib::sync::IrqSafeSpinLock;
 
 pub mod locks;
@@ -138,6 +139,10 @@ pub(crate) struct OpenFileDescription {
     /// `*at` syscall's directory, the inotify/fanotify close event `__fput`
     /// sends (`fsnotify_close`).
     name: IrqSafeSpinLock<Option<names::FileName>>,
+    /// The file is open for writing (`FMODE_WRITER`), or it is the one that a
+    /// program runs from: until the last use of the description is gone. Before
+    /// the superblock, as it holds the inode.
+    write_count: Option<Arc<WriteCount>>,
     /// The active reference on the superblock of the mount the file was
     /// opened through — Linux's `file::f_path.mnt`, whose reference keeps a
     /// lazily detached mount, and so its superblock, alive until `__fput`
@@ -264,14 +269,43 @@ pub(crate) type Description = Arc<OpenFileDescription>;
 
 /// An open file that no descriptor leads to: the one a program runs from
 /// (`mm->exe_file`). It has no name until it is bound to one, and like an
-/// `O_PATH` file it sends no close event.
-pub(crate) fn open_without_descriptor(ops: &Arc<dyn FileOps>) -> Description {
-    FdTable::new_description(&FdEntry {
+/// `O_PATH` file it sends no close event. `run` is what [`deny_write_access`]
+/// said of it.
+pub(crate) fn open_without_descriptor(
+    ops: &Arc<dyn FileOps>,
+    run: Option<Arc<WriteCount>>,
+) -> Description {
+    let entry = FdEntry {
         ops: Arc::clone(ops),
         offset: 0,
         flags: 0,
         status_flags: O_PATH,
-    })
+    };
+    FdTable::description_with(&entry, 0, run)
+}
+
+/// `get_write_access` of the file `ops` on the superblock `active`: `ETXTBSY` (a
+/// positive errno) while it runs. The file counts as open for writing until what
+/// this returns is dropped.
+#[inline(never)]
+pub(crate) fn get_write_access(
+    ops: &Arc<dyn FileOps>,
+    active: Option<&SuperActive>,
+) -> Result<Option<Arc<WriteCount>>, i64> {
+    let count = WriteCount::writer(ops, active).map_err(|_| crate::errno::ETXTBSY)?;
+    Ok(count.map(Arc::new))
+}
+
+/// `deny_write_access`, as [`get_write_access`] for a file that is to run:
+/// `ETXTBSY` while it is open for writing, as an active swap file is.
+#[inline(never)]
+pub(crate) fn deny_write_access(
+    ops: &Arc<dyn FileOps>,
+    active: Option<&SuperActive>,
+) -> Result<Option<Arc<WriteCount>>, i64> {
+    crate::handlers::swapfile_check(&**ops)?;
+    let count = WriteCount::runner(ops, active).map_err(|_| crate::errno::ETXTBSY)?;
+    Ok(count.map(Arc::new))
 }
 
 const APPEND_LOCK_SHARDS: usize = 64;
@@ -293,11 +327,15 @@ fn append_lock_index(ops: &Arc<dyn FileOps>) -> usize {
 }
 
 impl OpenFileDescription {
+    /// What a lock on `ops`, the file that this description has open, is on.
+    pub(crate) fn lock_key(&self, ops: &Arc<dyn FileOps>) -> locks::FileKey {
+        locks::FileKey::of(ops, self.mount_reference().as_ref())
+    }
+
     /// This description is about to ask for a lock of its own on `file`, the
     /// file it has open, so its last close has to look for one.
     ///
-    /// The key of an overlay file changes when it is copied up. A lock under
-    /// the old key is one that nobody would find again, so it goes.
+    /// A description has one file, so the key is the one from last time.
     pub(crate) fn note_lock(&self, file: locks::FileKey) {
         let previous = self.locked_file.lock().replace(file);
         if let Some(previous) = previous.filter(|previous| *previous != file) {
@@ -333,6 +371,12 @@ impl OpenFileDescription {
     /// (`vma->vm_file`) or an executable (`mm->exe_file`).
     pub(crate) fn mount_reference(&self) -> Option<Arc<narf_filesystem::SuperActive>> {
         self.mount.lock().clone()
+    }
+
+    /// What makes the file count as open for writing, for a mapping of it to hold
+    /// as well (`vma->vm_file`).
+    pub(crate) fn write_count(&self) -> Option<Arc<WriteCount>> {
+        self.write_count.clone()
     }
 
     /// The `s_flags` of the superblock this file was opened through
@@ -872,12 +916,18 @@ impl FdTable {
         Some(candidate)
     }
 
-    fn install_reserved(&mut self, fd: u32, entry: FdEntry, landlock_denied: u32) -> bool {
+    fn install_reserved(
+        &mut self,
+        fd: u32,
+        entry: FdEntry,
+        landlock_denied: u32,
+        writer: Option<Arc<WriteCount>>,
+    ) -> bool {
         if !self.reserved.contains(&fd) || self.slots.get(fd as usize).is_some_and(Option::is_some)
         {
             return false;
         }
-        let description = Self::restricted_description(&entry, landlock_denied);
+        let description = Self::description_with(&entry, landlock_denied, writer);
         self.set_with_description(fd, entry, description);
         true
     }
@@ -892,7 +942,7 @@ impl FdTable {
         for (fd, entry, landlock_denied) in entries {
             let removed = self.reserved.remove(&fd);
             debug_assert!(removed);
-            let description = Self::restricted_description(&entry, landlock_denied);
+            let description = Self::description_with(&entry, landlock_denied, None);
             self.set_with_description(fd, entry, description);
         }
         true
@@ -907,12 +957,16 @@ impl FdTable {
     }
 
     fn new_description(entry: &FdEntry) -> Description {
-        Self::restricted_description(entry, 0)
+        Self::description_with(entry, 0, None)
     }
 
     /// The description of a file whose opener lacked the Landlock rights
-    /// `landlock_denied`.
-    fn restricted_description(entry: &FdEntry, landlock_denied: u32) -> Description {
+    /// `landlock_denied`, and which counts as `write_count` says.
+    fn description_with(
+        entry: &FdEntry,
+        landlock_denied: u32,
+        write_count: Option<Arc<WriteCount>>,
+    ) -> Description {
         Arc::new(OpenFileDescription {
             state: IrqSafeSpinLock::new(OpenFileState {
                 offset: entry.offset,
@@ -939,6 +993,7 @@ impl FdTable {
             signal_domain: IrqSafeSpinLock::new(None),
             cred: IrqSafeSpinLock::new(None),
             locked_file: IrqSafeSpinLock::new(None),
+            write_count,
             dir_stream: narf_filesystem::DirStream::new(),
         })
     }
@@ -1445,9 +1500,21 @@ pub(crate) struct FdReservation {
     fd: u32,
     active: bool,
     landlock_denied: u32,
+    writer: Option<Arc<WriteCount>>,
 }
 
 impl FdReservation {
+    /// `do_dentry_open`: the file `ops` on the superblock `active` is being opened
+    /// for writing ([`get_write_access`]).
+    pub(crate) fn get_write_access(
+        &mut self,
+        ops: &Arc<dyn FileOps>,
+        active: Option<Arc<SuperActive>>,
+    ) -> Result<(), i64> {
+        self.writer = get_write_access(ops, active.as_deref())?;
+        Ok(())
+    }
+
     /// The file to be installed is one that Landlock does not allow these
     /// rights on ([`OpenFileDescription::landlock_denies`]).
     pub(crate) fn deny_landlock(&mut self, rights: u32) {
@@ -1463,7 +1530,7 @@ impl FdReservation {
 
     pub(crate) fn install(mut self, entry: FdEntry) -> Option<u32> {
         let installed = with_table(self.task_id, |table| {
-            table.install_reserved(self.fd, entry, self.landlock_denied)
+            table.install_reserved(self.fd, entry, self.landlock_denied, self.writer.take())
         })
         .unwrap_or(false);
         if installed {
@@ -1492,6 +1559,7 @@ pub(crate) fn reserve(task_id: u64) -> Option<FdReservation> {
         fd,
         active: true,
         landlock_denied: 0,
+        writer: None,
     })
 }
 
@@ -1664,8 +1732,9 @@ unsafe fn write_user_termios2(uptr: u64, src: [u8; 60]) -> Result<(), FsError> {
     unsafe { crate::handlers::copy_to_user(uptr, &k) }.map_err(|_| FsError::BadAddress)
 }
 
-/// The boot console behind fd 0/1/2: `/dev/console`, i.e. the tty the
-/// kernel command line's last `console=` names (`ttyS0` or the VT). Stateless:
+/// The boot console behind fd 0/1/2: `/dev/console` as it was at boot, i.e. the
+/// tty the kernel command line's last `console=` names (`ttyS0` or a VT; VT 1
+/// for `tty0`), whatever VT is in the foreground later. Stateless:
 /// that tty's terminal attributes (termios, winsize) and job-control
 /// foreground pgrp live in its `narf_filesystem::console_tty` port, shared
 /// with `/dev/console` (`DevConsole`) and the port's own node. A `tcsetpgrp`
@@ -1686,7 +1755,7 @@ pub fn console_input_ready(tty_id: u32) -> bool {
 
 /// The tty behind fd 0/1/2.
 fn console_port() -> &'static narf_filesystem::console_tty::TtyPort {
-    narf_filesystem::console_tty::console()
+    narf_filesystem::console_tty::boot_console()
 }
 
 /// `/dev/console`'s device number, `MKDEV(TTYAUX_MAJOR, 1)` in Linux's
@@ -1756,8 +1825,7 @@ pub const TCSBRK: u32 = 0x5409;
 /// control on the singleton console — accepted as a no-op.
 pub const TCXONC: u32 = 0x540A;
 /// `ioctl(fd, TCFLSH, int)` — flush pending input/output (tcflush).
-/// Best-effort: input is drained through the shared discipline; output
-/// is unbuffered, so this succeeds without further work.
+/// Output is unbuffered, so only the input has anything to flush.
 pub const TCFLSH: u32 = 0x540B;
 /// `ioctl(fd, TIOCGWINSZ, &winsize)` — query window dimensions.
 pub const TIOCGWINSZ: u32 = 0x5413;
@@ -1780,7 +1848,7 @@ pub const KDSKBMODE: u32 = 0x4B45;
 /// no VT kbrequest source to route through it).
 pub const KDSIGACCEPT: u32 = 0x4B4E;
 /// `ioctl(fd, KDGETMODE, &int)` — query the VT graphics/text mode. agetty
-/// on a Linux VT probes this; NARF has no VT, so it reports `KD_TEXT` (0).
+/// on a Linux VT probes this.
 pub const KDGETMODE: u32 = 0x4B3B;
 /// `ioctl(fd, VT_OPENQRY, &int)` — first free VT index, forwarded to the
 /// VT layer like the other VT ioctls on this fd (see `ConsoleFile::ioctl`).
@@ -1809,9 +1877,9 @@ pub struct Winsize {
     pub ws_ypixel: u16,
 }
 
-/// Query the console window size. fd 0/1/2 and `/dev/console` share the
-/// one `console_tty` winsize, so a TIOCSWINSZ through either is visible to
-/// both, and both follow the framebuffer console's text grid.
+/// Query the console window size: that of its `console_tty` port, which
+/// `/dev/console` shares, so a TIOCSWINSZ through either is visible to both. A
+/// VT's follows the framebuffer console's text grid.
 pub fn console_winsize() -> Winsize {
     let ws = console_port().winsize();
     Winsize {
@@ -1955,8 +2023,8 @@ impl FileOps for ConsoleFile {
     fn tty_fg_pgrp(&self) -> Option<u64> {
         Some(console_port().fg_pgrp())
     }
-    fn tty_acquire_controlling(&self, _arg: usize, readable: bool) -> Result<bool, FsError> {
-        narf_filesystem::console_tty::tiocsctty(console_port(), readable)?;
+    fn tty_acquire_controlling(&self, arg: usize, readable: bool) -> Result<bool, FsError> {
+        narf_filesystem::console_tty::tiocsctty(console_port(), arg, readable)?;
         Ok(true)
     }
     /// Job control: TOSTOP from the shared console termios.
@@ -1986,6 +2054,9 @@ impl FileOps for ConsoleFile {
                 // and /dev/console alike.
                 // SAFETY: `arg` is the validated user `struct termios *`.
                 let raw = unsafe { read_user_termios(arg as u64)? };
+                if cmd == TCSETSF {
+                    console_port().flush_input();
+                }
                 console_port().set_termios(raw);
                 Ok(0)
             }
@@ -1998,6 +2069,9 @@ impl FileOps for ConsoleFile {
             TCSETS2 | TCSETSW2 | TCSETSF2 => {
                 // SAFETY: `arg` is the validated user `struct termios2 *`.
                 let raw = unsafe { read_user_termios2(arg as u64)? };
+                if cmd == TCSETSF2 {
+                    console_port().flush_input();
+                }
                 console_port().set_termios(raw);
                 Ok(0)
             }
@@ -2006,7 +2080,7 @@ impl FileOps for ConsoleFile {
                 // Needed after setsid() (which detaches): a getty/login that
                 // claims the console as its session's ctty records it here so
                 // the job-control SIGTTIN/SIGTTOU check recognises it.
-                narf_filesystem::console_tty::tiocsctty(console_port(), true)?;
+                narf_filesystem::console_tty::tiocsctty(console_port(), arg, true)?;
                 Ok(0)
             }
             TIOCNOTTY => {
@@ -2045,6 +2119,9 @@ impl FileOps for ConsoleFile {
                 // malformed queue selector had flushed something.
                 if arg > 2 {
                     return Err(FsError::InvalidData);
+                }
+                if arg != 1 {
+                    console_port().flush_input();
                 }
                 Ok(0)
             }
@@ -2154,28 +2231,23 @@ impl FileOps for ConsoleFile {
                 console_port().set_fg_pgrp(pgrp);
                 Ok(0)
             }
-            KDSIGACCEPT => {
-                // No VT kbrequest source to route a signal through — accept
-                // and no-op so systemd's early-init arming step succeeds
-                // instead of logging "Inappropriate ioctl for device".
-                Ok(0)
-            }
+            // systemd arms this in early init.
+            KDSIGACCEPT => narf_filesystem::console_tty::kdsigaccept(console_port(), arg),
             KDSKBMODE => {
                 // `vt_do_kdskbmode` on the console's VT (the active one),
                 // sharing state with `/dev/ttyN`: one of the five modes, else
-                // -EINVAL; `perm` required (CAP_SYS_TTY_CONFIG here — see
-                // `devfs_vt`'s LINUX-GAP).
-                if !narf_filesystem::caller_capable(26) {
+                // -EINVAL; `perm` required.
+                if !narf_filesystem::console_tty::vt_perm(console_port()) {
                     return Err(FsError::OperationNotPermitted);
                 }
-                narf_filesystem::vt::set_kbd_mode(narf_filesystem::vt::active_vt(), arg as u32)
+                narf_filesystem::vt::set_kbd_mode(console_port().ioctl_vt(), arg as u32)
                     .map(|()| 0)
                     .map_err(|()| FsError::InvalidData)
             }
             KDGKBMODE => {
                 // `vt_do_kdgkbmode` for the console's VT. This used to report
                 // 0 — which is `K_RAW`, not `K_XLATE`. `arg` is an `int *`.
-                let mode = narf_filesystem::vt::kbd_mode(narf_filesystem::vt::active_vt()) as i32;
+                let mode = narf_filesystem::vt::kbd_mode(console_port().ioctl_vt()) as i32;
                 let bytes = mode.to_le_bytes();
                 // SAFETY: `copy_to_user` validates `arg` as a user address
                 // through the SMAP window; the length is the fixed 4-byte
@@ -2187,9 +2259,12 @@ impl FileOps for ConsoleFile {
                 Ok(0)
             }
             KDGETMODE => {
-                // VT graphics/text mode. No VT layer → always text (`KD_TEXT`
-                // = 0). `arg` is an `int *` out-parameter.
-                let bytes = 0i32.to_le_bytes();
+                // `vc->vc_mode`; text on a UART. `arg` is an `int *`
+                // out-parameter.
+                let mode = console_port()
+                    .vt()
+                    .map_or(narf_filesystem::vt::KD_TEXT, narf_filesystem::vt::kd_mode);
+                let bytes = (mode as i32).to_le_bytes();
                 // SAFETY: `copy_to_user` validates `arg` through the SMAP
                 // window; the length is the fixed 4-byte `int` encoding.
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &bytes) }.is_err() {
@@ -2197,18 +2272,29 @@ impl FileOps for ConsoleFile {
                 }
                 Ok(0)
             }
-            // ── VT layer (logical, single-console) ───────────────────
+            narf_filesystem::devfs_pty::KDSETMODE => {
+                let Some(vt) = console_port().vt() else {
+                    return Err(FsError::Unsupported);
+                };
+                if !narf_filesystem::console_tty::vt_perm(console_port()) {
+                    return Err(FsError::OperationNotPermitted);
+                }
+                let mode = u32::try_from(arg).map_err(|_| FsError::InvalidData)?;
+                narf_filesystem::vt::set_kd_mode(vt, mode)
+                    .map(|()| 0)
+                    .map_err(|()| FsError::InvalidData)
+            }
+            // ── VT layer ─────────────────────────────────────────────
             // fds 0/1/2 ARE /dev/console, so the VT ioctls forward to the
             // VT layer exactly as the devfs console node does (#2137):
-            // the switch is a logical operation (`vt::activate` only flips
-            // the active-VT number and notifies), no UART hardware is
-            // involved, and the per-fd ops apply to the active VT — "the
-            // current console". The old arm answered all of these -ENOTTY
+            // no UART hardware is involved in a switch, and the per-fd ops
+            // apply to the console's own VT, or to the active one when the
+            // console is the UART. The old arm answered all of these -ENOTTY
             // on the grounds that NARF had no VT layer; the layer is real
             // now (modes, controllers, sysfs `tty0/active`), so the
             // rejection only stranded VT switching from the serial console.
             VT_OPENQRY => {
-                // Lowest free VT the DM will run its session on (or -1).
+                // The lowest VT that nobody has open, or -1.
                 let n = narf_filesystem::vt::openqry()
                     .map(|n| n as i32)
                     .unwrap_or(-1);
@@ -2223,9 +2309,7 @@ impl FileOps for ConsoleFile {
             }
             VT_GETSTATE => {
                 let active = narf_filesystem::vt::active_vt() as u16;
-                // v_state is a bitmask of in-use VTs; logind only reads
-                // v_active, so a minimal mask (active VT + VT1) is enough.
-                let state = (1u16 << active.min(15)) | 0x0002;
+                let state = narf_filesystem::vt::in_use_mask();
                 let mut bytes = [0u8; 6];
                 bytes[0..2].copy_from_slice(&active.to_le_bytes());
                 bytes[2..4].copy_from_slice(&0u16.to_le_bytes());
@@ -2240,7 +2324,7 @@ impl FileOps for ConsoleFile {
                 Ok(0)
             }
             VT_ACTIVATE => {
-                if !narf_filesystem::console_tty::may_switch_vt(console_port()) {
+                if !narf_filesystem::console_tty::vt_perm(console_port()) {
                     return Err(FsError::OperationNotPermitted);
                 }
                 let target = u32::try_from(arg).map_err(|_| FsError::InvalidData)?;
@@ -2249,7 +2333,7 @@ impl FileOps for ConsoleFile {
                     .map_err(|()| FsError::InvalidData)
             }
             VT_WAITACTIVE => {
-                if !narf_filesystem::console_tty::may_switch_vt(console_port()) {
+                if !narf_filesystem::console_tty::vt_perm(console_port()) {
                     return Err(FsError::OperationNotPermitted);
                 }
                 // The synchronous ioctl: succeed only when the target is
@@ -2264,7 +2348,7 @@ impl FileOps for ConsoleFile {
                 }
             }
             VT_GETMODE => {
-                let m = narf_filesystem::vt::get_mode(narf_filesystem::vt::active_vt());
+                let m = narf_filesystem::vt::get_mode(console_port().ioctl_vt());
                 let mut bytes = [0u8; 8];
                 bytes[0] = m.mode;
                 bytes[1] = m.waitv;
@@ -2281,7 +2365,7 @@ impl FileOps for ConsoleFile {
                 Ok(0)
             }
             VT_SETMODE => {
-                if !narf_filesystem::console_tty::may_switch_vt(console_port()) {
+                if !narf_filesystem::console_tty::vt_perm(console_port()) {
                     return Err(FsError::OperationNotPermitted);
                 }
                 let mut bytes = [0u8; 8];
@@ -2299,15 +2383,15 @@ impl FileOps for ConsoleFile {
                     acqsig: i16::from_le_bytes([bytes[4], bytes[5]]),
                     frsig: i16::from_le_bytes([bytes[6], bytes[7]]),
                 };
-                narf_filesystem::vt::set_mode(narf_filesystem::vt::active_vt(), mode)
+                narf_filesystem::vt::set_mode(console_port().ioctl_vt(), mode)
                     .map(|()| 0)
                     .map_err(|()| FsError::InvalidData)
             }
             VT_RELDISP => {
-                if !narf_filesystem::console_tty::may_switch_vt(console_port()) {
+                if !narf_filesystem::console_tty::vt_perm(console_port()) {
                     return Err(FsError::OperationNotPermitted);
                 }
-                narf_filesystem::vt::release_display(narf_filesystem::vt::active_vt(), arg as u64)
+                narf_filesystem::vt::release_display(console_port().ioctl_vt(), arg as u64)
                     .map(|()| 0)
                     .map_err(|()| FsError::InvalidData)
             }
@@ -2438,13 +2522,27 @@ fn release_closed(task: u64, file: ClosedFile) {
         crate::mqueue::flush_file(task, queue);
     }
     if file.record_locks {
-        locks::remove_posix(locks::FileKey::of(&file.ops), file.owner);
+        let bare = locks::FileKey::of(&file.ops, None);
+        locks::remove_posix(bare, file.owner);
+        let key = (file.description.as_ref()).map(|open| open.lock_key(&file.ops));
+        // The other is of a lock that was taken between the open of the file and
+        // `hold_mount`.
+        if let Some(key) = key.filter(|key| *key != bare) {
+            locks::remove_posix(key, file.owner);
+        }
     }
     release_registration(task, &file.ops);
     crate::socket::note_close(&file.ops);
-    // `__fput` drops the description's locks before it calls `->release`.
+    // `__fput` drops the description's locks before it calls `->release`, and
+    // the mount last (`mntput`): the shutdown of its superblock has to find an
+    // inode that this was the last file of.
+    let mount = file
+        .description
+        .as_ref()
+        .and_then(|file| file.mount_reference());
     drop(file.description);
     drop(file.ops);
+    drop(mount);
 }
 
 /// Release what a socket holds globally (a bound unix name, a listening or

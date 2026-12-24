@@ -35,6 +35,8 @@ pub use demand_wait::{install_demand_page_wait_hook, DemandPageWait, DemandPageW
 mod ksm_vm;
 #[path = "map_count.rs"]
 mod map_count;
+#[path = "nofault.rs"]
+mod nofault;
 #[path = "page_monitor.rs"]
 mod page_monitor;
 #[path = "region_index.rs"]
@@ -53,6 +55,7 @@ pub use device_revoke::{
 };
 pub(crate) use ksm_vm::{ksm_compatible, KsmCursor};
 pub use map_count::{max_map_count, set_max_map_count, DEFAULT_MAX_MAP_COUNT};
+pub use nofault::NofaultReader;
 pub use page_monitor::{pagemap, ClearRefs, MemSizeStats, PageView};
 use region_index::RegionIndex;
 pub use remote_access::{RemoteAccess, RemoteBuf};
@@ -93,6 +96,8 @@ type SharedFrameHooks = (fn(u64), fn(u64));
 static SHARED_FRAME_HOOKS: IrqSafeSpinLock<Option<SharedFrameHooks>> = IrqSafeSpinLock::new(None);
 type AddressSpaceDropHook = fn(u64);
 static ADDRESS_SPACE_DROP_HOOK: IrqSafeSpinLock<Option<AddressSpaceDropHook>> =
+    IrqSafeSpinLock::new(None);
+static ADDRESS_SPACE_UNUSED_HOOK: IrqSafeSpinLock<Option<AddressSpaceDropHook>> =
     IrqSafeSpinLock::new(None);
 type AddressSpaceForkHook = fn(u64, u64);
 static ADDRESS_SPACE_FORK_HOOK: IrqSafeSpinLock<Option<AddressSpaceForkHook>> =
@@ -283,6 +288,12 @@ fn is_external_shared(perms: RegionPerms) -> bool {
 /// memory crate when an address space reaches its last reference.
 pub fn install_address_space_drop_hook(hook: AddressSpaceDropHook) {
     *ADDRESS_SPACE_DROP_HOOK.lock() = Some(hook);
+}
+
+/// Install the callback which gives back what an address space holds on files for
+/// its users alone ([`AddressSpace::release_unused`]).
+pub fn install_address_space_unused_hook(hook: AddressSpaceDropHook) {
+    *ADDRESS_SPACE_UNUSED_HOOK.lock() = Some(hook);
 }
 
 /// Install the callback which clones upper-layer VMA ownership into a fork
@@ -3719,6 +3730,27 @@ impl AddressSpace {
             return true;
         }
         false
+    }
+
+    /// The caller was the last user (`mm_users`), or is the only one and will not
+    /// use this address space again: what its mappings hold for a user goes now, and
+    /// not with the last reference. Does nothing while there are others. No lock may
+    /// be held.
+    pub fn release_unused(&self) {
+        let state = self
+            .membarrier_task_state
+            .load(core::sync::atomic::Ordering::Acquire);
+        let id = self
+            .address_space_id
+            .load(core::sync::atomic::Ordering::Acquire);
+        if state >> LIVE_USER_TASKS_SHIFT > 1 || id == 0 {
+            return;
+        }
+        // Not called under its lock, like the drop hook.
+        let hook = *ADDRESS_SPACE_UNUSED_HOOK.lock();
+        if let Some(hook) = hook {
+            hook(id);
+        }
     }
 
     /// Linux `mmget_not_zero`: take a user reference (`mm_users`) for the
@@ -8338,6 +8370,7 @@ impl AddressSpace {
     /// together with the tables that map them. Returns the base pages removed.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub fn exit_mmap(&self) -> usize {
+        self.release_unused();
         if self.root.as_u64() == 0 {
             return 0;
         }
@@ -10366,123 +10399,6 @@ impl AddressSpace {
             *value &= 1;
         }
         Ok(state)
-    }
-
-    /// Copy resident user bytes through the kernel direct map without taking a
-    /// page fault. Stops at the first unmapped or lazily unbacked byte.
-    ///
-    /// This is suitable for hard-IRQ sampling: it consults authoritative
-    /// region ownership under the address-space locks and never dereferences
-    /// the userspace virtual address directly.
-    pub fn copy_user_bytes_nofault(&self, vaddr: VirtAddr, dst: &mut [u8]) -> usize {
-        self.copy_user_bytes_nofault_locked(vaddr, dst, false)
-    }
-
-    /// [`Self::copy_user_bytes_nofault`] for NMI context: every lock is only
-    /// tried, and the copy stops where one is held. An NMI may have landed
-    /// on code holding it on this CPU, which a spin would never let finish.
-    pub fn try_copy_user_bytes_nofault(&self, vaddr: VirtAddr, dst: &mut [u8]) -> usize {
-        self.copy_user_bytes_nofault_locked(vaddr, dst, true)
-    }
-
-    fn copy_user_bytes_nofault_locked(
-        &self,
-        vaddr: VirtAddr,
-        dst: &mut [u8],
-        try_only: bool,
-    ) -> usize {
-        let mut copied = 0usize;
-        while copied < dst.len() {
-            let address = vaddr.as_u64().saturating_add(copied as u64);
-            let base_regions = if try_only {
-                let Some(regions) = self.regions.try_lock() else {
-                    break;
-                };
-                regions
-            } else {
-                self.regions.lock()
-            };
-            if let Some(region) = base_regions.containing(address) {
-                // A guard page reads as a fault (a guarded SHARED page still
-                // owns its frame, so the backing alone cannot say).
-                if base_regions.guard_pages.contains(&(address & !0xFFF)) {
-                    break;
-                }
-                let offset = address - region.base.as_u64();
-                let page = (offset / 4096) as usize;
-                let in_page = (offset % 4096) as usize;
-                let Some(phys) = region
-                    .phys
-                    .get(page)
-                    .copied()
-                    .filter(|phys| phys.as_u64() != 0)
-                else {
-                    break;
-                };
-                // A revoked device frame is not accessible (its device may be
-                // in D3); like an absent page, it ends the copy.
-                if region.perms.contains(RegionPerms::SHARED) {
-                    let revoked = if try_only {
-                        device_revoke::try_is_revoked(phys).unwrap_or(true)
-                    } else {
-                        device_revoke::is_revoked(phys)
-                    };
-                    if revoked {
-                        break;
-                    }
-                }
-                let amount = (4096 - in_page).min(dst.len() - copied);
-                // SAFETY: the region lock retains ownership of this resident
-                // frame; PhysAddr::kernel_ptr addresses its direct mapping.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        PhysAddr::new(phys.as_u64().saturating_add(in_page as u64))
-                            .kernel_ptr::<u8>(),
-                        dst[copied..].as_mut_ptr(),
-                        amount,
-                    );
-                }
-                copied += amount;
-                continue;
-            }
-            drop(base_regions);
-
-            let huge_regions = if try_only {
-                let Some(regions) = self.huge_regions.try_lock() else {
-                    break;
-                };
-                regions
-            } else {
-                self.huge_regions.lock()
-            };
-            let Some(region) = huge_regions.iter().find(|region| {
-                address >= region.base.as_u64()
-                    && address < region.base.as_u64().saturating_add(region.len)
-            }) else {
-                break;
-            };
-            let offset = address - region.base.as_u64();
-            let frame_size = region.frames.first().map_or(0, |frame| frame.size_bytes());
-            if frame_size == 0 {
-                break;
-            }
-            let frame = (offset / frame_size) as usize;
-            let in_frame = offset % frame_size;
-            let Some(backing) = region.frames.get(frame) else {
-                break;
-            };
-            let amount = ((frame_size - in_frame) as usize).min(dst.len() - copied);
-            // SAFETY: the huge-region lock retains this owned backing frame.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    PhysAddr::new(backing.phys().saturating_add(in_frame)).kernel_ptr::<u8>(),
-                    dst[copied..].as_mut_ptr(),
-                    amount,
-                );
-            }
-            copied += amount;
-        }
-        copied
     }
 
     /// Copy only VMA metadata for `/proc/PID/maps`, like Linux show_map_vma.

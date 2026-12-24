@@ -92,11 +92,13 @@ impl State {
             airtime,
         })
     }
+    /// `caught_up`: what came before the last receipt has been read, so a DELBA
+    /// from then is known. Traffic may keep the ring busy for ever.
     pub(super) async fn service_tx_ba(
         &mut self,
         io: &mut impl Io,
         now: u64,
-        idle: bool,
+        caught_up: bool,
     ) -> Result<(), Error> {
         let grant = self.tx_ba_grant.clone();
         if grant.is_none() && self.data_drain.is_none() {
@@ -134,7 +136,7 @@ impl State {
             io.packet_aggregation(None)?;
             self.tx_config = None;
         }
-        if !self.receive_open() || !idle {
+        if !self.receive_open() || !caught_up {
             return Ok(());
         }
         g.check()?;

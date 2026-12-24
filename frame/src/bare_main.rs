@@ -844,6 +844,10 @@ fn try_install_early_fb_console(fb_info: narf_boot::info::FramebufferInfo) {
     let (cols, rows) = narf_graphics::install_fb_console(con).unwrap_or((cols, rows));
     console::set_fb_hook(narf_graphics::console::write_bytes);
     console::set_vt_switch_hook(narf_graphics::console::repaint_installed);
+    console::set_vt_screen_hooks(
+        narf_graphics::console::prepare_vt,
+        narf_graphics::console::write_vt,
+    );
     let _ = writeln!(
         console::Writer,
         "  early-fb: console installed via {} ({}x{} → {}x{} chars; wc-mtrr={:?})",
@@ -854,6 +858,92 @@ fn try_install_early_fb_console(fb_info: narf_boot::info::FramebufferInfo) {
         rows,
         wc_slot,
     );
+}
+
+/// The git commit this kernel was built from, NUL-padded, for the boot
+/// header. `cargo narf` writes it into the linked image
+/// (`build/cargo-narf/src/dev/build_commit.rs`); a plain `cargo build`
+/// leaves `unknown`, which also keeps it out of `.bss`.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(no_mangle)]
+static NARF_BUILD_COMMIT: [u8; 24] = *b"unknown\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+
+/// End-of-boot splash. Pins a header to the top of the framebuffer
+/// console (title bar with the kernel's at-a-glance facts, then one
+/// sloth per CPU) and leaves the boot log scrolling below it. Visible when QEMU runs
+/// with a display backend (`-display gtk` / `-vnc :1`); under
+/// `-display none` it still paints into FB memory but isn't
+/// rendered to a host window. On real hardware the panel lands on
+/// the display only once the console is re-pointed at the GPU-lit
+/// scanout (see `sync_fb_console_to_active_scanout`); otherwise
+/// it paints into the retired GOP buffer the display no longer
+/// scans out.
+///
+/// Its own function so its locals stay out of `_start_rust`'s frame.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn pin_boot_header() {
+    // The GPU driver may have adopted a native scanout after
+    // the console was installed: re-point the console at the
+    // display before painting, or the panel lands in the
+    // retired GOP buffer and the sloths never appear.
+    sync_fb_console_to_active_scanout();
+    let backend = match narf_arch::effective_backend() {
+        narf_arch::DomainBackend::Pks => "pks",
+        narf_arch::DomainBackend::Mte => "mte",
+        narf_arch::DomainBackend::Pcid => "pcid",
+        narf_arch::DomainBackend::Sfi => "sfi",
+        narf_arch::DomainBackend::Unenforced => "none",
+    };
+    let cpu_count = narf_lib::smp::cpu_count();
+    let numa_nodes = if narf_memory::is_numa_aware() {
+        (0..narf_memory::FRAME_MAX_NUMA_NODES)
+            .filter(|&i| narf_memory::node_free(i) > 0)
+            .count() as u32
+    } else {
+        1
+    };
+    let bound = narf_drivers::bound_drivers().len() as u32;
+    // Drivers that took a device on and failed, plus boot steps that
+    // reported an error. Hardware that is not there is neither, and nor is
+    // a device narf leaves alone on purpose. The boot log names each one
+    // ("probe: ... -> err", "init: ... -> error").
+    let step_errors: u32 = narf_init::Stage::ALL
+        .iter()
+        .map(|&stage| narf_init::stats(stage).error)
+        .sum();
+    let problems = narf_bus::failed_pci_devices() as u32 + step_errors;
+    // SAFETY: reads a live static. Volatile, because the bytes were patched
+    // after the compiler saw them.
+    let commit = unsafe { core::ptr::read_volatile(&raw const NARF_BUILD_COMMIT) };
+    let commit = core::str::from_utf8(&commit)
+        .ok()
+        .map(|commit| commit.trim_end_matches('\0'))
+        .filter(|commit| !commit.is_empty());
+    let cpu = narf_arch::x86_64::ident::read();
+    let info = narf_graphics::BootInfo {
+        arch: "x86_64",
+        version: env!("CARGO_PKG_VERSION"),
+        commit,
+        cpu_count,
+        numa_nodes,
+        bound_drivers: bound,
+        backend,
+        cpu_model: narf_arch::x86_64::ident::brand_str(&cpu),
+        // `/proc/meminfo`'s MemTotal.
+        mem_bytes: narf_memory::frame::stats().total as u64 * 4096,
+        problems,
+    };
+    if narf_graphics::render_splash(&info) {
+        let _ = writeln!(
+            console::Writer,
+            "  splash: end-of-boot header pinned ({} drivers, {} cpus, {} nodes, {} problems)",
+            bound,
+            cpu_count,
+            numa_nodes,
+            problems
+        );
+    }
 }
 
 /// Re-point the installed framebuffer console at the scanout the
@@ -4655,6 +4745,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     let _ = narf_graphics::install_fb_console(con);
                     console::set_fb_hook(narf_graphics::console::write_bytes);
                     console::set_vt_switch_hook(narf_graphics::console::repaint_installed);
+                    console::set_vt_screen_hooks(
+                        narf_graphics::console::prepare_vt,
+                        narf_graphics::console::write_vt,
+                    );
                 }
                 let _ = writeln!(
                     console::Writer,
@@ -4978,6 +5072,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 let (cols, rows) = narf_graphics::install_fb_console(con).unwrap_or((cols, rows));
                 console::set_fb_hook(narf_graphics::console::write_bytes);
                 console::set_vt_switch_hook(narf_graphics::console::repaint_installed);
+                console::set_vt_screen_hooks(
+                    narf_graphics::console::prepare_vt,
+                    narf_graphics::console::write_vt,
+                );
                 let _ = writeln!(
                     console::Writer,
                     "  splash: {}x{} {} framebuffer console installed \
@@ -5990,14 +6088,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     }
                     // SAFETY: BSP, no concurrent draw.
                     let mut fb = unsafe { d.framebuffer() };
-                    // The sloth, centered: the orange-circle logo on the
-                    // (initially black) scanout. The old 4-quadrant test
-                    // pattern this replaces was a placeholder, never a
-                    // logo.
-                    narf_graphics::logo::blit_centered(
-                        &mut fb,
-                        &narf_graphics::logo::SPLASH_CIRCLE,
-                    );
+                    // The lying sloth, centered on the (initially black)
+                    // scanout, which shows through around it.
+                    narf_graphics::logo::blit_centered(&mut fb, &narf_graphics::logo::SPLASH_SLOTH);
                     let _ = d.flush();
                     let mode = d.mode();
                     (mode.width, mode.height)
@@ -6132,6 +6225,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             } else {
                 narf_init::set_initcall_hook(init_depth::hook);
             }
+            #[cfg(target_arch = "x86_64")]
+            x86_64::boot_stack::register();
+            #[cfg(target_arch = "aarch64")]
+            aarch64::boot_stack::register();
             let init_depth =
                 narf_scheduler::stackful::run_on_kernel_stack(INIT_STACK_BYTES, move || {
                     // Run stages one at a time.
@@ -6303,58 +6400,8 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         }
     }
 
-    // End-of-boot splash. Pins a header to the top of the framebuffer
-    // console (title bar with the kernel's at-a-glance facts, then one
-    // sloth per CPU) and leaves the boot log scrolling below it. Visible when QEMU runs
-    // with a display backend (`-display gtk` / `-vnc :1`); under
-    // `-display none` it still paints into FB memory but isn't
-    // rendered to a host window. On real hardware the panel lands on
-    // the display only once the console is re-pointed at the GPU-lit
-    // scanout (see `sync_fb_console_to_active_scanout`); otherwise
-    // it paints into the retired GOP buffer the display no longer
-    // scans out.
     #[cfg(target_arch = "x86_64")]
-    {
-        // The GPU driver may have adopted a native scanout after
-        // the console was installed: re-point the console at the
-        // display before painting, or the panel lands in the
-        // retired GOP buffer and the sloths never appear.
-        sync_fb_console_to_active_scanout();
-        let arch_str = "x86_64";
-        let backend = match narf_arch::effective_backend() {
-            narf_arch::DomainBackend::Pks => "pks",
-            narf_arch::DomainBackend::Mte => "mte",
-            narf_arch::DomainBackend::Pcid => "pcid",
-            narf_arch::DomainBackend::Sfi => "sfi",
-            narf_arch::DomainBackend::Unenforced => "none",
-        };
-        let cpu_count = narf_lib::smp::cpu_count();
-        let numa_nodes = if narf_memory::is_numa_aware() {
-            (0..narf_memory::FRAME_MAX_NUMA_NODES)
-                .filter(|&i| narf_memory::node_free(i) > 0)
-                .count() as u32
-        } else {
-            1
-        };
-        let bound = narf_drivers::bound_drivers().len() as u32;
-        let info = narf_graphics::BootInfo {
-            arch: arch_str,
-            version: env!("CARGO_PKG_VERSION"),
-            cpu_count,
-            numa_nodes,
-            bound_drivers: bound,
-            backend,
-        };
-        if narf_graphics::render_splash(&info) {
-            let _ = writeln!(
-                console::Writer,
-                "  splash: end-of-boot header pinned ({} drivers, {} cpus, {} nodes)",
-                bound,
-                cpu_count,
-                numa_nodes
-            );
-        }
-    }
+    pin_boot_header();
 
     // Boot-coldplug replay health, once. `systemd-udevd` starts from the
     // replay boundary, and if the ring has already evicted part of that
@@ -6396,6 +6443,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         narf_userspace::release_external_shared_frame,
     );
     narf_memory::install_address_space_drop_hook(narf_userspace::drop_mapped_file_address_space);
+    narf_memory::install_address_space_unused_hook(narf_userspace::release_mapped_file_writers);
     narf_memory::install_address_space_fork_hook(narf_userspace::fork_mapped_file_address_space);
 
     // Let a filesystem driver ask Linux's `capable()` about the calling
@@ -7831,6 +7879,11 @@ fn boot_userspace_init() {
                     "pty_wake_glibc",
                     narf_verification::NARF_PTY_WAKE_SMOKE_GLIBC_ELF,
                 ),
+                // Writes to a pty that wait for room, until all is written.
+                (
+                    "pty_write_smoke",
+                    narf_verification::NARF_PTY_WRITE_SMOKE_ELF,
+                ),
                 // /proc/self/fd/N magic link to an O_PATH fd, incl. a symlink
                 // opened O_NOFOLLOW (systemd's /etc/localtime watch).
                 (
@@ -7945,6 +7998,12 @@ fn boot_userspace_init() {
                 (
                     "pts_chown_glibc",
                     narf_verification::NARF_PTS_CHOWN_SMOKE_GLIBC_ELF,
+                ),
+                // A pty between sessions: who has it as controlling terminal,
+                // and who hears of a hangup.
+                (
+                    "pty_session_smoke",
+                    narf_verification::NARF_PTY_SESSION_SMOKE_ELF,
                 ),
                 // devpts mounts are independent instances with their own
                 // uid/gid/mode/ptmxmode/max options (Linux 4.7+).

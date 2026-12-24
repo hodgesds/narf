@@ -82,11 +82,7 @@ fn fchmodat_common(ctx: &mut dyn TrapContext, flags: u64) {
 
     let follow_final = flags & AT_SYMLINK_NOFOLLOW == 0;
     let path = match resolve_setattr_at(task, args.arg0 as i64, &raw, follow_final) {
-        Ok(SetattrTarget::Path(path)) => path,
-        Ok(SetattrTarget::Own(fd)) => {
-            fchmod_fd(ctx, fd, args.arg2, true);
-            return;
-        }
+        Ok(path) => path,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;

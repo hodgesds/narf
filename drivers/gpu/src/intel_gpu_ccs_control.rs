@@ -29,6 +29,9 @@ use crate::{
 struct Clients {
     count: usize,
     blocked: bool,
+    /// The GT owner ended in a failure: nothing is on its way to reopen a
+    /// blocked gate ([`owner_failed`]).
+    failed: bool,
 }
 
 #[derive(Debug)]
@@ -94,9 +97,9 @@ struct Entry {
 static CARDS: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
 
 /// Only registered Intel card indices can allocate a card-lifetime gate.
-/// This also tracks opens made before firmware/backend publication. The
-/// synchronous devfs lookup maps Busy to a temporarily absent node; it never
-/// constructs an uncounted namespace while reconfiguration owns the gate.
+/// This also tracks opens made before firmware/backend publication. While
+/// reconfiguration or takeover owns the gate `open(2)` of the node waits
+/// ([`reopening`]); it never constructs an uncounted namespace.
 pub(crate) fn client_open(index: u32) -> Result<Option<ClientLease>, FsError> {
     if crate::drm_registry::driver_name(index) != Some("intel-gpu") {
         return Ok(None);
@@ -106,6 +109,33 @@ pub(crate) fn client_open(index: u32) -> Result<Option<ClientLease>, FsError> {
         gate(&mut cards, index)
     };
     gate.open().map(Some)
+}
+
+/// Whether the gate of `index` is closed by a start, a mode change or the
+/// recovery after one, each of which ends: in a reopened gate or in
+/// [`owner_failed`]. A gate that a failure left closed is not waited for.
+pub(crate) fn reopening(index: u32) -> bool {
+    let gate = {
+        let cards = CARDS.lock();
+        cards
+            .iter()
+            .find(|entry| entry.index == index)
+            .map(|entry| entry.gate.clone())
+    };
+    gate.is_some_and(|gate| {
+        let clients = gate.0.lock();
+        clients.blocked && !clients.failed
+    })
+}
+
+/// Only the GT owner of `index` calls this: whether it stopped in a failure
+/// that it does not leave by itself. A system resume starts it again.
+pub(crate) fn owner_failed(index: u32, failed: bool) {
+    let gate = {
+        let mut cards = CARDS.lock();
+        gate(&mut cards, index)
+    };
+    gate.0.lock().failed = failed;
 }
 
 /// Initial driver-FLR excludes even clients opened before backend publication.

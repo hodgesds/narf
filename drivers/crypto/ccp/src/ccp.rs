@@ -1285,7 +1285,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
             log(format_args!(
                 "  {name}: unable to access the CCP; firmware may be blocking it\n"
             ));
-            return Err(ProbeError::BadDevice);
+            return Err(ProbeError::NotDriven("firmware keeps the CCP"));
+        }
+        Err(InitError::NoQueues) => {
+            log(format_args!("  {name}: no queue is exposed to the host\n"));
+            return Err(ProbeError::NotDriven("no CCP queue for the host"));
         }
         Err(InitError::NoMemory) => return Err(ProbeError::NoMemory),
         Err(e) => {

@@ -73,7 +73,7 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
         let payload = match gather_iovecs(&iovecs, 0, count.min(MAX_USER_COPY)) {
             Ok(payload) => payload,
             Err(errno) => {
-                ctx.set_return(errno_ret(errno as i64));
+                ctx.set_return(errno_ret(packet.packet_copy_errno(count, None, errno as i64)));
                 return;
             }
         };
@@ -103,14 +103,22 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
                 }
             } else {
                 handler_sys_socket_recv::tcp_send_all_with(
-                    ctx, &sock, tcb, count, resumed,
+                    ctx,
+                    &sock,
+                    tcb,
+                    count,
+                    resumed,
                     |done, want| gather_iovecs(&iovecs, done, want),
                 )
             };
             match result {
                 SendAll::Done(n) => ctx.set_return(SyscallReturn::ok(n as u64)),
                 SendAll::WouldBlock => handler_sys_socket_send::socket_send_would_block(
-                    ctx, fd_num, 0, sock.as_ref(), resumed,
+                    ctx,
+                    fd_num,
+                    0,
+                    sock.as_ref(),
+                    resumed,
                 ),
                 SendAll::Err(error) => {
                     if error == crate::socket::SockError::Pipe {
@@ -127,20 +135,45 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
         // SAFETY: each segment is guarded-copied without forming a reference
         // over uninitialized RAM. Ok is returned only after the entire supplied
         // range was initialized; a fault leaves that page unpublished.
-        unsafe { write_pipe_user(ctx, &endpoint, &pipe, count, |mut offset, mut dst, mut count| {
-            for iov in &iovecs {
-                if offset >= iov.len { offset -= iov.len; continue; }
-                let n = count.min(iov.len - offset);
-                // SAFETY: imported iovecs passed access_ok; guarded copies
-                // catch mapping changes and faults before buffer publication.
-                copy_raw_from_user(dst, iov.base + offset as u64, n)?;
-                dst = dst.add(n);
-                count -= n;
-                offset = 0;
-                if count == 0 { return Ok(()); }
-            }
-            Err(EFAULT as u64)
-        }); }
+        unsafe {
+            write_pipe_user(
+                ctx,
+                &endpoint,
+                &pipe,
+                count,
+                |mut offset, mut dst, mut count| {
+                    for iov in &iovecs {
+                        if offset >= iov.len {
+                            offset -= iov.len;
+                            continue;
+                        }
+                        let n = count.min(iov.len - offset);
+                        // SAFETY: imported iovecs passed access_ok; guarded copies
+                        // catch mapping changes and faults before buffer publication.
+                        copy_raw_from_user(dst, iov.base + offset as u64, n)?;
+                        dst = dst.add(n);
+                        count -= n;
+                        offset = 0;
+                        if count == 0 {
+                            return Ok(());
+                        }
+                    }
+                    Err(EFAULT as u64)
+                },
+            );
+        }
+        return;
+    }
+
+    if let Some(lock) = endpoint.ops.tty_write_lock() {
+        write_pty_user(ctx, &endpoint, lock, count, |offset, len| {
+            gather_iovecs(&iovecs, offset, len)
+        });
+        return;
+    }
+
+    if let Err(denied) = tty_tostop_control(task, endpoint.ops.as_ref()) {
+        denied.finish(ctx);
         return;
     }
 
@@ -170,7 +203,9 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
     // vfs_writev: rw_verify_area(WRITE, file, &f_pos, tot_len), on f_pos even
     // under O_APPEND (see sys_write).
     if !endpoint.ops.is_stream() {
-        if let Err(errno) = rw_verify_area_file(endpoint.ops.as_ref(), endpoint.description.offset(), count) {
+        if let Err(errno) =
+            rw_verify_area_file(endpoint.ops.as_ref(), endpoint.description.offset(), count)
+        {
             ctx.set_return(errno_ret(errno));
             return;
         }
@@ -190,7 +225,9 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(errno));
         return;
     }
-    let count = match fsize_check_write(task, offset, count, || endpoint.ops.stat().mode.file_type == narf_filesystem::FileType::File) {
+    let count = match fsize_check_write(task, offset, count, || {
+        endpoint.ops.stat().mode.file_type == narf_filesystem::FileType::File
+    }) {
         Ok(c) => c,
         Err(errno) => {
             ctx.set_return(errno_ret(errno));
@@ -237,12 +274,10 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
             offset = endpoint.ops.stat().size;
         }
         // `generic_perform_write`: killable, see `killable_wait::write`.
-        let sync = crate::killable_wait::WriteSync::of_description(
-            endpoint.description.status_flags(),
-        )
-        .with_sb_flags(endpoint.description.sb_flags());
-        let outcome = match crate::killable_wait::write(&endpoint.ops, offset, &mut payload, sync)
-        {
+        let sync =
+            crate::killable_wait::WriteSync::of_description(endpoint.description.status_flags())
+                .with_sb_flags(endpoint.description.sb_flags());
+        let outcome = match crate::killable_wait::write(&endpoint.ops, offset, &mut payload, sync) {
             Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
             Err(crate::killable_wait::Killed) => {
                 ctx.set_return(errno_ret(EINTR));
@@ -329,7 +364,7 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
         endpoint.description.set_offset(offset);
     }
     if total != 0 {
-        crate::mqueue::notify_modify_description(&endpoint.description);
+        crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
     }
     ctx.set_return(SyscallReturn::ok(total as u64));
 }

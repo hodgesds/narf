@@ -79,12 +79,12 @@ use narf_arch::x86_64::slat::PagePool;
 use narf_arch::x86_64::svm::{SvmCaps, XsaveAreas};
 use narf_arch::x86_64::vmx::{field, CrFixedBits, VmxCapabilityMsrs, VmxCaps};
 use narf_arch::x86_64::vmx_guest::{
-    compute_guest_controls, dispatch_exit, fetch_insn, load_pdptes, pae_paging, read_guest_state,
-    skip_instruction, validate_state, vmcs_pdptes, write_guest_state, CpuMode, CurrentVmcs,
-    Dispatch, Exit as GuestExit, GpaKind, GuestEnv, GuestState, GuestVcpu, HostFeatures, SegReg,
-    Segment, SegmentAttrs, VcpuState, VmcsAccess,
+    compute_guest_controls, dispatch_exit, fetch_insn, intr_info, intr_state, load_pdptes,
+    pae_paging, read_guest_state, skip_instruction, validate_state, vmcs_pdptes, write_guest_state,
+    CpuMode, CurrentVmcs, Dispatch, Exit as GuestExit, GpaKind, GuestEnv, GuestState, GuestVcpu,
+    HostFeatures, SegReg, Segment, SegmentAttrs, VcpuState, VmcsAccess,
 };
-use narf_arch::x86_64::vmx_run::{capture_host_state, GuestRegs, HostState, VmxError};
+use narf_arch::x86_64::vmx_run::{capture_host_state, GuestRegs, HostState, PinnedPage, VmxError};
 
 use crate::abi::{get_u32, get_u64, put_u32, put_u64, Errno, KvmCpuidEntry2, KvmResult};
 use crate::abi::{
@@ -500,8 +500,10 @@ fn sync_out(guest: &GuestVcpu, vmcs: &dyn VmcsAccess, vcpu: &mut Vcpu) -> Synced
         (MSR_KVM_STEAL_TIME, m.pv_steal_time),
         (MSR_KVM_POLL_CONTROL, m.pv_poll_control),
     ] {
-        let _ = vcpu.msrs.set(index, value);
+        vcpu.msrs.record(index, value);
     }
+    let shadow = intr_state::STI | intr_state::MOV_SS;
+    vcpu.interrupt_blocked = s.interruptibility & shadow != 0 || guest.pending_event().is_some();
     SyncedBases { fs, gs }
 }
 
@@ -544,42 +546,41 @@ fn complete(
     }
 }
 
-fn pending_vector(irq: PendingIrq) -> Option<u8> {
-    match irq {
-        PendingIrq::Vector(v) => Some(v),
-        PendingIrq::Msi { data, .. } => Some((data & 0xff) as u8),
-        PendingIrq::Nmi => None,
+/// Inject the next waiting interrupt if the guest can take it:
+/// the one of `KVM_INTERRUPT`, an NMI or the highest other
+/// vector, in this order (Linux `kvm_check_and_inject_events`).
+/// The window of whatever still waits is armed, and the
+/// interrupt window also while the VMM asks for it. Returns
+/// whether an event was queued for entry.
+fn inject_pending(guest: &mut GuestVcpu, vmcs: &dyn VmcsAccess, vcpu: &mut Vcpu) -> bool {
+    if vmcs.read(field::GUEST_INTERRUPTIBILITY_STATE) as u32 & intr_state::NMI != 0 {
+        vcpu.pending.nmi_in_progress();
     }
+    // Each is refused while an event is queued, the one before it
+    // included.
+    let mut injected = vcpu.pending.external() && inject_vector(guest, vmcs, vcpu);
+    if vcpu.pending.nmi() && guest.inject_nmi(vmcs) {
+        vcpu.pending.take_nmi();
+        injected = true;
+    }
+    if vcpu.pending.nmi() {
+        guest.arm_nmi_window();
+    }
+    injected |= inject_vector(guest, vmcs, vcpu);
+    if vcpu.pending.vector().is_some() || vcpu.interrupt_window_requested() {
+        guest.arm_interrupt_window();
+    }
+    injected
 }
 
-/// Inject the head of the userspace irqchip queue if the
-/// guest can take it; otherwise arm the matching window.
-/// The interrupt window stays armed while anything is
-/// queued or the VMM asked for it. Returns whether an
-/// event was queued for entry.
-fn inject_pending(guest: &mut GuestVcpu, vmcs: &dyn VmcsAccess, vcpu: &mut Vcpu) -> bool {
-    let mut injected = false;
-    if let Some(head) = vcpu.pending.first().copied() {
-        match pending_vector(head) {
-            Some(v) => {
-                if guest.inject_irq(vmcs, v) {
-                    vcpu.pending.remove(0);
-                    injected = true;
-                }
-            }
-            None => {
-                if guest.inject_nmi(vmcs) {
-                    vcpu.pending.remove(0);
-                    injected = true;
-                } else {
-                    guest.arm_nmi_window();
-                }
-            }
-        }
-    }
-    let irq_queued = vcpu.pending.iter().any(|p| pending_vector(*p).is_some());
-    if irq_queued || vcpu.interrupt_window_requested() {
-        guest.arm_interrupt_window();
+/// Inject the next waiting vector if the guest can take one.
+fn inject_vector(guest: &mut GuestVcpu, vmcs: &dyn VmcsAccess, vcpu: &mut Vcpu) -> bool {
+    let Some(vector) = vcpu.pending.vector() else {
+        return false;
+    };
+    let injected = guest.inject_irq(vmcs, vector);
+    if injected {
+        vcpu.pending.take_vector(vector);
     }
     injected
 }
@@ -699,14 +700,15 @@ fn translate_exit(
         }
         GuestExit::Intr => Step::Return(Exit::Intr, PendingCompletion::None),
         GuestExit::InterruptWindow => {
-            if inject_pending(guest, vmcs, vcpu) {
+            // What waits goes in. The VMM gets the window if it
+            // asked for it and nothing goes first.
+            if inject_pending(guest, vmcs, vcpu)
+                || vcpu.pending.vector().is_some()
+                || !vcpu.interrupt_window_requested()
+            {
                 Step::Reenter
-            } else if vcpu.pending.is_empty() {
-                Step::Return(Exit::IrqWindowOpen, PendingCompletion::None)
             } else {
-                // Window opened but the head (an NMI behind a
-                // shadow) could not go in; its window is armed.
-                Step::Reenter
+                Step::Return(Exit::IrqWindowOpen, PendingCompletion::None)
             }
         }
         GuestExit::NmiWindow => {
@@ -751,8 +753,8 @@ enum PreEntry {
 
 /// Host facts a VMX vCPU is constructed against: the
 /// capability MSRs (controls, EPT/VPID, VMCS revision), the
-/// CR0/CR4 fixed bits, and host features the entry path
-/// swaps around (`TSC_AUX`).
+/// CR0/CR4 fixed bits, and the host features the entry path
+/// goes by (`TSC_AUX`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct VmxHostCaps {
     pub msrs: VmxCapabilityMsrs,
@@ -834,7 +836,8 @@ impl<P: PagePool> VmxRunBackend<P> {
     /// mapped writable; the SLAT pool pages and every
     /// memslot page the pin authority returns stay pinned
     /// while installed; `xsave` areas, when supplied, meet
-    /// the `XsaveAreas` contract; `phys` reads only memory
+    /// the `XsaveAreas` contract; `msr_lists` is another
+    /// such page as the VMCS's; `phys` reads only memory
     /// the kernel may read.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn new(
@@ -845,6 +848,7 @@ impl<P: PagePool> VmxRunBackend<P> {
         vmcs_pa: u64,
         vpid: u16,
         xsave: Option<XsaveAreas>,
+        msr_lists: PinnedPage,
         phys: &'static (dyn HostPhysAccess + Sync),
     ) -> KvmResult<Self> {
         BackendCaps::from_vmx(caps).map_err(backend_error_errno)?;
@@ -866,6 +870,7 @@ impl<P: PagePool> VmxRunBackend<P> {
             host.features,
             vpid,
             xsave,
+            Some(msr_lists),
         )
         .map_err(|_| Errno::Einval)?;
         Ok(Self {
@@ -894,7 +899,7 @@ impl<P: PagePool> VmxRunBackend<P> {
             unsafe { core::ptr::write_bytes(areas.guest, 0, 4096) };
         }
         self.guest.reset();
-        self.guest.guest_xcr0 = 0b11;
+        self.guest.guest_xcr0 = narf_arch::x86_64::xsave::XSAVE_X87;
         self.guest.msrs.pv_wall_clock = 0;
         self.guest.msrs.pv_system_time = 0;
         self.guest.msrs.pv_wall_clock_new = 0;
@@ -1059,6 +1064,12 @@ impl<P: PagePool> VmxRunBackend<P> {
             *synced = Some(sync_out(guest, vmcs, vcpu));
             return Ok(emulation_error(&[vmcs.read(field::GUEST_RIP)]));
         }
+        if vcpu.stop_before_entry() {
+            // The owed instruction is finished; the guest is not
+            // entered.
+            *synced = Some(sync_out(guest, vmcs, vcpu));
+            return Ok(Exit::Intr);
+        }
         inject_pending(guest, vmcs, vcpu);
 
         for _ in 0..MAX_INTERNAL_EXITS {
@@ -1084,7 +1095,17 @@ impl<P: PagePool> VmxRunBackend<P> {
                     cpu: vcpu.id,
                 });
             }
-            let exit = match dispatch_exit(guest, vmcs, &env) {
+            let dispatch = dispatch_exit(guest, vmcs, &env);
+            // An interrupt or NMI that an exception of the guest's
+            // own interrupted waits again, to follow it.
+            if let Some(event) = guest.take_displaced() {
+                vcpu.pending.push(match event.kind() {
+                    intr_info::TYPE_NMI => PendingIrq::Nmi,
+                    _ => PendingIrq::Vector(event.vector()),
+                });
+                inject_pending(guest, vmcs, vcpu);
+            }
+            let exit = match dispatch {
                 Dispatch::Reenter => continue,
                 Dispatch::Exit(exit) => exit,
             };
@@ -1135,6 +1156,10 @@ impl<P: PagePool> VmxRunBackend<P> {
 }
 
 impl<P: PagePool> VcpuBackend for VmxRunBackend<P> {
+    fn owes_completion(&self) -> bool {
+        !matches!(self.pending, PendingCompletion::None)
+    }
+
     fn set_run_clock(&mut self, clock: VmClock, now_ns: u64, host_tsc_khz: u32) {
         self.pv.set_run_clock(clock, now_ns, host_tsc_khz);
     }
@@ -1250,6 +1275,10 @@ impl CheckedOutVmxBackend {
 }
 
 impl VcpuBackend for CheckedOutVmxBackend {
+    fn owes_completion(&self) -> bool {
+        self.backend.owes_completion()
+    }
+
     fn set_run_clock(&mut self, clock: VmClock, now_ns: u64, host_tsc_khz: u32) {
         self.backend.set_run_clock(clock, now_ns, host_tsc_khz);
     }
@@ -1429,6 +1458,7 @@ impl<S: BridgePageSource, O: VmxCpuOps, A: VmxonAllocator> VmxBridge<S, O, A> {
         let mut sizes = alloc::vec![
             1,                 // VMCS
             BRIDGE_SLAT_PAGES, // EPT tables
+            1,                 // MSR-load lists
         ];
         if let Some(pages) = xsave_pages {
             sizes.push(pages); // host XSAVE area
@@ -1459,14 +1489,14 @@ impl<S: BridgePageSource, O: VmxCpuOps, A: VmxonAllocator> VmxBridge<S, O, A> {
             }
         };
         let xsave_areas = xsave_pages.map(|_| XsaveAreas {
-            host: blocks[2].ptr(),
-            guest: blocks[3].ptr(),
+            host: blocks[3].ptr(),
+            guest: blocks[4].ptr(),
             host_mask: self.host_xsave_mask,
         });
         // SAFETY: blocks are pinned, exclusively owned and
         // held in the entry for the backend's whole life;
         // the VPID is unique; XSAVE areas are the zeroed,
-        // page-aligned blocks[2]/[3]. VMX residency on the
+        // page-aligned blocks[3]/[4]. VMX residency on the
         // executing CPU is a precondition of `run`,
         // discharged by checkout; memslot pages are pinned
         // by the registry for as long as EPT maps them.
@@ -1479,6 +1509,10 @@ impl<S: BridgePageSource, O: VmxCpuOps, A: VmxonAllocator> VmxBridge<S, O, A> {
                 blocks[0].pa(),
                 vpid,
                 xsave_areas,
+                PinnedPage {
+                    virt: blocks[2].ptr(),
+                    phys: blocks[2].pa(),
+                },
                 self.phys,
             )
         };

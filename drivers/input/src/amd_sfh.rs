@@ -1535,7 +1535,7 @@ pub fn probe(
                 "  amd-sfh: MP2 {:?} present but reports no sensors",
                 gen
             );
-            return Err(narf_bus::ProbeError::BadDevice);
+            return Err(narf_bus::ProbeError::NotDriven("no sensors"));
         }
         Ok(n) => {
             let _ = writeln!(

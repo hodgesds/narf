@@ -1206,11 +1206,7 @@ mod tests {
         let pending = [
             DrmSyncFile::device(Arc::new(PendingFence)),
             DrmSyncFile::vblank(far),
-            DrmSyncFile::merge(
-                &DrmSyncFile::vblank(far),
-                &DrmSyncFile::vblank(1),
-                &[0; 32],
-            ),
+            DrmSyncFile::merge(&DrmSyncFile::vblank(far), &DrmSyncFile::vblank(1), &[0; 32]),
         ];
         for file in &pending {
             if FileOps::poll_deadline(file).is_some() {
@@ -1704,7 +1700,13 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
     const TIOCCONS: u32 = narf_filesystem::devfs_pty::TIOCCONS;
     if cmd == TIOCCONS {
         const CONSOLE_RDEV: u64 = narf_filesystem::devfs::linux_makedev(5, 1);
-        let r = if !capable(CAP_SYS_ADMIN) {
+        let hung_up = ops.tty_id().is_none()
+            && ops.as_pty_master_id().is_none()
+            && ops.tty_fg_pgrp().is_some();
+        let r = if hung_up {
+            // `hung_up_tty_ioctl`.
+            errno_ret(EIO)
+        } else if !capable(CAP_SYS_ADMIN) {
             errno_ret(EPERM)
         } else if ops.rdev() == CONSOLE_RDEV && ops.tty_id().is_some() {
             drop(narf_filesystem::console_tty::take_redirect());
@@ -2050,10 +2052,34 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
     // 0's `ConsoleFile` share their port's foreground group, kept in task-id
     // space (what `read_pgid` and the SIGTTIN check compare).
     {
-        use narf_filesystem::devfs_pty::{TIOCGPGRP, TIOCGSID, TIOCSCTTY, TIOCSPGRP};
+        use narf_filesystem::devfs_pty::{
+            TCFLSH, TCSBRK, TCSETS, TCSETS2, TCSETSF, TCSETSF2, TCSETSW, TCSETSW2, TCXONC,
+            TIOCGPGRP, TIOCGSID, TIOCNOTTY, TIOCSCTTY, TIOCSETD, TIOCSPGRP,
+        };
 
         let master_id = ops.as_pty_master_id();
         if let Some(tty_id) = master_id.or(ops.tty_id()) {
+            // `tty_check_change`, before the argument is looked at. On a master
+            // `set_termios` and `tiocspgrp` ask about the slave (`real_tty`),
+            // the others about the master, which is nobody's terminal.
+            let changes = match cmd {
+                TCSETS | TCSETSW | TCSETSF | TCSETS2 | TCSETSW2 | TCSETSF2 | TIOCSPGRP => true,
+                TCSBRK | TCXONC | TCFLSH | TIOCSETD => master_id.is_none(),
+                _ => false,
+            };
+            if changes {
+                let fg = ops.tty_fg_pgrp().unwrap_or(0);
+                if let Err(denied) = tty_check_change(task, tty_id, fg, SIGTTOU) {
+                    match denied {
+                        // `tiocspgrp`: `if (retval == -EIO) return -ENOTTY;`.
+                        TtyDenied::Errno(EIO) if cmd == TIOCSPGRP => {
+                            ctx.set_return(errno_ret(ENOTTY));
+                        }
+                        denied => denied.finish(ctx),
+                    }
+                    return;
+                }
+            }
             let console = narf_filesystem::console_tty::port_by_id(tty_id);
             // `current->signal->tty == real_tty`.
             let is_ctty = || match console {
@@ -2068,9 +2094,21 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                         Ok(true) => 0,
                         Ok(false) | Err(narf_filesystem::FsError::Unsupported) => -ENOTTY,
                         Err(narf_filesystem::FsError::OperationNotPermitted) => -EPERM,
+                        Err(narf_filesystem::FsError::Io(_)) => -EIO,
                         Err(_) => -EINVAL,
                     };
                     ctx.set_return(SyscallReturn::ok(rc as u64));
+                    return;
+                }
+                // `current->signal->tty != tty`, so never through a master. A
+                // console's file answers for itself.
+                TIOCNOTTY if console.is_none() => {
+                    if master_id.is_some() || !is_ctty() {
+                        ctx.set_return(errno_ret(ENOTTY));
+                        return;
+                    }
+                    no_tty(task);
+                    ctx.set_return(SyscallReturn::ok(0));
                     return;
                 }
                 TIOCGPGRP | TIOCGSID => {
@@ -2157,11 +2195,13 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         // `tty_ioctl` handles TIOCGPTPEER for every tty and `ptm_open_peer`
         // refuses anything but a pty master with EIO
         // (`if (tty->driver != ptm_driver) return -EIO;`). A file that is no
-        // tty never reaches `tty_ioctl`: vfs_ioctl answers ENOTTY.
+        // tty never reaches `tty_ioctl`: vfs_ioctl answers ENOTTY. One that is
+        // hung up has a foreground group but no id (`hung_up_tty_ioctl`: EIO).
         let idx = match ops.as_pty_master_id() {
             Some(i) => i,
             None => {
-                let errno = if ops.tty_id().is_some() { EIO } else { ENOTTY };
+                let tty = ops.tty_id().is_some() || ops.tty_fg_pgrp().is_some();
+                let errno = if tty { EIO } else { ENOTTY };
                 ctx.set_return(errno_ret(errno));
                 return;
             }
@@ -2179,6 +2219,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             }
         };
         let ops_dyn: Arc<dyn narf_filesystem::FileOps> = slave;
+        let peer = Arc::clone(&ops_dyn);
         // `FD_ADD(flags, dentry_open(slave, flags))`: O_CLOEXEC becomes the
         // new descriptor's FD_CLOEXEC, and the open file description keeps
         // the access mode and the F_SETFL bits (O_NONBLOCK, O_APPEND, ...)
@@ -2223,6 +2264,11 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         });
         match new_fd {
             Some(f) => {
+                // It is an open of the slave like any other (`tty_open`).
+                if open_flags & 0o400 == 0 {
+                    // Without O_NOCTTY.
+                    tty_open_set_tty(task, &*peer, fd::opened_for_reading(open_flags));
+                }
                 // `ptm_open_peer` opens `{devpts_mntget(master), slave
                 // dentry}`, so the new file has a path like any open(2)
                 // result and `/proc/<pid>/fd/<n>` reads `/dev/pts/<N>`. glibc
@@ -2265,9 +2311,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             }
             let dmabuf = match ops.drm_prime_export_file(handle) {
                 Ok(file) => file,
-                Err(
-                    narf_filesystem::FsError::NotFound | narf_filesystem::FsError::Unsupported,
-                ) => {
+                Err(narf_filesystem::FsError::NotFound | narf_filesystem::FsError::Unsupported) => {
                     ctx.set_return(errno_ret(ENOENT));
                     return;
                 }
@@ -2411,6 +2455,11 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                     Some(f) => ctx.set_return(SyscallReturn::ok(f as u64)),
                     None => ctx.set_return(errno_ret(EMFILE)),
                 }
+                return;
+            }
+            // `pidfd_ioctl`: a task without an `nsproxy`.
+            if flavour.is_some() && crate::task::task_has_exited(target_task) {
+                ctx.set_return(errno_ret(ESRCH));
                 return;
             }
         }
@@ -2972,6 +3021,13 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         Err(narf_filesystem::FsError::ArgumentListTooLong) => {
             ctx.set_return(errno_ret(E2BIG));
         }
+        // VHOST_SET_FEATURES with a bit that was not offered, and
+        // VHOST_SET_MEM_TABLE with padding set.
+        Err(narf_filesystem::FsError::OperationNotSupported)
+            if matches!(cmd, 0x4008_af00 | 0x4008_af03) =>
+        {
+            ctx.set_return(errno_ret(EOPNOTSUPP));
+        }
         Err(narf_filesystem::FsError::NotFound)
             if matches!(
                 cmd,
@@ -3081,10 +3137,17 @@ mod btrfs_tests {
             for destroy in [BTRFS_IOC_SNAP_DESTROY, BTRFS_IOC_SNAP_DESTROY_V2] {
                 let relay = |cmd: u32, name: &str, checked: Option<u64>| {
                     // `name` in the two forms of the argument.
-                    let at = if cmd == BTRFS_IOC_SNAP_DESTROY_V2 { 56 } else { 8 };
+                    let at = if cmd == BTRFS_IOC_SNAP_DESTROY_V2 {
+                        56
+                    } else {
+                        8
+                    };
                     let mut args = alloc::vec![0u8; 4096];
                     args[at..at + name.len()].copy_from_slice(name.as_bytes());
-                    matches!(relay_fs_ioctl(&file, cmd, 0, &args, 0, checked), Some(Ok(_)))
+                    matches!(
+                        relay_fs_ioctl(&file, cmd, 0, &args, 0, checked),
+                        Some(Ok(_))
+                    )
                 };
                 for name in ["checked", "other"] {
                     if find(name).is_none() && !relay(BTRFS_IOC_SUBVOL_CREATE, name, None) {

@@ -477,9 +477,11 @@ pub mod ipv6 {
         Forwarding,
         AcceptRedirects,
         MaxAddresses,
+        AcceptDad,
+        DadTransmits,
     }
 
-    const KEYS: usize = 10;
+    const KEYS: usize = 12;
 
     impl Key {
         /// Every key, in procfs order.
@@ -494,6 +496,8 @@ pub mod ipv6 {
             Key::Forwarding,
             Key::AcceptRedirects,
             Key::MaxAddresses,
+            Key::AcceptDad,
+            Key::DadTransmits,
         ];
 
         /// The file name under `conf/<dev>/`.
@@ -509,6 +513,8 @@ pub mod ipv6 {
                 Key::Forwarding => "forwarding",
                 Key::AcceptRedirects => "accept_redirects",
                 Key::MaxAddresses => "max_addresses",
+                Key::AcceptDad => "accept_dad",
+                Key::DadTransmits => "dad_transmits",
             }
         }
 
@@ -531,10 +537,19 @@ pub mod ipv6 {
             self as usize
         }
 
-        /// Linux `ipv6_devconf` / `ipv6_devconf_dflt` defaults.
+        /// `ipv6_devconf`'s default, where it is not `ipv6_devconf_dflt`'s.
+        const fn linux_default_all(self) -> i32 {
+            match self {
+                Key::AcceptDad => 0,
+                _ => self.linux_default(),
+            }
+        }
+
+        /// Linux `ipv6_devconf_dflt` defaults.
         const fn linux_default(self) -> i32 {
             match self {
                 Key::AcceptRa | Key::Autoconf | Key::AcceptRedirects => 1,
+                Key::AcceptDad | Key::DadTransmits => 1,
                 Key::UseTempaddr | Key::DisableIpv6 | Key::AddrGenMode | Key::Forwarding => 0,
                 Key::HopLimit => 64,
                 Key::Mtu => 1280,
@@ -556,10 +571,16 @@ pub mod ipv6 {
             AtomicI32::new(Key::Forwarding.linux_default()),
             AtomicI32::new(Key::AcceptRedirects.linux_default()),
             AtomicI32::new(Key::MaxAddresses.linux_default()),
+            AtomicI32::new(Key::AcceptDad.linux_default()),
+            AtomicI32::new(Key::DadTransmits.linux_default()),
         ]
     }
 
-    static ALL: [AtomicI32; KEYS] = defaults();
+    static ALL: [AtomicI32; KEYS] = {
+        let mut all = defaults();
+        all[Key::AcceptDad as usize] = AtomicI32::new(Key::AcceptDad.linux_default_all());
+        all
+    };
     static DEFAULT: [AtomicI32; KEYS] = defaults();
 
     #[derive(Clone, Debug)]
@@ -691,10 +712,25 @@ pub mod ipv6 {
         device(iface, Key::MaxAddresses)
     }
 
+    /// How many probes duplicate address detection sends on `iface`
+    /// (`dad_transmits`, kept in a u8: `ifp->dad_probes`); `None` if it does
+    /// not run there: `accept_dad` is below 1 for the device and for all
+    /// (`addrconf_dad_begin`).
+    pub fn dad_probes(iface: &str) -> Option<u8> {
+        (all(Key::AcceptDad) >= 1 || device(iface, Key::AcceptDad) >= 1)
+            .then(|| device(iface, Key::DadTransmits) as u8)
+    }
+
+    /// Turn RFC 8981 addresses off for `iface`: no random identifier was
+    /// free (`ipv6_create_tempaddr` past `regen_max_retry`).
+    pub fn give_up_tempaddr(iface: &str) {
+        set_device(iface, Key::UseTempaddr, -1);
+    }
+
     /// Every value back at its Linux default. Test-only.
     pub fn __reset_for_test() {
         for key in Key::ALL {
-            ALL[key.index()].store(key.linux_default(), Ordering::Relaxed);
+            ALL[key.index()].store(key.linux_default_all(), Ordering::Relaxed);
             DEFAULT[key.index()].store(key.linux_default(), Ordering::Relaxed);
         }
         DEV_CONF.lock().clear();

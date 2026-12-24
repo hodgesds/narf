@@ -110,6 +110,12 @@ the first BPF access. Kernel-side BPF work (map updates from syscalls,
 JIT writes, perf ring reads) runs on a task CR3 and is unaffected. Only
 the sixteen domain clones are narrowed.
 
+**Module memory is not covered.** The per-domain windows behind
+`narf_kmalloc` (slot 278) and the module images (slot 511) are present in
+every clone, so under PCID, as without any backend, one module can reach
+another's. A slot per domain in the table above would close the first half;
+it is not done (#4165).
+
 ### The access graph this rests on
 
 Confinement is safe only if nothing running inside a driver-domain guard

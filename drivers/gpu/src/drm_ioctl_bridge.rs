@@ -10330,6 +10330,10 @@ fn present_intel_frame(card_index: u32, frame: &IntelFrame) -> Result<(), FsErro
     }
     const GPU_FENCE_TIMEOUT_MS: u64 = 15_000;
     let object = &frame.object;
+    // A purged object has a size and no pages: EFAULT, as pinning one is.
+    if object.is_purged() {
+        return Err(FsError::BadAddress);
+    }
     for fence in object.dma_buf.resv.fences(DmaResvUsage::Write) {
         if !fence.is_signalled() && !fence.wait(GPU_FENCE_TIMEOUT_MS) {
             return Err(FsError::Busy);
@@ -10367,7 +10371,8 @@ fn present_intel_frame(card_index: u32, frame: &IntelFrame) -> Result<(), FsErro
 
 /// Copy up to `len` bytes of line `row` (at `row * pitch`) of an object of
 /// `size` bytes in 4 KiB `pages` to `dst`, crossing page boundaries; bytes
-/// past the object's end are not read. Returns the bytes copied.
+/// past the object's end or the last of `pages` are not read. Returns the
+/// bytes copied.
 ///
 /// # Safety
 /// `pages` are live frames of the object, retained for the call, and `dst`
@@ -10387,14 +10392,16 @@ pub(crate) unsafe fn copy_object_row(
     while done < len {
         let at = start + done as u64;
         let n = (4096 - (at % 4096) as usize).min(len - done);
-        let src =
-            narf_memory::PhysAddr::new(pages[(at / 4096) as usize] + at % 4096).kernel_ptr::<u8>();
+        let Some(page) = pages.get((at / 4096) as usize) else {
+            break;
+        };
+        let src = narf_memory::PhysAddr::new(page + at % 4096).kernel_ptr::<u8>();
         // SAFETY: `src..src + n` lies in one of the object's pages; `dst`
         // has `len` bytes (caller contract).
         unsafe { core::ptr::copy_nonoverlapping(src, dst.add(done), n) };
         done += n;
     }
-    len
+    done
 }
 #[cfg(not(feature = "intel"))]
 fn present_intel_frame(_card_index: u32, frame: &IntelFrame) -> Result<(), FsError> {

@@ -323,6 +323,17 @@ The registry gains what the card needs:
     ioctl on an existing open fails with `ENODEV`.
   - `has_render_node(N)` is `is_present(N) && render_node()`.
 
+`/dev/dri/card<N>` and `renderD<128+N>` (`drm_devfs_bridge::DriDir`): a path
+walk finds the device inode (mode, owners, ACL, number) and changes nothing
+on the device. Only `open(2)`, after its permission check, makes a DRM file
+(`drm_open`): it counts for the last close, and the first primary open of a
+device without a master becomes master (`drm_master_open`). An `O_PATH`
+descriptor is not an open. An unplugged device is ENODEV, an `O_EXCL` open
+EBUSY.
+`DRM_IOCTL_SET_MASTER` and `DROP_MASTER` first check the caller
+(`drm_master_check_perm`): the process that opened a file which has held
+master, or CAP_SYS_ADMIN, else EACCES.
+
 DRM debugfs (`drm_debugfs`, Linux 7.4 `drm_debugfs.c`): `init()` (a
 `Stage::Late` initcall) creates `/sys/kernel/debug/dri` and a refresh hook
 that keeps it in step with the registry. Every present card gets
@@ -2982,9 +2993,11 @@ Both primary and render node construction acquire a per-card client lease
 before namespaces or master side effects, including before backend readiness
 and on GT-only cards without a mode-state `Card`. The lease outlives namespace
 destruction and the last `Arc` of its file. Request acceptance atomically
-requires zero clients and closes the same gate. New devfs lookups temporarily
-return no file while that gate is closed; directory enumeration may still list
-the nodes. Other vendors and invalid indices create no Intel gate.
+requires zero clients and closes the same gate. `open(2)` of either node waits
+while the start of a card, a change or the recovery after one holds that gate,
+as Linux's waits for `filelist_mutex`, and is refused with EBUSY once the GT
+owner has ended in a failure (`owner_failed`); the nodes stay listed and
+`stat` still works. Other vendors and invalid indices create no Intel gate.
 
 The worker first takes a runtime-PM reference outside the GT mutex. Under
 that mutex it requires the exact old epoch/partition and an idle `GuCGt`,
@@ -15532,7 +15545,7 @@ BACO feature, now allowed at boot). NARF evaluates no AML, so neither PX
 with MACO circuitry, else BACO. The PCI function is registered as probe
 leaves it, with a 5000 ms autosuspend, `allow` and `put_autosuspend`.
 References: every DRM ioctl on the card and render node
-(amdgpu_drm_ioctl), an open queues a resume (devfs lookup is synchronous),
+(amdgpu_drm_ioctl), an open queues a resume (it is synchronous),
 each lit CRTC (amdgpu_dm's commit tail, from `publish_outputs`), hwmon
 power-cap and performance-level writes (amdgpu_pm_get_access), the S3
 transition, and permanently a kernel console that draws into this GPU's

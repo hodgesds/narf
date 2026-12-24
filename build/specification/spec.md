@@ -143,6 +143,11 @@ kernel IPC. CI checks both native-ring feature configurations.
 - `NARF_FIRMWARE_TRUSTED_KEYS=/absolute/path/keys.txt` embeds firmware
   verification public keys (one 64-digit hex Ed25519 key per line).
   Firmware bootstrap installs them before signed-blob discovery.
+- The boot header names the commit that the kernel was built from. After an
+  x86_64 link, `cargo narf` writes it into the image: the first 12 digits of
+  `HEAD`, plus `-dirty` when a tracked file has uncommitted changes. A build
+  without git, such as from a release tarball, can set `NARF_BUILD_COMMIT`
+  instead; otherwise the header names no commit.
 - `cargo narf firmware pack-firmware --name NAME --payload FILE --signature SIG
   --public-key KEY` verifies an externally signed BLAKE3 payload digest
   and stages the NRFW blob in `target/firmware/NAME`. `SIG` and `KEY` are

@@ -42,6 +42,8 @@ rustflags = [
     "-C", "link-arg=--emit-relocs",
     # Stack canaries (frame/src/canary.rs).
     "-Z", "stack-protector=strong",
+    # Frame pointers, for walks of kernel stacks (scheduler/src/unwind.rs).
+    "-C", "force-frame-pointers=yes",
     # Compiler frame sizes for the stack-frame budget gate
     # (build/cargo-narf/src/dev/frame_budget.rs).
     "-Z", "emit-stack-sizes",
@@ -85,6 +87,7 @@ rustflags = [
     # pipeline on both arches so there is one table format and one apply pass.
     "-C", "link-arg=--emit-relocs",
     "-Z", "stack-protector=strong",
+    "-C", "force-frame-pointers=yes",
     "-Z", "emit-stack-sizes",
     "-C", "code-model=small",
     "-C", "target-feature=+lse",

@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/xdp/xsk.c (xsk_create, xsk_bind),
 // net/netlink/af_netlink.c (netlink_allowed, netlink_bind,
-// netlink_setsockopt), kernel/audit.c (audit_multicast_bind),
+// netlink_setsockopt, netlink_sendmsg, netlink_connect, netlink_lookup,
+// do_one_broadcast), kernel/audit.c (audit_multicast_bind),
 // net/ethtool/ioctl.c (dev_ethtool).
 // Linux kernel credits: see LICENSES.md.
 
@@ -16,6 +17,7 @@ const AF_XDP: u64 = 44;
 const AF_BYPASS: u64 = 45;
 const SOCK_RAW: u64 = 3;
 const NETLINK_ROUTE: u64 = 0;
+const NETLINK_USERSOCK: u64 = 2;
 const NETLINK_SOCK_DIAG: u64 = 4;
 const NETLINK_XFRM: u64 = 6;
 const NETLINK_AUDIT: u64 = 9;
@@ -152,6 +154,325 @@ fn smoke_abi_netlink_groups_need_the_family_capability() -> TestResult {
 kernel_test_in!(
     "syscall_abi",
     smoke_abi_netlink_groups_need_the_family_capability
+);
+
+/// A 12-byte `struct sockaddr_nl` with a port id.
+fn sockaddr_nl_to(portid: u32, groups: u32) -> [u8; 12] {
+    let mut addr = sockaddr_nl(groups);
+    addr[4..8].copy_from_slice(&portid.to_ne_bytes());
+    addr
+}
+
+/// The port id of `fd`, 0 without one.
+fn portid(fd: u64) -> i32 {
+    let mut addr = [0u8; 12];
+    let mut len = 12u32;
+    let args = a2(fd, addr.as_mut_ptr() as u64, &raw mut len as u64);
+    if sys(Syscall::SocketGetSockName, args) != 0 {
+        return 0;
+    }
+    i32::from_ne_bytes([addr[4], addr[5], addr[6], addr[7]])
+}
+
+fn connect(fd: u64, addr: &[u8]) -> i64 {
+    sys(
+        Syscall::SocketConnect,
+        a2(fd, addr.as_ptr() as u64, addr.len() as u64),
+    )
+}
+
+/// `sendto`, or `send` with an empty address.
+fn send_to(fd: u64, buf: &[u8], addr: &[u8]) -> i64 {
+    let to = if addr.is_empty() {
+        0
+    } else {
+        addr.as_ptr() as u64
+    };
+    sys(
+        Syscall::SocketSend,
+        a5(
+            fd,
+            buf.as_ptr() as u64,
+            buf.len() as u64,
+            0,
+            to,
+            addr.len() as u64,
+        ),
+    )
+}
+
+fn recv(fd: u64, buf: &mut [u8]) -> i64 {
+    const MSG_DONTWAIT: u64 = 0x40;
+    sys(
+        Syscall::SocketRecv,
+        a3(fd, buf.as_mut_ptr() as u64, buf.len() as u64, MSG_DONTWAIT),
+    )
+}
+
+/// `netlink_allowed(sock, NL_CFG_F_NONROOT_SEND)`: naming another socket or a
+/// group as the destination needs CAP_NET_ADMIN over the network namespace,
+/// when it is sent to and when it is connected to. NETLINK_USERSOCK needs
+/// nothing, and neither does a request to the kernel.
+fn smoke_abi_netlink_sends_to_others_need_cap_net_admin() -> TestResult {
+    const PORT: u32 = 71_101;
+    const GROUP: u32 = 1 << 21;
+    with_setup(|| {
+        let mut buf = [0u8; 16];
+        let receiver = open(AF_NETLINK, NETLINK_KOBJECT_UEVENT)?;
+        let usersock = open(AF_NETLINK, NETLINK_USERSOCK)?;
+        if bind(receiver, &sockaddr_nl_to(PORT, GROUP)) != 0
+            || bind(usersock, &sockaddr_nl_to(PORT, 0)) != 0
+        {
+            return Err("netlink bind failed");
+        }
+        let sender = open(AF_NETLINK, NETLINK_KOBJECT_UEVENT)?;
+        let connected = open(AF_NETLINK, NETLINK_KOBJECT_UEVENT)?;
+        if connect(connected, &sockaddr_nl_to(PORT, 0)) != 0 {
+            return Err("a privileged connect to a port id failed");
+        }
+        for to in [sockaddr_nl_to(PORT, 0), sockaddr_nl_to(0, GROUP)] {
+            if send_to(sender, b"one", &to) != 3 || recv(receiver, &mut buf) != 3 {
+                return Err("a privileged send to a port id or a group did not arrive");
+            }
+        }
+
+        drop_caps(CAP_NET_ADMIN);
+        for to in [sockaddr_nl_to(PORT, 0), sockaddr_nl_to(0, GROUP)] {
+            if send_to(sender, b"two", &to) != EPERM || connect(sender, &to) != EPERM {
+                return Err("a port id or a group without CAP_NET_ADMIN is not EPERM");
+            }
+        }
+        if recv(receiver, &mut buf) != EAGAIN {
+            return Err("a refused send was delivered");
+        }
+        if connect(sender, &sockaddr_nl_to(0, 0)) != 0 {
+            return Err("connecting to the kernel needs a capability");
+        }
+        if send_to(connected, b"three", &[]) != 5 || recv(receiver, &mut buf) != 5 {
+            return Err("a socket that is connected already could not send");
+        }
+        let other = open(AF_NETLINK, NETLINK_USERSOCK)?;
+        if send_to(other, b"four", &sockaddr_nl_to(PORT, 0)) != 4 || recv(usersock, &mut buf) != 4 {
+            return Err("NETLINK_USERSOCK needs a capability to send");
+        }
+        for fd in [receiver, usersock, sender, connected, other] {
+            close(fd);
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_netlink_sends_to_others_need_cap_net_admin
+);
+
+/// `netlink_sendmsg` with a group and a port id: the group gets the message,
+/// then the port id does, and that is the answer. `netlink_getsockbyportid`: a
+/// connected socket takes messages from its peer only.
+fn smoke_abi_netlink_group_and_port_id_and_connected_peer() -> TestResult {
+    const PORT: u32 = 71_103;
+    const NO_PORT: u32 = 71_104;
+    const GROUP: u32 = 1 << 23;
+    with_setup(|| {
+        let mut buf = [0u8; 16];
+        let sender = open(AF_NETLINK, NETLINK_USERSOCK)?;
+        let member = open(AF_NETLINK, NETLINK_USERSOCK)?;
+        let both = open(AF_NETLINK, NETLINK_USERSOCK)?;
+        if bind(member, &sockaddr_nl(GROUP)) != 0 || bind(both, &sockaddr_nl_to(PORT, GROUP)) != 0 {
+            return Err("netlink bind failed");
+        }
+        if send_to(sender, b"one", &sockaddr_nl_to(PORT, GROUP)) != 3
+            || recv(member, &mut buf) != 3
+            || recv(both, &mut buf) != 3
+        {
+            return Err("a send to a group and a port id did not reach both");
+        }
+        if recv(both, &mut buf) != EAGAIN {
+            return Err("the port id got the message a second time through the group");
+        }
+        // Nobody has the port id; NETLINK_USERSOCK has no kernel socket.
+        for port in [NO_PORT, 0] {
+            if send_to(sender, b"four", &sockaddr_nl_to(port, GROUP)) != ECONNREFUSED
+                || recv(member, &mut buf) != 4
+                || recv(both, &mut buf) != 4
+            {
+                return Err("a send to a group and no port id");
+            }
+        }
+
+        if connect(member, &sockaddr_nl_to(PORT, 0)) != 0 {
+            return Err("netlink connect failed");
+        }
+        let to_member = sockaddr_nl_to(portid(member) as u32, 0);
+        if send_to(sender, b"one", &to_member) != ECONNREFUSED {
+            return Err("a connected socket took a message from another");
+        }
+        if send_to(both, b"one", &to_member) != 3 || recv(member, &mut buf) != 3 {
+            return Err("a connected socket did not get the message of its peer");
+        }
+        // AF_UNSPEC ends the connection.
+        if connect(member, &[0u8; 12]) != 0
+            || send_to(sender, b"one", &to_member) != 3
+            || recv(member, &mut buf) != 3
+        {
+            return Err("a socket that is not connected any more refused a message");
+        }
+        for fd in [sender, member, both] {
+            close(fd);
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_netlink_group_and_port_id_and_connected_peer
+);
+
+/// Netlink port ids and groups are those of the socket's network namespace:
+/// what a socket sends, and what the kernel says about a change that a request
+/// made, stays in it (`netlink_lookup`, `do_one_broadcast`).
+#[cfg(feature = "container")]
+fn smoke_abi_netlink_messages_stay_in_the_namespace() -> TestResult {
+    use narf_net::netlink_route::link_ops::rtnl_link_ops_get;
+
+    const CLONE_NEWNET: u64 = 0x4000_0000;
+    const PORT: u32 = 71_102;
+    const GROUP: u32 = 1 << 22;
+    const RTMGRP_LINK: u32 = 1;
+    const RTM_NEWLINK: u16 = 16;
+    const NLMSG_ERROR: u16 = 2;
+    const DEV: &str = "nlscope0";
+
+    struct Dummy;
+    impl Drop for Dummy {
+        fn drop(&mut self) {
+            if let Some(dellink) = rtnl_link_ops_get("dummy").and_then(|ops| ops.dellink) {
+                let _ = dellink(DEV);
+            }
+        }
+    }
+    /// `ip link add nlscope0 type dummy`, to be acknowledged.
+    fn new_dummy() -> [u8; 64] {
+        let mut msg = [0u8; 64];
+        msg[0..4].copy_from_slice(&64u32.to_ne_bytes());
+        msg[4..6].copy_from_slice(&RTM_NEWLINK.to_ne_bytes());
+        // NLM_F_REQUEST | NLM_F_ACK | NLM_F_EXCL | NLM_F_CREATE.
+        msg[6..8].copy_from_slice(&0x605u16.to_ne_bytes());
+        // The ifinfomsg (16..32) is all zero. IFLA_IFNAME:
+        msg[32..34].copy_from_slice(&13u16.to_ne_bytes());
+        msg[34..36].copy_from_slice(&3u16.to_ne_bytes());
+        msg[36..44].copy_from_slice(DEV.as_bytes());
+        // IFLA_LINKINFO { IFLA_INFO_KIND }:
+        msg[48..50].copy_from_slice(&16u16.to_ne_bytes());
+        msg[50..52].copy_from_slice(&18u16.to_ne_bytes());
+        msg[52..54].copy_from_slice(&10u16.to_ne_bytes());
+        msg[54..56].copy_from_slice(&1u16.to_ne_bytes());
+        msg[56..61].copy_from_slice(b"dummy");
+        msg
+    }
+
+    with_setup(|| {
+        let mut buf = [0u8; 2048];
+        let outer = open(AF_NETLINK, NETLINK_KOBJECT_UEVENT)?;
+        let outer_route = open(AF_NETLINK, NETLINK_ROUTE)?;
+        if bind(outer, &sockaddr_nl_to(PORT, GROUP)) != 0
+            || bind(outer_route, &sockaddr_nl(RTMGRP_LINK)) != 0
+        {
+            return Err("netlink bind failed");
+        }
+        if sys(Syscall::Unshare, a0(CLONE_NEWNET)) != 0 {
+            return Err("unshare(CLONE_NEWNET)");
+        }
+        let inner = open(AF_NETLINK, NETLINK_KOBJECT_UEVENT)?;
+        let inner_route = open(AF_NETLINK, NETLINK_ROUTE)?;
+        let sender = open(AF_NETLINK, NETLINK_KOBJECT_UEVENT)?;
+        if send_to(sender, b"one", &sockaddr_nl_to(PORT, 0)) != ECONNREFUSED {
+            return Err("a port id of another network namespace was found");
+        }
+        if bind(inner, &sockaddr_nl_to(PORT, GROUP)) != 0
+            || bind(inner_route, &sockaddr_nl(RTMGRP_LINK)) != 0
+        {
+            return Err("a port id is taken by a socket of another network namespace");
+        }
+        for to in [sockaddr_nl_to(PORT, 0), sockaddr_nl_to(0, GROUP)] {
+            if send_to(sender, b"one", &to) != 3 || recv(inner, &mut buf) != 3 {
+                return Err("a message did not arrive in its own network namespace");
+            }
+            if recv(outer, &mut buf) != EAGAIN {
+                return Err("a message arrived in another network namespace");
+            }
+        }
+
+        let changer = open(AF_NETLINK, NETLINK_ROUTE)?;
+        let _dummy = Dummy;
+        if send_to(changer, &new_dummy(), &[]) != 64
+            || recv(changer, &mut buf) < 20
+            || buf[4..6] != NLMSG_ERROR.to_ne_bytes()
+            || buf[16..20] != [0; 4]
+        {
+            return Err("creating a device in the network namespace failed");
+        }
+        if recv(inner_route, &mut buf) < 16 || buf[4..6] != RTM_NEWLINK.to_ne_bytes() {
+            return Err("the namespace was not told about its new device");
+        }
+        if recv(outer_route, &mut buf) != EAGAIN {
+            return Err("another namespace was told about the new device");
+        }
+        for fd in [outer, outer_route, inner, inner_route, sender, changer] {
+            close(fd);
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_netlink_messages_stay_in_the_namespace
+);
+
+/// `netlink_autobind`: the first socket of a protocol that does not ask for a
+/// port id gets the process id, the next ones ids that no process has.
+#[cfg(feature = "container")]
+fn smoke_abi_netlink_autobind_starts_at_the_process_id() -> TestResult {
+    const CLONE_NEWNET: u64 = 0x4000_0000;
+    with_setup(|| {
+        // In a namespace where no socket has a port id yet.
+        if sys(Syscall::Unshare, a0(CLONE_NEWNET)) != 0 {
+            return Err("unshare(CLONE_NEWNET)");
+        }
+        let pid = sys(Syscall::GetPid, a0(0));
+        let any = sockaddr_nl_to(0, 0);
+        let first = open(AF_NETLINK, NETLINK_ROUTE)?;
+        let second = open(AF_NETLINK, NETLINK_ROUTE)?;
+        let third = open(AF_NETLINK, NETLINK_ROUTE)?;
+        let other = open(AF_NETLINK, NETLINK_USERSOCK)?;
+        for fd in [first, second, third, other] {
+            if bind(fd, &any) != 0 {
+                return Err("bind without a port id failed");
+            }
+        }
+        if i64::from(portid(first)) != pid || i64::from(portid(other)) != pid {
+            return Err("the first socket of a protocol did not get the process id");
+        }
+        if portid(second) >= -4096 || portid(third) >= -4096 || portid(second) == portid(third) {
+            return Err("a later socket did not get an id of its own below the process ids");
+        }
+        // Again to its own id, but not to another.
+        if bind(second, &sockaddr_nl_to(portid(second) as u32, 0)) != 0
+            || bind(second, &sockaddr_nl_to(portid(third) as u32, 0)) != EINVAL
+        {
+            return Err("binding again to the port id");
+        }
+        for fd in [first, second, third, other] {
+            close(fd);
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_netlink_autobind_starts_at_the_process_id
 );
 
 /// `dev_ethtool` runs the command word it read and checked, whatever the

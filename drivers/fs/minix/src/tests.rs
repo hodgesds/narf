@@ -687,12 +687,28 @@ fn smoke_minix_mkdir_then_rmdir() -> TestResult {
     if poll_once(root.rmdir("sub")).and_then(|r| r.ok()).is_none() {
         return TestResult::Fail("rmdir failed");
     }
-    // The directory is still open, and its number has a new tenant.
+    // The directory is still open: it keeps its number, and has no names.
     let Some(Ok(next)) = poll_once(root.mkdir("next")) else {
         return TestResult::Fail("mkdir after rmdir failed");
     };
-    if next.ino() != sub.ino() {
-        return TestResult::Fail("the freed inode number was not used again");
+    if next.ino() == sub.ino() || sub.inode_attrs().nlink != 0 {
+        return TestResult::Fail("the inode of an open directory was freed");
+    }
+    if !matches!(poll_once(sub.create("x")), Some(Err(FsError::NotFound)))
+        || !matches!(
+            poll_once(sub.readdir_async(0, 8)),
+            Some(Err(FsError::NotFound))
+        )
+        || !matches!(
+            poll_once(sub.lookup_async("..")),
+            Some(Err(FsError::NotFound))
+        )
+        || !matches!(
+            poll_once(root.rename_to("hi.txt", &*sub, "x", 0)),
+            Some(Err(FsError::NotFound))
+        )
+    {
+        return TestResult::Fail("a removed directory still has names");
     }
     let made = next.dir_mtime_ns();
     if !matches!(
@@ -713,6 +729,239 @@ fn smoke_minix_mkdir_then_rmdir() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/minix", smoke_minix_mkdir_then_rmdir);
+
+/// Wait for a future that may wait for an RCU grace period, which each poll
+/// brings nearer.
+fn wait_rcu<F: core::future::Future>(future: F) -> Option<F::Output> {
+    let mut future = alloc::boxed::Box::pin(future);
+    (0..1_000_000).find_map(|_| poll_once(future.as_mut()))
+}
+
+/// A file that lost its last name stays whole for those who have it open
+/// (`minix_evict_inode`): it reads and writes as before, no other file gets
+/// its number or its zones, and all of it is free again after the last close.
+fn smoke_minix_removed_open_file_keeps_its_zones() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{sb_flags::RDONLY, FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use super::volume::MinixVolume;
+
+    // One with an indirect zone, for the open file, and one without.
+    const LEN: usize = 9 * 1024;
+    const SMALL: usize = 3 * 1024;
+    for replaced in [false, true] {
+        let device = RamBlockDevice::from_image(512, build_minix3_image_writable());
+        let mounted = poll_once(MinixVolume::mount(device.clone(), DomainId::DRIVER_0));
+        let Some(Ok(volume)) = mounted else {
+            return TestResult::Fail("mount failed");
+        };
+        let root = volume.root();
+        let write = |name: &str, len: usize, byte: u8| {
+            let file = poll_once(root.create(name))?.ok()?;
+            let wrote = poll_once(file.write(0, &vec![byte; len]))?.ok()?;
+            (wrote == len).then_some(file)
+        };
+        let holds = |file: &dyn narf_filesystem::FileOps, len: usize, byte: u8| {
+            let mut buf = vec![0u8; len];
+            matches!(poll_once(file.read(0, &mut buf)), Some(Ok(n)) if n == len)
+                && buf.iter().all(|&b| b == byte)
+        };
+        let free = || {
+            let stat = poll_once(volume.statfs())?.ok()?;
+            Some((stat.blocks_free, stat.files_free))
+        };
+
+        let moved = replaced.then(|| write("moved", SMALL, b'm'));
+        let before = free();
+        let Some(open) = write("open", LEN, b'o') else {
+            return TestResult::Fail("could not write the file");
+        };
+        let removed = if replaced {
+            poll_once(root.rename("moved", "open"))
+        } else {
+            poll_once(root.unlink("open"))
+        };
+        if !matches!(removed, Some(Ok(()))) || open.inode_attrs().nlink != 0 {
+            return TestResult::Fail("the file was not removed");
+        }
+        let Some(next) = write("next", SMALL, b'n') else {
+            return TestResult::Fail("could not write the next file");
+        };
+        if next.ino() == open.ino() || !holds(&*open, LEN, b'o') {
+            return TestResult::Fail("an open file lost its inode or its data");
+        }
+        if !matches!(
+            wait_rcu(volume.reconfigure_sb_async(RDONLY, RDONLY, "")),
+            Some(Err(FsError::Busy))
+        ) {
+            return TestResult::Fail("a remount read-only took the last write from an open file");
+        }
+        // What the open file does stays its own.
+        let done = matches!(poll_once(open.write(0, &[b'w'; LEN])), Some(Ok(LEN)))
+            && holds(&*open, LEN, b'w')
+            && matches!(poll_once(open.truncate(100)), Some(Ok(())))
+            && matches!(poll_once(open.set_perms(0o600)), Some(Ok(())))
+            && matches!(poll_once(open.truncate(0)), Some(Ok(())))
+            && matches!(poll_once(open.write(0, &[b'z'; LEN])), Some(Ok(LEN)));
+        if !done || !holds(&*next, SMALL, b'n') {
+            return TestResult::Fail("a write to a removed file changed another one");
+        }
+        if let Some(moved) = moved {
+            if !moved.is_some_and(|file| holds(&*file, SMALL, b'm')) {
+                return TestResult::Fail("the file that replaced it is damaged");
+            }
+        }
+        drop(next);
+        if !matches!(poll_once(root.unlink("next")), Some(Ok(()))) {
+            return TestResult::Fail("unlink of the next file failed");
+        }
+        // The last close frees it, and unmounting writes that down.
+        let ino = open.ino() as u32;
+        drop(open);
+        if !matches!(
+            wait_rcu(volume.reconfigure_sb_async(RDONLY, RDONLY, "")),
+            Some(Ok(()))
+        ) {
+            return TestResult::Fail("a closed file kept a remount read-only from working");
+        }
+        if !matches!(wait_rcu(root.syncfs()), Some(Ok(()))) {
+            return TestResult::Fail("syncfs failed");
+        }
+        match poll_once(volume.read_inode(ino)) {
+            Some(Ok(inode)) if inode.mode == 0 && inode.nlinks == 0 => {}
+            _ => return TestResult::Fail("the inode of a closed file was not cleared"),
+        }
+        drop((root, volume));
+        let mounted = poll_once(MinixVolume::mount(device, DomainId::DRIVER_0));
+        let Some(Ok(volume)) = mounted else {
+            return TestResult::Fail("second mount failed");
+        };
+        let after = poll_once(volume.statfs());
+        let after = after
+            .and_then(|r| r.ok())
+            .map(|s| (s.blocks_free, s.files_free));
+        // A file that was replaced leaves the name to the one that was there
+        // before.
+        if before.is_none() || after != before {
+            return TestResult::Fail("a removed file kept zones or its inode after the last close");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/minix",
+    smoke_minix_removed_open_file_keeps_its_zones
+);
+
+/// An unmount frees a removed file although its node is still there: only a
+/// dentry that is gone can hold one by then.
+fn smoke_minix_unmount_frees_what_a_dentry_holds() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use super::volume::MinixVolume;
+
+    let device = RamBlockDevice::from_image(512, build_minix3_image_writable());
+    let Some(Ok(volume)) = poll_once(MinixVolume::mount(device, DomainId::DRIVER_0)) else {
+        return TestResult::Fail("mount failed");
+    };
+    let root = volume.root();
+    let Some(Ok(file)) = poll_once(root.create("f")) else {
+        return TestResult::Fail("create failed");
+    };
+    if !matches!(poll_once(file.write(0, b"data")), Some(Ok(4)))
+        || !matches!(poll_once(root.unlink("f")), Some(Ok(())))
+    {
+        return TestResult::Fail("could not write and remove a file");
+    }
+    let mode = || {
+        poll_once(volume.read_inode(file.ino() as u32))?
+            .ok()
+            .map(|i| i.mode)
+    };
+    if !matches!(wait_rcu(root.syncfs()), Some(Ok(()))) || matches!(mode(), None | Some(0)) {
+        return TestResult::Fail("syncfs freed a file that is open");
+    }
+    volume.kill_sb();
+    if !matches!(wait_rcu(root.syncfs()), Some(Ok(()))) || mode() != Some(0) {
+        return TestResult::Fail("an unmount left a removed file allocated");
+    }
+    // Its node lets go of nothing that another file has by now.
+    let Some(Ok(next)) = poll_once(root.create("next")) else {
+        return TestResult::Fail("create after the unmount failed");
+    };
+    if next.ino() != file.ino() {
+        return TestResult::Fail("the freed inode number was not used again");
+    }
+    let size = next.stat().size;
+    if matches!(poll_once(file.write(0, b"stale")), Some(Ok(_))) || next.stat().size != size {
+        return TestResult::Fail("a node of the freed file wrote into the next one");
+    }
+    drop(file);
+    if !matches!(wait_rcu(root.syncfs()), Some(Ok(())))
+        || !matches!(
+            poll_once(volume.read_inode(next.ino() as u32)),
+            Some(Ok(inode)) if inode.mode != 0
+        )
+    {
+        return TestResult::Fail("an inode was freed twice");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/minix",
+    smoke_minix_unmount_frees_what_a_dentry_holds
+);
+
+/// The count of links goes no further than the format holds it: `EMLINK` at
+/// 250 on V1, whose field has 8 bits, and at 65530 on V2 and V3.
+fn smoke_minix_link_count_has_a_limit() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use super::volume::MinixVolume;
+
+    for (image, limit) in [
+        (build_minix1_image_writable(), 250),
+        (build_minix3_image_writable(), 65530),
+    ] {
+        let device = RamBlockDevice::from_image(512, image);
+        let mounted = poll_once(MinixVolume::mount(device, DomainId::DRIVER_0));
+        let Some(Ok(volume)) = mounted else {
+            return TestResult::Fail("mount failed");
+        };
+        let root = volume.root();
+        let Some(Ok(file)) = poll_once(root.create("f")) else {
+            return TestResult::Fail("create failed");
+        };
+        let set_links = |ino: u32, nlinks: u16| {
+            let mut inode = poll_once(volume.read_inode(ino))?.ok()?;
+            inode.nlinks = nlinks;
+            poll_once(volume.write_inode(ino, &inode))?.ok()
+        };
+        let ino = file.ino() as u32;
+        if set_links(ino, limit - 1).is_none() || set_links(1, limit).is_none() {
+            return TestResult::Fail("could not set a link count");
+        }
+        if !matches!(poll_once(root.link("f", "last")), Some(Ok(())))
+            || u32::from(limit) != file.inode_attrs().nlink
+        {
+            return TestResult::Fail("the last link that fits was refused");
+        }
+        if !matches!(
+            poll_once(root.link("f", "more")),
+            Some(Err(FsError::TooManyLinks))
+        ) || !matches!(poll_once(root.mkdir("d")), Some(Err(FsError::TooManyLinks)))
+        {
+            return TestResult::Fail("a link past the limit was made");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/minix", smoke_minix_link_count_has_a_limit);
 
 // ── Timestamps ──────────────────────────────────────────────────────
 //
@@ -1055,11 +1304,11 @@ fn smoke_minix_mmap_identity_is_per_inode() -> TestResult {
 kernel_test_in!("drivers/fs/minix", smoke_minix_mmap_identity_is_per_inode);
 
 /// Inode reuse after unlink (issue #679): the inode allocator hands
-/// a freed number to the next create, so the new file necessarily
-/// shares the old file's identity anchor while an open of the old
-/// file is still alive — what must separate the two files is the
-/// generation: the final unlink and the create each issue a fresh
-/// one, so the old tenant's retained pages can never validate
+/// a freed number to the next create once no open of the old file is
+/// left. Pages of the old file may still be retained, under an anchor
+/// whose address may be used again — what must separate the two files
+/// is the generation: the final unlink and the create each issue a
+/// fresh one, so the old tenant's retained pages can never validate
 /// against the new file.
 fn smoke_minix_mmap_identity_inode_reuse_after_unlink() -> TestResult {
     use narf_block::ram::RamBlockDevice;
@@ -1097,15 +1346,20 @@ fn smoke_minix_mmap_identity_inode_reuse_after_unlink() -> TestResult {
     {
         return TestResult::Fail("unlink one.txt failed");
     }
+    let meanwhile = match poll_once(root.create("open.txt")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("create open.txt failed"),
+    };
+    if meanwhile.ino() == ino || meanwhile.mmap_backing_identity() == id_first {
+        return TestResult::Fail("a new file has the identity of one that is still open");
+    }
+    drop(first);
     let second = match poll_once(root.create("two.txt")) {
         Some(Ok(f)) => f,
         _ => return TestResult::Fail("create two.txt failed"),
     };
     if second.ino() != ino {
         return TestResult::Fail("inode number was not reused (test premise)");
-    }
-    if second.mmap_backing_identity() != id_first {
-        return TestResult::Fail("reused inode reports a different identity");
     }
     if second.mmap_cache_generation() == Some(gen_first) {
         return TestResult::Fail(
@@ -1692,7 +1946,7 @@ fn build_minix1_image_writable() -> Vec<u8> {
     img[sb + 6..sb + 8].copy_from_slice(&1u16.to_le_bytes()); // s_zmap_blocks
     img[sb + 8..sb + 10].copy_from_slice(&5u16.to_le_bytes()); // s_firstdatazone
     img[sb + 10..sb + 12].copy_from_slice(&0u16.to_le_bytes()); // s_log_zone_size
-    img[sb + 12..sb + 16].copy_from_slice(&0x7fff_ffffu32.to_le_bytes()); // s_max_size
+    img[sb + 12..sb + 16].copy_from_slice(&((7 + 512 + 512 * 512) * 1024u32).to_le_bytes()); // s_max_size
     img[sb + 16..sb + 18].copy_from_slice(&0x138Fu16.to_le_bytes()); // V1, 30-char names
     img[BS * 2] = 0b0000_0111; // inode bitmap: reserved + inodes 1, 2
     img[BS * 3] = 0b0000_0111; // zone bitmap: reserved + zones 5, 6
@@ -2956,6 +3210,16 @@ fn smoke_minix_mount_refuses_impossible_geometry() -> TestResult {
             return TestResult::Fail(what);
         }
     }
+    // V1 zone pointers map 7 + 512 + 512 * 512 zones of 1 KiB, the fixture's
+    // limit.
+    let mut img = build_minix1_image_writable();
+    if !matches!(mount(img.clone()), Some(Ok(_))) {
+        return TestResult::Fail("the undamaged V1 image did not mount");
+    }
+    img[1024 + 12] += 1;
+    if !matches!(mount(img), Some(Err(FsError::InvalidData))) {
+        return TestResult::Fail("a V1 file size limit past the zone pointers was accepted");
+    }
     if !matches!(mount(build_minix3_image(b"")), Some(Ok(_))) {
         return TestResult::Fail("the undamaged image did not mount");
     }
@@ -2965,6 +3229,51 @@ kernel_test_in!(
     "drivers/fs/minix",
     smoke_minix_mount_refuses_impossible_geometry
 );
+
+/// `s_max_size` limits every file: a write at or past it and a truncate past it
+/// are `EFBIG`, and a write that crosses it is cut short there.
+fn smoke_minix_file_size_limit() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsError;
+    use narf_lib::id::DomainId;
+
+    const LIMIT: u64 = 3000;
+    for mut img in [build_minix1_image_writable(), build_minix3_image(b"")] {
+        img[1024 + 12..1024 + 16].copy_from_slice(&(LIMIT as u32).to_le_bytes());
+        let device = RamBlockDevice::from_image(512, img);
+        let volume = match poll_once(MinixVolume::mount(device, DomainId::DRIVER_0)) {
+            Some(Ok(v)) => v,
+            _ => return TestResult::Fail("mount failed"),
+        };
+        let file = match poll_once(volume.root().lookup_async("hi.txt")) {
+            Some(Ok(f)) => f,
+            _ => return TestResult::Fail("lookup failed"),
+        };
+        if poll_once(file.write(LIMIT, b"x")) != Some(Err(FsError::FileTooLarge))
+            || poll_once(file.write(u64::MAX, b"x")) != Some(Err(FsError::FileTooLarge))
+        {
+            return TestResult::Fail("a write past the limit was accepted");
+        }
+        if poll_once(file.write(LIMIT - 2, b"abcd")) != Some(Ok(2)) || file.stat().size != LIMIT {
+            return TestResult::Fail("a write over the limit was not cut short there");
+        }
+        for len in [LIMIT + 1, (1 << 32) + 5] {
+            if poll_once(file.truncate(len)) != Some(Err(FsError::FileTooLarge)) {
+                return TestResult::Fail("a truncate past the limit was accepted");
+            }
+        }
+        if file.stat().size != LIMIT {
+            return TestResult::Fail("a refused truncate changed the size");
+        }
+        if poll_once(file.truncate(1)) != Some(Ok(()))
+            || poll_once(file.truncate(LIMIT)) != Some(Ok(()))
+        {
+            return TestResult::Fail("a truncate up to the limit was refused");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/minix", smoke_minix_file_size_limit);
 
 /// A directory larger than the volume's data zones is damaged: it reads as
 /// `Corrupted` (`EUCLEAN`).
