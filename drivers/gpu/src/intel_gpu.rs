@@ -523,15 +523,22 @@ pub fn kms_console_paused() -> bool {
 /// `mode == DRM_MODE_DPMS_ON`. Without a KMS master the display-14 panel's
 /// crtc goes off or back on; with a master nothing changes. Linux's
 /// `drm_fb_helper_blank` ignores the commit's result and the fbdev ioctl
-/// is synchronous here, so the transition runs as a task.
+/// is synchronous here, so the transition runs as a task. Two of them may
+/// run on two CPUs: one at a time, each applies the last request, so an
+/// unblank after a blank never ends dark.
 pub fn fbdev_dpms(on: bool) {
+    static WANTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+    static TRANSITION: narf_lib::mutex::Mutex<()> = narf_lib::mutex::Mutex::new(());
     let Some(bar) = with_controller(|gpu| gpu.gtt_mmadr) else {
         return;
     };
     if gen_of_bar(&bar) != Some(Generation::MeteorLake) {
         return;
     }
+    WANTED.store(on, Ordering::Release);
     let _ = narf_scheduler::spawn(async move {
+        let _transition = TRANSITION.lock().await;
+        let on = WANTED.load(Ordering::Acquire);
         let _ = crate::intel_gpu_kms::console_dpms_for_bar(&bar, on).await;
     });
 }
