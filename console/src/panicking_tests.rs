@@ -208,15 +208,16 @@ kernel_test_in!("console/panic", smoke_panic_failed_step_makes_way);
 fn smoke_panic_fatal_report_per_cpu() -> TestResult {
     narf_lib::sync::without_interrupts(|| {
         let me = narf_lib::percpu::current_cpu();
+        let other = narf_lib::percpu::MAX_CPUS - 1;
         if in_fatal_report() {
             return TestResult::Fail("no fatal report is being printed");
         }
         FATAL_REPORT.set(me, Ordering::AcqRel);
-        FATAL_REPORT.set(me + 1, Ordering::AcqRel);
+        FATAL_REPORT.set(other, Ordering::AcqRel);
         let mine = in_fatal_report() && may_not_wait();
         FATAL_REPORT.clear(me, Ordering::AcqRel);
         let others = in_fatal_report();
-        FATAL_REPORT.clear(me + 1, Ordering::AcqRel);
+        FATAL_REPORT.clear(other, Ordering::AcqRel);
         if !mine {
             return TestResult::Fail("another CPU's fatal report replaced this one's");
         }

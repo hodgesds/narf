@@ -393,10 +393,10 @@ fn smoke_panic_thaws_the_suspended_clock() -> TestResult {
         let before = crate::suspended_cycles();
         crate::timekeeping_suspend();
         let frozen = crate::now_cycles();
-        let another = narf_lib::percpu::current_cpu() + 1;
-        narf_lib::panic_cpu::__test_set_panic_cpu(Some(another));
+        // No CPU has this id.
+        narf_lib::panic_cpu::__test_set_panic_cpu(Some(narf_lib::percpu::MAX_CPUS));
         let still = crate::now_cycles() == frozen;
-        narf_lib::panic_cpu::__test_set_panic_cpu(Some(another - 1));
+        narf_lib::panic_cpu::__test_set_panic_cpu(Some(narf_lib::percpu::current_cpu()));
         let first = crate::now_cycles();
         let deadline = crate::Deadline::after_us(10);
         // Bounded by the counter itself, should the clock stand still.

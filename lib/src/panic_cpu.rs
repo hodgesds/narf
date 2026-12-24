@@ -157,7 +157,8 @@ mod tests {
             }
             __test_set_panic_cpu(Some(me));
             let mine = in_progress() && on_this_cpu() && !on_other_cpu() && !try_start();
-            __test_set_panic_cpu(Some(me + 1));
+            // No CPU has this id.
+            __test_set_panic_cpu(Some(crate::percpu::MAX_CPUS));
             let other = in_progress() && !on_this_cpu() && on_other_cpu() && !try_start();
             __test_set_panic_cpu(None);
             if !mine || !other {
