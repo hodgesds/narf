@@ -2118,6 +2118,9 @@ const PERF_EVENT_IOC_ID: u32 = 0x8008_2407;
 /// ENOTTY, with the note that BPF should land only once its capability and
 /// safety story existed. It does now (`bpf/specification/spec.md` §4).
 const PERF_EVENT_IOC_SET_BPF: u32 = 0x4004_2408;
+/// The `enum bpf_prog_type` values that [`PERF_EVENT_IOC_SET_BPF`] takes.
+const BPF_PROG_TYPE_RAW_TRACEPOINT: u32 = 17;
+const BPF_PROG_TYPE_TRACING: u32 = 26;
 const PERF_EVENT_IOC_PAUSE_OUTPUT: u32 = 0x4004_2409;
 const PERF_IOC_FLAG_GROUP: usize = 1;
 const PERF_MMAP_PAGE_BYTES: usize = 4096;
@@ -6934,6 +6937,15 @@ impl FileOps for PerfEventFile {
                 // PERF_EVENT_REGISTRY, so a sleepable program would be
                 // awaiting with a lock held (spec §4.4).
                 if prog.context() != narf_bpf_verifier::kfunc::Context::Atomic {
+                    return Err(FsError::InvalidData);
+                }
+                // `perf_event_set_bpf_prog` takes only the program types made
+                // for a tracepoint, which are the ones whose load asked for
+                // CAP_PERFMON.
+                if !matches!(
+                    prog.linux_prog_type(),
+                    None | Some(BPF_PROG_TYPE_RAW_TRACEPOINT | BPF_PROG_TYPE_TRACING)
+                ) {
                     return Err(FsError::InvalidData);
                 }
                 *self.bpf_prog.lock() = Some(prog);

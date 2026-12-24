@@ -20974,21 +20974,27 @@ pub(crate) fn task_may_use_bpf() -> bool {
     // what every pre-5.8 loader asks for, and dropping it here would break
     // callers that predate the split.
     //
-    // LINUX-GAP: Linux splits further by program type —
-    // `is_net_admin_prog_type` additionally demands CAP_NET_ADMIN (socket
-    // filters, XDP, tc) and `is_perfmon_prog_type` CAP_PERFMON (kprobes,
-    // tracepoints, perf events). NARF asks this one question for every
-    // command and every program type, which spec §4.10 fixes as the design
-    // ("no unprivileged mode and no second set of limits"); the per-type
-    // split would need the program-type taxonomy carried through the loader
-    // first.
-    capable(CAP_BPF) || capable(CAP_SYS_ADMIN)
+    // This is what every command needs. What reaches past the caller's own
+    // objects needs more, asked where it happens: CAP_NET_ADMIN or
+    // CAP_PERFMON by program type (`prog_load`), CAP_NET_ADMIN for a map of
+    // sockets or devices, CAP_SYS_ADMIN to go through every object by id.
+    bpf_token_capable(CAP_BPF)
+}
+
+/// `bpf_token_capable(NULL, cap)`: `cap` or CAP_SYS_ADMIN, in the initial
+/// user namespace. NARF has no BPF token.
+pub(crate) fn bpf_token_capable(cap: u32) -> bool {
+    capable(cap) || capable(CAP_SYS_ADMIN)
 }
 
 /// `CAP_BPF` — "employ privileged BPF operations", split out of
 /// CAP_SYS_ADMIN in Linux 5.8 so that a BPF tool need not also be able to do
 /// everything else CAP_SYS_ADMIN permits.
 pub(crate) const CAP_BPF: u32 = 39;
+
+/// `CAP_PERFMON`: performance monitoring and observability, which for
+/// `bpf(2)` is the program types that see the whole system's events.
+pub(crate) const CAP_PERFMON: u32 = 38;
 
 /// Filesystem identity used when creating Linux-visible inodes outside the
 /// generic open path (notably POSIX message queues).

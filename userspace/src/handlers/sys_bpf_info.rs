@@ -712,7 +712,16 @@ fn get_next_id(attr_uptr: u64, size: usize, next: impl FnOnce(u32) -> Option<u32
     if let Err(e) = check_attr_tail(&attr, GI_NEXT_ID_END, size) {
         return e;
     }
+    // `bpf_obj_get_next_id`: "attr->start_id >= INT_MAX" is part of the check
+    // of the attributes.
     let start = u32_at(&attr, GI_START_ID);
+    if start >= i32::MAX as u32 {
+        return -EINVAL;
+    }
+    // An id names an object of anybody's.
+    if !capable(CAP_SYS_ADMIN) {
+        return -EPERM;
+    }
     // "The next id strictly greater than `start_id`" — so a walk is
     // `start_id = 0` then feeding each answer back in, and an id seen twice
     // means the table was mutated under the walk, never that the walk stalled.
@@ -784,6 +793,9 @@ fn id_arg(attr_uptr: u64, size: usize) -> Result<u32, i64> {
         return Err(-EINVAL);
     }
     check_attr_tail(&attr, GI_PROG_FD_END, size)?;
+    if !capable(CAP_SYS_ADMIN) {
+        return Err(-EPERM);
+    }
     Ok(u32_at(&attr, GI_START_ID))
 }
 
@@ -816,6 +828,9 @@ pub(crate) fn bpf_map_get_fd_by_id(attr_uptr: u64, size: usize) -> i64 {
     let flags = u32_at(&attr, GI_OPEN_FLAGS);
     if flags & !(super::BPF_F_RDONLY | super::BPF_F_WRONLY) != 0 {
         return -EINVAL;
+    }
+    if !capable(CAP_SYS_ADMIN) {
+        return -EPERM;
     }
     let access = match super::map_access_from_flags(flags) {
         Ok(a) => a,
