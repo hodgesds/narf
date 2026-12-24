@@ -1546,9 +1546,9 @@ impl Loader {
         Ok(())
     }
     /// `psp_suspend` ahead of a mode 2 reset: DMUB stopped, then the TMR
-    /// quarantined and the PSP ring stopped while the RLC and CP may still run from
+    /// released and the PSP ring stopped while the RLC and CP may still run from
     /// the TMR, as Linux's suspend before the reset does. A later `boot`
-    /// loads the graphics set again.
+    /// sets the TMR up in the same memory and loads the graphics set again.
     ///
     /// # Safety
     /// The caller resets every engine running from the TMR (mode 2) before

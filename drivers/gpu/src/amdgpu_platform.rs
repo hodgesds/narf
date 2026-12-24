@@ -1741,7 +1741,7 @@ async fn recover_phoenix(display: &mut Display) -> Result<(), RecoveryError> {
     unsafe { loader.stop_for_reset() }
         .await
         .map_err(RecoveryError::Psp)?;
-    // SAFETY: quiesced above, TMR quarantined; everything is rebuilt below.
+    // SAFETY: quiesced above, TMR released; everything is rebuilt below.
     // soc21's Phoenix mode-2 path uses PMFW directly; the Navi/Raphael
     // PCI-config/scratch3 wrapper does not apply to this APU.
     old.mode2_reset()

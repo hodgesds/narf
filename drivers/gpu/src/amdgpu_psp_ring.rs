@@ -647,6 +647,9 @@ struct Session<I: Io> {
     pool: Pool,
     payload: Option<Reservation>,
     tmr: Option<Reservation>,
+    /// The region of the TMR released ahead of a reset. Engines may have run
+    /// from it, so it only becomes the next TMR, as Linux keeps `tmr_bo`.
+    kept_tmr: Option<Reservation>,
     tmr_ready: bool,
     smc_state: SmcState,
     /// An APU's PMFW is BIOS-resident (`smu_v13_0_5_ppt.c` loads no
@@ -1496,6 +1499,7 @@ impl Psp {
                 pool: pool.clone(),
                 payload: None,
                 tmr: None,
+                kept_tmr: None,
                 tmr_ready: false,
                 smc_state: SmcState::Absent,
                 smc_resident: matches!(
@@ -2002,11 +2006,12 @@ impl Psp {
     /// # Safety
     /// Every engine using the TMR must have verified reset. Ring destruction
     /// alone does not stop instruction fetches from trusted memory.
-    /// Stop PSP transport ahead of a reset while quarantining the TMR.
+    /// Stop PSP transport ahead of a reset (`psp_suspend`). The TMR's memory
+    /// is kept for the TMR that the session sets up after the reset.
     /// # Safety
     /// Exclusive reset ownership; clients remain withdrawn until rebuilt.
     pub(crate) async unsafe fn stop_for_reset(&mut self) -> Result<(), Error> {
-        // SAFETY: backing remains quarantined even before other engines reset.
+        // SAFETY: the backing serves nothing but the next TMR.
         unsafe { self.session.stop_inner(false).await }
     }
     /// # Safety
@@ -2086,11 +2091,14 @@ impl<I: Io> Session<I> {
         if size == 0 || size > 64 * 1024 * 1024 || size % 4096 != 0 {
             return Err(Error::Invalid);
         }
-        let tmr = self
-            .pool
-            // linux: n/a (1 << 20 is PSP_TMR_ALIGNMENT, amdgpu_psp.h)
-            .reserve_aligned(size, 1 << 20)
-            .map_err(|_| Error::Allocation)?;
+        let tmr = match self.kept_tmr.take_if(|tmr| tmr.size() == size) {
+            Some(tmr) => tmr,
+            None => self
+                .pool
+                // linux: n/a (1 << 20 is PSP_TMR_ALIGNMENT, amdgpu_psp.h)
+                .reserve_aligned(size, 1 << 20)
+                .map_err(|_| Error::Allocation)?,
+        };
         tmr.address()
             .checked_sub(self.fb_base)
             .and_then(|n| n.checked_add(self.fb_offset))
@@ -2617,11 +2625,11 @@ impl<I: Io> Session<I> {
             self.engine.submit(&command(7, &[])).await?; // linux-lit: 7=GFX_CMD_ID_DESTROY_TMR
             self.tmr_ready = false;
             if let Some(mut tmr) = self.tmr.take() {
-                // SAFETY: caller stopped all engines; PSP acknowledged TMR release.
-                unsafe {
-                    if all_engines_stopped {
-                        tmr.stopped();
-                    }
+                if all_engines_stopped {
+                    // SAFETY: caller stopped all engines; PSP acknowledged TMR release.
+                    unsafe { tmr.stopped() };
+                } else {
+                    self.kept_tmr = Some(tmr);
                 }
             }
         }

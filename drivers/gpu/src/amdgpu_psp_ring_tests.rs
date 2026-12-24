@@ -641,6 +641,7 @@ fn session_fixture() -> (Pool, Session<Fake>) {
         pool: pool.clone(),
         payload: None,
         tmr: None,
+        kept_tmr: None,
         tmr_ready: false,
         smc_state: SmcState::Absent,
         smc_resident: true,
@@ -702,6 +703,39 @@ fn psp_psp12_tmr_and_asd_load() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/gpu/psp-ring", psp_psp12_tmr_and_asd_load);
+
+/// `psp_suspend` and `psp_resume` around a reset: the TMR is destroyed before
+/// the ring and set up again in the same memory (`tmr_bo` stays allocated),
+/// so no reset costs VRAM. Its memory never returns to the pool meanwhile.
+fn psp_reset_reuses_the_tmr_memory() -> TestResult {
+    let (_small_pool, mut session) = session_fixture();
+    let pool = session.pool.clone();
+    run(session.engine.start()).unwrap();
+    run(session.setup_tmr_payload(None)).unwrap();
+    let (address, available) = (session.engine.io.tmr_address, pool.available());
+    for _ in 0..3 {
+        // SAFETY: Fake has no hardware firmware consumers.
+        unsafe { run(session.stop_inner(false)) }.unwrap();
+        assert_eq!(session.engine.io.submissions.last().unwrap()[2], 7);
+        assert!(session.tmr.is_none() && !session.tmr_ready);
+        assert_eq!(pool.available(), available);
+        run(session.engine.start()).unwrap();
+        run(session.setup_tmr_payload(None)).unwrap();
+        assert_eq!(session.engine.io.tmr_address, address);
+        assert_eq!(pool.available(), available);
+        assert!(!session.tmr.as_ref().unwrap().reusable_for_test());
+    }
+    // A TMR of another size takes its own memory, and the old one stays
+    // excluded, since nothing proved that every engine left it.
+    // SAFETY: as above.
+    unsafe { run(session.stop_inner(false)) }.unwrap();
+    run(session.engine.start()).unwrap();
+    session.engine.io.tmr_size = 1 << 20;
+    run(session.setup_tmr_payload(Some(&[1, 2, 3, 4]))).unwrap();
+    assert_eq!(pool.available(), available - (1 << 20));
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/psp-ring", psp_reset_reuses_the_tmr_memory);
 
 /// Phoenix's RLC status register differs from discrete GC11.0.0 even
 /// though both use the same BOOTLOAD_COMPLETE bit.

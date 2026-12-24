@@ -16588,8 +16588,12 @@ capability on each publication/poll. The hardware read-pointer slot is
 separate from command status. Phoenix SMU messages likewise use cooperative
 elapsed-time waits. Cancellation/timeout leaves command storage spent until
 reset, preventing a late completion from satisfying a new command. Reset
-teardown quarantines the TMR until all engine consumers have proven reset;
-PSP ring destruction alone cannot authorize its memory reuse.
+teardown destroys the TMR before the PSP ring (`psp_suspend`) and keeps its
+memory: the TMR of the restarted session takes the same region, as Linux keeps
+`tmr_bo`, so a mode 2 reset of Phoenix or Raphael costs no TMR. PSP ring
+destruction alone does not authorize any other use of that memory. What a
+Phoenix reset does keep is the replaced owner's rings, descriptors and IH ring,
+well below 1 MiB.
 
 These source and fixture contracts do not establish silicon qualification
 for another APU or discrete GPU. Native AMD rendering and writable-root
