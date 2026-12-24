@@ -1591,7 +1591,7 @@ fn smoke_execve_resolves_private_ns_binary() -> TestResult {
     // Non-ELF bytes (no \x7fELF magic) so execve rejects at validation without
     // building a user context.
     let junk = [0xAAu8; 128];
-    let fs: Arc<dyn narf_filesystem::FsInstance> = Arc::new(narf_filesystem::MemFs::with_seeds(
+    let fs: Arc<dyn narf_filesystem::FsInstance> = Arc::new(narf_filesystem::MemFs::with_programs(
         "pxprog",
         &[("prog", &junk)],
     ));

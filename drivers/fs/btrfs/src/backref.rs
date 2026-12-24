@@ -313,6 +313,18 @@ impl RefOverlay {
         self.items.len()
     }
 
+    /// Whether both overlays rewrote one extent-tree item: two trees of one
+    /// transaction changed the references of a block or extent they share,
+    /// each from the committed state. [`Self::merge`] refuses such a pair.
+    pub(crate) fn conflicts_with(&self, other: &RefOverlay) -> bool {
+        let (few, many) = if self.items.len() <= other.items.len() {
+            (&self.items, &other.items)
+        } else {
+            (&other.items, &self.items)
+        };
+        few.keys().any(|key| many.contains_key(key))
+    }
+
     /// Fold `other` (another tree's overlay from the same transaction) in.
     /// Two trees of one transaction touching the same extent would each have
     /// decided from a view without the other's changes, so that is refused

@@ -3932,6 +3932,119 @@ fn smoke_fs_fuse_reply_errno_e2big_round_trips() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_reply_errno_e2big_round_trips);
 
+/// The node of a pathname Unix socket is made with FUSE_MKNOD, which has the
+/// type and the permissions (`fuse_mknod`).
+fn smoke_fs_fuse_makes_socket_nodes() -> TestResult {
+    use crate::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseEntryOut, FuseInHeader, FuseMknodIn, S_IFSOCK,
+    };
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::{FileType, FsInstance};
+    use alloc::sync::Arc;
+    use core::mem::size_of;
+    use core::task::{Context, Poll, Waker};
+
+    const FUSE_MKNOD: u32 = 8;
+    let conn = Arc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-socket", Arc::clone(&conn));
+    let root = fs.root();
+    let mut made = root.create_socket_with_attrs("s", 0o750, 1000, 1000);
+    let mut cx = Context::from_waker(Waker::noop());
+    if made.as_mut().poll(&mut cx).is_ready() {
+        return TestResult::Fail("a socket node was made without the server");
+    }
+    let Some(request) = conn.dequeue_request() else {
+        return TestResult::Fail("FUSE_MKNOD was not queued");
+    };
+    let body = request.get(size_of::<FuseInHeader>()..).unwrap_or(&[]);
+    let name = body.get(size_of::<FuseMknodIn>()..).unwrap_or(&[]);
+    let (Some(header), Some(input)) = (
+        pod_from_bytes::<FuseInHeader>(&request),
+        pod_from_bytes::<FuseMknodIn>(body),
+    ) else {
+        return TestResult::Fail("the FUSE_MKNOD request is malformed");
+    };
+    if header.opcode != FUSE_MKNOD || input.mode != S_IFSOCK | 0o750 || !name.starts_with(b"s\0") {
+        return TestResult::Fail("the server was not asked for a socket node");
+    }
+    let entry = FuseEntryOut {
+        nodeid: 2,
+        attr: FuseAttr {
+            ino: 2,
+            mode: input.mode,
+            nlink: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let reply = fuse_reply(header.unique, 0, &pod_as_bytes(&entry));
+    if conn.complete_reply(&reply).is_err() {
+        return TestResult::Fail("the FUSE_MKNOD reply was not accepted");
+    }
+    match made.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(file)) => {
+            let mode = file.stat().mode;
+            if mode.file_type != FileType::Socket || mode.perms != 0o750 {
+                return TestResult::Fail("the node is not the socket that the server made");
+            }
+            TestResult::Pass
+        }
+        Poll::Ready(Err(_)) => TestResult::Fail("the server's node was not taken"),
+        Poll::Pending => TestResult::Fail("completed FUSE reply stayed pending"),
+    }
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_makes_socket_nodes);
+
+/// `create_new_entry`: a reply without a node of its own, or with one of another
+/// type than was asked for, is EIO.
+fn smoke_fs_fuse_checks_the_node_it_is_given() -> TestResult {
+    use crate::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseEntryOut, FuseInHeader, FUSE_ROOT_ID, S_IFREG,
+        S_IFSOCK,
+    };
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::{FsError, FsInstance};
+    use alloc::sync::Arc;
+    use core::task::{Context, Poll, Waker};
+
+    for (nodeid, node_type) in [(0, S_IFSOCK), (FUSE_ROOT_ID, S_IFSOCK), (2, S_IFREG)] {
+        let conn = Arc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-node", Arc::clone(&conn));
+        let root = fs.root();
+        let mut made = root.create_socket("s", 0o755);
+        let mut cx = Context::from_waker(Waker::noop());
+        if made.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("a socket node was made without the server");
+        }
+        let request = conn.dequeue_request();
+        let header = request.and_then(|request| pod_from_bytes::<FuseInHeader>(&request));
+        let Some(header) = header else {
+            return TestResult::Fail("FUSE_MKNOD was not queued");
+        };
+        let entry = FuseEntryOut {
+            nodeid,
+            attr: FuseAttr {
+                ino: 2,
+                mode: node_type | 0o755,
+                nlink: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let reply = fuse_reply(header.unique, 0, &pod_as_bytes(&entry));
+        if conn.complete_reply(&reply).is_err() {
+            return TestResult::Fail("the FUSE_MKNOD reply was not accepted");
+        }
+        match made.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(FsError::Io(_))) => {}
+            Poll::Ready(_) => return TestResult::Fail("a node that is not one was not EIO"),
+            Poll::Pending => return TestResult::Fail("completed FUSE reply stayed pending"),
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_checks_the_node_it_is_given);
+
 fn smoke_fs_fuse_reply_wakes_exact_waiter() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use alloc::sync::Arc;

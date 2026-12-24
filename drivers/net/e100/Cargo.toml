@@ -1,0 +1,38 @@
+# e100 — Intel 8255x 10/100 Ethernet, built in.
+
+[package]
+name         = "narf-drivers-net-e100"
+description  = "Intel 8255x (EtherExpress PRO/100, ICH LAN) 10/100 Ethernet driver."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_net_e100"
+path = "src/lib.rs"
+
+[dependencies]
+narf-drivers-net-core = { path = "../core" }
+narf-arch         = { path = "../../../arch", optional = true }
+narf-bus          = { path = "../../../bus" }
+narf-capabilities = { path = "../../../capabilities" }
+narf-console      = { path = "../../../console" }
+narf-drivers      = { path = "../.." }
+narf-firmware     = { path = "../../../firmware" }
+narf-interrupts   = { path = "../../../interrupts" }
+narf-io           = { path = "../../../io" }
+narf-ipc          = { path = "../../../ipc" }
+narf-kernel-test  = { path = "../../../verification/kernel-test" }
+narf-lib          = { path = "../../../lib" }
+narf-net          = { path = "../../../net" }
+narf-power        = { path = "../../../power" }
+narf-scheduler    = { path = "../../../scheduler" }
+narf-time         = { path = "../../../time" }
+
+[features]
+kernel-test = ["dep:narf-arch"]
+
+[lints]
+workspace = true

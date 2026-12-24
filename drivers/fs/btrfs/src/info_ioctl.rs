@@ -348,6 +348,11 @@ async fn tree_search<B: BlockDevice + 'static>(
         let root = search_root(vol, own_tree, tree_id).await?;
         let mut cursor = Cursor::seek(vol, root, &min_key).await?;
         'leaves: while let Some(generation) = cursor.leaf_generation()? {
+            // A skipped leaf still ends the search if it starts past the
+            // maximum: else a filtered search walks the rest of the tree.
+            if cursor.current()?.is_some_and(|(key, _)| key > max_key) {
+                break;
+            }
             if generation > max_transid || generation < min_transid {
                 cursor.next_leaf().await?;
                 continue;

@@ -99,6 +99,22 @@ pub async fn find_root<B: BlockDevice + 'static>(
     Ok((bytenr, level))
 }
 
+/// [`find_root`] for a tree the filesystem may not have: `None` when the
+/// root tree holds no item for it. Any other failure is the caller's — a root
+/// tree that could not be read says nothing about which trees exist, and a
+/// writer taking it for an absent tree would commit without updating it.
+pub(crate) async fn find_optional_root<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    root_tree: u64,
+    objectid: u64,
+) -> Result<Option<(u64, u8)>, FsError> {
+    match find_root(vol, root_tree, objectid).await {
+        Ok(root) => Ok(Some(root)),
+        Err(FsError::NotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Locate the top-level FS_TREE (objectid 5) root `(logical, level)`.
 pub async fn find_fs_tree<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,

@@ -71,8 +71,8 @@ pub static __stack_chk_guard: AtomicU64 = AtomicU64::new(0xDEAD_C0DE_DEAD_C0DE);
 pub const X86_64_CANARY_OFFSET: u64 = 0x28;
 
 /// Initialise the global canary slot from the best entropy source
-/// available. Called once at boot, before the first stack-protected
-/// function call. If init is skipped, the static initialiser
+/// available. Called once at boot, from a function that never returns and
+/// before other CPUs start. If init is skipped, the static initialiser
 /// (`0xDEAD_C0DE_DEAD_C0DE`) leaves a constant in place — better than
 /// a zero, but trivial for an attacker who can read the kernel image.
 ///
@@ -203,7 +203,6 @@ fn smoke_canary_init_moves_off_sentinel() -> TestResult {
     if v & 0xFF != 0 {
         return TestResult::Fail("canary low byte should be cleared");
     }
-    #[cfg(target_arch = "x86_64")]
     if current_global() == sentinel {
         return TestResult::Fail("boot left the global canary at the sentinel");
     }

@@ -13,7 +13,7 @@
 //! When `musl-gcc` is absent on the host (so the build can't run)
 //! the env vars fall back to `/dev/null` — the resulting slice is
 //! empty and the kernel-side consumer
-//! (`frame/src/bare_main.rs::MemFs::with_seeds`) skips seeding
+//! (`frame/src/bare_main.rs::MemFs::with_programs`) skips seeding
 //! `/bin/busybox`.
 //!
 //! ## Status

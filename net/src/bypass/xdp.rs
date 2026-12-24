@@ -176,6 +176,9 @@ pub enum XdpError {
 pub struct XdpSocket {
     umem: Arc<Umem>,
     iface_name: IrqSafeSpinLock<Option<alloc::string::String>>,
+    /// Network namespace of the bound device (`sock_net(sk)`): every
+    /// namespace has a `lo`, and a device can move to another one.
+    net_ns_id: AtomicU64,
     queue_id: AtomicU32,
     bound: AtomicBool,
     closed: AtomicBool,
@@ -250,6 +253,7 @@ impl XdpSocket {
         let socket = Arc::new(Self {
             umem,
             iface_name: IrqSafeSpinLock::new(None),
+            net_ns_id: AtomicU64::new(0),
             queue_id: AtomicU32::new(0),
             bound: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -292,20 +296,30 @@ impl XdpSocket {
         &self.umem
     }
 
-    /// Mark the socket as bound to (iface, queue). The classifier
-    /// will only route frames here once the bind is observed.
+    /// [`Self::bind_in`] to a device of the initial network namespace.
     pub fn bind(&self, iface_name: alloc::string::String, queue_id: u32) -> Result<(), XdpError> {
+        self.bind_in(0, iface_name, queue_id)
+    }
+
+    /// Mark the socket as bound to (iface, queue), the device being the one
+    /// of that name in `net_ns_id` (`xsk_bind` looks it up in
+    /// `sock_net(sk)`). The classifier will only route frames here once the
+    /// bind is observed.
+    pub fn bind_in(
+        &self,
+        net_ns_id: u64,
+        iface_name: alloc::string::String,
+        queue_id: u32,
+    ) -> Result<(), XdpError> {
         if self.is_closed() {
             return Err(XdpError::UmemAccessDenied);
         }
         if self.bound.load(Ordering::Acquire) {
             return Err(XdpError::AlreadyBound);
         }
-        // Verify the iface exists. Per `iface.rs` the registry is
-        // single-iface today; lookup by name covers the multi-iface
-        // future without changing the bind API.
-        crate::iface::lookup(&iface_name).ok_or(XdpError::InvalidIface)?;
+        crate::iface::lookup_in(net_ns_id, &iface_name).ok_or(XdpError::InvalidIface)?;
         *self.iface_name.lock() = Some(iface_name);
+        self.net_ns_id.store(net_ns_id, Ordering::Release);
         self.queue_id.store(queue_id, Ordering::Release);
         self.bound.store(true, Ordering::Release);
         Ok(())
@@ -321,10 +335,16 @@ impl XdpSocket {
     pub fn unbind(&self) {
         self.bound.store(false, Ordering::Release);
         *self.iface_name.lock() = None;
+        self.net_ns_id.store(0, Ordering::Release);
     }
     /// Currently bound iface name, if any.
     pub fn bound_iface(&self) -> Option<alloc::string::String> {
         self.iface_name.lock().clone()
+    }
+
+    /// Network namespace of the bound device (0 if not bound).
+    pub fn net_ns_id(&self) -> u64 {
+        self.net_ns_id.load(Ordering::Acquire)
     }
 
     /// `true` after `bind` succeeds.
@@ -647,4 +667,80 @@ pub struct XdpAuthority {
     pub rx: Cap<RxRing, Invoke>,
     pub tx: Cap<TxRing, Invoke>,
     pub comp: Cap<CompletionRing, Invoke>,
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests {
+    use super::*;
+    use crate::bypass::{classifier, FlowKey, Verdict};
+    use crate::iface;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    const NS: u64 = 0x7853_4b01;
+
+    fn accept(_: &[u8], _: crate::TxMeta) -> Result<(), ()> {
+        Ok(())
+    }
+
+    /// The bypass tables and the test's device, put back on every return.
+    struct Cleanup(alloc::string::String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            crate::bypass::__reset_for_test();
+            iface::unregister(&self.0);
+        }
+    }
+
+    /// `xsk_bind` and `xsk_generic_xmit` stay in the socket's network
+    /// namespace: the device is looked up there, and once it moves to another
+    /// namespace the socket's flow claim and `send_on_in` no longer match it.
+    fn smoke_xdp_socket_stays_in_its_net_namespace() -> TestResult {
+        crate::bypass::__reset_for_test();
+        let name = iface::register("xskns%d", [2, 0, 0, 0, 0x78, 1], accept);
+        let _cleanup = Cleanup(name.clone());
+        let umem = match Umem::register(8192, 2048) {
+            Ok(u) => u,
+            Err(_) => return TestResult::Skip("Umem::register NoMemory (no DMA in test env)"),
+        };
+        let mut parts = XdpSocket::create(umem);
+        for frame_idx in 0..4 {
+            let _ = parts
+                .fill_prod
+                .try_send(UmemSlot { frame_idx, len: 0 }.pack());
+        }
+        if parts.socket.bind_in(NS, name.clone(), 0) != Err(XdpError::InvalidIface) {
+            return TestResult::Fail("bound to a device of another network namespace");
+        }
+        if iface::dev_change_net_namespace(&name, NS).is_err() {
+            return TestResult::Fail("moving the device failed");
+        }
+        if parts.socket.bind(name.clone(), 0) != Err(XdpError::InvalidIface) {
+            return TestResult::Fail("bound to a device that left the namespace");
+        }
+        if parts.socket.bind_in(NS, name.clone(), 0).is_err()
+            || classifier::register_flow(FlowKey::default(), parts.socket.clone()).is_err()
+        {
+            return TestResult::Fail("binding in the device's own namespace failed");
+        }
+        // Ethernet, then a 20-byte IPv4 header with no payload.
+        let mut frame = [0u8; 34];
+        frame[12..14].copy_from_slice(&[0x08, 0x00]);
+        frame[14] = 0x45;
+        frame[17] = 20;
+        frame[23] = 17;
+        let taken = |ns| classifier::classify_after_xdp_on(ns, &name, &frame, None);
+        if taken(NS) != Verdict::Consumed {
+            return TestResult::Fail("a frame of the bound device was not taken");
+        }
+        if taken(0) != Verdict::PassThrough {
+            return TestResult::Fail("a frame of another network namespace was taken");
+        }
+        if iface::send_on_in(NS, &name, &frame).is_err()
+            || iface::send_on_in(0, &name, &frame).is_ok()
+        {
+            return TestResult::Fail("transmit did not follow the device's namespace");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/bypass", smoke_xdp_socket_stays_in_its_net_namespace);
 }

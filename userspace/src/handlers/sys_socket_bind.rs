@@ -59,9 +59,9 @@ pub(crate) fn sys_socket_bind(ctx: &mut dyn TrapContext) {
             };
         }
     }
-    let bound = match &node {
+    let bound = match node {
         // The endpoint is the node that was made, whatever `path` leads to now.
-        Some(node) => sock.bind_unix_node(&addr, node),
+        Some((key, hold)) => sock.bind_unix_node(&addr, key, hold),
         None => sock.dispatch_op(crate::socket::SocketOp::Bind { addr }),
     };
     match bound {

@@ -385,9 +385,9 @@ fn smoke_rx_meta_xsk_queue_binding() -> TestResult {
         return TestResult::Fail("register_flow failed");
     }
     let frame = syn(40031, 24096);
-    let other_queue = classifier::classify_after_xdp_on(IFACE, &frame, Some(0));
-    let own_queue = classifier::classify_after_xdp_on(IFACE, &frame, Some(1));
-    let unrecorded = classifier::classify_after_xdp_on(IFACE, &frame, None);
+    let other_queue = classifier::classify_after_xdp_on(0, IFACE, &frame, Some(0));
+    let own_queue = classifier::classify_after_xdp_on(0, IFACE, &frame, Some(1));
+    let unrecorded = classifier::classify_after_xdp_on(0, IFACE, &frame, None);
     crate::bypass::__reset_for_test();
     iface::set_link_state(IFACE, false);
     if other_queue != Verdict::PassThrough {

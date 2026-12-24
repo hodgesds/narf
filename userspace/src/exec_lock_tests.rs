@@ -121,7 +121,7 @@ kernel_test_in!("syscall_abi", smoke_exec_keeps_tracers_out);
 fn smoke_execve_takes_and_releases_the_locks() -> TestResult {
     let image = crate::abi_execve_pagein_tests::build_exec_elf(1, 1, 1);
     let no_image = [b'x'; 128];
-    with_memfs(
+    with_programs(
         "/exec-lock",
         "exec-lock",
         &[("prog", image.as_slice()), ("text", &no_image)],

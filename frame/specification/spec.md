@@ -467,6 +467,10 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
 ### x86_64
 - GDT per CPU in Linux's 64-bit layout (§3.1): kernel code and data, 32-bit
   user code, user data, 64-bit user code, the TSS and three TLS slots.
+- The TSS is 104 bytes, its limit 103, and its I/O permission bitmap offset
+  104 on every CPU: past the limit (Linux `IO_BITMAP_OFFSET_INVALID`), so
+  `in` and `out` at CPL3 raise #GP for every port. There is no `ioperm` or
+  `iopl`.
 - IDT: 256 entries, trap gates for exceptions, interrupt gates for IRQs.
 - Uses `swapgs` + per-CPU `KERNEL_GS_BASE` for `CpuLocal` pointer.
 - **TSS IST slot assignments** (fixed, not negotiable):

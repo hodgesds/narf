@@ -42,6 +42,7 @@ use core::fmt::Write as _;
 
 use narf_filesystem::FsError;
 
+use crate::format::FS_TREE_OBJECTID;
 use crate::volume::Subvol;
 
 /// Compression algorithm requested by `compress=` / `compress-force=`.
@@ -157,13 +158,26 @@ pub fn parse(options: &str) -> Result<MountOptions, FsError> {
         };
         match (key, value) {
             ("subvolid", Some(v)) => {
-                out.subvol = Some(Subvol::Id(v.parse().map_err(|_| FsError::InvalidData)?));
+                // `subvolid=0` is the top level (`btrfs_parse_param`: "we want
+                // the original fs_tree").
+                out.subvol = Some(Subvol::Id(
+                    match v.parse().map_err(|_| FsError::InvalidData)? {
+                        0 => FS_TREE_OBJECTID,
+                        id => id,
+                    },
+                ));
             }
             ("subvol", Some(v)) => {
                 // Leading/trailing slashes are harmless, but empty, dot, and
                 // dotdot components make resolution ambiguous and are
                 // rejected.
                 let path = v.trim_matches('/');
+                // `subvol=/` is the top level: what `show_options` prints for
+                // such a mount, so what a remount hands back.
+                if path.is_empty() && !v.is_empty() {
+                    out.subvol = Some(Subvol::Id(FS_TREE_OBJECTID));
+                    continue;
+                }
                 if path.is_empty()
                     || path
                         .split('/')

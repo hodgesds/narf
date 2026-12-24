@@ -49,6 +49,7 @@ device to the highest-specificity matching probe.
 | `narf-drivers-virtio` (gpu)      | 0x1AF4 : 0x1050 / 0x1010 | controlq + cursorq + 2D pipeline (init_scanout / paint_solid / paint_test_pattern / flush) + MSI-X (controlQ) |
 | `narf-drivers-virtio` (input)    | 0x1AF4 : 0x1052 | eventQ drain → `narf_input` global ring + MSI-X (eventQ) |
 | `narf-drivers-virtio` (snd)      | 0x1AF4 : 0x1059 | controlq + tx + rx + eventq, set_params/prepare/start + `play_buffer` / `play_buffer_phys` PCM submit |
+| `narf-drivers-net` (e100)        | 0x8086 : 0x1229 and 41 ICH / 8255x ids | command-block + receive rings, INTx, MII link, filters, EEPROM, statistics, WoL, suspend/resume; Linux `e100.c` port |
 | `narf-drivers-net` (e1000)       | 0x8086 : 0x100C/0x100E/0x100F/0x10D3/0x153A | TX descriptor ring + RX descriptor ring + buffer pool, polled |
 | `narf-drivers-net` (ixgbe)       | 0x8086 : 0x10FB / 0x1528 / 0x1563 / 0x15AB | reset + EEPROM MAC + advanced TX/RX + MSI-X + `HwNic` |
 | `narf-drivers-net` (mlx5)        | Mellanox ConnectX-4/5/6 family | clean-room cmdq + EQ/CQ/QP + WQE/CQE + flow steering + mkey + vport + teardown |
@@ -56,6 +57,8 @@ device to the highest-specificity matching probe.
 | `narf-drivers-net` (rtl8125)     | 0x10EC : 0x8125 / 0x3000 | clean-room PCI match + reset + MAC decode + TX descriptor layout |
 | `narf-drivers-net` (iwlwifi)     | 0x8086 : AX200/AX201/AX210/AX211 | structural probe only — operational register map blocked on public docs |
 | `narf-drivers-storage` (AHCI)    | 0x8086 : 0x2922 (ICH9), 0x3A22 (ICH10)  | HBA reset + port enumeration + IDENTIFY DEVICE + READ/WRITE DMA EXT + READ/WRITE FPDMA QUEUED (NCQ) + port-multiplier topology snapshot |
+| `narf-drivers-storage` (ata_piix) | 0x8086 : PIIX3/4 and ICH, all 85 ids of Linux `piix_pci_tbl` | PIO / MWDMA / UDMA timing, bus-master DMA, ATA disks, ATAPI CD-ROM, retry with slow-down, suspend/resume; Linux `ata_piix.c` + libata port |
+| `narf-drivers-storage` (pvscsi)  | 0x15AD : 0x07C0                         | VMware PVSCSI: request/completion/message rings, zero-copy SG, MSI-X/MSI/INTx, hot-plug, abort → reset escalation; Linux `vmw_pvscsi.c` port |
 | `narf-drivers-storage` (SDHCI)   | PCI class 08:05 (any vendor)            | software reset + 3.3V power + 400 kHz init clock + CMD0/CMD8/ACMD41/CMD2/CMD3/CMD7 SD identification + CMD17/CMD24 PIO read/write_block |
 | `narf-drivers-net` (igc)         | 0x8086 : 0x15F2/0x15F3/0x0D9F (I225) + 0x125B/0x125C/0x125D (I226) | clean-room from public Intel datasheets — CTRL.RST reset + RAL/RAH MAC + legacy TX + RX rings + tx/rx |
 | `narf-drivers-net` (rtl8139)     | 0x10EC : 0x8139                         | clean-room from public Realtek programming guide — CONFIG1 unlock + CR.RST + IDR0..5 MAC + 64 KiB RX ring + 4 × 2 KiB TX buffers + tx/rx + link status |
@@ -65,6 +68,8 @@ device to the highest-specificity matching probe.
 | `narf-drivers-net` (forcedeth)   | 0x10DE : MCP55..MCP77 family            | Nvidia nForce MAC — PHY init + EEPROM MAC decode + TX/RX descriptor rings |
 | `narf-drivers-net` (vmxnet3)     | 0x15AD : 0x07B0                         | VMware vmxnet3 paravirtual NIC — UPT init + shared-memory queue config + TX/RX rings |
 | `narf-drivers-platform` (smbus)  | PCI class 0x0C, subclass 0x05 (any vendor) | Intel ICH SMBus — IO BAR4 + read/write byte data + read word data via host-controller PIO transactions per ICH9 datasheet |
+| `narf-drivers-platform` (pvpanic) | 0x1B36 : 0x0011, ACPI `QEMU0001`, DT `qemu,pvpanic-mmio` | tells the hypervisor that the kernel died; Linux `drivers/misc/pvpanic` port |
+| `narf-drivers-watchdog`          | 0x8086 : 0x25AB (i6300ESB), ACPI WDDT (iTCO), DT (BCM2835) | `/dev/watchdog[N]` + `/sys/class/watchdog`: start on open, magic close, `nowayout`, timeouts, keepalive before first open |
 | `narf-drivers-platform` (tpm)    | MMIO 0xFED40000 (locality 0)            | TPM 2.0 — CRB (PC Client PTP) + TIS (legacy) auto-detect + `submit(cmd)` + `tpm2_get_random` per TCG public spec |
 | `narf-drivers-hwmon`             | Dell SMBIOS vendor (`dell_smm`) / CPUID + MSR (`coretemp`, `k10temp`) / Super-I/O port (`nct6775`) | Hardware monitoring: `coretemp` (Intel DTS) and `k10temp` (AMD Zen) temperature sensors, `dell_smm` Dell SMM fan/temp control, and `nct6775` Super-I/O sensors. |
 | `narf-drivers-usb` (Hub class)   | xHCI hot-plug, USB class 0x09           | GET_DESCRIPTOR(Hub) + SET_FEATURE(PORT_POWER) + per-port reset + GET_STATUS for downstream device enumeration |
