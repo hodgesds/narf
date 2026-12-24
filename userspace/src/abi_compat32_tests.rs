@@ -1804,8 +1804,10 @@ fn smoke_compat32_table_limits_affinity_and_arch_prctl() -> TestResult {
         // Four bytes are too few for more than 32 possible CPUs:
         // `(len * BITS_PER_BYTE) < nr_cpu_ids` is EINVAL. A test that ran
         // earlier may have marked such a CPU online, which counts for good.
+        // The length is checked before the pid, so this holds as well when
+        // the native call finds no task.
         let want4 = match native_len8 {
-            8 if narf_lib::smp::cpu_id_bound() > 32 => EINVAL,
+            _ if narf_lib::smp::cpu_id_bound() > 32 => EINVAL,
             8 => 4,
             other => other,
         };

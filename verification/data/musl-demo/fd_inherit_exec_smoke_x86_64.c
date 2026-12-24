@@ -45,6 +45,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -54,6 +55,12 @@
 #endif
 
 extern char **environ;
+
+// Which socket a descriptor is, to tell the two processes' views apart.
+static unsigned long inode_of(int fd) {
+    struct stat st;
+    return fstat(fd, &st) == 0 ? (unsigned long)st.st_ino : 0;
+}
 
 // Exec'd child: argv = self --child <keep|gone>:<fd>... ; the first keep fd
 // is WAYLAND_SOCKET.
@@ -90,10 +97,18 @@ static int child_main(int argc, char **argv) {
         printf("fd-inherit-exec-fail: F_SETFD on the inherited fd (errno %d)\n", errno);
         bad = 1;
     }
+    // A write to a dead peer must be reported here, not kill the child.
+    signal(SIGPIPE, SIG_IGN);
     char c = 0;
-    if (write(wl, "p", 1) != 1 || read(wl, &c, 1) != 1 || c != 'q') {
-        printf("fd-inherit-exec-fail: round trip over the inherited socket failed (errno %d)\n",
-               errno);
+    ssize_t sent = write(wl, "p", 1);
+    int send_errno = errno;
+    errno = 0;
+    ssize_t got = sent == 1 ? read(wl, &c, 1) : -1;
+    int read_errno = errno;
+    if (got != 1 || c != 'q') {
+        printf("fd-inherit-exec-fail: round trip over the inherited socket failed (fd %d inode "
+               "%lu, write %zd errno %d, read %zd errno %d)\n",
+               wl, inode_of(wl), sent, send_errno, got, read_errno);
         bad = 1;
     }
     return bad;
@@ -182,13 +197,15 @@ static int launch(int how, const char *self) {
         close(dup2fd);
         close(fdupfd);
     }
+    unsigned long peer = inode_of(sv[1]);
     close(cloexecfd);
     close(sv[1]);
     close(wm[1]);
     char c = 0;
     // Serve the child's round trip.
-    if (pid > 0 && read(sv[0], &c, 1) == 1 && c == 'p')
-        (void)write(sv[0], "q", 1);
+    ssize_t got = pid > 0 ? read(sv[0], &c, 1) : -1;
+    int read_errno = errno, sv0_flags = fcntl(sv[0], F_GETFD);
+    ssize_t sent = got == 1 && c == 'p' ? write(sv[0], "q", 1) : -1;
     int st = 0;
     if (pid > 0)
         waitpid(pid, &st, 0);
@@ -200,7 +217,9 @@ static int launch(int how, const char *self) {
         return -1;
     }
     if (st != 0)
-        printf("fd-inherit-exec-fail: child status %#x\n", st);
+        printf("fd-inherit-exec-fail: child status %#x; the parent's read %zd errno %d, write "
+               "%zd, sv[0] flags %d, sv[1] inode %lu\n",
+               st, got, read_errno, sent, sv0_flags, peer);
     return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 1;
 }
 
