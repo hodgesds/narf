@@ -1743,6 +1743,8 @@ impl State {
                 }
                 // rtw89_track_work statistics belong to the old primary.
                 self.track = super::track::Tracker::default();
+                // The switch itself took its time.
+                let now = self.now()?;
                 if let Some(monitor) = &mut self.monitor {
                     monitor.restart(now);
                 }

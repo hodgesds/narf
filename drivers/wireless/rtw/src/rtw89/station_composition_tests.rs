@@ -442,6 +442,8 @@ struct DriverModel {
     wide_retunes: Vec<crate::rtw89::operating_channel::Profile>,
     /// Associated (CSA) channel switches requested of the native owner.
     switches: Vec<u8>,
+    /// Milliseconds that an associated channel switch takes.
+    switch_ms: u64,
     /// Associated wide (CSA) channel switches requested of the native owner.
     wide_switches: Vec<crate::rtw89::operating_channel::Profile>,
     /// Host policy snapshot reported to the station (passive-only channels).
@@ -511,6 +513,7 @@ impl DriverModel {
             wide: core::mem::take(&mut *NEXT_WIDE.lock()),
             wide_retunes: Vec::new(),
             switches: Vec::new(),
+            switch_ms: 0,
             wide_switches: Vec::new(),
             regulatory: NEXT_REGULATORY.lock().take(),
             passive_grants: Vec::new(),
@@ -624,6 +627,7 @@ unsafe impl crate::rtw89::station::Io for DriverModel {
             return Err(crate::rtw89::power::Error::Busy);
         }
         self.switches.push(primary);
+        self.clock.fetch_add(self.switch_ms, Ordering::AcqRel);
         self.tuned_5ghz = primary > 14;
         Ok(self.retunes.len() as u32 + self.switches.len() as u32 + 1)
     }
@@ -3515,6 +3519,7 @@ fn smoke_rtw8852b_associated_csa_retunes_with_peer_and_unblocks_on_target_beacon
     {
         return TestResult::Fail("count1 quiet CSA not accepted before the switch work");
     }
+    h.model(|io| io.switch_ms = 900);
     complete(h.device.apply_edca());
     if h.model(|io| io.switches.clone()) != vec![1]
         || !matches!(switch(), Some((1, Some(s))) if s.switched)
@@ -3522,6 +3527,15 @@ fn smoke_rtw8852b_associated_csa_retunes_with_peer_and_unblocks_on_target_beacon
         || h.model(|io| io.retunes.clone()) != vec![6]
     {
         return TestResult::Fail("CSA did not retune the associated owner keeping the peer");
+    }
+    // Seven beacons of 100 TU are missed 717 ms after the switch, not after
+    // its start. Until a beacon comes nothing may be sent, so a poll that
+    // starts early is lost after another 500 ms.
+    h.pump();
+    h.env.clock.fetch_add(600, Ordering::AcqRel);
+    h.pump();
+    if h.closed() || h.device.connected_bssid() != Some(AP) {
+        return TestResult::Fail("the time of the switch itself counted as missed beacons");
     }
     // First beacon on the target ends the switch (TX unblocked).
     inject(beacon(1, &[]));
