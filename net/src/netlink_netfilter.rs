@@ -38,6 +38,7 @@ pub(crate) const NLM_F_REQUEST: u16 = 1;
 pub(crate) const NLM_F_MULTI: u16 = 2;
 pub(crate) const NLM_F_ACK: u16 = 4;
 pub(crate) const NLM_F_ECHO: u16 = 8;
+pub(crate) const NLM_F_DUMP_INTR: u16 = 0x10;
 pub(crate) const NLM_F_DUMP: u16 = 0x300;
 const NLM_F_CAPPED: u16 = 0x100;
 pub(crate) const NLM_F_REPLACE: u16 = 0x100;
@@ -339,7 +340,19 @@ impl<'a> Request<'a> {
     }
 }
 
-/// Run `f` on the ruleset of namespace `net_ns_id`.
+/// The ruleset of namespace `net_ns_id` as it is now, to list it. That makes
+/// no state for a namespace that has none.
+fn current_ruleset(net_ns_id: u64) -> Ruleset {
+    if net_ns_id == 0 {
+        return crate::netfilter::filter::filter().fork().1;
+    }
+    match crate::netfilter::namespace::lookup(net_ns_id) {
+        Some(namespace) => namespace.filter.fork().1,
+        None => Ruleset::new(),
+    }
+}
+
+/// Run `f` on the ruleset of namespace `net_ns_id`, to change it.
 fn with_ruleset<R>(net_ns_id: u64, f: impl FnOnce(&Filter) -> R) -> R {
     if net_ns_id == 0 {
         return f(crate::netfilter::filter::filter());
@@ -369,7 +382,11 @@ fn get_conntrack(net_ns_id: u64, message: Message<'_>, seq: u32) -> Result<Vec<u
 
 /// What a [`Dump`] lists.
 enum Listed {
-    Nftables(netlink_nft::Dump),
+    /// The ruleset of a namespace.
+    Nftables {
+        net_ns_id: u64,
+        dump: netlink_nft::Dump,
+    },
     /// The IPv4 flows of a namespace, then the IPv6 ones: which are left, and
     /// the number of the next.
     Flows {
@@ -382,7 +399,7 @@ enum Listed {
 
 /// A listing whose reader has not seen its end (`struct netlink_callback`). It
 /// is made as it is read, so that it takes no more memory than its reader has
-/// room for.
+/// room for, and keeps nothing else for a reader that does not come back.
 pub struct Dump {
     seq: u32,
     listed: Listed,
@@ -420,12 +437,20 @@ impl Dump {
     /// Add a few messages, or none, to `out`.
     fn more(&mut self, out: &mut Vec<Vec<u8>>) {
         let seq = self.seq;
+        let mut flags = NLM_F_MULTI;
+        let mut errno = 0;
         match &mut self.listed {
-            Listed::Nftables(dump) => {
-                if let Some(message) = dump.next() {
-                    out.push(message);
-                    return;
+            Listed::Nftables { net_ns_id, dump } => {
+                let ruleset = current_ruleset(*net_ns_id);
+                match dump.next_of(&ruleset) {
+                    Ok(Some(message)) => {
+                        out.push(message);
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(error) => errno = error,
                 }
+                flags |= dump.interrupted(&ruleset);
             }
             Listed::Flows {
                 net_ns_id,
@@ -454,7 +479,9 @@ impl Dump {
             }
         }
         self.ended = true;
-        out.push(frame(NLMSG_DONE, NLM_F_MULTI, seq, &0i32.to_ne_bytes()));
+        // `netlink_dump_done`.
+        let result: i32 = -errno;
+        out.push(frame(NLMSG_DONE, flags, seq, &result.to_ne_bytes()));
     }
 }
 
@@ -498,12 +525,12 @@ fn answer_message(
     match request.subsystem() {
         // Changes are taken in a batch only (`NFNL_CB_BATCH`).
         NFNL_SUBSYS_NFTABLES => {
-            let (_, ruleset) = with_ruleset(net_ns_id, Filter::fork);
-            let answer = netlink_nft::get(ruleset, message, request.seq, sender)?;
+            let ruleset = current_ruleset(net_ns_id);
+            let answer = netlink_nft::get(&ruleset, message, request.seq, sender)?;
             Ok(match answer {
                 netlink_nft::Answer::Messages(messages) => Answer::Messages(messages),
                 netlink_nft::Answer::Dump(dump) => {
-                    Answer::dump(request.seq, Listed::Nftables(dump))
+                    Answer::dump(request.seq, Listed::Nftables { net_ns_id, dump })
                 }
             })
         }

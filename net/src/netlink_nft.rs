@@ -27,7 +27,8 @@ use crate::netfilter::rules::{
 use crate::netfilter::{self, HookPoint, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6, NFPROTO_UNSPEC};
 use crate::netlink_netfilter::{
     align, frame, push_attr, push_string_attr, Sender, NFNL_SUBSYS_NFTABLES, NLM_F_APPEND,
-    NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_MULTI, NLM_F_NONREC, NLM_F_REPLACE,
+    NLM_F_CREATE, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_EXCL, NLM_F_MULTI, NLM_F_NONREC,
+    NLM_F_REPLACE,
 };
 use crate::nft_expr::{
     Base, CmpOp, Counter, Data, Expr, Limit, MapTarget, MetaKey, Reg, Verdict, DATA_BYTES,
@@ -92,7 +93,7 @@ pub(crate) const NFTA_TABLE_NAME: usize = 1;
 const NFTA_TABLE_FLAGS: usize = 2;
 const NFTA_TABLE_USE: usize = 3;
 pub(crate) const NFTA_TABLE_HANDLE: usize = 4;
-const NFTA_TABLE_USERDATA: usize = 6;
+pub(crate) const NFTA_TABLE_USERDATA: usize = 6;
 
 pub(crate) const NFTA_CHAIN_TABLE: usize = 1;
 pub(crate) const NFTA_CHAIN_HANDLE: usize = 2;
@@ -103,7 +104,7 @@ const NFTA_CHAIN_USE: usize = 6;
 pub(crate) const NFTA_CHAIN_TYPE: usize = 7;
 const NFTA_CHAIN_COUNTERS: usize = 8;
 const NFTA_CHAIN_FLAGS: usize = 10;
-const NFTA_CHAIN_USERDATA: usize = 12;
+pub(crate) const NFTA_CHAIN_USERDATA: usize = 12;
 pub(crate) const NFTA_HOOK_HOOKNUM: usize = 1;
 pub(crate) const NFTA_HOOK_PRIORITY: usize = 2;
 const NFTA_HOOK_DEV: usize = 3;
@@ -135,7 +136,7 @@ pub(crate) const NFTA_SET_DESC: usize = 9;
 pub(crate) const NFTA_SET_ID: usize = 10;
 const NFTA_SET_TIMEOUT: usize = 11;
 const NFTA_SET_GC_INTERVAL: usize = 12;
-const NFTA_SET_USERDATA: usize = 13;
+pub(crate) const NFTA_SET_USERDATA: usize = 13;
 const NFTA_SET_OBJ_TYPE: usize = 15;
 const NFTA_SET_HANDLE: usize = 16;
 pub(crate) const NFTA_SET_EXPR: usize = 17;
@@ -2275,11 +2276,13 @@ enum Listed {
     Nothing,
 }
 
-/// A listing being read (`struct netlink_callback`), of the ruleset as it was
-/// when the listing began: no change interrupts it.
+/// A listing being read (`struct netlink_callback`). It keeps its place, not a
+/// ruleset: each message is made from the ruleset of the moment, and says so
+/// when that is no longer the one that the listing began with.
 #[derive(Debug)]
 pub(crate) struct Dump {
-    ruleset: Ruleset,
+    /// Of the ruleset that it began with (`cb->prev_seq`).
+    generation: u32,
     family: u8,
     seq: u32,
     listed: Listed,
@@ -2287,12 +2290,21 @@ pub(crate) struct Dump {
     at: [usize; 3],
 }
 
-impl Iterator for Dump {
-    type Item = Vec<u8>;
+impl Dump {
+    /// `NLM_F_DUMP_INTR` when `ruleset` is not the one that the listing began
+    /// with (`nl_dump_check_consistent`): its reader may have missed something
+    /// and begins again.
+    pub(crate) fn interrupted(&self, ruleset: &Ruleset) -> u16 {
+        if ruleset.generation() == self.generation {
+            0
+        } else {
+            NLM_F_DUMP_INTR
+        }
+    }
 
-    /// The next message.
-    fn next(&mut self) -> Option<Vec<u8>> {
-        let ruleset = &self.ruleset;
+    /// The next message, made from `ruleset`. An error ends the listing.
+    pub(crate) fn next_of(&mut self, ruleset: &Ruleset) -> Result<Option<Vec<u8>>, i32> {
+        let interrupted = self.interrupted(ruleset);
         let [at_table, at, at_rule] = &mut self.at;
         let append = matches!(self.listed, Listed::Rules { .. });
         let listing = Listing {
@@ -2300,13 +2312,28 @@ impl Iterator for Dump {
             deleted: false,
             seq: self.seq,
             // `__nf_tables_dump_rules` marks rules so.
-            flags: NLM_F_MULTI | if append { NLM_F_APPEND } else { 0 },
+            flags: NLM_F_MULTI | interrupted | if append { NLM_F_APPEND } else { 0 },
         };
+        if let Listed::Elements { table, set, last } = &mut self.listed {
+            // `nf_tables_dump_set`: it may be gone, or another have its name.
+            let table = ruleset.table_by_handle(*table).ok_or(ENOENT)?;
+            let set = crate::nft_expr::find_set(&table.sets, *set).ok_or(ENOENT)?;
+            let from = match (*at, *last) {
+                (0, _) => Bound::Unbounded,
+                (_, Some(last)) => Bound::Excluded(last),
+                (_, None) => return Ok(None),
+            };
+            let elements = set.elements.range((from, Bound::Unbounded));
+            let (message, reached) = listing.elements(table, set, elements);
+            *at = 1;
+            *last = reached;
+            return Ok(Some(message));
+        }
         while let Some(table) = ruleset.tables().get(*at_table) {
             let shown = self.family == NFPROTO_UNSPEC || self.family == table.family;
             let message = match &mut self.listed {
                 _ if !shown => None,
-                Listed::Nothing => return None,
+                Listed::Nothing | Listed::Elements { .. } => return Ok(None),
                 Listed::Tables => (*at == 0).then(|| listing.table(table)),
                 Listed::Chains => table
                     .chains
@@ -2314,20 +2341,6 @@ impl Iterator for Dump {
                     .map(|chain| listing.chain(table, chain)),
                 Listed::Sets(only) if only.is_some_and(|only| only != table.handle) => None,
                 Listed::Sets(_) => table.sets.get(*at).map(|set| listing.set(table, set)),
-                Listed::Elements { table, set, last } => {
-                    let table = ruleset.table_by_handle(*table)?;
-                    let set = crate::nft_expr::find_set(&table.sets, *set)?;
-                    let from = match (*at, *last) {
-                        (0, _) => Bound::Unbounded,
-                        (_, Some(last)) => Bound::Excluded(last),
-                        (_, None) => return None,
-                    };
-                    let elements = set.elements.range((from, Bound::Unbounded));
-                    let (message, reached) = listing.elements(table, set, elements);
-                    *at = 1;
-                    *last = reached;
-                    return Some(message);
-                }
                 Listed::Rules { table: only, .. }
                     if only.as_ref().is_some_and(|only| *only != table.name) =>
                 {
@@ -2367,9 +2380,9 @@ impl Iterator for Dump {
             } else {
                 *at += 1;
             }
-            return Some(message);
+            return Ok(Some(message));
         }
-        None
+        Ok(None)
     }
 }
 
@@ -2397,7 +2410,7 @@ fn generation_message(generation: u32, seq: u32, sender: &dyn Sender) -> Vec<u8>
 
 /// Answer a `NFT_MSG_GET*` request (the other entries of `nf_tables_cb`).
 pub(crate) fn get(
-    ruleset: Ruleset,
+    ruleset: &Ruleset,
     message: Message<'_>,
     seq: u32,
     sender: &dyn Sender,
@@ -2507,7 +2520,7 @@ pub(crate) fn get(
         return Ok(Answer::Messages(out));
     }
     Ok(Answer::Dump(Dump {
-        ruleset,
+        generation: ruleset.generation(),
         family,
         seq,
         listed,

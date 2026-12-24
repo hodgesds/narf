@@ -1802,9 +1802,13 @@ A socket reads one dump at a time: while it does, another is `EBUSY`, and
 nothing of it is made. A dump is made as it is read, some 16 KiB when it is
 asked for and again whenever half of the receive buffer is free after a message
 was read (`netlink_dump`, `netlink_recvmsg`); one asked for when the buffer is
-full is `ENOBUFS` and goes on once there is room. A dump of nf_tables shows the
-ruleset of the moment it was asked for, whatever changes meanwhile, so it never
-carries `NLM_F_DUMP_INTR`. Between two messages of a datagram, and between two
+full is `ENOBUFS` and goes on once there is room. A dump that waits keeps its
+place in nf_tables, not the ruleset: each message is made from the ruleset of its
+moment, the elements of a set from the last key on. From the first message made
+from another generation than the dump began with, all carry `NLM_F_DUMP_INTR`,
+`NLMSG_DONE` included (`nl_dump_check_consistent`), and a set that is gone ends
+the dump with `ENOENT` in `NLMSG_DONE` (`nf_tables_dump_set`). A dump makes no
+state for a namespace that has none. Between two messages of a datagram, and between two
 of a dump, the sending task has a scheduling point, and a fatal signal ends its
 work: a batch is then not applied and not answered (`nfnetlink_rcv_batch`).
 
