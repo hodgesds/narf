@@ -1743,6 +1743,10 @@ the identity of the node it was opened through. A pty is identified
 system-wide by `tty_id()` / `as_pty_master_id()` (`pty_by_id`, `pty_index`),
 since indices repeat across instances. Boot mounts one instance at
 `/dev/pts` with systemd's `mode=620,gid=5` (`boot_devpts`).
+A pty holds at most `PTY_INPUT_MAX` bytes of input for its slave (n_tty's
+buffer plus Linux's 8192-byte flip-buffer limit): a master write returns the
+count it had room for, then `FsError::WouldBlock` until the slave reads
+(`POLL_OUT` returns with 256 bytes of room), or `EIO` when no slave is open.
 `DirOps::entry_ino(name)` is the inode number readdir reports for an entry
 (`d_ino`), equal to that entry's `st_ino`; it must not open the entry, and
 the default `None` leaves the readdir handler's placeholder. A devpts root
