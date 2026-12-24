@@ -34,7 +34,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::devfs_vt::{
-    vt_keyboard_ioctl, vt_perm, KDFONTOP, KDGKBDIACR, KDGKBDIACRUC, KDGKBENT, KDGKBMETA, KDGKBSENT,
+    vt_keyboard_ioctl, KDFONTOP, KDGKBDIACR, KDGKBDIACRUC, KDGKBENT, KDGKBMETA, KDGKBSENT,
     KDGKBTYPE, KDSKBDIACR, KDSKBDIACRUC, KDSKBENT, KDSKBMETA, KDSKBSENT,
 };
 
@@ -1555,7 +1555,7 @@ impl FileOps for DevConsole {
                     ConsoleNodeKind::Console | ConsoleNodeKind::CurrentTty
                 ) || self.port().kind() != crate::console_tty::PortKind::Serial)
             {
-                if !crate::console_tty::may_switch_vt(self.port()) {
+                if !crate::console_tty::vt_perm(self.port()) {
                     return Err(crate::FsError::OperationNotPermitted);
                 }
                 let target = u32::try_from(arg).map_err(|_| crate::FsError::InvalidData)?;
@@ -1763,23 +1763,20 @@ impl FileOps for DevConsole {
             }
             KDSKBMODE => {
                 // `if (!perm) return -EPERM; vt_do_kdskbmode(console, arg)`.
-                if !vt_perm() {
+                if !crate::console_tty::vt_perm(self.port()) {
                     return Err(crate::FsError::OperationNotPermitted);
                 }
                 crate::vt::set_kbd_mode(this_vt, arg as u32)
                     .map(|()| 0)
                     .map_err(|()| crate::FsError::InvalidData)
             }
-            KDSIGACCEPT => {
-                // No VT kbrequest source to route a signal from — accept.
-                Ok(0)
-            }
+            KDSIGACCEPT => crate::console_tty::kdsigaccept(self.port(), arg),
             KDGKBTYPE | KDGKBMETA | KDSKBMETA | KDGKBENT | KDSKBENT | KDGKBSENT | KDSKBSENT
             | KDGKBDIACR | KDGKBDIACRUC | KDSKBDIACR | KDSKBDIACRUC | KDFONTOP => {
-                vt_keyboard_ioctl(this_vt, cmd, arg)
+                vt_keyboard_ioctl(self.port(), this_vt, cmd, arg)
             }
             KDSETMODE => {
-                if !crate::console_tty::may_switch_vt(self.port()) {
+                if !crate::console_tty::vt_perm(self.port()) {
                     return Err(crate::FsError::OperationNotPermitted);
                 }
                 // KD_TEXT / KD_GRAPHICS. NARF has one framebuffer console and a
@@ -1811,7 +1808,7 @@ impl FileOps for DevConsole {
                 Ok(0)
             }
             VT_ACTIVATE => {
-                if !crate::console_tty::may_switch_vt(self.port()) {
+                if !crate::console_tty::vt_perm(self.port()) {
                     return Err(crate::FsError::OperationNotPermitted);
                 }
                 let target = u32::try_from(arg).map_err(|_| crate::FsError::InvalidData)?;
@@ -1820,7 +1817,7 @@ impl FileOps for DevConsole {
                     .map_err(|()| crate::FsError::InvalidData)
             }
             VT_WAITACTIVE => {
-                if !crate::console_tty::may_switch_vt(self.port()) {
+                if !crate::console_tty::vt_perm(self.port()) {
                     return Err(crate::FsError::OperationNotPermitted);
                 }
                 // The async ioctl_user path waits on a durable wake. Direct
@@ -1840,7 +1837,7 @@ impl FileOps for DevConsole {
                 Ok(0)
             }
             VT_SETMODE => {
-                if !crate::console_tty::may_switch_vt(self.port()) {
+                if !crate::console_tty::vt_perm(self.port()) {
                     return Err(crate::FsError::OperationNotPermitted);
                 }
                 // SAFETY: ioctl syscall context; the helper checks `arg` (`struct vt_mode *`) itself.
@@ -1859,7 +1856,7 @@ impl FileOps for DevConsole {
                 .map_err(|()| crate::FsError::InvalidData)
             }
             VT_RELDISP => {
-                if !crate::console_tty::may_switch_vt(self.port()) {
+                if !crate::console_tty::vt_perm(self.port()) {
                     return Err(crate::FsError::OperationNotPermitted);
                 }
                 crate::vt::release_display(this_vt, arg as u64)
