@@ -301,6 +301,11 @@ impl Request<'_> {
     /// `level` to go on in, or `None` to stay in `cpu`'s own.
     #[inline(never)]
     fn find_group(&self, cpu: usize, level: Level, span: &CpuMask) -> Option<CpuMask> {
+        // One group has nowhere else to go, so do not read its queues. Linux
+        // has no such domains (`sd_parent_degenerate`).
+        if self.group_span(cpu, level) & span == *span {
+            return None;
+        }
         let (mut local, mut idlest): (Option<Group>, Option<Group>) = (None, None);
         let mut covered = CpuMask::EMPTY;
         // The groups of a NUMA domain may overlap and are built from the
@@ -464,6 +469,8 @@ pub(crate) fn find_dst_cpu(request: &Request<'_>) -> usize {
 
 #[cfg(feature = "kernel-test")]
 mod tests {
+    use core::cell::Cell;
+
     use super::{find_dst_cpu, group_classify, GroupType, Request, RunQueue};
     use crate::topology::SchedTopology;
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -516,6 +523,41 @@ mod tests {
             run_queue: &queues,
         })
     }
+
+    /// A level of one group chooses nothing, so it reads no queue: a search
+    /// over one node with one cache looks at each CPU once.
+    fn smoke_sched_fork_balance_reads_each_queue_once() -> TestResult {
+        MODEL.__reset_for_test();
+        for cpu in 0..8usize {
+            MODEL.register(cpu, None, Some(7));
+        }
+        MODEL.set_nodes(|cpu| (cpu < 8).then_some(0));
+        let reads = Cell::new(0usize);
+        let at = find_dst_cpu(&Request {
+            topology: &MODEL,
+            domain: CpuMask::from_u64(0xff),
+            allowed: CpuMask::FULL,
+            cpu: 0,
+            first: 1,
+            idle_policy: false,
+            numa_preferred: None,
+            run_queue: &|_| {
+                reads.set(reads.get() + 1);
+                RunQueue::default()
+            },
+        });
+        if at != 0 {
+            return TestResult::Fail("a task left an idle CPU");
+        }
+        if reads.get() != 8 {
+            return TestResult::Fail("fork balance read the queues of a level with one group");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/topology",
+        smoke_sched_fork_balance_reads_each_queue_once
+    );
 
     /// `sched_balance_find_dst_group` across nodes and caches: a first few
     /// tasks stay on their node, on the cache with the most idle CPUs; more
