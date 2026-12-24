@@ -4176,6 +4176,10 @@ pub fn device_control(name: &str) -> Option<Arc<dyn DeviceControl>> {
         .map(|c| c.ops.clone())
 }
 
+/// Change a device through its [`DeviceControl`], if it has one: `change`
+/// works on a copy of the entry, the driver is given the result, and what
+/// `change` changed is committed. The rest of the entry may have changed
+/// meanwhile and stays.
 fn configure_device(
     select: impl Fn(&NetIfaceEntry) -> bool,
     change: impl FnOnce(&mut NetIfaceEntry) -> Result<(), i32>,
@@ -4228,7 +4232,12 @@ fn configure_device(
     {
         return Err(ENODEV);
     }
+    let (mac, mtu, tx_queue_len) = (proposed.mac, proposed.mtu, proposed.tx_queue_len);
+    let addr_assign_type = proposed.addr_assign_type;
+    let (promiscuity, allmulti) = (proposed.promiscuity, proposed.allmulti);
+    let hw_addrs = proposed.hw_addrs.clone();
     change(&mut proposed)?;
+    let new_mac = proposed.mac != mac;
     if let Some(c) = &control {
         c.ops.configure(&DeviceConfig {
             mac: proposed.mac,
@@ -4252,12 +4261,27 @@ fn configure_device(
     if !same_owner || entry.ifindex != proposed.ifindex {
         return Err(ENODEV);
     }
-    entry.mac = proposed.mac;
-    entry.mtu = proposed.mtu;
-    entry.addr_assign_type = proposed.addr_assign_type;
-    entry.promiscuity = proposed.promiscuity;
-    entry.allmulti = proposed.allmulti;
-    entry.hw_addrs = proposed.hw_addrs;
+    if new_mac {
+        entry.mac = proposed.mac;
+    }
+    if proposed.mtu != mtu {
+        entry.mtu = proposed.mtu;
+    }
+    if proposed.addr_assign_type != addr_assign_type {
+        entry.addr_assign_type = proposed.addr_assign_type;
+    }
+    if proposed.promiscuity != promiscuity {
+        entry.promiscuity = proposed.promiscuity;
+    }
+    if proposed.allmulti != allmulti {
+        entry.allmulti = proposed.allmulti;
+    }
+    if proposed.tx_queue_len != tx_queue_len {
+        entry.tx_queue_len = proposed.tx_queue_len;
+    }
+    if proposed.hw_addrs != hw_addrs {
+        entry.hw_addrs = proposed.hw_addrs;
+    }
     Ok(())
 }
 
@@ -5982,5 +6006,43 @@ mod device_control_tests {
     kernel_test_in!(
         "net/iface",
         smoke_iface_device_control_commit_reject_and_reentrancy
+    );
+
+    /// A device whose address changes while it is being configured.
+    #[derive(Debug)]
+    struct MovingAddress(String);
+    impl DeviceControl for MovingAddress {
+        fn configure(&self, _: &DeviceConfig) -> Result<(), i32> {
+            with_features(&self.0, |e| e.mac = [2, 0, 0, 0, 0, 0x33])
+        }
+    }
+
+    /// A transaction commits what it changed: an address that something else
+    /// set meanwhile stays, and so does a queue length it set itself.
+    fn smoke_iface_device_control_commits_its_own_change() -> TestResult {
+        let name = register("ctl-test%d", [2, 0, 0, 0, 0, 1], send);
+        set_device_control(&name, Arc::new(MovingAddress(name.clone())));
+        let index = ifindex_of(&name).unwrap_or(0);
+        let set = dev_set_promiscuity(0, index, 1);
+        let len = change_tx_queue_len(&name, 77);
+        let dev = lookup(&name);
+        unregister(&name);
+        if set.is_err() || len.is_err() {
+            return TestResult::Fail("the device refused a change");
+        }
+        let Some(dev) = dev else {
+            return TestResult::Fail("the device is gone");
+        };
+        if !dev.promisc || dev.tx_queue_len != 77 {
+            return TestResult::Fail("a change was not committed");
+        }
+        if dev.mac != [2, 0, 0, 0, 0, 0x33] {
+            return TestResult::Fail("a transaction put an old address back");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "net/iface",
+        smoke_iface_device_control_commits_its_own_change
     );
 }
