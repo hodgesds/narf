@@ -248,6 +248,45 @@ kernel_test_in!(
     "wireless/station_security",
     smoke_station_plain_null_reserves_shared_sn_without_consuming_ccmp_state
 );
+/// mac80211 `ieee80211_crypto_ccmp_decrypt` drops a protected frame that is
+/// too short for its CCMP header and MIC. The association, its keys and its
+/// replay counters stay as they were.
+fn smoke_station_short_protected_frames_leave_the_session_open() -> TestResult {
+    let mut s = established();
+    let p = ptk(AN, SN);
+    let mut data = native(&[0x45; 20], false);
+    data[30..32].copy_from_slice(&0x0800u16.to_be_bytes());
+    for multicast in [false, true] {
+        for qos in [false, true] {
+            // Up to one octet less than an empty CCMP body.
+            for body in 0..16 {
+                let mut short = native(&[], multicast)[..24].to_vec();
+                short[1] |= 0x40;
+                if qos {
+                    short[0] = 0x88;
+                    short.extend_from_slice(&[0, 0]);
+                }
+                short.extend_from_slice(&[0x20; 16][..body]);
+                if s.receive(&mpdu(short), [0; 32]) != Ok(Rx::Ignored) || !s.port_open() {
+                    return TestResult::Fail("short protected frame ended the session");
+                }
+            }
+        }
+    }
+    // The first real frame under the same key still opens, and only once.
+    let sealed = encrypt(&data, &p.tk, 1, 0);
+    if !matches!(s.receive(&mpdu(sealed.clone()), [0; 32]), Ok(Rx::Data(_)))
+        || s.receive(&mpdu(sealed), [0; 32]) != Ok(Rx::Ignored)
+        || !s.port_open()
+    {
+        return TestResult::Fail("ordinary protected data after short frames");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/station_security",
+    smoke_station_short_protected_frames_leave_the_session_open
+);
 fn smoke_station_raw_admission_precedes_nonce_and_key_state() -> TestResult {
     let mut security = security();
     let mut frame = mpdu(native(&key_frame(0x8a, 1, AN, &[], None), false));
