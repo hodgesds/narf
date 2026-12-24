@@ -475,27 +475,6 @@ pub unsafe fn write_ttbr1_el1(value: u64) {
     compiler_fence(Ordering::SeqCst);
 }
 
-/// Invalidate entire TLB for EL1, on this CPU only.
-///
-/// # Safety
-/// Issues a privileged `TLBI VMALLE1`; the caller must execute at EL1.
-/// Stale translations may be used until this completes, so callers must
-/// sequence it correctly with page-table edits.
-#[inline]
-pub unsafe fn tlb_flush_all() {
-    compiler_fence(Ordering::SeqCst);
-    // SAFETY: TLBI VMALLE1 is legal at EL1.
-    unsafe {
-        asm!(
-            "tlbi vmalle1",
-            "dsb nsh",
-            "isb",
-            options(nostack, preserves_flags)
-        );
-    }
-    compiler_fence(Ordering::SeqCst);
-}
-
 /// Invalidate TLB by virtual address for EL1.
 ///
 /// # Safety
