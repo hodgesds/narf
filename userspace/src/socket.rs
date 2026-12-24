@@ -6684,6 +6684,15 @@ impl SocketFile {
                     if staged {
                         bits |= narf_filesystem::POLL_IN;
                     }
+                    // `BT_SK_SUSPEND`: the link is being secured.
+                    if narf_filesystem::bluetooth::bt_sends_wait(
+                        ch.dev,
+                        ch.handle,
+                        ch.local_cid,
+                        ch.dlci,
+                    ) {
+                        bits &= !narf_filesystem::POLL_OUT;
+                    }
                     bits
                 } else if let Some(c) = connect {
                     let ready = if self.protocol == BTPROTO_RFCOMM {
@@ -7906,10 +7915,11 @@ impl SocketFile {
     /// `BT_SECURITY` (`struct bt_security { u8 level; u8 key_size; }`),
     /// `L2CAP_LM` and `RFCOMM_LM` in `l2cap_sock_setsockopt` and
     /// `rfcomm_sock_setsockopt`. The level holds for the channels the
-    /// socket opens or accepts from here on. A connected L2CAP socket can
-    /// ask for what its link gives already, and for no more: the link is
-    /// not authenticated again under a channel in use, and a program must
-    /// not go on believing that it was.
+    /// socket opens or accepts from here on, and for the one an L2CAP
+    /// socket has. `BT_SECURITY` on a connected L2CAP socket has the link
+    /// secured again where it gives less, and the socket's sends wait
+    /// until it is. While the socket is connecting it is EINVAL, though
+    /// the level is kept.
     fn bt_set_security(&self, level: u32, value: &[u8]) -> SocketOpResult {
         use narf_filesystem::bluetooth as bt;
         let rfcomm = self.protocol == BTPROTO_RFCOMM;
@@ -7956,27 +7966,34 @@ impl SocketFile {
             sec_level,
             listen,
             channel,
+            connect,
             ..
         } = &mut *state
         else {
             return SocketOpResult::Err(SockError::InvalidArg);
         };
-        if let Some(ch) = channel.filter(|_| !rfcomm && wanted > *sec_level) {
-            let given =
-                bt::bt_link_state(ch.dev, ch.handle).is_some_and(|link| link.sec_level >= wanted);
-            if !given {
-                return SocketOpResult::Err(SockError::NotSupported);
-            }
-        }
         *sec_level = wanted;
         if let Some(l) = listen {
             bt::bt_update_listener(l.dev, l.listener(rfcomm, wanted));
+        }
+        if rfcomm {
+            return SocketOpResult::Ok(0);
+        }
+        let ask = level == SOL_BLUETOOTH;
+        let (connected, connecting) = (*channel, connect.is_some());
+        // Securing a link talks to its controller, which may sleep.
+        drop(state);
+        if let Some(ch) = connected {
+            bt::bt_secure_channel(ch.dev, ch.handle, ch.local_cid, wanted, ask);
+        } else if connecting && ask {
+            return SocketOpResult::Err(SockError::InvalidArg);
         }
         SocketOpResult::Ok(0)
     }
 
     /// The reading half of [`Self::bt_set_security`]. A connected L2CAP
-    /// socket reports the level and key length its link has.
+    /// socket reports the level its channel has, which is what it asked for
+    /// last or what the link was given since, and the link's key length.
     fn bt_get_security(&self, level: u32, buf: &mut [u8]) -> SocketOpResult {
         use narf_filesystem::bluetooth as bt;
         if level == SOL_BLUETOOTH && !self.bt_type_has_security() {
@@ -7992,7 +8009,7 @@ impl SocketFile {
         let (value, len) = if level == SOL_BLUETOOTH {
             let link = channel
                 .filter(|_| self.protocol == BTPROTO_L2CAP)
-                .and_then(|ch| bt::bt_link_state(ch.dev, ch.handle));
+                .and_then(|ch| bt::bt_link_state(ch.dev, ch.handle, ch.local_cid));
             let (level, key_size) = link.map_or((*sec_level, 0), |l| (l.sec_level, l.key_size));
             ([level, key_size, 0, 0], 2)
         } else {
