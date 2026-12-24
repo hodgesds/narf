@@ -723,7 +723,7 @@ pub fn release(psock: &Arc<Psock>) {
     if psock.dead.swap(true, Ordering::AcqRel) {
         return;
     }
-    let links = {
+    let (links, progs) = {
         let mut g = psock.inner.lock();
         g.rx_on = false;
         if let Some(mut s) = g.strp.take() {
@@ -731,15 +731,13 @@ pub fn release(psock: &Arc<Psock>) {
         }
         g.backlog.clear();
         g.backlog_bytes = 0;
-        g.progs = PsockProgs::default();
-        core::mem::take(&mut g.links)
+        (core::mem::take(&mut g.links), core::mem::take(&mut g.progs))
     };
-    {
+    let (cork, redir) = {
         let mut tx = psock.tx.lock();
-        tx.cork = None;
-        tx.redir = None;
         tx.eval = Eval::None;
-    }
+        (tx.cork.take(), tx.redir.take())
+    };
     // sock_map_remove_links, with no psock lock held: a map takes its own
     // lock to remove the entry.
     for link in links {
@@ -751,6 +749,12 @@ pub fn release(psock: &Arc<Psock>) {
         let _ = sock.psock_set_rx(None);
         sock.psock_detach(psock);
     }
+    // sk_psock_destroy (net/core/skmsg.c) puts the programs and the redirect
+    // target from a work item, holding nothing. Here too no lock may be held:
+    // a redirect program owns the map it names, so the last program can free
+    // the last map, whose free takes the lock of every psock still in it, this
+    // one's included.
+    drop((progs, cork, redir));
 }
 
 /// `sk_psock_map_verd`: a pass with a redirect is a redirect.
