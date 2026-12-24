@@ -445,13 +445,22 @@ fn set_value(bond: &Arc<BondDev>, id: Opt, val: u64) -> Result<(), i32> {
         Opt::AllSlavesActive => all_slaves_active_set(bond, val != 0),
         // `use_carrier` can only be on.
         Opt::UseCarrier => {}
-        // No ARP monitor: only its off values.
+        // No ARP monitor: only its off values and its default.
         Opt::ArpInterval | Opt::ArpValidate | Opt::ArpAllTargets if val != 0 => {
             return unsupported();
         }
+        Opt::MissedMax if val != 2 => return unsupported(),
+        // No learning packets, which are what `lp_interval` spaces.
+        Opt::LpInterval if val != 1 => return unsupported(),
         // No LACP state machine: only what the bond does without one.
         Opt::LacpActive | Opt::CoupledControl if val != 1 => return unsupported(),
-        Opt::LacpStrict | Opt::BroadcastNeigh | Opt::AdUserPortKey if val != 0 => {
+        Opt::LacpRate
+        | Opt::AdSelect
+        | Opt::LacpStrict
+        | Opt::BroadcastNeigh
+        | Opt::AdUserPortKey
+            if val != 0 =>
+        {
             return unsupported();
         }
         Opt::AdActorSysPrio if val != 65535 => return unsupported(),

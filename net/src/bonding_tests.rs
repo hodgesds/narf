@@ -956,7 +956,11 @@ fn smoke_bond_option_errnos() -> TestResult {
             ("resend_igmp", "256", EINVAL),
             ("resend_igmp", "0", Ok(())),
             ("lp_interval", "0", EINVAL),
-            ("lp_interval", "2147483647", Ok(())),
+            ("lp_interval", "2147483648", EINVAL),
+            // No learning packets, no LACP and no ARP monitor yet: these were
+            // stored without effect.
+            ("lp_interval", "2147483647", ENOTSUP),
+            ("lp_interval", "1", Ok(())),
             ("all_slaves_active", "2", EINVAL),
             ("all_slaves_active", "0", Ok(())),
             ("min_links", "2147483648", EINVAL),
@@ -968,7 +972,8 @@ fn smoke_bond_option_errnos() -> TestResult {
             ("xmit_hash_policy", "6", EINVAL),
             ("primary_reselect", "3", EINVAL),
             ("fail_over_mac", "3", EINVAL),
-            ("ad_select", "bandwidth", Ok(())),
+            ("ad_select", "bandwidth", ENOTSUP),
+            ("ad_select", "stable", Ok(())),
             ("ad_select", "none", EINVAL),
             // Options of other modes.
             ("lacp_rate", "fast", EACCES),
@@ -990,7 +995,8 @@ fn smoke_bond_option_errnos() -> TestResult {
             ("arp_ip_target", "+192.0.2.1", ENOTSUP),
             ("arp_ip_target", "-192.0.2.1", EINVAL),
             ("arp_missed_max", "0", EINVAL),
-            ("arp_missed_max", "3", Ok(())),
+            ("arp_missed_max", "3", ENOTSUP),
+            ("arp_missed_max", "2", Ok(())),
             // Slaves.
             ("slaves", "bondts0", Err(1)),
             ("slaves", "+no-such-dev", Err(19)),
@@ -1006,7 +1012,8 @@ fn smoke_bond_option_errnos() -> TestResult {
         check(&[
             ("packets_per_slave", "1", EACCES),
             ("arp_interval", "0", EACCES),
-            ("lacp_rate", "fast", Ok(())),
+            ("lacp_rate", "fast", ENOTSUP),
+            ("lacp_rate", "slow", Ok(())),
             ("lacp_rate", "2", EINVAL),
             ("ad_actor_sys_prio", "0", EINVAL),
             ("ad_actor_sys_prio", "65535", Ok(())),
@@ -1058,8 +1065,9 @@ fn smoke_bond_option_errnos() -> TestResult {
                 bonding::IFLA_BOND_PEER_NOTIF_DELAY,
                 &300_001u32.to_ne_bytes(),
             ) != Err(34)
-            || set(bonding::IFLA_BOND_LP_INTERVAL, &5u32.to_ne_bytes()) != Ok(())
-            || show("lp_interval") != "5\n"
+            || set(bonding::IFLA_BOND_LP_INTERVAL, &5u32.to_ne_bytes()) != ENOTSUP
+            || set(bonding::IFLA_BOND_MIN_LINKS, &5u32.to_ne_bytes()) != Ok(())
+            || show("min_links") != "5\n"
         {
             return Err("netlink options do not follow the table");
         }

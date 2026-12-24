@@ -3210,10 +3210,11 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   -ERANGE for an attribute shorter than its type. Not implemented, and
   therefore -EOPNOTSUPP after those checks unless set to what the bond does
   anyway: ARP and NS monitoring (`arp_interval`, `arp_validate`,
-  `arp_all_targets`, `arp_ip_target`, `ns_ip6_target`), `lacp_active` off,
-  `lacp_strict`, `coupled_control` off, `broadcast_neighbor`,
-  `ad_actor_sys_prio`, `ad_user_port_key`, `ad_actor_system`. `lacp_rate`,
-  `ad_select`, `arp_missed_max` and `lp_interval` are stored and reported.
+  `arp_all_targets`, `arp_ip_target`, `ns_ip6_target`, `arp_missed_max`),
+  LACP (`lacp_active` off, `lacp_rate` fast, `lacp_strict`,
+  `coupled_control` off, `broadcast_neighbor`, `ad_select`,
+  `ad_actor_sys_prio`, `ad_user_port_key`, `ad_actor_system`) and the
+  learning packets of `lp_interval`.
 - Link monitor (`bond_mii_monitor`, every `miimon` ms while the bond is
   up): a slave's link goes up, fail, down, back; `updelay`, `downdelay`
   and `peer_notif_delay` count its rounds. The up delay is ignored while no
