@@ -112,6 +112,8 @@ pub fn cpu_bring_up(
         policy::notify_cpu_state(cpu, CpuState::Starting, None);
         policy::notify_cpu_state(cpu, CpuState::Active, None);
         crate::resched_remote(id);
+        // `perf_event_init_cpu`.
+        narf_lib::perf::cpu_up(id as usize);
         Ok(())
     }
 }
@@ -159,6 +161,8 @@ pub fn cpu_take_offline(
         policy::notify_cpu_state(cpu, CpuState::Active, None);
         return Err(HotPlugError::Busy);
     }
+    // `perf_event_exit_cpu`, while the CPU takes interrupts and has its timers.
+    narf_lib::perf::cpu_down(id as usize, true);
     ONLINE_MASK.clear(id as usize, Ordering::AcqRel);
     // `hrtimers_cpu_dying`: its queue is gone, so are its timers — every
     // hrtimer still queued on the CPU's base moves to this CPU's base.
@@ -255,6 +259,8 @@ pub unsafe fn stop_parked(cpu: CpuId) -> bool {
     let Some(hooks) = *PHYSICAL.lock() else {
         return false;
     };
+    // It may lose its counters: whoever has events on them folds them now.
+    narf_lib::perf::cpu_down(cpu.0 as usize, false);
     // SAFETY: the caller's contract.
     unsafe { (hooks.stop)(cpu.0) };
     true
@@ -271,7 +277,11 @@ pub unsafe fn restart_parked(cpu: CpuId) -> bool {
         return false;
     };
     // SAFETY: the caller's contract.
-    unsafe { (hooks.restart)(cpu.0) }
+    let online = unsafe { (hooks.restart)(cpu.0) };
+    if online {
+        narf_lib::perf::cpu_up(cpu.0 as usize);
+    }
+    online
 }
 
 /// Test helper: reset online-mask to boot state (CPU 0 only).
@@ -280,6 +290,9 @@ pub fn __test_reset_online_mask() {
     ONLINE_MASK.store(&CpuMask::single(0), Ordering::Release);
     for ack in &DRAIN_QUIESCED {
         ack.store(false, Ordering::Release);
+    }
+    for cpu in 0..narf_lib::percpu::MAX_CPUS {
+        narf_lib::perf::cpu_up(cpu);
     }
     policy::__reset_cpu_states_for_test();
 }

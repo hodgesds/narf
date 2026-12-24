@@ -15,6 +15,10 @@ mod software_clock_tests;
 #[cfg(feature = "kernel-test")]
 mod sched_tests;
 
+#[path = "abi_perf_hotplug_tests.rs"]
+#[cfg(feature = "kernel-test")]
+mod hotplug_tests;
+
 #[path = "abi_perf_mmap_tests.rs"]
 mod mmap_accounting_tests;
 

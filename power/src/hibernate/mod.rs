@@ -263,6 +263,10 @@ fn snapshot_and_write(
     // boot kernel programmed. Reserved now; filled with interrupts off.
     #[cfg(target_arch = "x86_64")]
     let mut ioapic = alloc::vec::Vec::with_capacity(8 * 256);
+    // The image is to have no event on this CPU's counters either: they hold
+    // nothing of it when it comes back.
+    let boot_cpu = narf_lib::percpu::current_cpu();
+    narf_lib::perf::cpu_down(boot_cpu, false);
     let irqs = narf_arch::interrupts_enabled();
     RESTORING.store(true, Ordering::Release);
     // SAFETY: interrupts go off on the only CPU, the devices are frozen,
@@ -300,6 +304,7 @@ fn snapshot_and_write(
         // SAFETY: restores the state masked above.
         unsafe { narf_arch::enable_interrupts() };
     }
+    narf_lib::perf::cpu_up(boot_cpu);
     let (taken, record) = match captured {
         Ok(Captured::Restored) => {
             narf_console::write_str("  hibernate: restored, back in the image\n");
@@ -496,11 +501,14 @@ impl Secondary {
             // mask goes away shut down), then `mdelay(1)` lets the ones
             // already in flight land. The parked CPU still services them.
             irq_migrate_off(cpu);
+            // `perf_event_exit_cpu`: the CPU's events end.
+            narf_lib::perf::cpu_down(cpu as usize, true);
             // SAFETY: parked above, between polls.
             if !unsafe { cpu_lifecycle::stop_parked(narf_scheduler::CpuId(cpu)) } {
                 // No way to stop them on this machine: only the first can
                 // fail this way, so every CPU is merely parked.
                 debug_assert_eq!(k, 0);
+                narf_lib::perf::cpu_up(cpu as usize);
                 let _ = narf_interrupts::affinity::irq_affinity_online_cpu(cpu as usize);
                 for &p in &cpus {
                     let _ = cpu_lifecycle::cpu_unpark(narf_scheduler::CpuId(p), &cap);
@@ -772,6 +780,9 @@ fn resume_from(device: &str, offset: u64, live: bool) -> ResumeSkip {
         secondary.cpus.len(),
         record.entry
     ));
+    // No counter of this kernel runs on in the image.
+    let boot_cpu = narf_lib::percpu::current_cpu();
+    narf_lib::perf::cpu_down(boot_cpu, false);
     let irqs = narf_arch::interrupts_enabled();
     let first_pb = loader.first_pb();
     // `lapic_suspend` in `syscore_suspend`: the IOAPICs masked, then
@@ -809,6 +820,7 @@ fn resume_from(device: &str, offset: u64, live: bool) -> ResumeSkip {
         // SAFETY: restores the state masked above.
         unsafe { narf_arch::enable_interrupts() };
     }
+    narf_lib::perf::cpu_up(boot_cpu);
     secondary.restart();
     recover();
     loader.abandon();

@@ -297,7 +297,7 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
     }
     // Nonboot-CPU phase (#4086): Linux disable_nonboot_cpus()
     // before syscore; pm_test processors aborts after it.
-    if crate::nonboot_cpu::disable_nonboot_cpus().is_err() {
+    if crate::nonboot_cpu::disable_nonboot_cpus(true).is_err() {
         PHASE.store(SuspendPhase::ResumingDrivers as u8, Ordering::Release);
         let _ = crate::device_pm::resume_all_devices();
         invoke_fb_resume();

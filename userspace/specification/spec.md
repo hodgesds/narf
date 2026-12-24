@@ -3714,6 +3714,15 @@ for each context, so a hook can wait for one about another task. A task that no
 event can concern (none tracks it, by `PERF_TASK_FILTER`, and there is none of a
 CPU or a cgroup) does not take the lock, except when its process exits while a
 task event exists and when a thread that is not the main one execs.
+A CPU that stops folds and gives back every counter first and gets none until it
+runs again (`perf_hotplug.rs`, which the kernel calls through
+`narf_lib::perf::cpu_down` and `cpu_up`). A CPU that is unplugged, as each
+secondary CPU is in a suspend to RAM or to disk, also ends its own events and
+those of its cgroups (`perf_event_exit_cpu`): they are off, leave their context
+and their group for good, keep their count, and count nothing if they are
+enabled again. An event of a task counts again as soon as its task runs, there
+or elsewhere. In s2idle, where Linux leaves the CPUs online, and for the boot
+CPU, the events only pause. An event for a CPU that is down is `ENODEV`.
 `time_enabled` advances while the event is enabled and its context is
 switched in (for a task event: only while a tracked task runs; a sleep adds
 nothing) and `time_running` while it owns a counter (`__perf_update_times`);

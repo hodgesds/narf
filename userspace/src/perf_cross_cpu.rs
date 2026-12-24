@@ -34,12 +34,14 @@ use narf_arch::aarch64::pmu::sampling as counter;
 #[cfg(target_arch = "x86_64")]
 use narf_arch::x86_64::pmu as counter;
 
+pub(super) use counter::in_interrupt;
+
 /// The function did its work.
 #[cfg(target_arch = "x86_64")]
 const DONE: u64 = 0;
 /// `-EAGAIN`: a lock was taken, and nothing has changed. No function answers
 /// with this value otherwise.
-const AGAIN: u64 = u64::MAX;
+pub(super) const AGAIN: u64 = u64::MAX;
 
 /// `cpu_function_call`: run `func` on `cpu` with interrupts masked, wait, and
 /// return its answer; on this CPU, run it here. A function that answers
@@ -95,7 +97,7 @@ fn event_function(arg: u64) -> u64 {
     let event = unsafe { &*call.event };
     let cpu = narf_lib::percpu::current_cpu();
     // The registers are written on top of what this interrupted.
-    let done = counter::in_interrupt(|| match call.op {
+    let done = in_interrupt(|| match call.op {
         EventOp::Fold => event.try_fold_on(cpu),
         EventOp::SchedOut => {
             event.enabled.load(Ordering::Acquire) || event.try_group_sched_out(cpu)
@@ -134,7 +136,7 @@ fn retire_here(arg: u64) -> u64 {
     // SAFETY: the caller has the event borrowed for as long.
     let event = unsafe { &*left.event };
     // No lock but the one of the CPU's counters, under which nothing waits.
-    counter::in_interrupt(|| event.retire_slot(narf_lib::percpu::current_cpu(), left.slot));
+    in_interrupt(|| event.retire_slot(narf_lib::percpu::current_cpu(), left.slot));
     0
 }
 
@@ -194,7 +196,8 @@ pub(super) fn ensure_pmi_route() -> Result<(), ()> {
 fn ensure_pmi_route_on(cpu: usize) -> Result<(), ()> {
     let vector = ensure_pmi_vector()?;
     match cpu_function_call(cpu, route_pmi_here, u64::from(vector)) {
-        Ok(routed) if routed != 0 => Ok(()),
+        // One that is off is routed when it gets a sampling event.
+        Ok(1..) | Err(CallError::Offline) => Ok(()),
         _ => Err(()),
     }
 }
@@ -236,7 +239,7 @@ fn probe_here(arg: u64) -> u64 {
     // SAFETY: `probe_counter` keeps the value until its call returns, and a call
     // that it gives up is never made.
     let probe = unsafe { &*(arg as *const CounterProbe) };
-    match counter::in_interrupt(|| probe.run()) {
+    match in_interrupt(|| probe.run()) {
         Ok(()) => 0,
         Err(ArchPmuError::NoFreeCounter) => 1,
         Err(ArchPmuError::UnsupportedEvent) => 2,

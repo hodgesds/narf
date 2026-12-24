@@ -16,6 +16,7 @@
 //! "marginal-buddy" flake), so profiling state must stay out of it.
 
 use crate::percpu::{current_cpu, MAX_CPUS};
+use crate::sync::IrqSafeSpinLock;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Master gate. When `false` (the default — "not attached"), every
@@ -214,6 +215,42 @@ pub fn note_sw_event(task: u64, config: u64) {
         // SAFETY: only `set_sw_event_hook` writes this slot.
         let hook: fn(u64, usize, u64) = unsafe { core::mem::transmute(hook) };
         hook(task, cpu, config);
+    }
+}
+
+/// What perf does when a CPU stops and when it runs again: Linux
+/// `perf_event_exit_cpu` and `perf_event_init_cpu`. Each is called on any CPU
+/// that may take locks, with no lock held.
+#[derive(Clone, Copy, Debug)]
+pub struct CpuHooks {
+    /// The CPU is about to stop, and still takes interrupts. `true`: it is
+    /// unplugged, and its own events end. `false`: it only sleeps.
+    pub down: fn(usize, bool),
+    /// The CPU runs, maybe after a reset of all its registers.
+    pub up: fn(usize),
+}
+
+static CPU_HOOKS: IrqSafeSpinLock<Option<CpuHooks>> = IrqSafeSpinLock::new(None);
+
+/// Install perf's part in CPU hotplug and suspend. Only the userspace perf
+/// registry calls this, at boot.
+pub fn set_cpu_hooks(hooks: CpuHooks) {
+    *CPU_HOOKS.lock() = Some(hooks);
+}
+
+/// `cpu` is about to stop ([`CpuHooks::down`]).
+pub fn cpu_down(cpu: usize, unplug: bool) {
+    let hooks = *CPU_HOOKS.lock();
+    if let Some(hooks) = hooks {
+        (hooks.down)(cpu, unplug);
+    }
+}
+
+/// `cpu` runs again, or did not stop after all ([`CpuHooks::up`]).
+pub fn cpu_up(cpu: usize) {
+    let hooks = *CPU_HOOKS.lock();
+    if let Some(hooks) = hooks {
+        (hooks.up)(cpu);
     }
 }
 

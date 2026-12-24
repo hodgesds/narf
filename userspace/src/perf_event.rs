@@ -28,6 +28,8 @@ use narf_memory::KernelCharge;
 mod callchain;
 #[path = "perf_cross_cpu.rs"]
 mod cross_cpu;
+#[path = "perf_hotplug.rs"]
+pub(crate) mod hotplug;
 #[path = "perf_mmap.rs"]
 mod perf_mmap;
 #[path = "perf_sample_rate.rs"]
@@ -398,9 +400,13 @@ fn prepare_mux_timers() {
     PERF_MUX_PREPARED.fetch_or(&mask, Ordering::AcqRel);
 }
 
-/// Start the mux timer of `cpu`, whose base exists, to fire in `delay` ns.
+/// Start the mux timer of `cpu`, whose base exists, to fire in `delay` ns. Not
+/// on a CPU that is going down, which cancels it.
 fn perf_mux_start(cpu: usize, delay: u64) {
     let _starting = PERF_MUX_LOCK[cpu].lock();
+    if hotplug::is_down(cpu) {
+        return;
+    }
     // SAFETY: the timer is a static, never freed or moved.
     unsafe {
         narf_time::hrtimer::hrtimer_start_on(
@@ -431,6 +437,7 @@ fn perf_mux_forward(timer: &narf_time::hrtimer::HrTimer, cpu: usize, interval: u
 fn perf_mux_hrtimer_restart(cpu: usize) {
     PERF_MUX_ROTATE[cpu].store(true, Ordering::Release);
     if !PERF_MUX_PREPARED.contains(cpu, Ordering::Acquire)
+        || hotplug::is_down(cpu)
         || PERF_MUX_ACTIVE[cpu].swap(true, Ordering::AcqRel)
     {
         return;
@@ -443,7 +450,10 @@ fn perf_mux_hrtimer_restart(cpu: usize) {
 /// on that CPU (scheduling an enabled event in, releasing a counter).
 /// Asynchronous, so it is safe under any lock.
 fn perf_mux_kick(cpu: usize) {
-    if cpu >= narf_lib::percpu::MAX_CPUS || !PERF_MUX_PREPARED.contains(cpu, Ordering::Acquire) {
+    if cpu >= narf_lib::percpu::MAX_CPUS
+        || !PERF_MUX_PREPARED.contains(cpu, Ordering::Acquire)
+        || hotplug::is_down(cpu)
+    {
         return;
     }
     PERF_MUX_ASKED[cpu].fetch_add(1, Ordering::AcqRel);
@@ -1960,6 +1970,10 @@ struct PerfEventFile {
     inherited_tasks: IrqSafeSpinLock<InheritedTaskState>,
     lifecycle: IrqSafeSpinLock<()>,
     enabled: AtomicBool,
+    /// The CPU of this event of a CPU or a cgroup went down: the event is in no
+    /// context and in no group any more (`PERF_ATTACH_CONTEXT` is clear), so an
+    /// enable makes it count nothing.
+    detached: AtomicBool,
     scheduling_error: AtomicBool,
     /// Software and held-counter events: the raw count at enable.
     count_base: AtomicU64,
@@ -2351,6 +2365,29 @@ impl PerfEventFile {
         self._group_leader.is_none()
     }
 
+    fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::Acquire)
+    }
+
+    /// `__perf_remove_from_context` with `DETACH_GROUP`, for an event whose CPU
+    /// goes down: it is off and leaves its context and its group for good. Its
+    /// siblings are events of the same CPU, which go the same way.
+    fn detach(&self) {
+        loop {
+            self.disable();
+            // The samples it took are in its ring before it takes none.
+            flush_irq_samples();
+            let _lifecycle = self.lifecycle.lock();
+            if !self.enabled.load(Ordering::Acquire) {
+                self.detached.store(true, Ordering::Release);
+                break;
+            }
+        }
+        if self.is_group_leader() {
+            self.group_members.lock().clear();
+        }
+    }
+
     fn is_pinned(&self) -> bool {
         self.attr.flags & PERF_ATTR_FLAG_PINNED != 0
     }
@@ -2684,7 +2721,7 @@ impl PerfEventFile {
 
     fn tracks_task(&self, task: u64) -> bool {
         if self.is_cgroup_event() {
-            return cgroup_has_task(self.cgroup_id, task);
+            return !self.is_detached() && cgroup_has_task(self.cgroup_id, task);
         }
         self.target_task() == task || self.inherited_tasks.lock().live.contains(&task)
     }
@@ -2749,7 +2786,9 @@ impl PerfEventFile {
     /// exited (EXIT) makes no more records of that task; one its children
     /// inherited stands for their INACTIVE or ACTIVE copies.
     fn state_at_least_inactive(&self) -> bool {
-        self.enabled.load(Ordering::Acquire) && !self.scheduling_error.load(Ordering::Acquire)
+        self.enabled.load(Ordering::Acquire)
+            && !self.scheduling_error.load(Ordering::Acquire)
+            && !self.is_detached()
     }
 
     /// `perf_event_task_match`: which events a `PERF_RECORD_FORK` or
@@ -2778,7 +2817,9 @@ impl PerfEventFile {
                 && self.tracks_task(task);
         }
         if self.target_task() == u64::MAX {
-            return self.target_cpu >= 0 && self.target_cpu as usize == source_cpu;
+            return self.target_cpu >= 0
+                && self.target_cpu as usize == source_cpu
+                && !self.is_detached();
         }
         self.tracks_task(task)
     }
@@ -2787,6 +2828,7 @@ impl PerfEventFile {
     /// `cgroup_id`, in which a sample was taken there.
     fn is_of_cgroup(&self, source_cpu: usize, cgroup_id: u64) -> bool {
         self.is_cgroup_event()
+            && !self.is_detached()
             && self.cgroup_id == cgroup_id
             && self.target_cpu >= 0
             && self.target_cpu as usize == source_cpu
@@ -2824,6 +2866,9 @@ impl PerfEventFile {
         if self.attr.type_ == PERF_TYPE_SOFTWARE {
             if self.is_cgroup_clock() {
                 return self.sched.lock().times.read(narf_time::local_clock()).1;
+            }
+            if self.is_detached() {
+                return 0;
             }
             return match self.attr.config {
                 PERF_COUNT_SW_CPU_CLOCK => {
@@ -2979,6 +3024,11 @@ impl PerfEventFile {
             return true;
         }
         let mut state = self.sched.lock();
+        // With the lock, so that no call from the CPU that takes this one down
+        // comes between the look and the counter.
+        if hotplug::is_down(cpu) {
+            return true;
+        }
         if state.slots[cpu].is_some()
             || !state.covers(cpu)
             || cpu != narf_lib::percpu::current_cpu()
@@ -3255,6 +3305,11 @@ impl PerfEventFile {
             return true;
         }
         let mut state = self.sched.lock();
+        // With the lock, so that no call from the CPU that takes this one down
+        // comes between the look and the counter.
+        if hotplug::is_down(cpu) {
+            return true;
+        }
         if state.slots[cpu].is_some()
             || !state.covers(cpu)
             || cpu != narf_lib::percpu::current_cpu()
@@ -3338,6 +3393,16 @@ impl PerfEventFile {
             let raw = self.raw_count();
             let now = narf_time::local_clock();
             self.count_base.store(raw, Ordering::Release);
+            // __perf_event_enable of an event that is in no context: its time
+            // goes on, and nothing else.
+            if self.is_detached() {
+                if self.target_task() == u64::MAX {
+                    let mut state = self.sched.lock();
+                    state.times.start_enabled(self.target_cpu as usize, now);
+                }
+                self.publish_mmap_state();
+                return CpuMask::EMPTY;
+            }
             if let Some(clock) = &self.software_clock {
                 clock.enable();
                 if self.target_task() == u64::MAX {
@@ -6506,6 +6571,7 @@ fn ctx_sched_pass(
     };
     let eligible = |event: &PerfEventFile| {
         event.enabled.load(Ordering::Acquire)
+            && !event.is_detached()
             && event.is_slot_event()
             && event.is_group_leader()
             && ctx.contains(event, cpu)
@@ -7598,7 +7664,8 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         return;
     }
     // perf_event_alloc: the CPU, and a sigtrap event needs a task.
-    if cpu != -1 && (cpu < 0 || !narf_lib::smp::is_online(cpu as u32)) {
+    let online = cpu >= 0 && narf_lib::smp::is_online(cpu as u32);
+    if cpu != -1 && !online && !(0..narf_lib::smp::cpu_count() as i32).contains(&cpu) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
@@ -8158,6 +8225,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         }),
         lifecycle: IrqSafeSpinLock::new(()),
         enabled: AtomicBool::new(false),
+        detached: AtomicBool::new(false),
         scheduling_error: AtomicBool::new(false),
         count_base: AtomicU64::new(0),
         count_accumulated: AtomicU64::new(0),
@@ -8227,6 +8295,12 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             .is_some_and(|leader| !leader.group_read_fits(file.attr.read_format))
         {
             ctx.set_return(errno_ret(E2BIG));
+            return;
+        }
+        // "Check if the @cpu we're creating an event for is online", where its
+        // CPU going down cannot come in between.
+        if !has_task && (!online || hotplug::is_down(cpu as usize)) {
+            ctx.set_return(errno_ret(ENODEV));
             return;
         }
         // Publish registry membership and the fast-path gate as one serialized
