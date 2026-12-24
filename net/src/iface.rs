@@ -1315,7 +1315,27 @@ pub fn register_loopback_iface() {
 /// pattern the name `dev_alloc_name` chose. Drivers address their device by
 /// the returned name afterwards.
 pub fn register(name: &str, mac: [u8; 6], send: SendFn) -> String {
-    register_infallible(register_inner(name, mac, send, None, None, 0, false))
+    register_infallible(register_inner(name, mac, send, None, None, 0))
+}
+
+/// -ENFILE for a `%d` pattern whose next name does not fit in `IFNAMSIZ`
+/// (`__dev_alloc_name`). User space makes its devices under the RTNL, so the
+/// registration that follows gets this very name. Not part of
+/// [`register_inner`], which is on the kernel's deepest call path.
+#[inline(never)]
+fn check_pattern_fits(pattern: &str, mac: [u8; 6]) -> Result<(), i32> {
+    const ENFILE: i32 = 23;
+    const IFNAMSIZ: usize = 16;
+    if !pattern.contains("%d") {
+        return Ok(());
+    }
+    let g = IFACES.lock();
+    let reserved = RESERVED.lock();
+    let name = alloc_name(g.as_deref().unwrap_or(&[]), &reserved, pattern, Some(mac));
+    if name.len() >= IFNAMSIZ {
+        return Err(ENFILE);
+    }
+    Ok(())
 }
 
 /// [`register`] with Linux `register_netdevice`'s result: `ifindex` 0 takes
@@ -1325,7 +1345,8 @@ pub fn register(name: &str, mac: [u8; 6], send: SendFn) -> String {
 /// (`unregister_netdevice_queue`) and is returned. A `%d` pattern with no
 /// unit number left that fits in `IFNAMSIZ` is -ENFILE (`__dev_alloc_name`).
 pub fn try_register(name: &str, mac: [u8; 6], send: SendFn, ifindex: u32) -> Result<String, i32> {
-    register_inner(name, mac, send, None, None, ifindex, true).map_err(|(_, e)| e)
+    check_pattern_fits(name, mac)?;
+    register_inner(name, mac, send, None, None, ifindex).map_err(|(_, e)| e)
 }
 
 /// The name a registration gave, also when a `NETDEV_REGISTER` notifier
@@ -1356,7 +1377,6 @@ pub fn register_with_driver(
         None,
         Some((driver, driver_version, bus_info)),
         0,
-        false,
     ))
 }
 
@@ -1376,7 +1396,6 @@ pub fn register_with_context(name: &str, mac: [u8; 6], cookie: u64, send: SendCt
         Some((cookie, send)),
         None,
         0,
-        false,
     ))
 }
 
@@ -1389,6 +1408,7 @@ pub fn try_register_with_context(
     send: SendCtxFn,
     ifindex: u32,
 ) -> Result<String, i32> {
+    check_pattern_fits(name, mac)?;
     register_inner(
         name,
         mac,
@@ -1396,7 +1416,6 @@ pub fn try_register_with_context(
         Some((cookie, send)),
         None,
         ifindex,
-        true,
     )
     .map_err(|(_, e)| e)
 }
@@ -1429,27 +1448,9 @@ fn alloc_ifindex(entries: &[NetIfaceEntry]) -> u32 {
     }
 }
 
-/// The entry a registration of `name` takes over from: the registered one, or
-/// one retired for rebind, which is no longer kept there. It is on the heap
-/// because [`register_inner`] is on the kernel's deepest call path.
-#[inline(never)]
-fn replaced_entry(
-    entries: &[NetIfaceEntry],
-    name: &str,
-) -> Option<alloc::boxed::Box<NetIfaceEntry>> {
-    if let Some(entry) = entries.iter().find(|entry| entry.name == name) {
-        return Some(alloc::boxed::Box::new(entry.clone()));
-    }
-    let mut retired = RETIRED.lock();
-    let at = retired.iter().position(|entry| entry.name == name)?;
-    Some(alloc::boxed::Box::new(retired.remove(at)))
-}
-
 /// `register_netdevice`. `Err` carries the name with the errno of a
 /// refused registration (`ifindex` taken: no device was made; a
-/// `NETDEV_REGISTER` veto: the device was unregistered again). `fallible`
-/// callers report the errno; a pattern whose name would not fit in
-/// `IFNAMSIZ` is refused for them only, as the others go on using the name.
+/// `NETDEV_REGISTER` veto: the device was unregistered again).
 fn register_inner(
     name: &str,
     mac: [u8; 6],
@@ -1457,12 +1458,9 @@ fn register_inner(
     send_context: Option<(u64, SendCtxFn)>,
     driver_info: Option<(&'static str, Option<&'static str>, String)>,
     requested_ifindex: u32,
-    fallible: bool,
 ) -> Result<String, (String, i32)> {
     const EBUSY: i32 = 16;
     const EINVAL: i32 = 22;
-    const ENFILE: i32 = 23;
-    const IFNAMSIZ: usize = 16;
     let _capture = monitor::PUBLISH.lock();
     let enumerated_name = name.contains("%d");
     // Control capture takes the same PUBLISH -> Registry -> IFACES order.
@@ -1484,9 +1482,6 @@ fn register_inner(
     let name = {
         let mut reserved = RESERVED.lock();
         let name = alloc_name(v, &reserved, name, Some(mac));
-        if fallible && enumerated_name && name.len() >= IFNAMSIZ {
-            return Err((name, ENFILE));
-        }
         // Registering a reserved name consumes the reservation.
         reserved.retain(|held| *held != name);
         name
@@ -1499,7 +1494,11 @@ fn register_inner(
     // De-dup: a same-named iface is replaced, keeping its ifindex and the
     // configuration userspace gave it (admin state, addresses). A name
     // retired for rebind restores its retired entry the same way.
-    let old = replaced_entry(v, &name);
+    let old = v.iter().find(|i| i.name == name).cloned().or_else(|| {
+        let mut retired = RETIRED.lock();
+        let at = retired.iter().position(|entry| entry.name == name)?;
+        Some(retired.remove(at))
+    });
     let retired_native = old.as_ref().map(|entry| entry.native_lifetime.retire());
     let ifindex = if name == "lo" {
         1
