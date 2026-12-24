@@ -13,6 +13,7 @@ extern crate alloc;
 pub use narf_drivers_storage_core::*;
 #[cfg(feature = "builtin")]
 pub mod megaraid;
+pub mod wire;
 #[cfg(feature = "module")]
 mod module_probe;
 narf_driver! {
