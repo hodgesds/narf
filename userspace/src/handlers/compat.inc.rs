@@ -3992,7 +3992,7 @@ fn stat_ino_path_dir_aware_depth(
                     file_type: narf_filesystem::FileType::Dir,
                     perms: dir.dir_mode(),
                 },
-                mtime_cycles: narf_time::ns_to_cycles(dir_mtime),
+                mtime_cycles: narf_filesystem::wall_ns_to_cycles(dir_mtime),
             },
             dir.ino(),
             0,
@@ -4129,7 +4129,7 @@ impl narf_filesystem::FileOps for DirFdFile {
                 perms: self.dir.dir_mode(),
             },
             // The same mtime a path stat reports (`stat_ino_path_dir_aware_ext`).
-            mtime_cycles: narf_time::ns_to_cycles(self.dir.dir_mtime_ns()),
+            mtime_cycles: narf_filesystem::wall_ns_to_cycles(self.dir.dir_mtime_ns()),
         }
     }
     fn owners(&self) -> (u32, u32) {
@@ -4140,6 +4140,13 @@ impl narf_filesystem::FileOps for DirFdFile {
     }
     fn set_perms<'a>(&'a self, perms: u16) -> narf_filesystem::FsFuture<'a, ()> {
         self.dir.set_dir_mode_async(perms)
+    }
+    fn set_times_async<'a>(
+        &'a self,
+        atime_ns: Option<narf_filesystem::WallNs>,
+        mtime_ns: Option<narf_filesystem::WallNs>,
+    ) -> narf_filesystem::FsFuture<'a, ()> {
+        self.dir.set_dir_times_async(atime_ns, mtime_ns)
     }
     fn as_dir(&self) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
         Some(self.dir.clone())
@@ -7524,9 +7531,12 @@ pub(crate) fn mnt_want_write_file(file: &crate::fd::OpenFileDescription) -> Resu
     };
     match narf_filesystem::mount_flags_of(id) {
         Some(flags) if flags & narf_filesystem::mnt_flags::READONLY == 0 => Ok(()),
-        // LINUX-GAP: a mount that was detached (`umount -l`) took its flags with
-        // it. Linux still knows them, and lets a file on a writable one change
-        // the filesystem.
+        // A mount that was detached (`umount -l`) took its flags with it. A file
+        // open for writing shows that it was writable, for on Linux a mount
+        // turns read-only only when no such file is left.
+        // LINUX-GAP: here one turns read-only even so. And Linux still knows
+        // the flags, and lets any file on a writable one change the filesystem.
+        None if crate::fd::opened_for_writing(file.status_flags()) => Ok(()),
         _ => Err(-EROFS),
     }
 }
@@ -11530,7 +11540,6 @@ fn set_proc_exe_image(pid: u64, path: &str, file: Option<crate::proc_identity::E
 }
 
 /// Test-only: `task` runs no program, like a kernel thread.
-#[cfg(feature = "kernel-test")]
 pub(crate) fn __test_forget_program(task: u64) {
     drop(crate::proc_identity::update(task, |state| {
         (state.exe.take(), state.exe_file.take())

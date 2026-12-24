@@ -264,19 +264,29 @@ pub struct MmapAnchor {
 #[derive(Debug)]
 pub struct InodeCell {
     inode: IrqSafeSpinLock<Option<super::inode::Inode>>,
+    /// The inode's number was freed, so its slot on disk is not this inode's
+    /// any more.
+    freed: core::sync::atomic::AtomicBool,
 }
 
 impl InodeCell {
     fn new() -> Self {
         Self {
             inode: IrqSafeSpinLock::new(None),
+            freed: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
     fn seeded(inode: super::inode::Inode) -> Self {
         Self {
             inode: IrqSafeSpinLock::new(Some(inode)),
+            freed: core::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Whether a removed file or directory is left with this cell alone.
+    pub fn is_freed(&self) -> bool {
+        self.freed.load(core::sync::atomic::Ordering::Acquire)
     }
 
     /// The cached decode, if any node (or `write_inode`) has
@@ -983,15 +993,19 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
     pub async fn free_inode(&self, ino: u32) -> Result<(), FsError> {
         let imap_start = self.sb.imap_first_block();
         let n = self.sb.imap_blocks;
-        self.free_bitmap_bit(imap_start, n, ino).await?;
-        // The number is free now: drop its cell entry so the next
-        // tenant of the number mints a fresh cell instead of
-        // inheriting this file's decode. Nodes still holding the
-        // freed inode open keep their Arc to the old cell — their
-        // unlinked file keeps its last published state, exactly the
-        // snapshot semantics an open of a deleted file has today.
-        self.inode_cells.lock().remove(&u64::from(ino));
-        Ok(())
+        // The number can have its next tenant as soon as the bit is
+        // clear: drop its cell entry first, so that the tenant mints a
+        // fresh cell instead of inheriting this file's decode. Nodes
+        // still holding the freed inode open keep their Arc to the old
+        // cell — their unlinked file keeps its last published state,
+        // exactly the snapshot semantics an open of a deleted file has
+        // today.
+        let cell = self.inode_cells.lock().remove(&u64::from(ino));
+        if let Some(cell) = cell.and_then(|cell| cell.upgrade()) {
+            cell.freed
+                .store(true, core::sync::atomic::Ordering::Release);
+        }
+        self.free_bitmap_bit(imap_start, n, ino).await
     }
 
     /// Allocate a fresh zone. Returns the absolute zone number.

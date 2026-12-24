@@ -116,9 +116,10 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         narf_filesystem::InodeAttrs {
             nlink: inode.map_or(0, |i| u32::from(i.nlinks)),
             dev: self.volume.dev,
-            atime_ns: inode.map_or(0, |i| i.atime_ns()),
-            ctime_ns: inode.map_or(0, |i| i.ctime_ns()),
-            mtime_ns: inode.map_or(0, |i| i.mtime_ns()),
+            atime_ns: inode.map_or(0, |i| i.atime_ns().into()),
+            ctime_ns: inode.map_or(0, |i| i.ctime_ns().into()),
+            mtime_ns: inode.map_or(0, |i| i.mtime_ns().into()),
+            has_times: inode.is_some(),
             tracked: inode.is_some(),
         }
     }
@@ -611,9 +612,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
             inode.mode &= !0o6000;
         }
         inode.ctime = Self::now_secs();
-        self.volume.write_inode(self.ino, &inode).await?;
-        self.inode.store(inode);
-        Ok(())
+        self.store_attrs(inode).await
     }
 
     /// `minix_setattr` mode half: replace the low 12 bits, keep
@@ -622,9 +621,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         let mut inode = self.ensure_inode().await?;
         inode.mode = (inode.mode & mode::IFMT) | (perms & 0o7777);
         inode.ctime = Self::now_secs();
-        self.volume.write_inode(self.ino, &inode).await?;
-        self.inode.store(inode);
-        Ok(())
+        self.store_attrs(inode).await
     }
 
     /// `utimensat` on a whole-second format: store atime/mtime
@@ -632,10 +629,14 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
     /// as `minix_V1_iget` reports it for all three), stamp ctime.
     async fn apply_times(
         &self,
-        atime_ns: Option<u64>,
-        mtime_ns: Option<u64>,
+        atime_ns: Option<narf_filesystem::WallNs>,
+        mtime_ns: Option<narf_filesystem::WallNs>,
     ) -> Result<(), FsError> {
-        let secs = |ns: u64| (ns / 1_000_000_000).min(u64::from(u32::MAX)) as u32;
+        // `s_time_min` 0, `s_time_max` U32_MAX (`minix_fill_super`).
+        let secs = |ns: narf_filesystem::WallNs| {
+            let (secs, _) = narf_filesystem::wall_ns_split(ns);
+            secs.clamp(0, i64::from(u32::MAX)) as u32
+        };
         let mut inode = self.ensure_inode().await?;
         if let Some(ns) = atime_ns {
             inode.atime = secs(ns);
@@ -644,7 +645,15 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
             inode.mtime = secs(ns);
         }
         inode.ctime = Self::now_secs();
-        self.volume.write_inode(self.ino, &inode).await?;
+        self.store_attrs(inode).await
+    }
+
+    /// Write back an inode whose attributes changed. One that was removed while
+    /// it is open has no slot on disk, and changes for those who hold it.
+    async fn store_attrs(&self, inode: Inode) -> Result<(), FsError> {
+        if !self.inode.is_freed() {
+            self.volume.write_inode(self.ino, &inode).await?;
+        }
         self.inode.store(inode);
         Ok(())
     }
@@ -710,8 +719,8 @@ impl<B: BlockDevice + 'static> FileOps for MinixNode<B> {
 
     fn set_times_async<'a>(
         &'a self,
-        atime_ns: Option<u64>,
-        mtime_ns: Option<u64>,
+        atime_ns: Option<narf_filesystem::WallNs>,
+        mtime_ns: Option<narf_filesystem::WallNs>,
     ) -> FsFuture<'a, ()> {
         Box::pin(async move { self.apply_times(atime_ns, mtime_ns).await })
     }
@@ -906,6 +915,14 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         }
     }
 
+    fn set_dir_times_async<'a>(
+        &'a self,
+        atime_ns: Option<narf_filesystem::WallNs>,
+        mtime_ns: Option<narf_filesystem::WallNs>,
+    ) -> FsFuture<'a, ()> {
+        FileOps::set_times_async(self, atime_ns, mtime_ns)
+    }
+
     fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
         Box::pin(async move { self.apply_perms(perms).await })
     }
@@ -936,8 +953,8 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
 
     /// The directory's on-disk `i_mtime` (V1: `i_time`), whole seconds.
     /// Without it every MINIX directory stat'd as the epoch.
-    fn dir_mtime_ns(&self) -> u64 {
-        self.inode.get().map_or(0, |i| i.mtime_ns())
+    fn dir_mtime_ns(&self) -> narf_filesystem::WallNs {
+        self.inode.get().map_or(0, |i| i.mtime_ns().into())
     }
 
     fn dcache_identity(&self) -> (usize, u64, u64) {

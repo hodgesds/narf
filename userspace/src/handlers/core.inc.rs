@@ -4985,6 +4985,32 @@ pub mod linux_compat {
     pub const AT_STATX_SYNC_TYPE: u32 = 0x6000;
 }
 
+/// `(atime, mtime, ctime)` for `stat` and `statx`.
+///
+/// A filesystem that tracks them gets them reported as they are: `chmod` must
+/// move ctime without moving mtime, or `tar`, `rsync` and incremental-backup
+/// tooling cannot tell a re-permissioned file from a rewritten one. For any
+/// other, mtime stands in for all three, converted from monotonic cycles by the
+/// wall-clock calibration.
+pub(crate) fn shown_times(
+    s: narf_filesystem::Stat,
+    attrs: &narf_filesystem::InodeAttrs,
+) -> (
+    narf_filesystem::WallNs,
+    narf_filesystem::WallNs,
+    narf_filesystem::WallNs,
+) {
+    if attrs.has_times {
+        return (attrs.atime_ns, attrs.mtime_ns, attrs.ctime_ns);
+    }
+    let mtime = if attrs.mtime_ns != 0 {
+        attrs.mtime_ns
+    } else {
+        narf_time::cycles_to_ns(s.mtime_cycles).into()
+    };
+    (mtime, mtime, mtime)
+}
+
 // Build a Linux-shaped struct stat from a `narf_filesystem::Stat` plus the
 // fields it does not carry (`narf_filesystem::InodeAttrs`).
 //
@@ -5020,30 +5046,14 @@ fn linux_stat_from_fs(
         narf_filesystem::FileType::Fifo => 0o010000,
     };
     let mode_word: u32 = ftype_bits | (s.mode.perms as u32 & 0o7777);
-    let mtime_ns = if attrs.mtime_ns != 0 {
-        attrs.mtime_ns
-    } else {
-        narf_time::cycles_to_ns(s.mtime_cycles)
+    let timespec = |ns| {
+        let (tv_sec, nanos) = narf_filesystem::wall_ns_split(ns);
+        linux_compat::Timespec {
+            tv_sec,
+            tv_nsec: nanos.into(),
+        }
     };
-    let timespec = |ns: u64| linux_compat::Timespec {
-        tv_sec: (ns / 1_000_000_000) as i64,
-        tv_nsec: (ns % 1_000_000_000) as i64,
-    };
-    let mtime = timespec(mtime_ns);
-    // A filesystem that tracks atime/ctime separately gets them reported
-    // separately: `chmod` must move ctime without moving mtime, or `tar`,
-    // `rsync` and incremental-backup tooling cannot tell a re-permissioned
-    // file from a rewritten one.
-    let atime = timespec(if attrs.atime_ns != 0 {
-        attrs.atime_ns
-    } else {
-        mtime_ns
-    });
-    let ctime = timespec(if attrs.ctime_ns != 0 {
-        attrs.ctime_ns
-    } else {
-        mtime_ns
-    });
+    let (atime, mtime, ctime) = shown_times(s, &attrs);
     linux_compat::Stat {
         st_dev: attrs.dev,
         // The filesystem's inode. Every FileOps reports one (the Linux
@@ -5063,9 +5073,9 @@ fn linux_stat_from_fs(
         st_size: s.size as i64,
         st_blksize: 4096,
         st_blocks: s.blocks as i64,
-        st_atim: atime,
-        st_mtim: mtime,
-        st_ctim: ctime,
+        st_atim: timespec(atime),
+        st_mtim: timespec(mtime),
+        st_ctim: timespec(ctime),
         ..Default::default()
     }
 }
@@ -10640,6 +10650,25 @@ impl XattrTarget {
         }
     }
 
+    /// The filesystem's part of `notify_change` for a timestamp, with a
+    /// positive errno. One that stores none keeps the lenient accept: the path
+    /// was validated, and there is nothing to update.
+    fn set_times(
+        &self,
+        atime: Option<narf_filesystem::WallNs>,
+        mtime: Option<narf_filesystem::WallNs>,
+    ) -> Result<(), i64> {
+        let set = match self {
+            Self::File(file) => poll_blocking(file.set_times_async(atime, mtime)),
+            Self::Dir(dir) => poll_blocking(dir.set_dir_times_async(atime, mtime)),
+        };
+        match set {
+            Some(Ok(()) | Err(narf_filesystem::FsError::Unsupported)) => Ok(()),
+            Some(Err(error)) => Err(copy_fs_errno(error)),
+            None => Err(EIO),
+        }
+    }
+
     /// `S_ISREG(mode) || S_ISDIR(mode)` — the only inodes `xattr_permission`
     /// lets carry `user.*` attributes.
     fn user_xattr_capable(&self) -> bool {
@@ -11341,17 +11370,18 @@ fn xattr_remove_core(
 
 // ── utime / utimes / futimesat / utimensat — real mtime updates ─────
 //
-// Backed by `FileOps::set_times` (wall-ns since epoch; MemFs stores and
-// round-trips it through stat). Filesystems without the method — the
-// synthetic ones — keep the old lenient behavior: the path is validated
-// and the timestamp silently accepted, so `touch /dev/null`-style
+// Backed by `FileOps::set_times_async` and `DirOps::set_dir_times_async`.
+// Filesystems without the method keep the old lenient behavior: the path is
+// validated and the timestamp silently accepted, so `touch /dev/null`-style
 // scripts don't regress. tar -x, cp -p, and make's newer-than checks
 // are the consumers that need the real store.
+//
+// LINUX-GAP: that takes in FAT, FUSE and 9p, and devfs, sysfs and the other
+// kernel filesystems, which all keep the times they are given on Linux.
 
 /// Wall-clock now as ns since the epoch (the UTIME_NOW value).
-fn wall_now_ns() -> u64 {
-    let w = narf_scheduler::narf_time::now_wall();
-    (w.secs.max(0) as u64).saturating_mul(1_000_000_000) + w.nanos as u64
+fn wall_now_ns() -> narf_filesystem::WallNs {
+    narf_scheduler::narf_time::now_wall().as_nanos()
 }
 
 /// A `timespec[2]` exactly as the caller supplied it — raw `(tv_sec,
@@ -11364,11 +11394,18 @@ pub(crate) type UtimesSpec = Option<[(i64, i64); 2]>;
 pub(crate) const UTIME_NOW: i64 = 0x3FFF_FFFF;
 pub(crate) const UTIME_OMIT: i64 = 0x3FFF_FFFE;
 
+/// What [`utimes_request`] makes of a [`UtimesSpec`].
+type UtimesRequest = (
+    Option<narf_filesystem::WallNs>,
+    Option<narf_filesystem::WallNs>,
+    bool,
+);
+
 /// `fs/utimes.c::vfs_utimes`' reading of the times: `(atime, mtime,
 /// touch)`, with `None` for an omitted slot. `touch` is Linux's ATTR_TOUCH
 /// — times NULL, or both UTIME_NOW — which is the only form a non-owner
 /// with write permission may use. Returns a negative errno.
-fn utimes_request(times: UtimesSpec) -> Result<(Option<u64>, Option<u64>, bool), i64> {
+fn utimes_request(times: UtimesSpec) -> Result<UtimesRequest, i64> {
     let now = wall_now_ns();
     let Some(t) = times else {
         return Ok((Some(now), Some(now), true));
@@ -11386,7 +11423,7 @@ fn utimes_request(times: UtimesSpec) -> Result<(Option<u64>, Option<u64>, bool),
     let slot = |(sec, nsec): (i64, i64)| match nsec {
         UTIME_OMIT => None,
         UTIME_NOW => Some(now),
-        n => Some((sec.max(0) as u64).saturating_mul(1_000_000_000) + n as u64),
+        n => Some(narf_filesystem::wall_ns(sec, n as u32)),
     };
     Ok((slot(t[0]), slot(t[1]), false))
 }
@@ -11490,20 +11527,19 @@ pub(crate) fn do_utimes(
             ctx.set_return(errno_ret(EINVAL));
             return;
         }
-        let ops = if dfd < 0 {
+        let file = if dfd < 0 {
             None
         } else {
             fd::with_table(task, |t| {
-                let entry = t.get(dfd as u32)?;
                 if t.status_flags(dfd as u32).unwrap_or(0) & crate::fd::O_PATH != 0 {
                     return None;
                 }
-                Some(entry.ops.clone())
+                Some((t.get(dfd as u32)?.ops.clone(), t.description(dfd as u32)?))
             })
             .flatten()
         };
-        match ops {
-            Some(ops) => utimes_fd(ctx, task, dfd as u32, ops, times),
+        match file {
+            Some(file) => utimes_fd(ctx, task, dfd as u32, file, times),
             None => ctx.set_return(errno_ret(EBADF)),
         }
         return;
@@ -11532,9 +11568,12 @@ pub(crate) fn do_utimes(
         } else if dfd >= 0 {
             // LOOKUP_EMPTY names the descriptor itself; unlike `fdget`, a
             // path lookup accepts an O_PATH descriptor.
-            let ops = fd::with_table(task, |t| t.get(dfd as u32).map(|e| e.ops.clone())).flatten();
-            match ops {
-                Some(ops) => utimes_fd(ctx, task, dfd as u32, ops, times),
+            let file = fd::with_table(task, |t| {
+                Some((t.get(dfd as u32)?.ops.clone(), t.description(dfd as u32)?))
+            })
+            .flatten();
+            match file {
+                Some(file) => utimes_fd(ctx, task, dfd as u32, file, times),
                 None => ctx.set_return(errno_ret(EBADF)),
             }
             return;
@@ -11589,15 +11628,14 @@ pub(crate) fn do_utimes(
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
         }
-        match target {
-            // Filesystems without `set_times` keep the lenient accept: the
-            // path was validated, and there is no store to update.
-            XattrTarget::File(file) => {
-                let _ = poll_blocking(file.set_times_async(atime, mtime));
-                is_dir = file.as_dir().is_some();
-            }
-            XattrTarget::Dir(_) => is_dir = true,
+        if let Err(errno) = target.set_times(atime, mtime) {
+            ctx.set_return(errno_ret(errno));
+            return;
         }
+        is_dir = match target {
+            XattrTarget::File(file) => file.as_dir().is_some(),
+            XattrTarget::Dir(_) => true,
+        };
     }
     // inotify: a successful timestamp change is IN_ATTRIB on the path.
     crate::mqueue::notify_attrib(&path, is_dir);
@@ -11609,7 +11647,10 @@ fn utimes_fd(
     ctx: &mut dyn TrapContext,
     task: u64,
     fd: u32,
-    ops: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    (ops, description): (
+        alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+        alloc::sync::Arc<fd::OpenFileDescription>,
+    ),
     times: UtimesSpec,
 ) {
     let (atime, mtime, touch) = match utimes_request(times) {
@@ -11619,13 +11660,19 @@ fn utimes_fd(
             return;
         }
     };
+    if let Err(errno) = mnt_want_write_file(&description) {
+        ctx.set_return(SyscallReturn::ok(errno as u64));
+        return;
+    }
     // Only inodes whose ownership NARF models faithfully are gated: an
     // anonymous object (pipe, socket, eventfd) reports the default (0, 0)
-    // owner, which would wrongly refuse its own creator.
-    let modelled = matches!(
-        ops.stat().mode.file_type,
-        narf_filesystem::FileType::File | narf_filesystem::FileType::Dir
-    );
+    // owner, which would wrongly refuse its own creator. One that keeps times
+    // has an owner, whatever its type.
+    let modelled = ops.inode_attrs().has_times
+        || matches!(
+            ops.stat().mode.file_type,
+            narf_filesystem::FileType::File | narf_filesystem::FileType::Dir
+        );
     let target = XattrTarget::File(ops);
     if modelled {
         if let Err(errno) = utimes_permission(&target, touch, task) {
@@ -11633,9 +11680,9 @@ fn utimes_fd(
             return;
         }
     }
-    if let XattrTarget::File(ops) = target {
-        // set_times is lenient — unsupported FileOps → 0.
-        let _ = poll_blocking(ops.set_times_async(atime, mtime));
+    if let Err(errno) = target.set_times(atime, mtime) {
+        ctx.set_return(errno_ret(errno));
+        return;
     }
     // inotify: a timestamp change is IN_ATTRIB on the fd's file.
     crate::mqueue::notify_attrib_fd(task, fd);

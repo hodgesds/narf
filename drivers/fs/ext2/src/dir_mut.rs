@@ -1230,14 +1230,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
         self.check_name_free(parent_inode_no, &parent_inode, name)
             .await?;
-        let now = Ext2Volume::<B>::now_secs();
+        let now = self.current_time();
         let new_ino = self.alloc_inode().await?;
         if new_inode.is_regular() {
             self.init_extent_root(&mut new_inode);
         }
         new_inode.uid = uid;
         new_inode.gid = gid;
-        new_inode.atime = now;
+        new_inode.set_atime(now);
         new_inode.touch_ctime_mtime(now);
         self.stamp_new_inode(&mut new_inode, now);
         if crypt_ctx.is_some() {
@@ -1313,7 +1313,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         crypt_ctx: Option<&[u8]>,
     ) -> Result<Arc<Ext2Node<B>>, FsError> {
         let _update = self.lock_inode_updates().await?;
-        let now = Ext2Volume::<B>::now_secs();
+        let now = self.current_time();
         let bs = self.block_size();
         let parent = self.authoritative_inode(parent_inode_no).await?;
         if !parent.is_dir() {
@@ -1328,7 +1328,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // Allocate the inode + a data block.
         let new_ino = self.alloc_inode().await?;
         let mut new_inode = Inode::new_directory(mode);
-        new_inode.atime = now;
+        new_inode.set_atime(now);
         new_inode.touch_ctime_mtime(now);
         self.stamp_new_inode(&mut new_inode, now);
         // Allocate the first data block to hold "." and "..": through an
@@ -1435,7 +1435,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// it drops to zero, frees its blocks + inode slot.
     pub async fn dir_unlink(&self, parent_inode_no: u32, name: &[u8]) -> Result<(), FsError> {
         let _update = self.lock_inode_updates().await?;
-        let now = Ext2Volume::<B>::now_secs();
+        let now = self.current_time();
         let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
         if !parent_inode.is_dir() {
             return Err(FsError::InvalidPath);
@@ -1478,7 +1478,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// implicitly when the block is freed).
     pub async fn dir_rmdir(&self, parent_inode_no: u32, name: &[u8]) -> Result<(), FsError> {
         let _update = self.lock_inode_updates().await?;
-        let now = Ext2Volume::<B>::now_secs();
+        let now = self.current_time();
         let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
         if !parent_inode.is_dir() {
             return Err(FsError::InvalidPath);
@@ -1537,7 +1537,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         target_ino: u32,
     ) -> Result<(), FsError> {
         let _update = self.lock_inode_updates().await?;
-        let now = Ext2Volume::<B>::now_secs();
+        let now = self.current_time();
         let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
         if !parent_inode.is_dir() {
             return Err(FsError::InvalidPath);
@@ -1631,7 +1631,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         noreplace: bool,
     ) -> Result<(), FsError> {
         let _update = self.lock_inode_updates().await?;
-        let now = Ext2Volume::<B>::now_secs();
+        let now = self.current_time();
         // Look up the source so we know what to splice into the dest.
         let old_parent = self.authoritative_inode(old_parent_inode_no).await?;
         if !old_parent.is_dir() {
@@ -1888,7 +1888,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         crypt_ctx: Option<&[u8]>,
     ) -> Result<Arc<Ext2Node<B>>, FsError> {
         let _update = self.lock_inode_updates().await?;
-        let now = Ext2Volume::<B>::now_secs();
+        let now = self.current_time();
         if target.is_empty() {
             return Err(FsError::InvalidPath);
         }
@@ -1929,7 +1929,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if crypt_ctx.is_some() {
             new_inode.flags |= super::volume::fscrypt::EXT4_ENCRYPT_FL;
         }
-        new_inode.atime = now;
+        new_inode.set_atime(now);
         new_inode.touch_ctime_mtime(now);
         self.stamp_new_inode(&mut new_inode, now);
         new_inode.size = target.len() as u64;

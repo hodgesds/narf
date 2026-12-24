@@ -173,6 +173,7 @@ impl<B: BlockDevice + 'static> UdfNode<B> {
             atime_ns: times.atime_ns,
             ctime_ns: times.ctime_ns,
             mtime_ns: times.mtime_ns,
+            has_times: true,
             ..Default::default()
         }
     }
@@ -242,7 +243,7 @@ async fn read_and_decode_icb<B: BlockDevice + 'static>(
 /// which it DOES record, unlike FAT or ISO 9660 — were invisible.
 pub(crate) fn stat_from_layout(
     layout: &EntryLayout,
-    mtime_ns: u64,
+    mtime_ns: narf_filesystem::WallNs,
     opts: &crate::mount_opts::UdfOpts,
 ) -> Stat {
     let is_dir = layout.file_type == file_type::DIRECTORY;
@@ -258,7 +259,7 @@ pub(crate) fn stat_from_layout(
         size: layout.information_length,
         blocks: layout.information_length.div_ceil(SECTOR_SIZE as u64),
         mode,
-        mtime_cycles: narf_time::ns_to_cycles(mtime_ns),
+        mtime_cycles: narf_filesystem::wall_ns_to_cycles(mtime_ns),
     }
 }
 
@@ -450,7 +451,7 @@ impl<B: BlockDevice + 'static> DirOps for UdfNode<B> {
 
     /// The directory entry's modificationTime. Without it every UDF
     /// directory stat'd as the epoch.
-    fn dir_mtime_ns(&self) -> u64 {
+    fn dir_mtime_ns(&self) -> narf_filesystem::WallNs {
         self.state.lock().times.mtime_ns
     }
 

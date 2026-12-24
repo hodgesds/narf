@@ -1116,6 +1116,15 @@ pub fn stat_gid(sb: &[u8]) -> u32 {
     }
 }
 
+/// `[st_atim, st_mtim]` of a raw `struct stat` buffer (x86_64 @72, arm64 @72).
+pub fn stat_times(sb: &[u8]) -> [(i64, i64); 2] {
+    let word = |off| {
+        let (low, high) = (stat_u32_at(sb, off), stat_u32_at(sb, off + 4));
+        (u64::from(low) | (u64::from(high) << 32)) as i64
+    };
+    [72, 88].map(|off| (word(off), word(off + 8)))
+}
+
 /// `st_rdev` of a raw `struct stat` buffer (x86_64 @40, arm64 @32).
 pub fn stat_rdev(sb: &[u8]) -> u64 {
     #[cfg(target_arch = "x86_64")]
