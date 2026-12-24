@@ -1910,6 +1910,21 @@ IPv4 and IPv6 alike: one whose acknowledgement number is not exactly our
 initial sequence number plus one is answered with a reset, one outside the
 64 KiB window the SYN-ACK advertised with an ACK, a RST that fails either
 check is ignored, and none of these changes the child.
+A connecting socket (SYN-SENT) resets an acknowledgement of anything but its
+SYN and goes on waiting (`tcp_rcv_synsent_state_process`). Every other
+segment without RST passes `tcp_validate_incoming`'s checks before it is
+processed, for IPv4 and IPv6 alike: PAWS, a sequence number within the
+advertised window, no SYN, and an acknowledgement number between
+`SND.UNA - min(largest window seen, bytes acknowledged)` and the highest
+sequence number sent (RFC 5961 §5.2). A segment that fails changes nothing,
+`ts_recent` included, and is answered with the current ACK; challenge ACKs,
+those for an in-window RST among them, and answers to segments that carry no
+data go out at most once per `TCP_INVALID_RATELIMIT_NS` (500 ms) per
+connection. The advertised window ends at the furthest edge any ACK of ours
+carried (`Tcb::rcv_adv`): a smaller `SO_RCVBUF` since does not move it back.
+A pure ACK is numbered with the highest sequence number sent, or with the end
+of the peer's window once it has shrunk that to end before it
+(`tcp_acceptable_seq`).
 Both active and passive opens retain the interface and next hop from the
 same route. ARP lookup, queued SYN or SYN-ACK transmission, and neighbour
 retry all use that interface, including for sockets without a binding.

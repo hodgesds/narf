@@ -302,6 +302,13 @@ impl OptionsState {
         true
     }
 
+    /// `tcp_store_ts_recent`: take the TSval of the peer's SYN, whatever it
+    /// is — there is nothing earlier to compare it with.
+    pub fn store_ts_recent(&mut self, peer_tsval: u32, now_cycles: u64) {
+        self.ts_recent = peer_tsval;
+        self.ts_recent_at_cycles = now_cycles;
+    }
+
     /// Record a fresh TSval from the peer.
     pub fn update_ts_recent(&mut self, peer_tsval: u32, now_cycles: u64) {
         // Only move forward (sequence-space compare).
