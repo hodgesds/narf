@@ -2171,7 +2171,9 @@ contract.
   constraint; a mask change takes effect at the next cooperative poll
   boundary if the task is already executing.
 - `cpu_take_offline` is atomic from a running-task's perspective:
-  it sees either the old CPU or a new CPU; never a torn migration.
+  it sees either the old CPU or a new CPU; never a torn migration. The new
+  CPU is the first allowed online one on the same NUMA node, else the first
+  anywhere (Linux `__select_fallback_rq`).
 - Resource-budget accounting is never racy: a task that exceeds its
   budget cannot cause a refund to another task.
 - CPU-time accounting (§3.4.1) is observational: no scheduling, budget,

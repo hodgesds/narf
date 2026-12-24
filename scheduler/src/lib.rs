@@ -5614,9 +5614,8 @@ fn select_balanced_cpu(
     };
     let here = narf_lib::percpu::current_cpu();
     let now = narf_time::now_cycles();
-    let topology = topology::current();
     let cpu = fork_balance::find_dst_cpu(&fork_balance::Request {
-        topology,
+        topology: topology::current(),
         domain: isolation::balanced(schedulable_cpu_bits(CpuSet::ALL)),
         allowed: allowed.mask(),
         cpu: here,
@@ -5629,10 +5628,15 @@ fn select_balanced_cpu(
     if eligible.contains(cpu) {
         return Some(CpuId(cpu as u32));
     }
-    // `select_fallback_rq`: an allowed CPU of the same node, else any.
-    (eligible & topology.node_span(here))
+    select_fallback_cpu(here, &eligible)
+}
+
+/// Linux `__select_fallback_rq`: of the CPUs that a task may use, the first on
+/// the node of `cpu`, where it cannot run, else the first.
+fn select_fallback_cpu(cpu: usize, usable: &CpuMask) -> Option<CpuId> {
+    (topology::current().node_span(cpu) & usable)
         .first()
-        .or_else(|| eligible.first())
+        .or_else(|| usable.first())
         .map(|cpu| CpuId(cpu as u32))
 }
 
@@ -6264,23 +6268,12 @@ fn offline_migration_target(slot: &TaskSlot, source: usize) -> Option<usize> {
     if slot.rt_reservation.is_some() {
         return None;
     }
-    let preferred = slot.spec.affinity.preferred.map(|cpu| cpu.0 as usize);
-    preferred
-        .filter(|cpu| {
-            *cpu != source
-                && *cpu < narf_lib::percpu::MAX_CPUS
-                && narf_lib::smp::is_online(*cpu as u32)
-                && cpu_lifecycle::cpu_online(CpuId(*cpu as u32))
-                && slot.spec.affinity.allowed.contains(CpuId(*cpu as u32))
-        })
-        .or_else(|| {
-            (0..narf_lib::percpu::MAX_CPUS).find(|cpu| {
-                *cpu != source
-                    && narf_lib::smp::is_online(*cpu as u32)
-                    && cpu_lifecycle::cpu_online(CpuId(*cpu as u32))
-                    && slot.spec.affinity.allowed.contains(CpuId(*cpu as u32))
-            })
-        })
+    let usable: CpuMask = (slot.spec.affinity.allowed.mask() & narf_lib::smp::online_bitmap())
+        .without(source)
+        .iter()
+        .filter(|&cpu| cpu_lifecycle::cpu_online(CpuId(cpu as u32)))
+        .collect();
+    select_fallback_cpu(source, &usable).map(|cpu| cpu.0 as usize)
 }
 
 /// Drain one quiesced CPU without holding its runnable/parked locks while
