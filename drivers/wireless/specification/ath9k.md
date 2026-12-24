@@ -278,7 +278,9 @@ decoding/PN commit, with current PTK/GTK identity and all16 TID replay
 windows. Open aggregates require the protected bit clear and the same native
 peer/header/controlled-port bounds. No subframe supplies EAPOL/control or an
 unauthenticated prefix. Native Category3 immediate ADDBA requests receive
-an exact status37 decline through actual legacy DMA/ACK/idle receipts;
+an exact status37 decline through actual legacy DMA/ACK/idle receipts, or
+status38 for the delayed policy or a buffer over64, as in
+`__ieee80211_start_rx_ba_session`;
 enqueue alone creates no delivered response or BA agreement.
 
 Native capture records receive-time data admission. Ciphertext seen before
@@ -333,7 +335,13 @@ the negotiated/BAR-filter/DELBA continuation. The existing NULL tail and
 delayed descriptor reuse are preserved, never self-linked to fake capacity.
 
 An actual bound immediate ADDBA request supplies dialog/TID/window/SSN and
-TU inactivity. Requests above the HT64-MPDU maximum are declined; window0
+TU inactivity; elements may follow, and Retry, PwrMgt and MoreData are ignored.
+A request with the dialog token of the live session or of the proposal only gets
+its answer again, or status37 if its timeout differs. Another token replaces the
+session. A frame older than the SSN passes until the session has seen one of its
+own. A BlockAckReq or a Block Ack policy frame for a TID without a session gets
+one DELBA, reason38, until a session starts (`unexpected_agg`).
+Requests above the HT64-MPDU maximum are declined; window0
 uses the qualified default and a smaller measured maximum narrows the actual
 response. No invented initial sequence is used. An exact native response
 ACK plus queue idle and a fresh RX-idle fence precede activation. A pending

@@ -676,7 +676,7 @@ fn smoke_ar9285_rx_ba_native_foreign_malformed_addba_stay_closed() -> TestResult
     let _policy = ht::tests::Policy::install();
     let mut f = fixture(true, 64);
     let valid = addba(3, 1, 64, 0, false);
-    for (at, mask) in [(4, 2), (10, 2), (16, 2), (22, 1), (27, 2), (31, 1)] {
+    for (at, mask) in [(4, 2), (10, 2), (16, 2), (22, 1)] {
         let mut bad = valid.clone();
         bad[at] ^= mask;
         let n = f.model.transmitted.borrow().len();
@@ -712,6 +712,80 @@ fn smoke_ar9285_rx_ba_native_foreign_malformed_addba_stay_closed() -> TestResult
 kernel_test_in!(
     "drivers/wireless/ath9k/rx-ba",
     smoke_ar9285_rx_ba_native_foreign_malformed_addba_stay_closed
+);
+/// `__ieee80211_start_rx_ba_session`, `ieee80211_rx_h_ctrl` and the start of
+/// `ieee80211_sta_manage_reorder_buf`.
+fn smoke_ar9285_rx_ba_repeats_replacement_and_refusals() -> TestResult {
+    let _policy = ht::tests::Policy::install();
+    let mut f = fixture(true, 64);
+    begin(&mut f, 5, 1, 64, 0, false);
+    let (before, before_ethernet) = raw(&f, 0, 5, 1, 0, None);
+    inject(&f, &before, 0);
+    if f.radio.poll().unwrap() != vec![before_ethernet] {
+        return TestResult::Fail("a frame from before the session was dropped");
+    }
+    let (first, first_ethernet) = raw(&f, 1, 5, 2, 0, None);
+    let (second, second_ethernet) = raw(&f, 2, 5, 3, 0, None);
+    inject(&f, &second, 0);
+    assert!(f.radio.poll().unwrap().is_empty());
+    // The same token, sent again and with an ADDBA Extension element.
+    let mut again = addba(5, 1, 64, 0, false);
+    again[1] = 8;
+    again.extend_from_slice(&[159, 1, 1]);
+    f.model.inject(&again, 0).unwrap();
+    f.radio.poll().unwrap();
+    f.radio.poll().unwrap();
+    if f.peer.lock().ba_accepts.len() != 2 {
+        return TestResult::Fail("a repeated request got no answer");
+    }
+    inject(&f, &first, 0);
+    if f.radio.poll().unwrap() != vec![first_ethernet, second_ethernet] {
+        return TestResult::Fail("a repeated request lost the frame that was held");
+    }
+    let mut delayed = addba(3, 1, 64, 0, false);
+    delayed[27] &= !2;
+    for (bytes, answer) in [
+        (addba(5, 1, 64, 100, false), [12, 37]),
+        (delayed, [10, 38]),
+        (addba(3, 1, 65, 0, false), [10, 38]),
+    ] {
+        f.model.inject(&bytes, 0).unwrap();
+        f.radio.poll().unwrap();
+        f.radio.poll().unwrap();
+        let decline = f.peer.lock().declines.last().cloned();
+        if decline.is_none_or(|b| b[26..28] != answer) {
+            return TestResult::Fail("a refused request got another status than in mac80211");
+        }
+    }
+    // Another token replaces the session and its window.
+    let mut other = addba(5, 100, 64, 0, false);
+    other[26] = 99;
+    f.model.inject(&other, 0).unwrap();
+    f.radio.poll().unwrap();
+    f.radio.poll().unwrap();
+    let accepted = f.peer.lock().ba_accepts.last().cloned();
+    let (next, ethernet) = raw(&f, 100, 5, 4, 0, None);
+    inject(&f, &next, 0);
+    if accepted.is_none_or(|b| b[26..29] != [99, 0, 0]) || f.radio.poll().unwrap() != vec![ethernet]
+    {
+        return TestResult::Fail("a new token did not replace the live session");
+    }
+    // A BlockAckReq without a session gets one DELBA, reason 38.
+    for _ in 0..2 {
+        f.model.inject(&bar(3, 5), 0).unwrap();
+        for _ in 0..3 {
+            f.radio.poll().unwrap();
+        }
+    }
+    let delbas = f.peer.lock().delbas.clone();
+    if delbas.len() != 1 || delbas[0][24..30] != [3, 2, 0, 0x30, 38, 0] {
+        return TestResult::Fail("a BlockAckReq without a session was not refused once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/rx-ba",
+    smoke_ar9285_rx_ba_repeats_replacement_and_refusals
 );
 fn smoke_ar9285_rx_ba_pending_first_burst_delba_and_key_epoch_drop_opaque_stage() -> TestResult {
     let _policy = ht::tests::Policy::install();

@@ -107,7 +107,7 @@ pub(super) fn transmit_delba(
         || frame[4] & 1 != 0
         || frame[24..26] != [3, 2]
         || u16::from_le_bytes([frame[26], frame[27]]) & 0xfff != 0
-        || frame[28..30] != 39u16.to_le_bytes()
+        || !matches!(frame[28..30], [38 | 39, 0])
     {
         return Err(Error::Profile);
     }
@@ -149,7 +149,7 @@ fn transmit_series_inner(
             && frame.len() == 30
             && frame[24..26] == [3, 2]
             && u16::from_le_bytes([frame[26], frame[27]]) & 0xfff == 0
-            && frame[28..30] == 39u16.to_le_bytes())
+            && matches!(frame[28..30], [38 | 39, 0]))
         && (frame.len() != 33
             || frame[24..26] != [3, 1]
             || if recipient_ba {
@@ -158,7 +158,8 @@ fn transmit_series_inner(
                     p & 2 != 2 || !(1..=64).contains(&(p >> 6))
                 }
             } else {
-                frame[27..29] != [37, 0] || u16::from_le_bytes([frame[29], frame[30]]) & !0x3c != 2
+                !matches!(frame[27..29], [37 | 38, 0])
+                    || u16::from_le_bytes([frame[29], frame[30]]) & !0x3c != 2
             }
             || !recipient_ba && frame[31..33] != [0, 0])
     {
@@ -727,7 +728,8 @@ fn receive_inner(
     let aggregated = status & 0x2003_0000 != 0;
     if ba
         && bytes.len() == 20
-        && bytes[..2] == [0x84, 0]
+        && bytes[0] == 0x84
+        && bytes[1] & !super::rx_ba::RESENT == 0
         && rate < 12
         && status & 2 != 0
         && !aggregated

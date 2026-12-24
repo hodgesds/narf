@@ -534,7 +534,7 @@ fn smoke_ar9285_tx_ba_native_wrap_and_complete_current_response_are_required() -
             2 => bad[16] ^= 2,
             3 => bad[26] ^= 1,
             4 => bad[29] |= 4,
-            5 => bad[29] |= 1,
+            5 => bad[29] |= 8,
             6 => bad[29] &= !2,
             7 => {
                 bad.pop();
@@ -554,7 +554,10 @@ fn smoke_ar9285_tx_ba_native_wrap_and_complete_current_response_are_required() -
     // Configure the fixture AP's actual explicit-SSN recipient by replaying
     // the genuine already-captured request, then deliver only its real response.
     f.peer.lock().tx_ba_respond = true;
-    let response = f.peer.lock().react(&request).unwrap().0.remove(0);
+    // It may permit A-MSDUs, as most access points do, and end with elements.
+    let mut response = f.peer.lock().react(&request).unwrap().0.remove(0);
+    response[29] |= 1;
+    response.extend_from_slice(&[159, 1, 1]);
     f.model.inject(&response, 0).unwrap();
     settle(&mut f);
     let a = ethernet(&f, 14, 256);

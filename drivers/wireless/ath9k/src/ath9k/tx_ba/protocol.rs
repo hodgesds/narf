@@ -264,8 +264,10 @@ impl Owner {
         now: u64,
         epoch: u64,
     ) -> Result<bool, Error> {
-        if b.len() != 33
-            || b[..2] != [0xd0, 0]
+        // Elements, such as ADDBA Extension, may follow the fixed fields.
+        if b.len() < 33
+            || b[0] != 0xd0
+            || b[1] & !crate::ath9k::rx_ba::RESENT != 0
             || b[4..10] != own
             || b[10..16] != ap
             || b[16..22] != ap
@@ -282,7 +284,8 @@ impl Owner {
         }
         let parameter = u16::from_le_bytes([b[29], b[30]]);
         let status = u16::from_le_bytes([b[27], b[28]]);
-        if parameter & 0x3f != 2 {
+        // Bit 0 permits A-MSDUs, which this sender does not put in an A-MPDU.
+        if parameter & 0x3e != 2 {
             return Ok(true);
         }
         if status != 0 {
@@ -593,8 +596,9 @@ impl Owner {
         }
     }
     pub(in crate::ath9k) fn peer_delba(&mut self, b: &[u8], own: [u8; 6], ap: [u8; 6]) -> bool {
-        if b.len() != 30
-            || b[..2] != [0xd0, 0]
+        if b.len() < 30
+            || b[0] != 0xd0
+            || b[1] & !crate::ath9k::rx_ba::RESENT != 0
             || b[4..10] != own
             || b[10..16] != ap
             || b[16..22] != ap
