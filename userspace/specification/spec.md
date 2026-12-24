@@ -2701,10 +2701,22 @@ an existing file still opens there for reading. `bind(2)` of a pathname
 directory (`ENOENT`, `ENOTDIR`, `EACCES`), `EADDRINUSE` for a name that is taken,
 `EROFS` on a read-only mount, then Landlock, then write and search permission on
 the directory (`EACCES`), all before the socket's own `EINVAL` for one that is
-bound already. The socket is registered under the node that was made there,
-whatever its pathname leads to by then. `connect(2)` and `sendto(2)` to a pathname need write permission
-on what is there as well (`EACCES`), ahead of `ECONNREFUSED` and `EPROTOTYPE`; a
-send to the connected peer looks nothing up. A core file is not written to a
+bound already. A filesystem that does not make the node fails the bind with its
+own error, `EPERM` if it has no socket nodes; the bind goes on without a node on
+the initramfs alone, which nothing can be added to. The socket is registered
+under the inode (`InodeKey`) of the node that was made there, on the filesystem
+of the directory it was made in, whatever its pathname leads to by then, and has
+that inode until it is closed, also once it is unlinked. A node without an inode
+number is registered under its name; if something with a number is mounted there
+by then, the bind is `EADDRINUSE`. LINUX-GAP: a bound socket does not keep the
+filesystem mounted; `umount(2)` is `EBUSY` in Linux. The name is its own from
+`bind(2)` on: `listen(2)` looks at no other socket, whatever `sun_path` that is
+bound to. `connect(2)` and `sendto(2)` to a pathname need write permission on
+what is there as well (`EACCES`), ahead of `ECONNREFUSED`, which is also for
+what is no socket (a directory included), and `EPROTOTYPE`. The inode that was
+checked is the one whose socket is looked for. A send without an address looks
+nothing up: it reaches the connected peer alone, by a pathname or an abstract
+name, and is `ECONNREFUSED` once that is gone. A core file is not written to a
 read-only mount.
 `open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
 namespace, except for a namespace handle, which has nsfs's own rule. A file

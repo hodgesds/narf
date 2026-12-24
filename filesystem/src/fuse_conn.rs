@@ -2917,6 +2917,34 @@ impl FuseDir {
         Ok(self.dir_from_entry(entry))
     }
 
+    /// `fuse_mknod`. `mode` has the type of the node and its permissions, the
+    /// umask already taken off.
+    async fn make_node(
+        &self,
+        name: &str,
+        mode: u32,
+        rdev: u32,
+    ) -> Result<Arc<dyn FileOps>, FsError> {
+        let prefix = pod_as_bytes(&FuseMknodIn {
+            mode,
+            rdev,
+            umask: 0,
+            padding: 0,
+        });
+        let reply = self
+            .named_request(FuseOpcode::Mknod, &prefix, &[name])
+            .await?;
+        let entry: FuseEntryOut = pod_from_bytes(&reply).ok_or(FsError::InvalidData)?;
+        // `create_new_entry`: `invalid_nodeid`, and what was asked for.
+        if entry.nodeid == 0
+            || entry.nodeid == FUSE_ROOT_ID
+            || (entry.attr.mode ^ mode) & S_IFMT != 0
+        {
+            return Err(FsError::Io(narf_block::BlockError::IOError));
+        }
+        self.file_from_entry(entry, None)
+    }
+
     async fn named_request(
         &self,
         opcode: FuseOpcode,
@@ -3235,18 +3263,24 @@ impl DirOps for FuseDir {
                 FileType::Fifo => S_IFIFO,
                 FileType::Dir => return Err(FsError::InvalidData),
             };
-            let prefix = pod_as_bytes(&FuseMknodIn {
-                mode: type_bits | 0o644,
-                rdev: rdev as u32,
-                umask: 0,
-                padding: 0,
-            });
-            let reply = self
-                .named_request(FuseOpcode::Mknod, &prefix, &[name])
-                .await?;
-            let entry: FuseEntryOut = pod_from_bytes(&reply).ok_or(FsError::InvalidData)?;
-            self.file_from_entry(entry, None)
+            self.make_node(name, type_bits | 0o644, rdev as u32).await
         })
+    }
+
+    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move { self.make_node(name, S_IFSOCK | u32::from(perms), 0).await })
+    }
+
+    /// As with any node of a FUSE filesystem, it is the server that gives it an
+    /// owner: the request says who is asking.
+    fn create_socket_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        perms: u16,
+        _uid: u32,
+        _gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.create_socket(name, perms)
     }
 
     fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
