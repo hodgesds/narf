@@ -3140,12 +3140,13 @@ fn path_lookup_errno(path: &str, first: Option<narf_filesystem::FsError>) -> i64
 /// Something may be mounted over it since it was opened, or only the mount
 /// namespace that it was opened in has it there.
 ///
-/// LINUX-GAP: a directory that is covered counts as the one that covers it, as a
-/// walk that goes on from there goes by the path of it.
+/// LINUX-GAP: with `goes_on` a directory that is covered counts as the one that
+/// covers it, as a walk that goes on from there goes by the path of it.
 #[inline(never)]
 fn leads_to(
     name: &crate::fd::names::FileName,
     ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    goes_on: bool,
 ) -> bool {
     use narf_filesystem::HeldInode;
     if !name.leads_there() {
@@ -3166,7 +3167,7 @@ fn leads_to(
         return true;
     }
     if table.mount_by_id(opened_on).is_some() {
-        return name.is_dir;
+        return goes_on && name.is_dir;
     }
     let opened = HeldInode::of_file(ops.clone());
     if !name.is_dir {
@@ -3353,7 +3354,7 @@ fn open_file_landing(owner: u64, link: OpenLink) -> Option<ProcFdLanding> {
         return Some(ProcFdLanding::Object(ops));
     }
     Some(match name {
-        Some(name) if leads_to(&name, &ops) => {
+        Some(name) if leads_to(&name, &ops, true) => {
             ProcFdLanding::Path(alloc::string::String::from(&*name.path))
         }
         _ => ProcFdLanding::Object(ops),
@@ -11501,8 +11502,7 @@ fn set_proc_exe_image(pid: u64, path: &str, file: Option<crate::proc_identity::E
 }
 
 /// Test-only: `task` runs no program, like a kernel thread.
-#[doc(hidden)]
-pub fn __test_forget_program(task: u64) {
+pub(crate) fn __test_forget_program(task: u64) {
     drop(crate::proc_identity::update(task, |state| {
         (state.exe.take(), state.exe_file.take())
     }));

@@ -2904,8 +2904,8 @@ file as on one with a name: its mode, the flags of the mount that it was opened 
 (`FileName::mount_flags`, also once that is mounted nowhere), and
 Landlock's rules for the directory that it is or was in count. A call that needs a name
 (`CheckedPath::follow`: the source of a `mount`, `umount2`, `open_tree`, a `#!`
-interpreter) is `ENOENT`. A mount on a file that is only covered goes on top of what
-covers it (`mount_point_of`). A handle with the inode number is made for such a file
+interpreter) is `ENOENT`. A mount on a file that has one on it already goes on top
+of that (`mount_point_of`), and a remount by the link of such a file is `EINVAL`. A handle with the inode number is made for such a file
 (`name_to_handle_at`); one that carries the path is `EOPNOTSUPP`.
 A link is known by the directory it is in. What only has the form of one, in a root
 whose `/proc` is no procfs, is the file or directory that is there (`is_on_procfs`),

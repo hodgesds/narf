@@ -199,10 +199,9 @@ impl FileName {
         let Some(id) = self.mount_id else {
             return crate::handlers::current_mount_flags_at(&self.path);
         };
-        // The view may be of what `pivot_root` made a copy of. A mount that was
-        // gone before the file had its name tells nothing.
-        narf_filesystem::mount_flags_of(id)
-            .or_else(|| self.view.as_ref().map(MountView::flags))
+        // A mount that was gone before the file had its name tells nothing.
+        (self.view.as_ref().map(MountView::flags))
+            .or_else(|| narf_filesystem::mount_flags_of(id))
             .unwrap_or(READONLY | NODEV)
     }
 }

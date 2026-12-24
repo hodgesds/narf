@@ -1650,65 +1650,69 @@ fn is_write_reported(fd: u64, link: &str) -> Result<bool, &'static str> {
     Ok(matches!(added, Some(wd) if wd > 0) && written == Some(4) && read == Some(16))
 }
 
-/// The restrictions of the mount that a file was opened on hold for its link also
-/// when that mount went with its namespace, and something covers the file.
-#[cfg(feature = "container")]
+/// The flags of the mount that a file was opened on count for its link and its
+/// descriptor also when that mount went with its namespace, and something covers the
+/// file.
 fn smoke_abi_procfd_link_keeps_the_flags_of_a_mount_that_is_gone() -> TestResult {
+    use narf_filesystem::mnt_flags::READONLY;
     const CLONE_NEWNS: u64 = 0x0002_0000;
-    const MS_BIND: u64 = 4096;
+    // Whether the caller is in a new namespace, which has `/pf` with `flags`.
+    let unshare = |flags: u64| {
+        call(Syscall::Unshare.raw(), a0(CLONE_NEWNS)) == Some(0)
+            && crate::handlers::current_mount_namespace()
+                .is_some_and(|ns| ns.store().set_flags_at("/pf", flags))
+    };
+    let case = |flags: u64, errno: i64| -> Result<(), &'static str> {
+        let first = unshare(flags);
+        let fd = open("/pf/f", O_RDONLY, "open failed")?;
+        let ino = st_ino(fd);
+        let covered = unshare(0) && mount_at("/pf/d/f", "/pf/f", MS_BIND) == Some(0);
+        let link = alloc::format!("/proc/self/fd/{fd}");
+        let done = by_name(&link);
+        let writes = opens(&link, O_RDWR);
+        let name = c"user.fd".as_ptr() as u64;
+        let by_fd = call(Syscall::Fsetxattr.raw(), a4(fd, name, name, 1, 0));
+        let found = ino_at(&link);
+        close(fd);
+        if !first || !covered {
+            return Err("fixture: could not cover the file");
+        }
+        if found? != ino? {
+            return Err("the link led to what is mounted over the file");
+        }
+        if done[..5] != [Some(errno); 5] || done[5..] != [Some(0); 5] || by_fd != Some(errno) {
+            return Err("a change did not go by the mount that is gone");
+        }
+        if writes != Some(errno) {
+            return Err("an open for writing did not go by the mount that is gone");
+        }
+        Ok(())
+    };
     with_fs(|| {
-        let unshare = || call(Syscall::Unshare.raw(), a0(CLONE_NEWNS)) == Some(0);
-        let result = (|| {
-            let read_only = unshare()
-                && crate::handlers::current_mount_namespace().is_some_and(|ns| {
-                    ns.store()
-                        .set_flags_at("/pf", narf_filesystem::mnt_flags::READONLY)
-                });
-            let fd = open("/pf/f", O_RDONLY, "open failed")?;
-            let ino = st_ino(fd);
-            let mounted = unshare()
-                && call(
-                    Syscall::Mount.raw(),
-                    a4(
-                        c"/pf/d/f".as_ptr() as u64,
-                        c"/pf/f".as_ptr() as u64,
-                        0,
-                        MS_BIND,
-                        0,
-                    ),
-                ) == Some(0);
-            let link = alloc::format!("/proc/self/fd/{fd}");
-            let done = by_name(&link);
-            let writes = opens(&link, O_RDWR);
-            let name = c"user.k".as_ptr() as u64;
-            let by_fd = call(Syscall::Fsetxattr.raw(), a4(fd, name, name, 1, 0));
-            let found = ino_at(&link);
-            close(fd);
-            if !read_only || !mounted {
-                return Err("fixture: could not cover the file");
-            }
-            if found? != ino? {
-                return Err("the link led to what is mounted over the file");
-            }
-            if done[..5] != [Some(EROFS); 5] || done[5..] != [Some(0); 5] {
-                return Err("a file of a read-only mount that is gone was changed");
-            }
-            if writes != Some(EROFS) || by_fd != Some(EROFS) {
-                return Err("a file of a read-only mount that is gone was opened for writing");
-            }
-            Ok(())
-        })();
+        let read_only = case(READONLY, EROFS);
         crate::handlers::clear_current_mount_namespace_for_test();
-        result
+        let writable = case(0, 0);
+        crate::handlers::clear_current_mount_namespace_for_test();
+        read_only.and(writable)
     })
 }
-#[cfg(feature = "container")]
 kernel_test_in!(
     "syscall_abi/procfd",
     smoke_abi_procfd_link_keeps_the_flags_of_a_mount_that_is_gone
 );
 
-/// What is mounted over a file that is open is not what the link leads to.
+const MS_REMOUNT: u64 = 32;
+const MS_BIND: u64 = 4096;
+
+fn mount_at(source: &str, target: &str, flags: u64) -> Option<i64> {
+    let source = alloc::format!("{source}\0");
+    let target = alloc::format!("{target}\0");
+    let args = a4(source.as_ptr() as u64, target.as_ptr() as u64, 0, flags, 0);
+    call(Syscall::Mount.raw(), args)
+}
+
+/// What is mounted over a file that is open is not what the link leads to. Another
+/// mount by the link goes on top of that.
 fn smoke_abi_procfd_link_leads_below_a_later_mount() -> TestResult {
     use narf_filesystem::{bootstrap_mount_authority, registry};
     with_fs(|| {
@@ -1736,6 +1740,10 @@ fn smoke_abi_procfd_link_leads_below_a_later_mount() -> TestResult {
         });
         let taken = call(Syscall::Fremovexattr.raw(), a1(fd, name));
         close(above);
+        let remounted = mount_at("", &link, MS_REMOUNT | MS_BIND);
+        let on_top = mount_at("/pf/l", &link, MS_BIND);
+        let args = a1(c"/pf/f".as_ptr() as u64, 0);
+        let off_again = call(Syscall::Umount2.raw(), args);
         let _ = registry().unmount(&mount, "/pf/f");
         let below = attributes(fd);
         let shown = link_of(fd);
@@ -1750,6 +1758,12 @@ fn smoke_abi_procfd_link_leads_below_a_later_mount() -> TestResult {
         }
         if [own, taken] != [Some(1), Some(0)] || others != Some(ENODATA) {
             return Err("an xattr call by descriptor did not reach the covered file");
+        }
+        if remounted != Some(EINVAL) {
+            return Err("a remount by the link of a covered file changed another mount");
+        }
+        if [on_top, off_again] != [Some(0); 2] {
+            return Err("nothing could be mounted by the link of a covered file");
         }
         if !watched? {
             return Err("a watch by the link of a covered file missed a write");

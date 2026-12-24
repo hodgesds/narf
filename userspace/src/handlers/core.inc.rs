@@ -10063,7 +10063,7 @@ fn xattr_fd_key(
 ) -> Option<alloc::string::String> {
     let task = current_task_id();
     match crate::mqueue::fd_name(task, fd) {
-        Some(name) if ops.is_some_and(|ops| leads_to(&name, ops)) => {
+        Some(name) if ops.is_some_and(|ops| leads_to(&name, ops, false)) => {
             Some(alloc::string::String::from(&*name.path))
         }
         Some(name) if name.leads_there() => Some(alloc::format!("covered:{}", name.path)),

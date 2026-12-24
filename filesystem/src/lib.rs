@@ -8260,9 +8260,9 @@ impl MountView {
 
 /// Immutable mount-routing state published to pathname readers with QSBR.
 ///
-/// The authoritative [`Mount`] keeps mutable flags, propagation state and the
-/// unmount capability. Path walking needs only these three fields. Keeping the
-/// read copy this small also makes it impossible for a reader to mutate mount
+/// The authoritative [`Mount`] keeps the propagation state and the unmount
+/// capability, and shares its flags for a [`MountView`]. Keeping the read copy
+/// this small also makes it impossible for a reader to mutate mount
 /// topology without taking [`VfsRegistry::inner`].
 #[derive(Clone)]
 struct MountLookup {
