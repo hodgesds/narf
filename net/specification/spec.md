@@ -1083,8 +1083,10 @@ Wired drivers may install `iface::set_device_control(name,
 Arc<dyn DeviceControl>)` after registration. `DeviceControl::configure`
 receives the proposed `DeviceConfig` (MTU, MAC, promiscuity, all-multicast and
 hardware-address lists) with the registry lock released. The multicast list has
-the groups of IPv6 addresses, but not 224.0.0.1 nor those of sockets, so a driver
-that filters by it takes all multicast (`STACK_REGISTERS_MC_GROUPS`). Control transactions
+the groups of IPv6 addresses, but not 224.0.0.1 nor those of sockets
+(`STACK_REGISTERS_MC_GROUPS`), so r8169, rtl8126, rtl8127, e1000 and i40e take all
+multicast. LINUX-GAP: igc, aqc1xx, e100, rtl8125, ax88179 and lan95xx filter by
+the list as it is and do not hear the missing groups. Control transactions
 are serialized per interface without masking IRQs across the driver callback;
 reentrant/concurrent changes return EBUSY, but a receive mode of a device that
 is configured under rtnl (`configures_under_rtnl`) goes into the registry and
@@ -3501,9 +3503,14 @@ STP runs, -ENETDOWN for one of a port that is down. Without `cost` a port's
 cost follows its link's speed (`port_cost`). Ports are numbered from 1; a port
 identifier is the priority in the upper 6 bits and the number in the lower 10.
 A bridge that was given no address has the lowest one of its ports; before the
-first one joins, its identifier has none. A port is promiscuous and takes all
-multicast while it is one; a device that is not Ethernet or has no valid address
-cannot be one (-EINVAL), nor can a bridge (-ELOOP).
+first one joins, its identifier has none. The bridge holds a promiscuity and an
+allmulti reference on a port while it is one, and the driver takes every frame.
+LINUX-GAP: a driver that does not look at the receive mode does not; of those,
+r8152 filters by its own address, so a port on it hears BPDUs but no frame for a
+station behind the bridge. A device that is not Ethernet or has no valid address
+cannot be a port (-EINVAL), nor can a bridge (-ELOOP). A port whose device goes
+away waits at most 100 ms for rtnl: closing the files of a dead task may leave
+nothing to yield to its holder. Without it no NETDEV_CHANGEUPPER is sent.
 
 Frames to the reserved group addresses 01-80-C2-00-00-0X are not forwarded; the
 port's own stack gets them (802.1X, LLDP). BPDUs are forwarded while STP is off,
