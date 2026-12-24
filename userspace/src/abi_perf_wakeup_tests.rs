@@ -23,11 +23,14 @@ use alloc::sync::Arc;
 use narf_filesystem::{FileOps, MmapBacking, POLL_HUP, POLL_IN, POLL_RDNORM};
 use narf_linux_perf_uapi::{
     PerfEventAttr, PERF_ATTR_FLAG_AUX_OUTPUT, PERF_ATTR_FLAG_COMM, PERF_ATTR_FLAG_DISABLED,
-    PERF_ATTR_FLAG_INHERIT, PERF_ATTR_FLAG_PINNED, PERF_ATTR_FLAG_SAMPLE_ID_ALL,
-    PERF_ATTR_FLAG_USE_CLOCKID, PERF_ATTR_FLAG_WATERMARK, PERF_AUX_ACTION_PAUSE,
-    PERF_AUX_ACTION_RESUME, PERF_AUX_ACTION_START_PAUSED, PERF_COUNT_SW_DUMMY,
-    PERF_FLAG_FD_NO_GROUP, PERF_FLAG_FD_OUTPUT, PERF_RECORD_COMM, PERF_RECORD_EXIT,
-    PERF_RECORD_FORK, PERF_SAMPLE_IP, PERF_SAMPLE_TIME, PERF_TYPE_SOFTWARE,
+    PERF_ATTR_FLAG_ENABLE_ON_EXEC, PERF_ATTR_FLAG_INHERIT, PERF_ATTR_FLAG_INHERIT_STAT,
+    PERF_ATTR_FLAG_MMAP, PERF_ATTR_FLAG_PINNED, PERF_ATTR_FLAG_REMOVE_ON_EXEC,
+    PERF_ATTR_FLAG_SAMPLE_ID_ALL, PERF_ATTR_FLAG_TASK, PERF_ATTR_FLAG_USE_CLOCKID,
+    PERF_ATTR_FLAG_WATERMARK, PERF_AUX_ACTION_PAUSE, PERF_AUX_ACTION_RESUME,
+    PERF_AUX_ACTION_START_PAUSED, PERF_COUNT_SW_DUMMY, PERF_COUNT_SW_PAGE_FAULTS,
+    PERF_FLAG_FD_NO_GROUP, PERF_FLAG_FD_OUTPUT, PERF_FORMAT_GROUP, PERF_RECORD_COMM,
+    PERF_RECORD_EXIT, PERF_RECORD_FORK, PERF_RECORD_MMAP, PERF_RECORD_READ, PERF_SAMPLE_IP,
+    PERF_SAMPLE_READ, PERF_SAMPLE_TID, PERF_SAMPLE_TIME, PERF_TYPE_SOFTWARE,
 };
 
 const RING: usize = 2 * 4096;
@@ -118,8 +121,12 @@ fn sample(fd: u32) -> Result<(), &'static str> {
     }
 }
 
+/// `poll(2)`: what it returns is taken.
 fn poll(fd: u32) -> Result<u32, &'static str> {
-    Ok(ops_of(fd)?.poll_readiness())
+    let ops = ops_of(fd)?;
+    let events = ops.poll_readiness();
+    ops.acknowledge_poll_readiness(events);
+    Ok(events)
 }
 
 fn close(fd: u32) {
@@ -631,11 +638,11 @@ kernel_test_in!(
     smoke_abi_perf_last_unmap_under_mmap_mutex
 );
 
-/// `perf_poll` reads `event->rb` under `event->mmap_mutex`. A last unmap
-/// that is waiting for the mutex has not taken the ring off yet, so a poll
-/// that gets the mutex first still finds the ring; the close is done as
-/// that poll lets the mutex go.
-fn smoke_abi_perf_poll_under_mmap_mutex() -> TestResult {
+/// A last unmap that is waiting for `event->mmap_mutex` has not taken the ring
+/// off yet. `perf_poll` does not wait for the mutex and reports what it would
+/// find after that close, `EPOLLHUP`; the next holder finishes the close as it
+/// lets the mutex go.
+fn smoke_abi_perf_poll_with_a_waiting_close() -> TestResult {
     with_setup(|| {
         let fd = open_fd(&dummy(|_| {}), -1, -1, 0)?;
         let ring = map(fd)?;
@@ -644,11 +651,13 @@ fn smoke_abi_perf_poll_under_mmap_mutex() -> TestResult {
         if !crate::perf_event::own_ring_attached_for_test(fd) {
             return Err("a last unmap took the ring off while another held mmap_mutex");
         }
-        if poll(fd)? != 0 {
-            return Err("poll did not find the ring a waiting close had not taken off");
+        if poll(fd)? != POLL_HUP {
+            return Err("poll reported a ring that no mapping holds");
         }
+        crate::perf_event::with_mmap_mutex_for_test(fd, || ())
+            .ok_or("the event's mmap_mutex could not be taken again")?;
         if crate::perf_event::own_ring_attached_for_test(fd) {
-            return Err("poll's unlock of mmap_mutex did not finish the waiting close");
+            return Err("the next holder of mmap_mutex did not finish the waiting close");
         }
         if poll(fd)? != POLL_HUP {
             return Err("an event whose ring was closed did not poll EPOLLHUP");
@@ -657,7 +666,52 @@ fn smoke_abi_perf_poll_under_mmap_mutex() -> TestResult {
         Ok(())
     })
 }
-kernel_test_in!("syscall_abi/perf", smoke_abi_perf_poll_under_mmap_mutex);
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_poll_with_a_waiting_close);
+
+/// A `poll` that waits on several files looks at a perf fd more often than it
+/// returns: a look that is not returned leaves `rb->poll` for the next one,
+/// and what is returned is taken once.
+fn smoke_abi_perf_poll_keeps_what_it_does_not_return() -> TestResult {
+    with_setup(|| {
+        let fd = open_fd(
+            &dummy(|attr| attr.wakeup_events_or_watermark = 1),
+            -1,
+            -1,
+            0,
+        )?;
+        let ring = map(fd)?;
+        sample(fd)?;
+        let ops = ops_of(fd)?;
+        if ops.poll_readiness() != POLL_IN | POLL_RDNORM
+            || ops.poll_readiness() != POLL_IN | POLL_RDNORM
+        {
+            return Err("a look at the event took its EPOLLIN");
+        }
+        if ops.acknowledge_poll_readiness(POLL_HUP) != 0 || ops.poll_readiness() == 0 {
+            return Err("returning another event took the EPOLLIN");
+        }
+        let mut fds = [crate::poll::PollFd {
+            fd: fd as i32,
+            events: POLL_IN as u16,
+            revents: 0,
+        }];
+        if crate::poll::poll_scan(FAKE_TASK, &mut fds) != 1 || u32::from(fds[0].revents) != POLL_IN
+        {
+            return Err("poll did not return the pending EPOLLIN");
+        }
+        if crate::poll::poll_scan(FAKE_TASK, &mut fds) != 0 || ops.poll_readiness() != 0 {
+            return Err("poll returned one wakeup twice");
+        }
+        drop(ops);
+        drop(ring);
+        close(fd);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_abi_perf_poll_keeps_what_it_does_not_return
+);
 
 /// `arch_perf_update_userpage`: the page carries the clock the event's
 /// times are kept in. `time_zero` plus the counter user space reads, scaled
@@ -730,3 +784,252 @@ fn smoke_abi_perf_userpage_time() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/perf", smoke_abi_perf_userpage_time);
+
+/// The type and size of the record at `offset` of the data area's first page.
+fn record_at(ring: &MmapBacking, offset: u64) -> (u32, u64) {
+    let header = word(ring, 1, offset);
+    (header as u32, header >> 48)
+}
+
+fn read_words<const N: usize>(fd: u32) -> Result<[u64; N], &'static str> {
+    let mut words = [0u64; N];
+    let len = core::mem::size_of_val(&words) as u64;
+    match call(
+        Syscall::Read.raw(),
+        a2(fd as u64, words.as_mut_ptr() as u64, len),
+    ) {
+        Some(read) if read == len as i64 => Ok(words),
+        _ => Err("could not read the perf event"),
+    }
+}
+
+/// `perf_event_exit_task`: the event of a task that exits is in
+/// `PERF_EVENT_STATE_EXIT`, and those that its children inherited go on. Each
+/// child that exits leaves a PERF_RECORD_EXIT and then, with `inherit_stat`,
+/// a PERF_RECORD_READ with its own count; its count stays in the total, over a
+/// `PERF_EVENT_IOC_RESET` too. The event polls EPOLLHUP with the last of them.
+fn smoke_abi_perf_children_outlive_the_parent() -> TestResult {
+    const PERF_EVENT_IOC_RESET: u64 = 0x2403;
+    const CHILD: u64 = FAKE_TASK + 1;
+    const GRANDCHILD: u64 = FAKE_TASK + 2;
+    with_setup(|| {
+        let cpu = narf_lib::percpu::current_cpu();
+        let attr = PerfEventAttr {
+            sample_type: 0,
+            config: PERF_COUNT_SW_PAGE_FAULTS,
+            flags: PERF_ATTR_FLAG_INHERIT | PERF_ATTR_FLAG_INHERIT_STAT | PERF_ATTR_FLAG_TASK,
+            ..dummy(|_| {})
+        };
+        let fd = open_fd(&attr, cpu as i32, -1, 0)?;
+        let ring = map(fd)?;
+        let fault = |task, times: u32| {
+            for _ in 0..times {
+                crate::perf_event::note_task_sw_event(task, cpu, PERF_COUNT_SW_PAGE_FAULTS);
+            }
+        };
+        fault(FAKE_TASK, 2);
+        crate::perf_event::on_fork(FAKE_TASK, CHILD, FAKE_TASK, CHILD);
+        fault(CHILD, 3);
+        // The parent goes first.
+        crate::perf_event::on_thread_exit(FAKE_TASK, FAKE_TASK);
+        if poll(fd)? & POLL_HUP != 0 {
+            return Err("an event that a child still counts for polled EPOLLHUP");
+        }
+        fault(FAKE_TASK, 10);
+        fault(CHILD, 4);
+        if read_words::<1>(fd)? != [9] {
+            return Err("the exit of the parent stopped the count in its child");
+        }
+        crate::perf_event::on_fork(CHILD, GRANDCHILD, CHILD, GRANDCHILD);
+        fault(GRANDCHILD, 5);
+        let start = head(&ring);
+        crate::perf_event::on_thread_exit(CHILD, CHILD);
+        // { header; pid, ppid, tid, ptid; time } and { header; pid, tid; value }.
+        if record_at(&ring, start) != (PERF_RECORD_EXIT, 32)
+            || record_at(&ring, start + 32) != (PERF_RECORD_READ, 24)
+            || word(&ring, 1, start + 48) != 7
+            || head(&ring) != start + 56
+        {
+            return Err("an exiting child did not leave its EXIT and then its READ record");
+        }
+        if call(Syscall::Ioctl.raw(), a2(fd as u64, PERF_EVENT_IOC_RESET, 0)) != Some(0)
+            || read_words::<1>(fd)? != [7]
+        {
+            return Err("a reset did not leave exactly what an exited child counted");
+        }
+        fault(GRANDCHILD, 1);
+        crate::perf_event::on_thread_exit(GRANDCHILD, GRANDCHILD);
+        if poll(fd)? & POLL_HUP == 0 {
+            return Err("the exit of the last child did not make the event poll EPOLLHUP");
+        }
+        if read_words::<1>(fd)? != [8] {
+            return Err("the final count of an event whose tasks are gone is wrong");
+        }
+        if open(&attr, 0, cpu as i32, fd as i32, 0) != Some(ENODEV) {
+            return Err("an event in PERF_EVENT_STATE_EXIT still led a group");
+        }
+        drop(ring);
+        close(fd);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_abi_perf_children_outlive_the_parent
+);
+
+/// `perf_output_read`: a `PERF_SAMPLE_READ` of an inherited event holds what the
+/// sampled task counted, so it needs `PERF_SAMPLE_TID`.
+fn smoke_abi_perf_inherited_sample_read_is_per_task() -> TestResult {
+    const CHILD: u64 = FAKE_TASK + 1;
+    with_setup(|| {
+        let cpu = narf_lib::percpu::current_cpu();
+        let attr = |sample_type| PerfEventAttr {
+            config: PERF_COUNT_SW_PAGE_FAULTS,
+            flags: PERF_ATTR_FLAG_INHERIT,
+            sample_type,
+            ..dummy(|_| {})
+        };
+        if open(&attr(PERF_SAMPLE_READ), 0, cpu as i32, -1, 0) != Some(EINVAL) {
+            return Err("PERF_SAMPLE_READ with inherit and no PERF_SAMPLE_TID was not EINVAL");
+        }
+        let fd = open_fd(&attr(PERF_SAMPLE_READ | PERF_SAMPLE_TID), cpu as i32, -1, 0)?;
+        let ring = map(fd)?;
+        crate::perf_event::on_fork(FAKE_TASK, CHILD, FAKE_TASK, CHILD);
+        for (task, times) in [(FAKE_TASK, 2), (CHILD, 3)] {
+            for _ in 0..times {
+                crate::perf_event::note_task_sw_event(task, cpu, PERF_COUNT_SW_PAGE_FAULTS);
+            }
+        }
+        // { header; pid, tid; value }.
+        for (index, (task, value)) in [(FAKE_TASK, 2), (CHILD, 3)].into_iter().enumerate() {
+            if !crate::perf_event::sample_fd_for_test(fd, task, 0x4000) {
+                return Err("a sample of an inheriting task was not taken");
+            }
+            if word(&ring, 1, index as u64 * 24 + 16) != value {
+                return Err("a sample did not hold the count of its own task");
+            }
+        }
+        if read_words::<1>(fd)? != [5] {
+            return Err("a read of the event is not the sum of its tasks");
+        }
+        drop(ring);
+        close(fd);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_abi_perf_inherited_sample_read_is_per_task
+);
+
+/// `perf_event_exec`: `enable_on_exec` works once; `remove_on_exec` leaves the
+/// event in `PERF_EVENT_STATE_EXIT`, so that it polls EPOLLHUP and takes nothing
+/// more of the task, and makes its siblings events of their own. The COMM record
+/// of the exec comes before the mappings of the new image.
+fn smoke_abi_perf_exec_enables_and_removes() -> TestResult {
+    const PERF_EVENT_IOC_DISABLE: u64 = 0x2401;
+    with_setup(|| {
+        let exec = |mappings: &[crate::process::LoadedMapping]| {
+            crate::perf_event::on_exec(FAKE_TASK, mappings, &[], "/test");
+        };
+        let once = open_fd(
+            &dummy(|attr| {
+                attr.flags =
+                    PERF_ATTR_FLAG_COMM | PERF_ATTR_FLAG_DISABLED | PERF_ATTR_FLAG_ENABLE_ON_EXEC;
+            }),
+            -1,
+            -1,
+            0,
+        )?;
+        let once_ring = map(once)?;
+        exec(&[]);
+        let start = head(&once_ring);
+        crate::perf_event::on_comm(FAKE_TASK, "on");
+        if head(&once_ring) == start {
+            return Err("an exec did not enable an enable_on_exec event");
+        }
+        if call(
+            Syscall::Ioctl.raw(),
+            a2(once as u64, PERF_EVENT_IOC_DISABLE, 0),
+        ) != Some(0)
+        {
+            return Err("PERF_EVENT_IOC_DISABLE failed");
+        }
+        exec(&[]);
+        let start = head(&once_ring);
+        crate::perf_event::on_comm(FAKE_TASK, "off");
+        if head(&once_ring) != start {
+            return Err("a second exec enabled an enable_on_exec event again");
+        }
+
+        let gone = open_fd(
+            &dummy(|attr| {
+                attr.flags = PERF_ATTR_FLAG_COMM | PERF_ATTR_FLAG_REMOVE_ON_EXEC;
+                attr.read_format = PERF_FORMAT_GROUP;
+            }),
+            -1,
+            -1,
+            0,
+        )?;
+        let gone_ring = map(gone)?;
+        let stays = open_fd(
+            &dummy(|attr| attr.read_format = PERF_FORMAT_GROUP),
+            -1,
+            gone as i32,
+            0,
+        )?;
+        if read_words::<3>(gone)?[0] != 2 {
+            return Err("the group did not have two events before the exec");
+        }
+        exec(&[]);
+        if poll(gone)? != POLL_HUP {
+            return Err("an event that an exec removed did not poll EPOLLHUP");
+        }
+        let start = head(&gone_ring);
+        crate::perf_event::on_comm(FAKE_TASK, "new");
+        if head(&gone_ring) != start {
+            return Err("an event that an exec removed took a record of the task");
+        }
+        if read_words::<2>(gone)?[0] != 1 || read_words::<2>(stays)?[0] != 1 {
+            return Err("the sibling of an event that an exec removed is still in its group");
+        }
+        if open(&dummy(|_| {}), 0, -1, gone as i32, 0) != Some(ENODEV) {
+            return Err("an event that an exec removed still led a group");
+        }
+
+        let image = open_fd(
+            &dummy(|attr| attr.flags = PERF_ATTR_FLAG_COMM | PERF_ATTR_FLAG_MMAP),
+            -1,
+            -1,
+            0,
+        )?;
+        let image_ring = map(image)?;
+        exec(&[crate::process::LoadedMapping {
+            addr: 0x40_0000,
+            len: 0x1000,
+            file_len: 0x1000,
+            pgoff: 0,
+            prot: 5,
+            device: 0,
+            inode: 0,
+            filename: None,
+        }]);
+        // A task without a name makes no COMM record.
+        let named = crate::handlers::proc_comm_of(FAKE_TASK).is_some();
+        let (first, size) = record_at(&image_ring, 0);
+        if named && first != PERF_RECORD_COMM {
+            return Err("the COMM record is not the first of an exec");
+        }
+        let mapped_at = if named { size } else { 0 };
+        if record_at(&image_ring, mapped_at).0 != PERF_RECORD_MMAP {
+            return Err("the records of an exec are not in Linux's order");
+        }
+        drop((once_ring, gone_ring, image_ring));
+        for fd in [image, stays, gone, once] {
+            close(fd);
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_exec_enables_and_removes);

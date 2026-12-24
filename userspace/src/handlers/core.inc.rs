@@ -16269,7 +16269,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // Threads are not waitpid-reapable, but perf inheritance still observes
     // them as tasks in the parent's process.
     let parent_visible_pid = task_to_pid_raw(parent_pid).unwrap_or(parent_pid);
-    crate::perf_event::on_fork(
+    crate::perf_event::on_clone(
         parent_visible_pid,
         if share_thread {
             parent_visible_pid
@@ -16278,6 +16278,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         },
         parent_pid,
         child_tid.raw(),
+        flags,
     );
 
     // Return: parent sees child TID (== visible-pid for !THREAD,
@@ -17353,7 +17354,7 @@ pub fn wait_init() {
     // Perf snapshots final user + kernel software-clock time before the master
     // table sweep and the task's release. Register it ahead of that sweep; the
     // retired total then remains readable after every inherited task exits.
-    crate::user_task::register_thread_exit_observer(crate::perf_event::on_thread_exit);
+    crate::user_task::register_thread_exit_observer(crate::perf_event::exit_task);
     crate::user_task::register_thread_exit_observer(task_tables_exit_observer);
     // Writeback throttle: release the exiting thread's per-task throttle
     // slot, so its dirty-page accounting does not linger for the next
@@ -17365,7 +17366,6 @@ pub fn wait_init() {
     // reaps the pid exactly once (was per-thread → double `release_pid`,
     // the OCI teardown #UD).
     crate::user_task::register_process_exit_observer(process_tables_exit_observer);
-    crate::user_task::register_process_exit_observer(crate::perf_event::on_process_exit);
     crate::user_task::register_process_exit_observer(shm_process_exit);
     crate::user_task::register_process_exit_observer(shared_pending_process_exit);
     crate::user_task::register_process_exit_observer(release_exiting_process_mm);

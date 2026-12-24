@@ -583,6 +583,30 @@ pub(crate) fn abort_interrupted(task_id: u64, uc: &crate::user_task::UserTaskCtx
     clear_poll_wait_record(task_id, uc);
 }
 
+/// The end of a wait that a task's own death cut short, before `exit_files`.
+/// Linux returns out of `do_poll`, `do_select` or `ep_poll` first, and
+/// `poll_freewait` drops the files they waited on, so an exited task that is not
+/// collected yet holds none. The file references go outside the lock; user
+/// memory is not written.
+pub(crate) fn release_waits(task_id: u64) {
+    let Some(t) = crate::task::task_get_local(task_id) else {
+        return;
+    };
+    let files = core::mem::take(&mut *t.poll_files.lock());
+    for (ops, _, _) in files.iter().flatten() {
+        ops.disarm_readiness(task_id);
+    }
+    let selected = t.select_park.lock().take();
+    drop((files, selected));
+    t.uctx
+        .poll_wait_nfds
+        .store(0, core::sync::atomic::Ordering::Release);
+    t.uctx
+        .epoll_wait_fd
+        .store(0, core::sync::atomic::Ordering::Release);
+    crate::epoll::abort_task_wait(&t.uctx.epoll_wait_node);
+}
+
 /// Clear the watchdog poll-park record on a poll return path, and RELEASE the
 /// entry-time file references this poll was holding (`Task::poll_files`).
 ///

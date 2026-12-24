@@ -928,7 +928,7 @@ A shrink unmaps the tail as Linux's `do_vmi_align_munmap` does: a mapping
 that refuses splits (a perf ring) and that the tail cuts fails the call with
 the break unchanged, checked under `mapped_file::with_unsplittable_lock`
 (see "Unsplittable mappings" in §3.2); one wholly inside the tail is unmapped
-and its owner row retired under that lock, which closes the ring. Other file
+and its owner row retired under that lock, and the ring closes after it. Other file
 mappings inside a shrunk tail keep their owner rows until the address space
 goes: retiring them needs the break update and the owner rows in one
 transaction, which the memory crate does not offer yet.
@@ -1391,6 +1391,9 @@ before it collects and copies out events, as Linux `ep_poll` removes its wait
 entry before `ep_send_events`: an event that arrives while the task copies its
 events out wakes another sleeper, and no return path, a faulting copy-out
 included, leaves the node queued.
+The stall watchdog runs from the timer interrupt and asks no file whether it is
+ready, which may sleep or take what it reports: it reads the level that a file's
+wait queue publishes, and whether an epoll's ready list is empty.
 The task's record of a blocking wait's epoll descriptor, which the park
 routing, the stall watchdog and the park census read as "parked in
 `epoll_wait` on this fd", is scoped to the call as Linux's on-stack `ep_poll`
@@ -3241,12 +3244,12 @@ With `linux-compat`, the slow syscall table exposes Linux
 Linux perf-event ABI: `read(2)` according to `attr.read_format` and
 `PERF_EVENT_IOC_{ENABLE,DISABLE,RESET,ID}`. Group members opened against a
 perf-event leader participate in group-format reads and group-flag lifecycle
-ioctls. `enable_on_exec` events are registered weakly by target task and the
-shared successful `execve`/`execveat` commit path activates the leader and all
-members; failed exec attempts do not activate them. The process group-dead
-observer stops task-targeted leader groups before the monitoring process reads
-their terminal values. This is a compatibility adapter over `observability/`
-PMU authority, not an independent counter subsystem.
+ioctls; a group read of any member reads the whole group. `enable_on_exec`
+events are registered weakly by target task and the first successful
+`execve`/`execveat` commit enables them, once (`event_enable_on_exec`); a leader
+takes along the members that were not opened disabled. Failed exec attempts do
+not enable them. This is a compatibility adapter over `observability/` PMU
+authority, not an independent counter subsystem.
 
 The open flags are Linux's `PERF_FLAG_ALL`: `PERF_FLAG_FD_OUTPUT` sends the
 new event's records to the ring of the event `group_fd` names, as
@@ -3287,7 +3290,8 @@ union, `inherit_thread` without `inherit`, `remove_on_exec` with
 `enable_on_exec`, `sigtrap` without `remove_on_exec`, the sample rate, a
 period with bit 63 set). Then the descriptor is reserved
 (`get_unused_fd_flags`, `EMFILE`), and the open installs at that number;
-every later failure gives it back. Then the group fd (`EBADF`), the task
+every later failure gives it back. Then the group fd (`EBADF`, or `ENODEV` for
+an event whose task has exited), the task
 (`ESRCH`), a leader that inherits differently, the CPU, `sigtrap` without a
 task, the event's memory (`ENOMEM`), and what the event's PMU refuses
 (`perf_event_alloc`). No NARF PMU has an AUX area: `aux_output` and
@@ -3375,17 +3379,15 @@ space's `pinned_vm` the rest, shown as `/proc/<pid>/status` `VmPin:`. While
 `kernel.perf_event_paranoid > -1`, a caller without `CAP_IPC_LOCK` whose
 `pinned_vm` would pass `RLIMIT_MEMLOCK` gets `EPERM` and nothing is charged.
 Admission and charge are one step under one lock. `mmap` of an event,
-`PERF_EVENT_IOC_SET_OUTPUT` on both of its events, `poll` (`perf_poll`
-reads `event->rb` and takes `rb->poll` under it) and the close of the
+`PERF_EVENT_IOC_SET_OUTPUT` on both of its events and the close of the
 ring's last mapping hold the event's `mmap_mutex` (a sleeping lock, Linux
-`event->mmap_mutex`). That close runs under the VMA transaction's spinlock,
-or wherever an address space's last reference drops, where nothing may
-sleep, so it only tries the mutex; when it is held, the holder takes the
-ring off before it lets go, as Linux's close waits for the mutex and then
-takes it off. Until then the ring is still the event's: a `poll` that
-holds the mutex finds it, as Linux's does while that close waits. The
-readiness level that wakeups publish without the mutex counts such a ring
-as gone. A later `mmap` of
+`event->mmap_mutex`). That close runs after the unmap has let go of the VMA
+transaction and of the owner rows (§3.2), or where an address space's last
+reference drops and nothing may sleep, so it only tries the mutex; when it is
+held, the holder takes the ring off before it lets go, as Linux's close waits
+for the mutex and then takes it off. `poll` does not take the mutex: it counts
+a ring without mappings as gone, which is what Linux's finds after that close. A
+later `mmap` of
 the event maps the same ring: the same size or `EINVAL`, and no charge (Linux
 since v6.14 charges every repeat again but gives back once; NARF keeps the
 pre-v6.14 behaviour). An event sent to another's ring with
@@ -3508,7 +3510,13 @@ has exited since: `PERF_EVENT_IOC_DISABLE`, `PERF_EVENT_IOC_REFRESH`, an enable
 of an event that is on, and the close of an event's descriptor have them in the
 ring before they return. An exiting thread's events leave its CPU first, then
 what they took goes to the ring, and only then its `PERF_RECORD_EXIT` and its
-events' `POLLHUP` (`perf_event_exit_task_context`).
+events' `POLLHUP` (`perf_event_exit_task_context`). This is the first step of a
+thread's exit, before `exit_files`, so a process that is killed closes its perf
+events and every other file, with what a wait in `poll`, `select` or
+`epoll_wait` held, before it is a zombie. From that step on
+`perf_event_open` on the thread is `ESRCH` (`TASK_TOMBSTONE`): the exit marks the
+task and then looks for its events, and an open publishes its event and then
+reads the mark.
 A tracepoint record names no event. It is for each event of that tracepoint that
 was enabled when the record was made: a task's event if it tracks the task, a
 system-wide one if the record was made on its CPU, and a cgroup event if, on its
@@ -3522,8 +3530,11 @@ emit Linux `PERF_RECORD_COMM`, `MMAP`/`MMAP2`, `FORK`, and `EXIT` records as
 made on and to the current task's events whose CPU is -1 or that CPU, each
 only while its state is at least INACTIVE (`perf_iterate_ctx`): enabled, and
 not a pinned group in ERROR. `execve` enables its `enable_on_exec` events
-and removes its `remove_on_exec` ones before it makes the COMM and MMAP
-records (`perf_event_exec`). A program that is not dumpable, like one that gives
+and ends its `remove_on_exec` ones before it makes the COMM record and then the
+MMAP records of the new image (`perf_event_exec`). An event that ends so keeps
+its count, polls `POLLHUP`, leaves its group and leads none any more
+(`perf_event_exit_event` with `DETACH_GROUP`); the siblings of a leader are then
+events of their own. A program that is not dumpable, like one that gives
 its user other ids, ends every event on the task as its exit would
 (`perf_event_exit_task`): each keeps its count. `FORK`
 and `EXIT` (one per exiting thread) go to every event that asked for COMM,
@@ -3536,8 +3547,10 @@ more bytes (half the data area, or with the `watermark` attribute its
 `wakeup_watermark`, at most the data area), and for an event without
 `watermark` whose `wakeup_events` is set, every that many samples. A wakeup
 sets `rb->poll` to `POLLIN | POLLRDNORM` and wakes every event attached to
-the ring (`ring_buffer_wakeup`); `poll` takes `rb->poll` (Linux
-`atomic_xchg`), so it reports one `POLLIN` per wakeup, not a level. An event
+the ring (`ring_buffer_wakeup`); a `poll` or `epoll_wait` that returns it takes
+`rb->poll` (Linux `atomic_xchg`), so it reports one `POLLIN` per wakeup, not a
+level. A wait looks at its files more than once before it returns, and a look
+takes nothing (`FileOps::acknowledge_poll_readiness`). An event
 polls `POLLHUP` while no ring is attached (none mapped yet, or its last
 mapping gone) and once its task has exited with no task still inheriting it
 (`is_event_hup`), and `POLLERR` when pinned and in error. The O_ASYNC owners
@@ -3706,13 +3719,22 @@ cgroup events of its CPU, which need `CAP_PERFMON` while
 `kernel.perf_event_paranoid > 0`. All lists share one lock, where Linux has one
 for each context, so a hook can wait for one about another task. A task that no
 event can concern (none tracks it, by `PERF_TASK_FILTER`, and there is none of a
-CPU or a cgroup) does not take the lock, except when its process exits while a
-task event exists and when a thread that is not the main one execs.
+CPU or a cgroup) does not take the lock, except when a thread that is not the
+main one execs.
 `time_enabled` advances while the event is enabled and its context is
 switched in (for a task event: only while a tracked task runs; a sleep adds
 nothing) and `time_running` while it owns a counter (`__perf_update_times`);
 inherited descendants running concurrently add their own intervals, as Linux
-sums child events. `PERF_EVENT_IOC_RESET` zeroes the count only.
+sums child events. A child inherits a group as `inherit_task_group` says: by the
+leader's `inherit`, only as a thread with `inherit_thread`, and not a `sigtrap`
+event when the clone clears the signal handlers. All tasks of an inherited event
+share it, and it also keeps what each task counted (`TaskCounts`): for a
+`PERF_SAMPLE_READ`, which holds the sampled task's own count and so needs
+`PERF_SAMPLE_TID` (`EINVAL`), and for the `PERF_RECORD_READ` that a child leaves
+after its `PERF_RECORD_EXIT` with `inherit_stat`. When the parent exits its
+children go on counting, and the event polls `POLLHUP` with the last of them.
+`PERF_EVENT_IOC_RESET` zeroes the count of the event and of its live children;
+the times and what exited children counted (`child_count`) stay.
 `enable_on_exec`, `inherit`, `PERF_FORMAT_TOTAL_TIME_{ENABLED,RUNNING}` and
 `PERF_FORMAT_GROUP` (the leader's times) follow from this. `read(2)` first
 folds every counter the event (and, for a group read, each sibling) owns on
@@ -3851,7 +3873,12 @@ not invalidate mapped frames. The owner reference is keyed by a stable
 address-space incarnation rather than PID: a real fork copies the bucket,
 `CLONE_VM` processes share it without duplication, and task migration is
 irrelevant. It mirrors `MAP_FIXED` region splitting and is released by
-`munmap(2)` or final address-space teardown after leaf invalidation. This
+`munmap(2)` or at the end of `exit_mmap`, with the address space's last user,
+after leaf invalidation. An operation only puts the owner rows it takes off
+aside while it holds its locks, and lets go of them (`remove_vma`: the file, a
+driver's buffer, a perf ring) after it released them and before it returns
+(`mapped_file::release_retired`). An `exec` leaves the unmapping of the old image
+to a worker, unless it maps something that a driver takes back. This
 registry lives in userspace compatibility code so address-space regions do not
 gain a filesystem dependency.
 

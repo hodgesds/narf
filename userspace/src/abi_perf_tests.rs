@@ -644,32 +644,6 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         if exec_after[1] == 0 {
             return Err("enable_on_exec event did not start at exec commit");
         }
-        let task = crate::handlers::current_task_id();
-        crate::perf_event::on_process_exit(
-            crate::handlers::task_to_pid_raw(task).unwrap_or(task),
-            task,
-        );
-        let mut exit_stopped_a = [0u64; 4];
-        let mut exit_stopped_b = [0u64; 4];
-        let _ = call(
-            Syscall::Read.raw(),
-            a2(
-                exec_fd as u64,
-                exit_stopped_a.as_mut_ptr() as u64,
-                core::mem::size_of_val(&exit_stopped_a) as u64,
-            ),
-        );
-        let _ = call(
-            Syscall::Read.raw(),
-            a2(
-                exec_fd as u64,
-                exit_stopped_b.as_mut_ptr() as u64,
-                core::mem::size_of_val(&exit_stopped_b) as u64,
-            ),
-        );
-        if exit_stopped_a != exit_stopped_b {
-            return Err("perf event continued after target process exit");
-        }
         let _ = call(Syscall::Close.raw(), a0(exec_fd as u64));
 
         // Test 15: linked group wire shape and group-wide lifecycle ioctls.
@@ -963,7 +937,8 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
                 != narf_lib::percpu::current_cpu() as u64 // CPU + reserved
             || u64::from_ne_bytes(record[56..64].try_into().unwrap()) != 0 // PERIOD
             || u64::from_ne_bytes(record[64..72].try_into().unwrap()) != 0 // READ value
-            || u64::from_ne_bytes(record[72..80].try_into().unwrap()) != 1 // READ lost
+            // READ lost: a child's losses are counted on its parent.
+            || u64::from_ne_bytes(record[72..80].try_into().unwrap()) != 0
             || u64::from_ne_bytes(record[80..88].try_into().unwrap()) != 2 // CALLCHAIN nr
             || u64::from_ne_bytes(record[88..96].try_into().unwrap()) != -128i64 as u64
             || u64::from_ne_bytes(record[96..104].try_into().unwrap()) != 0x1234_5678
@@ -1137,9 +1112,8 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         crate::perf_event::on_mmap(task, -1, 0x5000_0000, 0x3000, 0, 3, 0x21);
         crate::perf_event::on_comm(task, "worker");
         crate::perf_event::on_fork(pid, 77, task, 88);
-        // Every thread's exit is one record; the process's exit adds none.
+        // Every thread's exit is one record.
         crate::perf_event::on_thread_exit(pid, task);
-        crate::perf_event::on_process_exit(pid, task);
         // SAFETY: metadata_ring, the mapping owner, keeps these
         // identity-mapped frames live.
         let metadata_head = unsafe {

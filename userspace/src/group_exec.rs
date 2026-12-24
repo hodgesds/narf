@@ -285,6 +285,9 @@ pub(crate) fn hand_over(
 /// observers, and leave the stack for good — or, for a leader whose group
 /// lives on, sleep until the group is dead or an exec wants the task back.
 pub(crate) fn finish_exit(ctx: &mut dyn TrapContext, pid: u64, task: u64) -> ! {
+    // `do_exit` runs `perf_event_exit_task` before `exit_files`, so a ring that
+    // this task's files hold has its last records.
+    crate::perf_event::exit_task(pid, task);
     // `do_exit` runs `exit_files` before `exit_notify`: by the time the parent
     // sees a zombie, a pipe this was the last writer of is closed and every
     // filesystem has been told about its files.

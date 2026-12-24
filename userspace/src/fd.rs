@@ -2679,8 +2679,10 @@ pub fn close_cloexec(task_id: u64) -> usize {
 
 /// `exit_files`: drop `task_id`'s use of its table, and with the last one close
 /// every file in it. This can block in a filesystem, so the exiting task calls
-/// it on its own stack, before its parent can see it as a zombie.
+/// it on its own stack, before its parent can see it as a zombie. A wait that
+/// the task's death cut short lets go of its files first.
 pub fn detach(task_id: u64) {
+    crate::poll::release_waits(task_id);
     if let Some(binding) = unbind(task_id) {
         put_files(task_id, binding, close_files);
     }
@@ -2689,6 +2691,7 @@ pub fn detach(task_id: u64) {
 /// [`detach`] for a task that has no stack of its own any more. Nothing is left
 /// to do for one that went through its own exit.
 pub(crate) fn detach_dropped(task_id: u64) {
+    crate::poll::release_waits(task_id);
     if let Some(binding) = unbind(task_id) {
         put_files(task_id, binding, close_files_deferred);
     }

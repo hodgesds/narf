@@ -499,8 +499,9 @@ fn smoke_exec_moves_ptrace_rows() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_exec_moves_ptrace_rows);
 
-/// A software event of `pid`, a thread's or a main thread's id, on any CPU.
-fn open_perf(pid: u64, config: u64, flags: u64) -> Result<u64, &'static str> {
+/// `perf_event_open` of a software event of `pid`, a thread's or a main thread's
+/// id, on any CPU.
+fn try_open_perf(pid: u64, config: u64, flags: u64) -> Option<i64> {
     let attr = PerfEventAttr {
         type_: PERF_TYPE_SOFTWARE,
         size: core::mem::size_of::<PerfEventAttr>() as u32,
@@ -508,10 +509,14 @@ fn open_perf(pid: u64, config: u64, flags: u64) -> Result<u64, &'static str> {
         flags,
         ..PerfEventAttr::default()
     };
-    match call(
+    call(
         Syscall::PerfEventOpen.raw(),
         a3(&attr as *const _ as u64, pid, -1i64 as u64, -1i64 as u64),
-    ) {
+    )
+}
+
+fn open_perf(pid: u64, config: u64, flags: u64) -> Result<u64, &'static str> {
+    match try_open_perf(pid, config, flags) {
         Some(fd) if fd >= 0 => Ok(fd as u64),
         _ => Err("perf_event_open failed"),
     }
@@ -593,6 +598,34 @@ fn smoke_exec_keeps_perf_task_clocks() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_exec_keeps_perf_task_clocks);
+
+/// `find_get_context`: no event can be opened on a task that is past
+/// `perf_event_exit_task`, though it still has its id: ESRCH. The events it had
+/// keep their counts. The task that an exec takes over has a perf context again.
+fn smoke_perf_open_on_an_exiting_task() -> TestResult {
+    with_group(|| {
+        let clock = PERF_COUNT_SW_TASK_CLOCK;
+        let before = open_perf(PID, clock, 0)?;
+        runs(LEADER, 5_000)?;
+        crate::perf_event::exit_task(PID, LEADER);
+        check(
+            read_perf(before)? == 5_000,
+            "the exit of its task changed the count of an event",
+        )?;
+        check(
+            try_open_perf(PID, clock, 0) == Some(ESRCH),
+            "an event was opened on a task that has exited",
+        )?;
+        let other = open_perf(TID, clock, 0)?;
+        crate::perf_event::exec_transfer(THREAD, LEADER);
+        let after = open_perf(PID, clock, 0)?;
+        for fd in [before, other, after] {
+            let _ = call(Syscall::Close.raw(), a0(fd));
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_perf_open_on_an_exiting_task);
 
 /// The events of the thread are found when the main thread's task runs, and not
 /// those of the old main thread. `enable_on_exec` is for the thread's.

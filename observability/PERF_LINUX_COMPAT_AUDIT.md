@@ -79,7 +79,7 @@ Gaps:
   task needs ptrace access; refusals are `EACCES`.
 - Remaining gaps include `PERF_TYPE_BREAKPOINT`, branch-stack
   (`PERF_SAMPLE_BRANCH_STACK`), `PERF_SAMPLE_REGS_INTR`,
-  `context_switch`/`namespaces`/`inherit_stat`/
+  `context_switch`/`namespaces`/
   `exclude_idle` attr flags, kprobe/uprobe PMUs and tracefs event
   projection for `perf trace`, uncore/IBS/PEBS precise sampling, and
   deferred user callchains (`defer_callchain`). Kernel and user frame-pointer
