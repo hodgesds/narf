@@ -192,6 +192,96 @@ kernel_test_in!(
     mt76_ap_native_data_real_ccmp_peer_port_and_capture_ownership
 );
 
+/// `mt7921_mac_tx_free`: a frame that the firmware gave up on is freed like
+/// any other, and the BSS and its control operations go on.
+fn unacknowledged() -> Result<(), &'static str> {
+    let (mut session, fixture, mac) = authorized()?;
+    let frame = ethernet(fixture.radio.mac(), mac);
+    let state = session.state;
+    session.backend.completion_status = 1;
+    for _ in 0..3 {
+        if !session
+            .step_ap_network(Some(&frame))
+            .map_err(|_| "AP TX after an unacknowledged frame")?
+            .transmitted
+        {
+            return Err("an unacknowledged frame held back the next one");
+        }
+        session
+            .step_ap_network(None)
+            .map_err(|_| "AP retirement of an unacknowledged frame")?;
+        if session.state != state || !session.data_pending.is_empty() {
+            return Err("an unacknowledged frame changed the AP or stayed pending");
+        }
+    }
+    // The drain ahead of a key change accepts the same status.
+    if !session
+        .step_ap_network(Some(&frame))
+        .map_err(|_| "AP TX ahead of a key change")?
+        .transmitted
+    {
+        return Err("no packet ahead of the key change");
+    }
+    let authority = bound(&fixture)?;
+    run(Box::pin(
+        session.ap_install_key(authority, temporal_key(Some(mac), 0, 19)),
+    ))
+    .map_err(|_| "key change after an unacknowledged frame")?;
+    if session.ap_receive_current(session.receive_epoch) != Ok(true) {
+        return Err("AP data port closed by an unacknowledged frame");
+    }
+    Ok(())
+}
+fn mt76_ap_goes_on_after_a_frame_its_client_does_not_acknowledge() -> TestResult {
+    unacknowledged().map_or_else(TestResult::Fail, |_| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/ap",
+    mt76_ap_goes_on_after_a_frame_its_client_does_not_acknowledge
+);
+
+/// `__ieee80211_subif_start_xmit`: a frame that no station of the BSS can
+/// take is dropped, and the one behind it is sent.
+fn undeliverable() -> Result<(), &'static str> {
+    let (mut session, fixture, mac) = authorized()?;
+    let own = fixture.radio.mac();
+    let state = session.state;
+    let good = ethernet(own, mac);
+    let unknown = ethernet(own, [2, 0x99, 0, 0, 0, 1]);
+    let mut group_source = good.clone();
+    group_source[6] |= 1;
+    let mut llc = good.clone();
+    llc[12..14].copy_from_slice(&[0, 38]);
+    let mut eapol = good.clone();
+    eapol[12..14].copy_from_slice(&[0x88, 0x8e]);
+    let sent = session.backend.frames.len();
+    for frame in [&unknown, &group_source, &llc, &eapol] {
+        let step = session
+            .step_ap_network(Some(frame))
+            .map_err(|_| "an undeliverable frame failed the AP")?;
+        if step.transmitted || !step.dropped {
+            return Err("an undeliverable frame was sent or offered again");
+        }
+    }
+    if session.state != state || session.backend.frames.len() != sent {
+        return Err("an undeliverable frame changed the AP or reached the hardware");
+    }
+    let step = session
+        .step_ap_network(Some(&good))
+        .map_err(|_| "AP TX after dropped frames")?;
+    if !step.transmitted || step.dropped {
+        return Err("a deliverable frame was not sent after dropped ones");
+    }
+    Ok(())
+}
+fn mt76_ap_drops_frames_that_no_station_takes() -> TestResult {
+    undeliverable().map_or_else(TestResult::Fail, |_| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/ap",
+    mt76_ap_drops_frames_that_no_station_takes
+);
+
 fn pending_key() -> Result<(), &'static str> {
     for revoke in [false, true] {
         let (mut session, fixture, mac) = authorized()?;
