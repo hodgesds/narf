@@ -56,7 +56,7 @@ mod send_room;
 mod sockmap;
 #[cfg(feature = "kernel-test")]
 mod sockmap_tests;
-pub(crate) use ktls::render_tls_stat;
+pub(crate) use ktls::{render_tls_stat, TlsPass, TlsRecv};
 pub(crate) mod packet;
 pub(crate) mod pfkey;
 pub(crate) mod proc_sockets;
