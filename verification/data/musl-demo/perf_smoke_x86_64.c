@@ -71,7 +71,7 @@ int main() {
     // NARF has synchronous remote-CPU PMU rendezvous support.
     long fd = perf_event_open(&attr, 0, -1, -1, 0);
     if (fd < 0) {
-        if (errno != EOPNOTSUPP) {
+        if (errno != ENODEV) {
             printf("perf_smoke: ERROR - perf_event_open failed with %ld errno %d\n",
                    fd, errno);
             return 1;
@@ -79,7 +79,7 @@ int main() {
         // The CI qemu64 CPU does not advertise a hardware PMU. Requiring a
         // fabricated count here would defeat the backend contract: verify the
         // honest error and continue with the architecture-independent ABI.
-        printf("perf_smoke: hardware PMU unavailable (EOPNOTSUPP)\n");
+        printf("perf_smoke: hardware PMU unavailable (ENODEV)\n");
         goto software_abi;
     }
 
