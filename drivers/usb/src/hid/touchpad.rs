@@ -77,6 +77,7 @@ use narf_input_driver::i2c_hid_touch::{self, PtpPumpState};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::hid::identity::{apply_identity, resolve_usb_identity, BindTopology};
+use crate::hid::pump_gate::PumpGate;
 use crate::hid::HidError;
 use crate::xhci::{EndpointConfig, EndpointKind, Xhci};
 
@@ -276,6 +277,8 @@ pub struct PtpTouchpad {
     /// `hid_mt_transport_recovery`): consecutive-error
     /// streak + fault count driving release/re-arm/unbind.
     recovery: IrqSafeSpinLock<narf_input_driver::hid_mt_transport_recovery::TransportRecovery>,
+    /// Keeps the pump away during system sleep.
+    gate: PumpGate,
     /// The parsed report descriptor: suspend and resume find the mode
     /// reports in it, as Linux `mt_set_modes` walks `hdev`'s feature
     /// reports each time.
@@ -588,6 +591,7 @@ pub async fn try_bind_touchpad_already_addressed(
         recovery: IrqSafeSpinLock::new(
             narf_input_driver::hid_mt_transport_recovery::TransportRecovery::new(),
         ),
+        gate: PumpGate::new(),
         parsed,
         evdev_id,
         evdev_node,
@@ -731,13 +735,19 @@ async fn power_touchpads(xhci_dev: &Xhci, suspend: bool) -> usize {
             slot: pad.slot_id,
             iface: pad.interface_num,
         };
+        // The pump stays away from before the first suspend report until
+        // after the last resume one, so nothing is delivered from a pad whose
+        // contacts were lifted for the sleep.
         let done = if suspend {
+            pad.gate.hold(PumpGate::SLEEP);
             suspend_pad(pad, &io).await
         } else {
             // A pad that lost its address over the sleep is enumerated and
             // bound again, which writes the modes at the bind. One that is
             // still bound here kept it.
-            resume_pad(pad, &io, false).await
+            let done = resume_pad(pad, &io, false).await;
+            pad.gate.release(PumpGate::SLEEP);
+            done
         };
         failed += usize::from(done.is_err());
     }
@@ -820,6 +830,9 @@ pub fn pump_all(xhci_dev: &Xhci) -> usize {
     };
     let mut total = 0usize;
     for pad in &pads {
+        let Some(_pass) = pad.gate.enter() else {
+            continue;
+        };
         let mut buf = alloc::vec![0u8; PTP_REPORT_BUF_BYTES];
         let mut reports = 0usize;
         loop {
@@ -1339,6 +1352,7 @@ pub(crate) mod tests {
             recovery: IrqSafeSpinLock::new(
                 narf_input_driver::hid_mt_transport_recovery::TransportRecovery::new(),
             ),
+            gate: PumpGate::new(),
             parsed,
             evdev_id,
             evdev_node,
@@ -1540,6 +1554,7 @@ mod flood2_2806_tests {
             recovery: IrqSafeSpinLock::new(
                 narf_input_driver::hid_mt_transport_recovery::TransportRecovery::new(),
             ),
+            gate: PumpGate::new(),
             parsed,
             evdev_id,
             evdev_node,
