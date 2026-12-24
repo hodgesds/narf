@@ -1875,7 +1875,6 @@ fn smoke_perf_raw_count_falls_back_on_remote_timeout() -> narf_kernel_test::Test
         sample_period_left: AtomicU64::new(PERIOD),
         period_reset: AtomicBool::new(false),
         running_period: AtomicU64::new(PERIOD),
-        last_sample_period: AtomicU64::new(PERIOD),
         sample_frequency: AtomicU64::new(0),
         rate: rate::EventRate::new(),
         trace: None,
@@ -2686,8 +2685,6 @@ struct PerfEventFile {
     /// counter.
     #[cfg(target_arch = "x86_64")]
     running_period: AtomicU64,
-    /// What `PERF_SAMPLE_PERIOD` of the record at hand reports.
-    last_sample_period: AtomicU64,
     /// `attr.sample_freq`, 0 for an event with a fixed period.
     sample_frequency: AtomicU64,
     /// What the frequency control and the throttle keep of the event between
@@ -4560,7 +4557,7 @@ impl PerfEventFile {
             push_u32(&mut record, 0);
         }
         if sample_type & PERF_SAMPLE_PERIOD != 0 {
-            push_u64(&mut record, self.last_sample_period.load(Ordering::Acquire));
+            push_u64(&mut record, context.period);
         }
         // Linux's record order is not sample-bit order: ID/STREAM_ID/CPU/
         // PERIOD precede READ and CALLCHAIN. Otherwise perf interprets a
@@ -6617,7 +6614,7 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
             let counters = pending.counters.load(Ordering::Relaxed);
             let spent = pending.spent.load(Ordering::Relaxed);
             // SAFETY: this consumer owns the acquired state-1 slot.
-            let context = unsafe { pending.context.view(source_cpu, ip) };
+            let mut context = unsafe { pending.context.view(source_cpu, ip) };
             // An event that was disabled since, or whose task has exited, still
             // gets the samples it took before.
             for slot in 0..SAMPLE_COUNTER_SLOTS {
@@ -6629,7 +6626,7 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
                     continue;
                 };
                 let period = pending.periods[slot].load(Ordering::Relaxed);
-                event.last_sample_period.store(period, Ordering::Release);
+                context.period = period;
                 let now = if event.clock.is_counter_clock() {
                     counter_time
                 } else {
@@ -6671,8 +6668,10 @@ pub(crate) fn sample_from_irq_for_test(task: u64, ip: u64) {
             continue;
         };
         if event.enabled.load(Ordering::Acquire) && event.tracks_task(task) {
+            let mut context = SampledContext::kernel_at(&ip);
+            context.period = event.sample_period.load(Ordering::Acquire);
             let _ = event.sample_record(
-                &SampledContext::kernel_at(&ip),
+                &context,
                 task,
                 RecordIdentity::of(task, event.clock.now()),
                 narf_lib::percpu::current_cpu(),
@@ -6698,8 +6697,10 @@ pub(crate) fn sample_fd_for_test(fd_num: u32, task: u64, ip: u64) -> bool {
             if !event.enabled.load(Ordering::Acquire) || !event.tracks_task(task) {
                 return false;
             }
+            let mut context = SampledContext::kernel_at(&ip);
+            context.period = event.sample_period.load(Ordering::Acquire);
             let _ = event.sample_record(
-                &SampledContext::kernel_at(&ip),
+                &context,
                 task,
                 RecordIdentity::of(task, event.clock.now()),
                 narf_lib::percpu::current_cpu(),
@@ -8849,7 +8850,6 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         period_reset: AtomicBool::new(false),
         #[cfg(target_arch = "x86_64")]
         running_period: AtomicU64::new(sample_period),
-        last_sample_period: AtomicU64::new(sample_period),
         sample_frequency: AtomicU64::new(sample_frequency),
         rate: rate::EventRate::new(),
         trace,

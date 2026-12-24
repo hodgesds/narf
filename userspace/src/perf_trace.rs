@@ -962,7 +962,11 @@ impl Hit<'_> {
         let Some(used) = staged.write(self.cpu) else {
             event.lost.fetch_add(samples, Ordering::AcqRel);
             LOST.store(true, Ordering::Release);
-            announce(self.cpu, EMPTY_RING);
+            // Without a ring there is nothing that this CPU could make room in.
+            // The next drain, whoever's, reports what was lost.
+            if !CPUS[self.cpu].ring.load(Ordering::Relaxed).is_null() {
+                announce(self.cpu, EMPTY_RING);
+            }
             return;
         };
         if event.sigtrap || flags & SPENT != 0 || used >= RING_URGENT {
@@ -1473,7 +1477,7 @@ fn deliver(cpu: usize, sample: &[u64], files: &mut Files) -> bool {
         sp: 0,
         regs: [0; 34],
     };
-    let context = SampledContext::of_share(
+    let mut context = SampledContext::of_share(
         ip,
         Share {
             interrupted: interrupted
@@ -1488,7 +1492,7 @@ fn deliver(cpu: usize, sample: &[u64], files: &mut Files) -> bool {
     let cgroup = drained_cgroup_id(cgroup, task);
     let identity = RecordIdentity { pid, tid, now };
     let mut notify = false;
-    event.last_sample_period.store(period, Ordering::Release);
+    context.period = period;
     for index in 0..samples {
         notify |= event.sample_record(&context, task, identity, cpu, raw, cgroup);
         deliver_sigtrap(&event, task);

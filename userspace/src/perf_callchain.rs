@@ -327,6 +327,7 @@ impl PendingContext {
             kernel_frames,
             user_frames: &rest[..usize::from(staged.user_frames)],
             user_stack,
+            period: 0,
         }
     }
 
@@ -807,6 +808,8 @@ pub(super) struct SampledContext<'a> {
     kernel_frames: &'a [u64],
     user_frames: &'a [u64],
     user_stack: &'a [u8],
+    /// `perf_sample_data::period`, of the one event that the sample is for next.
+    pub(super) period: u64,
 }
 
 /// Whose addresses, and the addresses.
@@ -822,6 +825,7 @@ impl<'a> SampledContext<'a> {
             kernel_frames: core::slice::from_ref(ip),
             user_frames: &[],
             user_stack: &[],
+            period: 0,
         }
     }
 
@@ -834,6 +838,7 @@ impl<'a> SampledContext<'a> {
             kernel_frames: share.kernel_frames,
             user_frames: share.user_frames,
             user_stack: share.user_stack,
+            period: 0,
         }
     }
 
@@ -1111,6 +1116,7 @@ mod tests {
             kernel_frames: &[1, 2, 3],
             user_frames: &[4, 5, 6],
             user_stack: &[],
+            period: 0,
         };
         let in_user = SampledContext {
             interrupted: Some(&user),

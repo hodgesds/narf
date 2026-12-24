@@ -306,7 +306,7 @@ pub fn enter(nr: i64, args: &[u64; 6], native: bool, read: ReadUser) {
         for &arg in args {
             record.u64(arg);
         }
-        submit(Tp::SysEnter.id(), &mut record, Delivery::PLAIN);
+        submit(Tp::SysEnter.id(), record.finish(), Delivery::PLAIN);
     }
     if !native || !any_single() {
         return;
@@ -317,7 +317,7 @@ pub fn enter(nr: i64, args: &[u64; 6], native: bool, read: ReadUser) {
     let id = enter_id(call.nr);
     if single_enabled(id) {
         let mut record = enter_record(call, args, read);
-        submit(id, &mut record, FROM_USER);
+        submit(id, record.finish(), FROM_USER);
     }
 }
 
@@ -403,13 +403,13 @@ pub fn exit(nr: i64, ret: i64, native: bool) {
             if single_enabled(id) {
                 let mut record = Record::<32>::new();
                 record.i32(i32::from(call.nr)).i64(ret);
-                submit(id, &mut record, FROM_USER);
+                submit(id, record.finish(), FROM_USER);
             }
         }
     }
     if super::enabled(Tp::SysExit) {
         let mut record = Record::<32>::new();
         record.i64(nr).i64(ret);
-        submit(Tp::SysExit.id(), &mut record, Delivery::PLAIN);
+        submit(Tp::SysExit.id(), record.finish(), Delivery::PLAIN);
     }
 }

@@ -277,6 +277,24 @@ fn smoke_tracepoint_records_have_linux_layout() -> TestResult {
     if bytes.len() > 64 || start + len > bytes.len() || bytes[start + len - 1] != 0 {
         return TestResult::Fail("a long string runs out of its record");
     }
+    // A path is as long as Linux lets it be.
+    let Some(format) = format_of("sched", "sched_process_exec") else {
+        return TestResult::Fail("sched_process_exec is missing");
+    };
+    let mut path = alloc::vec![b'p'; 5000];
+    let long = super::exec_record(&path, 7, 8);
+    path[3] = 0;
+    let short = super::exec_record(&path, 7, 8);
+    // 20 bytes of fields and "ppp", which with the u32 before it is 32.
+    if short.len() != 28
+        || field(&format, &short, "pid") != Some(7)
+        || field(&format, &short, "old_pid") != Some(8)
+        || text(&format, &short, "filename") != Some(&b"ppp\0"[..])
+        || long.len() != 4116
+        || text(&format, &long, "filename").map(<[u8]>::len) != Some(4096)
+    {
+        return TestResult::Fail("the record of an exec is laid out wrongly");
+    }
     if comm_bytes(b"a name that is too long") != *b"a name that is \0" {
         return TestResult::Fail("a task's name is not cut to 15 bytes");
     }

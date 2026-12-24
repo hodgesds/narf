@@ -2064,9 +2064,9 @@ its `TaskCputime`, so an event takes no lock:
   the task going to sleep is told of when the task comes to a CPU.
 - `sched_wakeup_new` when a task is first queued, and `sched_migrate_task` when
   it is queued on another CPU than before.
-- `sched_stat_wait` when a task gets its CPU, and `sched_stat_runtime` at the
-  tick and when it leaves, each since the last one, and each with the call chain
-  of that moment.
+- `sched_stat_wait` when a task gets its CPU, while the task before it is the
+  running one still, and `sched_stat_runtime` at the tick and when a task leaves,
+  each since the last one, and each with the call chain of that moment.
 - `sched_switch` when a CPU goes from one task, or the idle task, to another.
   The executor runs in between; what the event says of the task that left, and
   the call chain it left with (`tracepoint::keep_context`), are kept for the CPU

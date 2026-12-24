@@ -36,6 +36,7 @@ pub mod syscalls;
 mod tests;
 
 use crate::sync::OnceLock;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// `TASK_COMM_LEN`.
@@ -460,13 +461,13 @@ impl Delivery<'_> {
 /// `perf_trace_buf_submit`. Out of line, as is each event's function, so that
 /// both have a frame of their own.
 #[inline(never)]
-fn submit<const BYTES: usize>(id: u16, record: &mut Record<BYTES>, how: Delivery<'_>) {
+fn submit(id: u16, record: &mut [u8], how: Delivery<'_>) {
     let Some(consumer) = CONSUMER.get() else {
         return;
     };
     consumer(Emission {
         id,
-        record: record.finish(),
+        record,
         count: how.count,
         target: how.target,
         current: how.current,
@@ -644,7 +645,7 @@ macro_rules! emitter {
             fn emit($($arg: $ty),*) {
                 let mut $record = Record::<$bytes>::new();
                 $build;
-                submit(Tp::$event.id(), &mut $record, $how);
+                submit(Tp::$event.id(), $record.finish(), $how);
             }
             if enabled(Tp::$event) {
                 emit($($arg),*);
@@ -737,15 +738,49 @@ emitter! {
         .text(0, &parent.comm).text(1, &child.comm),
     Delivery::PLAIN
 }
-emitter! {
-    /// The running task runs the program `filename` from now on.
-    sched_process_exec, SchedProcessExec, 512, (filename: &[u8], pid: i32, old_pid: i32),
-    |record| record.string().i32(pid).i32(old_pid).text(0, filename), Delivery::PLAIN
+
+/// The record of `sched_process_exec`. A path is too long for a [`Record`],
+/// which is on the stack.
+fn exec_record(filename: &[u8], pid: i32, old_pid: i32) -> Vec<u8> {
+    /// `PATH_MAX`, with the zero that ends the path.
+    const PATH_MAX: usize = 4096;
+    /// The common fields and three words.
+    const FIELDS: usize = COMMON_BYTES + 12;
+    let end = filename.iter().position(|&byte| byte == 0);
+    let filename = &filename[..end.unwrap_or(filename.len()).min(PATH_MAX - 1)];
+    let size = filename.len() + 1;
+    let total = record_size(FIELDS + size);
+    let mut record = Vec::with_capacity(total);
+    record.resize(COMMON_BYTES, 0);
+    let place = (FIELDS as u32) | ((size as u32) << 16);
+    record.extend_from_slice(&place.to_ne_bytes());
+    record.extend_from_slice(&pid.to_ne_bytes());
+    record.extend_from_slice(&old_pid.to_ne_bytes());
+    record.extend_from_slice(filename);
+    record.resize(total, 0);
+    record
+}
+
+/// The running task runs the program `filename` from now on. Unlike the other
+/// events for a caller that may allocate.
+#[inline(always)]
+pub fn sched_process_exec(filename: &[u8], pid: i32, old_pid: i32) {
+    #[cold]
+    #[inline(never)]
+    fn emit(filename: &[u8], pid: i32, old_pid: i32) {
+        let mut record = exec_record(filename, pid, old_pid);
+        submit(Tp::SchedProcessExec.id(), &mut record, Delivery::PLAIN);
+    }
+    if enabled(Tp::SchedProcessExec) {
+        emit(filename, pid, old_pid);
+    }
 }
 emitter! {
-    /// A task got its CPU after it waited for it.
-    sched_stat_wait, SchedStatWait, 64, (task: &TaskInfo, delay: u64),
-    |record| stat_record(&mut record, task, delay), about(task, delay)
+    /// `task` gets the CPU of `current`, which it waited for. `current` is still
+    /// the running task.
+    sched_stat_wait, SchedStatWait, 64, (current: &TaskInfo, task: &TaskInfo, delay: u64),
+    |record| stat_record(&mut record, task, delay),
+    Delivery { current: Some(current), ..about(task, delay) }
 }
 emitter! {
     /// A task slept, and could have been woken by a signal.

@@ -315,7 +315,9 @@ impl Outgoing {
 /// Somebody traces what happens when a CPU goes to another task.
 #[inline(always)]
 pub(crate) fn switch_traced() -> bool {
-    tracepoint::enabled(Tp::SchedSwitch) || tracepoint::enabled(Tp::SchedStatRuntime)
+    tracepoint::enabled(Tp::SchedSwitch)
+        || tracepoint::enabled(Tp::SchedStatRuntime)
+        || tracepoint::enabled(Tp::SchedStatWait)
 }
 
 #[inline(always)]
@@ -412,6 +414,28 @@ fn tell_of_change(change: &Change<'_>) {
         // It left before anybody traced.
         Last::Task(_) => {}
     }
+}
+
+/// `update_stats_wait_end` of `set_next_entity`: `task` waited `delay` ns for this
+/// CPU, `cpu`, and gets it. Interrupts are masked.
+#[cold]
+pub(crate) fn tell_of_wait(cpu: usize, task: &TaskCputime, delay: u64) {
+    tracepoint::sched_stat_wait(&previous_info(cpu), &task.trace.info(), delay);
+}
+
+/// `current` while this CPU, `cpu`, goes to another task: the one that had it
+/// until now, though it has left for the executor.
+fn previous_info(cpu: usize) -> TaskInfo {
+    let mut running = None;
+    crate::cputime::with_running_task(|task| running = Some(task.trace.info()));
+    running.unwrap_or_else(|| {
+        let out = &OUTGOING[cpu];
+        if crate::cputime::had_last(cpu, out.identity.load(Ordering::Relaxed)) {
+            out.info()
+        } else {
+            idle_info(cpu)
+        }
+    })
 }
 
 /// The tick of this CPU found `task` running.
@@ -568,3 +592,39 @@ fn smoke_task_trace_tells_of_a_sleep_once() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("scheduler/trace", smoke_task_trace_tells_of_a_sleep_once);
+
+/// While a task gets the CPU, the one before it is the running task still.
+fn smoke_task_trace_waits_end_in_the_previous_task() -> TestResult {
+    use crate::cputime;
+    if !tracepoint::use_event(Tp::SchedStatWait.id(), true) {
+        return TestResult::Fail("sched_stat_wait is missing");
+    }
+    let (first, second) = (TaskCputime::new(), TaskCputime::new());
+    first.trace.bind(4711);
+    second.trace.bind(4712);
+    let seen = narf_lib::sync::without_interrupts(|| {
+        let cpu = narf_lib::percpu::current_cpu();
+        let executor = cputime::context_restore(cputime::FRESH_CONTEXT);
+        let first_run = cputime::dispatch_enter(&first, false);
+        let during = previous_info(cpu).task;
+        cputime::dispatch_exit(first_run);
+        let after = previous_info(cpu).task;
+        cputime::dispatch_exit(cputime::dispatch_enter(&second, false));
+        let later = previous_info(cpu).task;
+        let idle = cputime::idle_enter();
+        cputime::idle_exit(idle);
+        let idled = previous_info(cpu).task;
+        cputime::context_restore(executor);
+        [during, after, later, idled]
+    });
+    let _ = tracepoint::use_event(Tp::SchedStatWait.id(), false);
+    match seen {
+        [4711, 4711, 4712, 0] => TestResult::Pass,
+        [.., 0] => TestResult::Fail("the task that had the CPU before is not the running one"),
+        _ => TestResult::Fail("a CPU that was idle has another running task"),
+    }
+}
+kernel_test_in!(
+    "scheduler/trace",
+    smoke_task_trace_waits_end_in_the_previous_task
+);

@@ -233,7 +233,10 @@ impl TaskCputime {
         if cycles != 0 {
             self.run_delay_cycles.fetch_add(cycles, Ordering::Relaxed);
             if tracepoint::enabled(Tp::SchedStatWait) {
-                tracepoint::sched_stat_wait(&self.trace.info(), narf_time::cycles_to_ns(cycles));
+                masked(|| {
+                    let delay = narf_time::cycles_to_ns(cycles);
+                    crate::task_trace::tell_of_wait(this_cpu(), self, delay);
+                });
             }
         }
     }
@@ -888,6 +891,12 @@ pub(crate) fn with_running_task(f: impl FnOnce(&TaskCputime)) {
             f(task);
         }
     });
+}
+
+/// Whether the task whose accounting is at `identity`, and no other nor the idle
+/// task, was the last to have `cpu`.
+pub(crate) fn had_last(cpu: usize, identity: usize) -> bool {
+    identity != 0 && CELLS[cpu].last_switched.load(Ordering::Relaxed) == identity
 }
 
 /// Whether this CPU serves a softirq, and is not in an interrupt over it.

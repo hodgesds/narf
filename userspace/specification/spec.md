@@ -3856,7 +3856,8 @@ namespace.
 `PERF_EVENT_IOC_SET_FILTER` takes the filter language of
 `kernel/trace/trace_events_filter.c` (`EINVAL` for what is no tracepoint, `EEXIST`
 for a second one). `PERF_EVENT_IOC_SET_BPF` attaches a program to the event's
-tracepoint: a hit for which one returns 0 is neither counted nor sampled.
+tracepoint: a hit is counted and sampled only if bit 0 is set in what each of
+the tracepoint's programs returns for it.
 `PERF_EVENT_IOC_QUERY_BPF` lists the programs' ids. A tracepoint event in a group
 is on only while the group's leader is.
 Linux's kprobe and uprobe PMUs do not exist here, as in a kernel without
