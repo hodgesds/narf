@@ -40,6 +40,7 @@ mod ad;
 mod alb;
 mod arp;
 mod hash;
+mod ioctl;
 mod main;
 mod monitor;
 mod netlink;
@@ -67,6 +68,7 @@ pub use ad::{
     LACP_STATE_AGGREGATION, LACP_STATE_COLLECTING, LACP_STATE_DEFAULTED, LACP_STATE_DISTRIBUTING,
     LACP_STATE_EXPIRED, LACP_STATE_SYNC, LACP_STATE_TIMEOUT,
 };
+pub use ioctl::*;
 pub use main::{enslave, release_slave};
 pub use netlink::*;
 pub use proc::{install_proc_hooks, proc_dev_show};

@@ -335,7 +335,7 @@ pub(super) fn bond_sync_rx_mode(bond: &BondDev) -> Result<(), i32> {
 // ── Active slave ────────────────────────────────────────────────────────
 
 /// `bond_set_dev_addr`: the bond takes a slave's address.
-fn bond_set_dev_addr(bond: &BondDev, mac: [u8; 6]) -> Result<(), i32> {
+pub(super) fn bond_set_dev_addr(bond: &BondDev, mac: [u8; 6]) -> Result<(), i32> {
     let dev = bond.dev().ok_or(ENODEV)?;
     iface::netif_pre_changeaddr(&dev, mac)?;
     let _ = iface::with_features(&bond.name, |e| {

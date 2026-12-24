@@ -2454,3 +2454,62 @@ fn smoke_bond_slave_netlink() -> TestResult {
     })())
 }
 kernel_test_in!("net/bonding", smoke_bond_slave_netlink);
+
+/// `bond_do_ioctl` and `bond_eth_ioctl` below the socket layer.
+fn smoke_bond_ioctls() -> TestResult {
+    result((|| {
+        let change = |cmd: u32, slave: &str| bonding::bond_change_ioctl(BOND, cmd, slave);
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        carrier(S0, true);
+        carrier(S1, true);
+        for name in [S0, S1] {
+            change(bonding::SIOCBONDENSLAVE, name).map_err(|_| "SIOCBONDENSLAVE")?;
+        }
+        if !iface::set_link_state(BOND, true) {
+            return Err("bond up");
+        }
+        change(bonding::SIOCBONDCHANGEACTIVE, S1).map_err(|_| "SIOCBONDCHANGEACTIVE")?;
+        expect_active(S1, "SIOCBONDCHANGEACTIVE had no effect")?;
+        if change(bonding::SIOCBONDENSLAVE, S1) != Err(16) {
+            return Err("a slave enslaved again not -EBUSY");
+        }
+        let mut info = [0u8; bonding::IFSLAVE_LEN];
+        bonding::bond_slave_info_query(BOND, &mut info).map_err(|_| "slave 0")?;
+        // Up, and the backup.
+        if &info[4..12] != b"bondts0\0" || info[20] != 0 || info[21] != 1 {
+            return Err("struct ifslave of the first slave is wrong");
+        }
+        info[..4].copy_from_slice(&(-1i32).to_ne_bytes());
+        if bonding::bond_slave_info_query(BOND, &mut info) != Err(19) {
+            return Err("a negative slave_id not -ENODEV");
+        }
+        // `struct ifbond`: active-backup, two slaves, miimon 100.
+        if bonding::bond_info_query(BOND) != Some([1, 0, 0, 0, 2, 0, 0, 0, 100, 0, 0, 0]) {
+            return Err("struct ifbond is wrong");
+        }
+        // The status register of the bond's PHY follows its carrier.
+        let mut mii = [9u8, 0, 1, 0, 0, 0, 0, 0];
+        bonding::bond_mii_ioctl(BOND, true, &mut mii);
+        if mii != [0, 0, 1, 0, 0, 0, 4, 0] {
+            return Err("SIOCGMIIPHY of a bond with carrier");
+        }
+        carrier(S0, false);
+        carrier(S1, false);
+        poll(1)?;
+        bonding::bond_mii_ioctl(BOND, false, &mut mii);
+        if mii[6] != 0 {
+            return Err("the link bit without carrier");
+        }
+        change(bonding::SIOCBONDRELEASE, S1).map_err(|_| "SIOCBONDRELEASE")?;
+        if change(bonding::SIOCBONDRELEASE, S1) != Err(22) {
+            return Err("a device released twice not -EINVAL");
+        }
+        // The bond takes the address of any device named.
+        change(bonding::SIOCBONDSETHWADDR, S1).map_err(|_| "SIOCBONDSETHWADDR")?;
+        if mac_of(BOND) != MAC1 {
+            return Err("SIOCBONDSETHWADDR had no effect");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_ioctls);

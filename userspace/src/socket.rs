@@ -2166,6 +2166,22 @@ fn vlan_ioctl_error(errno: i32) -> FsError {
     }
 }
 
+/// `bond_do_ioctl`'s errno as the ioctl path carries it.
+fn bond_ioctl_error(errno: i32) -> FsError {
+    match errno {
+        1 => FsError::OperationNotPermitted,
+        12 => FsError::OutOfMemory,
+        13 => FsError::PermissionDenied,
+        16 => FsError::Busy,
+        17 => FsError::AlreadyExists,
+        19 => FsError::NoDevice,
+        31 => FsError::TooManyLinks,
+        34 => FsError::OutOfRange,
+        95 => FsError::OperationNotSupported,
+        _ => FsError::InvalidData,
+    }
+}
+
 /// Copy in the ethtool request whose command word, read once and checked by
 /// the caller, is `word`. `copy` fills a buffer from the start of the user's
 /// command struct: first the command's fixed header, then the whole request
@@ -2723,6 +2739,91 @@ impl SocketFile {
             );
         }
         crate::handlers::task_capable(task, crate::handlers::CAP_NET_ADMIN)
+    }
+
+    /// `dev_ioctl` for the bonding ioctls: `SIOCBOND*`, the same requests
+    /// under their old `SIOCDEVPRIVATE` numbers, and `SIOCGMIIPHY` /
+    /// `SIOCGMIIREG`. `None`: none of these, or an old number or MII request
+    /// for a device that is no bond.
+    fn bond_ioctl(&self, cmd: u32, arg: u64) -> Result<Option<u64>, FsError> {
+        use narf_net::bonding;
+        const SIOCGMIIPHY: u32 = 0x8947;
+        const SIOCGMIIREG: u32 = 0x8948;
+        let old = bonding::siocdevprivate(cmd);
+        let mii = matches!(cmd, SIOCGMIIPHY | SIOCGMIIREG);
+        let named = (bonding::SIOCBONDENSLAVE..=bonding::SIOCBONDCHANGEACTIVE).contains(&cmd);
+        if old.is_none() && !mii && !named {
+            return Ok(None);
+        }
+        let cmd = old.unwrap_or(cmd);
+        let mut ifr = [0u8; 40];
+        // SAFETY: the fixed-size `struct ifreq` is copied in.
+        unsafe { crate::handlers::copy_from_user(&mut ifr, arg) }
+            .map_err(|_| FsError::BadAddress)?;
+        // A name of at most IFNAMSIZ - 1 bytes, without an alias's ":n".
+        let name_of = |raw: &[u8], alias: bool| {
+            let end = raw[..15]
+                .iter()
+                .position(|b| *b == 0 || (alias && *b == b':'))
+                .unwrap_or(15);
+            core::str::from_utf8(&raw[..end]).map_or_else(|_| String::new(), String::from)
+        };
+        let name = name_of(&ifr[..16], true);
+        let query = matches!(
+            cmd,
+            bonding::SIOCBONDINFOQUERY | bonding::SIOCBONDSLAVEINFOQUERY
+        );
+        let net_admin = self.task_net_admin(crate::handlers::current_task_id());
+        // `dev_ioctl` checks before it looks the device up, but not for the
+        // private numbers: there `bond_do_ioctl` does.
+        if old.is_none() && !query && !net_admin {
+            return Err(FsError::OperationNotPermitted);
+        }
+        narf_net::iface::lookup_in(self.net_ns_id(), &name).ok_or(FsError::NoDevice)?;
+        if !bonding::is_bond_master(&name) {
+            // `dev_siocbond`: no `ndo_siocbond`.
+            return if named {
+                Err(FsError::OperationNotSupported)
+            } else {
+                Ok(None)
+            };
+        }
+        if mii {
+            let mut data = [0u8; 8];
+            data.copy_from_slice(&ifr[16..24]);
+            bonding::bond_mii_ioctl(&name, cmd == SIOCGMIIPHY, &mut data);
+            ifr[16..24].copy_from_slice(&data);
+            // SAFETY: the same fixed-size struct goes back.
+            unsafe { crate::handlers::copy_to_user(arg, &ifr) }.map_err(|_| FsError::BadAddress)?;
+            return Ok(Some(0));
+        }
+        if !query {
+            if !net_admin {
+                return Err(FsError::OperationNotPermitted);
+            }
+            let slave = name_of(&ifr[16..32], false);
+            bonding::bond_change_ioctl(&name, cmd, &slave).map_err(bond_ioctl_error)?;
+            return Ok(Some(0));
+        }
+        // `ifr_data`: a pointer to `struct ifbond` or `struct ifslave`.
+        let mut data = [0u8; 8];
+        data.copy_from_slice(&ifr[16..24]);
+        let data = u64::from_ne_bytes(data);
+        if cmd == bonding::SIOCBONDINFOQUERY {
+            let info = bonding::bond_info_query(&name).ok_or(FsError::NoDevice)?;
+            // SAFETY: a fixed-size struct goes to the pointer the caller gave.
+            unsafe { crate::handlers::copy_to_user(data, &info) }
+                .map_err(|_| FsError::BadAddress)?;
+            return Ok(Some(0));
+        }
+        let mut info = [0u8; bonding::IFSLAVE_LEN];
+        // SAFETY: the fixed-size `struct ifslave` is copied in.
+        unsafe { crate::handlers::copy_from_user(&mut info, data) }
+            .map_err(|_| FsError::BadAddress)?;
+        bonding::bond_slave_info_query(&name, &mut info).map_err(bond_ioctl_error)?;
+        // SAFETY: the same fixed-size struct goes back.
+        unsafe { crate::handlers::copy_to_user(data, &info) }.map_err(|_| FsError::BadAddress)?;
+        Ok(Some(0))
     }
 
     /// Record the opener's CAP_NET_ADMIN verdicts (see `opener_net_admin`
@@ -4830,6 +4931,9 @@ impl FileOps for SocketFile {
                     .map_err(|_| FsError::BadAddress)?;
             }
             return Ok(0);
+        }
+        if let Some(ret) = self.bond_ioctl(cmd, arg as u64)? {
+            return Ok(ret);
         }
         if matches!(cmd, 0x89b0 | 0x89b1) {
             let mut req = [0u8; 40];

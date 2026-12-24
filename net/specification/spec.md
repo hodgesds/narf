@@ -3285,6 +3285,11 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   slave has `IFLA_INFO_SLAVE_KIND` "bond" and `bond_fill_slave_info`'s state,
   link, failure count, address, options and LACP states. The flags have
   `IFF_MASTER` for a bond and `IFF_SLAVE` for its slaves.
+- Ioctls (`ioctl`, any socket): `SIOCBONDENSLAVE`, `RELEASE`, `SETHWADDR`,
+  `CHANGEACTIVE` (`CAP_NET_ADMIN`), `SLAVEINFOQUERY` and `INFOQUERY`, also
+  under their old `SIOCDEVPRIVATE` numbers, and `SIOCGMIIPHY` / `SIOCGMIIREG`,
+  where a bond is PHY 0 with only the link bit. `SIOCBOND*` on a device that
+  is no bond is -EOPNOTSUPP.
 - `bond_fill_info`, `/sys/class/net/<bond>/bonding/*` (`BOND_SYSFS_ATTRS`),
   `/sys/class/net/<slave>/bonding_slave/*` (`BOND_SLAVE_SYSFS_ATTRS`, there
   while the device is a slave: `install_slave_sysfs_hook`) and
