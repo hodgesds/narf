@@ -5492,16 +5492,7 @@ fn pump_send_queued_once(
             (false, true) => FLAG_FIN | FLAG_PSH,
             (false, false) => FLAG_PSH,
         };
-        let sent = send_data_queued(
-            arc,
-            egress,
-            driver,
-            marked.seq,
-            &marked.payload,
-            flags,
-            marked.tso,
-            marked.prev_high,
-        );
+        let sent = send_data_queued(arc, egress, driver, &marked, flags);
         if sent == Err(TxRefusal::Busy) {
             let mut t = arc.lock();
             unsend(&mut t, &marked);
@@ -5690,12 +5681,11 @@ fn send_data_queued(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
     egress: &CachedEgress,
     driver: &dyn crate::txq::TxBackpressure,
-    seq: u32,
-    payload: &[u8],
+    marked: &Marked,
     extra_flags: u8,
-    tso_mss: Option<u16>,
-    old_high: u32,
 ) -> Result<(), TxRefusal> {
+    let payload = marked.payload.as_slice();
+    let (seq, tso_mss, old_high) = (marked.seq, marked.tso, marked.prev_high);
     if !payload.is_empty() {
         rxtx_note_tx();
     }
@@ -5747,7 +5737,8 @@ fn send_data_queued(
         return result;
     }
     // Taken, or dropped by a device that cannot send at all: either way it
-    // is in flight as far as loss recovery is concerned.
+    // is in flight as far as loss recovery is concerned. The caller learns
+    // of a drop, to select its queue again.
     t.tx_wait_since_cycles = 0;
     t.tx_wait_start_cycles = 0;
     t.tx_refused_in_row = 0;
@@ -5756,7 +5747,7 @@ fn send_data_queued(
         seq_len = seq_len.saturating_add(1);
     }
     queue_retransmit(&mut t, seq, seq_len, FLAG_ACK | extra_flags, old_high);
-    Ok(())
+    result
 }
 
 /// The wake pass resumes a connection: its queue has room again or its own
