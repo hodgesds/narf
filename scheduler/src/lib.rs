@@ -6219,12 +6219,16 @@ fn nth_set_cpu(mask: &CpuMask, ordinal: usize) -> Option<CpuId> {
 ///
 /// Out of line: every generic `spawn*` instance calls this, and inlining the
 /// load scan into each would grow every spawning caller's stack frame.
+///
+/// `requested` is the preference of the spawner. Registering a task's affinity
+/// fills in a preferred CPU when there was none, so by then `spec.affinity`
+/// does not tell the two apart.
 #[inline(never)]
-fn target_cpu(spec: &TaskSpec) -> usize {
+fn target_cpu(spec: &TaskSpec, requested: Option<CpuId>) -> usize {
     let here = narf_lib::percpu::current_cpu();
     // A user task may leave the spawning CPU only once user SMP is enabled
     // (the same gate `enqueue_on` applies to pulling one).
-    if spec.affinity.preferred.is_none()
+    if requested.is_none()
         && (spec.work_kind != WorkKind::UserThread || user_task_smp_enabled())
         && STEAL_ENABLED.load(Ordering::Acquire)
         && narf_lib::smp::online_count() > 1
@@ -6294,8 +6298,8 @@ pub fn reserve_rx_forwarder_cores(n: u32) {
 /// initial-placement hint, not a pin.
 ///
 /// The virtio RX forwarder and other kernel housekeeping tasks are BSP-pinned.
-/// A user task spawned with `Affinity::any()` lands on the spawning CPU (the
-/// BSP) and can be re-polled there before an idle AP steals it. Steering the
+/// A user task spawned with `Affinity::any()` can land on any CPU, the BSP
+/// included, and be re-polled there before an idle AP steals it. Steering the
 /// initial placement to an AP establishes the intended forwarder(BSP) ↔
 /// application(AP) pipeline.
 ///
@@ -7260,9 +7264,12 @@ where
     // Registration merges any pending cpuset mask; the slot carries
     // the effective affinity so its first dispatch is already inside
     // the cpuset.
+    let requested = spec.affinity.preferred;
     let (affinity_generation, effective) = register_task_affinity(id, spec.affinity, false);
     spec.affinity = effective;
-    let cpu = target_cpu(&spec);
+    // A wish outside the cpuset is none: the choice is among its CPUs.
+    let requested = requested.filter(|cpu| spec.affinity.allowed.contains(*cpu));
+    let cpu = target_cpu(&spec, requested);
     let awake = new_wake_cell(id, 0, false);
     #[cfg(feature = "native-ring")]
     let authority = authority::prepare(id, domain);
@@ -7330,7 +7337,7 @@ where
         return Err(AdmissionError::InvalidContract);
     }
     spec.affinity = normalize_spawn_affinity(spec.affinity);
-    let cpu = target_cpu(&spec);
+    let cpu = target_cpu(&spec, spec.affinity.preferred);
     let reservation = admission::reserve(authority, CpuId(cpu as u32), &spec.budget)?;
     spec.affinity = Affinity::pinned(reservation.cpu());
     spec.budget_cap = Some(*authority);
@@ -7606,6 +7613,7 @@ where
     // Registration merges any pending cpuset mask (fork inheritance
     // attaches before publication); the slot carries the effective
     // affinity so its first dispatch is already inside the cpuset.
+    let requested = spec.affinity.preferred;
     let (affinity_generation, effective) = register_task_affinity_with_inheritance(
         id,
         spec.affinity,
@@ -7616,7 +7624,9 @@ where
             .load(Ordering::Acquire),
     );
     spec.affinity = effective;
-    let cpu = target_cpu(&spec);
+    // A wish outside the cpuset is none: the choice is among its CPUs.
+    let requested = requested.filter(|cpu| spec.affinity.allowed.contains(*cpu));
+    let cpu = target_cpu(&spec, requested);
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let direct_eligible = spec.class == SchedClass::Default
         && spec.priority == Priority::NORMAL

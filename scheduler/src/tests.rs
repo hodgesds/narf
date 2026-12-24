@@ -9106,16 +9106,16 @@ fn smoke_scheduler_kernel_any_load_balances_initial_placement() -> TestResult {
         crate::policy::__test_set_cpu_state(crate::CpuId(1), crate::policy::CpuState::Idle);
         crate::__test_set_cpu_halted(1, true);
 
-        let c0 = crate::target_cpu(&crate::TaskSpec::kernel_any());
-        let c1 = crate::target_cpu(&crate::TaskSpec::kernel_any());
+        let c0 = crate::target_cpu(&crate::TaskSpec::kernel_any(), None);
+        let c1 = crate::target_cpu(&crate::TaskSpec::kernel_any(), None);
 
         // A user task spawned while user SMP is off stays on the spawning CPU.
         let user_spec = crate::TaskSpec {
             work_kind: crate::WorkKind::UserThread,
             ..crate::TaskSpec::kernel_any()
         };
-        let user_stays =
-            crate::user_task_smp_enabled() || (0..4).all(|_| crate::target_cpu(&user_spec) == me);
+        let user_stays = crate::user_task_smp_enabled()
+            || (0..4).all(|_| crate::target_cpu(&user_spec, None) == me);
 
         // Two migratable runnable tasks queued locally on `me` must kick
         // halted AP 1 (the first alone leaves nothing behind the running one).
@@ -9183,7 +9183,9 @@ fn smoke_scheduler_kernel_any_load_balances_initial_placement() -> TestResult {
         );
     }
     let prev_steal = crate::STEAL_ENABLED.swap(true, Ordering::AcqRel);
-    let n = (narf_lib::smp::online_count() as usize).clamp(2, 8);
+    // At least four: with two CPUs, one busy for a moment could still leave a
+    // burst of two on this one.
+    let n = (2 * narf_lib::smp::online_count() as usize).clamp(4, 8);
     for _ in 0..n {
         let _ = crate::spawn_with_spec(
             async {
@@ -9196,6 +9198,12 @@ fn smoke_scheduler_kernel_any_load_balances_initial_placement() -> TestResult {
             crate::TaskSpec::kernel_any(),
         );
     }
+    // Nothing ran here yet, so a burst that sits whole on this CPU's queue
+    // was not spread, whatever an AP steals from it later.
+    let all_here = crate::READY[me]
+        .lock()
+        .as_ref()
+        .is_some_and(|ready| ready.len() == n);
     let end = narf_time::monotonic_ns() + 2_000_000_000;
     while DONE.load(Ordering::Acquire) < n && narf_time::monotonic_ns() < end {
         let _ = crate::poll_one_round();
@@ -9210,6 +9218,9 @@ fn smoke_scheduler_kernel_any_load_balances_initial_placement() -> TestResult {
     crate::__reset_queues_for_test();
     if done < n {
         return TestResult::Fail("kernel_any burst did not complete");
+    }
+    if all_here {
+        return TestResult::Fail("the kernel_any burst was queued on the spawning CPU alone");
     }
     if !ran_on_ap {
         return TestResult::Fail("no task of the kernel_any burst ran on an AP");
