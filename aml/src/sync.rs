@@ -29,7 +29,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -241,14 +241,50 @@ fn ensure_event(path: &str) -> Result<(), AmlError> {
     Ok(())
 }
 
-/// Use scheduler primitives rather than a private spin loop. A stackful
-/// interpreter can yield to a same-CPU holder only with IRQs enabled (no
-/// IrqSafeSpinLock guard may cross that yield). Plain executor polls/early
-/// boot keep the existing responsive pump path and a truthful deadline.
+/// Whether the caller may give its CPU to another task: not with interrupts
+/// masked (an `IrqSafeSpinLock` guard may be live), not from an interrupt, not
+/// with preemption disabled.
+pub(crate) fn may_leave_cpu() -> bool {
+    narf_arch::interrupts_enabled()
+        && !narf_lib::context::in_irq()
+        && narf_scheduler::preempt_count() == 0
+}
+
+/// Let other tasks of this CPU run when the caller has a stack of its own;
+/// does nothing for a plain executor poll or boot code.
+fn own_stack_yield() -> bool {
+    may_leave_cpu() && narf_scheduler::cooperative_yield()
+}
+
+/// A CPU already running its other tasks under a [`contention_yield`].
+static NESTING: [AtomicBool; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; narf_lib::percpu::MAX_CPUS];
+
+/// One step of a wait for something another task holds: this CPU runs its
+/// other tasks, the holder perhaps among them. ACPICA sleeps in
+/// `acpi_os_wait_semaphore`.
+///
+/// A caller on its own stack yields. A plain kernel task is polled on the
+/// executor's stack and cannot be switched out, so it polls the CPU's other
+/// kernel tasks itself, one level deep: a holder that was preempted here
+/// would otherwise not run until the wait timed out. Boot code needs neither,
+/// the sleep pumps of its wait run the tasks.
 pub(crate) fn contention_yield() {
-    if narf_arch::interrupts_enabled() && !narf_lib::context::in_irq() {
-        let _ = narf_scheduler::cooperative_yield();
+    if !may_leave_cpu()
+        || narf_scheduler::cooperative_yield()
+        || narf_scheduler::current_task_id() == narf_scheduler::TaskId::NONE
+        || narf_scheduler::sleep_pumps::nested_blocked()
+    {
+        return;
     }
+    // A plain task stays on its CPU during its own poll.
+    let nesting = &NESTING[narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1)];
+    if nesting.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = narf_lib::deferred_wake::drain_and_wake();
+    let _ = narf_scheduler::poll_one_round_nested();
+    nesting.store(false, Ordering::Release);
 }
 
 fn wait_until(
@@ -499,7 +535,7 @@ pub fn sleep(milliseconds: u64) {
             if deadline.expired() {
                 true
             } else {
-                contention_yield();
+                let _ = own_stack_yield();
                 false
             }
         },

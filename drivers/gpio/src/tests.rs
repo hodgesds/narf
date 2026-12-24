@@ -318,10 +318,13 @@ fn smoke_gpio_isr_dispatch_fires_handler_and_clears_status() -> TestResult {
         core::ptr::write_volatile(base.add(0x2f8 / 4), 1 << 10);
     }
 
-    __dispatch_for_test();
+    let status = __dispatch_for_test();
 
     if FIRE_COUNT.load(Ordering::SeqCst) != 1 {
         return TestResult::Fail("handler should have fired exactly once");
+    }
+    if status != IrqStatus::Handled {
+        return TestResult::Fail("an interrupt of a registered pin must be reported as handled");
     }
     if FIRE_PIN.load(Ordering::SeqCst) != 42 {
         return TestResult::Fail("handler should have received pin 42");
@@ -335,9 +338,22 @@ fn smoke_gpio_isr_dispatch_fires_handler_and_clears_status() -> TestResult {
         core::ptr::write_volatile(base.add(42), after & !((1 << 28) | (1 << 29)));
     }
     // Now a re-dispatch with no pending status must not fire.
-    __dispatch_for_test();
+    let status = __dispatch_for_test();
     if FIRE_COUNT.load(Ordering::SeqCst) != 1 {
         return TestResult::Fail("handler fired again with no pending status");
+    }
+    if status != IrqStatus::None {
+        return TestResult::Fail("an interrupt no pin raised must be reported as not handled");
+    }
+    // Pin 43 fires with delivery on (bit 12), but nobody registered it: it is
+    // turned off and the interrupt is nobody's.
+    // SAFETY: the fixture's own page.
+    unsafe { core::ptr::write_volatile(base.add(43), (1 << 28) | (1 << 12)) };
+    let status = __dispatch_for_test();
+    // SAFETY: as above.
+    let pin = unsafe { core::ptr::read_volatile(base.add(43)) };
+    if status != IrqStatus::None || pin & (1 << 12) != 0 {
+        return TestResult::Fail("an unclaimed pin must be turned off and reported as not handled");
     }
     registry::__reset_for_test();
     __reset_dispatch_for_test();
