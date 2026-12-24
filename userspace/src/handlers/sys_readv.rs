@@ -136,7 +136,10 @@ pub(crate) fn sys_readv(ctx: &mut dyn TrapContext) {
                 },
                 Err(errno) if errno == EAGAIN as i32 => {
                     handler_sys_socket_recv::socket_recv_would_block(
-                        ctx, nonblock, sock.as_ref(), resumed,
+                        ctx,
+                        nonblock,
+                        sock.as_ref(),
+                        resumed,
                     );
                 }
                 Err(errno) => ctx.set_return(errno_ret(errno as i64)),

@@ -228,6 +228,68 @@ pub fn stack_containing(addr: u64) -> Option<(u64, u64)> {
     (pages != 0 && addr < lo + pages * 4096).then_some((lo, lo + pages * 4096))
 }
 
+/// The stacks a CPU runs kernel code on besides the one of its current task.
+/// A walk of the running context's frames may read these and that task's
+/// stack, and nothing else (Linux `get_stack_info`): another task's stack can
+/// be unmapped at any time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum CpuStack {
+    /// The executor's, which also runs the tasks without a stack of their own.
+    Executor = 0,
+    /// The hard-interrupt handlers'.
+    Irq = 1,
+    /// Entries from user mode while no task has set its own stack.
+    Entry = 2,
+    /// The first of the exception stacks (x86_64 IST, aarch64 overflow).
+    Exception = 3,
+}
+
+/// Exception stacks a CPU can have.
+const CPU_EXCEPTION_STACKS: usize = 5;
+/// Stacks recorded per CPU.
+pub const CPU_STACKS: usize = CpuStack::Exception as usize + CPU_EXCEPTION_STACKS;
+
+/// `(base, top)` of each CPU's own stacks, `top` 0 for one not recorded.
+/// Written by the CPU itself and read only by it, from NMIs too.
+static CPU_STACK_BOUNDS: [[(AtomicU64, AtomicU64); CPU_STACKS]; narf_lib::percpu::MAX_CPUS] =
+    [const { [const { (AtomicU64::new(0), AtomicU64::new(0)) }; CPU_STACKS] };
+        narf_lib::percpu::MAX_CPUS];
+
+/// Record that the running CPU uses `[base, top)`, which is never freed, as
+/// its stack `which`. `index` counts the exception stacks and is 0 otherwise.
+pub fn set_cpu_stack(which: CpuStack, index: usize, base: u64, top: u64) {
+    let slot = which as usize + index;
+    if index != 0 && (which != CpuStack::Exception || index >= CPU_EXCEPTION_STACKS) {
+        return;
+    }
+    if let Some((lo, hi)) = CPU_STACK_BOUNDS
+        .get(narf_lib::percpu::current_cpu())
+        .and_then(|cpu| cpu.get(slot))
+    {
+        // An NMI between these stores finds no stack here, never one with the
+        // bounds of two.
+        hi.store(0, Ordering::SeqCst);
+        lo.store(base, Ordering::SeqCst);
+        hi.store(top, Ordering::SeqCst);
+    }
+}
+
+/// `(base, top)` of the stacks recorded for the running CPU, `(0, 0)` for one
+/// that is not. Lock-free; for a context that cannot leave the CPU.
+pub fn cpu_stacks() -> [(u64, u64); CPU_STACKS] {
+    let mut out = [(0, 0); CPU_STACKS];
+    if let Some(cpu) = CPU_STACK_BOUNDS.get(narf_lib::percpu::current_cpu()) {
+        for (out, (lo, hi)) in out.iter_mut().zip(cpu) {
+            let top = hi.load(Ordering::SeqCst);
+            if top != 0 {
+                *out = (lo.load(Ordering::SeqCst), top);
+            }
+        }
+    }
+    out
+}
+
 /// Owning domain of the live stack containing `addr`, if it is a
 /// domain stack. Lock-free and allocation-free, like [`guard_hit`]:
 /// the fault path uses it to attribute a protection fault on a stack

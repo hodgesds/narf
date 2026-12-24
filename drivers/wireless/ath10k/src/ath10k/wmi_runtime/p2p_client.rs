@@ -128,6 +128,11 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
         self.p2p_client = Some(alloc::boxed::Box::new(slot));
         self.client_scope().expect("client slot")
     }
+    /// Test fixture: this many scan ids were used already.
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub(in crate::ath10k) fn scans_used_for_test(&mut self, used: u16) {
+        self.sequence = used;
+    }
     #[cfg(any(test, feature = "kernel-test"))]
     pub(in crate::ath10k) fn failed_for_test(&self) -> bool {
         self.failed

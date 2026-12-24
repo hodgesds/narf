@@ -208,21 +208,29 @@ fn worker_asks_for_recovery(h: &Harness) -> bool {
         Poll::Ready(Err(radio::Error::Failed))
     )
 }
+/// One worker pass after which the same radio takes requests again.
+fn worker_reopens(h: &Harness) -> bool {
+    matches!(
+        drive(h.device.cleanup_worker_step()),
+        Poll::Ready(Ok(false))
+    ) && h.device.radio_generation_for_test().is_some()
+}
+fn verdict(result: Result<(), &'static str>) -> TestResult {
+    result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
 /// A link lost while a scan runs: the worker stops the scan, retires the peer
-/// and then asks for recovery instead of leaving the radio closed.
-fn smoke_ath10k_link_lost_during_a_scan_asks_for_recovery_after_the_stop() -> TestResult {
-    let result = (|| {
+/// and joins again on the same radio.
+fn smoke_ath10k_link_lost_during_a_scan_joins_again_after_the_stop() -> TestResult {
+    verdict((|| {
         let h = Harness::new_scan(4, Dialect::Tlv, true, true);
         h.join()?;
-        if !matches!(
-            drive(h.device.cleanup_worker_step()),
-            Poll::Ready(Ok(false))
-        ) {
+        if !worker_reopens(&h) {
             return Err("an open station ended its worker");
         }
         arm(&h, Dialect::Tlv, 0, true, &[2437]);
         let mut operation = Box::pin(h.device.scan(request(true, &[2437])));
         hold(&h, operation.as_mut())?;
+        let domain = h.policy.lock().clone();
         h.policy.lock().as_mut().unwrap().rules.clear();
         h.pump();
         if !h.closed() || !matches!(drive(operation.as_mut()), Poll::Ready(Err(_))) {
@@ -230,51 +238,226 @@ fn smoke_ath10k_link_lost_during_a_scan_asks_for_recovery_after_the_stop() -> Te
         }
         drop(operation);
         h.model(|m| teardown_tests::arm_data_disconnect(m, false));
-        if !worker_asks_for_recovery(&h)
-            || !h.model(|m| teardown_tests::data_disconnect_completed(m))
-        {
-            return Err("link lost during a scan did not ask for recovery after the stop");
+        if !worker_reopens(&h) || !h.model(|m| teardown_tests::data_disconnect_completed(m)) {
+            return Err("link lost during a scan was not retired after the stop");
         }
-        Ok(())
-    })();
-    match result {
-        Ok(()) => TestResult::Pass,
-        Err(e) => TestResult::Fail(e),
-    }
+        *h.policy.lock() = domain;
+        h.rearm();
+        // The network is still in the scan table. Firmware has the scan's
+        // channel list, so the join sends the whole one first.
+        h.model(|m| {
+            m.channel_list = Some(super::super::super::active_scan_tests::receive_on(
+                Dialect::Tlv,
+                &[2412, 2437, 5180],
+            ));
+        });
+        if !matches!(
+            drive(h.device.associate_for_test(h.request(), [0x73; 32])),
+            Poll::Ready(Ok(()))
+        ) || h.model(|m| m.channel_list.is_some())
+        {
+            return Err("the same radio did not associate again");
+        }
+        h.uplink()
+    })())
 }
 kernel_test_in!(
     "drivers/wireless/ath10k/associated-scan",
-    smoke_ath10k_link_lost_during_a_scan_asks_for_recovery_after_the_stop
+    smoke_ath10k_link_lost_during_a_scan_joins_again_after_the_stop
 );
 
-/// After a completed disconnect the worker asks for a fresh generation, which
-/// the next join needs.
-fn smoke_ath10k_completed_disconnect_asks_for_recovery() -> TestResult {
-    let result = (|| {
+/// A disconnect takes the peer and its vdev down, and the next join uses the
+/// same radio, as often as asked.
+fn smoke_ath10k_disconnect_and_join_again_on_the_same_radio() -> TestResult {
+    verdict((|| {
+        for secured in [false, true] {
+            let h = Harness::new(4, Dialect::Tlv, secured);
+            h.join()?;
+            for _ in 0..2 {
+                h.model(|m| teardown_tests::arm_data_disconnect(m, false));
+                if !matches!(drive(h.device.disassociate()), Poll::Ready(Ok(())))
+                    || h.device.link_up()
+                    || !h.model(|m| teardown_tests::data_disconnect_completed(m))
+                    || !worker_reopens(&h)
+                {
+                    return Err("completed disconnect closed the radio");
+                }
+                h.join_again()?;
+            }
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/associated-scan",
+    smoke_ath10k_disconnect_and_join_again_on_the_same_radio
+);
+
+/// A lost association is retired by the worker, which then finds the network
+/// again with what the lost connection retained.
+fn smoke_ath10k_lost_association_is_retired_and_joined_again() -> TestResult {
+    verdict((|| {
         let h = Harness::new(4, Dialect::Tlv, true);
         h.join()?;
-        h.model(|m| teardown_tests::arm_data_disconnect(m, false));
-        if !matches!(drive(h.device.disassociate()), Poll::Ready(Ok(())))
-            || !worker_asks_for_recovery(&h)
-        {
-            return Err("completed disconnect did not ask for recovery");
+        h.device.radio.try_lock().unwrap().expire_data_for_test();
+        h.pump();
+        if !h.closed() || h.device.radio_generation_for_test().is_some() {
+            return Err("lost association stayed open");
         }
-        Ok(())
-    })();
-    match result {
-        Ok(()) => TestResult::Pass,
-        Err(e) => TestResult::Fail(e),
-    }
+        h.model(|m| teardown_tests::arm_data_disconnect(m, false));
+        if !worker_reopens(&h) || !h.model(|m| teardown_tests::data_disconnect_completed(m)) {
+            return Err("lost association closed the radio");
+        }
+        h.rearm();
+        if drive(h.device.replay_retained_for_test([0x73; 32])) != Poll::Ready(Ok(true))
+            || !h.device.link_up()
+        {
+            return Err("lost association was not joined again");
+        }
+        h.uplink()
+    })())
 }
 kernel_test_in!(
     "drivers/wireless/ath10k/associated-scan",
-    smoke_ath10k_completed_disconnect_asks_for_recovery
+    smoke_ath10k_lost_association_is_retired_and_joined_again
 );
 
-/// A join to a network that is not there fails before it has a peer. That
-/// asks for recovery too; only a retired generation ends the worker without.
-fn smoke_ath10k_join_without_a_peer_asks_for_recovery_until_retired() -> TestResult {
-    let result = (|| {
+/// Two joins at once: the later one gives way and the link of the first stays.
+fn smoke_ath10k_second_join_leaves_the_first_ones_link() -> TestResult {
+    verdict((|| {
+        let h = Harness::new(4, Dialect::Tlv, true);
+        h.scan()?;
+        let mut first = Box::pin(h.device.associate_for_test(h.request(), [0x73; 32]));
+        let mut second = Box::pin(h.device.associate_for_test(h.request(), [0x74; 32]));
+        let mut cx = Context::from_waker(Waker::noop());
+        if first.as_mut().poll(&mut cx).is_ready() || second.as_mut().poll(&mut cx).is_ready() {
+            return Err("a join did not wait");
+        }
+        if !matches!(drive(first.as_mut()), Poll::Ready(Ok(())))
+            || !matches!(
+                drive(second.as_mut()),
+                Poll::Ready(Err(WirelessError::Busy))
+            )
+            || !h.device.link_up()
+            || h.device.radio_generation_for_test().is_none()
+        {
+            return Err("the later join took the link down");
+        }
+        h.uplink()
+    })())
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/associated-scan",
+    smoke_ath10k_second_join_leaves_the_first_ones_link
+);
+
+/// A request still waiting for the radio when a disconnect takes it ends with
+/// that association, and leaves the radio to the next join.
+fn smoke_ath10k_request_from_before_a_disconnect_ends_with_it() -> TestResult {
+    verdict((|| {
+        let h = Harness::new(4, Dialect::Tlv, true);
+        h.join()?;
+        {
+            let mut late = Box::pin(h.device.scan(request(false, &[2412])));
+            {
+                let _held = h.device.radio.try_lock().ok_or("radio is busy")?;
+                let mut cx = Context::from_waker(Waker::noop());
+                if late.as_mut().poll(&mut cx).is_ready() {
+                    return Err("scan did not wait for the radio");
+                }
+            }
+            h.model(|m| teardown_tests::arm_data_disconnect(m, false));
+            if !matches!(drive(h.device.disassociate()), Poll::Ready(Ok(()))) {
+                return Err("disconnect failed");
+            }
+            if !matches!(drive(late.as_mut()), Poll::Ready(Err(WirelessError::Busy)))
+                || h.device.radio_generation_for_test().is_none()
+            {
+                return Err("an old request ran on, or closed the radio again");
+            }
+        }
+        h.join_again()
+    })())
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/associated-scan",
+    smoke_ath10k_request_from_before_a_disconnect_ends_with_it
+);
+
+/// A join dropped in the key handshake, with a frame firmware has not given
+/// back: the peer is retired, the frame's memory stays firmware's, and the
+/// next join works.
+fn smoke_ath10k_dropped_join_is_retired_and_keeps_its_frame() -> TestResult {
+    verdict((|| {
+        let h = Harness::new(4, Dialect::Tlv, true);
+        h.scan()?;
+        h.model(|m| m.data.as_mut().unwrap().hold_m4 = true);
+        {
+            let mut join = core::pin::pin!(h.device.associate_for_test(h.request(), [0x73; 32]));
+            let mut cx = Context::from_waker(Waker::noop());
+            for _ in 0..48 {
+                if join.as_mut().poll(&mut cx).is_ready() {
+                    return Err("join finished without its last receipt");
+                }
+            }
+        }
+        let held = || h.model(|m| m.inner.storage.as_ref().unwrap().tx.pending());
+        if held() != 1 {
+            return Err("no frame was left with firmware");
+        }
+        h.model(|m| teardown_tests::arm_data_disconnect(m, false));
+        if !worker_reopens(&h) || held() != 1 {
+            return Err("dropped join closed the radio or freed firmware's frame");
+        }
+        h.join_again()?;
+        if held() != 1 {
+            return Err("a later join freed firmware's frame");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/associated-scan",
+    smoke_ath10k_dropped_join_is_retired_and_keeps_its_frame
+);
+
+/// A disconnect firmware did not take is not repeated, and a closure that is
+/// not the association's is final: both ask for recovery.
+fn smoke_ath10k_unconfirmed_disconnect_asks_for_recovery() -> TestResult {
+    verdict((|| {
+        {
+            let h = Harness::new(4, Dialect::Tlv, true);
+            h.join()?;
+            h.model(|m| teardown_tests::arm_data_disconnect(m, true));
+            if !matches!(drive(h.device.disassociate()), Poll::Ready(Err(_))) {
+                return Err("failed disconnect was reported as done");
+            }
+            let sent = h.model(|m| m.sent.len());
+            if !worker_asks_for_recovery(&h)
+                || h.model(|m| m.sent.len()) != sent
+                || h.device.radio_generation_for_test().is_some()
+            {
+                return Err("failed disconnect was repeated or reopened the radio");
+            }
+        }
+        let h = Harness::new(4, Dialect::Tlv, true);
+        h.join()?;
+        h.device.close_before_lock_for_test();
+        if !worker_asks_for_recovery(&h) || h.device.radio_generation_for_test().is_some() {
+            return Err("a final closure was reopened");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/associated-scan",
+    smoke_ath10k_unconfirmed_disconnect_asks_for_recovery
+);
+
+/// A join to a network that is not there fails before it has a peer, and the
+/// next one works; a retired generation only ends its worker.
+fn smoke_ath10k_join_without_a_peer_leaves_the_radio_usable() -> TestResult {
+    verdict((|| {
         let h = Harness::new(4, Dialect::Tlv, true);
         h.scan()?;
         let mut absent = h.request();
@@ -282,24 +465,21 @@ fn smoke_ath10k_join_without_a_peer_asks_for_recovery_until_retired() -> TestRes
         if !matches!(
             drive(h.device.associate_for_test(absent, [0x73; 32])),
             Poll::Ready(Err(_))
-        ) || !worker_asks_for_recovery(&h)
+        ) || !worker_reopens(&h)
         {
-            return Err("join without a peer did not ask for recovery");
+            return Err("join without a peer closed the radio");
         }
+        h.join()?;
         h.device.retire_host();
         if !matches!(drive(h.device.cleanup_worker_step()), Poll::Ready(Ok(true))) {
-            return Err("retired generation asked for recovery again");
+            return Err("retired generation asked for recovery");
         }
         Ok(())
-    })();
-    match result {
-        Ok(()) => TestResult::Pass,
-        Err(e) => TestResult::Fail(e),
-    }
+    })())
 }
 kernel_test_in!(
     "drivers/wireless/ath10k/associated-scan",
-    smoke_ath10k_join_without_a_peer_asks_for_recovery_until_retired
+    smoke_ath10k_join_without_a_peer_leaves_the_radio_usable
 );
 
 fn smoke_ath10k_associated_scan_disassociate_defers_delete_to_retained_worker() -> TestResult {

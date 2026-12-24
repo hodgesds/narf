@@ -35,8 +35,26 @@ kernel_test_in!("power/sysfs_power", smoke_sysfs_power_bracketed_format);
 fn smoke_sysfs_power_mem_sleep_selects_mem() -> TestResult {
     use crate::sleep_request::SleepState;
     crate::mem_sleep::__reset_for_test();
+    crate::suspend::__test_reset();
+    crate::s2idle::__test_reset();
+    crate::pm_debug::__reset_for_test();
     let power = fresh_power();
     let r = (|| {
+        // Neither variant is armed: neither is offered, nor taken.
+        if power.attr_show("mem_sleep").as_deref() != Some("")
+            || power.attr_store("mem_sleep", b"s2idle\n") != Some(Err(FsError::InvalidData))
+            || power.attr_store("mem_sleep", b"deep\n") != Some(Err(FsError::InvalidData))
+        {
+            return Err("mem_sleep offers a variant that cannot be entered");
+        }
+        if power.attr_show("autosleep").as_deref() != Some("off\n")
+            || power.attr_store("autosleep", b"mem\n") != Some(Err(FsError::InvalidData))
+            || power.attr_store("autosleep", b"freeze\n") != Some(Err(FsError::InvalidData))
+            || crate::autosleep::state() != crate::autosleep::Autosleep::Off
+        {
+            return Err("autosleep offers a state that cannot be entered");
+        }
+        crate::s2idle::__test_arm_s2idle();
         let offered: alloc::vec::Vec<MemSleep> = MemSleep::ALL
             .into_iter()
             .filter(|s| s.supported())
@@ -90,6 +108,7 @@ fn smoke_sysfs_power_mem_sleep_selects_mem() -> TestResult {
         Ok(())
     })();
     crate::mem_sleep::__reset_for_test();
+    crate::s2idle::__test_reset();
     match r {
         Ok(()) => TestResult::Pass,
         Err(e) => TestResult::Fail(e),
@@ -634,10 +653,15 @@ fn smoke_pm_test_devices_and_platform_abort() -> TestResult {
     crate::pm_debug::__test_set_delay_ms(0);
     crate::device_pm::register_device_pm("pm-test-dev", on_suspend, on_resume);
     let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
+    // The core past its entry, which refuses S3 on a machine without it.
+    let suspend = || {
+        crate::suspend::claim_suspend_transition()
+            .and_then(|()| crate::suspend::suspend_devices_and_enter_claimed(&cap))
+    };
     let r = (|| {
         crate::pm_debug::set_test_level(crate::pm_debug::PmTestLevel::Devices);
         crate::pm_debug::set_print_times(true);
-        if crate::suspend::suspend(&cap) != Ok(()) {
+        if suspend() != Ok(()) {
             return Err("pm_test=devices suspend must report success");
         }
         if SUSPENDS.load(Ordering::SeqCst) != 1 || RESUMES.load(Ordering::SeqCst) != 1 {
@@ -650,15 +674,17 @@ fn smoke_pm_test_devices_and_platform_abort() -> TestResult {
             return Err("pm_print_times must time device callbacks");
         }
         crate::pm_debug::set_test_level(crate::pm_debug::PmTestLevel::Platform);
-        if crate::suspend::suspend(&cap) != Ok(())
+        if suspend() != Ok(())
             || SUSPENDS.load(Ordering::SeqCst) != 2
             || RESUMES.load(Ordering::SeqCst) != 2
         {
             return Err("pm_test=platform must suspend, prepare, resume, succeed");
         }
-        // Back to none: the unarmed core refuses again.
+        // Back to none: the unarmed state is refused again.
         crate::pm_debug::set_test_level(crate::pm_debug::PmTestLevel::None);
-        if crate::suspend::suspend(&cap) != Err(crate::suspend::SuspendError::NotImplemented) {
+        if crate::suspend::suspend(&cap) != Err(crate::suspend::SuspendError::NotImplemented)
+            || SUSPENDS.load(Ordering::SeqCst) != 2
+        {
             return Err("pm_test=none must restore normal suspend");
         }
         Ok(())

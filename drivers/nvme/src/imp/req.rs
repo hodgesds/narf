@@ -20,7 +20,8 @@
 //! The gate is taken only on the slow paths: a command timeout (the
 //! controller is reset and the request replayed, as `run_with_replay`
 //! does for the sync wrappers) and a controller found dead or mid-reset
-//! at submission.
+//! at submission. A request to a suspended controller waits for its resume
+//! ([`super::HeldRequests`]).
 //!
 //! A request longer than the controller's maximum transfer is issued as a
 //! sequence of commands, one in flight at a time, as the Linux block layer
@@ -535,6 +536,14 @@ enum Stall {
     NoTag,
     /// The controller is dead or between queue sets.
     NoPath,
+    /// The controller is suspended; the waker is registered for its resume.
+    Held,
+}
+
+/// Whether a request by the current task waits for `slot`'s resume. One by
+/// whoever runs the device transition goes on, and fails.
+fn held_back(slot: &super::InstalledController) -> bool {
+    slot.held.is_held() && !narf_power::device_pm::in_transition()
 }
 
 /// One block request against namespace `nsid` of controller `instance`.
@@ -642,6 +651,9 @@ impl NvmeRequest {
         // Over with this call, unless it finds no tag either.
         let waited = self.tag_wait.take();
         let slot = super::slot_of(self.instance).ok_or(BlockError::DeviceRemoved)?;
+        if held_back(slot) && slot.held.wait(cx.waker()) {
+            return Ok(Err(Stall::Held));
+        }
         let Some(path) = slot.io_path() else {
             return Ok(Err(Stall::NoPath));
         };
@@ -761,12 +773,19 @@ impl NvmeRequest {
     /// points do) or between queue sets (wait for the gate holder).
     fn recover_path(&mut self) -> Result<(), BlockError> {
         let slot = super::slot_of(self.instance).ok_or(BlockError::DeviceRemoved)?;
+        if held_back(slot) {
+            // A suspend took the queues away: `issue` waits for the resume.
+            return Ok(());
+        }
         if self.path_retries >= super::IO_MAX_RETRIES {
             return Err(BlockError::IOError);
         }
         self.path_retries += 1;
         // Taking the gate waits for whoever is rebuilding the queues.
         let guard = super::acquire(slot).map_err(super::map_nvme_err)?;
+        if guard.is_suspended() && held_back(slot) {
+            return Ok(());
+        }
         if guard.is_dead() {
             match super::recover_held(slot, guard, false) {
                 Ok(Some(g)) => drop(g),
@@ -789,6 +808,11 @@ impl NvmeRequest {
         let name = super::ns::controller_name(slot.instance);
         let what = self.op.name();
         let mut guard = super::acquire(slot).map_err(super::map_nvme_err)?;
+        if guard.is_suspended() {
+            // The suspend stopped the controller meanwhile, and the command
+            // with it: requeue it as `CmdOutcome::Reset` does.
+            return Ok(());
+        }
         guard.mark_dead();
         // The command's pages stay with the slot until the reset frees (or
         // leaks) them.
@@ -912,7 +936,7 @@ impl Future for NvmeRequest {
             }
             match this.issue(cx) {
                 Ok(Ok(())) => continue,
-                Ok(Err(Stall::NoTag)) => return Poll::Pending,
+                Ok(Err(Stall::NoTag | Stall::Held)) => return Poll::Pending,
                 Ok(Err(Stall::NoPath)) => {
                     if let Err(e) = this.recover_path() {
                         return Poll::Ready(this.completion(Err(e)));

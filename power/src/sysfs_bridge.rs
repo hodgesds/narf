@@ -1302,14 +1302,14 @@ pub fn register_ec_sysfs() {
 // validates the request and forwards it to the policy path via
 // `crate::sleep_request`.
 
-/// `state_show`: the sleep states this platform actually supports,
+/// `state_show`: the sleep states that can be entered now,
 /// space-separated, newline-terminated — `freeze` when s2idle is
 /// available, `mem` when the `mem_sleep` choice is ([`crate::mem_sleep`]).
 /// Nothing else is ever listed:
 /// an unsupported state must not be writable either (see store).
 fn power_state_show() -> String {
     let mut out = String::new();
-    if crate::s2idle::s2idle_supported() {
+    if crate::sleep_request::SleepState::Freeze.supported() {
         out.push_str(crate::sleep_request::SleepState::Freeze.name());
     }
     if crate::sleep_request::SleepState::Mem.supported() {
@@ -1324,32 +1324,42 @@ fn power_state_show() -> String {
         }
         out.push_str(crate::sleep_request::SleepState::Disk.name());
     }
-    out.push('\n');
+    // `if (s != buf) *(s-1) = '\n'`: with no state the file reads empty.
+    if !out.is_empty() {
+        out.push('\n');
+    }
     out
 }
 
-/// `state_store`: parse the first whitespace-delimited token and
+/// `state_store`: decode the label, up to an optional newline, and
 /// queue the corresponding sleep request with the policy path.
 ///
-/// Errors mirror Linux: unknown or unsupported state → `EINVAL`
-/// (`InvalidData`); no policy consumer installed → `ENODEV`
-/// (`NoDevice`); consumer refusal → `EPERM`
-/// (`OperationNotPermitted`). A successful write means the request
-/// was *queued* — execution is the policy executor's, under its
-/// own capability (see `crate::sleep_request` module docs for why
-/// the write does not block until resume as Linux's does).
+/// Errors mirror Linux: autosleep active → `EBUSY` (`Busy`); unknown or
+/// unsupported state → `EINVAL` (`InvalidData`), but `disk` → `EPERM`
+/// (`OperationNotPermitted`, `hibernate()` without
+/// `hibernation_available()`); suspend-to-idle under a `pm_test` level it has
+/// no step for → `EAGAIN` (`TryAgain`). NARF's own: no policy consumer
+/// installed → `ENODEV` (`NoDevice`); consumer refusal → `EPERM`. A
+/// successful write means the request was *queued* — execution is the policy
+/// executor's, under its own capability (see `crate::sleep_request` module
+/// docs for why the write does not block until resume as Linux's does).
 fn power_state_store(data: &[u8]) -> Result<(), narf_filesystem::FsError> {
     use crate::sleep_request::{request_sleep, SleepRequestError, SleepState};
     use narf_filesystem::FsError;
 
-    let text = core::str::from_utf8(data).map_err(|_| FsError::InvalidData)?;
-    let token = text.split_whitespace().next().ok_or(FsError::InvalidData)?;
-    let state = SleepState::parse(token).ok_or(FsError::InvalidData)?;
-    if !state.supported() {
-        return Err(FsError::InvalidData);
+    if crate::autosleep::state() != crate::autosleep::Autosleep::Off {
+        return Err(FsError::Busy);
     }
+    let label = core::str::from_utf8(crate::sysfs_power::first_line(data))
+        .map_err(|_| FsError::InvalidData)?;
+    let state = SleepState::parse(label).ok_or(FsError::InvalidData)?;
     match request_sleep(state) {
         Ok(()) => Ok(()),
+        Err(SleepRequestError::Unsupported) if state == SleepState::Disk => {
+            Err(FsError::OperationNotPermitted)
+        }
+        Err(SleepRequestError::Unsupported) => Err(FsError::InvalidData),
+        Err(SleepRequestError::UnsupportedTest) => Err(FsError::TryAgain),
         Err(SleepRequestError::NoConsumer) => Err(FsError::NoDevice),
         Err(SleepRequestError::Refused) => Err(FsError::OperationNotPermitted),
     }
@@ -2693,6 +2703,9 @@ mod tests {
         __reset_for_test();
         crate::sleep_request::__test_reset_sleep_request_hook();
         crate::mem_sleep::__reset_for_test();
+        crate::suspend::__test_reset();
+        crate::s2idle::__test_reset();
+        crate::pm_debug::__reset_for_test();
         STATE_HOOK_CALLS.store(0, core::sync::atomic::Ordering::SeqCst);
         STATE_HOOK_LAST.store(0, core::sync::atomic::Ordering::SeqCst);
         STATE_HOOK_REFUSE.store(false, core::sync::atomic::Ordering::SeqCst);
@@ -2709,24 +2722,26 @@ mod tests {
             Some(k) => k,
             None => return TestResult::Fail("/sys/power kobject missing after populate"),
         };
-        // The show list is composed from the same support queries
-        // the store enforces — build the expectation from them so
-        // the fixture tracks the platform instead of hardcoding it.
-        let mut expected = String::new();
-        if crate::s2idle::s2idle_supported() {
-            expected.push_str("freeze");
+        // Hibernation is offered or not whatever the other two are.
+        let disk = crate::hibernate::available();
+        let without = if disk { "disk\n" } else { "" };
+        let with = match (crate::s2idle::s2idle_supported(), disk) {
+            (true, false) => "freeze mem\n",
+            (true, true) => "freeze mem disk\n",
+            (false, _) => without,
+        };
+        let unarmed = kobj.attr_show("state");
+        crate::s2idle::__test_arm_s2idle();
+        let armed = kobj.attr_show("state");
+        crate::s2idle::__test_reset();
+        let disarmed = kobj.attr_show("state");
+        if unarmed.as_deref() != Some(without) || disarmed.as_deref() != Some(without) {
+            return TestResult::Fail("/sys/power/state lists a state that cannot be entered");
         }
-        if crate::sleep_request::SleepState::Mem.supported() {
-            if !expected.is_empty() {
-                expected.push(' ');
-            }
-            expected.push_str("mem");
+        if armed.as_deref() != Some(with) {
+            return TestResult::Fail("/sys/power/state does not list the armed states");
         }
-        expected.push('\n');
-        match kobj.attr_show("state") {
-            Some(s) if s == expected => TestResult::Pass,
-            _ => TestResult::Fail("/sys/power/state show does not match supported states"),
-        }
+        TestResult::Pass
     }
     kernel_test_in!(
         "power/sysfs_bridge",
@@ -2736,6 +2751,7 @@ mod tests {
     fn smoke_sysfs_power_state_store_reaches_policy_hook() -> TestResult {
         power_state_fixture_reset();
         crate::sleep_request::set_sleep_request_hook(recording_sleep_hook);
+        crate::s2idle::__test_arm_s2idle();
         let kobj = match power_state_kobj() {
             Some(k) => k,
             None => return TestResult::Fail("/sys/power kobject missing after populate"),
@@ -2753,7 +2769,9 @@ mod tests {
         } else {
             return TestResult::Skip("no supported sleep state on this platform");
         };
-        match kobj.attr_store("state", bytes) {
+        let stored = kobj.attr_store("state", bytes);
+        crate::s2idle::__test_reset();
+        match stored {
             Some(Ok(())) => {}
             _ => return TestResult::Fail("store of a supported state was refused"),
         }
@@ -2777,6 +2795,30 @@ mod tests {
             Some(k) => k,
             None => return TestResult::Fail("/sys/power kobject missing after populate"),
         };
+        // Not armed: both states are EINVAL, a consumer or not, and
+        // the request reaches nobody. `request_sleep` refuses too,
+        // which autosleep and the wake locks go through.
+        crate::sleep_request::set_sleep_request_hook(recording_sleep_hook);
+        for state in [&b"freeze\n"[..], b"mem\n"] {
+            if kobj.attr_store("state", state) != Some(Err(FsError::InvalidData)) {
+                return TestResult::Fail("a state that cannot be entered was not refused");
+            }
+        }
+        for state in [
+            crate::sleep_request::SleepState::Freeze,
+            crate::sleep_request::SleepState::Mem,
+        ] {
+            if crate::sleep_request::request_sleep(state)
+                != Err(crate::sleep_request::SleepRequestError::Unsupported)
+            {
+                return TestResult::Fail("request_sleep took a state that cannot be entered");
+            }
+        }
+        if STATE_HOOK_CALLS.load(core::sync::atomic::Ordering::SeqCst) != 0 {
+            return TestResult::Fail("a refused store reached the policy hook");
+        }
+        crate::sleep_request::__test_reset_sleep_request_hook();
+        crate::s2idle::__test_arm_s2idle();
         // No consumer installed: a supported state's request must
         // be refused (ENODEV), never silently dropped. Where freeze
         // itself is unsupported (aarch64 until a wake source lands,
@@ -2805,6 +2847,17 @@ mod tests {
             Some(Err(FsError::InvalidData)) => {}
             _ => return TestResult::Fail("empty store was not refused with InvalidData"),
         }
+        // `decode_state` compares the whole line.
+        match kobj.attr_store("state", b"freeze now\n") {
+            Some(Err(FsError::InvalidData)) => {}
+            _ => return TestResult::Fail("a label with more after it was not refused"),
+        }
+        // `hibernate()`: EPERM without `hibernation_available()`.
+        if !crate::hibernate::available()
+            && kobj.attr_store("state", b"disk\n") != Some(Err(FsError::OperationNotPermitted))
+        {
+            return TestResult::Fail("an unavailable disk was not refused with EPERM");
+        }
         // An unsupported state is EINVAL and never reaches the hook.
         if !crate::sleep_request::SleepState::Mem.supported() {
             match kobj.attr_store("state", b"mem") {
@@ -2830,7 +2883,56 @@ mod tests {
                 }
             }
         }
+        // `enter_state`: suspend-to-idle has no step for these `pm_test`
+        // levels, so `freeze`, and `mem` that means it, is listed but EAGAIN.
+        if crate::s2idle::s2idle_supported() {
+            use crate::pm_debug::{set_test_level, PmTestLevel};
+            STATE_HOOK_REFUSE.store(false, core::sync::atomic::Ordering::SeqCst);
+            let _ = crate::mem_sleep::set(crate::mem_sleep::MemSleep::S2idle);
+            let calls = STATE_HOOK_CALLS.load(core::sync::atomic::Ordering::SeqCst);
+            for level in [PmTestLevel::Processors, PmTestLevel::Core] {
+                set_test_level(level);
+                let listed = kobj
+                    .attr_show("state")
+                    .is_some_and(|text| text.starts_with("freeze mem"));
+                let freeze = kobj.attr_store("state", b"freeze\n");
+                let mem = kobj.attr_store("state", b"mem\n");
+                set_test_level(PmTestLevel::None);
+                if !listed
+                    || freeze != Some(Err(FsError::TryAgain))
+                    || mem != Some(Err(FsError::TryAgain))
+                {
+                    return TestResult::Fail("s2idle under pm_test=core was not EAGAIN");
+                }
+            }
+            if STATE_HOOK_CALLS.load(core::sync::atomic::Ordering::SeqCst) != calls {
+                return TestResult::Fail("an s2idle refused with EAGAIN reached the policy hook");
+            }
+        }
+        // `pm_autosleep_state() > PM_SUSPEND_ON`: EBUSY, for `mem_sleep` too.
+        // `autosleep` shows the state alone, `mem` as what it stands for.
+        if crate::s2idle::s2idle_supported() {
+            let off = kobj.attr_show("autosleep");
+            let set = kobj.attr_store("autosleep", b"mem\n");
+            let on = kobj.attr_show("autosleep");
+            let busy = kobj.attr_store("state", b"freeze");
+            let mem_sleep = kobj.attr_store("mem_sleep", b"s2idle\n");
+            let disk = kobj.attr_store("autosleep", b"disk\n") == Some(Ok(()))
+                && kobj.attr_show("autosleep").as_deref() == Some("disk\n");
+            let _ = kobj.attr_store("autosleep", b"off\n");
+            if set != Some(Ok(()))
+                || busy != Some(Err(FsError::Busy))
+                || mem_sleep != Some(Err(FsError::Busy))
+            {
+                return TestResult::Fail("a store with autosleep on was not refused with Busy");
+            }
+            if off.as_deref() != Some("off\n") || on.as_deref() != Some("freeze\n") || !disk {
+                return TestResult::Fail("autosleep must show the current state alone");
+            }
+            crate::mem_sleep::__reset_for_test();
+        }
         crate::sleep_request::__test_reset_sleep_request_hook();
+        crate::s2idle::__test_reset();
         TestResult::Pass
     }
     kernel_test_in!("power/sysfs_bridge", smoke_sysfs_power_state_store_refusals);
