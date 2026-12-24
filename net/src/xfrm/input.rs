@@ -633,6 +633,12 @@ fn tunnel_decap(
     };
     match (nexthdr, inner.first().map(|b| b >> 4)) {
         (IPPROTO_IPIP, Some(4)) if inner.len() >= 20 => {
+            // The inner header has to be there before it is changed
+            // (`pskb_inet_may_pull`).
+            let ihl = usize::from(inner[0] & 0x0f) * 4;
+            if ihl < 20 || ihl > inner.len() {
+                return None;
+            }
             let mut ds = inner[1];
             if outer_ds & 3 == 3 && ds & 3 != 0 {
                 ds |= 3;
@@ -642,10 +648,9 @@ fn tunnel_decap(
             }
             if ds != inner[1] {
                 inner[1] = ds;
-                let ihl = usize::from(inner[0] & 0x0f) * 4;
                 let total = u16::from_be_bytes([inner[2], inner[3]]) as usize;
                 let proto = inner[9];
-                fix_v4(&mut inner[..ihl.max(20)], total, proto);
+                fix_v4(&mut inner[..ihl], total, proto);
             }
             Some(inner)
         }

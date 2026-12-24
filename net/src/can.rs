@@ -152,6 +152,7 @@ pub mod errno {
     pub const ETIMEDOUT: i32 = 110;
     pub const ECONNREFUSED: i32 = 111;
     pub const EDESTADDRREQ: i32 = 89;
+    pub const ENOTRECOVERABLE: i32 = 131;
 }
 
 /// Poll bits of the readiness cell.
@@ -2646,9 +2647,11 @@ fn j1939_offer(state: &mut J1939State, ifindex: u32, frame: &CanFrame, now: u64)
                     if total <= CAN_MAX_DLEN || total > ISOTP_MAX_PAYLOAD {
                         return (actions, messages, err_messages, pending_error);
                     }
-                    state
-                        .rx
-                        .retain(|s| !(s.src_addr == src_addr && s.pgn == cm_pgn));
+                    // `j1939_session_match`: one session per address pair and
+                    // type, whatever message it carries.
+                    state.rx.retain(|s| {
+                        !(s.src_addr == src_addr && s.dest_addr == dest_addr && s.etp == etp)
+                    });
                     state.rx.push(J1939RxSession {
                         pgn: cm_pgn,
                         src_addr,
@@ -2680,21 +2683,48 @@ fn j1939_offer(state: &mut J1939State, ifindex: u32, frame: &CanFrame, now: u64)
                 }
                 // CTS (TP 0x11, ETP 0x15).
                 0x11 | 0x15 => {
-                    if local != Some(dest_addr) || payload.len() < 8 {
+                    // `j1939_tp_cmd_recv`: each protocol has its own CTS.
+                    if local != Some(dest_addr) || payload.len() < 8 || etp != (control == 0x15) {
                         return (actions, messages, err_messages, pending_error);
                     }
-                    if let Some(tx) = &mut state.tx {
-                        if tx.pgn == cm_pgn && tx.dest_addr == src_addr {
-                            tx.block_remaining = Some(payload[1] as u32);
-                            if !etp {
-                                tx.next_packet = payload[2] as u32;
-                            }
-                            tx.block_start = tx.next_packet;
-                            tx.deadline = None;
+                    // `j1939_session_match`: the peer's address and the
+                    // session's type. A broadcast is not flow-controlled.
+                    let ours = |tx: &J1939TxSession| {
+                        tx.pgn == cm_pgn && tx.dest_addr == src_addr && tx.etp == etp && !tx.bam
+                    };
+                    let packet = if etp {
+                        u32::from_le_bytes([payload[2], payload[3], payload[4], 0])
+                    } else {
+                        payload[2] as u32
+                    };
+                    // `j1939_xtp_rx_cts_one`: packets count from 1, so a
+                    // request for packet 0 cancels the session, with
+                    // J1939_XTP_ABORT_FAULT to the peer and its errno here.
+                    if packet == 0 {
+                        if let Some(tx) = state.tx.take_if(|tx| ours(tx)) {
+                            let mut payload = alloc::vec![0xffu8, 5, 0xff, 0xff, 0xff];
+                            payload.extend_from_slice(&tx.pgn.to_le_bytes()[..3]);
+                            actions.push((
+                                ifindex,
+                                j1939_frame(state.prio, pgn, tx.dest_addr, tx.src_addr, &payload),
+                                None,
+                            ));
+                            pending_error = Some(errno::ENOTRECOVERABLE);
                         }
+                        return (actions, messages, err_messages, pending_error);
                     }
-                    for frame in j1939_tx_pump(state, now) {
-                        actions.push((ifindex, frame, None));
+                    if let Some(tx) = state.tx.as_mut().filter(|tx| ours(tx)) {
+                        tx.block_remaining = Some(payload[1] as u32);
+                        if !etp {
+                            tx.next_packet = packet;
+                        }
+                        tx.block_start = tx.next_packet;
+                        // A grant that starts past the last packet sends
+                        // nothing, and the session then times out.
+                        tx.deadline = Some(now.saturating_add(J1939_TP_TIMEOUT_NS));
+                        for frame in j1939_tx_pump(state, now) {
+                            actions.push((ifindex, frame, None));
+                        }
                     }
                 }
                 // ETP DPO (0x16): packet offset for the DTs
@@ -4390,4 +4420,141 @@ mod tests {
         by_name.release();
         assert!(unregister_device(&name));
     }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod kernel_smoke {
+    //! The J1939 transport's answer to each clear-to-send and
+    //! request-to-send, on a socket state that no device can see.
+
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    const IFINDEX: u32 = 0x4a19;
+    const LOCAL: u8 = 0x20;
+    const PEER: u8 = 0x21;
+    const PGN: u32 = 0x12300;
+    const NOW: u64 = 1_000;
+
+    fn state(etp: bool, bam: bool, len: usize) -> J1939State {
+        J1939State {
+            bound: Some(CanAddr {
+                ifindex: IFINDEX,
+                addr: LOCAL,
+                ..CanAddr::default()
+            }),
+            tx: Some(J1939TxSession {
+                pgn: PGN,
+                dest_addr: if bam { j1939::NO_ADDR } else { PEER },
+                src_addr: LOCAL,
+                data: alloc::vec![0x5a; len],
+                next_packet: 1,
+                block_start: 1,
+                block_remaining: None,
+                etp,
+                bam,
+                deadline: None,
+            }),
+            ..J1939State::default()
+        }
+    }
+
+    fn cts(etp: bool, block: u8, packet: u32) -> CanFrame {
+        let number = packet.to_le_bytes();
+        let mut payload = if etp {
+            alloc::vec![0x15u8, block, number[0], number[1], number[2]]
+        } else {
+            alloc::vec![0x11u8, block, number[0], 0xff, 0xff]
+        };
+        payload.extend_from_slice(&PGN.to_le_bytes()[..3]);
+        let pgn = if etp {
+            j1939::PGN_ETP_CM
+        } else {
+            j1939::PGN_TP_CM
+        };
+        j1939_frame(j1939::PRIO_DEFAULT, pgn, LOCAL, PEER, &payload)
+    }
+
+    /// `j1939_xtp_rx_cts_one`: a clear-to-send for packet 0 cancels the
+    /// transfer, tells the peer, and fails it with ENOTRECOVERABLE.
+    fn smoke_j1939_cts_for_packet_zero_cancels() -> TestResult {
+        for (etp, len) in [(false, 100), (true, 2000)] {
+            let mut st = state(etp, false, len);
+            let (actions, _, _, error) = j1939_offer(&mut st, IFINDEX, &cts(etp, 16, 0), NOW);
+            if st.tx.is_some() || error != Some(errno::ENOTRECOVERABLE) {
+                return TestResult::Fail("the transfer was not cancelled with ENOTRECOVERABLE");
+            }
+            let [(_, abort, _)] = actions.as_slice() else {
+                return TestResult::Fail("want exactly one frame, the abort");
+            };
+            let Some((_, pgn, dest, src)) = j1939_decode(abort) else {
+                return TestResult::Fail("the abort is not a J1939 frame");
+            };
+            let cm = if etp {
+                j1939::PGN_ETP_CM
+            } else {
+                j1939::PGN_TP_CM
+            };
+            if (pgn, dest, src) != (cm, PEER, LOCAL)
+                || abort.payload() != [0xff, 5, 0xff, 0xff, 0xff, 0x00, 0x23, 0x01]
+            {
+                return TestResult::Fail("the abort does not name the transfer and its reason");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/can", smoke_j1939_cts_for_packet_zero_cancels);
+
+    /// Clear-to-sends in range send what they grant, one past the end sends
+    /// nothing and leaves the transfer to time out, and a broadcast or a
+    /// transfer of the other type takes none.
+    fn smoke_j1939_cts_sends_the_granted_block() -> TestResult {
+        let mut st = state(false, false, 100);
+        let (actions, _, _, error) = j1939_offer(&mut st, IFINDEX, &cts(false, 2, 3), NOW);
+        let sequence: Vec<u8> = actions.iter().map(|(_, f, _)| f.payload()[0]).collect();
+        if sequence != [3, 4] || error.is_some() {
+            return TestResult::Fail("a grant of two packets from 3 did not send 3 and 4");
+        }
+        let (actions, _, _, _) = j1939_offer(&mut st, IFINDEX, &cts(false, 2, 200), NOW);
+        if !actions.is_empty() || st.tx.is_none() {
+            return TestResult::Fail("a grant past the last packet sent something");
+        }
+        let (_, error) = j1939_tick(&mut st, NOW + J1939_TP_TIMEOUT_NS, 0);
+        if st.tx.is_some() || error != Some(errno::ETIMEDOUT) {
+            return TestResult::Fail("a transfer with nothing left to send did not time out");
+        }
+        for (etp, bam) in [(true, false), (false, true)] {
+            let mut st = state(etp, bam, 1000);
+            for packet in [0, 1] {
+                let (actions, _, _, error) =
+                    j1939_offer(&mut st, IFINDEX, &cts(false, 16, packet), NOW);
+                if !actions.is_empty() || error.is_some() || st.tx.is_none() {
+                    return TestResult::Fail("a clear-to-send reached another kind of transfer");
+                }
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/can", smoke_j1939_cts_sends_the_granted_block);
+
+    /// `j1939_session_match`: requests-to-send from one address replace each
+    /// other, whatever message they announce.
+    fn smoke_j1939_one_receive_session_per_peer() -> TestResult {
+        let mut st = state(false, false, 100);
+        for i in 0..64u32 {
+            let pgn = PGN + (i << 8);
+            let mut payload = alloc::vec![0x10u8, 100, 0, 15, 0xff];
+            payload.extend_from_slice(&pgn.to_le_bytes()[..3]);
+            let rts = j1939_frame(j1939::PRIO_DEFAULT, j1939::PGN_TP_CM, LOCAL, PEER, &payload);
+            let (actions, _, _, _) = j1939_offer(&mut st, IFINDEX, &rts, NOW);
+            if actions.len() != 1 || !st.rx.iter().any(|s| s.pgn == pgn) {
+                return TestResult::Fail("a request-to-send was not answered");
+            }
+        }
+        if st.rx.len() != 1 {
+            return TestResult::Fail("one peer holds more than one receive session");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/can", smoke_j1939_one_receive_session_per_peer);
 }

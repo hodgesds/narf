@@ -539,7 +539,7 @@ fn smoke_ipout_icmp_echo_request_fragments() -> TestResult {
     run((|| {
         reset();
         let payload = pattern(4000);
-        let sock = crate::icmp_sock::icmp_echo_open();
+        let sock = crate::icmp_sock::icmp_echo_open().ok_or("no free echo identifier")?;
         let sent =
             crate::icmp_sock::icmp_echo_send(&sock, PEER, 7, &payload, IP_PMTUDISC_WANT, None);
         let frags = drain_ipv4();

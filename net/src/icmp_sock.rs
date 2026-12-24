@@ -16,9 +16,10 @@
 //! Two socket kinds:
 //!
 //! 1. **Echo socket** (`IcmpEchoSocket`): sends Echo Requests and
-//!    waits for the matching Echo Reply.  Identified by `(identifier, seq)`.
-//!    Mirrors the Linux `SOCK_DGRAM`/`IPPROTO_ICMP` ping socket
-//!    introduced by net.ipv4.ping_group_range.
+//!    receives the Echo Replies that carry its identifier.  Mirrors the
+//!    Linux `SOCK_DGRAM`/`IPPROTO_ICMP` ping socket introduced by
+//!    net.ipv4.ping_group_range: a request leaves no record, and the
+//!    unread replies are limited by the socket's receive buffer.
 //!
 //! 2. **Raw ICMP socket** (`IcmpRawSocket`): receives every ICMP
 //!    packet whose source IP matches an optional filter.
@@ -34,7 +35,7 @@ extern crate alloc;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU16, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -76,25 +77,35 @@ pub struct IcmpDatagram {
 
 // ── Echo socket ────────────────────────────────────────────────────
 
-/// Pending echo reply slot.
-#[derive(Debug)]
-pub(crate) struct PendingEcho {
-    #[allow(dead_code)]
-    pub(crate) identifier: u16,
-    pub(crate) seq: u16,
-    /// Destination recorded at transmit time. An Echo Reply is sourced by
-    /// that destination, so this is the peer address returned by the
-    /// userspace datagram socket without retaining a borrowed RX frame.
-    pub(crate) target: [u8; 4],
-    /// Echo Reply received (payload).
-    pub(crate) reply: Option<Vec<u8>>,
-    /// Transmit timestamp in nanoseconds (for RTT).
-    pub(crate) sent_ns: u64,
-    /// Receive timestamp in nanoseconds.
-    pub(crate) recv_ns: u64,
-    /// The reply's IP header and arrival device, for `ip_cmsg_recv`.
-    pub(crate) rx: Option<EchoRxMeta>,
+/// An Echo Reply on a socket's receive queue.
+#[derive(Clone, Debug)]
+struct EchoReply {
+    seq: u16,
+    /// The reply's source address (`ip_hdr(skb)->saddr`).
+    peer: [u8; 4],
+    payload: Vec<u8>,
+    /// Its IP header and arrival device, for `ip_cmsg_recv`.
+    rx: EchoRxMeta,
 }
+
+impl EchoReply {
+    /// `skb->truesize`: the ICMP message and the buffer's own cost.
+    fn truesize(&self) -> usize {
+        ICMP_ECHO_HDR_LEN + self.payload.len() + crate::raw_sock::SKB_TRUESIZE_OVERHEAD
+    }
+}
+
+/// `sk->sk_receive_queue` and what it is charged (`sk_rmem_alloc`).
+#[derive(Debug, Default)]
+struct EchoRxQueue {
+    replies: VecDeque<EchoReply>,
+    rmem: usize,
+}
+
+/// The Echo header in front of the payload.
+const ICMP_ECHO_HDR_LEN: usize = 8;
+/// `sysctl_rmem_default`: `sk_rcvbuf` of a new socket.
+const RMEM_DEFAULT: usize = 212_992;
 
 /// What `ping_recvmsg` → `ip_cmsg_recv` reports about an Echo Reply: its IP
 /// header's TTL and TOS (IP_TTL / IP_TOS), the device it arrived on and the
@@ -128,7 +139,9 @@ pub struct EchoSendOpts {
 pub struct IcmpEchoSocket {
     pub identifier: u16,
     pub net_ns_id: u64,
-    pending: IrqSafeSpinLock<VecDeque<PendingEcho>>,
+    rx: IrqSafeSpinLock<EchoRxQueue>,
+    /// `sk->sk_rcvbuf`.
+    rcvbuf: AtomicUsize,
     /// `ping_poll`: writable while the socket is live and readable once any
     /// matching Echo Reply is queued. This is intentionally a per-socket cell
     /// rather than the old global re-poll fallback so an ICMP reply wakes only
@@ -141,13 +154,19 @@ impl IcmpEchoSocket {
         Self {
             identifier: id,
             net_ns_id,
-            pending: IrqSafeSpinLock::new(VecDeque::new()),
+            rx: IrqSafeSpinLock::new(EchoRxQueue::default()),
+            rcvbuf: AtomicUsize::new(RMEM_DEFAULT),
             readiness: Readiness::new(crate::raw_sock::POLL_OUT),
         }
     }
 
-    fn sync_readiness(&self, pending: &VecDeque<PendingEcho>) {
-        let readable = pending.iter().any(|entry| entry.reply.is_some());
+    /// `sk->sk_rcvbuf`: the charge at which arriving replies are dropped.
+    pub fn set_rcvbuf(&self, rcvbuf: usize) {
+        self.rcvbuf.store(rcvbuf, Ordering::Relaxed);
+    }
+
+    fn sync_readiness(&self, rx: &EchoRxQueue) {
+        let readable = !rx.replies.is_empty();
         self.readiness.set(
             crate::raw_sock::POLL_OUT
                 | if readable {
@@ -172,12 +191,20 @@ impl IcmpEchoSocket {
     /// `ping_poll`'s live readiness mask.
     #[must_use]
     pub fn poll_mask(&self) -> u32 {
-        let pending = self.pending.lock();
         let mut mask = crate::raw_sock::POLL_OUT;
-        if pending.iter().any(|entry| entry.reply.is_some()) {
+        if !self.rx.lock().replies.is_empty() {
             mask |= crate::raw_sock::POLL_IN;
         }
         mask
+    }
+
+    /// Take the reply at `at` off the queue (`skb_free_datagram`: its charge
+    /// goes back).
+    fn take_reply(&self, rx: &mut EchoRxQueue, at: usize) -> Option<EchoReply> {
+        let reply = rx.replies.remove(at)?;
+        rx.rmem -= reply.truesize();
+        self.sync_readiness(rx);
+        Some(reply)
     }
 }
 
@@ -277,19 +304,27 @@ fn raw_socket_shard(net_ns_id: u64) -> &'static RawSocketShard {
 
 // ── Public API ─────────────────────────────────────────────────────
 
-/// Open a new ICMP echo socket. Returns the socket and its assigned
-/// identifier (to correlate replies). Mirrors Linux `ping_init_sock`
-/// (net/ipv4/ping.c:143).
-pub fn icmp_echo_open() -> Arc<IcmpEchoSocket> {
+/// Open a new ICMP echo socket in the initial namespace
+/// ([`icmp_echo_open_in`]).
+pub fn icmp_echo_open() -> Option<Arc<IcmpEchoSocket>> {
     icmp_echo_open_in(0)
 }
 
-pub fn icmp_echo_open_in(net_ns_id: u64) -> Arc<IcmpEchoSocket> {
+/// `ping_get_port` with no identifier asked for: a socket with one that is
+/// free in the namespace, or `None` when sockets hold all of them. Which
+/// errno that is depends on the call that needed the identifier: `bind`
+/// answers `EADDRINUSE`, a send or connect that binds by itself `EAGAIN`
+/// (`inet_autobind`).
+pub fn icmp_echo_open_in(net_ns_id: u64) -> Option<Arc<IcmpEchoSocket>> {
     // The u16 identifier eventually wraps.  Probe the owning shard until a
     // free `(namespace, identifier)` slot is found instead of letting an old
     // live socket steal another socket's Echo Reply.
     for _ in 0..=u16::MAX {
         let id = NEXT_ECHO_ID.fetch_add(1, Ordering::Relaxed);
+        if id == 0 {
+            // "avoid zero": 0 is a socket without an identifier.
+            continue;
+        }
         let key = (net_ns_id, id);
         let mut sockets = echo_socket_shard(net_ns_id, id).sockets.lock();
         if sockets.contains_key(&key) {
@@ -297,10 +332,9 @@ pub fn icmp_echo_open_in(net_ns_id: u64) -> Arc<IcmpEchoSocket> {
         }
         let sock = Arc::new(IcmpEchoSocket::new(net_ns_id, id));
         sockets.insert(key, sock.clone());
-        return sock;
+        return Some(sock);
     }
-
-    panic!("ICMP echo identifier space exhausted for network namespace");
+    None
 }
 
 /// Close an echo socket.
@@ -317,9 +351,8 @@ pub fn icmp_echo_close(sock: &Arc<IcmpEchoSocket>) {
     }
 }
 
-/// Send an ICMP Echo Request to `target` and record it as pending.
-/// Returns the assigned `seq` number. Call `icmp_echo_recv_reply` to
-/// collect the matching Echo Reply.
+/// Send an ICMP Echo Request to `target`. Call `icmp_echo_recv_reply` to
+/// collect the Echo Reply.
 ///
 /// `pmtudisc` is the socket's IP_MTU_DISCOVER mode and `inet_id` its
 /// `inet_id` counter when it is connected (see
@@ -471,24 +504,6 @@ pub fn icmp_echo_send_tstamped(
         return Ok(());
     }
 
-    // Publish the pending slot before submitting the frame.  A local peer or
-    // a fast virtio RX completion can otherwise deliver the Echo Reply before
-    // the old post-transmit insertion had a record to match.
-    let sent_ns = narf_scheduler::narf_time::monotonic_ns();
-    {
-        let mut pending = sock.pending.lock();
-        pending.push_back(PendingEcho {
-            identifier: sock.identifier,
-            seq,
-            target,
-            reply: None,
-            sent_ns,
-            recv_ns: 0,
-            rx: None,
-        });
-        sock.sync_readiness(&pending);
-    }
-
     if dst_mac.is_none() {
         let mut frame = frame.into_vec(&iface);
         let net_ns_id = sock.net_ns_id;
@@ -553,94 +568,55 @@ pub fn icmp_echo_send_tstamped(
             },
         )
     };
-    if let Err(e) = sent {
-        // Keep a reply if hardware reported failure after transmitting; only
-        // retract this still-pending request.  We do not hold this queue lock
-        // across the driver call above.
-        let mut pending = sock.pending.lock();
-        if let Some(index) = pending
-            .iter()
-            .position(|entry| entry.seq == seq && entry.sent_ns == sent_ns && entry.reply.is_none())
-        {
-            pending.remove(index);
-            sock.sync_readiness(&pending);
-        }
-        return Err(match e {
-            crate::ip_output::OutputError::MsgSize => IcmpError2::MsgTooLong,
-            crate::ip_output::OutputError::Output => IcmpError2::NoInterface,
-        });
-    }
-
-    Ok(())
+    sent.map_err(|e| match e {
+        crate::ip_output::OutputError::MsgSize => IcmpError2::MsgTooLong,
+        crate::ip_output::OutputError::Output => IcmpError2::NoInterface,
+    })
 }
 
-/// Poll for a completed Echo Reply for the given `seq`. Returns
-/// `Some((payload, rtt_ns))` if the reply has arrived, `None` otherwise.
-pub fn icmp_echo_poll_reply(sock: &Arc<IcmpEchoSocket>, seq: u16) -> Option<(Vec<u8>, u64)> {
-    let mut q = sock.pending.lock();
-    let index = q
-        .iter()
-        .position(|entry| entry.seq == seq && entry.reply.is_some())?;
-    let entry = q.get_mut(index)?;
-    let payload = entry.reply.take()?;
-    let rtt = entry.recv_ns.saturating_sub(entry.sent_ns);
-    sock.sync_readiness(&q);
-    Some((payload, rtt))
+/// Take the oldest Echo Reply with the given `seq`: its payload, or `None`
+/// while none has arrived.
+pub fn icmp_echo_poll_reply(sock: &Arc<IcmpEchoSocket>, seq: u16) -> Option<Vec<u8>> {
+    let mut rx = sock.rx.lock();
+    let at = rx.replies.iter().position(|reply| reply.seq == seq)?;
+    sock.take_reply(&mut rx, at).map(|reply| reply.payload)
 }
 
-/// Receive the next completed Echo Reply. The result has the original
-/// sequence number, peer address, payload and round-trip time. `peek` leaves
-/// the reply queued, as `recvmsg(MSG_PEEK)` requires.
+/// Receive the next Echo Reply: its sequence number, peer address and
+/// payload. `peek` leaves the reply queued, as `recvmsg(MSG_PEEK)` requires.
 pub fn icmp_echo_recv_reply(
     sock: &Arc<IcmpEchoSocket>,
     peek: bool,
-) -> Option<(u16, [u8; 4], Vec<u8>, u64)> {
-    icmp_echo_recv_reply_meta(sock, peek)
-        .map(|(seq, peer, payload, rtt, _meta)| (seq, peer, payload, rtt))
+) -> Option<(u16, [u8; 4], Vec<u8>)> {
+    icmp_echo_recv_reply_meta(sock, peek).map(|(seq, peer, payload, _meta)| (seq, peer, payload))
 }
 
 /// An Echo Reply as `icmp_echo_recv_reply_meta` returns it: sequence,
-/// peer, payload, round-trip time and what its IP header and arrival said.
-pub type EchoReplyMeta = (u16, [u8; 4], Vec<u8>, u64, EchoRxMeta);
+/// peer, payload and what its IP header and arrival said.
+pub type EchoReplyMeta = (u16, [u8; 4], Vec<u8>, EchoRxMeta);
 
 /// [`icmp_echo_recv_reply`] plus what the reply's IP header and arrival
 /// said ([`EchoRxMeta`]), for the receive control messages.
 pub fn icmp_echo_recv_reply_meta(sock: &Arc<IcmpEchoSocket>, peek: bool) -> Option<EchoReplyMeta> {
-    let mut q = sock.pending.lock();
-    let index = q.iter().position(|entry| entry.reply.is_some())?;
-    let entry = q.get_mut(index)?;
-    let payload = if peek {
-        entry.reply.clone()?
+    let mut rx = sock.rx.lock();
+    let reply = if peek {
+        rx.replies.front().cloned()?
     } else {
-        entry.reply.take()?
+        sock.take_reply(&mut rx, 0)?
     };
-    let result = (
-        entry.seq,
-        entry.target,
-        payload,
-        entry.recv_ns.saturating_sub(entry.sent_ns),
-        entry.rx.unwrap_or_default(),
-    );
-    if !peek {
-        sock.sync_readiness(&q);
-    }
-    Some(result)
+    Some((reply.seq, reply.peer, reply.payload, reply.rx))
 }
 
-/// Size of the next completed Echo Reply as exposed by a datagram socket:
+/// Size of the next Echo Reply as exposed by a datagram socket:
 /// the rebuilt 8-byte ICMP echo header followed by its payload. This is the
 /// `SIOCINQ`/`FIONREAD` probe and does not consume the reply.
 #[must_use]
 pub fn icmp_echo_next_reply_len(sock: &Arc<IcmpEchoSocket>) -> Option<usize> {
-    sock.pending
+    sock.rx
         .lock()
-        .iter()
-        .find_map(|entry| entry.reply.as_ref().map(|payload| 8 + payload.len()))
-}
-
-/// Remove all completed and timed-out pending echoes.
-pub fn icmp_echo_drain(sock: &Arc<IcmpEchoSocket>) {
-    sock.pending.lock().retain(|e| e.reply.is_none());
+        .replies
+        .front()
+        .map(|reply| ICMP_ECHO_HDR_LEN + reply.payload.len())
 }
 
 /// Open a raw ICMP socket. Receives all ICMP frames matching `filter`.
@@ -948,14 +924,15 @@ fn finish_output(
     Ok(())
 }
 
-fn handle_echo_reply(net_ns_id: u64, _src_ip: [u8; 4], icmp_body: &[u8], meta: EchoRxMeta) {
-    if icmp_body.len() < 8 {
+/// `ping_rcv`: queue an Echo Reply on the socket whose identifier it
+/// carries, or drop it when the queue is charged up to the socket's receive
+/// buffer (`sock_queue_rcv_skb`).
+fn handle_echo_reply(net_ns_id: u64, src_ip: [u8; 4], icmp_body: &[u8], meta: EchoRxMeta) {
+    if icmp_body.len() < ICMP_ECHO_HDR_LEN {
         return;
     }
     let identifier = u16::from_be_bytes([icmp_body[4], icmp_body[5]]);
     let seq = u16::from_be_bytes([icmp_body[6], icmp_body[7]]);
-    let payload = icmp_body[8..].to_vec();
-    let recv_ns = narf_scheduler::narf_time::monotonic_ns();
 
     // The registry guard only protects the map lookup.  Drop it before taking
     // the socket's queue lock so close/open and unrelated identifiers proceed
@@ -969,32 +946,27 @@ fn handle_echo_reply(net_ns_id: u64, _src_ip: [u8; 4], icmp_body: &[u8], meta: E
         return;
     };
 
-    let delivered = {
-        let mut q = sock.pending.lock();
-        let mut payload = Some(payload);
-        let mut delivered = false;
-        for entry in q.iter_mut() {
-            if entry.seq == seq && entry.reply.is_none() {
-                entry.reply = payload.take();
-                entry.recv_ns = recv_ns;
-                entry.rx = Some(EchoRxMeta {
-                    tstamp_ns: crate::sock_tstamp::now_real_ns(),
-                    hwtstamp_ns: crate::sock_tstamp::current_rx_hwtstamp(),
-                    ..meta
-                });
-                delivered = true;
-                break;
-            }
+    {
+        let mut rx = sock.rx.lock();
+        if rx.rmem >= sock.rcvbuf.load(Ordering::Relaxed) {
+            return;
         }
-        if delivered {
-            sock.sync_readiness(&q);
-        }
-        delivered
-    };
-    if delivered {
-        sock.readiness.notify(crate::raw_sock::POLL_IN);
-        crate::readiness::notify(0);
+        let reply = EchoReply {
+            seq,
+            peer: src_ip,
+            payload: icmp_body[ICMP_ECHO_HDR_LEN..].to_vec(),
+            rx: EchoRxMeta {
+                tstamp_ns: crate::sock_tstamp::now_real_ns(),
+                hwtstamp_ns: crate::sock_tstamp::current_rx_hwtstamp(),
+                ..meta
+            },
+        };
+        rx.rmem += reply.truesize();
+        rx.replies.push_back(reply);
+        sock.sync_readiness(&rx);
     }
+    sock.readiness.notify(crate::raw_sock::POLL_IN);
+    crate::readiness::notify(0);
 }
 
 /// Route an ICMP error message back to the socket that originated the
@@ -1134,49 +1106,33 @@ fn deliver_to_raw(net_ns_id: u64, src_ip: [u8; 4], icmp_type: u8, icmp_code: u8,
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
+/// An Echo Reply message to `id`.
+fn echo_reply_body(id: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
+    let mut body = alloc::vec![ICMP_ECHO_REPLY, 0, 0, 0];
+    body.extend_from_slice(&id.to_be_bytes());
+    body.extend_from_slice(&seq.to_be_bytes());
+    body.extend_from_slice(payload);
+    let cs = ip_checksum(&body);
+    body[2..4].copy_from_slice(&cs.to_be_bytes());
+    body
+}
+
 fn smoke_icmp_echo_send_recv_reply() -> TestResult {
     // Open an echo socket, inject a synthetic Echo Reply, and check
     // that `icmp_echo_poll_reply` returns it.
-    let sock = icmp_echo_open();
-    let id = sock.identifier;
+    let Some(sock) = icmp_echo_open() else {
+        return TestResult::Fail("no free echo identifier");
+    };
     let seq = 1u16;
-
-    // Pre-load a pending echo (normally done by icmp_echo_send but
-    // we skip ARP/iface here and inject the reply directly).
-    sock.pending
-        .lock()
-        .push_back(crate::icmp_sock::PendingEcho {
-            identifier: id,
-            seq,
-            target: [127, 0, 0, 1],
-            reply: None,
-            sent_ns: 1_000_000,
-            recv_ns: 0,
-            rx: None,
-        });
-
-    // Simulate receiving a reply: build a minimal ICMP Echo Reply body.
-    let mut icmp_body = [0u8; 8 + 4];
-    icmp_body[0] = ICMP_ECHO_REPLY;
-    icmp_body[1] = 0;
-    icmp_body[4..6].copy_from_slice(&id.to_be_bytes());
-    icmp_body[6..8].copy_from_slice(&seq.to_be_bytes());
-    icmp_body[8..12].copy_from_slice(b"pong");
-    // Compute checksum.
-    icmp_body[2] = 0;
-    icmp_body[3] = 0;
-    let cs = ip_checksum(&icmp_body);
-    icmp_body[2] = (cs >> 8) as u8;
-    icmp_body[3] = (cs & 0xFF) as u8;
-
+    let icmp_body = echo_reply_body(sock.identifier, seq, b"pong");
     handle_echo_reply(0, [10, 0, 0, 1], &icmp_body, EchoRxMeta::default());
 
     let result = icmp_echo_poll_reply(&sock, seq);
     icmp_echo_close(&sock);
 
     match result {
-        Some((payload, _rtt)) => {
-            if &payload == b"pong" {
+        Some(payload) => {
+            if payload == b"pong" {
                 TestResult::Pass
             } else {
                 TestResult::Fail("echo reply payload mismatch")
@@ -1187,9 +1143,109 @@ fn smoke_icmp_echo_send_recv_reply() -> TestResult {
 }
 kernel_test_in!("net/icmp", smoke_icmp_echo_send_recv_reply);
 
+/// Replies a program does not read stay within the socket's receive buffer,
+/// a read makes room again, and a reply that was read leaves nothing behind.
+fn smoke_icmp_echo_unread_replies_stay_within_rcvbuf() -> TestResult {
+    const RCVBUF: usize = 16 * 1024;
+    let Some(sock) = icmp_echo_open() else {
+        return TestResult::Fail("no free echo identifier");
+    };
+    sock.set_rcvbuf(RCVBUF);
+    let payload = [0x5a; 1000];
+    let reply = |seq: u16| {
+        let body = echo_reply_body(sock.identifier, seq, &payload);
+        handle_echo_reply(0, [10, 0, 0, 1], &body, EchoRxMeta::default());
+    };
+    for seq in 0..100 {
+        reply(seq);
+    }
+    let (queued, rmem) = {
+        let rx = sock.rx.lock();
+        (rx.replies.len(), rx.rmem)
+    };
+    // The oldest reply is kept; peeking leaves the charge as it is.
+    let peeked = icmp_echo_recv_reply(&sock, true).map(|(seq, _, _)| seq);
+    let first = icmp_echo_recv_reply(&sock, false);
+    reply(500);
+    let refilled = sock.rx.lock().replies.len();
+    let mut last = None;
+    while let Some((seq, _, _)) = icmp_echo_recv_reply(&sock, false) {
+        last = Some(seq);
+    }
+    let left = sock.rx.lock().rmem;
+    let mask = sock.poll_mask();
+    icmp_echo_close(&sock);
+
+    // `sk_rmem_alloc >= sk_rcvbuf` refuses a reply, so the last one accepted
+    // may pass the limit.
+    let each = ICMP_ECHO_HDR_LEN + payload.len() + crate::raw_sock::SKB_TRUESIZE_OVERHEAD;
+    if queued != RCVBUF.div_ceil(each) || rmem != queued * each {
+        return TestResult::Fail("unread echo replies were not limited by the receive buffer");
+    }
+    if peeked != Some(0) || first != Some((0, [10, 0, 0, 1], payload.to_vec())) {
+        return TestResult::Fail("the oldest echo reply was not the one read");
+    }
+    if refilled != queued || last != Some(500) {
+        return TestResult::Fail("reading a reply did not make room for another");
+    }
+    if left != 0 || mask & crate::raw_sock::POLL_IN != 0 {
+        return TestResult::Fail("a socket whose replies were read is still charged");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/icmp",
+    smoke_icmp_echo_unread_replies_stay_within_rcvbuf
+);
+
+/// A namespace whose sockets hold every echo identifier refuses another
+/// socket, other namespaces are not affected, and a closed socket's
+/// identifier can be had again.
+fn smoke_icmp_echo_identifiers_run_out() -> TestResult {
+    const NS: u64 = 0xEC_40;
+    let mut held = Vec::with_capacity(usize::from(u16::MAX));
+    while held.len() < usize::from(u16::MAX) {
+        match icmp_echo_open_in(NS) {
+            Some(sock) => held.push(sock),
+            None => break,
+        }
+    }
+    let filled = held.len();
+    let zero = held.iter().any(|sock| sock.identifier == 0);
+    let refused = icmp_echo_open_in(NS).is_none();
+    let other = icmp_echo_open_in(NS + 1);
+    let freed = held.pop().map(|sock| {
+        icmp_echo_close(&sock);
+        sock.identifier
+    });
+    let again = icmp_echo_open_in(NS);
+    let reused = again.as_ref().map(|sock| sock.identifier);
+    for sock in held.iter().chain(&again).chain(&other) {
+        icmp_echo_close(sock);
+    }
+    if filled != usize::from(u16::MAX) || zero {
+        return TestResult::Fail("a namespace does not have 65535 echo identifiers");
+    }
+    if !refused {
+        return TestResult::Fail("an echo socket without a free identifier was opened");
+    }
+    if other.is_none() {
+        return TestResult::Fail("one namespace used up another's echo identifiers");
+    }
+    if reused.is_none() || reused != freed {
+        return TestResult::Fail("a closed socket's echo identifier was not free again");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/icmp", smoke_icmp_echo_identifiers_run_out);
+
 fn smoke_icmp_echo_registry_shards_independent_identifiers() -> TestResult {
-    let first = icmp_echo_open_in(0xCAFE);
-    let second = icmp_echo_open_in(0xCAFE);
+    let Some(first) = icmp_echo_open_in(0xCAFE) else {
+        return TestResult::Fail("no free echo identifier");
+    };
+    let Some(second) = icmp_echo_open_in(0xCAFE) else {
+        return TestResult::Fail("no free echo identifier");
+    };
     let first_shard = echo_socket_shard(first.net_ns_id, first.identifier) as *const _;
     let second_shard = echo_socket_shard(second.net_ns_id, second.identifier) as *const _;
     icmp_echo_close(&first);

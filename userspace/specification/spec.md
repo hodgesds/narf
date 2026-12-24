@@ -3959,8 +3959,10 @@ endpoint rather than a UDP or raw-ICMP alias. Socket creation assigns a
 namespace-scoped echo identifier, returned in the `sin_port` field of local
 addresses. `sendto` accepts Echo Request datagrams, derives the wire
 identifier and checksum from that socket, and routes through the ICMP echo
-path; completed Echo Replies are returned as datagrams with their peer
-address. `MSG_PEEK`, readiness (`POLLIN` once a reply is queued and `POLLOUT`
+path; Echo Replies that carry the identifier are returned as datagrams with
+their peer address, and dropped while the unread ones fill `SO_RCVBUF`. When
+no identifier is free, bind(2) is `EADDRINUSE` and connect(2) and the send
+calls are `EAGAIN`. `MSG_PEEK`, readiness (`POLLIN` once a reply is queued and `POLLOUT`
 while live), `FIONREAD`, connect/disconnect, and shutdown use the same durable
 per-socket state. Other ICMP types and `listen`/`accept` are unsupported.
 

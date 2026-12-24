@@ -172,6 +172,9 @@ impl SocketFile {
                 if let Some(id) = self.kernel_tcb_id() {
                     let _ = narf_net::tcp::core::set_buffer_limits(id, None, Some(rcvbuf));
                 }
+                if let Some(echo) = self.icmp_echo_socket() {
+                    echo.set_rcvbuf(rcvbuf as usize);
+                }
                 OK
             }
             SO_OOBINLINE => {
