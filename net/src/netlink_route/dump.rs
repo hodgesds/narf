@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 
 use super::{
     build_error, build_newaddr, build_newaddr_v6, build_newlink, build_newneigh, build_newroute,
-    build_newroute_v6, build_newrule, build_newrule_fwmark, build_qdisc_messages,
+    build_newroute_v6, build_newrule, build_newrule_fwmark, build_qdisc_messages, build_route_v6,
     builtin_loopback_ipv6, enumerate_in, frame_message, ifindex_for_name_in, nlmsg_align,
     parse_hdr, push_rtattr, rta_align, LinkInfo, NeighInfo, AF_INET, AF_INET6, EAFNOSUPPORT,
     EINVAL, ENODEV, ENOENT, EOPNOTSUPP, NLMSGERR_ATTR_MSG, NLMSG_DONE, NLMSG_HDRLEN,
@@ -1401,21 +1401,35 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
             return Ok(());
         }
     }
-    // `rt6_dump_route`: RTM_F_PREFIX keeps only RTF_PREFIX_RT routes and
-    // RTM_F_CLONED only exceptions; NARF tracks neither.
-    if filter.flags & RTM_F_PREFIX != 0 || !filter.dump_routes {
+    // `rt6_dump_route`: RTM_F_PREFIX keeps only RTF_PREFIX_RT routes, which
+    // NARF does not track, and RTM_F_CLONED only exceptions: destinations
+    // that were redirected or have a path MTU of their own.
+    if filter.flags & RTM_F_PREFIX != 0 {
         return Ok(());
     }
     let flags = filter.entry_flags();
     let links = core::mem::take(&mut d.links);
-    for route in crate::ipv6::route::list_all() {
-        let Some(link) = links.iter().find(|link| link.name == route.iface) else {
-            continue;
-        };
-        if !filter.matches(route.protocol, RTN_UNICAST, link.ifindex) {
-            continue;
+    let link_of = |route: &crate::ipv6::route::Route| {
+        links
+            .iter()
+            .find(|link| link.name == route.iface)
+            .map(|link| link.ifindex)
+            .filter(|ifindex| filter.matches(route.protocol, RTN_UNICAST, *ifindex))
+    };
+    if filter.dump_routes {
+        for route in crate::ipv6::route::list_all_in(d.net_ns_id) {
+            if let Some(ifindex) = link_of(&route) {
+                d.push(build_newroute_v6(&route, ifindex, d.seq, 0), flags);
+            }
         }
-        d.push(build_newroute_v6(&route, link.ifindex, d.seq, 0), flags);
+    }
+    if filter.dump_exceptions {
+        for (route, mtu) in crate::ipv6::route::exceptions_in(d.net_ns_id) {
+            if let Some(ifindex) = link_of(&route) {
+                let message = build_route_v6(&route, RTM_F_CLONED, mtu, ifindex, d.seq, 0);
+                d.push(message, flags);
+            }
+        }
     }
     d.links = links;
     Ok(())

@@ -1141,11 +1141,15 @@ impl Grant {
         .await
     }
 }
-/// Bound normal-ACK immediate single-TID ADDBA request. No BA agreement is
+/// Bound normal-ACK single-TID ADDBA request. No BA agreement is
 /// created by the reply; its actual DMA/radio receipt is still mandatory.
+/// The status is that of `__ieee80211_start_rx_ba_session`: 38
+/// (`WLAN_STATUS_INVALID_QOS_PARAM`) for the delayed policy or an oversize
+/// buffer, else 37 (`WLAN_STATUS_REQUEST_DECLINED`).
 pub(super) fn decline(frame: &[u8], own: [u8; 6], ap: [u8; 6]) -> Option<Vec<u8>> {
-    if frame.len() != 33
-        || frame[..2] != [0xd0, 0]
+    if frame.len() < 33
+        || frame[0] != 0xd0
+        || frame[1] & !super::rx_ba::RESENT != 0
         || frame[4..10] != own
         || frame[10..16] != ap
         || frame[16..22] != ap
@@ -1155,14 +1159,17 @@ pub(super) fn decline(frame: &[u8], own: [u8; 6], ap: [u8; 6]) -> Option<Vec<u8>
         return None;
     }
     let parameter = u16::from_le_bytes([frame[27], frame[28]]);
-    if parameter & 2 == 0 || u16::from_le_bytes([frame[31], frame[32]]) & 15 != 0 {
-        return None;
-    }
+    let invalid = parameter & 2 == 0 || parameter >> 6 > super::rx_ba::MAX_BUF;
+    let status = if invalid && (parameter >> 2) & 15 < 8 {
+        38
+    } else {
+        37
+    };
     let mut out = alloc::vec![0xd0, 0, 0, 0];
     out.extend_from_slice(&ap);
     out.extend_from_slice(&own);
     out.extend_from_slice(&ap);
-    out.extend_from_slice(&[0, 0, 3, 1, frame[26], 37, 0]);
+    out.extend_from_slice(&[0, 0, 3, 1, frame[26], status, 0]);
     out.extend_from_slice(&((parameter & 0x3c) | 2).to_le_bytes());
     out.extend_from_slice(&[0, 0]);
     Some(out)

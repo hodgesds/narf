@@ -78,7 +78,18 @@ fn smoke_netfilter_nft_table_mutation_requires_authority() -> TestResult {
         return TestResult::Fail("unauthorized nft mutation was not denied");
     }
     let admin = NetfilterAdminHandle::mint(901, NetfilterRights::RULESET);
-    let allowed = crate::netlink_netfilter::build_replies_authorized(901, &request, Some(&admin))
+    // `NFNL_MSG_BATCH_BEGIN` and `END`, for nftables.
+    let mark = |kind: u16| {
+        let mut message = alloc::vec::Vec::new();
+        message.extend_from_slice(&20u32.to_ne_bytes());
+        message.extend_from_slice(&kind.to_ne_bytes());
+        message.extend_from_slice(&1u16.to_ne_bytes());
+        message.extend_from_slice(&[0; 8]);
+        message.extend_from_slice(&[0, 0, 0, 10]);
+        message
+    };
+    let batch = [mark(0x10), request, mark(0x11)].concat();
+    let allowed = crate::netlink_netfilter::build_replies_authorized(901, &batch, Some(&admin))
         .expect("authorized nft request");
     if i32::from_ne_bytes(allowed[0][16..20].try_into().unwrap()) != 0 {
         return TestResult::Fail("authorized nft mutation failed");
@@ -9493,6 +9504,41 @@ fn smoke_packet_memberships_reference_the_device() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/raw", smoke_packet_memberships_reference_the_device);
+
+/// A device that leaves while a membership on it is being added: -ENODEV, and
+/// the socket keeps no entry for a device that nobody will flush.
+fn smoke_packet_membership_on_a_device_that_leaves() -> TestResult {
+    use crate::raw_sock::{NetDev, PacketMreq, ETH_P_ALL, MAX_ADDR_LEN, SOCK_RAW};
+    let name = crate::iface::register("nrfm%d", [0x02, 0, 0, 0, 0xbe, 2], |_, _| Ok(()));
+    let Some(found) = crate::iface::lookup(&name) else {
+        return TestResult::Fail("test interface is not registered");
+    };
+    // `packet_dev_mc` accepts a type it does not know and does nothing for
+    // it, so the device is not missed before the entry is on the list.
+    let mreq = PacketMreq {
+        ifindex: found.ifindex as i32,
+        mr_type: 9,
+        alen: 0,
+        addr: [0; MAX_ADDR_LEN],
+    };
+    let sock = packet_open(SOCK_RAW, ETH_P_ALL);
+    let present = sock.mc_add(&mreq);
+    let listed = sock.__memberships_for_test();
+    sock.mc_drop(&mreq);
+    let dropped = sock.__memberships_for_test();
+    crate::iface::unregister(&name);
+    let gone = sock.mc_add_on(&NetDev::from_snapshot(&found), &mreq);
+    let left = sock.__memberships_for_test();
+    sock.release();
+    if present.is_err() || (listed, dropped) != (1, 0) {
+        return TestResult::Fail("a membership on a present device");
+    }
+    if gone != Err(crate::raw_sock::errno::ENODEV) || left != 0 {
+        return TestResult::Fail("a membership on a device that left");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/raw", smoke_packet_membership_on_a_device_that_leaves);
 
 type CbpfInsn = (u16, u8, u8, u32);
 

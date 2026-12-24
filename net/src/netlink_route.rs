@@ -696,6 +696,20 @@ fn build_newroute_v6(
     seq: u32,
     pid: u32,
 ) -> Vec<u8> {
+    build_route_v6(route, 0, None, ifindex, seq, pid)
+}
+
+/// `rt6_fill_node`: `route` with `rtm_flags` and, if it has one, its own MTU.
+fn build_route_v6(
+    route: &crate::ipv6::route::Route,
+    rtm_flags: u32,
+    mtu: Option<u32>,
+    ifindex: u32,
+    seq: u32,
+    pid: u32,
+) -> Vec<u8> {
+    const RTA_METRICS: u16 = 8;
+    const RTAX_MTU: u16 = 2;
     let mut body = Vec::new();
     body.push(AF_INET6);
     body.push(route.prefix_len);
@@ -704,9 +718,14 @@ fn build_newroute_v6(
     body.push(route.protocol); // `rtm_protocol = rt->fib6_protocol`
     body.push(0);
     body.push(RTN_UNICAST);
-    body.extend_from_slice(&0u32.to_ne_bytes());
+    body.extend_from_slice(&rtm_flags.to_ne_bytes());
     if route.prefix_len != 0 {
         push_rtattr(&mut body, RTA_DST, &route.prefix);
+    }
+    if let Some(mtu) = mtu {
+        let mut metrics = Vec::new();
+        push_rtattr(&mut metrics, RTAX_MTU, &mtu.to_ne_bytes());
+        push_rtattr(&mut body, RTA_METRICS, &metrics);
     }
     push_rtattr(&mut body, RTA_OIF, &ifindex.to_ne_bytes());
     if let Some(gateway) = route.gateway {

@@ -471,7 +471,7 @@ impl Mt76Iface {
 
     /// One station packet step: a queued TX frame and up to a batch of
     /// received frames. Returns the frames moved, or `None` when the owner
-    /// was busy.
+    /// was busy or control work is due, so that the caller polls again soon.
     fn station_step(&self) -> Result<Option<u32>, WirelessError> {
         if !self.link_up() {
             return Ok(Some(0));
@@ -509,6 +509,7 @@ impl Mt76Iface {
             }
         }
         let moved = u32::from(step.transmitted) + step.received.len() as u32;
+        let again = step.again && moved == 0;
         deliver_received_batch(
             step,
             |epoch| self.receive_current(epoch),
@@ -537,7 +538,7 @@ impl Mt76Iface {
                 Ok(())
             },
         )?;
-        Ok(Some(moved))
+        Ok((!again).then_some(moved))
     }
 
     fn receive_current(&self, epoch: u64) -> Result<bool, WirelessError> {

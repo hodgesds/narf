@@ -352,8 +352,8 @@ pub unsafe fn read_tcr_el1() -> u64 {
 /// doesn't enable by default.
 ///
 /// # Safety
-/// On CPUs without MTE (ID_AA64PFR1_EL1.MTE == 0), this raises #UD.
-/// Callers must gate on `Features::probe().mte > 0`.
+/// On CPUs below MTE level 2 (ID_AA64PFR1_EL1.MTE < 2), this raises #UD.
+/// Callers must gate on `Features::probe().mte >= 2`.
 #[inline]
 pub unsafe fn write_gcr_el1(value: u64) {
     compiler_fence(Ordering::SeqCst);

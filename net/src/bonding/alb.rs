@@ -679,7 +679,7 @@ fn rlb_teach_disabled_mac_on_primary(bond: &BondDev, mac: [u8; 6]) {
         s.alb.promisc_timeout = 0;
         s.curr_active
     };
-    let _ = bond_sync_rx_mode(bond);
+    bond_sync_rx_mode(bond);
     send_learning_packets(bond, active, mac, true);
 }
 
@@ -1148,7 +1148,7 @@ pub(super) fn bond_alb_monitor(bond: &Arc<BondDev>) -> Option<u64> {
                 s.alb.primary_is_promisc = false;
             }
         }
-        let _ = bond_sync_rx_mode(bond);
+        bond_sync_rx_mode(bond);
     }
     let devs = slave_devs(bond);
     let mut frames = Frames::new();

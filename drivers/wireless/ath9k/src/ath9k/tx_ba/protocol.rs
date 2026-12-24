@@ -67,6 +67,8 @@ pub(in crate::ath9k) struct Owner {
     session: Option<Session>,
     flight: Option<Flight>,
     recovery: Option<u16>,
+    /// The last BAR got no ACK.
+    bar_again: bool,
     bar: Option<Bar>,
     delba: Option<Delba>,
     disabled: bool,
@@ -104,6 +106,7 @@ impl Owner {
             session: None,
             flight: None,
             recovery: None,
+            bar_again: false,
             bar: None,
             delba: None,
             disabled: false,
@@ -153,11 +156,18 @@ impl Owner {
         epoch: u64,
     ) -> Result<Option<Action>, Error> {
         self.grant.check()?;
-        if let Some(p) = &self.proposal {
-            if now >= p.deadline {
-                return Err(Error::Timeout);
+        if let Some(p) = &mut self.proposal {
+            if now < p.deadline {
+                return Ok(None);
             }
-            return Ok(None);
+            if !p.receipt {
+                // `request_delivered` sends the DELBA.
+                p.cancelled = true;
+                return Ok(None);
+            }
+            // `sta_addba_resp_timer_expired`: no answer stops the session, not
+            // the link.
+            self.begin_delba(37)?;
         }
         if let Some(b) = &self.bar {
             if now >= b.deadline {
@@ -254,8 +264,10 @@ impl Owner {
         now: u64,
         epoch: u64,
     ) -> Result<bool, Error> {
-        if b.len() != 33
-            || b[..2] != [0xd0, 0]
+        // Elements, such as ADDBA Extension, may follow the fixed fields.
+        if b.len() < 33
+            || b[0] != 0xd0
+            || b[1] & !crate::ath9k::rx_ba::RESENT != 0
             || b[4..10] != own
             || b[10..16] != ap
             || b[16..22] != ap
@@ -272,7 +284,8 @@ impl Owner {
         }
         let parameter = u16::from_le_bytes([b[29], b[30]]);
         let status = u16::from_le_bytes([b[27], b[28]]);
-        if parameter & 0x3f != 2 {
+        // Bit 0 permits A-MSDUs, which this sender does not put in an A-MPDU.
+        if parameter & 0x3e != 2 {
             return Ok(true);
         }
         if status != 0 {
@@ -477,6 +490,9 @@ impl Owner {
                 let s = self.session.as_mut().ok_or(Error::State)?;
                 s.head = f.end;
                 s.last = now;
+                if core::mem::take(&mut self.bar_again) {
+                    self.recovery = Some(f.end);
+                }
             }
         }
         Ok(())
@@ -496,6 +512,9 @@ impl Owner {
                 }
                 s.head = (seq + 1) & 4095;
                 s.last = now;
+                if core::mem::take(&mut self.bar_again) {
+                    self.recovery = Some(s.head);
+                }
             } else {
                 self.recovery = Some((seq + 1) & 4095);
             }
@@ -512,6 +531,11 @@ impl Owner {
             b.receipt = true;
         }
         Ok(())
+    }
+    /// `ieee80211_set_bar_pending`: go on with data, and send another BAR once
+    /// the peer has acknowledged a frame of this TID (`ieee80211_check_pending_bar`).
+    pub(in crate::ath9k) fn bar_unacknowledged(&mut self) {
+        self.bar_again = true;
     }
     pub(in crate::ath9k) fn progress_bar(&mut self, now: u64) -> Result<(), Error> {
         if self.bar.as_ref().is_some_and(|b| now >= b.deadline) {
@@ -572,8 +596,9 @@ impl Owner {
         }
     }
     pub(in crate::ath9k) fn peer_delba(&mut self, b: &[u8], own: [u8; 6], ap: [u8; 6]) -> bool {
-        if b.len() != 30
-            || b[..2] != [0xd0, 0]
+        if b.len() < 30
+            || b[0] != 0xd0
+            || b[1] & !crate::ath9k::rx_ba::RESENT != 0
             || b[4..10] != own
             || b[10..16] != ap
             || b[16..22] != ap
@@ -592,6 +617,7 @@ impl Owner {
         self.flight = None;
         self.bar = None;
         self.recovery = None;
+        self.bar_again = false;
         self.delba = None;
         self.disabled = true;
     }

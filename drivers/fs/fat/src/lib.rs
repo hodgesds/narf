@@ -107,8 +107,8 @@ use narf_lib::id::DomainId;
 /// a thin newtype.
 ///
 /// Failure modes:
-/// - `FsError::Unsupported` — the BPB on sector 0 doesn't have the
-///   `0xAA55` signature (i.e. not a FAT volume).
+/// - `FsError::InvalidData` — sector 0 holds no BPB of a FAT volume
+///   (`Bpb::is_valid`).
 /// - `FsError::Io(_)` — the underlying `BlockDevice::submit` returned
 ///   an error before the mount could read enough sectors.
 /// - `FsError::PermissionDenied` — `authority` is revoked or the

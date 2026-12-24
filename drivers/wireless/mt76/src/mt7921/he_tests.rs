@@ -328,6 +328,7 @@ fn windows() -> Result<(), &'static str> {
             || frames[0].1.get(80..82) != Some(window.to_le_bytes().as_slice())
             || frames[1].1.get(66..68) != Some(window.to_le_bytes().as_slice())
             || frames[2].1.get(29..31) != Some(field.as_slice())
+            || frames[2].1.get(33..) != Some(&[159, 1, 1][..])
         {
             return Err("HE recipient window in WTBL/STA_REC_BA/ADDBA response");
         }

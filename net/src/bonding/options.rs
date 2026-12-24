@@ -446,7 +446,7 @@ fn set_value(bond: &Arc<BondDev>, id: Opt, val: u64) -> Result<(), i32> {
         Opt::ArpValidate => {
             bond.state.lock().params.arp_validate = word;
             // The backup slaves' solicited-node groups.
-            let _ = bond_sync_rx_mode(bond);
+            bond_sync_rx_mode(bond);
         }
         Opt::LacpActive | Opt::LacpRate => {
             let mut s = bond.state.lock();
@@ -526,7 +526,7 @@ fn miimon_set(bond: &Arc<BondDev>, miimon: u32) {
         (s.open, arp_off)
     };
     if arp_off {
-        let _ = bond_sync_rx_mode(bond);
+        bond_sync_rx_mode(bond);
     }
     if open {
         monitor::cancel_mii_work(bond);
@@ -665,7 +665,7 @@ fn ns_ip6_target_set(bond: &BondDev, target: [u8; 16]) -> Result<(), i32> {
         s.params.ns_targets.push(target);
         arp::target_set(s, slot);
     }
-    let _ = bond_sync_rx_mode(bond);
+    bond_sync_rx_mode(bond);
     Ok(())
 }
 

@@ -1064,7 +1064,12 @@ static NAMELESS_WATCHED: AtomicBool = AtomicBool::new(false);
 /// that the file is opened, read and closed as well.
 fn nameless_key(file: &dyn FileOps) -> Option<String> {
     let key = file.inode_key();
-    let dev = file.inode_attrs().dev;
+    // An overlay's key has the layer's in it, and the file has another `st_dev` once
+    // it was copied up.
+    let dev = match key.dev {
+        0 => file.inode_attrs().dev,
+        _ => 0,
+    };
     (key.ino != 0).then(|| alloc::format!("\0{dev}:{}:{}:{}", key.dev, key.space, key.ino))
 }
 

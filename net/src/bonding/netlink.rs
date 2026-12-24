@@ -226,7 +226,7 @@ fn changelink(bond: &Arc<BondDev>, tb: &Tb<'_>) -> Result<(), i32> {
             s.params.ns_targets.clear();
             arp::targets_forget(&mut s);
         }
-        let _ = bond_sync_rx_mode(bond);
+        bond_sync_rx_mode(bond);
         for_each_attr(nest, |_, v| {
             let addr = v.get(..16).and_then(|v| <[u8; 16]>::try_from(v).ok());
             let Some(addr) = addr else {

@@ -16,6 +16,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -23,6 +24,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::bonding;
 use crate::iface;
 use crate::netlink_route::link_ops::{rtnl_link_ops_get, LinkReq};
+use crate::rx_mode::BusyDriver;
 
 const BOND: &str = "bondt0";
 const S0: &str = "bondts0";
@@ -3041,3 +3043,113 @@ fn smoke_bond_rx_mode_does_not_wait_for_rtnl() -> TestResult {
     })())
 }
 kernel_test_in!("net/bonding", smoke_bond_rx_mode_does_not_wait_for_rtnl);
+
+/// How many references device `ifindex` has on `addr`.
+fn addr_refs(ifindex: u32, addr: [u8; 6]) -> u32 {
+    let addrs = iface::dev_hw_addrs(0, ifindex);
+    let entry = addrs.iter().find(|a| a.addr == addr);
+    entry.map_or(0, |a| a.refcount)
+}
+
+/// A slave's driver during whose first change to an MTU of 1400 the bond
+/// joins [`JOINED`].
+#[derive(Debug)]
+struct JoinsBond(AtomicBool);
+const JOINED: [u8; 6] = [0x33, 0x33, 0, 0, 0, 0x7a];
+impl iface::DeviceControl for JoinsBond {
+    fn configure(&self, config: &iface::DeviceConfig) -> Result<(), i32> {
+        if config.mtu == 1400 && !self.0.swap(true, Ordering::Relaxed) {
+            let bond = iface::ifindex_of(BOND).ok_or(19)?;
+            iface::dev_hw_addr_add(0, bond, JOINED, false)?;
+        }
+        Ok(())
+    }
+}
+
+/// An address that the bond joins while its MTU is being changed (a router
+/// advertisement comes in meanwhile) is not refused; the slave gets it after.
+fn smoke_bond_joins_a_group_during_an_mtu_change() -> TestResult {
+    result((|| {
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        let driver = alloc::sync::Arc::new(JoinsBond(AtomicBool::new(false)));
+        iface::set_device_control(S0, driver.clone());
+        enslave_and_up()?;
+        let bond = iface::ifindex_of(BOND).ok_or("bond gone")?;
+        let slave = iface::ifindex_of(S0).ok_or("s0 gone")?;
+        iface::try_set_mtu(BOND, 1400).map_err(|_| "the MTU or the group was refused")?;
+        if !driver.0.load(Ordering::Relaxed) {
+            return Err("the slave's MTU was not changed");
+        }
+        if [BOND, S0, S1].map(|n| iface::lookup(n).map(|d| d.mtu)) != [Some(1400); 3] {
+            return Err("the MTU is not on the bond and its slaves");
+        }
+        if addr_refs(bond, JOINED) != 1 {
+            return Err("the bond lost the group");
+        }
+        if !crate::rx_mode::__run_for_test() || addr_refs(slave, JOINED) != 1 {
+            return Err("the slave did not get the group");
+        }
+        iface::dev_hw_addr_del(0, bond, JOINED, false).map_err(|_| "leave")?;
+        // The work may have rtnl just now.
+        if !crate::rx_mode::__run_for_test() || addr_refs(slave, JOINED) != 0 {
+            return Err("the slave kept the group");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_joins_a_group_during_an_mtu_change);
+
+/// A slave that is in the middle of another change when the bond's receive
+/// mode changes gets the change later, and keeps no address that the bond
+/// gave up: not after a failover, and not after its release.
+fn smoke_bond_busy_slave_gets_the_receive_mode_later() -> TestResult {
+    result((|| {
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        let driver = [0, 1].map(|_| alloc::sync::Arc::new(BusyDriver::default()));
+        iface::set_device_control(S0, driver[0].clone());
+        iface::set_device_control(S1, driver[1].clone());
+        enslave_and_up()?;
+        let index = |name: &str| iface::ifindex_of(name).ok_or("a device is gone");
+        let (bond, s0, s1) = (index(BOND)?, index(S0)?, index(S1)?);
+        // The slave refused once, and the mode was passed on after that.
+        let passed_on = |slave: usize| {
+            driver[slave].0.load(Ordering::Relaxed) == 0 && crate::rx_mode::__run_for_test()
+        };
+
+        driver[0].0.store(1, Ordering::Relaxed);
+        iface::dev_hw_addr_add(0, bond, JOINED, false).map_err(|_| "join")?;
+        if !passed_on(0) || addr_refs(s0, JOINED) != 1 {
+            return Err("a busy slave did not get the group later");
+        }
+        driver[0].0.store(1, Ordering::Relaxed);
+        iface::dev_hw_addr_del(0, bond, JOINED, false).map_err(|_| "leave")?;
+        if !passed_on(0) || addr_refs(s0, JOINED) != 0 {
+            return Err("a busy slave kept the group");
+        }
+
+        iface::dev_hw_addr_add(0, bond, JOINED, false).map_err(|_| "join again")?;
+        if !passed_on(0) || addr_refs(s0, JOINED) != 1 {
+            return Err("the slave did not get the group again");
+        }
+        driver[0].0.store(1, Ordering::Relaxed);
+        carrier(S0, false);
+        poll(1)?;
+        if !passed_on(0) || (addr_refs(s0, JOINED), addr_refs(s1, JOINED)) != (0, 1) {
+            return Err("the group did not move with the active slave");
+        }
+
+        driver[1].0.store(3, Ordering::Relaxed);
+        bonding::release_slave(BOND, S1).map_err(|_| "release s1")?;
+        if driver[1].0.load(Ordering::Relaxed) != 0 || addr_refs(s1, JOINED) != 0 {
+            return Err("a slave released while busy kept the group");
+        }
+        if iface::lookup(S1).map(|d| d.mac) != Some(MAC1) {
+            return Err("the released slave did not get its address back");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!(
+    "net/bonding",
+    smoke_bond_busy_slave_gets_the_receive_mode_later
+);

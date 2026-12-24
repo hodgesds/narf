@@ -120,7 +120,8 @@ pub trait DeviceControl: core::fmt::Debug + Send + Sync {
     /// `rtnl_lock`. The MTU and address setters then take it before the
     /// transaction starts. A receive mode is configured without it, from the
     /// receive path or with a lock held, so `configure` must not wait for it
-    /// (see [`crate::rx_mode`]).
+    /// (see [`crate::rx_mode`]). One that changes while the device is being
+    /// configured is kept and passed on later.
     fn configures_under_rtnl(&self) -> bool {
         false
     }
@@ -2436,7 +2437,7 @@ pub(crate) fn dev_change_net_namespace(name: &str, net_ns_id: u64) -> Result<(),
     if let Some(closed) = lookup(name) {
         nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, &closed);
     }
-    let _ = configure_device(
+    let _ = configure_rx_mode(
         |e| e.name == name,
         |e| {
             e.hw_addrs.clear();
@@ -4215,13 +4216,35 @@ pub(crate) fn netif_rx_mode_sync(ifindex: u32) -> Result<(), i32> {
     configure_device(|e| e.ifindex == ifindex, |_| Ok(()))
 }
 
-/// Change a device through its [`DeviceControl`], if it has one: `change`
-/// works on a copy of the entry, the driver is given the result, and what
-/// `change` changed is committed. The rest of the entry may have changed
-/// meanwhile and stays.
+/// Change a device's MTU, address or queue length through its
+/// [`DeviceControl`], if it has one: `change` works on a copy of the entry,
+/// the driver is given the result, and what `change` changed is committed.
+/// The rest of the entry may have changed meanwhile and stays.
 fn configure_device(
     select: impl Fn(&NetIfaceEntry) -> bool,
-    change: impl FnOnce(&mut NetIfaceEntry) -> Result<(), i32>,
+    change: impl Fn(&mut NetIfaceEntry) -> Result<(), i32>,
+) -> Result<(), i32> {
+    configure(select, change, false)
+}
+
+/// Change a device's receive mode (promiscuity, allmulti, address lists) as
+/// [`configure_device`] does. `change` is applied to the entry again at the
+/// commit, on top of what others did to the mode meanwhile. A device that is
+/// configured under rtnl does not refuse the change while it is busy, which
+/// may be for long (it waits for rtnl or its lower devices): the entry takes
+/// it, and [`crate::rx_mode`] tells the device.
+fn configure_rx_mode(
+    select: impl Fn(&NetIfaceEntry) -> bool,
+    change: impl Fn(&mut NetIfaceEntry) -> Result<(), i32>,
+) -> Result<(), i32> {
+    configure(select, change, true)
+}
+
+/// [`configure_device`], or with `rx_mode` [`configure_rx_mode`].
+fn configure(
+    select: impl Fn(&NetIfaceEntry) -> bool,
+    change: impl Fn(&mut NetIfaceEntry) -> Result<(), i32>,
+    rx_mode: bool,
 ) -> Result<(), i32> {
     const ENODEV: i32 = 19;
     const EBUSY: i32 = 16;
@@ -4250,7 +4273,20 @@ fn configure_device(
     // callback. A reentrant or concurrent mutation returns EBUSY.
     let _busy = if let Some(c) = &control {
         if c.busy.swap(true, core::sync::atomic::Ordering::Acquire) {
-            return Err(EBUSY);
+            if !rx_mode || !c.ops.configures_under_rtnl() {
+                return Err(EBUSY);
+            }
+            let ifindex = {
+                let mut g = IFACES.lock();
+                let e = g
+                    .as_mut()
+                    .and_then(|v| v.iter_mut().find(|e| select(e)))
+                    .ok_or(ENODEV)?;
+                change(e)?;
+                e.ifindex
+            };
+            crate::rx_mode::defer(ifindex, 1);
+            return Ok(());
         }
         Some(ControlGuard(c.clone()))
     } else {
@@ -4273,8 +4309,6 @@ fn configure_device(
     }
     let (mac, mtu, tx_queue_len) = (proposed.mac, proposed.mtu, proposed.tx_queue_len);
     let addr_assign_type = proposed.addr_assign_type;
-    let (promiscuity, allmulti) = (proposed.promiscuity, proposed.allmulti);
-    let hw_addrs = proposed.hw_addrs.clone();
     change(&mut proposed)?;
     let new_mac = proposed.mac != mac;
     if let Some(c) = &control {
@@ -4300,8 +4334,13 @@ fn configure_device(
     if !same_owner || entry.ifindex != proposed.ifindex {
         return Err(ENODEV);
     }
-    if new_mac {
+    if rx_mode {
+        return change(entry);
+    }
+    if new_mac && entry.mac != proposed.mac {
         entry.mac = proposed.mac;
+        // What was admitted for the old address is over (`native_identity`).
+        entry.ownership_epoch = proposed.ownership_epoch;
     }
     if proposed.mtu != mtu {
         entry.mtu = proposed.mtu;
@@ -4309,17 +4348,8 @@ fn configure_device(
     if proposed.addr_assign_type != addr_assign_type {
         entry.addr_assign_type = proposed.addr_assign_type;
     }
-    if proposed.promiscuity != promiscuity {
-        entry.promiscuity = proposed.promiscuity;
-    }
-    if proposed.allmulti != allmulti {
-        entry.allmulti = proposed.allmulti;
-    }
     if proposed.tx_queue_len != tx_queue_len {
         entry.tx_queue_len = proposed.tx_queue_len;
-    }
-    if proposed.hw_addrs != hw_addrs {
-        entry.hw_addrs = proposed.hw_addrs;
     }
     Ok(())
 }
@@ -4329,7 +4359,7 @@ fn configure_device(
 /// Drivers with a DeviceControl hook apply hardware filters before the
 /// reference count and IFF_PROMISC metadata change.
 pub fn dev_set_promiscuity(net_ns_id: u64, ifindex: u32, inc: i32) -> Result<(), i32> {
-    configure_device(
+    configure_rx_mode(
         |e| e.net_ns_id == net_ns_id && e.ifindex == ifindex,
         |e| {
             let next = e.promiscuity.wrapping_add_signed(inc);
@@ -4346,7 +4376,7 @@ pub fn dev_set_promiscuity(net_ns_id: u64, ifindex: u32, inc: i32) -> Result<(),
 /// `dev_set_allmulti(dev, inc)`; see [`dev_set_promiscuity`] for the
 /// receive-mode hardware transaction.
 pub fn dev_set_allmulti(net_ns_id: u64, ifindex: u32, inc: i32) -> Result<(), i32> {
-    configure_device(
+    configure_rx_mode(
         |e| e.net_ns_id == net_ns_id && e.ifindex == ifindex,
         |e| {
             let next = e.allmulti.wrapping_add_signed(inc);
@@ -4366,7 +4396,7 @@ pub fn dev_hw_addr_add(
     addr: [u8; 6],
     unicast: bool,
 ) -> Result<(), i32> {
-    configure_device(
+    configure_rx_mode(
         |e| e.net_ns_id == net_ns_id && e.ifindex == ifindex,
         |e| {
             match e
@@ -4393,7 +4423,7 @@ pub fn dev_hw_addr_del(
     addr: [u8; 6],
     unicast: bool,
 ) -> Result<(), i32> {
-    configure_device(
+    configure_rx_mode(
         |e| e.net_ns_id == net_ns_id && e.ifindex == ifindex,
         |e| {
             let Some(pos) = e
@@ -6013,8 +6043,14 @@ mod device_control_tests {
             return TestResult::Fail("reentrant control transaction was not rejected");
         }
         let mac = [2, 0, 0, 0, 0, 2];
+        let epoch = || lookup(&name).unwrap().ownership_epoch;
+        let before = epoch();
         if !set_mac(&name, mac) || model.observed.lock().as_ref().unwrap().mac != mac {
             return TestResult::Fail("MAC change bypassed driver");
+        }
+        let after = epoch();
+        if after == before || !set_mtu(&name, 1500) || epoch() != after {
+            return TestResult::Fail("the ownership epoch does not follow the address");
         }
         let index = lookup(&name).unwrap().ifindex;
         if dev_set_promiscuity(0, index, 1).is_err()
@@ -6086,4 +6122,76 @@ mod device_control_tests {
         "net/iface",
         smoke_iface_device_control_commits_its_own_change
     );
+
+    const FIRST: [u8; 6] = [0x33, 0x33, 0, 0, 0, 0x51];
+    const SECOND: [u8; 6] = [0x33, 0x33, 0, 0, 0, 0x52];
+
+    /// A device configured under rtnl whose receive mode changes while it is
+    /// being configured: the first call adds [`SECOND`].
+    #[derive(Debug)]
+    struct JoinsMeanwhile {
+        ifindex: u32,
+        joined: IrqSafeSpinLock<Option<Result<(), i32>>>,
+        /// The addresses of the last call.
+        seen: IrqSafeSpinLock<Vec<[u8; 6]>>,
+    }
+    impl DeviceControl for JoinsMeanwhile {
+        fn configures_under_rtnl(&self) -> bool {
+            true
+        }
+        fn configure(&self, config: &DeviceConfig) -> Result<(), i32> {
+            *self.seen.lock() = config.addresses.iter().map(|a| a.addr).collect();
+            let first = self.joined.lock().is_none();
+            if first {
+                let joined = dev_hw_addr_add(0, self.ifindex, SECOND, false);
+                *self.joined.lock() = Some(joined);
+            }
+            Ok(())
+        }
+    }
+
+    /// A receive mode that changes while the device is being configured is
+    /// not refused and not lost, neither to a change of the mode that commits
+    /// after it nor to one of the MTU, and the device is told.
+    fn smoke_iface_rx_mode_changes_while_configured() -> TestResult {
+        let run = |mtu: bool| {
+            let name = register("ctl-test%d", [2, 0, 0, 0, 0, 1], send);
+            let ifindex = ifindex_of(&name).unwrap_or(0);
+            let model = Arc::new(JoinsMeanwhile {
+                ifindex,
+                joined: IrqSafeSpinLock::new(None),
+                seen: IrqSafeSpinLock::new(Vec::new()),
+            });
+            set_device_control(&name, model.clone());
+            let set = if mtu {
+                try_set_mtu(&name, 1400)
+            } else {
+                dev_hw_addr_add(0, ifindex, FIRST, false)
+            };
+            let told = crate::rx_mode::__run_for_test();
+            let list = dev_hw_addrs(0, ifindex);
+            let now_mtu = lookup(&name).map(|d| d.mtu);
+            unregister(&name);
+            if set.is_err() || *model.joined.lock() != Some(Ok(())) {
+                return Err("a change was refused");
+            }
+            if mtu && now_mtu != Some(1400) {
+                return Err("the MTU was not committed");
+            }
+            let has = |addr: [u8; 6]| list.iter().any(|a| a.addr == addr && a.refcount == 1);
+            if !has(SECOND) || has(FIRST) == mtu {
+                return Err("an address was lost");
+            }
+            let seen = model.seen.lock();
+            if !told || !seen.contains(&SECOND) || seen.contains(&FIRST) == mtu {
+                return Err("the device was not told of an address");
+            }
+            Ok(())
+        };
+        match run(false).and_then(|()| run(true)) {
+            Ok(()) => TestResult::Pass,
+            Err(what) => TestResult::Fail(what),
+        }
+    }
+    kernel_test_in!("net/iface", smoke_iface_rx_mode_changes_while_configured);
 }

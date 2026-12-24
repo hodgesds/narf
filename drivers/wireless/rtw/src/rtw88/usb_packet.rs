@@ -66,8 +66,9 @@ struct Awaiting {
     sequence: u8,
     bytes: Vec<u8>,
     started: u64,
-    /// Its CCX ACK arrived; released once every earlier frame is too.
-    acknowledged: bool,
+    /// Whether its CCX report says that it got an ACK. The receipt goes out
+    /// once every earlier frame has a report too.
+    report: Option<bool>,
 }
 /// Everything one [`Owner::poll`] observed.
 #[derive(Default, Debug)]
@@ -619,7 +620,7 @@ impl<I: Io> Owner<I> {
                         sequence,
                         bytes,
                         started: now_us,
-                        acknowledged: false,
+                        report: None,
                     }),
                     None => step.receipts.push(Receipt {
                         id: queued.id,
@@ -675,8 +676,8 @@ impl<I: Io> Owner<I> {
         }
         Ok(step)
     }
-    /// `rtw_tx_report_handle`: a CCX report acknowledges the frame holding
-    /// its sequence. A NACK is terminal for the owner, as on PCI. Reports
+    /// `rtw_tx_report_handle`: a CCX report ends the frame that holds its
+    /// sequence, with or without an ACK. Reports
     /// of an A-MPDU burst may arrive out of order; receipts are released in
     /// submission order only (`packet_core::Core::complete_batch`), because
     /// the station retires its pending DATA FIFO.
@@ -687,20 +688,17 @@ impl<I: Io> Owner<I> {
         let Some(awaiting) = self
             .awaiting
             .iter_mut()
-            .find(|a| a.sequence == report.sequence && !a.acknowledged)
+            .find(|a| a.sequence == report.sequence && a.report.is_none())
         else {
             return Ok(());
         };
-        if !report.acknowledged {
-            return Err(Error::Packet);
-        }
-        awaiting.acknowledged = true;
-        while self.awaiting.front().is_some_and(|a| a.acknowledged) {
+        awaiting.report = Some(report.acknowledged);
+        while let Some(radio_acknowledged) = self.awaiting.front().and_then(|a| a.report) {
             let awaiting = self.awaiting.pop_front().ok_or(Error::State)?;
             step.receipts.push(Receipt {
                 id: awaiting.id,
                 bytes: awaiting.bytes,
-                radio_acknowledged: true,
+                radio_acknowledged,
             });
         }
         Ok(())
