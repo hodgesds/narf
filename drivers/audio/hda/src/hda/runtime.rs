@@ -2541,10 +2541,21 @@ impl narf_power::device_pm::DevicePmOps for HdaSystemPm {
             .iter()
             .map(|(_, dev, _)| dev.clone())
             .collect();
+        // `dpm_resume` goes on after a device that fails. One that is not
+        // reached here would refuse every wake until the next sleep.
+        let mut result = Ok(());
         for dev in devs {
-            dev.system_resume().map_err(|_| E::DriverError)?;
+            if let Err(error) = dev.system_resume() {
+                narf_console::write_str(&alloc::format!(
+                    "hda: system resume of {:#x} failed: {:?}; {}\n",
+                    dev.bar0.phys.raw(),
+                    error,
+                    dev.pm_state()
+                ));
+                result = result.and(Err(E::DriverError));
+            }
         }
-        Ok(())
+        result
     }
 }
 

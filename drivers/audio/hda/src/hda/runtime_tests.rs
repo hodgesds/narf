@@ -2126,6 +2126,67 @@ kernel_test_in!(
     native_hda_pm_system_fanout_suspends_and_resumes
 );
 
+/// A controller that fails to resume is reported and does not keep the ones
+/// after it asleep: each is a device of its own to `dpm_resume`.
+fn native_hda_pm_failed_resume_does_not_stop_the_others() -> TestResult {
+    use narf_power::device_pm::{DevicePmOps as _, DeviceSuspendError};
+    struct ControllersGuard {
+        len: usize,
+    }
+    impl Drop for ControllersGuard {
+        fn drop(&mut self) {
+            CONTROLLERS.lock().truncate(self.len);
+        }
+    }
+    let first = match Fixture::new() {
+        Ok(f) => f,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let failing = first.controller.as_ref().unwrap().clone();
+    // Parked while its codec still answers: the next fixture takes the model.
+    if failing.quiesce().is_err() {
+        return TestResult::Fail("quiesce the first controller");
+    }
+    let second = match Fixture::new() {
+        Ok(f) => f,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let other = second.controller.as_ref().unwrap().clone();
+    let _cguard = ControllersGuard {
+        len: CONTROLLERS.lock().len(),
+    };
+    for (addr, dev) in [(0xFEDC_0000, &failing), (0xFEDD_0000, &other)] {
+        CONTROLLERS.lock().push((
+            narf_bus::BusAddr::Mmio(narf_memory::PhysAddr::new(addr)),
+            dev.clone(),
+            0,
+        ));
+    }
+    if failing.system_suspend().is_err() || other.system_suspend().is_err() {
+        return TestResult::Fail("system suspend of both controllers");
+    }
+    // The first one cannot resume while something else holds its PM lock.
+    let Ok(held) = failing.lock_pm() else {
+        return TestResult::Fail("the PM lock of a sleeping controller");
+    };
+    let result = HdaSystemPm.resume();
+    drop(held);
+    if result != Err(DeviceSuspendError::DriverError) {
+        return TestResult::Fail("the failed resume was not reported");
+    }
+    if other.suspended.load(Ordering::Acquire) || other.ensure_active().is_err() {
+        return TestResult::Fail("a failed resume kept the next controller asleep");
+    }
+    if failing.system_sleep.load(Ordering::Acquire) {
+        return TestResult::Fail("the next use could not wake the controller that failed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "audio/hda",
+    native_hda_pm_failed_resume_does_not_stop_the_others
+);
+
 /// Minimal PCI power-state model for the `PciRuntimePm` wrapper
 /// test: no real config space, and the settle delay completes
 /// immediately (the default delay awaits a timer, which the
