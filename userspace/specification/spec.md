@@ -811,7 +811,7 @@ faults load its pages without re-running path DAC or substituting a reused fd.
 
 The checks follow `ksys_mmap_pgoff` and `do_mmap`: the offset, the
 descriptor and `MAP_HUGETLB`; the zero length; `READ_IMPLIES_EXEC`; the
-length's rounding; `get_unmapped_area` (the fixed address's range,
+length's rounding; `vm.max_map_count` (`ENOMEM`); `get_unmapped_area` (the fixed address's range,
 alignment, floor and `MAP_FIXED_NOREPLACE`, or a free gap); `MAP_LOCKED`'s
 privilege and the lock limit (`mlock_future_ok`, `EAGAIN`); a file range that
 ends past 2^64 (`file_mmap_ok`, `EOVERFLOW`); the mapping
@@ -821,8 +821,17 @@ file, `MAP_SHARED_VALIDATE` with a flag outside `LEGACY_MAP_MASK`
 `path_noexec` with `PROT_EXEC` (`EPERM`), and `MAP_GROWSDOWN` (`EINVAL`,
 also for a shared anonymous mapping); then what the file refuses
 (`FileOps::validate_mmap`: memfd seals, a driver's own checks), a sealed
-range under a destructive `MAP_FIXED` (`EPERM`), and a cut of an
-unsplittable mapping (`EINVAL`). `path_noexec` holds for an `anon_inodefs`
+range under a destructive `MAP_FIXED` (`EPERM`), a cut of an
+unsplittable mapping (`EINVAL`), and `RLIMIT_AS` and, for a private writable
+mapping, `RLIMIT_DATA` (`ENOMEM`; what a `MAP_FIXED` replaces is taken off).
+The count and the byte limits are asked again under the address-space
+transaction that publishes the mapping, before anything is replaced; `shmat`,
+`io_setup` and `Bootstrap` ask them there too. `munmap` (a hole inside a
+mapping), `mprotect` and `mlock` (a split; none where the access is what it
+was), `mremap` (a move needs four mappings to spare, one with a chosen
+destination six) and `brk` are held to `vm.max_map_count` as well, and a
+`mprotect` that makes private memory writable to `RLIMIT_DATA`: `ENOMEM`, or
+the old break. `path_noexec` holds for an `anon_inodefs`
 file (`FileOps::anon_name`, perf events among them), a `memfd_secret`
 file, a file on a superblock Linux marks `SB_I_NOEXEC` (procfs, sysfs,
 cgroupfs, mqueue: `SuperActive::sb_noexec`), and a file opened through a

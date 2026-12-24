@@ -69,6 +69,7 @@ impl AddressSpace {
         set: bool,
     ) -> Result<bool, AddressSpaceError> {
         let _vma_guard = self.vma_transaction.lock();
+        let huge = self.huge_regions.lock();
         let mut g = self.regions.lock();
         let mut spans = Vec::new();
         let mut any = false;
@@ -84,7 +85,7 @@ impl AddressSpace {
             spans.push((rb.max(lo), rb.saturating_add(r.len).min(hi)));
         });
         for (b, e) in spans {
-            Self::set_region_flag_range(&mut g, b, e, RegionPerms::MERGEABLE, set)?;
+            Self::set_region_flag_range(&mut g, huge.len(), b, e, RegionPerms::MERGEABLE, set)?;
         }
         Ok(any)
     }

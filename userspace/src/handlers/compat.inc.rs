@@ -21611,8 +21611,9 @@ pub(crate) fn aio_test_nr() -> u64 {
 
 mod aio {
     use super::{
-        copy_from_user, copy_to_user, current_address_space, current_task_id, validate_user_range,
-        SyscallReturn, TrapContext, MMAP_CURSOR,
+        copy_from_user, copy_to_user, current_address_space, current_mlock_authority,
+        current_task_id, mapping_limits, validate_user_range, SyscallReturn, TrapContext,
+        MMAP_CURSOR,
     };
     use alloc::collections::{BTreeMap, VecDeque};
     use alloc::sync::Arc;
@@ -21841,7 +21842,9 @@ mod aio {
             perms: narf_memory::RegionPerms::READ | narf_memory::RegionPerms::WRITE,
             phys: alloc::vec![phys].into(),
         };
-        if as_ref.map_region(region).is_err() {
+        // `aio_setup_ring` maps the ring with `do_mmap`.
+        let limits = mapping_limits(current_task_id(), current_mlock_authority());
+        if as_ref.map_region_within(region, limits).is_err() {
             narf_memory::free_frame(narf_memory::PhysFrame::new(phys));
             return Err(ENOMEM);
         }

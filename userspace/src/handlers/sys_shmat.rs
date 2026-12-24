@@ -195,6 +195,7 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
         perms = perms | RegionPerms::EXEC;
     }
     let authority = current_mlock_authority();
+    let limits = mapping_limits(caller, authority);
     let mut split_refused = false;
     let mapped = as_ref.with_vma_transaction(|| {
         // SHM_REMAP is `do_mmap(MAP_FIXED)`: `vms_gather_munmap_vmas` splits
@@ -209,6 +210,22 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
         {
             split_refused = true;
             return Err(narf_memory::AddressSpaceError::Overlap);
+        }
+        // `do_mmap` and `mmap_region`: `vm.max_map_count`, `RLIMIT_AS` and
+        // `RLIMIT_DATA`, after `do_shmat`'s own look for an overlap.
+        let remap = flg & SHM_REMAP != 0;
+        if let Err(error) =
+            as_ref.admit_new_mapping(VirtAddr::new(base), reserve_len, perms, remap, limits)
+        {
+            let overlaps = !remap
+                && !as_ref
+                    .perms_intersecting(VirtAddr::new(base), reserve_len)
+                    .is_empty();
+            return Err(if overlaps {
+                narf_memory::AddressSpaceError::Overlap
+            } else {
+                error
+            });
         }
         narf_memory::with_address_space_shared_mapping_transaction(as_ref.identity(), || {
             let mut frames_raw = alloc::vec::Vec::new();

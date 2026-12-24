@@ -222,6 +222,7 @@ mod abi_kill_permission_tests;
 mod abi_ktls_tests;
 mod abi_landlock_tests;
 mod abi_lookup_error_tests;
+mod abi_map_limits_tests;
 mod abi_may_prot_tests;
 mod abi_mbind_vma_tests;
 mod abi_mem2_tests;

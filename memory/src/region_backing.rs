@@ -396,6 +396,25 @@ impl RegionBacking {
         self.len = end;
         other.clear();
     }
+
+    /// Put `other`'s slots `pages` pages into this backing, at or past its
+    /// end, where absent slots read as zero. On failure nothing changed.
+    pub fn try_append_at(&mut self, pages: usize, other: &Self) -> Result<(), BackingAllocError> {
+        let before = self.len;
+        debug_assert!(before <= pages);
+        for (i, &phys) in other.indexed() {
+            if self.reserve_slot(pages + i).is_err() {
+                self.truncate(before);
+                return Err(BackingAllocError);
+            }
+            *self.get_mut(pages + i).ok_or(BackingAllocError)? = phys;
+        }
+        if other.len != 0 {
+            self.len = self.len.max(pages + other.len);
+        }
+        Ok(())
+    }
+
     pub fn for_each_chunk_mut(
         &mut self,
         first: usize,

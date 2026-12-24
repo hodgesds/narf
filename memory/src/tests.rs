@@ -145,8 +145,7 @@ fn smoke_memory_adjacent_anonymous_mmaps_coalesce() -> TestResult {
                 phys: vec![PhysAddr::new(0)].into(),
             },
             false,
-            u64::MAX,
-            false,
+            crate::MremapLimits::UNLIMITED,
         )
         .is_err()
     {
@@ -187,8 +186,7 @@ fn smoke_memory_sparse_anonymous_metadata_preserves_offsets() -> TestResult {
                 phys: Vec::new().into(),
             },
             false,
-            u64::MAX,
-            false,
+            crate::MremapLimits::UNLIMITED,
         )
         .is_err()
         || aspace
@@ -200,8 +198,7 @@ fn smoke_memory_sparse_anonymous_metadata_preserves_offsets() -> TestResult {
                     phys: Vec::new().into(),
                 },
                 false,
-                u64::MAX,
-                false,
+                crate::MremapLimits::UNLIMITED,
             )
             .is_err()
     {
@@ -451,8 +448,7 @@ fn smoke_memory_anonymous_merge_respects_provenance() -> TestResult {
                     phys: vec![PhysAddr::new(0)].into(),
                 },
                 false,
-                u64::MAX,
-                false,
+                crate::MremapLimits::UNLIMITED,
             )
             .is_err()
     {
@@ -4631,8 +4627,7 @@ fn smoke_memory_anonymous_mmap_reuses_holes_and_honours_hints() -> TestResult {
         VirtAddr::new(0),
         4096,
         false,
-        u64::MAX,
-        false,
+        crate::MremapLimits::UNLIMITED,
     ) {
         Ok(base) => base,
         Err(_) => return TestResult::Fail("initial anonymous placement failed"),
@@ -4651,8 +4646,7 @@ fn smoke_memory_anonymous_mmap_reuses_holes_and_honours_hints() -> TestResult {
         VirtAddr::new(0),
         4096,
         false,
-        u64::MAX,
-        false,
+        crate::MremapLimits::UNLIMITED,
     ) {
         Ok(base) => base,
         Err(_) => return TestResult::Fail("anonymous hole reuse failed"),
@@ -4667,8 +4661,7 @@ fn smoke_memory_anonymous_mmap_reuses_holes_and_honours_hints() -> TestResult {
         occupied_hint,
         4096,
         false,
-        u64::MAX,
-        false,
+        crate::MremapLimits::UNLIMITED,
     ) {
         Ok(base) => base,
         Err(_) => return TestResult::Fail("occupied-hint fallback placement failed"),
@@ -4685,8 +4678,7 @@ fn smoke_memory_anonymous_mmap_reuses_holes_and_honours_hints() -> TestResult {
         VirtAddr::new(0),
         4096,
         false,
-        u64::MAX,
-        false,
+        crate::MremapLimits::UNLIMITED,
     ) {
         Ok(base) => base,
         Err(_) => return TestResult::Fail("high-water anonymous placement failed"),
@@ -4721,8 +4713,7 @@ fn smoke_memory_anonymous_mmap_reuses_holes_and_honours_hints() -> TestResult {
         VirtAddr::new(unaligned_hint),
         4096,
         false,
-        u64::MAX,
-        false,
+        crate::MremapLimits::UNLIMITED,
     ) {
         Ok(base) => base,
         Err(_) => return TestResult::Fail("hinted anonymous placement failed"),
@@ -9159,8 +9150,7 @@ fn smoke_memory_private_anonymous_reservation_is_sparse() -> TestResult {
                 phys: Vec::new().into(),
             },
             false,
-            u64::MAX,
-            false,
+            crate::MremapLimits::UNLIMITED,
         )
         .is_err()
     {
@@ -19276,8 +19266,7 @@ fn smoke_memory_sparse_backing_fork_split_move_discard() -> TestResult {
                     phys: RegionBacking::new(),
                 },
                 false,
-                u64::MAX,
-                false,
+                crate::MremapLimits::UNLIMITED,
             )
             .map_err(|_| "sparse map failed")?;
         for index in [FAR, 5, 64] {

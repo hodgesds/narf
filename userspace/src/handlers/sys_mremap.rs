@@ -31,6 +31,21 @@ fn mremap_memory_errno(error: narf_memory::AddressSpaceError) -> i64 {
     }
 }
 
+/// `check_mremap_params`, for a call that names its destination: "move_vma()
+/// need us to stay 4 maps below the threshold, otherwise it will bail out at
+/// the very beginning", with two more for the mapping that the destination may
+/// be cut out of. The caller holds the VMA transaction.
+fn remap_to_map_count(as_ref: &AddressSpace) -> Result<(), i64> {
+    as_ref.admit_more_mappings(6).map_err(mremap_memory_errno)
+}
+
+/// `prep_move_vma`: "We'd prefer to avoid failure later on in do_munmap: which
+/// may split one vma into three before unmapping." The caller holds the VMA
+/// transaction.
+fn move_map_count(as_ref: &AddressSpace) -> Result<(), i64> {
+    as_ref.admit_more_mappings(4).map_err(mremap_memory_errno)
+}
+
 fn shm_mremap_prepare_error(error: ShmMremapPrepareError) -> narf_memory::AddressSpaceError {
     match error {
         ShmMremapPrepareError::InvalidRange => narf_memory::AddressSpaceError::AlignmentMismatch,
@@ -419,6 +434,7 @@ fn mremap_core_limited(
             // mmap-write transaction. A CLONE_VM peer cannot replace the VMA
             // between validation and the fixed punch.
             let old_end = old_addr.checked_add(old_len).ok_or(EFAULT)?;
+            remap_to_map_count(as_ref)?;
             dont_expand_refusal(as_ref, old_addr, old_len, new_len, flags)?;
             // SAFETY: the enclosing closure holds the VMA transaction. Shared
             // aliases and ordinary private relocation may cover a subrange. A
@@ -594,6 +610,9 @@ fn mremap_core_limited(
         // NARF's region table is the VMA authority. Keep source validation and
         // every accepted operation atomic with CLONE_VM peers.
         let old_end = old_addr.checked_add(old_len).ok_or(EFAULT)?;
+        if flags & MREMAP_DONTUNMAP != 0 {
+            remap_to_map_count(as_ref)?;
+        }
         dont_expand_refusal(as_ref, old_addr, old_len, new_len, flags)?;
         // SAFETY: the enclosing closure holds the VMA transaction. Shared
         // aliases and ordinary private remaps may cover a subrange, while
@@ -713,6 +732,7 @@ fn mremap_core_limited(
                 if flags & MREMAP_MAYMOVE == 0 {
                     return Err(ENOMEM);
                 }
+                move_map_count(as_ref)?;
                 // SAFETY: the VMA transaction stabilizes this candidate until
                 // the shared relocation below either commits or rolls back.
                 let destination = unsafe { as_ref.mmap_cursor_candidate_locked(new_len) }
@@ -743,6 +763,7 @@ fn mremap_core_limited(
             if old_len == 0 && flags & MREMAP_MAYMOVE == 0 {
                 return Err(ENOMEM);
             }
+            move_map_count(as_ref)?;
             let mode = if old_len == 0 {
                 narf_memory::SharedMremapMode::Duplicate
             } else {
@@ -853,7 +874,12 @@ fn mremap_core_limited(
                     }
                 },
             )
-            .map_err(|_| EFAULT)?;
+            .map_err(|error| match error {
+                // A subrange with more of its mapping past it: the shrink
+                // leaves a hole in the middle.
+                narf_memory::AddressSpaceError::MappingLimit => ENOMEM,
+                _ => EFAULT,
+            })?;
             return Ok((old_addr, None));
         }
         // SAFETY: the VMA transaction is held and `old_len` was validated
@@ -873,6 +899,7 @@ fn mremap_core_limited(
         if flags & MREMAP_MAYMOVE == 0 {
             return Err(ENOMEM);
         }
+        move_map_count(as_ref)?;
 
         // Linux routes a movable remap through the ordinary unmapped-area
         // search. The VMA transaction keeps the selected first-fit hole stable
@@ -939,19 +966,7 @@ pub(crate) fn sys_mremap(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
-    let task = current_task_id();
-    let authority = current_mlock_authority();
-    let defaults = default_rlimits();
-    let data_limit = read_rlimit(task, RLIMIT_DATA).unwrap_or(defaults[RLIMIT_DATA]);
-    let limits = narf_memory::MremapLimits {
-        memlock_bytes: authority.limit_bytes,
-        address_space_bytes: read_rlimit(task, RLIMIT_AS)
-            .unwrap_or(defaults[RLIMIT_AS])
-            .cur,
-        data_bytes: data_limit.cur,
-        data_max_bytes: data_limit.max,
-        bypass_memlock: authority.bypass_limit,
-    };
+    let limits = mapping_limits(current_task_id(), current_mlock_authority());
     match mremap_core_limited(
         &as_ref, args.arg0, args.arg1, args.arg2, args.arg3, args.arg4, limits,
     ) {

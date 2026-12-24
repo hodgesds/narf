@@ -1007,6 +1007,9 @@ pub mod pkeys {
     impl From<RegionPerms> for Protection {}
     impl Protection {
         pub fn with_keys(self, key: Option<u8>, execute_only: Option<u8>) -> Self;
+        /// `RLIMIT_DATA` for what the call turns into private writable memory;
+        /// past it the call is refused with MappingLimit and changes nothing.
+        pub fn with_data_limit(self, soft: u64, hard: u64) -> Self;
     }
 }
 
@@ -1340,6 +1343,7 @@ impl AddressSpace {
     /// the call with `NotImplemented` (as `change_perms_range` does): the
     /// batch has captured leaf flags it may republish. Given permissions
     /// alone it leaves every mapping its protection key (`pkeys::Protection`).
+    /// A mapping that has the permissions and the key already is not split.
     pub fn mprotect_range(
         &self, base: VirtAddr, len: u64, new_perms: impl Into<pkeys::Protection>,
     ) -> Result<(), AddressSpaceError>;
@@ -1517,9 +1521,9 @@ impl AddressSpace {
     /// offset; padding needed before appending a resident prefix is fallible.
     /// COW is retained but ignored for compatibility because its authority is
     /// per backing page.
+    /// Held to `vm.max_map_count` and to every limit in `limits`.
     pub fn map_private_anonymous_region_limited(
-        &self, region: Region, explicit_lock: bool,
-        limit_bytes: u64, bypass_limit: bool,
+        &self, region: Region, explicit_lock: bool, limits: MremapLimits,
     ) -> Result<(), AddressSpaceError>;
     /// Atomically select a reusable aligned mmap gap and publish an ordinary
     /// private anonymous VMA; a free non-zero hint wins, otherwise the current
@@ -1529,8 +1533,32 @@ impl AddressSpace {
     /// ending at or below the window top.
     pub fn map_private_anonymous_region_anywhere_limited(
         &self, region: Region, hint: VirtAddr, align: u64,
-        explicit_lock: bool, limit_bytes: u64, bypass_limit: bool,
+        explicit_lock: bool, limits: MremapLimits,
     ) -> Result<VirtAddr, AddressSpaceError>;
+    /// `do_mmap`'s "Too many mappings?" ahead of any preparation.
+    pub fn has_too_many_mappings(&self) -> bool;
+    /// Under the VMA transaction: whether `additional` more mappings stay
+    /// within `vm.max_map_count` (MappingLimit if not). May join anonymous
+    /// neighbours, so the caller looks up what it changes afterwards.
+    pub fn admit_more_mappings(&self, additional: usize)
+        -> Result<(), AddressSpaceError>;
+    /// The same for one new mapping, with RLIMIT_AS and RLIMIT_DATA
+    /// (`may_expand_vm`); `replaces`: what is mapped there goes, and is taken
+    /// off. RLIMIT_MEMLOCK stays with the publishing call.
+    pub fn admit_new_mapping(
+        &self, base: VirtAddr, len: u64, perms: RegionPerms, replaces: bool,
+        limits: MremapLimits,
+    ) -> Result<(), AddressSpaceError>;
+    /// `map_region` for a call that maps memory of its own accord (`io_setup`,
+    /// `Bootstrap`), held to the same limits.
+    pub fn map_region_within(&self, region: Region, limits: MremapLimits)
+        -> Result<(), AddressSpaceError>;
+    /// The byte limits of `admit_new_mapping` alone, as an early answer outside
+    /// the transaction.
+    pub fn new_mapping_fits(
+        &self, base: VirtAddr, len: u64, perms: RegionPerms, replaces: bool,
+        limits: MremapLimits,
+    ) -> bool;
     /// Select the first aligned free mmap interval while a caller-held VMA
     /// transaction keeps it stable through publication. Selection does not
     /// consume the monotonic compatibility cursor on later failure.
@@ -1742,12 +1770,18 @@ pub fn install_address_space_fork_hook(fork: fn(parent_id: u64, child_id: u64));
 /// Retire upper-layer VMA ownership after the final address-space reference
 /// has invalidated all leaves and released their backing.
 pub fn install_address_space_drop_hook(drop: fn(address_space_id: u64));
+/// `vm.max_map_count`, 65530 at boot.
+pub const DEFAULT_MAX_MAP_COUNT: u64;
+pub fn max_map_count() -> u64;
+pub fn set_max_map_count(most: u64);
 
 impl AddressSpace {
     /// Remove an exact base-page region.
     pub fn unmap_region(&self, base: VirtAddr)
         -> Result<Region, AddressSpaceError>;
     /// Remove a base-page range while preserving non-overlapping fragments.
+    /// A hole inside one mapping is MappingLimit at `vm.max_map_count`, and
+    /// nothing is removed.
     pub fn punch_fixed(&self, base: VirtAddr, len: u64)
         -> Result<(), AddressSpaceError>;
     /// Transaction-held syscall form for a SHARED range. The caller supplies
@@ -2585,6 +2619,20 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   zero-filled and gains rmap/PTE ownership only through the normal demand-page
   ticket transaction. A backing failure after publication leaves the admitted
   stack VMA in place, matching Linux fault semantics.
+- An address space has at most `vm.max_map_count` mappings, give or take the one
+  that `do_mmap`'s `>` lets through. Each Linux call that adds or splits a
+  base-page region, and `Bootstrap`, asks under the VMA transaction, before it
+  changes anything, and is refused whole with `MappingLimit`. Base-page and
+  hugetlb regions count; the stack guard and the pieces of a grown stack do not.
+  Regions that Linux would have merged (compatible private anonymous neighbours,
+  which are kept apart while they are sparse) are joined when the table reaches
+  the limit, before anything is refused. A pass over the table stops joining once it has moved a bounded
+  number of backing slots, and is then repeated, by the same call if it still
+  lacks room and by the next. A pass that left nothing to join is repeated only
+  after the table has changed by a sixty-fourth of its length, so a caller at the
+  limit does not walk it at each call.
+  LINUX-GAP: pieces of a file mapping that `mprotect` made alike again are not
+  joined, and the mappings that exec makes are not held to the limits.
 - Anonymous and file-backed demand faults reserve a page-scoped ticket before
   leaving the address-space region lock. Demand-grown heap/stack and
   FILE_DEMAND backing maps treat absent blocks and omitted tail entries as zero
