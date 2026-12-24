@@ -1793,6 +1793,24 @@ pub(crate) fn rearm_wake_after_preempt(task: &KernelTask) {
     }
 }
 
+/// Run `f` on the wake cell of the task running on this CPU. `None` when no
+/// task runs on a stack of its own here.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn with_current_wake_cell<R>(f: impl FnOnce(&crate::WakeCell) -> R) -> Option<R> {
+    // With interrupts masked the caller is not preempted, so this CPU's current
+    // task stays the one that runs here.
+    narf_lib::sync::without_interrupts(|| {
+        let task = CURRENT_STACKFUL_TASK.inner[this_cpu()].load(Ordering::Acquire);
+        if task.is_null() {
+            return None;
+        }
+        // SAFETY: CURRENT names the synchronously running task. Its in-flight
+        // poll pins both KernelTask and the Arc stored in `wake_cell` until
+        // this function returns.
+        task_wake_cell(unsafe { &*task }).map(f)
+    })
+}
+
 /// The running task's [`crate::cputime::TaskCputime::contribution`], which is
 /// nothing when it runs without an account. `None` for a realtime or deadline
 /// task, and when no task runs on a stack of its own here.

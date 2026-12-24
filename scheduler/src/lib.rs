@@ -117,6 +117,7 @@ mod task_mm;
 mod topology;
 pub mod tunables;
 mod user_policy;
+mod wake_affine;
 pub mod workqueue;
 mod workqueue_tests;
 
@@ -1783,6 +1784,8 @@ pub(crate) struct WakeCell {
     /// balancing uses it as Linux's `se.exec_start`-shaped cache-hot signal;
     /// zero means the task has never run and remains freely placeable.
     last_run_cycles: AtomicU64,
+    /// Whom the task wakes synchronously, and how often it changes partners.
+    wakee_flips: wake_affine::WakeeFlips,
     /// One-shot CPU on which the running task asked to go on
     /// (`stackful::migrate_current`), or [`NO_EXEC_CPU`]. The executor serves
     /// it when it requeues the task ([`take_exec_request`]).
@@ -1915,8 +1918,9 @@ pub(crate) fn direct_handoff_is_local(home: usize, destination: usize) -> bool {
 }
 
 /// Whether a synchronous wake on `current` may bring over a wakee that last ran
-/// on `source`: Linux `select_task_rq_fair` and `wake_affine_idle` with
-/// `WF_SYNC`, which picks the waking CPU when `rq->nr_running == 1`.
+/// on `source`: Linux `select_task_rq_fair`, which wants a wake affine unless
+/// `wake_wide` says otherwise, and `wake_affine_idle` with `WF_SYNC`, which
+/// picks the waking CPU when `rq->nr_running == 1`.
 fn sync_wake_affine_wanted(source: usize, current: usize, wakee: &WakeCell) -> bool {
     wakee.direct_eligible.load(Ordering::Acquire)
         && cpu_schedulable(current)
@@ -1934,6 +1938,7 @@ fn sync_wake_affine_wanted(source: usize, current: usize, wakee: &WakeCell) -> b
         // An isolated CPU is in no scheduling domain with the other one.
         && !isolation::is_isolated(current)
         && !isolation::is_isolated(source)
+        && !wake_affine::current_wakes_wide(current, wakee)
 }
 
 /// Linux `WF_SYNC` wake affinity for an exact sleeping partner: it moves to
@@ -2351,6 +2356,7 @@ fn new_wake_cell_with_cputime(
         boost: boost::TaskBoost::new(),
         mm: task_mm::TaskMm::new(),
         last_run_cycles: AtomicU64::new(0),
+        wakee_flips: wake_affine::WakeeFlips::new(),
         exec_cpu: AtomicU32::new(NO_EXEC_CPU),
         wake_cpu: AtomicU32::new(NO_WAKE_CPU),
         cputime: Some(cputime),
@@ -8793,6 +8799,9 @@ unsafe fn wake_by_ref_impl(data: *const (), urgent_task: Option<u64>) -> bool {
         note_fresh_wake(unsafe { &*ptr }, home);
     }
     if urgent_task == Some(task) {
+        if !prev_awake {
+            wake_affine::record_wakee(task);
+        }
         // A provider dequeued this exact exclusive waiter, and the waker is
         // expected to sleep soon (Linux `WF_SYNC`). A wakee of this CPU stays,
         // and one of another CPU comes here if the wake is affine.
@@ -13170,6 +13179,7 @@ fn block_on_inner<F: Future>(mut fut: F, allow_halt: bool) -> F::Output {
         boost: boost::TaskBoost::new(),
         mm: task_mm::TaskMm::new(),
         last_run_cycles: AtomicU64::new(0),
+        wakee_flips: wake_affine::WakeeFlips::new(),
         exec_cpu: AtomicU32::new(NO_EXEC_CPU),
         wake_cpu: AtomicU32::new(NO_WAKE_CPU),
         cputime: None,

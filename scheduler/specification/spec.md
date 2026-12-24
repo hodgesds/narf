@@ -461,6 +461,9 @@ of Linux `select_task_rq_fair` and `wake_affine_idle(..., sync)`:
 - the waker is all its CPU runs (`rq->nr_running == 1`): a task runs there, so
   the wake does not come from an interrupt of an idle CPU, and there is no other
   runnable peer;
+- waker and wakee do not both have more partners than the last-level cache has
+  CPUs (`wake_wide`; each task counts how often a synchronous wake of it goes to
+  another partner than the last one, halved once a second, `record_wakee`);
 - neither CPU is isolated, the waker's CPU is online and `Active` or `Idle`, and
   it is inside the wakee's live hard-affinity mask.
 
