@@ -570,6 +570,9 @@ pub fn capture() {
 // DELTA (2026-12-24, sleep states): PostCore gains `sleep-state-gates`
 // (after `cpu-idle`), Late gains `pm-trace` (after
 // `suspend-stats-debugfs`).
+// DELTA (2026-12-24, ACPI GPEs, USB touchpads, pstore): Subsys gains
+// `acpi-gpes` (after `acpi-input`) and `usb-hid-touchpad-pm` (after
+// `usb-serial-pm`), Device gains `pstore` (after `psmouse-extensions`).
 //
 // The recording is reality, not an ideal: `itco_wdt`,
 // `usb-r8152`, `usb-ax88179` and `usb-lan95xx` each register twice at
@@ -680,6 +683,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "usb-serial-devfs",
         "usb-bus-pm",
         "usb-serial-pm",
+        "usb-hid-touchpad-pm",
         "usb-ccid-devfs",
         "usb-fp-devfs",
         "usb-cdc-acm-devfs",
@@ -743,6 +747,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "acpi-buttons",
         #[cfg(not(feature = "acpi-input-module-only"))]
         "acpi-input",
+        "acpi-gpes",
         "acpi-ec-hotkeys",
         "intel-hid",
         "amd-asf",
@@ -823,7 +828,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "itco_wdt",
         "pl011",
         "psmouse",
-    ], // subsys: 208
+    ], // subsys: 210
     &[
         "modules-sysfs",
         "dynamic-debug-control",
@@ -883,6 +888,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "i8042-kbd",
         "i8042-mouse",
         "psmouse-extensions",
+        "pstore",
         "brcmstb-pcie",
         "pcieport",
         "pci-probe-all",
@@ -893,7 +899,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "ina226",
         "ina219",
         "sht3x",
-    ], // device: 54
+    ], // device: 55
     &[
         "bpf-leds/worker",
         "nvme-aer-supervisor",
