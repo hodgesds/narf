@@ -68,7 +68,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PortKind {
     /// `/dev/tty<n>` (n >= 1): keyboard in while VT n is in the foreground,
-    /// framebuffer console out.
+    /// the VT's own screen of the framebuffer console out.
     Vt(u32),
     /// `ttyS0`: UART in, UART out.
     Serial,
@@ -285,7 +285,7 @@ impl TtyPort {
                     uart.write_byte(b);
                 }
             }
-            PortKind::Vt(_) => narf_console::write_fb_raw(&processed),
+            PortKind::Vt(n) => narf_console::write_vt_raw(n, &processed),
         }
     }
 

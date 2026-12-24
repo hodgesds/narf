@@ -844,6 +844,10 @@ fn try_install_early_fb_console(fb_info: narf_boot::info::FramebufferInfo) {
     let (cols, rows) = narf_graphics::install_fb_console(con).unwrap_or((cols, rows));
     console::set_fb_hook(narf_graphics::console::write_bytes);
     console::set_vt_switch_hook(narf_graphics::console::repaint_installed);
+    console::set_vt_screen_hooks(
+        narf_graphics::console::prepare_vt,
+        narf_graphics::console::write_vt,
+    );
     let _ = writeln!(
         console::Writer,
         "  early-fb: console installed via {} ({}x{} → {}x{} chars; wc-mtrr={:?})",
@@ -4741,6 +4745,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     let _ = narf_graphics::install_fb_console(con);
                     console::set_fb_hook(narf_graphics::console::write_bytes);
                     console::set_vt_switch_hook(narf_graphics::console::repaint_installed);
+                    console::set_vt_screen_hooks(
+                        narf_graphics::console::prepare_vt,
+                        narf_graphics::console::write_vt,
+                    );
                 }
                 let _ = writeln!(
                     console::Writer,
@@ -5064,6 +5072,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 let (cols, rows) = narf_graphics::install_fb_console(con).unwrap_or((cols, rows));
                 console::set_fb_hook(narf_graphics::console::write_bytes);
                 console::set_vt_switch_hook(narf_graphics::console::repaint_installed);
+                console::set_vt_screen_hooks(
+                    narf_graphics::console::prepare_vt,
+                    narf_graphics::console::write_vt,
+                );
                 let _ = writeln!(
                     console::Writer,
                     "  splash: {}x{} {} framebuffer console installed \
