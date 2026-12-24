@@ -12295,10 +12295,19 @@ fn park_for_cpu_lifecycle(cpu: usize) -> bool {
     if matches!(state, CpuState::Active | CpuState::Idle) {
         return false;
     }
+    // The CPU that asked goes on at the acknowledgement: it may stop this one
+    // at any instruction from there on, or take over what it retired to RCU
+    // (`rcutree_report_cpu_dead` comes before `rcutree_migrate_callbacks`). So
+    // see to those objects first, and take none of RCU's locks afterwards.
+    if state == CpuState::Draining && cpu_lifecycle::drain_acknowledged(cpu) {
+        narf_rcu::reenter_idle();
+    } else {
+        narf_rcu::advance_epoch_if_pending();
+        narf_rcu::report_idle();
+    }
     if state == CpuState::Draining {
         cpu_lifecycle::acknowledge_drain(cpu);
     }
-    narf_rcu::report_idle();
     narf_memory::tlb_shootdown::mark_idle(cpu as u32);
 
     let interrupts_were_enabled = narf_arch::interrupts_enabled();

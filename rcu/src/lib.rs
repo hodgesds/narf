@@ -548,6 +548,14 @@ pub fn exit_idle() -> bool {
     qsbr::exit_idle()
 }
 
+/// Leave the census as [`report_idle`] does, but touch nothing this CPU
+/// retired. Takes no lock, for a CPU that another one may stop at any
+/// instruction (see [`qsbr::reenter_idle`]).
+#[inline]
+pub fn reenter_idle() {
+    qsbr::reenter_idle();
+}
+
 /// Interrupt and NMI entry on behalf of RCU — Linux's `rcu_irq_enter` /
 /// `rcu_nmi_enter`. An interrupt or NMI taken while the CPU is idle may run
 /// handlers that read RCU-protected data (the stall detector and crash dump

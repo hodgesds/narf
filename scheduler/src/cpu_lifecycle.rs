@@ -49,6 +49,13 @@ pub(crate) fn acknowledge_drain(cpu: usize) {
     }
 }
 
+/// Whether `cpu` has acknowledged the present request to drain.
+pub(crate) fn drain_acknowledged(cpu: usize) -> bool {
+    DRAIN_QUIESCED
+        .get(cpu)
+        .is_some_and(|ack| ack.load(Ordering::Acquire))
+}
+
 /// Errors returned by the CPU lifecycle surface.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum HotPlugError {
