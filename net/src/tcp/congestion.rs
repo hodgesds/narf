@@ -55,10 +55,10 @@
 //!
 //! ## Loss handling
 //!
-//! - Fast retransmit on 3 duplicate ACKs: ssthresh ← cwnd/2,
-//!   cwnd ← ssthresh + 3 * MSS, retransmit. Enter fast recovery.
-//! - On RTO: ssthresh ← max(FlightSize/2, 2*MSS), cwnd ← 1 MSS,
-//!   reset cubic epoch.
+//! `tcp::recovery` moves the window; the algorithm says where to
+//! ([`CongestionControl::recalc_ssthresh`]): half of it for NewReno, 717/1024
+//! of it for CUBIC (`cubictcp_recalc_ssthresh`). An RTO also resets the cubic
+//! epoch.
 //!
 //! ## BBR v1 (Linux `net/ipv4/tcp_bbr.c`)
 //!
@@ -337,11 +337,17 @@ impl CcState {
     /// `w_max` doubles as "cwnd at last loss" for any later swap to
     /// CUBIC.
     pub fn note_loss_epoch(&mut self, now_cycles: u64, cycles_per_ms: u64) {
-        self.w_max = self.cwnd;
         // K = cbrt(W_max * (1 - beta_cubic) / C); beta_cubic = 0.7.
         // K_ms ≈ cbrt(W_max * 0.3 / 0.4) * 1000.
         // Approx in fixed-point: factor = W_max * 3 / 4 (≈ 0.75).
-        let factor = (self.w_max as u64).saturating_mul(3) / 4;
+        let factor = (self.cwnd as u64).saturating_mul(3) / 4;
+        self.start_epoch(self.cwnd, factor, now_cycles, cycles_per_ms);
+    }
+
+    /// A CUBIC epoch begins that reaches `w_max` after the cube root of
+    /// `factor`, which is the distance there over C.
+    fn start_epoch(&mut self, w_max: u32, factor: u64, now_cycles: u64, cycles_per_ms: u64) {
+        self.w_max = w_max;
         // Cube root via Newton's method.
         let mut x = 1u64.max(factor / 1000);
         for _ in 0..6 {
@@ -566,9 +572,30 @@ impl Cubic {
     }
 }
 
+/// `beta` of `tcp_cubic.c`, in 1024ths (`BICTCP_BETA_SCALE`).
+const CUBIC_BETA: u64 = 717;
+const CUBIC_BETA_SCALE: u64 = 1024;
+
 impl CongestionControl for Cubic {
     fn name(&self) -> &'static str {
         "cubic"
+    }
+
+    /// `cubictcp_recalc_ssthresh`. "Wmax and fast convergence": a window that
+    /// did not get back to the last maximum aims lower than itself, and so
+    /// leaves room to a newer flow.
+    fn recalc_ssthresh(&self, state: &mut CcState, now_cycles: u64, cycles_per_ms: u64) {
+        let cwnd = u64::from(state.cwnd);
+        let reduced = cwnd * CUBIC_BETA / CUBIC_BETA_SCALE;
+        if state.cwnd < state.w_max {
+            let w_max = cwnd * (CUBIC_BETA_SCALE + CUBIC_BETA) / (2 * CUBIC_BETA_SCALE);
+            // C is 0.4.
+            let factor = w_max.saturating_sub(reduced) * 10 / 4;
+            state.start_epoch(w_max as u32, factor, now_cycles, cycles_per_ms);
+        } else {
+            state.note_loss_epoch(now_cycles, cycles_per_ms);
+        }
+        state.ssthresh = core::cmp::max(reduced as u32, 2 * state.mss);
     }
 
     fn on_ack(&self, state: &mut CcState, acked_bytes: u32, now_cycles: u64) {
@@ -593,8 +620,7 @@ impl CongestionControl for Cubic {
                 now_cycles,
                 cycles_per_ms,
             } => {
-                state.note_loss_epoch(now_cycles, cycles_per_ms);
-                state.ssthresh = core::cmp::max(state.cwnd / 2, 2 * state.mss);
+                self.recalc_ssthresh(state, now_cycles, cycles_per_ms);
                 state.cwnd = state.ssthresh.saturating_add(3 * state.mss);
                 state.in_recovery = true;
                 state.recover_point = snd_nxt;
@@ -1042,6 +1068,24 @@ mod tests {
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/tcp/congestion", cubic_grows_after_loss);
+
+    /// `cubictcp_recalc_ssthresh`: 717/1024 of the window, and fast
+    /// convergence after a window that stayed below the last maximum.
+    fn cubic_backs_off_by_717_of_1024() -> narf_kernel_test::TestResult {
+        let mut s = CcState::new(1000);
+        s.cwnd = 100_000;
+        Cubic.recalc_ssthresh(&mut s, 0, 1_000_000);
+        narf_kernel_test::kt_assert_eq!((s.ssthresh, s.w_max, s.cwnd), (70_019, 100_000, 100_000));
+        s.cwnd = s.ssthresh;
+        Cubic.recalc_ssthresh(&mut s, 0, 1_000_000);
+        narf_kernel_test::kt_assert_eq!((s.ssthresh, s.w_max), (49_026, 59_522));
+        // NewReno halves.
+        s.cwnd = 100_000;
+        Reno.recalc_ssthresh(&mut s, 0, 1_000_000);
+        narf_kernel_test::kt_assert_eq!(s.ssthresh, 50_000);
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/congestion", cubic_backs_off_by_717_of_1024);
 
     fn seq_compare_handles_wrap() -> narf_kernel_test::TestResult {
         narf_kernel_test::kt_assert!(seq_lt(0xFFFFFFF0, 0x00000010));

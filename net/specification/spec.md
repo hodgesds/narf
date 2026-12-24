@@ -2725,11 +2725,12 @@ On such an egress `tcp::core::pump_send` sends one segment at a time:
   `net.ipv4.tcp_limit_output_bytes` (4 MiB) — unless at most one segment is
   outstanding.
 - The segment is marked sent and offered with `try_xmit`. `Err(Busy)` undoes
-  the mark: `snd_nxt`, the send-buffer offset and `snd_high` return to the
-  segment's start, nothing enters the retransmit queue, no timer is armed and
-  the acknowledgement it carried stays owed. The connection registers on its
-  queue (`TxQueue::wait`) and stops. `Err(Dropped)` is treated as sent and
-  lost, as on an egress without the contract.
+  the mark: `snd_nxt` and the send-buffer offset return to the segment's
+  start, nothing enters the retransmit queue, no timer is armed and the
+  acknowledgement it carried stays owed. The connection registers on its
+  queue (`TxQueue::wait`) and stops. `Err(Dropped)` undoes the mark as well
+  and enters CWR; the next ACK sends the segment, or with nothing in flight
+  the probe timer.
 - `TxQueue::run_wakeups` resumes waiters once per wake (`tcp::core::tx_resume`).
   A connection that has waited `TX_WAIT_PROBE_NS` (10 ms) without a wake
   offers its segment again from the TCP timer tick.
