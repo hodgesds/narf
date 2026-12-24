@@ -1706,7 +1706,12 @@ async fn pump_task_inner(
     let mut recovery_pending = false;
 
     loop {
-        if let Some(line) = gpio_line.filter(|_| !recovery_pending) {
+        // A report that came in while a register was read goes first; its
+        // interrupt has been served already.
+        let aside = rmi_session
+            .as_mut()
+            .and_then(|session| session.take_aside());
+        if let Some(line) = gpio_line.filter(|_| !recovery_pending && aside.is_none()) {
             if let Err(error) = line.controller.rearm_irq(line.pin) {
                 let _ = writeln!(
                     narf_console::Writer,
@@ -1743,7 +1748,7 @@ async fn pump_task_inner(
             } else {
                 wake.wait().await;
             }
-        } else if recovery_pending {
+        } else if recovery_pending || aside.is_some() {
             // Keep recovery's existing immediate retry after its backoff.
             narf_scheduler::yield_now().await;
         } else {
@@ -1826,7 +1831,14 @@ async fn pump_task_inner(
             continue;
         };
 
-        let read_result = driver.read_input_report(&mut buf).await;
+        let read_result = match &aside {
+            Some(report) => {
+                let n = report.len().min(buf.len());
+                buf[..n].copy_from_slice(&report[..n]);
+                Ok(n)
+            }
+            None => driver.read_input_report(&mut buf).await,
+        };
         crate::i2c_hid_pm::pump_read_end();
         if crate::i2c_hid_pm::pump_admit(pump_stamp)
             != crate::i2c_hid_pump_fence::CompletionAdmission::Deliver
