@@ -1516,7 +1516,7 @@ impl<B: BlockDevice> VolCore<B> {
 pub(crate) struct MmapAnchor {
     /// The table this anchor is published in, for its `Drop`.
     tables: Weak<IrqSafeSpinLock<InodeTables>>,
-    tree: u64,
+    pub(crate) tree: u64,
     ino: u64,
     pub(crate) inode: IrqSafeSpinLock<InodeItem>,
     pub(crate) live_size: core::sync::atomic::AtomicU64,

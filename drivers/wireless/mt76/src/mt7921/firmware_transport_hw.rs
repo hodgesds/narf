@@ -2769,8 +2769,9 @@ impl Transport {
             }
         };
         self.session.service_keys().await?;
-        self.session.negotiate_transmit_ba().await?;
-        self.session.service_keys().await?;
+        // mac80211 starts no session at the join: each TID asks for one when
+        // it has traffic (`mt76_connac2_tx_check_aggr`).
+        self.session.station.tx_ba_on_traffic = true;
         Ok(aid)
     }
     /// Negotiate only before this native peer's first QoS Ethernet MPDU.

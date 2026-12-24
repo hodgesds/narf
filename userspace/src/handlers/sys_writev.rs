@@ -73,7 +73,7 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
         let payload = match gather_iovecs(&iovecs, 0, count.min(MAX_USER_COPY)) {
             Ok(payload) => payload,
             Err(errno) => {
-                ctx.set_return(errno_ret(errno as i64));
+                ctx.set_return(errno_ret(packet.packet_copy_errno(count, None, errno as i64)));
                 return;
             }
         };

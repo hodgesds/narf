@@ -11,6 +11,7 @@ use super::{
     station::Station,
     PacketTransport,
 };
+use crate::brcmfmac::irq::Signal;
 #[cfg(any(test, feature = "kernel-test"))]
 use alloc::vec;
 use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec::Vec};
@@ -156,6 +157,8 @@ impl<R: Fullmac> State<R> {
             Ok(()) => {
                 self.pending = None;
                 self.telemetry.transmitted(priority, length);
+                // One frame per step: more may wait, and nothing announces them.
+                return Ok(consumed + 1);
             }
             Err(Error::Busy) => {}
             Err(error) => {
@@ -217,6 +220,9 @@ pub(crate) struct Lifecycle {
     /// Held from taking a batch of received frames until all are delivered. If
     /// the station is in use meanwhile, the rest stays here for the next pass.
     receive_turn: Mutex<VecDeque<Received>>,
+    /// What the worker sleeps on: the transport's interrupt signal, or one of
+    /// its own without a delivered vector. A sender raises it.
+    service: IrqSafeSpinLock<Arc<Signal>>,
     /// The worker, while another caller has that turn.
     receive_waiting: IrqSafeSpinLock<Option<Waker>>,
     /// The last step read from the bus, or took as many frames as it may.
@@ -244,6 +250,7 @@ impl Default for Lifecycle {
         Self {
             withdrawn: AtomicBool::new(false),
             receive_turn: Mutex::new(VecDeque::new()),
+            service: IrqSafeSpinLock::new(Signal::new()),
             receive_waiting: IrqSafeSpinLock::new(None),
             receive_left: AtomicBool::new(false),
             request: IrqSafeSpinLock::new(None),
@@ -1094,7 +1101,14 @@ impl<R: Fullmac + 'static> Device<R> {
             if let Some(state) = self.state.try_lock() {
                 wake = state.station.runtime.wake_source();
             }
-            let seen = wake.as_ref().map(|(signal, _)| signal.count());
+            let signal = {
+                let mut service = self.lifecycle.service.lock();
+                if let Some((interrupt, _)) = &wake {
+                    *service = interrupt.clone();
+                }
+                service.clone()
+            };
+            let seen = signal.count();
             let mut left = false;
             if self.ap_mode() == 6 {
                 self.monitor_worker().await;
@@ -1123,20 +1137,14 @@ impl<R: Fullmac + 'static> Device<R> {
                 narf_scheduler::yield_now().await;
                 continue;
             }
-            match (&wake, seen) {
-                (Some((signal, delivered)), Some(seen)) => {
-                    // brcmf_pcie_isr_thread wakes msgbuf service; the timer
-                    // is a missed-edge backstop (or the poll without MSI).
-                    let ms = crate::brcmfmac::irq::fallback_ms(*delivered);
-                    let fallback = core::pin::pin!(narf_time::sleep_cycles(
-                        narf_time::wall::ns_to_cycles(ms * 1_000_000)
-                    ));
-                    signal.wait(seen, fallback).await;
-                }
-                _ => {
-                    narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(1_000_000)).await;
-                }
-            }
+            // brcmf_pcie_isr_thread wakes msgbuf service; the timer is a
+            // missed-edge backstop (or the poll without MSI).
+            let delivered = wake.as_ref().is_some_and(|(_, delivered)| *delivered);
+            let ms = crate::brcmfmac::irq::fallback_ms(delivered);
+            let fallback = core::pin::pin!(narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(
+                ms * 1_000_000
+            )));
+            signal.wait(seen, fallback).await;
         }
     }
 }
@@ -1159,19 +1167,25 @@ impl<R: Fullmac + 'static> Endpoint for Device<R> {
             .map_err(|_| ())?;
         let mut frame = Frame::new(buffer, bytes.len() as u32);
         frame.payload_mut().copy_from_slice(bytes);
-        let _publication = self.publication.lock();
-        if self.closing.load(Ordering::Acquire)
-            || !self.up.load(Ordering::Acquire)
-            || self.epoch.load(Ordering::Acquire) != epoch
         {
-            return Err(());
+            let _publication = self.publication.lock();
+            if self.closing.load(Ordering::Acquire)
+                || !self.up.load(Ordering::Acquire)
+                || self.epoch.load(Ordering::Acquire) != epoch
+            {
+                return Err(());
+            }
+            self.tx
+                .lock()
+                .as_mut()
+                .ok_or(())?
+                .try_send(frame)
+                .map_err(|_| ())?;
         }
-        self.tx
-            .lock()
-            .as_mut()
-            .ok_or(())?
-            .try_send(frame)
-            .map_err(|_| ())
+        // brcmf_netdev_start_xmit queues to the bus at once; here the worker does.
+        let signal = self.lifecycle.service.lock().clone();
+        signal.raise();
+        Ok(())
     }
     fn drain(&self) -> bool {
         if self.ap_mode() == 6 {

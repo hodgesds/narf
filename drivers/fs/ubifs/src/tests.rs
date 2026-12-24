@@ -774,23 +774,42 @@ fn smoke_ubifs_auto_resize_and_sources() -> TestResult {
 }
 kernel_test_in!("drivers/fs/ubifs", smoke_ubifs_auto_resize_and_sources);
 
-/// A zstd frame says how much history its decoder must keep. UBIFS decodes
-/// what RFC 8878 asks every decoder to support, 8 MiB, and refuses more.
-fn smoke_ubifs_zstd_window_is_limited() -> TestResult {
+/// A zstd frame says how much history its decoder must keep. A node's data is
+/// 4 KiB at most, so a frame with any window is decoded, as on Linux, and one
+/// with more content than that is not.
+fn smoke_ubifs_zstd_takes_any_window() -> TestResult {
+    let decode = |frame: &[u8]| crate::compr::decompress(UBIFS_COMPR_ZSTD, frame, 4096);
     // Magic, a frame descriptor without content size, the window descriptor
     // (exponent - 10, then 3 bits of mantissa), and one last RLE block of
     // eight bytes.
-    let decode = |window: u8| {
-        crate::compr::decompress(
-            UBIFS_COMPR_ZSTD,
-            &[0x28, 0xB5, 0x2F, 0xFD, 0, window, 0x43, 0, 0, b'n'],
-            4096,
-        )
-    };
-    kt_assert_eq!(decode(2 << 3), Ok(b"nnnnnnnn".to_vec()));
-    for window in [(13 << 3) | 1, 16 << 3, 0xFF] {
-        kt_assert_eq!(decode(window), Err(FsError::InvalidData));
+    let windowed = |window: u8| [0x28, 0xB5, 0x2F, 0xFD, 0, window, 0x43, 0, 0, b'n'];
+    for window in [2 << 3, 7 << 3, 13 << 3, (13 << 3) | 1, 16 << 3, 0xFF] {
+        kt_assert_eq!(decode(&windowed(window)), Ok(b"nnnnnnnn".to_vec()));
     }
+    // An RLE block of 4097 bytes, in a window that has room for it.
+    let mut long = windowed(0xFF);
+    long[6..9].copy_from_slice(&((4097u32 << 3) | 3).to_le_bytes()[..3]);
+    kt_assert_eq!(decode(&long), Err(FsError::InvalidData));
+
+    // Single segment: the window is the content size.
+    let single = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 8, 0x43, 0, 0, b'n'];
+    kt_assert_eq!(decode(&single), Ok(b"nnnnnnnn".to_vec()));
+    // A window and a content size: the content has that size.
+    let sized = |size: u8| {
+        [
+            0x28, 0xB5, 0x2F, 0xFD, 0x80, 0xFF, size, 0, 0, 0, 0x43, 0, 0, b'n',
+        ]
+    };
+    kt_assert_eq!(decode(&sized(8)), Ok(b"nnnnnnnn".to_vec()));
+    kt_assert_eq!(decode(&sized(9)), Err(FsError::InvalidData));
+    let mut large = vec![0x28, 0xB5, 0x2F, 0xFD, 0xE0];
+    large.extend_from_slice(&(1u64 << 40).to_le_bytes());
+    large.extend_from_slice(&[0x43, 0, 0, b'n']);
+    kt_assert_eq!(decode(&large), Err(FsError::InvalidData));
+    // Frames cut in the header.
+    kt_assert_eq!(decode(&windowed(0)[..4]), Err(FsError::InvalidData));
+    kt_assert_eq!(decode(&windowed(0)[..5]), Err(FsError::InvalidData));
+    kt_assert_eq!(decode(&large[..12]), Err(FsError::InvalidData));
     TestResult::Pass
 }
-kernel_test_in!("drivers/fs/ubifs", smoke_ubifs_zstd_window_is_limited);
+kernel_test_in!("drivers/fs/ubifs", smoke_ubifs_zstd_takes_any_window);

@@ -340,7 +340,7 @@ impl<B: Backend> Session<B> {
         self.station.he_profile = None;
         self.station.ap_phy = None;
         self.station.control_pending.clear();
-        self.station.tx_fragments.clear();
+        self.station.clear_transmit();
         self.station.received_msdu.clear();
         self.station.demuxed.clear();
         self.station.tx_credit.clear();

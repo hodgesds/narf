@@ -700,6 +700,7 @@ fn main() {
         "blocking_read_waits_smoke",
         "tiocgptpeer_smoke",
         "pts_chown_smoke",
+        "pty_session_smoke",
         "devpts_instances_smoke",
         "overmount_pseudo_smoke",
         "setuid_exec_smoke",

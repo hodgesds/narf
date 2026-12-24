@@ -976,13 +976,21 @@ impl HashTfm {
         Ok(())
     }
 
+    /// The key to digest under, empty for a hash without one;
+    /// [`CryptoError::NoKey`] if it needs one (`CRYPTO_TFM_NEED_KEY`).
+    fn digest_key(&self) -> Result<&[u8], CryptoError> {
+        match (&self.key, hash_keyed(&self.entry.info)) {
+            (Some(k), _) => Ok(&k[..]),
+            (None, true) if !self.entry.info.key_sizes.contains(&0) => Err(CryptoError::NoKey),
+            (None, _) => Ok(&[]),
+        }
+    }
+
     /// Digest `data` (`crypto_ahash_digest`).
     pub fn digest(&self, data: Vec<u8>) -> CryptoFuture {
-        let key: &[u8] = match (&self.key, hash_keyed(&self.entry.info)) {
-            (Some(k), _) => k,
-            (None, false) => &[],
-            (None, true) if self.entry.info.key_sizes.contains(&0) => &[],
-            (None, true) => return ready(Err(CryptoError::NoKey)),
+        let key = match self.digest_key() {
+            Ok(key) => key,
+            Err(e) => return ready(Err(e)),
         };
         match &self.entry.imp {
             Imp::Hash(h) => h.digest(key, data),

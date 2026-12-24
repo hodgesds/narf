@@ -328,7 +328,8 @@ impl Peer {
                 self.ba_controls.push(frame.to_vec());
                 return Ok((Vec::new(), self.hold_decline));
             }
-            if frame.len() == 30 && frame[24..26] == [3, 2] && frame[28..30] == [39, 0] {
+            if frame.len() == 30 && frame[24..26] == [3, 2] && matches!(frame[28..30], [38 | 39, 0])
+            {
                 let p = u16::from_le_bytes([frame[26], frame[27]]);
                 if frame[16..22] != AP || p & 0xfff != 0 || p >> 12 >= 8 {
                     return Err("native recipient DELBA parameters");
@@ -336,7 +337,10 @@ impl Peer {
                 self.ba_controls.push(frame.to_vec());
                 return Ok((Vec::new(), self.hold_decline));
             }
-            if frame.len() != 33 || frame[24..26] != [3, 1] || frame[27..29] != [37, 0] {
+            if frame.len() != 33
+                || frame[24..26] != [3, 1]
+                || !matches!(frame[27..29], [37 | 38, 0])
+            {
                 return Err("native ADDBA decline differs");
             }
             self.declines.push(frame.to_vec());
