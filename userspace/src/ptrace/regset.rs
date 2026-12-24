@@ -859,7 +859,6 @@ mod arm64 {
     /// one of no bytes EFAULT (`__access_remote_tags`).
     pub(in crate::ptrace) fn mte_tags(data: u64) -> SyscallReturn {
         const HWCAP2_MTE: u64 = 1 << 18;
-        const TASK_SIZE: u64 = 1 << 48;
         if crate::hwcap::hwcaps().1 & HWCAP2_MTE == 0 {
             return errno_ret(EIO);
         }
@@ -868,7 +867,12 @@ mod arm64 {
         if unsafe { copy_from_user(bytes_of_mut(&mut iov), data) }.is_err() {
             return errno_ret(EFAULT);
         }
-        if iov[1] == 0 || iov[0].checked_add(iov[1]).is_none_or(|end| end > TASK_SIZE) {
+        // "if (!access_ok(buf, len)) return -EFAULT;": the range must end in
+        // user space, however long it is.
+        let in_user_space = iov[0]
+            .checked_add(iov[1])
+            .is_some_and(|end| crate::handlers::validate_user_range(end, 0).is_ok());
+        if iov[1] == 0 || !in_user_space {
             return errno_ret(EFAULT);
         }
         errno_ret(EIO)
