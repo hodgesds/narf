@@ -116,6 +116,11 @@ impl Slot {
         u64::from(self.bytes_per_sec.load(Ordering::Acquire))
             * u64::from(self.sec_per_clus.load(Ordering::Acquire))
     }
+    /// `fat_valid_entry`: a cluster number with a FAT entry of its own.
+    fn valid_cluster(&self, cluster: u32) -> bool {
+        (2..self.total_clusters.load(Ordering::Acquire) + 2).contains(&cluster)
+    }
+
     fn cluster_offset(&self, cluster: u32) -> u64 {
         (u64::from(self.first_data.load(Ordering::Acquire))
             + u64::from(cluster - 2) * u64::from(self.sec_per_clus.load(Ordering::Acquire)))
@@ -374,38 +379,26 @@ extern "C" fn mount(
     // SAFETY: packed BPB layout matches FATGEN §3; bytes owned.
     let bpb: Bpb = unsafe { core::ptr::read_unaligned(sector.as_ptr() as *const Bpb) };
     let bytes_per_sec = u32::from(bpb.bytes_per_sec);
-    if !matches!(bytes_per_sec, 512 | 1024 | 2048 | 4096)
-        || bpb.sec_per_clus == 0
-        || !bpb.sec_per_clus.is_power_of_two()
-        || bpb.num_fats == 0
-        || bpb.rsvd_sec_cnt == 0
-        || bpb.total_sectors() == 0
-    {
-        return fail(EINVAL);
-    }
     let fat32_ext = if bpb.fat_sz_16 == 0 {
         // SAFETY: FAT32 ext BPB at offset 36 (FATGEN §3).
         Some(unsafe { core::ptr::read_unaligned(sector.as_ptr().add(36) as *const Fat32ExtBpb) })
     } else {
         None
     };
+    if !bpb.is_valid(fat32_ext.as_ref()) {
+        return fail(EINVAL);
+    }
     if let Some(ext) = fat32_ext.as_ref() {
         if ext.mirroring_disabled() && ext.active_fat(bpb.num_fats).is_none() {
             return fail(EINVAL);
         }
     }
     let fat_sz = bpb.fat_size(fat32_ext.as_ref());
-    if fat_sz == 0 {
-        return fail(EINVAL);
-    }
     let version = bpb.detect_version(fat32_ext.as_ref());
     let root_dir_sectors = (u32::from(bpb.root_ent_cnt) * 32).div_ceil(bytes_per_sec);
     let first_data =
         u32::from(bpb.rsvd_sec_cnt) + u32::from(bpb.num_fats) * fat_sz + root_dir_sectors;
-    if first_data >= bpb.total_sectors() {
-        return fail(EINVAL);
-    }
-    let total_clusters = (bpb.total_sectors() - first_data) / u32::from(bpb.sec_per_clus);
+    let total_clusters = bpb.data_clusters(fat32_ext.as_ref(), version);
     let active = fat32_ext
         .as_ref()
         .and_then(|ext| ext.active_fat(bpb.num_fats))
@@ -608,7 +601,7 @@ fn scan_dir(
                 u64::from(slot.root_entries.load(Ordering::Acquire)) * 32,
             )
         } else {
-            if cluster < 2 || cluster >= slot.total_clusters.load(Ordering::Acquire) + 2 {
+            if !slot.valid_cluster(cluster) {
                 return Err(EIO);
             }
             (slot.cluster_offset(cluster), slot.cluster_bytes())
@@ -656,7 +649,7 @@ fn scan_dir(
             let mut out = Entry {
                 name: [0; 255],
                 name_len: 0,
-                cluster: entry.first_cluster() & 0x0FFF_FFFF,
+                cluster: entry.first_cluster(slot.version()) & 0x0FFF_FFFF,
                 size: entry.file_size,
                 is_dir: entry.is_directory(),
                 attr_ro: entry.attr & attr::READ_ONLY != 0,
@@ -939,7 +932,7 @@ extern "C" fn read(
     let mut done = 0usize;
     let mut within = (offset % cluster_bytes) as usize;
     while done < want {
-        if cluster < 2 {
+        if !slot.valid_cluster(cluster) {
             return EIO;
         }
         let take = (cluster_bytes as usize - within).min(want - done);

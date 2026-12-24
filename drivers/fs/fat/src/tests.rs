@@ -2684,6 +2684,255 @@ kernel_test_in!(
     smoke_fat_readdir_seek_after_unlinks
 );
 
+// ── Damaged boot sectors ────────────────────────────────────────────
+
+/// Mount `img`, giving only the error.
+fn mount_error(img: alloc::vec::Vec<u8>) -> Option<narf_filesystem::FsError> {
+    use narf_block::ram::RamBlockDevice;
+    use narf_lib::id::DomainId;
+
+    let device = RamBlockDevice::from_image(512, img);
+    poll_once(crate::volume::FatVolume::mount(device, DomainId::DRIVER_0))?.err()
+}
+
+/// A boot sector whose geometry describes no FAT volume is refused with
+/// `InvalidData` (`EINVAL`), the error of Linux `fat_fill_super`.
+fn smoke_fat_mount_refuses_impossible_geometry() -> TestResult {
+    use narf_filesystem::FsError;
+
+    type Damage = (&'static str, fn(&mut [u8]));
+    let cases: [Damage; 11] = [
+        ("an empty boot sector was mounted", |img| {
+            img[..510].fill(0);
+        }),
+        ("0 bytes per sector were accepted", |img| {
+            img[11..13].fill(0)
+        }),
+        ("500 bytes per sector were accepted", |img| {
+            img[11..13].copy_from_slice(&500u16.to_le_bytes());
+        }),
+        ("0 sectors per cluster were accepted", |img| img[13] = 0),
+        ("3 sectors per cluster were accepted", |img| img[13] = 3),
+        ("0 reserved sectors were accepted", |img| {
+            img[14..16].fill(0)
+        }),
+        ("0 FATs were accepted", |img| img[16] = 0),
+        ("0 total sectors were accepted", |img| img[19..21].fill(0)),
+        ("metadata past the last sector was accepted", |img| {
+            img[19..21].copy_from_slice(&3u16.to_le_bytes());
+        }),
+        (
+            "a root directory past the last sector was accepted",
+            |img| {
+                img[17..19].copy_from_slice(&0xFFF0u16.to_le_bytes());
+            },
+        ),
+        ("a FAT of 0 sectors was accepted", |img| img[22..24].fill(0)),
+    ];
+    for (what, damage) in cases {
+        let mut img = build_fat12_image(128, b"narf\n");
+        damage(&mut img);
+        if mount_error(img) != Some(FsError::InvalidData) {
+            return TestResult::Fail(what);
+        }
+    }
+    // A sector larger than the device's is valid FAT, but not supported.
+    let mut img = build_fat12_image(128, b"narf\n");
+    img[11..13].copy_from_slice(&1024u16.to_le_bytes());
+    if mount_error(img) != Some(FsError::Unsupported) {
+        return TestResult::Fail("a sector size other than the device's was accepted");
+    }
+    // The undamaged image mounts.
+    if mount_error(build_fat12_image(128, b"narf\n")).is_some() {
+        return TestResult::Fail("the undamaged image did not mount");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/fat",
+    smoke_fat_mount_refuses_impossible_geometry
+);
+
+/// The width of a FAT entry and the number of clusters follow Linux
+/// `fat_fill_super`: only the 32-bit size field makes a volume FAT32, and
+/// there are never more clusters than one FAT has entries for.
+fn smoke_fat_clusters_fit_the_fat() -> TestResult {
+    let bpb = |fat_sz_16: u16, tot_sec_32: u32| Bpb {
+        jmp_boot: [0xEB, 0x3C, 0x90],
+        oem_name: *b"MSDOS5.0",
+        bytes_per_sec: 512,
+        sec_per_clus: 1,
+        rsvd_sec_cnt: 1,
+        num_fats: 2,
+        root_ent_cnt: 512,
+        tot_sec_16: 0,
+        media: 0xF8,
+        fat_sz_16,
+        sec_per_trk: 0,
+        num_heads: 0,
+        hidd_sec: 0,
+        tot_sec_32,
+    };
+
+    // 256 sectors of 16-bit entries number clusters 2..65536.
+    let full = bpb(256, 60_000);
+    if !full.is_valid(None) || full.detect_version(None) != FatVersion::Fat16 {
+        return TestResult::Fail("an ordinary FAT16 volume was refused");
+    }
+    // One sector of 16-bit entries numbers 254 clusters, whatever the
+    // volume's size.
+    if bpb(1, 60_000).data_clusters(None, FatVersion::Fat16) != 254 {
+        return TestResult::Fail("clusters without a FAT entry were counted");
+    }
+    // More clusters than 16-bit entries can number.
+    let wide = bpb(0x2000, 1 << 20);
+    if wide.is_valid(None) || wide.detect_version(None) == FatVersion::Fat32 {
+        return TestResult::Fail("a 16-bit FAT with too many clusters was accepted");
+    }
+
+    let ext = Fat32ExtBpb {
+        fat_sz_32: 8,
+        ext_flags: 0,
+        fs_ver: 0,
+        root_clus: 2,
+        fs_info: 1,
+        bk_boot_sec: 6,
+        reserved: [0; 12],
+        drv_num: 0x80,
+        reserved1: 0,
+        boot_sig: 0x29,
+        vol_id: 0,
+        vol_lab: [b' '; 11],
+        fil_sys_type: *b"FAT32   ",
+    };
+    let mut small = bpb(0, 1000);
+    small.root_ent_cnt = 0;
+    if !small.is_valid(Some(&ext)) || small.detect_version(Some(&ext)) != FatVersion::Fat32 {
+        return TestResult::Fail("a small FAT32 volume was not taken for one");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/fat", smoke_fat_clusters_fit_the_fat);
+
+/// A directory whose first cluster is not on the volume reads as `EIO`.
+fn smoke_fat_directory_outside_the_volume_is_eio() -> TestResult {
+    use narf_block::{ram::RamBlockDevice, BlockError};
+    use narf_filesystem::{FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::FatVolume;
+
+    let mut img = build_fat12_image(128, b"narf\n");
+    // Root directory: sector 3. The file becomes a directory at cluster 0xF00
+    // of a volume with 124 clusters.
+    let entry = &mut img[3 * 512..3 * 512 + 32];
+    entry[0..11].copy_from_slice(b"SUB        ");
+    entry[11] = 0x10;
+    entry[26..28].copy_from_slice(&0x0F00u16.to_le_bytes());
+    entry[28..32].fill(0);
+    let device = RamBlockDevice::from_image(512, img);
+    let volume = match poll_once(FatVolume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let error = match poll_once(volume.root().lookup_dir_async("SUB")) {
+        Some(Ok(sub)) => match poll_once(sub.enumerate_async(0, 16)) {
+            Some(Err(error)) => error,
+            _ => return TestResult::Fail("a directory outside the volume was listed"),
+        },
+        Some(Err(error)) => error,
+        None => return TestResult::Fail("lookup did not finish"),
+    };
+    if error != FsError::Io(BlockError::IOError) {
+        return TestResult::Fail("a directory outside the volume did not give EIO");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/fat",
+    smoke_fat_directory_outside_the_volume_is_eio
+);
+
+/// A file whose first cluster, or a link of its chain, is not on the volume
+/// is `EIO` to read, write and grow, and nothing is written, also when the
+/// device goes on past the volume.
+fn smoke_fat_file_outside_the_volume_is_eio() -> TestResult {
+    use narf_block::{ram::RamBlockDevice, BlockError};
+    use narf_filesystem::{FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::FatVolume;
+
+    const EIO: FsError = FsError::Io(BlockError::IOError);
+    // Cluster 98 would be sector 100: on the device, not in the 64 sectors of
+    // the volume. (first cluster, entry of cluster 2, file size, offset)
+    let cases: [(u16, u16, u32, u64); 3] =
+        [(0xFFF0, 0xFFF, 5, 0), (98, 0xFFF, 5, 0), (2, 98, 1024, 512)];
+    for (head, link, size, offset) in cases {
+        let mut img = build_fat12_image(128, b"narf\n");
+        img[19..21].copy_from_slice(&64u16.to_le_bytes());
+        fat12_set(&mut img[512..1024], 2, link);
+        fat12_set(&mut img[1024..1536], 2, link);
+        let entry = &mut img[3 * 512..3 * 512 + 32];
+        entry[26..28].copy_from_slice(&head.to_le_bytes());
+        entry[28..32].copy_from_slice(&size.to_le_bytes());
+        let device = RamBlockDevice::from_image(512, img);
+        let volume = match poll_once(FatVolume::mount(device.clone(), DomainId::DRIVER_0)) {
+            Some(Ok(v)) => v,
+            _ => return TestResult::Fail("mount failed"),
+        };
+        let file = match poll_once(volume.root().lookup_async("NARF.TXT")) {
+            Some(Ok(f)) => f,
+            _ => return TestResult::Fail("lookup failed"),
+        };
+        let before = device.snapshot();
+        let mut byte = [0u8; 1];
+        if poll_once(file.read(offset, &mut byte)) != Some(Err(EIO)) {
+            return TestResult::Fail("a cluster outside the volume was read");
+        }
+        if poll_once(file.write(offset, b"x")) != Some(Err(EIO)) {
+            return TestResult::Fail("a cluster outside the volume was written");
+        }
+        if poll_once(file.truncate(u64::from(size) + 1)) != Some(Err(EIO)) {
+            return TestResult::Fail("a cluster outside the volume was grown into");
+        }
+        if device.snapshot() != before {
+            return TestResult::Fail("a refused write changed the device");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/fat", smoke_fat_file_outside_the_volume_is_eio);
+
+/// The high half of an entry's first cluster counts on FAT32 only. FAT12 and
+/// FAT16 volumes written by OS/2 or Windows NT keep an extended-attribute
+/// handle there.
+fn smoke_fat_high_cluster_half_is_fat32_only() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::FatVolume;
+
+    let mut img = build_fat12_image(128, b"narf\n");
+    img[3 * 512 + 20..3 * 512 + 22].copy_from_slice(&7u16.to_le_bytes());
+    let device = RamBlockDevice::from_image(512, img);
+    let volume = match poll_once(FatVolume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let file = match poll_once(volume.root().lookup_async("NARF.TXT")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("lookup failed"),
+    };
+    let mut buf = [0u8; 8];
+    if poll_once(file.read(0, &mut buf)) != Some(Ok(5)) || &buf[..5] != b"narf\n" {
+        return TestResult::Fail("the high half was taken for part of a FAT12 cluster number");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/fat", smoke_fat_high_cluster_half_is_fat32_only);
+
 // ── Device-request reproducers (Linux FAT I/O parity) ───────────────
 
 #[path = "tests_io.rs"]

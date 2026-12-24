@@ -100,6 +100,14 @@ flush (QEMU validation of the panic path only).
 
 ## 4. Invariants
 
+- **Geometry:** a mount uses only a boot sector `Bpb::is_valid` accepts, the
+  checks of Linux `fat_read_bpb` and `fat_fill_super`; any other is
+  `InvalidData` (`EINVAL`). `Bpb::data_clusters` is the volume's cluster
+  count: what the data area holds, but never more than one FAT has entries
+  for. A volume is FAT32 when only the 32-bit FAT size is set, FAT12 or
+  FAT16 by its cluster count. A cluster outside the volume, from a
+  directory entry or a FAT link, is `EIO`. The high half of an entry's first
+  cluster counts on FAT32 only.
 - **FAT Chain Integrity:** No cluster chain shall contain cycles. Any detected cycle results in an `EIO`.
   A file may reuse its last logical-to-physical cluster position for forward
   reads and writes while the chain head and volume mapping generation match.
