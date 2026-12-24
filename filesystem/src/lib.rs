@@ -2209,6 +2209,13 @@ pub trait FileOps: Send + Sync {
         (0, 0)
     }
 
+    /// Whether the calling task gets what the mode gives the owner although it
+    /// is not the owner (`net_ctl_permissions`: CAP_NET_ADMIN over the
+    /// namespace that a `net.*` sysctl belongs to).
+    fn grants_owner_mode(&self) -> bool {
+        false
+    }
+
     /// Update `st_uid` / `st_gid`. Default returns Unsupported;
     /// FSes that persist owners override.
     fn set_owners<'a>(&'a self, _uid: u32, _gid: u32) -> FsFuture<'a, ()> {
@@ -3047,8 +3054,8 @@ pub trait FileOps: Send + Sync {
     }
 
     /// If this fd is a terminal a process can have as its controlling tty,
-    /// return its stable id: [`TTY_ID_CONSOLE`] for the boot console, or
-    /// the `/dev/pts/<N>` index for a PTY slave. `None` for non-ttys. Used
+    /// return its stable id: [`tty_id_vt`] or [`tty_id_serial`] for a console
+    /// tty, or the `/dev/pts/<N>` index for a PTY slave. `None` for non-ttys. Used
     /// by the job-control SIGTTIN/SIGTTOU check to match the fd against the
     /// caller's controlling terminal. Default: not a tty.
     fn tty_id(&self) -> Option<u32> {
@@ -3083,6 +3090,15 @@ pub trait FileOps: Send + Sync {
     /// object is not a tty.
     fn tty_acquire_controlling(&self, _arg: usize, _readable: bool) -> Result<bool, FsError> {
         Ok(false)
+    }
+
+    /// The lock that a `write(2)` to this tty holds from its first byte to
+    /// its last. `Some` also says that [`Self::write`] may take a part of the
+    /// buffer and that a blocking `write(2)` waits for room for the rest
+    /// (`iterate_tty_write`, `n_tty_write`). Default: `None`, for a file that
+    /// is no pty.
+    fn tty_write_lock(&self) -> Option<&devfs_pty::WriteLock> {
+        None
     }
 
     /// True when this tty has `TOSTOP` set (background writes raise
@@ -3364,8 +3380,7 @@ pub fn fs_inode_can_poll(file_type: FileType) -> bool {
 
 // ── Controlling-tty ids ─────────────────────────────────────────
 
-/// Stable [`FileOps::tty_id`] for the VT console tty (`/dev/tty0`,
-/// `/dev/ttyN`, and `/dev/console` when the console is a VT). A reserved
+/// Stable [`FileOps::tty_id`] for VT 1's tty, `/dev/tty1`. A reserved
 /// high value so it never collides with a `/dev/pts/<N>` PTY index (those
 /// count up from 0). The userspace controlling-tty table uses the same value
 /// (`handlers::CTTY_CONSOLE`).
@@ -3390,14 +3405,40 @@ pub const fn tty_id_serial(n: u32) -> u32 {
     TTY_ID_SERIAL0 - n
 }
 
-/// True for the kernel console ttys (the VT tty and the UART's tty),
+/// The ids of the VTs from 2 on follow this one.
+const TTY_ID_VT_BASE: u32 = 0xFFFF_FE00;
+
+/// Stable [`FileOps::tty_id`] for VT `n`'s tty, `/dev/tty<n>`
+/// (`1..=vt::MAX_VT`). The block is far below the UARTs', and as far above
+/// the `/dev/pts/<N>` indices.
+pub const fn tty_id_vt(n: u32) -> u32 {
+    if n == 1 {
+        TTY_ID_CONSOLE
+    } else {
+        TTY_ID_VT_BASE + n
+    }
+}
+
+/// The VT whose tty has the id `id`.
+pub const fn vt_of_tty_id(id: u32) -> Option<u32> {
+    if id == TTY_ID_CONSOLE {
+        Some(1)
+    } else if id > TTY_ID_VT_BASE + 1 && id <= TTY_ID_VT_BASE + vt::MAX_VT {
+        Some(id - TTY_ID_VT_BASE)
+    } else {
+        None
+    }
+}
+
+/// True for the kernel console ttys (the VTs' and the UART's tty),
 /// as opposed to PTYs. This covers the probed-UART ttys too: a
 /// `ttyS1` fd must take the console path in `/dev/tty` opens, PTY
 /// job-control filtering and console-reader accounting, exactly like
 /// `ttyS0` — it is a console tty, just not a registered `console=`
 /// console (see [`console_tty`] docs).
 pub const fn is_console_tty_id(id: u32) -> bool {
-    id == TTY_ID_CONSOLE || (id <= TTY_ID_SERIAL0 && id >= TTY_ID_SERIAL0 - MAX_EXTRA_SERIAL_TTYS)
+    vt_of_tty_id(id).is_some()
+        || (id <= TTY_ID_SERIAL0 && id >= TTY_ID_SERIAL0 - MAX_EXTRA_SERIAL_TTYS)
 }
 
 // ── POSIX poll(2) event bits ────────────────────────────────────
@@ -9854,6 +9895,9 @@ impl FsInstance for BindMount {
     fn root(&self) -> Arc<dyn DirOps> {
         self.root.clone()
     }
+    fn kill_sb(&self) {
+        self.source.kill_sb();
+    }
     fn name(&self) -> &str {
         // POSIX `mount(2)` / `proc(5)` both report bind mounts with
         // their source FS name; matches Linux's /proc/mounts shape
@@ -9971,6 +10015,9 @@ impl fmt::Debug for FileMount {
 impl FsInstance for FileMount {
     fn root(&self) -> Arc<dyn DirOps> {
         Arc::new(EmptyDir)
+    }
+    fn kill_sb(&self) {
+        self.source.kill_sb();
     }
     fn name(&self) -> &str {
         &self.fs_name

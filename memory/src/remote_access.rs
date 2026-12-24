@@ -59,6 +59,17 @@ enum PageStep {
     ExpandStack,
 }
 
+/// Whether a region with `perms` is a device or PFN mapping (`VM_IO`,
+/// `VM_PFNMAP`): its frames need not be allocator RAM, so nothing but the
+/// mapping itself says how they may be read. Every mapping of a device's or
+/// kernel object's own frames is made `SHARED | LOCK_EXEMPT`, and declares
+/// `PINNABLE_RAM` when they are ordinary RAM.
+pub(super) fn is_pfn_mapping(perms: RegionPerms) -> bool {
+    perms.contains(RegionPerms::SHARED)
+        && perms.contains(RegionPerms::LOCK_EXEMPT)
+        && !perms.contains(RegionPerms::PINNABLE_RAM)
+}
+
 /// `mm/gup.c::check_vma_flags` for a NARF region.
 ///
 /// - `VM_IO | VM_PFNMAP` → `-EFAULT`. NARF's device/PFN mappings (and the
@@ -72,10 +83,7 @@ enum PageStep {
 /// - A read of a `!VM_READ` VMA needs `FOLL_FORCE` (every VMA has
 ///   `VM_MAYREAD`).
 fn vma_admits(perms: RegionPerms, access: RemoteAccess) -> bool {
-    if perms.contains(RegionPerms::SHARED)
-        && perms.contains(RegionPerms::LOCK_EXEMPT)
-        && !perms.contains(RegionPerms::PINNABLE_RAM)
-    {
+    if is_pfn_mapping(perms) {
         return false;
     }
     if access.write {

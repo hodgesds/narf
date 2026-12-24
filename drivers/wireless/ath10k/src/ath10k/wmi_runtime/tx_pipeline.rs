@@ -148,6 +148,11 @@ impl Pipeline {
     pub(super) fn owns(&self, id: u16) -> bool {
         self.entries.iter().any(|e| e.id == id)
     }
+    /// Drop entries whose IDs were freed without ever being published: no
+    /// receipt will name them.
+    pub(super) fn forget(&mut self, ids: &[u16]) {
+        self.entries.retain(|e| !ids.contains(&e.id));
+    }
     /// Retire the ID named by one terminal HTT receipt.
     pub(super) fn complete(&mut self, receipt: htt::TxReceipt) -> Completion {
         let Some(at) = self.entries.iter().position(|e| e.id == receipt.id) else {

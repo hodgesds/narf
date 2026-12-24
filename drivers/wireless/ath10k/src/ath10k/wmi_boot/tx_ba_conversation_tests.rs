@@ -164,7 +164,7 @@ fn smoke_ath10k_tx_ba_teardown_retains_aggregate_payloads() -> TestResult {
     let _ = drive(h.device.disassociate());
     if !h.closed()
         || h.model(|m| m.inner.storage.as_ref().unwrap().tx.pending()) != AGGREGATE
-        || h.device.radio.try_lock().unwrap().tx_in_flight() != AGGREGATE
+        || h.device.radio.try_lock().unwrap().tx_in_flight() != 0
     {
         return TestResult::Fail("teardown released in-flight aggregate MPDU DMA");
     }

@@ -400,6 +400,14 @@ impl Owner {
     pub fn retire(&self) {
         self.radio.0.store(false, Ordering::Release);
     }
+    /// The same radio is usable again: later scans record new hints, and what
+    /// was handed out before `retire` stays invalid.
+    pub fn renew(&mut self) {
+        if !self.radio.0.load(Ordering::Acquire) {
+            self.radio = Arc::new(Life(AtomicBool::new(true)));
+            self.window = None;
+        }
+    }
 }
 impl Drop for Owner {
     fn drop(&mut self) {

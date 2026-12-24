@@ -66,7 +66,9 @@ pub fn contended_irq_lock(cpu: usize) -> usize {
 /// device request gate must too: a waiter that cannot take the shootdown IPI
 /// and never drains it leaves the sender (who may hold the very gate being
 /// waited on) spinning on its ack forever. Linux forbids the shape outright —
-/// TLB-flush IPIs WARN under `irqs_disabled()`.
+/// TLB-flush IPIs WARN under `irqs_disabled()`. A wait that serves only its own
+/// kind of request can still deadlock with a wait of another kind, so this
+/// serves them all. It may also be called with interrupts on.
 #[inline]
 pub fn service_masked_spin() {
     run_lock_spin_hook();
@@ -647,8 +649,8 @@ unsafe fn irq_restore(_: IrqSavedState) {}
 /// with `IrqSafeSpinLock` (an inner lock's restore returns to "still
 /// masked"; this call's restore returns to the original state).
 ///
-/// Bounded, non-blocking work only — never `.await` or spin on another
-/// CPU while masked. There is no unwinding in the kernel (panic
+/// Bounded, non-blocking work only: never `.await`, and wait for another CPU
+/// only with [`service_masked_spin`] in the loop. There is no unwinding in the kernel (panic
 /// aborts), so a straight-line restore after `f` is sufficient.
 #[inline]
 pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {

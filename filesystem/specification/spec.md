@@ -1562,9 +1562,12 @@ ring or a read that drains it publishes the level without waking anyone; any
 other transfer by a caller that did not block makes no wake call and takes no
 lock. A caller that blocked earlier in the syscall relays one exclusive waiter
 on its own side while work remains (`wake_next_reader`/`wake_next_writer`).
-Callers that may have re-executed after a park pass `slept = true`. Wakes are
-plain targeted wakes for every size: like Linux's `WF_SYNC` pipe wakeup with
-`NEXT_BUDDY` off, they never ask the scheduler to preempt the waker.
+Callers that may have re-executed after a park pass `slept = true`. The wake of
+the peer on an empty or full edge is a synchronous one (`WF_SYNC`) for every
+size, issued through `narf_scheduler::SyncWakes` once the locks of the pipe are
+released, so that the scheduler can place the peer; relays are plain targeted
+wakes. Like Linux's with `NEXT_BUDDY` off, none asks the scheduler to preempt the
+waker.
 `FifoShared::publish_transfer` uses these rules for named FIFOs; open and final
 close wake every affected blocker.
 
@@ -1777,9 +1780,12 @@ system-wide by `tty_id()` / `as_pty_master_id()` (`pty_by_id`, `pty_index`),
 since indices repeat across instances. Boot mounts one instance at
 `/dev/pts` with systemd's `mode=620,gid=5` (`boot_devpts`).
 A pty holds at most `PTY_INPUT_MAX` bytes of input for its slave (n_tty's
-buffer plus Linux's 8192-byte flip-buffer limit): a master write returns the
-count it had room for, then `FsError::WouldBlock` until the slave reads
-(`POLL_OUT` returns with 256 bytes of room), or `EIO` when no slave is open.
+buffer plus Linux's 8192-byte flip-buffer limit), whether a slave is open or
+not: `FileOps::write` on the master returns the count it had room for, then
+`FsError::WouldBlock` until a slave reads (`POLL_OUT` returns with 256 bytes of
+room). `FileOps::tty_write_lock` is `Some` for both ends of a pty and tells
+`write(2)`/`writev(2)` to go on, waiting for room, until all of the buffer is
+written, and to hold the end's `WriteLock` for that long. Wrappers forward it.
 `DirOps::entry_ino(name)` is the inode number readdir reports for an entry
 (`d_ino`), equal to that entry's `st_ino`; it must not open the entry, and
 the default `None` leaves the readdir handler's placeholder. A devpts root
@@ -1810,10 +1816,28 @@ activation sends its release signal and waits for `VT_RELDISP` acceptance
 before publishing the active VT, notifying sysfs, and signalling acquisition.
 A completed switch also notifies the installed VT-switch repaint hook
 (`narf_console::notify_vt_switch`) with the new active VT, after the VT
-state lock is released, so the framebuffer console redraws its character
-grid over the previous scanout owner's pixels; with no hook installed the
-notification is a no-op.
-Rejection leaves the old VT active. A dead controller reverts to VT_AUTO.
+state lock is released, so the framebuffer console paints that VT's own
+character grid over the previous VT's text or scanout owner's pixels; with no
+hook installed the notification is a no-op. Output of a VT in the background, or
+in `KD_GRAPHICS`, changes the VT's grid only (`narf_console::write_vt_raw`), and
+`KD_TEXT` paints the foreground VT again. A text VT that comes to the foreground
+takes the framebuffer from a program that has it
+(`narf_console::fb_release_from_user`).
+Rejection leaves the old VT active. A dead controller reverts to VT_AUTO, and
+its VT to `KD_TEXT` and the default keyboard mode. A VT_AUTO VT in `KD_GRAPHICS`
+is not left: `VT_ACTIVATE` is 0 and changes nothing. An open file of a console
+tty holds a `console_tty::OpenTty`, by which `VT_OPENQRY` finds the lowest VT
+that nobody has open and `VT_GETSTATE` the VTs in use.
+Each VT is a tty of its own (`console_tty::vt_port(n)`, id `tty_id_vt(n)`,
+device 4:n): termios, window size, line discipline, foreground group, and
+through its id the session. Queued key events go to the VT in the foreground
+before a VT tty is read or polled, and before the foreground VT or its keyboard
+mode changes; in mode `K_OFF` they are dropped. `/dev/tty0`, and
+`/dev/console` when that is `tty0`, name the foreground VT when they are opened,
+and the open file stays with that VT (`FileOps::open_instance`);
+`console_tty::boot_console()` is the tty of init's fds 0, 1 and 2, VT 1 for
+`tty0`. The VT and KD ioctls act on the VT of the open file; `KDSETMODE` sets
+its mode (`vt::kd_mode`), and `EINVAL` is anything but the four `KD_*` values.
 `VT_WAITACTIVE` through `FileOps::ioctl_user` sleeps on a registered wake and
 unregisters on cancellation; the direct synchronous ioctl returns WouldBlock
 until the target is active. `/dev/tty` forwards this async ioctl contract.
@@ -1839,15 +1863,15 @@ process/PTY transaction and publishes session plus foreground group together;
 record to the Linux-compat syscall policy. A console tty implements
 `tty_acquire_controlling` and `tty_fg_pgrp` over its port; which session holds
 it lives with the syscall layer's tables, reached through the hooks of
-`console_tty::install_ctty_hooks` (acquire, is-it-the-caller's, detach, session
-id). Other objects retain the default `None`/`false` behavior. The VT ioctls
-that change something (`VT_ACTIVATE`, `VT_WAITACTIVE`, `VT_SETMODE`,
-`VT_RELDISP`, `KDSETMODE`, `KDSKBMODE`, `KDSKBDIACR`, `KDSKBDIACRUC`,
-`KDSIGACCEPT` and every `KDFONTOP` but the get) need `console_tty::vt_perm`: the
-terminal is the caller's controlling one, or `CAP_SYS_TTY_CONFIG`, else `EPERM`.
-`KDSIGACCEPT` needs `CAP_KILL` as well, and `KDSKBENT` and `KDSKBSENT`, whose
-tables every VT shares, need `CAP_SYS_TTY_CONFIG` itself. `KDSKBMETA` needs
-neither.
+`console_tty::install_ctty_hooks` (acquire with the ioctl's argument,
+is-it-the-caller's, detach, session id). Other objects retain the default
+`None`/`false` behavior. The VT ioctls that change something (`VT_ACTIVATE`,
+`VT_WAITACTIVE`, `VT_SETMODE`, `VT_RELDISP`, `KDSETMODE`, `KDSKBMODE`,
+`KDSKBDIACR`, `KDSKBDIACRUC`, `KDSIGACCEPT` and every `KDFONTOP` but the get)
+need `console_tty::vt_perm`: the terminal is the caller's controlling one, or
+`CAP_SYS_TTY_CONFIG`, else `EPERM`. `KDSIGACCEPT` needs `CAP_KILL` as well, and
+`KDSKBENT` and `KDSKBSENT`, whose tables every VT shares, need
+`CAP_SYS_TTY_CONFIG` itself. `KDSKBMETA` needs neither.
 
 With `linux-compat`, `MqueueFs::new(ipc_namespace_id)` exposes the same live
 queue objects used by `mq_open`/`mq_unlink`/send/receive/notify/getsetattr.
@@ -1932,10 +1956,12 @@ cgroup namespace that the file was opened with, whoever writes; `clone_into` by
 those of the caller, who also needs write permission on `dst` itself. The
 credentials are the userspace crate's: `install_current_cred_hook` gives
 cgroupfs the current one as a `Credential`, which answers `may_write(uid, gid,
-perms)`. `rmdir` ends a cgroup for good, however long a mount or a descriptor
-still shows it: a move into it and a `mkdir` in it are `ENODEV`. A refused move
-leaves the task charged where it was, whatever the limits there; moving a task
-that exits meanwhile is `ESRCH`.
+perms)`. A kernel task whose CPUs are the kernel's decision, one bound to a CPU
+or a workqueue worker, is not moved: `EINVAL` (`cgroup_procs_write_start`,
+`PF_NO_SETAFFINITY`). `rmdir` ends a cgroup for good, however long a mount or a
+descriptor still shows it: a move into it and a `mkdir` in it are `ENODEV`. A
+refused move leaves the task charged where it was, whatever the limits there;
+moving a task that exits meanwhile is `ESRCH`.
 
 A `cgroup2` mount made in a cgroup namespace (`CgroupFs::for_mounter`) starts
 at the namespace's root; `CgroupFs::new` is the whole hierarchy. Which cgroup
@@ -4515,6 +4541,11 @@ reference. Each open keeps it through namespace changes and target exit.
 Renderers receive the selected network table ID, including zero for the
 initial namespace. Reads at offset zero refresh the table. Short reads
 at subsequent offsets continue the same snapshot.
+A `net.*` sysctl with a value for each network namespace is bound the same way
+when a lookup finds it. `ProcFile::owners` names its owner, and
+`FileOps::grants_owner_mode` gives open(2) and access(2) by a task that
+administers the namespace the owner's mode bits (`net_ctl_permissions`).
+`ProcFile::write_at` tells a file at which offset it is written.
 The raw IPv4 and IPv6 tables enumerate raw IP sockets with their creator UID,
 inode and IP protocol in the local port column. The multicast tables show
 interface indices, group addresses and device membership counts for the
@@ -4843,7 +4874,19 @@ pub fn set_perf_event_paranoid(n: i32) -> Result<(), FsError>; // -1..=3, else I
 pub const PERF_EVENT_MLOCK_KB_DEFAULT: i32;                     // 512 + PAGE_SIZE / 1024 = 516
 pub fn perf_event_mlock_kb() -> i32;     // live kernel.perf_event_mlock_kb
 pub fn set_perf_event_mlock_kb(kb: i32);
+pub fn perf_event_max_stack() -> i32;    // live kernel.perf_event_max_stack; boots 127
+pub fn perf_event_max_contexts_per_stack() -> i32; // boots 8
+pub struct PerfCallchainUser;            // an event that samples call chains
+impl PerfCallchainUser {
+    pub fn new(max_stack: i32) -> Option<Self>; // None (EOVERFLOW) above the limit
+    pub fn max_contexts(&self) -> i32;
+}
 ```
+
+`kernel.perf_event_max_stack` (0 to 655360) and
+`kernel.perf_event_max_contexts_per_stack` (0 to 1000) are Linux's
+`callchain_sysctl_table`: 0644 `proc_dointvec_minmax` ints. A value out of range
+is `EINVAL`; one in range is `EBUSY` while any `PerfCallchainUser` lives.
 
 `kernel.perf_event_mlock_kb` is Linux's `sysctl_perf_event_mlock`: a 0644
 `proc_dointvec` int that boots at 516 KiB (512 KiB of data plus the metadata

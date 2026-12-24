@@ -15,7 +15,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::Ordering;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -27,6 +27,12 @@ mod checked;
 pub use checked::{read_field_checked, write_field_checked};
 #[path = "ec_checked.rs"]
 mod ec_checked;
+#[path = "ec_gate.rs"]
+mod ec_gate;
+pub use ec_gate::{
+    acquire_ec_txn_gate, ec_global_lock, set_ec_global_lock, try_acquire_ec_txn_gate, EcTxnGate,
+    EcTxnTimeout,
+};
 #[cfg(feature = "kernel-test")]
 #[path = "oregion_test_scope.rs"]
 mod test_scope;
@@ -865,131 +871,6 @@ pub fn set_ec_ports(data: u16, cmd: u16) {
 /// the EC's _CRS (or when no PNP0C09 was present).
 pub fn ec_ports() -> Option<(u16, u16)> {
     *EC_PORTS.lock()
-}
-
-// ── Shared EC transaction gate (issue #913) ───────────────────────
-//
-// ONE gate for every multi-step EC command stream in the tree:
-//   - this module's EmbeddedControl access units (`ec_read_unit` /
-//     `ec_write_unit`, the checked Field path) and `ec_query`
-//     (AML EmbeddedControl field access + the AML-side SCI drain),
-//   - the `ec` facade's `read_byte` / `write_byte` / `query` /
-//     `burst_enable` / `burst_disable`,
-//   - the platform driver's `AcpiEc::{read_byte, write_byte, query}`
-//     (which used to carry its own per-instance gate).
-//
-// Why shared: the EC has ONE command register and ONE data register
-// (ACPI 6.5 §12.3) — there is no per-caller transaction context, so
-// two command streams interleaved mid-sequence are necessarily
-// interpreted against one state machine and corrupt each other.
-// The platform gate alone could never exclude the AML paths, and
-// the AML paths had no gate at all. On SMP the interleave is real:
-// both paths spin (they never yield mid-transaction), so two CPUs
-// can run two transactions concurrently.
-//
-// Semantics mirror the old platform gate: spin with interrupts
-// ENABLED (transactions wait up to 100 ms per IBF/OBF step, and
-// masking interrupts for a whole EC round-trip is what the old
-// GLOBAL_EC lock did wrong). TASK CONTEXT ONLY — no IRQ handler
-// may acquire it: an IRQ-context acquirer spinning while the
-// interrupted task held the gate would deadlock a single CPU.
-// That invariant already holds: the SCI ISR only records bits and
-// wakes the drain task, and every EC transaction in-tree runs
-// from task context.
-//
-// Scope notes:
-// - Single port reads (`ec_status`, facade `status`) are NOT gated:
-//   one read is already atomic; there is no sequence to interleave.
-// - An EmbeddedControl OpRegion access unit is ONE span under this
-//   gate, as in Linux's `acpi_ec_space_handler` (drivers/acpi/ec.c):
-//   the gate is taken once for every byte of the unit, and a
-//   multi-byte unit (`bits > 8`) is bracketed by BE_EC … BD_EC
-//   ([`ec_unit_span`]). The strict checked Field path holds the gate
-//   the same way across a whole Field ([`ec_burst_span`]).
-// - The ec facade's standalone `burst_enable` / `burst_disable` take
-//   the gate per call, so a span built from them is not atomic; the
-//   OpRegion path above does not use them.
-// - Nothing that can re-enter EC runs while the gate is held:
-//   query-drain handlers and `_Qxx` methods run only after the query
-//   transaction returns.
-static EC_TXN_GATE: AtomicBool = AtomicBool::new(false);
-
-/// Whether every EC transaction also takes the ACPI global lock: the EC
-/// device's `_GLK` (`acpi_ec->global_lock`), set by the platform EC driver.
-static EC_GLOBAL_LOCK: AtomicBool = AtomicBool::new(false);
-
-/// `ACPI_EC_UDELAY_GLK`: `acpi_acquire_global_lock(1000, ..)`, milliseconds.
-const EC_GLK_TIMEOUT_MS: u16 = 1000;
-
-/// Make EC transactions take the global lock (`_GLK` = 1) or not.
-pub fn set_ec_global_lock(on: bool) {
-    EC_GLOBAL_LOCK.store(on, Ordering::Release);
-}
-
-/// Whether EC transactions take the global lock.
-pub fn ec_global_lock() -> bool {
-    EC_GLOBAL_LOCK.load(Ordering::Acquire)
-}
-
-/// An EC transaction could not take the global lock within
-/// `ACPI_EC_UDELAY_GLK` (Linux fails it with -ENODEV).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct EcGlobalLockTimeout;
-
-/// RAII holder for [`EC_TXN_GATE`], and for the global lock when the EC
-/// uses it. Only constructible via [`acquire_ec_txn_gate`] /
-/// [`try_acquire_ec_txn_gate`].
-#[derive(Debug)]
-pub struct EcTxnGate {
-    global_lock: bool,
-}
-
-impl Drop for EcTxnGate {
-    fn drop(&mut self) {
-        EC_TXN_GATE.store(false, Ordering::Release);
-        if self.global_lock {
-            let _ = crate::sync::release_global_lock();
-        }
-    }
-}
-
-/// Take the global lock when the EC uses it, then spin until the shared EC
-/// transaction gate is ours (`acpi_ec_transaction`,
-/// `acpi_ec_space_handler`). The global lock is taken first, never while
-/// the gate is held: its wait may yield, and an AML method holding `\_GL`
-/// takes the gate for an EC field with the lock already its own.
-pub fn acquire_ec_txn_gate() -> Result<EcTxnGate, EcGlobalLockTimeout> {
-    let global_lock = ec_global_lock();
-    if global_lock && crate::sync::acquire_global_lock(EC_GLK_TIMEOUT_MS) != Ok(true) {
-        return Err(EcGlobalLockTimeout);
-    }
-    while EC_TXN_GATE
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
-    Ok(EcTxnGate { global_lock })
-}
-
-/// Non-blocking attempt on the shared EC transaction gate (and the global
-/// lock, when the EC uses it). `None` when another transaction holds
-/// either. Test hook; production transactions use the blocking
-/// [`acquire_ec_txn_gate`].
-pub fn try_acquire_ec_txn_gate() -> Option<EcTxnGate> {
-    let global_lock = ec_global_lock();
-    if global_lock && crate::sync::acquire_global_lock(0) != Ok(true) {
-        return None;
-    }
-    match EC_TXN_GATE.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed) {
-        Ok(_) => Some(EcTxnGate { global_lock }),
-        Err(_) => {
-            if global_lock {
-                let _ = crate::sync::release_global_lock();
-            }
-            None
-        }
-    }
 }
 
 #[cfg(target_arch = "x86_64")]

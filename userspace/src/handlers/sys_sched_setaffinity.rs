@@ -14,6 +14,7 @@ use super::*;
 ///
 /// long sched_setaffinity(pid_t pid, const struct cpumask *in_mask) {
 ///         p = find_get_task(pid);           if (!p) return -ESRCH;
+///         if (p->flags & PF_NO_SETAFFINITY) return -EINVAL;
 ///         if (!check_same_owner(p) &&
 ///             !ns_capable(__task_cred(p)->user_ns, CAP_SYS_NICE))
 ///                                           return -EPERM;
@@ -52,6 +53,13 @@ pub(crate) fn sys_sched_setaffinity(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(ESRCH));
         return;
     };
+
+    // `PF_NO_SETAFFINITY`: a kernel task that the kernel bound to its CPUs
+    // stays there, whoever asks.
+    if narf_scheduler::task_affinity_is_bound(narf_scheduler::TaskId(task)) {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
 
     // `check_same_owner(p)`, else CAP_SYS_NICE in the TARGET's user
     // namespace. Without the capability arm a privileged caller could not

@@ -305,7 +305,7 @@ before PN, bounded authenticated A-MSDU receive, fixed-country non-DFS
 5-GHz operation and station power-save intent before carrier. RAW transmit
 aggregation is capped at one MPDU. Terminal teardown drives native
 DOWN/DELETE, every sparse-ID UNMAP and STOP/STOPPED with receive
-quiescence, and retains DMA. Recovery parks all CEs and verifies BME
+quiescence, after which the same radio takes the next join. Recovery parks all CEs and verifies BME
 disable before a fresh chip reset, authenticated ROM provisioning and a new
 runtime/interface; retirement tokens, unique TX cookies and reserved old
 names fence cancelled control and late publication. Three fresh boots

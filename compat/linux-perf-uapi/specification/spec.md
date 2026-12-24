@@ -15,7 +15,8 @@ alignment on NARF's supported 64-bit architectures.
 
 The crate exports `PerfEventAttr`, `PerfEventHeader`, attribute-size constants,
 event/config constants, sample/read-format bits, attribute flag bits, and
-record type/misc constants, and `PERF_SAMPLE_REGS_ABI_{NONE,32,64}` tags.
+record type/misc constants, `PERF_SAMPLE_REGS_ABI_{NONE,32,64}` tags, and the
+`PERF_CONTEXT_{KERNEL,USER}` marks of a call chain.
 Callchain exclusion flags describe stack collection independently of the
 sample's user/kernel counting exclusions.
 

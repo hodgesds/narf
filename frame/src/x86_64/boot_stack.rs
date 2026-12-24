@@ -58,6 +58,24 @@ pub fn usage() -> Usage {
     scan(guard, bottom, top, word)
 }
 
+/// Record the stack for walks of this CPU's frames: the boot CPU's executor
+/// stays on it. Call on the boot CPU.
+pub fn register() {
+    unsafe extern "C" {
+        static __boot_stack_bounds: [u64; 3];
+    }
+    // SAFETY: as in [`usage`].
+    let [_, bottom, top] = unsafe { core::ptr::addr_of!(__boot_stack_bounds).read() };
+    // `boot.S` runs Rust on the stack's address in the image window.
+    let virt = |link_phys: u64| narf_memory::kaslr::kernel_virt_base() + link_phys;
+    narf_memory::kstack::set_cpu_stack(
+        narf_memory::kstack::CpuStack::Executor,
+        0,
+        virt(bottom),
+        virt(top),
+    );
+}
+
 /// Pure paint scan behind [`usage`] (#4036), fixture-testable
 /// without boot memory. Bounds are trusted as the boot.S
 /// contract states them (`guard <= bottom <= top`, 8-byte

@@ -102,6 +102,7 @@ mod map_count_tests;
 mod may_prot_tests;
 mod memtype_tests;
 mod mmu_notifier_tests;
+mod nofault_tests;
 mod page_monitor_tests;
 mod pageattr_tests;
 mod remote_access_tests;
@@ -119,9 +120,9 @@ pub use address_space::{
     set_max_map_count, with_address_space_shared_mapping_transaction,
     with_shared_mapping_transaction, AddressSpace, AddressSpaceError, BrkUpdateResult, ClearRefs,
     Conform, FileFaultError, FixedRelocationError, FutureLockPolicy, HugeRegion, MappingReceipt,
-    MemSizeStats, MmUser, MmapPlacement, MoveShared, MremapLimits, NumaRegionSnapshot, PageView,
-    PlacePage, Region, RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode,
-    StackGrowthLimits, ZapOutcome, DEFAULT_MAX_MAP_COUNT,
+    MemSizeStats, MmUser, MmapPlacement, MoveShared, MremapLimits, NofaultReader,
+    NumaRegionSnapshot, PageView, PlacePage, Region, RegionMetadata, RegionPerms, RemoteAccess,
+    RemoteBuf, SharedMremapMode, StackGrowthLimits, ZapOutcome, DEFAULT_MAX_MAP_COUNT,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
 

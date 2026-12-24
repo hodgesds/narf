@@ -542,8 +542,13 @@ Linux `smp_call_function_single(cpu, func, info, 1)`, the base of
 membarrier IPI on the target. The target runs `func` with interrupts masked
 from `smp::service_pending_barriers`, which the IPI handler and the lock spin
 paths already call, and then hands back the result. A call on the caller's
-own CPU runs inline with interrupts masked. A waiting caller services its own
-mailbox, so two CPUs that call each other cannot deadlock. If the target
+own CPU runs inline. Interrupts stay masked until the result is in: the
+mailbox's owner must not be preempted or interrupted by another caller. It
+waits with `sync::service_masked_spin`, which serves its own mailbox,
+`membarrier` rendezvous and TLB shootdowns, so two CPUs that wait for each
+other cannot deadlock. Every wait for another CPU that can run with
+interrupts masked must serve all three, as `smp::remote_barrier`, the
+shootdown sender, `hrtimer_cancel` and `del_timer_sync` do. If the target
 never picks the call up, the caller withdraws it after `PENDING_SPIN_LIMIT`
 polls (`Timeout`). A call the target has already claimed is always waited
 for. `func` runs in interrupt context, possibly on top of a lock spin, so it

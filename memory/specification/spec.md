@@ -79,6 +79,9 @@ impl KernelStack {
 pub struct GuardHit { pub stack_base: u64, pub stack_top: u64 }
 pub fn guard_hit(addr: u64) -> Option<GuardHit>;      // lock-free, fault path
 pub fn stack_containing(addr: u64) -> Option<(u64, u64)>;
+pub enum CpuStack { Executor, Irq, Entry, Exception }
+pub fn set_cpu_stack(which: CpuStack, index: usize, base: u64, top: u64);
+pub fn cpu_stacks() -> [(u64, u64); CPU_STACKS];      // the running CPU's, lock-free
 pub fn area_contains(addr: u64) -> bool;
 pub fn randomize_window();
 ```
@@ -88,6 +91,11 @@ allocated. Leaves use `valloc`'s flags (RW, NX, non-global, protection key 0).
 `guard_hit` attributes an unmapped address to the stack in the next slot up —
 the one whose overflow reaches it — and is what #PF/#DF (x86_64) and the
 bad-stack entry (aarch64) consult.
+
+Each CPU records with `set_cpu_stack` the stacks it keeps for good: the
+executor's, the hard-interrupt handlers', the baseline entry stack and the
+exception stacks. Those and the stack of the current task are all that a walk of
+the running context's frames may read (Linux `get_stack_info`).
 
 ```rust
 pub struct PhysFrame;     // owned 4 KiB physical frame (base page)
@@ -957,7 +965,7 @@ pub unsafe fn revoke_device_frames(spaces: &[Arc<AddressSpace>], start: PhysAddr
     refault: Arc<dyn DeviceFrameRefault>) -> Result<DeviceFrameRevocation, AddressSpaceError>;
 /// While a revocation lives: materialize (mmap, fork child), mprotect and
 /// with_revoked_shared_frames/migrate_shared_frame_locked never map a frame of it in
-/// a SHARED region; copy_user_bytes_nofault stops at one; a fault on one
+/// a SHARED region; a NofaultReader stops at one; a fault on one
 /// calls its refault with no lock held and waits through the installed
 /// waiter. Ok retries the access (once the revocation is dropped, the
 /// ordinary repair installs the same frame and adds its rmap owner once);
@@ -1480,7 +1488,14 @@ impl AddressSpace {
     pub fn regions_metadata_snapshot(&self) -> Vec<RegionMetadata>;
     /// Length of the base-page or hardware-huge region starting at `base`.
     pub fn region_len_at_base(&self, base: VirtAddr) -> Option<u64>;
-    /// Copy resident bytes through owned physical backing without user faults.
+    /// Read resident, readable user RAM through the direct map from interrupt
+    /// or NMI context: no fault and no wait. None when the region tables are
+    /// locked. A read ends at a hole, a lazy, guard, PROT_NONE or revoked page,
+    /// a page whose protection key refuses it, a device or PFN mapping
+    /// (SHARED | LOCK_EXEMPT without PINNABLE_RAM) and a frame past
+    /// direct_map_phys_end(). It holds the tables' locks until dropped.
+    pub fn nofault_reader(&self) -> Option<NofaultReader<'_>>;
+    /// The same read from process context: it waits for the region tables.
     pub fn copy_user_bytes_nofault(&self, vaddr: VirtAddr, dst: &mut [u8])
         -> usize;
     /// Retain resident readable RAM under its mapping lock. Returns None for

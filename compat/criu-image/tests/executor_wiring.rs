@@ -126,6 +126,8 @@ fn sockets() -> SocketPlan {
                     port: 5353,
                     shutdown: 0,
                 },
+                sock_flags: 0,
+                v6only: None,
             },
             PlannedSocket {
                 fd: 5,
@@ -137,6 +139,8 @@ fn sockets() -> SocketPlan {
                     backlog: 128,
                     shutdown: 0,
                 },
+                sock_flags: 0,
+                v6only: None,
             },
         ],
     }

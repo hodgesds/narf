@@ -68,13 +68,29 @@ publication and final release have one runtime-table critical section each.
 
 Architecture-neutral task/CPU identities and calibrated deadlines apply on
 x86_64 and aarch64. Existing scheduler `responsive_spin_until` drives waits;
-a stackful caller cooperatively yields only when IRQs are enabled and outside
-IRQ context. Early boot, plain executor polls and IRQ-masked contexts retain
-bounded responsive polling; no executor-reentrant block_on is used.
+a caller may give its CPU away only with IRQs and preemption enabled and
+outside IRQ context. Contending for a Mutex, an Event, the global lock or the
+EC, a stackful caller then yields, and a plain kernel task, which is polled on
+the executor's stack and cannot be switched out, polls its CPU's other kernel
+tasks (`poll_one_round_nested`, one level deep), so a holder that was preempted
+on that CPU gets to release. Early boot and IRQ-masked contexts keep bounded
+responsive polling; no executor-reentrant block_on is used.
+
+### EC transactions (`oregion::acquire_ec_txn_gate`)
+
+One mutex serialises every EC command stream (Linux `ec->mutex`). With `_GLK`
+the global lock is taken first, for at most 1000 ms (`ACPI_EC_UDELAY_GLK`). A
+waiter on its own stack sleeps on a wait queue until the release wakes it; one
+that cannot sleep polls as above. No wait for the mutex exceeds 5 s, and either
+timeout is `EcTxnTimeout`. The holder is not preempted and polls no other task
+until it is done, because some waiters can only spin; interrupts stay on. Each
+IBF/OBF step of a transaction is polled for at most 100 ms. Linux sleeps in
+those steps and lets the holder be preempted, which needs every waiter to be
+able to sleep.
 
 Stall uses calibrated busy_wait_cycles at at most 255 microseconds. Sleep is
-clamped to ACPICA's two-second bound and uses the same responsive/cooperative
-wait discipline. These sync paths are not a fully parked async interpreter.
+clamped to ACPICA's two-second bound; a stackful caller yields, the others poll
+responsively. These sync paths are not a fully parked async interpreter.
 
 ## 6. Dependencies
 
