@@ -4765,7 +4765,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             });
 
             // Stage::Late initcalls: FB console + virtio-gpu splash.
-            narf_init::register(narf_init::Stage::Late, "measured-boot", || {
+            // Measured boot is registered as the last of them, below: its task
+            // starts at once on another CPU, and its snapshot of the firmware
+            // blobs has to hold what the initcalls load (the rootfs scan).
+            let measured_boot: narf_init::InitFn = || {
                 narf_scheduler::spawn(async move {
                     // Firmware TCG event-log ingest (#1071): replay
                     // the firmware's measurements into the shadow
@@ -4815,7 +4818,8 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         "  measured-boot: starting hardware attestation..."
                     );
 
-                    // SAFETY: Single-threaded boot path, statics populated in _start_rust.
+                    // SAFETY: `_start_rust` wrote both once, long before the
+                    // initcalls; since then they are only read, on any CPU.
                     #[allow(static_mut_refs)]
                     // TODO(narf): migrate this boot-time static to addr_of!/OnceCell
                     // SAFETY: Valid memory or trusted environment
@@ -5004,7 +5008,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     );
                 });
                 narf_init::InitResult::Ok
-            });
+            };
 
             #[cfg(target_arch = "x86_64")]
             narf_init::register(narf_init::Stage::Late, "fb-console-install", || {
@@ -6110,6 +6114,8 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     _ => narf_init::InitResult::NotPresent,
                 }
             });
+
+            narf_init::register(narf_init::Stage::Late, "measured-boot", measured_boot);
 
             // Run every stage in order, then print the per-stage
             // summary (call counts + cycles) to console + (after
