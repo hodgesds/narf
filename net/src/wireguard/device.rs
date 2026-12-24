@@ -1431,7 +1431,8 @@ fn receive_data(dev: &Arc<WgDevice>, src: &Endpoint, msg: &mut [u8]) {
     deliver(dev, plain, ethertype);
 }
 
-/// Hand a decrypted packet to the stack on the device (`napi_gro_receive`).
+/// Hand a decrypted packet to the stack on the device (`napi_gro_receive`):
+/// after the encrypted one, when that is still being received.
 fn deliver(dev: &WgDevice, packet: &[u8], ethertype: u16) {
     let Some(ndev) = crate::iface::lookup_ifindex(dev.ifindex) else {
         return;
@@ -1444,18 +1445,7 @@ fn deliver(dev: &WgDevice, packet: &[u8], ethertype: u16) {
     frame.extend_from_slice(&dev.mac);
     frame.extend_from_slice(&ethertype.to_be_bytes());
     frame.extend_from_slice(packet);
-    let name = ndev.name.clone();
-    crate::tcp_stack::rx_handler_meta(
-        Some(&ndev),
-        &name,
-        &mut frame,
-        &crate::RxMeta::default(),
-        None,
-        false,
-    );
-    if ndev.software_gro {
-        crate::tcp_stack::gro_flush();
-    }
+    crate::softnet::netif_rx(&ndev, frame, crate::softnet::Entry::Tunnel);
 }
 
 // ── configuration (netlink) ─────────────────────────────────────────────

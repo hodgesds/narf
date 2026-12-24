@@ -94,6 +94,16 @@ impl Drop for SecPathScope {
     }
 }
 
+/// Run `receive` for a packet with no security path of its own, whatever
+/// this CPU is in the middle of receiving (`skb_scrub_packet` →
+/// `skb_ext_reset`).
+pub(crate) fn without_sec_path<R>(receive: impl FnOnce() -> R) -> R {
+    let cpu = current_cpu().min(MAX_CPUS - 1);
+    let prev = CURRENT[cpu].swap(ptr::null_mut(), Ordering::Relaxed);
+    let _scope = SecPathScope { cpu, prev };
+    receive()
+}
+
 /// The security path of the packet being received on this CPU.
 pub fn current() -> SecPath {
     let cpu = current_cpu().min(MAX_CPUS - 1);
@@ -393,14 +403,17 @@ fn rcv(
         return;
     }
     let _scope = SecPathScope::enter(&mut sp);
-    reinject(n.net_ns_id, iface, eth, inner, csum_unnecessary);
+    reinject(n.net_ns_id, iface, eth, &inner, csum_unnecessary);
 }
 
 /// The rest of `xfrmi_rcv_cb`: the packet is received on the xfrm
 /// interface `d`. When the interface is in another namespace than the
 /// SA (`xnet`), the inbound policy is checked here, in the SA's
 /// namespace with the interface ID, and the packet crosses without its
-/// security path (`xfrmi_scrub_packet`).
+/// security path (`xfrmi_scrub_packet`). The other namespace starts a new
+/// path, so that packet waits its turn (`gro_cells_receive`) and does not
+/// add its receive to this one's stack; within one namespace
+/// `XFRM_MAX_DEPTH` bounds the nesting.
 fn rcv_xfrmi(
     n: &NetXfrm,
     d: &super::dev::RxDev,
@@ -438,16 +451,49 @@ fn rcv_xfrmi(
             super::dev::rx_dropped(d);
             return;
         }
-        sp = SecPath::default();
+        let Some(dev) = crate::iface::lookup_in(d.ns, &d.name) else {
+            super::dev::rx_dropped(d);
+            return;
+        };
+        crate::iface::dev_sw_netstats_rx_add(&d.name, inner.len());
+        let entry = crate::softnet::Entry::Decapsulated { csum_unnecessary };
+        crate::softnet::netif_rx(&dev, inner, entry);
+        return;
     }
     crate::iface::dev_sw_netstats_rx_add(&d.name, inner.len());
-    let eth = crate::pkt::EthHeader {
-        dst: d.mac,
-        src: d.mac,
-        ethertype: if family == AF_INET { 0x0800 } else { 0x86dd },
-    };
+    let eth = xfrmi_eth(d.mac, family);
     let _scope = SecPathScope::enter(&mut sp);
-    reinject(d.ns, &d.name, Some(&eth), inner, csum_unnecessary);
+    reinject(d.ns, &d.name, Some(&eth), &inner, csum_unnecessary);
+}
+
+/// The link header an xfrm interface's packets are received with.
+fn xfrmi_eth(mac: [u8; 6], family: u16) -> crate::pkt::EthHeader {
+    crate::pkt::EthHeader {
+        dst: mac,
+        src: mac,
+        ethertype: if family == AF_INET { 0x0800 } else { 0x86dd },
+    }
+}
+
+/// Receive the decapsulated packet `inner` on the xfrm interface `dev`, for
+/// a packet that waited in [`crate::softnet`].
+pub(crate) fn rcv_decapsulated(
+    dev: &crate::iface::NetIfaceSnapshot,
+    inner: &[u8],
+    csum_unnecessary: bool,
+) {
+    let family = match inner.first().map(|b| b >> 4) {
+        Some(4) => AF_INET,
+        _ => AF_INET6,
+    };
+    let eth = xfrmi_eth(dev.mac, family);
+    reinject(
+        dev.net_ns_id,
+        &dev.name,
+        Some(&eth),
+        inner,
+        csum_unnecessary,
+    );
 }
 
 /// The protocol and mode part of `xfrm_input` for an SA already found:
@@ -510,7 +556,7 @@ fn reinject(
     net_ns_id: u64,
     iface: &str,
     eth: Option<&crate::pkt::EthHeader>,
-    inner: Vec<u8>,
+    inner: &[u8],
     csum_unnecessary: bool,
 ) {
     match inner.first().map(|b| b >> 4) {
@@ -524,10 +570,10 @@ fn reinject(
                 ethertype: 0x0800,
                 ..eth
             };
-            crate::tcp_stack::xfrm_rcv_ipv4(&inner, net_ns_id, iface, &eth, csum_unnecessary);
+            crate::tcp_stack::xfrm_rcv_ipv4(inner, net_ns_id, iface, &eth, csum_unnecessary);
         }
         Some(6) => {
-            crate::ipv6_stack::rx_frame_csum(iface, &inner, csum_unnecessary);
+            crate::ipv6_stack::rx_frame_csum(iface, inner, csum_unnecessary);
         }
         _ => {}
     }
