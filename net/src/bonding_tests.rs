@@ -3143,6 +3143,12 @@ fn smoke_bond_busy_slave_gets_the_receive_mode_later() -> TestResult {
         if driver[1].0.load(Ordering::Relaxed) != 0 || addr_refs(s1, JOINED) != 0 {
             return Err("a slave released while busy kept the group");
         }
+
+        driver[0].0.store(2, Ordering::Relaxed);
+        iface::try_set_mtu(BOND, 1400).map_err(|_| "an MTU while the slave is busy")?;
+        if iface::lookup(S0).map(|d| d.mtu) != Some(1400) {
+            return Err("a busy slave did not get the MTU");
+        }
         if iface::lookup(S1).map(|d| d.mac) != Some(MAC1) {
             return Err("the released slave did not get its address back");
         }
