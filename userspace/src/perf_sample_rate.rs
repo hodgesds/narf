@@ -141,7 +141,7 @@ struct CpuRate {
     counters: [CounterEvent; SAMPLE_COUNTER_SLOTS],
     /// `perf_throttled_seq`: moves with each tick.
     seq: AtomicU64,
-    /// When `seq` last moved.
+    /// When the tick with which `seq` last moved was due ([`tick_due`]).
     tick_ns: AtomicU64,
     /// `perf_throttled_count`.
     throttles: AtomicU32,
@@ -271,7 +271,8 @@ impl CpuRate {
     /// tick; one that is late by a whole tick is made up for here.
     fn seq(&self, now: u64) -> u64 {
         if self.tick_overdue(now) {
-            self.tick_ns.store(now, Ordering::Relaxed);
+            let last = self.tick_ns.load(Ordering::Relaxed);
+            self.tick_ns.store(tick_due(last, now), Ordering::Relaxed);
             return self.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         }
         self.seq.load(Ordering::Relaxed)
@@ -414,6 +415,14 @@ pub(super) fn overflow(cpu: usize, slot: usize, now: u64) -> Option<bool> {
     Some(spent)
 }
 
+/// When the tick that comes at `now` was due, after one due at `last`: a whole
+/// number of ticks later. So one that comes late, because the CPU had
+/// interrupts masked, does not put off the next, which its timer has on time.
+fn tick_due(last: u64, now: u64) -> u64 {
+    let ticks = (now.saturating_sub(last) / TICK_NSEC).max(1);
+    last.saturating_add(ticks.saturating_mul(TICK_NSEC))
+}
+
 /// `perf_event_task_tick` on this CPU, `cpu`, at `now`, with interrupts masked:
 /// what was throttled goes on, and each event with a frequency gets the period
 /// that its count of the last tick asks for. The timer's interrupt comes for
@@ -422,11 +431,11 @@ pub(super) fn tick(cpu: usize, now: u64) {
     let Some(rate) = cpu_rate(cpu) else {
         return;
     };
-    let due = (rate.tick_ns.load(Ordering::Relaxed)).saturating_add(TICK_NSEC - TICK_NSEC / 8);
-    if now < due {
+    let last = rate.tick_ns.load(Ordering::Relaxed);
+    if now < last.saturating_add(TICK_NSEC - TICK_NSEC / 8) {
         return;
     }
-    rate.tick_ns.store(now, Ordering::Relaxed);
+    rate.tick_ns.store(tick_due(last, now), Ordering::Relaxed);
     rate.seq.fetch_add(1, Ordering::Relaxed);
     let throttled = rate.throttles.swap(0, Ordering::Relaxed) != 0;
     if !throttled && rate.frequencies.load(Ordering::Relaxed) == 0 {
@@ -907,6 +916,18 @@ fn smoke_perf_interrupts_count_by_the_tick() -> narf_kernel_test::TestResult {
     meter.interrupts.store(MAX_INTERRUPTS, Ordering::Relaxed);
     if meter.count(8) != MAX_INTERRUPTS || meter.count(9) != 1 {
         return TestResult::Fail("a throttled event counted wrongly");
+    }
+    // A little early, on time, late, and later than the ticks that followed.
+    let last = 10 * TICK_NSEC;
+    for (after, due) in [
+        (TICK_NSEC - TICK_NSEC / 8, TICK_NSEC),
+        (TICK_NSEC, TICK_NSEC),
+        (2 * TICK_NSEC - 1, TICK_NSEC),
+        (5 * TICK_NSEC + 1, 5 * TICK_NSEC),
+    ] {
+        if tick_due(last, last + after) != last + due {
+            return TestResult::Fail("a late tick puts off the ticks after it");
+        }
     }
     let limit = AtomicU32::new(2);
     if take_from_budget(&limit) || !take_from_budget(&limit) || take_from_budget(&limit) {

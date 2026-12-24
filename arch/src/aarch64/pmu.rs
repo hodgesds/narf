@@ -122,9 +122,9 @@ pub struct PmuDesc {
 
 /// PMU types this kernel can register (`pmu_idr`).
 const MAX_PMUS: usize = 16;
-/// The type of the first PMU: above `PERF_TYPE_MAX` (6) and the types that
-/// `populate_perf_event_sources` gives out.
-const FIRST_TYPE: u32 = 9;
+/// The type of the first PMU: above `PERF_TYPE_MAX` (6), with room for the PMUs
+/// that are not a CPU's, whose types follow that one.
+const FIRST_TYPE: u32 = 32;
 static PMUS: [AtomicPtr<ArmPmu>; MAX_PMUS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_PMUS];
 /// Serialises [`register`].

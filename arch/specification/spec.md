@@ -1178,7 +1178,7 @@ pub mod kernel_fpu {
 **PMUv3** (`pmu`, `pmu_events`; Linux `drivers/perf/arm_pmu.c` and
 `arm_pmuv3.c`). There is one `ArmPmu` for each type of CPU, registered with the
 CPUs, the interrupt and the name that firmware gives it, probed on one of them
-(`__armv8pmu_probe_pmu`), with a type from 9 up. A `Counter` names a CPU, a
+(`__armv8pmu_probe_pmu`), with a type from 32 up. A `Counter` names a CPU, a
 counter there (0..31, 31 the cycle counter) and its owner by a serial number;
 all functions on one but `alloc` and `start` may be called on any CPU and run
 on the counter's own through `narf_lib::smp_call`.

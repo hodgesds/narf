@@ -3850,7 +3850,8 @@ period, and the leader gets a `PERF_RECORD_THROTTLE` and then a
 trailer) in the order of the samples. The tick is `TICK_NSEC`: aarch64, whose
 periodic timer is slower, has a pinned hard-IRQ hrtimer for it on each CPU, which
 runs from an overflow there to the next tick, and on while an event is throttled
-or one with a frequency has a counter there. `max_samples_per_tick` is
+or one with a frequency has a counter there. A tick that comes late does not put
+off the next one. `max_samples_per_tick` is
 `kernel.perf_event_max_sample_rate` over the tick rate, and
 `perf_sample_event_took` lowers both when the overflow interrupts take more of
 the CPU than `kernel.perf_cpu_time_max_percent` allows; the drain prints
