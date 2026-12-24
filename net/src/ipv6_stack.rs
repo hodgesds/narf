@@ -2214,9 +2214,15 @@ pub fn rx_frame(iface: &str, frame_after_eth: &[u8]) -> bool {
 /// (`csum_unnecessary`): `tcp_v6_rcv`, `udp6_csum_init` and `icmpv6_rcv`
 /// skip their checksum (`skb_csum_unnecessary`). A reassembled datagram
 /// skips it only when every fragment was `CHECKSUM_UNNECESSARY`
-/// (`inet_frag_reasm_finish`).
-pub fn rx_frame_csum(iface: &str, frame_after_eth: &[u8], csum_unnecessary: bool) -> bool {
+/// (`inet_frag_reasm_finish`). `iface` is a device of namespace `net_ns_id`.
+pub fn rx_frame_csum(
+    net_ns_id: u64,
+    iface: &str,
+    frame_after_eth: &[u8],
+    csum_unnecessary: bool,
+) -> bool {
     rx_frame_l2_at_csum(
+        net_ns_id,
         iface,
         frame_after_eth,
         L2Dst::Unknown,
@@ -2242,10 +2248,12 @@ pub fn rx_frame_l2(iface: &str, frame_after_eth: &[u8], l2_dst: L2Dst) -> bool {
 /// deterministically.
 #[doc(hidden)]
 pub fn rx_frame_l2_at(iface: &str, frame_after_eth: &[u8], l2_dst: L2Dst, now_ns: u64) -> bool {
-    rx_frame_l2_at_csum(iface, frame_after_eth, l2_dst, now_ns, false)
+    let net_ns_id = crate::iface::lookup(iface).map_or(0, |entry| entry.net_ns_id);
+    rx_frame_l2_at_csum(net_ns_id, iface, frame_after_eth, l2_dst, now_ns, false)
 }
 
 fn rx_frame_l2_at_csum(
+    net_ns_id: u64,
     iface: &str,
     frame_after_eth: &[u8],
     l2_dst: L2Dst,
@@ -2266,16 +2274,11 @@ fn rx_frame_l2_at_csum(
     let payload = &frame_after_eth[IPV6_HDR_LEN..IPV6_HDR_LEN + ip.payload_length as usize];
     // Validate the checksum on ICMPv6 / UDP / TCP via the pseudo header.
     let nh = ip.next_header;
-    // The namespace, if its packets may meet netfilter chains.
-    let hooked = crate::netfilter::filter::has_ipv6_chains()
-        .then(|| crate::iface::lookup(iface).map_or(0, |entry| entry.net_ns_id));
-    let passes_in = |packet: &[u8]| {
-        hooked.is_none_or(|ns| crate::netfilter::ipv6_passes(ns, &HOOKS_IN, iface, "", packet))
-    };
+    let passes_in =
+        |packet: &[u8]| crate::netfilter::ipv6_passes(net_ns_id, &HOOKS_IN, iface, "", packet);
     // The chains see fragments, unless connections are tracked: then they see
     // the datagram once it is whole (`ipv6_defrag`).
-    let defrag =
-        nh == NEXT_HEADER_FRAGMENT && hooked.is_some_and(crate::netfilter::filter::tracks_ipv6);
+    let defrag = nh == NEXT_HEADER_FRAGMENT && crate::netfilter::filter::tracks_ipv6(net_ns_id);
     if !defrag && !passes_in(&frame_after_eth[..IPV6_HDR_LEN + payload.len()]) {
         return false;
     }
@@ -2284,9 +2287,7 @@ fn rx_frame_l2_at_csum(
         if payload.len() < 8 {
             return false;
         }
-        let (net_ns_id, ifindex) = crate::iface::lookup(iface)
-            .map(|entry| (entry.net_ns_id, entry.ifindex))
-            .unwrap_or((0, 0));
+        let ifindex = crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0);
         let (assembled, expired) = process_fragment_in(
             now_ns,
             Fragment6 {
@@ -2324,6 +2325,7 @@ fn rx_frame_l2_at_csum(
             return false;
         }
         return dispatch_l4(
+            net_ns_id,
             iface,
             ip.src_ip,
             ip.dst_ip,
@@ -2347,6 +2349,7 @@ fn rx_frame_l2_at_csum(
     };
     let invoking = &frame_after_eth[..IPV6_HDR_LEN + ip.payload_length as usize];
     dispatch_l4(
+        net_ns_id,
         iface,
         ip.src_ip,
         ip.dst_ip,
@@ -2370,8 +2373,7 @@ fn rx_frame_l2_at_csum(
 /// invoking packet, quoted in the error body (§3), and the class of
 /// the link-layer destination it arrived on, which gates whether an
 /// error may be originated at all (§2.4(e.4)/(e.5)). The two travel
-/// together — bundled so `dispatch_l4` stays under clippy's
-/// argument-count limit without an `#[allow]`.
+/// together.
 struct Icmp6ErrorCtx<'a> {
     invoking: &'a [u8],
     l2_dst: L2Dst,
@@ -2382,7 +2384,9 @@ struct Icmp6ErrorCtx<'a> {
     fragmented: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_l4(
+    net_ns_id: u64,
     iface: &str,
     src_ip: [u8; 16],
     dst_ip: [u8; 16],
@@ -2394,20 +2398,24 @@ fn dispatch_l4(
     let csum_unnecessary = err_ctx.csum_unnecessary;
     // IPsec: ESP / AH / ESP-in-UDP, and the inbound policy check.
     if crate::xfrm::active() {
-        if let Some(done) = crate::xfrm::input::dispatch6(iface, proto, l4.len(), err_ctx.invoking)
-        {
+        let packet = err_ctx.invoking;
+        let done = crate::xfrm::input::dispatch6(net_ns_id, iface, proto, l4.len(), packet);
+        if let Some(done) = done {
             return done;
         }
     }
     match proto {
-        NEXT_HEADER_ICMPV6 => handle_icmp6(iface, src_ip, dst_ip, meta.ttl, l4, &err_ctx),
-        NEXT_HEADER_UDP => handle_udp6(iface, src_ip, dst_ip, meta, l4, err_ctx),
-        NEXT_HEADER_TCP => handle_tcp6(iface, src_ip, dst_ip, l4, csum_unnecessary),
+        NEXT_HEADER_ICMPV6 => {
+            handle_icmp6(net_ns_id, iface, src_ip, dst_ip, meta.ttl, l4, &err_ctx)
+        }
+        NEXT_HEADER_UDP => handle_udp6(net_ns_id, iface, src_ip, dst_ip, meta, l4, err_ctx),
+        NEXT_HEADER_TCP => handle_tcp6(net_ns_id, iface, src_ip, dst_ip, l4, csum_unnecessary),
         _ => false,
     }
 }
 
 fn handle_tcp6(
+    net_ns_id: u64,
     iface: &str,
     src_ip: [u8; 16],
     dst_ip: [u8; 16],
@@ -2420,15 +2428,13 @@ fn handle_tcp6(
     if !csum_unnecessary && pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_TCP, segment) != 0 {
         return true;
     }
-    let net_ns_id = crate::iface::lookup(iface)
-        .map(|entry| entry.net_ns_id)
-        .unwrap_or(0);
-    let dif = crate::iface::ifindex_of(iface).unwrap_or(0);
+    let dif = crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0);
     crate::tcp::core::handle_segment6_on(net_ns_id, src_ip, dst_ip, segment, dif);
     true
 }
 
 fn handle_udp6(
+    net_ns_id: u64,
     iface: &str,
     src_ip: [u8; 16],
     dst_ip: [u8; 16],
@@ -2459,14 +2465,7 @@ fn handle_udp6(
     }
     let src_port = u16::from_be_bytes([datagram[0], datagram[1]]);
     let dst_port = u16::from_be_bytes([datagram[2], datagram[3]]);
-    let (net_ns_id, ifindex) = crate::iface::lookup(iface)
-        .map(|entry| {
-            (
-                entry.net_ns_id,
-                crate::iface::ifindex_of(iface).unwrap_or(0),
-            )
-        })
-        .unwrap_or((0, 0));
+    let ifindex = crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0);
     // `encap_rcv` of a UDP tunnel socket (a `wireguard` device's).
     if crate::wireguard::device::encap_rcv_v6(net_ns_id, src_ip, dst_ip, datagram, ifindex) {
         return true;
@@ -2505,6 +2504,7 @@ fn handle_udp6(
 }
 
 fn handle_icmp6(
+    net_ns_id: u64,
     iface: &str,
     src_ip: [u8; 16],
     dst_ip: [u8; 16],
@@ -2520,7 +2520,7 @@ fn handle_icmp6(
     let from_link = hop_limit == ICMPV6_ND_HOP_LIMIT && !ctx.fragmented;
     // Raw ICMPv6 sockets learn the ingress device and hop limit
     // (`inet6_iif(skb)`, `ipv6_hdr(skb)->hop_limit`).
-    let ifindex = crate::iface::ifindex_of(iface).unwrap_or(0);
+    let ifindex = crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0);
     let hdr = match Icmpv6Header::decode(body) {
         Some(h) => h,
         None => return false,
@@ -2541,7 +2541,6 @@ fn handle_icmp6(
     }
     // `rawv6_local_deliver`, to the sockets of the arrival device's namespace.
     let deliver_raw = || {
-        let net_ns_id = crate::iface::lookup(iface).map_or(0, |entry| entry.net_ns_id);
         icmp6_sock::on_rx_on(
             net_ns_id, ifindex, hop_limit, src_ip, dst_ip, hdr.typ, hdr.code, body,
         );
@@ -2557,9 +2556,6 @@ fn handle_icmp6(
                                 let orig_src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
                                 let orig_dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
                                 let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
-                                let net_ns_id = crate::iface::lookup(iface)
-                                    .map(|entry| entry.net_ns_id)
-                                    .unwrap_or(0);
                                 crate::tcp::core::signal_icmp6_error_in(
                                     net_ns_id,
                                     invoking.dst_ip,
@@ -2579,9 +2575,7 @@ fn handle_icmp6(
             true
         }
         ICMPV6_PACKET_TOO_BIG => {
-            if let Some(net_ns_id) = crate::iface::lookup(iface).map(|entry| entry.net_ns_id) {
-                update_path_mtu(net_ns_id, iface, ifindex, body);
-            }
+            update_path_mtu(net_ns_id, iface, ifindex, body);
             deliver_raw();
             true
         }
@@ -2602,9 +2596,6 @@ fn handle_icmp6(
             let seq = u16::from_be_bytes([body[6], body[7]]);
             let payload = &body[8..];
             let reply = icmp6_sock::build_echo_reply(id, seq, payload);
-            let net_ns_id = crate::iface::lookup(iface)
-                .map(|entry| entry.net_ns_id)
-                .unwrap_or(0);
             // RFC 4443 §2.2(a)/(b) + §4.2: a unicast request is
             // answered from the address it was sent to; a
             // multicast/anycast request from a unicast address of
@@ -2646,7 +2637,7 @@ fn handle_icmp6(
         {
             true
         }
-        ICMPV6_NEIGHBOR_SOLICITATION => match ndp::on_ns(iface, src_ip, None, body) {
+        ICMPV6_NEIGHBOR_SOLICITATION => match ndp::on_ns_in(net_ns_id, iface, src_ip, None, body) {
             ndp::NdRxResult::SendBody {
                 body: na_body,
                 src_ip: na_src,
@@ -2660,9 +2651,6 @@ fn handle_icmp6(
                 // it via the neighbor cache (queueing + soliciting on
                 // a miss) or maps it for a multicast destination
                 // (the DAD-probe reply to ff02::1).
-                let net_ns_id = crate::iface::lookup(iface)
-                    .map(|entry| entry.net_ns_id)
-                    .unwrap_or(0);
                 match dst_mac {
                     Some(mac) => {
                         if let Some(snap) = crate::iface::lookup_in(net_ns_id, iface) {
@@ -2706,7 +2694,7 @@ fn handle_icmp6(
         {
             true
         }
-        ICMPV6_NEIGHBOR_ADVERTISEMENT => match ndp::on_na(iface, body) {
+        ICMPV6_NEIGHBOR_ADVERTISEMENT => match ndp::on_na_in(net_ns_id, iface, body) {
             ndp::NdRxResult::DadConflict(addr) => {
                 slaac::dad_failed(iface, &addr);
                 true
@@ -2721,12 +2709,12 @@ fn handle_icmp6(
             // socket below.
             if from_link && narf_lib::sysctl::ipv6::accept_ra(iface) {
                 let now = narf_scheduler::narf_time::monotonic_ns();
-                if let Some(info) = ndp::on_ra(iface, src_ip, body, now) {
+                if let Some(info) = ndp::on_ra_in(net_ns_id, iface, src_ip, body, now) {
                     // `addrconf_prefix_rcv`: SLAAC over each autonomous
                     // PIO while the device's `autoconf` is on, with RFC 8981
                     // temporary addresses while `use_tempaddr` is above 0.
                     if narf_lib::sysctl::ipv6::autoconf(iface) {
-                        let mac = match crate::iface::lookup(iface) {
+                        let mac = match crate::iface::lookup_in(net_ns_id, iface) {
                             Some(s) => s.mac,
                             None => [0u8; 6],
                         };
@@ -2751,7 +2739,7 @@ fn handle_icmp6(
             true
         }
         ICMPV6_REDIRECT => {
-            let _ = ndp::on_redirect(iface, src_ip, body);
+            let _ = ndp::on_redirect_in(net_ns_id, iface, src_ip, body);
             true
         }
         _ => {

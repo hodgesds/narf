@@ -2339,6 +2339,18 @@ pub fn ifindex_of(iface_name: &str) -> Option<u32> {
         .map(|e| e.ifindex)
 }
 
+/// [`ifindex_of`] the device of this name in namespace `net_ns_id`.
+pub fn ifindex_of_in(net_ns_id: u64, iface_name: &str) -> Option<u32> {
+    if iface_name == "lo" {
+        return Some(1);
+    }
+    let g = IFACES.lock();
+    g.as_ref()?
+        .iter()
+        .find(|e| e.net_ns_id == net_ns_id && e.name == iface_name)
+        .map(|e| e.ifindex)
+}
+
 /// First interface visible in `net_ns_id`.
 pub fn primary_in(net_ns_id: u64) -> Option<NetIfaceSnapshot> {
     let g = IFACES.lock();

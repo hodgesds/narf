@@ -695,10 +695,7 @@ fn dispatch_l3_proto(
             handle_ipv4(body, net_ns_id, iface_name.unwrap_or(""), &eth, csum);
         }
         ETHERTYPE_IPV6 => {
-            // The IPv6 stack resolves its namespace from the iface name
-            // (`iface::lookup`, as in `handle_tcp6`/`handle_udp6`), so the
-            // arm passes the same `iface_name.unwrap_or("")` the IPv4 arm
-            // uses. A unicast packet whose destination is not assigned
+            // A unicast packet whose destination is not assigned
             // to this node is transit, mirroring the IPv4
             // `deliver_locally_in` gate in `handle_ipv4` — without it
             // the host would answer Echo Requests addressed to other
@@ -715,7 +712,8 @@ fn dispatch_l3_proto(
             // yet; switching the arm once #2038 lands is a one-line
             // follow-up.
             if ipv6_deliver_locally(net_ns_id, body) {
-                let _ = crate::ipv6_stack::rx_frame_csum(iface_name.unwrap_or(""), body, csum.l4);
+                let iface = iface_name.unwrap_or("");
+                let _ = crate::ipv6_stack::rx_frame_csum(net_ns_id, iface, body, csum.l4);
             } else if eth.dst[0] & 1 == 0 {
                 // RFC 4443 §2.4(e.3) companion at L2: never forward
                 // or answer a frame that arrived by link-layer
