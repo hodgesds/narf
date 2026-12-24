@@ -4570,3 +4570,144 @@ kernel_test_in!(
     "drivers/platform/tpm-ops",
     smoke_tpm_tis_lost_bytes_are_sent_again
 );
+
+/// Spawn a plain kernel task that only this CPU runs.
+fn spawn_here(task: impl Future<Output = ()> + Send + 'static) {
+    let mut spec = narf_scheduler::TaskSpec::unthrottled();
+    let cpu = narf_lib::percpu::current_cpu() as u32;
+    spec.affinity = narf_scheduler::Affinity::pinned(narf_scheduler::CpuId(cpu));
+    narf_scheduler::spawn_with_spec(task, spec);
+}
+
+/// The power-off from a plain kernel task: the chip is held by a task of
+/// the same CPU that sleeps with a command in progress. The CPU runs it
+/// until it is done, and runs nothing when the chip is free.
+fn smoke_tpm_chip_held_on_this_cpu_comes_free() -> TestResult {
+    let Some(SlowChip {
+        regs,
+        wire,
+        _buffers,
+    }) = slow_chip()
+    else {
+        return TestResult::Fail("CRB model did not start");
+    };
+    let regs = Arc::new(regs);
+    let ops = Arc::new(tpm::ChipOps::new());
+    let answered = Arc::new(AtomicBool::new(false));
+    narf_scheduler::__reset_queues_for_test();
+    let (task_regs, task_ops, task_answered) = (regs.clone(), ops.clone(), answered.clone());
+    spawn_here(async move {
+        let cmd = narf_tpm::tpm2::get_random(8);
+        let resp = task_ops.submit(task_regs.as_ref(), wire, &cmd).await;
+        task_answered.store(answers_random(&resp, 8), Ordering::SeqCst);
+    });
+    for _ in 0..64 {
+        if regs.busy.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        let _ = narf_scheduler::poll_one_round_nested();
+    }
+    if regs.busy.load(Ordering::SeqCst) == 0 {
+        return TestResult::Fail("the command did not stay in progress");
+    }
+    let held = ops.lock_running_others(narf_time::Deadline::after_ms(5_000));
+    if held.is_none() || !answered.load(Ordering::SeqCst) {
+        return TestResult::Fail("the task that holds the chip could not finish");
+    }
+    drop(held);
+
+    let ran = Arc::new(AtomicBool::new(false));
+    let task_ran = ran.clone();
+    spawn_here(async move { task_ran.store(true, Ordering::SeqCst) });
+    let held = ops.lock_running_others(narf_time::Deadline::after_ms(5_000));
+    let others_ran = ran.load(Ordering::SeqCst);
+    let free = held.is_some();
+    drop(held);
+    narf_scheduler::run_until_empty();
+    if !free || others_ran {
+        return TestResult::Fail("another task ran although the chip was free");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/tpm-ops",
+    smoke_tpm_chip_held_on_this_cpu_comes_free
+);
+
+/// A TPM that takes a few polls over a command and answers with it.
+struct EchoDevice;
+
+#[async_trait]
+impl TpmDevice for EchoDevice {
+    fn get_info(&self) -> TpmInfo {
+        TpmInfo {
+            manufacturer: 0,
+            version: 2,
+            spec_level: 159,
+        }
+    }
+
+    async fn submit_raw(&self, cmd: &[u8]) -> Result<Vec<u8>, HighLevelTpmError> {
+        for _ in 0..3 {
+            narf_time::usleep_range(50, 100).await;
+        }
+        Ok(cmd.to_vec())
+    }
+
+    async fn get_random(&self, _bytes: u16) -> Result<Vec<u8>, HighLevelTpmError> {
+        Err(HighLevelTpmError::NotPresent)
+    }
+
+    async fn extend_pcr(&self, _pcr: u32, _digest: &[u8]) -> Result<(), HighLevelTpmError> {
+        Err(HighLevelTpmError::NotPresent)
+    }
+
+    async fn read_pcr(&self, _pcr: u32) -> Result<Vec<u8>, HighLevelTpmError> {
+        Err(HighLevelTpmError::NotPresent)
+    }
+}
+
+/// Hibernation seals its image key from a plain kernel task, after the
+/// snapshot: the transport's `submit` ends there, and no other task of
+/// the CPU runs meanwhile (what it changed would not be in the image).
+fn smoke_tpm_transport_in_a_plain_task_runs_no_other() -> TestResult {
+    use narf_drivers_tpm::devfs_bridge::TpmTransport;
+
+    const COMMAND: [u8; 4] = [1, 2, 3, 4];
+    let other_polls = Arc::new(AtomicU32::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let answered = Arc::new(AtomicBool::new(false));
+    let alone = Arc::new(AtomicBool::new(false));
+    narf_scheduler::__reset_queues_for_test();
+    let (task_polls, task_done) = (other_polls.clone(), done.clone());
+    spawn_here(async move {
+        while !task_done.load(Ordering::SeqCst) {
+            task_polls.fetch_add(1, Ordering::SeqCst);
+            narf_scheduler::yield_now().await;
+        }
+    });
+    let (task_answered, task_alone) = (answered.clone(), alone.clone());
+    spawn_here(async move {
+        let transport = tpm::RegistryTransport::new(Arc::new(EchoDevice));
+        let polls = other_polls.load(Ordering::SeqCst);
+        let resp = transport.submit(&COMMAND);
+        task_alone.store(
+            other_polls.load(Ordering::SeqCst) == polls,
+            Ordering::SeqCst,
+        );
+        task_answered.store(resp.as_deref() == Ok(&COMMAND[..]), Ordering::SeqCst);
+        done.store(true, Ordering::SeqCst);
+    });
+    narf_scheduler::run_until_empty();
+    if !answered.load(Ordering::SeqCst) {
+        return TestResult::Fail("a submit from a plain task got no answer");
+    }
+    if !alone.load(Ordering::SeqCst) {
+        return TestResult::Fail("another task ran during the submit");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/tpm-ops",
+    smoke_tpm_transport_in_a_plain_task_runs_no_other
+);

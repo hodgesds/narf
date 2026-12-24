@@ -259,7 +259,10 @@ contract:
   `filesystem::register_tpm`) and `/sys/class/tpm/tpm0`. The
   transport is the bridges' only production implementation; it
   bridges sync→async with `narf_filesystem::wait_sync` over
-  `submit_raw`, so the calling task sleeps while the chip is busy.
+  `submit_raw`, so the calling task sleeps while the chip is busy. A
+  plain kernel task cannot sleep: there the CPU spins, 10 s at most,
+  and runs no other task. Hibernation relies on that when it seals the
+  image key between the snapshot and the power-off.
   The bridges keep
   no registry of their own — devfs writes and sysfs attribute reads
   alike submit through the installed transport, i.e. through the

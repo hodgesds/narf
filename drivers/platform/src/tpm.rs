@@ -97,7 +97,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use async_trait::async_trait;
 use core::future::Future;
+use core::pin::pin;
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::task::{Context, Poll, Waker};
 use narf_tpm::{TpmDevice, TpmError as HighLevelTpmError, TpmInfo};
 
 use narf_lib::mutex::{Mutex, MutexGuard};
@@ -400,7 +402,17 @@ impl ChipOps {
         regs: &R,
         wire: Wire,
     ) -> Result<Vec<u8>, TpmError> {
-        let mut chip = self.state.lock().await;
+        let chip = self.state.lock().await;
+        self.shut_down_held(chip, regs, wire).await
+    }
+
+    /// [`Self::shut_down`] of a chip whose mutex the caller has.
+    async fn shut_down_held<R: CrbRegs>(
+        &self,
+        mut chip: MutexGuard<'_, ChipState>,
+        regs: &R,
+        wire: Wire,
+    ) -> Result<Vec<u8>, TpmError> {
         if self.shut_down.load(Ordering::Acquire) {
             return Err(TpmError::NotPresent);
         }
@@ -408,6 +420,31 @@ impl ChipOps {
         let resp = chip.transmit(regs, wire, &cmd).await;
         self.shut_down.store(true, Ordering::Release);
         resp
+    }
+
+    /// The chip's mutex, for a kernel task that cannot sleep. Its CPU
+    /// runs its other kernel tasks meanwhile, so that one of them that
+    /// sleeps with a command in progress (the hwrng feeder) can finish
+    /// it. Nothing else runs when the chip is free. `None` once
+    /// `deadline` has passed.
+    pub(crate) fn lock_running_others(
+        &self,
+        deadline: narf_time::Deadline,
+    ) -> Option<MutexGuard<'_, ChipState>> {
+        // Queued, not tried again and again: a feeder that reads without
+        // a pause would have the mutex back at every look.
+        let mut lock = pin!(self.state.lock());
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(chip) = lock.as_mut().poll(&mut cx) {
+                return Some(chip);
+            }
+            if deadline.expired() {
+                return None;
+            }
+            let _ = narf_scheduler::poll_one_round_nested();
+            core::hint::spin_loop();
+        }
     }
 }
 
@@ -720,6 +757,30 @@ impl Tpm {
         let regs = self.regs();
         shutdown_answer(self.ops.shut_down(&regs, wire).await)
     }
+
+    /// [`Self::shut_down`] for a caller that cannot sleep; `None` if the
+    /// chip did not come free in time.
+    #[inline(never)]
+    fn shut_down_in_place(
+        &self,
+        deadline: narf_time::Deadline,
+    ) -> Option<Result<(), HighLevelTpmError>> {
+        if narf_lib::context::in_irq() || narf_lib::context::in_trap_handler() {
+            // No task may run from here.
+            return spin_for_chip(self.shut_down(), deadline);
+        }
+        // The rounds are safe here: `reboot(2)`, which sleeps, lets every
+        // task run at this point too. After a hibernation's snapshot,
+        // where none may, the feeder is stopped and the user tasks are
+        // frozen, so the chip is free and no round runs.
+        let chip = self.ops.lock_running_others(deadline)?;
+        let wire = match self.wire() {
+            Ok(wire) => wire,
+            Err(e) => return Some(Err(high_level_error(e))),
+        };
+        let regs = self.regs();
+        spin_for_chip(self.ops.shut_down_held(chip, &regs, wire), deadline).map(shutdown_answer)
+    }
 }
 
 /// What came of a TPM2_Shutdown: a non-zero response code is an error of
@@ -737,7 +798,8 @@ fn shutdown_answer(resp: Result<Vec<u8>, TpmError>) -> Result<(), HighLevelTpmEr
 const CHIP_WAIT_MS: u64 = 10_000;
 
 /// Drive `chip_op` for a caller that cannot sleep: a device's suspend
-/// callback. This CPU runs nothing else meanwhile, so an
+/// callback, or a plain kernel task that must not let others run in the
+/// middle of what it does. This CPU runs nothing else meanwhile, so an
 /// operation that waits for a task of this CPU ends at `deadline`, with
 /// `None`.
 #[inline(never)]
@@ -1487,16 +1549,16 @@ fn tpm_shutdown_hook() {
     let Some(dev) = TPM.lock().take() else {
         return;
     };
-    let shut_down =
-        narf_time::timeout(narf_time::Deadline::after_ms(CHIP_WAIT_MS), dev.shut_down());
     // Asleep where the caller can sleep (`reboot(2)`), so that a
-    // command in progress on this CPU can finish.
+    // command in progress on this CPU can finish; a plain kernel task
+    // (the power button's) has its CPU run the others instead.
+    let deadline = narf_time::Deadline::after_ms(CHIP_WAIT_MS);
     let outcome = if narf_filesystem::wait_sync_can_complete() {
-        narf_filesystem::wait_sync(shut_down)
+        narf_filesystem::wait_sync(narf_time::timeout(deadline, dev.shut_down())).ok()
     } else {
-        narf_scheduler::block_on_spin(shut_down)
+        dev.shut_down_in_place(deadline)
     };
-    if !matches!(outcome, Ok(Ok(()))) {
+    if !matches!(outcome, Some(Ok(()))) {
         use core::fmt::Write as _;
         let _ = writeln!(
             narf_console::Writer,
@@ -1560,19 +1622,41 @@ impl DevicePmOps for TpmPm {
 /// `TpmDevice::submit_raw` is async. The bridge point is
 /// [`narf_filesystem::wait_sync`]: the writer sleeps while another
 /// submitter has the chip and while the chip works, as Linux's does
-/// in `tpm_try_get_ops` and `tpm_try_transmit`. A spin here would
-/// keep the CPU from the very task whose command it waits for. No
-/// lock is held across the call: `devfs_bridge` clones the
+/// in `tpm_try_get_ops` and `tpm_try_transmit`. A spin there would
+/// keep the CPU from the very task whose command it waits for.
+///
+/// Hibernation seals its image key through here too, from a plain
+/// kernel task, which cannot sleep, and between the snapshot and the
+/// power-off, when no other task may run: what one changed then (a
+/// journal commit, say) would not be in the image. There the CPU spins,
+/// at most [`CHIP_WAIT_MS`]; the feeder is stopped and the user tasks
+/// are frozen, so the chip is free.
+///
+/// No lock is held across the call: `devfs_bridge` clones the
 /// transport `Arc` out of its slot before invoking `submit`, and the
 /// response slot the node holds is its own per-fd lock taken only
 /// after `submit` returns.
-struct RegistryTransport {
+pub(crate) struct RegistryTransport {
     dev: Arc<dyn narf_tpm::TpmDevice>,
+}
+
+impl RegistryTransport {
+    pub(crate) fn new(dev: Arc<dyn narf_tpm::TpmDevice>) -> Self {
+        Self { dev }
+    }
 }
 
 impl narf_drivers_tpm::devfs_bridge::TpmTransport for RegistryTransport {
     fn submit(&self, cmd: &[u8]) -> Result<Vec<u8>, ()> {
-        narf_filesystem::wait_sync(self.dev.submit_raw(cmd)).map_err(|_| ())
+        let submit = self.dev.submit_raw(cmd);
+        if narf_filesystem::wait_sync_can_complete() {
+            return narf_filesystem::wait_sync(submit).map_err(|_| ());
+        }
+        let deadline = narf_time::Deadline::after_ms(CHIP_WAIT_MS);
+        match spin_for_chip(submit, deadline) {
+            Some(Ok(resp)) => Ok(resp),
+            Some(Err(_)) | None => Err(()),
+        }
     }
 }
 
@@ -1591,7 +1675,7 @@ impl narf_drivers_tpm::devfs_bridge::TpmTransport for RegistryTransport {
 /// transient-handle flush live and die with each fd.
 pub fn publish_userspace_surface(dev: Arc<dyn narf_tpm::TpmDevice>) {
     let transport: Arc<dyn narf_drivers_tpm::devfs_bridge::TpmTransport> =
-        Arc::new(RegistryTransport { dev });
+        Arc::new(RegistryTransport::new(dev));
     narf_drivers_tpm::devfs_bridge::register_transport(transport.clone());
     narf_drivers_tpm::devfs_bridge::register_dev_nodes();
     narf_drivers_tpm::sysfs_bridge::register_sysfs_tpm0(transport);
