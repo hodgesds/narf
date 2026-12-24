@@ -51,6 +51,7 @@ pub mod smp;
 pub mod smp_call;
 pub mod sync;
 pub mod sysctl;
+pub mod tracepoint;
 pub mod zeroed;
 
 mod tests;

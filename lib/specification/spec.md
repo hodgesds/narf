@@ -407,6 +407,12 @@ then invokes wakers after unlocking, outside hard-IRQ context. A callback may
 enqueue another waker; its new presence publication survives for the next pass.
 The scheduler drains at executor and completed own-stack user-return boundaries.
 
+`raise_work(Work)` asks the CPU for one of a few fixed jobs instead of a wake,
+like Linux's `irq_work`. It is a single atomic operation and may be called with
+any lock held and from an NMI. `drain_and_wake` does the raised jobs of its CPU,
+and `has_pending_local` counts them, so a CPU does not halt before they are
+done. `take_work` hands a raised job to a caller that does it itself.
+
 ### 3.9 Clockevent delta conversion (`clockevent_scale`)
 
 ```rust
@@ -696,6 +702,32 @@ percentages 0 and 100 switch this off, and the rate then takes no write. One
 write of either value is served at a time, and an average that was over an
 allowed length which a write has replaced meanwhile changes nothing. What the
 interrupt uses is atomic.
+
+### 3.17 Static tracepoints (`tracepoint`)
+
+`tracepoint` holds the events that the kernel reports to a tracer, with Linux's
+names, fields and print formats (`include/trace/events/*.h`):
+
+- A function per event (`sched_switch`, `irq_handler_entry`, …) and
+  `syscalls::{enter, exit}` for the system calls. While nobody uses an event its
+  function is one relaxed load and a branch (`enabled`).
+- `Record` lays a record out as C does: eight common bytes, the fields at their
+  natural alignment, `__data_loc` strings behind them, and the size rounded so
+  that it is a multiple of 8 together with the `u32` before it in a perf sample.
+- `format::{describe, find}` give an event's id, field table and the text of its
+  `format` file from the same tables that `Record` follows. Ids fit Linux's
+  `u16`; a system call's two events have fixed ids by its number.
+- `filter::Filter` compiles and tests Linux's filter language for one event.
+- `set_consumer` installs the one consumer of records (perf). `use_event`
+  counts the users of an event.
+
+A site may run with any lock held, with interrupts masked, or in the slow path
+of a lock. The consumer therefore takes no lock that it would have to wait for,
+allocates nothing, wakes nobody and ignores events that it causes itself. What
+has to be done after an emission is raised as a `deferred_wake::Work`.
+
+`SpinLock`, `IrqSafeSpinLock`, the ticket locks and `Mutex` report the waits of
+their slow paths as `lock:contention_begin` and `lock:contention_end`.
 
 ## 4. Invariants & safety properties
 
