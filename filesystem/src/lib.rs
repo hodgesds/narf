@@ -1151,6 +1151,8 @@ impl<T: core::any::Any + Send + Sync> MmapLifetime for T {}
 /// both under one lock, preventing reconfiguration between an ownership
 /// lookup and a frame lookup.
 pub struct MmapBacking {
+    /// One physical address for each page. For a `MAP_SHARED` mapping 0 is a
+    /// page the device has nothing for: an access there is `SIGBUS`.
     pub frames: Vec<u64>,
     pub lifetime: Option<Arc<dyn MmapLifetime>>,
     /// Memory type the device asks for its user leaves — the typed form of
