@@ -194,7 +194,7 @@ pub fn dad_passed(iface: &str, addr: &[u8; 16]) {
     addrs::set_state(iface, addr, AddrState::Preferred);
 }
 
-/// Mark an address as DAD-failed → drop.
+/// Another node has the tentative `addr`: see [`addrs::dad_failed_in`].
 pub fn dad_failed(iface: &str, addr: &[u8; 16]) {
-    addrs::remove(iface, addr);
+    addrs::dad_failed_in(addrs::iface_namespace(iface), iface, addr);
 }
