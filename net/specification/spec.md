@@ -1748,7 +1748,16 @@ families `>= AF_MAX` return `EINVAL`; `TCPDIAG_GETSOCK` and `SOCK_DESTROY`
 return `EOPNOTSUPP`; address families and transport protocols without a
 handler return `ENOENT`.
 
-`NETLINK_NETFILTER` accepts IPv4 conntrack `IPCTNL_MSG_CT_GET` dumps and
+`NETLINK_NETFILTER` answers a datagram only to a socket whose opener and sender
+both hold CAP_NET_ADMIN in the user namespace that owns the socket's network
+namespace (`netlink_net_capable` in `nfnetlink_rcv`), listings included. Any
+other gets one `EPERM`, for its first message, and nothing in the datagram is
+looked at. So root of a user namespace rules its own network namespaces and not
+the initial one. Inside the kernel this authority is a `NetfilterAdminHandle`
+made for the one request; a launcher can also delegate a revocable one of
+limited rights to a socket, which then decides in place of the capabilities.
+
+It accepts IPv4 conntrack `IPCTNL_MSG_CT_GET` dumps and
 emits Linux nfnetlink `IPCTNL_MSG_CT_NEW` records with original/reply tuples,
 status, timeout, and flow ID from the canonical conntrack table. Dumps end
 with `NLMSG_DONE`; one datagram may hold several requests and `NLM_F_ACK`
@@ -1761,10 +1770,8 @@ acknowledgement behind it (`netlink_dump_start`).
 
 nf_tables messages (`net/src/netlink_nft.rs`) change the ruleset in a batch
 only: outside one a change, and inside one a `GET`, is `EINVAL`
-(`nfnetlink_rcv_msg`, `nfnetlink_rcv_batch`). Changes require a
-namespace-matched `NetfilterAdminHandle` with ruleset rights; missing, revoked,
-cross-namespace, or rights-attenuated authority returns `EPERM` for the whole
-datagram. The messages between `NFNL_MSG_BATCH_BEGIN` and `NFNL_MSG_BATCH_END`
+(`nfnetlink_rcv_msg`, `nfnetlink_rcv_batch`). A delegated handle needs the
+ruleset right for a batch and the read right for anything else. The messages between `NFNL_MSG_BATCH_BEGIN` and `NFNL_MSG_BATCH_END`
 change a private copy of the ruleset, which replaces the ruleset at the end as
 one new generation; a batch that changes nothing makes none. After an error in
 any message, or without the end, nothing is changed. The answers are errors, of
@@ -1854,8 +1861,7 @@ are flowtables, stateful objects, tables with flags, notifications
 `NFT_MSG_GETGEN` returns the namespace's nonzero ruleset generation as
 `NFTA_GEN_ID` in a single `NFT_MSG_NEWGEN` reply. All records carry the low 16
 bits of their snapshot's generation in `nfgenmsg.res_id`. Conntrack mutations
-return `EOPNOTSUPP` and unknown nfnetlink subsystems `EINVAL`; Linux netlink
-does not grant ambient filter/NAT authority.
+return `EOPNOTSUPP` and unknown nfnetlink subsystems `EINVAL`.
 
 Flows are tracked only in a namespace where a rule reads `ct state` or a
 masquerade rule exists (`nf_ct_netns_get`); otherwise the conntrack hooks leave
@@ -1875,10 +1881,10 @@ Assured flows are never evicted.
 Every packet context and `NETLINK_NETFILTER` query carries an immutable
 network-namespace id (zero is the initial namespace). Rulesets, conntrack
 entries, and NAT mappings are stored independently for each id. Mutable
-operations require a live `Cap<NetfilterAdminCap, Invoke>` wrapped with the
-exact namespace id and explicit read/ruleset/conntrack/NAT operation rights;
-namespace membership, uid, and Linux ambient capability bits are not
-authority.
+operations require a `NetfilterAdminHandle` with the exact namespace id and
+explicit read/ruleset/conntrack/NAT operation rights: one that holds a live
+`Cap<NetfilterAdminCap, Invoke>`, or one made for a single request after the
+CAP_NET_ADMIN check above. Namespace membership and uid are not authority.
 
 Physical interfaces carry one owning network-namespace id. Moving an
 interface requires its live interface-bound `AdminHandle`; afterward namespace

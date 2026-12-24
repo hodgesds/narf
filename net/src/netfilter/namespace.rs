@@ -50,10 +50,12 @@ impl NetfilterRights {
     }
 }
 
-/// Revocable authority inseparably bound to one network namespace.
+/// Authority inseparably bound to one network namespace: delegated until it
+/// is revoked, or found for one request.
 #[derive(Clone, Debug)]
 pub struct NetfilterAdminHandle {
-    cap: Cap<NetfilterAdminCap, Invoke>,
+    /// `None` for the authority of one request.
+    cap: Option<Cap<NetfilterAdminCap, Invoke>>,
     net_ns_id: u64,
     rights: NetfilterRights,
 }
@@ -61,9 +63,21 @@ pub struct NetfilterAdminHandle {
 impl NetfilterAdminHandle {
     pub fn mint(net_ns_id: u64, rights: NetfilterRights) -> Self {
         Self {
-            cap: Cap::bootstrap(),
+            cap: Some(Cap::bootstrap()),
             net_ns_id,
             rights,
+        }
+    }
+
+    /// The authority of one request over namespace `net_ns_id`. For a caller
+    /// that has just found opener and sender of the socket to hold
+    /// CAP_NET_ADMIN over it (`netlink_net_capable`), and that drops it when
+    /// the request is answered.
+    pub fn for_request(net_ns_id: u64) -> Self {
+        Self {
+            cap: None,
+            net_ns_id,
+            rights: NetfilterRights::ALL,
         }
     }
 
@@ -72,9 +86,10 @@ impl NetfilterAdminHandle {
     }
 
     pub fn check(&self, required: NetfilterRights) -> Result<(), NetfilterAuthorityError> {
-        self.cap
-            .check_live()
-            .map_err(|_| NetfilterAuthorityError::Revoked)?;
+        if let Some(cap) = &self.cap {
+            cap.check_live()
+                .map_err(|_| NetfilterAuthorityError::Revoked)?;
+        }
         self.rights
             .contains(required)
             .then_some(())
@@ -82,7 +97,9 @@ impl NetfilterAdminHandle {
     }
 
     pub fn revoke(self) {
-        self.cap.revoke();
+        if let Some(cap) = self.cap {
+            cap.revoke();
+        }
     }
 }
 

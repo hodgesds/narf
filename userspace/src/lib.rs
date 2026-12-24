@@ -236,6 +236,7 @@ mod abi_net_caps_tests;
 // Network namespaces exist only in `--features container` builds.
 #[cfg(feature = "container")]
 mod abi_netns_lo_tests;
+mod abi_nft_tests;
 mod abi_open_checks_tests;
 mod abi_orphan_tests;
 // The mounter is the owner of a user namespace.

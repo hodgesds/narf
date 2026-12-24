@@ -55,14 +55,14 @@ kernel_test_in!(
 
 fn smoke_netfilter_nft_table_mutation_requires_authority() -> TestResult {
     use crate::netfilter::{NetfilterAdminHandle, NetfilterRights};
-    use crate::netlink_netfilter::{build_replies_authorized, build_replies_in};
+    use crate::netlink_netfilter::build_replies_authorized;
     use crate::netlink_nft_tests::{batch, errors, message, table};
 
     crate::netfilter::namespace::remove(901);
     // NFT_MSG_NEWTABLE of family NFPROTO_IPV4, with NLM_F_ACK.
     let request = batch(&[message(0, 4, 2, 901, &table())]);
     // `nfnetlink_rcv` refuses the datagram, not each message in it.
-    if errors(&build_replies_in(901, &request)) != [(0, 1)] {
+    if errors(&build_replies_authorized(901, &request, None)) != [(0, 1)] {
         return TestResult::Fail("unauthorized nft mutation was not denied");
     }
     let admin = NetfilterAdminHandle::mint(901, NetfilterRights::ALL);

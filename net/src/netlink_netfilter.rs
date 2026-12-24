@@ -431,16 +431,10 @@ fn run_batch(net_ns_id: u64, begin: &Request<'_>, rest: &[u8]) -> Vec<Vec<u8>> {
     }
 }
 
-/// Build replies for every aligned nfnetlink request in one datagram.
-pub fn build_replies(datagram: &[u8]) -> Vec<Vec<u8>> {
-    build_replies_in(0, datagram)
-}
-
-pub fn build_replies_in(net_ns_id: u64, datagram: &[u8]) -> Vec<Vec<u8>> {
-    build_replies_authorized(net_ns_id, datagram, None)
-}
-
-/// `nfnetlink_rcv`. What is no whole message is passed over.
+/// `nfnetlink_rcv`: the replies to one datagram sent in namespace
+/// `net_ns_id`. Without authority over it, to list or to change, nothing in the
+/// datagram is looked at and its first message is answered with `EPERM`. What
+/// is no whole message is passed over.
 pub fn build_replies_authorized(
     net_ns_id: u64,
     datagram: &[u8],
@@ -449,13 +443,18 @@ pub fn build_replies_authorized(
     let Some(first) = Request::read(datagram) else {
         return Vec::new();
     };
-    if first.kind == NFNL_MSG_BATCH_BEGIN {
-        let allowed = admin.is_some_and(|admin| {
-            admin.net_ns_id() == net_ns_id && admin.check(NetfilterRights::RULESET).is_ok()
-        });
-        if !allowed {
-            return alloc::vec![ack(EPERM, &first)];
-        }
+    let is_batch = first.kind == NFNL_MSG_BATCH_BEGIN;
+    let needed = if is_batch {
+        NetfilterRights::RULESET
+    } else {
+        NetfilterRights::READ
+    };
+    let allowed =
+        admin.is_some_and(|admin| admin.net_ns_id() == net_ns_id && admin.check(needed).is_ok());
+    if !allowed {
+        return alloc::vec![ack(EPERM, &first)];
+    }
+    if is_batch {
         return run_batch(net_ns_id, &first, first.skip(datagram));
     }
     // `netlink_rcv_skb`.
@@ -491,6 +490,12 @@ pub fn build_replies_authorized(
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
     use super::*;
+
+    /// The replies to a request in the initial namespace.
+    fn build_replies(datagram: &[u8]) -> Vec<Vec<u8>> {
+        let admin = NetfilterAdminHandle::for_request(0);
+        build_replies_authorized(0, datagram, Some(&admin))
+    }
 
     fn request() -> Vec<u8> {
         frame(
@@ -603,6 +608,31 @@ mod tests {
         "net/netlink_netfilter",
         point_query_finds_canonical_tuple_and_omits_multi_flag
     );
+
+    /// `nfnetlink_rcv`: a listing needs the same capability as a change, and
+    /// one answer refuses all of a datagram. Authority over one namespace, or
+    /// of one kind, is none over another.
+    fn every_request_needs_authority() -> narf_kernel_test::TestResult {
+        let two = [request(), request()].concat();
+        let reader = NetfilterAdminHandle::mint(0, NetfilterRights::READ);
+        let writer = NetfilterAdminHandle::mint(0, NetfilterRights::RULESET);
+        let other = NetfilterAdminHandle::for_request(1);
+        for admin in [None, Some(&writer), Some(&other)] {
+            let replies = build_replies_authorized(0, &two, admin);
+            narf_kernel_test::kt_assert_eq!(replies.len(), 1);
+            narf_kernel_test::kt_assert_eq!(&replies[0][16..20], &(-EPERM).to_ne_bytes());
+        }
+        let replies = build_replies_authorized(0, &two, Some(&reader));
+        narf_kernel_test::kt_assert!(replies.len() >= 2);
+        let batch = crate::netlink_nft_tests::batch(&[]);
+        let replies = build_replies_authorized(0, &batch, Some(&reader));
+        narf_kernel_test::kt_assert_eq!(replies.len(), 1);
+        narf_kernel_test::kt_assert!(build_replies_authorized(0, &batch, Some(&writer)).is_empty());
+        reader.revoke();
+        writer.revoke();
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/netlink_netfilter", every_request_needs_authority);
 
     fn missing_point_query_returns_enoent() -> narf_kernel_test::TestResult {
         crate::netfilter::conntrack::__reset_for_test();

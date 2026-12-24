@@ -122,7 +122,7 @@ pub const NETLINK_SOCK_DIAG: u32 = 4;
 pub const NETLINK_XFRM: u32 = 6;
 /// `NETLINK_AUDIT` — the kernel audit status and rule-enumeration protocol.
 pub const NETLINK_AUDIT: u32 = 9;
-/// `NETLINK_NETFILTER` — read-only nfnetlink conntrack dumps.
+/// `NETLINK_NETFILTER` — nfnetlink: nf_tables and conntrack listings.
 pub const NETLINK_NETFILTER: u32 = 12;
 /// `NETLINK_CRYPTO` — the crypto API registry (`crypto_user`), answered by
 /// `narf_net::netlink_crypto`.
@@ -1470,6 +1470,8 @@ pub struct SocketFile {
     /// `file_ns_capable(file, &init_user_ns, ...)` half of Linux
     /// `netlink_capable`, which generic netlink's `GENL_ADMIN_PERM` ops use.
     opener_init_net_admin: AtomicBool,
+    /// Authority over the namespace's netfilter that a launcher handed to this
+    /// socket. Without it, CAP_NET_ADMIN decides for each request.
     netfilter_admin: IrqSafeSpinLock<Option<narf_net::netfilter::NetfilterAdminHandle>>,
     /// Userspace-to-userspace unicast datagrams, independent of each
     /// protocol's kernel reply queue so sender port IDs remain attributable.
@@ -8968,10 +8970,21 @@ impl SocketFile {
                     return result;
                 }
                 let dest_portid = self.ensure_netlink_portid();
-                let admin = self.netfilter_admin.lock().clone();
-                for request in netlink_queue::requests(buf, true) {
+                // `nfnetlink_rcv`: listings too need CAP_NET_ADMIN over the
+                // socket's network namespace, of its opener and of the
+                // sender.
+                let ns = self.net_ns_id();
+                let admin = self.netfilter_admin.lock().clone().or_else(|| {
+                    self.netlink_net_admin()
+                        .then(|| narf_net::netfilter::NetfilterAdminHandle::for_request(ns))
+                });
+                // One answer refuses the whole datagram.
+                let refused = admin.is_none().then_some(buf);
+                let requests =
+                    netlink_queue::requests(if refused.is_some() { &[] } else { buf }, true);
+                for request in refused.into_iter().chain(requests) {
                     let mut replies = narf_net::netlink_netfilter::build_replies_authorized(
-                        self.net_ns_id(),
+                        ns,
                         request,
                         admin.as_ref(),
                     );
