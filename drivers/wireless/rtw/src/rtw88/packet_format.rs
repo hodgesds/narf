@@ -24,8 +24,9 @@ pub(super) const MAX_TX_MPDU: usize = 3895 - 4;
 pub(super) const MAX_HT_RX: usize = 26 + 16 + narf_wireless::amsdu::MAX_BYTES;
 /// VHT RX MPDU bound including FCS. Linux `rtw_rx_query_rx_desc`
 /// (rtw88/rx.c) admits up to `IEEE80211_MAX_MPDU_LEN_VHT_11454`
-/// regardless of the smaller advertised maximum MPDU length;
-/// the RX buffer geometry (`RX_BYTES`) already covers it.
+/// regardless of the smaller advertised maximum MPDU length.
+/// `RX_BYTES` holds that MPDU only without driver info: a PHY status
+/// and shift bytes ahead of it count against the same buffer.
 /// Audit #2947 rtw88 D5.
 pub(super) const MAX_VHT_RX: usize = 11454;
 pub(super) const RX_BYTES: usize = 11454 + RX_DESC;

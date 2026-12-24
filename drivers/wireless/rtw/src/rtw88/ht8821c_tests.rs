@@ -576,6 +576,13 @@ kernel_test_in!(
     "drivers/wireless/rtw88/rx_ba/rtl8821c",
     smoke_rtw8821ce_rx_ba_poll_budget_drains_napi_poll_weight_frames_per_step
 );
+fn smoke_rtw8821ce_rx_ba_receive_backlog_keeps_the_connection() -> TestResult {
+    check(crate::rtw88::rx_ba_tests::receive_backlog::<Case>)
+}
+kernel_test_in!(
+    "drivers/wireless/rtw88/rx_ba/rtl8821c",
+    smoke_rtw8821ce_rx_ba_receive_backlog_keeps_the_connection
+);
 fn smoke_rtw8821ce_rx_ba_held_success_ccx_capture_and_peer_delba() -> TestResult {
     check(crate::rtw88::rx_ba_tests::receipt_and_delba::<Case>)
 }

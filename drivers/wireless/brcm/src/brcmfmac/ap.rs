@@ -21,6 +21,13 @@ use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_wireless::{ap_control::ApEmissionAuthority, ApConfig, ApStartSettings};
 
+/// Received entries the AP shell has yet to take. Data, then EAPOL, is dropped
+/// at its bound, so a peer cannot use up the slots of association and loss
+/// events. Those fail the BSS when they do not fit.
+const DATA_BACKLOG: usize = 32;
+const CONTROL_BACKLOG: usize = 40;
+const EVENT_BACKLOG: usize = 48;
+
 pub(crate) enum Event {
     Associated {
         peer: [u8; 6],
@@ -361,8 +368,13 @@ impl Session {
         Ok(capture)
     }
     pub(super) fn queue(&mut self, event: Event, original: Capture) -> Result<(), Error> {
-        if self.received.len() == 32 {
-            return if matches!(event, Event::Data(_)) {
+        let (bound, droppable) = match &event {
+            Event::Data(_) => (DATA_BACKLOG, true),
+            Event::Control { .. } => (CONTROL_BACKLOG, true),
+            Event::Associated { .. } | Event::Lost { .. } => (EVENT_BACKLOG, false),
+        };
+        if self.received.len() >= bound {
+            return if droppable {
                 Ok(())
             } else {
                 Err(Error::EventOverflow)
@@ -401,8 +413,8 @@ impl Session {
                 continue;
             }
             if matches!(&received.event, Event::Control { peer, .. } if *peer == mac) {
-                if self.received.len() == 32 {
-                    return Err(Error::EventOverflow);
+                if self.received.len() >= CONTROL_BACKLOG {
+                    continue;
                 }
                 self.received.push_back(received);
             } else {
