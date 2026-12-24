@@ -51,7 +51,7 @@ Implemented:
 - `PERF_ATTR_SIZE_VER0` minimum, forward-compatible zero tail acceptance,
   and `E2BIG` for a non-zero unknown tail.
 - Hardware, software, hardware-cache, and raw event parsing on x86_64;
-  PMCEID-gated hardware and architectural raw-event parsing on aarch64.
+  PMCEID-gated hardware and hardware-cache, and raw, events on aarch64.
 - Exact scheduler-accounted task and per-CPU clocks support all-context,
   user-only, and kernel-only selection.
 - Hardware privilege filters program x86 event-select USR/OS bits and
@@ -107,18 +107,16 @@ Gaps:
   event/unit-mask controls or the aarch64 16-bit architectural event number.
   Model-specific event aliases must still be generated from the detected CPU
   before the CLI can safely use symbolic raw aliases.
-- aarch64 maps instructions, cache misses, branch instructions, and branch
-  misses to architectural PMUv3 event numbers and admits each event only when
-  PMCEID advertises it. Model-specific aliases still require CPU-aware sysfs
-  discovery.
+- aarch64 has one PMU for each CPU type that firmware describes, under Linux's
+  name for it, with the hardware and cache event maps of its CPU model and the
+  event aliases of `armv8_pmuv3_event_attrs` that PMCEID advertises.
 
 ## Required implementation sequence
 
 1. Finish `perf stat`: task/CPU attribution, multiplex scaling, and capability
    authorization. The upstream CLI smoke is reproducible via
    `TEST_perf_cli.sh`.
-2. Extend the PMCEID-gated aarch64 aliases with model-specific aliases only
-   after CPU-aware PMU discovery exists; retain fail-closed admission.
+2. Generate the model-specific x86 raw aliases from the detected CPU.
 3. Complete sampling portability with synchronous cross-CPU PMU control;
    retain the real-overflow QEMU gate on both IRQ backends.
 4. Add unwind and build-id prerequisites for `perf record/report`; initial

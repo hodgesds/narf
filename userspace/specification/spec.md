@@ -3406,7 +3406,7 @@ page's `aux_offset`/`aux_size` do not describe (below the data area, another
 offset or size, not a power of two, a ring with no mapping left), `EPERM` past
 the limits below, and `rb_alloc_aux`'s `EOPNOTSUPP` otherwise.
 The metadata seqlock publishes the count and enabled/running times; `index`
-remains zero because direct userspace PMU reads are unavailable.
+is 0 while user space cannot read the event's counter (below).
 
 An open event costs its descriptor (`RLIMIT_NOFILE`) and its memory: the
 event, its scheduling state for every CPU id the firmware reported and, for a
@@ -3522,9 +3522,21 @@ counter can refuse user `RDPMC` by itself (Intel with
 `CPUID.(7,1):EAX[8]` and `CPUID.(0x23,0):EBX[2]`), a counter is put on with
 `RDPMC_USER_DISABLE` (event select bit 37, or bit 33 of the fixed counter's
 `IA32_FIXED_CTR_CTRL` field) unless the mode is 2, or the mode is 1 and the
-event belongs to a task (`intel_pmu_update_rdpmc_user_disable`). arm64
-offers no user counter access
-(`perf_user_access` is 0 and NARF has no such sysctl).
+event belongs to a task (`intel_pmu_update_rdpmc_user_disable`).
+
+On arm64 a task event is user-readable if its `config1` has the `rdpmc` bit
+(`__armv8_pmuv3_map_event`; `EINVAL` for a CPU event, `EOPNOTSUPP` with the
+`long` bit where the counters are 32 bits wide, except for CPU cycles). Its page
+has `cap_user_rdpmc` and a `pmc_width` of 32, or 64 for a `long` event. While
+`kernel.perf_user_access` is 1, `index` is the counter's number plus 1 from when
+the event gets a counter until it gives it back, and `offset` plus the counter,
+sign-extended, is the count. The PMU interrupt that programs the counter again
+brings the page up to date before it returns to user space
+(`armpmu_event_set_period`), or, when another CPU has the list of the CPU's or
+the task's events, has the CPU's mux timer do it.
+`time_zero` is the clock at a user counter value of 0 for either sign of the
+distance between the counter user space reads and the kernel's
+(`user_time_zero`).
 
 On x86_64, sampled hardware events arm the owned GP counter for
 interrupt-on-overflow and route LVT-PC through the normal IRQ dispatcher. The
@@ -3570,9 +3582,12 @@ A tracepoint record names no event. It is for each event of that tracepoint that
 was enabled when the record was made: a task's event if it tracks the task, a
 system-wide one if the record was made on its CPU, and a cgroup event if, on its
 CPU, the task was in its cgroup then or is in one below it.
-On x86_64, remote counter allocation/control uses fixed IPIs in both x2APIC
-and permanently mapped xAPIC mode; xAPIC alone is not a reason to reject a
-system-wide hardware event.
+What one CPU does to a counter of another (`perf_cross_cpu.rs`: a read, a
+disable, a close, and the check of an event at open) goes there with
+`narf_lib::smp_call`, Linux `smp_call_function_single`, in both x2APIC and
+xAPIC mode. The function runs with interrupts masked and maybe on top of a wait
+that has a lock, so it takes each lock that such code can hold only if it is
+free and otherwise changes nothing and has the caller call again.
 Committed exec, comm-change, fork/clone-process, mmap, and thread-exit paths
 emit Linux `PERF_RECORD_COMM`, `MMAP`/`MMAP2`, `FORK`, and `EXIT` records as
 `perf_iterate_sb` sends them: to the CPU-wide events of the CPU the record is
@@ -3701,14 +3716,33 @@ event with a frequency takes a new frequency, up to
 event that does not sample, 0, a frequency above the limit, a period with its
 top bit set, and one that the CPU's `limit_period` hook would lengthen; `EFAULT`
 for a bad pointer.
-On aarch64, fixed-period `PERF_COUNT_HW_CPU_CYCLES` sampling uses the
-architectural 64-bit cycle counter, a firmware-discovered level-sensitive
-PMUv3 PPI, and the same deferred mmap-ring producer. The end-to-end QEMU gate
-requires a real PMCCNTR overflow, GICv3 dispatch, PMOVS acknowledgement, and
-visible mmap sample. Instructions, cache misses, branch instructions, branch
-misses, and raw architectural event numbers are admitted only when the
-corresponding PMCEID bit proves that the PMUv3 implementation supports them.
-Their programmable-counter overflows use the same PPI and deferred producer.
+On aarch64 an event is one of an `ArmPmu` (`armpmu_event_init`,
+`__armv8_pmuv3_map_event`). `perf_event_open` finds it by the PMU's own type, by
+the type in the upper half of a hardware or cache `config`, or, as
+`perf_init_event` does, by asking every PMU, the last registered first.
+Hardware and cache events come from Linux's maps, those of the CPU model
+included, and are `ENOENT` when PMCEID does not name them; numbers out of range
+are `EINVAL`; a raw event is taken as given except CHAIN (`EINVAL`). An event of
+a CPU that is not the PMU's is `ENOENT`, one with a branch stack `EOPNOTSUPP`,
+sampling on a PMU without an interrupt `EOPNOTSUPP`, a threshold above
+`threshold_max` `EINVAL`, and a group that the counters could never hold at once
+or that mixes two PMUs `EINVAL` (`validate_group`). `exclude_user`,
+`exclude_kernel` and `exclude_hv` become the U, P and NSH filters;
+`exclude_host` counts guests, of which there are none.
+An open takes no counter. Every event of a CPU or a task is given one by the
+scheduler of the CPU it counts on, and a failed open, a disable or a close
+leaves none behind. Disabling, reading, resetting, closing and
+`PERF_EVENT_IOC_PERIOD` act on the counter where it is, on another CPU through
+a synchronous call. The counter's own 64-bit count has every period, so a
+sample adds none. The PMU interrupt has its handler from the first open on
+(`arm_pmu.c` requests it when it registers the PMU). It is an ordinary
+interrupt, as on Linux unless booted with `irqchip.gicv3_pseudo_nmi=1`: an
+overflow while interrupts are masked, which in NARF includes system calls, is
+sampled where they are unmasked. Periods, frequencies, the throttle and their
+records are those of x86_64 below: any period from 1 to 2^63 - 1 is taken, and
+`armpmu_event_set_period` loads a long one in parts. The page of an event that
+user space reads is brought up to date after every interrupt, tick or new period
+that programmed its counter.
 Successful `mmap(2)` commits emit `PERF_RECORD_MMAP` or `MMAP2` for executable
 and/or data VMAs selected by `mmap`, `mmap2`, and `mmap_data`. File mappings
 carry the fd's recorded path and stable filesystem inode; anonymous mappings
@@ -3722,11 +3756,11 @@ main-stack VMA is emitted as `[stack]`; guard and kernel-private TLS mappings
 are not exposed.
 Unsupported sample layouts and platforms without a routed PMU overflow IRQ
 fail explicitly.
-An absent PMU returns `ENODEV`, permitting upstream perf record/top to retry
-legacy cycles with software CPU/task clocks. Unsupported layouts retain
-`EOPNOTSUPP`; a sampling per-CPU event that finds no free counter at open
-retains `EBUSY`. Counting events never fail open for lack of a counter: they
-multiplex.
+An absent PMU returns `ENODEV` (`ENOENT` on aarch64), permitting upstream perf
+record/top to retry legacy cycles with software CPU/task clocks. A type that is
+no PMU's and a software event past `PERF_COUNT_SW_MAX` are `ENOENT`, with which
+`perf_init_event` ends when no PMU takes an event. Unsupported layouts retain
+`EOPNOTSUPP`. No event fails open for lack of a free counter: it multiplexes.
 
 Hardware events are scheduled the way Linux `kernel/events/core.c` schedules
 perf contexts. Each event keeps, under its scheduling lock (Linux
@@ -3743,11 +3777,9 @@ and releases every counter (`perf_event_context_sched_out`), so migration
 carries the accumulated value while never reusing an origin CPU's MSR identity.
 PMU slot allocation, sampling overflow state, and LVT-PC routing are per
 logical CPU; the switch-in path installs the shared PMI vector in each
-destination CPU before arming its first sampled counter. On x86_64, counting
-`pid == -1` events form the CPU context of their CPU: they hold no counter from
-open, are scheduled by that CPU, and multiplex like task events, so an
-oversubscribed CPU no longer returns `EBUSY`. A sampling `pid == -1` event, and
-any aarch64 one, still owns its counter from open to close.
+destination CPU before arming its first sampled counter. `pid == -1` events
+form the CPU context of their CPU: they hold no counter from open, are scheduled
+by that CPU, and multiplex like task events, whether they count or sample.
 Rotation is Linux `perf_mux_hrtimer_handler`: one pinned hard-IRQ hrtimer per
 CPU, armed when a context on it has a waiting flexible group and ticking every
 `PERF_CPU_HRTIMER` (1000/HZ = 1 ms) while one does. Each tick schedules the
@@ -3755,22 +3787,47 @@ flexible groups of the CPU context and of the task context switched in there
 out, moves the first to the tail (`rotate_ctx`) and schedules them in again,
 independently of user-mode returns, so a task running in the kernel also
 rotates. The same timer, started with no delay, is how another CPU asks this
-one to schedule an event in (an enable) or out (a disable or close from a
-context holding locks); the callback takes the registry only with `try_lock`
-and retries, because a peer holding it may be waiting on this CPU's IPI.
-Published events are listed by context (`EventRegistry`): by CPU for the events
-of a CPU and those of its cgroups, and by task for the events opened on a task
-or inherited by it, as Linux reaches them from the CPU's `cpuctx` and
-`task->perf_event_ctxp`. The hooks of a context switch, a page fault, an
-`mmap`, a fork, an exec and an exit walk the events of the task that made them
-and those of its CPU. How many a hook walks is bounded by the events on the
-task, each of which holds a descriptor and charged memory, and by the CPU and
-cgroup events of its CPU, which need `CAP_PERFMON` while
-`kernel.perf_event_paranoid > 0`. All lists share one lock, where Linux has one
-for each context, so a hook can wait for one about another task. A task that no
-event can concern (none tracks it, by `PERF_TASK_FILTER`, and there is none of a
-CPU or a cgroup) does not take the lock, except when a thread that is not the
-main one execs.
+one to schedule an event in: an open or an enable publishes the event, drops
+every lock, starts the timer of each CPU that has the event's context, or runs
+one of its tasks, and waits up to a millisecond until the pass is over
+(`perf_install_in_context`, `perf_event_enable`). A task that runs gets an event
+opened on it there and then (`perf_task_install`): the open makes every CPU pass
+a barrier and then looks at what each runs, so a task that is not found running
+sees the event at its next switch in. A CPU that is asked between two tasks looks
+again a millisecond later.
+The scheduler's hooks, the software events and the timer find events by context
+(`perf_context.rs`), as Linux does in the CPU's `cpuctx` and in
+`task->perf_event_ctxp`. Each CPU has a list of its own events and those of its
+cgroups, under its own lock. The events that track a task, opened on it or
+inherited by it, are in one of 256 lists, by a hash of the task's id, each with
+its own lock. A context switch takes the lock of its CPU and of its task, and so
+waits only for a CPU that changes or walks the same two; it walks the events of
+that task and the cgroup events of that CPU. No occurrence of a software event
+is passed over because a lock is taken. An entry holds no reference: an event
+leaves the lists, waiting for their locks, before any of it goes, so a hook or
+an interrupt never has the last reference to an event and never runs its
+destructor. The locks go in the order registry, CPU, task, event; none is taken
+in an NMI, and no list's is held while memory is allocated.
+What an open, a close, an `mmap`, a fork, an exec, an exit or the sample drain
+does goes by the registry of all events (`EventRegistry`), which lists them by
+the same contexts under one lock of its own. They walk the events of the task
+that made them and those of its CPU. How many a hook walks is bounded by the
+events on the task, each of which holds a descriptor and charged memory, and by
+the CPU and cgroup events of its CPU, which need `CAP_PERFMON` while
+`kernel.perf_event_paranoid > 0`. A task that no event can concern (none tracks
+it, by `PERF_TASK_FILTER`, and there is none of a CPU or a cgroup) takes no lock
+at all, except when a thread that is not the main one execs.
+A CPU that stops folds and gives back every counter first and gets none until it
+runs again (`perf_hotplug.rs`, which the kernel calls through
+`narf_lib::perf::cpu_down` and `cpu_up`). A CPU that is unplugged, as each
+secondary CPU is in a suspend to RAM or to disk, also ends its own events and
+those of its cgroups (`perf_event_exit_cpu`): they are off, leave their context
+and their group for good, keep their count, and count nothing if they are
+enabled again. An event of a task counts again as soon as its task runs, there
+or elsewhere. In s2idle, where Linux leaves the CPUs online, and for the boot
+CPU, the events only pause. An event for a CPU that is down is `ENODEV`. On
+aarch64 the PMU of a CPU that runs again is reset before any event gets a
+counter there (`cpu_pm_pmu_notify`, `arm_perf_starting_cpu`).
 `time_enabled` advances while the event is enabled and its context is
 switched in (for a task event: only while a tracked task runs; a sleep adds
 nothing) and `time_running` while it owns a counter (`__perf_update_times`);
@@ -3788,10 +3845,14 @@ the times and what exited children counted (`child_count`) stay.
 `enable_on_exec`, `inherit`, `PERF_FORMAT_TOTAL_TIME_{ENABLED,RUNNING}` and
 `PERF_FORMAT_GROUP` (the leader's times) follow from this. `read(2)` first
 folds every counter the event (and, for a group read, each sibling) owns on
-another CPU there, through the remote-PMU IPI mailbox (`perf_event_read`);
-`PERF_EVENT_IOC_DISABLE` reads, disables, then schedules the counters out the
-same way. Close releases a counter on another CPU through that CPU's mux
-timer. Sampling events carry the exact hardware `period_left` across rotation
+another CPU there (`__perf_event_read`). `PERF_EVENT_IOC_DISABLE`, a close and
+an exit stop the event's counters on every CPU, with a disabled leader's whole
+group, before they return (`__perf_event_disable`, `__perf_remove_from_context`).
+If a CPU does not answer, its counter belongs to no event from then on, and its
+mux timer gives it back; on aarch64 the counter is free at once, and the next
+event that gets it stops it first. A leader's list of siblings holds no reference: a
+sibling leaves it before it goes away, so no interrupt drops the last one.
+Sampling events carry the exact hardware `period_left` across rotation
 and migration; the first overflow after resume reports that shortened period,
 then reloads the configured full period.
 
@@ -3838,7 +3899,11 @@ it: a period may be as short as asked for, because an event that has
 until the next tick, or until its leader is scheduled in again or gets a new
 period, and the leader gets a `PERF_RECORD_THROTTLE` and then a
 `PERF_RECORD_UNTHROTTLE` (`time`, `id`, `stream_id`, the `sample_id_all`
-trailer) in the order of the samples. `max_samples_per_tick` is
+trailer) in the order of the samples. The tick is `TICK_NSEC`: aarch64, whose
+periodic timer is slower, has a pinned hard-IRQ hrtimer for it on each CPU, which
+runs from an overflow there to the next tick, and on while an event is throttled
+or one with a frequency has a counter there. A tick that comes late does not put
+off the next one. `max_samples_per_tick` is
 `kernel.perf_event_max_sample_rate` over the tick rate, and
 `perf_sample_event_took` lowers both when the overflow interrupts take more of
 the CPU than `kernel.perf_cpu_time_max_percent` allows; the drain prints
@@ -3905,7 +3970,10 @@ CPU-wide events, direct attribution to task-bound events through the
 for minor/major, the switch hook for context switches, migrations and cgroup
 switches). A cgroup switch is a context switch between tasks of different
 cgroups, counted for the outgoing one; the idle task is in the root, and moving
-a task counts nothing (`perf_event_task_sched_out`). All seven are counting-only:
+a task counts nothing (`perf_event_task_sched_out`). A migration is the
+scheduler's own: the first switch-in after the task's slice began on another CPU
+than the last one counts it, on the new CPU (`perf_event_task_migrate`). All
+seven are counting-only:
 sampling one declines as EOPNOTSUPP. `PERF_COUNT_SW_EMULATION_FAULTS` has
 no countable source (no instruction-emulation path in the tree) and
 `PERF_COUNT_SW_BPF_OUTPUT` is a sink, not a counter (no PERF_EVENT_ARRAY

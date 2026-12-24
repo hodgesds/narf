@@ -2769,21 +2769,23 @@ fn this_cpu() -> usize {
 
 /// `set_task_cpu`: the task of `last_cpu` (`u32::MAX` before it first ran) comes
 /// to `cpu`, where only that CPU calls this. Writes nothing if it was there
-/// before.
+/// before. Returns whether it comes from another CPU.
 #[inline]
 pub(crate) fn note_cpu(
     last_cpu: &AtomicU32,
     cpu: u32,
     cputime: Option<&crate::cputime::TaskCputime>,
-) {
+) -> bool {
     let before = last_cpu.load(Ordering::Relaxed);
     if before == cpu {
-        return;
+        return false;
     }
     last_cpu.store(cpu, Ordering::Release);
-    if let Some(cputime) = cputime.filter(|_| before != u32::MAX) {
+    let migrated = before != u32::MAX;
+    if let Some(cputime) = cputime.filter(|_| migrated) {
         cputime.note_migration();
     }
+    migrated
 }
 
 /// Stamp the start of `task`'s slice on `cpu`. Single definition for every
@@ -2875,10 +2877,14 @@ fn stamp_slice_start_at(task: &KernelTask, cpu: usize, now: u64, slice_start: u6
     // hrtick (Linux CONFIG_SCHED_HRTICK): (re)arm the per-task one-shot slice
     // timer so the task is preempted precisely at slice exhaustion instead of at
     // the next coarse periodic tick. Compiled out (and `cpu` unused) by default.
-    if let Some(control) = task.user_scheduling.as_ref() {
+    let migrated = if let Some(control) = task.user_scheduling.as_ref() {
         let cputime = task_wake_cell(task).and_then(|cell| cell.cputime.as_deref());
-        note_cpu(&control.last_cpu, cpu as u32, cputime);
-    }
+        note_cpu(&control.last_cpu, cpu as u32, cputime)
+    } else {
+        note_cpu(&task.last_cpu, cpu as u32, None)
+    };
+    // For the switch hook, which runs next.
+    narf_lib::perf::slice_starts(migrated);
     #[cfg(feature = "hrtick")]
     crate::hrtick::arm(cpu, slice_start, task.slice_cycles.load(Ordering::Acquire));
 }
@@ -3086,6 +3092,9 @@ pub struct KernelTask {
     /// The CPU's interrupt cycles when this slice started, so that the time
     /// interrupts took since then is not counted as the task's.
     slice_irq_start: AtomicU64,
+    /// The CPU a kernel task last ran on, `u32::MAX` before it first did. A user
+    /// task has it in `user_scheduling`.
+    last_cpu: AtomicU32,
     /// The future being driven. Pinned in a Box so its address is
     /// stable across poll calls.
     future: Pin<Box<dyn Future<Output = ()> + Send>>,
@@ -3391,6 +3400,7 @@ impl KernelTask {
         let mut me = Box::new(KernelTask {
             user_scheduling: None,
             slice_irq_start: AtomicU64::new(0),
+            last_cpu: AtomicU32::new(u32::MAX),
             future: Box::pin(future),
             stack,
             // Default: free the stack to the buddy on drop. Set true only on

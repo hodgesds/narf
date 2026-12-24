@@ -219,10 +219,11 @@ impl PerfEventFile {
     /// falls apart into events of their own.
     pub(super) fn detach_group(&self) {
         if let Some(leader) = self.leader_event() {
+            let this = core::ptr::from_ref(self);
             leader
                 .group_members
                 .lock()
-                .retain(|member| !core::ptr::addr_eq(member.as_ptr(), core::ptr::from_ref(self)));
+                .retain(|member| !core::ptr::eq(member.event.as_ptr(), this));
             self.become_leader();
             return;
         }

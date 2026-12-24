@@ -588,7 +588,10 @@ borrowed. Thus both hardware-root transitions retain the outgoing page tables
 without extra Arc clones, nested IRQ-lock operations, or an observable
 ownerless interval. When the global perf gate is off, switch
 attribution stops before the cross-crate callback; an enabled gate still
-reaches the perf registry's authoritative live-event check.
+reaches the perf registry's authoritative live-event check. While the gate is
+on, each slice start says whether its task last ran on another CPU
+(`narf_lib::perf::slice_starts`), which the switch hook that follows counts as
+the task's migration.
 Syscall-frequency per-CPU wake, urgent-handoff, and runnable-peer cells occupy
 separate cache lines; independent CPUs never serialize their local scheduling
 hints through false sharing. This is a representation rule only: the same
@@ -1944,6 +1947,10 @@ pub fn cpu_take_offline(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>)
   timeout or a pinned task returns `HotPlugError::Busy`; otherwise the core
   migrates the queue without holding source and destination locks together
   before publishing `Offline`.
+- Before a CPU goes offline, and before `stop_parked` stops one, it leaves its
+  perf counters (`narf_lib::perf::cpu_down`); once it runs again its events go
+  back on them (`cpu_up`). Going offline also ends the perf events of that CPU
+  (Linux `perf_event_exit_cpu`); parking and stopping alone does not.
 - Architecture startup (`INIT-SIPI-SIPI` / `PSCI CPU_ON`) and physical park are
   integration gates. Logical queue drain completion is not proof firmware has
   powered the CPU down.
@@ -1997,8 +2004,8 @@ This is hibernation's `freeze_secondary_cpus`, without a hot-unplug.
 `cpu_park` moves an online CPU to `Draining` and waits, up to 100 ms, for
 the same between-polls acknowledgement `cpu_take_offline` waits for. It
 does not drain the queue. The CPU's tasks, pinned per-CPU work included,
-stay where they are, so no subsystem needs an offline callback. The online
-mask is untouched.
+stay where they are, so no subsystem but perf (above) needs an offline
+callback. The online mask is untouched.
 
 A parked CPU holds no lock and runs no task. `stop_parked` INITs it there,
 and `restart_parked` starts it from the top. `run_forever` clears the
