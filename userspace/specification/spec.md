@@ -4120,8 +4120,11 @@ point), its period goes an eighth of the way to
 it: a period may be as short as asked for, because an event that has
 `max_samples_per_tick` overflows in a tick is throttled. Its whole group stops
 until the next tick, or until its leader is scheduled in again or gets a new
-period, and the leader gets a `PERF_RECORD_THROTTLE` and then a
-`PERF_RECORD_UNTHROTTLE` (`time`, `id`, `stream_id`, the `sample_id_all`
+period: its counters, the timers and the counts of its clocks, and its software,
+breakpoint and tracepoint events (`perf_hold.rs` for those that read a clock or
+what their CPU counts). A clock that children inherit counts on, and so does an
+event when a lock that the interrupt only tries is taken. The leader gets a
+`PERF_RECORD_THROTTLE` and then a `PERF_RECORD_UNTHROTTLE` (`time`, `id`, `stream_id`, the `sample_id_all`
 trailer) in the order of the samples. The tick is `TICK_NSEC`: aarch64, whose
 periodic timer is slower, has a pinned hard-IRQ hrtimer for it on each CPU, which
 runs from an overflow there to the next tick, and on while an event is throttled

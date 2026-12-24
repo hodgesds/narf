@@ -117,9 +117,9 @@ impl PerfEventFile {
         } else if !self.enabled.load(Ordering::Acquire) {
             0
         } else if self.is_cgroup_clock() {
-            self.since_base(running)
+            self.since_base(state.hold.count(running))
         } else {
-            self.since_base(self.try_raw_count()?)
+            self.since_base(state.hold.count(self.try_unheld_count()?))
         };
         Some(ReadCounts {
             value: (self.count_accumulated.load(Ordering::Acquire)).wrapping_add(more),
@@ -129,11 +129,11 @@ impl PerfEventFile {
         })
     }
 
-    /// [`Self::raw_count`] of an event that is not a cgroup's clock, for
-    /// [`Self::try_read_counts`].
-    fn try_raw_count(&self) -> Option<u64> {
+    /// [`Self::unheld_count`] of an event that is not a cgroup's clock, for an
+    /// interrupt or NMI.
+    pub(super) fn try_unheld_count(&self) -> Option<u64> {
         if !self.is_task_software_clock() || self.is_detached() {
-            return Some(self.raw_count());
+            return Some(self.unheld_count());
         }
         let tasks = self.inherited_tasks.try_lock()?;
         if !tasks.live.is_empty() {

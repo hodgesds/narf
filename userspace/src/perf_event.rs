@@ -39,6 +39,8 @@ mod context;
 mod cross_cpu;
 #[path = "perf_deferred.rs"]
 pub(crate) mod deferred;
+#[path = "perf_hold.rs"]
+mod hold;
 #[path = "perf_hotplug.rs"]
 pub(crate) mod hotplug;
 #[path = "perf_inherit.rs"]
@@ -72,6 +74,8 @@ use callchain::{Needs, PendingContext, SampledContext};
 use cross_cpu::EventOp;
 pub use deferred::finish_user_return;
 pub(crate) use deferred::Unwind;
+#[cfg(feature = "kernel-test")]
+pub(crate) use hold::counted_around_throttle_for_test;
 #[cfg(target_arch = "x86_64")]
 use narf_arch::x86_64::pmu_lbr::BranchFilter;
 #[cfg(target_arch = "aarch64")]
@@ -2279,6 +2283,7 @@ impl PerfEventFile {
         {
             state.times.start_running(cpu, now);
         }
+        self.go_on(&mut state, cpu);
         self.note_holder(&state, cpu);
         drop(state);
         // "every userpage must be updated when context time starts".
@@ -2672,18 +2677,26 @@ impl PerfEventFile {
     ///
     /// The running time of a cgroup clock can end below the base a reset took:
     /// a switch-out reads the clock before it gets the event's scheduling
-    /// lock, and a reset in between reads it later. Nothing was counted since
-    /// the reset then, and the difference must not wrap.
+    /// lock, and a reset in between reads it later. So can the count of a clock
+    /// that is stopped in between ([`hold`]). Nothing was counted since the
+    /// reset then, and the difference must not wrap.
     fn since_base(&self, raw: u64) -> u64 {
-        let base = self.count_base.load(Ordering::Acquire);
-        if self.is_cgroup_clock() {
-            raw.saturating_sub(base)
+        raw.saturating_sub(self.count_base.load(Ordering::Acquire))
+    }
+
+    /// The count of an event without a counter, from its beginning on.
+    fn raw_count(&self) -> u64 {
+        let raw = self.unheld_count();
+        if self.counts_by_itself() && !self.is_detached() {
+            self.sched.lock().hold.count(raw)
         } else {
-            raw.wrapping_sub(base)
+            raw
         }
     }
 
-    fn raw_count(&self) -> u64 {
+    /// [`Self::raw_count`] with what passed while the event's group was
+    /// throttled, if the event does not leave that out by itself.
+    fn unheld_count(&self) -> u64 {
         if let Some(breakpoint) = &self.breakpoint {
             return breakpoint.count();
         }
@@ -3575,7 +3588,8 @@ impl PerfEventFile {
             self.count_accumulated.store(0, Ordering::Release);
             if self.enabled.load(Ordering::Acquire) {
                 let (_, running) = state.times.read(narf_time::local_clock());
-                self.count_base.store(running, Ordering::Release);
+                let own = state.hold.count(running);
+                self.count_base.store(own, Ordering::Release);
             }
         } else {
             if self.trace.is_some() {
@@ -3611,7 +3625,7 @@ impl PerfEventFile {
             let (time_enabled, time_running) = state.times.read(narf_time::local_clock());
             let mut value = self.count_accumulated.load(Ordering::Acquire);
             if self.enabled.load(Ordering::Acquire) {
-                value = value.wrapping_add(self.since_base(time_running));
+                value = value.wrapping_add(self.since_base(state.hold.count(time_running)));
             }
             return (value, time_enabled, time_running);
         }
@@ -7666,7 +7680,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     let id = NEXT_PERF_EVENT_ID.fetch_add(1, Ordering::Relaxed);
     #[cfg(target_arch = "x86_64")]
     if let Some(breakpoint) = &mut breakpoint {
-        breakpoint.bind(id, clock);
+        breakpoint.bind(id, group_id.unwrap_or(id), clock);
     }
     let software_clock = if has_clock {
         // A cgroup event's clock keeps one interval, as a CPU event's.
@@ -7688,7 +7702,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         let monotonic = clock == PerfClock::Monotonic;
         Some(open_try!(
             ctx,
-            trace::open(&attr, id, place, periods, monotonic, group_leader.is_none())
+            trace::open(&attr, id, place, periods, monotonic, group_id.unwrap_or(id))
         ))
     } else {
         None

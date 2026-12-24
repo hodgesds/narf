@@ -86,8 +86,8 @@ pub(super) struct TraceEvent {
     sigtrap: bool,
     /// Uses CLOCK_MONOTONIC.
     monotonic: bool,
-    /// Not a group's member, so the one that a throttle is reported for.
-    leads: bool,
+    /// The id of its group's leader, the one that a throttle is reported for.
+    group: u64,
     /// `PERF_EVENT_STATE_ACTIVE` where it is found.
     enabled: AtomicBool,
     /// The budget of `PERF_EVENT_IOC_REFRESH` is used up: stopped, until the
@@ -113,7 +113,7 @@ pub(super) fn open(
     (cpu, of_cgroup): (i32, bool),
     (period, frequency): (u64, u64),
     monotonic: bool,
-    leads: bool,
+    group: u64,
 ) -> Result<Arc<TraceEvent>, i64> {
     install();
     let sampling = period != 0;
@@ -148,7 +148,7 @@ pub(super) fn open(
         exclude_kernel: has(PERF_ATTR_FLAG_EXCLUDE_KERNEL),
         sigtrap: has(PERF_ATTR_FLAG_SIGTRAP),
         monotonic,
-        leads,
+        group,
         enabled: AtomicBool::new(false),
         spent: AtomicBool::new(false),
         count: AtomicU64::new(0),
@@ -915,6 +915,8 @@ impl Hit<'_> {
         let event = &node.event;
         if !event.enabled.load(Ordering::Acquire)
             || event.spent.load(Ordering::Acquire)
+            // perf_tp_event_match: "if (event->hw.state & PERF_HES_STOPPED)".
+            || rate::group_throttled(self.cpu, event.group)
             || (event.exclude_kernel && !self.user_mode)
         {
             return false;
@@ -979,7 +981,7 @@ impl Hit<'_> {
     /// Stage `samples` equal samples for `event`, or a record of its own.
     fn stage(&mut self, event: &TraceEvent, cgroup: u64, samples: u64, period: u64, flags: u32) {
         let about_event = flags & (THROTTLE | UNTHROTTLE) != 0;
-        if about_event && !event.leads {
+        if about_event && event.group != event.id {
             // perf_event_throttle: "if (event == event->group_leader)".
             return;
         }

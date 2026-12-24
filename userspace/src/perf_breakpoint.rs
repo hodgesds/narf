@@ -232,6 +232,8 @@ pub(super) fn with_room_for_ptrace<R>(task: u64, change: impl FnOnce(usize) -> R
 /// What the #DB handler knows of an event.
 struct Core {
     id: u64,
+    /// The id of its group's leader.
+    group: u64,
     clock: PerfClock,
     attr: PerfEventAttr,
     /// `attr.sig_data`, which [`Breakpoint::modify`] can change.
@@ -282,6 +284,8 @@ impl Core {
     fn hit(&self, cpu: usize, user: bool) -> bool {
         if !self.on.load(Ordering::Acquire)
             || self.spent.load(Ordering::Acquire)
+            // perf_bp_event: "if (!bp->hw.state && ...".
+            || rate::group_throttled(cpu, self.group)
             || swevent::excluded(&self.attr, Some(user))
         {
             return false;
@@ -377,6 +381,7 @@ impl Breakpoint {
         }
         let core = Arc::try_new(Core {
             id: 0,
+            group: 0,
             clock: PerfClock::Local,
             attr: *attr,
             sig_data: AtomicU64::new(attr.sig_data),
@@ -415,10 +420,12 @@ impl Breakpoint {
         Ok(breakpoint)
     }
 
-    /// Before the event exists: its number and the clock of its samples.
-    pub(super) fn bind(&mut self, id: u64, clock: PerfClock) {
+    /// Before the event exists: its number, that of its group's leader, and the
+    /// clock of its samples.
+    pub(super) fn bind(&mut self, id: u64, group: u64, clock: PerfClock) {
         if let Some(core) = Arc::get_mut(&mut self.core) {
             core.id = id;
+            core.group = group;
             core.clock = clock;
         }
     }

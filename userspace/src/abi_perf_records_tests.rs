@@ -808,3 +808,37 @@ kernel_test_in!(
     "syscall_abi/perf_records",
     smoke_abi_perf_sample_read_is_of_the_overflow
 );
+
+/// `perf_event_throttle` stops every event of the group: a CPU's software event
+/// and its clock count nothing of what comes before the next tick.
+fn smoke_abi_perf_throttled_group_stands_still() -> TestResult {
+    with_setup(|| {
+        let cpu = narf_lib::percpu::current_cpu() as i32;
+        let faults = attr_of(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_PAGE_FAULTS_MAJ, 0);
+        let clock = attr_of(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, 0);
+        let faults_fd = open_fd(&faults, -1, cpu, -1)?;
+        let clock_fd = open_fd(&clock, -1, cpu, -1)?;
+        let counted = [faults_fd, clock_fd].map(|fd| {
+            crate::perf_event::counted_around_throttle_for_test(fd as u32, || {
+                narf_lib::perf::note_sw_event(FAKE_TASK, PERF_COUNT_SW_PAGE_FAULTS_MAJ);
+                let start = narf_time::local_clock();
+                while narf_time::local_clock() == start {
+                    core::hint::spin_loop();
+                }
+            })
+        });
+        close(faults_fd);
+        close(clock_fd);
+        if counted[0] != Some((0, 1)) {
+            return Err("a CPU's software event did not stop with its throttled group");
+        }
+        if !matches!(counted[1], Some((0, 1..))) {
+            return Err("a clock did not stop with its throttled group");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf_records",
+    smoke_abi_perf_throttled_group_stands_still
+);
