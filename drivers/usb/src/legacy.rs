@@ -3450,6 +3450,11 @@ impl LegacyController {
         true
     }
 
+    /// `udev->level` of the device in `slot`.
+    fn topo_level(&self, slot: u8) -> u32 {
+        level_in(&self.inner.lock().devices, slot)
+    }
+
     fn free_address(&self) -> Option<u8> {
         let inner = self.inner.lock();
         (1..=127u8).find(|addr| !inner.devices.contains_key(addr))
@@ -3457,6 +3462,22 @@ impl LegacyController {
 }
 
 // ── Enumeration + supervisor ────────────────────────────────────
+
+/// The level of `slot` among `devices`: 1 on a root port, one more for
+/// each hub above it.
+fn level_in(devices: &BTreeMap<u8, Device>, slot: u8) -> u32 {
+    let mut level = 1;
+    let mut at = slot;
+    while let Some((hub, _)) = devices.get(&at).and_then(|d| d.parent) {
+        level += 1;
+        // There are 127 addresses, so a longer path does not exist.
+        if level > 127 {
+            break;
+        }
+        at = hub;
+    }
+    level
+}
 
 enum HidBinding {
     Keyboard(crate::hid::BootKeyboard),
@@ -3700,6 +3721,24 @@ async fn hub_port_reset(hub: &Bound, port: u8) -> Option<PortSpeed> {
     None
 }
 
+/// `get_hub_descriptor`. From 16 ports up the bitmap at its end has more
+/// than one byte.
+async fn hub_descriptor(usb: &crate::device::USBDevice) -> Option<crate::hub::HubDescriptor> {
+    let mut buf = [0u8; 12];
+    let mut n = usb
+        .control_in(0xA0, 6, 0x2900, 0, &mut buf[..9])
+        .await
+        .ok()?;
+    if n == 9 && (16..=31).contains(&buf[2]) {
+        let len = 8 + usize::from(buf[2] / 8);
+        n = usb
+            .control_in(0xA0, 6, 0x2900, 0, &mut buf[..len])
+            .await
+            .ok()?;
+    }
+    crate::hub::HubDescriptor::decode(buf.get(..n)?)
+}
+
 /// Dispatch an enumerated device: hub walk, boot HID pump, or
 /// the class-driver registry.
 async fn dispatch(
@@ -3736,15 +3775,20 @@ async fn dispatch(
         hub_retry: BTreeMap::new(),
     };
     if descriptor[4] == 0x09 {
+        if controller.topo_level(slot) >= crate::attach::MAX_TOPO_LEVEL {
+            // `hub_probe` failed with -E2BIG: the device stays configured
+            // without a driver.
+            log_line(format_args!(
+                "  {}{}: slot {} Unsupported bus topology: hub nested too deep",
+                controller.kind.name(),
+                controller.id,
+                slot
+            ));
+            return bound;
+        }
         // Hub: fetch hub descriptor, power downstream ports.
-        let mut hub_desc = [0u8; 9];
-        let n = bound
-            .usb
-            .control_in(0xA0, 6, 0x2900, 0, &mut hub_desc)
-            .await
-            .unwrap_or(0);
-        if n >= 3 && hub_desc[2] > 0 {
-            let ports = hub_desc[2].min(15);
+        if let Some(desc) = hub_descriptor(&bound.usb).await {
+            let ports = desc.num_ports;
             bound.hub_ports = Some(ports);
             {
                 let mut inner = controller.inner.lock();
@@ -4074,6 +4118,38 @@ mod legacy_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     use super::*;
+
+    fn device_level_counts_the_hubs_above() -> TestResult {
+        let mut devices = BTreeMap::new();
+        // Addresses 1 to 7, each behind the one before.
+        for addr in 1..=7u8 {
+            devices.insert(
+                addr,
+                Device {
+                    generation: u64::from(addr),
+                    root_port: 1,
+                    parent: (addr > 1).then(|| (addr - 1, 1)),
+                    speed: PortSpeed::High,
+                    ep0_mps: 64,
+                    endpoints: BTreeMap::new(),
+                    hub_ports: None,
+                    tt: None,
+                },
+            );
+        }
+        for addr in 1..=7u8 {
+            if level_in(&devices, addr) != u32::from(addr) {
+                return TestResult::Fail("wrong level");
+            }
+        }
+        // A parent link that leads nowhere ends the walk.
+        devices.remove(&1);
+        if level_in(&devices, 3) != 3 {
+            return TestResult::Fail("walk must end at a missing parent");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/legacy", device_level_counts_the_hubs_above);
 
     fn smoke_legacy_stages_and_config() -> TestResult {
         if Kind::Ehci.prog_if() != 0x20
