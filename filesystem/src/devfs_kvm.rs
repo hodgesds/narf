@@ -863,11 +863,11 @@ fn dispatch_routed(
                         let _ = narf_scheduler::stackful::materialize_current_user_fpu();
                         // Asked with interrupts masked right
                         // before each entry: the task may have
-                        // been evicted from its core, or have to
-                        // make room for another, since the
-                        // dispatch.
+                        // been evicted from its core, have to make
+                        // room for another, or have been sent a
+                        // signal, since the dispatch.
                         if let Some(vcpu) = vm.vcpu_mut(file.vcpu) {
-                            vcpu.host_wants_cpu = narf_scheduler::stackful::guest_entry_must_wait;
+                            vcpu.host_wants_cpu = host_wants_cpu;
                         }
                         let result = vm.dispatch_vcpu(
                             file.vcpu,
@@ -913,6 +913,22 @@ fn dispatch_routed(
             }
         }
     }
+}
+
+/// Whether the task in `KVM_RUN` has to go back to user mode, for
+/// a signal or to freeze there for a sleep state. `EINTR` then ends
+/// the run.
+pub(crate) fn has_to_leave_kernel() -> bool {
+    let signals = SignalWatch::new();
+    signals.interrupted() || signals.freezing()
+}
+
+/// Linux `kvm_vcpu_exit_request`, asked with interrupts masked
+/// right before each guest entry: a signal that arrived since the
+/// last turn began would otherwise wait for the next interrupt, as
+/// the one that announced it is over.
+pub(crate) fn host_wants_cpu() -> bool {
+    narf_scheduler::stackful::guest_entry_must_wait() || has_to_leave_kernel()
 }
 
 /// Dispatch a `KVM_RUN` until it ends for the VMM (Linux
@@ -1517,12 +1533,7 @@ impl KvmFile {
                 }
                 dispatch_routed(registry, self, KVM_RUN_IOCTL, 0, None, &NoPinValidator)
             },
-            // A thread freezes for a sleep state in user mode, so
-            // that ends the run as a signal does.
-            || {
-                let signals = SignalWatch::new();
-                signals.interrupted() || signals.freezing()
-            },
+            has_to_leave_kernel,
         )
         .await;
         if let Some(area) = &area {
