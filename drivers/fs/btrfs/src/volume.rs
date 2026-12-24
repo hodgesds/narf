@@ -3841,8 +3841,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     }
 
     /// [`Self::mount_devices_opts`] that never writes to any member (see
-    /// [`BtrfsVolume::is_read_only`]). A volume with a pending fsync log tree
-    /// is refused with `Unsupported` rather than mounted without its log.
+    /// [`BtrfsVolume::is_read_only`]). A pending fsync log tree is left alone:
+    /// the mount shows the last commit (Linux `rescue=nologreplay`).
     pub async fn mount_devices_read_only(
         input: Vec<Arc<B>>,
         domain: DomainId,
@@ -4930,20 +4930,23 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// device itself refuses writes, the filesystem is degraded, or the
     /// superblock carries a compat_ro feature the writer does not maintain.
     /// A pending tree-log CAN exist here — a read-only mount leaves an
-    /// unreplayed log in place — so the check below refuses the flip while
-    /// one is pending; the log is replayed only by a writable mount.
+    /// unreplayed log in place — and only a writable mount replays it, so the
+    /// flip then fails with `InvalidData` (EINVAL), as `btrfs_remount_rw`'s
+    /// does ("mount required to replay tree-log, cannot remount read-write").
     pub(crate) fn make_writable(self: &Arc<Self>) -> Result<(), FsError> {
         if !self.core_read_only() {
             return Ok(());
         }
-        if let Some(why) = self.rw_refusal.lock().clone() {
-            let sb = self.superblock();
-            crate::rw_gate::report(&sb.fsid, crate::rw_gate::active_profile(), &why);
+        let sb = self.superblock();
+        let profile = crate::rw_gate::active_profile();
+        let refusal = self.rw_refusal.lock().clone();
+        if let Some(why) = refusal.filter(|why| !matches!(why, crate::rw_gate::Refusal::LogTree(_)))
+        {
+            crate::rw_gate::report(&sb.fsid, profile, &why);
             return Err(FsError::ReadOnly);
         }
         if self.degraded
-            || self.superblock().compat_ro_unwritable() != 0
-            || self.superblock().log_root != 0
+            || sb.compat_ro_unwritable() != 0
             || self
                 .devices
                 .lock()
@@ -4951,6 +4954,10 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 .any(|member| member.device.is_read_only())
         {
             return Err(FsError::ReadOnly);
+        }
+        if sb.log_root != 0 {
+            crate::rw_gate::report_pending_log(&sb.fsid, profile, sb.log_root);
+            return Err(FsError::InvalidData);
         }
         self.read_only
             .store(false, core::sync::atomic::Ordering::Release);
@@ -4961,18 +4968,25 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// Run [`crate::rw_gate`] once per core and remember the verdict. A
     /// writable core that is refused turns read-only (logged); a read-only
     /// one keeps the verdict for [`Self::make_writable`].
-    async fn apply_rw_gate(&self) {
+    ///
+    /// A pending log that cannot be replayed is an error for a writable core:
+    /// the mount fails with what stopped the replay, as `open_ctree` fails
+    /// when `btrfs_replay_log` does. A read-only filesystem in its place
+    /// would show files without their last `fsync`s, and say so only on the
+    /// console.
+    async fn apply_rw_gate(&self) -> Result<(), FsError> {
         let profile = crate::rw_gate::active_profile();
         let sb = self.superblock();
         // A pending log is grounds for refusal only when its replay is not
         // implemented in full here (`write::log_replay::replayable`): one
         // this driver wrote is replayed, as Linux replays its own at mount.
         let mut gate_sb = sb.clone();
-        if gate_sb.log_root != 0
-            && !self.core_read_only()
-            && crate::write::log_replay::replayable(self).await
-        {
-            gate_sb.log_root = 0;
+        let mut log_error = None;
+        if gate_sb.log_root != 0 && !self.core_read_only() {
+            match crate::write::log_replay::replayable(self).await {
+                Ok(()) => gate_sb.log_root = 0,
+                Err(error) => log_error = Some(error),
+            }
         }
         let verdict = match crate::rw_gate::check_superblock(&gate_sb, self.super_flags, profile) {
             Ok(()) if self.core_read_only() => crate::rw_gate::check_trees_basic(self).await,
@@ -4985,14 +4999,19 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             Err(why) => Err(why),
         };
         let Err(why) = verdict else {
-            return;
+            return Ok(());
         };
         if !self.core_read_only() {
             self.read_only
                 .store(true, core::sync::atomic::Ordering::Release);
+            if let (crate::rw_gate::Refusal::LogTree(at), Some(error)) = (&why, log_error) {
+                crate::rw_gate::report_unreplayed_log(&sb.fsid, profile, *at, error);
+                return Err(error);
+            }
             crate::rw_gate::report(&sb.fsid, profile, &why);
         }
         *self.rw_refusal.lock() = Some(why);
+        Ok(())
     }
 
     /// Publish `/sys/fs/btrfs/<uuid>/quota_override`, the control surface
@@ -5109,8 +5128,9 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         // 1c. Before anything can write (log replay below, the commit timer,
         //     any VFS operation): the read-write safety gate. A refusal makes
         //     this core read-only for its lifetime, and later read-write
-        //     mounts of it are refused.
-        boxed!(self.apply_rw_gate()).await;
+        //     mounts of it are refused; a log that cannot be replayed fails
+        //     the mount.
+        boxed!(self.apply_rw_gate()).await?;
 
         // 2. Find the FS_TREE root item (5, ROOT_ITEM, *) in the root tree and
         //    extract its root node address + level.
@@ -5125,27 +5145,41 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         // 2b. Replay a pending fsync tree-log (crash recovery) before anything
         //     reads the fs tree. The replay commits into the fs tree and publishes
         //     the recovered roots via `commit_roots`, so later steps see them.
-        if self.superblock().log_root != 0 && !self.supports_writes() {
+        let sb = self.superblock();
+        let log_failed = |error: FsError| {
+            let profile = crate::rw_gate::active_profile();
+            crate::rw_gate::report_unreplayed_log(&sb.fsid, profile, sb.log_root, error);
+            error
+        };
+        if sb.log_root != 0 && !self.supports_writes() {
             // Replay mutates the fs tree and superblock, so it is permitted
-            // only when the core is writable. A read-only core mounts the
-            // committed trees and leaves the log alone (Linux `nologreplay`):
-            // the state as of the last full commit, consistent but without
-            // the fsyncs made since, and the log still there for the next
-            // writable mount (Linux's or NARF's) to replay. Refusing instead
-            // would leave a root that went down uncleanly unbootable
-            // read-only, the mode meant to be safe on it. `make_writable`
-            // and the rw gate keep refusing writes while the log exists.
+            // only when the core is writable. One that was to be written and
+            // cannot be (a member is missing) fails the mount like any other
+            // log that is not replayed.
+            if !self.core_read_only() {
+                return Err(log_failed(FsError::Unsupported));
+            }
+            // A read-only core mounts the committed trees and leaves the log
+            // alone (Linux `rescue=nologreplay`): the state as of the last
+            // full commit, consistent but without the fsyncs made since, and
+            // the log still there for the next writable mount (Linux's or
+            // NARF's) to replay. Refusing instead would leave a root that
+            // went down uncleanly unbootable read-only, the mode meant to be
+            // safe on it. `make_writable` and the rw gate keep refusing
+            // writes while the log exists.
             use core::fmt::Write as _;
             let _ = writeln!(
                 narf_console::Writer,
                 "btrfs: WARNING: unreplayed fsync log (log_root {:#x}); read-only mount \
                  without replay: files fsynced after the last commit show their \
                  committed state until a read-write mount replays the log",
-                self.superblock().log_root
+                sb.log_root
             );
             return boxed!(self.select_default_root()).await;
         }
-        boxed!(crate::write::log_replay::replay_log(self)).await?;
+        boxed!(crate::write::log_replay::replay_log(self))
+            .await
+            .map_err(log_failed)?;
         boxed!(self.select_default_root()).await?;
         boxed!(self.recover_orphans()).await
     }
