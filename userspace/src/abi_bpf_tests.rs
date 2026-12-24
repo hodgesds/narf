@@ -1163,6 +1163,57 @@ kernel_test_in!(
     smoke_abi_perf_set_bpf_takes_tracing_programs_only
 );
 
+/// `perf_trace_run_bpf_submit`: a program that returns 0 keeps the hit from being
+/// counted, and `PERF_EVENT_IOC_QUERY_BPF` tells of the program.
+#[cfg(feature = "kernel-test")]
+fn smoke_abi_perf_bpf_program_drops_hits() -> TestResult {
+    use narf_lib::tracepoint::{syscalls, Tp};
+    fn no_memory(_: u64, _: &mut [u8]) -> bool {
+        false
+    }
+    const QUERY_BPF: u64 = 0xc008_240a;
+    with_setup(|| {
+        for (verdict, expected) in [(0, 0u64), (1, 1)] {
+            let ev = open_event_of_type(PERF_TYPE_TRACEPOINT_, u64::from(Tp::SysEnter.id()))
+                .ok_or("could not open a tracepoint event")?;
+            let ty = narf_bpf::prog::BPF_PROG_TYPE_TRACEPOINT;
+            let prog = load_prog(ty, &ret_imm(verdict))
+                .filter(|fd| *fd >= 0)
+                .ok_or("a tracepoint program was not loaded")?;
+            let ioctl = |command: u64, argument: u64| {
+                call(Syscall::Ioctl.raw(), a2(ev as u64, command, argument))
+            };
+            // PERF_EVENT_IOC_ENABLE.
+            if ioctl(PERF_EVENT_IOC_SET_BPF, prog as u64) != Some(0) || ioctl(0x2400, 0) != Some(0)
+            {
+                return Err("a tracepoint program was not attached");
+            }
+            // `{ ids_len, prog_cnt, ids[1] }`.
+            let mut query = [1u32, 0, 0];
+            if ioctl(QUERY_BPF, query.as_mut_ptr() as u64) != Some(0)
+                || query[1] != 1
+                || query[2] == 0
+            {
+                return Err("QUERY_BPF does not tell of the program");
+            }
+            syscalls::enter(1, &[0; 6], true, no_memory);
+            let mut count = u64::MAX;
+            let read = call(
+                Syscall::Read.raw(),
+                a2(ev as u64, core::ptr::addr_of_mut!(count) as u64, 8),
+            );
+            let _ = call(Syscall::Close.raw(), a0(ev as u64));
+            let _ = call(Syscall::Close.raw(), a0(prog as u64));
+            if read != Some(8) || count != expected {
+                return Err("a program's verdict did not decide whether a hit counts");
+            }
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!("syscall_abi", smoke_abi_perf_bpf_program_drops_hits);
+
 /// `SET_BPF` is an entry point into running a BPF program, so it takes the same
 /// privilege gate `bpf(2)` does.
 ///

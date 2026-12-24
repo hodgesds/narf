@@ -3793,6 +3793,18 @@ period and has no frequency, else every `sample_period`th. More than
 `perf_trace_event_perm` decides who may open one: a caller without `CAP_PERFMON`
 gets `EPERM` for `PERF_SAMPLE_RAW` while `kernel.perf_event_paranoid` is above
 -1, except for the system call events of a task.
+`task_events.rs` makes the events of this layer. A system call from user mode
+makes `raw_syscalls:sys_enter` and `syscalls:sys_enter_*` after syscall user
+dispatch, ptrace and seccomp let it through, and the exit events before the
+tracer's exit stop, also when it was skipped. A call that slept and is entered
+again to go on is the same call; one that a signal ends returns `-ERESTARTSYS` or
+its siblings, and what follows is another call. A new task returns 0 from the
+call that made it, and a new program 0 from `execve`. Calls by `int 0x80` have the
+raw events alone. `signal:signal_generate` tells what became of each signal that
+is sent (`TRACE_SIGNAL_*`), and `signal:signal_deliver` which action is taken.
+`task:task_newtask`, `task:task_rename` and `sched:sched_process_fork`, `_exec`,
+`_wait`, `_exit` and `_free` follow a task's life. All pids are of the first pid
+namespace.
 `PERF_EVENT_IOC_SET_FILTER` takes the filter language of
 `kernel/trace/trace_events_filter.c` (`EINVAL` for what is no tracepoint, `EEXIST`
 for a second one). `PERF_EVENT_IOC_SET_BPF` attaches a program to the event's

@@ -34,6 +34,9 @@ use super::callchain::{
     running_user_regs, state_of_words, state_words, Share, Site, TraceContext, STATE_WORDS,
 };
 use super::*;
+#[cfg(feature = "kernel-test")]
+#[path = "perf_trace_tests.rs"]
+mod tests;
 use narf_bpf::interp::Outcome;
 use narf_bpf::prog::BpfProg;
 use narf_lib::deferred_wake::{self, Work};

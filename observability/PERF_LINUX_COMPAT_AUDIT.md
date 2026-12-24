@@ -37,9 +37,10 @@ over that authority; it is not a second PMU subsystem.
 | `perf stat -p PID` | task-scoped accounting | supported slice | Scheduler switch hooks allocate the target's architecture-specific counter only on the CPU where it runs and fold counts across preemption and migration on x86_64 and aarch64. |
 | `perf record` | overflow sampling, mmap metadata/data ring, poll wakeups | partial (x86_64 and aarch64 PMUv3) | Intel architectural PMU and AMD legacy/PerfMonV2 GP counters route real LVT-PC overflow IRQs into SAMPLE/LOST ring records; task counters switch architecture-specific per-CPU PMU state across preemption and migration and inherit across process/thread clones; frequency mode adapts real reload periods in the overflow interrupt and at the tick by Linux's rule, and events with too many overflows in a tick are throttled, with THROTTLE/UNTHROTTLE records. On x86_64, system-wide allocation, PMI routing, arm, pause, period update, read, and release execute synchronously on each owning CPU through x2APIC IPIs; unmodified `perf record -a -c ... -e cycles` produces a nonempty data file on an SMP guest. On aarch64, fixed cycle and PMCEID-advertised programmable events are verified end to end through counter preload, firmware-discovered level-sensitive PPI 23, GICv3 dispatch, PMOVS acknowledgement/reload, interrupted-ELR capture, deferred drain, and a visible mmap sample. Samples support IP/TID/TIME/ID/STREAM_ID/CPU/PERIOD/IDENTIFIER, authoritative standalone or grouped `PERF_SAMPLE_READ` payloads, `CALLCHAIN` of kernel and user frames by frame pointer with Linux's context markers and limits, real mapped code-page leaf sizes, and Linux unavailable-value encodings for counting-PMU ADDR/WEIGHT/DATA_SRC/TRANSACTION/PHYS_ADDR/DATA_PAGE_SIZE metadata. Exec publishes exact program/interpreter PT_LOAD and stack VMAs, and later mmap/comm/fork/exit paths emit MMAP/MMAP2/COMM/FORK/EXIT with `sample_id_all` trailers. Ring overflow is reported through both `PERF_RECORD_LOST` and `PERF_FORMAT_LOST`; poll wakeups support both record-count and unread-byte watermark modes; `PERF_EVENT_IOC_PAUSE_OUTPUT` suppresses production until resumed; `PERF_EVENT_IOC_SET_OUTPUT` redirects compatible events into a shared mapped ring; `PERF_EVENT_IOC_REFRESH` budgets genuine overflows and stops with `POLLHUP` on the last credit. |
 | `perf report` | perf.data parser, symbols, unwind | userspace-only after record | Kernel ELFs now carry deterministic SHA-1 build IDs and expose the exact GNU note at `/sys/kernel/notes`. Full kernel DSO attribution still requires real kallsyms/relocation metadata; an unmodified record of the no-build-ID BusyBox workload therefore honestly omits `HEADER_BUILD_ID` instead of inventing one. NUMA memory topology is authoritative through SRAT-backed node, CPU-membership, distance, and memory-block sysfs objects. Hybrid CPU topology metadata remains absent pending an authoritative cross-architecture interface. |
-| `perf trace` | tracepoint PMU, tracefs event metadata | unsupported | NARF tracing rings are not yet projected as Linux tracepoints. |
+| `perf trace` | tracepoint PMU, tracefs event metadata | supported slice | `raw_syscalls:sys_enter`/`sys_exit` and an event pair for each Linux system call, with the user text that Linux shows. The BPF augmenter of `perf trace` needs features that NARF's BPF lacks; perf then reads the plain events. |
+| `perf list tracepoint`, `perf record -e sched:*`, `perf sched`, `perf lock contention` | tracefs, `PERF_TYPE_TRACEPOINT` | supported slice | Tracefs describes the events of `sched`, `irq`, `timer`, `exceptions` (x86_64), `signal`, `task`, `lock`, `power`, `raw_syscalls` and `syscalls` that the kernel makes, in Linux's layout. Filters, periods, frequencies, throttling, groups and `BPF_PROG_TYPE_TRACEPOINT` programs work as in Linux. `power:cpu_frequency` is described but not made. `perf lock contention -b` needs BPF on `lock:*`, which is refused. |
 | `perf top` | sampling plus periodic display | partial (x86_64 and aarch64 PMUv3) | Uses the same genuine overflow and mmap-ring path as `perf record`, including CPU-scoped attribution for system-wide events. A bounded 64-snapshot per-CPU IRQ ring absorbs bursts and preserves each overflow's event identity and period; full rings report event-attributed loss. Symbolized kernel display remains unavailable while the Linux adapter intentionally restricts `/proc/kallsyms` pending capability authorization. |
-| probes (`kprobe`, `uprobe`) | probe PMUs, tracefs dynamic events | unsupported | Must be capability-gated when added. |
+| probes (`kprobe`, `uprobe`) | probe PMUs, tracefs dynamic events | unsupported | Neither the PMUs nor `kprobe_events` and `uprobe_events` exist, as in a kernel without `CONFIG_KPROBE_EVENTS`. |
 | cgroup mode | `PERF_FLAG_PID_CGROUP`, cgroup scheduler hooks | supported slice | Counting events for a cgroup subtree on a CPU (#3896); `PERF_SAMPLE_CGROUP` in samples and `PERF_RECORD_CGROUP` for new cgroups (`perf record --all-cgroups`). |
 | BPF attachment | SET_BPF ioctl, BPF runtime | **SET_BPF supported** | Returns `ENOTTY`; no BPF program loading, execution, attachment, query, or synthesized BPF records are implemented. Perf's `bpf_event` metadata selector is accepted only on its dummy sideband event; because no BPF objects can exist, that event domain is empty and perf may print its normal synthesis warning. |
 
@@ -80,8 +81,7 @@ Gaps:
 - Remaining gaps include `PERF_TYPE_BREAKPOINT`, branch-stack
   (`PERF_SAMPLE_BRANCH_STACK`), `PERF_SAMPLE_REGS_INTR`,
   `context_switch`/`namespaces`/`inherit_stat`/
-  `exclude_idle` attr flags, kprobe/uprobe PMUs and tracefs event
-  projection for `perf trace`, uncore/IBS/PEBS precise sampling, and
+  `exclude_idle` attr flags, kprobe/uprobe PMUs, uncore/IBS/PEBS precise sampling, and
   deferred user callchains (`defer_callchain`). Kernel and user frame-pointer
   callchains and DWARF via `STACK_USER`+`REGS_USER` work.
 
@@ -126,9 +126,8 @@ Gaps:
    and the real kernel GNU build-ID note is published. Kernel symbol and
    relocation metadata remain before perf can associate sampled kernel IPs
    with that ID.
-5. Project selected NARF tracing events into tracepoint IDs and tracefs for
-   `perf trace`; add probes and BPF only after their capability and safety
-   model is reviewed.
+5. Add kprobes and uprobes only after their capability and safety model is
+   reviewed.
 
 ## Test gates
 
