@@ -4455,3 +4455,28 @@ kernel_test_in!(
     "drivers/platform/tpm-ops",
     smoke_tpm_suspend_and_shutdown_take_the_chip
 );
+
+/// Which chips are hwrng sources (Linux `crb_acpi_probe`'s "Disabling
+/// hwrng"): all but an AMD system's CRB, and there a Pluton is one.
+fn smoke_tpm_hwrng_amd_rule() -> TestResult {
+    use crate::tpm::{hwrng_disabled, TpmKind};
+
+    // ACPI TPM2 start methods: 2 ACPI, 6 memory mapped (TIS), 7 CRB,
+    // 8 CRB with the ACPI start method, 13 Pluton.
+    for start_method in [2, 7, 8] {
+        if !hwrng_disabled(TpmKind::Crb, true, start_method) {
+            return TestResult::Fail("an AMD fTPM must not be an hwrng source");
+        }
+        if hwrng_disabled(TpmKind::Crb, false, start_method) {
+            return TestResult::Fail("a CRB TPM on another CPU is an hwrng source");
+        }
+    }
+    if hwrng_disabled(TpmKind::Crb, true, 13) {
+        return TestResult::Fail("a Pluton is an hwrng source on AMD too");
+    }
+    if hwrng_disabled(TpmKind::Tis, true, 6) || hwrng_disabled(TpmKind::Tis, false, 6) {
+        return TestResult::Fail("a discrete TPM is an hwrng source on any CPU");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/tpm-hwrng", smoke_tpm_hwrng_amd_rule);

@@ -1122,6 +1122,32 @@ pub(crate) fn discovered_base() -> Option<u64> {
     }
 }
 
+/// `ACPI_TPM2_COMMAND_BUFFER_WITH_PLUTON`: the TPM2 table's start
+/// method of a Microsoft Pluton.
+const START_METHOD_PLUTON: u32 = 13;
+
+/// Whether the chip must not serve as an hwrng source
+/// (`TPM_CHIP_FLAG_HWRNG_DISABLED`). `crb_acpi_probe`
+/// (drivers/char/tpm/tpm_crb.c) sets it on an AMD CPU for every CRB
+/// but a Pluton, the quirk for AMD's PA-410: reading random numbers
+/// from the firmware TPM can stall the whole system. A discrete TPM
+/// (TIS) on an AMD system stays a source, as in Linux.
+pub(crate) fn hwrng_disabled(kind: TpmKind, amd: bool, start_method: u32) -> bool {
+    kind == TpmKind::Crb && amd && start_method != START_METHOD_PLUTON
+}
+
+/// `boot_cpu_data.x86_vendor == X86_VENDOR_AMD`.
+#[cfg(target_arch = "x86_64")]
+fn boot_cpu_is_amd() -> bool {
+    use narf_arch::x86_64::ident;
+    ident::read().vendor == ident::Vendor::Amd
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn boot_cpu_is_amd() -> bool {
+    false
+}
+
 /// Best-effort initialisation: probe the TPM2-table control area
 /// when firmware published one, else the fixed locality-0 window.
 /// Used from the Stage::Subsys initcall — silently no-ops on hosts
@@ -1228,14 +1254,20 @@ pub fn try_init_default() {
         narf_tpm::registry::register(dev.clone());
         // Entropy (Linux `tpm_add_hwrng`): the chip becomes the
         // hwrng source `tpm-rng-N`, fed to the pool by the hwrng
-        // core and served on /dev/hwrng while current.
-        let dev_dyn: Arc<dyn narf_tpm::TpmDevice> = dev.clone();
-        if let Err(e) = narf_tpm::hwrng::add(&dev_dyn) {
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::Writer,
-                "  tpm: hwrng registration failed ({e:?})"
-            );
+        // core and served on /dev/hwrng while current — unless it
+        // is an AMD fTPM (`tpm_is_hwrng_enabled`).
+        let start_method = narf_acpi::tpm2_info().map_or(0, |t| t.start_method);
+        if hwrng_disabled(dev.kind(), boot_cpu_is_amd(), start_method) {
+            narf_console::write_str("  tpm: Disabling hwrng\n");
+        } else {
+            let dev_dyn: Arc<dyn narf_tpm::TpmDevice> = dev.clone();
+            if let Err(e) = narf_tpm::hwrng::add(&dev_dyn) {
+                use core::fmt::Write as _;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  tpm: hwrng registration failed ({e:?})"
+                );
+            }
         }
         // Userspace publication (#940): the devfs/sysfs
         // bridges, composed onto the same started device

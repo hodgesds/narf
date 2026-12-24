@@ -230,6 +230,11 @@ contract:
   power-off / reboot hook takes the mutex, submits
   `TPM2_Shutdown(CLEAR)` and refuses every later command
   (`tpm_class_shutdown`).
+- **The chip as an hwrng source.** The probe registers it as
+  `tpm-rng-N` (`narf_tpm::hwrng`, Linux `tpm_add_hwrng`), except a CRB
+  TPM on an AMD CPU whose TPM2-table start method is not Pluton's (13):
+  reads of AMD's firmware TPM can stall the system, and Linux does not
+  register it either (`crb_acpi_probe`, "Disabling hwrng").
 - **`drivers/tpm` is not a stack.** It is an extension surface
   (extended command set, devfs/sysfs bridges, register models). It
   must not grow a second `TpmDevice` trait, registry, transport,
