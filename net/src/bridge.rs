@@ -25,21 +25,26 @@
 //! info and emits hello BPDUs. VLAN filtering drops tagged frames
 //! whose VID is not the ingress port PVID / bridge default PVID
 //! set. Multicast snooping learns IGMP memberships and forwards
-//! group traffic only to member ports (plus local). FDB entries
-//! age out after `ageing_time`; `fdb_add`/`fdb_dump` back the
-//! bridge-family neighbour operations. Port hairpin/isolated
-//! flags are honoured in flooding.
+//! group traffic only to member ports (plus local); a membership
+//! leaves when no report renewed it for the membership interval, and
+//! snooping turns itself off when the group table is full. Learned
+//! FDB entries age out after `ageing_time` (300 s by default) and are
+//! limited by `fdb_max_learned` ([`crate::l2_fdb`]);
+//! `fdb_add`/`fdb_dump` back the bridge-family neighbour operations.
+//! Port hairpin/isolated flags are honoured in flooding.
 
 extern crate alloc;
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_scheduler::narf_time;
 
 use crate::iface::{self, NetIfaceSnapshot};
+use crate::l2_fdb::{self, Fdb, FdbLimits};
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
 
 const EINVAL: i32 = 22;
@@ -96,6 +101,9 @@ pub const IFLA_BR_MCAST_IGMP_VERSION: u16 = 43;
 pub const IFLA_BR_MCAST_MLD_VERSION: u16 = 44;
 pub const IFLA_BR_VLAN_STATS_PER_PORT: u16 = 45;
 pub const IFLA_BR_MULTI_BOOLOPT: u16 = 46;
+pub const IFLA_BR_MCAST_QUERIER_STATE: u16 = 47;
+pub const IFLA_BR_FDB_N_LEARNED: u16 = 48;
+pub const IFLA_BR_FDB_MAX_LEARNED: u16 = 49;
 
 /// Linux defaults (USER_HZ=100 ticks in the uapi: `br->forward_delay`
 /// is reported in centiseconds through rtnetlink).
@@ -104,6 +112,10 @@ const DEFAULT_HELLO_TIME: u32 = 200;
 const DEFAULT_MAX_AGE: u32 = 2000;
 const DEFAULT_AGEING_TIME: u32 = 30000;
 const DEFAULT_PRIORITY: u16 = 0x8000;
+/// `BR_MULTICAST_DEFAULT_HASH_MAX`: the groups a bridge keeps.
+const MCAST_HASH_MAX: usize = 4096;
+/// `br->multicast_membership_interval`: 260 s.
+const MCAST_MEMBERSHIP_INTERVAL_MS: u64 = 260_000;
 
 /// STP port state (`BR_STATE_*`).
 pub const BR_STATE_DISABLED: u8 = 0;
@@ -145,10 +157,72 @@ struct Bridge {
     root_path_cost: u32,
     topology_change: bool,
     ports: Vec<Port>,
-    /// FDB: (mac, port ifindex, learned tick ms, static entry).
-    fdb: Vec<([u8; 6], u32, u64, bool)>,
-    /// Multicast snooping: (group MAC, member port ifindexes).
-    mcast_groups: Vec<([u8; 6], Vec<u32>)>,
+    /// `br->fdb_hash_tbl`: MAC to port ifindex. Shared with the per-frame
+    /// copies of this structure.
+    fdb: Arc<Fdb<u32>>,
+    /// `br->fdb_max_learned`; 0 is no limit.
+    fdb_max_learned: u32,
+    /// `br->mdb_hash_tbl`, shared likewise.
+    mdb: Arc<Mdb>,
+}
+
+/// The ports a report for a group came from, with the time of the last one
+/// (monotonic milliseconds).
+type Members = Vec<(u32, u64)>;
+
+/// Multicast snooping: the known groups.
+#[derive(Debug)]
+struct Mdb {
+    groups: IrqSafeSpinLock<BTreeMap<[u8; 6], Members>>,
+}
+
+impl Mdb {
+    fn new() -> Self {
+        Self {
+            groups: IrqSafeSpinLock::new(BTreeMap::new()),
+        }
+    }
+
+    /// The member ports of a known group.
+    fn members(&self, group: &[u8; 6]) -> Option<Vec<u32>> {
+        let groups = self.groups.lock();
+        groups
+            .get(group)
+            .map(|ports| ports.iter().map(|(port, _)| *port).collect())
+    }
+
+    /// `br_multicast_add_group`: `false` when the group is new and the table
+    /// is full.
+    fn join(&self, group: [u8; 6], port: u32, now_ms: u64) -> bool {
+        let mut groups = self.groups.lock();
+        if let Some(ports) = groups.get_mut(&group) {
+            match ports.iter().position(|(p, _)| *p == port) {
+                Some(at) => ports[at].1 = now_ms,
+                None => ports.push((port, now_ms)),
+            }
+            return true;
+        }
+        if groups.len() >= MCAST_HASH_MAX {
+            return false;
+        }
+        groups.insert(group, alloc::vec![(port, now_ms)]);
+        true
+    }
+
+    fn leave(&self, group: &[u8; 6], port: u32) {
+        if let Some(ports) = self.groups.lock().get_mut(group) {
+            ports.retain(|(p, _)| *p != port);
+        }
+    }
+
+    /// `br_multicast_port_group_expired`: memberships that no report renewed
+    /// leave, and so does a group without members.
+    fn age(&self, now_ms: u64) {
+        self.groups.lock().retain(|_, ports| {
+            ports.retain(|(_, seen)| now_ms.saturating_sub(*seen) < MCAST_MEMBERSHIP_INTERVAL_MS);
+            !ports.is_empty()
+        });
+    }
 }
 
 static BRIDGES: IrqSafeSpinLock<Vec<Bridge>> = IrqSafeSpinLock::new(Vec::new());
@@ -220,6 +294,7 @@ struct BridgeData {
     mcast_querier: Option<u8>,
     vlan_filtering: Option<u8>,
     vlan_default_pvid: Option<u16>,
+    fdb_max_learned: Option<u32>,
     fdb_flush: bool,
 }
 
@@ -260,6 +335,9 @@ fn parse_data(raw: &[u8]) -> Result<BridgeData, i32> {
             IFLA_BR_MCAST_SNOOPING => data.mcast_snooping = Some(u8v(value)?),
             IFLA_BR_MCAST_QUERIER => data.mcast_querier = Some(u8v(value)?),
             IFLA_BR_FDB_FLUSH => data.fdb_flush = true,
+            IFLA_BR_FDB_MAX_LEARNED => data.fdb_max_learned = Some(u32v(value)?),
+            // `br_policy`: NLA_REJECT.
+            IFLA_BR_FDB_N_LEARNED => return Err(EINVAL),
             IFLA_BR_VLAN_FILTERING => data.vlan_filtering = Some(u8v(value)?),
             IFLA_BR_VLAN_DEFAULT_PVID => data.vlan_default_pvid = Some(u16v(value)?),
             IFLA_BR_NF_CALL_IPTABLES | IFLA_BR_NF_CALL_IP6TABLES | IFLA_BR_NF_CALL_ARPTABLES
@@ -308,8 +386,8 @@ fn apply_data(bridge: &mut Bridge, data: &BridgeData) {
     if let Some(v) = data.vlan_default_pvid {
         bridge.vlan_default_pvid = v;
     }
-    if data.fdb_flush {
-        bridge.fdb.retain(|(_, _, _, is_static)| *is_static);
+    if let Some(v) = data.fdb_max_learned {
+        bridge.fdb_max_learned = v;
     }
 }
 
@@ -385,8 +463,9 @@ fn bridge_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32>
         root_path_cost: 0,
         topology_change: false,
         ports: Vec::new(),
-        fdb: Vec::new(),
-        mcast_groups: Vec::new(),
+        fdb: Arc::new(Fdb::new()),
+        fdb_max_learned: 0,
+        mdb: Arc::new(Mdb::new()),
     };
     apply_data(&mut bridge, &data);
     {
@@ -399,9 +478,15 @@ fn bridge_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32>
 
 fn bridge_changelink(name: &str, data: Option<&[u8]>) -> Result<(), i32> {
     let data = data.map(parse_data).transpose()?.unwrap_or_default();
-    let mut g = BRIDGES.lock();
-    let bridge = g.iter_mut().find(|b| b.name == name).ok_or(ENODEV)?;
-    apply_data(bridge, &data);
+    let fdb = {
+        let mut g = BRIDGES.lock();
+        let bridge = g.iter_mut().find(|b| b.name == name).ok_or(ENODEV)?;
+        apply_data(bridge, &data);
+        bridge.fdb.clone()
+    };
+    if data.fdb_flush {
+        fdb.retain(|e| e.is_static);
+    }
     Ok(())
 }
 
@@ -496,6 +581,16 @@ fn bridge_fill_info(name: &str) -> Option<Vec<u8>> {
     put_attr(&mut out, IFLA_BR_NF_CALL_IPTABLES, &[0]);
     put_attr(&mut out, IFLA_BR_NF_CALL_IP6TABLES, &[0]);
     put_attr(&mut out, IFLA_BR_NF_CALL_ARPTABLES, &[0]);
+    put_attr(
+        &mut out,
+        IFLA_BR_FDB_N_LEARNED,
+        &(bridge.fdb.learned() as u32).to_ne_bytes(),
+    );
+    put_attr(
+        &mut out,
+        IFLA_BR_FDB_MAX_LEARNED,
+        &bridge.fdb_max_learned.to_ne_bytes(),
+    );
     Some(out)
 }
 
@@ -582,7 +677,7 @@ pub fn add_port(bridge_name: &str, port_name: &str) -> Result<(), i32> {
 
 /// `br_del_if`: release `port_name` from bridge `bridge_name`.
 pub fn remove_port(bridge_name: &str, port_name: &str) -> Result<(), i32> {
-    {
+    let (fdb, gone) = {
         let mut g = BRIDGES.lock();
         let bridge = g.iter_mut().find(|b| b.name == bridge_name).ok_or(ENODEV)?;
         let at = bridge
@@ -591,10 +686,10 @@ pub fn remove_port(bridge_name: &str, port_name: &str) -> Result<(), i32> {
             .position(|p| p.name == port_name)
             .ok_or(EINVAL)?;
         let port = bridge.ports.remove(at);
-        bridge
-            .fdb
-            .retain(|(_, ifindex, _, _)| *ifindex != port.ifindex);
-    }
+        (bridge.fdb.clone(), port.ifindex)
+    };
+    // `br_fdb_delete_by_port`.
+    fdb.retain(|e| e.dst != gone);
     iface::netdev_rx_handler_unregister(port_name);
     if let (Some(port), Some(bridge_dev)) = (iface::lookup(port_name), iface::lookup(bridge_name)) {
         crate::netdev_adj::netdev_upper_dev_unlink(&port, &bridge_dev);
@@ -603,23 +698,19 @@ pub fn remove_port(bridge_name: &str, port_name: &str) -> Result<(), i32> {
     Ok(())
 }
 
-fn learn(bridge_name: &str, mac: [u8; 6], port_ifindex: u32) {
-    if mac[0] & 1 != 0 {
+/// `br_fdb_update`: `mac` was seen on `port_ifindex`. A bridge with an
+/// ageing time of 0 learns nothing and floods.
+fn learn(bridge: &Bridge, mac: [u8; 6], port_ifindex: u32) {
+    if mac[0] & 1 != 0 || bridge.ageing_time == 0 {
         return;
     }
-    let mut g = BRIDGES.lock();
-    let Some(bridge) = g.iter_mut().find(|b| b.name == bridge_name) else {
-        return;
+    let limits = FdbLimits {
+        learned: bridge.fdb_max_learned,
+        total: 0,
     };
-    let now = narf_time::monotonic_ns() / 1_000_000;
-    if let Some(entry) = bridge.fdb.iter_mut().find(|(m, _, _, _)| *m == mac) {
-        if !entry.3 {
-            entry.1 = port_ifindex;
-            entry.2 = now;
-        }
-    } else {
-        bridge.fdb.push((mac, port_ifindex, now, false));
-    }
+    bridge
+        .fdb
+        .learn(mac, port_ifindex, l2_fdb::now_ms(), limits);
 }
 
 /// Forward `frame` within `bridge`: to the FDB port for the
@@ -636,11 +727,7 @@ fn forward(bridge: &Bridge, frame: &[u8], ingress: u32, meta: crate::TxMeta) -> 
         return true;
     }
     let known = if dst[0] & 1 == 0 {
-        bridge
-            .fdb
-            .iter()
-            .find(|(m, _, _, _)| *m == dst)
-            .map(|(_, ifindex, _, _)| *ifindex)
+        bridge.fdb.lookup(&dst)
     } else {
         None
     };
@@ -659,11 +746,7 @@ fn forward(bridge: &Bridge, frame: &[u8], ingress: u32, meta: crate::TxMeta) -> 
         None => {
             // Multicast snooping: known group -> members only.
             let members: Option<Vec<u32>> = if bridge.mcast_snooping != 0 && dst[0] & 1 != 0 {
-                bridge
-                    .mcast_groups
-                    .iter()
-                    .find(|(g, _)| *g == dst)
-                    .map(|(_, m)| m.clone())
+                bridge.mdb.members(&dst)
             } else {
                 None
             };
@@ -745,11 +828,11 @@ fn br_handle_frame(
             return Consumed;
         }
         let src: [u8; 6] = frame[6..12].try_into().unwrap();
-        learn(&bridge_name, src, port.ifindex);
-        snoop_igmp(&bridge_name, port.ifindex, frame);
+        // The tables are shared with `bridge`: a just-learned destination
+        // forwards.
+        learn(&bridge, src, port.ifindex);
+        snoop_igmp(&bridge, port.ifindex, frame);
     }
-    // Re-read after learning so a just-learned destination forwards.
-    let bridge = bridge_by_name(&bridge_name).unwrap_or(bridge);
     let local = forward(&bridge, frame, port.ifindex, crate::TxMeta::plain());
     if local && dev.link_up {
         let multicast = frame.first().is_some_and(|b| b & 1 != 0);
@@ -892,7 +975,7 @@ fn handle_bpdu(bridge_name: &str, port_ifindex: u32, frame: &[u8]) {
 
 /// IGMP snooping (`br_multicast_ipv4_rcv`): membership reports
 /// join the port to the group; leaves remove it.
-fn snoop_igmp(bridge_name: &str, port_ifindex: u32, frame: &[u8]) {
+fn snoop_igmp(bridge: &Bridge, port_ifindex: u32, frame: &[u8]) {
     if frame.len() < 14 + 20 + 8 || frame[12..14] != [0x08, 0x00] {
         return;
     }
@@ -907,29 +990,20 @@ fn snoop_igmp(bridge_name: &str, port_ifindex: u32, frame: &[u8]) {
         return;
     }
     let mac = [0x01, 0x00, 0x5e, group[1] & 0x7f, group[2], group[3]];
-    let mut g = BRIDGES.lock();
-    let Some(bridge) = g.iter_mut().find(|b| b.name == bridge_name) else {
-        return;
-    };
     if bridge.mcast_snooping == 0 {
         return;
     }
     match igmp[0] {
         0x16 | 0x12 | 0x22 => {
-            // Membership report: join.
-            if let Some((_, members)) = bridge.mcast_groups.iter_mut().find(|(m, _)| *m == mac) {
-                if !members.contains(&port_ifindex) {
-                    members.push(port_ifindex);
+            // Membership report: join. `br_multicast_new_group`: a full
+            // table turns snooping off, and groups are flooded.
+            if !bridge.mdb.join(mac, port_ifindex, l2_fdb::now_ms()) {
+                if let Some(b) = BRIDGES.lock().iter_mut().find(|b| b.id == bridge.id) {
+                    b.mcast_snooping = 0;
                 }
-            } else {
-                bridge.mcast_groups.push((mac, alloc::vec![port_ifindex]));
             }
         }
-        0x17 => {
-            if let Some((_, members)) = bridge.mcast_groups.iter_mut().find(|(m, _)| *m == mac) {
-                members.retain(|m| *m != port_ifindex);
-            }
-        }
+        0x17 => bridge.mdb.leave(&mac, port_ifindex),
         _ => {}
     }
 }
@@ -941,43 +1015,39 @@ pub fn fdb_add(
     port_ifindex: u32,
     is_static: bool,
 ) -> Result<(), i32> {
-    let mut g = BRIDGES.lock();
-    let bridge = g.iter_mut().find(|b| b.name == bridge_name).ok_or(ENODEV)?;
-    if let Some(entry) = bridge.fdb.iter_mut().find(|(m, _, _, _)| *m == mac) {
-        entry.1 = port_ifindex;
-        entry.3 = is_static;
-    } else {
-        bridge.fdb.push((
-            mac,
-            port_ifindex,
-            narf_time::monotonic_ns() / 1_000_000,
-            is_static,
-        ));
-    }
+    fdb_of(bridge_name)
+        .ok_or(ENODEV)?
+        .set(mac, port_ifindex, is_static, FdbLimits::default());
     Ok(())
+}
+
+/// The table of a bridge.
+fn fdb_of(bridge_name: &str) -> Option<Arc<Fdb<u32>>> {
+    BRIDGES
+        .lock()
+        .iter()
+        .find(|b| b.name == bridge_name)
+        .map(|b| b.fdb.clone())
 }
 
 /// FDB delete (`bridge fdb del`).
 pub fn fdb_del(bridge_name: &str, mac: [u8; 6]) -> Result<(), i32> {
-    let mut g = BRIDGES.lock();
-    let bridge = g.iter_mut().find(|b| b.name == bridge_name).ok_or(ENODEV)?;
-    let before = bridge.fdb.len();
-    bridge.fdb.retain(|(m, _, _, _)| *m != mac);
-    if bridge.fdb.len() == before {
-        Err(2)
-    } else {
+    if fdb_of(bridge_name).ok_or(ENODEV)?.remove(&mac) {
         Ok(())
+    } else {
+        Err(2)
     }
 }
 
 /// FDB dump (`bridge fdb show`): (mac, port ifindex, static).
 pub fn fdb_dump(bridge_name: &str) -> Vec<([u8; 6], u32, bool)> {
-    BRIDGES
-        .lock()
-        .iter()
-        .find(|b| b.name == bridge_name)
-        .map(|b| b.fdb.iter().map(|(m, p, _, s)| (*m, *p, *s)).collect())
-        .unwrap_or_default()
+    let Some(fdb) = fdb_of(bridge_name) else {
+        return Vec::new();
+    };
+    fdb.dump()
+        .into_iter()
+        .map(|(mac, e)| (mac, e.dst, e.is_static))
+        .collect()
 }
 
 /// Port attributes (`IFLA_BRPORT_*`): state/hairpin/isolated/pvid.
@@ -1011,19 +1081,31 @@ pub fn set_port_attrs(
     Ok(())
 }
 
-/// Periodic bridge work: FDB ageing + STP hello BPDU emission.
-/// Called from the net timer tick.
+/// `br_fdb_cleanup` and the group timers of every bridge
+/// ([`crate::l2_fdb`]'s periodic work).
+pub(crate) fn age_tables(now_ms: u64) {
+    if !active() {
+        return;
+    }
+    let tables: Vec<_> = BRIDGES
+        .lock()
+        .iter()
+        .map(|b| (b.fdb.clone(), b.mdb.clone(), u64::from(b.ageing_time) * 10))
+        .collect();
+    for (fdb, mdb, ageing_ms) in tables {
+        // `has_expired` with an ageing time of 0 is always true.
+        fdb.age(now_ms, ageing_ms.max(1));
+        mdb.age(now_ms);
+    }
+}
+
+/// Periodic bridge work: table ageing + STP hello BPDU emission.
 pub fn bridge_tick(now_ms: u64) {
+    age_tables(now_ms);
     let mut hellos: Vec<(String, Vec<u8>)> = Vec::new();
     {
-        let mut g = BRIDGES.lock();
-        for bridge in g.iter_mut() {
-            let ageing_ms = u64::from(bridge.ageing_time) * 10;
-            if ageing_ms > 0 {
-                bridge.fdb.retain(|(_, _, learned, is_static)| {
-                    *is_static || now_ms.saturating_sub(*learned) < ageing_ms
-                });
-            }
+        let g = BRIDGES.lock();
+        for bridge in g.iter() {
             if bridge.stp_state != 0 {
                 // Hello BPDU out every forwarding port.
                 let dev_mac = iface::lookup(&bridge.name).map_or([0; 6], |d| d.mac);
@@ -1094,9 +1176,11 @@ mod kernel_smoke {
             root_path_cost: 0,
             topology_change: false,
             ports: Vec::new(),
-            fdb: alloc::vec![([0x02, 0, 0, 0, 0, 9], 77, 0, false)],
-            mcast_groups: Vec::new(),
+            fdb: Arc::new(Fdb::new()),
+            fdb_max_learned: 0,
+            mdb: Arc::new(Mdb::new()),
         };
+        learn(&bridge, [0x02, 0, 0, 0, 0, 9], 77);
         let mut frame = [0u8; 14];
         frame[..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 9]);
         if forward(&bridge, &frame, 1, crate::TxMeta::plain()) {
@@ -1109,4 +1193,112 @@ mod kernel_smoke {
         TestResult::Pass
     }
     kernel_test_in!("net/bridge", smoke_bridge);
+
+    const NAME: &str = "brfdbt0";
+
+    fn result(run: Result<(), &'static str>) -> TestResult {
+        let _ = bridge_dellink(NAME);
+        match run {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+
+    fn create(data: Option<&[u8]>) -> Result<Bridge, &'static str> {
+        let _ = bridge_dellink(NAME);
+        let req = LinkReq {
+            ifname: Some(NAME),
+            ..LinkReq::default()
+        };
+        bridge_newlink(&req, data).map_err(|_| "could not create the bridge")?;
+        bridge_by_name(NAME).ok_or("the bridge is gone")
+    }
+
+    fn mac(i: u8) -> [u8; 6] {
+        [0x02, 0, 0, 0xfd, 0, i]
+    }
+
+    /// `IFLA_BR_FDB_MAX_LEARNED` limits what a bridge learns,
+    /// `IFLA_BR_FDB_N_LEARNED` reports it and cannot be set, and learned
+    /// addresses leave after `IFLA_BR_AGEING_TIME`.
+    fn smoke_bridge_fdb_limit_and_ageing() -> TestResult {
+        result((|| -> Result<(), &'static str> {
+            let mut data = Vec::new();
+            put_attr(&mut data, IFLA_BR_FDB_MAX_LEARNED, &2u32.to_ne_bytes());
+            let bridge = create(Some(&data))?;
+            for i in 1..=5 {
+                learn(&bridge, mac(i), 77);
+            }
+            fdb_add(NAME, mac(9), 78, true).map_err(|_| "static entry")?;
+            if fdb_dump(NAME).len() != 3 {
+                return Err("want two learned addresses and the static entry");
+            }
+            let info = bridge_fill_info(NAME).ok_or("no link info")?;
+            let mut want = Vec::new();
+            put_attr(&mut want, IFLA_BR_FDB_N_LEARNED, &2u32.to_ne_bytes());
+            put_attr(&mut want, IFLA_BR_FDB_MAX_LEARNED, &2u32.to_ne_bytes());
+            if !info.windows(want.len()).any(|w| w == want) {
+                return Err("the limit and the count are not reported");
+            }
+            let mut set = Vec::new();
+            put_attr(&mut set, IFLA_BR_FDB_N_LEARNED, &2u32.to_ne_bytes());
+            if bridge_changelink(NAME, Some(&set)) != Err(EINVAL) {
+                return Err("the count must not be settable");
+            }
+            let now = l2_fdb::now_ms();
+            age_tables(now + 290_000);
+            if fdb_dump(NAME).len() != 3 {
+                return Err("an address left before 300 seconds");
+            }
+            age_tables(now + 301_000);
+            if fdb_dump(NAME) != [(mac(9), 78, true)] {
+                return Err("want only the static entry after 300 seconds");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", smoke_bridge_fdb_limit_and_ageing);
+
+    /// An IGMPv2 membership report for `239.1.hi.lo`.
+    fn report(i: u16) -> [u8; 14 + 20 + 8] {
+        let mut frame = [0u8; 42];
+        frame[12..14].copy_from_slice(&[0x08, 0x00]);
+        frame[14] = 0x45;
+        frame[23] = 2;
+        frame[34] = 0x16;
+        let [hi, lo] = i.to_be_bytes();
+        frame[38..42].copy_from_slice(&[239, 1, hi, lo]);
+        frame
+    }
+
+    /// `br_multicast_new_group`: a bridge keeps `BR_MULTICAST_DEFAULT_HASH_MAX`
+    /// groups and turns snooping off when one more is reported. A group no
+    /// port reports any more leaves.
+    fn smoke_bridge_multicast_groups_are_bounded() -> TestResult {
+        result((|| -> Result<(), &'static str> {
+            let bridge = create(None)?;
+            for i in 0..MCAST_HASH_MAX as u16 {
+                snoop_igmp(&bridge, 77, &report(i));
+            }
+            let snooping = || bridge_by_name(NAME).map(|b| b.mcast_snooping);
+            let groups = || bridge.mdb.groups.lock().len();
+            if groups() != MCAST_HASH_MAX || snooping() != Some(1) {
+                return Err("the groups up to the limit were not kept");
+            }
+            snoop_igmp(&bridge, 78, &report(0));
+            if bridge.mdb.members(&[0x01, 0, 0x5e, 1, 0, 0]) != Some(alloc::vec![77, 78]) {
+                return Err("a port could not join a known group of a full table");
+            }
+            snoop_igmp(&bridge, 77, &report(MCAST_HASH_MAX as u16));
+            if groups() != MCAST_HASH_MAX || snooping() != Some(0) {
+                return Err("a full table must turn snooping off and take no more");
+            }
+            age_tables(l2_fdb::now_ms() + MCAST_MEMBERSHIP_INTERVAL_MS + 1_000);
+            if groups() != 0 {
+                return Err("memberships outlived the membership interval");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", smoke_bridge_multicast_groups_are_bounded);
 }

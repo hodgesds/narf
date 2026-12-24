@@ -232,10 +232,10 @@ chmod +x "$RD/perfbench.sh"
 
 # Pack into an ext2 image (256 MiB, 1 KiB blocks).
 mke2fs -q -F -t ext2 -d "$RD" -b 1024 "$OUT" 262144
-# If we escalated via sudo, hand the image back to the invoking user so
-# later unprivileged steps (cargo, QEMU) in the same workspace don't
-# trip over a root-owned file in target/.
+# If we escalated via sudo, hand the image back to the invoking user, and
+# target/ itself when this script made it, so later unprivileged steps
+# (cargo, QEMU) in the same workspace can write there.
 if [ -n "${SUDO_USER:-}" ]; then
-    chown "$SUDO_USER" "$OUT"
+    chown "$SUDO_USER" "$ROOT/target" "$OUT"
 fi
 echo "built $OUT ($(du -h "$OUT" | cut -f1)); stress-ng+perf present"

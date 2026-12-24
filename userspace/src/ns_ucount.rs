@@ -13,7 +13,8 @@
 //! sysctl names, per-(uid, kind) counts, and charge/release with
 //! the limit check at charge time. Both creation paths charge
 //! here: `unshare(2)` and `clone(2)`/`clone3(2)` via
-//! [`charge_for_flags`].
+//! [`charge_for_flags`], but for user namespaces: those are counted for as long
+//! as they exist, in [`crate::ucounts`].
 
 use alloc::vec::Vec;
 
@@ -197,9 +198,9 @@ pub fn charge_global(uid: u32, kind: NsKind, limit: i64) -> bool {
     counts.charge(uid, kind)
 }
 
-/// The kinds of namespaces, by the `CLONE_NEW*` flag that makes one.
-const BY_FLAG: [(u64, NsKind); 8] = [
-    (0x1000_0000, NsKind::User),
+/// The kinds of namespaces that are counted here, by the `CLONE_NEW*` flag that
+/// makes one.
+const BY_FLAG: [(u64, NsKind); 7] = [
     (0x2000_0000, NsKind::Pid),
     (0x4000_0000, NsKind::Net),
     (0x0002_0000, NsKind::Mnt),
@@ -209,13 +210,14 @@ const BY_FLAG: [(u64, NsKind); 8] = [
     (0x0000_0080, NsKind::Time),
 ];
 
-/// Charge every namespace kind named by `flags` (`CLONE_NEW*`)
+/// Charge every namespace kind named by `flags` (`CLONE_NEW*`, but for
+/// CLONE_NEWUSER)
 /// for real `uid` against the live `max_*_namespaces` sysctls,
 /// rolling back on the first refusal. `false` is `-ENOSPC`
 /// (Linux `inc_ucount` in `create_new_namespaces` /
 /// `unshare_nsproxy_namespaces`).
 pub fn charge_for_flags(uid: u32, flags: u64) -> bool {
-    let mut charged: [Option<NsKind>; 8] = [None; 8];
+    let mut charged: [Option<NsKind>; BY_FLAG.len()] = [None; BY_FLAG.len()];
     for (i, (flag, kind)) in BY_FLAG.into_iter().enumerate() {
         if flags & flag == 0 {
             continue;

@@ -955,9 +955,7 @@ fn smoke_udp6_neighbor_queue_is_namespace_scoped_and_drained() -> TestResult {
     let neighbor = [0x20, 1, 0x0d, 0xb8, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
     crate::ipv6_stack::remove_namespace(7008);
     crate::ipv6_stack::remove_namespace(7009);
-    if !crate::ipv6_stack::__pending_udp6_test_insert(7008, "ns6-queue", neighbor) {
-        return TestResult::Fail("UDP6 neighbor queue rejected a packet below its bound");
-    }
+    crate::ipv6_stack::__pending_udp6_test_insert(7008, "ns6-queue", neighbor);
     let isolated = crate::ipv6_stack::__pending_udp6_test_count(7008) == 1
         && crate::ipv6_stack::__pending_udp6_test_count(7009) == 0;
     crate::ipv6_stack::neighbor_resolved(7008, "ns6-queue", neighbor, [2, 0, 0, 0, 0, 8]);
@@ -972,6 +970,81 @@ kernel_test_in!(
     "net/ipv6",
     smoke_udp6_neighbor_queue_is_namespace_scoped_and_drained
 );
+
+/// Each IPv6 neighbour has its own queue: a full one drops its own packets
+/// only, `gc_thresh3` neighbours have one at once, and one that did not
+/// answer in three seconds loses it and is asked for anew.
+fn smoke_udp6_neighbor_queues_have_their_own_limits() -> TestResult {
+    use crate::arp_cache::{GC_THRESH3, UNRES_QLEN_BYTES};
+    use crate::ipv6::ndp;
+    use crate::ipv6_stack::{
+        __pending_udp6_test_count as count, __pending_udp6_test_insert as insert,
+        expire_unresolved, neighbor_resolved, remove_namespace,
+    };
+    const NS: u64 = 7010;
+    const NAME: &str = "ns6-limits";
+    const MAC: [u8; 6] = [2, 0, 0, 0, 0, 9];
+    let addr = |i: usize| {
+        let mut ip = [0x20, 1, 0x0d, 0xb8, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        ip[14..].copy_from_slice(&(i as u16).to_be_bytes());
+        ip
+    };
+    let run = (|| -> Result<(), &'static str> {
+        // What other tests left waiting would count towards the limit.
+        expire_unresolved(u64::MAX);
+        for _ in 0..500 {
+            insert(NS, NAME, addr(1));
+        }
+        insert(NS, NAME, addr(2));
+        let full = UNRES_QLEN_BYTES / (8 + crate::raw_sock::SKB_TRUESIZE_OVERHEAD);
+        if count(NS) != full + 1 {
+            return Err("a neighbour's queue is not limited by itself");
+        }
+        neighbor_resolved(NS, NAME, addr(2), MAC);
+        if count(NS) != full {
+            return Err("resolving one neighbour did not take its own packet only");
+        }
+        neighbor_resolved(NS, NAME, addr(1), MAC);
+        if count(NS) != 0 {
+            return Err("a resolved neighbour kept its queue");
+        }
+        for i in 0..GC_THRESH3 + 8 {
+            insert(NS, NAME, addr(i));
+        }
+        if count(NS) > GC_THRESH3 || count(NS) < GC_THRESH3 - 8 {
+            return Err("want one packet for each of gc_thresh3 neighbours");
+        }
+        let entry = |ip, mac| ndp::Neigh {
+            iface: alloc::string::String::from(NAME),
+            ip,
+            mac,
+            state: ndp::NeighState::Incomplete,
+            is_router: false,
+            deadline_ns: 0,
+        };
+        ndp::neigh_upsert_in(NS, entry(addr(500), None));
+        ndp::neigh_upsert_in(NS, entry(addr(501), Some(MAC)));
+        let now = narf_scheduler::narf_time::monotonic_ns();
+        expire_unresolved(now + 4_000_000_000);
+        if count(NS) != 0 {
+            return Err("a neighbour that did not answer kept its queue");
+        }
+        let left: alloc::vec::Vec<_> = ndp::neigh_list_in(NS).iter().map(|n| n.ip).collect();
+        if left != [addr(501)] {
+            return Err("want the unresolved entry gone and the known one kept");
+        }
+        Ok(())
+    })();
+    remove_namespace(NS);
+    for i in [500, 501] {
+        ndp::neigh_remove_in(NS, NAME, &addr(i));
+    }
+    match run {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("net/ipv6", smoke_udp6_neighbor_queues_have_their_own_limits);
 
 fn smoke_icmpv6_router_solicitation_layout() -> TestResult {
     use crate::pkt_ipv6::{router_solicitation, ICMPV6_ROUTER_SOLICITATION};

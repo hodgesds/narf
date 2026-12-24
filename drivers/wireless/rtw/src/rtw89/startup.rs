@@ -874,7 +874,8 @@ impl Startup {
         }
         self.phase = Phase::Cold;
         let mut attempt = Attempt::new(self);
-        let result = attempt.owner.discover_inner().await;
+        // Kept out of this poll's stack frame, as `bootstrap::advance` does.
+        let result = crate::future_heap::build(|| attempt.owner.discover_inner()).await;
         attempt.committed = result.is_ok();
         result
     }

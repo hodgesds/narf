@@ -28,13 +28,14 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::arp_cache::{PendingTable, RETRANS_TIME_NS};
 use crate::ipv6::{icmp6_sock, ndp, slaac};
 use crate::pkt::{ip_checksum, write_eth_header, ETHERTYPE_IPV6, ETH_HDR_LEN};
 use crate::pkt_ipv6::{
@@ -464,7 +465,6 @@ pub enum Udp6SendError {
     NeighborPending,
     NoSourceAddress,
     DeviceFailure,
-    QueueFull,
     /// `udp_v6_send_skb`'s -EINVAL for a GSO send: more than
     /// `UDP_MAX_SEGMENTS` segments, or `UDP_NO_CHECK6_TX` set.
     GsoInvalid,
@@ -486,11 +486,9 @@ pub struct Udp6TxOpts {
     pub edt_ns: u64,
 }
 
+/// A UDP segment awaiting neighbor resolution.
 #[derive(Debug)]
 struct PendingUdp6 {
-    net_ns_id: u64,
-    iface: String,
-    neighbor: [u8; 16],
     source: [u8; 16],
     destination: [u8; 16],
     hop_limit: u8,
@@ -505,114 +503,104 @@ struct PendingUdp6 {
     edt_ns: u64,
 }
 
-const MAX_PENDING_UDP6_PACKETS: usize = 256;
-const MAX_PENDING_UDP6_BYTES: usize = 1024 * 1024;
-static PENDING_UDP6: IrqSafeSpinLock<VecDeque<PendingUdp6>> = IrqSafeSpinLock::new(VecDeque::new());
-
-fn queue_udp6(packet: PendingUdp6) -> Result<(), Udp6SendError> {
-    let mut queue = PENDING_UDP6.lock();
-    let bytes: usize = queue.iter().map(|entry| entry.udp.len()).sum();
-    if queue.len() >= MAX_PENDING_UDP6_PACKETS
-        || bytes.saturating_add(packet.udp.len()) > MAX_PENDING_UDP6_BYTES
-    {
-        return Err(Udp6SendError::QueueFull);
-    }
-    queue.push_back(packet);
-    Ok(())
+/// A packet on a neighbour's queue.
+#[derive(Debug)]
+enum Pending6 {
+    Udp(PendingUdp6),
+    Icmp(PendingIcmp6),
 }
 
+/// `nd_tbl`'s waiting packets, with the limits of `arp_tbl`'s.
+static PENDING6: IrqSafeSpinLock<PendingTable<[u8; 16], Pending6>> =
+    IrqSafeSpinLock::new(PendingTable::new());
+
+/// How long a neighbour has to answer: MCAST_PROBES (3) solicitations,
+/// `RETRANS_TIME` apart.
+const ND_RESOLVE_NS: u64 = 3 * RETRANS_TIME_NS;
+
+/// Queue `packet`, of `len` bytes, on `neighbor` until it is resolved
+/// (`__neigh_event_send`). Neighbours that did not answer in time go first.
+fn queue_pending6(net_ns_id: u64, iface: &str, neighbor: [u8; 16], len: usize, packet: Pending6) {
+    expire_unresolved(narf_scheduler::narf_time::monotonic_ns());
+    let key = (net_ns_id, String::from(iface), neighbor);
+    let (dropped, overflowed) = PENDING6.lock().push(key, len, packet);
+    drop(dropped);
+    if let Some((ns, name, ip)) = overflowed {
+        ndp::neigh_forget_incomplete_in(ns, &name, &ip);
+    }
+}
+
+/// `neigh_invalidate`: a neighbour that has not answered by `now_ns` loses
+/// its queue and its unresolved entry; the next packet asks for it anew.
+pub(crate) fn expire_unresolved(now_ns: u64) {
+    let gone = PENDING6
+        .lock()
+        .remove_older(now_ns.saturating_sub(ND_RESOLVE_NS));
+    for ((ns, name, ip), queue) in gone {
+        drop(queue);
+        ndp::neigh_forget_incomplete_in(ns, &name, &ip);
+    }
+}
+
+/// `neigh_update`: `neighbor` answered with `mac`; send what waits for it.
 pub fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8; 16], mac: [u8; 6]) {
-    let mut ready = Vec::new();
-    {
-        let mut queue = PENDING_UDP6.lock();
-        let mut retained = VecDeque::new();
-        while let Some(packet) = queue.pop_front() {
-            if packet.net_ns_id == net_ns_id
-                && packet.iface == iface_name
-                && packet.neighbor == neighbor
-            {
-                ready.push(packet);
-            } else {
-                retained.push_back(packet);
-            }
-        }
-        *queue = retained;
-    }
-    let mut ready_icmp6 = Vec::new();
-    {
-        let mut queue = PENDING_ICMP6.lock();
-        let mut retained = VecDeque::new();
-        while let Some(packet) = queue.pop_front() {
-            if packet.net_ns_id == net_ns_id
-                && packet.iface == iface_name
-                && packet.neighbor == neighbor
-            {
-                ready_icmp6.push(packet);
-            } else {
-                retained.push_back(packet);
-            }
-        }
-        *queue = retained;
-    }
-    let Some(iface) = crate::iface::lookup_in(net_ns_id, iface_name) else {
+    let key = (net_ns_id, String::from(iface_name), neighbor);
+    let queue = PENDING6.lock().remove(&key);
+    let (Some(queue), Some(iface)) = (queue, crate::iface::lookup_in(net_ns_id, iface_name)) else {
         return;
     };
-    for packet in ready {
-        let _ = emit_udp6(
-            &iface,
-            mac,
-            packet.source,
-            packet.destination,
-            packet.hop_limit,
-            packet.traffic_class,
-            &packet.udp,
-            packet.mtu,
-            packet.may_fragment,
-            packet.priority,
-            packet.edt_ns,
-            packet.tstamp.as_ref(),
-        );
-    }
-    for packet in ready_icmp6 {
-        let _ = emit_icmp6_frame_prio(
-            &iface,
-            mac,
-            packet.source,
-            packet.destination,
-            packet.hop_limit,
-            &packet.body,
-            packet.priority,
-        );
+    for packet in queue.into_frames() {
+        match packet {
+            Pending6::Udp(packet) => {
+                let _ = emit_udp6(
+                    &iface,
+                    mac,
+                    packet.source,
+                    packet.destination,
+                    packet.hop_limit,
+                    packet.traffic_class,
+                    &packet.udp,
+                    packet.mtu,
+                    packet.may_fragment,
+                    packet.priority,
+                    packet.edt_ns,
+                    packet.tstamp.as_ref(),
+                );
+            }
+            Pending6::Icmp(packet) => {
+                let _ = emit_icmp6_frame_prio(
+                    &iface,
+                    mac,
+                    packet.source,
+                    packet.destination,
+                    packet.hop_limit,
+                    &packet.body,
+                    packet.priority,
+                );
+            }
+        }
     }
 }
 
 pub(crate) fn remove_namespace(net_ns_id: u64) {
-    PENDING_UDP6
-        .lock()
-        .retain(|packet| packet.net_ns_id != net_ns_id);
-    PENDING_ICMP6
-        .lock()
-        .retain(|packet| packet.net_ns_id != net_ns_id);
+    let gone = PENDING6.lock().remove_where(|(ns, _, _)| *ns == net_ns_id);
+    drop(gone);
     PMTU.lock().retain(|(ns, _), _| *ns != net_ns_id);
 }
 
 /// Drop the packets that wait for a neighbour on an interface that is
-/// unregistered.
+/// unregistered. Out of line, as [`crate::arp_cache::remove_interface`].
+#[inline(never)]
 pub(crate) fn remove_interface(iface_name: &str) {
-    PENDING_UDP6
+    let gone = PENDING6
         .lock()
-        .retain(|packet| packet.iface != iface_name);
-    PENDING_ICMP6
-        .lock()
-        .retain(|packet| packet.iface != iface_name);
+        .remove_where(|(_, name, _)| name == iface_name);
+    drop(gone);
 }
 
 #[doc(hidden)]
-pub fn __pending_udp6_test_insert(net_ns_id: u64, iface: &str, neighbor: [u8; 16]) -> bool {
-    queue_udp6(PendingUdp6 {
-        net_ns_id,
-        iface: String::from(iface),
-        neighbor,
+pub fn __pending_udp6_test_insert(net_ns_id: u64, iface: &str, neighbor: [u8; 16]) {
+    let packet = PendingUdp6 {
         source: [0; 16],
         destination: neighbor,
         hop_limit: 64,
@@ -623,28 +611,25 @@ pub fn __pending_udp6_test_insert(net_ns_id: u64, iface: &str, neighbor: [u8; 16
         priority: 0,
         tstamp: None,
         edt_ns: 0,
-    })
-    .is_ok()
+    };
+    queue_pending6(net_ns_id, iface, neighbor, 8, Pending6::Udp(packet));
 }
 
 #[doc(hidden)]
 pub fn __pending_udp6_test_count(net_ns_id: u64) -> usize {
-    PENDING_UDP6
+    PENDING6
         .lock()
-        .iter()
-        .filter(|packet| packet.net_ns_id == net_ns_id)
+        .frames()
+        .filter(|((ns, _, _), packet)| *ns == net_ns_id && matches!(packet, Pending6::Udp(_)))
         .count()
 }
 
 /// A complete ICMPv6 message awaiting neighbor resolution — the
-/// ICMPv6 half of the UDP pending queue above (`send_icmp6_in`
+/// ICMPv6 half of the pending queues above (`send_icmp6_in`
 /// queues here; `neighbor_resolved` flushes). ICMPv6 messages are
 /// never fragmented, so there is no MTU/fragment state to carry.
 #[derive(Debug)]
 struct PendingIcmp6 {
-    net_ns_id: u64,
-    iface: String,
-    neighbor: [u8; 16],
     source: [u8; 16],
     destination: [u8; 16],
     hop_limit: u8,
@@ -652,29 +637,12 @@ struct PendingIcmp6 {
     priority: u32,
 }
 
-const MAX_PENDING_ICMP6_PACKETS: usize = 256;
-const MAX_PENDING_ICMP6_BYTES: usize = 1024 * 1024;
-static PENDING_ICMP6: IrqSafeSpinLock<VecDeque<PendingIcmp6>> =
-    IrqSafeSpinLock::new(VecDeque::new());
-
-fn queue_icmp6(packet: PendingIcmp6) -> Result<(), Icmp6SendError> {
-    let mut queue = PENDING_ICMP6.lock();
-    let bytes: usize = queue.iter().map(|entry| entry.body.len()).sum();
-    if queue.len() >= MAX_PENDING_ICMP6_PACKETS
-        || bytes.saturating_add(packet.body.len()) > MAX_PENDING_ICMP6_BYTES
-    {
-        return Err(Icmp6SendError::QueueFull);
-    }
-    queue.push_back(packet);
-    Ok(())
-}
-
 #[doc(hidden)]
 pub fn __pending_icmp6_test_count(net_ns_id: u64) -> usize {
-    PENDING_ICMP6
+    PENDING6
         .lock()
-        .iter()
-        .filter(|packet| packet.net_ns_id == net_ns_id)
+        .frames()
+        .filter(|((ns, _, _), packet)| *ns == net_ns_id && matches!(packet, Pending6::Icmp(_)))
         .count()
 }
 
@@ -861,10 +829,8 @@ pub fn send_udp_tstamped(
         mac
     } else {
         for (i, udp) in udps.into_iter().enumerate() {
-            queue_udp6(PendingUdp6 {
-                net_ns_id,
-                iface: iface_name.clone(),
-                neighbor: neighbor_ip,
+            let len = udp.len();
+            let packet = PendingUdp6 {
                 source,
                 destination,
                 hop_limit,
@@ -875,7 +841,14 @@ pub fn send_udp_tstamped(
                 priority: tx.priority,
                 tstamp: tstamp.clone().filter(|_| i == 0),
                 edt_ns: tx.edt_ns,
-            })?;
+            };
+            queue_pending6(
+                net_ns_id,
+                &iface_name,
+                neighbor_ip,
+                len,
+                Pending6::Udp(packet),
+            );
         }
         start_neighbor_resolution(net_ns_id, &iface_name, source, neighbor_ip);
         return Ok(payload.len());
@@ -1146,8 +1119,6 @@ pub enum Icmp6SendError {
     MessageTooLong,
     /// The device refused the frame.
     DeviceFailure,
-    /// The pending-resolution queue is full; the packet was dropped.
-    QueueFull,
     /// RFC 4443 §2.4(e): an error message must not be originated for
     /// this invoking packet. Nothing was queued or sent.
     ErrorSuppressed,
@@ -1285,17 +1256,21 @@ pub fn send_icmp6_prio_in(
         mac
     } else {
         // No cache entry: queue the message and solicit the neighbor
-        // (same pattern as the UDP pending queue in `send_udp`).
-        queue_icmp6(PendingIcmp6 {
-            net_ns_id,
-            iface: String::from(iface_name),
-            neighbor: dst_ip,
+        // (as `send_udp` does).
+        let packet = PendingIcmp6 {
             source: src_ip,
             destination: dst_ip,
             hop_limit,
             body: body.to_vec(),
             priority,
-        })?;
+        };
+        queue_pending6(
+            net_ns_id,
+            iface_name,
+            dst_ip,
+            body.len(),
+            Pending6::Icmp(packet),
+        );
         start_neighbor_resolution(net_ns_id, iface_name, src_ip, dst_ip);
         return Err(Icmp6SendError::NeighborPending);
     };
@@ -2383,6 +2358,7 @@ pub fn raw_checksum(buf: &[u8]) -> u16 {
 pub fn __reset_for_test() {
     FRAGS.lock().clear();
     PMTU.lock().clear();
-    PENDING_ICMP6.lock().clear();
+    let gone = PENDING6.lock().remove_where(|_| true);
+    drop(gone);
     ICMP6_ERROR_RATE_LIMIT.__reset_for_test();
 }

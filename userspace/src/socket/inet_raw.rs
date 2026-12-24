@@ -150,7 +150,7 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, byt
             peer_addr: src,
             peer_port: 0,
             payload: kept.to_vec(),
-            fds: Vec::new(),
+            fds: Default::default(),
             inet4_rx: Some(Inet4RxInfo {
                 dst,
                 dport: 0,

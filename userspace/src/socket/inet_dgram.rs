@@ -569,7 +569,7 @@ fn enqueue_local(sock: &SocketFile, pkt: DgramPacket, gso: Option<u16>) {
                 peer_addr: pkt.peer_addr,
                 peer_port: pkt.peer_port,
                 payload: chunk.to_vec(),
-                fds: Vec::new(),
+                fds: Default::default(),
                 inet4_rx: pkt.inet4_rx,
             },
         );
@@ -646,7 +646,7 @@ pub(super) fn deliver_wire(
                     peer_addr: saddr,
                     peer_port: sport,
                     payload: payload.to_vec(),
-                    fds: Vec::new(),
+                    fds: Default::default(),
                     inet4_rx: Some(rx),
                 },
             );
@@ -679,7 +679,7 @@ pub(super) fn deliver_wire(
             peer_addr: saddr,
             peer_port: sport,
             payload: payload.to_vec(),
-            fds: Vec::new(),
+            fds: Default::default(),
             inet4_rx: Some(rx),
         },
     );
@@ -1228,7 +1228,7 @@ impl SocketFile {
                         peer_addr: from,
                         peer_port: local_port,
                         payload: buf.to_vec(),
-                        fds: Vec::new(),
+                        fds: Default::default(),
                         inet4_rx: Some(rx),
                     },
                     gso,
@@ -1266,11 +1266,7 @@ impl SocketFile {
             if let (Err(e), Some(req)) = (&sent, tstamp) {
                 // Failed before `__ip_append_data` queued the datagram: the
                 // key goes back (`hold_tskey`).
-                if !matches!(
-                    e,
-                    narf_net::udp_sock::UdpError::QueueFull
-                        | narf_net::udp_sock::UdpError::NetworkUnreachable
-                ) {
+                if !matches!(e, narf_net::udp_sock::UdpError::NetworkUnreachable) {
                     req.abort(&sockc);
                 }
             }
@@ -1297,9 +1293,6 @@ impl SocketFile {
                 // (`neigh_resolve_output`), so report the bytes as sent.
                 Err(narf_net::udp_sock::UdpError::NetworkUnreachable) => {
                     SocketOpResult::Ok(buf.len() as u64)
-                }
-                Err(narf_net::udp_sock::UdpError::QueueFull) => {
-                    SocketOpResult::Err(SockError::NoBufs)
                 }
                 Err(narf_net::udp_sock::UdpError::GsoInvalid) => {
                     SocketOpResult::Err(SockError::InvalidArg)
@@ -1339,7 +1332,7 @@ impl SocketFile {
                         peer_addr: from,
                         peer_port: local_port,
                         payload: buf.to_vec(),
-                        fds: Vec::new(),
+                        fds: Default::default(),
                         inet4_rx: Some(rx),
                     },
                     gso,
@@ -1529,7 +1522,7 @@ impl SocketFile {
                         peer_addr: from,
                         peer_port: local_port,
                         payload: buf.to_vec(),
-                        fds: Vec::new(),
+                        fds: Default::default(),
                         inet4_rx: Some(rx),
                     },
                     gso,
@@ -1590,7 +1583,6 @@ impl SocketFile {
             Err(narf_net::udp_sock::UdpError::NetworkUnreachable) => {
                 SocketOpResult::Ok(buf.len() as u64)
             }
-            Err(narf_net::udp_sock::UdpError::QueueFull) => SocketOpResult::Err(SockError::NoBufs),
             Err(narf_net::udp_sock::UdpError::GsoInvalid) => {
                 SocketOpResult::Err(SockError::InvalidArg)
             }

@@ -14,6 +14,6 @@ pub(crate) fn sys_fb_flush_wait(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    let drained = (v.flush_wait)(handle);
+    let drained = (v.flush_wait)(current_process_id(), handle);
     ctx.set_return(SyscallReturn::ok(drained));
 }

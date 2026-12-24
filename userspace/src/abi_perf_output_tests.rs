@@ -321,3 +321,47 @@ fn smoke_abi_perf_set_output_rules() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/perf", smoke_abi_perf_set_output_rules);
+
+/// An event sent to another's ring holds neither: the other event goes with
+/// its last descriptor and mapping, and the one that was sent stays usable.
+fn smoke_abi_perf_set_output_does_not_hold_the_target() -> TestResult {
+    with_setup(|| {
+        let owner = open_event(0, -1)?;
+        let source = open_event(0, -1)?;
+        let owner_ops = ops_of(owner)?;
+        let gone = Arc::downgrade(&owner_ops);
+        let ring = owner_ops
+            .mmap_backing(0, RING)
+            .map_err(|_| "owner mmap failed")?;
+        if set_output(source, owner as u64) != Some(0) {
+            return Err("SET_OUTPUT to a mapped ring failed");
+        }
+        sample(source)?;
+        if head(&ring) != SAMPLE {
+            return Err("a record did not reach the ring it was sent to");
+        }
+        drop(ring);
+        close(owner);
+        drop(owner_ops);
+        if gone.upgrade().is_some() {
+            return Err("an event stayed open for the events sent to its ring");
+        }
+        // Its records go nowhere, and it may have a ring of its own.
+        sample(source)?;
+        let source_ops = ops_of(source)?;
+        let own = source_ops
+            .mmap_backing(0, RING)
+            .map_err(|_| "an event whose target is gone could not map its own ring")?;
+        sample(source)?;
+        if head(&own) != SAMPLE {
+            return Err("the event's records did not go to its own ring");
+        }
+        drop(own);
+        close(source);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_abi_perf_set_output_does_not_hold_the_target
+);

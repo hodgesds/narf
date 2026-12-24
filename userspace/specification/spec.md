@@ -155,6 +155,10 @@ UMEM/ring setup through `SOL_XDP` (including user-page `XDP_UMEM_REG`,
 `XDP_MMAP_OFFSETS`, `XDP_STATISTICS`, and `mmap` of RX/TX/FILL/COMPLETION rings)
 and direct queue binding through `XDP_ZEROCOPY` (flag 4), with network
 administration permission for hardware binding and truthful `XDP_OPTIONS`.
+`XDP_UMEM_REG` takes a range that is all memory the caller may write
+(`xdp_umem_pin_pages`), faults it in and keeps its contents; `EFAULT` if the
+first page is not such memory and `ENOMEM` if a later one is not, after which
+the socket still has no UMEM.
 
 `AF_ALG` (38, `SOCK_SEQPACKET`, protocol 0; `crypto.af_alg_restrict` 2 →
 `EAFNOSUPPORT`) binds a `sockaddr_alg` of type `hash`, `skcipher`, `aead` or
@@ -287,7 +291,12 @@ original syscall. Forked tasks share the filter's listener and therefore feed
 one notification stream. A tracer which opted into `PTRACE_O_TRACESECCOMP`
 receives the filter data through `PTRACE_EVENT_SECCOMP`; before resume it may
 replace `orig_rax`, which is rechecked once and then dispatched as the
-replacement syscall.
+replacement syscall. For a task with a filter the NARF-private numbers
+(`0x4000..0x4100`) are not system calls: a call that the filter lets through,
+by `ALLOW`, by a tracer or by `CONTINUE`, returns `ENOSYS`. Every call that
+such a task can make therefore has the one number that Linux gives it on that
+architecture. A filter that names a private number to allow it does not get it
+back.
 
 An inotify descriptor implements `FIONREAD` / `TIOCINQ` (`0x541b`), returning
 the bounded `int` byte count of its unread serialized event records. This is
@@ -298,6 +307,14 @@ checkpoint/restore: its scalar ioctl argument sets the positive cursor for the
 next new watch descriptor, with occupied values skipped cyclically. Zero or a
 value above `INT_MAX` is `EINVAL`; other inotify-specific ioctl numbers are
 `ENOTTY`. Generic `FIONBIO` remains the VFS-wide nonblocking flag operation.
+A user has at most `fs.inotify.max_user_instances` instances
+(`inotify_init1` is `EMFILE`) and, in all of them, `max_user_watches` watches
+(`inotify_add_watch` of another file is `ENOSPC`). A watch ends when the last
+name of its file or directory is removed, with `IN_DELETE_SELF` if it asked for
+that, or after the first event with `IN_ONESHOT`; `IN_IGNORED` is its last event.
+LINUX-GAP: a watch or a fanotify mark is on a path. It ends also if the file is
+still open, and stays with the path when the file is renamed, replaced by a
+rename or unmounted.
 
 `SocketFile::delegate_netlink_admin` accepts route and generic netlink
 sockets in the delegated interface's namespace. Generic-family requests
@@ -436,6 +453,13 @@ falls back to the `io_submit`/`io_getevents` syscall path. The input/output
 `aio_context_t` word must be zero on entry, is nonzero on success, and the
 context page is removed by `io_destroy(2)` or address-space teardown.
 
+A context's completion ring has the slots Linux's `ioctx_alloc` and
+`aio_setup_ring` give it for the same `nr_events` (`-EINVAL` past the largest
+ring), beside the `fs.aio-max-nr` reservation. A completion keeps its slot until
+it is reaped. `io_submit(2)` takes requests while a slot is free and returns how
+many it took; with none free it is `-EAGAIN`, and the refused request does
+nothing.
+
 An iocb names its file as the positional system calls do (`fget`): an `O_PATH`
 descriptor is not open, PREAD/PREADV need a descriptor opened for reading and
 PWRITE/PWRITEV one opened for writing, and the transfer is the body `pread64`,
@@ -507,9 +531,11 @@ architecture's uapi `struct stat`: the 144-byte x86_64 layout
 Architecture syscall reverse tables are unambiguous: every published wire
 number resolves through `Syscall::from_raw` to a single canonical variant. On
 aarch64, generic-ABI numbers such as `openat`, `newfstatat`, and `pipe2` are
-not also assigned to legacy variants that the generic ABI omitted. Legacy
-operations with NARF-private numbers remain available through that extension
-ABI. The sole forward-only alias is `Syscall::raw(EpollWait)` on aarch64:
+not also assigned to legacy variants that the generic ABI omitted. Calls that
+the architecture's Linux ABI does not have (NARF's own, and on aarch64 the
+legacy operations) are numbered in the private range `0x4000..0x4100`; a call
+with a Linux number there has no private one (`NARF_EXTENSION_TABLE`), and its
+row in that range is `ENOSYS`. The sole forward-only alias is `Syscall::raw(EpollWait)` on aarch64:
 internal four-argument callers emit generic `epoll_pwait` number 22, whose
 zero-sigmask behavior shares the same handler; reverse lookup canonically
 returns `EpollPwait`.
@@ -785,7 +811,7 @@ faults load its pages without re-running path DAC or substituting a reused fd.
 
 The checks follow `ksys_mmap_pgoff` and `do_mmap`: the offset, the
 descriptor and `MAP_HUGETLB`; the zero length; `READ_IMPLIES_EXEC`; the
-length's rounding; `get_unmapped_area` (the fixed address's range,
+length's rounding; `vm.max_map_count` (`ENOMEM`); `get_unmapped_area` (the fixed address's range,
 alignment, floor and `MAP_FIXED_NOREPLACE`, or a free gap); `MAP_LOCKED`'s
 privilege and the lock limit (`mlock_future_ok`, `EAGAIN`); a file range that
 ends past 2^64 (`file_mmap_ok`, `EOVERFLOW`); the mapping
@@ -795,8 +821,17 @@ file, `MAP_SHARED_VALIDATE` with a flag outside `LEGACY_MAP_MASK`
 `path_noexec` with `PROT_EXEC` (`EPERM`), and `MAP_GROWSDOWN` (`EINVAL`,
 also for a shared anonymous mapping); then what the file refuses
 (`FileOps::validate_mmap`: memfd seals, a driver's own checks), a sealed
-range under a destructive `MAP_FIXED` (`EPERM`), and a cut of an
-unsplittable mapping (`EINVAL`). `path_noexec` holds for an `anon_inodefs`
+range under a destructive `MAP_FIXED` (`EPERM`), a cut of an
+unsplittable mapping (`EINVAL`), and `RLIMIT_AS` and, for a private writable
+mapping, `RLIMIT_DATA` (`ENOMEM`; what a `MAP_FIXED` replaces is taken off).
+The count and the byte limits are asked again under the address-space
+transaction that publishes the mapping, before anything is replaced; `shmat`,
+`io_setup` and `Bootstrap` ask them there too. `munmap` (a hole inside a
+mapping), `mprotect` and `mlock` (a split; none where the access is what it
+was), `mremap` (a move needs four mappings to spare, one with a chosen
+destination six) and `brk` are held to `vm.max_map_count` as well, and a
+`mprotect` that makes private memory writable to `RLIMIT_DATA`: `ENOMEM`, or
+the old break. `path_noexec` holds for an `anon_inodefs`
 file (`FileOps::anon_name`, perf events among them), a `memfd_secret`
 file, a file on a superblock Linux marks `SB_I_NOEXEC` (procfs, sysfs,
 cgroupfs, mqueue: `SuperActive::sb_noexec`), and a file opened through a
@@ -840,8 +875,8 @@ restriction, leaves a lazy anonymous source range, and transfers its lock
 contract to the destination. A non-fixed private MAYMOVE destination uses the
 same first-gap search as mmap while the address-space transaction is held, so
 released holes are reused and a failed relocation consumes no cursor space.
-One-Region base-page shared mappings support
-ordinary shrink, in-place grow, MAYMOVE/FIXED relocation and equal-length
+One-Region base-page shared mappings (a grown one ends in SIGBUS where its
+object does) support ordinary shrink, in-place grow, MAYMOVE/FIXED relocation and equal-length
 DONTUNMAP, plus the historical `old_len == 0` duplication form. Ordinary
 relocation transfers kept backing and resident leaves, leaves a grown tail
 lazy, and releases a truncated tail only after source invalidation. DONTUNMAP
@@ -946,7 +981,9 @@ first, serializing them with a writer that has already resolved its task.
 `ESRCH` for a nonexistent target, and requires the caller's real uid+gid to
 match all representable target real/effective/saved IDs unless the target is
 the exact caller. It retains the target task through the operation and
-atomically snapshots the old value with any successful update. Automatic
+atomically snapshots the old value with any successful update. Raising a hard
+limit, by `setrlimit` or `prlimit64`, takes `CAP_SYS_RESOURCE` in the initial
+user namespace (`capable`) and is `EPERM` without. Automatic
 stack expansion uses the faulting task's process-shared `RLIMIT_STACK`,
 `RLIMIT_AS`, and `RLIMIT_MEMLOCK`; limit failure leaves its guard and PTEs
 unchanged and reaches userspace through the Linux stack-fault `ENOMEM`/SIGSEGV
@@ -1162,6 +1199,14 @@ sender's effective identity at send time. `SO_PEERCRED` snapshots connection
 identity at `connect`/`listen`/`socketpair`. Stored credentials are
 host-absolute and are translated into the receiving task's PID/user namespace,
 with unmapped uid/gid values reported as the overflow id.
+Files sent with `SCM_RIGHTS` and not received yet are counted for the sending
+user, in all namespaces. A `sendmsg` with rights while that user has more in
+flight than the task's `RLIMIT_NOFILE` is `ETOOMANYREFS`, unless the task has
+CAP_SYS_RESOURCE or CAP_SYS_ADMIN. Closing a socket closes the files in its
+queue without nesting one close in another. AF_UNIX sockets that only the
+queues of each other hold are found when the last descriptor of one in flight
+is closed, or before a send is refused with `ETOOMANYREFS`, and their queues are
+emptied (`unix_gc`).
 Invalid SCM_RIGHTS descriptors fail `sendmsg` with `EBADF` without sending the
 payload. A received descriptor retains the sender's file status flags, including
 `O_NONBLOCK`; sender fd-slot flags are not copied, and `FD_CLOEXEC` is set only
@@ -1256,6 +1301,14 @@ in the registration (Linux `epitem::ep`) and takes no reference on the epoll
 file. The pointer is read and cleared under a per-registration lock;
 `EPOLL_CTL_DEL`, reaping a dead interest and destruction of the instance clear
 it first, so a waker copy that a provider still holds reaches nothing.
+Epolls that watch epolls form a graph without circles in which one chain has at
+most `EP_MAX_NESTS` (4) registrations of an epoll with an epoll, counted above
+and below the new one (`ELOOP`), and in which at most 500, 100, 50 and 10 chains
+of 2, 3, 4 and 5 epolls lead from one watched file to an epoll that nothing
+watches (`EINVAL`, Linux `reverse_path_check`); any number may watch a file
+directly. The check and the registration are one step under one lock, whichever
+descriptor tables the epolls come from, so a wakeup always ends and visits a
+bounded number of nested epolls. An event wakes the epolls above once.
 Every ADD/MOD provider arm carries a fresh immutable subscription id. Completion
 may publish cell/fallback metadata only while that exact id remains current;
 stale work disarms only its own id. Delivery similarly validates the sampled id
@@ -1458,6 +1511,13 @@ no descriptor. Only regular files and directories get one. A group made with
 `FAN_REPORT_*` file ids or mount ids, the only kind an unprivileged caller can
 make, always reads `FAN_NOFD`; the information records Linux appends are not
 implemented.
+A user has at most `fs.fanotify.max_user_groups` groups (`fanotify_init` is
+`EMFILE`) and, in all of them, `max_user_marks` marks (`fanotify_mark` is
+`ENOSPC`), not counting the marks of a group made with `FAN_UNLIMITED_MARKS`.
+A queue holds the `max_queued_events` of the time the group was made and one
+`FAN_Q_OVERFLOW` event, without a descriptor and with pid 0, for all that come
+after them; `FAN_UNLIMITED_QUEUE` has no limit. A mark goes with the last name
+of what it is on, after a `FAN_DELETE_SELF` event if it asked for that.
 
 Each fd slot references a separate shared open-file-description object for
 file position and mutable status flags. `dup*`, `F_DUPFD`, fork inheritance,
@@ -1698,7 +1758,13 @@ replaceable durable waker, so repeated polls are deduplicated, a completion
 that precedes waker registration is observed on the registration recheck, and
 scheduler migration is transparent. Infinite waits have no polling deadline;
 timed waits return `EAGAIN`, signals return `EINTR`, and removal returns
-`EIDRM`, with the first terminal transition winning. `SEM_UNDO` adjustments are
+`EIDRM`, with the first terminal transition winning. A wait ends before a signal
+handler runs, for `semop`, `msgsnd` and `msgrcv` alike: the task leaves the
+queue, and an operation that was completed first returns its result instead of
+`EINTR`. The exception is a handler that runs after a wake without a handler,
+before the task has executed the one instruction that enters its call again: the
+wait goes on when the handler returns. A task waits on at most one set.
+`SEM_UNDO` adjustments are
 accumulated per process, atomically committed with the operation, shared by
 `CLONE_SYSVSEM`, cleared by `SETVAL`/`SETALL`, and reversed when the final
 sharing process exits. Exit applies every adjustment for one semaphore set
@@ -1804,7 +1870,24 @@ a creator's included and 0 for one it does not own, which `move_pages(2)`
 compares with the mappings it found. It also
 exposes unnamed-object creation with one creator reference per returned page;
 per-frame retain/release operations report ownership so anonymous shmem can be
-dispatched before the shared-file cache without scanning either registry.
+dispatched before the shared-file cache without scanning either registry. Every
+page of the registry is charged to the memory cgroup of the task that allocates
+it, as Linux charges shmem.
+A region of the native `ShmemCreate` call belongs to the calling process: all its
+threads can map and destroy it, no other process can, and it ends with the
+process, while mappings keep its pages. Its bytes count against the user's
+`RLIMIT_MEMLOCK` together with those of `SHM_LOCK`, with the same capability
+to go past it, from creation until the last page is freed; a region over the
+limit is refused.
+The native framebuffer calls take their handles in the same way:
+`FbSyscallVtable` gets the calling process with every handle and treats that of
+another process as a bad one, commands read only regions of the process whose
+ring they are in, and one pass over a ring takes at most as many commands as it
+holds. `FbConnect` is for a caller with `CAP_SYS_ADMIN` or one that can open
+`/dev/fb0` (character device 29:0) for reading and writing, in its own mounts
+and with every check of `open(2)`. A connection ends with its process, which
+gives the screen back to the kernel console as `FbDisconnect` does; the ring's
+page is freed with the last mapping of it.
 AF_UNIX listeners likewise advance a readable token whenever `connect(2)`
 queues an accept-ready endpoint. Accepting the final pending endpoint followed
 by a new connection before the next epoll scan remains a deliverable
@@ -2634,9 +2717,15 @@ the policy mask with `cpuset.mems`. Weights are configured through Linux's
 Automatic mode consumes real local-node HMAT access-bandwidth coordinates,
 reduces them to bounded integer ratios, and is controlled by the sibling
 `auto` attribute. A manual node-weight write disables automatic mode.
-Ordinary and weighted interleave sequence positions are task-owned, survive
-CPU migration, and are reclaimed with the task; CPU-local allocator state
-does not determine a process's placement cycle.
+A page fault under ordinary or weighted interleave takes its position in the
+placement cycle from the faulting address (its page number), as Linux does
+for a mapping: neither the order of the faults nor a fault that finds its
+page already there changes the pattern, and a page read ahead from swap
+takes the position of its own address. Hugetlb mappings, which are filled at
+`mmap` time, use a task-owned sequence position instead (Linux takes the
+address there too); it survives CPU migration and is reclaimed with the
+task. CPU-local allocator state does not determine a process's placement
+cycle.
 `MPOL_F_NUMA_BALANCING` is accepted only with `MPOL_BIND` or
 `MPOL_PREFERRED_MANY`. A bounded periodic scan protects one eligible base page
 per task every 256 running timer ticks. Its next access restores the mapping
@@ -2906,6 +2995,11 @@ that retains the named namespace and is accepted by `setns(2)`. An
 `O_PATH|O_NOFOLLOW` open retains symlink-node semantics. Initial UTS, network,
 IPC, PID, mount, user, and enabled cgroup namespaces have stable nonzero
 identities even before a task unshares them.
+A user namespace whose level is above 32 has no children: creating one is
+`ENOSPC`. So is one more than `user.max_user_namespaces` for the user who
+creates it, or for the owner of a namespace around, whose count it is in too; a
+namespace counts until its last reference goes. A creator whose effective uid or
+gid has no mapping in its own namespace gets `EPERM`.
 User namespace creation grants capabilities only in the new namespace. Every
 other namespace created by the same `clone(2)`, `clone3(2)`, or `unshare(2)`
 call — mount, UTS, IPC, PID, network, and cgroup — is owned by that new user
@@ -2983,6 +3077,12 @@ root binary run by non-root with file capabilities gets no root sets. A legacy
 `EPERM`, a malformed value with `EINVAL`. A nosuid mount or the
 `no_file_caps` boot parameter disables them; `/sys/kernel/fscaps` reports the
 switch.
+An exec gets no other user's ids and no more capabilities than the caller has
+while another process shares the caller's root, working directory and umask
+(`LSM_UNSAFE_SHARE`), unless the caller holds CAP_SETUID in its own user
+namespace, which keeps it the ids. The caller's threads are no such process.
+Until those are gone or the exec has failed, `clone(CLONE_FS)` by one of them is
+`EAGAIN` (`fs->in_exec`).
 Procfs map descriptors pin their target namespace and opener credentials.
 Map authorization checks the opener's target CAP_SYS_ADMIN; privileged ranges
 require both opener and current writer CAP_SETUID/GID in the parent. The
@@ -3055,7 +3155,8 @@ period with bit 63 set). Then the descriptor is reserved
 (`get_unused_fd_flags`, `EMFILE`), and the open installs at that number;
 every later failure gives it back. Then the group fd (`EBADF`), the task
 (`ESRCH`), a leader that inherits differently, the CPU, `sigtrap` without a
-task, and what the event's PMU refuses (`perf_event_alloc`). No NARF PMU has an AUX area: `aux_output` and
+task, the event's memory (`ENOMEM`), and what the event's PMU refuses
+(`perf_event_alloc`). No NARF PMU has an AUX area: `aux_output` and
 `aux_start_paused` are `EOPNOTSUPP` (`perf_event_alloc` without
 `PERF_PMU_CAP_AUX_OUTPUT`/`AUX_PAUSE`), and `aux_sample_size`, `aux_pause`
 and `aux_resume` find no AUX event to use (`perf_get_aux_event`, `EINVAL`);
@@ -3116,6 +3217,16 @@ offset or size, not a power of two, a ring with no mapping left), `EPERM` past
 the limits below, and `rb_alloc_aux`'s `EOPNOTSUPP` otherwise.
 The metadata seqlock publishes the count and enabled/running times; `index`
 remains zero because direct userspace PMU reads are unavailable.
+
+An open event costs its descriptor (`RLIMIT_NOFILE`) and its memory: the
+event, its scheduling state for every CPU id the firmware reported and, for a
+sampling software clock, one timer for each of those, are charged to the memory
+cgroup of the opener for as long as the event exists
+(`narf_memory::KernelCharge`), and an open past `memory.max` is `ENOMEM`. Linux
+charges an event to no cgroup and bounds it by the descriptor alone. A sibling
+takes no siblings of its own (`EINVAL`), and a group takes no sibling with which
+a read of one of its events would pass 16 KiB (`perf_event_validate_size`,
+`E2BIG`).
 
 The first `mmap` of an event allocates its ring and charges it to the caller
 (`perf_mmap.rs`, Linux `perf_mmap_rb`/`perf_mmap_calc_limits`/
@@ -3410,6 +3521,19 @@ rotates. The same timer, started with no delay, is how another CPU asks this
 one to schedule an event in (an enable) or out (a disable or close from a
 context holding locks); the callback takes the registry only with `try_lock`
 and retries, because a peer holding it may be waiting on this CPU's IPI.
+Published events are listed by context (`EventRegistry`): by CPU for the events
+of a CPU and those of its cgroups, and by task for the events opened on a task
+or inherited by it, as Linux reaches them from the CPU's `cpuctx` and
+`task->perf_event_ctxp`. The hooks of a context switch, a page fault, an
+`mmap`, a fork, an exec and an exit walk the events of the task that made them
+and those of its CPU. How many a hook walks is bounded by the events on the
+task, each of which holds a descriptor and charged memory, and by the CPU and
+cgroup events of its CPU, which need `CAP_PERFMON` while
+`kernel.perf_event_paranoid > 0`. All lists share one lock, where Linux has one
+for each context, so a hook can wait for one about another task. A task that no
+event can concern (none tracks it, by `PERF_TASK_FILTER`, and there is none of a
+CPU or a cgroup) does not take the lock, except when its process exits while a
+task event exists and when a thread that is not the main one execs.
 `time_enabled` advances while the event is enabled and its context is
 switched in (for a task event: only while a tracked task runs; a sleep adds
 nothing) and `time_running` while it owns a counter (`__perf_update_times`);
@@ -3965,8 +4089,10 @@ endpoint rather than a UDP or raw-ICMP alias. Socket creation assigns a
 namespace-scoped echo identifier, returned in the `sin_port` field of local
 addresses. `sendto` accepts Echo Request datagrams, derives the wire
 identifier and checksum from that socket, and routes through the ICMP echo
-path; completed Echo Replies are returned as datagrams with their peer
-address. `MSG_PEEK`, readiness (`POLLIN` once a reply is queued and `POLLOUT`
+path; Echo Replies that carry the identifier are returned as datagrams with
+their peer address, and dropped while the unread ones fill `SO_RCVBUF`. When
+no identifier is free, bind(2) is `EADDRINUSE` and connect(2) and the send
+calls are `EAGAIN`. `MSG_PEEK`, readiness (`POLLIN` once a reply is queued and `POLLOUT`
 while live), `FIONREAD`, connect/disconnect, and shutdown use the same durable
 per-socket state. Other ICMP types and `listen`/`accept` are unsupported.
 
@@ -5058,7 +5184,11 @@ Tasks and queued signals are counted per real user id and user namespace
 A charge in a namespace also counts for the user that made the namespace, in
 the namespace above, and so on up; there it is held against the limits that
 user had at the time (`user_namespace::rlimit_max`). A new namespace is
-therefore no way around `RLIMIT_NPROC` or `RLIMIT_SIGPENDING`.
+therefore no way around `RLIMIT_NPROC` or `RLIMIT_SIGPENDING`. User namespaces,
+inotify instances and watches, and fanotify groups and marks are counted there
+too, for the effective user who made them, and at every level against the
+sysctl. LINUX-GAP: that is one for all user namespaces, where Linux has one in
+each.
 
 The umask is part of the filesystem context: a child starts with a copy of
 its parent's, and tasks cloned with `CLONE_FS` share one.

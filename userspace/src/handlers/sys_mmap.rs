@@ -258,13 +258,18 @@ struct SplitCheck<'a> {
     destructive_fixed: bool,
     refused: &'a core::cell::Cell<bool>,
     fixed_shm: Option<&'a FixedShm>,
+    /// The new mapping's access and sharing, and the limits it is held to.
+    perms: RegionPerms,
+    limits: narf_memory::MremapLimits,
 }
 
 /// Publish the mapping of `[base, base + len)` with `publish` under the VMA
 /// transaction. A destructive `MAP_FIXED` publication first asks again
 /// whether it would cut a mapping that refuses splits, and refuses with
 /// `EINVAL` (`check.refused`) if a CLONE_VM sibling mapped or moved one into
-/// the range's ends since the first check. On success the range's policies
+/// the range's ends since the first check. A mapping past `vm.max_map_count`,
+/// `RLIMIT_AS` or `RLIMIT_DATA` is refused before anything it would replace
+/// goes. On success the range's policies
 /// go, as the replaced VMAs' policies went with them and a new VMA has none.
 ///
 /// The locks go in their documented order (`with_unsplittable_lock`): a
@@ -293,6 +298,13 @@ fn publish_in_transaction<T>(
                 check.refused.set(true);
                 return Err(narf_memory::AddressSpaceError::Overlap);
             }
+            as_ref.admit_new_mapping(
+                VirtAddr::new(base),
+                len,
+                check.perms,
+                check.destructive_fixed,
+                check.limits,
+            )?;
             let published = publish()?;
             drop_mbind_range(id, base, len);
             Ok(published)
@@ -510,6 +522,13 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+
+    // "Too many mappings?": `if (mm->map_count > sysctl_max_map_count) return
+    // -ENOMEM;`, ahead of the placement.
+    if as_ref.has_too_many_mappings() {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
 
     // do_mmap's `if ((pgoff + (len >> PAGE_SHIFT)) < pgoff) return -EOVERFLOW;`
     // has no reachable counterpart on this entry point: both x86_64 and
@@ -886,6 +905,24 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
+    let admitted_perms = if shared {
+        perms | RegionPerms::SHARED
+    } else {
+        perms
+    };
+    let limits = mapping_limits(current_task_id(), mlock_authority);
+    // `mmap_region`: `if (!may_expand_vm(mm, vm_flags, pages)) return -ENOMEM;`
+    // before the file's `mmap`. Asked again when the mapping is published.
+    if !as_ref.new_mapping_fits(
+        VirtAddr::new(base),
+        len,
+        admitted_perms,
+        destructive_fixed,
+        limits,
+    ) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     // Linux holds `mmap_lock` from that split to the new VMA's insertion.
     // Here the backing is prepared outside the VMA transaction, so each
     // publication below asks again under it (`split_check`): a CLONE_VM
@@ -896,6 +933,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         destructive_fixed,
         refused: &refused_split,
         fixed_shm: fixed_shm.as_ref(),
+        perms: admitted_perms,
+        limits,
     };
     let publication_errno = |error: narf_memory::AddressSpaceError| {
         if refused_split.get() {
@@ -1552,6 +1591,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             crate::mapped_file::truncate_file_mappings,
         );
         if shared_file_fallback {
+            // Every one is a FILE_DEMAND region, with pages or without.
+            narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
+            narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
             shared_cache_generation = ops.mmap_cache_generation();
             shared_file_ops = Some(Arc::clone(&ops));
         }
@@ -1563,8 +1605,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 frames
             } else {
                 lazy_shared_file = true;
-                narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
-                narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
                 // The truncate hook is installed beside the fault
                 // hooks at every site that installs them. It used to
                 // be installed only on the `supports_mmap_fault`
@@ -1688,11 +1728,10 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 } else {
                     RegionPerms::EXTERNAL_REFS
                 }
-                | if lazy_shared_file {
-                    RegionPerms::FILE_DEMAND
-                } else {
-                    RegionPerms(0)
-                }
+                // Also when every page is there already: one that a truncate
+                // or reclaim takes out, or that `mremap` adds, comes from the
+                // file, or is SIGBUS past its end.
+                | RegionPerms::FILE_DEMAND
         } else if private_file_ops.is_some() {
             // An eagerly read private mapping too: a page a truncate zaps
             // faults back through the file (SIGBUS past EOF), not as zero.
@@ -1703,6 +1742,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         phys: backing,
     };
     let mut eager_file_population = false;
+    // Whether the frames of an eagerly read private file mapping are the
+    // region's: a rollback from there on frees them with it.
+    let private_file_published = core::cell::Cell::new(false);
     let map_result = if let Some(ops) = shared_file_ops.as_ref() {
         // Anonymous shmem is created later than the fd-backed branches above.
         let futex_identity = Some(futex_identity.unwrap_or_else(|| {
@@ -1798,7 +1840,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     || {
                         // SAFETY: the VMA transaction and owner bucket remain
                         // locked until the private FILE_DEMAND owner is visible.
-                        unsafe {
+                        let published = unsafe {
                             if destructive_fixed {
                                 as_ref.replace_region_locked_limited_receipt(
                                     region,
@@ -1814,7 +1856,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     mlock_authority.bypass_limit,
                                 )
                             }
-                        }
+                        };
+                        private_file_published.set(published.is_ok());
+                        published
                     },
                     |receipt| {
                         if !lazy_private_file {
@@ -1921,17 +1965,11 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     VirtAddr::new(hint),
                     page_size,
                     explicit_lock,
-                    mlock_authority.limit_bytes,
-                    mlock_authority.bypass_limit,
+                    limits,
                 )
                 .map(|selected| base = selected.as_u64())
         } else {
-            as_ref.map_private_anonymous_region_limited(
-                region,
-                explicit_lock,
-                mlock_authority.limit_bytes,
-                mlock_authority.bypass_limit,
-            )
+            as_ref.map_private_anonymous_region_limited(region, explicit_lock, limits)
         }
     } else {
         let receipt = as_ref.map_region_limited_receipt(
@@ -1952,6 +1990,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         // The Region never took ownership when publication failed. Return the
         // best-effort prefault frames through the allocator's batched path.
         narf_memory::frame::free_frame_batch(&population_frames);
+        if private_file_ops.is_some() && !private_file_published.get() {
+            narf_memory::frame::free_phys_batch(&phys_list);
+        }
         // Drop releases only this attempt's pending cache holds. A concurrent
         // mapper selecting the same canonical page retains its own hold.
         drop(shared_publication);

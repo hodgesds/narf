@@ -1128,7 +1128,6 @@ mod tests {
         arp_cache::__reset_for_test();
         crate::ifaddr::__reset_for_test();
         crate::bypass::__reset_for_test();
-        crate::udp_sock::__reset_pending_udp4_for_test();
         crate::netfilter::__reset_all_for_test();
         FAKE_TX.lock().clear();
         FAKE_OFFSET_NS.store(offset_ns, Ordering::Relaxed);

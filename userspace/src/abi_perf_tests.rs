@@ -1181,6 +1181,8 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         crate::perf_event::on_mmap(task, -1, 0x5000_0000, 0x3000, 0, 3, 0x21);
         crate::perf_event::on_comm(task, "worker");
         crate::perf_event::on_fork(pid, 77, task, 88);
+        // Every thread's exit is one record; the process's exit adds none.
+        crate::perf_event::on_thread_exit(pid, task);
         crate::perf_event::on_process_exit(pid, task);
         // SAFETY: metadata_ring, the mapping owner, keeps these
         // identity-mapped frames live.
@@ -2030,6 +2032,209 @@ kernel_test_in!(
     "syscall_abi/perf",
     perf_exclusive_gate_follows_group_lifetime
 );
+
+/// A hook about a task looks at the events of that task and of the CPU it runs
+/// on, as Linux reaches them from the task and the CPU: an event opened for
+/// one task is no work for another, an inherited one is there for as long as
+/// the child lives, and a closed one is gone from every list. A task that no
+/// event concerns does not look at the lists at all.
+#[cfg(feature = "kernel-test")]
+fn smoke_abi_perf_hooks_walk_only_their_context() -> TestResult {
+    use crate::perf_event::{events_walked_for_test as walked, hook_idle_for_test as idle};
+
+    with_setup(|| {
+        let (child, other) = (FAKE_TASK + 1, FAKE_TASK + 2);
+        let cpu = narf_lib::percpu::current_cpu();
+        let open = |pid: i64, cpu: i64| {
+            let attr = PerfEventAttr {
+                type_: PERF_TYPE_SOFTWARE,
+                config: PERF_COUNT_SW_DUMMY,
+                size: core::mem::size_of::<PerfEventAttr>() as u32,
+                flags: if pid == 0 { PERF_ATTR_FLAG_INHERIT } else { 0 },
+                ..PerfEventAttr::default()
+            };
+            call(
+                Syscall::PerfEventOpen.raw(),
+                a3(
+                    &attr as *const _ as u64,
+                    pid as u64,
+                    cpu as u64,
+                    -1i32 as u64,
+                ),
+            )
+            .filter(|&fd| fd >= 0)
+            .ok_or("could not open a dummy event")
+        };
+        let close = |fd: i64| {
+            let _ = call(Syscall::Close.raw(), a0(fd as u64));
+        };
+        let all = || [FAKE_TASK, child, other].map(|task| walked(task, cpu));
+        let before = all();
+        // An event that another test left may concern every task.
+        let was_idle = idle(other);
+        let expect = |own: [usize; 3], shared: usize, what: &'static str| {
+            for ((now, was), own) in all().into_iter().zip(before).zip(own) {
+                if now != (was.0 + own, was.1 + own + shared) {
+                    return Err(what);
+                }
+            }
+            Ok(())
+        };
+
+        let mut fds = alloc::vec::Vec::new();
+        for _ in 0..8 {
+            fds.push(open(0, -1)?);
+        }
+        expect([8, 0, 0], 0, "a task's events were not in its list alone")?;
+        if idle(FAKE_TASK) || idle(other) != was_idle {
+            return Err("a task's events were not those of its hooks alone");
+        }
+        crate::perf_event::on_fork(FAKE_TASK, child, FAKE_TASK, child);
+        expect(
+            [8, 8, 0],
+            0,
+            "a forked child does not have what it inherited",
+        )?;
+        let wide = open(-1, cpu as i64)?;
+        expect(
+            [8, 8, 0],
+            1,
+            "a CPU event was not in the list of its CPU alone",
+        )?;
+        if idle(other) {
+            return Err("the hooks of a task passed over a CPU event");
+        }
+        crate::perf_event::on_thread_exit(child, child);
+        expect([8, 0, 0], 1, "an exited child kept the events it inherited")?;
+        crate::perf_event::on_fork(FAKE_TASK, child, FAKE_TASK, child);
+        close(wide);
+        for fd in fds {
+            close(fd);
+        }
+        expect([0, 0, 0], 0, "a closed event stayed in a list")?;
+        if idle(other) != was_idle {
+            return Err("a closed event still counted for the hooks of every task");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "syscall_abi/perf_switch",
+    smoke_abi_perf_hooks_walk_only_their_context
+);
+
+/// `perf_event_validate_size`: a group read is at most 16 KiB, so a sibling
+/// that would make it larger is refused with E2BIG, and one whose leader
+/// reads no group is not. Closing siblings makes room again.
+#[cfg(feature = "kernel-test")]
+fn smoke_abi_perf_group_read_size_is_bounded() -> TestResult {
+    /// `{ nr; { value, id, lost } [nr] }` in 16 KiB: 682 values, the leader's
+    /// and those of its siblings.
+    const SIBLINGS: usize = (16 * 1024 - 8) / 24 - 1;
+    with_setup(|| {
+        let open = |read_format: u64, leader: i64| {
+            let attr = PerfEventAttr {
+                type_: PERF_TYPE_SOFTWARE,
+                config: PERF_COUNT_SW_DUMMY,
+                size: core::mem::size_of::<PerfEventAttr>() as u32,
+                read_format,
+                ..PerfEventAttr::default()
+            };
+            call(
+                Syscall::PerfEventOpen.raw(),
+                a3(&attr as *const _ as u64, 0, -1i32 as u64, leader as u64),
+            )
+            .unwrap_or(i64::MIN)
+        };
+        let close = |fd: i64| {
+            let _ = call(Syscall::Close.raw(), a0(fd as u64));
+        };
+        let group = PERF_FORMAT_GROUP | PERF_FORMAT_ID | PERF_FORMAT_LOST;
+        let leader = open(group, -1);
+        if leader < 0 {
+            return Err("the group leader did not open");
+        }
+        let siblings: alloc::vec::Vec<i64> = (0..SIBLINGS).map(|_| open(0, leader)).collect();
+        let past = open(0, leader);
+        close(siblings[0]);
+        let again = open(0, leader);
+        for fd in siblings[1..].iter().chain([&past, &again, &leader]) {
+            if *fd >= 0 {
+                close(*fd);
+            }
+        }
+        if siblings.iter().any(|fd| *fd < 0) {
+            return Err("a sibling was refused although the group read fits");
+        }
+        if past != E2BIG {
+            return Err("a sibling past a 16 KiB group read was not E2BIG");
+        }
+        if again < 0 {
+            return Err("a closed sibling still counted for the size of the read");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_abi_perf_group_read_size_is_bounded
+);
+
+/// "Do not allow a recursive hierarchy": a group has one leader, so an event
+/// that is a sibling itself takes none (EINVAL), and its leader still does. A
+/// sibling that is closed leaves nothing behind in the group.
+#[cfg(feature = "kernel-test")]
+fn smoke_abi_perf_group_is_one_level_deep() -> TestResult {
+    use crate::perf_event::group_entries_for_test as entries;
+
+    with_setup(|| {
+        let open = |leader: i64| {
+            let attr = PerfEventAttr {
+                type_: PERF_TYPE_SOFTWARE,
+                config: PERF_COUNT_SW_DUMMY,
+                size: core::mem::size_of::<PerfEventAttr>() as u32,
+                ..PerfEventAttr::default()
+            };
+            call(
+                Syscall::PerfEventOpen.raw(),
+                a3(&attr as *const _ as u64, 0, -1i32 as u64, leader as u64),
+            )
+            .unwrap_or(i64::MIN)
+        };
+        let close = |fd: i64| {
+            if fd >= 0 {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+        };
+        let leader = open(-1);
+        if leader < 0 {
+            return Err("the group leader did not open");
+        }
+        let sibling = open(leader);
+        let nested = open(sibling);
+        let second = open(leader);
+        let grown = entries(leader as u32);
+        for fd in [sibling, nested, second] {
+            close(fd);
+        }
+        let left = entries(leader as u32);
+        close(leader);
+        if sibling < 0 || second < 0 || grown != Some(2) {
+            return Err("a leader did not take two siblings");
+        }
+        if nested != EINVAL {
+            return Err("a sibling as the group's leader was not EINVAL");
+        }
+        if left != Some(0) {
+            return Err("a closed sibling left an entry with its leader");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_group_is_one_level_deep);
 
 /// The context-switch hook's fast gates (Linux `perf_sched_events` plus the
 /// per-task `perf_event_ctxp` test) follow event lifetime exactly: a

@@ -60,15 +60,18 @@
 //! All seven modes admit: 802.3ad distributes by xmit hash over
 //! usable slaves and records the LACP partner from received
 //! LACPDUs; balance-tlb/alb pick the least-loaded slave by
-//! transmitted bytes. `arp_interval`/`arp_ip_target`/`arp_validate`,
-//! delays, `fail_over_mac`, `all_slaves_active`,
+//! transmitted bytes. Delays, `fail_over_mac`, `all_slaves_active`,
 //! `packets_per_slave`, `num_peer_notif`, `primary_reselect` and
 //! the ad_* options are stored, applied where they have a datapath
-//! effect today, and reported by `bond_fill_info`.
+//! effect today, and reported by `bond_fill_info`. ARP monitoring
+//! (`arp_interval`, `arp_ip_target`, `arp_validate`,
+//! `arp_all_targets`) is -EOPNOTSUPP except at its off defaults:
+//! nothing takes a slave down when its probes go unanswered, so a
+//! bond that asked for it would not fail over.
 //!
-//! `bond_tick` (net timer) runs MII carrier polling, ARP probes
-//! to `arp_ip_target`s, LACP periodic transmission, peer-notifier
-//! gratuitous ARPs after failover, and updelay/downdelay gating.
+//! `bond_tick` (MII carrier polling, ARP probes, LACP periodic
+//! transmission, updelay/downdelay gating) and `bond_peer_notify`
+//! have no caller yet; failover follows carrier events.
 //! Balance-alb rewrites ARP replies to the least-loaded slave's
 //! MAC. Per-bond sysfs `bonding/*` show/store lives here
 //! (`bonding_sysfs_show`/`store`); frame wires it into sysfs.
@@ -315,10 +318,9 @@ fn u32_attr(value: &[u8]) -> Result<u32, i32> {
 
 /// `nla_parse_nested_deprecated(..., bond_policy)` over `IFLA_INFO_DATA`.
 /// Attributes for machinery that does not exist here (ARP monitoring,
-/// LACP, peer notifiers, delays) are -EOPNOTSUPP rather than stored
-/// and ignored, except the ones Linux accepts as no-ops at their
-/// default (`use_carrier` 1, `fail_over_mac` 0, `primary_reselect` 0,
-/// `all_slaves_active` 0, `num_peer_notif` 0, delays 0).
+/// `use_carrier` 0, the `ad_*` actor keys, any attribute not listed) are
+/// -EOPNOTSUPP rather than stored and ignored, except ARP monitoring at its
+/// off defaults (interval 0, no target, validate and all_targets 0).
 pub fn parse_data(raw: &[u8]) -> Result<BondData, i32> {
     let mut data = BondData::default();
     for_each_attr(raw, |kind, value| {
@@ -372,6 +374,14 @@ pub fn parse_data(raw: &[u8]) -> Result<BondData, i32> {
         }
         Ok(())
     })?;
+    if data.arp_interval.unwrap_or(0) != 0
+        || data.arp_ip_targets.as_ref().is_some_and(|t| !t.is_empty())
+        || data.arp_validate.unwrap_or(0) != 0
+        || data.arp_all_targets.unwrap_or(0) != 0
+    {
+        link_ops::set_extack("bonding: ARP monitoring not supported");
+        return Err(EOPNOTSUPP);
+    }
     Ok(data)
 }
 
@@ -1744,8 +1754,8 @@ mod w2l5_lacp_tests {
 }
 
 /// Periodic bonding work (`bond_miimon_inspect` / ARP monitor /
-/// `bond_3ad_lacpdu_send` / peer notifier), called from the net
-/// timer tick. `now_ms` is monotonic milliseconds; each bond
+/// `bond_3ad_lacpdu_send` / peer notifier), for a net timer tick;
+/// nothing calls it yet. `now_ms` is monotonic milliseconds; each bond
 /// gates its own intervals, so calling every tick is fine.
 pub fn bond_tick(now_ms: u64) {
     static LAST: IrqSafeSpinLock<Vec<(u64, u64, u64, u64)>> = IrqSafeSpinLock::new(Vec::new());
@@ -1980,9 +1990,12 @@ pub fn bonding_sysfs_store(bond_name: &str, attr: &str, buf: &[u8]) -> Result<()
         "miimon" => bond.miimon = parse_u32(text)?,
         "updelay" => bond.updelay = parse_u32(text)?,
         "downdelay" => bond.downdelay = parse_u32(text)?,
-        "arp_interval" => bond.arp_interval = parse_u32(text)?,
-        "arp_validate" => bond.arp_validate = parse_u32(text)? as u8,
-        "arp_all_targets" => bond.arp_all_targets = parse_u32(text)? as u8,
+        // No ARP monitor (`parse_data`): only its off values.
+        "arp_interval" | "arp_validate" | "arp_all_targets" => {
+            if parse_u32(text)? != 0 {
+                return Err(EOPNOTSUPP);
+            }
+        }
         "fail_over_mac" => bond.fail_over_mac = parse_u32(text)? as u8,
         "primary_reselect" => bond.primary_reselect = parse_u32(text)? as u8,
         "num_peer_notif" => bond.num_peer_notif = parse_u32(text)? as u8,
@@ -1995,19 +2008,9 @@ pub fn bonding_sysfs_store(bond_name: &str, attr: &str, buf: &[u8]) -> Result<()
         "min_links" => bond.min_links = parse_u32(text)?,
         "resend_igmp" => bond.resend_igmp = parse_u32(text)?,
         "arp_ip_target" => {
-            let mut targets = Vec::new();
-            for part in text.split_whitespace() {
-                let octets: Vec<&str> = part.split('.').collect();
-                if octets.len() != 4 {
-                    return Err(EINVAL);
-                }
-                let mut addr = [0u8; 4];
-                for (i, octet) in octets.iter().enumerate() {
-                    addr[i] = octet.parse::<u8>().map_err(|_| EINVAL)?;
-                }
-                targets.push(addr);
+            if !text.is_empty() {
+                return Err(EOPNOTSUPP);
             }
-            bond.arp_ip_targets = targets;
         }
         "active_slave" | "primary" => {
             let ifindex = bond

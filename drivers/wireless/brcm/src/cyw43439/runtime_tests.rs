@@ -154,6 +154,51 @@ kernel_test_in!(
     smoke_cyw_f2_control_correlates_and_demultiplexes
 );
 
+/// Polls that nothing takes frames from, as in an IOCTL wait: the queue keeps
+/// the data it has, drops the later data and still takes EAPOL.
+fn smoke_cyw_f2_full_packet_queue_keeps_eapol() -> TestResult {
+    let packet = |tag: usize, ethertype: [u8; 2]| {
+        let mut bytes = ethernet();
+        bytes[12..14].copy_from_slice(&ethertype);
+        bytes[14] = tag as u8;
+        bytes
+    };
+    let eapol = packet(0, [0x88, 0x8e]);
+    let mut runtime = Runtime::new(Bus::default());
+    if runtime.vif_open(1).is_err() {
+        return TestResult::Fail("secondary ifidx not opened");
+    }
+    for (if_idx, depth) in [
+        (0, vif_demux::DATA_QUEUE_DEPTH),
+        (1, vif_demux::QUEUE_DEPTH),
+    ] {
+        let mut frames: Vec<_> = (0..depth + 4).map(|tag| packet(tag, [8, 0])).collect();
+        frames.push(eapol.clone());
+        for (sequence, bytes) in frames.iter().enumerate() {
+            let mut payload = vec![0x20, 0, if_idx, 0];
+            payload.extend_from_slice(bytes);
+            let wire = frame(sequence as u8, CHANNEL_DATA, 8, &payload);
+            runtime.transport.as_mut().unwrap().rx.push_back(wire);
+            if runtime.poll() != Ok(1) {
+                return TestResult::Fail("a full packet queue failed the transport");
+            }
+        }
+        let held: Vec<_> = core::iter::from_fn(|| match if_idx {
+            0 => runtime.pop_data(),
+            _ => runtime.pop_vif_data(if_idx),
+        })
+        .collect();
+        if held.len() != depth + 1 || held[..depth] != frames[..depth] || held[depth] != eapol {
+            return TestResult::Fail("a full packet queue lost EAPOL or a frame it had");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/cyw43439/runtime",
+    smoke_cyw_f2_full_packet_queue_keeps_eapol
+);
+
 fn smoke_cyw_f2_get_query_zero_fills_linux_wire_extent() -> TestResult {
     // Logical output lengths may exceed the 1502-byte transmit prefix.
     // Exact fixtures also cover a query input longer than its output value.

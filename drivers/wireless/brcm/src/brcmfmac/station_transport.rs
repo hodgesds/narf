@@ -715,6 +715,11 @@ where
         }
         self.inner.as_mut()?.pop_received()
     }
+    fn data_pending(&self) -> usize {
+        self.inner
+            .as_ref()
+            .map_or(0, runtime::Runtime::received_pending)
+    }
     fn send_data(&mut self, frame: &[u8], priority: u8) -> Result<(), Error> {
         if self.failed || self.peer.is_none() || self.ap.is_some() {
             return Err(Error::Failed);
@@ -1006,6 +1011,11 @@ where
             return None;
         }
         self.inner.as_mut()?.pop_vif_received(ifidx)
+    }
+    fn vif_data_pending(&self) -> usize {
+        self.inner
+            .as_ref()
+            .map_or(0, runtime::Runtime::vif_received_pending)
     }
     fn send_vif_data(&mut self, ifidx: u8, frame: &[u8], priority: u8) -> Result<(), Error> {
         if self.failed || !self.vif.is_open(ifidx) {

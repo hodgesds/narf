@@ -243,16 +243,8 @@ pub(super) struct Reply {
 }
 pub(super) enum Route {
     Pass,
-    Ordered {
-        tid: u8,
-        sequence: u16,
-        generation: u64,
-    },
-    Pending {
-        tid: u8,
-        sequence: u16,
-        generation: u64,
-    },
+    Ordered { tid: u8, sequence: u16 },
+    Pending { sequence: u16, generation: u64 },
     Drop,
 }
 pub(super) struct Owner<T> {
@@ -326,8 +318,14 @@ impl<T> Owner<T> {
                 ticket: None,
             }));
         }
-        if let Some(session) = &self.sessions[usize::from(agreement.tid)] {
-            if session.agreement != agreement {
+        // One proposal at a time. The answer to it can wait for a power-save
+        // receipt while the peer asks for another TID or repeats its request.
+        let current = self.sessions[usize::from(agreement.tid)]
+            .as_ref()
+            .map(|session| session.agreement)
+            .or_else(|| self.pending.as_ref().map(|pending| pending.agreement));
+        if let Some(current) = current {
+            if current != agreement {
                 return Ok(ht::decline(f, own, ap).map(|bytes| Reply {
                     bytes,
                     ticket: None,
@@ -337,9 +335,6 @@ impl<T> Owner<T> {
                 bytes: response(own, ap, agreement),
                 ticket: None,
             }));
-        }
-        if self.pending.is_some() {
-            return Err(Error::Busy);
         }
         let ticket = self.serial.checked_add(1).ok_or(Error::State)?;
         let mut reorder =
@@ -366,8 +361,9 @@ impl<T> Owner<T> {
             ticket: Some(ticket),
         }))
     }
-    /// Called only after exact native response ACK+queue-idle and a fresh RX
-    /// idle fence. A DELBA observed before that fence cancels this ticket.
+    /// Called only after exact native response ACK+queue-idle and a step that
+    /// has read all the ring held then. A DELBA among those frames cancels this
+    /// ticket.
     pub(super) fn activate(&mut self, ticket: u64, now: u64, epoch: u64) -> Result<Vec<T>, Error> {
         let Some(mut p) = self.pending.take() else {
             return Ok(Vec::new());
@@ -521,14 +517,9 @@ impl<T> Owner<T> {
         let sequence = u16::from_le_bytes([b[22], b[23]]) >> 4;
         if active {
             self.sessions[usize::from(tid)].as_mut().unwrap().last_rx = now;
-            Route::Ordered {
-                tid,
-                sequence,
-                generation,
-            }
+            Route::Ordered { tid, sequence }
         } else {
             Route::Pending {
-                tid,
                 sequence,
                 generation,
             }
@@ -547,7 +538,8 @@ impl<T> Owner<T> {
             .filter(|p| p.ticket == generation)
             .ok_or(Error::State)?;
         if p.ready.len() + p.reorder.buffered() >= 64 {
-            return Err(Error::State);
+            // The peer keeps sending until it has our response. Drop the frame.
+            return Ok(());
         }
         let mut output = p
             .reorder
@@ -583,6 +575,9 @@ impl<T> Owner<T> {
         }
         let mut result = Vec::new();
         for tid in 0..16 {
+            if result.len() >= 64 {
+                break; // The other timers wait for the next call.
+            }
             if self.sessions[tid].as_ref().is_some_and(|s| {
                 s.agreement.timeout != 0
                     && now >= s.last_rx
@@ -606,12 +601,6 @@ impl<T> Owner<T> {
             result.append(&mut batch);
         }
         Ok(result)
-    }
-    pub(super) fn live(&self, tid: u8, generation: u64) -> bool {
-        self.sessions
-            .get(usize::from(tid))
-            .and_then(Option::as_ref)
-            .is_some_and(|s| s.generation == generation)
     }
     pub(super) fn take_teardown(&mut self) -> Option<(u64, Vec<u8>)> {
         self.teardowns

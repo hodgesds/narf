@@ -133,6 +133,7 @@ pub enum DmaBlock {
 /// executor's heartbeat (the 1 ms device poller).
 pub mod time {
     use super::*;
+    pub use narf_module_rt::time::yield_now;
 
     /// An absolute timeout (`narf_time::Deadline`).
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

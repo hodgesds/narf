@@ -504,10 +504,11 @@ pub unsafe fn tlb_flush_all() {
 #[inline]
 pub unsafe fn tlb_flush_page(virt_addr: u64) {
     compiler_fence(Ordering::SeqCst);
-    // SAFETY: TLBI VAAE1 is legal at EL1. Shifts VA by 12 as required.
+    // SAFETY: TLBI VAAE1 is legal at EL1. The operand is VA[55:12] in bits
+    // [43:0]; the bits above, the TTL field of FEAT_TTL among them, are zero.
     unsafe {
         asm!("tlbi vaae1, {v}", "dsb nsh", "isb",
-             v = in(reg) (virt_addr >> 12),
+             v = in(reg) ((virt_addr >> 12) & ((1 << 44) - 1)),
              options(nostack, preserves_flags));
     }
     compiler_fence(Ordering::SeqCst);

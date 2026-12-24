@@ -29,7 +29,8 @@ destroy or process exit) retires the public handle but leaves
 existing mappings valid until their final per-page reference drops,
 which keeps teardown correct when multiple parties still hold the
 frames. Per-region accounting ties a locked region's memory charge to
-the owning user's lock limit. A per-handle frame cap bounds each
+the owning user's lock limit; a region that a program creates with the
+native call counts there from the start. A per-handle frame cap bounds each
 region's size, sized comfortably for today's consumers — audio
 buffers, small blit sources such as icons and glyph atlases, and
 ring-shaped command queues — and liftable when a larger use case

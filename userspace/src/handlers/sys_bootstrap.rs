@@ -49,17 +49,21 @@ pub(crate) fn sys_bootstrap(ctx: &mut dyn TrapContext) {
         core::ptr::write_bytes(phys.kernel_mut_ptr::<u8>(), 0, 4096);
     }
     let user_vaddr = MMAP_CURSOR.fetch_add(0x1000, Ordering::Relaxed);
+    let limits = mapping_limits(task, current_mlock_authority());
 
     if as_ref
-        .map_region(Region {
-            base: VirtAddr::new(user_vaddr),
-            len: 0x1000,
-            // Stage-4 first cut: writable. Future revision flips the
-            // page to R-only after the kernel populates it; the user
-            // ring builders read from it but don't write.
-            perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::LOCK_EXEMPT,
-            phys: alloc::vec![phys].into(),
-        })
+        .map_region_within(
+            Region {
+                base: VirtAddr::new(user_vaddr),
+                len: 0x1000,
+                // Stage-4 first cut: writable. Future revision flips the
+                // page to R-only after the kernel populates it; the user
+                // ring builders read from it but don't write.
+                perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::LOCK_EXEMPT,
+                phys: alloc::vec![phys].into(),
+            },
+            limits,
+        )
         .is_err()
     {
         narf_memory::free_frame(narf_memory::frame::PhysFrame::new(phys));
@@ -67,7 +71,7 @@ pub(crate) fn sys_bootstrap(ctx: &mut dyn TrapContext) {
         return;
     }
     // SAFETY: `as_ref` is the calling task's freshly-built AddressSpace with a
-    // valid root and the region just registered via `map_region`; materialize
+    // valid root and the region just registered via `map_region_within`; materialize
     // only installs PTEs for those recorded regions.
     // SAFETY: Valid memory or trusted environment
     if unsafe { as_ref.materialize() }.is_err() {

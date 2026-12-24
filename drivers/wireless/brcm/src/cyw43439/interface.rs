@@ -13,8 +13,9 @@ use super::{
 };
 #[cfg(any(test, feature = "kernel-test"))]
 use alloc::vec;
-use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::task::{Poll, Waker};
 use narf_ipc::{Consumer, Producer};
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
@@ -57,6 +58,8 @@ struct Received {
     bytes: Vec<u8>,
     /// EAPOL for the host supplicant's control port.
     control: bool,
+    /// It is in the netdev ring already, and only the stack still waits for it.
+    queued: bool,
 }
 /// Ordered host-supplicant control operations, applied by the worker.
 enum ExternalOp {
@@ -109,19 +112,23 @@ impl<R: Fullmac> State<R> {
 
     /// One synchronous progress step, shared by the timer and kernel
     /// network drains. Waiting for credits never retains the async mutex.
-    fn progress(&mut self) -> Result<(), Error> {
+    /// Returns the transport records consumed, as [`Station::poll`].
+    fn progress(&mut self) -> Result<usize, Error> {
         if self.ap.is_some() {
-            return self.ap_progress();
+            return self.ap_progress().map(|()| 0);
         }
-        if let Err(error) = self.station.poll() {
-            self.clear_transmit();
-            return Err(error);
-        }
+        let consumed = match self.station.poll() {
+            Ok(consumed) => consumed,
+            Err(error) => {
+                self.clear_transmit();
+                return Err(error);
+            }
+        };
         if self.station.bssid.is_none() || self.station.external_port() == Some(false) {
             // An unauthorized host-supplicant port passes only EAPOL, which
             // uses the control-port path, never the netdev rings.
             self.clear_transmit();
-            return Ok(());
+            return Ok(consumed);
         }
         if self.pending.is_none() {
             if let Ok(Some(frame)) = self.tx.try_recv() {
@@ -135,7 +142,7 @@ impl<R: Fullmac> State<R> {
             }
         }
         let Some(pending) = self.pending.as_ref() else {
-            return Ok(());
+            return Ok(consumed);
         };
         // Linux brcmf_netdev_start_xmit: cfg80211_classify8021d.
         let priority = narf_drivers_wireless_ath_core::eth::classify8021d(pending.frame.payload());
@@ -158,7 +165,7 @@ impl<R: Fullmac> State<R> {
                 return Err(error);
             }
         }
-        Ok(())
+        Ok(consumed)
     }
 }
 pub struct Device<R: Fullmac> {
@@ -207,6 +214,13 @@ pub(crate) struct Lifecycle {
     /// Set by [`Device::withdraw`]: registrations are gone and the worker
     /// exits; the shell never publishes again.
     withdrawn: AtomicBool,
+    /// Held from taking a batch of received frames until all are delivered. If
+    /// the station is in use meanwhile, the rest stays here for the next pass.
+    receive_turn: Mutex<VecDeque<Received>>,
+    /// The worker, while another caller has that turn.
+    receive_waiting: IrqSafeSpinLock<Option<Waker>>,
+    /// The last step read from the bus, or took as many frames as it may.
+    receive_left: AtomicBool,
     /// The last association the operator requested and the firmware
     /// completed; a transport reset replays it on the next generation.
     /// Cleared by a disconnect. Host-supplicant (`External`) associations
@@ -226,6 +240,9 @@ impl Default for Lifecycle {
     fn default() -> Self {
         Self {
             withdrawn: AtomicBool::new(false),
+            receive_turn: Mutex::new(VecDeque::new()),
+            receive_waiting: IrqSafeSpinLock::new(None),
+            receive_left: AtomicBool::new(false),
             request: IrqSafeSpinLock::new(None),
             ap: ap::Host::new(),
             monitor: monitor::Host::new(),
@@ -677,17 +694,21 @@ impl<R: Fullmac + 'static> Device<R> {
             // The firmware roam failed after its carrier loss was withheld.
             narf_wireless::nl80211::notify_disconnect(&self.name, 1, false);
         }
-        if result.is_err() {
+        let Ok(consumed) = result else {
             self.power_save.store(2, Ordering::Release);
             self.link(None);
             return Vec::new();
-        }
+        };
+        self.lifecycle
+            .receive_left
+            .store(consumed != 0, Ordering::Release);
         self.link(state.station.bssid);
         let Some(peer) = state.station.bssid else {
             return Vec::new();
         };
         let epoch = self.epoch.load(Ordering::Acquire);
         let mut output = Vec::new();
+        let mut more = true;
         for _ in 0..Self::RX_STEP_BUDGET {
             if state.station.check_connection_policy().is_err() {
                 state.clear_transmit();
@@ -696,6 +717,7 @@ impl<R: Fullmac + 'static> Device<R> {
                 return Vec::new();
             }
             let Some(bytes) = state.station.runtime.pop_data() else {
+                more = false;
                 break;
             };
             if state.station.external_port().is_some() && eapol_admitted(&bytes, self.mac, peer) {
@@ -704,6 +726,7 @@ impl<R: Fullmac + 'static> Device<R> {
                     peer,
                     bytes,
                     control: true,
+                    queued: false,
                 });
                 continue;
             }
@@ -718,7 +741,11 @@ impl<R: Fullmac + 'static> Device<R> {
                 peer,
                 bytes,
                 control: false,
+                queued: false,
             });
+        }
+        if more {
+            self.lifecycle.receive_left.store(true, Ordering::Release);
         }
         output
     }
@@ -733,7 +760,14 @@ impl<R: Fullmac + 'static> Device<R> {
         // Reinvoke the retained native source/bus owner and consume current
         // bounded link/key events after allocation and again before callback.
         // A cached policy/peer alone cannot authorize a later publication.
-        if state.station.poll().is_err()
+        // With a whole step of frames queued already, leave the rest on the
+        // bus: polls for each frame would read far more than the queue holds.
+        // The same goes for the smaller queue of the secondary interfaces.
+        // The next step polls whatever they hold, before it takes any frame.
+        let runtime = &state.station.runtime;
+        let full = runtime.data_pending() >= Self::RX_STEP_BUDGET
+            || runtime.vif_data_pending() > crate::brcmfmac::vif_demux::DATA_POLL_LIMIT;
+        if !full && state.station.poll().is_err()
             || state.station.bssid != Some(received.peer)
             || state.station.check_connection_policy().is_err()
             || state.station.channel_width_mhz().is_none()
@@ -745,35 +779,35 @@ impl<R: Fullmac + 'static> Device<R> {
         }
         true
     }
-    fn publish_received(&self, received: &Received) -> bool {
-        let frame = narf_io::alloc_coherent(received.bytes.len(), narf_lib::id::DomainId::DRIVER_0)
-            .ok()
-            .map(|buffer| {
-                let mut frame = Frame::new(buffer, received.bytes.len() as u32);
-                frame.payload_mut().copy_from_slice(&received.bytes);
-                frame
-            });
-        #[cfg(any(test, feature = "kernel-test"))]
-        self.receive_hook(ReceivePoint::AfterFrameAllocation);
-        {
-            let Some(mut state) = self.state.try_lock() else {
-                return false;
-            };
+    /// Put a frame in the netdev ring and say whether the stack may have it.
+    /// Only the station can tell, so there is no answer while it is in use.
+    fn publish_received(&self, received: &mut Received) -> Option<bool> {
+        if !received.queued {
+            let frame =
+                narf_io::alloc_coherent(received.bytes.len(), narf_lib::id::DomainId::DRIVER_0)
+                    .ok()
+                    .map(|buffer| {
+                        let mut frame = Frame::new(buffer, received.bytes.len() as u32);
+                        frame.payload_mut().copy_from_slice(&received.bytes);
+                        frame
+                    });
+            #[cfg(any(test, feature = "kernel-test"))]
+            self.receive_hook(ReceivePoint::AfterFrameAllocation);
+            let mut state = self.state.try_lock()?;
             let _publication = self.publication.lock();
             if !self.current_receive(&mut state, received) {
-                return false;
+                return Some(false);
             }
             if let Some(frame) = frame {
                 let _ = state.rx.try_send(frame);
             }
+            received.queued = true;
         }
         #[cfg(any(test, feature = "kernel-test"))]
         self.receive_hook(ReceivePoint::BeforeCallback);
-        let Some(mut state) = self.state.try_lock() else {
-            return false;
-        };
+        let mut state = self.state.try_lock()?;
         let _publication = self.publication.lock();
-        self.current_receive(&mut state, received)
+        Some(self.current_receive(&mut state, received))
     }
     #[cfg(any(test, feature = "kernel-test"))]
     fn receive_hook(&self, point: ReceivePoint) {
@@ -782,16 +816,29 @@ impl<R: Fullmac + 'static> Device<R> {
             hook(point);
         }
     }
-    fn deliver_received(&self, frames: Vec<Received>) -> bool {
+    /// Deliver a batch in order; true if it delivered any. What it leaves could
+    /// not be checked, because the station is in use, and stays current.
+    fn deliver(&self, batch: &mut VecDeque<Received>) -> bool {
         let mut progress = false;
-        for mut frame in frames {
+        while let Some(mut frame) = batch.pop_front() {
             if frame.control {
-                self.deliver_control(&frame);
+                if !self.deliver_control(&frame) {
+                    batch.push_front(frame);
+                    break;
+                }
                 progress = true;
                 continue;
             }
-            if !self.publish_received(&frame) {
-                break;
+            match self.publish_received(&mut frame) {
+                Some(true) => {}
+                Some(false) => {
+                    batch.clear();
+                    break;
+                }
+                None => {
+                    batch.push_front(frame);
+                    break;
+                }
             }
             self.telemetry.received(
                 narf_drivers_wireless_ath_core::eth::classify8021d(&frame.bytes),
@@ -803,18 +850,23 @@ impl<R: Fullmac + 'static> Device<R> {
         }
         progress
     }
+    #[cfg(any(test, feature = "kernel-test"))]
+    fn deliver_received(&self, frames: Vec<Received>) -> bool {
+        self.deliver(&mut VecDeque::from(frames))
+    }
 
     /// `cfg80211_rx_control_port` for the current host-supplicant peer, or
     /// the netdev when the owner did not request control port over nl80211.
-    fn deliver_control(&self, received: &Received) {
+    /// False while the station is in use: the frame has to be tried again.
+    fn deliver_control(&self, received: &Received) -> bool {
         let authorized = {
             let Some(state) = self.state.try_lock() else {
-                return;
+                return false;
             };
             if self.epoch.load(Ordering::Acquire) != received.epoch
                 || state.station.bssid != Some(received.peer)
             {
-                return;
+                return true;
             }
             state.station.external_port() == Some(true)
         };
@@ -830,6 +882,7 @@ impl<R: Fullmac + 'static> Device<R> {
             let mut bytes = received.bytes.clone();
             narf_net::iface::on_rx_frame_from(&self.name, &mut bytes);
         }
+        true
     }
 
     /// Apply queued host-supplicant key/port operations in order.
@@ -978,6 +1031,56 @@ impl<R: Fullmac + 'static> Device<R> {
             .map_err(wireless_error)
     }
 
+    /// One step and its delivery; true if it delivered frames. `None` while
+    /// another caller is at it: a socket wait pumps receive too, also on
+    /// another CPU than the worker, and a later batch must not overtake an
+    /// earlier one.
+    fn receive_pass(&self) -> Option<bool> {
+        let mut batch = self.lifecycle.receive_turn.try_lock()?;
+        // What the last pass left goes first. Until it is gone, no step takes more.
+        let mut delivered = self.deliver(&mut batch);
+        if batch.is_empty() {
+            batch.extend(self.step());
+            delivered |= self.deliver(&mut batch);
+        }
+        if !batch.is_empty() {
+            // Try again at once if the station is free by now. While it is not,
+            // the worker's fallback timer tries again.
+            if let Some((signal, _)) = self
+                .state
+                .try_lock()
+                .and_then(|state| state.station.runtime.wake_source())
+            {
+                signal.raise();
+            }
+        }
+        drop(batch);
+        let waiting = self.lifecycle.receive_waiting.lock().take();
+        if let Some(worker) = waiting {
+            worker.wake();
+        }
+        Some(delivered)
+    }
+
+    /// Wait until no caller delivers received frames. Each frame of a delivery
+    /// needs the station, so the worker stays off its lock until then.
+    async fn receive_free(&self) {
+        core::future::poll_fn(|cx| {
+            if !self.lifecycle.receive_turn.is_locked() {
+                return Poll::Ready(());
+            }
+            *self.lifecycle.receive_waiting.lock() = Some(cx.waker().clone());
+            // `receive_pass` wakes after it gave up the turn: it finds the waker,
+            // or the turn is free here.
+            if self.lifecycle.receive_turn.is_locked() {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+    }
+
     async fn receive_worker(self: Arc<Self>) {
         let mut wake = None;
         while !self.withdrawn() {
@@ -988,6 +1091,7 @@ impl<R: Fullmac + 'static> Device<R> {
                 wake = state.station.runtime.wake_source();
             }
             let seen = wake.as_ref().map(|(signal, _)| signal.count());
+            let mut left = false;
             if self.ap_mode() == 6 {
                 self.monitor_worker().await;
             } else if self.ap_mode() == 3 {
@@ -997,12 +1101,23 @@ impl<R: Fullmac + 'static> Device<R> {
                 // keeps its own ifidx data and bsscfg events.
                 self.vif_worker().await;
             } else {
-                self.deliver_received(self.step());
+                let Some(delivered) = self.receive_pass() else {
+                    // Another caller has the turn. Work on what it leaves after it.
+                    self.receive_free().await;
+                    continue;
+                };
                 self.apply_roam().await;
                 self.apply_external().await;
                 self.apply_power_save().await;
                 self.apply_pmksa().await;
                 self.vif_worker().await;
+                left = self.lifecycle.receive_left.swap(false, Ordering::AcqRel) || delivered;
+            }
+            if left {
+                // Nothing raises a new interrupt for what a step leaves on the
+                // bus or in the queue. An idle bus ends this.
+                narf_scheduler::yield_now().await;
+                continue;
             }
             match (&wake, seen) {
                 (Some((signal, delivered)), Some(seen)) => {
@@ -1060,7 +1175,7 @@ impl<R: Fullmac + 'static> Endpoint for Device<R> {
         } else if self.ap_mode() == 3 {
             self.ap_drain()
         } else {
-            self.deliver_received(self.step())
+            self.receive_pass().unwrap_or(false)
         }
     }
     fn suspend(&self, wow_allowed: bool) -> PmFuture<'_> {

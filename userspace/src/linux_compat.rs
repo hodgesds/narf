@@ -305,7 +305,12 @@ pub struct MemFdFile {
     name: alloc::string::String,
     /// Its permission bits, which decide whether it may be executed.
     perms: u16,
+    /// Its extended attributes (`shmem_xattr_handlers`). `None` for a file of
+    /// `secretmem`, which has no handler for any.
+    xattrs: Option<MemFdXattrs>,
 }
+
+type MemFdXattrs = narf_lib::sync::IrqSafeSpinLock<narf_filesystem::simple_xattr::Attrs>;
 
 impl core::fmt::Debug for MemFdFile {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -332,6 +337,7 @@ impl MemFdFile {
             if noexec { 0o666 } else { 0o777 },
             narf_filesystem::inode_id::shmem_kernel_inode(),
             alloc::format!("memfd:{name}"),
+            Some(MemFdXattrs::new(Default::default())),
         )
     }
 
@@ -343,6 +349,7 @@ impl MemFdFile {
             Mode::FILE_RW.perms,
             narf_filesystem::inode_id::PseudoFs::SecretMem.new_inode(),
             "secretmem".into(),
+            None,
         )
     }
 
@@ -351,6 +358,7 @@ impl MemFdFile {
         perms: u16,
         inode: narf_filesystem::inode_id::InodeId,
         name: alloc::string::String,
+        xattrs: Option<MemFdXattrs>,
     ) -> Arc<Self> {
         let allow = (flags & MFD_ALLOW_SEALING) != 0;
         // When sealing is not allowed, the read-side F_GET_SEALS
@@ -364,11 +372,16 @@ impl MemFdFile {
             inode,
             name,
             perms,
+            xattrs,
         })
     }
 
     pub fn seals(&self) -> u32 {
         self.seals.load(Ordering::Acquire)
+    }
+
+    fn xattrs(&self) -> Result<&MemFdXattrs, FsError> {
+        self.xattrs.as_ref().ok_or(FsError::Unsupported)
     }
 
     /// Add `new_seals` to the seal word. Returns Ok(()) on success,
@@ -420,6 +433,36 @@ impl FileOps for MemFdFile {
 
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
         self.inode.attrs()
+    }
+
+    // LINUX-GAP: Linux charges a memfd's attributes to the memory cgroup, which
+    // counts no kernel memory here, so what limits those of a cgroup holds.
+    fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], flags: u32) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let xattrs = self.xattrs()?;
+            let value = value.to_vec();
+            let old = narf_filesystem::simple_xattr::set(&mut xattrs.lock(), name, value, flags)?;
+            drop(old);
+            Ok(())
+        })
+    }
+
+    fn get_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, alloc::vec::Vec<u8>> {
+        Box::pin(async move {
+            let value = self.xattrs()?.lock().get(name).cloned();
+            value.ok_or(FsError::NotFound)
+        })
+    }
+
+    fn list_xattr<'a>(&'a self) -> FsFuture<'a, alloc::vec::Vec<u8>> {
+        Box::pin(async move { Ok(narf_filesystem::simple_xattr::names(&self.xattrs()?.lock())) })
+    }
+
+    fn remove_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let old = self.xattrs()?.lock().remove(name);
+            old.map(drop).ok_or(FsError::NotFound)
+        })
     }
 
     fn splice_read_page(

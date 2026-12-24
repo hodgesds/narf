@@ -13,8 +13,9 @@ use super::{
 use crate::ath9k::platform::compat::{
     narf_io, narf_ipc, narf_lib, narf_net, narf_scheduler, narf_time,
 };
-use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::task::{Poll, Waker};
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use narf_wireless::{
@@ -103,6 +104,12 @@ impl Seat {
         self.serial.fetch_add(1, Ordering::AcqRel) + 1
     }
 }
+/// Received frames of one step that are not delivered yet.
+#[derive(Default)]
+struct Batch {
+    epoch: u64,
+    frames: VecDeque<Vec<u8>>,
+}
 pub(super) struct Device<P: Port, E: Environment, K: Engine = Packet<P>> {
     pub(super) radio: Arc<Mutex<Radio<P, E, K>>>,
     rings: Arc<Rings>,
@@ -121,6 +128,11 @@ pub(super) struct Device<P: Port, E: Environment, K: Engine = Packet<P>> {
     up: AtomicBool,
     bssid: AtomicU64,
     epoch: AtomicU64,
+    /// Held from taking a batch of received frames until all are delivered. If
+    /// the radio is in use meanwhile, the rest stays here for the next pass.
+    receive_turn: Mutex<Batch>,
+    /// The worker, while another caller has that turn.
+    receive_waiting: IrqSafeSpinLock<Option<Waker>>,
     #[cfg(feature = "kernel-test")]
     receive_hook: IrqSafeSpinLock<Option<ReceiveHook>>,
 }
@@ -196,6 +208,8 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
             up: AtomicBool::new(false),
             bssid: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
+            receive_turn: Mutex::new(Batch::default()),
+            receive_waiting: IrqSafeSpinLock::new(None),
             #[cfg(feature = "kernel-test")]
             receive_hook: IrqSafeSpinLock::new(None),
         })
@@ -478,7 +492,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
         {
             return Err(());
         }
-        if !self.permission(None) {
+        if self.permission(None) != Some(true) {
             return Err(());
         }
         let buffer = narf_io::alloc_coherent(bytes.len(), narf_lib::id::DomainId::DRIVER_0)
@@ -486,7 +500,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
         let mut frame = Frame::new(buffer, bytes.len() as u32);
         self.source_publication(|| frame.payload_mut().copy_from_slice(bytes))?;
         frame.set_tx_meta(meta);
-        if !self.permission(None) {
+        if self.permission(None) != Some(true) {
             return Err(());
         }
         self.source_publication(|| {
@@ -510,12 +524,16 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
             self.rings.clear_rx();
         }
     }
-    fn permission(&self, epoch: Option<u64>) -> bool {
-        let Some(mut radio) = self.radio.try_lock() else {
-            return false;
-        };
+    /// Whether a frame may pass between the stack and this generation. Only the
+    /// radio can tell, so there is no answer while another caller uses it, nor
+    /// for a received frame while a reset or suspend holds the chip.
+    fn permission(&self, epoch: Option<u64>) -> Option<bool> {
+        let mut radio = self.radio.try_lock()?;
+        if epoch.is_some() && radio.service_held() {
+            return None;
+        }
         let token = epoch.unwrap_or_else(|| radio.receive_epoch());
-        match radio.current_receive(token) {
+        Some(match radio.current_receive(token) {
             Ok(open) => open && !self.closed.load(Ordering::Acquire),
             Err(_) => {
                 self.close();
@@ -523,7 +541,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
                 self.clear_rx();
                 false
             }
-        }
+        })
     }
     fn progress(&self) -> (u64, Vec<Vec<u8>>) {
         let Some(mut radio) = self.radio.try_lock() else {
@@ -692,41 +710,29 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
         }
     }
     pub(super) fn drain(&self) -> bool {
+        self.service().unwrap_or(false)
+    }
+    /// One service pass; true if it delivered frames. `None` while another
+    /// caller is at it: a socket wait pumps receive too, also on another CPU
+    /// than the worker, and a later batch must not overtake an earlier one.
+    fn service(&self) -> Option<bool> {
         if self.monitor.is_monitor() {
             #[cfg(feature = "builtin")]
-            return self.drain_monitor();
+            return Some(self.drain_monitor());
             #[cfg(not(feature = "builtin"))]
-            return false;
+            return Some(false);
         }
-        self.restore_station_filter();
-        let (epoch, frames) = self.progress();
-        let progress = !frames.is_empty();
-        // Stack dispatch can synchronously send ARP/ND; both async guards are
-        // gone and no publication lock survives into stack/reentrant enqueue.
-        if !self.closed.load(Ordering::Acquire) {
-            for mut frame in frames {
-                #[cfg(feature = "kernel-test")]
-                self.receive_hook(ReceivePoint::BeforeCallbackAdmission);
-                if !self.permission(Some(epoch)) {
-                    if self.epoch.load(Ordering::Acquire) == epoch {
-                        self.clear_rx();
-                    }
-                    break;
-                }
-                if !self.current() {
-                    break;
-                }
-                if self
-                    .source_publication(|| {
-                        narf_net::iface::on_rx_frame_from(&self.name, &mut frame)
-                    })
-                    .is_err()
-                {
-                    self.close();
-                    self.clear_rx();
-                    break;
-                }
-            }
+        let mut batch = self.receive_turn.try_lock()?;
+        // What the last pass left goes first. Until it is gone, no step takes more.
+        let mut progress = self.deliver(&mut batch);
+        if batch.frames.is_empty() {
+            self.restore_station_filter();
+            let (epoch, frames) = self.progress();
+            *batch = Batch {
+                epoch,
+                frames: frames.into(),
+            };
+            progress |= self.deliver(&mut batch);
         }
         // Native checks/copy/callback admission may have woken a dozing
         // owner after Radio::poll. Restore only after all reentrant stack
@@ -736,10 +742,81 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
                 if radio.restore_power_save().is_err() {
                     self.close();
                     self.clear_rx();
+                } else if !batch.frames.is_empty() && !radio.service_held() {
+                    // The radio is free again. While it is not, the worker's
+                    // housekeeping tick tries again.
+                    if let Some(signal) = radio.interrupt() {
+                        signal.raise();
+                    }
                 }
             }
         }
-        progress
+        drop(batch);
+        let waiting = self.receive_waiting.lock().take();
+        if let Some(worker) = waiting {
+            worker.wake();
+        }
+        Some(progress)
+    }
+    /// Deliver a batch in order; true if any of it is gone. Stack dispatch can
+    /// synchronously send ARP/ND: both async guards are gone and no publication
+    /// lock survives into stack/reentrant enqueue.
+    fn deliver(&self, batch: &mut Batch) -> bool {
+        let taken = batch.frames.len();
+        if self.closed.load(Ordering::Acquire) {
+            batch.frames.clear();
+        }
+        while !batch.frames.is_empty() {
+            #[cfg(feature = "kernel-test")]
+            self.receive_hook(ReceivePoint::BeforeCallbackAdmission);
+            match self.permission(Some(batch.epoch)) {
+                Some(true) => {}
+                Some(false) => {
+                    if self.epoch.load(Ordering::Acquire) == batch.epoch {
+                        self.clear_rx();
+                    }
+                    batch.frames.clear();
+                    break;
+                }
+                None => break,
+            }
+            if !self.current() {
+                batch.frames.clear();
+                break;
+            }
+            let Some(mut frame) = batch.frames.pop_front() else {
+                break;
+            };
+            if self
+                .source_publication(|| narf_net::iface::on_rx_frame_from(&self.name, &mut frame))
+                .is_err()
+            {
+                self.close();
+                self.clear_rx();
+                batch.frames.clear();
+                break;
+            }
+        }
+        batch.frames.len() < taken
+    }
+    /// Wait until no caller delivers received frames. An uplink frame that the
+    /// stack sends from a delivery fails while the radio is locked, so the worker
+    /// stays off that lock until then.
+    async fn receive_free(&self) {
+        core::future::poll_fn(|cx| {
+            if self.receive_turn.try_lock().is_some() {
+                return Poll::Ready(());
+            }
+            *self.receive_waiting.lock() = Some(cx.waker().clone());
+            // `service` wakes after it gave up the turn: it finds the waker, or
+            // the turn is free here.
+            if self.receive_turn.try_lock().is_some() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
     }
     #[cfg(any(test, feature = "kernel-test"))]
     pub(super) fn admit_for_test(&self) {
@@ -1634,10 +1711,16 @@ pub(super) fn publish(radio: super::RetainedRadio) -> Result<Arc<Native>, Error>
                 // successor generation resumes capture from shared state.
                 let _ = transition.await;
             }
-            worker.drain();
+            if worker.service().is_none() {
+                // Another caller has the turn. Work on what it leaves after it.
+                worker.receive_free().await;
+                continue;
+            }
             if worker.closed.load(Ordering::Acquire) || !worker.current() {
                 // One more pass already stopped and parked the radio.
-                worker.drain();
+                while worker.service().is_none() {
+                    worker.receive_free().await;
+                }
                 break;
             }
             // Sample after drain: it may have consumed a BT profile GPM
@@ -1647,6 +1730,11 @@ pub(super) fn publish(radio: super::RetainedRadio) -> Result<Arc<Native>, Error>
                 us.saturating_mul(1000).clamp(1000, HOUSEKEEPING_NS)
             });
             match (signal, seen) {
+                // Input is left. A wait would be over at once, so let the
+                // other tasks run.
+                (Some(signal), Some(seen)) if signal.count() != seen => {
+                    narf_scheduler::yield_now().await;
+                }
                 (Some(signal), Some(seen)) => {
                     // MCI duty edges can precede the housekeeping tick.
                     let tick = Box::pin(narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(

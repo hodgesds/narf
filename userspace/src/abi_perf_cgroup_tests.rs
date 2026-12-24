@@ -387,3 +387,100 @@ kernel_test_in!(
     "syscall_abi/perf",
     smoke_perf_sample_cgroup_renders_task_cgroup
 );
+
+fn write_file(path: &[u8], text: &[u8]) -> Result<(), &'static str> {
+    let fd = call_open(path.as_ptr() as u64, crate::fd::O_WRONLY as u64)
+        .filter(|fd| *fd >= 0)
+        .ok_or("opening a cgroup file for writing failed")?;
+    let written = call(
+        Syscall::Write.raw(),
+        a2(fd as u64, text.as_ptr() as u64, text.len() as u64),
+    );
+    close(fd);
+    if written != Some(text.len() as i64) {
+        return Err("writing a cgroup file failed");
+    }
+    Ok(())
+}
+
+fn read_number(path: &[u8]) -> Result<u64, &'static str> {
+    let fd = call_open(path.as_ptr() as u64, crate::fd::O_RDONLY as u64)
+        .filter(|fd| *fd >= 0)
+        .ok_or("opening a cgroup file failed")?;
+    let mut buf = [0u8; 32];
+    let read = call(
+        Syscall::Read.raw(),
+        a2(fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64),
+    );
+    close(fd);
+    let len = read.filter(|len| *len > 0).ok_or("reading failed")? as usize;
+    core::str::from_utf8(&buf[..len])
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .ok_or("a cgroup file did not hold a number")
+}
+
+/// An event is charged to the memory cgroup of the task that opens it for as
+/// long as it exists: `memory.max` refuses one with ENOMEM, and the bytes go
+/// back to that cgroup whoever closes the last descriptor.
+fn smoke_perf_event_memory_is_charged_to_its_opener() -> TestResult {
+    const CONTROL: &[u8] = b"/sys/fs/cgroup/cgroup.subtree_control\0";
+    const CURRENT: &[u8] = b"/sys/fs/cgroup/t_perfcg/memory.current\0";
+    const MAX: &[u8] = b"/sys/fs/cgroup/t_perfcg/memory.max\0";
+
+    let mut built_in = true;
+    let result = with_cgroups(|_cg| {
+        if write_file(CONTROL, b"+memory").is_err() {
+            built_in = false;
+            return Ok(());
+        }
+        let outcome = (|| {
+            narf_filesystem::cgroupfs::attach_by_path("/t_perfcg", FAKE_TASK)
+                .map_err(|_| "moving the test task into the cgroup failed")?;
+            let attr = sw_attr(PERF_COUNT_SW_CPU_CLOCK);
+            let open = || {
+                narf_memory::install_cgroup_pid_provider(|| Some(FAKE_TASK));
+                let fd = perf_open(&attr, 0, -1, -1, 0);
+                narf_memory::install_cgroup_pid_provider(|| None);
+                fd.unwrap_or(i64::MIN)
+            };
+            let before = read_number(CURRENT)?;
+            let fd = open();
+            if fd < 0 {
+                return Err("an event did not open below memory.max");
+            }
+            let held = read_number(CURRENT);
+            // No task of the cgroup closes it.
+            close(fd);
+            if held? <= before {
+                return Err("an open event was not charged to its opener's cgroup");
+            }
+            if read_number(CURRENT)? != before {
+                return Err("a closed event did not return its charge to the cgroup");
+            }
+            write_file(MAX, b"0")?;
+            let refused = open();
+            write_file(MAX, b"max")?;
+            if refused != ENOMEM {
+                return Err("an event past memory.max was not ENOMEM");
+            }
+            if read_number(CURRENT)? != before {
+                return Err("a refused event left a charge behind");
+            }
+            Ok(())
+        })();
+        narf_scheduler::install_memory_pid_provider();
+        narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+        let _ = write_file(CONTROL, b"-memory");
+        outcome
+    });
+    if built_in {
+        result
+    } else {
+        TestResult::Skip("the memory controller is not built in")
+    }
+}
+kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_perf_event_memory_is_charged_to_its_opener
+);

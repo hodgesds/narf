@@ -1413,6 +1413,8 @@ pub const FB_FORMAT_XRGB8888: u32 = 1;
 
 /// Open an FB connection to `scanout_id` (`0` for the active
 /// scanout). Returns a non-zero handle on success, `0` on failure.
+/// The caller needs `CAP_SYS_ADMIN` or the right to open `/dev/fb0`
+/// for reading and writing. The handle works in this process only.
 ///
 /// # Safety
 /// Pure syscall — no preconditions.

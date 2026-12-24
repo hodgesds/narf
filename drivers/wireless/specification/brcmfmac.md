@@ -228,8 +228,11 @@ recycling does not free DMA based only on PCI command readback.
 RX classic32-byte completions validate posted ID, interface, status, Ethernet
 format, full16-bit offset/length and buffer bounds. Payload is copied before
 posting the same allocation under a fresh nonwrapping ID. `pop_received` returns
-owned Ethernet frames; bounded RX queue pressure drops ordinary data and keeps
-buffer progress. Unknown/stale completion identity fails the owner. Native
+owned Ethernet frames. The receive queue holds128 frames, two interface steps,
+and8 more for EAPOL; a frame that does not fit is dropped itself and its buffer
+is reposted. Delivering a frame polls the rings again only while less than one
+step of64 is queued, so a longer backlog waits there. Unknown/stale completion
+identity fails the owner. Native
 `open_flow`, `flow_state`, `send`, `close_flow`, `pop_received`, and
 `pop_tx_receipt` forward to this retained runtime through its async mutex.
 These legacy native forwarding APIs return Failed/None while the station owner
@@ -1337,7 +1340,12 @@ implement it over `brcmfmac::vif_demux` (`Demux`, `route`).
   an owner listens; otherwise they are dropped as Linux drops events for a
   bsscfg without `brcmf_if`.
 - Data for an ifidx that its owner has not opened is dropped
-  (`brcmf_proto_bcdc_hdrpull` `-EBADE`, msgbuf `brcmf_get_ifp` NULL).
+  (`brcmf_proto_bcdc_hdrpull` `-EBADE`, msgbuf `brcmf_get_ifp` NULL). The
+  secondary data queue holds 32 frames and 8 more for EAPOL. Delivery on
+  interface 0 stops polling before a poll could overfill it (21 frames), so
+  secondary frames wait on the bus too. The one poll at the start of each step
+  goes on regardless, or a secondary queue that nobody empties would stop
+  interface 0.
   Interface-0
   queues, flows, AP and monitor ownership are unchanged, and PCIe suspend
   is refused while a secondary interface is open or owns flows.

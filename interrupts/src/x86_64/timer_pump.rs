@@ -120,7 +120,8 @@ pub(crate) const fn needs_hpet_broadcast(oneshot_lapic: bool, arat: bool) -> boo
 /// the boot CPU after `clockevent::select_primary`; ARAT is a package-wide
 /// property, as in Linux's `boot_cpu_has` checks. Returns the new setting.
 /// Turning the broadcast off shuts comparator 0 down so a stale arm cannot
-/// fire (`clockevents_shutdown` of the broadcast device).
+/// fire (`clockevents_shutdown` of the broadcast device). Turning it on arms
+/// it for the earliest event that is already queued.
 pub fn update_broadcast() -> bool {
     let oneshot_lapic = narf_time::clockevent::primary()
         .is_some_and(|dev| dev.name() == "lapic" && dev.can_stop_idle_tick());
@@ -133,6 +134,17 @@ pub fn update_broadcast() -> bool {
         unsafe {
             let _ = narf_time::hpet::disarm(0);
         }
+    }
+    if !was && broadcast && STATE.initialised.load(Ordering::Acquire) {
+        // Events queued while the broadcast was off were programmed on a
+        // LAPIC only. A CPU does not program them again, nor any later event
+        // behind them, so the comparator takes over the earliest one here
+        // (`tick_broadcast_setup_oneshot` → `tick_broadcast_set_event`).
+        narf_lib::sync::without_interrupts(|| {
+            if let Some(earliest) = narf_time::hrtimer::next_event_cycles_any() {
+                arm_hpet(earliest);
+            }
+        });
     }
     broadcast
 }

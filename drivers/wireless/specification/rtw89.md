@@ -1627,6 +1627,52 @@ program. Block Ack actions use a non-fatal ACK policy like data. Smokes:
 `smoke_rtw8852b_recipient_block_ack_reorders_and_tears_down` (BA CAM H2C,
 response, hole fill, BAR flush, DELBA, non-HT decline).
 
+### Receive steps and bounded queues
+
+One station step reads up to 64 events and hands up the Ethernet frames they
+hold, also when more are waiting: like `rtw89_pci_napi_poll`, it does not wait
+for an empty ring. Only key admission and the move to the open state do. The
+peer controls the traffic, so every queue has a bound, and received frames that
+reach one do not end the connection:
+- From 64 queued frames on, a step leaves the rest in the ring. One reorder
+  release may take the queue to 128. The reorder timers wait while 64 are
+  queued.
+- A join or key reply in flight, or an uncommitted peer, holds the queue. The
+  ring is still read then, for the reply's release and the idle fence, and what
+  does not fit in 128 is dropped. Data and Block Ack actions in flight hold
+  nothing back.
+- Events read while a firmware command waits for its answer are kept for the
+  next steps. Frames and PHY status are dropped from 256; firmware messages and
+  TX releases have room up to 512, and only these end the owner beyond it.
+- Up to 8 answers to ADDBA requests and SA Queries wait, for room to send or for
+  the BA CAM programming of an accepted request. Requests beyond that are
+  ignored, and the peer repeats them.
+
+A DELBA ends its session when it is read. Frames that the session has already
+put in order still go up, also protected A-MSDUs with the Block Ack policy, which
+are accepted only from a session.
+
+The worker runs the next step at once after one that delivered frames or left
+input it can work on, in the ring or in the queue: nothing raises a new
+interrupt for it. The worker and a socket wait that pumps receive can run on two
+CPUs, so one caller at a time takes a batch and delivers it, and frames reach the
+stack in the order of the ring. A second caller returns at once. The worker
+instead waits for the end of the delivery and then works on what is left. It
+stays off the retained owner during that wait, because an uplink frame that the
+stack sends from the delivery fails while the owner is locked. The wait ends
+after one fallback period at the latest, so that Block Ack answers and WMM
+updates still go out while a socket wait keeps taking the turn.
+
+Limit: a software fragment needs an idle ring. The station and the native
+doorbell refuse it while input is unread, because that input can end the
+connection or replace the key. While every step uses its whole budget, a frame
+above the fragmentation threshold therefore waits, and all uplink data waits
+behind it. Without a threshold (the default) nothing waits.
+Smokes: `drivers/wireless/rtw89/receive`,
+`smoke_rtw8852b_receive_reorder_release_fits_the_queue`,
+`smoke_rtw8852b_receive_session_start_and_end` and
+`smoke_rtw89_b_command_wait_receive_backlog_keeps_the_owner`.
+
 ### Originator Block Ack and TX A-MPDU
 
 A seventh signed operating program, `radio_policy::Program::Ampdu` (byte57

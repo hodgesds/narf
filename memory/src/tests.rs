@@ -145,8 +145,7 @@ fn smoke_memory_adjacent_anonymous_mmaps_coalesce() -> TestResult {
                 phys: vec![PhysAddr::new(0)].into(),
             },
             false,
-            u64::MAX,
-            false,
+            crate::MremapLimits::UNLIMITED,
         )
         .is_err()
     {
@@ -187,8 +186,7 @@ fn smoke_memory_sparse_anonymous_metadata_preserves_offsets() -> TestResult {
                 phys: Vec::new().into(),
             },
             false,
-            u64::MAX,
-            false,
+            crate::MremapLimits::UNLIMITED,
         )
         .is_err()
         || aspace
@@ -200,8 +198,7 @@ fn smoke_memory_sparse_anonymous_metadata_preserves_offsets() -> TestResult {
                     phys: Vec::new().into(),
                 },
                 false,
-                u64::MAX,
-                false,
+                crate::MremapLimits::UNLIMITED,
             )
             .is_err()
     {
@@ -451,8 +448,7 @@ fn smoke_memory_anonymous_merge_respects_provenance() -> TestResult {
                     phys: vec![PhysAddr::new(0)].into(),
                 },
                 false,
-                u64::MAX,
-                false,
+                crate::MremapLimits::UNLIMITED,
             )
             .is_err()
     {
@@ -1801,6 +1797,70 @@ fn smoke_aarch64_paging_scatter_and_range_unmap() -> TestResult {
 }
 #[cfg(all(target_arch = "aarch64", feature = "kernel-test"))]
 kernel_test_in!("memory", smoke_aarch64_paging_scatter_and_range_unmap);
+
+/// Freeing an empty page table retires what CPUs cached of the walk to it. The
+/// invalidation of the leaves alone is a last-level one and does not.
+#[cfg(all(target_arch = "aarch64", feature = "kernel-test"))]
+fn smoke_aarch64_freed_page_table_is_out_of_the_walk_caches() -> TestResult {
+    use crate::aarch64::paging::{
+        __all_level_tlbi_for_test, free_empty_pt, free_user_ttbr0_tree, map_4kb, translate,
+        unmap_4kb, PageTable, PtFlags,
+    };
+    use crate::{alloc_frame, FrameAllocError, PhysAddr, VirtAddr};
+
+    let root = match alloc_frame() {
+        Ok(frame) => frame.start_address(),
+        Err(FrameAllocError::Uninitialised) => {
+            return TestResult::Skip("frame allocator not initialised")
+        }
+        Err(_) => return TestResult::Fail("alloc_frame failed"),
+    };
+    // SAFETY: the fresh frame is exclusively owned and direct-map reachable.
+    unsafe { core::ptr::write_bytes(root.kernel_mut_ptr::<PageTable>(), 0, 1) };
+    let va = VirtAddr::new(0x5a7b_0000);
+    let backing = PhysAddr::new(0x1236_0000);
+    let flags = PtFlags::AP_RW_EL0 | PtFlags::UXN | PtFlags::PXN;
+    let run = || -> Result<(), &'static str> {
+        // Twice: the second round builds its tables from the frames that the
+        // first gave back, or from others.
+        for _ in 0..2 {
+            // SAFETY: this test exclusively owns the root, no CPU installs it,
+            // and the synthetic backing is never dereferenced.
+            unsafe { map_4kb(root, va, backing, flags) }.map_err(|_| "map failed")?;
+            // SAFETY: as above.
+            if unsafe { free_empty_pt(root, va) } {
+                return Err("a page table with a leaf in it was freed");
+            }
+            // SAFETY: as above.
+            unsafe { unmap_4kb(root, va) }.map_err(|_| "unmap failed")?;
+            let before = __all_level_tlbi_for_test();
+            // SAFETY: as above; its only leaf is gone.
+            if !unsafe { free_empty_pt(root, va) } {
+                return Err("an empty page table was kept");
+            }
+            if __all_level_tlbi_for_test() == before {
+                return Err("a page table was freed with its walk still cached");
+            }
+            // SAFETY: as above.
+            if unsafe { translate(root, va) }.is_some() {
+                return Err("the freed range still translates");
+            }
+        }
+        Ok(())
+    };
+    let result = run();
+    // SAFETY: no CPU has ever installed this isolated root.
+    unsafe { free_user_ttbr0_tree(root) };
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(message) => TestResult::Fail(message),
+    }
+}
+#[cfg(all(target_arch = "aarch64", feature = "kernel-test"))]
+kernel_test_in!(
+    "memory",
+    smoke_aarch64_freed_page_table_is_out_of_the_walk_caches
+);
 
 #[cfg(all(target_arch = "aarch64", feature = "kernel-test"))]
 fn smoke_aarch64_paging_root_locks_are_sharded() -> TestResult {
@@ -4567,8 +4627,7 @@ fn smoke_memory_anonymous_mmap_reuses_holes_and_honours_hints() -> TestResult {
         VirtAddr::new(0),
         4096,
         false,
-        u64::MAX,
-        false,
+        crate::MremapLimits::UNLIMITED,
     ) {
         Ok(base) => base,
         Err(_) => return TestResult::Fail("initial anonymous placement failed"),
@@ -4587,8 +4646,7 @@ fn smoke_memory_anonymous_mmap_reuses_holes_and_honours_hints() -> TestResult {
         VirtAddr::new(0),
         4096,
         false,
-        u64::MAX,
-        false,
+        crate::MremapLimits::UNLIMITED,
     ) {
         Ok(base) => base,
         Err(_) => return TestResult::Fail("anonymous hole reuse failed"),
@@ -4603,8 +4661,7 @@ fn smoke_memory_anonymous_mmap_reuses_holes_and_honours_hints() -> TestResult {
         occupied_hint,
         4096,
         false,
-        u64::MAX,
-        false,
+        crate::MremapLimits::UNLIMITED,
     ) {
         Ok(base) => base,
         Err(_) => return TestResult::Fail("occupied-hint fallback placement failed"),
@@ -4621,8 +4678,7 @@ fn smoke_memory_anonymous_mmap_reuses_holes_and_honours_hints() -> TestResult {
         VirtAddr::new(0),
         4096,
         false,
-        u64::MAX,
-        false,
+        crate::MremapLimits::UNLIMITED,
     ) {
         Ok(base) => base,
         Err(_) => return TestResult::Fail("high-water anonymous placement failed"),
@@ -4657,8 +4713,7 @@ fn smoke_memory_anonymous_mmap_reuses_holes_and_honours_hints() -> TestResult {
         VirtAddr::new(unaligned_hint),
         4096,
         false,
-        u64::MAX,
-        false,
+        crate::MremapLimits::UNLIMITED,
     ) {
         Ok(base) => base,
         Err(_) => return TestResult::Fail("hinted anonymous placement failed"),
@@ -9095,8 +9150,7 @@ fn smoke_memory_private_anonymous_reservation_is_sparse() -> TestResult {
                 phys: Vec::new().into(),
             },
             false,
-            u64::MAX,
-            false,
+            crate::MremapLimits::UNLIMITED,
         )
         .is_err()
     {
@@ -19212,8 +19266,7 @@ fn smoke_memory_sparse_backing_fork_split_move_discard() -> TestResult {
                     phys: RegionBacking::new(),
                 },
                 false,
-                u64::MAX,
-                false,
+                crate::MremapLimits::UNLIMITED,
             )
             .map_err(|_| "sparse map failed")?;
         for index in [FAR, 5, 64] {

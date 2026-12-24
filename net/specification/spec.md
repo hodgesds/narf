@@ -633,7 +633,10 @@ lease. Drivers release leases only after terminal DD or a proven quiescence.
 Direct queue claims exclude competing software claims on that interface.
 Both the native `AF_BYPASS` capability/ring contract and the Linux `AF_XDP`
 user-UMEM + shared `mmap` ring layout (`XDP_PGOFF_*`, `XDP_MMAP_OFFSETS`,
-`XDP_STATISTICS`) are supported, alongside `NETLINK_ROUTE` `tc` (`taprio`,
+`XDP_STATISTICS`) are supported. The RX ring page is writable by
+the program, so `recv` uses an entry of it only if it names a whole frame of the
+UMEM and at most one frame of bytes, and counts and skips any other. They exist
+alongside `NETLINK_ROUTE` `tc` (`taprio`,
 `cbs`, `etf`, offloaded `mqprio`) and `NETLINK_GENERIC` `ethtool` MAC Merge (`ETHTOOL_MSG_MM_*`).
 
 
@@ -1809,6 +1812,17 @@ socket's pending-reply queue and readiness state under its own lock; it never
 holds a registry lock while waking a waiter. This permits unrelated echo flows
 to complete concurrently on distinct RX CPUs while retaining namespace-safe
 lookup when a flow moves between NIC queues.
+`icmp_sock::icmp_echo_open()` / `icmp_echo_open_in(ns)` return `None` when
+every identifier of the namespace is held (`ping_get_port`); identifier 0 is
+never given out. The socket ABI reports that as `EADDRINUSE` from bind(2) and
+`EAGAIN` from the automatic bind of connect(2) and the send calls. An echo
+socket keeps no record of its requests: any Echo Reply that carries its
+identifier is queued with the address that sent it, charged to the socket's
+receive buffer (`IcmpEchoSocket::set_rcvbuf`, from `SO_RCVBUF`), and dropped
+when the queued replies have reached that size (`sock_queue_rcv_skb`).
+`icmp_echo_poll_reply(sock, seq)` takes one reply's payload;
+`icmp_echo_recv_reply` / `_meta` return its sequence number, source and
+payload.
 `icmp_sock::icmp_echo_send_with(.., EchoSendOpts { src, oif })` is
 `ping_v4_sendmsg`'s routing: with an `oif` (SO_BINDTODEVICE, else
 IP_UNICAST_IF) only that device's routes count and its neighbour table
@@ -1850,8 +1864,12 @@ No IPv4 output path waits for ARP (Linux `neigh_output` /
 `__neigh_event_send`). `tcp_stack::neigh_output_in(ns, nexthop, len, cont)`
 runs the send continuation `cont` with the MAC at once on a cache hit; on a
 miss it queues `cont` on the neighbour (`arp_cache::queue_pending`, at most
-`arp_cache::UNRES_QLEN_BYTES` = 212992 bytes per neighbour, oldest dropped
-first and never run) and starts resolution. A new send after FAILED starts a
+`arp_cache::UNRES_QLEN_BYTES` = 212992 bytes per neighbour, each frame
+charged with its `skb->truesize` share, oldest dropped first and never run)
+and starts resolution. At most `arp_cache::GC_THRESH3` = 1024 neighbours hold
+a queue at once, machine-wide: one more ends the resolution of the neighbour
+that has waited longest and drops its queue, and `queue_pending` returns that
+neighbour to its caller. A new send after FAILED starts a
 fresh probe cycle, shared by subsequent sends on the same device.
 An ARP reply runs the queued continuations with the MAC
 (`neigh_resolved`); the neighbour timer `neigh_tick` (in the net timer pump)
@@ -1908,12 +1926,11 @@ gateway. TCP active opens, UDP and ICMP echo requests use the route's preferred
 source unless the caller supplies a source address. An echo reply to a local
 unicast address uses the address that received the request. ARP solicitation
 prefers an address on the egress interface that covers the next hop.
-A UDP send to an unresolved next hop retains the complete post-netfilter
-frame in a namespace/interface/neighbor-scoped bounded queue, starts ARP, and
-reports success without blocking. Learning the neighbor MAC patches and
-transmits every matching queued frame after releasing the queue lock. The
-queue is bounded to 256 packets and 1 MiB; overflow is `UdpError::QueueFull`
-and the Linux socket ABI reports `ENOBUFS`. Interface unregister, interface
+A UDP send to an unresolved next hop queues each complete post-netfilter
+frame on that neighbour through `neigh_output_on`, as the other protocols do,
+and reports success without blocking. Learning the neighbor MAC patches and
+transmits every queued frame after releasing the queue lock. A frame the full
+queue drops is not reported to the sender. Interface unregister, interface
 movement between network namespaces, and network namespace teardown discard
 their pending frames; resolution giving up discards them too.
 ICMP errors quoting a UDP datagram reach sockets bound to the exact source
@@ -3078,13 +3095,13 @@ name `bond%d`, driver info "bonding" 5.4.0, carrier off, no address until
 `IFLA_ADDRESS` or the first slave). `IFLA_INFO_DATA` (`bonding::parse_data`,
 `bond_policy`) holds `IFLA_BOND_MODE`, `IFLA_BOND_MIIMON`,
 `IFLA_BOND_ACTIVE_SLAVE`, `IFLA_BOND_PRIMARY`,
-`IFLA_BOND_XMIT_HASH_POLICY`, `IFLA_BOND_RESEND_IGMP` and
-`IFLA_BOND_MIN_LINKS`; options for machinery that does not exist (ARP
-monitoring, LACP parameters, peer notifiers, up/down delays) are
--EOPNOTSUPP except at their no-op defaults, and modes `802.3ad` /
-`balance-tlb` / `balance-alb` are -EOPNOTSUPP (no LACP or load/ARP
-balancing yet; an out-of-range mode is -EINVAL). A mode change needs the
-bond down with no slaves (-EBUSY otherwise).
+`IFLA_BOND_XMIT_HASH_POLICY`, `IFLA_BOND_RESEND_IGMP`,
+`IFLA_BOND_MIN_LINKS`, and the delay, peer notifier, `fail_over_mac` and
+LACP rate / selection options, which are stored and reported. All seven
+modes are accepted; an out-of-range mode is -EINVAL. ARP monitoring
+(except at its off defaults), `use_carrier` 0 and any attribute not
+listed in `parse_data` are -EOPNOTSUPP. A mode change needs the bond down
+with no slaves (-EBUSY otherwise).
 
 - Enslave / release (`bonding::enslave` / `release_slave`, from
   `IFLA_MASTER` in `RTM_NEWLINK` / `RTM_SETLINK`; index 0 is `nomaster`,
@@ -3115,10 +3132,13 @@ bond down with no slaves (-EBUSY otherwise).
   `RTM_DELLINK` releases every slave, then unregisters.
 - `ip -d link show`: `bond_fill_info` (`IFLA_BOND_MODE`, `ACTIVE_SLAVE`,
   `MIIMON`, `PRIMARY`, `XMIT_HASH_POLICY`, `RESEND_IGMP`, `MIN_LINKS`,
-  and the fixed defaults of the unimplemented options).
-- Not yet: sysfs `bonding/*` and `/sys/class/net/bonding_masters`,
-  `/proc/net/bonding/<dev>`, ARP monitoring, `fail_over_mac`, peer
-  notifiers, 802.3ad/tlb/alb (remainder of #4060).
+  the stored delay, peer notifier, `fail_over_mac` and LACP options, and
+  the off defaults of ARP monitoring).
+- Not yet: ARP monitoring, and a timer for `bond_tick` (periodic LACPDUs,
+  up/down delays) and peer notifications after failover (remainder of
+  #4060). An 802.3ad bond therefore spreads its traffic by hash and records
+  the partner, but sends no LACPDU, so a switch that waits for one does not
+  aggregate its ports.
 
 ### Dummy devices (`dummy`, Linux `drivers/net/dummy.c`)
 
@@ -3134,6 +3154,16 @@ nothing is ever received. `RTM_DELLINK` unregisters the device. Not yet:
 registry), `IFLA_CARRIER` changes (no `ndo_change_carrier` hook), and
 the `numdummies` module parameter (remainder of #4078, with the
 veth/bridge/macvlan/vxlan kinds).
+
+Bridge and VXLAN forwarding tables age: an address not seen for
+`IFLA_BR_AGEING_TIME` / `IFLA_VXLAN_AGEING` (300 s) leaves within 10 s after
+that; entries an administrator added stay. `IFLA_BR_FDB_MAX_LEARNED` limits
+what a bridge learns (`IFLA_BR_FDB_N_LEARNED` reports the count) and
+`IFLA_VXLAN_LIMIT` all entries of a VXLAN device (`-ENOSPC` when adding past
+it); both default to 0, no limit, as on Linux. All tables together learn at
+most 2^20 addresses; further ones are flooded. A bridge keeps 4096 multicast
+groups (`BR_MULTICAST_DEFAULT_HASH_MAX`), whose memberships expire after
+260 s; one more group turns snooping off.
 
 ### TUN/TAP devices (`tun_pi`, Linux `drivers/net/tun.c`)
 
@@ -3176,7 +3206,11 @@ padding, broadcast modes, `SOL_CAN_ISOTP` options) and
 `CAN_J1939` (static and NAME-claimed addressing, bind/connect/
 filter/promisc, TP BAM/RTS-CTS and ETP transport, `SOL_CAN_J1939`
 options), all with Linux delivery semantics and one shared
-protocol timer (`can::tick`). The in-tree controller is Bosch M_CAN
+protocol timer (`can::tick`). A J1939 clear-to-send for packet 0 cancels the
+transfer: the peer gets an abort with reason 5 (`J1939_XTP_ABORT_FAULT`) and
+the sender's socket `ENOTRECOVERABLE`. A socket holds one J1939 receive session
+per address pair and transport, a later request-to-send replacing the earlier
+(`j1939_session_match`). The in-tree controller is Bosch M_CAN
 (`drivers/net/src/m_can.rs`, DT `bosch,m_can`).
 
 ### WireGuard devices (`wireguard`, Linux `drivers/net/wireguard`)
@@ -3780,18 +3814,21 @@ References (public-only, all IETF documents):
   A unicast cache miss installs an `Incomplete` NDP entry and emits a Neighbor
   Solicitation to the target's solicited-node multicast address with IPv6 hop
   limit 255; repeated sends do not flood duplicate solicitations while that
-  resolution is pending. The complete UDP segment is retained in a bounded,
-  namespace-keyed queue and emitted when the Neighbor Advertisement updates
-  the cache; queue exhaustion returns `ENOBUFS` rather than reporting a
-  datagram as sent and dropping it.
+  resolution is pending. The complete UDP segment is retained on that
+  neighbour's queue and emitted when the Neighbor Advertisement updates the
+  cache. The queues have the limits of the IPv4 ones
+  (`arp_cache::UNRES_QLEN_BYTES` per neighbour, oldest packet dropped first and
+  not reported to the sender; `arp_cache::GC_THRESH3` neighbours). A neighbour
+  that has not answered within 3 s loses its queue and its `Incomplete` entry
+  by the next IPv6 packet that has to wait, or by the neighbour table's
+  periodic collection.
 - `ipv6_stack::send_icmp6_in` is the ICMPv6 transmit entry point
   (`#1536`): it resolves the link-layer destination (RFC 2464 §7
   multicast mapping for ff00::/8, neighbor-cache lookup otherwise),
   stamps the RFC 4443 §2.3 pseudo-header checksum, and emits the
   Ethernet + IPv6 frame through the interface's device path. A unicast
-  cache miss queues the complete message in a bounded,
-  namespace-keyed pending queue (same shape as the UDP one) and
-  solicits the neighbor; `neighbor_resolved` flushes it when the NA
+  cache miss queues the complete message on the neighbour's queue (the one
+  its UDP segments wait in) and solicits the neighbor; `neighbor_resolved` flushes it when the NA
   arrives. Typed wrappers: `send_echo_request_in` (RFC 4443 §4.1),
   `send_ns_in` (RFC 4861 §7.2.2), `send_unsolicited_na[_in]` — one
   unsolicited NA per Preferred/Deprecated address to ff02::1, Solicited

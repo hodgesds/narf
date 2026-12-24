@@ -309,6 +309,15 @@ impl Drop for Restore {
     }
 }
 
+/// Run executor rounds until `done`, for at most two seconds. A task may be
+/// queued behind others, so a fixed number of rounds is not enough.
+fn poll_until(mut done: impl FnMut() -> bool) {
+    let end = narf_scheduler::narf_time::monotonic_ns() + 2_000_000_000;
+    while !done() && narf_scheduler::narf_time::monotonic_ns() < end {
+        narf_scheduler::poll_one_round();
+    }
+}
+
 fn native_router_defers_only_successful_empty_admission() -> TestResult {
     if FAMILIES.lock().iter().any(|family| family.id == ID) {
         return TestResult::Fail("reserved deferred-test family already registered");
@@ -362,17 +371,12 @@ fn native_router_defers_only_successful_empty_admission() -> TestResult {
     {
         return TestResult::Fail("deferred native dispatch emitted an early ACK");
     }
-    narf_scheduler::poll_one_round();
+    poll_until(|| receipt.polls.load(Ordering::Acquire) != 0);
     if receipt.polls.load(Ordering::Acquire) == 0 || !sink.messages.lock().is_empty() {
         return TestResult::Fail("native deferred task did not remain pending at its receipt");
     }
     receipt.ready.store(true, Ordering::Release);
-    for _ in 0..16 {
-        narf_scheduler::poll_one_round();
-        if !sink.messages.lock().is_empty() {
-            break;
-        }
-    }
+    poll_until(|| !sink.messages.lock().is_empty() && receipt.drops.load(Ordering::Acquire) != 0);
     if sink.messages.lock().len() != 1 || receipt.drops.load(Ordering::Acquire) != 1 {
         return TestResult::Fail("native deferred task lost its terminal ACK");
     }
@@ -388,12 +392,7 @@ fn native_router_defers_only_successful_empty_admission() -> TestResult {
         return TestResult::Fail("native result-bearing dispatch returned an early cookie");
     }
     receipt.ready.store(true, Ordering::Release);
-    for _ in 0..16 {
-        narf_scheduler::poll_one_round();
-        if sink.messages.lock().len() == 2 {
-            break;
-        }
-    }
+    poll_until(|| sink.messages.lock().len() == 2 && receipt.drops.load(Ordering::Acquire) != 0);
     let messages = sink.messages.lock();
     if messages.len() != 2
         || messages[0][4..6] != ID.to_ne_bytes()

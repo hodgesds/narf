@@ -1439,6 +1439,8 @@ pub struct UserNamespace {
     /// The owner's counts in the parent namespace, and the owner's limits when
     /// the namespace was made.
     above: Option<Arc<crate::ucounts::Above>>,
+    /// The owner's count of it (`ns->ucounts`), for what a task makes.
+    _held: Option<crate::ucounts::Holding>,
     /// The keyrings that it keeps for its users.
     keyrings: crate::keyring::NsKeyrings,
     inner: IrqSafeSpinLock<UserInner>,
@@ -1485,6 +1487,7 @@ impl UserNamespace {
             owner_gid: 0,
             parent_could_setfcap: true,
             above: None,
+            _held: None,
             keyrings: crate::keyring::NsKeyrings::new(),
             inner: IrqSafeSpinLock::new(UserInner {
                 uid_map: alloc::vec![IdMapEntry {
@@ -1517,31 +1520,40 @@ impl UserNamespace {
     /// translates to the overflow id, which is the Linux behaviour and
     /// is the safe default (an unconfigured ns has no host authority).
     pub fn new_child(parent: Arc<UserNamespace>, owner_uid: u32) -> Arc<Self> {
-        let limits = crate::ucounts::NO_LIMITS;
-        Self::new_child_with_credentials(parent, owner_uid, owner_uid, false, limits)
+        let above = crate::ucounts::Above {
+            owner: parent.ucounts_of(owner_uid),
+            limits: crate::ucounts::NO_LIMITS,
+        };
+        Self::new_owned_child(parent, (owner_uid, owner_uid), false, above, None)
     }
 
-    /// `create_user_ns()` with the creator's current credential context.
-    pub(crate) fn new_child_with_credentials(
+    /// What the host uid `uid` has in this namespace.
+    fn ucounts_of(&self, uid: u32) -> crate::ucounts::Ucounts {
+        let key = if self.is_initial() { 0 } else { self.id };
+        crate::ucounts::Ucounts::of(key, uid, self.above())
+    }
+
+    /// The end of `create_user_ns()`: the namespace, for the owner's host uid
+    /// and gid.
+    fn new_owned_child(
         parent: Arc<UserNamespace>,
-        owner_uid: u32,
-        owner_gid: u32,
+        (owner_uid, owner_gid): (u32, u32),
         parent_could_setfcap: bool,
-        limits: crate::ucounts::Limits,
+        above: crate::ucounts::Above,
+        held: Option<crate::ucounts::Holding>,
     ) -> Arc<Self> {
         // A user namespace's owner is its PARENT (`user_ns->parent`), which
         // is what makes the ownership chain walkable.
         let parent_id = parent.id();
         let setgroups_allowed = parent.setgroups_allowed();
-        let key = if parent.is_initial() { 0 } else { parent_id };
-        let owner = crate::ucounts::Ucounts::of(key, owner_uid, parent.above());
         let ns = Arc::new(Self {
             id: alloc_ns_id(),
             parent: Some(parent),
             owner_uid,
             owner_gid,
             parent_could_setfcap,
-            above: Some(Arc::new(crate::ucounts::Above { owner, limits })),
+            above: Some(Arc::new(above)),
+            _held: held,
             keyrings: crate::keyring::NsKeyrings::new(),
             inner: IrqSafeSpinLock::new(UserInner {
                 setgroups_allowed,
@@ -2014,23 +2026,49 @@ pub fn user_ns_of(task: u64) -> Option<Arc<UserNamespace>> {
     crate::cred::read(task, |cred| cred.user_ns.clone())
 }
 
-/// `create_user_ns` — a child of `task`'s user namespace, owned by the host
-/// ids given. Joining it is the caller's `set_cred_user_ns`.
-pub(crate) fn new_child_user_ns(
-    task: u64,
-    owner_host_uid: u32,
-    owner_host_gid: u32,
-) -> Arc<UserNamespace> {
+/// `create_user_ns` — a child of `task`'s user namespace, owned by its effective
+/// ids. Joining it is the caller's `set_cred_user_ns`.
+///
+/// ```text
+/// ret = -ENOSPC;
+/// if (parent_ns->level > 32)                       goto fail;
+/// ucounts = inc_user_namespaces(parent_ns, owner);
+/// if (!ucounts)                                    goto fail;
+/// ret = -EPERM;
+/// if (!kuid_has_mapping(parent_ns, owner) ||
+///     !kgid_has_mapping(parent_ns, group))         goto fail_dec;
+/// ```
+///
+/// The errno is positive.
+pub(crate) fn new_child_user_ns(task: u64) -> Result<Arc<UserNamespace>, i64> {
     let parent = current_user_ns(task);
+    if !userns_depth_admissible(parent.level()) {
+        return Err(crate::errno::ENOSPC);
+    }
+    let ids = crate::cred::read(task, |cred| cred.ids);
+    let owner = parent.ucounts_of(ids.euid);
+    let held = owner
+        .hold(crate::ucounts::Held::UserNamespaces)
+        .ok_or(crate::errno::ENOSPC)?;
+    if parent.translate_uid_from_host(ids.euid).is_none()
+        || parent.translate_gid_from_host(ids.egid).is_none()
+    {
+        return Err(crate::errno::EPERM);
+    }
     let parent_could_setfcap =
         crate::handlers::task_ns_capable(task, &parent, crate::handlers::CAP_SETFCAP);
-    UserNamespace::new_child_with_credentials(
+    let above = crate::ucounts::Above {
+        owner,
+        limits: crate::handlers::user_ns_limits(task),
+    };
+    let ids = (ids.euid, ids.egid);
+    Ok(UserNamespace::new_owned_child(
         parent,
-        owner_host_uid,
-        owner_host_gid,
+        ids,
         parent_could_setfcap,
-        crate::handlers::user_ns_limits(task),
-    )
+        above,
+        Some(held),
+    ))
 }
 
 /// Put `task` in `ns` and leave its capabilities alone, which no system call
@@ -2507,12 +2545,12 @@ pub fn max_namespaces_write_verdict(
     }
 }
 
-/// User-namespace nesting depth limit (Linux `USERNS_MAX_DEPTH`):
-/// creation beyond depth 32 is refused `-EUSERS`.
+/// The level of the deepest user namespace that may have children
+/// (`create_user_ns`: `if (parent_ns->level > 32)`, -ENOSPC).
 pub const USERNS_MAX_DEPTH: u32 = 32;
 
 pub const fn userns_depth_admissible(parent_depth: u32) -> bool {
-    parent_depth < USERNS_MAX_DEPTH
+    parent_depth <= USERNS_MAX_DEPTH
 }
 
 #[cfg(test)]
@@ -2576,7 +2614,7 @@ mod wave3_ns_ucount_tests {
 
     #[test]
     fn depth_limit() {
-        assert!(userns_depth_admissible(31));
-        assert!(!userns_depth_admissible(32));
+        assert!(userns_depth_admissible(32));
+        assert!(!userns_depth_admissible(33));
     }
 }

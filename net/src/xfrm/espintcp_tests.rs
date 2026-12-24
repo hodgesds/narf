@@ -155,6 +155,12 @@ fn tcp_sa(ns: u64, spi: u32, src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16)
 }
 
 fn traffic(a: &Side, b: &Side, ta: u32, tb: u32, aport: u16) -> R {
+    // `TCP_NODELAY`: the small sends below must not wait for an ACK that the
+    // other end delays.
+    check!(
+        crate::tcp::core::setsockopt_int(ta, crate::tcp::core::TCP_NODELAY, 1).is_ok(),
+        "TCP_NODELAY"
+    );
     // Attach both ends (`setsockopt(TCP_ULP, "espintcp")`).
     check!(espintcp::attach(a.ns, ta).is_ok(), "attach A");
     check!(espintcp::attach(b.ns, tb).is_ok(), "attach B");

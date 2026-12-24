@@ -518,25 +518,45 @@ impl XdpSocket {
 
     /// Pop one RX entry from the shared `mmap` RX ring (used when `recv` is
     /// called on an `mmap`-enabled socket).
+    ///
+    /// The page is mapped writable, so an entry is read back like one of the
+    /// TX ring: it must name a whole frame of the UMEM and no more bytes than
+    /// one frame holds. Any other is counted and skipped, and one call looks
+    /// at no more entries than the ring has.
     pub fn pop_rx_mmap(&self) -> Option<UmemSlot> {
         let page = self.rx_page.as_ref()?;
         let (prod_atom, cons_atom, _flags, desc_base) = Self::ring_header(page);
         let entries = self.rx_entries.load(Ordering::Acquire).max(1);
         let mask = entries - 1;
-        let prod = prod_atom.load(Ordering::Acquire);
-        let cons = cons_atom.load(Ordering::Relaxed);
-        if cons == prod {
-            return None;
+        let frame_size = self.umem.frame_size();
+        for _ in 0..entries {
+            let prod = prod_atom.load(Ordering::Acquire);
+            let cons = cons_atom.load(Ordering::Relaxed);
+            if cons == prod {
+                return None;
+            }
+            let idx = (cons & mask) as usize;
+            // SAFETY: `idx < 64` and `384 + 64 * 16 <= 4096`.
+            let desc = unsafe { core::ptr::read_volatile((desc_base as *const XdpDesc).add(idx)) };
+            cons_atom.store(cons.wrapping_add(1), Ordering::Release);
+            let frame_idx = u32::try_from(desc.addr / u64::from(frame_size))
+                .ok()
+                .filter(|&frame| self.umem.frame_in_bounds(frame));
+            match frame_idx {
+                Some(frame_idx)
+                    if desc.addr % u64::from(frame_size) == 0 && desc.len <= frame_size =>
+                {
+                    return Some(UmemSlot {
+                        frame_idx,
+                        len: desc.len,
+                    });
+                }
+                _ => {
+                    self.rx_invalid_descs.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
-        let idx = (cons & mask) as usize;
-        // SAFETY: `idx < 64` and `384 + 64 * 16 <= 4096`.
-        let desc = unsafe { core::ptr::read_volatile((desc_base as *const XdpDesc).add(idx)) };
-        cons_atom.store(cons.wrapping_add(1), Ordering::Release);
-        let frame_idx = (desc.addr / u64::from(self.umem.frame_size())) as u32;
-        Some(UmemSlot {
-            frame_idx,
-            len: desc.len,
-        })
+        None
     }
 
     /// Kernel-side: pop a TX entry the daemon queued. Used by the
@@ -743,4 +763,71 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/bypass", smoke_xdp_socket_stays_in_its_net_namespace);
+
+    /// Only an RX entry that names a frame of the UMEM, and no more bytes than
+    /// it holds, comes back from the shared ring page.
+    fn smoke_xdp_rx_ring_entry_is_checked_when_read_back() -> TestResult {
+        let umem = match Umem::register(8192, 2048) {
+            Ok(u) => u,
+            Err(_) => return TestResult::Skip("Umem::register NoMemory (no DMA in test env)"),
+        };
+        let parts = XdpSocket::create(umem);
+        let socket = &parts.socket;
+        let Some(page) = socket.rx_page.as_ref() else {
+            return TestResult::Skip("no memory for the RX ring page");
+        };
+        let (prod, _, _, descs) = XdpSocket::ring_header(page);
+        let entry = |addr, len| XdpDesc {
+            addr,
+            len,
+            options: 0,
+        };
+        let entries = [
+            entry(0, 2049),
+            entry(0, u32::MAX),
+            entry(8192, 64),
+            // Frame 2^32, which must not wrap to frame 0.
+            entry(1 << 43, 64),
+            entry(2048, 2048),
+        ];
+        for (idx, desc) in entries.into_iter().enumerate() {
+            // SAFETY: `idx < 64`, so the entry lies in the ring page this
+            // test's socket owns.
+            unsafe { core::ptr::write_volatile((descs as *mut XdpDesc).add(idx), desc) };
+        }
+        prod.store(entries.len() as u32, Ordering::Release);
+        let want = Some(UmemSlot {
+            frame_idx: 1,
+            len: 2048,
+        });
+        if socket.pop_rx_mmap() != want {
+            return TestResult::Fail("the one valid RX entry was not the one returned");
+        }
+        if socket.statistics().rx_invalid_descs != 4 {
+            return TestResult::Fail("invalid RX entries were not counted");
+        }
+        if socket.pop_rx_mmap().is_some() {
+            return TestResult::Fail("an empty RX ring returned an entry");
+        }
+        // A producer index far ahead of the consumer: a bounded look, and
+        // nothing invalid returned.
+        for idx in 0..XDP_RING_N {
+            // SAFETY: `idx < 64`, as above.
+            unsafe {
+                core::ptr::write_volatile((descs as *mut XdpDesc).add(idx), entry(1, 64));
+            }
+        }
+        prod.store(u32::MAX, Ordering::Release);
+        if socket.pop_rx_mmap().is_some() {
+            return TestResult::Fail("an unaligned RX entry was returned");
+        }
+        if socket.statistics().rx_invalid_descs != 4 + XDP_RING_N as u64 {
+            return TestResult::Fail("one read looked at more entries than the ring has");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "net/bypass",
+        smoke_xdp_rx_ring_entry_is_checked_when_read_back
+    );
 }

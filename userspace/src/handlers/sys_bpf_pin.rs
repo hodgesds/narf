@@ -29,12 +29,11 @@
 //! while no fd is open frees it. A `Weak` in the pin would break the first
 //! half; a pin that never dropped would break the second.
 //!
-//! No new privilege gate lives here. `sys_bpf`'s [`super::task_may_load_bpf`]
-//! already refuses the whole syscall to an unprivileged task, and adding a
-//! second, weaker check at this command would be a way *around* that one rather
-//! than a reinforcement of it. Nothing here mints a capability either: the
-//! filesystem's own mount authority is what created the bpffs mount, long
-//! before this handler sees a path.
+//! `sys_bpf`'s gate refuses the whole syscall to an unprivileged task. Within
+//! it a pin is a file: making one needs write permission on its directory
+//! (`vfs_mkobj` -> `may_create`), and opening one needs what the access asked
+//! for needs of its mode, owner and capabilities (`bpf_obj_do_get` ->
+//! `path_permission`). A pin is the `fsuid`'s who made it, mode 0600.
 //!
 //! ## Errnos, and where Linux puts them
 //!
@@ -46,7 +45,9 @@
 //! | a parent path component is missing        | ENOENT  | `user_path_create` |
 //! | the target directory is not bpffs         | EPERM   | `bpf_obj_do_pin` |
 //! | the name is already taken (`PIN`)         | EEXIST  | `user_path_create` |
+//! | the directory may not be written (`PIN`)  | EACCES  | `may_create` |
 //! | the path is not a pin (`GET`)             | EACCES  | `bpf_inode_type` |
+//! | the pin's mode refuses the access (`GET`) | EACCES  | `path_permission` |
 //! | the path does not exist (`GET`)           | ENOENT  | `user_path_at` |
 //! | reserved `file_flags` / stray `path_fd`   | EINVAL  | `CHECK_ATTR` |
 //! | relative path + bad `path_fd`              | EBADF   | `user_path_at` |
@@ -56,10 +57,9 @@
 //! `EEXIST` *before* the "is this bpffs?" check, so pinning onto an existing
 //! name in a tmpfs directory is `EEXIST` there and `EPERM` here. Reproducing
 //! Linux's order would mean a generic existence probe running ahead of the
-//! bpffs downcast — and that probe would then be the thing producing `EEXIST`
-//! for the ordinary case too, leaving `BpfDir::pin_object`'s own duplicate
-//! check untested behind it. The order below keeps exactly one producer of
-//! `EEXIST`.
+//! bpffs downcast. In bpffs the name is looked up before the directory's
+//! permission is asked for, as there; `BpfDir::pin_object` checks it once more
+//! for a pin made in between.
 
 #[allow(unused_imports)]
 use super::*;
@@ -247,7 +247,16 @@ pub(crate) fn bpf_obj_pin(attr_uptr: u64, size: usize) -> i64 {
 
     // `pin_object` takes a strong reference; the fd keeps its own. This clone
     // IS the pin's reference — the object now outlives `close(fd)`.
-    match with_bpf_parent(&path, |dir, leaf| dir.pin_object(leaf, Arc::clone(&ops))) {
+    let made = with_bpf_parent(&path, |dir, leaf| {
+        // `filename_create` looks the name up before `vfs_mkobj` asks for the
+        // permission to make it.
+        if dir.has_entry(leaf) {
+            return Err(-EEXIST);
+        }
+        may_create_in(dir, current_task_id())
+            .map(|()| dir.pin_object(leaf, Arc::clone(&ops), current_fs_ids()))
+    });
+    match made.and_then(core::convert::identity) {
         Ok(Ok(_pin)) => 0,
         Ok(Err(narf_filesystem::FsError::Busy)) => -EEXIST,
         // An empty / `.` / `..` / slash-bearing leaf. `resolve_parent_absolute`
@@ -290,10 +299,8 @@ pub(crate) fn bpf_obj_get(attr_uptr: u64, size: usize) -> i64 {
     // which is not a BPF object is `EACCES` (`bpf_inode_type`). Collapsing them
     // would make a loader's probe for a pin indistinguishable from a probe that
     // landed on a directory.
-    let obj = match with_bpf_parent(&path, |dir, leaf| {
-        (dir.pinned_object(leaf), dir.has_entry(leaf))
-    }) {
-        Ok((Some(obj), _)) => obj,
+    let pin = match with_bpf_parent(&path, |dir, leaf| (dir.pin(leaf), dir.has_entry(leaf))) {
+        Ok((Some(pin), _)) => pin,
         // Present but not a pin (a bpffs subdirectory).
         Ok((None, true)) => return -EACCES,
         Ok((None, false)) => return -ENOENT,
@@ -305,6 +312,14 @@ pub(crate) fn bpf_obj_get(attr_uptr: u64, size: usize) -> i64 {
         }
         Err(e) => return e,
     };
+    // `path_permission(&path, ACC_MODE(flags))`: `bpf_get_file_flag` makes the
+    // access O_RDWR where neither flag is given.
+    let want_read = file_flags & BPF_F_WRONLY == 0;
+    let want_write = file_flags & BPF_F_RDONLY == 0;
+    if let Err(errno) = may_open_inode(current_task_id(), &*pin, want_read, want_write) {
+        return -errno;
+    }
+    let obj = pin.object();
 
     // A pin holds the object, not the access mode of the fd that created it.
     // Reopening a map therefore gets a fresh `MapFile` with this call's mode.

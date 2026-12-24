@@ -676,6 +676,13 @@ pub fn register_fb0(node: Arc<dyn FileOps>) {
     *FB0_NODE.lock() = Some(node);
 }
 
+/// Test hook: another `/dev/fb0` file node, or none. Returns the one before, for
+/// the case to put back.
+#[doc(hidden)]
+pub fn __test_swap_fb0(node: Option<Arc<dyn FileOps>>) -> Option<Arc<dyn FileOps>> {
+    core::mem::replace(&mut *FB0_NODE.lock(), node)
+}
+
 // Driver families share one typed registry; these wrappers preserve the
 // existing driver-facing API while new drivers register a DeviceProvider.
 mod providers;

@@ -1084,6 +1084,7 @@ fn tc_class_pfifo_head_drop_and_bfifo() -> TestResult {
     let sent = [send(&dev, 4, 0), send(&dev, 8, 0), send(&dev, 12, 0)];
     let stats = q0.qdisc_stats();
     let _ = q0.wake();
+    q0.run_wakeups();
     let posted = nic.posted.lock().clone();
     // `bfifo` on the same class, then a `change` of its byte limit.
     let rb = tc(
@@ -1109,6 +1110,7 @@ fn tc_class_pfifo_head_drop_and_bfifo() -> TestResult {
     let bsent = [send(&dev, 4, 0), send(&dev, 8, 0), send(&dev, 12, 0)];
     let bstats = q0.qdisc_stats();
     let _ = q0.wake();
+    q0.run_wakeups();
     iface::unregister(&name);
     kt_assert_eq!(r, 0);
     kt_assert!(kind == QdiscKind::PfifoHeadDrop && limit == 2);
@@ -1691,7 +1693,6 @@ fn skb_router() -> (Arc<QdiscNic>, alloc::string::String) {
     crate::netfilter::__reset_all_for_test();
     narf_lib::sysctl::ipv4::__reset_for_test();
     crate::ip_forward::__reset_redirect_log_for_test();
-    crate::udp_sock::__reset_pending_udp4_for_test();
     let (nic, _, name) = setup("txskb%d");
     iface::set_link_state(&name, true);
     iface::set_iface_ipv4_fields(&name, SKB_LOCAL, SKB_GW);
@@ -1913,7 +1914,9 @@ kernel_test_in!("net/tx-skb", tx_skb_info_reaches_the_send_hook);
 /// `skb->priority` to queue selection.
 fn tx_skb_ping_carries_priority() -> TestResult {
     let (nic, name) = skb_router();
-    let sock = crate::icmp_sock::icmp_echo_open_in(0);
+    let Some(sock) = crate::icmp_sock::icmp_echo_open_in(0) else {
+        return TestResult::Fail("no free echo identifier");
+    };
     let sent = crate::icmp_sock::icmp_echo_send_with(
         &sock,
         SKB_PEER,

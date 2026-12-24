@@ -19,6 +19,8 @@ static PUBLISH_BARRIER_SEQUENCES: core::sync::atomic::AtomicU64 =
 static TLBI_BARRIER_SEQUENCES: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 #[cfg(feature = "kernel-test")]
+static ALL_LEVEL_TLBI: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "kernel-test")]
 static RANGE_L3_WALKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(feature = "kernel-test")]
 static TEARDOWN_DETACHED_L1S: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -35,6 +37,13 @@ pub fn __batch_barrier_counts_for_test() -> (u64, u64) {
         PUBLISH_BARRIER_SEQUENCES.load(Ordering::Relaxed),
         TLBI_BARRIER_SEQUENCES.load(Ordering::Relaxed),
     )
+}
+
+/// Number of invalidations that reached cached table walks, not only leaves.
+#[cfg(feature = "kernel-test")]
+#[doc(hidden)]
+pub fn __all_level_tlbi_for_test() -> u64 {
+    ALL_LEVEL_TLBI.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Number of upper-level walks performed by contiguous range helpers. One
@@ -453,6 +462,8 @@ pub unsafe fn tlb_invalidate_va_all_asids_inner_shareable(virt: VirtAddr) {
     use core::sync::atomic::{compiler_fence, Ordering};
 
     compiler_fence(Ordering::SeqCst);
+    #[cfg(feature = "kernel-test")]
+    ALL_LEVEL_TLBI.fetch_add(1, Ordering::Relaxed);
     // SAFETY: TLBI at EL1 is always legal; the VA field is
     // bits [43:0] of the operand (shifted-down by 12).
     // SAFETY: Valid memory or trusted environment
@@ -462,11 +473,19 @@ pub unsafe fn tlb_invalidate_va_all_asids_inner_shareable(virt: VirtAddr) {
             "tlbi vaae1is, {a}",
             "dsb ish",
             "isb",
-            a = in(reg) (virt.as_u64() >> 12),
+            a = in(reg) tlbi_va_operand(virt),
             options(nostack, preserves_flags),
         );
     }
     compiler_fence(Ordering::SeqCst);
+}
+
+/// The operand of an all-ASID `TLBI VA*` for `virt`: VA[55:12] in bits [43:0].
+/// The bits above are zero (Linux `__TLBI_VADDR`): bits [47:44] are the TTL field
+/// of FEAT_TTL, where the sign bits of a kernel address would name a wrong
+/// granule, and an entry of another granule need not be invalidated.
+fn tlbi_va_operand(virt: VirtAddr) -> u64 {
+    (virt.as_u64() >> 12) & ((1 << 44) - 1)
 }
 
 /// Invalidate a contiguous 4 KiB run for every ASID with one barrier pair.
@@ -489,7 +508,7 @@ unsafe fn tlb_invalidate_4kb_range_all_asids_inner_shareable(base: VirtAddr, pag
     // page-aligned by the caller and encoded shifted down by 12.
     unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
     for page in 0..pages {
-        let va_page = (base.as_u64() >> 12) + page;
+        let va_page = tlbi_va_operand(VirtAddr::new(base.as_u64() + page * 4096));
         // SAFETY: as above — unconditional EL1 TLBI over a page-aligned VA.
         unsafe {
             asm!(
@@ -1516,8 +1535,9 @@ pub unsafe fn protect_4kb(root: PhysAddr, virt: VirtAddr, flags: PtFlags) -> Res
 ///
 /// # Safety
 /// `root` must be the live kernel root. The caller MUST have already unmapped
-/// every valid leaf in this L3 with a broadcast TLBI (as `unmap_4kb` does), so
-/// no CPU can walk the freed table frame after it is reused.
+/// every valid leaf in this L3 with a broadcast TLBI (as `unmap_4kb` does). That
+/// is a last-level one; what CPUs cached of the walk to the L3 is retired here,
+/// before the table frame is freed (Linux `pmd_free_pte_page`).
 pub unsafe fn free_empty_pt(root: PhysAddr, virt: VirtAddr) -> bool {
     let _guard = pt_lock_for(root).lock();
     let idx = WalkIndices::from_virt(virt);
@@ -1549,12 +1569,10 @@ pub unsafe fn free_empty_pt(root: PhysAddr, virt: VirtAddr) -> bool {
     if l3.entries.iter().any(|e| e.is_valid()) {
         return false;
     }
-    // Detach and free the now-empty L3. The caller's per-leaf broadcast TLBIs
-    // already invalidated the walk caches covering this range.
+    // Detach the now-empty L3. It is freed below, after the invalidation.
     l2.entries[idx.l2] = PageTableEntry::EMPTY;
-    crate::frame::__pagetable_unregister(l3_phys.raw());
-    crate::frame::free_frame(crate::frame::PhysFrame::new(l3_phys));
-    // Cascade: if that emptied the L2 too, free it and clear its L1 entry. Stop
+    let mut detached = [Some(l3_phys), None];
+    // Cascade: if that emptied the L2 too, detach it from its L1 entry. Stop
     // at the L1 — it is the reserved L0 slot's shared child and must persist.
     //
     // The L2's own address comes from `l1e` — the entry in its PARENT that
@@ -1568,10 +1586,19 @@ pub unsafe fn free_empty_pt(root: PhysAddr, virt: VirtAddr) -> bool {
     // canary of 0x0 (`ensure_next_table` zeroes a fresh table) with a lone
     // page-table descriptor at offset 0 of the block's page.
     if !l2.entries.iter().any(|e| e.is_valid()) {
-        let l2_phys = l1e.addr();
         l1.entries[idx.l1] = PageTableEntry::EMPTY;
-        crate::frame::__pagetable_unregister(l2_phys.raw());
-        crate::frame::free_frame(crate::frame::PhysFrame::new(l2_phys));
+        detached[1] = Some(l1e.addr());
+    }
+    // The callers' per-leaf TLBIs left cached table descriptors alone, and a
+    // walker may have cached them again until just now. This one covers every
+    // level of the walk to `virt`, which is the walk to both tables, on every
+    // CPU: nothing reads the frames as tables when it is done.
+    // SAFETY: the descriptors were cleared above; the helper orders the stores
+    // before the TLBI.
+    unsafe { tlb_invalidate_va_all_asids_inner_shareable(virt) };
+    for table in detached.into_iter().flatten() {
+        crate::frame::__pagetable_unregister(table.raw());
+        crate::frame::free_frame(crate::frame::PhysFrame::new(table));
     }
     true
 }

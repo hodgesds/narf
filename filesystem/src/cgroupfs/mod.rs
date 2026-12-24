@@ -66,7 +66,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
 use crate::{
-    DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat, POLL_IN, POLL_PRI,
+    simple_xattr, DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat, POLL_IN,
+    POLL_PRI,
 };
 
 pub use controller::{register_controller, Controller, ControllerState};
@@ -283,6 +284,9 @@ pub struct Cgroup {
     /// fixing `set_owners` alone did not clear it. Absent entry = the
     /// kind-derived default from `stat()`.
     file_modes: IrqSafeSpinLock<BTreeMap<u64, u16>>,
+    /// The extended attributes of the directory and of its files, by inode
+    /// (`kernfs_iattrs::xattrs`). They go with the cgroup.
+    xattrs: IrqSafeSpinLock<BTreeMap<u64, simple_xattr::Attrs>>,
     /// `cgroup->bpf`: per-attach-type state that another subsystem hangs on
     /// this cgroup (BPF cgroup programs). Opaque here because cgroupfs sits
     /// below the BPF crate; dropped with the cgroup, as Linux's
@@ -331,6 +335,7 @@ impl Cgroup {
             file_owners: IrqSafeSpinLock::new(BTreeMap::new()),
             mode: IrqSafeSpinLock::new(0o755),
             file_modes: IrqSafeSpinLock::new(BTreeMap::new()),
+            xattrs: IrqSafeSpinLock::new(BTreeMap::new()),
             attachments: IrqSafeSpinLock::new(BTreeMap::new()),
         })
     }
@@ -374,6 +379,7 @@ impl Cgroup {
             file_owners: IrqSafeSpinLock::new(BTreeMap::new()),
             mode: IrqSafeSpinLock::new(0o755),
             file_modes: IrqSafeSpinLock::new(BTreeMap::new()),
+            xattrs: IrqSafeSpinLock::new(BTreeMap::new()),
             attachments: IrqSafeSpinLock::new(BTreeMap::new()),
         })
     }
@@ -413,6 +419,39 @@ impl Cgroup {
             Some(owner) => owner,
             None => *self.owner.lock(),
         }
+    }
+
+    /// `kernfs_xattr_set`, for the directory or file whose inode is `ino`.
+    fn set_xattr(&self, ino: u64, name: &str, value: &[u8], flags: u32) -> Result<(), FsError> {
+        let value = value.to_vec();
+        let mut xattrs = self.xattrs.lock();
+        let old = simple_xattr::set(xattrs.entry(ino).or_default(), name, value, flags)?;
+        drop(xattrs);
+        drop(old);
+        Ok(())
+    }
+
+    /// `kernfs_xattr_get`.
+    fn xattr(&self, ino: u64, name: &str) -> Result<Vec<u8>, FsError> {
+        let xattrs = self.xattrs.lock();
+        let value = xattrs.get(&ino).and_then(|attrs| attrs.get(name)).cloned();
+        value.ok_or(FsError::NotFound)
+    }
+
+    /// `kernfs_iop_listxattr`.
+    fn xattr_names(&self, ino: u64) -> Vec<u8> {
+        let xattrs = self.xattrs.lock();
+        xattrs
+            .get(&ino)
+            .map(simple_xattr::names)
+            .unwrap_or_default()
+    }
+
+    fn remove_xattr(&self, ino: u64, name: &str) -> Result<(), FsError> {
+        let mut xattrs = self.xattrs.lock();
+        let old = xattrs.get_mut(&ino).and_then(|attrs| attrs.remove(name));
+        drop(xattrs);
+        old.map(drop).ok_or(FsError::NotFound)
     }
 
     /// The parent cgroup, `None` for the root.
@@ -2722,6 +2761,26 @@ impl FileOps for CgroupAttrFile {
         Box::pin(async { Ok(()) })
     }
 
+    fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], flags: u32) -> FsFuture<'a, ()> {
+        let set = self.cg.set_xattr(self.ino, name, value, flags);
+        Box::pin(async move { set })
+    }
+
+    fn get_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, Vec<u8>> {
+        let value = self.cg.xattr(self.ino, name);
+        Box::pin(async move { value })
+    }
+
+    fn list_xattr<'a>(&'a self) -> FsFuture<'a, Vec<u8>> {
+        let names = self.cg.xattr_names(self.ino);
+        Box::pin(async move { Ok(names) })
+    }
+
+    fn remove_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
+        let removed = self.cg.remove_xattr(self.ino, name);
+        Box::pin(async move { removed })
+    }
+
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -2990,6 +3049,28 @@ impl DirOps for CgroupDir {
     fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
         *self.cg.mode.lock() = perms & 0o7777;
         Box::pin(async { Ok(()) })
+    }
+
+    // systemd keeps what it knows of a unit here (`trusted.invocation_id`,
+    // `user.delegate`).
+    fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], flags: u32) -> FsFuture<'a, ()> {
+        let set = self.cg.set_xattr(self.cg.ino, name, value, flags);
+        Box::pin(async move { set })
+    }
+
+    fn get_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, Vec<u8>> {
+        let value = self.cg.xattr(self.cg.ino, name);
+        Box::pin(async move { value })
+    }
+
+    fn list_xattr<'a>(&'a self) -> FsFuture<'a, Vec<u8>> {
+        let names = self.cg.xattr_names(self.cg.ino);
+        Box::pin(async move { Ok(names) })
+    }
+
+    fn remove_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
+        let removed = self.cg.remove_xattr(self.cg.ino, name);
+        Box::pin(async move { removed })
     }
 
     fn ino(&self) -> u64 {

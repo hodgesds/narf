@@ -98,12 +98,14 @@ mod dma_pin_tests;
 mod guard_tests;
 mod hugetlb_tests;
 mod ksm_tests;
+mod map_count_tests;
 mod may_prot_tests;
 mod memtype_tests;
 mod mmu_notifier_tests;
 mod page_monitor_tests;
 mod pageattr_tests;
 mod remote_access_tests;
+mod shared_object_tests;
 // Drives the swap-out kernel-test seam, which exists only with this feature.
 #[cfg(feature = "kernel-test")]
 mod swap_order_tests;
@@ -113,12 +115,12 @@ mod tests;
 pub use address_space::{
     install_address_space_drop_hook, install_address_space_fork_hook,
     install_file_batch_fault_hook, install_file_fault_hook, install_shared_frame_hooks,
-    install_shared_page_write_hooks, pagemap, with_address_space_shared_mapping_transaction,
-    with_shared_mapping_transaction, AddressSpace, AddressSpaceError, BrkUpdateResult, ClearRefs,
-    FileFaultError, FixedRelocationError, FutureLockPolicy, HugeRegion, MappingReceipt,
-    MemSizeStats, MmUser, MmapPlacement, MremapLimits, NumaRegionSnapshot, PageView, Region,
-    RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode, StackGrowthLimits,
-    ZapOutcome,
+    install_shared_page_write_hooks, max_map_count, pagemap, set_max_map_count,
+    with_address_space_shared_mapping_transaction, with_shared_mapping_transaction, AddressSpace,
+    AddressSpaceError, BrkUpdateResult, ClearRefs, FileFaultError, FixedRelocationError,
+    FutureLockPolicy, HugeRegion, MappingReceipt, MemSizeStats, MmUser, MmapPlacement,
+    MremapLimits, NumaRegionSnapshot, PageView, Region, RegionMetadata, RegionPerms, RemoteAccess,
+    RemoteBuf, SharedMremapMode, StackGrowthLimits, ZapOutcome, DEFAULT_MAX_MAP_COUNT,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
 
@@ -150,7 +152,7 @@ pub use domain_state::{restore_domain_state, save_domain_state, DomainSavedState
 pub use cgroup_charge::{
     __charge_pid_for_test, install_cgroup_charge_hook, install_cgroup_pid_provider,
     install_hugetlb_charge_hooks, install_page_charge_hooks, install_page_stat_hook,
-    memcg_oom_requests, MemcgId, MemcgPageKind,
+    memcg_oom_requests, KernelCharge, MemcgId, MemcgPageKind,
 };
 
 /// Per-arch offset that maps a physical RAM address to its

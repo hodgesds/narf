@@ -806,11 +806,7 @@ impl SocketFile {
             // A send refused before `__ip6_append_data` queued it gives its
             // key back.
             if let (Err(e), Some(req)) = (&sent, tstamp) {
-                if !matches!(
-                    e,
-                    narf_net::ipv6_stack::Udp6SendError::QueueFull
-                        | narf_net::ipv6_stack::Udp6SendError::NeighborPending
-                ) {
+                if !matches!(e, narf_net::ipv6_stack::Udp6SendError::NeighborPending) {
                     req.abort(&sockc);
                 }
             }
@@ -829,9 +825,6 @@ impl SocketFile {
                 }
                 Err(narf_net::ipv6_stack::Udp6SendError::NoSourceAddress) => {
                     SocketOpResult::Err(SockError::AddrNotAvail)
-                }
-                Err(narf_net::ipv6_stack::Udp6SendError::QueueFull) => {
-                    SocketOpResult::Err(SockError::NoBufs)
                 }
                 Err(_) => SocketOpResult::Err(SockError::NetUnreach),
             };
@@ -1030,9 +1023,6 @@ impl SocketFile {
             }
             Err(narf_net::ipv6_stack::Udp6SendError::NoSourceAddress) => {
                 SocketOpResult::Err(SockError::AddrNotAvail)
-            }
-            Err(narf_net::ipv6_stack::Udp6SendError::QueueFull) => {
-                SocketOpResult::Err(SockError::NoBufs)
             }
             Err(_) => SocketOpResult::Err(SockError::NetUnreach),
         }

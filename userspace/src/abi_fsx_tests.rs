@@ -2124,6 +2124,97 @@ kernel_test_in!(
     smoke_abi_fsx_setuid_exec_under_unprivileged_tracer
 );
 
+/// `check_unsafe_exec`: a set-user-ID program does not get its owner's identity
+/// while another process shares the caller's root, working directory and umask
+/// (`LSM_UNSAFE_SHARE`). The caller's threads are no such process: they are gone
+/// when the program starts.
+///
+/// As under a tracer, the exec is `secureexec` either way.
+fn smoke_abi_fsx_setuid_exec_with_a_shared_fs() -> TestResult {
+    const CALLER: u32 = 1810;
+    const THREAD: u64 = FAKE_TASK + 11;
+    const OTHER: u64 = FAKE_TASK + 12;
+    with_memfs("/abi-shfs", "abi-shfs", &[("prog", b"\x7fELF")], || {
+        for (sharer, want_euid, msg) in [
+            (None, 0, "a set-user-ID exec did not raise euid"),
+            (
+                Some(THREAD),
+                0,
+                "a thread of the caller suppressed a set-user-ID transition",
+            ),
+            (
+                Some(OTHER),
+                CALLER,
+                "a set-user-ID exec raised euid with a root and directory that another process has",
+            ),
+        ] {
+            stage_root_owned(b"/abi-shfs/prog\0", 0o4755)?;
+            drop_to(CALLER, CALLER)?;
+            crate::handlers::register_task_to_pid(THREAD, FAKE_TASK);
+            if let Some(sharer) = sharer {
+                crate::handlers::fs_fork(FAKE_TASK, sharer, true);
+            }
+            let secure = crate::handlers::__test_exec_credentials(FAKE_TASK, "/abi-shfs/prog");
+            if let Some(sharer) = sharer {
+                crate::handlers::__test_fs_release(sharer);
+            }
+            crate::handlers::__test_forget_task_pid(THREAD);
+            let ids = current_resuid();
+            creds_reset();
+            let (_, euid, _) = ids?;
+            if euid != want_euid {
+                return Err(msg);
+            }
+            if !secure {
+                return Err("a set-user-ID exec did not set AT_SECURE");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_setuid_exec_with_a_shared_fs);
+
+/// `copy_fs`: while an exec is under way, whose program was told apart from
+/// those that share their root, clone(CLONE_FS) makes no process that shares it
+/// (-EAGAIN). One with its own copy it does make, and either after the exec.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_fsx_clone_fs_during_an_exec() -> TestResult {
+    const CLONE_FS: u64 = 0x200;
+    const SIGCHLD: u64 = 17;
+    with_setup(|| {
+        install_test_address_space()?;
+        narf_scheduler::__reset_queues_for_test();
+        // The users of the caller's fs_struct while the child is one, if any.
+        let clone = |flags: u64| {
+            let pid = call(Syscall::Clone.raw(), a1(flags | SIGCHLD, 0)).unwrap_or(i64::MIN);
+            if pid <= 0 {
+                return Err(pid);
+            }
+            let users = crate::handlers::__test_fs_users(FAKE_TASK);
+            let child = crate::handlers::pid_to_task_raw(pid as u64).unwrap_or(pid as u64);
+            crate::handlers::__test_fs_release(child);
+            let _ = crate::task::release_task(child);
+            narf_scheduler::__reset_queues_for_test();
+            Ok(users)
+        };
+        let exec = crate::handlers::FsExec::begin(FAKE_TASK);
+        let (shared, copied) = (clone(CLONE_FS), clone(0));
+        drop(exec);
+        if shared != Err(EAGAIN) {
+            return Err("clone(CLONE_FS) during an exec: want -EAGAIN");
+        }
+        if copied != Ok(1) {
+            return Err("an exec under way refused a clone without CLONE_FS");
+        }
+        if clone(CLONE_FS) != Ok(2) {
+            return Err("clone(CLONE_FS) after an exec did not share");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("syscall_abi", smoke_abi_fsx_clone_fs_during_an_exec);
+
 /// Writing to a file strips its set-user-ID bit.
 ///
 /// `vfs_write` -> `file_remove_privs` -> `setattr_should_drop_suidgid`:
@@ -3173,9 +3264,8 @@ kernel_test_in!("syscall_abi", smoke_abi_fsx_lremovexattr_neg);
 // ── f*xattr variants (fd-keyed) ───────────────────────────────────────
 //
 // arg0 is an fd, not a path. xattr_fd_key resolves it through fd_path_of,
-// which returns Some(anon_inode:[Type]) for any open fd and None for an
-// unknown fd → EBADF. The fd-keyed store is separate from the path-keyed
-// one (a documented NARF limitation), so set/get round-trip on the SAME fd.
+// which returns a path or anon_inode:[Type] for any open fd and None for an
+// unknown fd → EBADF. A file without a path has its attributes itself.
 
 fn smoke_abi_fsx_fsetxattr_pos() -> TestResult {
     with_memfs("/abi", "abi", &[("f", b"hi")], || {

@@ -320,6 +320,34 @@ kernel_test_in!(
     "drivers/wireless/ath9k/periodic",
     smoke_ar9285_periodic_actual_ani_pa_nf_load_and_twenty_minute_restart
 );
+/// Traffic can keep the ring busy for longer than a noise measurement may take.
+/// The one that finished meanwhile counts at the next idle step.
+fn late_noise() -> Result<(), &'static str> {
+    let (h, _) = profile(true);
+    advance(&h, 1_000_000)?;
+    advance(&h, 1_000_100)?;
+    advance(&h, 30_000_000)?;
+    let busy = h.model.registers.borrow()[&0x9860] & 2 != 0;
+    check!(busy, "long calibration did not start a noise measurement");
+    advance(&h, h.model.now.get() + 500_000)?;
+    let trace = { h.model.periodic.borrow().trace.clone() };
+    let loaded = trace.iter().any(|&(register, value)| {
+        register == 0x9864 && value & 511 == ((-115i32 as u32) << 1 & 511)
+    });
+    check!(
+        loaded && h.device.link_up(),
+        "a finished noise measurement timed out because it was read late"
+    );
+    upload(&h, b"live station after a late noise measurement")
+}
+fn smoke_ar9285_periodic_noise_measurement_counts_after_long_traffic() -> TestResult {
+    let _policy = crate::ath9k::ht::tests::Policy::install();
+    verdict(late_noise)
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/periodic",
+    smoke_ar9285_periodic_noise_measurement_counts_after_long_traffic
+);
 
 fn negative() -> Result<(), &'static str> {
     {

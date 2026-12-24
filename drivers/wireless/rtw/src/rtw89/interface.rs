@@ -12,6 +12,7 @@ use super::{
 };
 use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::task::{Poll, Waker};
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use narf_wireless::{
@@ -100,6 +101,10 @@ pub(super) struct Device<I: Io> {
     environment: Arc<dyn Environment>,
     admission: Admission,
     rings: Mutex<Rings>,
+    /// Held from taking a batch of received frames until all are delivered.
+    receive_turn: Mutex<()>,
+    /// The worker, while another caller has that turn.
+    receive_waiting: IrqSafeSpinLock<Option<Waker>>,
     name: String,
     local: [u8; 6],
     published: AtomicBool,
@@ -397,6 +402,8 @@ impl<I: Io + 'static> Device<I> {
                 pending: None,
                 backlog: Default::default(),
             }),
+            receive_turn: Mutex::new(()),
+            receive_waiting: IrqSafeSpinLock::new(None),
             name: name.into(),
             local,
             published: AtomicBool::new(false),
@@ -481,6 +488,39 @@ impl<I: Io + 'static> Device<I> {
     pub(super) fn line(&self) -> &Arc<super::irq::Line> {
         &self.line
     }
+    /// Wait until no caller delivers received frames. An uplink frame that the
+    /// stack sends from a delivery fails while the retained owner is locked, so
+    /// the worker stays off that lock until then.
+    async fn receive_free(&self) {
+        core::future::poll_fn(|cx| {
+            if !self.receive_turn.is_locked() {
+                return Poll::Ready(());
+            }
+            *self.receive_waiting.lock() = Some(cx.waker().clone());
+            // `receive_pass` wakes after it gave up the turn: it finds the waker,
+            // or the turn is free here.
+            if self.receive_turn.is_locked() {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+    }
+    /// The last step delivered frames or left input behind, or another caller
+    /// took the turn since and may do so. Linux `rtw89_pci_napi_poll` likewise
+    /// stays scheduled, with its interrupts off, for as long as a poll uses its
+    /// budget.
+    fn receive_busy(&self, delivered: bool) -> bool {
+        !self.closed()
+            && (delivered
+                || self.receive_turn.is_locked()
+                || self
+                    .lifecycle
+                    .retained
+                    .try_lock()
+                    .is_some_and(|owner| owner.as_ref().is_some_and(|o| o.station_receive_left())))
+    }
     /// One worker period: drain, then sleep until an MSI/TX kick or the
     /// mode's fallback period.
     pub(super) async fn service_once(&self) {
@@ -508,13 +548,30 @@ impl<I: Io + 'static> Device<I> {
                     .await;
             return;
         }
+        // Bounded: a socket wait can take the turn again and again.
+        let _ = narf_time::timeout(
+            narf_time::Deadline::after_ms(IRQ_FALLBACK_MS),
+            self.receive_free(),
+        )
+        .await;
         // Line movement is a scheduling hint. Actual original source/native
         // work decides whether RF wake is necessary; own consumed DONE MSIs
         // must not force a wake/enter cycle.
         let sleeping = self.sleep_service(false, false).await;
         if !sleeping {
-            self.drain();
+            let Some(delivered) = self.receive_pass() else {
+                // Another caller was faster. The next period waits for it, then
+                // works on what it left.
+                self.apply_edca().await;
+                return;
+            };
             self.apply_edca().await;
+            if self.receive_busy(delivered) {
+                // Input that is still in the ring, or came during delivery,
+                // may raise no line movement after the sample below.
+                narf_scheduler::yield_now().await;
+                return;
+            }
         }
         let mut sleeping = self.sleep_service(true, false).await;
         // Receipt baseline follows own awaited transition work, then a final
@@ -1028,6 +1085,14 @@ impl<I: Io + 'static> Device<I> {
         if self.ap_selected() {
             return self.ap_drain();
         }
+        self.receive_pass().unwrap_or(false)
+    }
+    /// One step and its delivery; true if it delivered frames. `None` while
+    /// another caller is at it: a socket wait pumps receive too, also on another
+    /// CPU than the worker. One caller at a time takes a batch and delivers it,
+    /// as NAPI has one poller, or a later batch could overtake an earlier one.
+    fn receive_pass(&self) -> Option<bool> {
+        let turn = self.receive_turn.try_lock()?;
         let frames = self.progress();
         let progressed = !frames.is_empty();
         // All retained-owner/ring/admission guards have dropped before the
@@ -1038,7 +1103,12 @@ impl<I: Io + 'static> Device<I> {
             };
             narf_net::iface::on_rx_frame_from(&self.name, &mut frame);
         }
-        progressed
+        drop(turn);
+        let waiting = self.receive_waiting.lock().take();
+        if let Some(worker) = waiting {
+            worker.wake();
+        }
+        Some(progressed)
     }
     fn begin_delivery(&self) -> Option<Delivery<'_, I>> {
         let _metadata = self.metadata.lock();

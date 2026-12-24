@@ -622,6 +622,13 @@ kernel_test_in!(
     "drivers/wireless/rtw88/rx_ba/rtl8822c",
     smoke_rtw8822ce_rx_ba_receive_backlog_keeps_the_connection
 );
+fn smoke_rtw8822ce_rx_ba_controls_wait_for_the_data_ahead() -> TestResult {
+    result(crate::rtw88::rx_ba_tests::controls_behind_data::<Case>)
+}
+kernel_test_in!(
+    "drivers/wireless/rtw88/rx_ba/rtl8822c",
+    smoke_rtw8822ce_rx_ba_controls_wait_for_the_data_ahead
+);
 fn smoke_rtw8822ce_rx_ba_held_success_ccx_capture_and_peer_delba() -> TestResult {
     result(crate::rtw88::rx_ba_tests::receipt_and_delba::<Case>)
 }

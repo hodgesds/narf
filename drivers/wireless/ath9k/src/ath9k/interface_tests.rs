@@ -156,6 +156,181 @@ impl Drop for Harness {
         narf_net::iface::unregister(self.device.name());
     }
 }
+static DELIVERED: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+/// A receive handler that drains again, as a socket wait on another CPU can
+/// while the worker still delivers its batch.
+fn second_caller(name: &str, frame: &mut [u8]) {
+    if name.starts_with("ar9-native") {
+        DELIVERED.lock().push(frame.to_vec());
+        drain();
+    }
+}
+/// A second caller does not deliver a later batch into the middle of this one.
+fn smoke_ar9285_two_receive_callers_deliver_in_order() -> TestResult {
+    let h = Harness::new(false);
+    h.join();
+    h.pump();
+    let mut expected = Vec::new();
+    for n in 0..96u8 {
+        let frame = udp_ipv4(
+            h.plan.station,
+            AP,
+            h.plan.server_ip,
+            h.plan.lease_ip,
+            7,
+            49152,
+            &[n],
+        );
+        let wire = h.peer.lock().downlink(&frame).unwrap();
+        if n == 0 {
+            h.model.inject(&wire, 0).unwrap();
+        } else {
+            h.model.air.borrow_mut().push_back(wire);
+        }
+        expected.push(frame);
+    }
+    DELIVERED.lock().clear();
+    narf_net::iface::install_rx_handler(second_caller);
+    while h.device.drain() {}
+    narf_net::iface::install_rx_handler(narf_net::tcp_stack::rx_handler);
+    if core::mem::take(&mut *DELIVERED.lock()) != expected {
+        return TestResult::Fail("a later batch was delivered before the end of an earlier one");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/device",
+    smoke_ar9285_two_receive_callers_deliver_in_order
+);
+type User = core::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+/// A transmit or a control request on another CPU can use the radio while a
+/// batch is delivered. The rest of the batch waits for it and stays in order.
+fn smoke_ar9285_receive_batch_waits_for_a_radio_in_use() -> TestResult {
+    let h = Harness::new(false);
+    h.join();
+    h.pump();
+    let mut expected = Vec::new();
+    for n in 0..24u8 {
+        let frame = udp_ipv4(
+            h.plan.station,
+            AP,
+            h.plan.server_ip,
+            h.plan.lease_ip,
+            7,
+            49152,
+            &[n],
+        );
+        let wire = h.peer.lock().downlink(&frame).unwrap();
+        if n == 0 {
+            h.model.inject(&wire, 0).unwrap();
+        } else {
+            h.model.air.borrow_mut().push_back(wire);
+        }
+        expected.push(frame);
+    }
+    let user = Arc::new(IrqSafeSpinLock::new(None::<User>));
+    let slot = user.clone();
+    let device = h.device.clone();
+    let calls = core::sync::atomic::AtomicUsize::new(0);
+    *h.device.receive_hook.lock() = Some(Arc::new(move |at| {
+        if at != ReceivePoint::BeforeCallbackAdmission || calls.fetch_add(1, Ordering::AcqRel) != 3
+        {
+            return;
+        }
+        let device = device.clone();
+        let mut busy: User = Box::pin(async move {
+            let _radio = device.radio.lock().await;
+            core::future::pending::<()>().await;
+        });
+        let _ = busy.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        *slot.lock() = Some(busy);
+    }));
+    DELIVERED.lock().clear();
+    narf_net::iface::install_rx_handler(second_caller);
+    let first = h.device.service();
+    let held = h.device.service();
+    let early = DELIVERED.lock().len();
+    *h.device.receive_hook.lock() = None;
+    let busy = user.lock().take();
+    drop(busy);
+    while h.device.drain() {}
+    narf_net::iface::install_rx_handler(narf_net::tcp_stack::rx_handler);
+    let delivered = core::mem::take(&mut *DELIVERED.lock());
+    if (first, held, early) != (Some(true), Some(false), 3) {
+        return TestResult::Fail("the radio in use did not stop the delivery");
+    }
+    if delivered != expected || !h.device.link_up() {
+        return TestResult::Fail("a radio in use lost or reordered received frames");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/device",
+    smoke_ar9285_receive_batch_waits_for_a_radio_in_use
+);
+struct Wakes(AtomicU64);
+impl alloc::task::Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+}
+static WAITING: IrqSafeSpinLock<Option<(User, Arc<Wakes>)>> = IrqSafeSpinLock::new(None);
+/// A receive handler that does what the worker does when it loses the turn.
+fn worker_beside(name: &str, _: &mut [u8]) {
+    if !name.starts_with("ar9-native") || WAITING.lock().is_some() {
+        return;
+    }
+    let Some(device) = ACTIVE_TEST.lock().clone() else {
+        return;
+    };
+    if device.service().is_some() {
+        return;
+    }
+    let mut worker: User = Box::pin(async move { device.receive_free().await });
+    let wakes = Arc::new(Wakes(AtomicU64::new(0)));
+    let waker = Waker::from(wakes.clone());
+    let polled = worker.as_mut().poll(&mut Context::from_waker(&waker));
+    if polled.is_pending() && wakes.0.load(Ordering::Acquire) == 0 {
+        *WAITING.lock() = Some((worker, wakes));
+    }
+}
+/// A worker that loses the turn sleeps until the other caller is done.
+fn smoke_ar9285_worker_waits_for_another_receive_caller() -> TestResult {
+    let h = Harness::new(false);
+    h.join();
+    h.pump();
+    let frame = udp_ipv4(
+        h.plan.station,
+        AP,
+        h.plan.server_ip,
+        h.plan.lease_ip,
+        7,
+        49152,
+        b"one",
+    );
+    let wire = h.peer.lock().downlink(&frame).unwrap();
+    h.model.inject(&wire, 0).unwrap();
+    WAITING.lock().take();
+    narf_net::iface::install_rx_handler(worker_beside);
+    h.device.drain();
+    narf_net::iface::install_rx_handler(narf_net::tcp_stack::rx_handler);
+    let Some((mut worker, wakes)) = WAITING.lock().take() else {
+        return TestResult::Fail("the worker did not wait for the other caller");
+    };
+    if wakes.0.load(Ordering::Acquire) != 1
+        || worker
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    {
+        return TestResult::Fail("the end of the delivery did not wake the worker");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/device",
+    smoke_ar9285_worker_waits_for_another_receive_caller
+);
 fn composition(protected: bool) -> TestResult {
     composition_mode(protected, false)
 }
@@ -940,7 +1115,9 @@ fn smoke_ar9285_ht20_native_reentrant_aggregate_rekey_epoch_and_ordinary_tx_cred
                 return;
             }
             // Actual stack callback must own none of the driver/radio/ring/
-            // publication locks and can synchronously queue host TX+drain.
+            // publication locks. It can synchronously queue host TX, and a
+            // control request can run a step meanwhile. A nested `drain` does
+            // nothing, because this batch still holds the turn.
             if target.device.radio.try_lock().is_none()
                 || target.device.rings.state.try_lock().is_none()
                 || target.device.publication.try_lock().is_none()
@@ -968,13 +1145,13 @@ fn smoke_ar9285_ht20_native_reentrant_aggregate_rekey_epoch_and_ordinary_tx_cred
                 {
                     valid.store(false, Ordering::Release);
                 }
-                target.device.drain();
+                let _ = target.device.progress();
             } else {
                 target.peer.lock().hold_group = mode == 1;
                 target.model.inject(&group, 0).unwrap();
-                target.device.drain();
+                let _ = target.device.progress();
                 if mode == 2 {
-                    target.device.drain();
+                    let _ = target.device.progress();
                 }
             }
         }));

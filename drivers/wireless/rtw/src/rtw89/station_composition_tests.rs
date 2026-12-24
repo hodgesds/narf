@@ -12,6 +12,8 @@ mod fragment_tests;
 mod htc_tests;
 #[path = "station_multi_tests.rs"]
 mod multi_tests;
+#[path = "station_receive_tests.rs"]
+mod receive_tests;
 use crate::rtw89::{interface::Device, station::Environment, station_lifecycle::Lifecycle};
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::{

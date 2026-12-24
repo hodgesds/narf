@@ -45,6 +45,7 @@ mod inet_dgram;
 mod inet_port;
 mod inet_raw;
 mod ktls;
+mod scm;
 mod sockmap;
 #[cfg(feature = "kernel-test")]
 mod sockmap_tests;
@@ -67,6 +68,7 @@ pub use pfkey::{AF_KEY, PF_KEY_V2};
 pub use proc_sockets::{
     raw4_snapshot_in, raw6_snapshot_in, tcp4_loopback_snapshot_in, tcp6_loopback_snapshot_in,
 };
+pub(crate) use scm::{collect_if_needed, note_close, ScmRightsFile};
 pub use sockopt::{igmp6_snapshot_in, igmp_snapshot_in};
 pub use sockopt::{timeo_ns, SockOptExt};
 pub(crate) use tstamp::{ErrQueueEntry, SendTsCmsg};
@@ -1982,76 +1984,6 @@ pub fn deliver_wire_datagram(
     }
 }
 
-/// Open-file state transported by `SCM_RIGHTS`.
-///
-/// Descriptor flags such as `FD_CLOEXEC` belong to the sender's fd slot and
-/// are intentionally not carried. File status flags belong to the open file
-/// description and therefore must survive installation in the receiver.
-pub(crate) struct ScmRightsFile {
-    pub(crate) ops: Arc<dyn FileOps>,
-    pub(crate) status_flags: u32,
-    pub(crate) description: Option<crate::fd::Description>,
-    /// Counted in [`SCM_INFLIGHT`] while queued for a receiver.
-    /// Clones (MSG_PEEK duplicates) are not counted: Linux counts
-    /// the queued reference once, the peek installs its own fd.
-    pub(crate) counted: bool,
-}
-
-/// Queued SCM_RIGHTS references system-wide (Linux
-/// `unix_tot_inflight`, per-user there; NARF has no per-user
-/// accounting object yet, so the cap is global — disclosed on
-/// #4095). Incremented when a batch is queued, decremented when
-/// the queued reference is dropped (received and installed,
-/// discarded with its socket, or refused at queue time).
-static SCM_INFLIGHT: AtomicU64 = AtomicU64::new(0);
-
-impl Clone for ScmRightsFile {
-    fn clone(&self) -> Self {
-        Self {
-            ops: self.ops.clone(),
-            status_flags: self.status_flags,
-            description: self.description.clone(),
-            counted: false,
-        }
-    }
-}
-
-impl Drop for ScmRightsFile {
-    fn drop(&mut self) {
-        if self.counted {
-            SCM_INFLIGHT.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-}
-
-impl ScmRightsFile {
-    fn mark_inflight(&mut self) {
-        if !self.counted {
-            self.counted = true;
-            SCM_INFLIGHT.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-}
-
-/// Linux `unix_attach_fds`: refuse a batch that would push
-/// inflight SCM_RIGHTS past the sender's RLIMIT_NOFILE with
-/// -ETOOMANYREFS, so a sender cannot pin unbounded open files in
-/// receivers' queues.
-fn scm_inflight_check(fds: &[ScmRightsFile]) -> Result<(), SockError> {
-    if fds.is_empty() {
-        return Ok(());
-    }
-    let limit = crate::handlers::task_nofile_limit(crate::handlers::current_task_id());
-    if SCM_INFLIGHT
-        .load(Ordering::Acquire)
-        .saturating_add(fds.len() as u64)
-        > limit
-    {
-        return Err(SockError::TooManyRefs);
-    }
-    Ok(())
-}
-
 /// One enqueued UDP-style datagram. Owns the payload bytes (UDP
 /// has no concept of partial reads — each recv yields one whole
 /// packet, padded or truncated to the user buffer size).
@@ -2067,7 +1999,7 @@ pub struct DgramPacket {
     pub payload: Vec<u8>,
     /// Per-datagram SCM_RIGHTS payload. AF_UNIX datagrams preserve message
     /// boundaries, so these descriptors must not share the stream ring.
-    pub(crate) fds: Vec<ScmRightsFile>,
+    pub(crate) fds: scm::QueuedRights,
     /// What an AF_INET datagram's IPv4 receive control messages report.
     /// `None` for AF_UNIX.
     pub(crate) inet4_rx: Option<Inet4RxInfo>,
@@ -3717,13 +3649,27 @@ impl SocketFile {
         self.domain == AF_INET && self.kind == SOCK_DGRAM && self.protocol == IPPROTO_ICMP
     }
 
-    /// `ping_init_sock`: create the net-layer socket only after the creator's
-    /// namespace has been stamped on this file description.
-    fn ensure_icmp_echo_socket(&self) -> Arc<narf_net::icmp_sock::IcmpEchoSocket> {
+    /// `ping_get_port`: create the net-layer socket only after the creator's
+    /// namespace has been stamped on this file description. `None` when the
+    /// namespace has no free echo identifier.
+    fn ensure_icmp_echo_socket(&self) -> Option<Arc<narf_net::icmp_sock::IcmpEchoSocket>> {
+        if let Some(echo) = self.icmp_echo_socket() {
+            return Some(echo);
+        }
+        let opened = narf_net::icmp_sock::icmp_echo_open_in(self.net_ns_id())?;
         let mut echo = self.icmp_echo.lock();
-        echo.socket
-            .get_or_insert_with(|| narf_net::icmp_sock::icmp_echo_open_in(self.net_ns_id()))
-            .clone()
+        if let Some(first) = echo.socket.clone() {
+            drop(echo);
+            // Another caller was first.
+            narf_net::icmp_sock::icmp_echo_close(&opened);
+            return Some(first);
+        }
+        echo.socket = Some(opened.clone());
+        drop(echo);
+        // Read once the socket is there to be found: an SO_RCVBUF meanwhile
+        // is either seen here or sets the size on the socket itself.
+        opened.set_rcvbuf(self.options.lock().rcvbuf as usize);
+        Some(opened)
     }
 
     fn icmp_echo_socket(&self) -> Option<Arc<narf_net::icmp_sock::IcmpEchoSocket>> {
@@ -4003,11 +3949,14 @@ impl SocketFile {
     /// the same shape as `copy_user_addr`'s input.
     pub fn local_addr(&self) -> Option<SockAddr> {
         if self.is_inet_icmp_echo() {
-            let echo_socket = self.ensure_icmp_echo_socket();
+            let identifier = self
+                .ensure_icmp_echo_socket()
+                .map_or(0, |echo| echo.identifier);
             let local_addr = self.icmp_echo.lock().local_addr;
             // `ping_get_port` stores the allocated echo identifier in
-            // inet_sport, so `getsockname` exposes it in sin_port.
-            return Some(make_sockaddr_in(local_addr, echo_socket.identifier));
+            // inet_sport, so `getsockname` exposes it in sin_port (0 on a
+            // socket that has none).
+            return Some(make_sockaddr_in(local_addr, identifier));
         }
         if self.alt_id().is_some() {
             return self.alt_local_addr();
@@ -4412,7 +4361,10 @@ impl SocketFile {
         // state (the `Reg::None` path above) and skips this.
         let is_listener = matches!(&*self.state.lock(), SocketState::UnixListener { .. });
         if is_listener {
-            *self.state.lock() = SocketState::UnixListenerClosed;
+            // What was not accepted is closed after the lock is released.
+            let retired =
+                core::mem::replace(&mut *self.state.lock(), SocketState::UnixListenerClosed);
+            drop(retired);
             // Wake any waiter still armed on the accept cell with the
             // terminal hangup; the closed state itself polls 0 because
             // no fd remains to poll it through.
@@ -9377,10 +9329,15 @@ impl SocketFile {
                 }
                 _ => return SocketOpResult::Err(SockError::NoProtoOpt),
             };
-            return if result.is_ok() {
-                SocketOpResult::Ok(0)
-            } else {
-                SocketOpResult::Err(SockError::InvalidArg)
+            return match result {
+                Ok(()) => SocketOpResult::Ok(0),
+                Err(crate::xdp_socket::XdpOpError::Fault) => {
+                    SocketOpResult::Err(SockError::Stack(errno::EFAULT as i32))
+                }
+                Err(crate::xdp_socket::XdpOpError::NoMemory) => {
+                    SocketOpResult::Err(SockError::NoMemory)
+                }
+                Err(_) => SocketOpResult::Err(SockError::InvalidArg),
             };
         }
         let read_u32 = |slot: &[u8]| -> Result<u32, SockError> {
@@ -10452,6 +10409,11 @@ impl SocketFile {
                 if let Err(error) = self.inet4_bind_precheck(ip, None) {
                     return SocketOpResult::Err(error);
                 }
+                // `ping_bind`: `ping_get_port` failing is -EADDRINUSE. A
+                // socket bound or connected before has its identifier.
+                if self.ensure_icmp_echo_socket().is_none() {
+                    return SocketOpResult::Err(SockError::AddrInUse);
+                }
                 let mut echo = self.icmp_echo.lock();
                 if echo.bound || echo.peer.is_some() {
                     return SocketOpResult::Err(SockError::InvalidArg);
@@ -10477,6 +10439,11 @@ impl SocketFile {
                 }
                 if ip == u32::MAX && !self.options.lock().broadcast {
                     return SocketOpResult::Err(SockError::Access);
+                }
+                // `inet_dgram_connect` → `inet_autobind`: -EAGAIN without a
+                // free identifier, also on a blocking socket.
+                if self.ensure_icmp_echo_socket().is_none() {
+                    return SocketOpResult::Err(SockError::Stack(errno::EAGAIN as i32));
                 }
                 self.icmp_echo.lock().peer = Some(ip);
                 // `ip4_datagram_connect` → `__ip4_datagram_connect`:
@@ -10521,7 +10488,10 @@ impl SocketFile {
                     return SocketOpResult::Err(SockError::Pipe);
                 }
                 let sequence = u16::from_be_bytes([buf[6], buf[7]]);
-                let echo = self.ensure_icmp_echo_socket();
+                // `inet_send_prepare` → `inet_autobind`: likewise.
+                let Some(echo) = self.ensure_icmp_echo_socket() else {
+                    return SocketOpResult::Err(SockError::Stack(errno::EAGAIN as i32));
+                };
                 let pmtudisc = self.options.lock().ext.ip_pmtudisc;
                 // A connected ping socket numbers its datagrams from
                 // `inet_id` (`ip_select_ident_segs` keys on `inet_daddr`).
@@ -10595,7 +10565,7 @@ impl SocketFile {
                 }
                 let peek = flags & MSG_PEEK != 0;
                 if let Some(echo) = self.icmp_echo_socket() {
-                    if let Some((sequence, peer_ip, payload, _rtt_ns, rx)) =
+                    if let Some((sequence, peer_ip, payload, rx)) =
                         narf_net::icmp_sock::icmp_echo_recv_reply_meta(&echo, peek)
                     {
                         // `ping_recvmsg` → `ip_cmsg_recv`: IP_TTL / IP_TOS /
@@ -12832,7 +12802,7 @@ impl SocketFile {
     }
 
     fn dispatch_unix_dgram(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
-        self.dispatch_unix_dgram_with_fds(op, Vec::new(), None)
+        self.dispatch_unix_dgram_with_fds(op, scm::QueuedRights::default(), None)
     }
 
     /// Mirror unix_dgram_connect's old-peer state transition after releasing
@@ -12914,7 +12884,7 @@ impl SocketFile {
     fn dispatch_unix_dgram_with_fds(
         self: &Arc<Self>,
         op: SocketOp<'_>,
-        fds: Vec<ScmRightsFile>,
+        fds: scm::QueuedRights,
         explicit_cred: Option<Ucred>,
     ) -> SocketOpResult {
         match op {
@@ -13179,17 +13149,11 @@ impl SocketFile {
                 // (`unix_recvq_full`) parks a blocking sender and
                 // answers -EAGAIN to a nonblocking one — both are
                 // WouldBlock here; the syscall layer parks/re-executes
-                // blocking sends. Checked under the dest lock and
-                // before SCM_RIGHTS are marked inflight, so a refused
-                // send counts nothing.
+                // blocking sends. Checked under the dest lock.
                 if let SocketState::UnixDgram { inbox, .. } = &*ds {
                     if unix_recvq_full(inbox.len()) {
                         return SocketOpResult::Err(SockError::WouldBlock);
                     }
-                }
-                let mut fds = fds;
-                for fd in &mut fds {
-                    fd.mark_inflight();
                 }
                 let pkt = DgramPacket {
                     peer_unix: local_addr,
@@ -13292,7 +13256,7 @@ impl SocketFile {
                             receiver,
                             DgramRecvAncillary {
                                 cred: sender_cred,
-                                fds: front.fds.clone(),
+                                fds: front.fds.peek(),
                             },
                         );
                     } else if let Some(pkt) = inbox.pop_front() {
@@ -13310,7 +13274,7 @@ impl SocketFile {
                             receiver,
                             DgramRecvAncillary {
                                 cred: pkt.sender_cred,
-                                fds: pkt.fds,
+                                fds: pkt.fds.detach(),
                             },
                         );
                     }
@@ -13351,11 +13315,14 @@ impl SocketFile {
                 let mask = ((how + 1) & SHUTDOWN_MASK) as u8;
                 self.sk_shutdown.fetch_or(mask, Ordering::AcqRel);
                 if mask & (RCV_SHUTDOWN as u8) != 0 {
+                    let mut discarded = VecDeque::new();
                     let mut state = self.state.lock();
                     if let SocketState::UnixDgram { inbox, .. } = &mut *state {
-                        inbox.clear();
+                        discarded = core::mem::take(inbox);
                     }
                     drop(state);
+                    // Closes the files in it, so not under the lock.
+                    drop(discarded);
                     self.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
                     self.dgram_readiness.notify(narf_filesystem::POLL_IN);
                 }
@@ -14217,7 +14184,7 @@ impl SocketFile {
         fds: Vec<ScmRightsFile>,
         explicit_cred: Option<Ucred>,
     ) -> Result<usize, SockError> {
-        scm_inflight_check(&fds)?;
+        let fds = scm::QueuedRights::attach(fds)?;
         let sndbuf = self.options.lock().sndbuf as usize;
         let state = self.state.lock();
         let tx = match &*state {
@@ -14301,7 +14268,7 @@ impl SocketFile {
         if self.domain != AF_UNIX || self.kind != SOCK_DGRAM {
             return Err(SockError::InvalidArg);
         }
-        scm_inflight_check(&fds)?;
+        let fds = scm::QueuedRights::attach(fds)?;
         match self.dispatch_unix_dgram_with_fds(
             SocketOp::Send { buf, flags, addr },
             fds,
@@ -14541,6 +14508,7 @@ impl Drop for SocketFile {
         //   unix_stream_sendmsg (net/unix/af_unix.c: a SOCK_DEAD peer sets
         //   `err = -EPIPE`). Leaving rx open let a peer keep buffering into a
         //   ring no one would ever read — a lost write reported as success.
+        let mut unread = Vec::new();
         let closed = match &*self.state.lock() {
             // `unix_release_sock`: a stream/seqpacket endpoint closing with
             // unread data leaves its peer ECONNRESET in `sk_err`. The peer's
@@ -14552,10 +14520,16 @@ impl Drop for SocketFile {
                     rx.reset.store(true, Ordering::Release);
                 }
                 RingBuf::shutdown_unix(rx, tx, SHUT_RDWR);
+                unread = rx.inner.lock().purge();
                 true
             }
-            SocketState::UnixConnected { tx, rx, .. }
-            | SocketState::InetConnected { tx, rx, .. }
+            SocketState::UnixConnected { tx, rx, .. } => {
+                tx.close();
+                rx.close();
+                unread = rx.inner.lock().purge();
+                true
+            }
+            SocketState::InetConnected { tx, rx, .. }
             | SocketState::Inet6Connected { tx, rx, .. } => {
                 tx.close();
                 rx.close();
@@ -14563,6 +14537,9 @@ impl Drop for SocketFile {
             }
             _ => false,
         };
+        // Files sent to this socket and never received. The ring may live as
+        // long as the peer.
+        drop(unread);
         if closed {
             // Same reasoning as `do_send`: go through `readiness::notify`
             // rather than a bare wake so the generation is bumped and a
@@ -14682,7 +14659,7 @@ struct StreamUnit {
 
 struct PacketRecord {
     data: Vec<u8>,
-    fds: Vec<ScmRightsFile>,
+    fds: scm::QueuedRights,
     cred: Option<Ucred>,
 }
 
@@ -14692,7 +14669,7 @@ struct StreamControl {
     /// stops a receive once it has consumed from an skb carrying rights, so a
     /// single recvmsg never returns bytes past this point together with them.
     end: u64,
-    fds: Vec<ScmRightsFile>,
+    fds: scm::QueuedRights,
 }
 
 struct StreamCredMarker {
@@ -14711,6 +14688,22 @@ impl RingInner {
             self.stream_wmem.saturating_mul(4) <= self.sndbuf
         };
         stream && self.packet_bytes < RING_CAP
+    }
+
+    /// `skb_queue_purge(&sk->sk_receive_queue)`: nobody will read this ring
+    /// any more. The rights that were queued, for the caller to close once it
+    /// has let go of the ring.
+    fn purge(&mut self) -> Vec<scm::QueuedRights> {
+        let controls = core::mem::take(&mut self.stream_controls);
+        let packets = core::mem::take(&mut self.packets);
+        self.buf = VecDeque::new();
+        self.stream_read_seq = self.stream_write_seq;
+        self.stream_cred_markers.clear();
+        self.release_consumed_units();
+        self.packet_bytes = 0;
+        let mut rights: Vec<_> = controls.into_iter().map(|control| control.fds).collect();
+        rights.extend(packets.into_iter().map(|packet| packet.fds));
+        rights
     }
 
     /// Release the wmem charge of every send unit the reader has now fully
@@ -15097,14 +15090,21 @@ impl RingBuf {
     fn write_stream_with_fds(
         &self,
         src: &[u8],
-        fds: Vec<ScmRightsFile>,
+        fds: scm::QueuedRights,
         cred: Option<Ucred>,
     ) -> Result<usize, SockError> {
+        // Declared before the lock, so that rights that are not queued are
+        // closed after it is released.
+        let mut fds = Some(fds);
         // Hold `publish` across the mutation so the sampled level and its
         // publication are one atomic step (see `publish_sampled`).
         let mut g = self.inner.lock();
+        // Nothing is queued after a close, which discards the queue under this
+        // lock.
+        if self.is_closed() {
+            return Err(SockError::Pipe);
+        }
         let unit_max = (g.sndbuf >> 1).saturating_sub(64).clamp(1, UNIX_MAX_UNIT);
-        let mut fds = Some(fds);
         let mut sent = 0usize;
         while sent < src.len() {
             if g.stream_wmem >= g.sndbuf {
@@ -15131,10 +15131,7 @@ impl RingBuf {
             g.buf.extend(src[sent..sent + unit].iter().copied());
             g.stream_write_seq = end;
             if first {
-                if let Some(mut fds) = fds.take().filter(|f| !f.is_empty()) {
-                    for fd in &mut fds {
-                        fd.mark_inflight();
-                    }
+                if let Some(fds) = fds.take().filter(|f| !f.is_empty()) {
                     g.stream_controls.push_back(StreamControl {
                         offset: marker,
                         end,
@@ -15170,17 +15167,17 @@ impl RingBuf {
     }
 
     fn write_stream(&self, src: &[u8], cred: Option<Ucred>) -> Result<usize, SockError> {
-        self.write_stream_with_fds(src, Vec::new(), cred)
+        self.write_stream_with_fds(src, scm::QueuedRights::default(), cred)
     }
 
     fn write_packet(&self, src: &[u8], cred: Option<Ucred>) -> Result<usize, SockError> {
-        self.write_packet_with_fds(src, Vec::new(), cred)
+        self.write_packet_with_fds(src, scm::QueuedRights::default(), cred)
     }
 
     fn write_packet_with_fds(
         &self,
         src: &[u8],
-        fds: Vec<ScmRightsFile>,
+        fds: scm::QueuedRights,
         cred: Option<Ucred>,
     ) -> Result<usize, SockError> {
         // A record larger than the whole ring can never be queued; reporting
@@ -15193,6 +15190,10 @@ impl RingBuf {
         // Hold `publish` across the mutation so the sampled level and its
         // publication are one atomic step (see `publish_sampled`).
         let mut g = self.inner.lock();
+        // As in `write_stream_with_fds`.
+        if self.is_closed() {
+            return Err(SockError::Pipe);
+        }
         if src.len() > RING_CAP.saturating_sub(g.packet_bytes) {
             return Ok(0);
         }
@@ -15201,10 +15202,6 @@ impl RingBuf {
         data.try_reserve_exact(src.len())
             .map_err(|_| SockError::NoMemory)?;
         data.extend_from_slice(src);
-        let mut fds = fds;
-        for fd in &mut fds {
-            fd.mark_inflight();
-        }
         g.packets.push_back(PacketRecord { data, fds, cred });
         g.packet_bytes += src.len();
         let sample = self.sample(&mut g);
@@ -15272,7 +15269,7 @@ impl RingBuf {
             .is_some_and(|control| control.offset < end)
         {
             if let Some(control) = g.stream_controls.pop_front() {
-                delivered.extend(control.fds);
+                delivered.extend(control.fds.detach());
             }
         }
         g.stream_read_seq = end;
@@ -15338,7 +15335,7 @@ impl RingBuf {
             .stream_controls
             .iter()
             .take_while(|control| control.offset < end)
-            .flat_map(|control| control.fds.iter().cloned())
+            .flat_map(|control| control.fds.peek())
             .collect();
         if n != 0 && (active_cred.is_some() || !delivered.is_empty()) {
             g.delivered_ancillary.insert(
@@ -15367,11 +15364,11 @@ impl RingBuf {
         let copied = dst.len().min(full);
         dst[..copied].copy_from_slice(&packet.data[..copied]);
         let (cred, fds) = if peek {
-            (packet.cred, packet.fds.clone())
+            (packet.cred, packet.fds.peek())
         } else {
             let packet = g.packets.pop_front().unwrap();
             g.packet_bytes = g.packet_bytes.saturating_sub(full);
-            (packet.cred, packet.fds)
+            (packet.cred, packet.fds.detach())
         };
         if cred.is_some() || !fds.is_empty() {
             g.delivered_ancillary
@@ -16285,7 +16282,7 @@ fn smoke_siocinq_unix_dgram_reports_head_len() -> TestResult {
         peer_addr: 0,
         peer_port: 0,
         payload: alloc::vec![0u8; 7], // head datagram: 7 bytes
-        fds: Vec::new(),
+        fds: scm::QueuedRights::default(),
         inet4_rx: None,
     });
     inbox.push_back(DgramPacket {
@@ -16294,7 +16291,7 @@ fn smoke_siocinq_unix_dgram_reports_head_len() -> TestResult {
         peer_addr: 0,
         peer_port: 0,
         payload: alloc::vec![0u8; 3], // second datagram: ignored by SIOCINQ
-        fds: Vec::new(),
+        fds: scm::QueuedRights::default(),
         inet4_rx: None,
     });
     *sock.state.lock() = SocketState::UnixDgram {
@@ -16334,7 +16331,6 @@ fn smoke_unix_dgram_scm_rights_delivers_per_datagram() -> TestResult {
         ops: passed.clone(),
         status_flags: 0,
         description: None,
-        counted: false,
     };
     match sender.unix_dgram_sendmsg(b"FDSTORE=1", 0, Some(addr), alloc::vec![passed_right], None) {
         Ok(n) if n == b"FDSTORE=1".len() => {}
@@ -16380,7 +16376,6 @@ fn smoke_unix_dgram_peek_duplicates_scm_rights() -> TestResult {
         ops: passed.clone(),
         status_flags: 0,
         description: None,
-        counted: false,
     };
     if sender
         .unix_dgram_sendmsg(b"peek", 0, Some(addr), alloc::vec![right], None)
@@ -16409,84 +16404,6 @@ kernel_test_in!(
     "userspace/socket",
     smoke_unix_dgram_peek_duplicates_scm_rights
 );
-
-/// #4095 item 5: queued SCM_RIGHTS count against the inflight cap
-/// (Linux `unix_tot_inflight` vs RLIMIT_NOFILE, -ETOOMANYREFS);
-/// receiving and dropping the batch releases the count, and a peek
-/// duplicate does not double-count.
-fn smoke_unix_scm_inflight_cap() -> TestResult {
-    let receiver = SocketFile::new(AF_UNIX, SOCK_DGRAM);
-    let sender = SocketFile::new(AF_UNIX, SOCK_DGRAM);
-    let addr = SockAddr {
-        family: AF_UNIX,
-        body: b"\0narf-test-scm-inflight".to_vec(),
-    };
-    if !matches!(
-        receiver.dispatch_op(SocketOp::Bind { addr: addr.clone() }),
-        SocketOpResult::Ok(0)
-    ) {
-        return TestResult::Fail("failed to bind scm-inflight receiver");
-    }
-    let passed: Arc<dyn FileOps> = SocketFile::new(AF_UNIX, SOCK_STREAM);
-    let right = ScmRightsFile {
-        ops: passed.clone(),
-        status_flags: 0,
-        description: None,
-        counted: false,
-    };
-    let baseline = SCM_INFLIGHT.load(Ordering::Acquire);
-    let limit = crate::handlers::task_nofile_limit(crate::handlers::current_task_id());
-    let fill = limit.saturating_sub(baseline) as usize;
-    if fill == 0 || fill > 8192 {
-        return TestResult::Skip("inflight baseline already at cap");
-    }
-    let batch: Vec<ScmRightsFile> = (0..fill).map(|_| right.clone()).collect();
-    if sender
-        .unix_dgram_sendmsg(b"fill", 0, Some(addr.clone()), batch, None)
-        .is_err()
-    {
-        return TestResult::Fail("scm-inflight fill send failed");
-    }
-    if SCM_INFLIGHT.load(Ordering::Acquire) != baseline + fill as u64 {
-        return TestResult::Fail("queued SCM_RIGHTS were not counted inflight");
-    }
-    // One more reference exceeds RLIMIT_NOFILE inflight.
-    match sender.unix_dgram_sendmsg(b"over", 0, Some(addr), alloc::vec![right.clone()], None) {
-        Err(SockError::TooManyRefs) => {}
-        _ => return TestResult::Fail("over-cap SCM_RIGHTS send was not ETOOMANYREFS"),
-    }
-    // Peek duplicates do not double-count; consuming receive +
-    // dropping the batch releases the whole count.
-    let mut payload = [0u8; 8];
-    match receiver.dispatch_op(SocketOp::Recv {
-        buf: &mut payload,
-        flags: MSG_PEEK,
-    }) {
-        SocketOpResult::Received { .. } => {}
-        _ => return TestResult::Fail("scm-inflight peek failed"),
-    }
-    drop(receiver.unix_take_recv_fds());
-    if SCM_INFLIGHT.load(Ordering::Acquire) != baseline + fill as u64 {
-        return TestResult::Fail("peek duplicate changed the inflight count");
-    }
-    match receiver.dispatch_op(SocketOp::Recv {
-        buf: &mut payload,
-        flags: 0,
-    }) {
-        SocketOpResult::Received { .. } => {}
-        _ => return TestResult::Fail("scm-inflight receive failed"),
-    }
-    let received = receiver.unix_take_recv_fds();
-    if received.len() != fill {
-        return TestResult::Fail("scm-inflight batch size changed");
-    }
-    drop(received);
-    if SCM_INFLIGHT.load(Ordering::Acquire) != baseline {
-        return TestResult::Fail("inflight count leaked after receive");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("userspace/socket", smoke_unix_scm_inflight_cap);
 
 /// #4095 item 1: the datagram receive queue is bounded by
 /// `net.unix.max_dgram_qlen` (512): `unix_recvq_full` is queue
@@ -17319,7 +17236,7 @@ fn smoke_unix_stream_write_selects_one_exclusive_reader() -> TestResult {
     let _ =
         ring.readiness()
             .arm_persistent(3, narf_filesystem::POLL_IN, &counting_waker(&observer));
-    if ring.write_stream_with_fds(b"x", Vec::new(), None) != Ok(1) {
+    if ring.write_stream(b"x", None) != Ok(1) {
         return TestResult::Fail("stream write failed");
     }
     if first.load(Ordering::Relaxed) != 1
@@ -17328,7 +17245,7 @@ fn smoke_unix_stream_write_selects_one_exclusive_reader() -> TestResult {
     {
         return TestResult::Fail("one write performed more than one readiness wake");
     }
-    if ring.write_stream_with_fds(b"y", Vec::new(), None) != Ok(1)
+    if ring.write_stream(b"y", None) != Ok(1)
         || second.load(Ordering::Relaxed) != 1
         || observer.load(Ordering::Relaxed) != 2
     {
@@ -17932,7 +17849,7 @@ fn smoke_unix_stream_wait_entry_is_woken_once() -> TestResult {
     {
         return TestResult::Fail("empty ring was readable");
     }
-    if ring.write_stream_with_fds(b"a", Vec::new(), None) != Ok(1) {
+    if ring.write_stream(b"a", None) != Ok(1) {
         return TestResult::Fail("stream write failed");
     }
     if first.load(Ordering::Relaxed) != 1
@@ -17942,7 +17859,7 @@ fn smoke_unix_stream_wait_entry_is_woken_once() -> TestResult {
     {
         return TestResult::Fail("a write must wake the oldest reader and take it off the ring");
     }
-    if ring.write_stream_with_fds(b"b", Vec::new(), None) != Ok(1)
+    if ring.write_stream(b"b", None) != Ok(1)
         || first.load(Ordering::Relaxed) != 1
         || second.load(Ordering::Relaxed) != 1
     {
@@ -17951,7 +17868,7 @@ fn smoke_unix_stream_wait_entry_is_woken_once() -> TestResult {
     if ring.readiness().has_waiters() {
         return TestResult::Fail("woken readers stayed registered on the ring");
     }
-    if ring.write_stream_with_fds(b"c", Vec::new(), None) != Ok(1)
+    if ring.write_stream(b"c", None) != Ok(1)
         || first.load(Ordering::Relaxed) != 1
         || second.load(Ordering::Relaxed) != 1
     {
@@ -17992,7 +17909,7 @@ fn smoke_unix_stream_relay_follows_the_level() -> TestResult {
         {
             return TestResult::Fail("empty ring was readable");
         }
-        if ring.write_stream_with_fds(payload, Vec::new(), None) != Ok(payload.len())
+        if ring.write_stream(payload, None) != Ok(payload.len())
             || first.load(Ordering::Relaxed) != 1
             || second.load(Ordering::Relaxed) != 0
         {
@@ -18178,7 +18095,7 @@ fn smoke_unix_stream_blocking_wakes_preserve_observers_and_close() -> TestResult
         narf_filesystem::POLL_IN,
         &counting_waker(&observer),
     );
-    if rx.write_stream_with_fds(b"abc", Vec::new(), None) != Ok(3) {
+    if rx.write_stream(b"abc", None) != Ok(3) {
         return TestResult::Fail("blocked-reader write failed");
     }
     for i in 0..3 {
@@ -18253,7 +18170,6 @@ fn smoke_unix_sendmsg_targets_reader_and_preserves_fallback() -> TestResult {
             ops: passed.clone(),
             status_flags: 0,
             description: None,
-            counted: false,
         }];
         if !matches!(sender.unix_sendmsg(b"x", rights, None), Ok(1)) {
             return Err("ancillary send failed");
@@ -18957,6 +18873,11 @@ fn smoke_unix_ring_storage_is_demand_grown() -> TestResult {
 }
 kernel_test_in!("userspace/socket", smoke_unix_ring_storage_is_demand_grown);
 
+/// `file` in flight, for the rings that the tests below write directly.
+fn queued(file: ScmRightsFile) -> scm::QueuedRights {
+    scm::QueuedRights::attach(alloc::vec![file]).unwrap_or_default()
+}
+
 fn smoke_unix_stream_rights_follow_byte_boundaries() -> TestResult {
     let ring = RingBuf::new();
     let passed: Arc<dyn FileOps> = SocketFile::new(AF_UNIX, SOCK_STREAM);
@@ -18964,11 +18885,10 @@ fn smoke_unix_stream_rights_follow_byte_boundaries() -> TestResult {
         ops: passed.clone(),
         status_flags: 0,
         description: None,
-        counted: false,
     };
 
     if ring.write(b"plain") != Ok(5)
-        || ring.write_stream_with_fds(b"fd", alloc::vec![passed_right], None) != Ok(2)
+        || ring.write_stream_with_fds(b"fd", queued(passed_right), None) != Ok(2)
     {
         return TestResult::Fail("failed to seed stream control boundary");
     }
@@ -19006,18 +18926,16 @@ fn smoke_unix_stream_multiple_rights_batches_preserve_order() -> TestResult {
         ops: first.clone(),
         status_flags: 0,
         description: None,
-        counted: false,
     };
     let second_right = ScmRightsFile {
         ops: second.clone(),
         status_flags: 0,
         description: None,
-        counted: false,
     };
 
-    if ring.write_stream_with_fds(b"a", alloc::vec![first_right], None) != Ok(1)
+    if ring.write_stream_with_fds(b"a", queued(first_right), None) != Ok(1)
         || ring.write(b"-") != Ok(1)
-        || ring.write_stream_with_fds(b"b", alloc::vec![second_right], None) != Ok(1)
+        || ring.write_stream_with_fds(b"b", queued(second_right), None) != Ok(1)
     {
         return TestResult::Fail("failed to seed multiple stream control batches");
     }

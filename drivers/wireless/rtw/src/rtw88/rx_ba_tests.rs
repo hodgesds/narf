@@ -495,6 +495,96 @@ pub(super) fn receive_backlog<F: Fixture>() -> Result<(), &'static str> {
     }
     Ok(())
 }
+/// A Block Ack Request or a DELBA read in one step with the data ahead of it
+/// takes effect after that data. Handled first, the request moves the window
+/// past those frames, and the DELBA leaves them unordered.
+pub(super) fn controls_behind_data<F: Fixture>() -> Result<(), &'static str> {
+    let (f, _) = fixture::<F>(true)?;
+    agreement(&f, 0, 5, 0, 64, 0)?;
+    f.peer().lock().data_sequence = 0;
+    // Only a stream that has started drops the frames a BAR moved past.
+    let (start, a) = raw(&f, 50)?;
+    f.inject(&a, 19, 0);
+    if station_step(&f)? != [start] {
+        return Err("the ordered stream did not start");
+    }
+    let (first, b) = raw(&f, 51)?;
+    let (second, c) = raw(&f, 52)?;
+    // Sequence 3 never arrives, so only the BAR releases sequence 4.
+    f.peer().lock().data_sequence = 4;
+    let (held, d) = raw(&f, 53)?;
+    let (next, e) = raw(&f, 54)?;
+    for bytes in [&b, &c, &d] {
+        f.inject(bytes, 19, 0);
+    }
+    f.inject(&bar(0, 5), 0, 0);
+    f.inject(&e, 19, 0);
+    if station_step(&f)? != [first, second, held, next] {
+        return Err("a BAR overtook the data queued ahead of it");
+    }
+    // The A-MSDU fills the step's output, so the BAR behind it would outlive
+    // the change to the new agreement. It belongs to the old one and must go.
+    let mut tiny = OWN.to_vec();
+    tiny.extend_from_slice(&AP);
+    tiny.extend_from_slice(&[0x88, 0xb5]);
+    let tiny = vec![tiny; 160];
+    let filler = ht::aggregate(&f, &tiny, 1, 6)?;
+    f.inject(&request(0, 6, 6, 64, 0), 0, 0);
+    f.inject(&filler, 19, 0);
+    f.inject(&bar(0, 40), 0, 0);
+    f.pump();
+    let _ = f.received();
+    let (first, a) = raw(&f, 55)?;
+    let (second, b) = raw(&f, 56)?;
+    f.inject(&b, 19, 0);
+    f.pump();
+    if !f.received().is_empty() {
+        return Err("a BAR of the replaced agreement moved the new window");
+    }
+    f.inject(&a, 19, 0);
+    f.pump();
+    if f.received() != vec![first, second] {
+        return Err("the new agreement did not order its data");
+    }
+    // Out of order on the air: without the session the later packet number
+    // comes first, and the earlier one is dropped as a replay.
+    let (first, a) = raw(&f, 57)?;
+    let (second, b) = raw(&f, 58)?;
+    f.inject(&b, 19, 0);
+    f.inject(&a, 19, 0);
+    f.inject(&delba(0, true), 0, 0);
+    if station_step(&f)? != [first, second] {
+        return Err("a DELBA overtook the data queued ahead of it");
+    }
+    // The session is gone now, so a later sequence is not held for a gap.
+    f.peer().lock().data_sequence = 20;
+    let (after, a) = raw(&f, 59)?;
+    f.inject(&a, 19, 0);
+    if station_step(&f)? != [after] {
+        return Err("a queued DELBA did not end the session");
+    }
+    // An IQK retires the receive epoch between two steps and keeps the session.
+    // The DELBA that waits behind the A-MSDU still ends it.
+    agreement(&f, 0, 7, 21, 64, 0)?;
+    let filler = ht::aggregate(&f, &tiny, 2, 6)?;
+    f.inject(&filler, 19, 0);
+    f.inject(&delba(0, true), 0, 0);
+    if station_step(&f)?.len() != tiny.len() {
+        return Err("the A-MSDU did not fill the step");
+    }
+    f.device()
+        .admission()
+        .retire_receive()
+        .map_err(|_| "receive epoch")?;
+    f.pump();
+    f.peer().lock().data_sequence = 30;
+    let (after, a) = raw(&f, 60)?;
+    f.inject(&a, 19, 0);
+    if station_step(&f)? != [after] {
+        return Err("a DELBA was lost with the receive epoch it was read in");
+    }
+    Ok(())
+}
 pub(super) fn receipt_and_delba<F: Fixture>() -> Result<(), &'static str> {
     for retire in [false, true] {
         let (f, _) = fixture::<F>(true)?;

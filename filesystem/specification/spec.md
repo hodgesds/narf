@@ -1847,6 +1847,9 @@ by descendants. Kernel-side content changes cross the filesystem/userspace
 dependency boundary through `set_modify_notifier(fn(&str))`; the boot-installed
 notifier queues the event for watches on the absolute `cgroup.events` path.
 The callback runs after the filesystem notifier lock is released.
+A cgroup's directory and files keep `trusted.*`, `security.*` and `user.*`
+extended attributes in memory until the cgroup is removed, `user.*` ones within
+the limits of `simple_xattr`.
 
 `cgroup.subtree_control` validates a write atomically, applies repeated
 controller operations in input order (the last operation wins), enforces the
@@ -1921,16 +1924,18 @@ waits for reclaim outside the lock, and is `ENOMEM` once there is none.
 `fallocate` and hole punching take any range in such steps; a `fallocate` that
 fails or is killed takes back what it added.
 
-What the memory controller charges is user memory only, as in Linux without
-`__GFP_ACCOUNT`: anonymous pages, page-cache folios a task brings in, and
+What the memory controller charges by itself is user memory only, as in Linux
+without `__GFP_ACCOUNT`: anonymous pages, page-cache folios a task brings in, and
 tmpfs/shmem pages, charged to the memory cgroup of the task that allocates
 them. Kernel memory — the heap, page tables, driver and filesystem buffers —
-is charged to no cgroup, so no kernel allocation can be refused by a cgroup
-limit. Every memory cgroup has a `MemcgId` (Linux `mem_cgroup_id`,
+is charged to no cgroup when it is allocated, so no kernel allocation can be
+refused by a cgroup limit. The owner of an object that a task has the kernel
+make may charge it (`narf_memory::KernelCharge`, today a perf event); that is
+`kernel` in `memory.stat`. Every memory cgroup has a `MemcgId` (Linux `mem_cgroup_id`,
 1..=65535); the allocator records it on each charged frame, and the frame's
 final free uncharges that cgroup and its ancestors, never whichever task is
-running at the time. `memory.current` therefore equals the user memory a
-cgroup's tasks allocated and still hold. A cgroup removed (rmdir, or `memory`
+running at the time. `memory.current` therefore equals the user memory and the
+charged objects that a cgroup's tasks allocated and still hold. A cgroup removed (rmdir, or `memory`
 disabled in its parent's `subtree_control`) while pages are charged to it goes
 offline but keeps its id and counters until `memory.current` and
 `memory.swap.current` reach 0, so
@@ -3755,10 +3760,20 @@ directory inode into `fuse_rename_in.newdir` / the `FUSE_LINK` request
 node and uses `FUSE_RENAME2` when Linux `RENAME_*` flags are present.
 Operations spanning distinct connections or mounts report `EXDEV`.
 
-`FileOps` exposes set/get/list/remove extended-attribute operations.
-FUSE uses the Linux two-request size-probe convention for GETXATTR and
-LISTXATTR and preserves XATTR_CREATE/XATTR_REPLACE flags. Filesystems
-without native xattrs retain the userspace side-table fallback.
+`FileOps` and `DirOps` expose set/get/list/remove extended-attribute
+operations. FUSE uses the Linux two-request size-probe convention for GETXATTR and
+LISTXATTR, for files and directories, and preserves XATTR_CREATE/XATTR_REPLACE
+flags. On a filesystem that answers `Unsupported`, as 9P does, setting one is
+`EOPNOTSUPP`. LINUX-GAP: sysfs and devtmpfs answer that and still take
+`trusted.*` and `security.*`, which the syscall layer keeps by path. It also
+leaves `trusted.*` out of a list for a caller without CAP_SYS_ADMIN, on every
+filesystem.
+`simple_xattr` holds what Linux allows one inode where nothing else limits it:
+`MAX_USER_XATTRS` (128) `user.*` attributes with `MAX_USER_XATTR_BYTES` (128 KiB)
+of values, one more being `NoSpace` (`simple_xattr_set_limited`). They apply to
+cgroupfs and to memfds. LINUX-GAP: Linux charges those of a memfd to the memory
+cgroup instead, which counts no kernel memory here. A
+mounted tmpfs charges attributes to its `nr_inodes=`.
 
 `FileOps::access` carries Linux R_OK/W_OK/X_OK bits to filesystems that
 perform daemon-side authorization. FUSE translates it to `FUSE_ACCESS`;
@@ -4570,6 +4585,10 @@ refuse. With a mounter:
   CAP_SYS_ADMIN;
 - `DirOps::can_own` says whether both ids have a mapping there.
 
+A merged directory shows the xattrs of the uppermost directory it is made of,
+and a change to them is made in the upper layer as the mounter, after copying
+the directory up. LINUX-GAP: its POSIX ACLs are neither shown nor taken.
+
 The overlay's own xattrs (`trusted.overlay.*`, or `user.overlay.*` with
 `userxattr`) are never copied. A name that turns up in the upper layer without
 the overlay having made it, where a held handle still shows the lower one, is
@@ -4737,8 +4756,8 @@ pub fn persistent_expiry() -> u32;             // boots 259200
 
 // procfs::sys_kernel
 pub fn kptr_restrict() -> u32;           // live kernel.kptr_restrict, 0..=2; boots 0
-pub const PERF_EVENT_PARANOID_DEFAULT: i32; // 1
-pub fn perf_event_paranoid() -> i32;     // live kernel.perf_event_paranoid; boots 1
+pub const PERF_EVENT_PARANOID_DEFAULT: i32; // 2
+pub fn perf_event_paranoid() -> i32;     // live kernel.perf_event_paranoid; boots 2
 pub fn set_perf_event_paranoid(n: i32) -> Result<(), FsError>; // -1..=3, else InvalidData
 pub const PERF_EVENT_MLOCK_KB_DEFAULT: i32;                     // 512 + PAGE_SIZE / 1024 = 516
 pub fn perf_event_mlock_kb() -> i32;     // live kernel.perf_event_mlock_kb
@@ -4765,17 +4784,16 @@ continue, any other offset re-renders from the start).
 
 `kernel.kptr_restrict` is a 0644 sysctl, `proc_dointvec_minmax_sysadmin`
 over `[0, 2]`: a write needs `CAP_SYS_ADMIN` (`EPERM` otherwise, whatever the
-file mode allowed) and anything else is `EINVAL`. It boots at **0**, Linux's
-compiled-in value, and `kernel.perf_event_paranoid` boots at **1**: the pair
-under which an unprivileged `perf record -p PID` sees `_stext`, records its
-kernel reference relocation symbol, and may take kernel samples for its own
-task. Linux distributions raise both from sysctl.d (systemd's
-`50-default.conf`: `kptr_restrict=1`, `perf_event_paranoid=3`) and give perf
-file capabilities instead; NARF has no sysctl.d pass, so booting at the
-distribution values left an ordinary user's perf with zeroed addresses. The
-distribution posture is an administrator's explicit
-`sysctl kernel.kptr_restrict=1 kernel.perf_event_paranoid=3`; **2** (hidden
-from everyone) likewise, never the boot state.
+file mode allowed) and anything else is `EINVAL`. It boots at **0** and
+`kernel.perf_event_paranoid` at **2**, Linux's compiled-in values: an ordinary
+user profiles its own tasks in user mode and reads zeros from
+`/proc/kallsyms`; kernel samples need `CAP_PERFMON`, addresses `CAP_SYSLOG`.
+`sysctl.kernel.perf_event_paranoid=1` on the kernel command line
+(`do_sysctl_args`; `apply_boot_args` reads this one name) or a write of 1
+lets every user profile the kernel for its own tasks and, at
+`kptr_restrict` 0, read the addresses that takes.
+`kernel.dmesg_restrict` is a read-only 1, the value of a Linux built with
+`CONFIG_SECURITY_DMESG_RESTRICT`: `syslog(2)` needs `CAP_SYSLOG`.
 
 `ProcFile` gains a per-open hook, the analogue of `proc_ops::proc_open`:
 

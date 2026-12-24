@@ -1836,14 +1836,18 @@ unsafe fn mint_shared_ring_pair(
 
     let sq_vaddr = MMAP_CURSOR.fetch_add(0x1000, Ordering::Relaxed);
     let cq_vaddr = MMAP_CURSOR.fetch_add(0x1000, Ordering::Relaxed);
+    let limits = mapping_limits(current_task_id(), current_mlock_authority());
 
     if as_ref
-        .map_region(Region {
-            base: VirtAddr::new(sq_vaddr),
-            len: 0x1000,
-            perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::LOCK_EXEMPT,
-            phys: alloc::vec![sq_phys].into(),
-        })
+        .map_region_within(
+            Region {
+                base: VirtAddr::new(sq_vaddr),
+                len: 0x1000,
+                perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::LOCK_EXEMPT,
+                phys: alloc::vec![sq_phys].into(),
+            },
+            limits,
+        )
         .is_err()
     {
         narf_memory::free_frame(sq_frame);
@@ -1851,12 +1855,15 @@ unsafe fn mint_shared_ring_pair(
         return Err(());
     }
     if as_ref
-        .map_region(Region {
-            base: VirtAddr::new(cq_vaddr),
-            len: 0x1000,
-            perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::LOCK_EXEMPT,
-            phys: alloc::vec![cq_phys].into(),
-        })
+        .map_region_within(
+            Region {
+                base: VirtAddr::new(cq_vaddr),
+                len: 0x1000,
+                perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::LOCK_EXEMPT,
+                phys: alloc::vec![cq_phys].into(),
+            },
+            limits,
+        )
         .is_err()
     {
         narf_memory::free_frame(cq_frame);
@@ -9128,9 +9135,7 @@ fn exec_ptracer_capable(task: u64) -> bool {
 ///   * the saved and filesystem ids are reset to the effective ones on every
 ///     exec, not only on a transition.
 ///
-/// LINUX-GAP: `LSM_UNSAFE_SHARE` (another process shares this task's
-/// `fs_struct` via CLONE_FS) is not detected — NARF keeps no count of
-/// fs_struct sharers — so that arm of the downgrade never fires.
+/// `unsafe_share` is `LSM_UNSAFE_SHARE`, from [`FsExec`].
 fn cap_bprm_creds_from_file(
     task: u64,
     old: UidGid,
@@ -9138,6 +9143,7 @@ fn cap_bprm_creds_from_file(
     new: &mut UidGid,
     caps: &mut Caps,
     fcaps: Option<crate::file_caps::FileCapsGrant>,
+    unsafe_share: bool,
 ) -> bool {
     let root_uid = uid_from_user(task, 0).unwrap_or(u32::MAX);
     let has_fcap = fcaps.is_some_and(|f| f.has_fcap);
@@ -9169,7 +9175,7 @@ fn cap_bprm_creds_from_file(
     let id_changed = new.euid != old.euid || !cred_in_group_p(task, old, new.egid);
     if id_changed || gained {
         let nnp = read_prctl(task).no_new_privs;
-        if nnp || !exec_ptracer_capable(task) {
+        if nnp || unsafe_share || !exec_ptracer_capable(task) {
             if !task_capable_in_own_ns(task, CAP_SETUID) || nnp {
                 new.euid = new.uid;
                 new.egid = new.gid;
@@ -9262,7 +9268,8 @@ fn mm_ns_above(task: u64, file: &dyn narf_filesystem::FileOps) -> u32 {
 /// no file behind it (an anonymous memfd handed to `execveat`), which has
 /// no set-id bits to honour but still gets the capability recomputation.
 /// `mount_id` is the mount the file was opened on, `None` for one on no mount,
-/// and `mount_path` its path, for the attributes kept by path.
+/// and `mount_path` its path, for the attributes kept by path. `unsafe_share`:
+/// another process uses the caller's fs_struct ([`FsExec::is_shared`]).
 ///
 /// `Err` is the positive errno the exec fails with: `get_file_caps` refused
 /// the file's `security.capability` (malformed, or a legacy binary the
@@ -9272,6 +9279,7 @@ pub(crate) fn exec_prepare_credentials(
     file: Option<&dyn narf_filesystem::FileOps>,
     mount_path: &str,
     mount_id: Option<u64>,
+    unsafe_share: bool,
 ) -> Result<ExecCred, i64> {
     let old = read_uidgid(task);
     let old_caps = read_caps(task);
@@ -9282,7 +9290,15 @@ pub(crate) fn exec_prepare_credentials(
         bprm_fill_uid(task, file, &mut ids);
         fcaps = get_file_caps(task, file, mount_path, &old_caps)?;
     }
-    let secureexec = cap_bprm_creds_from_file(task, old, old_caps, &mut ids, &mut caps, fcaps);
+    let secureexec = cap_bprm_creds_from_file(
+        task,
+        old,
+        old_caps,
+        &mut ids,
+        &mut caps,
+        fcaps,
+        unsafe_share,
+    );
     let unreadable = file.filter(|&f| would_dump(task, f));
     Ok(ExecCred {
         ids,
@@ -9723,7 +9739,10 @@ pub fn __test_exec_credentials(task: u64, path: &str) -> bool {
     let mount_path = apply_chroot(path);
     let file = resolve_file_absolute_ext(&mount_path, true);
     let mount_id = current_mount_id_at(&mount_path);
-    let Ok(cred) = exec_prepare_credentials(task, file.as_deref(), &mount_path, mount_id) else {
+    let shared = FsExec::begin(task).is_shared();
+    let Ok(cred) =
+        exec_prepare_credentials(task, file.as_deref(), &mount_path, mount_id, shared)
+    else {
         return false;
     };
     exec_commit_credentials(task, &cred);
@@ -9737,7 +9756,8 @@ pub fn __test_exec_credentials_result(task: u64, path: &str) -> Result<bool, i64
     let mount_path = apply_chroot(path);
     let file = resolve_file_absolute_ext(&mount_path, true);
     let mount_id = current_mount_id_at(&mount_path);
-    let cred = exec_prepare_credentials(task, file.as_deref(), &mount_path, mount_id)?;
+    let shared = FsExec::begin(task).is_shared();
+    let cred = exec_prepare_credentials(task, file.as_deref(), &mount_path, mount_id, shared)?;
     exec_commit_credentials(task, &cred);
     Ok(cred.secureexec)
 }
@@ -9943,16 +9963,16 @@ fn cap_ndata(version: u32) -> Option<usize> {
 
 // ── setxattr / getxattr / listxattr ──────────────────────────────────
 //
-// Extended attributes, stored in a side table keyed by (resolved path,
-// attribute name). NARF's in-memory FSes have no on-disk xattr store,
-// so this gives a faithful round-trip without touching the inodes.
+// Extended attributes of what has no store of its own, in a side table keyed
+// by (resolved path, attribute name).
 //
 // The table is a fallback store, not a second authority: an entry is
-// created only when `setxattr` finds no real store (`Unsupported`, or no
-// xattr target at all), and the read paths consult it when the real
-// store is absent OR answers `NotFound` / `NoData` — the path may have
-// gained a store since the entry was written (overlay copy-up onto a
-// store-backed upper), and the entry is still the attribute's value.
+// created only when `setxattr` finds no real store (`Unsupported`), on one of
+// the filesystems that [`xattr_side_table_serves`] names. On any other, a
+// `setxattr` that finds no store is -EOPNOTSUPP, as in Linux. The read paths
+// consult it when the real store is absent OR answers `NotFound` / `NoData` —
+// the path may have gained a store since the entry was written (overlay copy-up
+// onto a store-backed upper), and the entry is still the attribute's value.
 // That fallback is only sound while the write paths keep the two stores
 // coherent, so `xattr_set_core` / `xattr_remove_core` clear the side
 // entry whenever the real store accepts a set/remove, and a remove the
@@ -9961,13 +9981,8 @@ fn cap_ndata(version: u32) -> Option<usize> {
 // fallback.
 //
 // LINUX-GAP: entries are keyed by path, not inode, and nothing purges
-// them on unlink/rename. Unlinking a side-tabled file and recreating a
-// different file at the same path inherits the old entries (for
-// `security.capability`, the old grant), and a rename leaves entries
-// behind at the old path. That predates the `NotFound` fallback — it
-// already applied to every store-less filesystem — and fixing it wants
-// an inode-keyed store or purge hooks in the unlink/rename paths, which
-// is its own change.
+// them when what is at the path goes. The files of sysfs and devtmpfs come
+// and go with the devices.
 
 /// `(path, name) -> value` extended-attribute store.
 #[allow(clippy::type_complexity)]
@@ -9979,6 +9994,20 @@ static XATTR_TABLE: narf_lib::sync::IrqSafeSpinLock<
         >,
     >,
 > = narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Whether the side table keeps `name` for what is at `path`, which has no
+/// store of its own: on sysfs and devtmpfs, which take attributes in Linux
+/// (`kernfs_xattr_handlers`, `shmem_xattr_handlers`), and only those that need
+/// a capability to be set. No others can be on the device nodes there, and
+/// sysfs has no `user.*` (`KERNFS_ROOT_SUPPORT_USER_XATTR`).
+fn xattr_side_table_serves(path: &str, name: &str) -> bool {
+    (name.starts_with("trusted.") || name.starts_with("security."))
+        && path.starts_with('/')
+        && current_resolve_absolute(path, |fs, _root, _rel| {
+            matches!(fs.fs_type(), "sysfs" | "devtmpfs")
+        })
+        .unwrap_or(false)
+}
 
 /// The side-table value for `(path, name)`, if one was ever stored.
 fn xattr_side_get(path: &str, name: &str) -> Option<alloc::vec::Vec<u8>> {
@@ -10049,13 +10078,16 @@ pub fn __test_xattr_side_seed(path: &str, name: &str, value: &[u8]) {
 const XATTR_CREATE: u64 = 1;
 const XATTR_REPLACE: u64 = 2;
 
-/// Resolve the fd argument of an `f*xattr` syscall to a side-table key.
-/// NARF has no fd→pathname cache yet, so `fd_path_of` returns a stable
-/// per-fd `anon_inode:[Type]` placeholder: `f*xattr` calls round-trip
-/// against each other on the same fd, but do NOT share storage with the
-/// path-keyed `*xattr` family (a documented limitation).
+/// Resolve the fd argument of an `f*xattr` syscall to the path of its file, from
+/// the initial root as any other that a lookup takes, whatever the caller's root
+/// is. One that no path leads to has a name like `anon_inode:[Type]` here, which
+/// other files may have too: it is reached as an object ([`xattr_at_path`]).
 fn xattr_fd_key(fd: u32) -> Option<alloc::string::String> {
-    fd_path_string_of(current_task_id(), fd)
+    let task = current_task_id();
+    match crate::mqueue::fd_name(task, fd) {
+        Some(name) if !name.deleted => Some(alloc::string::String::from(&*name.path)),
+        _ => fd_path_string_of(task, fd),
+    }
 }
 
 /// `AT_*` bits the xattr `*at` syscalls accept.
@@ -10085,8 +10117,9 @@ const XATTR_AT_FDCWD: i64 = -100;
 /// list/remove bodies lack that guard (see `cwd_ok` below).
 ///
 /// Returns the resolved absolute path (or the `f*xattr` fd key). With it comes
-/// the descriptor's own inode when its filesystem does not admit the caller:
-/// no walk leads there, and the core has to check and act on that inode.
+/// the descriptor's own inode when it has no name, or when its filesystem does
+/// not admit the caller: no walk leads there, and the core has to check and act
+/// on that inode.
 fn xattr_at_path(
     dfd: i64,
     path_ptr: u64,
@@ -10145,17 +10178,16 @@ fn xattr_at_path(
         if status.is_some_and(|flags| flags & crate::fd::O_PATH != 0) {
             return Err(XE_BADF);
         }
-        let held = (ops.filter(|ops| !ops.admits_caller())).map(|ops| match ops.as_dir() {
-            Some(dir) => XattrTarget::Dir(dir),
-            None => XattrTarget::File(ops),
-        });
-        // Same side-table key the `f*xattr` family uses, so an AT_EMPTY_PATH
-        // call and an `f*xattr` call on the same descriptor address the same
-        // attributes. (Both are separate from the path-keyed family — see
-        // `xattr_fd_key`.)
-        return xattr_fd_key(dfd as u32)
-            .map(|key| (CheckedPath::unwalked(key), held))
-            .ok_or(XE_BADF);
+        // The same key for an AT_EMPTY_PATH call and an `f*xattr` call.
+        let key = xattr_fd_key(dfd as u32).ok_or(XE_BADF)?;
+        let nameless = !key.starts_with('/');
+        let held = ops
+            .filter(|ops| nameless || !ops.admits_caller())
+            .map(|ops| match ops.as_dir() {
+                Some(dir) => XattrTarget::Dir(dir),
+                None => XattrTarget::File(ops),
+            });
+        return Ok((CheckedPath::unwalked(key), held));
     }
     // A RELATIVE name has to be joined onto the cwd or the directory of `dfd`
     // before anything can resolve it.
@@ -11005,8 +11037,8 @@ fn xattr_set_core(
             if flags & XATTR_REPLACE != 0 && xattr_side_contains(&path, &name) => {}
         // `Unsupported` is ambiguous and the two readings need different
         // answers. For an ORDINARY xattr it means "this filesystem has no
-        // xattr store", and falling through to the generic table below is
-        // right. For an ACL name it is `posix_acl_fix_xattr_common`'s
+        // xattr store", and what follows the match decides. For an ACL name it
+        // is `posix_acl_fix_xattr_common`'s
         // `a_version != POSIX_ACL_XATTR_VERSION` -> -EOPNOTSUPP, and
         // falling through would STORE the rejected bytes raw — worse than
         // any errno, because a later read would hand back an ACL the
@@ -11022,6 +11054,12 @@ fn xattr_set_core(
             }
         }
         None => {}
+    }
+    // `xattr_resolve_name`: a filesystem without attributes has no handler for
+    // any name.
+    if !xattr_side_contains(&path, &name) && !xattr_side_table_serves(&path, &name) {
+        ctx.set_return(SyscallReturn::ok(XE_OPNOTSUPP as u64));
+        return;
     }
     let key = (path.into_path(), name);
     let mut g = XATTR_TABLE.lock();
@@ -11117,6 +11155,20 @@ fn xattr_copy_value(ctx: &mut dyn TrapContext, ptr: u64, size: usize, value: &[u
     }
 }
 
+/// `simple_xattr_list`, and the `list` of the disk filesystems' trusted
+/// handlers: only a caller with CAP_SYS_ADMIN sees `trusted.*` in a list.
+fn hide_trusted_names(names: &mut alloc::vec::Vec<u8>) {
+    if capable(CAP_SYS_ADMIN) {
+        return;
+    }
+    *names = names
+        .split_inclusive(|byte| *byte == 0)
+        .filter(|name| !name.starts_with(b"trusted."))
+        .flatten()
+        .copied()
+        .collect();
+}
+
 /// `listxattr` / `llistxattr` / `flistxattr` core (list at arg1, size at arg2).
 fn xattr_list_core(path: CheckedPath, held: Option<XattrTarget>, ctx: &mut dyn TrapContext) {
     let a = *ctx.args();
@@ -11153,6 +11205,7 @@ fn xattr_list_core(path: CheckedPath, held: Option<XattrTarget>, ctx: &mut dyn T
                     names.push(0);
                 }
             }
+            hide_trusted_names(&mut names);
             return xattr_copy_value(ctx, a.arg1, size, &names);
         }
         Some(Err(error)) => {
@@ -11175,6 +11228,7 @@ fn xattr_list_core(path: CheckedPath, held: Option<XattrTarget>, ctx: &mut dyn T
             }
         }
     }
+    hide_trusted_names(&mut names);
     if size == 0 {
         ctx.set_return(SyscallReturn::ok(names.len() as u64));
         return;
@@ -12812,7 +12866,12 @@ pub fn publish_mempolicy_for_fault(va: u64) {
         mode,
         narf_memory::MPOL_INTERLEAVE | narf_memory::MPOL_WEIGHTED_INTERLEAVE
     ) {
-        task_interleave_index(task, true)
+        // `get_vma_policy`: a fault picks its node by the page's place in the
+        // mapping (for anonymous memory, its page number), so the pattern
+        // does not depend on which page is touched first or how often. The
+        // task's own position is for hugetlb mappings, which are filled at
+        // mmap time in one go.
+        va >> 12
     } else {
         0
     };
@@ -13484,25 +13543,29 @@ fn transfer_iovecs_at(
 /// Vtable installed by narf-fb. Each fn pointer is the kernel-side
 /// implementation of one syscall.
 ///
-/// Contract:
+/// Contract: `pid` is the calling process ([`current_process_id`]). A
+/// handle of another process is a bad handle.
 /// - `connect(pid, scanout_id) -> Option<handle>` — `0` is reserved as
 ///   "invalid handle" so `Option<NonZeroU64>` shape is encoded as
-///   `0 = None, n = Some(n)` on the wire.
-/// - `info(handle, out: &mut [u32; 6])` — fills `width, height,
+///   `0 = None, n = Some(n)` on the wire. The syscall handler has
+///   asked whether the caller may draw on the screen.
+/// - `info(pid, handle, out: &mut [u32; 6])` — fills `width, height,
 ///   stride_bytes, format, scanout_id, _resv`. Returns `false` on
 ///   bad handle.
-/// - `ring_map(handle) -> Option<phys>` — kernel returns the ring's
-///   phys, the syscall handler does the user-VA mapping.
-/// - `flush_wait(handle) -> Option<u64>` — drain count snapshot, or
-///   `None` on bad handle.
-/// - `disconnect(handle) -> bool` — `true` on success.
+/// - `ring_map(pid, handle, map)` — calls `map` with the ring's phys,
+///   a page with counted references (`EXTERNAL_REFS`) that stays for
+///   the call; the syscall handler does the user-VA mapping there.
+///   Returns `false` on bad handle.
+/// - `flush_wait(pid, handle) -> u64` — drain count snapshot, or
+///   0 on bad handle.
+/// - `disconnect(pid, handle) -> bool` — `true` on success.
 #[derive(Copy, Clone)]
 pub struct FbSyscallVtable {
     pub connect: fn(pid: u64, scanout_id: u64) -> u64,
-    pub info: fn(handle: u64, out: &mut [u32; 6]) -> bool,
-    pub ring_map: fn(handle: u64) -> u64,
-    pub flush_wait: fn(handle: u64) -> u64,
-    pub disconnect: fn(handle: u64) -> bool,
+    pub info: fn(pid: u64, handle: u64, out: &mut [u32; 6]) -> bool,
+    pub ring_map: fn(pid: u64, handle: u64, map: &mut dyn FnMut(u64)) -> bool,
+    pub flush_wait: fn(pid: u64, handle: u64) -> u64,
+    pub disconnect: fn(pid: u64, handle: u64) -> bool,
 }
 
 impl core::fmt::Debug for FbSyscallVtable {
@@ -13522,6 +13585,25 @@ pub fn install_fb_syscall_vtable(v: &'static FbSyscallVtable) {
         v as *const FbSyscallVtable as *mut FbSyscallVtable,
         core::sync::atomic::Ordering::Release,
     );
+}
+
+/// Test hook: install another FB vtable, or none. Returns the one before, for
+/// the case to put back.
+#[doc(hidden)]
+pub fn __test_swap_fb_vtable(
+    next: Option<&'static FbSyscallVtable>,
+) -> Option<&'static FbSyscallVtable> {
+    let raw = next.map_or(core::ptr::null_mut(), |v| {
+        v as *const FbSyscallVtable as *mut FbSyscallVtable
+    });
+    let prev = FB_VTABLE.swap(raw, core::sync::atomic::Ordering::AcqRel);
+    if prev.is_null() {
+        None
+    } else {
+        // SAFETY: only ever stored from a `&'static` input, by
+        // `install_fb_syscall_vtable` or this function.
+        Some(unsafe { &*prev })
+    }
 }
 
 #[doc(hidden)]
@@ -13547,11 +13629,9 @@ fn fb_vtable() -> Option<&'static FbSyscallVtable> {
 
 /// Kernel-FB-console ownership tracker. First Connect detaches
 /// the console hook (saving the prior); last Disconnect restores
-/// it. Refcount is the count of live FB handles seen by the
-/// syscall layer — sub-handle reaping (e.g. the FB driver
-/// silently expiring a handle) doesn't decrement it; a
-/// Disconnect syscall does. That mirrors the userspace-driven
-/// connect/disconnect lifecycle.
+/// it. Refcount is the count of live FB handles: a Disconnect
+/// syscall lowers it, and so does the end of a process that has
+/// some ([`release_fb_console`]).
 mod fb_console_owner {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -13589,6 +13669,21 @@ mod fb_console_owner {
     }
 }
 
+/// A process that has ended had `handles` FB handles: the console gets the
+/// screen back once there are no others.
+pub fn release_fb_console(handles: u32) {
+    for _ in 0..handles {
+        fb_console_owner::on_disconnect();
+    }
+}
+
+/// The process of the running thread, by the id that process-exit observers
+/// get.
+fn current_process_id() -> u64 {
+    let task = current_task_id();
+    task_to_pid_raw(task).unwrap_or(task)
+}
+
 // ── Shmem syscalls ─────────────────────────────────────────────────
 //
 // Three syscalls (Create / Map / Destroy) form the shared-memory
@@ -13597,6 +13692,8 @@ mod fb_console_owner {
 
 #[derive(Copy, Clone)]
 pub struct ShmemSyscallVtable {
+    /// `pid` owns the region, which ends with that process
+    /// ([`current_process_id`]); 0 for one that no process owns.
     pub create: fn(pid: u64, len: u64) -> u64,
     /// Create an unnamed MAP_SHARED object. Returned frames each carry one
     /// creator reference which the caller releases after VMA publication.
@@ -13776,7 +13873,9 @@ fn mprotect_errno(error: narf_memory::AddressSpaceError) -> i64 {
 /// On failure returns the POSIX-positive errno the caller should negate for
 /// userspace (Linux parity, so glibc/malloc can branch on the exact code):
 ///   - **ENOMEM (12)** — the request covers an empty or gapped range
-///     (`mprotect_range`/`jit_mprotect`/`change_perms_range`'s error).
+///     (`mprotect_range`/`jit_mprotect`/`change_perms_range`'s error), would
+///     split a mapping at `vm.max_map_count`, or would make more memory
+///     writable than `RLIMIT_DATA` allows.
 ///   - **EACCES (13)** — a mapping that may not have the access
 ///     ([`RegionPerms::may`]), an MDWE refusal, or a JIT-gated transition (the
 ///     RW→RX flip or a W|X end state) the caller has no JIT capability for.
@@ -13905,7 +14004,11 @@ fn mprotect_apply(
     key: Option<u8>,
 ) -> Result<(), i64> {
     let (perms, execute_only) = mprotect_perms(as_ref, prot, key);
-    let protection = narf_memory::pkeys::Protection::from(perms).with_keys(key, execute_only);
+    let data = read_rlimit(current_task_id(), RLIMIT_DATA)
+        .unwrap_or(default_rlimits()[RLIMIT_DATA]);
+    let protection = narf_memory::pkeys::Protection::from(perms)
+        .with_keys(key, execute_only)
+        .with_data_limit(data.cur, data.max);
     // Wave-66: the linux-compat `mprotect_range` rejects W|X and splits a
     // region cleanly when the request covers only a slice; the legacy
     // `change_perms_range` is whole-region only.
@@ -15092,6 +15195,21 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         }
     };
 
+    // `copy_creds`: the user namespace of the child, which is gone again if the
+    // clone fails.
+    #[cfg(feature = "container")]
+    let prepared_user_ns = if flags & crate::namespaces::CLONE_NEWUSER != 0 {
+        match crate::namespaces::new_child_user_ns(parent_pid) {
+            Ok(ns) => Some(ns),
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     // Per-uid RLIMIT_NPROC. kernel.threads-max below bounds the whole
     // MACHINE; this bounds ONE user, so a single unprivileged account cannot
     // consume every task that bound allows.
@@ -15128,6 +15246,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // `sched_fork`: `if (dl_prio(p->prio)) return -EAGAIN;` — threads
     // included; a SCHED_DEADLINE reservation cannot be duplicated.
     if sched_fork_denied(current_task_id()) {
+        ctx.set_return(errno_ret(EAGAIN));
+        return;
+    }
+    // `copy_fs`: the root and the directory of a program that is about to
+    // start are not to be shared with another process.
+    if flags & CLONE_FS != 0 && fs_in_exec(parent_pid) {
         ctx.set_return(errno_ret(EAGAIN));
         return;
     }
@@ -15314,25 +15438,6 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         }
     };
 
-    #[cfg(feature = "container")]
-    let prepared_user_ns = if flags & crate::namespaces::CLONE_NEWUSER != 0 {
-        let parent_user_ns = crate::namespaces::current_user_ns(parent_pid);
-        let owner_ids = read_uidgid(parent_pid);
-        let owner_host_uid = owner_ids.euid;
-        let owner_host_gid = owner_ids.egid;
-        let parent_could_setfcap = task_ns_capable(parent_pid, &parent_user_ns, CAP_SETFCAP);
-        Some(
-            crate::namespaces::UserNamespace::new_child_with_credentials(
-                parent_user_ns,
-                owner_host_uid,
-                owner_host_gid,
-                parent_could_setfcap,
-                user_ns_limits(parent_pid),
-            ),
-        )
-    } else {
-        None
-    };
     // `copy_namespaces` owns every namespace this clone creates by ONE user
     // namespace, the child credential's:
     //
@@ -15862,7 +15967,11 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // by either is seen by both); otherwise the child gets a copy. Without
     // the copy, a process exec'd inside a chroot couldn't fork+exec further
     // binaries from the chrooted rootfs.
-    fs_fork(parent_pid, child_tid.raw(), share_fs);
+    if share_fs {
+        fs_clone(parent_pid, child_tid.raw());
+    } else {
+        fs_fork(parent_pid, child_tid.raw(), false);
+    }
     // `personality` lives in task_struct, which `copy_process` duplicates for
     // every child regardless of CLONE_FS.
     personality_fork(parent_pid, child_tid.raw());
@@ -20974,21 +21083,27 @@ pub(crate) fn task_may_use_bpf() -> bool {
     // what every pre-5.8 loader asks for, and dropping it here would break
     // callers that predate the split.
     //
-    // LINUX-GAP: Linux splits further by program type —
-    // `is_net_admin_prog_type` additionally demands CAP_NET_ADMIN (socket
-    // filters, XDP, tc) and `is_perfmon_prog_type` CAP_PERFMON (kprobes,
-    // tracepoints, perf events). NARF asks this one question for every
-    // command and every program type, which spec §4.10 fixes as the design
-    // ("no unprivileged mode and no second set of limits"); the per-type
-    // split would need the program-type taxonomy carried through the loader
-    // first.
-    capable(CAP_BPF) || capable(CAP_SYS_ADMIN)
+    // This is what every command needs. What reaches past the caller's own
+    // objects needs more, asked where it happens: CAP_NET_ADMIN or
+    // CAP_PERFMON by program type (`prog_load`), CAP_NET_ADMIN for a map of
+    // sockets or devices, CAP_SYS_ADMIN to go through every object by id.
+    bpf_token_capable(CAP_BPF)
+}
+
+/// `bpf_token_capable(NULL, cap)`: `cap` or CAP_SYS_ADMIN, in the initial
+/// user namespace. NARF has no BPF token.
+pub(crate) fn bpf_token_capable(cap: u32) -> bool {
+    capable(cap) || capable(CAP_SYS_ADMIN)
 }
 
 /// `CAP_BPF` — "employ privileged BPF operations", split out of
 /// CAP_SYS_ADMIN in Linux 5.8 so that a BPF tool need not also be able to do
 /// everything else CAP_SYS_ADMIN permits.
 pub(crate) const CAP_BPF: u32 = 39;
+
+/// `CAP_PERFMON`: performance monitoring and observability, which for
+/// `bpf(2)` is the program types that see the whole system's events.
+pub(crate) const CAP_PERFMON: u32 = 38;
 
 /// Filesystem identity used when creating Linux-visible inodes outside the
 /// generic open path (notably POSIX message queues).
@@ -22760,6 +22875,8 @@ pub(crate) fn user_ns_limits(task: u64) -> crate::ucounts::Limits {
             limit(RLIMIT_NPROC)
         },
         limit(RLIMIT_SIGPENDING),
+        // Never counted below the initial namespace.
+        i64::MAX,
     ]
 }
 
@@ -22881,6 +22998,21 @@ struct MlockAuthority {
     bypass_limit: bool,
 }
 
+/// The limits of a call of `task` that maps memory or makes it writable.
+fn mapping_limits(task: u64, authority: MlockAuthority) -> narf_memory::MremapLimits {
+    let defaults = default_rlimits();
+    let data = read_rlimit(task, RLIMIT_DATA).unwrap_or(defaults[RLIMIT_DATA]);
+    narf_memory::MremapLimits {
+        memlock_bytes: authority.limit_bytes,
+        address_space_bytes: read_rlimit(task, RLIMIT_AS)
+            .unwrap_or(defaults[RLIMIT_AS])
+            .cur,
+        data_bytes: data.cur,
+        data_max_bytes: data.max,
+        bypass_memlock: authority.bypass_limit,
+    }
+}
+
 /// Resolve Linux prlimit's pid argument to a live task. A non-container build
 /// must still reject unregistered numeric IDs rather than manufacturing a
 /// default rlimit row for a phantom process.
@@ -22917,6 +23049,16 @@ fn current_mlock_authority() -> MlockAuthority {
         limit_bytes,
         bypass_limit: capable(CAP_IPC_LOCK),
     }
+}
+
+/// The user, by user namespace and host uid, that locked shared memory of the
+/// running thread is counted against.
+fn current_lock_user() -> (u64, u32) {
+    #[cfg(feature = "container")]
+    let user_ns = crate::namespaces::current_user_ns(current_task_id()).id();
+    #[cfg(not(feature = "container"))]
+    let user_ns = 0;
+    (user_ns, current_ucred().uid)
 }
 
 /// Current task's process-shared Linux limits for automatic stack growth in
@@ -23015,10 +23157,23 @@ fn prlimit_target_task(caller: u64, pid: u64) -> Option<PrlimitTarget> {
     })
 }
 
-/// Whether `caller` holds CAP_SYS_RESOURCE over `target`'s user namespace.
-/// This is the authority Linux uses both for cross-task `prlimit64` and for
-/// raising a hard limit. Resolve it before the per-process transaction so
-/// that lock never nests credential or namespace locks.
+/// Whether `caller` may raise a hard limit, its own or another task's
+/// (`do_prlimit`):
+///
+/// ```text
+/// if (new_rlim->rlim_max > rlim->rlim_max && !capable(CAP_SYS_RESOURCE))
+///         retval = -EPERM;
+/// ```
+///
+/// `capable`, so in the initial user namespace: a hard limit holds for all that
+/// a user has, in whichever namespace. Resolve it before the per-process
+/// transaction so that lock never nests credential or namespace locks.
+fn may_raise_hard_limit(caller: u64) -> bool {
+    task_capable(caller, CAP_SYS_RESOURCE)
+}
+
+/// Whether `caller` holds CAP_SYS_RESOURCE over `target`'s user namespace: the
+/// authority Linux uses for `prlimit64` on another task (`check_prlimit_permission`).
 fn prlimit_resource_capable(caller: u64, target: u64) -> bool {
     #[cfg(feature = "container")]
     {

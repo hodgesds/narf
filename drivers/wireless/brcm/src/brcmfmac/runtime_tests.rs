@@ -1148,6 +1148,55 @@ kernel_test_in!(
     "drivers/wireless/brcmfmac",
     smoke_brcmf_actual_rx_copy_repost_and_stale_id
 );
+/// Polls that nothing takes frames from, as in an IOCTL wait: the queue keeps
+/// the data it has, drops the later data and still takes EAPOL.
+fn smoke_brcmf_full_receive_queue_keeps_eapol() -> TestResult {
+    let (bus, s) = model();
+    let mut owner = runtime::Runtime::attach(booted(bus)).unwrap();
+    owner.enable_data().unwrap();
+    let depth = super::vif_demux::DATA_QUEUE_DEPTH;
+    let mut frames: Vec<_> = (0..depth + 5)
+        .map(|tag| {
+            let mut frame = ethernet();
+            frame[14] = tag as u8;
+            frame
+        })
+        .collect();
+    frames[depth + 4][12..14].copy_from_slice(&[0x88, 0x8e]);
+    for (slot, frame) in frames.iter().enumerate() {
+        {
+            let mut st = s.lock();
+            let posts = pointer(&st, RINGS + 16 + 8);
+            let post = &st.dma.get(&posts).unwrap()[slot * 32..(slot + 1) * 32];
+            let id: [u8; 4] = post[4..8].try_into().unwrap();
+            let body = u64::from_le_bytes(post[24..32].try_into().unwrap());
+            st.dma.get_mut(&body).unwrap()[256..316].copy_from_slice(frame);
+            let entry = completion_entry(&mut st, 4, slot);
+            entry[0] = 0x12;
+            entry[4..8].copy_from_slice(&id);
+            entry[14..20].copy_from_slice(&[60, 0, 0, 1, 1, 0]);
+            put(&mut st, D2HW + 8, &(slot as u16 + 1).to_le_bytes());
+        }
+        if owner.poll() != Ok(1) {
+            return TestResult::Fail("a full receive queue failed the transport");
+        }
+    }
+    let mut held = Vec::new();
+    while let Some(frame) = owner.pop_received() {
+        held.push(frame);
+    }
+    if held.len() != depth + 1
+        || held[..depth] != frames[..depth]
+        || held[depth] != frames[depth + 4]
+    {
+        return TestResult::Fail("a full receive queue lost EAPOL or a frame it had");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/brcmfmac",
+    smoke_brcmf_full_receive_queue_keeps_eapol
+);
 fn smoke_brcmf_control_pressure_cannot_starve_data_completion() -> TestResult {
     let (bus, s) = model();
     let mut owner = runtime::Runtime::attach(booted(bus)).unwrap();

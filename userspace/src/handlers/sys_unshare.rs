@@ -145,6 +145,23 @@ pub(crate) fn sys_unshare(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    // `unshare_userns`, ahead of the other namespaces: the new one, which is in
+    // place only once nothing below can fail, and is gone if something does.
+    // Linux preserves all kernel-global IDs and supplementary groups.
+    // An empty map makes their userspace representation overflow IDs.
+    #[cfg(feature = "container")]
+    let user_ns = if new_user_ns {
+        match crate::namespaces::new_child_user_ns(current_task_id()) {
+            Ok(ns) => Some(ns),
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     // `create_pid_namespace`: -ENOSPC for a level too many, asked before
     // anything is counted or made.
     #[cfg(feature = "container")]
@@ -174,10 +191,6 @@ pub(crate) fn sys_unshare(ctx: &mut dyn TrapContext) {
     let time_ns = {
         let task = current_task_id();
         let ids = read_uidgid(task);
-        // Linux preserves all kernel-global IDs and supplementary groups.
-        // An empty map makes their userspace representation overflow IDs.
-        let user_ns =
-            new_user_ns.then(|| crate::namespaces::new_child_user_ns(task, ids.euid, ids.egid));
         // `copy_time_ns`: the namespace for the children to come. The caller's
         // own clocks stay as they are.
         let time_ns = if flags & CLONE_NEWTIME != 0 {

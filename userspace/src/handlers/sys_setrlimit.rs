@@ -25,7 +25,7 @@ pub(crate) fn sys_setrlimit(ctx: &mut dyn TrapContext) {
     let cur = u64::from_ne_bytes(buf[..8].try_into().unwrap());
     let max = u64::from_ne_bytes(buf[8..].try_into().unwrap());
     let task = current_task_id();
-    let may_raise_hard = prlimit_resource_capable(task, task);
+    let may_raise_hard = may_raise_hard_limit(task);
     match update_rlimit_atomic(
         task,
         None,

@@ -1757,3 +1757,142 @@ kernel_test_in!(
     "fb/cursor",
     smoke_cursor_pump_parks_until_pointer_or_cursor_change
 );
+
+/// Run `body` on a 64x64 scanout with no connections.
+fn with_test_scanout(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
+    crate::install_test_scanout(64, 64);
+    crate::registry::__reset_for_test();
+    let outcome = body();
+    crate::registry::__reset_for_test();
+    crate::clear_test_scanout();
+    match outcome {
+        Ok(()) => TestResult::Pass,
+        Err(message) => TestResult::Fail(message),
+    }
+}
+
+/// A handle works for the process that connected; for any other it is a bad one.
+fn smoke_fb_handle_works_for_its_process_only() -> TestResult {
+    const PID: u64 = 8101;
+    const OTHER: u64 = 8102;
+    with_test_scanout(|| {
+        let fb = crate::registry::syscall_vtable();
+        let handle = (fb.connect)(PID, 0);
+        if handle == 0 {
+            return Err("connect");
+        }
+        let mut out = [0u32; 6];
+        let mut ring = 0;
+        if (fb.info)(OTHER, handle, &mut out)
+            || (fb.ring_map)(OTHER, handle, &mut |phys| ring = phys)
+            || (fb.disconnect)(OTHER, handle)
+        {
+            return Err("another process used the handle");
+        }
+        if out != [0; 6] || ring != 0 {
+            return Err("another process was told about the connection");
+        }
+        if !(fb.info)(PID, handle, &mut out)
+            || out[..2] != [64, 64]
+            || !(fb.ring_map)(PID, handle, &mut |phys| ring = phys)
+            || crate::registry::ring_phys(handle) != Some(ring)
+            || !(fb.disconnect)(PID, handle)
+        {
+            return Err("the process could not use its handle");
+        }
+        if crate::registry::count() != 0 {
+            return Err("disconnect left the connection");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("fb", smoke_fb_handle_works_for_its_process_only);
+
+/// The ring's page is there for as long as the connection or a mapping of it is.
+fn smoke_fb_ring_page_lasts_with_its_mappings() -> TestResult {
+    const PID: u64 = 8111;
+    with_test_scanout(|| {
+        let fb = crate::registry::syscall_vtable();
+        let pages = narf_shmem::syscall_vtable();
+        let handle = (fb.connect)(PID, 0);
+        let mut ring = 0;
+        // What a mapping does with a page of this kind.
+        let mapped = (fb.ring_map)(PID, handle, &mut |phys| {
+            ring = phys;
+            (pages.retain_frame)(phys);
+        });
+        if !mapped || ring == 0 {
+            return Err("setup: no ring to map");
+        }
+        if crate::registry::disconnect_all_for_pid(PID) != 1 {
+            return Err("setup: disconnect");
+        }
+        if !(pages.owns_frame)(ring) {
+            return Err("the ring's page went before its mapping");
+        }
+        (pages.release_frame)(ring);
+        if (pages.owns_frame)(ring) {
+            return Err("the ring's page outlived its last mapping");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("fb", smoke_fb_ring_page_lasts_with_its_mappings);
+
+/// One pass over a ring takes no more commands than the ring holds, whatever the
+/// index says that the program writes; the next one goes on from there.
+fn smoke_fb_drain_pass_takes_one_ring() -> TestResult {
+    use crate::cmd_ring::{DrawRing, RING_DEPTH};
+    use core::sync::atomic::Ordering;
+    const PID: u64 = 8121;
+    with_test_scanout(|| {
+        let handle = crate::registry::connect(PID, 0).map_err(|_| "connect")?;
+        let ring = crate::registry::ring_phys(handle).ok_or("ring_phys")?;
+        let ring = narf_memory::PhysAddr::new(ring).kernel_mut_ptr::<DrawRing>();
+        let depth = RING_DEPTH as u32;
+        // SAFETY: the connection's own page, which only this test uses.
+        unsafe { (*ring).head.store(depth + 3, Ordering::Release) };
+        let writer = crate::FbWriter::new(crate::bootstrap_writer()).map_err(|_| "writer")?;
+        for want in [depth, 3, 0] {
+            let (executed, errors) = crate::registry::drain_all(&writer);
+            if executed + errors != want {
+                return Err("a pass took another number of commands than it should");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("fb", smoke_fb_drain_pass_takes_one_ring);
+
+/// A blit reads whole pixels of a region of the process that asked for it.
+fn smoke_fb_blit_reads_its_process_s_region() -> TestResult {
+    use crate::Rect;
+    const PID: u64 = 8131;
+    with_test_scanout(|| {
+        let buffer = narf_shmem::create(PID, 4096).map_err(|_| "create")?;
+        let outcome = (|| {
+            let writer = crate::FbWriter::new(crate::bootstrap_writer()).map_err(|_| "writer")?;
+            let blit = |owner, offset, stride| {
+                writer
+                    .blit_from_shmem(Rect::new(0, 0, 4, 4), owner, buffer, offset, stride)
+                    .is_ok()
+            };
+            if !blit(PID, 0, 16) || !blit(PID, 8, 32) {
+                return Err("the process could not blit from its region");
+            }
+            if blit(PID + 1, 0, 16) {
+                return Err("another process's region was read");
+            }
+            if blit(PID, 2, 16) || blit(PID, 0, 18) {
+                return Err("a blit read parts of pixels");
+            }
+            if blit(PID, 4096 - 60, 16) {
+                return Err("a blit read past the region");
+            }
+            Ok(())
+        })();
+        narf_shmem::destroy(buffer);
+        outcome
+    })
+}
+kernel_test_in!("fb", smoke_fb_blit_reads_its_process_s_region);

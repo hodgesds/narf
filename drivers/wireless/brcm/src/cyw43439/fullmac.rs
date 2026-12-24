@@ -183,6 +183,10 @@ pub trait Fullmac: Send {
     fn fail(&mut self);
     fn pop_event(&mut self) -> Option<Event>;
     fn pop_data(&mut self) -> Option<Vec<u8>>;
+    /// Frames waiting for [`Self::pop_data`].
+    fn data_pending(&self) -> usize {
+        0
+    }
     fn send_data(&mut self, frame: &[u8], priority: u8) -> Result<(), Error>;
     /// The transport demultiplexes secondary firmware interfaces (ifidx
     /// 1..`vif_wire::MAX_IFS`): BCDC `flags2`/`BCDC_DCMD_IF_SHIFT` on SDIO,
@@ -214,6 +218,10 @@ pub trait Fullmac: Send {
     }
     fn pop_vif_data(&mut self, _ifidx: u8) -> Option<Vec<u8>> {
         None
+    }
+    /// Frames of all secondary interfaces waiting for [`Self::pop_vif_data`].
+    fn vif_data_pending(&self) -> usize {
+        0
     }
     fn send_vif_data(&mut self, _ifidx: u8, _frame: &[u8], _priority: u8) -> Result<(), Error> {
         Err(Error::Unsupported)
@@ -432,6 +440,9 @@ impl<T: PacketTransport> Fullmac for Runtime<T> {
     fn pop_data(&mut self) -> Option<Vec<u8>> {
         Runtime::pop_data(self)
     }
+    fn data_pending(&self) -> usize {
+        Runtime::data_pending(self)
+    }
     fn send_data(&mut self, frame: &[u8], priority: u8) -> Result<(), Error> {
         Runtime::send_data(self, frame, priority)
     }
@@ -464,6 +475,9 @@ impl<T: PacketTransport> Fullmac for Runtime<T> {
     }
     fn pop_vif_data(&mut self, ifidx: u8) -> Option<Vec<u8>> {
         Runtime::pop_vif_data(self, ifidx)
+    }
+    fn vif_data_pending(&self) -> usize {
+        Runtime::vif_data_pending(self)
     }
     fn send_vif_data(&mut self, ifidx: u8, frame: &[u8], priority: u8) -> Result<(), Error> {
         Runtime::send_data_on(self, ifidx, frame, priority)

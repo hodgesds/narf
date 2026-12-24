@@ -248,6 +248,12 @@ int main(int argc, char **argv) {
         printf("setuid-exec-fail: mkdtemp errno=%d\n", errno);
         return 1;
     }
+    // mkdtemp makes it 0700, and the helpers run as another user, who has to
+    // get through it.
+    if (chmod(base, 0755) != 0) {
+        printf("setuid-exec-fail: chmod %s errno=%d\n", base, errno);
+        return 1;
+    }
     char plain[96], nosuid[96];
     snprintf(plain, sizeof plain, "%s/plain", base);
     snprintf(nosuid, sizeof nosuid, "%s/nosuid", base);

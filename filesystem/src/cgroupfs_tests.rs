@@ -3956,7 +3956,8 @@ kernel_test_in!(
 //
 // The frame allocator charges user pages to the allocating task's memory
 // cgroup, records the cgroup on the frame, and uncharges that recorded cgroup
-// when the page is finally freed. Kernel memory is never charged. These tests
+// when the page is finally freed. A kernel allocation charges nothing by
+// itself; the owner of an object may (`narf_memory::KernelCharge`). These tests
 // drive real allocations with a test pid provider that names the "current"
 // task, so the charge and the free can come from different tasks.
 
@@ -5639,4 +5640,63 @@ fn smoke_cgroup_threaded_controller_rules() -> TestResult {
 kernel_test_in!(
     "filesystem/cgroupfs",
     smoke_cgroup_threaded_controller_rules
+);
+
+/// A cgroup's directory and files keep their extended attributes, `user.*` ones
+/// up to the limit of kernfs. They go with the cgroup: a later one of the same
+/// name has none.
+fn smoke_cgroup_xattrs_go_with_the_cgroup() -> TestResult {
+    use crate::simple_xattr::MAX_USER_XATTRS;
+    const NAME: &str = "t_xattrs";
+    let root = root_dir();
+    let result = (|| {
+        let made = poll_once(root.mkdir(NAME)).and_then(Result::ok);
+        let dir = made.ok_or("mkdir failed")?;
+        let set = |name: &str| poll_once(dir.set_xattr(name, b"v", 0));
+        for index in 0..MAX_USER_XATTRS {
+            if set(&alloc::format!("user.{index}")) != Some(Ok(())) {
+                return Err("a cgroup did not take an attribute");
+            }
+        }
+        if set("user.more") != Some(Err(FsError::NoSpace)) || set("trusted.t") != Some(Ok(())) {
+            return Err("a cgroup takes 128 user attributes, and trusted ones beside them");
+        }
+        let file = dir.lookup("cgroup.procs").ok_or("no cgroup.procs")?;
+        if poll_once(file.get_xattr("trusted.t")) != Some(Err(FsError::NotFound))
+            || poll_once(file.set_xattr("user.f", b"file", 0)) != Some(Ok(()))
+        {
+            return Err("a file of a cgroup has no attributes of its own");
+        }
+        // Another handle to the same.
+        let again = root.lookup_dir(NAME).ok_or("no such cgroup")?;
+        let file = again.lookup("cgroup.procs").ok_or("no cgroup.procs")?;
+        if poll_once(again.get_xattr("user.0")) != Some(Ok(b"v".to_vec()))
+            || poll_once(file.list_xattr()) != Some(Ok(b"user.f\0".to_vec()))
+        {
+            return Err("the attributes are not the cgroup's");
+        }
+        if poll_once(again.remove_xattr("user.0")) != Some(Ok(()))
+            || poll_once(again.remove_xattr("user.0")) != Some(Err(FsError::NotFound))
+        {
+            return Err("an attribute can be removed once");
+        }
+        if poll_once(root.rmdir(NAME)) != Some(Ok(())) {
+            return Err("rmdir failed");
+        }
+        let made = poll_once(root.mkdir(NAME)).and_then(Result::ok);
+        let names = poll_once(made.ok_or("mkdir failed")?.list_xattr());
+        if names != Some(Ok(alloc::vec::Vec::new())) {
+            return Err("a new cgroup has the attributes of an old one");
+        }
+        Ok(())
+    })();
+    let _ = poll_once(root.rmdir(NAME));
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_xattrs_go_with_the_cgroup
 );

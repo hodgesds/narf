@@ -356,7 +356,7 @@ pub fn cwd_init() {
 pub fn __test_cwd_reset() {
     task_map_init(&CWD_TABLE);
     task_map_init(&FS_KEY_TABLE);
-    *FS_USERS.lock() = None;
+    *FS_SHARING.lock() = FsSharing::new();
     // The references go after the shard locks: one may be a superblock's last.
     let mut released = alloc::vec::Vec::new();
     for shard in &FS_MOUNTS_TABLE {
@@ -389,11 +389,49 @@ pub fn __test_cwd_reset() {
 /// Task → fs key, for tasks whose key is not their own id.
 static FS_KEY_TABLE: TaskMapTable<u64> = [const { TaskMapShard::new() }; TASK_MAP_SHARDS];
 
-/// fs key → `fs->users`, recorded only above one: an absent key has exactly
-/// one user. Changes only at clone, unshare and exit, so a single lock is
-/// enough and keeps share/release counts consistent with each other.
-static FS_USERS: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, u64>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+/// Who uses which fs_struct. Changes only at clone, unshare, exec and exit, so
+/// a single lock is enough and keeps what they do consistent with each other.
+static FS_SHARING: narf_lib::sync::IrqSafeSpinLock<FsSharing> =
+    narf_lib::sync::IrqSafeSpinLock::new(FsSharing::new());
+
+struct FsSharing {
+    /// fs key → the tasks that use it (`fs->users` of them), recorded only
+    /// above one: an absent key has exactly one user.
+    users: BTreeMap<u64, alloc::collections::BTreeSet<u64>>,
+    /// The keys with `fs->in_exec` set (see [`FsExec`]).
+    in_exec: alloc::collections::BTreeSet<u64>,
+}
+
+impl FsSharing {
+    const fn new() -> Self {
+        Self {
+            users: BTreeMap::new(),
+            in_exec: alloc::collections::BTreeSet::new(),
+        }
+    }
+
+    /// `fs->users++`: `child` uses the fs_struct `key`, which `parent` has.
+    fn join(&mut self, key: u64, parent: u64, child: u64) {
+        self.users
+            .entry(key)
+            .or_insert_with(|| alloc::collections::BTreeSet::from([parent]))
+            .insert(child);
+        task_map_set(&FS_KEY_TABLE, child, key);
+    }
+
+    /// `--fs->users`: `task` uses the fs_struct `key` no more. False if nobody
+    /// else does.
+    fn leave(&mut self, key: u64, task: u64) -> bool {
+        let Some(users) = self.users.get_mut(&key) else {
+            return false;
+        };
+        users.remove(&task);
+        if users.len() <= 1 {
+            self.users.remove(&key);
+        }
+        true
+    }
+}
 
 /// Next key for a re-keyed private fs_struct (`unshare(CLONE_FS)` of a
 /// shared one). Disjoint from scheduler task ids, which never reach 2^62.
@@ -403,10 +441,6 @@ static FS_KEY_NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 #[inline]
 fn fs_key(task: u64) -> u64 {
     task_map_get(&FS_KEY_TABLE, task).unwrap_or(task)
-}
-
-fn fs_users(users: &BTreeMap<u64, u64>, key: u64) -> u64 {
-    users.get(&key).copied().unwrap_or(1)
 }
 
 /// Copy the root, cwd and umask behind `from` into the fs_struct keyed `to`,
@@ -444,13 +478,80 @@ fn fs_drop_entries(key: u64) {
 pub fn fs_fork(parent: u64, child: u64, share: bool) {
     let key = fs_key(parent);
     if share {
-        let mut guard = FS_USERS.lock();
-        let users = guard.get_or_insert_with(BTreeMap::new);
-        let n = fs_users(users, key);
-        users.insert(key, n + 1);
-        task_map_set(&FS_KEY_TABLE, child, key);
+        FS_SHARING.lock().join(key, parent, child);
     } else {
         fs_copy_entries(key, child);
+    }
+}
+
+/// [`fs_fork`] for a clone(2) under CLONE_FS, which [`fs_in_exec`] has let
+/// pass. An exec by another thread may have begun since; what it has counted
+/// stays right, as the child then gets a copy.
+fn fs_clone(parent: u64, child: u64) {
+    let key = fs_key(parent);
+    {
+        let mut sharing = FS_SHARING.lock();
+        if !sharing.in_exec.contains(&key) {
+            sharing.join(key, parent, child);
+            return;
+        }
+    }
+    fs_copy_entries(key, child);
+}
+
+/// `copy_fs`: `if (fs->in_exec) return -EAGAIN;`, under CLONE_FS.
+fn fs_in_exec(task: u64) -> bool {
+    let key = fs_key(task);
+    FS_SHARING.lock().in_exec.contains(&key)
+}
+
+/// What `check_unsafe_exec` finds out about the fs_struct of a task that
+/// begins an exec:
+///
+/// ```text
+/// n_fs = 1;
+/// for_other_threads(p, t) { if (t->fs == p->fs) n_fs++; }
+/// /* "users" and "in_exec" locked for copy_fs() */
+/// if (p->fs->users > n_fs) bprm->unsafe |= LSM_UNSAFE_SHARE;
+/// else                     p->fs->in_exec = 1;
+/// ```
+///
+/// While this lives, no clone makes another process a user of an fs_struct
+/// that had none but the threads of this one. They are gone when the new
+/// program starts.
+pub(crate) struct FsExec {
+    /// The fs_struct marked `in_exec`; `None` if another process uses it.
+    marked: Option<u64>,
+}
+
+impl FsExec {
+    pub(crate) fn begin(task: u64) -> Self {
+        let key = fs_key(task);
+        let process = |task: u64| task_to_pid_raw(task).unwrap_or(task);
+        let own = process(task);
+        let mut sharing = FS_SHARING.lock();
+        let shared = (sharing.users.get(&key))
+            .is_some_and(|users| users.iter().any(|&user| process(user) != own));
+        if shared {
+            return Self { marked: None };
+        }
+        sharing.in_exec.insert(key);
+        Self { marked: Some(key) }
+    }
+
+    /// `LSM_UNSAFE_SHARE`: another process can move the root and the working
+    /// directory of the new program and change its umask.
+    pub(crate) fn is_shared(&self) -> bool {
+        self.marked.is_none()
+    }
+}
+
+/// `current->fs->in_exec = 0`, as an exec ends, well or not.
+impl Drop for FsExec {
+    fn drop(&mut self) {
+        if let Some(key) = self.marked {
+            FS_SHARING.lock().in_exec.remove(&key);
+        }
     }
 }
 
@@ -458,20 +559,13 @@ pub fn fs_fork(parent: u64, child: u64, share: bool) {
 /// that is already the only user keeps the one it has.
 pub(crate) fn fs_unshare(task: u64) {
     let key = fs_key(task);
-    let mut guard = FS_USERS.lock();
-    let users = guard.get_or_insert_with(BTreeMap::new);
-    let n = fs_users(users, key);
-    if n <= 1 {
+    let mut sharing = FS_SHARING.lock();
+    if !sharing.leave(key, task) {
         return;
     }
     let fresh = FS_KEY_NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     fs_copy_entries(key, fresh);
     task_map_set(&FS_KEY_TABLE, task, fresh);
-    if n == 2 {
-        users.remove(&key);
-    } else {
-        users.insert(key, n - 1);
-    }
 }
 
 /// `current->fs->users != 1`: another task has the same root and working
@@ -480,8 +574,7 @@ pub(crate) fn fs_unshare(task: u64) {
 #[cfg(feature = "container")]
 pub(crate) fn fs_shared(task: u64) -> bool {
     let key = fs_key(task);
-    let guard = FS_USERS.lock();
-    (guard.as_ref()).is_some_and(|users| fs_users(users, key) > 1)
+    FS_SHARING.lock().users.contains_key(&key)
 }
 
 /// Task exit: drop `task`'s use of its fs_struct, and its root/cwd with the
@@ -489,20 +582,16 @@ pub(crate) fn fs_shared(task: u64) -> bool {
 fn fs_release(task: u64) {
     let key = fs_key(task);
     task_map_remove(&FS_KEY_TABLE, task);
-    let mut guard = FS_USERS.lock();
-    let users = guard.get_or_insert_with(BTreeMap::new);
-    match fs_users(users, key) {
-        0 | 1 => {
-            users.remove(&key);
-            drop(guard);
-            fs_drop_entries(key);
+    let still_used = {
+        let mut sharing = FS_SHARING.lock();
+        let still_used = sharing.leave(key, task);
+        if !still_used {
+            sharing.in_exec.remove(&key);
         }
-        2 => {
-            users.remove(&key);
-        }
-        n => {
-            users.insert(key, n - 1);
-        }
+        still_used
+    };
+    if !still_used {
+        fs_drop_entries(key);
     }
 }
 
@@ -510,8 +599,7 @@ fn fs_release(task: u64) {
 #[doc(hidden)]
 pub fn __test_fs_users(task: u64) -> u64 {
     let key = fs_key(task);
-    let mut guard = FS_USERS.lock();
-    fs_users(guard.get_or_insert_with(BTreeMap::new), key)
+    (FS_SHARING.lock().users.get(&key)).map_or(1, |users| users.len() as u64)
 }
 
 /// Kernel-test teardown for a task created by a fs_struct test.
@@ -4926,6 +5014,8 @@ fn do_execve_resolved(
         restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_NOINTR);
         return;
     };
+    // `check_unsafe_exec`, and so does who shares the root and the directory.
+    let fs_exec = FsExec::begin(task);
 
     // `bprm_creds_from_file`: the credential this exec will install, from
     // the file actually being mapped — after a `#!` line that is the
@@ -4945,7 +5035,13 @@ fn do_execve_resolved(
         // `bprm->file->f_path.mnt`: for a descriptor's own file, the mount it
         // was opened on, and not one that a path leads to now.
         let mount_id = exe_identity.as_ref().and_then(|exe| exe.mount_id);
-        match exec_prepare_credentials(task, exec_file.as_deref(), &mount_path, mount_id) {
+        match exec_prepare_credentials(
+            task,
+            exec_file.as_deref(),
+            &mount_path,
+            mount_id,
+            fs_exec.is_shared(),
+        ) {
             Ok(cred) => cred,
             // `security_bprm_creds_from_file` failed (`get_file_caps`):
             // the exec fails before anything is loaded.
@@ -5038,6 +5134,7 @@ fn do_execve_resolved(
         process: new_proc,
         cred: exec_cred,
         cred_guard,
+        fs_exec,
         argv: cur_argv,
         path: cur_path,
         exe: exe_identity,
@@ -5063,6 +5160,8 @@ pub(crate) struct ExecImage {
     /// Held since before `cred` was worked out. If the image runs on the group
     /// leader's task, that one releases it.
     cred_guard: crate::exec_lock::CredGuard,
+    /// Held for as long as the other threads of the old program may clone.
+    fs_exec: FsExec,
     argv: alloc::vec::Vec<alloc::string::String>,
     /// The binary that is mapped (the interpreter, for a script).
     path: alloc::string::String,
@@ -5144,12 +5243,15 @@ pub(crate) fn exec_commit(
         process: new_proc,
         cred: exec_cred,
         cred_guard,
+        fs_exec,
         argv: cur_argv,
         path: cur_path,
         exe,
         old_tid,
         new_task,
     } = image.unbox();
+    // The other threads are gone.
+    drop(fs_exec);
     // `begin_new_exec`: syscall user dispatch does not outlive the program.
     crate::sud::release_task(task);
     // `flush_thread` → `flush_ptrace_hw_breakpoint`: nor do its hardware
@@ -17255,6 +17357,19 @@ fn dispatch_signal(
     }
 }
 
+/// Whether system call `raw` waits in a System V semaphore or message queue.
+fn parks_in_sysvipc(raw: u32) -> bool {
+    matches!(
+        crate::syscall::Syscall::from_raw(crate::syscall::syscall_number(raw)),
+        Some(
+            crate::syscall::Syscall::Semop
+                | crate::syscall::Syscall::Semtimedop
+                | crate::syscall::Syscall::Msgsnd
+                | crate::syscall::Syscall::Msgrcv
+        )
+    )
+}
+
 /// `handle_signal`: build the frame of `action`'s handler for `signum` with
 /// `info`. False if it could not be written.
 fn deliver_to_handler(
@@ -17263,9 +17378,24 @@ fn deliver_to_handler(
     signum: u32,
     action: SigAction,
     info: SigDeliveryParams,
-    syscall_no: u32,
-    prerewound: bool,
+    mut syscall_no: u32,
+    mut prerewound: bool,
 ) -> bool {
+    // An operation that ended before the signal got here is not interrupted:
+    // its call returns, and the handler runs after it.
+    if prerewound && parks_in_sysvipc(syscall_no) {
+        if let Some(ret) = crate::sysvipc::settle_interrupted_wait(task) {
+            #[cfg(not(target_arch = "aarch64"))]
+            const SYSCALL_INSN_LEN: u64 = 2;
+            #[cfg(target_arch = "aarch64")]
+            const SYSCALL_INSN_LEN: u64 = 4;
+            ctx.set_rip(ctx.rip().wrapping_add(SYSCALL_INSN_LEN));
+            ctx.set_return(ret);
+            abort_restart_pending_park_state(task);
+            syscall_no = SYSCALL_NUM_NONE;
+            prerewound = false;
+        }
+    }
     // The siginfo it was sent with, or the one its tracer gave it.
     let mut params = build_delivery_params(
         task, action, signum, syscall_no, info.si_code, info.si_addr, info.si_value, info.si_pid,
@@ -19205,7 +19335,6 @@ fn parse_scm_send_ancillary(
                                 ops,
                                 status_flags,
                                 description: Some(description),
-                                counted: false,
                             })
                         })
                         .flatten()
@@ -21482,8 +21611,9 @@ pub(crate) fn aio_test_nr() -> u64 {
 
 mod aio {
     use super::{
-        copy_from_user, copy_to_user, current_address_space, current_task_id, validate_user_range,
-        SyscallReturn, TrapContext, MMAP_CURSOR,
+        copy_from_user, copy_to_user, current_address_space, current_mlock_authority,
+        current_task_id, mapping_limits, validate_user_range, SyscallReturn, TrapContext,
+        MMAP_CURSOR,
     };
     use alloc::collections::{BTreeMap, VecDeque};
     use alloc::sync::Arc;
@@ -21510,9 +21640,28 @@ mod aio {
     const IOCB_SIZE: usize = 64;
     const IO_EVENT_SIZE: usize = 32;
 
-    // Cap a single io_submit batch so a bogus `nr` can't drive an
-    // unbounded loop / allocation.
-    const AIO_RING_MAX: i64 = 65536;
+    // The most requests one io_submit takes; a longer list is cut short.
+    const AIO_BATCH_MAX: usize = 65536;
+
+    // `sizeof(struct aio_ring)`, and the page it is laid out in.
+    const AIO_RING_HEADER: u64 = 32;
+    const AIO_RING_PAGE: u64 = 4096;
+
+    /// `ctx->nr_events` for an `io_setup` of `nr_events`: the events the
+    /// completion ring has slots for. `None` for a ring past Linux's limit.
+    ///
+    /// Linux ref: `ioctx_alloc()`, which allows for batching on every CPU and
+    /// doubles, and `aio_setup_ring()`, which fills the last page.
+    fn ring_events(nr_events: u32) -> Option<usize> {
+        let per_cpu = narf_lib::smp::cpu_count().max(1).saturating_mul(4);
+        let events = u64::from(nr_events.max(per_cpu)) * 2;
+        if events > 0x1000_0000 / IO_EVENT_SIZE as u64 {
+            return None;
+        }
+        let bytes = AIO_RING_HEADER + (events + 2) * IO_EVENT_SIZE as u64;
+        let pages = bytes.div_ceil(AIO_RING_PAGE);
+        Some(((pages * AIO_RING_PAGE - AIO_RING_HEADER) / IO_EVENT_SIZE as u64) as usize)
+    }
 
     /// A decoded `struct iocb` (Linux <uapi/linux/aio_abi.h>, 64 bytes).
     /// Field order + offsets are load-bearing; see `decode_iocb`.
@@ -21574,14 +21723,15 @@ mod aio {
         res: i64,  // bytes transferred, or -errno
     }
 
-    /// One AIO context: a bounded completion queue. `nr_events` is the
-    /// caller's sizing hint (Linux uses it to size the mmap ring; we only
-    /// keep it for bookkeeping / validation).
+    /// One AIO context: a bounded completion queue.
     struct AioContext {
         /// Events this context reserved against the system-wide `aio_nr`.
         /// Charged at `io_setup` and refunded when the context goes away,
         /// through `io_destroy` or the exit sweep.
         nr_events: u32,
+        /// Slots of the completion ring ([`ring_events`]). One stays free, as
+        /// in Linux's `reqs_available`.
+        ring_events: usize,
         completions: VecDeque<Completion>,
         /// One mapped page returned as the opaque context handle to a real
         /// user process. libaio probes `ctx + 16` before deciding whether it
@@ -21589,6 +21739,20 @@ mod aio {
         /// not carry Linux's ring magic, so libaio safely uses the syscall
         /// path that this synchronous backend implements instead.
         libaio_guard_page: Option<u64>,
+    }
+
+    impl AioContext {
+        /// `get_reqs_available()`: how many of `wanted` requests can be taken
+        /// now. A completion keeps its slot until it is reaped. The queue has
+        /// room for that many more when this returns.
+        fn reserve(&mut self, wanted: usize) -> usize {
+            let free = (self.ring_events - 1).saturating_sub(self.completions.len());
+            let taken = wanted.min(free);
+            if self.completions.try_reserve(taken).is_err() {
+                return 0;
+            }
+            taken
+        }
     }
 
     /// Linux's global `aio_nr`: the sum of every live context's `nr_events`,
@@ -21678,7 +21842,9 @@ mod aio {
             perms: narf_memory::RegionPerms::READ | narf_memory::RegionPerms::WRITE,
             phys: alloc::vec![phys].into(),
         };
-        if as_ref.map_region(region).is_err() {
+        // `aio_setup_ring` maps the ring with `do_mmap`.
+        let limits = mapping_limits(current_task_id(), current_mlock_authority());
+        if as_ref.map_region_within(region, limits).is_err() {
             narf_memory::free_frame(narf_memory::PhysFrame::new(phys));
             return Err(ENOMEM);
         }
@@ -21744,6 +21910,12 @@ mod aio {
             return;
         }
 
+        // `ioctx_alloc()` tests the ring's size before `aio_max_nr`.
+        let Some(ring_events) = ring_events(nr_events) else {
+            ctx.set_return(SyscallReturn::ok(EINVAL as u64));
+            return;
+        };
+
         // `fs.aio-max-nr` bounds the sum of every live context's reservation.
         if !aio_charge(nr_events) {
             ctx.set_return(SyscallReturn::ok(EAGAIN as u64));
@@ -21765,6 +21937,7 @@ mod aio {
                 id,
                 AioContext {
                     nr_events,
+                    ring_events,
                     completions: VecDeque::new(),
                     libaio_guard_page,
                 },
@@ -21944,16 +22117,20 @@ mod aio {
         let iocbpp = args.arg2;
         let tid = current_task_id();
 
-        // Unknown context → -EINVAL.
-        let known = with_task_ctxs(tid, |m| m.contains_key(&ctx_id));
-        if !known {
+        // A negative count or an unknown context → -EINVAL. A list longer
+        // than the ring is cut to it (`if (nr > ctx->nr_events)`).
+        let taken = usize::try_from(nr).ok().and_then(|nr| {
+            with_task_ctxs(tid, |m| {
+                m.get_mut(&ctx_id).map(|c| {
+                    let nr = nr.min(c.ring_events).min(AIO_BATCH_MAX);
+                    (nr, c.reserve(nr))
+                })
+            })
+        });
+        let Some((nr, room)) = taken else {
             ctx.set_return(SyscallReturn::ok(EINVAL as u64));
             return;
-        }
-        if !(0..=AIO_RING_MAX).contains(&nr) {
-            ctx.set_return(SyscallReturn::ok(EINVAL as u64));
-            return;
-        }
+        };
         if nr == 0 {
             ctx.set_return(SyscallReturn::ok(0));
             return;
@@ -21961,7 +22138,7 @@ mod aio {
 
         // The user pointer array is `nr` little-endian u64 pointers.
         // SAFETY: copy_from_user_vec validates + brackets the array read.
-        let ptr_bytes = match unsafe { super::copy_from_user_vec(iocbpp, (nr as usize) * 8) } {
+        let ptr_bytes = match unsafe { super::copy_from_user_vec(iocbpp, nr * 8) } {
             Ok(b) => b,
             Err(_) => {
                 ctx.set_return(SyscallReturn::ok(EFAULT as u64));
@@ -21971,7 +22148,11 @@ mod aio {
 
         let mut submitted: i64 = 0;
         let mut pending: Vec<Completion> = Vec::new();
-        for i in 0..(nr as usize) {
+        let room = match pending.try_reserve_exact(room) {
+            Ok(()) => room,
+            Err(_) => 0,
+        };
+        for i in 0..nr {
             let uptr = u64::from_le_bytes(ptr_bytes[i * 8..i * 8 + 8].try_into().unwrap());
 
             // Read the 64-byte iocb body.
@@ -21988,6 +22169,16 @@ mod aio {
             }
             let iocb = decode_iocb(&iocb_bytes);
 
+            // `aio_get_req()`: a request needs a free slot in the ring
+            // before it does anything.
+            if pending.len() == room {
+                if submitted == 0 {
+                    ctx.set_return(SyscallReturn::ok(EAGAIN as u64));
+                    return;
+                }
+                break;
+            }
+
             // Execute synchronously; a bad fd is NOT a syscall error — it
             // surfaces as io_event.res = -EBADF.
             let res = execute_iocb(tid, &iocb);
@@ -22000,7 +22191,8 @@ mod aio {
             submitted += 1;
         }
 
-        // Stage all completions on the context queue.
+        // Stage all completions on the context queue, which `reserve` made
+        // room in.
         with_task_ctxs(tid, |m| {
             if let Some(c) = m.get_mut(&ctx_id) {
                 for comp in pending {
