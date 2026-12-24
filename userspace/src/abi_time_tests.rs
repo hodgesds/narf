@@ -3214,7 +3214,7 @@ fn bracketed(clock: u64, reference: &dyn Fn() -> Option<i128>) -> Option<[i128; 
 /// around it, and nothing says when. If the readings take 50 us, as they can
 /// on an emulated CPU that shares its host with others, that leaves 250 ppm
 /// open after 200 ms at either end. So the wait goes on, up to 1.6 s, until
-/// the readings leave no more than 40 ppm open. More than 200 ppm at the end
+/// the readings leave no more than 40 ppm open. More than 100 ppm at the end
 /// measures nothing.
 fn clock_rate_ppm(
     clock: u64,
@@ -3234,7 +3234,7 @@ fn clock_rate_ppm(
             return Ok((least, most));
         }
         if wait >= LONGEST {
-            return if most - least <= 200 {
+            return if most - least <= 100 {
                 Ok((least, most))
             } else {
                 Err("reading a clock took too long to measure its rate")
@@ -3258,7 +3258,9 @@ fn smoke_abi_time_ntp_frequency_steers_monotonic_not_raw() -> TestResult {
             tx[TX_FREQ] = scaled_ppm as u64;
             call(Syscall::Adjtimex.raw(), a0(tx.as_mut_ptr() as u64))
         };
-        let raw = || clock_gettime_ns(CLOCK_MONOTONIC_RAW);
+        // The counter clock, read without a system call: the shorter the two
+        // readings around a clock, the less is left open. CLOCK_MONOTONIC_RAW
+        // is held to it below.
         let kernel = || Some(i128::from(narf_scheduler::narf_time::local_clock()));
         if set_freq(500 << 16).is_none() {
             return Err("adjtimex(ADJ_FREQUENCY) failed");
@@ -3282,7 +3284,7 @@ fn smoke_abi_time_ntp_frequency_steers_monotonic_not_raw() -> TestResult {
                 // the next failure tells a no-op steer (ppm ~0) from a
                 // wrong-scale one. Same Box::leak pattern as the
                 // timer-pump discriminator (#2659).
-                let (least, most) = clock_rate_ppm(clock, &raw)?;
+                let (least, most) = clock_rate_ppm(clock, &kernel)?;
                 if most < 480 || least > 520 {
                     let msg = alloc::format!("{what} (measured {least} to {most} ppm)");
                     let s: &'static str = alloc::boxed::Box::leak(msg.into_boxed_str());
@@ -3304,7 +3306,7 @@ fn smoke_abi_time_ntp_frequency_steers_monotonic_not_raw() -> TestResult {
         if restored.is_none() {
             return Err("restoring frequency 0 failed");
         }
-        let (least, most) = clock_rate_ppm(CLOCK_MONOTONIC, &raw)?;
+        let (least, most) = clock_rate_ppm(CLOCK_MONOTONIC, &kernel)?;
         if most < -20 || least > 20 {
             let msg = alloc::format!(
                 "frequency 0 must return CLOCK_MONOTONIC to the counter's rate (measured {least} to {most} ppm)"
