@@ -884,8 +884,9 @@ pub fn resolve_inner_pid(task: u64, inner_pid: u64) -> Option<u64> {
 /// Test/reset hook — wipe all namespace state.
 #[doc(hidden)]
 pub fn __test_reset() {
-    *TASK_PID_NS.lock() = Some(BTreeMap::new());
-    *TASK_PID_NS_FOR_CHILDREN.lock() = Some(BTreeMap::new());
+    let active = TASK_PID_NS.lock().replace(BTreeMap::new());
+    let for_children = TASK_PID_NS_FOR_CHILDREN.lock().replace(BTreeMap::new());
+    drop((active, for_children));
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
