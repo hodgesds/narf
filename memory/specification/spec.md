@@ -341,6 +341,10 @@ impl SharedPolicy {
 /// Whether any file can have such a policy (`mbind`, or tmpfs `mpol=`).
 pub fn shared_policy_possible() -> bool;
 pub fn install_policy_hook(f: fn(PolicyOf) -> Mempolicy);
+/// Told under the VMA transaction that the stack of address space `space` that
+/// began at `bottom` begins at `new_bottom`, so that its range policy grows too.
+pub type StackGrowthHook = fn(space: u64, bottom: u64, new_bottom: u64);
+pub fn install_stack_growth_hook(hook: StackGrowthHook);
 /// Allocations under a policy try one node at a time, nearest first: its
 /// default zone, then Dma32 above that zone's reserve; a node whose memory is
 /// all below 4 GiB begins with Dma32, also under a policy that only prefers

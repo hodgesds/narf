@@ -2875,7 +2875,8 @@ policy of what they unmap; every new mapping (`mmap`, including a
 replacing `MAP_FIXED`, `shmat`, `brk` growth) starts without one; `mremap`
 carries a moved VMA's policies to the new place (`copy_vma` →
 `vma_dup_policy`), keeps the source's under `MREMAP_DONTUNMAP`, and gives
-the grown part of a VMA the policy of its old end (`vma_expand`); a fork
+the grown part of a VMA the policy of its old end (`vma_expand`), as a stack
+gives its lowest VMA's to what it grows by (`expand_downwards`); a fork
 child gets no policy of a `VM_DONTCOPY` mapping. Those changes are made under
 the VMA transaction of the change, or right after an `mmap` that publishes
 outside it. `mbind` leaves a range whose policy `mpol_equal` finds equal to

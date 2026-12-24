@@ -179,6 +179,48 @@ fn smoke_abi_mbind_policy_goes_with_the_vma() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_mbind_policy_goes_with_the_vma);
 
+/// A stack that grows keeps the policy of its lowest VMA for the new pages
+/// (`expand_downwards`), and the mapping above is none of its business.
+fn smoke_abi_mbind_policy_follows_a_growing_stack() -> TestResult {
+    use narf_memory::{Region, RegionPerms, VirtAddr};
+    with_space(|| {
+        let space = crate::handlers::current_address_space().ok_or("no test address space")?;
+        let base = anon(0, 8, false)?;
+        // A guard page under one page of stack, with free room below.
+        if call(Syscall::Munmap.raw(), a1(base, 7 * PAGE)) != Some(0) {
+            return Err("setup: munmap failed");
+        }
+        let (guard, stack) = (base + 6 * PAGE, base + 7 * PAGE);
+        space
+            .map_region(Region {
+                base: VirtAddr::new(guard),
+                len: PAGE,
+                perms: RegionPerms::STACK_GUARD | RegionPerms::LOCK_EXEMPT,
+                phys: alloc::vec::Vec::new().into(),
+            })
+            .map_err(|_| "setup: no guard page")?;
+        if mbind(stack, 1, MPOL_BIND, NODE0) != Some(0) || bound(guard) {
+            return Err("mbind of the stack failed");
+        }
+        // SAFETY: the test's address space has a live root of its own, and the
+        // allocator and the direct map are up.
+        if unsafe { space.try_grow_stack(VirtAddr::new(guard - PAGE)) }.is_err() {
+            return Err("the stack did not grow");
+        }
+        if !bound(guard) || !bound(guard - PAGE) || !bound(stack) {
+            return Err("the grown part of a stack lost the stack's policy");
+        }
+        if bound(guard - 2 * PAGE) || bound(stack + PAGE) {
+            return Err("the stack's policy reaches past the stack");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mbind_policy_follows_a_growing_stack
+);
+
 /// `mremap` carries a VMA's policy with it: a move copies it to the new
 /// place (`copy_vma` → `vma_dup_policy`) and closes the old VMA, growth in
 /// place extends the VMA and its policy, a shrink unmaps the tail's, and

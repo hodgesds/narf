@@ -894,6 +894,29 @@ pub fn install_policy_hook(f: fn(PolicyOf) -> Mempolicy) {
     POLICY_HOOK.store(f as usize, Ordering::Release);
 }
 
+/// `fn(space, bottom, new_bottom)`: the stack mapping of address space `space`
+/// that began at `bottom` begins at `new_bottom` now.
+pub type StackGrowthHook = fn(u64, u64, u64);
+
+static STACK_GROWTH_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install what keeps a stack's memory policy with it when it grows. It is called
+/// under the address space's VMA transaction.
+pub fn install_stack_growth_hook(hook: StackGrowthHook) {
+    STACK_GROWTH_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Tell the syscall layer about a stack that grew ([`StackGrowthHook`]).
+pub(crate) fn stack_grew(space: u64, bottom: u64, new_bottom: u64) {
+    let v = STACK_GROWTH_HOOK.load(Ordering::Acquire);
+    if v != 0 {
+        // SAFETY: only `install_stack_growth_hook` stores here, a
+        // `StackGrowthHook`.
+        let hook: StackGrowthHook = unsafe { core::mem::transmute(v) };
+        hook(space, bottom, new_bottom);
+    }
+}
+
 fn policy_of(of: PolicyOf) -> Mempolicy {
     let v = POLICY_HOOK.load(Ordering::Acquire);
     if v == 0 {

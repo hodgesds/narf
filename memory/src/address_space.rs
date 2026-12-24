@@ -12654,6 +12654,8 @@ impl AddressSpace {
             .set(Some((plan.new_guard_base + 0x1000, plan.total_stack_bytes)));
         drop(regions);
         drop(huge);
+        // `expand_downwards` moves the start of the VMA, which keeps its policy.
+        crate::mempolicy::stack_grew(self.identity(), plan.guard_base + 0x1000, plan.v_page);
         drop(_vma_guard);
 
         if plan.grown_perms.contains(RegionPerms::LOCKED)

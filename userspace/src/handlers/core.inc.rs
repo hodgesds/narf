@@ -13007,6 +13007,21 @@ pub(crate) fn mremap_mbind_ranges(
     ranges.sort_by_key(|&(start, _, _)| start);
 }
 
+/// A stack grew from `bottom` down to `new_bottom`: the policy of its lowest VMA
+/// grows with it (`expand_downwards` only moves `vm_start`).
+fn mbind_stack_grew(space: u64, bottom: u64, new_bottom: u64) {
+    if !custom_mempolicy_possible() {
+        return;
+    }
+    let mut table = MBIND_TABLE.lock();
+    let ranges = table.as_mut().and_then(|spaces| spaces.get_mut(&space));
+    let lowest = ranges.and_then(|ranges| ranges.iter_mut().find(|range| range.0 == bottom));
+    if let Some((start, len, _)) = lowest {
+        *start = new_bottom;
+        *len += bottom - new_bottom;
+    }
+}
+
 /// Retire an address space's `mbind` range policies. Called from the same
 /// teardown that retires its file-backed VMA ownership and its `mseal`
 /// seals — range policies die with the mm, not with the thread that
@@ -13188,6 +13203,7 @@ fn allocation_policy(of: narf_memory::PolicyOf) -> narf_memory::Mempolicy {
 /// make a policy.
 pub fn install_mempolicy_hooks() {
     narf_memory::install_policy_hook(allocation_policy);
+    narf_memory::install_stack_growth_hook(mbind_stack_grew);
     narf_memory::hugetlb::install_policy_nodes_hook(hugetlb_policy_nodes);
 }
 
