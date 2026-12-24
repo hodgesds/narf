@@ -102,10 +102,9 @@ command failures later.
 prepares the TPM for power loss. Provided method over the
 canonical codec; the operand reuses `StartupType`: `Clear`
 discards state (the reboot / power-off teardown the platform
-shutdown hook submits), `State` saves it for a resume. The
-`State` form's sequencing is owned by the power-suspend program
-(#1003); this method is the raw operation, with no response-code
-folding.
+shutdown hook submits), `State` saves it for a resume (the platform
+transport submits it on suspend, §3.4). This method is the raw
+operation, with no response-code folding.
 
 **Identity (`query_info`, #941).** `get_info` is the synchronous
 cached read; `query_info` is the live query behind it. It is a
@@ -217,6 +216,20 @@ contract:
   Its probe/discovery semantics (PTP register map, host-programmed
   CRB buffers, TPM2-table discovery via `narf_acpi::tpm2_info()`)
   are #939's.
+- **One command at a time (Linux `chip->tpm_mutex`,
+  `tpm_try_get_ops`).** `/dev/tpm0`, `/dev/tpmrm0`, measured boot,
+  attestation and the hwrng source share the chip's one command
+  buffer. The platform transport holds an async mutex over each whole
+  command, from the locality request to its release, and sleeps
+  between two looks at a status register (`usleep_range`, as
+  `tpm_crb.c`, `tpm_tis_core.c` and `tpm_try_transmit` do).
+  Suspend to idle or RAM takes the mutex, submits
+  `TPM2_Shutdown(STATE)` and refuses commands (`NotPresent`) until the
+  resume (`tpm_pm_suspend`, `tpm_pm_resume`); hibernation leaves the
+  chip usable, since its image key is sealed through it. The
+  power-off / reboot hook takes the mutex, submits
+  `TPM2_Shutdown(CLEAR)` and refuses every later command
+  (`tpm_class_shutdown`).
 - **`drivers/tpm` is not a stack.** It is an extension surface
   (extended command set, devfs/sysfs bridges, register models). It
   must not grow a second `TpmDevice` trait, registry, transport,
@@ -229,8 +242,9 @@ contract:
   their surfaces: `/dev/tpm0` + `/dev/tpmrm0` (via
   `filesystem::register_tpm`) and `/sys/class/tpm/tpm0`. The
   transport is the bridges' only production implementation; it
-  bridges sync→async with `block_on_spin` over `submit_raw` (the
-  submit futures are self-waking register polls). The bridges keep
+  bridges sync→async with `narf_filesystem::wait_sync` over
+  `submit_raw`, so the calling task sleeps while the chip is busy.
+  The bridges keep
   no registry of their own — devfs writes and sysfs attribute reads
   alike submit through the installed transport, i.e. through the
   §3.3 registry device. Per-fd state (response slot; the RM node's

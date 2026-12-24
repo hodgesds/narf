@@ -102,6 +102,9 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use async_trait::async_trait;
+use core::future::Future;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::task::{Context, Poll, Waker};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_tpm::{TpmDevice, TpmError as HighLevelTpmError, TpmInfo};
@@ -2772,10 +2775,12 @@ kernel_test_in!(
 ///   4. `registry::unregister` removes exactly that device, and
 ///      a second removal is a no-op.
 ///
-/// The hook's remaining halves — the singleton take and the devfs
-/// unregisters — have no fixture seam (the singleton is real
-/// MMIO), so they are covered by the `devfs_bridge` unregisters'
-/// own tests and the registry test in `narf_tpm`, not here.
+/// The hook's Shutdown under the chip's mutex is covered by
+/// `smoke_tpm_suspend_and_shutdown_take_the_chip`. Its remaining
+/// halves — the singleton take and the devfs unregisters — have no
+/// fixture seam (the singleton is real MMIO), so they are covered by
+/// the `devfs_bridge` unregisters' own tests and the registry test in
+/// `narf_tpm`, not here.
 fn smoke_tpm_teardown_conversation() -> TestResult {
     use narf_tpm::types::TpmRc;
 
@@ -4179,4 +4184,274 @@ fn smoke_tpm_userspace_publication_conversation() -> TestResult {
 kernel_test_in!(
     "drivers/platform/tpm-publication",
     smoke_tpm_userspace_publication_conversation
+);
+
+// ── One command at a time (Linux `chip->tpm_mutex`) ────────────────
+
+/// The CRB model behind a command that takes a while: START.GO reads
+/// back set for [`SlowRegs::BUSY_LOOKS`] looks, and only then does the
+/// model fetch the command from the host buffer — so a second
+/// submitter's bytes would be what it runs.
+struct SlowRegs {
+    dev: Arc<FakeTpmDevice>,
+    /// Looks at START left before the command runs; 0 when none is in
+    /// progress.
+    busy: AtomicU32,
+    /// A register was written while a command was in progress.
+    mixed: AtomicBool,
+}
+
+impl SlowRegs {
+    const BUSY_LOOKS: u32 = 4;
+}
+
+impl CrbRegs for SlowRegs {
+    fn rd32(&self, offset: u64) -> u32 {
+        if offset == tpm::REG_CRB_CTRL_START {
+            let left = self.busy.load(Ordering::SeqCst);
+            if left > 1 {
+                self.busy.store(left - 1, Ordering::SeqCst);
+                return CRB_CTRL_START_GO;
+            }
+            if left == 1 {
+                self.busy.store(0, Ordering::SeqCst);
+                self.dev.wr32(offset, CRB_CTRL_START_GO);
+            }
+        }
+        self.dev.rd32(offset)
+    }
+
+    fn wr32(&self, offset: u64, value: u32) {
+        if offset == tpm::REG_CRB_CTRL_CANCEL && value & 1 != 0 {
+            // The command in progress is given up, not run.
+            self.busy.store(0, Ordering::SeqCst);
+        }
+        if self.busy.load(Ordering::SeqCst) != 0 {
+            self.mixed.store(true, Ordering::SeqCst);
+        }
+        if offset == tpm::REG_CRB_CTRL_START && value & CRB_CTRL_START_GO != 0 {
+            self.busy.store(Self::BUSY_LOOKS, Ordering::SeqCst);
+            return;
+        }
+        self.dev.wr32(offset, value);
+    }
+
+    fn rd8(&self, offset: u64) -> u8 {
+        self.dev.rd8(offset)
+    }
+
+    fn wr8(&self, offset: u64, value: u8) {
+        self.dev.wr8(offset, value);
+    }
+}
+
+/// A started CRB model, slow to answer, with the host buffers it was
+/// programmed with.
+struct SlowChip {
+    regs: SlowRegs,
+    wire: tpm::Wire,
+    _buffers: [Vec<u8>; 2],
+}
+
+#[inline(never)]
+fn slow_chip() -> Option<SlowChip> {
+    let mut dev = FakeTpmDevice::crb();
+    let mut cmd_mem = alloc::vec![0u8; 4096];
+    let mut rsp_mem = alloc::vec![0u8; 4096];
+    let cmd_ptr = cmd_mem.as_mut_ptr();
+    let rsp_ptr = rsp_mem.as_mut_ptr();
+    dev.attach_buffers(cmd_ptr, 4096, rsp_ptr, 4096);
+    let dev = Arc::new(dev);
+    tpm::crb_acquire_and_program(
+        dev.as_ref(),
+        cmd_ptr as u64,
+        4096,
+        rsp_ptr as u64,
+        4096,
+        narf_time::Deadline::after_ms(750),
+    )
+    .ok()?;
+    let startup = narf_tpm::tpm2::startup(narf_tpm::tpm2::TPM_SU_CLEAR);
+    submit_crb_sync(&dev, cmd_ptr, rsp_ptr, &startup).ok()?;
+    if !dev.is_started() {
+        return None;
+    }
+    Some(SlowChip {
+        regs: SlowRegs {
+            dev,
+            busy: AtomicU32::new(0),
+            mixed: AtomicBool::new(false),
+        },
+        wire: tpm::Wire::Crb {
+            cmd: tpm::SendBufPtr::new(cmd_ptr),
+            cmd_len: 4096,
+            rsp: tpm::SendBufPtr::new(rsp_ptr),
+            rsp_len: 4096,
+        },
+        _buffers: [cmd_mem, rsp_mem],
+    })
+}
+
+/// Poll two futures in turn until both are done, `a` first, as the
+/// executor would two tasks.
+fn run_both<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+    let mut a = core::pin::pin!(a);
+    let mut b = core::pin::pin!(b);
+    let mut a_out = None;
+    let mut b_out = None;
+    narf_scheduler::block_on_spin(core::future::poll_fn(|cx| {
+        if a_out.is_none() {
+            if let Poll::Ready(out) = a.as_mut().poll(cx) {
+                a_out = Some(out);
+            }
+        }
+        if b_out.is_none() {
+            if let Poll::Ready(out) = b.as_mut().poll(cx) {
+                b_out = Some(out);
+            }
+        }
+        match (a_out.take(), b_out.take()) {
+            (Some(a), Some(b)) => Poll::Ready((a, b)),
+            (a, b) => {
+                a_out = a;
+                b_out = b;
+                Poll::Pending
+            }
+        }
+    }))
+}
+
+/// Whether `resp` answers a TPM2_GetRandom for `n` bytes.
+fn answers_random(resp: &Result<Vec<u8>, tpm::TpmError>, n: u16) -> bool {
+    matches!(resp, Ok(r) if r.len() == 12 + usize::from(n)
+        && r[6..10] == [0u8; 4]
+        && r[10..12] == n.to_be_bytes())
+}
+
+/// Three GetRandoms of `n` bytes through the chip's mutex; whether
+/// each got its own answer.
+async fn three_randoms(ops: &tpm::ChipOps, chip: &SlowChip, n: u16) -> bool {
+    let cmd = narf_tpm::tpm2::get_random(n);
+    for _ in 0..3 {
+        let resp = ops.submit(&chip.regs, chip.wire, &cmd).await;
+        if !answers_random(&resp, n) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Two submitters on one chip: every command gets its own answer and
+/// no register is written while another's command is in progress.
+fn smoke_tpm_submitters_take_turns() -> TestResult {
+    let Some(chip) = slow_chip() else {
+        return TestResult::Fail("CRB model did not start");
+    };
+    let ops = tpm::ChipOps::new();
+    let own_answers = run_both(
+        three_randoms(&ops, &chip, 8),
+        three_randoms(&ops, &chip, 24),
+    );
+    if own_answers != (true, true) {
+        return TestResult::Fail("a submitter got another command's answer");
+    }
+    if chip.regs.mixed.load(Ordering::SeqCst) {
+        return TestResult::Fail("a register was written during another's command");
+    }
+    if chip.regs.dev.go_count() != 7 {
+        return TestResult::Fail("not every command ran exactly once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/tpm-ops", smoke_tpm_submitters_take_turns);
+
+/// A submitter whose future is dropped with its command in progress
+/// does not leave the chip to the next one half way: the command is
+/// cancelled first.
+fn smoke_tpm_abandoned_command_is_cancelled() -> TestResult {
+    let Some(chip) = slow_chip() else {
+        return TestResult::Fail("CRB model did not start");
+    };
+    let ops = tpm::ChipOps::new();
+    let sent = chip.regs.dev.go_count();
+    {
+        let cmd = narf_tpm::tpm2::get_random(8);
+        let mut abandoned = core::pin::pin!(ops.submit(&chip.regs, chip.wire, &cmd));
+        let mut cx = Context::from_waker(Waker::noop());
+        if abandoned.as_mut().poll(&mut cx).is_ready() || chip.regs.busy.load(Ordering::SeqCst) == 0
+        {
+            return TestResult::Fail("the command did not stay in progress");
+        }
+    }
+    let cmd = narf_tpm::tpm2::get_random(24);
+    let resp = narf_scheduler::block_on_spin(ops.submit(&chip.regs, chip.wire, &cmd));
+    if !answers_random(&resp, 24) {
+        return TestResult::Fail("the next command did not get its own answer");
+    }
+    if !chip.regs.dev.cancel_seen() || chip.regs.mixed.load(Ordering::SeqCst) {
+        return TestResult::Fail("the abandoned command was not cancelled first");
+    }
+    if chip.regs.dev.go_count() != sent + 1 {
+        return TestResult::Fail("the abandoned command ran");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/tpm-ops",
+    smoke_tpm_abandoned_command_is_cancelled
+);
+
+/// Suspend and shutdown wait for the command in progress and take the
+/// chip away: later commands are refused without reaching it, until
+/// the resume — or, after a shutdown, for good.
+fn smoke_tpm_suspend_and_shutdown_take_the_chip() -> TestResult {
+    use narf_tpm::tpm2;
+
+    let Some(chip) = slow_chip() else {
+        return TestResult::Fail("CRB model did not start");
+    };
+    let (regs, wire) = (&chip.regs, chip.wire);
+    let ops = tpm::ChipOps::new();
+    let random = tpm2::get_random(8);
+
+    let (resp, suspended) = run_both(ops.submit(regs, wire, &random), ops.suspend(regs, wire));
+    if !answers_random(&resp, 8) || suspended.is_err() || regs.mixed.load(Ordering::SeqCst) {
+        return TestResult::Fail("suspend did not wait for the command in progress");
+    }
+    // The model stops at any Shutdown, like a TPM losing power.
+    if regs.dev.is_started() {
+        return TestResult::Fail("suspend sent no TPM2_Shutdown");
+    }
+    let sent = regs.dev.go_count();
+    let refused = narf_scheduler::block_on_spin(ops.submit(regs, wire, &random));
+    if refused != Err(tpm::TpmError::NotPresent) || regs.dev.go_count() != sent {
+        return TestResult::Fail("a suspended chip was sent a command");
+    }
+
+    // Resume; the firmware's Startup(STATE) comes from the fixture.
+    narf_scheduler::block_on_spin(ops.resume());
+    let startup = tpm2::startup(tpm2::TPM_SU_STATE);
+    if narf_scheduler::block_on_spin(ops.submit(regs, wire, &startup)).is_err() {
+        return TestResult::Fail("a resumed chip refused a command");
+    }
+
+    let (resp, shut_down) = run_both(ops.submit(regs, wire, &random), ops.shut_down(regs, wire));
+    if !answers_random(&resp, 8)
+        || !matches!(&shut_down, Ok(r) if r.len() == 10 && r[6..10] == [0u8; 4])
+        || regs.mixed.load(Ordering::SeqCst)
+        || regs.dev.is_started()
+    {
+        return TestResult::Fail("shutdown did not follow the command in progress");
+    }
+    let sent = regs.dev.go_count();
+    narf_scheduler::block_on_spin(ops.resume());
+    let refused = narf_scheduler::block_on_spin(ops.submit(regs, wire, &random));
+    if refused != Err(tpm::TpmError::NotPresent) || regs.dev.go_count() != sent {
+        return TestResult::Fail("a shut-down chip was sent a command");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/tpm-ops",
+    smoke_tpm_suspend_and_shutdown_take_the_chip
 );
