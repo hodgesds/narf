@@ -245,8 +245,9 @@ impl Session {
             {
                 return Ok(None);
             }
+            // No group key yet: the frame may not go out unprotected.
             if protected && self.default_group.is_none() {
-                return Err(Error::Failed);
+                return Ok(None);
             }
             (false, 17)
         } else {
