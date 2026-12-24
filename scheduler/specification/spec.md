@@ -1485,10 +1485,11 @@ pub struct TaskSpec {
   the wakee goes to the first idle CPU of the asymmetric domain that is big
   enough; if none is, to one on an idle core, then to a thread that is big
   enough beside a busy one, then to any, and among equals to the one with the
-  most capacity. When no other CPU is better, the rules here go on. The policy
-  is not asked, because `select_task_rq` does not say how big the task is.
-  A synchronous wake brings the wakee to the waker's CPU, or keeps it there, only
-  if that CPU is big enough for it.
+  most capacity. When no other CPU is better, the rules here go on. The
+  built-in policies are not asked, because `select_task_rq` does not say how big
+  the task is. Any other policy is asked as on equal CPUs, and finds the sizes in
+  `SchedTopology::cpu_capacity`. A synchronous wake brings the wakee to the
+  waker's CPU, or keeps it there, only if that CPU is big enough for it.
   `home` is told of a parked wakee before this (`parked_wake_push`), so a halted
   `home` may run it once although it is too small; if the task stays busy there,
   the misfit balance below moves it.

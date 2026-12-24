@@ -9319,8 +9319,9 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
 /// the task, or no other CPU is better, and the placement for equal CPUs goes
 /// on.
 ///
-/// The core decides this and does not ask the policy, whose `select_task_rq`
-/// does not learn how big the task is.
+/// The core decides this for the policies that leave the placement to it
+/// ([`policy::uses_core_placement`]): `select_task_rq` does not learn how big
+/// the task is.
 #[inline(never)]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn wake_by_capacity(cell: *const WakeCell, home: u32, task: u64, notified: Option<u32>) -> bool {
@@ -9343,6 +9344,11 @@ fn wake_by_capacity(cell: *const WakeCell, home: u32, task: u64, notified: Optio
         let needed = wakee.dl_capacity.load(Ordering::Acquire);
         return !topology.fits_deadline_task(h, needed)
             && wake_deadline_task(wakee, home, needed, notified);
+    }
+    // A policy with a placement of its own is asked for it, as on equal CPUs.
+    // One that cannot be looked at now is taken for such.
+    if policy::try_with_scheduler(CpuId(home), policy::uses_core_placement) != Some(true) {
+        return false;
     }
     let Some(util) = wakee.cputime.as_deref().map(TaskCputime::util_est) else {
         return false;
