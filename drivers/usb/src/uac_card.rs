@@ -168,6 +168,10 @@ pub struct StreamState {
     pub current_rate_hz: IrqSafeSpinLock<u32>,
     /// Alt setting currently selected on the device (0 = idle).
     pub active_alt: AtomicU8,
+    /// The system slept since the device was programmed, so the next
+    /// `prepare` selects the interface and the rate again
+    /// (`snd_usb_endpoint_suspend`: `need_setup`).
+    pub need_setup: AtomicBool,
     /// Exclusive-open claim.
     pub claimed: AtomicBool,
     /// The live stream's pump state, while a lease is open.
@@ -245,6 +249,7 @@ impl UacCardState {
                 clock_ranges: outcome.clock_ranges[dir].clone(),
                 current_rate_hz: IrqSafeSpinLock::new(rate_hz),
                 active_alt: AtomicU8::new(choice.alt_setting),
+                need_setup: AtomicBool::new(false),
                 claimed: AtomicBool::new(false),
                 live: IrqSafeSpinLock::new(None),
             })
@@ -297,6 +302,67 @@ impl UacCardState {
         }
         if let Some(idx) = self.card_index.lock().take() {
             sound::unregister_hardware_card(idx);
+        }
+    }
+
+    /// `usb_audio_suspend`: the card's PCM streams stop, and their users get
+    /// ESTRPIPE until they prepare or resume them. The bus follows once this
+    /// is done.
+    pub async fn suspend(&self) {
+        let card = *self.card_index.lock();
+        if let Some(card) = card {
+            // A stream that does not stop ends in XRUN. Errors do not prevent
+            // a system sleep.
+            let _ = sound::suspend_hardware_card(card).await;
+        }
+        for dir in [&self.playback, &self.capture].into_iter().flatten() {
+            dir.need_setup.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// `usb_audio_resume`: the mixer gets its values back
+    /// (`snd_usb_mixer_resume`). The streams are left to their users.
+    pub async fn resume(&self) {
+        for dir in [&self.playback, &self.capture].into_iter().flatten() {
+            let Some(fu) = &dir.fu else {
+                continue;
+            };
+            if fu.has_volume() {
+                let volume = *fu.volume_db256.lock();
+                self.fu_restore(fu, FU_CS_VOLUME, &crate::uac::encode_volume(volume as i16))
+                    .await;
+            }
+            // Never written, the switch is the device's own.
+            if fu.muted.load(Ordering::SeqCst) {
+                self.fu_restore(fu, FU_CS_MUTE, &crate::uac::encode_mute(true))
+                    .await;
+            }
+        }
+    }
+
+    /// [`Self::fu_set_cur`] from a task. A device that is gone is found by
+    /// the supervisor.
+    async fn fu_restore(&self, fu: &FuState, cs: u8, data: &[u8]) {
+        let request = (
+            0x21,
+            crate::uac::REQ_SET_CUR,
+            crate::uac::fu_wvalue(cs, CHANNEL_MASTER),
+            crate::uac::fu_windex(fu.unit_id, self.ac_iface),
+        );
+        let transport = self.control_transport.lock().clone();
+        if let Some(t) = transport {
+            let _ = t.control_out(request.0, request.1, request.2, request.3, data);
+        } else if let Some(xhci) = self.xhci() {
+            let _ = xhci
+                .control_out(
+                    self.slot_id,
+                    request.0,
+                    request.1,
+                    request.2,
+                    request.3,
+                    data,
+                )
+                .await;
         }
     }
 
@@ -1122,11 +1188,15 @@ impl UacStream {
     }
 
     fn program_device(&mut self, alt: u8, rate_hz: u32) -> Result<(), SoundError> {
-        if self.dir.active_alt.load(Ordering::SeqCst) != alt {
+        let setup = self.dir.need_setup.load(Ordering::SeqCst);
+        if setup || self.dir.active_alt.load(Ordering::SeqCst) != alt {
             self.card.set_interface(self.dir.iface, alt)?;
             self.dir.active_alt.store(alt, Ordering::SeqCst);
         }
-        if *self.dir.current_rate_hz.lock() != rate_hz {
+        // A fixed clock needs no setup, and has none.
+        let set_rate =
+            setup && (self.card.version == UacVersion::V1 || self.dir.clock_programmable);
+        if set_rate || *self.dir.current_rate_hz.lock() != rate_hz {
             // Record the rate the device was actually left
             // running at (post-snap, readback-verified), never
             // the bare request. A fixed UAC2 clock cannot move
@@ -1137,6 +1207,7 @@ impl UacStream {
             let programmed = self.card.set_rate(&self.dir, rate_hz)?;
             *self.dir.current_rate_hz.lock() = programmed;
         }
+        self.dir.need_setup.store(false, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -1249,6 +1320,19 @@ impl PcmHardware for UacStream {
         Ok(())
     }
 
+    /// Only the pump stops, without a control transfer: a system suspend
+    /// calls this from a task. The samples and the interface stay. The end
+    /// of the pause programs a device that slept meanwhile again.
+    fn pause(&mut self, paused: bool) -> Result<(), SoundError> {
+        if paused {
+            self.shared.invalidate_generation();
+            self.running = false;
+            return Ok(());
+        }
+        self.prepare()?;
+        self.start()
+    }
+
     fn pointer(&self) -> u64 {
         self.shared.frames_clocked.load(Ordering::SeqCst)
     }
@@ -1335,6 +1419,12 @@ fn spawn_pump(
     narf_scheduler::spawn(async move {
         let ctrl = card.xhci();
         loop {
+            // No packet starts while the bus sleeps, and the suspend waits for
+            // the one that runs.
+            let packet_work = match &ctrl {
+                Some(c) => Some(c.begin_work().await),
+                None => None,
+            };
             if !shared.is_current(gen) {
                 break;
             }
@@ -1361,6 +1451,7 @@ fn spawn_pump(
                     }
                 }
             }
+            drop(packet_work);
             narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
         }
     });

@@ -270,10 +270,13 @@ pub fn port_suspend_write_value(orig: u32) -> Option<u32> {
 /// `XDEV_U0`); USB2 ports first take PLS=Resume (15) so the
 /// device sees resume signalling, then U0 after the resume
 /// interval — `resume_signalling` selects that first write.
-/// Wake enables stay armed. `None` when not in U3.
+/// Wake enables stay armed. `None` when not in U3, or in Resume
+/// for the second write.
 pub fn port_resume_write_value(orig: u32, usb3: bool, resume_signalling: bool) -> Option<u32> {
-    if PortLinkState::from_portsc(orig) != Some(PortLinkState::U3Suspended) {
-        return None;
+    match PortLinkState::from_portsc(orig) {
+        Some(PortLinkState::U3Suspended) => {}
+        Some(PortLinkState::Resume) if !resume_signalling => {}
+        _ => return None,
     }
     let target = if !usb3 && resume_signalling {
         PortLinkState::Resume

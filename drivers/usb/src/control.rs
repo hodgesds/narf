@@ -116,6 +116,8 @@ pub const fn get_descriptor(desc_type: u8, desc_index: u8, lang_id: u16, len: u1
 /// §9.4, Table 9-6).
 pub const FEATURE_ENDPOINT_HALT: u16 = 0;
 pub const FEATURE_DEVICE_REMOTE_WAKEUP: u16 = 1;
+/// `USB_INTRF_FUNC_SUSPEND`, an interface feature.
+pub const FEATURE_FUNCTION_SUSPEND: u16 = 0;
 
 /// Build a standard CLEAR_FEATURE setup packet (USB 2.0 §9.4.1):
 /// host-to-device, recipient encoded in the low bits of
@@ -164,6 +166,21 @@ pub const fn set_feature_device_remote_wakeup() -> Setup {
 /// host (`usb_disable_remote_wakeup`).
 pub const fn clear_feature_device_remote_wakeup() -> Setup {
     clear_feature(RT_RECIP_DEVICE, FEATURE_DEVICE_REMOTE_WAKEUP, 0)
+}
+
+/// `usb_enable_remote_wakeup` and `usb_disable_remote_wakeup`: a SuperSpeed
+/// device has no DEVICE_REMOTE_WAKEUP. Its first interface gets
+/// SET_FEATURE(FUNCTION_SUSPEND) with the low-power and remote-wakeup
+/// options, or with none (USB 3.2 §9.4.9).
+pub const fn remote_wakeup(super_speed: bool, on: bool) -> Setup {
+    if super_speed {
+        let options = if on { 0x0300 } else { 0 };
+        set_feature(RT_RECIP_INTERFACE, FEATURE_FUNCTION_SUSPEND, options)
+    } else if on {
+        set_feature_device_remote_wakeup()
+    } else {
+        clear_feature_device_remote_wakeup()
+    }
 }
 
 pub const fn set_configuration(config: u8) -> Setup {

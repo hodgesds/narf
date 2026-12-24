@@ -317,6 +317,70 @@ fn smoke_usb_sysfs_ext_power_group() -> TestResult {
 }
 kernel_test_in!("drivers/usb/sysfs-ext", smoke_usb_sysfs_ext_power_group);
 
+/// Who may wake the system: a boot keyboard from the start, and any other
+/// device that offers remote wakeup once its `power/wakeup` says so. A device
+/// that runtime PM has suspended is listed for the resume before the sleep.
+fn smoke_usb_sysfs_ext_wakeup() -> TestResult {
+    reset();
+    let keyboard = device(3, true);
+    let with = |slot: u8, attributes: u8| {
+        let mut dev = Arc::into_inner(device(slot, false)).expect("one owner");
+        dev.busnum = slot;
+        dev.configs[0][7] = attributes;
+        // The boot protocol of a mouse.
+        dev.configs[0][9 + 7] = 2;
+        Arc::new(dev)
+    };
+    let mouse = with(4, 0xa0);
+    let disk = with(5, 0x80);
+    let r = (|| {
+        for dev in [&keyboard, &mouse, &disk] {
+            publish_device_at(PCI, dev);
+        }
+        let files = [
+            alloc::format!("{PCI}/usb7/7-1.2/power"),
+            alloc::format!("{PCI}/usb4/4-1/power"),
+            alloc::format!("{PCI}/usb5/5-1/power"),
+        ];
+        if show(&files[0], "wakeup") != "enabled\n"
+            || show(&files[1], "wakeup") != "disabled\n"
+            || show(&files[2], "wakeup") != "<none>"
+        {
+            return Err("power/wakeup has the wrong default");
+        }
+        let wakers = || -> alloc::vec::Vec<u8> {
+            let devices = usb_power::wakeup_devices(CONTROLLER);
+            devices.iter().map(|d| d.slot).collect()
+        };
+        if wakers() != [3] {
+            return Err("only the keyboard may wake the system at first");
+        }
+        store(&files[0], "wakeup", "disabled").map_err(|_| "disabled refused")?;
+        store(&files[1], "wakeup", "enabled").map_err(|_| "enabled refused")?;
+        if wakers() != [4] {
+            return Err("power/wakeup does not decide who wakes the system");
+        }
+        usb_power::__note_port_suspend_for_test(CONTROLLER, 9, 2, true);
+        let suspended = usb_power::suspended_devices(CONTROLLER);
+        if suspended.len() != 1 || suspended[0].hub_port != Some((9, 2)) {
+            return Err("the device that runtime PM suspended was missed");
+        }
+        for dev in [&keyboard, &mouse, &disk] {
+            unpublish_device(dev);
+        }
+        if !wakers().is_empty() {
+            return Err("an unplugged device may still wake the system");
+        }
+        Ok(())
+    })();
+    reset();
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("drivers/usb/sysfs-ext", smoke_usb_sysfs_ext_wakeup);
+
 fn smoke_usb_sysfs_ext_authorization() -> TestResult {
     reset();
     let r = (|| {

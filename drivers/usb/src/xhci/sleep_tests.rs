@@ -226,6 +226,13 @@ fn smoke_xhci_sleep_refuses_a_failed_save() -> TestResult {
     {
         return TestResult::Fail("a controller got the wrong quirks");
     }
+    let renoir = Quirks::of(0x1022, 0x1639);
+    if renoir.d3cold_allowed(true)
+        || !renoir.d3cold_allowed(false)
+        || !Quirks::default().d3cold_allowed(true)
+    {
+        return TestResult::Fail("D3cold is not barred for suspend-to-idle on Renoir alone");
+    }
     TestResult::Pass
 }
 kernel_test_in!(
@@ -296,6 +303,9 @@ fn smoke_xhci_ports_come_back_from_u3() -> TestResult {
     let woken = port_resume_step(port(PortLinkState::Resume, on), true, false);
     if !woken.moves || woken.write.is_some() {
         return TestResult::Fail("a port that its device woke was not finished");
+    }
+    if port_resume_step(port(PortLinkState::Resume, on), true, true) != to(PortLinkState::U0) {
+        return TestResult::Fail("a USB 3 port that its device woke does not reach U0");
     }
     if port_resume_step(port(PortLinkState::RxDetect, 0), true, false).moves {
         return TestResult::Fail("a port that lost its device was resumed");

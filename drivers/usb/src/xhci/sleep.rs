@@ -33,6 +33,7 @@ use narf_bus::BusDevice;
 use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_power::device_pm::{DevicePmError, DevicePmOps};
+use narf_power::pci_pm::PciDevPm;
 use narf_time::Deadline;
 
 use super::op::{self, PortLinkState, PortStatus};
@@ -88,8 +89,8 @@ pub(super) struct Quirks {
     save_may_hang: bool,
     /// `XHCI_RESET_ON_RESUME`.
     reset_on_resume: bool,
-    /// `XHCI_BROKEN_D3COLD_S2I`: only D3hot works.
-    pub(super) no_d3cold: bool,
+    /// `XHCI_BROKEN_D3COLD_S2I`: suspend-to-idle may only use D3hot.
+    no_idle_d3cold: bool,
 }
 
 impl Quirks {
@@ -110,8 +111,14 @@ impl Quirks {
                     | (0x1b21, 0x3042) // ASMedia
                     | (0x1d17, 0x9202) // Zhaoxin
             ),
-            no_d3cold: (vendor, device) == (0x1022, 0x1639), // AMD Renoir
+            no_idle_d3cold: (vendor, device) == (0x1022, 0x1639), // AMD Renoir
         }
+    }
+
+    /// Whether the controller may lose its power in this sleep; `idle` for
+    /// suspend-to-idle.
+    fn d3cold_allowed(&self, idle: bool) -> bool {
+        !(idle && self.no_idle_d3cold)
     }
 }
 
@@ -154,6 +161,9 @@ pub(super) struct Sleep {
     lost: AtomicBool,
     /// The supervisor has yet to look for devices lost in the sleep.
     check_ports: AtomicBool,
+    /// This kernel halted the controller to power the machine off. Not set
+    /// in a hibernation image, which is taken before.
+    powered_off: AtomicBool,
 }
 
 /// Work in progress on a controller; a suspend waits for its end.
@@ -210,6 +220,7 @@ impl Sleep {
             asleep: AtomicBool::new(false),
             lost: AtomicBool::new(false),
             check_ports: AtomicBool::new(false),
+            powered_off: AtomicBool::new(false),
         }
     }
 
@@ -448,7 +459,9 @@ pub(super) fn port_resume_step(portsc: u32, ours: bool, usb3: bool) -> PortStep 
         }
         (Some(PortLinkState::U3Suspended), true) => (with_link(quiet, PortLinkState::Resume), true),
         (Some(PortLinkState::U3Suspended), false) => (before | WAKE_BITS, false),
-        // The device woke the port already.
+        // The device woke the port already. A USB 3 one waits for U0
+        // (`handle_port_status`).
+        (Some(PortLinkState::Resume), true) if usb3 => (with_link(quiet, PortLinkState::U0), true),
         (Some(PortLinkState::Resume), true) => (quiet, true),
         _ => (quiet, false),
     };
@@ -493,10 +506,17 @@ impl Regs for MmioRegs<'_> {
 }
 
 impl Xhci {
-    /// Start one round of the supervisor's work; waits while a suspend
-    /// holds the controller (Linux: `hub_wq` is frozen).
-    pub(crate) async fn begin_hub_work(&self) -> User<'_> {
+    /// Start new work, such as a round of the supervisor or the next packet
+    /// of an audio stream; waits while a suspend holds the controller (Linux:
+    /// `hub_wq` is frozen).
+    pub(crate) async fn begin_work(&self) -> User<'_> {
         self.sleep.enter(false).await
+    }
+
+    /// [`Self::begin_operation`] for a caller that cannot wait: `None` while
+    /// a suspend holds the controller.
+    pub(crate) fn try_begin_operation(&self) -> Option<User<'_>> {
+        self.sleep.try_enter(true)
     }
 
     /// Start one operation of a class driver. See [`Sleep::enter`].
@@ -542,11 +562,10 @@ impl Xhci {
         self.sleep.check_ports.swap(false, Ordering::SeqCst)
     }
 
-    /// Whether root port `port` has a device but is off. After a sleep this
-    /// says that the port lost power or that the device was replaced.
-    pub(crate) fn root_port_dropped(&self, port: u8) -> bool {
-        self.portsc(port)
-            .is_some_and(|v| v & op::PORTSC_CCS != 0 && v & op::PORTSC_PED == 0)
+    /// Whether root port `port` is on. One with a device that is not lost
+    /// power, or its device was replaced.
+    pub(crate) fn root_port_enabled(&self, port: u8) -> bool {
+        self.portsc(port).is_some_and(|v| v & op::PORTSC_PED != 0)
     }
 
     fn write_portsc(&self, port: u8, value: u32) {
@@ -752,6 +771,9 @@ impl Xhci {
             };
             let usb3 = self.port_protocol(port) == 3;
             let step = port_resume_step(portsc, ours.contains(&port), usb3);
+            if step.moves && link(portsc) == Some(PortLinkState::Resume) {
+                crate::usb_power::root_port_woke(self.id(), port);
+            }
             if let Some(value) = step.write {
                 self.write_portsc(port, value);
             }
@@ -894,6 +916,15 @@ impl Xhci {
         Ok(())
     }
 
+    /// Whether the controller still has the registers of this kernel. One
+    /// that lost power, or is out of reach, does not.
+    fn keeps_registers(&self) -> bool {
+        let regs = MmioRegs(self);
+        let dcbaa = u64::from(regs.read(Reg::Op(op::OP_DCBAAP)))
+            | u64::from(regs.read(Reg::Op(op::OP_DCBAAP + 4))) << 32;
+        dcbaa == self.dcbaa.dma_addr().raw()
+    }
+
     /// The restored hibernation image finds a controller that the boot
     /// kernel used (`power_lost` in `xhci_pci_resume`).
     fn restore_after_power_loss(&self) {
@@ -907,10 +938,16 @@ impl Xhci {
 pub(super) struct ControllerPm {
     pub(super) xhci: Arc<Xhci>,
     pub(super) device: BusDevice,
+    /// The PCI layer below this driver, for a PCI controller.
+    pub(super) pci: Option<Arc<PciDevPm>>,
 }
 
 impl DevicePmOps for ControllerPm {
     fn suspend(&self) -> Result<(), DevicePmError> {
+        if let Some(pci) = &self.pci {
+            let idle = narf_power::suspend::pm_suspend_no_platform();
+            pci.set_d3cold_allowed(self.xhci.sleep.quirks.d3cold_allowed(idle));
+        }
         self.xhci
             .suspend_controller(narf_bus::wakeup::device_may_wakeup(&self.device))
     }
@@ -938,10 +975,19 @@ impl DevicePmOps for ControllerPm {
         }
     }
     fn poweroff(&self) -> Result<(), DevicePmError> {
-        self.freeze()
+        self.freeze()?;
+        self.xhci.sleep.powered_off.store(true, Ordering::SeqCst);
+        Ok(())
     }
+    /// In the restored image, or after a power-off that failed. The second
+    /// finds the controller as [`Self::poweroff`] left it, and it goes on:
+    /// the image that is now obsolete may be on a USB disk.
     fn restore(&self) -> Result<(), DevicePmError> {
-        self.xhci.restore_after_power_loss();
+        let xhci = &self.xhci;
+        if xhci.sleep.powered_off.swap(false, Ordering::SeqCst) && xhci.keeps_registers() {
+            return self.thaw();
+        }
+        xhci.restore_after_power_loss();
         Ok(())
     }
 }

@@ -9990,6 +9990,8 @@ struct FakeControlTransport {
     mute: narf_lib::sync::IrqSafeSpinLock<u8>,
     volume: narf_lib::sync::IrqSafeSpinLock<[u8; 2]>,
     fail: core::sync::atomic::AtomicBool,
+    /// SET_INTERFACE requests seen.
+    interfaces: core::sync::atomic::AtomicU32,
 }
 
 impl FakeControlTransport {
@@ -9998,6 +10000,7 @@ impl FakeControlTransport {
             mute: narf_lib::sync::IrqSafeSpinLock::new(0),
             volume: narf_lib::sync::IrqSafeSpinLock::new([0, 0]),
             fail: core::sync::atomic::AtomicBool::new(false),
+            interfaces: core::sync::atomic::AtomicU32::new(0),
         }
     }
 }
@@ -10005,14 +10008,19 @@ impl FakeControlTransport {
 impl crate::uac_card::ControlTransport for FakeControlTransport {
     fn control_out(
         &self,
-        _rt: u8,
-        _req: u8,
+        rt: u8,
+        req: u8,
         value: u16,
         _index: u16,
         data: &[u8],
     ) -> Result<(), narf_drivers_sound::SoundError> {
         if self.fail.load(core::sync::atomic::Ordering::SeqCst) {
             return Err(narf_drivers_sound::SoundError::BadState);
+        }
+        if (rt, req) == (0x01, crate::control::REQ_SET_INTERFACE) {
+            self.interfaces
+                .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            return Ok(());
         }
         match (value >> 8) as u8 {
             crate::uac::FU_CS_MUTE => {
@@ -13320,8 +13328,15 @@ fn smoke_uac_dispatch_unbind_reaches_unbind() -> TestResult {
 }
 kernel_test_in!("drivers/usb/uac", smoke_uac_dispatch_unbind_reaches_unbind);
 
-fn smoke_uac_pm_suspend_refuses_live_lease() -> TestResult {
+/// An open stream does not keep the system awake. The sleep stops it, and
+/// the device is programmed again before it runs on. The mixer gets its values
+/// back.
+fn smoke_uac_stream_goes_on_after_a_system_sleep() -> TestResult {
     use crate::uac::{BindOutcome, UacTopology};
+    use crate::uac_card::{UacStream, UsbAudioCard};
+    use core::sync::atomic::Ordering;
+    use narf_drivers_sound::hardware::{PcmDevice, PcmHardware};
+    use narf_drivers_sound::mixer::{ControlId, ControlKind, ControlValue};
     crate::uac::__reset_uac_for_test();
     let cfg = uac1_headset_config();
     let topo = UacTopology::parse(&cfg).expect("topo");
@@ -13331,6 +13346,8 @@ fn smoke_uac_pm_suspend_refuses_live_lease() -> TestResult {
     }
     let state =
         crate::uac_card::UacCardState::from_bind(9, &topo, &choices, &BindOutcome::default());
+    let transport = alloc::sync::Arc::new(FakeControlTransport::new());
+    state.__set_control_transport_for_test(transport.clone());
     let (out_dci, in_dci) = crate::uac::find_audio_streaming_iso_eps(&cfg);
     crate::uac::__push_uac_for_test(crate::uac::UacDevice {
         controller: 0,
@@ -13341,39 +13358,73 @@ fn smoke_uac_pm_suspend_refuses_live_lease() -> TestResult {
         card: Some(state.clone()),
         card_error: None,
     });
-    // Idle: no lease open, so suspend is Ok — even though the
-    // bind-time default alt is already non-zero, which is why the
-    // busy signal is the live lease and not `active_alt`.
-    if crate::uac::suspend_uac_devices().is_err() {
-        return TestResult::Fail("suspend idle UAC");
-    }
-    if crate::uac::resume_uac_devices().is_err() {
-        return TestResult::Fail("resume idle UAC");
-    }
-    // An open playback lease makes suspend Busy; dropping the
-    // lease clears the live pump and suspend is Ok again.
-    let lease = match crate::uac_card::UacStream::with_iso(
-        state.clone(),
-        false,
-        alloc::boxed::Box::new(FakeIso(FakeIsoState::new())),
-    ) {
-        Ok(s) => s,
-        Err(_) => return TestResult::Fail("playback lease"),
+    let card = UsbAudioCard(state.clone());
+    let mute = ControlId {
+        index: 0,
+        kind: ControlKind::MasterMute,
     };
-    if !matches!(
-        crate::uac::suspend_uac_devices(),
-        Err(narf_power::device_pm::DeviceSuspendError::Busy)
-    ) {
-        return TestResult::Fail("suspend must refuse a live lease");
-    }
-    drop(lease);
-    if crate::uac::suspend_uac_devices().is_err() {
-        return TestResult::Fail("suspend after lease drop");
-    }
+    let sleep = || {
+        narf_scheduler::block_on_spin(crate::uac::suspend_uac_devices());
+        narf_scheduler::block_on_spin(crate::uac::resume_uac_devices());
+    };
+    let result = (|| {
+        card.set_control(mute, ControlValue::Boolean(true))
+            .map_err(|_| "mute")?;
+        *transport.mute.lock() = 0;
+        // The lease of the sound layer, which programs the device.
+        let mut lease = card.open(false, 0).map_err(|_| "open")?;
+        lease
+            .configure(card.default_params(false))
+            .and_then(|()| lease.prepare())
+            .map_err(|_| "prepare")?;
+        let before = transport.interfaces.load(Ordering::SeqCst);
+        sleep();
+        if *transport.mute.lock() != 1 {
+            return Err("the mixer did not get its value back");
+        }
+        for (programmed, what) in [
+            (1, "the interface was not selected after the sleep"),
+            (1, "the interface is selected without a sleep"),
+        ] {
+            lease.prepare().map_err(|_| "prepare after the sleep")?;
+            if transport.interfaces.load(Ordering::SeqCst) != before + programmed {
+                return Err(what);
+            }
+        }
+        drop(lease);
+        // A stream that runs, stepped by hand.
+        let mut stream = UacStream::with_iso(
+            state.clone(),
+            false,
+            alloc::boxed::Box::new(FakeIso(FakeIsoState::new())),
+        )
+        .map_err(|_| "playback lease")?;
+        stream
+            .configure(card.default_params(false))
+            .and_then(|()| stream.prepare())
+            .and_then(|()| stream.start())
+            .and_then(|()| stream.pump_once())
+            .map_err(|_| "start")?;
+        let clocked = stream.pointer();
+        stream.pause(true).map_err(|_| "pause")?;
+        if clocked == 0 || stream.pump_once().is_ok() {
+            return Err("the stream ran on in the pause");
+        }
+        sleep();
+        stream.pause(false).map_err(|_| "the end of the pause")?;
+        if stream.pump_once().is_err() || stream.pointer() <= clocked {
+            return Err("the stream did not go on where it was");
+        }
+        Ok(())
+    })();
+    let _ = card.set_control(mute, ControlValue::Boolean(false));
     crate::uac::__reset_uac_for_test();
-    TestResult::Pass
+    result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
-kernel_test_in!("drivers/usb/uac", smoke_uac_pm_suspend_refuses_live_lease);
+kernel_test_in!(
+    "drivers/usb/uac",
+    smoke_uac_stream_goes_on_after_a_system_sleep
+);
 
 fn smoke_uac_pump_generation_stop_start() -> TestResult {
     use crate::uac::{BindOutcome, UacTopology};

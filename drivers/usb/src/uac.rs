@@ -3144,44 +3144,46 @@ pub fn register_initcalls() {
     // System power management (#779): one registry entry; the
     // handlers read live state at call time, so registration at
     // init time covers every device bound later.
-    narf_power::device_pm::register_device_pm(
+    narf_power::system_pm::register_async_system_pm(
         "snd-usb-audio",
-        suspend_uac_devices,
-        resume_uac_devices,
+        alloc::sync::Arc::new(UacSystemPm),
     );
 }
 
-/// System-PM suspend for USB audio (#779): refuse (Busy) while
-/// any bound UAC device has a live stream lease, so S3 never
-/// strands an open stream. Otherwise there is nothing
-/// device-side to power down: USB bus power is the xHCI
-/// controller's domain (it registers its own device_pm entry),
-/// and a UAC stream is just isochronous transfers on that bus.
-/// Note the busy signal is the live lease, not `active_alt`:
-/// `from_bind` seeds `active_alt` with the default streaming alt,
-/// so a never-opened card already reads non-zero there.
-pub(crate) fn suspend_uac_devices() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
-    use narf_power::device_pm::DeviceSuspendError as E;
-    let busy = UAC_DEVICES.lock().iter().any(|dev| {
-        dev.card.as_ref().is_some_and(|state| {
-            state
-                .playback
-                .as_ref()
-                .is_some_and(|s| s.live.lock().is_some())
-                || state
-                    .capture
-                    .as_ref()
-                    .is_some_and(|s| s.live.lock().is_some())
-        })
-    });
-    if busy {
-        return Err(E::Busy);
-    }
-    Ok(())
+/// `usb_audio_suspend` and `usb_audio_resume` for every bound card, before the
+/// bus goes down and once it is back. An open stream does not prevent the
+/// sleep.
+struct UacSystemPm;
+
+fn bound_cards() -> Vec<alloc::sync::Arc<crate::uac_card::UacCardState>> {
+    let devices = UAC_DEVICES.lock();
+    devices.iter().filter_map(|dev| dev.card.clone()).collect()
 }
 
-/// System-PM resume for USB audio (#779): no-op. Streams re-open
-/// through the normal path; nothing was powered down device-side.
-pub(crate) fn resume_uac_devices() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
-    Ok(())
+pub(crate) async fn suspend_uac_devices() {
+    for card in bound_cards() {
+        card.suspend().await;
+    }
+}
+
+pub(crate) async fn resume_uac_devices() {
+    for card in bound_cards() {
+        card.resume().await;
+    }
+}
+
+impl narf_power::system_pm::AsyncSystemPm for UacSystemPm {
+    fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
+        alloc::boxed::Box::pin(async {
+            suspend_uac_devices().await;
+            Ok(())
+        })
+    }
+
+    fn resume_from_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
+        alloc::boxed::Box::pin(async {
+            resume_uac_devices().await;
+            Ok(())
+        })
+    }
 }

@@ -714,6 +714,14 @@ pub async fn hub_port_suspend_change(
     }
 }
 
+/// Whether the driver of a parked device has to take it up again: the device
+/// signals a remote wakeup, or its port is awake already, as after a system
+/// sleep.
+pub async fn parked_port_woke(xhci_dev: &crate::xhci::Xhci, parent_hub_slot: u8, port: u8) -> bool {
+    !hub_port_is_suspended(xhci_dev.id(), parent_hub_slot, port)
+        || hub_port_suspend_change(xhci_dev, parent_hub_slot, port).await == Some(true)
+}
+
 /// True iff `port` of hub `parent_hub_slot` is currently marked
 /// suspended in the registry — the bookkeeping bit
 /// [`idle_suspend_pass`] sets and [`resume_port`] clears. This
@@ -1113,10 +1121,10 @@ async fn unbind_hub_subtree(xhci_dev: &Xhci, slot_id: u8) {
 /// WBDI-bridged sensors) is removed and unpublished via
 /// `fingerprint::unbind_all_fp`
 /// (#922), and the hub registry is cleared.
-/// Registered class drivers' per-slot unbind hooks are NOT called
-/// on this path, and classes with neither a pumped clear nor a
-/// wholesale unbind here (UAC / btusb / CCID / CTAP)
-/// keep their class-level registries across recovery — the
+/// Registered class drivers' per-slot unbind hooks run first, as on an
+/// unplug: they are all that UAC, btusb and module drivers have. Classes with
+/// no hook and neither a pumped clear nor a wholesale unbind here (CCID /
+/// CTAP) keep their class-level registries across recovery — the
 /// documented remainder of #748. CDC-NCM + r8152 + CDC-ECM +
 /// RNDIS are
 /// NOT in that set: `cdc_ncm::detach_all_ncm`,
@@ -1132,6 +1140,12 @@ async fn unbind_hub_subtree(xhci_dev: &Xhci, slot_id: u8) {
 /// the same BOT device (queue 16, Concern C); the fingerprint clear serves the
 /// same purpose for re-enumerated readers.
 pub fn detach_all_bindings(controller: u8) {
+    // Before the registry forgets which slots were bound.
+    for dev in crate::usbdev::all() {
+        if dev.controller == controller {
+            crate::class_registry::dispatch_unbind(controller, dev.slot);
+        }
+    }
     crate::usbdev::remove_controller(controller);
     hid::clear_boot_keyboards(controller);
     hid::keyboard::unregister_all_keyboards(controller);

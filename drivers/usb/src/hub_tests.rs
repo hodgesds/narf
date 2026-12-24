@@ -505,26 +505,29 @@ kernel_test_in!(
 
 /// A port that is connected but went off had its device replaced between
 /// two walks, or lost its power in a sleep. The connection bit alone does
-/// not show this. A change on a port that is still enabled is nothing
-/// (Linux `hub_port_connect_change`).
+/// not show this. After a new connection on a port that is still enabled the
+/// device has to be looked at (Linux `hub_port_connect_change`).
 fn smoke_hub_walk_reports_a_port_that_went_off() -> TestResult {
     let mut firmware = HubFirmware::new(true);
     let Some(hub) = single_tt_hub(&mut firmware) else {
         return TestResult::Fail("single-TT hub attach failed");
     };
-    for (status, dropped) in [
+    for (status, dropped, enabled, reconnected) in [
         // Connected and powered, with C_PORT_CONNECTION.
-        (&[0x01, 0x01, 0x01, 0x00], 0b1_1110),
+        (&[0x01, 0x01, 0x01, 0x00], 0b1_1110, 0, 0),
         // The same with C_PORT_ENABLE.
-        (&[0x01, 0x01, 0x02, 0x00], 0b1_1110),
-        // The port is enabled.
-        (&[0x03, 0x01, 0x01, 0x00], 0),
+        (&[0x01, 0x01, 0x02, 0x00], 0b1_1110, 0, 0),
+        // The port is enabled, with C_PORT_CONNECTION and with C_PORT_ENABLE.
+        (&[0x03, 0x01, 0x01, 0x00], 0, 0b1_1110, 0b1_1110),
+        (&[0x03, 0x01, 0x02, 0x00], 0, 0b1_1110, 0),
         // No change: the device never got a slot.
-        (&[0x01, 0x01, 0x00, 0x00], 0),
+        (&[0x01, 0x01, 0x00, 0x00], 0, 0, 0),
     ] {
         firmware.port_reply = Some(status);
         let walk = narf_scheduler::block_on_spin(hub.walk_downstream_ports_transport(&firmware, 0));
-        if walk.connected != [1, 2, 3, 4] || walk.dropped != dropped {
+        if walk.connected != [1, 2, 3, 4]
+            || (walk.dropped, walk.enabled, walk.reconnected) != (dropped, enabled, reconnected)
+        {
             return TestResult::Fail("the walk missed or invented a port that went off");
         }
     }
