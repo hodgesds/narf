@@ -767,7 +767,7 @@ pub fn try_forward6(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
     let mut dst = [0u8; 16];
     dst.copy_from_slice(&packet[24..40]);
     // `ip6_rcv_core` drops these ahead of the routing decision.
-    if crate::ip_local::is_loopback_martian6(iface_in, &src, &dst) {
+    if crate::ip_local::is_martian6(iface_in, &src, &dst) {
         return false;
     }
     // Multicast destinations are never unicast-forwarded and a
