@@ -332,7 +332,7 @@ const SYSCALL_INSN_LEN: u64 = 4;
 
 /// The restart errno of a call `nr` that waits to run again, of the kind
 /// `crate::user_task::SYSCALL_RESTART_*`, as `ax` holds it.
-fn restart_errno(nr: u64, kind: u32) -> u64 {
+pub(crate) fn restart_errno(nr: u64, kind: u32) -> u64 {
     match kind {
         crate::user_task::SYSCALL_RESTART_NOINTR => ERESTARTNOINTR,
         crate::user_task::SYSCALL_RESTART_RESTARTBLOCK => ERESTART_RESTARTBLOCK,

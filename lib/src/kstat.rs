@@ -218,6 +218,7 @@ pub fn softirq_count(cpu: usize, vec: usize) -> u64 {
 #[must_use = "the guard must cover the softirq handler"]
 #[derive(Debug)]
 pub struct SoftirqGuard {
+    vec: usize,
     token: usize,
     timed: bool,
     _not_send: PhantomData<*mut ()>,
@@ -228,19 +229,21 @@ pub struct SoftirqGuard {
 pub fn softirq_enter(vec: usize) -> SoftirqGuard {
     note_softirq(vec);
     let enter = SOFTIRQ_ENTER_HOOK.load(Ordering::Acquire);
-    if enter == 0 {
-        return SoftirqGuard {
-            token: 0,
-            timed: false,
-            _not_send: PhantomData,
-        };
-    }
-    // SAFETY: only `set_softirq_time_hooks` stores this slot, from a
-    // `fn() -> usize`, and publishes it with Release.
-    let enter: fn() -> usize = unsafe { core::mem::transmute(enter) };
+    let timed = enter != 0;
+    let token = if timed {
+        // SAFETY: only `set_softirq_time_hooks` stores this slot, from a
+        // `fn() -> usize`, and publishes it with Release.
+        let enter: fn() -> usize = unsafe { core::mem::transmute(enter) };
+        enter()
+    } else {
+        0
+    };
+    // After the hook, which makes this softirq context: the event's flags tell.
+    crate::tracepoint::softirq_entry(vec as u32);
     SoftirqGuard {
-        token: enter(),
-        timed: true,
+        vec,
+        token,
+        timed,
         _not_send: PhantomData,
     }
 }
@@ -248,6 +251,7 @@ pub fn softirq_enter(vec: usize) -> SoftirqGuard {
 impl Drop for SoftirqGuard {
     #[inline]
     fn drop(&mut self) {
+        crate::tracepoint::softirq_exit(self.vec as u32);
         if !self.timed {
             return;
         }

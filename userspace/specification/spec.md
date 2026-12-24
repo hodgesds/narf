@@ -3539,8 +3539,7 @@ involved, those of the running address space, are only tried, in the clock and
 PMI interrupts as in an NMI: when one is held, the user chain is the interrupted
 address alone and the stack copy is empty. A dedicated task is
 woken through an IRQ-safe readiness cell; timer and PMI callbacks do not call
-the allocating global I/O-waiter wake hook. Tracepoint producers, including
-loss-only publications, wake the same task. A release/acquire CPU mask limits
+the allocating global I/O-waiter wake hook. A release/acquire CPU mask limits
 its drain to queues with published work and preserves arrivals racing a drain.
 Ordinary syscall dispatch does not scan perf queues. The consumer retains event
 references under the registry lock, then releases it before record encoding,
@@ -3549,18 +3548,27 @@ readiness callbacks, refresh expiry or reference destruction. It emits
 poll/epoll readers.
 If that IRQ ring is full, or no buffer is free, loss is aggregated by the event
 ID active on each overflowed physical counter, so later counter reuse cannot
-transfer loss to a different event; 256 events, and as many tracepoints, can lose records on one
-CPU between two drains and have each loss counted. Staged samples are written
+transfer loss to a different event; 256 events can lose records on one CPU
+between two drains and have each loss counted. Staged samples are written
 oldest first, to the event that took them even if it was disabled or its task
 has exited since: `PERF_EVENT_IOC_DISABLE`, `PERF_EVENT_IOC_REFRESH`, an enable
 of an event that is on, and the close of an event's descriptor have them in the
 ring before they return. An exiting thread's events leave its CPU first, then
 what they took goes to the ring, and only then its `PERF_RECORD_EXIT` and its
 events' `POLLHUP` (`perf_event_exit_task_context`).
-A tracepoint record names no event. It is for each event of that tracepoint that
-was enabled when the record was made: a task's event if it tracks the task, a
-system-wide one if the record was made on its CPU, and a cgroup event if, on its
-CPU, the task was in its cgroup then or is in one below it.
+A tracepoint hit counts in the events it is for right where it happens
+(`perf_trace.rs`, `perf_tp_event`): the events of its CPU, a cgroup's only while
+the task is in that cgroup or one below it, and those of the running task; the
+events of the task that a wakeup is about count too, and make no sample. A hit
+can come with a run queue locked. So it masks interrupts, allocates nothing,
+wakes nobody, and finds its events in lists that never change and that a writer
+frees only once no hit can look at them. A hit within a hit on the same CPU is
+dropped (`perf_swevent_get_recursion_context`). Samples are staged in a ring of
+512 KiB per CPU. A task writes them to the events' rings 10 ms after the first
+one, or the CPU itself does when its ring is a quarter full and it holds no lock
+any more (`deferred_wake::Work::TraceRecords`, or the exit of a system call).
+Reading the samples makes no reason to read again. A sample that finds the ring
+full is counted as lost for its event.
 On x86_64, remote counter allocation/control uses fixed IPIs in both x2APIC
 and permanently mapped xAPIC mode; xAPIC alone is not a reason to reject a
 system-wide hardware event.
@@ -3898,19 +3906,41 @@ the CPU than `kernel.perf_cpu_time_max_percent` allows; the drain prints
 Linux's line about it. `perf_event_open` refuses a frequency above the limit
 with `EINVAL`. `PERF_SAMPLE_PERIOD` reports the period
 that caused that overflow, not the next adaptive period.
-`PERF_TYPE_TRACEPOINT` subscribes to real `narf-tracing` typed events and
-dynamic-probe fires by numeric ID. Producers enter a bounded allocation-free
-per-CPU queue; payloads up to 256 bytes become `PERF_SAMPLE_RAW`, while
-oversize/full-queue events increment the matching event's loss count. Upstream
-perf discovers this source as `narf_trace` and selects it with `id=<config>`.
+`PERF_TYPE_TRACEPOINT` takes in `config` the id that tracefs gives an event of
+`narf_lib::tracepoint` (another id below 0x1_0000 is `EINVAL`), or one of
+`narf-tracing`'s typed events and named probes, whose ids are above and which
+the perf tool finds as the PMU `narf_trace`. `PERF_SAMPLE_RAW` holds the record
+as the event's `format` file describes it.
 Which hits make a sample follows `perf_swevent_event`: none for an event
 without a period, each one (with the period 1) for an event that samples its
-period and has no frequency, else every `sample_period`th.
-Arbitrary Linux kprobe/uprobe PMU types remain unsupported and fail explicitly;
-NARF does not patch a probe merely because an event fd was opened.
+period and has no frequency, else every `sample_period`th. More than
+`max_samples_per_tick` in a tick throttle the event.
+`perf_trace_event_perm` decides who may open one: a caller without `CAP_PERFMON`
+gets `EPERM` for `PERF_SAMPLE_RAW` while `kernel.perf_event_paranoid` is above
+-1, except for the system call events of a task.
+`task_events.rs` makes the events of this layer. A system call from user mode
+makes `raw_syscalls:sys_enter` and `syscalls:sys_enter_*` after syscall user
+dispatch, ptrace and seccomp let it through, and the exit events before the
+tracer's exit stop, also when it was skipped. A call that slept and is entered
+again to go on is the same call; one that a signal ends returns `-ERESTARTSYS` or
+its siblings, and what follows is another call. A new task returns 0 from the
+call that made it, and a new program 0 from `execve`. Calls by `int 0x80` have the
+raw events alone. `signal:signal_generate` tells what became of each signal that
+is sent (`TRACE_SIGNAL_*`), and `signal:signal_deliver` which action is taken.
+`task:task_newtask`, `task:task_rename` and `sched:sched_process_fork`, `_exec`,
+`_wait`, `_exit` and `_free` follow a task's life. All pids are of the first pid
+namespace.
+`PERF_EVENT_IOC_SET_FILTER` takes the filter language of
+`kernel/trace/trace_events_filter.c` (`EINVAL` for what is no tracepoint, `EEXIST`
+for a second one). `PERF_EVENT_IOC_SET_BPF` attaches a program to the event's
+tracepoint: a hit is counted and sampled only if bit 0 is set in what each of
+the tracepoint's programs returns for it.
+`PERF_EVENT_IOC_QUERY_BPF` lists the programs' ids. A tracepoint event in a group
+is on only while the group's leader is.
+Linux's kprobe and uprobe PMUs do not exist here, as in a kernel without
+`CONFIG_KPROBE_EVENTS` and `CONFIG_UPROBE_EVENTS`.
 `sigtrap` sampling requires a task target plus `remove_on_exec`; each overflow
-queues SIGTRAP with `TRAP_PERF` and the exact `sig_data`. Cgroup, filter, and
-BPF features fail explicitly.
+queues SIGTRAP with `TRAP_PERF` and the exact `sig_data`.
 `exclude_guest` is accepted because NARF never executes nested guest context.
 The `ksymbol` and `bpf_event` record selectors are also accepted as empty
 domains: NARF has neither a runtime kernel-symbol loader nor a BPF VM, so no

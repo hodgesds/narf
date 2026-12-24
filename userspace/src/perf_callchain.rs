@@ -25,6 +25,7 @@
 //! share ([`SampledContext::callchain`], [`SampledContext::user_stack_dump`]).
 
 use super::*;
+use core::cell::UnsafeCell;
 use narf_interrupts::InterruptedUserState;
 use narf_linux_perf_uapi::{
     PERF_CONTEXT_KERNEL, PERF_CONTEXT_USER, PERF_RECORD_MISC_EXACT_IP, PERF_SAMPLE_REGS_ABI_32,
@@ -226,6 +227,11 @@ impl Needs {
         }
     }
 
+    /// Whether a sample holds more of the context than its address.
+    pub(super) fn any(self) -> bool {
+        self.user_regs
+    }
+
     /// In one word, for an atomic that the interrupt reads.
     pub(super) fn pack(self) -> u64 {
         u64::from(self.kernel_frames)
@@ -343,6 +349,7 @@ impl PendingContext {
             chain_user: staged.chain_user,
             exact: staged.exact,
             pmu: Some(&staged.pmu),
+            period: 0,
         }
     }
 
@@ -507,6 +514,244 @@ impl StagedContext {
     }
 }
 
+/// Where a tracepoint was hit: the frame pointer to start from, and how many
+/// return addresses from there on are the tracepoint's own.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Site {
+    pub(super) frame: u64,
+    pub(super) skip: usize,
+}
+
+impl Site {
+    /// Pass `visit` the call chain, from the instruction after the hit on.
+    fn walk(self, mut visit: impl FnMut(u64) -> bool) {
+        // The walk begins with the address that it is given.
+        let mut own = self.skip + 1;
+        narf_scheduler::unwind::walk_kernel(0, self.frame, |address| {
+            if own != 0 {
+                own -= 1;
+                return true;
+            }
+            visit(address)
+        });
+    }
+
+    /// `CALLER_ADDR0`, 0 if there is no frame to tell it from.
+    pub(super) fn ip(self) -> u64 {
+        let mut ip = 0;
+        self.walk(|address| {
+            ip = address;
+            false
+        });
+        ip
+    }
+
+    /// `perf_arch_fetch_caller_regs`.
+    fn caller_regs(self, ip: u64) -> InterruptedUserState {
+        let mut regs = [0; 34];
+        #[cfg(target_arch = "x86_64")]
+        {
+            regs[7] = self.frame;
+            regs[8] = ip;
+            regs[10] = u64::from(narf_arch::x86_64::segments::KERNEL_CS);
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            /// `PSR_MODE_EL1h`.
+            const EL1H: u64 = 5;
+            regs[29] = self.frame;
+            regs[31] = self.frame;
+            regs[32] = ip;
+            regs[33] = EL1H;
+        }
+        InterruptedUserState {
+            user: false,
+            abi: 1,
+            ip,
+            sp: self.frame,
+            regs,
+        }
+    }
+}
+
+/// The words of `dump`'s largest size.
+const DUMP_WORDS: usize = (u16::MAX as usize).div_ceil(8);
+
+/// The context of one tracepoint hit, for all the events that sample it. A CPU
+/// has these for itself and fills one in with interrupts masked. All-zero bytes
+/// are a valid, empty one.
+pub(super) struct TraceContext {
+    /// `perf_fetch_caller_regs`, or the registers of the task's user mode when
+    /// the event is about that.
+    interrupted: InterruptedUserState,
+    user: InterruptedUserState,
+    has_user: bool,
+    kernel_frames: usize,
+    user_frames: usize,
+    dump_bytes: usize,
+    /// The kernel's part and right after it the user's.
+    frames: [u64; RECORD_FRAMES],
+    dump: [u64; DUMP_WORDS],
+}
+
+/// The part of a [`TraceContext`] that one event samples, and what is left of
+/// it in the staged record.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Share<'a> {
+    pub(super) interrupted: Option<&'a InterruptedUserState>,
+    pub(super) user: Option<&'a InterruptedUserState>,
+    pub(super) kernel_frames: &'a [u64],
+    pub(super) user_frames: &'a [u64],
+    pub(super) user_stack: &'a [u8],
+}
+
+impl Share<'_> {
+    pub(super) const EMPTY: Self = Self {
+        interrupted: None,
+        user: None,
+        kernel_frames: &[],
+        user_frames: &[],
+        user_stack: &[],
+    };
+}
+
+/// How many words [`state_words`] makes.
+pub(super) const STATE_WORDS: usize = 38;
+
+/// `state` as words of a staged record.
+pub(super) fn state_words(state: &InterruptedUserState) -> [u64; STATE_WORDS] {
+    let mut words = [0; STATE_WORDS];
+    words[0] = u64::from(state.user);
+    words[1] = state.abi;
+    words[2] = state.ip;
+    words[3] = state.sp;
+    words[4..].copy_from_slice(&state.regs);
+    words
+}
+
+/// The inverse of [`state_words`].
+pub(super) fn state_of_words(words: &[u64; STATE_WORDS]) -> InterruptedUserState {
+    let mut regs = [0; 34];
+    regs.copy_from_slice(&words[4..]);
+    InterruptedUserState {
+        user: words[0] != 0,
+        abi: words[1],
+        ip: words[2],
+        sp: words[3],
+        regs,
+    }
+}
+
+/// The user registers of the running task, for code with the frame pointer
+/// `frame` on this CPU (`perf_get_regs_user`).
+pub(super) fn running_user_regs(frame: u64) -> Option<InterruptedUserState> {
+    match narf_interrupts::interrupted_state() {
+        Some(state) if state.user => Some(state),
+        Some(state) => crate::user_task::interrupted_task_user_regs(state.sp),
+        None => crate::user_task::interrupted_task_user_regs(frame),
+    }
+}
+
+impl TraceContext {
+    /// Fill in what `needs` asks for of the running code, which hit a
+    /// tracepoint at `site`. `user_mode`: the event is about the task's user
+    /// mode. For any context but an NMI.
+    pub(super) fn capture(&mut self, needs: Needs, site: Site, ip: u64, user_mode: bool) {
+        self.kernel_frames = 0;
+        self.user_frames = 0;
+        self.dump_bytes = 0;
+        self.has_user = false;
+        self.interrupted = site.caller_regs(ip);
+        if let Some(user) = running_user_regs(site.frame) {
+            self.user = user;
+            self.has_user = true;
+            if user_mode {
+                self.interrupted = user;
+            }
+        }
+        let mut len = 0;
+        let kernel_limit = usize::from(needs.kernel_frames).min(RECORD_FRAMES);
+        if !user_mode && kernel_limit != 0 {
+            let frames = &mut self.frames;
+            site.walk(|address| {
+                frames[len] = address;
+                len += 1;
+                len < kernel_limit
+            });
+            self.kernel_frames = len;
+        }
+        if !self.has_user {
+            return;
+        }
+        let user_limit = (len + usize::from(needs.user_frames)).min(RECORD_FRAMES);
+        if user_limit == len && needs.user_stack == 0 {
+            return;
+        }
+        // The locks that this takes may be held by the very code that hit the
+        // tracepoint, so it only tries them, as an interrupt does.
+        let space = narf_scheduler::try_current_address_space();
+        let Some(mut reader) = space.as_deref().and_then(AddressSpace::nofault_reader) else {
+            if user_limit != len {
+                self.frames[len] = self.user.ip;
+                self.user_frames = 1;
+            }
+            return;
+        };
+        if user_limit != len {
+            let frames = &mut self.frames;
+            walk_user(
+                &self.user,
+                &mut |at, frame| reader.read(at, frame) == frame.len(),
+                &mut |address| {
+                    frames[len] = address;
+                    len += 1;
+                    len < user_limit
+                },
+            );
+            self.user_frames = len - self.kernel_frames;
+        }
+        if needs.user_stack != 0 {
+            // SAFETY: the words are this context's own, and any bytes are valid
+            // ones. `user_stack` has 16 bits, for which `DUMP_WORDS` has room.
+            let dump = unsafe {
+                core::slice::from_raw_parts_mut(
+                    self.dump.as_mut_ptr().cast::<u8>(),
+                    usize::from(needs.user_stack),
+                )
+            };
+            self.dump_bytes = reader.read(self.user.sp, dump);
+        }
+    }
+
+    /// `perf_instruction_pointer` of the hit.
+    pub(super) fn ip(&self) -> u64 {
+        self.interrupted.ip
+    }
+
+    /// What of it an event with `needs` samples.
+    pub(super) fn share(&self, needs: Needs) -> Share<'_> {
+        if !needs.user_regs {
+            return Share::EMPTY;
+        }
+        let kernel = self.kernel_frames.min(usize::from(needs.kernel_frames));
+        let user = self.user_frames.min(usize::from(needs.user_frames));
+        // SAFETY: `capture` wrote these bytes, which are all in `dump`.
+        let dump = unsafe {
+            core::slice::from_raw_parts(
+                self.dump.as_ptr().cast::<u8>(),
+                self.dump_bytes.min(usize::from(needs.user_stack)),
+            )
+        };
+        Share {
+            interrupted: Some(&self.interrupted),
+            user: self.has_user.then_some(&self.user),
+            kernel_frames: &self.frames[..kernel],
+            user_frames: &self.frames[self.kernel_frames..][..user],
+            user_stack: dump,
+        }
+    }
+}
+
 /// The frame pointer among `state`'s registers.
 fn frame_pointer(state: &InterruptedUserState) -> u64 {
     #[cfg(target_arch = "x86_64")]
@@ -622,6 +867,8 @@ pub(super) struct SampledContext<'a> {
     exact: bool,
     /// What the PMU told, if one took the sample.
     pmu: Option<&'a PmuSample>,
+    /// `perf_sample_data::period`, of the one event that the sample is for next.
+    pub(super) period: u64,
 }
 
 /// Whose addresses, and the addresses.
@@ -640,6 +887,24 @@ impl<'a> SampledContext<'a> {
             chain_user: false,
             exact: false,
             pmu: None,
+            period: 0,
+        }
+    }
+
+    /// A tracepoint hit at `ip` that was staged with `share`.
+    pub(super) fn of_share(ip: u64, share: Share<'a>) -> Self {
+        Self {
+            ip,
+            interrupted: share.interrupted,
+            user: share.user,
+            kernel_frames: share.kernel_frames,
+            user_frames: share.user_frames,
+            user_stack: share.user_stack,
+            // As get_perf_callchain has it from the same registers.
+            chain_user: share.interrupted.is_some_and(|state| state.user),
+            exact: false,
+            pmu: None,
+            period: 0,
         }
     }
 
@@ -932,6 +1197,7 @@ mod tests {
             chain_user: false,
             exact: false,
             pmu: None,
+            period: 0,
         };
         let in_user = SampledContext {
             interrupted: Some(&user),

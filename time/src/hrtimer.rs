@@ -68,6 +68,7 @@ use core::task::Waker;
 
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::tracepoint::{self, Tp};
 
 use crate::timerqueue::{TimerQueueHead, TimerQueueNode};
 
@@ -212,6 +213,11 @@ impl HrTimer {
     #[inline]
     fn node_ptr(&self) -> *mut TimerQueueNode {
         self.node.get()
+    }
+
+    /// What the timer's events call it.
+    fn address(&self) -> usize {
+        ptr::from_ref(self) as usize
     }
 
     /// `container_of(node, struct hrtimer, node)`.
@@ -719,6 +725,22 @@ unsafe fn enqueue_hrtimer(
     leftmost && sub_offset(timer.expires(), base_offset(idx)) < inner.expires_next
 }
 
+/// `trace_hrtimer_start` of `enqueue_hrtimer`: `timer`, whose expiry is set, is
+/// about to be queued.
+#[inline]
+fn trace_start(timer: &HrTimer, mode: HrtimerMode, was_armed: bool) {
+    if tracepoint::enabled(Tp::HrtimerStart) {
+        tracepoint::hrtimer_start(
+            timer.address(),
+            timer.function as usize,
+            timer.expires(),
+            timer.softexpires(),
+            u32::from(mode.0),
+            was_armed,
+        );
+    }
+}
+
 /// Unlink a queued `timer` (`__remove_hrtimer`).
 fn remove_hrtimer(base: &HrTimerCpuBase, inner: &mut CpuBaseInner, timer: &HrTimer) -> bool {
     if timer.state.load(Ordering::Relaxed) != STATE_ENQUEUED {
@@ -838,9 +860,10 @@ unsafe fn start_on(
             None => this_cpu_base(),
         };
         let locked = lock_hrtimer_base(timer);
+        let mut was_armed = false;
         let (old, mut g) = match locked {
             Locked::Base(b, mut g) => {
-                remove_hrtimer(b, &mut g, timer);
+                was_armed = remove_hrtimer(b, &mut g, timer);
                 (Some(b), Some(g))
             }
             Locked::Unbound => (None, None),
@@ -852,6 +875,9 @@ unsafe fn start_on(
             tim
         };
         timer.set_expires_range(soft, delta_ns);
+        // enqueue_hrtimer. With a base locked, if the timer had one: the tracer
+        // starts no timer.
+        trace_start(timer, mode, was_armed);
 
         // switch_hrtimer_base: a running callback keeps the timer where it is.
         let keep = old.is_some_and(|b| timer.callback_running() || ptr::eq(b, want));
@@ -913,7 +939,11 @@ pub fn hrtimer_try_to_cancel(timer: &HrTimer) -> i32 {
             // A cancel never makes an event earlier; the programmed one may
             // fire spuriously and re-program (Linux skips reprogram too
             // unless the timer was the local first event).
-            i32::from(remove_hrtimer(b, &mut g, timer))
+            let queued = remove_hrtimer(b, &mut g, timer);
+            if queued {
+                tracepoint::hrtimer_cancel(timer.address());
+            }
+            i32::from(queued)
         }
     })
 }
@@ -970,10 +1000,17 @@ fn run_hrtimer(base: &'static HrTimerCpuBase, mut g: Guard, timer: &HrTimer, now
     remove_hrtimer(base, &mut g, timer);
     base.callbacks.fetch_add(1, Ordering::Relaxed);
     drop(g);
-    let _ = now;
+    let address = timer.address();
+    if tracepoint::enabled(Tp::HrtimerExpireEntry) {
+        let index = timer.base_index.load(Ordering::Relaxed) as usize;
+        let basenow = add_offset(now, base_offset(index));
+        tracepoint::hrtimer_expire_entry(address, basenow, timer.function as usize);
+    }
     let restart = (timer.function)(timer);
+    tracepoint::hrtimer_expire_exit(address);
     let mut g = base.inner.lock();
     if restart == HrtimerRestart::Restart && timer.state.load(Ordering::Relaxed) == STATE_INACTIVE {
+        trace_start(timer, HrtimerMode::ABS, false);
         // SAFETY: the restarting callback's owner keeps the timer alive.
         unsafe { enqueue_hrtimer(base, &mut g, timer) };
     }
@@ -1497,6 +1534,7 @@ pub fn hrtimers_cpu_dying(dying: usize) -> usize {
             drop(og);
             let mut ng = new.inner.lock();
             timer.cpu.store(new.cpu, Ordering::Release);
+            trace_start(timer, HrtimerMode::ABS, true);
             // SAFETY: still owned by its starter, which keeps it in place.
             let first = unsafe { enqueue_hrtimer(new, &mut ng, timer) };
             let k = if first {

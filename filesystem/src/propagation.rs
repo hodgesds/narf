@@ -397,8 +397,7 @@ impl fmt::Debug for TreeMount {
 ///
 /// LINUX-GAP: Linux asks the inode, which these functions make one of an always
 /// empty directory (`is_empty_dir_inode`). Here such a directory is known by
-/// its path in either filesystem, whatever is in it: `/kernel/tracing` has
-/// files of sysfs's own.
+/// its path in either filesystem, whatever is in it.
 const EMPTY_DIRS: &[&str] = &[
     "/firmware/efi/efivars",
     "/fs/bpf",

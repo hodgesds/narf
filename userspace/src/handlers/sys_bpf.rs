@@ -436,10 +436,11 @@ const TFQ_FD_TYPE: usize = 28;
 const TFQ_PROBE_OFFSET: usize = 32;
 const TFQ_PROBE_ADDR: usize = 40;
 
-/// Resolve the program `(id, fd_type)` behind a task fd. Backed by the
+/// Resolve the program `(id, fd_type)` behind a task fd, and the name of what it
+/// is attached to if that has one. Backed by the
 /// perf-event layer, a `linux-compat` feature; without it there is no fd kind
 /// that carries a program, so this is `None` and the query returns `ENOTSUP`.
-fn task_fd_prog_id(fd: u32) -> Option<(u32, u32)> {
+fn task_fd_prog_id(fd: u32) -> Option<(u32, u32, Option<alloc::string::String>)> {
     crate::perf_event::bpf_task_fd_query(fd)
 }
 
@@ -448,10 +449,8 @@ fn task_fd_prog_id(fd: u32) -> Option<(u32, u32)> {
 ///
 /// NARF answers for the *calling* process's fds: `pid` must name the caller or
 /// another thread of its process. The one fd kind that carries a program is a
-/// perf event with one attached through `PERF_EVENT_IOC_SET_BPF`, which is
-/// tracepoint-shaped; the name buffer comes back empty, because NARF names its
-/// probes by id rather than by string. // LINUX-GAP: no cross-process query
-/// and no tracepoint-name string.
+/// tracepoint event with one attached through `PERF_EVENT_IOC_SET_BPF`; the name
+/// buffer gets the tracepoint's name. // LINUX-GAP: no cross-process query.
 fn task_fd_query(attr_uptr: u64, size: usize) -> i64 {
     let attr = match read_attr(attr_uptr, size) {
         Ok(a) => a,
@@ -478,11 +477,12 @@ fn task_fd_query(attr_uptr: u64, size: usize) -> i64 {
     if !same_thread_group(target, caller) {
         return -ENOTSUP;
     }
-    let (prog_id, fd_type) = match task_fd_prog_id(u32_at(&attr, TFQ_FD)) {
+    let (prog_id, fd_type, name) = match task_fd_prog_id(u32_at(&attr, TFQ_FD)) {
         Some(x) => x,
         // An fd with no BPF program attached — Linux's `ENOTSUPP`.
         None => return -ENOTSUP,
     };
+    let name = name.unwrap_or_default();
 
     // Write the out-fields back into the caller's `attr`. Each is one field,
     // range-checked inside `copy_to_user`, which brackets SMAP and turns a fault
@@ -495,17 +495,24 @@ fn task_fd_query(attr_uptr: u64, size: usize) -> i64 {
         .and_then(|()| put(TFQ_FD_TYPE, &fd_type.to_le_bytes()))
         .and_then(|()| put(TFQ_PROBE_OFFSET, &0u64.to_le_bytes()))
         .and_then(|()| put(TFQ_PROBE_ADDR, &0u64.to_le_bytes()))
-        // Empty name: report length 0.
-        .and_then(|()| put(TFQ_BUF_LEN, &0u32.to_le_bytes()))
+        .and_then(|()| put(TFQ_BUF_LEN, &(name.len() as u32).to_le_bytes()))
     {
         return e;
     }
-    // If the caller offered a name buffer, terminate it.
+    // bpf_task_fd_query_copy, bpf_copy_to_user: as much of the name as there is
+    // room for, terminated, and ENOSPC if that is not all of it.
     let buf_uptr = u64_at(&attr, TFQ_BUF);
-    if buf_uptr != 0 && u32_at(&attr, TFQ_BUF_LEN) > 0 {
+    let room = u32_at(&attr, TFQ_BUF_LEN) as usize;
+    if buf_uptr != 0 && room > 0 {
+        let shown = name.len().min(room - 1);
+        let mut text = alloc::vec::Vec::from(&name.as_bytes()[..shown]);
+        text.push(0);
         // SAFETY: caller-supplied pointer, range-checked inside `copy_to_user`.
-        if let Err(e) = unsafe { copy_to_user(buf_uptr, &[0u8]) } {
+        if let Err(e) = unsafe { copy_to_user(buf_uptr, &text) } {
             return -(e as i64);
+        }
+        if shown != name.len() {
+            return -ENOSPC;
         }
     }
     0
@@ -560,7 +567,9 @@ fn prog_type_capability(prog_type: u32) -> Option<u32> {
         | narf_bpf::prog::BPF_PROG_TYPE_CGROUP_DEVICE
         | narf_bpf::sockmap::BPF_PROG_TYPE_SK_SKB
         | narf_bpf::sockmap::BPF_PROG_TYPE_SK_MSG => Some(CAP_NET_ADMIN),
-        BPF_PROG_TYPE_RAW_TRACEPOINT | BPF_PROG_TYPE_TRACING => Some(CAP_PERFMON),
+        narf_bpf::prog::BPF_PROG_TYPE_TRACEPOINT
+        | BPF_PROG_TYPE_RAW_TRACEPOINT
+        | BPF_PROG_TYPE_TRACING => Some(CAP_PERFMON),
         _ => None,
     }
 }
@@ -589,6 +598,7 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
     // is rejected by type at attach (spec §4.5).
     let context = match prog_type {
         BPF_PROG_TYPE_XDP
+        | narf_bpf::prog::BPF_PROG_TYPE_TRACEPOINT
         | BPF_PROG_TYPE_RAW_TRACEPOINT
         | BPF_PROG_TYPE_TRACING
         | BPF_PROG_TYPE_SOCKET_FILTER => Context::Atomic,
@@ -760,12 +770,16 @@ fn prog_test_run(attr_uptr: u64, size: usize) -> i64 {
     if prog.linux_prog_type() == Some(BPF_PROG_TYPE_SOCKET_FILTER) {
         return prog_test_run_skb(&prog, attr_uptr, size, &attr);
     }
-    // `sk_msg_prog_ops` has no `test_run`. LINUX-GAP: Linux runs an SK_SKB
-    // program through `bpf_prog_test_run_skb`; NARF builds its context only
-    // from a socket in a sockmap.
+    // `sk_msg_prog_ops` and `tracepoint_prog_ops` have no `test_run`.
+    // LINUX-GAP: Linux runs an SK_SKB program through `bpf_prog_test_run_skb`;
+    // NARF builds its context only from a socket in a sockmap.
     if matches!(
         prog.linux_prog_type(),
-        Some(narf_bpf::sockmap::BPF_PROG_TYPE_SK_SKB | narf_bpf::sockmap::BPF_PROG_TYPE_SK_MSG)
+        Some(
+            narf_bpf::prog::BPF_PROG_TYPE_TRACEPOINT
+                | narf_bpf::sockmap::BPF_PROG_TYPE_SK_SKB
+                | narf_bpf::sockmap::BPF_PROG_TYPE_SK_MSG
+        )
     ) {
         return -ENOTSUP;
     }

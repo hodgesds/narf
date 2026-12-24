@@ -270,6 +270,7 @@ pub fn next_deadline() -> Option<Instant>;
 | `tick_handle_periodic_broadcast` (global clockevent) | `hrtimer_run_all_bases()` from HPET / shared clockevent ticks |
 | `hrtimer_get_next_event` (nohz) | `next_event_cycles_local()` (lock-free, IRQ-safe) |
 | `hrtimers_cpu_dying` | `hrtimers_cpu_dying(cpu)`: moves every queued timer to the calling CPU |
+| `trace_hrtimer_start`, `trace_timer_cancel` | every enqueue makes `hrtimer_start`, that of a periodic timer after its callback too, and every timer that leaves the wheel makes `timer_cancel`, before `timer_expire_entry` too |
 | `struct hrtimer_sleeper`, `hrtimer_wakeup`, `schedule_hrtimeout_range` | `SleepHandle` (`arm`, `start`, `refresh_waker`, drop = cancel); expiry wakes by reference |
 | `clock_was_set` | `clock_was_set()` republishes the vvar page, re-evaluates every base and calls the hook of `set_clock_was_set_notifier` (`timerfd_clock_was_set`); called by every wall-clock step (`clock_settime`, `settimeofday`, `ADJ_SETOFFSET`, an NTP step) and by a resume, not by slews |
 | `hrtimer_setup` on a timer in use | `HrTimer::set_clock(clock)`, for a timer that is not queued |
