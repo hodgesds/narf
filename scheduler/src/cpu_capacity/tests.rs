@@ -264,6 +264,15 @@ fn smoke_sched_deadline_runtime_follows_capacity() -> TestResult {
     {
         return TestResult::Fail("dl_task_fits_capacity differs from Linux");
     }
+    if !MODEL.bigger_for_deadline_task(4, 0, heavy.needed_capacity())
+        || MODEL.bigger_for_deadline_task(0, 4, heavy.needed_capacity())
+        || MODEL.bigger_for_deadline_task(4, 5, BIG)
+        || MODEL.bigger_for_deadline_task(4, 0, light.needed_capacity())
+    {
+        return TestResult::Fail(
+            "what a CPU has beyond the need of a task counts, or its lack not",
+        );
+    }
     let window = MODEL.runtime_window(0, light.runtime_cycles, &light);
     if window <= light.runtime_cycles
         || window > light.deadline_cycles

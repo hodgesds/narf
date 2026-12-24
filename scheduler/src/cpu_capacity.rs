@@ -336,6 +336,14 @@ impl SchedTopology {
         !self.asym_capacity() || self.cpu_capacity(cpu) >= needed
     }
 
+    /// Whether `cpu` gets more of a deadline task that needs `needed` done than
+    /// `other`. What it has beyond that makes no difference.
+    #[inline]
+    pub(crate) fn bigger_for_deadline_task(&self, cpu: usize, other: usize, needed: u32) -> bool {
+        self.asym_capacity()
+            && self.cpu_capacity(cpu).min(needed) > self.cpu_capacity(other).min(needed)
+    }
+
     /// How fast a deadline task that needs `needed` uses up its runtime on
     /// `cpu`, in 1/1024. On a CPU that is too small for it that is full speed.
     /// Slowed down, the runtime would last until it is filled up again at the

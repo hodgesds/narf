@@ -3041,6 +3041,58 @@ kernel_test_in!(
     smoke_scheduler_deadline_wake_leaves_a_small_cpu
 );
 
+/// A timer wakes with interrupts masked, where a wake places nothing. A deadline
+/// task that it wakes on a CPU that is too small still runs on a bigger one: its
+/// activation sends it there.
+fn smoke_scheduler_timer_wake_of_a_deadline_task_leaves_a_small_cpu() -> TestResult {
+    reset_probes();
+    let aps = live_aps();
+    if aps.is_empty() || crate::topology::current().asym_capacity() {
+        return TestResult::Skip("needs a second CPU, and CPUs that are equal");
+    }
+    let me = narf_lib::percpu::current_cpu();
+    let Some((id, cell)) = park_probe_on(0, 1, me, None) else {
+        reset_probes();
+        return TestResult::Fail("could not park the probe on this CPU");
+    };
+    let Some(waker) = take_waker(0) else {
+        reset_probes();
+        return TestResult::Fail("probe published no waker");
+    };
+    // As `sched_setattr` does for a user task, here with all of a CPU.
+    let found = crate::PARKED[me]
+        .lock()
+        .as_mut()
+        .and_then(|parked| parked.get_mut(&id))
+        .map(|entry| entry.slot.spec.class = crate::SchedClass::Deadline)
+        .is_some();
+    cell.user_rt.store(true, Ordering::Release);
+    cell.dl_capacity.store(1024, Ordering::Release);
+    resize(&[(me, 512)]);
+    crate::enable_work_stealing();
+    narf_lib::sync::without_interrupts(|| waker.wake());
+    crate::poll_one_round();
+    let ran = wait_for(1_000_000_000, || polls(0) == 2);
+    let ran_on = PROBE_LAST_CPU[0].load(Ordering::Acquire);
+    resize(&[(me, 1024)]);
+    crate::__test_clear_need_resched(me);
+    reset_probes();
+    if !found {
+        return TestResult::Fail("the probe is not where it was parked");
+    }
+    if !ran {
+        return TestResult::Fail("a deadline task that a timer woke did not run");
+    }
+    if !aps.contains(ran_on) {
+        return TestResult::Fail("a deadline task that a timer woke ran on a CPU too small for it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/capacity",
+    smoke_scheduler_timer_wake_of_a_deadline_task_leaves_a_small_cpu
+);
+
 /// Which CPUs a synchronous wake brings its wakee to (Linux
 /// `select_task_rq_fair` and `wake_affine_idle` with `WF_SYNC`): this one while
 /// the waker is all it runs, unless it is isolated, or the wakee's CPU is, or

@@ -7319,6 +7319,56 @@ fn park_slot(
     }
 }
 
+/// Where a runnable deadline task goes instead of `cpu`, which is too small for
+/// it: a bigger CPU, if one is free. Linux decides that in `select_task_rq_dl`,
+/// where a timer's wake is one like any other, and in `push_dl_task`. Here a wake
+/// with interrupts masked is not placed ([`wake_place_and_kick`]), and this is
+/// the first look at its task. `sched_setattr` can also make a task too big for
+/// the CPU that it runs on.
+// Out of line, so that its CPU masks are not in the frame of `enqueue_on`.
+#[inline(never)]
+fn deadline_enqueue_target(cpu: usize, slot: &mut TaskSlot) -> Option<usize> {
+    let topology = topology::current();
+    let needed = slot.awake.dl_capacity.load(Ordering::Acquire);
+    if topology.fits_deadline_task(cpu, needed)
+        || slot.rt_reservation.is_some()
+        || !STEAL_ENABLED.load(Ordering::Acquire)
+        || !slot.awake.executor_runnable()
+        || (slot.awake.mm.is_user() && !user_task_smp_enabled())
+        || isolation::is_isolated(cpu)
+    {
+        return None;
+    }
+    refresh_slot_affinity(slot);
+    let target = find_deadline_cpu(cpu, slot.spec.affinity.allowed.mask(), needed)?;
+    topology
+        .bigger_for_deadline_task(target, cpu, needed)
+        .then_some(target)
+}
+
+/// [`topology::SchedTopology::deadline_target`] among the CPUs of `allowed` that
+/// run no deadline task now.
+fn find_deadline_cpu(home: usize, allowed: CpuMask, needed: u32) -> Option<usize> {
+    let me = narf_lib::percpu::current_cpu();
+    let free: CpuMask = allowed
+        .iter()
+        .filter(|&cpu| {
+            cpu_schedulable(cpu)
+                && !isolation::is_isolated(cpu)
+                && priority_outranks(
+                    SchedClass::Deadline,
+                    Priority::NORMAL,
+                    current_priority(cpu),
+                )
+        })
+        .collect();
+    let idle = |cpu: usize| match cpu == me {
+        true => waker_cpu_idle(me),
+        false => cpu_available_idle(cpu),
+    };
+    topology::current().deadline_target(home, needed, &free, &idle)
+}
+
 /// Push `slot` onto `cpu`'s ready queue. Panics if `init()` hasn't run.
 fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueReason) {
     // A [`wake_on`] destination: one relaxed load unless one is pending.
@@ -7353,6 +7403,16 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
             rt_wake_target(cpu, slot.spec.affinity.allowed.mask(), slot.spec.priority)
         {
             enqueue_on(target, slot, policy::TaskEnqueueReason::Migrated);
+            return;
+        }
+    }
+    // The same for a deadline task on a CPU that is too small for it. It cannot
+    // bounce back either: each step goes to a bigger CPU.
+    if !explicit_wake_cpu && slot.spec.class == SchedClass::Deadline {
+        if let Some(target) = deadline_enqueue_target(cpu, &mut slot) {
+            let cell = slot.awake.clone();
+            enqueue_on(target, slot, policy::TaskEnqueueReason::Migrated);
+            user_policy::note_rt_wake(&cell, target as u32);
             return;
         }
     }
@@ -9526,26 +9586,9 @@ fn move_wakee(wakee: &WakeCell, home: u32, target: u32) -> bool {
 /// this one's is earlier.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn wake_deadline_task(wakee: &WakeCell, home: u32, needed: u32, notified: Option<u32>) -> bool {
-    let me = narf_lib::percpu::current_cpu();
     let allowed = task_affinity(TaskId(wakee.task)).map_or(CpuMask::FULL, |set| set.mask());
-    let free: CpuMask = allowed
-        .iter()
-        .filter(|&cpu| {
-            cpu_schedulable(cpu)
-                && !isolation::is_isolated(cpu)
-                && priority_outranks(
-                    SchedClass::Deadline,
-                    Priority::NORMAL,
-                    current_priority(cpu),
-                )
-        })
-        .collect();
-    let idle = |cpu: usize| match cpu == me {
-        true => waker_cpu_idle(me),
-        false => cpu_available_idle(cpu),
-    };
-    let target = topology::current().deadline_target(home as usize, needed, &free, &idle);
-    let target = target.filter(|&target| target != home as usize);
+    let target =
+        find_deadline_cpu(home as usize, allowed, needed).filter(|&target| target != home as usize);
     match target {
         Some(target) if move_wakee(wakee, home, target as u32) => {
             user_policy::note_rt_wake(wakee, target as u32);

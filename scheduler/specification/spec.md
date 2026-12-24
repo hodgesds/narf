@@ -1265,9 +1265,13 @@ Deadline admission counts a CPU for its capacity (`total_capacity`, Linux
 `dl_bw_capacity`). A deadline task needs a CPU of `runtime * 1024 / deadline`
 (`dl_task_fits_capacity`). When it wakes up on a smaller one it goes to a CPU
 that is big enough and runs no deadline task, idle ones first, or else to the
-biggest such CPU (`cpudl_find`). On a CPU that is big enough its runtime is used
-up slower the less the CPU gets done (`dl_scaled_delta_exec`, without its part
-for the frequency), and the window of a dispatch is longer by the same factor.
+biggest such CPU (`cpudl_find`). A wake with interrupts masked, such as a
+timer's, is not placed; there the enqueue sends the task on when its CPU
+activates it, as it does with a task that has outgrown the CPU that it ran on
+(`push_dl_task`), but only to a bigger CPU. On a CPU that is big enough its
+runtime is used up slower the less the CPU gets done (`dl_scaled_delta_exec`,
+without its part for the frequency), and the window of a dispatch is longer by
+the same factor.
 On one that is too small the runtime runs at full speed, unlike in Linux: slowed
 down, it would never be used up before the deadline fills it up again, and there
 is no deadline server here that would let ordinary tasks run.
