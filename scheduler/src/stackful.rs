@@ -2050,6 +2050,9 @@ unsafe fn try_direct_handoff(
             direct_state
                 .root_batch
                 .store(root_sched.batch, Ordering::Relaxed);
+            direct_state
+                .root_boost
+                .store(root_sched.boost_level, Ordering::Relaxed);
         }
         direct_state
             .root_sched_valid
@@ -2256,6 +2259,13 @@ unsafe fn try_direct_return_to_root(
         let direct_state = &DIRECT_HANDOFF[cpu];
         let root = direct_state.root.load(Ordering::Acquire);
         if root.is_null() {
+            return false;
+        }
+        // A boosted root goes back through the executor, which charges its run
+        // so far and decides whether the next one is boosted.
+        if direct_state.root_sched_valid.load(Ordering::Relaxed)
+            && direct_state.root_boost.load(Ordering::Relaxed) != 0
+        {
             return false;
         }
         // SAFETY: an active handoff pins the off-queue root until either this
@@ -2465,7 +2475,9 @@ struct DirectHandoffState {
     /// to the policy as a wake dispatch when it ends.
     target_wakeup: AtomicBool,
     root_batch: AtomicBool,
-    _active_pad: [u8; 2],
+    /// Its [`crate::policy::SchedRow::boost_level`] when it was dispatched.
+    root_boost: core::sync::atomic::AtomicU8,
+    _active_pad: [u8; 1],
     root: AtomicPtr<KernelTask>,
     root_as: DirectRootAsCell,
     target: AtomicPtr<crate::WakeCell>,
@@ -2530,7 +2542,8 @@ impl DirectHandoffState {
             root_priority: core::sync::atomic::AtomicI8::new(0),
             target_wakeup: AtomicBool::new(false),
             root_batch: AtomicBool::new(false),
-            _active_pad: [0; 2],
+            root_boost: core::sync::atomic::AtomicU8::new(0),
+            _active_pad: [0; 1],
             root: AtomicPtr::new(core::ptr::null_mut()),
             root_as: DirectRootAsCell::new(),
             target: AtomicPtr::new(core::ptr::null_mut()),
@@ -2618,6 +2631,7 @@ pub(crate) fn runnable_direct_root(cpu: usize) -> Option<crate::policy::SchedRow
             // slice it may carry — bounded by the protected slice the
             // wake decision already honours.
             slice_cycles: crate::EEVDF_BASE_SLICE,
+            boost_level: direct_state.root_boost.load(Ordering::Relaxed),
         })
     })
 }
@@ -2749,6 +2763,8 @@ fn stamp_slice_start_at(task: &KernelTask, cpu: usize, now: u64, slice_start: u6
             }
             crate::schedstat::note_dispatch(waited);
         }
+        // After the stamp, which may have ended a sleep.
+        cell.boost.arrive(cpu, now);
     }
     #[cfg(feature = "instruction-quantum")]
     {
@@ -3527,7 +3543,8 @@ impl KernelTask {
             if !control.is_rt_or_dl() {
                 // No custom `sched_setattr` slice: `sched/base_slice_ns`.
                 let slice = if configured == 0 {
-                    crate::tunables::base_slice_cycles()
+                    crate::boost::dispatched_slice(this_cpu())
+                        .unwrap_or_else(crate::tunables::base_slice_cycles)
                 } else {
                     configured
                 };
@@ -3847,6 +3864,19 @@ impl KernelTask {
         }
         self.exec_ctx.store(exec_ctx as *mut _, Ordering::Release);
         let cpu = this_cpu();
+        // Unlike on x86_64, neither the base slice nor one set with
+        // `sched_setattr` is enforced here yet, but only the default one. The
+        // boost policy depends on its slices.
+        if self
+            .user_scheduling
+            .as_ref()
+            .is_some_and(|c| !c.is_rt_or_dl())
+        {
+            let slice = crate::boost::dispatched_slice(cpu).unwrap_or(DEFAULT_SLICE_CYCLES);
+            if self.slice_cycles.load(Ordering::Relaxed) != slice {
+                self.slice_cycles.store(slice, Ordering::Release);
+            }
+        }
         stamp_slice_start(self, cpu);
         let saved_current = CURRENT_STACKFUL_TASK.inner[cpu].load(Ordering::Acquire);
         if !saved_current.is_null() {
@@ -8395,6 +8425,7 @@ pub mod tests {
                     vruntime: START,
                     vdeadline: START,
                     cgroup: crate::priority::CgroupCpuConfig::default(),
+                    boost_level: 0,
                 },
             );
         };

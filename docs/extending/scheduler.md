@@ -42,6 +42,9 @@ pub trait Scheduler: Any + Send + Sync + 'static {
     fn on_tick(&self, ctx: &CpuSchedContext, queue: &RunQueue<'_>) {}
     fn pick_next(&self, cpu: CpuId, queue: &RunQueue<'_>)
         -> Option<TaskHandle>;
+    // Runs a task ahead of its turn, at a discount (BoostScheduler).
+    fn pick_boosted(&self, cpu: CpuId, queue: &RunQueue<'_>)
+        -> Option<TaskHandle> { None }
     fn wakeup_preempt(
         &self,
         ctx: &CpuSchedContext,
@@ -80,7 +83,8 @@ slots. Lifecycle hooks bracket publication and in-flight callbacks. A racing
 older install can return `SchedulerError::Superseded`; a policy requesting
 `QuantumUnit::Cycles` is refused with `CycleModeUnavailable` when the PMU work
 cycle source is unavailable. `EevdfScheduler` is the current default;
-`ClassScheduler`, `FifoScheduler`, and `PriorityScheduler` are also in-tree.
+`BoostScheduler`, `ClassScheduler`, `FifoScheduler`, and `PriorityScheduler` are
+also in-tree.
 Use `current_scheduler_name()` and `current_scheduler_quantum_unit()` for
 diagnostics.
 

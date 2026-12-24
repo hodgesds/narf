@@ -56,14 +56,14 @@ The scheduler debugfs choice files (`sched/policy`,
 bracketed first among the fixed option set, Linux block-scheduler style
 (e.g. `sched/quantum_unit` reads `[nanos] cycles instructions`), and
 `sched/classes` lists the classes the installed policy dispatches
-(`realtime interactive [default] batch idle` under the class and eevdf
-schedulers, which both dispatch `SchedClass`; `(none)` under fifo,
+(`realtime interactive [default] batch idle` under the class, eevdf
+and boost schedulers, which all dispatch `SchedClass`; `(none)` under fifo,
 priority, or an external policy). The bracket is the default class an
 unspecified kernel spawn gets; writing a class name sets it only where
 the read lists classes — under a `(none)` policy the write fails with
 `EINVAL` and changes nothing, and user tasks always keep their Linux
 policy class rather than the kernel default. `sched/policy` is writable: writing one
-of the four built-in names (`eevdf`, `class`, `fifo`, `priority`) installs
+of the five built-in names (`eevdf`, `boost`, `class`, `fifo`, `priority`) installs
 that policy (Linux `sched_features` is likewise a writable name list that
 rejects unknown names, `kernel/sched/debug.c::sched_feat_write`); any other
 input fails with `EINVAL` and leaves the installed policy unchanged.

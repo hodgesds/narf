@@ -3506,7 +3506,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 x86_64::trap::stall_watchdog_init();
 
                 // Choose the boot default scheduler policy from the
-                // `sched_policy=<eevdf|class|fifo|priority>` cmdline arg, BEFORE
+                // `sched_policy=<eevdf|boost|class|fifo|priority>` cmdline arg, BEFORE
                 // `init` installs the default. Unknown/absent leaves the staged
                 // default. Runtime swaps go through `install_scheduler`.
                 if let Some(name) = narf_boot::args().value("sched_policy") {
@@ -4122,7 +4122,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 }
 
                 // Choose the boot default scheduler policy from the
-                // `sched_policy=<eevdf|class|fifo|priority>` cmdline arg, BEFORE
+                // `sched_policy=<eevdf|boost|class|fifo|priority>` cmdline arg, BEFORE
                 // `init` installs the default. Unknown/absent leaves the staged
                 // default. Runtime swaps go through `install_scheduler`.
                 if let Some(name) = narf_boot::args().value("sched_policy") {

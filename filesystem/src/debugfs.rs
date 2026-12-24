@@ -23,9 +23,9 @@
 //!   true)` at torvalds/linux v7.4-rc5). Collapses producer/consumer handoff
 //!   latency (stress-ng `--futex`) at some cost to batching.
 //! - `policy` (rw) — the installed [`Scheduler`] name, bracketed first among
-//!   the four built-ins, Linux block-scheduler style
-//!   (`[class] eevdf fifo priority`), so the file is both the value and the
-//!   option list. Writing one of the four names installs that built-in
+//!   the five built-ins, Linux block-scheduler style
+//!   (`[class] eevdf boost fifo priority`), so the file is both the value and
+//!   the option list. Writing one of the five names installs that built-in
 //!   (`scheduling-policies.md` §6; Linux `sched_features` likewise takes a
 //!   name and rejects unknown ones); anything else is `EINVAL`.
 //! - `quantum_unit` (rw) — the active scheduling unit, same bracketed
@@ -40,7 +40,7 @@
 //! - `classes` (rw) — the `SchedClass` set in rank order with the
 //!   default class for new kernel tasks bracketed
 //!   (`deadline realtime interactive [default] batch idle`), under a policy that
-//!   dispatches classes (class and eevdf). Under a policy that
+//!   dispatches classes (class, eevdf and boost). Under a policy that
 //!   dispatches no `SchedClass` (fifo/priority/external) it reads
 //!   `(none)` and writes are `EINVAL` with no state change — the read
 //!   and the write must agree about whether the knob is live. Writing a
@@ -91,7 +91,7 @@ struct SchedKnob {
 
 /// Render a choice reflector, Linux block-scheduler style: the current
 /// value bracketed first, then the remaining options of the fixed set, one
-/// line — e.g. `[class] eevdf fifo priority`. A current value outside the
+/// line — e.g. `[class] eevdf boost fifo priority`. A current value outside the
 /// known set (e.g. `(none)` before any policy is installed) is still
 /// bracketed first, so the bracketed token is always the live value.
 fn bracketed(current: &str, options: &[&str]) -> String {
@@ -174,11 +174,11 @@ static SCHED_KNOBS: &[SchedKnob] = &[
         name: "policy",
         read: || {
             let name = narf_scheduler::current_scheduler_name().unwrap_or("(none)");
-            bracketed(name, &["eevdf", "class", "fifo", "priority"])
+            bracketed(name, &["eevdf", "boost", "class", "fifo", "priority"])
         },
         // Linux `sched_feat_write` (`kernel/sched/debug.c`): the whole
         // stripped input must name one known feature; unknown names fail.
-        // Same here: the trimmed input must be exactly one of the four
+        // Same here: the trimmed input must be exactly one of the five
         // built-in names the read path reports — no lenient no-op.
         write: Some(|buf| {
             let mut text = buf;
@@ -190,6 +190,7 @@ static SCHED_KNOBS: &[SchedKnob] = &[
             }
             let name = match text {
                 b"eevdf" => "eevdf",
+                b"boost" => "boost",
                 b"class" => "class",
                 b"fifo" => "fifo",
                 b"priority" => "priority",
