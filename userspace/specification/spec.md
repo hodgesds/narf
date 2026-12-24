@@ -1915,7 +1915,8 @@ the backing limit, per-frame lock query, and whole-handle charged lock/unlock
 operations needed to keep those semantics coupled to backing lifetime.
 `frame_refs` reports the mapping references that the registry holds for a frame,
 a creator's included and 0 for one it does not own, which `move_pages(2)`
-compares with the mappings it found. It also
+compares with the mappings it found. `frame_position` is the page's place in an
+interleave cycle, the handle plus its index in the segment. It also
 exposes unnamed-object creation with one creator reference per returned page;
 per-frame retain/release operations report ownership so anonymous shmem can be
 dispatched before the shared-file cache without scanning either registry. Every
@@ -2760,6 +2761,7 @@ a file with 65536 ranges of different policies, the mappings before it bound.
 A file of a tmpfs mounted with `mpol=` starts with that policy. The pages of a
 System V segment are made in `shmget`, by the creator's policy and cpuset, where
 Linux makes each at its first touch: an `mbind` after `shmat` places nothing.
+An interleaved segment starts its cycle at its own number, as tmpfs files do.
 `shmget`, a private or cached file mapping read at `mmap`, `mlock`, `mlockall`
 and the pages that `MCL_FUTURE` locks wait for a full node as a fault does;
 after 16 waits `shmget` and `mmap` are `ENOMEM`, `mlock` is `EAGAIN`, and the

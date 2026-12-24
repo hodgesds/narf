@@ -141,7 +141,11 @@ fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     f(registry.get_or_insert_with(Registry::default))
 }
 
-fn allocate_zeroed_frames(len: u64) -> Result<(u64, Vec<u64>), ShmemError> {
+/// The zeroed pages of an object of `len` bytes. `inode` is its number, which
+/// tells where its first page is in an interleave cycle, so that the first pages
+/// of many small objects do not all go to one node (`shmem_get_pgoff_policy`
+/// adds `i_ino`, the segment's id for System V).
+fn allocate_zeroed_frames(len: u64, inode: u64) -> Result<(u64, Vec<u64>), ShmemError> {
     if len == 0 {
         return Err(ShmemError::BadLen);
     }
@@ -161,10 +165,11 @@ fn allocate_zeroed_frames(len: u64) -> Result<(u64, Vec<u64>), ShmemError> {
         // LINUX-GAP: Linux makes a page at its first touch, where an `mbind`
         // after `shmat` still places it. All are made here, so only the
         // creator's own policy and cpuset do.
+        let position = inode.wrapping_add(index);
         // With the creator's nodes or memory cgroup full, wait for room there,
         // as the touch does in Linux.
         let made = narf_memory::reclaim::alloc_waiting(|| {
-            let frame = narf_memory::alloc_shared_anonymous_frame(None, index)?;
+            let frame = narf_memory::alloc_shared_anonymous_frame(None, position)?;
             // Charged like the shmem page it is; its final free returns that.
             narf_memory::frame::charge_shmem_frame_to_current(frame, 0)
                 .inspect_err(|_| narf_memory::free_frame(frame))?;
@@ -189,9 +194,9 @@ fn allocate_zeroed_frames(len: u64) -> Result<(u64, Vec<u64>), ShmemError> {
 /// up to a page) for process `pid`, or for no process if that is 0. Returns
 /// the new handle id (>0).
 pub fn create(pid: u64, len: u64) -> Result<u64, ShmemError> {
-    let (len_pg, frames) = allocate_zeroed_frames(len)?;
-    let pages = frames.len();
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let (len_pg, frames) = allocate_zeroed_frames(len, handle)?;
+    let pages = frames.len();
     let entry = Box::new(Entry {
         handle,
         pid,
@@ -223,7 +228,7 @@ pub fn create(pid: u64, len: u64) -> Result<u64, ShmemError> {
 /// that reference after publishing (or abandoning) the VMA; mapping and fork
 /// references are retained through the ordinary shared-frame hooks.
 fn vt_create_anonymous(len: u64, out: &mut Vec<u64>) -> bool {
-    let (_, frames) = match allocate_zeroed_frames(len) {
+    let (_, frames) = match allocate_zeroed_frames(len, 0) {
         Ok(result) => result,
         Err(_) => return false,
     };
@@ -305,7 +310,7 @@ pub struct SharedPage(u64);
 
 impl SharedPage {
     pub fn new() -> Result<Self, ShmemError> {
-        let (_, frames) = allocate_zeroed_frames(PAGE)?;
+        let (_, frames) = allocate_zeroed_frames(PAGE, 0)?;
         let phys = frames[0];
         ANONYMOUS_PAGES[anonymous_page_shard(phys)]
             .refs
@@ -572,6 +577,7 @@ pub fn syscall_vtable() -> &'static narf_userspace::handlers::ShmemSyscallVtable
         destroy: vt_destroy,
         pid_of: vt_pid_of,
         owns_frame: vt_owns_frame,
+        frame_position: vt_frame_position,
         frame_locked: vt_frame_locked,
         lock: vt_lock,
         unlock: vt_unlock,
@@ -648,6 +654,13 @@ fn vt_release_frame(phys: u64) -> bool {
     });
     free_phys_frames(reclaim);
     owned
+}
+
+fn vt_frame_position(phys: u64) -> Option<u64> {
+    let registry = REGISTRY.lock();
+    let &(handle, page) = registry.as_ref()?.frames.get(&phys)?;
+    // As in `allocate_zeroed_frames`.
+    Some(handle.wrapping_add(page as u64))
 }
 
 fn vt_owns_frame(phys: u64) -> bool {

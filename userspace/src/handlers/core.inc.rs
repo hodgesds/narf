@@ -13212,9 +13212,15 @@ fn hugetlb_policy_nodes() -> Option<u64> {
 }
 
 /// The place of the page at `va` in its mapping: `vm_pgoff` counts from the
-/// file's start for a file, and is the page number for anonymous memory.
+/// file's start for a file, and is the page number for anonymous memory. A page
+/// of a System V segment is counted as `shmget` counted it.
 fn mapping_page_index(va: u64) -> u64 {
-    crate::mapped_file::interleave_position(mbind_scope(), va).unwrap_or(va >> 12)
+    crate::mapped_file::interleave_position(mbind_scope(), va)
+        .or_else(|| {
+            let phys = mapped_phys(current_address_space()?.as_ref(), va)?;
+            (shmem_vtable()?.frame_position)(phys)
+        })
+        .unwrap_or(va >> 12)
 }
 
 /// Clear the per-CPU active mempolicy after a fault is serviced.
@@ -14041,6 +14047,9 @@ pub struct ShmemSyscallVtable {
     pub pid_of: fn(handle: u64) -> u64,
     /// True only for registry-owned movable RAM, never device/DMA mappings.
     pub owns_frame: fn(phys: u64) -> bool,
+    /// The place in an interleave cycle of a page of a handle: the handle plus
+    /// the page's index. `None` for an unnamed object's page.
+    pub frame_position: fn(phys: u64) -> Option<u64>,
     /// True when SHM_LOCK has made this registry frame unevictable.
     pub frame_locked: fn(phys: u64) -> bool,
     /// Charge and lock a whole handle, enforcing the caller's per-user limit.
