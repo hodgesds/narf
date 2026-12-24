@@ -1735,11 +1735,11 @@ pub(super) fn pm_freeze() -> Result<(), narf_power::device_pm::DeviceSuspendErro
 #[cfg_attr(not(feature = "builtin"), allow(unused_variables))]
 fn pm_suspend_target(wow_allowed: bool) -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     use narf_power::device_pm::DeviceSuspendError;
-    let _control = CONTROL.try_lock().ok_or(DeviceSuspendError::Busy)?;
+    let _control = super::pm_lock(|| CONTROL.try_lock())?;
     let Some(owner) = OWNER.lock().clone() else {
         return Ok(());
     };
-    let mut o = owner.try_lock().ok_or(DeviceSuspendError::Busy)?;
+    let mut o = super::pm_lock(|| owner.try_lock())?;
     if o.removed {
         return Ok(());
     }
@@ -1752,7 +1752,7 @@ fn pm_suspend_target(wow_allowed: bool) -> Result<(), narf_power::device_pm::Dev
     }
     if o.manual.retained() {
         if let Some(station) = o.station.clone() {
-            let mut radio = station.try_lock().ok_or(DeviceSuspendError::Busy)?;
+            let mut radio = super::pm_lock(|| station.try_lock())?;
             interface::retire(&station);
             let _ = radio.retire();
         }
@@ -1773,7 +1773,7 @@ fn pm_suspend_target(wow_allowed: bool) -> Result<(), narf_power::device_pm::Dev
         return Ok(());
     }
     if let Some(station) = o.station.clone() {
-        let mut radio = station.try_lock().ok_or(DeviceSuspendError::Busy)?;
+        let mut radio = super::pm_lock(|| station.try_lock())?;
         interface::retire(&station);
         if !radio.retire() {
             o.pinned = true;
@@ -1839,7 +1839,7 @@ fn wow_suspend(o: &mut Owner) -> Result<bool, narf_power::device_pm::DeviceSuspe
     let Some(station) = o.station.clone() else {
         return Ok(false);
     };
-    let mut radio = station.try_lock().ok_or(DeviceSuspendError::Busy)?;
+    let mut radio = super::pm_lock(|| station.try_lock())?;
     let triggers = ar9003::wow::map_triggers(&ar9003::wow::WowlanRequest {
         disconnect: config.disconnect,
         magic_pkt: config.magic_packet,
@@ -1928,7 +1928,7 @@ fn wow_resume(o: &mut Owner) -> Result<(), narf_power::device_pm::DeviceSuspendE
     o.wow_sleeping = false;
     o.suspended = false;
     if let Some(station) = station {
-        let mut radio = station.try_lock().ok_or(DeviceSuspendError::Busy)?;
+        let mut radio = super::pm_lock(|| station.try_lock())?;
         if let Err(error) = radio.wow_resume() {
             let _ = writeln!(
                 narf_console::Writer,
@@ -1983,7 +1983,7 @@ pub(super) fn pm_resume_work(
         return Ok(None);
     };
     {
-        let mut o = owner.try_lock().ok_or(DeviceSuspendError::Busy)?;
+        let mut o = super::pm_lock(|| owner.try_lock())?;
         if !o.suspended || o.removed {
             return Ok(None);
         }

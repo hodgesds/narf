@@ -1742,7 +1742,12 @@ cause clear, AR_RC_HOSTIF pulse on completion timeout) plus
 RXEOL drops RXEOL|RXORN from IMR until the RX pass completes. FATAL (HOST1
 fatal/PERR, completion timeout) fails and terminally stops the owner. The
 worker sleeps until the vector, a stack TX enqueue or a 20 ms housekeeping
-tick for millisecond MLME/RSNA deadlines. Stop kills IER/async/sync/MSI
+tick for millisecond MLME/RSNA deadlines. It follows the vector to the CPU
+that takes it, as the tasklet does; a polled owner's worker runs on any CPU,
+and so do the bring-up, supervisor, reset, remove and resume tasks. Code that
+cannot sleep (suspend, resume, a retune, `set_power_save`) waits a bounded time
+for a holder of the owner or radio lock on another CPU before it reports Busy.
+Stop kills IER/async/sync/MSI
 priority enables and disables MSI before the vector is drained and freed; a
 failed MSI disable quarantines the vector. Covered by
 `smoke_ar9285_packet_msi_cause_kill_resume_and_fatal`. Physical MSI delivery

@@ -131,6 +131,9 @@ pub(super) struct Device<P: Port, E: Environment, K: Engine = Packet<P>> {
     /// Held from taking a batch of received frames until all are delivered. If
     /// the radio is in use meanwhile, the rest stays here for the next pass.
     receive_turn: Mutex<Batch>,
+    /// The worker's wake source as last seen, for a sender that finds the
+    /// radio in use.
+    wake: IrqSafeSpinLock<Option<Arc<super::irq::Signal>>>,
     /// The worker, while another caller has that turn.
     receive_waiting: IrqSafeSpinLock<Option<Waker>>,
     #[cfg(feature = "kernel-test")]
@@ -143,6 +146,11 @@ impl<P: Port, E: Environment, K: Engine> core::fmt::Debug for Device<P, E, K> {
             .field("up", &self.up)
             .finish_non_exhaustive()
     }
+}
+/// The radio, waiting for a step of the worker on another CPU to end. `None`
+/// while a scan or another long operation keeps it.
+fn lock_radio<T>(radio: &Mutex<T>) -> Option<impl core::ops::DerefMut<Target = T> + '_> {
+    super::brief_lock(super::BRIEF_LOCK_MS, || radio.try_lock())
 }
 trait HostClose: Sync {
     fn close(&self);
@@ -185,7 +193,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
         monitor: Arc<MonitorState>,
     ) -> Result<Self, Error> {
         let (own, closed, publication, manual) = {
-            let owner = radio.try_lock().ok_or(Error::Busy)?;
+            let owner = lock_radio(&radio).ok_or(Error::Busy)?;
             (
                 owner.local(),
                 owner.closed(),
@@ -209,6 +217,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
             bssid: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
             receive_turn: Mutex::new(Batch::default()),
+            wake: IrqSafeSpinLock::new(None),
             receive_waiting: IrqSafeSpinLock::new(None),
             #[cfg(feature = "kernel-test")]
             receive_hook: IrqSafeSpinLock::new(None),
@@ -513,8 +522,13 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
                 .map_err(|_| ())
         })??;
         // Interrupt-driven service sleeps until a vector fires; stack TX is
-        // the other wake source.
-        if let Some(signal) = self.radio.try_lock().and_then(|r| r.interrupt()) {
+        // the other wake source. The worker may be at the radio on another
+        // CPU, past the point where it takes new frames.
+        let signal = match self.radio.try_lock() {
+            Some(radio) => radio.interrupt(),
+            None => self.wake.lock().clone(),
+        };
+        if let Some(signal) = signal {
             signal.raise();
         }
         Ok(())
@@ -528,7 +542,12 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
     /// radio can tell, so there is no answer while another caller uses it, nor
     /// for a received frame while a reset or suspend holds the chip.
     fn permission(&self, epoch: Option<u64>) -> Option<bool> {
-        let mut radio = self.radio.try_lock()?;
+        let mut radio = match epoch {
+            Some(_) => self.radio.try_lock()?,
+            // A sender cannot come back later: its frame is lost if the
+            // worker is at the radio on another CPU just now.
+            None => super::brief_lock(1, || self.radio.try_lock())?,
+        };
         if epoch.is_some() && radio.service_held() {
             return None;
         }
@@ -878,7 +897,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
         if self.closed.load(Ordering::Acquire) {
             return Err(-5);
         }
-        let mut radio = self.radio.try_lock().ok_or(-16)?;
+        let mut radio = lock_radio(&self.radio).ok_or(-16)?;
         radio.set_power_save(enabled).map_err(|error| match error {
             Error::Profile => -95,
             Error::Busy => -16,
@@ -1115,7 +1134,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
     for Device<P, E, K>
 {
     fn channel_geometry(&self) -> Option<super::channel_width::Geometry> {
-        self.radio.try_lock().map(|radio| radio.geometry())
+        lock_radio(&self.radio).map(|radio| radio.geometry())
     }
     async fn associate_profile(
         &self,
@@ -1126,7 +1145,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
     }
     fn retune_channel(&self, frequency: u16) -> Result<super::channels::Transition, Error> {
         super::channels::channel(frequency)?;
-        let radio = self.radio.try_lock().ok_or(Error::Busy)?;
+        let radio = lock_radio(&self.radio).ok_or(Error::Busy)?;
         if self.closed.load(Ordering::Acquire)
             || !self.admitted.load(Ordering::Acquire)
             || !matches!(
@@ -1650,7 +1669,7 @@ pub(super) fn publish(radio: super::RetainedRadio) -> Result<Arc<Native>, Error>
     let authority = narf_net::trusted_net_authority()
         .and_then(|cap| cap.derive().ok())
         .ok_or(Error::Profile)?;
-    let own = radio.try_lock().ok_or(Error::Busy)?.local();
+    let own = lock_radio(&radio).ok_or(Error::Busy)?.local();
     let (netdev, fresh) = {
         let mut slot = NETDEV.lock();
         match slot.as_ref() {
@@ -1695,15 +1714,24 @@ pub(super) fn publish(radio: super::RetainedRadio) -> Result<Arc<Native>, Error>
     }
     device.link(None);
     device.admitted.store(true, Ordering::Release);
-    {
-        let mut radio = device.radio.try_lock().ok_or(Error::Busy)?;
+    let signal = {
+        let mut radio = lock_radio(&device.radio).ok_or(Error::Busy)?;
         device.start(&mut radio)?;
-    }
+        radio.interrupt()
+    };
+    *device.wake.lock() = signal.clone();
     let worker = device.clone();
-    narf_scheduler::spawn(async move {
+    super::irq::spawn_service(signal, async move {
         loop {
             // Snapshot before servicing so a vector raised mid-pass is seen.
-            let signal = worker.radio.try_lock().and_then(|r| r.interrupt());
+            let signal = match worker.radio.try_lock() {
+                Some(radio) => {
+                    let signal = radio.interrupt();
+                    *worker.wake.lock() = signal.clone();
+                    signal
+                }
+                None => worker.wake.lock().clone(),
+            };
             let seen = signal.as_ref().map(|s| s.count());
             #[cfg(feature = "builtin")]
             if let Some(transition) = worker.monitor_transition() {
