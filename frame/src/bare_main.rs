@@ -1325,6 +1325,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     if let Some(level) = narf_boot::args().console_loglevel() {
         console::klog::set_console_loglevel(level);
     }
+    // From here on a panic knows whether `panic=` wants a restart, and how.
+    console::panic_setup(narf_boot::args().tokens());
+    narf_power::reboot::install_panic_restart();
 
     let _ = writeln!(
         console::Writer,
@@ -2162,12 +2165,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     source,
                     narf_interrupts::aarch64::timer_ppi()
                 );
-                // Install the unified `narf_memory::tlb_shootdown::shootdown`
-                // → SGI fan-out hook on aarch64 too.
-                narf_interrupts::install_tlb_shootdown_bridge();
-                // membarrier(2)'s cross-CPU barrier SGI. Unlike the shootdown
-                // SGI this one is load-bearing on aarch64: inner-shareable TLBI
-                // broadcasts in hardware, a peer's memory barrier does not.
+                // membarrier(2)'s cross-CPU barrier SGI. A TLB shootdown needs
+                // none on aarch64: inner-shareable TLBI broadcasts in hardware,
+                // a peer's memory barrier does not.
                 narf_interrupts::install_membarrier_ipi();
             }
             Err(e) => {
