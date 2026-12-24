@@ -56,14 +56,14 @@ The scheduler debugfs choice files (`sched/policy`,
 bracketed first among the fixed option set, Linux block-scheduler style
 (e.g. `sched/quantum_unit` reads `[nanos] cycles instructions`), and
 `sched/classes` lists the classes the installed policy dispatches
-(`realtime interactive [default] batch idle` under the class and eevdf
-schedulers, which both dispatch `SchedClass`; `(none)` under fifo,
+(`realtime interactive [default] batch idle` under the class, eevdf
+and boost schedulers, which all dispatch `SchedClass`; `(none)` under fifo,
 priority, or an external policy). The bracket is the default class an
 unspecified kernel spawn gets; writing a class name sets it only where
 the read lists classes — under a `(none)` policy the write fails with
 `EINVAL` and changes nothing, and user tasks always keep their Linux
 policy class rather than the kernel default. `sched/policy` is writable: writing one
-of the four built-in names (`eevdf`, `class`, `fifo`, `priority`) installs
+of the five built-in names (`eevdf`, `boost`, `class`, `fifo`, `priority`) installs
 that policy (Linux `sched_features` is likewise a writable name list that
 rejects unknown names, `kernel/sched/debug.c::sched_feat_write`); any other
 input fails with `EINVAL` and leaves the installed policy unchanged.
@@ -79,6 +79,12 @@ fair slice that `sched_getattr` and `sched_rr_get_interval` report
 (`debugfs::sched_base_slice_ns()`); a write is clamped to 0.1–100 ms and
 reads back clamped. `sched/tunable_scaling` (`0`, the slice does not scale
 with CPUs) is 0444.
+`sched/boost/` has one 0644 file per value of the boost policy that can be tuned
+(`narf_scheduler::BOOST_TUNABLES`: `name()`, `range()`, `get()`, `set(u64) ->
+bool`). They parse as the `u32` files do, but a value outside the file's range
+fails with `EINVAL` and changes nothing: none is truncated or clamped. The files
+exist under every policy, and only the boost policy uses them. What each does is
+in `scheduler/specification/scheduling-policies.md` §5.1.
 Instruction-mode admission and limits are defined in
 `scheduler/specification/spec.md` §3.1.1.
 

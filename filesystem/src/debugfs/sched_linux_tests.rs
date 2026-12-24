@@ -15,7 +15,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use crate::debugfs::DebugFs;
 use crate::{FileOps, FsError, FsInstance};
 
-fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
+pub(in crate::debugfs) fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
     use core::pin::Pin;
     use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
     fn raw_waker() -> RawWaker {

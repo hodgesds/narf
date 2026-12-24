@@ -23,9 +23,9 @@
 //!   true)` at torvalds/linux v7.4-rc5). Collapses producer/consumer handoff
 //!   latency (stress-ng `--futex`) at some cost to batching.
 //! - `policy` (rw) — the installed [`Scheduler`] name, bracketed first among
-//!   the four built-ins, Linux block-scheduler style
-//!   (`[class] eevdf fifo priority`), so the file is both the value and the
-//!   option list. Writing one of the four names installs that built-in
+//!   the five built-ins, Linux block-scheduler style
+//!   (`[class] eevdf boost fifo priority`), so the file is both the value and
+//!   the option list. Writing one of the five names installs that built-in
 //!   (`scheduling-policies.md` §6; Linux `sched_features` likewise takes a
 //!   name and rejects unknown ones); anything else is `EINVAL`.
 //! - `quantum_unit` (rw) — the active scheduling unit, same bracketed
@@ -40,7 +40,7 @@
 //! - `classes` (rw) — the `SchedClass` set in rank order with the
 //!   default class for new kernel tasks bracketed
 //!   (`deadline realtime interactive [default] batch idle`), under a policy that
-//!   dispatches classes (class and eevdf). Under a policy that
+//!   dispatches classes (class, eevdf and boost). Under a policy that
 //!   dispatches no `SchedClass` (fifo/priority/external) it reads
 //!   `(none)` and writes are `EINVAL` with no state change — the read
 //!   and the write must agree about whether the knob is live. Writing a
@@ -52,6 +52,8 @@
 //!   are never conflated in one read.
 //! - `features`, `base_slice_ns`, `tunable_scaling`, `migration_cost_ns`,
 //!   `nr_migrate` (rw) — the Linux knobs NARF honours (`sched_linux`).
+//! - `boost/` — a directory with the values of the boost policy that can be
+//!   tuned (`sched_boost`).
 //!
 //! Drivers build their directories and files with the entry tree
 //! ([`DebugDir`], [`DebugFile`]: Linux `debugfs_create_dir` /
@@ -68,6 +70,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 
 mod blk_mq;
+mod sched_boost;
 mod sched_linux;
 mod tree;
 pub use sched_linux::sched_base_slice_ns;
@@ -91,7 +94,7 @@ struct SchedKnob {
 
 /// Render a choice reflector, Linux block-scheduler style: the current
 /// value bracketed first, then the remaining options of the fixed set, one
-/// line — e.g. `[class] eevdf fifo priority`. A current value outside the
+/// line — e.g. `[class] eevdf boost fifo priority`. A current value outside the
 /// known set (e.g. `(none)` before any policy is installed) is still
 /// bracketed first, so the bracketed token is always the live value.
 fn bracketed(current: &str, options: &[&str]) -> String {
@@ -174,11 +177,11 @@ static SCHED_KNOBS: &[SchedKnob] = &[
         name: "policy",
         read: || {
             let name = narf_scheduler::current_scheduler_name().unwrap_or("(none)");
-            bracketed(name, &["eevdf", "class", "fifo", "priority"])
+            bracketed(name, &["eevdf", "boost", "class", "fifo", "priority"])
         },
         // Linux `sched_feat_write` (`kernel/sched/debug.c`): the whole
         // stripped input must name one known feature; unknown names fail.
-        // Same here: the trimmed input must be exactly one of the four
+        // Same here: the trimmed input must be exactly one of the five
         // built-in names the read path reports — no lenient no-op.
         write: Some(|buf| {
             let mut text = buf;
@@ -190,6 +193,7 @@ static SCHED_KNOBS: &[SchedKnob] = &[
             }
             let name = match text {
                 b"eevdf" => "eevdf",
+                b"boost" => "boost",
                 b"class" => "class",
                 b"fifo" => "fifo",
                 b"priority" => "priority",
@@ -390,7 +394,8 @@ impl crate::FsInstance for DebugFs {
 // root is `simple_fill_super`'s inode 1 (fs/libfs.c) and whose entries take
 // `get_next_ino()` numbers when created (`debugfs_get_inode`,
 // fs/debugfs/inode.c). NARF's tree is fixed, so the numbers are assigned by
-// position in creation order: root 1, `sched/` 2, knob `i` 3 + i.
+// position in creation order: root 1, `sched/` 2, knob `i` 3 + i, and
+// `sched/boost/` and its files from `sched_boost::INO`.
 const DEBUGFS_ROOT_INO: u64 = 1;
 const DEBUGFS_SCHED_INO: u64 = 2;
 static DEBUGFS_DEV: crate::inode_id::LazyAnonDev = crate::inode_id::LazyAnonDev::new();
@@ -490,7 +495,7 @@ impl DirOps for DebugRoot {
     }
 }
 
-/// `/sys/kernel/debug/sched` — enumerates [`SCHED_KNOBS`].
+/// `/sys/kernel/debug/sched` — enumerates [`SCHED_KNOBS`], then `boost/`.
 #[derive(Debug)]
 struct SchedDir;
 
@@ -507,11 +512,18 @@ impl DirOps for SchedDir {
             .find(|k| k.name == name)
             .map(|k| Arc::new(KnobFile { knob: k }) as Arc<dyn FileOps>)
     }
+    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+        (name == "boost").then(|| Arc::new(sched_boost::BoostDir) as Arc<dyn DirOps>)
+    }
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
-        Box::new(SCHED_KNOBS.iter().map(|k| DirEntry {
+        let knobs = SCHED_KNOBS.iter().map(|k| DirEntry {
             name: k.name.into(),
             file_type: FileType::File,
-        }))
+        });
+        Box::new(knobs.chain(core::iter::once(DirEntry {
+            name: "boost".into(),
+            file_type: FileType::Dir,
+        })))
     }
 }
 

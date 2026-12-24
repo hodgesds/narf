@@ -660,6 +660,8 @@ pub trait Scheduler: Any + Send + Sync + 'static {
         -> Option<TaskHandle>;
     fn pick_wakeup(&self, cpu: CpuId, queue: &RunQueue<'_>)
         -> Option<TaskHandle> { None }
+    fn pick_boosted(&self, cpu: CpuId, queue: &RunQueue<'_>)
+        -> Option<TaskHandle> { None }
     fn on_task_runtime(&self, cpu: CpuId, runtime: TaskRuntime) { }
     fn on_install(&self) { }
     fn on_cpu_attach(&self, cpu: CpuId) { }
@@ -687,7 +689,7 @@ pub struct TaskMeta {
 
 pub enum WorkKind { UserThread, KernelThread, AsyncTask, SoftIrq, Idle }
 pub enum WakeReason { BlockingIo }
-pub enum DispatchReason { Policy, Wakeup }
+pub enum DispatchReason { Policy, Wakeup, Boost }
 pub struct TaskRuntime {
     pub task: TaskHandle,
     pub cycles: u64,
@@ -802,12 +804,24 @@ entity is picked or dequeued, `kernel/sched/fair.c`). A wake that reads the
 task's home CPU while the task moves to another one can open the wrong gate;
 that wake is dispatched in queue order, as an untagged wake is.
 
+`pick_boosted` lets a policy run a task ahead of its turn. The core asks it
+before `pick_next` and validates its answer the same way; `None`, the default,
+leaves the choice to `pick_next`. A run granted like this is reported as
+`DispatchReason::Boost`. It is charged to virtual runtime at a discount for its
+first base slice, and moves the CPU's virtual-time floor to one base slice
+behind it at most. Only
+`BoostScheduler` implements it: `scheduling-policies.md` §5.1 says whom it
+prefers and what limits that. `BOOST_TUNABLES` lists its values that can change at
+run time, each a `BoostTunable` with `name()`, `range()`, `get()` and
+`set(value: u64) -> bool`, which refuses what is out of range. `SchedRow::boost_level` and
+`CurrentTask::boost_level` are its input, 0 under every other policy.
+
 `on_task_runtime` receives the core's already-computed charged TSC cycles,
 excluding IRQ and direct-peer execution, after each poll and before the next
 selection. The run of a direct-transfer target is an event of its own,
 delivered on that CPU as the target switches away: always for a `Wakeup`
 dispatch, and for an ordinary one only while ClassScheduler's credit has debt
-for it to repay, which keeps the policy lock off the common direct switch.
+for it to repay or BoostScheduler's is not full, which keeps the policy lock off the common direct switch.
 It runs under the CPU policy lock without a READY lock. The current
 policy receives the event even when execution began before replacement; it
 must tolerate unknown task handles and must not allocate or re-enter scheduling.
@@ -832,9 +846,9 @@ never observes selection before enqueue. It is a bounded hot-path callback and
 must not allocate, sleep, re-enter the scheduler, or acquire an IRQ-contended
 lock. Runnable/wake changes remain visible in authoritative `RunQueue`
 snapshots rather than invoking arbitrary policy code from a waker or IRQ.
-The four exact in-tree policy types that inherit the default no-op queue-event
-hook (`FifoScheduler`, `PriorityScheduler`, `ClassScheduler`, and
-`EevdfScheduler`) are treated as non-observers, so the core may omit their
+The five exact in-tree policy types that inherit the default no-op queue-event
+hook (`FifoScheduler`, `PriorityScheduler`, `ClassScheduler`, `EevdfScheduler`,
+and `BoostScheduler`) are treated as non-observers, so the core may omit their
 callback and its `TaskMeta` snapshot. Any external/wrapper policy remains
 observable by default. `ClassScheduler` selection may be fused into the core's
 mandatory eligibility scan, but produces the same class/priority/deadline/FIFO
@@ -1310,6 +1324,9 @@ pub struct TaskSpec {
   against the floor and the window. A user task without a custom slice runs
   `tunables::base_slice_ns` (default `DEFAULT_BASE_SLICE_NS`, 2.5 ms,
   converted with the calibrated TSC scale; a write is clamped to 0.1–100 ms).
+  Under the boost policy that is the longest slice, and a busy CPU's are shorter
+  (`scheduling-policies.md` §5.1). The aarch64 executor still enforces
+  `DEFAULT_SLICE_CYCLES` for every fair user task except under that policy.
   Before TSC calibration the enforced cycles are the raw ns count (the scale
   is the identity until `calibrate_clocks()` runs); boot calibrates before
   the first user-task poll, and on total calibration failure boot logs and

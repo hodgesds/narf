@@ -441,8 +441,20 @@ impl FairWake {
 
 /// True if `row` is a dispatchable candidate (runnable, not throttled).
 #[inline]
-fn candidate(row: &SchedRow) -> bool {
+pub(crate) fn candidate(row: &SchedRow) -> bool {
     row.runnable && row.eligibility != BudgetEligibility::Throttled
+}
+
+/// Which group of tasks `row` competes in; the greatest one is picked from.
+/// Budget tier, class, then cpu.idle demotion within the class (RT exempt, as
+/// in the wake decision and the class policy).
+#[inline]
+pub(crate) fn group_key(row: &SchedRow) -> (u8, u8, bool) {
+    (
+        tier(row.eligibility),
+        row.class.rank(),
+        row.class == SchedClass::Realtime || !row.cgroup.idle,
+    )
 }
 
 impl Scheduler for EevdfScheduler {
@@ -559,14 +571,7 @@ impl Scheduler for EevdfScheduler {
             if !candidate(&row) {
                 continue;
             }
-            // Winning group: budget tier, class, then cpu.idle
-            // demotion within the class (RT exempt, as in the wake
-            // decision and the class policy).
-            let key = (
-                tier(row.eligibility),
-                row.class.rank(),
-                row.class == SchedClass::Realtime || !row.cgroup.idle,
-            );
+            let key = group_key(&row);
             if row.class == SchedClass::Idle {
                 let w = weight(row.class, row.priority, row.cgroup.weight);
                 let deadline = d_eff(row.vruntime, floor_of(row.class), w, row.slice_cycles);
@@ -614,13 +619,7 @@ impl Scheduler for EevdfScheduler {
         let mut best: Option<(TaskHandle, u64, i8, u32)> = None;
         let mut fallback: Option<(TaskHandle, u64, i8, u32)> = None;
         for row in queue.iter_sched() {
-            if !candidate(&row)
-                || (
-                    tier(row.eligibility),
-                    row.class.rank(),
-                    row.class == SchedClass::Realtime || !row.cgroup.idle,
-                ) != group
-            {
+            if !candidate(&row) || group_key(&row) != group {
                 continue;
             }
             let w = weight(row.class, row.priority, row.cgroup.weight);

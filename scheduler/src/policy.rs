@@ -16,6 +16,8 @@
 //!   under a `Cap<SchedPolicy, Grant>` check.
 //! - The default, `EevdfScheduler`, shares the CPU by weight within a class.
 //! - `ClassScheduler` provides strict Linux-like class ordering.
+//! - `BoostScheduler` is the default plus a budgeted preference for tasks that
+//!   use little CPU (`crate::boost`).
 //! - Alternative `PriorityScheduler` picks the slot with the lowest
 //!   `Priority::raw()` value (numerically lower = scheduling-higher;
 //!   see `Priority::HIGH`).
@@ -76,8 +78,8 @@ pub enum SchedulerError {
     /// Instruction quanta are not compiled in, or at least one online CPU
     /// lacks a prepared, advancing, dedicated retired-instruction counter.
     InstructionModeUnavailable,
-    /// The named policy is not one of the four built-ins (`eevdf`, `class`,
-    /// `fifo`, `priority`) — returned by [`install_builtin_policy`].
+    /// The named policy is not one of the five built-ins (`eevdf`, `boost`,
+    /// `class`, `fifo`, `priority`) — returned by [`install_builtin_policy`].
     UnknownPolicy,
 }
 
@@ -248,6 +250,8 @@ pub struct CurrentTask {
     /// Effective cgroup `cpu` config at dispatch (weight/idle; quota
     /// groups are core-enforced and not projected here).
     pub cgroup: crate::priority::CgroupCpuConfig,
+    /// The task's [`SchedRow::boost_level`] when it was dispatched.
+    pub boost_level: u8,
 }
 
 /// Wake-preemption decision for the current dispatch. `After` retains a
@@ -379,6 +383,9 @@ pub struct SchedRow {
     /// slice, else the fair base slice for a user task, else the EEVDF
     /// base horizon. The virtual deadline is `vruntime + slice / weight`.
     pub slice_cycles: u64,
+    /// How much the boost policy favours the task (`crate::boost`); 0 for not
+    /// at all, and under every other policy.
+    pub boost_level: u8,
 }
 
 /// Why a task entered a policy's CPU-local queue ownership.
@@ -423,6 +430,8 @@ pub enum WakeReason {
 pub enum DispatchReason {
     Policy,
     Wakeup,
+    /// [`Scheduler::pick_boosted`] chose the task ahead of its turn.
+    Boost,
 }
 
 /// Actual core-charged execution, excluding IRQ and direct-peer execution.
@@ -586,6 +595,7 @@ impl<'a> RunQueue<'a> {
                 cgroup: slot.spec.cgroup,
                 dl_deadline_cycles: crate::user_policy::dl_abs_deadline(slot),
                 slice_cycles: crate::user_policy::request_slice_cycles(slot),
+                boost_level: crate::boost::level(slot),
             })
             .chain(self.waiting)
     }
@@ -688,6 +698,16 @@ pub trait Scheduler: Any + Send + Sync + 'static {
     /// allocation-free/non-reentrant contract. Returning None leaves the wake
     /// metadata pending until the task actually begins another dispatch.
     fn pick_wakeup(&self, _cpu: CpuId, _queue: &RunQueue<'_>) -> Option<TaskHandle> {
+        None
+    }
+
+    /// Optional choice of a task to run ahead of its turn. Default None. It is
+    /// asked before `pick_next`, under the same contract, and stands in for that
+    /// answer. If the task is dispatched, the run is reported to
+    /// `on_task_runtime` as [`DispatchReason::Boost`], costs less virtual
+    /// runtime (`crate::boost`), and moves the CPU's virtual-time floor to no
+    /// more than a base slice behind it.
+    fn pick_boosted(&self, _cpu: CpuId, _queue: &RunQueue<'_>) -> Option<TaskHandle> {
         None
     }
 
@@ -803,6 +823,7 @@ pub(crate) fn observes_queue_events(scheduler: &dyn Scheduler) -> bool {
         && kind != TypeId::of::<PriorityScheduler>()
         && kind != TypeId::of::<ClassScheduler>()
         && kind != TypeId::of::<crate::eevdf::EevdfScheduler>()
+        && kind != TypeId::of::<crate::boost::BoostScheduler>()
 }
 
 /// First-in-first-out scheduler — today's stage-3+ behaviour.
@@ -1119,6 +1140,7 @@ pub(crate) fn __reset_balance_state_for_test() {
     for cpu in 0..narf_lib::percpu::MAX_CPUS {
         blocking::reset(cpu);
     }
+    crate::boost::__reset_for_test();
     for cell in BALANCE_TICKS.iter() {
         cell.store(0, Ordering::Relaxed);
     }
@@ -1493,7 +1515,7 @@ fn install_boxed_policy(policy: Box<dyn Scheduler>) -> Result<(), SchedulerError
     }
 }
 
-/// Install one of the four built-in policies by name, for kernel code that
+/// Install one of the five built-in policies by name, for kernel code that
 /// holds no userspace capability (the debugfs `sched/policy` knob;
 /// `scheduler/specification/scheduling-policies.md` §6). Unknown names are
 /// refused with [`SchedulerError::UnknownPolicy`] before any state changes.
@@ -1510,6 +1532,7 @@ fn install_boxed_policy(policy: Box<dyn Scheduler>) -> Result<(), SchedulerError
 pub fn install_builtin_policy(name: &str) -> Result<(), SchedulerError> {
     let policy: Box<dyn Scheduler> = match name {
         "eevdf" => Box::new(crate::eevdf::EevdfScheduler),
+        "boost" => Box::new(crate::boost::BoostScheduler),
         "class" => Box::new(ClassScheduler),
         "fifo" => Box::new(FifoScheduler),
         "priority" => Box::new(PriorityScheduler),
@@ -1542,7 +1565,7 @@ pub fn current_scheduler_is_class() -> bool {
 
 /// Whether the scheduler installed on the current CPU dispatches
 /// [`SchedClass`] classes at all: the Class policy (strict class order)
-/// and the EEVDF policy (eligibility tier, then class, then virtual
+/// and the EEVDF and boost policies (eligibility tier, then class, then virtual
 /// deadline — so RT > interactive > fair > batch > idle, with the idle
 /// tiny-share bypass). Diagnostics (debugfs `sched/classes`) use this to
 /// decide whether the class list and the default-class write are live:
@@ -1556,6 +1579,7 @@ pub fn current_scheduler_dispatches_classes() -> bool {
         scheduler.is_some_and(|s| {
             s.type_id() == TypeId::of::<ClassScheduler>()
                 || s.type_id() == TypeId::of::<crate::eevdf::EevdfScheduler>()
+                || s.type_id() == TypeId::of::<crate::boost::BoostScheduler>()
         })
     })
 }
@@ -1687,6 +1711,7 @@ const POLICY_EEVDF: u8 = 0;
 const POLICY_CLASS: u8 = 1;
 const POLICY_FIFO: u8 = 2;
 const POLICY_PRIORITY: u8 = 3;
+const POLICY_BOOST: u8 = 4;
 
 /// Choose the built-in policy installed as the boot default. Returns `false`
 /// for an unknown name (the current default is left unchanged). Must be called
@@ -1694,6 +1719,7 @@ const POLICY_PRIORITY: u8 = 3;
 pub fn set_default_policy(name: &str) -> bool {
     let v = match name {
         "eevdf" => POLICY_EEVDF,
+        "boost" => POLICY_BOOST,
         "class" => POLICY_CLASS,
         "fifo" => POLICY_FIFO,
         "priority" => POLICY_PRIORITY,
@@ -1708,6 +1734,7 @@ fn default_policy_boxed() -> Box<dyn Scheduler> {
         POLICY_CLASS => Box::new(ClassScheduler),
         POLICY_FIFO => Box::new(FifoScheduler),
         POLICY_PRIORITY => Box::new(PriorityScheduler),
+        POLICY_BOOST => Box::new(crate::boost::BoostScheduler),
         _ => Box::new(crate::eevdf::EevdfScheduler),
     }
 }
@@ -1834,11 +1861,14 @@ pub(crate) fn with_scheduler<R>(cpu: CpuId, f: impl FnOnce(Option<&dyn Scheduler
 /// (see the urgent-next shortcut in `pick_next_slot`), and ordinary EEVDF
 /// dispatch keeps its deadline-ordered policy pick plus the core validation
 /// scan — only the direct-transfer gate changes, never EEVDF's pick order.
+/// `BoostScheduler` is admitted on the same terms; a block or a yield goes
+/// through the executor while a boosted task waits (`crate::boost::wants_pick`).
 pub(crate) fn policy_allows_direct_handoff(scheduler: Option<&dyn Scheduler>) -> bool {
     scheduler.is_none_or(|scheduler| {
         scheduler.type_id() == TypeId::of::<ClassScheduler>()
             || scheduler.type_id() == TypeId::of::<FifoScheduler>()
             || scheduler.type_id() == TypeId::of::<crate::eevdf::EevdfScheduler>()
+            || scheduler.type_id() == TypeId::of::<crate::boost::BoostScheduler>()
     })
 }
 
@@ -1906,8 +1936,8 @@ pub(crate) fn account_task_runtime(cpu: usize, task: TaskId, cycles: u64, reason
 /// executor round: it is reported as the target switches away, on `cpu`,
 /// with interrupts masked and no queue lock held. A wake dispatch is always
 /// reported. An ordinary one is reported only while the built-in
-/// blocking-I/O credit has debt for it to repay, which is all the policies
-/// that permit direct transfers do with it; that keeps the policy slot lock
+/// blocking-I/O credit or the boost credit has room for it to fill, which is
+/// all the policies that permit direct transfers do with it; that keeps the policy slot lock
 /// off the common direct switch.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn account_direct_runtime(
@@ -1916,7 +1946,7 @@ pub(crate) fn account_direct_runtime(
     cycles: u64,
     reason: DispatchReason,
 ) {
-    if reason == DispatchReason::Policy && blocking::settled(cpu) {
+    if reason == DispatchReason::Policy && blocking::settled(cpu) && crate::boost::settled(cpu) {
         return;
     }
     account_task_runtime(cpu, task, cycles, reason);
@@ -1988,6 +2018,47 @@ pub(crate) fn pick_next_slot(
     cpu: CpuId,
     q: &mut VecDeque<crate::TaskSlot>,
 ) -> Option<(TaskHandle, crate::TaskSlot)> {
+    pick_slot(scheduler, cpu, q, true)
+}
+
+/// [`pick_next_slot`] for an executor round that runs kernel tasks only and
+/// puts user tasks back as they were. A user task that wins one pick therefore
+/// wins the next, and boosted ones often would: they are charged little. Under
+/// the boost policy the winner gives way to a kernel task, if one can run: the
+/// first in the queue of the highest class.
+pub(crate) fn pick_next_slot_in_turn(
+    scheduler: Option<&dyn Scheduler>,
+    cpu: CpuId,
+    q: &mut VecDeque<crate::TaskSlot>,
+) -> Option<(TaskHandle, crate::TaskSlot)> {
+    let picked = pick_slot(scheduler, cpu, q, false)?;
+    if !picked.1.awake.mm.is_user() || !crate::boost::active(cpu.0 as usize) {
+        return Some(picked);
+    }
+    let mut kernel: Option<(usize, u8)> = None;
+    for (index, slot) in q.iter().enumerate() {
+        let rank = slot.spec.class.rank();
+        if !slot.awake.mm.is_user()
+            && slot.awake.executor_runnable()
+            && slot.spec.budget.period.is_none()
+            && kernel.is_none_or(|(_, best)| rank > best)
+        {
+            kernel = Some((index, rank));
+        }
+    }
+    let Some(slot) = kernel.and_then(|(index, _)| q.remove(index)) else {
+        return Some(picked);
+    };
+    q.push_back(picked.1);
+    Some((TaskHandle::from_id(slot.id), slot))
+}
+
+fn pick_slot(
+    scheduler: Option<&dyn Scheduler>,
+    cpu: CpuId,
+    q: &mut VecDeque<crate::TaskSlot>,
+    boost: bool,
+) -> Option<(TaskHandle, crate::TaskSlot)> {
     crate::user_policy::refresh_queue(cpu.0 as usize, q);
     // Fuse the built-in class policy into the mandatory validation scan below.
     // External policies remain untrusted and still run their pick followed by
@@ -1996,8 +2067,11 @@ pub(crate) fn pick_next_slot(
     let enforce_rt =
         crate::has_higher_possible_class(cpu.0 as usize, SchedClass::Interactive.rank());
     let builtin_fifo = scheduler.is_some_and(|s| s.type_id() == TypeId::of::<FifoScheduler>());
-    let builtin_eevdf =
-        scheduler.is_some_and(|s| s.type_id() == TypeId::of::<crate::eevdf::EevdfScheduler>());
+    // The boost policy orders as EEVDF does wherever the core has a hand in it.
+    let builtin_eevdf = scheduler.is_some_and(|s| {
+        s.type_id() == TypeId::of::<crate::eevdf::EevdfScheduler>()
+            || s.type_id() == TypeId::of::<crate::boost::BoostScheduler>()
+    });
     let urgent_id = crate::take_urgent_next(cpu.0);
 
     // A successful synchronous handoff is already the core's first choice at
@@ -2118,8 +2192,15 @@ pub(crate) fn pick_next_slot(
         return Some((TaskHandle::from_id(slot.id), slot));
     }
 
+    let boosted = if builtin_class || !boost {
+        None
+    } else {
+        scheduler.and_then(|s| s.pick_boosted(cpu, &RunQueue::projected(q)))
+    };
     let requested = if builtin_class {
         None
+    } else if boosted.is_some() {
+        boosted
     } else {
         let rq = RunQueue::projected(q);
         match scheduler {
@@ -2357,6 +2438,8 @@ pub(crate) fn pick_next_slot(
     // repeated wake/selection pairs cannot obtain unaccounted preference.
     if preferred.is_some() {
         slot.dispatch_reason = DispatchReason::Wakeup;
+    } else if boosted.is_some_and(|handle| handle.task_id() == slot.id) {
+        slot.dispatch_reason = DispatchReason::Boost;
     }
     let handle = TaskHandle::from_id(slot.id);
     if let Some(scheduler) = scheduler.filter(|policy| observes_queue_events(*policy)) {

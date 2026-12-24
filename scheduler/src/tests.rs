@@ -5320,6 +5320,7 @@ fn smoke_eevdf_wakeup_preempt_rule() -> TestResult {
                 vruntime: start,
                 vdeadline: start.saturating_add(BASE),
                 cgroup: crate::priority::CgroupCpuConfig::default(),
+                boost_level: 0,
             },
         };
         let mut fair = FairWake::new(&ctx);
@@ -5523,6 +5524,7 @@ fn smoke_eevdf_weighted_nice_share_and_lag() -> TestResult {
                 vruntime: 0,
                 vdeadline: calc_delta_fair(BASE, w(runner_nice)),
                 cgroup: crate::priority::CgroupCpuConfig::default(),
+                boost_level: 0,
             },
         };
         let mut fair = FairWake::new(&ctx);
@@ -6185,6 +6187,7 @@ fn smoke_eevdf_idle_tiny_share_and_same_class_wake() -> TestResult {
                 crate::eevdf::weight(SchedClass::Idle, crate::Priority::NORMAL, 100),
             ),
             cgroup: crate::priority::CgroupCpuConfig::default(),
+            boost_level: 0,
         },
     };
     {
@@ -8575,6 +8578,7 @@ fn smoke_class_wake_preemption_respects_priority_and_protection() -> TestResult 
             vruntime: 0,
             vdeadline: crate::EEVDF_BASE_SLICE,
             cgroup: crate::priority::CgroupCpuConfig::default(),
+            boost_level: 0,
         },
     };
     let mut valid = true;
@@ -9263,6 +9267,7 @@ fn smoke_sched_public_freq_hint_reaches_hook() -> TestResult {
             vruntime: 0,
             vdeadline: 0,
             cgroup: crate::priority::CgroupCpuConfig::default(),
+            boost_level: 0,
         },
     };
     SEEN_CPU.store(u64::MAX, Ordering::Release);

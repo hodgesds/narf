@@ -762,7 +762,7 @@ pub(crate) fn request_slice_cycles(slot: &crate::TaskSlot) -> u64 {
             if user.config.slice_cycles != 0 {
                 user.config.slice_cycles
             } else {
-                crate::tunables::base_slice_cycles()
+                crate::boost::slice_cycles(slot)
             }
         }
         Some(user) if user.config.slice_cycles != 0 => user.config.slice_cycles,
@@ -1055,7 +1055,7 @@ pub(crate) fn reset_for_test() {
 }
 
 #[cfg(feature = "kernel-test")]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Affinity, CpuId, TaskSpec};
     use alloc::{boxed::Box, collections::VecDeque};
@@ -1069,7 +1069,17 @@ mod tests {
         ))
     }
 
-    fn slot() -> crate::TaskSlot {
+    /// [`slot`] with a slice of its own, as `sched_setattr` gives it.
+    pub(crate) fn slot_with_slice(cycles: u64) -> crate::TaskSlot {
+        let mut slot = slot();
+        if let Some(user) = slot.user_scheduling.as_mut() {
+            user.config.slice_cycles = cycles;
+        }
+        slot
+    }
+
+    /// A runnable user task of the default class, on this CPU and in no queue.
+    pub(crate) fn slot() -> crate::TaskSlot {
         let id = alloc_user_task_id();
         let cpu = narf_lib::percpu::current_cpu();
         let spec = TaskSpec {
@@ -1411,6 +1421,7 @@ mod tests {
                 // Synthetic runner is in no cgroup: default weight,
                 // not idle.
                 cgroup: crate::priority::CgroupCpuConfig::default(),
+                boost_level: 0,
             },
         };
         let queue = VecDeque::from([batch]);
