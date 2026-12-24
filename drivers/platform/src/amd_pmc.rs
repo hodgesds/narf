@@ -45,9 +45,8 @@
 //!
 //! Not done:
 //! - STB, off by default in Linux (`enable_stb`);
-//! - Cezanne's RTC wake programming beyond its version gate. NARF has no RTC
-//!   alarm API, so no alarm is ever pending, which is
-//!   `amd_pmc_verify_czn_rtc`'s "no alarm" path.
+//! - Cezanne's RTC wake programming, as long as the SoC does not reach S0i3
+//!   ([`State::reaches_s0i3`]).
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -315,6 +314,10 @@ pub struct State {
     pub first_check: bool,
     pub quirk: crate::amd_pmc_quirks::Quirk,
     pub options: Options,
+    /// Whether the sleep gets the SoC into S0i3. LINUX-GAP: it does not: the
+    /// other CPUs are stopped, this one only halts, and graphics keeps its
+    /// power.
+    pub reaches_s0i3: bool,
 }
 impl State {
     pub fn new(
@@ -332,6 +335,7 @@ impl State {
             first_check: false,
             quirk,
             options,
+            reaches_s0i3: false,
         }
     }
     fn picasso(&self) -> bool {
@@ -403,7 +407,9 @@ pub fn metrics(mb: &mut impl Mailbox, st: &mut State) -> Result<Metrics, PmcErro
 /// `amd_pmc_verify_czn_rtc`: from SMU 64.53 Cezanne's PMFW takes the seconds to
 /// the RTC's next alarm in the hint's upper 16 bits, and wakes the machine
 /// itself. The RTC's own interrupt is then off. An alarm it cannot take, one
-/// less than 5 seconds or more than 18 hours away, fails the hint.
+/// less than 5 seconds or more than 18 hours away, fails the hint. The PMFW's
+/// timer is one that wakes from S0i3, so [`prepare`] calls this only for a sleep
+/// that gets there. In any other the RTC's interrupt is what wakes the machine.
 pub fn czn_rtc_hint(mb: &mut impl Mailbox, st: &mut State, arg: u32) -> Result<u32, PmcError> {
     let [_, major, minor, _] = smu_version(mb, st)?;
     if major < 64 || (major == 64 && minor < 53) {
@@ -439,11 +445,15 @@ fn wa_irq1() {
 
 /// `amd_pmc_pm`, on a machine whose IRQ1 must not wake it. Linux does this in
 /// the device's suspend and takes back what i8042's has armed; here it comes
-/// before any suspend, so nothing gets armed.
+/// before any suspend, so nothing gets armed. Hibernation prepares the devices
+/// too, but it is no `.suspend`, and leaves the keyboard's setting alone.
 struct Irq1Pm;
 impl narf_power::device_pm::DevicePmOps for Irq1Pm {
     fn prepare(&self) -> Result<bool, narf_power::device_pm::DevicePmError> {
-        wa_irq1();
+        use narf_power::suspend::{current_phase, SuspendPhase};
+        if current_phase() == SuspendPhase::QuiescingDrivers {
+            wa_irq1();
+        }
         Ok(false)
     }
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
@@ -462,12 +472,13 @@ fn disable_8042_wakeup(cpu: u16, quirk: Option<crate::amd_pmc_quirks::Quirk>) ->
 
 /// `amd_pmc_s2idle_prepare`: the next check is the first of this suspend
 /// (`is_first_check_after_suspend = true`), SMU logging reset and started,
-/// then the OS hint with 1 (plus, on Cezanne, the RTC programming).
+/// then the OS hint with 1 (plus, on Cezanne on the way to S0i3, the RTC
+/// programming).
 pub fn prepare(mb: &mut impl Mailbox, st: &mut State) -> Result<(), PmcError> {
     st.first_check = true;
     let _ = setup_logging(mb, st);
     let mut arg = 1;
-    if st.cpu == cpu_id::CZN && !st.options.disable_workarounds {
+    if st.cpu == cpu_id::CZN && !st.options.disable_workarounds && st.reaches_s0i3 {
         arg = czn_rtc_hint(mb, st, arg)?;
     }
     send(mb, &st.info, arg, st.info.os_hint)

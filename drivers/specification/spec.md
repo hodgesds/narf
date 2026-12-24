@@ -997,10 +997,17 @@ Each button and lid has a platform device bound to `acpi-button`, with a
 `power/wakeup` file that is `enabled` by default (`button_pm`). A press
 (`Notify` 0x80 or a fixed event), a wake notification (0x02) and a lid that
 reads open at a notification are wakeup events. While the buttons are suspended a
-press is only that: no key, no count, no subscriber. On resume the power button
-reports `KEY_WAKEUP` and every lid is read again. LINUX-GAP: `KEY_WAKEUP` goes
-to the one "Power Button" input device, and the `acpi-input` module build is
-not told of a suspend, so it still reports the press that woke the machine.
+press is only that: no key, no count, no subscriber, and no fixed event or
+`Notify` of a button for a loadable module, which is not told of a suspend. They
+stay suspended until every device has resumed. The events that came by then, by
+the SCI, the EC or a GPIO (`_AEI`), are run first (`ec::serve_events`), as no task
+could run them before. Then the power button reports `KEY_WAKEUP` and every lid
+is read again. LINUX-GAP: `KEY_WAKEUP` goes to the one "Power Button" input
+device.
+
+The sleep does not reach S0i3. So `amd_pmc` does not hand the RTC's alarm to
+Cezanne's PMFW (`amd_pmc_verify_czn_rtc`), whose timer wakes from S0i3 only: the
+RTC's own interrupt stays on and wakes the machine (`State::reaches_s0i3`).
 
 ## 4. ABI versioning
 

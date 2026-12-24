@@ -433,6 +433,7 @@ fn amd_pmc_quirks_follow_pmc_quirks() -> TestResult {
         return TestResult::Fail("the s2idle_bug_mmio restore quirk");
     }
     let (mut mb, mut st) = pmc(cpu_id::CZN, 0x0040_3500);
+    st.reaches_s0i3 = true;
     if prepare(&mut mb, &mut st).is_err()
         || mb.messages()[mb.messages().len() - 2..]
             != [(0, SMU_MSG_GETSMUVERSION), (1, MSG_OS_HINT_RN)]
@@ -446,16 +447,28 @@ kernel_test_in!("drivers/platform/amd_pmc", amd_pmc_quirks_follow_pmc_quirks);
 
 /// `amd_pmc_verify_czn_rtc`: from SMU 64.53 the seconds to the alarm go into the
 /// hint's upper half and the RTC's interrupt is off; an alarm that does not fit
-/// fails the hint and stays. Without a listed quirk, only Cezanne's IRQ1 may not
-/// wake the machine.
+/// fails the hint and stays. A sleep that does not reach S0i3, where alone the SMU
+/// can wake the machine, leaves the alarm to the RTC. Without a listed quirk, only
+/// Cezanne's IRQ1 may not wake the machine.
 fn amd_pmc_hands_the_rtc_alarm_to_cezanne() -> TestResult {
-    let hint = |version: u32, alarm_in: Option<i64>| {
+    let shallow = pmc(cpu_id::CZN, 0x0040_3500);
+    if shallow.1.reaches_s0i3 {
+        return TestResult::Fail("S0i3 needs the other CPUs and graphics in their lowest states");
+    }
+    let hint_in = |reaches_s0i3: bool, version: u32, alarm_in: Option<i64>| {
         let (mut mb, mut st) = pmc(cpu_id::CZN, version);
+        st.reaches_s0i3 = reaches_s0i3;
         mb.alarm_in = alarm_in;
         let sent = prepare(&mut mb, &mut st).map(|()| mb.messages()[mb.messages().len() - 1]);
         (sent, mb.alarm_in)
     };
+    let hint = |version, alarm_in| hint_in(true, version, alarm_in);
     let sent = |arg| Ok((arg, MSG_OS_HINT_RN));
+    if hint_in(false, 0x0040_3500, Some(20)) != (sent(1), Some(20))
+        || hint_in(false, 0x0040_3500, Some(0x1_0000)) != (sent(1), Some(0x1_0000))
+    {
+        return TestResult::Fail("the RTC lost an alarm that nothing else can raise");
+    }
     if hint(0x0040_3500, Some(20)) != (sent(20 << 16 | 1), None) {
         return TestResult::Fail("the alarm was not handed to the SMU");
     }
