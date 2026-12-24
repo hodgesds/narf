@@ -3465,9 +3465,31 @@ above 63 or a short attribute, -EINVAL for no state, -EBUSY for a state while
 STP runs, -ENETDOWN for one of a port that is down. Without `cost` a port's
 cost follows its link's speed (`port_cost`). Ports are numbered from 1; a port
 identifier is the priority in the upper 6 bits and the number in the lower 10.
-A port without a link, or of a bridge that is down, reports the state disabled;
-it forgets what it learned, and forwards again when the link comes back
-(`br_device_event`). A bridge has carrier while a port with a link forwards.
+A bridge that was given no address has the lowest one of its ports.
+
+### Spanning tree (`bridge::stp`, Linux `br_stp.c`, `br_stp_if.c`, `br_stp_timer.c`)
+
+One state machine (`Stp`) decides the states of the ports, with and without
+STP. A port without a link, or of a bridge that is down, is disabled: it forgets
+what it learned and its multicast groups, and the root and designated ports are
+chosen again. With a link it is listening, learning and forwarding, each for the
+forward delay; without STP it forwards at once. The bridge has carrier while a
+port forwards. Every change of a port's state is told in a link message of the
+bridge family.
+
+With `stp_state 1` the bridge sends BPDUs from its designated ports every hello
+time and after a better one came in, one a second and port at most
+(`BR_HOLD_TIME`), takes part in the election of the root, passes changes of the
+topology on (TCN) and ages addresses faster meanwhile. A blocked port takes over
+when the BPDUs it hears are older than the maximum age or the root port loses
+its link. `guard` disables a port that hears a BPDU until its link comes back;
+a `root_block` port that hears a better root listens, and forwards again after
+twice the forward delay without one. `stp_state 0` leaves blocked ports as they
+are until their BPDUs are too old, as Linux does. `hello_time` (1 to 10 s),
+`max_age` (6 to 40 s) and, while STP runs, `forward_delay` (2 to 30 s) are
+-ERANGE outside these limits. One kernel timer, armed for the earliest deadline,
+serves all bridges. There is no user space STP (`/sbin/bridge-stp`,
+`IFLA_BR_STP_MODE`).
 
 `bridge link` works too (`netlink_route::bridge`): `RTM_GETLINK` of the bridge
 family dumps the ports (`br_fill_ifinfo`: `IFLA_PROTINFO`, and with

@@ -11,17 +11,16 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use super::stp::{self, Stp};
 use super::{
-    active, bridge_by_name, link_ops, port_usable, put_attr, refresh_carrier, Bridge, Port,
-    BRIDGES, BR_STATE_BLOCKING, BR_STATE_DISABLED, BR_STATE_FORWARDING, EBUSY, EINVAL, ENODEV,
-    EOPNOTSUPP,
+    active, bridge_by_name, is_bridge_master, link_ops, port_usable, put_attr, recalculate_address,
+    Bridge, Port, BRIDGES, BR_STATE_DISABLED, EINVAL, ENODEV, EOPNOTSUPP, NET_ADDR_SET,
 };
 use crate::iface::{self, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
 
 const ERANGE: i32 = 34;
 const EXFULL: i32 = 54;
-const ENETDOWN: i32 = 100;
 
 /// `IFLA_BRPORT_*` (include/uapi/linux/if_link.h).
 pub const IFLA_BRPORT_STATE: u16 = 1;
@@ -118,26 +117,11 @@ const FIXED: &[(u16, u32)] = &[
 ];
 
 /// `BR_PORT_BITS`: a port identifier is the priority above the port number.
-const BR_PORT_BITS: u32 = 10;
+pub(super) const BR_PORT_BITS: u32 = 10;
 const BR_MAX_PORTS: usize = 1 << BR_PORT_BITS;
-/// `BR_MAX_PORT_PRIORITY`.
-const MAX_PORT_PRIORITY: u32 = 0xffff >> BR_PORT_BITS;
-/// `BR_MIN_PATH_COST`, `BR_MAX_PATH_COST`.
-const PATH_COSTS: core::ops::RangeInclusive<u32> = 1..=65535;
-
-/// What the last BPDU a root or blocked port took said:
-/// `p->designated_root`, `_cost`, `_bridge` and `_port`.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Designated {
-    pub(super) root: [u8; 8],
-    pub(super) cost: u32,
-    pub(super) bridge: [u8; 8],
-    pub(super) port: u16,
-}
-
 /// `port_cost`: by the speed of the link.
-pub(super) fn port_cost(dev: Option<&NetIfaceSnapshot>) -> u32 {
-    match dev.and_then(|dev| dev.speed_mbps) {
+fn port_cost(dev: &NetIfaceSnapshot) -> u32 {
+    match dev.speed_mbps {
         Some(10_000) => 2,
         Some(5000) => 3,
         Some(2500) => 4,
@@ -163,12 +147,23 @@ impl Port {
             ifindex: dev.ifindex,
             name: dev.name.clone(),
             port_no: port_no as u16,
-            state: BR_STATE_FORWARDING,
+            state: BR_STATE_DISABLED,
             flags: BR_LEARNING | BR_FLOOD | BR_MCAST_FLOOD | BR_BCAST_FLOOD,
             pvid: bridge.vlan_default_pvid,
-            admin_cost: None,
+            path_cost: port_cost(dev),
+            admin_cost: false,
             priority: 0x8000 >> BR_PORT_BITS,
-            designated: None,
+            // `br_init_port` follows, in `Stp::add_port`.
+            designated_root: [0; 8],
+            designated_cost: 0,
+            designated_bridge: [0; 8],
+            designated_port: 0,
+            designated_age: 0,
+            topology_change_ack: false,
+            config_pending: false,
+            message_age_timer: None,
+            forward_delay_timer: None,
+            hold_timer: None,
         })
     }
 
@@ -255,39 +250,10 @@ fn parse(raw: &[u8]) -> Result<BTreeMap<u16, u32>, i32> {
     Ok(tb)
 }
 
-/// `br_set_port_state`: -EINVAL for no state, -EBUSY while the bridge runs
-/// STP, -ENETDOWN for a port that is down.
-fn change_state(port: &mut Port, dev: &NetIfaceSnapshot, stp: bool, state: u32) -> Result<(), i32> {
-    if state > u32::from(BR_STATE_BLOCKING) {
-        return Err(EINVAL);
-    }
-    if stp {
-        return Err(EBUSY);
-    }
-    let state = state as u8;
-    if !dev.link_up || (!port_usable(dev) && state != BR_STATE_DISABLED) {
-        return Err(ENETDOWN);
-    }
-    // `br_port_state_selection`: without STP every port is a designated one,
-    // and `br_make_forwarding` ends its blocking at once.
-    port.state = if state == BR_STATE_BLOCKING {
-        BR_STATE_FORWARDING
-    } else {
-        state
-    };
-    Ok(())
-}
-
 /// `br_setport`, in its order: what stands before a refused value is set.
-fn set_port(
-    bridge: &mut Bridge,
-    dev: &NetIfaceSnapshot,
-    tb: &BTreeMap<u16, u32>,
-) -> Result<(), i32> {
-    let stp = bridge.stp_state != 0;
-    let is_root_port = bridge.root_port == dev.ifindex;
-    let mut ports = bridge.ports.iter_mut();
-    let port = ports.find(|p| p.ifindex == dev.ifindex).ok_or(ENODEV)?;
+fn set_port(stp: &mut Stp<'_>, dev: &NetIfaceSnapshot, tb: &BTreeMap<u16, u32>) -> Result<(), i32> {
+    let at = stp.port_of(dev.ifindex).ok_or(ENODEV)?;
+    let port = &mut stp.br.ports[at];
     for (kind, flag) in FLAGS {
         match tb.get(kind).copied() {
             Some(0) => port.flags &= !*flag,
@@ -296,60 +262,72 @@ fn set_port(
         }
     }
     if let Some(cost) = tb.get(&IFLA_BRPORT_COST).copied() {
-        // `br_stp_set_path_cost`.
-        if !PATH_COSTS.contains(&cost) {
-            return Err(ERANGE);
-        }
-        port.admin_cost = Some(cost);
-        if let Some(designated) = port.designated.filter(|_| is_root_port) {
-            bridge.root_path_cost = designated.cost.saturating_add(cost);
-        }
+        stp.set_path_cost(at, cost)?;
     }
     if let Some(priority) = tb.get(&IFLA_BRPORT_PRIORITY).copied() {
-        // `br_stp_set_port_priority`.
-        if priority > MAX_PORT_PRIORITY {
-            return Err(ERANGE);
-        }
-        port.priority = priority as u16;
+        stp.set_port_priority(at, priority)?;
     }
     if let Some(state) = tb.get(&IFLA_BRPORT_STATE).copied() {
-        change_state(port, dev, stp, state)?;
+        stp.set_port_state(at, state, dev.link_up, port_usable(dev))?;
     }
     Ok(())
 }
 
-/// `br_device_event`: the link of a device that may be a port changed. A port
-/// that lost it forgets what it learned (`br_stp_disable_port`), one that has
-/// it leaves the disabled state (`br_stp_enable_port`). Drivers report a link
-/// from anywhere: no rtnl here.
+/// `br_port_carrier_check`: bring the port that is device `ifindex`, if it is
+/// one, in line with its link. The link is read under the lock, so that of two
+/// changes at once the later one counts.
+pub(super) fn carrier_check(ifindex: u32) {
+    let check = |stp: &mut Stp<'_>| {
+        let dev = iface::lookup_ifindex(ifindex).filter(port_usable);
+        if let Some(at) = stp.port_of(ifindex) {
+            stp.carrier_check(at, dev.as_ref().map(port_cost));
+        }
+    };
+    stp::with(|b| b.ports.iter().any(|p| p.ifindex == ifindex), check);
+}
+
+/// `br_stp_rcv` for a frame a port of `bridge` received.
+pub(super) fn receive_bpdu(bridge: &str, port: u32, frame: &[u8]) {
+    let receive = |stp: &mut Stp<'_>| {
+        if let Some(at) = stp.port_of(port) {
+            stp.receive(at, frame);
+        }
+    };
+    stp::with(|b| b.name == bridge, receive);
+}
+
+/// `br_device_event`. Drivers report a link from anywhere: no rtnl here.
 fn br_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
-    let link = matches!(event, nn::NETDEV_UP | nn::NETDEV_CHANGE | nn::NETDEV_DOWN);
-    if !link || !active() {
+    if !active() {
         return nn::NOTIFY_DONE;
     }
-    let ifindex = info.dev.ifindex;
-    let usable = event != nn::NETDEV_DOWN && port_usable(info.dev);
-    let (name, fdb) = {
-        let mut g = BRIDGES.lock();
-        let is_port = |b: &&mut Bridge| b.ports.iter().any(|p| p.ifindex == ifindex);
-        let Some(bridge) = g.iter_mut().find(is_port) else {
-            return nn::NOTIFY_DONE;
-        };
-        let stp = bridge.stp_state != 0;
-        for port in bridge.ports.iter_mut().filter(|p| p.ifindex == ifindex) {
-            // Without a link the state is reported as disabled; what was set
-            // before does not outlast that.
-            if (usable && port.state == BR_STATE_DISABLED) || (!usable && !stp) {
-                port.state = BR_STATE_FORWARDING;
+    let dev = info.dev;
+    match event {
+        nn::NETDEV_UP | nn::NETDEV_CHANGE | nn::NETDEV_DOWN => carrier_check(dev.ifindex),
+        nn::NETDEV_PRE_CHANGEADDR => {
+            let bridge = port_names(dev.ifindex).and_then(|(bridge, ..)| iface::lookup(&bridge));
+            let bridge = bridge.filter(|b| b.addr_assign_type != NET_ADDR_SET);
+            if let (Some(bridge), Some(addr)) = (bridge, info.new_addr) {
+                if let Err(e) = iface::netif_pre_changeaddr(&bridge, addr) {
+                    return nn::notifier_from_errno(-e);
+                }
             }
         }
-        (bridge.name.clone(), bridge.fdb.clone())
-    };
-    if !usable {
-        fdb.retain(|e| e.is_static || e.dst != ifindex);
-    }
-    if iface::lookup(&name).is_some_and(|dev| dev.link_up) {
-        refresh_carrier(&name);
+        nn::NETDEV_CHANGEADDR if is_bridge_master(&dev.name) => {
+            // `br_set_mac_address`.
+            let change = |stp: &mut Stp<'_>| {
+                if stp.br.bridge_id[2..] != dev.mac {
+                    stp.change_bridge_id(dev.mac);
+                }
+            };
+            stp::with(|b| b.name == dev.name, change);
+        }
+        nn::NETDEV_CHANGEADDR => {
+            if let Some((bridge, ..)) = port_names(dev.ifindex) {
+                recalculate_address(&bridge);
+            }
+        }
+        _ => {}
     }
     nn::NOTIFY_DONE
 }
@@ -378,13 +356,11 @@ pub(super) fn slave_changelink(bridge: &str, port: &str, raw: &[u8]) -> Result<(
         }
     }
     let dev = iface::lookup(port).ok_or(ENODEV)?;
-    let (fdb, result) = {
-        let mut g = BRIDGES.lock();
-        let bridge = g.iter_mut().find(|b| b.name == bridge).ok_or(ENODEV)?;
-        (bridge.fdb.clone(), set_port(bridge, &dev, &tb))
-    };
-    refresh_carrier(bridge);
-    result?;
+    let fdb = stp::with(
+        |b| b.name == bridge,
+        |stp| set_port(stp, &dev, &tb).map(|()| stp.br.fdb.clone()),
+    )
+    .ok_or(ENODEV)??;
     if tb.contains_key(&IFLA_BRPORT_FLUSH) {
         // `br_fdb_cleanup_by_dst`.
         fdb.retain(|e| e.is_static || e.dst != dev.ifindex);
@@ -394,45 +370,25 @@ pub(super) fn slave_changelink(bridge: &str, port: &str, raw: &[u8]) -> Result<(
 
 /// `br_port_fill_slave_info`: the attributes of `br_port_fill_attrs`.
 pub(super) fn fill_slave_info(bridge: &str, port: &str) -> Option<Vec<u8>> {
-    let bridge_dev = iface::lookup(bridge)?;
     let dev = iface::lookup(port)?;
     let bridge = bridge_by_name(bridge)?;
     let port = bridge.ports.iter().find(|p| p.ifindex == dev.ifindex)?;
+    let now = stp::now_ms();
     let mut out = Vec::new();
     let put_u8 = |out: &mut Vec<u8>, kind: u16, val: u8| put_attr(out, kind, &[val]);
     let put_u16 = |out: &mut Vec<u8>, kind: u16, val: u16| put_attr(out, kind, &val.to_ne_bytes());
     let put_u32 = |out: &mut Vec<u8>, kind: u16, val: u32| put_attr(out, kind, &val.to_ne_bytes());
-    // A port without a link, or of a bridge that is down, is disabled
-    // (`br_stp_disable_port`).
-    let state = if bridge_dev.link_up && port_usable(&dev) {
-        port.state
-    } else {
-        BR_STATE_DISABLED
-    };
-    put_u8(&mut out, IFLA_BRPORT_STATE, state);
+    put_u8(&mut out, IFLA_BRPORT_STATE, port.state);
     put_u16(&mut out, IFLA_BRPORT_PRIORITY, port.priority);
-    let cost = port.admin_cost.unwrap_or_else(|| port_cost(Some(&dev)));
-    put_u32(&mut out, IFLA_BRPORT_COST, cost);
+    put_u32(&mut out, IFLA_BRPORT_COST, port.path_cost);
     for (kind, flag) in FLAGS {
         put_u8(&mut out, *kind, u8::from(port.has(*flag)));
     }
-    // A designated port, which each is without STP, names its own bridge.
-    let own_id = bridge.bridge_id(bridge_dev.mac);
-    let designated = port.designated.unwrap_or(Designated {
-        root: if bridge.root_id == [0; 8] {
-            own_id
-        } else {
-            bridge.root_id
-        },
-        cost: bridge.root_path_cost,
-        bridge: own_id,
-        port: port.port_id(),
-    });
-    put_attr(&mut out, IFLA_BRPORT_ROOT_ID, &designated.root);
-    put_attr(&mut out, IFLA_BRPORT_BRIDGE_ID, &designated.bridge);
+    put_attr(&mut out, IFLA_BRPORT_ROOT_ID, &port.designated_root);
+    put_attr(&mut out, IFLA_BRPORT_BRIDGE_ID, &port.designated_bridge);
     for (kind, val) in [
-        (IFLA_BRPORT_DESIGNATED_PORT, designated.port),
-        (IFLA_BRPORT_DESIGNATED_COST, designated.cost as u16),
+        (IFLA_BRPORT_DESIGNATED_PORT, port.designated_port),
+        (IFLA_BRPORT_DESIGNATED_COST, port.designated_cost as u16),
         (IFLA_BRPORT_ID, port.port_id()),
         (IFLA_BRPORT_NO, port.port_no),
         (IFLA_BRPORT_GROUP_FWD_MASK, 0),
@@ -443,8 +399,11 @@ pub(super) fn fill_slave_info(bridge: &str, port: &str) -> Option<Vec<u8>> {
         (IFLA_BRPORT_PROXYARP, 0),
         (IFLA_BRPORT_PROXYARP_WIFI, 0),
         (IFLA_BRPORT_MCAST_TO_UCAST, 0),
-        (IFLA_BRPORT_TOPOLOGY_CHANGE_ACK, 0),
-        (IFLA_BRPORT_CONFIG_PENDING, 0),
+        (
+            IFLA_BRPORT_TOPOLOGY_CHANGE_ACK,
+            u8::from(port.topology_change_ack),
+        ),
+        (IFLA_BRPORT_CONFIG_PENDING, u8::from(port.config_pending)),
         (IFLA_BRPORT_VLAN_TUNNEL, 0),
         (IFLA_BRPORT_NEIGH_SUPPRESS, 0),
         (IFLA_BRPORT_MRP_RING_OPEN, 0),
@@ -457,13 +416,12 @@ pub(super) fn fill_slave_info(bridge: &str, port: &str) -> Option<Vec<u8>> {
     ] {
         put_u8(&mut out, kind, val);
     }
-    // `br_timer_value`: none runs.
-    for kind in [
-        IFLA_BRPORT_MESSAGE_AGE_TIMER,
-        IFLA_BRPORT_FORWARD_DELAY_TIMER,
-        IFLA_BRPORT_HOLD_TIMER,
+    for (kind, timer) in [
+        (IFLA_BRPORT_MESSAGE_AGE_TIMER, port.message_age_timer),
+        (IFLA_BRPORT_FORWARD_DELAY_TIMER, port.forward_delay_timer),
+        (IFLA_BRPORT_HOLD_TIMER, port.hold_timer),
     ] {
-        put_attr(&mut out, kind, &0u64.to_ne_bytes());
+        put_attr(&mut out, kind, &stp::timer_value(timer, now).to_ne_bytes());
     }
     for (kind, val) in [
         (IFLA_BRPORT_MCAST_EHT_HOSTS_LIMIT, EHT_HOSTS_LIMIT),
@@ -535,7 +493,9 @@ mod kernel_smoke {
 
     use super::super::{
         add_port, br_handle_frame, bridge_dellink, fdb_dump, forward, BRIDGE_LINK_OPS,
-        BR_STATE_LEARNING, IFLA_BR_ROOT_PORT, IFLA_BR_STP_STATE,
+        BR_STATE_BLOCKING, BR_STATE_FORWARDING, BR_STATE_LEARNING, BR_STATE_LISTENING, EBUSY,
+        IFLA_BR_FORWARD_DELAY, IFLA_BR_HELLO_TIME, IFLA_BR_MAX_AGE, IFLA_BR_ROOT_ID,
+        IFLA_BR_ROOT_PORT, IFLA_BR_STP_STATE,
     };
     use super::*;
     use crate::netlink_route as rt;
@@ -546,6 +506,9 @@ mod kernel_smoke {
     const STATION: [u8; 6] = [0x02, 0, 0, 0xfe, 1, 1];
     const GROUP: [u8; 6] = [0x01, 0, 0x5e, 1, 2, 3];
     const ALL: [u8; 6] = [0xff; 6];
+    const ENETDOWN: i32 = 100;
+    /// A bridge with a better priority than the one tested.
+    const ROOT: [u8; 8] = [0x10, 0, 0x02, 0, 0, 0xfe, 3, 1];
 
     static TX0: IrqSafeSpinLock<usize> = IrqSafeSpinLock::new(0);
     static TX1: IrqSafeSpinLock<usize> = IrqSafeSpinLock::new(0);
@@ -629,11 +592,45 @@ mod kernel_smoke {
         link_ops::slave_changelink(port, &data)
     }
 
-    fn set_stp(on: u32) -> Result<(), &'static str> {
+    /// `ip link set <bridge> type bridge ...`: the errno, 0 for none.
+    fn set_bridge(kind: u16, value: u32) -> i32 {
         let mut data = Vec::new();
-        put_attr(&mut data, IFLA_BR_STP_STATE, &on.to_ne_bytes());
-        let changelink = BRIDGE_LINK_OPS.changelink.ok_or("no changelink")?;
-        changelink(BRIDGE, Some(&data)).map_err(|_| "stp_state")
+        put_attr(&mut data, kind, &value.to_ne_bytes());
+        let changelink = BRIDGE_LINK_OPS.changelink;
+        let result = changelink.map_or(Err(-1), |change| change(BRIDGE, Some(&data)));
+        result.err().unwrap_or(0)
+    }
+
+    fn set_stp(on: u32) -> Result<(), &'static str> {
+        if set_bridge(IFLA_BR_STP_STATE, on) != 0 {
+            return Err("stp_state");
+        }
+        Ok(())
+    }
+
+    /// An attribute of the bridge.
+    fn get_bridge(kind: u16) -> Result<Vec<u8>, &'static str> {
+        let info = (BRIDGE_LINK_OPS.fill_info)(BRIDGE).ok_or("no link info")?;
+        find(&info, kind).ok_or("the attribute is missing")
+    }
+
+    fn carrier() -> bool {
+        iface::lookup(BRIDGE).is_some_and(|dev| dev.carrier)
+    }
+
+    /// `port` receives a BPDU that names [`ROOT`] as root and sender, by its
+    /// port `from`: one second old, with the default times.
+    fn hear(port: &str, from: u8) -> Result<(), &'static str> {
+        let mut bpdu = [0u8; 60];
+        bpdu[..6].copy_from_slice(&stp::GROUP_ADDR);
+        bpdu[6..12].copy_from_slice(&ROOT[2..]);
+        bpdu[13] = 38;
+        bpdu[14..17].copy_from_slice(&[0x42, 0x42, 0x03]);
+        bpdu[22..30].copy_from_slice(&ROOT);
+        bpdu[34..42].copy_from_slice(&ROOT);
+        bpdu[42..44].copy_from_slice(&[0x80, from]);
+        bpdu[44..52].copy_from_slice(&[1, 0, 20, 0, 2, 0, 15, 0]);
+        receive(port, &mut bpdu)
     }
 
     /// A bridge-family request for a device, answered with its errno, and the
@@ -779,7 +776,6 @@ mod kernel_smoke {
                 return Err("wrong disabled state");
             }
             // Until its link comes back.
-            let carrier = || iface::lookup(BRIDGE).is_some_and(|dev| dev.carrier);
             for name in [P0, P1] {
                 if !carrier() || !iface::set_link_state(name, false) {
                     return Err("no carrier with one port up");
@@ -924,22 +920,17 @@ mod kernel_smoke {
     }
     kernel_test_in!("net/bridge", smoke_bridge_link_requests);
 
-    /// The root port names the bridge its BPDU came from, and
-    /// `guard on` disables a port that hears one.
+    /// `ip link set <bridge> type bridge stp_state 1` with frames that ports
+    /// receive: the root port, `guard`, the carrier, a link that goes, and the
+    /// end of STP.
     fn smoke_bridge_port_stp() -> TestResult {
-        const ROOT: [u8; 8] = [0x10, 0, 0x02, 0, 0, 0xfe, 3, 1];
         result((|| {
             setup()?;
             set_stp(1)?;
-            let mut bpdu = [0u8; 52];
-            bpdu[..6].copy_from_slice(&[0x01, 0x80, 0xc2, 0, 0, 0]);
-            bpdu[14..17].copy_from_slice(&[0x42, 0x42, 0x03]);
-            bpdu[22..30].copy_from_slice(&ROOT);
-            bpdu[34..42].copy_from_slice(&ROOT);
-            bpdu[42..44].copy_from_slice(&0x8005u16.to_be_bytes());
-            receive(P1, &mut bpdu)?;
-            let info = (BRIDGE_LINK_OPS.fill_info)(BRIDGE).ok_or("no link info")?;
-            if find(&info, IFLA_BR_ROOT_PORT).as_deref() != Some(&2u16.to_ne_bytes()[..]) {
+            hear(P1, 5)?;
+            if get_bridge(IFLA_BR_ROOT_PORT)? != 2u16.to_ne_bytes()
+                || get_bridge(IFLA_BR_ROOT_ID)? != ROOT
+            {
                 return Err("the root port is not port 2");
             }
             if get(P1, IFLA_BRPORT_ROOT_ID)? != ROOT
@@ -948,18 +939,166 @@ mod kernel_smoke {
             {
                 return Err("the root port does not name its designated bridge");
             }
+            // The other port hears the root too: a loop.
+            hear(P0, 6)?;
+            if get(P0, IFLA_BRPORT_STATE)? != [BR_STATE_BLOCKING] || !carrier() {
+                return Err("the second way to the root bridge is not blocked");
+            }
+            // The root port loses its link: the other one takes over, and until
+            // it forwards the bridge has no carrier.
+            NOTES.lock().clear();
+            let old = rt::install_event_sink(note);
+            iface::set_link_state(P1, false);
+            match old {
+                Some(old) => {
+                    let _ = rt::install_event_sink(old);
+                }
+                None => rt::clear_event_sink(),
+            }
+            let p0 = iface::ifindex_of(P0).ok_or("the port is gone")?;
+            let told = NOTES.lock().iter().any(|message| {
+                let info = find(message.get(32..).unwrap_or_default(), rt::IFLA_PROTINFO);
+                let state = info.and_then(|info| find(&info, IFLA_BRPORT_STATE));
+                message.get(20..24) == Some(&p0.to_ne_bytes()[..])
+                    && state.as_deref() == Some(&[BR_STATE_LISTENING][..])
+            });
+            if get(P0, IFLA_BRPORT_STATE)? != [BR_STATE_LISTENING] || carrier() || !told {
+                return Err("the blocked port did not take over");
+            }
+            if get_bridge(IFLA_BR_ROOT_PORT)? != 1u16.to_ne_bytes() {
+                return Err("the root port is not port 1");
+            }
+            stp::__run_for_test(15_000);
+            hear(P0, 6)?;
+            if get(P0, IFLA_BRPORT_STATE)? != [BR_STATE_LEARNING] || carrier() {
+                return Err("the port does not learn after the forward delay");
+            }
+            stp::__run_for_test(15_000);
+            if get(P0, IFLA_BRPORT_STATE)? != [BR_STATE_FORWARDING] || !carrier() {
+                return Err("the port does not forward after twice the forward delay");
+            }
+            // A guarded port that hears a BPDU is off, with what it learned,
+            // and with it the carrier.
+            if !learns(7)? {
+                return Err("the port does not learn");
+            }
             set(P0, IFLA_BRPORT_GUARD, &[1]).map_err(|_| "guard")?;
-            receive(P0, &mut bpdu)?;
-            if get(P0, IFLA_BRPORT_STATE)? != [BR_STATE_DISABLED] {
+            hear(P0, 6)?;
+            if get(P0, IFLA_BRPORT_STATE)? != [BR_STATE_DISABLED] || carrier() {
                 return Err("a guarded port took a BPDU");
             }
-            // The end of STP: every port is a designated one again.
-            set_stp(0)?;
-            if get(P1, IFLA_BRPORT_BRIDGE_ID)? == ROOT {
-                return Err("a port remembers its BPDU without STP");
+            if !fdb_dump(BRIDGE).is_empty() {
+                return Err("a disabled port kept its addresses");
             }
             Ok(())
         })())
     }
     kernel_test_in!("net/bridge", smoke_bridge_port_stp);
+
+    /// A port with `root_block on` does not become the root port, and forwards
+    /// again once nobody claims a better root there. STP that is switched off
+    /// leaves the ports as they are until their BPDUs are too old, as in Linux
+    /// (`br_stp_stop`), and then every port forwards.
+    fn smoke_bridge_port_root_block_and_stp_stop() -> TestResult {
+        result((|| {
+            setup()?;
+            set_stp(1)?;
+            set(P0, IFLA_BRPORT_PROTECT, &[1]).map_err(|_| "root_block")?;
+            hear(P0, 5)?;
+            if get(P0, IFLA_BRPORT_STATE)? != [BR_STATE_LISTENING]
+                || get_bridge(IFLA_BR_ROOT_PORT)? != 0u16.to_ne_bytes()
+            {
+                return Err("a port with root_block became the root port");
+            }
+            stp::__run_for_test(14_000);
+            hear(P0, 5)?;
+            stp::__run_for_test(14_000);
+            if get(P0, IFLA_BRPORT_STATE)? != [BR_STATE_LISTENING] {
+                return Err("another BPDU does not start the delay anew");
+            }
+            stp::__run_for_test(17_000);
+            if get(P0, IFLA_BRPORT_STATE)? != [BR_STATE_FORWARDING] {
+                return Err("a port with root_block never comes back");
+            }
+            set(P0, IFLA_BRPORT_PROTECT, &[0]).map_err(|_| "root_block off")?;
+            hear(P0, 5)?;
+            hear(P1, 6)?;
+            set_stp(0)?;
+            if get(P1, IFLA_BRPORT_STATE)? != [BR_STATE_BLOCKING]
+                || get(P1, IFLA_BRPORT_BRIDGE_ID)? != ROOT
+            {
+                return Err("the end of STP changed a port at once");
+            }
+            // The BPDUs were a second old, and count for 20.
+            stp::__run_for_test(19_100);
+            for port in [P0, P1] {
+                if get(port, IFLA_BRPORT_STATE)? != [BR_STATE_FORWARDING]
+                    || get(port, IFLA_BRPORT_BRIDGE_ID)? == ROOT
+                {
+                    return Err("a port remembers its BPDU without STP");
+                }
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", smoke_bridge_port_root_block_and_stp_stop);
+
+    /// `br_set_forward_delay` and the like: the limits of 802.1D, and the
+    /// forward delay that the start of STP puts within them.
+    fn smoke_bridge_stp_times() -> TestResult {
+        result((|| {
+            setup()?;
+            for (kind, value, errno) in [
+                (IFLA_BR_HELLO_TIME, 99, ERANGE),
+                (IFLA_BR_HELLO_TIME, 1001, ERANGE),
+                (IFLA_BR_HELLO_TIME, 300, 0),
+                (IFLA_BR_MAX_AGE, 599, ERANGE),
+                (IFLA_BR_MAX_AGE, 4001, ERANGE),
+                (IFLA_BR_MAX_AGE, 600, 0),
+                (IFLA_BR_FORWARD_DELAY, 0, 0),
+                (IFLA_BR_STP_STATE, 1, 0),
+                (IFLA_BR_FORWARD_DELAY, 199, ERANGE),
+                (IFLA_BR_FORWARD_DELAY, 3001, ERANGE),
+            ] {
+                if set_bridge(kind, value) != errno {
+                    return Err("a time has other limits than in Linux");
+                }
+            }
+            for (kind, value) in [
+                (IFLA_BR_HELLO_TIME, 300u32),
+                (IFLA_BR_MAX_AGE, 600),
+                (IFLA_BR_FORWARD_DELAY, 200),
+            ] {
+                if get_bridge(kind)? != value.to_ne_bytes() {
+                    return Err("a time is not reported as it was set");
+                }
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", smoke_bridge_stp_times);
+
+    /// `br_stp_recalculate_bridge_id`: the bridge has the lowest address of its
+    /// ports, until it is given one.
+    fn smoke_bridge_address_follows_ports() -> TestResult {
+        result((|| {
+            setup()?;
+            let mac = |name| iface::lookup(name).map(|dev| dev.mac);
+            let id = || get_bridge(super::super::IFLA_BR_BRIDGE_ID);
+            if mac(BRIDGE) != mac(P0) || id()?[2..] != mac(P0).unwrap_or_default() {
+                return Err("the bridge does not have the lowest address");
+            }
+            iface::try_set_mac(P0, [0x02, 0, 0, 0xfe, 0, 9]).map_err(|_| "set a port's address")?;
+            if mac(BRIDGE) != mac(P1) {
+                return Err("the bridge does not follow a port's new address");
+            }
+            iface::try_set_mac(BRIDGE, STATION).map_err(|_| "set the bridge's address")?;
+            crate::bridge::remove_port(BRIDGE, P1).map_err(|_| "remove a port")?;
+            if mac(BRIDGE) != Some(STATION) || id()?[2..] != STATION {
+                return Err("an address that was set does not stay");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", smoke_bridge_address_follows_ports);
 }
