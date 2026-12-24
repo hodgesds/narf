@@ -36,6 +36,7 @@ use super::congestion::{seq_gt, seq_lt};
 use super::core::{send_mss, tsval_now, Tcb};
 use super::mib::{self, Mib};
 use super::retransmit::{RttEstimator, RTO_INITIAL_NS, RTO_MIN_NS};
+use super::sack::SackBlock;
 use super::state_machine::TcpState;
 
 /// `TCP_TIMEOUT_MIN_US`: the least a loss-probe or reordering timer waits.
@@ -107,6 +108,16 @@ pub struct LossState {
     pub route_stale: bool,
     /// The retransmission now being sent probes a closed window.
     zero_window: bool,
+    /// `tlp_high_seq`: SND.NXT when a tail loss probe was sent that is not
+    /// yet known to have repaired a loss or not. One probe at a time.
+    pub tlp_high_seq: Option<u32>,
+    /// `tlp_retrans`: that probe was a retransmission, not new data.
+    pub tlp_retrans: bool,
+    /// The sender is to send one segment of new data as a probe, whatever
+    /// the congestion window and Nagle say.
+    pub tlp_new_data: bool,
+    /// `dsack_dups`: segments the peer reported as duplicates.
+    pub dsack_dups: u32,
 }
 
 impl LossState {
@@ -125,6 +136,10 @@ impl LossState {
             mtup_mss: 0,
             route_stale: false,
             zero_window: false,
+            tlp_high_seq: None,
+            tlp_retrans: false,
+            tlp_new_data: false,
+            dsack_dups: 0,
         }
     }
 }
@@ -198,6 +213,267 @@ pub(crate) fn rearm_rto(t: &mut Tcb) {
     }
     let pacing = pacing_delay_ns(t);
     reset_xmit_timer(t, XmitTimer::Rto, rto.saturating_add(pacing));
+}
+
+/// `tcp_schedule_loss_probe`: arm the timer for a tail loss probe in two
+/// round trips instead of the timeout, or at the timeout if that is sooner.
+/// Whether it was armed.
+fn schedule_loss_probe(t: &mut Tcb, advancing_rto: bool) -> bool {
+    let early_retrans = sysctl::TCP_EARLY_RETRANS.load(Ordering::Relaxed);
+    if !matches!(early_retrans, 3 | 4)
+        || !t.opts.sack_active
+        || !matches!(t.loss.ca_state, CaState::Open | CaState::Cwr)
+        // The handshake's segments are no part of a flight.
+        || matches!(t.state, TcpState::SynSent | TcpState::SynReceived)
+    {
+        return false;
+    }
+    let mut timeout = match t.rtt.valid {
+        // "Add minimum RTO to account for delayed ack when there's one
+        // outstanding packet."
+        true if packets_out(t) == 1 => (t.rtt.srtt_ns * 2).saturating_add(t.rtt.rto_min_ns),
+        true => (t.rtt.srtt_ns * 2).saturating_add(TIMEOUT_MIN_NS),
+        false => RTO_INITIAL_NS,
+    };
+    let rto_delta = match advancing_rto {
+        true => t.rtt.current_rto() as i64,
+        false => rto_delta_ns(t),
+    };
+    if rto_delta > 0 {
+        timeout = timeout.min(rto_delta as u64);
+    }
+    let pacing = pacing_delay_ns(t);
+    reset_xmit_timer(t, XmitTimer::LossProbe, timeout.saturating_add(pacing));
+    true
+}
+
+/// `tcp_set_xmit_timer`: after an ACK of new data.
+pub(crate) fn set_xmit_timer(t: &mut Tcb) {
+    if t.retx_queue.is_empty() || !schedule_loss_probe(t, true) {
+        rearm_rto(t);
+    }
+}
+
+/// The timer part of `tcp_event_new_data_sent` and `tcp_write_xmit`: the
+/// first segment in flight starts the timeout and later ones leave it, so a
+/// steady writer cannot put it off; then a loss probe may replace it.
+pub(crate) fn new_data_sent(t: &mut Tcb, first: bool) {
+    if first || t.loss.timer == XmitTimer::LossProbe {
+        rearm_rto(t);
+    }
+    schedule_loss_probe(t, false);
+}
+
+/// `tcp_xmit_retransmit_queue` resent the oldest segment: the timeout starts
+/// over, unless the reordering timer is running.
+pub(crate) fn head_resent(t: &mut Tcb) {
+    if t.retx_deadline_cycles != 0 && t.loss.timer == XmitTimer::Reo {
+        return;
+    }
+    let after = t.rtt.current_rto().saturating_add(pacing_delay_ns(t));
+    reset_xmit_timer(t, XmitTimer::Rto, after);
+}
+
+/// `tcp_rack_mark_lost`: the oldest segment may be lost once the reordering
+/// window is over, in `wait_ns`.
+pub(crate) fn arm_reo_timer(t: &mut Tcb, wait_ns: u64) {
+    let after = wait_ns
+        .saturating_add(TIMEOUT_MIN_NS)
+        .min(t.rtt.current_rto());
+    reset_xmit_timer(t, XmitTimer::Reo, after);
+}
+
+// ── Tail loss probes ────────────────────────────────────────────────
+
+/// What `tcp_send_loss_probe` sends.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LossProbe {
+    /// Nothing; the timeout is armed.
+    None,
+    /// The next segment of new data ([`LossState::tlp_new_data`]).
+    NewData,
+    /// The last segment sent, from this sequence number.
+    Tail(u32),
+}
+
+/// `tcp_send_loss_probe` up to the transmission.
+pub(crate) fn loss_probe(t: &mut Tcb) -> LossProbe {
+    let Some(last) = t.retx_queue.back().copied() else {
+        clear_xmit_timer(t);
+        return LossProbe::None;
+    };
+    // "At most one outstanding TLP".
+    if t.loss.tlp_high_seq.is_some() {
+        rearm_rto(t);
+        return LossProbe::None;
+    }
+    t.loss.tlp_retrans = false;
+    let mss = send_mss(t);
+    if t.snd_nxt == t.snd_high {
+        let unsent = t.send_buf.unsent_len().min(mss as usize) as u32;
+        let next = match unsent {
+            0 => u32::from(t.fin_sent && t.snd_nxt == t.fin_seq),
+            n => n,
+        };
+        // `tcp_snd_wnd_test`: only the peer's window counts here.
+        if next != 0 && next <= receiver_room(t, t.snd_nxt) {
+            t.loss.tlp_new_data = true;
+            return LossProbe::NewData;
+        }
+    }
+    let data = last.len - u32::from(last.flags & FLAG_FIN != 0);
+    let start = last.seq.wrapping_add(data.saturating_sub(1) / mss * mss);
+    match seq_lt(start, t.snd_una) {
+        true => LossProbe::Tail(t.snd_una),
+        false => LossProbe::Tail(start),
+    }
+}
+
+/// `tcp_send_loss_probe` after a transmission: remember the probe and start
+/// the timeout from now.
+pub(crate) fn loss_probe_sent(t: &mut Tcb, retransmission: bool) {
+    t.loss.tlp_high_seq = Some(t.snd_high);
+    t.loss.tlp_retrans = retransmission;
+    stat(t, Mib::LossProbes);
+    clear_xmit_timer(t);
+    rearm_rto(t);
+}
+
+/// `tcp_process_tlp_ack`: whether the probe repaired a loss. If it did, the
+/// window is reduced as for any other loss; without this a lost tail costs
+/// the sender nothing.
+pub(crate) fn process_tlp_ack(t: &mut Tcb, ack: u32, flags: &AckFlags) {
+    let Some(high) = t.loss.tlp_high_seq else {
+        return;
+    };
+    if seq_lt(ack, high) {
+        return;
+    }
+    if !t.loss.tlp_retrans || flags.dsack_tlp {
+        // New data was acknowledged, or both copies arrived.
+        t.loss.tlp_high_seq = None;
+    } else if seq_gt(ack, high) {
+        // "ACK advances: there was a loss, so reduce cwnd."
+        init_cwnd_reduction(t);
+        t.loss.ca_state = CaState::Cwr;
+        end_cwnd_reduction(t);
+        try_keep_open(t);
+        stat(t, Mib::LossProbeRecovery);
+    } else if !flags.advanced && !flags.not_dup && !flags.data_sacked {
+        // "Pure dupack: original and TLP probe arrived; no loss".
+        t.loss.tlp_high_seq = None;
+    }
+}
+
+/// The peer's window from `seq` on.
+pub(crate) fn receiver_room(t: &Tcb, seq: u32) -> u32 {
+    let end = t.snd_una.wrapping_add(t.snd_wnd);
+    match seq_lt(seq, end) {
+        true => end.wrapping_sub(seq),
+        false => 0,
+    }
+}
+
+// ── The congestion state machine ────────────────────────────────────
+
+/// What an ACK told us (`tcp_ack`'s `FLAG_*`).
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct AckFlags {
+    /// `FLAG_SND_UNA_ADVANCED`.
+    pub advanced: bool,
+    /// `FLAG_NOT_DUP`: it carried data, moved the window or acknowledged
+    /// something.
+    pub not_dup: bool,
+    /// `FLAG_DATA_SACKED`: a segment was SACKed for the first time.
+    pub data_sacked: bool,
+    /// `FLAG_DSACKING_ACK`.
+    pub dsack: bool,
+    /// `FLAG_DSACK_TLP`: the D-SACK names the tail loss probe.
+    pub dsack_tlp: bool,
+}
+
+/// `tcp_check_dsack` and `tcp_dsack_seen`: whether the first SACK block of an
+/// ACK for `ack` reports a duplicate, and how many segments. Below the
+/// cumulative ACK, or inside the second block, it can mean nothing else
+/// (RFC 2883).
+pub(crate) fn check_dsack(
+    t: &mut Tcb,
+    blocks: &[SackBlock],
+    ack: u32,
+    flags: &mut AckFlags,
+) -> Option<(SackBlock, u32)> {
+    let first = *blocks.first()?;
+    if !seq_lt(first.left, ack) {
+        let second = blocks.get(1)?;
+        if seq_gt(first.right, second.right) || seq_lt(first.left, second.left) {
+            return None;
+        }
+    }
+    // "Dubious DSACK: DSACKed range greater than maximum advertised rwnd".
+    if !seq_lt(first.left, first.right) || first.len() > t.max_window {
+        return Some((first, 0));
+    }
+    let mss = send_mss(t);
+    let mut segs = 1;
+    if first.len() > mss {
+        segs = first.len().div_ceil(mss);
+    } else if t.loss.tlp_high_seq == Some(first.right) {
+        flags.dsack_tlp = true;
+    }
+    t.loss.dsack_dups = t.loss.dsack_dups.saturating_add(segs);
+    // "Skip the DSACK if dup segs weren't retransmitted by sender".
+    if t.loss.dsack_dups > t.total_retrans {
+        return Some((first, 0));
+    }
+    flags.dsack = true;
+    Some((first, segs))
+}
+
+/// `tcp_init_cwnd_reduction`: a reduction of the window begins.
+fn init_cwnd_reduction(t: &mut Tcb) {
+    t.loss.high_seq = t.snd_high;
+    t.loss.tlp_high_seq = None;
+    t.loss.prior_cwnd = t.cong.cwnd;
+    t.cong.bytes_acked_in_window = 0;
+    recalc_ssthresh(t);
+}
+
+/// `icsk_ca_ops->ssthresh`.
+fn recalc_ssthresh(t: &mut Tcb) {
+    let (now, cpm) = (now_cycles(), ns_to_cycles(1_000_000).max(1));
+    t.cc.recalc_ssthresh(&mut t.cong, now, cpm);
+}
+
+/// `tcp_end_cwnd_reduction`: the window is at the threshold when it ends.
+fn end_cwnd_reduction(t: &mut Tcb) {
+    if t.cc.has_cong_control() {
+        return;
+    }
+    if t.cong.ssthresh != INFINITE_SSTHRESH && t.loss.ca_state == CaState::Cwr {
+        t.cong.cwnd = t.cong.ssthresh.max(t.cong.mss);
+    }
+}
+
+/// `tcp_try_to_open` for the two states without a reduction.
+pub(crate) fn update_open_state(t: &mut Tcb) {
+    if t.loss.ca_state <= CaState::Disorder {
+        try_keep_open(t);
+    }
+}
+
+/// `tcp_try_keep_open`: Open, or Disorder while something is still SACKed,
+/// duplicated or resent.
+fn try_keep_open(t: &mut Tcb) {
+    let left_out = !t.scoreboard.blocks.is_empty() || t.cong.dup_ack_count != 0;
+    let resent = t.retx_queue.iter().any(|r| r.retransmitted);
+    let state = match left_out || resent {
+        true => CaState::Disorder,
+        false => CaState::Open,
+    };
+    if t.loss.ca_state != state {
+        t.loss.ca_state = state;
+        t.loss.high_seq = t.snd_high;
+    }
 }
 
 // ── Giving up ───────────────────────────────────────────────────────
@@ -459,13 +735,11 @@ fn enter_loss(t: &mut Tcb) {
     {
         t.loss.prior_ssthresh = current_ssthresh(t);
         t.loss.prior_cwnd = t.cong.cwnd;
+        recalc_ssthresh(t);
+        let ssthresh = t.cong.ssthresh;
         let (now, cpm) = (now_cycles(), ns_to_cycles(1_000_000).max(1));
-        let flight = t.flightsize;
-        let tcb: &mut Tcb = t;
-        tcb.cc.recalc_ssthresh(&mut tcb.cong, now, cpm);
-        let ssthresh = tcb.cong.ssthresh;
-        tcb.cc.on_rto(&mut tcb.cong, flight, now, cpm);
-        tcb.cong.ssthresh = ssthresh;
+        t.cc.on_rto(&mut t.cong, t.flightsize, now, cpm);
+        t.cong.ssthresh = ssthresh;
     }
     t.cong.cwnd = t.cong.mss;
     t.cong.bytes_acked_in_window = 0;
@@ -473,6 +747,7 @@ fn enter_loss(t: &mut Tcb) {
     t.cong.clear_dup_acks();
     t.loss.ca_state = CaState::Loss;
     t.loss.high_seq = t.snd_high;
+    t.loss.tlp_high_seq = None;
     // RTO recovery entry clears RACK state (RFC 8985 §6.1).
     t.rack.reset();
     t.send_buf.rewind_for_retransmit();
@@ -524,8 +799,8 @@ fn fragment(t: &mut Tcb, at: u32) {
 /// The sender's part of `tcp_retransmit_skb`: `[start, end)` goes out
 /// again. Its records take the new transmission time, give no RTT sample any
 /// more (Karn), and the first such segment of a recovery starts the clock
-/// that undo and giving up read.
-pub(crate) fn note_retransmit(t: &mut Tcb, start: u32, end: u32) {
+/// that undo and giving up read; a tail loss probe (`probe`) does not.
+pub(crate) fn note_retransmit(t: &mut Tcb, start: u32, end: u32, probe: bool) {
     fragment(t, start);
     fragment(t, end);
     let now = now_cycles();
@@ -535,7 +810,7 @@ pub(crate) fn note_retransmit(t: &mut Tcb, start: u32, end: u32) {
             r.sent_at_cycles = now;
         }
     }
-    if t.loss.retrans_stamp.is_none() {
+    if !probe && t.loss.retrans_stamp.is_none() {
         t.loss.retrans_stamp = Some(now);
         t.loss.retrans_ts = tsval_now();
     }

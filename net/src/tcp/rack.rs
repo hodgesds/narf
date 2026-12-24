@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! RACK loss detection and Tail Loss Probe eligibility — RFC 8985.
+//! RACK loss detection — RFC 8985. Tail loss probes are in `tcp::recovery`.
 //!
 //! NARF's loss detection today is dupack-count fast retransmit plus
 //! RTO (`tcp::congestion`, `tcp::retransmit`). RACK replaces the
@@ -18,10 +18,9 @@
 //! `tcp::sack`'s scoreboard: pure state plus predicates, fixture
 //! tested. `tcp::core` wires it into the datapath: cumulative ACKs
 //! and SACK blocks advance the state from the retransmit queue's
-//! per-segment transmit timestamps, a RACK timer on the connection
-//! timer declares the head segment lost after the reordering window
-//! (entering the same fast recovery dupack detection uses), and a
-//! Tail Loss Probe timer retransmits the tail segment at the PTO.
+//! per-segment transmit timestamps, and a RACK timer declares the
+//! head segment lost after the reordering window (entering the same
+//! fast recovery dupack detection uses).
 //! Not modelled: Linux's `reo_wnd_steps` reordering adaptation, and
 //! DSACK-based spurious-retransmit undo.
 //!
@@ -124,37 +123,6 @@ impl Rack {
     }
 }
 
-/// Tail Loss Probe timeout (RFC 8985 §7.2 `TLP_calc_PTO`): `2*SRTT`,
-/// inflated by `max_ack_delay_ns` when a single segment is in flight
-/// (the implementation-specific `TLP.max_ack_delay`; the caller passes
-/// NARF's delayed-ACK ceiling), or 1 s with no SRTT estimate. The
-/// caller caps the result at the RTO expiration, per the RFC.
-pub fn tlp_pto_ns(srtt_ns: u64, flight_segments: u32, max_ack_delay_ns: u64) -> u64 {
-    if srtt_ns == 0 {
-        return 1_000_000_000;
-    }
-    let mut pto = srtt_ns.saturating_mul(2);
-    if flight_segments == 1 {
-        pto = pto.saturating_add(max_ack_delay_ns);
-    }
-    pto
-}
-
-/// Tail Loss Probe eligibility (RFC 8985 §7): when the probe timer
-/// expires with data still in flight and the connection is not
-/// already in loss recovery, send a probe segment (new data if
-/// available, else a retransmit of the last segment) to elicit an
-/// ACK/SACK that lets RACK or dupack detection fire, instead of
-/// waiting for the RTO. The probe timeout itself is the caller's
-/// timer policy; this predicate is only the §7.1 gate.
-pub fn tlp_probe_eligible(
-    in_flight_bytes: u32,
-    in_recovery: bool,
-    probe_timer_expired: bool,
-) -> bool {
-    probe_timer_expired && in_flight_bytes > 0 && !in_recovery
-}
-
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
     use super::*;
@@ -200,22 +168,4 @@ mod tests {
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/tcp/rack", rack_inactive_and_reset_never_lose);
-
-    fn tlp_pto_follows_rfc8985() -> narf_kernel_test::TestResult {
-        // 2*SRTT; +max_ack_delay for a single segment; 1s without SRTT.
-        narf_kernel_test::kt_assert_eq!(tlp_pto_ns(50_000_000, 4, 40_000_000), 100_000_000);
-        narf_kernel_test::kt_assert_eq!(tlp_pto_ns(50_000_000, 1, 40_000_000), 140_000_000);
-        narf_kernel_test::kt_assert_eq!(tlp_pto_ns(0, 1, 40_000_000), 1_000_000_000);
-        narf_kernel_test::TestResult::Pass
-    }
-    narf_kernel_test::kernel_test_in!("net/tcp/rack", tlp_pto_follows_rfc8985);
-
-    fn tlp_gate() -> narf_kernel_test::TestResult {
-        narf_kernel_test::kt_assert!(tlp_probe_eligible(1460, false, true));
-        narf_kernel_test::kt_assert!(!tlp_probe_eligible(0, false, true));
-        narf_kernel_test::kt_assert!(!tlp_probe_eligible(1460, true, true));
-        narf_kernel_test::kt_assert!(!tlp_probe_eligible(1460, false, false));
-        narf_kernel_test::TestResult::Pass
-    }
-    narf_kernel_test::kernel_test_in!("net/tcp/rack", tlp_gate);
 }

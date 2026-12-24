@@ -67,6 +67,7 @@ use crate::tcp::core::{
     connect_errno_with_options_in, listen, lookup_tcb, recv, send, setsockopt_int, shutdown,
     tick_retransmit, ConnectOptions, TCP_DEFER_ACCEPT,
 };
+use crate::tcp::recovery::XmitTimer;
 use crate::tcp::state_machine::{Shutdown, TcpState};
 
 // ── Topology ────────────────────────────────────────────────────────────────
@@ -1289,10 +1290,12 @@ kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_fast_retransmit_server_data);
 // ── 9. Lost tail segment → RTO ──────────────────────────────────────────────
 //
 // A single-segment message whose only segment is lost produces no
-// duplicate ACKs; only the retransmission timer can recover it.
+// duplicate ACKs; only a timer can recover it: the tail loss probe, or the
+// retransmission timeout where `tcp_early_retrans` turns probes off.
 
-fn tcp_e2e_tail_loss_rto() -> Result<(), &'static str> {
+fn tcp_e2e_tail_loss(early_retrans: u32) -> Result<(), &'static str> {
     reset();
+    narf_lib::sysctl::ipv4::TCP_EARLY_RETRANS.store(early_retrans, Ordering::Relaxed);
     let c = open()?;
     settle();
     set_fault(Fault::DropNthData {
@@ -1305,7 +1308,11 @@ fn tcp_e2e_tail_loss_rto() -> Result<(), &'static str> {
     if FORCED_RTOS.load(Ordering::Relaxed) == 0 {
         return Err("tail loss recovered without an RTO firing — loss not injected?");
     }
-    let rto_count = __with_tcb(c.client, |t| t.rto_count).ok_or("client gone")?;
+    let (rto_count, total_rto) =
+        __with_tcb(c.client, |t| (t.rto_count, t.loss.total_rto)).ok_or("client gone")?;
+    if (total_rto == 0) != (early_retrans != 0) {
+        return Err("the segment was not repaired by the timer that should have");
+    }
     if rto_count != 0 {
         return Err("rto_count must reset once new data is ACKed");
     }
@@ -1316,9 +1323,16 @@ fn tcp_e2e_tail_loss_rto() -> Result<(), &'static str> {
 }
 
 fn smoke_tcp_e2e_tail_loss_rto() -> TestResult {
-    finish(tcp_e2e_tail_loss_rto())
+    let result = tcp_e2e_tail_loss(0);
+    narf_lib::sysctl::ipv4::TCP_EARLY_RETRANS.store(3, Ordering::Relaxed);
+    finish(result)
 }
 kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_tail_loss_rto);
+
+fn smoke_tcp_e2e_tail_loss_probe() -> TestResult {
+    finish(tcp_e2e_tail_loss(3))
+}
+kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_tail_loss_probe);
 
 // An RTO rewinds the sender's `snd_nxt` to `snd_una` (go-back-N), but the
 // receiver already holds the whole burst and cumulatively ACKs past the
@@ -1346,9 +1360,9 @@ fn tcp_e2e_rto_ack_past_rewound_snd_nxt() -> Result<(), &'static str> {
         "server holds the burst",
     )?;
     let high = __with_tcb(c.client, |t| t.snd_high).ok_or("client gone")?;
-    // A tail loss probe runs on the real clock and would resend the last
+    // The timer stands for a tail loss probe, which would resend the last
     // segment first. This test is about the RTO.
-    __with_tcb_mut(c.client, |t| t.tlp_deadline_cycles = 0).ok_or("client gone")?;
+    __with_tcb_mut(c.client, |t| t.loss.timer = XmitTimer::Rto).ok_or("client gone")?;
     set_fault(Fault::None);
     clear_log();
     // The RTO fires, rewinds, resends the head; the server's ACK covers all.

@@ -2805,6 +2805,18 @@ that back off; a SYN-ACK gets `tcp_synack_retries` (5). A handshake that
 resent its SYN starts with an unreduced `ssthresh`, and with a timeout of 3 s
 if no round trip could be measured.
 
+A connection has one transmit timer (`icsk_pending`, `recovery::XmitTimer`):
+the timeout, the tail loss probe and the RACK reordering window replace each
+other. The first segment in flight starts the timeout, later ones leave it.
+With SACK and `tcp_early_retrans` 3 or 4, and outside recovery, the probe
+replaces it (`tcp_schedule_loss_probe`): `2 * SRTT + 2 ms`, or
+`+ tcp_rto_min_us` for a lone segment, at most the time the timeout has left.
+`tcp_send_loss_probe` sends the next segment of new data if the peer's window
+takes it, whatever the congestion window and Nagle say, else the last segment
+sent, and never bytes that were not sent before. One probe is outstanding at
+a time; an ACK past the probed data without a D-SACK for it shows that the
+probe repaired a loss, and reduces the window (`tcp_process_tlp_ack`).
+
 When the peer closes its window over data in flight, the retransmissions are
 its window probes: they back off, count as no timeout, and end the connection
 only after `2 * tcp_rto_max_ms` without any ACK. The separate zero-window

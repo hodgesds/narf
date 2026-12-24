@@ -70,7 +70,7 @@ use super::options::{
     encode_data_options, encode_syn_options, OptionsState, ParsedOptions, SynOptionPolicy,
     DEFAULT_WSCALE, MIN_MSS,
 };
-use super::recovery::{self, CaState, LossState, RtoAction};
+use super::recovery::{self, AckFlags, CaState, LossProbe, LossState, RtoAction, XmitTimer};
 use super::retransmit::{OutSeg, RttEstimator};
 
 // ── RX→TX in-guest latency instrument (boot flag `rxtx_hist`) ───────────
@@ -309,8 +309,8 @@ pub struct Tcb {
     // ── Retransmit ──
     pub rtt: RttEstimator,
     pub retx_queue: VecDeque<OutSeg>,
-    /// Cycles at which the retransmit timer should fire. 0 = no
-    /// timer armed.
+    /// Cycles at which the transmit timer should fire (`icsk_timeout`);
+    /// [`LossState::timer`] says what it stands for. 0 = not armed.
     pub retx_deadline_cycles: u64,
     /// Number of back-to-back RTOs without a fresh ACK (Linux
     /// `icsk_retransmits`).
@@ -339,16 +339,6 @@ pub struct Tcb {
     pub scoreboard: SenderScoreboard,
     /// RACK loss-detection state (RFC 8985 §6; Linux `struct tcp_rack`).
     pub rack: super::rack::Rack,
-    /// Cycles at which the RACK reordering window expires and the head
-    /// segment may be declared lost (`tcp_rack_set_timer`). 0 = none.
-    pub rack_deadline_cycles: u64,
-    /// Cycles at which the Tail Loss Probe PTO expires (RFC 8985 §7;
-    /// Linux `icsk->icsk_pacing_timer`'s loss-probe use). 0 = none.
-    pub tlp_deadline_cycles: u64,
-    /// Loss probes sent since the last cumulative ACK (Linux
-    /// `icsk_probes_out`); RFC 8985 §7.3 bounds probing before the
-    /// RTO, here to two probes per flight.
-    pub tlp_probes_out: u8,
     /// Receiver-side SACK book.
     pub sack_book: SackBook,
 
@@ -1024,8 +1014,6 @@ impl Tcb {
         };
         if !self.retx_queue.is_empty() {
             at(self.retx_deadline_cycles);
-            at(self.rack_deadline_cycles);
-            at(self.tlp_deadline_cycles);
         }
         at(self.delayed_ack_deadline_cycles);
         at(self.persist_deadline_cycles);
@@ -1178,9 +1166,6 @@ impl Tcb {
             flightsize: 0,
             scoreboard: SenderScoreboard::new(),
             rack: super::rack::Rack::new(),
-            rack_deadline_cycles: 0,
-            tlp_deadline_cycles: 0,
-            tlp_probes_out: 0,
             sack_book: SackBook::new(),
             opts: OptionsState::new(),
             delayed_ack_deadline_cycles: 0,
@@ -4247,7 +4232,6 @@ fn send_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool) {
     t.snd_nxt = iss.wrapping_add(1);
     note_sent(&mut t);
     queue_retransmit(&mut t, iss, 1, flags, old_high);
-    arm_retransmit_timer(&mut t);
 }
 
 fn send_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>, extra_flags: u8) {
@@ -4418,7 +4402,6 @@ fn send_data(
         seq_len = seq_len.saturating_add(1);
     }
     queue_retransmit(&mut t, seq, seq_len, FLAG_ACK | extra_flags, old_high);
-    arm_retransmit_timer(&mut t);
 }
 
 /// Payload bytes per segment: Linux `tcp_current_mss`. The MSS the peer
@@ -4537,7 +4520,10 @@ fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8, old_high: u3
     // Resent bytes have their record already.
     let seq = if seq_lt(seq, old_high) {
         let upto = if seq_lt(old_high, end) { old_high } else { end };
-        recovery::note_retransmit(t, seq, upto);
+        recovery::note_retransmit(t, seq, upto, false);
+        if seq_leq(seq, t.snd_una) {
+            recovery::head_resent(t);
+        }
         upto
     } else {
         seq
@@ -4566,6 +4552,7 @@ fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8, old_high: u3
             if back.end_seq() == seq && back.flags & FLAG_SYN == 0 {
                 back.len = back.len.saturating_add(seq_len);
                 back.flags |= flags;
+                recovery::new_data_sent(t, false);
                 return;
             }
         }
@@ -4576,7 +4563,9 @@ fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8, old_high: u3
     while at > 0 && seq_gt(t.retx_queue[at - 1].seq, seq) {
         at -= 1;
     }
+    let first = t.retx_queue.is_empty();
     t.retx_queue.insert(at, seg);
+    recovery::new_data_sent(t, first);
 }
 
 /// What to resend from the head of the unacknowledged range: up to one MSS
@@ -4592,13 +4581,30 @@ fn retransmit_head(t: &Tcb) -> (u32, Vec<u8>, u8) {
     retransmit_at(t, t.snd_una)
 }
 
-/// [`retransmit_head`] at an arbitrary unacknowledged sequence number
-/// (the Tail Loss Probe resends the tail segment, RFC 8985 §7.3).
+/// [`retransmit_head`] at an arbitrary unacknowledged sequence number.
+///
+/// Only what was sent before: bytes past `snd_high` that Nagle or the window
+/// holds back are no part of a retransmission. Sent along, they were
+/// acknowledged past SND.NXT and the ACK was refused. And only what the
+/// peer's window takes (`__tcp_retransmit_skb`: "If receiver has shrunk his
+/// window, and skb is out of new window, do not retransmit it"), except that
+/// the head goes into a closed window as its probe.
 fn retransmit_at(t: &Tcb, seq: u32) -> (u32, Vec<u8>, u8) {
     let off = seq.wrapping_sub(t.send_buf.unacked_head_seq) as usize;
     let (a, b) = t.send_buf.full_slices();
-    let avail = (a.len() + b.len()).saturating_sub(off);
-    let n = avail.min(send_mss(t) as usize);
+    let sent = match seq_lt(seq, t.snd_high) {
+        true => t.snd_high.wrapping_sub(seq) as usize,
+        false => 0,
+    };
+    let room = match recovery::receiver_room(t, seq) as usize {
+        0 if seq == t.snd_una => usize::MAX,
+        room => room,
+    };
+    let n = (a.len() + b.len())
+        .saturating_sub(off)
+        .min(send_mss(t) as usize)
+        .min(sent)
+        .min(room);
     let mut payload = Vec::with_capacity(n);
     for i in off..off + n {
         payload.push(if i < a.len() { a[i] } else { b[i - a.len()] });
@@ -4608,26 +4614,12 @@ fn retransmit_at(t: &Tcb, seq: u32) -> (u32, Vec<u8>, u8) {
         .retx_queue
         .iter()
         .any(|r| r.flags & FLAG_FIN != 0 && r.end_seq() == t.fin_seq.wrapping_add(1));
-    let fin = if t.fin_sent && fin_on_wire && end == t.fin_seq {
+    let fin = if t.fin_sent && fin_on_wire && end == t.fin_seq && n < room {
         FLAG_FIN
     } else {
         0
     };
     (seq, payload, fin)
-}
-
-fn arm_retransmit_timer(t: &mut Tcb) {
-    if t.retx_queue.is_empty() {
-        t.retx_deadline_cycles = 0;
-        t.rack_deadline_cycles = 0;
-        t.tlp_deadline_cycles = 0;
-        return;
-    }
-    let rto = t.rtt.current_rto();
-    let now = narf_scheduler::narf_time::now_cycles();
-    t.retx_deadline_cycles = now.wrapping_add(narf_scheduler::narf_time::ns_to_cycles(rto));
-    schedule_loss_probe(t);
-    t.tcp_timer_reduce();
 }
 
 /// A retransmit-queue segment's transmit time in monotonic ns, derived
@@ -4639,56 +4631,27 @@ fn seg_xmit_ns(sent_at_cycles: u64, now_cycles: u64, now_ns: u64) -> u64 {
     ))
 }
 
-/// RFC 8985 §7.2 / Linux `tcp_schedule_loss_probe`: (re)start the Tail
-/// Loss Probe PTO after new data is sent or cumulatively ACKed — the
-/// two events that (re)arm the retransmit timer here — unless already
-/// in fast/RTO recovery or segments are SACKed, when ACK feedback is
-/// already flowing and RACK/dupack detection owns loss recovery. The
-/// PTO is capped at the RTO expiration: a probe that would fire at or
-/// after the RTO is not scheduled, the RTO itself is the backstop.
-fn schedule_loss_probe(t: &mut Tcb) {
-    t.tlp_deadline_cycles = 0;
-    if t.retx_queue.is_empty()
-        || t.flightsize == 0
-        || t.cong.in_recovery
-        || t.rto_count > 0
-        || !t.scoreboard.blocks.is_empty()
-        || t.tlp_probes_out >= 2
-        || !t.rtt.valid
-    {
-        return;
-    }
-    let flight_segments = t.retx_queue.len().min(u32::MAX as usize) as u32;
-    let pto = super::rack::tlp_pto_ns(t.rtt.srtt_ns, flight_segments, DELAYED_ACK_NS);
-    if pto >= t.rtt.current_rto() {
-        return;
-    }
-    let now = narf_scheduler::narf_time::now_cycles();
-    t.tlp_deadline_cycles = now.wrapping_add(narf_scheduler::narf_time::ns_to_cycles(pto));
-}
-
-/// Arm the RACK timer (`tcp_rack_set_timer`) when the head segment was
+/// Arm the RACK timer (`tcp_rack_mark_lost`) when the head segment was
 /// sent before the most recently ACKed/SACKed segment but the
-/// reordering window has not yet elapsed; clear it otherwise. Called
-/// after every ACK/SACK that advances RACK state.
-fn arm_rack_timer(t: &mut Tcb, now_cycles: u64, now_ns: u64) {
-    t.rack_deadline_cycles = 0;
+/// reordering window has not yet elapsed. Called after every ACK/SACK
+/// that advances RACK state. Whether it was armed.
+fn arm_rack_timer(t: &mut Tcb, now_cycles: u64, now_ns: u64) -> bool {
     let Some(head) = t.retx_queue.front() else {
-        return;
+        return false;
     };
     if t.scoreboard.is_sacked(t.snd_una) || t.rtt.min_rtt_ns == 0 {
-        return;
+        return false;
     }
     if seg_xmit_ns(head.sent_at_cycles, now_cycles, now_ns) >= t.rack.xmit_time_ns {
-        return;
+        return false;
     }
-    if let Some(deadline_ns) = t.rack.loss_deadline_ns(t.rtt.min_rtt_ns) {
-        // `is_lost` needs strictly past the deadline.
-        let wait_ns = deadline_ns.saturating_add(1).saturating_sub(now_ns);
-        t.rack_deadline_cycles =
-            now_cycles.wrapping_add(narf_scheduler::narf_time::ns_to_cycles(wait_ns.max(1)));
-        t.tcp_timer_reduce();
-    }
+    let Some(deadline_ns) = t.rack.loss_deadline_ns(t.rtt.min_rtt_ns) else {
+        return false;
+    };
+    // `is_lost` needs strictly past the deadline.
+    let wait_ns = deadline_ns.saturating_add(1).saturating_sub(now_ns);
+    recovery::arm_reo_timer(t, wait_ns);
+    true
 }
 
 /// Is the head of the unacknowledged range RACK-lost now (RFC 8985
@@ -4715,8 +4678,6 @@ fn rack_head_lost(t: &Tcb, now_cycles: u64, now_ns: u64) -> bool {
 fn rack_enter_loss(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     {
         let mut t = arc.lock();
-        t.rack_deadline_cycles = 0;
-        t.tlp_deadline_cycles = 0;
         if !t.cong.in_recovery {
             let now = narf_scheduler::narf_time::now_cycles();
             let cpm = narf_scheduler::narf_time::ns_to_cycles(1_000_000).max(1);
@@ -4735,46 +4696,51 @@ fn rack_enter_loss(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     fast_retransmit(arc);
 }
 
-/// The RACK and Tail Loss Probe timers, run from the connection timer
-/// ahead of the RTO so a loss they declare is recovered by fast
-/// retransmit rather than timeout.
-fn tick_rack_tlp(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let now_cycles = narf_scheduler::narf_time::now_cycles();
-    let (rack_due, tlp_due) = {
+/// `tcp_rack_reo_timeout`: the reordering window is over.
+fn rack_reo_timeout(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    let lost = {
         let t = arc.lock();
-        (
-            t.rack_deadline_cycles != 0 && now_cycles >= t.rack_deadline_cycles,
-            t.tlp_deadline_cycles != 0 && now_cycles >= t.tlp_deadline_cycles,
+        rack_head_lost(
+            &t,
+            narf_scheduler::narf_time::now_cycles(),
+            narf_scheduler::narf_time::monotonic_ns(),
         )
     };
-    if rack_due {
-        let now_ns = narf_scheduler::narf_time::monotonic_ns();
-        let lost = rack_head_lost(&arc.lock(), now_cycles, now_ns);
-        if lost {
-            rack_enter_loss(arc);
-            return;
-        }
-        arc.lock().rack_deadline_cycles = 0;
+    if lost {
+        rack_enter_loss(arc);
     }
-    if tlp_due {
-        let eligible = {
+    let mut t = arc.lock();
+    if t.loss.timer != XmitTimer::Rto {
+        recovery::rearm_rto(&mut t);
+    }
+}
+
+/// `tcp_send_loss_probe`: two round trips without an ACK. New data, if the
+/// peer's window takes it, else the last segment again, to get an ACK that
+/// shows what is missing before the timeout does.
+fn send_loss_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    let probe = recovery::loss_probe(&mut arc.lock());
+    match probe {
+        LossProbe::None => {}
+        LossProbe::NewData => {
+            pump_send(arc);
             let mut t = arc.lock();
-            t.tlp_deadline_cycles = 0;
-            let eligible = super::rack::tlp_probe_eligible(t.flightsize, t.cong.in_recovery, true)
-                && t.rto_count == 0
-                && t.scoreboard.blocks.is_empty();
-            if eligible {
-                t.tlp_probes_out = t.tlp_probes_out.saturating_add(1);
+            if !t.xmit_owner {
+                t.loss.tlp_new_data = false;
             }
-            eligible
-        };
-        if eligible {
-            // RFC 8985 §7.3: probe with a retransmission of the last
-            // segment (new data, when the sender has it cwnd-blocked,
-            // is not sent here — the probe still elicits the ACK/SACK
-            // RACK needs). The RTO is armed anew from the probe
-            // (`tcp_send_loss_probe`: `tcp_rearm_rto`).
-            retransmit_tail(arc);
+            if t.loss.tlp_high_seq.is_none() {
+                // The device did not take it.
+                recovery::rearm_rto(&mut t);
+            }
+        }
+        LossProbe::Tail(seq) => {
+            let sent = resend_segment(arc, seq, true);
+            let mut t = arc.lock();
+            if sent {
+                recovery::loss_probe_sent(&mut t, true);
+            } else {
+                recovery::rearm_rto(&mut t);
+            }
         }
     }
 }
@@ -4789,28 +4755,21 @@ fn write_err(t: &Tcb) -> i32 {
     }
 }
 
-/// Fire the RTO if the deadline has passed. Resends the oldest
-/// unacked segment and applies the exponential back-off.
-///
-/// Linux has one timer for the RTO and the loss probe (`icsk_pending`), so
-/// a tick that comes late, with both due, runs only the earlier one.
+/// Run whatever is due on this connection. `tcp_write_timer_handler` comes
+/// first: one timer that stands for the retransmission timeout, the tail
+/// loss probe or the reordering window (`icsk_pending`).
 pub fn tick_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let rto_due = |t: &Tcb| {
-        t.retx_deadline_cycles != 0
-            && narf_scheduler::narf_time::now_cycles() >= t.retx_deadline_cycles
-            && !t.retx_queue.is_empty()
+    let due = {
+        let t = arc.lock();
+        (t.retx_deadline_cycles != 0
+            && narf_scheduler::narf_time::now_cycles() >= t.retx_deadline_cycles)
+            .then_some(t.loss.timer)
     };
-    {
-        let mut t = arc.lock();
-        if rto_due(&t) && t.retx_deadline_cycles <= t.tlp_deadline_cycles {
-            t.tlp_deadline_cycles = 0;
-        }
-    }
-    tick_rack_tlp(arc);
-    // Asked after the probe, which arms the RTO anew when it is sent.
-    let do_fire = rto_due(&arc.lock());
-    if do_fire {
-        fire_retransmit(arc);
+    match due {
+        Some(XmitTimer::Rto) => fire_retransmit(arc),
+        Some(XmitTimer::LossProbe) => send_loss_probe(arc),
+        Some(XmitTimer::Reo) => rack_reo_timeout(arc),
+        None => {}
     }
     // A connection still waiting on its device after the probe interval
     // tries again by itself.
@@ -4882,8 +4841,6 @@ fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     let (action, una, syn, stale) = {
         let mut t = arc.lock();
         let action = recovery::retransmit_timer(&mut t);
-        t.rack_deadline_cycles = 0;
-        t.tlp_deadline_cycles = 0;
         let syn = t
             .retx_queue
             .front()
@@ -4932,7 +4889,7 @@ fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         let end = seq
             .wrapping_add(payload.len() as u32)
             .wrapping_add(u32::from(fin != 0));
-        recovery::note_retransmit(&mut t, seq, end);
+        recovery::note_retransmit(&mut t, seq, end, false);
         t.total_retrans = t.total_retrans.saturating_add(1);
         let blocks: Vec<SackBlock> = t.sack_book.blocks().to_vec();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
@@ -5143,6 +5100,16 @@ fn note_sent(t: &mut Tcb) {
     }
 }
 
+/// What may be sent now: the lesser window, or for a tail loss probe one
+/// segment that only the peer's window bounds (`tcp_write_xmit`: "Force out
+/// a loss probe pkt.").
+fn usable_window(t: &Tcb, probe: bool, mss: u32) -> u32 {
+    match probe {
+        true => recovery::receiver_room(t, t.snd_nxt).min(mss),
+        false => t.usable_send_window(),
+    }
+}
+
 /// `tcp_check_probe_timer`: probe a closed receive window while data waits
 /// for it. With segments outstanding their retransmissions are the probes
 /// (`tcp_retransmit_timer`), so this timer runs only without any.
@@ -5183,11 +5150,12 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         return;
     }
     loop {
-        let (chunks, seq, fin_flag, tso_arg, old_high) = {
+        let (chunks, seq, fin_flag, tso_arg, old_high, probe) = {
             let mut t = arc.lock();
             let old_high = t.snd_high;
-            let usable = t.usable_send_window();
             let mss = send_mss(&t);
+            let probe = core::mem::take(&mut t.loss.tlp_new_data);
+            let usable = usable_window(&t, probe, mss);
             // TSO: if the memoized egress can segment, build one super-frame of
             // up to `max_tso_bytes` (less header headroom) per emit and let the
             // NIC cut it into MSS segments; otherwise emit MSS segments as
@@ -5221,7 +5189,7 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             // Nagle/cork: hold partial segments while data outstanding.
             let in_flight = t.snd_nxt.wrapping_sub(t.snd_una);
             let small = unsent < mss;
-            if (t.nagle_enabled || t.cork_enabled) && small && in_flight > 0 {
+            if (t.nagle_enabled || t.cork_enabled) && small && in_flight > 0 && !probe {
                 break;
             }
             if unsent == 0 {
@@ -5234,7 +5202,7 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                     }
                     t.snd_nxt = t.snd_nxt.wrapping_add(1);
                     note_sent(&mut t);
-                    (Vec::<Vec<u8>>::new(), seq, flags, None, old_high)
+                    (Vec::<Vec<u8>>::new(), seq, flags, None, old_high, probe)
                 } else {
                     break;
                 }
@@ -5281,6 +5249,7 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                     if attach_fin { FLAG_FIN } else { 0 },
                     tso_arg,
                     old_high,
+                    probe,
                 )
             }
         };
@@ -5288,6 +5257,9 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             if fin_flag != 0 {
                 // Pure FIN segment.
                 send_data(arc, seq, &[], FLAG_FIN, old_high, None, false);
+                if probe {
+                    recovery::loss_probe_sent(&mut arc.lock(), false);
+                }
                 break;
             }
             break;
@@ -5307,6 +5279,9 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             let seg_tso = tso_arg.filter(|&m| c.len() > m as usize);
             send_data(arc, cur_seq, c, extra, old_high, seg_tso, !last);
             cur_seq = cur_seq.wrapping_add(c.len() as u32);
+        }
+        if probe {
+            recovery::loss_probe_sent(&mut arc.lock(), false);
         }
         if fin_flag != 0 {
             break;
@@ -5332,6 +5307,8 @@ struct Marked {
     resent: u32,
     /// `rewind_epoch` when the segment was marked.
     epoch: u32,
+    /// It is a tail loss probe.
+    probe: bool,
 }
 
 /// `tcp_write_xmit` for an egress with transmit backpressure.
@@ -5380,8 +5357,9 @@ fn pump_send_queued_once(
     loop {
         let marked = {
             let mut t = arc.lock();
-            let usable = t.usable_send_window();
             let mss = send_mss(&t);
+            let probe = core::mem::take(&mut t.loss.tlp_new_data);
+            let usable = usable_window(&t, probe, mss);
             let tso_max = if t.is_ipv6 {
                 0
             } else {
@@ -5400,7 +5378,7 @@ fn pump_send_queued_once(
             }
             let unsent = t.send_buf.unsent_len() as u32;
             let in_flight = t.snd_nxt.wrapping_sub(t.snd_una);
-            if (t.nagle_enabled || t.cork_enabled) && unsent < mss && in_flight > 0 {
+            if (t.nagle_enabled || t.cork_enabled) && unsent < mss && in_flight > 0 && !probe {
                 return;
             }
             let fin_only = unsent == 0;
@@ -5494,6 +5472,7 @@ fn pump_send_queued_once(
                 prev_high,
                 resent,
                 epoch: t.rewind_epoch,
+                probe,
             }
         };
         let flags = match (marked.payload.is_empty(), marked.fin) {
@@ -5541,6 +5520,9 @@ fn pump_send_queued_once(
                 return;
             }
             continue;
+        }
+        if marked.probe {
+            recovery::loss_probe_sent(&mut arc.lock(), false);
         }
         if sent == Err(TxRefusal::Dropped) {
             // A queue index the driver no longer has is dropped every time:
@@ -5762,7 +5744,6 @@ fn send_data_queued(
         seq_len = seq_len.saturating_add(1);
     }
     queue_retransmit(&mut t, seq, seq_len, FLAG_ACK | extra_flags, old_high);
-    arm_retransmit_timer(&mut t);
     Ok(())
 }
 
@@ -7198,6 +7179,7 @@ fn handle_ack(
     let ack = hdr.acknowledgement;
     let mut t = arc.lock();
     let id = t.id;
+    let prior_una = t.snd_una;
     let writable_before = t.user_can_write();
     // Linux SOCK_NOSPACE: the writer has filled the send buffer.
     let sndbuf_full = t.send_buf.len() >= t.send_buf.limit;
@@ -7343,25 +7325,22 @@ fn handle_ack(
             }
         }
         t.rto_count = 0;
-        if seq_geq(ack, t.loss.high_seq) {
+        if t.loss.ca_state == CaState::Loss && seq_geq(ack, t.loss.high_seq) {
             // What the timeout found missing has arrived.
             t.loss.ca_state = CaState::Open;
             t.loss.retrans_stamp = None;
         }
-        t.tlp_probes_out = 0;
         t.keepalive_probes_sent = 0;
         t.last_progress_cycles = now;
         t.tcp_timer_reduce();
-        // Re-arm retransmit timer if there's still unacked data.
-        if t.retx_queue.is_empty() {
-            t.retx_deadline_cycles = 0;
-        } else {
-            arm_retransmit_timer(&mut t);
-        }
         let _ = from_buf;
         // Scoreboard prune.
         t.scoreboard.prune_below(ack);
-    } else if dup_candidate && ack == t.snd_una && !t.retx_queue.is_empty() {
+    } else if dup_candidate
+        && ack == t.snd_una
+        && !t.retx_queue.is_empty()
+        && t.loss.ca_state != CaState::Loss
+    {
         // Duplicate ACK — fast retransmit machinery.
         let fast_retransmit_now = t.cong.on_dup_ack();
         if fast_retransmit_now {
@@ -7387,8 +7366,18 @@ fn handle_ack(
     }
     // Apply incoming SACK option to the scoreboard.
     let sack_blocks: Vec<SackBlock> = parsed.sack_iter().collect();
+    let mut flags = AckFlags {
+        advanced: ack != prior_una && ack_in_range,
+        not_dup: !dup_candidate || ack != prior_una,
+        ..AckFlags::default()
+    };
+    let dsack = recovery::check_dsack(&mut t, &sack_blocks, ack, &mut flags);
+    let sack_blocks = &sack_blocks[usize::from(dsack.is_some())..];
     if !sack_blocks.is_empty() && ack_in_range {
-        t.scoreboard.update_from(&sack_blocks);
+        flags.data_sacked = sack_blocks.iter().any(|b| {
+            !t.scoreboard.is_sacked(b.left) || !t.scoreboard.is_sacked(b.right.wrapping_sub(1))
+        });
+        t.scoreboard.update_from(sack_blocks);
         // SACKed segments advance RACK exactly as cumulatively ACKed
         // ones do (RFC 8985 §6.2: "ACKed or SACKed").
         let now_cycles = narf_scheduler::narf_time::now_cycles();
@@ -7409,6 +7398,14 @@ fn handle_ack(
     // segments, then declare the head lost if it was sent earlier
     // and the reordering window has elapsed; otherwise arm the RACK
     // timer for when it may become lost.
+    if ack_in_range {
+        if t.loss.ca_state == CaState::Recovery && !t.cong.in_recovery {
+            t.loss.ca_state = CaState::Open;
+        }
+        recovery::process_tlp_ack(&mut t, ack, &flags);
+        recovery::update_open_state(&mut t);
+    }
+    let mut set_timer = flags.advanced;
     let rack_lost = if rack_acked.is_empty() {
         false
     } else {
@@ -7420,10 +7417,14 @@ fn handle_ack(
         if rack_head_lost(&t, now_cycles, now_ns) {
             true
         } else {
-            arm_rack_timer(&mut t, now_cycles, now_ns);
+            set_timer &= !arm_rack_timer(&mut t, now_cycles, now_ns);
             false
         }
     };
+    // "If needed, reset TLP/RTO timer when RACK doesn't set."
+    if set_timer {
+        recovery::set_xmit_timer(&mut t);
+    }
     let writable_after = t.user_can_write();
     drop(t);
     if rack_lost {
@@ -7464,51 +7465,43 @@ fn fast_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     // Retransmit the head of the unacknowledged range unless the peer
     // already SACKed it. This is the RFC 6675 selective-retx path.
     let seq = {
-        let t = arc.lock();
+        let mut t = arc.lock();
         if t.retx_queue.is_empty() || t.scoreboard.is_sacked(t.snd_una) {
             return;
         }
+        t.loss.ca_state = CaState::Recovery;
         t.snd_una
     };
-    resend_segment(arc, seq);
+    resend_segment(arc, seq, false);
 }
 
-/// Tail Loss Probe (RFC 8985 §7.3): retransmit the last segment in
-/// flight to elicit an ACK/SACK, instead of waiting for the RTO.
-fn retransmit_tail(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let seq = {
-        let t = arc.lock();
-        if t.retx_queue.is_empty() || t.flightsize == 0 {
-            return;
-        }
-        // Start of the last MSS of the unacknowledged range.
-        let tail = t.snd_high.wrapping_sub(send_mss(&t).min(t.flightsize));
-        if seq_lt(tail, t.snd_una) {
-            t.snd_una
-        } else {
-            tail
-        }
-    };
-    resend_segment(arc, seq);
-}
-
-/// Resend one MSS at `seq` (fast retransmit / RACK loss / TLP probe),
-/// marking the covered records retransmitted for Karn's algorithm.
-fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32) {
+/// Resend one MSS at `seq` (fast retransmit, RACK loss, or a tail loss
+/// `probe`). Whether the device took it.
+fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32, probe: bool) -> bool {
     let (seq, payload, fin, window, ack, opt_bytes) = {
         let mut t = arc.lock();
         let (seq, payload, fin) = retransmit_at(&t, seq);
+        if payload.is_empty() && fin == 0 {
+            return false;
+        }
+        // Recorded before it is sent: the ACK may be processed before the
+        // connection is locked again.
+        let end = seq
+            .wrapping_add(payload.len() as u32)
+            .wrapping_add(u32::from(fin != 0));
+        recovery::note_retransmit(&mut t, seq, end, probe);
+        t.total_retrans = t.total_retrans.saturating_add(1);
+        if !probe && seq == t.snd_una {
+            recovery::head_resent(&mut t);
+        }
         let blocks: Vec<SackBlock> = t.sack_book.blocks().to_vec();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
         let window = effective_advertised_window(&mut t);
         (seq, payload, fin, window, t.rcv_nxt, opts)
     };
-    if payload.is_empty() && fin == 0 {
-        return;
-    }
     let iface = match iface_for_tcb(&arc.lock()) {
         Some(i) => i,
-        None => return,
+        None => return false,
     };
     let frame = build_tcb_frame(
         &iface,
@@ -7523,17 +7516,15 @@ fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32) {
         iface.offloads.tx_checksum,
         0,
     );
-    emit_tcb_frame(arc, &iface, frame, offload_meta(&iface, None, false));
-    let mut t = arc.lock();
-    t.total_retrans = t.total_retrans.saturating_add(1);
-    // Karn: no RTT sample from any record covering the resent range.
-    let end = seq.wrapping_add(payload.len() as u32);
-    for r in t.retx_queue.iter_mut() {
-        if seq_lt(r.seq, end) && seq_gt(r.end_seq(), seq) {
-            r.retransmitted = true;
-        }
-    }
-    arm_retransmit_timer(&mut t);
+    emit_tcb_frame_on(
+        arc,
+        &iface,
+        frame,
+        offload_meta(&iface, None, false),
+        None,
+        false,
+    )
+    .is_ok()
 }
 
 /// Queue an arrived payload. Returns `true` if it advanced `rcv_nxt`
