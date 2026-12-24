@@ -9667,7 +9667,7 @@ fn idle_wait(next_deadline: Option<u64>) {
 /// The `block_on` bridge's halt: `idle_wait(None)` made race-free the way
 /// the executor's idle commit is.
 ///
-/// Two wakes used to be lost here, each costing the bridged future a wait
+/// Three wakes used to be lost here, each costing the bridged future a wait
 /// until this CPU's next unrelated interrupt (on a tickless CPU, the next
 /// armed timer):
 ///
@@ -9681,6 +9681,9 @@ fn idle_wait(next_deadline: Option<u64>) {
 ///    to a CPU published as halted, and the bridge published nothing, so a
 ///    wake from another CPU's interrupt or task set the awake flag and
 ///    left this CPU in `hlt`.
+/// 3. Same-CPU timer softirq: a timer interrupt after the last
+///    `bridge_pump` leaves the due timers whose waker is not hard-IRQ safe
+///    to the softirq, which only the bridge's own next round runs.
 ///
 /// Linux parity: a task blocked in `wait_for_completion` lets its CPU
 /// idle through the scheduler, whose idle entry is `sti;hlt` after
@@ -9718,7 +9721,14 @@ fn bridge_idle_wait(awake: &WakeCell) {
     BRIDGE_HALTED[cpu].store(true, Ordering::SeqCst);
     CPU_HALTED[cpu].store(true, Ordering::SeqCst);
     core::sync::atomic::fence(Ordering::SeqCst);
-    let woke = awake.flag.load(Ordering::SeqCst) || NEED_RESCHED[cpu].swap(false, Ordering::SeqCst);
+    let woke = awake.flag.load(Ordering::SeqCst)
+        || NEED_RESCHED[cpu].swap(false, Ordering::SeqCst)
+        // A timer interrupt since the loop's last `bridge_pump` raised a
+        // timer softirq. Its due event is no longer the clockevent's next
+        // event, so with the tick stopped nothing would end the halt; the
+        // caller's next `bridge_pump` runs it (Linux runs it at `irq_exit`,
+        // and `can_stop_idle_tick` refuses to idle over one).
+        || narf_time::softirq_pending_local();
     if !woke {
         // SAFETY: IRQs are masked (above) and the final check passed;
         // returns with IRQs masked.
