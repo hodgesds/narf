@@ -45,8 +45,10 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::{Poll, Waker};
+use narf_aml::ec::{CMD_QR_EC, CMD_RD_EC, CMD_WR_EC};
+use narf_aml::ec_transaction::{self, transaction, EcPorts};
 use narf_drivers::{Driver, DriverEnv, DriverFuture};
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -60,14 +62,7 @@ pub const EC_DATA_PORT: u16 = 0x62;
 pub const EC_COMMAND_PORT: u16 = 0x66;
 pub const EC_STATUS_PORT: u16 = 0x66;
 
-// ── EC Commands ─────────────────────────────────────────────────────
-const EC_CMD_READ: u8 = 0x80;
-const EC_CMD_WRITE: u8 = 0x81;
-const EC_CMD_QUERY: u8 = 0x84; // Query SCI event
-
 // ── Status Bits ─────────────────────────────────────────────────────
-const EC_STS_OBF: u8 = 1 << 0; // Output buffer full
-const EC_STS_IBF: u8 = 1 << 1; // Input buffer full
 const EC_STS_SCI: u8 = 1 << 5; // SCI event pending
 
 #[derive(Debug)]
@@ -76,16 +71,9 @@ pub struct AcpiEc {
     data_port: u16,
 }
 
-/// EC transactions (`read_byte` / `write_byte` / `query`) take the
-/// shared gate in `narf_aml::oregion` (issue #913): one mutex for
-/// every EC command stream in the tree, held and waited for with interrupts
-/// enabled. This is what the transaction methods hold instead of the
-/// caller keeping `GLOBAL_EC` locked around them. `GLOBAL_EC` is an
-/// `IrqSafeSpinLock`, so holding it across `query`/`read_byte` —
-/// each of which waits on IBF/OBF for up to 100 ms per step —
-/// masked interrupts on the waiting CPU for the whole EC
-/// round-trip, and an SCI pass drains up to 16 queued events
-/// back-to-back. Same class as the virtio-blk CONTROLLER herd.
+/// The driver's commands are `narf_aml::ec_transaction`'s, as those of the AML
+/// field accesses are: under the one EC mutex (issue #913), which is held and
+/// waited for with interrupts enabled and without `GLOBAL_EC`.
 ///
 /// **Task-context only.** No IRQ handler may enter an EC
 /// transaction: `dispatch_sci` (the SCI ISR) only records pending
@@ -101,100 +89,23 @@ impl AcpiEc {
         }
     }
 
-    /// Wait for the Input Buffer to be empty.
-    fn wait_ibf_empty(&self) -> Result<(), DriverError> {
-        // responsive_spin_until ticks sleep_pumps so cursor/FB stay
-        // alive if the EC is wedged. ACPI 6.5 §5.2.15: an EC
-        // command is bounded by T_EC (~10 ms typical); 100 ms wedge
-        // threshold.
-        let done = narf_scheduler::responsive_spin_until(
-            // SAFETY: validated EC status port from ECDT or standard base.
-            || unsafe { narf_arch::x86_64::io_port::inb(self.control_port) } & EC_STS_IBF == 0,
-            narf_time::Deadline::after_ms(100),
-        );
-        if done {
-            Ok(())
-        } else {
-            Err(DriverError::Timeout)
+    fn ports(&self) -> EcPorts {
+        EcPorts {
+            data: self.data_port,
+            cmd: self.control_port,
         }
     }
 
-    /// Wait for the Output Buffer to be full.
-    fn wait_obf_full(&self) -> Result<(), DriverError> {
-        // responsive_spin_until ticks sleep_pumps so cursor/FB stay
-        // alive if the EC is slow to publish a response. 100 ms
-        // wedge threshold (T_EC ~10 ms typical).
-        let done = narf_scheduler::responsive_spin_until(
-            // SAFETY: validated EC status port.
-            || unsafe { narf_arch::x86_64::io_port::inb(self.control_port) } & EC_STS_OBF != 0,
-            narf_time::Deadline::after_ms(100),
-        );
-        if done {
-            Ok(())
-        } else {
-            Err(DriverError::Timeout)
-        }
-    }
-
+    /// `ec_read`.
     pub fn read_byte(&self, addr: u8) -> Result<u8, DriverError> {
-        // Shared gate (#913): the whole command → address → data
-        // sequence must not interleave with any other EC transaction
-        // (AML field access, AML-side SCI drain, or another CPU's
-        // platform transaction).
-        // A global-lock timeout fails it (`acpi_ec_transaction`: -ENODEV).
-        let _gate = narf_aml::oregion::acquire_ec_txn_gate().map_err(|_| DriverError::Timeout)?;
-        self.wait_ibf_empty()?;
-        // SAFETY: control_port is the EC command register (ECDT-provided or
-        // the ACPI standard 0x66). Writing EC_CMD_READ after IBF is clear is
-        // the spec-defined start of the EC read protocol (ACPI §12.3) and has
-        // no effect on host memory.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        unsafe {
-            narf_arch::x86_64::io_port::outb(self.control_port, EC_CMD_READ);
-        }
-        self.wait_ibf_empty()?;
-        // SAFETY: data_port is the EC data register (0x62). Writing the target
-        // EC address after IBF is clear is the second step of the read
-        // protocol; the port is a fixed peripheral register, not memory.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        unsafe {
-            narf_arch::x86_64::io_port::outb(self.data_port, addr);
-        }
-        self.wait_obf_full()?;
-        // SAFETY: OBF is set, so the EC has published the result byte in its
-        // data register; reading data_port here returns that byte. Port reads
-        // touch only the EC peripheral, never host memory.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        Ok(unsafe { narf_arch::x86_64::io_port::inb(self.data_port) })
+        transaction(self.ports(), CMD_RD_EC, &[addr], true).map_err(|_| DriverError::Timeout)
     }
 
+    /// `ec_write`.
     pub fn write_byte(&self, addr: u8, val: u8) -> Result<(), DriverError> {
-        // Shared gate (#913): see read_byte.
-        let _gate = narf_aml::oregion::acquire_ec_txn_gate().map_err(|_| DriverError::Timeout)?;
-        self.wait_ibf_empty()?;
-        // SAFETY: control_port is the EC command register. Writing EC_CMD_WRITE
-        // once IBF is clear begins the EC write protocol (ACPI §12.3); the port
-        // is a fixed peripheral register and the write touches no host memory.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        unsafe {
-            narf_arch::x86_64::io_port::outb(self.control_port, EC_CMD_WRITE);
-        }
-        self.wait_ibf_empty()?;
-        // SAFETY: data_port is the EC data register. Writing the target EC
-        // address after IBF is clear is the second step of the write protocol.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        unsafe {
-            narf_arch::x86_64::io_port::outb(self.data_port, addr);
-        }
-        self.wait_ibf_empty()?;
-        // SAFETY: data_port is the EC data register. Writing the value byte
-        // after IBF is clear completes the write protocol; only the EC
-        // peripheral is affected.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        unsafe {
-            narf_arch::x86_64::io_port::outb(self.data_port, val);
-        }
-        Ok(())
+        transaction(self.ports(), CMD_WR_EC, &[addr, val], false)
+            .map(|_| ())
+            .map_err(|_| DriverError::Timeout)
     }
 }
 
@@ -270,12 +181,19 @@ pub fn init() {
         debugfs::register(gpe, global_lock);
     }
 
+    // acpi_ev_create_gpe_info_blocks: every GPE is off until something
+    // enables it, whatever the firmware left on.
+    narf_acpi::gpe_wake::disable_all_gpes();
     if let Some(g) = gpe {
         narf_acpi::enable_gpe(g);
         let _ = writeln!(narf_console::Writer, "  acpi-ec: enabled GPE {}", g);
     }
     init_sci(gpe.map(|g| g as u8));
     connect_ec_regions(data, ctrl);
+    // acpi_ec_enable_event: until here the EC was only given commands.
+    if gpe.is_some() {
+        ec_transaction::connect_events(EcPorts { data, cmd: ctrl }, gpe, submit_ec_event);
+    }
 }
 
 /// The GPE and `global_lock` of the real EC [`init`] found
@@ -393,9 +311,9 @@ fn read_ec_integer(ec_path: &str, name: &str) -> Option<u64> {
 /// The installed EC, or `None` before [`init`].
 ///
 /// `GLOBAL_EC` is taken only long enough to read the installed EC's
-/// address, then released — so an EC transaction (up to ~200 ms of
-/// IBF/OBF waiting per event, 16 events per SCI pass) runs with
-/// interrupts enabled instead of masking them for the whole wait.
+/// address, then released — so an EC transaction (up to 2.5 seconds
+/// with an EC that does not answer) runs with interrupts enabled
+/// instead of masking them for the whole wait.
 /// Serialisation of the port protocol is the shared gate in
 /// `narf_aml::oregion` (issue #913), acquired inside each
 /// transaction method.
@@ -486,8 +404,10 @@ const EC_EVENTS_PER_PASS: usize = 16;
 
 /// Consecutive no-progress re-arms allowed before the storm guard stops
 /// re-arming and leaves the EC to the slow periodic resync. Same value
-/// as Linux's `ec_storm_threshold` (drivers/acpi/ec.c), which masks the
-/// EC GPE and falls back to polling once it is exceeded.
+/// as Linux's `ec_storm_threshold` (drivers/acpi/ec.c). That one counts
+/// interrupts and is `narf_aml::ec_transaction`'s; this one bounds what an
+/// EC costs that answers no query and keeps `SCI_EVT` set. LINUX-GAP: Linux
+/// asks such an EC for ever.
 const EC_STORM_THRESHOLD: u32 = 8;
 
 /// Period of the `SCI_EVT` resync poll: an event whose SCI was lost
@@ -548,6 +468,13 @@ static PENDING_PM1: AtomicU64 = AtomicU64::new(0);
 /// Pending GPE bits, two 64-bit words = GPEs 0..127.
 /// Written from ISR; drained by `sci_drain_task`.
 static PENDING_GPES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Set by [`gpes_changed`]: a table load may have added GPE methods, so the
+/// drain task is to enable them.
+static UPDATE_GPES: AtomicBool = AtomicBool::new(false);
+
+/// The EC's GPE, from [`init_sci`]; `u32::MAX` without one.
+static EC_GPE: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// Waker for `sci_drain_task`. Written from task context (poll);
 /// read + cloned from ISR (wake_by_ref — atomic increment only,
@@ -665,23 +592,30 @@ fn record_gpe_bits_irq(block: narf_acpi::GpeBlockInfo) -> bool {
             }
             let gpe_num = block.base_gsi + (byte_idx as u32 * 8) + bit;
             let kind = narf_aml::gpe::dispatch_kind(gpe_num);
-            let Some(enabled) = begin_dispatch_irq(block, gpe_num, kind) else {
+            if !begin_dispatch_irq(block, gpe_num, kind) {
                 continue;
-            };
-            handled |= enabled;
+            }
+            handled = true;
             // A parked executor cannot run deferred AML/notify. The real
             // platform wake lease's atomic observer must latch here, while
             // SCI is still deliverable through the s2idle IRQ allowlist.
             narf_power::pci_wake::note_gpe_irq(gpe_num);
             // Record for the drain task (GPEs 0..127 only;
             // higher numbers are exotic and unsupported here).
-            if gpe_num < 128 {
-                let word = (gpe_num / 64) as usize;
-                let bit_pos = gpe_num % 64;
-                PENDING_GPES[word].fetch_or(1 << bit_pos, Ordering::Release);
-                // gpe_count, from acpi_ev_gpe_dispatch.
-                narf_acpi::events::gpe_count(gpe_num);
+            if gpe_num >= 128 {
+                continue;
             }
+            // gpe_count, from acpi_ev_gpe_dispatch.
+            narf_acpi::events::gpe_count(gpe_num);
+            if EC_GPE.load(Ordering::Acquire) == gpe_num {
+                // acpi_ec_gpe_handler. The EC raises its GPE for each byte of
+                // a command as well; only its events are work for the drain
+                // task, and `submit_ec_event` queues them.
+                ec_transaction::interrupt();
+                continue;
+            }
+            let word = (gpe_num / 64) as usize;
+            PENDING_GPES[word].fetch_or(1 << (gpe_num % 64), Ordering::Release);
         }
     }
     handled
@@ -726,6 +660,7 @@ async fn sci_drain_task() {
             if PENDING_PM1.load(Ordering::Acquire) != 0
                 || PENDING_GPES[0].load(Ordering::Acquire) != 0
                 || PENDING_GPES[1].load(Ordering::Acquire) != 0
+                || UPDATE_GPES.load(Ordering::Acquire)
             {
                 Poll::Ready(())
             } else {
@@ -733,6 +668,10 @@ async fn sci_drain_task() {
             }
         })
         .await;
+
+        if UPDATE_GPES.swap(false, Ordering::AcqRel) {
+            update_all_gpes();
+        }
 
         // Drain PM1 fixed events.
         let pm1 = PENDING_PM1.swap(0, Ordering::AcqRel);
@@ -790,24 +729,22 @@ fn handle_gpe(gpe_num: u32) -> bool {
 
 fn handle_ec_gpe(gpe_num: u32) {
     // Drain every queued event — EC firmware can stack a burst of
-    // them between SCI deliveries (e.g. user mashes Fn-volume).
-    // Each pass is bounded at `EC_EVENTS_PER_PASS`. The ISR has
-    // already W1C-cleared the GPE status bit, so no further SCI
-    // arrives for events still queued: whenever a pass stops — at the
+    // them between SCI deliveries (e.g. user mashes Fn-volume): one
+    // query for the event that was submitted, then one more as long as
+    // the EC says it has another (`acpi_ec_event_handler`). Each pass is
+    // bounded at `EC_EVENTS_PER_PASS`. Whenever a pass stops — at the
     // bound, on query byte 0 or on a timeout — `SCI_EVT` is re-checked
-    // and the pass re-armed while events remain (Linux loops while
-    // events remain and re-examines `SCI_EVT` once they run out,
-    // `acpi_ec_event_handler` / `advance_transaction`,
-    // drivers/acpi/ec.c). See `resync_after_pass` for the storm guard.
+    // and the pass re-armed while events remain. See
+    // `resync_after_pass` for the storm guard.
     //
     // Runs from `sci_drain_task` (task context, never the SCI ISR), so
-    // it is safe — and the point of `probed_ec` — that the up-to-200 ms
-    // IBF/OBF waits inside `query` happen with interrupts enabled and
-    // no `GLOBAL_EC` lock held.
+    // it is safe — and the point of `probed_ec` — that the waits inside
+    // `query` happen with interrupts enabled and no `GLOBAL_EC` lock
+    // held.
+    let Some(ec) = probed_ec() else { return };
     let ec_node = narf_aml::find_device_by_hid("PNP0C09");
     let mut processed = 0;
     while processed < EC_EVENTS_PER_PASS {
-        let Some(ec) = probed_ec() else { return };
         let query = match ec.query() {
             Some(q) if q != 0 => q,
             Some(_) => break,
@@ -832,6 +769,9 @@ fn handle_ec_gpe(gpe_num: u32) {
         if let Some(ref node) = ec_node {
             let path = format!("{}._Q{:02X}", node.path, query);
             let _ = narf_aml::eval::evaluate_method(&path, &[]);
+        }
+        if !ec.sci_pending() {
+            break;
         }
     }
     resync_after_pass(gpe_num, processed);
@@ -886,14 +826,25 @@ fn resync_after_pass(gpe_num: u32, processed: usize) {
     );
     EC_STALLED_PASSES.store(stalled, Ordering::Release);
     match verdict {
-        PassVerdict::Idle => {}
+        // The EC's GPE is on again from here (`acpi_ec_close_event`).
+        PassVerdict::Idle => ec_transaction::close_event(),
         PassVerdict::Rearm => {
             EC_DRAIN_REARMS.fetch_add(1, Ordering::Release);
             queue_ec_gpe(gpe_num);
         }
+        // The EC's GPE stays off: `ec_resync_task` asks from now on.
         PassVerdict::Drop => {
             EC_EVENTS_DROPPED.fetch_add(1, Ordering::Release);
         }
+    }
+}
+
+/// `acpi_ec_submit_event`'s work item: the EC has events. Called by
+/// `narf_aml::ec_transaction` with the EC's GPE turned off, also from an
+/// interrupt. While the storm guard is tripped the periodic resync decides.
+fn submit_ec_event() {
+    if EC_STALLED_PASSES.load(Ordering::Acquire) <= EC_STORM_THRESHOLD {
+        queue_ec_gpe(EC_GPE.load(Ordering::Acquire));
     }
 }
 
@@ -904,10 +855,59 @@ fn queue_ec_gpe(gpe_num: u32) {
         return;
     }
     PENDING_GPES[(gpe_num / 64) as usize].fetch_or(1 << (gpe_num % 64), Ordering::Release);
-    let w = SCI_DRAIN_WAKER.lock().clone();
-    if let Some(w) = w {
-        w.wake_by_ref();
+    wake_drain_task();
+}
+
+/// Wake `sci_drain_task`. `clone()` only counts a reference and
+/// `wake_by_ref` is an atomic store, so an interrupt may call this.
+fn wake_drain_task() {
+    let waker = SCI_DRAIN_WAKER.lock().clone();
+    if let Some(waker) = waker {
+        waker.wake_by_ref();
     }
+}
+
+/// Enable the GPEs that have a method (`acpi_update_all_gpes`), then look
+/// once for events that were latched while they were off
+/// (`acpi_ev_gpe_detect`): an edge source does not raise its interrupt a
+/// second time.
+fn update_all_gpes() {
+    let enabled = narf_aml::gpe::update_all_gpes();
+    if enabled == 0 {
+        return;
+    }
+    let _ = writeln!(narf_console::Writer, "  acpi-ec: enabled {enabled} GPEs");
+    narf_lib::sync::without_interrupts(|| {
+        for block in [narf_acpi::gpe0_block(), narf_acpi::gpe1_block()]
+            .into_iter()
+            .flatten()
+        {
+            record_gpe_bits_irq(block);
+        }
+    });
+    wake_drain_task();
+}
+
+/// `narf_aml::gpe`'s table-load hook. It runs inside an evaluation, so the
+/// drain task does the work.
+fn gpes_changed() {
+    UPDATE_GPES.store(true, Ordering::Release);
+    wake_drain_task();
+}
+
+/// The end of `acpi_scan_init`: enable every GPE that has a method and wakes
+/// nothing, now that its method can run and the devices it notifies are bound;
+/// the button drivers' wake GPEs with a method too. Tables loaded later get
+/// the same.
+pub fn enable_gpes() {
+    update_all_gpes();
+    // PNP0C0C, PNP0C0D and PNP0C0E are the ids of `button.c`.
+    for hid in ["PNP0C0C", "PNP0C0D", "PNP0C0E"] {
+        for device in narf_aml::find_all_devices_by_hid(hid) {
+            narf_aml::gpe::enable_button_gpe(&device.path);
+        }
+    }
+    narf_aml::gpe::set_load_hook(gpes_changed);
 }
 
 /// True when `gpe_num` is already queued for `sci_drain_task`.
@@ -926,7 +926,8 @@ fn resync_due(period: u32, stalled: u32) -> bool {
 
 /// Periodic `SCI_EVT` resync for the EC on `gpe_num`. The EC's GPE is
 /// W1C-cleared in the ISR, so an event queued while no SCI is delivered
-/// (a lost edge, a query that timed out, a storm the guard gave up on)
+/// (a lost edge, a query that timed out, a storm the guard gave up on,
+/// which leaves the GPE off)
 /// would otherwise sit in the EC until some unrelated SCI. Like Linux's
 /// polling fallback for a misbehaving EC GPE, this re-reads the status
 /// register and queues a drain whenever `SCI_EVT` is set and none is
@@ -971,23 +972,10 @@ impl AcpiEc {
         status & EC_STS_SCI != 0
     }
 
-    /// Issue `EC_QUERY` and read the returned query byte. `Ok(None)`
-    /// means SCI fired but the EC reported no event (query byte 0).
+    /// Issue `EC_QUERY` and read the returned query byte: 0 when the EC
+    /// has no event, `None` when it did not answer.
     pub fn query(&self) -> Option<u8> {
-        // Shared gate (#913): see read_byte.
-        let _gate = narf_aml::oregion::acquire_ec_txn_gate().ok()?;
-        if self.wait_ibf_empty().is_err() {
-            return None;
-        }
-        // SAFETY: validated EC command port from ECDT or AML.
-        unsafe {
-            narf_arch::x86_64::io_port::outb(self.control_port, EC_CMD_QUERY);
-        }
-        if self.wait_obf_full().is_err() {
-            return None;
-        }
-        // SAFETY: validated EC data port from ECDT or AML.
-        Some(unsafe { narf_arch::x86_64::io_port::inb(self.data_port) })
+        transaction(self.ports(), CMD_QR_EC, &[], true).ok()
     }
 }
 
@@ -1025,16 +1013,7 @@ pub fn dispatch_sci() -> bool {
     }
     // acpi_irq: acpi_irq_handled / acpi_irq_not_handled.
     narf_acpi::events::sci_count(handled);
-    // Wake the drain task. `clone()` on the Option<Waker> calls
-    // the vtable `clone_raw` which increments the Arc refcount —
-    // no heap allocation. `wake_by_ref` is an atomic store.
-    let w = {
-        let g = SCI_DRAIN_WAKER.lock();
-        g.clone()
-    };
-    if let Some(w) = w {
-        w.wake_by_ref();
-    }
+    wake_drain_task();
     handled
 }
 
@@ -1122,6 +1101,7 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
     // is in place.
     if let Some(b) = ec_gpe_bit {
         narf_aml::gpe::register_native_handler(b as u32, ec_gpe_native_handler);
+        EC_GPE.store(b as u32, Ordering::Release);
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -1339,7 +1319,7 @@ mod drain_resync_tests {
 
 #[cfg(feature = "kernel-test")]
 mod global_lock_tests {
-    use core::sync::atomic::{AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use narf_aml::oregion::{ec_global_lock, set_ec_global_lock, try_acquire_ec_txn_gate};
     use narf_aml::sync::{acquire_global_lock, release_global_lock};
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -1454,4 +1434,68 @@ mod gpe_dispatch_tests {
         TestResult::Pass
     }
     kernel_test_in!("platform/ec", smoke_sci_turns_a_level_gpe_off_until_served);
+
+    /// `Scope(\_GPE) { Method(_L46) {} Method(_E47) {} Method(_L48) {} }` and
+    /// `Device(LID0) { Name(_PRW, Package(2) { 0x48, 3 }) }`.
+    const GPE_METHODS: [u8; 47] = [
+        0x10, 27, b'\\', b'_', b'G', b'P', b'E', //
+        0x14, 6, b'_', b'L', b'4', b'6', 0, //
+        0x14, 6, b'_', b'E', b'4', b'7', 0, //
+        0x14, 6, b'_', b'L', b'4', b'8', 0, //
+        0x5b, 0x82, 17, b'L', b'I', b'D', b'0', //
+        0x08, b'_', b'P', b'R', b'W', 0x12, 6, 2, 0x0a, 0x48, 0x0a, 3,
+    ];
+
+    /// `acpi_update_all_gpes`: a GPE with a method is enabled, once, and an
+    /// edge event it already holds is found; one that a `_PRW` names is left to
+    /// that device, whose button driver enables it; a native handler ends the
+    /// reference taken for the method.
+    fn smoke_gpes_with_a_method_are_enabled() -> TestResult {
+        const EDGE: u64 = 1 << (71 - 64);
+        let block = narf_acpi::GpeBlockInfo {
+            address: 0x700,
+            byte_count: 4,
+            base_gsi: 64,
+            address_space: 1,
+            bit_offset: 0,
+            access_size: 1,
+        };
+        // SAFETY: serialized smoke; the scope restores the live namespace.
+        let _namespace = unsafe { narf_aml::__test_namespace_scope() };
+        if narf_aml::__parse_body_for_test(&GPE_METHODS, "\\").is_err() {
+            return TestResult::Fail("fixture AML parse failed");
+        }
+        // GPE 71 is latched.
+        let mut bytes = [0x80, 0, 0, 0];
+        // SAFETY: serialized smoke owning the scoped register model.
+        let registers = match unsafe { __test_registers(block, &mut bytes) } {
+            Ok(model) => model,
+            Err(_) => return TestResult::Fail("GPE byte model registration failed"),
+        };
+        let handlers = narf_aml::gpe::__swap_handlers_for_test(Vec::new());
+        narf_aml::gpe::install_aml_handlers();
+        update_all_gpes();
+        let queued = PENDING_GPES[1].fetch_and(!EDGE, Ordering::AcqRel) & EDGE != 0;
+        let enabled = registers.byte(2) == 0x40 && registers.byte(0) == 0;
+        let wake_left_out = registers.byte(3) == 0;
+        let once = narf_aml::gpe::update_all_gpes() == 0
+            && narf_acpi::gpe_wake::runtime_refs(70) == 1
+            && narf_acpi::gpe_wake::runtime_refs(71) == 1;
+        let button = narf_aml::gpe::enable_button_gpe("\\LID0") && registers.byte(3) == 0x01;
+        narf_aml::gpe::register_native_handler(70, |_| {});
+        let taken_over = registers.byte(2) == 0 && narf_acpi::gpe_wake::runtime_refs(70) == 0;
+        narf_aml::gpe::__swap_handlers_for_test(handlers);
+        drop(registers);
+        if !enabled || !queued {
+            return TestResult::Fail("GPEs with a method must be on and a latched edge found");
+        }
+        if !wake_left_out || !button {
+            return TestResult::Fail("a _PRW GPE must wait for its device's driver");
+        }
+        if !once || !taken_over {
+            return TestResult::Fail("one reference for a method, none beside a handler");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("platform/ec", smoke_gpes_with_a_method_are_enabled);
 }
