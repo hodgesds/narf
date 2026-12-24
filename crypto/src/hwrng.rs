@@ -67,7 +67,10 @@
 //! itself. The mutex is a sleeping one, and the core reads through
 //! [`HwRng::read_sleeping`]: a source that waits for its device
 //! sleeps, and the CPU runs others meanwhile. A reader's signals end its
-//! read between two reads of the source ([`Interrupt`]).
+//! read between two reads of the source ([`Interrupt`]). A source whose
+//! device may take for ever (virtio-rng) waits as long as that takes, and
+//! only a fatal signal or the freezer ends such a wait
+//! ([`HwRng::killable`]).
 //!
 //! # Feeder
 //!
@@ -167,6 +170,10 @@ pub trait Interrupt: Send {
     /// `mutex_lock_interruptible(&reading_mutex)`): have `waker` woken
     /// when that has to stop, and say whether it has to now.
     fn sleep(&mut self, waker: &Waker) -> bool;
+    /// The same while a [`HwRng::killable`] source waits for its device
+    /// (Linux `wait_for_completion_killable`): only a fatal signal, or the
+    /// freezer, ends that.
+    fn killed(&mut self, waker: &Waker) -> bool;
 }
 
 /// The [`Interrupt`] of a reader that nothing interrupts.
@@ -180,6 +187,9 @@ impl Interrupt for Uninterrupted {
     fn sleep(&mut self, _waker: &Waker) -> bool {
         false
     }
+    fn killed(&mut self, _waker: &Waker) -> bool {
+        false
+    }
 }
 
 /// The future of [`HwRng::read_sleeping`].
@@ -189,7 +199,7 @@ pub type HwRngRead<'a> = Pin<Box<dyn Future<Output = Result<usize, HwRngError>> 
 ///
 /// The core runs one read at a time (Linux `reading_mutex`), from the
 /// feeder or a `/dev/hwrng` reader, on whichever CPU. A read must never
-/// wait unboundedly.
+/// wait unboundedly, unless the source is [`Self::killable`].
 pub trait HwRng: Send + Sync {
     /// Fill up to `buf.len()` bytes and return how many were written
     /// (Linux `hwrng::read`). With `wait == false` return what is
@@ -204,6 +214,18 @@ pub trait HwRng: Send + Sync {
     /// answers at once.
     fn read_sleeping<'a>(&'a self, buf: &'a mut [u8], wait: bool) -> HwRngRead<'a> {
         Box::pin(async move { self.read(buf, wait) })
+    }
+
+    /// Whether a [`Self::read_sleeping`] that waits for the device may be
+    /// given up, its future dropped: when the reader is killed or has to
+    /// freeze, and when the feeder has to stop. For a source that waits in
+    /// `wait_for_completion_killable`, for as long as its device takes; what
+    /// the dropped read had is lost, as in Linux. Before such a source is
+    /// unregistered, its driver ends the wait of a read in flight (Linux
+    /// `remove_common` in virtio-rng.c). Default: no, the read goes on to
+    /// its end.
+    fn killable(&self) -> bool {
+        false
     }
 
     /// Prepare the device before it first becomes current (Linux
@@ -311,6 +333,10 @@ struct Core {
     /// the feeder and by [`Core::read_sleeping`]. Never taken under
     /// `reg` or `config`.
     reading: Mutex<()>,
+    /// Held by the feeder from before it takes `reading` until its read is
+    /// over, so that a system sleep can wait for it alone (Linux
+    /// `kthread_stop`) and not for a reader that the freezer will end.
+    feeding: Mutex<()>,
     /// Linux `hwrng_fillfn_stopped`: how many system sleeps in progress
     /// have stopped the feeder (one may still be ending when the next
     /// begins).
@@ -344,6 +370,44 @@ impl Drop for ReadRef<'_> {
     }
 }
 
+/// What stops the feeder in a read or before it (Linux
+/// `kthread_should_stop`): a system sleep, or the end of generation `gen`.
+struct FeederStop<'a> {
+    core: &'a Core,
+    gen: Option<u64>,
+}
+
+impl Interrupt for FeederStop<'_> {
+    fn pending(&mut self) -> bool {
+        self.core.feeder_is_stopped()
+    }
+    fn sleep(&mut self, waker: &Waker) -> bool {
+        let over = self.gen.is_some_and(|gen| !feeder_listens(gen, waker));
+        over || self.core.feeder_is_stopped()
+    }
+    fn killed(&mut self, waker: &Waker) -> bool {
+        self.sleep(waker)
+    }
+}
+
+/// Linux `rng_get_data`: one read of `rng`, under `reading`.
+async fn get_data(
+    rng: &dyn HwRng,
+    buf: &mut [u8],
+    wait: bool,
+    interrupt: &mut dyn Interrupt,
+) -> Result<usize, HwRngError> {
+    let mut read = rng.read_sleeping(buf, wait);
+    if !rng.killable() {
+        return read.await;
+    }
+    poll_fn(|cx| match read.as_mut().poll(cx) {
+        Poll::Pending if interrupt.killed(cx.waker()) => Poll::Ready(Err(HwRngError::Interrupted)),
+        polled => polled,
+    })
+    .await
+}
+
 impl Core {
     const fn new(feeds: bool) -> Self {
         Self {
@@ -354,6 +418,7 @@ impl Core {
             }),
             config: AtomicBool::new(false),
             reading: Mutex::new(()),
+            feeding: Mutex::new(()),
             fill_stopped: AtomicU32::new(0),
             remainder: AtomicU64::new(0),
             feeds,
@@ -595,7 +660,7 @@ impl Core {
             let Some(reading) = self.reading_lock(interrupt).await else {
                 return interrupted(done);
             };
-            let r = cur.src.rng.read_sleeping(&mut buf[done..end], wait).await;
+            let r = get_data(&*cur.src.rng, &mut buf[done..end], wait, interrupt).await;
             drop(reading);
             drop(cur);
             match r {
@@ -691,23 +756,31 @@ impl Core {
         self.enable_best()
     }
 
-    async fn feed_once_into(&self, sink: EntropySink) -> Feed {
+    /// One `hwrng_fillfn` iteration, for the feeder of generation `gen` if
+    /// there is one.
+    async fn feed(&self, sink: EntropySink, gen: Option<u64>) -> Feed {
+        let feeding = self.feeding.lock().await;
         let Some(cur) = self.get_current() else {
             return Feed::NoSource;
         };
         let src = &cur.src;
         let mut buf = zeroize::Zeroizing::new([0u8; RNG_BUFFER_SIZE]);
-        let reading = self.reading.lock().await;
-        // `pm_suspend_prepare` takes the mutex after it stopped the
+        let mut stop = FeederStop { core: self, gen };
+        // `pm_suspend_prepare` takes `feeding` after it stopped the
         // feeder, so no read starts behind its back.
-        if self.feeder_is_stopped() {
+        if stop.pending() {
             return Feed::Stopped;
         }
-        let r = src.rng.read_sleeping(&mut buf[..], true).await;
+        let Some(reading) = self.reading_lock(&mut stop).await else {
+            return Feed::Stopped;
+        };
+        let r = get_data(&*src.rng, &mut buf[..], true, &mut stop).await;
         drop(reading);
+        drop(feeding);
         let quality = src.quality.load(Ordering::Relaxed);
         let n = match r {
             Ok(n) if n > 0 => n.min(RNG_BUFFER_SIZE),
+            Err(HwRngError::Interrupted) => return Feed::Stopped,
             _ => return Feed::Empty,
         };
         if src.health.lock().feed_all(&buf[..n]).is_err() {
@@ -734,19 +807,25 @@ impl Core {
         }
     }
 
+    /// [`Self::feed`] outside the feeder task.
+    async fn feed_once_into(&self, sink: EntropySink) -> Feed {
+        self.feed(sink, None).await
+    }
+
     /// Whether a system sleep has the feeder stopped.
     fn feeder_is_stopped(&self) -> bool {
         self.fill_stopped.load(Ordering::Acquire) != 0
     }
 
     /// `hwrng_pm_notifier` on `PM_SUSPEND_PREPARE`: stop the feeder and
-    /// wait for the read it has in flight.
+    /// wait for the read it has in flight, which ends at once if the source
+    /// is [`HwRng::killable`].
     async fn pm_suspend_prepare(&self) {
         self.fill_stopped.fetch_add(1, Ordering::AcqRel);
         if self.feeds {
             wake_feeder();
         }
-        drop(self.reading.lock().await);
+        drop(self.feeding.lock().await);
     }
 
     /// `hwrng_pm_notifier` on `PM_POST_SUSPEND`: let the feeder run
@@ -787,11 +866,13 @@ pub fn unregister(name: &str) -> bool {
 /// at once, or [`HwRngError::WouldBlock`] if that was nothing. With
 /// `wait`, a source that keeps returning nothing after its own
 /// bounded wait ends the read short (or `WouldBlock` when nothing at
-/// all was read) instead of hanging the caller. The caller sleeps
+/// all was read) instead of hanging the caller; a [`HwRng::killable`]
+/// source waits as long as its device takes. The caller sleeps
 /// while another read has the source and while the source waits for
 /// its device. `interrupt` ends the read between two reads of the
-/// source, and the sleep for another reader: with what was read, or
-/// [`HwRngError::Interrupted`] if that was nothing.
+/// source, the sleep for another reader, and the wait of a killable
+/// source: with what was read, or [`HwRngError::Interrupted`] if that was
+/// nothing.
 pub async fn read_sleeping(
     buf: &mut [u8],
     wait: bool,
@@ -809,7 +890,8 @@ pub fn read(buf: &mut [u8], wait: bool) -> Result<usize, HwRngError> {
 
 /// Before a system sleep freezes the tasks (`PM_SUSPEND_PREPARE`,
 /// `PM_HIBERNATION_PREPARE`): stop the feeder, and return once its read
-/// in flight has. Nothing starts it until [`pm_post_suspend`].
+/// in flight has. A `/dev/hwrng` reader is the freezer's to stop. Nothing
+/// starts the feeder until [`pm_post_suspend`].
 pub async fn pm_suspend_prepare() {
     CORE.pm_suspend_prepare().await;
 }
@@ -952,7 +1034,8 @@ pub enum Feed {
     NoSource,
     /// The source returned nothing or failed.
     Empty,
-    /// The feeder is stopped for a system sleep; nothing was read.
+    /// The feeder is stopped, for a system sleep or for good; nothing was
+    /// read.
     Stopped,
     /// `bytes` were delivered with a credit of `bits`; `ready` is the
     /// sink's answer.
@@ -978,11 +1061,11 @@ pub async fn feed_once_into(sink: EntropySink) -> Feed {
     CORE.feed_once_into(sink).await
 }
 
-/// [`feed_once_into`] the installed sink; [`Feed::NoSource`] when no
-/// sink is installed yet.
-pub async fn feed_once() -> Feed {
+/// One step of the feeder of generation `gen` into the installed sink;
+/// [`Feed::NoSource`] when no sink is installed yet.
+async fn feed_once(gen: u64) -> Feed {
     match sink() {
-        Some(s) => feed_once_into(s).await,
+        Some(s) => CORE.feed(s, Some(gen)).await,
         None => Feed::NoSource,
     }
 }
@@ -1006,7 +1089,7 @@ pub fn reseed_interval_ms(uptime_ns: u64) -> u64 {
 async fn feeder_sleep(gen: u64, ms: u64) {
     let mut sleep = pin!(narf_scheduler::narf_time::sleep_ms(ms));
     poll_fn(|cx| {
-        if !feeder_listens(gen, cx) || CORE.feeder_is_stopped() {
+        if !feeder_listens(gen, cx.waker()) || CORE.feeder_is_stopped() {
             return Poll::Ready(());
         }
         sleep.as_mut().poll(cx)
@@ -1018,7 +1101,7 @@ async fn feeder_sleep(gen: u64, ms: u64) {
 /// the feeder.
 async fn feeder_stopped(gen: u64) {
     poll_fn(|cx| {
-        if feeder_listens(gen, cx) && CORE.feeder_is_stopped() {
+        if feeder_listens(gen, cx.waker()) && CORE.feeder_is_stopped() {
             Poll::Pending
         } else {
             Poll::Ready(())
@@ -1030,12 +1113,12 @@ async fn feeder_stopped(gen: u64) {
 /// Register the feeder of generation `gen` for [`wake_feeder`]; false
 /// when that generation is over. The caller looks at its condition
 /// afterwards, so a wake before that is not missed.
-fn feeder_listens(gen: u64, cx: &Context<'_>) -> bool {
+fn feeder_listens(gen: u64, waker: &Waker) -> bool {
     let mut slot = FEEDER_WAKER.lock();
     if FEEDER_GEN.load(Ordering::Acquire) != gen {
         return false;
     }
-    *slot = Some(cx.waker().clone());
+    *slot = Some(waker.clone());
     true
 }
 
@@ -1049,11 +1132,8 @@ fn wake_feeder() {
 
 async fn feeder_task(gen: u64) {
     use narf_scheduler::narf_time;
-    loop {
-        if FEEDER_GEN.load(Ordering::Acquire) != gen {
-            return;
-        }
-        match feed_once().await {
+    while FEEDER_GEN.load(Ordering::Acquire) == gen {
+        match feed_once(gen).await {
             Feed::NoSource => break,
             Feed::Stopped => feeder_stopped(gen).await,
             Feed::Empty => feeder_sleep(gen, 10_000).await,

@@ -33,7 +33,8 @@ poll and epoll registrations (`sync_file_poll`'s one fence callback), and
 publishes no re-poll deadline. It becomes readable after every leaf has
 terminated. The watch waits for a time-based leaf with a timer at its signal
 time, and for a device leaf with its completion hint, rechecking every 1 ms
-(the only wake for a fence without a hint).
+(the only wake for a fence without a hint). It runs on any CPU, as Linux runs
+the callback wherever the fence signals.
 
 #### Shared L3 cache allocation
 
@@ -302,6 +303,27 @@ by `ALLOW`, by a tracer or by `CONTINUE`, returns `ENOSYS`. Every call that
 such a task can make therefore has the one number that Linux gives it on that
 architecture. A filter that names a private number to allow it does not get it
 back.
+
+An inotify watch and a fanotify mark tell of what is used at the path they were
+made on, in any mount namespace, if it is on the mount that the caller had there,
+on a namespace copy of that mount, or on another mount of the superblock and the
+very inode that the path led to for the caller. That another filesystem or
+another part of the same one has the path elsewhere does not concern them. An
+open file is used on the mount that it was opened on. What a mount shows at its
+mountpoint alone, such as a file that is bound to itself, is in the directory above
+the mount if the same object is there without it, and a watch on that directory is
+told. What the kernel changes in `cgroup.events` is told by superblock and inode.
+A rename tells the two directories (`IN_MOVED_FROM`, `IN_MOVED_TO`, with one
+cookie) and what was moved (`IN_MOVE_SELF`).
+LINUX-GAP: a use of the object by another path does not reach them, and a use of
+another object that took the path on the same mount does. The last close of a
+file on another mount reaches a watch on its directory only if the dentry cache
+leads to that directory. Two mounts that `mount(2)` made of devtmpfs, sysfs,
+securityfs or cgroup2 are two superblocks, so a watch on one is not told of a use
+by the other.
+A fanotify event has the pid of the process that caused it, or with
+`FAN_REPORT_TID` the tid of the thread, in the reader's PID namespace. In a group
+made without CAP_SYS_ADMIN it is 0 for a process other than the reader.
 
 An inotify descriptor implements `FIONREAD` / `TIOCINQ` (`0x541b`), returning
 the bounded `int` byte count of its unread serialized event records. This is
@@ -1167,6 +1189,11 @@ control the architecture does not have returns `ENODEV`.
   branch line reads `always disabled` where STIBP is on, `always enabled`
   where it is not. On aarch64 it reads `unknown`, as on Linux, whose arm64
   `arch_prctl_spec_ctrl_get` returns `-ENODEV` for that control.
+`PR_SCHED_CORE` is Linux's `sched_core_share_pid` with all four commands and the
+scopes thread, thread group and process group: `ENODEV` where no core has more
+than one thread, then `EINVAL`, `ESRCH` and `EPERM`
+(`PTRACE_MODE_READ_REALCREDS`, asked of every task of a group before any
+changes) in Linux's order. `scheduler/` §3.3.1 says what a cookie does.
 `rseq(2)` returns `ENOSYS` until the kernel maintains the registered ABI area
 and performs critical-section aborts across preemption and CPU migration;
 returning success without those semantics is forbidden on preemptive SMP.
@@ -1482,9 +1509,10 @@ the task's own wait entry (`narf_lib::readiness::WaitNode`, held in
 exclusive. The peer's publication selects one such waiter per event, wakes
 it with the scheduler's synchronous wake (Linux `sock_def_readable` /
 `unix_write_space`: `wake_up_interruptible_sync_poll`, which never asks to
-preempt the waker) after the cell's lock is released, and takes its entry off the ring, so later sends do not
+preempt the waker), for every transfer size and after the cell's lock is
+released, and takes its entry off the ring, so later sends do not
 wake a reader that is already runnable. Because one event wakes one waiter,
-a woken waiter hands the wake on (`SocketFile::unix_stream_relay`) after it
+a woken waiter hands the wake on in the same way (`SocketFile::unix_stream_relay`) after it
 has taken what it wanted and when it leaves on a signal or timeout; the
 next sleeper is woken only if data or room is still there. Poll and epoll
 keep their keyed, non-exclusive registrations and are woken by every event.
@@ -4408,20 +4436,31 @@ requested, as `ip6_datagram_recv_ctl` does — what NetworkManager's ndisc
 
 Internet sockets implement the legacy network-device ioctl ABI for
 `SIOCGIFNAME`, `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFMTU`,
-`SIOCGIFHWADDR`, and `SIOCGIFINDEX`. `SIOCGIFNAME` consumes `ifr_ifindex` and
+`SIOCGIFHWADDR`, `SIOCGIFINDEX`, and `SIOCGIFTXQLEN`. The latter reports the
+device transmit queue length in `ifr_qlen`. `SIOCGIFNAME` consumes `ifr_ifindex` and
 writes the matching NUL-terminated interface name; an absent or nonpositive
 index is `ENODEV`. The other getters consume the interface name. Each consumes
 and returns the native
 64-bit 40-byte `struct ifreq`, resolves the interface in the socket's network
 namespace, returns `ENODEV` for an unknown name and `EFAULT` for an invalid
 ifreq pointer, and reports the same registry fields used by rtnetlink.
-`SIOCSIFFLAGS`, `SIOCSIFMTU`, and `SIOCSIFHWADDR` invoke the same typed
+`SIOCSIFFLAGS`, `SIOCSIFADDR`, `SIOCSIFNETMASK`, `SIOCSIFMTU`, and
+`SIOCSIFHWADDR` invoke the same typed
 interface-control operations as rtnetlink. As in Linux `dev_ioctl`, they
 require `ns_capable(net->user_ns, CAP_NET_ADMIN)` for the caller, checked
 before the device lookup (a refused caller gets `EPERM` even for an unknown
 name); a live, namespace-and-interface-matched delegated `AdminHandle` also
 authorizes its one device. Invalid MTU, hardware type, or address values
 return `EINVAL`.
+
+The IPv4 setters take an `AF_INET` sockaddr with the address or contiguous
+netmask in network byte order. `SIOCSIFADDR` assigns the Linux classful
+prefix to a new address, preserves the prefix on a repeated address, and
+removes the primary on `0.0.0.0`. `SIOCSIFNETMASK` changes its prefix and
+connected route. Both getters report the configured binding. Reading either
+field or setting the mask without an address returns `EADDRNOTAVAIL`.
+A wrong sockaddr family, multicast address, or noncontiguous mask returns
+`EINVAL` without changing the binding.
 
 Device-backed MTU/MAC changes invoke the driver's `iface::DeviceControl`
 callback before publishing new metadata. A busy hardware transaction returns
@@ -5174,12 +5213,19 @@ connection, the bytes a peer writes for a socket whose psock runs a
 receive verdict go to that psock instead of its ring, and what the
 verdict passes is written into the ring, so `recv`, `poll` and splice see
 it as received data; a receive drains the socket's own backlog and the
-backlog of the socket writing its ring. Closing a socket takes it out of
-every map. LINUX-GAP: receive programs run only on loopback connections
-(a kernel-TCP connection has no data-ready hook), a redirect to a
-kernel-TCP socket's receive side is dropped, UDP / AF_UNIX / vsock
-sockets cannot be added, and a socket leaves its maps on close rather
-than when its connection ends.
+backlog of the socket writing its ring. A peer's end of stream is seen by
+`recv` and `poll` only when the psock has nothing left for the reader
+(`RingPsock::eof_held`), and the peer can write while that psock has room
+for more of its stream (`RingPsock::has_space`), whatever room the ring has.
+A redirect out of the socket that fails for good is reported once, by
+`recv`, a failing send or `SO_ERROR`, and as POLLERR (`sk_err`). On a
+kernel-TCP connection
+`narf_net::tcp_bpf` (net §3.9) judges the received stream and holds what
+the verdict passes or another socket redirects here; `do_recv` asks it
+first. A socket leaves every map when it is closed and when it reaches
+TCP_CLOSE or TIME-WAIT while open (`sock_map_unhash`): a reset, both
+ends' FINs, `connect(AF_UNSPEC)`, or `shutdown(SHUT_RD)` of a listener.
+LINUX-GAP: UDP / AF_UNIX / vsock sockets cannot be added.
 
 ### 3.11 Swap areas (`swapon(2)`, `swapoff(2)`)
 

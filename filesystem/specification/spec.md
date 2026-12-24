@@ -877,6 +877,11 @@ pub fn resolve_directory_dentry_async(
     path: &str,
 ) -> FsFuture<'_, Arc<Dentry>>;
 
+// Which inode is at path, by the dentry cache alone; None if that lacks any of
+// the way. Never waits.
+pub fn cached_directory_inode(root: Arc<Dentry>, path: &str) -> Option<InodeKey>;
+pub fn cached_file_inode(root: Arc<Dentry>, path: &str) -> Option<InodeKey>;
+
 pub fn resolve_absolute_single_mount(
     abs: &str,
     f: impl FnOnce(&dyn FsInstance, &str, u64) -> R,
@@ -1319,7 +1324,7 @@ pub mod dma_buf {
     // dynamic_importers(), invalidate_mappings() -> notified count
     // dma_buf_poll: poll_readiness() -> u32, arm_readiness(id, interest,
     // &Waker) -> Poll<u32>, arm_readiness_persistent(..) -> u32,
-    // disarm_readiness(id)
+    // disarm_readiness(id); the fence callback's task runs on any CPU
     pub trait DmaBufAttachOps: Send + Sync { fn invalidate_mappings(&self); }
     pub enum DmaDataDirection { Bidirectional, ToDevice, FromDevice }
     // from_sync_flags(flags) -> Option<Self>, cpu_reads(), cpu_writes()
@@ -1567,11 +1572,12 @@ other transfer by a caller that did not block makes no wake call and takes no
 lock. A caller that blocked earlier in the syscall relays one exclusive waiter
 on its own side while work remains (`wake_next_reader`/`wake_next_writer`).
 Callers that may have re-executed after a park pass `slept = true`. The wake of
-the peer on an empty or full edge is a synchronous one (`WF_SYNC`) for every
-size, issued through `narf_scheduler::SyncWakes` once the locks of the pipe are
-released, so that the scheduler can place the peer; relays are plain targeted
-wakes. Like Linux's with `NEXT_BUDDY` off, none asks the scheduler to preempt the
-waker.
+the blocked peer and a relay are synchronous ones (`WF_SYNC`,
+`wake_up_interruptible_sync_poll`) for every size, issued through
+`narf_scheduler::SyncWakes` once the locks of the pipe are released, so that the
+scheduler can place the waiter. Like Linux's with `NEXT_BUDDY` off, none asks the
+scheduler to preempt the waker. Poll and epoll observers are woken under those
+locks (scheduler spec §3.1).
 `FifoShared::publish_transfer` uses these rules for named FIFOs; open and final
 close wake every affected blocker.
 
@@ -1915,7 +1921,10 @@ normalisation is not modelled. `cpu.max`/`cpu.max.burst` publish a
 shared scheduler quota group per level; members charge it collectively
 and throttle for the rest of the period when quota (+burst carry) is
 spent, with real `nr_periods`/`nr_throttled`/`throttled_usec` in
-`cpu.stat` and `cpu.stat.local`. `cpu.idle` on any ancestor demotes
+`cpu.stat` and `cpu.stat.local`. Every `cpu.stat` has Linux's
+`core_sched.force_idle_usec`: the time that core scheduling kept SMT siblings
+idle while the members ran, with the same best effort as `usage_usec`.
+`cpu.idle` on any ancestor demotes
 fair-class picks below non-idle fair peers. Detach restores the default
 config; a member's nice/RT priority is never rewritten by cpu policy.
 
@@ -1930,8 +1939,11 @@ hierarchical accounting reaches the root while limit files remain absent there.
 `cgroup.events` advances its `POLLPRI` generation and emits inotify
 `IN_MODIFY` whenever its `populated` value changes, including changes caused
 by descendants. Kernel-side content changes cross the filesystem/userspace
-dependency boundary through `set_modify_notifier(fn(&str))`; the boot-installed
-notifier queues the event for watches on the absolute `cgroup.events` path.
+dependency boundary through `set_modify_notifier(ModifyNotifier)`; for every mount
+of the hierarchy the boot-installed notifier gets a `ModifiedFile` (the absolute
+`cgroup.events` path there, the mounted filesystem's `backing_identity`, and the
+inode numbers of the directory and the file) and queues the event for watches at
+that path that are on that filesystem and inode.
 The callback runs after the filesystem notifier lock is released.
 A cgroup's directory and files keep `trusted.*`, `security.*` and `user.*`
 extended attributes in memory until the cgroup is removed, `user.*` ones within
@@ -3992,6 +4004,10 @@ on a later remap or COW split.
 `dma_buf::dma_buf_inode() -> InodeId` numbers a new dma-buf file, and
 `dma_buf::is_dma_buf_file(&dyn FileOps) -> bool` recognises one by it: every
 exporter's `FileOps::inode_attrs` returns such an inode.
+`FileOps::dma_buf_vmap() -> Option<FsFuture<Arc<dyn DmaBufVmap>>>` is
+`dma_buf_ops.vmap`: `DmaBufVmap::write(offset, data)` stores into the buffer,
+wherever its exporter keeps it, until the mapping is dropped. The default,
+`None`, is for an exporter whose buffer is the RAM that `mmap_backing` returns.
 
 An exporter owns one `DmaBufObject` per underlying buffer, shared by every fd
 and handle naming that buffer, and forwards `FileOps::ioctl_user` to
@@ -4535,6 +4551,9 @@ The address column is masked and the reference count reports native socket
 ownership, excluding the temporary reference used for enumeration.
 `procfs::net::register_private_table` registers such a table with mode
 0600 (`/proc/net/vlan/config`).
+`procfs::net::register_named_table` registers the file of one device
+(`/proc/net/bonding/<bond>`) with the device's network namespace
+(`ProcFile::net_ns_id`); readers in another one neither list nor find it.
 All network tables registered with `procfs::net::register_table` appear under
 `/proc/net`, `/proc/<pid>/net` and the corresponding thread directories.
 `ProcFile::net_view` binds the open file to the calling thread (`None`) or

@@ -3041,6 +3041,9 @@ fn sync_wake_here(
 /// a kernel future, takes the partner to an idle CPU of the waker's cache, not
 /// behind the waker (Linux `select_idle_sibling` after `wake_affine`).
 fn smoke_scheduler_sync_wake_prefers_an_idle_cpu_of_the_cache() -> TestResult {
+    if !narf_arch::interrupts_enabled() {
+        return TestResult::Skip("a caller with interrupts masked looks for no idle CPU");
+    }
     reset_probes();
     let me = narf_lib::percpu::current_cpu();
     let near = live_aps() & crate::topology::current().llc_peers(me);
@@ -3092,6 +3095,9 @@ fn smoke_scheduler_sync_wake_places_a_blocked_realtime_wakee() -> TestResult {
     if live_aps().is_empty() {
         return TestResult::Skip("needs a second CPU that really came up");
     }
+    if !narf_arch::interrupts_enabled() {
+        return TestResult::Skip("a caller with interrupts masked places no wake");
+    }
     let rt50 = crate::Priority(-50);
     let mut left_on = [NO_CPU; 2];
     for (waker_priority, left_on) in [None, Some(rt50)].into_iter().zip(&mut left_on) {
@@ -3119,7 +3125,13 @@ fn smoke_scheduler_sync_wake_places_a_blocked_realtime_wakee() -> TestResult {
                 crate::poll_one_round();
                 polls(0) == 2
             });
-            if waker_priority.is_none() || *left_on != me {
+            // An idle CPU may have taken a wakee that stayed before this looked
+            // where it is, and a contended queue keeps one that should go.
+            let expected = match waker_priority {
+                None => *left_on == me,
+                Some(_) => *left_on != me && *left_on != NO_CPU,
+            };
+            if expected {
                 break;
             }
             before_next_try();

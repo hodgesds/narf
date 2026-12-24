@@ -503,7 +503,8 @@ fn smoke_hwrng_system_sleep_stops_the_feeder() -> TestResult {
 kernel_test_in!("crypto/rng", smoke_hwrng_system_sleep_stops_the_feeder);
 
 /// A reader's signals: one is there at the `at`th look between two reads
-/// of the source, or as soon as the reader sleeps for another.
+/// of the source, or as soon as the reader sleeps for another or for the
+/// device.
 struct Signals {
     looks: u32,
     at: u32,
@@ -516,6 +517,9 @@ impl Interrupt for Signals {
         self.looks == self.at
     }
     fn sleep(&mut self, _waker: &Waker) -> bool {
+        self.in_sleep
+    }
+    fn killed(&mut self, _waker: &Waker) -> bool {
         self.in_sleep
     }
 }
@@ -558,3 +562,132 @@ fn smoke_hwrng_signals_end_a_read() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("crypto/rng", smoke_hwrng_signals_end_a_read);
+
+/// A source whose device answers when `data` is set, with up to that many
+/// bytes, and whose read waits for it as long as that takes.
+struct Answering {
+    data: AtomicU32,
+    waited_reads: AtomicU32,
+    cleanups: AtomicU32,
+}
+
+impl HwRng for Answering {
+    fn read(&self, buf: &mut [u8], wait: bool) -> Result<usize, HwRngError> {
+        self.waited_reads
+            .fetch_add(u32::from(wait), Ordering::Relaxed);
+        let n = buf.len().min(self.data.load(Ordering::Relaxed) as usize);
+        self.data.fetch_sub(n as u32, Ordering::Relaxed);
+        for (i, b) in buf[..n].iter_mut().enumerate() {
+            *b = i as u8 + 1;
+        }
+        Ok(n)
+    }
+
+    fn read_sleeping<'a>(&'a self, buf: &'a mut [u8], wait: bool) -> HwRngRead<'a> {
+        let mut done = 0;
+        Box::pin(poll_fn(move |_| {
+            if let Ok(n) = self.read(&mut buf[done..], false) {
+                done += n;
+            }
+            if wait && done < buf.len() {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok::<_, HwRngError>(done))
+            }
+        }))
+    }
+
+    fn killable(&self) -> bool {
+        true
+    }
+
+    fn cleanup(&self) {
+        self.cleanups.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Linux `virtio_read` under `rng_dev_read`: a read sleeps until the buffer
+/// is full, for as long as the device takes. A kill or a system sleep ends the
+/// wait, and one that is given up keeps nothing of the source.
+fn smoke_hwrng_read_waits_for_the_device() -> TestResult {
+    let core = Core::new(false);
+    let src = Arc::new(Answering {
+        data: AtomicU32::new(0),
+        waited_reads: AtomicU32::new(0),
+        cleanups: AtomicU32::new(0),
+    });
+    kt_assert!(core.register("kt-irq", 1024, src.clone()).is_ok());
+    let mut no_signals = Uninterrupted;
+    let mut buf = [0u8; RNG_BUFFER_SIZE + 6];
+    {
+        let mut read = Box::pin(core.read_sleeping(&mut buf, true, &mut no_signals));
+        for _ in 0..8 {
+            kt_assert!(poll_once(read.as_mut()).is_pending());
+        }
+        // Part of the bytes: the read goes on to wait for the others.
+        src.data.store(10, Ordering::Relaxed);
+        kt_assert!(poll_once(read.as_mut()).is_pending());
+        src.data.store(1000, Ordering::Relaxed);
+        kt_assert!(poll_once(read.as_mut()) == Poll::Ready(Ok(RNG_BUFFER_SIZE + 6)));
+    }
+    kt_assert!(buf.iter().all(|&b| b != 0));
+    kt_assert_eq!(buf[9..11], [10, 1]);
+
+    // Without waiting: what is there, or WouldBlock.
+    src.data.store(3, Ordering::Relaxed);
+    for expected in [Ok(3), Err(HwRngError::WouldBlock)] {
+        let mut read = Box::pin(core.read_sleeping(&mut buf, false, &mut no_signals));
+        kt_assert!(poll_once(read.as_mut()) == Poll::Ready(expected));
+    }
+
+    // The first bytes are the reader's, killed or not; those of the piece that
+    // the device had not finished are lost, as in Linux.
+    let mut kill = Signals {
+        looks: 0,
+        at: 0,
+        in_sleep: true,
+    };
+    for (data, expected) in [
+        (RNG_BUFFER_SIZE as u32 + 1, Ok(RNG_BUFFER_SIZE)),
+        (0, Err(HwRngError::Interrupted)),
+    ] {
+        src.data.store(data, Ordering::Relaxed);
+        let mut read = Box::pin(core.read_sleeping(&mut buf, true, &mut kill));
+        kt_assert!(poll_once(read.as_mut()) == Poll::Ready(expected));
+    }
+
+    // A system sleep ends the feeder's wait for the device, and its wait for a
+    // reader that the device keeps; the reader is left to the freezer.
+    {
+        let mut feeder = Box::pin(core.feed_once_into(test_sink));
+        kt_assert!(poll_once(feeder.as_mut()).is_pending());
+        let mut prepare = Box::pin(core.pm_suspend_prepare());
+        kt_assert!(poll_once(prepare.as_mut()).is_pending());
+        kt_assert!(poll_once(feeder.as_mut()) == Poll::Ready(Feed::Stopped));
+        kt_assert!(poll_once(prepare.as_mut()).is_ready());
+    }
+    core.pm_post_suspend();
+    {
+        let mut reader = Box::pin(core.read_sleeping(&mut buf, true, &mut no_signals));
+        kt_assert!(poll_once(reader.as_mut()).is_pending());
+        let mut feeder = Box::pin(core.feed_once_into(test_sink));
+        kt_assert!(poll_once(feeder.as_mut()).is_pending());
+        let mut prepare = Box::pin(core.pm_suspend_prepare());
+        kt_assert!(poll_once(prepare.as_mut()).is_pending());
+        kt_assert!(poll_once(feeder.as_mut()) == Poll::Ready(Feed::Stopped));
+        kt_assert!(poll_once(prepare.as_mut()).is_ready());
+        kt_assert!(poll_once(reader.as_mut()).is_pending());
+    }
+    core.pm_post_suspend();
+    kt_assert_eq!(src.waited_reads.load(Ordering::Relaxed), 0);
+
+    // `unregister` would wait for the read; `remove` is the part before that.
+    let mut given_up = Box::pin(core.read_sleeping(&mut buf, true, &mut no_signals));
+    kt_assert!(poll_once(given_up.as_mut()).is_pending());
+    kt_assert!(core.remove("kt-irq").is_some());
+    kt_assert_eq!(src.cleanups.load(Ordering::Relaxed), 0);
+    drop(given_up);
+    kt_assert_eq!(src.cleanups.load(Ordering::Relaxed), 1);
+    TestResult::Pass
+}
+kernel_test_in!("crypto/rng", smoke_hwrng_read_waits_for_the_device);

@@ -2836,7 +2836,9 @@ pub(crate) fn inherit_acls_from_parent(
     }
 }
 
-fn resolve_dir_absolute(path: &str) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
+pub(crate) fn resolve_dir_absolute(
+    path: &str,
+) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
     if let Some(place) = checked_path::place_of(path) {
         if let Some((file, _)) = place.open_file() {
             return file.as_dir();
@@ -3389,9 +3391,6 @@ pub(crate) struct LookedUpPath {
     /// Host-view absolute path (chroot applied), for resolver calls. A final
     /// symlink was followed, if it was to be.
     pub(crate) path: CheckedPath,
-    /// Caller-view absolute path (no chroot prefix), for keys the caller's
-    /// later syscalls will name again.
-    pub(crate) user_path: alloc::string::String,
     pub(crate) stat: narf_filesystem::Stat,
     pub(crate) uid: u32,
     pub(crate) gid: u32,
@@ -3421,7 +3420,6 @@ pub(crate) fn user_path_lookup(
         return Err(ENOENT);
     }
     let mut path = walk_path_at(task, dirfd, raw).map_err(|errno| -errno)?;
-    let mut user_path = user_view_of_host(task, alloc::string::String::from(&*path));
     // A trailing slash forces the final component to be followed and to be
     // a directory (`LOOKUP_FOLLOW | LOOKUP_DIRECTORY` in `path_lookupat`).
     let trailing_slash = raw.len() > 1 && raw.ends_with('/');
@@ -3435,7 +3433,6 @@ pub(crate) fn user_path_lookup(
     // target, or failed with ENOENT, which systemd reports as EBADF.
     if follow_final {
         path = path.follow_to_open_file(false).map_err(|errno| -errno)?;
-        user_path = user_view_of_host(task, alloc::string::String::from(&*path));
     }
     let follow_final = path.follows(follow_final);
     let (stat, _ino, _rdev, uid, gid, _attrs) =
@@ -3448,7 +3445,6 @@ pub(crate) fn user_path_lookup(
     }
     Ok(LookedUpPath {
         path,
-        user_path,
         stat,
         uid,
         gid,
@@ -3508,7 +3504,7 @@ pub(crate) fn looked_up_object(
     if let Some((file, opened)) = checked_path::open_file_at(&found.path) {
         return Some((file, opened.mount_reference()?));
     }
-    let path = resolve_vfs_symlink_path(&found.path, follow)?;
+    let path = resolve_vfs_symlink_path(&found.path, found.path.follows(follow))?;
     let file: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
         if found.stat.mode.file_type == narf_filesystem::FileType::Dir {
             alloc::sync::Arc::new(DirFdFile {
@@ -5602,8 +5598,14 @@ pub(crate) fn exec_commit(
         // registers the new image starts with.
         #[cfg(target_arch = "aarch64")]
         let reset_fp = narf_arch::aarch64::UserFpState::zeroed();
-        // This jump skips the syscall return path: its CPU-time hook, and the
-        // end of the mark that a call restarted after a wait leaves.
+        // This jump skips the syscall return path: its last look at who may
+        // share the core, its CPU-time hook, and the end of the mark that a
+        // call restarted after a wait leaves.
+        // SAFETY: this task's stack at the end of its exec, with no lock held;
+        // the jump below restores the user's interrupt state.
+        unsafe {
+            narf_scheduler::stackful::settle_core_before_user_entry();
+        }
         narf_scheduler::cputime::user_enter();
         if let Some(uctx) = crate::user_task::current_user_task() {
             // SAFETY: the task's own pinned context; atomic store only.
@@ -11523,7 +11525,7 @@ fn opened_executable(
     opened.hold_mount(active);
     let on = names::OpenedOn::of(current_task_id(), mount_id);
     let path = alloc::string::String::from(path);
-    names::bind(&opened, path, on, mount_root, false);
+    names::bind(&opened, path, on, mount_root, false, ops.inode_key());
     crate::proc_identity::ExecutableFile {
         ops,
         mount_id,

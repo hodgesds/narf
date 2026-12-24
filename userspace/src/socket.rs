@@ -2259,6 +2259,36 @@ pub(crate) fn copy_ethtool_request(
     Ok(request)
 }
 
+/// Linux v6.12 net/ipv4/devinet.c, `inet_abc_len`: the initial prefix
+/// before ifconfig supplies an explicit mask. Multicast has no such prefix.
+fn ifreq_default_prefix(addr: [u8; 4]) -> Result<u8, FsError> {
+    match addr {
+        [0, ..] | [255, 255, 255, 255] => Ok(0),
+        [1..=127, ..] => Ok(8),
+        [128..=191, ..] => Ok(16),
+        [192..=223, ..] => Ok(24),
+        [224..=239, ..] => Err(FsError::InvalidPath),
+        _ => Ok(32),
+    }
+}
+
+/// The first binding supplies the transmit address. A boot-time address
+/// (in particular the initial lo) can exist only in the device snapshot.
+fn ifreq_prefix(dev: &narf_net::iface::NetIfaceSnapshot) -> Result<u8, FsError> {
+    if dev.ipv4 == [0; 4] {
+        return Err(FsError::NoData);
+    }
+    if dev.net_ns_id != 0 && dev.ifindex == narf_net::iface::LOOPBACK_IFINDEX {
+        return narf_net::iface::namespace_loopback(dev.net_ns_id)
+            .and_then(|lo| lo.ipv4.first().map(|&(_, prefix)| prefix))
+            .ok_or(FsError::NoData);
+    }
+    match narf_net::ifaddr::iface_primary_addr(&dev.name) {
+        Some(binding) if binding.addr.0 == dev.ipv4 => Ok(binding.prefix_len),
+        _ => ifreq_default_prefix(dev.ipv4),
+    }
+}
+
 fn map_admin_ioctl_error(error: narf_net::AdminError) -> FsError {
     match error {
         narf_net::AdminError::DeviceError(22 | 34) => FsError::InvalidPath,
@@ -4999,25 +5029,36 @@ impl FileOps for SocketFile {
         const SIOCGIFFLAGS: u32 = 0x8913;
         const SIOCSIFFLAGS: u32 = 0x8914;
         const SIOCGIFADDR: u32 = 0x8915;
+        const SIOCSIFADDR: u32 = 0x8916;
         const SIOCGIFNETMASK: u32 = 0x891b;
+        const SIOCSIFNETMASK: u32 = 0x891c;
         const SIOCGIFMTU: u32 = 0x8921;
         const SIOCSIFMTU: u32 = 0x8922;
         const SIOCSIFHWADDR: u32 = 0x8924;
         const SIOCGIFHWADDR: u32 = 0x8927;
         const SIOCGIFINDEX: u32 = 0x8933;
+        const SIOCGIFTXQLEN: u32 = 0x8942;
         if matches!(
             cmd,
             SIOCGIFNAME
                 | SIOCGIFFLAGS
                 | SIOCSIFFLAGS
                 | SIOCGIFADDR
+                | SIOCSIFADDR
                 | SIOCGIFNETMASK
+                | SIOCSIFNETMASK
                 | SIOCGIFMTU
                 | SIOCSIFMTU
                 | SIOCSIFHWADDR
                 | SIOCGIFHWADDR
                 | SIOCGIFINDEX
+                | SIOCGIFTXQLEN
         ) {
+            // AF_INET6 SIOCSIFADDR takes a different, shorter in6_ifreq.
+            let set_ipv4 = matches!(cmd, SIOCSIFADDR | SIOCSIFNETMASK);
+            if set_ipv4 && self.domain == AF_INET6 {
+                return Err(FsError::Unsupported);
+            }
             let mut ifreq = [0u8; 40];
             // SAFETY: Linux's 64-bit `struct ifreq` is 40 bytes. The common
             // name field is input and the selected union member is output.
@@ -5058,7 +5099,13 @@ impl FileOps for SocketFile {
             // namespace. Linux checks the capability before it looks the
             // device up, so a refused caller gets -EPERM even for a name
             // that does not exist.
-            let delegated = if matches!(cmd, SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFHWADDR) {
+            let rtnl = matches!(
+                cmd,
+                SIOCGIFADDR | SIOCSIFADDR | SIOCGIFNETMASK | SIOCSIFNETMASK
+            )
+            .then(narf_net::rtnl::rtnl_lock);
+            let delegated = if set_ipv4 || matches!(cmd, SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFHWADDR)
+            {
                 let delegated = self.netlink_admin.lock().clone().filter(|admin| {
                     admin.iface_name() == name && admin.net_ns_id().ok() == Some(self.net_ns_id())
                 });
@@ -5069,6 +5116,9 @@ impl FileOps for SocketFile {
             } else {
                 None
             };
+            if set_ipv4 && ifreq[16..18] != AF_INET.to_ne_bytes() {
+                return Err(FsError::InvalidPath);
+            }
             let iface =
                 narf_net::iface::lookup_in(self.net_ns_id(), &name).ok_or(FsError::NotFound)?;
             match cmd {
@@ -5099,20 +5149,69 @@ impl FileOps for SocketFile {
                     }
                     ifreq[16..18].copy_from_slice(&flags.to_ne_bytes());
                 }
+                SIOCSIFADDR | SIOCSIFNETMASK => {
+                    // Linux devinet_ioctl: sin_addr is in network byte order.
+                    // Validate the entire replacement before changing the FIB.
+                    let value = ifreq[20..24].try_into().unwrap();
+                    let (addr, prefix) = if cmd == SIOCSIFADDR {
+                        if value == iface.ipv4 {
+                            return Ok(0);
+                        }
+                        (value, ifreq_default_prefix(value)?)
+                    } else {
+                        let current = ifreq_prefix(&iface)?;
+                        let mask = u32::from_be_bytes(value);
+                        let prefix = mask.leading_ones() as u8;
+                        if narf_net::ifaddr::prefix_to_mask(prefix) != mask {
+                            return Err(FsError::InvalidPath);
+                        }
+                        if prefix == current {
+                            return Ok(0);
+                        }
+                        (iface.ipv4, prefix)
+                    };
+                    if self.net_ns_id() != 0 && iface.ifindex == narf_net::iface::LOOPBACK_IFINDEX {
+                        use narf_net::iface::LoopbackChange;
+                        let change = if addr == [0; 4] {
+                            LoopbackChange::DelIpv4(iface.ipv4, ifreq_prefix(&iface)?)
+                        } else {
+                            LoopbackChange::SetPrimaryIpv4(addr, prefix)
+                        };
+                        narf_net::iface::change_namespace_loopback(self.net_ns_id(), change)
+                            .ok_or(FsError::NoDevice)?;
+                    } else {
+                        let admin = delegated
+                            .or_else(|| narf_net::kernel_admin(&name))
+                            .ok_or(FsError::NotFound)?;
+                        admin
+                            .authorize_interface(&name, self.net_ns_id())
+                            .map_err(map_admin_ioctl_error)?;
+                        if addr == [0; 4] {
+                            admin.del_ipv4(iface.ipv4, ifreq_prefix(&iface)?)
+                        } else {
+                            admin.set_primary_ipv4(addr, prefix)
+                        }
+                        .map_err(map_admin_ioctl_error)?;
+                    }
+                    return Ok(0);
+                }
                 SIOCGIFADDR | SIOCGIFNETMASK => {
+                    let prefix = ifreq_prefix(&iface)?;
                     ifreq[16..40].fill(0);
                     ifreq[16..18].copy_from_slice(&AF_INET.to_ne_bytes());
                     let addr = if cmd == SIOCGIFADDR {
                         iface.ipv4
-                    } else if name == "lo" {
-                        [255, 0, 0, 0]
                     } else {
-                        [255, 255, 255, 0]
+                        narf_net::ifaddr::prefix_to_mask(prefix).to_be_bytes()
                     };
                     ifreq[20..24].copy_from_slice(&addr);
                 }
                 SIOCGIFMTU => {
                     ifreq[16..20].copy_from_slice(&(iface.mtu as i32).to_ne_bytes());
+                }
+                SIOCGIFTXQLEN => {
+                    // BusyBox ip reads ifr_qlen separately from its link dump.
+                    ifreq[16..20].copy_from_slice(&iface.tx_queue_len.to_ne_bytes());
                 }
                 SIOCGIFHWADDR => {
                     const ARPHRD_ETHER: u16 = 1;
@@ -5191,6 +5290,7 @@ impl FileOps for SocketFile {
                 }
                 _ => unreachable!(),
             }
+            drop(rtnl);
             // SAFETY: the same validated fixed-size ifreq is copied back.
             if unsafe { crate::handlers::copy_to_user(arg as u64, &ifreq) }.is_err() {
                 return Err(FsError::InvalidData);
@@ -6196,7 +6296,9 @@ impl SocketFile {
                 // hung-up client fd — epoll kept returning it ready, but with
                 // no POLLIN dbus never entered its read/disconnect path and
                 // looped forever, wedging the whole session bus (Plasma stall).
-                let rx_closed = rx.is_closed();
+                // A FIN behind bytes that a sockmap verdict still has to judge
+                // or deliver is not here yet.
+                let rx_closed = rx.is_closed() && !rx.psock.eof_held();
                 // `tcp_poll` / `unix_poll`: readable once the buffered
                 // bytes reach SO_RCVLOWAT; a shut receive side (EOF) is
                 // readable at any count so the reader sees the close.
@@ -6238,7 +6340,8 @@ impl SocketFile {
                 // unread data) is EPOLLERR. `tcp_poll`: a non-empty
                 // error queue (timestamps) is EPOLLERR.
                 if (self.domain == AF_UNIX && tx.reset_pending())
-                    || (self.domain != AF_UNIX && self.has_inet_err())
+                    || (self.domain != AF_UNIX
+                        && (self.has_inet_err() || self.pending_error.lock().is_some()))
                 {
                     bits |= narf_filesystem::POLL_ERR;
                 }
@@ -12638,6 +12741,9 @@ impl SocketFile {
                         // still send. `close()` on the ring also latched
                         // HUP, reporting a hangup for a mere SHUT_WR.
                         RingBuf::shutdown_unix(&rx, &tx, how);
+                        if how != SHUT_RD {
+                            Self::psock_loopback_fin(&rx, &tx, false);
+                        }
                         narf_net::readiness::notify(0);
                         SocketOpResult::Ok(0)
                     }
@@ -12665,6 +12771,8 @@ impl SocketFile {
                     } => {
                         if how != SHUT_WR {
                             self.inet_stop_listening_locked(&mut state);
+                            drop(state);
+                            self.psock_unhash();
                         }
                         SocketOpResult::Ok(0)
                     }
@@ -12853,14 +12961,19 @@ impl SocketFile {
     /// established association or stop listening, keeping any bound port.
     fn inet_stream_disconnect(self: &Arc<Self>) {
         self.inet_connecting.store(false, Ordering::Release);
+        // `tcp_set_state(sk, TCP_CLOSE)` unhashes, a listener too.
+        self.psock_unhash();
         let mut state = self.state.lock();
         match &*state {
             SocketState::InetConnected { tx, rx, .. }
             | SocketState::Inet6Connected { tx, rx, .. } => {
                 tx.close();
                 rx.close();
+                let (rx, tx) = (rx.clone(), tx.clone());
                 *state = SocketState::Fresh;
                 drop(state);
+                // The peer gets the RST.
+                Self::psock_loopback_fin(&rx, &tx, true);
                 // The socket is unbound again, so its port goes back.
                 self.inet_tcp_release_port();
                 self.inet6_release_port();
@@ -14170,6 +14283,9 @@ impl SocketFile {
                         // AF_INET arm): RDHUP for the peer, no HUP until
                         // both directions are closed.
                         RingBuf::shutdown_unix(&rx, &tx, how);
+                        if how != SHUT_RD {
+                            Self::psock_loopback_fin(&rx, &tx, false);
+                        }
                         narf_net::readiness::notify(0);
                         SocketOpResult::Ok(0)
                     }
@@ -14191,6 +14307,8 @@ impl SocketFile {
                     } => {
                         if how != SHUT_WR {
                             self.inet_stop_listening_locked(&mut state);
+                            drop(state);
+                            self.psock_unhash();
                         }
                         SocketOpResult::Ok(0)
                     }
@@ -14356,7 +14474,11 @@ impl SocketFile {
             _ => return Err(SockError::NotConnected),
         };
         if tx.is_closed() {
-            return Err(SockError::Pipe);
+            // `sk_stream_error`: a pending `sk_err` instead, if there is one.
+            let error = (self.domain != AF_UNIX)
+                .then(|| self.take_pending_error())
+                .flatten();
+            return Err(error.unwrap_or(SockError::Pipe));
         }
         let automatic_cred = (self.domain == AF_UNIX
             && (self.passcred() || tx.captures_credentials()))
@@ -14464,6 +14586,10 @@ impl SocketFile {
         {
             let id = *tcb_id;
             drop(state);
+            // A socket in a sockmap (`tcp_bpf_recvmsg`).
+            if let Some(r) = self.psock_tcp_recv(id, buf, flags) {
+                return r.map(|n| (n, None));
+            }
             // Ok(0) is EOF (peer FIN, or a shut-down / torn-down socket);
             // EAGAIN only when the connection is live with nothing queued.
             // Previously every empty read was EAGAIN, so a reader never saw
@@ -14557,8 +14683,16 @@ impl SocketFile {
             && tx.take_reset()
         {
             Err(SockError::Stack(errno::ECONNRESET as i32))
-        } else if n == 0 && !buf.is_empty() && !rx.is_closed() {
-            Err(SockError::WouldBlock)
+        } else if n == 0
+            && !buf.is_empty()
+            // The end of the stream comes after what the socket's psock still
+            // has for this reader, and after what it put in the ring since.
+            && (!rx.is_closed() || (inet && (rx.psock.eof_held() || rx.has_data())))
+        {
+            // `tcp_recvmsg_locked`: a pending `sk_err` (a redirect out of this
+            // socket that broke) instead of waiting.
+            let error = inet.then(|| self.take_pending_error()).flatten();
+            Err(error.unwrap_or(SockError::WouldBlock))
         } else {
             Ok((n, None))
         }
@@ -14777,13 +14911,6 @@ const RING_CAP: usize = 64 * 1024;
 /// AF_UNIX socket starts with.
 const UNIX_DEFAULT_SNDBUF: usize = 212_992;
 
-/// Largest transfer that takes the synchronous handoff on the AF_UNIX
-/// fast path: a token-sized send/recv routes the selected exclusive
-/// waiter through `narf_scheduler::SyncWakes` (Linux `WF_SYNC`; pipes do it
-/// for every size, see `pipe_queue::publish`). Bulk transfers keep the
-/// ordinary wake so the running endpoint can batch.
-const UNIX_URGENT_HANDOFF_MAX: usize = 4096;
-
 /// A blocked reader or writer of a stream waits on its ring's cell with the
 /// task's own wait entry (Linux: `DEFINE_WAIT` on `sk_sleep(sk)`), and the
 /// entry keeps the ring alive while it is queued.
@@ -14965,11 +15092,15 @@ impl Drop for SocketFile {
             _ => None,
         };
         if let Some(id) = wired_tcb {
-            let (linger_on, linger_sec) = {
+            // `inet_release`: "If the close is due to the process exiting, we
+            // never linger". Nor may a destructor wait at all: it runs
+            // wherever the last reference goes. close(2) waited in
+            // `unregister`.
+            let abort = {
                 let opts = self.options.lock();
-                (opts.linger_on, opts.linger_sec)
+                opts.linger_on && opts.linger_sec == 0
             };
-            let _ = narf_net::tcp_stack::close_linger_wait(id, linger_on, linger_sec);
+            let _ = narf_net::tcp_stack::close_linger(id, abort);
             crate::handlers::clear_tcb_owner(id);
         }
         // Closing this endpoint deads BOTH directions of the connection:
@@ -14982,6 +15113,10 @@ impl Drop for SocketFile {
         //   `err = -EPIPE`). Leaving rx open let a peer keep buffering into a
         //   ring no one would ever read — a lost write reported as success.
         let mut unread = Vec::new();
+        if let Some((rx, tx)) = self.loopback_rings() {
+            // `tcp_close`: a FIN, or an RST when received data was unread.
+            Self::psock_loopback_fin(&rx, &tx, rx.has_data());
+        }
         let closed = match &*self.state.lock() {
             // `unix_release_sock`: a stream/seqpacket endpoint closing with
             // unread data leaves its peer ECONNRESET in `sk_err`. The peer's
@@ -15073,6 +15208,9 @@ struct RingSample {
     shutdown: u8,
     reset: bool,
     urgent: bool,
+    /// The ring is closed, but the reader's sockmap psock still has bytes
+    /// from before that ([`sockmap::RingPsock::eof_held`]).
+    eof_held: bool,
 }
 
 struct RingInner {
@@ -15314,14 +15452,16 @@ impl RingBuf {
     /// This is the job the per-ring readable/writable edge tokens used to
     /// do.
     ///
-    /// `urgent` routes the selected exclusive waiter through the
-    /// scheduler's synchronous wake (`WF_SYNC`), after the cell's lock
-    /// (`narf_scheduler::SyncWakes`): the consumer of a small send/recv comes
-    /// to a sender that is about to block, or to an idle CPU of the sender's
-    /// cache, and is placed like any other wakee when neither fits. Bulk
-    /// transfers keep the ordinary wake so the running endpoint can batch.
-    /// Closed rings always wake all and never take the urgent route.
-    fn publish_sampled(&self, event: u32, sample: RingSample, urgent: bool) {
+    /// The selected exclusive waiter is woken synchronously, for every size and
+    /// after the cell's lock (`narf_scheduler::SyncWakes`): Linux
+    /// `sock_def_readable` and `unix_write_space` call
+    /// `wake_up_interruptible_sync_poll` whatever was transferred. Such a wake
+    /// does not ask to preempt the task that is still sending, so a bulk sender
+    /// can batch. Its waiter comes to a waker that is about to block, or goes to
+    /// an idle CPU of the waker's cache, and is placed like any other wakee when
+    /// neither fits. Closed rings wake all, as `sk_state_change` does, and under
+    /// the cell's lock.
+    fn publish_sampled(&self, event: u32, sample: RingSample) {
         let RingSample {
             seq,
             data,
@@ -15329,9 +15469,10 @@ impl RingBuf {
             shutdown,
             reset,
             urgent: urgent_pending,
+            eof_held,
         } = sample;
         let closed = shutdown & Self::DIRECTION_CLOSED != 0;
-        let readable = data || closed;
+        let readable = data || (closed && !eof_held);
         // A closed ring reports OUT even when full: a writer parked on
         // EPOLLOUT must wake to discover EPIPE/ECONNRESET. Clearing OUT
         // for a full-but-closed ring stranded it — no further publish
@@ -15352,10 +15493,10 @@ impl RingBuf {
         if writable {
             add |= POLL_OUT | POLL_WRNORM;
         }
-        if closed {
+        if closed && !eof_held {
             add |= crate::epoll::EPOLLRDHUP;
         }
-        if shutdown & Self::HUNG_UP != 0 {
+        if shutdown & Self::HUNG_UP != 0 && !eof_held {
             add |= POLL_HUP;
         }
         if reset {
@@ -15378,11 +15519,7 @@ impl RingBuf {
             // Every blocked reader/writer must observe EOF/EPIPE, even if no
             // remaining data operation can relay the wake to another waiter.
             self.readiness.publish_sample_wake_all(seq, add, clear);
-        } else if urgent {
-            // Linux `sock_def_readable` / `unix_write_space`:
-            // `wake_up_interruptible_sync_poll`. The selected sleeper is
-            // handed to the scheduler as a synchronous wake, which does not
-            // ask to preempt the task that is still sending.
+        } else {
             let mut wakes = narf_scheduler::SyncWakes::new();
             let _ = self.readiness.publish_sample_with_exclusive_wake(
                 seq,
@@ -15393,8 +15530,6 @@ impl RingBuf {
             );
             // The cell's lock is gone: wake what was selected.
             drop(wakes);
-        } else {
-            self.readiness.publish_sample(seq, add, clear, event);
         }
     }
 
@@ -15405,11 +15540,13 @@ impl RingBuf {
     /// that still saw the ring open has the smaller number.
     fn sample(&self, g: &mut RingInner) -> RingSample {
         g.sample_seq += 1;
+        let shutdown = self.shutdown.load(Ordering::Acquire);
         RingSample {
             seq: g.sample_seq,
             data: !g.buf.is_empty() || !g.packets.is_empty(),
-            space: g.has_space(),
-            shutdown: self.shutdown.load(Ordering::Acquire),
+            space: self.psock.has_space().unwrap_or_else(|| g.has_space()),
+            eof_held: shutdown & Self::DIRECTION_CLOSED != 0 && self.psock.eof_held(),
+            shutdown,
             reset: self.reset.load(Ordering::Acquire),
             urgent: g.urgent_byte.is_some(),
         }
@@ -15422,7 +15559,7 @@ impl RingBuf {
             g.urgent_byte = Some(byte);
             self.sample(&mut g)
         };
-        self.publish_sampled(narf_filesystem::POLL_PRI, sample, true);
+        self.publish_sampled(narf_filesystem::POLL_PRI, sample);
     }
 
     /// Whether an urgent byte waits for `recv(MSG_OOB)`.
@@ -15443,7 +15580,7 @@ impl RingBuf {
             (byte, sample)
         };
         if byte.is_some() && !peek {
-            self.publish_sampled(0, sample, false);
+            self.publish_sampled(0, sample);
         }
         byte
     }
@@ -15457,7 +15594,7 @@ impl RingBuf {
             let mut g = self.inner.lock();
             self.sample(&mut g)
         };
-        self.publish_sampled(event, sample, false);
+        self.publish_sampled(event, sample);
     }
 
     /// The durable readiness cell shared by both endpoints of this ring. The
@@ -15471,13 +15608,19 @@ impl RingBuf {
     /// Wake the next exclusive waiter for `bit` when that level is still up.
     /// No edge is published and no observer is notified: this only passes on
     /// work a woken waiter left behind (see `SocketFile::unix_stream_relay`).
+    /// The wake is synchronous and after the cell's lock, like the one it
+    /// passes on ([`Self::publish_sampled`]).
     fn relay(&self, bit: u32) {
         if bit == 0 || !self.readiness.has_waiters() {
             return;
         }
+        let mut wakes = narf_scheduler::SyncWakes::new();
         let _ = self
             .readiness
-            .set_event_with_continuation(0, 0, 0, bit, |_, waker| waker.wake_by_ref());
+            .set_event_with_continuation(0, 0, 0, bit, |task_id, waker| {
+                wakes.add(task_id, waker);
+            });
+        drop(wakes);
     }
 
     #[inline]
@@ -15536,11 +15679,7 @@ impl RingBuf {
         // publish_sampled only fires with no waiter armed, so no EPOLLET
         // reader can be waiting for that edge.
         if n != 0 {
-            self.publish_sampled(
-                narf_filesystem::POLL_IN,
-                sample,
-                n <= UNIX_URGENT_HANDOFF_MAX,
-            );
+            self.publish_sampled(narf_filesystem::POLL_IN, sample);
         }
         Ok(n)
     }
@@ -15628,11 +15767,7 @@ impl RingBuf {
         // write so an EPOLLET reader re-fires on bytes appended before it
         // drained.
         if sent != 0 {
-            self.publish_sampled(
-                narf_filesystem::POLL_IN,
-                sample,
-                sent <= UNIX_URGENT_HANDOFF_MAX,
-            );
+            self.publish_sampled(narf_filesystem::POLL_IN, sample);
         }
         Ok(sent)
     }
@@ -15676,11 +15811,7 @@ impl RingBuf {
         g.packet_wmem += send_room::dgram_truesize(src.len());
         let sample = self.sample(&mut g);
         drop(g);
-        self.publish_sampled(
-            narf_filesystem::POLL_IN,
-            sample,
-            src.len() <= UNIX_URGENT_HANDOFF_MAX,
-        );
+        self.publish_sampled(narf_filesystem::POLL_IN, sample);
         Ok(src.len())
     }
 
@@ -15759,11 +15890,7 @@ impl RingBuf {
         if n != 0 {
             // Draining bytes can clear POLL_IN (ring now empty) and set POLL_OUT
             // (space freed); republish so a writer parked on this ring wakes.
-            self.publish_sampled(
-                narf_filesystem::POLL_OUT,
-                sample,
-                n <= UNIX_URGENT_HANDOFF_MAX,
-            );
+            self.publish_sampled(narf_filesystem::POLL_OUT, sample);
         }
         n
     }
@@ -15851,11 +15978,7 @@ impl RingBuf {
             drop(g);
             // A record was consumed: POLL_IN may fall (queue now empty) and
             // POLL_OUT may rise; republish for a writer parked on this ring.
-            self.publish_sampled(
-                narf_filesystem::POLL_OUT,
-                sample,
-                copied <= UNIX_URGENT_HANDOFF_MAX,
-            );
+            self.publish_sampled(narf_filesystem::POLL_OUT, sample);
         }
         Some((copied, full))
     }
@@ -15929,7 +16052,9 @@ impl RingBuf {
     }
 
     fn has_space(&self) -> bool {
-        self.inner.lock().has_space()
+        self.psock
+            .has_space()
+            .unwrap_or_else(|| self.inner.lock().has_space())
     }
 
     /// Record the sending endpoint's `sk_sndbuf`, which bounds how much it
@@ -18480,7 +18605,8 @@ kernel_test_in!(
 /// holds only the wait-queue lock. A send must wake its reader with neither
 /// the sender's state lock nor the ring's own lock held. The sleeping reader is
 /// woken after the wait-queue lock as well, with interrupts enabled, so that
-/// the scheduler looks for an idle CPU for it.
+/// the scheduler looks for an idle CPU for it. The size does not matter: this
+/// used to end at 4096 bytes.
 fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
     use core::sync::atomic::{AtomicU32, Ordering};
     use narf_lib::readiness::WaitNode;
@@ -18540,11 +18666,11 @@ fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
     {
         return TestResult::Fail("empty ring was readable");
     }
-    let sent = sender.unix_sendmsg(b"x", Vec::new(), None);
+    let sent = sender.unix_sendmsg(&[b'x'; 5000], Vec::new(), None);
     // The observer's registration holds the probe, and the probe the socket.
     tx.readiness().disarm(0x5c6e_3002);
     node.finish();
-    if !matches!(sent, Ok(1)) {
+    if !matches!(sent, Ok(5000)) {
         return TestResult::Fail("stream send failed");
     }
     if probe.held.load(Ordering::Relaxed) != 0 {
