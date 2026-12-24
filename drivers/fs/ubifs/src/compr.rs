@@ -13,7 +13,6 @@
 //! (the crypto API's `deflate`, a raw deflate stream) or zstd (a zstd
 //! frame).
 
-use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -59,7 +58,10 @@ fn inflate_raw(src: &[u8], max_out: usize) -> Result<Vec<u8>, FsError> {
     use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
     use miniz_oxide::inflate::TINFLStatus;
     let mut out = vec![0u8; max_out];
-    let mut inflater = Box::<DecompressorOxide>::default();
+    // SAFETY: `DecompressorOxide` (miniz_oxide 0.8.9) holds integers, arrays
+    // of them, also inside `HuffmanTable`, and the `State` enum, whose `Start`
+    // variant is 0, so zero bytes are the value `Default::default()` makes.
+    let mut inflater = unsafe { narf_lib::zeroed::zeroed_box::<DecompressorOxide>() };
     let flags = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
     let (status, _, n) = decompress(&mut inflater, src, &mut out, 0, flags);
     match status {

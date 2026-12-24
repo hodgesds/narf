@@ -319,6 +319,29 @@ fn smoke_percpu_storage_isolation() -> TestResult {
 }
 kernel_test_in!("lib", smoke_percpu_storage_isolation);
 
+fn smoke_zeroed_box_starts_as_zeroes() -> TestResult {
+    use crate::zeroed::zeroed_box;
+    #[repr(align(64))]
+    struct Table([u32; 3000]);
+    // The first block goes back filled, so that a heap which reuses it
+    // without zeroing it shows up in the second.
+    // SAFETY: zero bytes are a valid array of integers.
+    let mut first = unsafe { zeroed_box::<Table>() };
+    first.0.fill(u32::MAX);
+    core::hint::black_box(&mut first);
+    drop(first);
+    // SAFETY: as above.
+    let second = core::hint::black_box(unsafe { zeroed_box::<Table>() });
+    if core::ptr::from_ref(&*second).addr() % 64 != 0 {
+        return TestResult::Fail("zeroed_box ignored the alignment");
+    }
+    if second.0.iter().any(|&w| w != 0) {
+        return TestResult::Fail("zeroed_box returned memory that is not zero");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("lib", smoke_zeroed_box_starts_as_zeroes);
+
 // ── deep narf-lib coverage ────────────────────────────────────────
 //
 // Closes invariants the existing 12 smokes only touched at the
