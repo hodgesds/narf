@@ -1566,7 +1566,9 @@ After synchronous validation it may `defer` an owned `Send` ACK future and
 return no immediate payloads. Only that successful empty return commits the
 job; errors or mixed immediate replies drop it unpolled. Dumps cannot defer.
 The job produces one actual terminal result, preserving the original request
-and sequence plus CAP_ACK/EXT_ACK/cookie options. Following `netlink_ack`,
+and sequence plus CAP_ACK/EXT_ACK/cookie options. The jobs run as tasks on any
+CPU but start in the order of their requests, as Linux runs each request in its
+sender: a job is first polled after every earlier job was. Following `netlink_ack`,
 successful ACKs always cap their request echo; CAP_ACK additionally caps
 errors. Retained request bytes are zeroized on retirement/cancellation.
 Queuing never reports a
