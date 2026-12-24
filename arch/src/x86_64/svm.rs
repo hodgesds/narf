@@ -40,6 +40,9 @@
 #![allow(dead_code)]
 
 use crate::x86_64::cpuid::cpuid;
+use crate::x86_64::guest_spec::{
+    clear_guest_registers, fill_return_stack, GuestEntry, VcpuTag, ENTER_FILL_RSB,
+};
 use crate::x86_64::msr::{rdmsr, wrmsr, IA32_EFER};
 
 /// `MSR_VM_CR` — SVM control/lock MSR (APM Vol. 2 §15.4).
@@ -880,17 +883,51 @@ impl ExitReason {
 // ASIDs, so a fixed bitmap sized by the caller is enough and
 // keeps this allocator allocation-free in the kernel.
 //
-// Deferred to the VMRUN slice: ASID generation counters and
-// flush-on-wrap policy (when the space wraps, stale TLB
-// entries under a recycled ASID must be flushed before
-// reuse — the allocator alone cannot guarantee that).
+// A recycled ASID may still tag stale TLB entries from its
+// previous guest, so allocation reports recycling explicitly
+// ([`AsidGrant`]) and [`AsidGrant::tlb_ctl`] names the flush
+// the first VMRUN under the grant must carry. Per-ASID
+// generation counters (Linux `svm` ASID generation) remain
+// deferred: flush-on-recycle is the conservative policy and
+// needs no counter to be correct.
 
 /// Bitmap ASID allocator over `WORDS * 64` ASID slots,
 /// capped at the hardware `n_asids` it was built with.
 #[derive(Copy, Clone, Debug)]
 pub struct AsidAllocator<const WORDS: usize> {
     bits: [u64; WORDS],
+    /// ASIDs handed out at least once since construction.
+    /// A grant from this set is recycled: stale TLB entries
+    /// from the previous owner may survive under it.
+    used_once: [u64; WORDS],
     n_asids: u32,
+}
+
+/// One ASID allocation plus whether it is recycled.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AsidGrant {
+    pub asid: u32,
+    /// True when this ASID belonged to a previous guest
+    /// since the allocator was built. The first VMRUN under
+    /// a recycled grant must flush (see [`Self::tlb_ctl`]);
+    /// a fresh ASID has never tagged a TLB entry.
+    pub recycled: bool,
+}
+
+impl AsidGrant {
+    /// `tlb_ctl` for the first VMRUN under this grant:
+    /// nothing for a fresh ASID, flush-by-ASID for a
+    /// recycled one when the CPU supports FlushByAsid, and
+    /// flush-all otherwise (APM Table B-1 values).
+    pub fn tlb_ctl(&self, flush_by_asid: bool) -> u8 {
+        if !self.recycled {
+            tlb_ctl::DO_NOTHING
+        } else if flush_by_asid {
+            tlb_ctl::FLUSH_ASID
+        } else {
+            tlb_ctl::FLUSH_ALL_ASID
+        }
+    }
 }
 
 impl<const WORDS: usize> AsidAllocator<WORDS> {
@@ -902,6 +939,7 @@ impl<const WORDS: usize> AsidAllocator<WORDS> {
     pub fn new(n_asids: u32) -> Self {
         let mut alloc = Self {
             bits: [0; WORDS],
+            used_once: [0; WORDS],
             n_asids,
         };
         if WORDS > 0 {
@@ -919,8 +957,16 @@ impl<const WORDS: usize> AsidAllocator<WORDS> {
     }
 
     /// Allocate the lowest free guest ASID, or `None` when
-    /// the space is exhausted.
+    /// the space is exhausted. Prefer [`Self::alloc_grant`]
+    /// at VMRUN sites: it reports recycling, which decides
+    /// the TLB flush the entry must carry.
     pub fn alloc(&mut self) -> Option<u32> {
+        self.alloc_grant().map(|grant| grant.asid)
+    }
+
+    /// Allocate the lowest free guest ASID as a grant,
+    /// reporting whether the ASID is recycled.
+    pub fn alloc_grant(&mut self) -> Option<AsidGrant> {
         let limit = (WORDS as u32).saturating_mul(64).min(self.n_asids);
         for (i, word) in self.bits.iter_mut().enumerate() {
             // Mask off bits at/above the hardware limit in
@@ -938,7 +984,12 @@ impl<const WORDS: usize> AsidAllocator<WORDS> {
             if free != 0 {
                 let bit = free.trailing_zeros();
                 *word |= 1u64 << bit;
-                return Some(base + bit);
+                let recycled = self.used_once[i] & (1u64 << bit) != 0;
+                self.used_once[i] |= 1u64 << bit;
+                return Some(AsidGrant {
+                    asid: base + bit,
+                    recycled,
+                });
             }
         }
         None
@@ -1080,10 +1131,13 @@ pub fn plan_enable(caps: &SvmCaps, hsave_pa: Option<u64>) -> Result<EnablePlan, 
 //   the VINTR interrupt window are wired so a scheduler can
 //   bound that later (preemption timer / IPI + exit request);
 //   the in-kernel payload fixture is bounded by construction.
-// - Speculation controls on entry/exit (IBRS/STIBP/SSBD, L1D
-//   flush policy) are a remainder: guest WRMSR to SPEC_CTRL is
-//   default-denied below, but host mitigation state is not yet
-//   saved/restored around VMRUN.
+// - Guest SPEC_CTRL is virtualized through the VMCB save-area
+//   field when V_SPEC_CTRL is present (hardware swaps it around
+//   VMRUN); without the feature guest access #GPs. Guest
+//   PRED_CMD (IBPB) / FLUSH_CMD (L1D_FLUSH) writes issue the
+//   host barrier when the host feature exists; guest CPUID
+//   advertises the AMD speculation bits (Fn8000_0008 EBX
+//   IBPB/IBRS/STIBP/SSBD, host-masked) in `filter_cpuid`.
 // - Hardware-untested until Daniel runs the payload fixture on
 //   AMD silicon (or nested SVM); the fixture skips with a
 //   reason wherever SVM/NP is unavailable, never fake-passes.
@@ -1238,6 +1292,11 @@ pub enum BuildError {
     /// nested paging so the guest can never reach host
     /// physical memory through its own page tables.
     NptRequired,
+    /// PAUSE filter threshold requested but the CPU does
+    /// not advertise PauseFilter (CPUID 0x8000000A EDX[10]):
+    /// programming the threshold/intercept would risk
+    /// invalid guest state.
+    PauseFilterUnsupported,
 }
 
 /// Inputs for [`build_vmcb`]: a long-mode guest at CPL 0 with
@@ -1254,6 +1313,15 @@ pub struct GuestConfig {
     pub msrpm_pa: u64,
     pub npt: Option<NptRoot>,
     pub tsc_offset: u64,
+    /// PAUSE filter threshold (APM §15.5.1): 0 disables the
+    /// filter (PAUSE runs in hardware, the default); nonzero
+    /// intercepts PAUSE only after that many consecutive
+    /// PAUSE executions in a spin loop, so a contended guest
+    /// yields instead of burning its slice. Requires the
+    /// PauseFilter CPUID feature; the threshold value is
+    /// policy the caller owns (Linux KVM's ple_gap analogue),
+    /// never a default invented here.
+    pub pause_filter_thresh: u16,
 }
 
 /// The default intercept set: default-deny where the guest
@@ -1263,11 +1331,14 @@ pub struct GuestConfig {
 /// shutdown), and let ordinary guest execution (CR0/3/4
 /// writes, RDTSC, PAUSE, INVLPG) run in hardware.
 ///
-/// Word-5 feature intercepts (INVLPGB, INVPCID, bus-lock,
-/// idle-HLT) are deliberately not set: setting an intercept
-/// bit for a feature the CPU does not advertise risks invalid
-/// guest state, and the foundation caps do not decode those
-/// features yet. Remainder: decode + gate them.
+/// Word-5 feature intercepts: INVLPGB/MCOMMIT/TLBSYNC and
+/// INVPCID are set unconditionally (containment; guest CPUID
+/// claims none of them, so dispatch answers #UD/Unhandled).
+/// BUSLOCK and IDLE_HLT are feature intercepts and are only
+/// set by [`default_intercepts_for`] when the CPU advertises
+/// them (CPUID 0x8000000A EDX[29]/[30]): setting a feature
+/// intercept bit the CPU does not advertise risks invalid
+/// guest state (#3542).
 pub fn default_intercepts() -> [u32; 6] {
     let mut w = [0u32; 6];
     // CR8 is the guest TPR; emulate it, never let it reach
@@ -1323,6 +1394,11 @@ pub fn default_intercepts() -> [u32; 6] {
         // handler exists — containment first.
         intercept::INVLPGB,
         intercept::INVLPGB_ILLEGAL,
+        // INVPCID is not in the guest CPUID whitelist
+        // (leaf 7 EBX bit 10 stays clear in filter_cpuid),
+        // so a guest executing it gets the #UD an absent
+        // feature owes, never a host TLB invalidation.
+        intercept::INVPCID,
         intercept::MCOMMIT,
         intercept::TLBSYNC,
     ] {
@@ -1333,6 +1409,24 @@ pub fn default_intercepts() -> [u32; 6] {
     // MSRPM, where dispatch validates them. The trap exit
     // (0x08F) had no handler, so an early-boot EFER write
     // surfaced Unhandled instead of reaching that check.
+    w
+}
+
+/// [`default_intercepts`] plus the caps-gated word-5
+/// feature intercepts (#3542): BUSLOCK when the CPU
+/// advertises the bus-lock threshold intercept and
+/// IDLE_HLT when it advertises the idle-HLT intercept.
+/// Bus-lock exits surface Unhandled until a threshold
+/// policy exists (containment first, as INVLPGB);
+/// idle-HLT exits dispatch through the Hlt path.
+pub fn default_intercepts_for(caps: &SvmCaps) -> [u32; 6] {
+    let mut w = default_intercepts();
+    if caps.bus_lock_threshold {
+        intercept::set(&mut w, intercept::BUSLOCK);
+    }
+    if caps.idle_hlt {
+        intercept::set(&mut w, intercept::IDLE_HLT);
+    }
     w
 }
 
@@ -1414,6 +1508,9 @@ pub fn build_vmcb(vmcb: &mut Vmcb, caps: &SvmCaps, cfg: &GuestConfig) -> Result<
     if !page_aligned_nonzero(cfg.msrpm_pa) {
         return Err(BuildError::MsrpmMisaligned(cfg.msrpm_pa));
     }
+    if cfg.pause_filter_thresh != 0 && !caps.pause_filter {
+        return Err(BuildError::PauseFilterUnsupported);
+    }
     match (cfg.npt, caps.np) {
         (Some(_), false) => return Err(BuildError::NpUnsupported),
         (None, true) => return Err(BuildError::NptRequired),
@@ -1422,13 +1519,20 @@ pub fn build_vmcb(vmcb: &mut Vmcb, caps: &SvmCaps, cfg: &GuestConfig) -> Result<
 
     *vmcb = Vmcb::zeroed();
     let ctl = &mut vmcb.control;
-    ctl.intercepts = default_intercepts();
+    ctl.intercepts = default_intercepts_for(caps);
     ctl.iopm_base_pa = cfg.iopm_pa;
     ctl.msrpm_base_pa = cfg.msrpm_pa;
     ctl.tsc_offset = cfg.tsc_offset;
     ctl.guest_asid = cfg.asid;
     ctl.tlb_ctl = tlb_ctl::FLUSH_ALL_ASID;
     ctl.int_ctl = int_ctl::V_GIF;
+    if cfg.pause_filter_thresh != 0 {
+        let mut intercepts = ctl.intercepts;
+        intercept::set(&mut intercepts, intercept::PAUSE);
+        ctl.intercepts = intercepts;
+        ctl.pause_filter_thresh = cfg.pause_filter_thresh;
+        ctl.pause_filter_count = 0;
+    }
     if let Some(npt) = cfg.npt {
         ctl.misc_ctl = misc_ctl::NP_ENABLE;
         ctl.nested_cr3 = npt.pa();
@@ -1637,6 +1741,27 @@ pub enum VcpuState {
 /// state, and dispatch bookkeeping. The caller owns the
 /// VMCB page itself and passes `&mut Vmcb` to dispatch, so
 /// this struct never aliases it.
+/// KVM paravirt MSR values the guest registered
+/// (asm/kvm_para.h): bit 0 enables, the rest is the
+/// guest-physical address of the shared page. The virt
+/// layer syncs these in/out and produces the pages; this
+/// layer only accepts, validates and stores the writes.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PvMsrs {
+    pub wall_clock: u64,
+    pub system_time: u64,
+    pub wall_clock_new: u64,
+    pub system_time_new: u64,
+    pub steal_time: u64,
+    /// `MSR_KVM_POLL_CONTROL` (#4171): 1 = guest disabled
+    /// host halt polling, 0 = polling allowed. The host
+    /// never halt-polls (HLT blocks immediately), so the
+    /// disabled state is already the behaviour; the value
+    /// is stored so the guest's write is honoured and
+    /// reads back instead of #GPing.
+    pub poll_control: u64,
+}
+
 #[derive(Debug)]
 pub struct Vcpu {
     vmcb_pa: u64,
@@ -1645,13 +1770,33 @@ pub struct Vcpu {
     pub state: VcpuState,
     /// Guest CR8 (TPR), emulated; never reaches the host APIC.
     pub cr8: u64,
+    /// Guest IA32_TSC_AUX (32-bit): returned by intercepted
+    /// RDTSCP and RDMSR, set by WRMSR / `KVM_SET_MSRS`. The
+    /// host value (per-CPU id) never leaks to the guest.
+    pub tsc_aux: u32,
     /// Guest XCR0, validated on XSETBV against the host mask.
     pub guest_xcr0: u64,
+    /// Registered KVM paravirt pages (see [`PvMsrs`]).
+    pub pv_msrs: PvMsrs,
     pub exit_count: u64,
     nrip_save: bool,
     decode_assists: bool,
+    /// V_SPEC_CTRL present: guest SPEC_CTRL lives in the VMCB
+    /// save area and hardware swaps it around VMRUN.
+    v_spec_ctrl: bool,
+    /// Host IBPB (IA32_PRED_CMD) / L1D_FLUSH (IA32_FLUSH_CMD)
+    /// present at construction; guest writes to those
+    /// write-only MSRs issue the host barrier. Counters make
+    /// the emulation observable to fixtures (the barrier
+    /// itself has no readable state).
+    pred_cmd_ibpb: bool,
+    flush_cmd_l1d: bool,
+    pub ibpb_count: u64,
+    pub l1d_flush_count: u64,
     pending_io: Option<IoExit>,
     xsave: Option<XsaveAreas>,
+    /// This vCPU's name for the IBPB between vCPUs.
+    tag: VcpuTag,
 }
 
 impl Vcpu {
@@ -1679,12 +1824,20 @@ impl Vcpu {
             regs: GuestRegs::default(),
             state: VcpuState::Ready,
             cr8: 0,
+            tsc_aux: 0,
             guest_xcr0: 0b11, // x87 + SSE, the architectural minimum
+            pv_msrs: PvMsrs::default(),
             exit_count: 0,
             nrip_save: caps.nrip_save,
             decode_assists: caps.decode_assists,
+            v_spec_ctrl: caps.v_spec_ctrl,
+            pred_cmd_ibpb: crate::x86_64::spec_ctrl::features().ibpb,
+            flush_cmd_l1d: crate::x86_64::spec_ctrl::features().l1d_flush,
+            ibpb_count: 0,
+            l1d_flush_count: 0,
             pending_io: None,
             xsave,
+            tag: VcpuTag::allocate(),
         })
     }
 
@@ -1709,8 +1862,12 @@ impl Vcpu {
     /// the CPU from the HSAVE area; XSAVE state is swapped
     /// when areas were supplied; guest XCR0 is loaded and
     /// host XCR0 restored. DR0-DR3/DR5 are protected by the
-    /// DR intercepts, not swapped. SPEC_CTRL-class mitigation
-    /// MSRs are not yet swapped (see section header).
+    /// DR intercepts, not swapped. Guest SPEC_CTRL is swapped
+    /// by hardware through the VMCB field under V_SPEC_CTRL
+    /// (see section header). The speculation barriers are
+    /// `guest_spec::GuestEntry`'s: IBPB when this CPU ran another vCPU
+    /// last, and after the exit the return stack is filled and
+    /// legacy IBRS written again before host interrupts open.
     ///
     /// # Safety
     /// CPL 0, SVM enabled on this CPU via
@@ -1725,6 +1882,9 @@ impl Vcpu {
             return;
         }
         self.exit_count += 1;
+        // SAFETY: CPL 0 and pinned to this CPU per the caller
+        // contract; TSC_AUX is never swapped (RDTSCP exits).
+        let entry = unsafe { GuestEntry::begin(self.tag) };
         let mut host_xcr0 = 0u64;
         let xsave = self.xsave.filter(|x| x.host_mask != 0);
         if let Some(x) = xsave {
@@ -1741,9 +1901,9 @@ impl Vcpu {
         // SAFETY: VMCB/host-VMCB pages and enable state per
         // caller contract. The assembly saves/restores host
         // callee-saved registers itself, swaps guest GPRs
-        // through GuestRegs, and brackets VMRUN with
-        // CLGI/STGI so no host interrupt is recognized in the
-        // window where guest state is partially loaded.
+        // through GuestRegs, and clears GIF before VMRUN so no
+        // host interrupt is recognized in the window where
+        // guest state is partially loaded; STGI follows below.
         unsafe {
             core::arch::asm!(
                 "push rbx",
@@ -1752,11 +1912,12 @@ impl Vcpu {
                 "push r13",
                 "push r14",
                 "push r15",
+                "push rcx",
                 "push {regs}",
                 "push {vmcb}",
                 "push {host}",
                 // [rsp]=host_vmcb_pa, [rsp+8]=vmcb_pa,
-                // [rsp+16]=regs pointer.
+                // [rsp+16]=regs pointer, [rsp+24]=ENTER_* flags.
                 "mov rax, [rsp]",
                 "vmsave rax",
                 "mov r11, [rsp + 16]",
@@ -1779,12 +1940,19 @@ impl Vcpu {
                 "vmload rax",
                 "vmrun rax",
                 // #VMEXIT: host RAX/RSP/RIP restored from
-                // HSAVE, guest RAX saved into the VMCB.
+                // HSAVE, guest RAX saved into the VMCB. Fill
+                // the return stack before anything returns;
+                // the fence keeps a mispredicted skip from
+                // running on.
+                "test byte ptr [rsp + 24], {fill_rsb}",
+                "jz 2f",
+                fill_return_stack!("rax"),
+                "2:",
+                "lfence",
                 "mov rax, [rsp + 8]",
                 "vmsave rax",
                 "mov rax, [rsp]",
                 "vmload rax",
-                "stgi",
                 "mov rax, [rsp + 16]",
                 "mov [rax], rbx",
                 "mov [rax + 8], rcx",
@@ -1800,7 +1968,8 @@ impl Vcpu {
                 "mov [rax + 88], r13",
                 "mov [rax + 96], r14",
                 "mov [rax + 104], r15",
-                "add rsp, 24",
+                clear_guest_registers!(),
+                "add rsp, 32",
                 "pop r15",
                 "pop r14",
                 "pop r13",
@@ -1810,8 +1979,9 @@ impl Vcpu {
                 regs = in(reg) &mut self.regs as *mut GuestRegs,
                 vmcb = in(reg) self.vmcb_pa,
                 host = in(reg) self.host_vmcb_pa,
+                fill_rsb = const ENTER_FILL_RSB,
                 out("rax") _,
-                out("rcx") _,
+                inout("rcx") entry.asm_flags() => _,
                 out("rdx") _,
                 out("rsi") _,
                 out("rdi") _,
@@ -1821,6 +1991,13 @@ impl Vcpu {
                 out("r11") _,
             );
         }
+        // SAFETY: CPL 0, on the CPU `begin` ran on; GIF is clear.
+        unsafe { entry.finish() };
+        // SAFETY: SVM is enabled on this CPU per the caller
+        // contract; this ends the interrupt-free region the
+        // assembly opened with CLGI, with all host state it
+        // swapped restored.
+        unsafe { core::arch::asm!("stgi", options(nostack, preserves_flags)) };
         if let Some(x) = xsave {
             // SAFETY: mirror of the entry swap; guest XCR0 is
             // still loaded, so saving with it is exact.
@@ -2017,7 +2194,29 @@ pub fn filter_cpuid(leaf: u32, subleaf: u32, host: (u32, u32, u32, u32)) -> (u32
                 (1 << 0) | (1 << 3) | (1 << 5) | (1 << 8) | (1 << 18) | (1 << 19) | (1 << 29);
             (0, host.1 & ebx_mask, 0, 0)
         }
-        (0x4000_0000, _) => (0x4000_0000, 0x6672_614E, 0x004D_564B, 0),
+        // KVM hypervisor signature, matching the table the
+        // virt layer forces into SET_CPUID2: max leaf
+        // 0x40000001, "KVMKVMKVM\0\0\0" in EBX/ECX/EDX. The
+        // features leaf claims exactly the PV features the
+        // guest path honours end to end (#4155, #4171):
+        // kvmclock both generations + steal time +
+        // PV_TLB_FLUSH (steal-byte CAS) + the
+        // SEND_IPI/KICK_CPU hypercalls + POLL_CONTROL
+        // (MSR honoured; host never halt-polls), matching
+        // `KVM_FEATURES_IMPLEMENTED` in the virt layer.
+        // PV_EOI stays clear — no dispatch honours it.
+        (0x4000_0000, _) => (
+            0x4000_0001,
+            u32::from_le_bytes(*b"KVMK"),
+            u32::from_le_bytes(*b"VMKV"),
+            u32::from_le_bytes(*b"M\0\0\0"),
+        ),
+        (0x4000_0001, _) => (
+            (1 << 0) | (1 << 3) | (1 << 5) | (1 << 7) | (1 << 9) | (1 << 11) | (1 << 12),
+            0,
+            0,
+            0,
+        ),
         (0x8000_0000, _) => (0x8000_0008, AMD_EBX, AMD_ECX, AMD_EDX),
         (0x8000_0001, _) => {
             // ECX whitelist: LAHF/SAHF, LZCNT, PREFETCHW.
@@ -2031,9 +2230,19 @@ pub fn filter_cpuid(leaf: u32, subleaf: u32, host: (u32, u32, u32, u32)) -> (u32
             (0, 0, host.2 & ecx_mask, host.3 & edx_mask)
         }
         (0x8000_0008, _) => {
-            // Physical/virtual address sizes only; core count
-            // reads as one vCPU, feature EBX zeroed.
-            (host.0 & 0xFFFF, 0, 0, 0)
+            // Physical/virtual address sizes; core count
+            // reads as one vCPU. EBX carries only the AMD
+            // speculation bits dispatch honours — IBPB (12),
+            // IBRS (14), STIBP (15), SSBD (24), masked from
+            // the host (#3542; mirrors
+            // virt::vcpu::cpuid_mask::EXT8_EBX_SPEC). CLZERO,
+            // RDPRU and friends stay clear.
+            (
+                host.0 & 0xFFFF,
+                host.1 & ((1 << 12) | (1 << 14) | (1 << 15) | (1 << 24)),
+                0,
+                0,
+            )
         }
         // 0x8000_000A (SVM features) and everything else:
         // absent.
@@ -2147,14 +2356,14 @@ pub enum Exit {
     /// `Faulted`.
     NpfInMemslot(NpfExit),
     /// VMMCALL hypercall; RIP advanced. Number/args follow
-    /// the KVM convention (RAX, RBX, RCX, RDX) but no
-    /// hypercall numbers are assigned yet — the ABI lane
-    /// owns that table.
+    /// the KVM convention (RAX, RBX, RCX, RDX, RSI — arg3
+    /// carries the ICR word of `KVM_HC_SEND_IPI`, #4171).
     Hypercall {
         nr: u64,
         arg0: u64,
         arg1: u64,
         arg2: u64,
+        arg3: u64,
     },
     /// Triple fault. Terminal.
     Shutdown,
@@ -2254,6 +2463,12 @@ mod guest_msr {
     pub const SYSENTER_ESP: u32 = 0x0000_0175;
     pub const SYSENTER_EIP: u32 = 0x0000_0176;
     pub const PAT: u32 = 0x0000_0277;
+    /// IA32_SPEC_CTRL (IBRS/STIBP/SSBD).
+    pub const SPEC_CTRL: u32 = 0x0000_0048;
+    /// IA32_PRED_CMD (write-only; bit 0 = IBPB).
+    pub const PRED_CMD: u32 = 0x0000_0049;
+    /// IA32_FLUSH_CMD (write-only; bit 0 = L1D_FLUSH).
+    pub const FLUSH_CMD: u32 = 0x0000_010B;
     pub const EFER: u32 = 0xC000_0080;
     pub const STAR: u32 = 0xC000_0081;
     pub const LSTAR: u32 = 0xC000_0082;
@@ -2262,6 +2477,33 @@ mod guest_msr {
     pub const FS_BASE: u32 = 0xC000_0100;
     pub const GS_BASE: u32 = 0xC000_0101;
     pub const KERNEL_GS_BASE: u32 = 0xC000_0102;
+    pub const TSC_AUX: u32 = 0xC000_0103;
+    // KVM paravirt MSRs (asm/kvm_para.h).
+    pub const KVM_WALL_CLOCK: u32 = 0x0000_0011;
+    pub const KVM_SYSTEM_TIME: u32 = 0x0000_0012;
+    pub const KVM_WALL_CLOCK_NEW: u32 = 0x4B56_4D00;
+    pub const KVM_SYSTEM_TIME_NEW: u32 = 0x4B56_4D01;
+    pub const KVM_STEAL_TIME: u32 = 0x4B56_4D03;
+    pub const KVM_POLL_CONTROL: u32 = 0x4B56_4D05;
+}
+
+/// A paravirt page registration is acceptable when it
+/// disables the feature (bit 0 clear), or names a whole
+/// page inside writable guest RAM: page-aligned GPA, first
+/// and last byte both writable (so the page cannot straddle
+/// a slot edge into MMIO or a read-only slot). Anything
+/// else #GPs, as a write to a reserved MSR would — the
+/// guest must never be able to aim host page production at
+/// memory it does not own writable.
+fn pv_registration_ok(value: u64, writable_gpa: &dyn Fn(u64) -> bool) -> bool {
+    if value & 1 == 0 {
+        return true;
+    }
+    let gpa = value & !1;
+    gpa & 0xFFF == 0
+        && gpa
+            .checked_add(0xFFF)
+            .is_some_and(|last| writable_gpa(gpa) && writable_gpa(last))
 }
 
 /// Emulate one intercepted RDMSR/WRMSR against VMCB save
@@ -2271,7 +2513,12 @@ mod guest_msr {
 /// only on false (Linux injects the #GP and does not skip
 /// the instruction; skipping would make the handler's
 /// IRET resume after an access that never happened).
-fn emulate_msr(vmcb: &mut Vmcb, vcpu: &mut Vcpu, write: bool) -> bool {
+fn emulate_msr(
+    vmcb: &mut Vmcb,
+    vcpu: &mut Vcpu,
+    write: bool,
+    writable_gpa: &dyn Fn(u64) -> bool,
+) -> bool {
     let msr = vcpu.regs.rcx as u32;
     let value_in = (vcpu.regs.rdx << 32) | (vmcb.save.rax & 0xFFFF_FFFF);
     if !write {
@@ -2285,10 +2532,20 @@ fn emulate_msr(vmcb: &mut Vmcb, vcpu: &mut Vcpu, write: bool) -> bool {
             guest_msr::FS_BASE => Some(vmcb.save.fs.base),
             guest_msr::GS_BASE => Some(vmcb.save.gs.base),
             guest_msr::KERNEL_GS_BASE => Some(vmcb.save.kernel_gs_base),
+            guest_msr::TSC_AUX => Some(u64::from(vcpu.tsc_aux)),
             guest_msr::SYSENTER_CS => Some(vmcb.save.sysenter_cs),
             guest_msr::SYSENTER_ESP => Some(vmcb.save.sysenter_esp),
             guest_msr::SYSENTER_EIP => Some(vmcb.save.sysenter_eip),
             guest_msr::PAT => Some(vmcb.save.g_pat),
+            // Without V_SPEC_CTRL there is no guest SPEC_CTRL
+            // state to read; #GP like an absent MSR.
+            guest_msr::SPEC_CTRL if vcpu.v_spec_ctrl => Some(vmcb.save.spec_ctrl),
+            guest_msr::KVM_WALL_CLOCK => Some(vcpu.pv_msrs.wall_clock),
+            guest_msr::KVM_SYSTEM_TIME => Some(vcpu.pv_msrs.system_time),
+            guest_msr::KVM_WALL_CLOCK_NEW => Some(vcpu.pv_msrs.wall_clock_new),
+            guest_msr::KVM_SYSTEM_TIME_NEW => Some(vcpu.pv_msrs.system_time_new),
+            guest_msr::KVM_STEAL_TIME => Some(vcpu.pv_msrs.steal_time),
+            guest_msr::KVM_POLL_CONTROL => Some(vcpu.pv_msrs.poll_control),
             _ => None,
         };
         match read_value {
@@ -2346,6 +2603,12 @@ fn emulate_msr(vmcb: &mut Vmcb, vcpu: &mut Vcpu, write: bool) -> bool {
             vmcb.save.kernel_gs_base = value_in;
             true
         }
+        // TSC_AUX is 32-bit; a value with high bits set #GPs
+        // (Linux vmx guest MSR handling does the same).
+        guest_msr::TSC_AUX if value_in >> 32 == 0 => {
+            vcpu.tsc_aux = value_in as u32;
+            true
+        }
         guest_msr::SYSENTER_CS => {
             vmcb.save.sysenter_cs = value_in & 0xFFFF;
             true
@@ -2360,6 +2623,70 @@ fn emulate_msr(vmcb: &mut Vmcb, vcpu: &mut Vcpu, write: bool) -> bool {
         }
         guest_msr::PAT => {
             vmcb.save.g_pat = value_in;
+            true
+        }
+        // IBRS (bit 0), STIBP (bit 1), SSBD (bit 2) are the
+        // defined SPEC_CTRL bits; reserved bits #GP. The
+        // value lands in the VMCB field hardware loads on
+        // VMRUN under V_SPEC_CTRL, so the guest's mitigation
+        // state never touches the host MSR.
+        guest_msr::SPEC_CTRL if vcpu.v_spec_ctrl && value_in & !0b111 == 0 => {
+            vmcb.save.spec_ctrl = value_in;
+            true
+        }
+        // PRED_CMD / FLUSH_CMD are write-only command MSRs:
+        // bit 0 issues IBPB / L1D_FLUSH, every other bit is
+        // reserved (#GP), and reads fall through to the
+        // default-deny #GP. The barrier runs on the host CPU
+        // (Linux KVM does the same for guest IBPB/L1D flush:
+        // the predictor/L1 being flushed is the physical
+        // one the guest just ran on), gated on the host
+        // feature probed at construction; without it the
+        // MSR is absent and #GPs. A zero write is a no-op.
+        guest_msr::PRED_CMD if vcpu.pred_cmd_ibpb && value_in & !1 == 0 => {
+            if value_in & 1 != 0 {
+                // SAFETY: host IBPB present (probed feature);
+                // spec_ctrl::ibpb re-checks on this CPU.
+                unsafe { crate::x86_64::spec_ctrl::ibpb() };
+                vcpu.ibpb_count += 1;
+            }
+            true
+        }
+        guest_msr::FLUSH_CMD if vcpu.flush_cmd_l1d && value_in & !1 == 0 => {
+            if value_in & 1 != 0 {
+                // SAFETY: host L1D_FLUSH present (probed
+                // feature); spec_ctrl::l1d_flush re-checks.
+                unsafe { crate::x86_64::spec_ctrl::l1d_flush() };
+                vcpu.l1d_flush_count += 1;
+            }
+            true
+        }
+        guest_msr::KVM_WALL_CLOCK if pv_registration_ok(value_in, writable_gpa) => {
+            vcpu.pv_msrs.wall_clock = value_in;
+            true
+        }
+        guest_msr::KVM_SYSTEM_TIME if pv_registration_ok(value_in, writable_gpa) => {
+            vcpu.pv_msrs.system_time = value_in;
+            true
+        }
+        guest_msr::KVM_WALL_CLOCK_NEW if pv_registration_ok(value_in, writable_gpa) => {
+            vcpu.pv_msrs.wall_clock_new = value_in;
+            true
+        }
+        guest_msr::KVM_SYSTEM_TIME_NEW if pv_registration_ok(value_in, writable_gpa) => {
+            vcpu.pv_msrs.system_time_new = value_in;
+            true
+        }
+        guest_msr::KVM_STEAL_TIME if pv_registration_ok(value_in, writable_gpa) => {
+            vcpu.pv_msrs.steal_time = value_in;
+            true
+        }
+        // POLL_CONTROL is a flag, not a page registration:
+        // only bit 0 is defined (1 = disable halt polling),
+        // reserved bits #GP rather than being silently
+        // dropped.
+        guest_msr::KVM_POLL_CONTROL if value_in & !1 == 0 => {
+            vcpu.pv_msrs.poll_control = value_in;
             true
         }
         // Default-deny: denied writes (including TSC) and
@@ -2391,10 +2718,69 @@ pub fn dispatch_exit(vmcb: &mut Vmcb, vcpu: &mut Vcpu, memslot: &Memslot) -> Dis
 /// (`virt/src/backend.rs`) passes its registry lookup so an
 /// NPF in a hole between two slots is MMIO, never
 /// misclassified as an in-RAM fault by a bounding range.
+/// CPUID exits answer from the [`filter_cpuid`] policy only;
+/// a caller with a VMM-installed table wants
+/// [`dispatch_exit_with_cpuid`].
 pub fn dispatch_exit_with(
     vmcb: &mut Vmcb,
     vcpu: &mut Vcpu,
     in_memslot: &dyn Fn(u64) -> bool,
+) -> Dispatch {
+    dispatch_exit_with_cpuid(vmcb, vcpu, in_memslot, &|_, _| None)
+}
+
+/// [`dispatch_exit_with`] plus the VMM's installed CPUID
+/// table (`KVM_SET_CPUID2`, already filtered by the virt
+/// layer): `cpuid_table` answers a leaf/subleaf the table
+/// carries, and CPUID exits consult it first, falling back
+/// to the [`filter_cpuid`] policy for leaves the table does
+/// not carry — so a VMM that installs the
+/// `KVM_GET_SUPPORTED_CPUID` template, a subset of it, or
+/// nothing at all gets one coherent guest CPUID. Either
+/// way leaf 1 OSXSAVE (ECX.27) is patched at answer time to
+/// follow guest CR4.OSXSAVE, as Linux
+/// `kvm_update_cpuid_runtime` does: the bit means "the OS
+/// has enabled XSAVE", not a static feature.
+pub fn dispatch_exit_with_cpuid(
+    vmcb: &mut Vmcb,
+    vcpu: &mut Vcpu,
+    in_memslot: &dyn Fn(u64) -> bool,
+    cpuid_table: &dyn Fn(u32, u32) -> Option<(u32, u32, u32, u32)>,
+) -> Dispatch {
+    // Legacy predicate has no writability bit: RAM it names
+    // is treated writable for PV registration. Callers with
+    // read-only slots use [`dispatch_exit_full`].
+    dispatch_exit_full(
+        vmcb,
+        vcpu,
+        &|gpa| {
+            if in_memslot(gpa) {
+                GpaKind::Ram { writable: true }
+            } else {
+                GpaKind::Mmio
+            }
+        },
+        cpuid_table,
+    )
+}
+
+/// What backs a guest-physical address, for NPF
+/// classification and paravirt page registration.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GpaKind {
+    Mmio,
+    Ram { writable: bool },
+}
+
+/// [`dispatch_exit_with_cpuid`] with the full GPA
+/// classification: a read-only slot is RAM for NPF
+/// purposes but refuses PV page registration, since host
+/// production writes the page.
+pub fn dispatch_exit_full(
+    vmcb: &mut Vmcb,
+    vcpu: &mut Vcpu,
+    gpa_kind: &dyn Fn(u64) -> GpaKind,
+    cpuid_table: &dyn Fn(u32, u32) -> Option<(u32, u32, u32, u32)>,
 ) -> Dispatch {
     // Dispatch mutates VMCB state the guest resumes with
     // (WRMSR EFER/PAT and other save fields, event
@@ -2440,7 +2826,7 @@ pub fn dispatch_exit_with(
         }
     }
     match reason {
-        ExitReason::Hlt => {
+        ExitReason::Hlt | ExitReason::IdleHlt => {
             if !advance_rip(vmcb, vcpu, Some(1)) {
                 return Dispatch::Exit(Exit::Unhandled { reason, exit_code });
             }
@@ -2464,7 +2850,11 @@ pub fn dispatch_exit_with(
             // stale NPT leaf maps a page no slot owns.
             // All fault the vCPU for the VMM to reset,
             // rather than fabricating an MMIO exit.
-            if in_memslot(npf.gpa) || npf.reserved_bit || npf.insn_fetch || npf.present {
+            if gpa_kind(npf.gpa) != GpaKind::Mmio
+                || npf.reserved_bit
+                || npf.insn_fetch
+                || npf.present
+            {
                 vcpu.state = VcpuState::Faulted;
                 Dispatch::Exit(Exit::NpfInMemslot(npf))
             } else {
@@ -2474,10 +2864,25 @@ pub fn dispatch_exit_with(
         ExitReason::Cpuid => {
             let leaf = vmcb.save.rax as u32;
             let subleaf = vcpu.regs.rcx as u32;
-            // SAFETY: CPUID is unprivileged and defined for
-            // every leaf (unknown leaves return zeros/max).
-            let host = unsafe { cpuid(leaf, subleaf) };
-            let (eax, ebx, ecx, edx) = filter_cpuid(leaf, subleaf, host);
+            let (eax, ebx, mut ecx, edx) = match cpuid_table(leaf, subleaf) {
+                Some(answer) => answer,
+                None => {
+                    // SAFETY: CPUID is unprivileged and
+                    // defined for every leaf (unknown leaves
+                    // return zeros/max).
+                    let host = unsafe { cpuid(leaf, subleaf) };
+                    filter_cpuid(leaf, subleaf, host)
+                }
+            };
+            if leaf == 1 {
+                // OSXSAVE follows guest CR4.OSXSAVE (bit 18)
+                // and requires XSAVE (ECX.26) to be claimed.
+                if ecx & (1 << 26) != 0 && vmcb.save.cr4 & (1 << 18) != 0 {
+                    ecx |= 1 << 27;
+                } else {
+                    ecx &= !(1 << 27);
+                }
+            }
             vmcb.save.rax = u64::from(eax);
             vcpu.regs.rbx = u64::from(ebx);
             vcpu.regs.rcx = u64::from(ecx);
@@ -2490,7 +2895,9 @@ pub fn dispatch_exit_with(
         }
         ExitReason::Msr => {
             let write = info1 & 1 != 0;
-            if emulate_msr(vmcb, vcpu, write) {
+            if emulate_msr(vmcb, vcpu, write, &|gpa| {
+                gpa_kind(gpa) == GpaKind::Ram { writable: true }
+            }) {
                 // #GP injected: RIP stays on the MSR
                 // instruction (see emulate_msr).
                 return Dispatch::Reenter;
@@ -2507,6 +2914,7 @@ pub fn dispatch_exit_with(
                 arg0: vcpu.regs.rbx,
                 arg1: vcpu.regs.rcx,
                 arg2: vcpu.regs.rdx,
+                arg3: vcpu.regs.rsi,
             };
             if advance_rip(vmcb, vcpu, Some(3)) {
                 Dispatch::Exit(exit)
@@ -2570,7 +2978,7 @@ pub fn dispatch_exit_with(
             let tsc = crate::x86_64::tsc::rdtsc();
             vmcb.save.rax = tsc & 0xFFFF_FFFF;
             vcpu.regs.rdx = tsc >> 32;
-            vcpu.regs.rcx = 0; // TSC_AUX: vCPU 0
+            vcpu.regs.rcx = u64::from(vcpu.tsc_aux);
             if advance_rip(vmcb, vcpu, Some(3)) {
                 Dispatch::Reenter
             } else {
@@ -2618,6 +3026,7 @@ pub fn dispatch_exit_with(
         | ExitReason::ReadDr(_)
         | ExitReason::WriteDr(_)
         | ExitReason::Invlpg
+        | ExitReason::Invpcid
         | ExitReason::Monitor
         | ExitReason::Mwait
         | ExitReason::MwaitCond
@@ -2777,6 +3186,21 @@ pub mod tests {
         let w = default_intercepts();
         assert!(intercept::is_set(&w, intercept::RDPRU));
         assert!(intercept::is_set(&w, intercept::INVLPGB));
+        assert!(intercept::is_set(&w, intercept::INVPCID));
+        // Feature intercepts stay clear without the caps,
+        // and set with them (#3542 word-5 gate).
+        assert!(!intercept::is_set(&w, intercept::BUSLOCK));
+        assert!(!intercept::is_set(&w, intercept::IDLE_HLT));
+        let gated = default_intercepts_for(&SvmCaps {
+            bus_lock_threshold: true,
+            idle_hlt: true,
+            ..SvmCaps::default()
+        });
+        assert!(intercept::is_set(&gated, intercept::BUSLOCK));
+        assert!(intercept::is_set(&gated, intercept::IDLE_HLT));
+        assert_eq!(decode_exit(0x0A2), ExitReason::Invpcid);
+        assert_eq!(decode_exit(0x0A5), ExitReason::BusLock);
+        assert_eq!(decode_exit(0x0A6), ExitReason::IdleHlt);
         assert!(intercept::is_set(&w, intercept::MSR_PROT));
         assert!(!intercept::is_set(&w, intercept::TRAP_EFER_WRITE));
         assert_eq!(ExitReason::Npf.name(), "npf");
@@ -2798,6 +3222,26 @@ pub mod tests {
         assert!(!a.free(130)); // at hardware limit
         assert_eq!(a.alloc(), Some(1)); // lowest-first reuse
         assert_eq!(a.allocated_count(), 2);
+
+        // Recycling is reported and decides the entry flush:
+        // fresh ASID needs none, recycled flushes by ASID
+        // when supported and flush-all otherwise.
+        let mut r = AsidAllocator::<1>::new(4);
+        let first = r.alloc_grant().unwrap();
+        assert_eq!(first.asid, 1);
+        assert!(!first.recycled);
+        assert_eq!(first.tlb_ctl(true), tlb_ctl::DO_NOTHING);
+        assert_eq!(first.tlb_ctl(false), tlb_ctl::DO_NOTHING);
+        assert!(r.free(first.asid));
+        let recycled = r.alloc_grant().unwrap();
+        assert_eq!(recycled.asid, 1);
+        assert!(recycled.recycled);
+        assert_eq!(recycled.tlb_ctl(true), tlb_ctl::FLUSH_ASID);
+        assert_eq!(recycled.tlb_ctl(false), tlb_ctl::FLUSH_ALL_ASID);
+        // A never-used neighbour is still fresh.
+        let neighbour = r.alloc_grant().unwrap();
+        assert_eq!(neighbour.asid, 2);
+        assert!(!neighbour.recycled);
 
         // Exhaustion respects the partial final word.
         let mut b = AsidAllocator::<2>::new(65);
@@ -2904,6 +3348,7 @@ pub mod tests {
             msrpm_pa: 0x31_0000,
             npt: Some(npt),
             tsc_offset: 0,
+            pause_filter_thresh: 0,
         };
         let mut vmcb = Vmcb::zeroed();
         build_vmcb(&mut vmcb, &caps, &cfg).unwrap();
@@ -2983,6 +3428,7 @@ pub mod tests {
             msrpm_pa: 0x31_0000,
             npt: Some(NptRoot::new(0x20_0000).unwrap()),
             tsc_offset: 0,
+            pause_filter_thresh: 0,
         };
         let mut v = Vmcb::zeroed();
         assert_eq!(build_vmcb(&mut v, &caps, &bad), Err(BuildError::AsidZero));
@@ -3011,6 +3457,27 @@ pub mod tests {
         );
         assert!(NptRoot::new(0).is_err());
         assert!(NptRoot::new(0x1234).is_err());
+
+        // PAUSE filter: threshold without the CPUID feature
+        // refuses by name; with it, PAUSE intercepts and the
+        // threshold/count program; zero leaves PAUSE alone.
+        bad.npt = Some(NptRoot::new(0x20_0000).unwrap());
+        bad.pause_filter_thresh = 128;
+        assert_eq!(
+            build_vmcb(&mut v, &caps, &bad),
+            Err(BuildError::PauseFilterUnsupported)
+        );
+        let pf_caps = SvmCaps {
+            pause_filter: true,
+            ..caps
+        };
+        build_vmcb(&mut v, &pf_caps, &bad).unwrap();
+        let intercepts = v.control.intercepts;
+        assert!(intercept::is_set(&intercepts, intercept::PAUSE));
+        let pause_filter_thresh = v.control.pause_filter_thresh;
+        assert_eq!(pause_filter_thresh, 128);
+        let pause_filter_count = v.control.pause_filter_count;
+        assert_eq!(pause_filter_count, 0);
         TestResult::Pass
     }
 
@@ -3061,9 +3528,19 @@ pub mod tests {
         assert_eq!(ecx & (1 << 2), 0, "SVM hidden");
         assert_ne!(edx & (1 << 29), 0, "LM kept");
         assert_ne!(edx & (1 << 20), 0, "NX kept");
-        let (eax, _, ecx, _) = filter_cpuid(0x8000_0008, 0, host);
+        let (eax, ebx, ecx, _) = filter_cpuid(0x8000_0008, 0, host);
         assert_eq!(eax, 0x0F12);
         assert_eq!(ecx, 0, "one vCPU");
+        // Exactly the honoured speculation bits survive.
+        assert_eq!(ebx, (1 << 12) | (1 << 14) | (1 << 15) | (1 << 24));
+        // Hypervisor leaves: KVM signature, features leaf
+        // claiming kvmclock (both generations) + steal.
+        let (eax, ebx, ecx, edx) = filter_cpuid(0x4000_0000, 0, host);
+        assert_eq!(eax, 0x4000_0001);
+        assert_eq!(ebx, u32::from_le_bytes(*b"KVMK"));
+        assert_eq!(ecx, u32::from_le_bytes(*b"VMKV"));
+        assert_eq!(edx, u32::from_le_bytes(*b"M\0\0\0"));
+        assert_eq!(filter_cpuid(0x4000_0001, 0, host), (0x1aa9, 0, 0, 0));
         assert_eq!(filter_cpuid(0x1234_5678, 0, host), (0, 0, 0, 0));
         TestResult::Pass
     }
@@ -3117,6 +3594,39 @@ pub mod tests {
         assert_eq!(rax, 0);
         assert_eq!(rip, 0x5002);
 
+        // CPUID with an installed table: the table answer
+        // wins over the policy filter, and leaf 1 OSXSAVE
+        // follows guest CR4.OSXSAVE either way.
+        let table = |leaf: u32, _subleaf: u32| match leaf {
+            1 => Some((0x1234, 0, (1 << 26) | (1 << 27), 0)),
+            _ => None,
+        };
+        vmcb.control.exit_code = 0x072;
+        vmcb.save.rip = 0x6000;
+        vmcb.save.rax = 1;
+        vcpu.regs.rcx = 0;
+        vmcb.save.cr4 &= !(1 << 18);
+        assert_eq!(
+            dispatch_exit_with_cpuid(&mut vmcb, &mut vcpu, &|gpa| slot.contains(gpa), &table),
+            Dispatch::Reenter
+        );
+        let rax = vmcb.save.rax;
+        assert_eq!(rax, 0x1234, "table answer, not host filter");
+        assert_eq!(
+            vcpu.regs.rcx & (1 << 27),
+            0,
+            "OSXSAVE clear: CR4.OSXSAVE off"
+        );
+        vmcb.save.rip = 0x6000;
+        vmcb.save.rax = 1;
+        vcpu.regs.rcx = 0;
+        vmcb.save.cr4 |= 1 << 18;
+        assert_eq!(
+            dispatch_exit_with_cpuid(&mut vmcb, &mut vcpu, &|gpa| slot.contains(gpa), &table),
+            Dispatch::Reenter
+        );
+        assert_ne!(vcpu.regs.rcx & (1 << 27), 0, "OSXSAVE set: CR4.OSXSAVE on");
+
         // MSR allowlist: read EFER; denied MSR injects #GP.
         vmcb.control.exit_code = 0x07C;
         vmcb.control.exit_info_1 = 0; // read
@@ -3166,6 +3676,92 @@ pub mod tests {
         let inj = vmcb.control.event_inj;
         assert_eq!(inj & 0xFF, 13);
         vmcb.control.event_inj = 0;
+
+        // PV MSRs (#4155): registration inside the slot is
+        // stored and reads back; a page outside RAM, an
+        // unaligned page, and a page straddling the slot end
+        // all #GP and store nothing; disabling always works.
+        vmcb.control.exit_info_1 = 1; // write
+        vcpu.regs.rcx = u64::from(guest_msr::KVM_SYSTEM_TIME_NEW);
+        vmcb.save.rax = 0x8001;
+        vcpu.regs.rdx = 0;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        assert_eq!(vcpu.pv_msrs.system_time_new, 0x8001);
+        let inj = vmcb.control.event_inj;
+        assert_eq!(inj, 0);
+        vmcb.control.exit_info_1 = 0; // read back
+        vmcb.save.rax = 0;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        assert_eq!(vmcb.save.rax & 0xFFFF_FFFF, 0x8001);
+        vmcb.control.exit_info_1 = 1;
+        for bad in [0x1_0001u64, 0x8101] {
+            vmcb.save.rax = bad;
+            vcpu.regs.rdx = 0;
+            assert_eq!(
+                dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+                Dispatch::Reenter
+            );
+            let inj = vmcb.control.event_inj;
+            assert_eq!(inj & 0xFF, 13, "bad PV GPA {bad:#x}");
+            vmcb.control.event_inj = 0;
+            assert_eq!(vcpu.pv_msrs.system_time_new, 0x8001);
+        }
+        // POLL_CONTROL (#4171): 1 disables halt polling
+        // (already the host behaviour), reads back, 0
+        // re-allows it, reserved bits #GP and store
+        // nothing.
+        vcpu.regs.rcx = u64::from(guest_msr::KVM_POLL_CONTROL);
+        vmcb.save.rax = 1;
+        vcpu.regs.rdx = 0;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        assert_eq!(vcpu.pv_msrs.poll_control, 1);
+        let inj = vmcb.control.event_inj;
+        assert_eq!(inj, 0);
+        vmcb.control.exit_info_1 = 0; // read back
+        vmcb.save.rax = 0;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        assert_eq!(vmcb.save.rax & 0xFFFF_FFFF, 1);
+        vmcb.control.exit_info_1 = 1;
+        vmcb.save.rax = 2; // reserved bit
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        assert_eq!(vmcb.control.event_inj & 0xFF, 13);
+        vmcb.control.event_inj = 0;
+        assert_eq!(vcpu.pv_msrs.poll_control, 1);
+        vmcb.save.rax = 0;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        assert_eq!(vcpu.pv_msrs.poll_control, 0);
+
+        vcpu.regs.rcx = u64::from(guest_msr::KVM_STEAL_TIME);
+        vmcb.save.rax = 0x9001;
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        assert_eq!(vcpu.pv_msrs.steal_time, 0x9001);
+        vmcb.save.rax = 0; // disable
+        assert_eq!(
+            dispatch_exit(&mut vmcb, &mut vcpu, &slot),
+            Dispatch::Reenter
+        );
+        assert_eq!(vcpu.pv_msrs.steal_time, 0);
 
         // VMMCALL hypercall exit.
         vmcb.control.exit_code = 0x081;
@@ -3549,6 +4145,7 @@ pub mod tests {
             msrpm_pa,
             npt: Some(npt_root),
             tsc_offset: 0,
+            pause_filter_thresh: 0,
         };
         // SAFETY: exclusive test buffer, exactly one Vmcb.
         let vmcb = unsafe { &mut *(SVM_TEST_VMCB.ptr() as *mut Vmcb) };
@@ -3661,5 +4258,273 @@ pub mod tests {
     kernel_test_in!("arch/svm", smoke_svm_cpuid_filter_fixture);
     kernel_test_in!("arch/svm", smoke_svm_exit_dispatch_fixture);
     kernel_test_in!("arch/svm", smoke_svm_va_to_phys_fixture);
+
+    fn smoke_svm_spec_ctrl_fixture() -> TestResult {
+        let (mut vmcb, mut vcpu, _slot) = exec_vmcb();
+        // Without V_SPEC_CTRL both directions #GP.
+        vcpu.regs.rcx = u64::from(guest_msr::SPEC_CTRL);
+        vmcb.save.rax = 0b111;
+        vcpu.regs.rdx = 0;
+        if !emulate_msr(&mut vmcb, &mut vcpu, true, &|_| false)
+            || !emulate_msr(&mut vmcb, &mut vcpu, false, &|_| false)
+        {
+            return TestResult::Fail("SPEC_CTRL accepted without V_SPEC_CTRL");
+        }
+        // With the feature, IBRS|STIBP|SSBD lands in the VMCB
+        // field and reads back; reserved bits #GP.
+        vcpu.v_spec_ctrl = true;
+        vmcb.save.rax = 0b101;
+        if emulate_msr(&mut vmcb, &mut vcpu, true, &|_| false) || vmcb.save.spec_ctrl != 0b101 {
+            return TestResult::Fail("SPEC_CTRL write did not land in VMCB field");
+        }
+        vmcb.save.rax = 0;
+        if emulate_msr(&mut vmcb, &mut vcpu, false, &|_| false) || vmcb.save.rax != 0b101 {
+            return TestResult::Fail("SPEC_CTRL readback wrong");
+        }
+        vmcb.save.rax = 1 << 3;
+        if !emulate_msr(&mut vmcb, &mut vcpu, true, &|_| false) || vmcb.save.spec_ctrl != 0b101 {
+            return TestResult::Fail("SPEC_CTRL reserved bit accepted");
+        }
+        TestResult::Pass
+    }
+
+    kernel_test_in!("arch/svm", smoke_svm_spec_ctrl_fixture);
+
+    fn smoke_svm_pred_flush_cmd_fixture() -> TestResult {
+        let (mut vmcb, mut vcpu, _slot) = exec_vmcb();
+        // Without the host features both writes #GP.
+        vcpu.pred_cmd_ibpb = false;
+        vcpu.flush_cmd_l1d = false;
+        vcpu.regs.rdx = 0;
+        vmcb.save.rax = 1;
+        vcpu.regs.rcx = u64::from(guest_msr::PRED_CMD);
+        if !emulate_msr(&mut vmcb, &mut vcpu, true, &|_| false) {
+            return TestResult::Fail("PRED_CMD accepted without host IBPB");
+        }
+        vcpu.regs.rcx = u64::from(guest_msr::FLUSH_CMD);
+        if !emulate_msr(&mut vmcb, &mut vcpu, true, &|_| false) {
+            return TestResult::Fail("FLUSH_CMD accepted without host L1D_FLUSH");
+        }
+        // With the features: bit 0 counts one barrier each,
+        // a zero write is a no-op, reserved bits and reads
+        // #GP (write-only MSRs).
+        vcpu.pred_cmd_ibpb = true;
+        vcpu.flush_cmd_l1d = true;
+        vcpu.regs.rcx = u64::from(guest_msr::PRED_CMD);
+        if emulate_msr(&mut vmcb, &mut vcpu, true, &|_| false) || vcpu.ibpb_count != 1 {
+            return TestResult::Fail("PRED_CMD IBPB not issued");
+        }
+        vmcb.save.rax = 0;
+        if emulate_msr(&mut vmcb, &mut vcpu, true, &|_| false) || vcpu.ibpb_count != 1 {
+            return TestResult::Fail("PRED_CMD zero write not a no-op");
+        }
+        vmcb.save.rax = 1 << 1;
+        if !emulate_msr(&mut vmcb, &mut vcpu, true, &|_| false) || vcpu.ibpb_count != 1 {
+            return TestResult::Fail("PRED_CMD reserved bit accepted");
+        }
+        if !emulate_msr(&mut vmcb, &mut vcpu, false, &|_| false) {
+            return TestResult::Fail("PRED_CMD read accepted (write-only)");
+        }
+        vmcb.save.rax = 1;
+        vcpu.regs.rcx = u64::from(guest_msr::FLUSH_CMD);
+        if emulate_msr(&mut vmcb, &mut vcpu, true, &|_| false) || vcpu.l1d_flush_count != 1 {
+            return TestResult::Fail("FLUSH_CMD L1D_FLUSH not issued");
+        }
+        if !emulate_msr(&mut vmcb, &mut vcpu, false, &|_| false) {
+            return TestResult::Fail("FLUSH_CMD read accepted (write-only)");
+        }
+        TestResult::Pass
+    }
+
+    kernel_test_in!("arch/svm", smoke_svm_pred_flush_cmd_fixture);
     kernel_test_in!("arch/svm", smoke_svm_payload_guest_fixture);
+}
+
+/// SVM intercept-word decode + entry gate (#3542; AMD APM Vol.2
+/// §15.9 VMCB intercept fields): intercepts are five 32-bit words
+/// (CR, DR, exceptions, misc1, misc2). Decoding an exit's
+/// EXITCODE against the words that were armed decides whether the
+/// exit was expected (host handles) or a hardware inconsistency.
+/// Word-5 feature intercepts (AVIC, x2APIC, etc.) are gated on
+/// CPUID Fn8000_000A EDX feature bits.
+pub const SVM_INTERCEPT_CR_BASE: u32 = 0x000;
+pub const SVM_INTERCEPT_DR_BASE: u32 = 0x020;
+pub const SVM_INTERCEPT_EXCEPTION_BASE: u32 = 0x040;
+pub const SVM_INTERCEPT_MISC1_BASE: u32 = 0x060;
+pub const SVM_INTERCEPT_MISC2_BASE: u32 = 0x080;
+pub const SVM_EXIT_VMEXIT: u32 = 0x400;
+pub const SVM_EXIT_NPF: u32 = 0x400;
+pub const SVM_EXIT_INVALID: u64 = u64::MAX;
+
+/// Misc1 intercept bits (APM Table 15-9).
+pub const SVM_MISC1_INTR: u32 = 1 << 0;
+pub const SVM_MISC1_NMI: u32 = 1 << 1;
+pub const SVM_MISC1_SMI: u32 = 1 << 2;
+pub const SVM_MISC1_INIT: u32 = 1 << 3;
+pub const SVM_MISC1_VINTR: u32 = 1 << 4;
+pub const SVM_MISC1_CR0_SEL_WRITE: u32 = 1 << 5;
+pub const SVM_MISC1_IDTR_READ: u32 = 1 << 6;
+pub const SVM_MISC1_GDTR_READ: u32 = 1 << 7;
+pub const SVM_MISC1_LDTR_READ: u32 = 1 << 8;
+pub const SVM_MISC1_TR_READ: u32 = 1 << 9;
+pub const SVM_MISC1_IDTR_WRITE: u32 = 1 << 10;
+pub const SVM_MISC1_GDTR_WRITE: u32 = 1 << 11;
+pub const SVM_MISC1_LDTR_WRITE: u32 = 1 << 12;
+pub const SVM_MISC1_TR_WRITE: u32 = 1 << 13;
+pub const SVM_MISC1_RDTSC: u32 = 1 << 14;
+pub const SVM_MISC1_RDPMC: u32 = 1 << 15;
+pub const SVM_MISC1_PUSHF: u32 = 1 << 16;
+pub const SVM_MISC1_POPF: u32 = 1 << 17;
+pub const SVM_MISC1_CPUID: u32 = 1 << 18;
+pub const SVM_MISC1_RSM: u32 = 1 << 19;
+pub const SVM_MISC1_IRET: u32 = 1 << 20;
+pub const SVM_MISC1_SWINT: u32 = 1 << 21;
+pub const SVM_MISC1_INVD: u32 = 1 << 22;
+pub const SVM_MISC1_PAUSE: u32 = 1 << 23;
+pub const SVM_MISC1_HLT: u32 = 1 << 24;
+pub const SVM_MISC1_INVLPG: u32 = 1 << 25;
+pub const SVM_MISC1_INVLPGA: u32 = 1 << 26;
+pub const SVM_MISC1_IOIO: u32 = 1 << 27;
+pub const SVM_MISC1_MSR: u32 = 1 << 28;
+pub const SVM_MISC1_TASK_SWITCH: u32 = 1 << 29;
+pub const SVM_MISC1_FERR_FREEZE: u32 = 1 << 30;
+pub const SVM_MISC1_SHUTDOWN: u32 = 1 << 31;
+
+/// Misc2 intercept bits.
+pub const SVM_MISC2_VMRUN: u32 = 1 << 0;
+pub const SVM_MISC2_VMMCALL: u32 = 1 << 1;
+pub const SVM_MISC2_VMLOAD: u32 = 1 << 2;
+pub const SVM_MISC2_VMSAVE: u32 = 1 << 3;
+pub const SVM_MISC2_STGI: u32 = 1 << 4;
+pub const SVM_MISC2_CLGI: u32 = 1 << 5;
+pub const SVM_MISC2_SKINIT: u32 = 1 << 6;
+pub const SVM_MISC2_RDTSCP: u32 = 1 << 7;
+pub const SVM_MISC2_ICEBP: u32 = 1 << 8;
+pub const SVM_MISC2_WBINVD: u32 = 1 << 9;
+pub const SVM_MISC2_MONITOR: u32 = 1 << 10;
+pub const SVM_MISC2_MWAIT: u32 = 1 << 11;
+pub const SVM_MISC2_MWAIT_CONDITIONAL: u32 = 1 << 12;
+pub const SVM_MISC2_XSETBV: u32 = 1 << 13;
+pub const SVM_MISC2_RDPRU: u32 = 1 << 14;
+pub const SVM_MISC2_EFER_WRITE_TRAP: u32 = 1 << 15;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SvmIntercepts {
+    pub cr: u32,
+    pub dr: u32,
+    pub exceptions: u32,
+    pub misc1: u32,
+    pub misc2: u32,
+}
+
+/// EXITCODE for an intercept: base + bit index. CR reads are bits
+/// 0..15, CR writes 16..31 (same for DR).
+pub const fn svm_exitcode_cr(cr: u32, write: bool) -> u32 {
+    SVM_INTERCEPT_CR_BASE + cr + if write { 16 } else { 0 }
+}
+
+pub const fn svm_exitcode_exception(vector: u32) -> u32 {
+    SVM_INTERCEPT_EXCEPTION_BASE + vector
+}
+
+/// Whether an exitcode corresponds to an armed intercept bit.
+/// NPF (0x400) and invalid (-1) are not intercept-word exits.
+pub fn svm_exit_was_armed(intercepts: SvmIntercepts, exitcode: u64) -> bool {
+    if exitcode > u64::from(u32::MAX) {
+        return false;
+    }
+    let code = exitcode as u32;
+    let (word, bit) = match code {
+        0x000..=0x01F => (intercepts.cr, code),
+        0x020..=0x03F => (intercepts.dr, code - 0x020),
+        0x040..=0x05F => (intercepts.exceptions, code - 0x040),
+        0x060..=0x07F => (intercepts.misc1, code - 0x060),
+        0x080..=0x09F => (intercepts.misc2, code - 0x080),
+        _ => return false,
+    };
+    word & (1u32 << bit) != 0
+}
+
+/// Minimum intercept set for a Linux guest: CPUID, MSR, IOIO, HLT,
+/// shutdown, VMMCALL, and CR0/CR3/CR4 writes. Anything less lets
+/// the guest reprogram the host's view of the machine.
+pub fn svm_minimum_intercepts() -> SvmIntercepts {
+    SvmIntercepts {
+        cr: (1 << 16) | (1 << (16 + 3)) | (1 << (16 + 4)),
+        dr: 0,
+        exceptions: 0,
+        misc1: SVM_MISC1_CPUID
+            | SVM_MISC1_MSR
+            | SVM_MISC1_IOIO
+            | SVM_MISC1_HLT
+            | SVM_MISC1_SHUTDOWN
+            | SVM_MISC1_INVLPG,
+        misc2: SVM_MISC2_VMMCALL | SVM_MISC2_VMRUN,
+    }
+}
+
+/// Feature-intercept gate (word 5 / Fn8000_000A EDX): AVIC, x2APIC
+/// virtualisation, and guest-mode execute trap may only be armed
+/// when the CPU advertises them.
+pub const SVM_FEATURE_NP: u32 = 1 << 0;
+pub const SVM_FEATURE_LBR_VIRT: u32 = 1 << 1;
+pub const SVM_FEATURE_SVML: u32 = 1 << 2;
+pub const SVM_FEATURE_NRIPS: u32 = 1 << 3;
+pub const SVM_FEATURE_TSC_RATE_MSR: u32 = 1 << 4;
+pub const SVM_FEATURE_VMCB_CLEAN: u32 = 1 << 5;
+pub const SVM_FEATURE_FLUSH_BY_ASID: u32 = 1 << 6;
+pub const SVM_FEATURE_DECODE_ASSISTS: u32 = 1 << 7;
+pub const SVM_FEATURE_PAUSE_FILTER: u32 = 1 << 10;
+pub const SVM_FEATURE_PAUSE_FILTER_THRESHOLD: u32 = 1 << 12;
+pub const SVM_FEATURE_AVIC: u32 = 1 << 13;
+pub const SVM_FEATURE_VMSAVE_VIRT: u32 = 1 << 15;
+pub const SVM_FEATURE_GMET: u32 = 1 << 17;
+pub const SVM_FEATURE_X2APIC_VIRT: u32 = 1 << 18;
+
+pub const fn svm_feature_admissible(cpuid_edx: u32, feature: u32) -> bool {
+    cpuid_edx & feature == feature
+}
+
+#[cfg(test)]
+mod wave3_svm_intercept_tests {
+    use super::*;
+
+    #[test]
+    fn exitcode_layout() {
+        assert_eq!(svm_exitcode_cr(0, false), 0);
+        assert_eq!(svm_exitcode_cr(3, true), 19);
+        assert_eq!(svm_exitcode_exception(14), 0x040 + 14);
+    }
+
+    #[test]
+    fn armed_check() {
+        let intercepts = svm_minimum_intercepts();
+        // CPUID exit = misc1 base + bit 18.
+        assert!(svm_exit_was_armed(
+            intercepts,
+            u64::from(SVM_INTERCEPT_MISC1_BASE + 18)
+        ));
+        // RDTSC not armed in the minimum set.
+        assert!(!svm_exit_was_armed(
+            intercepts,
+            u64::from(SVM_INTERCEPT_MISC1_BASE + 14)
+        ));
+        // NPF is not an intercept-word exit.
+        assert!(!svm_exit_was_armed(intercepts, 0x400));
+    }
+
+    #[test]
+    fn minimum_set_covers_guest_control() {
+        let intercepts = svm_minimum_intercepts();
+        assert_ne!(intercepts.misc1 & SVM_MISC1_MSR, 0);
+        assert_ne!(intercepts.misc1 & SVM_MISC1_IOIO, 0);
+        assert_ne!(intercepts.misc2 & SVM_MISC2_VMMCALL, 0);
+    }
+
+    #[test]
+    fn feature_gate() {
+        let edx = SVM_FEATURE_NP | SVM_FEATURE_AVIC;
+        assert!(svm_feature_admissible(edx, SVM_FEATURE_AVIC));
+        assert!(!svm_feature_admissible(edx, SVM_FEATURE_X2APIC_VIRT));
+    }
 }

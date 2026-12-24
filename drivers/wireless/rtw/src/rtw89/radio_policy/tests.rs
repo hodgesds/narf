@@ -45,6 +45,7 @@ fn domain() -> narf_wireless::reg::RegulatoryDomain {
             max_bandwidth_mhz: 20,
             max_power_dbm: 20,
             flags: narf_wireless::reg::RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }
@@ -163,6 +164,7 @@ fn smoke_rtw89_b_full_radio_all_emission_peaks_obey_every_current_rule() -> Test
                 max_bandwidth_mhz: 20,
                 max_power_dbm: 10,
                 flags: narf_wireless::reg::RegFlags::empty(),
+                dfs_cac_ms: 0,
             }),
         }
         if cal.check(&d) != Err(Error::Policy) {
@@ -1269,6 +1271,7 @@ fn smoke_rtw89_b_5ghz_channel_record_admits_passive_dfs_host_span() -> TestResul
         max_bandwidth_mhz: 80,
         max_power_dbm: 20,
         flags,
+        dfs_cac_ms: 0,
     };
     let mut open = domain();
     open.rules.push(rule(5170, 5250, RegFlags::empty()));

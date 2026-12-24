@@ -42,7 +42,7 @@ use alloc::vec::Vec;
 use narf_block::BlockDevice;
 use narf_filesystem::FsError;
 
-use super::fat::{parse_entry, write_entry, FatEntry};
+use super::fat::{parse_entry, write_entry, FatEntry, VolumeState};
 use super::volume::FatVolume;
 use super::FatVersion;
 
@@ -252,9 +252,10 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         (FAT_START_ENT..self.max_cluster()).contains(&cluster)
     }
 
-    /// LBA one past the primary FAT.
+    /// LBA one past the FAT copy in use (the active copy when
+    /// mirroring is disabled, else the primary).
     fn fat_end(&self) -> u64 {
-        u64::from(self.bpb.rsvd_sec_cnt) + u64::from(self.bpb.fat_size(self.fat32_ext.as_ref()))
+        u64::from(self.fat_start_sector()) + u64::from(self.bpb.fat_size(self.fat32_ext.as_ref()))
     }
 
     fn eoc(&self) -> u32 {
@@ -434,18 +435,56 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
     pub async fn free_chain(&self, start: u32) -> Result<(), FsError> {
         let mut st = self.fat.lock().await;
         let mut cluster = start;
+        let mut freed: Vec<u32> = Vec::new();
         while self.valid_entry(cluster) {
             match self.ent_get(&mut st, cluster, WALK_READAHEAD_BYTES).await? {
                 FatEntry::Next(next) => {
                     self.ent_put(&mut st, cluster, 0).await?;
+                    freed.push(cluster);
                     cluster = next;
                 }
                 FatEntry::EndOfChain => {
                     self.ent_put(&mut st, cluster, 0).await?;
+                    freed.push(cluster);
                     break;
                 }
                 _ => break,
             }
+        }
+        // `discard` mount option: hand the freed clusters back to
+        // the device (Linux `fat_free_clusters` -> discard of the
+        // freed run). Write the FAT back first, so a power cut
+        // cannot leave the on-disk FAT still linking clusters
+        // whose contents were already discarded; then coalesce
+        // consecutive clusters into single discard ranges. The
+        // fat mutex is dropped before the device requests.
+        if self.opts.discard && !freed.is_empty() {
+            self.writeback_locked(&mut st).await?;
+            drop(st);
+            freed.sort_unstable();
+            let sec_per_clus = u64::from(self.bpb.sec_per_clus);
+            let mut run_start = freed[0];
+            let mut prev = freed[0];
+            for &cluster in &freed[1..] {
+                if cluster == prev + 1 {
+                    prev = cluster;
+                    continue;
+                }
+                self.device
+                    .discard(narf_block::LbaRange {
+                        start: u64::from(self.first_sector_of_cluster(run_start)),
+                        blocks: u64::from(prev - run_start + 1) * sec_per_clus,
+                    })
+                    .await;
+                run_start = cluster;
+                prev = cluster;
+            }
+            self.device
+                .discard(narf_block::LbaRange {
+                    start: u64::from(self.first_sector_of_cluster(run_start)),
+                    blocks: u64::from(prev - run_start + 1) * sec_per_clus,
+                })
+                .await;
         }
         Ok(())
     }
@@ -477,7 +516,9 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
 
     /// Write every dirty FAT sector to every FAT copy (`fat_mirror_bhs`
     /// plus the buffer write-back), consecutive sectors as one request per
-    /// copy. The primary copy is written before the backups.
+    /// copy. The primary copy is written before the backups. With
+    /// `BPB_ExtFlags` mirroring disabled, only the active copy is
+    /// written.
     pub async fn writeback_fat(&self) -> Result<(), FsError> {
         let mut st = self.fat.lock().await;
         self.writeback_locked(&mut st).await
@@ -490,8 +531,17 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         let lbs = self.bpb.bytes_per_sec as usize;
         let max_sectors = (self.max_io_bytes().await / lbs).max(1);
         let fat_sz = u64::from(self.bpb.fat_size(self.fat32_ext.as_ref()));
+        // With mirroring disabled the cached sectors already
+        // name the active copy: write them there only and leave
+        // the stale mirrors untouched, as Linux does. Otherwise
+        // mirror to every copy, primary first.
+        let copies = if self.fat_mirroring_disabled() {
+            1
+        } else {
+            u64::from(self.bpb.num_fats)
+        };
         for (lba, bytes, _) in st.cache.dirty_runs(max_sectors) {
-            for copy in 0..u64::from(self.bpb.num_fats) {
+            for copy in 0..copies {
                 self.write_run(lba + copy * fat_sz, &bytes).await?;
             }
             for (i, sector) in bytes.chunks_exact(lbs).enumerate() {
@@ -516,24 +566,88 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
                 return Ok(());
             }
             st.fsinfo_dirty = false;
-            // Only a count established on this mount is exact. An
-            // FSInfo hint adjusted by allocations since mount can
-            // perpetuate a stale wrong count forever (#3687); write
-            // FATGEN's 0xFFFFFFFF "unknown" instead.
-            (
-                if st.free_valid {
-                    st.free_clusters
-                } else {
-                    Some(u32::MAX)
-                },
-                st.prev_free,
-            )
+            // Linux `fat_clusters_flush` writes `sbi->free_clusters`
+            // as kept: seeded from FSInfo's hint at mount (when it
+            // passed `fat_fill_super`'s range check) and adjusted by
+            // every allocation and free since, or -1 when the hint
+            // was unusable, which lands on disk as FATGEN's
+            // 0xFFFFFFFF "unknown". Writing "unknown" for a merely
+            // unrecounted hint threw away a count the allocator had
+            // kept exact relative to the hint, and every sync then
+            // reported the volume's free space as unknown.
+            (Some(st.free_clusters.unwrap_or(u32::MAX)), st.prev_free)
         };
         let result = self.patch_fsinfo(lba, free, next).await;
         if result.is_err() {
             self.fat.lock().await.fsinfo_dirty = true;
         }
         result
+    }
+
+    /// Write FAT[1]'s volume-state bits (#3687, Linux
+    /// `fat_set_state`): `clean` is the clean-shutdown bit, the
+    /// hard-error bit follows the volume's recorded error state.
+    /// The cached first FAT sector is patched in place when
+    /// resident — otherwise a later write-back of that sector
+    /// would resurrect the stale bits — and the sector is written
+    /// to every FAT copy the volume maintains (the active copy
+    /// only when mirroring is disabled).
+    pub(crate) async fn write_volume_state(&self, clean: bool) -> Result<(), FsError> {
+        let lbs = self.bpb.bytes_per_sec as usize;
+        let lba = u64::from(self.fat_start_sector());
+        let state = VolumeState {
+            clean_shutdown: clean,
+            hard_error: self.hard_error.load(core::sync::atomic::Ordering::Acquire),
+        };
+        let patch = |sector: &mut [u8]| {
+            let raw = match self.version {
+                FatVersion::Fat12 => return,
+                FatVersion::Fat16 => u32::from(u16::from_le_bytes([sector[2], sector[3]])),
+                FatVersion::Fat32 => {
+                    u32::from_le_bytes([sector[4], sector[5], sector[6], sector[7]])
+                }
+            };
+            let Some(applied) = state.apply_to_entry1(self.version, raw) else {
+                return;
+            };
+            match self.version {
+                FatVersion::Fat12 => {}
+                FatVersion::Fat16 => sector[2..4].copy_from_slice(&(applied as u16).to_le_bytes()),
+                FatVersion::Fat32 => sector[4..8].copy_from_slice(&applied.to_le_bytes()),
+            }
+        };
+        let bytes = {
+            let mut st = self.fat.lock().await;
+            match st.cache.get_mut(lba) {
+                Some(sector) => {
+                    patch(sector);
+                    sector.to_vec()
+                }
+                None => {
+                    drop(st);
+                    let mut sector = vec![0u8; lbs];
+                    self.read_sector(lba, &mut sector).await?;
+                    patch(&mut sector);
+                    sector
+                }
+            }
+        };
+        let fat_sz = u64::from(self.bpb.fat_size(self.fat32_ext.as_ref()));
+        let copies = if self.fat_mirroring_disabled() {
+            1
+        } else {
+            u64::from(self.bpb.num_fats)
+        };
+        for copy in 0..copies {
+            self.write_sector_raw(lba + copy * fat_sz, &bytes).await?;
+        }
+        // The patched cached sector is now on every copy, so it is
+        // clean: leaving it dirty made the next FAT write-back
+        // rewrite the same sector to every copy again (an overwrite
+        // with no allocation issued four FAT writes). A sector
+        // changed again in the meantime stays dirty.
+        self.fat.lock().await.cache.mark_clean_if(lba, &bytes);
+        Ok(())
     }
 
     async fn patch_fsinfo(&self, lba: u64, free: Option<u32>, next: u32) -> Result<(), FsError> {
@@ -556,5 +670,192 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         }
         sector[492..496].copy_from_slice(&next.to_le_bytes());
         self.write_sector(lba, &sector).await
+    }
+}
+
+/// FAT cluster-chain classification (FATGEN103 §4, Linux `fat_ent_read` /
+/// `fat_get_cluster`): the value stored in a FAT entry for the current
+/// cluster decides whether the chain continues, ends, or is corrupt.
+/// Power-off safety (#3687) depends on never following a torn chain
+/// forever: a cycle or an out-of-range link must stop the walk with a
+/// named error instead of looping or reading outside the volume.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FatChainStep {
+    /// Link to the next cluster (2..=max_cluster).
+    Next(u32),
+    /// End-of-chain marker (>= EOC threshold for the FAT width).
+    End,
+    /// Bad-cluster marker (0xFFF7 / 0x0FFFFFF7): chain is damaged.
+    Bad,
+    /// Free entry (0) inside a live chain: torn allocation.
+    FreeInChain,
+    /// Reserved / out-of-range link (1, or beyond the volume).
+    Corrupt(u32),
+}
+
+/// EOC threshold and bad-cluster value per FAT width (12/16/32).
+#[cfg(test)]
+pub const fn fat_chain_thresholds(fat_bits: u32) -> Option<(u32, u32)> {
+    match fat_bits {
+        12 => Some((0x0FF8, 0x0FF7)),
+        16 => Some((0xFFF8, 0xFFF7)),
+        32 => Some((0x0FFF_FFF8, 0x0FFF_FFF7)),
+        _ => None,
+    }
+}
+
+/// Classify one FAT entry value. `max_cluster` is the highest valid data
+/// cluster number on the volume (`count_of_clusters + 1`); links above it
+/// that are not EOC/bad markers are corruption, as Linux treats them in
+/// `fat_chain_add`/`fat_ent_read` bounds checks.
+#[cfg(test)]
+pub fn fat_chain_step(fat_bits: u32, entry: u32, max_cluster: u32) -> FatChainStep {
+    let Some((eoc, bad)) = fat_chain_thresholds(fat_bits) else {
+        return FatChainStep::Corrupt(entry);
+    };
+    let mask = if fat_bits == 32 {
+        0x0FFF_FFFF
+    } else {
+        (1u32 << fat_bits) - 1
+    };
+    let entry = entry & mask;
+    if entry >= eoc {
+        FatChainStep::End
+    } else if entry == bad {
+        FatChainStep::Bad
+    } else if entry == 0 {
+        FatChainStep::FreeInChain
+    } else if entry == 1 || entry > max_cluster {
+        FatChainStep::Corrupt(entry)
+    } else {
+        FatChainStep::Next(entry)
+    }
+}
+
+/// Whole-chain walk budget: a valid chain can visit each data cluster at
+/// most once, so `count_of_clusters` steps is the hard bound. Exceeding
+/// it proves a cycle (the classic torn-FAT power-off artefact) without
+/// needing a visited set.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FatChainWalk {
+    pub budget: u32,
+    pub visited: u32,
+    pub last: u32,
+}
+
+#[cfg(test)]
+impl FatChainWalk {
+    pub const fn new(start_cluster: u32, count_of_clusters: u32) -> Self {
+        Self {
+            budget: count_of_clusters,
+            visited: 0,
+            last: start_cluster,
+        }
+    }
+
+    /// Record arriving at `cluster`; `Err(())` when the budget is spent,
+    /// which the caller reports as a cyclic chain rather than looping.
+    pub fn arrive(&mut self, cluster: u32) -> Result<(), ()> {
+        if self.visited >= self.budget {
+            return Err(());
+        }
+        self.visited += 1;
+        self.last = cluster;
+        Ok(())
+    }
+
+    pub const fn remaining(&self) -> u32 {
+        self.budget - self.visited
+    }
+}
+
+/// Byte length a chain of `clusters` clusters covers, capped at the file
+/// size Linux reports: a chain longer than the directory entry claims is
+/// truncated to `file_size`, a shorter one is a short read (torn write).
+#[cfg(test)]
+pub fn fat_chain_bytes(clusters: u32, cluster_bytes: u32, file_size: u64) -> u64 {
+    let covered = u64::from(clusters) * u64::from(cluster_bytes);
+    covered.min(file_size)
+}
+
+/// Whether a chain length is consistent with `file_size`: Linux
+/// `fat_calc_dir_size`/truncate paths expect
+/// `ceil(file_size / cluster_bytes)` clusters (0 for an empty file,
+/// whose start cluster must also be 0).
+#[cfg(test)]
+pub fn fat_chain_len_consistent(clusters: u32, cluster_bytes: u32, file_size: u64) -> bool {
+    if cluster_bytes == 0 {
+        return false;
+    }
+    if file_size == 0 {
+        return clusters == 0;
+    }
+    let want = file_size.div_ceil(u64::from(cluster_bytes));
+    u64::from(clusters) == want
+}
+
+#[cfg(test)]
+mod wave3_fat_chain_tests {
+    use super::*;
+
+    #[test]
+    fn thresholds_per_width() {
+        assert_eq!(fat_chain_thresholds(12), Some((0x0FF8, 0x0FF7)));
+        assert_eq!(fat_chain_thresholds(16), Some((0xFFF8, 0xFFF7)));
+        assert_eq!(fat_chain_thresholds(32), Some((0x0FFF_FFF8, 0x0FFF_FFF7)));
+        assert_eq!(fat_chain_thresholds(24), None);
+    }
+
+    #[test]
+    fn step_classification_fat32() {
+        let max = 100_000;
+        assert_eq!(fat_chain_step(32, 2, max), FatChainStep::Next(2));
+        assert_eq!(fat_chain_step(32, max, max), FatChainStep::Next(max));
+        assert_eq!(fat_chain_step(32, 0x0FFF_FFFF, max), FatChainStep::End);
+        assert_eq!(fat_chain_step(32, 0x0FFF_FFF8, max), FatChainStep::End);
+        assert_eq!(fat_chain_step(32, 0x0FFF_FFF7, max), FatChainStep::Bad);
+        assert_eq!(fat_chain_step(32, 0, max), FatChainStep::FreeInChain);
+        assert_eq!(fat_chain_step(32, 1, max), FatChainStep::Corrupt(1));
+        assert_eq!(
+            fat_chain_step(32, max + 1, max),
+            FatChainStep::Corrupt(max + 1)
+        );
+        // Reserved high nibble is masked, as Linux masks FAT32 entries.
+        assert_eq!(fat_chain_step(32, 0xF000_0005, max), FatChainStep::Next(5));
+    }
+
+    #[test]
+    fn step_classification_fat16_and_12() {
+        assert_eq!(fat_chain_step(16, 0xFFFF, 40_000), FatChainStep::End);
+        assert_eq!(fat_chain_step(16, 0xFFF7, 40_000), FatChainStep::Bad);
+        assert_eq!(fat_chain_step(12, 0x0FF8, 4_000), FatChainStep::End);
+        assert_eq!(fat_chain_step(12, 0x0FF7, 4_000), FatChainStep::Bad);
+        assert_eq!(
+            fat_chain_step(12, 4_001, 4_000),
+            FatChainStep::Corrupt(4_001)
+        );
+    }
+
+    #[test]
+    fn walk_budget_proves_cycle() {
+        let mut walk = FatChainWalk::new(2, 3);
+        assert!(walk.arrive(2).is_ok());
+        assert!(walk.arrive(3).is_ok());
+        assert!(walk.arrive(2).is_ok());
+        assert_eq!(walk.remaining(), 0);
+        assert!(walk.arrive(3).is_err());
+    }
+
+    #[test]
+    fn chain_bytes_and_consistency() {
+        assert_eq!(fat_chain_bytes(4, 4096, 10_000), 10_000);
+        assert_eq!(fat_chain_bytes(1, 4096, 10_000), 4096);
+        assert!(fat_chain_len_consistent(3, 4096, 10_000));
+        assert!(!fat_chain_len_consistent(2, 4096, 10_000));
+        assert!(fat_chain_len_consistent(0, 4096, 0));
+        assert!(!fat_chain_len_consistent(1, 4096, 0));
+        assert!(!fat_chain_len_consistent(1, 0, 10));
     }
 }

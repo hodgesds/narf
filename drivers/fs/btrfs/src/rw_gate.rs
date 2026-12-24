@@ -688,3 +688,201 @@ fn report_with(fsid: &[u8; 16], profile: Profile, why: &Refusal, outcome: &str) 
     narf_filesystem::rw_refusal::record(&line);
     *LAST_REFUSAL.lock() = Some(line);
 }
+
+/// btrfs degraded-mount admission (Linux `btrfs_open_devices` /
+/// `btrfs_mount` degraded handling, fs/btrfs/volumes.c + super.c):
+/// a multi-device filesystem with a missing device mounts only when
+/// the user asked (`degraded`), and a read-write degraded mount is
+/// refused when the missing device could hold the only copy of some
+/// chunk profile. #3609 is the trap this guards: an interrupted
+/// multi-device commit leaves the filesystem mountable degraded but
+/// with no heal path, so the admission decision must name exactly
+/// which state it is letting through.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BtrfsDeviceCensus {
+    /// Devices the superblock/device tree says belong to the fs.
+    pub total: u32,
+    /// Devices actually present and opened.
+    pub present: u32,
+    /// Present devices that are seed devices (read-only by design).
+    pub seed_present: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtrfsDegradedVerdict {
+    /// All devices present; ordinary mount.
+    Complete,
+    /// Missing devices, but `degraded` was requested and the mount is
+    /// read-only: Linux admits this for recovery/inspection.
+    DegradedReadOnly { missing: u32 },
+    /// Missing devices, `degraded` requested, read-write, and every
+    /// chunk profile survives the loss (caller proved redundancy).
+    DegradedReadWrite { missing: u32 },
+    /// Missing devices without `degraded`: `-EINVAL`, as Linux.
+    RefuseMissingNoDegraded { missing: u32 },
+    /// Read-write degraded would write metadata that a returning
+    /// device would then disagree with, and redundancy is unproven.
+    RefuseReadWriteUnproven { missing: u32 },
+    /// No device present at all (or census is nonsense).
+    RefuseNoDevices,
+    /// Only seed devices present: sprouting needs a writable device.
+    RefuseSeedOnly,
+}
+
+/// Decide degraded admission. `redundancy_proven` is the caller's chunk
+/// census result (every block group has a surviving copy); it is only
+/// consulted for read-write, matching Linux where ro degraded is
+/// always admissible once requested.
+pub fn btrfs_degraded_verdict(
+    census: BtrfsDeviceCensus,
+    degraded_requested: bool,
+    read_only: bool,
+    redundancy_proven: bool,
+) -> BtrfsDegradedVerdict {
+    if census.total == 0 || census.present == 0 || census.present > census.total {
+        return BtrfsDegradedVerdict::RefuseNoDevices;
+    }
+    if census.seed_present >= census.present && !read_only {
+        return BtrfsDegradedVerdict::RefuseSeedOnly;
+    }
+    let missing = census.total - census.present;
+    if missing == 0 {
+        return BtrfsDegradedVerdict::Complete;
+    }
+    if !degraded_requested {
+        return BtrfsDegradedVerdict::RefuseMissingNoDegraded { missing };
+    }
+    if read_only {
+        return BtrfsDegradedVerdict::DegradedReadOnly { missing };
+    }
+    if redundancy_proven {
+        BtrfsDegradedVerdict::DegradedReadWrite { missing }
+    } else {
+        BtrfsDegradedVerdict::RefuseReadWriteUnproven { missing }
+    }
+}
+
+/// Whether a chunk profile survives losing `missing` devices: single/
+/// dup profiles keep one copy per device (dup = two copies, possibly
+/// same device, so it never proves survival), raid0 loses data with
+/// any device, raid1/raid10 tolerate one, raid5 one, raid6 two.
+/// Mirrors Linux `btrfs_raid_array` tolerable-failure counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtrfsProfile {
+    Single,
+    Dup,
+    Raid0,
+    Raid1,
+    Raid1c3,
+    Raid1c4,
+    Raid10,
+    Raid5,
+    Raid6,
+}
+
+pub const fn btrfs_profile_tolerated_failures(profile: BtrfsProfile) -> u32 {
+    match profile {
+        BtrfsProfile::Single | BtrfsProfile::Dup | BtrfsProfile::Raid0 => 0,
+        BtrfsProfile::Raid1 | BtrfsProfile::Raid10 | BtrfsProfile::Raid5 => 1,
+        BtrfsProfile::Raid1c3 | BtrfsProfile::Raid6 => 2,
+        BtrfsProfile::Raid1c4 => 3,
+    }
+}
+
+/// Redundancy proof over the profiles actually present: every profile
+/// in use must tolerate the missing count. An empty profile set (no
+/// chunks yet) proves nothing and is refused for rw degraded.
+pub fn btrfs_redundancy_proven(profiles: &[BtrfsProfile], missing: u32) -> bool {
+    !profiles.is_empty()
+        && profiles
+            .iter()
+            .all(|p| btrfs_profile_tolerated_failures(*p) >= missing)
+}
+
+#[cfg(test)]
+mod wave3_btrfs_degraded_tests {
+    use super::*;
+
+    const CENSUS: BtrfsDeviceCensus = BtrfsDeviceCensus {
+        total: 3,
+        present: 2,
+        seed_present: 0,
+    };
+
+    #[test]
+    fn complete_mount_needs_no_degraded() {
+        let full = BtrfsDeviceCensus {
+            total: 2,
+            present: 2,
+            seed_present: 0,
+        };
+        assert_eq!(
+            btrfs_degraded_verdict(full, false, false, false),
+            BtrfsDegradedVerdict::Complete
+        );
+    }
+
+    #[test]
+    fn missing_without_degraded_refused() {
+        assert_eq!(
+            btrfs_degraded_verdict(CENSUS, false, true, true),
+            BtrfsDegradedVerdict::RefuseMissingNoDegraded { missing: 1 }
+        );
+    }
+
+    #[test]
+    fn degraded_ro_always_admitted() {
+        assert_eq!(
+            btrfs_degraded_verdict(CENSUS, true, true, false),
+            BtrfsDegradedVerdict::DegradedReadOnly { missing: 1 }
+        );
+    }
+
+    #[test]
+    fn degraded_rw_needs_redundancy_proof() {
+        assert_eq!(
+            btrfs_degraded_verdict(CENSUS, true, false, false),
+            BtrfsDegradedVerdict::RefuseReadWriteUnproven { missing: 1 }
+        );
+        assert_eq!(
+            btrfs_degraded_verdict(CENSUS, true, false, true),
+            BtrfsDegradedVerdict::DegradedReadWrite { missing: 1 }
+        );
+    }
+
+    #[test]
+    fn nonsense_and_seed_census_refused() {
+        assert_eq!(
+            btrfs_degraded_verdict(BtrfsDeviceCensus::default(), true, true, true),
+            BtrfsDegradedVerdict::RefuseNoDevices
+        );
+        let seed = BtrfsDeviceCensus {
+            total: 1,
+            present: 1,
+            seed_present: 1,
+        };
+        assert_eq!(
+            btrfs_degraded_verdict(seed, false, false, true),
+            BtrfsDegradedVerdict::RefuseSeedOnly
+        );
+        assert_eq!(
+            btrfs_degraded_verdict(seed, false, true, true),
+            BtrfsDegradedVerdict::Complete
+        );
+    }
+
+    #[test]
+    fn profile_tolerance_table() {
+        assert!(btrfs_redundancy_proven(
+            &[BtrfsProfile::Raid1, BtrfsProfile::Raid10],
+            1
+        ));
+        assert!(!btrfs_redundancy_proven(
+            &[BtrfsProfile::Raid1, BtrfsProfile::Single],
+            1
+        ));
+        assert!(!btrfs_redundancy_proven(&[BtrfsProfile::Dup], 1));
+        assert!(btrfs_redundancy_proven(&[BtrfsProfile::Raid6], 2));
+        assert!(!btrfs_redundancy_proven(&[], 1));
+    }
+}

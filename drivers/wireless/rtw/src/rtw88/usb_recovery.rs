@@ -129,7 +129,7 @@ pub(super) async fn unpark(parked: Parked) -> Result<Generation, Error> {
         Some(&parked.old),
         parked.name,
         factory,
-        backend,
+        alloc::boxed::Box::new(backend),
     )
     .map_err(|_| Error::Removed)
 }

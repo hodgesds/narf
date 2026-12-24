@@ -69,6 +69,14 @@ use crate::{
     VerifiedProgram, VerifyError, MAX_STACK_BYTES,
 };
 
+/// Largest offset, either way, at which a shifted kernel address is still
+/// certainly non-zero: Linux's `BPF_MAX_VAR_OFF`.
+const MAX_PTR_OFFSET: i64 = 1 << 29;
+
+/// Largest offset a `data + off <= data_end` comparison proves anything about:
+/// Linux's `MAX_PACKET_OFF`. Beyond it the sum may have wrapped.
+const MAX_PACKET_OFFSET: u64 = 0xffff;
+
 /// Everything the fixpoint accumulates that outlives a single block.
 struct Analysis<'a, 'p> {
     ir: &'a Ir,
@@ -840,6 +848,16 @@ impl Analysis<'_, '_> {
         let out = match (d, s) {
             (AbsValue::Scalar(a), AbsValue::Scalar(b)) => AbsValue::Scalar(a.alu(op, wide, &b)),
 
+            // A null shifted by an offset is neither null nor a pointer, so a
+            // later test against zero would say nothing about the base. The
+            // test has to come first, as in `adjust_ptr_min_max_vals()`.
+            (AbsValue::Ptr(p), AbsValue::Scalar(_)) if p.nullable => {
+                return Err(VerifyError::PossiblyNull {
+                    at,
+                    reg: dst.index(),
+                })
+            }
+
             (AbsValue::Ptr(p), _) if p.class == PtrClass::Arena => {
                 // Unrestricted arena arithmetic: safety comes from the guard
                 // regions and the exception table, not from a proof about the
@@ -876,16 +894,13 @@ impl Analysis<'_, '_> {
                 }
             }
 
-            // The difference of two pointers into the same region is a scalar,
-            // and is how a program measures how far it has walked.
-            (AbsValue::Ptr(p), AbsValue::Ptr(q))
-                if wide
-                    && op == AluOp::Sub
-                    && p.class == q.class
-                    && p.ref_id == q.ref_id
-                    && p.class != PtrClass::Null =>
-            {
-                AbsValue::Scalar(p.off.sub(&q.off))
+            // The difference of two pointers is a scalar, and is how a program
+            // measures a length. Nothing is known about its value: a `PtrVal`
+            // says what kind of region it points into, not which one, so the
+            // two offsets may be relative to different bases. As in
+            // `adjust_reg_min_max_vals()`, only a comparison bounds it.
+            (AbsValue::Ptr(_), AbsValue::Ptr(_)) if op == AluOp::Sub => {
+                AbsValue::Scalar(Scalar::unsigned_bits(if wide { 64 } else { 32 }))
             }
 
             _ => {
@@ -1326,6 +1341,11 @@ impl Analysis<'_, '_> {
     /// stands for a Linux struct of `__u32` fields packed little-endian into
     /// the word, and a naturally aligned 1-, 2- or 4-byte load inside it reads
     /// those bytes as an unsigned value of the load's width.
+    ///
+    /// A packed word declared `Scalar { bits: 32 }` is stricter: its fields
+    /// admit only whole 4-byte loads, neither narrower nor the 8-byte load
+    /// across two of them. That is `sk_msg_is_valid_access()`, which refuses
+    /// any `struct sk_msg_md` scalar load whose size is not `sizeof(__u32)`.
     fn ctx_field(&self, at: u32, a: i64, size: Size) -> Result<AbsValue, VerifyError> {
         if a < 0 {
             return Err(VerifyError::OutOfBounds { at });
@@ -1333,6 +1353,15 @@ impl Analysis<'_, '_> {
         let Some(f) = self.prog.ctx_fields.get((a / 8) as usize) else {
             return Err(VerifyError::OutOfBounds { at });
         };
+        let word_only = f.flags.contains(ArgFlags::PACKED_CTX)
+            && matches!(f.kind, TypeKind::Scalar { bits: 32, .. });
+        if word_only {
+            return if size == Size::W && a % 4 == 0 {
+                Ok(AbsValue::Scalar(Scalar::unsigned_bits(32)))
+            } else {
+                Err(VerifyError::OutOfBounds { at })
+            };
+        }
         if size == Size::Dw && a % 8 == 0 {
             return Ok(value_of(f, NO_REF));
         }
@@ -2045,9 +2074,14 @@ impl Analysis<'_, '_> {
                 };
                 if let Some((mem, end, relation)) = dynamic {
                     if mem.key.is_some() && mem.key == end.key {
-                        let limit = match (relation, mem.off.as_const()) {
-                            (Pred::Eq | Pred::Le, Some(off)) if off >= 0 => Some(off as u64),
-                            (Pred::Lt, Some(off)) if off >= 0 => (off as u64).checked_add(1),
+                        let off = mem
+                            .off
+                            .as_const()
+                            .and_then(|off| u64::try_from(off).ok())
+                            .filter(|&off| off <= MAX_PACKET_OFFSET);
+                        let limit = match (relation, off) {
+                            (Pred::Eq | Pred::Le, Some(off)) => Some(off),
+                            (Pred::Lt, Some(off)) => Some(off + 1),
                             _ => None,
                         };
                         if let Some(limit) = limit {
@@ -2090,14 +2124,17 @@ impl Analysis<'_, '_> {
             if wide && z.as_const() == Some(0) && matches!(pred, Pred::Eq | Pred::Ne) {
                 let mut out = st.clone();
                 if pred == Pred::Eq {
-                    if !p.nullable {
-                        return Ok(None); // a non-null pointer is never zero
+                    let only_null_is_zero = shifted_is_nonzero(&p);
+                    if !p.nullable && only_null_is_zero {
+                        return Ok(None);
                     }
                     // On the null edge the value is just zero — and if it
                     // carried an acquired reference, the acquisition failed,
-                    // so there is nothing left to release.
+                    // so there is nothing left to release. An offset that may
+                    // itself have reached zero says no such thing, and leaves
+                    // the reference held.
                     out.regs[dst.as_usize()] = AbsValue::Scalar(Scalar::constant(0));
-                    if p.ref_id != NO_REF {
+                    if p.nullable && only_null_is_zero && p.ref_id != NO_REF {
                         out.release(p.ref_id);
                     }
                 } else {
@@ -2180,6 +2217,22 @@ impl Analysis<'_, '_> {
         }
         Ok(Some(out))
     }
+}
+
+/// Whether a non-null base shifted by `p.off` is certainly not zero.
+///
+/// True of a kernel address while the offset is small. A packet's base is only
+/// known not to be zero, because an empty packet has no address of its own. An
+/// arena pointer is a small handle rather than an address, and a guard is an
+/// opaque token.
+fn shifted_is_nonzero(p: &PtrVal) -> bool {
+    let low = match p.class {
+        PtrClass::Arena => return false,
+        PtrClass::LockGuard => return p.off.as_const() == Some(0),
+        PtrClass::Mem if p.key.is_some() => 0,
+        _ => -MAX_PTR_OFFSET,
+    };
+    p.off.min >= low && p.off.max <= MAX_PTR_OFFSET
 }
 
 /// The abstract value an [`ArgDesc`] describes.

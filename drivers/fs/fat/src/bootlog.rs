@@ -486,10 +486,9 @@ async fn run(token: String) {
     let deadline = narf_time::Deadline::after_ms(DISCOVERY_MS);
     let mut tried: Vec<&'static str> = Vec::new();
     let armed = 'discover: loop {
-        for entry in narf_block::block_devices() {
-            if !candidate_allowed(entry.name) || tried.contains(&entry.name) {
-                continue;
-            }
+        let mut candidates = narf_block::block_devices();
+        candidates.retain(|e| candidate_allowed(e.name) && !tried.contains(&e.name));
+        for entry in candidates {
             tried.push(entry.name);
             match probe(entry.name, entry.disk, entry.dev.clone(), &token, &header).await {
                 Ok(Some(session)) => break 'discover Some((entry.name, session)),

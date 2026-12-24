@@ -47,39 +47,95 @@ kernel_test_in!(
     smoke_pp_dpm_marker_falls_on_the_nearest_level
 );
 
-fn smoke_pp_dpm_parse_rejects_non_indices() -> TestResult {
-    if parse_level(b"3\n") != Ok(3) {
-        return TestResult::Fail("\"3\\n\" must parse as index 3");
-    }
-    for bad in [
-        &b""[..],
-        b"\n",
-        b"  ",
-        b"x",
-        b"-1",
-        b"1.5",
-        b"0xff",
-        b"99999999999999999999",
-    ] {
-        if parse_level(bad).is_ok() {
-            return TestResult::Fail("a non-decimal store must fail the write itself");
+/// `amdgpu_read_mask`: whitespace-separated `kstrtoul` base-0 indices
+/// (decimal, `0x` hex, leading-`0` octal, optional `+`), each setting one
+/// bit; the first empty token ends the list; a level past 31, a negative,
+/// fractional or otherwise malformed token is `EINVAL`.
+fn smoke_pp_dpm_parse_mask_follows_amdgpu_read_mask() -> TestResult {
+    let cases: [(&[u8], Result<u32, FsError>); 23] = [
+        (b"3\n", Ok(1 << 3)),
+        (b"3", Ok(1 << 3)),
+        (b"0 2\n", Ok(0b101)),
+        (b"2 0", Ok(0b101)),
+        (b"1\n2\n", Ok(0b110)),
+        (b"0x1f", Ok(1 << 31)),
+        (b"0X3", Ok(1 << 3)),
+        (b"010", Ok(1 << 8)),
+        (b"+4", Ok(1 << 4)),
+        (b"31", Ok(1 << 31)),
+        // The first empty token ends the list.
+        (b"1  5", Ok(1 << 1)),
+        (b"\n", Ok(0)),
+        (b"", Ok(0)),
+        (b" 3", Ok(0)),
+        (b"1\n\nxyz", Ok(1 << 1)),
+        // A NUL ends the store.
+        (b"2\0 9", Ok(1 << 2)),
+        (b"32", Err(FsError::InvalidData)),
+        (b"-1", Err(FsError::InvalidData)),
+        (b"1.5", Err(FsError::InvalidData)),
+        (b"0x", Err(FsError::InvalidData)),
+        (b"08", Err(FsError::InvalidData)),
+        (b"1\t2", Err(FsError::InvalidData)),
+        (b"99999999999999999999", Err(FsError::InvalidData)),
+    ];
+    for (store, want) in cases {
+        if parse_mask(store) != want {
+            return TestResult::Fail("pp_dpm store differs from amdgpu_read_mask");
         }
     }
+    // Only the first AMDGPU_MASK_BUF_MAX (416) bytes are read: a token
+    // past them is never seen.
+    let mut long = alloc::vec![b'0'; 415];
+    long.extend_from_slice(b"1 xyz");
+    if parse_mask(&long) != Ok(1 << 1) {
+        return TestResult::Fail("store not truncated at AMDGPU_MASK_BUF_MAX");
+    }
     TestResult::Pass
 }
-kernel_test_in!("drivers/gpu/pp_dpm", smoke_pp_dpm_parse_rejects_non_indices);
+kernel_test_in!(
+    "drivers/gpu/pp_dpm",
+    smoke_pp_dpm_parse_mask_follows_amdgpu_read_mask
+);
 
-fn smoke_pp_dpm_resolve_pin_bounds_checks() -> TestResult {
+/// `*_force_clk_levels`: soft min at `ffs(mask) - 1`, soft max at
+/// `fls(mask) - 1`, level 0 for the empty mask; a fine-grained table
+/// clamps both to level 1; a level past a discrete table is `EINVAL`.
+fn smoke_pp_dpm_resolve_mask_follows_force_clk_levels() -> TestResult {
     let levels = [500, 800, 1200];
-    if resolve_pin(&levels, 1) != Ok(Pin { index: 1, mhz: 800 }) {
-        return TestResult::Fail("index 1 must resolve to 800 MHz");
+    let range = |mask, fine_grained| {
+        resolve_mask(&levels, mask, fine_grained)
+            .map(|r| (r.min_level, r.max_level, r.min_mhz, r.max_mhz))
+    };
+    if mask_levels(0) != (0, 0)
+        || mask_levels(1 << 5) != (5, 5)
+        || mask_levels(0b1010_0100) != (2, 7)
+        || mask_levels(1 << 31) != (31, 31)
+    {
+        return TestResult::Fail("ffs/fls of the mask");
     }
-    if resolve_pin(&levels, 3) != Err(FsError::InvalidData) {
-        return TestResult::Fail("index 3 is out of range for a 3-level table");
+    if range(1 << 1, false) != Ok((1, 1, 800, 800))
+        || range(0b101, false) != Ok((0, 2, 500, 1200))
+        || range(0b111, false) != Ok((0, 2, 500, 1200))
+        || range(0, false) != Ok((0, 0, 500, 500))
+        || range(1 << 3, false) != Err(FsError::InvalidData)
+        || range(0b1001, false) != Err(FsError::InvalidData)
+    {
+        return TestResult::Fail("discrete table range");
+    }
+    let fine = [400, 2500];
+    if resolve_mask(&fine, 1 << 6, true).map(|r| (r.min_mhz, r.max_mhz)) != Ok((2500, 2500))
+        || resolve_mask(&fine, 0b1_0001, true).map(|r| (r.min_mhz, r.max_mhz)) != Ok((400, 2500))
+        || resolve_mask(&fine, 1 << 6, false).is_ok()
+    {
+        return TestResult::Fail("fine-grained clamp");
     }
     TestResult::Pass
 }
-kernel_test_in!("drivers/gpu/pp_dpm", smoke_pp_dpm_resolve_pin_bounds_checks);
+kernel_test_in!(
+    "drivers/gpu/pp_dpm",
+    smoke_pp_dpm_resolve_mask_follows_force_clk_levels
+);
 
 fn smoke_pp_dpm_clock_names_and_ppclk_ids() -> TestResult {
     // The PPCLK numbers are the shared SMU11/13/14 `PPCLK_e` indices

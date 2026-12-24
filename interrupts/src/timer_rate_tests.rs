@@ -146,8 +146,9 @@ kernel_test_in!(
 /// `tick_sched_timer` gives every CPU: once the TSC is calibrated,
 /// `retune_local_ticks` sets each application processor's one-shot tick to
 /// the boot CPU's 1000 Hz (they start before calibration, from an
-/// uncalibrated scale). An AP kept busy by a pinned spinning task must then
-/// take 1000 ± 20 % timer interrupts a second.
+/// uncalibrated scale). An AP kept busy by a pinned spinning task must adopt a
+/// new period while its tick runs, and take 1000 ± 20 % timer interrupts a
+/// second at `HZ`.
 #[cfg(target_arch = "x86_64")]
 fn smoke_busy_ap_ticks_at_hz() -> TestResult {
     use crate::x86_64::apic;
@@ -191,23 +192,30 @@ fn smoke_busy_ap_ticks_at_hz() -> TestResult {
         let elapsed_ms = (narf_time::monotonic_ns() - t0) / 1_000_000;
         (count() - before) * 1_000 / elapsed_ms.max(1)
     };
-    // The tick the AP started with at bring-up, before calibration.
-    let boot_rate = rate_over(300_000_000);
-    let _ = apic::retune_local_ticks(1000);
-    let retuned = apic::local_tick_period_cycles(ap) == apic::tick_period_cycles_for(1000);
-    // Let the AP adopt the period at its next ticks, then measure.
-    spin_for(50_000_000);
-    let rate = rate_over(500_000_000);
+    // Another rate first: the boot may have given the APs `HZ` already.
+    let mut rates = [0; 2];
+    let mut retuned = true;
+    for (rate, hz) in rates.iter_mut().zip([250, 1000]) {
+        let _ = apic::retune_local_ticks(hz);
+        retuned &= apic::local_tick_period_cycles(ap) == apic::tick_period_cycles_for(hz);
+        // Let the AP adopt the period at its next ticks, then measure.
+        spin_for(50_000_000);
+        *rate = rate_over(500_000_000);
+    }
+    let [slow, rate] = rates;
     SPIN.store(false, Ordering::Release);
     let _ = writeln!(
         narf_console::Writer,
-        "  tick-rate: busy AP {} takes {} timer IRQs/s with its bring-up tick, {} at HZ",
+        "  tick-rate: busy AP {} takes {} timer IRQs/s at 250 Hz, {} at HZ",
         ap,
-        boot_rate,
+        slow,
         rate
     );
     if !retuned {
-        return TestResult::Fail("an AP's tick was not retuned to 1000 Hz");
+        return TestResult::Fail("an AP's tick was not retuned");
+    }
+    if !(200..=300).contains(&slow) {
+        return TestResult::Fail("a running tick did not adopt a 250 Hz period");
     }
     if !(800..=1200).contains(&rate) {
         return TestResult::Fail("a busy AP does not tick at HZ");

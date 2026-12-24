@@ -39,6 +39,53 @@ root and `show_options` as `subvol=` for every subvolume mount (a
 subvolume whose backrefs cannot be walked keeps the `subvol=` spelling it was
 mounted with, or shows none for a `subvolid=` mount, and reports root `/`).
 
+Member selection (`BtrfsVolume::select_members`; Linux `device_list_add`,
+`btrfs_free_extra_devids`). A mount is given the device it names and every
+other registered block device `narf.disks=` lets it use:
+
+- The named device keeps its devid against every duplicate, unless a member it
+  lists proves to be at a newer commit and a duplicate is at that commit: then
+  the named device is a replaced disk that came back, and is left out.
+- Another device with the fsid is a member only when the chunk tree lists its
+  devid with its device UUID. The named device's chunk tree is read first, then
+  that of a member it lists at a newer generation (the named device missed a
+  commit), and so on. Only members choose the superblock generation to mount.
+- A device that is not listed, that differs in sector size, node size or
+  checksum type, or that duplicates a member is left out with a console line;
+  it neither replaces a member nor fails the mount. Of two devices with one
+  devid and device UUID, the one at the commit of the member whose chunk tree
+  was read last is taken, then the named one, then the newer one (device
+  replace leaves both until the source is zeroed).
+- Where the chunk tree cannot be read before assembly (RAID5/6 system chunks
+  with a member missing), the devices of `sys_chunk_array` and the named
+  device are members, and another unlisted device only when its superblock is
+  of that same commit.
+- A chunk-tree node read before assembly must carry the generation its pointer
+  (`chunk_root_generation` for the root) records; otherwise the next copy is
+  tried.
+
+`registry::mount` returns another view of a mounted filesystem only for a disk
+that instance runs on: the same registration, or the same partition of the same
+disk by `DiskIdentity` (its driver registered it again, or it is one NVMe
+namespace, with the same number, identifiers, serial and model, on another
+path). The disk that the instance's first mount named also gives another view
+when that mount left it out as replaced, as long as it carries the fsid.
+Another disk with the fsid of a mounted filesystem is refused, `AlreadyExists`
+(`EEXIST`) when its devid and device UUID are a member's and `Busy` (`EBUSY`)
+otherwise. Linux 6.7 and later mount a copy of a single-device filesystem under
+a temporary fsid instead; NARF does not.
+
+```rust
+impl VolCore {
+    pub(crate) fn member_devices(&self) -> Vec<Arc<B>>;
+    pub(crate) fn has_device(&self, devid: u64, uuid: &[u8; 16]) -> bool;
+}
+impl BtrfsVolume {
+    pub(crate) async fn device_superblock(device: Arc<B>, domain: DomainId)
+        -> Result<Superblock, FsError>;
+}
+```
+
 Directory ownership and mode updates through `DirOps` use the same persistent
 inode update path as `FileOps`. In particular, the ownership and mode assigned
 by `mkdir(2)` are visible through both views and survive remounting; directory
@@ -112,14 +159,18 @@ subset); an explicit `discard`, `discard=sync`, `discard=async` or
 that does not name it keeps the mode, and `show_options` keeps listing it.
 
 What a durable commit freed is TRIMmed, never before, and never after the
-range could have been written again. `unpin_through` moves the ranges it
-releases into the core's `DiscardQueue` (`src/discard.rs`) under the
-`pinned` lock, which the allocator takes first, and the queue itself
-withholds a range from allocation from then until its TRIM has completed.
-Neighbouring ranges merge. Each carries the reader epoch it was retired at
-(a merged one the latest of its parts'); a TRIM issues only once no running
-reader started in that epoch or earlier (`ReaderEpochs::epoch_clear`) — a
-TRIM while an older-epoch reader is active would return device garbage to it.
+range could have been written again. A commit pins what it freed as it
+publishes, so one that fails earlier leaves no block of a live tree pinned
+for the next superblock, which reuses its generation, to release and TRIM
+(`smoke_btrfs_a_failed_commit_leaves_nothing_to_trim`). `unpin_through` moves
+the ranges it releases into the core's `DiscardQueue` (`src/discard.rs`)
+under the `pinned` lock, which the allocator takes first, and the queue
+itself withholds a range from allocation from then until its TRIM has
+completed. Neighbouring ranges merge. Each carries the reader epoch it was
+retired at (a merged one the latest of its parts'); a TRIM issues only once
+no running reader started in that epoch or earlier
+(`ReaderEpochs::epoch_clear`) — a TRIM while an older-epoch reader is active
+would return device garbage to it.
 
 `VolCore::discard_next` takes one piece, at most up to the next 64 MiB
 boundary (`BTRFS_ASYNC_DISCARD_DEFAULT_MAX_SIZE`), maps it to its physical
@@ -262,9 +313,22 @@ Last-link unlink and file replacement remove the name and persist `nlink=0`
 with a Linux `ORPHAN_ITEM` in the owning fs tree. Existing handles and private
 or shared mappings retain the original inode, data and xattrs. They remain
 readable/writable and their inode number cannot be reused. Reclamation runs
-after the final node/mapping reference, during a subsequent operation, explicit
-sync, timer pass, or writable-mount recovery; it removes the inode and orphan
-record together and releases data through the ordinary COW/backref transaction.
+at the final reference: in the unlink, rmdir or rename that dropped the last
+link when no node or mapping holds the inode (`BtrfsVolume::evict_unlinked`,
+Linux's `iput` in `do_unlinkat`), else in the background reaper, which the
+last handle or mapping wakes (Linux's delayed iputs; the final reference is
+dropped where an eviction cannot run), and which the commit timer wakes once
+an interval while orphans wait; also before a `syncfs`, when an operation
+runs out of space, and at writable-mount recovery. It removes the inode and
+orphan record together and releases data through the ordinary COW/backref
+transaction; the commit that follows frees the extents in the block groups,
+and `statfs` shows the space once that commit publishes. With more than
+`orphans::ORPHAN_BACKLOG` (256) orphans waiting, every unlink also evicts up
+to two others nothing holds, so a mass delete cannot outrun reclamation.
+`/sys/fs/btrfs/<fsid>/debug/orphans` reads `pending N`, `evicting N`,
+`evicted N` and `failed N` (`VolCore::orphan_stats`): the orphans whose
+space is not reclaimed yet, those being evicted now, and the evictions done
+and failed since mount.
 Read-only mounts do not recover orphans. Final-view Drop only makes previously
 accepted changes durable, leaving any unreaped orphan record for recovery.
 
@@ -322,6 +386,142 @@ ACL takes the new owner and other bits, its mask (or `group::` without one)
 the group bits, named entries stay, and it is stored as `btrfs_set_acl`
 stores one; an inode without an access ACL gets none. Test:
 `smoke_btrfs_chmod_remasks_the_access_acl` (`drivers/fs/btrfs/acl-chmod`).
+
+What does not fit one leaf item is refused before anything is staged: an
+xattr larger than `BTRFS_MAX_XATTR_SIZE` with `NoSpace`, one whose name-hash
+bucket is full with `Overflow` (EOVERFLOW), a name whose back reference no
+longer fits the inode's `INODE_REF` item with `TooManyLinks` (extended
+references are read, not written). Creating what exists is `Busy` from the
+inode operations and `XATTR_CREATE`, `AlreadyExists` from the subvolume and
+snapshot ioctls; the caller maps both to EEXIST. Deleting the default
+subvolume is `OperationNotPermitted`. A directory entry or xattr whose name
+is not UTF-8 is left out of lookups and listings (`decode_nameable_items`);
+an edit of the item that holds one still fails. `st_blocks` is the inode's
+`nbytes` in whole sectors. Tests: `src/tests/item_limits.rs`,
+`src/tests/subvolumes.rs`.
+
+Space accounting (`src/space_info.rs`; Linux `btrfs_statfs`,
+`struct btrfs_space_info`, `btrfs_update_block_group`).
+
+```rust
+pub(crate) mod space_info {
+    pub(crate) struct GroupTable { pub gen: u64, pub groups: BTreeMap<u64, Group> }
+    pub(crate) async fn groups(vol: &BtrfsVolume<B>) -> Result<GroupTable, FsError>;
+    pub(crate) fn note_commit(vol: &BtrfsVolume<B>, gen: u64, net: &BTreeMap<u64, i64>,
+                              new_group: Option<(u64, u64, &[u8])>);
+    pub(crate) async fn report(vol: &BtrfsVolume<B>) -> Result<SpaceReport, FsError>;
+    pub(crate) fn statfs_blocks(report: &SpaceReport, bits: u32) -> (u64, u64, u64);
+}
+```
+
+The space infos are built from the block groups (`BLOCK_GROUP_ITEM` `used`
+and `flags`) of the last published commit, kept per generation: each commit
+moves the table by its net change per group and adds the group of a chunk it
+allocated, as `btrfs_update_block_group` moves the in-memory counters, and
+sets the live superblock's `bytes_used` to what it wrote. A commit through
+another path (growth, balance) leaves a generation the table does not
+describe, and the next reader reads the items again. `statfs` follows
+`btrfs_statfs`: `f_blocks` the device size over the data profile's copies,
+`f_bfree` that less every space info's used bytes over the copies and the
+global reserve, `f_bavail` the free bytes of the data block groups plus what
+new data chunks could take of the unallocated device space
+(`btrfs_calc_avail_data_space`) over the copies, 0 when no metadata chunk
+fits and the free metadata space is less than the reserve plus 4 MiB; `f_files`
+and `f_ffree` 0; `f_bsize` the sector size. NARF does not keep Linux's
+per-space-info reservation counters: `bytes_reserved` reads 0,
+`bytes_may_use` the part of the global reserve the metadata space backs,
+`bytes_readonly` 0 (no read-only block groups), and `full` is approximated by
+"no metadata chunk fits in the unallocated space" (Linux sets it when an
+allocation fails). Test group `drivers/fs/btrfs/space`.
+
+Information ioctls (`src/info_ioctl.rs`; Linux `fs/btrfs/ioctl.c`), on a
+file or directory of any subvolume, as `btrfs filesystem df`, `btrfs
+filesystem usage` and `btrfs device usage` issue them:
+
+```rust
+pub(crate) mod info_ioctl {
+    pub(crate) fn handles(cmd: u32) -> bool;
+    pub(crate) async fn dispatch(vol: &BtrfsVolume<B>, own_tree: (u64, u64), cmd: u32,
+                                 input: &[u8], out_size: usize) -> Result<FsIoctlReply, FsError>;
+}
+```
+
+- `BTRFS_IOC_SPACE_INFO`: `space_slots` 0 counts the entries; otherwise up
+  to that many, by type (DATA, SYSTEM, METADATA, mixed) and profile index,
+  then the global reserve (`BTRFS_SPACE_INFO_GLOBAL_RSV`). The reply runs
+  past the 16-byte `_IOC_SIZE` into the caller's slots; the syscall layer
+  copies it out whole.
+- `BTRFS_IOC_FS_INFO`: devices, fsid, sizes, and on request the checksum
+  type and size, the newest generation and the metadata UUID. Its `flags`
+  are input although the ioctl is `_IOR`; the syscall layer copies the
+  argument in for it.
+- `BTRFS_IOC_DEV_INFO`: a member's uuid, size and allocation; `ENODEV` for
+  a devid (and uuid, if given) with no member. `path` names the device the
+  filesystem was opened from, and is empty for the other members.
+- `BTRFS_IOC_TREE_SEARCH` (v1): any tree by id (0 the file's own
+  subvolume), whole-key range, a leaf newer than `max_transid` or older than
+  `min_transid` skipped. `CAP_SYS_ADMIN` is checked by the syscall layer
+  (`EPERM`). `BTRFS_IOC_TREE_SEARCH_V2` is not served (`ENOTTY`).
+
+`DirOps::ioctl_async` and `DirOps::snapshot_async` carry no credential, so the
+syscall layer (`btrfs_ioctl_permission`, `btrfs_snapshot_permission` in
+`userspace/src/handlers/sys_ioctl.rs`) decides who may use the ioctls that
+change subvolumes, in the order of `fs/btrfs/ioctl.c`. All of them, and those
+that change quotas, are `EROFS` through a read-only mount: that is the mount
+the file was opened on, in whichever mount namespace it is. Once the system has
+had a restricted mount, one that is mounted nowhere any more counts as
+read-only. A file on another filesystem gets `ENOTTY` (`EOPNOTSUPP` for a
+snapshot) and the request goes no further, except to a FUSE server.
+
+- `BTRFS_IOC_SUBVOL_CREATE`, `_V2`: write and search permission on the
+  directory (`EACCES`). The root directory gets its owner and mode in the commit
+  that makes the subvolume (`DirOps::ioctl_new_dir_async`): the caller's
+  filesystem uid and gid, and 0777 without the umask, which a default access
+  list of the directory narrows further. Unlike a directory from `mkdir(2)` it
+  takes neither group nor setgid bit from a setgid directory, and no access list
+  (`btrfs_new_subvol_inode`, `btrfs_create_new_inode`).
+- `BTRFS_IOC_SNAP_CREATE`, `_V2`: the owner of the source or `CAP_FOWNER`
+  over it (`EPERM`), then as for a new subvolume.
+- `BTRFS_IOC_SUBVOL_SETFLAGS`: the owner of the subvolume or `CAP_FOWNER` over
+  it (`EPERM`).
+- `BTRFS_IOC_SNAP_DESTROY`, `_V2`: what `rmdir(2)` asks of the directory, and
+  `CAP_SYS_ADMIN` (`EPERM`). On a mount with `user_subvol_rm_allowed` write and
+  search permission on the subvolume does instead, unless it is named by its id.
+  The driver is then given the id of the subvolume that this was checked on, not
+  the name.
+
+`/sys/fs/btrfs/<fsid>/` (`src/sysfs.rs`; Linux `fs/btrfs/sysfs.c`),
+registered by the mount that opens the filesystem, through the existing
+`narf_filesystem::sysfs` kobject calls:
+
+```rust
+pub(crate) mod sysfs {
+    pub(crate) fn register(vol: &Arc<BtrfsVolume<B>>, dir: &Arc<Kobject>);
+    pub(crate) fn sync_allocation(vol: &BtrfsVolume<B>); // the chunk map changed
+    pub(crate) fn sync_devinfo(vol: &BtrfsVolume<B>);    // a device was added or removed
+}
+```
+
+- `label`, `nodesize`, `sectorsize`, `clone_alignment`, `metadata_uuid`,
+  `checksum`, `generation`, `temp_fsid`, and `quota_override` (the one
+  writable file).
+- `features/<name>` for each feature bit set, and `extended_iref` always;
+  each reads `0` or `1`.
+- `allocation/global_rsv_size`, `allocation/global_rsv_reserved`, and per
+  space info `allocation/{data,metadata,system}/` (`mixed/` and `system/`
+  on a mixed filesystem) with `flags`, `total_bytes`, `bytes_used`,
+  `bytes_pinned`, `bytes_reserved`, `bytes_may_use`, `bytes_readonly`,
+  `bytes_zone_unusable`, `disk_total`, `disk_used`, and
+  `<profile>/{total_bytes,used_bytes}` for each profile with block groups.
+- `devinfo/<devid>/{in_fs_metadata,missing,replace_target,writeable,fsid,error_stats}`
+  for each member.
+- `debug/orphans` (NARF's; see the orphan paragraph above).
+
+`label` and `extended_iref`, writable in Linux, are read-only. Not provided:
+`exclusive_operation`, `read_policy`, `commit_stats`, `bg_reclaim_threshold`,
+`chunk_size` and the other reclaim knobs, and `devices/` links. The attributes
+read through the mount that registered them (a `Weak` reference, as
+`quota_override`), and read ENOENT once it is gone.
 
 ## 4. Invariants
 
@@ -590,10 +790,13 @@ last reference, as Linux evicts in the final `iput`: by the unlink, rmdir or
 rename that dropped its last link when no handle or mapping holds it, else
 by the background reaper once the last one closes (Linux's delayed iputs),
 and before a `syncfs` (`BtrfsVolume::run_delayed_iputs`). Each eviction goes
-four steps per join of the transaction, one eviction at a time. Writers,
-fsyncs and the commit timer never evict; an operation out of space reaps
-before it retries, as Linux `flush_space` waits for the delayed iputs. A
-mount evicts its recovered orphans whole
+four steps per join of the transaction. Evictions of different inodes run
+side by side, as Linux's unlinking tasks evict theirs; claiming the inode
+(`claim_for_eviction`) makes each the only eviction of its inode, and one
+pass of the delayed iputs runs at a time. Writers, fsyncs and the commit
+timer never evict (the timer wakes the reaper while orphans wait); an
+operation out of space reaps before it retries, as Linux `flush_space` waits
+for the delayed iputs. A mount evicts its recovered orphans whole
 (`smoke_btrfs_rm_rf_beside_writers_truncates_and_fsyncs`).
 
 A wait on a syscall's behalf — for an inode or directory lock, the rename
@@ -654,7 +857,12 @@ leaves the previous log whole. An inode logged earlier and changed since is
 logged again by the next logging, and one unlinked since stays as it was
 logged, so every log on the device holds each of its inodes as some
 operation left it, never older than its last `fsync`
-(`smoke_btrfs_fsync_log_keeps_a_file_unlinked_since`).
+(`smoke_btrfs_fsync_log_keeps_a_file_unlinked_since`) — unless another
+inode has one of its logged names by then: replay would give the name to
+whichever has the higher number, so the transaction commits
+(`smoke_btrfs_fsync_of_a_replacement_keeps_the_name`). A file reached
+through a nested subvolume's directory is logged in that subvolume's tree
+(`smoke_btrfs_fsync_in_a_nested_subvolume_is_durable`).
 
 The transaction commits instead (`Logged::Commit`,
 Linux `BTRFS_LOG_FORCE_COMMIT`) for: `notreelog`; an allocator without a
@@ -700,11 +908,15 @@ Tests: `drivers/fs/btrfs/treelog` (`src/tests/tree_log.rs`).
 Operations of different inodes run side by side (`txn_gate`, Linux
 `num_writers` and `TRANS_STATE_COMMIT_START`). An operation takes its locks
 first — a data operation (write, truncate or fallocate step, attribute or
-xattr change) its inode's `content_lock`; a namespace change its
-directories' locks by inode number, then the locks of the inodes it names
-by inode number, with the cross-directory rename lock (Linux
-`s_vfs_rename_mutex`) before both — and only then joins the running
-transaction (`begin_data_op`, `begin_op`); it never waits for a lock while
+xattr change) its inode's `content_lock`; a namespace change its directory's
+lock, then the locks of the inodes it names, directories first, then by inode
+number (`sorted_anchors`). One that may lock two directories neither of which
+is in the other — every rename, and a link into another directory
+(`link_to`) — takes the filesystem's rename lock (Linux `s_vfs_rename_mutex`)
+before any of them; one of two parents locks both, an ancestor before its
+descendant (`lock_two_directories`, `two_dirs_in_order`), then the inodes,
+none of which may be an ancestor of a directory held. Only then an operation joins
+the running transaction (`begin_data_op`, `begin_op`); it never waits for a lock while
 joined. Namespace changes also queue on `op_lock`, which keeps new inode
 numbers distinct; administrative work (subvolumes, snapshots, quota and
 qgroup changes, remount, device replace, orphan recovery at mount) queues
@@ -716,12 +928,28 @@ transaction: it waits for every joined operation to leave and lets none join
 until it is done, ahead of the joiners that arrived after it. A joined
 operation that needs a commit or a chunk of its own (`with_space_retry`, a
 batch that must commit, growth, a shared tree made private) steps out, closes, does it
-and joins again (`VolCore::exclusive`). One orphan is evicted at a time
-(`reaper`). Tested on four CPUs
+and joins again (`VolCore::exclusive`). No two evictions of one inode run
+at once (`claim_for_eviction`), and one pass of the delayed iputs runs at a
+time (`reaper`). Tested on four CPUs
 (`smoke_btrfs_concurrent_creates_get_distinct_numbers`,
 `smoke_btrfs_cross_dir_renames_do_not_deadlock`,
+`smoke_btrfs_rename_up_against_rmdir`,
+`smoke_btrfs_sibling_directory_renames_do_not_deadlock`,
 `smoke_btrfs_orphan_eviction_beside_lookups`,
 `smoke_btrfs_quota_two_concurrent_writers`).
+
+Space a batch allocated and dropped again before any commit recorded it — a
+sealed tree block a published root named, a data extent an overwritten file
+named — returns to the batch's allocator only once nobody but the staging
+operation can still walk the root that named it (`readers_quiet`): no reader
+epoch active, no root pinned, and no other operation joined. The joined
+count is what covers the write paths, which sample `fs_tree_root()` and walk
+it with no reader epoch but always joined or with the transaction closed;
+spans that are neither (lock-free reads, the tree log, `load_inode`, a data
+write stepped out for its I/O) take the reader epoch instead, entered before
+the join is given up (#3941). Tested by
+`smoke_btrfs_batch_reuse_waits_for_joined_operations` and
+`smoke_btrfs_rename_beside_overwrites`.
 
 Filesystem constructors execute without the registry lock held. Missing
 sources return `FsError::NotFound`; failed construction publishes no mount.
@@ -747,6 +975,12 @@ block a subvolume COW replaces first goes through `update_ref_for_cow`
 (`backref.rs`), so a block or data extent another tree (a snapshot, a
 reflink, a relocation tree) still references is never freed, and the extent
 tree's inline and keyed backrefs always add up to each extent's `refs`.
+Each tree of a transaction decides from the committed counts plus its own
+changes, so two trees that share blocks — a subvolume and its snapshot —
+cannot both change one extent's references in one transaction:
+`batch_stage_refs` finds the clash while staging, the open transaction
+commits, and the operation runs again in the next
+(`smoke_btrfs_subvolume_and_snapshot_written_in_one_transaction`).
 Independently, every commit audits each tree block it is about to free
 against the extent tree (refs 1, one inline TREE_BLOCK_REF, no unreleased
 FULL_BACKREF or relocation flag) before writing anything, and aborts
@@ -921,7 +1155,7 @@ snapshot is parked in the batch; only allocator carve-outs of unreferenced
 blocks leak until the commit); a batch commit dropped before it publishes
 puts its batch back for the next flush (`UnfinishedCommit`: the publish in
 `commit_txn` is one synchronous step, everything before it is fresh block
-writes and pins), and one dropped after it is done in memory; a staged
+writes), and one dropped after it is done in memory; a staged
 superblock whose write was dropped is put back (`write_staged_super`), so
 committed transactions still become durable at the next sync; a commit's
 write-out dropped half-way stays queued and is finished by whoever next
@@ -961,7 +1195,7 @@ tree):
 | COMMIT_PREP: wait for `prev_trans` to reach TRANS_STATE_COMPLETED (2326–2345), new writers still join | `flush_batch_from` (transaction not closed by the caller): `finish_write_out` before closing |
 | COMMIT_START / COMMIT_DOING: no new joins, wait for writers, run delayed refs, `commit_cowonly_roots`, `switch_commit_roots` | `VolCore::exclusive` closes; `commit_txn_inner` up to the publish: tree updates, node stamping, superblock image (`bytes_used` summed over the dirty extent tree) |
 | frozen dirty extent buffers stay in memory until written (`btrfs_uninhibit_all_eb_writeback`, 2580) | every new node of the commit is a **dirty** node-cache entry from the freeze to the end of its write-out (`NodeCache::mark_dirty`): outside the budget, never evicted, invalidated, forgotten or replaced by a device fill; written, it becomes an ordinary clean entry; a commit that fails before publishing discards them (`DirtyNodes`) |
-| UNBLOCKED: `running_transaction = NULL`, wake `transaction_wait` (2561–2566) | publish (`queue_write_out`, then `commit_roots`, `publish_subvol_root`, `set_free_view`, `forget_node` of replaced blocks), then the close and `txn_lock` drop: the next batch opens at gen+1 on the published roots and free-space view, minus pinned extents |
+| UNBLOCKED: `running_transaction = NULL`, wake `transaction_wait` (2561–2566) | publish (`queue_write_out`, then `pin_extent` of what the commit freed, `commit_roots`, `publish_subvol_root`, `set_free_view`, `forget_node` of replaced blocks), then the close and `txn_lock` drop: the next batch opens at gen+1 on the published roots and free-space view, minus pinned extents |
 | `btrfs_write_and_wait_transaction` (2584), `write_all_supers` (2591) | the **write-out lane** (`BtrfsVolume::finish_write_out`): one queued `WriteOut` (nodes, superblock image) at a time; `write_nodes`, then the image is staged (only now: a staged image is always the newest fully written commit) and written when due (`MAX_STAGED_COMMITS`) |
 | SUPER_COMMITTED / COMPLETED, `btrfs_finish_extent_commit` (extent-tree.c) | `write_staged_super` → `note_durable` → `unpin_through(gen)`: pins carry the generation that freed them, and a superblock releases only those at or below its own |
 | `cleanup_transaction` / `btrfs_handle_fs_error` on a write-out error (`scrub_continue`) | a failed write-out aborts the filesystem (loudly: every operation since the last durable generation is lost), puts the batch's subvolume roots back to the last durable commit (`WriteOut::rollback`), and a batch opened over it is dropped at its flush instead of committed (`flush_batch_closed`) |
@@ -1042,7 +1276,7 @@ limits; registration does not add support for further on-disk features.
 A btrfs directory's access ACL is read from the xattr tree on every
 create and delete in it (`acl_of_dir`): there is no per-inode ACL cache like
 Linux's `i_acl`, and `DirOps::access_acl_present` stays "unknown", so the
-mode-only fast path of `dir_write_permitted` is never taken on btrfs.
+mode-only fast path of `dir_mode_permits_write` is never taken on btrfs.
 
 The create paths install an inherited access ACL through `set_xattr`, so it
 passes `posix_acl_update_mode`; Linux's `btrfs_init_inode_security` stores it

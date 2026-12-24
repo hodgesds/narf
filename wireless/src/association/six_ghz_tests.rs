@@ -89,6 +89,7 @@ fn band_identity() -> Result<(), &'static str> {
             max_bandwidth_mhz: 320,
             max_power_dbm: 17,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         };
         if admit_with_rule(
             &ies([channel, 0, channel, 0, 6], true),
@@ -230,6 +231,7 @@ fn admission() -> Result<(), &'static str> {
         max_bandwidth_mhz: 320,
         max_power_dbm: 24,
         flags,
+        dfs_cac_ms: 0,
     };
     if admit_with_rule(&ies(six, true), 37, &rule(RegFlags::empty())).is_err() {
         return Err("VLP AP refused without NO_6GHZ_VLP_CLIENT");

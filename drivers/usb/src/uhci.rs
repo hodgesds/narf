@@ -294,6 +294,55 @@ pub fn make_frame_list_pointing_to(qh_addr: u32) -> Vec<u32> {
     alloc::vec![v; 1024]
 }
 
+// ── I/O register block decode ────────────────────────────────────
+
+/// Decoded I/O-register snapshot (§2.1), read from a byte window
+/// over the I/O BAR. UHCI always has exactly two ports. Pins the
+/// offsets/widths the live driver will read with inb/inw/inl
+/// (#749).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct IoRegs {
+    pub cmd: UsbCmd,
+    pub sts: UsbSts,
+    pub intr: u16,
+    pub frnum: u16,
+    pub frbaseadd: u32,
+    pub sofmod: u8,
+    pub port_sc: [PortSc; 2],
+}
+
+impl IoRegs {
+    /// Decode from the I/O window. `None` when it does not reach
+    /// the end of `PORTSC2` (0x14).
+    pub fn decode(io: &[u8]) -> Option<Self> {
+        let io = io.get(..regs::PORTSC2 + 2)?;
+        let reg16 = |off: usize| u16::from_le_bytes([io[off], io[off + 1]]);
+        Some(Self {
+            cmd: UsbCmd(reg16(regs::USBCMD)),
+            sts: UsbSts(reg16(regs::USBSTS)),
+            intr: reg16(regs::USBINTR),
+            frnum: reg16(regs::FRNUM),
+            frbaseadd: u32::from_le_bytes([
+                io[regs::FRBASEADD],
+                io[regs::FRBASEADD + 1],
+                io[regs::FRBASEADD + 2],
+                io[regs::FRBASEADD + 3],
+            ]),
+            sofmod: io[regs::SOFMOD],
+            port_sc: [PortSc(reg16(regs::PORTSC1)), PortSc(reg16(regs::PORTSC2))],
+        })
+    }
+
+    /// Current frame number, `FRNUM[10:0]` (§2.1.4).
+    pub fn frame_number(self) -> u16 {
+        self.frnum & 0x7FF
+    }
+
+    pub fn halted(self) -> bool {
+        self.sts.0 & UsbSts::HC_HALTED != 0
+    }
+}
+
 // ── PCI bind glue ───────────────────────────────────────────────
 //
 // UHCI controllers identify on PCI as base class 0x0C (Serial
@@ -308,8 +357,7 @@ pub fn make_frame_list_pointing_to(qh_addr: u32) -> Vec<u32> {
 // scaffolding lives here so a board with a discrete UHCI block
 // (an Intel ICH-family chipset, a PCIe USB-1.1 expansion card)
 // still gets a log line. Live bring-up — outb/inb against the
-// USBCMD/PORTSC ports, frame-list management — is intentionally
-// deferred. The probe just reads the I/O BAR base and logs.
+// USBCMD/PORTSC ports, frame-list management — is in `crate::legacy` (#749).
 
 /// PCI base class for "Serial Bus Controllers".
 const PCI_CLASS_SERIAL_BUS: u8 = 0x0C;
@@ -318,69 +366,16 @@ const PCI_SUBCLASS_USB: u8 = 0x03;
 /// PCI prog-if for UHCI under USB.
 const PCI_PROGIF_UHCI: u8 = 0x00;
 
-/// UHCI registers live in I/O port space; the BAR slot per the
-/// UHCI Design Guide §2 is BAR4 (offset 0x20 in cfg space).
-const UHCI_BAR_INDEX: u8 = 4;
-
+/// Live probe: delegate to the shared legacy host-controller
+/// driver, which validates class/prog-if, claims ownership,
+/// programs schedules and starts the controller (#749).
+/// Non-matching functions decline with
+/// `ProbeError::NotForThisDriver` inside `legacy::probe`.
 pub fn probe(
     device: narf_bus::BusDevice,
     cap: narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
 ) -> Result<(), narf_bus::ProbeError> {
-    let class = ((device.id.class >> 16) & 0xFF) as u8;
-    let subclass = ((device.id.class >> 8) & 0xFF) as u8;
-    let prog_if = (device.id.class & 0xFF) as u8;
-    if class != PCI_CLASS_SERIAL_BUS || subclass != PCI_SUBCLASS_USB || prog_if != PCI_PROGIF_UHCI {
-        return Err(narf_bus::ProbeError::NotForThisDriver);
-    }
-    // UHCI needs IO_SPACE + BUS_MASTER + INTX_DISABLE — the legacy
-    // controller signals interrupts via INTx by default, so we
-    // mask them at the PCI Command register and the (eventual)
-    // live driver will manage them itself.
-    let _ = narf_bus::pci::set_command(
-        &cap,
-        &device,
-        narf_bus::pci::cmd::IO_SPACE
-            | narf_bus::pci::cmd::BUS_MASTER
-            | narf_bus::pci::cmd::INTX_DISABLE,
-    );
-    // UHCI BAR4 is an I/O-port BAR — `map_bar` rejects those, so
-    // go through `read_bar` directly.
-    // SAFETY: caller-authority + exclusive cfg-window claim
-    // (probe path; bus walker holds the lock).
-    // SAFETY: Valid MMIO bounds or trusted driver environment
-    let bar = match unsafe { narf_bus::read_bar(&device, UHCI_BAR_INDEX) } {
-        Ok(b) => b,
-        Err(_) => {
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::Writer,
-                "  uhci: BAR{} read failed for {:04x}:{:04x}",
-                UHCI_BAR_INDEX,
-                device.id.vendor,
-                device.id.device
-            );
-            return Err(narf_bus::ProbeError::BadDevice);
-        }
-    };
-    if !matches!(bar.kind, narf_bus::BarKind::Io) {
-        use core::fmt::Write as _;
-        let _ = writeln!(
-            narf_console::Writer,
-            "  uhci: BAR{} not an I/O port BAR (kind={:?})",
-            UHCI_BAR_INDEX,
-            bar.kind
-        );
-        return Err(narf_bus::ProbeError::BadDevice);
-    }
-    use core::fmt::Write as _;
-    let _ = writeln!(
-        narf_console::Writer,
-        "  uhci: probed {:04x}:{:04x} I/O base=0x{:x} (not implemented)",
-        device.id.vendor,
-        device.id.device,
-        bar.phys.raw(),
-    );
-    Err(narf_bus::ProbeError::Other("uhci: not implemented"))
+    crate::legacy::probe(crate::legacy::Kind::Uhci, device, cap)
 }
 
 pub fn register_pci_driver() {
@@ -393,4 +388,97 @@ pub fn register_pci_driver() {
         },
         probe,
     });
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod uhci_live_probe_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_uhci_probe_is_live() -> TestResult {
+        if PCI_PROGIF_UHCI != 0x00 {
+            return TestResult::Fail("uhci prog-if drift");
+        }
+        if crate::legacy::Kind::Uhci.prog_if() != PCI_PROGIF_UHCI {
+            return TestResult::Fail("uhci legacy kind prog-if drift");
+        }
+        // I/O block decode (#749): 16-bit register widths, FRNUM
+        // masking, both PORTSC slots, short window is None.
+        let mut io = [0u8; 0x14];
+        io[regs::USBCMD..regs::USBCMD + 2].copy_from_slice(&UsbCmd::RUN_STOP.to_le_bytes());
+        io[regs::USBSTS..regs::USBSTS + 2].copy_from_slice(&UsbSts::HC_HALTED.to_le_bytes());
+        io[regs::FRNUM..regs::FRNUM + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        io[regs::FRBASEADD..regs::FRBASEADD + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        io[regs::PORTSC2..regs::PORTSC2 + 2].copy_from_slice(
+            &(PortSc::CURRENT_CONNECT_STATUS | PortSc::LOW_SPEED_DEVICE).to_le_bytes(),
+        );
+        let Some(regs_decoded) = IoRegs::decode(&io) else {
+            return TestResult::Fail("uhci io decode failed");
+        };
+        if regs_decoded.cmd.0 & UsbCmd::RUN_STOP == 0
+            || !regs_decoded.halted()
+            || regs_decoded.frame_number() != 0x7FF
+            || regs_decoded.frbaseadd != 0x1000
+            || regs_decoded.port_sc[0].connected()
+            || !regs_decoded.port_sc[1].connected()
+            || !regs_decoded.port_sc[1].low_speed()
+        {
+            return TestResult::Fail("uhci io fields misdecoded");
+        }
+        if IoRegs::decode(&io[..0x10]).is_some() {
+            return TestResult::Fail("uhci decode must bound-check the window");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/uhci", smoke_uhci_probe_is_live);
+}
+
+// ── Checked frame-list pointer (#749) ────────────────────────────
+
+impl FrameListPtr {
+    /// Depth-first (Vf, bit 2): the HC descends into this QH's
+    /// element list before advancing along the frame list, instead
+    /// of breadth-first one TD per frame.
+    pub fn depth_first(self) -> bool {
+        self.0 & (1 << 2) != 0
+    }
+
+    /// Checked constructor: refuses a descriptor address that is
+    /// not 16-byte aligned instead of truncating it onto a
+    /// neighbouring descriptor (the unchecked `make` masks).
+    pub fn make_checked(ptr: u32, is_qh: bool, depth_first: bool) -> Option<Self> {
+        if ptr & 0xf != 0 {
+            return None;
+        }
+        let mut v = ptr;
+        if is_qh {
+            v |= 1 << 1;
+        }
+        if depth_first {
+            v |= 1 << 2;
+        }
+        Some(Self(v))
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod uhci_flp_checked_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_uhci_flp_checked() -> TestResult {
+        let Some(qh) = FrameListPtr::make_checked(0x1000, true, true) else {
+            return TestResult::Fail("uhci checked flp refused aligned QH");
+        };
+        if qh.0 != 0x1006 || !qh.is_qh() || !qh.depth_first() || qh.ptr() != 0x1000 {
+            return TestResult::Fail("uhci checked flp bits drift");
+        }
+        if FrameListPtr::make_checked(0x1004, false, false).is_some() {
+            return TestResult::Fail("uhci misaligned flp must be refused");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/uhci", smoke_uhci_flp_checked);
 }

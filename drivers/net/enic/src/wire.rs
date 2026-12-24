@@ -304,10 +304,10 @@ impl ResTable {
     /// least one WQ, RQ and CQ plus a devcmd region (either
     /// generation). This is admission only — presence does not
     /// prove firmware will accept OPEN/INIT/ENABLE.
-    pub fn admits_datapath(self) -> bool {
-        let queues = [self.wq, self.rq, self.cq]
-            .iter()
-            .all(|r| r.is_some_and(|r| r.count > 0));
+    pub const fn admits_datapath(self) -> bool {
+        let queues = matches!(self.wq, Some(r) if r.count > 0)
+            && matches!(self.rq, Some(r) if r.count > 0)
+            && matches!(self.cq, Some(r) if r.count > 0);
         queues && (self.devcmd.is_some() || self.devcmd2.is_some())
     }
 }
@@ -913,6 +913,132 @@ pub fn decode_rq_cq_desc(desc: &[u8; DESC_LEN]) -> Option<RqCqDesc> {
     })
 }
 
+/// One step of the firmware bring-up sequence the spec records
+/// (`drivers/net/specification/enic.md`): OPEN -> INIT -> NOTIFY ->
+/// GET_MAC_ADDR -> queue alloc/enable -> ENABLE -> PACKET_FILTER.
+/// Queue alloc/enable is host-side (ring DMA + queue control
+/// registers, not transcribed yet), so it carries no devcmd; every
+/// other step names its command and, for NOWAIT commands, the
+/// `*_STATUS` command completion is polled through. This is the
+/// ordering contract the transport slice executes; it issues
+/// nothing itself and probe still refuses until that slice can run
+/// the whole sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BringupStep {
+    Open,
+    Init,
+    Notify,
+    GetMacAddr,
+    QueueAllocEnable,
+    Enable,
+    PacketFilter,
+}
+
+impl BringupStep {
+    /// The devcmd this step posts, `None` for the host-side queue
+    /// step.
+    pub const fn cmd(self) -> Option<DevCmd> {
+        Some(match self {
+            Self::Open => DevCmd::OPEN,
+            Self::Init => DevCmd::INIT,
+            Self::Notify => DevCmd::NOTIFY,
+            Self::GetMacAddr => DevCmd::GET_MAC_ADDR,
+            Self::QueueAllocEnable => return None,
+            Self::Enable => DevCmd::ENABLE,
+            Self::PacketFilter => DevCmd::PACKET_FILTER,
+        })
+    }
+
+    /// The `*_STATUS` command a NOWAIT step's completion is polled
+    /// through; `None` when the step completes synchronously (or
+    /// has no devcmd). ENABLE/PACKET_FILTER are NOWAIT with no
+    /// status command in the transcribed subset: firmware applies
+    /// them asynchronously and the notify/link path reports the
+    /// result, so the planner must not invent a poll for them.
+    pub const fn status_cmd(self) -> Option<DevCmd> {
+        match self {
+            Self::Open => Some(DevCmd::OPEN_STATUS),
+            Self::Init => Some(DevCmd::INIT_STATUS),
+            _ => None,
+        }
+    }
+}
+
+/// The full bring-up order, gated on resource admission: a table
+/// that does not admit a datapath yields no plan at all, so the
+/// transport slice cannot start OPEN on a function that cannot
+/// finish bring-up (a half-open vNIC is worse than a refusal).
+pub const fn bringup_plan(table: ResTable) -> Option<&'static [BringupStep]> {
+    if !table.admits_datapath() {
+        return None;
+    }
+    Some(&[
+        BringupStep::Open,
+        BringupStep::Init,
+        BringupStep::Notify,
+        BringupStep::GetMacAddr,
+        BringupStep::QueueAllocEnable,
+        BringupStep::Enable,
+        BringupStep::PacketFilter,
+    ])
+}
+
+/// One unwind step, in the spec's DISABLE -> DEINIT -> CLOSE
+/// order, with the notify registration cleared before DEINIT so
+/// firmware stops writing link state into host memory the driver
+/// is about to release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnwindStep {
+    Disable,
+    ClearNotify,
+    Deinit,
+    Close,
+}
+
+impl UnwindStep {
+    pub const fn cmd(self) -> DevCmd {
+        match self {
+            Self::Disable => DevCmd::DISABLE,
+            // CMD_NOTIFY with a0 = 0 unsets the registration.
+            Self::ClearNotify => DevCmd::NOTIFY,
+            Self::Deinit => DevCmd::DEINIT,
+            Self::Close => DevCmd::CLOSE,
+        }
+    }
+}
+
+/// The unwind for a bring-up that completed `completed` steps:
+/// only state actually created is torn down. ENABLE reached (or
+/// passed) needs DISABLE first; INIT reached needs the notify
+/// cleared (when NOTIFY ran) and DEINIT; OPEN alone needs only
+/// CLOSE. `completed` past the plan length clamps to the full
+/// unwind. Returns the steps in execution order in a fixed
+/// buffer plus their count.
+pub const fn unwind_plan(completed: usize) -> ([UnwindStep; 4], usize) {
+    // Plan indices: Open 0, Init 1, Notify 2, GetMacAddr 3,
+    // QueueAllocEnable 4, Enable 5, PacketFilter 6. A step counts
+    // as created once `completed` passes its index.
+    let mut steps = [UnwindStep::Close; 4];
+    let mut n = 0;
+    if completed > 5 {
+        steps[n] = UnwindStep::Disable;
+        n += 1;
+    }
+    if completed > 2 {
+        steps[n] = UnwindStep::ClearNotify;
+        n += 1;
+    }
+    if completed > 1 {
+        steps[n] = UnwindStep::Deinit;
+        n += 1;
+    }
+    if completed > 0 {
+        steps[n] = UnwindStep::Close;
+        n += 1;
+    }
+    (steps, n)
+}
+
 #[cfg(feature = "builtin")]
 mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -1062,4 +1188,307 @@ mod tests {
         )
     }
     kernel_test_in!("drivers/net/enic", smoke_enic_descriptor_codecs);
+
+    fn smoke_enic_bringup_unwind_plan() -> TestResult {
+        // No admission, no plan: OPEN must not start on a function
+        // that cannot finish bring-up.
+        if bringup_plan(ResTable::default()).is_some() {
+            return TestResult::Fail("enic bringup plan without admission");
+        }
+        let res = |count| {
+            Some(Resource {
+                kind: ResType::Wq,
+                bar: 0,
+                bar_offset: 0,
+                count,
+            })
+        };
+        let table = ResTable {
+            wq: res(1),
+            rq: res(1),
+            cq: res(1),
+            devcmd: res(128),
+            ..ResTable::default()
+        };
+        let plan = match bringup_plan(table) {
+            Some(p) => p,
+            None => return TestResult::Fail("enic bringup plan refused admitted table"),
+        };
+        if plan.len() != 7
+            || plan[0].cmd() != Some(DevCmd::OPEN)
+            || plan[0].status_cmd() != Some(DevCmd::OPEN_STATUS)
+            || plan[1].status_cmd() != Some(DevCmd::INIT_STATUS)
+            || plan[4].cmd().is_some()
+            || plan[6].cmd() != Some(DevCmd::PACKET_FILTER)
+            || plan[6].status_cmd().is_some()
+        {
+            return TestResult::Fail("enic bringup plan order/polling wrong");
+        }
+        // Unwind tears down only what was created, in order.
+        let (_steps, n) = unwind_plan(0);
+        if n != 0 {
+            return TestResult::Fail("enic unwind of nothing not empty");
+        }
+        let (steps, n) = unwind_plan(1);
+        if steps[..n] != [UnwindStep::Close] {
+            return TestResult::Fail("enic unwind after OPEN wrong");
+        }
+        let (steps, n) = unwind_plan(3);
+        if steps[..n]
+            != [
+                UnwindStep::ClearNotify,
+                UnwindStep::Deinit,
+                UnwindStep::Close,
+            ]
+        {
+            return TestResult::Fail("enic unwind after NOTIFY wrong");
+        }
+        let (steps, n) = unwind_plan(99);
+        if steps[..n]
+            != [
+                UnwindStep::Disable,
+                UnwindStep::ClearNotify,
+                UnwindStep::Deinit,
+                UnwindStep::Close,
+            ]
+            || steps[0].cmd() != DevCmd::DISABLE
+        {
+            return TestResult::Fail("enic full unwind wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/enic", smoke_enic_bringup_unwind_plan);
+}
+
+/// enic queue-enable admission over the slice-1 devcmd codecs: work,
+/// receive, completion, and interrupt resources must all exist, and
+/// completion queues must cover every work plus receive queue before ENABLE
+/// is issued. Probe still refuses; no datapath is claimed.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnicQueueEnableInput {
+    /// wq count.
+    pub wq_count: u32,
+    /// rq count.
+    pub rq_count: u32,
+    /// cq count.
+    pub cq_count: u32,
+    /// intr count.
+    pub intr_count: u32,
+}
+
+/// Outcome of the queue enable admission decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnicQueueEnableDecision {
+    /// EnableQueues.
+    EnableQueues,
+    /// RefuseQueues.
+    RefuseQueues,
+    /// RefuseCqCoverage.
+    RefuseCqCoverage,
+}
+
+/// Decide the enic queue enable outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_enic_queue_enable(input: EnicQueueEnableInput) -> EnicQueueEnableDecision {
+    if input.wq_count == 0 || input.rq_count == 0 || input.cq_count == 0 || input.intr_count == 0 {
+        return EnicQueueEnableDecision::RefuseQueues;
+    }
+    if input.cq_count < input.wq_count.saturating_add(input.rq_count) {
+        return EnicQueueEnableDecision::RefuseCqCoverage;
+    }
+    EnicQueueEnableDecision::EnableQueues
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn enic_queue_enable_decision_code(decision: EnicQueueEnableDecision) -> u32 {
+    match decision {
+        EnicQueueEnableDecision::EnableQueues => 0,
+        EnicQueueEnableDecision::RefuseQueues => 1,
+        EnicQueueEnableDecision::RefuseCqCoverage => 2,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn enic_queue_enable_is_refusal(decision: EnicQueueEnableDecision) -> bool {
+    matches!(
+        decision,
+        EnicQueueEnableDecision::RefuseQueues | EnicQueueEnableDecision::RefuseCqCoverage
+    )
+}
+
+#[cfg(feature = "kernel-test")]
+mod enic_queue_enable_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_enic_queue_enable_wave3700() -> TestResult {
+        if decide_enic_queue_enable(EnicQueueEnableInput {
+            wq_count: 0,
+            rq_count: 1,
+            cq_count: 2,
+            intr_count: 1,
+        }) != EnicQueueEnableDecision::RefuseQueues
+        {
+            return TestResult::Fail("enic-queue-enable decision wrong");
+        }
+        if decide_enic_queue_enable(EnicQueueEnableInput {
+            wq_count: 2,
+            rq_count: 2,
+            cq_count: 3,
+            intr_count: 1,
+        }) != EnicQueueEnableDecision::RefuseCqCoverage
+        {
+            return TestResult::Fail("enic-queue-enable decision wrong");
+        }
+        if decide_enic_queue_enable(EnicQueueEnableInput {
+            wq_count: 2,
+            rq_count: 2,
+            cq_count: 4,
+            intr_count: 1,
+        }) != EnicQueueEnableDecision::EnableQueues
+        {
+            return TestResult::Fail("enic-queue-enable decision wrong");
+        }
+        if enic_queue_enable_decision_code(EnicQueueEnableDecision::EnableQueues) != 0 {
+            return TestResult::Fail("enic-queue-enable decision code wrong");
+        }
+        if !enic_queue_enable_is_refusal(EnicQueueEnableDecision::RefuseQueues) {
+            return TestResult::Fail("enic-queue-enable refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/enic/src", smoke_enic_queue_enable_wave3700);
+}
+
+// ── vNIC datapath queue plan (#3948) ────────────────────────────────
+// Software remainder of the enic programme: WQ/RQ/CQ sizing against
+// the resource-table counts the caller parsed, notify coalescing,
+// descriptor wrap, and packet-filter admission. No queue-control
+// register constants are invented; counts and depths are inputs.
+// Linux enic sizes each CQ to hold every WQ+RQ completion it serves
+// and enables queues only after the filter is programmed.
+pub mod datapath_plan {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct Resources {
+        pub wq_count: u32,
+        pub rq_count: u32,
+        pub cq_count: u32,
+        pub intr_count: u32,
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum PlanError {
+        MissingQueue,
+        MissingInterrupt,
+        BadDepth,
+        CqTooSmall,
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct Plan {
+        pub wq_depth: u32,
+        pub rq_depth: u32,
+        pub cq_depth: u32,
+    }
+
+    pub fn plan(res: Resources, wq_depth: u32, rq_depth: u32) -> Result<Plan, PlanError> {
+        if res.wq_count == 0 || res.rq_count == 0 || res.cq_count == 0 {
+            return Err(PlanError::MissingQueue);
+        }
+        if res.intr_count == 0 {
+            return Err(PlanError::MissingInterrupt);
+        }
+        if !wq_depth.is_power_of_two() || !rq_depth.is_power_of_two() {
+            return Err(PlanError::BadDepth);
+        }
+        // Every WQ and RQ descriptor can complete into the CQ set;
+        // per-CQ depth must cover its share without dropping.
+        let total = wq_depth
+            .saturating_mul(res.wq_count)
+            .saturating_add(rq_depth.saturating_mul(res.rq_count));
+        let per_cq = total.div_ceil(res.cq_count);
+        if per_cq == 0 {
+            return Err(PlanError::CqTooSmall);
+        }
+        Ok(Plan {
+            wq_depth,
+            rq_depth,
+            cq_depth: per_cq.next_power_of_two(),
+        })
+    }
+
+    /// Next descriptor index with power-of-two wrap; depth 0 is a
+    /// programming error and yields 0 rather than wrapping wildly.
+    pub fn next_index(index: u32, depth: u32) -> u32 {
+        if depth == 0 || !depth.is_power_of_two() {
+            return 0;
+        }
+        (index + 1) & (depth - 1)
+    }
+
+    /// Notify coalescing: ring the doorbell when the pending batch
+    /// reaches the threshold or the oldest entry has waited long
+    /// enough; never for an empty batch.
+    pub fn should_notify(pending: u32, threshold: u32, waited_us: u32, max_wait_us: u32) -> bool {
+        pending > 0 && (pending >= threshold.max(1) || waited_us >= max_wait_us)
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum Filter {
+        Unicast,
+        Broadcast,
+        Multicast,
+        Promiscuous,
+    }
+
+    /// Promiscuous mode needs privilege; the directed filters are
+    /// always admissible once queues exist.
+    pub fn filter_admissible(filter: Filter, privileged: bool, queues_enabled: bool) -> bool {
+        queues_enabled && (filter != Filter::Promiscuous || privileged)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn res() -> Resources {
+            Resources {
+                wq_count: 1,
+                rq_count: 1,
+                cq_count: 1,
+                intr_count: 1,
+            }
+        }
+        #[test]
+        fn plan_and_wrap() {
+            let p = plan(res(), 512, 512).unwrap();
+            assert_eq!(p.cq_depth, 1024);
+            let mut r = res();
+            r.rq_count = 0;
+            assert_eq!(plan(r, 512, 512), Err(PlanError::MissingQueue));
+            r = res();
+            r.intr_count = 0;
+            assert_eq!(plan(r, 512, 512), Err(PlanError::MissingInterrupt));
+            assert_eq!(plan(res(), 500, 512), Err(PlanError::BadDepth));
+            assert_eq!(next_index(511, 512), 0);
+            assert_eq!(next_index(3, 512), 4);
+            assert_eq!(next_index(3, 0), 0);
+        }
+        #[test]
+        fn notify_and_filter() {
+            assert!(!should_notify(0, 8, 9999, 50));
+            assert!(should_notify(8, 8, 0, 50));
+            assert!(should_notify(1, 8, 50, 50));
+            assert!(!should_notify(1, 8, 10, 50));
+            assert!(filter_admissible(Filter::Unicast, false, true));
+            assert!(!filter_admissible(Filter::Promiscuous, false, true));
+            assert!(filter_admissible(Filter::Promiscuous, true, true));
+            assert!(!filter_admissible(Filter::Unicast, true, false));
+        }
+    }
 }

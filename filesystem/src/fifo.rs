@@ -121,6 +121,11 @@ impl FifoShared {
         self.queue.snapshot().0
     }
 
+    /// The buffer of one FIFO inode of a disk filesystem, with no opener.
+    pub fn for_inode() -> Arc<Self> {
+        Arc::new(Self::new())
+    }
+
     fn new() -> Self {
         FifoShared {
             queue: crate::pipe_queue::Queue::new(crate::pipe_buffer::PipeBufs::new()),
@@ -295,7 +300,7 @@ pub struct FifoHandle {
     shared: Arc<FifoShared>,
     /// Retains a named VFS inode after unlink until this open description
     /// closes. Anonymous/test handles leave this empty.
-    _inode_owner: Option<Arc<dyn FileOps>>,
+    inode_owner: Option<Arc<dyn FileOps>>,
     ino: u64,
     perms: u16,
     uid: u32,
@@ -388,7 +393,7 @@ impl FifoHandle {
         drop(publish);
         FifoHandle {
             shared,
-            _inode_owner: inode_owner,
+            inode_owner,
             ino,
             perms,
             uid,
@@ -682,6 +687,15 @@ impl Drop for FifoHandle {
 impl FileOps for FifoHandle {
     fn ino(&self) -> u64 {
         self.ino
+    }
+
+    /// The named FIFO's: `fstat` of the open file and `stat` of its name
+    /// report one inode.
+    fn inode_attrs(&self) -> crate::InodeAttrs {
+        self.inode_owner
+            .as_ref()
+            .map(|inode| inode.inode_attrs())
+            .unwrap_or_default()
     }
 
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {

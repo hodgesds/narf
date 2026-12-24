@@ -25,11 +25,13 @@
 //!   `old_weight / new_weight` ([`reweight_vruntime`]).
 //!
 //! NARF keeps two adaptations from the equal-weight predecessor. First, the
-//! sleeper credit is bounded: a parked task keeps its frozen runtime, but
-//! its effective runtime is clamped to one base slice of *real* credit
+//! sleeper credit is bounded: a parked task's runtime is frozen, and when it
+//! wakes the core places it at most one base slice of *real* credit
 //! behind the CPU floor (`vfloor - BASE * NICE_0_LOAD / weight`), where
 //! Linux instead places a waking task by the lag it had when it left the
-//! queue (`place_entity`). Second, the protected slice comes before the
+//! queue (`place_entity`). The wake decision applies the same bound to every
+//! entity ([`v_eff`]); the pick lets a task that waits for its turn lag
+//! further ([`v_queued`]). Second, the protected slice comes before the
 //! eligibility drop in the wake decision: with frozen runtimes the service
 //! the runner received while its peer slept counts against the runner, so
 //! the Linux order would hand the CPU to every waking peer as soon as the
@@ -82,7 +84,7 @@ pub(crate) const NICE0_WEIGHT: u64 = 1024;
 /// small fraction of fair service rather than strict starvation.
 pub(crate) const IDLE_BYPASS_INTERVAL: u64 = EEVDF_BASE_SLICE * 128;
 
-/// Per-CPU virtual-time floor at the last idle bypass pick.
+/// The idle class's virtual-time floor at the last idle bypass pick, per CPU.
 static IDLE_BYPASS_FLOOR: [core::sync::atomic::AtomicU64; narf_lib::percpu::MAX_CPUS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; narf_lib::percpu::MAX_CPUS];
 
@@ -155,11 +157,40 @@ pub(crate) fn v_eff(vruntime: u64, vfloor: u64, weight: u32) -> u64 {
     vruntime.max(vfloor.saturating_sub(calc_delta_fair(EEVDF_BASE_SLICE, weight)))
 }
 
-/// Effective virtual deadline `= v_eff + slice / weight` (Linux
+/// The most a runnable task may lag its class's floor: twice its request
+/// `slice_cycles`, or twice the executor's default slice if that is longer. The
+/// size is Linux's, which bounds the lag an entity takes along when it leaves
+/// the queue to twice its slice and at least a tick (`update_entity_lag`).
+///
+/// Tasks that take turns stay well inside this. One that stays runnable while
+/// `cpu.idle` or an exhausted `cpu.max` holds it back does not, and would then
+/// keep its peers waiting for as long as it was held.
+#[inline]
+pub(crate) fn lag_limit(slice_cycles: u64, weight: u32) -> u64 {
+    let real = slice_cycles.max(crate::stackful::DEFAULT_SLICE_CYCLES);
+    calc_delta_fair(real.saturating_mul(2), weight)
+}
+
+/// Virtual runtime of a queued entity as the pick sees it: its own, bounded by
+/// [`lag_limit`].
+///
+/// Not [`v_eff`], whose bound is smaller than an ordinary request slice. That
+/// one is for a task that slept, and the core has stored it by the time the
+/// task is queued. Applied to a task that waits for its turn, it moves the
+/// task's deadline along with the floor, so peers with an earlier one keep
+/// winning until none of them is eligible: a nice-5 task beside four at nice 0
+/// can wait for seconds.
+#[inline]
+pub(crate) fn v_queued(vruntime: u64, vfloor: u64, weight: u32, slice_cycles: u64) -> u64 {
+    vruntime.max(vfloor.saturating_sub(lag_limit(slice_cycles, weight)))
+}
+
+/// Virtual deadline of a queued entity, [`v_queued`]` + slice / weight` (Linux
 /// `entity_deadline` over the entity's request slice).
 #[inline]
 pub(crate) fn d_eff(vruntime: u64, vfloor: u64, weight: u32, slice_cycles: u64) -> u64 {
-    v_eff(vruntime, vfloor, weight).saturating_add(calc_delta_fair(slice_cycles, weight))
+    v_queued(vruntime, vfloor, weight, slice_cycles)
+        .saturating_add(calc_delta_fair(slice_cycles, weight))
 }
 
 /// Linux `vruntime_eligible` without a rounded average: `ve` is eligible
@@ -186,8 +217,36 @@ pub(crate) fn reweight_vruntime(
         return vruntime;
     }
     let lag = i128::from(vfloor) - i128::from(v_eff(vruntime, vfloor, old_weight));
+    place_lag(lag, vfloor, old_weight, new_weight)
+}
+
+/// Move an entity from the class whose floor is `from` to the one whose floor
+/// is `to`. The two clocks have nothing to do with each other, so only the lag
+/// carries over, within one base slice of real time either way, as for a move
+/// between CPUs: the runtime of a realtime task may be seconds past its floor,
+/// and is no debt to the fair class.
+pub(crate) fn rebase_vruntime(
+    vruntime: u64,
+    from: u64,
+    to: u64,
+    old_weight: u32,
+    new_weight: u32,
+) -> u64 {
+    let width = calc_delta_fair(EEVDF_BASE_SLICE, old_weight);
+    let near = vruntime.clamp(from.saturating_sub(width), from.saturating_add(width));
+    place_lag(
+        i128::from(from) - i128::from(near),
+        to,
+        old_weight,
+        new_weight,
+    )
+}
+
+/// The runtime that lags `floor` by `lag`, given at `old_weight`, once the
+/// entity has `new_weight`.
+fn place_lag(lag: i128, floor: u64, old_weight: u32, new_weight: u32) -> u64 {
     let lag = lag * i128::from(old_weight) / i128::from(new_weight.max(1));
-    let placed = i128::from(vfloor) - lag;
+    let placed = i128::from(floor) - lag;
     u64::try_from(placed).unwrap_or(if placed < 0 { 0 } else { u64::MAX })
 }
 
@@ -209,7 +268,7 @@ fn tier(e: BudgetEligibility) -> u8 {
 /// and peers are weighed by lag against the weight-weighted average, not
 /// counted. Collecting the weighted sums and the earliest eligible peer
 /// deadline needs one allocation-free scan. All runtime comparisons use
-/// the same bounded-credit view as EEVDF picks.
+/// the bounded-credit view of a sleeper ([`v_eff`]).
 #[derive(Debug)]
 pub(crate) struct FairWake {
     start: u64,
@@ -230,10 +289,18 @@ impl FairWake {
             ctx.current.priority,
             ctx.current.cgroup.weight,
         );
-        let start = v_eff(ctx.current.vruntime, ctx.vfloor, weight);
+        let ran = calc_delta_fair(ctx.elapsed, weight);
+        // A floor within what the runner has run since its dispatch may be one
+        // it raised itself, running alone (`crate::advance_lone_vfloor`). To
+        // start from there would count that run twice.
+        let start = if ctx.vfloor <= ctx.current.vruntime.saturating_add(ran) {
+            ctx.current.vruntime
+        } else {
+            v_eff(ctx.current.vruntime, ctx.vfloor, weight)
+        };
         Self {
             start,
-            now: start.saturating_add(calc_delta_fair(ctx.elapsed, weight)),
+            now: start.saturating_add(ran),
             deadline: start
                 .saturating_add(ctx.current.vdeadline.saturating_sub(ctx.current.vruntime)),
             elapsed: ctx.elapsed,
@@ -374,8 +441,20 @@ impl FairWake {
 
 /// True if `row` is a dispatchable candidate (runnable, not throttled).
 #[inline]
-fn candidate(row: &SchedRow) -> bool {
+pub(crate) fn candidate(row: &SchedRow) -> bool {
     row.runnable && row.eligibility != BudgetEligibility::Throttled
+}
+
+/// Which group of tasks `row` competes in; the greatest one is picked from.
+/// Budget tier, class, then cpu.idle demotion within the class (RT exempt, as
+/// in the wake decision and the class policy).
+#[inline]
+pub(crate) fn group_key(row: &SchedRow) -> (u8, u8, bool) {
+    (
+        tier(row.eligibility),
+        row.class.rank(),
+        row.class == SchedClass::Realtime || !row.cgroup.idle,
+    )
 }
 
 impl Scheduler for EevdfScheduler {
@@ -472,7 +551,9 @@ impl Scheduler for EevdfScheduler {
     }
 
     fn pick_next(&self, cpu: CpuId, queue: &RunQueue<'_>) -> Option<TaskHandle> {
-        let vfloor = crate::vfloor(cpu.0 as usize);
+        // Each class has a floor of its own ([`crate::VFLOOR`]).
+        let floors = crate::vfloors(cpu.0 as usize);
+        let floor_of = |class: SchedClass| floors[class.rank() as usize];
         // Pass 1: the winning (budget tier, class) group and its weighted
         // virtual-runtime sums. The group only ever improves during the
         // scan, so resetting the sums when it does keeps exactly the
@@ -490,17 +571,10 @@ impl Scheduler for EevdfScheduler {
             if !candidate(&row) {
                 continue;
             }
-            // Winning group: budget tier, class, then cpu.idle
-            // demotion within the class (RT exempt, as in the wake
-            // decision and the class policy).
-            let key = (
-                tier(row.eligibility),
-                row.class.rank(),
-                row.class == SchedClass::Realtime || !row.cgroup.idle,
-            );
+            let key = group_key(&row);
             if row.class == SchedClass::Idle {
                 let w = weight(row.class, row.priority, row.cgroup.weight);
-                let deadline = d_eff(row.vruntime, vfloor, w, row.slice_cycles);
+                let deadline = d_eff(row.vruntime, floor_of(row.class), w, row.slice_cycles);
                 let entry = (
                     row.handle,
                     key.0,
@@ -526,7 +600,13 @@ impl Scheduler for EevdfScheduler {
                 }
             }
             let w = weight(row.class, row.priority, row.cgroup.weight);
-            sum_weighted_ve += u128::from(w) * u128::from(v_eff(row.vruntime, vfloor, w));
+            sum_weighted_ve += u128::from(w)
+                * u128::from(v_queued(
+                    row.vruntime,
+                    floor_of(row.class),
+                    w,
+                    row.slice_cycles,
+                ));
             sum_weight += u128::from(w);
         }
         let group = group?;
@@ -539,13 +619,7 @@ impl Scheduler for EevdfScheduler {
         let mut best: Option<(TaskHandle, u64, i8, u32)> = None;
         let mut fallback: Option<(TaskHandle, u64, i8, u32)> = None;
         for row in queue.iter_sched() {
-            if !candidate(&row)
-                || (
-                    tier(row.eligibility),
-                    row.class.rank(),
-                    row.class == SchedClass::Realtime || !row.cgroup.idle,
-                ) != group
-            {
+            if !candidate(&row) || group_key(&row) != group {
                 continue;
             }
             let w = weight(row.class, row.priority, row.cgroup.weight);
@@ -556,7 +630,7 @@ impl Scheduler for EevdfScheduler {
             let deadline = if row.class == SchedClass::Deadline {
                 row.dl_deadline_cycles.unwrap_or(u64::MAX)
             } else {
-                d_eff(row.vruntime, vfloor, w, row.slice_cycles)
+                d_eff(row.vruntime, floor_of(row.class), w, row.slice_cycles)
             };
             let entry = (row.handle, deadline, row.priority.raw(), row.cgroup.weight);
             if fallback.is_none_or(|(_, d, p, cw)| {
@@ -565,7 +639,11 @@ impl Scheduler for EevdfScheduler {
                 fallback = Some(entry);
             }
             if row.class != SchedClass::Deadline
-                && !eligible(v_eff(row.vruntime, vfloor, w), sum_weighted_ve, sum_weight)
+                && !eligible(
+                    v_queued(row.vruntime, floor_of(row.class), w, row.slice_cycles),
+                    sum_weighted_ve,
+                    sum_weight,
+                )
             {
                 continue;
             }
@@ -579,7 +657,8 @@ impl Scheduler for EevdfScheduler {
         // weight 3 (vs 1024), so it is not strictly starved by normal
         // work. NARF's native classes are strict, so approximate the
         // tiny weight at pick time: an idle task whose raw lag behind
-        // the floor exceeds the bypass interval may jump fair
+        // the idle class's floor, which fair service moves on as well
+        // (`crate::bump_vfloor`), exceeds the bypass interval may jump fair
         // (Default/Batch) work once per interval of floor advance —
         // roughly one dispatch per 128 base slices of fair service.
         // Interactive/RT/DL work is never jumped, and the eligibility
@@ -590,11 +669,12 @@ impl Scheduler for EevdfScheduler {
             if matches!(winning_class, SchedClass::Default | SchedClass::Batch)
                 && idle_tier == group.0
                 && IDLE_BYPASS_FLOOR.get(cpu.0 as usize).is_some_and(|cell| {
-                    idle_bypass_due(vfloor, cell.load(Ordering::Relaxed), idle_vruntime)
+                    let floor = floor_of(SchedClass::Idle);
+                    idle_bypass_due(floor, cell.load(Ordering::Relaxed), idle_vruntime)
                 })
             {
                 if let Some(cell) = IDLE_BYPASS_FLOOR.get(cpu.0 as usize) {
-                    cell.store(vfloor, Ordering::Relaxed);
+                    cell.store(floor_of(SchedClass::Idle), Ordering::Relaxed);
                 }
                 return Some(idle_handle);
             }

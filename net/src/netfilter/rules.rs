@@ -116,11 +116,34 @@ impl Match {
 }
 
 /// One rule: a match predicate paired with the verdict to apply on
-/// match.
+/// match. Rules installed through nfnetlink (#4097) additionally
+/// carry their nft expression list; when `exprs` is non-empty the
+/// expression evaluator decides (payload/meta/cmp/range/lookup/
+/// counter/verdict) and `m`/`verdict` are the rendered summary.
 #[derive(Clone, Debug)]
 pub struct Rule {
     pub m: Match,
     pub verdict: Verdict,
+    /// nft expressions (empty for internal 5-tuple rules).
+    pub exprs: Vec<crate::nft_expr::Expr>,
+    /// nfnetlink rule handle (0 = internal rule).
+    pub handle: u64,
+    /// Counter expression accounting (packets / bytes matched).
+    pub counter_pkts: u64,
+    pub counter_bytes: u64,
+}
+
+impl Rule {
+    pub fn new(m: Match, verdict: Verdict) -> Self {
+        Self {
+            m,
+            verdict,
+            exprs: Vec::new(),
+            handle: 0,
+            counter_pkts: 0,
+            counter_bytes: 0,
+        }
+    }
 }
 
 /// A chain — ordered list of rules + which hook point the chain is
@@ -156,13 +179,60 @@ impl Chain {
         iface_out: &str,
         ct_state: Option<CtState>,
     ) -> Verdict {
+        self.eval_packet(
+            t,
+            iface_in,
+            iface_out,
+            ct_state,
+            &crate::nft_expr::Packet::default(),
+            &|_, _| false,
+        )
+    }
+
+    /// [`Self::eval`] with the full nft packet facts (iif/oif/len/
+    /// mark) and set membership for expression rules (#4097).
+    /// Expression rules evaluate through `nft_expr`; a rule whose
+    /// expressions reach no terminal verdict continues, exactly as
+    /// Linux `nft_do_chain`.
+    pub fn eval_packet(
+        &self,
+        t: &Tuple,
+        iface_in: &str,
+        iface_out: &str,
+        ct_state: Option<CtState>,
+        packet: &crate::nft_expr::Packet,
+        in_set: &dyn Fn(u32, u64) -> bool,
+    ) -> Verdict {
         for r in &self.rules {
-            if r.m.matches(t, iface_in, iface_out, ct_state) {
-                return r.verdict;
+            if r.exprs.is_empty() {
+                if r.m.matches(t, iface_in, iface_out, ct_state) {
+                    return r.verdict;
+                }
+                continue;
+            }
+            match crate::nft_expr::eval_rule_with_sets(&r.exprs, packet, in_set) {
+                Some(crate::nft_expr::Verdict::Accept) => return Verdict::Accept,
+                Some(crate::nft_expr::Verdict::Drop) => return Verdict::Drop,
+                Some(crate::nft_expr::Verdict::Continue) | None => {}
             }
         }
         self.policy
     }
+}
+
+/// One nft set: named element collection (`NFT_MSG_NEWSET`).
+#[derive(Clone, Debug)]
+pub struct NftSet {
+    pub name: String,
+    /// Filter-wide set id referenced by lookup expressions.
+    pub id: u32,
+    /// `NFTA_SET_KEY_TYPE` (nft data type of elements).
+    pub key_type: u32,
+    /// `NFTA_SET_KEY_LEN`.
+    pub key_len: u32,
+    /// `NFTA_SET_FLAGS`.
+    pub flags: u32,
+    pub elements: Vec<u64>,
 }
 
 /// A table — collection of chains, in the spirit of nftables tables.
@@ -170,6 +240,7 @@ impl Chain {
 pub struct Table {
     pub name: String,
     pub chains: Vec<Chain>,
+    pub sets: Vec<NftSet>,
 }
 
 impl Table {
@@ -177,6 +248,7 @@ impl Table {
         Self {
             name,
             chains: Vec::new(),
+            sets: Vec::new(),
         }
     }
 

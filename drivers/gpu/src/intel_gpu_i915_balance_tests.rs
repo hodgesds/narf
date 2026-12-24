@@ -218,7 +218,9 @@ fn smoke_i915_balanced_real_xe_nodes_dispatch_migrate_and_preserve_state() -> Te
                             seen = true;
                         }
                     }
-                    if fence.result().is_some() {
+                    // The fence signals at the breadcrumb; the virtual LRC is
+                    // deregistered and its saved image captured afterwards.
+                    if fence.result().is_some() && gt.contexts_retired() {
                         break;
                     }
                 }

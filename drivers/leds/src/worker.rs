@@ -200,9 +200,12 @@ fn apply(idx: usize, action: u32, value: u32) {
             }
         }
         ACTION_SET_COLOR => {
-            if let Some(dev) = crate::multicolor::rgb_led_devices().get(idx) {
-                dev.set_color((value >> 16) as u8, (value >> 8) as u8, value as u8);
-            }
+            crate::multicolor::set_rgb_color(
+                idx,
+                (value >> 16) as u8,
+                (value >> 8) as u8,
+                value as u8,
+            );
         }
         // Unknown action: dropped. The kfunc validates before enqueue, so this
         // is only reachable through a raw `submit_command` caller.
@@ -219,9 +222,16 @@ const PERIOD_MS: u64 = 100;
 /// advance the trigger engine, on `system_power_efficient_wq`. Applying a
 /// command may sleep (an I²C LED), which work may and a timer may not.
 static ENGINE_WORK: narf_scheduler::workqueue::DelayedWork =
-    narf_scheduler::workqueue::DelayedWork::new(
+    narf_scheduler::workqueue::DelayedWork::new_in_domain(
         narf_scheduler::workqueue::WorkFn::Sync(engine_work_fn),
         false,
+        // Built-in domain scoping (#4011 S4): the LED engine is the
+        // first audited built-in dispatch. Its path — mailbox drain,
+        // trigger tick, `set_brightness` into FRAME device code or a
+        // module LED shim (which nests its own domain scope) — touches
+        // no other domain's tagged heap, private slot or confined
+        // window. DRIVER_3 is the "input" alias domain.
+        narf_lib::id::DomainId::DRIVER_3,
     );
 
 fn engine_work_fn(_: narf_scheduler::workqueue::WorkRef) {

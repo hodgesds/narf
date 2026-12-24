@@ -967,3 +967,71 @@ mod tests {
         smoke_amd_bl_dpms_fbdev_entry_is_noop_unprobed
     );
 }
+
+// ── Panel power-sequence ordering (#1690) ────────────────────────
+
+/// Ordering contract for panel power sequencing, independent of
+/// who drives the rails: VDD first, then backlight enable, then
+/// PWM; shutdown in exact reverse. The sequencer refuses an
+/// out-of-order step instead of driving BL_EN into an unpowered
+/// panel — the guard the future DMUB/ATOM-GPIO rail drive sits
+/// behind.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PanelPowerStep {
+    VddOn,
+    BacklightEnableOn,
+    PwmOn,
+    PwmOff,
+    BacklightEnableOff,
+    VddOff,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PanelPowerState {
+    Off,
+    VddOn,
+    BacklightOn,
+    Lit,
+}
+
+impl PanelPowerState {
+    pub fn advance(self, step: PanelPowerStep) -> Option<Self> {
+        Some(match (self, step) {
+            (Self::Off, PanelPowerStep::VddOn) => Self::VddOn,
+            (Self::VddOn, PanelPowerStep::BacklightEnableOn) => Self::BacklightOn,
+            (Self::BacklightOn, PanelPowerStep::PwmOn) => Self::Lit,
+            (Self::Lit, PanelPowerStep::PwmOff) => Self::BacklightOn,
+            (Self::BacklightOn, PanelPowerStep::BacklightEnableOff) => Self::VddOn,
+            (Self::VddOn, PanelPowerStep::VddOff) => Self::Off,
+            _ => return None,
+        })
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod panel_power_seq_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_panel_power_sequence_ordering() -> TestResult {
+        let lit = PanelPowerState::Off
+            .advance(PanelPowerStep::VddOn)
+            .and_then(|s| s.advance(PanelPowerStep::BacklightEnableOn))
+            .and_then(|s| s.advance(PanelPowerStep::PwmOn));
+        if lit != Some(PanelPowerState::Lit) {
+            return TestResult::Fail("panel power-up sequence refused");
+        }
+        if PanelPowerState::Off
+            .advance(PanelPowerStep::PwmOn)
+            .is_some()
+            || PanelPowerState::Lit
+                .advance(PanelPowerStep::VddOff)
+                .is_some()
+        {
+            return TestResult::Fail("panel out-of-order step accepted");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/gpu", smoke_panel_power_sequence_ordering);
+}

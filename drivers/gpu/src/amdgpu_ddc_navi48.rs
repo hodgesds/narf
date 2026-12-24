@@ -165,11 +165,12 @@ impl<I: Io + Send> Engine<I> {
     async fn wait(&mut self, index: u64, mask: u32, value: u32) -> Result<(), Error> {
         let at = self.layout.at(index);
         let deadline = narf_time::Deadline::after_ms(50);
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(50);
         loop {
             if self.access(|io| read(io, at))? & mask == value {
                 return Ok(());
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(Error::Timeout);
             }
             self.io.delay(100).await;
@@ -315,6 +316,7 @@ impl<I: Io + Send> Engine<I> {
             command(io, l.at(0x1e98), 1, 1)
         })?;
         let deadline = narf_time::Deadline::after_ms(50);
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(50);
         loop {
             let status = self.access(|io| {
                 if read(io, l.at(0x1e99))? & 12 != 4 {
@@ -335,7 +337,7 @@ impl<I: Io + Send> Engine<I> {
             } else if status & 3 != 1 {
                 return Err(Error::Protocol);
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(Error::Timeout);
             }
             self.io.delay(100).await;

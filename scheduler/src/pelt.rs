@@ -260,6 +260,62 @@ impl Load {
     }
 }
 
+/// The share of time that something was on lately: one sum, over its divider.
+/// NARF's own use of the series, for the boost policy ([`crate::boost`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Share {
+    sum: u32,
+    position: Position,
+}
+
+impl Share {
+    /// All of the time.
+    pub(crate) const FULL: u32 = CAPACITY;
+
+    /// `share` of the time so far, of [`Self::FULL`].
+    pub(crate) fn of(share: u32) -> Self {
+        let position = Position::default();
+        Self {
+            sum: (share.min(CAPACITY) * position.divider()).div_ceil(CAPACITY),
+            position,
+        }
+    }
+
+    pub(crate) fn get(self) -> u32 {
+        (self.sum << CAPACITY_SHIFT) / self.position.divider()
+    }
+
+    /// It was on, or off, for `ns` more.
+    pub(crate) fn advance(&mut self, ns: u64, on: bool) {
+        let Some((periods, contrib)) = self.position.advance(ns) else {
+            return;
+        };
+        if periods != 0 {
+            self.sum = decay(self.sum, periods);
+        }
+        if on {
+            self.sum += contrib;
+        }
+    }
+
+    /// In one word, for an atomic: neither part of the position reaches 1024.
+    pub(crate) fn pack(self) -> u64 {
+        u64::from(self.sum)
+            | (u64::from(self.position.period_contrib) << 32)
+            | (u64::from(self.position.rest_ns) << 48)
+    }
+
+    pub(crate) fn unpack(word: u64) -> Self {
+        Self {
+            sum: word as u32,
+            position: Position {
+                period_contrib: (word >> 32) as u16 as u32,
+                rest_ns: (word >> 48) as u16 as u32,
+            },
+        }
+    }
+}
+
 /// What a CPU has been used for (`cfs_rq->avg`, and `avg_rt` with `avg_dl`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct QueueLoad {

@@ -27,12 +27,12 @@ use core::task::{Context, Poll, Waker};
 
 use crate::pci::{discover, map_cap, VirtioPciError};
 use crate::{
-    queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE},
-    VirtioMmioDevice,
+    negotiate_features, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE,
+    VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK, VIRTIO_STATUS_FAILED, VIRTIO_STATUS_FEATURES_OK,
 };
 use crate::{
-    VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
-    VIRTIO_STATUS_FEATURES_OK,
+    queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE},
+    VirtioMmioDevice,
 };
 use narf_block::{
     BlockCompletion, BlockDevice, BlockError, BlockFeature, BlockOp, BlockRequest, CancelResult,
@@ -62,6 +62,9 @@ pub struct VirtioBlkDevice {
     /// enabled. `None` means polled-only completion. Async callers
     /// observe completion via
     /// `narf_interrupts::wait_for_irq(self.irq_vector.unwrap())`.
+    /// Capacity in 512-byte sectors from device config (§5.2.4),
+    /// read generation-bracketed during `init`; 0 before init.
+    capacity_sectors: u64,
     pub irq_vector: Option<u8>,
     /// MSI-X table mapping kept alive for the lifetime of the device
     /// so the programmed vector stays delivered.
@@ -105,6 +108,8 @@ struct InFlightRequest {
 #[derive(Debug)]
 pub enum VirtioError {
     NoMemory,
+    /// Reset never completed (status never read back 0).
+    ResetTimeout,
     DeviceRejectedFeatures,
     NoQueues,
     UnsupportedVersion,
@@ -176,6 +181,7 @@ impl VirtioBlkDevice {
             inner: IrqSafeSpinLock::new(None),
             queue_buf: None,
             pool: None,
+            capacity_sectors: 0,
             irq_vector: None,
             msix: None,
         }
@@ -192,35 +198,54 @@ impl VirtioBlkDevice {
     /// domain for the DMA allocations. Calling this with bogus MMIO or while
     /// another agent drives the same device is undefined behaviour.
     pub unsafe fn init(&mut self, domain: DomainId) -> Result<(), VirtioError> {
-        // 1. Reset device.
-        self.mmio.write_u32(VirtioMmioDevice::REG_STATUS, 0);
-        // 2. Set ACKNOWLEDGE status bit.
-        self.mmio
-            .write_u32(VirtioMmioDevice::REG_STATUS, VIRTIO_STATUS_ACKNOWLEDGE);
-        // 3. Set DRIVER status bit.
-        self.mmio.write_u32(
-            VirtioMmioDevice::REG_STATUS,
-            VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER,
-        );
-
-        // 4. Feature negotiation.
-        let features = self.mmio.read_u32(VirtioMmioDevice::REG_DEVICE_FEATURES);
-        if (features & (VIRTIO_F_VERSION_1 as u32)) == 0 {
-            return Err(VirtioError::UnsupportedVersion);
+        // 1. Reset device and wait for the reset to complete
+        // (§3.1.1: status must read back 0 before proceeding).
+        if !self.mmio.reset(narf_time::Deadline::after_ms(1_000)) {
+            return Err(VirtioError::ResetTimeout);
         }
-        self.mmio.write_u32(
-            VirtioMmioDevice::REG_DRIVER_FEATURES,
-            VIRTIO_F_VERSION_1 as u32,
-        );
+        // 2. Set ACKNOWLEDGE status bit.
+        self.mmio.set_status(VIRTIO_STATUS_ACKNOWLEDGE);
+        // 3. Set DRIVER status bit.
+        self.mmio
+            .set_status(VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
 
-        // 5. Set FEATURES_OK.
-        self.mmio.write_u32(
-            VirtioMmioDevice::REG_STATUS,
+        // 4. Feature negotiation over the full 64-bit bitmap. The
+        // transport bits VERSION_1 (32) and ACCESS_PLATFORM (33)
+        // live in the high word behind the SEL registers; the old
+        // code read only the low word and tested it against the
+        // number 32, i.e. bit 5 (`VIRTIO_BLK_F_RO`), rejecting every
+        // read-write device and negotiating garbage on read-only
+        // ones. ACCESS_PLATFORM tells the device the descriptor
+        // addresses are platform bus addresses (IOMMU-translated
+        // where a domain is attached), as `virtio_blk.ko` already
+        // negotiates on PCI.
+        let offered = self.mmio.read_device_features();
+        let want = (1u64 << VIRTIO_F_VERSION_1)
+            | (1u64 << VIRTIO_F_ACCESS_PLATFORM)
+            | (1u64 << crate::pci::VIRTIO_RING_F_EVENT_IDX);
+        let Some(negotiated) = negotiate_features(offered, want) else {
+            self.mmio.set_status(
+                VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FAILED,
+            );
+            return Err(VirtioError::UnsupportedVersion);
+        };
+        self.mmio.write_driver_features(negotiated);
+
+        // 5. Set FEATURES_OK and re-read: the device clears it if it
+        // cannot honour the negotiated set (§3.1.1 step 6).
+        self.mmio.set_status(
             VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK,
         );
-        if (self.mmio.read_u32(VirtioMmioDevice::REG_STATUS) & VIRTIO_STATUS_FEATURES_OK) == 0 {
+        if self.mmio.status() & VIRTIO_STATUS_FEATURES_OK == 0 {
+            self.mmio.set_status(
+                VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FAILED,
+            );
             return Err(VirtioError::DeviceRejectedFeatures);
         }
+
+        // 5b. Capacity (§5.2.4, u64 LE at config +0), bracketed by
+        // config_generation so a resize cannot tear it (§2.4).
+        self.capacity_sectors = self.read_capacity();
 
         // 6. Virtqueue setup.
         self.mmio.write_u32(VirtioMmioDevice::REG_QUEUE_SEL, 0);
@@ -276,17 +301,35 @@ impl VirtioBlkDevice {
         let p_buf = alloc_coherent(4096, domain).map_err(|_| VirtioError::NoMemory)?;
         self.pool = Some(DmaPool::new(p_buf));
         self.queue_buf = Some(q_buf);
+        // SAFETY: `layout` was just produced by VirtqueueLayout::new over
+        // `q_buf`, a freshly allocated DMA-coherent page that we own and
+        // keep alive in `self.queue_buf`, so the memory it describes is
+        // device-accessible for the queue's lifetime.
+        let mut queue = unsafe { Virtqueue::new(layout) };
+        queue.set_event_idx(negotiated & (1u64 << crate::pci::VIRTIO_RING_F_EVENT_IDX) != 0);
         *self.inner.lock() = Some(VirtioBlkInner {
-            // SAFETY: `layout` was just produced by VirtqueueLayout::new over
-            // `q_buf`, a freshly allocated DMA-coherent page that we own and
-            // keep alive in `self.queue_buf`, so the memory it describes is
-            // device-accessible for the queue's lifetime.
-            // SAFETY: Valid MMIO bounds or trusted driver environment
-            queue: unsafe { Virtqueue::new(layout) },
+            queue,
             requests: BTreeMap::new(),
         });
 
         Ok(())
+    }
+
+    /// Capacity in 512-byte sectors, generation-bracketed (§2.4):
+    /// re-read while `config_generation` moves, give up after 8 torn
+    /// reads and report 0 rather than a torn value. The PCI driver's
+    /// `stable_capacity` and the .ko's `stable_config` apply the
+    /// same rule.
+    fn read_capacity(&self) -> u64 {
+        for _ in 0..8 {
+            let before = self.mmio.config_generation();
+            let lo = self.mmio.read_config_u32(0) as u64;
+            let hi = self.mmio.read_config_u32(4) as u64;
+            if before == self.mmio.config_generation() {
+                return lo | (hi << 32);
+            }
+        }
+        0
     }
 
     /// Bind the request virtqueue (queue 0) to a fresh MSI-X vector.
@@ -452,13 +495,19 @@ impl BlockDevice for VirtioBlkDevice {
         512
     }
     fn capacity_blocks(&self) -> u64 {
-        0
+        self.capacity_sectors
     }
     fn supports(&self, _feat: BlockFeature) -> bool {
         false
     }
 
     fn submit(&self, req: BlockRequest) -> impl Future<Output = BlockCompletion> {
+        // The MMIO path negotiates no F_DISCARD / F_WRITE_ZEROES,
+        // so it must refuse rather than send a malformed DISCARD
+        // with a data buffer (the PCI path wires both, #4106).
+        if matches!(req.op, BlockOp::Trim | BlockOp::WriteZeroes) {
+            return BlkRequestFuture::error(req.user_tag, BlockError::IOError);
+        }
         let mut inner_guard = self.inner.lock();
         let inner = if let Some(ref mut i) = *inner_guard {
             i
@@ -485,8 +534,8 @@ impl BlockDevice for VirtioBlkDevice {
         let type_tag = match req.op {
             BlockOp::Read => VIRTIO_BLK_T_IN,
             BlockOp::Write { .. } => VIRTIO_BLK_T_OUT,
-            BlockOp::WriteZeroes => VIRTIO_BLK_T_OUT,
-            BlockOp::Trim => VIRTIO_BLK_T_DISCARD,
+            // Refused above; unreachable, mapped defensively.
+            BlockOp::WriteZeroes | BlockOp::Trim => VIRTIO_BLK_T_OUT,
         };
 
         let pool = self.pool.as_ref().unwrap();
@@ -669,3 +718,99 @@ const _: () = assert!(
     core::mem::size_of::<VirtioBlkHeader>()
         == narf_drivers_virtio_blk::defs::VIRTIO_BLK_OUTHDR_LEN as usize
 );
+
+/// `struct virtio_blk_discard_write_zeroes` segment (VirtIO 1.2
+/// \u{00a7}5.2.6): one range in a DISCARD / WRITE_ZEROES request.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BlkDiscardSegment {
+    pub sector: u64,
+    pub num_sectors: u32,
+    /// `VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP` (bit 0, write-zeroes
+    /// only): the range may be unmapped after zeroing.
+    pub unmap: bool,
+}
+
+/// Serialised segment length: u64 + u32 + u32, little-endian.
+pub const BLK_DISCARD_SEGMENT_LEN: usize = 16;
+
+impl BlkDiscardSegment {
+    pub fn encode(self) -> [u8; BLK_DISCARD_SEGMENT_LEN] {
+        let mut out = [0u8; BLK_DISCARD_SEGMENT_LEN];
+        out[0..8].copy_from_slice(&self.sector.to_le_bytes());
+        out[8..12].copy_from_slice(&self.num_sectors.to_le_bytes());
+        out[12..16].copy_from_slice(&(self.unmap as u32).to_le_bytes());
+        out
+    }
+
+    /// Decode one segment; reserved flag bits set is refused
+    /// rather than ignored, so a future flag cannot be silently
+    /// dropped on the floor.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < BLK_DISCARD_SEGMENT_LEN {
+            return None;
+        }
+        let flags = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+        if flags & !1 != 0 {
+            return None;
+        }
+        Some(Self {
+            sector: u64::from_le_bytes(bytes[0..8].try_into().ok()?),
+            num_sectors: u32::from_le_bytes(bytes[8..12].try_into().ok()?),
+            unmap: flags & 1 != 0,
+        })
+    }
+}
+
+#[cfg(test)]
+mod lanef_blk_discard_seg_tests {
+    use super::*;
+
+    #[test]
+    fn discard_segment_round_trip() {
+        let seg = BlkDiscardSegment {
+            sector: 4096,
+            num_sectors: 128,
+            unmap: true,
+        };
+        assert_eq!(BlkDiscardSegment::decode(&seg.encode()), Some(seg));
+        let mut bad = seg.encode();
+        bad[12] = 0x02;
+        assert_eq!(BlkDiscardSegment::decode(&bad), None);
+        assert_eq!(BlkDiscardSegment::decode(&bad[..8]), None);
+    }
+}
+
+/// `VIRTIO_BLK_F_MQ` queue-count decision (#4106), pure for
+/// probe: the config `num_queues` is honoured only when MQ
+/// was negotiated, clamped to the CPUs that can submit and
+/// to a sane cap; a device reporting 0 queues under MQ is
+/// broken and falls back to the single request queue rather
+/// than probing with none.
+pub fn blk_mq_queue_count(
+    mq_negotiated: bool,
+    config_num_queues: u16,
+    online_cpus: usize,
+) -> usize {
+    const MAX_QUEUES: usize = 64;
+    if !mq_negotiated || config_num_queues == 0 {
+        return 1;
+    }
+    usize::from(config_num_queues)
+        .min(online_cpus.max(1))
+        .min(MAX_QUEUES)
+}
+
+#[cfg(test)]
+mod w2l5_blk_mq_tests {
+    use super::blk_mq_queue_count;
+
+    #[test]
+    fn mq_clamp() {
+        assert_eq!(blk_mq_queue_count(false, 8, 8), 1);
+        assert_eq!(blk_mq_queue_count(true, 0, 8), 1);
+        assert_eq!(blk_mq_queue_count(true, 4, 8), 4);
+        assert_eq!(blk_mq_queue_count(true, 32, 8), 8);
+        assert_eq!(blk_mq_queue_count(true, 128, 256), 64);
+        assert_eq!(blk_mq_queue_count(true, 4, 0), 1);
+    }
+}

@@ -437,6 +437,40 @@ pub fn evaluate_object(path: &str, args: &[PublicValue]) -> Result<PublicValue, 
     }
 }
 
+/// [`evaluate_object`] for reference-bearing packages (`_DSD`
+/// device properties / hierarchical data): named-object
+/// references inside the returned package render as
+/// `Value::String(absolute_path)` instead of being
+/// dereferenced, so a `remote-endpoint` reference to a Device
+/// survives evaluation. Linux's ACPICA returns such elements
+/// as `ACPI_TYPE_LOCAL_REFERENCE` handles; this is the owned
+/// snapshot equivalent for property/graph parsers.
+pub fn evaluate_object_with_references(
+    path: &str,
+    args: &[PublicValue],
+) -> Result<PublicValue, AmlError> {
+    let _sync_scope = crate::sync::evaluation_scope();
+    let node = crate::find_node(path).ok_or(AmlError::MethodNotFound)?;
+    match node.kind {
+        crate::NodeKind::Method => {
+            let args = args
+                .iter()
+                .cloned()
+                .map(Object::from_value)
+                .collect::<Result<Vec<_>, _>>()?;
+            match evaluate_method_completion_with_depth(path, &args, 0)? {
+                MethodCompletion::Value(value) => value.snapshot_with_named_references(),
+                MethodCompletion::Void => Err(AmlError::NoReturnValue),
+            }
+        }
+        crate::NodeKind::Name => match node.value {
+            Some(_) => named_object(path)?.snapshot_with_named_references(),
+            None => Err(AmlError::MethodNotFound),
+        },
+        _ => Err(AmlError::MethodNotFound),
+    }
+}
+
 /// Resolve a NameString against the current eval scope per ACPI
 /// §5.3: try `scope.name`, then walk parents up to root, finally
 /// the bare name. Returns the first matching node.
@@ -1588,9 +1622,22 @@ fn eval_term_arg_inner(
         // StoreOp as TermArg — (src → dest) → returns stored value
         STORE_OP => {
             let src = eval_term_arg(buf, cur, state)?;
-            let r = src.clone();
-            write_target(buf, cur, src, state)?;
-            r
+            let target = parse_target(buf, cur, state)?;
+            match &target {
+                // ACPICA exstore.c: a store to an SMBus/IPMI field yields
+                // the bidirectional transfer buffer, so
+                // `Store(Store(BUFF, FLD), BUFF)` reads the status back.
+                Target::Reference(Reference::Named(path))
+                    if crate::oregion::is_serial_field(path) =>
+                {
+                    Value::buffer(write_serial_field(path, src)?)
+                }
+                _ => {
+                    let r = src.clone();
+                    store_target(target, src, state)?;
+                    r
+                }
+            }
         }
 
         // Math as TermArg
@@ -2371,6 +2418,20 @@ fn named_object(path: &str) -> Result<Value, AmlError> {
 fn store_named_object(path: &str, value: Value) -> Result<(), AmlError> {
     let node = crate::find_node(path).ok_or(AmlError::NameNotFound)?;
     match node.kind {
+        NodeKind::Field if crate::oregion::is_serial_field(path) => {
+            write_serial_field(path, value).map(|_| ())
+        }
+        NodeKind::Field if crate::oregion::is_pcc_field(path) => {
+            let bytes = match value.resolve()?.snapshot()? {
+                PublicValue::Integer(v) => v.to_le_bytes().to_vec(),
+                PublicValue::Buffer(b) => b,
+                PublicValue::String(s) => s.into_bytes(),
+                _ => return Err(AmlError::TypeMismatch),
+            };
+            crate::oregion::write_pcc_field(path, &bytes)
+                .ok_or(AmlError::TypeMismatch)?
+                .map_err(AmlError::from)
+        }
         NodeKind::Field => {
             crate::oregion::write_field(path, value.resolve()?.as_integer()).map_err(AmlError::from)
         }
@@ -2389,6 +2450,18 @@ fn store_named_object(path: &str, value: Value) -> Result<(), AmlError> {
         NodeKind::Name => store_named_data(path, value),
         _ => Err(AmlError::TypeMismatch),
     }
+}
+
+/// Write an SMBus/IPMI field (ACPICA `acpi_ex_write_serial_bus`): the
+/// source must be a Buffer; the result is the transfer buffer the region
+/// handler filled in.
+fn write_serial_field(path: &str, value: Value) -> Result<Vec<u8>, AmlError> {
+    let PublicValue::Buffer(bytes) = value.resolve()?.snapshot()? else {
+        return Err(AmlError::TypeMismatch);
+    };
+    crate::oregion::write_serial_field(path, &bytes)
+        .ok_or(AmlError::TypeMismatch)?
+        .map_err(AmlError::from)
 }
 
 fn store_named_data(path: &str, source: Value) -> Result<(), AmlError> {

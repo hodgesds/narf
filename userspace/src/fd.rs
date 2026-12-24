@@ -143,6 +143,16 @@ pub(crate) struct OpenFileDescription {
     /// lazily detached mount, and so its superblock, alive until `__fput`
     /// drops it last. Dropped with the description, after its `Drop` ran.
     mount: IrqSafeSpinLock<Option<Arc<narf_filesystem::SuperActive>>>,
+    /// The rights among Landlock's `TRUNCATE` and `IOCTL_DEV` that the opener
+    /// did not have (`landlock_file(file)->allowed_access`, inverted). Decided
+    /// by the open and kept, whoever uses the file later.
+    landlock_denied: u32,
+    /// The domain that the owner of [`Self::fasync`] is signalled from
+    /// (`landlock_file(file)->fown_subject`), if it keeps signals to itself.
+    signal_domain: IrqSafeSpinLock<Option<Arc<crate::landlock::Domain>>>,
+    /// Linux's `file::f_cred`: who opened the file. Recorded when the file is
+    /// opened by path; a pipe or a memfd has none.
+    cred: IrqSafeSpinLock<Option<crate::cred::FileCred>>,
     /// The file that an OFD lock or a `flock` was asked for on. Most
     /// descriptions never ask, and then their last close has no locks to drop.
     locked_file: IrqSafeSpinLock<Option<locks::FileKey>>,
@@ -273,8 +283,14 @@ fn append_lock_index(ops: &Arc<dyn FileOps>) -> usize {
 impl OpenFileDescription {
     /// This description is about to ask for a lock of its own on `file`, the
     /// file it has open, so its last close has to look for one.
+    ///
+    /// The key of an overlay file changes when it is copied up. A lock under
+    /// the old key is one that nobody would find again, so it goes.
     pub(crate) fn note_lock(&self, file: locks::FileKey) {
-        *self.locked_file.lock() = Some(file);
+        let previous = self.locked_file.lock().replace(file);
+        if let Some(previous) = previous.filter(|previous| *previous != file) {
+            locks::remove_description(previous, self.lock_owner());
+        }
     }
 
     /// Hold `active`, the superblock of the mount this file was opened
@@ -284,6 +300,20 @@ impl OpenFileDescription {
         let previous = core::mem::replace(&mut *self.mount.lock(), active);
         // Released outside the lock: it may be the superblock's last.
         drop(previous);
+    }
+
+    /// `task` opened this file.
+    pub(crate) fn opened_by(&self, task: u64) {
+        let cred = crate::cred::FileCred::of(task);
+        let previous = self.cred.lock().replace(cred);
+        // Released outside the lock: it may be the last reference to a user
+        // namespace.
+        drop(previous);
+    }
+
+    /// The credential this file was opened with, if that was by path.
+    pub(crate) fn opener(&self) -> Option<crate::cred::FileCred> {
+        self.cred.lock().clone()
     }
 
     /// Another reference on the superblock this description holds — what
@@ -398,8 +428,16 @@ impl OpenFileDescription {
     }
 
     pub(crate) fn fasync_snapshot(&self) -> FasyncSnapshot {
-        let state = *self.fasync.lock();
-        FasyncSnapshot {
+        self.fasync_delivery().0
+    }
+
+    /// [`Self::fasync_snapshot`] and the Landlock domain that goes with that
+    /// owner, whom only that one may signal for this file
+    /// (`hook_file_send_sigiotask`).
+    pub(crate) fn fasync_delivery(&self) -> (FasyncSnapshot, Option<Arc<crate::landlock::Domain>>) {
+        let state = self.fasync.lock();
+        let domain = self.signal_domain.lock().clone();
+        let snapshot = FasyncSnapshot {
             owner: state.owner,
             owner_type: state.owner_type,
             signal: state.signal,
@@ -407,7 +445,8 @@ impl OpenFileDescription {
             owner_uid: state.owner_uid,
             owner_euid: state.owner_euid,
             enabled: state.enabled,
-        }
+        };
+        (snapshot, domain)
     }
 
     pub(crate) fn set_fasync_owner(
@@ -416,12 +455,24 @@ impl OpenFileDescription {
         owner_type: i32,
         uid: u32,
         euid: u32,
+        signal_domain: Option<Arc<crate::landlock::Domain>>,
     ) {
-        let mut state = self.fasync.lock();
-        state.owner = owner;
-        state.owner_type = owner_type;
-        state.owner_uid = uid;
-        state.owner_euid = euid;
+        let previous = {
+            let mut state = self.fasync.lock();
+            state.owner = owner;
+            state.owner_type = owner_type;
+            state.owner_uid = uid;
+            state.owner_euid = euid;
+            let mut domain = self.signal_domain.lock();
+            core::mem::replace(&mut *domain, signal_domain)
+        };
+        // Outside the locks: a domain holds files.
+        drop(previous);
+    }
+
+    /// Whether the opener of this file lacked the Landlock right `right`.
+    pub(crate) fn landlock_denies(&self, right: u32) -> bool {
+        self.landlock_denied & right != 0
     }
 
     pub(crate) fn set_fasync_signal(&self, signal: u32) {
@@ -470,6 +521,18 @@ pub const O_CLOEXEC: u32 = 0o2000000;
 /// Path-only open description. Unlike the access-mode value 0 (`O_RDONLY`),
 /// an `O_PATH` file has neither Linux `FMODE_READ` nor `FMODE_WRITE`.
 pub const O_PATH: u32 = 0o10000000;
+
+/// `FMODE_READ`, which `OPEN_FMODE` gives `O_RDONLY` and `O_RDWR`. Access
+/// mode 3 opens a file for ioctls: it needs read and write permission and
+/// gives neither. An `O_PATH` file has none either.
+pub(crate) fn opened_for_reading(status_flags: u32) -> bool {
+    status_flags & O_PATH == 0 && matches!(status_flags & O_ACCMODE, O_RDONLY | O_RDWR)
+}
+
+/// `FMODE_WRITE`: see [`opened_for_reading`].
+pub(crate) fn opened_for_writing(status_flags: u32) -> bool {
+    status_flags & O_PATH == 0 && matches!(status_flags & O_ACCMODE, O_WRONLY | O_RDWR)
+}
 
 /// Settable subset of file status flags per `F_SETFL`. Linux honours
 /// these and silently masks the rest.
@@ -797,25 +860,28 @@ impl FdTable {
         Some(candidate)
     }
 
-    fn install_reserved(&mut self, fd: u32, entry: FdEntry) -> bool {
+    fn install_reserved(&mut self, fd: u32, entry: FdEntry, landlock_denied: u32) -> bool {
         if !self.reserved.contains(&fd) || self.slots.get(fd as usize).is_some_and(Option::is_some)
         {
             return false;
         }
-        self.set(fd, entry);
+        let description = Self::restricted_description(&entry, landlock_denied);
+        self.set_with_description(fd, entry, description);
         true
     }
 
-    pub(crate) fn install_reserved_batch(&mut self, entries: Vec<(u32, FdEntry)>) -> bool {
-        if entries.iter().any(|(fd, _)| {
+    /// Each entry with the Landlock rights that its opener lacked.
+    pub(crate) fn install_reserved_batch(&mut self, entries: Vec<(u32, FdEntry, u32)>) -> bool {
+        if entries.iter().any(|(fd, ..)| {
             !self.reserved.contains(fd) || self.slots.get(*fd as usize).is_some_and(Option::is_some)
         }) {
             return false;
         }
-        for (fd, entry) in entries {
+        for (fd, entry, landlock_denied) in entries {
             let removed = self.reserved.remove(&fd);
             debug_assert!(removed);
-            self.set(fd, entry);
+            let description = Self::restricted_description(&entry, landlock_denied);
+            self.set_with_description(fd, entry, description);
         }
         true
     }
@@ -829,6 +895,12 @@ impl FdTable {
     }
 
     fn new_description(entry: &FdEntry) -> Description {
+        Self::restricted_description(entry, 0)
+    }
+
+    /// The description of a file whose opener lacked the Landlock rights
+    /// `landlock_denied`.
+    fn restricted_description(entry: &FdEntry, landlock_denied: u32) -> Description {
         Arc::new(OpenFileDescription {
             state: IrqSafeSpinLock::new(OpenFileState {
                 offset: entry.offset,
@@ -851,6 +923,9 @@ impl FdTable {
             fasync_ops: Arc::downgrade(&entry.ops),
             name: IrqSafeSpinLock::new(None),
             mount: IrqSafeSpinLock::new(None),
+            landlock_denied,
+            signal_domain: IrqSafeSpinLock::new(None),
+            cred: IrqSafeSpinLock::new(None),
             locked_file: IrqSafeSpinLock::new(None),
             dir_stream: narf_filesystem::DirStream::new(),
         })
@@ -974,6 +1049,41 @@ impl FdTable {
         }
         self.set_with_description(target as u32, entry, description);
         Some(target as u32)
+    }
+
+    /// Install a transferred file at one exact slot, atomically replacing
+    /// that slot — `SECCOMP_ADDFD_FLAG_SETFD`, whose man page is explicit
+    /// that an already-open target descriptor "will be replaced". The
+    /// outer `None` refuses the install (the slot is reserved for an
+    /// in-flight fanotify event, or at/above RLIMIT_NOFILE, which Linux
+    /// answers `-EBADF` for a named descriptor); otherwise the file the
+    /// replaced slot held, for [`close_files`] once the table lock is
+    /// dropped, exactly as [`FdTable::duplicate_to`] returns it.
+    pub(crate) fn open_transferred_at(
+        &mut self,
+        newfd: u32,
+        ops: Arc<dyn FileOps>,
+        description: Description,
+        status_flags: u32,
+        flags: u32,
+    ) -> Option<Option<ClosedFile>> {
+        if self.reserved.contains(&newfd) || u64::from(newfd) >= self.nofile_limit {
+            return None;
+        }
+        let entry = FdEntry {
+            ops,
+            offset: description.state.lock().offset,
+            flags,
+            status_flags,
+        };
+        let new = newfd as usize;
+        let replaced = self.slots.get_mut(new).and_then(Option::take);
+        let replaced = replaced.map(|entry| {
+            let description = self.descriptions[new].take();
+            self.closed(entry, description)
+        });
+        self.set_with_description(newfd, entry, description);
+        Some(replaced)
     }
 
     /// Remove the entry at `fd`, for a system call that fails after it made the
@@ -1185,7 +1295,7 @@ fn fresh_table() -> FdTable {
             names::bind(
                 &description,
                 String::from("/dev/console"),
-                None,
+                names::OpenedOn::default(),
                 false,
                 false,
             );
@@ -1322,9 +1432,16 @@ pub(crate) struct FdReservation {
     task_id: u64,
     fd: u32,
     active: bool,
+    landlock_denied: u32,
 }
 
 impl FdReservation {
+    /// The file to be installed is one that Landlock does not allow these
+    /// rights on ([`OpenFileDescription::landlock_denies`]).
+    pub(crate) fn deny_landlock(&mut self, rights: u32) {
+        self.landlock_denied = rights;
+    }
+
     /// The reserved descriptor number, for ioctls that copy it out to the
     /// caller before `fd_install` (Linux `sync_file_ioctl_merge`,
     /// `dma_buf_export_sync_file`).
@@ -1333,8 +1450,10 @@ impl FdReservation {
     }
 
     pub(crate) fn install(mut self, entry: FdEntry) -> Option<u32> {
-        let installed = with_table(self.task_id, |table| table.install_reserved(self.fd, entry))
-            .unwrap_or(false);
+        let installed = with_table(self.task_id, |table| {
+            table.install_reserved(self.fd, entry, self.landlock_denied)
+        })
+        .unwrap_or(false);
         if installed {
             self.active = false;
             Some(self.fd)
@@ -1360,6 +1479,7 @@ pub(crate) fn reserve(task_id: u64) -> Option<FdReservation> {
         task_id,
         fd,
         active: true,
+        landlock_denied: 0,
     })
 }
 
@@ -1482,52 +1602,24 @@ pub fn open_fds(task_id: u64) -> Vec<u32> {
 /// bytes are exactly the kernel struct (the speeds live at offset 52+).
 const KERNEL_TERMIOS_LEN: usize = 36;
 
-/// SMAP-safe read of a kernel `struct termios` (36 bytes) from a user
-/// pointer, zero-extended into NARF's 60-byte internal buffer. Uses
-/// `read_unaligned` inside the SMAP window deliberately: a memcpy escapes
-/// the STAC/CLAC bracket and faults the kernel reading the user page.
+/// Read a kernel `struct termios` (36 bytes) from a user pointer,
+/// zero-extended into NARF's 60-byte internal buffer. A bad pointer is
+/// `EFAULT`.
 unsafe fn read_user_termios(uptr: u64) -> Result<[u8; 60], FsError> {
-    if uptr == 0 || crate::handlers::validate_user_range(uptr, KERNEL_TERMIOS_LEN).is_err() {
-        return Err(FsError::InvalidData);
-    }
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: range-validated; with_user_access brackets SMAP and
-    // read_unaligned emits inline loads.
-    let k = unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::read_unaligned(uptr as *const [u8; KERNEL_TERMIOS_LEN])
-        })
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    // SAFETY: range-validated; no SMAP off x86_64.
-    let k = unsafe { core::ptr::read_unaligned(uptr as *const [u8; KERNEL_TERMIOS_LEN]) };
     let mut out = [0u8; 60];
-    out[..KERNEL_TERMIOS_LEN].copy_from_slice(&k);
+    // SAFETY: ioctl syscall context; `copy_from_user` checks the range and
+    // survives a fault.
+    unsafe { crate::handlers::copy_from_user(&mut out[..KERNEL_TERMIOS_LEN], uptr) }
+        .map_err(|_| FsError::BadAddress)?;
     Ok(out)
 }
 
-/// SMAP-safe write of a kernel `struct termios` (the first 36 bytes of
-/// NARF's 60-byte internal buffer) to a user pointer.
+/// Write a kernel `struct termios` (the first 36 bytes of NARF's 60-byte
+/// internal buffer) to a user pointer.
 unsafe fn write_user_termios(uptr: u64, src: [u8; 60]) -> Result<(), FsError> {
-    if uptr == 0 || crate::handlers::validate_user_range(uptr, KERNEL_TERMIOS_LEN).is_err() {
-        return Err(FsError::InvalidData);
-    }
-    let mut k = [0u8; KERNEL_TERMIOS_LEN];
-    k.copy_from_slice(&src[..KERNEL_TERMIOS_LEN]);
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: range-validated; with_user_access brackets SMAP and
-    // write_unaligned emits inline stores.
-    unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::write_unaligned(uptr as *mut [u8; KERNEL_TERMIOS_LEN], k)
-        });
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    // SAFETY: range-validated; no SMAP off x86_64.
-    unsafe {
-        core::ptr::write_unaligned(uptr as *mut [u8; KERNEL_TERMIOS_LEN], k);
-    }
-    Ok(())
+    // SAFETY: as in `read_user_termios`.
+    unsafe { crate::handlers::copy_to_user(uptr, &src[..KERNEL_TERMIOS_LEN]) }
+        .map_err(|_| FsError::BadAddress)
 }
 
 /// Kernel `struct termios2` length: the 36-byte `termios` + `c_ispeed`/
@@ -1537,51 +1629,27 @@ const KERNEL_TERMIOS2_LEN: usize = 44;
 /// console (no real line rate); tcgetattr only needs a consistent value.
 const TERMIOS2_BAUD: u32 = 38400;
 
-/// SMAP-safe read of a kernel `struct termios2` (44 bytes); keep the 36-byte
-/// `termios` part in NARF's 60-byte internal buffer (speeds are meaningless
-/// for a virtual console).
+/// Read a kernel `struct termios2` (44 bytes); keep the 36-byte `termios`
+/// part in NARF's 60-byte internal buffer (speeds are meaningless for a
+/// virtual console).
 unsafe fn read_user_termios2(uptr: u64) -> Result<[u8; 60], FsError> {
-    if uptr == 0 || crate::handlers::validate_user_range(uptr, KERNEL_TERMIOS2_LEN).is_err() {
-        return Err(FsError::InvalidData);
-    }
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: range-validated; with_user_access brackets SMAP.
-    let k = unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::read_unaligned(uptr as *const [u8; KERNEL_TERMIOS_LEN])
-        })
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    // SAFETY: range-validated; no SMAP off x86_64.
-    let k = unsafe { core::ptr::read_unaligned(uptr as *const [u8; KERNEL_TERMIOS_LEN]) };
+    let mut k = [0u8; KERNEL_TERMIOS2_LEN];
+    // SAFETY: as in `read_user_termios`.
+    unsafe { crate::handlers::copy_from_user(&mut k, uptr) }.map_err(|_| FsError::BadAddress)?;
     let mut out = [0u8; 60];
-    out[..KERNEL_TERMIOS_LEN].copy_from_slice(&k);
+    out[..KERNEL_TERMIOS_LEN].copy_from_slice(&k[..KERNEL_TERMIOS_LEN]);
     Ok(out)
 }
 
-/// SMAP-safe write of a kernel `struct termios2` (44 bytes): the 36-byte
-/// `termios` (first 36 bytes of the internal buffer) + `c_ispeed`/`c_ospeed`.
+/// Write a kernel `struct termios2` (44 bytes): the 36-byte `termios` (first
+/// 36 bytes of the internal buffer) + `c_ispeed`/`c_ospeed`.
 unsafe fn write_user_termios2(uptr: u64, src: [u8; 60]) -> Result<(), FsError> {
-    if uptr == 0 || crate::handlers::validate_user_range(uptr, KERNEL_TERMIOS2_LEN).is_err() {
-        return Err(FsError::InvalidData);
-    }
     let mut k = [0u8; KERNEL_TERMIOS2_LEN];
     k[..KERNEL_TERMIOS_LEN].copy_from_slice(&src[..KERNEL_TERMIOS_LEN]);
     k[36..40].copy_from_slice(&TERMIOS2_BAUD.to_ne_bytes());
     k[40..44].copy_from_slice(&TERMIOS2_BAUD.to_ne_bytes());
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: range-validated; with_user_access brackets SMAP.
-    unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::write_unaligned(uptr as *mut [u8; KERNEL_TERMIOS2_LEN], k)
-        });
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    // SAFETY: range-validated; no SMAP off x86_64.
-    unsafe {
-        core::ptr::write_unaligned(uptr as *mut [u8; KERNEL_TERMIOS2_LEN], k);
-    }
-    Ok(())
+    // SAFETY: as in `read_user_termios`.
+    unsafe { crate::handlers::copy_to_user(uptr, &k) }.map_err(|_| FsError::BadAddress)
 }
 
 /// The boot console behind fd 0/1/2: `/dev/console`, i.e. the tty the
@@ -1762,6 +1830,10 @@ pub fn __test_reset_tty() {
 }
 
 impl FileOps for ConsoleFile {
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
     /// init's fds 0/1/2 are, on Linux, `console_on_rootfs`'s open of
     /// `/dev/console` (TTYAUX_MAJOR 5, minor 1): report that node's
     /// `st_rdev` and devfs inode so `ttyname`, which matches `/proc/self/fd/N`
@@ -1877,9 +1949,7 @@ impl FileOps for ConsoleFile {
     }
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
         // Terminal ioctls. All return Ok(0) on success; any
-        // user-pointer fault is reported as FsError::InvalidData
-        // (→ EINVAL at the syscall layer — close enough to EFAULT
-        // for ABI purposes since the wire shape is the same).
+        // user-pointer fault is FsError::BadAddress (EFAULT).
         match cmd {
             TCGETS => {
                 // Return the current termios from the shared console_tty
@@ -1888,7 +1958,7 @@ impl FileOps for ConsoleFile {
                 // cooked tty (ICANON|ECHO). The discipline now enforces it.
                 let raw = console_port().termios();
                 // SAFETY: `arg` is the user `struct termios *` from ioctl;
-                // write_user_termios range-validates + SMAP-brackets it.
+                // write_user_termios range-checks it and survives a fault.
                 unsafe { write_user_termios(arg as u64, raw)? };
                 Ok(0)
             }
@@ -1939,7 +2009,7 @@ impl FileOps for ConsoleFile {
                 // SAFETY: `copy_to_user` validates `arg` through the SMAP
                 // window; the length is the fixed 4-byte `pid_t` encoding.
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &bytes) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 Ok(0)
             }
@@ -1981,7 +2051,7 @@ impl FileOps for ConsoleFile {
                 // `bytes` buffer holding the serialized `struct winsize`.
                 // SAFETY: Valid memory or trusted environment
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &bytes) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 Ok(0)
             }
@@ -1992,7 +2062,7 @@ impl FileOps for ConsoleFile {
                 // `bytes` buffer that receives the serialized `struct winsize`.
                 // SAFETY: Valid memory or trusted environment
                 if unsafe { crate::handlers::copy_from_user(&mut bytes, arg as u64) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 // SAFETY: `Winsize` is a `repr(C)` POD of four `u16` (8 bytes)
                 // with no padding and every bit pattern valid, so the
@@ -2012,7 +2082,7 @@ impl FileOps for ConsoleFile {
                 // little-endian encoding of the `i32` pending-byte count.
                 // SAFETY: Valid memory or trusted environment
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &bytes) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 Ok(0)
             }
@@ -2044,7 +2114,7 @@ impl FileOps for ConsoleFile {
                 // little-endian encoding of the `pid_t` foreground pgid.
                 // SAFETY: Valid memory or trusted environment
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &bytes) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 Ok(0)
             }
@@ -2055,7 +2125,7 @@ impl FileOps for ConsoleFile {
                 // buffer that receives the little-endian `pid_t` pgid.
                 // SAFETY: Valid memory or trusted environment
                 if unsafe { crate::handlers::copy_from_user(&mut bytes, arg as u64) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 let pgrp = i32::from_le_bytes(bytes);
                 if pgrp < 0 {
@@ -2096,7 +2166,7 @@ impl FileOps for ConsoleFile {
                 // little-endian encoding of the `int` keyboard mode.
                 // SAFETY: Valid memory or trusted environment
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &bytes) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 Ok(0)
             }
@@ -2107,7 +2177,7 @@ impl FileOps for ConsoleFile {
                 // SAFETY: `copy_to_user` validates `arg` through the SMAP
                 // window; the length is the fixed 4-byte `int` encoding.
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &bytes) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 Ok(0)
             }
@@ -2131,7 +2201,7 @@ impl FileOps for ConsoleFile {
                 // window; the length is the fixed 4-byte `int` encoding.
                 // SAFETY: Valid memory or trusted environment
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &bytes) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 Ok(0)
             }
@@ -2149,7 +2219,7 @@ impl FileOps for ConsoleFile {
                 // encoding.
                 // SAFETY: Valid memory or trusted environment
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &bytes) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 Ok(0)
             }
@@ -2184,7 +2254,7 @@ impl FileOps for ConsoleFile {
                 // encoding.
                 // SAFETY: Valid memory or trusted environment
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &bytes) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 Ok(0)
             }
@@ -2195,7 +2265,7 @@ impl FileOps for ConsoleFile {
                 // receives the serialized `struct vt_mode`.
                 // SAFETY: Valid memory or trusted environment
                 if unsafe { crate::handlers::copy_from_user(&mut bytes, arg as u64) }.is_err() {
-                    return Err(FsError::InvalidData);
+                    return Err(FsError::BadAddress);
                 }
                 let mode = narf_filesystem::vt::VtMode {
                     mode: bytes[0],

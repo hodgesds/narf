@@ -297,6 +297,7 @@ impl AssociatedFixture {
                 max_bandwidth_mhz: if wide.is_some() { 40 } else { 20 },
                 max_power_dbm: 17,
                 flags: narf_wireless::reg::RegFlags::empty(),
+                dfs_cac_ms: 0,
             }],
         }));
         let source = Cap::bootstrap();

@@ -62,6 +62,7 @@ fn domain() -> Arc<IrqSafeSpinLock<narf_wireless::reg::RegulatoryDomain>> {
             max_bandwidth_mhz: 40,
             max_power_dbm: 17,
             flags: narf_wireless::reg::RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }))
 }
@@ -528,6 +529,7 @@ fn raw_epoch_and_current_span() -> Result<(), &'static str> {
         max_bandwidth_mhz: 40,
         max_power_dbm: 17,
         flags: narf_wireless::reg::RegFlags::NO_IR,
+        dfs_cac_ms: 0,
     });
     let factory = h.firmware.factory().ok_or("EU raw current factory")?;
     // The sealed copied proof re-enters the original model domain through

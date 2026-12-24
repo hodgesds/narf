@@ -288,6 +288,93 @@ kernel_test_in!(
     smoke_signal_ptrace_owns_only_its_pending_instance
 );
 
+/// A tracer that answers every forced SIGSEGV with a signal whose frame cannot
+/// be written either is asked again and again, on the same kernel stack.
+#[cfg(feature = "kernel-test")]
+fn smoke_signal_replaced_segv_keeps_the_kernel_stack() -> TestResult {
+    const SIG: u32 = 10;
+    const TRAPS: usize = 8;
+
+    struct Fixture;
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            crate::ptrace::__test_answer_traps(0, 0);
+            crate::ptrace::__test_set_tracer(FAKE_TASK, None);
+            crate::jobctl::__test_reset(FAKE_TASK);
+        }
+    }
+
+    /// No frame can be written. Notes how deep the stack is at each try.
+    #[derive(Default)]
+    struct Frame {
+        args: SyscallArgs,
+        depths: alloc::vec::Vec<usize>,
+    }
+    impl TrapContext for Frame {
+        fn args(&self) -> &SyscallArgs {
+            &self.args
+        }
+        fn set_return(&mut self, _: SyscallReturn) {}
+        fn user_rsp(&self) -> u64 {
+            0
+        }
+        fn rip(&self) -> u64 {
+            0
+        }
+        fn set_rip(&mut self, _: u64) {}
+        fn redirect_to_kernel(&mut self, _: u64, _: u64) -> bool {
+            false
+        }
+        fn returning_to_user(&self) -> bool {
+            true
+        }
+        #[inline(never)]
+        fn deliver_signal(&mut self, _: &crate::SigDeliveryParams) -> bool {
+            let here = 0u8;
+            self.depths
+                .push(core::hint::black_box(&here) as *const u8 as usize);
+            false
+        }
+    }
+
+    with_setup(|| {
+        if call(Syscall::Sigaction.raw(), a1(u64::from(SIG), 0x400000)) != Some(0) {
+            return Err("cannot install a handler");
+        }
+        let shared = crate::handlers::shared_pending_key(FAKE_TASK);
+        if crate::handlers::__test_queue_signal(shared, SIG, -1, 1, 1).is_none() {
+            return Err("cannot queue a signal");
+        }
+        crate::ptrace::__test_set_tracer(FAKE_TASK, Some(FAKE_TASK + 1));
+        let _fixture = Fixture;
+        crate::ptrace::__test_answer_traps(SIG, TRAPS);
+        let mut ctx = Frame::default();
+        if !crate::default_signal_delivery(&mut ctx, crate::handlers::SYSCALL_NUM_NONE) {
+            return Err("the signal was not delivered");
+        }
+        // The first trap was for the queued signal, the others for a SIGSEGV.
+        // The one after the last answer stays.
+        if ctx.depths.len() != TRAPS || !crate::ptrace::is_task_ptrace_stopped(FAKE_TASK) {
+            return Err("the tracer was not asked about each forced SIGSEGV");
+        }
+        let captured =
+            crate::ptrace::__test_last_siginfo(FAKE_TASK).ok_or("the last trap has no siginfo")?;
+        if captured[0..4] != 11i32.to_ne_bytes() {
+            return Err("the last trap is not for a SIGSEGV");
+        }
+        let forced = &ctx.depths[1..];
+        if forced.iter().any(|depth| depth.abs_diff(forced[0]) > 256) {
+            return Err("every forced SIGSEGV took more of the kernel stack");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "userspace/signals",
+    smoke_signal_replaced_segv_keeps_the_kernel_stack
+);
+
 // ── Kill ────────────────────────────────────────────────────────────
 // sys_kill(pid, sig): sig>=32 → invalid_op(); else ORs the pending bit
 // and returns ok(0). FAKE_TASK targeting itself is reachable.
@@ -458,6 +545,99 @@ fn smoke_abi_signal_job_stop_preserves_interrupted_return_register() -> TestResu
 kernel_test_in!(
     "syscall_abi",
     smoke_abi_signal_job_stop_preserves_interrupted_return_register
+);
+
+/// The cgroup v2 freezer (`cgroup_freeze_task`, `do_freezer_trap`) is not job
+/// control: a frozen thread sleeps in the freezer with its signals pending,
+/// is not "stopped" (no SIGCHLD, `/proc` state 'S'), wakes for a stop that
+/// becomes pending, and a thaw lets it go. With no stack to sleep on, as
+/// here, the sleep stays, which leaves its state to look at.
+#[cfg(feature = "cgroup")]
+fn smoke_abi_signal_cgroup_freeze_traps_one_thread() -> TestResult {
+    struct FreezeCtx {
+        args: SyscallArgs,
+        ret: SyscallReturn,
+    }
+
+    impl TrapContext for FreezeCtx {
+        fn args(&self) -> &SyscallArgs {
+            &self.args
+        }
+
+        fn set_return(&mut self, ret: SyscallReturn) {
+            self.ret = ret;
+        }
+
+        fn user_rsp(&self) -> u64 {
+            0
+        }
+
+        fn rip(&self) -> u64 {
+            0x1234_5678
+        }
+
+        fn set_rip(&mut self, _rip: u64) {}
+
+        fn redirect_to_kernel(&mut self, _rip: u64, _rsp: u64) -> bool {
+            false
+        }
+
+        fn returning_to_user(&self) -> bool {
+            true
+        }
+    }
+
+    use crate::jobctl::{CGROUP_FROZEN, TRAP_FREEZE, TRAP_STOP};
+    with_setup(|| {
+        crate::jobctl::__test_reset(FAKE_TASK);
+        let mut ctx = FreezeCtx {
+            args: SyscallArgs::default(),
+            ret: SyscallReturn::ok(0),
+        };
+        crate::jobctl::set_cgroup_freeze(FAKE_TASK, true);
+        if crate::jobctl::flags(FAKE_TASK) & TRAP_FREEZE == 0
+            || !crate::handlers::is_signal_pending(FAKE_TASK)
+        {
+            return Err("a freeze did not leave the freezer trap pending");
+        }
+        let _ =
+            crate::handlers::default_signal_delivery(&mut ctx, crate::handlers::SYSCALL_NUM_NONE);
+        if crate::jobctl::flags(FAKE_TASK) & CGROUP_FROZEN == 0 {
+            return Err("the thread did not enter the freezer");
+        }
+        if crate::handlers::is_task_stopped(FAKE_TASK) || !crate::jobctl::parked(FAKE_TASK) {
+            return Err("a frozen thread must be parked but not stopped");
+        }
+        // An ordinary signal stays pending and does not end the sleep.
+        crate::handlers::raise_signal_pending(FAKE_TASK, 10);
+        if !crate::jobctl::parked(FAKE_TASK) {
+            return Err("an ordinary signal woke a frozen thread");
+        }
+        // A trap that becomes pending (PTRACE_INTERRUPT's path) comes first:
+        // it ends the sleep, and the freeze waits behind it.
+        crate::jobctl::interrupt(FAKE_TASK);
+        let word = crate::jobctl::flags(FAKE_TASK);
+        if word & CGROUP_FROZEN != 0 || crate::jobctl::freezer_trap(word) {
+            return Err("a pending trap did not take the thread out of the freezer");
+        }
+        crate::jobctl::__test_update(FAKE_TASK, TRAP_STOP, 0);
+        if !crate::jobctl::freezer_trap(crate::jobctl::flags(FAKE_TASK)) {
+            return Err("the freeze did not come back once the stop was gone");
+        }
+        crate::jobctl::set_cgroup_freeze(FAKE_TASK, false);
+        if crate::jobctl::flags(FAKE_TASK) & (TRAP_FREEZE | CGROUP_FROZEN) != 0
+            || crate::jobctl::parked(FAKE_TASK)
+        {
+            return Err("a thaw did not release the thread");
+        }
+        crate::jobctl::__test_reset(FAKE_TASK);
+        Ok(())
+    })
+}
+#[cfg(feature = "cgroup")]
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_signal_cgroup_freeze_traps_one_thread
 );
 
 fn smoke_abi_signal_pending_task_count_tracks_transitions() -> TestResult {

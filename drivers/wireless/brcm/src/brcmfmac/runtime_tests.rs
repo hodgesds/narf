@@ -319,9 +319,9 @@ impl runtime::Bus for Model {
             return Ok(());
         };
         self.0.lock().restores += 1;
-        if narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain
-            && !narf_io::iommu::device_dma_blocked(bdf)
-        {
+        // As `PcieBackplane::restore_dma`: a first generation has no
+        // default domain to return to yet.
+        if narf_io::iommu::restore_device_dma(bdf) == Err(narf_io::IoError::NotMapped) {
             narf_io::iommu::default_domain(bdf).map_err(|_| runtime::Error::Access)?;
         }
         narf_io::iommu::restore_device_dma(bdf).map_err(|_| runtime::Error::Access)
@@ -1614,6 +1614,7 @@ fn smoke_fullmac_station_initializes_over_actual_msgbuf() -> TestResult {
             max_bandwidth_mhz: 20,
             max_power_dbm: 17,
             flags: narf_wireless::reg::RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     };
     let mut initialization = pin!(crate::cyw43439::station::Station::initialize(

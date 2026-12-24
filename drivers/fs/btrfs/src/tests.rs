@@ -38,6 +38,8 @@ mod group_commit;
 mod grow_tall;
 mod hung_wait;
 mod inode_lock;
+mod item_limits;
+mod member_selection;
 mod metadata_times;
 mod mirror_repair;
 mod ordered_data;
@@ -48,6 +50,8 @@ mod safety;
 mod sg_io;
 mod snapshot_gen;
 mod snapshots;
+mod space;
+mod subvolumes;
 mod tree_log;
 mod two_handles;
 mod verified_copies;
@@ -1205,6 +1209,54 @@ fn smoke_btrfs_sys_chunk_array_parse() -> TestResult {
         || set.parity.iter().map(|s| s.devid).collect::<Vec<_>>() != alloc::vec![4, 1]
     {
         return TestResult::Fail("RAID6 data/P/Q rotation mapped incorrectly");
+    }
+    // Overlapping chunks are corruption, not first-match (#3611):
+    // a second sys-array chunk claiming part of the first chunk's
+    // logical range must refuse the seed, as must a zero-length
+    // chunk. Adjacent (touching) chunks stay legal.
+    let mut overlap = build_sys_chunk(
+        0x10_0000,
+        0x10_0000,
+        0x50_0000,
+        format::BLOCK_GROUP_SYSTEM,
+        1,
+    );
+    overlap.extend(build_sys_chunk(
+        0x18_0000,
+        0x10_0000,
+        0x60_0000,
+        format::BLOCK_GROUP_SYSTEM,
+        1,
+    ));
+    if !matches!(
+        ChunkMap::seed_from_sys_array(&overlap),
+        Err(FsError::InvalidData)
+    ) {
+        return TestResult::Fail("overlapping sys chunks must be InvalidData");
+    }
+    let zero = build_sys_chunk(0x10_0000, 0, 0x50_0000, format::BLOCK_GROUP_SYSTEM, 1);
+    if !matches!(
+        ChunkMap::seed_from_sys_array(&zero),
+        Err(FsError::InvalidData)
+    ) {
+        return TestResult::Fail("zero-length sys chunk must be InvalidData");
+    }
+    let mut adjacent = build_sys_chunk(
+        0x10_0000,
+        0x10_0000,
+        0x50_0000,
+        format::BLOCK_GROUP_SYSTEM,
+        1,
+    );
+    adjacent.extend(build_sys_chunk(
+        0x20_0000,
+        0x10_0000,
+        0x60_0000,
+        format::BLOCK_GROUP_SYSTEM,
+        1,
+    ));
+    if ChunkMap::seed_from_sys_array(&adjacent).is_err() {
+        return TestResult::Fail("adjacent sys chunks must parse");
     }
     TestResult::Pass
 }
@@ -3268,6 +3320,10 @@ fn smoke_btrfs_alternate_checksum_mounts() -> TestResult {
         };
         const LOG_MARK: u64 = 0x0000_2233_4455_6677;
         inode[136..144].copy_from_slice(&LOG_MARK.to_le_bytes());
+        // The fixture's inodes have generation 0, which in a log says that
+        // the inode exists and nothing more (`LOG_INODE_EXISTS`): replay
+        // keeps the tree's times then.
+        inode[0..8].copy_from_slice(&vol2.superblock().generation.to_le_bytes());
         if !matches!(
             poll_once(crate::write::write_log(&vol2, &[(key, inode)])),
             Some(Ok(()))
@@ -4004,6 +4060,11 @@ fn smoke_btrfs_mmap_cache_generation_tracks_mutations() -> TestResult {
     if !matches!(poll_once(root.unlink("gen-while-open.dat")), Some(Ok(()))) {
         return TestResult::Fail("unlink higher-numbered test inode failed");
     }
+    // The victim's last handle went after its unlink, so its number is free
+    // once the delayed iputs have evicted it.
+    if poll_once(vol.run_delayed_iputs()).is_none() {
+        return TestResult::Fail("the delayed iputs did not finish");
+    }
     let recycled = match poll_once(root.create("gen-recycled.dat")) {
         Some(Ok(f)) => f,
         _ => return TestResult::Fail("create gen-recycled.dat failed"),
@@ -4107,7 +4168,7 @@ kernel_test_in!(
     smoke_btrfs_mmap_cache_generation_preserves_replaced_open_inode
 );
 
-fn smoke_btrfs_write_rejections() -> TestResult {
+fn smoke_btrfs_nested_subvolume_writable() -> TestResult {
     use narf_filesystem::{FsError, FsInstance};
     let vol = match mount_fixture() {
         Ok(v) => v,
@@ -4115,8 +4176,9 @@ fn smoke_btrfs_write_rejections() -> TestResult {
     };
     let root = vol.root();
 
-    // A write into a nested subvolume is ReadOnly (only the default subvol is
-    // writable).
+    // #3275: `snap` is a nested subvolume of the mounted tree;
+    // Linux writes `/mnt/snap/file` in the same mount, so the
+    // write goes through a view of snap's tree.
     let snap = match poll_once(root.lookup_dir_async("snap")) {
         Some(Ok(d)) => d,
         _ => return TestResult::Fail("lookup snap failed"),
@@ -4126,15 +4188,49 @@ fn smoke_btrfs_write_rejections() -> TestResult {
         _ => return TestResult::Fail("lookup snap/inside.txt failed"),
     };
     if !matches!(
-        poll_once(inside.write(0, b"xxxxxxxxxxxxxx")),
-        Some(Err(FsError::ReadOnly))
+        poll_once(inside.write(0, b"inside subvol!\n")),
+        Some(Ok(15))
     ) {
-        return TestResult::Fail("subvolume write should be ReadOnly");
+        return TestResult::Fail("nested-subvolume write failed");
+    }
+    // A file created in the nested tree is created *there*:
+    // visible through a fresh descent, writable through the
+    // returned handle, and removable from the nested dir.
+    let created = match poll_once(snap.create("nested-new.txt")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("nested-subvolume create failed"),
+    };
+    if !matches!(poll_once(created.write(0, b"nested\n")), Some(Ok(7))) {
+        return TestResult::Fail("write to nested-created file failed");
+    }
+    let snap2 = match poll_once(root.lookup_dir_async("snap")) {
+        Some(Ok(d)) => d,
+        _ => return TestResult::Fail("re-lookup snap failed"),
+    };
+    let found = match poll_once(snap2.lookup_async("nested-new.txt")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("nested-created file not in nested tree"),
+    };
+    if read_all(&found, 64).as_deref() != Some(b"nested\n") {
+        return TestResult::Fail("nested-created file content wrong");
+    }
+    if poll_once(root.lookup_async("nested-new.txt")).is_some_and(|r| r.is_ok()) {
+        return TestResult::Fail("nested-created file leaked into mounted tree");
+    }
+    // Rename across subvolume trees is EXDEV, as in Linux.
+    if !matches!(
+        poll_once(snap.rename_to("inside.txt", &*root, "escaped.txt", 0)),
+        Some(Err(FsError::CrossDevice))
+    ) {
+        return TestResult::Fail("cross-subvolume rename was not EXDEV");
+    }
+    if !matches!(poll_once(snap.unlink("nested-new.txt")), Some(Ok(()))) {
+        return TestResult::Fail("nested-subvolume unlink failed");
     }
     TestResult::Pass
 }
 
-kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_write_rejections);
+kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_nested_subvolume_writable);
 
 fn smoke_btrfs_partial_and_append_write() -> TestResult {
     use narf_block::ram::RamBlockDevice;
@@ -7465,16 +7561,20 @@ fn smoke_btrfs_cow_node_split() -> TestResult {
     // Internal-node key-ptrs re-tile past the fanout into ordered level-1 nodes.
     let ptrs: Vec<(BtrfsKey, u64, u64)> = (0..130u64).map(|i| (mk(i), 0x1000 + i, 7)).collect();
     let header = alloc::vec![0u8; NS];
-    let nodes = regroup_internal(&header, &ptrs, NS, 1);
-    if nodes.len() < 2 {
-        return TestResult::Fail("internal node never split");
-    }
-    let total: usize = nodes
-        .iter()
-        .map(|nd| btree::nritems(nd).unwrap_or(0) as usize)
-        .sum();
-    if total != 130 || nodes.iter().any(|nd| btree::level(nd).unwrap_or(0) != 1) {
-        return TestResult::Fail("internal re-tiling lost pointers or level");
+    // An insert past the end keeps the first node full; one in the middle
+    // splits evenly, so neither half splits again at the next insert.
+    for (append, fills) in [(true, [121usize, 9]), (false, [65, 65])] {
+        let nodes = regroup_internal(&header, &ptrs, NS, 1, append);
+        if nodes.iter().any(|nd| btree::level(nd).unwrap_or(0) != 1) {
+            return TestResult::Fail("internal re-tiling lost the level");
+        }
+        let counts: Vec<usize> = nodes
+            .iter()
+            .map(|nd| btree::nritems(nd).unwrap_or(0) as usize)
+            .collect();
+        if counts != fills {
+            return TestResult::Fail("internal re-tiling: wrong fill");
+        }
     }
     TestResult::Pass
 }
@@ -8392,7 +8492,14 @@ fn smoke_btrfs_mount_subvol_option() -> TestResult {
         Ok(Some(crate::volume::Subvol::Name(ref n))) if n == "container/outer/inner" => {}
         _ => return TestResult::Fail("multi-level subvol path did not parse"),
     }
-    for bad in ["subvol=a//b", "subvol=a/./b", "subvol=a/../b"] {
+    // The top level, as `show_options` spells it and as `subvolid=0` means it.
+    for top in ["subvol=/", "subvolid=0", "subvolid=5"] {
+        match crate::parse_mount_subvol(top) {
+            Ok(Some(crate::volume::Subvol::Id(format::FS_TREE_OBJECTID))) => {}
+            _ => return TestResult::Fail("top-level selector did not parse"),
+        }
+    }
+    for bad in ["subvol=", "subvol=a//b", "subvol=a/./b", "subvol=a/../b"] {
         if crate::parse_mount_subvol(bad).is_ok() {
             return TestResult::Fail("ambiguous subvol path should be rejected");
         }
@@ -8724,7 +8831,7 @@ fn smoke_btrfs_subvolume_create_ioctl() -> TestResult {
     }
     if !matches!(
         poll_once(root.ioctl_async(crate::node::BTRFS_IOC_SUBVOL_CREATE_V2, 0, &fresh_args, 0,)),
-        Some(Err(FsError::InvalidData))
+        Some(Err(FsError::AlreadyExists))
     ) {
         return TestResult::Fail("SUBVOL_CREATE_V2 accepted a duplicate name");
     }
@@ -8977,7 +9084,7 @@ fn smoke_btrfs_snapshot_create_and_isolate() -> TestResult {
         }
         if !matches!(
             poll_once(root.snapshot_async(root.clone(), "snap", false)),
-            Some(Err(FsError::InvalidData))
+            Some(Err(FsError::AlreadyExists))
         ) {
             return TestResult::Fail("duplicate snapshot name was accepted");
         }
@@ -10064,6 +10171,7 @@ fn smoke_btrfs_rdev_decode() -> TestResult {
     let mk = |rdev: u64| {
         let inode = crate::inode::InodeItem {
             size: 0,
+            nbytes: 0,
             mode: 0,
             uid: 0,
             gid: 0,
@@ -12142,6 +12250,8 @@ kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_rw_gate_tree_refusals);
 /// writable, one transaction — never two independent writers.
 fn smoke_btrfs_rw_gate_one_core_per_fsid() -> TestResult {
     use narf_filesystem::FsInstance;
+    // Another copy of the fixture still being unmounted would be refused.
+    let _ = narf_filesystem::__test_flush_deactivations();
     let dev = writable_sparse(FIXTURE_LAPTOP_SPARSE);
     let source = dev.clone() as Arc<dyn narf_block::BlockDeviceSync>;
     let mount = |subvol: &str| {
@@ -15235,3 +15345,22 @@ kernel_test_in!(
     "drivers/fs/btrfs/race",
     smoke_btrfs_dropped_write_path_future_leaves_the_commit_clean
 );
+
+fn smoke_btrfs_nested_write_action() -> TestResult {
+    // Issue #3275: nested-subvolume write decision arms.
+    use crate::node::{nested_write_action, NestedWriteAction};
+    if nested_write_action(None, true, false) != NestedWriteAction::Direct {
+        return TestResult::Fail("mounted subvolume must write directly");
+    }
+    if nested_write_action(Some(256), false, true) != NestedWriteAction::ThroughView {
+        return TestResult::Fail("nested + view + writable must write through view");
+    }
+    if nested_write_action(Some(256), true, true) != NestedWriteAction::ReadOnly {
+        return TestResult::Fail("read-only subvolume flag must be honoured");
+    }
+    if nested_write_action(Some(256), false, false) != NestedWriteAction::ReadOnly {
+        return TestResult::Fail("nested without a view must stay read-only");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_nested_write_action);

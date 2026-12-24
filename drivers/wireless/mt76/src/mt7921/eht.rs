@@ -33,14 +33,37 @@ const MCS15_20MHZ: u8 = 0x08;
 const MCS15_80MHZ: u8 = 0x10;
 const MCS15_160MHZ: u8 = 0x20;
 
+/// Upstream `dev->has_eht` for MT7925 (#2494): true by
+/// construction, cleared only when the ACPI MTCL object reports
+/// BE disabled (`mt7925_regd_be_ctrl` — firmware/regulatory
+/// policy can forbid 802.11be on a given machine even though the
+/// silicon supports it). `mtcl_be_disabled` is `None` when the
+/// MTCL object is absent or unread, which upstream treats as
+/// enabled. The ACPI reader that produces this input is the
+/// remainder; the decision itself lives here so the gate has one
+/// definition the reader will feed.
+pub(crate) const fn has_eht(chip_id: u16, mtcl_be_disabled: Option<bool>) -> bool {
+    chip_id == 0x7925 && !matches!(mtcl_be_disabled, Some(true))
+}
+
 /// The firmware must report HE in the NIC PHY TLV, and the HT companion
 /// (and, on 5 GHz, VHT) must be qualified as for the HE profile. There
-/// is no EHT bit in the NIC PHY TLV: upstream `dev->has_eht` is true for
-/// MT7925 by construction (`mt7925_regd_be_ctrl` clears it only on an
-/// ACPI MTCL BE-disable, which NARF does not implement), so the gate is
-/// the chip id, as for `vht::wide160`.
+/// is no EHT bit in the NIC PHY TLV, so the EHT gate is
+/// [`has_eht`] with no MTCL input yet — as for `vht::wide160`, the
+/// chip id decides until the ACPI reader lands.
 pub(crate) fn qualified(info: RadioInfo, five: bool) -> bool {
-    info.chip_id == 0x7925 && super::he::qualified(info, five)
+    has_eht(info.chip_id, None) && super::he::qualified(info, five)
+}
+
+/// [`qualified`] with an MTCL BE-disable verdict (#2494): a
+/// machine whose firmware forbids BE must not advertise EHT even
+/// on MT7925 silicon.
+pub(crate) fn qualified_with_mtcl(
+    info: RadioInfo,
+    five: bool,
+    mtcl_be_disabled: Option<bool>,
+) -> bool {
+    has_eht(info.chip_id, mtcl_be_disabled) && super::he::qualified(info, five)
 }
 
 /// The station-iftype EHT capability exactly as `mt7925_init_eht_caps`
@@ -300,4 +323,25 @@ pub(crate) fn receive_allowed(selected_width: u8, v: u32, rx: EhtRx) -> bool {
         }
     }
     true
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod has_eht_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::has_eht;
+
+    fn smoke_mt7925_has_eht_mtcl() -> TestResult {
+        // MT7925 silicon, no MTCL verdict: EHT on (upstream
+        // construction default).
+        if !has_eht(0x7925, None) || !has_eht(0x7925, Some(false)) {
+            return TestResult::Fail("MT7925 without BE-disable must have EHT");
+        }
+        // MTCL BE-disable clears it; other chips never have it.
+        if has_eht(0x7925, Some(true)) || has_eht(0x7922, None) || has_eht(0x7921, Some(false)) {
+            return TestResult::Fail("BE-disable / non-7925 must not have EHT");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("mt76/mt7921-eht", smoke_mt7925_has_eht_mtcl);
 }

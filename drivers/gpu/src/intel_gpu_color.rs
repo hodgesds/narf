@@ -1106,3 +1106,139 @@ impl Owner {
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "intel_gpu_color_tests.rs"]
 mod tests;
+
+/// DSC enable admission: the sink must advertise DSC, the QP tables must be
+/// byte-verified against the Linux source before any deep-colour mode is
+/// programmed (the held item in the tracker), and at least one slice must
+/// be configured.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntelDscGateInput {
+    /// dsc capable.
+    pub dsc_capable: bool,
+    /// qp table verified.
+    pub qp_table_verified: bool,
+    /// slices.
+    pub slices: u32,
+    /// bpp x16.
+    pub bpp_x16: u32,
+}
+
+/// Outcome of the DSC enable admission decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntelDscGateDecision {
+    /// EnableDsc.
+    EnableDsc,
+    /// RefuseNoDsc.
+    RefuseNoDsc,
+    /// RefuseQpUnverified.
+    RefuseQpUnverified,
+    /// RefuseSlices.
+    RefuseSlices,
+    /// RefuseBpp.
+    RefuseBpp,
+}
+
+/// Decide the intel dsc gate outcome. Rules are ordered: the first matching
+/// guard wins, so refusal and deferral states take precedence over the
+/// admitting outcome.
+#[allow(dead_code)]
+pub fn decide_intel_dsc_gate(input: IntelDscGateInput) -> IntelDscGateDecision {
+    if !input.dsc_capable {
+        return IntelDscGateDecision::RefuseNoDsc;
+    }
+    if !input.qp_table_verified {
+        return IntelDscGateDecision::RefuseQpUnverified;
+    }
+    if input.slices == 0 {
+        return IntelDscGateDecision::RefuseSlices;
+    }
+    if input.bpp_x16 == 0 {
+        return IntelDscGateDecision::RefuseBpp;
+    }
+    IntelDscGateDecision::EnableDsc
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn intel_dsc_gate_decision_code(decision: IntelDscGateDecision) -> u32 {
+    match decision {
+        IntelDscGateDecision::EnableDsc => 0,
+        IntelDscGateDecision::RefuseNoDsc => 1,
+        IntelDscGateDecision::RefuseQpUnverified => 2,
+        IntelDscGateDecision::RefuseSlices => 3,
+        IntelDscGateDecision::RefuseBpp => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn intel_dsc_gate_is_refusal(decision: IntelDscGateDecision) -> bool {
+    matches!(
+        decision,
+        IntelDscGateDecision::RefuseNoDsc
+            | IntelDscGateDecision::RefuseQpUnverified
+            | IntelDscGateDecision::RefuseSlices
+            | IntelDscGateDecision::RefuseBpp
+    )
+}
+
+#[cfg(test)]
+mod intel_dsc_gate_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn intel_dsc_gate_decision_table() {
+        assert_eq!(
+            decide_intel_dsc_gate(IntelDscGateInput {
+                dsc_capable: false,
+                qp_table_verified: true,
+                slices: 2,
+                bpp_x16: 128
+            }),
+            IntelDscGateDecision::RefuseNoDsc
+        );
+        assert_eq!(
+            decide_intel_dsc_gate(IntelDscGateInput {
+                dsc_capable: true,
+                qp_table_verified: false,
+                slices: 2,
+                bpp_x16: 128
+            }),
+            IntelDscGateDecision::RefuseQpUnverified
+        );
+        assert_eq!(
+            decide_intel_dsc_gate(IntelDscGateInput {
+                dsc_capable: true,
+                qp_table_verified: true,
+                slices: 0,
+                bpp_x16: 128
+            }),
+            IntelDscGateDecision::RefuseSlices
+        );
+        assert_eq!(
+            decide_intel_dsc_gate(IntelDscGateInput {
+                dsc_capable: true,
+                qp_table_verified: true,
+                slices: 2,
+                bpp_x16: 0
+            }),
+            IntelDscGateDecision::RefuseBpp
+        );
+        assert_eq!(
+            decide_intel_dsc_gate(IntelDscGateInput {
+                dsc_capable: true,
+                qp_table_verified: true,
+                slices: 2,
+                bpp_x16: 128
+            }),
+            IntelDscGateDecision::EnableDsc
+        );
+        assert_eq!(
+            intel_dsc_gate_decision_code(IntelDscGateDecision::EnableDsc),
+            0
+        );
+        assert!(intel_dsc_gate_is_refusal(IntelDscGateDecision::RefuseNoDsc));
+    }
+}

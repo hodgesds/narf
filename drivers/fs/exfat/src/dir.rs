@@ -81,8 +81,8 @@ pub struct FileDirectoryEntry {
     pub entry_type: u8,
     /// §7.4.2 — count of secondary entries (1 stream + N filename).
     pub secondary_count: u8,
-    /// §7.4.3 — set checksum over all 32-byte entries in the group
-    /// (we don't verify on read; flagged TODO for write).
+    /// §7.4.3 — set checksum over all 32-byte entries in the group;
+    /// verified on scan and recomputed on every group edit.
     pub set_checksum: u16,
     pub file_attributes: u16,
     pub reserved1: u16,
@@ -264,8 +264,8 @@ pub struct UpcaseTableEntry {
     pub entry_type: u8,
     pub reserved1: [u8; 3],
     /// §7.2.3 — table_checksum, computed over the bytes of the
-    /// up-case table per §7.2.3. We load and use the table; the
-    /// CRC verification is a TODO for write-path landing.
+    /// up-case table per §7.2.3; verified at mount, and a mismatch
+    /// keeps the volume read-only (name hashes would be unreliable).
     pub table_checksum: u32,
     pub reserved2: [u8; 12],
     pub first_cluster: u32,
@@ -379,4 +379,262 @@ pub fn verify_set_checksum(group: &[u8]) -> bool {
 /// at least 4 bytes for the checksum field to exist.
 pub fn recompute_set_checksum(set: &mut [u8]) {
     finalize_set_checksum(set);
+}
+
+/// exFAT directory entry-set checksum (Microsoft exFAT spec §6.3.3,
+/// Linux `exfat_calc_chksum16` in fs/exfat/dir.c): every entry set
+/// (file entry + stream extension + name entries) carries a 16-bit
+/// checksum in the primary entry, computed over the whole set with the
+/// checksum field itself (bytes 2..4 of the first entry) skipped. A
+/// torn directory write after power loss (#3687) is detected by this
+/// checksum before any name in the set is trusted.
+pub fn exfat_entry_set_checksum(entries: &[[u8; 32]]) -> u16 {
+    let mut sum: u16 = 0;
+    for (index, entry) in entries.iter().enumerate() {
+        for (byte_index, &byte) in entry.iter().enumerate() {
+            if index == 0 && (byte_index == 2 || byte_index == 3) {
+                continue;
+            }
+            sum = sum.rotate_right(1).wrapping_add(u16::from(byte));
+        }
+    }
+    sum
+}
+
+/// Entry types in a file entry set (spec §6.3/§7): primary file entry,
+/// stream-extension secondary, file-name secondaries. The
+/// `secondary_count` in the primary bounds the set; a set that runs past
+/// the directory cluster is corruption, not a short name.
+pub const EXFAT_ENTRY_FILE: u8 = 0x85;
+pub const EXFAT_ENTRY_STREAM: u8 = 0xC0;
+pub const EXFAT_ENTRY_NAME: u8 = 0xC1;
+pub const EXFAT_ENTRY_BITMAP: u8 = 0x81;
+pub const EXFAT_ENTRY_UPCASE: u8 = 0x82;
+pub const EXFAT_ENTRY_LABEL: u8 = 0x83;
+pub const EXFAT_ENTRY_GUID: u8 = 0xA0;
+pub const EXFAT_ENTRY_TEXFAT_PADDING: u8 = 0xA1;
+pub const EXFAT_ENTRY_VENDOR_EXT: u8 = 0xA2;
+pub const EXFAT_ENTRY_VENDOR_ALLOC: u8 = 0xA3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExfatEntrySetVerdict {
+    /// Shape and checksum both check out; name entries = count - 1.
+    Valid { name_entries: u8 },
+    /// First entry is not a primary file entry.
+    NotPrimary,
+    /// Secondary count is zero (a file set needs at least the stream
+    /// extension) or the set overruns the entries supplied.
+    BadSecondaryCount,
+    /// Second entry is not the stream extension.
+    MissingStreamExtension,
+    /// A name slot holds a non-name entry type.
+    BadNameEntry(u8),
+    /// Stored checksum disagrees with the computed one (torn write).
+    ChecksumMismatch { stored: u16, computed: u16 },
+}
+
+/// Validate one entry set exactly as Linux `exfat_get_dentry_set` /
+/// `exfat_validate_entry_set` order it: primary type, secondary count
+/// bounds, stream extension second, name entries after, checksum last
+/// (so a structurally impossible set is refused even if its checksum
+/// was crafted to match).
+pub fn exfat_validate_entry_set(entries: &[[u8; 32]]) -> ExfatEntrySetVerdict {
+    let Some(primary) = entries.first() else {
+        return ExfatEntrySetVerdict::NotPrimary;
+    };
+    if primary[0] != EXFAT_ENTRY_FILE {
+        return ExfatEntrySetVerdict::NotPrimary;
+    }
+    let secondary = primary[1];
+    if secondary == 0 || usize::from(secondary) + 1 > entries.len() {
+        return ExfatEntrySetVerdict::BadSecondaryCount;
+    }
+    let set = &entries[..=usize::from(secondary)];
+    if set[1][0] != EXFAT_ENTRY_STREAM {
+        return ExfatEntrySetVerdict::MissingStreamExtension;
+    }
+    for entry in &set[2..] {
+        if entry[0] != EXFAT_ENTRY_NAME {
+            return ExfatEntrySetVerdict::BadNameEntry(entry[0]);
+        }
+    }
+    let stored = u16::from_le_bytes([primary[2], primary[3]]);
+    let computed = exfat_entry_set_checksum(set);
+    if stored != computed {
+        return ExfatEntrySetVerdict::ChecksumMismatch { stored, computed };
+    }
+    ExfatEntrySetVerdict::Valid {
+        name_entries: secondary - 1,
+    }
+}
+
+/// Name capacity of a set: each name entry holds 15 UTF-16 code units,
+/// and the stream extension's `name_length` (1..=255) must fit.
+pub fn exfat_name_fits(name_entries: u8, name_length: u8) -> bool {
+    name_length >= 1 && usize::from(name_length) <= usize::from(name_entries) * 15
+}
+
+/// Secondary count a name of `name_length` code units needs:
+/// 1 stream extension + ceil(length / 15) name entries.
+pub const fn exfat_secondary_count(name_length: u8) -> Option<u8> {
+    if name_length == 0 {
+        return None;
+    }
+    let names = (name_length as u16).div_ceil(15) as u8;
+    Some(1 + names)
+}
+
+#[cfg(test)]
+mod wave3_exfat_entryset_tests {
+    use super::*;
+
+    fn make_set(name_length: u8) -> [[u8; 32]; 4] {
+        let mut set = [[0u8; 32]; 4];
+        set[0][0] = EXFAT_ENTRY_FILE;
+        set[0][1] = exfat_secondary_count(name_length).unwrap();
+        set[1][0] = EXFAT_ENTRY_STREAM;
+        set[1][3] = name_length;
+        set[2][0] = EXFAT_ENTRY_NAME;
+        set[3][0] = EXFAT_ENTRY_NAME;
+        let n = usize::from(set[0][1]) + 1;
+        let sum = exfat_entry_set_checksum(&set[..n]);
+        set[0][2..4].copy_from_slice(&sum.to_le_bytes());
+        set
+    }
+
+    #[test]
+    fn valid_set_round_trips() {
+        let set = make_set(20);
+        assert_eq!(
+            exfat_validate_entry_set(&set),
+            ExfatEntrySetVerdict::Valid { name_entries: 2 }
+        );
+        let short = make_set(5);
+        assert_eq!(
+            exfat_validate_entry_set(&short[..3]),
+            ExfatEntrySetVerdict::Valid { name_entries: 1 }
+        );
+    }
+
+    #[test]
+    fn torn_write_breaks_checksum() {
+        let mut set = make_set(20);
+        set[2][5] ^= 0xFF;
+        assert!(matches!(
+            exfat_validate_entry_set(&set),
+            ExfatEntrySetVerdict::ChecksumMismatch { .. }
+        ));
+    }
+
+    #[test]
+    fn structural_refusals_precede_checksum() {
+        let mut set = make_set(20);
+        set[1][0] = EXFAT_ENTRY_NAME;
+        assert_eq!(
+            exfat_validate_entry_set(&set),
+            ExfatEntrySetVerdict::MissingStreamExtension
+        );
+        let mut set = make_set(20);
+        set[3][0] = EXFAT_ENTRY_LABEL;
+        assert_eq!(
+            exfat_validate_entry_set(&set),
+            ExfatEntrySetVerdict::BadNameEntry(EXFAT_ENTRY_LABEL)
+        );
+        let mut set = make_set(20);
+        set[0][1] = 0;
+        assert_eq!(
+            exfat_validate_entry_set(&set),
+            ExfatEntrySetVerdict::BadSecondaryCount
+        );
+        assert_eq!(
+            exfat_validate_entry_set(&[]),
+            ExfatEntrySetVerdict::NotPrimary
+        );
+    }
+
+    #[test]
+    fn name_capacity_math() {
+        assert_eq!(exfat_secondary_count(1), Some(2));
+        assert_eq!(exfat_secondary_count(15), Some(2));
+        assert_eq!(exfat_secondary_count(16), Some(3));
+        assert_eq!(exfat_secondary_count(255), Some(18));
+        assert_eq!(exfat_secondary_count(0), None);
+        assert!(exfat_name_fits(2, 30));
+        assert!(!exfat_name_fits(2, 31));
+        assert!(!exfat_name_fits(2, 0));
+    }
+
+    #[test]
+    fn checksum_skips_its_own_field() {
+        let mut set = make_set(5);
+        let before = exfat_entry_set_checksum(&set[..3]);
+        set[0][2] = 0xAA;
+        set[0][3] = 0xBB;
+        assert_eq!(exfat_entry_set_checksum(&set[..3]), before);
+    }
+}
+
+/// Encode wall-clock nanoseconds since the epoch as an exFAT
+/// timestamp (§7.4.8) plus its 10 ms increment, in UTC (the caller
+/// stamps the UTC-offset byte `EXFAT_TZ_VALID | 0`). Values before
+/// 1980-01-01 clamp to the epoch of the format; values past
+/// 2107-12-31 clamp to its last representable instant, as Linux's
+/// `exfat_set_entry_time` clamps to the timestamp range.
+pub fn unix_ns_to_exfat(ns: u64) -> (u32, u8) {
+    const NS: u64 = 1_000_000_000;
+    // 1980-01-01T00:00:00Z and 2107-12-31T23:59:59Z in Unix seconds.
+    const MIN_SEC: u64 = 315_532_800;
+    const MAX_SEC: u64 = 4_354_819_199;
+    let sec = (ns / NS).clamp(MIN_SEC, MAX_SEC);
+    let centis = if sec == MAX_SEC && ns / NS > MAX_SEC {
+        0
+    } else {
+        (ns % NS) / 10_000_000
+    };
+    // Civil-from-days (Howard Hinnant's algorithm), days since epoch.
+    let days = (sec / 86_400) as i64;
+    let secs_of_day = sec % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    let date = (((year - 1980) as u32) << 9) | ((month as u32) << 5) | day as u32;
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    let sec2 = secs_of_day % 60;
+    // The 10 ms field counts from the even second the timestamp
+    // stores: an odd second contributes 100 centiseconds.
+    let time_cs = (sec2 % 2) * 100 + centis;
+    let time = ((hour as u32) << 11) | ((min as u32) << 5) | ((sec2 / 2) as u32);
+    ((date << 16) | time, time_cs as u8)
+}
+
+#[cfg(test)]
+mod timestamp_encode_tests {
+    use super::*;
+
+    #[test]
+    fn encode_round_trips_through_decode() {
+        for ns in [
+            315_532_800_000_000_000u64,
+            1_700_000_000_570_000_000,
+            951_827_696_990_000_000,
+            4_354_819_199_000_000_000,
+        ] {
+            let (ts, cs) = unix_ns_to_exfat(ns);
+            assert_eq!(exfat_time_to_unix_ns(EXFAT_TZ_VALID, ts, cs, 0), ns);
+        }
+        // Before the format epoch: clamps to 1980-01-01.
+        let (ts, cs) = unix_ns_to_exfat(0);
+        assert_eq!(
+            exfat_time_to_unix_ns(EXFAT_TZ_VALID, ts, cs, 0),
+            315_532_800_000_000_000
+        );
+    }
 }

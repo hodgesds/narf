@@ -669,6 +669,7 @@ fn smoke_kabi_net_tx_meta_layout() -> TestResult {
         tso_mss: Some(1448),
         vlan_tag: Some(0xe00a),
         more: true,
+        xfrm: None,
     };
     let packed = narf_bus::driver_match::pack_module_tx_meta(&meta);
     let expected = 2 | (1 << 2) | (1448u64 << 16) | (1 << 32) | (0xe00au64 << 48);

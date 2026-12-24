@@ -52,8 +52,16 @@
 /* uinput ioctls (_IOC dir<<30 | size<<16 | 'U'<<8 | nr) */
 #define UI_DEV_CREATE   0x5501U          /* _IO('U', 1) */
 #define UI_DEV_DESTROY  0x5502U          /* _IO('U', 2) */
+#define UI_DEV_SETUP    0x405c5503U      /* _IOW('U', 3, struct uinput_setup) */
 #define UI_SET_EVBIT    0x40045564U      /* _IOW('U', 100, int) */
 #define UI_SET_KEYBIT   0x40045565U      /* _IOW('U', 101, int) */
+
+#define BUS_VIRTUAL 0x06
+struct uinput_setup {
+    uint16_t bustype, vendor, product, version;
+    char name[80];
+    uint32_t ff_effects_max;
+};
 
 /* 24-byte Linux input_event (x86_64): 8+8 timeval, u16 type, u16 code, s32 value */
 struct input_event { uint64_t sec, usec; uint16_t type, code; int32_t value; };
@@ -98,6 +106,11 @@ static int uinput_setup(void) {
     if (ui_fd < 0) return 1;
     if (ioctl(ui_fd, UI_SET_EVBIT, EV_KEY) != 0) return 2;
     if (ioctl(ui_fd, UI_SET_KEYBIT, KEY_A) != 0) return 3;
+    struct uinput_setup setup;
+    memset(&setup, 0, sizeof setup);
+    setup.bustype = BUS_VIRTUAL;
+    strcpy(setup.name, "wl_evdev keyboard");
+    if (ioctl(ui_fd, UI_DEV_SETUP, &setup) != 0) return 4;
     if (ioctl(ui_fd, UI_DEV_CREATE, 0) != 0) return 4;
     /* Find the node that appeared. */
     uint32_t after = snapshot_events();

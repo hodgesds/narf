@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! One-shot cancellation of a retained non-stream bulk TD, and of a
-//! retained isochronous TD (#885 timeout retirement).
+//! One-shot cancellation of a retained bulk TD (streamed or not,
+//! #833), and of a retained isochronous TD (#885 timeout
+//! retirement).
 //! Intel xHCI1.2b§4.6.9–10: Stop transfers TD ownership, then Set TR Dequeue
 //! invalidates cached transfer state. Neither Future Drop nor timeout does so.
 //! https://cdrdv2-public.intel.com/625472/625472_xHCI_Rev1_2b.pdf
@@ -66,10 +67,16 @@ impl Plan {
             return Err(Error::State);
         }
         let pointer = ctx.dequeue & !15;
-        if ctx.dequeue & 14 != 0
-            || pointer < self.ring
-            || pointer >= self.ring + self.entries as u64 * 16
-        {
+        // A streamed endpoint's dequeue readback comes from its
+        // Stream Context, whose low nibble carries the Stream
+        // Context Type (bits 3:1, SCT_FOR_TRB = 1) beside the
+        // Dequeue Cycle State; a plain ring dequeue has only DCS.
+        let low_ok = if self.identity.stream != 0 {
+            ctx.dequeue & 14 == 2
+        } else {
+            ctx.dequeue & 14 == 0
+        };
+        if !low_ok || pointer < self.ring || pointer >= self.ring + self.entries as u64 * 16 {
             return Err(Error::Pointer);
         }
         Ok(())
@@ -78,7 +85,14 @@ impl Plan {
         [
             dequeue as u32,
             (dequeue >> 32) as u32,
-            0,
+            // Set TR Dequeue Pointer names the stream in dword 2
+            // bits 31:16 (xHCI 1.2 §6.4.3.9); Stop Endpoint has
+            // no stream field and halts the whole endpoint.
+            if kind == 16 {
+                self.identity.stream << 16
+            } else {
+                0
+            },
             kind << 10 | u32::from(self.identity.slot) << 24 | u32::from(self.identity.dci) << 16,
         ]
     }
@@ -95,20 +109,43 @@ pub(super) trait Bus: Sync {
     fn context(&self, plan: &Plan) -> Result<Context, Self::Error>;
     fn purge_events(&self, plan: &Plan) -> Result<(), Self::Error>;
     fn commit(&self, plan: Plan) -> Result<(), Self::Error>;
+    /// Whether `error` says that a command was never queued.
+    fn not_sent(&self, _error: &Self::Error) -> bool {
+        false
+    }
+    /// Give the claim back: no command took effect, and the endpoint still
+    /// holds its TD.
+    fn release(&self, _plan: &Plan) {}
 }
-/// On every cancellation/error the retained bus claim remains closed. This
-/// profile does not recover Halted endpoints or reset a USB device data toggle.
+/// Once a command may have taken effect, every cancellation/error leaves the
+/// retained bus claim closed. This profile does not recover Halted endpoints
+/// or reset a USB device data toggle: their claim is released, for the
+/// recovery that does.
 pub(super) async fn run<B: Bus>(bus: &B, token: &Token) -> Result<(), B::Error> {
     let plan = bus.claim(token)?;
     if bus.context(&plan)?.state != 1 {
+        bus.release(&plan);
         return Err(Error::State.into());
     }
-    bus.command(plan.command(15, 0)).await?;
+    if let Err(error) = bus.command(plan.command(15, 0)).await {
+        if bus.not_sent(&error) || bus.context(&plan).is_ok_and(|now| now.state == 2) {
+            // Or it halted before the command got there, which is then refused.
+            bus.release(&plan);
+        }
+        return Err(error);
+    }
     plan.check_stopped(bus.context(&plan)?)?;
     bus.command(plan.command(16, plan.target())).await?;
     let context = bus.context(&plan)?;
     plan.check_stopped(context)?;
-    if context.dequeue != plan.target() {
+    // The Stream Context readback carries SCT_FOR_TRB beside the
+    // dequeue pointer; the ring pointer and DCS must match exactly.
+    let expected = if plan.identity.stream != 0 {
+        plan.target() | 2
+    } else {
+        plan.target()
+    };
+    if context.dequeue != expected {
         return Err(Error::Pointer.into());
     }
     bus.purge_events(&plan)?;

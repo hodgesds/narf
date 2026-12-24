@@ -70,13 +70,17 @@
 //! | +0x34   | SACT  | SATA Active                     |
 //! | +0x38   | CI    | Command Issue                   |
 
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use crate::req_gate::ReqGate;
+use crate::satl::{self, AtaEnd, AtaFailure, AtaPort, Taskfile};
 
+use narf_block::scsi_device::{ScsiData, ScsiInfo};
 use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
 use narf_capabilities::{Cap, Write};
 use narf_io::{alloc_coherent, DmaBuffer};
+
+pub use narf_drivers_storage_core::ata_id::*;
 
 /// Size of the per-controller bulk-transfer DMA buffer (#930).
 /// The block path chunks requests at this size: 128 KiB = 256
@@ -310,118 +314,6 @@ pub struct PortInfo {
     pub kind: PortKind,
 }
 
-/// ATA feature set decoded from an IDENTIFY DEVICE block (#841).
-/// Pure function of the 512-byte block — see
-/// [`identify_ata_features`]. All fields describe what the DEVICE
-/// reports; whether the driver uses a feature is the driver's
-/// business (flush/write_fua/trim consult these).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct AtaFeatures {
-    /// LBA48 addressing (IDENTIFY word 83 bit 10, with the word's
-    /// validity signature). Gates FLUSH CACHE EXT / WRITE DMA EXT.
-    pub lba48: bool,
-    /// A write cache is present (word 82 bit 5).
-    pub write_cache_supported: bool,
-    /// A write cache is currently ENABLED (word 85 bit 5): writes
-    /// may complete before reaching the medium.
-    pub write_cache_enabled: bool,
-    /// FLUSH CACHE (0xE7) supported (word 82 bit 12).
-    pub flush_cache: bool,
-    /// FLUSH CACHE EXT (0xEA) supported (word 83 bit 13).
-    pub flush_cache_ext: bool,
-    /// WRITE DMA FUA EXT (0x3D) supported (word 84 bit 10).
-    pub write_fua_ext: bool,
-    /// DATA SET MANAGEMENT (0x06) with the TRIM feature bit
-    /// supported (word 169 bit 0).
-    pub trim: bool,
-    /// Maximum 512-byte blocks per DATA SET MANAGEMENT command
-    /// (word 105). 1 when the word reads 0, per the ACS.
-    pub dsm_max_blocks: u16,
-    /// Nominal media rotation rate (word 217): 1 = non-rotating
-    /// (solid state), 0 = not reported, else RPM.
-    pub rotation_rate: u16,
-    /// log2 of logical sectors per physical sector (word 106, with
-    /// its validity signature and bit 13; libata
-    /// `ata_id_log2_per_physical_sector`).
-    pub log2_per_physical: u8,
-    /// Logical sectors from LBA 0 to the first physical-sector
-    /// boundary (word 209; libata `ata_id_logical_sector_offset`).
-    pub lowest_aligned_lba: u16,
-}
-
-/// Linux `ATA_MAX_TRIM_RNUM`: range entries in one 512-byte DATA SET
-/// MANAGEMENT payload block — what libata advertises as the maximum
-/// WRITE SAME/UNMAP length (`ata_scsiop_inq_b0`: 65535 × 64 sectors).
-const ATA_MAX_TRIM_RNUM: u32 = 64;
-
-/// The disk's medium topology as Linux derives it through libata's SCSI
-/// translation and `sd` (READ CAPACITY(16) bytes 13–15, VPD B0/B1):
-/// physical sector size and alignment from words 106/209, rotation from
-/// word 217 (`sd_read_block_characteristics`: only a reported rate of 1
-/// clears `BLK_FEAT_ROTATIONAL`), and a TRIM reach of 65535 × 64 sectors.
-pub fn ata_topology(f: &AtaFeatures) -> narf_block::BlockTopology {
-    let physical = 512u32 << f.log2_per_physical.min(15);
-    narf_block::BlockTopology {
-        physical_block_size: physical,
-        alignment_offset: u32::from(f.lowest_aligned_lba) * 512,
-        rotational: f.rotation_rate != 1,
-        // `sd.c` sets `BLK_FEAT_ADD_RANDOM` with `BLK_FEAT_ROTATIONAL`
-        // and clears both for a reported rate of 1.
-        add_random: f.rotation_rate != 1,
-        max_discard_sectors: if f.trim {
-            u32::from(u16::MAX) * ATA_MAX_TRIM_RNUM
-        } else {
-            0
-        },
-        ..Default::default()
-    }
-}
-
-/// Decode the feature words of an IDENTIFY DEVICE block.
-/// Words 82–85 carry a validity signature in their top two bits
-/// (`01b` = valid); features behind an invalid word are reported
-/// as absent, matching libata's `ata_id_has_*` helpers.
-pub fn identify_ata_features(id: &[u8; 512]) -> AtaFeatures {
-    let word = |n: usize| -> u16 { u16::from_le_bytes([id[2 * n], id[2 * n + 1]]) };
-    let w82 = word(82);
-    let w83 = word(83);
-    let w84 = word(84);
-    let w85 = word(85);
-    let valid83 = w83 & 0xC000 == 0x4000;
-    let valid84 = w84 & 0xC000 == 0x4000;
-    let dsm_max = word(105);
-    let w106 = word(106);
-    let log2_per_physical = if w106 & 0xC000 == 0x4000 && w106 & (1 << 13) != 0 {
-        (w106 & 0xF) as u8
-    } else {
-        0
-    };
-    let w209 = word(209);
-    let lowest_aligned_lba = if log2_per_physical > 1 && w209 & 0xC000 == 0x4000 {
-        let first = w209 & 0x3FFF;
-        if first > 0 {
-            (1u16 << log2_per_physical).wrapping_sub(first)
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-    AtaFeatures {
-        rotation_rate: word(217),
-        log2_per_physical,
-        lowest_aligned_lba,
-        lba48: valid83 && w83 & (1 << 10) != 0,
-        write_cache_supported: w82 & (1 << 5) != 0,
-        write_cache_enabled: w82 & (1 << 5) != 0 && w85 & (1 << 5) != 0,
-        flush_cache: w82 & (1 << 12) != 0,
-        flush_cache_ext: valid83 && w83 & (1 << 13) != 0,
-        write_fua_ext: valid84 && w84 & (1 << 10) != 0,
-        trim: word(169) & 1 != 0,
-        dsm_max_blocks: if dsm_max == 0 { 1 } else { dsm_max },
-    }
-}
-
 /// One published ATA disk on a controller (#931): everything the
 /// block surface, the registry identity, and the suspend/resume
 /// revalidation need to know about the disk behind a port.
@@ -517,6 +409,14 @@ pub struct Ahci {
     /// controller and the resume handler revalidating it (#932).
     /// The block surface refuses I/O with `DeviceRemoved` while set.
     suspended: AtomicBool,
+    /// A command from outside the block layer on each of the 32 ports
+    /// ([`Guest`]). On the heap: they are most of an `Ahci`, which probe has on
+    /// its stack until it is installed.
+    guests: alloc::boxed::Box<[IrqSafeSpinLock<Guest>]>,
+    /// The ports whose device was sent to sleep (`ATA_DFLAG_SLEEPING`).
+    asleep: AtomicU32,
+    /// How many block requests wait for each port while a [`Guest`] has it.
+    waiting: [AtomicU32; 32],
     /// MSI/MSI-X/INTx vector this controller's ISR is installed on,
     /// 0 when no IRQ path was negotiated for it (#979: one vector
     /// per controller; each HBA's handler is keyed by its own ABAR
@@ -1123,6 +1023,9 @@ impl Ahci {
             xfer: IrqSafeSpinLock::new(None),
             disks: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             suspended: AtomicBool::new(false),
+            guests: (0..32).map(|_| IrqSafeSpinLock::new(Guest::None)).collect(),
+            asleep: AtomicU32::new(0),
+            waiting: [const { AtomicU32::new(0) }; 32],
             irq_vector: 0,
             msix: None,
         };
@@ -1626,23 +1529,6 @@ pub unsafe fn identify_device(
         return Err(e);
     }
     Ok(out)
-}
-
-/// Encode one 512-byte DATA SET MANAGEMENT range block: up to 64
-/// ranges, each 8 bytes — 48-bit LBA little-endian followed by a
-/// 16-bit sector count little-endian (ACS, DATA SET MANAGEMENT
-/// parameter layout). Unused entries are zero. Returns how many
-/// of `ranges` were consumed. Pure — the byte-exact fixture for
-/// the TRIM path (#841).
-pub fn encode_dsm_range_block(ranges: &[(u64, u16)], out: &mut [u8; 512]) -> usize {
-    *out = [0u8; 512];
-    let n = ranges.len().min(64);
-    for (i, &(lba, count)) in ranges.iter().take(n).enumerate() {
-        let base = i * 8;
-        out[base..base + 6].copy_from_slice(&lba.to_le_bytes()[..6]);
-        out[base + 6..base + 8].copy_from_slice(&count.to_le_bytes());
-    }
-    n
 }
 
 /// Most 512-byte range blocks one DATA SET MANAGEMENT command
@@ -3504,99 +3390,6 @@ pub unsafe fn discover_pmp_topology(ahci: &Ahci, port_idx: u8) -> Option<PmpTopo
     })
 }
 
-/// Decode the model-number string from an IDENTIFY DEVICE response.
-/// ATA strings are byte-swapped per pair (ATA-8 §7.16.7.36): byte 54
-/// = char 0 high, byte 55 = char 0 low, etc. 40 bytes total.
-///
-/// ATA word 27 = byte offset 54; 20 words (40 bytes) for the model.
-pub fn identify_model(id: &[u8; 512]) -> [u8; 40] {
-    let mut out = [b' '; 40];
-    for i in 0..20 {
-        out[i * 2] = id[54 + i * 2 + 1];
-        out[i * 2 + 1] = id[54 + i * 2];
-    }
-    out
-}
-
-/// Decode an ATA string field (byte-swapped per pair, space/NUL
-/// padded) into a trimmed `String`. Same encoding as
-/// [`identify_model`]; used for the registry's `DiskIdentity` (#931).
-fn ata_string(id: &[u8; 512], first_word: usize, words: usize) -> alloc::string::String {
-    let mut bytes = alloc::vec::Vec::with_capacity(words * 2);
-    for i in 0..words {
-        bytes.push(id[(first_word + i) * 2 + 1]);
-        bytes.push(id[(first_word + i) * 2]);
-    }
-    while matches!(bytes.last(), Some(b' ' | 0)) {
-        bytes.pop();
-    }
-    alloc::string::String::from_utf8_lossy(&bytes).into_owned()
-}
-
-/// IDENTIFY serial number (words 10–19), trimmed.
-pub fn identify_serial(id: &[u8; 512]) -> alloc::string::String {
-    ata_string(id, 10, 10)
-}
-
-/// IDENTIFY firmware revision (words 23–26), trimmed.
-pub fn identify_firmware(id: &[u8; 512]) -> alloc::string::String {
-    ata_string(id, 23, 4)
-}
-
-/// IDENTIFY model string (words 27–46), trimmed.
-pub fn identify_model_string(id: &[u8; 512]) -> alloc::string::String {
-    ata_string(id, 27, 20)
-}
-
-/// Extract the LBA-28 addressable sector count from an IDENTIFY
-/// DEVICE response (ATA-8 §7.16 word 60–61, byte offsets 120–123).
-/// Returns 0 if 28-bit LBA is not supported. A non-zero value here
-/// always means at least 28-bit LBA is available.
-pub fn identify_lba28_capacity(id: &[u8; 512]) -> u32 {
-    // Word 60 is low word, word 61 is high word (LE pair).
-    let lo = u16::from_le_bytes([id[120], id[121]]) as u32;
-    let hi = u16::from_le_bytes([id[122], id[123]]) as u32;
-    (hi << 16) | lo
-}
-
-/// Extract the LBA-48 addressable sector count from an IDENTIFY
-/// DEVICE response (ATA-8 §7.16 words 100–103, byte offsets
-/// 200–207). Words 82–83 (bytes 164–167) bit 10 of word 83 gates
-/// LBA-48 support. Returns 0 if device does not support 48-bit LBA.
-pub fn identify_lba48_capacity(id: &[u8; 512]) -> u64 {
-    // Word 83 bit 10 = LBA-48 supported (ATA-8 §7.16.7.83 table 21).
-    let word83 = u16::from_le_bytes([id[166], id[167]]);
-    if word83 & (1 << 10) == 0 {
-        return 0;
-    }
-    // Words 100..103 = 64-bit total LBA count (LE quad-word).
-    let b = &id[200..208];
-    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-}
-
-/// User-addressable sectors (Linux `ata_id_n_sectors` for an LBA
-/// device): the LBA48 count when word 83 reports 48-bit support and it
-/// is non-zero, else the LBA28 count.
-pub fn identify_n_sectors(id: &[u8; 512]) -> u64 {
-    let lba48 = identify_lba48_capacity(id);
-    if lba48 != 0 {
-        lba48
-    } else {
-        identify_lba28_capacity(id) as u64
-    }
-}
-
-/// Extract the supported-feature bitmask from IDENTIFY DEVICE words
-/// 82 (byte 164) and 83 (byte 166). The upper byte of word 83 must
-/// read `0x40`/`0xC0` (validity marker); if it doesn't, word 83 is
-/// invalid and only word 82's low 16 bits are returned.
-/// Returns `(word82, word83)` as raw values for further decoding.
-pub fn identify_features(id: &[u8; 512]) -> (u16, u16) {
-    let w82 = u16::from_le_bytes([id[164], id[165]]);
-    let w83 = u16::from_le_bytes([id[166], id[167]]);
-    (w82, w83)
-}
-
 // ── ATAPI ─────────────────────────────────────────────────────────────
 
 /// Direction of a DMA transfer associated with an ATAPI PACKET command.
@@ -4043,35 +3836,6 @@ pub unsafe fn handle_phyrdy_change(ahci: &Ahci, port_idx: u8) -> PortLinkState {
     PortLinkState::Connected { kind }
 }
 
-/// Which FLUSH CACHE variant a disk takes, if any (#841): EXT on
-/// LBA48 devices that support it, plain FLUSH CACHE otherwise
-/// (libata `ata_do_flush`). `None` = the device reports no flush
-/// command at all.
-fn flush_ext_choice(f: &AtaFeatures) -> Option<bool> {
-    if f.flush_cache_ext && f.lba48 {
-        Some(true)
-    } else if f.flush_cache {
-        Some(false)
-    } else if f.flush_cache_ext {
-        Some(true)
-    } else {
-        None
-    }
-}
-
-/// Whether `AhciBlockSync::flush` must fail — rather than silently
-/// succeed — for a disk with these IDENTIFY features (#841).
-/// Pure function of the features so the kernel-test smoke can pin
-/// it without hardware: the only combination that must fail is a
-/// write cache reported enabled whose drain command does not exist
-/// — writes may sit in a volatile cache no command can drain, so
-/// success would claim a durability the device never provides. Every other combination is honest: a
-/// flush command drains the cache, and a cache-less disk has
-/// nothing to drain.
-pub fn flush_must_fail(f: &AtaFeatures) -> bool {
-    f.write_cache_enabled && flush_ext_choice(f).is_none()
-}
-
 /// Sync block-device adapter for the registry — ONE instance per
 /// published disk (#931), addressing its own controller + port.
 /// (Pre-#931 this was a unit struct that always routed to the
@@ -4134,6 +3898,20 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
         // Per-disk IDENTIFY capacity cached at probe (0 = unknown).
         self.disk().map(|d| d.sectors).unwrap_or(0)
     }
+    /// While a command from outside the block layer has the port.
+    fn held_back(&self) -> Option<narf_block::registry::HeldBack> {
+        let (ahci, port) = (self.ahci, self.port);
+        if !ahci.guest_is_running(port) {
+            return None;
+        }
+        let waiting = Waiting::new(ahci, port);
+        Some(alloc::boxed::Box::pin(async move {
+            let _waiting = waiting;
+            while ahci.guest_is_running(port) {
+                narf_time::sleep_ms(1).await;
+            }
+        }))
+    }
     fn read(
         &self,
         lba: u64,
@@ -4153,7 +3931,7 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
         // Interrupts stay enabled for the whole transfer: hold the
         // device's request gate, not an IRQ-masking lock. See
         // `crate::req_gate::ReqGate`.
-        let _gate = ReqGate::acquire(&self.ahci.req_gate);
+        let _gate = self.ahci.port_gate(self.port);
         self.check_live()?;
         let stage = DmaStage {
             phys: self.ahci.xfer_phys(),
@@ -4189,7 +3967,7 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
         }
         self.check_live()?;
         // Same reasoning (gate + chunking) as `read` above.
-        let _gate = ReqGate::acquire(&self.ahci.req_gate);
+        let _gate = self.ahci.port_gate(self.port);
         self.check_live()?;
         let stage = DmaStage {
             phys: self.ahci.xfer_phys(),
@@ -4232,7 +4010,7 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
             }
             return Ok(());
         };
-        let _gate = ReqGate::acquire(&self.ahci.req_gate);
+        let _gate = self.ahci.port_gate(self.port);
         self.check_live()?;
         // SAFETY: the request gate serialises the port; the free
         // function's contract is the same ownership.
@@ -4275,7 +4053,7 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
         if n_blocks == 0 {
             return Ok(());
         }
-        let _gate = ReqGate::acquire(&self.ahci.req_gate);
+        let _gate = self.ahci.port_gate(self.port);
         self.check_live()?;
         let stage = DmaStage {
             phys: self.ahci.xfer_phys(),
@@ -4326,7 +4104,7 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
         {
             return Err(narf_block::BlockIoError::OutOfRange);
         }
-        let _gate = ReqGate::acquire(&self.ahci.req_gate);
+        let _gate = self.ahci.port_gate(self.port);
         self.check_live()?;
         // Split into DSM range entries (16-bit sector counts).
         let mut ranges = alloc::vec::Vec::new();
@@ -4345,6 +4123,686 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
                 .dsm_trim(self.port, &ranges, disk.features.dsm_max_blocks)
         }
         .map_err(|_| narf_block::BlockIoError::DriverError)
+    }
+}
+
+// ── Commands of others (`SG_IO`) ──────────────────────────────────
+
+/// PORT_IS bits of a command that did not end well: TFES, HBFS, HBDS, IFS
+/// (from Linux's `PORT_IRQ_ERROR`).
+const PORT_IS_TFES: u32 = 1 << 30;
+const PORT_IS_ERRORS: u32 = PORT_IS_TFES | (1 << 29) | (1 << 28) | (1 << 27);
+/// PHYRDY change: here, that there is no device any more.
+const PORT_IS_GONE: u32 = 1 << 22;
+
+/// Offsets in the memory of one command, where the data are at
+/// [`SCRATCH_DATA_OFF`].
+const OFF_FIS_RECV: u64 = 0x400;
+const OFF_CMD_TBL: u64 = 0x500;
+const OFF_PRDT: u64 = OFF_CMD_TBL + 0x80;
+
+/// `ATAPI_MAX_DRAIN`: room for what a drive sends beyond what it was asked
+/// for.
+const ATAPI_DRAIN: usize = 16 * 1024;
+
+/// A command from outside the block layer (`SG_IO`) on a port.
+///
+/// It may take as long as whoever sent it says. So it does not keep the
+/// request gate, which would hold up every port of the controller: the gate
+/// is taken to start it and, now and then, to look whether it is over. Anyone
+/// who wants the port looks, not only its sender, whose task may not be
+/// running.
+enum Guest {
+    None,
+    /// With the device.
+    Running(Flight),
+    /// [`Guest::Running`], and who has the gate is looking how it goes.
+    LookedAt,
+    /// Over, and for its sender to fetch. The port is free.
+    Over(Landing),
+}
+
+/// A command that was started.
+struct Flight {
+    page: DmaBuffer,
+    tf: Taskfile,
+    to_host: bool,
+    len: usize,
+    deadline: narf_time::Deadline,
+    /// PORT_IE as it was.
+    enabled: u32,
+    /// PORT_TFD had the error of an earlier command when this one started.
+    old_error: bool,
+}
+
+/// A command that is over.
+struct Landing {
+    end: Result<AtaEnd, AtaFailure>,
+    /// The sense data that were fetched after a PACKET command that failed.
+    sense: Option<[u8; satl::ATAPI_SENSE_SIZE]>,
+    /// With the data in it; `None` where the controller may still write there.
+    page: Option<DmaBuffer>,
+}
+
+impl Landing {
+    /// The data for the host.
+    fn store(&self, data: ScsiData<'_>) {
+        if let (Ok(end), Some(page), ScsiData::In(to)) = (&self.end, &self.page, data) {
+            // SAFETY: the engine is stopped, and the buffer has room for the
+            // `len` bytes that were asked for, which `moved` is no more than.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    page.cpu_ptr::<u8>().add(SCRATCH_DATA_OFF),
+                    to.as_mut_ptr(),
+                    end.moved.min(to.len()),
+                );
+            }
+        }
+    }
+}
+
+/// One of [`Ahci`]'s `waiting`.
+struct Waiting<'a>(&'a AtomicU32);
+
+impl<'a> Waiting<'a> {
+    fn new(ahci: &'a Ahci, port: u8) -> Self {
+        let count = &ahci.waiting[usize::from(port & 31)];
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Let others run while waiting for what somebody else has.
+fn give_way() {
+    if !narf_scheduler::cooperative_yield() {
+        // As in `ReqGate::acquire`.
+        narf_lib::sync::service_masked_spin();
+        for _ in 0..64 {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// A port of an installed controller, for [`crate::satl`].
+#[derive(Clone, Copy, Debug)]
+pub struct AhciPort {
+    ahci: &'static Ahci,
+    port: u8,
+}
+
+impl AhciPort {
+    pub fn new(ahci: &'static Ahci, port: u8) -> Self {
+        Self { ahci, port }
+    }
+
+    /// The answer to IDENTIFY (PACKET) DEVICE.
+    fn identify(&self, command: u8) -> Option<[u8; 512]> {
+        let mut id = [0u8; 512];
+        let tf = Taskfile {
+            command,
+            pio: true,
+            ..Default::default()
+        };
+        let end = self.issue(&tf, ScsiData::In(&mut id), 5_000).ok()?;
+        (!end.failed && end.moved == 512).then_some(id)
+    }
+
+    /// Start a command as soon as the port is free, and wait for its end. Block
+    /// requests that wait for the port get a moment to take it first.
+    fn send(
+        &self,
+        tf: &Taskfile,
+        data: &ScsiData<'_>,
+        timeout_ms: u32,
+    ) -> Result<Landing, AtaFailure> {
+        let guest = &self.ahci.guests[usize::from(self.port & 31)];
+        let waiting = &self.ahci.waiting[usize::from(self.port & 31)];
+        let moment = || narf_time::Deadline::after_ms(5);
+        let mut theirs = moment();
+        loop {
+            if self.ahci.is_suspended() {
+                return Err(AtaFailure::Gone);
+            }
+            if let Some(_gate) = ReqGate::try_acquire(&self.ahci.req_gate) {
+                if self.ahci.is_suspended() {
+                    return Err(AtaFailure::Gone);
+                }
+                self.ahci.look_at_guest(self.port);
+                let free = matches!(*guest.lock(), Guest::None);
+                if !free {
+                    theirs = moment();
+                }
+                if free && (waiting.load(Ordering::Acquire) == 0 || theirs.expired()) {
+                    self.ahci.wake_port(self.port);
+                    let flight = self.ahci.start(self.port, tf, data, timeout_ms)?;
+                    *guest.lock() = Guest::Running(flight);
+                    break;
+                }
+            }
+            give_way();
+        }
+        loop {
+            if let Some(_gate) = ReqGate::try_acquire(&self.ahci.req_gate) {
+                self.ahci.look_at_guest(self.port);
+                let mut guest = guest.lock();
+                match core::mem::replace(&mut *guest, Guest::None) {
+                    Guest::Over(landing) => return Ok(landing),
+                    running => *guest = running,
+                }
+            }
+            give_way();
+        }
+    }
+}
+
+impl AtaPort for AhciPort {
+    fn issue(
+        &self,
+        tf: &Taskfile,
+        data: ScsiData<'_>,
+        timeout_ms: u32,
+    ) -> Result<AtaEnd, AtaFailure> {
+        let landing = self.send(tf, &data, timeout_ms)?;
+        landing.store(data);
+        landing.end
+    }
+
+    /// REQUEST SENSE goes to the drive before anybody else's command does.
+    fn issue_packet(
+        &self,
+        tf: &Taskfile,
+        data: ScsiData<'_>,
+        timeout_ms: u32,
+        sense: &mut [u8; satl::ATAPI_SENSE_SIZE],
+    ) -> Result<(AtaEnd, bool), AtaFailure> {
+        let landing = self.send(tf, &data, timeout_ms)?;
+        landing.store(data);
+        if let Some(fetched) = &landing.sense {
+            *sense = *fetched;
+        }
+        Ok((landing.end?, landing.sense.is_some()))
+    }
+
+    fn max_transfer(&self) -> u32 {
+        AHCI_XFER_BYTES as u32
+    }
+
+    fn identity_changed(&self, id: &[u8; 512]) {
+        let mut disks = self.ahci.disks.lock();
+        if let Some(disk) = disks.iter_mut().find(|d| d.port == self.port) {
+            disk.features = identify_ata_features(id);
+        }
+    }
+}
+
+/// What the port says of the command on it: whether it is over, and the
+/// [`PORT_IS_ERRORS`] or [`PORT_IS_GONE`]. `old_error` is that of its
+/// [`Flight`].
+pub(crate) fn command_progress(regs: &impl AhciRegs, off: u64, old_error: bool) -> (bool, u32) {
+    let done = regs.read32(off + PORT_CI) & 1 == 0;
+    let mut errors = regs.read32(off + PORT_IS) & PORT_IS_ERRORS;
+    // An interrupt of before the command may have cleared PORT_IS just now.
+    if !old_error && regs.read32(off + PORT_TFD) & (ATA_BUSY | 1) == 1 {
+        errors |= PORT_IS_TFES;
+    }
+    if regs.read32(off + PORT_SSTS) & 0xf != 3 {
+        errors |= PORT_IS_GONE;
+    }
+    (done || errors != 0, errors)
+}
+
+impl Ahci {
+    /// The request gate for a block request to `port`, once no command of
+    /// someone else's is on it.
+    fn port_gate(&self, port: u8) -> ReqGate<'_> {
+        let mut waiting = None;
+        loop {
+            let gate = ReqGate::acquire(&self.req_gate);
+            self.look_at_guest(port);
+            if !self.has_guest(port) {
+                self.wake_port(port);
+                return gate;
+            }
+            waiting.get_or_insert_with(|| Waiting::new(self, port));
+            drop(gate);
+            give_way();
+        }
+    }
+
+    /// The request gate once no port has a command on it. Those that have
+    /// one at `patience` are given up. With a `patience` this is for suspend,
+    /// where no other task may run.
+    fn quiet_gate(&self, patience: Option<narf_time::Deadline>) -> ReqGate<'_> {
+        loop {
+            let gate = ReqGate::acquire(&self.req_gate);
+            let give_up = patience.is_some_and(|p| p.expired());
+            for port in 0..32 {
+                self.look_at_guest(port);
+                if give_up {
+                    self.give_up_guest(port);
+                }
+            }
+            if !(0..32).any(|port| self.has_guest(port)) {
+                return gate;
+            }
+            drop(gate);
+            if patience.is_some() {
+                let pause = narf_time::Deadline::after_ms(1);
+                narf_scheduler::responsive_spin_until(|| false, pause);
+            } else {
+                give_way();
+            }
+        }
+    }
+
+    fn has_guest(&self, port: u8) -> bool {
+        matches!(
+            *self.guests[usize::from(port & 31)].lock(),
+            Guest::Running(_) | Guest::LookedAt
+        )
+    }
+
+    /// Whether a command of someone else's is on the port, still. For those
+    /// who do not have the gate.
+    fn guest_is_running(&self, port: u8) -> bool {
+        if !self.has_guest(port) {
+            return false;
+        }
+        if let Some(_gate) = ReqGate::try_acquire(&self.req_gate) {
+            self.look_at_guest(port);
+        }
+        self.has_guest(port)
+    }
+
+    /// The command that is on the port, for who has the gate, and who says
+    /// what became of it.
+    fn take_guest(&self, port: u8) -> Option<Flight> {
+        let mut guest = self.guests[usize::from(port & 31)].lock();
+        match core::mem::replace(&mut *guest, Guest::LookedAt) {
+            Guest::Running(flight) => Some(flight),
+            other => {
+                *guest = other;
+                None
+            }
+        }
+    }
+
+    /// See whether the command on the port is over. The caller has the gate.
+    fn look_at_guest(&self, port: u8) {
+        let Some(flight) = self.take_guest(port) else {
+            return;
+        };
+        // In this order, so that one that ends right now has ended.
+        let late = flight.deadline.expired();
+        let (over, _) = command_progress(&Abar(&self.mmio), port_off(port), flight.old_error);
+        let next = if over || late {
+            Guest::Over(self.end_guest(port, flight, over))
+        } else {
+            Guest::Running(flight)
+        };
+        *self.guests[usize::from(port & 31)].lock() = next;
+    }
+
+    /// Take the command off the port, if there is one, with a COMRESET. The
+    /// caller has the gate.
+    fn give_up_guest(&self, port: u8) {
+        if let Some(flight) = self.take_guest(port) {
+            let landing = self.end_guest(port, flight, false);
+            *self.guests[usize::from(port & 31)].lock() = Guest::Over(landing);
+        }
+    }
+
+    /// The end of a command, with what has to be done for the next one.
+    fn end_guest(&self, port: u8, flight: Flight, over: bool) -> Landing {
+        let packet = flight.tf.packet.is_some();
+        let sleep = flight.tf.command == satl::ATA_CMD_SLEEP && !packet;
+        let (end, page) = self.land(port, flight, over);
+        let mut landing = Landing {
+            end,
+            sense: None,
+            page,
+        };
+        match landing.end {
+            Ok(end) if end.failed && packet => {
+                let mut sense = [0u8; satl::ATAPI_SENSE_SIZE];
+                let ask = satl::request_sense();
+                let answer = self.run_now(port, &ask, ScsiData::In(&mut sense));
+                if answer.is_ok_and(|end| !end.failed) {
+                    landing.sense = Some(sense);
+                }
+            }
+            Ok(end) if end.failed => {
+                // PORT_TFD keeps the error until a command ends well, and the
+                // block path looks there.
+                let mut id = [0u8; 512];
+                let identify = Taskfile {
+                    command: satl::ATA_CMD_ID_ATA,
+                    pio: true,
+                    ..Default::default()
+                };
+                let answer = self.run_now(port, &identify, ScsiData::In(&mut id));
+                if !answer.is_ok_and(|end| !end.failed) {
+                    let _ = self.port_restart(port);
+                }
+            }
+            Ok(_) if sleep => {
+                self.asleep.fetch_or(1 << (port & 31), Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        landing
+    }
+
+    /// Get a device that was sent to sleep back, which only a reset does
+    /// (`ATA_DFLAG_SLEEPING`). The caller has the gate, and the port is free.
+    fn wake_port(&self, port: u8) {
+        let bit = 1 << (port & 31);
+        if self.asleep.fetch_and(!bit, Ordering::Relaxed) & bit != 0 {
+            let _ = self.port_restart(port);
+        }
+    }
+
+    /// COMRESET, and the wait for the device to be ready again. The caller
+    /// has the gate.
+    fn port_restart(&self, port: u8) -> Result<(), AhciError> {
+        self.asleep
+            .fetch_and(!(1 << (port & 31)), Ordering::Relaxed);
+        let Some(init) = &self._init_dma else {
+            // SAFETY: the caller has the gate, so the port is its own.
+            return unsafe { self.port_reset(port) };
+        };
+        let regs = Abar(&self.mmio);
+        let enabled = regs.read32(port_off(port) + PORT_IE);
+        regs.write32(port_off(port) + PORT_IE, 0);
+        let kind = port_init_and_classify(
+            &regs,
+            self.cap,
+            port,
+            init.dma_addr().raw(),
+            init.dma_addr_at(INIT_FIS_BASE + u64::from(port) * 0x100)
+                .raw(),
+            narf_time::Deadline::after_ms(12_000),
+        );
+        regs.write32(port_off(port) + PORT_IE, enabled);
+        if kind == PortKind::None {
+            Err(AhciError::ResetTimeout)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A short command of the driver's own, for who has the gate.
+    fn run_now(&self, port: u8, tf: &Taskfile, data: ScsiData<'_>) -> Result<AtaEnd, AtaFailure> {
+        let flight = self.start(port, tf, &data, 5_000)?;
+        let regs = Abar(&self.mmio);
+        let over = narf_scheduler::responsive_spin_until(
+            || command_progress(&regs, port_off(port), flight.old_error).0,
+            flight.deadline,
+        );
+        let (end, page) = self.land(port, flight, over);
+        let landing = Landing {
+            end,
+            sense: None,
+            page,
+        };
+        landing.store(data);
+        landing.end
+    }
+
+    /// Start one command (`ahci_qc_prep`, `ahci_qc_issue`). The caller has
+    /// the request gate, and the port is free.
+    fn start(
+        &self,
+        port_idx: u8,
+        tf: &Taskfile,
+        data: &ScsiData<'_>,
+        timeout_ms: u32,
+    ) -> Result<Flight, AtaFailure> {
+        let regs = Abar(&self.mmio);
+        let off = port_off(port_idx);
+        let len = data.len();
+        if len > AHCI_XFER_BYTES {
+            return Err(AtaFailure::NotSent);
+        }
+        let to_host = matches!(data, ScsiData::In(_));
+        // The engine takes whole words.
+        let mut room = len.next_multiple_of(2);
+        if tf.packet.is_some() && to_host {
+            room += ATAPI_DRAIN;
+        }
+        port_idle(&regs, port_idx).map_err(|_| AtaFailure::NotSent)?;
+        let mask = if self.cap & CAP_S64A != 0 {
+            u64::MAX
+        } else {
+            u64::from(u32::MAX)
+        };
+        let page =
+            narf_io::alloc_coherent_masked(SCRATCH_DATA_OFF + room, DomainId::DRIVER_0, mask)
+                .map_err(|_| AtaFailure::NotSent)?;
+
+        let mut header = 5u32;
+        if tf.packet.is_some() {
+            header |= 1 << 5;
+        }
+        if matches!(data, ScsiData::Out(_)) {
+            header |= 1 << 6;
+        }
+        if len != 0 {
+            header |= 1 << 16;
+        }
+        let fis = [
+            0x27,
+            0x80,
+            tf.command,
+            tf.feature,
+            tf.lbal,
+            tf.lbam,
+            tf.lbah,
+            tf.device,
+            tf.hob_lbal,
+            tf.hob_lbam,
+            tf.hob_lbah,
+            tf.hob_feature,
+            tf.nsect,
+            tf.hob_nsect,
+        ];
+        // SAFETY: a new coherent buffer of `SCRATCH_DATA_OFF + room` bytes,
+        // which no engine has been given yet; every write is inside it.
+        unsafe {
+            core::ptr::write_bytes(page.cpu_mut_ptr::<u8>(), 0, SCRATCH_DATA_OFF + room);
+            page.cpu_mut_ptr_at::<u32>(0).write_volatile(header);
+            page.cpu_mut_ptr_at::<u64>(8)
+                .write_volatile(page.dma_addr_at(OFF_CMD_TBL).raw());
+            core::ptr::copy_nonoverlapping(
+                fis.as_ptr(),
+                page.cpu_mut_ptr_at::<u8>(OFF_CMD_TBL),
+                fis.len(),
+            );
+            if let Some(packet) = &tf.packet {
+                core::ptr::copy_nonoverlapping(
+                    packet.as_ptr(),
+                    page.cpu_mut_ptr_at::<u8>(OFF_CMD_TBL + 0x40),
+                    packet.len(),
+                );
+            }
+            if len != 0 {
+                page.cpu_mut_ptr_at::<u64>(OFF_PRDT)
+                    .write_volatile(page.dma_addr_at(SCRATCH_DATA_OFF as u64).raw());
+                page.cpu_mut_ptr_at::<u32>(OFF_PRDT + 12)
+                    .write_volatile(room as u32 - 1);
+            }
+            if let ScsiData::Out(bytes) = data {
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    page.cpu_mut_ptr_at::<u8>(SCRATCH_DATA_OFF as u64),
+                    len,
+                );
+            }
+        }
+
+        let (list, received) = (page.dma_addr().raw(), page.dma_addr_at(OFF_FIS_RECV).raw());
+        regs.write32(off, list as u32);
+        regs.write32(off + 0x04, (list >> 32) as u32);
+        regs.write32(off + 0x08, received as u32);
+        regs.write32(off + 0x0c, (received >> 32) as u32);
+        // The end is looked for in PORT_IS, which the interrupt would clear.
+        let enabled = regs.read32(off + PORT_IE);
+        regs.write32(off + PORT_IE, 0);
+        regs.write32(off + PORT_SERR, regs.read32(off + PORT_SERR));
+        regs.write32(off + PORT_IS, 0xffff_ffff);
+        regs.write32(off + PORT_CMD, regs.read32(off + PORT_CMD) | CMD_FRE);
+        regs.write32(off + PORT_CMD, regs.read32(off + PORT_CMD) | CMD_ST);
+        let old_error = regs.read32(off + PORT_TFD) & 1 != 0;
+        compiler_fence(Ordering::SeqCst);
+        regs.write32(off + PORT_CI, 1);
+        let timeout = if timeout_ms == 0 { 30_000 } else { timeout_ms };
+        Ok(Flight {
+            page,
+            tf: *tf,
+            to_host,
+            len,
+            deadline: narf_time::Deadline::after_ms(u64::from(timeout)),
+            enabled,
+            old_error,
+        })
+    }
+
+    /// Stop the port after a command and read how it went
+    /// (`ahci_qc_fill_rtf`). The caller has the request gate. `over` is false
+    /// for a command that is to be given up.
+    fn land(
+        &self,
+        port_idx: u8,
+        flight: Flight,
+        over: bool,
+    ) -> (Result<AtaEnd, AtaFailure>, Option<DmaBuffer>) {
+        let regs = Abar(&self.mmio);
+        let off = port_off(port_idx);
+        let Flight {
+            page,
+            tf,
+            to_host,
+            len,
+            enabled,
+            old_error,
+            ..
+        } = flight;
+        compiler_fence(Ordering::SeqCst);
+        // The last error may have come with the end.
+        let (_, errors) = command_progress(&regs, off, old_error);
+        let registers = regs.read32(off + PORT_TFD);
+        let mut stopped = port_idle(&regs, port_idx).is_ok();
+        if !over || errors & !PORT_IS_TFES != 0 {
+            let _ = self.port_restart(port_idx);
+            stopped = port_idle(&regs, port_idx).is_ok();
+        }
+        regs.write32(off + PORT_IS, 0xffff_ffff);
+        regs.write32(off + PORT_IE, enabled);
+        if !stopped {
+            // The engine may still write there.
+            core::mem::forget(page);
+            return (Err(AtaFailure::TimedOut), None);
+        }
+        if errors & PORT_IS_GONE != 0 {
+            return (Err(AtaFailure::Gone), Some(page));
+        }
+        if !over {
+            return (Err(AtaFailure::TimedOut), Some(page));
+        }
+
+        // PIO data to the host of an ATA command is followed by no register
+        // FIS: the last PIO Setup FIS says how it ended.
+        let by_pio_setup = tf.pio && to_host && tf.packet.is_none() && errors == 0;
+        let mut after = [0u8; 16];
+        let from = OFF_FIS_RECV + if by_pio_setup { 0x20 } else { 0x40 };
+        // SAFETY: the engine is stopped, and this is inside the buffer.
+        let moved = unsafe {
+            core::ptr::copy_nonoverlapping(
+                page.cpu_ptr::<u8>().add(from as usize),
+                after.as_mut_ptr(),
+                after.len(),
+            );
+            page.cpu_ptr::<u32>().add(1).read_volatile() as usize
+        };
+        if by_pio_setup {
+            after[2] = after[15];
+        }
+        if after[0] == 0 {
+            // None came.
+            after[2] = registers as u8;
+            after[3] = (registers >> 8) as u8;
+        }
+        // The status of a PIO Setup FIS may say that there are data.
+        let failed = errors != 0 || (!by_pio_setup && after[2] & 0x21 != 0);
+        let end = AtaEnd {
+            after: Taskfile {
+                command: after[2],
+                feature: after[3],
+                lbal: after[4],
+                lbam: after[5],
+                lbah: after[6],
+                device: after[7],
+                hob_lbal: after[8],
+                hob_lbam: after[9],
+                hob_lbah: after[10],
+                nsect: after[12],
+                hob_nsect: after[13],
+                lba48: tf.lba48,
+                ..Default::default()
+            },
+            moved: moved.min(len),
+            failed,
+        };
+        (Ok(end), Some(page))
+    }
+}
+
+/// The SCSI host of port `port`, as libata makes one for each.
+fn scsi_host_of(ctrl: &Ahci, first_host_no: u32, first_print_id: u32, port: u8) -> ScsiInfo {
+    use narf_filesystem::sysfs::block_host::publish_ata_port;
+    let port = u32::from(port);
+    let sysfs_parent = match ctrl.addr {
+        narf_bus::BusAddr::Pcie(pci) => publish_ata_port(pci, first_print_id + port, port + 1),
+        _ => alloc::string::String::new(),
+    };
+    ScsiInfo {
+        host_no: first_host_no + port,
+        host_name: "ahci",
+        proc_name: "ahci",
+        emulated: true,
+        unique_id: first_print_id + port,
+        sysfs_parent,
+        bus_name: bus_path_of(ctrl.addr),
+        cmd_per_lun: 1,
+        queue_depth: 1,
+        // One entry for each page of a transfer.
+        sg_tablesize: (AHCI_XFER_BYTES / 4096) as u16,
+        ..Default::default()
+    }
+}
+
+/// Register the ATAPI drives of a controller: there is no block device for
+/// them, but `/dev/sg*` is.
+fn publish_atapi(ctrl: &'static Ahci, first_host_no: u32, first_print_id: u32) {
+    use narf_block::scsi_device;
+    for p in ctrl.ports.iter().filter(|p| p.kind == PortKind::Atapi) {
+        let port = AhciPort::new(ctrl, p.index);
+        let Some(id) = port.identify(satl::ATA_CMD_ID_ATAPI) else {
+            continue;
+        };
+        let drive = satl::Atapi::new(port, &id);
+        let Some(inquiry) = scsi_device::inquire(&*drive) else {
+            continue;
+        };
+        let mut info = scsi_host_of(ctrl, first_host_no, first_print_id, p.index);
+        info.set_inquiry(&inquiry);
+        scsi_device::add(info, drive);
     }
 }
 
@@ -4702,8 +5160,10 @@ fn ahci_suspend_controller(ctrl: &Ahci) -> Result<(), narf_power::device_pm::Dev
     // request gate we are about to take (and completes before we
     // proceed); everything later fails fast with DeviceRemoved.
     ctrl.suspended.store(true, Ordering::Release);
-    let _gate = ReqGate::acquire(&ctrl.req_gate);
+    // A command of someone else's gets some time to end, and is then given up.
+    let _gate = ctrl.quiet_gate(Some(narf_time::Deadline::after_ms(10_000)));
     for disk in ctrl.disks() {
+        ctrl.wake_port(disk.port);
         // Drain the volatile write cache BEFORE idling the port
         // (`sd_sync_cache`, then `sd_start_stop_device`). A failed
         // flush fails the disk's suspend with the port left running,
@@ -4741,6 +5201,7 @@ fn ahci_resume_all() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
 fn ahci_resume_controller(ctrl: &Ahci) -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     use narf_power::device_pm::DeviceSuspendError;
     let _gate = ReqGate::acquire(&ctrl.req_gate);
+    ctrl.asleep.store(0, Ordering::Relaxed);
     // Re-run the probe init sequence against the SAME mapped BAR
     // and the SAME init DMA areas (the mapping and the areas
     // survive suspend; only device state was lost). The BIOS
@@ -4961,6 +5422,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // empty ports) publishes nothing. Linux's libata likewise
     // creates no `ata_device` (so no `sd`) for a port whose link
     // is down.
+    publish_atapi(ctrl, first_host_no, first_print_id);
     let disks = ctrl.disks();
     if disks.is_empty() {
         use core::fmt::Write as _;
@@ -4990,6 +5452,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
                     pci,
                     print_id: first_print_id + port,
                     port_no: port + 1,
+                    devno: 0,
                     host_no: first_host_no + port,
                     model: planned.identity.model.clone(),
                     firmware: planned.identity.firmware.clone(),
@@ -5000,6 +5463,16 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         let surface = alloc::sync::Arc::new(AhciBlockSync::new(ctrl, planned.port))
             as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>;
         narf_block::register_block_device_with_identity(name, surface.clone(), planned.identity);
+        let port = AhciPort::new(ctrl, planned.port);
+        if let Some(id) = port.identify(satl::ATA_CMD_ID_ATA) {
+            let disk = satl::Satl::new(port, id);
+            let mut info = scsi_host_of(ctrl, first_host_no, first_print_id, planned.port);
+            if let Some(inquiry) = narf_block::scsi_device::inquire(&*disk) {
+                info.set_inquiry(&inquiry);
+            }
+            info.disk = Some(alloc::string::String::from(name));
+            narf_block::scsi_device::add(info, disk);
+        }
         // Register `<name>p<n>` for each MBR / GPT partition.
         // Reads only; an unpartitioned disk just keeps the
         // whole-disk entry. Every partition goes through the
@@ -5074,7 +5547,7 @@ pub fn is_probed() -> bool {
 /// the gate is not reentrant.
 pub fn with_controller<R>(f: impl FnOnce(&Ahci) -> R) -> Option<R> {
     let ahci = probed_ahci()?;
-    let _gate = ReqGate::acquire(&ahci.req_gate);
+    let _gate = ahci.quiet_gate(None);
     Some(f(ahci))
 }
 

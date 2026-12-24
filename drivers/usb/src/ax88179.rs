@@ -816,7 +816,7 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
         let mut g = AX_DEVICES.lock();
         let idx = g.len();
         g.push(AxDevice {
-            controller: device.controller().id(),
+            controller: device.controller_id(),
             slot_id: device.slot_id(),
             mac,
             bulk_in_dci,
@@ -1497,6 +1497,7 @@ pub mod tests {
             tso_mss: None,
             vlan_tag: None,
             more: false,
+            xfrm: None,
         };
         if !ax_tx_meta_accepted(plain) {
             return TestResult::Fail("plain TX rejected");

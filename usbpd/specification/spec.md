@@ -67,12 +67,16 @@ point.**
   (Unattached → AttachWait → Attached → Startup → Discovery →
   WaitCaps → EvaluateCaps → SelectCapability → TransitionSink →
   Ready). Lands a `Contract { object_position, voltage_mv,
-  op_current_ma }` on PS_RDY. In `Ready` the sink answers
+  op_current_ma }` on PS_RDY. The sink negotiates the PD revision
+  from the Source_Capabilities header (`negotiated_rev`, Rev 1.0
+  refused) and stamps it on every header it sends. In `Ready` the
+  sink answers
   partner-initiated PR_Swap / DR_Swap / VConn_Swap per the swap
   policy (default: reject all) and can initiate swaps itself; a
   completed PR_Swap flips the port to source role and the contract
-  is renegotiated from scratch. Data role and VConn-supplier flags
-  are port-level properties carried across a swap.
+  is renegotiated from scratch. Data role, VConn-supplier, and
+  negotiated-revision state are port-level properties carried
+  across a swap (`set_negotiated_rev`).
 - **`vdm`** — VDM header codec (USB-PD §6.4.4), DiscoverIdentity /
   DiscoverSVIDs / DiscoverModes / EnterMode / ExitMode / Attention
   builders plus the DP vendor commands Status Update (16) and

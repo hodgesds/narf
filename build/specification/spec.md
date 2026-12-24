@@ -55,6 +55,27 @@ kernel IPC. CI checks both native-ring feature configurations.
   device with a disposable snapshot, never a host block device.
   See `docs/NATIVE_UEFI.md`.
 
+- `cargo narf build bzimage [--arch=x86_64] [--prebuilt ELF]
+  [--output BZIMAGE] [--initrd CPIO] [--append STRING] | [--verify
+  BZIMAGE]` emits a kexec-loadable bzImage (issue #4008 slice 1b):
+  a 2560-byte setup area carrying the protocol 2.12 setup header at
+  `0x1f1`, then the kernel ELF's `PT_LOAD` span flattened at its
+  physical load addresses with gaps and the `.bss` zero tail
+  included (kexec copies exactly `syssize` paragraphs and the stub
+  does not clear `.bss`). The header is honest about placement:
+  `relocatable_kernel = 1` pref-bounded, `pref_address =
+  code32_start` = the 256 MiB link base, `xloadflags =
+  XLF_KERNEL_64` only (no above-4 GiB claim), `cmdline_size =
+  2048`, `initrd_addr_max = 0x7fffffff`. Initrd and
+  cmdline are loader-supplied at `kexec -c -l` time, never embedded;
+  `--initrd`/`--append` validate what the printed recipe passes
+  (uncompressed CPIO newc; cmdline fits the kernel buffer) and a
+  distro `init=` selects the distro-PID1 kernel build as in
+  `efi-image`. Emission verifies `bzimage_entry32` at the payload
+  base and `bzimage_entry64` at payload offset `0x200` in the ELF
+  and round-trips the written file
+  through the kernel's setup-header reader; `--verify` re-checks an
+  existing file. See `docs/KEXEC.md`.
 - Commands with common kernel build arguments accept
   `--composition FILE`, repeatable `--builtin-crate MANIFEST`, and repeatable
   `--module-crate MANIFEST`. The versioned composition selects Cargo packages
@@ -260,6 +281,9 @@ kernel IPC. CI checks both native-ring feature configurations.
   `── summary: P pass, F fail, S skip ──` and `── failing tests ──`
   lines the guest prints, and the phase-2 boot-smoke and postflight run
   once, afterwards, as in the single-boot form.
+- Before a kernel-test guest is killed (a cap, a silence, a panic without an
+  exit), cargo narf asks QEMU for the registers of every CPU and the top of its
+  stack and prints them: where a test hangs, not just which one does.
 - `cargo narf smoke net-smoke --arch=x86_64` runs live host-to-guest TCP and UDP
   echoes plus a guest-originated DNS query over virtio-net. `cargo narf
   e1000-module-net-smoke --arch=x86_64` runs the identical exchanges over an
@@ -282,14 +306,43 @@ kernel IPC. CI checks both native-ring feature configurations.
   Kernel-test config:
   `XTASK_QEMU_SECOND_NIC=1 cargo narf test test --arch=x86_64 --subsystem drivers/net/e1000`.
   CI runs that invocation as the `run_second_nic` shard of the `kernel-test`
-  job (x86_64 only) whenever the e1000 driver, the net hub, or the bus
-  changes, a frame/verification change re-links the test harness, or the
-  run is full.
+  job (x86_64 only) whenever the e1000 driver, the shared net driver crates,
+  or the bus changes, a frame/verification change re-links the test harness,
+  or the run is full.
 - `cargo narf ci affected --base REF --head REF --event EVENT` computes CI jobs,
   directly changed packages, reverse-dependent packages, and kernel subsystem
-  filters from Cargo metadata and Rust registration tokens. PRs use their head
+  filters from Cargo metadata and Rust registration tokens. Kernel tests cover
+  the changed packages and their direct dependents. Jobs that build an image of
+  their own (`musl-demo`, `net-smoke`, the `native-ring`, `user-mode` and
+  `apic-gapped` shards, the firmware and packaging legs of `boot-smoke`) follow
+  the changed packages alone, by the tables at the top of
+  `build/cargo-narf/src/dev/affected.rs`. The `native-ring` shard also runs
+  when a changed line is in an item that names the feature, or in one of the
+  same file that code gated on the feature uses, and when a changed file is
+  declared under it. `build-module` builds the `.ko`s whose
+  own build compiles a changed package. `test_arches` is what the QEMU jobs
+  boot: x86_64, plus aarch64 when a changed line is in an item that names
+  `target_arch` or a devicetree match or probe, that names such an item of the
+  same file, or that defines what aarch64 code of the same file uses, and is
+  not for x86_64 only (its first and last lines count, and so does code that a
+  diff moves into it or takes out of it, where the two sides differ in length),
+  or in a file that has a glob import for aarch64; when a changed line has a
+  block comment mark and its file names `target_arch` or the devicetree;
+  when a changed file is declared under `target_arch`, is named for an Arm
+  platform or belongs to a boot, trap, paging or scheduler package; or when a
+  selected job has legs only aarch64 runs. A diff confined to one
+  architecture's directories boots that one. A change that reaches
+  per-architecture code only through another file or a second step is left to
+  the full runs on main. A file that another
+  package compiles through `#[path]` or `include*!` counts as a change to that
+  package too. A driver with a `.ko` fixture runs its `modules/e2e` tests when it
+  or a package it depends on directly changes. Changes to the frame ratchet or `configs/`
+  run the build gates on both architectures and the `frame` tests; changes to
+  this planner or the clippy driver run the host tests and lints. A `Cargo.lock` change that
+  leaves every external package alone adds nothing to the plan; any other one
+  is infrastructure. PRs use their head
   and base SHAs; pushes compare the event's before/after SHAs directly, including force pushes. Nightly, manual,
-  `--force-full`/`ci-full`, infrastructure, hub-crate, and unknown-input changes
+  `--force-full`/`ci-full`, other infrastructure, hub-crate, and unknown-input changes
   retain full-test fallbacks. Failed diffs or inventory scans also fall back.
   Embedded userspace images are build inputs to `narf-verification`, even
   though their manifests are outside the kernel workspace.
@@ -515,7 +568,9 @@ kernel IPC. CI checks both native-ring feature configurations.
   while the wrapper is active; registry and git sources are cached separately.
   This avoids restoring large immutable target snapshots across jobs while
   still reusing objects whose source, target, toolchain, features, and flags
-  match.
+  match. The `sccache` server runs for the whole job (`SCCACHE_IDLE_TIMEOUT=0`):
+  one that quits while large crates compile makes its clients compile them a
+  second time.
 - **Fat LTO + domain switches is a correctness hazard.** With whole-
   program LTO, LLVM sees the inline asm / intrinsic that writes PKRS
   (x86_64) or `SCTLR_EL1.TCF` (aarch64) as just another memory-barrier-

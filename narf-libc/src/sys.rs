@@ -117,7 +117,7 @@ pub unsafe extern "C" fn mlock(addr: *const c_void, len: usize) -> c_int {
 }
 
 /// `munlock(addr, len)` — clear the LOCKED flag. Frames stay
-/// backed (no swap exists yet to reclaim them); call `munmap`
+/// backed, and may be swapped out from now on; call `munmap`
 /// to actually release storage. Returns 0 on success, -1 +
 /// errno=EINVAL if no region intersects.
 #[unsafe(no_mangle)]

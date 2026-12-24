@@ -237,6 +237,27 @@ pub fn power_save_controller() -> bool {
 pub fn set_power_save_controller(on: bool) {
     POWER_SAVE_CONTROLLER.store(on, Ordering::Relaxed);
 }
+
+/// `snd_intel_dspcfg.dsp_driver`: the Intel DSP selection override
+/// (Linux `sound/hda/intel-dsp-config.c`, `module_param(dsp_driver,
+/// int, 0444)` — set on the command line, read-only in sysfs):
+/// 0 = auto, 1 = legacy, 2 = SST, 3 = SOF. Out-of-range values are
+/// kept verbatim for the sysfs show and read as auto by the
+/// decision, as Linux's `dsp_driver > 0 && dsp_driver <= LAST`
+/// check does.
+static DSP_DRIVER: AtomicI32 = AtomicI32::new(0);
+
+/// The `dsp_driver` module parameter.
+pub fn dsp_driver() -> i32 {
+    DSP_DRIVER.load(Ordering::Relaxed)
+}
+
+/// Set `dsp_driver`; the next DSP-class probe's selection reads it.
+/// Already-probed controllers are not re-decided (Linux reads the
+/// parameter in `snd_intel_dsp_driver_probe` only).
+pub fn set_dsp_driver(value: i32) {
+    DSP_DRIVER.store(value, Ordering::Relaxed);
+}
 /// How often the autosuspend service looks for a codec wake (STATESTS
 /// under WAKEEN) while the controller is parked. Linux takes the wake as a
 /// PCI PME; a NARF park keeps the function in D0 with the link in reset,
@@ -2646,23 +2667,177 @@ pub(super) const fn is_dsp_only_class(class: u32) -> bool {
     class == 0x040100
 }
 
+/// The `_DSD` device-properties UUID, in ACPI buffer byte order
+/// (same constant as the usbpd fwnode backend).
+const DEVICE_PROPERTIES_UUID: [u8; 16] = [
+    0x14, 0xd8, 0xff, 0xda, 0xba, 0x6e, 0x8c, 0x4d, 0x8a, 0x91, 0xbc, 0x9b, 0xbf, 0x4a, 0xa3, 0x01,
+];
+
+/// One integer `_DSD` device property of `path`, if present
+/// (Linux `fwnode_property_read_u32` over the ACPI fwnode: an
+/// integer, or a package whose first element is one).
+fn dsd_property_u32(path: &str, name: &str) -> Option<u32> {
+    let dsd = narf_aml::eval::evaluate_object(&alloc::format!("{path}._DSD"), &[]).ok()?;
+    let narf_aml::Value::Package(dsd) = dsd else {
+        return None;
+    };
+    for pair in dsd.chunks_exact(2) {
+        let (narf_aml::Value::Buffer(uuid), narf_aml::Value::Package(props)) = (&pair[0], &pair[1])
+        else {
+            continue;
+        };
+        if uuid.as_slice() != DEVICE_PROPERTIES_UUID {
+            continue;
+        }
+        for prop in props {
+            let narf_aml::Value::Package(kv) = prop else {
+                continue;
+            };
+            let [narf_aml::Value::String(key), value] = kv.as_slice() else {
+                continue;
+            };
+            if key != name {
+                continue;
+            }
+            let value = match value {
+                narf_aml::Value::Integer(v) => *v,
+                narf_aml::Value::Package(items) => match items.first() {
+                    Some(narf_aml::Value::Integer(v)) => *v,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            return u32::try_from(value).ok();
+        }
+    }
+    None
+}
+
+/// SoundWire link mask from the ACPI `SNDW` scan (Linux
+/// `sdw_intel_acpi_scan`, #4130 slice 1 remainder): the `SNDW`
+/// device under `HDAS` (child or grandchild), identified by
+/// its `_ADR` link-type field, and its `mipi-sdw-manager-list`
+/// / `mipi-sdw-master-count` `_DSD` properties. Scanned once
+/// and cached: the namespace does not change after boot, and
+/// probe may run per function. No `SNDW` device, a wrong
+/// `_ADR`, or no usable property all read as no links.
+fn sdw_link_mask() -> u32 {
+    static CACHED: IrqSafeSpinLock<Option<u32>> = IrqSafeSpinLock::new(None);
+    if let Some(mask) = *CACHED.lock() {
+        return mask;
+    }
+    let mut paths: Vec<alloc::string::String> = Vec::new();
+    narf_aml::for_each_device(|node| {
+        if node.path.ends_with(".SNDW") {
+            paths.push(node.path.clone());
+        }
+    });
+    let mut mask = 0;
+    for path in &paths {
+        let adr = narf_aml::eval::evaluate_object(&alloc::format!("{path}._ADR"), &[]);
+        if !matches!(adr, Ok(narf_aml::Value::Integer(v)) if crate::sof::is_sdw_controller_adr(v)) {
+            continue;
+        }
+        mask = crate::sof::sdw_link_mask(
+            dsd_property_u32(path, "mipi-sdw-manager-list"),
+            dsd_property_u32(path, "mipi-sdw-master-count"),
+        );
+        break;
+    }
+    *CACHED.lock() = Some(mask);
+    mask
+}
+
+/// The Intel DSP selection for this function (Linux
+/// `snd_intel_dsp_driver_probe`, [`crate::sof::decide`]) over the
+/// NHLT endpoints parsed at boot and the ACPI `SNDW` scan. The
+/// `dsp_driver` override is the `snd_intel_dspcfg.dsp_driver`
+/// parameter.
+/// `DMI_SYS_VENDOR = "Google"`: the Chromebook rows in Linux's
+/// intel-dsp-config table. SMBIOS strings are NUL-padded fixed
+/// arrays; compare the trimmed field exactly.
+fn google_chromebook_dmi() -> bool {
+    let mut systems = [narf_firmware_smbios::SmbiosSystem::ZERO; 1];
+    if narf_firmware_smbios::copy_system(&mut systems) == 0 {
+        return false;
+    }
+    let field = &systems[0].manufacturer;
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    &field[..end] == b"Google"
+}
+
+fn dsp_decision(device: &BusDevice) -> crate::sof::Decision {
+    let mut eps = [narf_acpi::NhltEndpoint::default(); narf_acpi::MAX_NHLT_ENDPOINTS];
+    let n = narf_acpi::copy_nhlt_endpoints(&mut eps);
+    let mut reduced = [crate::sof::NhltEndpoint::default(); narf_acpi::MAX_NHLT_ENDPOINTS];
+    for (dst, src) in reduced.iter_mut().zip(&eps[..n]) {
+        *dst = crate::sof::NhltEndpoint {
+            link_type: src.link_type,
+            device_type: src.device_type,
+            direction: src.direction,
+            virtual_bus_id: src.virtual_bus_id,
+            dmic_geometry: src.dmic_geometry,
+            dmic_mic_count: src.dmic_nb_mics,
+        };
+    }
+    let mut links = if narf_acpi::is_nhlt_known() {
+        crate::sof::LinkSummary::from_endpoints(&reduced[..n])
+    } else {
+        crate::sof::LinkSummary::default()
+    };
+    links.sdw_link_mask = sdw_link_mask();
+    crate::sof::decide_with_dmi(
+        device.id.vendor,
+        device.id.device,
+        device.id.class,
+        crate::sof::parse_dsp_driver(dsp_driver()),
+        links,
+        google_chromebook_dmi(),
+    )
+}
+
+/// Log the DSP decision for a DSP-class function. The DSP body
+/// (firmware load, topology, IPC, DMIC/SSP/SoundWire links, #869)
+/// does not exist yet, so where Linux would hand the function to
+/// SOF/SST, NARF binds the legacy HDA link when there is one and
+/// says exactly what is missing; a DSP-only function is refused
+/// with the same explanation instead of silently leaving no card.
+fn log_dsp_decision(device: &BusDevice, legacy_binds: bool) {
+    let decision = dsp_decision(device);
+    let platform = decision
+        .platform
+        .map(|p| alloc::format!("{} ({})", p.name, p.ipc.label()))
+        .unwrap_or_else(|| alloc::string::String::from("unknown platform"));
+    let fw = decision
+        .platform
+        .and_then(|p| p.default_fw())
+        .unwrap_or("no verified firmware path");
+    narf_console::write_str(&alloc::format!(
+        "hda: {:04x}:{:04x} audio DSP {} class {:06x}; Linux selects {} ({}), firmware {}; {}; DSP links (DMIC/SoundWire/SSP) unsupported (#869)\n",
+        device.id.vendor,
+        device.id.device,
+        platform,
+        device.id.class,
+        decision.driver.label(),
+        decision.reason.label(),
+        fw,
+        if legacy_binds {
+            "binding legacy HDA"
+        } else {
+            "no legacy HDA link, not binding"
+        },
+    ));
+}
+
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
     let Some(dsp_present) = hda_class_dsp(device.id.class) else {
         if is_dsp_only_class(device.id.class) {
-            narf_console::write_str(&alloc::format!(
-                "hda: {:04x}:{:04x} audio DSP only (class 040100); no legacy HDA link, DSP links (DMIC/SoundWire) unsupported\n",
-                device.id.vendor,
-                device.id.device,
-            ));
+            log_dsp_decision(&device, false);
         }
         return Err(narf_bus::ProbeError::NotForThisDriver);
     };
     if dsp_present {
-        narf_console::write_str(&alloc::format!(
-            "hda: {:04x}:{:04x} audio DSP present (class 040380); binding legacy HDA, DSP links (DMIC/SoundWire) unsupported\n",
-            device.id.vendor,
-            device.id.device,
-        ));
+        log_dsp_decision(&device, true);
     }
     if CONTROLLERS
         .lock()

@@ -93,7 +93,8 @@ fn run_hint(
                 "firmware enqueue alone acknowledged scheduling"
             );
         }
-        if fence.result().is_some() {
+        // The fence signals at the breadcrumb; retirement follows it.
+        if fence.result().is_some() && gt.contexts_retired() {
             break;
         }
     }
@@ -518,7 +519,7 @@ fn smoke_xe_low_latency_obeys_acknowledged_global_frequency_and_power_policy() -
         );
         service_contexts(&w, &mut registered, true);
         assert_eq!(gt.slpc_status(), Some(status));
-        if fence.result().is_some() {
+        if fence.result().is_some() && registered.is_empty() {
             break;
         }
     }

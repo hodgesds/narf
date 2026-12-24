@@ -34,6 +34,12 @@ pub(crate) fn sys_pidfd_getfd(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(ESRCH));
         return;
     };
+    // `__pidfd_fget`, under `exec_update_lock` (-EINTR if killed): the file is
+    // one of the program that the check is about.
+    let Ok(update) = crate::exec_lock::UpdateGuard::share(target_tid) else {
+        ctx.set_return(errno_ret(EINTR));
+        return;
+    };
     if !ptrace_may_access(task, target_tid) {
         ctx.set_return(errno_ret(EPERM));
         return;
@@ -48,6 +54,7 @@ pub(crate) fn sys_pidfd_getfd(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EBADF));
         return;
     };
+    drop(update);
     let installed = fd::with_table_alloc(task, |t| {
         t.open_transferred(ops, Some(description), status_flags, crate::fd::FD_CLOEXEC)
     })

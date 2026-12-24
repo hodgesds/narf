@@ -220,6 +220,11 @@ impl<C: SlatCodec> SlatBuilder<C> {
     /// down the walk). On NPT, `perms.read == false` cannot be
     /// expressed and the page stays readable (see `NptCodec`).
     /// Re-mapping an already-mapped page replaces the leaf.
+    ///
+    /// On error no leaf this call wrote is left: the part of
+    /// the range it had reached is unmapped again, so the
+    /// caller may release the frames at `hpa`. Intermediate
+    /// tables stay allocated, as after [`Self::unmap_range`].
     pub fn map_range(
         &mut self,
         pool: &mut impl PagePool,
@@ -240,16 +245,22 @@ impl<C: SlatCodec> SlatBuilder<C> {
         let mut done = 0u64;
         while done < len {
             let (g, h, rem) = (gpa + done, hpa + done, len - done);
-            let step = if g & (LARGE_1G - 1) == 0 && h & (LARGE_1G - 1) == 0 && rem >= LARGE_1G {
-                self.map_one(pool, g, h, 3, perms, cache)?;
-                LARGE_1G
-            } else if g & (LARGE_2M - 1) == 0 && h & (LARGE_2M - 1) == 0 && rem >= LARGE_2M {
-                self.map_one(pool, g, h, 2, perms, cache)?;
-                LARGE_2M
-            } else {
-                self.map_one(pool, g, h, 1, perms, cache)?;
-                PAGE_SIZE
-            };
+            let (level, step) =
+                if g & (LARGE_1G - 1) == 0 && h & (LARGE_1G - 1) == 0 && rem >= LARGE_1G {
+                    (3, LARGE_1G)
+                } else if g & (LARGE_2M - 1) == 0 && h & (LARGE_2M - 1) == 0 && rem >= LARGE_2M {
+                    (2, LARGE_2M)
+                } else {
+                    (1, PAGE_SIZE)
+                };
+            if let Err(e) = self.map_one(pool, g, h, level, perms, cache) {
+                if done != 0 {
+                    // Cannot fail: `[gpa, gpa+done)` is exactly
+                    // the whole leaves written above.
+                    let _ = self.unmap_range(pool, gpa, done);
+                }
+                return Err(e);
+            }
             done += step;
         }
         Ok(())
@@ -498,6 +509,56 @@ pub mod tests {
         TestResult::Pass
     }
 
+    /// A mapping that runs out of tables part-way leaves none of
+    /// its leaves behind, keeps what was mapped before it, and
+    /// leaves the builder usable.
+    fn slat_failed_map_leaves_nothing<C: SlatCodec>(cache: u8) -> Result<(), &'static str> {
+        // Room for the root and one table of each lower level.
+        let mut pool = FixturePool {
+            used: POOL_TABLES - 4,
+        };
+        let mut b =
+            SlatBuilder::<C>::new(&mut pool).map_err(|_| "rollback builder root alloc failed")?;
+        b.map_range(&mut pool, 0x1F_0000, 0x90_0000, PAGE_SIZE, Perms::RW, cache)
+            .map_err(|_| "map before the failing one failed")?;
+        // One contiguous run across a 2 MiB boundary: its first
+        // two pages fit the table there is, the third needs a new
+        // one.
+        if b.map_range(&mut pool, 0x1F_E000, 0x40_0000, 0x4000, Perms::RW, cache)
+            != Err(SlatError::OutOfTables)
+        {
+            return Err("a map without tables must report OutOfTables");
+        }
+        for page in 0..4 {
+            if b.lookup(&pool, 0x1F_E000 + page * PAGE_SIZE).is_some() {
+                return Err("a failed map left a leaf behind");
+            }
+        }
+        if b.lookup(&pool, 0x1F_0000).map(|(hpa, _)| hpa) != Some(0x90_0000) {
+            return Err("a failed map removed an earlier mapping");
+        }
+        // The part that fits maps once it is asked for alone.
+        b.map_range(&mut pool, 0x1F_E000, 0x40_0000, 0x2000, Perms::RW, cache)
+            .map_err(|_| "map after the failed one failed")?;
+        if b.lookup(&pool, 0x1F_F000).map(|(hpa, _)| hpa) != Some(0x40_1000) {
+            return Err("map after the failed one mismatch");
+        }
+        Ok(())
+    }
+
+    fn smoke_slat_failed_map_leaves_nothing() -> TestResult {
+        for outcome in [
+            slat_failed_map_leaves_nothing::<EptCodec>(EPT_CACHE_WB),
+            slat_failed_map_leaves_nothing::<NptCodec>(0),
+        ] {
+            if let Err(what) = outcome {
+                return TestResult::Fail(what);
+            }
+        }
+        TestResult::Pass
+    }
+
+    kernel_test_in!("arch/slat", smoke_slat_failed_map_leaves_nothing);
     kernel_test_in!("arch/slat", smoke_slat_ept_map_lookup_unmap);
     kernel_test_in!("arch/slat", smoke_slat_npt_large_and_errors);
 }

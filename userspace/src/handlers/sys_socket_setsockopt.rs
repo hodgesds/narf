@@ -33,6 +33,23 @@ pub(crate) fn sys_socket_setsockopt(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
+    // `alg_setsockopt` reads `optval` itself, per option: a key is as long
+    // as `net.core.optmem_max` allows (no page clamp), and
+    // `ALG_SET_AEAD_AUTHSIZE` takes its value from `optlen` and never
+    // touches `optval`.
+    if sock.domain == crate::socket::AF_ALG && level == crate::socket::SOL_ALG {
+        let mut fetch = |dst: &mut [u8]| {
+            // SAFETY: AS active; copy_from_user range-checks `[val_ptr,
+            // val_ptr + dst.len())` and brackets SMAP.
+            unsafe { copy_from_user(dst, val_ptr) }.is_ok()
+        };
+        let ret = match sock.alg_setsockopt(level, name, val_len as u32 as usize, &mut fetch) {
+            Ok(()) => SyscallReturn::ok(0),
+            Err(e) => errno_ret(e as i64),
+        };
+        ctx.set_return(ret);
+        return;
+    }
     // No NARF-modelled option is larger than a page. Linux copies at most the
     // option's own size from optval, so clamp rather than reject a longer
     // buffer (IP_MSFILTER / MCAST_MSFILTER carry variable-length tails).

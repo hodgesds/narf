@@ -53,6 +53,7 @@
 //! descriptor.
 
 extern crate alloc;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 /// Error returned by [`parse`].
@@ -182,6 +183,24 @@ pub struct Field {
     /// `Usage` Local item. Empty if the field lives at descriptor
     /// top level.
     pub collection_path: Vec<(u16, u16)>,
+    /// The item as Linux reads it, where the members above do not.
+    pub as_linux: Box<AsLinux>,
+}
+
+/// What Linux's `hid_parser_main` makes of an item. The members of
+/// [`Field`] stay as the decoders written against them expect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AsLinux {
+    /// Every usage in the order declared, ranges included: page, first and
+    /// last id. A `Usage Page` that came after the usages counts for them
+    /// (`hid_concatenate_last_usage_page`).
+    pub usage_ranges: Vec<(u16, u16, u16)>,
+    /// Logical Minimum and Maximum. The maximum is unsigned, by the size of
+    /// its own item, unless the minimum is negative;
+    /// [`Field::logical_max`] is always the signed value.
+    pub logical_range: (i32, i32),
+    /// The same for the physical range.
+    pub physical_range: (i32, i32),
 }
 
 /// Parsed report descriptor — the output of [`parse`].
@@ -233,6 +252,29 @@ impl ReportDescriptor {
         self.fields.iter().filter(move |f| f.report_id == id)
     }
 
+    /// Whether reports of `kind` start with an id
+    /// (`report_enum->numbered`).
+    pub fn is_numbered(&self, kind: FieldKind) -> bool {
+        self.fields
+            .iter()
+            .any(|f| f.kind == kind && f.report_id != 0)
+    }
+
+    /// Whether every field stays in the bounds that Linux's
+    /// `hid_open_report` refuses a descriptor for: elements of at most 256
+    /// bits, at most `HID_MAX_USAGES` of them, and reports of at most
+    /// `max_report` bytes without their id. A driver checks this before it
+    /// allocates by the sizes of an untrusted descriptor.
+    pub fn within_limits(&self, max_report: u32) -> bool {
+        const MAX_USAGES: u32 = 12288;
+        let max_bits = max_report.saturating_mul(8);
+        self.fields.iter().all(|f| {
+            f.report_size <= 256
+                && f.report_count <= MAX_USAGES
+                && f.bit_offset.saturating_add(f.report_size * f.report_count) <= max_bits
+        })
+    }
+
     /// Total bit length of the body of the report with the given
     /// report id (excluding the 1-byte report-id prefix). Useful for
     /// validating that a runtime report has at least the right
@@ -265,6 +307,9 @@ struct GlobalState {
     logical_max: i32,
     physical_min: i32,
     physical_max: i32,
+    /// See [`AsLinux::logical_range`].
+    logical_max_linux: i32,
+    physical_max_linux: i32,
     unit: u32,
     unit_exp: i32,
     report_size: u32,
@@ -277,6 +322,39 @@ struct LocalState {
     usages: Vec<(u16, u16)>,
     usage_min: Option<(u16, u16)>,
     usage_max: Option<(u16, u16)>,
+    ranges: Vec<UsageRange>,
+}
+
+/// See [`AsLinux::usage_ranges`].
+#[derive(Debug)]
+struct UsageRange {
+    page: u16,
+    first: u16,
+    last: u16,
+    /// The item named a page of its own.
+    extended: bool,
+}
+
+impl LocalState {
+    /// `hid_concatenate_last_usage_page`: from the last usage back, those
+    /// that named no page get `page`, up to one that has it already.
+    fn usage_ranges(&self, page: u16) -> Vec<(u16, u16, u16)> {
+        let mut ranges: Vec<_> = self
+            .ranges
+            .iter()
+            .map(|r| (r.page, r.first, r.last))
+            .collect();
+        for (range, declared) in ranges.iter_mut().zip(&self.ranges).rev() {
+            if declared.extended {
+                continue;
+            }
+            if range.0 == page {
+                break;
+            }
+            range.0 = page;
+        }
+        ranges
+    }
 }
 
 /// Walk a HID Report Descriptor, returning the parsed structure.
@@ -389,7 +467,10 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
                         // inspects for group assignment.
                         let kind = CollectionKind::from_byte(raw_u as u8);
                         collections.extend(local.usages.iter().copied());
-                        let usage = first_usage(&local).unwrap_or((global.usage_page, 0));
+                        let usage = local
+                            .usage_ranges(global.usage_page)
+                            .first()
+                            .map_or((global.usage_page, 0), |&(page, id, _)| (page, id));
                         if matches!(kind, CollectionKind::Application)
                             && collection_stack.is_empty()
                         {
@@ -415,9 +496,23 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
             1 => match tag {
                 0x0 => global.usage_page = raw_u as u16,
                 0x1 => global.logical_min = raw_s,
-                0x2 => global.logical_max = raw_s,
+                0x2 => {
+                    global.logical_max = raw_s;
+                    global.logical_max_linux = if global.logical_min < 0 {
+                        raw_s
+                    } else {
+                        raw_u as i32
+                    };
+                }
                 0x3 => global.physical_min = raw_s,
-                0x4 => global.physical_max = raw_s,
+                0x4 => {
+                    global.physical_max = raw_s;
+                    global.physical_max_linux = if global.physical_min < 0 {
+                        raw_s
+                    } else {
+                        raw_u as i32
+                    };
+                }
                 0x5 => global.unit_exp = decode_unit_exponent(raw_s),
                 0x6 => global.unit = raw_u,
                 0x7 => global.report_size = raw_u,
@@ -450,6 +545,12 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
                         (global.usage_page, raw_u as u16)
                     };
                     local.usages.push((pg, id));
+                    local.ranges.push(UsageRange {
+                        page: pg,
+                        first: id,
+                        last: id,
+                        extended: size == 4,
+                    });
                 }
                 0x1 => {
                     let v = if size == 4 {
@@ -466,6 +567,15 @@ pub fn parse(blob: &[u8]) -> Result<ReportDescriptor, DescriptorError> {
                         (global.usage_page, raw_u as u16)
                     };
                     local.usage_max = Some(v);
+                    let first = local.usage_min.map_or(0, |(_, id)| id);
+                    if first <= v.1 {
+                        local.ranges.push(UsageRange {
+                            page: v.0,
+                            first,
+                            last: v.1,
+                            extended: size == 4,
+                        });
+                    }
                 }
                 _ => { /* Designator/String/Delimiter — accepted but unused */ }
             },
@@ -506,10 +616,6 @@ fn decode_unit_exponent(raw: i32) -> i32 {
     } else {
         raw
     }
-}
-
-fn first_usage(local: &LocalState) -> Option<(u16, u16)> {
-    local.usages.first().copied().or(local.usage_min)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -565,6 +671,11 @@ fn emit_field(
         report_count: global.report_count,
         bit_offset: cur,
         collection_path: collection_stack.to_vec(),
+        as_linux: Box::new(AsLinux {
+            usage_ranges: local.usage_ranges(global.usage_page),
+            logical_range: (global.logical_min, global.logical_max_linux),
+            physical_range: (global.physical_min, global.physical_max_linux),
+        }),
     });
     Ok(())
 }

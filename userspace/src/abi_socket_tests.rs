@@ -1787,13 +1787,28 @@ kernel_test_in!(
 /// catch a missing wake, because a fresh scan finds the data whether or not
 /// anything was ever notified. Both halves are asserted here for the same
 /// reason they are on the listener test:
-///   1. `send()` must bump the readiness generation — the channel that
-///      breaks an infinite park out of its re-park loop.
+///   1. `send()` must wake the task parked on the I/O waiter registry and
+///      bump the readiness generation — the channel that breaks an infinite
+///      park out of its re-park loop. It leaves both out while nobody is
+///      parked there (`RingBuf::wake_reader`), so a waiter is registered
+///      first, as the park does.
 ///   2. the re-executed scan must then report the fd ready.
 ///
 /// Half 1 failing is invisible to every timeout-0 epoll test in the file.
 fn smoke_abi_socket_connected_pair_send_wakes_parked_epoll() -> TestResult {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    struct Parked(AtomicU32);
+    impl alloc::task::Wake for Parked {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
     with_setup(|| {
+        crate::handlers::io_waker_init();
+        narf_net::readiness::set_hook(crate::handlers::wake_io_waiters);
         let (tx, rx) = make_pair(SOCK_STREAM | SOCK_NONBLOCK)?;
         let epfd = add_level_epollin(rx)?;
 
@@ -1803,13 +1818,18 @@ fn smoke_abi_socket_connected_pair_send_wakes_parked_epoll() -> TestResult {
             return Err("idle socketpair reported epoll-ready before any send");
         }
 
+        let parked = Arc::new(Parked(AtomicU32::new(0)));
+        if crate::handlers::register_io_waiter(FAKE_TASK, parked.clone().into()) {
+            return Err("a wake was latched before any send");
+        }
         let before = narf_net::readiness::generation();
         let wire = b"udev-device-event";
-        if call(
+        let sent = call(
             Syscall::SocketSend.raw(),
             a3(tx, wire.as_ptr() as u64, wire.len() as u64, 0),
-        ) != Some(wire.len() as i64)
-        {
+        );
+        crate::handlers::drop_io_waiter(FAKE_TASK);
+        if sent != Some(wire.len() as i64) {
             return Err("send on the connected pair failed");
         }
 
@@ -1819,6 +1839,9 @@ fn smoke_abi_socket_connected_pair_send_wakes_parked_epoll() -> TestResult {
         // the udev workers show.
         if narf_net::readiness::generation() <= before {
             return Err("send() published no readiness wake for a parked epoll waiter");
+        }
+        if parked.0.load(Ordering::Acquire) != 1 {
+            return Err("send() did not wake the parked epoll waiter");
         }
         // Half 2: the scan a woken waiter re-executes must see the data.
         if epoll_ready_now(epfd)? != 1 {
@@ -3405,6 +3428,181 @@ fn smoke_abi_socket_abstract_dgram_roundtrip() -> TestResult {
 kernel_test_in!(
     "syscall_abi/socket",
     smoke_abi_socket_abstract_dgram_roundtrip
+);
+
+/// #4095 items 2+3: `unix_may_send` — a datagram socket connected to
+/// a peer refuses third-party sendto/connect with -EPERM — and
+/// datagram shutdown: SHUT_RD purges + EOF recv, SHUT_WR send -EPIPE.
+fn smoke_abi_socket_unix_dgram_may_send_and_shutdown() -> TestResult {
+    const EPERM_ERR: i64 = -1;
+    const EPIPE_ERR: i64 = -32;
+    with_setup(|| {
+        let a = open_unix(SOCK_DGRAM)?;
+        let b = open_unix(SOCK_DGRAM)?;
+        let (addr_a, alen_a) = abstract_sockaddr(b"narf-dgram-may-a");
+        let (addr_b, alen_b) = abstract_sockaddr(b"narf-dgram-may-b");
+        for (fd, addr, alen) in [(a, &addr_a, alen_a), (b, &addr_b, alen_b)] {
+            if call(
+                Syscall::SocketBind.raw(),
+                a2(fd, addr.as_ptr() as u64, alen),
+            )
+            .ok_or("bind status")?
+                != 0
+            {
+                return Err("bind abstract dgram failed");
+            }
+        }
+        // Mutually connect A<->B.
+        for (fd, addr, alen) in [(a, &addr_b, alen_b), (b, &addr_a, alen_a)] {
+            if call(
+                Syscall::SocketConnect.raw(),
+                a2(fd, addr.as_ptr() as u64, alen),
+            )
+            .ok_or("connect status")?
+                != 0
+            {
+                return Err("mutual dgram connect failed");
+            }
+        }
+        // Third party C: sendto and connect to A are both -EPERM.
+        let c = open_unix(SOCK_DGRAM)?;
+        let payload = b"hi";
+        let send_args = SyscallArgs {
+            arg0: c,
+            arg1: payload.as_ptr() as u64,
+            arg2: payload.len() as u64,
+            arg3: 0,
+            arg4: addr_a.as_ptr() as u64,
+            arg5: alen_a,
+        };
+        if call(Syscall::SocketSend.raw(), send_args).ok_or("send status")? != EPERM_ERR {
+            return Err("third-party sendto to connected dgram socket was not EPERM");
+        }
+        if call(
+            Syscall::SocketConnect.raw(),
+            a2(c, addr_a.as_ptr() as u64, alen_a),
+        )
+        .ok_or("connect status")?
+            != EPERM_ERR
+        {
+            return Err("third-party connect to connected dgram socket was not EPERM");
+        }
+        // The connected peer still sends; A receives it.
+        if call(
+            Syscall::SocketSend.raw(),
+            a3(b, payload.as_ptr() as u64, 2, 0),
+        )
+        .ok_or("peer send status")?
+            != 2
+        {
+            return Err("connected peer send failed");
+        }
+        let mut rbuf = [0u8; 8];
+        if call(
+            Syscall::SocketRecv.raw(),
+            a3(a, rbuf.as_mut_ptr() as u64, rbuf.len() as u64, 0),
+        )
+        .ok_or("recv status")?
+            != 2
+        {
+            return Err("peer datagram not received");
+        }
+        // shutdown(SHUT_RD) on A: recv reports EOF (0), not EAGAIN.
+        if call(Syscall::SocketShutdown.raw(), a1(a, 0)).ok_or("shutdown status")? != 0 {
+            return Err("dgram shutdown(SHUT_RD) failed");
+        }
+        if call(
+            Syscall::SocketRecv.raw(),
+            a3(a, rbuf.as_mut_ptr() as u64, rbuf.len() as u64, 0),
+        )
+        .ok_or("recv status")?
+            != 0
+        {
+            return Err("recv after dgram SHUT_RD was not EOF");
+        }
+        // shutdown(SHUT_WR) on B: send is -EPIPE.
+        if call(Syscall::SocketShutdown.raw(), a1(b, 1)).ok_or("shutdown status")? != 0 {
+            return Err("dgram shutdown(SHUT_WR) failed");
+        }
+        if call(
+            Syscall::SocketSend.raw(),
+            a3(b, payload.as_ptr() as u64, 2, 0),
+        )
+        .ok_or("send status")?
+            != EPIPE_ERR
+        {
+            return Err("send after dgram SHUT_WR was not EPIPE");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_socket_unix_dgram_may_send_and_shutdown
+);
+
+/// #4094: listen backlog bounds the AF_UNIX accept queue
+/// (`unix_recvq_full`: qlen > backlog). backlog 0 admits one
+/// pending connect; the next is -EAGAIN (kernel-test context
+/// cannot park, so the blocking park surfaces as EAGAIN here),
+/// the client stays connectable, and a repeat listen() growing
+/// the backlog admits it.
+fn smoke_abi_socket_unix_listen_backlog_bounds_queue() -> TestResult {
+    const EAGAIN_ERR: i64 = -11;
+    with_setup(|| {
+        let srv = open_unix_stream()?;
+        let (addr, alen) = abstract_sockaddr(b"narf-backlog-4094");
+        if call(
+            Syscall::SocketBind.raw(),
+            a2(srv, addr.as_ptr() as u64, alen),
+        )
+        .ok_or("bind status")?
+            != 0
+        {
+            return Err("bind abstract stream failed");
+        }
+        if call(Syscall::SocketListen.raw(), a1(srv, 0)).ok_or("listen status")? != 0 {
+            return Err("listen(0) failed");
+        }
+        let c1 = open_unix_stream()?;
+        if call(
+            Syscall::SocketConnect.raw(),
+            a2(c1, addr.as_ptr() as u64, alen),
+        )
+        .ok_or("connect status")?
+            != 0
+        {
+            return Err("first connect within backlog failed");
+        }
+        let c2 = open_unix_stream()?;
+        if call(
+            Syscall::SocketConnect.raw(),
+            a2(c2, addr.as_ptr() as u64, alen),
+        )
+        .ok_or("connect status")?
+            != EAGAIN_ERR
+        {
+            return Err("connect past backlog was not EAGAIN");
+        }
+        // Repeat listen() grows the backlog; the same client retries.
+        if call(Syscall::SocketListen.raw(), a1(srv, 8)).ok_or("listen status")? != 0 {
+            return Err("repeat listen failed");
+        }
+        if call(
+            Syscall::SocketConnect.raw(),
+            a2(c2, addr.as_ptr() as u64, alen),
+        )
+        .ok_or("connect status")?
+            != 0
+        {
+            return Err("connect after backlog growth failed");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_socket_unix_listen_backlog_bounds_queue
 );
 
 /// A bound AF_UNIX datagram socket (the shape of systemd's
@@ -5347,9 +5545,9 @@ kernel_test_in!(
 /// every Type=notify service (systemd-udevd, systemd-userdbd, dbus-broker,
 /// logind, …) times out.
 fn smoke_abi_socket_notify_path_dgram_epollin_deliver() -> TestResult {
-    with_setup(|| {
+    with_memfs("/run-notify", "run", &[], || {
         let rx = open_unix(SOCK_DGRAM)?;
-        let (addr, alen) = unix_sockaddr(b"/run/systemd/notify-test");
+        let (addr, alen) = unix_sockaddr(b"/run-notify/notify-test");
         if call(
             Syscall::SocketBind.raw(),
             a2(rx, addr.as_ptr() as u64, alen),
@@ -11191,7 +11389,7 @@ fn socket_errno(domain: u64, kind: u64, proto: u64) -> Result<i64, &'static str>
 fn smoke_abi_socket_create_type_protocol_errnos() -> TestResult {
     with_setup(|| {
         const AF_INET6: u64 = 10;
-        const SOCK_SEQPACKET: u64 = 5;
+        const SOCK_RDM: u64 = 4;
         const IPPROTO_UDP: u64 = 17;
         // type >= SOCK_MAX → -EINVAL (before the family lookup).
         if socket_errno(AF_UNIX, 11, 0)? != EINVAL {
@@ -11205,8 +11403,9 @@ fn smoke_abi_socket_create_type_protocol_errnos() -> TestResult {
         if socket_errno(AF_INET, SOCK_STREAM, IPPROTO_UDP)? != EPROTONOSUPPORT {
             return Err("socket(AF_INET, SOCK_STREAM, IPPROTO_UDP) is not -EPROTONOSUPPORT");
         }
-        if socket_errno(AF_INET, SOCK_SEQPACKET, 0)? != ESOCKTNOSUPPORT {
-            return Err("socket(AF_INET, SOCK_SEQPACKET) is not -ESOCKTNOSUPPORT");
+        // No protocol of `inetsw` has the type SOCK_RDM (SCTP has SEQPACKET).
+        if socket_errno(AF_INET, SOCK_RDM, 0)? != ESOCKTNOSUPPORT {
+            return Err("socket(AF_INET, SOCK_RDM) is not -ESOCKTNOSUPPORT");
         }
         if socket_errno(AF_INET, SOCK_RAW, 0)? != EPROTONOSUPPORT {
             return Err("socket(AF_INET, SOCK_RAW, 0) is not -EPROTONOSUPPORT");
@@ -11299,9 +11498,8 @@ fn smoke_abi_socket_getsockopt_len_errnos() -> TestResult {
 kernel_test_in!("syscall_abi/socket", smoke_abi_socket_getsockopt_len_errnos);
 
 /// Option levels: AF_UNIX has no proto setsockopt (`do_sock_setsockopt` →
-/// -EOPNOTSUPP); kTLS is not implemented, so `TCP_ULP` is -ENOENT
-/// (`tcp_set_ulp`) instead of a silent success; SO_BINDTODEVICE accepts a
-/// zero optlen (unbind).
+/// -EOPNOTSUPP); `TCP_ULP "tls"` on a socket that is not ESTABLISHED is
+/// -ENOTCONN (`tls_init`); SO_BINDTODEVICE accepts a zero optlen (unbind).
 fn smoke_abi_socket_setsockopt_level_errnos() -> TestResult {
     with_setup(|| {
         let set = |fd: u64, level: u64, name: u64, val: &[u8]| {
@@ -11326,8 +11524,8 @@ fn smoke_abi_socket_setsockopt_level_errnos() -> TestResult {
         if tcp < 0 {
             return Err("socket(AF_INET, SOCK_STREAM) failed");
         }
-        if set(tcp as u64, IPPROTO_TCP, TCP_ULP, b"tls\0") != Some(ENOENT) {
-            return Err("setsockopt(TCP_ULP, \"tls\") is not -ENOENT");
+        if set(tcp as u64, IPPROTO_TCP, TCP_ULP, b"tls\0") != Some(ENOTCONN) {
+            return Err("setsockopt(TCP_ULP, \"tls\") on an unconnected socket is not -ENOTCONN");
         }
         let udp = socket_errno(AF_INET, SOCK_DGRAM, 0)?;
         if udp < 0 {

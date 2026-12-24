@@ -46,9 +46,9 @@ pub mod regs {
     /// Error Source ID — 16-bit. BDF of the device whose error
     /// caused DPC to fire.
     pub const SOURCE_ID: u16 = 0x0A;
-    // Root-Port-extensions-only registers — RP PIO error tracking.
-    // We define the offsets for completeness; full RP PIO handling
-    // is deferred.
+    // Root-Port-extensions-only registers — RP PIO error
+    // tracking (#1845): serviced in `configure_dpc`/`dpc_isr`
+    // when the RP Extensions capability bit is set.
     pub const RP_PIO_STATUS: u16 = 0x0C;
     pub const RP_PIO_MASK: u16 = 0x10;
     pub const RP_PIO_SEVERITY: u16 = 0x14;
@@ -319,6 +319,55 @@ pub unsafe fn configure_dpc(cfg_phys: u64, dpc_off: u16) {
         ctl &= !ctrl::TRIGGER_MASK;
         ctl |= ctrl::EN_FATAL | ctrl::INT_EN;
         core::ptr::write_volatile(ctl_ptr, ctl);
+        // RP PIO (#1845): when RP Extensions are present,
+        // unmask PIO errors and clear latched status so a
+        // PIO containment is reported, not silently masked.
+        let cap_word = core::ptr::read_volatile(
+            (cfg_phys + dpc_off as u64 + regs::CAPABILITY as u64) as *const u16,
+        );
+        if cap_word & cap::RP_EXTENSIONS != 0 {
+            core::ptr::write_volatile(
+                (cfg_phys + dpc_off as u64 + regs::RP_PIO_MASK as u64) as *mut u32,
+                0,
+            );
+            core::ptr::write_volatile(
+                (cfg_phys + dpc_off as u64 + regs::RP_PIO_STATUS as u64) as *mut u32,
+                u32::MAX,
+            );
+        }
+    }
+}
+
+/// RP PIO events serviced by `dpc_isr` (#1845).
+pub static DPC_RP_PIO_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Service RP PIO status: read + W1C clear, count events.
+/// Returns the latched status word (0 when no RP extensions
+/// or nothing latched).
+///
+/// # Safety
+/// Same as `configure_dpc`.
+pub unsafe fn service_rp_pio(cfg_phys: u64, dpc_off: u16) -> u32 {
+    let cfg_phys = crate::ecam::va_for(PhysAddr::new(cfg_phys)).unwrap_or(cfg_phys);
+    // SAFETY: caller-asserted live config.
+    unsafe {
+        let cap_word = core::ptr::read_volatile(
+            (cfg_phys + dpc_off as u64 + regs::CAPABILITY as u64) as *const u16,
+        );
+        if cap_word & cap::RP_EXTENSIONS == 0 {
+            return 0;
+        }
+        let status = core::ptr::read_volatile(
+            (cfg_phys + dpc_off as u64 + regs::RP_PIO_STATUS as u64) as *const u32,
+        );
+        if status != 0 && status != u32::MAX {
+            DPC_RP_PIO_COUNT.fetch_add(1, Ordering::Relaxed);
+            core::ptr::write_volatile(
+                (cfg_phys + dpc_off as u64 + regs::RP_PIO_STATUS as u64) as *mut u32,
+                status,
+            );
+        }
+        status
     }
 }
 
@@ -394,6 +443,9 @@ pub unsafe fn dpc_isr(cfg_phys: u64, dpc_off: u16) -> Option<DpcEvent> {
         return None;
     }
     DPC_TRIGGER_COUNT.fetch_add(1, Ordering::Relaxed);
+    // RP PIO status is part of the event (#1845).
+    // SAFETY: same.
+    let _ = unsafe { service_rp_pio(cfg_phys, dpc_off) };
     // SAFETY: same.
     let source_id = unsafe { read_source_id(cfg_phys, dpc_off) };
     let run_recovery = !status.is_dl_protocol_error();
@@ -407,22 +459,188 @@ pub unsafe fn dpc_isr(cfg_phys: u64, dpc_off: u16) -> Option<DpcEvent> {
     })
 }
 
-/// Drive the actual link-reset half of DPC recovery: clear TRIGGERED
-/// (RW1C) so the port leaves DPC, then re-program the control word
-/// to keep DPC armed for future events.
+/// Bounded RP-inactive wait before clearing TRIGGERED, mirroring
+/// Linux `dpc_wait_rp_inactive` (polls RP_BUSY, ~1 s ceiling).
+pub const RP_INACTIVE_WAIT_MS: u64 = 1000;
+
+/// Pure half of `dpc_wait_rp_inactive` (#1845): TRIGGERED may be
+/// cleared once RP_BUSY drops (the root port finished quiescing
+/// its internal state); while busy, wait inside the bounded
+/// window, then clear anyway — a port that never goes inactive
+/// must not stay contained forever. An all-ones status (port
+/// gone) never reads as inactive.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RpWait {
+    /// RP_BUSY clear: clear TRIGGERED now.
+    Inactive,
+    /// Still busy inside the bounded window.
+    Wait,
+    /// Window expired while busy: clear anyway.
+    ClearAnyway,
+}
+
+pub const fn rp_wait_decision(status: u16, elapsed_ms: u64) -> RpWait {
+    if status != u16::MAX && status & sts::RP_BUSY == 0 {
+        return RpWait::Inactive;
+    }
+    if elapsed_ms >= RP_INACTIVE_WAIT_MS {
+        return RpWait::ClearAnyway;
+    }
+    RpWait::Wait
+}
+
+/// Drive the actual link-reset half of DPC recovery: wait for the
+/// root port to go inactive, clear TRIGGERED (RW1C) so the port
+/// leaves DPC, then re-program the control word to keep DPC armed
+/// for future events.
 ///
-/// Mirrors Linux's `dpc_reset_link()` body (with `dpc_wait_rp_inactive`
-/// + `pci_bridge_wait_for_secondary_bus` deferred to caller policy).
+/// Mirrors Linux's `dpc_reset_link()` body including
+/// `dpc_wait_rp_inactive` (`pci_bridge_wait_for_secondary_bus`
+/// remains caller policy).
 ///
 /// # Safety
 /// Same as `configure_dpc`.
 pub unsafe fn reset_link(cfg_phys: u64, dpc_off: u16) {
     // SAFETY: caller-asserted.
     unsafe {
+        // dpc_wait_rp_inactive: bounded poll of RP_BUSY before
+        // clearing TRIGGERED — clearing into a still-quiescing
+        // root port can re-trigger containment on stale state.
+        let cfg_va = crate::ecam::va_for(PhysAddr::new(cfg_phys)).unwrap_or(cfg_phys);
+        let start_ns = narf_time::monotonic_ns();
+        let _ = narf_scheduler::responsive_spin_until(
+            || {
+                // SAFETY: caller-asserted live config; status read
+                // (inside reset_link's outer unsafe block).
+                let status = core::ptr::read_volatile(
+                    (cfg_va + dpc_off as u64 + regs::STATUS as u64) as *const u16,
+                );
+                let elapsed_ms = narf_time::monotonic_ns().saturating_sub(start_ns) / 1_000_000;
+                !matches!(rp_wait_decision(status, elapsed_ms), RpWait::Wait)
+            },
+            narf_time::Deadline::after_ms(RP_INACTIVE_WAIT_MS),
+        );
         clear_triggered(cfg_phys, dpc_off);
         // Re-arm DPC so the next fatal event still fires it. Linux's
         // dpc_enable runs in the resume hook; for narf we keep DPC
         // continuously armed.
         configure_dpc(cfg_phys, dpc_off);
     }
+}
+
+/// Bounded secondary-bus wait after DPC link reset, mirroring
+/// Linux `pci_bridge_wait_for_secondary_bus` (60 s ceiling there;
+/// NARF caps at the same 1 s class as the RP wait so recovery
+/// resume is never held hostage by a dead downstream device).
+pub const SECONDARY_BUS_WAIT_MS: u64 = 1000;
+
+/// Secondary-bus readiness decision (#1845): the downstream bus
+/// is usable once the link is DLL-active and not training and a
+/// downstream Vendor ID reads back valid — resuming drivers
+/// before that replays config accesses into a link that drops
+/// them. Bounded: on expiry resume anyway and let driver error
+/// paths report the dead device.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SecondaryBusWait {
+    Ready,
+    Wait,
+    ResumeAnyway,
+}
+
+pub const fn secondary_bus_wait_decision(
+    lnksta: u16,
+    downstream_vid: u16,
+    elapsed_ms: u64,
+) -> SecondaryBusWait {
+    let link_up = lnksta != u16::MAX
+        && lnksta & crate::pcie_aer::link_sts::DLL_ACTIVE != 0
+        && lnksta & crate::pcie_aer::link_sts::LINK_TRAINING == 0;
+    if link_up && downstream_vid != u16::MAX && downstream_vid != 0 {
+        return SecondaryBusWait::Ready;
+    }
+    if elapsed_ms >= SECONDARY_BUS_WAIT_MS {
+        return SecondaryBusWait::ResumeAnyway;
+    }
+    SecondaryBusWait::Wait
+}
+
+/// Wait for the secondary bus below a DPC port to become usable
+/// after [`reset_link`]: poll the port's Link Status and the
+/// first downstream function's Vendor ID. `downstream_cfg` is
+/// that function's ECAM page, when one is enumerated; without
+/// one only the link state gates. Returns whether the bus read
+/// ready before the bound.
+///
+/// # Safety
+/// `cfg_phys` / `downstream_cfg` live PCIe config; `pcie_off`
+/// from the validated cap walk.
+pub unsafe fn wait_secondary_bus(cfg_phys: u64, pcie_off: u8, downstream_cfg: Option<u64>) -> bool {
+    let cfg_va = crate::ecam::va_for(PhysAddr::new(cfg_phys)).unwrap_or(cfg_phys);
+    let downstream_va = downstream_cfg.map(|c| crate::ecam::va_for(PhysAddr::new(c)).unwrap_or(c));
+    let start_ns = narf_time::monotonic_ns();
+    let mut ready = false;
+    let _ = narf_scheduler::responsive_spin_until(
+        || {
+            // SAFETY: caller-asserted live config; status reads.
+            let (lnksta, vid) = unsafe {
+                let lnksta =
+                    core::ptr::read_volatile((cfg_va + pcie_off as u64 + 0x12) as *const u16);
+                let vid =
+                    downstream_va.map_or(0x8086, |va| core::ptr::read_volatile(va as *const u16));
+                (lnksta, vid)
+            };
+            let elapsed_ms = narf_time::monotonic_ns().saturating_sub(start_ns) / 1_000_000;
+            match secondary_bus_wait_decision(lnksta, vid, elapsed_ms) {
+                SecondaryBusWait::Ready => {
+                    ready = true;
+                    true
+                }
+                SecondaryBusWait::ResumeAnyway => true,
+                SecondaryBusWait::Wait => false,
+            }
+        },
+        narf_time::Deadline::after_ms(SECONDARY_BUS_WAIT_MS),
+    );
+    ready
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod rp_wait_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_dpc_rp_wait_decision() -> TestResult {
+        if rp_wait_decision(sts::TRIGGERED, 0) != RpWait::Inactive
+            || rp_wait_decision(sts::TRIGGERED | sts::RP_BUSY, 0) != RpWait::Wait
+            || rp_wait_decision(sts::RP_BUSY, RP_INACTIVE_WAIT_MS - 1) != RpWait::Wait
+            || rp_wait_decision(sts::RP_BUSY, RP_INACTIVE_WAIT_MS) != RpWait::ClearAnyway
+            || rp_wait_decision(u16::MAX, 0) != RpWait::Wait
+        {
+            return TestResult::Fail("DPC RP wait decision drift");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pcie_dpc", smoke_dpc_rp_wait_decision);
+
+    fn smoke_dpc_secondary_bus_wait() -> TestResult {
+        use crate::pcie_aer::link_sts;
+        let up = link_sts::DLL_ACTIVE;
+        if secondary_bus_wait_decision(up, 0x8086, 0) != SecondaryBusWait::Ready {
+            return TestResult::Fail("DLL-active + valid VID must be ready");
+        }
+        // Training, link down, absent downstream: wait, then
+        // resume anyway at the bound.
+        if secondary_bus_wait_decision(up | link_sts::LINK_TRAINING, 0x8086, 0)
+            != SecondaryBusWait::Wait
+            || secondary_bus_wait_decision(0, 0x8086, 0) != SecondaryBusWait::Wait
+            || secondary_bus_wait_decision(up, u16::MAX, 0) != SecondaryBusWait::Wait
+            || secondary_bus_wait_decision(0, u16::MAX, SECONDARY_BUS_WAIT_MS)
+                != SecondaryBusWait::ResumeAnyway
+        {
+            return TestResult::Fail("secondary bus wait decision drift");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pcie_dpc", smoke_dpc_secondary_bus_wait);
 }

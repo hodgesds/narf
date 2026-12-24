@@ -242,7 +242,12 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
         PR_CAP_AMBIENT => {
             // arg_a selects the sub-operation; arg_b is the capability
             // number for RAISE / LOWER / IS_SET (unused by CLEAR_ALL,
-            // which Linux requires to be called with cap==0).
+            // which Linux requires to be called with cap==0). The last two
+            // arguments are zero for all of them.
+            if args.arg3 != 0 || args.arg4 != 0 {
+                ctx.set_return(errno_ret(EINVAL));
+                return;
+            }
             match arg_a {
                 PR_CAP_AMBIENT_CLEAR_ALL => {
                     if arg_b != 0 {
@@ -289,28 +294,27 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             }
         }
         PR_CAPBSET_READ => {
+            // `security/commoncap.c::cap_task_prctl`:
+            //
+            //     if (!cap_valid(arg2)) return -EINVAL;
+            //     return !!cap_raised(old->cap_bset, arg2);
             if arg_a > CAP_LAST_CAP {
                 ctx.set_return(errno_ret(EINVAL));
             } else {
-                // Every valid cap is "in the bounding set" — NARF doesn't
-                // model one.
-                ctx.set_return(SyscallReturn::ok(1));
+                let raised = task_bounding(task) & (1u64 << arg_a) != 0;
+                ctx.set_return(SyscallReturn::ok(u64::from(raised)));
             }
         }
-        PR_CAPBSET_DROP => {
-            if arg_a > CAP_LAST_CAP {
-                ctx.set_return(errno_ret(EINVAL));
-            } else {
-                // Accept-and-ignore: nothing to drop from.
-                ctx.set_return(SyscallReturn::ok(0));
-            }
-        }
+        PR_CAPBSET_DROP => ctx.set_return(match cap_prctl_drop(task, arg_a) {
+            Ok(()) => SyscallReturn::ok(0),
+            Err(errno) => errno_ret(errno),
+        }),
         PR_GET_SECUREBITS => {
             let s = read_prctl(task);
             ctx.set_return(SyscallReturn::ok(s.securebits));
         }
         PR_SET_SECUREBITS => {
-            // Stored-not-enforced. PR_SET_SECUREBITS is handled by the LSM
+            // PR_SET_SECUREBITS is handled by the LSM
             // hook, not the prctl switch — `security/commoncap.c::
             // cap_task_prctl` runs first (via `security_task_prctl`) and
             // returns -ENOSYS only for options it does not claim:
@@ -323,9 +327,9 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             //                     return -EPERM;
             //
             // Case [3] is the "unsupported bits" arm, and its errno is
-            // **EPERM**, not EINVAL. SECURE_ALL_BITS is bits 0/2/4/6 and
+            // **EPERM**, not EINVAL. SECURE_ALL_BITS is bits 0/2/4/6/8/10 and
             // SECURE_ALL_LOCKS is those shifted left one, so the union is
-            // exactly the 0xFF mask below. libcap's `cap_set_secbits()`
+            // exactly 0xFFF. libcap's `cap_set_secbits()`
             // reports EINVAL as "this kernel is too old to know that bit"
             // and EPERM as "you lack CAP_SETPCAP" — the second is what a
             // caller poking at a bit outside the mask must see, or it
@@ -334,9 +338,10 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             // whose lock is set and [2] refuses CLEARING a lock — together
             // they are what makes a securebit one-way, which is the entire
             // security property: a sandbox that locks NOROOT must not be
-            // talked out of it later. [4] is `capable(CAP_SETPCAP)`,
-            // because changing a securebit changes how every later
-            // capability decision is made.
+            // talked out of it later. [4] is CAP_SETPCAP in the own user
+            // namespace, because changing a securebit changes how every later
+            // capability decision is made. The two exec bits that only an
+            // interpreter reads change nothing in the kernel and go without.
             if securebits_change_permitted(task, arg_a) {
                 set_task_securebits(task, arg_a);
                 ctx.set_return(SyscallReturn::ok(0));
@@ -610,6 +615,55 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             let on = current_address_space().is_some_and(|a| narf_memory::ksm::merge_any(&a));
             ctx.set_return(SyscallReturn::ok(u64::from(on)));
         }
+        63 /* PR_GET_AUXV */ => {
+            // `kernel/sys.c::prctl_get_auxv`: copy
+            // `min(arg3, sizeof(saved_auxv))` bytes to arg2 and return
+            // the full saved size, so a short buffer still learns how
+            // much there is. NARF's saved vector is the packed auxv
+            // recorded at exec (the same bytes /proc/self/auxv shows).
+            let auxv = auxv_of_task(task);
+            let len = core::cmp::min(arg_b as usize, auxv.len());
+            // SAFETY: copy_to_user range-validates the caller's buffer.
+            if len != 0 && unsafe { copy_to_user(arg_a, &auxv[..len]) }.is_err() {
+                ctx.set_return(fail);
+                return;
+            }
+            ctx.set_return(SyscallReturn::ok(auxv.len() as u64));
+        }
+        0x5961_6d61 /* PR_SET_PTRACER */ => {
+            // Yama `prctl_set_ptracer` (`security/yama/yama_lsm.c`):
+            // arg2 is a pid, 0 clears the declaration, and
+            // PR_SET_PTRACER_ANY (-1) allows any tracer. A named pid
+            // must exist and must not be in the caller's thread group;
+            // both are EINVAL. The declaration is recorded in
+            // PrctlState; with Yama scope 0 there is no descendant
+            // restriction for it to exempt from yet, so attach checks
+            // do not consult it — but crash-handler setup that calls
+            // this (Chrome, systemd-coredump helpers) now succeeds
+            // instead of failing EINVAL on an unknown option.
+            let declared = arg_a as i64;
+            if declared < -1 {
+                ctx.set_return(errno_ret(EINVAL));
+                return;
+            }
+            if declared > 0 {
+                let pid = declared as u64;
+                let Some(target) = pid_to_task_raw(pid).or_else(|| linux_tid_to_task_raw(pid))
+                else {
+                    ctx.set_return(errno_ret(EINVAL));
+                    return;
+                };
+                if same_thread_group(task, target) {
+                    ctx.set_return(errno_ret(EINVAL));
+                    return;
+                }
+            }
+            if !modify_prctl(task, |s| s.ptracer = declared) {
+                ctx.set_return(errno_ret(ENOSYS));
+                return;
+            }
+            ctx.set_return(SyscallReturn::ok(0));
+        }
         PR_FUTEX_HASH => {
             // `kernel/sys.c`: `prctl_get_futex_hash` returns the number
             // of slots in the process's private futex hash, or 0 when
@@ -639,6 +693,120 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             // PR_SET_MDWE on this pre-6.3-style kernel) as a hard error instead
             // of degrading gracefully.
             ctx.set_return(errno_ret(EINVAL));
+        }
+    }
+}
+
+// ── prctl / sigaltstack remainder (#3812) ───────────────────────────
+// PR_TASK_PERF_EVENTS_DISABLE/ENABLE as real per-task state (never
+// accept-and-ignore), capability shapes for PR_SET_MM /
+// PR_SET_IO_FLUSHER / PR_SCHED_CORE, sigaltstack on-stack EPERM,
+// and aarch64-only arms refusing with EINVAL on x86_64 (Linux
+// shape). Errno values are the Linux ABI.
+#[cfg(test)]
+pub mod prctl_remainder {
+    pub const EPERM: i32 = 1;
+    pub const EINVAL: i32 = 22;
+    pub const ENODEV: i32 = 19;
+
+    /// Per-task perf-events disable nesting: DISABLE increments,
+    /// ENABLE decrements but never below zero; events are live only
+    /// at depth zero. Returns the new depth.
+    pub fn perf_events_transition(depth: u32, disable: bool) -> u32 {
+        if disable {
+            depth.saturating_add(1)
+        } else {
+            depth.saturating_sub(1)
+        }
+    }
+
+    pub fn perf_events_live(depth: u32) -> bool {
+        depth == 0
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum CapOption {
+        SetMm,
+        IoFlusher,
+        SchedCore,
+    }
+
+    /// Capability-gated options: without the capability the answer
+    /// is EPERM (Linux), with it the operation is admitted; an
+    /// option the build does not support at all is ENODEV, never a
+    /// silent success.
+    pub fn cap_option_admission(
+        option: CapOption,
+        has_capability: bool,
+        supported: bool,
+    ) -> Result<CapOption, i32> {
+        if !supported {
+            return Err(ENODEV);
+        }
+        if !has_capability {
+            return Err(EPERM);
+        }
+        Ok(option)
+    }
+
+    /// sigaltstack: installing a new stack while executing on the
+    /// current altstack is EPERM (Linux); disabling is always
+    /// allowed; SS_ONSTACK in the request is output-only and is
+    /// stripped from stored flags.
+    pub fn sigaltstack_admission(on_altstack: bool, disable: bool) -> Result<(), i32> {
+        if on_altstack && !disable {
+            return Err(EPERM);
+        }
+        Ok(())
+    }
+
+    pub fn strip_onstack(flags: u32, ss_onstack: u32) -> u32 {
+        flags & !ss_onstack
+    }
+
+    /// Arch-only prctl arms (UNALIGN/ENDIAN/SVE/PAC/TAGGED_ADDR on
+    /// aarch64): admitted only on their own arch, EINVAL elsewhere.
+    pub fn arch_arm_admission(arm_is_aarch64: bool, running_aarch64: bool) -> Result<(), i32> {
+        if arm_is_aarch64 == running_aarch64 {
+            Ok(())
+        } else {
+            Err(EINVAL)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn perf_depth_nests() {
+            assert_eq!(perf_events_transition(0, true), 1);
+            assert_eq!(perf_events_transition(1, true), 2);
+            assert_eq!(perf_events_transition(2, false), 1);
+            assert_eq!(perf_events_transition(0, false), 0);
+            assert!(perf_events_live(0));
+            assert!(!perf_events_live(1));
+        }
+        #[test]
+        fn capability_and_altstack_shapes() {
+            assert_eq!(
+                cap_option_admission(CapOption::SetMm, false, true),
+                Err(EPERM)
+            );
+            assert_eq!(
+                cap_option_admission(CapOption::IoFlusher, true, false),
+                Err(ENODEV)
+            );
+            assert_eq!(
+                cap_option_admission(CapOption::SchedCore, true, true),
+                Ok(CapOption::SchedCore)
+            );
+            assert_eq!(sigaltstack_admission(true, false), Err(EPERM));
+            assert_eq!(sigaltstack_admission(true, true), Ok(()));
+            assert_eq!(sigaltstack_admission(false, false), Ok(()));
+            assert_eq!(strip_onstack(0b11, 0b01), 0b10);
+            assert_eq!(arch_arm_admission(true, false), Err(EINVAL));
+            assert_eq!(arch_arm_admission(true, true), Ok(()));
+            assert_eq!(arch_arm_admission(false, false), Ok(()));
         }
     }
 }

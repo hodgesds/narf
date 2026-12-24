@@ -15,6 +15,13 @@ pub(super) struct Entry {
 
 pub(super) const ENTRIES: &[Entry] = &[
     Entry {
+        name: "net",
+        file_type: FileType::Dir,
+        file: || None,
+        directory: || Some(Arc::new(crate::devfs_misc::DevNetDir)),
+        visible: || true,
+    },
+    Entry {
         name: "mapper",
         file_type: FileType::Dir,
         file: || None,
@@ -103,6 +110,34 @@ pub(super) const ENTRIES: &[Entry] = &[
         visible: || true,
     },
     Entry {
+        name: "vhost-net",
+        file_type: FileType::Special,
+        file: || Some(Arc::new(crate::devfs_misc::DevVhost::new(0))),
+        directory: || None,
+        visible: || true,
+    },
+    Entry {
+        name: "vhost-vsock",
+        file_type: FileType::Special,
+        file: || Some(Arc::new(crate::devfs_misc::DevVhost::new(1))),
+        directory: || None,
+        visible: || true,
+    },
+    Entry {
+        name: "vhost-scsi",
+        file_type: FileType::Special,
+        file: || Some(Arc::new(crate::devfs_misc::DevVhost::new(2))),
+        directory: || None,
+        visible: || true,
+    },
+    Entry {
+        name: "loop-control",
+        file_type: FileType::Special,
+        file: || Some(Arc::new(crate::devfs_loop::DevLoopControl)),
+        directory: || None,
+        visible: || true,
+    },
+    Entry {
         name: "btrfs-control",
         file_type: FileType::Special,
         file: || Some(Arc::new(crate::devfs_misc::DevBtrfsControl)),
@@ -133,6 +168,13 @@ pub(super) const ENTRIES: &[Entry] = &[
         name: "urandom",
         file_type: FileType::Special,
         file: || Some(Arc::new(DevRandom)),
+        directory: || None,
+        visible: || true,
+    },
+    Entry {
+        name: "hwrng",
+        file_type: FileType::Special,
+        file: || Some(Arc::new(crate::devfs_hwrng::DevHwRng)),
         directory: || None,
         visible: || true,
     },
@@ -209,6 +251,13 @@ pub(super) const ENTRIES: &[Entry] = &[
         name: "uinput",
         file_type: FileType::Special,
         file: || Some(Arc::new(crate::devfs_input::UinputControlFile::new())),
+        directory: || None,
+        visible: || true,
+    },
+    Entry {
+        name: "uhid",
+        file_type: FileType::Special,
+        file: || Some(Arc::new(crate::devfs_uhid::UhidFile::new())),
         directory: || None,
         visible: || true,
     },

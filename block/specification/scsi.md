@@ -36,3 +36,24 @@ All code is derived strictly from the references below.
 - Constants: `OP_*` opcodes, `STATUS_*` status-byte values,
   `SENSE_KEY_*` sense keys, `PDT_*` peripheral device types
   (block / sequential / CD-DVD / enclosure / …).
+
+## Logical units (`block/src/scsi_device.rs`)
+
+Not part of the clean-room codec above: this one follows Linux
+`include/scsi/scsi_device.h`, `drivers/scsi/{scsi_common.c,scsi_ioctl.c}`.
+
+A driver whose device takes SCSI commands registers a `ScsiDevice` with
+`scsi_device::add` beside its block device, if it has one, and takes it away
+with `remove`. Its `ScsiTransport::execute` sends one command, waits for its
+end and returns status, host status, residual and sense data (`ScsiResult`);
+it never retries. `ScsiDevice::execute` sends a command again while the device
+is busy (BUSY, TASK SET FULL), until its timeout has passed. `/dev/sg*` and the `SG_IO` ioctls are its users
+(`filesystem/specification/spec.md` §3.3.5). The block layer's own requests do
+not come this way. Where the device takes one command at a time (SATA, USB
+bulk-only transport) they wait for the end of such a command, in
+`BlockDeviceSync::held_back` where the submitter is asynchronous.
+
+`ScsiDevice::check_command` says whether a user may send a command:
+`command_allowed` is Linux's list for those without `CAP_SYS_RAWIO`, and a
+disk that `disk_policy` protects takes only what `changes_nothing` knows to
+leave it as it is.

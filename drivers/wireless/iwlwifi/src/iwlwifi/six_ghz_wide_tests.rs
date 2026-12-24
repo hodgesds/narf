@@ -294,6 +294,7 @@ pub(super) fn policy() -> narf_wireless::reg::RegulatoryDomain {
             max_bandwidth_mhz: 320,
             max_power_dbm: 17,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }
@@ -621,6 +622,7 @@ fn smoke_iwl_six_ghz_320_every_nvm_mcc_host_constituent_and_ap_type_is_bound() -
             max_bandwidth_mhz: 320,
             max_power_dbm: 17,
             flags: narf_wireless::reg::RegFlags::NO_IR,
+            dfs_cac_ms: 0,
         });
         guard.policy_db.install(restricted.clone());
         join_in(&guard, model, &restricted)?;

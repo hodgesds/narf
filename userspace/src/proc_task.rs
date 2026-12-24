@@ -19,12 +19,16 @@ use core::sync::atomic::{AtomicBool, AtomicI16, AtomicU32, Ordering};
 
 use narf_filesystem::procfs::{ProcPriority, ProcTaskOps};
 use narf_filesystem::FsError;
+#[cfg(feature = "container")]
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::MmUser;
 
 use crate::handlers::{
     capable, current_address_space, current_task_id, proc_pid_to_tid, ptrace_may_access_mode,
     PtraceCreds, CAP_SYS_ADMIN,
 };
+#[cfg(feature = "container")]
+use crate::namespaces::UserNamespace;
 
 const CAP_SYS_RESOURCE: u32 = 24;
 const CAP_AUDIT_CONTROL: u32 = 30;
@@ -52,6 +56,11 @@ pub(crate) struct ProcessSettings {
     /// `get_dumpable(mm) == SUID_DUMP_USER`. There is no `fs.suid_dumpable`, so
     /// the only other value is SUID_DUMP_DISABLE.
     dumpable: AtomicBool,
+    /// `mm->user_ns`: the one the program was started in, or an outer one if
+    /// its file belongs there (`would_dump`). It takes CAP_SYS_PTRACE there to
+    /// look into a program that is not dumpable. `None` for the initial one.
+    #[cfg(feature = "container")]
+    mm_user_ns: IrqSafeSpinLock<Option<Arc<UserNamespace>>>,
 }
 
 impl Default for ProcessSettings {
@@ -61,6 +70,8 @@ impl Default for ProcessSettings {
             oom_score_adj_min: AtomicI16::new(0),
             coredump_filter: AtomicU32::new(COREDUMP_FILTER_DEFAULT),
             dumpable: AtomicBool::new(true),
+            #[cfg(feature = "container")]
+            mm_user_ns: IrqSafeSpinLock::new(None),
         }
     }
 }
@@ -79,6 +90,18 @@ impl ProcessSettings {
         );
         self.dumpable
             .store(other.dumpable.load(Ordering::Relaxed), Ordering::Relaxed);
+        #[cfg(feature = "container")]
+        {
+            let user_ns = other.mm_user_ns.lock().clone();
+            self.set_mm_user_ns(user_ns);
+        }
+    }
+
+    #[cfg(feature = "container")]
+    fn set_mm_user_ns(&self, user_ns: Option<Arc<UserNamespace>>) {
+        let old = core::mem::replace(&mut *self.mm_user_ns.lock(), user_ns);
+        // Outside the lock: it may be the last reference.
+        drop(old);
     }
 
     fn set_oom_score_adj(&self, value: i16, minimum: bool) {
@@ -117,6 +140,12 @@ fn task_of(number: u64) -> Result<u64, FsError> {
     }
 }
 
+/// Whether `task` has not exited and runs in `mm`.
+fn runs_in(task: u64, mm: &Arc<narf_memory::AddressSpace>) -> bool {
+    narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task))
+        .is_some_and(|space| Arc::ptr_eq(&space, mm))
+}
+
 /// `process_shares_mm` over `for_each_process`, without the process of `task`:
 /// the leaders of the other processes that run in its mm. vfork and
 /// clone(CLONE_VM) make them.
@@ -129,12 +158,7 @@ fn processes_sharing_mm(task: u64) -> Vec<u64> {
     crate::task::for_each_identity(|other, pid| {
         let leader = crate::handlers::pid_to_task_raw(pid) == Some(other);
         // "do not touch kernel threads or the global init"
-        if leader
-            && pid > 1
-            && own != Some(pid)
-            && narf_scheduler::address_space_of_live(narf_scheduler::TaskId(other))
-                .is_some_and(|space| Arc::ptr_eq(&space, mm.arc()))
-        {
+        if leader && pid > 1 && own != Some(pid) && runs_in(other, mm.arc()) {
             sharing.push(other);
         }
         true
@@ -240,19 +264,49 @@ pub(crate) fn dumpable(task: u64) -> bool {
 }
 
 /// `set_dumpable` on the mm of `task`, so for every process that runs in it.
+/// One that leaves it in an exec keeps what the exec decides for its new mm.
 pub(crate) fn set_dumpable(task: u64, dumpable: bool) {
     if self::dumpable(task) == dumpable {
         return;
     }
     set_dumpable_of_image(task, dumpable);
     for other in processes_sharing_mm(task) {
-        set_dumpable_of_image(other, dumpable);
+        if !dumpable {
+            set_dumpable_of_image(other, false);
+            continue;
+        }
+        // Killed: this process will not use it.
+        let Ok(_no_exec) = crate::exec_lock::UpdateGuard::share(other) else {
+            return;
+        };
+        if crate::handlers::task_mm(task).is_some_and(|mm| runs_in(other, mm.arc())) {
+            set_dumpable_of_image(other, true);
+        }
     }
 }
 
 /// [`set_dumpable`] in an exec. The new mm is this process's alone.
 pub(crate) fn set_dumpable_of_image(task: u64, dumpable: bool) {
     settings(task, |s| s.dumpable.store(dumpable, Ordering::Release));
+}
+
+/// `mm->user_ns` of the program that `task` runs.
+#[cfg(feature = "container")]
+pub(crate) fn mm_user_ns(task: u64) -> Arc<UserNamespace> {
+    settings(task, |s| s.mm_user_ns.lock().clone())
+        .flatten()
+        .unwrap_or_else(crate::namespaces::global_user)
+}
+
+/// The new mm of an exec of `task` belongs to `user_ns`.
+#[cfg(feature = "container")]
+pub(crate) fn set_mm_user_ns(task: u64, user_ns: Arc<UserNamespace>) {
+    let Some(process) = crate::group_exec::of(task) else {
+        return;
+    };
+    process
+        .settings
+        .set_mm_user_ns((!user_ns.is_initial()).then_some(user_ns));
 }
 
 /// `effective_prio`, with what a PI futex lends: `p->prio` and its parts.
@@ -291,6 +345,11 @@ impl ProcTaskOps for TaskOps {
         task_of(task).is_ok()
     }
 
+    /// The scheduler never uses the number of a task again.
+    fn instance(&self, task: u64) -> u64 {
+        task_of(task).unwrap_or(0)
+    }
+
     fn may_access(&self, task: u64) -> bool {
         task_of(task)
             .is_ok_and(|task| ptrace_may_access_mode(current_task_id(), task, PtraceCreds::Fs))
@@ -302,6 +361,12 @@ impl ProcTaskOps for TaskOps {
 
     fn mm(&self, task: u64, check: bool) -> Result<MmUser, FsError> {
         let task = task_of(task)?;
+        // `mm_access` holds `exec_update_lock`: the mm is that of the program
+        // that the check is about.
+        let _update = check
+            .then(|| crate::exec_lock::UpdateGuard::share(task))
+            .transpose()
+            .map_err(|_| FsError::Interrupted)?;
         let mm = crate::handlers::task_mm(task).ok_or(FsError::NoSuchProcess)?;
         // `may_access_mm`.
         let allowed = !check

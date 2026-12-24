@@ -16,8 +16,12 @@
 //! 2. One 2 MiB device table (65 536 × 256-bit DTEs, naturally aligned
 //!    order-9 block) shared by every unit of segment 0. Every DTE starts as
 //!    Linux's identity (`iommu=pt`) entry, `set_dte_passthrough`:
-//!    `V | TV | IR | IW`, `Mode = 0`, domain 0 — so a device nobody
-//!    attaches keeps untranslated DMA exactly as with the IOMMU off.
+//!    `V | TV | IR | IW`, `Mode = 0`, domain 0 — bring-up is shared with
+//!    interrupt remapping, which is on by default while DMA translation
+//!    is opt-in, so the table starts passthrough. Entering per-domain
+//!    mode ([`IommuHw::block_unattached`]) rewrites every unattached
+//!    DTE to the blocking entry and invalidates; from then on attach is
+//!    what grants DMA and `attach_identity` is refused.
 //! 3. Per unit: `iommu_disable` → `iommu_init_flags` (HT tunnel /
 //!    PassPW / ResPassPW / Isoc from the IVHD flags, `Coherent`, 1 s
 //!    invalidation timeout) → `iommu_set_device_table` →
@@ -65,7 +69,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{compiler_fence, fence, AtomicU64, Ordering};
+use core::sync::atomic::{compiler_fence, fence, AtomicBool, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -592,6 +596,9 @@ pub struct AmdVi {
     unity: Vec<UnityRange>,
     /// DTE owner per programmed requester ID: (domain ID, users).
     owners: IrqSafeSpinLock<BTreeMap<u16, (u16, u32)>>,
+    /// Per-domain mode entered: unattached DTEs are blocking and
+    /// `attach_identity` must not re-open passthrough.
+    unattached_blocked: AtomicBool,
     dte_lock: IrqSafeSpinLock<()>,
     events: EventStats,
     ir: IrMode,
@@ -845,8 +852,13 @@ impl AmdVi {
 
     /// Linux's identity domain (`set_dte_passthrough`): `bdf` and its alias
     /// pass DMA untranslated again, as every device does at bring-up.
-    /// `DomainMismatch` while a translated domain holds either.
+    /// `DomainMismatch` while a translated domain holds either, and once
+    /// per-domain mode has blocked unattached devices — identity DMA
+    /// must not be re-opened under it.
     pub fn attach_identity(&self, bdf: Bdf) -> Result<(), IoError> {
+        if self.unattached_blocked.load(Ordering::Acquire) {
+            return Err(IoError::DomainMismatch);
+        }
         let unit = self.unit_for(bdf)?;
         let (ids, n) = self.requesters(bdf);
         let mut cmds = [[0u32; 4]; 2];
@@ -945,6 +957,38 @@ impl IommuHw for AmdVi {
                     }
                 }
             }
+        }
+        res
+    }
+
+    /// Rewrite every unowned DTE to the blocking entry (interrupt
+    /// fields preserved by `write_dte`), then invalidate all caches on
+    /// every unit (`INVALIDATE_IOMMU_ALL` where supported, else the
+    /// bring-up slow flush) and wait. Owners are held across the sweep
+    /// so no attach can interleave a translated entry into it.
+    fn block_unattached(&self) -> Result<(), IoError> {
+        // Fail closed first: even if invalidation times out,
+        // `attach_identity` stays refused.
+        self.unattached_blocked.store(true, Ordering::Release);
+        {
+            let owners = self.owners.lock();
+            for devid in 0..=u16::MAX {
+                if !owners.contains_key(&devid) {
+                    self.write_dte(devid, dte_blocked(self.initial(devid)));
+                }
+            }
+        }
+        let mut res = Ok(());
+        for u in &self.units {
+            let flushed = if u.efr & FEATURE_IA != 0 {
+                u.run(&[cmd_inv_all()])
+            } else {
+                flush_all_slow(u, self.ir != IrMode::Off)
+            };
+            if let Err(e) = flushed {
+                res = Err(e);
+            }
+            self.poll_unit(u);
         }
         res
     }
@@ -1239,6 +1283,7 @@ pub fn bring_up_ir(
             .copied()
             .collect(),
         owners: IrqSafeSpinLock::new(BTreeMap::new()),
+        unattached_blocked: AtomicBool::new(false),
         dte_lock: IrqSafeSpinLock::new(()),
         events: EventStats {
             by_type: core::array::from_fn(|_| AtomicU64::new(0)),

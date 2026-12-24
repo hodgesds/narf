@@ -21,7 +21,9 @@ use alloc::format;
 use alloc::string::ToString;
 use alloc::sync::Arc;
 
-use narf_filesystem::sysfs::{kobject_add_attr, kobject_add_writable_attr, Kobject};
+use narf_filesystem::sysfs::{
+    kobject_add_attr, kobject_add_attr_mode, kobject_add_writable_attr, Kobject,
+};
 
 use crate::loader::Module;
 
@@ -115,13 +117,29 @@ pub fn install_module(module: &Arc<Module>) -> Arc<Kobject> {
     }
 
     // ── Sections directory (addresses) ──────────────────────────────
+    // Linux `mod_sysfs_setup` publishes each section under its real
+    // ELF name at 0400 (`kernel/module/sysfs.c` section attrs are
+    // `__ATTR_RO_MODE(..., 0400)`): module addresses defeat KASLR, so
+    // only root may open them — these were 0444 under synthetic
+    // `.sec<N>` names (#4162).
     let sections_kobj = narf_filesystem::sysfs::class_device_register(kobj.clone(), "sections");
+    let mut seen: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
     for p in &module.placements {
-        // Name based on section index, since the loader doesn't
-        // currently track section names alongside placements.
-        let nm: &'static str = Box::leak(format!(".sec{}", p.section_idx).into_boxed_str());
+        // A name sysfs cannot carry (empty, or containing '/') and a
+        // duplicate (two `.text` sections in one image) fall back to
+        // the synthetic index name rather than colliding silently.
+        let usable =
+            !p.name.is_empty() && !p.name.contains('/') && !seen.iter().any(|n| n == &p.name);
+        let nm: &'static str = if usable {
+            seen.push(p.name.clone());
+            Box::leak(p.name.clone().into_boxed_str())
+        } else {
+            Box::leak(format!(".sec{}", p.section_idx).into_boxed_str())
+        };
         let addr = p.target_addr;
-        kobject_add_attr(&sections_kobj, nm, move || format!("0x{:016x}\n", addr));
+        kobject_add_attr_mode(&sections_kobj, nm, 0o400, move || {
+            format!("0x{:016x}\n", addr)
+        });
     }
 
     kobj

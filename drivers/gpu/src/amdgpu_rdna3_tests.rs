@@ -43,8 +43,8 @@ impl Profile {
         }
     }
     /// Rewrite a Navi22 descriptor into this board: PCI id, every discovered
-    /// GC/MP0/MP1/SDMA0/VCN/DCN version. Blocks the descriptor lacks (MP0)
-    /// are added.
+    /// GC/MP0/MP1/SDMA0/VCN/DCN version. MP0, which the Navi22 descriptor
+    /// lacks, is added; a descriptor already rewritten once has it.
     pub(crate) fn apply(self, gpu: &mut AmdGpu) {
         gpu.chip.did = self.did();
         gpu.chip.family = Family::Navi3;
@@ -56,7 +56,7 @@ impl Profile {
         for b in &mut gpu.ip_blocks {
             match b.hw_id {
                 ip::HW_ID_GC => set(b, versions.gc),
-                ip::HW_ID_MP1 => set(b, versions.mp),
+                ip::HW_ID_MP0 | ip::HW_ID_MP1 => set(b, versions.mp),
                 ip::HW_ID_SDMA0 => set(b, versions.sdma),
                 ip::HW_ID_VCN => set(b, versions.vcn),
                 ip::HW_ID_DCN => set(b, versions.dcn),

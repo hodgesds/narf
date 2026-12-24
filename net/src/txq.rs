@@ -178,6 +178,23 @@ pub trait TxBackpressure: core::fmt::Debug + Send + Sync {
     fn tx_uses_picked_queue(&self) -> bool {
         false
     }
+    /// Whether XPS may steer a frame of `priority` onto queue `q`: a
+    /// driver with traffic classes (`netdev_set_tc_queue`) confines a
+    /// priority to its class's queue range, and `__get_xps_queue_idx`
+    /// refuses a queue outside it, falling back to the hash. The
+    /// default (no classes) allows every queue.
+    fn tx_queue_valid_for_priority(&self, q: u16, priority: u32) -> bool {
+        let _ = (q, priority);
+        true
+    }
+    /// `ndo_set_tx_maxrate`: program queue `q`'s hardware rate limit
+    /// of `mbps` Mbit/s (0 = unlimited), or refuse with the positive
+    /// Linux errno. The default driver has no rate limiter, so the
+    /// value is only stored (`txq->tx_maxrate`), as on Linux.
+    fn tx_set_maxrate(&self, q: u16, mbps: u32) -> Result<(), i32> {
+        let _ = (q, mbps);
+        Ok(())
+    }
 }
 
 /// The skb fields queue selection reads besides the frame.
@@ -240,6 +257,12 @@ pub enum QdiscKind {
     /// ([`crate::fq`]). No `TCQ_F_CAN_BYPASS`: every frame is
     /// enqueued so it is classified and its EDT checked.
     Fq = 5,
+    /// `pfifo_head_drop` (`sch_fifo.c`): one FIFO of `limit` frames; a
+    /// frame arriving at a full queue drops the head instead of itself.
+    PfifoHeadDrop = 6,
+    /// `bfifo` (`sch_fifo.c`): one FIFO limited to `limit` bytes of
+    /// backlog instead of a frame count.
+    Bfifo = 7,
 }
 
 impl QdiscKind {
@@ -250,6 +273,8 @@ impl QdiscKind {
             3 => Self::Noop,
             4 => Self::FqCodel,
             5 => Self::Fq,
+            6 => Self::PfifoHeadDrop,
+            7 => Self::Bfifo,
             _ => Self::PfifoFast,
         }
     }
@@ -262,6 +287,8 @@ impl QdiscKind {
             Self::Noop => "noop",
             Self::FqCodel => "fq_codel",
             Self::Fq => "fq",
+            Self::PfifoHeadDrop => "pfifo_head_drop",
+            Self::Bfifo => "bfifo",
         }
     }
 }
@@ -791,14 +818,17 @@ impl TxQueue {
         if kind == QdiscKind::Fq {
             return self.fq_enqueue(dev, queue, skb);
         }
-        // `pfifo_enqueue`: one FIFO (band 0) of `sch->limit` frames counted
-        // with the requeued ones (`sch->q.qlen`).
+        // `pfifo_enqueue` / `pfifo_head_drop_enqueue` / `bfifo_enqueue`
+        // (`sch_fifo.c`): one FIFO (band 0) counted with the requeued
+        // ones (`sch->q.qlen` / `sch->qstats.backlog`).
         let (band, full) = match kind {
             QdiscKind::PfifoFast => {
                 let band = usize::from(PRIO2BAND[(skb.priority & TC_PRIO_MAX) as usize]);
                 (band, None)
             }
-            QdiscKind::Pfifo => (0, Some(self.fifo_limit.load(Ordering::SeqCst))),
+            QdiscKind::Pfifo | QdiscKind::PfifoHeadDrop | QdiscKind::Bfifo => {
+                (0, Some(self.fifo_limit.load(Ordering::SeqCst)))
+            }
             // Handled above; unreachable here.
             QdiscKind::FqCodel | QdiscKind::Fq | QdiscKind::Noqueue | QdiscKind::Noop => {
                 self.qdisc_drops.fetch_add(1, Ordering::Relaxed);
@@ -807,17 +837,44 @@ impl TxQueue {
         };
         let len = u64::from(skb.frame.len());
         let mut state = self.qdisc.lock();
-        let over = match full {
-            Some(limit) => self.qdisc_len() >= limit,
-            None => state.bands[band].len() >= limit as usize,
+        let over = match (kind, full) {
+            // `bfifo_enqueue`: the byte backlog, this frame included,
+            // must fit `sch->limit`.
+            (QdiscKind::Bfifo, Some(limit)) => {
+                self.backlog.load(Ordering::Relaxed).saturating_add(len) > u64::from(limit)
+            }
+            (_, Some(limit)) => self.qdisc_len() >= limit,
+            (_, None) => state.bands[band].len() >= limit as usize,
         };
+        let mut head_dropped = None;
         if over {
-            drop(state);
-            self.qdisc_drops.fetch_add(1, Ordering::Relaxed);
-            return Err(skb);
+            // `pfifo_head_drop_enqueue`: at a full queue with a nonzero
+            // limit the head frame is dropped (`qdisc_drop`) and the new
+            // frame queues (`NET_XMIT_CN`); the head is the requeued
+            // frame when one waits, else band 0's front. A zero limit
+            // drops the arriving frame, as `pfifo` does.
+            if kind == QdiscKind::PfifoHeadDrop && full.is_some_and(|limit| limit > 0) {
+                head_dropped = state
+                    .requeued
+                    .pop_front()
+                    .or_else(|| state.bands[0].pop_front());
+            }
+            if head_dropped.is_none() {
+                drop(state);
+                self.qdisc_drops.fetch_add(1, Ordering::Relaxed);
+                return Err(skb);
+            }
         }
         Self::note_dev(&mut state, dev, queue);
         state.bands[band].push_back(skb);
+        drop(state);
+        if let Some(dropped) = head_dropped {
+            self.qlen.fetch_sub(1, Ordering::SeqCst);
+            self.backlog
+                .fetch_sub(u64::from(dropped.frame.len()), Ordering::Relaxed);
+            self.qdisc_drops.fetch_add(1, Ordering::Relaxed);
+            dev.tx_return(dropped.frame);
+        }
         self.qlen.fetch_add(1, Ordering::SeqCst);
         self.backlog.fetch_add(len, Ordering::Relaxed);
         Ok(())
@@ -1152,7 +1209,7 @@ impl TxQueue {
             QdiscKind::from_u8(narf_lib::sysctl::core::DEFAULT_QDISC.load(Ordering::Relaxed) as u8);
         if !force && self.qdisc_kind() == kind {
             // `pfifo`'s limit follows the device's current tx_queue_len.
-            if kind == QdiscKind::Pfifo {
+            if matches!(kind, QdiscKind::Pfifo | QdiscKind::PfifoHeadDrop) {
                 self.qdisc_set_limit(tx_queue_len);
             }
             return;
@@ -1162,12 +1219,21 @@ impl TxQueue {
                 self.qdisc_graft_fq_codel(dev, 0, crate::fq_codel::FqCodelParams::default())
             }
             QdiscKind::Fq => self.qdisc_graft_fq(dev, 0, crate::fq::FqParams::default()),
-            QdiscKind::Pfifo => self.qdisc_graft(dev, kind, 0, tx_queue_len),
+            QdiscKind::Pfifo | QdiscKind::PfifoHeadDrop => {
+                self.qdisc_graft(dev, kind, 0, tx_queue_len)
+            }
+            // `__fifo_init` for `bfifo`: `tx_queue_len * psched_mtu(dev)`;
+            // the snapshot carries no `hard_header_len`, so Ethernet's 14
+            // stands in for it.
+            QdiscKind::Bfifo => {
+                let psched_mtu = dev.map_or(1514, |d| d.mtu.saturating_add(14));
+                self.qdisc_graft(dev, kind, 0, tx_queue_len.saturating_mul(psched_mtu))
+            }
             _ => self.qdisc_graft(dev, QdiscKind::PfifoFast, 0, 0),
         }
     }
 
-    /// `fifo_init` as `pfifo`'s `change`: a new `limit`.
+    /// `fifo_init` as the `sch_fifo` kinds' `change`: a new `limit`.
     pub(crate) fn qdisc_set_limit(&self, limit: u32) {
         self.fifo_limit.store(limit, Ordering::SeqCst);
     }
@@ -1649,7 +1715,24 @@ struct OutputQueue {
 static OUTPUT_QUEUES: [OutputQueue; MAX_CPUS] = [const {
     OutputQueue {
         list: IrqSafeSpinLock::new(Vec::new()),
-        work: WorkStruct::new(WorkFn::Sync(net_tx_action_work)),
+        // Built-in domain scoping (#4011 S4, census in
+        // `docs/BUILTIN_DOMAIN_SCOPING.md`): `net_tx_action` runs in
+        // DRIVER_0 ("net"). Audit: the path is qdisc dequeue (FRAME
+        // heap frames) -> packet taps -> driver `try_xmit_requeue`.
+        // No XDP/TC hook runs on this path (XDP is ingress; its
+        // TX/redirect egress goes through `iface::send_on`, not this
+        // work); the taps' eBPF socket filters nest the BPF domain
+        // (`SkFilterProg::run` -> `bpf::domain::enter`), classic BPF
+        // is a FRAME interpreter over the frame bytes, and a module
+        // netdev's `try_xmit*` nests its module domain through
+        // `call_in_module_context` (`modules::kabi_data`). Built-in
+        // drivers are FRAME code posting to their own rings; nothing
+        // here touches another domain's tagged heap or private slot,
+        // and the softirq stand-in must not sleep.
+        work: WorkStruct::new_in_domain(
+            WorkFn::Sync(net_tx_action_work),
+            narf_lib::id::DomainId::DRIVER_0,
+        ),
     }
 }; MAX_CPUS];
 
@@ -2055,7 +2138,16 @@ pub const TX_POOL_GROW_STEP: usize = 8;
 /// Pools waiting to grow, and the work that grows them.
 static POOL_GROW: IrqSafeSpinLock<Vec<Arc<narf_io::pool::DmaPool>>> =
     IrqSafeSpinLock::new(Vec::new());
-static POOL_GROW_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(tx_pool_grow_work));
+// Built-in domain scoping (#4011 S4): pool growth runs in DRIVER_0
+// ("net") with the TX action it feeds. Audit: `prefill` allocates
+// coherent DMA buffers in each pool's own declared domain and parks
+// them on the pool free-list; it touches no other domain's tagged
+// heap or private slot, runs no BPF/module callback, and the buffers
+// it hands out are DMA memory the stack/driver already share.
+static POOL_GROW_WORK: WorkStruct = WorkStruct::new_in_domain(
+    WorkFn::Sync(tx_pool_grow_work),
+    narf_lib::id::DomainId::DRIVER_0,
+);
 
 /// A zero-copy transmit pool had no buffer for a frame the stack wanted to
 /// build in it: grow it by [`TX_POOL_GROW_STEP`] buffers, up to its cap,
@@ -2116,6 +2208,18 @@ pub fn report_allowed() -> bool {
 mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
+
+    /// #4011 S4: the net family's work declares DRIVER_0 ("net");
+    /// the pool enters that domain around each work function.
+    fn txq_work_declares_net_domain() -> TestResult {
+        kt_assert_eq!(
+            OUTPUT_QUEUES[0].work.domain(),
+            narf_lib::id::DomainId::DRIVER_0
+        );
+        kt_assert_eq!(POOL_GROW_WORK.domain(), narf_lib::id::DomainId::DRIVER_0);
+        TestResult::Pass
+    }
+    kernel_test_in!("net/txq", txq_work_declares_net_domain);
 
     fn txq_reports_a_long_stop_once_per_interval() -> TestResult {
         const T: u64 = 1_000_000;

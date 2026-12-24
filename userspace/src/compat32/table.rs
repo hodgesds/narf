@@ -92,6 +92,7 @@ pub mod nr {
     pub const SELECT: u32 = 82;
     pub const SYMLINK: u32 = 83;
     pub const READLINK: u32 = 85;
+    pub const SWAPON: u32 = 87;
     pub const REBOOT: u32 = 88;
     pub const MMAP: u32 = 90;
     pub const MUNMAP: u32 = 91;
@@ -107,6 +108,7 @@ pub mod nr {
     pub const SYSLOG: u32 = 103;
     pub const VHANGUP: u32 = 111;
     pub const WAIT4: u32 = 114;
+    pub const SWAPOFF: u32 = 115;
     pub const SYSINFO: u32 = 116;
     pub const IPC: u32 = 117;
     pub const FSYNC: u32 = 118;
@@ -240,6 +242,7 @@ pub mod nr {
     pub const WAITID: u32 = 284;
     pub const ADD_KEY: u32 = 286;
     pub const REQUEST_KEY: u32 = 287;
+    pub const KEYCTL: u32 = 288;
     pub const IOPRIO_SET: u32 = 289;
     pub const IOPRIO_GET: u32 = 290;
     pub const INOTIFY_INIT: u32 = 291;
@@ -647,6 +650,8 @@ pub fn dispatch(nr: u32, ctx: &mut dyn TrapContext) -> Option<Syscall> {
         SETSID => forward(ctx, Syscall::Setsid),
         SETHOSTNAME => forward_sx(ctx, Syscall::SetHostname, 0b10),
         SYMLINK => forward(ctx, Syscall::Symlink),
+        SWAPON => forward_sx(ctx, Syscall::Swapon, 0b10),
+        SWAPOFF => forward(ctx, Syscall::Swapoff),
         REBOOT => forward_sx(ctx, Syscall::Reboot, 0b11),
         FCHMOD => forward(ctx, Syscall::Fchmod),
         GETPRIORITY => forward_sx(ctx, Syscall::Getpriority, 0b11),
@@ -712,6 +717,8 @@ pub fn dispatch(nr: u32, ctx: &mut dyn TrapContext) -> Option<Syscall> {
         MQ_UNLINK => forward(ctx, Syscall::MqUnlink),
         ADD_KEY => forward_sx(ctx, Syscall::AddKey, 0b10000),
         REQUEST_KEY => forward_sx(ctx, Syscall::RequestKey, 0b1000),
+        // `compat_sys_keyctl`: `KEYCTL_INSTANTIATE_IOV` reads i386 iovecs.
+        KEYCTL => forward(ctx, Syscall::Keyctl),
         IOPRIO_SET => forward_sx(ctx, Syscall::IoprioSet, 0b111),
         IOPRIO_GET => forward_sx(ctx, Syscall::IoprioGet, 0b11),
         INOTIFY_INIT => forward(ctx, Syscall::InotifyInit),

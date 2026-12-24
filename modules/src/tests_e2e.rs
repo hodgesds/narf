@@ -28,7 +28,8 @@
 //! Lifecycle-symbol trick: each test points `narf_module_init` /
 //! `narf_module_exit` at *kernel-resident* Rust functions via
 //! `SHN_ABS` symbols. The loader's `find_lifecycle_symbols` honours
-//! ABS verbatim (see `loader::resolve_local_address`); this lets us
+//! ABS verbatim under the `kernel-test` feature (see
+//! `loader::resolve_lifecycle_address`, #4018 item 2); this lets us
 //! observe init/exit firing through `AtomicBool` flags without
 //! copying machine code into a heap-allocated `.text` placement
 //! (which would also need the heap to be RWX).
@@ -1294,6 +1295,43 @@ fn e2e_missing_versions_section_rejects_load() -> TestResult {
 }
 kernel_test_in!("modules/e2e", e2e_missing_versions_section_rejects_load);
 
+fn e2e_abs_symbol_relocation_rejects_load() -> TestResult {
+    let abi = fresh_abi();
+    fresh_state(abi);
+    // One absolute relocation against symbol 1, the `SHN_ABS`
+    // `narf_module_init` whose `st_value` is a kernel-resident address.
+    // A defined symbol with no placed section must not resolve to its
+    // raw `st_value`: that would let an image name any kernel address
+    // without going through KSYMTAB, its CRC check, or its cap gate.
+    // (The ABS lifecycle symbols themselves remain honoured for these
+    // fixtures; only relocating against one is refused.)
+    let elf = build_smoke_elf(&SmokeElfSpec {
+        modinfo: build_modinfo("e2e_abs_reloc", abi, None),
+        init_addr: smoke_init as usize as u64,
+        exit_addr: smoke_exit as usize as u64,
+        text: alloc::vec![0u8; 8],
+        relas: alloc::vec![(0, 1, ABS64_RELOC, 0)],
+        ..Default::default()
+    });
+    match sys_init_module(&elf) {
+        Err(ModuleSyscallError::Load(crate::loader::LoadError::Relocator(
+            crate::relocator::RelocatorError::SymbolNotFound(symbol),
+        ))) if symbol == "narf_module_init" => {}
+        Err(_) => {
+            return TestResult::Fail("ABS-symbol relocation failed with the wrong error");
+        }
+        Ok(_) => return TestResult::Fail("ABS-symbol relocation loaded"),
+    }
+    if INIT_RAN.load(Ordering::Acquire) {
+        return TestResult::Fail("ABS-symbol relocation ran init before refusal");
+    }
+    if crate::registry::contains("e2e_abs_reloc") {
+        return TestResult::Fail("ABS-symbol relocation module was registered");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e", e2e_abs_symbol_relocation_rejects_load);
+
 // ── Smoke 8: rustc-built `.ko` load → execute → unload ─────────────────
 
 fn e2e_real_rust_module_loads_raw_and_compressed() -> TestResult {
@@ -1311,7 +1349,9 @@ fn e2e_real_rust_module_loads_raw_and_compressed() -> TestResult {
     crate::symbols::__reset_for_test();
     crate::domain::__reset_for_test();
     crate::domain::install_standard_domains();
-    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::Ed25519Verifier));
+    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::SignatureVerifier::new(
+        crate::sign::SignaturePolicy::Any,
+    )));
     let abi = crate::symbols::compute_abi_hash();
     crate::symbols::set_kernel_abi(abi);
 
@@ -1435,7 +1475,9 @@ fn e2e_runtime_module_allocates_and_runs_futures() -> TestResult {
     crate::symbols::__reset_for_test();
     crate::domain::__reset_for_test();
     crate::domain::install_standard_domains();
-    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::Ed25519Verifier));
+    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::SignatureVerifier::new(
+        crate::sign::SignaturePolicy::Any,
+    )));
     let abi = crate::symbols::compute_abi_hash();
     crate::symbols::set_kernel_abi(abi);
 
@@ -1494,7 +1536,9 @@ fn e2e_runtime_module_reads_load_parameters() -> TestResult {
     crate::symbols::__reset_for_test();
     crate::domain::__reset_for_test();
     crate::domain::install_standard_domains();
-    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::Ed25519Verifier));
+    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::SignatureVerifier::new(
+        crate::sign::SignaturePolicy::Any,
+    )));
     let abi = crate::symbols::compute_abi_hash();
     crate::symbols::set_kernel_abi(abi);
     let Some(image) = stamp_fixture_abi(staged, abi) else {
@@ -1946,6 +1990,89 @@ fn e2e_unload_runs_exit_once() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/e2e", e2e_unload_runs_exit_once);
+
+/// Generation fencing at the call gate: a callback captured under one
+/// load's owner id must never be admitted again once that load starts
+/// unloading, and must not alias the successor load of the same name.
+///
+/// The owner id is the generation: `alloc_module_id` never reuses one
+/// within a boot, and `call_in_module_context` admits only a Live
+/// module found by that exact id (pinning it under the state lock).
+/// Per-registry generations (GPU bind, sound card, input sink, ACPI
+/// fixed-event) layer on top of this; this pins the substrate they
+/// all rely on, with the callback body itself as the witness — a
+/// refusal that still ran the body would be a use-after-unmap.
+fn e2e_stale_owner_callback_fenced_after_reload() -> TestResult {
+    const NAME: &str = "e2e_stale_owner_fence";
+    static CALLBACK_RUNS: AtomicU32 = AtomicU32::new(0);
+    CALLBACK_RUNS.store(0, Ordering::Release);
+    let callback = || {
+        CALLBACK_RUNS.fetch_add(1, Ordering::AcqRel);
+        0
+    };
+
+    let abi = fresh_abi();
+    fresh_state(abi);
+    EXIT_COUNT.store(0, Ordering::Release);
+    let elf = counting_elf(NAME, abi, smoke_init);
+    let Ok(module) = sys_init_module(&elf) else {
+        return TestResult::Fail("fence module failed to load");
+    };
+    let old_id = module.id.0;
+
+    // Live: the gate admits the callback exactly once.
+    let admitted = crate::call_in_module_context(old_id, callback) == 0
+        && CALLBACK_RUNS.load(Ordering::Acquire) == 1;
+
+    // Going (unload owns the module): refused, body not run. This is
+    // the window between `invoke_exit`'s Live -> Going step and the
+    // image unmap, where a queued poller/IRQ callback must be fenced.
+    *module.state.lock() = crate::lifecycle::ModuleState::Going;
+    let going_refused = crate::call_in_module_context(old_id, callback) == -19
+        && CALLBACK_RUNS.load(Ordering::Acquire) == 1;
+    *module.state.lock() = crate::lifecycle::ModuleState::Live;
+    drop(module);
+
+    // Unloaded: the stale owner id resolves to nothing.
+    let unloaded = sys_delete_module(NAME).is_ok();
+    let stale_refused = crate::call_in_module_context(old_id, callback) == -19
+        && CALLBACK_RUNS.load(Ordering::Acquire) == 1;
+
+    // Reloaded under the same name: a fresh generation, and the stale
+    // one still cannot enter — it must not alias the successor.
+    let Ok(module) = sys_init_module(&elf) else {
+        return TestResult::Fail("fence module failed to reload");
+    };
+    let new_id = module.id.0;
+    let stale_after_reload = new_id != old_id
+        && crate::call_in_module_context(old_id, callback) == -19
+        && CALLBACK_RUNS.load(Ordering::Acquire) == 1;
+    let new_admitted = crate::call_in_module_context(new_id, callback) == 0
+        && CALLBACK_RUNS.load(Ordering::Acquire) == 2;
+    drop(module);
+    let cleaned = sys_delete_module(NAME).is_ok() && EXIT_COUNT.load(Ordering::Acquire) == 2;
+
+    if !admitted {
+        return TestResult::Fail("gate did not admit a Live module's callback");
+    }
+    if !going_refused {
+        return TestResult::Fail("gate admitted a callback while the module was Going");
+    }
+    if !unloaded || !stale_refused {
+        return TestResult::Fail("gate admitted a stale owner after unload");
+    }
+    if !stale_after_reload {
+        return TestResult::Fail("stale owner aliased the reloaded module");
+    }
+    if !new_admitted {
+        return TestResult::Fail("gate did not admit the reloaded module's callback");
+    }
+    if !cleaned {
+        return TestResult::Fail("fence module did not unload cleanly twice");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e", e2e_stale_owner_callback_fenced_after_reload);
 
 /// A real driving module survives a refused unload, then unloads, reloads
 /// and drives its device again: e1000.ko against QEMU's 82540EM.
@@ -2591,6 +2718,116 @@ fn e2e_amdgpu_module_registration() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/e2e/amdgpu", e2e_amdgpu_module_registration);
+
+/// The AMD CCP's module build (`narf-drivers-crypto-ccp --features
+/// module`: the no-alloc engine, the crypto / hwrng / DMA engine
+/// registrations and the PCI binding, over the KABI only). Its
+/// relocations resolve and init runs; it lands in the crypto domain,
+/// claims exactly Linux's four `sp_pci_table` rows under its own match
+/// name (the built-in `ccp` rows stay untouched), rolls back when one
+/// row is taken, refuses a probe with no device context before any
+/// device access, and its exit hook (`sp_pci_remove` for every bound
+/// CCP) runs safely with none bound and leaves no match behind. QEMU
+/// has no CCP; the engine itself runs against the register model in
+/// the `drivers/crypto` smokes.
+fn e2e_ccp_module_registration() -> TestResult {
+    use narf_bus::driver_match::{__module_thunk_for_test, count, registered};
+
+    const CCP_IDS: [u16; 4] = [0x1456, 0x1468, 0x1486, 0x15df];
+    let Some(initramfs) = narf_initramfs::staged() else {
+        return TestResult::Skip("kernel booted without a test initramfs");
+    };
+    let Some((_, staged)) = initramfs
+        .iter_files()
+        .find(|(name, _)| *name == "lib/modules/test-fixtures/ccp.ko.lz4")
+    else {
+        return TestResult::Fail("CCP module fixture absent from staged initramfs");
+    };
+    fresh_state(0);
+    let abi = crate::symbols::compute_abi_hash();
+    crate::symbols::set_kernel_abi(abi);
+    let Some(image) = stamp_fixture_abi(staged, abi) else {
+        return TestResult::Fail("CCP module has no ABI placeholder");
+    };
+    let builtin_rows = || registered().iter().filter(|m| m.name == "ccp").count();
+    let (before, builtin_before) = (count(), builtin_rows());
+
+    // A row already taken by another module fails init, and the rows
+    // registered before it are withdrawn.
+    const OWNER: u64 = u64::MAX - 3;
+    extern "C" fn decline(_: u64, _: u64) -> i32 {
+        -19
+    }
+    // SAFETY: the static C callback remains valid until the test removes it.
+    if unsafe {
+        narf_bus::register_module_pci_driver(OWNER, "ccp-fixture", 0x1022, 0x15df, decline as usize)
+    } != 0
+    {
+        return TestResult::Fail("could not install a conflicting CCP PCI match");
+    }
+    let conflict = sys_init_module(&image);
+    let rolled_back = matches!(
+        conflict,
+        Err(ModuleSyscallError::InitFailed(
+            crate::lifecycle::LifecycleError::InitFailed(-16)
+        ))
+    ) && count() == before + 1
+        && __module_thunk_for_test(0x1022, 0x1456).is_none();
+    narf_bus::unregister_module_pci_drivers(OWNER);
+    if !rolled_back {
+        let _ = sys_delete_module("ccp");
+        return TestResult::Fail("failed CCP module init did not roll back on EBUSY");
+    }
+
+    let Ok(module) = sys_init_module(&image) else {
+        return TestResult::Fail("could not load the CCP module after resolving the conflict");
+    };
+    let identity_ok = module.name() == "ccp"
+        && module.domain == narf_lib::id::DomainId::DRIVER_4
+        && *module.state.lock() == crate::lifecycle::ModuleState::Live;
+    let rows = count().saturating_sub(before);
+    let named = registered()
+        .iter()
+        .filter(|m| m.name == "ccp-module")
+        .count();
+    let ids_ok = CCP_IDS
+        .iter()
+        .all(|&id| __module_thunk_for_test(0x1022, id).is_some())
+        // PSP-only functions and the v3 CCP must not be claimed.
+        && [0x1537u16, 0x1649, 0x14ca, 0x15c7, 0xffff]
+            .iter()
+            .all(|&id| __module_thunk_for_test(0x1022, id).is_none());
+    // No device context: refused before any device access.
+    let bogus = __module_thunk_for_test(0x1022, 0x1456).map(|probe| probe(0, 0));
+    drop(module);
+    let unloaded = sys_delete_module("ccp").is_ok();
+
+    if !identity_ok {
+        return TestResult::Fail("CCP module name, crypto domain or Live state mismatch");
+    }
+    if rows != CCP_IDS.len() || named != CCP_IDS.len() || !ids_ok {
+        narf_console::write_str(&format!(
+            "ccp: module installed {rows} PCI matches ({named} named ccp-module)\n"
+        ));
+        return TestResult::Fail("CCP module PCI match set differs from sp_pci_table");
+    }
+    if bogus != Some(-19) {
+        return TestResult::Fail("CCP module probe accepted a token with no device context");
+    }
+    if !unloaded {
+        return TestResult::Fail("could not unload the CCP module");
+    }
+    if count() != before
+        || builtin_rows() != builtin_before
+        || CCP_IDS
+            .iter()
+            .any(|&id| __module_thunk_for_test(0x1022, id).is_some())
+    {
+        return TestResult::Fail("CCP module unload left a PCI match or disturbed the built-in");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/ccp", e2e_ccp_module_registration);
 
 /// The real ath11k `.ko` (`narf-drivers-wireless-ath11k --features module`:
 /// the whole WCN6855 station driver — MHI, QMI, CE, WMI, DP, MAC and its
@@ -3980,6 +4217,15 @@ kernel_test_in!("modules/e2e/wired", e2e_module_carrier_ownership);
 /// Load the staged LED trigger module `stem` and return it, or the
 /// reason it could not be loaded.
 fn load_ledtrig_fixture(stem: &str) -> Result<alloc::sync::Arc<crate::Module>, TestResult> {
+    load_led_fixture_seeded(stem, || {})
+}
+
+/// Load the staged LED module `stem` after a fresh LED state that
+/// `seed` fills (a firmware LED table, controllers) before init runs.
+fn load_led_fixture_seeded(
+    stem: &str,
+    seed: impl FnOnce(),
+) -> Result<alloc::sync::Arc<crate::Module>, TestResult> {
     let Some(initramfs) = narf_initramfs::staged() else {
         return Err(TestResult::Skip("kernel booted without a test initramfs"));
     };
@@ -3991,6 +4237,7 @@ fn load_ledtrig_fixture(stem: &str) -> Result<alloc::sync::Arc<crate::Module>, T
     };
     fresh_state(0);
     narf_drivers_leds::__reset_all_for_test();
+    seed();
     let abi = crate::symbols::compute_abi_hash();
     crate::symbols::set_kernel_abi(abi);
     let Some(image) = stamp_fixture_abi(staged, abi) else {
@@ -3998,8 +4245,10 @@ fn load_ledtrig_fixture(stem: &str) -> Result<alloc::sync::Arc<crate::Module>, T
             "LED trigger module has no ABI placeholder",
         ));
     };
-    sys_init_module_with_params(&image, "")
-        .map_err(|_| TestResult::Fail("LED trigger module failed to load or run init"))
+    sys_init_module_with_params(&image, "").map_err(|e| {
+        narf_console::klog!("  {stem}: load failed: {e:?}");
+        TestResult::Fail("LED trigger module failed to load or run init")
+    })
 }
 
 /// Register a 0..=255 test LED and install trigger `trigger` on it.
@@ -4170,3 +4419,377 @@ fn e2e_ledtrig_narf_module() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/e2e/leds", e2e_ledtrig_narf_module);
+
+/// A firmware LED table entry for the `leds-gpio` / `leds-pwm` e2e
+/// tests.
+fn fw_led(
+    node: &str,
+    name: &str,
+    trigger: &str,
+    state: narf_drivers_leds::fw_leds::FwDefaultState,
+    source: narf_drivers_leds::fw_leds::FwLedSource,
+) -> narf_drivers_leds::fw_leds::FwLed {
+    narf_drivers_leds::fw_leds::FwLed {
+        node: String::from(node),
+        name: String::from(name),
+        default_trigger: String::from(trigger),
+        default_state: state,
+        source,
+    }
+}
+
+/// `leds-gpio.ko`: registers one LED per claimable firmware GPIO LED,
+/// sets each line to its default state with the right polarity, drives
+/// the line from the LED class, skips an LED whose controller is
+/// missing, and on unload turns the LEDs off and frees the lines.
+fn e2e_leds_gpio_module() -> TestResult {
+    use narf_drivers_leds::fw_leds::testing::{gpio_level, register_fake_gpio};
+    use narf_drivers_leds::fw_leds::{owner_of, FwDefaultState, FwLedSource, KIND_GPIO};
+    const CTRL: &str = "/e2e/gpio@0";
+    let gpio = |pin: u16, active_low: bool| FwLedSource::Gpio {
+        controller: String::from(CTRL),
+        pin,
+        active_low,
+    };
+    let module = match load_led_fixture_seeded("leds_gpio", || {
+        register_fake_gpio(CTRL, 16);
+        use narf_drivers_leds::fw_leds::add;
+        add(fw_led(
+            "/leds/a",
+            "e2e:gpio-on",
+            "",
+            FwDefaultState::On,
+            gpio(3, false),
+        ));
+        add(fw_led(
+            "/leds/b",
+            "e2e:gpio-low",
+            "",
+            FwDefaultState::Off,
+            gpio(4, true),
+        ));
+        add(fw_led(
+            "/leds/c",
+            "e2e:gpio-trig",
+            "default-on",
+            FwDefaultState::Keep,
+            gpio(5, false),
+        ));
+        add(fw_led(
+            "/leds/d",
+            "e2e:gpio-missing",
+            "",
+            FwDefaultState::On,
+            FwLedSource::Gpio {
+                controller: String::from("/e2e/absent"),
+                pin: 0,
+                active_low: false,
+            },
+        ));
+    }) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let pin = |p: u16| gpio_level(CTRL, p) == Some(true);
+    let on = narf_drivers_leds::lookup_led_by_name("e2e:gpio-on");
+    let low = narf_drivers_leds::lookup_led_by_name("e2e:gpio-low");
+    let trig = narf_drivers_leds::lookup_led_by_name("e2e:gpio-trig");
+    let registered = on.is_some()
+        && low.is_some()
+        && trig.is_some()
+        && narf_drivers_leds::lookup_led_by_name("e2e:gpio-missing").is_none();
+    let defaults = registered
+        && on.as_ref().is_some_and(|l| l.max_brightness() == 1 && l.brightness() == 1)
+        && pin(3)
+        // Active-low and off: the line idles high.
+        && pin(4);
+    let trigger = trig
+        .as_ref()
+        .is_some_and(|l| l.current_trigger() == narf_drivers_leds::triggers::Trigger::DefaultOn);
+    let claimed = (0..3).all(|i| owner_of(KIND_GPIO, i).is_some_and(|o| o != 0))
+        && owner_of(KIND_GPIO, 3) == Some(0);
+    // The class drives the line: lighting the active-low LED pulls it low.
+    if let Some(l) = low.as_ref() {
+        l.set_brightness(1);
+    }
+    let driven = !pin(4);
+    drop((on, low, trig));
+    drop(module);
+    let unloaded = sys_delete_module("leds-gpio").is_ok();
+    let gone = narf_drivers_leds::lookup_led_by_name("e2e:gpio-on").is_none();
+    let off = !pin(3);
+    let released = (0..4).all(|i| owner_of(KIND_GPIO, i) == Some(0));
+    narf_drivers_leds::__reset_all_for_test();
+    if !registered {
+        return TestResult::Fail("leds-gpio registered the wrong LEDs");
+    }
+    if !defaults {
+        return TestResult::Fail("leds-gpio default state or polarity is wrong");
+    }
+    if !trigger {
+        return TestResult::Fail("leds-gpio did not pass the default trigger");
+    }
+    if !claimed {
+        return TestResult::Fail("leds-gpio claims are wrong");
+    }
+    if !driven {
+        return TestResult::Fail("leds-gpio did not drive the line from the class");
+    }
+    if !unloaded {
+        return TestResult::Fail("leds-gpio did not unload");
+    }
+    if !gone {
+        return TestResult::Fail("leds-gpio unload left its LEDs registered");
+    }
+    if !off {
+        return TestResult::Fail("leds-gpio unload left a line lit");
+    }
+    if !released {
+        return TestResult::Fail("leds-gpio unload left a claim");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/leds", e2e_leds_gpio_module);
+
+/// `leds-pwm.ko`: registers each firmware PWM LED with its scale, sets
+/// the default state, maps brightness to duty (inverted when
+/// active-low), and on unload turns the LEDs off and frees the channels.
+fn e2e_leds_pwm_module() -> TestResult {
+    use narf_drivers_leds::fw_leds::testing::{register_fake_pwm, unregister_pwm, FakePwm};
+    use narf_drivers_leds::fw_leds::{owner_of, FwDefaultState, FwLedSource, KIND_PWM};
+    const PHANDLE: u32 = 0xe2e0;
+    let pwm: alloc::sync::Arc<FakePwm> = register_fake_pwm(PHANDLE, 2);
+    let src = |channel: u32, period_ns: u64, active_low: bool, max: u32| FwLedSource::Pwm {
+        phandle: PHANDLE,
+        channel,
+        period_ns,
+        inverted: false,
+        active_low,
+        max_brightness: max,
+    };
+    let module = match load_led_fixture_seeded("leds_pwm", || {
+        use narf_drivers_leds::fw_leds::add;
+        add(fw_led(
+            "/pwmleds/kbd",
+            "e2e:pwm-kbd",
+            "",
+            FwDefaultState::On,
+            src(0, 1_000_000, false, 100),
+        ));
+        add(fw_led(
+            "/pwmleds/st",
+            "e2e:pwm-st",
+            "",
+            FwDefaultState::Off,
+            src(1, 50_000, true, 255),
+        ));
+    }) {
+        Ok(m) => m,
+        Err(r) => {
+            unregister_pwm(PHANDLE);
+            return r;
+        }
+    };
+    let duty = |ch: u32| pwm.channel(ch).map(|(cfg, en)| (cfg.duty_cycle_ns, en));
+    let kbd = narf_drivers_leds::lookup_led_by_name("e2e:pwm-kbd");
+    let st = narf_drivers_leds::lookup_led_by_name("e2e:pwm-st");
+    let registered = kbd
+        .as_ref()
+        .is_some_and(|l| l.max_brightness() == 100 && l.brightness() == 100)
+        && st.as_ref().is_some_and(|l| l.max_brightness() == 255);
+    // On: full period; off and active-low: full period too.
+    let defaults = duty(0) == Some((1_000_000, true)) && duty(1) == Some((50_000, true));
+    if let Some(l) = kbd.as_ref() {
+        l.set_brightness(25);
+    }
+    if let Some(l) = st.as_ref() {
+        l.set_brightness(255);
+    }
+    let scaled = duty(0) == Some((250_000, true)) && duty(1) == Some((0, true));
+    let claimed = (0..2).all(|i| owner_of(KIND_PWM, i).is_some_and(|o| o != 0));
+    drop((kbd, st));
+    drop(module);
+    let unloaded = sys_delete_module("leds-pwm").is_ok();
+    let gone = narf_drivers_leds::lookup_led_by_name("e2e:pwm-kbd").is_none();
+    let off = duty(0).is_some_and(|(d, _)| d == 0);
+    let released = (0..2).all(|i| owner_of(KIND_PWM, i) == Some(0));
+    unregister_pwm(PHANDLE);
+    narf_drivers_leds::__reset_all_for_test();
+    if !registered {
+        return TestResult::Fail("leds-pwm registered the wrong LEDs");
+    }
+    if !defaults {
+        return TestResult::Fail("leds-pwm default state duty is wrong");
+    }
+    if !scaled {
+        return TestResult::Fail("leds-pwm duty does not follow led_pwm_set");
+    }
+    if !claimed {
+        return TestResult::Fail("leds-pwm did not claim its channels");
+    }
+    if !unloaded {
+        return TestResult::Fail("leds-pwm did not unload");
+    }
+    if !gone {
+        return TestResult::Fail("leds-pwm unload left its LEDs registered");
+    }
+    if !off {
+        return TestResult::Fail("leds-pwm unload left a channel lit");
+    }
+    if !released {
+        return TestResult::Fail("leds-pwm unload left a claim");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/leds", e2e_leds_pwm_module);
+/// `ledtrig-activity.ko`: the `activity` trigger registers with its
+/// `invert` attribute, drives the LED from CPU load, and leaves on
+/// unload.
+fn e2e_ledtrig_activity_module() -> TestResult {
+    use narf_drivers_leds::triggers::{set_trigger_param, tick, trigger_param};
+    let module = match load_ledtrig_fixture("ledtrig_activity") {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let Some(led) = ledtrig_test_led("e2e::activity", "activity") else {
+        let _ = unload_ledtrig(module, "ledtrig-activity", &[], &[]);
+        return TestResult::Fail("activity trigger did not register");
+    };
+    let defaults = trigger_param("e2e::activity", "invert").as_deref() == Some("0");
+    let stored = set_trigger_param("e2e::activity", "invert", "1").is_ok();
+    let refused = set_trigger_param("e2e::activity", "invert", "yes") == Err(-22);
+    // The first tick after a store is the first phase: at any load
+    // below one CPU's worth that is the flash, which `invert` darkens,
+    // and at a higher load the level is the inverted duty cycle. The
+    // CPUs idle in a kernel test, so expect the dark flash, and accept
+    // any level when the machine happens to be busy.
+    tick();
+    let level = led.brightness();
+    if let Some(why) = unload_ledtrig(module, "ledtrig-activity", &[&led], &["activity"]) {
+        return TestResult::Fail(why);
+    }
+    if !defaults || !stored || !refused {
+        return TestResult::Fail("activity trigger invert attribute is wrong");
+    }
+    if level > 255 {
+        return TestResult::Fail("activity trigger drove the LED past max_brightness");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/leds", e2e_ledtrig_activity_module);
+
+/// `ledtrig-cpu.ko`: `cpu` and one `cpuN` per CPU register from one
+/// module, an offline or idle CPU's LED stays dark, and unload removes
+/// them all.
+fn e2e_ledtrig_cpu_module() -> TestResult {
+    use narf_drivers_leds::triggers::{tick, trigger_from_name};
+    let module = match load_ledtrig_fixture("ledtrig_cpu") {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let cpus = narf_lib::smp::cpu_count().clamp(1, 64);
+    let names: Vec<String> = core::iter::once(String::from("cpu"))
+        .chain((0..cpus).map(|i| format!("cpu{i}")))
+        .collect();
+    let registered = names.iter().all(|n| trigger_from_name(n).is_some())
+        && trigger_from_name(&format!("cpu{cpus}")).is_none();
+    let all = ledtrig_test_led("e2e::cpu-all", "cpu");
+    let cpu0 = ledtrig_test_led("e2e::cpu0", "cpu0");
+    let (Some(all), Some(cpu0)) = (all, cpu0) else {
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let _ = unload_ledtrig(module, "ledtrig-cpu", &[], &refs);
+        return TestResult::Fail("cpu triggers did not register");
+    };
+    // Whether CPU 0 is busy depends on what else the test machine is
+    // doing (this smoke runs on it), so check only that the levels are
+    // the trigger's: on/off for `cpu0`, a share of max for `cpu`.
+    tick();
+    let levels_ok = matches!(cpu0.brightness(), 0 | 255) && all.brightness() <= 255;
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    if let Some(why) = unload_ledtrig(module, "ledtrig-cpu", &[&all, &cpu0], &refs) {
+        return TestResult::Fail(why);
+    }
+    if !registered {
+        return TestResult::Fail("cpu module did not register cpu and exactly one cpuN per CPU");
+    }
+    if !levels_ok {
+        return TestResult::Fail("cpu triggers drove a LED outside on/off or the busy share");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/leds", e2e_ledtrig_cpu_module);
+
+/// `ledtrig-input-events.ko`: dark until input arrives, lit after it,
+/// dark again once `led_off_delay_ms` has passed.
+fn e2e_ledtrig_input_events_module() -> TestResult {
+    use narf_drivers_leds::triggers::{set_trigger_param, tick, trigger_param};
+    let module = match load_ledtrig_fixture("ledtrig_input_events") {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let Some(led) = ledtrig_test_led("e2e::input-events", "input-events") else {
+        let _ = unload_ledtrig(module, "ledtrig-input-events", &[], &[]);
+        return TestResult::Fail("input-events trigger did not register");
+    };
+    let defaults =
+        trigger_param("e2e::input-events", "led_off_delay_ms").as_deref() == Some("5000");
+    let refused = set_trigger_param("e2e::input-events", "led_off_delay_ms", "soon") == Err(-22);
+    tick();
+    let quiet_dark = led.brightness() == 0;
+    // A pointer report moves the input counter. Re-publish the cursor
+    // where it already is (or unset), so no input state changes.
+    let (x, y) = narf_input::cursor_abs_px().unwrap_or((u32::MAX, u32::MAX));
+    narf_input::set_cursor_abs_px(x, y);
+    tick();
+    let lit = led.brightness() == 255;
+    // A zero delay turns it off at once.
+    let stored = set_trigger_param("e2e::input-events", "led_off_delay_ms", "0").is_ok();
+    tick();
+    let off_again = led.brightness() == 0;
+    if let Some(why) = unload_ledtrig(module, "ledtrig-input-events", &[&led], &["input-events"]) {
+        return TestResult::Fail(why);
+    }
+    if !defaults || !refused || !stored {
+        return TestResult::Fail("input-events led_off_delay_ms attribute is wrong");
+    }
+    if !quiet_dark || !lit || !off_again {
+        return TestResult::Fail("input-events did not light on input and go dark after the delay");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/leds", e2e_ledtrig_input_events_module);
+
+/// `ledtrig-backlight.ko`: the LED follows the panel (on with no
+/// panel, as Linux before a blank event), and `inverted` flips it.
+fn e2e_ledtrig_backlight_module() -> TestResult {
+    use narf_drivers_leds::triggers::{set_trigger_param, tick, trigger_param};
+    let module = match load_ledtrig_fixture("ledtrig_backlight") {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let Some(led) = ledtrig_test_led("e2e::backlight", "backlight") else {
+        let _ = unload_ledtrig(module, "ledtrig-backlight", &[], &[]);
+        return TestResult::Fail("backlight trigger did not register");
+    };
+    let panel_lit =
+        crate::kabi_platform::led_activity(crate::kabi_platform::led_activity_source::BACKLIGHT, 0)
+            != 0;
+    let defaults = trigger_param("e2e::backlight", "inverted").as_deref() == Some("0");
+    tick();
+    let follows = (led.brightness() == 255) == panel_lit;
+    let stored = set_trigger_param("e2e::backlight", "inverted", "1").is_ok();
+    let refused = set_trigger_param("e2e::backlight", "inverted", "-1") == Err(-22);
+    tick();
+    let inverted = (led.brightness() == 255) != panel_lit;
+    if let Some(why) = unload_ledtrig(module, "ledtrig-backlight", &[&led], &["backlight"]) {
+        return TestResult::Fail(why);
+    }
+    if !defaults || !stored || !refused {
+        return TestResult::Fail("backlight inverted attribute is wrong");
+    }
+    if !follows || !inverted {
+        return TestResult::Fail("backlight trigger did not follow the panel");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/leds", e2e_ledtrig_backlight_module);

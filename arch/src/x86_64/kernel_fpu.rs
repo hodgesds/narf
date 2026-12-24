@@ -132,6 +132,31 @@ impl SimdLevel {
     }
 }
 
+/// Smallest copy that may enter a SIMD section (issue
+/// #3110): below one 64-byte block the guard's
+/// save/restore costs more than the copy saves, so the
+/// scalar path wins.
+pub const MEMCPY_SIMD_MIN_LEN: usize = 64;
+
+/// SIMD level for an in-kernel memcpy of `len` bytes
+/// (issue #3110): `None` (scalar) below
+/// [`MEMCPY_SIMD_MIN_LEN`], otherwise the widest level
+/// the caller reports available — the variant must never
+/// request a level [`with_simd`] would refuse, so
+/// availability is an input, not an assumption.
+pub fn memcpy_simd_level(len: usize, avx512: bool, avx: bool) -> Option<SimdLevel> {
+    if len < MEMCPY_SIMD_MIN_LEN {
+        return None;
+    }
+    if avx512 {
+        Some(SimdLevel::Avx512)
+    } else if avx {
+        Some(SimdLevel::Avx)
+    } else {
+        Some(SimdLevel::Sse)
+    }
+}
+
 /// Why a section was refused. The closure did not run.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {

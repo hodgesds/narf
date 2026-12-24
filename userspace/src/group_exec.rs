@@ -65,6 +65,8 @@ pub(crate) struct GroupExec {
     /// `SIGNAL_UNKILLABLE`: the init process of the system or of a pid
     /// namespace. It gets no signal that it has no handler for.
     pub(crate) unkillable: AtomicBool,
+    /// Between an exec and who asks for access to the process.
+    pub(crate) locks: Arc<crate::exec_lock::ExecLocks>,
     /// The stops of the process, whose lock is also the one for
     /// [`crate::task::Task::jobctl`] of its threads.
     pub(crate) stop: IrqSafeSpinLock<crate::jobctl::GroupStop>,
@@ -82,6 +84,7 @@ impl Default for GroupExec {
             settings: crate::proc_task::ProcessSettings::default(),
             rows_kept: AtomicBool::new(false),
             unkillable: AtomicBool::new(false),
+            locks: Arc::default(),
             stop: IrqSafeSpinLock::new(crate::jobctl::GroupStop::default()),
         }
     }
@@ -123,6 +126,10 @@ impl GroupExec {
     /// The group exits, or a thread of it execs: it does not stop any more.
     pub(crate) fn is_ending(&self) -> bool {
         self.state.load(Ordering::SeqCst) != IDLE
+    }
+
+    pub(crate) fn is_exiting(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == EXITING
     }
 
     /// Claim the group for an exit by `task`, as `do_group_exit` does under

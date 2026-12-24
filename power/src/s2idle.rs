@@ -425,6 +425,9 @@ pub fn suspend_to_idle(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
     })();
     // pm_suspend: dpm_save_errno(error).
     crate::suspend_stats::record_suspend(result);
+    if result.is_ok() {
+        crate::autosleep::on_resume();
+    }
     result
 }
 
@@ -525,7 +528,55 @@ fn s2idle_after_claim(
         suspend::set_phase(SuspendPhase::Idle);
         return (Err(SuspendError::Aborted), ParkExit::NotParked);
     }
+    // pm_test, as in the S3 core: devices suspended (or the platform
+    // prepare done), wait, resume, report success without parking.
+    if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Devices) {
+        suspend::set_phase(SuspendPhase::ResumingDrivers);
+        let _ = crate::device_pm::resume_all_devices();
+        suspend::set_phase(SuspendPhase::Idle);
+        return (Ok(()), ParkExit::NotParked);
+    }
     suspend::invoke_fb_suspend();
+    if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Platform) {
+        suspend::set_phase(SuspendPhase::ResumingDrivers);
+        let _ = crate::device_pm::resume_all_devices();
+        suspend::invoke_fb_resume();
+        suspend::set_phase(SuspendPhase::Idle);
+        return (Ok(()), ParkExit::NotParked);
+    }
+    if crate::nonboot_cpu::disable_nonboot_cpus().is_err() {
+        suspend::set_phase(SuspendPhase::ResumingDrivers);
+        let _ = crate::device_pm::resume_all_devices();
+        suspend::invoke_fb_resume();
+        suspend::set_phase(SuspendPhase::Idle);
+        return (Err(SuspendError::Aborted), ParkExit::NotParked);
+    }
+    if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Processors) {
+        crate::nonboot_cpu::enable_nonboot_cpus();
+        suspend::set_phase(SuspendPhase::ResumingDrivers);
+        let _ = crate::device_pm::resume_all_devices();
+        suspend::invoke_fb_resume();
+        suspend::set_phase(SuspendPhase::Idle);
+        return (Ok(()), ParkExit::NotParked);
+    }
+    // Syscore phase (#4086), same position as the S3 core.
+    if crate::syscore::syscore_suspend().is_err() {
+        crate::nonboot_cpu::enable_nonboot_cpus();
+        suspend::set_phase(SuspendPhase::ResumingDrivers);
+        let _ = crate::device_pm::resume_all_devices();
+        suspend::invoke_fb_resume();
+        suspend::set_phase(SuspendPhase::Idle);
+        return (Err(SuspendError::Aborted), ParkExit::NotParked);
+    }
+    if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Core) {
+        crate::syscore::syscore_resume();
+        crate::nonboot_cpu::enable_nonboot_cpus();
+        suspend::set_phase(SuspendPhase::ResumingDrivers);
+        let _ = crate::device_pm::resume_all_devices();
+        suspend::invoke_fb_resume();
+        suspend::set_phase(SuspendPhase::Idle);
+        return (Ok(()), ParkExit::NotParked);
+    }
     suspend::set_phase(SuspendPhase::SyncingCache);
     suspend::set_phase(SuspendPhase::SavingCpuState);
     suspend::set_phase(SuspendPhase::PlatformOff);
@@ -541,6 +592,8 @@ fn s2idle_after_claim(
         // phases without parking, so paired drivers observe a clean
         // cycle — byte-for-byte the S3 core's unarmed shape.
         suspend::set_phase(SuspendPhase::RestoringCpuState);
+        crate::syscore::syscore_resume();
+        crate::nonboot_cpu::enable_nonboot_cpus();
         suspend::set_phase(SuspendPhase::ResumingDrivers);
         let _ = crate::device_pm::resume_all_devices();
         suspend::invoke_fb_resume();
@@ -593,6 +646,8 @@ fn s2idle_after_claim(
     crate::lps0::restore_early();
 
     suspend::set_phase(SuspendPhase::RestoringCpuState);
+    crate::syscore::syscore_resume();
+    crate::nonboot_cpu::enable_nonboot_cpus();
     suspend::set_phase(SuspendPhase::ResumingDrivers);
     let _ = crate::device_pm::resume_all_devices();
     suspend::invoke_fb_resume();

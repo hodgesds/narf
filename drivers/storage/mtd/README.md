@@ -27,9 +27,9 @@ controller implements `NandController::exec_op()` and calls
 `rawnand::new_device()`. SPI NAND is the fourth (`src/spinand.rs`,
 from `nand/spi/core.c`, `nand/core.c`, `nand/bbt.c` and the Winbond,
 Macronix, GigaDevice, Micron and Toshiba part files), over the same
-`spi-mem` ops. Nothing creates SPI flash devices from firmware yet; a
-controller driver calls `spi_nor::new_device()` or
-`spinand::new_device()`.
+`spi-mem` ops. `src/spi_drivers.rs` holds the SPI drivers that bind
+both kinds to the devices the SPI core creates from the Devicetree and
+ACPI, and publishes them with their partitions.
 
 UBI sits on top (`src/ubi/`, from `drivers/mtd/ubi`): attaching a
 raw-flash MTD device scans its erase and volume headers, and volumes
@@ -41,11 +41,12 @@ work runs at the end of the call that queued it, not in a thread.
 
 It has no initcalls, so the storage facade always links it: the
 devfs provider and `/proc/mtd` are set up on the first device
-registration, and the facade registers the `cfi-flash` DT match when
-it is composed. Other flash drivers build on it in separate crates.
+registration, and the facade registers the `cfi-flash` DT match and
+the SPI flash drivers when it is composed. Other flash drivers build on it in separate crates.
 
 - Spec: [`../specification/spec.md`](../specification/spec.md)
 - Smokes: `src/tests.rs`, `src/tests_cfi.rs`,
-  `src/tests_spi_nor.rs`, `src/tests_rawnand.rs`, `src/tests_spinand.rs`
+  `src/tests_spi_nor.rs`, `src/tests_spi_drivers.rs`,
+  `src/tests_rawnand.rs`, `src/tests_spinand.rs`
   and `src/tests_ubi.rs`, subsystem
   `drivers/storage/mtd`

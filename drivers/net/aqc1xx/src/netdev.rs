@@ -809,16 +809,11 @@ pub fn netdev_pick_tx_prio(g: &crate::nic::AqNicInner, frame: &[u8], priority: u
     netdev_pick_tx_skb(g, frame, priority, None)
 }
 
-/// [`netdev_pick_tx_prio`] for an skb whose RX queue was recorded (a
-/// forwarded frame, `skb_rx_queue_recorded`): `skb_tx_hash` then takes
-/// `skb_get_rx_queue`, less `qoffset` when at least that, folded into the
-/// TC's `qcount` queues by repeated subtraction, plus `qoffset`.
-pub fn netdev_pick_tx_skb(
-    g: &crate::nic::AqNicInner,
-    frame: &[u8],
-    priority: u32,
-    rx_queue: Option<u16>,
-) -> u32 {
+/// The queue range of `priority`'s traffic class
+/// (`netdev_get_prio_tc_map` + `netdev_set_tc_queue`): `(qoffset,
+/// qcount)`, every real TX queue when there are no classes or the
+/// class's range is empty.
+fn tc_queue_range(g: &crate::nic::AqNicInner, priority: u32) -> (u32, u32) {
     let n = &g.ndev;
     let (mut qoffset, mut qcount) = (0u32, n.real_num_tx_queues);
     if n.num_tc > 0 {
@@ -833,6 +828,20 @@ pub fn netdev_pick_tx_skb(
             qcount = n.real_num_tx_queues;
         }
     }
+    (qoffset, qcount)
+}
+
+/// [`netdev_pick_tx_prio`] for an skb whose RX queue was recorded (a
+/// forwarded frame, `skb_rx_queue_recorded`): `skb_tx_hash` then takes
+/// `skb_get_rx_queue`, less `qoffset` when at least that, folded into the
+/// TC's `qcount` queues by repeated subtraction, plus `qoffset`.
+pub fn netdev_pick_tx_skb(
+    g: &crate::nic::AqNicInner,
+    frame: &[u8],
+    priority: u32,
+    rx_queue: Option<u16>,
+) -> u32 {
+    let (qoffset, qcount) = tc_queue_range(g, priority);
     if let Some(rxq) = rx_queue {
         let mut hash = u32::from(rxq);
         if hash >= qoffset {
@@ -1735,6 +1744,13 @@ impl narf_net::txq::TxBackpressure for AqNetIf {
     }
     fn tx_select_queue_skb(&self, frame: &[u8], skb: narf_net::txq::TxSkbInfo) -> u16 {
         netdev_pick_tx_skb(&self.nic.lock(), frame, skb.priority, skb.rx_queue) as u16
+    }
+    /// XPS may only steer within the priority's traffic class
+    /// (`__get_xps_queue_idx`'s TC check).
+    fn tx_queue_valid_for_priority(&self, q: u16, priority: u32) -> bool {
+        let (qoffset, qcount) = tc_queue_range(&self.nic.lock(), priority);
+        let q = u32::from(q);
+        q >= qoffset && q < qoffset + qcount
     }
     fn try_xmit_requeue(
         &self,

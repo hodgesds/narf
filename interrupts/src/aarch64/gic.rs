@@ -117,6 +117,8 @@ pub fn version() -> Option<GicVersion> {
 /// Where the layout [`probe`] installed came from.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ProbeSource {
+    /// ACPI MADT GIC subtables (ACPI-preferred boot, #3222).
+    Acpi,
     /// A devicetree GIC node.
     Devicetree,
     /// No DT GIC node; QEMU virt GICv3 constants (the pre-discovery
@@ -187,6 +189,87 @@ pub unsafe fn probe(
     };
     install(&desc);
     Ok((desc, ProbeSource::QemuVirtDefault))
+}
+
+/// Derive the live GIC description from published MADT discovery
+/// (#3222): GICD base + version, redistributor region (GICR range,
+/// else the boot CPU's GICC redistributor frame) on v3, the boot
+/// CPU's GICC CPU-interface base on v2. `None` when ACPI does not
+/// describe a usable controller — the caller then falls back to
+/// the devicetree wholesale, never a mix. GIC version 0
+/// (unspecified) is resolved from the structures present, as
+/// Linux `gic_acpi_init` tolerates firmware that leaves it zero;
+/// version 1 and unknown versions are refused.
+pub fn acpi_description(
+    madt: &narf_acpi::madt_gic::MadtGic,
+    gicv3_sysreg: bool,
+    boot_aff: u32,
+) -> Option<GicDescription> {
+    use narf_acpi::madt_gic::GICC_GICR_VALID;
+    let (dist_base, gic_version) = madt.distributor()?;
+    let boot_gicc = madt
+        .cpu_interfaces
+        .iter()
+        .filter(|g| g.enabled())
+        .find(|g| crate::its_fw::mpidr_to_aff(g.mpidr) == boot_aff)
+        .or_else(|| madt.cpu_interfaces.iter().find(|g| g.enabled()))?;
+    let version = match gic_version {
+        2 => GicVersion::V2,
+        3 | 4 => GicVersion::V3,
+        0 if !madt.redistributors.is_empty() || boot_gicc.gicr_base_address != 0 => GicVersion::V3,
+        0 if boot_gicc.physical_base_address != 0 => GicVersion::V2,
+        _ => return None,
+    };
+    let cpu = match version {
+        GicVersion::V3 => {
+            if !gicv3_sysreg {
+                return None;
+            }
+            if let Some(&(base, len)) = madt.redistributor_ranges(1).first() {
+                MmioWindow {
+                    base,
+                    len: u64::from(len),
+                }
+            } else if boot_gicc.gicr_base_address != 0 && boot_gicc.flags & GICC_GICR_VALID != 0 {
+                MmioWindow {
+                    base: boot_gicc.gicr_base_address,
+                    len: GICR_STRIDE_V3 as u64,
+                }
+            } else {
+                return None;
+            }
+        }
+        GicVersion::V2 => {
+            if boot_gicc.physical_base_address == 0 {
+                return None;
+            }
+            MmioWindow {
+                base: boot_gicc.physical_base_address,
+                len: 0x2000,
+            }
+        }
+    };
+    Some(GicDescription {
+        version,
+        dist: MmioWindow {
+            base: dist_base,
+            len: QEMU_GICD_LEN as u64,
+        },
+        cpu,
+        redist_stride: None,
+    })
+}
+
+/// ACPI-first GIC probe (#3222): install the MADT-described
+/// controller when `parse_madt_gic_tables` published a usable one.
+/// `None` = ACPI does not describe the GIC; the caller runs the
+/// devicetree [`probe`] as the fallback. BSP only, IRQs masked,
+/// exactly once, before [`init_bsp`] — same contract as [`probe`].
+pub fn probe_acpi(gicv3_sysreg: bool) -> Option<GicDescription> {
+    let madt = narf_acpi::madt_gic::discovered()?;
+    let desc = acpi_description(&madt, gicv3_sysreg, narf_arch::aarch64::cpu::mpidr_aff())?;
+    install(&desc);
+    Some(desc)
 }
 
 fn install(d: &GicDescription) {
@@ -856,7 +939,9 @@ unsafe fn init_per_cpu(cpu_index: u32) {
 }
 
 /// Enable mask for this CPU's private interrupts: every SGI + timer PPI.
-const PRIVATE_ENABLE: u32 = (1u32 << super::TIMER_PPI) | 0x0000_FFFF;
+fn private_enable() -> u32 {
+    (1u32 << super::timer_ppi()) | 0x0000_FFFF
+}
 
 unsafe fn init_per_cpu_v3(cpu_index: u32) {
     // Map this CPU's redistributor before touching it. Runs on the owning
@@ -891,13 +976,13 @@ unsafe fn init_per_cpu_v3(cpu_index: u32) {
     unsafe {
         write_u32((bank + PRIV_IGROUPR0) as *mut u32, 0xFFFF_FFFF);
         write_u8(
-            (bank + PRIV_IPRIORITYR + super::TIMER_PPI as usize) as *mut u8,
+            (bank + PRIV_IPRIORITYR + super::timer_ppi() as usize) as *mut u8,
             IRQ_PRIORITY,
         );
         for sgi in 0..16usize {
             write_u8((bank + PRIV_IPRIORITYR + sgi) as *mut u8, IRQ_PRIORITY);
         }
-        write_u32((bank + PRIV_ISENABLER0) as *mut u32, PRIVATE_ENABLE);
+        write_u32((bank + PRIV_ISENABLER0) as *mut u32, private_enable());
     }
 }
 
@@ -925,7 +1010,7 @@ unsafe fn init_per_cpu_v2(cpu_index: u32) {
                 u32::from(IRQ_PRIORITY) * 0x0101_0101,
             );
         }
-        write_u32((bank + PRIV_ISENABLER0) as *mut u32, PRIVATE_ENABLE);
+        write_u32((bank + PRIV_ISENABLER0) as *mut u32, private_enable());
         // CPU interface: unmask all priorities, no preemption grouping,
         // keep firmware's bypass-disable bits, enable signalling.
         write_u32((cpu + GICC_PMR) as *mut u32, 0xFF);
@@ -953,4 +1038,75 @@ unsafe fn enable_private_irq(cpu_index: u32, intid: u32) {
         );
         write_u32((bank + PRIV_ISENABLER0) as *mut u32, 1u32 << intid);
     }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod acpi_probe_tests {
+    use super::*;
+    use narf_acpi::madt_gic::{Gicc, Gicd, Gicr, MadtGic, GICC_ENABLED, GICC_GICR_VALID};
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_acpi_gic_description() -> TestResult {
+        // QEMU virt ACPI shape: GICv3, GICR discovery range, two GICC.
+        let madt = MadtGic {
+            cpu_interfaces: alloc::vec![
+                Gicc {
+                    flags: GICC_ENABLED | GICC_GICR_VALID,
+                    gicr_base_address: 0x080A_0000,
+                    mpidr: 0,
+                    ..Gicc::default()
+                },
+                Gicc {
+                    flags: GICC_ENABLED | GICC_GICR_VALID,
+                    gicr_base_address: 0x080C_0000,
+                    mpidr: 1,
+                    ..Gicc::default()
+                },
+            ],
+            distributor: Some(Gicd {
+                gic_id: 0,
+                physical_base_address: 0x0800_0000,
+                system_vector_base: 0,
+                gic_version: 3,
+            }),
+            redistributors: alloc::vec![Gicr {
+                discovery_range_base_address: 0x080A_0000,
+                discovery_range_length: 0x00F6_0000,
+            }],
+            translators: alloc::vec![],
+        };
+        let Some(d) = acpi_description(&madt, true, 0) else {
+            return TestResult::Fail("usable MADT GIC refused");
+        };
+        if d.version != GicVersion::V3
+            || d.dist.base != 0x0800_0000
+            || d.cpu.base != 0x080A_0000
+            || d.cpu.len != 0x00F6_0000
+        {
+            return TestResult::Fail("ACPI GIC description wrong");
+        }
+        // No sysreg interface: v3 description refused, DT decides.
+        if acpi_description(&madt, false, 0).is_some() {
+            return TestResult::Fail("GICv3 without sysreg accepted");
+        }
+        // No distributor: refused wholesale.
+        let mut broken = madt.clone();
+        broken.distributor = None;
+        if acpi_description(&broken, true, 0).is_some() {
+            return TestResult::Fail("distributor-less MADT accepted");
+        }
+        // GICv2 shape: CPU interface from the boot GICC.
+        let mut v2 = madt;
+        v2.distributor.as_mut().unwrap().gic_version = 2;
+        v2.redistributors.clear();
+        v2.cpu_interfaces[0].physical_base_address = 0x0801_0000;
+        let Some(d) = acpi_description(&v2, false, 0) else {
+            return TestResult::Fail("usable GICv2 MADT refused");
+        };
+        if d.version != GicVersion::V2 || d.cpu.base != 0x0801_0000 {
+            return TestResult::Fail("ACPI GICv2 description wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("interrupts/gic-acpi", smoke_acpi_gic_description);
 }

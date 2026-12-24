@@ -257,6 +257,15 @@ impl<'v, B: BlockDevice + 'static> Cursor<'v, B> {
         Ok(Some((items, *slot)))
     }
 
+    /// The generation in the header of the leaf the cursor is in (the
+    /// transaction that last wrote it); `None` if exhausted.
+    pub(crate) fn leaf_generation(&self) -> Result<Option<u64>, FsError> {
+        match self.path.last() {
+            Some((buf, _)) => Ok(Some(le64(buf, 80)?)),
+            None => Ok(None),
+        }
+    }
+
     /// Move to the first item of the next leaf (exhausted if there is none).
     pub(crate) async fn next_leaf(&mut self) -> Result<(), FsError> {
         if self.path.is_empty() {

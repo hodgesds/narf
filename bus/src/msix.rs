@@ -815,7 +815,7 @@ impl SavedMsix {
 fn msix_cap(device: &BusDevice) -> Result<(PhysAddr, u64), MsixError> {
     let cfg_phys = match device.kind {
         BusKind::Pcie { cfg_phys, .. } => cfg_phys,
-        BusKind::VirtioMmio { .. } => return Err(MsixError::NotPcie),
+        _ => return Err(MsixError::NotPcie),
     };
     // SAFETY: bounded standard capability-list walk.
     match unsafe { crate::pci_cap::find_cap(device, MSIX_CAP_ID) } {
@@ -1005,7 +1005,7 @@ pub fn enable_msix(
 
     let cfg_phys = match device.kind {
         BusKind::Pcie { cfg_phys, .. } => cfg_phys,
-        BusKind::VirtioMmio { .. } => return Err(MsixError::NotPcie),
+        _ => return Err(MsixError::NotPcie),
     };
 
     // SAFETY: caller-checked cap; pci_cap::find_cap walks the
@@ -1080,6 +1080,13 @@ pub fn __synth_msix_table(size: u16) -> MsixTable {
         cap_offset: 0,
         region: None,
     }
+}
+
+/// Test-only helper: give `table` its BAR mapping, for a fixture whose
+/// table is in RAM. `map_bar_control` refuses a BAR over System RAM, as
+/// Linux's `ioremap` does.
+pub(crate) fn __set_table_region(table: &mut MsixTable, region: MmioRegion) {
+    table.region = Some(region);
 }
 
 /// Compute the `(msi_addr, msg_data)` pair for an MSI delivery.

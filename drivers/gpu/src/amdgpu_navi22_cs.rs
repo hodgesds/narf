@@ -683,17 +683,34 @@ impl Submitter {
             let (throttle, observed) = {
                 let _permit = self.admit(id).await?;
                 let observed = crate::amdgpu_fence_navi22::change_sequence();
-                // amdgpu_ib_schedule takes no GFXOFF reference: a
-                // submission writes only the ring (system memory) and
-                // the doorbell, which wakes GC from GFXOFF itself. A
-                // lease here sent DisallowGfxOff/AllowGfxOff around every
-                // job, the AllowGfxOff landing while the job ran.
+                // amdgpu_ib_schedule takes no GFXOFF reference: a GFX or
+                // compute submission writes only the ring (system memory)
+                // and the doorbell, which wakes GC from GFXOFF itself.
+                // SDMA 5.2 rings do take one from ring allocation to commit
+                // (sdma_v5_2_ring_begin_use/end_use: its firmware does not
+                // reliably disallow GFXOFF itself); its release allows
+                // GFXOFF again DELAY_MS later, as amdgpu_gfx_off_ctrl does.
+                // Taken before the owner, as every GFXOFF reference is.
+                let gfxoff = match ring {
+                    Ring::Sdma(_) => Some(
+                        crate::amdgpu_navi22_gfxoff::Reference::acquire()
+                            .await
+                            .map_err(|_| FsError::NoDevice)?,
+                    ),
+                    _ => None,
+                };
                 // The owner covers only the grab-to-commit window:
                 // `VmidManager::grab` does not reserve, so the grant,
                 // the ring emit and the commit must stay atomic against
                 // another client's grab of the same VMID. No fence
                 // sample and no wait happens under it.
                 let (mut owner, grant) = self.grab_vmid(request).await?;
+                if gfxoff.as_ref().is_some_and(|r| !r.covers_access()) {
+                    // GFXOFF started while this waited for the owner: retry
+                    // with a live request (the grant reserved nothing).
+                    drop(owner);
+                    continue;
+                }
                 if self.epoch != crate::amdgpu_fence_navi22::generation() {
                     self.jobs.lock().finish(FsError::Canceled);
                     return Err(FsError::Canceled);

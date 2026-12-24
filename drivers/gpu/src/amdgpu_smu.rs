@@ -19,12 +19,14 @@
 //!
 //! | offset | name             | direction | meaning |
 //! |--------|------------------|-----------|---------|
-//! | 0x66   | MP1_C2PMSG_66    | host → SMU | argument (single u32) |
-//! | 0x82   | MP1_C2PMSG_82    | host → SMU | message id (single u32) |
+//! | 0x66   | MP1_C2PMSG_66    | host → SMU | message id (single u32) |
+//! | 0x82   | MP1_C2PMSG_82    | host → SMU | argument (single u32) |
 //! | 0x90   | MP1_C2PMSG_90    | SMU → host | response (single u32; 1 = OK, non-zero = error code) |
 //!
-//! Per `drivers/gpu/drm/amd/pm/swsmu/smu_cmn.c::smu_cmn_send_msg_without_waiting`,
-//! the protocol is:
+//! (`smu_v12_0_init_msg_ctl`, `smu_v13_0_init_msg_ctl`,
+//! `smu_v14_0_0_init_msg_ctl`: `msg_reg` C2PMSG_66, `arg_regs[0]` C2PMSG_82,
+//! `resp_reg` C2PMSG_90.) Per `smu_cmn.c::__smu_msg_v1_send` and
+//! `smu_cmn_wait_for_response`, the protocol is:
 //!
 //!   1. **Handshake**. Poll `MP1_C2PMSG_90` until it's non-zero
 //!      (SMU is ready to take a new message). 0 = busy / not yet
@@ -32,15 +34,15 @@
 //!      wedged SMU never raises this.
 //!   2. **Clear**. Write 0 to `MP1_C2PMSG_90` so the next response
 //!      can be observed as a 0→1 transition.
-//!   3. **Argument**. Write the u32 argument to `MP1_C2PMSG_66`.
+//!   3. **Argument**. Write the u32 argument to `MP1_C2PMSG_82`.
 //!      Messages that take no argument still write 0 (per Linux).
-//!   4. **Message**. Write the message id to `MP1_C2PMSG_82`. This
+//!   4. **Message**. Write the message id to `MP1_C2PMSG_66`. This
 //!      is the trigger; the SMU sees the write and starts servicing.
 //!   5. **Poll**. Spin on `MP1_C2PMSG_90` until non-zero. The value
 //!      is the response code: 1 = OK, anything else = SMU-defined
 //!      error (typically maps to `SmuError::*`).
 //!   6. **Read result** (optional). For messages that return a
-//!      value (e.g. `GetSmuVersion`), read `MP1_C2PMSG_66` after
+//!      value (e.g. `GetSmuVersion`), read `MP1_C2PMSG_82` after
 //!      step 5.
 //!
 //! Linux references:
@@ -62,8 +64,8 @@ extern crate alloc;
 // 0x029a. The byte offset is that times four.
 //
 // These were `0x29C + N * 4`, a formula that is neither the dword id nor a
-// byte offset derived from one: it put the argument register at byte 0x3A4
-// where C2PMSG_66 is at 0xA08. Every SMU message — the version handshake,
+// byte offset derived from one: it put the first mailbox register at byte
+// 0x3A4 where C2PMSG_66 is at 0xA08. Every SMU message — the version handshake,
 // GFX power up and down, the DPM frequency calls — went to the wrong
 // register, and the response was read from another wrong one.
 //
@@ -82,10 +84,12 @@ const fn mp1_c2pmsg(n: u32) -> u32 {
     (MP1_C2PMSG_BASE_DWORD + n) * 4
 }
 
-/// `MP1_SMN_C2PMSG_66` — argument register (host → SMU).
-pub const MP1_C2PMSG_ARG_REL: u32 = mp1_c2pmsg(66);
-/// `MP1_SMN_C2PMSG_82` — message-id register (host → SMU).
-pub const MP1_C2PMSG_MSG_REL: u32 = mp1_c2pmsg(82);
+/// `MP1_SMN_C2PMSG_82` — argument register (host → SMU; the result on
+/// return), Linux `msg_ctl.config.arg_regs[0]`.
+pub const MP1_C2PMSG_ARG_REL: u32 = mp1_c2pmsg(82);
+/// `MP1_SMN_C2PMSG_66` — message-id register (host → SMU), Linux
+/// `msg_ctl.config.msg_reg`. Writing it triggers the SMU.
+pub const MP1_C2PMSG_MSG_REL: u32 = mp1_c2pmsg(66);
 /// `MP1_SMN_C2PMSG_90` — response register (SMU → host).
 pub const MP1_C2PMSG_RESP_REL: u32 = mp1_c2pmsg(90);
 
@@ -111,7 +115,7 @@ pub const SMU_RESP_BAD_PRM: u32 = 0xFD;
 /// Echoes the argument back as the response.
 pub const PPSMC_MSG_TEST_MESSAGE: u32 = 0x01;
 /// `PPSMC_MSG_GetSmuVersion` — returns the SMU firmware version
-/// in MP1_C2PMSG_66 after RESP indicates OK.
+/// in MP1_C2PMSG_82 after RESP indicates OK.
 pub const PPSMC_MSG_GET_SMU_VERSION: u32 = 0x02;
 /// `PPSMC_MSG_GetDriverIfVersion` — returns the driver-interface
 /// schema version. Caller checks this matches the

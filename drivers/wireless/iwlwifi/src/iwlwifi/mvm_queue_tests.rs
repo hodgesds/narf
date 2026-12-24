@@ -129,6 +129,7 @@ fn policy() -> narf_wireless::reg::RegulatoryDomain {
             // Queue/disabled-peer prerequisites remain possible on receive-only
             // channels. Neither operation may send a packet or activate PHY.
             flags: narf_wireless::reg::RegFlags::NO_IR,
+            dfs_cac_ms: 0,
         }],
     }
 }

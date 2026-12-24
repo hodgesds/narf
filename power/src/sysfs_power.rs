@@ -16,9 +16,11 @@
 //! | `pm_freeze_timeout` (rw) | [`crate::freezer::freeze_timeout_msecs`] |
 //! | `pm_wakeup_irq` (ro) | [`narf_interrupts::wake::last_wakeup`] |
 //! | `suspend_stats/*` (ro) | [`crate::suspend_stats`] |
-//!
-//! Not offered, because nothing in NARF backs them: the debug knobs
-//! (`pm_test`, `pm_print_times`, `pm_debug_messages`).
+//! | `pm_test` (rw) | [`crate::pm_debug`]: suspend test level |
+//! | `pm_print_times`, `pm_debug_messages` (rw) | [`crate::pm_debug`] |
+//! | `pm_trace`, `pm_trace_dev_match` (rw) | [`crate::pm_debug`] |
+//! | `autosleep` (rw) | [`crate::autosleep`]: opportunistic suspend state |
+//! | `wake_lock`, `wake_unlock` (rw) | [`crate::autosleep`] wake-lock registry |
 //!
 //! Access control is the files' root-owned 0644 mode, as for `state`.
 
@@ -75,6 +77,29 @@ pub fn populate(power: &Arc<Kobject>) {
         pm_freeze_timeout_store,
     );
     kobject_add_fallible_attr(power, "pm_wakeup_irq", pm_wakeup_irq_show);
+    kobject_add_writable_attr(power, "pm_test", pm_test_show, pm_test_store);
+    kobject_add_writable_attr(
+        power,
+        "pm_print_times",
+        pm_print_times_show,
+        pm_print_times_store,
+    );
+    kobject_add_writable_attr(
+        power,
+        "pm_debug_messages",
+        pm_debug_messages_show,
+        pm_debug_messages_store,
+    );
+    kobject_add_writable_attr(power, "pm_trace", pm_trace_show, pm_trace_store);
+    kobject_add_writable_attr(
+        power,
+        "pm_trace_dev_match",
+        pm_trace_dev_match_show,
+        pm_trace_dev_match_store,
+    );
+    kobject_add_writable_attr(power, "autosleep", autosleep_show, autosleep_store);
+    kobject_add_writable_attr(power, "wake_lock", wake_lock_show, wake_lock_store);
+    kobject_add_writable_attr(power, "wake_unlock", wake_lock_show, wake_unlock_store);
     populate_suspend_stats(power);
 }
 
@@ -105,6 +130,66 @@ fn bracketed<'a>(labels: impl Iterator<Item = (&'a str, bool)>) -> String {
         out.push('\n');
     }
     out
+}
+
+// ── autosleep / wake locks ─────────────────────────────────────────
+
+/// `kernel/power/autosleep.c::autosleep_show`: offered states with
+/// the current one bracketed (`off` always offered).
+fn autosleep_show() -> String {
+    let current = crate::autosleep::state();
+    bracketed(
+        [
+            crate::autosleep::Autosleep::Off,
+            crate::autosleep::Autosleep::Freeze,
+            crate::autosleep::Autosleep::Mem,
+        ]
+        .into_iter()
+        .filter(|s| s.supported())
+        .map(|s| (s.label(), s == current)),
+    )
+}
+
+/// `autosleep_store`: a state label; unsupported/unknown is
+/// `-EINVAL` and leaves the state unchanged.
+fn autosleep_store(data: &[u8]) -> Result<(), FsError> {
+    let label = core::str::from_utf8(first_line(data)).map_err(|_| FsError::InvalidData)?;
+    let next = crate::autosleep::Autosleep::parse(label).ok_or(FsError::InvalidData)?;
+    crate::autosleep::set_state(next).map_err(|()| FsError::InvalidData)
+}
+
+/// `kernel/power/wakelock.c::wake_lock_show`: held lock names,
+/// space-separated (empty when none).
+fn wake_lock_show() -> String {
+    let names = crate::autosleep::active_locks();
+    if names.is_empty() {
+        return String::new();
+    }
+    let mut out = names.join(" ");
+    out.push('\n');
+    out
+}
+
+/// `wake_lock_store`: `name [timeout_ms]`.
+fn wake_lock_store(data: &[u8]) -> Result<(), FsError> {
+    let text = core::str::from_utf8(first_line(data)).map_err(|_| FsError::InvalidData)?;
+    let mut parts = text.split_whitespace();
+    let name = parts.next().ok_or(FsError::InvalidData)?;
+    let timeout = match parts.next() {
+        None => None,
+        Some(raw) => Some(raw.parse::<u64>().map_err(|_| FsError::InvalidData)?),
+    };
+    if parts.next().is_some() {
+        return Err(FsError::InvalidData);
+    }
+    crate::autosleep::wake_lock(name, timeout).map_err(|()| FsError::InvalidData)
+}
+
+/// `wake_unlock_store`: `name`; unknown names are `-EINVAL`.
+fn wake_unlock_store(data: &[u8]) -> Result<(), FsError> {
+    let text = core::str::from_utf8(first_line(data)).map_err(|_| FsError::InvalidData)?;
+    let name = text.split_whitespace().next().ok_or(FsError::InvalidData)?;
+    crate::autosleep::wake_unlock(name).map_err(|()| FsError::InvalidData)
 }
 
 // ── mem_sleep ──────────────────────────────────────────────────────
@@ -498,6 +583,73 @@ fn populate_suspend_stats(power: &Arc<Kobject>) {
             format!("{}\n", snapshot().max_hw_sleep)
         });
     }
+}
+
+// ── pm_test / pm_print_times / pm_debug_messages ───────────────────
+
+/// `kernel/power/main.c::pm_test_show`: offered levels, current
+/// bracketed. `processors` is absent until the suspend
+/// core has those phases (see [`crate::pm_debug`]).
+fn pm_test_show() -> String {
+    let current = crate::pm_debug::test_level();
+    bracketed(
+        crate::pm_debug::PmTestLevel::ALL
+            .into_iter()
+            .map(|level| (level.label(), level == current)),
+    )
+}
+
+/// `kernel/power/main.c::pm_test_store`: an offered label, up to an
+/// optional newline, else `-EINVAL`.
+fn pm_test_store(data: &[u8]) -> Result<(), FsError> {
+    let level =
+        crate::pm_debug::PmTestLevel::parse(first_line(data)).ok_or(FsError::InvalidData)?;
+    crate::pm_debug::set_test_level(level);
+    Ok(())
+}
+
+/// `kernel/power/main.c::pm_print_times_show`.
+fn pm_print_times_show() -> String {
+    format!("{}\n", u8::from(crate::pm_debug::print_times()))
+}
+
+/// `kernel/power/main.c::pm_print_times_store` (0/1 switch).
+fn pm_print_times_store(data: &[u8]) -> Result<(), FsError> {
+    crate::pm_debug::set_print_times(parse_switch(data)? == 1);
+    Ok(())
+}
+
+/// `kernel/power/main.c::pm_debug_messages_show`.
+fn pm_debug_messages_show() -> String {
+    format!("{}\n", u8::from(crate::pm_debug::debug_messages()))
+}
+
+/// `kernel/power/main.c::pm_debug_messages_store` (0/1 switch).
+fn pm_debug_messages_store(data: &[u8]) -> Result<(), FsError> {
+    crate::pm_debug::set_debug_messages(parse_switch(data)? == 1);
+    Ok(())
+}
+
+/// `kernel/power/main.c::pm_trace_show`.
+fn pm_trace_show() -> String {
+    format!("{}\n", u8::from(crate::pm_debug::trace()))
+}
+
+/// `kernel/power/main.c::pm_trace_store` (0/1 switch).
+fn pm_trace_store(data: &[u8]) -> Result<(), FsError> {
+    crate::pm_debug::set_trace(parse_switch(data)? == 1);
+    Ok(())
+}
+
+/// `kernel/power/main.c::pm_trace_dev_match_show`.
+fn pm_trace_dev_match_show() -> String {
+    format!("{}\n", u8::from(crate::pm_debug::trace_dev_match()))
+}
+
+/// `kernel/power/main.c::pm_trace_dev_match_store` (0/1 switch).
+fn pm_trace_dev_match_store(data: &[u8]) -> Result<(), FsError> {
+    crate::pm_debug::set_trace_dev_match(parse_switch(data)? == 1);
+    Ok(())
 }
 
 /// Forget written `resume` / `resume_offset` values.

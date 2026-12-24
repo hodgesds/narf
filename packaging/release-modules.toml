@@ -14,7 +14,3 @@ mode = "module"
 [[component]]
 manifest = "../drivers/net/ixgbe"
 mode = "module"
-
-[[component]]
-manifest = "../drivers/bluetooth/btintel-pcie"
-mode = "module"

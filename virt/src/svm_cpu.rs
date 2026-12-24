@@ -708,3 +708,390 @@ mod tests {
         assert_eq!(m.snapshot(1).unwrap().enables, 2);
     }
 }
+
+/// SVM VMCB clean-bits decision (#3542; AMD APM Vol.2 §15.5.1
+/// VMCB clean bits + Linux `svm_vcpu_run` vmcb sync): clean bits tell
+/// hardware which VMCB fields are unchanged since the last VMRUN, so
+/// it can skip reloading them. Claiming a field clean after changing
+/// it runs the guest with stale state; the decision tracks dirty
+/// fields and produces the exact clean mask.
+pub const VMCB_CLEAN_INTERCEPTS: u32 = 1 << 0;
+pub const VMCB_CLEAN_IOPM: u32 = 1 << 1;
+pub const VMCB_CLEAN_ASID: u32 = 1 << 2;
+pub const VMCB_CLEAN_TPR: u32 = 1 << 3;
+pub const VMCB_CLEAN_NP: u32 = 1 << 4;
+pub const VMCB_CLEAN_CR: u32 = 1 << 5;
+pub const VMCB_CLEAN_DR: u32 = 1 << 6;
+pub const VMCB_CLEAN_DT: u32 = 1 << 7;
+pub const VMCB_CLEAN_SEG: u32 = 1 << 8;
+pub const VMCB_CLEAN_CR2: u32 = 1 << 9;
+pub const VMCB_CLEAN_LBR: u32 = 1 << 10;
+pub const VMCB_CLEAN_AVIC: u32 = 1 << 11;
+pub const VMCB_CLEAN_CET: u32 = 1 << 12;
+
+pub const VMCB_CLEAN_ALL: u32 = (1 << 13) - 1;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmcbDirty {
+    pub intercepts: bool,
+    pub iopm: bool,
+    pub asid: bool,
+    pub tpr: bool,
+    pub nested_paging: bool,
+    pub cr: bool,
+    pub dr: bool,
+    pub descriptor_tables: bool,
+    pub segments: bool,
+    pub cr2: bool,
+    pub lbr: bool,
+    pub avic: bool,
+    pub cet: bool,
+}
+
+/// Clean mask to write into the VMCB: a bit is set only when the
+/// field group is unchanged *and* the CPU supports VMCB clean bits
+/// (Fn8000_000A EDX bit 5). Without support the mask must be 0.
+pub fn vmcb_clean_mask(dirty: VmcbDirty, clean_bits_supported: bool) -> u32 {
+    if !clean_bits_supported {
+        return 0;
+    }
+    let mut mask = VMCB_CLEAN_ALL;
+    let clear = |mask: &mut u32, is_dirty: bool, bit: u32| {
+        if is_dirty {
+            *mask &= !bit;
+        }
+    };
+    clear(&mut mask, dirty.intercepts, VMCB_CLEAN_INTERCEPTS);
+    clear(&mut mask, dirty.iopm, VMCB_CLEAN_IOPM);
+    clear(&mut mask, dirty.asid, VMCB_CLEAN_ASID);
+    clear(&mut mask, dirty.tpr, VMCB_CLEAN_TPR);
+    clear(&mut mask, dirty.nested_paging, VMCB_CLEAN_NP);
+    clear(&mut mask, dirty.cr, VMCB_CLEAN_CR);
+    clear(&mut mask, dirty.dr, VMCB_CLEAN_DR);
+    clear(&mut mask, dirty.descriptor_tables, VMCB_CLEAN_DT);
+    clear(&mut mask, dirty.segments, VMCB_CLEAN_SEG);
+    clear(&mut mask, dirty.cr2, VMCB_CLEAN_CR2);
+    clear(&mut mask, dirty.lbr, VMCB_CLEAN_LBR);
+    clear(&mut mask, dirty.avic, VMCB_CLEAN_AVIC);
+    clear(&mut mask, dirty.cet, VMCB_CLEAN_CET);
+    mask
+}
+
+/// First VMRUN after VMCB creation: nothing is clean, because
+/// hardware has never seen this VMCB. Migration restore is the same.
+pub const fn vmcb_first_run_clean_mask() -> u32 {
+    0
+}
+
+/// TLB control values for VMRUN (APM §15.5): do nothing, flush all,
+/// flush this ASID, flush this ASID's guest mappings. A recycled
+/// ASID needs at least flush-by-ASID (the merged ASID policy slice
+/// decides which; this is the encoding).
+pub const SVM_TLB_CTL_NONE: u32 = 0;
+pub const SVM_TLB_CTL_FLUSH_ALL: u32 = 1;
+pub const SVM_TLB_CTL_FLUSH_ASID: u32 = 3;
+pub const SVM_TLB_CTL_FLUSH_ASID_GUEST: u32 = 7;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SvmTlbFlush {
+    None,
+    All,
+    ByAsid,
+    ByAsidGuest,
+}
+
+pub const fn svm_tlb_ctl(flush: SvmTlbFlush) -> u32 {
+    match flush {
+        SvmTlbFlush::None => SVM_TLB_CTL_NONE,
+        SvmTlbFlush::All => SVM_TLB_CTL_FLUSH_ALL,
+        SvmTlbFlush::ByAsid => SVM_TLB_CTL_FLUSH_ASID,
+        SvmTlbFlush::ByAsidGuest => SVM_TLB_CTL_FLUSH_ASID_GUEST,
+    }
+}
+
+/// ASID validity: ASID 0 is the host; guest ASIDs are
+/// 1..=max_asid (Fn8000_000A EBX). Assigning 0 to a guest would run
+/// it in the host TLB namespace.
+pub const fn svm_asid_valid(asid: u32, max_asid: u32) -> bool {
+    asid >= 1 && asid <= max_asid
+}
+
+/// VMCB save-area segment validity for entry: selector, attrib,
+/// limit, base per segment; a null CS or a non-present CS fails
+/// VMRUN with VMEXIT_INVALID. The check names the failing segment.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SvmSegment {
+    pub selector: u16,
+    pub attrib: u16,
+    pub limit: u32,
+    pub base: u64,
+}
+
+pub const SVM_SEG_ATTRIB_PRESENT: u16 = 1 << 7;
+pub const SVM_SEG_ATTRIB_LONG: u16 = 1 << 9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SvmEntrySegmentVerdict {
+    Admit,
+    RefuseCsNotPresent,
+    RefuseCsNull,
+}
+
+pub fn svm_entry_cs_verdict(cs: SvmSegment) -> SvmEntrySegmentVerdict {
+    if cs.selector == 0 {
+        SvmEntrySegmentVerdict::RefuseCsNull
+    } else if cs.attrib & SVM_SEG_ATTRIB_PRESENT == 0 {
+        SvmEntrySegmentVerdict::RefuseCsNotPresent
+    } else {
+        SvmEntrySegmentVerdict::Admit
+    }
+}
+
+#[cfg(test)]
+mod wave3_svm_vmcb_clean_tests {
+    use super::*;
+
+    #[test]
+    fn clean_mask_tracks_dirty() {
+        let clean = vmcb_clean_mask(VmcbDirty::default(), true);
+        assert_eq!(clean, VMCB_CLEAN_ALL);
+        let dirty = VmcbDirty {
+            cr: true,
+            segments: true,
+            ..Default::default()
+        };
+        let mask = vmcb_clean_mask(dirty, true);
+        assert_eq!(mask & VMCB_CLEAN_CR, 0);
+        assert_eq!(mask & VMCB_CLEAN_SEG, 0);
+        assert_ne!(mask & VMCB_CLEAN_ASID, 0);
+        // No hardware support: mask is always 0.
+        assert_eq!(vmcb_clean_mask(VmcbDirty::default(), false), 0);
+        assert_eq!(vmcb_first_run_clean_mask(), 0);
+    }
+
+    #[test]
+    fn tlb_ctl_and_asid() {
+        assert_eq!(svm_tlb_ctl(SvmTlbFlush::ByAsid), 3);
+        assert!(svm_asid_valid(1, 256));
+        assert!(!svm_asid_valid(0, 256));
+        assert!(!svm_asid_valid(257, 256));
+    }
+
+    #[test]
+    fn cs_entry_verdict() {
+        let cs = SvmSegment {
+            selector: 0x10,
+            attrib: SVM_SEG_ATTRIB_PRESENT | SVM_SEG_ATTRIB_LONG,
+            limit: 0xFFFF_FFFF,
+            base: 0,
+        };
+        assert_eq!(svm_entry_cs_verdict(cs), SvmEntrySegmentVerdict::Admit);
+        assert_eq!(
+            svm_entry_cs_verdict(SvmSegment::default()),
+            SvmEntrySegmentVerdict::RefuseCsNull
+        );
+    }
+}
+
+/// SVM entry speculation/preemption decision (#3542): the controls a
+/// VMRUN entry must apply, decided from host capability facts already
+/// decoded in-tree (V_SPEC_CTRL swap, PRED_CMD/IBPB on exit, PAUSE
+/// filter). No control is claimed the host cannot perform: without
+/// V_SPEC_CTRL the guest SPEC_CTRL is not swapped and entry is refused
+/// for a guest that programmed IBRS/STIBP/SSBD, rather than running it
+/// with host speculation settings. Preemption bound: a run slice is
+/// bounded so a spinning guest cannot hold a CPU past the slice; the
+/// bound is a decision input, the timer is the scheduler's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SvmEntryControls {
+    pub v_spec_ctrl: bool,
+    pub ibpb_on_exit: bool,
+    pub pause_filter: bool,
+    /// Max guest run slice before a forced exit, ns; 0 = unbounded
+    /// (refused for untrusted guests by the verdict below).
+    pub run_slice_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SvmEntryVerdict {
+    Admit {
+        swap_spec_ctrl: bool,
+        ibpb_after_exit: bool,
+    },
+    RefuseSpecCtrlUnswappable,
+    RefuseUnboundedRun,
+}
+
+pub fn svm_entry_verdict(
+    controls: SvmEntryControls,
+    guest_spec_ctrl: u64,
+    untrusted: bool,
+) -> SvmEntryVerdict {
+    // SPEC_CTRL IBRS/STIBP/SSBD are bits 0..=2 (vcpu.rs allowlist).
+    if guest_spec_ctrl & 0b111 != 0 && !controls.v_spec_ctrl {
+        return SvmEntryVerdict::RefuseSpecCtrlUnswappable;
+    }
+    if untrusted && controls.run_slice_ns == 0 {
+        return SvmEntryVerdict::RefuseUnboundedRun;
+    }
+    SvmEntryVerdict::Admit {
+        swap_spec_ctrl: controls.v_spec_ctrl,
+        ibpb_after_exit: controls.ibpb_on_exit,
+    }
+}
+
+/// Word-5 feature-intercept gate (#3542): an intercept the host has
+/// not decoded a handler for must not be enabled, and a feature the
+/// guest can observe must be intercepted or honestly absent from
+/// guest CPUID. `decoded`/`guest_visible` are bit masks over the
+/// caller's feature numbering; the verdict names the offending bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeatureInterceptVerdict {
+    Admit,
+    RefuseUndecodedEnabled(u64),
+    RefuseVisibleUnintercepted(u64),
+}
+
+pub const fn feature_intercept_verdict(
+    enabled: u64,
+    decoded: u64,
+    guest_visible: u64,
+) -> FeatureInterceptVerdict {
+    let undecoded = enabled & !decoded;
+    if undecoded != 0 {
+        return FeatureInterceptVerdict::RefuseUndecodedEnabled(undecoded);
+    }
+    let visible = guest_visible & !enabled;
+    if visible != 0 {
+        return FeatureInterceptVerdict::RefuseVisibleUnintercepted(visible);
+    }
+    FeatureInterceptVerdict::Admit
+}
+
+#[cfg(test)]
+mod lane8_svm_tests {
+    use super::*;
+    #[test]
+    fn entry_controls_matrix() {
+        let full = SvmEntryControls {
+            v_spec_ctrl: true,
+            ibpb_on_exit: true,
+            pause_filter: true,
+            run_slice_ns: 10_000_000,
+        };
+        assert_eq!(
+            svm_entry_verdict(full, 0b101, true),
+            SvmEntryVerdict::Admit {
+                swap_spec_ctrl: true,
+                ibpb_after_exit: true
+            }
+        );
+        let no_swap = SvmEntryControls {
+            v_spec_ctrl: false,
+            ..full
+        };
+        assert_eq!(
+            svm_entry_verdict(no_swap, 1, false),
+            SvmEntryVerdict::RefuseSpecCtrlUnswappable
+        );
+        assert!(matches!(
+            svm_entry_verdict(no_swap, 0, false),
+            SvmEntryVerdict::Admit { .. }
+        ));
+        let unbounded = SvmEntryControls {
+            run_slice_ns: 0,
+            ..full
+        };
+        assert_eq!(
+            svm_entry_verdict(unbounded, 0, true),
+            SvmEntryVerdict::RefuseUnboundedRun
+        );
+        assert!(matches!(
+            svm_entry_verdict(unbounded, 0, false),
+            SvmEntryVerdict::Admit { .. }
+        ));
+    }
+    #[test]
+    fn feature_intercept_gate() {
+        assert_eq!(
+            feature_intercept_verdict(0b101, 0b111, 0b101),
+            FeatureInterceptVerdict::Admit
+        );
+        assert_eq!(
+            feature_intercept_verdict(0b1000, 0b111, 0),
+            FeatureInterceptVerdict::RefuseUndecodedEnabled(0b1000)
+        );
+        assert_eq!(
+            feature_intercept_verdict(0b001, 0b111, 0b101),
+            FeatureInterceptVerdict::RefuseVisibleUnintercepted(0b100)
+        );
+    }
+}
+
+/// ASID allocation with generation flush-on-wrap (#3542):
+/// ASIDs are handed out monotonically within a generation;
+/// wrapping forces a full TLB flush decision before reuse, so
+/// a recycled ASID never aliases a live translation. AVIC is
+/// claimed only with AVIC delivery wired -- the capability
+/// decode alone never advertises it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AsidAllocator {
+    pub max_asid: u32,
+    next: u32,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsidAlloc {
+    /// ASID ready to use.
+    Ready(u32),
+    /// Wrapped: flush all ASID translations, then use this.
+    FlushThenUse(u32),
+    /// No ASIDs on this CPU (max 0): refuse entry.
+    Unavailable,
+}
+
+impl AsidAllocator {
+    pub const fn new(max_asid: u32) -> Self {
+        Self {
+            max_asid,
+            next: 1,
+            generation: 0,
+        }
+    }
+    pub fn alloc(&mut self) -> AsidAlloc {
+        if self.max_asid == 0 {
+            return AsidAlloc::Unavailable;
+        }
+        if self.next > self.max_asid {
+            self.next = 1;
+            self.generation = self.generation.wrapping_add(1);
+            let asid = self.next;
+            self.next += 1;
+            return AsidAlloc::FlushThenUse(asid);
+        }
+        let asid = self.next;
+        self.next += 1;
+        AsidAlloc::Ready(asid)
+    }
+}
+
+pub const fn avic_claimable(cap_decoded: bool, delivery_wired: bool) -> bool {
+    cap_decoded && delivery_wired
+}
+
+#[cfg(test)]
+mod asid_tests {
+    use super::*;
+    #[test]
+    fn wrap_flushes_before_reuse() {
+        let mut a = AsidAllocator::new(2);
+        assert_eq!(a.alloc(), AsidAlloc::Ready(1));
+        assert_eq!(a.alloc(), AsidAlloc::Ready(2));
+        assert_eq!(a.alloc(), AsidAlloc::FlushThenUse(1));
+        assert_eq!(a.generation, 1);
+        assert_eq!(AsidAllocator::new(0).alloc(), AsidAlloc::Unavailable);
+        assert!(!avic_claimable(true, false));
+        assert!(avic_claimable(true, true));
+    }
+}

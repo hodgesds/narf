@@ -186,3 +186,152 @@ fn format_line(key: &str, val: u64) -> String {
 pub fn registered_keys() -> Vec<&'static str> {
     CAPACITY.lock().keys().copied().collect()
 }
+
+/// cgroup-v2 `misc` controller capacity accounting (#4117; Linux
+/// kernel/cgroup/misc.c): scalar resources (e.g. `resctrl`-style
+/// counts) with per-resource capacity at the root, `misc.max` per
+/// cgroup, `misc.current`, `misc.events`. A charge is admitted only
+/// if every ancestor has room; the root capacity is the hard ceiling
+/// no child limit can raise.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MiscResourceAccount {
+    pub current: u64,
+    /// `misc.max` for this resource; `None` is `max`.
+    pub max: Option<u64>,
+    pub max_events: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MiscChargeVerdict {
+    Admit,
+    RefuseOverMax { level: usize },
+    RefuseOverCapacity,
+    RefuseUnknownResource,
+}
+
+pub fn misc_charge_verdict(
+    levels_leaf_to_root: &[MiscResourceAccount],
+    amount: u64,
+    root_capacity: Option<u64>,
+    resource_known: bool,
+) -> MiscChargeVerdict {
+    if !resource_known {
+        return MiscChargeVerdict::RefuseUnknownResource;
+    }
+    if let Some(capacity) = root_capacity {
+        let root_current = levels_leaf_to_root.last().map_or(0, |l| l.current);
+        if root_current.saturating_add(amount) > capacity {
+            return MiscChargeVerdict::RefuseOverCapacity;
+        }
+    }
+    for (index, level) in levels_leaf_to_root.iter().enumerate() {
+        if let Some(max) = level.max {
+            if level.current.saturating_add(amount) > max {
+                return MiscChargeVerdict::RefuseOverMax { level: index };
+            }
+        }
+    }
+    MiscChargeVerdict::Admit
+}
+
+/// Parse a `misc.max` / `misc.capacity` line: `<resource> <value|max>`.
+pub fn misc_parse_limit_line(text: &str) -> Option<(&str, Option<u64>)> {
+    let mut fields = text.split_whitespace();
+    let resource = fields.next()?;
+    let value = fields.next()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    if value == "max" {
+        Some((resource, None))
+    } else {
+        Some((resource, Some(value.parse().ok()?)))
+    }
+}
+
+/// Setting `misc.max` below current usage is allowed in Linux (it
+/// blocks new charges, does not evict); setting capacity below the
+/// root's current total is refused `-EBUSY`-shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MiscSetVerdict {
+    Admit,
+    RefuseCapacityBelowCurrent,
+}
+
+pub fn misc_set_capacity_verdict(new_capacity: u64, root_current: u64) -> MiscSetVerdict {
+    if new_capacity < root_current {
+        MiscSetVerdict::RefuseCapacityBelowCurrent
+    } else {
+        MiscSetVerdict::Admit
+    }
+}
+
+impl MiscResourceAccount {
+    pub fn apply_charge(&mut self, amount: u64) {
+        self.current += amount;
+    }
+
+    pub fn apply_uncharge(&mut self, amount: u64) {
+        self.current = self.current.saturating_sub(amount);
+    }
+
+    pub fn note_refusal(&mut self) {
+        self.max_events += 1;
+    }
+}
+
+#[cfg(test)]
+mod wave3_cgroup_misc_tests {
+    use super::*;
+
+    fn acct(current: u64, max: Option<u64>) -> MiscResourceAccount {
+        MiscResourceAccount {
+            current,
+            max,
+            max_events: 0,
+        }
+    }
+
+    #[test]
+    fn charge_walks_ancestors_and_capacity() {
+        let chain = [acct(3, Some(10)), acct(90, Some(100))];
+        assert_eq!(
+            misc_charge_verdict(&chain, 5, Some(1000), true),
+            MiscChargeVerdict::Admit
+        );
+        assert_eq!(
+            misc_charge_verdict(&chain, 11, Some(1000), true),
+            MiscChargeVerdict::RefuseOverMax { level: 0 }
+        );
+        assert_eq!(
+            misc_charge_verdict(&chain, 5, Some(94), true),
+            MiscChargeVerdict::RefuseOverCapacity
+        );
+        assert_eq!(
+            misc_charge_verdict(&chain, 1, None, false),
+            MiscChargeVerdict::RefuseUnknownResource
+        );
+    }
+
+    #[test]
+    fn parse_and_capacity_set() {
+        assert_eq!(misc_parse_limit_line("foo 42"), Some(("foo", Some(42))));
+        assert_eq!(misc_parse_limit_line("foo max"), Some(("foo", None)));
+        assert_eq!(misc_parse_limit_line("foo"), None);
+        assert_eq!(
+            misc_set_capacity_verdict(10, 20),
+            MiscSetVerdict::RefuseCapacityBelowCurrent
+        );
+        assert_eq!(misc_set_capacity_verdict(20, 20), MiscSetVerdict::Admit);
+    }
+
+    #[test]
+    fn accounting_transitions() {
+        let mut account = acct(0, Some(10));
+        account.apply_charge(4);
+        account.apply_uncharge(10);
+        assert_eq!(account.current, 0);
+        account.note_refusal();
+        assert_eq!(account.max_events, 1);
+    }
+}

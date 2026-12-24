@@ -239,6 +239,266 @@ pub fn field_connection(path: &str) -> Option<FieldConnectionInfo> {
         .map(|(_, c)| c.clone())
 }
 
+/// The `AccessAs` attribute in force for a Field unit (ACPICA dsfield.c
+/// `info->attribute` / `info->access_length`): the SMBus or
+/// GenericSerialBus protocol (`AttribByte` = 0x06, `AttribBlock` = 0x0A,
+/// ...) and, for `AttribBytes(n)` / `AttribRawBytes(n)`, the byte count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FieldAccessAttrib {
+    pub attribute: u8,
+    pub access_length: u8,
+}
+
+/// Field path -> `AccessAs` attribute, for units declared after an
+/// `AccessAs` with a nonzero attribute. Kept beside `FIELDS` like
+/// `FIELD_CONNECTIONS`.
+static FIELD_ATTRIBS: IrqSafeSpinLock<Vec<(String, FieldAccessAttrib)>> =
+    IrqSafeSpinLock::new(Vec::new());
+
+/// The `AccessAs` attribute recorded for the Field unit at `path`.
+pub fn field_access_attrib(path: &str) -> Option<FieldAccessAttrib> {
+    FIELD_ATTRIBS
+        .lock()
+        .iter()
+        .find(|(p, _)| p == path)
+        .map(|(_, a)| *a)
+}
+
+/// Bytes in the SMBus field transfer buffer: Status, Length, Data[32]
+/// (ACPICA acconfig.h `ACPI_SMBUS_BUFFER_SIZE`).
+pub const SMBUS_BUFFER_SIZE: usize = 34;
+/// Bytes in the IPMI field transfer buffer: Status, Length, Data[64]
+/// (ACPICA acconfig.h `ACPI_IPMI_BUFFER_SIZE`).
+pub const IPMI_BUFFER_SIZE: usize = 66;
+
+/// One SMBus or IPMI field access, as ACPICA `acpi_ex_read_serial_bus` /
+/// `acpi_ex_write_serial_bus` hand it to the region handler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SerialAccess {
+    /// `true` for a field write (`Store(BUFF, FLD)`).
+    pub write: bool,
+    /// Region offset plus the field's byte offset (ACPICA evregion.c
+    /// `address`): SMBus target address in bits 15..8 and command in
+    /// 7..0; IPMI NetFn in bits 15..8 and command in 7..0.
+    pub address: u64,
+    /// The field's `AccessAs` protocol (SMBus only; IPMI ignores it).
+    pub attrib: FieldAccessAttrib,
+}
+
+/// An SMBus or IPMI OpRegion handler. `buffer` is the whole transfer
+/// buffer (`SMBUS_BUFFER_SIZE` or `IPMI_BUFFER_SIZE` bytes): on a write it
+/// holds the caller's request, and on return it holds the status byte,
+/// length and data that AML reads back. An `Err` aborts the AML
+/// operation, as an ACPICA handler failure does.
+pub type SerialRegionHandler = fn(
+    region: &OpRegionInfo,
+    access: SerialAccess,
+    buffer: &mut [u8],
+) -> Result<(), FieldAccessError>;
+
+static SMBUS_REGION_HANDLER: IrqSafeSpinLock<Option<SerialRegionHandler>> =
+    IrqSafeSpinLock::new(None);
+static IPMI_REGION_HANDLER: IrqSafeSpinLock<Option<SerialRegionHandler>> =
+    IrqSafeSpinLock::new(None);
+
+/// Install the SMBus OpRegion handler (the SMBus host driver does this
+/// once its controller is up).
+pub fn register_smbus_region_handler(handler: SerialRegionHandler) {
+    *SMBUS_REGION_HANDLER.lock() = Some(handler);
+}
+
+/// Install the IPMI OpRegion handler (Linux `acpi_ipmi`; the BMC driver
+/// does this once its system interface answers).
+pub fn register_ipmi_region_handler(handler: SerialRegionHandler) {
+    *IPMI_REGION_HANDLER.lock() = Some(handler);
+}
+
+fn serial_handler(space: RegionSpace) -> Option<(SerialRegionHandler, usize)> {
+    match space {
+        RegionSpace::SmBus => (*SMBUS_REGION_HANDLER.lock()).map(|h| (h, SMBUS_BUFFER_SIZE)),
+        RegionSpace::Ipmi => (*IPMI_REGION_HANDLER.lock()).map(|h| (h, IPMI_BUFFER_SIZE)),
+        _ => None,
+    }
+}
+
+/// SMBus / IPMI field access (ACPICA exserial.c): bypass the byte-unit
+/// field machinery and hand the handler a fixed-size buffer. A read
+/// returns the buffer the handler filled; a write copies the source in
+/// first (truncated or zero-padded to the buffer size) and returns the
+/// same buffer, which the handler updated with status and response.
+/// `None` when the field is not a plain Field of an SMBus or IPMI region
+/// or no handler is installed, so the caller keeps its previous
+/// behaviour (a stub that reads 0).
+fn serial_field_access(
+    field: &FieldInfo,
+    region: &OpRegionInfo,
+    write: Option<&[u8]>,
+) -> Option<Result<Vec<u8>, FieldAccessError>> {
+    if field.index_field.is_some() || field.bank_field.is_some() {
+        return None;
+    }
+    let (handler, size) = serial_handler(region.space)?;
+    let Some(address) = region.offset.checked_add(field.bit_offset / 8) else {
+        return Some(Err(FieldAccessError::Unsupported));
+    };
+    let mut buffer = alloc::vec![0u8; size];
+    if let Some(source) = write {
+        let n = source.len().min(size);
+        buffer[..n].copy_from_slice(&source[..n]);
+    }
+    let access = SerialAccess {
+        write: write.is_some(),
+        address,
+        attrib: field_access_attrib(&field.path).unwrap_or_default(),
+    };
+    Some(handler(region, access, &mut buffer).map(|()| buffer))
+}
+
+/// `true` when `path` is a Field unit of an SMBus or IPMI region with a
+/// handler installed: reads return the transfer buffer, writes need a
+/// Buffer source and give the updated buffer back
+/// (`write_serial_field`).
+pub fn is_serial_field(path: &str) -> bool {
+    let Some(field) = field_for(path) else {
+        return false;
+    };
+    if field.index_field.is_some() || field.bank_field.is_some() {
+        return false;
+    }
+    region_for(&field.region_path).is_some_and(|r| serial_handler(r.space).is_some())
+}
+
+/// Write `data` to an SMBus or IPMI field and return the transfer buffer
+/// as the handler left it (ACPICA `acpi_ex_write_serial_bus`; AML reads it
+/// back with `Store(Store(BUFF, FLD), BUFF)`). `None` when `path` is not
+/// such a field (see `is_serial_field`).
+pub fn write_serial_field(path: &str, data: &[u8]) -> Option<Result<Vec<u8>, FieldAccessError>> {
+    let field = field_for(path)?;
+    let region = region_for(&field.region_path)?;
+    serial_field_access(&field, &region, Some(data))
+}
+
+// ── PCC regions (ACPICA dsfield.c / exfield.c) ──────────────────────────────
+
+/// A PCC OpRegion handler (Linux `acpi_pcc_address_space_handler`).
+/// `buffer` is the region's internal buffer, `region.length` bytes: the
+/// handler sends it to the subspace `region.offset` names and leaves the
+/// platform's answer in it.
+pub type PccRegionHandler =
+    fn(region: &OpRegionInfo, buffer: &mut [u8]) -> Result<(), FieldAccessError>;
+
+static PCC_REGION_HANDLER: IrqSafeSpinLock<Option<PccRegionHandler>> = IrqSafeSpinLock::new(None);
+
+/// Region path -> internal buffer. ACPICA gives each PCC region one
+/// zeroed buffer of the region's length; field reads and writes go to it.
+static PCC_BUFFERS: IrqSafeSpinLock<Vec<(String, Vec<u8>)>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Largest PCC region buffered; PCC regions are a subspace's
+/// communication space, a page or so.
+const PCC_MAX_REGION: u64 = 0x1_0000;
+
+/// Install the PCC OpRegion handler (Linux `acpi_init_pcc`).
+pub fn register_pcc_region_handler(handler: PccRegionHandler) {
+    *PCC_REGION_HANDLER.lock() = Some(handler);
+}
+
+/// ACPICA `MASTER_SUBSPACE_COMMAND`: a write that touches the command
+/// word (bytes 8..=11 after the signature) runs the handler.
+fn pcc_is_command(byte_offset: usize) -> bool {
+    (8..=11).contains(&byte_offset)
+}
+
+/// The region of a plain PCC Field unit.
+fn pcc_region(field: &FieldInfo) -> Option<OpRegionInfo> {
+    if field.index_field.is_some() || field.bank_field.is_some() {
+        return None;
+    }
+    region_for(&field.region_path).filter(|r| r.space == RegionSpace::Pcc)
+}
+
+/// Byte offset and byte length of a PCC field: ACPICA uses the field's
+/// base byte offset and its bit length rounded up to bytes.
+fn pcc_span(field: &FieldInfo) -> (usize, usize) {
+    (
+        (field.bit_offset / 8) as usize,
+        field.bit_length.div_ceil(8) as usize,
+    )
+}
+
+/// Run `f` on the region's internal buffer, creating it on first use.
+fn with_pcc_buffer<R>(
+    region: &OpRegionInfo,
+    f: impl FnOnce(&mut Vec<u8>) -> R,
+) -> Result<R, FieldAccessError> {
+    if region.length == 0 || region.length > PCC_MAX_REGION {
+        return Err(FieldAccessError::Unsupported);
+    }
+    let mut buffers = PCC_BUFFERS.lock();
+    let i = match buffers.iter().position(|(p, _)| *p == region.path) {
+        Some(i) => i,
+        None => {
+            buffers.push((
+                region.path.clone(),
+                alloc::vec![0u8; region.length as usize],
+            ));
+            buffers.len() - 1
+        }
+    };
+    Ok(f(&mut buffers[i].1))
+}
+
+/// `true` when `path` is a plain Field unit of a PCC region.
+pub fn is_pcc_field(path: &str) -> bool {
+    field_for(path).is_some_and(|f| pcc_region(&f).is_some())
+}
+
+/// Read a PCC field from the internal buffer (no handler call). `None`
+/// when `path` is not a PCC field.
+pub fn read_pcc_field(path: &str) -> Option<Result<Vec<u8>, FieldAccessError>> {
+    let field = field_for(path)?;
+    let region = pcc_region(&field)?;
+    let (off, len) = pcc_span(&field);
+    Some(
+        with_pcc_buffer(&region, |buf| buf.get(off..off + len).map(<[u8]>::to_vec))
+            .and_then(|b| b.ok_or(FieldAccessError::Unsupported)),
+    )
+}
+
+/// Write a PCC field into the internal buffer; a write to the command
+/// word then hands the whole buffer to the PCC handler and keeps what
+/// it returns. `data` is cut or zero-extended to the field's length.
+/// With no handler installed the write is only buffered.
+pub fn write_pcc_field(path: &str, data: &[u8]) -> Option<Result<(), FieldAccessError>> {
+    let field = field_for(path)?;
+    let region = pcc_region(&field)?;
+    Some(pcc_write(&field, &region, data))
+}
+
+fn pcc_write(
+    field: &FieldInfo,
+    region: &OpRegionInfo,
+    data: &[u8],
+) -> Result<(), FieldAccessError> {
+    let (off, len) = pcc_span(field);
+    let snapshot = with_pcc_buffer(region, |buf| {
+        let dst = buf.get_mut(off..off + len)?;
+        dst.fill(0);
+        let n = data.len().min(len);
+        dst[..n].copy_from_slice(&data[..n]);
+        Some(buf.clone())
+    })?
+    .ok_or(FieldAccessError::Unsupported)?;
+    if !pcc_is_command(off) {
+        return Ok(());
+    }
+    let Some(handler) = *PCC_REGION_HANDLER.lock() else {
+        return Ok(());
+    };
+    let mut buffer = snapshot;
+    handler(region, &mut buffer)?;
+    with_pcc_buffer(region, |buf| *buf = buffer)
+}
+
 /// Lengths of the region tables, for taking back a failed table load.
 #[derive(Debug)]
 pub(crate) struct RegionMark {
@@ -264,6 +524,14 @@ pub(crate) fn region_rollback(mark: RegionMark) {
     FIELD_CONNECTIONS
         .lock()
         .retain(|(path, _)| fields.iter().any(|f| f.path == *path));
+    FIELD_ATTRIBS
+        .lock()
+        .retain(|(path, _)| fields.iter().any(|f| f.path == *path));
+    drop(fields);
+    let regions = REGIONS.lock();
+    PCC_BUFFERS
+        .lock()
+        .retain(|(path, _)| regions.iter().any(|r| r.path == *path));
 }
 
 // ── Registration ──────────────────────────────────────────────────────────────
@@ -1215,6 +1483,24 @@ pub const MAX_FIELD_VALUE_BYTES: usize = 64 * 1024;
 /// bits cleared. The existing scalar API continues to reject wide fields.
 pub fn read_field_value(path: &str) -> Result<crate::Value, FieldAccessError> {
     let field = field_for(path).ok_or(FieldAccessError::NoField)?;
+    // ACPICA exfield.c: a PCC field reads the internal buffer, as an
+    // Integer when it fits in one.
+    if let Some(bytes) = read_pcc_field(path) {
+        let bytes = bytes?;
+        if bytes.len() <= 8 {
+            let v = bytes
+                .iter()
+                .enumerate()
+                .fold(0u64, |v, (i, b)| v | (u64::from(*b) << (i * 8)));
+            return Ok(crate::Value::Integer(v));
+        }
+        return Ok(crate::Value::Buffer(bytes));
+    }
+    if let Some(region) = region_for(&field.region_path) {
+        if let Some(result) = serial_field_access(&field, &region, None) {
+            return result.map(crate::Value::Buffer);
+        }
+    }
     if field.bit_length <= 64 {
         return read_field(path).map(crate::Value::Integer);
     }
@@ -1387,6 +1673,14 @@ pub fn write_field(path: &str, value: u64) -> Result<(), FieldAccessError> {
         let _ = write_field(&bf.bank_reg_path, bf.bank_value);
     }
     let region = region_for(&fi.region_path).ok_or(FieldAccessError::NoRegion)?;
+    if region.space == RegionSpace::Pcc && fi.bank_field.is_none() {
+        return pcc_write(&fi, &region, &value.to_le_bytes());
+    }
+    // ACPICA exserial.c: an SMBus/IPMI field takes only a Buffer
+    // (`write_serial_field`); an Integer source is an operand-type error.
+    if serial_handler(region.space).is_some() && fi.bank_field.is_none() {
+        return Err(FieldAccessError::Unsupported);
+    }
     if let Some(result) = gpio_field_access(&fi, &region, Some(value)) {
         return result.map(|_| ());
     }
@@ -1781,6 +2075,8 @@ pub fn __reset_for_test() {
     FIELDS.lock().clear();
     DEFERRED_REGIONS.lock().clear();
     FIELD_CONNECTIONS.lock().clear();
+    FIELD_ATTRIBS.lock().clear();
+    PCC_BUFFERS.lock().clear();
 }
 
 // ── AML parse helpers (pub(crate)) ────────────────────────────────────────────
@@ -1994,6 +2290,8 @@ fn parse_field_list_full(
     // Connection() in force and the next unit's index after it.
     let mut connection: Option<FieldConnection> = None;
     let mut pin_index: u16 = 0;
+    // AccessAs attribute in force (ACPICA dsfield.c `info->attribute`).
+    let mut attrib = FieldAccessAttrib::default();
 
     while p.pos < pkg_end {
         let tag = p.read_u8()?;
@@ -2049,6 +2347,11 @@ fn parse_field_list_full(
                     ));
                 }
                 pin_index = pin_index.saturating_add(1);
+                if attrib != FieldAccessAttrib::default() {
+                    let mut table = FIELD_ATTRIBS.lock();
+                    table.retain(|(p, _)| *p != field_path);
+                    table.push((field_path.clone(), attrib));
+                }
                 register_field(FieldInfo {
                     path: field_path,
                     region_path: alloc::string::String::from(region_path),
@@ -2075,7 +2378,12 @@ fn parse_field_list_full(
             // update rule (we keep the list-level update_rule).
             0x01 => {
                 let access_byte = p.read_u8()?;
-                let _attrib = p.read_u8()?; // AccessAttrib (serial-bus buf size hints)
+                // AccessAttrib: the SMBus/GenericSerialBus protocol
+                // (ACPICA psargs.c / dsfield.c `info->attribute`).
+                attrib = FieldAccessAttrib {
+                    attribute: p.read_u8()?,
+                    access_length: 0,
+                };
                 access_kind = access_byte & 0x0F;
             }
             // ConnectField: 0x02 + (NameString | BufferData), ACPI
@@ -2097,8 +2405,10 @@ fn parse_field_list_full(
             // ExtendedAccessField: 0x03 + AccessType + AccessAttrib + AccessLength.
             0x03 => {
                 let access_byte = p.read_u8()?;
-                let _attrib = p.read_u8()?;
-                let _access_len = p.read_u8()?;
+                attrib = FieldAccessAttrib {
+                    attribute: p.read_u8()?,
+                    access_length: p.read_u8()?,
+                };
                 access_kind = access_byte & 0x0F;
             }
             // Anything else: bail gracefully.
@@ -2123,3 +2433,10 @@ mod value_tests;
 #[cfg(feature = "kernel-test")]
 #[path = "oregion_gpio_tests.rs"]
 mod gpio_tests;
+
+#[cfg(feature = "kernel-test")]
+#[path = "oregion_pcc_tests.rs"]
+mod pcc_tests;
+#[cfg(feature = "kernel-test")]
+#[path = "oregion_serial_tests.rs"]
+mod serial_tests;

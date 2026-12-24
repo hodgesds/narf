@@ -63,9 +63,13 @@ use narf_driver_macros::narf_driver;
 // `crate::watchdog_work` references resolve unchanged in both builds.
 pub(crate) use platform::{firmware_asset, future_heap, watchdog_work};
 
+pub mod rtl8192de_lps_plan;
+pub mod rtl8192de_lps_wake;
 pub mod rtl8xxxu;
 
 pub mod rtlwifi;
+pub mod rtlwifi_monitor_channel;
+pub mod rtlwifi_monitor_iftype;
 
 /// The module build's netdev and wiphy, which either driver's station
 /// publishes through; the platform forwards the drivers' kernel calls here.
@@ -80,7 +84,7 @@ narf_driver! {
         author: "narf",
         description: "Legacy Realtek Wi-Fi (rtl8xxxu USB + rtlwifi PCIe)",
         target_domain: "net",
-        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read",
+        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read,Rng:Read",
     },
     register: do_register,
 }

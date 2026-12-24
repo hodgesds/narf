@@ -41,6 +41,80 @@ kernel_test_in!(
     smoke_evdev_lifecycle_observer_can_query_router
 );
 
+/// Tracker #3723: the input core tracks current key/switch/
+/// sound/abs/MT-slot state for EVIOCGKEY/GSW/GSND/GABS/
+/// GMTSLOTS — a held key, closed lid, live contact and axis
+/// value must read back, and releases must clear them.
+fn smoke_evdev_device_state_tracks_events() -> TestResult {
+    use crate::evdev::{DeviceCaps, EvdevEvent, EventType, Router};
+    let router = Router::new();
+    let mut caps = DeviceCaps::new();
+    caps.add_key(30); // KEY_A
+    caps.add_sw(crate::sw::SW_LID);
+    caps.add_abs_info(
+        crate::abs::ABS_MT_SLOT,
+        crate::AxisInfo {
+            min: 0,
+            max: 4,
+            fuzz: 0,
+            flat: 0,
+            res: 0,
+        },
+    );
+    if !caps.has(EventType::Sw, crate::sw::SW_LID) {
+        return TestResult::Fail("add_sw must declare EV_SW cap");
+    }
+    let (id, node) = router.register_device(caps);
+    let ev = |type_, code, value| EvdevEvent {
+        time: 0,
+        type_,
+        code,
+        value,
+    };
+    node.dispatch(ev(EventType::Key, 30, 1));
+    node.dispatch(ev(EventType::Key, 30, 2)); // autorepeat: still held
+    node.dispatch(ev(EventType::Sw, crate::sw::SW_LID, 1));
+    node.dispatch(ev(EventType::Abs, crate::abs::ABS_X, 1234));
+    node.dispatch(ev(EventType::Abs, crate::abs::ABS_MT_SLOT, 2));
+    node.dispatch(ev(EventType::Abs, crate::abs::ABS_MT_TRACKING_ID, 77));
+    node.dispatch(ev(EventType::Abs, crate::abs::ABS_MT_POSITION_X, 500));
+    let st = match router.device_state(id) {
+        Some(st) => st,
+        None => return TestResult::Fail("device_state missing"),
+    };
+    if !st.key.get(30) || !st.sw.get(crate::sw::SW_LID) {
+        return TestResult::Fail("held key / closed lid must read back");
+    }
+    if st.abs[crate::abs::ABS_X as usize] != 1234 {
+        return TestResult::Fail("ABS_X value must read back");
+    }
+    match st.mt_slot_values(crate::abs::ABS_MT_TRACKING_ID, 5) {
+        Some(v) if v == [-1, -1, 77, -1, -1] => {}
+        _ => return TestResult::Fail("MT tracking ids per slot wrong"),
+    }
+    match st.mt_slot_values(crate::abs::ABS_MT_POSITION_X, 5) {
+        Some(v) if v[2] == 500 => {}
+        _ => return TestResult::Fail("MT position per slot wrong"),
+    }
+    if st.mt_slot_values(crate::abs::ABS_X, 5).is_some() {
+        return TestResult::Fail("non-MT axis must refuse GMTSLOTS");
+    }
+    node.dispatch(ev(EventType::Key, 30, 0));
+    node.dispatch(ev(EventType::Sw, crate::sw::SW_LID, 0));
+    node.dispatch(ev(EventType::Abs, crate::abs::ABS_MT_TRACKING_ID, -1));
+    let st = node.device_state();
+    if st.key.get(30) || st.sw.get(crate::sw::SW_LID) {
+        return TestResult::Fail("release/open must clear state");
+    }
+    match st.mt_slot_values(crate::abs::ABS_MT_TRACKING_ID, 5) {
+        Some(v) if v.iter().all(|t| *t == -1) => {}
+        _ => return TestResult::Fail("contact release must clear tracking id"),
+    }
+    router.unregister_device(id);
+    TestResult::Pass
+}
+kernel_test_in!("input/evdev", smoke_evdev_device_state_tracks_events);
+
 fn smoke_input_ring_push_pop_round_trip() -> TestResult {
     use crate::{EventRing, InputEvent, KeyCode, KeyEvent, Modifiers};
     let r = EventRing::new(4);
@@ -1017,6 +1091,7 @@ fn smoke_evdev_mt_frame_two_contacts_and_release() -> TestResult {
         y,
         pressure: None,
         touch_major: None,
+        touch_minor: None,
         distance: None,
         tool_type: None,
     };
@@ -1120,6 +1195,7 @@ fn smoke_evdev_mt_primary_is_oldest_contact() -> TestResult {
         y,
         pressure: None,
         touch_major: None,
+        touch_minor: None,
         distance: None,
         tool_type: None,
     };
@@ -1214,6 +1290,7 @@ fn smoke_evdev_mt_primary_survives_trkid_wrap() -> TestResult {
         y,
         pressure: None,
         touch_major: None,
+        touch_minor: None,
         distance: None,
         tool_type: None,
     };
@@ -1307,6 +1384,7 @@ fn smoke_evdev_mt_frame_tail_overrides() -> TestResult {
         y,
         pressure: None,
         touch_major: None,
+        touch_minor: None,
         distance: None,
         tool_type: None,
     };
@@ -1334,6 +1412,7 @@ fn smoke_evdev_mt_frame_tail_overrides() -> TestResult {
             tool_finger_count: Some(3),
             touch: Some(true),
             primary: Some((300, 400)),
+            extra_buttons: None,
         }),
     );
     if n == 0 || state.active_contacts() != 2 {
@@ -1372,6 +1451,7 @@ fn smoke_evdev_mt_frame_tail_overrides() -> TestResult {
             tool_finger_count: Some(3),
             touch: Some(false),
             primary: Some((300, 400)),
+            extra_buttons: None,
         }),
     );
     if n != 1 {
@@ -1406,6 +1486,7 @@ fn smoke_evdev_mt_frame_tail_overrides() -> TestResult {
             tool_finger_count: Some(0),
             touch: Some(false),
             primary: None,
+            extra_buttons: None,
         }),
     );
     let events = drain(&reader);
@@ -1428,6 +1509,62 @@ fn smoke_evdev_mt_frame_tail_overrides() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("input/evdev", smoke_evdev_mt_frame_tail_overrides);
+
+// F$30 extra buttons ride the frame tail (issue #4139): edges
+// only, only for declared keys, inside the frame's one SYN.
+fn smoke_evdev_mt_frame_tail_extra_buttons() -> TestResult {
+    use crate::evdev::{key, DeviceCaps, EvdevEvent, EventType, MtEvdevState, MtFrameTail, ROUTER};
+    let mut caps = DeviceCaps::new();
+    caps.add_key(key::BTN_SIDE);
+    caps.add_key(key::BTN_FORWARD);
+    let (id, node) = ROUTER.register_device(caps);
+    let reader = ROUTER.open_reader(id).expect("reader");
+    let mut state = MtEvdevState::new(1);
+    let tail = |extra| {
+        Some(MtFrameTail {
+            extra_buttons: Some(extra),
+            ..Default::default()
+        })
+    };
+    let _ =
+        state.dispatch_frame_with_tail(&node, &[], false, false, false, tail([true, true, false]));
+    let mut events = alloc::vec::Vec::new();
+    while let Some(ev) = reader.poll_event() {
+        events.push(ev);
+    }
+    let has = |events: &[EvdevEvent], code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == EventType::Key && e.code == code && e.value == value)
+    };
+    if !has(&events, key::BTN_SIDE, 1)
+        || has(&events, key::BTN_EXTRA, 1)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("extra buttons must emit declared edges in one SYN");
+    }
+    // Held state is silent; release emits the falling edge.
+    let n =
+        state.dispatch_frame_with_tail(&node, &[], false, false, false, tail([true, true, false]));
+    if n != 0 {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("held extra buttons must not re-report");
+    }
+    let _ =
+        state.dispatch_frame_with_tail(&node, &[], false, false, false, tail([false, false, true]));
+    events.clear();
+    while let Some(ev) = reader.poll_event() {
+        events.push(ev);
+    }
+    if !has(&events, key::BTN_SIDE, 0) || !has(&events, key::BTN_FORWARD, 1) {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("extra button release/press edges missing");
+    }
+    ROUTER.unregister_device(id);
+    TestResult::Pass
+}
+kernel_test_in!("input/evdev", smoke_evdev_mt_frame_tail_extra_buttons);
 
 // ── 4f. MT tool type: reported on down / on change, only when declared ────────
 
@@ -1456,6 +1593,7 @@ fn smoke_evdev_mt_tool_type_reported_when_declared() -> TestResult {
         y,
         pressure: None,
         touch_major: None,
+        touch_minor: None,
         distance: None,
         tool_type,
     };
@@ -2151,7 +2289,20 @@ fn smoke_input_evdev_lock_keys_toggle_leds() -> TestResult {
 
     // Press toggles on; release does not; autorepeat does not;
     // a second press toggles off.
+    let Some(reader) = ROUTER.open_reader(id) else {
+        return TestResult::Fail("the device does not open");
+    };
     node.dispatch(key_ev(key::KEY_CAPSLOCK, 1));
+    let told = [reader.poll_event(), reader.poll_event()]
+        .map(|ev| ev.map(|ev| (ev.type_, ev.code, ev.value)));
+    if told
+        != [
+            Some((EventType::Key, key::KEY_CAPSLOCK, 1)),
+            Some((EventType::Led, led::LED_CAPSL, 1)),
+        ]
+    {
+        return TestResult::Fail("clients are told of the key and its LED");
+    }
     if node.led_state() != (1 << led::LED_CAPSL) {
         return TestResult::Fail("CapsLock press did not light LED_CAPSL");
     }
@@ -2359,6 +2510,7 @@ fn smoke_input_prop_codes_match_linux() -> TestResult {
         (prop::TOPBUTTONPAD, 0x04),
         (prop::POINTING_STICK, 0x05),
         (prop::ACCELEROMETER, 0x06),
+        (prop::PRESSUREPAD, 0x07),
     ];
     for (i, (got, want)) in codes.iter().enumerate() {
         if got != want {

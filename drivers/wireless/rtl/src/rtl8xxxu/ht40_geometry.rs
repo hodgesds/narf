@@ -73,13 +73,20 @@ impl Geometry {
             return Err(Error::Policy);
         }
         let (lower, upper) = self.occupied_mhz();
+        // AUTO_BW span admission (#4073).
+        if !domain.allows_bandwidth(lower, upper, 40) {
+            return Err(Error::Policy);
+        }
         let mut ceiling = None;
         for rule in &domain.rules {
             if rule.freq_start_mhz < upper && rule.freq_end_mhz > lower {
-                if rule.freq_start_mhz > lower
-                    || rule.freq_end_mhz < upper
-                    || rule.max_bandwidth_mhz < 40
-                    || !rule.flags.is_empty()
+                // AUTO_BW/NO_160MHZ shape bandwidth (judged by the
+                // shared span test, #4073); any other flag refuses.
+                if rule.flags.bits()
+                    & !(narf_wireless::reg::RegFlags::AUTO_BW
+                        | narf_wireless::reg::RegFlags::NO_160MHZ)
+                        .bits()
+                    != 0
                 {
                     return Err(Error::Policy);
                 }

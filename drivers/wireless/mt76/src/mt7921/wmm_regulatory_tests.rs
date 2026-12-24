@@ -27,6 +27,7 @@ fn permission(flags: RegFlags) -> Option<TxPermission> {
                 max_bandwidth_mhz: 40,
                 max_power_dbm: 20,
                 flags,
+                dfs_cac_ms: 0,
             }],
         },
         6,

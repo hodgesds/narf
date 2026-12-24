@@ -47,7 +47,7 @@ use super::*;
 ///     reinterpreting the sign bit as an enormous positive delay — a timer
 ///     that silently never fires instead of an EINVAL at the call.
 pub(crate) fn sys_timerfd_settime(ctx: &mut dyn TrapContext) {
-    use crate::io_mux::TFD_SETTIME_FLAGS;
+    use crate::io_mux::{TFD_SETTIME_FLAGS, TFD_TIMER_ABSTIME};
     const NSEC_PER_SEC: i64 = 1_000_000_000;
 
     /// `include/linux/time64.h::timespec64_valid`:
@@ -120,6 +120,13 @@ pub(crate) fn sys_timerfd_settime(ctx: &mut dyn TrapContext) {
     let value_total = (value_sec as u64)
         .saturating_mul(1_000_000_000)
         .saturating_add(value_ns as u64);
+    // `timerfd_setup`: an absolute time is one in the caller's time namespace.
+    // 0 disarms, so a time that has passed is not that.
+    let value_total = match value_total {
+        0 => 0,
+        value if flags & TFD_TIMER_ABSTIME != 0 => tfd.time_to_host(value).max(1),
+        value => value,
+    };
     // `old` is snapshotted inside do_timerfd_settime BEFORE timerfd_setup
     // re-arms, but the `otmr` copy-out happens in the SYSCALL wrapper AFTER
     // do_timerfd_settime has already returned — so a faulting `otmr` reports

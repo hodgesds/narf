@@ -111,6 +111,8 @@ const SMBHSTSTS_INTR: u8 = 1 << 1;
 const SMBHSTSTS_HOST_BUSY: u8 = 1 << 0;
 
 const SMBHSTCNT_START: u8 = 1 << 6;
+/// SMBHSTCNT size field for Quick (Linux `I801_QUICK`).
+const I801_QUICK: u8 = 0x00;
 const I801_BYTE: u8 = 0x04;
 const I801_BYTE_DATA: u8 = 0x08;
 const I801_WORD_DATA: u8 = 0x0C;
@@ -131,6 +133,13 @@ pub(crate) fn plan_write(data: &[u8]) -> Option<(u8, Option<u8>, Option<u8>, u8)
         [cmd, lo, hi] => Some((*cmd, Some(*lo), Some(*hi), I801_WORD_DATA)),
         _ => None,
     }
+}
+
+/// Register programming for Quick: `(SMBHSTADD, SMBHSTCNT size
+/// field)` — the address R/W bit is the only payload (Linux
+/// `i801_access` I2C_SMBUS_QUICK).
+pub(crate) fn plan_quick(addr: u8, read: bool) -> (u8, u8) {
+    ((addr << 1) | u8::from(read), I801_QUICK)
 }
 
 #[derive(Debug)]
@@ -225,11 +234,47 @@ impl I2cBus for I801Smbus {
     /// byte (`Read[1]`), byte-data read/write (`Write[1]+Read[1]`,
     /// `Write[2]`) and word-data read/write (`Write[1]+Read[2]`,
     /// `Write[3]`). Not raw I2C: this host runs SMBus protocols only.
-    /// Quick and block sizes remain unimplemented (Linux `i801`
-    /// runs both, block via the block buffer / E32B).
+    /// Block sizes remain unimplemented (Linux `i801` runs
+    /// them via the block buffer / E32B); Quick is native in
+    /// [`I2cBus::smbus_xfer`] below.
     fn functionality(&self) -> crate::smbus::I2cFunc {
         use crate::smbus::I2cFunc;
-        I2cFunc::SMBUS_READ_BYTE | I2cFunc::SMBUS_BYTE_DATA | I2cFunc::SMBUS_WORD_DATA
+        I2cFunc::SMBUS_QUICK
+            | I2cFunc::SMBUS_READ_BYTE
+            | I2cFunc::SMBUS_BYTE_DATA
+            | I2cFunc::SMBUS_WORD_DATA
+    }
+
+    async fn smbus_xfer(&self, addr: u8, op: crate::smbus::SmbusOp<'_>) -> Result<(), I2cError> {
+        // Quick has no I2cOp encoding, so the emulated path
+        // refuses it; run it natively (size field 0, R/W bit
+        // is the payload). Everything else keeps the
+        // emulated mapping onto `transfer`.
+        let crate::smbus::SmbusOp::Quick { read } = op else {
+            return crate::smbus::emulate(self, addr, op).await;
+        };
+        if !self.enabled.load(Ordering::Acquire) {
+            return Err(I2cError::BadHardware);
+        }
+        let _bus_guard = self.bus.lock().await;
+        self.wait_ready().await?;
+        // SAFETY: MMIO access is valid
+        unsafe {
+            self.write8(
+                SMBHSTSTS,
+                SMBHSTSTS_INTR | SMBHSTSTS_DEV_ERR | SMBHSTSTS_BUS_ERR | SMBHSTSTS_FAILED,
+            );
+            let (add, size) = plan_quick(addr, read);
+            self.write8(SMBHSTADD, add);
+            self.write8(SMBHSTCNT, size | SMBHSTCNT_START);
+        }
+        self.wait_intr().await?;
+        self.check_status()?;
+        // SAFETY: MMIO access is valid
+        unsafe {
+            self.write8(SMBHSTSTS, SMBHSTSTS_INTR);
+        }
+        Ok(())
     }
 
     async fn transfer(&self, addr: u8, ops: &mut [I2cOp<'_>]) -> Result<(), I2cError> {

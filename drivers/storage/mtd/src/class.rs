@@ -70,6 +70,21 @@ pub fn set_publishing(on: bool) {
     PUBLISHING.store(on, Ordering::Release);
 }
 
+/// Whether registry changes reach `/sys` (false under a test
+/// fixture).
+pub(crate) fn publishing() -> bool {
+    PUBLISHING.load(Ordering::Acquire)
+}
+
+/// The `mtdN/` class device directory of a published `mtd`.
+pub(crate) fn device_dir(mtd: &Arc<MtdInfo>) -> Option<Arc<Kobject>> {
+    PUBLISHED
+        .lock()
+        .iter()
+        .find(|p| Arc::ptr_eq(&p.mtd, mtd))
+        .map(|p| p.dir.clone())
+}
+
 struct Published {
     mtd: Arc<MtdInfo>,
     index: u32,
@@ -83,7 +98,7 @@ struct Published {
 
 static PUBLISHED: IrqSafeSpinLock<Vec<Published>> = IrqSafeSpinLock::new(Vec::new());
 
-fn sys_child(path: &[&str]) -> Arc<Kobject> {
+pub(crate) fn sys_child(path: &[&str]) -> Arc<Kobject> {
     let mut k = get_root();
     for c in path {
         k = get_or_create_child(&k, c);
@@ -104,7 +119,7 @@ pub fn relative_link(from: &str, to: &str) -> String {
 }
 
 /// The `/sys/devices/` directory at `parent`, when it exists.
-fn parent_device(parent: Option<&str>) -> Option<Arc<Kobject>> {
+pub(crate) fn parent_device(parent: Option<&str>) -> Option<Arc<Kobject>> {
     let mut k = sys_child(&["devices"]);
     for c in parent?.split('/').filter(|c| !c.is_empty()) {
         k = k.get_child(c)?;

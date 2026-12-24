@@ -52,10 +52,12 @@
 //!   events, the match/complete notifications reported as results and
 //!   stops.
 //! - **monitor** (`module/monitor.rs`) — `monitor_device.rs`'s down-only
-//!   role switch and channel, and on administrative UP the receive-only
-//!   `monitor_session` listener with its captures published to AF_PACKET.
+//!   role switch and channel, and on administrative UP the
+//!   `monitor_session` listener with its captures published to AF_PACKET
+//!   and, when its emission program is installed, radiotap injection
+//!   through the KABI monitor-TX hook onto the monitor station queue.
 //!
-//! Not carried (built-in only): AP, P2P, monitor injection and virtual
+//! Not carried (built-in only): AP, P2P and virtual
 //! interfaces; the scheduled scan beside an association; MLO (the v2
 //! `CONNECT` has no MLO request); checksum offload (the bridge carries no
 //! frame metadata); BIOS SAR/PPAG (`module/platform_power.rs`).
@@ -1881,9 +1883,10 @@ impl Radio {
         state.monitor = None;
     }
 
-    /// `Device::monitor_start_locked`, receive-only: restart a stopped
-    /// transport, run the listener's firmware sequence, and only after its
-    /// receipts begin the capture.
+    /// `Device::monitor_start_locked`: restart a stopped transport, run
+    /// the listener's firmware sequence (with the injection emission
+    /// program when policy and MCC permit, as built in), and only after
+    /// its receipts begin the capture and register the injection hook.
     async fn monitor_start(&self, state: &mut State) {
         let Some(plan) = self
             .monitor
@@ -1898,7 +1901,12 @@ impl Radio {
             return;
         }
         let result = crate::future_heap::build(|| {
-            monitor_session::Session::start_listener(&mut state.hardware, plan, self.mac, None)
+            monitor_session::Session::start_listener(
+                &mut state.hardware,
+                plan,
+                self.mac,
+                Some((&self.policy, self.tx_chains)),
+            )
         })
         .await;
         let Ok(session) = result else {
@@ -1907,7 +1915,10 @@ impl Radio {
             let _ = self.stop_locked(state).await;
             return;
         };
-        if !self.monitor.begin() {
+        if !self
+            .monitor
+            .begin(session.injector.is_some(), monitor_tx_callback)
+        {
             let _ = self.stop_locked(state).await;
             return;
         }
@@ -1965,7 +1976,17 @@ impl Radio {
                     };
                     frames.extend(frame);
                 }
-                Some(frames)
+                // Drain buffered injections onto the monitor station
+                // queue, as the built-in pump does; a failed transport
+                // stops the listener.
+                match monitor_session::drain_injection(
+                    &self.monitor.inject_queue,
+                    hardware,
+                    session,
+                ) {
+                    Ok(()) => Some(frames),
+                    Err(_) => None,
+                }
             }
         };
         match frames.map(|frames| self.monitor.publish(frames)) {
@@ -2010,6 +2031,21 @@ fn queue_ethernet(
 }
 
 /// Netif TX: the stack hands one Ethernet frame (borrowed for this call).
+/// The KABI monitor-TX hook (`ieee80211_monitor_start_xmit`): buffer one
+/// radiotap frame for the current capture generation; the service step
+/// drains it onto the monitor station queue.
+extern "C" fn monitor_tx_callback(_dev: u64, frame: *const u8, len: usize) -> i32 {
+    let Some(radio) = radio() else {
+        return ENODEV;
+    };
+    if frame.is_null() || len == 0 {
+        return EINVAL;
+    }
+    // SAFETY: the kernel lends `len` readable bytes for the call.
+    let bytes = unsafe { core::slice::from_raw_parts(frame, len) };
+    radio.monitor.inject_frame(bytes)
+}
+
 extern "C" fn tx_callback(_dev: u64, frame: *const u8, len: usize) -> i32 {
     let Some(radio) = radio() else {
         return ENODEV;

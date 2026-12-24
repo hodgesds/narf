@@ -593,6 +593,24 @@ pub unsafe fn parse_srat(rsdp_phys: PhysAddr) -> Result<u32, AcpiError> {
                     count += 1;
                 }
             }
+            3 if entry.len() >= 20 => {
+                // Type 3: GICC affinity (ACPI 6.5 Table 5.35, the
+                // aarch64 SRAT CPU entry): [2..6] proximity domain,
+                // [6..10] ACPI processor UID (the MADT GICC UID),
+                // [10..14] flags. Keyed by UID in CPU_NODE, as the
+                // x86 entries are keyed by APIC ID; the aarch64 boot
+                // arm numbers logical CPUs in GICC order and QEMU /
+                // SBSA firmware assign UID == that order.
+                let proximity = u32::from_le_bytes([entry[2], entry[3], entry[4], entry[5]]);
+                let uid = u32::from_le_bytes([entry[6], entry[7], entry[8], entry[9]]);
+                let flags = u32::from_le_bytes([entry[10], entry[11], entry[12], entry[13]]);
+                if flags & 1 != 0 && (uid as usize) < MAX_CPUS {
+                    let node = pxm_to_node(proximity).unwrap_or(0);
+                    CPU_NODE[uid as usize].store(node, Ordering::Release);
+                    node_seen[node as usize] = true;
+                    count += 1;
+                }
+            }
             _ => {}
         }
 
@@ -757,22 +775,56 @@ pub fn boot_cpu_apic_id_from_cpuid() -> u32 {
     unsafe { core::arch::x86_64::__cpuid(1) }.ebx >> 24
 }
 
-/// Rebuild [`CPU_APIC_IDS`] from the enabled entries of [`APIC_IDS`]
-/// (`count` of them): `bsp` first when it is listed, the rest ascending.
-fn build_cpu_map(count: usize, bsp: Option<u32>) {
-    let mut ids = [u32::MAX; MAX_CPUS];
-    let n = count.min(MAX_CPUS);
-    for (i, slot) in ids.iter_mut().enumerate().take(n) {
-        *slot = APIC_IDS[i].load(Ordering::Acquire);
+/// Order MADT APIC IDs into logical CPU order, in place; returns
+/// the number of logical CPUs. Pure, so the kexec case is testable
+/// without touching the live map: after a Linux kexec the running
+/// boot CPU is whichever CPU purgatory ran on, not necessarily the
+/// lowest APIC ID or MADT entry 0. That CPU must be logical 0
+/// (every per-CPU structure keys the boot CPU there) and every
+/// other enabled processor — MADT entry 0 included — must still
+/// get a dense logical id so `start_aps` can bring it up as an AP
+/// (#4158 slice 1). The rest follow in ascending APIC-ID order,
+/// matching Linux's `x86_cpu_to_apicid` assignment closely enough
+/// that a firmware boot and a kexec boot of the same machine
+/// differ only in which CPU is logical 0.
+///
+/// Duplicate APIC IDs collapse to one logical CPU: two logical ids
+/// answering to one APIC ID would both take INIT/SIPI for the same
+/// core and share its trampoline entry. `u32::MAX` (the empty /
+/// broadcast marker) is never a CPU. A `bsp` the MADT does not list
+/// leaves the ascending order untouched — the map then describes
+/// the firmware topology and the boot CPU keeps whatever logical
+/// id its APIC ID sorts to, which `start_aps`'s boot-APIC
+/// exclusion still keeps safe.
+pub(crate) fn logical_apic_order(ids: &mut [u32], bsp: Option<u32>) -> usize {
+    ids.sort_unstable();
+    let mut n = 0;
+    for i in 0..ids.len() {
+        if ids[i] == u32::MAX || (n > 0 && ids[n - 1] == ids[i]) {
+            continue;
+        }
+        ids[n] = ids[i];
+        n += 1;
     }
     let ids = &mut ids[..n];
-    ids.sort_unstable();
-    let bsp_pos = bsp.and_then(|b| ids.iter().position(|&id| id == b));
-    if let Some(pos) = bsp_pos {
+    if let Some(pos) = bsp.and_then(|b| ids.iter().position(|&id| id == b)) {
         ids[..=pos].rotate_right(1);
     }
+    n
+}
+
+/// Rebuild [`CPU_APIC_IDS`] from the enabled entries of [`APIC_IDS`]
+/// (`count` of them) in [`logical_apic_order`]: the running boot
+/// CPU first when it is listed, the rest ascending.
+fn build_cpu_map(count: usize, bsp: Option<u32>) {
+    let mut ids = [u32::MAX; MAX_CPUS];
+    let listed = count.min(MAX_CPUS);
+    for (i, slot) in ids.iter_mut().enumerate().take(listed) {
+        *slot = APIC_IDS[i].load(Ordering::Acquire);
+    }
+    let n = logical_apic_order(&mut ids[..listed], bsp);
     for (i, slot) in CPU_APIC_IDS.iter().enumerate() {
-        slot.store(ids.get(i).copied().unwrap_or(u32::MAX), Ordering::Release);
+        slot.store(if i < n { ids[i] } else { u32::MAX }, Ordering::Release);
     }
     CPU_MAP_LEN.store(n as u32, Ordering::Release);
 }
@@ -2191,6 +2243,12 @@ pub struct FadtPm {
     /// 2 mobile, 3 workstation, 4 enterprise server, 5 SOHO server,
     /// 6 appliance PC, 7 performance server, 8 tablet.
     pub preferred_pm_profile: u8,
+    /// FADT `ARM_BOOT_ARCH` (offset 129, ACPI 6.5 Table 5.9):
+    /// bit 0 = PSCI compliant, bit 1 = PSCI use HVC. The aarch64
+    /// ACPI boot path's PSCI conduit source (#3222): Linux
+    /// `acpi_psci_init` reads exactly these bits; 0 on FADTs too
+    /// short to carry the field.
+    pub arm_boot_arch: u16,
 }
 
 static FADT_PM: IrqSafeSpinLock<Option<FadtPm>> = IrqSafeSpinLock::new(None);
@@ -2313,6 +2371,11 @@ pub unsafe fn parse_fadt_pm(rsdp_phys: PhysAddr) -> Result<FadtPm, AcpiError> {
         no_cmos_rtc: total > 110 && u16::from_le_bytes([body[109], body[110]]) & 1 << 5 != 0,
         flags,
         preferred_pm_profile: if total > 132 { body[45] } else { 0 },
+        arm_boot_arch: if total >= 131 {
+            u16::from_le_bytes([body[129], body[130]])
+        } else {
+            0
+        },
     };
     *FADT_PM.lock() = Some(pm);
     Ok(pm)
@@ -2952,6 +3015,8 @@ pub enum SratEntryKind {
     LocalApic,
     Memory,
     LocalX2Apic,
+    /// Type 3: GICC affinity (aarch64).
+    Gicc,
     /// Anything we don't decode. Carries the raw type byte so a
     /// caller can decide what to do.
     Other(u8),
@@ -3030,6 +3095,24 @@ pub unsafe fn __parse_srat_body_for_test(body: &[u8]) -> u32 {
                 if flags & 1 != 0 && (x2apic as usize) < MAX_CPUS {
                     let node = pxm_to_node(proximity).unwrap_or(0);
                     CPU_NODE[x2apic as usize].store(node, Ordering::Release);
+                    node_seen[node as usize] = true;
+                    count += 1;
+                }
+            }
+            3 if entry.len() >= 20 => {
+                // Type 3: GICC affinity (ACPI 6.5 Table 5.35, the
+                // aarch64 SRAT CPU entry): [2..6] proximity domain,
+                // [6..10] ACPI processor UID (the MADT GICC UID),
+                // [10..14] flags. Keyed by UID in CPU_NODE, as the
+                // x86 entries are keyed by APIC ID; the aarch64 boot
+                // arm numbers logical CPUs in GICC order and QEMU /
+                // SBSA firmware assign UID == that order.
+                let proximity = u32::from_le_bytes([entry[2], entry[3], entry[4], entry[5]]);
+                let uid = u32::from_le_bytes([entry[6], entry[7], entry[8], entry[9]]);
+                let flags = u32::from_le_bytes([entry[10], entry[11], entry[12], entry[13]]);
+                if flags & 1 != 0 && (uid as usize) < MAX_CPUS {
+                    let node = pxm_to_node(proximity).unwrap_or(0);
+                    CPU_NODE[uid as usize].store(node, Ordering::Release);
                     node_seen[node as usize] = true;
                     count += 1;
                 }
@@ -3950,6 +4033,108 @@ pub fn __test_parse_spcr_body(body: &[u8]) {
     SPCR_PARSED.store(true, Ordering::Release);
 }
 
+/// Summary of a successful [`parse_madt_gic_tables`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MadtGicDiscovery {
+    /// GICC entries flagged enabled or online-capable.
+    pub cpus: usize,
+    /// GIC redistributor discovery ranges.
+    pub redistributor_ranges: usize,
+    /// GIC ITS translators.
+    pub translators: usize,
+    /// Whether a GTDT accompanied the MADT.
+    pub gtdt: bool,
+}
+
+/// Discover the aarch64 interrupt/timer description from ACPI
+/// (#3222 P2/P4): walk the XSDT for the MADT (`APIC`) and GTDT,
+/// checksum-verify both, decode the GIC subtables, and publish
+/// them via [`madt_gic::publish_discovery`]. Publication is
+/// refused when the MADT has no usable GIC distributor, so the
+/// caller keeps the device-tree description (ACPI-preferred, DT
+/// fallback — Daniel, 2026-12-10; Linux `acpi_parse_madt` +
+/// `gic_acpi_init` shape). Also parses SPCR so the serial
+/// consumer can find the firmware console UART; its absence is
+/// normal and does not fail discovery.
+///
+/// # Safety
+/// `rsdp_phys` must point at identity-mapped memory; the XSDT
+/// chain it leads to must likewise be identity-mapped.
+pub unsafe fn parse_madt_gic_tables(rsdp_phys: PhysAddr) -> Result<MadtGicDiscovery, AcpiError> {
+    // Cache the RSDP here too: this is the first ACPI walk on the
+    // aarch64 boot arm (before SRAT), and ITS/IORT discovery reads
+    // `cached_rsdp` — a machine with MADT but no SRAT must not lose
+    // its ITS description.
+    CACHED_RSDP.store(rsdp_phys.raw(), Ordering::Release);
+    // SPCR first: independent of the GIC outcome, and a machine
+    // whose MADT is unusable may still name its console UART.
+    // SAFETY: caller assertion, same chain as below.
+    let _ = unsafe { parse_spcr(rsdp_phys) };
+    // SAFETY: caller assertion.
+    let xsdt = unsafe { parse_rsdp(rsdp_phys)? };
+    let mut madt_phys: Option<u64> = None;
+    let mut gtdt_phys: Option<u64> = None;
+    // SAFETY: caller assertion.
+    unsafe {
+        walk_xsdt(xsdt, |phys, hdr| {
+            if &hdr.signature == b"APIC" && madt_phys.is_none() {
+                madt_phys = Some(phys);
+            }
+            if &hdr.signature == b"GTDT" && gtdt_phys.is_none() {
+                gtdt_phys = Some(phys);
+            }
+        })?;
+    }
+    let madt_phys = madt_phys.ok_or(AcpiError::NoSrat)?;
+    // SAFETY: caller assertion; walk_xsdt validated the child
+    // header and declared length against the mapped window.
+    let madt_body = unsafe { table_body(madt_phys)? };
+    let madt = madt_gic::parse_madt_gic(madt_body).ok_or(AcpiError::BadXsdtSignature)?;
+    let gtdt = match gtdt_phys {
+        Some(phys) => {
+            // SAFETY: same validated chain as the MADT.
+            let body = unsafe { table_body(phys)? };
+            madt_gic::parse_gtdt(body)
+        }
+        None => None,
+    };
+    let summary = MadtGicDiscovery {
+        cpus: madt.enabled_mpidrs(usize::MAX).len(),
+        redistributor_ranges: madt.redistributor_ranges(usize::MAX).len(),
+        translators: madt.translator_ids(usize::MAX).len(),
+        gtdt: gtdt.is_some(),
+    };
+    if !madt_gic::publish_discovery(madt, gtdt) {
+        return Err(AcpiError::BadXsdtSignature);
+    }
+    Ok(summary)
+}
+
+/// Checksum-verified body of the table at `phys`.
+///
+/// # Safety
+/// `phys` must point at an identity-mapped ACPI table whose
+/// header `walk_xsdt` already validated.
+unsafe fn table_body<'a>(phys: u64) -> Result<&'a [u8], AcpiError> {
+    // SAFETY: caller assertion.
+    let total = unsafe {
+        (narf_memory::PhysAddr::new(phys).kernel_ptr::<SdtHeader>())
+            .read_unaligned()
+            .length as usize
+    };
+    if total < SDT_HEADER_SIZE {
+        return Err(AcpiError::BadXsdtSignature);
+    }
+    // SAFETY: caller assertion; length from the validated header.
+    let body = unsafe {
+        core::slice::from_raw_parts(narf_memory::PhysAddr::new(phys).kernel_ptr::<u8>(), total)
+    };
+    if checksum(body) != 0 {
+        return Err(AcpiError::BadTableChecksum);
+    }
+    Ok(body)
+}
+
 // ───────────────────────────────────────────────────────────────────
 // HEST — Hardware Error Source Table.
 // Spec: `acpi/specification/tables-ras-cxl-locality.md` §1.
@@ -4211,10 +4396,14 @@ fn parse_pcct_body(body: &[u8]) -> u32 {
     let mut tables = PCCT_DATA.lock();
     *tables = PcctTables::EMPTY;
     if body.len() < SDT_HEADER_SIZE + 12 {
+        *PCC_SUBSPACES.lock() = [None; MAX_PCC_SUBSPACES];
         return 0;
     }
     let mut cur = SDT_HEADER_SIZE + 12;
     let mut count = 0u32;
+    let mut subspaces = PCC_SUBSPACES.lock();
+    *subspaces = [None; MAX_PCC_SUBSPACES];
+    let mut subspace_id = 0usize;
     while cur + 2 <= body.len() {
         let kind = body[cur];
         let len = body[cur + 1] as usize;
@@ -4222,6 +4411,13 @@ fn parse_pcct_body(body: &[u8]) -> u32 {
             break;
         }
         let entry = &body[cur..cur + len];
+        // Subspace IDs are the entries' positions in the table, whatever
+        // their type (ACPI 6.5 §14.1.2).
+        let id = subspace_id;
+        subspace_id += 1;
+        if id < MAX_PCC_SUBSPACES {
+            subspaces[id] = decode_pcc_subspace(entry);
+        }
 
         if matches!(kind, 0..=2) && entry.len() >= 62 {
             // Generic PCCT channel layout (offsets within entry):
@@ -4315,6 +4511,149 @@ pub fn copy_pcct_channels(out: &mut [PcctChannel]) -> usize {
     let n = t.n_chans.min(out.len());
     out[..n].copy_from_slice(&t.chans[..n]);
     n
+}
+
+/// Subspace IDs kept by [`pcc_subspace`].
+pub const MAX_PCC_SUBSPACES: usize = 32;
+
+/// A Generic Address Structure in a PCC subspace (ACPI 6.5 §5.2.3.2).
+/// `address == 0` means the register is absent.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PccGas {
+    pub space_id: u8,
+    pub bit_width: u8,
+    pub bit_offset: u8,
+    pub access_size: u8,
+    pub address: u64,
+}
+
+impl PccGas {
+    fn decode(b: &[u8]) -> Self {
+        Self {
+            space_id: b[0],
+            bit_width: b[1],
+            bit_offset: b[2],
+            access_size: b[3],
+            address: le_u64(&b[4..12]),
+        }
+    }
+
+    pub fn is_present(&self) -> bool {
+        self.address != 0
+    }
+}
+
+/// A register with the masks the PCC protocol applies to it (Linux
+/// `struct pcc_chan_reg`): a write keeps `preserve` bits of the old
+/// value and sets `set`; `status` selects the bits a check reads.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PccReg {
+    pub gas: PccGas,
+    pub preserve: u64,
+    pub set: u64,
+    pub status: u64,
+}
+
+/// One PCCT subspace of any type 0..=4 (ACPI 6.5 §14.1.3 to §14.1.7,
+/// Linux `pcc_parse_subspace_*`). Registers a type does not have stay
+/// absent.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PccSubspace {
+    pub kind: u8,
+    pub shmem_base: u64,
+    pub shmem_length: u64,
+    pub doorbell: PccReg,
+    /// Nominal latency, microseconds.
+    pub latency_us: u32,
+    pub min_turnaround_us: u32,
+    pub platform_interrupt: u32,
+    pub platform_ack: PccReg,
+    pub cmd_complete: PccReg,
+    pub cmd_update: PccReg,
+    pub error_status: PccReg,
+}
+
+fn le_u64(b: &[u8]) -> u64 {
+    let mut v = [0u8; 8];
+    v.copy_from_slice(&b[..8]);
+    u64::from_le_bytes(v)
+}
+
+fn le_u32(b: &[u8]) -> u32 {
+    let mut v = [0u8; 4];
+    v.copy_from_slice(&b[..4]);
+    u32::from_le_bytes(v)
+}
+
+fn decode_pcc_subspace(e: &[u8]) -> Option<PccSubspace> {
+    let kind = e[0];
+    let reg = |gas: usize, preserve: usize, set: usize| PccReg {
+        gas: PccGas::decode(&e[gas..gas + 12]),
+        preserve: le_u64(&e[preserve..]),
+        set: le_u64(&e[set..]),
+        status: 0,
+    };
+    match kind {
+        0..=2 => {
+            let need = if kind == 2 { 90 } else { 62 };
+            if e.len() < need {
+                return None;
+            }
+            let mut s = PccSubspace {
+                kind,
+                shmem_base: le_u64(&e[8..]),
+                shmem_length: le_u64(&e[16..]),
+                doorbell: reg(24, 36, 44),
+                latency_us: le_u32(&e[52..]),
+                min_turnaround_us: u32::from(u16::from_le_bytes([e[60], e[61]])),
+                ..PccSubspace::default()
+            };
+            if kind != 0 {
+                s.platform_interrupt = le_u32(&e[2..]);
+            }
+            if kind == 2 {
+                s.platform_ack = reg(62, 74, 82);
+            }
+            Some(s)
+        }
+        3 | 4 => {
+            if e.len() < 164 {
+                return None;
+            }
+            Some(PccSubspace {
+                kind,
+                platform_interrupt: le_u32(&e[2..]),
+                shmem_base: le_u64(&e[8..]),
+                shmem_length: u64::from(le_u32(&e[16..])),
+                doorbell: reg(20, 32, 40),
+                latency_us: le_u32(&e[48..]),
+                min_turnaround_us: le_u32(&e[56..]),
+                platform_ack: reg(60, 72, 80),
+                cmd_complete: PccReg {
+                    gas: PccGas::decode(&e[96..108]),
+                    status: le_u64(&e[108..]),
+                    ..PccReg::default()
+                },
+                cmd_update: reg(116, 128, 136),
+                error_status: PccReg {
+                    gas: PccGas::decode(&e[144..156]),
+                    status: le_u64(&e[156..]),
+                    // Linux clears the error bits it reports.
+                    preserve: !le_u64(&e[156..]),
+                    set: 0,
+                },
+            })
+        }
+        _ => None,
+    }
+}
+
+static PCC_SUBSPACES: IrqSafeSpinLock<[Option<PccSubspace>; MAX_PCC_SUBSPACES]> =
+    IrqSafeSpinLock::new([None; MAX_PCC_SUBSPACES]);
+
+/// The PCCT subspace with this ID, once `parse_pcct` has run.
+pub fn pcc_subspace(id: u8) -> Option<PccSubspace> {
+    PCC_SUBSPACES.lock().get(usize::from(id)).copied().flatten()
 }
 
 #[doc(hidden)]
@@ -7507,13 +7846,35 @@ pub fn __test_parse_ras2_body(body: &[u8]) -> u32 {
 
 pub const MAX_NHLT_ENDPOINTS: usize = 16;
 
+/// One NHLT endpoint header (Linux `struct nhlt_endpoint`,
+/// `include/sound/intel-nhlt.h`), plus the specific-config facts
+/// topology building needs first (#4130 slice 1 remainder): the
+/// blob size, the DMIC array geometry when the blob is a mic-array
+/// config, and the format-config count. The blob bytes themselves
+/// (per-format specific configs) are still not retained.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct NhltEndpoint {
     pub link_type: u8,
     pub instance_id: u8,
     pub vendor_id: u16,
     pub device_id: u16,
+    pub revision_id: u16,
+    pub subsystem_id: u32,
+    pub device_type: u8,
     pub direction: u8,
+    pub virtual_bus_id: u8,
+    /// `nhlt_specific_cfg.size`: bytes of caps after the size word.
+    pub specific_config_size: u32,
+    /// DMIC array geometry (`NHLT_MIC_ARRAY_*`, 0x0a..=0x0f) when
+    /// the specific config is a mic-array config
+    /// (`config_type == NHLT_CONFIG_TYPE_MIC_ARRAY`); 0 = none or
+    /// not a mic array. Linux `intel_nhlt_get_dmic_geo` reads this.
+    pub dmic_geometry: u8,
+    /// Vendor-defined geometry's mic count
+    /// (`nhlt_vendor_dmic_array_config.nb_mics`); 0 = not stated.
+    pub dmic_nb_mics: u8,
+    /// `nhlt_fmt.formats_count` after the specific config.
+    pub format_count: u8,
 }
 
 struct NhltTables {
@@ -7528,7 +7889,15 @@ impl NhltTables {
             instance_id: 0,
             vendor_id: 0,
             device_id: 0,
+            revision_id: 0,
+            subsystem_id: 0,
+            device_type: 0,
             direction: 0,
+            virtual_bus_id: 0,
+            specific_config_size: 0,
+            dmic_geometry: 0,
+            dmic_nb_mics: 0,
+            format_count: 0,
         }; MAX_NHLT_ENDPOINTS],
         n_eps: 0,
     };
@@ -7571,7 +7940,46 @@ fn parse_nhlt_body(body: &[u8]) -> u32 {
         let instance_id = entry[5];
         let vendor_id = u16::from_le_bytes([entry[6], entry[7]]);
         let device_id = u16::from_le_bytes([entry[8], entry[9]]);
+        let revision_id = u16::from_le_bytes([entry[10], entry[11]]);
+        let subsystem_id = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]);
+        let device_type = entry[16];
         let direction = entry[17];
+        let virtual_bus_id = entry[18];
+        // Specific config (Linux `struct nhlt_specific_cfg`):
+        //   19..23  size (caps byte count)
+        //   23..    caps[size]
+        // then `nhlt_fmt.formats_count` (1 byte). Every read is
+        // bounds-checked against the endpoint length; a truncated
+        // or oversized blob yields zeroes, never a guess.
+        let mut specific_config_size = 0u32;
+        let mut dmic_geometry = 0u8;
+        let mut dmic_nb_mics = 0u8;
+        let mut format_count = 0u8;
+        if entry.len() >= 23 {
+            specific_config_size = u32::from_le_bytes([entry[19], entry[20], entry[21], entry[22]]);
+            let caps_start = 23usize;
+            let caps_end = caps_start.saturating_add(specific_config_size as usize);
+            if caps_end <= entry.len() {
+                let caps = &entry[caps_start..caps_end];
+                // nhlt_dmic_array_config: device_config
+                // {virtual_slot, config_type}, array_type.
+                // config_type 1 = NHLT_CONFIG_TYPE_MIC_ARRAY.
+                if caps.len() >= 3 && caps[1] == 1 {
+                    dmic_geometry = caps[2];
+                    // Vendor-defined geometry (0x0f) carries nb_mics.
+                    if dmic_geometry == 0x0f && caps.len() >= 4 {
+                        dmic_nb_mics = caps[3];
+                    }
+                }
+                if caps_end < entry.len() {
+                    format_count = entry[caps_end];
+                }
+            } else {
+                // Declared blob runs past the endpoint: retain
+                // nothing from it.
+                specific_config_size = 0;
+            }
+        }
         if tables.n_eps < MAX_NHLT_ENDPOINTS {
             let i = tables.n_eps;
             tables.eps[i] = NhltEndpoint {
@@ -7579,7 +7987,15 @@ fn parse_nhlt_body(body: &[u8]) -> u32 {
                 instance_id,
                 vendor_id,
                 device_id,
+                revision_id,
+                subsystem_id,
+                device_type,
                 direction,
+                virtual_bus_id,
+                specific_config_size,
+                dmic_geometry,
+                dmic_nb_mics,
+                format_count,
             };
             tables.n_eps = i + 1;
             count += 1;

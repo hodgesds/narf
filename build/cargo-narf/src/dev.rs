@@ -16,6 +16,7 @@
 // `cargo narf test host-test`                      — fast host unit-test gate
 // `cargo narf build image --arch=<arch>`           — bootable UEFI media
 // `cargo narf build grub-image --arch=x86_64`      — GRUB bundle (direct BIOS + UEFI shim)
+// `cargo narf build bzimage`                        — kexec-loadable bzImage (x86_64)
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -39,6 +40,7 @@ mod btrfs_crash;
 mod btrfs_cycles;
 mod btrfs_host;
 mod btrfs_interop;
+mod bzimage_image;
 /// `cachyos-gate`: the pre-hardware validation matrix for the installed
 /// CachyOS root (docs/BOOTING_ON_CACHYOS.md, "Pre-hardware validation gate").
 mod cachyos_gate;
@@ -48,9 +50,12 @@ mod composition;
 mod configs;
 mod crate_release;
 mod efi_image;
+mod embedded_budget;
+mod embedded_census;
 mod ext4_host;
 mod ext4_interop;
 mod frame_budget;
+mod guest_cpus;
 mod hibernate_e2e;
 mod http3_smoke;
 mod kallsyms;
@@ -140,6 +145,11 @@ pub(crate) enum BuildCmd {
     AttachModuleSignature(AttachModuleSignatureArgs),
     /// Build a self-contained x86_64 EFI image; optionally run it through OVMF.
     EfiImage(efi_image::Args),
+    /// Emit a kexec-loadable bzImage (x86_64) from the kernel ELF:
+    /// setup header + flattened payload, initrd/cmdline supplied by
+    /// the host loader at `kexec -c -l` time, never embedded.
+    #[command(name = "bzimage")]
+    BzImage(bzimage_image::Args),
     /// Produce a bootable image.
     Image(BuildArgs),
     /// Produce a GRUB bundle. BIOS boots the generated Multiboot2 ELF
@@ -272,6 +282,10 @@ pub(crate) enum CiCmd {
     Affected(affected::AffectedArgs),
     /// Lint changed packages, without linting their dependencies.
     ClippyChanged(ci_clippy::Args),
+    /// Enforce the embedded footprint budgets on one measurement,
+    /// report trend/headroom, and diff the initcall census
+    /// against its pin (issue #1062).
+    EmbeddedBudget(embedded_budget::Args),
     /// Enumerate the kernel-test fan-out groups for CI as JSON
     /// (fan-out scope L1(b), trackers #3794/#3806): one group per
     /// affected subsystem tag for small selections, sharded groups
@@ -308,6 +322,7 @@ fn to_flat(cmd: TopCommand) -> Cmd {
             BuildCmd::BuildModule(a) => Cmd::BuildModule(a),
             BuildCmd::AttachModuleSignature(a) => Cmd::AttachModuleSignature(a),
             BuildCmd::EfiImage(a) => Cmd::EfiImage(a),
+            BuildCmd::BzImage(a) => Cmd::BzImage(a),
             BuildCmd::Image(a) => Cmd::Image(a),
             BuildCmd::GrubImage(a) => Cmd::GrubImage(a),
             BuildCmd::IsoBoot(a) => Cmd::IsoBoot(a),
@@ -364,6 +379,7 @@ fn to_flat(cmd: TopCommand) -> Cmd {
         TopCommand::Ci(c) => match c {
             CiCmd::Affected(a) => Cmd::Affected(a),
             CiCmd::ClippyChanged(a) => Cmd::ClippyChanged(a),
+            CiCmd::EmbeddedBudget(a) => Cmd::EmbeddedBudget(a),
             CiCmd::KernelTestGroups(a) => Cmd::KernelTestGroups(a),
             CiCmd::BtrfsPostflight(a) => Cmd::BtrfsPostflight(a),
             CiCmd::CrateRelease(a) => Cmd::CrateRelease(a),
@@ -424,6 +440,8 @@ enum Cmd {
 
     /// Lint changed packages, without linting their dependencies.
     ClippyChanged(ci_clippy::Args),
+    /// Enforce the embedded footprint budgets (issue #1062).
+    EmbeddedBudget(embedded_budget::Args),
     /// Enumerate kernel-test fan-out groups for CI as JSON.
     KernelTestGroups(KernelTestGroupsArgs),
     /// Host-side btrfs write-interop postflight on one image.
@@ -456,6 +474,8 @@ enum Cmd {
     Build(BuildArgs),
     /// Build a self-contained x86_64 EFI image; optionally run it through OVMF.
     EfiImage(efi_image::Args),
+    /// Emit a kexec-loadable bzImage (x86_64) from the kernel ELF.
+    BzImage(bzimage_image::Args),
     /// Cross-compile and boot under QEMU.
     Run(BuildArgs),
     /// Cross-compile and run kernel tests under QEMU.
@@ -981,12 +1001,11 @@ fn grub_image_cmdline(cmdline: &str, grub: &GrubImageArgs) -> Result<String> {
     Ok(usb_image::with_display_console(line))
 }
 
-/// zram-generator's documented opt-out. NARF has no zram block device (and
-/// no `swapon`), so the swap units the distro's zram-generator writes wait
-/// for a `/dev/zram0` that can never appear and time out 90 s into every
-/// boot ("Timed out waiting for device /dev/zram0"), exactly as on a Linux
-/// kernel built without zram. An installed-root boot tells the generator to
-/// stay out instead; `--cmdline-extra systemd.zram=...` overrides it.
+/// zram-generator's documented opt-out. NARF has a zram disk and swapon(2),
+/// but no installed distro has been booted with the generator's swap units on
+/// them yet, and a unit that waits for its device in vain costs 90 s of every
+/// boot. Until that has been tried, an installed-root boot tells the generator
+/// to stay out; `--cmdline-extra systemd.zram=1` lets it in.
 pub(crate) const NO_ZRAM_ARG: &str = "systemd.zram=0";
 
 fn grub_image_policy_cmdline(cmdline: &str, grub: &GrubImageArgs) -> Result<String> {
@@ -1888,6 +1907,39 @@ fn validate_board(arch: Arch, board: Board, native: bool, kasan: bool) -> Result
     Ok(())
 }
 
+/// Cargo target directory for one kernel/module build variant.
+///
+/// The generic, non-KASAN build keeps the historical
+/// `target/` layout: packaging scripts, CI artifact uploads, and
+/// the LUKS step all name `target/<triple>/<profile>/narf-frame`
+/// directly. Variants that change `CARGO_ENCODED_RUSTFLAGS`
+/// without changing the triple or profile — the raspi4b `-lse`
+/// baseline and the KASAN sanitizer flags — get their own target
+/// directory instead of sharing that one.
+///
+/// Sharing is not free: cargo stores every variant's rlibs at the
+/// same `target/<triple>/<profile>/deps/lib<crate>.rlib` paths,
+/// so building variant B overwrites variant A's outputs and the
+/// next A build finds its fingerprint outputs newer than the
+/// fingerprint and recompiles the whole graph. In the boot-smoke
+/// CI job that made the aarch64 `iso-boot` leg (generic, after
+/// the raspi4b leg) recompile 306 crates in 23m where the same
+/// leg on x86_64 — no intervening board flip — recompiled only
+/// the 188-crate feature subtree its extra `boot-init` feature
+/// pulls in. A per-variant directory keeps each variant's
+/// artifacts intact across the flip, so a leg only ever pays
+/// for the crates its own feature set actually changes.
+fn variant_target_dir(root: &Path, board: Board, kasan: bool) -> PathBuf {
+    if kasan {
+        root.join("target").join("kasan")
+    } else {
+        match board {
+            Board::Generic => root.join("target"),
+            Board::Raspi4b => root.join("target").join("board-raspi4b"),
+        }
+    }
+}
+
 fn virtio_gpu_device_arg(backend: GpuBackend) -> String {
     let driver = match backend {
         GpuBackend::Auto => unreachable!("auto GPU backend must be resolved before QEMU args"),
@@ -2740,6 +2792,8 @@ impl Arch {
                         "virtio-sound-pci,audiodev=snd0,disable-legacy=on,disable-modern=off"
                             .into(),
                     ]);
+                    // Last, so the devices above keep their slots.
+                    args.extend(virtio_crypto_qemu_args(Arch::X86_64.qemu_bin()));
                 }
 
                 // Optional kernel cmdline (multiboot2 `-append`). Used to
@@ -2950,6 +3004,8 @@ impl Arch {
                         "virtio-sound-pci,audiodev=snd0,disable-legacy=on,disable-modern=off"
                             .into(),
                     ]);
+                    // Last, so the devices above keep their slots.
+                    args.extend(virtio_crypto_qemu_args(Arch::Aarch64.qemu_bin()));
                 }
 
                 // The kernel command line reaches aarch64 through the DEVICE
@@ -3691,6 +3747,76 @@ fn idle_bridge_fixture_qemu_args(qemu: &str) -> Vec<String> {
     ]
 }
 
+/// Kernel-test fixture: a virtio-crypto device on QEMU's builtin
+/// cryptodev backend, for the `drivers/virtio/crypto` smokes (probe,
+/// sessions, the registered algorithms' self-tests and fuzzing against
+/// the generic code). The builtin backend implements the CIPHER service
+/// (AES-CBC advertised) and, when QEMU links a crypto library with raw
+/// RSA, AKCIPHER. Added to kernel-test runs and to any run with
+/// `XTASK_QEMU_VIRTIO_CRYPTO=1`; `XTASK_QEMU_NO_VIRTIO_CRYPTO=1` drops it
+/// (the smokes then skip). Omitted on QEMU builds without the model.
+fn virtio_crypto_qemu_args(qemu: &str) -> Vec<String> {
+    virtio_crypto_qemu_args_from(
+        KERNEL_TEST_DISK.load(std::sync::atomic::Ordering::Relaxed),
+        std::env::var_os("XTASK_QEMU_VIRTIO_CRYPTO").is_some_and(|v| v == "1"),
+        std::env::var_os("XTASK_QEMU_NO_VIRTIO_CRYPTO").is_some(),
+        || qemu_supports_device(qemu, "\"virtio-crypto-pci\""),
+    )
+}
+
+fn virtio_crypto_qemu_args_from(
+    kernel_test: bool,
+    opt_in: bool,
+    opt_out: bool,
+    supported: impl FnOnce() -> bool,
+) -> Vec<String> {
+    if opt_out || !(kernel_test || opt_in) || !supported() {
+        return Vec::new();
+    }
+    vec![
+        "-object".into(),
+        "cryptodev-backend-builtin,id=cryptodev0".into(),
+        "-device".into(),
+        "virtio-crypto-pci,cryptodev=cryptodev0,disable-legacy=on,disable-modern=off".into(),
+    ]
+}
+
+#[cfg(test)]
+mod virtio_crypto_fixture_tests {
+    use super::virtio_crypto_qemu_args_from;
+
+    #[test]
+    fn kernel_tests_get_the_device() {
+        let a = virtio_crypto_qemu_args_from(true, false, false, || true);
+        assert_eq!(
+            a,
+            [
+                "-object",
+                "cryptodev-backend-builtin,id=cryptodev0",
+                "-device",
+                "virtio-crypto-pci,cryptodev=cryptodev0,disable-legacy=on,disable-modern=off",
+            ]
+        );
+    }
+
+    #[test]
+    fn other_runs_only_on_request() {
+        assert!(virtio_crypto_qemu_args_from(false, false, false, || true).is_empty());
+        assert_eq!(
+            virtio_crypto_qemu_args_from(false, true, false, || true).len(),
+            4
+        );
+    }
+
+    #[test]
+    fn opt_out_and_missing_model_drop_it() {
+        assert!(virtio_crypto_qemu_args_from(true, true, true, || true).is_empty());
+        assert!(virtio_crypto_qemu_args_from(true, false, false, || false).is_empty());
+        // The QEMU probe is not run when the device is not wanted.
+        assert!(virtio_crypto_qemu_args_from(false, false, false, || panic!()).is_empty());
+    }
+}
+
 fn second_nvme_qemu_args() -> Vec<String> {
     let path = match std::env::var_os("NARF_NVME2_IMG") {
         Some(path) => PathBuf::from(path),
@@ -4092,6 +4218,22 @@ fn encode_cpio_newc(entries: &[(&str, &[u8])]) -> Vec<u8> {
     encode_cpio_newc_with_modes(&entries)
 }
 
+/// [`encode_cpio_newc`] for the initramfs of a bootable image, which has the
+/// programs too: at the top, in `bin`, and the ELF interpreter in `lib`. Those
+/// are executable.
+fn encode_boot_initramfs(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let is_program =
+        |name: &str| !name.contains('/') || name.starts_with("bin/") || name.starts_with("lib/ld-");
+    let entries = entries
+        .iter()
+        .map(|(name, data)| {
+            let mode = if is_program(name) { 0o100755 } else { 0o100644 };
+            (*name, *data, mode)
+        })
+        .collect::<Vec<_>>();
+    encode_cpio_newc_with_modes(&entries)
+}
+
 /// Parse `XTASK_STAGE_BIN=/host/path[:guest/path]` for `run-interactive`.
 ///
 /// The boot-init fixture mounts baked filesystems over a handful of rootfs
@@ -4159,6 +4301,20 @@ mod cpio_tests {
     fn explicitly_executable_entries_keep_their_mode() {
         let archive = encode_cpio_newc_with_modes(&[("bin/tool", b"elf", 0o100755)]);
         assert_eq!(first_mode(&archive), 0o100755);
+    }
+
+    #[test]
+    fn boot_initramfs_programs_are_executable() {
+        for (name, mode) in [
+            ("init", 0o100755),
+            ("bin/cat", 0o100755),
+            ("lib/ld-musl-x86_64.so.1", 0o100755),
+            ("lib/modules/narf_test_module.ko", 0o100644),
+            ("lib/firmware/blob", 0o100644),
+        ] {
+            let archive = encode_boot_initramfs(&[(name, b"data")]);
+            assert_eq!(first_mode(&archive), mode, "{name}");
+        }
     }
 
     #[test]
@@ -4445,6 +4601,18 @@ pub(crate) struct BuildModuleArgs {
     /// in the fixed NARF module trailer.
     #[arg(long, requires = "signature")]
     public_key: Option<PathBuf>,
+
+    /// Detached ML-DSA-65 signature (3309 raw bytes, FIPS 204 pure
+    /// ML-DSA) over the exact module bytes written before the trailer,
+    /// with the context string `narf-module-v2`. Alone or together with
+    /// `--signature` (dual signature).
+    #[arg(long, requires = "mldsa_public_key")]
+    mldsa_signature: Option<PathBuf>,
+
+    /// ML-DSA-65 public key: 1952 raw bytes, or the DER
+    /// SubjectPublicKeyInfo `openssl pkey -pubout -outform DER` writes.
+    #[arg(long, requires = "mldsa_signature")]
+    mldsa_public_key: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -4453,11 +4621,23 @@ pub(crate) struct AttachModuleSignatureArgs {
     #[arg(long)]
     module: PathBuf,
     /// Detached Ed25519 signature (64 raw bytes) over BLAKE3(module bytes).
-    #[arg(long)]
-    signature: PathBuf,
+    #[arg(
+        long,
+        requires = "public_key",
+        required_unless_present = "mldsa_signature"
+    )]
+    signature: Option<PathBuf>,
     /// Ed25519 public key (32 raw bytes).
-    #[arg(long)]
-    public_key: PathBuf,
+    #[arg(long, requires = "signature")]
+    public_key: Option<PathBuf>,
+    /// Detached ML-DSA-65 signature (3309 raw bytes) over the module bytes
+    /// with the context string `narf-module-v2`. With `--signature` too,
+    /// the trailer carries both (dual signature).
+    #[arg(long, requires = "mldsa_public_key")]
+    mldsa_signature: Option<PathBuf>,
+    /// ML-DSA-65 public key: 1952 raw bytes or a DER SubjectPublicKeyInfo.
+    #[arg(long, requires = "mldsa_signature")]
+    mldsa_public_key: Option<PathBuf>,
 }
 
 /// Overwrite the `kernel_abi=0x........` value inside a `.ko`'s `.modinfo`.
@@ -4535,9 +4715,23 @@ fn stamp_kernel_abi(ko: &Path, value: u32) -> Result<()> {
     Ok(())
 }
 
+// Module signature trailers: the host half of `modules/src/sign.rs`.
 const MODULE_TRAILER_MAGIC: &[u8; 4] = b"NRFM";
 const MODULE_TRAILER_VERSION: u16 = 1;
 const MODULE_TRAILER_ALG_ED25519_BLAKE3: u16 = 1;
+const MODULE_TRAILER_VERSION_2: u16 = 2;
+const MODULE_TRAILER_ALG_MLDSA65: u16 = 2;
+const MODULE_TRAILER_ALG_ED25519_MLDSA65: u16 = 3;
+/// FIPS 204 context string of module ML-DSA signatures.
+const MODULE_MLDSA_CONTEXT: &[u8] = b"narf-module-v2";
+const MLDSA65_PUBLIC_KEY_LEN: usize = 1952;
+const MLDSA65_SIGNATURE_LEN: usize = 3309;
+/// DER SubjectPublicKeyInfo header of an ML-DSA-65 key (RFC 9881:
+/// id-ml-dsa-65, 2.16.840.1.101.3.4.3.18, absent parameters).
+const MLDSA65_SPKI_PREFIX: [u8; 22] = [
+    0x30, 0x82, 0x07, 0xb2, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03,
+    0x12, 0x03, 0x82, 0x07, 0xa1, 0x00,
+];
 const MODULE_COMPRESSION_MAGIC: &[u8; 8] = b"NRFCMOD\0";
 const MODULE_COMPRESSION_VERSION: u16 = 1;
 const MODULE_COMPRESSION_LZ4: u16 = 1;
@@ -4707,12 +4901,11 @@ fn compress_module(ko: &Path) -> Result<()> {
     Ok(())
 }
 
-fn attach_module_signature(
-    payload: &mut Vec<u8>,
+fn verify_ed25519_module(
+    payload: &[u8],
     signature: &[u8; 64],
     public_key: &[u8; 32],
 ) -> Result<()> {
-    use sha2::Digest;
     let digest = blake3::hash(payload);
     let key = ed25519_dalek::VerifyingKey::from_bytes(public_key)
         .map_err(|_| anyhow!("invalid Ed25519 public key"))?;
@@ -4720,29 +4913,175 @@ fn attach_module_signature(
         digest.as_bytes(),
         &ed25519_dalek::Signature::from_bytes(signature),
     )
-    .map_err(|_| anyhow!("detached module signature does not match payload and public key"))?;
+    .map_err(|_| anyhow!("detached module signature does not match payload and public key"))
+}
+
+fn verify_mldsa65_module(payload: &[u8], signature: &[u8], public_key: &[u8]) -> Result<()> {
+    if public_key.len() != MLDSA65_PUBLIC_KEY_LEN {
+        bail!(
+            "ML-DSA-65 public key must be {MLDSA65_PUBLIC_KEY_LEN} bytes, got {}",
+            public_key.len()
+        );
+    }
+    if signature.len() != MLDSA65_SIGNATURE_LEN {
+        bail!(
+            "ML-DSA-65 signature must be {MLDSA65_SIGNATURE_LEN} bytes, got {}",
+            signature.len()
+        );
+    }
+    narf_crypto::mldsa::verify(
+        narf_crypto::mldsa::ParamSet::MlDsa65,
+        public_key,
+        payload,
+        MODULE_MLDSA_CONTEXT,
+        signature,
+    )
+    .map_err(|_| {
+        anyhow!(
+            "detached ML-DSA-65 module signature does not match payload and public key \
+             (signed with context string `narf-module-v2`?)"
+        )
+    })
+}
+
+/// Append the trailer for the signatures given — version 1 for Ed25519
+/// alone, version 2 when an ML-DSA-65 signature is present — after
+/// checking every one of them against the payload.
+fn attach_module_signatures(
+    payload: &mut Vec<u8>,
+    ed25519: Option<(&[u8; 64], &[u8; 32])>,
+    mldsa65: Option<(&[u8], &[u8])>,
+) -> Result<()> {
+    use sha2::Digest;
+    if let Some((signature, public_key)) = ed25519 {
+        verify_ed25519_module(payload, signature, public_key)?;
+    }
+    if let Some((signature, public_key)) = mldsa65 {
+        verify_mldsa65_module(payload, signature, public_key)?;
+    }
+    let start = payload.len();
+    if let Some((signature, public_key)) = ed25519 {
+        payload.extend_from_slice(signature);
+        payload.extend_from_slice(&sha2::Sha256::digest(public_key));
+    }
+    let Some((signature, public_key)) = mldsa65 else {
+        if ed25519.is_none() {
+            bail!("no module signature to attach");
+        }
+        payload.extend_from_slice(&MODULE_TRAILER_VERSION.to_le_bytes());
+        payload.extend_from_slice(&MODULE_TRAILER_ALG_ED25519_BLAKE3.to_le_bytes());
+        payload.extend_from_slice(MODULE_TRAILER_MAGIC);
+        return Ok(());
+    };
     payload.extend_from_slice(signature);
     payload.extend_from_slice(&sha2::Sha256::digest(public_key));
-    payload.extend_from_slice(&MODULE_TRAILER_VERSION.to_le_bytes());
-    payload.extend_from_slice(&MODULE_TRAILER_ALG_ED25519_BLAKE3.to_le_bytes());
+    let alg = if ed25519.is_some() {
+        MODULE_TRAILER_ALG_ED25519_MLDSA65
+    } else {
+        MODULE_TRAILER_ALG_MLDSA65
+    };
+    let trailer_len = (payload.len() - start + 4 + 2 + 2 + 4) as u32;
+    payload.extend_from_slice(&trailer_len.to_le_bytes());
+    payload.extend_from_slice(&MODULE_TRAILER_VERSION_2.to_le_bytes());
+    payload.extend_from_slice(&alg.to_le_bytes());
     payload.extend_from_slice(MODULE_TRAILER_MAGIC);
     Ok(())
 }
 
-fn sign_module(ko: &Path, signature: &Path, public_key: &Path) -> Result<()> {
-    let signature_bytes = std::fs::read(signature)
-        .with_context(|| format!("read module signature {}", signature.display()))?;
-    let public_key_bytes = std::fs::read(public_key)
-        .with_context(|| format!("read module public key {}", public_key.display()))?;
-    let signature: [u8; 64] = signature_bytes.try_into().map_err(|bytes: Vec<u8>| {
-        anyhow!("module signature must be 64 raw bytes, got {}", bytes.len())
-    })?;
-    let public_key: [u8; 32] = public_key_bytes.try_into().map_err(|bytes: Vec<u8>| {
-        anyhow!(
-            "module public key must be 32 raw bytes, got {}",
-            bytes.len()
-        )
-    })?;
+/// An ML-DSA-65 public key file: raw, or a DER SubjectPublicKeyInfo.
+fn read_mldsa65_public_key(path: &Path) -> Result<Vec<u8>> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("read module ML-DSA public key {}", path.display()))?;
+    if bytes.len() == MLDSA65_PUBLIC_KEY_LEN {
+        return Ok(bytes);
+    }
+    if let Some(raw) = bytes.strip_prefix(&MLDSA65_SPKI_PREFIX[..]) {
+        if raw.len() == MLDSA65_PUBLIC_KEY_LEN {
+            return Ok(raw.to_vec());
+        }
+    }
+    bail!(
+        "module ML-DSA public key {} must be {MLDSA65_PUBLIC_KEY_LEN} raw bytes or an \
+         ML-DSA-65 DER SubjectPublicKeyInfo, got {} bytes",
+        path.display(),
+        bytes.len()
+    )
+}
+
+/// Signature files for [`sign_module`]: Ed25519, ML-DSA-65, or both.
+#[derive(Default)]
+struct ModuleSignatureFiles<'a> {
+    /// Ed25519 signature and public key.
+    ed25519: Option<(&'a Path, &'a Path)>,
+    /// ML-DSA-65 signature and public key.
+    mldsa65: Option<(&'a Path, &'a Path)>,
+}
+
+impl<'a> ModuleSignatureFiles<'a> {
+    fn new(
+        signature: Option<&'a PathBuf>,
+        public_key: Option<&'a PathBuf>,
+        mldsa_signature: Option<&'a PathBuf>,
+        mldsa_public_key: Option<&'a PathBuf>,
+    ) -> Result<Self> {
+        let pair = |sig: Option<&'a PathBuf>, key: Option<&'a PathBuf>, what: &str| match (sig, key)
+        {
+            (Some(sig), Some(key)) => Ok(Some((sig.as_path(), key.as_path()))),
+            (None, None) => Ok(None),
+            _ => Err(anyhow!(
+                "{what} signature and public key must be supplied together"
+            )),
+        };
+        Ok(Self {
+            ed25519: pair(signature, public_key, "Ed25519")?,
+            mldsa65: pair(mldsa_signature, mldsa_public_key, "ML-DSA-65")?,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ed25519.is_none() && self.mldsa65.is_none()
+    }
+
+    fn describe(&self) -> &'static str {
+        match (self.ed25519.is_some(), self.mldsa65.is_some()) {
+            (true, true) => "Ed25519 + ML-DSA-65",
+            (false, true) => "ML-DSA-65",
+            _ => "Ed25519",
+        }
+    }
+}
+
+fn sign_module(ko: &Path, files: &ModuleSignatureFiles<'_>) -> Result<()> {
+    if files.is_empty() {
+        bail!("no module signature given");
+    }
+    let ed25519 = match files.ed25519 {
+        Some((signature, public_key)) => {
+            let signature_bytes = std::fs::read(signature)
+                .with_context(|| format!("read module signature {}", signature.display()))?;
+            let public_key_bytes = std::fs::read(public_key)
+                .with_context(|| format!("read module public key {}", public_key.display()))?;
+            let signature: [u8; 64] = signature_bytes.try_into().map_err(|bytes: Vec<u8>| {
+                anyhow!("module signature must be 64 raw bytes, got {}", bytes.len())
+            })?;
+            let public_key: [u8; 32] = public_key_bytes.try_into().map_err(|bytes: Vec<u8>| {
+                anyhow!(
+                    "module public key must be 32 raw bytes, got {}",
+                    bytes.len()
+                )
+            })?;
+            Some((signature, public_key))
+        }
+        None => None,
+    };
+    let mldsa65 = match files.mldsa65 {
+        Some((signature, public_key)) => {
+            let signature_bytes = std::fs::read(signature)
+                .with_context(|| format!("read module ML-DSA signature {}", signature.display()))?;
+            Some((signature_bytes, read_mldsa65_public_key(public_key)?))
+        }
+        None => None,
+    };
     let mut image = std::fs::read(ko).with_context(|| format!("read {}", ko.display()))?;
     if image.ends_with(MODULE_TRAILER_MAGIC) {
         bail!(
@@ -4750,7 +5089,11 @@ fn sign_module(ko: &Path, signature: &Path, public_key: &Path) -> Result<()> {
             ko.display()
         );
     }
-    attach_module_signature(&mut image, &signature, &public_key)?;
+    attach_module_signatures(
+        &mut image,
+        ed25519.as_ref().map(|(s, k)| (s, k)),
+        mldsa65.as_ref().map(|(s, k)| (&s[..], &k[..])),
+    )?;
     std::fs::write(ko, image).with_context(|| format!("write signed {}", ko.display()))?;
     Ok(())
 }
@@ -4815,7 +5158,7 @@ mod module_signature_tests {
         let public = key.verifying_key().to_bytes();
         let mut image = b"module payload".to_vec();
         let signature = key.sign(blake3::hash(&image).as_bytes()).to_bytes();
-        attach_module_signature(&mut image, &signature, &public).unwrap();
+        attach_module_signatures(&mut image, Some((&signature, &public)), None).unwrap();
 
         let trailer = &image[b"module payload".len()..];
         assert_eq!(trailer.len(), 104);
@@ -4823,7 +5166,223 @@ mod module_signature_tests {
         assert_eq!(&trailer[100..], MODULE_TRAILER_MAGIC);
 
         let mut changed = b"changed payload".to_vec();
-        assert!(attach_module_signature(&mut changed, &signature, &public).is_err());
+        assert!(attach_module_signatures(&mut changed, Some((&signature, &public)), None).is_err());
+    }
+
+    /// The ML-DSA-65 test key: FIPS 204 KeyGen from the seed `00..1f`.
+    fn mldsa_seed() -> [u8; 32] {
+        std::array::from_fn(|i| i as u8)
+    }
+
+    fn mldsa_pk() -> Vec<u8> {
+        narf_crypto::mldsa::public_key(narf_crypto::mldsa::ParamSet::MlDsa65, &mldsa_seed())
+            .unwrap()
+    }
+
+    fn mldsa_sign(payload: &[u8], ctx: &[u8]) -> Vec<u8> {
+        narf_crypto::mldsa::sign(
+            narf_crypto::mldsa::ParamSet::MlDsa65,
+            &mldsa_seed(),
+            payload,
+            ctx,
+            &narf_crypto::mldsa::DETERMINISTIC,
+        )
+        .unwrap()
+    }
+
+    fn sha3_hex(bytes: &[u8]) -> String {
+        narf_crypto::sha3::sha3_256(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// The deterministic module signature agrees with OpenSSL 3.5
+    /// (`openssl pkeyutl -sign -rawin -pkeyopt deterministic:1
+    /// -pkeyopt context-string:narf-module-v2` over "abc" with the key
+    /// from `-pkeyopt hexseed:000102…1f`), pinned by SHA3-256; the
+    /// kernel smoke `modules/sign` pins the same values.
+    #[test]
+    fn mldsa65_module_signature_matches_openssl() {
+        let pk = mldsa_pk();
+        assert_eq!(
+            sha3_hex(&pk),
+            "1800725067e388d837d911fe4f66101cc1961b1bb755030dc574272cfb00013f"
+        );
+        let sig = mldsa_sign(b"abc", MODULE_MLDSA_CONTEXT);
+        assert_eq!(
+            sha3_hex(&sig),
+            "ab81d228a530931b4610e66985e818cdab578b0dc4e0ee3cac33ca5e90e04ea0"
+        );
+    }
+
+    fn v2_tail(trailer: &[u8]) -> (u32, u16, u16) {
+        let n = trailer.len();
+        (
+            u32::from_le_bytes(trailer[n - 12..n - 8].try_into().unwrap()),
+            u16::from_le_bytes(trailer[n - 8..n - 6].try_into().unwrap()),
+            u16::from_le_bytes(trailer[n - 6..n - 4].try_into().unwrap()),
+        )
+    }
+
+    #[test]
+    fn mldsa65_trailer_layout_and_verification() {
+        use sha2::Digest;
+        let pk = mldsa_pk();
+        let payload = b"module payload".to_vec();
+        let sig = mldsa_sign(&payload, MODULE_MLDSA_CONTEXT);
+        let mut image = payload.clone();
+        attach_module_signatures(&mut image, None, Some((&sig, &pk))).unwrap();
+
+        let trailer = &image[payload.len()..];
+        assert_eq!(trailer.len(), MLDSA65_SIGNATURE_LEN + 32 + 12);
+        assert_eq!(&trailer[..MLDSA65_SIGNATURE_LEN], &sig[..]);
+        assert_eq!(
+            &trailer[MLDSA65_SIGNATURE_LEN..MLDSA65_SIGNATURE_LEN + 32],
+            &sha2::Sha256::digest(&pk)[..]
+        );
+        assert_eq!(
+            v2_tail(trailer),
+            (
+                trailer.len() as u32,
+                MODULE_TRAILER_VERSION_2,
+                MODULE_TRAILER_ALG_MLDSA65
+            )
+        );
+        assert!(trailer.ends_with(MODULE_TRAILER_MAGIC));
+
+        // Another payload, another context, a short signature, a
+        // wrong-length key: refused before anything is appended.
+        let mut other = b"changed payload".to_vec();
+        assert!(attach_module_signatures(&mut other, None, Some((&sig, &pk))).is_err());
+        assert_eq!(other, b"changed payload");
+        let no_ctx = mldsa_sign(&payload, b"");
+        let mut image = payload.clone();
+        assert!(attach_module_signatures(&mut image, None, Some((&no_ctx, &pk))).is_err());
+        assert!(attach_module_signatures(&mut image, None, Some((&sig[1..], &pk))).is_err());
+        assert!(attach_module_signatures(&mut image, None, Some((&sig, &pk[1..]))).is_err());
+        assert!(attach_module_signatures(&mut image, None, None).is_err());
+        assert_eq!(image, payload);
+    }
+
+    #[test]
+    fn dual_trailer_layout_and_verification() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x53; 32]);
+        let public = key.verifying_key().to_bytes();
+        let payload = b"module payload".to_vec();
+        let ed = key.sign(blake3::hash(&payload).as_bytes()).to_bytes();
+        let pk = mldsa_pk();
+        let sig = mldsa_sign(&payload, MODULE_MLDSA_CONTEXT);
+        let mut image = payload.clone();
+        attach_module_signatures(&mut image, Some((&ed, &public)), Some((&sig, &pk))).unwrap();
+
+        let trailer = &image[payload.len()..];
+        assert_eq!(trailer.len(), 64 + 32 + MLDSA65_SIGNATURE_LEN + 32 + 12);
+        assert_eq!(&trailer[..64], &ed);
+        assert_eq!(&trailer[96..96 + MLDSA65_SIGNATURE_LEN], &sig[..]);
+        assert_eq!(
+            v2_tail(trailer),
+            (
+                trailer.len() as u32,
+                MODULE_TRAILER_VERSION_2,
+                MODULE_TRAILER_ALG_ED25519_MLDSA65
+            )
+        );
+
+        // Either signature wrong fails the whole attach.
+        let mut bad_ed = ed;
+        bad_ed[0] ^= 1;
+        let mut image = payload.clone();
+        assert!(
+            attach_module_signatures(&mut image, Some((&bad_ed, &public)), Some((&sig, &pk)))
+                .is_err()
+        );
+        let mut bad_pq = sig.clone();
+        bad_pq[10] ^= 1;
+        assert!(
+            attach_module_signatures(&mut image, Some((&ed, &public)), Some((&bad_pq, &pk)))
+                .is_err()
+        );
+        assert_eq!(image, payload);
+    }
+
+    #[test]
+    fn sign_module_reads_files_and_refuses_double_signing() {
+        let dir = std::env::temp_dir().join(format!(
+            "narf-module-mldsa-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ko = dir.join("m.ko");
+        let payload = b"\x7fELF module bytes".to_vec();
+        std::fs::write(&ko, &payload).unwrap();
+        let pk = mldsa_pk();
+        let sig_path = dir.join("m.ko.mldsa");
+        std::fs::write(&sig_path, mldsa_sign(&payload, MODULE_MLDSA_CONTEXT)).unwrap();
+        // The public key as OpenSSL writes it: DER SubjectPublicKeyInfo.
+        let pk_path = dir.join("pk.der");
+        let mut der = MLDSA65_SPKI_PREFIX.to_vec();
+        der.extend_from_slice(&pk);
+        std::fs::write(&pk_path, &der).unwrap();
+        assert_eq!(read_mldsa65_public_key(&pk_path).unwrap(), pk);
+        let bad_path = dir.join("bad.der");
+        std::fs::write(&bad_path, &der[1..]).unwrap();
+        assert!(read_mldsa65_public_key(&bad_path).is_err());
+
+        let files = ModuleSignatureFiles {
+            ed25519: None,
+            mldsa65: Some((&sig_path, &pk_path)),
+        };
+        assert_eq!(files.describe(), "ML-DSA-65");
+        sign_module(&ko, &files).unwrap();
+        let signed = std::fs::read(&ko).unwrap();
+        assert_eq!(
+            signed.len(),
+            payload.len() + MLDSA65_SIGNATURE_LEN + 32 + 12
+        );
+        assert!(sign_module(&ko, &files).is_err(), "signed twice");
+        assert!(sign_module(&ko, &ModuleSignatureFiles::default()).is_err());
+        let half = PathBuf::from("x");
+        assert!(ModuleSignatureFiles::new(None, None, Some(&half), None).is_err());
+        assert!(ModuleSignatureFiles::new(Some(&half), None, None, None).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn attach_module_signature_cli_accepts_each_form() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: AttachModuleSignatureArgs,
+        }
+        let ed = [
+            "x",
+            "--module",
+            "m",
+            "--signature",
+            "s",
+            "--public-key",
+            "k",
+        ];
+        let pq = [
+            "x",
+            "--module",
+            "m",
+            "--mldsa-signature",
+            "s",
+            "--mldsa-public-key",
+            "k",
+        ];
+        assert!(Cli::try_parse_from(ed).is_ok());
+        assert!(Cli::try_parse_from(pq).is_ok());
+        assert!(Cli::try_parse_from(ed.iter().chain(&pq[3..])).is_ok());
+        assert!(Cli::try_parse_from(["x", "--module", "m"]).is_err());
+        assert!(Cli::try_parse_from(["x", "--module", "m", "--mldsa-signature", "s"]).is_err());
     }
 
     #[test]
@@ -5092,6 +5651,10 @@ SECTIONS
 fn build_module(args: &BuildModuleArgs, root: &Path) -> Result<PathBuf> {
     validate_board(args.arch, args.board, false, false)?;
     let triple = args.arch.triple();
+    // Board rustflags variant: keep its rlibs out of the generic
+    // target dir so alternating generic/raspi4b module builds do
+    // not thrash each other's artifacts (see `variant_target_dir`).
+    let target_dir = variant_target_dir(root, args.board, false);
     let package_manifest = args
         .manifest_path
         .clone()
@@ -5127,7 +5690,7 @@ fn build_module(args: &BuildModuleArgs, root: &Path) -> Result<PathBuf> {
         .arg("-p")
         .arg(&args.package)
         .arg("--target-dir")
-        .arg(root.join("target"))
+        .arg(&target_dir)
         .arg("--release")
         .arg("--target")
         .arg(triple)
@@ -5155,7 +5718,7 @@ fn build_module(args: &BuildModuleArgs, root: &Path) -> Result<PathBuf> {
         bail!("cargo rustc -p {} failed", args.package);
     }
 
-    let out_dir = root.join("target").join(triple).join("release");
+    let out_dir = target_dir.join(triple).join("release");
     let archive = out_dir.join(format!("lib{stem}.a"));
     if !archive.exists() {
         bail!(
@@ -5320,9 +5883,18 @@ fn build_module(args: &BuildModuleArgs, root: &Path) -> Result<PathBuf> {
         println!("cargo narf build build-module: wrapped module in bounded LZ4 envelope");
     }
 
-    if let (Some(signature), Some(public_key)) = (&args.signature, &args.public_key) {
-        sign_module(&out, signature, public_key)?;
-        println!("cargo narf build build-module: attached verified Ed25519 signature");
+    let signatures = ModuleSignatureFiles::new(
+        args.signature.as_ref(),
+        args.public_key.as_ref(),
+        args.mldsa_signature.as_ref(),
+        args.mldsa_public_key.as_ref(),
+    )?;
+    if !signatures.is_empty() {
+        sign_module(&out, &signatures)?;
+        println!(
+            "cargo narf build build-module: attached verified {} signature",
+            signatures.describe()
+        );
     }
 
     let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
@@ -5366,6 +5938,8 @@ const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
     ("narf-accel", "intel_npu", "Intel NPU"),
     ("narf-drivers-gpu-intel", "intel_gpu", "Intel GPU"),
     ("narf-drivers-gpu-amdgpu", "amdgpu", "AMD GPU"),
+    // The AMD CCP over the PCI, DMA, crypto and DMA engine KABI.
+    ("narf-drivers-crypto-ccp", "ccp", "AMD CCP module"),
     ("narf-drivers-net-realtek", "realtek", "RTL8125 module"),
     ("narf-drivers-net-mlx4", "mlx4", "ConnectX-3 module"),
     ("narf-drivers-net-mlx5", "mlx5", "ConnectX-4 module"),
@@ -5416,6 +5990,24 @@ const COMPRESSED_DRIVER_MODULE_FIXTURES: &[(&str, &str, &str)] = &[
         "ledtrig_narf",
         "ledtrig-narf",
     ),
+    ("narf-drivers-leds-gpio", "leds_gpio", "leds-gpio"),
+    ("narf-drivers-leds-pwm", "leds_pwm", "leds-pwm"),
+    (
+        "narf-drivers-leds-activity",
+        "ledtrig_activity",
+        "ledtrig-activity",
+    ),
+    ("narf-drivers-leds-cpu", "ledtrig_cpu", "ledtrig-cpu"),
+    (
+        "narf-drivers-leds-input-events",
+        "ledtrig_input_events",
+        "ledtrig-input-events",
+    ),
+    (
+        "narf-drivers-leds-backlight",
+        "ledtrig_backlight",
+        "ledtrig-backlight",
+    ),
 ];
 
 /// Every dual-build driver package whose `.ko` the kernel-test image stages
@@ -5441,6 +6033,7 @@ const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
     ("narf-drivers-net-igc", &["modules/e2e/igc"]),
     ("narf-drivers-gpu-intel", &["modules/e2e/intel-gpu"]),
     ("narf-drivers-gpu-amdgpu", &["modules/e2e/amdgpu"]),
+    ("narf-drivers-crypto-ccp", &["modules/e2e/ccp"]),
     ("narf-drivers-net-realtek", &["modules/e2e/wired"]),
     ("narf-drivers-net-mlx4", &["modules/e2e/wired"]),
     ("narf-drivers-net-mlx5", &["modules/e2e/wired"]),
@@ -5467,6 +6060,12 @@ const DRIVER_MODULE_FIXTURE_TESTS: &[(&str, &[&str])] = &[
     ("narf-drivers-leds-pattern", &["modules/e2e/leds"]),
     ("narf-drivers-leds-transient", &["modules/e2e/leds"]),
     ("narf-drivers-leds-narf-patterns", &["modules/e2e/leds"]),
+    ("narf-drivers-leds-gpio", &["modules/e2e/leds"]),
+    ("narf-drivers-leds-pwm", &["modules/e2e/leds"]),
+    ("narf-drivers-leds-activity", &["modules/e2e/leds"]),
+    ("narf-drivers-leds-cpu", &["modules/e2e/leds"]),
+    ("narf-drivers-leds-input-events", &["modules/e2e/leds"]),
+    ("narf-drivers-leds-backlight", &["modules/e2e/leds"]),
 ];
 
 /// The kernel-test subtree every driver `.ko` fixture smoke lives under.
@@ -5482,11 +6081,11 @@ pub(crate) fn driver_module_fixture_tests(package: &str) -> &'static [&'static s
         .map_or(&[MODULE_E2E_SUBSYSTEM], |(_, tests)| tests)
 }
 
-/// CI's module-only filter for `build build-module`: `CI_BUILD_MODULE_CRATES`
-/// is `cargo narf ci affected`'s `module_crates` output, a JSON array of
-/// the crates a module-only diff changed, or empty on every other run. The
-/// `build-module` job builds a fixed list of `.ko`s; with the filter set it
-/// builds only the ones the diff touched. Unset, empty or `[]` builds
+/// CI's filter for `build build-module`: `CI_BUILD_MODULE_CRATES` is
+/// `cargo narf ci affected`'s `module_crates` output, a JSON array of the
+/// crates whose `.ko` compiles something the diff changed. The
+/// `build-module` job walks a fixed list of `.ko`s; with the filter set it
+/// builds only the ones named. Unset, empty or `[]` builds
 /// everything, so a missing output can only over-build.
 fn ci_build_module_selected(package: &str, filter: Option<&str>) -> Result<bool> {
     let Some(filter) = filter.map(str::trim).filter(|f| !f.is_empty()) else {
@@ -5677,6 +6276,8 @@ fn build_module_fixture_inner(
         compress,
         signature: None,
         public_key: None,
+        mldsa_signature: None,
+        mldsa_public_key: None,
     };
     let ko = build_module(&ko_args, root)?;
     Ok(std::fs::read(&ko)?)
@@ -5831,7 +6432,21 @@ fn kernel_abi_hash_from_source(root: &Path) -> Result<u32> {
 /// hash; the two cannot drift.
 fn kernel_symvers_from_source(root: &Path) -> Result<Vec<(String, u32)>> {
     let out = run_kabi_helper(root, "kabi-symvers", KABI_SYMVERS_MAIN)?;
-    parse_symvers_text(&out)
+    let mut symvers = parse_symvers_text(&out)?;
+    // Stack-protector runtime pair; CRCs must match
+    // modules/src/kabi.rs STACK_CHK_*_CRC (crc_for_signature of the
+    // same strings) and the frame's KSYMTAB registration.
+    fn fnv(bytes: &[u8]) -> u32 {
+        let mut h: u32 = 0x811C_9DC5;
+        for b in bytes {
+            h ^= u32::from(*b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        h
+    }
+    symvers.push(("__stack_chk_guard".to_string(), fnv(b"__stack_chk_guard")));
+    symvers.push(("__stack_chk_fail".to_string(), fnv(b"__stack_chk_fail()")));
+    Ok(symvers)
 }
 
 /// The checked-in kernel ABI lock: one `name crc` line per export,
@@ -5840,7 +6455,7 @@ fn kernel_symvers_from_source(root: &Path) -> Result<Vec<(String, u32)>> {
 /// so two PRs that each added an export each set it to a value that
 /// was only right without the other, both passed CI on their own base,
 /// and main went red after the second merge (four golden fixes between
-/// Dec 14 and Dec 16). With one line per export, PRs that add
+/// Dec 14 and Dec 16, and more after). With one line per export, PRs that add
 /// different exports touch different lines and merge cleanly into a
 /// lock that matches the merged table; two PRs that touch the same
 /// spot conflict in git before anything merges.
@@ -6142,6 +6757,11 @@ fn allowed_kabi_exports(root: &Path) -> Result<Vec<String>> {
     if names.is_empty() {
         bail!("found no kernel-ABI exports in {}", path.display());
     }
+    // Compiler-runtime symbols every stack-protected module
+    // references; registered in KSYMTAB by the frame at boot
+    // (frame/src/canary.rs), not part of the narf_* KABI surface.
+    names.push("__stack_chk_guard".to_string());
+    names.push("__stack_chk_fail".to_string());
     Ok(names)
 }
 
@@ -6306,10 +6926,16 @@ mod narf_versions_tests {
         // The whole-table hash the kernel publishes is the order-free
         // fold of the per-export CRCs, so the lock fixes it too. This
         // keeps the hash helper honest without a golden number of its
-        // own that parallel PRs would fight over.
+        // own that parallel PRs would fight over. The stack-protector
+        // pair is in the symvers table (and so the lock) but outside the
+        // kernel_abi! block the hash folds, so it is left out here.
         let root = workspace_root();
         let text = std::fs::read_to_string(root.join(KABI_LOCK_PATH)).unwrap();
-        let lock = parse_symvers_text(&text).unwrap();
+        let lock: Vec<(String, u32)> = parse_symvers_text(&text)
+            .unwrap()
+            .into_iter()
+            .filter(|(name, _)| !matches!(name.as_str(), "__stack_chk_guard" | "__stack_chk_fail"))
+            .collect();
         assert_eq!(
             kernel_abi_hash_from_source(&root).unwrap(),
             kernel_abi_hash_from_symvers(&lock)
@@ -6474,6 +7100,20 @@ fn kernel_rustflags(root: &Path, arch: Arch, board: Board) -> Vec<String> {
         "relocation-model=static",
         "-C",
         "link-arg=--emit-relocs",
+        // Stack canaries (frame/src/canary.rs): compiler-emitted
+        // guard check in every non-trivial frame, both arches and
+        // module builds. The lowering references the global
+        // __stack_chk_guard/__stack_chk_fail pair on both kernel
+        // targets; modules resolve them through KSYMTAB.
+        "-Z",
+        "stack-protector=strong",
+        // Compiler frame accounting for the stack-frame budget gate
+        // (dev/frame_budget.rs): LLVM records every function's frame
+        // size in a non-alloc .stack_sizes section. Both arches, so
+        // the gate is not x86_64-only like the prologue scan it
+        // replaced.
+        "-Z",
+        "emit-stack-sizes",
     ]
     .into_iter()
     .map(str::to_string)
@@ -6709,6 +7349,29 @@ mod board_profile_tests {
     }
 
     #[test]
+    fn variant_target_dirs_isolate_rustflags_variants() {
+        let root = Path::new("/narf");
+        // The generic build keeps the historical layout external
+        // consumers name directly.
+        assert_eq!(
+            variant_target_dir(root, Board::Generic, false),
+            Path::new("/narf/target")
+        );
+        // Rustflags variants must not share it: alternating
+        // generic/raspi4b (or KASAN) builds in one target dir
+        // overwrite each other's rlibs and force a whole-graph
+        // recompile on every flip back.
+        assert_eq!(
+            variant_target_dir(root, Board::Raspi4b, false),
+            Path::new("/narf/target/board-raspi4b")
+        );
+        assert_eq!(
+            variant_target_dir(root, Board::Generic, true),
+            Path::new("/narf/target/kasan")
+        );
+    }
+
+    #[test]
     fn board_cli_parsing_defaults_generic() {
         let plain = BuildArgs::parse_from(["cargo-narf", "--arch=aarch64"]);
         assert_eq!(plain.board, Board::Generic);
@@ -6726,11 +7389,27 @@ mod board_profile_tests {
 fn config_module_manifest(selection: &configs::ModuleSelection, root: &Path) -> Result<PathBuf> {
     let relative = match (selection.group, selection.key) {
         ("accel", "intel_npu") => "accel/Cargo.toml".to_string(),
+        ("bluetooth", "btintel_pcie") => "drivers/bluetooth/btintel-pcie/Cargo.toml".to_string(),
+        ("bluetooth", "btusb") => "drivers/bluetooth/btusb/Cargo.toml".to_string(),
         ("net", key) => format!("drivers/net/{key}/Cargo.toml"),
         ("storage", "nvme") => "drivers/nvme/Cargo.toml".to_string(),
         ("storage", key) => format!("drivers/storage/{key}/Cargo.toml"),
+        ("platform", "acpi_input") => "drivers/platform/acpi_input/Cargo.toml".to_string(),
+        ("platform", "samsung_hotkey") => "drivers/platform/samsung_hotkey/Cargo.toml".to_string(),
         ("platform", "system76_kbd") => "drivers/platform/system76_kbd/Cargo.toml".to_string(),
+        ("platform", "thinkpad_hkey") => "drivers/platform/thinkpad_hkey/Cargo.toml".to_string(),
         ("platform", "thinkpad_led") => "drivers/platform/thinkpad_led/Cargo.toml".to_string(),
+        ("platform", key) => format!("drivers/platform/{key}/Cargo.toml"),
+        ("serial", key) => format!("drivers/serial/{key}/Cargo.toml"),
+        ("wireless", key) => format!("drivers/wireless/{key}/Cargo.toml"),
+        ("usb", "cdc_acm") => "drivers/usb/cdc-acm/Cargo.toml".to_string(),
+        ("usb", "cdc_ecm") => "drivers/usb/cdc-ecm/Cargo.toml".to_string(),
+        ("usb", "cdc_ncm") => "drivers/usb/cdc-ncm/Cargo.toml".to_string(),
+        ("usb", key) => format!("drivers/usb/{key}/Cargo.toml"),
+        ("thunderbolt", "nhi") => "drivers/thunderbolt/Cargo.toml".to_string(),
+        ("video", "uvcvideo") => "drivers/video/uvcvideo/Cargo.toml".to_string(),
+        ("virtio", "blk") => "drivers/virtio/blk/Cargo.toml".to_string(),
+        ("fs", key) => format!("drivers/fs/{key}/Cargo.toml"),
         (group, key) => bail!(
             "config module {group}/{key} (package {}) has no in-tree manifest mapping — \
              add it to `config_module_manifest` with the translator row",
@@ -6792,6 +7471,13 @@ fn composition_plan(args: &BuildArgs, root: &Path) -> Result<composition::Plan> 
     if args.arch != Arch::X86_64 && plan.modules().any(|module| module.package == "narf-accel") {
         bail!("the loadable Intel NPU driver requires --arch x86_64");
     }
+    if args.arch != Arch::X86_64
+        && plan
+            .modules()
+            .any(|module| module.package == "narf-drivers-bluetooth-btintel-pcie")
+    {
+        bail!("the loadable btintel_pcie driver requires --arch x86_64");
+    }
     Ok(plan)
 }
 
@@ -6828,6 +7514,8 @@ fn build_module_args_for_component(
         compress: component.compress,
         signature: component.signature.clone(),
         public_key: component.public_key.clone(),
+        mldsa_signature: None,
+        mldsa_public_key: None,
     }
 }
 
@@ -6900,16 +7588,38 @@ mod config_module_tests {
                 manifest.display()
             );
             let expected = root.join(match (group, key) {
+                ("accel", "intel_npu") => "accel/Cargo.toml".to_string(),
                 ("net", key) => format!("drivers/net/{key}/Cargo.toml"),
                 ("storage", "nvme") => "drivers/nvme/Cargo.toml".to_string(),
                 ("storage", key) => format!("drivers/storage/{key}/Cargo.toml"),
+                ("platform", "acpi_input") => "drivers/platform/acpi_input/Cargo.toml".to_string(),
+                ("platform", "samsung_hotkey") => {
+                    "drivers/platform/samsung_hotkey/Cargo.toml".to_string()
+                }
                 ("platform", "system76_kbd") => {
                     "drivers/platform/system76_kbd/Cargo.toml".to_string()
+                }
+                ("platform", "thinkpad_hkey") => {
+                    "drivers/platform/thinkpad_hkey/Cargo.toml".to_string()
                 }
                 ("platform", "thinkpad_led") => {
                     "drivers/platform/thinkpad_led/Cargo.toml".to_string()
                 }
-                ("accel", "intel_npu") => "accel/Cargo.toml".to_string(),
+                ("platform", key) => format!("drivers/platform/{key}/Cargo.toml"),
+                ("serial", key) => format!("drivers/serial/{key}/Cargo.toml"),
+                ("wireless", key) => format!("drivers/wireless/{key}/Cargo.toml"),
+                ("usb", "cdc_acm") => "drivers/usb/cdc-acm/Cargo.toml".to_string(),
+                ("usb", "cdc_ecm") => "drivers/usb/cdc-ecm/Cargo.toml".to_string(),
+                ("usb", "cdc_ncm") => "drivers/usb/cdc-ncm/Cargo.toml".to_string(),
+                ("usb", key) => format!("drivers/usb/{key}/Cargo.toml"),
+                ("bluetooth", "btintel_pcie") => {
+                    "drivers/bluetooth/btintel-pcie/Cargo.toml".to_string()
+                }
+                ("bluetooth", "btusb") => "drivers/bluetooth/btusb/Cargo.toml".to_string(),
+                ("thunderbolt", "nhi") => "drivers/thunderbolt/Cargo.toml".to_string(),
+                ("video", "uvcvideo") => "drivers/video/uvcvideo/Cargo.toml".to_string(),
+                ("virtio", "blk") => "drivers/virtio/blk/Cargo.toml".to_string(),
+                ("fs", key) => format!("drivers/fs/{key}/Cargo.toml"),
                 _ => unreachable!("unmapped MODULE_CRATES entry"),
             });
             assert_eq!(manifest, expected, "key {key:?} maps to its crate manifest");
@@ -7042,6 +7752,11 @@ mod config_module_tests {
 
 fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
     validate_board(args.arch, args.board, args.native, args.kasan)?;
+    // Rustflags variants (raspi4b board, KASAN) build into their
+    // own target dir so they cannot evict the generic build's
+    // artifacts — or be evicted by it — between CI legs. See
+    // `variant_target_dir`.
+    let target_dir = variant_target_dir(root, args.board, args.kasan);
     validate_native(args, std::env::consts::ARCH)?;
     if args.native {
         println!(
@@ -7068,7 +7783,7 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
     cmd.arg("-p")
         .arg(&args.package)
         .arg("--target-dir")
-        .arg(root.join("target"))
+        .arg(&target_dir)
         .arg("--target")
         .arg(args.arch.triple())
         .arg("-Z")
@@ -7189,7 +7904,7 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
     } else {
         "release"
     };
-    let out = root.join("target").join(args.arch.triple()).join(profile);
+    let out = target_dir.join(args.arch.triple()).join(profile);
 
     // KASLR: fill the relocation table reserved by the linker script.
     //
@@ -7233,10 +7948,25 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
                 }
             }
             // Stack-frame budget on the image the merge gates test: every
-            // function's frame within 8 KiB unless listed, and the list only
-            // shrinks (frame_budget.rs).
-            if matches!(args.arch, Arch::X86_64) && features.contains("kernel-test") {
-                frame_budget::check(&elf, &root.join("build/frame-budget.txt"))?;
+            // function's compiler-reported frame within 8 KiB unless
+            // allowlisted with a reason, the recursion census, and the
+            // worst-path ceiling; every list only shrinks
+            // (frame_budget.rs). Enforced on both arches since the
+            // #4035 census extended the allowlist with arch-scoped
+            // aarch64 entries.
+            if features.contains("kernel-test") {
+                // The native-ring / user-mode-e2e shard builds inline
+                // differently from the canonical kernel-test image;
+                // the frame lists scope entries and ceilings to the
+                // variant they were censused in (frame_budget.rs).
+                let variant = if features.split(',').any(|f| f == "native-ring") {
+                    Some("native-ring")
+                } else if features.split(',').any(|f| f == "user-mode-e2e") {
+                    Some("user-mode-e2e")
+                } else {
+                    None
+                };
+                frame_budget::check(&elf, &root.join("build/frame-budget.txt"), true, variant)?;
             }
         }
     }
@@ -7503,6 +8233,52 @@ fn kernel_test_idle_secs() -> u64 {
         .unwrap_or(300)
 }
 
+/// How long the guest may take to print its first byte, however busy QEMU
+/// is. The kernel prints its banner within seconds of launch on every CI
+/// leg (at most 7 s measured), so a guest still silent after two minutes
+/// died before console init: a faulting early boot loops at 100% CPU and
+/// the idle check above never fires. `0` disables the check.
+fn kernel_test_first_output_secs() -> u64 {
+    std::env::var("XTASK_QEMU_FIRST_OUTPUT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(120)
+}
+
+/// How long the guest may print nothing after that, however busy QEMU is.
+/// Off by default, because a loaded developer machine can stretch a
+/// compute-heavy smoke; CI sets it from measured per-test times.
+fn kernel_test_silence_secs() -> u64 {
+    std::env::var("XTASK_QEMU_SILENCE_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Kill reason for a guest that is silent past the caps above, or `None`.
+/// `printed` is whether the guest has written anything since launch.
+fn silence_kill_reason(
+    printed: bool,
+    serial_silence: Duration,
+    first_output_secs: u64,
+    silence_secs: u64,
+) -> Option<String> {
+    let past = |cap: u64| cap != 0 && serial_silence >= Duration::from_secs(cap);
+    if !printed && past(first_output_secs) {
+        Some(format!(
+            "printed nothing in the first {first_output_secs}s (hung before console init; \
+             XTASK_QEMU_FIRST_OUTPUT_SECS adjusts)"
+        ))
+    } else if printed && past(silence_secs) {
+        Some(format!(
+            "printed nothing for {silence_secs}s (kernel hang; \
+             XTASK_QEMU_SILENCE_SECS adjusts)"
+        ))
+    } else {
+        None
+    }
+}
+
 const QEMU_CPU_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 const QEMU_CPU_ACTIVITY_WINDOW: Duration = Duration::from_secs(5);
 const QEMU_CPU_MIN_ACTIVITY_WINDOW: Duration = Duration::from_secs(1);
@@ -7696,8 +8472,8 @@ fn idle_kill_reason(idle_secs: u64, cpu_activity: Option<CpuActivityObservation>
 #[cfg(test)]
 mod qemu_liveness_tests {
     use super::{
-        format_cpu_activity, liveness_decision, parse_process_cpu_ticks, CpuActivityObservation,
-        LivenessDecision, LivenessObservation,
+        format_cpu_activity, liveness_decision, parse_process_cpu_ticks, silence_kill_reason,
+        CpuActivityObservation, LivenessDecision, LivenessObservation,
     };
     use std::time::Duration;
 
@@ -7772,6 +8548,21 @@ mod qemu_liveness_tests {
             decision(IDLE_TIMEOUT, cpu(Duration::from_secs(1), 10)),
             LivenessDecision::Alive
         );
+    }
+
+    #[test]
+    fn silence_caps_apply_to_a_cpu_busy_guest() {
+        let secs = Duration::from_secs;
+        let kill = |printed, silence| silence_kill_reason(printed, secs(silence), 120, 420);
+        // Never printed: the short first-output cap decides.
+        assert_eq!(kill(false, 119), None);
+        assert!(kill(false, 120).is_some_and(|r| r.contains("console init")));
+        // Printing guest: a slow smoke is fine up to the silence cap.
+        assert_eq!(kill(true, 419), None);
+        assert!(kill(true, 420).is_some());
+        // Zero turns either cap off.
+        assert_eq!(silence_kill_reason(false, secs(9_999), 0, 0), None);
+        assert_eq!(silence_kill_reason(true, secs(9_999), 120, 0), None);
     }
 
     #[test]
@@ -7967,6 +8758,8 @@ fn run_boot(
                 compress,
                 signature: None,
                 public_key: None,
+                mldsa_signature: None,
+                mldsa_public_key: None,
             };
             build_module(&ko_args, &root).and_then(|ko| Ok(std::fs::read(&ko)?))
         };
@@ -7994,6 +8787,8 @@ fn run_boot(
             compress: false,
             signature: None,
             public_key: None,
+            mldsa_signature: None,
+            mldsa_public_key: None,
         };
         match build_module(&rt_smoke, &root).and_then(|ko| Ok(std::fs::read(&ko)?)) {
             Ok(bytes) => fixtures.push(("lib/modules/narf_module_rt_smoke.ko".into(), bytes)),
@@ -8076,6 +8871,11 @@ fn run_boot(
     let qemu = args.arch.qemu_bin();
     let mut cmd = Command::new(qemu);
     cmd.args(qemu_boot_args(args, &kernel)?);
+    // Asked where the CPUs are if the guest has to be killed.
+    let control = gate_exit.then(guest_cpus::Socket::new).flatten();
+    if let Some(control) = &control {
+        cmd.args(control.qemu_args());
+    }
     // Kernel-test boots are extremely verbose. Capture their serial stream so
     // a passing gate prints only its summary; retain a bounded diagnostic tail
     // for failures and timeouts. Interactive `run` keeps streaming normally.
@@ -8118,6 +8918,8 @@ fn run_boot(
 
     let secs = timeout_secs;
     let idle_secs = kernel_test_idle_secs();
+    let first_output_secs = kernel_test_first_output_secs();
+    let silence_secs = kernel_test_silence_secs();
     // A panicked kernel may halt without QEMU exiting; allow the dump to
     // drain, then stop waiting.
     const PANIC_GRACE: Duration = Duration::from_secs(10);
@@ -8129,9 +8931,10 @@ fn run_boot(
             break status;
         }
         let now = std::time::Instant::now();
+        let last_output_ms = progress.last_output_ms.load(Ordering::Acquire);
         let silent_ms = (now - started)
             .as_millis()
-            .saturating_sub(u128::from(progress.last_output_ms.load(Ordering::Acquire)));
+            .saturating_sub(u128::from(last_output_ms));
         let serial_silence = Duration::from_millis(u64::try_from(silent_ms).unwrap_or(u64::MAX));
         let cpu_activity = cpu_liveness.observe(now);
         if progress.panicked.load(Ordering::Acquire) && panic_seen_at.is_none() {
@@ -8147,6 +8950,18 @@ fn run_boot(
             }) == LivenessDecision::KillForIdleness
         {
             Some(idle_kill_reason(idle_secs, cpu_activity))
+        } else if let Some(reason) = gate_exit
+            .then(|| {
+                silence_kill_reason(
+                    last_output_ms != 0,
+                    serial_silence,
+                    first_output_secs,
+                    silence_secs,
+                )
+            })
+            .flatten()
+        {
+            Some(reason)
         } else if panic_seen_at.is_some_and(|at| now - at >= PANIC_GRACE) {
             Some("reported a kernel panic/fault and did not exit".to_string())
         } else {
@@ -8154,6 +8969,12 @@ fn run_boot(
         };
         if let Some(reason) = reason {
             let cpu_state = format_cpu_activity(cpu_activity);
+            if let Some(control) = &control {
+                match control.report() {
+                    Ok(cpus) => println!("cargo narf: the guest's CPUs before the kill:\n{cpus}"),
+                    Err(e) => println!("cargo narf: the guest's CPUs are not known: {e:#}"),
+                }
+            }
             child.kill()?;
             child.wait()?;
             let serial = serial_reader
@@ -8337,7 +9158,7 @@ mod kernel_test_split_tests {
     use super::{
         ci_kernel_test_groups, dedupe_subsystem_prefixes, full_suite_groups, group_selects,
         interpret_boot, parse_partial_boot_results, split_filter_list, Arch, BootOutcome,
-        GroupVerdict,
+        GroupSpec, GroupVerdict,
     };
 
     #[test]
@@ -8349,6 +9170,8 @@ mod kernel_test_split_tests {
             "drivers/fs/ext2",
             "drivers/gpu",
             "drivers/wireless/ath11k",
+            "drivers/wireless/iwlwifi",
+            "drivers/wireless/iwlwifi/gen2/ba",
             "drivers/nvme",
             "drivers/usb",
             "filesystem/page_cache",
@@ -8388,6 +9211,8 @@ mod kernel_test_split_tests {
         assert_eq!(label_of("drivers/fs/ext2"), "filesystem");
         assert_eq!(label_of("drivers/gpu"), "drivers-rest");
         assert_eq!(label_of("drivers/wireless/ath11k"), "drivers-wireless");
+        assert_eq!(label_of("drivers/wireless/iwlwifi/mlo"), "iwlwifi");
+        assert_eq!(label_of("drivers/wireless/iwlwifi/gen2/ba"), "iwlwifi-gen2");
         assert_eq!(label_of("memory"), "core");
         assert_eq!(label_of("some/future/subsystem"), "core");
     }
@@ -8403,7 +9228,7 @@ mod kernel_test_split_tests {
     #[test]
     fn ci_groups_full_run_is_the_fixed_partition() {
         let groups = ci_kernel_test_groups(None, Some("drivers/gpu")).unwrap();
-        assert_eq!(groups.len(), 9);
+        assert_eq!(groups.len(), 11);
         let core = groups.iter().find(|g| g.label == "core").unwrap();
         assert_eq!(core.subsystems, "");
         assert!(core.exclude.split(',').any(|e| e == "drivers/gpu"));
@@ -8418,16 +9243,29 @@ mod kernel_test_split_tests {
     }
 
     #[test]
-    fn ci_groups_small_selection_is_one_group_per_tag() {
-        let groups =
-            ci_kernel_test_groups(Some("drivers/wireless/iwlwifi,frame"), Some("drivers/gpu"))
-                .unwrap();
+    fn ci_groups_small_selection_boots_its_own_tags() {
+        let groups = ci_kernel_test_groups(Some("frame"), Some("drivers/gpu")).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].label, "frame");
+        assert_eq!(groups[0].slug, "0-frame");
+
+        // A few tags share a job, in order, none lost or repeated.
+        let tags = ["drivers/wireless/rtw88", "frame", "wireless", "abi", "io"];
+        let groups = ci_kernel_test_groups(Some(&tags.join(",")), Some("drivers/gpu")).unwrap();
         assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].label, "drivers/wireless/iwlwifi");
-        assert_eq!(groups[0].slug, "0-drivers-wireless-iwlwifi");
-        assert_eq!(groups[0].subsystems, "drivers/wireless/iwlwifi");
-        assert_eq!(groups[0].exclude, "drivers/gpu");
-        assert_eq!(groups[1].label, "frame");
+        assert_eq!(groups[0].label, "shard-1");
+        assert_eq!(groups[1].label, "io");
+        assert!(groups.iter().all(|g| g.exclude == "drivers/gpu"));
+        let kept: Vec<&str> = groups
+            .iter()
+            .flat_map(|g| g.subsystems.split(','))
+            .collect();
+        assert_eq!(kept, tags);
+
+        // btrfs never shares a job: a later boot would replace its image.
+        let groups = ci_kernel_test_groups(Some("bpf,drivers/fs/btrfs,frame"), None).unwrap();
+        let jobs: Vec<&str> = groups.iter().map(|g| g.subsystems.as_str()).collect();
+        assert_eq!(jobs, ["drivers/fs/btrfs", "bpf,frame"]);
     }
 
     #[test]
@@ -8441,25 +9279,92 @@ mod kernel_test_split_tests {
         assert!(groups.is_empty());
         // A parent of the exclusion is kept; the exclusion still
         // applies inside its boot.
+        // It spans several fixed groups, so it runs as those.
         let groups = ci_kernel_test_groups(Some("drivers"), Some("drivers/gpu")).unwrap();
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].exclude, "drivers/gpu");
+        let labels: Vec<&str> = groups.iter().map(|g| g.label.as_str()).collect();
+        for want in [
+            "btrfs",
+            "drivers-rest",
+            "drivers-wireless",
+            "iwlwifi",
+            "iwlwifi-gen2",
+        ] {
+            assert!(labels.contains(&want), "{labels:?}");
+        }
+        assert!(!labels.contains(&"core") && !labels.contains(&"bpf"));
+        assert!(groups
+            .iter()
+            .all(|g| g.exclude.split(',').any(|e| e == "drivers/gpu")));
     }
 
     #[test]
-    fn ci_groups_large_selection_shards_without_losing_tags() {
-        let tags: Vec<String> = (0..40).map(|i| format!("subsystem{i}")).collect();
+    fn ci_groups_replace_only_the_tags_that_span_groups() {
+        // `drivers/wireless` runs as the three groups that hold it, a tag one
+        // of them covers does not run twice, and the rest stay their own boots.
+        let groups = ci_kernel_test_groups(
+            Some("frame,drivers/wireless,drivers/wireless/rtw/x,io"),
+            Some("drivers/gpu"),
+        )
+        .unwrap();
+        let labels: Vec<&str> = groups.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["iwlwifi-gen2", "iwlwifi", "drivers-wireless", "shard-1"]
+        );
+        assert_eq!(groups[3].subsystems, "frame,io");
+
+        // `drivers/fs` brings the whole filesystem group.
+        let groups = ci_kernel_test_groups(Some("filesystem/xattr,drivers/fs"), None).unwrap();
+        let labels: Vec<&str> = groups.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(labels, ["btrfs", "filesystem"]);
+    }
+
+    #[test]
+    fn ci_groups_wide_selection_runs_the_whole_groups_it_touches() {
+        // Thirteen tags across two fixed groups (`net` and `bpf`), plus a
+        // GPU tag that belongs to the GPU job.
+        let mut tags: Vec<String> = (0..12).map(|i| format!("net/case{i}")).collect();
+        tags.push("bpf/verifier".into());
+        tags.push("drivers/gpu/dcn".into());
         let groups = ci_kernel_test_groups(Some(&tags.join(",")), Some("drivers/gpu")).unwrap();
-        assert_eq!(groups.len(), 10);
-        let kept: Vec<&str> = groups
-            .iter()
-            .flat_map(|g| g.subsystems.split(','))
-            .collect();
-        assert_eq!(kept.len(), tags.len());
-        for (want, got) in tags.iter().zip(kept.iter()) {
-            assert_eq!(want, got);
+        let labels: Vec<&str> = groups.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert!(labels.contains(&"net") && labels.contains(&"bpf"));
+
+        // Every selected tag is run by some group, wherever it lives: one
+        // tag per fixed group, one in `core`, and one parent entry that
+        // spans several groups.
+        let mut wide = tags.clone();
+        for extra in ["scheduler", "frame/smp", "userspace/exec", "drivers"] {
+            wide.push(extra.into());
         }
-        assert_eq!(groups[0].label, "shard-1");
+        let groups = ci_kernel_test_groups(Some(&wide.join(",")), Some("drivers/gpu")).unwrap();
+        for tag in wide.iter().filter(|t| !t.starts_with("drivers/gpu")) {
+            let covered = groups.iter().any(|g| {
+                let spec = GroupSpec {
+                    label: String::new(),
+                    include: split_filter_list(Some(&g.subsystems)),
+                    exclude: split_filter_list(Some(&g.exclude)),
+                };
+                group_selects(&spec, tag)
+            });
+            // `drivers` itself is split between groups; its parts are what
+            // must be there.
+            assert!(covered || tag == "drivers", "{tag} not covered");
+        }
+        for part in ["drivers/usb", "drivers/fs/btrfs", "drivers/wireless/mt76"] {
+            assert!(
+                groups.iter().any(|g| group_selects(
+                    &GroupSpec {
+                        label: String::new(),
+                        include: split_filter_list(Some(&g.subsystems)),
+                        exclude: split_filter_list(Some(&g.exclude)),
+                    },
+                    part
+                )),
+                "{part} not covered"
+            );
+        }
     }
 
     #[test]
@@ -8720,7 +9625,7 @@ fn kernel_test_timeout_secs() -> u64 {
 /// slowest group's measured time: headroom for TCG variance and host
 /// load, while a hang in any group costs at most 900 s instead of the
 /// whole phase's 2400 s — and the other groups still run and report.
-/// A healthy split run totals ≈880 s of guest time plus nine short
+/// A healthy split run totals ≈880 s of guest time plus eleven short
 /// boots, well inside the kernel-test job's 60-minute limit.
 fn kernel_test_group_timeout_secs() -> u64 {
     std::env::var("XTASK_QEMU_GROUP_TIMEOUT_SECS")
@@ -8761,6 +9666,13 @@ struct GroupSpec {
 /// ≈125 s, syscall_abi ≈70 s, bpf ≈60 s, net ≈55 s, drivers/wireless
 /// ≈35 s, filesystem + drivers/fs remainder ≈30 s, drivers-rest ≈20 s,
 /// core ≈60 s.
+///
+/// iwlwifi boots apart from the other wireless drivers, in two halves. The
+/// wireless fixtures keep the DMA buffers of a device dropped while armed, as
+/// the drivers do, and one guest did not have enough for all of them: about
+/// 3700 tests used up aarch64's 1 GiB, so that 301 iwlwifi tests skipped and
+/// 14 failed on "DMA allocation failed", and x86_64 ran out in the last part
+/// of iwlwifi. In one boot they also took 905 s on x86_64, past the cap.
 const FULL_SUITE_GROUPS: &[(&str, &[&str], &[&str])] = &[
     ("btrfs", &["drivers/fs/btrfs"], &[]),
     ("userspace", &["userspace"], &[]),
@@ -8772,7 +9684,17 @@ const FULL_SUITE_GROUPS: &[(&str, &[&str], &[&str])] = &[
         &["filesystem", "drivers/fs"],
         &["drivers/fs/btrfs"],
     ),
-    ("drivers-wireless", &["drivers/wireless"], &[]),
+    ("iwlwifi-gen2", &["drivers/wireless/iwlwifi/gen2"], &[]),
+    (
+        "iwlwifi",
+        &["drivers/wireless/iwlwifi"],
+        &["drivers/wireless/iwlwifi/gen2"],
+    ),
+    (
+        "drivers-wireless",
+        &["drivers/wireless"],
+        &["drivers/wireless/iwlwifi"],
+    ),
     (
         "drivers-rest",
         &["drivers"],
@@ -8828,10 +9750,9 @@ fn subsystem_prefix_selected(have: &str, want: &str) -> bool {
 /// Whether `group`'s filters select `subsystem`, under the guest's
 /// semantics: selected by any include entry (or by the empty include,
 /// which selects everything), and not excluded by any exclude entry.
-/// Test-only: it exists so the unit tests can prove the full-suite
-/// table partitions the registry exactly; group boots themselves are
-/// selected by the guest from the same filters.
-#[cfg(test)]
+/// The unit tests also prove with it that the full-suite table partitions
+/// the registry exactly; group boots themselves are selected by the guest
+/// from the same filters.
 fn group_selects(group: &GroupSpec, subsystem: &str) -> bool {
     (group.include.is_empty()
         || group
@@ -8842,6 +9763,23 @@ fn group_selects(group: &GroupSpec, subsystem: &str) -> bool {
             .exclude
             .iter()
             .any(|w| subsystem_prefix_selected(subsystem, w))
+}
+
+/// Whether `group` can run any test that the filter entry `tag` selects:
+/// one of them lies in the other's subtree, and the group does not exclude
+/// the entry outright. Errs towards true, since an extra group only adds
+/// tests.
+fn group_touches(group: &GroupSpec, tag: &str) -> bool {
+    let included = group.include.is_empty()
+        || group
+            .include
+            .iter()
+            .any(|w| subsystem_prefix_selected(tag, w) || subsystem_prefix_selected(w, tag));
+    included
+        && !group
+            .exclude
+            .iter()
+            .any(|w| subsystem_prefix_selected(tag, w))
 }
 
 /// Split a validated comma-separated filter value into its entries.
@@ -8886,17 +9824,19 @@ struct CiKernelTestGroup {
     exclude: String,
 }
 
-/// Small affected selections fan out one job per tag (Mode A in the
-/// 2026-12-08 fan-out scope); above this many deduped tags the
-/// selection is sharded instead, so a cross-cutting change cannot
-/// mint an unbounded matrix.
-const CI_KERNEL_TEST_MODE_A_MAX: usize = 16;
-/// Tags per shard above the Mode A threshold. Each shard job boots
-/// once per tag (`--split`), so this bounds the serial boots a
-/// shard pays; four keeps a shard of slow groups inside the group
-/// job timeout while still fanning a 136-tag closure out to 34
-/// jobs per arch.
+/// Up to this many deduped tags an affected selection boots tag by tag.
+/// Above it the selection runs the fixed full-suite groups it touches
+/// instead: a boot costs ~25 s and a job ~2 min of setup before any test
+/// runs, and the whole eleven-group suite is eleven jobs, so a wide selection
+/// is cheaper as whole groups than as dozens of single-tag boots.
+const CI_KERNEL_TEST_TAG_MODE_MAX: usize = 12;
+/// Tags per job in tag mode. Each job boots once per tag (`--split`), so
+/// this trades runner slots (the repository runs 20 jobs at once) against
+/// the serial boots one job pays. Four healthy boots take a few minutes; a
+/// job whose boots all hang runs into its own timeout and fails there.
 const CI_KERNEL_TEST_SHARD_TAGS: usize = 4;
+/// The tests that write the disk image `ci btrfs-postflight` checks.
+const BTRFS_SUBSYSTEM: &str = "drivers/fs/btrfs";
 /// Per-boot filter budget: each group boot passes one include entry
 /// (split mode) plus the exclude list on its own kernel cmdline, so
 /// no single boot's filter may exceed the affected planner's
@@ -8923,8 +9863,9 @@ fn ci_group_slug(label: &str) -> String {
 /// wrapper only prints the JSON. Coverage contract: the union of
 /// the groups' selections is exactly the caller's selection minus
 /// the exclusions — full runs reuse `full_suite_groups` (the same
-/// partition `--split` boots locally), affected runs keep every
-/// deduped tag that is not fully excluded, in order.
+/// partition `--split` boots locally), small affected runs keep every
+/// deduped tag that is not fully excluded, in order. A wide affected
+/// run boots whole groups, so it covers at least its selection.
 fn ci_kernel_test_groups(
     subsystems: Option<&str>,
     exclude_subsystem: Option<&str>,
@@ -8946,24 +9887,45 @@ fn ci_kernel_test_groups(
                     .any(|excluded| subsystem_prefix_selected(entry, excluded))
             })
             .collect();
-        if kept.len() <= CI_KERNEL_TEST_MODE_A_MAX {
-            kept.into_iter()
-                .map(|entry| GroupSpec {
-                    label: entry.clone(),
-                    include: vec![entry],
-                    exclude: caller_exclude.clone(),
-                })
-                .collect()
+        // A tag above a fixed group (`drivers`) holds several groups' worth of
+        // tests, more than one boot's time limit is sized for: the groups it
+        // touches run in its place. A wide selection runs as whole groups too.
+        let (whole, tags): (Vec<String>, Vec<String>) = if kept.len() > CI_KERNEL_TEST_TAG_MODE_MAX
+        {
+            (kept, Vec::new())
         } else {
-            kept.chunks(CI_KERNEL_TEST_SHARD_TAGS)
-                .enumerate()
-                .map(|(idx, chunk)| GroupSpec {
-                    label: format!("shard-{}", idx + 1),
-                    include: chunk.to_vec(),
-                    exclude: caller_exclude.clone(),
+            kept.into_iter().partition(|tag| {
+                FULL_SUITE_GROUPS.iter().any(|(_, include, _)| {
+                    include
+                        .iter()
+                        .any(|w| *w != tag.as_str() && subsystem_prefix_selected(w, tag))
                 })
-                .collect()
-        }
+            })
+        };
+        let mut specs: Vec<GroupSpec> = full_suite_groups(&caller_exclude)
+            .into_iter()
+            .filter(|group| whole.iter().any(|tag| group_touches(group, tag)))
+            .collect();
+        // The btrfs postflight checks the disk image its job's last boot
+        // left behind, so btrfs tests get a job to themselves.
+        let (btrfs, rest): (Vec<String>, Vec<String>) = tags
+            .into_iter()
+            .filter(|tag| !specs.iter().any(|group| group_selects(group, tag)))
+            .partition(|tag| subsystem_prefix_selected(tag, BTRFS_SUBSYSTEM));
+        let shards = btrfs
+            .chunks(1)
+            .chain(rest.chunks(CI_KERNEL_TEST_SHARD_TAGS))
+            .enumerate()
+            .map(|(idx, chunk)| GroupSpec {
+                label: match chunk {
+                    [tag] => tag.clone(),
+                    _ => format!("shard-{}", idx + 1),
+                },
+                include: chunk.to_vec(),
+                exclude: caller_exclude.clone(),
+            });
+        specs.extend(shards);
+        specs
     };
     let mut groups = Vec::with_capacity(specs.len());
     for (idx, spec) in specs.into_iter().enumerate() {
@@ -10013,6 +10975,63 @@ fn musl_case_group(cmd: &str) -> &'static str {
 // modetest regression covers the 1280x800 transport scanout rather than the
 // legacy adapter's 1024x768 console mode.
 const VIRTIO_MODETEST_CASE: (&str, &str) = ("modetest -M virtio_gpu", "(1280x800)");
+
+/// How long the console has to stay silent, with the shell's prompt back,
+/// before a program that has not printed its success line counts as ended.
+///
+/// The shell waits for the program that it runs, so nothing should follow the
+/// prompt. The silence is for a program that leaves a child behind, which may
+/// still have something to print.
+const DEMO_QUIET: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// What the console did while a demo runs.
+struct DemoProgress {
+    /// How much output there was at the last look.
+    seen: usize,
+    /// When it last grew, since the program was started.
+    grew_at: std::time::Duration,
+}
+
+impl DemoProgress {
+    fn new(seen: usize) -> Self {
+        Self {
+            seen,
+            grew_at: std::time::Duration::ZERO,
+        }
+    }
+
+    /// With `len` bytes of output after `elapsed`: is the program over, and
+    /// nothing more to come from it?
+    fn ended(&mut self, len: usize, prompt_is_back: bool, elapsed: std::time::Duration) -> bool {
+        if len != self.seen {
+            self.seen = len;
+            self.grew_at = elapsed;
+        }
+        prompt_is_back && elapsed.saturating_sub(self.grew_at) >= DEMO_QUIET
+    }
+}
+
+#[cfg(test)]
+mod demo_progress_tests {
+    use super::{DemoProgress, DEMO_QUIET};
+    use std::time::Duration;
+
+    #[test]
+    fn a_demo_ends_after_a_silence_at_the_prompt() {
+        let second = Duration::from_secs(1);
+        let mut progress = DemoProgress::new(10);
+        // Silent without a prompt: it still runs.
+        assert!(!progress.ended(10, false, DEMO_QUIET * 5));
+        // The failure and the prompt come together. The silence starts there.
+        let at = DEMO_QUIET * 6;
+        assert!(!progress.ended(50, true, at));
+        assert!(!progress.ended(50, true, at + DEMO_QUIET - second));
+        // Output after the prompt starts it again.
+        assert!(!progress.ended(60, true, at + DEMO_QUIET));
+        assert!(!progress.ended(60, true, at + DEMO_QUIET * 2 - second));
+        assert!(progress.ended(60, true, at + DEMO_QUIET * 2));
+    }
+}
 
 /// Boot a single musl-demo case up to `attempts` times, returning true once
 /// it passes. Retries on BOTH an assertion miss and a boot-level error
@@ -15094,7 +16113,8 @@ fn stress_bench_cmd(args: &BuildArgs) -> Result<()> {
 /// pairs in that single VM, rather than one boot per command. Each
 /// command is typed at the `narf> ` prompt; it passes when its
 /// `expect` token appears (CR/LF-terminated) before the echo timeout
-/// and the shell returns to a prompt afterward. Returns
+/// and the shell returns to a prompt afterward. It fails early when the
+/// prompt is back without the token ([`DEMO_QUIET`]). Returns
 /// `(passed, failed)`.
 ///
 /// This keeps the full multi-vCPU/NUMA machine (so concurrency bugs
@@ -15423,7 +16443,27 @@ fn run_interactive_multi(
             break;
         }
 
-        match wait_for(pre, expect.as_bytes(), true, echo_to) {
+        // A program that fails says so and exits. Waiting the whole
+        // `echo_to` for it, in CI half of the job's time limit, kept the
+        // cases after the second failure from running at all. One that hangs
+        // gets all of it.
+        let started = std::time::Instant::now();
+        let mut progress = DemoProgress::new(pre);
+        let mut ended = false;
+        let reply = loop {
+            match wait_for(pre, expect.as_bytes(), true, Duration::from_millis(500)) {
+                Wait::TimedOut => {}
+                done => break done,
+            }
+            let len = captured.lock().map(|g| g.len()).unwrap_or(pre);
+            let prompt_is_back = scan(pre, b"narf> ", false).is_some();
+            ended = progress.ended(len, prompt_is_back, started.elapsed());
+            if ended || started.elapsed() >= echo_to {
+                break Wait::TimedOut;
+            }
+        };
+        let hangs = matches!(reply, Wait::TimedOut) && !ended;
+        match reply {
             Wait::Found(_) => {
                 passed += 1;
                 println!("cargo narf smoke musl-demo: ok — `{cmdline}` saw `{expect}`");
@@ -15431,9 +16471,13 @@ fn run_interactive_multi(
             Wait::TimedOut => {
                 failed += 1;
                 failed_cases.push((cmdline.to_string(), expect.to_string()));
-                eprintln!(
-                    "musl-demo: `{cmdline}` failed: did not see `{expect}` within {echo_secs}s"
-                );
+                if ended {
+                    eprintln!("musl-demo: `{cmdline}` failed: it ended without `{expect}`");
+                } else {
+                    eprintln!(
+                        "musl-demo: `{cmdline}` failed: did not see `{expect}` within {echo_secs}s"
+                    );
+                }
             }
             Wait::Died(why) => {
                 failed += 1;
@@ -15451,11 +16495,19 @@ fn run_interactive_multi(
         // child's output, so the next prompt can land on either side
         // of the token. From `pre` (just after the previous prompt)
         // the first `narf> ` is unambiguously this command's prompt.
-        match wait_for(pre, b"narf> ", false, prompt_to) {
+        // A program that used up its time without giving it back hangs: a
+        // second long wait would not change that.
+        let prompt_wait = if hangs {
+            prompt_to.min(DEMO_QUIET)
+        } else {
+            prompt_to
+        };
+        match wait_for(pre, b"narf> ", false, prompt_wait) {
             Wait::Found(end) => cursor = end,
             Wait::TimedOut => {
                 aborted = Some(format!(
-                    "shell did not return to a prompt within {prompt_secs}s after `{cmdline}`"
+                    "shell did not return to a prompt within {}s after `{cmdline}`",
+                    prompt_wait.as_secs()
                 ));
                 break;
             }
@@ -16995,6 +18047,8 @@ fn image_cmd(args: &BuildArgs) -> Result<()> {
             compress: false,
             signature: None,
             public_key: None,
+            mldsa_signature: None,
+            mldsa_public_key: None,
         };
         match build_module(&ko_args, &root) {
             Ok(path) => match std::fs::read(&path) {
@@ -17037,7 +18091,7 @@ fn image_cmd(args: &BuildArgs) -> Result<()> {
     for (path, bytes) in &fw_initramfs {
         cpio_entries.push((path.as_str(), bytes.as_slice()));
     }
-    let cpio = encode_cpio_newc(&cpio_entries);
+    let cpio = encode_boot_initramfs(&cpio_entries);
     let cpio_path = boot_dir.join("initramfs.cpio");
     std::fs::write(&cpio_path, &cpio)
         .with_context(|| format!("writing initramfs CPIO to {}", cpio_path.display()))?;
@@ -18739,6 +19793,7 @@ fn run_flat(cmd: Cmd) -> Result<()> {
             Ok(())
         }
         Cmd::ClippyChanged(args) => ci_clippy::run(&args, &workspace_root()?),
+        Cmd::EmbeddedBudget(args) => embedded_budget::run(&args),
         Cmd::CrateRelease(args) => crate_release::run(&args, &workspace_root()?),
         Cmd::Affected(args) => {
             let root = workspace_root()?;
@@ -18763,13 +19818,14 @@ fn run_flat(cmd: Cmd) -> Result<()> {
             Ok(())
         }
         Cmd::EfiImage(args) => efi_image::run(&args),
+        Cmd::BzImage(args) => bzimage_image::run(&args),
         Cmd::BuildModule(args) => {
             if !ci_build_module_selected(
                 &args.package,
                 std::env::var("CI_BUILD_MODULE_CRATES").ok().as_deref(),
             )? {
                 println!(
-                    "cargo narf build build-module: skipping {} (not changed by this module-only diff)",
+                    "cargo narf build build-module: skipping {} (its .ko compiles nothing this diff changed)",
                     args.package
                 );
                 return Ok(());
@@ -18778,9 +19834,16 @@ fn run_flat(cmd: Cmd) -> Result<()> {
             Ok(())
         }
         Cmd::AttachModuleSignature(args) => {
-            sign_module(&args.module, &args.signature, &args.public_key)?;
+            let signatures = ModuleSignatureFiles::new(
+                args.signature.as_ref(),
+                args.public_key.as_ref(),
+                args.mldsa_signature.as_ref(),
+                args.mldsa_public_key.as_ref(),
+            )?;
+            sign_module(&args.module, &signatures)?;
             println!(
-                "cargo narf build attach-module-signature: attached verified Ed25519 trailer to {}",
+                "cargo narf build attach-module-signature: attached verified {} trailer to {}",
+                signatures.describe(),
                 args.module.display()
             );
             Ok(())
@@ -19094,6 +20157,13 @@ fn host_test_cmd() -> Result<()> {
 /// and taints locals bound from `dma_addr()`, following `let y = x + …`
 /// aliases transitively. The CPU-side spelling is `cpu_ptr` / `cpu_mut_ptr`
 /// / `_at`.
+///
+/// Two spellings are NOT the tainted local and must not be read as it: a
+/// pattern constructor (`let Some(init)` binds `init`, not `Some`) and a
+/// path segment or field sharing the local's name (`core::ptr::…` is not
+/// a local called `ptr`). Reading either as the local flagged AHCI's
+/// boxed-controller reference and its MMIO volatile accesses, neither of
+/// which is a device address.
 #[cfg(test)]
 mod dma_addr_source_guard {
     use std::path::{Path, PathBuf};
@@ -19132,14 +20202,20 @@ mod dma_addr_source_guard {
     }
 
     /// Whole-identifier search: `phys` must not match inside `rx_phys`.
+    /// A path segment (`core::ptr::…`) or field (`self.ptr`) that happens
+    /// to share a tainted local's name is not that local, so those
+    /// occurrences do not count; a bare `ptr` still does.
     fn mentions(hay: &str, ident: &str) -> bool {
         let mut from = 0;
         while let Some(i) = hay[from..].find(ident) {
             let a = from + i;
             let b = a + ident.len();
-            let before_ok = a == 0 || !hay[..a].chars().next_back().is_some_and(is_ident_char);
+            let before = &hay[..a];
+            let before_ok = a == 0 || !before.chars().next_back().is_some_and(is_ident_char);
             let after_ok = b >= hay.len() || !hay[b..].chars().next().is_some_and(is_ident_char);
-            if before_ok && after_ok {
+            let path_or_field =
+                before.ends_with("::") || (before.ends_with('.') && !before.ends_with(".."));
+            if before_ok && after_ok && !path_or_field {
                 return true;
             }
             from = b;
@@ -19147,12 +20223,76 @@ mod dma_addr_source_guard {
         false
     }
 
-    /// `let NAME = ...` — the bound identifier, if this is a binding.
+    /// The identifier a `let` binds, if this is a binding.
+    ///
+    /// A pattern's constructor is not a binding: `let Some(init) = …`
+    /// binds `init`, and tainting `Some` instead flagged every later
+    /// `Some(d) => &**d as *const Ahci` in the file. So scan the pattern
+    /// (the part before `=`) for its first binding-shaped identifier —
+    /// lowercase or `_`-led, per Rust naming convention — skipping
+    /// constructors and `mut`/`ref`. A lone uppercase name is still a
+    /// plain binding (`let PHYS = …`), not a constructor, when nothing
+    /// but a type annotation follows it. A tuple/slice pattern binds
+    /// several names and the first is not necessarily the device one
+    /// (`let (cpu, bus, len) = (cpu_ptr, dma_addr, len)`), so it binds
+    /// nothing here rather than guessing.
     fn bound_name(stmt: &str) -> Option<&str> {
         let rest = stmt.trim_start().strip_prefix("let ")?;
         let rest = rest.strip_prefix("mut ").unwrap_or(rest);
-        let name = rest.split(|c: char| !is_ident_char(c)).next()?;
-        (!name.is_empty()).then_some(name)
+        if rest.starts_with(['(', '[']) {
+            return None;
+        }
+        let pattern = rest.split('=').next().unwrap_or(rest);
+        let mut from = 0;
+        while from < pattern.len() {
+            let start = pattern[from..].find(|c: char| c.is_alphabetic() || c == '_')? + from;
+            let end = pattern[start..]
+                .find(|c: char| !is_ident_char(c))
+                .map_or(pattern.len(), |i| start + i);
+            let name = &pattern[start..end];
+            from = end;
+            if matches!(name, "mut" | "ref" | "_") {
+                continue;
+            }
+            if name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_lowercase() || c == '_')
+            {
+                return Some(name);
+            }
+            // Uppercase: a constructor (`Some(…)`, `Foo { … }`) unless it
+            // is the whole pattern, optionally with a type annotation.
+            let after = pattern[end..].trim_start();
+            if after.is_empty() || after.starts_with(':') {
+                return Some(name);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn bound_name_reads_the_binding_not_the_constructor() {
+        assert_eq!(bound_name("let phys = buf"), Some("phys"));
+        assert_eq!(bound_name("let mut g = slot.lock()"), Some("g"));
+        assert_eq!(
+            bound_name("let Some(init) = &self._init_dma else"),
+            Some("init")
+        );
+        assert_eq!(bound_name("let Ok(phys) = alloc()"), Some("phys"));
+        assert_eq!(bound_name("let (cpu, bus, len) = triple"), None);
+        assert_eq!(bound_name("let PHYS = phys"), Some("PHYS"));
+        assert_eq!(bound_name("let Ok(()) = flush()"), None);
+        assert_eq!(bound_name("phys = other"), None);
+    }
+
+    #[test]
+    fn mentions_ignores_path_segments_and_fields() {
+        assert!(mentions("(ptr + off)", "ptr"));
+        assert!(mentions("..ptr", "ptr"));
+        assert!(!mentions("core::ptr::read_volatile(x)", "ptr"));
+        assert!(!mentions("self.ptr", "ptr"));
+        assert!(!mentions("rx_phys", "phys"));
     }
 
     #[test]

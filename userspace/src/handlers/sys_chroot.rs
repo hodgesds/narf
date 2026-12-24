@@ -50,18 +50,25 @@ pub(crate) fn sys_chroot(ctx: &mut dyn TrapContext) {
         return;
     }
     let task = current_task_id();
+    // L3 (Refs #3177): resolve the target to a dentry from the pins
+    // first. The pin installed as the new root is the directory the
+    // walk itself reached, so a racing rename between validation and
+    // install cannot move it. The errno order is unchanged: lookup,
+    // then permission, then capability.
+    // Every directory on the way has to be searchable, as for any walk.
+    let pinned = match resolve_dir_from_pin_searchable(task, &raw) {
+        Ok(pinned) => pinned,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
     // The walk is literal: `chroot("file/..")` is -ENOTDIR and
     // `chroot("missing/..")` -ENOENT, though both normalise to a valid dir.
     if let Err(errno) = literal_walk_check(task, &raw) {
         ctx.set_return(errno_ret(errno));
         return;
     }
-    // L3 (Refs #3177): resolve the target to a dentry from the pins
-    // first. The pin installed as the new root is the directory the
-    // walk itself reached, so a racing rename between validation and
-    // install cannot move it. The errno order is unchanged: lookup,
-    // then permission, then capability.
-    let pinned = resolve_from_pin_dentry(task, &raw, true);
     if let Some(dir) = pinned.as_ref().and_then(|p| p.target_dentry()) {
         // `error = path_permission(&path, MAY_EXEC | MAY_CHDIR);` runs
         // BEFORE the capability check in fs/open.c, so an unprivileged
@@ -70,11 +77,14 @@ pub(crate) fn sys_chroot(ctx: &mut dyn TrapContext) {
         // has. A dentry with no `DirOps` handle falls back to the
         // string check on the rendered path.
         let permitted = match dir.directory() {
-            Some(ops) => dir_search_permitted_resolved(&*ops, task),
-            None => pinned.as_ref().is_some_and(|p| dir_search_permitted(&p.host_path, task)),
+            Some(ops) => dir_enter_permission(&*ops, task),
+            None => match &pinned {
+                Some(p) => dir_search_permitted(&p.host_path, task).map_err(copy_fs_errno),
+                None => Err(EACCES),
+            },
         };
-        if !permitted {
-            ctx.set_return(errno_ret(EACCES));
+        if let Err(errno) = permitted {
+            ctx.set_return(errno_ret(errno));
             return;
         }
         // `fs/open.c::SYSCALL_DEFINE1(chroot)`:
@@ -93,6 +103,10 @@ pub(crate) fn sys_chroot(ctx: &mut dyn TrapContext) {
         ctx.set_return(SyscallReturn::ok(0));
         return;
     }
+    let nameless = matches!(
+        pinned.as_ref().and_then(|p| p.target.as_ref()),
+        Some(narf_filesystem::PinnedTarget::MagicLink { .. })
+    );
     // The walk did not fully resolve to a directory. Keep the string
     // classification for the errno, in the same order as before.
     let resolved = pinned
@@ -130,7 +144,8 @@ pub(crate) fn sys_chroot(ctx: &mut dyn TrapContext) {
             //
             // `path_lookup_errno` classifies the failure the way
             // `link_path_walk` does, so the caller learns whether the name is
-            // missing, is not a directory, cannot be searched, or loops.
+            // missing, is not a directory, or loops. That it cannot be
+            // searched `resolve_dir_from_pin_searchable` said already.
             ctx.set_return(errno_ret(path_lookup_errno(&resolved, Some(error))));
             return;
         }
@@ -142,8 +157,8 @@ pub(crate) fn sys_chroot(ctx: &mut dyn TrapContext) {
     // the top of the handler would leak less information than Linux does,
     // but it would also diverge from it, and a program that distinguishes
     // "no such directory" from "not allowed" would misreport.
-    if !dir_search_permitted(&resolved, task) {
-        ctx.set_return(errno_ret(EACCES));
+    if let Err(error) = dir_search_permitted(&resolved, task) {
+        ctx.set_return(errno_ret(copy_fs_errno(error)));
         return;
     }
     // `fs/open.c::SYSCALL_DEFINE1(chroot)`:
@@ -156,10 +171,18 @@ pub(crate) fn sys_chroot(ctx: &mut dyn TrapContext) {
         return;
     }
     // Dual-write (Refs #3177): pin the resolved root dentry alongside
-    // the string root. A root that does not resolve to a dentry (a
-    // symlink the walk could not expand, a racing rename) installs the
-    // string only and leaves the root pin as it is.
-    let pin = resolve_dir_dentry_absolute(&resolved);
+    // the string root. One that does not resolve to a dentry (a racing
+    // rename) is gone: walks start at the pin, and would go on from the old
+    // root.
+    //
+    // So is a removed directory that a descriptor's link leads to. Linux does
+    // make it the root, and the task finds nothing any more. Here a root needs
+    // a name, and what the link reads is none.
+    let pin = resolve_dir_dentry_absolute(&resolved).filter(|_| !nameless);
+    if pin.is_none() {
+        ctx.set_return(errno_ret(ENOENT));
+        return;
+    }
     set_root_dir(task, resolved, pin);
     ctx.set_return(SyscallReturn::ok(0));
 }

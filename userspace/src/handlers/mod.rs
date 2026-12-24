@@ -27,7 +27,7 @@
 //! freshly-built `SyscallTable` so kernels that want the common
 //! set don't each have to wire every slot.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
@@ -60,7 +60,14 @@ include!("core.inc.rs");
 include!("compat.inc.rs");
 include!("sched_policy.inc.rs");
 
+mod checked_path;
+pub(crate) use checked_path::{
+    is_walked, walk_empty_path, walk_fd_link, walk_literal_path, walk_path, walk_path_at,
+    CheckedPath,
+};
+
 pub(crate) mod mount_types;
+mod overlay_cred;
 pub(crate) mod remote_vm;
 pub use remote_vm::proc_mem_open;
 pub(crate) use remote_vm::{process_vm_transfer, ptrace_access_vm, task_mm};

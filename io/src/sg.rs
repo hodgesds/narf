@@ -12,9 +12,13 @@
 //! [`DmaBuffer`](crate::DmaBuffer), and a device resolves the `Read`
 //! derivative back to the list through the same epoch-gated registry. In
 //! per-domain IOMMU mode every page is mapped into the device's domain when
-//! the list is bound to a device ([`PageList::map_into`]) and unmapped when
-//! the list drops; in identity / disabled mode the device address is the
-//! frame address. [`PageList::segments`] merges physically adjacent pages so
+//! the list is bound to a device ([`PageList::map_into`], normally via
+//! `DmaDevice::map_sg`) and unmapped when the list drops; in identity /
+//! disabled mode the device address is the frame address. In per-domain
+//! mode an unmapped list yields no device address at all
+//! ([`PageList::dma_addr`] is `None`, [`PageList::segments`] is empty):
+//! physical segment addresses are never handed out under translation,
+//! the streaming counterpart of refusing unscoped coherent allocation. [`PageList::segments`] merges physically adjacent pages so
 //! a driver builds the fewest descriptors (`blk_rq_map_sg`'s coalescing).
 
 use alloc::boxed::Box;
@@ -117,10 +121,20 @@ impl PageList {
         self.domain
     }
 
-    /// Device address of frame `i`.
+    /// Whether every frame is mapped into a per-domain IOMMU domain.
+    pub fn is_mapped(&self) -> bool {
+        self.iommu.is_some()
+    }
+
+    /// Device address of frame `i`: the IOVA when mapped, the physical
+    /// address in identity / disabled mode, and `None` in per-domain
+    /// mode when the list was never mapped — a physical address there
+    /// would fault on an attached device or, worse, reach RAM through
+    /// an unattached one.
     pub fn dma_addr(&self, i: usize) -> Option<u64> {
         match &self.iommu {
             Some(m) => m.1.get(i).copied(),
+            None if iommu::mode() == iommu::IommuMode::PerDomain => None,
             None => self.pages.get(i).map(|p| p.raw()),
         }
     }
@@ -163,8 +177,17 @@ impl PageList {
     }
 
     /// Map every frame into `domain` (read/write) so the device addresses
-    /// become IOVAs. Identity / disabled IOMMU modes need no mapping.
-    pub fn map_into(&mut self, domain: &Arc<iommu::IommuDomain>, pci: bool) -> Result<(), IoError> {
+    /// become IOVAs, bounded by `dma_mask` (Linux `dma_map_sg` under
+    /// `*dev->dma_mask`). Identity / disabled IOMMU modes need no mapping;
+    /// drivers should go through `DmaDevice::map_sg`, which supplies the
+    /// device's domain, mask and PCI-ness and refuses a domain-less
+    /// device in per-domain mode.
+    pub fn map_into_masked(
+        &mut self,
+        domain: &Arc<iommu::IommuDomain>,
+        dma_mask: u64,
+        pci: bool,
+    ) -> Result<(), IoError> {
         if self.iommu.is_some() {
             return Err(IoError::DomainMismatch);
         }
@@ -174,7 +197,7 @@ impl PageList {
                 p.raw(),
                 PAGE_SIZE,
                 iommu::IommuPerms::READ_WRITE,
-                u64::MAX,
+                dma_mask,
                 pci,
             ) {
                 Ok(iova) => iovas.push(iova),
@@ -188,6 +211,11 @@ impl PageList {
         }
         self.iommu = Some(Box::new((Arc::clone(domain), iovas)));
         Ok(())
+    }
+
+    /// [`Self::map_into_masked`] with no mask bound.
+    pub fn map_into(&mut self, domain: &Arc<iommu::IommuDomain>, pci: bool) -> Result<(), IoError> {
+        self.map_into_masked(domain, u64::MAX, pci)
     }
 }
 

@@ -31,7 +31,7 @@ fn clock_desc(
     })
     .flatten()
     .ok_or(EINVAL)?;
-    if write && flags & 3 == 0 {
+    if write && !crate::fd::opened_for_writing(flags) {
         return Err(EACCES);
     }
     let clock = ops.hardware_clock().ok_or(EINVAL)?;

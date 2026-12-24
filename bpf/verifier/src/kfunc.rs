@@ -254,6 +254,10 @@ impl ArgFlags {
     /// `__u32`s that real loaders read with `BPF_W` (`struct
     /// bpf_cgroup_dev_ctx`); every other context keeps the one-field-per-word
     /// rule of spec §1.6.
+    ///
+    /// On a `Scalar { bits: 32 }` word the fields are word-only: only an
+    /// aligned 4-byte load is admitted (`struct sk_msg_md`, whose
+    /// `sk_msg_is_valid_access()` refuses every other width).
     pub const PACKED_CTX: ArgFlags = ArgFlags(1 << 7);
 
     /// Bits 8..15 carry a [`Self::fixed_size`] byte count.

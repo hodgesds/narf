@@ -468,8 +468,9 @@ mod tests {
         t
     }
 
+    /// The Integer a Method returns or a Name holds.
     fn eval(path: &str) -> Result<u64, AmlError> {
-        match crate::eval::evaluate_method(path, &[])? {
+        match crate::eval::evaluate_object(path, &[])? {
             Value::Integer(v) => Ok(v),
             _ => Err(AmlError::TypeMismatch),
         }

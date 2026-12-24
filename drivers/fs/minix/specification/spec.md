@@ -2,13 +2,19 @@
 
 ## 1. Purpose & scope
 
-Clean-room read-only MINIX filesystem driver for NARF. Supports V1
+Clean-room read/write MINIX filesystem driver for NARF. Supports V1
 (`0x137F`), V2 (`0x2468`), and V3 (`0x4D5A`) superblocks.
 
-- **Scope:** Mount, root inode, directory enumeration, file read,
-  cap-bound DMA via `narf_io`.
-- **Out of scope (deferred):** Writes, symlinks, the bitmap-based
-  block / inode allocator. Marked TODO in code.
+- **Scope:** Mount, root inode, directory enumeration, file
+  read/write/truncate, create/mkdir/unlink/rmdir/symlink, rename
+  with replacement and cross-directory moves (`RENAME_NOREPLACE`,
+  `RENAME_EXCHANGE`; `RENAME_WHITEOUT` refused), hard links,
+  `mknod` device/FIFO inodes and pathname sockets, persisted
+  chmod/chown/utimens, bitmap inode/zone allocation, cap-bound DMA
+  via `narf_io`.
+- **Format limits:** owner ids are 16-bit (V1 gid 8-bit) and an id
+  the format cannot hold is refused rather than truncated;
+  timestamps are whole seconds.
 
 ## 2. On-disk layout
 
@@ -101,10 +107,15 @@ V2/V3 (`d2_inode`, 64 bytes):
 24  u32 i_zone[10]       (7 direct + 1 ind + 1 dbl-ind + 1 tri-ind)
 ```
 
-`i_mode` low 9 bits = perms; high bits = type (POSIX `S_IF*`):
+`i_mode` low 12 bits = perms (incl. setuid/setgid/sticky); high
+bits = type (POSIX `S_IF*`):
 - 0o040000 directory
 - 0o100000 regular file
 - 0o120000 symlink
+- 0o020000 character device, 0o060000 block device — the device
+  number lives in `i_zone[0]`, which is not a data zone and is
+  never freed as one
+- 0o010000 FIFO, 0o140000 socket
 
 ## 5. Directory entries
 

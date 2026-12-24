@@ -36,6 +36,8 @@ const EINVAL: i32 = 22;
 const ENOENT: i32 = 2;
 const EOPNOTSUPP: i32 = 95;
 const INET_DIAG_NOCOOKIE: u32 = u32::MAX;
+/// `INET_DIAG_INFO`.
+const INET_DIAG_INFO: u8 = 2;
 
 #[derive(Copy, Clone)]
 struct DiagRecord {
@@ -50,6 +52,8 @@ struct DiagRecord {
     retransmits: u32,
     uid: u32,
     inode: u64,
+    /// The kernel TCP connection behind a TCP record (for its ULP info).
+    tcb: Option<u32>,
 }
 
 /// One user datagram socket. User UDP sockets are owned by the Linux socket
@@ -77,6 +81,11 @@ pub struct UserSockets<'a> {
     pub udp4: &'a [UdpDiagRecord],
     pub udp6: &'a [UdpDiagRecord],
     pub tcp_identity: fn(u32) -> Option<(u32, u64)>,
+    /// `tcp_diag_put_ulp`: the `INET_DIAG_ULP_INFO` attribute of a TCP
+    /// connection's upper-layer protocol (kTLS: [`crate::ktls::info`]),
+    /// asked only when the request wants `INET_DIAG_INFO` and the
+    /// requester holds `CAP_NET_ADMIN` (the caller picks the function).
+    pub tcp_ulp_info: fn(u32) -> Option<Vec<u8>>,
 }
 
 impl UserSockets<'_> {
@@ -85,6 +94,7 @@ impl UserSockets<'_> {
         udp4: &[],
         udp6: &[],
         tcp_identity: |_| None,
+        tcp_ulp_info: |_| None,
     };
 }
 
@@ -113,7 +123,7 @@ fn error(errno: i32, seq: u32, request: &[u8]) -> Vec<u8> {
     frame(NLMSG_ERROR, 0, seq, &payload)
 }
 
-fn encode_record(record: DiagRecord, seq: u32, multipart: bool) -> Vec<u8> {
+fn encode_record(record: DiagRecord, attrs: &[u8], seq: u32, multipart: bool) -> Vec<u8> {
     // struct inet_diag_msg: family/state/timer/retrans + inet_diag_sockid,
     // then expires/rqueue/wqueue/uid/inode.
     let mut body = Vec::with_capacity(72);
@@ -137,6 +147,7 @@ fn encode_record(record: DiagRecord, seq: u32, multipart: bool) -> Vec<u8> {
     // `idiag_inode` is a __u32; sockfs inodes come from the 32-bit
     // `get_next_ino` counter, so this never truncates a live number.
     body.extend_from_slice(&(record.inode as u32).to_ne_bytes());
+    body.extend_from_slice(attrs);
     frame(
         SOCK_DIAG_BY_FAMILY,
         if multipart { NLM_F_MULTI } else { 0 },
@@ -159,6 +170,7 @@ fn user_records(family: u8, rows: &[UdpDiagRecord]) -> Vec<DiagRecord> {
             retransmits: 0,
             uid: socket.uid,
             inode: socket.inode,
+            tcb: None,
         })
         .collect()
 }
@@ -182,6 +194,7 @@ fn records(net_ns_id: u64, family: u8, protocol: u8, user: &UserSockets<'_>) -> 
                     retransmits: socket.retrnsmt,
                     uid,
                     inode,
+                    tcb: Some(socket.id),
                 }
             })
             .collect(),
@@ -199,6 +212,7 @@ fn records(net_ns_id: u64, family: u8, protocol: u8, user: &UserSockets<'_>) -> 
                 retransmits: 0,
                 uid: 0,
                 inode: 0,
+                tcb: None,
             })
             .chain(user_records(family, user.udp4))
             .collect(),
@@ -218,6 +232,7 @@ fn records(net_ns_id: u64, family: u8, protocol: u8, user: &UserSockets<'_>) -> 
                     retransmits: socket.retrnsmt,
                     uid,
                     inode,
+                    tcb: Some(socket.id),
                 }
             })
             .collect(),
@@ -302,6 +317,8 @@ fn build_one(net_ns_id: u64, request: &[u8], user: &UserSockets<'_>) -> Result<V
     let requested_remote_addr: [u8; 16] = request[NLMSG_HDRLEN + 28..NLMSG_HDRLEN + 44]
         .try_into()
         .unwrap();
+    // `idiag_ext`: INET_DIAG_INFO (2) is bit 1.
+    let want_info = request[NLMSG_HDRLEN + 2] & (1 << (INET_DIAG_INFO - 1)) != 0;
     let mut out = Vec::new();
     for record in records(net_ns_id, family, protocol, user) {
         let state_bit = 1u32.checked_shl(record.state as u32).unwrap_or(0);
@@ -312,7 +329,13 @@ fn build_one(net_ns_id: u64, request: &[u8], user: &UserSockets<'_>) -> Result<V
                 && record.local_addr == requested_local_addr
                 && record.remote_addr == requested_remote_addr);
         if state_matches && id_matches {
-            out.push(encode_record(record, seq, dump));
+            // `inet_sk_diag_fill` → `tcp_diag_get_aux` with
+            // `ext & (1 << (INET_DIAG_INFO - 1))`.
+            let attrs = match record.tcb {
+                Some(id) if want_info => (user.tcp_ulp_info)(id).unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            out.push(encode_record(record, &attrs, seq, dump));
         }
     }
     if dump {
@@ -413,7 +436,9 @@ mod tests {
                 retransmits: 2,
                 uid: 0,
                 inode: 0,
+                tcb: None,
             },
+            &[],
             7,
             true,
         );

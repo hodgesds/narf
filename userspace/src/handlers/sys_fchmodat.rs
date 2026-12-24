@@ -28,6 +28,10 @@ fn metadata_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::ReadOnly => EROFS,
         narf_filesystem::FsError::Unsupported => EOPNOTSUPP,
         narf_filesystem::FsError::ArgumentListTooLong => E2BIG,
+        narf_filesystem::FsError::Overflow => EOVERFLOW,
+        // A server's own answer, or none.
+        narf_filesystem::FsError::OperationNotPermitted => EPERM,
+        error if error.is_unanswered() => copy_fs_errno(error),
         _ => EIO,
     }
 }
@@ -105,12 +109,20 @@ fn fchmodat_common(ctx: &mut dyn TrapContext, flags: u64) {
         // or the restriction could be lifted by re-permissioning it), then
         // fchmodat2's AT_SYMLINK_NOFOLLOW landing on a symlink (EOPNOTSUPP),
         // then the owner test.
-        let (uid, gid) = file.owners();
-        let is_symlink = file.stat().mode.file_type == narf_filesystem::FileType::Symlink;
-        if let Err(errno) = chmod_setattr_check(task, file.inode_flags(), is_symlink, uid, gid) {
+        if let Err(errno) = attr_permission(&*file) {
             ctx.set_return(errno_ret(errno));
             return;
         }
+        let owners = file.owners();
+        let is_symlink = file.stat().mode.file_type == narf_filesystem::FileType::Symlink;
+        let (iflags, forced) = (file.inode_flags(), setattr_forced(&*file));
+        let mode = match chmod_setattr_check(task, iflags, is_symlink, owners, forced, mode) {
+            Ok(mode) => mode,
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        };
         match poll_blocking(file.set_perms(mode)) {
             Some(Ok(())) => {
                 crate::mqueue::notify_attrib(&path, file.as_dir().is_some());
@@ -146,11 +158,20 @@ fn chmod_dir(
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
     }
-    let (uid, gid) = dir.dir_owners();
-    if let Err(errno) = chmod_setattr_check(task, path_inode_flags(path), false, uid, gid) {
+    // `fuse_setattr`, ahead of `setattr_prepare`.
+    if let Err(errno) = dir_attr_permission(&*dir) {
         ctx.set_return(errno_ret(errno));
         return;
     }
+    let owners = dir.dir_owners();
+    let (iflags, forced) = (path_inode_flags(path), dir_setattr_forced(&*dir));
+    let mode = match chmod_setattr_check(task, iflags, false, owners, forced, mode) {
+        Ok(mode) => mode,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    };
     match poll_blocking(dir.set_dir_mode_async(mode)) {
         Some(Ok(())) => {
             crate::mqueue::notify_attrib(path, true);

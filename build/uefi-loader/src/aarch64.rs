@@ -66,6 +66,30 @@ const MAX_SPAN_ENTRIES: usize = 32;
 /// ExitBootServices. A hole normally sits inside a single segment.
 const MAX_HOLE_FILLS: usize = 16;
 const EFI_DTB_TABLE_GUID: uefi::Guid = guid!("b1b621d5-f19c-41a5-830b-d9152c69aae0");
+/// ACPI 2.0+ (XSDT) and ACPI 1.0 (RSDT) configuration-table GUIDs
+/// (UEFI specification, `EFI_ACPI_20_TABLE_GUID` /
+/// `EFI_ACPI_TABLE_GUID`). Firmware publishes one or the other when
+/// it describes the machine with ACPI instead of a device tree.
+const EFI_ACPI_20_TABLE_GUID: uefi::Guid = guid!("8868e871-e4f1-11d3-bc22-0080c73c8881");
+const EFI_ACPI_TABLE_GUID: uefi::Guid = guid!("eb9d2d30-2d88-11d3-9a16-0090273fc14d");
+/// Most `/memory` ranges in a synthesized DTB (see
+/// [`synthesize_dtb`]). The kernel's normalized map holds at most
+/// 16 regions total and reservations cut ranges further, so eight
+/// merged ranges leave headroom; a more fragmented map keeps its
+/// eight largest ranges rather than failing the boot.
+const MAX_SYNTH_MEMORY_RANGES: usize = 8;
+/// Most memory-map entries considered when merging the usable
+/// ranges for a synthesized DTB. AAVMF's map is a few dozen
+/// entries; anything past this is truncated before merging, and
+/// the largest-ranges selection keeps the truncation from dropping
+/// the machine's main RAM.
+const MAX_SYNTH_MAP_ENTRIES: usize = 128;
+/// Upper bound on a synthesized DTB: header, reserve-map
+/// terminator, a root with `/memory` (at most
+/// [`MAX_SYNTH_MEMORY_RANGES`] `reg` pairs) and an empty `/chosen`,
+/// and the strings block. Well under 1 KiB; the bound is checked
+/// while building, never assumed.
+const SYNTH_DTB_MAX_SIZE: usize = 1024;
 const KERNEL_HASH_MARKER: [u8; 20] = *b"NARF_KERNEL_BLAKE2B=";
 const KERNEL_HASH_PLACEHOLDER: [u8; 64] = [0xa5; 64];
 const KERNEL_HASH_BUFFER_SIZE: usize = 4096;
@@ -207,7 +231,7 @@ impl ParsedElf {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LoadError {
     FileSystem,
     MissingDtb,
@@ -249,25 +273,58 @@ fn load_and_start() -> Result<(), LoadError> {
     // apart from the firmware: if this line is missing, the loader never
     // ran (or its console output never reached serial).
     uefi::println!("NARF UEFI loader: starting");
-    let dtb = system::with_config_table(|tables| {
-        tables
-            .iter()
-            .find(|entry| entry.guid == EFI_DTB_TABLE_GUID)
-            .map(|entry| entry.address as usize)
-    })
-    .filter(|address| *address != 0)
-    .ok_or(LoadError::MissingDtb)?;
-    // SAFETY: the standard EFI DTB configuration-table entry is a
-    // firmware-owned pointer valid through ExitBootServices.
-    let dtb_header = unsafe { slice::from_raw_parts(dtb as *const u8, FDT_HEADER_SIZE) };
-    if validate_dtb_header(dtb_header).is_err() {
-        uefi::println!(
-            "NARF UEFI loader: invalid DTB table at {:#x}, header {:02x?}",
-            dtb,
-            &dtb_header[..8]
-        );
-    }
-    let dtb_size = validate_dtb_header(dtb_header)?;
+    // ACPI and DT are mutually exclusive on ArmVirtQemu-class
+    // firmware: with ACPI enabled, EDK2's FdtClientDxe does not
+    // forward the device tree as a configuration table at all, so
+    // an ACPI machine publishes an RSDP and no DTB. The kernel's
+    // entry ABI still takes a DTB in x0 — `/memory` is its RAM
+    // map and `/chosen` carries the EFI handoff the ACPI
+    // discovery itself reads the RSDP through — so on ACPI
+    // firmware the loader synthesizes the minimal DTB below
+    // (the same shape Linux's EFI stub creates when no DTB is
+    // supplied), once the memory map is known. Neither table
+    // means no hardware description at all: fail closed.
+    let (firmware_dtb, firmware_acpi) = system::with_config_table(|tables| {
+        let mut dtb = None;
+        let mut acpi = false;
+        for entry in tables {
+            if entry.guid == EFI_DTB_TABLE_GUID && entry.address as usize != 0 {
+                dtb = Some(entry.address as usize);
+            }
+            if (entry.guid == EFI_ACPI_20_TABLE_GUID || entry.guid == EFI_ACPI_TABLE_GUID)
+                && entry.address as usize != 0
+            {
+                acpi = true;
+            }
+        }
+        (dtb, acpi)
+    });
+    let dtb_source = dtb_source(firmware_dtb, firmware_acpi)?;
+    // A firmware DTB is validated now, while its header can still
+    // be printed; a synthesized one is built and validated after
+    // the memory-map snapshot, where its `/memory` ranges come
+    // from.
+    let firmware_dtb_size = match dtb_source {
+        DtbSource::Firmware(dtb) => {
+            // SAFETY: the standard EFI DTB configuration-table entry is a
+            // firmware-owned pointer valid through ExitBootServices.
+            let dtb_header = unsafe { slice::from_raw_parts(dtb as *const u8, FDT_HEADER_SIZE) };
+            if validate_dtb_header(dtb_header).is_err() {
+                uefi::println!(
+                    "NARF UEFI loader: invalid DTB table at {:#x}, header {:02x?}",
+                    dtb,
+                    &dtb_header[..8]
+                );
+            }
+            Some(validate_dtb_header(dtb_header)?)
+        }
+        DtbSource::SynthesizeForAcpi => {
+            uefi::println!(
+                "NARF UEFI loader: no DTB configuration table; ACPI firmware, synthesizing a minimal DTB"
+            );
+            None
+        }
+    };
 
     // Stream the kernel instead of reading the whole ELF into a pool-backed
     // Vec. A large pool allocation may occupy pages inside the kernel's fixed
@@ -347,8 +404,62 @@ fn load_and_start() -> Result<(), LoadError> {
     // The kernel parses the DTB from x0 first and reserves its range
     // before its allocator runs (boot/src/aarch64/mod.rs `parse_raw`),
     // so the relocation preserves the handoff contract. No home for
-    // it is a loud refusal, not a silent boot.
-    let dtb = relocate_dtb(&map, dtb, dtb_size, DTB_SLACK, page_start, page_end)?;
+    // it is a loud refusal, not a silent boot. A synthesized DTB
+    // lands in the same kind of home, built from this snapshot:
+    // its `/memory` ranges are the snapshot's usable-after-EBS
+    // ranges merged, so runtime-services, ACPI-reclaim, reserved
+    // and MMIO ranges are excluded by construction rather than
+    // handed to the allocator and cut back out by reservations.
+    let (dtb, dtb_size) = match (dtb_source, firmware_dtb_size) {
+        (DtbSource::Firmware(source), Some(size)) => (
+            relocate_dtb(&map, source, size, DTB_SLACK, page_start, page_end)?,
+            size,
+        ),
+        (DtbSource::SynthesizeForAcpi, None) => {
+            let mut ranges = [(0u64, 0u64); MAX_SYNTH_MEMORY_RANGES];
+            let range_count = merge_usable_ranges(
+                map.entries().map(|d| MapEntry {
+                    start: d.phys_start,
+                    end: d
+                        .phys_start
+                        .saturating_add(d.page_count.saturating_mul(PAGE_SIZE)),
+                    ty: d.ty,
+                }),
+                &mut ranges,
+            );
+            if range_count == 0 {
+                uefi::println!(
+                    "NARF UEFI loader: ACPI firmware but no usable RAM in the memory map"
+                );
+                return Err(LoadError::MissingDtb);
+            }
+            let mut blob = [0u8; SYNTH_DTB_MAX_SIZE];
+            let size = synthesize_dtb(&ranges[..range_count], &mut blob)?;
+            let dest = allocate_dtb_home(&map, size + DTB_SLACK, page_start, page_end)?;
+            // SAFETY: the destination is freshly allocated LOADER_DATA
+            // exclusively owned by this loader, sized for the blob
+            // plus slack; the source is the stack buffer just built.
+            unsafe {
+                ptr::copy_nonoverlapping(blob.as_ptr(), dest as *mut u8, size);
+            }
+            // Re-validate the copy, as the firmware-DTB relocation
+            // does: a corrupt destination would make the kernel
+            // read a garbage DTB at entry.
+            // SAFETY: the destination holds exactly `size` copied
+            // bytes, at least `FDT_HEADER_SIZE` by construction.
+            let copied = unsafe { slice::from_raw_parts(dest as *const u8, FDT_HEADER_SIZE) };
+            validate_dtb_header(copied)?;
+            uefi::println!(
+                "NARF UEFI loader: synthesized DTB at {:#x}-{:#x} with {} memory range(s)",
+                dest,
+                dest.checked_add(size).ok_or(LoadError::Arithmetic)?,
+                range_count
+            );
+            (dest, size)
+        }
+        // `firmware_dtb_size` is `Some` exactly for a firmware DTB.
+        _ => return Err(LoadError::MissingDtb),
+    };
 
     // Reserve a low home for the final EFI memory map before
     // ExitBootServices: the map buffer `ExitBootServices` returns is
@@ -1130,38 +1241,7 @@ fn relocate_dtb(
     page_start: u64,
     page_end: u64,
 ) -> Result<usize, LoadError> {
-    let Some(dest) = find_dtb_relocation(
-        map.entries().map(|d| MapEntry {
-            start: d.phys_start,
-            end: d
-                .phys_start
-                .saturating_add(d.page_count.saturating_mul(PAGE_SIZE)),
-            ty: d.ty,
-        }),
-        dtb_size + slack,
-        page_start,
-        page_end,
-    ) else {
-        #[cfg(not(test))]
-        uefi::println!(
-            "NARF UEFI loader: no CONVENTIONAL home outside load span {:#x}-{:#x} for the {:#x}-byte DTB",
-            page_start,
-            page_end,
-            dtb_size + slack
-        );
-        return Err(LoadError::InvalidElf);
-    };
-    let pages = usize::try_from(
-        align_up(dtb_size as u64 + slack as u64, PAGE_SIZE).ok_or(LoadError::Arithmetic)?
-            / PAGE_SIZE,
-    )
-    .map_err(|_| LoadError::Arithmetic)?;
-    let allocation =
-        boot::allocate_pages(AllocateType::Address(dest), MemoryType::LOADER_DATA, pages)
-            .map_err(|_| LoadError::Allocation)?;
-    if allocation.as_ptr() as u64 != dest {
-        return Err(LoadError::Allocation);
-    }
+    let dest = allocate_dtb_home(map, dtb_size + slack, page_start, page_end)?;
     // SAFETY: the source is the firmware DTB, valid through
     // ExitBootServices; the destination is freshly allocated LOADER_DATA
     // exclusively owned by this loader.
@@ -1180,10 +1260,307 @@ fn relocate_dtb(
         dtb,
         dtb.checked_add(dtb_size).ok_or(LoadError::Arithmetic)?,
         dest,
-        dest.checked_add(dtb_size as u64)
-            .ok_or(LoadError::Arithmetic)?
+        dest.checked_add(dtb_size).ok_or(LoadError::Arithmetic)?
     );
     Ok(dest as usize)
+}
+
+/// Claim LOADER_DATA pages outside the kernel load span for a DTB
+/// of `needed` bytes (blob plus slack) and return their address.
+/// The home is the lowest fitting CONVENTIONAL run
+/// ([`find_dtb_relocation`]); claiming it before the span
+/// allocation and hole-fill staging means neither can reuse it.
+/// No home is a loud refusal, not a silent boot.
+fn allocate_dtb_home(
+    map: &impl MemoryMap,
+    needed: usize,
+    page_start: u64,
+    page_end: u64,
+) -> Result<usize, LoadError> {
+    let Some(dest) = find_dtb_relocation(
+        map.entries().map(|d| MapEntry {
+            start: d.phys_start,
+            end: d
+                .phys_start
+                .saturating_add(d.page_count.saturating_mul(PAGE_SIZE)),
+            ty: d.ty,
+        }),
+        needed,
+        page_start,
+        page_end,
+    ) else {
+        #[cfg(not(test))]
+        uefi::println!(
+            "NARF UEFI loader: no CONVENTIONAL home outside load span {:#x}-{:#x} for the {:#x}-byte DTB",
+            page_start,
+            page_end,
+            needed
+        );
+        return Err(LoadError::InvalidElf);
+    };
+    let pages = usize::try_from(
+        align_up(needed as u64, PAGE_SIZE).ok_or(LoadError::Arithmetic)? / PAGE_SIZE,
+    )
+    .map_err(|_| LoadError::Arithmetic)?;
+    let allocation =
+        boot::allocate_pages(AllocateType::Address(dest), MemoryType::LOADER_DATA, pages)
+            .map_err(|_| LoadError::Allocation)?;
+    if allocation.as_ptr() as u64 != dest {
+        return Err(LoadError::Allocation);
+    }
+    usize::try_from(dest).map_err(|_| LoadError::Arithmetic)
+}
+
+/// Where the DTB handed to the kernel comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DtbSource {
+    /// The firmware's DTB configuration table, at this address.
+    Firmware(usize),
+    /// No DTB table, but ACPI tables: synthesize the minimal DTB
+    /// the kernel entry ABI requires (see [`synthesize_dtb`]).
+    SynthesizeForAcpi,
+}
+
+/// Decide the DTB source from the configuration tables present.
+/// A firmware DTB always wins — it describes the machine in full,
+/// and ACPI consumption on top of it is the kernel's
+/// ACPI-preferred path. ACPI without a DTB synthesizes. Neither
+/// is [`LoadError::MissingDtb`]: there is no hardware description
+/// to boot from, and guessing one would be worse than refusing.
+fn dtb_source(firmware_dtb: Option<usize>, firmware_acpi: bool) -> Result<DtbSource, LoadError> {
+    match (firmware_dtb, firmware_acpi) {
+        (Some(dtb), _) => Ok(DtbSource::Firmware(dtb)),
+        (None, true) => Ok(DtbSource::SynthesizeForAcpi),
+        (None, false) => Err(LoadError::MissingDtb),
+    }
+}
+
+/// Merge the memory map's usable-after-ExitBootServices ranges
+/// ([`is_reclaimable_after_ebs`]: conventional, boot-services and
+/// loader memory) into `out`, sorted by address, adjacent and
+/// overlapping ranges coalesced across types. Runtime-services,
+/// ACPI-reclaim, reserved and MMIO ranges are excluded, so the
+/// merged ranges are exactly the RAM a synthesized `/memory` may
+/// donate — the same donation the firmware-DTB path makes with
+/// its whole-RAM `/memory` minus reservations, with the firmware
+/// carveouts already split out. More merged ranges than `out`
+/// holds keeps the largest ones (re-sorted by address): a
+/// fragmented map loses its smallest fragments, never its main
+/// RAM, and never fails the boot over fragmentation alone.
+/// Returns how many ranges were written.
+fn merge_usable_ranges(
+    entries: impl Iterator<Item = MapEntry>,
+    out: &mut [(u64, u64); MAX_SYNTH_MEMORY_RANGES],
+) -> usize {
+    let mut usable = [(0u64, 0u64); MAX_SYNTH_MAP_ENTRIES];
+    let mut usable_count = 0usize;
+    for entry in entries {
+        if entry.end <= entry.start || !is_reclaimable_after_ebs(entry.ty) {
+            continue;
+        }
+        if usable_count == usable.len() {
+            break;
+        }
+        usable[usable_count] = (entry.start, entry.end);
+        usable_count += 1;
+    }
+    let usable = &mut usable[..usable_count];
+    usable.sort_unstable();
+    // Coalesce in place: `merged` is the write cursor, always at
+    // or behind the read cursor.
+    let mut merged = 0usize;
+    for read in 0..usable.len() {
+        let (start, end) = usable[read];
+        if merged > 0 && start <= usable[merged - 1].1 {
+            usable[merged - 1].1 = usable[merged - 1].1.max(end);
+        } else {
+            usable[merged] = (start, end);
+            merged += 1;
+        }
+    }
+    let usable = &mut usable[..merged];
+    if usable.len() > out.len() {
+        // Keep the largest ranges: sort by size descending, cut,
+        // then restore address order for a deterministic blob.
+        usable.sort_unstable_by_key(|&(start, end)| core::cmp::Reverse(end - start));
+        usable[..out.len()].sort_unstable();
+    }
+    let count = usable.len().min(out.len());
+    out[..count].copy_from_slice(&usable[..count]);
+    count
+}
+
+/// Build the minimal DTB an ACPI-only firmware boot hands the
+/// kernel: a root with 2/2 cells, one `/memory` node whose `reg`
+/// is `ranges`, and an empty `/chosen` for the post-EBS EFI
+/// handoff properties. Everything else about the machine —
+/// CPUs, interrupt controller, timer, console, PCI — is ACPI's
+/// to describe on this path, exactly as Linux's EFI stub hands
+/// an empty tree plus the EFI memory map to an ACPI boot; the
+/// one thing the stub does not need and NARF does is `/memory`,
+/// because the kernel takes its RAM map from the tree rather
+/// than from the EFI map. No reserve-map entries: the ranges
+/// already exclude every firmware carveout, and the kernel
+/// reserves the DTB's own range itself. Returns the blob's
+/// `totalsize`; `buf` past it is untouched slack.
+fn synthesize_dtb(ranges: &[(u64, u64)], buf: &mut [u8]) -> Result<usize, LoadError> {
+    // Property names, in strings-block order. Offsets are
+    // computed from the names themselves, never hand-counted.
+    const NAMES: [&str; 5] = [
+        "#address-cells",
+        "#size-cells",
+        "compatible",
+        "device_type",
+        "reg",
+    ];
+    let mut name_offsets = [0u32; NAMES.len()];
+    let mut strings_size = 0usize;
+    for (offset, name) in name_offsets.iter_mut().zip(NAMES) {
+        *offset = u32::try_from(strings_size).map_err(|_| LoadError::Arithmetic)?;
+        strings_size += name.len() + 1;
+    }
+    let [address_cells, size_cells, compatible, device_type, reg] = name_offsets;
+
+    // Layout: header, reserve-map terminator, struct block,
+    // strings block. The struct block is built first at its final
+    // offset; its size is known once written, and the strings
+    // block follows it.
+    const RESERVE_MAP_OFFSET: usize = FDT_HEADER_SIZE;
+    const STRUCT_OFFSET: usize = RESERVE_MAP_OFFSET + 16;
+    let mut cursor = DtbCursor {
+        buf,
+        pos: STRUCT_OFFSET,
+    };
+    cursor.begin_node("")?;
+    cursor.prop_u32(address_cells, 2)?;
+    cursor.prop_u32(size_cells, 2)?;
+    cursor.prop(compatible, b"narf,acpi-uefi\0")?;
+    cursor.begin_node("memory")?;
+    cursor.prop(device_type, b"memory\0")?;
+    // `reg`: one (address, size) pair of 2-cell values per range.
+    let reg_len = ranges.len() * 16;
+    cursor.prop_header(reg, reg_len)?;
+    for &(start, end) in ranges {
+        let size = end.checked_sub(start).ok_or(LoadError::Arithmetic)?;
+        cursor.put_u64(start)?;
+        cursor.put_u64(size)?;
+    }
+    cursor.end_node()?;
+    cursor.begin_node("chosen")?;
+    cursor.end_node()?;
+    cursor.end_node()?;
+    cursor.put_u32(FDT_END)?;
+    // The strings block must start 4-byte aligned (the kernel
+    // parser refuses a misaligned block); pad after `FDT_END`,
+    // inside the struct block's stated size.
+    while !cursor.pos.is_multiple_of(4) {
+        cursor.put_bytes(&[0])?;
+    }
+    let struct_size = cursor.pos - STRUCT_OFFSET;
+    let strings_offset = cursor.pos;
+    for name in NAMES {
+        cursor.put_bytes(name.as_bytes())?;
+        cursor.put_bytes(&[0])?;
+    }
+    let totalsize = cursor.pos;
+    if totalsize > MAX_DTB_SIZE {
+        return Err(LoadError::InvalidDtb);
+    }
+    // Header and reserve-map terminator last, once every offset
+    // is known. Version 17, last compatible version 16, boot CPU
+    // 0 — the shape `narf_firmware_fdt::parse_header` accepts.
+    let header: [(usize, u32); 10] = [
+        (0, FDT_MAGIC),
+        (4, totalsize as u32),
+        (8, STRUCT_OFFSET as u32),
+        (12, strings_offset as u32),
+        (16, RESERVE_MAP_OFFSET as u32),
+        (20, 17),
+        (24, 16),
+        (28, 0),
+        (32, strings_size as u32),
+        (36, struct_size as u32),
+    ];
+    for (offset, value) in header {
+        cursor.buf[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    cursor.buf[RESERVE_MAP_OFFSET..STRUCT_OFFSET].fill(0);
+    Ok(totalsize)
+}
+
+const FDT_BEGIN_NODE: u32 = 0x0000_0001;
+const FDT_END_NODE: u32 = 0x0000_0002;
+const FDT_PROP: u32 = 0x0000_0003;
+const FDT_END: u32 = 0x0000_0009;
+
+/// Big-endian append cursor over the synthesized-DTB buffer.
+/// Every write is bounds-checked; overflow is
+/// [`LoadError::InvalidDtb`], never a truncated blob.
+struct DtbCursor<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl DtbCursor<'_> {
+    fn put_bytes(&mut self, bytes: &[u8]) -> Result<(), LoadError> {
+        let end = self
+            .pos
+            .checked_add(bytes.len())
+            .ok_or(LoadError::Arithmetic)?;
+        self.buf
+            .get_mut(self.pos..end)
+            .ok_or(LoadError::InvalidDtb)?
+            .copy_from_slice(bytes);
+        self.pos = end;
+        Ok(())
+    }
+
+    fn put_u32(&mut self, value: u32) -> Result<(), LoadError> {
+        self.put_bytes(&value.to_be_bytes())
+    }
+
+    fn put_u64(&mut self, value: u64) -> Result<(), LoadError> {
+        self.put_bytes(&value.to_be_bytes())
+    }
+
+    /// A NUL-terminated name padded to the struct block's 4-byte
+    /// alignment.
+    fn put_name(&mut self, name: &str) -> Result<(), LoadError> {
+        self.put_bytes(name.as_bytes())?;
+        self.put_bytes(&[0])?;
+        while !self.pos.is_multiple_of(4) {
+            self.put_bytes(&[0])?;
+        }
+        Ok(())
+    }
+
+    fn begin_node(&mut self, name: &str) -> Result<(), LoadError> {
+        self.put_u32(FDT_BEGIN_NODE)?;
+        self.put_name(name)
+    }
+
+    fn end_node(&mut self) -> Result<(), LoadError> {
+        self.put_u32(FDT_END_NODE)
+    }
+
+    fn prop_header(&mut self, name_offset: u32, value_len: usize) -> Result<(), LoadError> {
+        self.put_u32(FDT_PROP)?;
+        self.put_u32(u32::try_from(value_len).map_err(|_| LoadError::Arithmetic)?)?;
+        self.put_u32(name_offset)
+    }
+
+    fn prop(&mut self, name_offset: u32, value: &[u8]) -> Result<(), LoadError> {
+        self.prop_header(name_offset, value.len())?;
+        self.put_bytes(value)?;
+        while !self.pos.is_multiple_of(4) {
+            self.put_bytes(&[0])?;
+        }
+        Ok(())
+    }
+
+    fn prop_u32(&mut self, name_offset: u32, value: u32) -> Result<(), LoadError> {
+        self.prop(name_offset, &value.to_be_bytes())
+    }
 }
 
 /// Which address to hand the kernel for the final EFI memory map: the
@@ -2233,6 +2610,130 @@ mod tests {
             choose_mmap_start(0x1_0000_0000, 0x8000, Some((0x4000_0000, 0x8000))),
             0x4000_0000
         );
+    }
+
+    #[test]
+    fn dtb_source_prefers_firmware_dtb_and_synthesizes_for_acpi() {
+        // DT firmware: the firmware tree wins, ACPI or not.
+        assert_eq!(
+            dtb_source(Some(0x47df_5000), false),
+            Ok(DtbSource::Firmware(0x47df_5000))
+        );
+        assert_eq!(
+            dtb_source(Some(0x47df_5000), true),
+            Ok(DtbSource::Firmware(0x47df_5000))
+        );
+        // ACPI-only firmware (ArmVirtQemu with acpi=on forwards
+        // no DTB): synthesize instead of dying with MissingDtb.
+        assert_eq!(dtb_source(None, true), Ok(DtbSource::SynthesizeForAcpi));
+        // Neither description: fail closed, as before.
+        assert!(matches!(
+            dtb_source(None, false),
+            Err(LoadError::MissingDtb)
+        ));
+    }
+
+    #[test]
+    fn merge_usable_ranges_coalesces_across_types_and_splits_on_carveouts() {
+        // Unsorted snapshot: conventional, boot-services and
+        // loader ranges coalesce into one RAM range; the ACPI
+        // reclaim and runtime ranges split it and are excluded.
+        let entries = [
+            conventional(0x4402_0000, 0x476f_2000),
+            MapEntry {
+                start: 0x476f_2000,
+                end: 0x4771_3000,
+                ty: MemoryType::BOOT_SERVICES_DATA,
+            },
+            conventional(0x4000_0000, 0x4400_0000),
+            firmware_hole(0x4400_0000, 0x4402_0000),
+            MapEntry {
+                start: 0x4771_3000,
+                end: 0x4780_0000,
+                ty: MemoryType::ACPI_RECLAIM,
+            },
+            conventional(0x4780_0000, 0x5000_0000),
+            MapEntry {
+                start: 0x5000_0000,
+                end: 0x5010_0000,
+                ty: MemoryType::RUNTIME_SERVICES_DATA,
+            },
+            conventional(0x5010_0000, 0x6000_0000),
+        ];
+        let mut out = [(0u64, 0u64); MAX_SYNTH_MEMORY_RANGES];
+        let count = merge_usable_ranges(entries.iter().copied(), &mut out);
+        assert_eq!(
+            &out[..count],
+            [
+                (0x4000_0000, 0x4771_3000),
+                (0x4780_0000, 0x5000_0000),
+                (0x5010_0000, 0x6000_0000),
+            ]
+            .as_slice()
+        );
+    }
+
+    #[test]
+    fn merge_usable_ranges_keeps_largest_when_fragmented() {
+        // Twelve fragments separated by reserved holes: the
+        // eight largest survive, in address order.
+        let mut entries = [conventional(0, 0); 24];
+        let mut addr = 0x4000_0000u64;
+        for (i, pair) in entries.chunks_exact_mut(2).enumerate() {
+            let size = (i as u64 + 1) * 0x10_0000;
+            pair[0] = conventional(addr, addr + size);
+            pair[1] = MapEntry {
+                start: addr + size,
+                end: addr + size + 0x1000,
+                ty: MemoryType::RESERVED,
+            };
+            addr += size + 0x1000;
+        }
+        let mut out = [(0u64, 0u64); MAX_SYNTH_MEMORY_RANGES];
+        let count = merge_usable_ranges(entries.iter().copied(), &mut out);
+        assert_eq!(count, MAX_SYNTH_MEMORY_RANGES);
+        // The four smallest (1-4 MiB) are dropped; sizes ascend
+        // with address in this fixture.
+        assert_eq!(out[0].1 - out[0].0, 5 * 0x10_0000);
+        assert_eq!(out[7].1 - out[7].0, 12 * 0x10_0000);
+        assert!(out.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    #[test]
+    fn synthesized_dtb_parses_as_memory_and_chosen() {
+        let ranges = [(0x4000_0000u64, 0x4771_3000u64), (0x4780_0000, 0x6000_0000)];
+        let mut buf = [0u8; SYNTH_DTB_MAX_SIZE + DTB_SLACK];
+        let size = synthesize_dtb(&ranges, &mut buf[..SYNTH_DTB_MAX_SIZE]).unwrap();
+        assert_eq!(validate_dtb_header(&buf[..FDT_HEADER_SIZE]).unwrap(), size);
+        // The kernel's own parser reads the ranges back out of
+        // `/memory`, sees an empty reserve map, and — after the
+        // loader's post-EBS writer runs — the EFI handoff in
+        // `/chosen`.
+        let mut memory = [narf_firmware_fdt::Reservation::default(); 4];
+        let count = narf_firmware_fdt::copy_memory_ranges(&buf[..size], &mut memory);
+        assert_eq!(count, 2);
+        assert_eq!(memory[0].addr, 0x4000_0000);
+        assert_eq!(memory[0].size, 0x4771_3000 - 0x4000_0000);
+        assert_eq!(memory[1].addr, 0x4780_0000);
+        assert_eq!(memory[1].size, 0x6000_0000 - 0x4780_0000);
+        let mut reservations = [narf_firmware_fdt::Reservation::default(); 4];
+        assert_eq!(
+            narf_firmware_fdt::copy_reservations(&buf[..size], &mut reservations),
+            Some(0)
+        );
+        use narf_firmware_fdt::writer::{insert_chosen_u32_prop, insert_chosen_u64_prop};
+        insert_chosen_u64_prop(&mut buf, "linux,uefi-system-table", 0x47a0_0000).unwrap();
+        insert_chosen_u64_prop(&mut buf, "linux,uefi-mmap-start", 0x4000_1000).unwrap();
+        insert_chosen_u32_prop(&mut buf, "linux,uefi-mmap-size", 0x1000).unwrap();
+        insert_chosen_u32_prop(&mut buf, "linux,uefi-mmap-desc-size", 48).unwrap();
+        let new_size =
+            insert_chosen_u32_prop(&mut buf, "linux,uefi-mmap-desc-ver", 1).unwrap() as usize;
+        let params = narf_firmware_fdt::chosen_efi_params(&buf[..new_size]).unwrap();
+        assert_eq!(params.system_table, 0x47a0_0000);
+        assert_eq!(params.mmap_start, 0x4000_1000);
+        assert_eq!(params.mmap_size, 0x1000);
+        assert_eq!(params.desc_size, 48);
+        assert_eq!(params.desc_ver, 1);
     }
 
     #[test]

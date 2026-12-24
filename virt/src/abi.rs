@@ -82,6 +82,21 @@ pub const KVM_CREATE_VCPU: u32 = io(0x41);
 pub const KVM_SET_USER_MEMORY_REGION: u32 = iow(0x46, KVM_USERSPACE_MEMORY_REGION_SIZE as u32);
 pub const KVM_CREATE_IRQCHIP: u32 = io(0x60);
 pub const KVM_IRQ_LINE: u32 = iow(0x61, 8);
+// In-kernel irqchip/PIT state ioctls. Named so dispatch can
+// answer them explicitly (ENXIO: no in-kernel irqchip exists
+// in the userspace-irqchip model) instead of the generic
+// unknown-ioctl EINVAL. Sizes probe-verified against the
+// system UAPI headers (kvm_irqchip 520, kvm_pit_state 72,
+// kvm_pit_config 64, kvm_pit_state2 112, 2026-12-16).
+pub const KVM_GET_IRQCHIP: u32 = iowr(0x62, 520);
+pub const KVM_SET_IRQCHIP: u32 = ior(0x63, 520);
+pub const KVM_CREATE_PIT: u32 = io(0x64);
+pub const KVM_GET_PIT: u32 = iowr(0x65, 72);
+pub const KVM_SET_PIT: u32 = ior(0x66, 72);
+pub const KVM_REINJECT_CONTROL: u32 = io(0x71);
+pub const KVM_CREATE_PIT2: u32 = iow(0x77, 64);
+pub const KVM_GET_PIT2: u32 = ior(0x9f, 112);
+pub const KVM_SET_PIT2: u32 = iow(0xa0, 112);
 pub const KVM_SET_GSI_ROUTING: u32 = iow(0x6a, 8);
 pub const KVM_IRQFD: u32 = iow(0x76, 32);
 pub const KVM_IOEVENTFD: u32 = iow(0x79, 64);
@@ -107,6 +122,10 @@ pub const KVM_GET_CPUID2: u32 = iowr(0x91, 8);
 pub const KVM_GET_MP_STATE: u32 = ior(0x98, 4);
 pub const KVM_SET_MP_STATE: u32 = iow(0x99, 4);
 pub const KVM_NMI: u32 = io(0x9a);
+// kvm_lapic_state is 1024 bytes; ENXIO in dispatch (no
+// in-kernel LAPIC to read or write — see VM ioctls above).
+pub const KVM_GET_LAPIC: u32 = ior(0x8e, 1024);
+pub const KVM_SET_LAPIC: u32 = iow(0x8f, 1024);
 // Note the nr-byte overlap with the VM-fd TSC ioctls above:
 // KVM_SET_DEBUGREGS is _IOW(0xa2, 128) on a vCPU fd while
 // KVM_SET_TSC_KHZ is _IO(0xa2) — distinct encodings, as in
@@ -120,34 +139,14 @@ pub const KVM_SET_XCRS: u32 = iow(0xa7, KVM_XCRS_SIZE as u32);
 
 // Capability ids for KVM_CHECK_EXTENSION (api.rst §4.4). Only the
 // ids this lane reasons about are named; anything else answers 0.
-pub const KVM_CAP_IRQCHIP: u32 = 0;
-pub const KVM_CAP_HLT: u32 = 1;
-pub const KVM_CAP_USER_MEMORY: u32 = 3;
-pub const KVM_CAP_EXT_CPUID: u32 = 7;
-pub const KVM_CAP_CLOCKSOURCE: u32 = 8;
-pub const KVM_CAP_NR_VCPUS: u32 = 9;
-pub const KVM_CAP_NR_MEMSLOTS: u32 = 10;
-pub const KVM_CAP_PIT: u32 = 11;
-pub const KVM_CAP_MP_STATE: u32 = 14;
 pub const KVM_CAP_COALESCED_MMIO: u32 = 15;
 pub const KVM_CAP_DESTROY_MEMORY_REGION_WORKS: u32 = 21;
 pub const KVM_CAP_USER_NMI: u32 = 22;
-pub const KVM_CAP_IRQ_ROUTING: u32 = 25;
-pub const KVM_CAP_IRQFD: u32 = 32;
-pub const KVM_CAP_IOEVENTFD: u32 = 36;
-pub const KVM_CAP_ADJUST_CLOCK: u32 = 39;
 pub const KVM_CAP_DEBUGREGS: u32 = 50;
-pub const KVM_CAP_XSAVE: u32 = 55;
-pub const KVM_CAP_XCRS: u32 = 56;
-pub const KVM_CAP_TSC_CONTROL: u32 = 60;
-pub const KVM_CAP_GET_TSC_KHZ: u32 = 61;
 pub const KVM_CAP_MAX_VCPUS: u32 = 66;
-pub const KVM_CAP_SIGNAL_MSI: u32 = 77;
 pub const KVM_CAP_READONLY_MEM: u32 = 81;
 pub const KVM_CAP_IRQFD_RESAMPLE: u32 = 82;
 pub const KVM_CAP_IOEVENTFD_NO_LENGTH: u32 = 100;
-pub const KVM_CAP_CHECK_EXTENSION_VM: u32 = 105;
-pub const KVM_CAP_IMMEDIATE_EXIT: u32 = 136;
 pub const KVM_CAP_XSAVE2: u32 = 208;
 
 // `kvm_userspace_memory_region.flags` bits.
@@ -166,6 +165,11 @@ pub const KVM_IOEVENTFD_FLAG_DEASSIGN: u32 = 1 << 2;
 pub const KVM_IOEVENTFD_FLAG_VIRTIO_CCW_NOTIFY: u32 = 1 << 3;
 pub const KVM_IOEVENTFD_FLAG_FAST_MMIO: u32 = 1 << 4;
 
+/// `kvm_msi.flags`: the only defined bit. `devid` names the
+/// originating device for interrupt-remapping lookups; with
+/// no remapping unit modelled it does not change delivery.
+pub const KVM_MSI_VALID_DEVID: u32 = 1 << 0;
+
 // GSI routing entry types.
 pub const KVM_IRQ_ROUTING_IRQCHIP: u32 = 1;
 pub const KVM_IRQ_ROUTING_MSI: u32 = 2;
@@ -182,8 +186,8 @@ pub const KVM_CPUID_FLAG_SIGNIFICANT_INDEX: u32 = 1 << 0;
 pub const KVM_CPUID_FLAG_STATEFUL_FUNC: u32 = 1 << 1;
 pub const KVM_CPUID_FLAG_STATE_READ_NEXT: u32 = 1 << 2;
 
-// MP states (linux/kvm.h). Only RUNNABLE/HALTED are modelled in
-// this slice; the rest are named so validation can reject them
+// MP states (linux/kvm.h). RUNNABLE/HALTED/STOPPED are
+// modelled; the rest are named so validation can reject them
 // by value rather than by accident.
 pub const KVM_MP_STATE_RUNNABLE: u32 = 0;
 pub const KVM_MP_STATE_UNINITIALIZED: u32 = 1;
@@ -219,15 +223,57 @@ pub const KVM_FEATURE_PV_UNHALT: u32 = 1 << 7;
 pub const KVM_FEATURE_PV_TLB_FLUSH: u32 = 1 << 9;
 pub const KVM_FEATURE_PV_SEND_IPI: u32 = 1 << 11;
 pub const KVM_FEATURE_POLL_CONTROL: u32 = 1 << 12;
+/// `KVM_FEATURE_CLOCKSOURCE_STABLE_BIT`: guest may treat the
+/// pvclock TSC as stable across vCPUs. Named here, deliberately
+/// NOT in [`KVM_FEATURES_IMPLEMENTED`]: claiming it needs
+/// recorded cross-vCPU monotonicity evidence (#4171 item 3),
+/// gated in `clock::StableTscEvidence`, not a VMM's
+/// `KVM_CLOCK_TSC_STABLE` assertion alone.
+pub const KVM_FEATURE_CLOCKSOURCE_STABLE_BIT: u32 = 1 << 24;
 
-/// Features this host actually implements at the model layer:
-/// kvmclock (both MSR generations) and steal-time production.
-/// PV_EOI/PV_UNHALT/SEND_IPI/TLB_FLUSH need the execution backend
-/// and an in-kernel LAPIC story, so they are masked out of any
-/// guest CPUID a VMM tries to install — advertising them would
-/// make a Linux guest take paths that fault.
-pub const KVM_FEATURES_IMPLEMENTED: u32 =
-    KVM_FEATURE_CLOCKSOURCE | KVM_FEATURE_CLOCKSOURCE2 | KVM_FEATURE_STEAL_TIME;
+/// KVM hypercall numbers (asm/kvm_para.h) the host dispatch
+/// honours in-kernel (#4171): `KVM_HC_KICK_CPU` is the
+/// PV_UNHALT wake (arg0 = target APIC id), `KVM_HC_SEND_IPI`
+/// is PV_SEND_IPI (args = bitmap low, bitmap high, min APIC
+/// id, ICR low word — Linux `__send_ipi_mask` order). Every
+/// other hypercall number still exits to the VMM.
+pub const KVM_HC_KICK_CPU: u64 = 5;
+pub const KVM_HC_SEND_IPI: u64 = 10;
+
+/// Features a guest may be told about (#4155, #4171):
+/// kvmclock both generations, steal time, PV_TLB_FLUSH,
+/// the two PV hypercalls above, and POLL_CONTROL. Both
+/// vendor dispatches accept and validate the PV MSR
+/// registrations, the backends produce the
+/// pvclock/wall-clock/steal pages into the registered
+/// guest pages on entry (steal preempted on exit), the
+/// host run loop services SEND_IPI/KICK_CPU without
+/// exiting to the VMM, and `MSR_KVM_POLL_CONTROL` is
+/// accepted/stored/read back on both vendors — the host
+/// never halt-polls (HLT blocks immediately), so a guest
+/// disabling polling gets exactly that behaviour, and
+/// re-allowing it is a hint the host may ignore. A Linux
+/// guest taking these paths finds them honoured.
+/// PV_TLB_FLUSH rides the steal page: schedule-out sets
+/// `KVM_VCPU_PREEMPTED`, the guest CASes `KVM_VCPU_FLUSH_TLB`
+/// into that byte instead of IPI-ing a descheduled vCPU,
+/// and entry reads the byte back and arms the vendor TLB
+/// flush (SVM `FLUSH_ALL_ASID`, VMX `request_tlb_flush`)
+/// before resuming — x86 PV_TLB_FLUSH has no hypercall
+/// component in Linux, the CAS byte is the whole protocol.
+/// Everything else (PV_EOI) stays masked out of any guest
+/// CPUID a VMM tries to install — no dispatch honours it
+/// (PV_EOI needs the in-kernel LAPIC wired into the run
+/// path; the userspace irqchip owns EOI today). This mask
+/// is the single place that decides; the arch CPUID
+/// filters mirror it.
+pub const KVM_FEATURES_IMPLEMENTED: u32 = KVM_FEATURE_CLOCKSOURCE
+    | KVM_FEATURE_CLOCKSOURCE2
+    | KVM_FEATURE_STEAL_TIME
+    | KVM_FEATURE_PV_UNHALT
+    | KVM_FEATURE_PV_TLB_FLUSH
+    | KVM_FEATURE_PV_SEND_IPI
+    | KVM_FEATURE_POLL_CONTROL;
 
 /// `struct kvm_interrupt` (4 bytes): vector to inject.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -466,6 +512,17 @@ const _: () = {
     assert!(KVM_SET_TSC_KHZ == 0xAEA2);
     assert!(KVM_GET_TSC_KHZ == 0xAEA3);
     assert!(KVM_SIGNAL_MSI == 0x4020_AEA5);
+    assert!(KVM_GET_IRQCHIP == 0xC208_AE62);
+    assert!(KVM_SET_IRQCHIP == 0x8208_AE63);
+    assert!(KVM_CREATE_PIT == 0xAE64);
+    assert!(KVM_GET_PIT == 0xC048_AE65);
+    assert!(KVM_SET_PIT == 0x8048_AE66);
+    assert!(KVM_REINJECT_CONTROL == 0xAE71);
+    assert!(KVM_CREATE_PIT2 == 0x4040_AE77);
+    assert!(KVM_GET_PIT2 == 0x8070_AE9F);
+    assert!(KVM_SET_PIT2 == 0x4070_AEA0);
+    assert!(KVM_GET_LAPIC == 0x8400_AE8E);
+    assert!(KVM_SET_LAPIC == 0x4400_AE8F);
     assert!(KVM_RUN == 0xAE80);
     assert!(KVM_GET_REGS == 0x8090_AE81);
     assert!(KVM_SET_REGS == 0x4090_AE82);
@@ -497,6 +554,7 @@ pub enum Errno {
     Eperm = 1,
     Eintr = 4,
     Eio = 5,
+    Enxio = 6,
     E2big = 7,
     Enomem = 12,
     Eacces = 13,
@@ -562,8 +620,217 @@ mod tests {
             | KVM_FEATURE_PV_SEND_IPI
             | KVM_FEATURE_POLL_CONTROL;
         assert_eq!(KVM_FEATURES_IMPLEMENTED & !named, 0);
-        // The execution-backend features must stay masked out.
-        assert_eq!(KVM_FEATURES_IMPLEMENTED & KVM_FEATURE_PV_SEND_IPI, 0);
-        assert_eq!(KVM_FEATURES_IMPLEMENTED & KVM_FEATURE_PV_TLB_FLUSH, 0);
+        // Exactly the guest-honoured set (#4155, #4171):
+        // kvmclock both generations + steal time +
+        // PV_TLB_FLUSH (steal-byte CAS honoured on entry) +
+        // the SEND_IPI/KICK_CPU hypercalls + POLL_CONTROL.
+        // PV_EOI needs a dispatch/LAPIC story that does
+        // not exist yet.
+        assert_eq!(
+            KVM_FEATURES_IMPLEMENTED,
+            KVM_FEATURE_CLOCKSOURCE
+                | KVM_FEATURE_CLOCKSOURCE2
+                | KVM_FEATURE_STEAL_TIME
+                | KVM_FEATURE_PV_UNHALT
+                | KVM_FEATURE_PV_TLB_FLUSH
+                | KVM_FEATURE_PV_SEND_IPI
+                | KVM_FEATURE_POLL_CONTROL
+        );
+        assert_eq!(KVM_FEATURES_IMPLEMENTED, 0x1aa9);
+        assert_eq!(KVM_HC_KICK_CPU, 5);
+        assert_eq!(KVM_HC_SEND_IPI, 10);
+    }
+}
+
+/// KVM capability check decision (#3436; Linux `KVM_CHECK_EXTENSION`
+/// / `kvm_vm_ioctl_check_extension`, virt/kvm/kvm_main.c + x86.c):
+/// caps are answered per scope (system, VM, vCPU) and a cap that is
+/// not implemented answers 0 — never a guess. Some caps return a
+/// value (max vCPUs, max memslots, run-page size), not just boolean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvmCapScope {
+    System,
+    Vm,
+    Vcpu,
+}
+
+pub const KVM_CAP_IRQCHIP: u32 = 0;
+pub const KVM_CAP_HLT: u32 = 1;
+pub const KVM_CAP_MMU_SHADOW_CACHE_CONTROL: u32 = 2;
+pub const KVM_CAP_USER_MEMORY: u32 = 3;
+pub const KVM_CAP_SET_TSS_ADDR: u32 = 4;
+pub const KVM_CAP_VAPIC: u32 = 6;
+pub const KVM_CAP_EXT_CPUID: u32 = 7;
+pub const KVM_CAP_CLOCKSOURCE: u32 = 8;
+pub const KVM_CAP_NR_VCPUS: u32 = 9;
+pub const KVM_CAP_NR_MEMSLOTS: u32 = 10;
+pub const KVM_CAP_PIT: u32 = 11;
+pub const KVM_CAP_PIT2: u32 = 51;
+pub const KVM_CAP_ADJUST_CLOCK: u32 = 12;
+pub const KVM_CAP_MP_STATE: u32 = 14;
+pub const KVM_CAP_VCPU_EVENTS: u32 = 18;
+pub const KVM_CAP_SIGNAL_MSI: u32 = 47;
+pub const KVM_CAP_XSAVE: u32 = 52;
+pub const KVM_CAP_XCRS: u32 = 53;
+pub const KVM_CAP_GET_TSC_KHZ: u32 = 61;
+pub const KVM_CAP_TSC_CONTROL: u32 = 63;
+pub const KVM_CAP_GET_CLOCK2: u32 = 124;
+pub const KVM_CAP_STEAL_TIME: u32 = 71;
+pub const KVM_CAP_IRQ_ROUTING: u32 = 33;
+pub const KVM_CAP_IRQFD: u32 = 36;
+pub const KVM_CAP_IOEVENTFD: u32 = 37;
+pub const KVM_CAP_DIRTY_LOG: u32 = 60;
+pub const KVM_CAP_IMMEDIATE_EXIT: u32 = 136;
+pub const KVM_CAP_ENABLE_CAP: u32 = 100;
+pub const KVM_CAP_CHECK_EXTENSION_VM: u32 = 105;
+
+/// Which scope a cap is answered at. Checking a VM cap at system
+/// scope answers 0 in Linux, which VMMs read as unsupported — the
+/// scope table keeps that honest instead of accidental.
+pub const fn kvm_cap_scope(cap: u32) -> Option<KvmCapScope> {
+    match cap {
+        KVM_CAP_NR_VCPUS
+        | KVM_CAP_NR_MEMSLOTS
+        | KVM_CAP_EXT_CPUID
+        | KVM_CAP_USER_MEMORY
+        | KVM_CAP_CHECK_EXTENSION_VM => Some(KvmCapScope::System),
+        KVM_CAP_IRQCHIP | KVM_CAP_PIT | KVM_CAP_PIT2 | KVM_CAP_IRQ_ROUTING | KVM_CAP_IRQFD
+        | KVM_CAP_IOEVENTFD | KVM_CAP_CLOCKSOURCE | KVM_CAP_ADJUST_CLOCK | KVM_CAP_GET_CLOCK2
+        | KVM_CAP_SIGNAL_MSI | KVM_CAP_DIRTY_LOG | KVM_CAP_SET_TSS_ADDR => Some(KvmCapScope::Vm),
+        KVM_CAP_HLT
+        | KVM_CAP_MP_STATE
+        | KVM_CAP_VCPU_EVENTS
+        | KVM_CAP_XSAVE
+        | KVM_CAP_XCRS
+        | KVM_CAP_GET_TSC_KHZ
+        | KVM_CAP_TSC_CONTROL
+        | KVM_CAP_STEAL_TIME
+        | KVM_CAP_IMMEDIATE_EXIT
+        | KVM_CAP_ENABLE_CAP => Some(KvmCapScope::Vcpu),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvmCapFacts {
+    pub max_vcpus: u32,
+    pub max_memslots: u32,
+    pub irqchip_available: bool,
+    pub pit_available: bool,
+    pub clock_available: bool,
+    pub steal_time_available: bool,
+    pub dirty_log_available: bool,
+}
+
+/// Answer a KVM_CHECK_EXTENSION: 0 for unknown caps, wrong scope,
+/// or unimplemented features; the value for value-caps.
+pub fn kvm_check_extension(cap: u32, scope: KvmCapScope, facts: KvmCapFacts) -> u32 {
+    if kvm_cap_scope(cap) != Some(scope) {
+        return 0;
+    }
+    match cap {
+        KVM_CAP_NR_VCPUS => facts.max_vcpus,
+        KVM_CAP_NR_MEMSLOTS => facts.max_memslots,
+        KVM_CAP_IRQCHIP => facts.irqchip_available as u32,
+        KVM_CAP_PIT | KVM_CAP_PIT2 => facts.pit_available as u32,
+        KVM_CAP_CLOCKSOURCE | KVM_CAP_GET_CLOCK2 | KVM_CAP_ADJUST_CLOCK => {
+            facts.clock_available as u32
+        }
+        KVM_CAP_STEAL_TIME => facts.steal_time_available as u32,
+        KVM_CAP_DIRTY_LOG => facts.dirty_log_available as u32,
+        // Implemented unconditionally by the ABI layer.
+        KVM_CAP_EXT_CPUID
+        | KVM_CAP_USER_MEMORY
+        | KVM_CAP_CHECK_EXTENSION_VM
+        | KVM_CAP_IRQ_ROUTING
+        | KVM_CAP_HLT
+        | KVM_CAP_MP_STATE
+        | KVM_CAP_VCPU_EVENTS
+        | KVM_CAP_IMMEDIATE_EXIT => 1,
+        _ => 0,
+    }
+}
+
+/// KVM_ENABLE_CAP admission: enabling a cap the check answered 0
+/// for is `-EINVAL`; enabling an already-enabled cap is idempotent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvmEnableCapVerdict {
+    Admit,
+    AlreadyEnabled,
+    RefuseUnsupported,
+}
+
+pub fn kvm_enable_cap_verdict(
+    cap: u32,
+    scope: KvmCapScope,
+    facts: KvmCapFacts,
+    already_enabled: bool,
+) -> KvmEnableCapVerdict {
+    if kvm_check_extension(cap, scope, facts) == 0 {
+        KvmEnableCapVerdict::RefuseUnsupported
+    } else if already_enabled {
+        KvmEnableCapVerdict::AlreadyEnabled
+    } else {
+        KvmEnableCapVerdict::Admit
+    }
+}
+
+#[cfg(test)]
+mod wave3_kvm_cap_table_tests {
+    use super::*;
+
+    fn facts() -> KvmCapFacts {
+        KvmCapFacts {
+            max_vcpus: 64,
+            max_memslots: 509,
+            irqchip_available: false,
+            pit_available: false,
+            clock_available: true,
+            steal_time_available: true,
+            dirty_log_available: true,
+        }
+    }
+
+    #[test]
+    fn value_caps_and_scope() {
+        assert_eq!(
+            kvm_check_extension(KVM_CAP_NR_VCPUS, KvmCapScope::System, facts()),
+            64
+        );
+        assert_eq!(
+            kvm_check_extension(KVM_CAP_NR_MEMSLOTS, KvmCapScope::System, facts()),
+            509
+        );
+        // VM cap at system scope answers 0.
+        assert_eq!(
+            kvm_check_extension(KVM_CAP_IRQCHIP, KvmCapScope::System, facts()),
+            0
+        );
+        // Unimplemented irqchip answers 0 at VM scope too (honest).
+        assert_eq!(
+            kvm_check_extension(KVM_CAP_IRQCHIP, KvmCapScope::Vm, facts()),
+            0
+        );
+        assert_eq!(
+            kvm_check_extension(KVM_CAP_CLOCKSOURCE, KvmCapScope::Vm, facts()),
+            1
+        );
+        assert_eq!(kvm_check_extension(9999, KvmCapScope::System, facts()), 0);
+    }
+
+    #[test]
+    fn enable_cap_matrix() {
+        assert_eq!(
+            kvm_enable_cap_verdict(KVM_CAP_STEAL_TIME, KvmCapScope::Vcpu, facts(), false),
+            KvmEnableCapVerdict::Admit
+        );
+        assert_eq!(
+            kvm_enable_cap_verdict(KVM_CAP_STEAL_TIME, KvmCapScope::Vcpu, facts(), true),
+            KvmEnableCapVerdict::AlreadyEnabled
+        );
+        assert_eq!(
+            kvm_enable_cap_verdict(KVM_CAP_IRQCHIP, KvmCapScope::Vm, facts(), false),
+            KvmEnableCapVerdict::RefuseUnsupported
+        );
     }
 }

@@ -22,10 +22,16 @@
 //! to the security model's authorize/deauthorize paths, so a PCIe
 //! tunnel held by the software-CM `user` level (#3849) can be
 //! approved from userspace (bolt/udev) instead of waiting forever.
-//! Attributes with no source data yet (`boot_acl`,
-//! `iommu_dma_protection`, DROM names, `unique_id`, `key`,
-//! `nvm_version`, link speeds, `tb_nvm`) are omitted, never
-//! fabricated; they are the ranked remainder on tracker #3749.
+//! `iommu_dma_protection` publishes the honest current state
+//! (0: no IOMMU enforcement is wired for Thunderbolt PCIe
+//! tunnels yet); `nvm_version` publishes from the scan's NVM
+//! reads when they answered. Attributes with no source data
+//! (`tb_nvm` writes) are omitted, never fabricated; they are
+//! the ranked remainder on tracker #3749.
+//! `boot_acl` and `key` staging are published against the live
+//! security-model state; the secure-connect challenge itself is
+//! still unimplemented and `authorized=1/2` with a staged key
+//! refuses honestly.
 //!
 //! Value formats are rendered only where the ABI documents them
 //! (hex vendor/device, `%x.%x` nvm_version, 0/1 flags, the security
@@ -228,6 +234,33 @@ pub fn device_attrs(input: &DeviceAttrs) -> Vec<Attr> {
     attrs
 }
 
+/// Link attributes for a device router from its upstream
+/// lane adapter's trained generation/width (the scan's
+/// `link_generation`/`link_width`, LANE_ADP_CS_1): the
+/// per-lane speed string Linux renders in `rx_speed`/
+/// `tx_speed` ("20.0 Gb/s") and the `rx_lanes`/`tx_lanes`
+/// counts. Width is `enum tb_link_width` (SINGLE=1, DUAL=2,
+/// ASYM_TX=4, ASYM_RX=8); asymmetric widths train three
+/// lanes in the favoured direction and one in the other.
+/// `None` when generation or width is unknown — the attrs
+/// are omitted, never fabricated.
+pub fn link_attrs(generation: u32, width: u32) -> Option<(&'static str, u32, u32)> {
+    let speed = match generation {
+        2 => "10.0 Gb/s",
+        3 => "20.0 Gb/s",
+        4 => "40.0 Gb/s",
+        _ => return None,
+    };
+    let (rx_lanes, tx_lanes) = match width {
+        1 => (1, 1),
+        2 => (2, 2),
+        4 => (1, 3),
+        8 => (3, 1),
+        _ => return None,
+    };
+    Some((speed, rx_lanes, tx_lanes))
+}
+
 /// Retimer attributes: `vendor`, `device`, `nvm_version`,
 /// `nvm_authenticate`. Vendor/product ids are the sideband
 /// register contents enumeration already publishes.
@@ -266,8 +299,8 @@ pub fn retimer_attrs(
 // `<domain>-<route>/authorized` (bolt, udev rules). NARF publishes
 // the directories directly under `/sys/bus/thunderbolt/devices/`
 // (the path bolt matches on); parenting them under the NHI PCI
-// function with bus symlinks, uevents, `boot_acl`/`key`/`tb_nvm`
-// writes are the remainder (#3749); DROM identity attrs publish
+// function with bus symlinks, uevents and `tb_nvm` writes are
+// the remainder (#3749); DROM identity attrs publish
 // when `Router::identity` is present (`drom::parse`), and the DROM
 // read transport that fills it is the remaining piece.
 //
@@ -282,7 +315,8 @@ pub fn retimer_attrs(
 
 use alloc::sync::Arc;
 use narf_filesystem::sysfs::{
-    get_or_create_child, get_root, kobject_add_attr, kobject_add_writable_attr, Kobject,
+    get_or_create_child, get_root, kobject_add_attr, kobject_add_writable_attr,
+    kobject_remove_attr, Kobject,
 };
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -305,6 +339,17 @@ fn const_attr(node: &Kobject, name: &'static str, value: String) {
     kobject_add_attr(node, name, move || value.clone());
 }
 
+/// Remove a published directory. An open file or directory keeps its
+/// node, so the attributes that act on the route are removed first: they
+/// must not reach the device that is at the route next.
+fn withdraw(devices: &Kobject, name: &str) {
+    if let Some(node) = devices.get_child(name) {
+        kobject_remove_attr(&node, "authorized");
+        kobject_remove_attr(&node, "key");
+    }
+    devices.remove_child(name);
+}
+
 /// Publish (or refresh) domain `domain`'s sysfs directories from
 /// the CM's live snapshot.
 pub fn publish_domain(domain: &Domain) {
@@ -322,6 +367,26 @@ pub fn publish_domain(domain: &Domain) {
     // `authorized=0` tears the PCIe tunnel down on the next
     // reconcile pass (security::deauthorize_device).
     const_attr(&dnode, "deauthorization", String::from("1\n"));
+    // No IOMMU DMA protection is enforced for Thunderbolt PCIe
+    // tunnels yet; publish 0 rather than claiming protection
+    // the CM does not provide (Linux derives this from
+    // firmware/IOMMU state at domain add).
+    const_attr(&dnode, "iommu_dma_protection", String::from("0\n"));
+    // `boot_acl`: full-list read/write against live state.
+    kobject_add_writable_attr(
+        &dnode,
+        "boot_acl",
+        move || format!("{}\n", security::boot_acl(id).render()),
+        move |data: &[u8]| {
+            let text =
+                core::str::from_utf8(data).map_err(|_| narf_filesystem::FsError::InvalidData)?;
+            if security::write_boot_acl(id, text) {
+                Ok(())
+            } else {
+                Err(narf_filesystem::FsError::InvalidData)
+            }
+        },
+    );
 
     let level = security::security_level(id);
     for router in &domain.routers {
@@ -332,6 +397,25 @@ pub fn publish_domain(domain: &Domain) {
         const_attr(&node, "device", format!("0x{:x}\n", router.device));
         if let Some(generation) = router.generation() {
             const_attr(&node, "generation", format!("{generation}\n"));
+        }
+        // Link speed/lanes from the upstream lane adapter's
+        // trained state; host router and unknown link state
+        // publish nothing.
+        if router.route != 0 {
+            if let Some((speed, rx_lanes, tx_lanes)) = router
+                .ports
+                .iter()
+                .find(|port| port.number == router.upstream)
+                .and_then(|port| link_attrs(port.link_generation, port.link_width))
+            {
+                const_attr(&node, "rx_speed", format!("{speed}\n"));
+                const_attr(&node, "rx_lanes", format!("{rx_lanes}\n"));
+                const_attr(&node, "tx_speed", format!("{speed}\n"));
+                const_attr(&node, "tx_lanes", format!("{tx_lanes}\n"));
+            }
+        }
+        if let Some((major, minor)) = router.nvm_version {
+            const_attr(&node, "nvm_version", format!("{major:x}.{minor:x}\n"));
         }
         // DROM identity attrs, published only when a DROM has
         // actually been parsed for this router (drom::parse);
@@ -351,6 +435,26 @@ pub fn publish_domain(domain: &Domain) {
         kobject_add_attr(&node, "boot", move || {
             format!("{}\n", security::device_auth(id, route).boot_str())
         });
+        // A DROM-identified router listed in boot_acl is
+        // authorized automatically (boot=1) on publication.
+        if let Some(unique_id) = router.identity.as_ref().and_then(|i| i.unique_id()) {
+            security::apply_boot_acl(id, route, &unique_id);
+        }
+        // `key`: write-only staging (never read back), device
+        // routers only. Staging never authorizes by itself.
+        if route != 0 {
+            kobject_add_writable_attr(
+                &node,
+                "key",
+                || String::from("\n"),
+                move |data: &[u8]| {
+                    let text = core::str::from_utf8(data)
+                        .map_err(|_| narf_filesystem::FsError::InvalidData)?;
+                    security::stage_key(id, route, text)
+                        .map_err(|_| narf_filesystem::FsError::InvalidData)
+                },
+            );
+        }
         // `authorized` exists on device routers only (never the
         // host router) and is hidden when the level never admits
         // PCIe, as Linux hides it under dponly/nopcie.
@@ -375,10 +479,11 @@ pub fn publish_domain(domain: &Domain) {
                             security::deauthorize_device(id, route);
                             Ok(())
                         }
-                        // Key staging (`key` attr) and the
-                        // secure-connect challenge are not
+                        // The secure-connect challenge is not
                         // implemented yet; refuse honestly instead
                         // of authorizing without the challenge.
+                        // Clearing the staged key (`key` = empty)
+                        // restores plain authorization.
                         Ok(AuthorizeWrite::AuthorizeWithKey | AuthorizeWrite::Challenge) => {
                             Err(narf_filesystem::FsError::OperationNotSupported)
                         }
@@ -394,6 +499,9 @@ pub fn publish_domain(domain: &Domain) {
                 names.push(rname);
                 const_attr(&rnode, "vendor", format!("0x{:x}\n", retimer.vendor_id));
                 const_attr(&rnode, "device", format!("0x{:x}\n", retimer.product_id));
+                if let Some((major, minor)) = retimer.nvm_version {
+                    const_attr(&rnode, "nvm_version", format!("{major:x}.{minor:x}\n"));
+                }
                 if let Some(status) = retimer.auth_status {
                     const_attr(&rnode, "nvm_authenticate", format!("{status}\n"));
                 }
@@ -406,7 +514,7 @@ pub fn publish_domain(domain: &Domain) {
     let mut published = PUBLISHED.lock();
     if let Some((_, old)) = published.iter_mut().find(|(d, _)| *d == id) {
         for stale in old.iter().filter(|n| !names.contains(n)) {
-            devices.remove_child(stale);
+            withdraw(&devices, stale);
         }
         *old = names;
     } else {
@@ -421,7 +529,7 @@ pub fn unpublish_domain(id: u32) {
     if let Some(pos) = published.iter().position(|(d, _)| *d == id) {
         let (_, names) = published.remove(pos);
         for name in &names {
-            devices.remove_child(name);
+            withdraw(&devices, name);
         }
     }
 }
@@ -526,6 +634,26 @@ mod tests {
         tb_sysfs_device_attrs_visibility_and_formats
     );
 
+    fn tb_sysfs_link_attrs_from_generation_width() -> TestResult {
+        if link_attrs(3, 2) != Some(("20.0 Gb/s", 2, 2))
+            || link_attrs(2, 1) != Some(("10.0 Gb/s", 1, 1))
+            || link_attrs(4, 1) != Some(("40.0 Gb/s", 1, 1))
+            || link_attrs(3, 4) != Some(("20.0 Gb/s", 1, 3))
+            || link_attrs(3, 8) != Some(("20.0 Gb/s", 3, 1))
+            || link_attrs(0, 2).is_some()
+            || link_attrs(3, 0).is_some()
+            || link_attrs(5, 2).is_some()
+            || link_attrs(3, 3).is_some()
+        {
+            return TestResult::Fail("tb: link attrs mismatch");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/sysfs",
+        tb_sysfs_link_attrs_from_generation_width
+    );
+
     fn tb_sysfs_retimer_attrs_render() -> TestResult {
         let attrs = retimer_attrs(0x8086, 0x15ee, Some((1, 0x2c)), None);
         let get = |n: &str| find(&attrs, n).map(|a| a.value.as_str());
@@ -560,6 +688,7 @@ mod tests {
             device: 0x15ee,
             version: 1,
             identity: None,
+            nvm_version: None,
             ports: Vec::new(),
         };
         publish_domain(&Domain {
@@ -577,6 +706,8 @@ mod tests {
         };
         let ok = domain.attr_show("security").as_deref() == Some("user\n")
             && domain.attr_show("deauthorization").as_deref() == Some("1\n")
+            && domain.attr_show("iommu_dma_protection").as_deref() == Some("0\n")
+            && dev.attr_show("nvm_version").is_none()
             && host.attr_show("authorized").is_none()
             && dev.attr_show("authorized").as_deref() == Some("0\n")
             && dev.attr_show("vendor").as_deref() == Some("0x8086\n")

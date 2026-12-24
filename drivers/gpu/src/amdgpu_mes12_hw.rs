@@ -404,6 +404,7 @@ impl<I: Io> Engine<I> {
     async fn version(&mut self, pipe: usize) -> Result<u32, Error> {
         let l = self.layout;
         let deadline = narf_time::Deadline::after_us(2_100_000);
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_us(2_100_000);
         loop {
             let v = self.access(|io| {
                 indexed(io, l, |io| {
@@ -417,7 +418,7 @@ impl<I: Io> Engine<I> {
                 }
                 return Ok(v);
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(Error::Timeout);
             }
             self.io.delay(50).await;
@@ -485,6 +486,7 @@ impl<I: Io> Engine<I> {
         })?;
         self.tails[pipe] = end;
         let deadline = narf_time::Deadline::after_us(2_100_000);
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_us(2_100_000);
         loop {
             let (completion, rptr) = self.access(|io| {
                 flush(io, l);
@@ -514,7 +516,7 @@ impl<I: Io> Engine<I> {
                     api::Completion::Pending => {}
                 }
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(Error::Timeout);
             }
             self.io.delay(50).await;

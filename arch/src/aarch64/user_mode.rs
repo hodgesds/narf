@@ -131,6 +131,9 @@ pub unsafe fn save_user_fp_state(state: *mut u8) {
 
 /// Restore Q0-Q31, FPCR, and FPSR from `state`.
 ///
+/// The values reach EL0 only if nothing compiled runs between this and the
+/// `eret`: call it last, right before entering user mode.
+///
 /// # Safety
 /// `state` must point to a readable, 16-byte-aligned [`UserFpState`].
 #[inline]
@@ -161,6 +164,42 @@ pub unsafe fn restore_user_fp_state(state: *const u8) {
             state = in(reg) state,
             fpcr = out(reg) _,
             fpsr = out(reg) _,
+            // Every vector register is overwritten. The kernel is hard-float,
+            // so the compiler must not keep a value in one across this, and
+            // must save and restore the callee-saved d8-d15 around it for a
+            // caller that returns into kernel code.
+            out("v0") _,
+            out("v1") _,
+            out("v2") _,
+            out("v3") _,
+            out("v4") _,
+            out("v5") _,
+            out("v6") _,
+            out("v7") _,
+            out("v8") _,
+            out("v9") _,
+            out("v10") _,
+            out("v11") _,
+            out("v12") _,
+            out("v13") _,
+            out("v14") _,
+            out("v15") _,
+            out("v16") _,
+            out("v17") _,
+            out("v18") _,
+            out("v19") _,
+            out("v20") _,
+            out("v21") _,
+            out("v22") _,
+            out("v23") _,
+            out("v24") _,
+            out("v25") _,
+            out("v26") _,
+            out("v27") _,
+            out("v28") _,
+            out("v29") _,
+            out("v30") _,
+            out("v31") _,
             options(nostack),
         );
     }
@@ -469,9 +508,10 @@ pub unsafe extern "C" fn enter_user_mode_resume_at_top(
 // ── setjmp / longjmp ───────────────────────────────────────────────
 
 /// AArch64 long-jump buffer. Holds the AAPCS64 callee-saved GPRs
-/// (x19..=x29 = 11 regs) plus the link register (x30) plus the
-/// stack pointer = 13 u64s. FPU d8..=d15 are not preserved —
-/// kernel code is no-fp.
+/// (x19..=x29 = 11 regs), the link register (x30), the stack pointer
+/// and the callee-saved FP registers d8..=d15 = 21 u64s. The kernel
+/// target is hard-float with Advanced SIMD, so compiled code keeps
+/// values in d8..=d15 across calls, `setjmp` included.
 ///
 /// Layout (load-bearing for the naked asm in `setjmp`/`longjmp`):
 ///
@@ -482,12 +522,15 @@ pub unsafe extern "C" fn enter_user_mode_resume_at_top(
 ///   slot[9]  = x28    slot[10] = x29 (frame ptr / fp)
 ///   slot[11] = x30 (lr — return address into setjmp's caller)
 ///   slot[12] = sp
+///   slot[13..=20] = d8..=d15
 /// ```
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
 pub struct JmpBuf {
-    pub slots: [u64; 13],
+    pub slots: [u64; 21],
 }
+
+const _: () = assert!(core::mem::size_of::<JmpBuf>() == 168);
 
 /// Save the current callee-saved register file into `*jmp` and
 /// return 0. A subsequent [`longjmp`] (`jmp`, `val`) makes this
@@ -509,6 +552,10 @@ pub unsafe extern "C" fn setjmp(jmp: *mut JmpBuf) -> u64 {
         "stp  x29, x30, [x0, #80]",
         "mov  x9, sp",
         "str  x9, [x0, #96]",
+        "stp  d8, d9, [x0, #104]",
+        "stp  d10, d11, [x0, #120]",
+        "stp  d12, d13, [x0, #136]",
+        "stp  d14, d15, [x0, #152]",
         "mov  x0, #0",
         "ret",
     );
@@ -557,6 +604,10 @@ pub unsafe extern "C" fn longjmp(jmp: *const JmpBuf, val: u64) -> ! {
         "ldp  x29, x30, [x0, #80]",
         "ldr  x9, [x0, #96]",
         "mov  sp, x9",
+        "ldp  d8, d9, [x0, #104]",
+        "ldp  d10, d11, [x0, #120]",
+        "ldp  d12, d13, [x0, #136]",
+        "ldp  d14, d15, [x0, #152]",
         // setjmp returns val (or 1 if val==0, per POSIX
         // convention — preserves the "0 means initial-call"
         // distinction even when callers pass 0).
@@ -696,8 +747,9 @@ fn smoke_aarch64_user_fp_state_round_trip() -> TestResult {
     let mut q31 = 0u128;
     // Preserve the test runner's architectural FP/SIMD state, install two
     // sentinels, save them through the production primitive, clobber the live
-    // registers, and restore. The kernel itself is soft-float, so no compiler
-    // generated vector instruction can intervene.
+    // registers, and restore. Between the asm blocks only the calls into the
+    // primitives run, and they take pointer arguments, so no compiled code
+    // holds a value in v0 or v31 there.
     // SAFETY: all buffers have the required alignment and lifetime; the boot
     // path enables FP/SIMD access at EL1, and original is restored before exit.
     unsafe {
@@ -705,12 +757,16 @@ fn smoke_aarch64_user_fp_state_round_trip() -> TestResult {
         asm!(
             "movi v0.16b, #0x5a",
             "movi v31.16b, #0xa5",
+            out("v0") _,
+            out("v31") _,
             options(nomem, nostack),
         );
         save_user_fp_state(saved.as_mut_ptr());
         asm!(
             "movi v0.16b, #0",
             "movi v31.16b, #0",
+            out("v0") _,
+            out("v31") _,
             options(nomem, nostack),
         );
         restore_user_fp_state(saved.as_ptr());
@@ -732,3 +788,78 @@ fn smoke_aarch64_user_fp_state_round_trip() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("aarch64", smoke_aarch64_user_fp_state_round_trip);
+
+/// Test probe: puts sentinels in d8–d15, `setjmp`s into `jmp`, zeroes
+/// d8–d15 and `longjmp`s back, then stores d8–d15 to `out`.
+///
+/// # Safety
+/// `jmp` and `out` must be valid for writes.
+#[unsafe(naked)]
+unsafe extern "C" fn d8_d15_longjmp_probe(jmp: *mut JmpBuf, out: *mut [u64; 8]) {
+    naked_asm!(
+        // An ordinary AAPCS64 frame: the probe preserves its caller's
+        // x19, x20 and d8–d15 like any other function.
+        "stp x29, x30, [sp, #-96]!",
+        "mov x29, sp",
+        "stp x19, x20, [sp, #16]",
+        "stp d8, d9, [sp, #32]",
+        "stp d10, d11, [sp, #48]",
+        "stp d12, d13, [sp, #64]",
+        "stp d14, d15, [sp, #80]",
+        "mov x19, x0",
+        "mov x20, x1",
+        // Sentinels: dN = 0xF00D_0000_0000_00NN.
+        "mov x9, #8",  "movk x9, #0xf00d, lsl #48", "fmov d8, x9",
+        "mov x9, #9",  "movk x9, #0xf00d, lsl #48", "fmov d9, x9",
+        "mov x9, #10", "movk x9, #0xf00d, lsl #48", "fmov d10, x9",
+        "mov x9, #11", "movk x9, #0xf00d, lsl #48", "fmov d11, x9",
+        "mov x9, #12", "movk x9, #0xf00d, lsl #48", "fmov d12, x9",
+        "mov x9, #13", "movk x9, #0xf00d, lsl #48", "fmov d13, x9",
+        "mov x9, #14", "movk x9, #0xf00d, lsl #48", "fmov d14, x9",
+        "mov x9, #15", "movk x9, #0xf00d, lsl #48", "fmov d15, x9",
+        "bl {setjmp}",
+        "cbnz x0, 1f",
+        "fmov d8, xzr",
+        "fmov d9, xzr",
+        "fmov d10, xzr",
+        "fmov d11, xzr",
+        "fmov d12, xzr",
+        "fmov d13, xzr",
+        "fmov d14, xzr",
+        "fmov d15, xzr",
+        "mov x0, x19",
+        "mov x1, #1",
+        "bl {longjmp}",
+        "1:",
+        "stp d8, d9, [x20, #0]",
+        "stp d10, d11, [x20, #16]",
+        "stp d12, d13, [x20, #32]",
+        "stp d14, d15, [x20, #48]",
+        "ldp d8, d9, [sp, #32]",
+        "ldp d10, d11, [sp, #48]",
+        "ldp d12, d13, [sp, #64]",
+        "ldp d14, d15, [sp, #80]",
+        "ldp x19, x20, [sp, #16]",
+        "ldp x29, x30, [sp], #96",
+        "ret",
+        setjmp = sym setjmp,
+        longjmp = sym longjmp,
+    );
+}
+
+fn smoke_aarch64_setjmp_longjmp_preserves_d8_d15() -> TestResult {
+    // AAPCS64 makes d8–d15 callee-saved and the kernel is hard-float, so a
+    // longjmp must hand them back as setjmp found them.
+    let mut jmp = JmpBuf::default();
+    let mut out = [0u64; 8];
+    // SAFETY: both buffers outlive the probe, whose longjmp lands in its own
+    // still-live frame.
+    unsafe { d8_d15_longjmp_probe(&mut jmp, &mut out) };
+    for (n, &v) in (8u64..).zip(out.iter()) {
+        if v != 0xf00d_0000_0000_0000 | n {
+            return TestResult::Fail("d8-d15 did not survive setjmp/longjmp");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("aarch64", smoke_aarch64_setjmp_longjmp_preserves_d8_d15);

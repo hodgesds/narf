@@ -61,6 +61,8 @@ pub fn release_network_namespace(net_ns_id: u64) {
     if net_ns_id == 0 {
         return;
     }
+    // `wg_netns_pre_exit`: devices whose socket lived here.
+    wireguard::device::netns_pre_exit(net_ns_id);
     tcp::core::remove_namespace(net_ns_id);
     udp_sock::remove_namespace(net_ns_id);
     raw_sock::remove_namespace(net_ns_id);
@@ -73,18 +75,30 @@ pub fn release_network_namespace(net_ns_id: u64) {
     ipv6::route::remove_namespace(net_ns_id);
     ipv6::ndp::remove_namespace(net_ns_id);
     ipv6_stack::remove_namespace(net_ns_id);
+    xfrm::remove_namespace(net_ns_id);
     netfilter::namespace::remove(net_ns_id);
+    tun_pi::remove_namespace(net_ns_id);
     iface::release_namespace(net_ns_id);
 }
 
+pub mod alt_proto;
 pub mod arp;
 pub mod arp_cache;
 #[cfg(any(test, feature = "kernel-test"))]
 mod bench;
+pub mod bonding;
+pub mod bonding_sysfs;
+#[cfg(any(test, feature = "kernel-test"))]
+mod bonding_tests;
+pub mod bridge;
 pub mod bypass;
+pub mod can;
 pub mod cbpf;
 pub mod dhcp;
 pub mod dns;
+pub mod dummy;
+#[cfg(any(test, feature = "kernel-test"))]
+mod dummy_tests;
 pub mod ethtool;
 pub mod fq;
 pub mod fq_codel;
@@ -102,7 +116,12 @@ pub mod ip_output;
 pub mod ipv4;
 pub mod ipv6;
 pub mod ipv6_stack;
+pub mod key;
+pub mod ktls;
 pub mod macsec;
+pub mod macvlan;
+#[cfg(any(test, feature = "kernel-test"))]
+mod macvlan_tests;
 pub mod mqtt;
 pub mod napi;
 pub mod native_emission;
@@ -116,10 +135,12 @@ pub mod netdev_printk;
 pub use narf_console as __console;
 pub mod netfilter;
 pub mod netlink_audit;
+pub mod netlink_crypto;
 pub mod netlink_diag;
 pub mod netlink_generic;
 pub mod netlink_netfilter;
 pub mod netlink_route;
+pub mod nft_expr;
 pub mod nic;
 pub mod nic_protocol;
 pub mod nic_wire;
@@ -153,22 +174,37 @@ pub mod sock_tstamp;
 pub mod dql;
 #[cfg(feature = "kernel-test")]
 mod scale_bench;
+pub mod skmsg;
 pub mod sntp;
 pub mod stack;
+pub mod strparser;
 pub mod stun;
+pub mod tbf;
 pub mod tcp;
 pub mod tcp_stack;
 pub mod tls;
 pub mod tls_client;
+pub mod tls_crypto;
 pub mod tls_x25519;
 pub mod tls_x509;
+pub mod tun_pi;
 pub mod txq;
+pub mod udp_cork;
 pub mod udp_gso;
 pub mod udp_sock;
+pub mod unix_park;
+pub mod urgent_state;
+pub mod user_timeout;
+pub mod veth;
+#[cfg(any(test, feature = "kernel-test"))]
+mod veth_tests;
 pub mod vlan;
+pub mod vxlan;
 pub mod watchdog;
 pub mod wireguard;
 pub mod ws;
+pub mod xfrm;
+pub mod xps;
 pub use stack::{
     initial_loopback_admin, kernel_admin, AdminCap, AdminEmissionAuthority, AdminError,
     AdminHandle, AdminIpv4Route, AdminIpv6Route, AttachError, ControlRetirement, StackAttach,
@@ -200,6 +236,8 @@ mod rps_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod rx_meta_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod sockmap_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod tcp_e2e_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tcp_robust_tests;
@@ -208,7 +246,15 @@ mod tcp_timer_e2e_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod tls_client_suite_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod tls_client_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod tls_mldsa_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod tls_pq_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod tls_sig_api_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod txpool_queue_tests;
 #[cfg(any(test, feature = "kernel-test"))]
@@ -219,6 +265,8 @@ mod vlan_tests;
 mod watchdog_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod xdp_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod xps_tests;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -1275,6 +1323,13 @@ pub struct TxMeta {
     /// but must force one before their ring becomes full. `false` is a flush
     /// boundary and preserves the ordinary single-frame latency path.
     pub more: bool,
+    /// IPsec offload (`xfrm_offload`): the frame is an ESP packet whose
+    /// payload is still in the clear, for the device bound to the SA to
+    /// encrypt, or a packet for a packet-offload SA. Only the interface
+    /// that [`crate::xfrm::device::XfrmTxOffload::ifindex`] names gets it
+    /// as is; any other encrypts in software or drops it (see
+    /// [`crate::xfrm::device`]).
+    pub xfrm: Option<crate::xfrm::device::XfrmTxOffload>,
 }
 
 impl TxMeta {
@@ -1285,6 +1340,7 @@ impl TxMeta {
             tso_mss: None,
             vlan_tag: None,
             more: false,
+            xfrm: None,
         }
     }
 
@@ -1295,6 +1351,7 @@ impl TxMeta {
             tso_mss: None,
             vlan_tag: None,
             more: false,
+            xfrm: None,
         }
     }
 
@@ -1305,6 +1362,7 @@ impl TxMeta {
             tso_mss: Some(mss),
             vlan_tag: None,
             more: false,
+            xfrm: None,
         }
     }
 

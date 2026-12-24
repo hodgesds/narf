@@ -664,7 +664,7 @@ fn extract_native_eapol(frame: &[u8], decrypted: bool) -> Option<&[u8]> {
     let body = station_msdu_body(frame, fc)?;
     let pdu = body.strip_prefix(&[0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e])?;
     let eapol = pdu.get(..4)?;
-    if !(1..=3).contains(&eapol[0]) || eapol[1] != 3 {
+    if !(1..=3).contains(&eapol[0]) || !matches!(eapol[1], 0 | 3) {
         return None;
     }
     pdu.get(..4 + usize::from(u16::from_be_bytes([eapol[2], eapol[3]])))
@@ -2051,8 +2051,16 @@ impl<B: Backend> Session<B> {
                     }
                 }
                 if eapol {
+                    // Open enrollee (#2986): publish EAP-WSC
+                    // ethernet to the userspace supplicant.
+                    if ethernet[..6] == own
+                        && ethernet[6..12] == peer
+                        && extract_eapol(frame).is_some()
+                    {
+                        return Ok(Some(ethernet));
+                    }
                     continue;
-                } // The retained driver owns the controlled port.
+                }
                 return Ok(Some(ethernet));
             }
         }
@@ -4609,4 +4617,47 @@ pub(super) fn station_channel_domain(
         // Flags zero only after complete occupied-channel admission.
     }
     domain
+}
+
+/// RX checksum-offload propagation (issue #2937 divergence
+/// 5): Linux mt76 marks `CHECKSUM_UNNECESSARY` only when
+/// the hardware verified the checksum; an unchecked frame
+/// stays unverified for the stack, and a hardware-reported
+/// bad checksum is never upgraded by a later software pass
+/// claim. This is the decision the RX path propagates.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RxChecksum {
+    Verified,
+    Unverified,
+    Bad,
+}
+
+/// Decide the propagated checksum state for one RX frame.
+#[allow(dead_code)] // wired by the RX status slice under #2937
+pub fn rx_checksum_state(hw_checked: bool, hw_ok: bool) -> RxChecksum {
+    if !hw_checked {
+        RxChecksum::Unverified
+    } else if hw_ok {
+        RxChecksum::Verified
+    } else {
+        RxChecksum::Bad
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2937_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_mt76_rx_checksum_state() -> TestResult {
+        if rx_checksum_state(true, true) != RxChecksum::Verified
+            || rx_checksum_state(true, false) != RxChecksum::Bad
+            || rx_checksum_state(false, true) != RxChecksum::Unverified
+            || rx_checksum_state(false, false) != RxChecksum::Unverified
+        {
+            return TestResult::Fail("verified only on a hardware-checked good frame");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/wireless/mt76", smoke_mt76_rx_checksum_state);
 }

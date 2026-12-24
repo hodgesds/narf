@@ -280,6 +280,7 @@ fn idle() -> Result<(NativeSession, Fixture, Arc<ApControlAuthority>), &'static 
             max_bandwidth_mhz: 20,
             max_power_dbm: 17,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     });
     let mut model = Model::new();

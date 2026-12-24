@@ -177,6 +177,20 @@ fn device_group(groups: &[(BusAddr, u32)], d: &BusDevice) -> u32 {
     alloc_id(groups)
 }
 
+/// Push one assignment down to `narf_io`, whose default domains are
+/// group-keyed (#4016). Segment != 0 has no 16-bit requester ID and
+/// is refused on the DMA path already, so it is not registered.
+fn sync_member(addr: BusAddr, group: u32) {
+    if let BusAddr::Pcie(a) = addr {
+        if a.segment == 0 {
+            narf_io::iommu::register_group_member(
+                narf_io::iommu::Bdf::new(a.bus, a.device, a.function),
+                group,
+            );
+        }
+    }
+}
+
 fn ensure(g: &mut Option<Vec<(BusAddr, u32)>>) -> &mut Vec<(BusAddr, u32)> {
     g.get_or_insert_with(|| {
         let mut groups = Vec::new();
@@ -186,6 +200,9 @@ fn ensure(g: &mut Option<Vec<(BusAddr, u32)>>) -> &mut Vec<(BusAddr, u32)> {
             }
             let id = device_group(&groups, &d);
             groups.push((d.addr, id));
+        }
+        for (addr, id) in &groups {
+            sync_member(*addr, *id);
         }
         groups
     })
@@ -237,6 +254,7 @@ pub(crate) fn add_device(d: &BusDevice) {
     if group_of(groups, d.addr).is_none() {
         let id = device_group(groups, d);
         groups.push((d.addr, id));
+        sync_member(d.addr, id);
     }
 }
 
@@ -244,6 +262,13 @@ pub(crate) fn add_device(d: &BusDevice) {
 pub(crate) fn remove_device(addr: BusAddr) {
     if let Some(groups) = GROUPS.lock().as_mut() {
         groups.retain(|(a, _)| *a != addr);
+    }
+    if let BusAddr::Pcie(a) = addr {
+        if a.segment == 0 {
+            narf_io::iommu::unregister_group_member(narf_io::iommu::Bdf::new(
+                a.bus, a.device, a.function,
+            ));
+        }
     }
 }
 

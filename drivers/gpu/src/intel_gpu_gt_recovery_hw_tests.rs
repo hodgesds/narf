@@ -557,8 +557,10 @@ fn two_card_recovery_isolation() {
     assert_eq!(raw_reset(&second_file, &second_info, &second_user), 1);
     assert_eq!(recovery_census(&second), second_pending);
 
-    // Only the unaffected card's own actual CT/retirement conversation may
-    // complete its fence and release the closed file's context/code graph.
+    // Only the unaffected card's own actual breadcrumb may complete its
+    // fence, and only its CT/retirement conversation (disable, deregister,
+    // retire invalidation) may then release the closed file's context/code
+    // graph.
     for _ in 0..100 {
         second.clock += 1;
         assert_eq!(
@@ -568,7 +570,7 @@ fn two_card_recovery_isolation() {
             Poll::Ready(Ok(GtState::SchedulingReady))
         );
         service_contexts(&second.io, &mut second_registered, true);
-        if completion.result().is_some() {
+        if completion.result().is_some() && second.gt.contexts_retired() {
             break;
         }
     }
@@ -758,7 +760,7 @@ fn smoke_i915_reset_park_refusal_same_epoch_and_ccs_refusal_keep_ready() -> Test
             Poll::Ready(Ok(GtState::SchedulingReady))
         );
         service_contexts(&fixture.io, &mut registered, true);
-        if probe.completion.result().is_some() {
+        if probe.completion.result().is_some() && fixture.gt.contexts_retired() {
             break;
         }
     }

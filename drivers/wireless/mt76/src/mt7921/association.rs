@@ -1979,6 +1979,7 @@ impl SixGrant {
             max_bandwidth_mhz: self.rule[2],
             max_power_dbm: self.rule_power,
             flags: narf_wireless::reg::RegFlags::from_bits_retain(self.rule[3]),
+            dfs_cac_ms: 0,
         }
     }
     /// The plan this grant was derived from (same channel and power type).
@@ -2277,34 +2278,45 @@ impl TxPermission {
         };
         // The client-power flags are what `allows_6ghz_client` evaluates.
         // A client of an LPI AP operates indoors under that AP's control,
-        // so an indoor-only rule constrains it only for SP/VLP.
+        // so an indoor-only rule constrains it only for SP/VLP. AUTO_BW
+        // and NO_160MHZ only shape the usable bandwidth (cfg80211
+        // `reg_get_max_bandwidth`), enforced by `allows_bandwidth` below:
+        // wireless-regdb's KR/GT/VN 6 GHz rules carry AUTO-BW, and reading
+        // it as a restriction refused every grant under them.
         let mut tolerated = RegFlags::NO_P2P
             | RegFlags::WMM_ETSI
+            | RegFlags::AUTO_BW
+            | RegFlags::NO_160MHZ
             | RegFlags::NO_6GHZ_VLP_CLIENT
             | RegFlags::NO_6GHZ_AFC_CLIENT;
         if power == PowerType6Ghz::Lpi {
             tolerated |= RegFlags::INDOOR_ONLY;
         }
         if domain.rules.iter().filter(overlaps).any(|rule| {
-            rule.flags.bits() & !tolerated.bits() != 0
-                || rule.max_bandwidth_mhz < mhz
-                || !rule.allows_6ghz_client(power)
+            rule.flags.bits() & !tolerated.bits() != 0 || !rule.allows_6ghz_client(power)
         }) {
             return None;
         }
-        if !domain.rules.iter().any(|rule| {
-            rule.freq_start_mhz <= center - half
-                && center + half <= rule.freq_end_mhz
-                && rule.max_bandwidth_mhz >= mhz
-        }) {
-            return None;
-        }
-        let power_dbm = domain
-            .rules
-            .iter()
-            .filter(overlaps)
-            .map(|rule| rule.max_power_dbm)
-            .min()?;
+        // The whole span must be covered and every overlapping rule must
+        // allow the width, so a channel crosses a rule boundary only
+        // through AUTO_BW on both sides (KR 5925-6425 / 6425-7125).
+        // Judged through the shared 6 GHz span admission (#4073):
+        // AUTO_BW/NO_160MHZ span test, NO_6GHZ_AFC/VLP_CLIENT on every
+        // constituent rule, and the binding EIRP cap. Standard power
+        // here is the AP's power type: its AFC authorization is the
+        // AP's (evidenced by the SP BSS/TPE the plan admitted), while
+        // this client admission still refuses NO_6GHZ_AFC_CLIENT spans.
+        // No PSD is passed: regdb carries none, and the AP TPE PSD cap
+        // is applied by the TPE owner, so the flat rule cap binds.
+        let cap_centidbm = domain.admit_6ghz_span(
+            center - half,
+            center + half,
+            mhz,
+            power,
+            power == PowerType6Ghz::Sp,
+            None,
+        )?;
+        let power_dbm = i8::try_from(cap_centidbm.div_euclid(100)).ok()?;
         if !(-64..=63).contains(&power_dbm) {
             return None;
         }
@@ -2420,24 +2432,18 @@ impl TxPermission {
             // WMM_ETSI is a constraint this owner applies to EDCA
             // (`wmm_rule`), not a transmit prohibition. AUTO_BW and
             // NO_160MHZ only shape the usable bandwidth (cfg80211
-            // `reg_get_max_bandwidth`): AUTO_BW could widen a channel across
-            // a rule boundary, which this owner never does — the block must
-            // fit one rule's own bandwidth below — and NO_160MHZ closes
-            // 160 MHz alone. Neither forbids transmitting: every U-NII-1 and
-            // U-NII-3 rule of the US domain carries AUTO-BW.
+            // `reg_get_max_bandwidth`), enforced by `allows_bandwidth`
+            // below: a channel crosses a rule boundary only through
+            // AUTO_BW on both sides, and NO_160MHZ closes 160 MHz alone.
+            // Neither forbids transmitting: every U-NII-1 and U-NII-3 rule
+            // of the US domain carries AUTO-BW.
             let shaping =
                 RegFlags::NO_P2P | RegFlags::WMM_ETSI | RegFlags::AUTO_BW | RegFlags::NO_160MHZ;
             rule.flags.bits() & !shaping.bits() != 0
-                || rule.max_bandwidth_mhz < width
-                || width == 160 && rule.flags.contains(RegFlags::NO_160MHZ)
         }) {
             return None;
         }
-        if !domain.rules.iter().any(|rule| {
-            rule.freq_start_mhz <= center - half
-                && center + half <= rule.freq_end_mhz
-                && rule.max_bandwidth_mhz >= width
-        }) {
+        if !domain.allows_bandwidth(center - half, center + half, width) {
             return None;
         }
         let power_dbm = domain

@@ -103,8 +103,12 @@ pub mod mode {
     pub const TX_OCTAL: u32 = 1 << 13;
     pub const RX_OCTAL: u32 = 1 << 14;
     pub const THREE_WIRE_HIZ: u32 = 1 << 15;
-    /// `SPI_MODE_USER_MASK`: bits userspace may set via spidev.
-    pub const USER_MASK: u32 = CPHA
+    pub const RX_CPHA_FLIP: u32 = 1 << 16;
+    pub const MOSI_IDLE_LOW: u32 = 1 << 17;
+    pub const MOSI_IDLE_HIGH: u32 = 1 << 18;
+    /// `SPI_MODE_MASK` of `spidev.c`: the bits its write ioctls take.
+    /// `CS_WORD` and `MOSI_IDLE_HIGH` are not among them.
+    pub const MASK: u32 = CPHA
         | CPOL
         | CS_HIGH
         | LSB_FIRST
@@ -114,20 +118,21 @@ pub mod mode {
         | READY
         | TX_DUAL
         | TX_QUAD
+        | TX_OCTAL
         | RX_DUAL
         | RX_QUAD
-        | CS_WORD
-        | TX_OCTAL
         | RX_OCTAL
-        | THREE_WIRE_HIZ;
+        | RX_CPHA_FLIP
+        | THREE_WIRE_HIZ
+        | MOSI_IDLE_LOW;
 }
 
 /// Why a mode/transfer was refused. Linux returns `-EINVAL`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SpidevError {
     ShortBuffer,
-    /// Mode bits outside `SPI_MODE_USER_MASK`, or dual+quad+octal
-    /// set for the same direction.
+    /// Mode bits outside `SPI_MODE_MASK`, dual and quad set for the
+    /// same direction, or 3-wire with more than one data line.
     InvalidMode,
     /// `bits_per_word` neither 0 (default) nor 4..=32, or an
     /// nbits value other than 0/1/2/4/8.
@@ -135,16 +140,22 @@ pub enum SpidevError {
 }
 
 /// Validate a `SPI_IOC_WR_MODE32` value the way `spidev_ioctl`
-/// does (`mode & ~SPI_MODE_USER_MASK` is `-EINVAL`), plus the
-/// spi-core rule that a direction carries at most one of
-/// dual/quad/octal.
+/// does (`mode & ~SPI_MODE_MASK` is `-EINVAL`), plus the two rules of
+/// `__spi_setup` that need no controller: a direction carries at most
+/// one of dual and quad (octal is not counted), and 3-wire carries no
+/// dual, quad or octal at all. Its third, on the two MOSI idle levels,
+/// can't arise here: `MOSI_IDLE_HIGH` is outside the mask.
 pub fn validate_mode(mode_bits: u32) -> Result<(), SpidevError> {
-    if mode_bits & !mode::USER_MASK != 0 {
+    if mode_bits & !mode::MASK != 0 {
         return Err(SpidevError::InvalidMode);
     }
-    let tx = mode_bits & (mode::TX_DUAL | mode::TX_QUAD | mode::TX_OCTAL);
-    let rx = mode_bits & (mode::RX_DUAL | mode::RX_QUAD | mode::RX_OCTAL);
+    let tx = mode_bits & (mode::TX_DUAL | mode::TX_QUAD);
+    let rx = mode_bits & (mode::RX_DUAL | mode::RX_QUAD);
     if tx.count_ones() > 1 || rx.count_ones() > 1 {
+        return Err(SpidevError::InvalidMode);
+    }
+    let wide = tx | rx | (mode_bits & (mode::TX_OCTAL | mode::RX_OCTAL));
+    if mode_bits & mode::THREE_WIRE != 0 && wide != 0 {
         return Err(SpidevError::InvalidMode);
     }
     Ok(())
@@ -251,13 +262,30 @@ mod tests {
     kernel_test_in!("drivers-spi", smoke_spidev_ioctl_numbers);
 
     fn smoke_spidev_mode_validation() -> TestResult {
-        if validate_mode(mode::CPOL | mode::CPHA | mode::TX_QUAD).is_err()
-            || validate_mode(1 << 16).is_err()
-            || validate_mode(mode::TX_DUAL | mode::TX_QUAD).is_err()
-            || validate_mode(mode::RX_QUAD | mode::RX_OCTAL).is_err()
-            || validate_mode(mode::TX_QUAD | mode::RX_QUAD).is_err()
-        {
-            return TestResult::Fail("spidev mode validation differs from Linux");
+        for accepted in [
+            mode::CPOL | mode::CPHA | mode::TX_QUAD,
+            mode::TX_QUAD | mode::RX_QUAD,
+            mode::RX_QUAD | mode::RX_OCTAL,
+            mode::THREE_WIRE | mode::THREE_WIRE_HIZ,
+            mode::RX_CPHA_FLIP,
+            mode::MOSI_IDLE_LOW,
+        ] {
+            if validate_mode(accepted).is_err() {
+                return TestResult::Fail("spidev refused a mode Linux accepts");
+            }
+        }
+        for refused in [
+            mode::TX_DUAL | mode::TX_QUAD,
+            mode::RX_DUAL | mode::RX_QUAD,
+            mode::THREE_WIRE | mode::RX_DUAL,
+            mode::THREE_WIRE | mode::TX_OCTAL,
+            mode::CS_WORD,
+            mode::MOSI_IDLE_HIGH,
+            1 << 19,
+        ] {
+            if validate_mode(refused) != Err(SpidevError::InvalidMode) {
+                return TestResult::Fail("spidev accepted a mode Linux refuses");
+            }
         }
         if spi_mode_of(0) != SpiMode::Mode0
             || spi_mode_of(mode::CPHA) != SpiMode::Mode1
@@ -316,4 +344,150 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers-spi", smoke_spidev_transfer_decode);
+}
+
+/// spidev transfer validation: word size is 1..=32 bits, the requested
+/// clock may not exceed the device maximum, an empty transfer is refused,
+/// and mode bits outside CPOL/CPHA/CS-high/LSB-first are refused rather
+/// than masked off.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpidevTransferInput {
+    /// speed hz.
+    pub speed_hz: u32,
+    /// max speed hz.
+    pub max_speed_hz: u32,
+    /// bits per word.
+    pub bits_per_word: u32,
+    /// len.
+    pub len: u32,
+    /// mode bits.
+    pub mode_bits: u32,
+}
+
+/// Outcome of the transfer validation decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpidevTransferDecision {
+    /// Accept.
+    Accept,
+    /// RefuseBits.
+    RefuseBits,
+    /// RefuseSpeed.
+    RefuseSpeed,
+    /// RefuseEmpty.
+    RefuseEmpty,
+    /// RefuseMode.
+    RefuseMode,
+}
+
+/// Decide the spidev transfer outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_spidev_transfer(input: SpidevTransferInput) -> SpidevTransferDecision {
+    if input.bits_per_word == 0 || input.bits_per_word > 32 {
+        return SpidevTransferDecision::RefuseBits;
+    }
+    if input.speed_hz > input.max_speed_hz {
+        return SpidevTransferDecision::RefuseSpeed;
+    }
+    if input.len == 0 {
+        return SpidevTransferDecision::RefuseEmpty;
+    }
+    if input.mode_bits > 0x0f {
+        return SpidevTransferDecision::RefuseMode;
+    }
+    SpidevTransferDecision::Accept
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn spidev_transfer_decision_code(decision: SpidevTransferDecision) -> u32 {
+    match decision {
+        SpidevTransferDecision::Accept => 0,
+        SpidevTransferDecision::RefuseBits => 1,
+        SpidevTransferDecision::RefuseSpeed => 2,
+        SpidevTransferDecision::RefuseEmpty => 3,
+        SpidevTransferDecision::RefuseMode => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn spidev_transfer_is_refusal(decision: SpidevTransferDecision) -> bool {
+    matches!(
+        decision,
+        SpidevTransferDecision::RefuseBits
+            | SpidevTransferDecision::RefuseSpeed
+            | SpidevTransferDecision::RefuseEmpty
+            | SpidevTransferDecision::RefuseMode
+    )
+}
+
+#[cfg(feature = "kernel-test")]
+mod spidev_transfer_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_spidev_transfer_wave3700() -> TestResult {
+        if decide_spidev_transfer(SpidevTransferInput {
+            speed_hz: 1000000,
+            max_speed_hz: 10000000,
+            bits_per_word: 0,
+            len: 4,
+            mode_bits: 0,
+        }) != SpidevTransferDecision::RefuseBits
+        {
+            return TestResult::Fail("spidev-transfer decision wrong");
+        }
+        if decide_spidev_transfer(SpidevTransferInput {
+            speed_hz: 20000000,
+            max_speed_hz: 10000000,
+            bits_per_word: 8,
+            len: 4,
+            mode_bits: 0,
+        }) != SpidevTransferDecision::RefuseSpeed
+        {
+            return TestResult::Fail("spidev-transfer decision wrong");
+        }
+        if decide_spidev_transfer(SpidevTransferInput {
+            speed_hz: 1000000,
+            max_speed_hz: 10000000,
+            bits_per_word: 8,
+            len: 0,
+            mode_bits: 0,
+        }) != SpidevTransferDecision::RefuseEmpty
+        {
+            return TestResult::Fail("spidev-transfer decision wrong");
+        }
+        if decide_spidev_transfer(SpidevTransferInput {
+            speed_hz: 1000000,
+            max_speed_hz: 10000000,
+            bits_per_word: 8,
+            len: 4,
+            mode_bits: 16,
+        }) != SpidevTransferDecision::RefuseMode
+        {
+            return TestResult::Fail("spidev-transfer decision wrong");
+        }
+        if decide_spidev_transfer(SpidevTransferInput {
+            speed_hz: 1000000,
+            max_speed_hz: 10000000,
+            bits_per_word: 8,
+            len: 4,
+            mode_bits: 3,
+        }) != SpidevTransferDecision::Accept
+        {
+            return TestResult::Fail("spidev-transfer decision wrong");
+        }
+        if spidev_transfer_decision_code(SpidevTransferDecision::Accept) != 0 {
+            return TestResult::Fail("spidev-transfer decision code wrong");
+        }
+        if !spidev_transfer_is_refusal(SpidevTransferDecision::RefuseBits) {
+            return TestResult::Fail("spidev-transfer refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/spi/src", smoke_spidev_transfer_wave3700);
 }

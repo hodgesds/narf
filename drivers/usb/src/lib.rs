@@ -27,22 +27,37 @@ pub mod cdc_ncm;
 pub mod class_registry;
 pub mod control;
 pub mod ctap;
+pub mod ctap_fixture;
+pub mod ctap_hmac_secret;
 pub mod device;
 pub mod dfu;
 pub mod dwc2;
+pub mod dwc2_host;
+pub mod dwc3;
+pub mod dwc3_core;
+pub mod dwc3_gadget;
+pub mod dwc3_glue;
 pub mod ehci;
+pub mod ehci_qh;
+pub mod ehci_qtd;
+pub mod ehci_schedule;
 mod enumeration_wait;
 pub mod fingerprint;
 pub mod firmware;
+pub mod gadget_cdc_acm;
 pub mod hid;
 pub mod hub;
 pub mod intr;
 pub mod iso;
 pub mod lan95xx;
+pub mod legacy;
 pub mod module_datapath;
 pub mod module_video;
 pub mod msc;
 pub mod ohci;
+pub mod ohci_ed;
+pub mod ohci_schedule;
+pub mod ohci_td;
 pub mod r8152;
 pub mod rndis;
 pub mod roles;
@@ -51,7 +66,13 @@ mod supervisor_wait;
 pub mod uac;
 pub mod uac_card;
 pub mod uas;
+pub mod uas_queue;
+pub mod uas_streams;
+pub mod uas_task_mgmt;
+pub mod uas_transport;
 pub mod uhci;
+pub mod uhci_schedule;
+pub mod uhci_td;
 pub mod usb_authorization;
 #[cfg(feature = "kernel-test")]
 mod usb_authorization_tests;
@@ -76,6 +97,7 @@ pub mod usbdev;
 mod usbdev_tests;
 pub mod usbfs;
 pub mod uvc;
+pub mod uvc_ctrl;
 pub mod wbdi;
 pub mod xhci;
 pub mod xpad;
@@ -210,6 +232,7 @@ pub fn register_initcalls() {
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "usb-cdc-ncm", || {
+        #[cfg(not(feature = "ncm-module-only"))]
         cdc_ncm::register_initcalls();
         InitResult::Ok
     });
@@ -220,6 +243,7 @@ pub fn register_initcalls() {
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "usb-rndis", || {
+        #[cfg(not(feature = "rndis-module-only"))]
         rndis::register_initcalls();
         InitResult::Ok
     });
@@ -263,12 +287,11 @@ pub fn register_initcalls() {
         xhci::register_pci_driver();
         InitResult::Ok
     });
-    // EHCI / OHCI / UHCI structural binding — Stage-0 probe paths
-    // that map BARs + log + return ProbeError::Other("not
-    // implemented"). Renoir / Phoenix don't carry these silicon
-    // blocks (everything's xHCI) but the registrations let
-    // expansion cards / desktop boards / future SoCs get a
-    // recognised log line instead of an "unbound device" trace.
+    // EHCI / OHCI / UHCI live host controllers (#749): PCI
+    // probe brings the controller up (ownership hand-off,
+    // schedules, run); the Late supervisor below enumerates
+    // its ports. Companion routing: EHCI releases full/low
+    // root ports to a bound OHCI/UHCI companion.
     narf_init::register(Stage::Subsys, "ehci", || {
         ehci::register_pci_driver();
         InitResult::Ok
@@ -285,6 +308,13 @@ pub fn register_initcalls() {
     // identification; binds nothing where the node is absent.
     narf_init::register(Stage::Subsys, "dwc2", || {
         dwc2::register_dt_driver();
+        InitResult::Ok
+    });
+    // DWC3 (SoC USB3, #1061): DT claim; host mode fronts the
+    // xHCI stack, peripheral mode runs the UDC + CDC-ACM
+    // gadget. Binds nothing where the node is absent.
+    narf_init::register(Stage::Subsys, "dwc3", || {
+        dwc3_core::register_dt_driver();
         InitResult::Ok
     });
     // Stage::Device runs after Stage::Subsys, so the xHCI controller
@@ -316,8 +346,13 @@ pub fn register_initcalls() {
     // spawning a forever-sleeping supervisor task on systems
     // without USB 3.0.
     narf_init::register(Stage::Late, "usb-hid-supervisor", || {
+        let legacy = start_legacy_supervisors();
         if !xhci::is_probed() {
-            return InitResult::NotPresent;
+            return if legacy > 0 {
+                InitResult::Ok
+            } else {
+                InitResult::NotPresent
+            };
         }
         start_supervisors();
         InitResult::Ok
@@ -412,6 +447,7 @@ fn pump_bound_devices(controller: &xhci::Xhci) {
     hid::pump_all(controller);
     hid::mouse::pump_all(controller);
     hid::touchpad::pump_all(controller);
+    hid::wacom::pump_all(controller);
     hid::rmi_elan::pump_all(controller);
     hid::consumer::pump_all(controller);
     // Generic HID was bound but never pumped until #1681 wired it
@@ -460,6 +496,23 @@ fn start_supervisors() {
 /// [`start_supervisors`].
 fn spawn_supervisor_for(controller: alloc::sync::Arc<xhci::Xhci>) {
     narf_scheduler::spawn_stackful(supervisor(controller));
+}
+
+/// Start one supervisor per bound legacy (EHCI/OHCI/UHCI)
+/// controller and arrange for a late-bound one to get its
+/// own, even on legacy-only systems with no xHCI. Returns
+/// how many were already bound.
+fn start_legacy_supervisors() -> usize {
+    let bound = legacy::on_controller_bound(spawn_legacy_supervisor_for);
+    let n = bound.len();
+    for controller in bound {
+        narf_scheduler::spawn_stackful(legacy::supervisor(controller));
+    }
+    n
+}
+
+fn spawn_legacy_supervisor_for(controller: alloc::sync::Arc<legacy::LegacyController>) {
+    narf_scheduler::spawn_stackful(legacy::supervisor(controller));
 }
 
 /// NIC wake-watch (#1256): resume parked NIC ports that
@@ -747,6 +800,7 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                     | AttachOutcome::RawHid
                     | AttachOutcome::Unbound
                     | AttachOutcome::UsbClassDriver
+                    | AttachOutcome::WacomTablet
                     | AttachOutcome::Hub => {
                         claimed_root |= bit;
                         root_fail_count[pi] = 0;
@@ -931,6 +985,7 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                         | AttachOutcome::RawHid
                         | AttachOutcome::Unbound
                         | AttachOutcome::UsbClassDriver
+                        | AttachOutcome::WacomTablet
                         | AttachOutcome::Hub => {
                             new_bound_bits |= dpb;
                             hub_fail_count.remove(&(*hub_slot, dp));

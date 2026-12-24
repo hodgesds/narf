@@ -323,6 +323,8 @@ impl Drop for DriCardFile {
             #[cfg(feature = "amdgpu")]
             let shown = ms.crtcs_showing_owner(self.open_id);
             ms.release_file_framebuffers(self.open_id);
+            // drm_gem_release: its dumb buffer handles.
+            ms.release_file_dumb_handles(self.open_id);
             ms.release_file_blobs(self.open_id);
             ms.release_unique(self.open_id);
             #[cfg(feature = "amdgpu")]
@@ -401,13 +403,24 @@ impl FileOps for DriCardFile {
         {
             return self.amdgpu_gem.mmap_backing(offset, len);
         }
-        let lifetime = self.mmap_lifetime(offset, len);
-        let frames = self.mmap_frames(offset, len)?;
-        Ok(narf_filesystem::MmapBacking {
-            frames,
-            lifetime,
-            memory_type: narf_memory::MemoryType::WriteBack,
-        })
+        match map_dumb(self.index, self.open_id, offset, len) {
+            // The same fallback as `mmap_frames`: not a dumb buffer of this
+            // open, so an offset of its virtio-gpu table.
+            Err(dumb_miss)
+                if crate::drm_registry::driver_name(self.index) == Some("virtio_gpu") =>
+            {
+                map_virtgpu(&self.virtgpu, offset, len).map_err(|miss| match dumb_miss {
+                    FsError::PermissionDenied => dumb_miss,
+                    _ => miss,
+                })
+            }
+            mapped => mapped,
+        }
+    }
+    /// An amdgpu buffer's pending clear or move.
+    #[cfg(feature = "amdgpu")]
+    fn prepare_shared_mmap<'a>(&'a self, offset: u64, _len: usize) -> Option<FsFuture<'a, ()>> {
+        self.amdgpu_gem.prepare_mmap(offset)
     }
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>) {
         #[cfg(feature = "intel")]
@@ -618,7 +631,11 @@ impl FileOps for DriCardFile {
             // path for everything else (dispatch_virtgpu_render returns
             // `Unsupported` for non-VIRTGPU cmds). Without this the card-node
             // probe returned ENOTTY and Mesa dropped every GL client to llvmpipe.
-            if crate::drm_registry::driver_name(self.index) == Some("virtio_gpu") {
+            // GEM_CLOSE goes there on every card: another driver's card may
+            // hold a virtio-gpu buffer imported through PRIME in that table.
+            if crate::drm_registry::driver_name(self.index) == Some("virtio_gpu")
+                || cmd == crate::drm_uapi::DRM_IOCTL_GEM_CLOSE
+            {
                 match crate::drm_ioctl_bridge::dispatch_virtgpu_render_for_card(
                     self.index,
                     cmd,
@@ -952,12 +969,21 @@ impl FileOps for DriCardFile {
     /// serves. Without the fallback, kmscube's first buffer map produced
     /// an unbackable mapping and a fatal fault at first write.
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
-        match crate::drm_ioctl_bridge::dispatch_mmap(self.index, offset, len) {
+        match crate::drm_ioctl_bridge::dispatch_mmap(self.index, self.open_id, offset, len) {
             Ok(frames) => Ok(frames),
             Err(dumb_miss) => {
                 if crate::drm_registry::driver_name(self.index) == Some("virtio_gpu") {
+                    // The number of another open's dumb buffer can be one of
+                    // this open's resources too.
                     crate::drm_ioctl_bridge::dispatch_virtgpu_mmap(&self.virtgpu, offset, len)
-                } else if crate::drm_registry::driver_name(self.index) == Some("amdgpu") {
+                        .map_err(|miss| match dumb_miss {
+                            FsError::PermissionDenied => dumb_miss,
+                            _ => miss,
+                        })
+                } else if crate::drm_registry::driver_name(self.index) == Some("amdgpu")
+                    // A dumb buffer of the card this open holds no handle to.
+                    && dumb_miss != FsError::PermissionDenied
+                {
                     // An amdgpu GEM offset, from this open's table only — a
                     // client cannot map a buffer it does not hold a handle to.
                     #[cfg(feature = "amdgpu")]
@@ -976,7 +1002,7 @@ impl FileOps for DriCardFile {
     }
 
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>> {
-        if let Some(lease) = retain_dumb_mapping(self.index, offset, len) {
+        if let Some(lease) = retain_dumb_mapping(self.index, self.open_id, offset, len) {
             return Some(lease as Arc<dyn MmapLifetime>);
         }
         #[cfg(feature = "amdgpu")]
@@ -1016,13 +1042,15 @@ impl FileOps for DriCardFile {
         if let Some(object) = self.amdgpu_gem.object(gem_handle) {
             return amdgpu_dma_buf_file(object);
         }
-        let Some(resource) = self.virtgpu.export_resource(gem_handle) else {
-            return Err(FsError::Unsupported);
-        };
-        Ok(Arc::new(VirtGpuPrimeDmaBufFile {
-            resource,
-            inode: dma_buf_inode(),
-        }))
+        if let Some(resource) = self.virtgpu.export_resource(gem_handle) {
+            return Ok(Arc::new(VirtGpuPrimeDmaBufFile {
+                resource,
+                inode: dma_buf_inode(),
+            }));
+        }
+        // A dumb buffer of the card, by this open's handle; ENOENT for any
+        // other number (drm_gem_object_lookup in the calling file's table).
+        prime_export_dumb(self.index, self.open_id, gem_handle).ok_or(FsError::NotFound)
     }
 
     fn drm_prime_import_file(&self, dmabuf: &Arc<dyn FileOps>) -> Result<u32, FsError> {
@@ -1041,10 +1069,11 @@ impl FileOps for DriCardFile {
         {
             return self.amdgpu_gem.import(&amdgpu.object);
         }
-        // Legacy KMS dumb buffers use the card-global GEM namespace. They
+        // Legacy KMS dumb buffers use the card-global GEM numbers. They
         // are not VirtIO resources: resolve their existing handle before the
         // VirtIO downcast. The exported lease pins the backing; do not grant
-        // another card a coincidentally equal handle.
+        // another card a coincidentally equal handle. This open gets a handle
+        // of its own, with its own reference, unless it has one already.
         if let Some(prime) = dmabuf
             .as_any()
             .and_then(|any| any.downcast_ref::<PrimeDmaBufFile>())
@@ -1057,14 +1086,14 @@ impl FileOps for DriCardFile {
             }
             let mode_state =
                 crate::drm_registry::mode_state(self.index).ok_or(FsError::NoDevice)?;
-            let card = mode_state.lock();
+            let mut card = mode_state.lock();
             let live =
                 card.gem.lookup(prime.gem_handle).is_some_and(|object| {
                     object.phys == prime.phys && object.size == prime.byte_len
                 }) && card.dumb_backing(prime.gem_handle).is_some_and(|backing| {
                     backing.phys == prime.phys && backing.byte_len == prime.byte_len
                 });
-            return if live {
+            return if live && card.open_dumb_handle(self.open_id, prime.gem_handle) {
                 Ok(prime.gem_handle)
             } else {
                 Err(FsError::InvalidData)
@@ -1361,15 +1390,65 @@ impl Drop for DumbBackingLease {
     }
 }
 
-fn retain_dumb_mapping(card_index: u32, offset: u64, len: usize) -> Option<Arc<DumbBackingLease>> {
+fn retain_dumb_mapping(
+    card_index: u32,
+    open_id: u64,
+    offset: u64,
+    len: usize,
+) -> Option<Arc<DumbBackingLease>> {
     let mode_state = crate::drm_registry::mode_state(card_index)?;
     let gem_handle = mode_state
         .lock()
-        .retain_dumb_backing_by_offset(offset, len)?;
+        .retain_dumb_backing_by_offset(open_id, offset, len)?;
     Some(Arc::new(DumbBackingLease {
         card_index,
         gem_handle,
     }))
+}
+
+/// The mapping of open `open_id`'s dumb buffer at `offset`: its frames and the
+/// reference that keeps them, taken in one lock hold. The errors are
+/// [`dispatch_mmap`](crate::drm_ioctl_bridge::dispatch_mmap)'s.
+fn map_dumb(
+    card_index: u32,
+    open_id: u64,
+    offset: u64,
+    len: usize,
+) -> Result<narf_filesystem::MmapBacking, FsError> {
+    let mode_state = crate::drm_registry::mode_state(card_index).ok_or(FsError::Unsupported)?;
+    let (frames, gem_handle) = {
+        let mut card = mode_state.lock();
+        let frames = crate::drm_ioctl_bridge::dumb_frames(&card, open_id, offset, len)?;
+        let gem_handle = card
+            .retain_dumb_backing_by_offset(open_id, offset, len)
+            .ok_or(FsError::InvalidData)?;
+        (frames, gem_handle)
+    };
+    Ok(narf_filesystem::MmapBacking {
+        frames,
+        lifetime: Some(Arc::new(DumbBackingLease {
+            card_index,
+            gem_handle,
+        })),
+        memory_type: narf_memory::MemoryType::WriteBack,
+    })
+}
+
+/// The mapping of the virtio-gpu resource at `offset` of the open owning
+/// `state`: its frames, and the reference to it that keeps them.
+fn map_virtgpu(
+    state: &crate::drm_ioctl_bridge::VirtGpuRenderState,
+    offset: u64,
+    len: usize,
+) -> Result<narf_filesystem::MmapBacking, FsError> {
+    let resource = state
+        .mapping_resource(offset, len)
+        .ok_or(FsError::InvalidData)?;
+    Ok(narf_filesystem::MmapBacking {
+        frames: crate::drm_ioctl_bridge::virtgpu_frames(&resource, len)?,
+        lifetime: Some(resource),
+        memory_type: narf_memory::MemoryType::WriteBack,
+    })
 }
 
 impl PrimeDmaBufFile {
@@ -1419,7 +1498,13 @@ impl FileOps for PrimeDmaBufFile {
     /// straight into the scanout-source frames. `offset` is a byte offset
     /// into the buffer (0 for a whole-buffer map, as gbm/kwin issue).
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
-        if offset as usize + len > self.byte_len || offset % 4096 != 0 {
+        // The range's end is computed without wrapping: every frame handed out
+        // lies inside the buffer.
+        if offset % 4096 != 0
+            || offset
+                .checked_add(len as u64)
+                .is_none_or(|end| end > self.byte_len as u64)
+        {
             return Err(FsError::InvalidData);
         }
         let pages = len / 4096;
@@ -1628,6 +1713,10 @@ impl FileOps for AmdgpuDmaBufFile {
     ) -> Result<narf_filesystem::MmapBacking, FsError> {
         crate::amdgpu_gem::cpu_mapping::backing(self.object.clone(), offset, len)
     }
+    /// The buffer's pending clear or move.
+    fn prepare_shared_mmap<'a>(&'a self, _offset: u64, _len: usize) -> Option<FsFuture<'a, ()>> {
+        crate::amdgpu_gem::cpu_mapping::prepare(&self.object)
+    }
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>) {
         #[cfg(feature = "amdgpu")]
         crate::amdgpu_gem::cpu_mapping::published(lifetime);
@@ -1705,14 +1794,24 @@ pub(crate) fn test_virtgpu_dma_buf_file(
     })
 }
 
-/// Export the dumb buffer named by `gem_handle` on card `card_index` as an
-/// mmap-able dma-buf `FileOps` (the `DRM_IOCTL_PRIME_HANDLE_TO_FD` export
-/// side). Registered as `narf_filesystem`'s DRM PRIME hook so the syscall
-/// layer — which owns the fd table — can install it as a real fd. Returns
-/// `None` if the handle has no dumb backing on that card.
-pub fn prime_export_fileops(card_index: u32, gem_handle: u32) -> Option<Arc<dyn FileOps>> {
+/// Export the dumb buffer that open `open_id` of card `card_index` names by
+/// `gem_handle` as an mmap-able dma-buf `FileOps` (the
+/// `DRM_IOCTL_PRIME_HANDLE_TO_FD` export side; the syscall layer, which owns
+/// the fd table, installs it as a real fd). Returns `None` when the open
+/// holds no such handle.
+pub(crate) fn prime_export_dumb(
+    card_index: u32,
+    open_id: u64,
+    gem_handle: u32,
+) -> Option<Arc<dyn FileOps>> {
     let ms = crate::drm_registry::mode_state(card_index)?;
-    let (phys, byte_len, dma_buf) = ms.lock().retain_dumb_backing(gem_handle)?;
+    let (phys, byte_len, dma_buf) = {
+        let mut card = ms.lock();
+        if !card.holds_dumb_handle(open_id, gem_handle) {
+            return None;
+        }
+        card.retain_dumb_backing(gem_handle)?
+    };
     let backing = Arc::new(DumbBackingLease {
         card_index,
         gem_handle,
@@ -1810,13 +1909,15 @@ impl FileOps for DriRenderFile {
         if crate::drm_registry::driver_name(self.index) == Some("amdgpu") {
             return self.amdgpu_gem.mmap_backing(offset, len);
         }
-        let lifetime = self.mmap_lifetime(offset, len);
-        let frames = self.mmap_frames(offset, len)?;
-        Ok(narf_filesystem::MmapBacking {
-            frames,
-            lifetime,
-            memory_type: narf_memory::MemoryType::WriteBack,
-        })
+        if crate::drm_registry::driver_name(self.index) != Some("virtio_gpu") {
+            return Err(FsError::Unsupported);
+        }
+        map_virtgpu(&self.virtgpu, offset, len)
+    }
+    /// An amdgpu buffer's pending clear or move.
+    #[cfg(feature = "amdgpu")]
+    fn prepare_shared_mmap<'a>(&'a self, offset: u64, _len: usize) -> Option<FsFuture<'a, ()>> {
+        self.amdgpu_gem.prepare_mmap(offset)
     }
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>) {
         #[cfg(feature = "intel")]
@@ -2499,11 +2600,9 @@ impl AmdgpuCard {
                     && crate::amdgpu::is_navi31()))
     }
     /// A Renoir/Rembrandt/Raphael/Phoenix/Strix APU, served by the APU
-    /// telemetry owner. RDNA2 APUs match the APU profile list;
-    /// Renoir/Phoenix/Strix match the family fallback. An APU card with
-    /// an attached telemetry owner: Phoenix registers no DRM card, and
-    /// Strix attaches no telemetry, so neither reaches here with a class
-    /// node to mirror.
+    /// telemetry and perf-level owner (`amdgpu_apu_platform`). RDNA2 APUs
+    /// match the APU profile list; Renoir/Phoenix/Strix match the family
+    /// fallback. Phoenix registers no DRM card, so it never reaches here.
     fn apu(&self) -> bool {
         crate::amdgpu::is_apu_pci_id(self.vid, self.did)
             || crate::amdgpu::family_for_pci_id(self.vid, self.did).is_some_and(|f| f.is_apu())
@@ -2668,7 +2767,7 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
     fn set_dpm_state(&self, state: &str) -> Result<(), FsError> {
         crate::amdgpu_pp_dpm::set_dpm_state(state)
     }
-    // Each native family reports its own last applied GFXCLK level.
+    // Each native family reports its own last applied performance level.
     fn performance_level(&self) -> &'static str {
         if self.rdna4() {
             crate::amdgpu_navi48_power::level()
@@ -2676,6 +2775,8 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
             crate::amdgpu_rdna2_power_controls::level()
         } else if self.rdna3() {
             crate::amdgpu_navi31_power::level()
+        } else if self.apu() {
+            crate::amdgpu_apu_platform::performance_level()
         } else {
             "auto"
         }
@@ -2687,6 +2788,8 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
             crate::amdgpu_rdna2_power_controls::request_level(level)
         } else if self.rdna3() {
             crate::amdgpu_navi31_power::request_level(level)
+        } else if self.apu() {
+            crate::amdgpu_apu_platform::request_level(level)
         } else {
             Err(FsError::Unsupported)
         }
@@ -2743,6 +2846,9 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
             ]
         } else if self.rdna2() {
             &["pp_dpm_sclk", "pp_dpm_mclk", "pp_dpm_fclk", "pp_dpm_socclk"]
+        } else if self.apu() {
+            // The APU perf-level owner's files for the discovered MP1.
+            crate::amdgpu_apu_platform::pp_dpm_names()
         } else {
             &[]
         }
@@ -2756,6 +2862,8 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
             narf_filesystem::wait_sync(crate::amdgpu_navi22_power::pp_dpm(clock))
         } else if self.rdna3() {
             narf_filesystem::wait_sync(crate::amdgpu_navi31_power::pp_dpm(clock))
+        } else if self.apu() {
+            crate::amdgpu_apu_platform::pp_dpm(clock)
         } else {
             Err(FsError::Unsupported)
         }
@@ -2813,12 +2921,12 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
             // empty for the Navi32/33 skeleton.
             crate::amdgpu_navi31_power::publish_device_hwmon(dev_kobj);
         } else if self.apu() {
-            // The Linux APU set (temp1/in0/in1/freq1), mirroring the
-            // class node. No power caps and no pp_dpm_* on an APU.
+            // The Linux APU set (temp1/in0/in1/freq1/power1), mirroring
+            // the class node. No power caps on an APU.
             crate::amdgpu_apu_platform::publish_device_hwmon(dev_kobj);
         }
-        // Strix attaches no telemetry and Vega/Navi1 have no SMU owner
-        // at all, so neither has a class node to mirror under the device.
+        // Vega/Navi1 have no SMU owner at all, so no class node to mirror
+        // under the device.
     }
 }
 

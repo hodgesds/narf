@@ -37,6 +37,7 @@ pub(super) fn domain(flags: RegFlags, power: i8) -> RegulatoryDomain {
             max_bandwidth_mhz: 160,
             max_power_dbm: power,
             flags,
+            dfs_cac_ms: 0,
         }],
     }
 }
@@ -254,6 +255,65 @@ fn unit() -> Result<(), &'static str> {
         || TxPermission::six_ghz_channel(&indoor, &channel(9, 175), PowerType6Ghz::Lpi).is_some()
     {
         return Err("cfg80211_6ghz_power_type_valid / indoor / 320 MHz grant policy");
+    }
+    // wireless-regdb KR: (5925 - 6425 @ 320), (18), NO-OUTDOOR, AUTO-BW
+    // and (6425 - 7125 @ 320), (15), NO-OUTDOOR, AUTO-BW. AUTO_BW shapes
+    // bandwidth, it is not a restriction, and a 320 MHz channel centred
+    // on the 6425 boundary crosses it through AUTO_BW on both sides, at
+    // the lower rule's power. The policy allows that channel; this driver
+    // refuses it because the hardware has no 320 MHz (`six_width`).
+    let kr_rule = |start, end, power, flags| RegRule {
+        freq_start_mhz: start,
+        freq_end_mhz: end,
+        max_bandwidth_mhz: 320,
+        max_power_dbm: power,
+        flags,
+        dfs_cac_ms: 0,
+    };
+    let kr_flags = RegFlags::INDOOR_ONLY | RegFlags::AUTO_BW;
+    let kr = RegulatoryDomain {
+        country_code: *b"KR",
+        rules: vec![
+            kr_rule(5925, 6425, 18, kr_flags),
+            kr_rule(6425, 7125, 15, kr_flags),
+        ],
+    };
+    let crossing = narf_wireless::association::six_ghz::SixGhzOperatingChannel {
+        primary: 85,
+        primary_mhz: 6375,
+        width: narf_wireless::association::six_ghz::SixGhzWidth::ThreeTwenty,
+        discontiguous: false,
+        center: 95,
+        center_mhz: 6425,
+        center2: None,
+        center2_mhz: None,
+    };
+    if kr.admit_6ghz_span(6265, 6585, 320, PowerType6Ghz::Lpi, false, None) != Some(1500)
+        || TxPermission::six_ghz_channel(&kr, &crossing, PowerType6Ghz::Lpi).is_some()
+    {
+        return Err("KR AUTO-BW 320 MHz span crossing 6425 refused, overpowered or granted");
+    }
+    // No 160 MHz channel crosses 6425. Move the boundary into the middle of
+    // channel 79 (6265 - 6425) to cross it at a width this driver grants.
+    // Without AUTO_BW on one side the same span is refused.
+    let mut split = kr.clone();
+    split.rules[0].freq_end_mhz = 6345;
+    split.rules[1].freq_start_mhz = 6345;
+    let crossing = narf_wireless::association::six_ghz::SixGhzOperatingChannel {
+        width: narf_wireless::association::six_ghz::SixGhzWidth::OneSixty,
+        center: 79,
+        center_mhz: 6345,
+        ..crossing
+    };
+    match TxPermission::six_ghz_channel(&split, &crossing, PowerType6Ghz::Lpi) {
+        Some(grant) if grant.power_dbm == 15 => {}
+        _ => return Err("AUTO-BW 160 MHz span crossing a rule boundary refused or overpowered"),
+    }
+    let mut one_sided = split.clone();
+    one_sided.rules[1].flags = RegFlags::INDOOR_ONLY;
+    one_sided.rules[1].max_bandwidth_mhz = 80;
+    if TxPermission::six_ghz_channel(&one_sided, &crossing, PowerType6Ghz::Lpi).is_some() {
+        return Err("160 MHz span crossed a rule boundary without AUTO_BW");
     }
     if crate::mt7921::six_ghz::env_6g(PowerType6Ghz::Lpi) != 2
         || crate::mt7921::six_ghz::env_6g(PowerType6Ghz::Sp) != 3

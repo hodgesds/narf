@@ -251,9 +251,11 @@ identity and complete firmware/protocol enable before generic HCI commands.
   queue behind events. This does not implement LE Audio profiles or LC3.
   `h4_transport::bind_uart(name, baud)` looks a port up in the serial
   registry, programs it, and registers the transport, so the Stage::Late
-  `bluetooth-bringup` initcall picks it up via `bring_up_all`. No
-  auto-bind: nothing in the tree says which UART (if any) has a Bluetooth
-  module attached, and binding the console port (`COM1`) is refused.
+  `bluetooth-bringup` initcall picks it up via `bring_up_all`. Binding
+  the console port (`COM1`) is refused. Without `bt-h4=`, the serdev
+  drivers of `serdev_driver` bind the UART that the Devicetree or ACPI
+  puts a Bluetooth chip behind (`drivers/specification/spec.md` §3.7);
+  no other UART is ever bound by itself.
 - `controller::register_ready_transport(transport, info)` adopts a controller
   whose late-discovered driver completed that same sequence on a native async
   transport path. Registration is idempotent by transport identity and returns
@@ -355,7 +357,12 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `pump::disconnect` (issue #1527: HCI_Disconnect by handle, reason
   0x13, resolved by the Disconnection Complete event).
 - `mgmt` — the Linux Bluetooth Management API
-  (`HCI_CHANNEL_CONTROL`, issue #815). Set-mode ops issue real
+  (`HCI_CHANNEL_CONTROL`, issue #815). `mgmt::handle_from(command, trusted)`
+  serves the sockets (`mgmt::handle` is the trusted form): a socket that was
+  not bound with `CAP_NET_ADMIN` gets the read-only commands Linux marks
+  `HCI_MGMT_UNTRUSTED` and PERMISSION_DENIED for the others, READ_COMMANDS
+  lists what that socket may use, and the socket layer queues to it only the
+  events of `narf_filesystem::bluetooth::mgmt_event_untrusted`. Set-mode ops issue real
   HCI through the controller transport and record the setting
   only once the controller accepts it: power on/off (HCI_Reset +
   event mask + identity refresh + re-apply of every recorded
@@ -409,7 +416,18 @@ identity and complete firmware/protocol enable before generic HCI commands.
   (Set Advertising Parameters / Data / Scan Response Data /
   Advertise Enable; mode 0x02 connectable, 0x01 non-connectable
   with a fresh non-resolvable random address when connectable
-  is off) and is re-applied on power-on; SET_BREDR toggles the
+  is off) and is re-applied on power-on. READ_ADV_FEATURES /
+  GET_ADV_SIZE_INFO report the legacy advertising caps honestly
+  (31-byte payloads, the managed-record flags the render supports,
+  one instance — the single legacy set) with the kernel's
+  `tlv_data_max_len` size math; ADD/REMOVE_ADVERTISING carry that
+  one instance (managed Flags/Appearance/Local Name rendering,
+  ADVERTISING_ADDED/REMOVED events; a second instance is BUSY and
+  nonzero duration/timeout is NOT_SUPPORTED — no mgmt timer yet,
+  extended-advertising multi-set rotation is the #4064 remainder);
+  SET_APPEARANCE records
+  the appearance and carries it in the legacy scan response.
+  SET_BREDR toggles the
   BR/EDR bit with the Linux couplings (unpowered disable also
   clears discoverable/SSP/link-security/fast-connectable,
   powered disable is REJECTED, powered re-enable is REJECTED
@@ -814,8 +832,14 @@ identity and complete firmware/protocol enable before generic HCI commands.
   channel's multiplexer — mux SABM/DISC, per-DLCI open/data/close
   with mirrored DLCIs (no server-channel → DLCI mapping computed),
   C/R flipped on responses, UIH staging per DLC, DM for data on
-  closed DLCs. Multiplexer-control UIH commands (MSC/PN/RPN/RLS/NSC)
-  are unanswered (peer proceeds with defaults).
+  closed DLCs. Multiplexer-control UIH commands on DLCI 0
+  (PN/MSC/RPN/RLS/FCon/FCOff/Test) are answered with state recorded
+  per DLC (modem signals, line status, negotiated MTU, port
+  settings, aggregate flow; getters on the session); unknown MCC
+  types get NSC, malformed MCCs are dropped, MCCs before mux-open
+  get DM, and MCC responses update state unanswered. PN negotiates
+  down to no credit-based flow control (CL=0, K=0 — the session
+  never returns credits) and MTU ≤ 127.
 - **HOGP** (`hogp`): HID-over-GATT profile builder. Composes the
   mandatory HID Service layout (HID Information, Report Map, HID
   Control Point + N Reports each with a Report Reference descriptor
@@ -830,7 +854,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   (WCN6855/WCN785x 2.0) patch headers by ROM, not by OEM USB ID. Board
   ID 0xffff selects the unqualified NVM. MT792x OEM IDs route to WMT,
   where the controller register must identify supported silicon (MT7961,
-  MT7922 or MT7925); an OEM label alone cannot select a blob.
+  MT7922 or MT7925, or MT7663 / MT7668 for the legacy patch path); an OEM
+  label alone cannot select a blob.
   Broadcom follows Linux `btusb`/`btbcm`: for the `BTUSB_BCM_PATCHRAM`
   vendors (`BCM_PATCHRAM_VENDORS`) btusb also binds a vendor-class
   0xFF/0x01/0x01 HCI interface and routes it to patchram setup. The patch

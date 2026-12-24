@@ -62,6 +62,9 @@ pub enum AttachOutcome {
     /// Device bound as a HID Precision Touchpad (PTP). Slot stays
     /// alive; entry was added to `hid::touchpad::TOUCHPADS`.
     Touchpad,
+    /// Device bound as a Wacom graphics tablet (issue #4139). Slot
+    /// stays alive; entry added to `hid::wacom::TABLETS`.
+    WacomTablet,
     /// Device bound as a USB-HID RMI4 / Elan touchpad (Synaptics /
     /// Elan vendor HID protocols, issue #1681). Slot stays alive;
     /// entry was added to `hid::rmi_elan::RMI_ELAN_DEVICES`.
@@ -86,7 +89,8 @@ pub enum AttachOutcome {
     /// `serial::port::SERIAL_PORTS` and a `/dev/ttyUSB<N>` node
     /// published via `serial::devfs_bridge`.
     SerialVendor,
-    /// Device bound as a USB Mass Storage (BBB BOT) device. Slot
+    /// Device bound as a USB Mass Storage device (UAS queued
+    /// streams on SuperSpeed, BOT otherwise/fallback, #833). Slot
     /// stays alive; entry was added to `msc::MSC_DEVICES` and the
     /// block-layer registration / partition scan runs from the
     /// caller's hot path.
@@ -552,6 +556,24 @@ pub async fn idle_suspend_pass(xhci_dev: &crate::xhci::Xhci) -> usize {
             mark_port_activity(xhci_dev.id(), *slot, *p);
         }
     }
+    // Root-port devices with explicit power/control=auto
+    // (#3747): arm device remote wakeup where supported, then
+    // suspend the root port itself (PLS=U3 + wake enables).
+    // The root-port default stays "on" (Daniel call owed), so
+    // this only fires on an explicit opt-in.
+    for (root_port, slot, remote_wakeup) in crate::usb_power::root_suspend_candidates(xhci_dev.id())
+    {
+        if remote_wakeup {
+            // SET_FEATURE(DEVICE_REMOTE_WAKEUP=1), recipient
+            // device (USB 2.0 §9.4.9); failure does not block
+            // suspend — wake-on-connect/disconnect still arms.
+            let _ = xhci_dev.control_out(slot, 0x00, 3, 1, 0, &[]).await;
+        }
+        if xhci_dev.root_port_suspend(root_port) {
+            crate::usb_power::note_root_port_suspend(xhci_dev.id(), root_port, true);
+            suspended += 1;
+        }
+    }
     suspended
 }
 
@@ -590,6 +612,43 @@ pub async fn resume_port(xhci_dev: &crate::xhci::Xhci, parent_hub_slot: u8, port
         }
         crate::usb_power::note_port_suspend(xhci_dev.id(), parent_hub_slot, port, false);
     }
+}
+
+/// CLEAR_TT_BUFFER on the parent hub of a split-transaction
+/// device, resolved by slot id (see [`mark_port_activity`]):
+/// the recovery a split error behind a high-speed hub needs
+/// before the endpoint is retried (Linux `usb_clear_tt_buffer`,
+/// tracker #3747). Returns `false` when the hub is gone or the
+/// request failed, so the caller can escalate to a port reset.
+/// The registry lock is not held across the control transfer.
+pub async fn clear_tt_buffer_for(
+    xhci_dev: &crate::xhci::Xhci,
+    parent_hub_slot: u8,
+    port: u8,
+    device_address: u8,
+    endpoint: u8,
+    ep_type: hub::TtEndpointType,
+    direction_in: bool,
+) -> bool {
+    let hub_copy: Option<crate::hub::UsbHub> = {
+        let g = HUBS.of(xhci_dev.id()).lock();
+        g.iter()
+            .find(|h| h.hub.slot_id == parent_hub_slot)
+            .map(|h| h.hub)
+    };
+    let Some(h) = hub_copy else {
+        return false;
+    };
+    h.clear_tt_buffer(
+        xhci_dev,
+        port,
+        device_address,
+        endpoint,
+        ep_type,
+        direction_in,
+    )
+    .await
+    .is_ok()
 }
 
 /// Decode the remote-wakeup-signaled edge from a full 32-bit
@@ -1000,6 +1059,7 @@ fn unbind_classes(controller: u8, slot_id: u8) {
     hid::detach_boot_keyboard(controller, slot_id);
     hid::keyboard::unregister_keyboard_evdev(controller, slot_id);
     mouse::detach_mouse(controller, slot_id);
+    hid::wacom::detach_wacom(controller, slot_id);
     hid::touchpad::unregister_touchpad_evdev(controller, slot_id);
     hid::rmi_elan::unregister_rmi_elan_evdev(controller, slot_id);
     hid::consumer::detach_consumer(controller, slot_id);
@@ -1682,6 +1742,7 @@ pub(crate) fn driver_name(outcome: &AttachOutcome) -> &'static str {
         AttachOutcome::Keyboard
         | AttachOutcome::Mouse
         | AttachOutcome::Touchpad
+        | AttachOutcome::WacomTablet
         | AttachOutcome::RmiElanTouchpad
         | AttachOutcome::GenericHid
         | AttachOutcome::ConsumerControl
@@ -1879,6 +1940,19 @@ async fn class_cascade(
         .await
         .map(authorized_view)
     {
+        // Wacom tablet (issue #4139): VID/PID table match wins over
+        // the generic HID shapes below — a tablet in pen mode does
+        // not present a PTP descriptor, and binding it as mouse/
+        // generic would lose pressure/tilt.
+        if hid::wacom::is_wacom_tablet(dev_vid, dev_pid)
+            && hid::wacom::try_bind_wacom_already_addressed(
+                xhci_dev, slot_id, dev_vid, dev_pid, &cfg_blob,
+            )
+            .await
+            .is_ok()
+        {
+            return AttachOutcome::WacomTablet;
+        }
         // PTP touchpad first — HID class with Report descriptor
         // shape matching a precision-touchpad device.
         if let Some((iface, hid_off, ep)) = hid::touchpad::find_hid_interface(&cfg_blob) {
@@ -1975,8 +2049,12 @@ async fn class_cascade(
         // (0xE0/0x01/0x01) and the other later attempts are
         // equally safe: the wireless triple's protocol byte
         // (0x03) separates it from Bluetooth (0x01).
-        if let Ok(_idx) =
-            crate::rndis::try_bind_rndis_already_addressed(xhci_dev, slot_id, &cfg_blob).await
+        // `rndis-module-only` hands RNDIS functions to `rndis_host.ko`:
+        // they fall through to the class registry's module matches.
+        if !cfg!(feature = "rndis-module-only")
+            && crate::rndis::try_bind_rndis_already_addressed(xhci_dev, slot_id, &cfg_blob)
+                .await
+                .is_ok()
         {
             return AttachOutcome::NetworkClass;
         }
@@ -1997,11 +2075,11 @@ async fn class_cascade(
         {
             return AttachOutcome::SerialAcm;
         }
-        // USB Mass Storage (BBB BOT) — bInterfaceClass=0x08,
-        // SubClass=0x06, Protocol=0x50. `find_bot_endpoints`
-        // walks the config blob; if it doesn't find an MSC
-        // interface it returns EndpointsMissing and we fall through.
-        // `msc-module-only` hands BOT sticks to a loadable driver: they
+        // USB Mass Storage — UAS (08/06/62, queued streams) on
+        // SuperSpeed with BOT (08/06/50) fallback, BOT otherwise
+        // (#833). The bind walks the config blob itself and
+        // declines when no MSC interface matches.
+        // `msc-module-only` hands sticks to a loadable driver: they
         // fall through to the class registry's module matches below.
         if !cfg!(feature = "msc-module-only") {
             if let Ok(_idx) = crate::msc::try_bind_msc_already_addressed(
@@ -2075,13 +2153,16 @@ async fn class_cascade(
         // The hub context rides in the same shape the registry
         // probes receive (MSC precedent): parent hub slot +
         // downstream port, None on a root port.
-        if let Ok(_idx) = crate::cdc_ncm::try_bind_ncm_already_addressed(
-            xhci_dev,
-            slot_id,
-            &cfg_blob,
-            parent_hub_slot.map(|slot| (slot, port)),
-        )
-        .await
+        // `ncm-module-only` hands NCM functions to `cdc_ncm.ko`.
+        if !cfg!(feature = "ncm-module-only")
+            && crate::cdc_ncm::try_bind_ncm_already_addressed(
+                xhci_dev,
+                slot_id,
+                &cfg_blob,
+                parent_hub_slot.map(|slot| (slot, port)),
+            )
+            .await
+            .is_ok()
         {
             return AttachOutcome::NetworkClass;
         }

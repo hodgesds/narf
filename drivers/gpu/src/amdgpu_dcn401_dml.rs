@@ -2856,10 +2856,13 @@ impl Policy {
 }
 
 /// `admit_all` for what the native display path lights: also refusing
-/// (`Unsupported`) an ODM split whose horizontal timing the native OTG
-/// cannot divide (`odm_timing_ok`). ValidateODMMode checks only the active
-/// width against OTG_H_TIMING_DIV_MODE, leaving the other boundaries a
-/// TODO; Linux plans such a stream.
+/// (`Unsupported`) an ODM split whose active width the native OTG
+/// cannot divide (`odm_timing_ok`). Linux ValidateODMMode checks only
+/// the active width against OTG_H_TIMING_DIV_MODE, leaving the other
+/// boundaries a TODO, and plans such a stream; the native OTG does
+/// the same because it programs H_TOTAL/H_SYNC/H_BLANK with the full
+/// undivided timing values and derives segment widths from the
+/// active width alone (#3373).
 pub fn admit_native(soc: &Soc, modes: &[Mode]) -> Result<Vec<Plan>, Error> {
     if modes.iter().any(|m| {
         !m.encoding.is_rgb() && !m.hdmi
@@ -2880,25 +2883,24 @@ pub fn admit_native(soc: &Soc, modes: &[Mode]) -> Result<Vec<Plan>, Error> {
 }
 
 /// Whether the native OTG takes stream `t` split `odm` ways (with 4:2:0
-/// output when `ycbcr420`): every horizontal boundary a multiple of the
-/// pixels per OTG clock (two for 2:1, four for 3:1 and 4:1; a 4:2:0 2:1
+/// output when `ycbcr420`): the active width a multiple of the pixels
+/// per OTG clock (two for 2:1, four for 3:1 and 4:1; a 4:2:0 2:1
 /// segment keeps whole pixel pairs), segments of
 /// resource_get_odm_slice_dst_width within OPTC_SEGMENT_WIDTH, and at most
-/// 4096 pixels per segment for its own ODM memories.
+/// 4096 pixels per segment for its own ODM memories. Blank/sync
+/// boundaries need not divide: ValidateODMMode checks only the active
+/// width, and the OTG timing registers hold the full undivided
+/// values (#3373).
 pub fn odm_timing_ok(t: &Timing, odm: u32, ycbcr420: bool) -> bool {
     if odm < 2 {
         return true;
     }
     let div = if odm > 2 { 4 } else { 2 };
-    let start = t.h_total.wrapping_sub(t.h_front_porch);
-    let end = start.wrapping_sub(t.h_active);
     let width = t.h_active / odm;
     let width = width + (width & 1 & u32::from(ycbcr420));
     let last = t.h_active.saturating_sub(width * (odm - 1));
     !(ycbcr420 && t.h_active % (2 * div) != 0)
-        && [t.h_active, t.h_total, t.h_sync_width, start, end]
-            .iter()
-            .all(|v| v % div == 0)
+        && t.h_active % div == 0
         && width <= 0x1fff
         && last <= 0x1fff
         && t.h_active <= 4096 * odm

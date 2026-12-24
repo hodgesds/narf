@@ -644,6 +644,7 @@ fn smoke_rtl8192ce_n92c_envelope_permission_and_admission() -> TestResult {
         max_bandwidth_mhz: bw,
         max_power_dbm: 20,
         flags,
+        dfs_cac_ms: 0,
     };
     let domain = RegulatoryDomain {
         country_code: *b"US",

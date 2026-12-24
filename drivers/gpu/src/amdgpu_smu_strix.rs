@@ -3,14 +3,13 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Strix Point SMU 14.0.0 graphics mailbox: the `smu_v14_0_0_ppsmc.h`
-//! messages a GFX bring-up needs, sent over the `C2PMSG_66` (argument) /
-//! `82` (message) / `90` (response) MMIO mailbox through the shared
+//! messages a GFX bring-up needs, sent over the `C2PMSG_66` (message) /
+//! `82` (argument) / `90` (response) MMIO mailbox through the shared
 //! `amdgpu_smu` `smu_msg_v1` protocol.
 //!
 //! PMFW is BIOS-resident on an APU: nothing is loaded, and `start` only
 //! proves it runs and reads its versions. The mailbox lives in MP1 window
-//! **1** (`regMP0_SMN_C2PMSG_66`, BASE_IDX 1): callers that pass window 0
-//! land in the wrong window (see the LINUX-GAP note in `amdgpu_smu`).
+//! **0** (`smu_v14_0_0_init_msg_ctl`, `mmMP1_SMN_C2PMSG_66_BASE_IDX 0`).
 //! This is not Phoenix's 13.0.4 message space (`amdgpu_smu_phoenix`,
 //! where VCN/JPEG power are generic 0x06/0x07 and 0x21/0x22) and not the
 //! 13.0.0 Navi31 message space (`amdgpu_smu_v13_0`, where e.g.
@@ -162,6 +161,8 @@ struct Engine<I: SmuMmio> {
     mp1_base: u32,
     hung: bool,
     versions: Option<Versions>,
+    /// The metrics buffer address PMFW holds (`smu_set_driver_table_location`).
+    driver_table: Option<u64>,
 }
 impl<I: SmuMmio> Engine<I> {
     fn access<T>(&mut self, f: impl FnOnce(&mut I) -> T) -> Result<T, Error> {
@@ -256,6 +257,32 @@ impl<I: SmuMmio> Engine<I> {
         }
         self.send_void(message, argument).await
     }
+    /// `smu_v14_0_set_driver_table_location`: the metrics buffer's DRAM address, high half then
+    /// low. Held for this PMFW lifetime once both halves were accepted.
+    async fn set_driver_table(&mut self, addr: u64) -> Result<(), Error> {
+        self.driver_table = None;
+        self.started_with(v14::V14_MSG_SET_DRAM_ADDR_HI, (addr >> 32) as u32)
+            .await?;
+        self.started_with(v14::V14_MSG_SET_DRAM_ADDR_LO, addr as u32)
+            .await?;
+        self.driver_table = Some(addr);
+        Ok(())
+    }
+    /// One message of the perf-level owner (`smu_cmn_send_smc_msg_with_param`
+    /// in this PMFW lifetime): the response argument.
+    async fn dpm(&mut self, message: u32, argument: u32) -> Result<u32, Error> {
+        if self.versions.is_none() {
+            return Err(Error::NotStarted);
+        }
+        self.send(message, argument).await
+    }
+    async fn transfer_metrics(&mut self) -> Result<(), Error> {
+        self.started_with(
+            v14::V14_MSG_XFER_SMU2DRAM,
+            crate::amdgpu_smu_apu_telemetry::APU_METRICS_TABLE,
+        )
+        .await
+    }
 }
 
 /// Strix Point's SMU graphics mailbox. Holding it grants the C2PMSG_66/82/90
@@ -265,7 +292,7 @@ pub struct Smu(Engine<Mmio>);
 impl Smu {
     /// # Safety
     /// Caller exclusively owns the SMU graphics mailbox (`MP1_C2PMSG_66/82/90`,
-    /// window 1) for this object's lifetime and holds matching PCI authority
+    /// window 0) for this object's lifetime and holds matching PCI authority
     /// and a permanent register mapping.
     pub unsafe fn new(gpu: &AmdGpu, authority: Cap<BusDeviceCap, Write>) -> Result<Self, Error> {
         let (mp1_base, nbio) = resolve(gpu)?;
@@ -278,6 +305,7 @@ impl Smu {
             mp1_base,
             hung: false,
             versions: None,
+            driver_table: None,
         }))
     }
     /// Prove PMFW runs and read its versions. Until this succeeds no other
@@ -315,6 +343,41 @@ impl Smu {
             None => Err(Error::Unsupported),
         }
     }
+    /// `smu_v14_0_set_driver_table_location`: the metrics buffer's DRAM
+    /// address, high half then low. Held for this PMFW lifetime once both
+    /// halves were accepted.
+    pub async fn set_driver_table(&mut self, addr: u64) -> Result<(), Error> {
+        self.0.set_driver_table(addr).await
+    }
+    /// The driver-table address this PMFW lifetime holds.
+    pub fn driver_table(&self) -> Option<u64> {
+        self.0.driver_table
+    }
+    /// `smu_cmn_update_table(SMU_TABLE_SMU_METRICS)`, PMFW to DRAM:
+    /// `TransferTableSmu2Dram(TABLE_SMU_METRICS)`.
+    pub async fn transfer_metrics(&mut self) -> Result<(), Error> {
+        self.0.transfer_metrics().await
+    }
+    /// `smu_cmn_update_table(SMU_TABLE_DPMCLOCKS)`, PMFW to DRAM
+    /// (`smu_v14_0_set_default_dpm_tables`): `TransferTableSmu2Dram(TABLE_DPMCLOCKS)`.
+    pub async fn transfer_dpm_clocks(&mut self) -> Result<(), Error> {
+        let table = crate::amdgpu_dpm_level::apu_tables::TABLE_DPMCLOCKS;
+        self.0
+            .dpm(v14::V14_MSG_XFER_SMU2DRAM, table)
+            .await
+            .map(|_| ())
+    }
+    /// One perf-level message by its 14.0.0 id; `Unsupported` where
+    /// `smu_v14_0_0_message_map` has none.
+    pub async fn dpm_message(
+        &mut self,
+        msg: crate::amdgpu_dpm_level::apu_tables::DpmMsg,
+        argument: u32,
+    ) -> Result<u32, Error> {
+        use crate::amdgpu_dpm_level::apu_tables::Generation;
+        let id = Generation::Strix.message(msg).ok_or(Error::Unsupported)?;
+        self.0.dpm(id, argument).await
+    }
     /// `smu_v14_0_0_mode2_reset`: GfxDeviceDriverReset(MODE2_RESET). PMFW
     /// resets the graphics, SDMA and multimedia engines; nothing they ran
     /// survives. Strix Point resets with MODE2 (`soc21.c` maps MP1 14.0.0
@@ -330,7 +393,7 @@ impl Smu {
     }
 }
 
-/// The MP1 window-1 base and the NBIO 7.11 bank for the firmware-flags
+/// The MP1 window-0 base and the NBIO 7.11 bank for the firmware-flags
 /// SMN read, after proving the GPU is Strix Point (1002:150E) with MP1
 /// 14.0.0 — the one MP1 version Linux's `soc21.c` covers with the v14_0_0
 /// driver for Strix Point. `last` is `C2PMSG_90`, the highest mailbox

@@ -30,6 +30,7 @@ pub mod acpi_thermal;
 pub mod alarmtimer;
 #[cfg(target_arch = "x86_64")]
 pub mod amd_pstate;
+pub mod autosleep;
 pub mod battery;
 pub mod battery_quirks;
 pub mod button;
@@ -39,6 +40,9 @@ pub mod cpu_frequency;
 pub mod cpu_idle;
 #[cfg(target_arch = "x86_64")]
 mod cpu_idle_tests;
+pub mod cpufreq_module_packaging;
+pub mod cpufreq_pss_fallback;
+pub mod cpufreq_scmi_admission;
 pub mod devfreq;
 pub mod device_pm;
 pub mod driver_pm;
@@ -50,13 +54,16 @@ pub mod laptop_state;
 pub mod lps0;
 pub mod mem_sleep;
 pub mod monitor;
+pub mod nonboot_cpu;
 pub mod orderly;
 pub mod pci_acpi;
 pub mod pci_firmware;
+pub mod pci_intx;
 pub mod pci_pm;
 pub mod pci_sysfs_acpi;
 pub mod pci_wake;
 pub mod pcie_aspm_param;
+pub mod pm_debug;
 pub mod pm_sync;
 pub mod power_supply_ext;
 pub mod psci;
@@ -76,13 +83,14 @@ pub mod suspend;
 pub mod suspend_service;
 pub mod suspend_stats;
 pub mod syscall;
+pub mod syscore;
 pub mod sysfs_bridge;
 pub mod sysfs_power;
 pub mod system;
 pub mod system_pm;
 pub mod thermal;
+pub mod wakeup_count;
 pub mod watchdog;
-pub mod watchdog_bridge;
 
 #[cfg(target_arch = "x86_64")]
 pub mod cppc;
@@ -289,6 +297,12 @@ pub fn register_initcalls() {
     // first and every registration fails NotInitialised (the registry
     // was previously created only from tests, so the whole
     // sense→decide→actuate loop could never run in production).
+    // Syscore ops (#4086): the phase both suspend cores run
+    // after platform prepare. Registration only.
+    narf_init::register(Stage::PostCore, "syscore-ops", || {
+        syscore::register_builtin_ops();
+        InitResult::Ok
+    });
     narf_init::register(Stage::PostCore, "thermal-registry", || {
         thermal::init();
         let _ = writeln!(
@@ -597,13 +611,6 @@ pub fn register_initcalls() {
             false => InitResult::NotPresent,
         },
     );
-    // Watchdog VFS bridge: sp5100_tco (AMD) + iTCO (Intel) exposed as
-    // /dev/watchdog0, /dev/watchdog (compat alias), and
-    // /sys/class/watchdog/watchdog<N>/ served by WatchdogSysFs.
-    // Stage::Subsys so devfs + sysfs nodes are live before Stage::Late
-    // initcalls start.
-    // Linux ref: watchdog_core.c:watchdog_cdev_register (lines 391–431).
-    watchdog_bridge::register_bridge();
 }
 
 use alloc::boxed::Box;

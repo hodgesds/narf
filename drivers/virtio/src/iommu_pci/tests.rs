@@ -48,6 +48,7 @@ fn smoke_virtio_iommu_pci_config_decode() -> TestResult {
     // Synthesised §5.16.4 wire image. Decode → re-encode must
     // reproduce the bytes verbatim.
     let cfg = IommuDeviceConfig {
+        bypass: 0,
         page_size_mask: 0x0000_0000_0000_F000, // 4 KiB only
         input_range_start: 0x0000_0000_0000_0000,
         input_range_end: 0x0000_FFFF_FFFF_FFFF,

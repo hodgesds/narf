@@ -16,3 +16,9 @@ channel. The kernel smokes (subsystem `drivers/dma`) drive the core through
 a modelled controller. The crate allocates no DMA memory (callers pass bus
 addresses from `narf_io` buffers), refuses a segment longer than the
 controller's limit instead of splitting it, and has no `async_tx` chaining.
+
+Loadable modules register memcpy providers through the
+`narf_dmaengine_register_memcpy` kernel ABI export
+(`modules/src/kabi_dmaengine.rs`): the kernel wraps the module's
+synchronous copy callback in a `Provider`, as the loadable AMD CCP does for
+its passthrough engine.

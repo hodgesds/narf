@@ -21,6 +21,8 @@
 //!     (`userspace::pipe::set_capacity`).
 //!   - `aio-max-nr`     — bounds the sum of every live AIO context's
 //!     `nr_events` (`io_setup`).
+//!   - `mount-max`      — the mounts one mount namespace may hold
+//!     (`propagation::VfsRegistry::survey`).
 //!   - `inotify/max_queued_events` — bounds each inotify instance's event
 //!     queue, queueing one `IN_Q_OVERFLOW` record when it is reached.
 //!
@@ -48,6 +50,7 @@
 //!
 //! Linux refs:
 //!   `fs/file.c`            (`file-max`, `file-nr`, `nr_open`)
+//!   `fs/namespace.c`       (`mount-max`)
 //!   `fs/inotify_user.c`    (inotify/* keys)
 //!   `fs/pipe.c`            (`pipe-max-size`, `pipe-user-pages-hard`)
 //!   `fs/aio.c`             (`aio-max-nr`)
@@ -87,6 +90,8 @@ static INOTIFY_MAX_USER_INSTANCES: AtomicU64 = AtomicU64::new(128);
 /// `fs.inotify.max_queued_events`. Read by the inotify implementation in
 /// `narf-userspace`, which depends on this crate.
 pub static INOTIFY_MAX_QUEUED_EVENTS: AtomicU64 = AtomicU64::new(16384);
+/// `fs.mount-max` (`sysctl_mount_max`). Read when a mount tree is attached.
+static MOUNT_MAX: AtomicU64 = AtomicU64::new(100_000);
 /// `fs.aio-max-nr`. Read by `io_setup` in `narf-userspace`.
 pub static AIO_MAX_NR: AtomicU64 = AtomicU64::new(65536);
 static EPOLL_MAX_USER_WATCHES: AtomicU64 = AtomicU64::new(1 << 20); // 1 M, Linux default
@@ -240,6 +245,18 @@ pub fn register_all() {
         perms: 0o644,
     });
 
+    // mount-max: mounts in one mount namespace; Linux keeps it at least 1.
+    register_sysctl(SysctlEntry {
+        path: "fs/mount-max",
+        read: || read_u64(&MOUNT_MAX),
+        write: Some(|s| {
+            let v = parse_u64_range(s, 1, 0x7fff_ffff)?;
+            MOUNT_MAX.store(v, Ordering::Relaxed);
+            Ok(())
+        }),
+        perms: 0o644,
+    });
+
     // pipe-max-size: single-pipe buffer ceiling; default 1 MiB.
     // Linux ref: `fs/pipe.c` do_fcntl_setpipe_sz.
     register_sysctl(SysctlEntry {
@@ -364,6 +381,12 @@ pub fn nr_open() -> u64 {
     NR_OPEN.load(Ordering::Relaxed)
 }
 
+/// Mounts one mount namespace may hold.
+#[inline]
+pub(crate) fn mount_max() -> u64 {
+    MOUNT_MAX.load(Ordering::Relaxed)
+}
+
 /// Current pipe-max-size ceiling in bytes.
 #[inline]
 pub fn pipe_max_size() -> u64 {
@@ -393,6 +416,50 @@ fn sysctl_write(path: &[&str], val: &[u8]) -> Option<Result<usize, crate::FsErro
 fn ensure_registered() {
     register_all();
 }
+
+/// `count_mounts`: a namespace holds `fs.mount-max` mounts, and an attach that
+/// would put one more in it, or in one it propagates to, is ENOSPC.
+fn smoke_fs_mount_max_bounds_a_namespace() -> TestResult {
+    ensure_registered();
+    let auth = crate::bootstrap_mount_authority();
+    let mount = |ns: &crate::MountNamespace, path: &str| {
+        let fs: alloc::sync::Arc<dyn crate::FsInstance> =
+            alloc::sync::Arc::new(crate::MemFs::new("mount-max"));
+        ns.mount_arc_on_top(&auth, path, fs, 0, None).map(|_| ())
+    };
+    let small = crate::MountNamespace::from_mounts(&[], None, None);
+    if mount(&small, "/").is_err()
+        || mount(&small, "/s").is_err()
+        || !small.change_propagation_at("/s", crate::MntPropagation::Shared, false)
+    {
+        return TestResult::Fail("setting up a shared mount failed");
+    }
+    let big = small.snapshot();
+    if mount(&big, "/own").is_err() {
+        return TestResult::Fail("mounting in the second namespace failed");
+    }
+    let limit = |max: &[u8]| matches!(sysctl_write(&["sys", "fs", "mount-max"], max), Some(Ok(_)));
+    let set = limit(b"3\n");
+    let private = mount(&small, "/p");
+    let full = mount(&small, "/q");
+    let _ = small.unmount("/p");
+    let propagated = mount(&small, "/s/x");
+    let restored = limit(b"100000\n");
+    if !set || !restored {
+        return TestResult::Fail("fs.mount-max could not be written");
+    }
+    if private.is_err() || !matches!(full, Err(FsError::NoSpace)) {
+        return TestResult::Fail("a namespace must hold fs.mount-max mounts and no more");
+    }
+    if !matches!(propagated, Err(FsError::NoSpace)) || small.list().len() != 2 {
+        return TestResult::Fail("a copy that does not fit must fail the whole attach");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_fs",
+    smoke_fs_mount_max_bounds_a_namespace
+);
 
 fn smoke_fs_file_max_read() -> TestResult {
     ensure_registered();

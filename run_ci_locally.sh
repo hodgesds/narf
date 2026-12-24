@@ -40,6 +40,7 @@ RUN_KERNEL_TEST=true
 RUN_GPU_TESTS=true
 RUN_FEATURE_MATRIX=true
 ARCHES='["x86_64","aarch64"]'
+CLIPPY_ARCHES="$ARCHES"
 SUBS=""
 
 if [ "$AFFECTED" = 1 ]; then
@@ -57,7 +58,8 @@ if [ "$AFFECTED" = 1 ]; then
   RUN_KERNEL_TEST="$(get run_kernel_test)"
   RUN_GPU_TESTS="$(get run_gpu_tests)"
   RUN_FEATURE_MATRIX="$(get run_feature_matrix)"
-  ARCHES="$(get clippy_arches)"
+  ARCHES="$(get test_arches)"
+  CLIPPY_ARCHES="$(get clippy_arches)"
   SUBS="$(get subsystems)"
 fi
 
@@ -65,6 +67,8 @@ fi
 should() { [ "$FULL" = "true" ] || [ "$1" = "true" ]; }
 # arch_on <arch> → true when that arch is in the affected arch set.
 arch_on() { printf '%s' "$ARCHES" | grep -q "\"$1\""; }
+# clippy_on <arch> → the same for the arches clippy covers.
+clippy_on() { printf '%s' "$CLIPPY_ARCHES" | grep -q "\"$1\""; }
 
 set -x
 
@@ -82,7 +86,7 @@ if should "$RUN_CLIPPY"; then
   echo "Running clippy (x86_64)"
   cargo clippy -p narf-frame --target x86_64-unknown-none -Zbuild-std=core,compiler_builtins,alloc -Zbuild-std-features=compiler-builtins-mem,compiler-builtins-no-f16-f128 --features boot-smoke,cgroup-all -- -D warnings
 
-  if arch_on aarch64; then
+  if clippy_on aarch64; then
     echo "Running clippy (aarch64)"
     cargo clippy -p narf-frame --target aarch64-unknown-none -Zbuild-std=core,compiler_builtins,alloc -Zbuild-std-features=compiler-builtins-mem,compiler-builtins-no-f16-f128 --features boot-smoke,cgroup-all -- -D warnings
   fi
@@ -97,7 +101,7 @@ if should "$RUN_CLIPPY"; then
   echo "Running clippy (x86_64, kernel-test)"
   cargo clippy -p narf-frame --target x86_64-unknown-none -Zbuild-std=core,compiler_builtins,alloc -Zbuild-std-features=compiler-builtins-mem,compiler-builtins-no-f16-f128 --features kernel-test,cgroup-all -- -D warnings
 
-  if arch_on aarch64; then
+  if clippy_on aarch64; then
     echo "Running clippy (aarch64, kernel-test)"
     cargo clippy -p narf-frame --target aarch64-unknown-none -Zbuild-std=core,compiler_builtins,alloc -Zbuild-std-features=compiler-builtins-mem,compiler-builtins-no-f16-f128 --features kernel-test,cgroup-all -- -D warnings
   fi

@@ -1468,7 +1468,7 @@ impl<B: IshBus> IshHub<B> {
                         // device through the shared surface
                         // (idempotent across session rebuilds).
                         for slot in &dev.profiles {
-                            crate::hid_sensor_pub::register_sensor(
+                            crate::hid_sensor_pub::register_sensor_interval_capable(
                                 crate::hid_sensor_pub::SensorSource::IntelIsh,
                                 dev_id as u32,
                                 slot.profile.kind,
@@ -1581,6 +1581,28 @@ impl<B: IshBus> IshHub<B> {
         };
         self.hid_request(hostif::SET_FEATURE_REPORT, dev_id, &report)?;
         Ok(())
+    }
+
+    /// Drain pending IIO `sampling_frequency` requests and
+    /// programme each through [`Self::set_report_interval`]. Called
+    /// by the pump after `service`, never from inside a wait (the
+    /// feature-report round-trip pumps `service` itself).
+    pub fn apply_pending_intervals(&mut self) {
+        let mut pending: Vec<(usize, usize, u32)> = Vec::new();
+        for (di, dev) in self.devices.iter().enumerate() {
+            for (pi, slot) in dev.profiles.iter().enumerate() {
+                if let Some(ms) = crate::hid_sensor_pub::take_pending_interval(
+                    crate::hid_sensor_pub::SensorSource::IntelIsh,
+                    dev.info.dev_id,
+                    slot.profile.kind,
+                ) {
+                    pending.push((di, pi, ms));
+                }
+            }
+        }
+        for (di, pi, ms) in pending {
+            let _ = self.set_report_interval(di, pi, ms);
+        }
     }
 
     // -- system-state client ------------------------------------------
@@ -1729,6 +1751,7 @@ async fn pump_task() {
                     }
                 } else {
                     hub.service(now);
+                    hub.apply_pending_intervals();
                 }
             }
             drop(guard);

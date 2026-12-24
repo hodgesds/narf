@@ -293,6 +293,32 @@ fn register_one(class: Arc<narf_filesystem::sysfs::Kobject>, dev: Arc<dyn LedDev
         );
     }
 
+    // ── multi_index (ro) / multi_intensity (rw) ──────────────────
+    // Linux ref: `multi_index_show`, `multi_intensity_show` /
+    // `multi_intensity_store` (`drivers/leds/led-class-multicolor.c`).
+    // Only a multicolor LED has them.
+    if let Some(mc) = crate::multicolor::multicolor_for(&dev) {
+        let mi = mc.clone();
+        kobject_add_attr(&kobj, "multi_index", move || {
+            format!("{}\n", mi.multi_index())
+        });
+        let mr = mc.clone();
+        let mw = mc;
+        kobject_add_writable_attr(
+            &kobj,
+            "multi_intensity",
+            move || format!("{}\n", mr.multi_intensity()),
+            move |buf| {
+                let s = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
+                let channels = mw.hw().channels().len();
+                let values =
+                    crate::multicolor::parse_intensity(s, channels, mw.hw().max_brightness())
+                        .ok_or(FsError::InvalidData)?;
+                mw.set_intensity(&values).map_err(|_| FsError::InvalidData)
+            },
+        );
+    }
+
     // ── trigger attributes (rw, while the trigger is installed) ───
     sync_attrs_on(&kobj, &dev);
 }
@@ -808,4 +834,204 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/leds", smoke_led_trigger_attrs_follow_trigger);
+
+    // ── smoke 13: multicolor LED publishes multi_index / multi_intensity ──
+    //
+    // Linux `Documentation/leds/leds-class-multicolor.rst`: the
+    // intensities pick the color, `brightness` scales it.
+
+    fn smoke_led_multicolor_sysfs() -> TestResult {
+        use crate::multicolor::{register_multicolor_led, LedColor, SimpleMulticolorLed};
+        crate::__reset_all_for_test();
+        sysfs_reset();
+        let hw = Arc::new(SimpleMulticolorLed::new(
+            "test::mc",
+            &[LedColor::Red, LedColor::Green, LedColor::Blue],
+            255,
+        ));
+        if register_multicolor_led(hw.clone()).is_err() {
+            return TestResult::Fail("a valid multicolor LED was refused");
+        }
+        register_led(Arc::new(SimpleLed::onoff("test::mono")) as Arc<dyn LedDevice>);
+        let class = narf_filesystem::sysfs::class_register("leds");
+        let fail = |msg| {
+            crate::__reset_all_for_test();
+            sysfs_reset();
+            TestResult::Fail(msg)
+        };
+        let Some(kobj) = class.get_child("test::mc") else {
+            return fail("multicolor LED not published");
+        };
+        if class
+            .get_child("test::mono")
+            .is_none_or(|k| k.has_attr("multi_index"))
+        {
+            return fail("a single-color LED grew multicolor attributes");
+        }
+        if read_attr(&kobj, "multi_index") != "red green blue\n" {
+            return fail("multi_index does not list the channel colors");
+        }
+        if kobj.attr_is_writable("multi_index") || !kobj.attr_is_writable("multi_intensity") {
+            return fail("multi_index must be read-only and multi_intensity writable");
+        }
+        if !matches!(
+            kobj.attr_store("multi_intensity", b"138 43 226\n"),
+            Some(Ok(()))
+        ) {
+            return fail("multi_intensity store failed");
+        }
+        if !matches!(kobj.attr_store("brightness", b"128"), Some(Ok(()))) {
+            return fail("brightness store failed");
+        }
+        if hw.levels() != [69, 21, 113] {
+            return fail("channels were not scaled by brightness");
+        }
+        // A wrong count is refused and leaves the color alone.
+        if !matches!(kobj.attr_store("multi_intensity", b"1 2"), Some(Err(_)))
+            || !matches!(kobj.attr_store("multi_intensity", b"1 2 3 4"), Some(Err(_)))
+        {
+            return fail("a multi_intensity with the wrong count was accepted");
+        }
+        if read_attr(&kobj, "multi_intensity") != "138 43 226\n" {
+            return fail("a refused store changed the intensities");
+        }
+        // Past max_brightness clamps; the LED re-drives at once.
+        if !matches!(kobj.attr_store("multi_intensity", b"300 0 0"), Some(Ok(()))) {
+            return fail("an over-range intensity was refused rather than clamped");
+        }
+        if read_attr(&kobj, "multi_intensity") != "255 0 0\n" || hw.levels() != [128, 0, 0] {
+            return fail("intensity store did not clamp and re-drive");
+        }
+        if !matches!(kobj.attr_store("brightness", b"0"), Some(Ok(()))) || hw.levels() != [0, 0, 0]
+        {
+            return fail("brightness 0 did not turn every channel off");
+        }
+        crate::__reset_all_for_test();
+        sysfs_reset();
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/leds", smoke_led_multicolor_sysfs);
+
+    // ── smoke 14: triggers blink a multicolor LED in its color ──────
+
+    fn smoke_led_multicolor_trigger_keeps_color() -> TestResult {
+        use crate::multicolor::{register_multicolor_led, LedColor, SimpleMulticolorLed};
+        use crate::triggers::Trigger;
+        crate::__reset_all_for_test();
+        sysfs_reset();
+        let hw = Arc::new(SimpleMulticolorLed::new(
+            "test::mc-trig",
+            &[LedColor::White, LedColor::Amber],
+            100,
+        ));
+        let Ok(mc) = register_multicolor_led(hw.clone()) else {
+            return TestResult::Fail("multicolor registration refused");
+        };
+        let _ = mc.set_intensity(&[100, 50]);
+        let dev: Arc<dyn LedDevice> = mc.clone();
+        crate::triggers::install_trigger(&dev, Trigger::DefaultOn);
+        crate::triggers::tick();
+        let on = hw.levels();
+        crate::__reset_all_for_test();
+        sysfs_reset();
+        if on != [100, 50] {
+            return TestResult::Fail("default-on did not light the LED in its color");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/leds", smoke_led_multicolor_trigger_keeps_color);
+
+    // ── smoke 15: replacement and removal drop multicolor state ─────
+
+    fn smoke_led_multicolor_replace_and_remove() -> TestResult {
+        use crate::multicolor::{
+            lookup_multicolor_led, multicolor_led_count, register_multicolor_led, LedColor,
+            SimpleMulticolorLed,
+        };
+        crate::__reset_all_for_test();
+        sysfs_reset();
+        let fail = |msg| {
+            crate::__reset_all_for_test();
+            sysfs_reset();
+            TestResult::Fail(msg)
+        };
+        let mk = |name: &str| {
+            Arc::new(SimpleMulticolorLed::new(
+                name,
+                &[LedColor::Red, LedColor::Green],
+                255,
+            ))
+        };
+        // Bad channel tables are refused (Linux rejects these too).
+        let bad = Arc::new(SimpleMulticolorLed::new("test::bad", &[LedColor::Rgb], 255));
+        let zero = Arc::new(SimpleMulticolorLed::new("test::zero", &[LedColor::Red], 0));
+        if register_multicolor_led(bad).is_ok() || register_multicolor_led(zero).is_ok() {
+            return fail("an invalid multicolor LED was accepted");
+        }
+        let _ = register_multicolor_led(mk("test::swap-mc"));
+        // A single-color LED of the same name replaces it fully.
+        register_led(Arc::new(SimpleLed::onoff("test::swap-mc")) as Arc<dyn LedDevice>);
+        let class = narf_filesystem::sysfs::class_register("leds");
+        if lookup_multicolor_led("test::swap-mc").is_some()
+            || class
+                .get_child("test::swap-mc")
+                .is_none_or(|k| k.has_attr("multi_intensity"))
+        {
+            return fail("a single-color replacement kept multicolor attributes");
+        }
+        let _ = register_multicolor_led(mk("test::gone"));
+        unregister_led("test::gone");
+        if multicolor_led_count() != 0 || class.get_child("test::gone").is_some() {
+            return fail("unregister left multicolor state behind");
+        }
+        crate::__reset_all_for_test();
+        sysfs_reset();
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/leds", smoke_led_multicolor_replace_and_remove);
+
+    // ── smoke 16: RGB LEDs are published as multicolor LEDs ─────────
+
+    fn smoke_led_rgb_published_as_multicolor() -> TestResult {
+        use crate::multicolor::{register_rgb_led, RgbLed, SimpleRgbLed};
+        use crate::worker::{drain, submit_command, ACTION_SET_COLOR};
+        crate::__reset_all_for_test();
+        sysfs_reset();
+        let rgb = Arc::new(SimpleRgbLed::new("test::rgb"));
+        register_rgb_led(rgb.clone());
+        let class = narf_filesystem::sysfs::class_register("leds");
+        let fail = |msg| {
+            crate::__reset_all_for_test();
+            sysfs_reset();
+            TestResult::Fail(msg)
+        };
+        let Some(kobj) = class.get_child("test::rgb") else {
+            return fail("RGB LED not published in the LED class");
+        };
+        if read_attr(&kobj, "multi_index") != "red green blue\n"
+            || read_attr(&kobj, "max_brightness") != "255\n"
+        {
+            return fail("RGB LED is not a red green blue multicolor LED");
+        }
+        // The BPF color command lands in sysfs, too.
+        if !submit_command(0, ACTION_SET_COLOR, 0x00FF_8000) {
+            return fail("mailbox rejected a color command");
+        }
+        drain();
+        if read_attr(&kobj, "multi_intensity") != "255 128 0\n"
+            || read_attr(&kobj, "brightness") != "255\n"
+            || rgb.color() != (0xFF, 0x80, 0x00)
+        {
+            return fail("a color command did not show in sysfs");
+        }
+        // And a sysfs brightness write dims the RGB LED in its color.
+        if !matches!(kobj.attr_store("brightness", b"0"), Some(Ok(()))) || rgb.color() != (0, 0, 0)
+        {
+            return fail("brightness 0 did not turn the RGB LED off");
+        }
+        crate::__reset_all_for_test();
+        sysfs_reset();
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/leds", smoke_led_rgb_published_as_multicolor);
 }

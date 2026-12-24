@@ -101,7 +101,7 @@ pub mod touchscreen;
 pub mod usage;
 
 pub use descriptor::{
-    parse, CollectionKind, DescriptorError, Field, FieldFlags, FieldKind, ReportDescriptor,
+    parse, AsLinux, CollectionKind, DescriptorError, Field, FieldFlags, FieldKind, ReportDescriptor,
 };
 pub use group::{scan_group, HidGroup};
 pub use report::{extract, pack, ReportError};

@@ -54,7 +54,7 @@ narf_driver! {
         author: "narf",
         description: "Qualcomm ath11k Wi-Fi 6 (PCIe + IPQ AHB)",
         target_domain: "net",
-        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read",
+        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read,Rng:Read",
     },
     register: do_register,
     // Module exit (`rmmod`): Linux `ath11k_pci_remove` for the bound radio —

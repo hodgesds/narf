@@ -58,17 +58,33 @@
 //! (UNIT ATTENTION, spin-up), a Phase Error or an unparseable
 //! CSW triggers Reset Recovery (§5.3) and one retry, and a
 //! durable failure surfaces with its sense data attached
-//! ([`MscError::Sense`]). UAS (USB Attached SCSI) detection and
-//! streams negotiation live in [`crate::uas`] (slice 1 of #833);
-//! the Command/Status IU transport that would make a UAS bind
-//! usable is slice 2, so the attach cascade stays BOT-only and a
-//! UAS device keeps working through its BOT alternate setting.
+//! ([`MscError::Sense`]).
+//!
+//! ## UAS (#833)
+//!
+//! A SuperSpeed device offering a UAS alternate setting binds
+//! UAS first: streams negotiated against the controller's
+//! MaxPSASize, the four pipes configured (status/data streamed,
+//! command plain), SET_INTERFACE to the UAS setting, LUNs from
+//! REPORT LUNS, and every SCSI command below funnelled through
+//! the queued Command/Status IU transport in
+//! [`crate::uas_transport`] — tags are stream IDs, so block I/O
+//! queues instead of serialising. Any UAS bind failure before
+//! publication unwinds to the BOT alternate setting; there is
+//! no mid-I/O transport switch. Devices without UAS, without
+//! streams, or on a streamless controller bind BOT exactly as
+//! before.
 
 use alloc::vec::Vec;
 
 use core::future::Future;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
-use crate::xhci::{self, EndpointConfig, EndpointKind, Xhci};
+use crate::uas_transport::{UasData, UasReply, UasShared};
+use crate::xhci::{self, EndpointConfig, EndpointKind, PortSpeed, Xhci};
+use narf_block::scsi_device::{
+    self, host_status, ResetScope, ScsiData, ScsiDevice, ScsiInfo, ScsiResult, ScsiTransport,
+};
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// Maximum payload (in target blocks) we'll cram into a single
@@ -235,6 +251,26 @@ pub trait BotTransport {
         dci: u8,
         data: &[u8],
     ) -> impl Future<Output = Result<usize, MscError>>;
+    /// [`Self::bulk_in`], for a transfer that may take until `deadline`.
+    fn bulk_in_by(
+        &self,
+        slot_id: u8,
+        dci: u8,
+        out: &mut [u8],
+        _deadline: narf_time::Deadline,
+    ) -> impl Future<Output = Result<usize, MscError>> {
+        self.bulk_in(slot_id, dci, out)
+    }
+    /// [`Self::bulk_out`], for a transfer that may take until `deadline`.
+    fn bulk_out_by(
+        &self,
+        slot_id: u8,
+        dci: u8,
+        data: &[u8],
+        _deadline: narf_time::Deadline,
+    ) -> impl Future<Output = Result<usize, MscError>> {
+        self.bulk_out(slot_id, dci, data)
+    }
     /// Control read on EP0 (GET MAX LUN rides this).
     fn control_in(
         &self,
@@ -256,16 +292,21 @@ pub trait BotTransport {
         w_index: u16,
         data: &[u8],
     ) -> impl Future<Output = Result<usize, MscError>>;
-    /// Host half of halted-endpoint recovery: Reset Endpoint +
-    /// Set TR Dequeue Pointer on the controller side (the
+    /// Host half of the recovery of an endpoint, halted or not:
+    /// it starts over at DATA0 on the controller side (the
     /// device-side half is CLEAR_FEATURE(ENDPOINT_HALT), issued by
     /// the caller over [`Self::control_out`]). See
-    /// `Xhci::reset_endpoint` for the hardware sequence.
+    /// `Xhci::restart_endpoint` for the hardware sequence.
     fn reset_halted_endpoint(
         &self,
         slot_id: u8,
         dci: u8,
     ) -> impl Future<Output = Result<(), MscError>>;
+    /// The bytes that the last bulk transfer on `dci` had moved
+    /// when the device stalled it.
+    fn stalled_after(&self, _slot_id: u8, _dci: u8) -> usize {
+        0
+    }
     /// Resume this device's hub port if the supervisor has
     /// idle-suspended it (#840). Production delegates to
     /// `attach::resume_port`; fixtures have no hub topology and
@@ -276,17 +317,78 @@ pub trait BotTransport {
     /// Feed the hub idle-suspend activity timer after a completed
     /// transfer (#840). No-op by default, as above.
     fn note_hub_activity(&self, _hub_port: Option<(u8, u8)>) {}
+    /// One queued UAS exchange (#833) for a device bound over
+    /// UAS. Only the production transport implements it;
+    /// BOT fixtures refuse, which is unreachable for a device
+    /// whose `uas` state is set (only the real bind sets it).
+    fn uas_exchange(
+        &self,
+        _shared: &UasShared,
+        _lun: u8,
+        _hub_port: Option<(u8, u8)>,
+        _cb: &[u8],
+        _data: UasData<'_>,
+    ) -> impl Future<Output = Result<usize, MscError>> {
+        async { Err(MscError::EndpointsMissing) }
+    }
+    /// One UAS command whose status and sense data the caller looks at.
+    fn uas_command(
+        &self,
+        _shared: &UasShared,
+        _lun: u8,
+        _hub_port: Option<(u8, u8)>,
+        _cb: &[u8],
+        _data: UasData<'_>,
+        _timeout_ms: u64,
+    ) -> impl Future<Output = Result<UasReply, MscError>> {
+        async { Err(MscError::EndpointsMissing) }
+    }
+    /// LOGICAL UNIT RESET over UAS.
+    fn uas_reset(&self, _shared: &UasShared, _lun: u8) -> impl Future<Output = bool> {
+        async { false }
+    }
 }
 
+/// How long one transfer of the block layer's may take.
+const TRANSFER_MS: u64 = 250;
+
 impl BotTransport for Xhci {
+    // As the plain transfers of `Xhci`, but one that times out leaves its
+    // endpoint, or no recovery could use it again.
     async fn bulk_in(&self, slot_id: u8, dci: u8, out: &mut [u8]) -> Result<usize, MscError> {
-        self.bulk_in(slot_id, dci, out)
+        let deadline = narf_time::Deadline::after_ms(TRANSFER_MS);
+        self.bulk_in_by(slot_id, dci, out, deadline)
             .await
             .map_err(MscError::Xhci)
     }
 
     async fn bulk_out(&self, slot_id: u8, dci: u8, data: &[u8]) -> Result<usize, MscError> {
-        self.bulk_out(slot_id, dci, data)
+        let deadline = narf_time::Deadline::after_ms(TRANSFER_MS);
+        self.bulk_out_by(slot_id, dci, data, deadline)
+            .await
+            .map_err(MscError::Xhci)
+    }
+
+    async fn bulk_in_by(
+        &self,
+        slot_id: u8,
+        dci: u8,
+        out: &mut [u8],
+        deadline: narf_time::Deadline,
+    ) -> Result<usize, MscError> {
+        self.bulk_in_by(slot_id, dci, out, deadline)
+            .await
+            .map_err(MscError::Xhci)
+    }
+
+    async fn bulk_out_by(
+        &self,
+        slot_id: u8,
+        dci: u8,
+        data: &[u8],
+        deadline: narf_time::Deadline,
+    ) -> Result<usize, MscError> {
+        self.bulk_out_by(slot_id, dci, data, deadline)
             .await
             .map_err(MscError::Xhci)
     }
@@ -320,15 +422,19 @@ impl BotTransport for Xhci {
     }
 
     async fn reset_halted_endpoint(&self, slot_id: u8, dci: u8) -> Result<(), MscError> {
-        // `Xhci::reset_endpoint` (the inherent method) additionally
+        // `Xhci::restart_endpoint` additionally
         // wants the slot's current device generation; resolve it
         // here so BOT callers only name the endpoint.
         let generation = self
             .device_generation(slot_id)
             .ok_or(MscError::Xhci(xhci::XhciError::CmdFailed(0xFD)))?;
-        self.reset_endpoint(slot_id, generation, dci)
+        self.restart_endpoint(slot_id, generation, dci)
             .await
             .map_err(MscError::Xhci)
+    }
+
+    fn stalled_after(&self, slot_id: u8, dci: u8) -> usize {
+        self.stalled_after(slot_id, dci)
     }
 
     async fn resume_hub_port(&self, hub_port: Option<(u8, u8)>) {
@@ -341,6 +447,35 @@ impl BotTransport for Xhci {
         if let Some((hub_slot, port)) = hub_port {
             crate::attach::mark_port_activity(self.id(), hub_slot, port);
         }
+    }
+
+    async fn uas_exchange(
+        &self,
+        shared: &UasShared,
+        lun: u8,
+        hub_port: Option<(u8, u8)>,
+        cb: &[u8],
+        data: UasData<'_>,
+    ) -> Result<usize, MscError> {
+        crate::uas_transport::uas_exchange(self, shared, lun, hub_port, cb, data).await
+    }
+
+    async fn uas_command(
+        &self,
+        shared: &UasShared,
+        lun: u8,
+        hub_port: Option<(u8, u8)>,
+        cb: &[u8],
+        data: UasData<'_>,
+        timeout_ms: u64,
+    ) -> Result<UasReply, MscError> {
+        crate::uas_transport::uas_command(self, shared, lun, hub_port, cb, data, timeout_ms).await
+    }
+
+    async fn uas_reset(&self, shared: &UasShared, lun: u8) -> bool {
+        crate::uas_transport::uas_logical_unit_reset(self, shared, lun)
+            .await
+            .is_ok()
     }
 }
 
@@ -402,6 +537,13 @@ pub struct MscDevice {
     /// ([`xhci::Xhci::id`]); `slot_id` is only unique within it. Set by
     /// the binder after attach (0 for fixtures).
     pub controller: u8,
+    /// Live UAS transport state when this LUN bound over UAS
+    /// (#833), shared by every LUN of the interface; `None` on
+    /// the BOT path. The `cmd_*` funnels dispatch on it, so the
+    /// whole SCSI command set rides whichever transport bound.
+    /// `bulk_in`/`bulk_out` then name the status / data-out pipe
+    /// DCIs for want of a better label; nothing BOT-shaped runs.
+    pub uas: Option<alloc::sync::Arc<UasShared>>,
 }
 
 /// Walk a Configuration Descriptor (§9.6.3) tree looking for the
@@ -461,6 +603,8 @@ pub fn find_bot_endpoints(cfg: &[u8]) -> Result<(EndpointConfig, EndpointConfig,
                         max_packet: mps,
                         kind,
                         interval: 0,
+
+                        companion: None,
                     };
                     if is_in {
                         bulk_in = Some(cfg_ep);
@@ -556,12 +700,79 @@ const XHCI_CC_STALL: u8 = 6;
 /// fact drives the whole recovery shape (#830): a stall is
 /// cleared in-exchange and the conversation continues, where
 /// other transport errors end the command.
-fn is_stall(err: &MscError) -> bool {
+pub(crate) fn is_stall(err: &MscError) -> bool {
     matches!(
         err,
         MscError::Xhci(xhci::XhciError::CmdFailed(XHCI_CC_STALL))
     )
 }
+
+/// The device sent more than it was asked for (Babble Detected Error).
+fn is_babble(err: &MscError) -> bool {
+    matches!(err, MscError::Xhci(xhci::XhciError::CmdFailed(3)))
+}
+
+/// The slot is gone, or its transport has been given up.
+fn is_gone(err: &MscError) -> bool {
+    matches!(err, MscError::Xhci(xhci::XhciError::CmdFailed(0xFD)))
+}
+
+/// `scsi_host_status` for an exchange that came to no status.
+fn host_status_of(err: &MscError) -> u8 {
+    match err {
+        MscError::Xhci(xhci::XhciError::CmdTimeout) => host_status::DID_TIME_OUT,
+        err if is_gone(err) => host_status::DID_NO_CONNECT,
+        _ => host_status::DID_ERROR,
+    }
+}
+
+/// How a bulk-only exchange went.
+struct Exchange {
+    csw: CswFields,
+    /// Bytes of the data that moved.
+    moved: usize,
+    /// The device sent more than it was asked for.
+    babble: bool,
+}
+
+/// What was learned of how a device behaves (`us->fflags`).
+#[derive(Debug, Default)]
+pub struct DeviceWays {
+    /// How much sense data it can be asked for (`US_FL_SANE_SENSE`,
+    /// `US_FL_BAD_SENSE`).
+    sense: AtomicU8,
+    /// Its residues mean nothing (`US_FL_IGNORE_RESIDUE`).
+    no_residue: AtomicBool,
+}
+
+impl DeviceWays {
+    const UNKNOWN_SENSE: u8 = 0;
+    const LONG_SENSE: u8 = 1;
+    const SHORT_SENSE: u8 = 2;
+
+    /// Note how much sense data it has, unless that is known; false if so.
+    fn learn(&self, sense: u8) -> bool {
+        self.sense
+            .compare_exchange(
+                Self::UNKNOWN_SENSE,
+                sense,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+
+    /// A device that says it is newer than SPC-2 gives all of its sense data.
+    fn know_version(&self, info: &ScsiInfo) {
+        const SCSI_SPC_2: u8 = 5;
+        if info.scsi_level() > SCSI_SPC_2 {
+            self.sense.store(Self::LONG_SENSE, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Length of a CSW (§5.2 Table 5.2).
+const BOT_CSW_LEN: usize = 13;
 
 /// Is this sense a transient condition the command should be
 /// retried after, having drained it by reading the sense?
@@ -611,6 +822,7 @@ impl MscDevice {
             tag: IrqSafeSpinLock::new(1),
             hub_port: None,
             controller: 0,
+            uas: None,
         };
         let (block_bytes, last_lba10) = dev.read_capacity_10(t).await?;
         dev.lba_bytes = block_bytes;
@@ -694,15 +906,16 @@ impl MscDevice {
     /// host and device toggles restart together. Both steps are
     /// best-effort — recovery code runs when the device is
     /// already misbehaving, and the transfer that follows is the
-    /// verdict on whether the pipe is usable again.
-    async fn clear_endpoint_halt<T: BotTransport>(&self, t: &T, pipe: BotPipe) {
+    /// verdict on whether the pipe is usable again. Returns whether
+    /// both went well.
+    async fn clear_endpoint_halt<T: BotTransport>(&self, t: &T, pipe: BotPipe) -> bool {
         let (dci, ep_addr) = match pipe {
             // DCI of IN endpoint n is 2n+1; of OUT endpoint n, 2n.
             BotPipe::In => (self.bulk_in, 0x80 | ((self.bulk_in - 1) / 2)),
             BotPipe::Out => (self.bulk_out, self.bulk_out / 2),
         };
-        let _ = t.reset_halted_endpoint(self.slot_id, dci).await;
-        let _ = t
+        let host = t.reset_halted_endpoint(self.slot_id, dci).await;
+        let device = t
             .control_out(
                 self.slot_id,
                 crate::control::RT_RECIP_ENDPOINT,
@@ -712,6 +925,7 @@ impl MscDevice {
                 &[],
             )
             .await;
+        host.is_ok() && device.is_ok()
     }
 
     /// Reset Recovery (§5.3): the Mass Storage Reset class
@@ -719,9 +933,10 @@ impl MscDevice {
     /// spec's prescribed answer to a Phase Error — and to a CSW
     /// so desynchronised it cannot be parsed, which is a phase
     /// desync by another name. Best-effort throughout, like
-    /// [`Self::clear_endpoint_halt`].
-    async fn reset_recovery<T: BotTransport>(&self, t: &T) {
-        let _ = t
+    /// [`Self::clear_endpoint_halt`]. Returns whether all of it
+    /// went well.
+    async fn reset_recovery<T: BotTransport>(&self, t: &T) -> bool {
+        let reset = t
             .control_out(
                 self.slot_id,
                 crate::control::RT_TYPE_CLASS | crate::control::RT_RECIP_INTERFACE,
@@ -731,8 +946,9 @@ impl MscDevice {
                 &[],
             )
             .await;
-        self.clear_endpoint_halt(t, BotPipe::In).await;
-        self.clear_endpoint_halt(t, BotPipe::Out).await;
+        let inward = self.clear_endpoint_halt(t, BotPipe::In).await;
+        let outward = self.clear_endpoint_halt(t, BotPipe::Out).await;
+        reset.is_ok() && inward && outward
     }
 
     /// One raw BOT exchange with no data stage: CBW, then CSW.
@@ -847,7 +1063,13 @@ impl MscDevice {
         // ALLOCATION LENGTH = 18 (fixed-format sense, SPC-4 Table 26).
         let cb = [SCSI_REQUEST_SENSE, 0, 0, 0, 18, 0];
         let mut out = [0u8; 18];
-        let n = self.bot_data_in(t, &cb, &mut out).await?;
+        let n = match &self.uas {
+            Some(shared) => {
+                t.uas_exchange(shared, self.lun, self.hub_port, &cb, UasData::In(&mut out))
+                    .await?
+            }
+            None => self.bot_data_in(t, &cb, &mut out).await?,
+        };
         if n < 18 {
             return Err(MscError::BadLength);
         }
@@ -881,9 +1103,23 @@ impl MscDevice {
         err: MscError,
     ) -> Result<(), MscError> {
         match err {
+            // UAS delivers sense in the Sense IU itself: a
+            // retryable condition retries once directly, a
+            // durable one surfaces as-is.
+            MscError::Sense(sense) => {
+                if sense_is_retryable(&sense) {
+                    Ok(())
+                } else {
+                    Err(MscError::Sense(sense))
+                }
+            }
             MscError::CswStatus(1) => match self.request_sense_raw(t).await {
                 Ok(sense) => {
-                    if sense_is_retryable(&sense) {
+                    // A UAS command can end without a word from the device,
+                    // when the transfers of others are dropped with one that
+                    // failed; it is sent again.
+                    let no_word = self.uas.is_some() && sense.sense_key == 0;
+                    if no_word || sense_is_retryable(&sense) {
                         Ok(())
                     } else {
                         Err(MscError::Sense(sense))
@@ -892,8 +1128,16 @@ impl MscDevice {
                 Err(_) => Err(err),
             },
             MscError::CswStatus(2) | MscError::BadCsw => {
-                self.reset_recovery(t).await;
-                Ok(())
+                if self.uas.is_some() {
+                    // UAS recovery already ran inside the exchange
+                    // (TMF abort / LUN reset / teardown); a BOT
+                    // Mass Storage Reset must never be sent to a
+                    // UAS alternate setting.
+                    Err(err)
+                } else {
+                    self.reset_recovery(t).await;
+                    Ok(())
+                }
             }
             other => Err(other),
         }
@@ -903,6 +1147,20 @@ impl MscDevice {
     /// recovery (#830): one raw attempt, recovery, at most one
     /// retry. Used by TEST UNIT READY and SYNCHRONIZE CACHE(10).
     async fn cmd_no_data<T: BotTransport>(&self, t: &T, cb: &[u8]) -> Result<(), MscError> {
+        if let Some(shared) = &self.uas {
+            return match t
+                .uas_exchange(shared, self.lun, self.hub_port, cb, UasData::None)
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    self.recover_from_failure(t, e).await?;
+                    t.uas_exchange(shared, self.lun, self.hub_port, cb, UasData::None)
+                        .await
+                        .map(|_| ())
+                }
+            };
+        }
         match self.bot_no_data(t, cb).await {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -920,6 +1178,19 @@ impl MscDevice {
         cb: &[u8],
         out: &mut [u8],
     ) -> Result<usize, MscError> {
+        if let Some(shared) = &self.uas {
+            return match t
+                .uas_exchange(shared, self.lun, self.hub_port, cb, UasData::In(out))
+                .await
+            {
+                Ok(n) => Ok(n),
+                Err(e) => {
+                    self.recover_from_failure(t, e).await?;
+                    t.uas_exchange(shared, self.lun, self.hub_port, cb, UasData::In(out))
+                        .await
+                }
+            };
+        }
         match self.bot_data_in(t, cb, out).await {
             Ok(n) => Ok(n),
             Err(e) => {
@@ -937,6 +1208,19 @@ impl MscDevice {
         cb: &[u8],
         data: &[u8],
     ) -> Result<usize, MscError> {
+        if let Some(shared) = &self.uas {
+            return match t
+                .uas_exchange(shared, self.lun, self.hub_port, cb, UasData::Out(data))
+                .await
+            {
+                Ok(n) => Ok(n),
+                Err(e) => {
+                    self.recover_from_failure(t, e).await?;
+                    t.uas_exchange(shared, self.lun, self.hub_port, cb, UasData::Out(data))
+                        .await
+                }
+            };
+        }
         match self.bot_data_out(t, cb, data).await {
             Ok(n) => Ok(n),
             Err(e) => {
@@ -944,6 +1228,241 @@ impl MscDevice {
                 self.bot_data_out(t, cb, data).await
             }
         }
+    }
+
+    /// The CSW of command `tag`, asked for again after a stall or an empty
+    /// answer (`usb_stor_Bulk_transport`).
+    async fn read_csw_by<T: BotTransport>(
+        &self,
+        t: &T,
+        tag: u32,
+        deadline: narf_time::Deadline,
+    ) -> Result<CswFields, MscError> {
+        let mut buf = [0u8; BOT_CSW_LEN];
+        for _ in 0..2 {
+            match t
+                .bulk_in_by(self.slot_id, self.bulk_in, &mut buf, deadline)
+                .await
+            {
+                Ok(0) => {}
+                Ok(BOT_CSW_LEN) => {
+                    return decode_csw(&buf)
+                        .filter(|csw| csw.tag == tag)
+                        .ok_or(MscError::BadCsw)
+                }
+                Ok(_) => return Err(MscError::BadCsw),
+                Err(e) if is_stall(&e) => {
+                    self.clear_endpoint_halt(t, BotPipe::In).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(MscError::BadCsw)
+    }
+
+    /// One BOT exchange, as it went.
+    async fn bot_exchange<T: BotTransport>(
+        &self,
+        t: &T,
+        cb: &[u8],
+        data: &mut ScsiData<'_>,
+        deadline: narf_time::Deadline,
+    ) -> Result<Exchange, MscError> {
+        /// What one transfer of the data stage carries.
+        const STEP: usize = 4096;
+        t.resume_hub_port(self.hub_port).await;
+        let tag = self.next_tag();
+        let len = data.len();
+        let is_in = matches!(data, ScsiData::In(_));
+        let cbw = self.build_cbw(tag, len as u32, is_in, cb);
+        let mut more = match t
+            .bulk_out_by(self.slot_id, self.bulk_out, &cbw, deadline)
+            .await
+        {
+            Ok(_) => len != 0,
+            Err(e) if is_stall(&e) => {
+                self.clear_endpoint_halt(t, BotPipe::Out).await;
+                false
+            }
+            Err(e) => return Err(e),
+        };
+        let mut moved = 0;
+        let mut babble = false;
+        while more {
+            let end = len.min(moved + STEP);
+            let step = match data {
+                ScsiData::In(to) => {
+                    t.bulk_in_by(self.slot_id, self.bulk_in, &mut to[moved..end], deadline)
+                        .await
+                }
+                ScsiData::Out(from) => {
+                    t.bulk_out_by(self.slot_id, self.bulk_out, &from[moved..end], deadline)
+                        .await
+                }
+                ScsiData::None => break,
+            };
+            match step {
+                Ok(n) => {
+                    if let (ScsiData::In(to), 0, BOT_CSW_LEN) = (&mut *data, moved, n) {
+                        // Some devices leave the data stage out.
+                        if let Some(csw) = decode_csw(&to[..n]).filter(|csw| csw.tag == tag) {
+                            to[..n].fill(0);
+                            return Ok(Exchange { csw, moved, babble });
+                        }
+                    }
+                    more = moved + n == end && end < len;
+                    moved += n;
+                }
+                Err(e) if is_stall(&e) => {
+                    let (pipe, dci) = if is_in {
+                        (BotPipe::In, self.bulk_in)
+                    } else {
+                        (BotPipe::Out, self.bulk_out)
+                    };
+                    moved += t.stalled_after(self.slot_id, dci).min(end - moved);
+                    self.clear_endpoint_halt(t, pipe).await;
+                    more = false;
+                }
+                Err(e) if is_in && is_babble(&e) => {
+                    // There is a CSW all the same (`USB_STOR_XFER_LONG`).
+                    self.clear_endpoint_halt(t, BotPipe::In).await;
+                    (moved, babble, more) = (end, true, false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let csw = self.read_csw_by(t, tag, deadline).await?;
+        t.note_hub_activity(self.hub_port);
+        Ok(Exchange { csw, moved, babble })
+    }
+
+    /// Send one command for someone who looks at the status and the sense
+    /// data (`usb_stor_invoke_transport`, `uas_queuecommand`). One attempt.
+    pub async fn scsi_command<T: BotTransport>(
+        &self,
+        t: &T,
+        cb: &[u8],
+        mut data: ScsiData<'_>,
+        timeout_ms: u32,
+        ways: &DeviceWays,
+    ) -> ScsiResult {
+        let len = data.len();
+        let left = |moved: usize| (len - moved.min(len)) as u32;
+        let timeout_ms = if timeout_ms == 0 { 30_000 } else { timeout_ms };
+        if let Some(shared) = &self.uas {
+            let data = match data {
+                ScsiData::None => UasData::None,
+                ScsiData::In(to) => UasData::In(to),
+                ScsiData::Out(from) => UasData::Out(from),
+            };
+            let reply = t
+                .uas_command(shared, self.lun, self.hub_port, cb, data, timeout_ms.into())
+                .await;
+            return match reply {
+                Ok(r) => ScsiResult::device(r.status, left(r.moved), r.sense()),
+                // The transport says so of a command that a reset ended.
+                Err(MscError::CswStatus(1)) => ScsiResult::host(host_status::DID_RESET, left(0)),
+                Err(e) => ScsiResult::host(host_status_of(&e), left(0)),
+            };
+        }
+        if cb.len() > 16 {
+            // The host's `max_cmd_len`.
+            return ScsiResult::host(host_status::DID_ABORT, left(0));
+        }
+        let deadline = narf_time::Deadline::after_ms(timeout_ms.into());
+        let exchange = self.bot_exchange(t, cb, &mut data, deadline).await;
+        let Exchange { csw, moved, babble } = match exchange {
+            Ok(exchange) if exchange.csw.status <= 1 => exchange,
+            Ok(exchange) => {
+                // A phase error.
+                self.reset_recovery(t).await;
+                return ScsiResult::host(host_status::DID_ERROR, left(exchange.moved));
+            }
+            Err(e) => {
+                if !is_gone(&e) {
+                    self.reset_recovery(t).await;
+                }
+                return ScsiResult::host(host_status_of(&e), left(0));
+            }
+        };
+        // Some devices make a residue up: one that has just sent all of an
+        // INQUIRY or a READ CAPACITY does.
+        let told = matches!(
+            (cb[0], len),
+            (SCSI_INQUIRY, 36) | (SCSI_READ_CAPACITY_10, 8)
+        );
+        if csw.status == 0 && csw.residue != 0 && moved == len && told {
+            ways.no_residue.store(true, Ordering::Relaxed);
+        }
+        let residue = match ways.no_residue.load(Ordering::Relaxed) {
+            true => 0,
+            false => csw.residue.min(len as u32),
+        };
+        let resid = left(moved).max(residue);
+        // After an ATA PASS-THROUGH the sense data tell how it went.
+        let ata = matches!(cb[0], 0x85 | 0xa1);
+        if csw.status == 0 && babble {
+            // `usb_stor_sense_invalidCDB`.
+            let mut r = ScsiResult::check(false, 5, 0x24, 0);
+            r.resid = resid;
+            return r;
+        }
+        if csw.status == 0 {
+            if ata && cb[2] & 0x20 == 0 {
+                // A bridge that knows this has long sense data.
+                ways.learn(DeviceWays::LONG_SENSE);
+            }
+            return ScsiResult::good(resid);
+        }
+        const SHORT: usize = 18;
+        let mut sense = [0u8; scsi_device::SENSE_SIZE];
+        let mut want = match ways.sense.load(Ordering::Relaxed) {
+            DeviceWays::LONG_SENSE => sense.len(),
+            _ => SHORT,
+        };
+        let got = loop {
+            let request = [SCSI_REQUEST_SENSE, 0, 0, 0, want as u8, 0];
+            let deadline = narf_time::Deadline::after_ms(5_000);
+            let answer = self
+                .bot_exchange(t, &request, &mut ScsiData::In(&mut sense[..want]), deadline)
+                .await;
+            match answer {
+                Ok(it) if it.csw.status == 0 && it.moved != 0 => break it.moved,
+                // It may not know that much: ask as every host does.
+                Ok(it) if it.csw.status == 1 && want > SHORT => {
+                    ways.sense.store(DeviceWays::SHORT_SENSE, Ordering::Relaxed);
+                    want = SHORT;
+                }
+                _ => {
+                    self.reset_recovery(t).await;
+                    return ScsiResult::host(host_status::DID_ERROR, resid);
+                }
+            }
+        };
+        if want == SHORT
+            && usize::from(sense[7]) > SHORT - 8
+            && sense[0] & 0x7c == 0x70
+            && ways.learn(DeviceWays::LONG_SENSE)
+        {
+            // There is more, which it gives from now on. This is what came.
+            sense[7] = (SHORT - 8) as u8;
+        }
+        let mut r = ScsiResult::device(
+            narf_block::scsi::STATUS_CHECK_CONDITION,
+            resid,
+            &sense[..got],
+        );
+        let empty = |s: scsi_device::SenseHeader| (s.key, s.asc, s.ascq) == (0, 0, 0);
+        // Filemark, or a block of another length.
+        const FM_ILI: u8 = 0xa0;
+        if !ata && r.sense_header().is_none_or(empty) && sense[2] & FM_ILI == 0 {
+            // It failed and does not say why: an unspecified hardware error.
+            r.status = narf_block::scsi::STATUS_GOOD;
+            r.host = host_status::DID_ERROR;
+            let key = if sense[0] & 0x72 == 0x72 { 1 } else { 2 };
+            r.sense[key] = 0x04;
+        }
+        r
     }
 
     /// `TEST UNIT READY` (SBC-3 §5.34). 6-byte command, no data.
@@ -967,7 +1486,13 @@ impl MscDevice {
         // ALLOCATION LENGTH = 18 (fixed-format sense, SPC-4 Table 26).
         let cb = [SCSI_REQUEST_SENSE, 0, 0, 0, 18, 0];
         let mut out = [0u8; 18];
-        let n = self.bot_data_in(t, &cb, &mut out).await?;
+        let n = match &self.uas {
+            Some(shared) => {
+                t.uas_exchange(shared, self.lun, self.hub_port, &cb, UasData::In(&mut out))
+                    .await?
+            }
+            None => self.bot_data_in(t, &cb, &mut out).await?,
+        };
         if n < 18 {
             return Err(MscError::BadLength);
         }
@@ -1309,6 +1834,288 @@ fn insert_device(mut dev: MscDevice) -> usize {
     }
 }
 
+/// BOT alternate setting of one interface: endpoints plus the
+/// alternate-setting number a SET_INTERFACE must select after a
+/// failed UAS bind (the device may currently sit on its UAS
+/// setting; assuming alt 0 would talk BOT to UAS pipes).
+#[derive(Debug)]
+pub struct BotAltSetting {
+    pub bulk_in: EndpointConfig,
+    pub bulk_out: EndpointConfig,
+    pub interface: u8,
+    pub alt_setting: u8,
+}
+
+/// Find the BOT alternate setting (08/06/50) in `cfg`, with its
+/// bulk pair and companion descriptors retained. Unlike
+/// [`find_bot_endpoints`] this does not stop at the first BOT
+/// interface's endpoints bleeding into a following setting: each
+/// interface descriptor resets the collection, and the first
+/// complete BOT setting wins.
+pub fn find_bot_alt_setting(cfg: &[u8]) -> Result<BotAltSetting, MscError> {
+    let mut i = 0usize;
+    let mut in_match = false;
+    let mut interface = 0u8;
+    let mut alt_setting = 0u8;
+    let mut bulk_in: Option<EndpointConfig> = None;
+    let mut bulk_out: Option<EndpointConfig> = None;
+    let mut pending: Option<EndpointConfig> = None;
+    while i + 2 <= cfg.len() {
+        let len = cfg[i] as usize;
+        if len < 2 || i + len > cfg.len() {
+            break;
+        }
+        match cfg[i + 1] {
+            4 if len >= 9 => {
+                if in_match {
+                    if let (Some(bi), Some(bo)) = (bulk_in, bulk_out) {
+                        return Ok(BotAltSetting {
+                            bulk_in: bi,
+                            bulk_out: bo,
+                            interface,
+                            alt_setting,
+                        });
+                    }
+                }
+                in_match = cfg[i + 5] == MSC_INTERFACE_CLASS
+                    && cfg[i + 6] == MSC_INTERFACE_SUBCLASS
+                    && cfg[i + 7] == MSC_INTERFACE_PROTOCOL;
+                if in_match {
+                    interface = cfg[i + 2];
+                    alt_setting = cfg[i + 3];
+                    bulk_in = None;
+                    bulk_out = None;
+                }
+                pending = None;
+            }
+            5 if len >= 7 && in_match => {
+                let ep_addr = cfg[i + 2];
+                let is_in = ep_addr & 0x80 != 0;
+                if cfg[i + 3] & 0x03 == 2 {
+                    let ep = EndpointConfig {
+                        ep_addr,
+                        max_packet: u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]),
+                        kind: if is_in {
+                            EndpointKind::BulkIn
+                        } else {
+                            EndpointKind::BulkOut
+                        },
+                        interval: 0,
+                        companion: None,
+                    };
+                    if is_in {
+                        bulk_in = Some(ep);
+                    } else {
+                        bulk_out = Some(ep);
+                    }
+                    pending = Some(ep);
+                } else {
+                    pending = None;
+                }
+            }
+            // SuperSpeed companion belongs to the pending endpoint.
+            0x30 if in_match => {
+                if let Some(ep) = pending.as_mut() {
+                    ep.companion = xhci::SsCompanion::parse(&cfg[i..i + len]);
+                    let slot = if ep.ep_addr & 0x80 != 0 {
+                        &mut bulk_in
+                    } else {
+                        &mut bulk_out
+                    };
+                    if let Some(bound) = slot.as_mut() {
+                        if bound.ep_addr == ep.ep_addr {
+                            bound.companion = ep.companion;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += len;
+    }
+    if in_match {
+        if let (Some(bi), Some(bo)) = (bulk_in, bulk_out) {
+            return Ok(BotAltSetting {
+                bulk_in: bi,
+                bulk_out: bo,
+                interface,
+                alt_setting,
+            });
+        }
+    }
+    Err(MscError::EndpointsMissing)
+}
+
+fn dci_of(ep: &EndpointConfig) -> u8 {
+    let num = ep.ep_addr & 0x0F;
+    if ep.ep_addr & 0x80 != 0 {
+        num * 2 + 1
+    } else {
+        num * 2
+    }
+}
+
+/// REPORT LUNS (SPC-4 §6.27, opcode 0xA0) over UAS to LUN 0:
+/// UAS has no GET MAX LUN class request, the LUN list is a SCSI
+/// command. Returns the LUN numbers (low byte of each 8-byte
+/// entry; single-level LUNs only, capped like the BOT probe).
+/// Any failure degrades to LUN 0 only, mirroring GET MAX LUN.
+async fn uas_report_luns(xhci_dev: &Xhci, shared: &UasShared) -> Vec<u8> {
+    let mut out = [0u8; 8 + 8 * 16];
+    // SELECT REPORT 0, allocation length covers 16 LUN entries.
+    let mut cb = [0u8; 12];
+    cb[0] = 0xA0;
+    let alloc = out.len() as u32;
+    cb[6..10].copy_from_slice(&alloc.to_be_bytes());
+    let n = match crate::uas_transport::uas_exchange(
+        xhci_dev,
+        shared,
+        0,
+        None,
+        &cb,
+        UasData::In(&mut out),
+    )
+    .await
+    {
+        Ok(n) => n,
+        Err(_) => return alloc::vec![0],
+    };
+    if n < 8 {
+        return alloc::vec![0];
+    }
+    let list_len = u32::from_be_bytes([out[0], out[1], out[2], out[3]]) as usize;
+    let entries = (list_len / 8).min((n - 8) / 8).min(16);
+    let mut luns = Vec::new();
+    for e in 0..entries {
+        let lun = out[8 + e * 8 + 1];
+        if lun <= MAX_LUN_PROBE && !luns.contains(&lun) {
+            luns.push(lun);
+        }
+    }
+    if luns.is_empty() {
+        luns.push(0);
+    }
+    luns
+}
+
+/// Try the UAS bind (#833): negotiate streams, configure the
+/// four pipes (status/data streamed, command plain), select the
+/// UAS alternate setting, discover LUNs via REPORT LUNS, and
+/// attach each LUN over the queued transport. On any failure
+/// the configured pipes are dropped again so the BOT fallback
+/// can configure its own (DCIs may overlap between settings),
+/// and the error propagates to that fallback. Nothing is
+/// published here; the caller inserts/registers on success.
+async fn try_bind_uas(
+    xhci_dev: &Xhci,
+    slot_id: u8,
+    cfg: &[u8],
+) -> Result<Vec<MscDevice>, MscError> {
+    // Cap the array at 32 entries (31 tags): per streamed pipe
+    // that is 32 rings + 32 DMA pages, already ~200 pages across
+    // three pipes; deeper queues buy nothing at this chunk size.
+    let (set, streams) =
+        crate::uas::prefer_uas(cfg, xhci_dev.max_psa_size(), 32).ok_or(MscError::NotMsc)?;
+    let choice = crate::uas_transport::choose_transport(crate::uas_transport::UasPreconditions {
+        has_uas_alt_setting: true,
+        host_can_stream: xhci_dev.max_psa_size() > 0,
+        negotiated_streams: streams.usable_tags(),
+        quirk_denied: false,
+    });
+    if choice != crate::uas_transport::TransportChoice::Uas {
+        return Err(MscError::NotMsc);
+    }
+    let usable = streams.usable_tags();
+    let endpoints = [set.command_out, set.status_in, set.data_in, set.data_out];
+    let dcis = [
+        dci_of(&set.command_out),
+        dci_of(&set.status_in),
+        dci_of(&set.data_in),
+        dci_of(&set.data_out),
+    ];
+    xhci_dev
+        .configure_endpoints_streamed(slot_id, &endpoints, &[0, usable, usable, usable])
+        .await
+        .map_err(MscError::Xhci)?;
+    let result = async {
+        if set.alt_setting != 0 {
+            xhci_dev
+                .control_out(
+                    slot_id,
+                    crate::control::RT_RECIP_INTERFACE,
+                    crate::control::REQ_SET_INTERFACE,
+                    u16::from(set.alt_setting),
+                    u16::from(set.interface),
+                    &[],
+                )
+                .await
+                .map_err(MscError::Xhci)?;
+        }
+        let shared = alloc::sync::Arc::new(
+            UasShared::new(slot_id, dcis, set.interface, set.alt_setting, usable)
+                .ok_or(MscError::EndpointsMissing)?,
+        );
+        let luns = uas_report_luns(xhci_dev, &shared).await;
+        let mut devs = Vec::new();
+        let mut last_err: Option<MscError> = None;
+        for lun in &luns {
+            let mut dev = MscDevice {
+                slot_id,
+                bulk_in: dcis[1],
+                bulk_out: dcis[3],
+                lun: *lun,
+                interface: set.interface,
+                lba_bytes: 0,
+                last_lba: 0,
+                cmd16: false,
+                generation: 0,
+                tag: IrqSafeSpinLock::new(1),
+                hub_port: None,
+                controller: 0,
+                uas: Some(shared.clone()),
+            };
+            let attached = async {
+                let (block_bytes, last_lba10) = dev.read_capacity_10(xhci_dev).await?;
+                dev.lba_bytes = block_bytes;
+                dev.last_lba = u64::from(last_lba10);
+                if last_lba10 == u32::MAX {
+                    let (block_bytes16, last_lba16) = dev.read_capacity_16(xhci_dev).await?;
+                    dev.lba_bytes = block_bytes16;
+                    dev.last_lba = last_lba16;
+                    dev.cmd16 = last_lba16 > u64::from(u32::MAX);
+                }
+                Ok::<(), MscError>(())
+            }
+            .await;
+            match attached {
+                Ok(()) => devs.push(dev),
+                Err(e) => {
+                    if luns.len() == 1 {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                }
+            }
+        }
+        if devs.is_empty() {
+            return Err(last_err.unwrap_or(MscError::EndpointsMissing));
+        }
+        Ok(devs)
+    }
+    .await;
+    if result.is_err() {
+        // Unwind the pipe configuration so BOT can configure its
+        // setting; best-effort — if the drop fails the BOT
+        // configure will surface its own error.
+        if let Some(generation) = xhci_dev.device_generation(slot_id) {
+            let _ = xhci_dev
+                .drop_endpoints_generation(slot_id, generation, &dcis)
+                .await;
+        }
+    }
+    result
+}
+
 /// Bind to an already-addressed device using its full configuration
 /// descriptor `cfg`. Returns the new device's index in
 /// [`MSC_DEVICES`] on success; the caller can then look it up to
@@ -1322,17 +2129,20 @@ fn insert_device(mut dev: MscDevice) -> usize {
 /// `hub_port` is the device's hub context — (parent hub slot
 /// id, downstream port) — when it sits behind
 /// a hub, `None` on a root port. Recorded on the device so its
-/// BOT transfers can resume / feed its port (#840).
+/// transfers can resume / feed its port (#840).
+///
+/// Transport choice (#833): SuperSpeed + UAS setting + stream
+/// negotiation binds UAS (queued); anything else, or any UAS
+/// bind failure before publication, binds BOT. The fallback
+/// never runs mid-I/O.
 pub async fn try_bind_msc_already_addressed(
     xhci_dev: &Xhci,
     slot_id: u8,
     cfg: &[u8],
     hub_port: Option<(u8, u8)>,
 ) -> Result<usize, MscError> {
-    let (ep_in, ep_out, interface) = find_bot_endpoints(cfg)?;
     // SET_CONFIGURATION before any class-specific request (USB 2.0
-    // §9.4.7). Use cfg value 1 — every MSC device the bring-up arc
-    // targets ships a single config at value 1.
+    // §9.4.7), once, whichever transport binds.
     let cfg_value = if cfg.len() >= 9 { cfg[5] } else { 1 };
     if xhci_dev
         .control_out(
@@ -1348,15 +2158,67 @@ pub async fn try_bind_msc_already_addressed(
     {
         return Err(MscError::EndpointsMissing);
     }
-    xhci_dev
-        .configure_endpoints(slot_id, &[ep_in, ep_out])
-        .await
-        .map_err(MscError::Xhci)?;
-    let bulk_in_dci = ((ep_in.ep_addr & 0x0F) * 2) + 1;
-    let bulk_out_dci = (ep_out.ep_addr & 0x0F) * 2; // xHCI OUT DCI: ep_num * 2
-                                                    // One device instance per LUN (#831): GET MAX LUN, then a
-                                                    // READ CAPACITY conversation per LUN inside attach_all_luns.
-    let devs = attach_all_luns(xhci_dev, slot_id, bulk_in_dci, bulk_out_dci, interface).await?;
+    // UAS first on a SuperSpeed link (#833): queued streams when
+    // the device offers a UAS setting and the controller can
+    // stream. Any failure before publication falls back to BOT
+    // below — a device that lies about UAS still gets storage.
+    let super_speed = matches!(
+        xhci_dev.device_info(slot_id).map(|(_, speed, _)| speed),
+        Some(PortSpeed::Super | PortSpeed::SuperPlus)
+    );
+    let devs = if super_speed {
+        match try_bind_uas(xhci_dev, slot_id, cfg).await {
+            Ok(devs) => devs,
+            Err(uas_err) => {
+                // BOT fallback: select the BOT alternate setting
+                // explicitly (the device may sit on UAS), then
+                // the historic BOT bind. No BOT setting means
+                // the UAS failure is the bind failure.
+                let bot = find_bot_alt_setting(cfg).map_err(|_| uas_err)?;
+                if bot.alt_setting != 0 {
+                    xhci_dev
+                        .control_out(
+                            slot_id,
+                            crate::control::RT_RECIP_INTERFACE,
+                            crate::control::REQ_SET_INTERFACE,
+                            u16::from(bot.alt_setting),
+                            u16::from(bot.interface),
+                            &[],
+                        )
+                        .await
+                        .map_err(MscError::Xhci)?;
+                }
+                xhci_dev
+                    .configure_endpoints(slot_id, &[bot.bulk_in, bot.bulk_out])
+                    .await
+                    .map_err(MscError::Xhci)?;
+                attach_all_luns(
+                    xhci_dev,
+                    slot_id,
+                    dci_of(&bot.bulk_in),
+                    dci_of(&bot.bulk_out),
+                    bot.interface,
+                )
+                .await?
+            }
+        }
+    } else {
+        let (ep_in, ep_out, interface) = find_bot_endpoints(cfg)?;
+        xhci_dev
+            .configure_endpoints(slot_id, &[ep_in, ep_out])
+            .await
+            .map_err(MscError::Xhci)?;
+        // One device instance per LUN (#831): GET MAX LUN, then a
+        // READ CAPACITY conversation per LUN inside attach_all_luns.
+        attach_all_luns(
+            xhci_dev,
+            slot_id,
+            dci_of(&ep_in),
+            dci_of(&ep_out),
+            interface,
+        )
+        .await?
+    };
     let mut first_idx = None;
     for mut dev in devs {
         // Record the hub context *after* attach: the READ
@@ -1417,15 +2279,182 @@ pub fn register_msc_block_device(idx: usize) {
     let arc: alloc::sync::Arc<dyn narf_block::BlockDeviceSync> = alloc::sync::Arc::new(dev);
     narf_block::register_block_device(static_name, arc.clone());
     let _ = narf_block::partition::scan_and_register_partitions(arc, static_name);
+    register_scsi_device(idx, static_name);
+}
+
+/// The logical units registered for `/dev/sg*` and `SG_IO`, with the entry
+/// of [`MSC_DEVICES`] and the interface that each is of.
+struct RegisteredLun {
+    idx: usize,
+    controller: u8,
+    slot_id: u8,
+    device: alloc::sync::Arc<ScsiDevice>,
+}
+
+static SCSI_LUNS: IrqSafeSpinLock<Vec<RegisteredLun>> = IrqSafeSpinLock::new(Vec::new());
+
+/// The directory below `/sys/devices` of the interface `dev` is on.
+fn interface_dir(dev: &MscDevice) -> Option<alloc::string::String> {
+    let usb = crate::usbdev::find(dev.controller, dev.slot_id)?;
+    let path = crate::usb_sysfs::published_path(dev.controller, dev.slot_id)?;
+    let path = path.strip_prefix("devices/")?;
+    Some(alloc::format!(
+        "{path}/{}:{}.{}",
+        usb.name(),
+        usb.config_value(),
+        dev.interface
+    ))
+}
+
+fn register_scsi_device(idx: usize, disk: &'static str) {
+    let Some(unit) = UsbMscBlockDevice::from_index(idx) else {
+        return;
+    };
+    let Ok((xhci, dev)) = unit.transport_snapshot() else {
+        return;
+    };
+    let Some(inquiry) = scsi_device::inquire(&unit) else {
+        return;
+    };
+    // An interface is a SCSI host, with a logical unit each for its LUNs.
+    let host_no = SCSI_LUNS
+        .lock()
+        .iter()
+        .find(|l| (l.controller, l.slot_id) == (dev.controller, dev.slot_id))
+        .map(|l| l.device.info().host_no);
+    let driver = if dev.uas.is_some() {
+        "uas"
+    } else {
+        "usb-storage"
+    };
+    let mut info = ScsiInfo {
+        host_no: host_no.unwrap_or_else(|| scsi_device::alloc_host_numbers(1)),
+        lun: dev.lun.into(),
+        host_name: driver,
+        proc_name: driver,
+        emulated: dev.uas.is_none(),
+        bus_name: crate::hid::raw::pci_slot_name(&xhci),
+        cmd_per_lun: 1,
+        queue_depth: 1,
+        sg_tablesize: (unit.max_transfer() / 4096) as u16,
+        disk: Some(alloc::string::String::from(disk)),
+        sysfs_parent: interface_dir(&dev).unwrap_or_default(),
+        ..Default::default()
+    };
+    info.set_inquiry(&inquiry);
+    unit.ways.know_version(&info);
+    let unit = alloc::sync::Arc::new(unit);
+    let device = scsi_device::add(info, unit.clone());
+    SCSI_LUNS.lock().push(RegisteredLun {
+        idx,
+        controller: dev.controller,
+        slot_id: dev.slot_id,
+        device,
+    });
+    if unit.transport_snapshot().is_err() {
+        // Unplugged meanwhile, when there was nothing to unregister yet.
+        unregister_scsi_device(idx);
+    }
+}
+
+fn unregister_scsi_device(idx: usize) {
+    let gone = {
+        let mut luns = SCSI_LUNS.lock();
+        let at = luns.iter().position(|l| l.idx == idx);
+        at.map(|at| luns.swap_remove(at))
+    };
+    if let Some(lun) = gone {
+        scsi_device::remove(&lun.device);
+    }
+}
+
+impl ScsiTransport for UsbMscBlockDevice {
+    fn execute(&self, cdb: &[u8], data: ScsiData<'_>, timeout_ms: u32) -> ScsiResult {
+        let len = data.len() as u32;
+        let Ok((xhci, dev)) = self.transport_snapshot() else {
+            return ScsiResult::host(host_status::DID_NO_CONNECT, len);
+        };
+        let claim = match dev.uas {
+            Some(_) => None,
+            None => {
+                let patience = MSC_IO_CLAIM_MS.max(timeout_ms.into());
+                let claim = MscIoClaim::acquire(dev.controller, dev.slot_id, patience, true);
+                if claim.is_none() {
+                    return ScsiResult::host(host_status::DID_BUS_BUSY, len);
+                }
+                claim
+            }
+        };
+        let mut told = narf_time::Deadline::after_ms(0);
+        // Longer than any of them takes, unless something is stuck.
+        let brief = || narf_time::Deadline::after_ms(3_000);
+        let mut taken = brief();
+        patient_bridge(
+            dev.scsi_command(&*xhci, cdb, data, timeout_ms, &self.ways),
+            || {
+                if let Some(claim) = &claim {
+                    // Others wait for as long as it takes.
+                    claim.hold_long();
+                }
+                if told.expired() {
+                    // A hub must not suspend the port meanwhile.
+                    BotTransport::note_hub_activity(&*xhci, dev.hub_port);
+                    told = narf_time::Deadline::after_ms(1_000);
+                }
+                // Others on this CPU may be waiting for one of these without
+                // letting go of it.
+                if !xhci.slot_is_changing(dev.slot_id)
+                    && !dev.uas.as_ref().is_some_and(|shared| shared.pipes_taken())
+                {
+                    taken = brief();
+                    return true;
+                }
+                taken.expired()
+            },
+        )
+    }
+
+    fn max_transfer(&self) -> u32 {
+        match self.transport_snapshot() {
+            // One transfer for each command.
+            Ok((_, dev)) if dev.uas.is_some() => 4096,
+            // `max_sectors` of usb-storage's host, and `slave_configure`.
+            Ok((xhci, dev))
+                if xhci
+                    .device_info(dev.slot_id)
+                    .is_some_and(|(_, speed, _)| speed as u8 >= PortSpeed::Super as u8) =>
+            {
+                2048 * 512
+            }
+            _ => 240 * 512,
+        }
+    }
+
+    fn reset(&self, scope: ResetScope) -> bool {
+        let (ResetScope::Device, Ok((xhci, dev))) = (scope, self.transport_snapshot()) else {
+            return false;
+        };
+        let Some(claim) = io_claim(&dev) else {
+            return false;
+        };
+        if let Some(claim) = &claim {
+            // The device may take its time over each step.
+            claim.hold_long();
+        }
+        sync_bridge(async {
+            match &dev.uas {
+                Some(shared) => xhci.uas_reset(shared, dev.lun).await,
+                None => dev.reset_recovery(&*xhci).await,
+            }
+        })
+    }
 }
 
 /// Withdraw MSC_DEVICES[idx]'s block-layer publication: unregister
 /// the partition children first, then the disk itself.
-/// `narf_block::unregister_block_device` removes a single entry and
-/// has no cascade, so the children are snapshotted from the
-/// registry (entries whose `parent` is this disk) before the disk
-/// entry goes. Safe to call for an index that was never registered.
+/// Safe to call for an index that was never registered.
 pub fn unregister_msc_block_device(idx: usize) {
+    unregister_scsi_device(idx);
     let name = msc_block_name(idx);
     let children: Vec<&'static str> = narf_block::block_devices()
         .iter()
@@ -1469,6 +2498,14 @@ pub fn detach_msc(controller: u8, slot_id: u8) {
                 .as_ref()
                 .is_some_and(|d| d.controller == controller && d.slot_id == slot_id)
             {
+                // UAS: tear the shared transport down first so
+                // in-flight exchanges abort out and no new
+                // command trusts pipes whose slot is going away.
+                if let Some(dev) = slot.as_ref() {
+                    if let Some(shared) = &dev.uas {
+                        shared.teardown();
+                    }
+                }
                 *slot = None;
                 indices.push(idx);
             }
@@ -1490,6 +2527,11 @@ pub fn unbind_all_msc(controller: u8) {
         let mut g = MSC_DEVICES.lock();
         for (idx, slot) in g.iter_mut().enumerate() {
             if slot.as_ref().is_some_and(|d| d.controller == controller) {
+                if let Some(dev) = slot.as_ref() {
+                    if let Some(shared) = &dev.uas {
+                        shared.teardown();
+                    }
+                }
                 *slot = None;
                 indices.push(idx);
             }
@@ -1674,6 +2716,7 @@ pub fn __insert_msc_for_test(slot_id: u8) -> usize {
         tag: IrqSafeSpinLock::new(1),
         hub_port: None,
         controller: 0,
+        uas: None,
     };
     let idx = insert_device(dev);
     register_msc_block_device(idx);
@@ -1891,6 +2934,7 @@ pub struct UsbMscBlockDevice {
     /// `lba_size` / `capacity`; the request range preflight uses
     /// it to judge which LBA space a request must fit.
     cmd16: bool,
+    ways: DeviceWays,
 }
 
 impl core::fmt::Debug for UsbMscBlockDevice {
@@ -1921,13 +2965,13 @@ impl UsbMscBlockDevice {
             lba_size: dev.lba_bytes,
             capacity: dev.last_lba + 1,
             cmd16: dev.cmd16,
+            ways: DeviceWays::default(),
         })
     }
 
-    /// Snapshot the (controller, device-fields) pair a BOT exchange
-    /// needs, without holding any registry lock across the transfer
-    /// (`flush` and `write_fua` share this helper; `read`/`write`
-    /// build the same snapshot inline). The snapshot is the
+    /// Snapshot the (controller, device-fields) pair an exchange
+    /// needs, without holding any registry lock across the transfer.
+    /// The snapshot is the
     /// identity gate, identical to `read`/`write`: the registry is
     /// consulted before the controller lookup and before the caller
     /// takes the I/O claim — the entry must be live *and* still the
@@ -1938,8 +2982,10 @@ impl UsbMscBlockDevice {
     /// context rides along so the snapshot's transfer funnels can
     /// resume / feed the port (#840). The
     /// snapshot's tag counter restarts at 1 — safe because
-    /// `MscIoClaim` serialises exchanges per device, so the tag
-    /// only has to match the CSW of the exchange in flight.
+    /// `MscIoClaim` serialises BOT exchanges per device, so the tag
+    /// only has to match the CSW of the exchange in flight. A UAS
+    /// snapshot instead clones the shared transport Arc, and its
+    /// tags come from the shared admission state.
     fn transport_snapshot(
         &self,
     ) -> Result<(alloc::sync::Arc<Xhci>, MscDevice), narf_block::BlockIoError> {
@@ -1954,6 +3000,7 @@ impl UsbMscBlockDevice {
             generation,
             hub_port,
             controller,
+            uas,
         ) = {
             let g = MSC_DEVICES.lock();
             let dev = match g.get(self.idx).and_then(|slot| slot.as_ref()) {
@@ -1974,6 +3021,7 @@ impl UsbMscBlockDevice {
                 dev.generation,
                 dev.hub_port,
                 dev.controller,
+                dev.uas.clone(),
             )
         };
         let c = match xhci::controller_by_id(controller) {
@@ -1995,6 +3043,7 @@ impl UsbMscBlockDevice {
                 tag: IrqSafeSpinLock::new(1),
                 hub_port,
                 controller,
+                uas,
             },
         ))
     }
@@ -2019,6 +3068,28 @@ fn sync_bridge<F: core::future::Future>(fut: F) -> F::Output {
     }
 }
 
+/// [`sync_bridge`] for a user's command, which may take as long as the user
+/// says: other tasks run while it does. `between` runs after each look, and
+/// says whether they may run now.
+fn patient_bridge<F: core::future::Future>(fut: F, mut between: impl FnMut() -> bool) -> F::Output {
+    use core::task::{Context, Poll, Waker};
+    let mut fut = core::pin::pin!(fut);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+            return out;
+        }
+        if !between() || !narf_scheduler::cooperative_yield() {
+            // Nothing to give way to, as in a task that binds a device.
+            let mut again = false;
+            narf_scheduler::responsive_spin_until(
+                || core::mem::replace(&mut again, true),
+                narf_time::Deadline::after_ms(1),
+            );
+        }
+    }
+}
+
 /// Per-interface exclusion for one CBW → data → CSW exchange. Two
 /// sync callers on different tasks (the supervisor's partition
 /// scan and a FAT volume on the same stick, say) would otherwise
@@ -2030,33 +3101,95 @@ fn sync_bridge<F: core::future::Future>(fut: F) -> F::Output {
 /// index, two LUNs of one reader could interleave phases on the
 /// wire. Slots past the table are left unserialised.
 const MSC_IO_SLOTS: usize = 256 * xhci::MAX_CONTROLLERS;
-static MSC_IO_BUSY: [core::sync::atomic::AtomicBool; MSC_IO_SLOTS] =
-    [const { core::sync::atomic::AtomicBool::new(false) }; MSC_IO_SLOTS];
+static MSC_IO_BUSY: [AtomicBool; MSC_IO_SLOTS] = [const { AtomicBool::new(false) }; MSC_IO_SLOTS];
+/// While the holder sends a user's command, which may take as long as the user
+/// said: the CPU its task is on, and 1. Such a holder lets other tasks run.
+static MSC_IO_LONG: [AtomicU32; MSC_IO_SLOTS] = [const { AtomicU32::new(0) }; MSC_IO_SLOTS];
+/// How many wait for the interface, not counting the senders of users'
+/// commands.
+static MSC_IO_WAITING: [AtomicU32; MSC_IO_SLOTS] = [const { AtomicU32::new(0) }; MSC_IO_SLOTS];
 /// A holder can be preempted mid-exchange; each of its xHCI waits is bounded
-/// at 250 ms, so a claim that takes longer than this is a dead holder.
+/// at 250 ms, so a claim that takes longer than this is a dead holder, or one
+/// that has to recover a device that does not answer.
 const MSC_IO_CLAIM_MS: u64 = 2_000;
 
 struct MscIoClaim(Option<usize>);
 
+/// This CPU, for [`MSC_IO_LONG`].
+fn cpu_mark() -> u32 {
+    narf_lib::percpu::current_cpu() as u32 + 1
+}
+
+/// Whether a user's command has the interface.
+fn has_long_command(controller: u8, slot_id: u8) -> bool {
+    MSC_IO_LONG
+        .get(usize::from(controller) * 256 + usize::from(slot_id))
+        .is_some_and(|holder| holder.load(Ordering::Acquire) != 0)
+}
+
+/// One of [`MSC_IO_WAITING`].
+struct Waiting(usize);
+
+impl Waiting {
+    fn new(controller: u8, slot_id: u8) -> Option<Self> {
+        let idx = usize::from(controller) * 256 + usize::from(slot_id);
+        MSC_IO_WAITING.get(idx)?.fetch_add(1, Ordering::AcqRel);
+        Some(Self(idx))
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        MSC_IO_WAITING[self.0].fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl MscIoClaim {
-    fn acquire(controller: u8, slot_id: u8) -> Option<Self> {
-        use core::sync::atomic::Ordering;
+    /// Wait for the interface, `patience_ms` at most from when nobody has it
+    /// for a user's command. The senders of those (`yields`) leave it to the
+    /// others for a moment each time it is free.
+    fn acquire(controller: u8, slot_id: u8, patience_ms: u64, yields: bool) -> Option<Self> {
         let idx = usize::from(controller) * 256 + usize::from(slot_id);
         let Some(busy) = MSC_IO_BUSY.get(idx) else {
             return Some(Self(None));
         };
-        let deadline = narf_time::Deadline::after_ms(MSC_IO_CLAIM_MS);
+        let mut deadline = narf_time::Deadline::after_ms(patience_ms);
+        let moment = || narf_time::Deadline::after_ms(5);
+        let mut theirs = moment();
         loop {
-            if busy
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
+            if busy.load(Ordering::Relaxed) {
+                theirs = moment();
+            }
+            let leave =
+                yields && MSC_IO_WAITING[idx].load(Ordering::Acquire) != 0 && !theirs.expired();
+            if !leave
+                && busy
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
             {
                 return Some(Self(Some(idx)));
+            }
+            let yielded = narf_scheduler::cooperative_yield();
+            // A caller that cannot leave its CPU waits in vain for a holder
+            // that would have to run there. (Block requests from tasks wait in
+            // `held_back`, and do not get here meanwhile.)
+            let holder = MSC_IO_LONG[idx].load(Ordering::Acquire);
+            if holder != 0 && (yielded || holder != cpu_mark()) {
+                deadline = narf_time::Deadline::after_ms(patience_ms);
             }
             if deadline.expired() {
                 return None;
             }
-            core::hint::spin_loop();
+            if !yielded {
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    /// Have the others wait until the claim is dropped.
+    fn hold_long(&self) {
+        if let Some(idx) = self.0 {
+            MSC_IO_LONG[idx].store(cpu_mark(), Ordering::Release);
         }
     }
 }
@@ -2064,8 +3197,21 @@ impl MscIoClaim {
 impl Drop for MscIoClaim {
     fn drop(&mut self) {
         if let Some(idx) = self.0 {
-            MSC_IO_BUSY[idx].store(false, core::sync::atomic::Ordering::Release);
+            MSC_IO_LONG[idx].store(0, Ordering::Release);
+            MSC_IO_BUSY[idx].store(false, Ordering::Release);
         }
+    }
+}
+
+/// The I/O claim a block op needs: BOT serialises per slot;
+/// UAS queues by tag, so taking the claim would defeat the
+/// transport — UAS ops run unclaimed (admission is the bound).
+fn io_claim(dev: &MscDevice) -> Option<Option<MscIoClaim>> {
+    if dev.uas.is_some() {
+        Some(None)
+    } else {
+        let _waiting = Waiting::new(dev.controller, dev.slot_id);
+        MscIoClaim::acquire(dev.controller, dev.slot_id, MSC_IO_CLAIM_MS, false).map(Some)
     }
 }
 
@@ -2115,6 +3261,21 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
     fn capacity(&self) -> u64 {
         self.capacity
     }
+    /// While a user's command has the interface.
+    fn held_back(&self) -> Option<narf_block::registry::HeldBack> {
+        let (_, dev) = self.transport_snapshot().ok()?;
+        let (controller, slot_id) = (dev.controller, dev.slot_id);
+        if !has_long_command(controller, slot_id) {
+            return None;
+        }
+        let waiting = Waiting::new(controller, slot_id);
+        Some(alloc::boxed::Box::pin(async move {
+            let _waiting = waiting;
+            while has_long_command(controller, slot_id) {
+                narf_time::sleep_ms(1).await;
+            }
+        }))
+    }
     /// USB enclosures and bridges carry volatile write caches, and
     /// this device now performs both advertised operations for
     /// real: `flush` issues SYNCHRONIZE CACHE(10) and `write_fua`
@@ -2137,8 +3298,7 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
     /// as an error, never as success (#829).
     fn flush(&self) -> Result<(), narf_block::BlockIoError> {
         let (c, dev_snapshot) = self.transport_snapshot()?;
-        let Some(_claim) = MscIoClaim::acquire(dev_snapshot.controller, dev_snapshot.slot_id)
-        else {
+        let Some(_claim) = io_claim(&dev_snapshot) else {
             return Err(narf_block::BlockIoError::DriverError);
         };
         let result = sync_bridge(async { dev_snapshot.synchronize_cache(&*c).await });
@@ -2173,8 +3333,7 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
             return Err(narf_block::BlockIoError::BufferTooSmall);
         }
         let (c, dev_snapshot) = self.transport_snapshot()?;
-        let Some(_claim) = MscIoClaim::acquire(dev_snapshot.controller, dev_snapshot.slot_id)
-        else {
+        let Some(_claim) = io_claim(&dev_snapshot) else {
             return Err(narf_block::BlockIoError::DriverError);
         };
         sync_bridge(async {
@@ -2204,70 +3363,11 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
         if out.len() < expected {
             return Err(narf_block::BlockIoError::BufferTooSmall);
         }
-        // Snapshot the device handle outside the registry locks so
-        // we can drive the async read_blocks via `sync_bridge`
-        // without holding any IrqSafeSpinLock across the .await
-        // (see `sync_bridge` for the in-poll callers). The snapshot
-        // is the identity gate, and it runs before the I/O claim is
-        // taken: the entry must be live *and* still the bind this
-        // adapter was built from (generation match). A tombstone
-        // or a generation mismatch — the index was reused by a
-        // replugged disk — fails DeviceRemoved without issuing
-        // anything against the current occupant. The hub context
-        // rides along so the snapshot's transfer funnels can
-        // resume / feed the port (#840).
-        let (
-            slot_id,
-            bulk_in_dci,
-            bulk_out_dci,
-            lun,
-            interface,
-            lba_bytes,
-            cmd16,
-            generation,
-            hub_port,
-            controller,
-        ) = {
-            let g = MSC_DEVICES.lock();
-            let dev = match g.get(self.idx).and_then(|slot| slot.as_ref()) {
-                Some(d) => d,
-                None => return Err(narf_block::BlockIoError::DeviceRemoved),
-            };
-            if dev.generation != self.generation {
-                return Err(narf_block::BlockIoError::DeviceRemoved);
-            }
-            (
-                dev.slot_id,
-                dev.bulk_in,
-                dev.bulk_out,
-                dev.lun,
-                dev.interface,
-                dev.lba_bytes,
-                dev.cmd16,
-                dev.generation,
-                dev.hub_port,
-                dev.controller,
-            )
-        };
-        let c = match xhci::controller_by_id(controller) {
-            Some(c) => c,
-            None => return Err(narf_block::BlockIoError::DeviceRemoved),
-        };
-        let dev_snapshot = MscDevice {
-            slot_id,
-            bulk_in: bulk_in_dci,
-            bulk_out: bulk_out_dci,
-            lun,
-            interface,
-            lba_bytes,
-            last_lba: 0,
-            cmd16,
-            generation,
-            tag: IrqSafeSpinLock::new(1),
-            hub_port,
-            controller,
-        };
-        let Some(_claim) = MscIoClaim::acquire(controller, slot_id) else {
+        // Snapshot (identity gate) before the I/O claim; UAS
+        // snapshots carry the shared transport and skip the
+        // serialising claim so commands queue by tag (#833).
+        let (c, dev_snapshot) = self.transport_snapshot()?;
+        let Some(_claim) = io_claim(&dev_snapshot) else {
             return Err(narf_block::BlockIoError::DriverError);
         };
         sync_bridge(async {
@@ -2293,64 +3393,9 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
         if data.len() < expected {
             return Err(narf_block::BlockIoError::BufferTooSmall);
         }
-        // Identity gate, identical to `read`: snapshot the live
-        // entry and compare bind generations before the I/O claim
-        // is taken, so a stale adapter never issues a write against
-        // the disk that reused its index after a replug. The hub
-        // context rides along so the snapshot's transfer funnels
-        // can resume / feed the port (#840).
-        let (
-            slot_id,
-            bulk_in_dci,
-            bulk_out_dci,
-            lun,
-            interface,
-            lba_bytes,
-            cmd16,
-            generation,
-            hub_port,
-            controller,
-        ) = {
-            let g = MSC_DEVICES.lock();
-            let dev = match g.get(self.idx).and_then(|slot| slot.as_ref()) {
-                Some(d) => d,
-                None => return Err(narf_block::BlockIoError::DeviceRemoved),
-            };
-            if dev.generation != self.generation {
-                return Err(narf_block::BlockIoError::DeviceRemoved);
-            }
-            (
-                dev.slot_id,
-                dev.bulk_in,
-                dev.bulk_out,
-                dev.lun,
-                dev.interface,
-                dev.lba_bytes,
-                dev.cmd16,
-                dev.generation,
-                dev.hub_port,
-                dev.controller,
-            )
-        };
-        let c = match xhci::controller_by_id(controller) {
-            Some(c) => c,
-            None => return Err(narf_block::BlockIoError::DeviceRemoved),
-        };
-        let dev_snapshot = MscDevice {
-            slot_id,
-            bulk_in: bulk_in_dci,
-            bulk_out: bulk_out_dci,
-            lun,
-            interface,
-            lba_bytes,
-            last_lba: 0,
-            cmd16,
-            generation,
-            tag: IrqSafeSpinLock::new(1),
-            hub_port,
-            controller,
-        };
-        let Some(_claim) = MscIoClaim::acquire(controller, slot_id) else {
+        // Identity gate + claim, identical to `read`.
+        let (c, dev_snapshot) = self.transport_snapshot()?;
+        let Some(_claim) = io_claim(&dev_snapshot) else {
             return Err(narf_block::BlockIoError::DriverError);
         };
         sync_bridge(async {
@@ -2419,6 +3464,7 @@ mod block_tests {
             lba_size: 512,
             capacity: u64::MAX,
             cmd16: false,
+            ways: DeviceWays::default(),
         };
         // The first LBA fits WRITE(10), but the final one does not. Refuse
         // the whole request before looking up transport or taking a claim.

@@ -16,6 +16,7 @@ path = "src/lib.rs"
 
 [features]
 default = ["builtin"]
+kernel-test = []
 builtin = [
     "dep:narf-drivers-net-core", "dep:narf-arch", "dep:narf-bus",
     "dep:narf-capabilities", "dep:narf-console", "dep:narf-driver-runtime",

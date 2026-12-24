@@ -1132,6 +1132,26 @@ dead. RSS/multi-queue, offloads, VLAN, MTU changes, SR-IOV, DCB, PTP and PM
 are built-in only. The module is licensed GPL-2.0-only because it compiles
 GPL-2.0-only built-in files.
 
+### e100 (Intel 8255x)
+
+`narf-drivers-net-e100` exposes `register()`; the facade registers it as the
+`e100` initcall before `e1000`. It is a derived work of Linux v6.8 `e100.c`
+and binds the 42 ids of its `e100_id_table`. Transmits, configuration,
+station address and multicast lists are command blocks in one ring of 128;
+the newest block carries the suspend bit. Receive uses 256 frame
+descriptors with the buffer behind each; a receiver that ran out of them is
+restarted from the first free one. Interrupts are INTx through
+`narf_power::pci_intx`; receive runs from the network pumps, NAPI-style, with
+the chip's interrupts masked while work remains, and a two-second watchdog
+follows the PHY, collects the hardware counters, adapts the inter-frame
+spacing, restarts the transmitter after a lost interrupt and starts the
+device again when a restart failed. `NicControl`
+gives `ethtool` link settings, registers, the EEPROM (read and write, magic
+0x1234), 31 statistics, the self-test, LED blinking and Wake-on-LAN (magic
+packet). A function that reads as all-ones is treated as gone. Suspend and
+shutdown stop the device and arm wake-up; resume restores configuration
+space and restarts what was running.
+
 ### Wired module bring-up (RTL8139)
 
 `narf-drivers-net-rtl8139` exposes `register() -> i32` and, under
@@ -1283,6 +1303,25 @@ the Linux sources followed and the validation limits are in
 [`mlx5.md`](./mlx5.md) §10. Host KABI-model coverage is
 `src/module_tests.rs`; the `modules/e2e/wired` kernel smoke loads the
 real `.ko`, checks its match rows and probe rejection, and unloads it.
+
+### mlx5 kTLS offload (built-in, model-tested)
+
+`narf_drivers_net_mlx5::mlx5::ktls` is the built-in driver's
+`narf_net::ktls::device::TlsDevOps` (Linux `en_accel/ktls*.c`):
+`KtlsCaps::decode(cmd_hca_cap, tls_cap)` (`tls_tx`, `tls_rx`,
+`log_max_dek`, `general_obj_types`, `MLX5_CAP_TLS` cipher bits;
+`is_ktls_device`, `type_check`), `Mlx5Ktls::new(hw, KtlsRes, caps)` and
+`build_netdev(name)` (ops plus `tls-hw-tx-offload` on and
+`tls-hw-rx-offload` offered off), `handle_rx_cqe(ctx, tls_offload, seq,
+len)` and `get_psv_completion` for the RX completion path, `KtlsStats`
+(`ethtool -S` names), and the command / WQE encoders (`create_dek_in`,
+`create_tis_in`, `create_tir_in`, `static_params_wqe`,
+`progress_params_wqe`, `get_psv_wqe`, `dump_wqe`, `send_wqe`,
+`StaticParams`, `ProgressParams`, `Ctrl`). The device is reached through
+the `KtlsHw` trait (`exec` a command, `post` a WQE on the TX SQ or async
+ICOSQ); the live datapath does not implement it yet, so the offload is
+**model-tested only** (`src/mlx5/ktls_model.rs`, tests in
+`drivers/net/mlx5/ktls`). Details in [`mlx5.md`](./mlx5.md) §11.
 
 ## 4. Invariants & safety properties
 

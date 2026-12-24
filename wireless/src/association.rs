@@ -90,6 +90,43 @@ pub enum SecurityMode {
     },
 }
 
+/// WPS vendor element identity (Linux
+/// `include/linux/ieee80211.h`: `WLAN_OUI_MICROSOFT`
+/// `0x0050f2`, `WLAN_OUI_TYPE_MICROSOFT_WPS` 4): element
+/// 221, OUI `00:50:F2`, type 4 (issue #2987).
+pub const WPS_IE_OUI: [u8; 3] = [0x00, 0x50, 0xf2];
+/// WPS vendor element type byte (see [`WPS_IE_OUI`]).
+pub const WPS_IE_TYPE: u8 = 4;
+
+/// Build a station WPS information element around `body`
+/// (the supplicant-built WPS attributes): `221, len, OUI,
+/// type, body`. `None` when the body cannot fit the
+/// one-byte element length — never a truncated element.
+pub fn wps_ie(body: &[u8]) -> Option<Vec<u8>> {
+    let len = body.len().checked_add(4)?;
+    if len > u8::MAX as usize {
+        return None;
+    }
+    let mut ie = Vec::with_capacity(len + 2);
+    ie.push(221);
+    ie.push(len as u8);
+    ie.extend_from_slice(&WPS_IE_OUI);
+    ie.push(WPS_IE_TYPE);
+    ie.extend_from_slice(body);
+    Some(ie)
+}
+
+/// Whether `ie` is a WPS vendor element (see [`wps_ie`]):
+/// exact element id, declared length covering the bytes
+/// present, OUI and type all matching.
+pub fn is_wps_ie(ie: &[u8]) -> bool {
+    ie.len() >= 6
+        && ie[0] == 221
+        && ie[1] as usize == ie.len() - 2
+        && ie[2..5] == WPS_IE_OUI
+        && ie[5] == WPS_IE_TYPE
+}
+
 impl SecurityMode {
     /// WPA2-Personal (PSK) only.
     pub fn is_wpa2(self) -> bool {

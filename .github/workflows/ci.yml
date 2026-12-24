@@ -8,8 +8,14 @@ on:
   # Nightly + on-demand runs so the non-blocking task-#87 repro job can keep
   # trying to catch the rare SMP migration #UD with a decodable core, without
   # taxing every push (it is gated to these events — see the job's `if:`).
+  #
+  # The second daily run is the full matrix without the nightly-only extras.
+  # PRs run only the checks their diff can affect directly, and a push to
+  # `main` cancels the run before it, so on a busy day these two are the
+  # runs that are sure to finish the whole suite.
   schedule:
     - cron: "0 6 * * *"
+    - cron: "0 18 * * *"
   workflow_dispatch: {}
 
 # A newer PR revision or main tip supersedes queued/running work for the
@@ -17,10 +23,10 @@ on:
 # intermediate pushes (69/75 completed push runs cancelled in the #3806
 # sample, mostly while pending), so a stale *running* main run only burns
 # runners that could be judging the live tip -- cancel it too.
-# schedule/workflow_dispatch keep cancel-in-progress false: a nightly or
-# manual run does not itself cancel in-progress work.
+# schedule/workflow_dispatch get a group of their own: they used to share
+# main's, where the next push cancelled them (the 2026-12-22 nightly was).
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '-full' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 env:
@@ -44,6 +50,10 @@ env:
   # Kernel-test and boot-smoke still capture serial for marker parsing, but
   # relay it live so a long guest run has visible forward progress in Actions.
   XTASK_QEMU_SERIAL_TEE: "1"
+  # Fail a kernel-test guest that stops printing, even with QEMU at 100%
+  # CPU. The longest silence of a passing smoke is about 5 min (btrfs), so
+  # this is twice that; steps with a shorter cap of their own hit that first.
+  XTASK_QEMU_SILENCE_SECS: "600"
 
 # ── Test tiers (trackers #3794/#3806) ─────────────────────────────
 # Daniel, 2026-12-14: "sometimes the jobs time out and we may not
@@ -52,17 +62,22 @@ env:
 # gate named RUN or SKIPPED — a skipped gate is not a pass, and
 # the summary says so in those words so the watch never flips a
 # PR ready on a gate that did not execute.
-#   pull_request      lint (fmt + clippy) + affected kernel-test
-#                     groups + affected boot-smoke arch(es) + the
-#                     affected musl/net/feature jobs. musl
-#                     linux-compat is excluded (31/31 timeouts in
-#                     the #3806 sample); KASAN/stress/task87 skip.
+#   pull_request      lint (fmt + clippy, both arches) + host tests +
+#                     kernel tests of the changed crates and their
+#                     direct dependents + one plain boot + the jobs
+#                     whose own crates changed. x86_64 boots; aarch64
+#                     joins for architecture-specific code, and
+#                     boots alone for a diff inside its directories. Tests further along the dependency graph
+#                     run on main. musl linux-compat is excluded
+#                     (31/31 timeouts in the #3806 sample);
+#                     KASAN/stress/task87 skip.
 #   push (main)       full matrix on the latest tip only: a newer
 #                     push cancels the stale running main run
 #                     (concurrency above), so main never spends
 #                     runners judging a superseded tip.
-#   schedule/manual   full matrix + stress-ng KASAN + task87 repro
-#                     + musl linux-compat (nightly tier).
+#   schedule/manual   full matrix + musl linux-compat, twice a day and
+#                     never cancelled by a push. The 06:00 and manual
+#                     runs add stress-ng KASAN + task87 repro.
 # A `ci-full` label forces the full matrix on a PR. Kernel-test
 # fan-out (L1(b)/L2): `kernel-test-build` builds the kernel-test
 # image once per arch, `kernel-test-groups` boots one matrix job
@@ -83,11 +98,18 @@ env:
 # disk-full fix (#3745) lands and durations drop. build-module 30->20m
 # (p90 ~7m, max 7.3m), musl-build 45->40m (p90 21.4m, max 22.9m) and
 # net-smoke 45->40m (p90 27.6m, max 28.5m) keep cold-cache slack.
-# Kernel-test fan-out caps (L2): build 60m/arch (aarch64 build
-# measured ~43m), group 40m (longest group guest ~15m + download
+# Kernel-test fan-out caps (L2): build 90m/arch (29-50m with a partly
+# filled compiler cache; one x86_64 build ran past the old 60m cap, and
+# without the image no kernel test group can run), group 40m (longest
+# group guest ~15m + download
 # and fixture staging), aggregate 75m (only the phase-2 divergence
-# path builds), config shards 90m (unchanged cap; three feature
-# variants still build there), kernel-test-gpu 45m on the shared
+# path builds), config shards 75m (prebuilt-image guards only; the
+# three own-build feature variants moved to the parallel
+# kernel-test-shard-* jobs, 75m/job -- a variant build is a
+# full frame recompile, ~35-40m on GHA, so the old serial job's
+# 15-20m step caps killed native-ring/user-mode/apic-gapped during
+# compilation, before QEMU ever launched), kernel-test-gpu 45m
+# on the shared
 # artifact (was 75m build-bound). musl-demo 30m (linux-compat tiering is the
 # fix, not a shorter cap), task87-repro 75m and stress-ng-kasan 90m
 # (nightly-only, non-blocking, no executed sample to size from).
@@ -122,6 +144,7 @@ jobs:
       module_crates: ${{ steps.affected.outputs.module_crates }}
       run_clippy: ${{ steps.affected.outputs.run_clippy }}
       clippy_arches: ${{ steps.affected.outputs.clippy_arches }}
+      test_arches: ${{ steps.affected.outputs.test_arches }}
       clippy_crates: ${{ steps.affected.outputs.clippy_crates }}
       host_clippy_crates: ${{ steps.affected.outputs.host_clippy_crates }}
       run_uefi: ${{ steps.affected.outputs.run_uefi }}
@@ -131,6 +154,15 @@ jobs:
       run_second_nic: ${{ steps.affected.outputs.run_second_nic }}
       run_user_mode: ${{ steps.affected.outputs.run_user_mode }}
       run_boot_smoke: ${{ steps.affected.outputs.run_boot_smoke }}
+      run_firmware_boot: ${{ steps.affected.outputs.run_firmware_boot }}
+      run_raspi4b: ${{ steps.affected.outputs.run_raspi4b }}
+      run_encrypted_root: ${{ steps.affected.outputs.run_encrypted_root }}
+      run_absent_nvme: ${{ steps.affected.outputs.run_absent_nvme }}
+      run_release_smoke: ${{ steps.affected.outputs.run_release_smoke }}
+      run_build_module: ${{ steps.affected.outputs.run_build_module }}
+      run_native_ring: ${{ steps.affected.outputs.run_native_ring }}
+      run_btrfs_host: ${{ steps.affected.outputs.run_btrfs_host }}
+      run_packaging: ${{ steps.affected.outputs.run_packaging }}
       run_kernel_test: ${{ steps.affected.outputs.run_kernel_test }}
       run_gpu_tests: ${{ steps.affected.outputs.run_gpu_tests }}
       run_musl_demo: ${{ steps.affected.outputs.run_musl_demo }}
@@ -171,7 +203,7 @@ jobs:
       # where cargo-narf is already built, instead of paying a
       # separate plan job wave. Fail loudly on malformed output
       # (the musl-build silent-zero-jobs lesson): a full run must
-      # produce the 9 fixed groups; an affected run may legitimately
+      # produce every fixed group; an affected run may legitimately
       # produce [] when every affected tag is GPU-excluded, and the
       # tier summary below names that as skipped, not passed.
       - name: Enumerate kernel-test groups
@@ -199,6 +231,7 @@ jobs:
         if: always()
         env:
           CI_EVENT: ${{ github.event_name }}
+          CI_CRON: ${{ github.event.schedule }}
           FULL: ${{ steps.affected.outputs.full }}
           DOCS_ONLY: ${{ steps.affected.outputs.docs_only }}
           MODULE_ONLY: ${{ steps.affected.outputs.module_only }}
@@ -208,14 +241,32 @@ jobs:
           RUN_GPU: ${{ steps.affected.outputs.run_gpu_tests }}
           RUN_MUSL: ${{ steps.affected.outputs.run_musl_demo }}
           RUN_NET: ${{ steps.affected.outputs.run_net_smoke }}
+          RUN_FIRMWARE_BOOT: ${{ steps.affected.outputs.run_firmware_boot }}
+          RUN_RASPI4B: ${{ steps.affected.outputs.run_raspi4b }}
+          RUN_ENCRYPTED_ROOT: ${{ steps.affected.outputs.run_encrypted_root }}
+          RUN_ABSENT_NVME: ${{ steps.affected.outputs.run_absent_nvme }}
+          RUN_BTRFS_HOST: ${{ steps.affected.outputs.run_btrfs_host }}
+          RUN_PACKAGING: ${{ steps.affected.outputs.run_packaging }}
+          RUN_UEFI: ${{ steps.affected.outputs.run_uefi }}
+          RUN_FEATURE_MATRIX: ${{ steps.affected.outputs.run_feature_matrix }}
+          RUN_VIRTIO_MMIO: ${{ steps.affected.outputs.run_virtio_mmio }}
+          RUN_LARGE_MEMORY: ${{ steps.affected.outputs.run_large_memory }}
+          RUN_XAPIC: ${{ steps.affected.outputs.run_xapic }}
+          RUN_SECOND_NIC: ${{ steps.affected.outputs.run_second_nic }}
+          RUN_RELEASE_SMOKE: ${{ steps.affected.outputs.run_release_smoke }}
+          RUN_BUILD_MODULE: ${{ steps.affected.outputs.run_build_module }}
+          RUN_NATIVE_RING: ${{ steps.affected.outputs.run_native_ring }}
+          RUN_USER_MODE: ${{ steps.affected.outputs.run_user_mode }}
+          TEST_ARCHES: ${{ steps.affected.outputs.test_arches }}
+          MODULE_CRATES: ${{ steps.affected.outputs.module_crates }}
           SUBSYSTEMS: ${{ steps.affected.outputs.subsystems }}
-          GROUPS: ${{ steps.groups.outputs.groups }}
+          TEST_GROUPS: ${{ steps.groups.outputs.groups }}
         run: |
           set -uo pipefail
           case "$CI_EVENT" in
-            pull_request) tier="PR (lint + affected kernel-test/boot-smoke)" ;;
+            pull_request) tier="PR (changed crates + direct dependents)" ;;
             push) tier="main (full matrix, latest tip only; stale main cancelled)" ;;
-            schedule) tier="nightly (full + KASAN/stress + musl linux-compat)" ;;
+            schedule) tier="scheduled (full + musl linux-compat; KASAN/stress at 06:00)" ;;
             workflow_dispatch) tier="manual (full + KASAN/stress + musl linux-compat)" ;;
             *) tier="$CI_EVENT" ;;
           esac
@@ -231,21 +282,41 @@ jobs:
             echo "|---|---|"
             echo "| cargo fmt --check | RUN |"
             gate "clippy-kernel" "$RUN_CLIPPY"
+            gate "build-module" "$RUN_BUILD_MODULE"
             gate "boot-smoke" "$RUN_BOOT_SMOKE"
+            gate "boot-smoke firmware/packaging legs" "$RUN_FIRMWARE_BOOT"
+            gate "boot-smoke Raspberry Pi 4 (aarch64)" "$RUN_RASPI4B"
+            gate "boot-smoke encrypted root" "$RUN_ENCRYPTED_ROOT"
+            gate "boot-smoke without an NVMe controller" "$RUN_ABSENT_NVME"
+            gate "release-config boot-smoke" "$RUN_RELEASE_SMOKE"
+            gate "packaging" "$RUN_PACKAGING"
+            gate "uefi-loader" "$RUN_UEFI"
+            gate "btrfs-host" "$RUN_BTRFS_HOST"
+            gate "feature-check" "$RUN_FEATURE_MATRIX"
             gate "kernel-test" "$RUN_KERNEL_TEST"
+            gate "kernel-test native-ring shard" "$RUN_NATIVE_RING"
+            gate "kernel-test user-mode shard" "$RUN_USER_MODE"
+            gate "xAPIC boot + apic-gapped shard" "$RUN_XAPIC"
+            gate "kernel-test large-memory shard" "$RUN_LARGE_MEMORY"
+            gate "kernel-test second-NIC shard" "$RUN_SECOND_NIC"
+            gate "kernel-test virtio-mmio shard (aarch64)" "$RUN_VIRTIO_MMIO"
             gate "kernel-test (gpu)" "$RUN_GPU"
             gate "musl-demo" "$RUN_MUSL"
             gate "net-smoke" "$RUN_NET"
-            if [ "$CI_EVENT" = "schedule" ] || [ "$CI_EVENT" = "workflow_dispatch" ]; then
+            if [ "$CI_CRON" = "0 6 * * *" ] || [ "$CI_EVENT" = "workflow_dispatch" ]; then
               echo "| stress-ng KASAN + task87 repro | RUN (nightly tier) |"
             else
               echo "| stress-ng KASAN + task87 repro | SKIPPED (nightly tier only — not a pass) |"
             fi
             echo ""
+            echo "booted architectures: $TEST_ARCHES"
+            echo ""
+            echo "modules built: $MODULE_CRATES (empty with build-module RUN means all)"
+            echo ""
             echo "kernel-test subsystems: ${SUBSYSTEMS:-<full suite>}"
             echo ""
-            echo "kernel-test groups: $GROUPS"
-            if [ "$RUN_KERNEL_TEST" = "true" ] && [ "$GROUPS" = "[]" ]; then
+            echo "kernel-test groups: $TEST_GROUPS"
+            if [ "$RUN_KERNEL_TEST" = "true" ] && [ "$TEST_GROUPS" = "[]" ]; then
               echo ""
               echo "Primary kernel-test groups are SKIPPED: every affected tag is excluded to the GPU job. That is not a primary kernel-test pass."
             fi
@@ -281,10 +352,42 @@ jobs:
       - name: Host unit-test gate
         run: cargo narf test host-test
 
+  # verification/btrfs-host: the host-side crash-cut harness (btrfs
+  # check oracle) existed but no CI job ran it (#3611), so a btrfs
+  # change could break crash consistency while every gate stayed
+  # green. Reduced root scenario (1 seed, 1000 ops, 16 crash cuts)
+  # when the harness or a crate it depends on directly changed, or on
+  # a full run;
+  # the full scenario set stays a local/nightly-scale run.
+  btrfs-host:
+    name: btrfs-host crash harness (root, reduced)
+    needs: [changes, lint-gate]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_btrfs_host == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Rust + shared compiler cache
+        uses: ./.github/actions/setup-rust-cache
+
+      - name: Install btrfs-progs (mkfs.btrfs / btrfs check oracle)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends btrfs-progs
+          # The restore oracle runs `btrfs restore -m` as root of a
+          # user namespace (`unshare --map-auto --map-root-user`) and
+          # chowns to the image owners; without a subuid/subgid range
+          # for the runner user that chown is EPERM (ci 50408003439).
+          echo "runner:100000:65536" | sudo tee -a /etc/subuid /etc/subgid
+
+      - name: btrfs-host root scenario with crash cuts
+        run: cargo narf smoke btrfs-host-rw --scenario root --seeds 1 --ops 1000 --cuts 16
+
   packaging:
     name: native package and UEFI layout tests
     needs: [changes, lint-gate]
-    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.module_only != 'true' }}
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_packaging == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -300,42 +403,53 @@ jobs:
   # The eight wifi family crates (ath9k, ath10k, ath11k, iwlwifi, mt76,
   # brcm, rtw, rtl) are dual-build: `builtin` (default) links them into
   # the kernel, `module` builds them as a loadable `.ko` against the
-  # KABI (see `cargo narf build build-module`). The rtw88-USB `.ko` already
-  # carries a real datapath (PRs #2327/#2337/#2338) and every other
-  # family crate builds a registration-only `.ko` — but no CI job ever
-  # built any of them, so a break in the module configuration (a
+  # KABI (see `cargo narf build build-module`). The family crates carry
+  # the same driver in the `.ko` as built in (netif bridge + `WIFI` host
+  # exports); only the rtw `.ko` is partial — real datapath for rtw88-USB
+  # (PRs #2327/#2337/#2338), registration-only for its PCIe ids. But no CI
+  # job ever built any of them, so a break in the module configuration (a
   # `builtin`-only dep leaking into `module`, a missing `narf_driver!`
   # entry) would ship silently until a human built one locally. This job
   # builds all eight `.ko` outputs on both kernel arches and fails if
   # any build — or the `nm -u` KSYMTAB gate inside `build-module` — fails.
-  # The same applies to the twenty-one dual-build crates with real
-  # `.ko` datapaths outside wifi (aqc1xx, atheros, e1000, forcedeth, i40e, igb,
-  # igc, ixgbe, mlx5, realtek, rtl8139, tg3, vmxnet3, CP210x, FTDI, CH341,
-  # PL2303, USB mass storage, NVMe, virtio-blk, System76 keyboard
-  # backlight), built
-  # by the second step below (issue #2860).
+  # The same applies to the fifty-one dual-build crates outside wifi
+  # (aqc1xx, atheros, e1000, forcedeth, i40e, igb, igc, ixgbe, mlx4,
+  # mlx5, realtek, rtl8139, tg3, vmxnet3, genet, ax88179, CDC-ACM,
+  # CDC-ECM, CDC-NCM, RNDIS, r8152, CP210x, FTDI, CH341, PL2303,
+  # USB mass storage, HDA, ACP,
+  # CDC-MBIM, Thunderbolt, UVC webcams, NVMe, AHCI, RTSX, SDHCI,
+  # virtio-blk, VMD, btintel-pcie, btusb, System76 keyboard
+  # backlight, ThinkPad LEDs, ACPI input, Samsung hotkey, ThinkPad
+  # hotkey, bcm2835 aux-clk/PWM/I2S, bcm2835 mini-UART, ext4, minix,
+  # plus the three refusal-only net crates bnxt,
+  # cxgb4 and enic built as an E0433 guard), built by the
+  # net/usb/audio/wwan/video/storage/bluetooth/platform/serial/fs
+  # step below (issue #2860; #3944), plus the four GPU/display crates, the eight
+  # LED trigger modules and two LED drivers, the three sound crates, and
+  # the x86_64-only Intel NPU module (`narf-accel`) and the AMD CCP
+  # crypto module in their own steps below.
   #
-  # Gated on the lint gate like every other test job, and skipped on a
-  # docs-only diff (`docs_only`): fifty-one `.ko` builds per arch is the
-  # most expensive unconditional work in the workflow, and a
-  # documentation change cannot break it. The job builds `.ko` outputs
-  # only; it uploads no artifacts.
+  # Gated on the lint gate like every other test job, and skipped when no
+  # `.ko` compiles a changed crate (`run_build_module`): seventy-eight `.ko` builds on x86_64
+  # (seventy-seven on aarch64) is a lot of work for a change none of
+  # them can see. The job
+  # builds `.ko` outputs only; it uploads no artifacts.
   build-module:
     name: build-module / .ko / ${{ matrix.arch }}
     needs: [changes, lint-gate]
-    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_build_module == 'true' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         arch: [x86_64, aarch64]
     timeout-minutes: 20
-    # On a module-only diff, `cargo narf build build-module` skips every
-    # crate the diff did not change (`CI_BUILD_MODULE_CRATES`, the
-    # planner's `module_crates`), so only the touched `.ko`s build. Empty
-    # on every other run: every `.ko` below builds.
+    # `cargo narf build build-module` skips every crate that is not in
+    # `CI_BUILD_MODULE_CRATES`: the planner's `module_crates`, the `.ko`s
+    # whose module build compiles a changed crate. Empty builds them all
+    # (full runs, KABI and build-tool changes).
     env:
-      CI_BUILD_MODULE_CRATES: ${{ needs.changes.outputs.module_only == 'true' && needs.changes.outputs.module_crates || '' }}
+      CI_BUILD_MODULE_CRATES: ${{ needs.changes.outputs.module_crates != '[]' && needs.changes.outputs.module_crates || '' }}
     steps:
       - uses: actions/checkout@v5
 
@@ -365,22 +479,6 @@ jobs:
               --package "$pkg" --no-default-features --features module
           done
 
-      # The dual-build crates with real `.ko` datapaths
-      # outside wifi (issue #2860, #3944 lane 7): aqc1xx + atheros + e1000 +
-      # forcedeth + i40e + igb + igc + ixgbe + realtek + rtl8139 + tg3 +
-      # vmxnet3 (net), CP210x + FTDI + CH341 + PL2303 + USB mass storage
-      # (usb), CDC-MBIM (wwan), Thunderbolt NHI ring 0, UVC webcams
-      # (video), NVMe and virtio-blk + VMD child-bus (storage), System76 keyboard
-      # backlight (platform). Plus three refusal-only net crates
-      # (bnxt + cxgb4 + enic): probe still declines in both builds
-      # (datapath programmes #3948/#3949/#3950, slice-1 wire formats
-      # landed, transport not yet wired), built here purely as the
-      # E0433-class guard that their `module` configuration still
-      # compiles and passes the KSYMTAB gate (tracker #3944 lane 2).
-      # Same invocation as the wifi step; the `nm -u` KSYMTAB gate inside
-      # `build-module` is crate-agnostic (it reads the allowed set from
-      # `modules/src/kabi.rs` at build time), so no xtask change is needed
-      # to cover them.
       # The GPU/display dual-build crates (#1027): amdgpu and intel
       # registration wrappers over the facade identity tables, nvidia,
       # and bochs-display. Registration-only today (the GPU datapath
@@ -400,10 +498,30 @@ jobs:
               --package "$pkg" --no-default-features --features module
           done
 
-      # HDA + ACP audio (#3758) ride this loop as registration-only
-      # `.ko`s (probe `-ENOSYS` until the PCM+mixer KABI, #3962) — the
-      # same E0433 guard as the GPU/display step above.
-      - name: Build net/usb/audio/video/storage crates as .ko
+      # The fifty-one dual-build crates outside wifi (issue #2860;
+      # #3944 lanes 1, 2 and 7): aqc1xx + atheros + e1000 + forcedeth +
+      # i40e + igb + igc + ixgbe + mlx4 + mlx5 + realtek + rtl8139 + tg3 +
+      # vmxnet3 + genet (net), ax88179 + CDC-ACM + CDC-ECM + CDC-NCM +
+      # RNDIS + r8152 + CP210x + FTDI + CH341 + PL2303 + USB mass
+      # storage (usb), HDA + ACP
+      # (audio; registration-only `.ko`s, probe `-ENOSYS` until the
+      # PCM+mixer KABI, #3962 — the same E0433 guard as the GPU/display
+      # step above, #3758), CDC-MBIM (wwan), Thunderbolt NHI ring 0, UVC
+      # webcams (video), NVMe + AHCI + RTSX + SDHCI + virtio-blk + VMD
+      # child-bus (storage), btintel-pcie + btusb (bluetooth), System76
+      # keyboard backlight + ThinkPad LEDs + ACPI input + Samsung
+      # hotkey + ThinkPad hotkey + bcm2835 aux-clk/PWM/I2S (platform),
+      # bcm2835 mini-UART (serial), ext4 + minix (fs). Plus
+      # three refusal-only net crates (bnxt + cxgb4 + enic): probe still
+      # declines in both builds (datapath programmes #3948/#3949/#3950,
+      # slice-1 wire formats landed, transport not yet wired), built
+      # here purely as the E0433-class guard that their `module`
+      # configuration still compiles and passes the KSYMTAB gate
+      # (tracker #3944 lane 2). Same invocation as the wifi step; the
+      # `nm -u` KSYMTAB gate inside `build-module` is crate-agnostic
+      # (it reads the allowed set from `modules/src/kabi.rs` at build
+      # time), so no xtask change is needed to cover them.
+      - name: Build net/usb/audio/wwan/video/storage/bluetooth/platform/serial/fs crates as .ko
         run: |
           set -euo pipefail
           for pkg in \
@@ -418,11 +536,17 @@ jobs:
             narf-drivers-net-igb \
             narf-drivers-net-igc \
             narf-drivers-net-ixgbe \
+            narf-drivers-net-mlx4 \
             narf-drivers-net-mlx5 \
             narf-drivers-net-realtek \
             narf-drivers-net-rtl8139 \
             narf-drivers-net-tg3 \
             narf-drivers-net-vmxnet3 \
+            narf-drivers-net-genet \
+            narf-drivers-platform-bcm2835-aux-clk \
+            narf-drivers-platform-bcm2835-pwm \
+            narf-drivers-platform-bcm2835-i2s \
+            narf-drivers-serial-bcm2835-aux-uart \
             narf-drivers-usb-ax88179 \
             narf-drivers-usb-cdc-acm \
             narf-drivers-usb-cdc-ecm \
@@ -435,6 +559,8 @@ jobs:
             narf-drivers-fs-ext4 \
             narf-drivers-audio-hda \
             narf-drivers-audio-acp \
+            narf-drivers-usb-cdc-ncm \
+            narf-drivers-usb-rndis \
             narf-drivers-video-uvcvideo \
             narf-drivers-wwan-cdc-mbim \
             narf-drivers-thunderbolt \
@@ -443,11 +569,17 @@ jobs:
             narf-drivers-storage-rtsx \
             narf-drivers-storage-sdhci \
             narf-drivers-virtio-blk \
+            narf-drivers-bluetooth-btintel-pcie \
+            narf-drivers-bluetooth-btusb \
             narf-drivers-platform-system76-kbd \
+            narf-drivers-platform-thinkpad-led \
             narf-drivers-platform-acpi-input \
             narf-drivers-platform-samsung-hotkey \
             narf-drivers-platform-thinkpad-hkey \
             narf-drivers-fs-minix \
+            narf-drivers-fs-iso9660 \
+            narf-drivers-fs-fat \
+            narf-drivers-fs-exfat \
             narf-drivers-storage-vmd; do
             echo "=== build-module $pkg (${{ matrix.arch }}) ==="
             cargo narf build build-module --arch=${{ matrix.arch }} \
@@ -455,8 +587,10 @@ jobs:
           done
 
       # LED trigger modules (loadable only): audio-micmute, the Linux
-      # `pattern` and `transient` triggers, and NARF's own `ledtrig-narf`
-      # (breathe, candle, morse, pomodoro, lighthouse).
+      # `pattern`, `transient`, `activity`, `cpu`, `input-events` and
+      # `backlight` triggers, and NARF's own `ledtrig-narf` (breathe,
+      # candle, morse, pomodoro, lighthouse); and the loadable
+      # `leds-gpio` and `leds-pwm` drivers.
       - name: Build LED trigger crates as .ko
         run: |
           set -euo pipefail
@@ -464,7 +598,13 @@ jobs:
             narf-drivers-leds-audio-micmute \
             narf-drivers-leds-pattern \
             narf-drivers-leds-transient \
-            narf-drivers-leds-narf-patterns; do
+            narf-drivers-leds-narf-patterns \
+            narf-drivers-leds-activity \
+            narf-drivers-leds-cpu \
+            narf-drivers-leds-input-events \
+            narf-drivers-leds-backlight \
+            narf-drivers-leds-gpio \
+            narf-drivers-leds-pwm; do
             echo "=== build-module $pkg (${{ matrix.arch }}) ==="
             cargo narf build build-module --arch=${{ matrix.arch }} \
               --package "$pkg" --no-default-features --features module
@@ -486,6 +626,32 @@ jobs:
             cargo narf build build-module --arch=${{ matrix.arch }} \
               --package "$pkg" --no-default-features --features module
           done
+
+      # Crypto offload: the AMD CCP (`drivers/crypto/ccp`) as a module
+      # over the crypto (kabi_crypto v2), hwrng and DMA engine memcpy
+      # exports, with its no-alloc engine. Same invocation and `nm -u`
+      # gate as above.
+      - name: Build crypto crates as .ko
+        run: |
+          set -euo pipefail
+          for pkg in \
+            narf-drivers-crypto-ccp; do
+            echo "=== build-module $pkg (${{ matrix.arch }}) ==="
+            cargo narf build build-module --arch=${{ matrix.arch }} \
+              --package "$pkg" --no-default-features --features module
+          done
+
+      # The Intel NPU module (`narf-accel`, `[drivers.accel] intel_npu =
+      # "m"`): x86_64 only — the crate `compile_error!`s on other arches
+      # (`accel/src/lib.rs`), and `cargo narf` likewise refuses it for
+      # aarch64 compositions. Same invocation as above.
+      - name: Build Intel NPU crate as .ko (x86_64)
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -euo pipefail
+          echo "=== build-module narf-accel (${{ matrix.arch }}) ==="
+          cargo narf build build-module --arch=${{ matrix.arch }} \
+            --package narf-accel --no-default-features --features module
 
   clippy-kernel:
     name: clippy-kernel / ${{ matrix.arch }}
@@ -547,7 +713,7 @@ jobs:
   # while `run_clippy` is false (cargo-narf is a host crate, so
   # `clippy_crates` is empty) — direct `needs:` would silently skip
   # every test job on exactly that change, including the main oracle.
-  # The aggregator runs under `if: always()` and treats a skipped lint
+  # The aggregator runs under `if: !cancelled()` and treats a skipped lint
   # job as OK while failing on a failed/cancelled one. `fmt` never
   # skips (no `if:`), so it is always a real result.
   #
@@ -568,7 +734,9 @@ jobs:
   lint-gate:
     name: lint gate (fmt + clippy)
     needs: [fmt, clippy-kernel, clippy-host]
-    if: always()
+    # Not `always()`: a cancelled run would still wait for a runner here, and
+    # hold its concurrency group, so the run that replaced it could not start.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -623,8 +791,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Boot selected kernel changes on both supported architectures.
-        arch: ${{ fromJSON(needs.changes.outputs.clippy_arches) }}
+        # x86_64, plus aarch64 for code that can behave differently there.
+        arch: ${{ fromJSON(needs.changes.outputs.test_arches) }}
     steps:
       - uses: actions/checkout@v5
 
@@ -632,6 +800,9 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           components: rust-src llvm-tools-preview
+
+      - name: Add swap for the largest crates
+        uses: ./.github/actions/add-swap
 
       - name: Install host build deps
         run: |
@@ -648,7 +819,6 @@ jobs:
             python3-cryptography \
             ovmf \
             qemu-efi-aarch64 \
-            efi-shell-aa64 \
             xorriso \
             grub-common \
             grub-efi-amd64-bin \
@@ -667,8 +837,16 @@ jobs:
       - name: Install Limine
         uses: ./.github/actions/setup-limine
 
+      # Every step gated on `run_firmware_boot` covers how the image is
+      # linked, loaded and packaged, and most of them rebuild the kernel in
+      # another configuration (this leg measured 85-88 min, 20 of them the
+      # plain boot). A PR runs them when it touches the boot path,
+      # or packaging (the no-NVMe, Pi 4
+      # and encrypted-root boots also follow their own drivers); main and the scheduled runs always do.
+      #
       # Keep the debug link gate separate from which packages need linting.
       - name: cargo narf build build (debug / ${{ matrix.arch }})
+        if: needs.changes.outputs.run_firmware_boot == 'true'
         run: cargo narf build build --arch=${{ matrix.arch }} --debug
 
       - name: cargo narf test boot-smoke
@@ -681,55 +859,63 @@ jobs:
       # has no PSCI power-off to exit through. See
       # build/cargo-narf/src/dev/raspi4b.rs (tracker #3565).
       - name: Set up Raspberry Pi 4 DTB
-        if: matrix.arch == 'aarch64'
+        if: matrix.arch == 'aarch64' && needs.changes.outputs.run_raspi4b == 'true'
         uses: ./.github/actions/setup-raspi-dtb
 
       - name: cargo narf test boot-smoke (raspi4b)
-        if: matrix.arch == 'aarch64'
+        if: matrix.arch == 'aarch64' && needs.changes.outputs.run_raspi4b == 'true'
         run: cargo narf test boot-smoke --arch=aarch64 --board=raspi4b
 
       - name: cargo narf build iso-boot (firmware UEFI)
+        if: needs.changes.outputs.run_firmware_boot == 'true'
         run: cargo narf build iso-boot --arch=${{ matrix.arch }}
 
       - name: Self-contained native EFI boot (OVMF -> NARF)
-        if: matrix.arch == 'x86_64'
+        if: matrix.arch == 'x86_64' && needs.changes.outputs.run_firmware_boot == 'true'
         run: cargo narf build efi-image --smoke
 
       # Firmware that owns part of the kernel's link range, as the ThinkPad
       # P14s Gen 5 AMD does: the loader places the kernel higher and boot.S
       # runs it there.
       - name: Native EFI boot with the kernel's link range held
-        if: matrix.arch == 'x86_64'
+        if: matrix.arch == 'x86_64' && needs.changes.outputs.run_firmware_boot == 'true'
         run: cargo narf build efi-image --smoke --occupy-link-range
 
       - name: NVMe supervisor without a controller
-        if: matrix.arch == 'x86_64'
+        if: matrix.arch == 'x86_64' && needs.changes.outputs.run_absent_nvme == 'true'
         run: cargo narf test test --arch=x86_64 --hw-profile=minimal --subsystem drivers/nvme
 
       - name: Native-package UEFI boot (GRUB -> native NARF EFI)
-        if: matrix.arch == 'x86_64'
+        if: matrix.arch == 'x86_64' && needs.changes.outputs.run_firmware_boot == 'true'
         env:
           NARF_UEFI_SKIP_BASE_ISO_BOOT: "1"
         run: packaging/test-uefi-boot.sh
 
       - name: Native-package UEFI boot (AAVMF -> NARF loader)
-        if: matrix.arch == 'aarch64'
+        if: matrix.arch == 'aarch64' && needs.changes.outputs.run_firmware_boot == 'true'
         env:
           NARF_UEFI_SKIP_BASE_ISO_BOOT: "1"
         run: packaging/test-aarch64-package-boot.sh
 
-      - name: aarch64 ACPI table dump (AAVMF -> UEFI shell acpiview)
-        if: matrix.arch == 'aarch64'
+      - name: Native-package UEFI ACPI boot (AAVMF acpi=on -> NARF loader)
+        if: matrix.arch == 'aarch64' && needs.changes.outputs.run_firmware_boot == 'true'
+        env:
+          NARF_UEFI_SKIP_BASE_ISO_BOOT: "1"
+          NARF_AARCH64_ACPI: "1"
+        run: packaging/test-aarch64-package-boot.sh
+
+      - name: aarch64 ACPI table dump (AAVMF -> narf-acpi-dump)
+        if: matrix.arch == 'aarch64' && needs.changes.outputs.run_firmware_boot == 'true'
         run: packaging/test-aarch64-acpi-tables.sh
 
       - name: Native-package Secure Boot (signed native EFI + tamper rejection)
-        if: matrix.arch == 'x86_64'
+        if: matrix.arch == 'x86_64' && needs.changes.outputs.run_firmware_boot == 'true'
         env:
           NARF_UEFI_SKIP_BASE_ISO_BOOT: "1"
         run: packaging/test-secure-boot.sh
 
       - name: Native encrypted root (cryptsetup LUKS1/LUKS2)
-        if: matrix.arch == 'x86_64'
+        if: matrix.arch == 'x86_64' && needs.changes.outputs.run_encrypted_root == 'true'
         run: |
           cargo narf build efi-image
           python3 packaging/test-native-luks.py \
@@ -750,21 +936,23 @@ jobs:
         run: cargo narf test boot-smoke --arch=x86_64
 
   # The release image is the one configuration no CI job boots:
-  # configs/release.toml selects ten drivers as "m" (aqc1xx, e1000,
-  # forcedeth, i40e, igb, igc, mlx4, rtl8139, vmxnet3, nvme),
-  # packaging/release-modules.toml adds three more autoload modules, and release.yml builds twelve further
+  # configs/release.toml selects twelve drivers as "m" (aqc1xx, e1000,
+  # forcedeth, i40e, igb, igc, mlx4, rtl8139, vmxnet3, nvme,
+  # thinkpad_led, btintel_pcie), packaging/release-modules.toml adds
+  # two more autoload modules, and release.yml builds eleven further
   # module crates into the initramfs -- but boot-smoke above builds
   # the default all-built-in config, so a broken release composition
   # (module ABI stamp, autoload list, module-only feature ownership)
   # would first surface in the release run itself. This job boots
   # the exact release.yml kernel-job invocation plus --smoke, so the
-  # shipped composition is exercised on every kernel change.
+  # shipped composition is exercised whenever a loadable driver, the KABI,
+  # the driver configs or the boot path changes.
   # x86_64 only: efi-image is x86_64-only and the aarch64 release
   # image carries no initramfs modules.
   release-smoke:
     name: release-config boot-smoke / x86_64
     needs: [changes, lint-gate]
-    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_boot_smoke == 'true' }}
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_release_smoke == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -813,7 +1001,7 @@ jobs:
           done
           cargo narf build efi-image --smoke \
             --config release --composition packaging/release-modules.toml \
-            --features narf-drivers-net/rtl8125-module-only,narf-drivers-net/rtl8127-module-only,narf-drivers-net/ixgbe-module-only,narf-drivers-bluetooth-btintel-pcie/module-only,narf-drivers-wireless/iwlwifi-module-only \
+            --features narf-drivers-net/rtl8125-module-only,narf-drivers-net/rtl8127-module-only,narf-drivers-net/ixgbe-module-only,narf-drivers-wireless/iwlwifi-module-only \
             --allow-unsigned-modules "${module_args[@]}"
 
   # ── musl-demo, split into a build-once job + a per-subsystem-group matrix ──
@@ -1036,7 +1224,7 @@ jobs:
     # Gated on the lint gate like every test job: a fmt/clippy failure on
     # main skips the nightly legs too.
     needs: lint-gate
-    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && ((github.event_name == 'schedule' && github.event.schedule == '0 6 * * *') || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     continue-on-error: true
     # Generous: a kernel build + several slow MTTCG boots must finish
@@ -1088,19 +1276,19 @@ jobs:
           if-no-files-found: ignore
 
   stress-ng-kasan:
-    name: stress-ng under KASAN (nightly, non-blocking)
+    name: stress-ng under KASAN (nightly, fail-on-finding)
     # Nightly + manual only: boot a rotating set of stress-ng stressors under the
     # KASAN kernel to shake out freed-slab corruption (poisoned-block writes
     # panic IN the corruptor's frame) and userspace fault regressions. Slow, so
-    # it never gates a push/PR. The workflow conclusion stays non-blocking
-    # (`continue-on-error`, Daniel's option 1 in #683), but the KASAN step
+    # it never gates a push/PR. Findings are promoted from warnings
+    # to a failing job (#659 KASAN gate: the rotation boots and the
+    # step asserts completion), and the KASAN step
     # asserts its own result: a guest that dies before STRESS-DONE, a KASAN
     # catch, or a failed stressor fails the step, so the job page goes red
     # instead of the failure hiding in a ::warning:: annotation.
     needs: lint-gate
-    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && ((github.event_name == 'schedule' && github.event.schedule == '0 6 * * *') || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
-    continue-on-error: true
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
@@ -1193,19 +1381,19 @@ jobs:
   # links the whole kernel; only execution is filtered, exactly as
   # the serial --split job did. Groups come from
   # `cargo narf ci kernel-test-groups` (compute-affected job):
-  # Mode A one job per affected tag (<=16), sharded above that,
-  # the 9-group fixed partition on full runs. GPU fixtures stay
+  # up to 12 affected tags boot tag by tag, four to a job; more run
+  # the whole fixed groups they touch, all eleven on full runs. GPU fixtures stay
   # excluded here and run in kernel-test-gpu on the same artifact.
   kernel-test-build:
     name: kernel-test build / ${{ matrix.arch }}
     needs: [changes, lint-gate]
     if: ${{ !cancelled() && needs.lint-gate.result == 'success' && (needs.changes.outputs.run_kernel_test == 'true' || needs.changes.outputs.run_gpu_tests == 'true') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(needs.changes.outputs.clippy_arches) }}
+        arch: ${{ fromJSON(needs.changes.outputs.test_arches) }}
     steps:
       - uses: actions/checkout@v5
 
@@ -1213,6 +1401,9 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           components: rust-src llvm-tools-preview
+
+      - name: Add swap for the largest crates
+        uses: ./.github/actions/add-swap
 
       - name: Install host build deps
         # The kernel-test image pulls the verification crate, whose
@@ -1226,8 +1417,17 @@ jobs:
       # cgroup-all,container` builds (the handler adds kernel-test,
       # module-allow-unsigned and narf-modules/firmware-test), so
       # group jobs boot the identical image the serial job built.
+      # The build also runs the stack-frame budget gate
+      # (build/cargo-narf/src/dev/frame_budget.rs): compiler
+      # .stack_sizes data vs build/frame-budget.txt, the recursion
+      # census and the worst-path ceiling, enforced on both arches
+      # since the #4035 census.
       - name: Build kernel-test image (${{ matrix.arch }})
         run: |
+          # Memory use, to explain a runner that dies in this step.
+          while sleep 60 > /dev/null 2>&1; do free -m | awk '/^Mem/ {m = $7} /^Swap/ {s = $3}
+            END {print "memory: " m " MiB available, " s " MiB of swap used"}'; done &
+          trap 'kill "$!"' EXIT
           cargo narf build build --arch=${{ matrix.arch }} \
             --features cgroup-all,container,kernel-test,module-allow-unsigned,narf-modules/firmware-test
 
@@ -1248,7 +1448,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(needs.changes.outputs.clippy_arches) }}
+        arch: ${{ fromJSON(needs.changes.outputs.test_arches) }}
         group: ${{ fromJSON(needs.changes.outputs.kernel_test_groups) }}
     steps:
       - uses: actions/checkout@v5
@@ -1287,8 +1487,8 @@ jobs:
 
       # One group, one verdict file for the aggregate. --split
       # boots once per include entry, each capped by
-      # XTASK_QEMU_GROUP_TIMEOUT_SECS (900s, unchanged: the btrfs
-      # and wireless groups measure ~15 min guest). The empty-
+      # XTASK_QEMU_GROUP_TIMEOUT_SECS (900s, unchanged: the
+      # btrfs group measures ~15 min guest on x86_64). The empty-
       # include core group boots once with only its exclude list.
       # --kernel-tests-only: phase 2 lives in the aggregate.
       - name: kernel-test group ${{ matrix.group.label }} (${{ matrix.arch }})
@@ -1354,9 +1554,9 @@ jobs:
   # results (a missing group result is a failure, never a pass),
   # runs the btrfs postflight on the uploaded image, and preserves
   # phase 2 on the divergence where kernel-test runs but the
-  # standalone boot-smoke job does not (module-only and
-  # verification-only changes): there the aggregate boots the
-  # production image itself. When boot-smoke does run, phase 2 is
+  # standalone boot-smoke job does not: there the aggregate boots
+  # the production image itself. A module-only change cannot alter
+  # that image, so it boots none. When boot-smoke does run, phase 2 is
   # named SKIPPED here rather than silently dropped.
   kernel-test-aggregate:
     name: kernel-test (${{ matrix.arch }})
@@ -1367,7 +1567,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(needs.changes.outputs.clippy_arches) }}
+        arch: ${{ fromJSON(needs.changes.outputs.test_arches) }}
     steps:
       - uses: actions/checkout@v5
 
@@ -1453,7 +1653,7 @@ jobs:
           PYEOF
 
       - name: Phase 2 production boot (boot-smoke job skipped this run)
-        if: needs.changes.outputs.run_boot_smoke != 'true'
+        if: needs.changes.outputs.run_boot_smoke != 'true' && needs.changes.outputs.module_only != 'true'
         env:
           XTASK_BOOT_SMOKE_TIMEOUT_SECS: "1200"
         run: |
@@ -1490,20 +1690,40 @@ jobs:
 
   # Secondary hardware/feature shards that used to ride inside the
   # serial kernel-test job. Same-feature guards boot the shared
-  # prebuilt image; the apic-gapped, native-ring and user-mode
-  # shards keep building their own feature variants, exactly as
-  # before. Its own check name: a shard failure is not hidden
+  # prebuilt image. Its own check name: a shard failure is not hidden
   # inside the aggregate, and the aggregate does not claim it.
+  #
+  # Every step carries `!cancelled()`: these guards are independent,
+  # so one shard's failure must not skip the rest (it did: on main
+  # 662b5dbd the x86_64 large-memory failures and the aarch64
+  # virtio-mmio hang each skipped every later shard, native-ring and
+  # user-mode included, silently dropping that coverage). The job
+  # still fails if any step fails.
+  #
+  # QEMU caps are sized to the scoped subsystem, not the full suite:
+  # a hang in a one-subsystem guard fails in 10-15m instead of
+  # burning the 2400s full-suite cap (the aarch64 virtio-mmio step
+  # sat at zero serial output for the full 40m). Same reasoning as
+  # the xAPIC step below. `timeout-minutes` is the backstop for a
+  # hang upstream of cargo narf's own cap.
+  #
+  # The apic-gapped, native-ring and user-mode shards build their
+  # own feature variants -- a full frame recompile each -- so they
+  # live in the kernel-test-shard-* jobs below, one job per
+  # shard in parallel, instead of serially inside this job's cap.
   kernel-test-shards:
     name: kernel-test (config shards) / ${{ matrix.arch }}
     needs: [changes, lint-gate, kernel-test-build]
-    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.kernel-test-build.result == 'success' && needs.changes.outputs.run_kernel_test == 'true' }}
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.kernel-test-build.result == 'success' && needs.changes.outputs.run_kernel_test == 'true' && (needs.changes.outputs.run_virtio_mmio == 'true' || needs.changes.outputs.run_large_memory == 'true' || needs.changes.outputs.run_xapic == 'true' || needs.changes.outputs.run_second_nic == 'true') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # Worst case is the sum of the step caps below (15+20+15+15)
+    # plus setup/download; 75m covers it without holding a runner
+    # for the old 90m.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(needs.changes.outputs.clippy_arches) }}
+        arch: ${{ fromJSON(needs.changes.outputs.test_arches) }}
     steps:
       - uses: actions/checkout@v5
 
@@ -1551,9 +1771,14 @@ jobs:
       # regression, not a second full run. aarch64 only: x86_64's q35 has no
       # virtio-mmio bus to populate.
       - name: cargo narf test test — virtio-mmio transport populated
-        if: matrix.arch == 'aarch64' && needs.changes.outputs.run_virtio_mmio == 'true'
+        if: ${{ !cancelled() && matrix.arch == 'aarch64' && needs.changes.outputs.run_virtio_mmio == 'true' }}
+        timeout-minutes: 15
         env:
-          XTASK_QEMU_TIMEOUT_SECS: "2400"
+          # verification subsystem only; the user-mode step's census
+          # puts verification+userspace at ~13s of aarch64 TCG guest
+          # time locally, so 600s is generous headroom that still
+          # fails a no-serial hang in 10m, not 40m.
+          XTASK_QEMU_TIMEOUT_SECS: "600"
           NARF_QEMU_EXTRA: "-device virtio-rng-device -global virtio-mmio.force-legacy=false"
         run: |
           cargo narf test test --arch=aarch64 --features cgroup-all,container \
@@ -1576,9 +1801,13 @@ jobs:
       # reach-ceiling assertions are about. Scoped to the two subsystems that
       # own this code, so it is a guard rather than a second full run.
       - name: cargo narf test test — large-memory frame placement
-        if: needs.changes.outputs.run_large_memory == 'true'
+        if: ${{ !cancelled() && needs.changes.outputs.run_large_memory == 'true' }}
+        timeout-minutes: 20
         env:
-          XTASK_QEMU_TIMEOUT_SECS: "2400"
+          # memory+memory/kaslr only (613 tests, 34s of x86_64 guest
+          # time on main 662b5dbd); 900s leaves >10x headroom for
+          # aarch64 TCG while failing a hang in 15m, not 40m.
+          XTASK_QEMU_TIMEOUT_SECS: "900"
           NARF_QEMU_MEM_MB: "8192"
         run: |
           cargo narf test test --arch=${{ matrix.arch }} --features cgroup-all,container \
@@ -1609,7 +1838,7 @@ jobs:
       # while still failing fast. `timeout-minutes` is a second backstop in
       # case the hang is upstream of cargo narf's own cap.
       - name: cargo narf test test — xAPIC fallback, SMP shootdown
-        if: matrix.arch == 'x86_64' && needs.changes.outputs.run_xapic == 'true'
+        if: ${{ !cancelled() && matrix.arch == 'x86_64' && needs.changes.outputs.run_xapic == 'true' }}
         timeout-minutes: 15
         env:
           XTASK_QEMU_TIMEOUT_SECS: "600"
@@ -1619,25 +1848,6 @@ jobs:
           cargo narf test test --arch=x86_64 --features cgroup-all,container \
             --subsystem interrupts --kernel-tests-only \
             --prebuilt "$GITHUB_WORKSPACE/prebuilt/narf-frame"
-
-      # APIC-ID-gapped topology. QEMU numbers APIC IDs per socket from a
-      # power-of-two boundary, so `sockets=2,cores=3` gives APIC IDs
-      # 0,1,2,4,5,6: logical CPU != APIC ID for CPUs 3..5, as on a Zen part
-      # with cores fused off (and MADT order != APIC order, as on the
-      # Ryzen 7600X). Every default QEMU topology is the identity and
-      # cannot catch a CPU index used as an interrupt destination; this
-      # boot does: AP bring-up (INIT/SIPI to APIC IDs), the IPI fan-out
-      # (shootdown acks from every peer), the block_on bridge's cross-CPU
-      # kick, and NVMe completions by MSI-X with no missed interrupt.
-      - name: cargo narf test test — APIC-ID-gapped SMP topology
-        if: matrix.arch == 'x86_64' && needs.changes.outputs.run_xapic == 'true'
-        timeout-minutes: 15
-        env:
-          XTASK_QEMU_TIMEOUT_SECS: "600"
-          NARF_QEMU_SMP: "6,sockets=2,cores=3"
-        run: |
-          cargo narf test test --arch=x86_64 --kernel-tests-only \
-            --subsystem interrupts,scheduler/bridge,drivers/nvme/mq
 
       # Two same-family NICs (issue #1632): `XTASK_QEMU_SECOND_NIC=1`
       # attaches a second legacy NIC of the same model as the first on
@@ -1652,59 +1862,233 @@ jobs:
       # changed, a frame/verification change re-linked the test
       # harness, or the run is full.
       - name: cargo narf test test — second legacy NIC, two-device e1000
-        if: matrix.arch == 'x86_64' && needs.changes.outputs.run_second_nic == 'true'
+        if: ${{ !cancelled() && matrix.arch == 'x86_64' && needs.changes.outputs.run_second_nic == 'true' }}
+        timeout-minutes: 15
         env:
-          XTASK_QEMU_TIMEOUT_SECS: "2400"
+          # drivers/net/e1000 only; the whole step measured 1.2-1.9m
+          # across recent runs, so 600s of guest cap is ample.
+          XTASK_QEMU_TIMEOUT_SECS: "600"
           XTASK_QEMU_SECOND_NIC: "1"
         run: |
           cargo narf test test --arch=x86_64 --features cgroup-all,container \
             --subsystem drivers/net/e1000 --kernel-tests-only \
             --prebuilt "$GITHUB_WORKSPACE/prebuilt/narf-frame"
 
-      # Skipped on a module-only diff: that run is narrowed to the
-      # `modules/e2e` fixtures, and the kernel these subsystems test is
-      # unchanged by it.
-      - name: cargo narf test test — native ring opt-in
-        if: needs.changes.outputs.module_only != 'true'
-        timeout-minutes: 20
+
+
+  # Own-build feature-variant shards, one job per shard.
+  #
+  # These three guards cannot boot the shared prebuilt image: each
+  # builds a different feature variant (apic-gapped: default
+  # features; native-ring; user-mode-e2e), and a variant build is a
+  # full narf-frame recompile -- the kernel-test build job measures
+  # 36-40m per arch on GHA, and the native-ring step logs show
+  # rustc still compiling narf-frame when the old 20m step cap
+  # killed it (both arches, repeatedly; QEMU never launched, so the
+  # shard produced no signal at all). Serially inside the 90m
+  # config-shards job the three builds alone exceeded the job cap.
+  # As parallel jobs each shard gets a cap sized for
+  # build + scoped guest run, a failure in one cannot skip the
+  # others, and the wall clock is one build, not three.
+  #
+  # No kernel-test-build dependency: nothing here consumes the
+  # prebuilt artifact, so these start as soon as lint passes,
+  # in parallel with the kernel-test build. Gates are exactly the
+  # ones the serial steps carried (run_xapic for apic-gapped,
+  # run_native_ring for native-ring, run_user_mode for user-mode),
+  # plus the affected plan's arch set.
+  #
+  # Shard rationale, carried over from the serial steps:
+  # - apic-gapped (x86_64): QEMU numbers APIC IDs per socket from a
+  #   power-of-two boundary, so `sockets=2,cores=3` gives APIC IDs
+  #   0,1,2,4,5,6: logical CPU != APIC ID for CPUs 3..5, as on a Zen
+  #   part with cores fused off (and MADT order != APIC order, as on
+  #   the Ryzen 7600X). Every default QEMU topology is the identity
+  #   and cannot catch a CPU index used as an interrupt destination;
+  #   this boot does: AP bring-up (INIT/SIPI to APIC IDs), the IPI
+  #   fan-out (shootdown acks from every peer), the block_on
+  #   bridge's cross-CPU kick, and NVMe completions by MSI-X with no
+  #   missed interrupt. Scoped to interrupts,scheduler/bridge,
+  #   drivers/nvme/mq; guest cap stays 600s (the failure it guards
+  #   hangs), the step cap now also fits the build.
+  # - native-ring: skipped on a module-only diff, which is narrowed
+  #   to the `modules/e2e` fixtures; the kernel these subsystems
+  #   test is unchanged by it. Guest cap right-sized to 600s (below).
+  # - user-mode: runs the tests the `user-mode-e2e` feature gates.
+  #   The clippy pass in `clippy-kernel` proves they COMPILE on both
+  #   arches; this proves they pass, and it is the only CI step that
+  #   executes user code for real -- ring 3 on x86_64, EL0 on
+  #   aarch64 (including
+  #   `smoke_aarch64_el0_tick_preempts_and_preserves_context`, the
+  #   sole end-to-end check that generic-timer preemption returns an
+  #   EL0 task to the executor). Scoped to verification,userspace:
+  #   locally under TCG that is 552 tests in ~95s on x86_64 and 376
+  #   in ~13s on aarch64, against ~8500 for the whole suite. NOT the
+  #   full suite on purpose, and not only for time: with this
+  #   feature set aarch64 also compiles three MTE smokes
+  #   (`*_untagged_access_faults_in_scope`) that fail today -- they
+  #   reproduce at 09448884, the last commit where this configuration
+  #   built at all, so they are a pre-existing gap rather than
+  #   something this shard introduced. Widening the scope means
+  #   fixing those first; leaving them outside it keeps this shard
+  #   honest instead of red-by-default. Guest cap right-sized to 600s
+  #   (below).
+  # (Three jobs rather than one shard matrix: a job-level `if` is
+  # evaluated before matrix expansion, so per-shard gates cannot
+  # read the matrix context there -- each shard keeps its own job
+  # and its exact original gate.)
+  kernel-test-shard-apic-gapped:
+    name: kernel-test (config shards) / x86_64 / apic-gapped
+    needs: [changes, lint-gate]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_kernel_test == 'true' && needs.changes.outputs.run_xapic == 'true' && contains(needs.changes.outputs.test_arches, 'x86_64') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Rust + shared compiler cache
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          components: rust-src llvm-tools-preview
+
+      - name: Add swap for the largest crates
+        uses: ./.github/actions/add-swap
+
+      - name: Install host build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 \
+            qemu-system-arm \
+            cpio \
+            mtools \
+            dosfstools \
+            e2fsprogs \
+            btrfs-progs \
+            ovmf \
+            musl-tools \
+            linux-libc-dev
+
+      - name: Set up newer QEMU (past the 8.2 instability)
+        uses: ./.github/actions/setup-qemu
+
+      - name: cargo narf test test — APIC-ID-gapped SMP topology
+        # Build (~40m) + guest cap (600s) + fixture staging.
+        timeout-minutes: 70
         env:
-          XTASK_QEMU_TIMEOUT_SECS: "1200"
+          XTASK_QEMU_TIMEOUT_SECS: "600"
+          NARF_QEMU_SMP: "6,sockets=2,cores=3"
+        run: |
+          cargo narf test test --arch=x86_64 --kernel-tests-only \
+            --subsystem interrupts,scheduler/bridge,drivers/nvme/mq
+
+  kernel-test-shard-native-ring:
+    name: kernel-test (config shards) / ${{ matrix.arch }} / native-ring
+    needs: [changes, lint-gate]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_kernel_test == 'true' && needs.changes.outputs.run_native_ring == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.changes.outputs.test_arches) }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Rust + shared compiler cache
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          components: rust-src llvm-tools-preview
+
+      - name: Add swap for the largest crates
+        uses: ./.github/actions/add-swap
+
+      - name: Install host build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 \
+            qemu-system-arm \
+            cpio \
+            mtools \
+            dosfstools \
+            e2fsprogs \
+            btrfs-progs \
+            ovmf \
+            musl-tools \
+            linux-libc-dev
+
+      - name: Set up newer QEMU (past the 8.2 instability)
+        if: matrix.arch == 'x86_64'
+        uses: ./.github/actions/setup-qemu
+
+      - name: cargo narf test test — native ring opt-in
+        # Build (~40m) + guest cap (600s) + fixture staging. The
+        # scoped guest run measured ~33s on x86_64 in run 50716848438;
+        # 600s is the same right-sized cap as the other scoped shards,
+        # so the aarch64 kernel-test-image no-serial early-boot hang
+        # (main-wide: every aarch64 group/config/gpu boot in that run,
+        # and same-base #5052 shard-15) fails in 10m, not 20m. That
+        # hang is not shard-specific and is not fixed here.
+        timeout-minutes: 70
+        env:
+          XTASK_QEMU_TIMEOUT_SECS: "600"
         run: |
           cargo narf test test --arch=${{ matrix.arch }} --features native-ring \
             --subsystem abi,scheduler,userspace/authority --kernel-tests-only
 
-      # Run the tests the `user-mode-e2e` feature gates. The clippy pass in
-      # `clippy-kernel` proves they COMPILE on both arches; this proves they
-      # pass, and it is the only CI step that executes user code for real —
-      # ring 3 on x86_64, EL0 on aarch64 (including
-      # `smoke_aarch64_el0_tick_preempts_and_preserves_context`, which is the
-      # sole end-to-end check that generic-timer preemption returns an EL0
-      # task to the executor).
-      #
-      # Scoped to the two subsystems that hold e2e-gated tests —
-      # `verification` (the EL0/ring-3 harnesses) and `userspace` (feature-
-      # gated cases in tests/{misc,process,signals,time}.rs and
-      # process_e2e_tests.rs) — for the same reason as the virtio-mmio and
-      # xAPIC steps above: a regression guard, not a second full run. Locally
-      # under TCG that is 552 tests in ~95s on x86_64 and 376 in ~13s on
-      # aarch64, against ~8500 for the whole suite.
-      #
-      # NOT the full suite on purpose, and not only for time: with this
-      # feature set aarch64 also compiles three MTE smokes
-      # (`*_untagged_access_faults_in_scope`) that fail today — they reproduce
-      # at 09448884, the last commit where this configuration built at all, so
-      # they are a pre-existing gap rather than something this step introduced.
-      # Widening the scope means fixing those first; leaving them outside it
-      # keeps this step honest instead of red-by-default.
+  kernel-test-shard-user-mode:
+    name: kernel-test (config shards) / ${{ matrix.arch }} / user-mode
+    needs: [changes, lint-gate]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_kernel_test == 'true' && needs.changes.outputs.run_user_mode == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.changes.outputs.test_arches) }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Rust + shared compiler cache
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          components: rust-src llvm-tools-preview
+
+      - name: Add swap for the largest crates
+        uses: ./.github/actions/add-swap
+
+      - name: Install host build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 \
+            qemu-system-arm \
+            cpio \
+            mtools \
+            dosfstools \
+            e2fsprogs \
+            btrfs-progs \
+            ovmf \
+            musl-tools \
+            linux-libc-dev
+
+      - name: Set up newer QEMU (past the 8.2 instability)
+        if: matrix.arch == 'x86_64'
+        uses: ./.github/actions/setup-qemu
+
       - name: cargo narf test test — user-mode e2e harnesses
-        if: needs.changes.outputs.run_user_mode == 'true'
-        timeout-minutes: 20
+        # Build (~40m) + guest cap (600s) + fixture staging. The
+        # scoped guest run measured ~73s on x86_64 in run 50716848438
+        # (~13s aarch64 TCG locally, census above); 600s matches the
+        # other scoped shards and halves the burn of the main-wide
+        # aarch64 no-serial early-boot hang noted on native-ring.
+        timeout-minutes: 70
         env:
-          XTASK_QEMU_TIMEOUT_SECS: "1200"
+          XTASK_QEMU_TIMEOUT_SECS: "600"
         run: |
           cargo narf test test --arch=${{ matrix.arch }} --features user-mode-e2e \
             --subsystem verification,userspace --kernel-tests-only
-
 
   # ── GPU kernel tests, split out of the primary kernel-test job ──────
   # The `drivers/gpu` fixtures (DCN / VCN / navi register-model suites,
@@ -1720,9 +2104,9 @@ jobs:
   # Gated on the affected plan's `run_gpu_tests`: the GPU crate or one
   # of its non-hub inputs changed, the cmdline-parsing boot crate
   # changed, a frame/verification change re-linked the test harness, or
-  # the run is full (infra / hub / nightly / manual). Infra forcing
-  # full is deliberate: `.github/` and `build/cargo-narf/` are infra paths,
-  # so a change to this split itself exercises this job.
+  # the run is full (infra / hub / nightly / manual). A change to this
+  # workflow or to the QEMU harness in `build/cargo-narf/` is infra, so
+  # it exercises this job.
   #
   # `--kernel-tests-only`: phase 2 + postflight live in the
   # kernel-test aggregate / standalone boot-smoke job.
@@ -1734,7 +2118,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(needs.changes.outputs.clippy_arches) }}
+        arch: ${{ fromJSON(needs.changes.outputs.test_arches) }}
     # The GPU group is ~2300 tests; measured on main run 42434596939
     # (2cd8320a) the x86_64 test phase ran ~159 tests/min (970 OK in
     # ~6 min before the kill), so the suite needs ~15 min of QEMU

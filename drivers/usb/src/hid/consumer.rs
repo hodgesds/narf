@@ -551,6 +551,8 @@ pub fn find_consumer_interface(cfg: &[u8]) -> Option<(u8, usize, EndpointConfig)
                                 max_packet: mps,
                                 kind: EndpointKind::InterruptIn,
                                 interval: cfg[i + 6],
+
+                                companion: None,
                             },
                         ));
                     }

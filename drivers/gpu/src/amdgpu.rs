@@ -3065,40 +3065,9 @@ impl AmdGpu {
     /// # Safety
     /// Caller owns BAR5 exclusively.
     pub unsafe fn set_backlight(&mut self, percent: u8) -> Result<(), AmdgpuError> {
-        if self.chip.family == Family::Navi4 {
-            return Err(AmdgpuError::UnknownAsic);
-        }
-        if self.mode.is_none() {
-            return Err(AmdgpuError::FirmwareLoadFailed);
-        }
-        let dcn_base = self
-            .ip_block_base(amdgpu_discovery::HW_ID_DCN, 0)
-            .ok_or(AmdgpuError::UnknownAsic)?;
         let brightness = crate::amdgpu_backlight::user_level_for_percent(percent);
-        // The duty count is the brightness scaled against the period VBIOS
-        // programmed, so the period has to be read back first — it is not a
-        // value this driver chooses.
-        // SAFETY: caller-asserted BAR5 ownership; the register is inside the
-        // DCN window `ip_block_base` resolved.
-        // `mm_read`/`mm_write` drive the helpers, which accept a **dword**
-        // register address — `reg_offset[IP][inst][BASE_IDX] + dword_id`, the
-        // same sum `SOC15_REG_OFFSET` forms. `ip_block_base` returns that
-        // dword base straight out of the discovery blob, so the dword id is
-        // added to it unshifted.
-        let period_cntl = unsafe {
-            mm_read(
-                &self.regs,
-                dcn_base + crate::amdgpu_backlight::BL_PWM_PERIOD_CNTL,
-            )
-        };
-        let writes = crate::amdgpu_backlight::build_set_user_level(0, brightness, period_cntl)
-            .map_err(|_| AmdgpuError::UnknownAsic)?;
-        // SAFETY: caller-asserted BAR5 ownership.
-        unsafe {
-            for w in &writes {
-                mm_write(&self.regs, dcn_base + w.addr, w.value);
-            }
-        }
+        // SAFETY: caller-asserted BAR5 ownership, forwarded.
+        unsafe { self.set_pwm_user_level(brightness)? };
         // Record the programmed level on the modeset state, so a
         // later modeset (including the PM resume re-modeset)
         // re-applies the level the user last set instead of the
@@ -3160,10 +3129,16 @@ impl AmdGpu {
     /// (DCN up) and a discovery-resolvable DCN base; Navi4 has
     /// neither and refuses.
     ///
-    /// Deliberately a small duplication of `set_backlight`'s
-    /// read-period → build → write body rather than a refactor of
-    /// it: #948 (AMD DC `set_backlight`) is a separate running
-    /// lane — consolidate the two once it lands.
+    /// The single read-period → build → write body both entry
+    /// points share: `set_backlight` converts percent and records
+    /// the level, then delegates here (#1690 consolidation; the
+    /// duplication existed only while #948 was a separate lane).
+    /// The duty count is the level scaled against the period
+    /// VBIOS programmed, so the period is read back first — it is
+    /// not a value this driver chooses. `mm_read`/`mm_write`
+    /// accept a **dword** register address — `ip_block_base`
+    /// returns that dword base straight out of the discovery
+    /// blob, so the dword id is added unshifted.
     ///
     /// # Safety
     /// Caller owns BAR5 exclusively.
@@ -3230,17 +3205,20 @@ impl AmdGpu {
         if !self.is_apu() {
             return None;
         }
-        // The window follows the discovered MP1 version: 13.0.4/13.0.11 on
-        // window 1, the generic `psp_v13_0` family on window 0. Renoir /
-        // Cezanne's SMU12 C2PMSG66/82/90 also use window 0, per
-        // mp_12_0_0_offset.h. A window-1 fallback there would prevent both
-        // telemetry and the display's DPMCLOCKS inventory from answering.
+        // The window follows the discovered MP1 version: only 13.0.4 uses
+        // window 1 (`smu_v13_0_4_init_msg_ctl`, mp_13_0_4_offset.h). The
+        // generic `smu_v13_0_init_msg_ctl` (13.0.1/2/3 and 13.0.11, which
+        // `smu_v13_0_4_set_ppt_funcs` gives the generic control) and
+        // `smu_v14_0_0_init_msg_ctl` (14.0.0) address C2PMSG_66/82/90 in
+        // window 0. Renoir / Cezanne's SMU12 C2PMSG66/82/90 also use window
+        // 0, per mp_12_0_0_offset.h. A window-1 fallback there would prevent
+        // both telemetry and the display's DPMCLOCKS inventory from answering.
         let window =
             match amdgpu_discovery::find_ip(&self.ip_blocks, amdgpu_discovery::HW_ID_MP1, 0)
                 .map(|b| (b.major, b.minor, b.revision))
             {
                 Some((12, 0, 0)) | Some((12, 0, 1)) | Some((13, 0, 1)) | Some((13, 0, 2))
-                | Some((13, 0, 3)) | Some((13, 0, 5)) => 0,
+                | Some((13, 0, 3)) | Some((13, 0, 5)) | Some((13, 0, 11)) | Some((14, 0, 0)) => 0,
                 _ => 1,
             };
         self.ip_block_base_idx(amdgpu_discovery::HW_ID_MP1, 0, window)
@@ -3774,6 +3752,69 @@ pub(crate) fn pci_device() -> Option<BusDevice> {
 }
 pub(crate) fn pci_authority() -> Option<Cap<BusDeviceCap, Write>> {
     *PCI_AUTHORITY.lock()
+}
+
+/// Linux `amdgpu.aspm` (`amdgpu_aspm`, int, default -1): -1 decides from
+/// the platform, 0 disables, 1 enables, and any other value disables.
+pub(crate) fn parse_aspm(value: Option<&str>) -> i32 {
+    value
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .unwrap_or(-1)
+}
+
+/// `amdgpu_device_should_use_aspm`'s decision: `amdgpu.aspm` first (1 on,
+/// -1 continue, anything else off), then never on an APU or a quirked host,
+/// otherwise `link` (`pcie_aspm_enabled`, read only when needed).
+pub(crate) fn use_aspm(aspm: i32, apu: bool, quirk: bool, link: impl FnOnce() -> bool) -> bool {
+    match aspm {
+        -1 => !apu && !quirk && link(),
+        1 => true,
+        _ => false,
+    }
+}
+
+/// Linux `amdgpu_device_should_use_aspm`: `amdgpu.aspm`, then never on an
+/// APU or a host `amdgpu_device_aspm_support_quirk` names, otherwise whether
+/// ASPM runs on the GPU's own link (`pcie_aspm_enabled`). It decides
+/// `nv_program_aspm` and the DS_LCLK bit of the SMU init mask.
+pub(crate) fn should_use_aspm(apu: bool) -> bool {
+    let aspm = parse_aspm(narf_boot::args().value("amdgpu.aspm"));
+    use_aspm(aspm, apu, aspm == -1 && aspm_support_quirk(), || {
+        let (Some(device), Some(cap)) = (pci_device(), pci_authority()) else {
+            return false;
+        };
+        narf_bus::pci::device_power::DevicePower::new(cap, device)
+            .aspm_enabled()
+            .unwrap_or(false)
+    })
+}
+
+/// `amdgpu_device_aspm_support_quirk` for a discrete GPU: ASPM caused hangs
+/// with these Intel hosts. Linux compares `x86_model` only, against the
+/// model of INTEL_TIGERLAKE_L (0x8c), INTEL_TIGERLAKE (0x8d),
+/// INTEL_ALDERLAKE (0x97), INTEL_ALDERLAKE_L (0x9a), INTEL_RAPTORLAKE (0xb7),
+/// INTEL_RAPTORLAKE_P (0xba) and INTEL_RAPTORLAKE_S (0xbf).
+pub(crate) const fn aspm_quirk_host(intel: bool, model: u16) -> bool {
+    intel && matches!(model, 0x8c | 0x8d | 0x97 | 0x9a | 0xb7 | 0xba | 0xbf)
+}
+
+fn aspm_support_quirk() -> bool {
+    let (intel, model) = host_cpu();
+    aspm_quirk_host(intel, model)
+}
+/// Whether the host CPU is Intel, and its model.
+#[cfg(target_arch = "x86_64")]
+fn host_cpu() -> (bool, u16) {
+    use narf_arch::x86_64::microcode::{vendor, FamilyModelStepping, Vendor};
+    (
+        vendor() == Vendor::Intel,
+        FamilyModelStepping::current().model,
+    )
+}
+/// The quirk is `CONFIG_X86` only: no other host matches it.
+#[cfg(not(target_arch = "x86_64"))]
+fn host_cpu() -> (bool, u16) {
+    (false, 0)
 }
 
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {

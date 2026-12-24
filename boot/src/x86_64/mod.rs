@@ -202,6 +202,12 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
         // SAFETY: Valid memory or trusted environment
         if unsafe { pvh::is_hvm_start_info(raw.payload) } {
             Protocol::Pvh
+        } else if looks_like_boot_params(raw.payload) {
+            // The bzImage shim's register magic did not survive, but
+            // the payload is a loader-built zero page: route on the
+            // page, the same payload-probe discrimination PVH uses.
+            // SAFETY: same contract as parse_raw itself.
+            return unsafe { parse_raw_bzimage(raw) };
         } else {
             return Err(BootError::BadMagic);
         }
@@ -489,16 +495,47 @@ fn reserve_tpm_eventlog(regions: &'static [MemRegion]) -> &'static [MemRegion] {
     }
 }
 
+/// Payload probe for the bzImage handoff when the shim's register
+/// magic is absent: the page at `payload` parses as a setup header
+/// (zeroed file marks accepted, as in `parse_zero_page`) and carries
+/// a plausible e820 count. Bounded to the identity window exactly
+/// as `parse_raw_bzimage` bounds its read; anything outside it is
+/// not probed.
+fn looks_like_boot_params(payload: PhysAddr) -> bool {
+    let page_phys = payload.raw();
+    let window_end = narf_memory::mapped_window_end();
+    let Some(page_end) = page_phys.checked_add(bzimage::ZERO_PAGE_SIZE as u64) else {
+        return false;
+    };
+    if page_phys == 0 || page_end > window_end {
+        return false;
+    }
+    // SAFETY: payload is inside the identity window checked above;
+    // the bootloader contract guarantees a readable handoff page.
+    let page =
+        unsafe { core::slice::from_raw_parts(payload.kernel_ptr::<u8>(), bzimage::ZERO_PAGE_SIZE) };
+    if bzimage::read_boot_params_header(page).is_err() {
+        return false;
+    }
+    // e820_entries at 0x1e8 (see bzimage::off::E820_ENTRIES).
+    matches!(page.get(0x1e8), Some(&entries) if entries != 0 && usize::from(entries) <= bzimage::E820_MAX_ENTRIES)
+}
+
 /// The bzImage (kexec) handoff: `raw.payload` is the physical
 /// address of the zero page (`struct boot_params`) purgatory handed
 /// the entry shim in `%rsi`.
 ///
-/// Unlike the firmware paths there is no EFI handoff here: the
-/// firmware record stays `EMPTY`, so EFI runtime services and the
-/// ESRT/BGRT/memattr/TPM reservations are simply absent on this path
-/// (the `SETUP_EFI` setup-data chain is a later slice; until then
-/// efivars on a kexec boot refuse honestly rather than reaching for
-/// runtime services nobody preserved). ACPI comes from
+/// Unlike the firmware paths there is no EFI runtime handoff
+/// here: the firmware record stays `EMPTY`, so EFI runtime
+/// services and the memattr reservation are absent on this path
+/// and efivars refuse honestly rather than reaching for runtime
+/// services nobody preserved. ESRT/BGRT reservations do run,
+/// resolved through the recorded tables (#4269 slice 2). What does carry over
+/// (#4269) is the configuration-table set: `efi_info` + the
+/// `SETUP_EFI` setup-data node name the systab and the physical
+/// config-table array, which are recorded so DMI and the TPM
+/// event log survive the handoff (see
+/// [`kexec_firmware_carryover`]). ACPI comes from
 /// `acpi_rsdp_addr`, with the EBDA scan as fallback, as on PVH.
 ///
 /// # Safety
@@ -581,9 +618,12 @@ unsafe fn parse_raw_bzimage(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
     // so `/proc/cmdline` still echoes it for userspace.
     bzimage::record_cmdline_classification(cmdline());
 
-    // No EFI handoff on this path (see the fn docs).
+    // No EFI runtime handoff on this path (see the fn docs): the
+    // handoff record stays EMPTY so nothing reaches for runtime
+    // services, while the config-table carryover runs separately.
     // SAFETY: single-threaded boot, before any reader runs.
     unsafe { crate::firmware::store(crate::firmware::FirmwareHandoff::EMPTY) };
+    let regions = kexec_firmware_carryover(regions, &parsed);
 
     Ok(BootInfo {
         memory_map: regions,
@@ -600,6 +640,170 @@ unsafe fn parse_raw_bzimage(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
         }),
         framebuffer: parsed.framebuffer,
     })
+}
+
+/// Firmware carryover on the kexec path (#4269): walk the
+/// `setup_data` chain, and when both `efi_info` and a `SETUP_EFI`
+/// node are present, record the configuration tables from the
+/// physical array the node names (never the systab field Linux's
+/// `SetVirtualAddressMap` converted) plus the
+/// [`crate::firmware::KexecFirmware`] summary, then keep the TPM
+/// event logs out of usable RAM exactly as the firmware path
+/// does. DMI reads the recorded tables, so SMBIOS survives even
+/// where the legacy 0xF0000 anchor does not exist. Anything
+/// missing or malformed leaves `regions` and the recorded state
+/// untouched — carryover is never a boot requirement, and runtime
+/// services stay absent either way.
+fn kexec_firmware_carryover(
+    regions: &'static [MemRegion],
+    parsed: &bzimage::ParsedBootParams,
+) -> &'static [MemRegion] {
+    let read = crate::esrt::early_reader(narf_memory::mapped_window_end());
+    let summary = bzimage::walk_setup_data(parsed.setup_data, &read);
+    let (Some(efi), Some(esd)) = (parsed.efi, summary.efi) else {
+        return regions;
+    };
+    // SAFETY: single-threaded boot, before any reader runs.
+    let recorded =
+        unsafe { crate::firmware::record_efi_config_tables_kexec(efi.systab, esd.tables, &read) };
+    if !recorded {
+        return regions;
+    }
+    // The loader's EFI memmap copy: evidence for the ESRT/BGRT
+    // reservations below (which descriptor holds each table),
+    // never runtime adoption.
+    // SAFETY: single-threaded boot, before any reader runs.
+    unsafe {
+        crate::firmware::record_kexec_efi_memory_map(
+            efi.memmap,
+            efi.memmap_size,
+            efi.memdesc_size,
+            efi.memdesc_version,
+            &read,
+        )
+    };
+    // SAFETY: single-threaded boot, before any reader runs.
+    unsafe {
+        crate::firmware::record_kexec_firmware(crate::firmware::KexecFirmware {
+            systab: efi.systab,
+            memmap: efi.memmap,
+            memmap_size: efi.memmap_size,
+            memdesc_size: efi.memdesc_size,
+            secure_boot: parsed.secure_boot,
+            setup_data_nodes: summary.nodes,
+            setup_data_malformed: summary.malformed,
+        })
+    };
+    // ESRT/BGRT/memattr from the recorded tables + parsed
+    // memmap, the same reservations the firmware path makes;
+    // all optional and never boot-failing. Reserving the
+    // memattr table does not adopt runtime services: the
+    // recorded outcome is evidence for the adoption slice,
+    // and efivars keep refusing until it lands (#4269).
+    let regions = reserve_esrt_kexec(regions);
+    let regions = reserve_bgrt_kexec(regions);
+    let regions = reserve_memattr_kexec(regions);
+    reserve_tpm_eventlog(regions)
+}
+
+/// `regions` with the ESRT carved out, resolved through the
+/// recorded configuration tables (kexec path, #4269).
+fn reserve_esrt_kexec(regions: &'static [MemRegion]) -> &'static [MemRegion] {
+    let read = crate::esrt::early_reader(narf_memory::mapped_window_end());
+    let Some(phys) = crate::firmware::efi_config_tables().and_then(|t| t.esrt) else {
+        return regions;
+    };
+    let map = crate::firmware::efi_memory_map().unwrap_or(&[]);
+    let Some((lo, hi)) = crate::esrt::find_at(phys, map, &read).and_then(|e| e.reservation())
+    else {
+        return regions;
+    };
+    // SAFETY: single-threaded boot; KERNEL_MAP written only here.
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(KERNEL_MAP) };
+    let Ok(n) = crate::esrt::carve(regions, lo, hi, out) else {
+        return regions;
+    };
+    let out: &'static [MemRegion] = out;
+    let carved = &out[..n];
+    if validate_memory_map(carved).is_err() {
+        return regions;
+    }
+    crate::esrt::record_reserved(lo, hi);
+    carved
+}
+
+/// `regions` with the BGRT image carved out, resolved through
+/// the recorded RSDP (kexec path, #4269).
+fn reserve_bgrt_kexec(regions: &'static [MemRegion]) -> &'static [MemRegion] {
+    let read = crate::esrt::early_reader(narf_memory::mapped_window_end());
+    let Some(rsdp) = crate::firmware::efi_config_tables().and_then(|t| t.acpi_rsdp()) else {
+        return regions;
+    };
+    let map = crate::firmware::efi_memory_map().unwrap_or(&[]);
+    let Some(bgrt) = crate::bgrt::find_from_rsdp(rsdp, map, &read) else {
+        return regions;
+    };
+    let Some((lo, hi)) = bgrt.reservation() else {
+        crate::bgrt::record_accepted(bgrt);
+        return regions;
+    };
+    // SAFETY: single-threaded boot; KERNEL_MAP_BGRT written only here.
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(KERNEL_MAP_BGRT) };
+    let Ok(n) = crate::esrt::carve(regions, lo, hi, out) else {
+        return regions;
+    };
+    let out: &'static [MemRegion] = out;
+    let carved = &out[..n];
+    if validate_memory_map(carved).is_err() {
+        return regions;
+    }
+    crate::bgrt::record_accepted(bgrt);
+    carved
+}
+
+/// `regions` with the Memory Attributes Table carved out,
+/// resolved through the recorded configuration tables (kexec
+/// path, #4269). The descriptor stride comes from the
+/// loader's EFI memmap copy recorded above; without it the
+/// header checks have no bound and the table is not used.
+fn reserve_memattr_kexec(regions: &'static [MemRegion]) -> &'static [MemRegion] {
+    let Some(phys) = crate::firmware::efi_config_tables().and_then(|t| t.memattr) else {
+        return regions;
+    };
+    if crate::firmware::efi_memory_map().is_none() {
+        return regions;
+    }
+    let stride = crate::firmware::efi_memory_map_descriptor_size();
+    let read = crate::esrt::early_reader(narf_memory::mapped_window_end());
+    let table = match crate::memattr::find_at(phys, stride, &read) {
+        Ok(table) => table,
+        Err(refused) => {
+            crate::memattr::record(Err(refused));
+            return regions;
+        }
+    };
+    let not_kept = |regions| {
+        crate::memattr::record(Err(crate::memattr::Refused::NotKept(table)));
+        regions
+    };
+    let Some((lo, hi)) = table.reservation() else {
+        return not_kept(regions);
+    };
+    // SAFETY: single-threaded boot; KERNEL_MAP_MEMATTR is
+    // written only here on this path (the firmware path's
+    // reserve_memattr never runs on a bzImage handoff),
+    // before the returned slice is handed out.
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(KERNEL_MAP_MEMATTR) };
+    let Ok(n) = crate::esrt::carve(regions, lo, hi, out) else {
+        return not_kept(regions);
+    };
+    let out: &'static [MemRegion] = out;
+    let carved = &out[..n];
+    if validate_memory_map(carved).is_err() {
+        return not_kept(regions);
+    }
+    crate::memattr::record(Ok(table));
+    carved
 }
 
 /// `regions` with `[lo, hi)` page-rounded and carved out of usable

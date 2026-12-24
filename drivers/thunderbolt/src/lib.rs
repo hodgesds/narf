@@ -116,12 +116,17 @@ fn do_exit() {
 }
 
 /// Discover controllers during Device init and start native CMs during Late init.
+/// With `module-only` nothing is registered: the `.ko` (or no
+/// driver) owns the NHI match, never both (#4080).
 #[cfg(feature = "builtin")]
 pub fn register_initcalls() {
-    use narf_init::{InitResult, Stage};
-    narf_init::register(Stage::Device, "usb4-nhi", || {
-        register();
-        InitResult::Ok
-    });
-    narf_init::register(Stage::Late, "usb4-native-cm", runtime::start);
+    #[cfg(not(feature = "module-only"))]
+    {
+        use narf_init::{InitResult, Stage};
+        narf_init::register(Stage::Device, "usb4-nhi", || {
+            register();
+            InitResult::Ok
+        });
+        narf_init::register(Stage::Late, "usb4-native-cm", runtime::start);
+    }
 }

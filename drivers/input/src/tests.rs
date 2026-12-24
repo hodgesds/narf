@@ -282,6 +282,59 @@ fn smoke_i8042_e0_navigation_cluster() -> TestResult {
 }
 kernel_test_in!("drivers/input", smoke_i8042_e0_navigation_cluster);
 
+fn smoke_i8042_keymap_matches_atkbd() -> TestResult {
+    // The keymap EVIOCGKEYCODE reads, indexed by atkbd compat scancode:
+    // the set-1 make code, plus 0x80 behind an E0 prefix. Expected values
+    // are atkbd's own (Linux `atkbd_set2_keycode`), one per key block.
+    use narf_input::evdev::key;
+
+    let keymap = crate::i8042::__default_keymap_for_test();
+    let rows = keymap.entries();
+    if rows.len() != 512 {
+        return TestResult::Fail("atkbd's table has 512 rows");
+    }
+    let expected: [(usize, u16); 17] = [
+        (0x01, key::KEY_ESC),
+        (0x1D, key::KEY_LEFTCTRL),
+        (0x1E, key::KEY_A),
+        (0x47, key::KEY_KP7),
+        (0x56, key::KEY_102ND),
+        (0x58, key::KEY_F12),
+        (0x9C, key::KEY_KPENTER),
+        (0x9D, key::KEY_RIGHTCTRL),
+        (0xB7, key::KEY_SYSRQ),
+        (0xC7, key::KEY_HOME),
+        (0xC5, key::KEY_PAUSE),
+        (0xDD, key::KEY_COMPOSE),
+        (0xB0, key::KEY_VOLUMEUP),
+        (0xDE, key::KEY_POWER),
+        (0xEF, 112),               // KEY_MACRO
+        (0xAA, key::KEY_RESERVED), // the fake shift is no key
+        (0x1FF, key::KEY_RESERVED),
+    ];
+    for (index, code) in expected {
+        if rows[index].scancode != index as u32 {
+            return TestResult::Fail("a row's index is its scancode");
+        }
+        if rows[index].keycode != code {
+            return TestResult::Fail("a scancode maps to the wrong key");
+        }
+    }
+    // Keycodes 96 and up are not their own scancodes: with a second row,
+    // remapping Right Ctrl would leave the key half there.
+    if rows
+        .iter()
+        .filter(|row| row.keycode == key::KEY_RIGHTCTRL)
+        .count()
+        != 1
+        || (0x60..=0x6F).any(|index| rows[index].keycode != key::KEY_RESERVED)
+    {
+        return TestResult::Fail("a make code past F12 has a key");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_i8042_keymap_matches_atkbd);
+
 fn smoke_i8042_e0_original_six_regression() -> TestResult {
     // The six E0 keys that already decoded before the table was
     // completed must not regress: RightCtrl E0 1D, RightAlt E0 38,
@@ -3672,6 +3725,47 @@ mod i2c_hid_smokes {
         smoke_i2c_hid_descriptor_rejects_wrong_major_version
     );
 
+    fn smoke_i2c_hid_descriptor_rejects_zero_report_desc_length() -> TestResult {
+        // Issue #2812: a 0-length report descriptor must not bind.
+        let mut bytes = make_descriptor_bytes();
+        bytes[4] = 0;
+        bytes[5] = 0; // wReportDescLength = 0
+        match HidDescriptor::parse(&bytes) {
+            Err(I2cHidError::BadDescriptor) => {}
+            _ => return TestResult::Fail("zero report-desc length should have been rejected"),
+        }
+        let mut bytes = make_descriptor_bytes();
+        bytes[10] = 1;
+        bytes[11] = 0; // wMaxInputLength = 1 < 2-byte length prefix
+        match HidDescriptor::parse(&bytes) {
+            Err(I2cHidError::BadDescriptor) => TestResult::Pass,
+            _ => TestResult::Fail("degenerate max-input length should have been rejected"),
+        }
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_i2c_hid_descriptor_rejects_zero_report_desc_length
+    );
+
+    fn smoke_mt_touch_major_minor_is_max_min() -> TestResult {
+        // Issue #2808: Linux mt_process_slot reports major/minor as
+        // max/min of width/height, whichever way round they arrive.
+        use crate::i2c_hid_touch::__touch_major_minor_for_test as mm;
+        if mm(Some(30), Some(10)) != (Some(30), Some(10))
+            || mm(Some(10), Some(30)) != (Some(30), Some(10))
+            || mm(Some(12), None) != (Some(12), None)
+            || mm(None, Some(12)) != (Some(12), None)
+            || mm(None, None) != (None, None)
+        {
+            return TestResult::Fail("touch major/minor is not max/min of width/height");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_mt_touch_major_minor_is_max_min
+    );
+
     pub(super) fn run_async<F>(fut: F) -> TestResult
     where
         F: core::future::Future<Output = TestResult> + Send + 'static,
@@ -4917,10 +5011,14 @@ mod i2c_hid_bind_smokes {
                 pressure: None,
                 in_range: tip,
                 confidence: true,
+                width: None,
+                height: None,
             }],
             contact_count: 1,
             scan_time: 0,
             button1: false,
+            button2: false,
+            button3: false,
         }
     }
 
@@ -4929,7 +5027,7 @@ mod i2c_hid_bind_smokes {
         __reset_global_ring_for_test();
         let mut lx: Option<i32> = None;
         let mut ly: Option<i32> = None;
-        let mut lb = false;
+        let mut lb = 0u8;
 
         // First touch: no last position → dx/dy=0, suppressed.
         push_ptp_pointer(&one_contact(100, 200, true), &mut lx, &mut ly, &mut lb);
@@ -4962,7 +5060,7 @@ mod i2c_hid_bind_smokes {
         __reset_global_ring_for_test();
         let mut lx: Option<i32> = None;
         let mut ly: Option<i32> = None;
-        let mut lb = false;
+        let mut lb = 0u8;
 
         let mut r = one_contact(50, 50, true);
         // First sample primes the deltas; suppressed (no motion).
@@ -4997,7 +5095,7 @@ mod i2c_hid_bind_smokes {
         __reset_global_ring_for_test();
         let mut lx: Option<i32> = None;
         let mut ly: Option<i32> = None;
-        let mut lb = false;
+        let mut lb = 0u8;
 
         push_ptp_pointer(&one_contact(10, 20, true), &mut lx, &mut ly, &mut lb);
         push_ptp_pointer(&one_contact(15, 25, true), &mut lx, &mut ly, &mut lb);
@@ -5052,7 +5150,11 @@ mod i2c_hid_bind_smokes {
             "",
             InputId::new(bus::I2C, 0x04F3, 0x3045, 0x0001),
         );
-        let caps = build_ptp_caps(&profile, &identity);
+        let caps = build_ptp_caps(
+            &profile,
+            &identity,
+            crate::hid_mt_features::ButtonType::Unknown,
+        );
         if !caps.has_prop(prop::BUTTONPAD) || !caps.has_prop(prop::POINTER) {
             return TestResult::Fail("PTP caps must carry POINTER+BUTTONPAD props");
         }
@@ -5071,12 +5173,16 @@ mod i2c_hid_bind_smokes {
             pressure: None,
             in_range: tip,
             confidence: true,
+            width: None,
+            height: None,
         };
         let down = DecodedReport {
             contacts: alloc::vec![contact(7, true, 100, 200), contact(9, true, 300, 400)],
             contact_count: 2,
             scan_time: 0,
             button1: true,
+            button2: false,
+            button3: false,
         };
         let n = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &down);
         if n == 0 {
@@ -5110,6 +5216,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 2,
             scan_time: 0,
             button1: false,
+            button2: false,
+            button3: false,
         };
         let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &up);
         let mut events = alloc::vec::Vec::new();
@@ -5132,6 +5240,84 @@ mod i2c_hid_bind_smokes {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input/i2c-hid", smoke_ptp_reports_reach_evdev_node);
+
+    // Palm tool type reaches evdev (issue #2807): a Win8 pad
+    // with a Confidence usage gains MT_QUIRK_CONFIDENCE, so a
+    // non-confident contact reports ABS_MT_TOOL_TYPE=MT_TOOL_PALM
+    // and the same contact turning confident re-reports FINGER.
+    fn smoke_ptp_palm_tool_type_reaches_evdev() -> TestResult {
+        use crate::hid_multitouch::MtClass;
+        use crate::i2c_hid_touch::{
+            __new_ptp_state_for_class_for_test, __pump_ptp_to_evdev_for_test, build_ptp_caps,
+        };
+        use narf_input::abs;
+        use narf_input::evdev::{DeviceCaps, EventType, ROUTER};
+        use narf_input::mt::{MT_TOOL_FINGER, MT_TOOL_PALM};
+
+        let blob = narf_hid::ptp::__ptp_descriptor_blob();
+        let parsed = match narf_hid::parse(blob) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("parse(PTP_DESCRIPTOR) failed"),
+        };
+        let profile = match narf_hid::ptp::detect(&parsed) {
+            Some(p) => p,
+            None => return TestResult::Fail("PTP detect rejected the descriptor"),
+        };
+        let caps = build_ptp_caps(
+            &profile,
+            &DeviceCaps::new(),
+            crate::hid_mt_features::ButtonType::Unknown,
+        );
+        if caps.abs_info(abs::ABS_MT_TOOL_TYPE).is_none() {
+            return TestResult::Fail("PTP caps must declare ABS_MT_TOOL_TYPE");
+        }
+        let (id, node) = ROUTER.register_device(caps);
+        let reader = ROUTER.open_reader(id).expect("reader");
+        let mut state = __new_ptp_state_for_class_for_test(profile.contacts_max, MtClass::Win8);
+        let frame = |confidence: bool| DecodedReport {
+            contacts: alloc::vec![DecodedContact {
+                tip_switch: true,
+                contact_id: 7,
+                x: 100,
+                y: 200,
+                pressure: None,
+                in_range: true,
+                confidence,
+                width: None,
+                height: None,
+            }],
+            contact_count: 1,
+            scan_time: 0,
+            button1: false,
+            button2: false,
+            button3: false,
+        };
+        let drain_tool = |reader: &narf_input::evdev::Reader| {
+            let mut tool = None;
+            while let Some(ev) = reader.poll_event() {
+                if ev.type_ == EventType::Abs && ev.code == abs::ABS_MT_TOOL_TYPE {
+                    tool = Some(ev.value);
+                }
+            }
+            tool
+        };
+        let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &frame(false));
+        if drain_tool(&reader) != Some(MT_TOOL_PALM) {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("non-confident Win8 contact must report MT_TOOL_PALM");
+        }
+        let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &frame(true));
+        let tool = drain_tool(&reader);
+        ROUTER.unregister_device(id);
+        if tool != Some(MT_TOOL_FINGER) {
+            return TestResult::Fail("confident contact must re-report MT_TOOL_FINGER");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_ptp_palm_tool_type_reaches_evdev
+    );
 
     // Tracking ids are kernel-issued (Linux input_mt_new_trkid), not
     // wire contact ids: the same wire id re-touching after release
@@ -5160,7 +5346,11 @@ mod i2c_hid_bind_smokes {
             "",
             InputId::new(bus::I2C, 0x04F3, 0x3045, 0x0001),
         );
-        let caps = build_ptp_caps(&profile, &identity);
+        let caps = build_ptp_caps(
+            &profile,
+            &identity,
+            crate::hid_mt_features::ButtonType::Unknown,
+        );
         let (id, node) = ROUTER.register_device(caps);
         let reader = ROUTER.open_reader(id).expect("reader");
         let mut state = __new_ptp_state_for_class_for_test(profile.contacts_max, MtClass::Win8);
@@ -5173,10 +5363,14 @@ mod i2c_hid_bind_smokes {
                 pressure: None,
                 in_range: tip,
                 confidence: true,
+                width: None,
+                height: None,
             }],
             contact_count: 1,
             scan_time: 0,
             button1: false,
+            button2: false,
+            button3: false,
         };
         let mut issued = alloc::vec::Vec::new();
         for tip in [true, false, true] {
@@ -5230,7 +5424,11 @@ mod i2c_hid_bind_smokes {
             "",
             InputId::new(bus::I2C, 0x04F3, 0x3045, 0x0001),
         );
-        let caps = build_ptp_caps(&profile, &identity);
+        let caps = build_ptp_caps(
+            &profile,
+            &identity,
+            crate::hid_mt_features::ButtonType::Unknown,
+        );
         let (id, node) = ROUTER.register_device(caps);
         let reader = ROUTER.open_reader(id).expect("reader");
         let mut state = __new_ptp_state_for_class_for_test(profile.contacts_max, MtClass::Win8);
@@ -5243,6 +5441,8 @@ mod i2c_hid_bind_smokes {
             pressure: None,
             in_range: tip,
             confidence: true,
+            width: None,
+            height: None,
         };
         // Packet 1: declares a 2-contact frame, carries 1 — nothing
         // may reach the node yet.
@@ -5251,6 +5451,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 2,
             scan_time: 100,
             button1: false,
+            button2: false,
+            button3: false,
         };
         if __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &p1) != 0 {
             ROUTER.unregister_device(id);
@@ -5266,6 +5468,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 0,
             scan_time: 100,
             button1: false,
+            button2: false,
+            button3: false,
         };
         if __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &p2) == 0 {
             ROUTER.unregister_device(id);
@@ -5320,7 +5524,11 @@ mod i2c_hid_bind_smokes {
             "",
             InputId::new(bus::I2C, 0x04F3, 0x3045, 0x0001),
         );
-        let caps = build_ptp_caps(&profile, &identity);
+        let caps = build_ptp_caps(
+            &profile,
+            &identity,
+            crate::hid_mt_features::ButtonType::Unknown,
+        );
         let (id, node) = ROUTER.register_device(caps);
         let reader = ROUTER.open_reader(id).expect("reader");
         // The 0x0018 class carries `NOT_SEEN_MEANS_UP`, so a
@@ -5340,6 +5548,8 @@ mod i2c_hid_bind_smokes {
             pressure: None,
             in_range: tip,
             confidence: true,
+            width: None,
+            height: None,
         };
         // Two contacts down + clickpad button, one frame.
         let down = DecodedReport {
@@ -5347,6 +5557,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 2,
             scan_time: 100,
             button1: true,
+            button2: false,
+            button3: false,
         };
         let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &down);
         while reader.poll_event().is_some() {}
@@ -5357,6 +5569,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 0,
             scan_time: 200,
             button1: false,
+            button2: false,
+            button3: false,
         };
         if __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &sentinel) == 0 {
             ROUTER.unregister_device(id);
@@ -5413,7 +5627,11 @@ mod i2c_hid_bind_smokes {
             "",
             InputId::new(bus::I2C, 0x27C6, 0x01E8, 0x0001),
         );
-        let caps = build_ptp_caps(&profile, &identity);
+        let caps = build_ptp_caps(
+            &profile,
+            &identity,
+            crate::hid_mt_features::ButtonType::Unknown,
+        );
         let (id, node) = ROUTER.register_device(caps);
         let reader = ROUTER.open_reader(id).expect("reader");
         // Goodix 0x0018 class: NOT_SEEN_MEANS_UP + HOVERING +
@@ -5431,12 +5649,16 @@ mod i2c_hid_bind_smokes {
             pressure: None,
             in_range: tip,
             confidence: true,
+            width: None,
+            height: None,
         };
         let down = DecodedReport {
             contacts: alloc::vec![contact(7, true, 100, 200), contact(9, true, 300, 400)],
             contact_count: 2,
             scan_time: 100,
             button1: false,
+            button2: false,
+            button3: false,
         };
         let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &down);
         while reader.poll_event().is_some() {}
@@ -5447,6 +5669,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 1,
             scan_time: 200,
             button1: false,
+            button2: false,
+            button3: false,
         };
         if __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &partial) == 0 {
             ROUTER.unregister_device(id);
@@ -5503,7 +5727,11 @@ mod i2c_hid_bind_smokes {
             "",
             InputId::new(bus::I2C, 0x04F3, 0x3045, 0x0001),
         );
-        let caps = build_ptp_caps(&profile, &identity);
+        let caps = build_ptp_caps(
+            &profile,
+            &identity,
+            crate::hid_mt_features::ButtonType::Unknown,
+        );
         let (id, node) = ROUTER.register_device(caps);
         let reader = ROUTER.open_reader(id).expect("reader");
         let mut state = __new_ptp_state_for_class_for_test(profile.contacts_max, MtClass::Win8);
@@ -5516,12 +5744,16 @@ mod i2c_hid_bind_smokes {
             pressure: None,
             in_range: tip,
             confidence: true,
+            width: None,
+            height: None,
         };
         let down = DecodedReport {
             contacts: alloc::vec![contact(7, true, 100, 200), contact(9, true, 300, 400)],
             contact_count: 2,
             scan_time: 100,
             button1: true,
+            button2: false,
+            button3: false,
         };
         let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &down);
         while reader.poll_event().is_some() {}
@@ -5532,6 +5764,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 0,
             scan_time: 200,
             button1: false,
+            button2: false,
+            button3: false,
         };
         let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &sentinel);
         let mut events = alloc::vec::Vec::new();
@@ -5581,7 +5815,11 @@ mod i2c_hid_bind_smokes {
             "",
             InputId::new(bus::I2C, 0x04F3, 0x3045, 0x0001),
         );
-        let mut caps = build_ptp_caps(&profile, &identity);
+        let mut caps = build_ptp_caps(
+            &profile,
+            &identity,
+            crate::hid_mt_features::ButtonType::Unknown,
+        );
         add_mt_distance_axis(&mut caps);
         if caps.abs_info(abs::ABS_MT_DISTANCE).map(|i| i.max) != Some(1) {
             return TestResult::Fail("ABS_MT_DISTANCE axis must be declared 0..=1");
@@ -5598,6 +5836,8 @@ mod i2c_hid_bind_smokes {
             pressure: None,
             in_range,
             confidence: true,
+            width: None,
+            height: None,
         };
         let has = |events: &alloc::vec::Vec<narf_input::evdev::EvdevEvent>,
                    type_: EventType,
@@ -5613,6 +5853,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 1,
             scan_time: 100,
             button1: false,
+            button2: false,
+            button3: false,
         };
         let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &hover);
         let mut events = alloc::vec::Vec::new();
@@ -5631,6 +5873,8 @@ mod i2c_hid_bind_smokes {
             contact_count: 1,
             scan_time: 200,
             button1: false,
+            button2: false,
+            button3: false,
         };
         let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &touch);
         let mut events = alloc::vec::Vec::new();
@@ -6925,6 +7169,8 @@ mod i2c_hid_touch_smokes {
                     y: f.y as i32,
                     pressure: f.pressure as i32,
                     touch_major: Some(f.w_x.max(f.w_y) as i32),
+                    touch_minor: None,
+                    tool_type: None,
                 })
                 .collect();
             let mut state = crate::rmi4_core::Rmi4PumpState::new();
@@ -9135,6 +9381,7 @@ fn smoke_rmi4_interrupt_map_wide_and_enabled_mask() -> TestResult {
         f12_sensor: None,
         interrupt_map: map,
         platform: Default::default(),
+        optional: crate::rmi4_core::optional_functions(&table),
     };
     if probe.irq_source_count() != 11 {
         return TestResult::Fail("irq_source_count must be 11");
@@ -9142,11 +9389,12 @@ fn smoke_rmi4_interrupt_map_wide_and_enabled_mask() -> TestResult {
     if probe.num_irq_status_regs() != 2 {
         return TestResult::Fail("num_irq_status_regs must be 2");
     }
-    // Enabled: F$01 bit 0, F$11 abs bit 6, F$12 abs bit 8,
-    // F$30 bit 10 — and nothing else (no F$54 bit 1, no
-    // F$34/F$03/F$1A/F$21 bits, no rel bits 7/9).
-    if probe.enabled_irq_mask() != 0x541 {
-        return TestResult::Fail("enabled_irq_mask must be 0x541");
+    // Enabled: F$01 bit 0, F$03 bit 3, F$1A bit 4, F$21
+    // bit 5 (issue #2783 handlers), F$11 abs bit 6, F$12
+    // abs bit 8, F$30 bit 10 — and nothing else (no F$54
+    // bit 1, no F$34 bit 2, no rel bits 7/9).
+    if probe.enabled_irq_mask() != 0x579 {
+        return TestResult::Fail("enabled_irq_mask must be 0x579");
     }
     // HAS_PHYS_BUTTONS (issue #2781, Linux `gpio_data.disable`):
     // the F$30 source (bit 10) is never enabled, the rest of the
@@ -9155,7 +9403,7 @@ fn smoke_rmi4_interrupt_map_wide_and_enabled_mask() -> TestResult {
         f30_gpio_disabled: true,
         ..probe.clone()
     };
-    if disabled.enabled_irq_mask() != 0x141 {
+    if disabled.enabled_irq_mask() != 0x179 {
         return TestResult::Fail("disabled F$30 must drop bit 10 from enabled_irq_mask");
     }
     if probe.function_for_source(8) != Some(F12_2D_TOUCHPAD_NEXT) {
@@ -10460,6 +10708,8 @@ fn smoke_rmi4_pump_emits_no_relative_pointer_feed() -> TestResult {
         y,
         pressure: 10,
         touch_major: None,
+        touch_minor: None,
+        tool_type: None,
     };
     let absent = Rmi4Contact {
         present: false,
@@ -10467,6 +10717,8 @@ fn smoke_rmi4_pump_emits_no_relative_pointer_feed() -> TestResult {
         y: 0,
         pressure: 0,
         touch_major: None,
+        touch_minor: None,
+        tool_type: None,
     };
     let no_pointer = |what: &'static str| -> Option<TestResult> {
         if pop_pointer().is_some() {
@@ -10593,6 +10845,8 @@ fn smoke_rmi4_pump_emits_mapped_buttons() -> TestResult {
         y: 200,
         pressure: 10,
         touch_major: None,
+        touch_minor: None,
+        tool_type: None,
     };
     let drain = || {
         let mut events = alloc::vec::Vec::new();
@@ -10685,6 +10939,8 @@ fn smoke_rmi4_pump_twelve_contacts() -> TestResult {
         y: 200,
         pressure: 10,
         touch_major: None,
+        touch_minor: None,
+        tool_type: None,
     });
     if pump.pump_contacts(None, &contacts, Some((false, false, false)), bounds) != 12 {
         return TestResult::Fail("12-contact frame must push 12 TouchEvents");
@@ -10717,6 +10973,87 @@ fn smoke_rmi4_pump_twelve_contacts() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/input/rmi4", smoke_rmi4_pump_twelve_contacts);
+
+/// Issue #2772: F$12 palm/stylus objects are slotted with
+/// `MT_TOOL_PALM`/`MT_TOOL_PEN` (Linux `rmi_f12_process_objects`)
+/// instead of being dropped; cover/debris stay untracked.
+fn smoke_rmi4_f12_palm_stylus_tool_types() -> TestResult {
+    use crate::rmi4_core::{f12_object, F12Object, Rmi4Contact, Rmi4PumpBounds, Rmi4PumpState};
+    use narf_input::{
+        __reset_global_ring_for_test, abs,
+        evdev::{EventType, ROUTER},
+        init_global_ring, mt, AxisInfo,
+    };
+    let obj = |t: u8| F12Object {
+        object_type: t,
+        present: true,
+        ..Default::default()
+    };
+    if obj(f12_object::PALM).tool_type() != Some(mt::MT_TOOL_PALM)
+        || obj(f12_object::STYLUS).tool_type() != Some(mt::MT_TOOL_PEN)
+        || obj(f12_object::STYLUS_2).tool_type() != Some(mt::MT_TOOL_PEN)
+        || obj(f12_object::ERASER).tool_type() != Some(mt::MT_TOOL_PEN)
+        || obj(f12_object::FINGER).tool_type() != Some(mt::MT_TOOL_FINGER)
+        || obj(f12_object::COVER).tool_type().is_some()
+        || obj(f12_object::SMALL_OBJECT).tool_type().is_some()
+    {
+        return TestResult::Fail("F12 object -> MT_TOOL mapping wrong");
+    }
+    init_global_ring(32);
+    __reset_global_ring_for_test();
+    let mut caps = narf_input::evdev::DeviceCaps::new();
+    caps.add_abs_info(
+        abs::ABS_MT_TOOL_TYPE,
+        AxisInfo {
+            min: 0,
+            max: mt::MT_TOOL_MAX,
+            fuzz: 0,
+            flat: 0,
+            res: 0,
+        },
+    );
+    let (id, node) = ROUTER.register_device(caps);
+    let reader = ROUTER.open_reader(id).expect("reader");
+    let mut pump = Rmi4PumpState::new();
+    let bounds = Rmi4PumpBounds {
+        x_min: 0,
+        x_max: 1000,
+        y_min: 0,
+        y_max: 1000,
+    };
+    let contact = |x: i32, tool: i32| Rmi4Contact {
+        present: true,
+        x,
+        y: 200,
+        pressure: 10,
+        touch_major: None,
+        touch_minor: None,
+        tool_type: Some(tool),
+    };
+    pump.pump_contacts(
+        Some(&node),
+        &[
+            contact(100, mt::MT_TOOL_PALM),
+            contact(400, mt::MT_TOOL_PEN),
+        ],
+        Some((false, false, false)),
+        bounds,
+    );
+    let mut palm = false;
+    let mut pen = false;
+    while let Some(ev) = reader.poll_event() {
+        if ev.type_ == EventType::Abs && ev.code == abs::ABS_MT_TOOL_TYPE {
+            palm |= ev.value == mt::MT_TOOL_PALM;
+            pen |= ev.value == mt::MT_TOOL_PEN;
+        }
+    }
+    ROUTER.unregister_device(id);
+    if !palm || !pen {
+        return TestResult::Fail("palm/pen slots must report their TOOL_TYPE");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_f12_palm_stylus_tool_types);
 
 /// Issue #2849: tracking ids are monotonic per new contact
 /// (Linux `input_mt_new_trkid`), never the slot index — a
@@ -10764,6 +11101,8 @@ fn smoke_rmi4_pump_tracking_ids_fresh_after_release() -> TestResult {
         y,
         pressure: 10,
         touch_major: None,
+        touch_minor: None,
+        tool_type: None,
     };
     let absent = Rmi4Contact {
         present: false,
@@ -10771,6 +11110,8 @@ fn smoke_rmi4_pump_tracking_ids_fresh_after_release() -> TestResult {
         y: 0,
         pressure: 0,
         touch_major: None,
+        touch_minor: None,
+        tool_type: None,
     };
     let drain = || {
         let mut events = alloc::vec::Vec::new();
@@ -10920,6 +11261,8 @@ fn smoke_rmi4_pump_tracking_ids_wrap_at_trkid_max() -> TestResult {
         y: 200,
         pressure: 10,
         touch_major: None,
+        touch_minor: None,
+        tool_type: None,
     };
     let absent = Rmi4Contact {
         present: false,
@@ -10927,6 +11270,8 @@ fn smoke_rmi4_pump_tracking_ids_wrap_at_trkid_max() -> TestResult {
         y: 0,
         pressure: 0,
         touch_major: None,
+        touch_minor: None,
+        tool_type: None,
     };
     let down_id = |pump: &mut Rmi4PumpState| -> Option<i32> {
         pump.pump_contacts(None, &[contact], Some((false, false, false)), bounds);
@@ -11733,6 +12078,56 @@ kernel_test_in!(
     smoke_mt_button1_press_emits_pointer_left
 );
 
+fn smoke_mt_ptp_button2_external_left_button3_right() -> TestResult {
+    use crate::hid_multitouch::{
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_for_test,
+        __reset_registry_for_test,
+    };
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_pointer, PointerButtons};
+    init_global_ring(16);
+    __reset_global_ring_for_test();
+    __reset_registry_for_test();
+    let dev = __attach_synth_pad_for_test(MtClass::Win8, 5);
+    // External Button 2 alone is BTN_LEFT (Linux code-- mapping /
+    // WIN8_PTP_BUTTONS OR), Button 3 is BTN_RIGHT (issue #2804).
+    let mut f = __build_ptp_decoded_for_test(&[(1, false, 0, 0)], false);
+    f.button2 = true;
+    let _ = dev.pump_ptp(&f);
+    let p = match pop_pointer() {
+        Some(p) => p,
+        None => return TestResult::Fail("expected PointerEvent on button2 press"),
+    };
+    if p.buttons != PointerButtons::LEFT {
+        return TestResult::Fail("button2 must emit LEFT only");
+    }
+    let mut f = __build_ptp_decoded_for_test(&[(1, false, 0, 0)], false);
+    f.button2 = true;
+    f.button3 = true;
+    let _ = dev.pump_ptp(&f);
+    let p = match pop_pointer() {
+        Some(p) => p,
+        None => return TestResult::Fail("expected PointerEvent on button3 press"),
+    };
+    if p.buttons != PointerButtons::LEFT | PointerButtons::RIGHT {
+        return TestResult::Fail("button3 must add RIGHT beside LEFT");
+    }
+    // Release both: one empty-buttons transition, no stuck right.
+    let f = __build_ptp_decoded_for_test(&[(1, false, 0, 0)], false);
+    let _ = dev.pump_ptp(&f);
+    let p = match pop_pointer() {
+        Some(p) => p,
+        None => return TestResult::Fail("expected PointerEvent on button release"),
+    };
+    if p.buttons != PointerButtons::EMPTY {
+        return TestResult::Fail("release must clear LEFT and RIGHT");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_ptp_button2_external_left_button3_right
+);
+
 fn smoke_mt_class_pump_emits_btn_touch_and_tool_keys() -> TestResult {
     use crate::hid_multitouch::{
         MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_for_test,
@@ -12353,7 +12748,8 @@ fn smoke_mt_duplicate_contact_in_frame_emits_once() -> TestResult {
         100,
         2,
     );
-    if dev.pump_ptp(&f) != 1 {
+    // The contact, `BTN_TOUCH`, `BTN_TOOL_FINGER` and the frame's end.
+    if dev.pump_ptp(&f) != 4 {
         return TestResult::Fail("duplicate contact in one frame must emit once");
     }
     let t = match pop_touch() {
@@ -12365,6 +12761,19 @@ fn smoke_mt_duplicate_contact_in_frame_emits_once() -> TestResult {
     }
     if pop_touch().is_some() {
         return TestResult::Fail("duplicate must not emit a second event");
+    }
+    // Nor does one that says the finger is up.
+    let f = __build_ptp_decoded_full_for_test(
+        &[(5, true, 110, 200), (5, false, 110, 200)],
+        false,
+        110,
+        2,
+    );
+    // The contact and the frame's end: no button lets go.
+    let emitted = dev.pump_ptp(&f);
+    let moved = pop_touch().is_some_and(|t| t.state == TouchState::Move);
+    if emitted != 2 || !moved || pop_touch().is_some() {
+        return TestResult::Fail("a lifted duplicate must not lift the finger");
     }
     TestResult::Pass
 }
@@ -13269,7 +13678,7 @@ kernel_test_in!(
 );
 
 fn smoke_hid_rmi_clickpad_quirk_path() -> TestResult {
-    use crate::hid_rmi::{clickpad_btn_left, is_clickpad, DeviceQuirks};
+    use crate::hid_rmi::{is_clickpad, DeviceQuirks};
     // Synaptics ThinkPad-class touchpad: no HAS_PHYS_BUTTONS,
     // 0 mech_mouse_btns → clickpad.
     if !is_clickpad(false, 0) {
@@ -13279,13 +13688,6 @@ fn smoke_hid_rmi_clickpad_quirk_path() -> TestResult {
     let razer_quirks = DeviceQuirks::HAS_PHYS_BUTTONS;
     if is_clickpad(razer_quirks.contains(DeviceQuirks::HAS_PHYS_BUTTONS), 2) {
         return TestResult::Fail("phys-buttons quirk + 2 mech_mouse_btns must NOT be clickpad");
-    }
-    // F$30 bitmap 0b001 → BTN_LEFT pressed on clickpad.
-    if !clickpad_btn_left(0b001) {
-        return TestResult::Fail("clickpad_btn_left should fire on bit 0");
-    }
-    if clickpad_btn_left(0b010) {
-        return TestResult::Fail("clickpad_btn_left must ignore bit 1");
     }
     TestResult::Pass
 }
@@ -14692,7 +15094,11 @@ fn smoke_ptp_caps_finger_tools_and_physical_resolution() -> TestResult {
     y.unit = 0x13;
     y.unit_exp = -2;
     let identity = DeviceCaps::new();
-    let caps = build_ptp_caps(&profile, &identity);
+    let caps = build_ptp_caps(
+        &profile,
+        &identity,
+        crate::hid_mt_features::ButtonType::Unknown,
+    );
     for key in [
         btn::BTN_TOOL_FINGER,
         btn::BTN_TOOL_DOUBLETAP,
@@ -14715,9 +15121,13 @@ fn smoke_ptp_caps_finger_tools_and_physical_resolution() -> TestResult {
         }
     }
     profile.contacts[0].x.as_mut().unwrap().unit = 0;
-    if build_ptp_caps(&profile, &identity)
-        .abs_info(abs::ABS_X)
-        .map(|i| i.res)
+    if build_ptp_caps(
+        &profile,
+        &identity,
+        crate::hid_mt_features::ButtonType::Unknown,
+    )
+    .abs_info(abs::ABS_X)
+    .map(|i| i.res)
         != Some(0)
     {
         return TestResult::Fail("unsupported physical units must remain unknown");
@@ -14759,7 +15169,11 @@ fn smoke_hid_goodix_ptp_publication_buttonpad() -> TestResult {
         "",
         InputId::new(bus::I2C, GOODIX_VENDOR_ID, GOODIX_GT7868Q_01E8, 0x0001),
     );
-    let caps = build_ptp_caps(&profile, &identity);
+    let caps = build_ptp_caps(
+        &profile,
+        &identity,
+        crate::hid_mt_features::ButtonType::Unknown,
+    );
     if !caps.has_prop(prop::BUTTONPAD) || !caps.has_prop(prop::POINTER) {
         return TestResult::Fail("GT7868Q PTP caps must carry POINTER+BUTTONPAD props");
     }
@@ -14769,6 +15183,37 @@ kernel_test_in!(
     "drivers/input/hid-goodix",
     smoke_hid_goodix_ptp_publication_buttonpad
 );
+
+fn smoke_ptp_caps_pressurepad_prop() -> TestResult {
+    use crate::hid_mt_features::ButtonType;
+    use crate::i2c_hid_touch::build_ptp_caps;
+    use narf_input::evdev::{prop, DeviceCaps};
+    let blob = narf_hid::ptp::__ptp_descriptor_blob();
+    let parsed = match narf_hid::parse(blob) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("parse(PTP_DESCRIPTOR) failed"),
+    };
+    let profile = match narf_hid::ptp::detect(&parsed) {
+        Some(p) => p,
+        None => return TestResult::Fail("PTP detect rejected the descriptor"),
+    };
+    let identity = DeviceCaps::new();
+    // Linux `mt_touch_input_configured` (issue #2804): pressurepad
+    // publishes BUTTONPAD + PRESSUREPAD; clickpad and unknown
+    // (no Button Type field / GET failed) publish BUTTONPAD alone.
+    let pressure = build_ptp_caps(&profile, &identity, ButtonType::Pressurepad);
+    if !pressure.has_prop(prop::BUTTONPAD) || !pressure.has_prop(prop::PRESSUREPAD) {
+        return TestResult::Fail("pressurepad caps must carry BUTTONPAD+PRESSUREPAD");
+    }
+    for button_type in [ButtonType::Clickpad, ButtonType::Unknown] {
+        let caps = build_ptp_caps(&profile, &identity, button_type);
+        if !caps.has_prop(prop::BUTTONPAD) || caps.has_prop(prop::PRESSUREPAD) {
+            return TestResult::Fail("clickpad/unknown caps must carry BUTTONPAD only");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/i2c-hid", smoke_ptp_caps_pressurepad_prop);
 
 fn smoke_hid_goodix_nsmu_class_attach_synthesises_release() -> TestResult {
     // The NSMU class entry must flow through `MtDevice::attach`
@@ -15199,7 +15644,7 @@ kernel_test_in!(
 
 mod i2c_hid_keyboard_smokes {
     use narf_hid::keyboard::modbit;
-    use narf_input::evdev::{EventType, ROUTER};
+    use narf_input::evdev::{EventType, KeymapSelector, ROUTER};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     use crate::i2c_hid_keyboard::{
@@ -15308,17 +15753,21 @@ mod i2c_hid_keyboard_smokes {
         let (id, node) = ROUTER.register_device(build_keyboard_caps());
         let reader = ROUTER.open_reader(id).expect("reader");
 
-        // Press 'a' → expect one EV_KEY(30,1) then EV_SYN.
+        // Press 'a' → MSC_SCAN(0x70004), one EV_KEY(30,1), then EV_SYN.
         let n = pump_report(&node, &mut st, &decode(&p, 0, &[0x04]));
         if n != 1 {
             return TestResult::Fail("expected one key event dispatched");
+        }
+        match reader.poll_event() {
+            Some(ev) if ev.type_ == EventType::Msc && ev.code == 4 && ev.value == 0x7_0004 => {}
+            _ => return TestResult::Fail("key press must start with its MSC_SCAN"),
         }
         let key = match reader.poll_event() {
             Some(ev) => ev,
             None => return TestResult::Fail("no EV_KEY on ring"),
         };
         if key.type_ != EventType::Key || key.code != 30 || key.value != 1 {
-            return TestResult::Fail("first event must be KEY_A press");
+            return TestResult::Fail("MSC_SCAN must be followed by the KEY_A press");
         }
         let syn = match reader.poll_event() {
             Some(ev) => ev,
@@ -15330,6 +15779,21 @@ mod i2c_hid_keyboard_smokes {
         // Device caps must advertise KEY_A.
         if !ROUTER.caps(id).expect("caps").has(EventType::Key, 30) {
             return TestResult::Fail("keyboard caps must advertise KEY_A");
+        }
+
+        // Remapped to KEY_F1, the same usage presses F1.
+        if !node.set_keycode(KeymapSelector::Scancode(0x7_0004), 59) {
+            return TestResult::Fail("KEY_A's usage must have a keymap row");
+        }
+        pump_report(&node, &mut st, &decode(&p, 0, &[]));
+        while reader.poll_event().is_some() {}
+        pump_report(&node, &mut st, &decode(&p, 0, &[0x04]));
+        let pressed = core::iter::from_fn(|| reader.poll_event())
+            .filter(|ev| ev.type_ == EventType::Key)
+            .map(|ev| (ev.code, ev.value))
+            .collect::<alloc::vec::Vec<_>>();
+        if pressed != [(59, 1)] {
+            return TestResult::Fail("remapped usage must report its new keycode");
         }
         ROUTER.unregister_device(id);
         TestResult::Pass
@@ -20685,6 +21149,67 @@ mod smbus_rmi_smokes {
     }
     kernel_test_in!("drivers/input/smbus-rmi", smoke_smbus_rmi_f01_probe_ctrl0);
 
+    fn smoke_smbus_rmi_f01_probe_ctrl0_nosleep_mode() -> TestResult {
+        // Issue #2780: syna,nosleep-mode drives the NOSLEEP bit.
+        use narf_input::rmi4::{f01_probe_ctrl0_with_nosleep, F01_CONFIGURED, F01_NOSLEEP};
+        // Mode 2 (disable sleep) sets NOSLEEP even when clear.
+        if f01_probe_ctrl0_with_nosleep(0x00, Some(2)) != (F01_NOSLEEP | F01_CONFIGURED, false) {
+            return TestResult::Fail("nosleep-mode 2 must set NOSLEEP");
+        }
+        // Mode 1 (allow sleep) clears NOSLEEP even when set.
+        if f01_probe_ctrl0_with_nosleep(F01_NOSLEEP, Some(1)) != (F01_CONFIGURED, false) {
+            return TestResult::Fail("nosleep-mode 1 must clear NOSLEEP");
+        }
+        // Mode 0 / absent preserve the bit as read (DEFAULT arm).
+        if f01_probe_ctrl0_with_nosleep(F01_NOSLEEP, Some(0))
+            != (F01_NOSLEEP | F01_CONFIGURED, false)
+            || f01_probe_ctrl0_with_nosleep(F01_NOSLEEP, None)
+                != (F01_NOSLEEP | F01_CONFIGURED, false)
+            || f01_probe_ctrl0_with_nosleep(0x00, None) != (F01_CONFIGURED, false)
+        {
+            return TestResult::Fail("nosleep-mode default must preserve NOSLEEP");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_f01_probe_ctrl0_nosleep_mode
+    );
+
+    fn smoke_smbus_rmi_f01_suspend_resume_ctrl0() -> TestResult {
+        // Issue #2775: Linux rmi_f01_suspend/resume ctrl0.
+        use narf_input::rmi4::{
+            f01_resume_ctrl0, f01_suspend_ctrl0, F01_CONFIGURED, F01_NOSLEEP, F01_SLEEP_RESERVED,
+            F01_SLEEP_SENSOR_SLEEP,
+        };
+        // Non-wake suspend: NOSLEEP saved + cleared, sensor sleep.
+        let (ctrl, old) = f01_suspend_ctrl0(F01_CONFIGURED | F01_NOSLEEP, false);
+        if ctrl != F01_CONFIGURED | F01_SLEEP_SENSOR_SLEEP || !old {
+            return TestResult::Fail("suspend must save NOSLEEP and write sensor sleep");
+        }
+        // Wake-capable suspend writes the reserved wake mode.
+        let (ctrl, old) = f01_suspend_ctrl0(F01_CONFIGURED, true);
+        if ctrl != F01_CONFIGURED | F01_SLEEP_RESERVED || old {
+            return TestResult::Fail("wake suspend must write reserved mode");
+        }
+        // Resume restores NORMAL + saved NOSLEEP + CONFIGURED.
+        if f01_resume_ctrl0(F01_SLEEP_SENSOR_SLEEP, true) != F01_CONFIGURED | F01_NOSLEEP
+            || f01_resume_ctrl0(F01_SLEEP_RESERVED | F01_NOSLEEP, false) != F01_CONFIGURED
+        {
+            return TestResult::Fail("resume must restore NORMAL and saved NOSLEEP");
+        }
+        // Charger/report-rate bits survive both transforms.
+        let (ctrl, _) = f01_suspend_ctrl0(0xE4, false);
+        if ctrl != 0xE1 || f01_resume_ctrl0(ctrl, true) != 0xE4 {
+            return TestResult::Fail("suspend/resume must preserve other ctrl0 bits");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_f01_suspend_resume_ctrl0
+    );
+
     fn smoke_smbus_rmi_f30_control_size() -> TestResult {
         // (query byte 0, gpio/led count) -> expected size.
         let cases: &[(u8, u8, usize)] = &[
@@ -20711,6 +21236,91 @@ mod smbus_rmi_smokes {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input/smbus-rmi", smoke_smbus_rmi_f30_control_size);
+
+    fn smoke_rmi_optional_functions_discovery() -> TestResult {
+        // Issue #2783: F$03/F$1A/F$21 discovery from the PDT.
+        use crate::rmi4_core::optional_functions;
+        use narf_input::rmi4::PdtEntry;
+        let entry = |function_number: u8| PdtEntry {
+            page: 0,
+            function_number,
+            function_version: 0,
+            interrupt_source_count: 1,
+            query_base: 0,
+            command_base: 0,
+            control_base: 0,
+            data_base: 0,
+        };
+        let found = optional_functions(&[entry(0x01), entry(0x1A), entry(0x21)]);
+        if found.f03.is_some()
+            || found.f1a.map(|e| e.function_number) != Some(0x1A)
+            || found.f21.map(|e| e.function_number) != Some(0x21)
+        {
+            return TestResult::Fail("optional F$1A/F$21 must resolve, F$03 absent");
+        }
+        let none = optional_functions(&[entry(0x01), entry(0x12)]);
+        if none.f03.is_some() || none.f1a.is_some() || none.f21.is_some() {
+            return TestResult::Fail("no optional functions must resolve to None");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_rmi_optional_functions_discovery
+    );
+
+    fn smoke_hid_mt_serial_detection_quirks() -> TestResult {
+        // Issue #2800: serial (single-contact-per-report) quirk set.
+        use crate::hid_multitouch::{apply_serial_detection, MtQuirks};
+        let bundle = MtQuirks::NOT_SEEN_MEANS_UP
+            | MtQuirks::VALID_IS_INRANGE
+            | MtQuirks::VALID_IS_CONFIDENCE
+            | MtQuirks::CONTACT_CNT_ACCURATE
+            | MtQuirks::HOVERING;
+        let serial = apply_serial_detection(bundle, true);
+        if !serial.contains(MtQuirks::ALWAYS_VALID)
+            || serial.contains(MtQuirks::NOT_SEEN_MEANS_UP)
+            || serial.contains(MtQuirks::VALID_IS_INRANGE)
+            || serial.contains(MtQuirks::VALID_IS_CONFIDENCE)
+            || serial.contains(MtQuirks::CONTACT_CNT_ACCURATE)
+            || !serial.contains(MtQuirks::HOVERING)
+        {
+            return TestResult::Fail("serial detection must force/clear the Linux quirk set");
+        }
+        if apply_serial_detection(bundle, false) != bundle {
+            return TestResult::Fail("non-serial bundle must be unchanged");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/hid-multitouch",
+        smoke_hid_mt_serial_detection_quirks
+    );
+
+    fn smoke_hid_mt_palm_confidence_decision() -> TestResult {
+        // Issue #2807: CONFIDENCE gain + palm tool type.
+        use crate::hid_multitouch::{contact_tool_type, quirks_with_confidence, MtQuirks};
+        use narf_input::mt::{MT_TOOL_FINGER, MT_TOOL_PALM};
+        let win8 = MtQuirks::ALWAYS_VALID;
+        let gained = quirks_with_confidence(win8, true, true);
+        if !gained.contains(MtQuirks::CONFIDENCE)
+            || quirks_with_confidence(win8, true, false).contains(MtQuirks::CONFIDENCE)
+            || quirks_with_confidence(win8, false, true).contains(MtQuirks::CONFIDENCE)
+        {
+            return TestResult::Fail("CONFIDENCE must gain only for Win8 + usage");
+        }
+        if contact_tool_type(gained, false) != MT_TOOL_PALM
+            || contact_tool_type(gained, true) != MT_TOOL_FINGER
+            || contact_tool_type(win8, false) != MT_TOOL_FINGER
+        {
+            return TestResult::Fail("non-confident contact must be palm only under CONFIDENCE");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/hid-multitouch",
+        smoke_hid_mt_palm_confidence_decision
+    );
 
     fn smoke_smbus_rmi_f01_config_rmw() -> TestResult {
         // NOSLEEP preserved across bring-up.
@@ -27343,3 +27953,113 @@ kernel_test_in!(
     "drivers/input/rmi4",
     smoke_rmi4_platform_laptop_default_matches_old_flip
 );
+
+fn smoke_rmi4_f11_rezero_plan() -> TestResult {
+    // Issue #2775: resume rezero decision.
+    use crate::rmi4_core::f11_rezero_plan;
+    if f11_rezero_plan(None, Some(100)).is_some() {
+        return TestResult::Fail("no F$11 must mean no rezero");
+    }
+    match f11_rezero_plan(Some(0x0011), None) {
+        Some(plan) if plan.command_addr == 0x0011 && plan.wait_ms == 0 => {}
+        _ => return TestResult::Fail("unset wait must default to 0"),
+    }
+    match f11_rezero_plan(Some(0x0011), Some(250)) {
+        Some(plan) if plan.wait_ms == 250 => {}
+        _ => return TestResult::Fail("platform wait must carry through"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_f11_rezero_plan);
+
+fn smoke_alps_hw_init_plan_gating() -> TestResult {
+    // Issue #2826: flag-gated hw_init remainder decision.
+    use crate::alps::{hw_init_plan, AlpsVersion, FLAG_DUALPOINT, FLAG_PASS};
+    let v2 = hw_init_plan(AlpsVersion::V2, FLAG_PASS | FLAG_DUALPOINT);
+    if !v2.passthrough_bracket || v2.trackstick_setup || v2.extended_passthrough {
+        return TestResult::Fail("v2 PASS model must bracket only");
+    }
+    if hw_init_plan(AlpsVersion::V2, 0).passthrough_bracket {
+        return TestResult::Fail("v2 without FLAG_PASS must not bracket");
+    }
+    let v3 = hw_init_plan(AlpsVersion::V3, FLAG_DUALPOINT);
+    if !v3.trackstick_setup || v3.passthrough_bracket {
+        return TestResult::Fail("v3 DualPoint must set up trackstick only");
+    }
+    if hw_init_plan(AlpsVersion::V3Rushmore, 0).trackstick_setup {
+        return TestResult::Fail("Rushmore without DualPoint must not set up trackstick");
+    }
+    if !hw_init_plan(AlpsVersion::V6, FLAG_PASS).extended_passthrough
+        || hw_init_plan(AlpsVersion::V7, FLAG_PASS).extended_passthrough
+    {
+        return TestResult::Fail("extended passthrough is v6+FLAG_PASS only");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/alps", smoke_alps_hw_init_plan_gating);
+
+fn smoke_hid_mt_orientation() -> TestResult {
+    // Issue #2808: orientation from w/h + ORIENTATION_INVERT.
+    use crate::hid_multitouch::mt_orientation;
+    if mt_orientation(Some(10), Some(4), false) != 1
+        || mt_orientation(Some(4), Some(10), false) != 0
+        || mt_orientation(Some(5), Some(5), false) != 0
+    {
+        return TestResult::Fail("wide=1, tall/square=0");
+    }
+    if mt_orientation(Some(10), Some(4), true) != 0 || mt_orientation(Some(4), Some(10), true) != 1
+    {
+        return TestResult::Fail("ORIENTATION_INVERT must flip");
+    }
+    if mt_orientation(None, Some(4), true) != 0 || mt_orientation(Some(10), None, false) != 0 {
+        return TestResult::Fail("missing geometry must report 0");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/hid-mt", smoke_hid_mt_orientation);
+
+fn smoke_rmi4_f1a_button_edges() -> TestResult {
+    // Issue #2783: F$1A press/release edges, phantom masking.
+    use crate::rmi4_core::f1a_button_edges;
+    if f1a_button_edges(0b000, 0b101, 3) != (0b101, 0) {
+        return TestResult::Fail("press edges wrong");
+    }
+    if f1a_button_edges(0b101, 0b100, 3) != (0, 0b001) {
+        return TestResult::Fail("release edges wrong");
+    }
+    if f1a_button_edges(0, 0b1_1000, 3) != (0, 0) {
+        return TestResult::Fail("bits beyond button count must mask off");
+    }
+    if f1a_button_edges(u32::MAX, 0, 32) != (0, u32::MAX) {
+        return TestResult::Fail("32-button release mask wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_f1a_button_edges);
+
+fn smoke_rmi4_kernel_tracking_dmax() -> TestResult {
+    // Issue #2780: dmax off/explicit/default/unknown-size arms.
+    use crate::rmi4_platform::Rmi2dSensorPlatformData;
+    let mut sensor = Rmi2dSensorPlatformData {
+        x_mm: 100,
+        ..Rmi2dSensorPlatformData::default()
+    };
+    if sensor.kernel_tracking_dmax(1000, 500).is_some() {
+        return TestResult::Fail("tracking off must mean no dmax");
+    }
+    sensor.kernel_tracking = true;
+    if sensor.kernel_tracking_dmax(1000, 500) != Some(100) {
+        return TestResult::Fail("default dmax must be 10mm of sensor units");
+    }
+    sensor.dmax = 42;
+    if sensor.kernel_tracking_dmax(1000, 500) != Some(42) {
+        return TestResult::Fail("explicit dmax must win over default");
+    }
+    sensor.dmax = 0;
+    sensor.x_mm = 0;
+    if sensor.kernel_tracking_dmax(1000, 500).is_some() {
+        return TestResult::Fail("unknown physical size must not invent dmax");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_kernel_tracking_dmax);

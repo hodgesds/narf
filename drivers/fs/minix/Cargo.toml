@@ -15,7 +15,7 @@
 
 [package]
 name         = "narf-drivers-fs-minix"
-description  = "Clean room MINIX (V1/V2/V3) filesystem driver. Read-only first cut."
+description  = "Clean room MINIX (V1/V2/V3) filesystem driver, read/write."
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true

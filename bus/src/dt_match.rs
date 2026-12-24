@@ -107,6 +107,17 @@ fn best_match(drivers: &[DtMatch], value: &[u8]) -> Option<DtMatch> {
 /// leaves the node unbound (a later walk retries it, like Linux's
 /// deferred probe).
 pub fn probe_blob(blob: &'static [u8]) -> usize {
+    probe_blob_filtered(blob, None)
+}
+
+/// [`probe_blob`] restricted to nodes claiming `compatible`: a
+/// late-registering driver (a loadable module) binds its own nodes
+/// without retrying every other unbound node ahead of its stage.
+pub fn probe_blob_for(blob: &'static [u8], compatible: &str) -> usize {
+    probe_blob_filtered(blob, Some(compatible))
+}
+
+fn probe_blob_filtered(blob: &'static [u8], only: Option<&str>) -> usize {
     let drivers = registered();
     if drivers.is_empty() {
         return 0;
@@ -117,11 +128,19 @@ pub fn probe_blob(blob: &'static [u8]) -> usize {
         if narf_firmware_fdt::node_status(props) != narf_firmware_fdt::Status::Okay {
             return;
         }
-        let Some(m) = props
+        let Some(compat_value) = props
             .into_iter()
             .find(|(n, _)| *n == "compatible")
-            .and_then(|(_, v)| best_match(&drivers, v))
+            .map(|(_, v)| v)
         else {
+            return;
+        };
+        if let Some(only) = only {
+            if !narf_firmware_fdt::compatible_matches(compat_value, only) {
+                return;
+            }
+        }
+        let Some(m) = best_match(&drivers, compat_value) else {
             return;
         };
         let mut p = String::new();
@@ -147,9 +166,38 @@ pub fn probe_blob(blob: &'static [u8]) -> usize {
     n
 }
 
-/// [`probe_blob`] over the boot Devicetree. `0` without one (x86_64, a
-/// DTB-less boot).
+/// Offers the devices of one bus core that wait for a provider to their
+/// drivers again. Returns how many bound.
+pub type DeferredProbeFn = fn() -> usize;
+
+static DEFERRED: IrqSafeSpinLock<Vec<(&'static str, DeferredProbeFn)>> =
+    IrqSafeSpinLock::new(Vec::new());
+
+/// Have [`probe_all`] call `retry` after its walk
+/// (`driver_deferred_probe_trigger`). For the bus cores whose devices are
+/// not Devicetree platform devices; `name` keys the registration.
+pub fn register_deferred_probe(name: &'static str, retry: DeferredProbeFn) {
+    let mut deferred = DEFERRED.lock();
+    if !deferred.iter().any(|(n, _)| *n == name) {
+        deferred.push((name, retry));
+    }
+}
+
+/// [`probe_blob`] over the boot Devicetree, if there is one (not on x86_64
+/// or a DTB-less boot), then the deferred probes of the other bus cores.
+/// Returns how many devices bound.
 pub fn probe_all() -> usize {
+    let bound = probe_all_filtered(None);
+    let deferred = DEFERRED.lock().clone();
+    bound + deferred.iter().map(|(_, retry)| retry()).sum::<usize>()
+}
+
+/// [`probe_all`] restricted to nodes claiming `compatible`.
+pub fn probe_all_for(compatible: &str) -> usize {
+    probe_all_filtered(Some(compatible))
+}
+
+fn probe_all_filtered(only: Option<&str>) -> usize {
     const MAX_DTB_SIZE: usize = 2 * 1024 * 1024;
     let Some(phys) = crate::boot_dtb() else {
         return 0;
@@ -158,7 +206,7 @@ pub fn probe_all() -> usize {
     // the kernel direct map; `discover` validates the header and bounds
     // the slice by the blob's own `totalsize` (capped here).
     match unsafe { narf_firmware_fdt::discover(phys.raw() as usize, MAX_DTB_SIZE) } {
-        Some(blob) => probe_blob(blob),
+        Some(blob) => probe_blob_filtered(blob, only),
         None => 0,
     }
 }

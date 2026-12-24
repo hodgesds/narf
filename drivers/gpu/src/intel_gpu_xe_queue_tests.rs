@@ -42,14 +42,14 @@ fn smoke_xe_explicit_queues_overlap_and_cpu_reservations_wait_for_both() -> Test
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_pending()
         );
-        let (_, fence) = mailbox.accept(gt, now);
+        let (context, fence) = mailbox.accept(gt, now);
         assert_eq!(
             call.as_mut().poll(&mut Context::from_waker(Waker::noop())),
             Poll::Ready(Some(Ok(0)))
         );
-        fence
+        (context, fence)
     };
-    let f1 = submit(q1, 100, &mut gt);
+    let (c1, f1) = submit(q1, 100, &mut gt);
     let mut registered = BTreeMap::new();
     for now in 101..125 {
         assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
@@ -61,7 +61,7 @@ fn smoke_xe_explicit_queues_overlap_and_cpu_reservations_wait_for_both() -> Test
     assert!(narf_filesystem::DrmFence::is_submit_ready(&*f1));
     assert_eq!(registered.len(), 1);
     let first_id = *registered.keys().next().unwrap();
-    let f2 = submit(q2, 130, &mut gt);
+    let (_, f2) = submit(q2, 130, &mut gt);
     assert_eq!(data.dma_buf.resv.fences(DmaResvUsage::Write).len(), 2);
     assert_eq!(data.read(128, &mut [0; 4]), Err(FsError::WouldBlock));
     for now in 131..155 {
@@ -80,7 +80,8 @@ fn smoke_xe_explicit_queues_overlap_and_cpu_reservations_wait_for_both() -> Test
     assert_ne!(first_id, second_id);
     assert!(f1.result().is_none() && f2.result().is_none());
     execute_one(&w, &registered, first_id);
-    finish(&mut gt, &w, &f1, &mut registered, 160);
+    // f2 stays registered and running: wait for f1's own retirement.
+    finish_policy_until(&mut gt, &w, &f1, &mut registered, 160, 2, |_| !c1.busy());
     assert_eq!(f2.result(), None);
     assert_eq!(registered.len(), 1);
     assert_eq!(data.dma_buf.resv.fences(DmaResvUsage::Write).len(), 1);

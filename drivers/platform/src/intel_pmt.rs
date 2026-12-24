@@ -149,3 +149,254 @@ impl TelemEntry {
         Some((abs, len))
     }
 }
+
+/// PMT telemetry read admission for the Alder Lake census device: without a
+/// discovery GUID the metric layout is unknown and reads are refused, empty
+/// and out-of-region reads are refused with overflow-safe bounds, and
+/// crashlog reads take their separate path.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PmtTelemetryReadInput {
+    /// guid present.
+    pub guid_present: bool,
+    /// offset.
+    pub offset: u32,
+    /// length.
+    pub length: u32,
+    /// region len.
+    pub region_len: u32,
+    /// crashlog.
+    pub crashlog: bool,
+}
+
+/// Outcome of the telemetry sample read admission core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PmtTelemetryReadDecision {
+    /// ReadTelemetry.
+    ReadTelemetry,
+    /// ReadCrashlog.
+    ReadCrashlog,
+    /// RefuseNoGuid.
+    RefuseNoGuid,
+    /// RefuseEmpty.
+    RefuseEmpty,
+    /// RefuseRange.
+    RefuseRange,
+}
+
+/// Decide the pmt telemetry read outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_pmt_telemetry_read(input: PmtTelemetryReadInput) -> PmtTelemetryReadDecision {
+    if !input.guid_present {
+        return PmtTelemetryReadDecision::RefuseNoGuid;
+    }
+    if input.length == 0 {
+        return PmtTelemetryReadDecision::RefuseEmpty;
+    }
+    if input.offset > input.region_len || input.length > input.region_len - input.offset {
+        return PmtTelemetryReadDecision::RefuseRange;
+    }
+    if input.crashlog {
+        return PmtTelemetryReadDecision::ReadCrashlog;
+    }
+    PmtTelemetryReadDecision::ReadTelemetry
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn pmt_telemetry_read_decision_code(decision: PmtTelemetryReadDecision) -> u32 {
+    match decision {
+        PmtTelemetryReadDecision::ReadTelemetry => 0,
+        PmtTelemetryReadDecision::ReadCrashlog => 1,
+        PmtTelemetryReadDecision::RefuseNoGuid => 2,
+        PmtTelemetryReadDecision::RefuseEmpty => 3,
+        PmtTelemetryReadDecision::RefuseRange => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn pmt_telemetry_read_is_refusal(decision: PmtTelemetryReadDecision) -> bool {
+    matches!(
+        decision,
+        PmtTelemetryReadDecision::RefuseNoGuid
+            | PmtTelemetryReadDecision::RefuseEmpty
+            | PmtTelemetryReadDecision::RefuseRange
+    )
+}
+
+#[cfg(test)]
+mod pmt_telemetry_read_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn pmt_telemetry_read_decision_table() {
+        assert_eq!(
+            decide_pmt_telemetry_read(PmtTelemetryReadInput {
+                guid_present: false,
+                offset: 0,
+                length: 8,
+                region_len: 4096,
+                crashlog: false
+            }),
+            PmtTelemetryReadDecision::RefuseNoGuid
+        );
+        assert_eq!(
+            decide_pmt_telemetry_read(PmtTelemetryReadInput {
+                guid_present: true,
+                offset: 0,
+                length: 0,
+                region_len: 4096,
+                crashlog: false
+            }),
+            PmtTelemetryReadDecision::RefuseEmpty
+        );
+        assert_eq!(
+            decide_pmt_telemetry_read(PmtTelemetryReadInput {
+                guid_present: true,
+                offset: 4090,
+                length: 8,
+                region_len: 4096,
+                crashlog: false
+            }),
+            PmtTelemetryReadDecision::RefuseRange
+        );
+        assert_eq!(
+            decide_pmt_telemetry_read(PmtTelemetryReadInput {
+                guid_present: true,
+                offset: 0,
+                length: 8,
+                region_len: 4096,
+                crashlog: true
+            }),
+            PmtTelemetryReadDecision::ReadCrashlog
+        );
+        assert_eq!(
+            decide_pmt_telemetry_read(PmtTelemetryReadInput {
+                guid_present: true,
+                offset: 16,
+                length: 8,
+                region_len: 4096,
+                crashlog: false
+            }),
+            PmtTelemetryReadDecision::ReadTelemetry
+        );
+        assert_eq!(
+            pmt_telemetry_read_decision_code(PmtTelemetryReadDecision::ReadTelemetry),
+            0
+        );
+        assert!(pmt_telemetry_read_is_refusal(
+            PmtTelemetryReadDecision::RefuseNoGuid
+        ));
+    }
+}
+
+// ── Alder Lake census closure (#3828) ───────────────────────────────
+// The census tracker closes when every device class on the machine
+// has a verdict: bound, parity-unbound (Linux leaves it unbound too,
+// e.g. eSPI/LPC decode), Daniel's silicon lane (GT1 GPU), or a named
+// gap slice on its related tracker. This core makes that verdict
+// mechanical so a device cannot silently fall out of the census.
+pub mod adl_census {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum DeviceClass {
+        Host,
+        Gt1Gpu,
+        Thunderbolt4,
+        Gna,
+        Pmt,
+        Xhci,
+        SerialIoI2c,
+        Heci,
+        Ahci,
+        Espi,
+        Hda,
+        Smbus,
+        Spi,
+        Nvme,
+        IgcEthernet,
+        Mt7925Wifi,
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum Verdict {
+        /// Driver bound with a real datapath/decode path.
+        Bound,
+        /// Linux also leaves it unbound; decode-only is parity.
+        ParityUnbound,
+        /// Silicon validation is Daniel's lane, not the fleet's.
+        DanielSilicon,
+        /// Real gap: needs a slice on the related tracker.
+        GapSlice,
+        /// Not claimed by any driver and not parity: census hole.
+        Unclaimed,
+    }
+
+    pub fn verdict(class: DeviceClass, claimed: bool, bound: bool, linux_binds: bool) -> Verdict {
+        if class == DeviceClass::Gt1Gpu {
+            return Verdict::DanielSilicon;
+        }
+        if bound {
+            return Verdict::Bound;
+        }
+        if !linux_binds {
+            return Verdict::ParityUnbound;
+        }
+        if claimed {
+            return Verdict::GapSlice;
+        }
+        Verdict::Unclaimed
+    }
+
+    /// Census is complete iff no device is Unclaimed; GapSlice
+    /// devices are owned by their related trackers, DanielSilicon
+    /// by Daniel — neither blocks closing the census itself.
+    pub fn census_complete(verdicts: &[Verdict]) -> bool {
+        !verdicts.is_empty() && verdicts.iter().all(|v| *v != Verdict::Unclaimed)
+    }
+
+    pub fn gap_count(verdicts: &[Verdict]) -> usize {
+        verdicts.iter().filter(|v| **v == Verdict::GapSlice).count()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn verdict_table() {
+            assert_eq!(
+                verdict(DeviceClass::Gt1Gpu, true, true, true),
+                Verdict::DanielSilicon
+            );
+            assert_eq!(verdict(DeviceClass::Nvme, true, true, true), Verdict::Bound);
+            assert_eq!(
+                verdict(DeviceClass::Espi, false, false, false),
+                Verdict::ParityUnbound
+            );
+            assert_eq!(
+                verdict(DeviceClass::Mt7925Wifi, true, false, true),
+                Verdict::GapSlice
+            );
+            assert_eq!(
+                verdict(DeviceClass::Gna, false, false, true),
+                Verdict::Unclaimed
+            );
+        }
+        #[test]
+        fn census_closure() {
+            let done = [
+                Verdict::Bound,
+                Verdict::ParityUnbound,
+                Verdict::DanielSilicon,
+                Verdict::GapSlice,
+            ];
+            assert!(census_complete(&done));
+            assert_eq!(gap_count(&done), 1);
+            assert!(!census_complete(&[Verdict::Bound, Verdict::Unclaimed]));
+            assert!(!census_complete(&[]));
+        }
+    }
+}

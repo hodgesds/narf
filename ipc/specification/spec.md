@@ -197,8 +197,11 @@ goes through AEAD + replay-protection. The ring primitives
 here are the substrate; the crypto wrapping is layered on
 without modification to this spec.
 
-`crypto/` Stage 4 work picks this up; `ipc/` doesn't need to
-wait.
+Implemented as `narf_crypto::secure_ring` (`crypto/` spec §3.6)
+over two unchanged `channel::<Frame, N>` rings, one per
+direction; `Frame` implements `Retag`. Its cross-domain large-
+payload form will carry a region capability through the §8.2
+bulk-message path rather than add ring features.
 
 ## 9. Cross-driver service IPC layer
 

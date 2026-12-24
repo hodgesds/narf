@@ -375,6 +375,129 @@ pub fn parse_hello(resp: &[u8]) -> Result<HelloResp, HelloError> {
     })
 }
 
+/// The role this function takes after HELLO, decided from the
+/// stance it sent and the `INIT` report it got back. Getting
+/// this wrong corrupts other functions, so every combination
+/// has exactly one outcome and the unsafe ones refuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionRole {
+    /// Firmware is uninitialized and this function may/must
+    /// initialize it: RESET then INITIALIZE are this function's
+    /// job (MASTER discipline in the spec).
+    Master,
+    /// Firmware is already initialized by another MASTER: this
+    /// function must never RESET/INITIALIZE, it negotiates caps
+    /// and allocates its VI/queues as a SLAVE.
+    Slave,
+    /// HELLO reported an error, or a `MASTER_MUST` function
+    /// found firmware already initialized by someone else:
+    /// refuse probe rather than fight for MASTER.
+    Refuse,
+}
+
+/// Decide the admission role from the HELLO stance/response
+/// pair. `err` refuses unconditionally; `initialized` makes
+/// every stance a SLAVE except `Must`, which refuses; an
+/// uninitialized report with stance `Cant` also refuses — this
+/// function cannot initialize firmware and nobody else has, so
+/// there is no datapath to admit to yet.
+pub fn admission_role(stance: MasterStance, hello: HelloResp) -> AdmissionRole {
+    if hello.err {
+        return AdmissionRole::Refuse;
+    }
+    match (stance, hello.initialized) {
+        (MasterStance::Must, true) => AdmissionRole::Refuse,
+        (_, true) => AdmissionRole::Slave,
+        (MasterStance::Cant, false) => AdmissionRole::Refuse,
+        (_, false) => AdmissionRole::Master,
+    }
+}
+
+/// One step of the admission sequence the spec records. RESET /
+/// INITIALIZE appear only in the MASTER plan; CAPS_CONFIG gates
+/// VI/queue allocation in both plans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionStep {
+    Hello,
+    Reset,
+    Initialize,
+    CapsConfig,
+    Params,
+    Pfvf,
+    ViAlloc,
+    QueueAlloc,
+    PortConfig,
+}
+
+impl AdmissionStep {
+    pub const fn opcode(self) -> FwOpcode {
+        match self {
+            Self::Hello => FwOpcode::Hello,
+            Self::Reset => FwOpcode::Reset,
+            Self::Initialize => FwOpcode::Initialize,
+            Self::CapsConfig => FwOpcode::CapsConfig,
+            Self::Params => FwOpcode::Params,
+            Self::Pfvf => FwOpcode::Pfvf,
+            Self::ViAlloc => FwOpcode::Vi,
+            // IQ before EQ_ETH is the allocation order the
+            // transport slice follows; the step names the pair.
+            Self::QueueAlloc => FwOpcode::Iq,
+            Self::PortConfig => FwOpcode::Port,
+        }
+    }
+}
+
+/// The admission order for `role`; `Refuse` yields no plan at
+/// all, so the transport slice cannot start HELLO follow-ups on
+/// a function admission already rejected.
+pub const fn admission_plan(role: AdmissionRole) -> Option<&'static [AdmissionStep]> {
+    Some(match role {
+        AdmissionRole::Master => &[
+            AdmissionStep::Hello,
+            AdmissionStep::Reset,
+            AdmissionStep::Initialize,
+            AdmissionStep::CapsConfig,
+            AdmissionStep::Params,
+            AdmissionStep::Pfvf,
+            AdmissionStep::ViAlloc,
+            AdmissionStep::QueueAlloc,
+            AdmissionStep::PortConfig,
+        ],
+        AdmissionRole::Slave => &[
+            AdmissionStep::Hello,
+            AdmissionStep::CapsConfig,
+            AdmissionStep::Params,
+            AdmissionStep::Pfvf,
+            AdmissionStep::ViAlloc,
+            AdmissionStep::QueueAlloc,
+            AdmissionStep::PortConfig,
+        ],
+        AdmissionRole::Refuse => return None,
+    })
+}
+
+/// Whether the plan may advance past CAPS_CONFIG to VI/queue
+/// allocation: only when the negotiated mask admits a datapath
+/// (PF + DMAQ + PORT). A partial grant refuses; there is no
+/// degraded no-DMAQ datapath.
+pub const fn may_allocate(caps: u8) -> bool {
+    caps_admit_datapath(caps)
+}
+
+/// The unwind for an admission that completed `completed` steps
+/// of `role`'s plan: FW_BYE once HELLO succeeded (it releases
+/// this function's mailbox/MASTER claim), nothing before that.
+/// A SLAVE's BYE never resets firmware other functions use;
+/// RESET is never an unwind step. Returns opcodes in execution
+/// order in a fixed buffer plus their count.
+pub const fn admission_unwind(role: AdmissionRole, completed: usize) -> ([FwOpcode; 1], usize) {
+    if !matches!(role, AdmissionRole::Refuse) && completed > 0 {
+        ([FwOpcode::Bye], 1)
+    } else {
+        ([FwOpcode::Bye], 0)
+    }
+}
+
 #[cfg(feature = "builtin")]
 mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -434,4 +557,340 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/cxgb4", smoke_cxgb4_hello_parse);
+
+    fn smoke_cxgb4_admission_plan() -> TestResult {
+        let hello = |err: bool, initialized: bool| HelloResp {
+            retval: 0,
+            err,
+            initialized,
+            mb_master: 0,
+            fwrev: 0x0102_0304,
+        };
+        // MASTER discipline: every stance/report pair.
+        if admission_role(MasterStance::May, hello(false, false)) != AdmissionRole::Master
+            || admission_role(MasterStance::Must, hello(false, false)) != AdmissionRole::Master
+            || admission_role(MasterStance::May, hello(false, true)) != AdmissionRole::Slave
+            || admission_role(MasterStance::Cant, hello(false, true)) != AdmissionRole::Slave
+            || admission_role(MasterStance::Must, hello(false, true)) != AdmissionRole::Refuse
+            || admission_role(MasterStance::Cant, hello(false, false)) != AdmissionRole::Refuse
+            || admission_role(MasterStance::May, hello(true, false)) != AdmissionRole::Refuse
+        {
+            return TestResult::Fail("cxgb4 MASTER/SLAVE decision wrong");
+        }
+        let master = match admission_plan(AdmissionRole::Master) {
+            Some(p) => p,
+            None => return TestResult::Fail("cxgb4 MASTER plan missing"),
+        };
+        let slave = match admission_plan(AdmissionRole::Slave) {
+            Some(p) => p,
+            None => return TestResult::Fail("cxgb4 SLAVE plan missing"),
+        };
+        if admission_plan(AdmissionRole::Refuse).is_some()
+            || master[1].opcode() != FwOpcode::Reset
+            || master[2].opcode() != FwOpcode::Initialize
+            || slave
+                .iter()
+                .any(|s| matches!(s, AdmissionStep::Reset | AdmissionStep::Initialize))
+            || slave[1].opcode() != FwOpcode::CapsConfig
+        {
+            return TestResult::Fail("cxgb4 admission plans wrong");
+        }
+        if !may_allocate(CAP_PF | CAP_DMAQ | CAP_PORT | CAP_VF) || may_allocate(CAP_PF | CAP_PORT) {
+            return TestResult::Fail("cxgb4 caps gate wrong");
+        }
+        if admission_unwind(AdmissionRole::Slave, 0).1 != 0
+            || admission_unwind(AdmissionRole::Refuse, 3).1 != 0
+        {
+            return TestResult::Fail("cxgb4 unwind before HELLO not empty");
+        }
+        let (steps, n) = admission_unwind(AdmissionRole::Master, 9);
+        if steps[..n] != [FwOpcode::Bye] {
+            return TestResult::Fail("cxgb4 unwind not BYE");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/cxgb4", smoke_cxgb4_admission_plan);
+}
+
+/// SGE queue admission after FW admission: only the MASTER function
+/// programs queues, the queue id must exist, the ring is a non-zero power
+/// of two, and the doorbell path must be ready. No SGE register constants
+/// are invented; probe still refuses.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cxgb4SgeQueueInput {
+    /// fw master.
+    pub fw_master: bool,
+    /// queue id.
+    pub queue_id: u32,
+    /// queue count.
+    pub queue_count: u32,
+    /// ring size.
+    pub ring_size: u32,
+    /// doorbell ready.
+    pub doorbell_ready: bool,
+}
+
+/// Outcome of the SGE queue programming admission core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cxgb4SgeQueueDecision {
+    /// ProgramQueue.
+    ProgramQueue,
+    /// DeferDoorbell.
+    DeferDoorbell,
+    /// RefuseSlave.
+    RefuseSlave,
+    /// RefuseQueue.
+    RefuseQueue,
+    /// RefuseRingSize.
+    RefuseRingSize,
+}
+
+/// Decide the cxgb4 sge queue outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_cxgb4_sge_queue(input: Cxgb4SgeQueueInput) -> Cxgb4SgeQueueDecision {
+    if !input.fw_master {
+        return Cxgb4SgeQueueDecision::RefuseSlave;
+    }
+    if input.queue_id >= input.queue_count {
+        return Cxgb4SgeQueueDecision::RefuseQueue;
+    }
+    if !input.ring_size.is_power_of_two() {
+        return Cxgb4SgeQueueDecision::RefuseRingSize;
+    }
+    if !input.doorbell_ready {
+        return Cxgb4SgeQueueDecision::DeferDoorbell;
+    }
+    Cxgb4SgeQueueDecision::ProgramQueue
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn cxgb4_sge_queue_decision_code(decision: Cxgb4SgeQueueDecision) -> u32 {
+    match decision {
+        Cxgb4SgeQueueDecision::ProgramQueue => 0,
+        Cxgb4SgeQueueDecision::DeferDoorbell => 1,
+        Cxgb4SgeQueueDecision::RefuseSlave => 2,
+        Cxgb4SgeQueueDecision::RefuseQueue => 3,
+        Cxgb4SgeQueueDecision::RefuseRingSize => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn cxgb4_sge_queue_is_refusal(decision: Cxgb4SgeQueueDecision) -> bool {
+    matches!(
+        decision,
+        Cxgb4SgeQueueDecision::RefuseSlave
+            | Cxgb4SgeQueueDecision::RefuseQueue
+            | Cxgb4SgeQueueDecision::RefuseRingSize
+    )
+}
+
+#[cfg(feature = "kernel-test")]
+mod cxgb4_sge_queue_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_cxgb4_sge_queue_wave3700() -> TestResult {
+        if decide_cxgb4_sge_queue(Cxgb4SgeQueueInput {
+            fw_master: false,
+            queue_id: 0,
+            queue_count: 4,
+            ring_size: 1024,
+            doorbell_ready: true,
+        }) != Cxgb4SgeQueueDecision::RefuseSlave
+        {
+            return TestResult::Fail("cxgb4-sge-queue decision wrong");
+        }
+        if decide_cxgb4_sge_queue(Cxgb4SgeQueueInput {
+            fw_master: true,
+            queue_id: 4,
+            queue_count: 4,
+            ring_size: 1024,
+            doorbell_ready: true,
+        }) != Cxgb4SgeQueueDecision::RefuseQueue
+        {
+            return TestResult::Fail("cxgb4-sge-queue decision wrong");
+        }
+        if decide_cxgb4_sge_queue(Cxgb4SgeQueueInput {
+            fw_master: true,
+            queue_id: 0,
+            queue_count: 4,
+            ring_size: 1000,
+            doorbell_ready: true,
+        }) != Cxgb4SgeQueueDecision::RefuseRingSize
+        {
+            return TestResult::Fail("cxgb4-sge-queue decision wrong");
+        }
+        if decide_cxgb4_sge_queue(Cxgb4SgeQueueInput {
+            fw_master: true,
+            queue_id: 0,
+            queue_count: 4,
+            ring_size: 1024,
+            doorbell_ready: false,
+        }) != Cxgb4SgeQueueDecision::DeferDoorbell
+        {
+            return TestResult::Fail("cxgb4-sge-queue decision wrong");
+        }
+        if decide_cxgb4_sge_queue(Cxgb4SgeQueueInput {
+            fw_master: true,
+            queue_id: 1,
+            queue_count: 4,
+            ring_size: 1024,
+            doorbell_ready: true,
+        }) != Cxgb4SgeQueueDecision::ProgramQueue
+        {
+            return TestResult::Fail("cxgb4-sge-queue decision wrong");
+        }
+        if cxgb4_sge_queue_decision_code(Cxgb4SgeQueueDecision::ProgramQueue) != 0 {
+            return TestResult::Fail("cxgb4-sge-queue decision code wrong");
+        }
+        if !cxgb4_sge_queue_is_refusal(Cxgb4SgeQueueDecision::RefuseSlave) {
+            return TestResult::Fail("cxgb4-sge-queue refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/cxgb4/src", smoke_cxgb4_sge_queue_wave3700);
+}
+
+// ── SGE/CPL datapath ring core (#3950) ──────────────────────────────
+// Software remainder of the cxgb4 programme: the egress credit ring,
+// ingress refill batching and CPL message admission that sit above
+// the FW-mailbox admission already in this file. Geometry and frame
+// limits are caller-supplied (firmware caps / port config); no SGE
+// register offsets or CPL opcode values are invented here, and a
+// SLAVE function never posts datapath work (Linux cxgb4: only the
+// MASTER owns queue programming).
+pub mod datapath_ring {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum PostError {
+        /// SLAVE function: datapath belongs to the MASTER.
+        Slave,
+        /// Frame exceeds the negotiated port MTU budget.
+        TooLarge,
+        /// No egress credits left; caller must wait for completions.
+        NoCredits,
+        /// Zero-length frame is never posted.
+        Empty,
+    }
+
+    /// Egress queue state: `depth` descriptors, one credit each.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct EgressRing {
+        depth: u32,
+        credits: u32,
+        producer: u32,
+        master: bool,
+    }
+
+    impl EgressRing {
+        pub fn new(depth: u32, master: bool) -> Option<Self> {
+            if depth == 0 || !depth.is_power_of_two() {
+                return None;
+            }
+            Some(Self {
+                depth,
+                credits: depth,
+                producer: 0,
+                master,
+            })
+        }
+
+        /// Post one frame; returns the descriptor slot used.
+        pub fn post(&mut self, frame_len: u32, max_frame: u32) -> Result<u32, PostError> {
+            if !self.master {
+                return Err(PostError::Slave);
+            }
+            if frame_len == 0 {
+                return Err(PostError::Empty);
+            }
+            if frame_len > max_frame {
+                return Err(PostError::TooLarge);
+            }
+            if self.credits == 0 {
+                return Err(PostError::NoCredits);
+            }
+            let slot = self.producer;
+            self.producer = (self.producer + 1) & (self.depth - 1);
+            self.credits -= 1;
+            Ok(slot)
+        }
+
+        /// Return `n` credits from hardware completions. Over-return
+        /// is clamped at depth: a buggy completion count must not
+        /// manufacture credits and overrun the ring.
+        pub fn complete(&mut self, n: u32) {
+            self.credits = core::cmp::min(self.depth, self.credits.saturating_add(n));
+        }
+
+        pub fn credits(&self) -> u32 {
+            self.credits
+        }
+    }
+
+    /// Ingress refill: refill in batches once free buffers drop to
+    /// the low watermark, never past ring depth.
+    pub fn ingress_refill_count(free: u32, depth: u32, batch: u32) -> u32 {
+        if depth == 0 || batch == 0 || free >= depth {
+            return 0;
+        }
+        if free > depth / 4 {
+            return 0;
+        }
+        core::cmp::min(batch, depth - free)
+    }
+
+    /// CPL RX/TX message admission: the message must fit the posted
+    /// buffer, target an existing queue, and (for TX) come from the
+    /// MASTER. Lengths are checked before any payload is trusted.
+    pub fn cpl_admissible(
+        msg_len: u32,
+        buffer_len: u32,
+        queue: u32,
+        queue_count: u32,
+        master: bool,
+        tx: bool,
+    ) -> bool {
+        msg_len > 0 && msg_len <= buffer_len && queue < queue_count && (!tx || master)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn egress_credits_wrap_and_clamp() {
+            let mut ring = EgressRing::new(4, true).unwrap();
+            assert_eq!(ring.post(64, 1518), Ok(0));
+            assert_eq!(ring.post(0, 1518), Err(PostError::Empty));
+            assert_eq!(ring.post(9000, 1518), Err(PostError::TooLarge));
+            assert_eq!(ring.post(64, 1518), Ok(1));
+            assert_eq!(ring.post(64, 1518), Ok(2));
+            assert_eq!(ring.post(64, 1518), Ok(3));
+            assert_eq!(ring.post(64, 1518), Err(PostError::NoCredits));
+            ring.complete(2);
+            assert_eq!(ring.post(64, 1518), Ok(0));
+            ring.complete(99);
+            assert_eq!(ring.credits(), 4);
+            assert!(EgressRing::new(3, true).is_none());
+            let mut slave = EgressRing::new(4, false).unwrap();
+            assert_eq!(slave.post(64, 1518), Err(PostError::Slave));
+        }
+        #[test]
+        fn refill_and_cpl_rules() {
+            assert_eq!(ingress_refill_count(64, 64, 16), 0);
+            assert_eq!(ingress_refill_count(32, 64, 16), 0);
+            assert_eq!(ingress_refill_count(8, 64, 16), 16);
+            assert_eq!(ingress_refill_count(0, 8, 16), 8);
+            assert!(cpl_admissible(64, 2048, 0, 1, true, true));
+            assert!(!cpl_admissible(64, 2048, 0, 1, false, true));
+            assert!(cpl_admissible(64, 2048, 0, 1, false, false));
+            assert!(!cpl_admissible(4096, 2048, 0, 1, true, false));
+            assert!(!cpl_admissible(64, 2048, 1, 1, true, false));
+            assert!(!cpl_admissible(0, 2048, 0, 1, true, false));
+        }
+    }
 }

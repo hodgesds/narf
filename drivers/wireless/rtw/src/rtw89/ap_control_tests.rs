@@ -301,3 +301,21 @@ kernel_test_in!(
     "drivers/wireless/rtw89/uapsd",
     smoke_rtw89_ap_control_beacon_publication_and_fail_closed
 );
+
+fn smoke_rtw89_ap_role_admission() -> TestResult {
+    if ap_role_admission(ChipId::Rtl8852B).is_err() {
+        return TestResult::Fail("rtl8852b AP must admit");
+    }
+    // 8852A station path existing does not imply an AP program.
+    match ap_role_admission(ChipId::Rtl8852A) {
+        Err(name) if name.contains("8852a") => {}
+        _ => return TestResult::Fail("rtl8852a AP must refuse by name"),
+    }
+    for chip in [ChipId::Rtl8852C, ChipId::Rtl8851B, ChipId::Rtl8922A] {
+        if ap_role_admission(chip).is_ok() {
+            return TestResult::Fail("non-8852b AP must refuse");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/wireless/rtw89/ap", smoke_rtw89_ap_role_admission);

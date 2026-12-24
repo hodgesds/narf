@@ -382,26 +382,39 @@ pub fn timers_prepare_cpu(cpu: usize) {
         return;
     }
     let clk = jiffies();
-    let mk = |index| TimerBase {
-        cpu: cpu as u32,
-        index,
-        inner: IrqSafeSpinLock::new(WheelInner {
-            clk,
-            next_expiry: clk + NEXT_TIMER_MAX_DELTA,
-            timers_pending: false,
-            pending_map: [0; LVL_DEPTH],
-            vectors: [ptr::null_mut(); WHEEL_SIZE],
-            running_timer: ptr::null(),
-            expiry_active: false,
-            expiring: ptr::null_mut(),
-        }),
-        next_expiry: AtomicU64::new(u64::MAX),
-        nr_expired: AtomicU64::new(0),
+    // Start from a zeroed heap allocation and write only the
+    // non-zero fields. Constructing even one `TimerBase` by value
+    // materialises its 576 bucket pointers (4.5 KiB) on the stack,
+    // and the unrolled three-base loop kept two such temporaries
+    // live: a 9.3 KiB frame, over the 8 KiB budget (#4035).
+    // SAFETY: all-zero is a valid `CpuTimerBases` — bools false,
+    // pointers null, atomics 0, each base lock unlocked around a
+    // zeroed `WheelInner` (empty pending map and bucket vectors).
+    // The writes below set every field whose initial value is
+    // non-zero before the allocation is published.
+    // (`Box::new_zeroed` needs the unstable `new_zeroed_alloc`
+    // feature, so zero the uninitialised allocation by hand.)
+    let mut boxed = Box::<CpuTimerBases>::new_uninit();
+    // SAFETY: `boxed` is a fresh, uniquely owned allocation of
+    // exactly one `CpuTimerBases`; zeroing it yields the valid
+    // value described above.
+    let mut boxed = unsafe {
+        ptr::write_bytes(boxed.as_mut_ptr(), 0, 1);
+        boxed.assume_init()
     };
-    let fresh = Box::into_raw(Box::new(CpuTimerBases {
-        bases: [mk(BASE_LOCAL), mk(BASE_GLOBAL), mk(BASE_DEF)],
-        softirq_raised: AtomicBool::new(false),
-    }));
+    for (i, index) in [BASE_LOCAL, BASE_GLOBAL, BASE_DEF].into_iter().enumerate() {
+        let base = &mut boxed.bases[i];
+        base.cpu = cpu as u32;
+        base.index = index;
+        base.next_expiry.store(u64::MAX, Ordering::Relaxed);
+        // SAFETY: `boxed` is unpublished and uniquely owned, so the
+        // lock is uncontended and no other reference to the guarded
+        // value exists.
+        let inner = unsafe { &mut *base.inner.as_ptr() };
+        inner.clk = clk;
+        inner.next_expiry = clk + NEXT_TIMER_MAX_DELTA;
+    }
+    let fresh = Box::into_raw(boxed);
     if CPU_TIMER_BASES[cpu]
         .compare_exchange(ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire)
         .is_err()

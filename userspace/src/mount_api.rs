@@ -32,16 +32,22 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_filesystem::{FileOps, FsError, FsFuture, FsInstance, Mode, Stat};
+use narf_filesystem::propagation::{
+    copied_mounts, CloneFor, MountPropagation, TreeEntry, TreeMount,
+};
+use narf_filesystem::{
+    mnt_flags, FileOps, FsError, FsFuture, FsInstance, MntPropagation, Mode, Stat,
+};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::fd;
 use crate::handlers::{
-    apply_chroot, copy_from_user_vec, copy_user_cstr_checked, current_change_propagation,
-    current_clone_mount_subtree, current_clone_tree_at, current_fs_arc_at, current_mount_arc,
-    current_mount_arc_with_source, current_mount_devname_at, current_mount_flags_exact,
-    current_mount_list, current_set_mount_flags, current_task_id, fd_path_for_task, mount_admin,
-    parse_proc_self_fd, path_at_or_under, resolve_at_path, resolve_from_pin, stat_path_dir_aware,
+    apply_chroot, copy_from_user_vec, copy_user_cstr_checked, current_change_mount_flags,
+    current_change_propagation, current_clone_mount_tree, current_fs_arc_at,
+    current_has_locked_children, current_mount_devname_at, current_mount_id_at, current_mount_list,
+    current_mount_tree_on_top, current_share_mount_group, current_task_id, fd_path_for_task,
+    mount_admin, path_at_or_under, stat_path_dir_aware, unrevealing_mount_flags, walk_empty_path,
+    walk_fd_link, walk_path_at, CheckedPath,
 };
 use crate::syscall::{SyscallReturn, TrapContext};
 
@@ -169,24 +175,24 @@ fn strndup_errno(errno: i64) -> i64 {
 /// the caller has already allowed (`AT_EMPTY_PATH` and friends); AT_FDCWD
 /// then names the cwd. Errors are positive errno values.
 fn resolve_at_mount_path(task: u64, dfd: u64, raw: &str) -> Result<String, i64> {
-    let joined = if raw.is_empty() {
-        if dfd as i32 == AT_FDCWD {
-            String::from(".")
-        } else {
-            u32::try_from(dfd as i32)
-                .ok()
-                .and_then(|fd| fd_path_for_task(task, fd))
-                .ok_or(EBADF)?
-        }
+    let walked = if raw.is_empty() {
+        walk_empty_path(task, dfd as i64)
     } else {
-        resolve_at_path(task, dfd as i64, raw).map_err(|e| -e)?
+        walk_path_at(task, dfd as i64, raw)
     };
-    let resolved = resolve_from_pin(task, &joined);
-    Ok(if resolved.len() > 1 {
-        String::from(resolved.trim_end_matches('/'))
+    walked.map(mount_table_path).map_err(|errno| -errno)
+}
+
+/// The path of `walked` as the mount table spells it. The walk itself is let go
+/// of: it holds a reference on the superblock it ended in, which would put off
+/// the shutdown of that.
+fn mount_table_path(walked: CheckedPath) -> String {
+    let path = walked.into_path();
+    if path.len() > 1 {
+        String::from(path.trim_end_matches('/'))
     } else {
-        resolved
-    })
+        path
+    }
 }
 
 /// `path_mounted()` after a successful lookup: Ok when `path` is the root
@@ -207,10 +213,17 @@ fn require_mountpoint(path: &str) -> Result<(), i64> {
 #[derive(Clone)]
 struct MountObject {
     fs: Arc<dyn FsInstance>,
-    descendants: alloc::vec::Vec<(String, Arc<dyn FsInstance>)>,
+    /// The mounts below the root.
+    descendants: alloc::vec::Vec<TreeMount>,
+    /// The root mount's `MNT_*` set: what it was cloned or made with, and
+    /// each `mount_setattr(fd, "", AT_EMPTY_PATH)` since.
+    flags: u64,
     /// `mnt_devname`: the context's `source` for an `fsmount`, the cloned
     /// mount's for an `open_tree`.
     devname: Option<String>,
+    /// The root mount's; each descendant carries its own. A clone of a shared
+    /// mount is a member of its peer group while still detached.
+    propagation: MountPropagation,
 }
 
 // Detached lookup/clone reference: Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
@@ -218,43 +231,73 @@ struct MountObject {
 // NARF keeps its own owned mount adapters. A selected subtree must be the
 // cloned root, not just the inode number reported by the descriptor.
 impl MountObject {
+    /// A tree `open_tree(OPEN_TREE_CLONE)` copied, root first.
+    fn from_tree(tree: alloc::vec::Vec<TreeMount>) -> Option<Self> {
+        let mut mounts = tree.into_iter();
+        let root = mounts.next()?;
+        Some(Self {
+            fs: root.fs,
+            descendants: mounts.collect(),
+            flags: root.flags,
+            devname: root.devname.as_deref().map(String::from),
+            propagation: root.propagation,
+        })
+    }
+
+    /// The tree `move_mount` attaches.
+    fn into_tree(self) -> alloc::vec::Vec<TreeMount> {
+        let root = TreeMount {
+            path: String::new(),
+            fs: self.fs,
+            flags: self.flags,
+            devname: self.devname.as_deref().map(Arc::from),
+            propagation: self.propagation,
+        };
+        core::iter::once(root).chain(self.descendants).collect()
+    }
+
+    /// The mount below the root that covers `path`, the topmost of a stack.
+    fn covering(&self, path: &str) -> Option<&TreeMount> {
+        (self.descendants.iter()).rfind(|mount| path_at_or_under(path, &mount.path))
+    }
+
     fn node_at(&self, path: &str) -> Result<Arc<dyn FsInstance>, i64> {
-        let selected = self
-            .descendants
-            .iter()
-            .filter(|(prefix, _)| {
-                path == prefix
-                    || path
-                        .strip_prefix(prefix.as_str())
-                        .is_some_and(|tail| tail.starts_with('/'))
-            })
-            .max_by_key(|(prefix, _)| prefix.len());
-        let (fs, rel) = selected
-            .map_or((&self.fs, path.trim_start_matches('/')), |(prefix, fs)| {
-                (fs, path[prefix.len()..].trim_start_matches('/'))
-            });
+        let (fs, rel) =
+            self.covering(path)
+                .map_or((&self.fs, path.trim_start_matches('/')), |mount| {
+                    let rel = &path[mount.path.len()..];
+                    (&mount.fs, rel.trim_start_matches('/'))
+                });
         narf_filesystem::clone_filesystem_subtree(fs, rel).map_err(mount_error_errno)
     }
 
-    fn clone_relative(&self, path: &str, recursive: bool, nofollow: bool) -> Result<Self, i64> {
-        self.clone_relative_with_root(path, recursive, nofollow, || {
+    /// What `open_tree` makes of `path` below this mount: a copy to attach for
+    /// [`CloneFor::Detached`], with the mounts below it when `recursive`. For
+    /// [`CloneFor::Walk`] it stands for the place itself, and all that is
+    /// mounted there is on it.
+    fn clone_relative(
+        &self,
+        path: &str,
+        purpose: CloneFor,
+        recursive: bool,
+        nofollow: bool,
+    ) -> Result<Self, i64> {
+        self.clone_relative_with_root(path, purpose, recursive, nofollow, || {
             // namei.c::pick_link/nd_jump_root uses the caller's fs->root for
             // an absolute link. A detached dirfd is not a chroot. Snapshot
             // descendant mounts even for a nonrecursive result: the walk
             // must still cross those mounts before selecting its final node.
             let path = apply_chroot("/");
-            let (fs, descendants) = current_clone_mount_subtree(&path, true).ok_or(ENOENT)?;
-            Ok(Self {
-                fs,
-                descendants,
-                devname: current_mount_devname_at(&path),
-            })
+            let tree =
+                current_clone_mount_tree(&path, true, CloneFor::Walk).map_err(mount_error_errno)?;
+            Self::from_tree(tree).ok_or(ENOENT)
         })
     }
 
     fn clone_relative_with_root(
         &self,
         path: &str,
+        purpose: CloneFor,
         recursive: bool,
         nofollow: bool,
         mut caller_root: impl FnMut() -> Result<Self, i64>,
@@ -332,26 +375,61 @@ impl MountObject {
             return Err(ENOTDIR);
         }
         let selected_path = alloc::format!("/{}", parts.join("/"));
-        let descendants = if recursive && fs.root_file().is_none() {
-            base.descendants
-                .iter()
-                .filter_map(|(path, fs)| {
-                    let relative = if selected_path == "/" {
-                        path.as_str()
-                    } else {
-                        path.strip_prefix(selected_path.as_str())?
-                    };
-                    (!relative.is_empty() && relative.starts_with('/'))
-                        .then(|| (String::from(relative), fs.clone()))
-                })
-                .collect()
-        } else {
-            alloc::vec::Vec::new()
+        // `clone_mnt` of the mount the path is on.
+        let (flags, devname, propagation) = match base.covering(&selected_path) {
+            Some(mount) => (
+                mount.flags & !mnt_flags::LOCKED,
+                mount.devname.as_deref().map(String::from),
+                mount.propagation.clone(),
+            ),
+            None => (base.flags, base.devname.clone(), base.propagation.clone()),
         };
+        let refused = |mount: &MountPropagation| purpose != CloneFor::Walk && mount.is_unbindable();
+        // `__do_loopback`: an unbindable mount is not cloned.
+        if refused(&propagation) {
+            return Err(EINVAL);
+        }
+        let root = TreeEntry {
+            path: "",
+            unbindable: refused(&base.propagation),
+            locked: false,
+        };
+        let mounts: alloc::vec::Vec<TreeEntry<'_>> = core::iter::once(root)
+            .chain(base.descendants.iter().map(|mount| TreeEntry {
+                path: &mount.path,
+                unbindable: refused(&mount.propagation),
+                locked: mount.flags & mnt_flags::LOCKED != 0,
+            }))
+            .collect();
+        let source = mounts
+            .iter()
+            .rposition(|mount| {
+                mount.path.is_empty() || path_at_or_under(&selected_path, mount.path)
+            })
+            .unwrap_or(0);
+        // Nor is one without what is locked in place on it
+        // (`has_locked_children`).
+        let recursive = recursive || purpose == CloneFor::Walk;
+        let copied =
+            copied_mounts(&mounts, source, &selected_path, recursive).map_err(mount_error_errno)?;
+        let descendants = copied
+            .into_iter()
+            .skip(1)
+            .map(|index| {
+                let mut mount = base.descendants[index - 1].clone();
+                let selected = selected_path.trim_end_matches('/');
+                if let Some(relative) = mount.path.strip_prefix(selected) {
+                    mount.path = String::from(relative);
+                }
+                mount
+            })
+            .collect();
         Ok(Self {
             fs,
             descendants,
-            devname: base.devname.clone(),
+            flags,
+            devname,
+            propagation,
         })
     }
 }
@@ -369,28 +447,127 @@ fn with_mounts<R>(f: impl FnOnce(&mut BTreeMap<u64, MountObject>) -> R) -> R {
     f(g.get_or_insert_with(BTreeMap::new))
 }
 
-/// Per-detached-mount attributes pending from `mount_setattr(fd, AT_EMPTY_PATH)`,
-/// keyed by the same id as [`MOUNTS`]. NARF applies mount flags at the mount
-/// POINT, but the new-mount-API sets a mount read-only (etc.) while it is still
-/// detached, before `move_mount` gives it a path. Record it here and apply it in
-/// `sys_move_mount` once the mount is attached.
-///
-/// The value is the detached mount's accumulated `MNT_*` set, not the last
-/// request: `fsmount(fd, 0, MOUNT_ATTR_NODEV)` followed by
-/// `mount_setattr(fd, "", AT_EMPTY_PATH, {RDONLY})` is a `nodev,ro` mount,
-/// and keeping only the second request dropped the `nodev`.
-static MOUNT_ATTRS: IrqSafeSpinLock<Option<BTreeMap<u64, u64>>> = IrqSafeSpinLock::new(None);
-fn with_mount_attrs<R>(f: impl FnOnce(&mut BTreeMap<u64, u64>) -> R) -> R {
-    let mut g = MOUNT_ATTRS.lock();
-    f(g.get_or_insert_with(BTreeMap::new))
+/// `propagation` of a `struct mount_attr`, held to at most one type by
+/// `validate_mount_attr`; `None` when it asks for no change.
+fn attr_propagation(attr: &MountAttr) -> Option<MntPropagation> {
+    match attr.propagation {
+        0 => None,
+        p if p == 1 << 20 => Some(MntPropagation::Shared),
+        p if p == 1 << 19 => Some(MntPropagation::Slave),
+        p if p == 1 << 18 => Some(MntPropagation::Private),
+        _ => Some(MntPropagation::Unbindable),
+    }
 }
 
-/// Fold `attr` into the detached mount `mid`'s pending flags.
-fn record_detached_attr(mid: u64, attr: &MountAttr) {
-    with_mount_attrs(|m| {
-        let flags = mount_attr_to_mnt_flags(m.get(&mid).copied().unwrap_or(0), attr);
-        m.insert(mid, flags);
+/// `do_mount_setattr` on the detached mount `mid`, whose fd is `file` once it
+/// has one, and on the mounts below it when `recursive`. Each keeps what
+/// earlier requests set: `fsmount(fd, 0, MOUNT_ATTR_NODEV)` followed by a
+/// request for read-only is a `nodev,ro` mount. `replace` is
+/// [`can_idmap_mount`]'s. Errors are positive errnos, and change nothing.
+///
+/// LINUX-GAP: a file opened through the fd before keeps the mapping it was
+/// opened with, and one open for writing does not make this `EBUSY`
+/// (`mnt_hold_writers`).
+fn set_detached_attr(
+    mid: u64,
+    file: Option<&dyn FileOps>,
+    attr: &MountAttr,
+    recursive: bool,
+    replace: bool,
+) -> Result<(), i64> {
+    let taken = if recursive { usize::MAX } else { 1 };
+    let filesystems = |mount: &MountObject| -> alloc::vec::Vec<Arc<dyn FsInstance>> {
+        core::iter::once(&mount.fs)
+            .chain(mount.descendants.iter().map(|mount| &mount.fs))
+            .take(taken)
+            .cloned()
+            .collect()
+    };
+    let before = match attr.idmap {
+        IdmapChange::Keep => alloc::vec::Vec::new(),
+        // An fd whose mount was attached since: "Mount already has an
+        // idmapping", or "already been visible in the filesystem hierarchy".
+        _ => match with_mounts(|mounts| mounts.get(&mid).map(filesystems)) {
+            Some(before) => before,
+            None if mount_object(file).is_some_and(|file| file.root().is_idmapped()) => {
+                return Err(EPERM);
+            }
+            None => return Err(EINVAL),
+        },
+    };
+    for fs in &before {
+        can_idmap_mount(&attr.idmap, fs, replace)?;
+    }
+    let mapped: alloc::vec::Vec<Arc<dyn FsInstance>> = before
+        .iter()
+        .filter_map(|fs| idmap_mount(&attr.idmap, fs))
+        .collect();
+    let kind = attr_propagation(attr);
+    // What the mounts showed before is dropped with no lock held.
+    let replaced = with_mounts(|mounts| {
+        let Some(mount) = mounts.get_mut(&mid) else {
+            if mapped.is_empty() {
+                return Ok(mapped);
+            }
+            return Err((EINVAL, mapped));
+        };
+        let now = filesystems(mount);
+        let same = before.iter().zip(&now).all(|(a, b)| Arc::ptr_eq(a, b));
+        if !mapped.is_empty() && !same {
+            // Another request mapped it first.
+            return Err((EPERM, mapped));
+        }
+        // `mount_setattr_prepare`: `can_change_locked_flags`.
+        let may_change = core::iter::once(mount.flags)
+            .chain(mount.descendants.iter().map(|below| below.flags))
+            .take(taken)
+            .all(|flags| mnt_flags::may_change(flags, mount_attr_to_mnt_flags(flags, attr)));
+        if !may_change {
+            return Err((EPERM, mapped));
+        }
+        let mut mapped = mapped.into_iter();
+        let mut replaced = alloc::vec::Vec::with_capacity(now.len());
+        let mut swap = |fs: &mut Arc<dyn FsInstance>| {
+            if let Some(mapped) = mapped.next() {
+                replaced.push(core::mem::replace(fs, mapped));
+            }
+        };
+        swap(&mut mount.fs);
+        mount.flags = mount_attr_to_mnt_flags(mount.flags, attr);
+        if let Some(kind) = kind {
+            mount.propagation.change(kind);
+        }
+        for below in mount.descendants.iter_mut().filter(|_| recursive) {
+            swap(&mut below.fs);
+            below.flags = mount_attr_to_mnt_flags(below.flags, attr);
+            if let Some(kind) = kind {
+                below.propagation.change(kind);
+            }
+        }
+        Ok(replaced)
     });
+    let replaced = match replaced {
+        Ok(replaced) => replaced,
+        Err((errno, unused)) => {
+            drop(unused);
+            return Err(errno);
+        }
+    };
+    if !replaced.is_empty() {
+        let file = mount_object(file);
+        let fs = with_mounts(|mounts| mounts.get(&mid).map(|mount| mount.fs.clone()));
+        if let (Some(file), Some(fs)) = (file, fs) {
+            let root = MountRoot::of(&fs);
+            let old = core::mem::replace(&mut *file.root.lock(), root);
+            drop(old);
+        }
+    }
+    drop(replaced);
+    Ok(())
+}
+
+fn mount_object(file: Option<&dyn FileOps>) -> Option<&MountObjectFile> {
+    file?.as_any()?.downcast_ref()
 }
 
 /// Linux fdget: the operation owns a file reference even if another thread
@@ -422,21 +599,22 @@ pub fn build_fs_with_options(
     uid: u32,
     gid: u32,
 ) -> Result<Option<Arc<dyn FsInstance>>, FsError> {
-    build_fs_from_source(fsname, "", options, uid, gid, false)
+    crate::handlers::mount_types::register_mount_types();
+    let Some(fs_type) = narf_filesystem::lookup_fstype(fsname) else {
+        return Ok(None);
+    };
+    build_fs_from_source(&fs_type, fsname, "", options, uid, gid, false).map(Some)
 }
 
 fn build_fs_from_source(
+    fs_type: &narf_filesystem::FileSystemType,
     fsname: &str,
     source: &str,
     options: &str,
     uid: u32,
     gid: u32,
     read_only: bool,
-) -> Result<Option<Arc<dyn FsInstance>>, FsError> {
-    crate::handlers::mount_types::register_mount_types();
-    let Some(fs_type) = narf_filesystem::lookup_fstype(fsname) else {
-        return Ok(None);
-    };
+) -> Result<Arc<dyn FsInstance>, FsError> {
     let source = apply_chroot(source);
     fs_type
         .init(&narf_filesystem::MountRequest {
@@ -449,7 +627,10 @@ fn build_fs_from_source(
             initial_namespace: crate::handlers::current_mount_namespace().is_none(),
             read_only,
         })
-        .map(Some)
+        .inspect(|fs| {
+            let owner = crate::handlers::new_superblock_owner(fs_type);
+            narf_filesystem::super_owner::record(fs, owner);
+        })
 }
 
 /// Errors from filesystem construction/attachment are independent of the ABI.
@@ -457,7 +638,10 @@ pub(crate) fn mount_error_errno(error: FsError) -> i64 {
     match error {
         FsError::NotFound => ENOENT,
         FsError::Busy => EBUSY,
-        FsError::PermissionDenied | FsError::OperationNotPermitted => EPERM,
+        // `device_list_add`: a duplicate of a disk that is mounted.
+        FsError::AlreadyExists => EEXIST,
+        FsError::PermissionDenied => EACCES,
+        FsError::OperationNotPermitted => EPERM,
         FsError::NoSpace => ENOSPC,
         FsError::Unsupported => EOPNOTSUPP,
         // A writable mount of a write-protected device: libmount retries
@@ -523,9 +707,11 @@ fn filesystem_reconfigure_options(context: &FsContext) -> String {
 }
 
 /// `fs/super.c::reconfigure_super`, shared by `fsconfig(CMD_RECONFIGURE)`
-/// and `mount(2)`'s `MS_REMOUNT` (`do_remount`), in its order:
+/// (`vfs_cmd_reconfigure`) and `mount(2)`'s `MS_REMOUNT` (`do_remount`), with
+/// the question both ask first, in their order:
 ///
 /// ```text
+/// if (!ns_capable(sb->s_user_ns, CAP_SYS_ADMIN)) return -EPERM;
 /// if (fc->sb_flags_mask & ~MS_RMT_MASK) return -EINVAL;
 /// ...
 /// if (fc->ops->reconfigure) { retval = fc->ops->reconfigure(fc); ... }
@@ -539,9 +725,14 @@ fn filesystem_reconfigure_options(context: &FsContext) -> String {
 /// which NARF's filesystems report as `FsError::Unsupported` from
 /// `reconfigure`. Errors are positive errno values.
 ///
+/// The superblock is the same one behind every mount of it, in whichever mount
+/// namespace, so the capability is one over its owner. That of the mount
+/// namespace's owner (`may_mount`) is about the mounts in there alone.
+///
 /// LINUX-GAP: a read-write -> read-only transition does not run
 /// `sb_prepare_remount_readonly` (NARF does not count a superblock's
-/// writers), so it never answers -EBUSY for a file still open for write.
+/// writers), so of the files still open for write only an active swap file
+/// answers -EBUSY.
 pub(crate) fn reconfigure_super(
     fs: &Arc<dyn FsInstance>,
     sb_flags: u64,
@@ -549,8 +740,14 @@ pub(crate) fn reconfigure_super(
     fs_options: &str,
 ) -> Result<(), i64> {
     use narf_filesystem::sb_flags as sb;
+    if !crate::handlers::superblock_admin(&**fs) {
+        return Err(EPERM);
+    }
     if sb_mask & !sb::RMT_MASK != 0 {
         return Err(EINVAL);
+    }
+    if sb_mask & sb_flags & sb::RDONLY != 0 && narf_filesystem::swapfile::any_in(fs) {
+        return Err(EBUSY);
     }
     // Every disk filesystem's `->reconfigure` starts with `sync_filesystem`
     // (`fat_reconfigure`, `ext2_reconfigure`, `btrfs_reconfigure`, ext4 and
@@ -633,15 +830,40 @@ struct MountObjectFile {
     /// The inode the fd names. Linux `fsmount` and `open_tree` hand back
     /// `dentry_open(path, O_PATH)` of the mount's root (`fs/namespace.c`),
     /// so the fd `fstat`s as that directory, not as an anonymous inode.
-    root: MountRoot,
+    /// Replaced when the mount gets an ID mapping, which shows in it.
+    root: IrqSafeSpinLock<MountRoot>,
 }
 
+impl MountObjectFile {
+    fn new(id: u64, root: MountRoot) -> Self {
+        Self {
+            id,
+            root: IrqSafeSpinLock::new(root),
+        }
+    }
+
+    fn root(&self) -> MountRoot {
+        self.root.lock().clone()
+    }
+}
+
+#[derive(Clone)]
 enum MountRoot {
     Directory(Arc<dyn narf_filesystem::DirOps>),
     File(Arc<dyn FileOps>),
 }
 
 impl MountRoot {
+    /// Whether it shows its mount's ID mapping.
+    fn is_idmapped(&self) -> bool {
+        const INVALID: u32 = narf_filesystem::idmap::INVALID_ID;
+        match self {
+            // Every mapping leaves this id out, and nothing else does.
+            Self::Directory(dir) => !dir.can_own(INVALID, INVALID),
+            Self::File(file) => file.unmapped().is_some(),
+        }
+    }
+
     fn of(fs: &Arc<dyn FsInstance>) -> Self {
         fs.root_file()
             .map_or_else(|| Self::Directory(fs.root()), Self::File)
@@ -655,16 +877,23 @@ impl Drop for FsContextFile {
         // Never run filesystem destruction under the context registry lock.
         let context = with_contexts(|contexts| contexts.remove(&self.id));
         drop(context);
+        narf_filesystem::super_owner::release_unused();
     }
+}
+
+/// What is mounted, if `file` was returned by `fsmount(2)` or `open_tree(2)`.
+pub(crate) fn detached_mount(file: &dyn FileOps) -> Option<Arc<dyn FsInstance>> {
+    let id = file.mount_object_id()?;
+    with_mounts(|mounts| mounts.get(&id).map(|mount| Arc::clone(&mount.fs)))
 }
 
 impl Drop for MountObjectFile {
     fn drop(&mut self) {
         let mount = with_mounts(|mounts| mounts.remove(&self.id));
-        with_mount_attrs(|attrs| attrs.remove(&self.id));
         // Attached mounts have already transferred their references to the
         // namespace; abandoned detached trees must release theirs here.
         drop(mount);
+        narf_filesystem::super_owner::release_unused();
     }
 }
 
@@ -705,30 +934,64 @@ macro_rules! stub_fileops {
 stub_fileops!(FsContextFile, fs_context_id);
 
 impl FileOps for MountObjectFile {
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
     fn ino(&self) -> u64 {
-        match &self.root {
+        match self.root() {
             MountRoot::Directory(dir) => dir.ino(),
             MountRoot::File(file) => file.ino(),
         }
     }
 
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
-        match &self.root {
+        match self.root() {
             MountRoot::Directory(dir) => dir.inode_attrs(),
             MountRoot::File(file) => file.inode_attrs(),
         }
     }
 
     fn owners(&self) -> (u32, u32) {
-        match &self.root {
+        match self.root() {
             MountRoot::Directory(dir) => dir.dir_owners(),
             MountRoot::File(file) => file.owners(),
         }
     }
 
+    fn admits_caller(&self) -> bool {
+        match self.root() {
+            MountRoot::Directory(dir) => dir.admits_caller(),
+            MountRoot::File(file) => file.admits_caller(),
+        }
+    }
+
+    fn access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
+        alloc::boxed::Box::pin(async move {
+            match self.root() {
+                MountRoot::Directory(dir) => dir.dir_access(mask, real_ids).await,
+                MountRoot::File(file) => file.access(mask, real_ids).await,
+            }
+        })
+    }
+
+    fn setattr_forced(&self) -> bool {
+        match self.root() {
+            MountRoot::Directory(dir) => dir.mode_check() == narf_filesystem::ModeCheck::Server,
+            MountRoot::File(file) => file.setattr_forced(),
+        }
+    }
+
+    fn access_acl_present(&self) -> Option<bool> {
+        match self.root() {
+            MountRoot::Directory(dir) => dir.access_acl_present(),
+            MountRoot::File(file) => file.access_acl_present(),
+        }
+    }
+
     fn as_dir(&self) -> Option<Arc<dyn narf_filesystem::DirOps>> {
-        match &self.root {
-            MountRoot::Directory(dir) => Some(dir.clone()),
+        match self.root() {
+            MountRoot::Directory(dir) => Some(dir),
             MountRoot::File(_) => None,
         }
     }
@@ -742,7 +1005,7 @@ impl FileOps for MountObjectFile {
     }
 
     fn stat(&self) -> Stat {
-        match &self.root {
+        match self.root() {
             MountRoot::File(file) => file.stat(),
             MountRoot::Directory(dir) => Stat {
                 size: 0,
@@ -762,6 +1025,12 @@ impl FileOps for MountObjectFile {
 }
 
 fn install_fd(file: Arc<dyn FileOps>, cloexec: bool) -> Option<u32> {
+    // `dentry_open(path, O_PATH, ..)` for a mount: whoever wants to list its
+    // root opens that first.
+    let status_flags = match file.mount_object_id() {
+        Some(_) => fd::O_PATH,
+        None => 0,
+    };
     let flags = if cloexec { fd::FD_CLOEXEC } else { 0 };
     let installed = fd::install(
         current_task_id(),
@@ -771,7 +1040,7 @@ fn install_fd(file: Arc<dyn FileOps>, cloexec: bool) -> Option<u32> {
             ops: file.clone(),
             offset: 0,
             flags,
-            status_flags: 0,
+            status_flags,
         },
     );
     drop(file);
@@ -811,11 +1080,122 @@ fn validate_open_tree_flags(flags: u64) -> Result<(), i64> {
 /// E2BIG. Attribute values are validated even though NARF currently treats
 /// the supported per-mount settings as compatibility no-ops.
 /// The parsed, validated `struct mount_attr`.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct MountAttr {
     attr_set: u64,
     attr_clr: u64,
     propagation: u64,
+    idmap: IdmapChange,
+}
+
+/// What a `struct mount_attr` asks of a mount's ID mapping.
+#[derive(Clone)]
+enum IdmapChange {
+    Keep,
+    Clear,
+    /// The mapping of this user namespace.
+    Set(MappingUserNs),
+}
+
+#[cfg(feature = "container")]
+type MappingUserNs = Arc<crate::namespaces::UserNamespace>;
+/// There are no user namespaces to take a mapping from.
+#[cfg(not(feature = "container"))]
+type MappingUserNs = core::convert::Infallible;
+
+/// `FS_ALLOW_IDMAP`, by `file_system_type::name`.
+const IDMAP_FILESYSTEMS: &[&str] = &[
+    "btrfs", "ceph", "erofs", "ext4", "f2fs", "msdos", "ntfs3", "squashfs", "tmpfs", "vfat", "xfs",
+];
+
+/// `build_mount_idmapped`: the user namespace behind `userns_fd`. Errors are
+/// positive errnos.
+fn mapping_user_ns(userns_fd: u64) -> Result<MappingUserNs, i64> {
+    if userns_fd > i32::MAX as u64 {
+        return Err(EINVAL);
+    }
+    let file = fd::with_table(current_task_id(), |table| {
+        table.get(userns_fd as u32).map(|entry| entry.ops.clone())
+    })
+    .flatten()
+    .ok_or(EBADF)?;
+    #[cfg(feature = "container")]
+    {
+        let held = file
+            .as_any()
+            .and_then(|any| any.downcast_ref::<crate::namespaces::NsFd>())
+            .map(|ns| ns.held().clone());
+        let Some(crate::namespaces::HeldNs::User(ns)) = held else {
+            return Err(EINVAL);
+        };
+        // "The initial idmapping cannot be used to create an idmapped mount."
+        if ns.is_initial() || !crate::handlers::ns_capable(&ns, crate::handlers::CAP_SYS_ADMIN) {
+            return Err(EPERM);
+        }
+        Ok(ns)
+    }
+    #[cfg(not(feature = "container"))]
+    {
+        drop(file);
+        Err(EINVAL)
+    }
+}
+
+/// `can_idmap_mount`, up to the test that the mount is not attached yet.
+/// `replace` is `MOUNT_KATTR_IDMAP_REPLACE`: the mount was only just cloned.
+fn can_idmap_mount(
+    change: &IdmapChange,
+    fs: &Arc<dyn FsInstance>,
+    replace: bool,
+) -> Result<(), i64> {
+    match change {
+        IdmapChange::Keep => return Ok(()),
+        IdmapChange::Clear => {}
+        // "Creating an idmapped mount with the filesystem wide idmapping
+        // doesn't make sense so block that."
+        #[cfg(feature = "container")]
+        IdmapChange::Set(ns) => {
+            if fs.user_ns().is_some_and(|owner| owner.ns_id() == ns.id()) {
+                return Err(EINVAL);
+            }
+        }
+        #[cfg(not(feature = "container"))]
+        IdmapChange::Set(never) => match *never {},
+    }
+    if fs.idmapped().is_some() && !replace {
+        return Err(EPERM);
+    }
+    if !IDMAP_FILESYSTEMS.contains(&fs.fs_type()) {
+        return Err(EINVAL);
+    }
+    // "We're not controlling the superblock." Without this a container could
+    // make files of the host its own through a mapping.
+    if !crate::handlers::superblock_admin(&**fs) {
+        return Err(EPERM);
+    }
+    Ok(())
+}
+
+/// `do_idmap_mount`: `fs` as the mount shows it after `change`; `None` when
+/// that is as before.
+fn idmap_mount(change: &IdmapChange, fs: &Arc<dyn FsInstance>) -> Option<Arc<dyn FsInstance>> {
+    use narf_filesystem::idmap::IdmappedFs;
+    match change {
+        IdmapChange::Keep => None,
+        IdmapChange::Clear => Some(IdmappedFs::unmapped(fs)),
+        #[cfg(feature = "container")]
+        IdmapChange::Set(ns) => {
+            let owner = fs.user_ns();
+            let owner = (owner.as_ref()).and_then(|owner| {
+                owner
+                    .as_any()
+                    .downcast_ref::<crate::namespaces::UserNamespace>()
+            });
+            Some(IdmappedFs::mapped(fs, ns.mount_idmap(owner)))
+        }
+        #[cfg(not(feature = "container"))]
+        IdmapChange::Set(never) => match *never {},
+    }
 }
 
 impl MountAttr {
@@ -882,38 +1262,23 @@ fn validate_mount_attr(ptr: u64, size: usize, idmap_replace: bool) -> Result<Mou
         return Err(EINVAL);
     }
 
-    if (attr_set | attr_clr) & MOUNT_ATTR_IDMAP != 0 {
-        if attr_clr & MOUNT_ATTR_IDMAP != 0 && !idmap_replace {
-            return Err(EINVAL);
-        }
-        // `build_mount_idmapped`: "Removal of idmappings is equivalent to
-        // setting nop_mnt_idmap" — a clear without a set returns 0 before
-        // `userns_fd` is looked at (probed on 6.18: open_tree_attr(CLONE)
-        // clearing IDMAP with a closed userns_fd succeeds). NARF mounts are
-        // never idmapped, so there is nothing to remove.
-        if attr_clr & MOUNT_ATTR_IDMAP != 0 && attr_set & MOUNT_ATTR_IDMAP == 0 {
-            return Ok(MountAttr {
-                attr_set,
-                attr_clr,
-                propagation,
-            });
-        }
-        if userns_fd > i32::MAX as u64 {
-            return Err(EINVAL);
-        }
-        // NARF does not expose Linux user-namespace fds, so a numerically
-        // valid descriptor cannot satisfy the proc-ns-file requirement.
-        let exists = fd::with_table(current_task_id(), |table| {
-            table.get(userns_fd as u32).is_some()
-        })
-        .unwrap_or(false);
-        return Err(if exists { EINVAL } else { EBADF });
-    }
+    // `build_mount_idmapped`. "Removal of idmappings is equivalent to setting
+    // nop_mnt_idmap": a clear without a set does not look at `userns_fd`.
+    let idmap = if (attr_set | attr_clr) & MOUNT_ATTR_IDMAP == 0 {
+        IdmapChange::Keep
+    } else if attr_clr & MOUNT_ATTR_IDMAP != 0 && !idmap_replace {
+        return Err(EINVAL);
+    } else if attr_set & MOUNT_ATTR_IDMAP == 0 {
+        IdmapChange::Clear
+    } else {
+        IdmapChange::Set(mapping_user_ns(userns_fd)?)
+    };
 
     Ok(MountAttr {
         attr_set,
         attr_clr,
         propagation,
+        idmap,
     })
 }
 
@@ -1134,6 +1499,23 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
             // Materialize the filesystem named by fsopen. `vfs_cmd_create`:
             // `if (fc->phase != FS_CONTEXT_CREATE_PARAMS) return -EBUSY;`,
             // and a failed `vfs_get_tree` leaves the context FAILED.
+            //
+            // `if (!mount_capable(fc)) return -EPERM;` comes between the two,
+            // and leaves the context as it is. It reads the caller's
+            // namespaces, so not under the lock either. What it was asked
+            // about is what gets built, whatever takes the name meanwhile.
+            // Linux settles the namespaces at `fsopen`; here the constructor
+            // uses the caller's, so those are the ones to ask about.
+            crate::handlers::mount_types::register_mount_types();
+            let name = with_contexts(|m| {
+                let c = m.get(&id)?;
+                (c.phase == CtxPhase::CreateParams).then(|| c.fsname.clone())
+            });
+            let fs_type = name.and_then(|name| narf_filesystem::lookup_fstype(&name));
+            if (fs_type.as_ref()).is_some_and(|fs_type| !crate::handlers::mount_capable(fs_type)) {
+                ctx.set_return(err(EPERM));
+                return;
+            }
             // Claim the context, then release its IRQ-safe lock before the
             // constructor can wait for I/O or consult task namespace state.
             let inputs = with_contexts(|m| {
@@ -1165,7 +1547,11 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
                     return;
                 }
             };
-            let built = build_fs_from_source(&name, &source, &options, uid, gid, read_only);
+            let built = fs_type
+                .map(|fs_type| {
+                    build_fs_from_source(&fs_type, &name, &source, &options, uid, gid, read_only)
+                })
+                .transpose();
             let r = with_contexts(|m| {
                 let c = m.get_mut(&id)?;
                 c.phase = if matches!(built, Ok(Some(_))) {
@@ -1217,7 +1603,9 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
             });
             let result = match inputs {
                 Some(Ok((fs, sb_flags, sb_mask, options))) => {
-                    let result = reconfigure_super(&fs, sb_flags, sb_mask, &options);
+                    // `security_sb_remount` comes first.
+                    let result = crate::landlock::change_mounts(task)
+                        .and_then(|()| reconfigure_super(&fs, sb_flags, sb_mask, &options));
                     with_contexts(|m| {
                         let context = m.get_mut(&id)?;
                         match result {
@@ -1362,6 +1750,28 @@ pub fn sys_fsmount(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    // The detached mount carries `attr_flags` from birth. `fsmount`'s atime
+    // switch is total — `MOUNT_ATTR_RELATIME` (0) is `mnt_flags |=
+    // MNT_RELATIME` — so the whole atime field is replaced, which is what
+    // clearing `MOUNT_ATTR__ATIME` first expresses.
+    let attr = MountAttr {
+        attr_set: attr_flags,
+        attr_clr: MOUNT_ATTR__ATIME,
+        propagation: 0,
+        idmap: IdmapChange::Keep,
+    };
+    // `if (mount_too_revealing(fc->root->d_sb, &mnt_flags)) return -EPERM;`,
+    // before the phase is looked at.
+    let created = with_contexts(|m| m.get(&id).and_then(|c| c.created.clone()));
+    let asked = mount_attr_to_mnt_flags(0, &attr);
+    let mount_flags = match created {
+        Some(fs) => unrevealing_mount_flags(&*fs, asked),
+        None => Some(asked),
+    };
+    let Some(mount_flags) = mount_flags else {
+        ctx.set_return(err(EPERM));
+        return;
+    };
     let fs = with_contexts(|m| {
         let c = m.get_mut(&id)?;
         // fsconfig(CMD_CREATE) wasn't called (or failed): no root.
@@ -1400,26 +1810,14 @@ pub fn sys_fsmount(ctx: &mut dyn TrapContext) {
             MountObject {
                 fs,
                 descendants: alloc::vec::Vec::new(),
+                flags: mount_flags,
                 devname: Some(devname),
+                propagation: MountPropagation::default(),
             },
         )
     });
-    // The detached mount carries `attr_flags` from birth. NARF applies mount
-    // flags at the mount POINT, so record them the way
-    // `mount_setattr(fd, AT_EMPTY_PATH)` does and let `move_mount` land them.
-    // `fsmount`'s atime switch is total — `MOUNT_ATTR_RELATIME` (0) is
-    // `mnt_flags |= MNT_RELATIME` — so the whole atime field is replaced,
-    // which is what clearing `MOUNT_ATTR__ATIME` first expresses.
-    record_detached_attr(
-        mid,
-        &MountAttr {
-            attr_set: attr_flags,
-            attr_clr: MOUNT_ATTR__ATIME,
-            propagation: 0,
-        },
-    );
     match install_fd(
-        Arc::new(MountObjectFile { id: mid, root }),
+        Arc::new(MountObjectFile::new(mid, root)),
         flags & FSMOUNT_CLOEXEC != 0,
     ) {
         Some(n) => ctx.set_return(ok(n as u64)),
@@ -1498,12 +1896,13 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
     // attaching it literally below procfs makes the syscall report success
     // while systemd's subsequent /proc/self/mountinfo scan cannot find its
     // `Where=` path.
-    let target_path = parse_proc_self_fd(to_path.as_str())
-        .and_then(|fd| fd_path_for_task(task, fd))
-        .filter(|path| path.starts_with('/'))
-        .unwrap_or(to_path);
-    // A relative target resolves against `to_dfd`, as for any *at call.
-    let target = match resolve_at_mount_path(task, a.arg2, &target_path) {
+    let target = match walk_fd_link(task, &to_path) {
+        Ok(Some(landed)) => Ok(mount_table_path(landed)),
+        // A relative target resolves against `to_dfd`, as for any *at call.
+        Ok(None) => resolve_at_mount_path(task, a.arg2, &to_path),
+        Err(errno) => Err(-errno),
+    };
+    let target = match target {
         Ok(target) => target,
         Err(errno) => {
             ctx.set_return(err(errno));
@@ -1517,9 +1916,28 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    let auth = narf_filesystem::bootstrap_mount_authority();
     // from_dfd is normally the detached-mount fd from fsmount / open_tree.
     let from_fd = a.arg0 as u32;
+    if flags & MOVE_MOUNT_SET_GROUP != 0 {
+        // `do_set_group`: nothing moves; the target joins the source's peer
+        // group.
+        // LINUX-GAP: both ends are looked up in the caller's mount namespace.
+        // Linux takes them from any namespace the caller may administer, and
+        // the source from a detached mount's fd as well.
+        if mount_of(task, from_fd).is_some() && !from_path.starts_with('/') {
+            ctx.set_return(err(EINVAL));
+            return;
+        }
+        let shared = resolve_at_mount_path(task, a.arg0, &from_path).and_then(|source| {
+            current_share_mount_group(&source, &target).map_err(mount_error_errno)
+        });
+        ctx.set_return(match shared {
+            Ok(()) => ok(0),
+            Err(errno) => err(errno),
+        });
+        return;
+    }
+    let auth = narf_filesystem::bootstrap_mount_authority();
     let (mid, _mount_file) = match mount_of(task, from_fd) {
         Some(handle) => handle,
         None if !from_path.is_empty() => {
@@ -1533,7 +1951,9 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
                     return;
                 }
             };
-            if let Err(errno) = require_mountpoint(&source) {
+            // `vfs_move_mount` -> `security_move_mount`.
+            let allowed = crate::landlock::change_mounts(task);
+            if let Err(errno) = allowed.and_then(|()| require_mountpoint(&source)) {
                 ctx.set_return(err(errno));
                 return;
             }
@@ -1542,6 +1962,7 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
                     Ok(()) => ok(0),
                     Err(FsError::Busy) => err(EBUSY),
                     Err(FsError::SymlinkLoop) => err(ELOOP),
+                    Err(FsError::NoSpace) => err(ENOSPC),
                     Err(_) => err(EINVAL),
                 },
             );
@@ -1565,25 +1986,25 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    if current_mount_arc_with_source(&auth, &target, mount.fs, 0, mount.devname.as_deref()).is_err()
-    {
-        ctx.set_return(err(EBUSY));
+    if let Err(errno) = crate::landlock::change_mounts(task) {
+        ctx.set_return(err(errno));
         return;
     }
-    // Apply any attrs recorded by `mount_setattr(fd, AT_EMPTY_PATH)` while this
-    // mount was detached — it now has a mount point, so the flags can land.
-    // Best-effort: an unattachable attr must not undo the successful attach
-    // (Linux applied it at mount_setattr time; NARF defers to here).
-    if let Some(flags) = with_mount_attrs(|m| m.remove(&mid)) {
-        let _ = current_set_mount_flags(&target, flags);
-    }
-    for (relative, fs) in mount.descendants {
-        let child_target = if target == "/" {
-            alloc::format!("/{}", relative.trim_start_matches('/'))
-        } else {
-            alloc::format!("{}{}", target.trim_end_matches('/'), relative)
-        };
-        if current_mount_arc(&auth, &child_target, fs).is_err() {
+    // Its copies on the mounts that the target's propagates to get the same
+    // flags as the mount itself.
+    match current_mount_tree_on_top(&auth, &target, mount.into_tree()) {
+        Ok(()) => {}
+        // `tree_contains_unbindable`: refused on a shared destination.
+        Err(FsError::InvalidData) => {
+            ctx.set_return(err(EINVAL));
+            return;
+        }
+        // `count_mounts`.
+        Err(FsError::NoSpace) => {
+            ctx.set_return(err(ENOSPC));
+            return;
+        }
+        Err(_) => {
             ctx.set_return(err(EBUSY));
             return;
         }
@@ -1623,6 +2044,15 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
         ctx.set_return(err(ENOENT));
         return;
     }
+    let clone = a.arg2 & OPEN_TREE_CLONE != 0;
+    let recursive = a.arg2 & AT_RECURSIVE != 0;
+    // Without OPEN_TREE_CLONE the fd is for the place itself, with every mount
+    // that is there, unbindable or not.
+    let purpose = if clone {
+        CloneFor::Detached
+    } else {
+        CloneFor::Walk
+    };
     // Mount-object fds returned by open_tree are valid dirfds for another
     // open_tree lookup. systemd first opens the mount covering `/run`, then
     // addresses `run` relative to that detached mount root.
@@ -1634,7 +2064,8 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
         {
             let selected = match base_mount.clone_relative(
                 &raw_path,
-                a.arg2 & OPEN_TREE_CLONE != 0 && a.arg2 & AT_RECURSIVE != 0,
+                purpose,
+                recursive,
                 a.arg2 & AT_SYMLINK_NOFOLLOW != 0,
             ) {
                 Ok(selected) => selected,
@@ -1647,7 +2078,7 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
             let mid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
             with_mounts(|m| m.insert(mid, selected));
             match install_fd(
-                Arc::new(MountObjectFile { id: mid, root }),
+                Arc::new(MountObjectFile::new(mid, root)),
                 a.arg2 & OPEN_TREE_CLOEXEC != 0,
             ) {
                 Some(n) => ctx.set_return(ok(n as u64)),
@@ -1666,7 +2097,7 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
     // chroot, FD_CLOEXEC and fd-path identity have their normal semantics.
     // A detached mount-object fd and AT_EMPTY_PATH retain the specialized
     // handling below.
-    if a.arg2 & OPEN_TREE_CLONE == 0 && !raw_path.is_empty() {
+    if !clone && !raw_path.is_empty() {
         const O_PATH: u64 = 0o10000000;
         const O_NOFOLLOW: u64 = 0o400000;
         const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
@@ -1684,9 +2115,7 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
     // caller supplies the fd-addressed form, and a relative path is resolved
     // below dfd. systemd uses this to clone the private root it has just
     // bind-mounted without reopening it by pathname.
-    let visible_path = if raw_path.starts_with('/') {
-        raw_path.clone()
-    } else {
+    let path = if raw_path.is_empty() {
         let base = match u32::try_from(a.arg0)
             .ok()
             .and_then(|fd| fd_path_for_task(current_task_id(), fd))
@@ -1698,58 +2127,69 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
                 return;
             }
         };
-        if raw_path.is_empty() || raw_path == "." {
-            base
-        } else if base == "/" {
-            alloc::format!("/{raw_path}")
-        } else {
-            alloc::format!("{}/{raw_path}", base.trim_end_matches('/'))
+        // fd_path_of() deliberately strips the task's chroot prefix. Resolve
+        // it back to the backing mount-table path before cloning the tree.
+        apply_chroot(&base)
+    } else {
+        // `user_path_at(dfd, filename, lookup_flags)`.
+        let walked = walk_path_at(task, a.arg0 as i64, &raw_path).and_then(|path| {
+            if a.arg2 & AT_SYMLINK_NOFOLLOW == 0 {
+                path.follow()
+            } else {
+                Ok(path)
+            }
+        });
+        match walked {
+            Ok(walked) => mount_table_path(walked),
+            Err(errno) => {
+                ctx.set_return(err(-errno));
+                return;
+            }
         }
     };
-    // Both pathname forms above are in the caller's visible namespace:
-    // fd_path_of() deliberately strips the task's chroot prefix. Resolve
-    // them back to the backing mount-table path before cloning the tree.
-    let path = apply_chroot(&visible_path);
-    // `clone_mnt`: the copy keeps the source mount's `mnt_devname`.
-    let devname = current_mount_devname_at(&path);
-    let mount = match if a.arg2 & OPEN_TREE_CLONE != 0 {
-        current_clone_mount_subtree(&path, a.arg2 & AT_RECURSIVE != 0)
-            .map(|(fs, descendants)| MountObject {
-                fs,
-                descendants,
-                devname: devname.clone(),
-            })
-            .or_else(|| {
-                raw_path
-                    .is_empty()
-                    .then(|| current_fs_arc_at(&path))
-                    .flatten()
-                    .map(|fs| MountObject {
-                        fs,
-                        descendants: alloc::vec::Vec::new(),
-                        devname: devname.clone(),
-                    })
-            })
-    } else {
-        current_clone_tree_at(&path)
-            .and_then(|_| current_fs_arc_at(&path))
-            .map(|fs| MountObject {
-                fs,
-                descendants: alloc::vec::Vec::new(),
-                devname: devname.clone(),
-            })
-    } {
-        Some(mount) => mount,
-        None => {
-            ctx.set_return(err(ENOENT));
+    let mount = match current_clone_mount_tree(&path, recursive || !clone, purpose) {
+        Ok(tree) => MountObject::from_tree(tree),
+        // `__do_loopback`: the source is unbindable, or something is locked in
+        // place on it (`has_locked_children`).
+        Err(FsError::InvalidData) if clone => {
+            ctx.set_return(err(EINVAL));
             return;
         }
+        // `copy_tree`: a mount below it is both unbindable and locked.
+        Err(FsError::OperationNotPermitted) if clone => {
+            ctx.set_return(err(EPERM));
+            return;
+        }
+        // `clone_mnt`: the copy keeps the source mount's `mnt_devname` and
+        // flags.
+        // LINUX-GAP: when the directory is gone the copy is private, and is
+        // read-only for good if the superblock is now.
+        Err(_) if clone && raw_path.is_empty() => {
+            // It is the whole mount, so whatever is locked in place on it counts.
+            if current_mount_id_at(&path).is_none_or(|id| current_has_locked_children(id, "/")) {
+                ctx.set_return(err(EINVAL));
+                return;
+            }
+            let flags = crate::handlers::current_mount_flags_at(&path);
+            current_fs_arc_at(&path).map(|fs| MountObject {
+                fs,
+                descendants: alloc::vec::Vec::new(),
+                flags: flags & !(mnt_flags::LOCKED | mnt_flags::LEFT_BEHIND),
+                devname: current_mount_devname_at(&path),
+                propagation: MountPropagation::default(),
+            })
+        }
+        Err(_) => None,
+    };
+    let Some(mount) = mount else {
+        ctx.set_return(err(ENOENT));
+        return;
     };
     let root = MountRoot::of(&mount.fs);
     let mid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     with_mounts(|m| m.insert(mid, mount));
     match install_fd(
-        Arc::new(MountObjectFile { id: mid, root }),
+        Arc::new(MountObjectFile::new(mid, root)),
         a.arg2 & OPEN_TREE_CLOEXEC != 0,
     ) {
         Some(n) => ctx.set_return(ok(n as u64)),
@@ -1799,14 +2239,15 @@ pub fn sys_open_tree_attr(ctx: &mut dyn TrapContext) {
                 if attr.is_nop() {
                     return Ok(());
                 }
-                if let Some((mid, _file)) = mount_file.as_ref() {
+                if let Some((mid, file)) = mount_file.as_ref() {
                     // Detached: land the attributes when move_mount attaches it.
-                    record_detached_attr(*mid, &attr);
-                    return Ok(());
+                    let recursive = a.arg2 & AT_RECURSIVE != 0;
+                    let cloned = a.arg2 & OPEN_TREE_CLONE != 0;
+                    return set_detached_attr(*mid, Some(&**file), &attr, recursive, cloned);
                 }
                 let path = resolve_at_mount_path(task, u64::from(fd_no), "")?;
                 require_mountpoint(&path)?;
-                apply_mount_attr(&path, &attr)
+                apply_mount_attr(&path, &attr, false)
             });
         if let Err(errno) = applied {
             discard_open_tree_fd(task, fd_no);
@@ -1952,9 +2393,14 @@ pub fn sys_mount_setattr(ctx: &mut dyn TrapContext) {
     // against the detached mount now and apply them in `sys_move_mount`. Any
     // other fd names the path it was opened on, below.
     if a.arg2 & AT_EMPTY_PATH != 0 {
-        if let Some((mid, _mount_file)) = mount_of(task, a.arg0 as u32) {
-            record_detached_attr(mid, &attr);
-            ctx.set_return(ok(0));
+        if let Some((mid, file)) = mount_of(task, a.arg0 as u32) {
+            let recursive = a.arg2 & AT_RECURSIVE != 0;
+            ctx.set_return(
+                match set_detached_attr(mid, Some(&*file), &attr, recursive, false) {
+                    Ok(()) => ok(0),
+                    Err(errno) => err(errno),
+                },
+            );
             return;
         }
     }
@@ -1980,46 +2426,39 @@ pub fn sys_mount_setattr(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    // The propagation half is `do_change_type`'s, the same one mount(2)
-    // reaches with MS_SHARED & co; `validate_mount_attr` has already held it
-    // to at most one of the four types.
-    if attr.propagation != 0 {
-        let prop = match attr.propagation {
-            p if p == 1 << 20 => narf_filesystem::MntPropagation::Shared,
-            p if p == 1 << 19 => narf_filesystem::MntPropagation::Slave,
-            p if p == 1 << 18 => narf_filesystem::MntPropagation::Private,
-            _ => narf_filesystem::MntPropagation::Unbindable,
-        };
-        let _ = current_change_propagation(&path, prop, a.arg2 & AT_RECURSIVE != 0);
+    // `can_idmap_mount`: "Mount has already been visible in the filesystem
+    // hierarchy." Tested last, and before anything changes.
+    if !matches!(attr.idmap, IdmapChange::Keep) {
+        let refused = current_fs_arc_at(&path)
+            .ok_or(ENOENT)
+            .and_then(|fs| can_idmap_mount(&attr.idmap, &fs, false))
+            .err();
+        ctx.set_return(err(refused.unwrap_or(EINVAL)));
+        return;
     }
     // `mount_setattr_prepare` / `mount_setattr_commit` walk
     // `for (m = mnt; m; m = next_mnt(m, mnt))` under AT_RECURSIVE: the
-    // attributes land on the mount AND every mount below it. bubblewrap
-    // 0.13 makes a whole `--bind` tree nosuid with one
-    // `mount_setattr(fd, "", AT_EMPTY_PATH | AT_RECURSIVE, NOSUID)`;
-    // applying it to the top mount alone left every submount set-id.
-    let targets: alloc::vec::Vec<alloc::string::String> = if a.arg2 & AT_RECURSIVE != 0 {
-        let mut below: alloc::vec::Vec<alloc::string::String> = current_mount_list()
-            .into_iter()
-            .filter(|mount| mount != &path && path_at_or_under(mount, &path))
-            .collect();
-        below.sort();
-        below.dedup();
-        core::iter::once(path.clone()).chain(below).collect()
-    } else {
-        alloc::vec![path.clone()]
-    };
-    for target in &targets {
-        if let Err(errno) = apply_mount_attr(target, &attr) {
-            ctx.set_return(err(errno));
-            return;
-        }
+    // attributes land on the mount AND every mount below it, or on none where
+    // one of them may not change. bubblewrap 0.13 makes a whole `--bind` tree
+    // nosuid with one `mount_setattr(fd, "", AT_EMPTY_PATH | AT_RECURSIVE,
+    // NOSUID)`; applying it to the top mount alone left every submount set-id.
+    let recursive = a.arg2 & AT_RECURSIVE != 0;
+    if let Err(errno) = apply_mount_attr(&path, &attr, recursive) {
+        ctx.set_return(err(errno));
+        return;
+    }
+    // The propagation half is `do_change_type`'s, the same one mount(2)
+    // reaches with MS_SHARED & co; `validate_mount_attr` has already held it
+    // to at most one of the four types.
+    if let Some(prop) = attr_propagation(&attr) {
+        let _ = current_change_propagation(&path, prop, recursive);
     }
     ctx.set_return(ok(0));
 }
 
 /// `build_mount_kattr` + `mount_setattr_commit`: translate `MOUNT_ATTR_*` to
-/// `mnt_flags` and write them onto the mount at exactly `path`.
+/// `mnt_flags` and write them onto the mount at exactly `path` and, when
+/// `recursive`, onto each below it. `EPERM` for a flag that is locked.
 ///
 /// `MOUNT_ATTR_NOSYMFOLLOW` reaches the same resolver check `openat2`'s
 /// `RESOLVE_NO_SYMLINKS` does, which is how Linux implements it too
@@ -2033,24 +2472,17 @@ pub fn sys_mount_setattr(ctx: &mut dyn TrapContext) {
 /// ordinary bit. They are recorded and reported (mountinfo, statmount);
 /// LINUX-GAP: NARF's filesystems do not maintain `atime` from reads, so the
 /// policy has nothing to relax.
-fn apply_mount_attr(path: &str, attr: &MountAttr) -> Result<(), i64> {
-    let current = current_mount_flags_exact(path).ok_or(ENOENT)?;
-    let next = mount_attr_to_mnt_flags(current, attr);
-    if next == current {
-        return Ok(());
-    }
-    if current_set_mount_flags(path, next) {
-        Ok(())
-    } else {
-        Err(ENOENT)
-    }
+fn apply_mount_attr(path: &str, attr: &MountAttr, recursive: bool) -> Result<(), i64> {
+    current_change_mount_flags(path, recursive, &|flags| {
+        mount_attr_to_mnt_flags(flags, attr)
+    })
+    .map_err(mount_error_errno)
 }
 
 /// The pure half of [`apply_mount_attr`]: `(mnt_flags & ~attr_clr) |
 /// attr_set` in `MNT_*` space. `attr_clr` goes first, so a bit named in
 /// both ends up SET — the order `mount_setattr_commit` uses.
 fn mount_attr_to_mnt_flags(current: u64, attr: &MountAttr) -> u64 {
-    use narf_filesystem::mnt_flags;
     const MOUNT_ATTR_NODIRATIME: u64 = 0x0000_0080;
     const PAIRS: [(u64, u64); 6] = [
         (MOUNT_ATTR_RDONLY, mnt_flags::READONLY),

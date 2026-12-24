@@ -111,7 +111,7 @@ pub fn register_all() {
     register_proc("diskstats", agg(gen_diskstats));
     register_proc("interrupts", agg(gen_interrupts));
     register_proc("softirqs", agg(gen_softirqs));
-    register_proc("swaps", agg(gen_swaps));
+    register_proc("swaps", Arc::new(super::swaps::SwapsNode));
     register_proc("modules", agg(gen_modules));
     register_proc("iomem", agg(gen_iomem));
     register_proc("ioports", agg(gen_ioports));
@@ -199,11 +199,10 @@ pub(crate) fn disk_stat_line(stats: &narf_block::stats::DiskStats, partition: bo
     line
 }
 
-fn gen_diskstats() -> Vec<u8> {
+pub(crate) fn gen_diskstats() -> Vec<u8> {
     let mut s = String::new();
-    for (minor, dev) in narf_block::block_devices().iter().enumerate() {
-        let (major, minor) = crate::device_mapper::device_number(dev.name)
-            .unwrap_or((crate::devfs_block::BLOCK_EXT_MAJOR, minor as u32));
+    for dev in &narf_block::block_devices() {
+        let (major, minor) = crate::devfs_block::device_number(dev.name, dev.minor);
         let _ = write!(s, "{:4} {:7} {} ", major, minor, dev.name);
         s.push_str(&disk_stat_line(
             &dev.stats,
@@ -310,42 +309,6 @@ fn gen_softirqs() -> Vec<u8> {
         let _ = writeln!(s);
     }
     s.into_bytes()
-}
-
-// ── /proc/swaps ──────────────────────────────────────────────────────
-//
-// Linux: mm/swapfile.c swap_show
-//
-// Tiered areas (#3699) carry a capacity, so they can render honestly:
-// Size = capacity, Used = resident pages, both in KiB as Linux prints.
-// Legacy unbounded areas (the boot-flag zram area) have no finite Size;
-// inventing one (or printing Used as Size, which `free` reads as 100%
-// full) would be a fabricated number, so they are omitted until the
-// default area gets a capacity policy. Filename/Type name the tier and
-// swap_type — NARF areas are not files or partitions and do not claim
-// to be.
-fn render_swaps(descs: &[narf_memory::SwapAreaDesc]) -> Vec<u8> {
-    let mut s = String::from("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
-    for d in descs {
-        let Some(capacity) = d.capacity_pages else {
-            continue;
-        };
-        let _ = writeln!(
-            s,
-            "{}-{}\t\t{}\t\t{}\t\t{}\t\t{}",
-            d.tier.name(),
-            d.swap_type,
-            d.tier.name(),
-            capacity.saturating_mul(4),
-            d.resident.saturating_mul(4),
-            d.priority
-        );
-    }
-    s.into_bytes()
-}
-
-fn gen_swaps() -> Vec<u8> {
-    render_swaps(&narf_memory::swap_area_descs())
 }
 
 // ── /proc/modules ────────────────────────────────────────────────────
@@ -751,7 +714,13 @@ fn gen_vmstat() -> Vec<u8> {
         narf_memory::slab::frames_held()
     );
     let _ = writeln!(s, "nr_page_table_pages 0");
-    let _ = writeln!(s, "nr_kernel_stack 0");
+    // Kernel-stack pages from the kstack allocator's mapped-byte
+    // accounting (Linux NR_KERNEL_STACK_KB in page units), not 0.
+    let _ = writeln!(
+        s,
+        "nr_kernel_stack {}",
+        narf_memory::kstack::mapped_bytes() / narf_memory::PAGE_SIZE as usize
+    );
     let _ = writeln!(s, "nr_anon_pages 0");
     let _ = writeln!(s, "nr_mapped 0");
     // The filesystem page cache's counters (`crate::writeback`); the
@@ -773,19 +742,37 @@ fn gen_vmstat() -> Vec<u8> {
     let _ = writeln!(s, "nr_kernel_misc_reclaimable 0");
     let _ = writeln!(s, "nr_foll_pin_acquired 0");
     let _ = writeln!(s, "nr_foll_pin_released 0");
-    let _ = writeln!(s, "numa_hit 0");
-    let _ = writeln!(s, "numa_miss 0");
-    let _ = writeln!(s, "numa_foreign 0");
-    let _ = writeln!(s, "numa_interleave 0");
-    let _ = writeln!(s, "numa_local 0");
-    let _ = writeln!(s, "numa_other 0");
+    // Linux `vmstat` NUMA counters are the global sums of the per-node
+    // counters zoneinfo/numastat publish (`global_node_page_state` over
+    // `numa_hit` &c). NARF tracks them per node in narf-memory; sum
+    // them rather than reporting a hardcoded 0 that contradicts
+    // /proc/zoneinfo on any machine that has allocated.
+    let mut numa = narf_memory::NumaNodeStats::default();
+    for node in 0..narf_memory::FRAME_MAX_NUMA_NODES {
+        let nv = narf_memory::numa_node_stats(node);
+        numa.numa_hit = numa.numa_hit.saturating_add(nv.numa_hit);
+        numa.numa_miss = numa.numa_miss.saturating_add(nv.numa_miss);
+        numa.numa_foreign = numa.numa_foreign.saturating_add(nv.numa_foreign);
+        numa.interleave_hit = numa.interleave_hit.saturating_add(nv.interleave_hit);
+        numa.local_node = numa.local_node.saturating_add(nv.local_node);
+        numa.other_node = numa.other_node.saturating_add(nv.other_node);
+    }
+    let _ = writeln!(s, "numa_hit {}", numa.numa_hit);
+    let _ = writeln!(s, "numa_miss {}", numa.numa_miss);
+    let _ = writeln!(s, "numa_foreign {}", numa.numa_foreign);
+    let _ = writeln!(s, "numa_interleave {}", numa.interleave_hit);
+    let _ = writeln!(s, "numa_local {}", numa.local_node);
+    let _ = writeln!(s, "numa_other {}", numa.other_node);
     let (background_thresh, dirty_thresh) = crate::writeback::dirty_throttle::global_dirty_limits();
     let _ = writeln!(s, "nr_dirty_threshold {dirty_thresh}");
     let _ = writeln!(s, "nr_dirty_background_threshold {background_thresh}");
     let _ = writeln!(s, "pgpgin 0");
     let _ = writeln!(s, "pgpgout 0");
-    let _ = writeln!(s, "pswpin 0");
-    let _ = writeln!(s, "pswpout 0");
+    // Swap page-in/out are tracked per area (#3697); report the
+    // totals instead of hardcoded zeros.
+    let swap = narf_memory::swap_stats();
+    let _ = writeln!(s, "pswpin {}", swap.pages_in);
+    let _ = writeln!(s, "pswpout {}", swap.pages_out);
     let _ = writeln!(s, "pgalloc_dma 0");
     let _ = writeln!(s, "pgalloc_dma32 0");
     let _ = writeln!(s, "pgalloc_normal {}", fs.total.saturating_sub(fs.free));
@@ -871,7 +858,19 @@ fn gen_zoneinfo() -> Vec<u8> {
         let _ = writeln!(s, "      nr_active_file 0");
         let _ = writeln!(s, "      nr_unevictable 0");
         let _ = writeln!(s, "      nr_slab_reclaimable 0");
-        let _ = writeln!(s, "      nr_slab_unreclaimable 0");
+        // Slab frames are kept system-wide (like the file-cache
+        // counters below): all of it shows on node 0, matching
+        // vmstat's nr_slab_unreclaimable instead of contradicting
+        // it with a per-node 0 (#3705).
+        let _ = writeln!(
+            s,
+            "      nr_slab_unreclaimable {}",
+            if node == 0 {
+                narf_memory::slab::frames_held()
+            } else {
+                0
+            }
+        );
         let _ = writeln!(s, "      nr_isolated_anon 0");
         let _ = writeln!(s, "      nr_isolated_file 0");
         let _ = writeln!(s, "      workingset_nodes 0");
@@ -901,9 +900,23 @@ fn gen_zoneinfo() -> Vec<u8> {
         let _ = writeln!(s, "      numa_other {}", nv.other_node);
         // Per-zone fields
         let _ = writeln!(s, "  pages free     {}", node_free);
-        let _ = writeln!(s, "        min      0");
-        let _ = writeln!(s, "        low      0");
-        let _ = writeln!(s, "        high     0");
+        // Per-node watermark shares from reclaim (the same
+        // numbers the kswapd low-watermark gate reads), not 0.
+        let _ = writeln!(
+            s,
+            "        min      {}",
+            narf_memory::reclaim::watermark_min_node(node)
+        );
+        let _ = writeln!(
+            s,
+            "        low      {}",
+            narf_memory::reclaim::watermark_low_node(node)
+        );
+        let _ = writeln!(
+            s,
+            "        high     {}",
+            narf_memory::reclaim::watermark_high_node(node)
+        );
         let _ = writeln!(s, "        spanned  {}", total);
         let _ = writeln!(s, "        present  {}", total);
         let _ = writeln!(s, "        managed  {}", total);
@@ -1325,6 +1338,7 @@ fn gen_devices() -> Vec<u8> {
     let _ = writeln!(s, "  7 vcs");
     let _ = writeln!(s, " 10 misc");
     let _ = writeln!(s, " 13 input");
+    let _ = writeln!(s, " 21 sg");
     let _ = writeln!(s, " 29 fb");
     let _ = writeln!(s, " 89 i2c");
     let _ = writeln!(s, " 90 mtd");
@@ -1350,6 +1364,7 @@ fn gen_devices() -> Vec<u8> {
     let _ = writeln!(s, "  8 sd");
     let _ = writeln!(s, " 11 sr");
     let _ = writeln!(s, " 65 sd");
+    let _ = writeln!(s, "{} zram", crate::devfs_zram::ZRAM_MAJOR);
     let _ = writeln!(s, "252 virtblk");
     let _ = writeln!(s, "253 device-mapper");
     let _ = writeln!(s, "259 blkext");
@@ -1387,12 +1402,13 @@ fn gen_consoles() -> Vec<u8> {
 fn gen_misc() -> Vec<u8> {
     let mut s = String::new();
     // Standard misc devices.
+    let _ = writeln!(s, "239 uhid");
     let _ = writeln!(s, "236 device-mapper");
     let _ = writeln!(s, "229 fuse");
+    let _ = writeln!(s, "223 uinput");
     let _ = writeln!(s, "200 tun");
     let _ = writeln!(s, "183 hw_random");
     let _ = writeln!(s, "135 watchdog");
-    let _ = writeln!(s, "  1 psaux");
     s.into_bytes()
 }
 
@@ -1443,56 +1459,59 @@ fn gen_fb() -> Vec<u8> {
 //   digestsize: 32
 
 fn gen_crypto() -> Vec<u8> {
+    use narf_crypto::api::{self, Kind, TestState};
     let mut s = String::new();
-
-    // Known NARF crypto algorithms from narf-crypto.
-    // These match the implementations in crypto/src/*.rs.
-    let algorithms: &[(&str, &str, u32, &str, &str)] = &[
-        // (name, type, priority, blocksize, extra)
-        ("sha256", "shash", 100, "64", "digestsize: 32"),
-        ("sha512", "shash", 100, "128", "digestsize: 64"),
-        ("sha1", "shash", 100, "64", "digestsize: 20"),
-        (
-            "chacha20-poly1305",
-            "aead",
-            100,
-            "64",
-            "ivsize: 12\nauthsize: 16\nmaxauthsize: 16",
-        ),
-        (
-            "aes-xts",
-            "skcipher",
-            100,
-            "16",
-            "min keysize: 64\nmax keysize: 64\nivsize: 16\nchunksize: 16\nwalksize: 16",
-        ),
-        ("ed25519", "akcipher", 100, "0", ""),
-        ("curve25519", "kpp", 100, "0", ""),
-        ("hmac-sha1", "shash", 100, "64", "digestsize: 20"),
-        ("cmac-aes128", "shash", 100, "16", "digestsize: 16"),
-        (
-            "aes-gcm",
-            "aead",
-            100,
-            "16",
-            "ivsize: 12\nauthsize: 16\nmaxauthsize: 16",
-        ),
-    ];
-
-    for (name, alg_type, prio, blocksize, extra) in algorithms {
-        let _ = writeln!(s, "name         : {}", name);
-        let _ = writeln!(s, "driver       : {}-narf", name);
+    for r in api::list() {
+        let i = &r.info;
+        let _ = writeln!(s, "name         : {}", i.name);
+        let _ = writeln!(s, "driver       : {}", i.driver);
         let _ = writeln!(s, "module       : kernel");
-        let _ = writeln!(s, "priority     : {}", prio);
-        let _ = writeln!(s, "refcnt       : 1");
-        let _ = writeln!(s, "selftest     : passed");
-        let _ = writeln!(s, "internal     : no");
-        let _ = writeln!(s, "type         : {}", alg_type);
-        let _ = writeln!(s, "blocksize    : {}", blocksize);
-        if !extra.is_empty() {
-            for line in extra.lines() {
-                let _ = writeln!(s, "{}", line);
+        let _ = writeln!(s, "priority     : {}", i.priority);
+        // `cra_refcnt`: the registration's own reference plus its users
+        // (live handles, AF_ALG sockets, template instances built on it).
+        let refcnt = 1 + api::user::users(&i.driver).unwrap_or(0);
+        let _ = writeln!(s, "refcnt       : {}", refcnt);
+        let _ = writeln!(
+            s,
+            "selftest     : {}",
+            match r.state {
+                TestState::Passed => "passed",
+                TestState::Failed => "unknown",
             }
+        );
+        let _ = writeln!(s, "internal     : no");
+        let _ = writeln!(s, "async        : {}", if i.offload { "yes" } else { "no" });
+        let _ = writeln!(s, "type         : {}", i.kind.proc_name());
+        let min_key = i.key_sizes.iter().min().copied().unwrap_or(0);
+        let max_key = i.key_sizes.iter().max().copied().unwrap_or(0);
+        match i.kind {
+            Kind::Hash => {
+                let _ = writeln!(s, "blocksize    : {}", i.block_size);
+                let _ = writeln!(s, "digestsize   : {}", i.out_size);
+            }
+            Kind::Skcipher => {
+                let _ = writeln!(s, "blocksize    : {}", i.block_size);
+                let _ = writeln!(s, "min keysize  : {}", min_key);
+                let _ = writeln!(s, "max keysize  : {}", max_key);
+                let _ = writeln!(s, "ivsize       : {}", i.iv_size);
+                let _ = writeln!(s, "chunksize    : {}", i.block_size);
+                let _ = writeln!(s, "walksize     : {}", i.block_size);
+            }
+            Kind::Aead => {
+                let _ = writeln!(s, "blocksize    : {}", i.block_size);
+                let _ = writeln!(s, "ivsize       : {}", i.iv_size);
+                let _ = writeln!(s, "maxauthsize  : {}", i.out_size);
+                let _ = writeln!(s, "geniv        : <none>");
+            }
+            Kind::Rng => {
+                let _ = writeln!(s, "seedsize     : {}", i.out_size);
+            }
+            Kind::Cipher => {
+                let _ = writeln!(s, "blocksize    : {}", i.block_size);
+                let _ = writeln!(s, "min keysize  : {}", min_key);
+                let _ = writeln!(s, "max keysize  : {}", max_key);
+            }
+            Kind::Sig | Kind::Kpp | Kind::Akcipher | Kind::Kem => {}
         }
         let _ = writeln!(s);
     }
@@ -1828,47 +1847,6 @@ fn smoke_swaps_header_only() -> TestResult {
 }
 kernel_test_in!("filesystem/procfs/aggregate", smoke_swaps_header_only);
 
-/// Bounded tiered areas render with KiB Size/Used; unbounded areas are
-/// omitted rather than given a fabricated Size.
-fn smoke_swaps_renders_bounded_areas() -> TestResult {
-    let descs = [
-        narf_memory::SwapAreaDesc {
-            swap_type: 1,
-            tier: narf_memory::SwapTier::FastBlock,
-            priority: 5,
-            capacity_pages: Some(1024),
-            resident: 16,
-            pages_out: 16,
-            pages_in: 0,
-            pages_moved_in: 0,
-        },
-        narf_memory::SwapAreaDesc {
-            swap_type: 0,
-            tier: narf_memory::SwapTier::CompressedRam,
-            priority: 0,
-            capacity_pages: None,
-            resident: 8,
-            pages_out: 8,
-            pages_in: 0,
-            pages_moved_in: 0,
-        },
-    ];
-    let Ok(text) = String::from_utf8(render_swaps(&descs)) else {
-        return TestResult::Fail("swaps render not utf-8");
-    };
-    if !text.contains("fast-block-1") || !text.contains("4096") || !text.contains("64") {
-        return TestResult::Fail("bounded swap area row missing or wrong KiB");
-    }
-    if text.contains("compressed-ram-0") {
-        return TestResult::Fail("unbounded area rendered with fabricated size");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "filesystem/procfs/aggregate",
-    smoke_swaps_renders_bounded_areas
-);
-
 /// /proc/slabinfo: version 2.1 header.
 fn smoke_slabinfo_version_header() -> TestResult {
     register_all();
@@ -1913,6 +1891,55 @@ fn smoke_vmstat_slab_unreclaimable_uses_page_units() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/aggregate",
     smoke_vmstat_slab_unreclaimable_uses_page_units
+);
+
+/// /proc/vmstat `numa_*` are the sums of the per-node counters, not a
+/// hardcoded 0 (#3705 defect 19). Counters are monotonic, so bracket
+/// the render with before/after sums.
+fn smoke_vmstat_numa_counters_sum_per_node() -> TestResult {
+    fn total_hit() -> u64 {
+        (0..narf_memory::FRAME_MAX_NUMA_NODES)
+            .map(|node| narf_memory::numa_node_stats(node).numa_hit)
+            .sum()
+    }
+    let before = total_hit();
+    let bytes = gen_vmstat();
+    let after = total_hit();
+    let Ok(text) = core::str::from_utf8(&bytes) else {
+        return TestResult::Fail("vmstat is not valid UTF-8");
+    };
+    let reported = text.lines().find_map(|line| {
+        line.strip_prefix("numa_hit ")
+            .and_then(|value| value.parse::<u64>().ok())
+    });
+    if !reported.is_some_and(|hit| (before..=after).contains(&hit)) {
+        return TestResult::Fail("vmstat numa_hit is not the per-node sum");
+    }
+    // nr_kernel_stack is the kstack mapped-page count, and
+    // zoneinfo's node-0 slab/watermark lines agree with the
+    // system-wide counters instead of hardcoded 0 (#3705).
+    let stack_pages = narf_memory::kstack::mapped_bytes() / narf_memory::PAGE_SIZE as usize;
+    let reported_stack = text.lines().find_map(|line| {
+        line.strip_prefix("nr_kernel_stack ")
+            .and_then(|value| value.parse::<usize>().ok())
+    });
+    if reported_stack != Some(stack_pages) {
+        return TestResult::Fail("vmstat nr_kernel_stack is not the kstack page count");
+    }
+    let zone_bytes = gen_zoneinfo();
+    let Ok(zone_text) = core::str::from_utf8(&zone_bytes) else {
+        return TestResult::Fail("zoneinfo is not valid UTF-8");
+    };
+    let low = narf_memory::reclaim::watermark_low_node(0);
+    let low_line = alloc::format!("        low      {low}");
+    if !zone_text.lines().any(|line| line == low_line) {
+        return TestResult::Fail("zoneinfo low watermark is not the per-node share");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/aggregate",
+    smoke_vmstat_numa_counters_sum_per_node
 );
 
 /// /proc/devices: contains both Character devices + Block devices sections.

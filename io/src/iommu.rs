@@ -24,7 +24,11 @@
 //! completion wait → free IOVA → caller frees frames. `init` selects
 //! `Identity` unless the boot command line opts in with
 //! `iommu.passthrough=0`; AMD-Vi and Intel VT-d then bring up a hardware
-//! DMA backend and enter `PerDomain`. Interrupt remapping
+//! DMA backend and enter `PerDomain`. Entering `PerDomain` first blocks
+//! every requester ID nobody has attached ([`IommuHw::block_unattached`],
+//! Linux's blocking domain): attach is what grants DMA, not what restricts
+//! it. The default polarity is unchanged — translated-by-default awaits
+//! Daniel's scope/perf call on #1286; this is opt-in hardening only. Interrupt remapping
 //! (`crate::irq_remap`, x86_64) is separate and on by default: `init`
 //! brings it up on VT-d or AMD-Vi whatever the DMA mode, unless
 //! `intremap=off`.
@@ -56,6 +60,8 @@ pub enum IommuVendor {
     AmdVi = 1,
     /// Intel Virtualization Technology for Directed I/O (VT-d).
     IntelVtd = 2,
+    /// Arm SMMUv3 (stage-2 only; see `crate::smmuv3`).
+    ArmSmmuV3 = 3,
 }
 
 /// Outcome of [`init`]. Stored alongside the active backend.
@@ -110,6 +116,15 @@ struct IommuState {
     /// Primary IOMMU unit's MMIO base address (from the first
     /// IVRS/DMAR entry). 0 until [`init`] succeeds.
     primary_mmio_base: AtomicU64,
+    /// Inherited-translation audit (#4268): units whose
+    /// translation-enable state was read at init, units found
+    /// translating under a previous kernel/firmware, and units
+    /// whose diagnostic mapping failed (state unknown — never
+    /// counted as clean).
+    inherited_seen: AtomicU8,
+    inherited_translating: AtomicU8,
+    inherited_unreadable: AtomicU8,
+    inherited_recorded: AtomicBool,
 }
 
 static STATE: IommuState = IommuState {
@@ -125,6 +140,10 @@ static STATE: IommuState = IommuState {
     }),
     units: AtomicU8::new(0),
     primary_mmio_base: AtomicU64::new(0),
+    inherited_seen: AtomicU8::new(0),
+    inherited_translating: AtomicU8::new(0),
+    inherited_unreadable: AtomicU8::new(0),
+    inherited_recorded: AtomicBool::new(false),
 };
 
 /// Why [`init`] gave up.
@@ -144,6 +163,124 @@ pub enum IommuInitError {
     /// all-ones), suggesting the BIOS lied about the base or the
     /// page isn't identity-mapped.
     DeadMmio,
+}
+
+/// Inherited IOMMU translation state at [`init`] (#4268): what
+/// the previous kernel (Linux, across kexec) or firmware left
+/// programmed, recorded as data instead of only a boot-log
+/// line. Config/MMIO state survives kexec, so a unit left
+/// translating walks tables pointing at the previous kernel's
+/// memory; identity DMA issued under it is not verified
+/// passthrough, and callers deciding whether to re-enable bus
+/// mastering need the verdict, not a grep of the log.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct InheritedTranslation {
+    /// The audit ran (identity-mode init read the units).
+    /// `false` before init, in per-domain mode (which
+    /// reprograms the units), or with no IOMMU present.
+    pub recorded: bool,
+    /// Units whose translation-enable state was read.
+    pub units_seen: u8,
+    /// Units found with translation enabled by the previous
+    /// owner (AMD-Vi `IommuEn`, VT-d `TES`).
+    pub units_translating: u8,
+    /// Units whose diagnostic mapping failed: state unknown.
+    /// Unknown is never folded into clean.
+    pub units_unreadable: u8,
+}
+
+/// What identity-mode DMA may honestly claim, given the
+/// inherited state and the active mode.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IdentityDmaHonesty {
+    /// No IOMMU, or per-domain translation owns the units:
+    /// identity claims are not in play.
+    NotIdentity,
+    /// Audit ran, every unit read clean: identity DMA is
+    /// verified passthrough as far as translation state goes.
+    VerifiedPassthrough,
+    /// A previous owner left translation enabled: identity
+    /// DMA may walk stale tables. Bus mastering re-enable
+    /// under this verdict is the #4268 exposure; per-domain
+    /// mode (reprogramming) or translated-by-default (#1286,
+    /// Daniel's call) is the fix path, not silence.
+    StaleTranslation,
+    /// Audit did not run or a unit could not be read: the
+    /// state is unknown and must be reported as such.
+    Unknown,
+}
+
+impl InheritedTranslation {
+    /// The honesty verdict for `mode` under this record.
+    pub const fn honesty(&self, mode: IommuMode) -> IdentityDmaHonesty {
+        match mode {
+            IommuMode::Disabled | IommuMode::PerDomain => IdentityDmaHonesty::NotIdentity,
+            IommuMode::Identity => {
+                if !self.recorded || self.units_unreadable != 0 {
+                    IdentityDmaHonesty::Unknown
+                } else if self.units_translating != 0 {
+                    IdentityDmaHonesty::StaleTranslation
+                } else {
+                    IdentityDmaHonesty::VerifiedPassthrough
+                }
+            }
+        }
+    }
+}
+
+fn record_inherited(translating: Option<bool>) {
+    STATE.inherited_recorded.store(true, Ordering::Release);
+    match translating {
+        Some(true) => {
+            STATE.inherited_seen.fetch_add(1, Ordering::Relaxed);
+            STATE.inherited_translating.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(false) => {
+            STATE.inherited_seen.fetch_add(1, Ordering::Relaxed);
+        }
+        None => {
+            STATE.inherited_unreadable.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The inherited-translation record from [`init`].
+pub fn inherited_translation() -> InheritedTranslation {
+    InheritedTranslation {
+        recorded: STATE.inherited_recorded.load(Ordering::Acquire),
+        units_seen: STATE.inherited_seen.load(Ordering::Relaxed),
+        units_translating: STATE.inherited_translating.load(Ordering::Relaxed),
+        units_unreadable: STATE.inherited_unreadable.load(Ordering::Relaxed),
+    }
+}
+
+/// [`IdentityDmaHonesty`] for the active mode and record.
+pub fn identity_dma_honesty() -> IdentityDmaHonesty {
+    inherited_translation().honesty(mode())
+}
+
+impl InheritedTranslation {
+    /// Whether bus mastering must be refused under `mode`
+    /// (#4268): identity mode over a unit the previous owner
+    /// left translating, or one whose state could not be read,
+    /// means a re-enabled bus master DMAs through tables this
+    /// kernel does not own. Fail closed until per-domain mode
+    /// reprograms the units. A record that never ran (no
+    /// audit on this path, e.g. SMMUv3 identity) is not a
+    /// refusal: it is the pre-existing `Unknown` honesty
+    /// verdict, not evidence of stale tables.
+    pub const fn mastering_refused(&self, mode: IommuMode) -> bool {
+        matches!(mode, IommuMode::Identity)
+            && self.recorded
+            && (self.units_translating != 0 || self.units_unreadable != 0)
+    }
+}
+
+/// Whether the bus must refuse a bus-master grant right now
+/// (#4268). The consumer of [`identity_dma_honesty`]'s record:
+/// `narf_bus::pci` gates every `BUS_MASTER` enable on this.
+pub fn bus_mastering_refused() -> bool {
+    inherited_translation().mastering_refused(mode())
 }
 
 /// Probe the platform for an IOMMU. Reads ACPI tables (which
@@ -189,6 +326,17 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
     };
 
     if !amd_present && !intel_present {
+        // aarch64 has no IVRS/DMAR: discovery is Devicetree
+        // (`arm,smmu-v3` node + PCI `iommu-map`), which lives in
+        // `narf_bus` (the FDT owner) and registers the unit + SID map
+        // here through `crate::smmuv3::register_dt_unit`. Without a
+        // registered unit there is no backend and DMA stays identity —
+        // stated, not silent: `per_domain_opt_in` reports NoBackend
+        // when translation was requested.
+        #[cfg(target_arch = "aarch64")]
+        if let Some(unit) = crate::smmuv3::dt_unit() {
+            return init_smmuv3(unit, bail);
+        }
         if !narf_acpi::is_ivrs_known() && !narf_acpi::is_dmar_known() {
             return Err(bail(IommuInitError::NoTablesParsed));
         }
@@ -224,7 +372,8 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
         // Intel branch where `amd_present` was false and DMAR DRHDs
         // were found, so the base belongs to a VT-d unit.
         IommuVendor::IntelVtd => unsafe { read_vtd_caps(mmio_base) },
-        IommuVendor::None => unreachable!(),
+        // SMMUv3 takes the init_smmuv3 path above, never this one.
+        IommuVendor::None | IommuVendor::ArmSmmuV3 => unreachable!(),
     };
     let caps = match caps {
         Some(c) => c,
@@ -248,7 +397,10 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
         // program the units. Record firmware's actual translation state so
         // a DMA failure cannot mistake detection for verified passthrough.
         if vendor == IommuVendor::AmdVi {
-            use crate::amd_vi::{AmdViRegs, MmioRegs, MMIO_CONTROL, MMIO_DEV_TABLE};
+            use crate::amd_vi::{
+                AmdViRegs, MmioRegs, CONTROL_IOMMU_EN, CONTROL_PASSPW_EN, MMIO_CONTROL,
+                MMIO_DEV_TABLE,
+            };
             use core::fmt::Write;
             let mut units = [narf_acpi::IvrsIommu::default(); narf_acpi::MAX_IVRS_IOMMUS];
             let count = narf_acpi::copy_ivrs_iommus(&mut units);
@@ -259,6 +411,7 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
                 // SAFETY: this is an IVRS-reported AMD-Vi register window;
                 // the boot path owns it and these accesses perform no writes.
                 let Some(regs) = (unsafe { MmioRegs::map(unit.base) }) else {
+                    record_inherited(None);
                     let _ = writeln!(narf_console::Writer,
                         "[iommu] AMD-Vi inherited unit{index} base={:#x}: diagnostic mapping unavailable (hardware unchanged)",
                         unit.base);
@@ -266,9 +419,66 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
                 };
                 let control = regs.read64(MMIO_CONTROL);
                 let table = regs.read64(MMIO_DEV_TABLE);
+                let iommu_en = control & (1u64 << CONTROL_IOMMU_EN) != 0;
+                let pass_pw = control & (1u64 << CONTROL_PASSPW_EN) != 0;
                 let _ = writeln!(narf_console::Writer,
-                    "[iommu] AMD-Vi inherited unit{index} base={:#x} control={control:#x} dev_table={table:#x}",
+                    "[iommu] AMD-Vi inherited unit{index} base={:#x} control={control:#x} dev_table={table:#x} iommu_en={iommu_en} pass_pw={pass_pw}",
                     unit.base);
+                // Parity with the VT-d TES warning below (#4158):
+                // a unit the previous kernel left translating
+                // walks its device table, so identity DMA is
+                // not verified passthrough until per-domain
+                // mode reprograms it. PassPw alone still
+                // forwards password-protected requests past
+                // translation, which is likewise inherited
+                // policy, not this kernel's choice.
+                record_inherited(Some(iommu_en));
+                if iommu_en {
+                    let _ = writeln!(narf_console::Writer,
+                        "[iommu] WARNING: AMD-Vi unit{index} translation left enabled by previous kernel/firmware; identity DMA is not verified passthrough until per-domain mode reprograms it");
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if !per_domain && vendor == IommuVendor::IntelVtd {
+        // Mirror of the AMD-Vi inherited diagnostic above, for the
+        // kexec case (#4268): config/MMIO state survives the
+        // previous kernel, so record whether VT-d translation /
+        // queued invalidation / interrupt remapping were left
+        // enabled before interrupt remapping reprograms its half.
+        // A stale TES means DMA from a re-enabled bus-mastering
+        // device would walk the previous kernel's tables; naming
+        // it in the log is the audit evidence, and per-domain
+        // mode (which reprograms the units) is the fix path.
+        use crate::irq_remap::vtd::{
+            MmioRegs, VtdRegs, DMAR_GSTS_REG, DMAR_RTADDR_REG, DMA_GSTS_IRES, DMA_GSTS_QIES,
+            DMA_GSTS_TES,
+        };
+        use core::fmt::Write;
+        let mut units = [narf_acpi::DmarDrhd::default(); narf_acpi::MAX_DMAR_DRHDS];
+        let count = narf_acpi::copy_dmar_drhds(&mut units);
+        for (index, unit) in units[..count].iter().enumerate() {
+            // SAFETY: DMAR-reported VT-d register window; read-only.
+            let Some(regs) = (unsafe { MmioRegs::map(unit.register_base, 4096) }) else {
+                record_inherited(None);
+                let _ = writeln!(narf_console::Writer,
+                    "[iommu] VT-d inherited unit{index} base={:#x}: diagnostic mapping unavailable (hardware unchanged)",
+                    unit.register_base);
+                continue;
+            };
+            let gsts = regs.read32(DMAR_GSTS_REG);
+            let rtaddr = regs.read64(DMAR_RTADDR_REG);
+            let _ = writeln!(narf_console::Writer,
+                "[iommu] VT-d inherited unit{index} base={:#x} gsts={gsts:#x} rtaddr={rtaddr:#x} tes={} qies={} ires={}",
+                unit.register_base,
+                gsts & DMA_GSTS_TES != 0,
+                gsts & DMA_GSTS_QIES != 0,
+                gsts & DMA_GSTS_IRES != 0);
+            record_inherited(Some(gsts & DMA_GSTS_TES != 0));
+            if gsts & DMA_GSTS_TES != 0 {
+                let _ = writeln!(narf_console::Writer,
+                    "[iommu] WARNING: VT-d unit{index} translation left enabled by previous kernel/firmware; identity DMA is not verified passthrough until per-domain mode reprograms it");
             }
         }
     }
@@ -301,9 +511,55 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
         match hw {
             Ok(hw) => match enable_per_domain(hw) {
                 Ok(()) => PerDomainOptIn::Enabled,
-                Err(_) => PerDomainOptIn::AlreadyPerDomain,
+                Err(IoError::DomainMismatch) => PerDomainOptIn::AlreadyPerDomain,
+                Err(e) => PerDomainOptIn::BlockingFailed(e),
             },
             Err(outcome) => outcome,
+        }
+    };
+    *OPT_IN.lock() = outcome;
+    Ok(mode())
+}
+
+/// aarch64 SMMUv3 arm of [`init`]: identity unless per-domain was
+/// requested, in which case the DT-registered unit is brought up as
+/// the [`IommuHw`] backend. No unit / bring-up failure leaves DMA
+/// identity with the outcome recorded in `per_domain_opt_in`.
+#[cfg(target_arch = "aarch64")]
+fn init_smmuv3(
+    unit: crate::smmuv3::DtUnit,
+    bail: impl Fn(IommuInitError) -> IommuInitError,
+) -> Result<IommuMode, IommuInitError> {
+    let _ = bail;
+    *STATE.caps.lock() = IommuCaps {
+        vendor: IommuVendor::ArmSmmuV3 as u8,
+        raw_caps_lo: 0,
+        raw_caps_hi: 0,
+        max_iova_bits: PT_IOVA_BITS,
+        interrupt_remap: false,
+    };
+    STATE
+        .vendor
+        .store(IommuVendor::ArmSmmuV3 as u8, Ordering::Release);
+    STATE.units.store(1, Ordering::Release);
+    STATE
+        .primary_mmio_base
+        .store(unit.reg_base, Ordering::Release);
+    *STATE.mode.lock() = IommuMode::Identity;
+    if !per_domain_requested_in(narf_boot::cmdline()) {
+        *OPT_IN.lock() = PerDomainOptIn::NotRequested;
+        return Ok(IommuMode::Identity);
+    }
+    let outcome = if IDENTITY_DMA_ISSUED.load(Ordering::Acquire) {
+        PerDomainOptIn::DmaAlreadyHandedOut
+    } else {
+        match crate::smmuv3::boot_enable() {
+            Ok(hw) => match enable_per_domain(hw) {
+                Ok(()) => PerDomainOptIn::Enabled,
+                Err(IoError::DomainMismatch) => PerDomainOptIn::AlreadyPerDomain,
+                Err(e) => PerDomainOptIn::BlockingFailed(e),
+            },
+            Err(_) => PerDomainOptIn::NoBackend,
         }
     };
     *OPT_IN.lock() = outcome;
@@ -338,6 +594,10 @@ pub enum PerDomainOptIn {
     DmaAlreadyHandedOut,
     /// Per-domain mode was already active (test harness).
     AlreadyPerDomain,
+    /// Blocking unattached requester IDs did not complete, so per-domain
+    /// mode was not entered (the backend may be partly blocked, which is
+    /// the safe side); mode stays identity in software.
+    BlockingFailed(IoError),
     /// AMD-Vi bring-up failed; mode stays identity.
     Failed(crate::amd_vi::EnableError),
     /// VT-d DMA bring-up failed; the failure identifies the unavailable
@@ -370,6 +630,7 @@ pub fn vendor() -> IommuVendor {
     match STATE.vendor.load(Ordering::Acquire) {
         1 => IommuVendor::AmdVi,
         2 => IommuVendor::IntelVtd,
+        3 => IommuVendor::ArmSmmuV3,
         _ => IommuVendor::None,
     }
 }
@@ -543,6 +804,7 @@ impl fmt::Display for IommuVendor {
             IommuVendor::None => f.write_str("none"),
             IommuVendor::AmdVi => f.write_str("AMD-Vi"),
             IommuVendor::IntelVtd => f.write_str("Intel VT-d"),
+            IommuVendor::ArmSmmuV3 => f.write_str("Arm SMMUv3"),
         }
     }
 }
@@ -557,9 +819,12 @@ pub fn __reset_for_test() {
     *STATE.caps.lock() = IommuCaps::default();
     *BACKEND.lock() = None;
     let defaults = core::mem::take(&mut *DEFAULT_DOMAINS.lock());
-    for (bdf, domain) in defaults {
-        let _ = domain.detach(bdf);
+    for entry in defaults {
+        for bdf in entry.members {
+            let _ = entry.domain.detach(bdf);
+        }
     }
+    GROUP_OF.lock().clear();
     ATTACHED.lock().clear();
 }
 
@@ -672,6 +937,16 @@ pub enum PageTableFormat {
     AmdV1,
     /// Intel VT-d second-stage table (Linux `generic_pt/fmt/vtdss.h`).
     VtdSecondStage,
+    /// Arm VMSAv8-64 stage-2 table, 4 KiB granule (Linux
+    /// `io-pgtable-arm.c` `ARM_64_LPAE_S2`): type `0b11` table/page,
+    /// MemAttr OIWB, S2AP at bits 7:6, inner-shareable, AF set, XN.
+    ArmS2,
+    /// virtio-iommu: no guest page table is walked by the device;
+    /// mappings are pushed with MAP/UNMAP requests via
+    /// [`IommuHw::map_range`]. The in-memory table is bookkeeping
+    /// (software translate / direct-mapping checks) in VT-d leaf
+    /// encoding.
+    Virtio,
 }
 
 /// Levels of every NARF per-domain table: 4 × 9 index bits + 12-bit
@@ -689,6 +964,14 @@ const AMDV1_IW: u64 = 1 << 62;
 // VT-d second-stage bits (Linux `generic_pt/fmt/vtdss.h`).
 const VTDSS_R: u64 = 1 << 0;
 const VTDSS_W: u64 = 1 << 1;
+// Arm stage-2 descriptor bits (Linux io-pgtable-arm.c).
+const ARMS2_TYPE_TABLE: u64 = 0b11;
+const ARMS2_MEMATTR_OIWB: u64 = 0xF << 2;
+const ARMS2_S2AP_READ: u64 = 0b01 << 6;
+const ARMS2_S2AP_WRITE: u64 = 0b10 << 6;
+const ARMS2_SH_INNER: u64 = 0b11 << 8;
+const ARMS2_AF: u64 = 1 << 10;
+const ARMS2_XN: u64 = 0b11 << 53;
 /// Output-address field shared by both formats (bits 51:12).
 const PTE_OA_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
@@ -700,6 +983,8 @@ impl PageTableFormat {
         match self {
             PageTableFormat::AmdV1 => pte & AMDV1_PR != 0,
             PageTableFormat::VtdSecondStage => pte & (VTDSS_R | VTDSS_W) != 0,
+            PageTableFormat::ArmS2 => pte & 0b11 == ARMS2_TYPE_TABLE,
+            PageTableFormat::Virtio => pte & (VTDSS_R | VTDSS_W) != 0,
         }
     }
 
@@ -719,6 +1004,8 @@ impl PageTableFormat {
                     | AMDV1_IW
             }
             PageTableFormat::VtdSecondStage => VTDSS_R | VTDSS_W | oa,
+            PageTableFormat::ArmS2 => ARMS2_TYPE_TABLE | oa,
+            PageTableFormat::Virtio => VTDSS_R | VTDSS_W | oa,
         }
     }
 
@@ -750,6 +1037,31 @@ impl PageTableFormat {
                 }
                 e
             }
+            PageTableFormat::Virtio => {
+                let mut e = oa;
+                if perms.read() {
+                    e |= VTDSS_R;
+                }
+                if perms.write() {
+                    e |= VTDSS_W;
+                }
+                e
+            }
+            PageTableFormat::ArmS2 => {
+                let mut e = ARMS2_TYPE_TABLE
+                    | ARMS2_MEMATTR_OIWB
+                    | ARMS2_SH_INNER
+                    | ARMS2_AF
+                    | ARMS2_XN
+                    | oa;
+                if perms.read() {
+                    e |= ARMS2_S2AP_READ;
+                }
+                if perms.write() {
+                    e |= ARMS2_S2AP_WRITE;
+                }
+                e
+            }
         }
     }
 
@@ -761,6 +1073,10 @@ impl PageTableFormat {
                 ((pte & AMDV1_IR != 0) as u8) | (((pte & AMDV1_IW != 0) as u8) << 1),
             ),
             PageTableFormat::VtdSecondStage => IommuPerms::from_bits((pte & 0b11) as u8),
+            PageTableFormat::ArmS2 => IommuPerms::from_bits(
+                ((pte & ARMS2_S2AP_READ != 0) as u8) | (((pte & ARMS2_S2AP_WRITE != 0) as u8) << 1),
+            ),
+            PageTableFormat::Virtio => IommuPerms::from_bits((pte & 0b11) as u8),
         }
     }
 }
@@ -789,6 +1105,18 @@ pub trait IommuHw: Send + Sync {
     /// context entry + context-cache invalidation). A timeout means
     /// hardware may still reference the root even though attach failed.
     fn attach(&self, bdf: Bdf, domain_id: u16, root: u64, levels: u8) -> Result<(), IoError>;
+    /// Block every requester ID not attached to a domain (Linux's
+    /// blocking domain, `init_device_table_dma` / blocked default):
+    /// a device nobody attaches must fault on DMA, not pass through to
+    /// all of RAM. Called once by [`enable_per_domain`] before the mode
+    /// flips and before any attach, so an implementation may instead
+    /// build its tables blocked from the start (VT-d) as long as
+    /// [`Self::detach`] also leaves a blocking entry. Must complete on
+    /// the hardware (invalidation + wait) before returning `Ok`; an
+    /// error keeps the kernel out of `PerDomain` entirely. After this
+    /// returns `Ok`, no path may restore a passthrough/identity entry
+    /// for an unattached device while per-domain mode is active.
+    fn block_unattached(&self) -> Result<(), IoError>;
     /// Block `bdf` (DTE/context entry cleared or set to a blocking
     /// domain), then invalidate its device entry and its domain's IOTLB.
     fn detach(&self, bdf: Bdf, domain_id: u16) -> Result<(), IoError>;
@@ -810,6 +1138,25 @@ pub trait IommuHw: Send + Sync {
     /// Default: none.
     fn direct_mappings(&self, _bdf: Bdf) -> alloc::vec::Vec<DirectMapping> {
         alloc::vec::Vec::new()
+    }
+    /// Push one mapping to a request-based backend (virtio-iommu
+    /// MAP). Page-table backends ignore this: their PTEs are the
+    /// mapping. Called after the bookkeeping PTEs are visible.
+    fn map_range(
+        &self,
+        _domain_id: u16,
+        _iova: u64,
+        _phys: u64,
+        _len: u64,
+        _perms: IommuPerms,
+    ) -> Result<(), IoError> {
+        Ok(())
+    }
+    /// Remove one mapping from a request-based backend
+    /// (virtio-iommu UNMAP, which also invalidates). Called from
+    /// teardown before `flush_iotlb`.
+    fn unmap_range(&self, _domain_id: u16, _iova: u64, _len: u64) -> Result<(), IoError> {
+        Ok(())
     }
 }
 
@@ -834,9 +1181,61 @@ static NEXT_DOMAIN_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomi
 static ATTACHED: IrqSafeSpinLock<alloc::vec::Vec<(Bdf, u16)>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
-/// Default DMA domain per device (Linux `iommu_group::default_domain`).
-static DEFAULT_DOMAINS: IrqSafeSpinLock<alloc::vec::Vec<(Bdf, alloc::sync::Arc<IommuDomain>)>> =
+/// ACS/IOMMU group of each requester, registered by `narf_bus`
+/// (`bus/src/iommu_group.rs`, the ACS topology owner) as groups are
+/// computed. `narf_io` cannot depend on `narf_bus`, so the grouping is
+/// pushed down here; a requester with no registered group is its own
+/// singleton group.
+static GROUP_OF: IrqSafeSpinLock<alloc::vec::Vec<(Bdf, u32)>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+/// Record `bdf`'s IOMMU group (Linux `iommu_group_add_device`).
+/// Re-registering replaces the group; callers must do this before the
+/// device's first [`default_domain`] so the shared domain is the one
+/// created.
+pub fn register_group_member(bdf: Bdf, group: u32) {
+    let mut g = GROUP_OF.lock();
+    if let Some(slot) = g.iter_mut().find(|(b, _)| *b == bdf) {
+        slot.1 = group;
+    } else {
+        g.push((bdf, group));
+    }
+}
+
+/// Forget `bdf`'s group (device removal).
+pub fn unregister_group_member(bdf: Bdf) {
+    GROUP_OF.lock().retain(|(b, _)| *b != bdf);
+}
+
+/// `bdf`'s registered IOMMU group, if any.
+pub fn group_of(bdf: Bdf) -> Option<u32> {
+    GROUP_OF
+        .lock()
+        .iter()
+        .find(|(b, _)| *b == bdf)
+        .map(|(_, g)| *g)
+}
+
+/// One group's default DMA domain and the members attached through it.
+#[derive(Debug)]
+struct DefaultDomain {
+    /// Group id, or `None` for a singleton (unregistered) requester.
+    group: Option<u32>,
+    domain: alloc::sync::Arc<IommuDomain>,
+    members: alloc::vec::Vec<Bdf>,
+}
+
+/// Default DMA domain per IOMMU group (Linux
+/// `iommu_group::default_domain`): functions the hardware cannot
+/// distinguish (one ACS-alias group) share one page table, because
+/// separate tables would advertise an isolation boundary the topology
+/// does not provide (#4016).
+static DEFAULT_DOMAINS: IrqSafeSpinLock<alloc::vec::Vec<DefaultDomain>> =
+    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+/// Serializes default-domain creation/attach so two functions of one
+/// group racing their first DMA setup cannot create two domains.
+static DEFAULT_DOMAIN_CREATE: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 /// Switch to [`IommuMode::PerDomain`] with `hw` as the translation
 /// backend. Must run before any device is handed a DMA address: buffers
@@ -848,6 +1247,9 @@ pub fn enable_per_domain(hw: &'static dyn IommuHw) -> Result<(), IoError> {
     if *mode == IommuMode::PerDomain {
         return Err(IoError::DomainMismatch);
     }
+    // Block first, flip second: if blocking cannot be confirmed the
+    // kernel never claims per-domain isolation it does not have.
+    hw.block_unattached()?;
     *BACKEND.lock() = Some(hw);
     *mode = IommuMode::PerDomain;
     Ok(())
@@ -864,35 +1266,66 @@ fn alloc_domain_id() -> Result<u16, IoError> {
 }
 
 /// Linux `iommu_get_dma_domain`: the device's default DMA domain,
-/// created and attached on first use. Only valid in
+/// created and attached on first use. Functions in one registered
+/// IOMMU group share the group's domain (each still gets its own
+/// hardware attach pointing at the shared root). Only valid in
 /// [`IommuMode::PerDomain`] (`NotMapped` otherwise).
 pub fn default_domain(bdf: Bdf) -> Result<alloc::sync::Arc<IommuDomain>, IoError> {
     if mode() != IommuMode::PerDomain {
         return Err(IoError::NotMapped);
     }
-    let mut defaults = DEFAULT_DOMAINS.lock();
-    if let Some((_, d)) = defaults.iter().find(|(b, _)| *b == bdf) {
-        return Ok(d.clone());
+    let _create = DEFAULT_DOMAIN_CREATE.lock();
+    let group = group_of(bdf);
+    let existing = {
+        let defaults = DEFAULT_DOMAINS.lock();
+        defaults
+            .iter()
+            .find(|e| match (e.group, group) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => e.members.contains(&bdf),
+                _ => false,
+            })
+            .map(|e| (e.domain.clone(), e.members.contains(&bdf)))
+    };
+    if let Some((domain, member)) = existing {
+        if !member {
+            domain.attach(bdf)?;
+            let mut defaults = DEFAULT_DOMAINS.lock();
+            if let Some(entry) = defaults
+                .iter_mut()
+                .find(|e| e.group == group && group.is_some())
+            {
+                if !entry.members.contains(&bdf) {
+                    entry.members.push(bdf);
+                }
+            }
+        }
+        return Ok(domain);
     }
     let domain = alloc::sync::Arc::new(IommuDomain::new(alloc_domain_id()?));
     domain.attach(bdf)?;
-    defaults.push((bdf, domain.clone()));
+    DEFAULT_DOMAINS.lock().push(DefaultDomain {
+        group,
+        domain: domain.clone(),
+        members: alloc::vec![bdf],
+    });
     Ok(domain)
 }
 
-/// Detach `bdf` from its default domain and forget it. Buffers still
-/// holding the domain keep it (and its page table) alive until they are
-/// freed; the device can no longer reach them.
+/// Detach `bdf` from its (possibly group-shared) default domain and
+/// forget its membership. The shared domain survives until its last
+/// member is released. Buffers still holding the domain keep it (and
+/// its page table) alive until they are freed; the device can no
+/// longer reach them.
 pub fn release_default_domain(bdf: Bdf) -> Result<(), IoError> {
-    let domain = {
-        let mut defaults = DEFAULT_DOMAINS.lock();
-        let pos = defaults
-            .iter()
-            .position(|(b, _)| *b == bdf)
-            .ok_or(IoError::NotMapped)?;
-        defaults.swap_remove(pos).1
-    };
-    domain.detach(bdf)
+    let domain = default_domain_of(bdf).ok_or(IoError::NotMapped)?;
+    domain.detach(bdf)?;
+    let mut defaults = DEFAULT_DOMAINS.lock();
+    for entry in defaults.iter_mut() {
+        entry.members.retain(|b| *b != bdf);
+    }
+    defaults.retain(|e| !e.members.is_empty());
+    Ok(())
 }
 
 /// Outcome of [`block_device_dma`].
@@ -928,27 +1361,26 @@ fn attached_domain_id(bdf: Bdf) -> Option<u16> {
 /// [`crate::DmaBuffer`] still runs its own strict unmap → invalidate →
 /// wait before its frames are freed).
 ///
-/// Idempotent: a device whose default domain exists but is not attached
-/// was detached by an earlier call and is reported `Blocked` (a device
-/// gets a default domain only through a successful attach, and an
-/// AMD-Vi requester that was never attached passes through untranslated,
-/// so "no default domain" is never reported as blocked).
+/// Idempotent: in `PerDomain` every unattached requester is blocked by
+/// construction ([`IommuHw::block_unattached`] at mode entry, blocking
+/// entry on detach), so a device with no default domain — never
+/// attached — is `Blocked`, as is one detached by an earlier call.
 ///
-/// Errors: `NotMapped` (PerDomain, no default domain), `DomainMismatch`
-/// (attached to some other domain), or the backend's detach error
-/// (`Timeout`): the device must then be treated as still able to DMA.
+/// Errors: `DomainMismatch` (attached to some domain other than its
+/// default, or attached with no default domain), or the backend's
+/// detach error (`Timeout`): the device must then be treated as still
+/// able to DMA.
 pub fn block_device_dma(bdf: Bdf) -> Result<DmaBlock, IoError> {
     if mode() != IommuMode::PerDomain {
         return Ok(DmaBlock::Untranslated);
     }
-    let domain = default_domain_of(bdf).ok_or(IoError::NotMapped)?;
-    match attached_domain_id(bdf) {
-        None => Ok(DmaBlock::Blocked),
-        Some(id) if id == domain.domain_id() => {
+    match (default_domain_of(bdf), attached_domain_id(bdf)) {
+        (_, None) => Ok(DmaBlock::Blocked),
+        (Some(domain), Some(id)) if id == domain.domain_id() => {
             domain.detach(bdf)?;
             Ok(DmaBlock::Blocked)
         }
-        Some(_) => Err(IoError::DomainMismatch),
+        _ => Err(IoError::DomainMismatch),
     }
 }
 
@@ -970,20 +1402,18 @@ pub fn restore_device_dma(bdf: Bdf) -> Result<(), IoError> {
     }
 }
 
-/// Whether [`block_device_dma`] currently holds `bdf` blocked (always
-/// `false` outside `PerDomain`).
+/// Whether `bdf` is currently blocked (always `false` outside
+/// `PerDomain`): unattached requesters are blocked by construction.
 pub fn device_dma_blocked(bdf: Bdf) -> bool {
-    mode() == IommuMode::PerDomain
-        && default_domain_of(bdf).is_some()
-        && attached_domain_id(bdf).is_none()
+    mode() == IommuMode::PerDomain && attached_domain_id(bdf).is_none()
 }
 
 fn default_domain_of(bdf: Bdf) -> Option<alloc::sync::Arc<IommuDomain>> {
     DEFAULT_DOMAINS
         .lock()
         .iter()
-        .find(|(b, _)| *b == bdf)
-        .map(|(_, d)| d.clone())
+        .find(|e| e.members.contains(&bdf))
+        .map(|e| e.domain.clone())
 }
 
 #[inline]
@@ -1201,6 +1631,10 @@ impl Paging {
             }
             self.pt.map_page(iova, iova, m.perms)?;
         }
+        // Request-based backends need the identity range pushed too;
+        // domain id is not known here, and direct mappings are
+        // per-device firmware ranges the virtio backend does not
+        // report, so this is a no-op for it today.
         Ok(())
     }
 
@@ -1215,6 +1649,10 @@ impl Paging {
         // PTE stores are globally visible before the invalidation command
         // is queued (invariant #4 style ordering on the CPU side).
         core::sync::atomic::fence(Ordering::SeqCst);
+        if let Err(e) = self.hw.0.unmap_range(domain_id, pfn << 12, pages << 12) {
+            self.iova.quarantine(pfn);
+            return Err(e);
+        }
         match self.hw.0.flush_iotlb(domain_id, pfn << 12, pages << 12) {
             Ok(()) => {
                 self.iova.free(pfn);
@@ -1470,6 +1908,13 @@ impl IommuDomain {
                 }
             }
             core::sync::atomic::fence(Ordering::SeqCst);
+            if let Err(e) =
+                p.hw.0
+                    .map_range(self.domain_id, pfn << 12, phys_base, pages << 12, perms)
+            {
+                p.teardown(self.domain_id, pfn, pages)?;
+                return Err(e);
+            }
             if let Err(e) = p.hw.0.sync_map(self.domain_id, pfn << 12, pages << 12) {
                 p.teardown(self.domain_id, pfn, pages)?;
                 return Err(e);

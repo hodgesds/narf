@@ -24,7 +24,9 @@ pub mod atomic_pool;
 // BPF memory: the executable-text allocator, the program heap, the recoverable
 // -fault table, and the per-CPU BPF stack. `bpf_text::reserve_kernel_slots` is
 // boot-order critical — see `bpf/specification/spec.md` §4.1.
+pub mod allowlist_ratchet;
 pub mod as_origin;
+pub mod boot_stack_inventory;
 pub mod bpf_arena;
 pub mod bpf_extable;
 pub mod bpf_stack;
@@ -40,11 +42,13 @@ pub mod domain_heap;
 pub mod domain_state;
 pub mod edac;
 pub mod frame;
+pub mod frame_budget_analysis;
 pub mod heap;
 pub mod heap_backend;
 pub mod hugepage;
 pub mod hugetlb;
 mod ioremap_cache;
+pub mod ioremap_cap;
 #[cfg(feature = "kasan")]
 pub mod kasan;
 pub mod kaslr;
@@ -52,6 +56,7 @@ pub mod ksm;
 pub mod kstack;
 #[cfg(target_arch = "x86_64")]
 pub mod kvm_pv;
+pub mod memcg;
 pub mod mempolicy;
 pub mod memtype;
 pub mod migrate;
@@ -67,6 +72,7 @@ pub mod reclaim;
 pub mod region_backing;
 pub mod rmap;
 pub mod ro_after_init;
+pub mod stack_highwater;
 // The slab writes intrusive free-list links + per-block canaries INTO freed
 // blocks; under KASAN those blocks are poisoned, so the slab's own accesses
 // must not self-report. Exempt the whole module (the corruptor we hunt lives
@@ -78,11 +84,13 @@ pub mod ro_after_init;
 pub mod slab;
 pub mod spd5;
 pub mod swap;
+pub mod swap_block;
 pub mod text_poke;
 pub mod tlb_shootdown;
 pub mod vmalloc;
 pub mod wx;
 pub mod zpool;
+pub mod zram;
 pub mod zswap;
 
 mod device_revoke_tests;
@@ -90,6 +98,7 @@ mod dma_pin_tests;
 mod guard_tests;
 mod hugetlb_tests;
 mod ksm_tests;
+mod may_prot_tests;
 mod memtype_tests;
 mod mmu_notifier_tests;
 mod page_monitor_tests;
@@ -98,6 +107,7 @@ mod remote_access_tests;
 // Drives the swap-out kernel-test seam, which exists only with this feature.
 #[cfg(feature = "kernel-test")]
 mod swap_order_tests;
+mod swap_vma_tests;
 mod tests;
 
 pub use address_space::{
@@ -170,8 +180,8 @@ pub use frame::{
     mapped_window_end, masked_alloc_failures, memory_blocks, node_for_phys, node_free,
     node_free_blocks, node_free_blocks_zoned, node_free_blocks_zoned_mt, node_total,
     node_total_zoned, numa_node_stats, offline_memory_range, online_memory_range,
-    online_node_count, online_node_mask, phys_alloc_ceiling, rebalance_to_topology,
-    release_early_ceiling, reserve_for_slab_promotion, stats as frame_stats,
+    online_node_count, online_node_mask, online_nodes, online_nodes_from_mask, phys_alloc_ceiling,
+    rebalance_to_topology, release_early_ceiling, reserve_for_slab_promotion, stats as frame_stats,
     validate_no_overlap as frame_validate_no_overlap, zone_free, zone_total, BuddyFrameAlloc,
     BumpFrameAlloc, FrameAlloc, FrameAllocError, FrameStats, MemAlloc, MemoryBlock,
     MemoryHotplugError, NumaNodeStats, PhysFrame, UsableRegion, BUDDY_FRAME_ALLOC,
@@ -249,16 +259,17 @@ pub use mempolicy::{
 };
 pub use numa_tier::{demotion_target, node_tier, set_node_performance, tier_nodes};
 pub use pager::{
-    current_pager_name, install_pager, NoopPager, Pager, PagerAuthority, PagerError, SwapSlot,
-    ZpoolPager,
+    current_pager_name, discard_via_installed, install_pager, page_in_via_installed, NoopPager,
+    Pager, PagerAuthority, PagerError, SwapSlot, ZpoolPager, ZpoolPagerStats,
 };
 pub use swap::{
-    add_swap_area, add_swap_area_tiered, backend_name as swap_backend_name,
-    install_backend as install_swap_backend,
-    install_default_if_unset as install_default_swap_if_unset, set_swap_batch_pages,
-    swap_area_descs, swap_batch_pages, swap_discard, swap_discard_batch, swap_stats, SwapAreaDesc,
-    SwapBackend, SwapError, SwapPte, SwapStats, SwapTier, ZramBackend, MAX_SWAP_AREAS,
-    SWAP_BATCH_PAGES_DEFAULT, SWAP_BATCH_PAGES_MAX,
+    activate_swap_area, add_swap_area, add_swap_area_tiered, backend_name as swap_backend_name,
+    flush_swap_discards, install_backend as install_swap_backend,
+    install_default_if_unset as install_default_swap_if_unset, remove_swap_area,
+    set_swap_area_writable, set_swap_batch_pages, swap_area_descs, swap_area_used,
+    swap_batch_pages, swap_discard, swap_discard_batch, swap_stats, ActivateSwapError,
+    RemoveSwapError, SwapAreaDesc, SwapAreaSpec, SwapBackend, SwapError, SwapPte, SwapStats,
+    SwapTier, ZramBackend, MAX_SWAP_AREAS, SWAP_BATCH_PAGES_DEFAULT, SWAP_BATCH_PAGES_MAX,
 };
 #[cfg(target_arch = "x86_64")]
 pub use swap::{

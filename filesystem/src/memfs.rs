@@ -31,7 +31,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -1860,6 +1860,10 @@ struct MemFile {
     /// so `fstat` on the fd reporting 0 is the documented way to tell an
     /// unlinked temporary apart from a named file.
     nlink: AtomicU32,
+    /// Linux's `I_LINKABLE`: this inode has never had a name and may still be
+    /// given its first. Set by `tmpfile`, cleared by that first link and by
+    /// `O_EXCL`. A file that lost its last name does not have it.
+    linkable: AtomicBool,
     /// True when this node is a bound AF_UNIX socket (created by `bind()`
     /// on a pathname address). `stat`/`enumerate` then report S_IFSOCK so
     /// `stat`/`[ -S ]`/`ls -l`/`unlink` on the socket path behave like
@@ -1899,6 +1903,7 @@ impl MemFile {
             gid: AtomicU32::new(gid),
             times: Times::now(),
             nlink: AtomicU32::new(1),
+            linkable: AtomicBool::new(false),
             iflags: AtomicU32::new(0),
             sock: false,
             xattrs: Xattrs::new(),
@@ -1930,6 +1935,7 @@ impl MemFile {
             gid: AtomicU32::new(gid),
             times: Times::now(),
             nlink: AtomicU32::new(1),
+            linkable: AtomicBool::new(false),
             iflags: AtomicU32::new(0),
             sock: false,
             xattrs: Xattrs::new(),
@@ -1957,6 +1963,7 @@ impl MemFile {
             gid: AtomicU32::new(gid),
             times: Times::now(),
             nlink: AtomicU32::new(1),
+            linkable: AtomicBool::new(false),
             iflags: AtomicU32::new(0),
             sock: true,
             xattrs: Xattrs::new(),
@@ -2313,6 +2320,10 @@ impl FileOps for MemFile {
 
     fn inode_flags(&self) -> u32 {
         self.iflags.load(Ordering::Acquire)
+    }
+
+    fn forbid_first_link(&self) {
+        self.linkable.store(false, Ordering::Relaxed);
     }
 
     fn set_inode_flags(&self, flags: u32) -> Result<(), FsError> {
@@ -3960,6 +3971,10 @@ impl DirOps for MemDir {
         Box::pin(async move { self.rename_entry(old_name, self, new_name, 0) })
     }
 
+    fn supports_exchange(&self) -> bool {
+        true
+    }
+
     fn rename_to<'a>(
         &'a self,
         old_name: &'a str,
@@ -4073,6 +4088,8 @@ impl DirOps for MemDir {
     fn link_node<'a>(&'a self, name: &'a str, node: Arc<dyn FileOps>) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let _path_mutation = crate::begin_path_mutation(self, &[name]);
+            // The inode itself, not a mount's view of its owners.
+            let node = node.unmapped().unwrap_or(node);
             // `fs/namei.c::vfs_link`: `if (dir->i_sb != inode->i_sb) return
             // -EXDEV;`. A hard link cannot span filesystems, and this is the
             // only place that can tell — by the time the node arrives it is a
@@ -4104,11 +4121,24 @@ impl DirOps for MemDir {
             if g.contains_key(name) {
                 return Err(FsError::Busy);
             }
+            // `vfs_link`: "Make sure we don't allow creating hardlink to an
+            // unlinked file":
+            //
+            //   if (inode->i_nlink == 0 && !(inode->i_state & I_LINKABLE))
+            //           error = -ENOENT;
+            //
+            // `linkable` is read first: a link into another directory raises
+            // the count before it clears the flag, so whoever sees it cleared
+            // sees the count too.
+            if !source.linkable.load(Ordering::Acquire) && source.nlink.load(Ordering::Relaxed) == 0
+            {
+                return Err(FsError::NotFound);
+            }
             // Store the passed trait object verbatim: the caller's
             // O_TMPFILE fd and this new name now alias the one inode, so
             // the bytes already written through the fd are visible under
             // the name the instant it appears.
-            let entry = Entry::Node(node);
+            let entry = Entry::Node(Arc::clone(&node));
             if !g.has_room_for(name) {
                 return Err(FsError::NoSpace);
             }
@@ -4117,6 +4147,7 @@ impl DirOps for MemDir {
             // `i_nlink == 0` and `vfs_link` -> `inc_nlink` raises it here.
             Self::adjust_entry_nlink(&entry, 1);
             g.insert(name.to_string(), entry)?;
+            source.linkable.store(false, Ordering::Release);
             drop(g);
             self.touch_dir_mtime();
             Ok(())
@@ -4133,6 +4164,9 @@ impl DirOps for MemDir {
             // userspace tells an unlinked temporary from a named file, and
             // it is also the state `linkat(AT_EMPTY_PATH)` raises.
             file.nlink.store(0, Ordering::Relaxed);
+            // `vfs_tmpfile` sets I_LINKABLE unless the open said O_EXCL; the
+            // syscall layer takes it back for one that did.
+            file.linkable.store(true, Ordering::Relaxed);
             Ok(file as Arc<dyn FileOps>)
         })
     }
@@ -4293,12 +4327,24 @@ impl MemFs {
     /// contents)` pair becomes a regular file at the FS's root with
     /// `contents` bytes. Names must not contain `/`.
     pub fn with_seeds(name: &'static str, seeds: &[(&str, &[u8])]) -> Self {
+        Self::seeded(name, seeds, DEFAULT_PERMS)
+    }
+
+    /// [`MemFs::with_seeds`] for files that are to be executed: programs,
+    /// scripts and interpreters, mode 0755.
+    pub fn with_programs(name: &'static str, programs: &[(&str, &[u8])]) -> Self {
+        Self::seeded(name, programs, 0o755)
+    }
+
+    fn seeded(name: &'static str, seeds: &[(&str, &[u8])], perms: u16) -> Self {
         let fs = Self::new(name);
         {
             let mut g = fs.root.entries.lock();
             for (n, c) in seeds {
-                let f =
-                    Arc::new(MemFile::new(&fs.superblock, c).expect("unlimited MemFs seed inode"));
+                let f = Arc::new(
+                    MemFile::new_with_attrs(&fs.superblock, c, perms, 0, 0)
+                        .expect("unlimited MemFs seed inode"),
+                );
                 g.insert((*n).to_string(), Entry::File(f))
                     .expect("a seeded MemFs root has free readdir offsets");
             }

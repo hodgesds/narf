@@ -18,13 +18,16 @@ pub mod cache_topology;
 pub mod cet;
 pub mod confidential;
 pub mod cpu;
+pub mod cpu_bugs;
 pub mod cpu_validate;
 pub mod cpuid;
 pub mod cr;
 pub mod debugreg;
+pub mod domain_fault;
 pub mod ept;
 pub mod errata;
 pub mod fred;
+pub(crate) mod guest_spec;
 pub mod hfi;
 pub mod hwrng;
 pub mod hypervisor;
@@ -203,6 +206,19 @@ impl crate::DomainPrimitive for Pks {
             // SAFETY: PCID path; safe pre-init too (returns sentinel).
             let s = unsafe { pcid::enter_domain(kernel_domain, driver_domain) };
             pks::SavedPkrs(s.0)
+        }
+    }
+
+    #[inline]
+    unsafe fn enter_domain_only(domain: u8) -> Option<Self::SavedState> {
+        if pks::is_active() {
+            // SAFETY: CR4.PKS is on; caller gated on FrameCloseGate
+            // and does not touch FRAME memory inside the scope.
+            Some(unsafe { pks::enter_domain_only(domain) })
+        } else {
+            // PCID fallback: FRAME slots are shared into every
+            // clone, so FRAME cannot be closed. Refuse.
+            None
         }
     }
 

@@ -54,9 +54,21 @@ Linux's `EXPORT_SYMBOL` family has one bit of authorization
 (`GPL` / non-GPL). NARF gives each exported symbol an optional
 `required_cap`. When the relocator resolves an undefined reference
 to a cap-gated export, it checks the module's manifest for a
-matching `required_caps=` entry; if absent, load fails with
-`-EINVAL` and a diagnostic identifying both the symbol and the
-missing cap.
+matching `required_caps=` entry — kind *and* a right satisfying the
+export's required right under the capabilities subset lattice
+(`Read` ⊂ `Write`/`Invoke`/`Grant`, so `X:Read` never resolves a
+write export); if absent, load fails with `-EINVAL` and a diagnostic
+identifying both the symbol and the missing cap. The only ungated
+exports are the reviewed ambient set (`AMBIENT_EXPORTS` in
+`kabi.rs`: clock/CPU reads, own module parameters, console, heap
+pair), pinned by a smoke so a new ungated export is a deliberate
+decision. Registration exports (`narf_register_*_driver`) are
+cap-gated like the datapath and refuse owner-0 attribution, which
+unload would never sweep. A module-owned export may not shadow an
+existing kernel/other-module export, and a relocation against an
+imported symbol accepts only the canonical addend for its type
+(`-4` x86_64 PC-relative, else `0`) — `export + offset` is not a
+reference the gate authorised (#4018).
 
 This pushes cap enforcement to *link time* instead of first call.
 A buggy out-of-tree driver can't accidentally invoke a privileged
@@ -70,14 +82,57 @@ the module polls its DMA and MMIO state over the PCI task-context
 call gate. Device-context retirement withdraws the adapter and
 blocks DMA before releasing outstanding job buffers.
 
+Crypto offload modules register algorithms and entropy sources
+through the exports in `kabi_crypto.rs` gated on `HwCrypto` with Write
+(`narf_crypto_register_alg`, `narf_crypto_alg_state`,
+`narf_crypto_unregister_alg`, `narf_hwrng_register`,
+`narf_hwrng_unregister`): a plain-data `AlgDesc` (ABI version 1: hash,
+skcipher, AEAD), `AlgDescV2` (version 2: adds kpp, akcipher and the
+`FLAG_NEED_FALLBACK` fallback to the best CPU implementation) or
+`AlgDescV3` (version 3: sig and kem, with the object sizes the
+kernel bounds every request and reply by, and a verify-only flag
+for signature engines that cannot sign) or a name and quality, plus
+one C-ABI callback each. Key-agreement inputs are validated on the
+kernel side before a module sees them, as are signature and KEM
+object sizes, and every
+request buffer, which carries the key, is zeroized after the call.
+The kernel never calls a module from
+inside one of that module's own export calls, so a registered
+algorithm's self-test runs later from a kernel task, once the module
+is Live; the module polls `narf_crypto_alg_state` for the outcome.
+Unregistering or unloading removes both kinds and fails transforms
+still held with `NotFound` rather than calling freed module text.
+The plain data of these ABIs (versions, descriptor and request layouts,
+ops, callback signatures) is in `kabi_crypto_abi.rs` and
+`kabi_dmaengine_abi.rs`, shared source a module compiles with
+`#[path]`, as the sound and control-channel ABIs are; the AMD CCP
+module (`drivers/crypto/ccp`) is the in-tree user of both.
+
+DMA engine memcpy devices (`kabi_dmaengine.rs`, gated on `DmaBuffer`
+with Write: `narf_dmaengine_register_memcpy`,
+`narf_dmaengine_unregister`) let a module offer a copy engine to DMA
+engine clients, as Linux's CCP does through `ccp-dmaengine.c`. A
+registration names one of the module's live PCI device tokens, a
+device name, a channel count and a segment limit, plus one C-ABI
+callback `(cookie, ch, dst, src, len) -> i32` that the kernel's
+`Provider` runs synchronously for each descriptor, with the channel
+lock held, through the module call gate. Transfers fail rather than
+enter module text once the module is going away or the device context
+is retired; unregistering, device retirement and unload unregister the
+DMA device, so held channels fail with `Gone`.
+
 The newest cap-gated family is `PlatformDriver` (`CapKind::PlatformDriver`,
 `0x008B`), added for ACPI platform drivers as loadable modules
 (tracker #2448): `narf_register_acpi_driver` / `narf_unregister_acpi_driver`,
 `narf_aml_evaluate_method`, `narf_acpi_find_devices_by_hid`,
 `narf_acpi_register_notify_handler` / `narf_acpi_unregister_notify_handler`,
-`narf_led_register` / `narf_led_unregister`,
-`narf_led_register_trigger` / `narf_led_unregister_trigger`, plus
-`narf_led_audio_mic_muted` (the one export in the family with no cap —
+`narf_led_register` / `narf_led_unregister`, `narf_led_register_multicolor`,
+`narf_led_register_trigger` / `narf_led_unregister_trigger`,
+`narf_led_fw_count` / `narf_led_fw_describe` / `narf_led_fw_claim` /
+`narf_led_fw_release` / `narf_led_fw_drive` (the firmware GPIO/PWM LED
+table the loadable `leds-gpio` / `leds-pwm` drive), plus
+`narf_led_audio_mic_muted` (cap-gated `PlatformDriver:Read` since
+#4018 —
 it only reads a core atomic). AML values cross as flat 32-byte quads,
 not a shared `repr(C)` struct: the in-tree rule (see the USB export's
 comment in `kabi.rs`) is flat C arguments, one per value field, so the
@@ -171,6 +226,29 @@ tags, so tagging the image makes ordinary compiler-generated ADRP references
 fault. The image is still private and W^X-sealed. Without MTE, aarch64 has no
 domain-enforcement fallback today.
 
+#### KABI bypass census closure (#4018)
+
+The census remainder is closed as follows; each item names where
+its enforcement or its owning programme lives, so this table is
+the claim, not a summary of one:
+
+| # | Bypass / gap | Disposition |
+|---|---|---|
+| 1 | Defined-but-unplaced (`SHN_ABS`/`SHN_COMMON`/reserved) symbol relocates to raw `st_value` | Rejected in `relocator.rs`; no raw-address fallback |
+| 2 | `SHN_ABS` lifecycle symbols honoured verbatim | Refused in production (`loader.rs`); section-relative required, ABS only behind the e2e fixture path |
+| 3 | Relocation addend escapes the export (`S + A`) | Imported symbols accept only the canonical addend per reloc type (`-4` x86_64 PC-relative, else `0`); local `st_value + A` must stay in-section |
+| 4 | FRAME-open runtime: CPL0 module, kernel memory reachable | **Documented weaker claim, by decision:** KABI + caps are a link gate plus cross-driver isolation, not kernel-core isolation (this section, top of file). Closing FRAME is #4011 S5 / #4165, perf-gated on PKS hardware (`docs/FRAME_CONFINEMENT.md`); it is not claimed here |
+| 5 | Cap check ignored the manifest `Right` | Required right is carried on the export and checked under the subset lattice (`symbols::resolve`); `X:Read` never resolves a write export |
+| 6 | Ungated driver registration + owner-0 attribution | `narf_register_{pci,pci_class,usb,sdio,dt}_driver` are `BusDevice:Write`-gated and refuse owner-0 registration, which unload would never sweep; pinned by `smoke_kabi_registration_exports_are_gated` |
+| 7 | Module-to-module exports: dead path, shadowing | No `narf_register_export` KABI exists and none is added: `register_export*` is in-kernel only, a different owner may not shadow an existing export, same-owner replacement is idempotent, and provider references are pinned at resolve time (§6) |
+| 8 | Builtin drivers have no execution domain | **Documented, by decision:** statically linked drivers run in FRAME with the TCB; `BUILTIN_DOMAIN`-style constants tag DMA/allocations, they do not enter a domain. The isolation path for a builtin driver is conversion to a `.ko` (#3944) or builtin callback scoping (#4011 S4); neither is claimed done here |
+
+Items 4 and 8 are the two halves of one statement: today,
+hardware domains isolate loadable modules from each other, and
+nothing isolates any driver — builtin or loadable — from kernel
+core. Any text claiming more than that is wrong until #4011
+S4/S5 land and are verified.
+
 ### 3. Versioned ABI
 
 Linux's `MODVERSIONS` mechanism is a per-symbol CRC over the
@@ -179,8 +257,10 @@ field) and adds a coarser whole-kernel `kernel_abi=` hash carried
 in every module's manifest.
 
 `kernel_abi` is a 32-bit hash **derived from the export table**:
-`symbols::compute_abi_hash` folds every registered `(name, crc)` pair,
-order-independently. The manifest parser refuses to load a module whose
+`kabi::table_hash` folds every `(name, crc)` pair of the `kernel_abi!`
+table, order-independently. `cargo narf` stamps a module with the same
+hash, so exports from outside the table (the frame's two stack-protector
+symbols, a `narf_export!`) are not part of it. The manifest parser refuses to load a module whose
 `kernel_abi` doesn't match. This catches the "wrong kernel" case
 without needing per-symbol CRC bookkeeping for the common case.
 
@@ -451,10 +531,14 @@ only briefly between layout completion and `invoke_init`.
 
 There are three trust tiers:
 
-  1. **Signature-verified.** Production boot installs the Ed25519 verifier.
-     A fixed trailer carries an Ed25519 signature over `BLAKE3(payload)` and
-     the SHA-256 fingerprint of a public key provisioned at build time through
-     `NARF_MODULE_TRUSTED_KEYS`. Payload is either the raw ABI-stamped ELF or
+  1. **Signature-verified.** Production boot installs the signature
+     verifier. A trailer carries an Ed25519 signature over `BLAKE3(payload)`,
+     a pure ML-DSA-65 signature over the payload (context `narf-module-v2`),
+     or both, each with the SHA-256 fingerprint of a public key provisioned
+     at build time through `NARF_MODULE_TRUSTED_KEYS` /
+     `NARF_MODULE_TRUSTED_MLDSA_KEYS`; every signature present must verify,
+     and `NARF_MODULE_SIGNATURE_POLICY` (any / pq / dual) decides which
+     kinds are required. Payload is either the raw ABI-stamped ELF or
      the complete `NRFCMOD` header + compressed LZ4 bytes. Compressed input is
      authenticated before its lengths are trusted or the decoder runs.
      Missing, unknown, malformed, and invalid signatures fail closed. Unsigned
@@ -579,11 +663,11 @@ pub const KERNEL_MODULE_ID: ModuleId = ModuleId(0);
 pub fn alloc_module_id() -> ModuleId;
 
 /// Register with explicit owner (for callers that need control).
-pub fn register_export_owned_by(owner: ModuleId, export: KernelExport);
+pub fn register_export_owned_by(owner: ModuleId, export: KernelExport) -> bool; // false = refused shadow
 
 /// Register using the current init-attribution context.
 /// Outside invoke_init this is KERNEL_MODULE_ID (permanent).
-pub fn register_export(export: KernelExport);  // thin wrapper, not a shim
+pub fn register_export(export: KernelExport) -> bool;  // thin wrapper, not a shim
 
 /// Sweep all KSYMTAB entries owned by module_id. Returns count removed.
 /// Called from sys_delete_module after invoke_exit, before registry::remove.

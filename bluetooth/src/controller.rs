@@ -49,7 +49,13 @@ pub enum BringupPhase {
     /// HCI_Read_Class_Of_Device (§7.3.25) — the class mgmt READ_INFO
     /// reports (issue #815). Same discipline as the local name.
     ReadClassOfDevice = 6,
-    Ready = 7,
+    /// HCI_LE_Read_Local_Supported_Features (§7.8.3) — the LE
+    /// feature bitmap mgmt GET_PHY_CONFIGURATION derives the
+    /// supported PHYs from. Best-effort: a BR/EDR-only controller
+    /// refuses it and bring-up still succeeds with zeroed features
+    /// (Linux reads LE features only on LE-capable controllers).
+    ReadLeFeatures = 7,
+    Ready = 8,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -123,6 +129,11 @@ pub struct ControllerInfo {
     /// SET_LOCAL_NAME, matching Linux (an unset short name reads
     /// back empty). mgmt READ_INFO reports this verbatim.
     pub short_name: [u8; 10],
+    /// 8-byte LE feature bitmap (§7.8.3), all-zero until
+    /// ReadLeFeatures completes or on a controller without LE.
+    /// Bit 8 = LE 2M PHY, bit 11 = LE Coded PHY, bit 12 = LE
+    /// Extended Advertising.
+    pub le_features: [u8; 8],
 }
 
 // NOTE: no #[derive(Default)] — the pinned toolchain caps array
@@ -144,6 +155,7 @@ impl Default for ControllerInfo {
             dev_class: [0; 3],
             local_name: [0; 248],
             short_name: [0; 10],
+            le_features: [0; 8],
         }
     }
 }
@@ -183,7 +195,7 @@ impl Controller {
     pub fn phase(&self) -> BringupPhase {
         let v = self.phase.load(Ordering::Acquire);
         // SAFETY: `BringupPhase` is `#[repr(u8)]` and `self.phase` is only
-        // ever stored as one of its discriminants (0..=7), so `v` is a valid
+        // ever stored as one of its discriminants (0..=8), so `v` is a valid
         // bit pattern for the enum.
         // SAFETY: Valid memory or trusted environment
         unsafe { core::mem::transmute(v) }
@@ -311,6 +323,19 @@ impl Controller {
                 Ok(())
             },
         )?;
+
+        // LE features (§7.8.3): best-effort, unlike the identity
+        // reads above — a BR/EDR-only controller answers with an
+        // error status and must still come up (its supported PHY
+        // set is then empty and mgmt PHY ops report NOT_SUPPORTED
+        // through the LE setting, never a fabricated 2M/Coded).
+        self.phase
+            .store(BringupPhase::ReadLeFeatures as u8, Ordering::Release);
+        if let Ok(ret) = self.issue_command(opcode::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES, &[]) {
+            if ret.len() >= 9 {
+                self.info.lock().le_features.copy_from_slice(&ret[1..9]);
+            }
+        }
 
         self.phase
             .store(BringupPhase::Ready as u8, Ordering::Release);

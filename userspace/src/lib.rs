@@ -49,6 +49,7 @@ pub mod linux_compat;
 
 pub mod anon_reclaim;
 pub(crate) mod bpf_iter;
+pub mod branch_filter;
 #[cfg(feature = "cgroup")]
 pub(crate) mod cgroup_bpf;
 /// IA-32 (i386) system calls: the `int 0x80` dispatch hook, TLS and the
@@ -62,6 +63,7 @@ pub mod elf;
 pub mod ephemeral_port;
 pub mod epoll;
 pub mod errno;
+mod exec_lock;
 pub mod fd;
 mod file_caps;
 mod futex_pi;
@@ -87,6 +89,7 @@ pub mod mqueue;
 #[cfg(feature = "container")]
 pub mod namespaces;
 pub mod network_daemon;
+pub mod ns_ucount;
 mod numa_faults;
 pub mod oom;
 pub mod perf_event;
@@ -110,12 +113,14 @@ mod robust_list;
 mod rps_files;
 pub mod seccomp;
 pub mod select;
+pub mod signal_frame;
 pub mod socket;
 pub mod speculation;
 pub mod sud;
 pub mod syscall;
 pub mod sysvipc;
 pub mod task;
+pub mod time_ns;
 pub mod timer_slack;
 mod txq_files;
 mod vlan_files;
@@ -162,8 +167,11 @@ pub mod vdso;
 pub mod xdp_socket;
 
 mod abi_9p_fault_tests;
+mod abi_af_alg_tests;
+mod abi_af_key_tests;
 mod abi_aio_tests;
 mod abi_alarm_clock_tests;
+mod abi_alt_proto_tests;
 mod abi_async_tests;
 mod abi_batch_restore_tests;
 mod abi_bpf_btf_tests;
@@ -171,6 +179,9 @@ mod abi_bpf_btf_tests;
 mod abi_bpf_cgroup_device_tests;
 mod abi_bpf_tests;
 mod abi_btrfs_loading_tests;
+mod abi_btrfs_subvol_tests;
+#[cfg(feature = "cgroup")]
+mod abi_cgroup_permission_tests;
 mod abi_close_tests;
 mod abi_coherence_9p_tests;
 mod abi_coherence_btrfs_tests;
@@ -178,9 +189,11 @@ mod abi_coherence_exfat_tests;
 mod abi_coherence_minix_tests;
 mod abi_compat32_tests;
 mod abi_cpu_timer_tests;
+mod abi_create_race_tests;
 mod abi_creds_tests;
 mod abi_device_mmap_tests;
 mod abi_drm_prime_tests;
+mod abi_espintcp_tests;
 mod abi_execve_pagein_tests;
 mod abi_execve_paths_tests;
 mod abi_fault_write_tests;
@@ -196,6 +209,8 @@ mod abi_futex_tests;
 // The FIDO authenticator behind the fake transport is a test fixture.
 #[cfg(feature = "kernel-test")]
 mod abi_hidraw_tests;
+#[cfg(feature = "container")]
+mod abi_idmap_tests;
 mod abi_init_signal_tests;
 mod abi_inode_identity_tests;
 mod abi_ioerrno_tests;
@@ -203,17 +218,29 @@ mod abi_ipc_tests;
 mod abi_itimer_tests;
 mod abi_kallsyms_tests;
 mod abi_kill_permission_tests;
+mod abi_ktls_tests;
+mod abi_landlock_tests;
 mod abi_lookup_error_tests;
+mod abi_may_prot_tests;
 mod abi_mbind_vma_tests;
 mod abi_mem2_tests;
 mod abi_mem_tests;
 mod abi_misc_tests;
+// The owners of namespaces exist only in `--features container` builds.
+#[cfg(feature = "container")]
+mod abi_mount_owner_tests;
+mod abi_net_caps_tests;
 // Network namespaces exist only in `--features container` builds.
 #[cfg(feature = "container")]
 mod abi_netns_lo_tests;
+mod abi_open_checks_tests;
 mod abi_orphan_tests;
+// The mounter is the owner of a user namespace.
+#[cfg(feature = "container")]
+mod abi_overlay_tests;
 mod abi_packet_tests;
 mod abi_pacman_tests;
+mod abi_path_search_tests;
 mod abi_path_tests;
 mod abi_pathx_tests;
 mod abi_perf_tests;
@@ -225,6 +252,7 @@ mod abi_populate_tests;
 mod abi_proc2_tests;
 mod abi_proc_tests;
 mod abi_procfd_tests;
+mod abi_propagation_tests;
 mod abi_ptrace_seize_tests;
 mod abi_pty_tests;
 mod abi_readahead_tests;
@@ -233,6 +261,7 @@ mod abi_record_lock_tests;
 mod abi_remount_tests;
 mod abi_robust_list_tests;
 mod abi_sched_tests;
+mod abi_scsi_generic_tests;
 mod abi_signal_tests;
 mod abi_socket_errno_tests;
 
@@ -240,15 +269,20 @@ mod abi_socket_errno_tests;
 pub use tests::proc_tcp::__test_proc_tcp_loopback_identity;
 mod abi_socket_tests;
 mod abi_sound_tests;
+#[cfg(target_arch = "x86_64")]
+mod abi_swap_tests;
 mod abi_sync_file_tests;
 mod abi_test_support;
 mod abi_tests;
 mod abi_thp_tests;
 mod abi_tid_lookup_tests;
 mod abi_time_tests;
+#[cfg(feature = "container")]
+mod abi_timens_tests;
 mod abi_timer_signal_tests;
 mod abi_truncate_unmap_tests;
 mod abi_tstamp_tests;
+mod abi_tun_tests;
 mod abi_uaccess_tests;
 mod abi_udev_protocol_tests;
 mod abi_udp_gso_tests;

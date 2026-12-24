@@ -356,9 +356,13 @@ impl<I: Io> Engine<I> {
         };
         let memory = self.av1_roundtrip_memory.as_ref().ok_or(Error::Busy)?;
         let (map, base) = (memory.mapping(), memory.address());
-        let (decoded, pixel_error_sum, max_pixel_error) = self
-            .decode_av1_320_frame(map, base, &compact, frame, 4, observer)
-            .await?;
+        // Boxed out of line: the decode proof's state machine inlined
+        // into this closure pushed its aarch64 poll frame over the
+        // 8 KiB frame budget (build/frame-budget.txt ratchet).
+        let (decoded, pixel_error_sum, max_pixel_error) = crate::out_of_line::boxed!(
+            self.decode_av1_320_frame(map, base, &compact, frame, 4, observer)
+        )
+        .await?;
         if pixel_error_sum > e::FRAME.len() as u64 {
             return Err(Error::DecodePixel(u32::MAX));
         }

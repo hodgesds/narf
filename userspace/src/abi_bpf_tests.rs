@@ -697,6 +697,43 @@ fn smoke_abi_bpf_gate_is_cap_bpf_not_uid_zero() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_bpf_gate_is_cap_bpf_not_uid_zero);
 
+const CAP_NET_ADMIN: u32 = 12;
+
+/// SK_SKB and SK_MSG programs act on other sockets' data, so Linux's
+/// `bpf_prog_load()` wants CAP_NET_ADMIN for them on top of CAP_BPF
+/// (`is_net_admin_prog_type()`; CAP_SYS_ADMIN covers both). CAP_BPF alone
+/// is EPERM.
+fn smoke_abi_bpf_sockmap_prog_types_need_net_admin() -> TestResult {
+    const BPF_PROG_TYPE_SK_SKB: u32 = 14;
+    const BPF_PROG_TYPE_SK_MSG: u32 = 16;
+    with_setup(|| {
+        let insns = ret_imm(1);
+        let result = (|| {
+            for ty in [BPF_PROG_TYPE_SK_SKB, BPF_PROG_TYPE_SK_MSG] {
+                with_caps_only(1000, &[CAP_BPF]);
+                if load_prog(ty, &insns) != Some(-1 /* EPERM */) {
+                    return Err("CAP_BPF alone loaded a sockmap program");
+                }
+                for caps in [&[CAP_BPF, CAP_NET_ADMIN][..], &[CAP_SYS_ADMIN][..]] {
+                    with_caps_only(1000, caps);
+                    let fd = load_prog(ty, &insns).ok_or("bpf() not Ok")?;
+                    if fd < 0 {
+                        return Err("CAP_BPF + CAP_NET_ADMIN or CAP_SYS_ADMIN was refused");
+                    }
+                    let _ = call(Syscall::Close.raw(), a0(fd as u64));
+                }
+            }
+            Ok(())
+        })();
+        restore_bpf_privilege();
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_bpf_sockmap_prog_types_need_net_admin
+);
+
 const CAP_SYS_PTRACE: u32 = 19;
 
 fn smoke_abi_bpf_requires_privilege() -> TestResult {
@@ -2807,6 +2844,63 @@ fn smoke_abi_bpf_ringbuf_create_and_reject_elem() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_bpf_ringbuf_create_and_reject_elem);
+
+/// `ringbuf_map_mmap_kern` allows a "writable mapping for the consumer_pos
+/// only": the first page, alone. The producer position and the records are
+/// mapped read-only, and `bpf_map_mmap` does not let `mprotect` change a
+/// read-only mapping to a writable one.
+fn smoke_abi_bpf_ringbuf_mmap_write_access() -> TestResult {
+    const PAGE: u64 = 4096;
+    const PROT_READ: u64 = 1;
+    const PROT_READ_WRITE: u64 = 3;
+    const MAP_SHARED: u64 = 1;
+    const MAP_PRIVATE: u64 = 2;
+    with_setup(|| {
+        install_test_address_space()?;
+        let fd = create_map(BPF_MAP_TYPE_RINGBUF, 0, 0, 4096)
+            .filter(|fd| *fd >= 0)
+            .ok_or("BPF_MAP_CREATE refused a valid ring buffer")? as u64;
+        let map = |page: u64, pages: u64, prot, flags| {
+            call(
+                Syscall::Mmap.raw(),
+                a5(0, pages * PAGE, prot, flags, fd, page * PAGE),
+            )
+        };
+        let protect = |base: i64, pages: u64, prot| {
+            call(Syscall::MProtect.raw(), a2(base as u64, pages * PAGE, prot))
+        };
+        if map(1, 2, PROT_READ_WRITE, MAP_SHARED) != Some(EPERM)
+            || map(0, 3, PROT_READ_WRITE, MAP_SHARED) != Some(EPERM)
+        {
+            return Err("the producer's pages were mapped writable");
+        }
+        if map(0, 1, PROT_READ, MAP_PRIVATE) != Some(EINVAL) {
+            return Err("a private mapping of a ring buffer was not EINVAL");
+        }
+        let mapped = |base: Option<i64>| {
+            base.filter(|base| *base > 0)
+                .ok_or("a mapping libbpf makes was refused")
+        };
+        let consumer = mapped(map(0, 1, PROT_READ_WRITE, MAP_SHARED))?;
+        let producer = mapped(map(1, 2, PROT_READ, MAP_SHARED))?;
+        let read_only_consumer = mapped(map(0, 1, PROT_READ, MAP_SHARED))?;
+        let verdicts = [
+            protect(consumer, 1, PROT_READ),
+            protect(consumer, 1, PROT_READ_WRITE),
+            protect(producer, 2, PROT_READ_WRITE),
+            protect(read_only_consumer, 1, PROT_READ_WRITE),
+        ];
+        for (base, pages) in [(consumer, 1), (producer, 2), (read_only_consumer, 1)] {
+            let _ = call(Syscall::Munmap.raw(), a1(base as u64, pages * PAGE));
+        }
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        if verdicts != [Some(0), Some(0), Some(EACCES), Some(EACCES)] {
+            return Err("mprotect did not keep a ring mapping's access");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_bpf_ringbuf_mmap_write_access);
 
 fn smoke_abi_bpf_ringbuf_create_neg() -> TestResult {
     with_setup(|| {

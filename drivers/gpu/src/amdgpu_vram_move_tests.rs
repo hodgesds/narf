@@ -4,34 +4,66 @@
 
 //! VRAM residency and SDMA moves: NO_CPU_ACCESS buffers land in the hidden
 //! pool, visible VRAM moves go through the transfer engine without waiting
-//! for idle, and VRAM is cleared only when VRAM_CLEARED is set.
+//! for idle, and VRAM is cleared before a job or a CPU mapping reads it.
 use super::*;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-/// A fence the test signals by hand: an in-flight job, or a move fence.
-#[derive(Debug)]
+/// A fence the test signals by hand: an in-flight job, a clear, or a move
+/// fence.
 struct FakeFence {
     signalled: AtomicBool,
+    /// The work was given up instead of done.
+    failed: AtomicBool,
+    /// Give the work up when the fence is next sampled.
+    fail_next: AtomicBool,
+    /// What the request behind the fence keeps until it is done.
+    held: IrqSafeSpinLock<Option<Arc<dyn Send + Sync>>>,
+}
+impl core::fmt::Debug for FakeFence {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FakeFence")
+            .field("signalled", &self.signalled)
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
 }
 impl FakeFence {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             signalled: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            fail_next: AtomicBool::new(false),
+            held: IrqSafeSpinLock::new(None),
         })
     }
     fn signalled() -> Arc<Self> {
-        Arc::new(Self {
-            signalled: AtomicBool::new(true),
-        })
+        let fence = Self::new();
+        fence.signal();
+        fence
     }
     fn signal(&self) {
         self.signalled.store(true, Ordering::Release);
+        let held = self.held.lock().take();
+        drop(held);
+    }
+    fn fail(&self) {
+        self.failed.store(true, Ordering::Release);
+        self.signal();
     }
 }
 impl narf_filesystem::DrmFence for FakeFence {
     fn is_signalled(&self) -> bool {
+        if self.fail_next.swap(false, Ordering::AcqRel) {
+            self.fail();
+        }
         self.signalled.load(Ordering::Acquire)
+    }
+    fn status(&self) -> i32 {
+        if self.failed.load(Ordering::Acquire) {
+            return -19;
+        }
+        i32::from(self.is_signalled())
     }
     fn wait(&self, _timeout_ms: u64) -> bool {
         self.is_signalled()
@@ -46,12 +78,15 @@ struct FakeClear {
     calls: AtomicUsize,
     virt: u64,
     fb_base: u64,
+    /// The fence of the next clear, when the test wants to signal it itself.
+    pending: IrqSafeSpinLock<Option<Arc<FakeFence>>>,
 }
 impl VramClear for FakeClear {
     fn clear(
         &self,
         address: u64,
         bytes: u64,
+        held: Arc<dyn Send + Sync>,
     ) -> Result<Arc<dyn narf_filesystem::DrmFence>, FsError> {
         self.calls.fetch_add(1, Ordering::AcqRel);
         if self.virt != 0 {
@@ -65,7 +100,14 @@ impl VramClear for FakeClear {
                 );
             }
         }
-        Ok(FakeFence::signalled())
+        let pending = self.pending.lock().take();
+        Ok(match pending {
+            Some(fence) => {
+                *fence.held.lock() = Some(held);
+                fence
+            }
+            None => FakeFence::signalled(),
+        })
     }
 }
 
@@ -190,11 +232,13 @@ fn setup(card: u32) -> Fixture {
         calls: AtomicUsize::new(0),
         virt: memory.as_mut_ptr() as u64,
         fb_base: FB_BASE,
+        pending: IrqSafeSpinLock::new(None),
     });
     let hidden_clear = Arc::new(FakeClear {
         calls: AtomicUsize::new(0),
         virt: 0,
         fb_base: HIDDEN_ORIGIN,
+        pending: IrqSafeSpinLock::new(None),
     });
     let _registered = Registered { card };
     register_vram_heap(
@@ -243,8 +287,8 @@ impl Fixture {
 }
 
 /// A NO_CPU_ACCESS buffer goes to the heap's VRAM past the BAR, never to
-/// scarce visible VRAM — and its clear, like a visible buffer's, runs only
-/// when VRAM_CLEARED is set.
+/// scarce visible VRAM, and the engine clears it whether or not the create
+/// asked for VRAM_CLEARED.
 fn no_cpu_access_buffers_land_in_the_hidden_pool() -> TestResult {
     const CARD: u32 = 0x4b01;
     let fx = setup(CARD);
@@ -261,16 +305,18 @@ fn no_cpu_access_buffers_land_in_the_hidden_pool() -> TestResult {
         || plain.gpu() < HIDDEN_ORIGIN
         || fx.hidden.available() != hidden_before - 4096
         || fx.pool.available() != visible_before
-        || fx.hidden_clear.calls.load(Ordering::Acquire) != 0
     {
         return TestResult::Fail("NO_CPU_ACCESS buffer not in the hidden pool");
+    }
+    if fx.hidden_clear.calls.load(Ordering::Acquire) != 1 {
+        return TestResult::Fail("hidden buffer not cleared once");
     }
     let Ok((_, wiped)) = fx.make(vram, no_cpu | cleared) else {
         return TestResult::Fail("VRAM_CLEARED NO_CPU_ACCESS buffer");
     };
     if wiped.system()
         || wiped.gpu() < HIDDEN_ORIGIN
-        || fx.hidden_clear.calls.load(Ordering::Acquire) != 1
+        || fx.hidden_clear.calls.load(Ordering::Acquire) != 2
     {
         return TestResult::Fail("VRAM_CLEARED hidden buffer not cleared once");
     }
@@ -281,10 +327,11 @@ kernel_test_in!(
     no_cpu_access_buffers_land_in_the_hidden_pool
 );
 
-/// Visible VRAM is cleared only when VRAM_CLEARED is set, through the
-/// card's SDMA fill — never a CPU zero on every placement. The uncleared
-/// buffer keeps the pool's previous bytes; the cleared one reads zero.
-fn visible_vram_is_cleared_only_when_asked() -> TestResult {
+/// Visible VRAM is always cleared, through the card's SDMA fill
+/// (amdgpu_gem_create_ioctl sets VRAM_CLEARED for every buffer): a buffer
+/// reads zero whatever its range held, and GEM_OP reports the flag. The CPU
+/// zeroes it on a card without a fill engine.
+fn visible_vram_is_always_cleared() -> TestResult {
     const CARD: u32 = 0x4b02;
     let mut fx = setup(CARD);
     fx.memory.fill(0xab);
@@ -294,25 +341,221 @@ fn visible_vram_is_cleared_only_when_asked() -> TestResult {
         return TestResult::Fail("plain VRAM buffer");
     };
     if plain.system()
-        || fx.visible_clear.calls.load(Ordering::Acquire) != 0
-        || plain.load_u64(0) != Some(0xabab_abab_abab_abab)
+        || fx.visible_clear.calls.load(Ordering::Acquire) != 1
+        || (0..4096).step_by(8).any(|at| plain.load_u64(at) != Some(0))
+        || plain.flags & cleared == 0
     {
-        return TestResult::Fail("plain VRAM buffer was zeroed without VRAM_CLEARED");
+        return TestResult::Fail("plain VRAM buffer was handed out uncleared");
     }
     let Ok((_, wiped)) = fx.make(vram, cleared) else {
         return TestResult::Fail("VRAM_CLEARED buffer");
     };
     if wiped.system()
-        || fx.visible_clear.calls.load(Ordering::Acquire) != 1
+        || fx.visible_clear.calls.load(Ordering::Acquire) != 2
         || wiped.load_u64(0) != Some(0)
     {
         return TestResult::Fail("VRAM_CLEARED buffer was not filled once");
+    }
+    register_vram_clearer(CARD, None);
+    let Ok((_, by_cpu)) = fx.make(vram, 0) else {
+        return TestResult::Fail("VRAM buffer without a fill engine");
+    };
+    if by_cpu.system()
+        || fx.visible_clear.calls.load(Ordering::Acquire) != 2
+        || (0..4096)
+            .step_by(8)
+            .any(|at| by_cpu.load_u64(at) != Some(0))
+    {
+        return TestResult::Fail("VRAM buffer was not zeroed by the CPU");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/amdgpu/render-abi",
-    visible_vram_is_cleared_only_when_asked
+    visible_vram_is_always_cleared
+);
+
+/// A CPU mapping waits for the buffer's clear (ttm_bo_vm_fault_idle): there
+/// is no backing while the clear's KERNEL fence is pending, `prepare` waits
+/// until it signals, and a buffer with none, or with only a job's fence, maps
+/// at once. The dma-buf of the buffer waits the same.
+fn cpu_mappings_wait_for_the_clear() -> TestResult {
+    use core::task::{Context, Waker};
+    const CARD: u32 = 0x4b06;
+    let fx = setup(CARD);
+    let vram = u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM);
+    let clear = FakeFence::new();
+    *fx.visible_clear.pending.lock() = Some(clear.clone());
+    let Ok((handle, object)) = fx.make(vram, 0) else {
+        return TestResult::Fail("VRAM buffer");
+    };
+    let offset = mmap_offset(handle);
+    let Ok(dmabuf) = crate::drm_devfs_bridge::amdgpu_dma_buf_file(object.clone()) else {
+        return TestResult::Fail("dma-buf");
+    };
+    if fx.state.mmap_backing(offset, 4096).err() != Some(FsError::Busy)
+        || dmabuf.mmap_backing(0, 4096).err() != Some(FsError::Busy)
+    {
+        return TestResult::Fail("a buffer was mapped before its clear landed");
+    }
+    // A range past the buffer is the caller's error, pending clear or not.
+    if fx.state.mmap_backing(offset, 8192).err() != Some(FsError::InvalidData) {
+        return TestResult::Fail("a mapping past the buffer is not refused as one");
+    }
+    let (Some(mut wait), Some(mut exported)) = (
+        fx.state.prepare_mmap(offset),
+        dmabuf.prepare_shared_mmap(0, 4096),
+    ) else {
+        return TestResult::Fail("no wait for a pending clear");
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    if wait.as_mut().poll(&mut cx).is_ready() || exported.as_mut().poll(&mut cx).is_ready() {
+        return TestResult::Fail("the wait ended before the clear landed");
+    }
+    clear.signal();
+    if narf_scheduler::block_on_spin(wait) != Ok(())
+        || narf_scheduler::block_on_spin(exported) != Ok(())
+    {
+        return TestResult::Fail("the wait failed after the clear landed");
+    }
+    // A job's own fence is the client's to wait for.
+    let job = FakeFence::new();
+    object
+        .dma_buf()
+        .resv
+        .add_fence(job.clone(), narf_filesystem::dma_buf::DmaResvUsage::Write);
+    if fx.state.prepare_mmap(offset).is_some()
+        || dmabuf.prepare_shared_mmap(0, 4096).is_some()
+        || fx.state.mmap_backing(offset, 4096).is_err()
+        || dmabuf.mmap_backing(0, 4096).is_err()
+    {
+        return TestResult::Fail("a cleared buffer did not map at once");
+    }
+    job.signal();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/render-abi",
+    cpu_mappings_wait_for_the_clear
+);
+
+/// A buffer closed while its clear is still queued leaves its range with the
+/// clear: the pool hands it to nobody else before the clear's fence signals,
+/// and has it back then. So for a visible, a hidden and a dumb buffer.
+fn a_closed_buffers_range_waits_for_its_clear() -> TestResult {
+    const CARD: u32 = 0x4b07;
+    let fx = setup(CARD);
+    let vram = u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM);
+    let no_cpu = u64::from(uapi::AMDGPU_GEM_CREATE_NO_CPU_ACCESS);
+    let visible = || fx.pool.available();
+    let hidden = || fx.hidden.available();
+    let plain = |flags: u64| fx.make(vram, flags).map(|(handle, _)| handle);
+    let dumb = || {
+        fx.state
+            .create_dumb(64, 16, 32)
+            .map(|(handle, _, _)| handle)
+    };
+    let check = |clearer: &FakeClear,
+                 available: &dyn Fn() -> u64,
+                 create: &dyn Fn() -> Result<u32, FsError>|
+     -> Result<(), &'static str> {
+        let address = |handle: u32| {
+            fx.state
+                .get(handle)
+                .and_then(|object| object.placement().vram_address())
+        };
+        let before = available();
+        let clear = FakeFence::new();
+        *clearer.pending.lock() = Some(clear.clone());
+        let first = create().map_err(|_| "create")?;
+        let range = address(first).ok_or("buffer not in VRAM")?;
+        let taken = before - available();
+        if taken == 0 || !fx.state.remove(first) {
+            return Err("close");
+        }
+        if available() != before - taken {
+            return Err("a range was free again before its clear landed");
+        }
+        // The next buffer, whose own clear lands at once, goes elsewhere.
+        let second = create().map_err(|_| "second create")?;
+        if address(second).is_none_or(|at| at == range) || !fx.state.remove(second) {
+            return Err("a range was handed out before its clear landed");
+        }
+        if available() != before - taken {
+            return Err("a cleared buffer's range did not return");
+        }
+        clear.signal();
+        if available() != before {
+            return Err("a range did not return after its clear landed");
+        }
+        Ok(())
+    };
+    for checked in [
+        check(&fx.visible_clear, &visible, &|| plain(0)),
+        check(&fx.hidden_clear, &hidden, &|| plain(no_cpu)),
+        check(&fx.visible_clear, &visible, &dumb),
+    ] {
+        if let Err(why) = checked {
+            return TestResult::Fail(why);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/render-abi",
+    a_closed_buffers_range_waits_for_its_clear
+);
+
+/// A buffer whose clear was given up is ENODEV to map, however long after,
+/// and so is VRAM of a lost card. System memory still maps then.
+fn an_abandoned_clear_or_a_lost_card_maps_no_vram() -> TestResult {
+    const CARD: u32 = 0x4b08;
+    let fx = setup(CARD);
+    let vram = u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM);
+    let gtt = u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT);
+    let clear = FakeFence::new();
+    *fx.visible_clear.pending.lock() = Some(clear.clone());
+    let (Ok((handle, object)), Ok((cleared, _)), Ok((system, _))) =
+        (fx.make(vram, 0), fx.make(vram, 0), fx.make(gtt, 0))
+    else {
+        return TestResult::Fail("buffers");
+    };
+    let map = |handle: u32| fx.state.mmap_backing(mmap_offset(handle), 4096).err();
+    let Some(wait) = fx.state.prepare_mmap(mmap_offset(handle)) else {
+        return TestResult::Fail("no wait for a pending clear");
+    };
+    clear.fail();
+    if narf_scheduler::block_on_spin(wait) != Ok(()) || map(handle) != Some(FsError::NoDevice) {
+        return TestResult::Fail("a buffer whose clear was given up was mapped");
+    }
+    // A later fence takes the clear's off the reservation; the buffer is no
+    // cleaner for it.
+    object.dma_buf().resv.add_fence(
+        FakeFence::signalled(),
+        narf_filesystem::dma_buf::DmaResvUsage::Kernel,
+    );
+    if map(handle) != Some(FsError::NoDevice) || map(cleared).is_some() || map(system).is_some() {
+        return TestResult::Fail("the wrong buffers map after an abandoned clear");
+    }
+    // One given up while the mapping looks at it is seen as well.
+    let late = FakeFence::new();
+    *fx.visible_clear.pending.lock() = Some(late.clone());
+    let Ok((given_up, _)) = fx.make(vram, 0) else {
+        return TestResult::Fail("buffer with a late clear");
+    };
+    late.fail_next.store(true, Ordering::Release);
+    if map(given_up) != Some(FsError::NoDevice) {
+        return TestResult::Fail("a clear given up during the mapping was missed");
+    }
+    mark_placement_lost(CARD);
+    if map(cleared) != Some(FsError::NoDevice) || map(system).is_some() {
+        return TestResult::Fail("a lost card's mappings");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/render-abi",
+    an_abandoned_clear_or_a_lost_card_maps_no_vram
 );
 
 /// A visible VRAM buffer demotes to GTT and promotes back through the

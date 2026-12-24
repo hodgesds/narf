@@ -2,15 +2,19 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! USB Attached SCSI (UAS / UASP) — detection + streams negotiation.
+//! USB Attached SCSI (UAS / UASP) — detection, streams
+//! negotiation, and the Information Unit codecs (#833).
 //!
-//! Slice 1 of #833. This module identifies UAS interfaces in a
-//! Configuration Descriptor blob and negotiates the bulk-stream count
-//! the host controller and the device can both support. It does NOT
-//! move SCSI commands: the Command/Status Information Units, the
-//! tag↔stream-ID queueing, and the attach-cascade wiring are slice 2.
-//! Until then the attach cascade stays BOT-only, so a UAS device keeps
-//! working through its BOT alternate setting — just without queueing.
+//! This module identifies UAS interfaces in a Configuration
+//! Descriptor blob, negotiates the bulk-stream count the host
+//! controller and the device can both support, and encodes/decodes
+//! the Command / Sense / Response / Task Management IUs (the tag
+//! is the stream ID). The live queued transport that moves SCSI
+//! commands over the four pipes is
+//! [`crate::uas_transport`]; the attach cascade binds UAS first
+//! and falls back to the BOT alternate setting when negotiation
+//! or the UAS bind fails, so a UAS device keeps working either
+//! way — with queueing when streams negotiate.
 //!
 //! ## References
 //!
@@ -65,7 +69,7 @@
 //!   be 4, so an extra endpoint in the alternate setting is ignored
 //!   rather than fatal. The four pipes are what the transport needs.
 
-use crate::xhci::{cap, EndpointConfig, EndpointKind};
+use crate::xhci::{cap, EndpointConfig, EndpointKind, SsCompanion};
 
 /// Interface class for USB Mass Storage (USB 2.0 §9.6.5;
 /// Linux `USB_CLASS_MASS_STORAGE`).
@@ -170,14 +174,16 @@ pub const fn device_max_streams(bm_attributes: u8) -> u32 {
     }
 }
 
-/// Negotiated usable stream count: the most the host controller, the
+/// Negotiated stream-array size: the most the host controller, the
 /// device, and the request can all agree on, rounded down to a power
-/// of two. Returns `None` when fewer than two streams survive — stream
-/// ID 0 is reserved, so a single usable stream cannot carry a tag
-/// (Linux bulk-streams: do not request fewer than two streams).
+/// of two. The count is the Primary Stream Array size (Linux
+/// `num_streams`): it includes reserved stream ID 0, so usable tags
+/// are `1..count` and a count of 2 would queue exactly one command
+/// — no queueing at all. Returns `None` below 4 (three usable
+/// tags: at least two commands plus the task-management tag).
 pub fn negotiate_stream_count(hc_max: u32, dev_max: u32, requested: u32) -> Option<u32> {
     let min = hc_max.min(dev_max).min(requested);
-    if min < 2 {
+    if min < 4 {
         return None;
     }
     // Largest power of two <= min.
@@ -187,12 +193,13 @@ pub fn negotiate_stream_count(hc_max: u32, dev_max: u32, requested: u32) -> Opti
 /// Endpoint Context `MaxPStreams` value for a negotiated stream count
 /// (xHCI 1.2 §6.2.3 Table 6-8: the Primary Stream Array holds
 /// `2^(MaxPStreams+1)` entries, so `MaxPStreams = log2(count) - 1`).
-/// `None` unless `count` is a power of two in `2..=65536`
-/// (`MaxPStreams` is only valid at 1..=15). The caller must pass a
+/// `None` unless `count` is a power of two in `4..=65536`
+/// (`MaxPStreams` 0 means *no streams*, so a 2-entry array cannot
+/// be encoded; valid values are 1..=15). The caller must pass a
 /// count already clamped to the host controller's `MaxPSASize`, so
 /// the result never exceeds what the HC advertises.
 pub const fn max_pstreams_encode(stream_count: u32) -> Option<u8> {
-    if !stream_count.is_power_of_two() || stream_count < 2 {
+    if !stream_count.is_power_of_two() || stream_count < 4 {
         return None;
     }
     let exponent = stream_count.trailing_zeros();
@@ -205,10 +212,18 @@ pub const fn max_pstreams_encode(stream_count: u32) -> Option<u8> {
 /// The negotiated stream configuration for a [`UasEndpointSet`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct UasStreams {
-    /// Usable stream IDs are 1..=`count` (stream 0 is reserved).
+    /// Primary Stream Array size, including reserved stream 0:
+    /// usable stream IDs (UAS tags) are `1..count`.
     pub count: u32,
     /// Endpoint Context `MaxPStreams` value for `count`.
     pub max_pstreams: u8,
+}
+
+impl UasStreams {
+    /// Usable tags: `count - 1` (stream 0 is reserved).
+    pub const fn usable_tags(&self) -> u32 {
+        self.count - 1
+    }
 }
 
 /// Negotiate streams for a detected UAS setting against the host
@@ -241,14 +256,13 @@ pub fn negotiate_streams(
 
 /// Binding preference: `Some((set, streams))` when the configuration
 /// blob carries a complete UAS alternate setting *and* the host
-/// controller and the device can negotiate at least two streams for
-/// it, `None` otherwise. `None` means "stay on BOT" — the current
-/// attach behaviour — never "fail the bind". The attach cascade does
-/// not call this yet: slice 2 wires it in alongside the Command /
-/// Status IU transport, which is what makes a UAS bind usable.
-/// `requested` is the stream count to ask for; pass
-/// [`UAS_REQUESTED_STREAMS`] (Linux's 256) unless a caller has a
-/// reason to ask for fewer.
+/// controller and the device can negotiate a usable stream array
+/// for it, `None` otherwise. `None` means "stay on BOT", never
+/// "fail the bind": the MSC attach tries UAS first and falls back
+/// to the BOT alternate setting on any UAS bind failure.
+/// `requested` is the stream-array size to ask for; the attach
+/// path caps it at 32 entries (31 tags) to bound the per-stream
+/// ring/DMA allocation.
 pub fn prefer_uas(
     cfg: &[u8],
     max_psa_size: u8,
@@ -337,6 +351,8 @@ pub fn find_uas_endpoints(cfg: &[u8]) -> Result<UasEndpointSet, UasError> {
                             max_packet: mps,
                             kind,
                             interval: 0,
+
+                            companion: None,
                         },
                         max_streams: 0,
                         pipe_usage_seen: false,
@@ -359,8 +375,15 @@ pub fn find_uas_endpoints(cfg: &[u8]) -> Result<UasEndpointSet, UasError> {
                     }
                     if let Some(p) = pending.as_mut() {
                         p.max_streams = device_max_streams(cfg[i + 3]);
+                        // Retain the companion itself: configure
+                        // needs bMaxBurst for the Endpoint Context,
+                        // in whichever descriptor order it arrived.
+                        p.ep.companion = SsCompanion::parse(&cfg[i..i + len]);
                         if let Some(slot) = p.bound_slot {
                             pipe_streams[slot] = p.max_streams;
+                            if let Some(pipe) = pipes[slot].as_mut() {
+                                pipe.companion = p.ep.companion;
+                            }
                         }
                     }
                 }
@@ -454,6 +477,245 @@ fn finish_uas(
             max_streams: pipe_streams,
         }),
         _ => Err(UasError::EndpointsMissing),
+    }
+}
+
+// ── Information Units (#833) ────────────────────────────────────
+//
+// Wire layouts per T10 UAS / UASP rev 1.0 as mirrored by Linux
+// `drivers/usb/storage/uas.c` (`struct iu`, `struct command_iu`,
+// `struct sense_iu`, `struct response_iu`, `struct task_mgmt_iu`):
+// every IU starts with iu_id, a reserved byte, and the big-endian
+// 16-bit tag. The tag is the stream ID on the status/data pipes
+// (1-based; stream 0 is reserved), which is why the allocator below
+// never hands out 0 and caps at the negotiated stream count.
+
+/// Command IU id (host → device, command pipe).
+pub const IU_ID_COMMAND: u8 = 0x01;
+/// Sense IU id (device → host, status pipe): SCSI status + sense.
+pub const IU_ID_SENSE: u8 = 0x03;
+/// Response IU id (device → host, status pipe): task-mgmt response.
+pub const IU_ID_RESPONSE: u8 = 0x04;
+/// Task Management IU id (host → device, command pipe).
+pub const IU_ID_TASK_MGMT: u8 = 0x05;
+/// Read Ready IU id: device is ready to send read data.
+pub const IU_ID_READ_READY: u8 = 0x06;
+/// Write Ready IU id: device is ready to receive write data.
+pub const IU_ID_WRITE_READY: u8 = 0x07;
+
+/// Fixed Command IU size with a 16-byte CDB; longer CDBs extend it
+/// by `add_cdb_len` 4-byte units.
+pub const COMMAND_IU_LEN: usize = 32;
+/// Fixed Sense IU size before the sense data itself.
+pub const SENSE_IU_HEADER_LEN: usize = 16;
+
+/// Task management functions (UAS task-mgmt IU byte 4; Linux
+/// `TMF_ABORT_TASK` and friends in uas.c).
+pub const TMF_ABORT_TASK: u8 = 0x01;
+pub const TMF_ABORT_TASK_SET: u8 = 0x02;
+pub const TMF_CLEAR_TASK_SET: u8 = 0x04;
+pub const TMF_LOGICAL_UNIT_RESET: u8 = 0x08;
+pub const TMF_I_T_NEXUS_RESET: u8 = 0x10;
+pub const TMF_CLEAR_ACA: u8 = 0x40;
+pub const TMF_QUERY_TASK: u8 = 0x80;
+
+/// Response codes in a Response IU (Linux `RC_TMF_COMPLETE` etc.).
+pub const RC_TMF_COMPLETE: u8 = 0x00;
+pub const RC_INVALID_INFO_UNIT: u8 = 0x02;
+pub const RC_TMF_NOT_SUPPORTED: u8 = 0x04;
+pub const RC_TMF_FAILED: u8 = 0x05;
+pub const RC_TMF_SUCCEEDED: u8 = 0x08;
+pub const RC_INCORRECT_LOGICAL_UNIT_NUMBER: u8 = 0x09;
+
+/// Encode a Command IU for `tag`/`lun`/`cdb` into `out`, returning
+/// the IU length. CDBs up to 16 bytes fit the fixed 32-byte IU;
+/// longer CDBs set `add_cdb_len` (extra length in 4-byte units,
+/// rounded up, zero-padded) exactly as Linux `uas_submit_urb` does.
+/// `None` for tag 0 (reserved stream), an empty CDB, or a short
+/// output buffer — the caller keeps the command on BOT rather than
+/// emit a malformed IU.
+pub fn encode_command_iu(tag: u16, lun: u64, cdb: &[u8], out: &mut [u8]) -> Option<usize> {
+    if tag == 0 || cdb.is_empty() {
+        return None;
+    }
+    let add_cdb_len = cdb.len().saturating_sub(16).div_ceil(4);
+    if add_cdb_len > u8::MAX as usize {
+        return None;
+    }
+    let total = COMMAND_IU_LEN + add_cdb_len * 4;
+    let buf = out.get_mut(..total)?;
+    buf.fill(0);
+    buf[0] = IU_ID_COMMAND;
+    buf[2..4].copy_from_slice(&tag.to_be_bytes());
+    // Byte 4: priority (bits 7:5) + task attribute (bits 2:0);
+    // simple task, default priority, as Linux sends.
+    buf[4] = 0;
+    buf[6] = add_cdb_len as u8;
+    buf[8..16].copy_from_slice(&lun.to_be_bytes());
+    buf[16..16 + cdb.len()].copy_from_slice(cdb);
+    Some(total)
+}
+
+/// Encode a Task Management IU (16 bytes) for `function` against
+/// `task_tag` (0 for set-wide functions) on `lun`.
+pub fn encode_task_mgmt_iu(
+    tag: u16,
+    function: u8,
+    task_tag: u16,
+    lun: u64,
+    out: &mut [u8],
+) -> Option<usize> {
+    if tag == 0 {
+        return None;
+    }
+    let buf = out.get_mut(..16)?;
+    buf.fill(0);
+    buf[0] = IU_ID_TASK_MGMT;
+    buf[2..4].copy_from_slice(&tag.to_be_bytes());
+    buf[4] = function;
+    buf[6..8].copy_from_slice(&task_tag.to_be_bytes());
+    buf[8..16].copy_from_slice(&lun.to_be_bytes());
+    Some(16)
+}
+
+/// A decoded status-pipe IU.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum StatusIu {
+    /// SCSI completion: status byte plus sense-data length; the
+    /// sense bytes follow the 16-byte header in the same transfer.
+    Sense {
+        tag: u16,
+        status: u8,
+        sense_len: u16,
+    },
+    /// Task-management response.
+    Response { tag: u16, response_code: u8 },
+    /// Device ready to send read data for `tag`.
+    ReadReady { tag: u16 },
+    /// Device ready to receive write data for `tag`.
+    WriteReady { tag: u16 },
+}
+
+impl StatusIu {
+    pub const fn tag(&self) -> u16 {
+        match *self {
+            StatusIu::Sense { tag, .. }
+            | StatusIu::Response { tag, .. }
+            | StatusIu::ReadReady { tag }
+            | StatusIu::WriteReady { tag } => tag,
+        }
+    }
+}
+
+/// Decode one status-pipe IU. `None` for a truncated IU, tag 0, or
+/// an iu_id that does not belong on the status pipe (command and
+/// task-mgmt IUs arriving here are a lying device, not a status).
+pub fn decode_status_iu(buf: &[u8]) -> Option<StatusIu> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let tag = u16::from_be_bytes([buf[2], buf[3]]);
+    if tag == 0 {
+        return None;
+    }
+    match buf[0] {
+        IU_ID_SENSE => {
+            if buf.len() < SENSE_IU_HEADER_LEN {
+                return None;
+            }
+            // Bytes 4..6 status qualifier, 6 status, 7..14 reserved,
+            // 14..16 sense length (big-endian).
+            let sense_len = u16::from_be_bytes([buf[14], buf[15]]);
+            if buf.len() < SENSE_IU_HEADER_LEN + sense_len as usize {
+                return None;
+            }
+            Some(StatusIu::Sense {
+                tag,
+                status: buf[6],
+                sense_len,
+            })
+        }
+        IU_ID_RESPONSE => {
+            if buf.len() < 8 {
+                return None;
+            }
+            Some(StatusIu::Response {
+                tag,
+                response_code: buf[7],
+            })
+        }
+        IU_ID_READ_READY => Some(StatusIu::ReadReady { tag }),
+        IU_ID_WRITE_READY => Some(StatusIu::WriteReady { tag }),
+        _ => None,
+    }
+}
+
+/// Tag allocator: tags are stream IDs, so the usable set is
+/// `1..=stream_count` (capped at [`UAS_REQUESTED_STREAMS`], the
+/// 256-tag ceiling Linux asks for). Lowest-free allocation keeps
+/// the in-flight set dense; freeing an unallocated or out-of-range
+/// tag is a no-op the caller can treat as a device lie already
+/// handled by dropping the IU.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TagAllocator {
+    stream_count: u16,
+    in_use: [u64; 4],
+}
+
+impl TagAllocator {
+    /// `None` unless `stream_count` is in `2..=256` (a negotiated
+    /// count below two cannot carry a tag; see
+    /// [`negotiate_stream_count`]).
+    pub fn new(stream_count: u32) -> Option<Self> {
+        if !(2..=UAS_REQUESTED_STREAMS).contains(&stream_count) {
+            return None;
+        }
+        Some(Self {
+            stream_count: stream_count as u16,
+            in_use: [0; 4],
+        })
+    }
+
+    pub const fn stream_count(&self) -> u16 {
+        self.stream_count
+    }
+
+    pub fn alloc(&mut self) -> Option<u16> {
+        for tag in 1..=self.stream_count {
+            if !self.is_in_use(tag) {
+                self.set(tag, true);
+                return Some(tag);
+            }
+        }
+        None
+    }
+
+    pub fn free(&mut self, tag: u16) {
+        if (1..=self.stream_count).contains(&tag) {
+            self.set(tag, false);
+        }
+    }
+
+    pub fn is_in_use(&self, tag: u16) -> bool {
+        if !(1..=self.stream_count).contains(&tag) {
+            return false;
+        }
+        let bit = u32::from(tag - 1);
+        self.in_use[(bit / 64) as usize] & (1u64 << (bit % 64)) != 0
+    }
+
+    pub fn in_flight(&self) -> u32 {
+        self.in_use.iter().map(|w| w.count_ones()).sum()
+    }
+
+    fn set(&mut self, tag: u16, used: bool) {
+        let bit = u32::from(tag - 1);
+        let word = &mut self.in_use[(bit / 64) as usize];
+        if used {
+            *word |= 1u64 << (bit % 64);
+        } else {
+            *word &= !(1u64 << (bit % 64));
+        }
     }
 }
 
@@ -788,13 +1050,14 @@ mod tests {
         assert_eq!(negotiate_stream_count(65536, 32, 16), Some(16));
         assert_eq!(negotiate_stream_count(65536, 32, 20), Some(16));
         assert_eq!(negotiate_stream_count(4, 4, 4), Some(4));
-        assert_eq!(negotiate_stream_count(3, 3, 3), Some(2));
+        assert_eq!(negotiate_stream_count(3, 3, 3), None);
+        assert_eq!(negotiate_stream_count(2, 32, 256), None);
         assert_eq!(negotiate_stream_count(0, 32, 256), None);
         assert_eq!(negotiate_stream_count(65536, 0, 256), None);
         assert_eq!(negotiate_stream_count(65536, 1, 256), None);
         assert_eq!(negotiate_stream_count(65536, 32, 1), None);
         // MaxPStreams encode: PSA entries 2^(v+1) = count.
-        assert_eq!(max_pstreams_encode(2), Some(0));
+        assert_eq!(max_pstreams_encode(2), None);
         assert_eq!(max_pstreams_encode(4), Some(1));
         assert_eq!(max_pstreams_encode(32), Some(4));
         assert_eq!(max_pstreams_encode(65536), Some(15));
@@ -864,5 +1127,272 @@ mod tests {
         // (SuperSpeed UAS without streams is not attempted; the
         // device keeps its BOT path if it has one).
         assert_eq!(prefer_uas(&uas_only_blob(), 5, UAS_REQUESTED_STREAMS), None);
+    }
+
+    #[test]
+    fn command_iu_layout_is_byte_exact() {
+        let mut buf = [0xffu8; 64];
+        let cdb = [0x28, 0, 0, 0, 0x10, 0, 0, 0, 8, 0]; // READ(10)
+        let len = encode_command_iu(0x0102, 3, &cdb, &mut buf).expect("encode");
+        assert_eq!(len, COMMAND_IU_LEN);
+        assert_eq!(buf[0], IU_ID_COMMAND);
+        assert_eq!(&buf[2..4], &[0x01, 0x02]); // tag, big-endian
+        assert_eq!(buf[6], 0); // add_cdb_len
+        assert_eq!(&buf[8..16], &3u64.to_be_bytes()); // LUN
+        assert_eq!(&buf[16..26], &cdb);
+        assert!(buf[26..32].iter().all(|&b| b == 0)); // CDB padding
+                                                      // Tag 0 is the reserved stream; empty CDB and short buffers refuse.
+        assert_eq!(encode_command_iu(0, 0, &cdb, &mut buf), None);
+        assert_eq!(encode_command_iu(1, 0, &[], &mut buf), None);
+        assert_eq!(encode_command_iu(1, 0, &cdb, &mut buf[..16]), None);
+    }
+
+    #[test]
+    fn command_iu_long_cdb_extends_by_four_byte_units() {
+        let mut buf = [0u8; 64];
+        let cdb = [0xaau8; 20];
+        let len = encode_command_iu(7, 0, &cdb, &mut buf).expect("encode");
+        assert_eq!(len, 36);
+        assert_eq!(buf[6], 1); // (20-16) rounded up to one 4-byte unit
+        assert_eq!(&buf[16..36], &cdb);
+        let cdb = [0xbbu8; 17];
+        let len = encode_command_iu(7, 0, &cdb, &mut buf).expect("encode");
+        assert_eq!(len, 36); // 1 extra byte still costs a whole unit
+        assert_eq!(buf[6], 1);
+        assert!(buf[33..36].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn status_iu_decode_covers_the_status_pipe() {
+        let mut sense = [0u8; 16 + 18];
+        sense[0] = IU_ID_SENSE;
+        sense[2..4].copy_from_slice(&9u16.to_be_bytes());
+        sense[6] = 0x02; // CHECK CONDITION
+        sense[14..16].copy_from_slice(&18u16.to_be_bytes());
+        assert_eq!(
+            decode_status_iu(&sense),
+            Some(StatusIu::Sense {
+                tag: 9,
+                status: 0x02,
+                sense_len: 18,
+            })
+        );
+        // Truncated sense data is a lying device, not a completion.
+        assert_eq!(decode_status_iu(&sense[..20]), None);
+
+        let resp = [IU_ID_RESPONSE, 0, 0, 5, 0, 0, 0, RC_TMF_SUCCEEDED];
+        assert_eq!(
+            decode_status_iu(&resp),
+            Some(StatusIu::Response {
+                tag: 5,
+                response_code: RC_TMF_SUCCEEDED,
+            })
+        );
+        assert_eq!(
+            decode_status_iu(&[IU_ID_READ_READY, 0, 0, 5]),
+            Some(StatusIu::ReadReady { tag: 5 })
+        );
+        assert_eq!(
+            decode_status_iu(&[IU_ID_WRITE_READY, 0, 0, 5]),
+            Some(StatusIu::WriteReady { tag: 5 })
+        );
+        // Command IUs and tag 0 never belong on the status pipe.
+        assert_eq!(decode_status_iu(&[IU_ID_COMMAND, 0, 0, 5]), None);
+        assert_eq!(decode_status_iu(&[IU_ID_READ_READY, 0, 0, 0]), None);
+        assert_eq!(decode_status_iu(&[IU_ID_READ_READY, 0]), None);
+    }
+
+    #[test]
+    fn task_mgmt_iu_layout_and_tag_allocator() {
+        let mut buf = [0xffu8; 16];
+        let len = encode_task_mgmt_iu(4, TMF_ABORT_TASK, 9, 2, &mut buf).expect("encode");
+        assert_eq!(len, 16);
+        assert_eq!(buf[0], IU_ID_TASK_MGMT);
+        assert_eq!(&buf[2..4], &[0, 4]);
+        assert_eq!(buf[4], TMF_ABORT_TASK);
+        assert_eq!(&buf[6..8], &[0, 9]); // task tag
+        assert_eq!(&buf[8..16], &2u64.to_be_bytes());
+
+        assert!(TagAllocator::new(1).is_none());
+        assert!(TagAllocator::new(257).is_none());
+        let mut tags = TagAllocator::new(4).expect("allocator");
+        assert_eq!(tags.alloc(), Some(1));
+        assert_eq!(tags.alloc(), Some(2));
+        assert_eq!(tags.alloc(), Some(3));
+        tags.free(2);
+        assert_eq!(tags.alloc(), Some(2)); // lowest free wins
+        assert_eq!(tags.alloc(), Some(4));
+        assert_eq!(tags.alloc(), None); // queue full at stream count
+        assert_eq!(tags.in_flight(), 4);
+        tags.free(0); // reserved stream: no-op
+        tags.free(99); // out of range: no-op
+        assert_eq!(tags.in_flight(), 4);
+        tags.free(4);
+        assert!(!tags.is_in_use(4));
+        assert_eq!(tags.alloc(), Some(4));
+    }
+}
+
+// ── SCSI sense-data parsing (Sense IU payload) ───────────────────
+
+/// Decoded SCSI sense data: the fields the block layer needs to
+/// classify a CHECK CONDITION completion (SPC sense formats).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SenseInfo {
+    pub sense_key: u8,
+    pub asc: u8,
+    pub ascq: u8,
+    /// Fixed-format information field (valid when the VALID bit
+    /// was set); `None` for descriptor format / invalid field.
+    pub information: Option<u32>,
+    /// Deferred error (0x71/0x73) rather than current (0x70/0x72).
+    pub deferred: bool,
+}
+
+/// Parse sense data from a Sense IU payload. Returns `None` on a
+/// truncated buffer or an unknown response code — never guesses.
+pub fn parse_sense_data(buf: &[u8]) -> Option<SenseInfo> {
+    match *buf.first()? & 0x7f {
+        // Fixed format: key at byte 2 low nibble, information at
+        // 3..7 (VALID = byte 0 bit 7), ASC/ASCQ at 12/13.
+        code @ (0x70 | 0x71) => {
+            if buf.len() < 14 {
+                return None;
+            }
+            Some(SenseInfo {
+                sense_key: buf[2] & 0x0f,
+                asc: buf[12],
+                ascq: buf[13],
+                information: (buf[0] & 0x80 != 0)
+                    .then(|| u32::from_be_bytes([buf[3], buf[4], buf[5], buf[6]])),
+                deferred: code == 0x71,
+            })
+        }
+        // Descriptor format: key at byte 1, ASC/ASCQ at 2/3.
+        code @ (0x72 | 0x73) => {
+            if buf.len() < 4 {
+                return None;
+            }
+            Some(SenseInfo {
+                sense_key: buf[1] & 0x0f,
+                asc: buf[2],
+                ascq: buf[3],
+                information: None,
+                deferred: code == 0x73,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod sense_parse_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_and_descriptor_sense_parse() {
+        let mut fixed = [0u8; 18];
+        fixed[0] = 0xf0; // VALID + current fixed format
+        fixed[2] = 0x05; // ILLEGAL REQUEST
+        fixed[3..7].copy_from_slice(&0x1234u32.to_be_bytes());
+        fixed[12] = 0x20; // INVALID COMMAND OPERATION CODE
+        let info = parse_sense_data(&fixed).expect("fixed sense");
+        assert_eq!((info.sense_key, info.asc, info.ascq), (0x05, 0x20, 0x00));
+        assert_eq!(info.information, Some(0x1234));
+        assert!(!info.deferred);
+
+        let desc = [0x73u8, 0x02, 0x3a, 0x00, 0x00];
+        let info = parse_sense_data(&desc).expect("descriptor sense");
+        assert_eq!((info.sense_key, info.asc), (0x02, 0x3a));
+        assert!(info.deferred && info.information.is_none());
+
+        assert_eq!(parse_sense_data(&[0x70, 0x00]), None);
+        assert_eq!(parse_sense_data(&[0x7f; 18]), None);
+        assert_eq!(parse_sense_data(&[]), None);
+    }
+}
+
+// ── Ready IU + task-mgmt response class (#833) ───────────────────
+
+/// A READ READY / WRITE READY IU: the device asking the host to
+/// move data for `tag` on the data pipe. Fixed 8-byte layout
+/// (IU id, reserved, big-endian tag, reserved).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ReadyIu {
+    pub write: bool,
+    pub tag: u16,
+}
+
+pub fn decode_ready_iu(buf: &[u8]) -> Option<ReadyIu> {
+    if buf.len() < 8 {
+        return None;
+    }
+    let write = match buf[0] {
+        IU_ID_READ_READY => false,
+        IU_ID_WRITE_READY => true,
+        _ => return None,
+    };
+    Some(ReadyIu {
+        write,
+        tag: u16::from_be_bytes([buf[2], buf[3]]),
+    })
+}
+
+/// What a task-management Response IU code means for the waiter:
+/// only `Complete`/`Succeeded` release the tag as done; the rest
+/// keep the error visible instead of collapsing to success.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TmfOutcome {
+    Complete,
+    Rejected,
+    Failed,
+}
+
+pub fn classify_tmf_response(code: u8) -> Option<TmfOutcome> {
+    Some(match code {
+        RC_TMF_COMPLETE | RC_TMF_SUCCEEDED => TmfOutcome::Complete,
+        RC_INVALID_INFO_UNIT | RC_TMF_NOT_SUPPORTED | RC_INCORRECT_LOGICAL_UNIT_NUMBER => {
+            TmfOutcome::Rejected
+        }
+        RC_TMF_FAILED => TmfOutcome::Failed,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod uas_ready_iu_tests {
+    use super::*;
+
+    #[test]
+    fn ready_iu_and_tmf_classification() {
+        let read = [IU_ID_READ_READY, 0, 0x12, 0x34, 0, 0, 0, 0];
+        assert_eq!(
+            decode_ready_iu(&read),
+            Some(ReadyIu {
+                write: false,
+                tag: 0x1234
+            })
+        );
+        let write = [IU_ID_WRITE_READY, 0, 0, 7, 0, 0, 0, 0];
+        assert_eq!(
+            decode_ready_iu(&write).map(|r| (r.write, r.tag)),
+            Some((true, 7))
+        );
+        assert_eq!(decode_ready_iu(&read[..4]), None);
+        assert_eq!(decode_ready_iu(&[IU_ID_COMMAND; 8]), None);
+
+        assert_eq!(
+            classify_tmf_response(RC_TMF_COMPLETE),
+            Some(TmfOutcome::Complete)
+        );
+        assert_eq!(
+            classify_tmf_response(RC_TMF_NOT_SUPPORTED),
+            Some(TmfOutcome::Rejected)
+        );
+        assert_eq!(
+            classify_tmf_response(RC_TMF_FAILED),
+            Some(TmfOutcome::Failed)
+        );
+        assert_eq!(classify_tmf_response(0x7f), None);
     }
 }

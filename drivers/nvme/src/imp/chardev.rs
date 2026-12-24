@@ -42,10 +42,20 @@ pub const NVME_IOCTL_ID: u32 = 0x0000_4E40;
 pub const NVME_IOCTL_ADMIN_CMD: u32 = 0xC048_4E41;
 /// `_IOWR('N', 0x43, struct nvme_passthru_cmd)` — I/O command passthrough.
 pub const NVME_IOCTL_IO_CMD: u32 = 0xC048_4E43;
+/// `_IOW('N', 0x42, struct nvme_user_io)` (48-byte struct).
+pub const NVME_IOCTL_SUBMIT_IO: u32 = 0x4030_4E42;
 /// `_IOWR('N', 0x47, struct nvme_passthru_cmd64)` (80-byte struct, u64 result).
 pub const NVME_IOCTL_ADMIN64_CMD: u32 = 0xC050_4E47;
 /// `_IOWR('N', 0x48, struct nvme_passthru_cmd64)` — 64-bit I/O passthrough.
 pub const NVME_IOCTL_IO64_CMD: u32 = 0xC050_4E48;
+/// `_IO('N', 0x44)` — reset the controller (Linux `nvme_reset_ctrl`).
+pub const NVME_IOCTL_RESET: u32 = 0x0000_4E44;
+/// `_IO('N', 0x45)` — subsystem reset. Fabrics only in Linux
+/// (`nvme_subsys_reset` needs a subsystem with a reset path); a
+/// PCIe controller has none, so this stays refused.
+pub const NVME_IOCTL_SUBSYS_RESET: u32 = 0x0000_4E45;
+/// `_IO('N', 0x46)` — rescan namespaces (Linux `nvme_rescan_ctrl`).
+pub const NVME_IOCTL_RESCAN: u32 = 0x0000_4E46;
 
 /// `sizeof(struct nvme_passthru_cmd)`.
 const PASSTHRU_CMD_LEN: usize = 72;
@@ -60,6 +70,127 @@ const RESULT_OFF_64: usize = 72;
 /// cap in [`crate::Controller::admin_passthrough`]; anything larger is
 /// rejected with `EINVAL` rather than attempted.
 const MAX_PASSTHRU_DATA: u32 = 2 * 1024 * 1024;
+
+const CAP_SYS_ADMIN: u32 = 21;
+
+// ── who may send which command (`nvme_cmd_allowed`) ───────────────────
+
+/// Commands Supported and Effects log entry (`NVME_CMD_EFFECTS_*`,
+/// include/linux/nvme.h): the controller supports the command.
+pub(super) const EFFECTS_CSUPP: u32 = 1 << 0;
+/// The command may change the contents of logical blocks.
+pub(super) const EFFECTS_LBCC: u32 = 1 << 1;
+/// Submission and execution restrictions.
+pub(super) const EFFECTS_CSE_MASK: u32 = 0x7 << 16;
+/// The command takes a UUID index.
+const EFFECTS_UUID_SEL: u32 = 1 << 19;
+/// What the command reaches (namespace, controller, ...).
+const EFFECTS_SCOPE_MASK: u32 = 0xfff << 20;
+
+/// `nvme_fabrics_command`; `nvme_cmd_vendor_start` is the next opcode.
+const OPC_FABRICS: u8 = 0x7f;
+
+/// Whether an I/O command is open to a caller without `CAP_SYS_ADMIN`
+/// (Linux `nvme_cmd_allowed` for a namespace): the controller lists it as
+/// supported, it has no effect beyond the contents of blocks, and one that
+/// changes them or sends data to the controller needs a descriptor open for
+/// writing. `effects` is [`super::Controller::io_command_effects`].
+pub(super) fn io_cmd_unprivileged(opcode: u8, effects: u32, open_for_write: bool) -> bool {
+    const HARMLESS: u32 = EFFECTS_CSUPP | EFFECTS_LBCC | EFFECTS_UUID_SEL | EFFECTS_SCOPE_MASK;
+    opcode < OPC_FABRICS
+        && effects & EFFECTS_CSUPP != 0
+        && effects & !HARMLESS == 0
+        && (open_for_write || (opcode & 1 == 0 && effects & EFFECTS_LBCC == 0))
+}
+
+/// Whether an admin command is open to a caller without `CAP_SYS_ADMIN`
+/// (Linux `nvme_cmd_allowed` without a namespace): only the Identify pages
+/// needed to build I/O commands.
+pub(super) fn admin_cmd_unprivileged(opcode: u8, cdw10: u32) -> bool {
+    // CNS: namespace, controller, and their command-set specific and
+    // independent forms.
+    opcode == super::admin::OPC_IDENTIFY && matches!(cdw10 as u8, 0x00 | 0x01 | 0x05 | 0x06 | 0x08)
+}
+
+/// Whether an admin command is a Set Features of a feature the driver manages
+/// itself, which userspace may not change whatever its privilege (Linux
+/// `nvme_admin_cmd_allowed`).
+pub(super) fn sets_driver_feature(opcode: u8, cdw10: u32) -> bool {
+    // FID: Number of Queues, Autonomous Power State Transition, Host Memory
+    // Buffer, Keep Alive Timer (fabrics only in Linux), Host Behavior Support.
+    opcode == super::admin::OPC_SET_FEATURES
+        && matches!(cdw10 as u8, 0x07 | 0x0c | 0x0d | 0x0f | 0x16)
+}
+
+/// [`io_cmd_unprivileged`] by the effects log of controller `instance` and
+/// the caller's descriptor.
+fn io_cmd_open(instance: u32, opcode: u8, ctx: &dyn IoctlContext) -> bool {
+    let effects = super::io_command_effects_at(instance, opcode).unwrap_or(0);
+    io_cmd_unprivileged(opcode, effects, ctx.writable())
+}
+
+/// Bytes an I/O command moves on a namespace of `lba_bytes` blocks, which
+/// carry no metadata (see [`super::prp::NamespaceFormat::usable`]). `None`
+/// for a command whose length is not known here.
+pub(super) fn io_transfer_len(opcode: u8, cdw10: u32, cdw12: u32, lba_bytes: u32) -> Option<u64> {
+    match opcode {
+        // Flush, Write Uncorrectable, Write Zeroes, Verify.
+        0x00 | 0x04 | 0x08 | 0x0c => Some(0),
+        // Write, Read, Compare: NLB is 0-based.
+        0x01 | 0x02 | 0x05 => Some((u64::from(cdw12 & 0xffff) + 1) * u64::from(lba_bytes)),
+        // Dataset Management: a 0-based count of 16-byte ranges.
+        0x09 => Some((u64::from(cdw10 & 0xff) + 1) * 16),
+        // Reservation Register and Acquire: two keys. Release: one.
+        0x0d | 0x11 => Some(16),
+        0x15 => Some(8),
+        // Reservation Report: a 0-based count of dwords.
+        0x0e => Some((u64::from(cdw10) + 1) * 4),
+        _ => None,
+    }
+}
+
+/// Whether the caller may send `cmd`, to the namespace `cmd.nsid` if `io`,
+/// else to the controller: `CAP_SYS_ADMIN`, or one of the commands open to
+/// everyone who holds the descriptor.
+///
+/// Stricter than Linux: a caller without the capability must give a buffer of
+/// exactly the length the command moves, because the controller goes by the
+/// command alone, and a command whose length is not known needs the
+/// capability. Returns the block size that length was worked out with, for
+/// [`super::Controller::io_passthrough`] to compare; `None` if none was.
+fn check_command(
+    instance: u32,
+    io: bool,
+    cmd: &PassthruCmd,
+    ctx: &dyn IoctlContext,
+) -> Result<Option<u32>, FsError> {
+    if !io && sets_driver_feature(cmd.opcode, cmd.cdw10) {
+        return Err(FsError::PermissionDenied);
+    }
+    if ctx.capable(CAP_SYS_ADMIN) {
+        return Ok(None);
+    }
+    let (expected, lba_bytes) = if io {
+        if !io_cmd_open(instance, cmd.opcode, ctx) {
+            return Err(FsError::PermissionDenied);
+        }
+        let lba_bytes = super::namespace_lba_bytes(instance, cmd.nsid).ok_or(FsError::NoDevice)?;
+        let len = io_transfer_len(cmd.opcode, cmd.cdw10, cmd.cdw12, lba_bytes)
+            .ok_or(FsError::PermissionDenied)?;
+        (len, Some(lba_bytes))
+    } else {
+        if !admin_cmd_unprivileged(cmd.opcode, cmd.cdw10) {
+            return Err(FsError::PermissionDenied);
+        }
+        // Every Identify page is 4 KiB.
+        (4096, None)
+    };
+    let given = if cmd.addr == 0 { 0 } else { cmd.data_len };
+    if u64::from(given) != expected {
+        return Err(FsError::InvalidData);
+    }
+    Ok(lba_bytes)
+}
 
 // ── nvme_passthru_cmd decode ──────────────────────────────────────────
 
@@ -85,6 +216,7 @@ const MAX_PASSTHRU_DATA: u32 = 2 * 1024 * 1024;
 #[derive(Copy, Clone, Debug, Default)]
 struct PassthruCmd {
     opcode: u8,
+    flags: u8,
     nsid: u32,
     addr: u64,
     data_len: u32,
@@ -113,6 +245,7 @@ impl PassthruCmd {
     fn parse(buf: &[u8]) -> Self {
         Self {
             opcode: buf[0],
+            flags: buf[1],
             nsid: rd_u32(buf, 4),
             addr: rd_u64(buf, 24),
             data_len: rd_u32(buf, 36),
@@ -154,10 +287,30 @@ fn do_passthru(
     result_off: usize,
     result_u64: bool,
 ) -> Result<u64, FsError> {
+    do_passthru_queue(instance, None, ctx, arg, struct_len, result_off, result_u64)
+}
+
+/// `opened_nsid`: `Some` routes to an I/O queue and takes commands to
+/// the opened namespace only (Linux `nvme_ns_ioctl`,
+/// `nvme_validate_passthru_nsid`); `None` is the controller handle's
+/// admin queue.
+fn do_passthru_queue(
+    instance: u32,
+    opened_nsid: Option<u32>,
+    ctx: &dyn IoctlContext,
+    arg: u64,
+    struct_len: usize,
+    result_off: usize,
+    result_u64: bool,
+) -> Result<u64, FsError> {
     // Pull the fixed-size command struct out of user memory.
     let mut raw = [0u8; PASSTHRU_CMD64_LEN];
     ctx.read(arg, &mut raw[..struct_len])?;
     let cmd = PassthruCmd::parse(&raw);
+    if cmd.flags != 0 || opened_nsid.is_some_and(|nsid| cmd.nsid != nsid) {
+        return Err(FsError::InvalidData);
+    }
+    let lba_bytes = check_command(instance, opened_nsid.is_some(), &cmd, ctx)?;
 
     if cmd.data_len > MAX_PASSTHRU_DATA {
         return Err(FsError::InvalidData);
@@ -184,8 +337,12 @@ fn do_passthru(
     // Run the command. A nonzero NVMe status is reported back through the
     // ioctl return value, not as an error — smartctl inspects it.
     let sqe = cmd.to_sqe();
-    let outcome =
-        super::admin_passthrough_at(instance, &sqe, &mut data).ok_or(FsError::NoDevice)?;
+    let outcome = if opened_nsid.is_some() {
+        super::io_passthrough_at(instance, &sqe, &mut data, lba_bytes)
+    } else {
+        super::admin_passthrough_at(instance, &sqe, &mut data)
+    }
+    .ok_or(FsError::NoDevice)?;
     let result = match outcome {
         Ok(r) => r,
         Err(_) => return Err(FsError::Io(narf_block::BlockError::IOError)),
@@ -265,14 +422,11 @@ impl FileOps for NvmeCharDev {
     ) -> FsFuture<'a, u64> {
         Box::pin(async move {
             match cmd {
-                // I/O passthrough is refused (EOPNOTSUPP): an I/O command
-                // (Read 0x02, Write 0x01, ...) must go to an I/O queue, and
-                // its opcode space overlaps the admin one (0x01 is Create I/O
-                // SQ on the admin queue, 0x02 Get Log Page). Sending it down
-                // the admin passthrough, as this used to, ran a different
-                // command than the one asked for. Linux routes it through
-                // `nvme_dev_user_cmd` to the namespace's I/O queue; until
-                // NARF has that path, the request is not executed at all.
+                // I/O passthrough on the controller handle is refused
+                // (Linux: -ENOTTY; it is a namespace-handle ioctl).
+                // `NvmeNsCharDev` routes it to an I/O queue; sending
+                // it down the admin queue would run a different
+                // command (Write 0x01 = Create I/O SQ there).
                 NVME_IOCTL_IO_CMD | NVME_IOCTL_IO64_CMD => Err(FsError::Unsupported),
                 NVME_IOCTL_ADMIN_CMD => do_passthru(
                     self.instance,
@@ -290,10 +444,169 @@ impl FileOps for NvmeCharDev {
                     RESULT_OFF_64,
                     true,
                 ),
+                // Linux `nvme_dev_ioctl` asks before it does any of
+                // these.
+                NVME_IOCTL_RESET | NVME_IOCTL_RESCAN | NVME_IOCTL_SUBSYS_RESET
+                    if !context.capable(CAP_SYS_ADMIN) =>
+                {
+                    Err(FsError::PermissionDenied)
+                }
+                // Reset / rescan: run synchronously through the
+                // identity-gated reset and namespace-rescan paths.
+                NVME_IOCTL_RESET => super::reset_controller_at(self.instance)
+                    .map(|()| 0)
+                    .map_err(|_| FsError::Io(narf_block::BlockError::IOError)),
+                NVME_IOCTL_RESCAN => super::rescan_controller_at(self.instance)
+                    .map(|()| 0)
+                    .map_err(|_| FsError::Io(narf_block::BlockError::IOError)),
+                // SUBSYS_RESET: no fabrics subsystem to reset on
+                // PCIe — refused, not silently aliased to RESET.
+                NVME_IOCTL_SUBSYS_RESET => Err(FsError::Unsupported),
                 // The controller handle has no single namespace id; Linux
                 // answers NVME_IOCTL_ID with -ENOTTY here (it is a
                 // per-namespace query). Fall through to the generic
                 // unknown-ioctl path.
+                _ => Err(FsError::Unsupported),
+            }
+        })
+    }
+}
+
+/// `NVME_IOCTL_SUBMIT_IO`: `struct nvme_user_io` (48 bytes) —
+/// opcode/flags/control/nblocks at 0/1/2/4, metadata 8, addr 16,
+/// slba 24, dsmgmt 32, reftag 36, apptag 40, appmask 42. Linux
+/// `nvme_submit_io` accepts Read/Write/Compare-shaped commands;
+/// metadata buffers are refused (no metadata DMA path). Who may send
+/// one follows the same rule as `NVME_IOCTL_IO_CMD`; the transfer
+/// length follows from the block count.
+fn do_submit_io(
+    instance: u32,
+    nsid: u32,
+    ctx: &dyn IoctlContext,
+    arg: u64,
+) -> Result<u64, FsError> {
+    let mut raw = [0u8; 48];
+    ctx.read(arg, &mut raw)?;
+    if raw[1] != 0 {
+        return Err(FsError::InvalidData);
+    }
+    let opcode = raw[0];
+    let control = u16::from_le_bytes([raw[2], raw[3]]);
+    let nblocks = u16::from_le_bytes([raw[4], raw[5]]);
+    let metadata = rd_u64(&raw, 8);
+    let addr = rd_u64(&raw, 16);
+    let slba = rd_u64(&raw, 24);
+    if metadata != 0 {
+        return Err(FsError::InvalidData);
+    }
+    // Read 0x02 / Write 0x01 / Compare 0x05 (Linux nvme_submit_io).
+    if !matches!(opcode, 0x01 | 0x02 | 0x05) {
+        return Err(FsError::InvalidData);
+    }
+    if !ctx.capable(CAP_SYS_ADMIN) && !io_cmd_open(instance, opcode, ctx) {
+        return Err(FsError::PermissionDenied);
+    }
+    let lba_bytes = super::namespace_lba_bytes(instance, nsid).ok_or(FsError::NoDevice)?;
+    let data_len = (u32::from(nblocks) + 1)
+        .checked_mul(lba_bytes)
+        .ok_or(FsError::InvalidData)?;
+    if data_len > MAX_PASSTHRU_DATA || addr == 0 {
+        return Err(FsError::InvalidData);
+    }
+    let mut data: Vec<u8> = vec![0u8; data_len as usize];
+    if opcode != 0x02 {
+        ctx.read(addr, &mut data)?;
+    }
+    let sqe = AdminSqe {
+        opcode,
+        nsid,
+        cdw10: slba as u32,
+        cdw11: (slba >> 32) as u32,
+        cdw12: (u32::from(control) << 16) | u32::from(nblocks),
+        cdw13: rd_u32(&raw, 32),
+        cdw14: rd_u32(&raw, 36),
+        cdw15: u32::from(u16::from_le_bytes([raw[40], raw[41]]))
+            | (u32::from(u16::from_le_bytes([raw[42], raw[43]])) << 16),
+        ..Default::default()
+    };
+    let outcome = super::io_passthrough_at(instance, &sqe, &mut data, Some(lba_bytes))
+        .ok_or(FsError::NoDevice)?;
+    let result = match outcome {
+        Ok(r) => r,
+        Err(_) => return Err(FsError::Io(narf_block::BlockError::IOError)),
+    };
+    if opcode == 0x02 && result.status == 0 {
+        ctx.write(addr, &data)?;
+    }
+    Ok(result.status as u64)
+}
+
+/// Namespace handle (`/dev/nvme<C>n<N>` block fd): Linux
+/// `nvme_ns_ioctl` — `NVME_IOCTL_ID` returns the namespace id,
+/// IO_CMD/IO64/SUBMIT_IO run on an I/O queue, on this handle's
+/// namespace only. Admin passthrough stays on the controller node.
+#[derive(Debug)]
+pub struct NvmeNsCharDev {
+    instance: u32,
+    nsid: u32,
+}
+
+impl NvmeNsCharDev {
+    pub fn new(instance: u32, nsid: u32) -> Self {
+        Self { instance, nsid }
+    }
+}
+
+impl FileOps for NvmeNsCharDev {
+    fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async { Ok(0) })
+    }
+
+    fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        let n = buf.len();
+        Box::pin(async move { Ok(n) })
+    }
+
+    fn stat(&self) -> Stat {
+        Stat {
+            size: 0,
+            blocks: 0,
+            mode: Mode {
+                file_type: FileType::Special,
+                perms: 0o600,
+            },
+            mtime_cycles: 0,
+        }
+    }
+
+    fn ioctl_user<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        context: &'a dyn IoctlContext,
+    ) -> FsFuture<'a, u64> {
+        Box::pin(async move {
+            match cmd {
+                NVME_IOCTL_ID => Ok(u64::from(self.nsid)),
+                NVME_IOCTL_IO_CMD => do_passthru_queue(
+                    self.instance,
+                    Some(self.nsid),
+                    context,
+                    arg,
+                    PASSTHRU_CMD_LEN,
+                    RESULT_OFF_32,
+                    false,
+                ),
+                NVME_IOCTL_IO64_CMD => do_passthru_queue(
+                    self.instance,
+                    Some(self.nsid),
+                    context,
+                    arg,
+                    PASSTHRU_CMD64_LEN,
+                    RESULT_OFF_64,
+                    true,
+                ),
+                NVME_IOCTL_SUBMIT_IO => do_submit_io(self.instance, self.nsid, context, arg),
                 _ => Err(FsError::Unsupported),
             }
         })

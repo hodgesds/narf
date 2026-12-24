@@ -89,7 +89,7 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
     // translating it through FileOps. A blocking vector shares the scalar
     // TCP send loop, including progress across waits and SO_SNDTIMEO.
     if let Some(sock) = socket_from_file_ops(endpoint.ops.clone()) {
-        if let Some(tcb) = sock.kernel_tcb_id() {
+        if let Some(tcb) = sock.tcp_fast_path_id() {
             use handler_sys_socket_recv::SendAll;
             let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
             let nonblock = endpoint.nonblocking() || sock.is_nonblock();
@@ -187,6 +187,10 @@ pub(crate) fn sys_writev(ctx: &mut dyn TrapContext) {
     // RLIMIT_FSIZE, as `generic_write_checks` applies it to the whole iov
     // run: the limit is a property of the file position, not of any one
     // iovec, so it shortens the total and the loop below stops early.
+    if let Err(errno) = swapfile_check(endpoint.ops.as_ref()) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     let count = match fsize_check_write(task, offset, count, || endpoint.ops.stat().mode.file_type == narf_filesystem::FileType::File) {
         Ok(c) => c,
         Err(errno) => {

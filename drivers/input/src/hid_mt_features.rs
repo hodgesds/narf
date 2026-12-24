@@ -275,8 +275,8 @@ pub mod button_type {
 
 /// What `HID_DG_BUTTONTYPE` says about the pad's physical
 /// buttons. Recorded on [`MtDevice`](crate::hid_multitouch::MtDevice)
-/// at probe; the clickpad/pressurepad button semantics themselves
-/// are issue #2804's scope.
+/// at probe; the evdev caps publish it as the
+/// clickpad/pressurepad props (issue #2804).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum ButtonType {
     /// No Button Type field, GET failed, or an unrecognised value.

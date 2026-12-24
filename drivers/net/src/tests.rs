@@ -1932,8 +1932,9 @@ kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_tso_desc_encode);
 fn smoke_ixgbe_csum_offload_bits() -> TestResult {
     use crate::ixgbe::{AdvTxDesc, ADVTXD_POPTS_IXSM, ADVTXD_POPTS_TXSM};
     let d = AdvTxDesc::with_csum(0x1000_0000u64, 60);
-    if d.olinfo & ADVTXD_POPTS_IXSM == 0 {
-        return TestResult::Fail("ixgbe csum: POPTS_IXSM not set");
+    // ixgbe_tx_olinfo_status: IXSM belongs to IPv4 TSO alone.
+    if d.olinfo & ADVTXD_POPTS_IXSM != 0 {
+        return TestResult::Fail("ixgbe csum: POPTS_IXSM set without TSO");
     }
     if d.olinfo & ADVTXD_POPTS_TXSM == 0 {
         return TestResult::Fail("ixgbe csum: POPTS_TXSM not set");
@@ -2984,8 +2985,9 @@ fn smoke_ixgbe_txmeta_csum_selects_desc() -> TestResult {
     } else {
         return TestResult::Fail("meta.csum_l4 unexpectedly None");
     };
-    if d.olinfo & ADVTXD_POPTS_IXSM == 0 {
-        return TestResult::Fail("ixgbe csum meta: IXSM missing");
+    // ixgbe_tx_olinfo_status: IXSM belongs to IPv4 TSO alone.
+    if d.olinfo & ADVTXD_POPTS_IXSM != 0 {
+        return TestResult::Fail("ixgbe csum meta: IXSM set without TSO");
     }
     if d.olinfo & ADVTXD_POPTS_TXSM == 0 {
         return TestResult::Fail("ixgbe csum meta: TXSM missing");
@@ -3706,7 +3708,10 @@ kernel_test_in!("drivers/net/core", smoke_netdev_rx_dispatch_mirror_contract);
 // driver source holds exactly one IPC channel pair creation and
 // exactly one `spawn_pumps` call, and the `probe` body creates
 // nothing and spawns nothing — the surviving pair is `bring_up`'s,
-// whose halves occupy the `rx_ipc_ring`/`tx_ipc_ring` slots.
+// whose halves occupy the `rx_ipc_ring`/`tx_ipc_ring` slots. The one
+// call is `publish_controller`'s, which `probe`'s open task runs once
+// the chip is up; it takes the pump halves out of the device, so a
+// second publication would find none and spawn nothing.
 fn smoke_netdev_single_pump_construction_r8169() -> TestResult {
     const SRC: &str = include_str!("../realtek/src/r8169.rs");
 
@@ -3735,21 +3740,35 @@ fn smoke_netdev_single_pump_construction_r8169() -> TestResult {
             "r8169 has more (or fewer) than one spawn_pumps call site — duplicate-pump risk",
         );
     }
-    // The probe body — from `pub fn probe(` up to the `spawn_pumps`
-    // definition that follows it — must create no channels and
-    // spawn no pumps.
-    let Some(probe_start) = prod_src.find("pub fn probe(") else {
+    // A top-level fn's text: from its signature to the closing brace in
+    // column 0.
+    let body = |signature: &str| {
+        let from = &prod_src[prod_src.find(signature)?..];
+        Some(&from[..from.find("\n}\n")?])
+    };
+    // The probe body must create no channels and spawn no pumps.
+    let Some(probe_body) = body("\npub fn probe(") else {
         return TestResult::Fail(
             "r8169 probe not found — source layout changed, re-verify the single-pump invariant",
         );
     };
-    let Some(spawn_def) = prod_src[probe_start..].find("\nfn spawn_pumps(") else {
-        return TestResult::Fail("r8169 spawn_pumps no longer follows probe — source layout changed, re-verify the single-pump invariant");
-    };
-    let probe_body = &prod_src[probe_start..probe_start + spawn_def];
     if probe_body.contains("channel::") || probe_body.contains("spawn_pumps(") {
         return TestResult::Fail(
             "r8169 probe creates channels or spawns pumps — a second pump pair would orphan the mirror sink",
+        );
+    }
+    // The one call site hands over `bring_up`'s halves, at most once.
+    let Some(publish_body) = body("\nfn publish_controller(") else {
+        return TestResult::Fail(
+            "r8169 publish_controller not found — source layout changed, re-verify the single-pump invariant",
+        );
+    };
+    if !publish_body.contains("pump_halves.lock().take()")
+        || !publish_body.contains("spawn_pumps(")
+        || publish_body.contains("channel::")
+    {
+        return TestResult::Fail(
+            "r8169 publish_controller does not spawn its pumps from the taken pump halves",
         );
     }
     TestResult::Pass

@@ -191,6 +191,9 @@ pub struct PktCtx<'a> {
     /// Optional conntrack entry id assigned by the conntrack hook.
     /// Downstream hooks (NAT) read this to find the mapping.
     pub conntrack_id: Option<u64>,
+    /// Packet mark (`skb->mark`; SO_MARK on the sending socket,
+    /// matched by nft `meta mark` and fwmark policy routing).
+    pub mark: u32,
 }
 
 impl<'a> PktCtx<'a> {
@@ -211,6 +214,7 @@ impl<'a> PktCtx<'a> {
             iface_out,
             packet: PktBuf::Mut(packet),
             conntrack_id: None,
+            mark: 0,
         }
     }
 
@@ -233,6 +237,7 @@ impl<'a> PktCtx<'a> {
             iface_out,
             packet: PktBuf::Ref(packet),
             conntrack_id: None,
+            mark: 0,
         }
     }
 

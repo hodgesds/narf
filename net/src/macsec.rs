@@ -228,20 +228,96 @@ impl SaState {
     }
 }
 
-/// `sa->key.tfm`: the GCM transform `macsec_alloc_tfm` builds from the
-/// SAK with `secy->icv_len` as the tag length.
-struct SaTfm(narf_crypto::gcm::Key);
+/// `sa->key.tfm`: the `gcm(aes)` AEAD `macsec_alloc_tfm` allocates from
+/// the crypto API, keyed with the SAK, with `secy->icv_len` as the tag
+/// length. Allocated once per SA (never per frame) and shared by every
+/// view of the SA.
+///
+/// The transform is a synchronous implementation: the API's `gcm(aes)`
+/// with offload engines masked out (`alloc_aead_sync`, Linux
+/// `crypto_alloc_aead("gcm(aes)", 0, CRYPTO_ALG_ASYNC)` as `mac80211`
+/// allocates), so CPU instructions where the machine has them and the
+/// generic code otherwise. Linux `macsec.c` takes any implementation
+/// and parks the skb on `-EINPROGRESS`; NARF's MACsec datapath runs
+/// each frame to completion inside `ndo_start_xmit` / the lower
+/// device's `rx_handler`, which must not wait for an engine, so every
+/// request here completes on its first poll. No lock is held across a
+/// request (the PN is taken under `tx_sa->lock` first). The NIC's own
+/// MACsec offload ([`MacsecOffload`], the AQC1xx SecY engine) is the
+/// asynchronous path and does not use this transform.
+pub(crate) struct SaTfm(narf_crypto::api::AeadTfm);
 impl core::fmt::Debug for SaTfm {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.0.fmt(f)
     }
 }
-/// `macsec_alloc_tfm`: -EINVAL for a key `gcm(aes)` refuses or an ICV
-/// length `crypto_aead_setauthsize` refuses.
+impl SaTfm {
+    /// The implementation in use (`/proc/crypto` driver name).
+    #[cfg_attr(not(any(test, feature = "kernel-test")), allow(dead_code))]
+    pub(crate) fn info(&self) -> &narf_crypto::api::AlgInfo {
+        self.0.info()
+    }
+
+    /// Seal: encrypt `body` in place and write the ICV into `icv`
+    /// (`body` empty: integrity only, `aad` is the whole frame).
+    pub(crate) fn seal(
+        &self,
+        iv: &[u8; 12],
+        aad: &[u8],
+        body: &mut [u8],
+        icv: &mut [u8],
+    ) -> core::result::Result<(), narf_crypto::api::CryptoError> {
+        // Room for the tag, so the implementation's append does not
+        // reallocate.
+        let mut data = Vec::with_capacity(body.len() + icv.len());
+        data.extend_from_slice(body);
+        let out = narf_crypto::api::run_sync(self.0.seal(iv, aad.to_vec(), data))?;
+        if out.len() != body.len() + icv.len() {
+            return Err(narf_crypto::api::CryptoError::Hardware);
+        }
+        let (ct, tag) = out.split_at(body.len());
+        body.copy_from_slice(ct);
+        icv.copy_from_slice(tag);
+        Ok(())
+    }
+
+    /// Open: verify `icv` and decrypt `body` in place. On
+    /// [`CryptoError::Auth`](narf_crypto::api::CryptoError::Auth) `body`
+    /// is left as received (Linux decrypts in place first; the frame is
+    /// dropped either way, since a frame with E set has C set).
+    pub(crate) fn open(
+        &self,
+        iv: &[u8; 12],
+        aad: &[u8],
+        body: &mut [u8],
+        icv: &[u8],
+    ) -> core::result::Result<(), narf_crypto::api::CryptoError> {
+        let mut sealed = Vec::with_capacity(body.len() + icv.len());
+        sealed.extend_from_slice(body);
+        sealed.extend_from_slice(icv);
+        let out = narf_crypto::api::run_sync(self.0.open(iv, aad.to_vec(), sealed))?;
+        if out.len() != body.len() {
+            return Err(narf_crypto::api::CryptoError::Hardware);
+        }
+        body.copy_from_slice(&out);
+        Ok(())
+    }
+}
+/// `macsec_alloc_tfm`: `crypto_alloc_aead("gcm(aes)")` (synchronous
+/// implementations, see [`SaTfm`]), `crypto_aead_setkey`,
+/// `crypto_aead_setauthsize`. -EINVAL for a key or an ICV length
+/// `gcm(aes)` refuses, -ENOENT when no implementation is registered.
 fn alloc_tfm(key: &[u8], icv_len: u16) -> Result<Arc<SaTfm>> {
-    narf_crypto::gcm::Key::new(key, usize::from(icv_len))
-        .map(|k| Arc::new(SaTfm(k)))
-        .map_err(|_| 22)
+    let mut tfm = narf_crypto::api::alloc_aead_sync("gcm(aes)").map_err(|_| 2)?;
+    tfm.setkey(key).map_err(|_| 22)?;
+    tfm.set_tag_len(usize::from(icv_len)).map_err(|_| 22)?;
+    Ok(Arc::new(SaTfm(tfm)))
+}
+/// `macsec_validate_attr`'s dummy transform: whether `gcm(aes)` takes an
+/// ICV of `icv_len` bytes (allocated with a zero GCM-AES-128 key, then
+/// freed).
+pub(crate) fn icv_len_supported(icv_len: u16) -> Result<()> {
+    alloc_tfm(&[0; MACSEC_KEY_LEN_128 as usize], icv_len).map(drop)
 }
 
 /// Per-SA software counters (`struct macsec_tx_sa_stats`, per CPU in
@@ -363,8 +439,8 @@ impl RxSa {
         sa.set_active(active);
         Ok(sa)
     }
-    pub(crate) fn tfm(&self) -> &narf_crypto::gcm::Key {
-        &self.tfm.0
+    pub(crate) fn tfm(&self) -> &SaTfm {
+        &self.tfm
     }
     pub(crate) fn pn_lock(&self) -> narf_lib::sync::IrqSafeSpinLockGuard<'_, u64> {
         self.state.next_pn.lock()
@@ -399,8 +475,8 @@ impl TxSa {
         sa.set_active(active);
         Ok(sa)
     }
-    pub(crate) fn tfm(&self) -> &narf_crypto::gcm::Key {
-        &self.tfm.0
+    pub(crate) fn tfm(&self) -> &SaTfm {
+        &self.tfm
     }
     pub(crate) fn pn_lock(&self) -> narf_lib::sync::IrqSafeSpinLockGuard<'_, u64> {
         self.state.next_pn.lock()

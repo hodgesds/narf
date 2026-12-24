@@ -172,6 +172,7 @@ impl Fixture {
                 max_bandwidth_mhz: 20,
                 max_power_dbm: 17,
                 flags: narf_wireless::reg::RegFlags::empty(),
+                dfs_cac_ms: 0,
             }],
         }));
         let calibration = calibration(factory);
@@ -494,6 +495,7 @@ fn factory_groups() -> Result<(), &'static str> {
         max_bandwidth_mhz: 20,
         max_power_dbm: 17,
         flags: narf_wireless::reg::RegFlags::NO_IR,
+        dfs_cac_ms: 0,
     });
     ensure!(
         calibration.permission(&domain, 6).is_err() && calibration.permission(&domain, 1).is_ok(),

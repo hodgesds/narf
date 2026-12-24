@@ -52,6 +52,9 @@ const PAGEMAP_STAT: Stat = Stat {
 };
 
 impl FileOps for PagemapNode {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.task, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -82,6 +85,9 @@ impl FileOps for PagemapNode {
 }
 
 impl FileOps for Pagemap {
+    fn inode_key(&self) -> crate::InodeKey {
+        self.node.inode_key()
+    }
     fn ino(&self) -> u64 {
         self.node.ino
     }
@@ -250,8 +256,8 @@ fn show_vma_flags(out: &mut String, smap: &Smap<'_>) {
         ("ex", perms.contains(RegionPerms::EXEC)),
         ("sh", shared),
         ("mr", true),
-        ("mw", true),
-        ("me", true),
+        ("mw", perms.may(RegionPerms::WRITE)),
+        ("me", perms.may(RegionPerms::EXEC)),
         ("ms", shared),
         ("gd", perms.contains(RegionPerms::STACK_SEGMENT)),
         ("pf", device || vm_flags.pfn_map),

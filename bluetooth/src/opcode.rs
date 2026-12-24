@@ -63,6 +63,18 @@ pub const HCI_READ_BUFFER_SIZE: u16 = opcode(OGF_INFORMATIONAL, 0x0005);
 
 // ── LE basics (§7.8) — needed even for "is BLE here?" probes ───────
 pub const HCI_LE_READ_BUFFER_SIZE_V1: u16 = opcode(OGF_LE_CONTROLLER, 0x0002);
+/// HCI_LE_Read_PHY (§7.8.47): connection_handle (2 LE) in;
+/// status + handle + TX_PHY + RX_PHY out (1 = 1M, 2 = 2M, 3 = Coded).
+pub const HCI_LE_READ_PHY: u16 = opcode(OGF_LE_CONTROLLER, 0x0030);
+/// HCI_LE_Set_Default_PHY (§7.8.48): ALL_PHYS (1) + TX_PHYS (1) +
+/// RX_PHYS (1); a PHY bitmask (bit 0 = 1M, bit 1 = 2M, bit 2 = Coded)
+/// for each direction, ALL_PHYS bit 0/1 meaning "host has no
+/// preference" for TX/RX. This is what mgmt SET_PHY_CONFIGURATION
+/// programs (Linux `hci_set_default_phy`).
+pub const HCI_LE_SET_DEFAULT_PHY: u16 = opcode(OGF_LE_CONTROLLER, 0x0031);
+/// HCI_LE_Set_PHY (§7.8.49): connection_handle (2) + ALL_PHYS (1) +
+/// TX_PHYS (1) + RX_PHYS (1) + PHY_options (2, Coded S=2/S=8).
+pub const HCI_LE_SET_PHY: u16 = opcode(OGF_LE_CONTROLLER, 0x0032);
 pub const HCI_LE_READ_LOCAL_SUPPORTED_FEATURES: u16 = opcode(OGF_LE_CONTROLLER, 0x0003);
 pub const HCI_LE_SET_EVENT_MASK: u16 = opcode(OGF_LE_CONTROLLER, 0x0001);
 
@@ -256,6 +268,23 @@ pub const HCI_LE_SET_PERIODIC_ADVERTISING_SYNC_TRANSFER_PARAMETERS: u16 =
 /// not affect existing connections.
 pub const HCI_LE_SET_DEFAULT_PERIODIC_ADVERTISING_SYNC_TRANSFER_PARAMETERS: u16 =
     opcode(OGF_LE_CONTROLLER, 0x005D);
+// ── LE Isochronous Channels (§7.8.97–§7.8.110, #4062) ─────────────
+/// HCI_LE_Set_CIG_Parameters (§7.8.97). Variable: 15-byte header +
+/// 9 bytes per CIS (see `crate::iso::encode_set_cig_parameters`).
+pub const HCI_LE_SET_CIG_PARAMETERS: u16 = opcode(OGF_LE_CONTROLLER, 0x0062);
+/// HCI_LE_Create_CIS (§7.8.99). CIS_Count + 4 bytes per CIS.
+pub const HCI_LE_CREATE_CIS: u16 = opcode(OGF_LE_CONTROLLER, 0x0064);
+/// HCI_LE_Remove_CIG (§7.8.100). 1-byte CIG_ID.
+pub const HCI_LE_REMOVE_CIG: u16 = opcode(OGF_LE_CONTROLLER, 0x0065);
+/// HCI_LE_Accept_CIS_Request (§7.8.101). 2-byte connection handle.
+pub const HCI_LE_ACCEPT_CIS_REQUEST: u16 = opcode(OGF_LE_CONTROLLER, 0x0066);
+/// HCI_LE_Reject_CIS_Request (§7.8.102). Handle + reason.
+pub const HCI_LE_REJECT_CIS_REQUEST: u16 = opcode(OGF_LE_CONTROLLER, 0x0067);
+/// HCI_LE_Setup_ISO_Data_Path (§7.8.109).
+pub const HCI_LE_SETUP_ISO_DATA_PATH: u16 = opcode(OGF_LE_CONTROLLER, 0x006E);
+/// HCI_LE_Remove_ISO_Data_Path (§7.8.110). Handle + data path direction.
+pub const HCI_LE_REMOVE_ISO_DATA_PATH: u16 = opcode(OGF_LE_CONTROLLER, 0x006F);
+
 // ── LE Extended Advertising (§7.8.52..7.8.60) ──────────────────────
 //
 // Bluetooth 5 advertising sets (issue #823). OCFs 0x0035..0x003D
@@ -343,12 +372,6 @@ pub const HCI_LE_LTK_REQUEST_NEGATIVE_REPLY: u16 = opcode(OGF_LE_CONTROLLER, 0x0
 // ── LE Read max data length, used by Data Length Extension (§7.8.46) ─
 pub const HCI_LE_READ_MAX_DATA_LENGTH: u16 = opcode(OGF_LE_CONTROLLER, 0x002F);
 pub const HCI_LE_SET_DATA_LENGTH: u16 = opcode(OGF_LE_CONTROLLER, 0x0022);
-
-// ── BLE Audio / ISO (§7.8.97..) — for ISO Data Path setup ─────────
-/// HCI_LE_Setup_ISO_Data_Path (§7.8.109).
-pub const HCI_LE_SETUP_ISO_DATA_PATH: u16 = opcode(OGF_LE_CONTROLLER, 0x006E);
-/// HCI_LE_Remove_ISO_Data_Path (§7.8.110).
-pub const HCI_LE_REMOVE_ISO_DATA_PATH: u16 = opcode(OGF_LE_CONTROLLER, 0x006F);
 
 #[cfg(test)]
 mod selftest_ext {

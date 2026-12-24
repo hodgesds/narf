@@ -1136,6 +1136,22 @@ pub fn with_current_user_debug<R>(f: impl FnOnce(&UserDebug) -> R) -> Option<R> 
     })
 }
 
+/// Record in the current user task's virtual DR6 the breakpoints `bits` that a
+/// kernel-mode #DB reported (`ptrace_triggered`). Unlike
+/// [`with_current_user_debug`] it leaves the debug registers alone: that #DB
+/// is handled with DR7 clear.
+#[cfg(target_arch = "x86_64")]
+pub fn note_current_user_breakpoints(bits: u64) {
+    narf_lib::sync::without_interrupts(|| {
+        let task = CURRENT_STACKFUL_TASK.inner[this_cpu()].load(Ordering::Acquire);
+        if !task.is_null() {
+            // SAFETY: CURRENT names the in-flight task on this CPU.
+            let task = unsafe { &*task };
+            task.user_debug.note_triggered(bits);
+        }
+    })
+}
+
 /// Reset the current x86 user task's FP/SIMD state for a successful `execve`.
 ///
 /// Linux's `fpu_flush_thread()` makes every user xstate component architectural
@@ -2034,12 +2050,15 @@ unsafe fn try_direct_handoff(
             direct_state
                 .root_batch
                 .store(root_sched.batch, Ordering::Relaxed);
+            direct_state
+                .root_boost
+                .store(root_sched.boost_level, Ordering::Relaxed);
         }
         direct_state
             .root_sched_valid
             .store(root_sched_valid, Ordering::Relaxed);
         crate::publish_sched_snapshot(cpu, target.sched);
-        crate::bump_vfloor(cpu, target.sched.vruntime);
+        crate::bump_vfloor(cpu, target.sched.class, target.sched.vruntime);
 
         // SAFETY: source is the uniquely running task whose continuation this
         // switch saves; no executor can access its off-queue slot concurrently.
@@ -2075,6 +2094,9 @@ unsafe fn try_direct_handoff(
         // same window with `p->on_rq` and `p->on_cpu` in `try_to_wake_up`
         // (`kernel/sched/core.c`).
         if !source_runnable {
+            // The root sleeps from here, with its slot in its executor's frame
+            // and not in the parked map.
+            source_cell.slept.store(true, Ordering::Relaxed);
             core::sync::atomic::fence(Ordering::SeqCst);
             if source_cell.flag.load(Ordering::SeqCst) {
                 crate::note_runnable_peer(cpu as u32, source_cell.task);
@@ -2237,6 +2259,13 @@ unsafe fn try_direct_return_to_root(
         let direct_state = &DIRECT_HANDOFF[cpu];
         let root = direct_state.root.load(Ordering::Acquire);
         if root.is_null() {
+            return false;
+        }
+        // A boosted root goes back through the executor, which charges its run
+        // so far and decides whether the next one is boosted.
+        if direct_state.root_sched_valid.load(Ordering::Relaxed)
+            && direct_state.root_boost.load(Ordering::Relaxed) != 0
+        {
             return false;
         }
         // SAFETY: an active handoff pins the off-queue root until either this
@@ -2446,7 +2475,9 @@ struct DirectHandoffState {
     /// to the policy as a wake dispatch when it ends.
     target_wakeup: AtomicBool,
     root_batch: AtomicBool,
-    _active_pad: [u8; 2],
+    /// Its [`crate::policy::SchedRow::boost_level`] when it was dispatched.
+    root_boost: core::sync::atomic::AtomicU8,
+    _active_pad: [u8; 1],
     root: AtomicPtr<KernelTask>,
     root_as: DirectRootAsCell,
     target: AtomicPtr<crate::WakeCell>,
@@ -2511,7 +2542,8 @@ impl DirectHandoffState {
             root_priority: core::sync::atomic::AtomicI8::new(0),
             target_wakeup: AtomicBool::new(false),
             root_batch: AtomicBool::new(false),
-            _active_pad: [0; 2],
+            root_boost: core::sync::atomic::AtomicU8::new(0),
+            _active_pad: [0; 1],
             root: AtomicPtr::new(core::ptr::null_mut()),
             root_as: DirectRootAsCell::new(),
             target: AtomicPtr::new(core::ptr::null_mut()),
@@ -2599,6 +2631,7 @@ pub(crate) fn runnable_direct_root(cpu: usize) -> Option<crate::policy::SchedRow
             // slice it may carry — bounded by the protected slice the
             // wake decision already honours.
             slice_cycles: crate::EEVDF_BASE_SLICE,
+            boost_level: direct_state.root_boost.load(Ordering::Relaxed),
         })
     })
 }
@@ -2680,11 +2713,18 @@ pub(crate) fn note_cpu(
 /// instead of eight.
 #[inline]
 fn stamp_slice_start(task: &KernelTask, cpu: usize) {
+    // Before the clock: an interrupt between the two then counts as one the
+    // slice contains, and is never taken for the task's own time.
+    task.slice_irq_start.store(
+        crate::accounting::interrupt_cycles(this_cpu()),
+        Ordering::Release,
+    );
     let now = narf_time::now_cycles();
     stamp_slice_start_at(task, cpu, now, now);
 }
 
-/// A direct return continues the root's adjusted slice, while dispatch and
+/// A direct return continues the root's adjusted slice, with the interrupt
+/// sample that it started with, while dispatch and
 /// wake-delay accounting still use the actual time of this resume.
 #[inline]
 fn stamp_slice_start_at(task: &KernelTask, cpu: usize, now: u64, slice_start: u64) {
@@ -2723,6 +2763,8 @@ fn stamp_slice_start_at(task: &KernelTask, cpu: usize, now: u64, slice_start: u6
             }
             crate::schedstat::note_dispatch(waited);
         }
+        // After the stamp, which may have ended a sleep.
+        cell.boost.arrive(cpu, now);
     }
     #[cfg(feature = "instruction-quantum")]
     {
@@ -2823,7 +2865,7 @@ fn slice_expired_unit_aware(task: &KernelTask, tsc_elapsed: u64, slice: u64) -> 
             return false;
         }
         let irq = crate::accounting::interrupt_cycles(this_cpu())
-            .saturating_sub(task.user_irq_start.load(Ordering::Acquire));
+            .saturating_sub(task.slice_irq_start.load(Ordering::Acquire));
         return tsc_elapsed.saturating_sub(irq) >= control.rr_remaining.load(Ordering::Acquire);
     }
     #[cfg(feature = "instruction-quantum")]
@@ -2960,7 +3002,9 @@ const fn zeroed_trap_frame() -> TrapFrame {
 /// to a dedicated stack before calling `future.poll(cx)`.
 pub struct KernelTask {
     user_scheduling: Option<alloc::sync::Arc<crate::user_policy::UserControl>>,
-    user_irq_start: AtomicU64,
+    /// The CPU's interrupt cycles when this slice started, so that the time
+    /// interrupts took since then is not counted as the task's.
+    slice_irq_start: AtomicU64,
     /// The future being driven. Pinned in a Box so its address is
     /// stable across poll calls.
     future: Pin<Box<dyn Future<Output = ()> + Send>>,
@@ -3255,7 +3299,7 @@ impl KernelTask {
         // address). Start with a placeholder.
         let mut me = Box::new(KernelTask {
             user_scheduling: None,
-            user_irq_start: AtomicU64::new(0),
+            slice_irq_start: AtomicU64::new(0),
             future: Box::pin(future),
             stack,
             // Default: free the stack to the buddy on drop. Set true only on
@@ -3499,18 +3543,14 @@ impl KernelTask {
             if !control.is_rt_or_dl() {
                 // No custom `sched_setattr` slice: `sched/base_slice_ns`.
                 let slice = if configured == 0 {
-                    crate::tunables::base_slice_cycles()
+                    crate::boost::dispatched_slice(this_cpu())
+                        .unwrap_or_else(crate::tunables::base_slice_cycles)
                 } else {
                     configured
                 };
                 if self.slice_cycles.load(Ordering::Relaxed) != slice {
                     self.slice_cycles.store(slice, Ordering::Release);
                 }
-            } else {
-                self.user_irq_start.store(
-                    crate::accounting::interrupt_cycles(this_cpu()),
-                    Ordering::Release,
-                );
             }
         }
         stamp_slice_start(self, this_cpu());
@@ -3824,6 +3864,19 @@ impl KernelTask {
         }
         self.exec_ctx.store(exec_ctx as *mut _, Ordering::Release);
         let cpu = this_cpu();
+        // Unlike on x86_64, neither the base slice nor one set with
+        // `sched_setattr` is enforced here yet, but only the default one. The
+        // boost policy depends on its slices.
+        if self
+            .user_scheduling
+            .as_ref()
+            .is_some_and(|c| !c.is_rt_or_dl())
+        {
+            let slice = crate::boost::dispatched_slice(cpu).unwrap_or(DEFAULT_SLICE_CYCLES);
+            if self.slice_cycles.load(Ordering::Relaxed) != slice {
+                self.slice_cycles.store(slice, Ordering::Release);
+            }
+        }
         stamp_slice_start(self, cpu);
         let saved_current = CURRENT_STACKFUL_TASK.inner[cpu].load(Ordering::Acquire);
         if !saved_current.is_null() {
@@ -4464,6 +4517,28 @@ fn consume_wake_preempt_due(task: &KernelTask, now: u64) -> bool {
     false
 }
 
+/// The tick found that `task` has used up its slice and that nothing else can
+/// run here, so it stays on the CPU without a new dispatch. Let the CPU's
+/// virtual-time floor follow it ([`crate::advance_lone_vfloor`]).
+///
+/// The time counted is at most what the executor charges when the task leaves:
+/// that count starts earlier, before the poll, and leaves out the same
+/// interrupts. A direct root's `tsc_started` already excludes its targets.
+#[inline]
+fn note_lone_run(task: &KernelTask, cpu: usize, current: u64, now: u64) {
+    let started = task.tsc_started.load(Ordering::Acquire);
+    if started == 0 {
+        return;
+    }
+    let interrupts = crate::accounting::interrupt_cycles(cpu)
+        .saturating_add(crate::accounting::interrupt_in_progress_cycles(cpu, now))
+        .saturating_sub(task.slice_irq_start.load(Ordering::Acquire));
+    crate::advance_lone_vfloor(
+        current,
+        now.saturating_sub(started).saturating_sub(interrupts),
+    );
+}
+
 /// Linux-style `TIF_NEED_RESCHED` publication for a tick that interrupted an
 /// own-stack user task in CPL0/EL1. Arbitrary kernel-mode preemption remains
 /// disabled; the completed syscall consumes the task-local request immediately
@@ -4488,6 +4563,9 @@ fn defer_user_resched_from_tick(task: &KernelTask, now: u64) {
         || rt_reconsider(task, this_cpu())
         || consume_wake_preempt_due(task, now);
     let tick_required = crate::tick_preemption_required(current, now, slice_expired || requested);
+    if slice_expired && !tick_required {
+        note_lone_run(task, this_cpu(), current, now);
+    }
     // `tick_preemption_required` already probes runnable work for an expired
     // ordinary slice. Probe separately only for the earlier fair quantum.
     let fair_sibling = !task
@@ -4548,7 +4626,7 @@ pub fn current_realtime_runtime_ns() -> u64 {
     };
     let elapsed = narf_time::now_cycles().saturating_sub(task.tsc_started.load(Ordering::Acquire));
     let irq = crate::accounting::interrupt_cycles(cpu)
-        .saturating_sub(task.user_irq_start.load(Ordering::Acquire));
+        .saturating_sub(task.slice_irq_start.load(Ordering::Acquire));
     narf_time::cycles_to_ns(
         control
             .continuous_cycles
@@ -4667,6 +4745,9 @@ pub unsafe fn try_preempt(frame: &mut TrapFrame) -> bool {
         || rt_reconsider(task, cpu)
         || consume_wake_preempt_due(task, now);
     if !crate::tick_preemption_required(current_id, now, slice_expired || need_resched) {
+        if slice_expired {
+            note_lone_run(task, cpu, current_id, now);
+        }
         return false;
     }
     if preempt_would_carry_rcu_readers() {
@@ -4893,6 +4974,9 @@ pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> b
         || rt_reconsider(task, cpu)
         || consume_wake_preempt_due(task, now);
     if !crate::tick_preemption_required(current_id, now, slice_expired || need_resched) {
+        if slice_expired {
+            note_lone_run(task, cpu, current_id, now);
+        }
         return false;
     }
     if preempt_would_carry_rcu_readers() {
@@ -5023,6 +5107,9 @@ unsafe fn try_preempt_user_inner(frame: &mut TrapFrame, tick: bool) -> bool {
         || rt_reconsider(task, cpu)
         || consume_wake_preempt_due(task, now);
     if !crate::tick_preemption_required(current_id, now, slice_expired || need_resched) {
+        if slice_expired {
+            note_lone_run(task, cpu, current_id, now);
+        }
         return false;
     }
     // SAFETY: live `task_ptr` as established above.
@@ -5235,14 +5322,12 @@ unsafe fn yield_current_stackful_from(cpu: usize, p: *mut KernelTask, select_yie
     unsafe {
         CURRENT_STACKFUL_TASK.inner[cpu].store(p, Ordering::Release);
         let task = &*p;
-        let now = narf_time::now_cycles();
-        let slice_start =
-            if direct && DIRECT_HANDOFF[cpu].returned_root.load(Ordering::Acquire) == p {
-                task.tsc_started.load(Ordering::Acquire)
-            } else {
-                now
-            };
-        stamp_slice_start_at(task, cpu, now, slice_start);
+        if direct && DIRECT_HANDOFF[cpu].returned_root.load(Ordering::Acquire) == p {
+            let slice_start = task.tsc_started.load(Ordering::Acquire);
+            stamp_slice_start_at(task, cpu, narf_time::now_cycles(), slice_start);
+        } else {
+            stamp_slice_start(task, cpu);
+        }
         if masked_trap_park {
             (*p).resume_irqs_masked.store(false, Ordering::Release);
         }
@@ -8311,6 +8396,115 @@ pub mod tests {
         }
         TestResult::Pass
     }
+
+    /// A task that runs on past its slice because nothing else can run brings
+    /// its class's virtual-time floor along, at its own weight and without the
+    /// time interrupts took. It does not while a peer waits.
+    fn smoke_lone_runner_carries_vruntime_floor() -> TestResult {
+        const START: u64 = 5_000_000;
+        const RAN: u64 = 1 << 20;
+        use crate::SchedClass::{Default as Fair, Realtime};
+        let cpu = this_cpu();
+        let saved = crate::current_sched_snapshot(cpu);
+        let current = crate::current_task_id();
+        let task = KernelTask::new(core::future::pending::<()>());
+        task.set_user_preempt(true);
+        task.set_slice_cycles(RAN / 2);
+        crate::__reset_queues_for_test();
+        let publish = |id: crate::TaskId, class: crate::SchedClass, priority: crate::Priority| {
+            for floor in &crate::VFLOOR[cpu].0 {
+                floor.store(0, Ordering::Relaxed);
+            }
+            crate::publish_sched_snapshot(
+                cpu,
+                crate::policy::CurrentTask {
+                    id,
+                    class,
+                    priority,
+                    batch: false,
+                    vruntime: START,
+                    vdeadline: START,
+                    cgroup: crate::priority::CgroupCpuConfig::default(),
+                    boost_level: 0,
+                },
+            );
+        };
+        // Interrupts stay masked, so that `RAN` and the interrupt time are
+        // exactly what the test sets.
+        let verdict = narf_lib::sync::without_interrupts(|| {
+            // Start the slice `RAN` cycles ago, with up to `interrupts` of them
+            // taken by interrupts. Returns the time now, and how many were.
+            let begin = |interrupts: u64| {
+                stamp_slice_start(&task, cpu);
+                let now = task.tsc_started.load(Ordering::Acquire);
+                task.tsc_started
+                    .store(now.saturating_sub(RAN), Ordering::Release);
+                let sample = task.slice_irq_start.load(Ordering::Acquire);
+                let interrupts = interrupts.min(sample);
+                task.slice_irq_start
+                    .store(sample - interrupts, Ordering::Release);
+                (now, interrupts)
+            };
+            let normal = crate::Priority::NORMAL;
+            for (class, priority, interrupts) in [
+                (Fair, normal, 0),
+                (Fair, normal, RAN / 4),
+                (Fair, crate::Priority(5), 0),
+                (Realtime, normal, 0),
+            ] {
+                publish(current, class, priority);
+                let (now, interrupts) = begin(interrupts);
+                note_lone_run(&task, cpu, current.raw(), now);
+                let weight = crate::eevdf::weight(class, priority, 100);
+                let ran = crate::eevdf::calc_delta_fair(RAN - interrupts, weight);
+                if crate::vfloor(cpu, class) != START + ran {
+                    return Err("the floor did not follow a task that ran alone");
+                }
+                let other = if class == Fair { Realtime } else { Fair };
+                if crate::vfloor(cpu, other) != 0 {
+                    return Err("a task moved the floor of another class");
+                }
+            }
+
+            // Another task's snapshot says nothing about this one.
+            publish(crate::TaskId(current.raw().wrapping_add(1)), Fair, normal);
+            let (now, _) = begin(0);
+            note_lone_run(&task, cpu, current.raw(), now);
+            if crate::vfloor(cpu, Fair) != 0 {
+                return Err("the floor moved by a stale snapshot");
+            }
+
+            // Through the tick. It asks for a switch when something else can
+            // run, which an interrupt on another CPU may bring about, and moves
+            // the floor when it does not.
+            crate::clear_budget_window(cpu);
+            crate::clear_need_resched(cpu);
+            for peer in [false, true] {
+                publish(current, Fair, normal);
+                crate::publish_runnable_peer(cpu, peer);
+                task.need_resched.store(false, Ordering::Release);
+                let (now, _) = begin(0);
+                defer_user_resched_from_tick(&task, now);
+                let switch = task.need_resched.load(Ordering::Acquire);
+                if peer && !switch {
+                    return Err("the tick kept a task on past its slice beside a peer");
+                }
+                let expected = if switch { 0 } else { START + RAN };
+                if crate::vfloor(cpu, Fair) != expected {
+                    return Err("the tick moved the floor without the task running on alone");
+                }
+            }
+            Ok(())
+        });
+        crate::clear_need_resched(cpu);
+        crate::__reset_queues_for_test();
+        crate::publish_sched_snapshot(cpu, saved);
+        match verdict {
+            Ok(()) => TestResult::Pass,
+            Err(reason) => TestResult::Fail(reason),
+        }
+    }
+    kernel_test_in!("scheduler/policy", smoke_lone_runner_carries_vruntime_floor);
 
     /// Linux-style deferred syscall-exit policy: the timer publishes a sticky
     /// task-local request after a core slice/budget decision or after the fair
@@ -11611,6 +11805,15 @@ pub mod tests {
                             child.fail(6);
                         }
                         let wake = child.root_waker.lock().take();
+                        // Its slot is not parked, so only the wake cell can say
+                        // that it slept and has to be placed again.
+                        if !wake
+                            .as_ref()
+                            .and_then(crate::scheduler_wake_cell)
+                            .is_some_and(|cell| cell.slept.load(Ordering::Relaxed))
+                        {
+                            child.fail(13);
+                        }
                         match wake {
                             Some(wake) => wake.wake(),
                             None => child.fail(1),
@@ -11718,6 +11921,7 @@ pub mod tests {
                 return TestResult::Fail("the target's yield did not resume the woken root first")
             }
             12 => return TestResult::Fail("the root resumed only after its target finished"),
+            13 => return TestResult::Fail("a root that blocked was not marked as asleep"),
             _ => return TestResult::Fail("unexpected root wake preemption failure"),
         }
         if !finished || !peer_done {

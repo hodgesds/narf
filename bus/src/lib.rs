@@ -59,6 +59,8 @@ pub mod module_wireless;
 pub mod msi;
 pub mod msix;
 pub mod numa;
+/// Child nodes of a bus controller's Devicetree node.
+pub mod of_bus;
 pub mod of_cpu;
 pub mod of_net;
 pub mod opp;
@@ -76,6 +78,7 @@ pub mod pci_express;
 pub mod pci_firmware;
 pub mod pci_ide;
 pub mod pci_link;
+pub mod pci_osc;
 pub mod pci_remove;
 pub mod pci_reset;
 pub(crate) mod pci_reset_quirks;
@@ -90,7 +93,10 @@ pub mod pcie_dpc;
 pub mod pcie_port;
 pub mod pcie_recovery;
 pub mod pm_qos;
+/// Matching devices with drivers that turn up in any order.
+pub mod probe_slot;
 pub mod registry;
+pub mod smmu_dt;
 pub mod sriov;
 pub mod vgaarb;
 pub mod vl805;
@@ -120,33 +126,35 @@ pub use driver_match::{
     module_dma_read, module_dma_wait8, module_dma_write, module_irq_set_handler,
     module_mmio_read32, module_mmio_wait32, module_mmio_write32, module_msix_claim,
     module_msix_enable, module_netif_link_state, module_netif_monitor_begin,
-    module_netif_monitor_end, module_netif_monitor_frame, module_netif_register,
-    module_netif_register_with_context, module_netif_rx, module_netif_set_link_layer,
-    module_pci_enable, module_pci_prepare_probe, module_spawn_poller, module_vmd_child_bus_publish,
-    module_vmd_child_bus_unpublish, probe_all as probe_all_pci, register as register_pci_driver,
-    register_module_pci_driver, register_remove as register_pci_remove,
-    register_shutdown as register_pci_shutdown, registered as registered_pci_drivers,
-    set_module_callback_call_gate, set_module_context_retired_hook, set_module_probe_call_gate,
-    set_module_tx_call_gate, set_module_wireless_event_call_gate, set_probe_log,
-    set_probe_log_hook, shutdown_bound as shutdown_bound_pci_devices,
-    unregister_module_pci_drivers, unregister_module_vmd_child_buses, MatchKind,
-    ModuleCallbackCallGate, ModuleCallbackFn, ModuleContextRetiredHook, ModuleProbeCallGate,
-    ModuleProbeFn, ModuleTxCallGate, ModuleTxCallback, ModuleTxCtxFn, ModuleTxFn, ModuleTxMetaFn,
-    ModuleWirelessEventCallGate, ModuleWirelessEventFn, PciMatch, PciProbeFn, PciRemoveFn,
-    PciShutdownFn, ProbeError, SystemState,
+    module_netif_monitor_enable_tx, module_netif_monitor_end, module_netif_monitor_frame,
+    module_netif_register, module_netif_register_with_context, module_netif_rx,
+    module_netif_set_link_layer, module_pci_enable, module_pci_prepare_probe, module_spawn_poller,
+    module_vmd_child_bus_publish, module_vmd_child_bus_unpublish, probe_all as probe_all_pci,
+    register as register_pci_driver, register_module_pci_driver,
+    register_remove as register_pci_remove, register_shutdown as register_pci_shutdown,
+    registered as registered_pci_drivers, set_module_callback_call_gate,
+    set_module_context_retired_hook, set_module_probe_call_gate, set_module_tx_call_gate,
+    set_module_wireless_event_call_gate, set_probe_log, set_probe_log_hook,
+    shutdown_bound as shutdown_bound_pci_devices, unregister_module_pci_drivers,
+    unregister_module_vmd_child_buses, MatchKind, ModuleCallbackCallGate, ModuleCallbackFn,
+    ModuleContextRetiredHook, ModuleProbeCallGate, ModuleProbeFn, ModuleTxCallGate,
+    ModuleTxCallback, ModuleTxCtxFn, ModuleTxFn, ModuleTxMetaFn, ModuleWirelessEventCallGate,
+    ModuleWirelessEventFn, PciMatch, PciProbeFn, PciRemoveFn, PciShutdownFn, ProbeError,
+    SystemState,
 };
 pub use dt_match::{
     bound as bound_dt_nodes, probe_all as probe_all_dt, probe_blob as probe_dt_blob,
-    register as register_dt_driver, registered as registered_dt_drivers,
-    unregister as unregister_dt_driver, DtMatch, DtProbeFn,
+    register as register_dt_driver, register_deferred_probe, registered as registered_dt_drivers,
+    unregister as unregister_dt_driver, DeferredProbeFn, DtMatch, DtProbeFn,
 };
 pub use hotplug::{dispatch_event, register_listener, HotplugError, HotplugEvent, HotplugListener};
 pub use msix::{enable_msix, MsixError, MsixTable, MsixVector};
 pub use pci_cfg::{find_by_name as find_pci_device, pci_name};
 pub use pci_driver_core::PciOpError;
 pub use registry::{
-    append_devices, boot_dtb, bootstrap_registry_authority, claim_device, claim_device_cap,
-    devices, init, snapshot, BusDeviceCap, BusDeviceHandle, BusRegistryCap, ClaimError,
+    append_devices, append_devices_parked, boot_dtb, bootstrap_registry_authority, claim_device,
+    claim_device_cap, devices, init, snapshot, BusDeviceCap, BusDeviceHandle, BusRegistryCap,
+    ClaimError,
 };
 pub use vmd_domain::{
     allocate_domain_mmio as allocate_vmd_mmio, domain_for_device as vmd_domain_for_device,

@@ -88,16 +88,26 @@ fn faccessat_common(ctx: &mut dyn TrapContext, dirfd: u64, path_ptr: u64, mode: 
             }
             return;
         } else if dirfd == -100 {
-            let path = resolve_from_pin(task, ".");
-            access_path(ctx, &path, mode, false, eaccess);
+            let path = CheckedPath::unwalked(resolve_from_pin(task, "."));
+            access_path(ctx, path, mode, false, eaccess);
             return;
         } else {
             ctx.set_return(errno_ret(EBADF));
             return;
         }
     }
-    let effective = match resolve_at_path(task, dirfd, &raw) {
+    let (effective, start) = match resolve_at_path_from(task, dirfd, &raw) {
         Ok(path) => path,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
+    // `file/`, `file/.` and `file/../x` are -ENOTDIR in the literal walk;
+    // a trailing slash also forces the final link to be followed.
+    let walked = walk_literal_path(task, &effective, start, access_creds(eaccess));
+    let (walked, dir_named) = match walked {
+        Ok(walked) => walked,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
@@ -117,9 +127,8 @@ fn faccessat_common(ctx: &mut dyn TrapContext, dirfd: u64, path_ptr: u64, mode: 
     // cross this final magic link.
     #[cfg(feature = "container")]
     if follow {
-        let path = resolve_from_pin(task, &effective);
         let proc_prefix = apply_chroot("/proc");
-        if let Some(nsfd) = proc_namespace_fd_from_path(task, &path, &proc_prefix) {
+        if let Some(nsfd) = proc_namespace_fd_from_path(task, &walked, &proc_prefix) {
             let file: alloc::sync::Arc<dyn narf_filesystem::FileOps> = nsfd;
             access_file(ctx, &file, mode, eaccess);
             return;
@@ -132,7 +141,7 @@ fn faccessat_common(ctx: &mut dyn TrapContext, dirfd: u64, path_ptr: u64, mode: 
     if follow {
         // `/proc/<pid>/fd/N` is the pid's descriptor N, not the caller's.
         if let Some((owner, n)) = proc_fd_link_owner(task, &effective) {
-            if owner != task && !ptrace_may_access_mode(task, owner, PtraceCreds::Fs) {
+            if owner != task && !ptrace_may_access_mode(task, owner, access_creds(eaccess)) {
                 ctx.set_return(errno_ret(EACCES));
                 return;
             }
@@ -143,45 +152,50 @@ fn faccessat_common(ctx: &mut dyn TrapContext, dirfd: u64, path_ptr: u64, mode: 
             }
         }
     }
-    // `file/`, `file/.` and `file/../x` are -ENOTDIR in the literal walk;
-    // a trailing slash also forces the final link to be followed.
-    let path = match literal_walk_check(task, &effective) {
-        Ok(Some(dir)) => dir,
-        Ok(None) => resolve_from_pin(task, &effective),
-        Err(errno) => {
-            ctx.set_return(errno_ret(errno));
-            return;
-        }
-    };
-    access_path(ctx, &path, mode, follow, eaccess);
+    access_path(ctx, walked, mode, follow || dir_named, eaccess);
 }
 
-fn access_path(ctx: &mut dyn TrapContext, path: &str, mode: u32, follow: bool, eaccess: bool) {
-    // LOOKUP_FOLLOW: expand the final link the way chdir does before the
-    // node-level lookups below, which do not follow a final symlink. A
-    // resolver that gives up is out of link budget: -ELOOP.
-    let followed;
-    let path = if follow {
-        match resolve_vfs_symlink_path(path, true) {
-            Some(p) => {
-                followed = p;
-                followed.as_str()
-            }
-            None => {
-                ctx.set_return(errno_ret(ELOOP));
+/// `access_override_creds`: the walk goes by the real ids, but for AT_EACCESS.
+fn access_creds(eaccess: bool) -> PtraceCreds {
+    if eaccess {
+        PtraceCreds::Fs
+    } else {
+        PtraceCreds::Access
+    }
+}
+
+fn access_path(
+    ctx: &mut dyn TrapContext,
+    path: CheckedPath,
+    mode: u32,
+    follow: bool,
+    eaccess: bool,
+) {
+    // LOOKUP_FOLLOW: go on along the final link before the node-level
+    // lookups below, which do not follow a final symlink.
+    let walked = if follow {
+        match path.follow_to_open_file(false) {
+            Ok(walked) => walked,
+            Err(errno) => {
+                ctx.set_return(SyscallReturn::ok(errno as u64));
                 return;
             }
         }
     } else {
         path
     };
+    let path: &str = &walked;
     // The expansion stops AT a proc-fd magic link (`/dev/stdin` ->
     // `/proc/self/fd/0`); following it lands on the descriptor's own file,
     // which is what is checked — a pipe's or socket's inode included.
     let landed;
-    let path = if follow {
+    let path = if walked.follows(follow) {
         let task = current_task_id();
-        match visible_path_of(task, path).and_then(|visible| proc_fd_landing(task, visible)) {
+        let creds = access_creds(eaccess);
+        let landing = walked.fd_landing(creds).or_else(|| {
+            visible_path_of(task, path).and_then(|p| proc_fd_landing_as(task, p, creds))
+        });
+        match landing {
             Some(ProcFdLanding::Object(file)) => {
                 access_file(ctx, &file, mode, eaccess);
                 return;
@@ -189,6 +203,10 @@ fn access_path(ctx: &mut dyn TrapContext, path: &str, mode: u32, follow: bool, e
             Some(ProcFdLanding::Path(host)) => {
                 landed = host;
                 landed.as_str()
+            }
+            Some(ProcFdLanding::Refused) => {
+                ctx.set_return(errno_ret(EACCES));
+                return;
             }
             None => path,
         }
@@ -214,17 +232,35 @@ fn access_path(ctx: &mut dyn TrapContext, path: &str, mode: u32, follow: bool, e
     // every directory (especially a mount root) as ENOENT makes systemd undo
     // the successful mount and abort PID 1.
     if let Some(dir) = resolve_dir_absolute(path) {
-        let (uid, gid) = dir.dir_owners();
-        // `DirOps` has no xattr surface, so a directory's ACL is not
-        // reachable from here — see the LINUX-GAP note on `acl_of_file`
-        // consumers in `filesystem/src/posix_acl.rs`.
-        set_access_result(ctx, mode, dir.dir_mode(), uid, gid, true, None, eaccess);
+        access_dir(ctx, &*dir, mode, eaccess);
     } else {
         // `user_path_at` failing: -ENOTDIR for a non-directory ancestor,
         // -ELOOP, -EACCES for an unsearchable ancestor, -ENAMETOOLONG —
         // not only -ENOENT, which is all this used to report.
         ctx.set_return(errno_ret(path_lookup_errno(path, None)));
     }
+}
+
+/// [`access_file`] on a directory: `fuse_permission` asks the server where it
+/// is the one that decides.
+fn access_dir(
+    ctx: &mut dyn TrapContext,
+    dir: &dyn narf_filesystem::DirOps,
+    mode: u32,
+    eaccess: bool,
+) {
+    let answer = dir_server_access(dir, mode, !eaccess).unwrap_or_else(|| {
+        // `DirOps` has no xattr surface, so a directory's ACL is not
+        // reachable from here — see the LINUX-GAP note on `acl_of_file`
+        // consumers in `filesystem/src/posix_acl.rs`.
+        dir_inode_permission(dir, || {
+            access_permitted(mode, dir.dir_mode(), dir.dir_owners(), true, None, eaccess)
+        })
+    });
+    ctx.set_return(match answer {
+        Ok(()) => SyscallReturn::ok(0),
+        Err(error) => errno_ret(copy_fs_errno(error)),
+    });
 }
 
 /// `inode_permission(inode, mode | MAY_ACCESS)` on a resolved node.
@@ -234,132 +270,79 @@ fn access_file(
     mode: u32,
     eaccess: bool,
 ) {
-    match poll_blocking(file.access(mode)) {
-        Some(Ok(())) => ctx.set_return(SyscallReturn::ok(0)),
-        Some(Err(narf_filesystem::FsError::PermissionDenied)) => ctx.set_return(errno_ret(EACCES)),
-        Some(Err(narf_filesystem::FsError::Unsupported)) | None => {
-            let st = file.stat();
-            let (uid, gid) = file.owners();
-            // `fs/namei.c::acl_permission_check` consults the inode's
-            // ACCESS ACL between the owner test and the group/other
-            // mode bits. Fetch it here so `access(2)` answers the same
-            // question the ACL'd inode would: without this the check
-            // silently degrades to mode bits and reports EACCES for a
-            // path a `setfacl -m u:$uid:rwx` grants.
-            let acl = match poll_blocking(narf_filesystem::acl_of_file(
-                file.as_ref(),
-                narf_filesystem::AclType::Access,
-            )) {
-                Some(Ok(acl)) => acl,
-                // A stored ACL that does not decode is NOT a fallback
-                // to the mode bits: `check_acl` returns the decode
-                // error and `generic_permission` passes anything that
-                // is not -EACCES straight out to the caller.
-                Some(Err(narf_filesystem::FsError::Unsupported)) => {
-                    ctx.set_return(errno_ret(EOPNOTSUPP));
-                    return;
-                }
-                Some(Err(_)) => {
-                    ctx.set_return(errno_ret(EINVAL));
-                    return;
-                }
-                // `poll_blocking` gave up — the park failed or the
-                // fallback poll budget ran out. Fall back to the mode
-                // bits, which is what the sibling `file.access(mode)`
-                // arm above already does for its own `None`.
-                None => None,
-            };
-            set_access_result(
-                ctx,
-                mode,
-                st.mode.perms,
-                uid,
-                gid,
-                st.mode.file_type == narf_filesystem::FileType::Dir,
-                acl.as_ref(),
-                eaccess,
-            );
+    // `fuse_permission` asks this even for F_OK, and of the caller's own
+    // credential: the ids that access(2) puts in its place are not looked at.
+    if !file.admits_caller() {
+        ctx.set_return(errno_ret(EACCES));
+        return;
+    }
+    if let Some(dir) = served_dir(&**file) {
+        access_dir(ctx, &*dir, mode, eaccess);
+        return;
+    }
+    let st = file.stat();
+    // `fs/namei.c::acl_permission_check` consults the inode's
+    // ACCESS ACL between the owner test and the group/other
+    // mode bits. Fetch it here so `access(2)` answers the same
+    // question the ACL'd inode would: without this the check
+    // silently degrades to mode bits and reports EACCES for a
+    // path a `setfacl -m u:$uid:rwx` grants.
+    let acl = match poll_blocking(narf_filesystem::acl_of_file(
+        file.as_ref(),
+        narf_filesystem::AclType::Access,
+    )) {
+        Some(Ok(acl)) => acl,
+        // A stored ACL that does not decode is NOT a fallback
+        // to the mode bits: `check_acl` returns the decode
+        // error and `generic_permission` passes anything that
+        // is not -EACCES straight out to the caller.
+        Some(Err(narf_filesystem::FsError::Unsupported)) => {
+            ctx.set_return(errno_ret(EOPNOTSUPP));
+            return;
         }
-        _ => ctx.set_return(errno_ret(EIO)),
-    }
-}
-
-/// `fs/open.c::access_override_creds` — unless `AT_EACCESS`, access(2)
-/// answers for the REAL ids, not the effective/fs ones:
-///
-/// ```text
-///     override_cred->fsuid = override_cred->uid;
-///     override_cred->fsgid = override_cred->gid;
-///     if (!issecure(SECURE_NO_SETUID_FIXUP)) {
-///             if (!uid_eq(override_cred->uid, root_uid))
-///                     cap_clear(override_cred->cap_effective);
-///             else
-///                     override_cred->cap_effective = override_cred->cap_permitted;
-///     }
-/// ```
-///
-/// That is the whole point of access(2) for a set-uid program: "could the
-/// user who ran me open this?" Using the fs ids answered for the program's
-/// owner instead.
-fn access_accessor(
-    task: u64,
-    file_uid: u32,
-    file_gid: u32,
-    eaccess: bool,
-) -> narf_filesystem::Accessor {
-    let mut acc = accessor_for_inode(task, file_uid, file_gid);
-    if eaccess {
-        return acc;
-    }
-    let ids = read_uidgid(task);
-    #[cfg(feature = "container")]
-    let initial_ns = {
-        let uns = crate::namespaces::current_user_ns(task);
-        acc.uid = ids.uid;
-        acc.gid = ids.gid;
-        uns.is_initial()
-    };
-    #[cfg(not(feature = "container"))]
-    let initial_ns = {
-        acc.uid = ids.uid;
-        acc.gid = ids.gid;
-        true
-    };
-    if !issecure(task, SECURE_NO_SETUID_FIXUP) {
-        if ids.uid != 0 {
-            acc.dac_override = false;
-            acc.dac_read_search = false;
-        } else if initial_ns {
-            // A non-initial user namespace never holds DAC authority over
-            // host inodes (see `current_accessor`); that stays withheld.
-            let permitted = read_caps(task).permitted;
-            acc.dac_override = permitted & (1u64 << CAP_DAC_OVERRIDE) != 0;
-            acc.dac_read_search = permitted & (1u64 << CAP_DAC_READ_SEARCH) != 0;
+        Some(Err(_)) => {
+            ctx.set_return(errno_ret(EINVAL));
+            return;
         }
+        // `poll_blocking` gave up — the park failed or the
+        // fallback poll budget ran out. Fall back to the mode
+        // bits, which is what the sibling `file.access(mode)`
+        // below does for its own `None`.
+        None => None,
+    };
+    let is_dir = st.mode.file_type == narf_filesystem::FileType::Dir;
+    let owners = file.owners();
+    if !access_permitted(mode, st.mode.perms, owners, is_dir, acl.as_ref(), eaccess) {
+        ctx.set_return(errno_ret(EACCES));
+        return;
     }
-    acc
+    // A filesystem with a check of its own (`fuse_access`, and `ovl_permission`
+    // of the real inode) can refuse what the mode allows, not the reverse.
+    ctx.set_return(match poll_blocking(file.access(mode, !eaccess)) {
+        Some(Ok(())) | Some(Err(narf_filesystem::FsError::Unsupported)) | None => {
+            SyscallReturn::ok(0)
+        }
+        Some(Err(error)) => errno_ret(copy_fs_errno(error)),
+    });
 }
 
 /// `is_dir` selects Linux's directory override rules: CAP_DAC_READ_SEARCH
 /// grants search on a directory but never write, while on a regular file
 /// CAP_DAC_OVERRIDE cannot grant execute unless some execute bit is set.
-#[allow(clippy::too_many_arguments)]
-fn set_access_result(
-    ctx: &mut dyn TrapContext,
+fn access_permitted(
     mode: u32,
     perms: u16,
-    uid: u32,
-    gid: u32,
+    (uid, gid): (u32, u32),
     is_dir: bool,
     acl: Option<&narf_filesystem::PosixAcl>,
     eaccess: bool,
-) {
+) -> bool {
     let request = narf_filesystem::AccessRequest {
         read: mode & 4 != 0,
         write: mode & 2 != 0,
         exec: mode & 1 != 0,
     };
-    let allowed = narf_filesystem::posix_access_ok_with_acl(
+    narf_filesystem::posix_access_ok_with_acl(
         narf_filesystem::FileOwner {
             uid,
             gid,
@@ -369,12 +352,7 @@ fn set_access_result(
         &access_accessor(current_task_id(), uid, gid, eaccess),
         request,
         acl,
-    );
-    ctx.set_return(if allowed {
-        SyscallReturn::ok(0)
-    } else {
-        errno_ret(EACCES)
-    });
+    )
 }
 
 pub(crate) fn sys_chown(ctx: &mut dyn TrapContext) {

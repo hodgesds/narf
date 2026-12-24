@@ -18,6 +18,7 @@ fn policy() -> narf_wireless::reg::RegulatoryDomain {
                 max_bandwidth_mhz: 40,
                 max_power_dbm: 17,
                 flags: RegFlags::NO_IR,
+                dfs_cac_ms: 0,
             },
             RegRule {
                 freq_start_mhz: 5170,
@@ -25,6 +26,7 @@ fn policy() -> narf_wireless::reg::RegulatoryDomain {
                 max_bandwidth_mhz: 160,
                 max_power_dbm: 17,
                 flags: RegFlags::NO_IR | RegFlags::DFS,
+                dfs_cac_ms: 0,
             },
             RegRule {
                 freq_start_mhz: 5945,
@@ -32,6 +34,7 @@ fn policy() -> narf_wireless::reg::RegulatoryDomain {
                 max_bandwidth_mhz: 160,
                 max_power_dbm: 17,
                 flags: RegFlags::NO_IR,
+                dfs_cac_ms: 0,
             },
         ],
     }

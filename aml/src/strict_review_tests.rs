@@ -126,7 +126,26 @@ fn dsdt_revision_establishes_the_strict_integer_profile() -> TestResult {
     let _namespace = unsafe { crate::__test_namespace_scope() };
     for revision in [1u8, 2] {
         crate::__reset_for_test();
-        let aml = device(b"ZREV", b"\x08VALU\x01");
+        let mut aml = b"\x08VALU\x01".to_vec();
+        for (name, body) in [
+            // Return (Ones); Return (LTrue): `LEqual (One, One)`.
+            (b"ONES", &b"\xa4\xff"[..]),
+            (b"TRUE", b"\xa4\x93\x01\x01"),
+            // Return (Add (0xFFFFFFFF, 2)), (Subtract (0, 1)), (Not (1)).
+            (b"ADDT", b"\xa4\x72\x0c\xff\xff\xff\xff\x0a\x02\x00"),
+            (b"SUBT", b"\xa4\x74\x00\x01\x00"),
+            (b"NOTT", b"\xa4\x80\x01\x00"),
+            // Store (Multiply (0x80000001, 2), Local0), Return (Local0).
+            (b"LOCL", b"\x77\x0c\x01\x00\x00\x80\x0a\x02\x60\xa4\x60"),
+            // Return (0x0000000500000007).
+            (b"QWRD", b"\xa4\x0e\x07\x00\x00\x00\x05\x00\x00\x00"),
+            // Return (ShiftLeft (3, 31)).
+            (b"SHFT", b"\xa4\x79\x0a\x03\x0a\x1f\x00"),
+        ] {
+            aml.extend_from_slice(&method(name, 0, body));
+        }
+        aml.extend_from_slice(&method(b"ARGS", 1, b"\xa4\x68"));
+        let aml = device(b"ZREV", &aml);
         let mut table = vec![0u8; 36];
         table[..4].copy_from_slice(b"DSDT");
         table[4..8].copy_from_slice(&((36 + aml.len()) as u32).to_le_bytes());
@@ -142,13 +161,32 @@ fn dsdt_revision_establishes_the_strict_integer_profile() -> TestResult {
         if unsafe { crate::walk_aml_table(physical, "\\") }.is_err() {
             return TestResult::Fail("actual DSDT revision fixture could not be parsed");
         }
-        let value = evaluate_object("\\ZREV.VALU", &[]);
-        if (revision == 1 && value != Err(Error::Unsupported))
-            || (revision == 2 && value != Ok(Value::Integer(1)))
-        {
-            return TestResult::Fail(
-                "strict integer width was guessed instead of using actual DSDT revision",
-            );
+        if evaluate_object("\\ZREV.VALU", &[]) != Ok(Value::Integer(1)) {
+            return TestResult::Fail("a DSDT of known revision was not evaluated");
+        }
+        // Each value under 32-bit and under 64-bit Integers.
+        for (name, narrow, wide) in [
+            ("ONES", 0xFFFF_FFFF, u64::MAX),
+            ("TRUE", 0xFFFF_FFFF, u64::MAX),
+            ("ADDT", 1, 0x1_0000_0001),
+            ("SUBT", 0xFFFF_FFFF, u64::MAX),
+            ("NOTT", 0xFFFF_FFFE, u64::MAX - 1),
+            ("LOCL", 2, 0x1_0000_0002),
+            ("QWRD", 7, 0x5_0000_0007),
+            ("SHFT", 0x8000_0000, 0x1_8000_0000),
+        ] {
+            let want = if revision == 1 { narrow } else { wide };
+            let path = alloc::format!("\\ZREV.{name}");
+            if evaluate_object(&path, &[]) != Ok(Value::Integer(want)) {
+                return TestResult::Fail(
+                    "strict integer width was guessed instead of using actual DSDT revision",
+                );
+            }
+        }
+        let want = if revision == 1 { 9 } else { 0x7_0000_0009 };
+        let args = [Value::Integer(0x7_0000_0009)];
+        if evaluate_object("\\ZREV.ARGS", &args) != Ok(Value::Integer(want)) {
+            return TestResult::Fail("a method argument has the wrong integer width");
         }
     }
     crate::__reset_for_test();

@@ -509,8 +509,12 @@ fn smoke_probe_catches_page_fault() -> TestResult {
     }
 
     let caught = probe::disarm();
+    // A supervisor write to a not-present page raises error code 2 (W, not
+    // P): the one value that also equals the NMI vector, so it checks that
+    // the trap entry tells the vector and error-code slots apart.
     match caught.vector {
-        Some(14) => TestResult::Pass,
+        Some(14) if caught.error_code & 0x7 == 0x2 => TestResult::Pass,
+        Some(14) => TestResult::Fail("#PF caught with the wrong error code (expected W, not P)"),
         Some(_) => TestResult::Fail("wrong vector caught (not #PF)"),
         None => TestResult::Fail("probe didn't catch the expected #PF"),
     }
@@ -1116,6 +1120,68 @@ fn smoke_pcid_confined_slots_applied() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_pcid_confined_slots_applied);
+
+/// S6 validation smoke (#4011): the cross-domain fault itself, not
+/// just the clone structure. On PCID silicon, entering DRIVER_0's
+/// clone and loading from DRIVER_1's private slot — and from a
+/// confined BPF slot — must #PF not-present at the PML4 level. This
+/// is the run that turns "reviewed and unexercised" into exercised;
+/// it skips everywhere without an active PCID enforcer, which is
+/// every runner available today (see docs/DOMAIN_BACKENDS.md), and
+/// the skip is the honest state until a PCID-capable runner exists.
+#[cfg(target_arch = "x86_64")]
+fn smoke_pcid_cross_domain_private_va_faults() -> TestResult {
+    use core::arch::asm;
+    use narf_arch::x86_64::{pcid, probe};
+
+    if !pcid::is_active() || !pcid::pcide_enabled() {
+        return TestResult::Skip("PCID enforcer not active (no PCID-capable runner)");
+    }
+    let Some(foreign_private) = crate::domain::domain_va_base(10) else {
+        return TestResult::Fail("domain_va_base rejected DRIVER_1");
+    };
+    let confined = 0xFFFF_0000_0000_0000u64 | ((crate::bpf_text::BPF_TEXT_PML4_SLOT as u64) << 39);
+
+    for addr in [foreign_private, confined] {
+        let recovery: u64;
+        // SAFETY: LEA of a local label is always safe.
+        unsafe {
+            asm!(
+                "lea {rec}, [98f + rip]",
+                rec = out(reg) recovery,
+                options(nostack, preserves_flags),
+            );
+        }
+        // SAFETY: PCID active with PCIDE on; domains 0/9 are valid.
+        // The clone shares the kernel image and stack slots, so the
+        // trap handler and the recovery label stay reachable.
+        let scope = unsafe { pcid::enter_domain(0, 9) };
+        probe::arm(recovery);
+        // SAFETY: deliberately faulting load, probe-armed; if the
+        // load succeeds the fence leaked and the test fails below.
+        unsafe {
+            asm!(
+                "mov {v}, byte ptr [{ptr}]",
+                "98:",
+                ptr = in(reg) addr,
+                v = out(reg_byte) _,
+                options(nostack),
+            );
+        }
+        let caught = probe::disarm();
+        // SAFETY: matched scope.
+        unsafe { pcid::exit_domain(scope) };
+        match caught.vector {
+            Some(14) if caught.error_code & 1 == 0 => {}
+            Some(14) => return TestResult::Fail("cross-domain load faulted present, not absent"),
+            Some(_) => return TestResult::Fail("cross-domain load caught wrong vector"),
+            None => return TestResult::Fail("cross-domain load did not fault: fence leaked"),
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("memory", smoke_pcid_cross_domain_private_va_faults);
 
 #[cfg(target_arch = "x86_64")]
 fn smoke_pcid_domain_private_va_layout() -> TestResult {
@@ -5980,6 +6046,88 @@ fn smoke_memory_fork_copies_pinned_read_only_page() -> TestResult {
 ))]
 kernel_test_in!("memory", smoke_memory_fork_copies_pinned_read_only_page);
 
+/// A page held without a pin (`FOLL_GET`, what `vmsplice` leaves in a pipe) is
+/// shared by fork, not copied. The parent's leaf becomes read-only although
+/// the frame had two owners before, so the parent's next write goes to a copy
+/// and the holder keeps the bytes it took.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "kernel-test"
+))]
+fn smoke_memory_fork_shares_a_page_held_without_a_pin() -> TestResult {
+    use crate::address_space::__test_fork_write_protected_pages;
+    use crate::frame::{self, cow};
+    use crate::{AddressSpace, Region, RegionPerms, VirtAddr};
+
+    cow::__test_clear();
+    // SAFETY: paging is live in the kernel-test harness and this test owns
+    // the fresh root until teardown.
+    let parent = match unsafe { AddressSpace::new_for_user() } {
+        Ok(parent) => parent,
+        Err(_) => return TestResult::Skip("fork hold parent root unavailable"),
+    };
+    let Ok(held) = frame::alloc_frame() else {
+        return TestResult::Skip("fork hold frame unavailable");
+    };
+    let held = held.start_address();
+    let base = VirtAddr::new(0x0000_0080_3b20_0000);
+    // SAFETY: freshly allocated, exclusively owned frame.
+    unsafe { *held.kernel_mut_ptr::<u32>() = 0xc3c3_c3c3 };
+    if parent
+        .map_region(Region {
+            base,
+            len: 0x1000,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![held].into(),
+        })
+        .is_err()
+    {
+        return TestResult::Fail("fork hold VMA setup failed");
+    }
+    let Some(hold) = parent.get_user_page(base) else {
+        return TestResult::Fail("ordinary RAM hold refused");
+    };
+    if cow::count(held) != 2 || !cow::is_pinned(held) || cow::is_dma_pinned(held) {
+        return TestResult::Fail("a hold without a pin is not counted as one");
+    }
+    let protected_before = __test_fork_write_protected_pages();
+    // SAFETY: exclusively owned inactive parent.
+    let child = match unsafe { parent.clone_for_fork() } {
+        Ok(child) => child,
+        Err(_) => return TestResult::Fail("clone_for_fork"),
+    };
+    if child.lookup(base).expect("child page").phys[0] != held || cow::count(held) != 3 {
+        return TestResult::Fail("a page held without a pin was not shared with the child");
+    }
+    if __test_fork_write_protected_pages() - protected_before != 1 {
+        return TestResult::Fail("fork left the parent's leaf of a held page writable");
+    }
+    drop(child);
+    // SAFETY: live inactive root; the harness has the direct map and the
+    // initialised allocator that a write fault has.
+    if unsafe { parent.cow_split_on_write(base) }.is_err()
+        || parent.lookup(base).expect("parent page").phys[0] == held
+    {
+        return TestResult::Fail("the parent's write did not go to a copy");
+    }
+    // SAFETY: the hold retains this frame, and nobody writes it.
+    if hold.phys() != held || unsafe { *held.kernel_ptr::<u32>() } != 0xc3c3_c3c3 {
+        return TestResult::Fail("the holder lost the bytes it took");
+    }
+    drop(hold);
+    drop(parent);
+    if cow::count(held) != 0 || cow::is_pinned(held) {
+        return TestResult::Fail("teardown left the hold behind");
+    }
+    cow::__test_clear();
+    TestResult::Pass
+}
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "kernel-test"
+))]
+kernel_test_in!("memory", smoke_memory_fork_shares_a_page_held_without_a_pin);
+
 /// The first fork write-protects exactly the resident writable private
 /// pages it newly shares; a repeated fork of the unchanged parent selects
 /// none of them again — settled read-only leaves are skipped without a
@@ -8682,6 +8830,28 @@ fn smoke_memory_anon_reclaim_cursor_rotates() -> TestResult {
             || wrapped[0].base.as_u64() != base.as_u64()
         {
             return TestResult::Fail("reclaim cursor did not wrap to the first VMA");
+        }
+
+        // A walk in small steps, begun in the middle, sees every page once.
+        use crate::reclaim::{AnonScan, AnonWalk};
+        let scan = AnonScan {
+            max_pages: 4,
+            ..AnonScan::ALL
+        };
+        let mut walk = AnonWalk::default();
+        let mut seen = [0usize; N];
+        for _ in 0..N {
+            let mut out = alloc::vec::Vec::new();
+            aspace.collect_anon_reclaim_candidates_in(&mut out, 64, scan, &mut walk);
+            for run in out {
+                let first = ((run.base.as_u64() - base.as_u64()) / 4096) as usize;
+                seen[first..first + run.pages]
+                    .iter_mut()
+                    .for_each(|n| *n += 1);
+            }
+        }
+        if !walk.done || seen != [1; N] {
+            return TestResult::Fail("a walk did not see every page once");
         }
         TestResult::Pass
     })();
@@ -13357,7 +13527,7 @@ fn smoke_pluggable_pager() -> TestResult {
         current_pager_name, install_pager, NoopPager, Pager, PagerAuthority, PagerError, ZpoolPager,
     };
     use crate::reclaim::PageFlags;
-    use crate::PhysAddr;
+    use crate::{alloc_frame_anywhere, free_frame, PhysAddr, PhysFrame};
     use narf_capabilities::{Cap, Grant};
 
     // Default after boot: NoopPager.
@@ -13365,37 +13535,108 @@ fn smoke_pluggable_pager() -> TestResult {
         return TestResult::Fail("default pager is not 'noop'");
     }
 
-    let cap: Cap<PagerAuthority, Grant> = Cap::<PagerAuthority, Grant>::bootstrap();
+    // Real ZpoolPager round-trip on a directly held instance with a
+    // one-page capacity bound.
+    let pager = ZpoolPager::with_capacity_pages(1);
+    let frame = match alloc_frame_anywhere() {
+        Ok(frame) => frame,
+        Err(_) => return TestResult::Skip("frame allocator drained"),
+    };
+    let phys = frame.start_address();
+    // SAFETY: `frame` is exclusively owned here; `kernel_mut_ptr`
+    // yields a mapping valid for a 4 KiB write.
+    let page = unsafe { &mut *phys.kernel_mut_ptr::<[u8; 4096]>() };
+    for (i, byte) in page.iter_mut().enumerate() {
+        *byte = (i as u8).wrapping_mul(7).wrapping_add(1);
+    }
+    let slot = match pager.page_out(phys, PageFlags::empty()) {
+        Ok(slot) => slot,
+        Err(_) => {
+            free_frame(frame);
+            return TestResult::Fail("ZpoolPager page_out failed");
+        }
+    };
+    // Capacity bound, LOCKED, and misaligned refusals.
+    if pager.page_out(phys, PageFlags::empty()) != Err(PagerError::NoBacking) {
+        free_frame(frame);
+        return TestResult::Fail("ZpoolPager did not enforce its capacity bound");
+    }
+    if pager.page_out(phys, PageFlags::LOCKED) != Err(PagerError::BadFlags) {
+        free_frame(frame);
+        return TestResult::Fail("ZpoolPager did not reject LOCKED with BadFlags");
+    }
+    if pager.page_out(PhysAddr::new(phys.raw() + 1), PageFlags::empty())
+        != Err(PagerError::BadAddress)
+    {
+        free_frame(frame);
+        return TestResult::Fail("ZpoolPager did not reject a misaligned address");
+    }
+    let stats = pager.stats();
+    if stats.stored_pages != 1 || stats.capacity_pages != Some(1) || stats.page_outs != 1 {
+        free_frame(frame);
+        return TestResult::Fail("ZpoolPager stats do not reflect the stored page");
+    }
+    // The caller may free the original frame once page-out succeeds;
+    // page-in must still reproduce the bytes in a fresh frame.
+    free_frame(frame);
+    let restored = match pager.page_in(slot) {
+        Ok(restored) => restored,
+        Err(_) => return TestResult::Fail("ZpoolPager page_in failed"),
+    };
+    // SAFETY: `restored` is the fresh frame `page_in` handed us and
+    // is exclusively owned here until the `free_frame` below.
+    let restored_page = unsafe { &*restored.kernel_ptr::<[u8; 4096]>() };
+    let bytes_ok = restored_page
+        .iter()
+        .enumerate()
+        .all(|(i, byte)| *byte == (i as u8).wrapping_mul(7).wrapping_add(1));
+    free_frame(PhysFrame::new(restored));
+    if !bytes_ok {
+        return TestResult::Fail("ZpoolPager page_in bytes differ from page_out bytes");
+    }
+    // A paged-in slot is gone, and discarding it is idempotent.
+    if pager.page_in(slot) != Err(PagerError::SlotNotFound) {
+        return TestResult::Fail("ZpoolPager paged in the same slot twice");
+    }
+    pager.discard(slot);
 
-    // Swap to the (stub) ZpoolPager. Dispatch witness: name flips.
-    if install_pager(&cap, ZpoolPager).is_err() {
+    // Discard path: a discarded slot cannot be paged in and its
+    // backing is released.
+    let frame = match alloc_frame_anywhere() {
+        Ok(frame) => frame,
+        Err(_) => return TestResult::Skip("frame allocator drained"),
+    };
+    let phys = frame.start_address();
+    // SAFETY: `frame` is exclusively owned here.
+    unsafe { &mut *phys.kernel_mut_ptr::<[u8; 4096]>() }.fill(0xA5);
+    let slot = match pager.page_out(phys, PageFlags::empty()) {
+        Ok(slot) => slot,
+        Err(_) => {
+            free_frame(frame);
+            return TestResult::Fail("ZpoolPager second page_out failed");
+        }
+    };
+    free_frame(frame);
+    pager.discard(slot);
+    if pager.page_in(slot) != Err(PagerError::SlotNotFound) {
+        return TestResult::Fail("ZpoolPager paged in a discarded slot");
+    }
+    let stats = pager.stats();
+    if stats.stored_pages != 0 || stats.page_outs != 2 || stats.page_ins != 1 || stats.discards != 1
+    {
+        return TestResult::Fail("ZpoolPager final stats are wrong");
+    }
+
+    // Installed dispatch witness: name flips to the real pager and
+    // back to the default.
+    let cap: Cap<PagerAuthority, Grant> = Cap::<PagerAuthority, Grant>::bootstrap();
+    if install_pager(&cap, ZpoolPager::new()).is_err() {
         return TestResult::Fail("install_pager(zpool) failed");
     }
     if current_pager_name() != Some("zpool") {
         let _ = install_pager(&cap, NoopPager);
         return TestResult::Fail("install didn't flip current_pager_name to zpool");
     }
-
-    // ZpoolPager ships as a stub for Wave C — `page_out` must
-    // return `Err(NoBacking)`, proving trait dispatch reached the
-    // alternative impl (and not the noop fallback, which would
-    // have returned the same error but via a different vtable —
-    // hence the name check above).
-    let res = ZpoolPager.page_out(PhysAddr::new(0x4000), PageFlags::empty());
-    if res != Err(PagerError::NoBacking) {
-        let _ = install_pager(&cap, NoopPager);
-        return TestResult::Fail("ZpoolPager stub did not return NoBacking");
-    }
-
-    // LOCKED flag must short-circuit to BadFlags (real impl will
-    // need this invariant; the stub honours it pre-emptively).
-    let res_locked = ZpoolPager.page_out(PhysAddr::new(0x4000), PageFlags::LOCKED);
-    if res_locked != Err(PagerError::BadFlags) {
-        let _ = install_pager(&cap, NoopPager);
-        return TestResult::Fail("ZpoolPager did not reject LOCKED with BadFlags");
-    }
-
-    // Restore default before next smoke.
     if install_pager(&cap, NoopPager).is_err() {
         return TestResult::Fail("could not reinstall NoopPager for cleanup");
     }
@@ -14246,17 +14487,19 @@ kernel_test_in!("memory", smoke_mempolicy_active_default_sentinel_round_trip);
 
 #[cfg(target_arch = "x86_64")]
 fn smoke_shared_frame_replacement_updates_all_aliases() -> TestResult {
+    use crate::address_space::migrate_shared_frame_locked;
     use crate::x86_64::paging;
-    use crate::{AddressSpace, PhysFrame, Region, RegionPerms, VirtAddr};
+    use crate::{AddressSpace, AddressSpaceError, PhysFrame, Region, RegionPerms, VirtAddr};
+    use alloc::sync::Arc;
 
     // SAFETY: test context has paging enabled and owns both fresh roots.
     let a = match unsafe { AddressSpace::new_for_user() } {
-        Ok(aspace) => aspace,
+        Ok(aspace) => Arc::new(aspace),
         Err(_) => return TestResult::Skip("first AS allocation failed"),
     };
     // SAFETY: same as above.
     let b = match unsafe { AddressSpace::new_for_user() } {
-        Ok(aspace) => aspace,
+        Ok(aspace) => Arc::new(aspace),
         Err(_) => return TestResult::Skip("second AS allocation failed"),
     };
     let old = match crate::alloc_frame() {
@@ -14281,13 +14524,18 @@ fn smoke_shared_frame_replacement_updates_all_aliases() -> TestResult {
         // SAFETY: fresh valid root and registered live frame.
         unsafe { aspace.materialize() }.expect("materialize shared alias");
     }
+    // One that does not map the page has no part in it.
+    let bystander = Arc::new(AddressSpace::empty());
+    let spaces = [a.clone(), b.clone(), bystander];
     let replaced = crate::with_shared_mapping_transaction(|| {
-        // SAFETY: both frames and roots remain live for the transaction.
-        let left = unsafe { a.replace_shared_frame(old, new) };
+        // SAFETY: both frames and roots remain live for the transaction, and
+        // no owner above the aliases has references to hand on.
+        let missing_one = unsafe { migrate_shared_frame_locked(&spaces[..1], old, new, 2) };
         // SAFETY: same transaction and lifetime proof.
-        let right = unsafe { b.replace_shared_frame(old, new) };
-        (left, right)
+        let every = unsafe { migrate_shared_frame_locked(&spaces, old, new, 2) };
+        (missing_one, every)
     });
+    drop(spaces);
     // SAFETY: read-only walks of live page-table roots.
     let translated = unsafe {
         (
@@ -14320,18 +14568,23 @@ fn smoke_shared_frame_replacement_updates_all_aliases() -> TestResult {
         punched_shared,
         aliases_gone,
     ) {
-        ((Ok(1), Ok(1)), (Some(left), Some(right)), Ok(true), Ok(()), true)
-            if left == new && right == new && {
-                #[cfg(feature = "kernel-test")]
-                {
-                    unmap_paths_after.0 == unmap_paths_before.0
-                        && unmap_paths_after.1 == unmap_paths_before.1 + 2
-                }
-                #[cfg(not(feature = "kernel-test"))]
-                {
-                    true
-                }
-            } =>
+        (
+            (Err(AddressSpaceError::Pinned), Ok(())),
+            (Some(left), Some(right)),
+            Ok(true),
+            Ok(()),
+            true,
+        ) if left == new && right == new && {
+            #[cfg(feature = "kernel-test")]
+            {
+                unmap_paths_after.0 == unmap_paths_before.0
+                    && unmap_paths_after.1 == unmap_paths_before.1 + 2
+            }
+            #[cfg(not(feature = "kernel-test"))]
+            {
+                true
+            }
+        } =>
         {
             TestResult::Pass
         }

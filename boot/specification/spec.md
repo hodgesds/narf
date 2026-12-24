@@ -159,6 +159,21 @@ pub fn efi_config_parse_tables(efi_system_table: u64,
     -> Option<EfiConfigTables>;
 pub fn efi_config_tables() -> Option<EfiConfigTables>;
 
+// kexec (bzImage) firmware carryover (#4269): parse_raw walks the
+// setup_data chain and, with efi_info + a SETUP_EFI node, records
+// efi_config_tables() from the physical array the node names (the
+// systab ConfigurationTable field was converted to the previous
+// kernel's runtime VA and is never walked). DMI + TPM event log
+// carry over; firmware_handoff() stays EMPTY and EFI runtime
+// services stay absent (efivarfs refuses) until adoption maps the
+// runtime regions at the previous kernel's virtual addresses.
+pub struct KexecFirmware {
+    pub systab: u64, pub memmap: u64, pub memmap_size: u32,
+    pub memdesc_size: u32, pub secure_boot: u8, // recorded, not policy
+    pub setup_data_nodes: u32, pub setup_data_malformed: bool,
+}
+pub fn kexec_firmware() -> Option<KexecFirmware>; // None off kexec
+
 // One configuration-table entry by GUID (first match), for the
 // parse_raw lookups that keep a table (ESRT, BGRT, MAT):
 pub fn find_efi_config_table(efi_system_table: u64, guid: &[u8; 16],
@@ -304,6 +319,13 @@ A failed validation panics in `boot/` *before* any subsystem
 consumes the data; this prevents a malicious or buggy bootloader
 from turning into a kernel-side memory-corruption primitive.
 
+
+aarch64 ACPI boot (#3222): `aarch64::early_efi_rsdp` records the EFI
+handoff + configuration tables before `parse_raw` so the frame can
+parse MADT/GTDT/SPCR and consume ACPI live (ACPI-preferred, DT
+fallback); `aarch64::select_spcr_console` adopts an SPCR PL011 as
+the boot console when the boot page tables map it Device.
+
 ## 4. Invariants & safety properties
 
 - `BootInfo` is consumed exactly once; never dangles.
@@ -355,7 +377,13 @@ from turning into a kernel-side memory-corruption primitive.
   the complete kernel before parsing its ELF header. A missing binding or
   mismatch is fatal. It then validates and loads the kernel ELF64 `PT_LOAD`
   segments at their physical addresses, exits Boot Services, and enters the
-  same Linux-compatible ABI.
+  same Linux-compatible ABI. ACPI-only firmware publishes no DTB
+  configuration table (ACPI and DT are mutually exclusive on
+  ArmVirtQemu-class firmware), so when an ACPI table is present without a
+  DTB the loader synthesizes a minimal DTB — `/memory` from the EFI memory
+  map's usable-after-ExitBootServices ranges, merged, plus an empty
+  `/chosen` for the EFI handoff — and boots through it; neither table is
+  fatal (`MissingDtb`).
 - Entry: physical address `0x4008_0000`, MMU off, X0 = DTB physical
   address (Linux/U-Boot ABI).
 - Memory map + reserved regions from the FDT `/memory` and

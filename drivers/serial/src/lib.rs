@@ -39,6 +39,8 @@ pub mod pci_serial;
 pub mod pl011;
 pub mod probe;
 pub mod registry;
+/// Devices wired to a UART and the drivers that bind them.
+pub mod serdev;
 pub mod uart_8250;
 
 mod tests;
@@ -63,6 +65,7 @@ pub fn register_initcalls() {
         probe::enumerate_acpi_uarts();
         InitResult::Ok
     });
+    #[cfg(not(feature = "bcm2835-aux-uart-module-only"))]
     narf_init::register(Stage::Subsys, "serial-bcm2835-aux-uart", || {
         bcm2835_aux_uart::register_dt_driver();
         InitResult::Ok

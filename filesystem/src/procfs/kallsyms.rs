@@ -10,7 +10,8 @@
 //!
 //! Format, one symbol per line in address order: `%px %c %s\n` — a 16-digit
 //! zero-padded hex address, the `nm(1)` type letter, the name. The table
-//! itself comes from the image (`narf_observability::kallsyms`); this file
+//! itself comes from the image (`narf_observability::kallsyms`), then module symbols
+//! (`name\t[module]`, #4161) from the registered provider; this file
 //! only decides whether its reader may see the addresses.
 //!
 //! ## Who sees addresses
@@ -43,6 +44,8 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -81,6 +84,39 @@ pub fn kallsyms_show_value(cap_syslog: impl FnOnce() -> bool) -> bool {
     }
 }
 
+/// One module symbol, as Linux `module_kallsyms` appends it after
+/// the kernel table: `%px %c %s\t[%s]`. The loader retains each
+/// module's defined symtab (#4161); the modules crate registers a
+/// provider here because filesystem cannot depend on it.
+#[derive(Clone, Debug)]
+pub struct ModuleKallsym {
+    pub addr: u64,
+    pub kind: u8,
+    pub name: String,
+    pub module: String,
+}
+
+/// Snapshot source for module symbols, called once per open so a
+/// descriptor's file is stable while it is read.
+pub type ModuleKallsymProvider = fn() -> Vec<ModuleKallsym>;
+
+static MODULE_PROVIDER: IrqSafeSpinLock<Option<ModuleKallsymProvider>> = IrqSafeSpinLock::new(None);
+
+/// Register the module-symbol provider, returning the previous
+/// one (tests swap a fixture in and restore it).
+pub fn register_module_kallsym_provider(
+    provider: Option<ModuleKallsymProvider>,
+) -> Option<ModuleKallsymProvider> {
+    core::mem::replace(&mut *MODULE_PROVIDER.lock(), provider)
+}
+
+fn module_snapshot() -> Vec<ModuleKallsym> {
+    let provider = *MODULE_PROVIDER.lock();
+    let mut syms = provider.map(|p| p()).unwrap_or_default();
+    syms.sort_by_key(|s| s.addr);
+    syms
+}
+
 /// Register `/proc/kallsyms`.
 pub fn register_all() {
     register_proc("kallsyms", Arc::new(KallsymsNode));
@@ -111,10 +147,12 @@ impl ProcFile for KallsymsNode {
         // This runs in the opener's context, so `caller_capable` is the
         // opener's credential.
         let show_value = kallsyms_show_value(|| crate::caller_capable(CAP_SYSLOG));
+        let modules = Arc::new(module_snapshot());
         Ok(Some(Arc::new(KallsymsFile {
             ino,
             show_value,
-            cursor: IrqSafeSpinLock::new(Some(Cursor::default())),
+            modules: modules.clone(),
+            cursor: IrqSafeSpinLock::new(Some(Cursor::new(modules))),
         })))
     }
 }
@@ -124,14 +162,31 @@ const LINE_MAX: usize = 16 + 1 + 1 + 1 + MAX_NAME + 1;
 
 /// Where a sequential reader is: seq_file's index plus the unread tail of
 /// the line that did not fit the previous buffer.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Cursor {
     /// File offset of the next byte this cursor produces.
     pos: u64,
-    /// Next symbol to render.
+    /// Next kernel symbol to render.
     index: usize,
+    /// Module symbols snapshot at open, rendered after the kernel
+    /// table (Linux's iterator order), sorted by address.
+    modules: Arc<Vec<ModuleKallsym>>,
+    /// Next module symbol to render.
+    module_index: usize,
     /// Rendered bytes not yet handed out.
     pending: Vec<u8>,
+}
+
+impl Cursor {
+    fn new(modules: Arc<Vec<ModuleKallsym>>) -> Self {
+        Self {
+            pos: 0,
+            index: 0,
+            modules,
+            module_index: 0,
+            pending: Vec::new(),
+        }
+    }
 }
 
 fn hex16(v: u64, out: &mut [u8]) {
@@ -175,31 +230,55 @@ impl Cursor {
             self.pending.drain(..take);
             n = take;
         }
-        let Ok(table) = kallsyms::table() else {
-            // No table in this image (linked without `cargo narf`'s patch step):
-            // the file exists and is empty.
-            self.pos += n as u64;
-            return n;
-        };
+        let table = kallsyms::table().ok();
         let mut name = NameBuf::new();
         let mut line = [0u8; LINE_MAX];
         while n < buf.len() {
-            let Some(len) = render(&table, self.index, show_value, &mut name, &mut line) else {
+            // Kernel table first, then module symbols (#4161). A
+            // missing table (linked without the patch step) still
+            // renders the module phase.
+            let rendered: Option<Vec<u8>> = match &table {
+                Some(t) => match render(t, self.index, show_value, &mut name, &mut line) {
+                    Some(len) => {
+                        self.index += 1;
+                        Some(line[..len].to_vec())
+                    }
+                    None => self.next_module_line(show_value),
+                },
+                None => self.next_module_line(show_value),
+            };
+            let Some(bytes) = rendered else {
                 break;
             };
-            self.index += 1;
             let room = buf.len() - n;
-            if len <= room {
-                buf[n..n + len].copy_from_slice(&line[..len]);
-                n += len;
+            if bytes.len() <= room {
+                buf[n..n + bytes.len()].copy_from_slice(&bytes);
+                n += bytes.len();
             } else {
-                buf[n..].copy_from_slice(&line[..room]);
-                self.pending.extend_from_slice(&line[room..len]);
+                buf[n..].copy_from_slice(&bytes[..room]);
+                self.pending.extend_from_slice(&bytes[room..]);
                 n = buf.len();
             }
         }
         self.pos += n as u64;
         n
+    }
+
+    /// The next module line, `%px %c %s\t[%s]`, address zeroed
+    /// under the same show_value rule as the kernel table.
+    fn next_module_line(&mut self, show_value: bool) -> Option<Vec<u8>> {
+        let sym = self.modules.get(self.module_index)?;
+        self.module_index += 1;
+        Some(
+            format!(
+                "{:016x} {} {}\t[{}]\n",
+                if show_value { sym.addr } else { 0 },
+                sym.kind as char,
+                sym.name,
+                sym.module
+            )
+            .into_bytes(),
+        )
     }
 
     /// Advance to file offset `to` (>= `pos`) without handing bytes out.
@@ -219,6 +298,8 @@ struct KallsymsFile {
     ino: u64,
     /// `kallsyms_show_value(file->f_cred)`, fixed at open.
     show_value: bool,
+    /// Module symbols as of open.
+    modules: Arc<Vec<ModuleKallsym>>,
     /// `None` while a read has it checked out (see `read`).
     cursor: IrqSafeSpinLock<Option<Cursor>>,
 }
@@ -251,7 +332,7 @@ impl FileOps for KallsymsFile {
             let saved = self.cursor.lock().take();
             let mut cursor = match saved {
                 Some(c) if c.pos <= offset => c,
-                _ => Cursor::default(),
+                _ => Cursor::new(self.modules.clone()),
             };
             cursor.skip_to(self.show_value, offset);
             let n = if cursor.pos == offset {

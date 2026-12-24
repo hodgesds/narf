@@ -298,8 +298,9 @@ impl SocketFile {
                 if !capable(crate::handlers::CAP_NET_ADMIN) {
                     return Some(EPERM_R);
                 }
-                // LINUX-GAP: xfrm_user_policy — no IPsec (CONFIG_XFRM=n).
-                ENOPROTOOPT_R
+                // `xfrm_user_policy`; the socket's options are not involved.
+                drop(o);
+                return Some(self.xfrm_policy_opt(name, value));
             }
             IPV6_RECVFRAGSIZE => {
                 // No optlen check on this one (do_ipv6_setsockopt).

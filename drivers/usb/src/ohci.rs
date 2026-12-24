@@ -425,6 +425,58 @@ pub fn hcca_interrupt_eds(blob: &[u8]) -> Option<Vec<u32>> {
     Some(out)
 }
 
+// ── Operational block decode ─────────────────────────────────────
+
+/// Decoded operational-register snapshot (§7), read from an MMIO
+/// byte window. Pins the offsets/bounds the live driver will
+/// read through MMIO accessors (#749).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct OperationalRegs {
+    pub revision: u32,
+    pub control: HcControl,
+    pub command_status: u32,
+    pub interrupt_status: u32,
+    pub rh_descriptor_a: HcRhDescriptorA,
+    pub rh_status: u32,
+}
+
+impl OperationalRegs {
+    /// Decode from the MMIO window. `None` when the window does
+    /// not reach the first port-status register (0x54).
+    pub fn decode(mmio: &[u8]) -> Option<Self> {
+        let op = mmio.get(..regs::HC_RH_PORT_STATUS_BASE)?;
+        let reg = |off: usize| u32::from_le_bytes([op[off], op[off + 1], op[off + 2], op[off + 3]]);
+        Some(Self {
+            revision: reg(regs::HC_REVISION),
+            control: HcControl(reg(regs::HC_CONTROL)),
+            command_status: reg(regs::HC_COMMAND_STATUS),
+            interrupt_status: reg(regs::HC_INTERRUPT_STATUS),
+            rh_descriptor_a: HcRhDescriptorA(reg(regs::HC_RH_DESCRIPTOR_A)),
+            rh_status: reg(regs::HC_RH_STATUS),
+        })
+    }
+
+    /// `HcRevision` low byte: 0x10 for OHCI 1.0 (§7.1.1).
+    pub fn revision_is_1_0(self) -> bool {
+        self.revision & 0xFF == 0x10
+    }
+
+    /// `HcRhPortStatus[port]` from the same window, bounded by
+    /// both the descriptor's downstream-port count and the
+    /// window length.
+    pub fn port_status(mmio: &[u8], port: usize) -> Option<HcRhPortStatus> {
+        let ndp = Self::decode(mmio)?.rh_descriptor_a.ndp() as usize;
+        if port >= ndp {
+            return None;
+        }
+        let off = regs::HC_RH_PORT_STATUS_BASE.checked_add(port.checked_mul(4)?)?;
+        let bytes = mmio.get(off..off.checked_add(4)?)?;
+        Some(HcRhPortStatus(u32::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ])))
+    }
+}
+
 // ── PCI bind glue ───────────────────────────────────────────────
 //
 // OHCI controllers identify on PCI as base class 0x0C (Serial Bus),
@@ -438,9 +490,7 @@ pub fn hcca_interrupt_eds(blob: &[u8]) -> Option<Vec<u32>> {
 // log line.
 //
 // Full bring-up — endpoint descriptor / transfer descriptor list
-// walking, HCCA programming, root-hub port reset — is intentionally
-// deferred. The probe maps the BAR, decodes HcRevision, logs, and
-// returns `ProbeError::Other("ohci: not implemented")`.
+// walking, HCCA programming, root-hub port reset — is in `crate::legacy` (#749).
 
 /// PCI base class for "Serial Bus Controllers".
 const PCI_CLASS_SERIAL_BUS: u8 = 0x0C;
@@ -449,63 +499,16 @@ const PCI_SUBCLASS_USB: u8 = 0x03;
 /// PCI prog-if for OHCI under USB.
 const PCI_PROGIF_OHCI: u8 = 0x10;
 
-/// OHCI MMIO lives in BAR0 (Memory BAR per §7.1 — "the host
-/// controller's operational registers are mapped into PCI
-/// memory space").
-const OHCI_BAR_INDEX: u8 = 0;
-
+/// Live probe: delegate to the shared legacy host-controller
+/// driver, which validates class/prog-if, claims ownership,
+/// programs schedules and starts the controller (#749).
+/// Non-matching functions decline with
+/// `ProbeError::NotForThisDriver` inside `legacy::probe`.
 pub fn probe(
     device: narf_bus::BusDevice,
     cap: narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
 ) -> Result<(), narf_bus::ProbeError> {
-    let class = ((device.id.class >> 16) & 0xFF) as u8;
-    let subclass = ((device.id.class >> 8) & 0xFF) as u8;
-    let prog_if = (device.id.class & 0xFF) as u8;
-    if class != PCI_CLASS_SERIAL_BUS || subclass != PCI_SUBCLASS_USB || prog_if != PCI_PROGIF_OHCI {
-        return Err(narf_bus::ProbeError::NotForThisDriver);
-    }
-    let _ = narf_bus::pci::set_command(
-        &cap,
-        &device,
-        narf_bus::pci::cmd::MEM_SPACE
-            | narf_bus::pci::cmd::BUS_MASTER
-            | narf_bus::pci::cmd::INTX_DISABLE,
-    );
-    // SAFETY: caller-authority. BAR0 is the OHCI operational-
-    // register window.
-    // SAFETY: Valid MMIO bounds or trusted driver environment
-    let mmio = match unsafe { narf_bus::map_bar(&device, OHCI_BAR_INDEX) } {
-        Ok(m) => m,
-        Err(_) => {
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::Writer,
-                "  ohci: BAR{} map failed for {:04x}:{:04x}",
-                OHCI_BAR_INDEX,
-                device.id.vendor,
-                device.id.device
-            );
-            return Err(narf_bus::ProbeError::BadDevice);
-        }
-    };
-    // HcRevision lives at register offset 0x00 — low 8 bits carry
-    // the BCD spec revision (§7.1.1, "Revision number of the HCI
-    // specification implemented by the HC"). 0x10 = OHCI 1.0a.
-    let revision = if mmio.len >= 4 {
-        // SAFETY: BAR-backed MMIO, 4 bytes in range.
-        unsafe { mmio.read32(0) }
-    } else {
-        0
-    };
-    use core::fmt::Write as _;
-    let _ = writeln!(
-        narf_console::Writer,
-        "  ohci: probed {:04x}:{:04x} HcRevision=0x{:02x} (not implemented)",
-        device.id.vendor,
-        device.id.device,
-        revision & 0xFF,
-    );
-    Err(narf_bus::ProbeError::Other("ohci: not implemented"))
+    crate::legacy::probe(crate::legacy::Kind::Ohci, device, cap)
 }
 
 pub fn register_pci_driver() {
@@ -518,4 +521,106 @@ pub fn register_pci_driver() {
         },
         probe,
     });
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod ohci_live_probe_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_ohci_probe_is_live() -> TestResult {
+        if PCI_PROGIF_OHCI != 0x10 {
+            return TestResult::Fail("ohci prog-if drift");
+        }
+        if crate::legacy::Kind::Ohci.prog_if() != PCI_PROGIF_OHCI {
+            return TestResult::Fail("ohci legacy kind prog-if drift");
+        }
+        // Operational decode (#749): revision/control/descriptor
+        // offsets, port status bounded by NDP and the window.
+        let mut mmio = [0u8; 0x54 + 8];
+        let put = |mmio: &mut [u8], off: usize, v: u32| {
+            mmio[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put(&mut mmio, regs::HC_REVISION, 0x10);
+        put(&mut mmio, regs::HC_CONTROL, (Hcfs::Operational as u32) << 6);
+        put(&mut mmio, regs::HC_RH_DESCRIPTOR_A, 2 | (1 << 8));
+        put(
+            &mut mmio,
+            regs::HC_RH_PORT_STATUS_BASE + 4,
+            HcRhPortStatus::CURRENT_CONNECT_STATUS | HcRhPortStatus::LOW_SPEED_DEVICE,
+        );
+        let Some(op) = OperationalRegs::decode(&mmio) else {
+            return TestResult::Fail("ohci operational decode failed");
+        };
+        if !op.revision_is_1_0()
+            || op.control.hcfs() != Hcfs::Operational
+            || op.rh_descriptor_a.ndp() != 2
+            || !op.rh_descriptor_a.power_switching_mode()
+        {
+            return TestResult::Fail("ohci operational fields misdecoded");
+        }
+        match OperationalRegs::port_status(&mmio, 1) {
+            Some(port) if port.connected() && port.low_speed() => {}
+            _ => return TestResult::Fail("ohci port status[1] misdecoded"),
+        }
+        if OperationalRegs::decode(&mmio[..0x40]).is_some()
+            || OperationalRegs::port_status(&mmio, 2).is_some()
+        {
+            return TestResult::Fail("ohci decode must bound-check NDP/window");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/ohci", smoke_ohci_probe_is_live);
+}
+
+// ── Periodic schedule slot plan (#749) ───────────────────────────
+
+/// Fill `out` with the HCCA interrupt-table slots an ED with poll
+/// interval `interval_ms` (1, 2, 4, 8, 16 or 32 ms — the OHCI
+/// periodic tree depths) must be linked into, starting at `phase`.
+/// Returns the slot count, or `None` for an interval the 32-entry
+/// table cannot express. The live driver links the ED into each
+/// returned slot's chain; refusing here keeps a bad interval from
+/// silently polling at the wrong rate.
+pub fn periodic_ed_slots(
+    interval_ms: u32,
+    phase: u32,
+    out: &mut [u32; HCCA_INTERRUPT_TABLE_ENTRIES],
+) -> Option<usize> {
+    if !matches!(interval_ms, 1 | 2 | 4 | 8 | 16 | 32) {
+        return None;
+    }
+    let start = phase % interval_ms;
+    let mut n = 0;
+    let mut slot = start;
+    while (slot as usize) < HCCA_INTERRUPT_TABLE_ENTRIES {
+        out[n] = slot;
+        n += 1;
+        slot += interval_ms;
+    }
+    Some(n)
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod ohci_periodic_slot_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_ohci_periodic_ed_slots() -> TestResult {
+        let mut out = [0u32; HCCA_INTERRUPT_TABLE_ENTRIES];
+        if periodic_ed_slots(8, 3, &mut out) != Some(4)
+            || out[..4] != [3, 11, 19, 27]
+            || periodic_ed_slots(32, 0, &mut out) != Some(1)
+            || periodic_ed_slots(1, 5, &mut out) != Some(32)
+            || periodic_ed_slots(3, 0, &mut out).is_some()
+            || periodic_ed_slots(64, 0, &mut out).is_some()
+            || periodic_ed_slots(0, 0, &mut out).is_some()
+        {
+            return TestResult::Fail("ohci periodic slot plan drift");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/ohci", smoke_ohci_periodic_ed_slots);
 }

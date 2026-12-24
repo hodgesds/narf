@@ -51,17 +51,24 @@ pub(crate) fn sys_chdir(ctx: &mut dyn TrapContext) {
         return;
     }
     let task = current_task_id();
+    // L3 (Refs #3177): resolve the target to a dentry from the pins
+    // first. The pin the walk installs is the directory the walk itself
+    // reached — a racing rename between validation and install cannot
+    // move it, because the dentry, not a string, is what gets stored.
+    // Every directory on the way has to be searchable, as for any walk.
+    let pinned = match resolve_dir_from_pin_searchable(task, &path) {
+        Ok(pinned) => pinned,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
     // The walk is literal: `chdir("file/..")` is -ENOTDIR and
     // `chdir("missing/..")` -ENOENT, though both normalise to a valid dir.
     if let Err(errno) = literal_walk_check(task, &path) {
         ctx.set_return(errno_ret(errno));
         return;
     }
-    // L3 (Refs #3177): resolve the target to a dentry from the pins
-    // first. The pin the walk installs is the directory the walk itself
-    // reached — a racing rename between validation and install cannot
-    // move it, because the dentry, not a string, is what gets stored.
-    let pinned = resolve_from_pin_dentry(task, &path, true);
     if let Some(dir) = pinned.as_ref().and_then(|p| p.target_dentry()) {
         // `error = path_permission(&path, MAY_EXEC | MAY_CHDIR);` — the
         // check runs AFTER the lookup, so a missing or non-directory
@@ -74,13 +81,14 @@ pub(crate) fn sys_chdir(ctx: &mut dyn TrapContext) {
         // question directly — no second walk. A dentry with no `DirOps`
         // handle falls back to the string check on the rendered path.
         let permitted = match dir.directory() {
-            Some(ops) => dir_search_permitted_resolved(&*ops, task),
-            None => pinned
-                .as_ref()
-                .is_some_and(|p| dir_search_permitted(&p.host_path, task)),
+            Some(ops) => dir_enter_permission(&*ops, task),
+            None => match &pinned {
+                Some(p) => dir_search_permitted(&p.host_path, task).map_err(copy_fs_errno),
+                None => Err(EACCES),
+            },
         };
-        if !permitted {
-            ctx.set_return(errno_ret(EACCES));
+        if let Err(errno) = permitted {
+            ctx.set_return(errno_ret(errno));
             return;
         }
         // `set_fs_pwd(current->fs, &path)`: the cwd holds the mount it is
@@ -105,8 +113,7 @@ pub(crate) fn sys_chdir(ctx: &mut dyn TrapContext) {
     }
     // The walk did not fully resolve to a directory. Keep the string
     // classification for the errno: a missing name is -ENOENT, a name
-    // that resolves to a non-directory is -ENOTDIR, an unsearchable
-    // ancestor is -EACCES.
+    // that resolves to a non-directory is -ENOTDIR.
     let resolved = pinned
         .map(|p| p.host_path)
         .unwrap_or_else(|| resolve_cwd_path(task, &path));
@@ -134,16 +141,15 @@ pub(crate) fn sys_chdir(ctx: &mut dyn TrapContext) {
             // walk: a NON-final component that is not a directory is also
             // -ENOTDIR in Linux (`link_path_walk`), which this used to
             // report as -ENOENT.
-            // `path_lookup_errno` also reports -EACCES when an ANCESTOR is
-            // not searchable, which is what Linux's walk would have failed
-            // with before it ever reached the final component.
+            // An ANCESTOR that is not searchable has been refused before:
+            // `resolve_dir_from_pin_searchable` checked every one.
             found => path_lookup_errno(&resolved, found.err()),
         };
         ctx.set_return(errno_ret(errno));
         return;
     }
-    if resolved_dir.is_some_and(|dir| !dir_search_permitted_resolved(&*dir, task)) {
-        ctx.set_return(errno_ret(EACCES));
+    if let Some(Err(errno)) = resolved_dir.map(|dir| dir_enter_permission(&*dir, task)) {
+        ctx.set_return(errno_ret(errno));
         return;
     }
     // `set_fs_pwd(current->fs, &path)`: the cwd holds the mount it is on.

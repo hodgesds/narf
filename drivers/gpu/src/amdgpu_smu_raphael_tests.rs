@@ -64,6 +64,7 @@ fn engine(replies: &[Option<(u32, u32)>]) -> Engine<Fake> {
         first: true,
         hung: false,
         versions: None,
+        driver_table: None,
     }
 }
 fn run<T>(future: impl Future<Output = T>) -> T {
@@ -314,3 +315,69 @@ kernel_test_in!(
     "drivers/gpu/smu-raphael",
     smu_raphael_resolves_only_the_audited_layout
 );
+
+/// The APU telemetry owner's messages on 13.0.5 (`smu_v13_0_5_ppsmc.h`):
+/// `SetDriverDramAddrHigh` 11 and `Low` 12 with the halves, then
+/// `TransferTableSmu2Dram` 13 with `TABLE_SMU_METRICS` 7; nothing before
+/// `start`, and the address is held only after both halves were accepted.
+fn smu_raphael_driver_table_and_metrics_transfer() -> TestResult {
+    let addr = 0x0000_0012_3456_7000u64;
+    let mut e = engine(&[
+        Some((RESP_OK, DRIVER_IF_VERSION)),
+        Some((RESP_OK, 0x0040_5000)),
+        Some((RESP_OK, 0)),
+        Some((RESP_OK, 0)),
+        Some((RESP_OK, 0)),
+    ]);
+    if run(e.set_driver_table(addr)) != Err(Error::NotStarted) || run(e.start()).is_err() {
+        return TestResult::Fail("start ordering");
+    }
+    let base = e.io.log.len();
+    if run(e.set_driver_table(addr)).is_err()
+        || e.driver_table != Some(addr)
+        || run(e.transfer_metrics()).is_err()
+    {
+        return TestResult::Fail("driver table / transfer refused");
+    }
+    let sent: Vec<(u32, u32)> = e.io.log[base..]
+        .chunks(3)
+        .map(|w| (w[2].1, w[1].1))
+        .collect();
+    if sent != [(11, 0x12), (12, 0x3456_7000), (13, 7)] {
+        return TestResult::Fail("13.0.5 table message ids or arguments");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-raphael",
+    smu_raphael_driver_table_and_metrics_transfer
+);
+
+/// The perf-level owner's messages on 13.0.5: nothing before `start`, then
+/// the id and argument it was given, answering PMFW's response argument;
+/// `TABLE_DPMCLOCKS` (4) goes with `TransferTableSmu2Dram` 13.
+fn smu_raphael_dpm_messages() -> TestResult {
+    let mut e = engine(&[
+        Some((RESP_OK, DRIVER_IF_VERSION)),
+        Some((RESP_OK, 0x0040_5000)),
+        Some((RESP_OK, 1800)),
+        Some((RESP_OK, 0)),
+    ]);
+    if run(e.dpm(15, 0)) != Err(Error::NotStarted) || run(e.start()).is_err() {
+        return TestResult::Fail("start ordering");
+    }
+    let base = e.io.log.len();
+    let table = crate::amdgpu_dpm_level::apu_tables::TABLE_DPMCLOCKS;
+    if run(e.dpm(15, 0)) != Ok(1800) || run(e.dpm(MSG_TRANSFER_TABLE_SMU2DRAM, table)).is_err() {
+        return TestResult::Fail("dpm message refused or answer lost");
+    }
+    let sent: Vec<(u32, u32)> = e.io.log[base..]
+        .chunks(3)
+        .map(|w| (w[2].1, w[1].1))
+        .collect();
+    if sent != [(15, 0), (13, 4)] {
+        return TestResult::Fail("13.0.5 dpm message ids or arguments");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/smu-raphael", smu_raphael_dpm_messages);

@@ -3321,6 +3321,9 @@ fn dispatch_synaptics_semi_mt(
                 pressure: hw.z as i32,
                 state,
                 distance: 0,
+                touch_major: 0,
+                touch_minor: 0,
+                orientation: 0,
             }));
         }
     }
@@ -3348,6 +3351,7 @@ fn dispatch_synaptics_semi_mt(
             y: slots[0].y,
             pressure: None,
             touch_major: None,
+            touch_minor: None,
             distance: None,
             tool_type: None,
         },
@@ -3359,6 +3363,7 @@ fn dispatch_synaptics_semi_mt(
             y: slots[1].y,
             pressure: None,
             touch_major: None,
+            touch_minor: None,
             distance: None,
             tool_type: None,
         },
@@ -3421,6 +3426,7 @@ fn dispatch_synaptics_semi_mt(
             } else {
                 None
             },
+            extra_buttons: None,
         }),
     );
     if extra_changed && emitted == 0 {
@@ -3499,6 +3505,7 @@ fn dispatch_synaptics_image_mt(
         y: 0,
         pressure: None,
         touch_major: None,
+        touch_minor: None,
         distance: None,
         tool_type: None,
     };
@@ -3524,6 +3531,7 @@ fn dispatch_synaptics_image_mt(
                             y: slots[i].y,
                             pressure: Some(pressures[i] as i32),
                             touch_major: None,
+                            touch_minor: None,
                             distance: None,
                             tool_type: None,
                         };
@@ -3537,6 +3545,9 @@ fn dispatch_synaptics_image_mt(
                             pressure: pressures[i] as i32,
                             state: TouchState::Move,
                             distance: 0,
+                            touch_major: 0,
+                            touch_minor: 0,
+                            orientation: 0,
                         }));
                         next_slots[s] = slots[i];
                         next_ids[s] = Some(id);
@@ -3555,6 +3566,7 @@ fn dispatch_synaptics_image_mt(
                     y: last_y,
                     pressure: None,
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: None,
                 };
@@ -3567,6 +3579,7 @@ fn dispatch_synaptics_image_mt(
                     y: slots[i].y,
                     pressure: Some(pressures[i] as i32),
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: None,
                 };
@@ -3580,6 +3593,9 @@ fn dispatch_synaptics_image_mt(
                     pressure: 0,
                     state: TouchState::Up,
                     distance: 0,
+                    touch_major: 0,
+                    touch_minor: 0,
+                    orientation: 0,
                 }));
                 let _ = push_global(InputEvent::Touch(TouchEvent {
                     slot: s as u8,
@@ -3590,6 +3606,9 @@ fn dispatch_synaptics_image_mt(
                     pressure: pressures[i] as i32,
                     state: TouchState::Down,
                     distance: 0,
+                    touch_major: 0,
+                    touch_minor: 0,
+                    orientation: 0,
                 }));
                 next_slots[s] = slots[i];
                 next_ids[s] = Some(id);
@@ -3603,6 +3622,7 @@ fn dispatch_synaptics_image_mt(
                     y: last_y,
                     pressure: None,
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: None,
                 };
@@ -3616,6 +3636,9 @@ fn dispatch_synaptics_image_mt(
                     pressure: 0,
                     state: TouchState::Up,
                     distance: 0,
+                    touch_major: 0,
+                    touch_minor: 0,
+                    orientation: 0,
                 }));
             }
         } else if let Some(i) = contact {
@@ -3629,6 +3652,7 @@ fn dispatch_synaptics_image_mt(
                 y: slots[i].y,
                 pressure: Some(pressures[i] as i32),
                 touch_major: None,
+                touch_minor: None,
                 distance: None,
                 tool_type: None,
             };
@@ -3642,6 +3666,9 @@ fn dispatch_synaptics_image_mt(
                 pressure: pressures[i] as i32,
                 state: TouchState::Down,
                 distance: 0,
+                touch_major: 0,
+                touch_minor: 0,
+                orientation: 0,
             }));
             next_slots[s] = slots[i];
             next_ids[s] = Some(id);
@@ -3706,6 +3733,7 @@ fn dispatch_synaptics_image_mt(
             tool_finger_count: Some(num_fingers),
             touch: None,
             primary: None,
+            extra_buttons: None,
         }),
     );
     if extra_changed && emitted == 0 {
@@ -4269,6 +4297,9 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
                 },
                 state,
                 distance: 0,
+                touch_major: 0,
+                touch_minor: 0,
+                orientation: 0,
             }));
         }
     }
@@ -4361,6 +4392,7 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
         y: 0,
         pressure: None,
         touch_major: None,
+        touch_minor: None,
         distance: None,
         tool_type: None,
     }; 5];
@@ -4385,6 +4417,7 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
             } else {
                 None
             },
+            touch_minor: None,
             distance: None,
             tool_type: None,
         };
@@ -5392,6 +5425,7 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
         y: 0,
         pressure: None,
         touch_major: None,
+        touch_minor: None,
         distance: None,
         tool_type: None,
     }; 8];
@@ -5421,6 +5455,9 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
                 pressure: f.pressure,
                 state,
                 distance: 0,
+                touch_major: 0,
+                touch_minor: 0,
+                orientation: 0,
             }));
             alps.prev_pos[slot] = (x, y);
             updates[n_updates] = MtContactUpdate {
@@ -5431,6 +5468,7 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
                 y,
                 pressure: Some(f.pressure),
                 touch_major: None,
+                touch_minor: None,
                 distance: None,
                 tool_type: None,
             };
@@ -5450,6 +5488,9 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
                 pressure: 0,
                 state: TouchState::Up,
                 distance: 0,
+                touch_major: 0,
+                touch_minor: 0,
+                orientation: 0,
             }));
             updates[n_updates] = MtContactUpdate {
                 slot,
@@ -5459,6 +5500,7 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
                 y: 0,
                 pressure: None,
                 touch_major: None,
+                touch_minor: None,
                 distance: None,
                 tool_type: None,
             };

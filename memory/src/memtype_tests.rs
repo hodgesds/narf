@@ -78,7 +78,7 @@ fn perm_combinations() -> alloc::vec::Vec<RegionPerms> {
     out
 }
 
-// ── The encoder exactly as it was before memory types (verbatim) ───────
+// ── The encoder without memory types ───────────────────────────────────
 
 #[cfg(target_arch = "x86_64")]
 fn legacy_user_leaf_flags(perms: RegionPerms, writable: bool) -> crate::x86_64::paging::PtFlags {
@@ -101,8 +101,9 @@ fn legacy_user_leaf_flags(perms: RegionPerms, writable: bool) -> crate::aarch64:
     } else {
         PtFlags::AP_RO_EL0
     };
+    flags = flags | PtFlags::PXN;
     if !perms.contains(RegionPerms::EXEC) {
-        flags = flags | PtFlags::UXN | PtFlags::PXN;
+        flags = flags | PtFlags::UXN;
     } else if perms.contains(RegionPerms::GUARDED) {
         flags = flags | PtFlags::GUARDED;
     }
@@ -727,3 +728,51 @@ fn smoke_ioremap_16gib_bar() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory/ioremap", smoke_ioremap_16gib_bar);
+
+/// #4016: the MMIO capability boundary. A device-window claim over
+/// System RAM is refused; the explicit RAM claim succeeds but maps
+/// write-back only; a device claim outside RAM succeeds.
+fn smoke_ioremap_capability_boundary() -> TestResult {
+    use crate::ioremap::{ioremap_window, iounmap, IoremapError, MmioAttrs};
+    use crate::ioremap_cap::{claim_device_window, claim_ram_window, MmioClaimError};
+    let Some(frame) = ram_frame() else {
+        return TestResult::Skip("frame allocator drained");
+    };
+    let phys = frame.start_address().raw();
+    // SAFETY: the allocated frame is exclusively owned for this test.
+    let device_claim = unsafe { claim_device_window(phys, PAGE) };
+    if !matches!(device_claim, Err(MmioClaimError::SystemRam)) {
+        crate::free_frame(frame);
+        return TestResult::Fail("device claim over System RAM was not refused");
+    }
+    // SAFETY: same exclusive frame.
+    let Ok(ram_window) = (unsafe { claim_ram_window(phys, PAGE) }) else {
+        crate::free_frame(frame);
+        return TestResult::Fail("explicit RAM claim was refused");
+    };
+    // SAFETY: exclusive frame; Device attrs must be refused pre-map.
+    let refused = unsafe { ioremap_window(&ram_window, MmioAttrs::Device) };
+    if !matches!(refused, Err(IoremapError::SystemRam)) {
+        crate::free_frame(frame);
+        return TestResult::Fail("RAM window mapped with Device attributes");
+    }
+    // SAFETY: exclusive frame, write-back matches the direct map.
+    let mapped = unsafe { ioremap_window(&ram_window, MmioAttrs::WriteBack) };
+    match mapped {
+        Ok(mapping) => {
+            // SAFETY: no access through this exclusive mapping is outstanding.
+            unsafe { iounmap(mapping) };
+        }
+        Err(_) => {
+            crate::free_frame(frame);
+            return TestResult::Fail("RAM window write-back mapping failed");
+        }
+    }
+    if ram_window.subwindow(PAGE, 1).is_some() || ram_window.subwindow(0, PAGE).is_none() {
+        crate::free_frame(frame);
+        return TestResult::Fail("subwindow bounds wrong");
+    }
+    crate::free_frame(frame);
+    TestResult::Pass
+}
+kernel_test_in!("memory/memtype", smoke_ioremap_capability_boundary);

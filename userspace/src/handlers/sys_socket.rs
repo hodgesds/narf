@@ -70,6 +70,16 @@ pub(crate) fn sys_socket(ctx: &mut dyn TrapContext) {
         // has been attached to the socket.
         sock.init_packet(proto);
     }
+    if domain == crate::socket::AF_KEY {
+        // pfkey_create links the socket into its network namespace's
+        // table, so (as for AF_PACKET) only once the namespace is set.
+        sock.init_pfkey();
+    }
+    if domain == crate::socket::AF_CAN {
+        // The protocol create joins the CAN framework's
+        // fan-out in the creator's network namespace.
+        sock.init_can();
+    }
     if domain == crate::socket::AF_NETLINK {
         if let Some(owner) = crate::task::task_get(task) {
             crate::network_daemon::delegate_socket(&owner, &sock);
@@ -78,7 +88,9 @@ pub(crate) fn sys_socket(ctx: &mut dyn TrapContext) {
         // changes need CAP_NET_ADMIN from the opener as well as the sender.
         sock.record_opener_net_admin(task);
     }
-    let new_fd = match fd::install(task, crate::fd::FdEntry {
+    let new_fd = match fd::install(
+        task,
+        crate::fd::FdEntry {
             ops: sock.clone(),
             offset: 0,
             flags: if sock_cloexec {
@@ -92,7 +104,8 @@ pub(crate) fn sys_socket(ctx: &mut dyn TrapContext) {
                 } else {
                     0
                 },
-        }) {
+        },
+    ) {
         Some(n) => n,
         None => {
             // Linux socket() → sock_map_fd → get_unused_fd_flags: a full
@@ -119,6 +132,19 @@ fn task_net_raw_capable(task: u64) -> bool {
     task_capable(task, CAP_NET_RAW)
 }
 
+/// `ns_capable(net->user_ns, CAP_NET_ADMIN)` for the creator's network
+/// namespace (`pfkey_create`), as [`task_net_raw_capable`] is for
+/// CAP_NET_RAW.
+fn task_net_admin_capable(task: u64) -> bool {
+    #[cfg(feature = "container")]
+    {
+        if let Some(net) = crate::namespaces::current_net_ns(task) {
+            return task_ns_capable(task, &net.owner_user_ns(), CAP_NET_ADMIN);
+        }
+    }
+    task_capable(task, CAP_NET_ADMIN)
+}
+
 /// `sock_create` validation shared by `socket(2)` and `socketpair(2)`, in the
 /// order Linux applies it. `kind` has already had SOCK_CLOEXEC/SOCK_NONBLOCK
 /// stripped. Returns the (family, type, protocol) the socket is built with:
@@ -139,10 +165,23 @@ fn task_net_raw_capable(task: u64) -> bool {
 ///     SOCK_RAW without CAP_NET_RAW → -EPERM.
 ///   - `netlink_create`: a type other than RAW/DGRAM → -ESOCKTNOSUPPORT;
 ///     protocol outside `[0, MAX_LINKS)` → -EPROTONOSUPPORT.
+///   - `pfkey_create`: no CAP_NET_ADMIN over the network namespace →
+///     -EPERM; a type other than RAW → -ESOCKTNOSUPPORT; a protocol other
+///     than PF_KEY_V2 → -EPROTONOSUPPORT.
 ///
 /// AF_INET6 registers TCP and UDP. Raw IPv6 remains unavailable until its
 /// checksum and ICMPv6 filtering ABI is implemented; unlike UDP, it must not
 /// be advertised as a socket whose operations cannot work.
+///
+/// The alternative protocols (#4092) register here too, over the
+/// `narf_net::alt_proto` endpoint registry (`socket/alt.rs`):
+///   - `vsock_create`: STREAM/DGRAM/SEQPACKET, protocol 0; another
+///     type → -ESOCKTNOSUPPORT, another protocol → -EPROTONOSUPPORT.
+///   - SCTP: SEQPACKET (one-to-many) or STREAM (one-to-one) with
+///     IPPROTO_SCTP; SEQPACKET with protocol 0 resolves to SCTP,
+///     the only seqpacket protocol `inetsw` registers.
+///   - DCCP: DGRAM with IPPROTO_DCCP. MPTCP: STREAM with
+///     IPPROTO_MPTCP.
 pub(super) fn validate_socket_create(
     raw_domain: u64,
     kind: u32,
@@ -150,9 +189,11 @@ pub(super) fn validate_socket_create(
     task: u64,
 ) -> Result<(u16, u32, u32), i64> {
     use crate::socket::{
-        AF_BLUETOOTH, AF_BYPASS, AF_INET, AF_INET6, AF_NETLINK, AF_PACKET, AF_UNIX, AF_XDP,
-        BTPROTO_BNEP, BTPROTO_HCI, BTPROTO_L2CAP, BTPROTO_RFCOMM, BTPROTO_SCO, BT_MAX_PROTO, IPPROTO_ICMP,
-        IPPROTO_TCP, IPPROTO_UDP, SOCK_DGRAM, SOCK_PACKET, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
+        AF_ALG, AF_BLUETOOTH, AF_BYPASS, AF_CAN, AF_INET, AF_INET6, AF_KEY, AF_NETLINK, AF_PACKET,
+        AF_UNIX, AF_VSOCK, AF_XDP, BTPROTO_BNEP, BTPROTO_HCI, BTPROTO_ISO, BTPROTO_L2CAP,
+        BTPROTO_RFCOMM, BTPROTO_SCO, BT_MAX_PROTO, CAN_BCM, CAN_ISOTP, CAN_J1939, CAN_NPROTO,
+        CAN_RAW, IPPROTO_DCCP, IPPROTO_ICMP, IPPROTO_MPTCP, IPPROTO_SCTP, IPPROTO_TCP, IPPROTO_UDP,
+        PF_KEY_V2, SOCK_DGRAM, SOCK_PACKET, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
     };
     const NPROTO: i32 = 46; // AF_MAX, include/linux/socket.h
     const SOCK_MAX: u32 = 11; // SOCK_PACKET + 1, include/linux/net.h
@@ -194,15 +235,21 @@ pub(super) fn validate_socket_create(
             match kind {
                 SOCK_STREAM => match protocol {
                     0 | IPPROTO_TCP => Ok((domain, kind, IPPROTO_TCP)),
+                    IPPROTO_SCTP | IPPROTO_MPTCP => Ok((domain, kind, protocol)),
+                    _ => Err(EPROTONOSUPPORT),
+                },
+                SOCK_SEQPACKET => match protocol {
+                    0 | IPPROTO_SCTP => Ok((domain, kind, IPPROTO_SCTP)),
                     _ => Err(EPROTONOSUPPORT),
                 },
                 SOCK_DGRAM if domain == AF_INET6 => match protocol {
                     0 | IPPROTO_UDP => Ok((domain, kind, IPPROTO_UDP)),
+                    IPPROTO_DCCP => Ok((domain, kind, protocol)),
                     _ => Err(EPROTONOSUPPORT),
                 },
                 SOCK_DGRAM => match protocol {
                     0 | IPPROTO_UDP => Ok((domain, kind, IPPROTO_UDP)),
-                    IPPROTO_ICMP => Ok((domain, kind, protocol)),
+                    IPPROTO_ICMP | IPPROTO_DCCP => Ok((domain, kind, protocol)),
                     _ => Err(EPROTONOSUPPORT),
                 },
                 SOCK_RAW => {
@@ -226,6 +273,53 @@ pub(super) fn validate_socket_create(
             }
             Ok((domain, kind, protocol as u32))
         }
+        AF_ALG => {
+            // `alg_create`: `crypto.af_alg_restrict = 2` disables the
+            // family outright.
+            if narf_filesystem::procfs::sys_crypto::af_alg_restrict() == 2 {
+                return Err(EAFNOSUPPORT);
+            }
+            if kind != SOCK_SEQPACKET {
+                return Err(ESOCKTNOSUPPORT);
+            }
+            if protocol != 0 {
+                return Err(EPROTONOSUPPORT);
+            }
+            Ok((domain, kind, 0))
+        }
+        AF_KEY => {
+            if !task_net_admin_capable(task) {
+                return Err(EPERM);
+            }
+            if kind != SOCK_RAW {
+                return Err(ESOCKTNOSUPPORT);
+            }
+            if protocol != PF_KEY_V2 as i32 {
+                return Err(EPROTONOSUPPORT);
+            }
+            Ok((domain, kind, PF_KEY_V2))
+        }
+        AF_CAN => {
+            // `can_create`: protocol at or above CAN_NPROTO
+            // is -EINVAL; a reserved protocol with no
+            // registered implementation (TP16, TP20, MCNET,
+            // protocol 0) is -EPROTONOSUPPORT. The
+            // registered protocols then check their type:
+            // `raw_create` requires SOCK_RAW, the BCM /
+            // ISO-TP / J1939 creates require SOCK_DGRAM.
+            if !(0..CAN_NPROTO as i32).contains(&protocol) {
+                return Err(EINVAL);
+            }
+            let want_kind = match protocol as u32 {
+                CAN_RAW => SOCK_RAW,
+                CAN_BCM | CAN_ISOTP | CAN_J1939 => SOCK_DGRAM,
+                _ => return Err(EPROTONOSUPPORT),
+            };
+            if kind != want_kind {
+                return Err(ESOCKTNOSUPPORT);
+            }
+            Ok((domain, kind, protocol as u32))
+        }
         AF_PACKET => {
             // packet_create checks authority before type, and treats protocol
             // as an opaque truncated __be16 rather than validating its range.
@@ -238,12 +332,20 @@ pub(super) fn validate_socket_create(
             Ok((domain, kind, raw_proto as u32))
         }
         AF_BLUETOOTH => {
-            // `bt_sock_create`: protocol outside [0, BT_MAX_PROTO) → -EINVAL;
+            // `bt_sock_create`: the controllers belong to the initial network
+            // namespace, and the family exists only there.
+            #[cfg(feature = "container")]
+            if crate::namespaces::current_net_ns(task)
+                .is_some_and(|ns| ns.id() != crate::namespaces::initial_net_ns_id())
+            {
+                return Err(EAFNOSUPPORT);
+            }
+            // Protocol outside [0, BT_MAX_PROTO) → -EINVAL;
             // an unregistered protocol → -EPROTONOSUPPORT. Then the per-proto
             // `create`: `hci_sock_create` accepts only SOCK_RAW → otherwise
             // -ESOCKTNOSUPPORT. HCI, L2CAP, SCO and RFCOMM are registered;
-            // BNEP is registered once the Bluetooth stack installs it; CMTP,
-            // HIDP, AVDTP and ISO are not.
+            // BNEP and ISO are registered once the Bluetooth stack
+            // installs them; CMTP, HIDP and AVDTP are not.
             if !(0..BT_MAX_PROTO).contains(&protocol) {
                 return Err(EINVAL);
             }
@@ -253,6 +355,7 @@ pub(super) fn validate_socket_create(
             //   RFCOMM → SOCK_STREAM
             //   SCO    → SOCK_SEQPACKET
             //   BNEP   → SOCK_RAW (bnep_sock_create)
+            //   ISO    → SOCK_SEQPACKET (iso_sock_create, #4062)
             match protocol as u32 {
                 BTPROTO_HCI if kind == SOCK_RAW => Ok((domain, kind, BTPROTO_HCI)),
                 BTPROTO_L2CAP
@@ -266,9 +369,12 @@ pub(super) fn validate_socket_create(
                     Err(EPROTONOSUPPORT)
                 }
                 BTPROTO_BNEP if kind == SOCK_RAW => Ok((domain, kind, BTPROTO_BNEP)),
-                BTPROTO_HCI | BTPROTO_L2CAP | BTPROTO_RFCOMM | BTPROTO_SCO | BTPROTO_BNEP => {
-                    Err(ESOCKTNOSUPPORT)
+                BTPROTO_ISO if !narf_filesystem::bluetooth::bt_iso_available() => {
+                    Err(EPROTONOSUPPORT)
                 }
+                BTPROTO_ISO if kind == SOCK_SEQPACKET => Ok((domain, kind, BTPROTO_ISO)),
+                BTPROTO_HCI | BTPROTO_L2CAP | BTPROTO_RFCOMM | BTPROTO_SCO | BTPROTO_BNEP
+                | BTPROTO_ISO => Err(ESOCKTNOSUPPORT),
                 _ => Err(EPROTONOSUPPORT),
             }
         }
@@ -284,7 +390,22 @@ pub(super) fn validate_socket_create(
             }
             Ok((domain, kind, raw_proto as u32))
         }
-        AF_BYPASS => Ok((domain, kind, raw_proto as u32)),
+        AF_VSOCK => {
+            if protocol != 0 {
+                return Err(EPROTONOSUPPORT);
+            }
+            match kind {
+                SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET => Ok((domain, kind, 0)),
+                _ => Err(ESOCKTNOSUPPORT),
+            }
+        }
+        AF_BYPASS => {
+            // The same frames and queues as AF_XDP, so the same authority.
+            if !task_net_raw_capable(task) {
+                return Err(EPERM);
+            }
+            Ok((domain, kind, raw_proto as u32))
+        }
         _ => Err(EAFNOSUPPORT),
     }
 }

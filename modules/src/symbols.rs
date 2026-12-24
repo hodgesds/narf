@@ -30,7 +30,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use narf_capabilities::CapKind;
+use narf_capabilities::{CapKind, Grant, Invoke, Read, Rights, Write};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::manifest::Manifest;
@@ -112,6 +112,36 @@ pub fn current_execution_id() -> ModuleId {
     ModuleId(execution_context_slot().load(Ordering::Acquire))
 }
 
+/// The module on whose behalf the current export call runs: the call-gate
+/// execution id inside a gate callback, else the init id inside
+/// `narf_module_init`, else `KERNEL_MODULE_ID`. Registration exports must
+/// refuse the kernel id (#4018 item 6): a registration attributed to owner
+/// 0 is never swept on unload, so it would outlive the module text its
+/// callback points into.
+pub fn calling_owner() -> ModuleId {
+    let exec = current_execution_id();
+    if exec != KERNEL_MODULE_ID {
+        return exec;
+    }
+    current_init_id()
+}
+
+/// Whether a manifest right satisfies an export's required right, following
+/// the `narf_capabilities` subset lattice: `Read` is a subset of `Write`,
+/// `Invoke` and `Grant`, and every operational right is a subset of
+/// `Grant` (a Grant holder may derive each of them). `Read` therefore
+/// never satisfies a `Write` export (#4018 item 5) — the check the old
+/// kind-only resolution skipped.
+pub fn right_satisfies(held: u32, required: u32) -> bool {
+    if held & required == required {
+        return true;
+    }
+    if held & Grant::BITS != 0 {
+        return true;
+    }
+    required == Read::BITS && held & (Write::BITS | Invoke::BITS) != 0
+}
+
 // ── KernelExport ─────────────────────────────────────────────────────
 
 /// One symbol the kernel exports to modules.
@@ -131,9 +161,11 @@ pub struct KernelExport {
     /// at the EXPORT site; modules carry the same CRC in their
     /// relocation expectations.
     pub crc: u32,
-    /// Cap holders only: a module must declare a matching RequiredCap
-    /// in its manifest before the relocator will resolve a reference.
-    pub required_cap: Option<CapKind>,
+    /// Cap holders only: a module must declare a matching RequiredCap —
+    /// kind *and* a right satisfying the stored right bits
+    /// ([`right_satisfies`]) — in its manifest before the relocator will
+    /// resolve a reference.
+    pub required_cap: Option<(CapKind, u32)>,
     /// Which module (or the kernel) owns this export.
     /// `KERNEL_MODULE_ID` for in-tree exports that never unload.
     /// A module's assigned `ModuleId` for LKM exports.
@@ -199,24 +231,35 @@ pub fn set_kernel_abi(hash: u32) {
 /// Per-symbol CRCs still do the fine-grained work; this catches the coarse
 /// "wrong kernel" case without per-symbol bookkeeping, which is the division
 /// of labour DESIGN.md describes.
+///
+/// Of the boot surface this is [`crate::kabi::table_hash`], which boot
+/// publishes and cargo-narf stamps into a `.ko`: the frame's stack-protector
+/// pair ([`crate::kabi::RUNTIME_EXPORTS`]), registered from outside the
+/// `kernel_abi!` table, is left out.
 pub fn compute_abi_hash() -> u32 {
     let g = KSYMTAB.lock();
     let mut acc: u32 = 0;
-    for e in g.iter() {
-        // Fold name and CRC together so renaming a symbol is as visible as
-        // changing its signature.
-        let mut h: u32 = 0x811C_9DC5;
-        for b in e.name.as_bytes() {
-            h ^= *b as u32;
-            h = h.wrapping_mul(0x0100_0193);
-        }
-        for b in e.crc.to_le_bytes() {
-            h ^= b as u32;
-            h = h.wrapping_mul(0x0100_0193);
-        }
-        acc = acc.wrapping_add(h);
+    for e in g.iter().filter(|e| !is_runtime_export(e)) {
+        acc = acc.wrapping_add(export_hash(e.name, e.crc));
     }
     acc
+}
+
+/// One export's share of the ABI hash. Name and CRC are folded together so
+/// renaming a symbol is as visible as changing its signature.
+pub(crate) fn export_hash(name: &str, crc: u32) -> u32 {
+    let mut h: u32 = 0x811C_9DC5;
+    for b in name.bytes().chain(crc.to_le_bytes()) {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// Whether `e` is the frame's compiler-runtime export, which is registered
+/// at boot from outside the `kernel_abi!` table.
+fn is_runtime_export(e: &KernelExport) -> bool {
+    e.owner == KERNEL_MODULE_ID && crate::kabi::RUNTIME_EXPORTS.contains(&e.name)
 }
 
 /// Read the currently-configured kernel ABI hash.
@@ -226,19 +269,28 @@ pub fn kernel_abi() -> u32 {
 
 /// Register a single kernel export owned by `owner`.
 ///
-/// Idempotent on `name`: a second call with the same name replaces the
-/// prior entry (ownership transfers to the new `owner`).
+/// Idempotent on `name` for the *same* owner: a second call replaces the
+/// prior entry. A different owner may not shadow an existing entry
+/// (#4018 item 7): the old replace-anything rule let a module that
+/// reached this path overwrite a kernel export, redirecting every later
+/// consumer's relocation to module text while the CRC/cap gate still
+/// described the kernel symbol. Returns `false` on a refused shadow;
+/// the existing entry is left untouched.
 ///
 /// Linux ref: `kernel/module/main.c::add_kallsyms` + the per-symbol
 /// `owner` field NARF adds to track which module registered each export.
-pub fn register_export_owned_by(owner: ModuleId, export: KernelExport) {
+pub fn register_export_owned_by(owner: ModuleId, export: KernelExport) -> bool {
     let export = KernelExport { owner, ..export };
     let mut g = KSYMTAB.lock();
     if let Some(slot) = g.iter_mut().find(|e| e.name == export.name) {
+        if slot.owner != owner {
+            return false;
+        }
         *slot = export;
     } else {
         g.push(export);
     }
+    true
 }
 
 /// Register a single kernel export. The owner is resolved automatically:
@@ -250,17 +302,19 @@ pub fn register_export_owned_by(owner: ModuleId, export: KernelExport) {
 /// This is a hard-cutover drop-in for callers that do not need to
 /// specify ownership explicitly. Callers that need explicit control
 /// should use `register_export_owned_by`.
-pub fn register_export(export: KernelExport) {
-    register_export_owned_by(current_init_id(), export);
+pub fn register_export(export: KernelExport) -> bool {
+    register_export_owned_by(current_init_id(), export)
 }
 
 /// Bulk-register a slice (compile-time table). All entries are owned
 /// by the kernel (`KERNEL_MODULE_ID`) unconditionally — these are
 /// in-tree, permanent exports.
-pub fn register_exports(exports: &[KernelExport]) {
+pub fn register_exports(exports: &[KernelExport]) -> bool {
+    let mut all = true;
     for e in exports {
-        register_export_owned_by(KERNEL_MODULE_ID, *e);
+        all &= register_export_owned_by(KERNEL_MODULE_ID, *e);
     }
+    all
 }
 
 /// Look up an export by name. Honours `required_cap` against the
@@ -274,9 +328,16 @@ pub fn resolve(
     let entry = g.iter().find(|e| e.name == name).copied();
     drop(g);
     let entry = entry.ok_or(ResolveError::Unknown)?;
-    if let Some(cap) = entry.required_cap {
-        let has = manifest.required_caps.iter().any(|rc| rc.kind == cap);
-        if !has {
+    if let Some((cap, required_right)) = entry.required_cap {
+        // Union every declared right for the kind, then apply the subset
+        // lattice: `NetIface:Read` must not satisfy a `NetIface:Write`
+        // export, while `NetIface:Write` satisfies a read export.
+        let held = manifest
+            .required_caps
+            .iter()
+            .filter(|rc| rc.kind == cap)
+            .fold(0u32, |acc, rc| acc | rc.right);
+        if !right_satisfies(held, required_right) {
             return Err(ResolveError::CapMissing(cap));
         }
     }
@@ -322,7 +383,9 @@ pub fn export_count() -> usize {
 /// Test helper: clear all exports and reset the init-context sentinel.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    KSYMTAB.lock().clear();
+    // The frame registers the stack-protector pair once, at boot, and only it
+    // knows the addresses: keep them, `register_all` below cannot restore them.
+    KSYMTAB.lock().retain(is_runtime_export);
     CURRENT_INIT_MODULE_ID.store(KERNEL_MODULE_ID.0, Ordering::Release);
     for owner in &CURRENT_EXECUTION_MODULE_ID {
         owner.store(KERNEL_MODULE_ID.0, Ordering::Release);
@@ -356,25 +419,38 @@ pub fn is_exported(name: &str) -> bool {
 ///
 /// Use the macro form `narf_export!(name, addr, crc)` in subsystems
 /// instead of calling this directly.
-pub fn export(name: &'static str, addr: usize, crc: u32) {
+pub fn export(name: &'static str, addr: usize, crc: u32) -> bool {
     register_export(KernelExport {
         name,
         addr,
         crc,
         required_cap: None,
         owner: KERNEL_MODULE_ID, // overridden by register_export → current_init_id()
-    });
+    })
 }
 
-/// Cap-gated export. Owner attribution follows the same rule as `export`.
-pub fn export_with_cap(name: &'static str, addr: usize, crc: u32, required_cap: CapKind) {
+/// Cap-gated export requiring `Write` on the kind (the historical
+/// default). Owner attribution follows the same rule as `export`.
+pub fn export_with_cap(name: &'static str, addr: usize, crc: u32, required_cap: CapKind) -> bool {
+    export_with_cap_right(name, addr, crc, required_cap, Write::BITS)
+}
+
+/// Cap-gated export with an explicit required right (bits per
+/// `narf_capabilities::Rights::BITS`).
+pub fn export_with_cap_right(
+    name: &'static str,
+    addr: usize,
+    crc: u32,
+    required_cap: CapKind,
+    required_right: u32,
+) -> bool {
     register_export(KernelExport {
         name,
         addr,
         crc,
-        required_cap: Some(required_cap),
+        required_cap: Some((required_cap, required_right)),
         owner: KERNEL_MODULE_ID, // overridden by register_export → current_init_id()
-    });
+    })
 }
 
 /// Macro for registering a kernel symbol export at boot.

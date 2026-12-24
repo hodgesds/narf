@@ -1224,12 +1224,28 @@ acceptance remain separate.
   followed by fresh policy/device checks and a final fixed original-source,
   receiver/origin and epoch fence immediately before delivery. Filter/source
   retirement, native expiry/home movement or callback-time policy change denies
-  a retained copy without retargeting it. Multicast raw reception is refused:
-  Linux's relevant profiles require an additional monitor-vdev/filter path, which
-  is not advertised here. Robust SME/PMF injection and P2P device/client/GO roles
+  a retained copy without retargeting it. Multicast raw reception is refused
+  on the managed vdev; monitor mode (below) is the promiscuous path.
+  Robust SME/PMF injection and P2P device/client/GO roles
   remain separate capabilities. A 2.4GHz NO_CCK request still refuses without an
   actual restorable per-request native rate receipt;5GHz uses its native rate.
   The bounded managed-vdev `offchannel_scan` contract is implemented.
+- Monitor mode (`NL80211_IFTYPE_MONITOR`, built-in only): the home netdev
+  switches role down-only, retains a selected channel (20/40/80 MHz) while
+  down, and administrative UP creates/starts a dedicated
+  `WMI_VDEV_TYPE_MONITOR` vdev on that channel (`ath10k_monitor_recalc`:
+  only when needed and the radio has no other owner — no station peer, AP,
+  P2P role, scan or ROC shares it). The monitor vdev type is the
+  promiscuous filter: other-BSS, multicast, management and control frames
+  are captured as radiotap (link type 803, only the observed channel
+  reported, FCS stripped, descriptor-error frames dropped) and published
+  only to the current AF_PACKET capture generation, never into
+  Ethernet/IP ingress or the station RX epoch. DOWN or a mode switch
+  closes the generation first, then stops/deletes the vdev. Only
+  CONTROL|OTHER_BSS monitor flags are admitted; ACTIVE/injection,
+  FCSFAIL, PLCPFAIL, COOK_FRAMES and SKIP_TX are refused and no monitor
+  TX hook is installed. The `.ko` bridge carries no monitor surface and
+  never advertises the mode.
   Ten native cases cover six dialects, real delegated source/registration,
   actual FOREIGN/home receipts, Open/WPA2 DHCP/IP after DATA suspension, old/new
   HTT and WMI-reference terminal/peer ownership, multicast TX, timed/cancelled

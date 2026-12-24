@@ -76,6 +76,7 @@ pub const PACKET_MR_UNICAST: u16 = 3;
 pub const ARPHRD_ETHER: u16 = 1;
 pub const ARPHRD_LOOPBACK: u16 = 772;
 pub const ARPHRD_IEEE80211_RADIOTAP: u16 = 803;
+pub const ARPHRD_CAN: u16 = 280;
 
 /// Socket types `packet_create` accepts.
 pub const SOCK_DGRAM: u32 = 2;

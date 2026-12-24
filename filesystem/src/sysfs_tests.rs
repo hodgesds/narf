@@ -455,6 +455,55 @@ fn smoke_sysfs_abs_pointer_tagged_id_input_mouse() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_sysfs_abs_pointer_tagged_id_input_mouse);
 
+/// A gamepad is a joystick to udev, sticks or not; a keyboard that declares
+/// every key code, gamepad buttons among them, stays a keyboard.
+fn smoke_sysfs_gamepad_tagged_id_input_joystick() -> TestResult {
+    use narf_input::evdev::{key, DeviceCaps};
+    use narf_input::{abs, btn, AxisInfo};
+
+    let mut pad = DeviceCaps::new();
+    pad.add_key(btn::BTN_SOUTH);
+    pad.add_key(btn::BTN_EAST);
+    let buttons_only = crate::sysfs::evdev_caps_uevent(&pad);
+    pad.add_abs_info(abs::ABS_X, AxisInfo::default());
+    let with_stick = crate::sysfs::evdev_caps_uevent(&pad);
+    for uevent in [buttons_only, with_stick] {
+        if !uevent.contains("ID_INPUT_JOYSTICK=1") || uevent.contains("ID_INPUT_KEYBOARD") {
+            return TestResult::Fail("gamepad not tagged ID_INPUT_JOYSTICK");
+        }
+    }
+
+    let mut every_key = DeviceCaps::new();
+    for code in 1..=key::KEY_MAX {
+        if !(key::BTN_LEFT..btn::BTN_TRIGGER).contains(&code) {
+            every_key.add_key(code);
+        }
+    }
+    let uevent = crate::sysfs::evdev_caps_uevent(&every_key);
+    if !uevent.contains("ID_INPUT_KEYBOARD=1") || uevent.contains("ID_INPUT_JOYSTICK") {
+        return TestResult::Fail("a keyboard with every key is no joystick");
+    }
+
+    // Pedals: two axes and nothing else.
+    let mut pedals = DeviceCaps::new();
+    pedals.add_abs_info(abs::ABS_GAS, AxisInfo::default());
+    pedals.add_abs_info(abs::ABS_BRAKE, AxisInfo::default());
+    if !crate::sysfs::evdev_caps_uevent(&pedals).contains("ID_INPUT_JOYSTICK=1") {
+        return TestResult::Fail("pedals not tagged ID_INPUT_JOYSTICK");
+    }
+    // A pad's motion sensors: six axes and no key.
+    let mut motion = DeviceCaps::new();
+    for axis in abs::ABS_X..=abs::ABS_RZ {
+        motion.add_abs_info(axis, AxisInfo::default());
+    }
+    let uevent = crate::sysfs::evdev_caps_uevent(&motion);
+    if !uevent.contains("ID_INPUT_ACCELEROMETER=1") || uevent.contains("ID_INPUT_JOYSTICK") {
+        return TestResult::Fail("motion sensors not tagged ID_INPUT_ACCELEROMETER");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_sysfs_gamepad_tagged_id_input_joystick);
+
 /// Property-driven classification: a BUTTONPAD device (ABS_MT + ABS +
 /// BTN_LEFT — the shape a PTP touchpad publishes) must be tagged
 /// `ID_INPUT_TOUCHPAD`, not fall through the caps heuristic to
@@ -499,6 +548,23 @@ fn smoke_sysfs_prop_classification_touchpad_and_tablet() -> TestResult {
     let pue = crate::sysfs::evdev_caps_uevent(&pen);
     if !pue.contains("ID_INPUT_TABLET=1") {
         return TestResult::Fail("DIRECT pen device not tagged ID_INPUT_TABLET");
+    }
+    // Neither needs a property for udev.
+    for (tool, tag) in [
+        (narf_input::evdev::key::BTN_STYLUS, "ID_INPUT_TABLET=1"),
+        (
+            narf_input::evdev::key::BTN_TOOL_FINGER,
+            "ID_INPUT_TOUCHPAD=1",
+        ),
+    ] {
+        let mut caps = narf_input::evdev::DeviceCaps::new();
+        caps.add_key(tool);
+        caps.add_key(narf_input::evdev::key::BTN_TOUCH);
+        caps.add_abs(narf_input::abs::ABS_X);
+        caps.add_abs(narf_input::abs::ABS_Y);
+        if !crate::sysfs::evdev_caps_uevent(&caps).contains(tag) {
+            return TestResult::Fail("tablet or touchpad without a property is not tagged");
+        }
     }
     TestResult::Pass
 }
@@ -1563,16 +1629,16 @@ fn smoke_sysfs_block_refresh_removes_stale_links() -> TestResult {
         if canonical.get_child("smoke-refresh0").is_some()
             || class.get_symlink("smoke-refresh0").is_some()
             || top.get_symlink("smoke-refresh0").is_some()
-            || devnums.get_symlink("259:1").is_some()
+            || devnums.get_symlink("259:0").is_some()
         {
             return TestResult::Fail("removed block leaves stale discovery links");
         }
         if !Arc::ptr_eq(&survivor, &canonical.get_child("smoke-refresh1").unwrap())
-            || survivor.attr_show("dev").as_deref() != Some("259:0\n")
-            || devnums.get_symlink("259:0").as_deref()
+            || survivor.attr_show("dev").as_deref() != Some("259:1\n")
+            || devnums.get_symlink("259:1").as_deref()
                 != Some("../../devices/virtual/block/smoke-refresh1")
         {
-            return TestResult::Fail("refresh lost surviving inode or its new registry number");
+            return TestResult::Fail("refresh lost surviving inode or its number");
         }
         narf_block::registry::register_block_device("smoke-refresh0", FakeBlock::new(512, 16));
         crate::sysfs::refresh_block_devices();
@@ -1678,7 +1744,7 @@ fn smoke_sysfs_device_mapper_lifecycle() -> TestResult {
             || mapped.attr_show("size").as_deref() != Some("0\n")
             || dm.attr_show("name").as_deref() != Some("smoke-sysfs-crypt\n")
             || dm.attr_show("uuid").as_deref() != Some("CRYPT-fixture\n")
-            || dm.attr_show("suspended").as_deref() != Some("1\n")
+            || dm.attr_show("suspended").as_deref() != Some("0\n")
             || devnums.get_symlink("253:250").as_deref()
                 != Some("../../devices/virtual/block/dm-250")
             || root
@@ -2531,7 +2597,8 @@ mod perf_x86_layout {
     ];
 
     /// Alder Lake: `cpu_core` (type 4, CPUs 0-3) and `cpu_atom` (CPUs
-    /// 4-11) with `cpus` and no `cpumask`; intel_arch_formats_attr plus
+    /// 4-11) with `cpus`, x86_pmu_attr_group's `rdpmc` and no `cpumask`;
+    /// intel_arch_formats_attr plus
     /// adl_hybrid_extra_attr; the generic events and each PMU's share of
     /// adl_hybrid_events_attrs / adl_hybrid_mem_attrs; caps/pmu_name.
     fn perf_x86_hybrid_alder_lake_layout() -> TestResult {
@@ -2544,8 +2611,8 @@ mod perf_x86_layout {
             || read(&devices, &["cpu_atom"], "type").as_deref() != Some(atom_type.as_str())
             || read(&devices, &["cpu_core"], "cpus").as_deref() != Some("0-3\n")
             || read(&devices, &["cpu_atom"], "cpus").as_deref() != Some("4-11\n")
-            || names(&devices, &["cpu_core"]) != ["cpus", "type"]
-            || names(&devices, &["cpu_atom"]) != ["cpus", "type"]
+            || names(&devices, &["cpu_core"]) != ["cpus", "rdpmc", "type"]
+            || names(&devices, &["cpu_atom"]) != ["cpus", "rdpmc", "type"]
         {
             return TestResult::Fail("hybrid PMU type/cpus wrong, or a cpumask is present");
         }
@@ -2650,7 +2717,8 @@ mod perf_x86_layout {
     }
     kernel_test_in!("filesystem/sysfs/perf", perf_x86_hybrid_rtm_and_live_cpus);
 
-    /// Non-hybrid: one `cpu` with neither `cpus` nor `cpumask`, the generic
+    /// Non-hybrid: one `cpu` with `rdpmc` (x86_pmu_attr_group) and neither
+    /// `cpus` nor `cpumask`, the generic
     /// events, format by AnyThread deprecation, pmu_name from the
     /// intel_pmu_init model switch or its version fallback.
     fn perf_x86_non_hybrid_layout() -> TestResult {
@@ -2663,7 +2731,7 @@ mod perf_x86_layout {
         };
         let devices = layout(skylake, plain);
         if children(&devices) != ["cpu"]
-            || names(&devices, &["cpu"]) != ["type"]
+            || names(&devices, &["cpu"]) != ["rdpmc", "type"]
             || read(&devices, &["cpu"], "type").as_deref() != Some("4\n")
             || read(&devices, &["cpu", "format"], "any").as_deref() != Some("config:21\n")
             || read(&devices, &["cpu", "format"], "pc").as_deref() != Some("config:19\n")
@@ -2756,7 +2824,7 @@ mod perf_x86_layout {
         };
         let devices = layout(amd, plain);
         if children(&devices) != ["cpu"]
-            || names(&devices, &["cpu"]) != ["type"]
+            || names(&devices, &["cpu"]) != ["rdpmc", "type"]
             || read(&devices, &["cpu", "format"], "event").as_deref() != Some("config:0-7\n")
         {
             return TestResult::Fail("non-Intel cpu PMU layout changed");

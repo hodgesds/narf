@@ -148,11 +148,57 @@ the descriptor mode is the only authority (no `CAP_SYS_TIME`):
 `pc_clock_adjtime` requires one only for modes ≠ 0; offsets/times/frequency
 modes are validated and copied through guarded user access. The PHC is independent of system time. `SO_TXTIME` and
 `SCM_TXTIME` propagate hardware launch times (and `SO_PRIORITY` queue selection)
-onto outbound `AF_PACKET` frames. `AF_XDP` (44) and `AF_BYPASS` (45) expose
+onto outbound `AF_PACKET` frames. `AF_XDP` (44) and `AF_BYPASS` (45) need
+CAP_NET_RAW over the network namespace to open, bind to that namespace's
+devices only (`ENODEV` for another's), and expose
 UMEM/ring setup through `SOL_XDP` (including user-page `XDP_UMEM_REG`,
 `XDP_MMAP_OFFSETS`, `XDP_STATISTICS`, and `mmap` of RX/TX/FILL/COMPLETION rings)
 and direct queue binding through `XDP_ZEROCOPY` (flag 4), with network
 administration permission for hardware binding and truthful `XDP_OPTIONS`.
+
+`AF_ALG` (38, `SOCK_SEQPACKET`, protocol 0; `crypto.af_alg_restrict` 2 →
+`EAFNOSUPPORT`) binds a `sockaddr_alg` of type `hash`, `skcipher`, `aead` or
+`rng` to an algorithm or driver name through the crypto API (templates such
+as `hmac(sha256)` instantiate; at restriction level 1 Linux's per-type
+allowlists apply and a refused bind is `ENOENT`). `setsockopt(SOL_ALG)` on
+the bound socket takes `ALG_SET_KEY` (bounded by `net.core.optmem_max`,
+`ENOMEM`), `ALG_SET_KEY_BY_KEY_SERIAL` (user and logon keys),
+`ALG_SET_AEAD_AUTHSIZE` (value = optlen) and `ALG_SET_DRBG_ENTROPY`
+(`CAP_SYS_ADMIN`, once, ≤ 128 bytes); options are `EBUSY` once a keyed
+operation socket exists. `accept` returns an operation socket (`ECONNABORTED`
+when an address is requested); accepted before the key, it answers `ENOKEY`
+until the parent is keyed. Hash sockets stream with `MSG_MORE`, truncate a
+short `recv` with `MSG_TRUNC`, and clone partial state on `accept`. Cipher
+sockets take `ALG_SET_OP` / `ALG_SET_IV` / `ALG_SET_AEAD_ASSOCLEN` control
+messages, queue up to `max(sk_sndbuf & PAGE_MASK, PAGE_SIZE)` (a send past it
+is short; a full queue is `EAGAIN`/blocks), process whole chunks while
+`MSG_MORE` keeps a request open (a `ctr(...)` chunk is its counter block:
+8 bytes for `ctr(des3_ede)`), and carry the IV forward (CBC, CTR, LRW).
+Template names (`cbc(des3_ede)`, `xts(aes)`, `cbc(aes-generic)`) are
+instantiated on `bind` as on any crypto API lookup. AEAD
+input is `AAD ‖ text`, output `AAD ‖ result`; a failed tag is `EBADMSG`. Rng
+sockets return ≤ 128 bytes per `recv`; `ALG_SET_KEY` reseeds. `poll` follows
+`af_alg_poll` for cipher sockets and reports nothing for hash and rng
+sockets. Two concurrent requests on one operation socket: the second is
+`EBUSY` (Linux sleeps on the socket lock). Keys and queued data are wiped on
+release. `/proc/sys/crypto/af_alg_restrict` (default 1) and
+`/proc/sys/net/core/optmem_max` (default 131072) are the sysctls.
+
+`AF_KEY` (15, `SOCK_RAW`, protocol `PF_KEY_V2` = 2) is PF_KEY v2
+(`socket/pfkey.rs` over `narf_net::key`). `pfkey_create`'s order holds:
+`CAP_NET_ADMIN` over the creator's network namespace (`EPERM`), then the
+type (`ESOCKTNOSUPPORT`), then the protocol (`EPROTONOSUPPORT`).
+`sendmsg` takes one PF_KEY message and ignores any address; a malformed
+base header fails the call (`EINVAL`, `EMSGSIZE`; `MSG_OOB` is
+`EOPNOTSUPP`), every later error comes back as a header-only message with
+`sadb_msg_errno` and the call returns the length. `recvmsg` returns one
+message (no address; `MSG_TRUNC` as for datagrams; `MSG_PEEK`), blocks or
+is `EAGAIN` when none is queued, and polls `POLLIN` while one is. Only
+`SOL_SOCKET` options exist (`SO_RCVBUF` / `SO_SNDBUF` bound the queue and
+the message size); other levels, `bind`, `connect`, `listen`, `accept`,
+`shutdown`, `getsockname`, `getpeername` and `socketpair` are
+`EOPNOTSUPP`. Close leaves the namespace's PF_KEY table and wipes the
+queue. Kernel tests: `userspace/af_key`.
 
 The file-backed ELF loader returns `LoadedElf` (address space, entry, load
 bias, parsed image). `load_elf_into_at_file` returns the entry; the
@@ -200,14 +246,15 @@ registry's PCM/control files implement the ALSA ABI; syscall handlers contain
 no sound-card lookup or driver-specific request branches. Device mmap validation
 runs before VMA replacement, and direct mappings atomically retain their backing
 allocation and frames. Device errors propagate instead of selecting a copied
-file fallback. Mapped-file owners enforce device protection limits on mprotect.
+file fallback. A mapping keeps its device's protection limits for mprotect.
 ALSA's EBADFD (77), ENXIO (6), EPIPE (32), ESTRPIPE (86), ENOSPC (28),
 EAGAIN (11), ENOTTY (25) and EFAULT
 (14) remain distinct. PCM EPIPE does not raise the pipe/socket SIGPIPE signal.
 See [sound §3.1](../../drivers/sound/specification/spec.md#31-linux-alsa-pcm-and-control-abi)
 for implemented requests and compatibility limits.
 
-Seccomp supports strict mode and classic-BPF filter chains, including TSYNC,
+Seccomp, through `seccomp(2)` (317 on x86_64, 277 on arm64) and `prctl(2)`,
+supports strict mode and classic-BPF filter chains, including TSYNC,
 `RET_ERRNO`, `RET_TRAP`, `RET_TRACE`, and `RET_USER_NOTIF`. A user-notify
 action without an attached listener returns `ENOSYS`; installing the filter
 with `SECCOMP_FILTER_FLAG_NEW_LISTENER` returns one listener fd for that filter
@@ -369,6 +416,15 @@ falls back to the `io_submit`/`io_getevents` syscall path. The input/output
 `aio_context_t` word must be zero on entry, is nonzero on success, and the
 context page is removed by `io_destroy(2)` or address-space teardown.
 
+An iocb names its file as the positional system calls do (`fget`): an `O_PATH`
+descriptor is not open, PREAD/PREADV need a descriptor opened for reading and
+PWRITE/PWRITEV one opened for writing, and the transfer is the body `pread64`,
+`pwrite64`, `preadv` and `pwritev` run, with its `rw_verify_area` offset rule,
+`RLIMIT_FSIZE`, seal and swap-file checks. FSYNC/FDSYNC are `fsync(2)` and
+`fdatasync(2)`. `aio_resfd` must be an eventfd (`-EINVAL` otherwise, `-EBADF`
+when it is not open); a request that names it or its file wrongly does no I/O.
+These errors are reported in the request's `io_event.res`.
+
 `uname(2)` presents the Linux compatibility identity: `sysname` is `Linux`,
 while the NARF build identity remains visible in the release and version
 fields. This lets Linux services select their normal code paths without
@@ -419,7 +475,8 @@ ELF `PT_LOAD` construction follows Linux's BSS split: file-image pages are
 materialized, the unused tail of the final file page is zero-filled, and every
 following full page through `p_memsz` is private anonymous demand-zero memory.
 Untouched BSS therefore consumes neither a frame nor fork-COW ownership, while
-first access observes zeroes with the segment's original permissions.
+first access observes zeroes with the segment's original permissions. A segment
+with a zero `p_memsz` maps nothing.
 
 The stat family (`stat`, `lstat`, `fstat`, `newfstatat`) writes the
 architecture's uapi `struct stat`: the 144-byte x86_64 layout
@@ -446,6 +503,11 @@ lock, invokes the constructor, then publishes success or failure. Competing
 configuration calls see EBUSY while construction is in progress. Both mount
 APIs attach instances through the caller's mount namespace and report shared
 construction errors (including ENOENT for a missing registered block source).
+Beside CAP_SYS_ADMIN over the caller's mount namespace, a new instance takes it
+over the owner that the type names (`FileSystemType::owner`, `mount_capable`):
+a type that is not made for user namespaces is EPERM for anyone but the host's
+administrator, before its constructor runs. A context that `fsconfig` refuses
+this way stays as it was.
 Bind, move, remount and propagation operate on existing mount objects.
 Filesystem-context and detached-mount state lives until the final shared
 file reference closes, including dup/fork aliases and process exit. Final
@@ -464,6 +526,54 @@ or below its mountpoint and covers it until it is unmounted, as Linux's
 `graft_tree` does: after a tmpfs is mounted on a directory, the mounts made
 below that directory earlier are unreachable (`mkdir` of their mountpoint
 names creates in the tmpfs) and appear again once the tmpfs goes.
+Mounts and unmounts propagate between peer groups and to slaves as
+`Documentation/filesystems/sharedsubtree.rst` specifies (narf-filesystem §3,
+`propagation`). `mount(2)` with one of `MS_SHARED`, `MS_SLAVE`, `MS_PRIVATE`,
+`MS_UNBINDABLE` is `EINVAL` where nothing is mounted at the target; so are a
+bind and `open_tree(OPEN_TREE_CLONE)` of an unbindable mount, a move out of a
+shared mount, a move of a tree holding an unbindable mount onto a shared one,
+and a `pivot_root` whose old root, new root or `put_old` is on a shared mount.
+In a mount namespace of another user namespace than the one it was copied from,
+the mounts it was made with are locked (narf-filesystem §3, `propagation`).
+Clearing a `ro`, `nosuid`, `nodev` or `noexec` that such a mount had, or
+changing its access time policy, is `EPERM` from `mount(MS_REMOUNT)` and
+`mount_setattr`, which changes nothing then. `EINVAL` are `umount2` and a move
+of such a mount, a `pivot_root` to one, and a bind,
+`open_tree(OPEN_TREE_CLONE)` or overlay layer of a directory with one at or
+below it, unless the clone is recursive. An fd of `open_tree` without
+`OPEN_TREE_CLONE` has every mount below its directory, so the same holds for a
+clone made from it. LINUX-GAP: `move_mount` from such an fd attaches a copy,
+with all that is locked below, where Linux moves the mount itself. A new proc or
+sysfs there is `EPERM` from `mount(2)` and
+`fsmount(2)` unless one in the namespace, also outside the caller's root,
+already shows all of it, with nothing locked over a part of it but on the
+directories made to be mounted on (`mount_too_revealing`); it is read-only if
+that one is for good. What `pivot_root` left outside the new root is not in the
+namespace. Renaming a directory with such a mount below it is `EBUSY`
+(LINUX-GAP: there the mount goes along). A bind keeps the `MNT_*` flags of its
+source, whatever flags are given with `MS_BIND`.
+A detached mount keeps the group, the `MNT_*` flags and the source of the mount
+it was cloned from, and `mount_setattr` changes them at once, with
+`AT_RECURSIVE` on every mount of the tree. `MOUNT_ATTR_IDMAP` gives a detached
+mount the ID mapping of the user namespace behind `userns_fd` (narf-filesystem
+§3, `idmap`): `EBADF` for a closed fd, `EINVAL` for one that is no user
+namespace, for the one the filesystem was mounted from, for a filesystem
+without `FS_ALLOW_IDMAP` and for a mount that is attached, `EPERM` for the
+initial user namespace, without `CAP_SYS_ADMIN` over the filesystem's, and for
+a mount that has a mapping. Only `open_tree_attr(OPEN_TREE_CLONE)` replaces or
+clears one. In the mount, a file cannot get an owner the mapping leaves out
+(`EOVERFLOW` from `chown` and from creating one), and one that has such an
+owner cannot be written. `umount2` is `EBUSY` while a cwd, a
+root or an open file is on the mount itself, whatever has the same path, or
+while a copy it would take is in use in its own namespace. After
+`unshare(CLONE_NEWNS)`, or once the mount a cwd is on was detached, the mount
+its path reaches counts as the one in use until the next `chdir`.
+`/proc/<pid>/mountinfo` prints the optional propagation fields and `statmount(2)` fills
+`mnt_propagation`, `mnt_peer_group`, `mnt_master` and `propagate_from`.
+`move_mount(MOVE_MOUNT_SET_GROUP)` takes two mountpoint paths (LINUX-GAP: both
+in the caller's mount namespace, and no detached source). An attach, a move or
+a bind that would leave a namespace with more than `fs.mount-max` mounts,
+propagated copies included, is `ENOSPC`.
 `mount(MS_MOVE)` and `move_mount(2)` of an attached mount take it with every
 mount below it (`do_move_mount`) and put the tree on top at the target; a
 target inside the moved tree, the mount itself included, is `ELOOP`.
@@ -523,7 +633,45 @@ The Linux ABI installation registers the linked FAT aliases, ext2/3/4,
 btrfs, SquashFS, exFAT, MINIX, ISO9660 and UDF constructors. Filesystem-owned
 constructors parse their options; overlay, FUSE and mqueue adapters retain
 access to the calling task's namespace or descriptors. FUSE subtype lookup is
-registry metadata and its INIT exchange still runs asynchronously. Names
+registry metadata and its INIT exchange still runs asynchronously. A FUSE
+mount needs `fd`, `rootmode`, `user_id` and `group_id` (`fuse_fill_super`,
+EINVAL otherwise); the ids are translated through the mounter's user namespace.
+Without `allow_other` only a task whose real, effective and saved ids are all
+`user_id` and `group_id` may use the mount, and with it every task in the
+mounter's user namespace (`fuse_allow_current_process`). Anybody else, root
+included, gets EACCES ahead of every other permission check and without a
+request to the daemon: from path walks through the mount, open, access, stat,
+attribute changes, ioctl, directory changes, listxattr, and reading or writing
+`user.*` xattrs, by path and by descriptor. A statx whose mask names none of
+`STATX_ALL` succeeds and tells only `st_dev` and what the mount knows
+(`fuse_getattr`), an `O_PATH` open through `/proc/<pid>/fd` is not refused,
+statfs succeeds with zeroes and FUSE_SUPER_MAGIC, and reads and writes of a
+file already open go on. An admitted caller opens, truncates and executes a
+file as the owner and mode that the daemon reports for it allow. In a directory
+the daemon decides (`fuse_permission`), unless the mount has
+`default_permissions`: the VFS then checks no mode for searching, listing or
+changing it, chdir(2), chroot(2) and access(2) ask with FUSE_ACCESS, and a
+daemon without that request allows everything. access(2) of a file takes both,
+the mode and FUSE_ACCESS, which carries the caller's real ids but for
+`AT_EACCESS`. chmod and chown are the daemon's to allow too: FUSE_SETATTR goes
+out without an owner check (`ATTR_FORCE`), and mkdir(2) hands FUSE_MKDIR the
+mode and the umask. `user.*` xattrs are always checked by the mode. With
+`default_permissions` the VFS goes by the owner and mode for directories as
+well, and checks the owner for a chmod or chown. It asks for a directory's with
+FUSE_GETATTR when they have expired, and once more before it refuses by ones
+that have not; a daemon that is gone is ENOTCONN. Without FUSE_POSIX_ACL no ACL
+is asked for, and `O_TMPFILE` on a daemon without FUSE_TMPFILE is EOPNOTSUPP.
+The mount listings show `user_id`, `group_id`, `default_permissions`,
+`allow_other` and `max_read` as given (`fuse_show_options`), a remount ignores
+them (LINUX-GAP: Linux refuses them from fsconfig(2), EINVAL), and sync(2) sends
+the daemon no FUSE_SYNCFS. Owners in what the daemon says are
+kernel-global ids (LINUX-GAP: Linux takes them as the mounter's user namespace
+has them), and without `default_permissions` stat(2) of a directory shows the
+attributes it has rather than ask for new ones (LINUX-GAP). The overlay
+adapter looks its layers up as the caller (EACCES below a directory that may not
+be searched), takes no `upperdir` or `workdir` on a read-only mount (EINVAL) nor
+a `workdir` that the caller may not write to (EACCES; Linux mounts read-only),
+and hands the caller's credentials to the overlay. Names
 without a usable constructor, including XFS and the unconnected 9p/virtiofs
 transports, return ENODEV and are absent from `/proc/filesystems`.
 
@@ -619,7 +767,8 @@ The checks follow `ksys_mmap_pgoff` and `do_mmap`: the offset, the
 descriptor and `MAP_HUGETLB`; the zero length; `READ_IMPLIES_EXEC`; the
 length's rounding; `get_unmapped_area` (the fixed address's range,
 alignment, floor and `MAP_FIXED_NOREPLACE`, or a free gap); `MAP_LOCKED`'s
-privilege and the lock limit (`mlock_future_ok`, `EAGAIN`); the mapping
+privilege and the lock limit (`mlock_future_ok`, `EAGAIN`); a file range that
+ends past 2^64 (`file_mmap_ok`, `EOVERFLOW`); the mapping
 type (`EINVAL`; an anonymous mapping has no `MAP_SHARED_VALIDATE`); for a
 file, `MAP_SHARED_VALIDATE` with a flag outside `LEGACY_MAP_MASK`
 (`EOPNOTSUPP`; `MAP_SHARED` drops such flags), the access mode (`EACCES`),
@@ -632,7 +781,7 @@ file (`FileOps::anon_name`, perf events among them), a `memfd_secret`
 file, a file on a superblock Linux marks `SB_I_NOEXEC` (procfs, sysfs,
 cgroupfs, mqueue: `SuperActive::sb_noexec`), and a file opened through a
 `noexec` mount. It also clears the mapping's `VM_MAYEXEC`
-(`MappingProvenance::noexec`): `mprotect` refuses `PROT_EXEC` on it with
+(`RegionPerms::NO_MAY_EXEC`): `mprotect` refuses `PROT_EXEC` on it with
 `EACCES`, and `READ_IMPLIES_EXEC` adds no `PROT_EXEC` to a range holding
 such a mapping.
 
@@ -799,7 +948,17 @@ before changing any permission. `madvise(MADV_DONTNEED|MADV_FREE)` applies the
 same length rounding and full-coverage rule to base-page mappings before
 discarding resident private backing. Both treat a page-aligned zero-length
 request as a successful no-op; failed hole validation leaves every mapped
-fragment unchanged. `mincore(2)` samples the complete range under one coherent
+fragment unchanged. `mprotect` is `EACCES`, and changes nothing, for a range with
+a mapping that may not have the access (`RegionPerms::may`, Linux's
+`VM_MAYWRITE` and `VM_MAYEXEC`): the vvar page is only ever readable, a SysV
+segment attached with `SHM_RDONLY` cannot be made writable, and `mmap` gives a
+file mapping the limits that `do_mmap` and `f_op->mmap` do (no write through a
+shared mapping of a descriptor not open for writing or of a write-sealed memfd,
+no exec from a `noexec` path, what `FileOps::mmap_max_prot` or
+`mmap_shared_max_prot` leaves out). The limits are part of the mapping, go with
+its splits, moves and fork copies, and are asked under the locks the change is
+published under. `mincore(2)` samples
+the complete range under one coherent
 address-space metadata snapshot, reports lazy pages as nonresident and
 hardware-huge pages as resident base-page equivalents, and returns `ENOMEM`
 for any hole without quadratically cloning a VMA's complete backing list once
@@ -949,7 +1108,12 @@ notifying ordinary observers once and selecting at most one exclusive waiter
 per ready direction.
 On connected AF_UNIX streams, poll and epoll expose receive shutdown as
 readable EOF and `EPOLLRDHUP` when requested. `EPOLLHUP` requires both
-directions to be closed. A peer's `SHUT_RD` leaves a read-only watcher quiet
+directions to be closed. An unconnected, merely bound, or stopped-listening
+stream socket is in TCP_CLOSE and polls `EPOLLHUP|EPOLLOUT`; shutting down a
+listener wakes waiters already armed on it with that terminal level. A Unix
+listener instead stays listening across `shutdown()`: a receive shutdown
+polls `EPOLLIN|EPOLLRDNORM|EPOLLRDHUP` (plus `EPOLLHUP` once both directions
+shut), refuses new connects, and keeps queued connections acceptable. A peer's `SHUT_RD` leaves a read-only watcher quiet
 until input, receive shutdown, or a pending error arrives. NARF also wakes
 a writer on a full, closed send ring with `POLLOUT` so it can observe
 `EPIPE`. Final close with unread data preserves the one-shot reset.
@@ -988,6 +1152,8 @@ so a closed descriptor returns `EBADF` even for an unknown command; an unknown
 command on a live non-`O_PATH` descriptor returns `EINVAL`. An `O_PATH`
 description accepts only Linux's path-safe command whitelist; other commands
 return `EBADF`. `F_GETFL` reads status from the shared open-file description.
+An `ioctl(2)` whose argument names a descriptor returns `EBADF` when that one is
+not open, unless Linux gives another errno for the request.
 Ordinary single-fd resolution uses a lazily initialized RCU directory of
 direct-indexed descriptor slots, including for tables shared by `CLONE_FILES`.
 Each task has a separate, cache-line-isolated ownership binding to its table;
@@ -1258,6 +1424,15 @@ allocating a payload staging vector. Fanotify removes a selected event on a copy
 reserves its object-fd numbers invisibly and publishes those fds only after the
 complete metadata copy succeeds; EFAULT therefore cannot leak an object fd.
 
+A fanotify event's descriptor is of the object that was marked, taken when
+`fanotify_mark` found it in the caller's mount namespace and allowed it to be
+read; no path is looked up again. A mark holds that inode without keeping its
+superblock active, so an unmount goes ahead and later events of the mark carry
+no descriptor. Only regular files and directories get one. A group made with
+`FAN_REPORT_*` file ids or mount ids, the only kind an unprivileged caller can
+make, always reads `FAN_NOFD`; the information records Linux appends are not
+implemented.
+
 Each fd slot references a separate shared open-file-description object for
 file position and mutable status flags. `dup*`, `F_DUPFD`, fork inheritance,
 and `SCM_RIGHTS` alias that object, while `FD_CLOEXEC` remains per descriptor;
@@ -1278,7 +1453,14 @@ per-descriptor-number record exists. `rename`, `renameat2(RENAME_EXCHANGE)`,
 `d_delete`), so a name follows a rename of the file or of a directory above
 it, and a removed or replaced name is marked deleted. `fd::names` keeps the
 reverse map those calls need, every named open file by path, which is also
-what answers `umount(2)`'s busy check.
+what answers `umount(2)`'s busy check. A name goes with the mount the file was
+opened on (`MountView`: the mount's root directory, its superblock and the
+depth of its mountpoint), and those calls change the names for which that mount
+leads to the directory they changed. One path in two mount namespaces is one place when
+both lead to one directory there, over whichever mounts, and two when they do
+not. When a directory above another mount is renamed, the files on that mount
+follow it if the caller has the mount, or its namespace copied it; otherwise
+they keep their path, as the mount itself does.
 
 `/proc/<pid>/fd/<n>` (and `/proc/<pid>/task/<tid>/fd/<n>`, so
 `/proc/thread-self/fd/<n>`) renders the name as `d_path` does: relative to the
@@ -1296,6 +1478,11 @@ names the descriptor of the task that `<pid>` is in the caller's PID namespace
 `ptrace_may_access(PTRACE_MODE_READ_FSCREDS)` unless it is the caller's own
 thread group. A `self/fd/` directory opened through a `/proc` fd records that
 own-namespace pid, which is how Chromium's sandbox walks it after chrooting.
+The check is the same for every call that follows the link (`open`, `stat`,
+`statx`, `access`, `chmod`, `chown`, `linkat`, `execve`, `mount`, `move_mount`,
+the calls that go through `user_path_lookup`) and fails with `EACCES`.
+`access(2)` without `AT_EACCESS` asks for the real ids at a path that names the
+link itself.
 Stdin is `O_RDONLY`, stdout/stderr are
 `O_WRONLY`, and sockets/socketpairs are `O_RDWR`; constructors do not rely on
 type-based access-mode exceptions. Sequential transfer syscalls pin these
@@ -1390,6 +1577,9 @@ anonymous-pipe and named-FIFO read ends commit each successfully copied page
 buffer. User-to-pipe vmsplice retains resident user pages, including their
 in-page offsets, rather than copying payload into owned buffers. Imported
 buffers are nonmergeable and do not inherit O_DIRECT packet mode. References
+are `FOLL_GET` ones (`AddressSpace::get_user_page`): after a fork the pipe keeps
+a base page of a private mapping as it was, and the source's next write there
+goes to a copy; a write to a shared mapping goes into the page. They
 survive source unmap and descriptor closure and use the backing owner's
 matching release operation; special/device mappings cannot be pinned as RAM.
 Kernel reads of pinned user memory use guarded assembly copies, never Rust
@@ -1532,7 +1722,8 @@ validation order. `shmat(2)` validates signed ids and address shape first,
 rounds `SHM_RND` addresses to `SHMLBA`, requires a non-null address for
 `SHM_REMAP`, ignores otherwise unknown attach bits, and checks the requested
 read/write/execute permission before mapping. A fixed attach rejects overlap
-with `EINVAL` unless `SHM_REMAP` is present; replacement, registration, and
+with `EINVAL` unless `SHM_REMAP` is present, then an address below the lowest
+one `mmap` gives (`USER_FIXED_FLOOR`) with `EPERM`; replacement, registration, and
 materialization maintain exact rollback and backing-lifetime accounting. Like
 a `MAP_FIXED` `mmap`, `SHM_REMAP` retires the file-mapping owner rows (§3.2)
 of what it replaces in the same VMA transaction, and with them the lifetime
@@ -1565,7 +1756,10 @@ owner/creator rule and `RLIMIT_MEMLOCK` error classes, retain per-user charges
 until delayed backing destruction, expose `SHM_LOCKED`, and make registry
 frames ineligible for explicit NUMA migration. `ShmemSyscallVtable` exposes
 the backing limit, per-frame lock query, and whole-handle charged lock/unlock
-operations needed to keep those semantics coupled to backing lifetime. It also
+operations needed to keep those semantics coupled to backing lifetime.
+`frame_refs` reports the mapping references that the registry holds for a frame,
+a creator's included and 0 for one it does not own, which `move_pages(2)`
+compares with the mappings it found. It also
 exposes unnamed-object creation with one creator reference per returned page;
 per-frame retain/release operations report ownership so anonymous shmem can be
 dispatched before the shared-file cache without scanning either registry.
@@ -1599,10 +1793,16 @@ Handlers, ptrace signal stops, sigwait and signalfd atomically select and dequeu
 instance with its queued payload. A stale selection does not manufacture an
 SI_USER delivery. Queue locks are released before writing a user signal frame;
 the dequeued instance cannot be consumed by another thread during that write.
-If frame construction fails, the instance remains consumed and the task takes
+Trap code writes and reads that frame with `signal_frame::{write, write_bytes,
+read, read_bytes}`, which refuse a range that is not all user memory.
+If frame construction fails for a pending signal, or for one that a tracer put
+in the place of another, the instance remains consumed and the task takes
 forced SIGSEGV, matching Linux `signal_setup_done` / `force_sigsegv`. A blocked
 or ignored SIGSEGV is reset to default and unblocked; failure to construct a
-SIGSEGV frame resets its disposition to default rather than retrying it.
+SIGSEGV frame resets its disposition to default rather than retrying it. A
+tracer may replace that SIGSEGV by a signal whose frame fails as well, any
+number of times; each forced SIGSEGV is then a round of a loop, on a kernel
+stack that does not grow.
 Ptrace captures queued siginfo from that owned instance and preserves later
 private/shared instances. Synchronous fault and forced seccomp stops carry
 their supplied siginfo without consuming an unrelated pending signal.
@@ -1690,7 +1890,8 @@ process stopped and tells the parent. SIGCONT takes back pending stop signals an
 ends the stop whether the process blocks, ignores or handles it, and the next
 thread of the process to look at its signals tells the parent
 (`SIGNAL_CLD_MASK`). A stopped thread takes no signal but SIGKILL, which ends
-any stop or trap. A stop signal other than SIGSTOP does not stop a process of an
+any stop or trap, and which a thread takes before every other pending signal
+(`get_signal`). A stop signal other than SIGSTOP does not stop a process of an
 orphaned process group. A thread that exits while its process stops counts as
 stopped, a thread created then stops too, and an exec ends the stop.
 Tracing is per thread: `ptrace(2)` takes any thread id, a thread's tracer waits
@@ -1699,7 +1900,14 @@ threads of its process are not traced. `PTRACE_SEIZE` attaches without stopping
 the thread; `addr` must be 0 and `data` hold only option bits, or it fails with
 `EIO`, and `PTRACE_O_SUSPEND_SECCOMP` needs `CAP_SYS_ADMIN` (`EPERM`).
 `PTRACE_SETOPTIONS`, on x86_64 also by its old number `PTRACE_OLDSETOPTIONS`,
-is `EINVAL` with an unknown bit. `PTRACE_ATTACH` sends
+is `EINVAL` with an unknown bit. A process of the same user can be traced only
+if the tracer has every capability it has, in the same user namespace; otherwise
+it takes CAP_SYS_PTRACE in the user namespace of the tracee, and also in that of
+its program (`mm->user_ns`) if that is not dumpable (`__ptrace_may_access`,
+`cap_ptrace_access_check`). `PTRACE_TRACEME` asks the same about the parent.
+What a later exec of the tracee and the tracer's access to its memory go by is
+the credential of whoever made the link, at that time (`ptracer_cred`).
+`PTRACE_ATTACH` sends
 SIGSTOP. A traced thread does not stop with its process: it traps. A thread of
 `PTRACE_SEIZE` reports that trap as `PTRACE_EVENT_STOP` with the stop signal, or
 with SIGTRAP when the process is not stopped (any more); one of `PTRACE_ATTACH`
@@ -1716,7 +1924,8 @@ keeps the thread stopped but not in a trap the tracer can use, until the group
 stop changes, which traps it again. A child that a thread of `PTRACE_SEIZE`
 creates while its tracer asked for the event (`PTRACE_O_TRACEFORK`, `VFORK`,
 `CLONE`) is seized too and traps with `PTRACE_EVENT_STOP` before it runs; with
-`PTRACE_ATTACH` it gets SIGSTOP instead. A signal that the tracer resumes a
+`PTRACE_ATTACH` it gets SIGSTOP instead. A new task takes whatever is pending for
+it before its first instruction in user mode (`interrupt_first_entry`). A signal that the tracer resumes a
 thread with which is blocked by then, or while SIGKILL is pending, goes back to
 the pending set it came from, with its siginfo. When the tracer exits, or
 detaches, the thread leaves its trap, takes part in a stop of its process, and is
@@ -1820,8 +2029,8 @@ and DR5 read 0 and are `EIO` to write. A breakpoint is checked as
 length, one byte for an instruction breakpoint, no I/O type (`EINVAL`); a DR7
 write that fails is undone. The breakpoints are the thread's until exec or
 exit, tracer or no, and the scheduler arms them on the CPU that runs it and
-takes them off when it stops; an NMI runs with DR7 clear. A #DB from user mode
-reads and resets DR6 and raises SIGTRAP as `exc_debug_user` does: `TRAP_TRACE`
+takes them off when it stops; an NMI and a kernel-mode #DB run with DR7 clear.
+A #DB from user mode reads and resets DR6 and raises SIGTRAP as `exc_debug_user` does: `TRAP_TRACE`
 for a step, `TRAP_HWBKPT` for a breakpoint (its bit in the virtual DR6, RF set
 for an instruction breakpoint), `TRAP_BRKPT` for an icebp, `si_addr` the
 instruction pointer. A data breakpoint the kernel hits on a user address is
@@ -1883,25 +2092,43 @@ normalization; an empty path never aliases the current directory. Linux path
 and descriptor failures return their specific errno rather than a bare `-1`:
 in particular `openat(2)` reports `EFAULT`, `EMFILE`, and mapped filesystem
 errors. Descriptor allocation precedes path lookup and creation, so `EMFILE`
-publishes neither a file descriptor nor an `O_CREAT` inode. `newfstatat(2)`
+publishes neither a file descriptor nor an `O_CREAT` inode. The path walk holds
+no parent lock across the filesystem call, as Linux's `lookup_open` and
+`do_renameat2` hold `i_rwsem`, so a name another task makes in between reaches
+the filesystem, which decides under its own lock. An `O_CREAT` open without
+`O_EXCL` whose create finds the name taken walks again and opens that file
+(at most twice, then `EEXIST`); with `O_EXCL` it is `EEXIST`.
+`renameat2(RENAME_NOREPLACE)` hands the flag to the filesystem's `rename_to`,
+whose refusal (`AlreadyExists`, or `Busy` from memfs, overlayfs and FUSE) is
+`EEXIST`; a filesystem without flags keeps the walk's check and a plain
+rename. `newfstatat(2)`
 distinguishes `EFAULT`, `ENOENT`, `EBADF`,
 `ENOTDIR`, and invalid flag `EINVAL`.
 `execve(2)`/`execveat(2)` reject directory images (including the installed-root
-mount itself) and other non-regular images with `EACCES`. Executable lookup
+mount itself) and other non-regular images with `EACCES`, and so a file that the
+caller may not execute (`do_open_execat`'s MAY_EXEC): its mode or ACL decides,
+and a capability overrides that only for a file with at least one x bit. This
+holds for the interpreter of a script, for `PT_INTERP`, and for an image named by
+a descriptor, which must not be on a `noexec` mount either. A memfd has mode
+0777, or 0666 with `MFD_NOEXEC_SEAL`. Executable lookup
 preserves `ENOENT`, `ENOTDIR`, `ELOOP` and mapped filesystem errors; a directory
 reported as `InvalidPath` by the file-only resolver must not become `EIO`.
 Executable paths follow absolute and intermediate symlinks through the caller's
 mount namespace, restarting absolute targets at the process root rather than
 the owning filesystem's mount root. `NOEXEC` and set-id `NOSUID` policy use the
 resolved executable mount, including a script's selected interpreter; a symlink
-on another mount does not supply that policy. `AT_EXECFN` retains the caller's
-spelling. `execveat(2)` retains its explicit `AT_EMPTY_PATH` descriptor semantics.
+on another mount does not supply that policy. Set-id bits and file capabilities
+count only when that mount — for a descriptor's own file, the one it was opened
+on — is in the caller's mount namespace and its superblock belongs to the
+caller's user namespace or one above it (`mnt_may_suid`). `AT_EXECFN` retains
+the caller's spelling. `execveat(2)` retains its explicit `AT_EMPTY_PATH` descriptor semantics.
 An image's `PT_INTERP` is opened the way `open_exec` opens it: under the
 caller's root, with its symlinks expanded through the caller's mounts, so an
 absolute link such as bubblewrap's `/lib64 -> /usr/lib` restarts at the process
 root and reaches a separately mounted `/usr`. An interpreter that cannot be
 resolved fails the `execve` with `ENOENT`; one on a `noexec` mount fails it
-with `EACCES` (`do_open_execat`'s `path_noexec`).
+with `EACCES` (`do_open_execat`'s `path_noexec`), and a walk to it that is refused
+or cannot be carried out with its own errno (`EACCES`, `ELOOP`, `EIO`, `ENOTCONN`).
 The chmod/chown syscall families resolve relative `*at` paths through a real
 directory fd, reject invalid flags and dirfd shapes with Linux errnos, and
 follow the final symlink unless `AT_SYMLINK_NOFOLLOW` selects the link inode.
@@ -1933,9 +2160,14 @@ the parent directory's group when that directory is setgid. A filesystem that
 keeps no per-inode owners (devtmpfs links, sysfs) leaves its own; a failure
 to record the owner removes the new link and reports the error.
 Legacy `fchmodat` always uses zero flags; `fchmodat2` supports
-`AT_EMPTY_PATH`, including `AT_FDCWD` naming cwd. Chmod preserves all `07777`
-mode bits. Chown preserves a field requested as `(uid_t)-1` and clears setuid
-and setgid on non-directories. Successful disk-backed metadata calls return
+`AT_EMPTY_PATH`, including `AT_FDCWD` naming cwd. Chmod stores all `07777`
+mode bits, except setgid for a caller who is neither in the file's group nor
+holds `CAP_FSETID` over the file (`setattr_prepare`); where a FUSE server decides
+it gets the mode as asked. Chown preserves a field requested as `(uid_t)-1` and
+clears setuid and setgid on non-directories; a setgid bit without group execute
+stays on a disk filesystem for a member of the old group or a `CAP_FSETID` holder
+(`setattr_should_drop_sgid`). `mknod(2)` of a name that exists is `EEXIST`,
+whatever is there. Successful disk-backed metadata calls return
 only after persistence; failures do not emit an attribute notification.
 Credential-based authorization of these mutations is not yet enforced by the
 Linux-compatibility shim; capability-based filesystem authority remains the
@@ -1965,6 +2197,26 @@ in `2^-shift` ns, Linux's shifted `xtime_nsec`) — and the counter's
 republished on every NTP re-anchor and clock step
 (`steer::set_vsyscall_notifier`), and the
 vDSO reads the counter inside its seqlock section.
+Time namespaces (`CLONE_NEWTIME`, `time_ns.rs`, container builds) follow
+`kernel/time/namespace.c`. Each moves CLOCK_MONOTONIC, its `_RAW` and `_COARSE`
+forms, and CLOCK_BOOTTIME with its `_ALARM` form by a constant. The kernel keeps
+the host's clocks: `clock_gettime`, `sysinfo`, `/proc/uptime`, `btime` and
+process start times add the offset for the caller, and an absolute time that a
+program gives to `clock_nanosleep`, a timerfd, a POSIX timer or a futex has it
+taken off (`time_ns::ktime_to_host`). Relative times are left alone. A task has
+the namespace whose clocks it reads and one for its children, which
+`unshare(CLONE_NEWTIME)` replaces; `clone3` gives the child a new one
+(`clone` cannot, as the flag lies in `CSIGNAL`). A child without CLONE_VM, and a
+program started by `execve`, enter the one for children. `setns` changes both,
+and is `EUSERS` for a caller whose memory another task uses. The offsets are
+written to `/proc/<pid>/timens_offsets` with CAP_SYS_TIME over the namespace's
+owner, `EACCES` once a task has entered it, `ERANGE` if the clock would go below
+zero or above half of `KTIME_MAX`. For the vDSO, a namespace has a page of its
+own (`vdso::join_time_ns`): `seq` is 1 for good, a mark is at 72 and the offsets
+are at 80 (monotonic) and 88 (boottime). It is mapped where the vvar page
+otherwise is, and the vvar page then lies one page below. `mremap` of the vvar
+page beforehand keeps a program's vDSO on the clocks it had, and is `EFAULT` for
+the namespace's page.
 A periodic timer's expiry does not restart it, so that a program asking for a
 period shorter than the interrupt takes cannot hold a CPU there. A timerfd
 restarts when it is read or queried (`timerfd_gettime`), a POSIX timer or
@@ -2016,8 +2268,9 @@ A relative value on CLOCK_REALTIME puts a timer or a timerfd on CLOCK_MONOTONIC,
 so that setting the clock does not move it; on an alarm clock it stays on that
 clock. TFD_TIMER_CANCEL_ON_SET puts an absolute timerfd on CLOCK_REALTIME or its
 alarm clock on a list that each step of the clock walks
-(`io_mux::timerfd_clock_was_set`): its waiters wake, and the next read,
-`timerfd_settime` or TFD_IOC_SET_TICKS is `ECANCELED`, once.
+(`io_mux::timerfd_clock_was_set`): its waiters wake with `EPOLLIN` (never
+`EPOLLERR`, as in `timerfd_poll`), and the next read, `timerfd_settime` or
+TFD_IOC_SET_TICKS is `ECANCELED`, once.
 `clock_nanosleep` takes the same clocks (`posix_timer::sleep_clock_of`), except
 the calling thread's own CPU-time clock, which stands still while it sleeps:
 CLOCK_THREAD_CPUTIME_ID is `EOPNOTSUPP` and the same clock by id `EINVAL`.
@@ -2131,7 +2384,10 @@ requires `CAP_CHECKPOINT_RESTORE` or `CAP_SYS_ADMIN` in that namespace's owning
 user namespace. Collisions and exhaustion preserve Linux `EEXIST`, `EAGAIN`,
 and `ENOMEM`, and partial allocation is rolled back atomically. PID-namespace
 `unshare` and `setns` affect future children; `setns` accepts the active
-namespace or one of its descendants. `CLONE_INTO_CGROUP | CLONE_THREAD`
+namespace or one of its descendants. `CLONE_INTO_CGROUP` needs what a write to
+the target's `cgroup.procs` would, whatever its descriptor was opened for:
+write permission on that file and on the one of the common ancestor with the
+caller's cgroup, else `EACCES`. `CLONE_INTO_CGROUP | CLONE_THREAD`
 performs per-thread placement within the same threaded domain and returns
 `EOPNOTSUPP` for a cross-domain move.
 On both architectures, each user task enters and resumes EL0/CPL3 with a
@@ -2367,9 +2623,12 @@ the first range with another policy, and with `EINVAL` at a mapping that
 refuses splits (a perf ring) that the range cuts and whose home node would
 change (`mbind_range`; see "Unsplittable mappings" in §3.2), the ranges
 before it changed; the check and the change run under the VMA transaction.
-`move_pages(2)` migrates registry-owned shared-memory base pages by replacing
-every live address-space alias under one rollback-capable transaction and
-committing the shared-object backing last. Device/DMA shared mappings remain
+`move_pages(2)` migrates registry-owned shared-memory base pages by revoking
+every live address-space alias on every CPU, copying the page and rebinding
+the aliases under one transaction, and committing the shared-object backing
+last. It moves nothing and reports `-EBUSY` when the registry counts a mapping
+that no live address space holds, such as that of a fork's child without a
+task yet. Device/DMA shared mappings remain
 non-migratable without an owner-specific quiesce protocol.
 Removing a shared-memory handle rejects new attachments immediately but keeps
 each already-mapped backing page registered and movable until its final
@@ -2424,12 +2683,101 @@ Linux `readlink(2)` and `readlinkat(2)` size their kernel staging read from
 the caller's `bufsiz`; they never treat `st_size` as the target length.
 This is required for procfs magic links, whose Linux-compatible stat metadata
 has a zero size even when `readlink` returns a non-empty target.
+Every system call that takes a path needs search permission on every directory
+its walk looks a name up in, symlinks included, and answers `EACCES`, for a name
+that is not there too (`walk_path`, `walk_path_at`; `resolve_dir_from_pin_searchable`
+for `chdir(2)` and `chroot(2)`). The walk records the directories
+(`PinnedSearch`) and the syscall checks mode, ACL and capabilities
+(`dir_permitted`). A FUSE directory is searched by the rules of its mount: the
+walk ends with `EACCES` at one that does not admit the caller, without a request
+to the daemon, also where it goes on from a `CheckedPath`; and where the daemon
+is gone, the walk fails with `ENOTCONN` and not with `EACCES`. `access(2)`
+without `AT_EACCESS` searches with the caller's real ids and what capabilities go
+with them, and follows another process's `/proc/<pid>/fd/N` by them, at the end of
+a symlink as well. A name that ends in `/`, `/.` or `/..` is followed first and
+then has to be a directory, so that `ENOTDIR` or `ENOENT` is told only to a caller
+who may go where a symlink leads. `execve(2)` checks the way to a `#!` interpreter
+and to a `PT_INTERP` one alike. Nothing above the directory of `dirfd`, the working directory or the
+target of a `/proc` magic link is checked, since Linux does not walk there; NARF
+reaches a `dirfd` and a magic link's target by name, and a working directory too
+once the dcache has let go of its dentry or one above it (`search_by_name`), and
+leaves the way unchecked only when the name leads to the object held. A copied
+mount namespace takes the root and the working directory of the task that made it
+along to the copies of their mounts (`move_fs_paths_into_copy`), so that its walks
+start there. Walks that the kernel makes for itself (usermode helpers, the program started at boot, core files) are not
+checked here.
+The result is a `CheckedPath`: the path, and the directory and last component
+the walk ended at, listed under the task while the value lives. Lookups by name
+(`current_resolve_absolute`, `current_resolve_parent_absolute`,
+`resolve_parent_dir_async`, `resolve_dir_absolute`) find it there and go on from
+that directory, so that a directory or symlink that is put in the way after the
+check is not used; a path whose middle was missing stays missing, and a directory
+found in the place of the one walked to is refused (`HeldInode::is_another`).
+The flags, id, filesystem and superblock reference of the mount
+(`current_mount_flags_at`, `current_mount_identity_at`, `current_fs_arc_at`,
+`mount_reference_at`) are those of the one the walk ended on, with the flags it
+has now; whether something is mounted on a last component that is no directory
+only the mount table says. Landlock finds the directories above by a walk of its
+own, which has to end at the inode that the call uses. The calls that change the
+mount table, which is keyed by path, keep the path alone: the value holds a
+reference on the superblock, whose shutdown would wait for it.
+`linkat(2)` checks the directory that gains the name alike for a source named
+by path and by descriptor (`AT_EMPTY_PATH`, `/proc/<pid>/fd/N`): an existing
+name, a read-only mount, a source on another mount, write and search
+permission on the directory itself, then an immutable, append-only or
+directory source. Both link in the caller's mount namespace. A descriptor
+source must still have a name, or be an `O_TMPFILE` file that never had one
+and was not opened with `O_EXCL` (`FileOps::forbid_first_link`); on FUSE the
+daemon decides about a file whose names are gone. With `AT_EMPTY_PATH` the
+caller must also be the file's opener (`OpenFileDescription::opener`, Linux's
+`f_cred`) or hold `CAP_DAC_READ_SEARCH` in the opener's user namespace. A
+directory named by `newdirfd` is looked up again by path, so two descriptors
+kept from a mount namespace the caller has left are `EXDEV`; Linux links them. `open(O_TMPFILE)` needs write and search permission on
+its directory and a writable mount.
+Opening a directory other than with `O_PATH` needs read permission on it
+(`dir_read_permitted`: mode, ACL and capabilities; `EACCES`), except for the
+caller's own `/proc/<pid>/fd`. `O_CREAT` of a name that is not there is `EROFS`
+on a read-only mount, before write permission on the directory is asked, and
+an existing file still opens there for reading. `bind(2)` of a pathname
+`AF_UNIX` address asks for its node what `mknod(2)` does: the walk to the
+directory (`ENOENT`, `ENOTDIR`, `EACCES`), `EADDRINUSE` for a name that is taken,
+`EROFS` on a read-only mount, then Landlock, then write and search permission on
+the directory (`EACCES`), all before the socket's own `EINVAL` for one that is
+bound already. A filesystem that does not make the node fails the bind with its
+own error, `EPERM` if it has no socket nodes; the bind goes on without a node on
+the initramfs alone, which nothing can be added to. The socket is registered
+under the inode (`InodeKey`) of the node that was made there, on the filesystem
+of the directory it was made in, whatever its pathname leads to by then, and has
+that inode until it is closed, also once it is unlinked. A node without an inode
+number is registered under its name; if something with a number is mounted there
+by then, the bind is `EADDRINUSE`. LINUX-GAP: a bound socket does not keep the
+filesystem mounted; `umount(2)` is `EBUSY` in Linux. The name is its own from
+`bind(2)` on: `listen(2)` looks at no other socket, whatever `sun_path` that is
+bound to. `connect(2)` and `sendto(2)` to a pathname need write permission on
+what is there as well (`EACCES`), ahead of `ECONNREFUSED`, which is also for
+what is no socket (a directory included), and `EPROTOTYPE`. The inode that was
+checked is the one whose socket is looked for. A send without an address looks
+nothing up: it reaches the connected peer alone, by a pathname or an abstract
+name, and is `ECONNREFUSED` once that is gone. A core file is not written to a
+read-only mount.
+`open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
+namespace, except for a namespace handle, which has nsfs's own rule. A file
+handle carries a path that is not confined to `mount_fd`'s mount, so Linux's
+relaxation for a caller privileged over the mount is not offered.
 `/dev/fd` and `/dev/{stdin,stdout,stderr}` are devtmpfs symlinks into procfs.
 When a followed `open(2)` reaches `/proc/self/fd/N` (including through those
 aliases), it reopens descriptor `N`; path-backed descriptors restart normal
 open permission and flag handling, while anonymous descriptors retain a live
-reference to their object. `O_NOFOLLOW` preserves the final devtmpfs link and
-`RESOLVE_NO_MAGICLINKS` rejects the proc-fd jump with `ELOOP`.
+reference to their object. A regular file, directory or device node whose name
+is gone, or that never had one, is reopened as an object too, and is asked for
+its inode permissions, a writable mount, the device controller and its inode
+flags like any other open. `O_NOFOLLOW` preserves the final devtmpfs link and
+`RESOLVE_NO_MAGICLINKS` rejects the proc-fd jump with `ELOOP`, and
+`RESOLVE_BENEATH`, `RESOLVE_IN_ROOT` and `RESOLVE_NO_XDEV` with `EXDEV`, also
+where the link is not the last component and where the open may create a file.
+The jump ends at the open file: one that is a symlink itself, opened with
+`O_PATH | O_NOFOLLOW`, is not followed further and fails a plain open with
+`ELOOP`.
 A followed proc-fd link lands on the descriptor's file for the path `stat`
 family and `access(2)` too (`stat("/dev/stdin")` with standard input a pipe
 describes the pipe), and a proc-fd link that is NOT the last component is
@@ -2460,9 +2808,8 @@ outside the caller's root comes back marked host-anchored instead.
 `openat2`'s `RESOLVE_*` scope checks are dentry / mount-id comparisons against the scope root pin (`ResolveScope.root_pin`):
 BENEATH / IN_ROOT is dentry ancestry, NO_XDEV is the mount id unchanged
 from the dirfd's mount. A pin whose mount was unmounted falls back to
-the legacy string funnel (`resolve_cwd_path`), and downstream VFS calls
-still take host strings and re-resolve them — a remaining TOCTOU window
-a follow-up lane closes by threading the dentry through.
+the legacy string funnel (`resolve_cwd_path`). Downstream VFS calls take host
+strings; for a `CheckedPath` they start where its walk ended (see above).
 Executable magic-link stat follows Linux's retained `mm->exe_file` object
 (`kernel/fork.c::get_task_exe_file`, `fs/proc/base.c::proc_exe_link` and
 `proc_pid_get_link`, `fs/namei.c::nd_jump_link`; reference HEAD
@@ -2541,6 +2888,44 @@ namespace (or that capability at child creation); this prevents a namespaced
 root from gaining host-root file capabilities. `setgroups(2)` requires
 CAP_SETGID in the current user namespace, an installed gid_map, and an
 allow-state that has not been disabled.
+The capability bounding set is per thread and only shrinks:
+`PR_CAPBSET_DROP` needs CAP_SETPCAP in the caller's own user namespace, leaves
+the held sets alone, and bounds what execve and a raise of the inheritable set
+can grant from then on. Entering a user namespace (`CLONE_NEWUSER`,
+`unshare`, `setns`) starts over with a full one and default securebits.
+`setns` into a user or a mount namespace is `EINVAL` while another task shares
+the caller's root and working directory (`CLONE_FS`), as a thread does.
+A superblock belongs to the user namespace it was made for (`sb->s_user_ns`):
+the mounter's, or for proc and mqueue the owner of the PID or IPC namespace they
+show; sysfs, the cgroup filesystems and every type that only the host may mount
+belong to the initial one. Reconfiguring it (`mount(MS_REMOUNT)` without
+`MS_BIND`, `fsconfig(FSCONFIG_CMD_RECONFIGURE)`) takes `CAP_SYS_ADMIN` over that
+namespace, beside the one over the mount namespace, and is `EPERM` without.
+Landlock (`landlock_create_ruleset`, `landlock_add_rule`,
+`landlock_restrict_self`; ABI 9, as in Linux 7.1) is a stack of at most 16
+layers in the task's credential, so fork, clone and exec keep it and no change
+of ids removes it. An action has to be allowed by every layer that handles it.
+File rules are kept by superblock and inode key and are looked up for the
+object and every directory above it, across mounts: opens, `O_TRUNC`,
+`truncate(2)`, exec and its interpreters, making, removing, linking and
+renaming names, and connecting to a Unix socket by path. `TRUNCATE` and
+`IOCTL_DEV` are decided by the open and stay with the open file description.
+The path is walked again for the check and has to end at the inode that the
+call acts on; the rename and link that follow act on the directories that were
+checked, and look the name up in them once more. A file that lost its name, or
+never had one, keeps the directory it was in (`fd::names` follows that
+directory when it moves) and is opened again or executed through its
+descriptor with the rights from there; once the directory is removed no rule
+applies. A file that does not say where it is, like the object of a fanotify
+event, cannot be opened again. What `fsmount` and `open_tree` return is an
+`O_PATH` descriptor. A rule holds its inode, not the superblock. A domain with
+file rules may not mount, unmount, remount, move a mount or pivot the root
+(`EPERM`). Port rules cover `bind(2)` and `connect(2)` of TCP sockets. The
+scopes keep signals, `SIGIO` included, and connections to abstract Unix
+sockets inside the domain, and a tracer has to be in the tracee's domain or an
+outer one. `LANDLOCK_RESTRICT_SELF_TSYNC` gives the domain to every thread of
+the process. Denials are not written to the audit log, and the `LOG_*` flags
+change nothing.
 Exec honours file capabilities (`security/commoncap.c::get_file_caps`): the
 `security.capability` value of the file being mapped (v1/v2/v3; a v3 root id
 must map to uid 0 in the caller's user namespace or an ancestor) sets
@@ -2606,10 +2991,11 @@ new event's records to the ring of the event `group_fd` names, as
 `PERF_EVENT_IOC_SET_OUTPUT` would before the fd exists (its refusals are
 `EINVAL`), and `PERF_FLAG_FD_NO_GROUP` keeps the new event out of that
 event's group; `group_fd` must still be a perf event (`EBADF`).
-NARF has no perf cgroup, so it answers as Linux built without
-`CONFIG_CGROUP_PERF`: `PERF_FLAG_PID_CGROUP` with `pid` or `cpu` -1 is
-`EINVAL` among the attr checks, and otherwise `EINVAL` where
-`perf_cgroup_connect` runs; `PERF_SAMPLE_CGROUP` is `EINVAL`. A member must
+`PERF_FLAG_PID_CGROUP` with `pid` or `cpu` -1 is `EINVAL` among the attr
+checks. Otherwise `perf_cgroup_connect` takes `pid` as the descriptor of a
+cgroup directory (`EBADF` if it is none), and `PERF_SAMPLE_CGROUP` samples the
+id of the task's cgroup. A kernel built without the `cgroup` feature answers
+as Linux without `CONFIG_CGROUP_PERF`: both are `EINVAL`. A member must
 inherit as its leader does (`EINVAL`).
 
 Errors come in Linux's order. First what `perf_copy_attr` and the syscall
@@ -2824,7 +3210,9 @@ made on and to the current task's events whose CPU is -1 or that CPU, each
 only while its state is at least INACTIVE (`perf_iterate_ctx`): enabled, and
 not a pinned group in ERROR. `execve` enables its `enable_on_exec` events
 and removes its `remove_on_exec` ones before it makes the COMM and MMAP
-records (`perf_event_exec`). `FORK`
+records (`perf_event_exec`). A program that is not dumpable, like one that gives
+its user other ids, ends every event on the task as its exit would
+(`perf_event_exit_task`): each keeps its count. `FORK`
 and `EXIT` (one per exiting thread) go to every event that asked for COMM,
 MMAP, MMAP2, MMAP_DATA or TASK records (`perf_event_task_match`).
 Variable records are eight-byte aligned;
@@ -2861,8 +3249,8 @@ nothing, and pausing it, or an event with no ring, is `EINVAL`.
 `PERF_EVENT_IOC_SET_OUTPUT` is Linux `perf_event_set_output`: an argument of
 -1 sends the event's records back to its own ring, anything else that is not
 a perf event's descriptor is `EBADF`, and `EINVAL` refuses the event itself,
-another CPU, another task when the target is per-task (`cpu == -1`),
-opposite `write_backward`, a source with an active mapping of its own (for
+another CPU, another task when the target is per-task (`cpu == -1`), a
+different record clock (`use_clockid`), opposite `write_backward`, a source with an active mapping of its own (for
 -1 too), and a target with no ring or whose ring has no mapping left. A target
 that was itself sent elsewhere passes its ring on. The redirect lasts while
 that ring stays attached to the event it belongs to; after its last mapping
@@ -3184,7 +3572,8 @@ and the change. `munmap`, `shmat(SHM_REMAP)`, `mremap`, `mbind` and `mseal`
 check under the VMA transaction they change in, and a destructive `MAP_FIXED`
 `mmap` checks again under the transaction it publishes in, since it prepares
 the new backing between the two. `mprotect` cannot hold the transaction,
-which the address space takes inside each change, so it holds
+which the address space takes inside each change (with the check of
+`RegionPerms::may`), so it holds
 `mapped_file::with_unsplittable_lock` (a per-address-space lock ordered after
 a SysV mapping transaction and before the VMA transaction) from its check to
 its last change; every publication of a `no_split` row (an `mmap` of a file
@@ -3320,10 +3709,10 @@ whoever's job that is.
   so the bytes join each overlapped page and its snapshot together and file,
   page and snapshot agree on the last writer. The wait for the lock is
   killable like the write itself; a killed write finishes, lock and report
-  included, in the background. The out-of-lock transfers — `copy_file_range`
-  fallback, `sendfile`/`splice` sink, the AIO `io_submit` PWRITE/PWRITEV and
-  eventfd-resfd helpers — fold their bytes in afterwards with a stamp taken
-  before the write: the bytes join the snapshot unless a batch held or wrote
+  included, in the background. An AIO `io_submit` PWRITE/PWRITEV is the same
+  operation. The out-of-lock transfers — the `copy_file_range` fallback and
+  the `sendfile`/`splice` sink — fold their bytes in afterwards with a stamp
+  taken before the write: the bytes join the snapshot unless a batch held or wrote
   the page after the stamp, in which case the page is left dirty and is
   written again; and while such a write is in flight, a batch that completes
   does not settle a page it wrote (call it clean, list it for reuse, free it)
@@ -3345,7 +3734,7 @@ whoever's job that is.
   file reference under them — an entry that may hold a file's last
   reference is parked and dropped at the next point that holds no lock
   (`munmap`, teardown, the flusher, every sync).
-- *Coherence.* `read`/`pread64`/`readv`/`preadv*`, the AIO PREAD helper, a
+- *Coherence.* `read`/`pread64`/`readv`/`preadv*`, kernel AIO reads, a
   private file fault, an eager private mapping and the `execve` image reads
   take, for every cached page in range, the bytes that differ from its
   snapshot, so they see a `MAP_SHARED` store that has not been written back.
@@ -3404,7 +3793,7 @@ whoever's job that is.
 - A background write error is reported to the first `fsync`/`msync` caller of
   the file, not once to every open file description (`errseq_t` keeps a
   cursor per `struct file`).
-- The out-of-lock write paths (AIO, `copy_file_range` fallback,
+- The out-of-lock write paths (`copy_file_range` fallback,
   `sendfile`/`splice` sink) are not ordered against a batch, a truncate or a
   hole punch of the same file. Their bytes are never lost (a racing batch's
   older image is rewritten by the next pass), but the file may hold the
@@ -3725,8 +4114,13 @@ value shared by all namespaces (Linux 6.14+ keeps it per namespace).
 Userspace core dumps honor `RLIMIT_CORE` and, like Linux `vma_dump_size` for
 `VM_IO`/`VM_PFNMAP`, write no bytes for device mappings (regions carrying a
 non-write-back memory type, such as DRM VRAM BAR mappings): their `PT_LOAD`
-keeps `p_memsz` with `p_filesz = 0`. A page whose frame is not System RAM is
-written as zeros, never read through the direct map. Core dumps emit ELF64
+keeps `p_memsz` with `p_filesz = 0`. The headers come from a snapshot of the
+mappings, the contents from a look at each page when its turn comes
+(`AddressSpace::read_dump_page`), which reads a swapped-out page back: a page
+that a task sharing the address space has unmapped since, that swap could not
+give back, or whose frame is not System RAM, is written as zeros.
+LINUX-GAP: the dump does not wait for those tasks to stop first
+(`coredump_wait`). Core dumps emit ELF64
 metadata with
 `PT_NOTE` data immediately after the ELF header, before the VMA program-header
 table. Metadata is prepared as one sequential buffer and emitted in at most 64-KiB
@@ -3808,6 +4202,18 @@ image reads. Not yet Linux: `copy_file_range`, `sendfile` and `splice` wait
 uninterruptibly for their file side, and `munmap`/exit write a shared
 mapping's dirty fallback pages back synchronously and uninterruptibly, where
 Linux leaves them to writeback.
+
+AF_BLUETOOTH sockets exist only in the initial network namespace
+(`EAFNOSUPPORT` elsewhere). On an HCI socket the capabilities are those of
+`hci_sock.c`, asked for against the initial user namespace: `CAP_NET_ADMIN` to
+bind `HCI_CHANNEL_USER` and `HCI_CHANNEL_LOGGING` and for `HCIDEVUP` /
+`HCIDEVDOWN`, `CAP_NET_RAW` to bind `HCI_CHANNEL_MONITOR`. `HCI_CHANNEL_RAW` is
+open to any user, but without `CAP_NET_RAW` the socket sends only the commands
+and receives only the events of Linux's `hci_sec_filter`; a raw socket that set
+no `HCI_FILTER` receives nothing. `HCI_CHANNEL_CONTROL` is open too: a socket
+bound without `CAP_NET_ADMIN` stays untrusted and gets the read-only mgmt
+commands and the adapter events. Every raw and user socket has its own queue of
+at most 256 unread packets.
 
 AF_BLUETOOTH L2CAP/RFCOMM sockets (issue #814) support the server side:
 bind stores the local sockaddr (L2CAP psm + bdaddr + cid + address type;
@@ -3979,9 +4385,13 @@ an address space of its own class (`load_elf_into_at_file` answers
   loader run directly; randomized by the user-image slot) and whether it
   wants `READ_IMPLIES_EXEC` (no PT_GNU_STACK). Fork copies the entry and the
   address-space drop hook removes it. `brk(2)` on an IA-32 address space grows
-  from `start_brk` up to the mmap floor.
+  from `start_brk` up to the mmap floor; an image whose `start_brk` is below
+  the lowest mappable address has no heap, and its break stays where it is.
 - `MAP_FIXED`/`MREMAP_FIXED` in an IA-32 address space may name any address
   from `COMPAT32_MMAP_MIN_ADDR` (64 KiB, Linux's default `mmap_min_addr`).
+- The same floors hold for the address of `shmat(2)` and for every nonempty
+  PT_LOAD of a program or its interpreter at its load address: below them both
+  are `EPERM` (`security_mmap_addr`).
 - `MAP_FIXED`/`MREMAP_FIXED` in a 64-bit address space may name any address
   from `USER_FIXED_FLOOR` (64 KiB, Linux's default `mmap_min_addr`). The floor
   was 512 GiB while PML4[0] carried the kernel low identity map; e9011c1 left
@@ -4213,6 +4623,217 @@ setuid (23), setgid (46), setreuid / setregid (70/71), setresuid /
 setresgid (164/170), setfsuid / setfsgid (138/139), getresuid / getresgid
 (165/171), getgroups (80) and setgroups (81).
 
+### 3.8 Kernel TLS (`TCP_ULP "tls"`, `SOL_TLS`)
+
+`socket/ktls.rs` attaches Linux's `tls` upper-layer protocol to an
+AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
+
+- `setsockopt(IPPROTO_TCP, TCP_ULP, name)`: `optlen < 1` → `EINVAL`; any
+  name but `tls` (or `espintcp`, §3.9) → `ENOENT`; an attached ULP →
+  `EEXIST`; a socket that is
+  not ESTABLISHED (fresh, listening, closing) → `ENOTCONN`.
+  `getsockopt(TCP_ULP)` returns `min(len, 16)` bytes of the NUL-padded
+  name, or length 0 with no ULP. A ULP cannot be detached;
+  `connect(AF_UNSPEC)` is `EOPNOTSUPP`.
+- `SOL_TLS` without the ULP is `ENOPROTOOPT`. With it: `TLS_TX` / `TLS_RX`
+  take `tls12_crypto_info_{aes_gcm_128, aes_gcm_256, aes_ccm_128,
+  chacha20_poly1305}` (and SM4 / ARIA when the crypto API has them) for
+  TLS 1.2 and 1.3, with `narf_net::ktls::validate_conf`'s errnos; a TLS 1.3
+  direction may be set again (rekey, same cipher). `getsockopt` returns the
+  4-byte header or the whole struct with the live IV / sequence (`EBUSY`
+  unset, `EINVAL` other lengths). `TLS_TX_ZEROCOPY_RO` (stored; reported
+  in `TLS_INFO` for an offloaded TX), `TLS_RX_EXPECT_NO_PAD` (TLS 1.3 RX only),
+  `TLS_TX_MAX_PAYLOAD_LEN` (64, or 63 on TLS 1.3, up to 16384; `EBUSY`
+  with an open record) follow `tls_main.c`.
+- Transmit (`send`, `sendmsg`, `write`, `writev`, `sendfile`, `splice`
+  from a pipe): flags beyond `tls_sw_sendmsg`'s set → `EOPNOTSUPP`;
+  `MSG_MORE` keeps the record open; `MSG_MORE | MSG_EOR` → `EINVAL`; a
+  `SOL_TLS`/`TLS_SET_RECORD_TYPE` cmsg closes the open record and sends
+  one record of that type (`EINVAL` with `MSG_MORE`, or when the control
+  buffer has no valid `SOL_TLS` record). A wrapped sequence fails the send
+  with `EBADMSG` and latches it. Sealed bytes TCP cannot take yet are
+  pushed by later operations on the socket, including poll and close.
+- Receive (`recv`, `recvmsg`, `read`, `readv`, `splice` to a pipe): one
+  content type per call, reported as `SOL_TLS`/`TLS_GET_RECORD_TYPE`;
+  a non-data record without room for that cmsg is `EIO`; `MSG_EOR` when a
+  whole record was consumed; `MSG_PEEK`, `MSG_WAITALL` and `SO_RCVLOWAT`
+  as `tls_sw_recvmsg`. Decrypt failure → `EBADMSG` (sticky); a bad header
+  → `EMSGSIZE` / `EBADMSG` / `EINVAL` once, then the parser stays stopped;
+  after a TLS 1.3 KeyUpdate → `EKEYEXPIRED` until `TLS_RX` is set again.
+  Splice refuses non-data records with `EINVAL`. `POLLIN` needs a whole
+  record. A blocking receive that must wait consumes nothing and parks
+  until another whole record arrives.
+- `read(2)` / `write(2)` on a TLS socket report protocol errors through
+  the generic file path, so `EBADMSG` / `EIO` / `EKEYEXPIRED` surface as
+  that path's errno; `recv`/`recvmsg`/`send`/`sendmsg` carry them exactly.
+- `/proc/net/tls_stat` renders `narf_net::ktls::stats` for the reader's
+  network namespace.
+- Device offload (`do_tls_setsockopt_conf`): on a kernel-TCP socket, the
+  first `TLS_TX` / `TLS_RX` tries `narf_net::ktls::device` on the
+  connection's egress device (`tls_sock_info`) before software; TLS 1.2
+  AES-GCM on a device with `tls-hw-{tx,rx}-offload` and `TlsDevOps`
+  offloads (`TLS_CONF_HW`, `TlsTxDevice` / `TlsRxDevice` counted), anything
+  else falls back silently (`TLS_CONF_SW`). Offloaded TX sends plaintext
+  records through the record list (`tx_push`); TCP's transmit hook
+  (`set_tls_tx`) hands them to the device or the software fallback.
+  Offloaded RX tracks the TCP sequence of each record and decrypts through
+  `rx_record` (device-decrypted, mixed or encrypted). Close releases both
+  device contexts after the last flush.
+- Asynchronous AEAD (`async_capable`): TX records go through
+  `async_crypto::TxQueue` and leave in order as completions arrive; the
+  completion waker notifies the socket's readiness key and the next socket
+  operation or poll transmits them (Linux's `tx_work`); close waits for
+  them. TLS 1.2 RX submits the data records at hand as one
+  `async_crypto::RxBatch` and waits for all of them; a failed completion
+  stops the stream with `EBADMSG` (counted once). A failed asynchronous
+  encryption latches its errno on the socket.
+- `sock_diag`: a TCP dump asking for `INET_DIAG_INFO` from a socket opened
+  with `CAP_NET_ADMIN` carries `INET_DIAG_ULP_INFO` (`"tls"` +
+  `tls_get_info`: version, cipher, `TLS_CONF_*` per direction, zero-copy,
+  no-pad, max payload) for TLS sockets.
+- TLS and sockmap are mutually exclusive (Linux v7.3). On a socket some
+  sockmap holds (`ktls_psock_attached()`, §3.10) `TLS_TX` / `TLS_RX` and
+  TLS `recvmsg` are `EINVAL`, like Linux's psock checks in
+  `do_tls_setsockopt_conf` and `tls_sw_recvmsg`; `TCP_ULP "tls"` itself
+  still attaches. A socket with the TLS ULP cannot join a sockmap
+  (`EINVAL`, `sk_psock_init`).
+
+### 3.9 ESP-in-TCP (`TCP_ULP "espintcp"`)
+
+`socket/ulp.rs` keeps a small registry of upper-layer protocols
+(`tcp_ulp_ops`: name, attached, init, dispatch, release) consulted before
+the kTLS hooks; `"espintcp"` is its one entry and `"tls"` can join it.
+
+- `setsockopt(IPPROTO_TCP, TCP_ULP, "espintcp")` on a kernel-TCP
+  connection attaches `narf_net::xfrm::espintcp` (RFC 8229, net spec
+  §3.6c). Any attached ULP, kTLS included, → `EEXIST` (and `"tls"` on an
+  ESP-in-TCP socket → `EEXIST`); a socket in a sockmap → `EBUSY`
+  (`espintcp_init_sk`); not connected or listening →
+  `ENOTCONN` (Linux attaches before `connect` too); an in-process
+  loopback connection → `EOPNOTSUPP`. `getsockopt(TCP_ULP)` reads back
+  `espintcp`. Close detaches.
+- `recv` / `recvmsg` / `read`: one IKE message per call with its
+  non-ESP marker, `MSG_PEEK`, `MSG_TRUNC` (full length), the parser's
+  `EINVAL` once, 0 after the peer's FIN; blocking readers park until a
+  message arrives. `send` / `sendmsg` / `write`: one message per call;
+  flags other than `MSG_DONTWAIT` and any control message →
+  `EOPNOTSUPP`; over 65533 bytes `EMSGSIZE`; while an earlier message is
+  still going out a blocking sender waits, a non-blocking one gets
+  `EAGAIN`. The syscall fast paths that read and write the TCB directly
+  stand aside (`kernel_tcb_stream_id` is `None`).
+
+### 3.10 Sockmap and sockhash (`BPF_MAP_TYPE_SOCKMAP` / `SOCKHASH`)
+
+`bpf(2)` (`handlers/sys_bpf.rs`, `handlers/sys_bpf_sockmap.rs`) takes
+`BPF_PROG_TYPE_SK_SKB` (14) and `BPF_PROG_TYPE_SK_MSG` (16) at load,
+creates sockmaps and sockhashes (only `BPF_F_RDONLY` / `BPF_F_WRONLY`
+map flags), and serves their elements with `sock_map_*`'s errnos:
+`BPF_MAP_UPDATE_ELEM` reads a 4- or 8-byte socket fd (`EINVAL` past
+`S32_MAX`, `EBADF`, `ENOTSOCK`, `EOPNOTSUPP` for a socket that is not an
+ESTABLISHED or LISTENing AF_INET / AF_INET6 TCP socket, `EINVAL` past
+`BPF_EXIST`, `E2BIG` past a sockmap's `max_entries` or a full sockhash,
+`EINVAL` for a socket with an upper-layer protocol — `"tls"` or
+`"espintcp"` — unless a map already holds it (`sk_psock_init`), `EBUSY` for a program
+conflict, `EEXIST` / `ENOENT` for the flags); lookup returns the 8-byte
+socket cookie (`ENOSPC` for a 4-byte value). `BPF_PROG_ATTACH`,
+`BPF_PROG_DETACH`, `BPF_PROG_QUERY` and `BPF_LINK_CREATE` with the
+attach types 4, 5, 7 and 38 take the map fd as target; `BPF_LINK_UPDATE`,
+`BPF_LINK_DETACH` and `BPF_OBJ_GET_INFO_BY_FD` (`BPF_LINK_TYPE_SOCKMAP`,
+`sockmap.map_id`, `sockmap.attach_type`) take a sockmap link fd.
+LINUX-GAP: a sockmap link is not in the link id table and cannot be
+pinned; `BPF_PROG_TEST_RUN` refuses both program types.
+
+`socket/sockmap.rs` is a socket's side (`narf_net::skmsg`, net §3.9):
+`SocketFile::psock_for_map` gives a socket one psock however many maps
+hold it, and `SocketFile` implements `PsockSocket`. A send on a socket
+whose psock has an SK_MSG verdict goes through `skmsg::sendmsg` from
+`dispatch_op`, and the syscall fast paths that write kernel TCP directly
+are closed to it (`SocketFile::tcp_fast_path_id`). On a loopback TCP
+connection, the bytes a peer writes for a socket whose psock runs a
+receive verdict go to that psock instead of its ring, and what the
+verdict passes is written into the ring, so `recv`, `poll` and splice see
+it as received data; a receive drains the socket's own backlog and the
+backlog of the socket writing its ring. Closing a socket takes it out of
+every map. LINUX-GAP: receive programs run only on loopback connections
+(a kernel-TCP connection has no data-ready hook), a redirect to a
+kernel-TCP socket's receive side is dropped, UDP / AF_UNIX / vsock
+sockets cannot be added, and a socket leaves its maps on close rather
+than when its connection ends.
+
+### 3.11 Swap areas (`swapon(2)`, `swapoff(2)`)
+
+x86_64 only (167, 168; ia32 87, 115). aarch64 page tables have no swap entries
+yet, so its numbers answer `ENOSYS`, as without `CONFIG_SWAP`.
+
+`swapon(path, flags)` checks in Linux's order: unknown flags (`EINVAL`),
+`CAP_SYS_ADMIN` in the initial user namespace (`EPERM`), a free area (`EPERM`),
+then the open of the path for reading and writing. The default priority is -1
+for every area, as in current Linux (older releases count down from -2), and
+areas of equal priority are used in turn. `SWAP_FLAG_DISCARD` discards the area
+once and freed clusters later; `_ONCE` and `_PAGES` select one of the two.
+
+`swapoff(path)` stops new pages, then reads every page back into the address
+spaces that own it. A signal that would be acted on (`EINTR`), a lack of memory
+(`ENOMEM`) or a page the device cannot read (`EIO`) puts the area back into use;
+Linux instead leaves the owner of an unreadable page a poisoned entry. The pages of a process that exits meanwhile are
+dropped with it.
+
+### 3.12 Keys and keyrings (`add_key`, `request_key`, `keyctl`)
+
+`crate::keyring` is the key retention service of `security/keys`. A `Key` has
+a type (`keyring`, `user`, `logon`, and `.request_key_auth` for the kernel's
+own use), a description, an owner, a permission mask with a byte each for
+possessor, owner, group and other (`key_perm_t`), an expiry and a state. It
+lives as long as a keyring, a credential or a running call refers to it;
+nothing finds a key by its serial number after that. A key without a link is
+gone at once, and `gc` removes the links to invalidated keys, and to expired
+ones `gc_delay` seconds later.
+
+**Keyrings of a credential.** `Cred::keys` holds the thread, process and
+session keyrings, the assumed authority and the `KEYCTL_SET_REQKEY_KEYRING`
+setting. A new process starts without the thread and process keyrings, a new
+thread with one of its own if its maker has one, and `execve` drops both. The
+thread keyring follows the fsuid and fsgid. `_uid.N` and `_uid_ses.N` are made
+on first use, per user namespace, as are the persistent keyrings and the names
+that `KEYCTL_JOIN_SESSION_KEYRING` joins. `KEYCTL_SESSION_TO_PARENT` takes
+effect at the parent's next use of its keyrings, before anything can tell the
+difference.
+
+**Permissions.** A caller possesses a key that a search through its own
+keyrings reaches (six levels down). `Key::permits` is `key_task_permission`:
+one of owner, group and other, joined with the possessor's rights. A keyring
+that would contain itself is `EDEADLK`, one nested too deep `ELOOP`.
+
+**Quotas.** Each user has `kernel.keys.maxkeys` keys of `maxbytes` bytes in
+all, and root the `root_` ones. A key counts its description, its contents and
+4 bytes for each link in it; over the limit is `EDQUOT`.
+
+**Making a key on request.** `request_key(2)` with callout information starts
+`/sbin/request-key create KEY UID GID THREAD PROCESS SESSION` through
+`umh::run_helper` (`UMH_WAIT_PROC`) with the authority to make that one key in
+its session keyring, and waits for it. Any user can cause that, so a helper is
+looked up in the initial mount namespace and root (`umh::walks_as_kernel`), not
+in the caller's. The same goes for the `core_pattern` helper. `KEYCTL_INSTANTIATE`,
+`KEYCTL_INSTANTIATE_IOV`, `KEYCTL_NEGATE` and `KEYCTL_REJECT` use the authority
+up. Without an answer the key is a negative one for 60 seconds.
+
+**Lock order.** The service's sleeping mutexes, then a keyring's lock, then
+that of a key which is no keyring, then the serial index, the quota table and
+the list of names. Two keyrings are locked together only by `KEYCTL_MOVE`, the
+lower serial number first. No key is dropped with one of the last three held.
+
+LINUX-GAP: the types and operations that Linux has behind configuration
+options of their own (`big_key`, `trusted`, `encrypted`, `asymmetric`:
+`ENODEV`; `KEYCTL_DH_COMPUTE`, `KEYCTL_PKEY_*`, `KEYCTL_WATCH_KEY`:
+`EOPNOTSUPP`).
+
+```rust
+// for dm-crypt's `:<size>:logon|user:<desc>` keys: `request_key` as the
+// calling task; errors are positive
+pub fn keyring::kernel_key_payload(ktype: &str, desc: &str)
+    -> Result<narf_block::dm_crypt::KeyPayload, i32>;
+```
+
 ## 4. Invariants & safety properties
 
 - No ambient authority: a new process has only the caps explicitly granted.
@@ -4425,6 +5046,26 @@ comes second ends its own thread, and a thread killed by an exec exits alone,
 without a status for the process and without taking a signal from the shared
 set. A SIGKILL ends the wait, and the process with it.
 
+Two sleeping locks of the process (`exec_lock`) keep an exec and the
+`ptrace_may_access` checks of others apart, as Linux's `cred_guard_mutex` and
+`exec_update_lock` do. An exec holds the first from before it works out the new
+credential, which depends on who traces the thread, until the new program is in
+place or the exec has failed. `PTRACE_ATTACH`, `PTRACE_SEIZE` and
+`PTRACE_TRACEME` take it (a signal ends their wait, and that of a second exec,
+and the call is restarted: `ERESTARTNOINTR`), and so do the `TSYNC` forms of
+seccomp and Landlock (killable). An exec holds the second one while its
+credential, dumpable flag and address space change, once the other threads are
+gone. `process_vm_readv`/`writev`, `pidfd_getfd`, `perf_event_open` on a task,
+`get_robust_list`, `/proc/<pid>/io` and an open of a `/proc/<pid>/` file on the
+memory of a process share it from the check until they have what they asked for,
+which is then of the program they were checked against (`EINTR` if killed). So a
+thread that waits for its tracer in the middle of an exec does not keep these
+waiting, only an attach.
+`kcmp`, `/proc/<pid>/{stack,syscall,personality}` and the descriptor links
+check again once they have it instead. `PR_SET_DUMPABLE` shares the lock of
+another process that runs in the caller's mm, and leaves one that an exec has
+taken out of it alone.
+
 The process keeps its identity whichever thread calls. Process groups,
 sessions, terminals, the shared pending set, pidfds and parent links hang on
 the TaskId of the group leader, so the new image always runs on the leader's
@@ -4473,9 +5114,10 @@ futexes it registered (`set_robust_list`), while its address space is still
 there (Linux `futex_exit_release`, `futex_exec_release`). A word that names the
 thread by its `gettid()` gets FUTEX_OWNER_DIED, and one waiter is woken. The PI
 futexes that it still owns go to their next waiter, on a robust list or not
-(`exit_pi_state_list`). Then the child-tid word is cleared and a waiter woken;
-an exec does that only if somebody else uses the address space. All of it comes
-before a vfork parent resumes.
+(`exit_pi_state_list`). Then the child-tid word is cleared, if it is in a
+mapping of the thread's that it may write to, and a waiter woken; an exec does
+that only if somebody else uses the address space. All of it comes before a
+vfork parent resumes.
 
 A contended PI futex has a state in the kernel (`futex_pi`, Linux
 `kernel/futex/pi.c`): its owner, and its waiters by priority and then by

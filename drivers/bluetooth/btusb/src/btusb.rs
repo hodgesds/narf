@@ -350,6 +350,8 @@ pub fn find_hci_endpoints(
                             max_packet: mps,
                             kind: EndpointKind::InterruptIn,
                             interval: cfg[i + 6],
+
+                            companion: None,
                         });
                     }
                     // Bulk-IN — ACL data.
@@ -359,6 +361,8 @@ pub fn find_hci_endpoints(
                             max_packet: mps,
                             kind: EndpointKind::BulkIn,
                             interval: 0,
+
+                            companion: None,
                         });
                     }
                     // Bulk-OUT — ACL data.
@@ -368,6 +372,8 @@ pub fn find_hci_endpoints(
                             max_packet: mps,
                             kind: EndpointKind::BulkOut,
                             interval: 0,
+
+                            companion: None,
                         });
                     }
                     // Isochronous — SCO data. Recorded per
@@ -385,6 +391,8 @@ pub fn find_hci_endpoints(
                             max_packet: mps,
                             kind,
                             interval: cfg[i + 6],
+
+                            companion: None,
                         };
                         // Find the slot for this alternate, or
                         // the first free slot. A full table drops
@@ -702,6 +710,8 @@ pub fn __test_transport_with_sco(controller: u8, slot_id: u8) -> UsbHciTransport
         max_packet: 49,
         kind,
         interval: 1,
+
+        companion: None,
     };
     let mut alts = [None; MAX_SCO_ALT_SETTINGS];
     alts[0] = Some(ScoAltSetting {
@@ -1501,9 +1511,11 @@ pub async fn try_bind_btusb_already_addressed(
     // setup because the Intel / MediaTek sequences issue HCI
     // commands; the QCA DFU sequence does not use the event endpoint
     // and is unaffected.)
-    if let Err(error) =
-        xhci_dev.arm_interrupt_in(slot_id, event_dci, eps.event_in.max_packet.min(257) as u32)
-    {
+    // Arm for a whole event (up to 255 parameter bytes), as every
+    // re-arm after a completion does: a transfer the size of one
+    // packet would cut a longer first reply short (Intel's TLV Read
+    // Version answer runs past 64 bytes).
+    if let Err(error) = xhci_dev.arm_interrupt_in(slot_id, event_dci, 257) {
         use core::fmt::Write as _;
         let _ = writeln!(
             narf_console::Writer,
@@ -1554,6 +1566,8 @@ pub async fn try_bind_btusb_already_addressed(
                 slot_id,
                 eps.interface,
                 event_dci,
+                acl_in_dci,
+                acl_out_dci,
                 product_id,
             )
             .await
@@ -1779,6 +1793,24 @@ pub async fn try_bind_btusb_already_addressed(
     )
     .await?;
     apply_class_return(&mut info, &ret)?;
+
+    // LE features (§7.8.3), mirroring the sync bring-up: best-effort
+    // (a BR/EDR-only dongle refuses it and still registers; its
+    // supported PHY set stays empty for mgmt GET_PHY_CONFIGURATION).
+    if let Ok(ret) = send_command_and_await_complete(
+        xhci_dev,
+        slot_id,
+        eps.interface,
+        event_dci,
+        op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
+        &[],
+    )
+    .await
+    {
+        if ret.len() >= 9 && ret[0] == 0 {
+            info.le_features.copy_from_slice(&ret[1..9]);
+        }
+    }
 
     // Register a sync-context transport for Stage-1+ callers (L2CAP
     // pump, ACL data plane). Mandatory bring-up is done: every command
@@ -2141,18 +2173,24 @@ mod tests {
                 max_packet: 16,
                 kind: EndpointKind::InterruptIn,
                 interval: 1,
+
+                companion: None,
             },
             acl_in: EndpointConfig {
                 ep_addr: 0x82,
                 max_packet: 64,
                 kind: EndpointKind::BulkIn,
                 interval: 0,
+
+                companion: None,
             },
             acl_out: EndpointConfig {
                 ep_addr: 0x02,
                 max_packet: 64,
                 kind: EndpointKind::BulkOut,
                 interval: 0,
+
+                companion: None,
             },
             sco_alts: [None; MAX_SCO_ALT_SETTINGS],
         }
@@ -2309,18 +2347,24 @@ mod tests {
                     max_packet: 64,
                     kind: EndpointKind::InterruptIn,
                     interval: 1,
+
+                    companion: None,
                 },
                 acl_in: EndpointConfig {
                     ep_addr: 0x82,
                     max_packet: 64,
                     kind: EndpointKind::BulkIn,
                     interval: 0,
+
+                    companion: None,
                 },
                 acl_out: EndpointConfig {
                     ep_addr: 0x02,
                     max_packet: 64,
                     kind: EndpointKind::BulkOut,
                     interval: 0,
+
+                    companion: None,
                 },
                 sco_alts: [None; MAX_SCO_ALT_SETTINGS],
             },

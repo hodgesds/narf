@@ -120,6 +120,23 @@ fn siginfo(pid: u64) -> Result<[u8; 128], &'static str> {
 /// [`with_groups`] with an empty ptrace registry, which it leaves empty.
 fn with_tracee(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
     with_groups(|| {
+        // A trap shows the CPU's segment state as the tracee's. Until an exec
+        // has run on it, that is the kernel's, which a tracer may not write
+        // back.
+        #[cfg(target_arch = "x86_64")]
+        {
+            use narf_arch::x86_64::segments::{UserSelectors, GDT_ENTRY_TLS_ENTRIES};
+            narf_scheduler::stackful::set_current_user_segments(
+                [0; GDT_ENTRY_TLS_ENTRIES],
+                UserSelectors::default(),
+            );
+            // SAFETY: CPL0 test context with the kernel GS live, and no user
+            // thread on this CPU.
+            unsafe {
+                narf_scheduler::set_user_fs_base(0);
+                narf_arch::x86_64::user_mode::set_user_gs_base(0);
+            }
+        }
         crate::ptrace::ptrace_init();
         crate::handlers::__test_parent_of_set(GROUP_PID, FAKE_TASK);
         set_task(FAKE_TASK);
@@ -486,6 +503,51 @@ fn smoke_abi_ptrace_sigkill_ends_trap_and_stop() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_ptrace_sigkill_ends_trap_and_stop);
+
+/// SIGKILL is the next signal that a thread takes, before one with a lower
+/// number (`get_signal`): a tracee that was trapped for a SIGABRT ends by the
+/// SIGKILL, with that SIGABRT pending again.
+fn smoke_abi_ptrace_sigkill_comes_before_lower_signals() -> TestResult {
+    const SIGABRT: u32 = 6;
+    let queue_abort = || crate::handlers::__test_queue_signal(SIB_TASK, SIGABRT, 0, 0, 1).is_some();
+    with_tracee(|| {
+        // The thread exits below, without a robust list of an earlier test.
+        crate::robust_list::forget(SIB_TASK);
+        if ptrace(PTRACE_SEIZE, SIB_TID, 0, 0) != Some(0) || !queue_abort() {
+            return Err("cannot send a SIGABRT to a seized thread");
+        }
+        if crate::handlers::pick_deliverable(SIB_TASK, u64::MAX) != Some((SIGABRT, SIB_TASK)) {
+            return Err("the SIGABRT is not the next signal while it is alone");
+        }
+        if !run(SIB_TASK) || !crate::ptrace::is_task_ptrace_stopped(SIB_TASK) {
+            return Err("the thread did not trap for the SIGABRT");
+        }
+        if !kill(GROUP_PID, SIGKILL) {
+            return Err("kill(SIGKILL) failed");
+        }
+        // There is no stack here on which the trap could end and `ptrace_signal`
+        // put the signal back.
+        if !queue_abort() {
+            return Err("cannot put the SIGABRT back");
+        }
+        // Looked at before the thread runs, which would not come back if this
+        // was wrong.
+        if crate::handlers::pick_deliverable(SIB_TASK, u64::MAX) != Some((SIGKILL, SIB_TASK)) {
+            return Err("the SIGKILL is not the next signal");
+        }
+        if !run(SIB_TASK) || crate::ptrace::is_task_ptrace_stopped(SIB_TASK) {
+            return Err("the killed thread did not end");
+        }
+        if crate::handlers::take_pending_termination(GROUP_PID) != Some(SIGKILL as i32) {
+            return Err("the process did not end by the SIGKILL");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ptrace_sigkill_comes_before_lower_signals
+);
 
 /// `task_join_group_stop`: a thread that a stopping process creates stops with
 /// the others and is counted; one created in a stopped process stops without

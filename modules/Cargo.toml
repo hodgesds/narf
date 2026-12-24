@@ -37,6 +37,10 @@ narf-aml          = { path = "../aml" }
 # facade is the producer; this crate is the module-facing consumer).
 narf-acpi         = { path = "../acpi" }
 narf-drivers-leds = { path = "../drivers/leds" }
+# `narf_led_activity`'s backlight source: whether the panel is lit, for
+# the module `backlight` LED trigger. The backlight crate does not
+# depend on this one.
+narf-drivers-backlight = { path = "../drivers/backlight" }
 # `narf_input_*`: the input-report sink (`kabi_input.rs`) module input
 # leaves report key/switch events through.
 narf-input        = { path = "../input" }
@@ -44,6 +48,9 @@ narf-kernel-test  = { path = "../verification/kernel-test" }
 narf-filesystem   = { path = "../filesystem" }
 narf-initramfs    = { path = "../initramfs" }
 narf-crypto       = { path = "../crypto" }
+# Module memcpy channels (kabi_dmaengine.rs) register with the DMA engine.
+narf-drivers-dma  = { path = "../drivers/dma" }
+zeroize           = { version = "1", default-features = false, features = ["alloc"] }
 # `narf_wireless_regdomain`: the installed regulatory domain, for USB Wi-Fi
 # modules (rtw88.ko) that cannot reach the regulatory database otherwise.
 narf-wireless     = { path = "../wireless" }
@@ -66,18 +73,34 @@ narf-firmware-smbios = { path = "../firmware/smbios" }
 # (`narf_hwmon_*`), its function's Devicetree node (`narf_pci_of_node_props`)
 # and its oneshot INTx line (`narf_pci_intx_*`).
 narf-drivers-hwmon = { path = "../drivers/hwmon" }
+# `narf_virtio_*`: transport leaf-driver registration for virtio .ko leaves.
+narf-drivers-virtio = { path = "../drivers/virtio" }
 narf-firmware-fdt = { path = "../firmware/fdt" }
 narf-interrupts   = { path = "../interrupts" }
 # Sound PCM+mixer KABI (`kabi_sound.rs`): a module's card registers into
 # the sound facade's registry (`PcmDevice`/`PcmHardware`), the same shape
 # as the narf-block / narf-drivers-leds registries above.
 narf-drivers-sound = { path = "../drivers/sound" }
+# `narf_clk_*` / `narf_pwm_*` / `narf_serial_*`: the DT leaf-framework
+# family (`kabi_dt.rs`, tracker #3944) registers module clock
+# providers, PWM controllers and serial ports into these registries.
+narf-clk            = { path = "../clk" }
+narf-pwm            = { path = "../pwm" }
+narf-drivers-serial = { path = "../drivers/serial" }
 
 [lints]
 workspace = true
 
 [features]
 default = []
+# Kernel-test harness build (wired from frame's `kernel-test`):
+# honours `SHN_ABS` lifecycle symbols so e2e fixtures can point
+# `narf_module_init`/`exit` at kernel-resident functions.
+# Production builds leave this off and require section-relative
+# lifecycle symbols inside the module image (#4018 item 2) — an
+# ABS value is an arbitrary kernel address the loader would
+# otherwise call verbatim.
+kernel-test = []
 # Native endpoint/AML fixtures for the bounded PCI firmware KABI.
 firmware-test = ["narf-power/wake-test", "narf-bus/kernel-test"]
 # Developer / CI escape hatch for raw, unsigned `.ko` images. Production

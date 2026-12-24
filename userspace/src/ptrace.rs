@@ -50,7 +50,8 @@
 
 use crate::errno::to_ret as errno_ret;
 use crate::errno::*;
-use crate::handlers::{copy_from_user, copy_to_user, current_task_id};
+use crate::exec_lock::{CredGuard, Interrupted};
+use crate::handlers::{copy_from_user, copy_to_user, current_task_id, CapCred};
 use crate::jobctl;
 use crate::syscall::{SyscallReturn, TrapContext};
 use alloc::collections::BTreeMap;
@@ -410,6 +411,10 @@ impl RegView {
 pub struct Tracee {
     /// `parent`: the thread that traces it, by its outer thread id.
     pub tracer: u64,
+    /// `ptracer_cred`: of whoever made the link, at that time. It is the
+    /// tracer for an attach and the thread itself for PTRACE_TRACEME, so
+    /// neither gains anything here from what the other one is or becomes.
+    pub(crate) tracer_cred: CapCred,
     /// `ptrace`'s option bits (PTRACE_SETOPTIONS, or PTRACE_SEIZE's).
     pub options: u64,
     /// `SYSCALL_TRACE`: PTRACE_SYSCALL resumed it, so it traps at the entry and
@@ -797,10 +802,17 @@ pub fn get_task_tracer(child_pid: u64) -> Option<u64> {
 }
 
 /// The TASK id of the tracer of `task` (a task id), if it is traced —
-/// `current->ptrace` plus the tracer, which the exec credential step needs
-/// for `ptracer_capable`.
+/// `current->ptrace` plus the tracer.
 pub(crate) fn tracer_task_of(task: u64) -> Option<u64> {
     get_task_tracer(tid_to_pid(task)).map(pid_to_tid)
+}
+
+/// `task->ptracer_cred` of `task` (a task id), if it is traced.
+pub(crate) fn ptracer_cred_of(task: u64) -> Option<CapCred> {
+    if !any_tracees() {
+        return None;
+    }
+    with_row(tid_to_pid(task), |row| row.tracer_cred)
 }
 
 /// The threads (task ids, by the key the registry has them under) that a
@@ -839,6 +851,7 @@ pub fn __test_set_tracer(tracee: u64, tracer: Option<u64>) {
         let pid = crate::handlers::task_to_pid_raw(tracee).unwrap_or(tracee);
         let _ = crate::task::Task::new_registered(tracee, pid);
     }
+    let tracer_cred = tracer.map(CapCred::of).unwrap_or_default();
     let wakes = {
         let mut g = PTRACE_STATE.lock();
         let r = g.get_or_insert_with(PtraceRegistry::default);
@@ -848,6 +861,7 @@ pub fn __test_set_tracer(tracee: u64, tracer: Option<u64>) {
             Some(t) => {
                 let row = Tracee {
                     tracer: tid_to_pid(t),
+                    tracer_cred,
                     view: RegView::USER,
                     ..Tracee::default()
                 };
@@ -1181,6 +1195,11 @@ pub(crate) fn ptrace_stop(
         }
     }
     if !crate::user_task::stop_sleep(ctx, jobctl::TRACED) {
+        #[cfg(feature = "kernel-test")]
+        if let Some(signum) = __test_next_answer() {
+            jobctl::resume(task, signum);
+            return leave_trap(ctx, task, key);
+        }
         // No stack to sleep on, as in the test harness: the trap stays for
         // the caller to look at.
         return Resumed {
@@ -1211,6 +1230,25 @@ fn leave_trap(ctx: &mut dyn TrapContext, task: u64, key: u64) -> Resumed {
         info,
         regs,
     }
+}
+
+/// The signal and the number of traps left of [`__test_answer_traps`].
+#[cfg(feature = "kernel-test")]
+static TEST_ANSWERS: IrqSafeSpinLock<(u32, usize)> = IrqSafeSpinLock::new((0, 0));
+
+/// Test-only: the next `traps` traps that have no stack to sleep on end at
+/// once, as if the tracer resumed the thread with `signum`.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn __test_answer_traps(signum: u32, traps: usize) {
+    *TEST_ANSWERS.lock() = (signum, traps);
+}
+
+#[cfg(feature = "kernel-test")]
+fn __test_next_answer() -> Option<u32> {
+    let mut answers = TEST_ANSWERS.lock();
+    let (signum, left) = *answers;
+    *answers = (signum, left.checked_sub(1)?);
+    Some(signum)
 }
 
 /// Test-only: the running thread, whose trap stayed for want of a stack to
@@ -1660,6 +1698,7 @@ pub fn attach_new_child(
         };
         let row = Tracee {
             tracer: parent.tracer,
+            tracer_cred: parent.tracer_cred,
             options: parent.options,
             view: RegView::USER,
             ..Tracee::default()
@@ -2157,7 +2196,7 @@ pub fn sys_ptrace(ctx: &mut dyn TrapContext) {
     let caller = current_task_id();
 
     if request == PTRACE_TRACEME {
-        ctx.set_return(ptrace_traceme(caller));
+        finish_attach(ctx, ptrace_traceme(caller));
         return;
     }
     // `find_get_task_by_vpid`: any thread, a non-leader's tid included, in
@@ -2168,7 +2207,7 @@ pub fn sys_ptrace(ctx: &mut dyn TrapContext) {
         return;
     };
     if matches!(request, PTRACE_ATTACH | PTRACE_SEIZE) {
-        ctx.set_return(ptrace_attach(caller, task, request, addr, data));
+        finish_attach(ctx, ptrace_attach(caller, task, request, addr, data));
         return;
     }
     let pid = tid_to_pid(task);
@@ -2190,27 +2229,52 @@ pub fn sys_ptrace(ctx: &mut dyn TrapContext) {
     ctx.set_return(ret);
 }
 
+/// The end of a request that waited for the [`CredGuard`] of the tracee: a
+/// signal in the meantime is ERESTARTNOINTR.
+fn finish_attach(ctx: &mut dyn TrapContext, result: Result<SyscallReturn, Interrupted>) {
+    match result {
+        Ok(ret) => ctx.set_return(ret),
+        Err(Interrupted) => crate::handlers::restart_interrupted_syscall(
+            ctx,
+            crate::user_task::SYSCALL_RESTART_NOINTR,
+        ),
+    }
+}
+
 /// `ptrace_traceme`: the caller's real parent traces it from now on. Nothing
 /// happens if it has none or that one exits, as when it has passed
 /// `exit_ptrace` on Linux.
-fn ptrace_traceme(caller: u64) -> SyscallReturn {
+fn ptrace_traceme(caller: u64) -> Result<SyscallReturn, Interrupted> {
+    // Another thread may be in an exec, which ends this one if it succeeds.
+    let _guard = CredGuard::lock_interruptible(caller)?;
     let process = crate::handlers::task_to_pid_raw(caller).unwrap_or(caller);
     let parent = crate::handlers::parent_of_get(process);
+    // `security_ptrace_traceme`, which comes before the check for a parent that
+    // is on its way out.
+    let refused = |parent| {
+        !crate::handlers::may_be_traced_by(caller, parent)
+            || !crate::landlock::may_trace(parent, caller)
+    };
+    if parent.is_some_and(refused) {
+        return Ok(errno_ret(EPERM));
+    }
+    let tracer_cred = CapCred::of(caller);
     let wakes = {
         let mut g = PTRACE_STATE.lock();
         let Some(r) = g.as_mut() else {
-            return errno_ret(ENOSYS);
+            return Ok(errno_ret(ENOSYS));
         };
         let key = tid_to_pid(caller);
         // One tracer per thread.
         if r.tracees.contains_key(&key) {
-            return errno_ret(EPERM);
+            return Ok(errno_ret(EPERM));
         }
         let Some(parent) = parent.filter(|&p| !crate::handlers::task_is_exiting(p)) else {
-            return ok(0);
+            return Ok(ok(0));
         };
         let row = Tracee {
             tracer: tid_to_pid(parent),
+            tracer_cred,
             view: RegView::USER,
             ..Tracee::default()
         };
@@ -2218,7 +2282,7 @@ fn ptrace_traceme(caller: u64) -> SyscallReturn {
         jobctl::attach(caller, false).1
     };
     wakes.fire();
-    ok(0)
+    Ok(ok(0))
 }
 
 /// `check_ptrace_options`, for PTRACE_SETOPTIONS and PTRACE_SEIZE.
@@ -2242,48 +2306,60 @@ fn check_ptrace_options(caller: u64, data: u64) -> Result<(), i64> {
 }
 
 /// `ptrace_attach`, for PTRACE_ATTACH and PTRACE_SEIZE.
-fn ptrace_attach(caller: u64, task: u64, request: u64, addr: u64, flags: u64) -> SyscallReturn {
+fn ptrace_attach(
+    caller: u64,
+    task: u64,
+    request: u64,
+    addr: u64,
+    flags: u64,
+) -> Result<SyscallReturn, Interrupted> {
     let seize = request == PTRACE_SEIZE;
     let mut options = 0;
     if seize {
         if addr != 0 {
-            return errno_ret(EIO);
+            return Ok(errno_ret(EIO));
         }
         // Not EINVAL as for PTRACE_SETOPTIONS: the two have always differed.
         if flags & !PTRACE_O_MASK != 0 {
-            return errno_ret(EIO);
+            return Ok(errno_ret(EIO));
         }
         if let Err(e) = check_ptrace_options(caller, flags) {
-            return errno_ret(e);
+            return Ok(errno_ret(e));
         }
         options = flags;
     }
     // `PF_KTHREAD`: a task without a user context.
     if crate::user_task::with_user_task_ctx(task, |_| ()).is_none() {
-        return errno_ret(EPERM);
+        return Ok(errno_ret(EPERM));
     }
     // Attaching to yourself is EPERM, not EINVAL; and a thread may not trace
     // its own leader or a sibling either.
     if crate::handlers::same_thread_group(task, caller) {
-        return errno_ret(EPERM);
+        return Ok(errno_ret(EPERM));
     }
+    // "Protect exec's credential calculation against our interference": an exec
+    // that asked who traces the thread gets no other tracer until the
+    // credential it worked out is the one that the check below looks at.
+    let guard = CredGuard::lock_interruptible(task)?;
     // `__ptrace_may_access(task, PTRACE_MODE_ATTACH_REALCREDS)`: without it any
     // task could attach to any other and PTRACE_POKEDATA into it.
     if !crate::handlers::ptrace_may_access(caller, task) {
-        return errno_ret(EPERM);
+        return Ok(errno_ret(EPERM));
     }
     let key = tid_to_pid(task);
+    let tracer_cred = CapCred::of(caller);
     let (trapping, wakes) = {
         let mut g = PTRACE_STATE.lock();
         let Some(r) = g.as_mut() else {
-            return errno_ret(ENOSYS);
+            return Ok(errno_ret(ENOSYS));
         };
         // `exit_state`, and one tracer per thread.
         if crate::handlers::task_is_exiting(task) || r.tracees.contains_key(&key) {
-            return errno_ret(EPERM);
+            return Ok(errno_ret(EPERM));
         }
         let row = Tracee {
             tracer: tid_to_pid(caller),
+            tracer_cred,
             options,
             view: RegView::USER,
             ..Tracee::default()
@@ -2300,12 +2376,13 @@ fn ptrace_attach(caller: u64, task: u64, request: u64, addr: u64, flags: u64) ->
             crate::handlers::GroupSigInfo::Kernel,
         );
     }
+    drop(guard);
     // A tracee that was stopped traps now; the tracer's wait that follows
     // must find it in the trap, so it waits until it is (killably).
     if trapping {
         wait_trapped(caller, task);
     }
-    ok(0)
+    Ok(ok(0))
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -2361,8 +2438,7 @@ fn ptrace_request(
             // EFAULT. The bytes come from the tracee's region table through
             // `access_remote`, which sees a PROT_NONE page's data too.
             let mut word = [0u8; core::mem::size_of::<u64>()];
-            let copied =
-                crate::handlers::ptrace_access_vm(caller, task, addr, RemoteBuf::Read(&mut word));
+            let copied = crate::handlers::ptrace_access_vm(task, addr, RemoteBuf::Read(&mut word));
             if copied != word.len() {
                 return errno_ret(EIO);
             }
@@ -2374,8 +2450,7 @@ fn ptrace_request(
             // crossing into an unwritable page is written up to that page and
             // still reports EIO, as Linux's short copy does.
             let bytes = data.to_ne_bytes();
-            let copied =
-                crate::handlers::ptrace_access_vm(caller, task, addr, RemoteBuf::Write(&bytes));
+            let copied = crate::handlers::ptrace_access_vm(task, addr, RemoteBuf::Write(&bytes));
             if copied == bytes.len() {
                 ok(0)
             } else {

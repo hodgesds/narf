@@ -597,7 +597,7 @@ pub async fn attach(
         .map_err(|_| service_runtime::Error::State)?;
     #[cfg(feature = "builtin")]
     {
-        *ACTIVE_IDENTITY.lock() = Some((usb.controller().id(), usb.slot_id()));
+        *ACTIVE_IDENTITY.lock() = Some((usb.controller_id(), usb.slot_id()));
     }
     let _bound = firmware.clone();
     let mut receiver =

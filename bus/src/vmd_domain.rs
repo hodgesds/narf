@@ -186,7 +186,7 @@ pub fn domain_info(segment: u16) -> Option<VmdDomainInfo> {
 pub fn domain_for_device(device: &BusDevice) -> Option<VmdDomainInfo> {
     match device.kind {
         BusKind::Pcie { addr, .. } => domain_info(addr.segment),
-        BusKind::VirtioMmio { .. } => None,
+        _ => None,
     }
 }
 

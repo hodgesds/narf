@@ -32,6 +32,9 @@ pub mod compat {
     pub const RESIZE_INODE: u32 = 0x0010;
     pub const DIR_INDEX: u32 = 0x0020;
     pub const ORPHAN_FILE: u32 = 0x1000;
+    /// `COMPAT_STABLE_INODES`: inode numbers never change (no shrinking),
+    /// which fscrypt's IV_INO_LBLK_* policies rely on.
+    pub const STABLE_INODES: u32 = 0x0800;
     /// `COMPAT_SPARSE_SUPER2`: superblock backups only in the two groups
     /// `s_backup_bgs` names.
     pub const SPARSE_SUPER2: u32 = 0x0200;
@@ -67,7 +70,10 @@ pub mod incompat {
     // `CSUM_SEED` alters only the checksum seed; the mount path validates
     // that seed and mounts metadata-checksummed volumes read-only until all
     // metadata writers can regenerate their checksums.
-    pub const SUPPORTED: u32 = FILETYPE | EXTENTS | SIXTYFOURBIT | FLEX_BG | RECOVER | CSUM_SEED;
+    // `ENCRYPT` is fscrypt: encrypted inodes carry `EXT4_ENCRYPT_FL` and a
+    // context xattr; everything else on disk is unchanged.
+    pub const SUPPORTED: u32 =
+        FILETYPE | EXTENTS | SIXTYFOURBIT | FLEX_BG | RECOVER | CSUM_SEED | ENCRYPT;
 }
 
 /// `s_feature_ro_compat` bits — if any unknown bit is set the
@@ -300,6 +306,9 @@ pub enum GeometryError {
     BadDescSize(u16),
     /// S1: `s_blocks_per_group == 0` (`ext4_block_group_meta_init`).
     BlocksPerGroupZero,
+    /// `s_blocks_per_group` is more than one block's worth of bits
+    /// (`ext4_handle_clustersize`); a `bigalloc` bitmap counts clusters.
+    BlocksPerGroupTooLarge(u32),
     /// S2: `s_inodes_per_group` is zero, below one block's worth of
     /// inodes, above one block bitmap's worth, or misaligned
     /// (`ext4_block_group_meta_init`).
@@ -682,6 +691,9 @@ impl Superblock {
         // is nonzero here: S7 already bounded `inode_size <= block_size`.
         if self.blocks_per_group == 0 {
             return Err(GeometryError::BlocksPerGroupZero);
+        }
+        if self.feature_ro_compat & ro_compat::BIGALLOC == 0 && self.blocks_per_group > bs * 8 {
+            return Err(GeometryError::BlocksPerGroupTooLarge(self.blocks_per_group));
         }
         let inodes_per_block = bs / u32::from(self.inode_size);
         if self.inodes_per_group < inodes_per_block

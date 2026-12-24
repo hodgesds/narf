@@ -46,6 +46,7 @@ fn policy() -> Result<(), &'static str> {
         max_bandwidth_mhz: 20,
         max_power_dbm: 17,
         flags: RegFlags::empty(),
+        dfs_cac_ms: 0,
     });
     domain.rules.push(RegRule {
         freq_start_mhz: 5175,
@@ -53,6 +54,7 @@ fn policy() -> Result<(), &'static str> {
         max_bandwidth_mhz: 20,
         max_power_dbm: 17,
         flags: RegFlags::NO_IR,
+        dfs_cac_ms: 0,
     });
     let mut station = ready(Station::initialize(
         alloc::boxed::Box::new(adapter),

@@ -72,8 +72,10 @@
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
+pub mod match_decision;
 
 extern crate alloc;
+pub mod spi_frame;
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -130,8 +132,11 @@ pub struct FingerprintDevice {
 // blocks self-document.
 pub const SYNAPTICS_VID: u16 = 0x06CB;
 pub const GOODIX_VID: u16 = 0x27C6;
+pub mod transport_select;
 pub const VALIDITY_VID: u16 = 0x138A;
 pub const ELAN_VID: u16 = 0x04F3;
+pub mod binding;
+pub mod i2c_frame;
 
 /// Master VID/PID table covering the common laptop fingerprint
 /// readers (Lenovo / Dell / HP / ASUS business class).
@@ -878,4 +883,173 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/fingerprint", smoke_probe_short_cfg_still_matches);
+}
+
+// ── Non-USB transports (#924) ────────────────────────────────────
+
+/// Bus a fingerprint reader hangs off. USB readers are matched by
+/// VID/PID above; SPI/I2C readers (ultrabook / phone-class parts)
+/// have no descriptors to enumerate, so the board description
+/// (DT/ACPI) names the transport and the driver binds from that.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TransportKind {
+    Usb,
+    Spi,
+    I2c,
+}
+
+/// Board-described non-USB reader attachment.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BusAttachment {
+    pub kind: TransportKind,
+    /// SPI chip-select index, or I2C 7-bit slave address.
+    pub select: u8,
+    /// SPI clock ceiling in Hz (0 for I2C, whose rate is a bus
+    /// property, not a device property).
+    pub max_hz: u32,
+}
+
+/// Why a board-described attachment cannot bind.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AttachmentError {
+    /// USB attachments bind through VID/PID matching, not here.
+    UsbBindsByVidPid,
+    /// I2C address outside the usable 7-bit range (0x08..=0x77;
+    /// the reserved blocks at both ends are not slave addresses).
+    InvalidI2cAddress,
+    /// SPI attachment with no clock ceiling named.
+    MissingSpiClock,
+}
+
+impl BusAttachment {
+    pub fn validate(self) -> Result<Self, AttachmentError> {
+        match self.kind {
+            TransportKind::Usb => Err(AttachmentError::UsbBindsByVidPid),
+            TransportKind::I2c if !(0x08..=0x77).contains(&self.select) => {
+                Err(AttachmentError::InvalidI2cAddress)
+            }
+            TransportKind::Spi if self.max_hz == 0 => Err(AttachmentError::MissingSpiClock),
+            _ => Ok(self),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod transport_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_fingerprint_bus_attachment_validation() -> TestResult {
+        let spi = BusAttachment {
+            kind: TransportKind::Spi,
+            select: 0,
+            max_hz: 8_000_000,
+        };
+        if spi.validate() != Ok(spi) {
+            return TestResult::Fail("valid SPI attachment refused");
+        }
+        let i2c = BusAttachment {
+            kind: TransportKind::I2c,
+            select: 0x2e,
+            max_hz: 0,
+        };
+        if i2c.validate() != Ok(i2c) {
+            return TestResult::Fail("valid I2C attachment refused");
+        }
+        let bad_addr = BusAttachment {
+            select: 0x02,
+            ..i2c
+        };
+        if bad_addr.validate() != Err(AttachmentError::InvalidI2cAddress) {
+            return TestResult::Fail("reserved I2C address accepted");
+        }
+        let no_clock = BusAttachment { max_hz: 0, ..spi };
+        if no_clock.validate() != Err(AttachmentError::MissingSpiClock) {
+            return TestResult::Fail("SPI attachment without clock accepted");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/fingerprint",
+        smoke_fingerprint_bus_attachment_validation
+    );
+}
+
+// ── Non-USB transfer plan (#924) ─────────────────────────────────
+
+/// One bounded bus transaction a future SPI/I2C reader driver
+/// issues: validated attachment, payload length capped so a
+/// corrupt length cannot clock unbounded bytes over a slow bus.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TransferPlan {
+    pub attachment: BusAttachment,
+    pub write_len: usize,
+    pub read_len: usize,
+    /// Effective SPI clock: the attachment ceiling clamped to the
+    /// controller's capability (0 for I2C).
+    pub clock_hz: u32,
+}
+
+/// Largest single fingerprint bus transaction (image chunks are
+/// read in pieces well under this).
+pub const FP_MAX_TRANSFER_BYTES: usize = 4096;
+
+pub fn plan_transfer(
+    attachment: BusAttachment,
+    controller_max_hz: u32,
+    write_len: usize,
+    read_len: usize,
+) -> Option<TransferPlan> {
+    let attachment = attachment.validate().ok()?;
+    if write_len > FP_MAX_TRANSFER_BYTES || read_len > FP_MAX_TRANSFER_BYTES {
+        return None;
+    }
+    if write_len == 0 && read_len == 0 {
+        return None;
+    }
+    let clock_hz = match attachment.kind {
+        TransportKind::Spi => {
+            if controller_max_hz == 0 {
+                return None;
+            }
+            attachment.max_hz.min(controller_max_hz)
+        }
+        _ => 0,
+    };
+    Some(TransferPlan {
+        attachment,
+        write_len,
+        read_len,
+        clock_hz,
+    })
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod fp_transfer_plan_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_fingerprint_transfer_plan() -> TestResult {
+        let spi = BusAttachment {
+            kind: TransportKind::Spi,
+            select: 1,
+            max_hz: 8_000_000,
+        };
+        let Some(plan) = plan_transfer(spi, 4_000_000, 4, 512) else {
+            return TestResult::Fail("fp spi transfer plan refused");
+        };
+        if plan.clock_hz != 4_000_000 || plan.read_len != 512 {
+            return TestResult::Fail("fp spi clock not clamped to controller");
+        }
+        if plan_transfer(spi, 0, 4, 512).is_some()
+            || plan_transfer(spi, 4_000_000, 0, 0).is_some()
+            || plan_transfer(spi, 4_000_000, 0, FP_MAX_TRANSFER_BYTES + 1).is_some()
+        {
+            return TestResult::Fail("fp transfer plan accepted unbounded/empty transfer");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/fingerprint", smoke_fingerprint_transfer_plan);
 }

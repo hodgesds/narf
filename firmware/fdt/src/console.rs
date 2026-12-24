@@ -2,17 +2,22 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! PL011 UARTs in the devicetree: the boot console and every enabled one.
+//! UARTs in the devicetree: the boot console and every enabled PL011.
 //!
 //! The early console has to come up before anything else, so this is a
-//! narrow lookup rather than a driver match: the PL011 that `/chosen`
+//! narrow lookup rather than a driver match: the UART that `/chosen`
 //! `stdout-path` names, the way Linux's `of_alias_scan` reads that property
 //! (a path or an alias, with any `:options` suffix ignored), and failing
-//! that the first enabled `arm,pl011` in the tree. The second step is what
-//! the Raspberry Pi 4 needs: its firmware points `stdout-path` at the mini
-//! UART (`serial1`), which NARF has no driver for, while its PL011
-//! (`uart0`) is enabled and is also the UART QEMU's raspi4b wires to the
-//! first serial port.
+//! that the first enabled `arm,pl011` in the tree. The named node may be
+//! a PL011 or the BCM2835 mini-UART (`brcm,bcm2835-aux-uart`): on a
+//! Raspberry Pi with Bluetooth owning the PL011, firmware points
+//! `stdout-path` at the mini-UART (`serial0`/`serial1` by overlay), and
+//! honouring that is the only console route that reaches the GPIO
+//! header pins the user wired. The PL011 fallback stays for trees that
+//! name nothing usable — QEMU's raspi4b wires the PL011 (`uart0`) to
+//! the first serial port, and its firmware tree still names the
+//! mini-UART, so the named node wins there too and the fallback is
+//! for absent/disabled/untranslatable named nodes only.
 //!
 //! [`pl011_nodes`] is the same walk without the console preference: every
 //! enabled `arm,pl011` in tree order, for the serial driver's registry
@@ -37,6 +42,16 @@ use crate::{compatible_matches, node_status, Status, MAX_PATH_DEPTH};
 /// The `compatible` string a PL011 node has to carry.
 pub const PL011_COMPATIBLE: &str = "arm,pl011";
 
+/// The `compatible` string a BCM2835 mini-UART node has to carry
+/// (Linux `8250_bcm2835aux`'s `of_match` row).
+pub const AUX_UART_COMPATIBLE: &str = "brcm,bcm2835-aux-uart";
+
+/// Smallest mini-UART `reg` window the binding states
+/// (`<0x7e215040 0x40>`); a smaller window cannot hold the BAUD
+/// register at +0x28 the probed driver programs, so the console
+/// lookup refuses it exactly as that probe does.
+const AUX_UART_REG_WINDOW: u64 = 0x40;
+
 /// Longest `stdout-path` or alias value considered.
 const PATH_CAP: usize = 128;
 
@@ -59,25 +74,93 @@ pub struct Pl011Node {
     pub clock: Option<(u32, u32)>,
 }
 
-/// The boot console's PL011: the one `stdout-path` names when that is an
-/// enabled PL011, else the first enabled PL011 in the tree. `None` when
-/// the tree has no usable PL011 or its `reg` does not translate.
-pub fn stdout_pl011_node(blob: &[u8]) -> Option<Pl011Node> {
+/// Which UART family the boot console resolved to.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ConsoleKind {
+    /// `arm,pl011`.
+    Pl011,
+    /// `brcm,bcm2835-aux-uart`, the BCM2835/BCM2711 mini-UART.
+    Bcm2835Aux,
+}
+
+/// The boot console UART, whichever family `stdout-path` named (or
+/// the PL011 fallback picked).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ConsoleNode {
+    /// UART family, selecting the early-console register model.
+    pub kind: ConsoleKind,
+    /// CPU physical base of the register block.
+    pub base: u64,
+    /// Size of the first `reg` window, as the tree states it.
+    pub size: u64,
+    /// Input clock in Hz when the tree states a rate; always `None`
+    /// for the mini-UART, whose aux clock is a clock-controller
+    /// output the tree does not state a rate for — the early
+    /// console preserves the firmware's baud instead of deriving
+    /// a divisor from an invented clock.
+    pub clock_hz: Option<u32>,
+}
+
+/// The boot console: the UART `stdout-path` names when that is an
+/// enabled PL011 or mini-UART, else the first enabled PL011 in the
+/// tree. `None` when neither exists or no `reg` translates. An
+/// unnamed mini-UART is never picked: without `stdout-path` there
+/// is no evidence firmware programmed its baud or muxed its pins,
+/// and the PL011 is the port QEMU wires up.
+pub fn stdout_console_node(blob: &[u8]) -> Option<ConsoleNode> {
     let mut buf = [0u8; PATH_CAP];
-    let n = crate::chosen_stdout_path(blob, &mut buf);
-    let named = core::str::from_utf8(&buf[..n])
+    if let Some(path) = stdout_named_path(blob, &mut buf) {
+        if let Some(node) = pl011_at(blob, path) {
+            return Some(ConsoleNode {
+                kind: ConsoleKind::Pl011,
+                base: node.base,
+                size: node.size,
+                clock_hz: node.clock_hz,
+            });
+        }
+        if let Some(node) = aux_uart_at(blob, path) {
+            return Some(node);
+        }
+    }
+    stdout_pl011_node(blob).map(|node| ConsoleNode {
+        kind: ConsoleKind::Pl011,
+        base: node.base,
+        size: node.size,
+        clock_hz: node.clock_hz,
+    })
+}
+
+/// The path `stdout-path` resolves to (alias expanded, `:options`
+/// stripped), copied into `buf`; `None` when the property is
+/// absent, empty, or names an unknown alias.
+fn stdout_named_path<'a>(blob: &[u8], buf: &'a mut [u8; PATH_CAP]) -> Option<&'a str> {
+    let mut raw = [0u8; PATH_CAP];
+    let n = crate::chosen_stdout_path(blob, &mut raw);
+    let named = core::str::from_utf8(&raw[..n])
         .ok()
         .and_then(|s| s.split(':').next())
-        .filter(|s| !s.is_empty());
-    if let Some(stdout) = named {
-        let mut alias = [0u8; PATH_CAP];
-        let path = if stdout.starts_with('/') {
-            Some(stdout)
-        } else {
-            let m = crate::alias_path(blob, stdout, &mut alias);
-            core::str::from_utf8(&alias[..m]).ok()
-        };
-        if let Some(node) = path.and_then(|p| pl011_at(blob, p)) {
+        .filter(|s| !s.is_empty())?;
+    if named.starts_with('/') {
+        buf[..named.len()].copy_from_slice(named.as_bytes());
+        core::str::from_utf8(&buf[..named.len()]).ok()
+    } else {
+        let m = crate::alias_path(blob, named, buf);
+        core::str::from_utf8(&buf[..m])
+            .ok()
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// The boot console's PL011: the one `stdout-path` names when that is an
+/// enabled PL011, else the first enabled PL011 in the tree. `None` when
+/// the tree has no usable PL011 or its `reg` does not translate. This
+/// stays PL011-only for the serial driver's console identification;
+/// when `stdout-path` names the mini-UART the console is not a PL011
+/// at all and callers must ask [`stdout_console_node`] instead.
+pub fn stdout_pl011_node(blob: &[u8]) -> Option<Pl011Node> {
+    let mut buf = [0u8; PATH_CAP];
+    if let Some(path) = stdout_named_path(blob, &mut buf) {
+        if let Some(node) = pl011_at(blob, path) {
             return Some(node);
         }
     }
@@ -124,15 +207,64 @@ pub fn pl011_nodes(blob: &[u8], out: &mut [Pl011Node]) -> usize {
 /// The PL011 at `path`, if the node exists, is an enabled PL011 and its
 /// first `reg` entry translates.
 fn pl011_at(blob: &[u8], path: &str) -> Option<Pl011Node> {
+    node_at(blob, path, usable_pl011)
+}
+
+/// The mini-UART at `path`, if the node exists, is enabled and its
+/// first `reg` entry translates to a window the binding allows.
+fn aux_uart_at(blob: &[u8], path: &str) -> Option<ConsoleNode> {
+    node_at(blob, path, usable_aux_uart)
+}
+
+fn node_at<T>(
+    blob: &[u8],
+    path: &str,
+    usable: impl Fn(&[u8], crate::PropIter<'_>, crate::Cells, &crate::Translator<'_>) -> Option<T>,
+) -> Option<T> {
     let mut segs = [""; MAX_PATH_DEPTH];
     let n = split_path(path, &mut segs)?;
     let mut out = None;
     walk_with_translation(blob, |p, props, cells, tr| {
         if out.is_none() && p.matches(&segs[..n]) {
-            out = Some(usable_pl011(blob, props, cells, tr));
+            out = Some(usable(blob, props, cells, tr));
         }
     });
     out.flatten()
+}
+
+/// An enabled mini-UART node as a console candidate. No clock rate
+/// is reported (see [`ConsoleNode::clock_hz`]).
+fn usable_aux_uart(
+    _blob: &[u8],
+    props: crate::PropIter<'_>,
+    cells: crate::Cells,
+    tr: &crate::Translator<'_>,
+) -> Option<ConsoleNode> {
+    if node_status(props) != Status::Okay {
+        return None;
+    }
+    let mut compatible = false;
+    let mut reg = None;
+    for (name, value) in props {
+        match name {
+            "compatible" => compatible = compatible_matches(value, AUX_UART_COMPATIBLE),
+            "reg" => reg = Some(value),
+            _ => {}
+        }
+    }
+    if !compatible {
+        return None;
+    }
+    let (base, size) = tr.translate_reg(cells, reg?, 0)?;
+    if size < AUX_UART_REG_WINDOW {
+        return None;
+    }
+    Some(ConsoleNode {
+        kind: ConsoleKind::Bcm2835Aux,
+        base,
+        size,
+        clock_hz: None,
+    })
 }
 
 fn usable_pl011(

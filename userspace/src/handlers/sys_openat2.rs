@@ -228,7 +228,13 @@ pub(crate) fn sys_openat2(ctx: &mut dyn TrapContext) {
     // `current->nameidata`, which is why the resolver can consult it
     // without every frame in between threading it down.
     let dirfd = i64::from(args.arg0 as u32 as i32);
-    with_resolve_scope(task, scope, || openat_path(ctx, dirfd, raw, flags, mode as u32));
+    if !scope.restricts() {
+        openat_path(ctx, dirfd, raw, flags, mode as u32);
+        return;
+    }
+    with_resolve_scope(task, scope, || {
+        openat_path(ctx, dirfd, raw, flags, mode as u32)
+    });
 }
 
 /// A `RESOLVE_IN_ROOT` name as the path below the dirfd it walks to.
@@ -341,6 +347,7 @@ fn build_scope(task: u64, dirfd: u64, resolve: u64, path: &str) -> Result<Resolv
                 host,
                 true,
                 narf_filesystem::PinnedScope::default(),
+                None,
             );
             match resolved {
                 Some(resolved) => {

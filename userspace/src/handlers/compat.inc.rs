@@ -108,9 +108,10 @@ static FS_MOUNTS_TABLE: TaskMapTable<FsMounts> = [const { TaskMapShard::new() };
 /// past a detached root; `active` is the superblock pin, the existing
 /// [`FsMounts`] half, unchanged.
 ///
-/// L2 dual-writes these alongside the string tables; the strings stay
-/// authoritative and the pins are written but not read until L3 cuts
-/// resolution over to them. Refs #3177.
+/// L2 dual-writes these alongside the string tables. `getcwd` and
+/// `/proc/<pid>/{cwd,root}` now render from the pins when they can
+/// answer, with the strings as fallback until L6 deletes them.
+/// Refs #3177.
 #[derive(Clone, Debug)]
 pub struct FsPath {
     /// The directory itself.
@@ -168,11 +169,37 @@ pub(crate) fn mount_active_at(
     task: u64,
     path: &str,
 ) -> Option<alloc::sync::Arc<narf_filesystem::SuperActive>> {
+    mount_reference_at(task, path).map(|(_, _, active)| active)
+}
+
+/// The mount covering the host-absolute `path` in `task`'s mount namespace, or
+/// the one that the walk of a [`CheckedPath`] of the calling task ended on: its
+/// id, whether `path` is the root of it, and its superblock reference.
+pub(crate) fn mount_reference_at(
+    task: u64,
+    path: &str,
+) -> Option<(u64, bool, alloc::sync::Arc<narf_filesystem::SuperActive>)> {
+    if task == current_task_id() {
+        if let Some(place) = checked_path::place_of(path) {
+            return Some(place.mount_reference());
+        }
+    }
     match mount_namespace_of(task) {
         Some(ns) => ns.mount_reference_at(path),
         None => narf_filesystem::registry().mount_reference_at(path),
     }
-    .map(|(_, _, active)| active)
+}
+
+/// Whether the host-absolute `path` is itself a mountpoint in `task`'s
+/// mount namespace — Linux `path_mounted()`: the covering mount is
+/// grafted exactly there, not at an ancestor. `pivot_root`'s
+/// `path_pivot_root` refuses a new root that is not one (`-EINVAL`).
+pub(crate) fn path_is_mountpoint(task: u64, path: &str) -> bool {
+    match mount_namespace_of(task) {
+        Some(ns) => ns.mount_reference_at(path),
+        None => narf_filesystem::registry().mount_reference_at(path),
+    }
+    .is_some_and(|(_, exact, _)| exact)
 }
 
 /// Make `user_abs` (chroot-relative) `task`'s cwd, on the mount `active` —
@@ -245,7 +272,10 @@ pub(crate) fn current_personality() -> u32 {
 /// asked for a fixed layout was randomised anyway and `personality(2)`
 /// reported success for it.
 pub(crate) fn randomize_user_layout() -> bool {
-    narf_memory::kaslr::user_aslr_enabled() && current_personality() & ADDR_NO_RANDOMIZE == 0
+    // Whoever causes a kernel helper has no say in its layout either.
+    let is_wanted = || current_personality() & ADDR_NO_RANDOMIZE == 0;
+    narf_memory::kaslr::user_aslr_enabled()
+        && (crate::umh::walks_as_kernel(current_task_id()) || is_wanted())
 }
 
 /// `arch/x86/kernel/process_64.c::set_personality_64bit`, the SET_PERSONALITY
@@ -444,6 +474,16 @@ pub(crate) fn fs_unshare(task: u64) {
     }
 }
 
+/// `current->fs->users != 1`: another task has the same root and working
+/// directory as `task`, and would go where `task` takes them. Only `task` itself
+/// can change the answer from false to true, by a clone.
+#[cfg(feature = "container")]
+pub(crate) fn fs_shared(task: u64) -> bool {
+    let key = fs_key(task);
+    let guard = FS_USERS.lock();
+    (guard.as_ref()).is_some_and(|users| fs_users(users, key) > 1)
+}
+
 /// Task exit: drop `task`'s use of its fs_struct, and its root/cwd with the
 /// last user (`exit_fs` → `free_fs_struct`).
 fn fs_release(task: u64) {
@@ -499,27 +539,25 @@ pub(crate) fn set_cwd(task: u64, path: &str) {
     ensure_fs_paths(task);
 }
 
-/// Make `active` the mount `task`'s cwd holds, its path unchanged —
-/// `chroot_fs_refs` moving a cwd at the old root onto the new one.
-///
-/// L2 leaves the pin's mount half alone here: the pin still names the
-/// old mount's id and superblock while the string half has moved on.
-/// The dentry half is still the right directory, so nothing read from
-/// the pin is wrong about *where* the cwd is — only about which mount
-/// it is on — and L5 (pivot_root via pins) re-pins the mount half.
-/// Refs #3177.
+/// Move `task`'s cwd onto the directory `pin` of the mount `active`, its path
+/// unchanged — `chroot_fs_refs` moving a cwd at the old root onto the new one.
 pub(crate) fn set_fs_pwd_mount(
     task: u64,
     active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+    pin: Option<(alloc::sync::Arc<narf_filesystem::Dentry>, u64)>,
 ) {
-    set_fs_mount_key(fs_key(task), false, active);
+    let key = fs_key(task);
+    set_fs_mount_key(key, false, active.clone());
+    if let Some((dentry, mount_id)) = pin {
+        set_pwd_pin_key(key, FsPath { dentry, mount_id, active });
+    }
 }
 
 // ── fs_struct pins (Refs #3177) ─────────────────────────────────────
 //
-// L2 dual-writes the pins alongside the string tables; nothing reads
-// them yet. L3 cuts resolution over to `resolve_from_pin`, L6 deletes
-// the string tables outright.
+// L2 dual-writes the pins alongside the string tables; `getcwd` and
+// the proc magic links read them, resolution cuts over in L3, and L6
+// deletes the string tables outright.
 
 /// The pinned cwd of `task`'s fs_struct, if one was installed — the
 /// `pwd` half of Linux's `fs_struct`.
@@ -530,7 +568,137 @@ pub fn pwd_pin(task: u64) -> Option<FsPath> {
 /// The pinned root of `task`'s fs_struct — `None` when the task sees the
 /// initial root (no root pin installed) or has no pin entry at all.
 pub fn root_pin(task: u64) -> Option<FsPath> {
+    if crate::umh::walks_as_kernel(task) {
+        return None;
+    }
     task_map_get(&FS_PATH_TABLE, fs_key(task)).and_then(|paths| paths.root)
+}
+
+/// Rendering one fs pin to a host-absolute path. `Deleted` is the
+/// pin naming a directory (or an ancestor below its mount root) that
+/// has been unlinked — Linux `d_unlinked`; `Unavailable` is the pin
+/// not being renderable at all (its mount is gone from the task's
+/// namespace), which leaves callers on the string fallback.
+pub(crate) enum PinRender {
+    Path(alloc::string::String),
+    Deleted,
+    Unavailable,
+}
+
+fn mount_link_for_task(
+    task: u64,
+    mount_id: u64,
+) -> Option<narf_filesystem::MountLink> {
+    match mount_namespace_of(task) {
+        Some(ns) => ns.mount_by_id(mount_id),
+        None => narf_filesystem::registry().mount_by_id(mount_id),
+    }
+}
+
+pub(crate) fn render_pin_host(task: u64, pin: &FsPath) -> PinRender {
+    if pin.dentry.is_dropped() {
+        return PinRender::Deleted;
+    }
+    let Some(link) = mount_link_for_task(task, pin.mount_id) else {
+        return PinRender::Unavailable;
+    };
+    match render_dentry_dir(&pin.dentry, &link) {
+        Some(host) => PinRender::Path(host),
+        None => PinRender::Deleted,
+    }
+}
+
+/// The reader's root as a host-absolute path, from its root pin when
+/// that renders and from the string table otherwise — the frame
+/// Linux `d_path()` renders proc magic links in.
+fn reader_root_host() -> alloc::string::String {
+    let reader = current_task_id();
+    if let Some(pin) = root_pin(reader) {
+        if let PinRender::Path(host) = render_pin_host(reader, &pin) {
+            return host;
+        }
+    }
+    root_dir_prefix(reader).unwrap_or_else(|| alloc::string::String::from("/"))
+}
+
+/// Compose the host-absolute spelling of a target-root-relative cwd
+/// string under its host-view root string (the string fallback for
+/// the proc links when no pin renders).
+fn compose_host_path(root: &str, cwd: &str) -> alloc::string::String {
+    if cwd == "/" {
+        alloc::string::String::from(root)
+    } else if root == "/" {
+        alloc::string::String::from(cwd)
+    } else {
+        alloc::format!("{}{}", root.trim_end_matches('/'), cwd)
+    }
+}
+
+/// Render a host-absolute target in the reader's root frame, with
+/// Linux's ` (deleted)` suffix for an unlinked directory.
+fn render_proc_link(host: &str, deleted: bool) -> alloc::string::String {
+    let mut rendered = d_path_from_root(host, &reader_root_host());
+    if deleted {
+        rendered.push_str(" (deleted)");
+    }
+    rendered
+}
+
+/// `getcwd` rendered from the pins (Linux `prepend_path(&pwd, &root)`):
+/// the cwd dentry's current path, so a renamed cwd reports its new
+/// name and a removed cwd is `Deleted` even if the same path was
+/// re-created afterwards — the two cases the cwd string cannot
+/// express (#3177). `Unavailable` (no pin, lazy-detached mount, cwd
+/// outside the root pin) leaves the caller on the string funnel.
+pub(crate) enum PinnedCwd {
+    Path(alloc::string::String),
+    Deleted,
+    Unavailable,
+}
+
+pub(crate) fn cwd_from_pin(task: u64) -> PinnedCwd {
+    let Some(pwd) = pwd_pin(task) else {
+        return PinnedCwd::Unavailable;
+    };
+    if pwd.dentry.is_dropped() {
+        return PinnedCwd::Deleted;
+    }
+    let mount_link = |mount_id: u64| mount_link_for_task(task, mount_id);
+    let Some(pwd_link) = mount_link(pwd.mount_id) else {
+        return PinnedCwd::Unavailable;
+    };
+    // `d_path` returning None here means the cwd or an ancestor below
+    // the mount root was dropped: Linux's `d_unlinked(pwd.dentry)`
+    // ENOENT, decided before any length or copy check.
+    let Some(host) = render_dentry_dir(&pwd.dentry, &pwd_link) else {
+        return PinnedCwd::Deleted;
+    };
+    let root_host = match root_pin(task) {
+        None => alloc::string::String::from("/"),
+        Some(root) => {
+            let Some(root_link) = mount_link(root.mount_id) else {
+                return PinnedCwd::Unavailable;
+            };
+            match render_dentry_dir(&root.dentry, &root_link) {
+                Some(rendered) => rendered,
+                None => return PinnedCwd::Unavailable,
+            }
+        }
+    };
+    if root_host == "/" {
+        PinnedCwd::Path(host)
+    } else if host == root_host {
+        PinnedCwd::Path(alloc::string::String::from("/"))
+    } else if let Some(rest) = host
+        .strip_prefix(root_host.as_str())
+        .filter(|rest| rest.starts_with('/'))
+    {
+        PinnedCwd::Path(alloc::string::String::from(rest))
+    } else {
+        // Cwd outside the root pin (pivot/chroot edge): the string
+        // funnel owns that spelling.
+        PinnedCwd::Unavailable
+    }
 }
 
 /// The pin for the registry's initial mount as `task` sees it: the mount
@@ -551,6 +719,22 @@ fn initial_fs_path(task: u64) -> Option<FsPath> {
     };
     let active = mount_active_at(task, "/");
     Some(FsPath { dentry, mount_id, active })
+}
+
+/// `copy_mnt_ns`: the root and the working directory of `task`, which has an
+/// fs_struct of its own, are on the copies in `ns` of the mounts they were on.
+pub(crate) fn move_fs_paths_into_copy(task: u64, ns: &narf_filesystem::MountNamespace) {
+    let key = fs_key(task);
+    let mut shard = FS_PATH_TABLE[task_map_shard(key)].map.lock();
+    let paths = shard.as_mut().and_then(|entries| entries.get_mut(&key));
+    let Some(FsPaths { root, pwd }) = paths else {
+        return;
+    };
+    for pin in root.iter_mut().chain(core::iter::once(pwd)) {
+        if let Some(copy) = ns.copy_of(pin.mount_id) {
+            pin.mount_id = copy;
+        }
+    }
 }
 
 /// Upsert the pwd pin of the fs_struct keyed `key`, preserving the root
@@ -640,47 +824,105 @@ pub(crate) fn path_at_or_under(path: &str, prefix: &str) -> bool {
         || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
 }
 
-/// Is any task's working directory at or under the host-absolute `target`?
-///
-/// Linux counts a task's `fs_struct.pwd` as a reference on the mount it sits
-/// on, which is half of why `umount(2)` answers -EBUSY. `CWD_TABLE` holds
-/// each task's cwd in ITS OWN chroot view, so the target has to be
-/// translated into that view per entry before the comparison — the same
-/// asymmetry [`chroot_path_matches`] exists for. A target outside a task's
-/// root cannot be its cwd at all.
-fn any_task_cwd_under(target: &str) -> bool {
-    CWD_TABLE.iter().any(|shard| {
-        shard.map.lock().as_ref().is_some_and(|m| {
-            m.iter().any(|(&task, cwd)| {
-                let visible = match root_dir_prefix(task) {
-                    Some(prefix) if prefix != "/" => match target.strip_prefix(prefix.as_str()) {
-                        Some("") => "/",
-                        Some(rest) => rest,
-                        None => return false,
-                    },
-                    _ => target,
-                };
-                path_at_or_under(cwd, visible)
-            })
-        })
-    })
+/// Which mount table `table` is, to tell it from the others.
+fn mount_table_key(table: &narf_filesystem::VfsRegistry) -> usize {
+    core::ptr::from_ref(table) as usize
 }
 
-/// Is any task's root directory at or under the host-absolute `target`?
-/// `fs_struct.root` is the other half of the reference `pwd` holds, and
-/// `ROOT_DIR_TABLE` already stores the chroot prefix host-absolute, so this
-/// comparison needs no translation.
-fn any_task_root_under(target: &str) -> bool {
-    if ROOT_DIR_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
-        return false;
+/// The keys of every fs_struct in use, by the mount table
+/// ([`mount_table_key`]) of the tasks that use it.
+fn fs_structs_by_table(
+) -> alloc::collections::BTreeMap<usize, alloc::collections::BTreeSet<u64>> {
+    let table_of = |task: u64| match mount_namespace_of(task) {
+        Some(ns) => mount_table_key(ns.store()),
+        None => mount_table_key(narf_filesystem::registry()),
+    };
+    let mut structs: alloc::collections::BTreeMap<usize, alloc::collections::BTreeSet<u64>> =
+        alloc::collections::BTreeMap::new();
+    let mut used = alloc::collections::BTreeSet::new();
+    for task in crate::task::task_ids() {
+        let key = fs_key(task);
+        used.insert(key);
+        structs.entry(table_of(task)).or_default().insert(key);
     }
-    ROOT_DIR_TABLE.iter().any(|shard| {
-        shard
-            .map
-            .lock()
-            .as_ref()
-            .is_some_and(|m| m.values().any(|root| path_at_or_under(root, target)))
-    })
+    // A task outside the task table has the fs_struct of its own id.
+    let mut others: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    for shard in &CWD_TABLE {
+        others.extend(shard.map.lock().iter().flat_map(|map| map.keys().copied()));
+    }
+    for shard in &ROOT_DIR_TABLE {
+        others.extend(shard.map.lock().iter().flat_map(|map| map.keys().copied()));
+    }
+    for key in others {
+        if !used.contains(&key) {
+            structs.entry(table_of(key)).or_default().insert(key);
+        }
+    }
+    structs
+}
+
+/// The root directories, where they are not `/`, of the tasks in the mount
+/// namespace with each of `tables` — see
+/// [`narf_filesystem::propagation::install_task_root_hook`].
+pub fn task_roots_in(
+    tables: &[&narf_filesystem::VfsRegistry],
+) -> alloc::vec::Vec<alloc::collections::BTreeSet<alloc::string::String>> {
+    if ROOT_DIR_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return alloc::vec![alloc::collections::BTreeSet::new(); tables.len()];
+    }
+    let structs = fs_structs_by_table();
+    let roots_of = |table: &&narf_filesystem::VfsRegistry| {
+        let keys = structs.get(&mount_table_key(table)).into_iter().flatten();
+        keys.filter_map(|&key| root_dir_key_prefix(key))
+            .map(|root| alloc::string::String::from(root.trim_end_matches('/')))
+            .collect()
+    };
+    tables.iter().map(roots_of).collect()
+}
+
+/// The mounts of `table` that the cwds and roots of the fs_structs `keys` are
+/// on, those of the tasks in its namespace. `fs_struct.pwd` and
+/// `fs_struct.root` are each a reference on a mount, which is half of why
+/// `umount(2)` answers -EBUSY.
+///
+/// The pins say which mount each was opened on: the path is not enough, as a
+/// task on a mount stacked on this one, or beneath it, has the same path.
+///
+/// LINUX-GAP: a pin names a mount of the table the task was in when it was
+/// taken, so once that mount was detached, the mount that the path reaches
+/// counts instead.
+fn task_dir_mounts(
+    table: &narf_filesystem::VfsRegistry,
+    keys: Option<&alloc::collections::BTreeSet<u64>>,
+) -> alloc::collections::BTreeSet<u64> {
+    let mounts = table.mount_ids();
+    let mut used = alloc::collections::BTreeSet::new();
+    for &key in keys.into_iter().flatten() {
+        let pins = task_map_get(&FS_PATH_TABLE, key);
+        let mut hold = |pin: Option<u64>, path: &str| {
+            let path = path.trim_end_matches('/');
+            let reached = || table.mount_id_at(if path.is_empty() { "/" } else { path });
+            used.extend(pin.filter(|id| mounts.contains(id)).or_else(reached));
+        };
+        let root = root_dir_key_prefix(key).unwrap_or_default();
+        let root = root.trim_end_matches('/');
+        let root_pin = pins.as_ref().and_then(|paths| paths.root.as_ref());
+        hold(root_pin.map(|pin| pin.mount_id), root);
+        let cwd = task_map_get(&CWD_TABLE, key).unwrap_or_default();
+        let pwd_pin = pins.as_ref().map(|paths| paths.pwd.mount_id);
+        hold(pwd_pin, &alloc::format!("{root}{cwd}"));
+    }
+    used
+}
+
+/// Is the mount `id`, of a table where `used` are the mounts tasks have their
+/// cwd or root on ([`task_dir_mounts`]), one of them?
+fn is_task_dir_mount(
+    table: &narf_filesystem::VfsRegistry,
+    used: &alloc::collections::BTreeSet<u64>,
+    id: u64,
+) -> bool {
+    table.mount_aliases(id).iter().any(|id| used.contains(id))
 }
 
 /// Compare a host-view normalized path with one path in the task's chroot
@@ -828,7 +1070,7 @@ impl PinnedResolved {
 fn render_pinned(walk: &narf_filesystem::PinnedWalk) -> Option<alloc::string::String> {
     let mut host = render_dentry_dir(&walk.dir, &walk.mount)?;
     match &walk.target {
-        Some(narf_filesystem::PinnedTarget::Leaf { name })
+        Some(narf_filesystem::PinnedTarget::Leaf { name, .. })
         | Some(narf_filesystem::PinnedTarget::MagicLink { name })
         | Some(narf_filesystem::PinnedTarget::ExeLink { name }) => {
             push_host_component(&mut host, name);
@@ -901,6 +1143,7 @@ fn pinned_scope_from(
         no_xdev: sc.no_xdev,
         xdev_mount: sc.xdev_mount,
         no_magiclinks: sc.no_magiclinks,
+        no_jumps: sc.no_xdev || sc.is_scoped(),
         // Set by the scoped walk that starts at the scope root; the other
         // walks are not bounded by it.
         beneath: false,
@@ -918,6 +1161,7 @@ fn run_pinned_walk(
     rel: &str,
     follow_final: bool,
     scope: narf_filesystem::PinnedScope,
+    mut search: Option<&mut narf_filesystem::PinnedSearch>,
 ) -> Option<PinnedResolved> {
     let (start_link, root_link) = match current_mount_namespace() {
         Some(ns) => (
@@ -942,7 +1186,13 @@ fn run_pinned_walk(
     };
     let walk = match current_mount_namespace() {
         Some(ns) => poll_blocking(narf_filesystem::resolve_pinned_async(
-            start_pin, root_pin, rel, follow_final, scope, &*ns,
+            start_pin,
+            root_pin,
+            rel,
+            follow_final,
+            scope,
+            &*ns,
+            search.as_deref_mut(),
         )),
         None => poll_blocking(narf_filesystem::resolve_pinned_async(
             start_pin,
@@ -951,10 +1201,14 @@ fn run_pinned_walk(
             follow_final,
             scope,
             narf_filesystem::registry(),
+            search.as_deref_mut(),
         )),
     }
     .and_then(Result::ok)?;
     let host_path = render_pinned(&walk)?;
+    if let Some(search) = search.filter(|search| search.arrived() && walk.remaining.is_empty()) {
+        search.end_skip(walked_to(&walk, &host_path));
+    }
     let fully_resolved = walk.remaining.is_empty()
         && matches!(
             walk.target,
@@ -973,6 +1227,22 @@ fn run_pinned_walk(
     })
 }
 
+/// The directory or file a finished walk to `host_path` stands on.
+fn walked_to(
+    walk: &narf_filesystem::PinnedWalk,
+    host_path: &str,
+) -> Option<narf_filesystem::HeldInode> {
+    use narf_filesystem::{HeldInode, PinnedTarget};
+    match &walk.target {
+        Some(PinnedTarget::Directory) => walk.dir.directory().map(HeldInode::Dir),
+        // By path: a file may be mounted on the name.
+        Some(PinnedTarget::Leaf { .. }) => {
+            resolve_file_absolute_ext(host_path, false).map(HeldInode::of_file)
+        }
+        _ => None,
+    }
+}
+
 /// Walk a host-absolute path: the entry point for paths that are already
 /// in host coordinates (fd paths, the symlink expander's input, a
 /// magic-link jump target).
@@ -989,11 +1259,15 @@ fn run_pinned_walk(
 /// never down from the global root through the chroot's own mountpoint.
 /// Only a path outside the root — a descriptor opened before the chroot —
 /// starts at the global root.
+///
+/// `search` collects the directories searched; where it starts at something
+/// held, the way there was counted along `host_path`.
 fn resolve_host_pinned(
     task: u64,
     host_path: &str,
     follow_final: bool,
     scope: narf_filesystem::PinnedScope,
+    mut search: Option<&mut narf_filesystem::PinnedSearch>,
 ) -> Option<PinnedResolved> {
     let root = root_pin(task);
     if let Some(root) = &root {
@@ -1002,14 +1276,45 @@ fn resolve_host_pinned(
         if root_dir_prefix(task).is_some() {
             if let Some(visible) = visible_path_of(task, host_path) {
                 let rel = visible.trim_start_matches('/');
-                return run_pinned_walk(root.clone(), root.clone(), rel, follow_final, scope);
+                exempt_below(search.as_deref_mut(), host_path, rel);
+                return run_pinned_walk(
+                    root.clone(),
+                    root.clone(),
+                    rel,
+                    follow_final,
+                    scope,
+                    search,
+                );
             }
         }
     }
     let start = initial_fs_path(task)?;
     let bound = root.unwrap_or_else(|| start.clone());
     let rel = host_path.trim_start_matches('/');
-    run_pinned_walk(start, bound, rel, follow_final, scope)
+    run_pinned_walk(start, bound, rel, follow_final, scope, search)
+}
+
+fn path_components(path: &str) -> usize {
+    path.split('/').filter(|comp| !comp.is_empty()).count()
+}
+
+/// `search` was counted along `path`, and the walk goes along `rel`, the end
+/// of it: what comes before is not walked.
+fn exempt_below(search: Option<&mut narf_filesystem::PinnedSearch>, path: &str, rel: &str) {
+    if let Some(search) = search {
+        search.walk_starts_below(path_components(path).saturating_sub(path_components(rel)));
+    }
+}
+
+/// The descriptor that the link `name` in the directory `dir` stands for, if
+/// that is the `fd` directory of a task: `(owning task, N)`. By the directory
+/// and not by its path, as a procfs may be mounted anywhere.
+fn proc_fd_link_in(dir: &narf_filesystem::Dentry, name: &str) -> Option<(u64, u32)> {
+    let dir = dir.directory()?;
+    let fds = dir
+        .as_any()?
+        .downcast_ref::<narf_filesystem::procfs::pid_ext::ProcFdDir>()?;
+    Some((proc_pid_to_tid(fds.thread()), name.parse().ok()?))
 }
 
 /// The jump half of a proc-fd magic link the pinned walk stopped at:
@@ -1019,61 +1324,90 @@ fn resolve_host_pinned(
 /// name to walk to — a pipe, socket or anonymous descriptor — or the
 /// link cannot be spelled in the caller's view, in which case the caller
 /// falls back to the rendered link path itself.
+///
+/// The way may lead through further links of that kind, which are followed as
+/// well, up to [`SYMLOOP_MAX`] of them: then the walk ends with `SymlinkLoop`.
+///
+/// `creds` are the ids the walk goes by, which may not be enough to follow the
+/// link of another process.
 fn jump_magic_link(
     task: u64,
     resolved: &PinnedResolved,
     follow_final: bool,
     scope: narf_filesystem::PinnedScope,
-    depth: u32,
+    mut search: Option<&mut narf_filesystem::PinnedSearch>,
+    creds: PtraceCreds,
 ) -> Option<PinnedResolved> {
-    let PinnedResolved {
-        dir,
-        mount,
-        target,
-        remaining,
-        ..
-    } = resolved;
-    let name = match target {
-        Some(narf_filesystem::PinnedTarget::MagicLink { name }) => name,
-        _ => return None,
-    };
-    let mut host_link = render_dentry_dir(dir, mount)?;
-    push_host_component(&mut host_link, name);
-    let visible = visible_path_of(task, &host_link)?;
-    let target_path = match proc_fd_landing(task, visible) {
-        Some(ProcFdLanding::Path(path)) => path,
-        // A pathless descriptor, or no such descriptor: no jump.
-        _ => return None,
-    };
-    let mut jumped = target_path;
-    for comp in remaining {
-        push_host_component(&mut jumped, comp);
+    let mut jump = magic_link_jump(task, resolved, follow_final, search.as_deref_mut(), creds)?;
+    let mut jumps = 1;
+    // Not by recursion: who calls decides how many there are.
+    loop {
+        let (path, follow) = jump;
+        let mut next = resolve_host_pinned(task, &path, follow, scope, search.as_deref_mut())?;
+        let Some(further) = magic_link_jump(task, &next, follow, search.as_deref_mut(), creds)
+        else {
+            return Some(next);
+        };
+        if jumps == SYMLOOP_MAX {
+            next.target = None;
+            next.error = Some(narf_filesystem::FsError::SymlinkLoop);
+            return Some(next);
+        }
+        jump = further;
+        jumps += 1;
     }
-    resolve_host_pinned_depth(task, &jumped, follow_final, scope, depth)
 }
 
-/// [`resolve_host_pinned`] with a magic-jump depth budget, so a chain
-/// of fd links (a directory fd opened on `/proc/self/fd/N`) cannot
-/// recurse without bound. Mirrors the old string expander's jump cap.
-fn resolve_host_pinned_depth(
+/// Where the magic link that `resolved` ended at leads, with what comes after
+/// it, in host coordinates, and whether the last component of that is to be
+/// followed. `None` if it ended at none, or at one of a file without a path.
+fn magic_link_jump(
+    task: u64,
+    resolved: &PinnedResolved,
+    follow_final: bool,
+    search: Option<&mut narf_filesystem::PinnedSearch>,
+    creds: PtraceCreds,
+) -> Option<(alloc::string::String, bool)> {
+    let Some(narf_filesystem::PinnedTarget::MagicLink { name }) = &resolved.target else {
+        return None;
+    };
+    let (owner, n) = proc_fd_link_in(&resolved.dir, name)?;
+    // `proc_pid_get_link`: `proc_fd_access_allowed`.
+    if !may_follow_proc_fd(task, owner, creds) {
+        if let Some(search) = search {
+            search.refused = true;
+        }
+        return None;
+    }
+    let Some(ProcFdLanding::Path(mut path)) = open_file_landing(owner, n) else {
+        return None;
+    };
+    // Linux lands on the file; only what follows the link is walked.
+    if let Some(search) = search {
+        if let Some(held) = fd_inode(owner, n) {
+            search.start_at(path_components(&path), held);
+        }
+    }
+    for comp in &resolved.remaining {
+        push_host_component(&mut path, comp);
+    }
+    // `nd_jump_link` lands on the file, which may be a symlink opened with
+    // `O_PATH | O_NOFOLLOW`.
+    Some((path, follow_final && !resolved.remaining.is_empty()))
+}
+
+/// [`resolve_host_pinned`], and on through the magic links on the way.
+fn resolve_host_through_links(
     task: u64,
     host_path: &str,
     follow_final: bool,
     scope: narf_filesystem::PinnedScope,
-    depth: u32,
+    mut search: Option<&mut narf_filesystem::PinnedSearch>,
+    creds: PtraceCreds,
 ) -> Option<PinnedResolved> {
-    if depth >= SYMLOOP_MAX as u32 {
-        return None;
-    }
-    let resolved = resolve_host_pinned(task, host_path, follow_final, scope)?;
-    if matches!(
-        resolved.target,
-        Some(narf_filesystem::PinnedTarget::MagicLink { .. })
-    ) {
-        return jump_magic_link(task, &resolved, follow_final, scope, depth + 1)
-            .or(Some(resolved));
-    }
-    Some(resolved)
+    let resolved =
+        resolve_host_pinned(task, host_path, follow_final, scope, search.as_deref_mut())?;
+    jump_magic_link(task, &resolved, follow_final, scope, search, creds).or(Some(resolved))
 }
 
 /// Resolve a user-view path through the pinned walk: relative paths
@@ -1087,18 +1421,16 @@ pub(crate) fn resolve_from_pin_dentry(
     path: &str,
     follow_final: bool,
 ) -> Option<PinnedResolved> {
-    resolve_from_pin_dentry_depth(task, path, follow_final, 0)
+    resolve_from_pin_through_links(task, path, follow_final, None, PtraceCreds::Fs)
 }
 
-fn resolve_from_pin_dentry_depth(
+fn resolve_from_pin_through_links(
     task: u64,
     path: &str,
     follow_final: bool,
-    depth: u32,
+    mut search: Option<&mut narf_filesystem::PinnedSearch>,
+    creds: PtraceCreds,
 ) -> Option<PinnedResolved> {
-    if depth >= SYMLOOP_MAX as u32 {
-        return None;
-    }
     let scope = current_resolve_scope();
     let walker_scope = pinned_scope_from(&scope, false);
     let root_pin = root_pin(task).or_else(|| initial_fs_path(task))?;
@@ -1156,15 +1488,16 @@ fn resolve_from_pin_dentry_depth(
     } else {
         path.trim_start_matches('/')
     };
-    let resolved = run_pinned_walk(start_pin, bound_pin, rel, follow_final, walker_scope)?;
-    if matches!(
-        resolved.target,
-        Some(narf_filesystem::PinnedTarget::MagicLink { .. })
-    ) {
-        return jump_magic_link(task, &resolved, follow_final, walker_scope, depth + 1)
-            .or(Some(resolved));
-    }
-    Some(resolved)
+    exempt_below(search.as_deref_mut(), path, rel);
+    let resolved = run_pinned_walk(
+        start_pin,
+        bound_pin,
+        rel,
+        follow_final,
+        walker_scope,
+        search.as_deref_mut(),
+    )?;
+    jump_magic_link(task, &resolved, follow_final, walker_scope, search, creds).or(Some(resolved))
 }
 
 /// The pinned funnel: every syscall path resolution goes through here
@@ -1192,6 +1525,246 @@ pub(crate) fn resolve_from_pin(task: u64, path: &str) -> alloc::string::String {
         // mount): the string funnel is the only answer.
         None => resolve_cwd_path(task, path),
     }
+}
+
+/// Where a walk starts when that is an object the caller holds (`dirfd`, or
+/// the file a magic link jumps to) and the path only spells the way to it.
+/// The default is a walk from the root or the working directory.
+#[derive(Clone, Default)]
+pub(crate) struct WalkStart {
+    /// The length of the part of the path that spells the way.
+    len: usize,
+    held: Option<narf_filesystem::HeldInode>,
+}
+
+impl WalkStart {
+    /// `path` as a whole spells the way to `held`.
+    fn at(path: &str, held: Option<narf_filesystem::HeldInode>) -> Self {
+        Self {
+            len: path.len(),
+            held,
+        }
+    }
+
+    /// `LOOKUP_EMPTY`: the working directory itself, for the path `.`, which
+    /// would be searched for a dot that somebody wrote.
+    fn cwd(task: u64) -> Self {
+        let dir = pwd_pin(task).and_then(|pwd| pwd.dentry.directory());
+        Self::at(".", dir.map(narf_filesystem::HeldInode::Dir))
+    }
+}
+
+/// The inode descriptor `n` of `owner` is open on.
+fn fd_inode(owner: u64, n: u32) -> Option<narf_filesystem::HeldInode> {
+    let ops = fd::with_table(owner, |table| Some(table.get(n)?.ops.clone())).flatten()?;
+    Some(narf_filesystem::HeldInode::of_file(ops))
+}
+
+/// The directory `/proc/<tid>/{root,cwd}` jumps to, by outer tid, or the file
+/// `exe` does.
+fn proc_link_inode(
+    tid: u64,
+    field: narf_filesystem::procfs::pid_ext::PidExtField,
+) -> Option<narf_filesystem::HeldInode> {
+    use narf_filesystem::procfs::pid_ext::PidExtField;
+    let task = proc_pid_to_tid(tid);
+    let dir = match field {
+        PidExtField::Root => root_pin(task).or_else(|| initial_fs_path(task))?,
+        PidExtField::Cwd => pwd_pin(task)?,
+        PidExtField::Exe => {
+            let exe = proc_exe_file(tid)?;
+            return Some(narf_filesystem::HeldInode::of_file(exe.ops));
+        }
+        _ => return None,
+    };
+    dir.dentry.directory().map(narf_filesystem::HeldInode::Dir)
+}
+
+/// An empty record for a walk, which starts after the first `components` when
+/// they do lead to `held`.
+fn new_search(
+    components: usize,
+    held: Option<narf_filesystem::HeldInode>,
+) -> narf_filesystem::PinnedSearch {
+    let mut search = narf_filesystem::PinnedSearch::new(proc_link_inode);
+    if let Some(held) = held {
+        search.start_at(components, held);
+    }
+    search
+}
+
+/// What [`walk_from_pin_searchable`] finds.
+type SearchedWalk = (
+    alloc::string::String,
+    narf_filesystem::PinnedSearch,
+    Option<PinnedResolved>,
+);
+
+/// [`resolve_from_pin`] with `link_path_walk`'s `may_lookup` on every
+/// directory of the walk, links it goes through included: `-EACCES` when
+/// `creds` may not search one. [`walk_path`] is what the syscalls call.
+///
+/// Linux does not walk to where `start` is, so nothing above that is checked.
+///
+/// Also returns the record for a second walk along the resolved path, which
+/// starts where this one ended, and how the walk ended. That is `None` when
+/// there is no dentry to start from, and the path was put together by name.
+fn walk_from_pin_searchable(
+    task: u64,
+    path: &str,
+    start: WalkStart,
+    creds: PtraceCreds,
+) -> Result<SearchedWalk, i64> {
+    let base = path.get(..start.len).unwrap_or("");
+    if let Some(host) = path.strip_prefix(HOST_ANCHORED) {
+        let base = base.trim_start_matches(HOST_ANCHORED);
+        let mut search = new_search(path_components(base), start.held.clone());
+        let scope = Default::default();
+        let search_ref = Some(&mut search);
+        // A scope is for the second walk to enforce, which has to meet the links.
+        let scoped = current_resolve_scope().is_some();
+        let resolved = if scoped {
+            resolve_host_pinned(task, host, false, scope, search_ref)
+        } else {
+            resolve_host_through_links(task, host, false, scope, search_ref, creds)
+        };
+        let Some(resolved) = resolved else {
+            return search_by_name(task, path, start, false, creds);
+        };
+        may_search_all(task, &mut search, creds)?;
+        if scoped {
+            let next = new_search(path_components(base), start.held);
+            let way = if path_has_dotdot(host) {
+                alloc::string::String::from(host)
+            } else {
+                normalize_abs(host)
+            };
+            return Ok((way, next, Some(resolved)));
+        }
+        let next = search_after(&resolved);
+        return Ok((resolved.host_path.clone(), next, Some(resolved)));
+    }
+    let mut search = new_search(path_components(base), start.held.clone());
+    let resolved = resolve_from_pin_through_links(task, path, false, Some(&mut search), creds);
+    if let Some(resolved) = resolved {
+        may_search_all(task, &mut search, creds)?;
+        let next = search_after(&resolved);
+        return Ok((resolved.host_path.clone(), next, Some(resolved)));
+    }
+    search_by_name(task, path, start, false, creds)
+}
+
+fn path_has_dotdot(path: &str) -> bool {
+    path.split('/').any(|comp| comp == "..")
+}
+
+/// The record for a walk along the path `resolved` was rendered to: its
+/// directory was reached and checked.
+fn search_after(resolved: &PinnedResolved) -> narf_filesystem::PinnedSearch {
+    let leaf = !matches!(
+        resolved.target,
+        None | Some(narf_filesystem::PinnedTarget::Directory)
+    );
+    let below = resolved.remaining.len() + usize::from(leaf);
+    new_search(
+        path_components(&resolved.host_path).saturating_sub(below),
+        resolved.dir.directory().map(narf_filesystem::HeldInode::Dir),
+    )
+}
+
+/// The rest of [`walk_from_pin_searchable`] when the way to where the walk
+/// ended cannot be told from its dentries: the dcache let go of a directory above
+/// the working directory, or the mount that the walk starts on was unmounted.
+///
+/// `path` is walked from the root then, by the name that the working directory
+/// has. Linux would start in that directory, so nothing above it is checked, if
+/// that is where the name leads.
+fn search_by_name(
+    task: u64,
+    path: &str,
+    start: WalkStart,
+    follow_final: bool,
+    creds: PtraceCreds,
+) -> Result<SearchedWalk, i64> {
+    let base = path.get(..start.len).unwrap_or("");
+    // `..` is left for the walk: it searches the directory that it leads out of.
+    let (spelled, components, held) = if let Some(host) = path.strip_prefix(HOST_ANCHORED) {
+        let base = base.trim_start_matches(HOST_ANCHORED);
+        (alloc::string::String::from(host), path_components(base), start.held)
+    } else if path.starts_with('/') {
+        (apply_chroot(path), path_components(&apply_chroot(base)), start.held)
+    } else {
+        let cwd = apply_chroot(&cwd_of(task));
+        let held = start.held.or_else(|| {
+            let pwd = pwd_pin(task)?.dentry.directory()?;
+            Some(narf_filesystem::HeldInode::Dir(pwd))
+        });
+        let components = path_components(&cwd) + path_components(base);
+        (alloc::format!("{}/{path}", cwd.trim_end_matches('/')), components, held)
+    };
+    // A root that is known by its name alone does not stop the walk of a `..`.
+    let is_bound = root_pin(task).is_some() || root_dir_prefix(task).is_none_or(|root| root == "/");
+    let spelled = if is_bound || !path_has_dotdot(&spelled) {
+        spelled
+    } else {
+        resolve_cwd_path(task, path)
+    };
+    let scope = pinned_scope_from(&current_resolve_scope(), false);
+    let mut search = new_search(components, held);
+    let walked = resolve_host_through_links(
+        task,
+        &spelled,
+        follow_final,
+        scope,
+        Some(&mut search),
+        creds,
+    );
+    if let Some(walked) = walked {
+        may_search_all(task, &mut search, creds)?;
+        let next = search_after(&walked);
+        return Ok((walked.host_path.clone(), next, Some(walked)));
+    }
+    let host = resolve_cwd_path(task, path);
+    let above_root = path_components(&resolve_cwd_path(task, "/"));
+    path_searchable_below(&host, above_root, task, creds).map_err(|error| -copy_fs_errno(error))?;
+    Ok((host, new_search(0, None), None))
+}
+
+/// `may_lookup` on each directory a walk searched.
+fn may_search_all(
+    task: u64,
+    search: &mut narf_filesystem::PinnedSearch,
+    creds: PtraceCreds,
+) -> Result<(), i64> {
+    // A walk that stopped on the way to where it was to start.
+    search.end_skip(None);
+    for dentry in &search.dirs {
+        // A mountpoint that exists in the mount table alone has no inode.
+        if let Some(dir) = dentry.directory() {
+            dir_permitted(&*dir, task, MAY_SEARCH, creds).map_err(|error| -copy_fs_errno(error))?;
+        }
+    }
+    if search.refused {
+        return Err(-EACCES);
+    }
+    Ok(())
+}
+
+/// The walk of `chdir` and `chroot`: [`resolve_from_pin_dentry`], with every
+/// directory on the way searched.
+pub(crate) fn resolve_dir_from_pin_searchable(
+    task: u64,
+    path: &str,
+) -> Result<Option<PinnedResolved>, i64> {
+    let creds = PtraceCreds::Fs;
+    let mut search = new_search(0, None);
+    let resolved = resolve_from_pin_through_links(task, path, true, Some(&mut search), creds);
+    may_search_all(task, &mut search, creds)?;
+    if resolved.is_some() {
+        return Ok(resolved);
+    }
+    let (_, _, walked) = search_by_name(task, path, WalkStart::default(), true, creds)?;
+    Ok(walked)
 }
 
 /// The user-view half of [`resolve_from_pin`]: the resolved path as the
@@ -1288,6 +1861,11 @@ pub(crate) struct ResolveScope {
 }
 
 impl ResolveScope {
+    /// Whether a walk under it differs from any other.
+    pub(crate) fn restricts(&self) -> bool {
+        self.no_symlinks || self.no_magiclinks || self.no_xdev || self.is_scoped()
+    }
+
     fn is_scoped(&self) -> bool {
         self.beneath || self.in_root
     }
@@ -1417,6 +1995,11 @@ fn resolve_vfs_symlink_path_fast(
     let mut current_dir = root.directory()?;
     for (index, component) in components.iter().enumerate() {
         let is_final = index + 1 == components.len();
+        // Not searchable: nothing to expand, and the caller's own walk says
+        // why.
+        if !current_dir.admits_caller() {
+            return Some(alloc::string::String::from(expanded));
+        }
 
         // NOFOLLOW single-component lookup: `lookup_async` returns the raw
         // node so a symlink is SEEN, not followed. `resolve_async_nofollow`
@@ -1487,6 +2070,9 @@ fn resolve_vfs_symlink_path_fast(
 enum FastCreateResolution {
     Existing {
         node: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+        /// The directory `node` was found in, for the open's
+        /// `DirOps::check_open_child`.
+        parent: alloc::sync::Arc<dyn narf_filesystem::DirOps>,
         mount_id: u64,
     },
     Missing {
@@ -1521,17 +2107,21 @@ fn resolve_create_fast(expanded: &str) -> Option<FastCreateResolution> {
         .filter(|component| !component.is_empty())
         .collect();
     let (leaf, parents) = components.split_last()?;
-    let parent_rel = if parents.is_empty() {
-        alloc::string::String::new()
+    let (parent, mount_id) = if let Some(place) = checked_path::parent_place_of(expanded) {
+        let (dir, _) = place.parent()?;
+        (dir, place.walked_mount_id())
     } else {
-        parents.join("/")
+        let parent_rel = parents.join("/");
+        let parent = poll_blocking(narf_filesystem::resolve_directory_dentry_async(
+            root,
+            &parent_rel,
+        ))
+        .and_then(Result::ok)?;
+        (parent.directory()?, mount_id)
     };
-    let parent_dentry = poll_blocking(narf_filesystem::resolve_directory_dentry_async(
-        root,
-        &parent_rel,
-    ))
-    .and_then(Result::ok)?;
-    let parent = parent_dentry.directory()?;
+    if !parent.admits_caller() {
+        return None;
+    }
 
     let resolved = if let Some(node) = parent.lookup(leaf) {
         Some(Ok(node))
@@ -1546,7 +2136,11 @@ fn resolve_create_fast(expanded: &str) -> Option<FastCreateResolution> {
             if node.stat().mode.file_type == narf_filesystem::FileType::Symlink {
                 return None;
             }
-            return Some(FastCreateResolution::Existing { node, mount_id });
+            return Some(FastCreateResolution::Existing {
+                node,
+                parent,
+                mount_id,
+            });
         }
         Some(Err(narf_filesystem::FsError::NotFound)) => {}
         _ => return None,
@@ -1568,91 +2162,6 @@ fn resolve_create_fast(expanded: &str) -> Option<FastCreateResolution> {
     })
 }
 
-/// Resolve an exec image in one forward VFS walk and retain the leaf.
-///
-/// `read_exec` used to pay for two walks of the same path: the scoped
-/// symlink expansion (`resolve_vfs_symlink_path_scoped`, which walks
-/// every component to prove none needs expanding) and then
-/// `current_resolve_absolute` + `resolve_async_dentry`, which walks the
-/// same components again to open the file. Linux's `do_open_execat`
-/// does one `link_path_walk`. This is the same single-walk shape as
-/// `resolve_create_fast` for open: when the path stays in one mount and
-/// contains no symlink, the fast walk already holds the final node's
-/// `FileOps`, so `read_exec` can open it without a second walk.
-///
-/// Returns `None` — deliberately conservative — for anything the single
-/// walk cannot prove: a symlink anywhere on the path (the slow walk
-/// expands it), a mount crossing, a lookup failure, a dir-only leaf, a
-/// path that is a mount root, or an active resolve scope
-/// (`RESOLVE_BENEATH` / `RESOLVE_IN_ROOT` / `RESOLVE_NO_XDEV`), whose
-/// enforcement lives in the scoped resolver. `None` takes the existing
-/// two-walk path with all of its semantics, including its errnos.
-fn resolve_exec_fast(
-    path: &str,
-) -> Option<(
-    alloc::string::String,
-    alloc::sync::Arc<dyn narf_filesystem::FileOps>,
-    u64,
-)> {
-    // A scoped resolution may forbid symlinks, magic links, or leaving
-    // the starting mount; the fast walk enforces none of that, so any
-    // scope at all defers to the scoped resolver.
-    if current_resolve_scope().is_some() {
-        return None;
-    }
-    let expanded = normalize_abs(path);
-    let (root, rel, mount_id) = current_single_mount_root(&expanded)?;
-    let components: alloc::vec::Vec<&str> = rel
-        .split('/')
-        .filter(|component| !component.is_empty())
-        .collect();
-    if components.is_empty() {
-        return None;
-    }
-    let mut current_dir = root.directory()?;
-    for (index, component) in components.iter().enumerate() {
-        let is_final = index + 1 == components.len();
-        // NOFOLLOW single-component lookup: `lookup_async` returns the raw
-        // node so a symlink is SEEN, not followed — the same primitive the
-        // scoped fast walk uses.
-        let node = poll_blocking(current_dir.lookup_async(component)).and_then(|r| r.ok());
-        let Some(node) = node else {
-            // Not a file-shaped node. It may be a dir-only child (e.g.
-            // `/dev/pts`): descend if we can. Anything else is a miss or
-            // a non-traversable component — the slow walk reports it.
-            if is_final {
-                return None;
-            }
-            match poll_blocking(current_dir.lookup_dir_async(component)).and_then(|r| r.ok()) {
-                Some(next) => {
-                    current_dir = next;
-                    continue;
-                }
-                None => return None,
-            }
-        };
-        // Any symlink at all defers to the slow walk, which expands it
-        // (and enforces ELOOP / scope refusals) — the fast walk never
-        // rewrites a path.
-        if node.stat().mode.file_type == narf_filesystem::FileType::Symlink {
-            return None;
-        }
-        if is_final {
-            return Some((expanded, node, mount_id));
-        }
-        // Intermediate component: it must be a real directory to keep
-        // walking; anything else is the slow walk's error to report.
-        if node.stat().mode.file_type != narf_filesystem::FileType::Dir {
-            return None;
-        }
-        match poll_blocking(current_dir.lookup_dir_async(component)).and_then(|r| r.ok()) {
-            Some(next) => current_dir = next,
-            None => return None,
-        }
-    }
-    None
-}
-
 /// Expand symlinks component-by-component through the current task's mount
 /// table. This supplies the VFS boundary that a filesystem-local resolver
 /// cannot cross after an absolute symlink target.
@@ -1666,36 +2175,34 @@ pub(crate) fn resolve_vfs_symlink_path(
     path: &str,
     follow_final: bool,
 ) -> Option<alloc::string::String> {
-    // The unscoped callers — chdir, mount, file_attr — keep the shape they
-    // had. A per-mount `MNT_NOSYMFOLLOW` still applies to them, because it
-    // is a property of the mount and not of the call; a refusal reaches
-    // them as `None`, which is the "could not resolve" they already handle.
-    resolve_vfs_symlink_path_scoped(path, follow_final).ok()
+    // A per-mount `MNT_NOSYMFOLLOW` applies here too, because it is a
+    // property of the mount and not of the call; a refusal reaches the caller
+    // as `None`, "could not resolve".
+    //
+    // Nothing on the way is checked: a path that a caller of the kernel names
+    // goes through [`walk_path`].
+    resolve_vfs_symlink_path_impl(path, follow_final, false, None, PtraceCreds::Fs)
+        .ok()
+        .map(|(resolved, _)| resolved)
 }
 
-/// [`resolve_vfs_symlink_path`] reporting WHY it refused.
+/// The body of [`resolve_vfs_symlink_path`], reporting WHY it refused (-ELOOP
+/// for a symlink that a scope or a mount forbids, -EXDEV for leaving the
+/// permitted subtree or mount) and, where the dentry walk was asked, how that
+/// ended. `search` collects the directories searched, and `creds` are the ids
+/// that a `/proc/<pid>/fd/N` link on the way is followed by.
 ///
-/// `openat2` needs the errno: -ELOOP for a symlink the scope forbids,
-/// -EXDEV for leaving the permitted subtree or mount. Every other caller
-/// only needs to know that resolution did not produce a path.
-pub(crate) fn resolve_vfs_symlink_path_scoped(
-    path: &str,
-    follow_final: bool,
-) -> Result<alloc::string::String, i64> {
-    resolve_vfs_symlink_path_impl(path, follow_final, false)
-}
-
-// A stat walk can land directly on the executable object. Keep that mode
-// local to stat: pathname-only open/chmod/xattr callers retain their existing
-// full expansion instead of being handed an unconsumed proc magic inode.
-// A stat walk can land directly on the executable object. Keep that mode
-// local to stat: pathname-only open/chmod/xattr callers retain their existing
-// full expansion instead of being handed an unconsumed proc magic inode.
+/// `stat_exe` stops at a final `/proc/<pid>/exe`: a stat walk can land directly
+/// on the executable object. Keep that mode local to stat: pathname-only
+/// open/chmod/xattr callers retain their existing full expansion instead of
+/// being handed an unconsumed proc magic inode.
 fn resolve_vfs_symlink_path_impl(
     path: &str,
     follow_final: bool,
     stat_exe: bool,
-) -> Result<alloc::string::String, i64> {
+    mut search: Option<&mut narf_filesystem::PinnedSearch>,
+    creds: PtraceCreds,
+) -> Result<(alloc::string::String, Option<PinnedResolved>), i64> {
     use crate::errno::wire::{EACCES, ELOOP, EXDEV};
     let scope = current_resolve_scope();
     let task = current_task_id();
@@ -1731,7 +2238,13 @@ fn resolve_vfs_symlink_path_impl(
         path
     };
 
-    let expanded = normalize_abs(path);
+    // Under a scope the walk is the one to judge a `..`, and what it leads out
+    // of: that may be a link which was not to be followed.
+    let expanded = if scope.is_some() && path_has_dotdot(path) {
+        alloc::string::String::from(path)
+    } else {
+        normalize_abs(path)
+    };
 
     // Dentry-based scope checks (Refs #3177): `RESOLVE_BENEATH` /
     // `RESOLVE_IN_ROOT` compare the resolved dentry against the scope root
@@ -1756,10 +2269,18 @@ fn resolve_vfs_symlink_path_impl(
             let rel = host_path_below(&expanded, &sc.root)?;
             let mut walker = pinned_scope_from(&scope, stat_exe);
             walker.beneath = sc.beneath;
-            run_pinned_walk(pin.clone(), pin.clone(), rel, follow_final, walker)
+            exempt_below(search.as_deref_mut(), &expanded, rel);
+            run_pinned_walk(
+                pin.clone(),
+                pin.clone(),
+                rel,
+                follow_final,
+                walker,
+                search.as_deref_mut(),
+            )
         });
     let walked_from_root = scoped_resolved.is_some();
-    let finish = |resolved: &PinnedResolved| -> Result<alloc::string::String, i64> {
+    let finish = |resolved: PinnedResolved| {
         if let Some(sc) = scope.as_ref() {
             // No scope root pin to walk from (a detached mount's dirfd, or
             // a name the walk could not resolve): judge the rendered
@@ -1771,7 +2292,7 @@ fn resolve_vfs_symlink_path_impl(
                 return Err(EXDEV);
             }
         }
-        Ok(resolved.host_path.clone())
+        Ok((resolved.host_path.clone(), Some(resolved)))
     };
 
     // The fast path proves the whole path resolves through real
@@ -1781,7 +2302,7 @@ fn resolve_vfs_symlink_path_impl(
     if scope.is_none() {
         if let Some(resolved) = resolve_vfs_symlink_path_fast(&expanded, follow_final, &scope)
         {
-            return Ok(resolved);
+            return Ok((resolved, None));
         }
     }
     // The fast walk bails here on a refusal as well as on a link it
@@ -1793,13 +2314,19 @@ fn resolve_vfs_symlink_path_impl(
     let walker_scope = pinned_scope_from(&scope, stat_exe);
     let resolved = match scoped_resolved {
         Some(resolved) => Some(resolved),
-        None => resolve_host_pinned(task, &expanded, follow_final, walker_scope),
+        None => resolve_host_pinned(
+            task,
+            &expanded,
+            follow_final,
+            walker_scope,
+            search.as_deref_mut(),
+        ),
     };
     let Some(resolved) = resolved else {
         // No pins yet, or a detached mount: the string funnel is the only
         // answer, and the fast path above already proved it needs no
         // expansion.
-        return Ok(expanded);
+        return Ok((expanded, None));
     };
     // A refused symlink or a refused mount crossing stops the walk with
     // its error; a merely-missing component falls through to `finish`
@@ -1845,9 +2372,11 @@ fn resolve_vfs_symlink_path_impl(
                 return Err(EXDEV);
             }
         }
-        return match jump_magic_link(task, &resolved, follow_final, walker_scope, 0) {
-            Some(jumped) => finish(&jumped),
-            None => finish(&resolved),
+        let link = &resolved;
+        let jumped = jump_magic_link(task, link, follow_final, walker_scope, search, creds);
+        return match jumped {
+            Some(jumped) => finish(jumped),
+            None => finish(resolved),
         };
     }
 
@@ -1882,10 +2411,10 @@ fn resolve_vfs_symlink_path_impl(
                 return Err(EACCES);
             }
         }
-        return finish(&resolved);
+        return finish(resolved);
     }
 
-    finish(&resolved)
+    finish(resolved)
 }
 
 /// Is `path` the same as `root`, or below it?
@@ -2180,6 +2709,11 @@ pub(crate) fn inherit_acls_from_parent(
 }
 
 fn resolve_dir_absolute(path: &str) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
+    if let Some(place) = checked_path::place_of(path) {
+        if let Some(dir) = place.end_directory() {
+            return dir.directory();
+        }
+    }
     current_resolve_absolute(path, |fs, root, rel| {
         // A mount of a file has no directory at its exact mount root.
         if rel.is_empty() && fs.root_file().is_some() {
@@ -2232,10 +2766,12 @@ fn resolve_dir_dentry_absolute(
 /// Resolve a path to its file-shaped node in the current task's mount
 /// namespace. `follow_final` mirrors Linux's `LOOKUP_FOLLOW` choice for the
 /// chmod/chown families.
-fn resolve_file_absolute_ext(
+pub(crate) fn resolve_file_absolute_ext(
     path: &str,
     follow_final: bool,
 ) -> Option<alloc::sync::Arc<dyn narf_filesystem::FileOps>> {
+    // Only the walk follows links: it has the mount table, and checks the way.
+    let follow_final = follow_final && !checked_path::is_walked(path);
     current_resolve_absolute(path, |fs, root, rel| {
         if rel.is_empty() {
             fs.root_file()
@@ -2249,6 +2785,7 @@ fn resolve_file_absolute_ext(
         }
     })
     .flatten()
+    .filter(|file| !checked_path::is_replaced(path, file))
 }
 
 /// Apply Linux `*at` anchoring before the ordinary cwd/chroot rewrite.
@@ -2287,7 +2824,7 @@ pub(crate) fn resolve_at_path(task: u64, dirfd: i64, raw: &str) -> Result<alloc:
         // longer redirects the walk. When the walk cannot resolve it
         // (a detached fd — L5 records the dentry at open time), fall
         // back to the recorded string.
-        let base = resolve_host_pinned(task, &host, true, Default::default())
+        let base = resolve_host_pinned(task, &host, true, Default::default(), None)
             .filter(|r| r.fully_resolved)
             .map(|r| r.host_path)
             .unwrap_or(host);
@@ -2302,6 +2839,26 @@ pub(crate) fn resolve_at_path(task: u64, dirfd: i64, raw: &str) -> Result<alloc:
     }
     let base = fd_path_for_task(task, dirfd as u32).ok_or(-EBADF)?;
     Ok(alloc::format!("{}/{}", base.trim_end_matches('/'), raw))
+}
+
+/// [`resolve_at_path`], with where the walk starts for [`walk_path`].
+pub(crate) fn resolve_at_path_from(
+    task: u64,
+    dirfd: i64,
+    raw: &str,
+) -> Result<(alloc::string::String, WalkStart), i64> {
+    const AT_FDCWD: i32 = -100;
+    let joined = resolve_at_path(task, dirfd, raw)?;
+    let start = if raw.starts_with('/') || dirfd as i32 == AT_FDCWD {
+        WalkStart::default()
+    } else {
+        // Its name may lead elsewhere by now: see `PinnedSearch`.
+        WalkStart {
+            len: joined.len() - raw.len(),
+            held: fd_inode(task, dirfd as u32),
+        }
+    };
+    Ok((joined, start))
 }
 
 /// For a path [`resolve_at_path`] anchored outside the caller's root: its
@@ -2381,12 +2938,16 @@ pub(crate) fn stat_path_dir_aware(path: &str) -> Option<narf_filesystem::Stat> {
 /// EIO gone by the second walk came back as ENOENT, telling the caller the
 /// name is free. Only a caller with no error of its own (`None`, a lookup
 /// that reports none) has the path walked again for one.
+///
+/// Search permission is not asked about: the walk of `path` ([`walk_path`]) did,
+/// and it need not be allowed from the root on, since a walk may start at a
+/// descriptor or the working directory.
 fn path_lookup_errno(path: &str, first: Option<narf_filesystem::FsError>) -> i64 {
     match first {
         // A proc magic-link access refusal is already the walk's answer
         // (proc_fd_access_allowed -> -EACCES), not an ENOENT to reclassify.
         Some(narf_filesystem::FsError::PermissionDenied) => return EACCES,
-        Some(error) if error.is_walk_failure() => return copy_fs_errno(error),
+        Some(error) if error.stops_lookup() => return copy_fs_errno(error),
         Some(_) => {}
         None => {
             if let Some(error) = path_walk_failure(path) {
@@ -2399,7 +2960,6 @@ fn path_lookup_errno(path: &str, first: Option<narf_filesystem::FsError>) -> i64
     let Some((parent, leaf)) = trimmed.rsplit_once('/') else {
         return ENOENT;
     };
-    let task = current_task_id();
     let mut prefix = alloc::string::String::new();
     for comp in parent.split('/').filter(|c| !c.is_empty()) {
         // A component longer than NAME_MAX cannot exist, and the lookup of
@@ -2417,22 +2977,12 @@ fn path_lookup_errno(path: &str, first: Option<narf_filesystem::FsError>) -> i64
                 if st.mode.file_type != narf_filesystem::FileType::Dir {
                     return ENOTDIR;
                 }
-                // `link_path_walk` requires MAY_EXEC on every directory it
-                // traverses. This is what makes a 0700 directory actually
-                // hide its contents: without it a caller who cannot open
-                // the directory can still stat straight through it to a
-                // file inside, and learn the file exists.
-                //
-                // It runs AFTER the type check, so a non-directory
-                // component is still -ENOTDIR rather than -EACCES.
-                if !dir_search_permitted(&prefix, task) {
-                    return EACCES;
-                }
             }
             // This ancestor did not resolve: its lookup's own error. A
             // cycle stops the walk just as a missing component does, but
             // means something quite different.
-            Err(error) if error.is_walk_failure() => return copy_fs_errno(error),
+            Err(error) if error.stops_lookup() => return copy_fs_errno(error),
+            Err(narf_filesystem::FsError::PermissionDenied) => return EACCES,
             Err(narf_filesystem::FsError::SymlinkLoop) => return ELOOP,
             Err(_) => return ENOENT,
         }
@@ -2457,33 +3007,81 @@ fn path_lookup_errno(path: &str, first: Option<narf_filesystem::FsError>) -> i64
 /// or `/proc/<pid>/fd/N` jumps to: fd N's own file, when it has a filesystem
 /// path. `None` for anything else (the ordinary walk then applies), including
 /// a closed fd or a pathless one (memfd, socket, anon inode).
-fn proc_fd_magic_target(task: u64, user_path: &str) -> Option<alloc::string::String> {
-    let (owner, fd) = proc_fd_link_owner(task, user_path)?;
-    fd_path_for_task(owner, fd).filter(|p| p.starts_with('/'))
+///
+/// `Err(EACCES)` when `task` may not follow the link: see
+/// [`may_follow_proc_fd`].
+pub(crate) fn proc_fd_magic_target(
+    task: u64,
+    user_path: &str,
+) -> Result<Option<alloc::string::String>, i64> {
+    let Some((owner, fd)) = proc_fd_link_owner(task, user_path) else {
+        return Ok(None);
+    };
+    if !may_follow_proc_fd(task, owner, PtraceCreds::Fs) {
+        return Err(EACCES);
+    }
+    Ok(linked_fd_path(task, owner, fd))
+}
+
+/// The path, in the view of `task`, of the file that descriptor `fd` of `owner`
+/// names: `owner` may have another root, and the file may be outside that of
+/// `task`, where it is [`HOST_ANCHORED`]. `None` for a file without a path.
+fn linked_fd_path(task: u64, owner: u64, fd: u32) -> Option<alloc::string::String> {
+    let name = crate::mqueue::fd_name(owner, fd).filter(|name| !name.deleted)?;
+    Some(match visible_path_of(task, &name.path) {
+        Some(path) => alloc::string::String::from(path),
+        None => alloc::format!("{HOST_ANCHORED}{}", name.path),
+    })
+}
+
+/// `proc_pid_get_link`'s `proc_fd_access_allowed`: whether `task` may follow
+/// the links in the `fd` directory of `owner`.
+fn may_follow_proc_fd(task: u64, owner: u64, creds: PtraceCreds) -> bool {
+    owner == task || ptrace_may_access_mode(task, owner, creds)
 }
 
 /// The descriptor a `/proc/self/fd/N`, `/proc/thread-self/fd/N` or
 /// `/proc/<pid>/fd/N` link (caller view) refers to: `(owning task, N)`.
-/// `self` and `thread-self` are the caller, whose thread shares the
-/// process's table; a pid is resolved in the caller's pid namespace
-/// (`find_task_by_vpid`), the namespace NARF's procfs lists pids in. That is
-/// how `self` reads once resolved: a dirfd opened through `self/fd/` is
-/// `/proc/<caller's own-namespace pid>/fd`. A pid that names no task there
-/// is not a link to anything; the ordinary walk then reports it.
+/// See [`proc_dir_task`] for the tasks. A pid that names no task is not a link
+/// to anything; the ordinary walk then reports it.
 fn proc_fd_link_owner(task: u64, user_path: &str) -> Option<(u64, u32)> {
     let n = parse_proc_self_fd(user_path)?;
-    if user_path.starts_with("/proc/self/fd/")
-        || user_path.starts_with("/proc/thread-self/fd/")
-    {
-        return Some((task, n));
+    let (who, _) = user_path.strip_prefix("/proc/")?.split_once("/fd/")?;
+    Some((proc_dir_task(task, who)?, n))
+}
+
+/// The task that `/proc/<who>` is about, for a caller `task`: `self`,
+/// `thread-self`, `<pid>` or `<pid>/task/<tid>`.
+///
+/// `self` and `thread-self` are the caller, whose thread shares the
+/// process's table; a pid is resolved in the caller's pid namespace
+/// (`find_task_by_vpid`), the namespace NARF's procfs lists pids in. A walk
+/// leaves neither of the two words: it goes on along `<pid>` and
+/// `<pid>/task/<tid>`, of the caller's own.
+fn proc_dir_task(task: u64, who: &str) -> Option<u64> {
+    let find = |nr: &str| find_task_by_vpid(task, nr.parse::<i32>().ok()?);
+    let Some((process, thread)) = who.split_once("/task/") else {
+        return match who {
+            "self" | "thread-self" => Some(task),
+            pid => find(pid),
+        };
+    };
+    let process = match process {
+        "self" => task,
+        pid => find(pid)?,
+    };
+    // `proc_task_lookup`: `same_thread_group(leader, task)`.
+    find(thread).filter(|&thread| same_thread_group(process, thread))
+}
+
+/// Whether `who` in `/proc/<who>/` has the form of a task's directory:
+/// [`proc_dir_task`].
+fn is_proc_task_dir(who: &str) -> bool {
+    let is_pid = |nr: &str| nr.parse::<u64>().is_ok();
+    match who.split_once("/task/") {
+        Some((process, thread)) => (process == "self" || is_pid(process)) && is_pid(thread),
+        None => matches!(who, "self" | "thread-self") || is_pid(who),
     }
-    let pid = user_path
-        .strip_prefix("/proc/")?
-        .split_once('/')?
-        .0
-        .parse::<i32>()
-        .ok()?;
-    Some((find_task_by_vpid(task, pid)?, n))
 }
 
 /// Where FOLLOWING a proc-fd magic link lands. `proc_fd_link` hands
@@ -2497,6 +3095,9 @@ pub(crate) enum ProcFdLanding {
     /// anonymous inode or memfd, or a file whose name was removed: the
     /// object itself.
     Object(alloc::sync::Arc<dyn narf_filesystem::FileOps>),
+    /// Another process's descriptor, which the caller may not reach
+    /// ([`may_follow_proc_fd`]): EACCES.
+    Refused,
 }
 
 /// `user_path` (caller view, absolute, normalised) followed as a proc-fd
@@ -2504,7 +3105,31 @@ pub(crate) enum ProcFdLanding {
 /// descriptor — that is a missing entry of the fd directory, which the
 /// ordinary walk reports as ENOENT just as Linux's lookup does.
 pub(crate) fn proc_fd_landing(task: u64, user_path: &str) -> Option<ProcFdLanding> {
+    proc_fd_landing_as(task, user_path, PtraceCreds::Fs)
+}
+
+/// [`proc_fd_landing`] by the ids that `creds` names: `access(2)` walks with
+/// the real ones.
+pub(crate) fn proc_fd_landing_as(
+    task: u64,
+    user_path: &str,
+    creds: PtraceCreds,
+) -> Option<ProcFdLanding> {
     let (owner, n) = proc_fd_link_owner(task, user_path)?;
+    fd_link_landing(task, owner, n, creds)
+}
+
+/// [`proc_fd_landing_as`] of the link of descriptor `n` of `owner`.
+fn fd_link_landing(task: u64, owner: u64, n: u32, creds: PtraceCreds) -> Option<ProcFdLanding> {
+    if !may_follow_proc_fd(task, owner, creds) {
+        return Some(ProcFdLanding::Refused);
+    }
+    open_file_landing(owner, n)
+}
+
+/// Where the open file of descriptor `n` of `owner` is. The caller may follow
+/// the link ([`may_follow_proc_fd`]).
+fn open_file_landing(owner: u64, n: u32) -> Option<ProcFdLanding> {
     let (ops, name) = crate::fd::with_table(owner, |table| {
         Some((
             table.get(n)?.ops.clone(),
@@ -2535,57 +3160,69 @@ enum SetattrTarget {
     /// would.
     Own(u32),
     /// Resolved path in the caller's mount namespace, in host coordinates.
-    Path(alloc::string::String),
+    Path(CheckedPath),
 }
 
-/// Classify `user_path` (caller view, absolute) as a proc-fd magic link
-/// being followed. `None` for anything else, and for a descriptor the table
-/// does not hold — that is no entry of the directory, and the ordinary walk
-/// reports ENOENT for it as Linux's lookup does.
-fn proc_fd_jump(task: u64, user_path: &str) -> Option<SetattrTarget> {
-    let own = user_path
-        .strip_prefix("/proc/self/fd/")
-        .or_else(|| user_path.strip_prefix("/proc/thread-self/fd/"));
-    match own {
-        Some(n) => {
-            let n = n.parse::<u32>().ok()?;
-            fd::with_table(task, |t| t.get(n).is_some())
-                .unwrap_or(false)
-                .then_some(SetattrTarget::Own(n))
+/// Classify `path` (host coordinates) as a proc-fd magic link being followed.
+/// `None` for anything else, and for a descriptor the table does not hold —
+/// that is no entry of the directory, and the ordinary walk reports ENOENT for
+/// it as Linux's lookup does. `Err(-EACCES)` when the caller may not follow the
+/// link.
+fn proc_fd_jump(task: u64, path: &CheckedPath) -> Result<Option<SetattrTarget>, i64> {
+    let user_path = visible_path_of(task, path);
+    if let Some(user_path) = user_path {
+        if let Some(target) = walk_fd_link(task, user_path)? {
+            return Ok(Some(SetattrTarget::Path(target)));
         }
-        None => proc_fd_magic_target(task, user_path)
-            .map(|target| SetattrTarget::Path(resolve_from_pin(task, &target))),
     }
+    // A file of the caller's own that has no path. `/proc/self` is the leader
+    // of its threads, which mostly have one table.
+    let open_file =
+        |task, n| fd::with_table(task, |table| Some(table.get(n)?.ops.clone())).flatten();
+    // A link in another procfs than `/proc` is one all the same.
+    let nameless = |&(owner, n): &(u64, u32)| {
+        matches!(open_file_landing(owner, n), Some(ProcFdLanding::Object(_)))
+    };
+    Ok(path
+        .fd_link()
+        .filter(nameless)
+        .or_else(|| proc_fd_link_owner(task, user_path?))
+        .filter(|&(owner, n)| {
+            let files = open_file(owner, n).zip(open_file(task, n));
+            files.is_some_and(|(a, b)| alloc::sync::Arc::ptr_eq(&a, &b))
+        })
+        .map(|(_, n)| SetattrTarget::Own(n)))
 }
 
+/// The object that a chmod or chown by name is about. Errors are negative
+/// errnos.
 fn resolve_setattr_at(
     task: u64,
     dirfd: i64,
     raw: &str,
     follow_final: bool,
 ) -> Result<SetattrTarget, i64> {
-    let effective = resolve_at_path(task, dirfd, raw)?;
-    let path = resolve_from_pin(task, &effective);
-    if follow_final {
-        if let Some(jump) = visible_path_of(task, &path).and_then(|p| proc_fd_jump(task, p)) {
-            return Ok(jump);
-        }
+    let path = walk_path_at(task, dirfd, raw)?;
+    if !follow_final {
+        return Ok(SetattrTarget::Path(path));
+    }
+    if let Some(jump) = proc_fd_jump(task, &path)? {
+        return Ok(jump);
     }
     // A link such as /var/run -> ../run can select a different mount.
     // Expand it before inode lookup and the target mount's write check.
-    let resolved = resolve_vfs_symlink_path_scoped(&path, follow_final)?;
-    if follow_final && resolved != path {
-        if let Some(jump) = visible_path_of(task, &resolved).and_then(|p| proc_fd_jump(task, p)) {
-            return Ok(jump);
-        }
+    let path = path.follow_to_open_file(false)?;
+    if let Some(jump) = proc_fd_jump(task, &path)? {
+        return Ok(jump);
     }
-    Ok(SetattrTarget::Path(resolved))
+    path.with_a_name().map(SetattrTarget::Path)
 }
 
 /// A node found by [`user_path_lookup`].
 pub(crate) struct LookedUpPath {
-    /// Host-view absolute path (chroot applied), for resolver calls.
-    pub(crate) path: alloc::string::String,
+    /// Host-view absolute path (chroot applied), for resolver calls. A final
+    /// symlink was followed, if it was to be.
+    pub(crate) path: CheckedPath,
     /// Caller-view absolute path (no chroot prefix), for keys the caller's
     /// later syscalls will name again.
     pub(crate) user_path: alloc::string::String,
@@ -2617,9 +3254,8 @@ pub(crate) fn user_path_lookup(
     if raw.is_empty() {
         return Err(ENOENT);
     }
-    let anchored = resolve_at_path(task, dirfd, raw).map_err(|e| -e)?;
-    let mut user_path = resolve_from_pin_user(task, &anchored);
-    let mut path = resolve_from_pin(task, &anchored);
+    let mut path = walk_path_at(task, dirfd, raw).map_err(|errno| -errno)?;
+    let mut user_path = user_view_of_host(task, alloc::string::String::from(&*path));
     // A trailing slash forces the final component to be followed and to be
     // a directory (`LOOKUP_FOLLOW | LOOKUP_DIRECTORY` in `path_lookupat`).
     let trailing_slash = raw.len() > 1 && raw.ends_with('/');
@@ -2632,20 +3268,21 @@ pub(crate) fn user_path_lookup(
     // /proc/self/fd/N). Re-walking the text followed /etc/localtime to its
     // target, or failed with ENOENT, which systemd reports as EBADF.
     if follow_final {
-        if let Some(target) = proc_fd_magic_target(task, &user_path) {
-            path = resolve_from_pin(task, &target);
-            user_path = target;
+        if let Some(target) = walk_fd_link(task, &user_path).map_err(|errno| -errno)? {
+            user_path = user_view_of_host(task, alloc::string::String::from(&*target));
+            path = target;
             follow_final = false;
+        } else {
+            path = path.follow_for_stat().map_err(|errno| -errno)?;
+            user_path = user_view_of_host(task, alloc::string::String::from(&*path));
         }
     }
+    let follow_final = path.follows(follow_final);
     let (stat, _ino, _rdev, uid, gid, _attrs) =
         match stat_ino_path_dir_aware_ext(&path, follow_final) {
             Ok(found) => found,
             Err(error) => return Err(path_lookup_errno(&path, Some(error))),
         };
-    if !path_ancestors_searchable(&path, task) {
-        return Err(EACCES);
-    }
     if (directory || trailing_slash) && stat.mode.file_type != narf_filesystem::FileType::Dir {
         return Err(ENOTDIR);
     }
@@ -2667,20 +3304,61 @@ pub(crate) fn looked_up_permission(
     request: narf_filesystem::AccessRequest,
 ) -> Result<(), i64> {
     let is_dir = found.stat.mode.file_type == narf_filesystem::FileType::Dir;
+    let check = |file: Option<&dyn narf_filesystem::FileOps>, perms, (uid, gid)| {
+        node_permission(task, file, perms, uid, gid, is_dir, request)
+    };
     let file = if is_dir {
+        if let Some(dir) = resolve_dir_absolute(&found.path) {
+            let permitted = || check(None, dir.dir_mode(), dir.dir_owners()).is_ok();
+            return dir_inode_permission(&*dir, permitted).map_err(copy_fs_errno);
+        }
         None
     } else {
         resolve_file_absolute_ext(&found.path, follow)
     };
-    node_permission(
-        task,
-        file.as_deref(),
-        found.stat.mode.perms,
-        found.uid,
-        found.gid,
-        is_dir,
-        request,
-    )
+    let owners = (found.uid, found.gid);
+    check(file.as_deref(), found.stat.mode.perms, owners)
+}
+
+/// `path_permission(&file->f_path, mask)` on a file that is already found:
+/// what [`looked_up_permission`] asks of a path. Errors are POSITIVE errnos.
+pub(crate) fn open_file_permission(
+    task: u64,
+    file: &dyn narf_filesystem::FileOps,
+    request: narf_filesystem::AccessRequest,
+) -> Result<(), i64> {
+    let mode = file.stat().mode;
+    let (uid, gid) = file.owners();
+    let is_dir = mode.file_type == narf_filesystem::FileType::Dir;
+    node_permission(task, Some(file), mode.perms, uid, gid, is_dir, request)
+}
+
+/// The object that [`user_path_lookup`] found, as an open file of it would
+/// hold it, and the superblock it is on: the two halves of a `struct path`.
+/// Looked up in the mount namespace of the calling `task`; `None` if the path
+/// leads nowhere any more.
+pub(crate) fn looked_up_object(
+    task: u64,
+    found: &LookedUpPath,
+    follow: bool,
+) -> Option<(
+    alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    alloc::sync::Arc<narf_filesystem::SuperActive>,
+)> {
+    let path = resolve_vfs_symlink_path(&found.path, follow)?;
+    let file: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
+        if found.stat.mode.file_type == narf_filesystem::FileType::Dir {
+            alloc::sync::Arc::new(DirFdFile {
+                dir: resolve_dir_absolute(&path)?,
+            })
+        } else {
+            resolve_file_absolute_ext(&path, false)?
+        };
+    let (_mount_id, _is_root, superblock) = mount_namespace_of(task).map_or_else(
+        || narf_filesystem::registry().mount_reference_at(&path),
+        |ns| ns.mount_reference_at(&path),
+    )?;
+    Some((file, superblock))
 }
 
 /// Linux's `NAME_MAX` — the longest single pathname component.
@@ -2731,17 +3409,24 @@ fn name_too_long_in(dir: &str, comp: &str) -> bool {
 /// checked before that `..` contains them.
 ///
 /// `raw` is the caller's pathname before [`resolve_cwd_path`] (relative to
-/// the cwd, or absolute — including a dirfd base already joined on). Returns
-/// `Ok(Some(dir))` when the name ends in `/`, `/.` or `/..`: the final object
-/// was then proved to be a directory reached by FOLLOWING any final symlink
-/// (which is how Linux treats such a name even under `AT_SYMLINK_NOFOLLOW`),
-/// and `dir` is its link-expanded host path for the caller to use instead.
-/// A plain name costs nothing: only a `.`/`..` after a real component, or a
-/// trailing slash, triggers a lookup.
-pub(crate) fn literal_walk_check(
-    task: u64,
-    raw: &str,
-) -> Result<Option<alloc::string::String>, i64> {
+/// the cwd, or absolute — including a dirfd base already joined on). A plain
+/// name costs nothing: only a `.`/`..` after a real component, or a trailing
+/// slash, triggers a lookup.
+///
+/// Nothing on the way is checked here, so the caller's own walk, which follows a
+/// final symlink too, has to come first.
+pub(crate) fn literal_walk_check(task: u64, raw: &str) -> Result<(), i64> {
+    if literal_dots_check(task, raw, PtraceCreds::Fs)? {
+        literal_prefix_is_dir(task, raw, PtraceCreds::Fs)?;
+    }
+    Ok(())
+}
+
+/// [`literal_walk_check`] without the last step. Returns whether there is one:
+/// the name ends in `/`, `/.` or `/..`, so that what it leads to has to be a
+/// directory, reached by FOLLOWING any final symlink (which is how Linux treats
+/// such a name even under `AT_SYMLINK_NOFOLLOW`).
+fn literal_dots_check(task: u64, raw: &str, creds: PtraceCreds) -> Result<bool, i64> {
     let bytes = raw.as_bytes();
     let mut seen_named = false;
     let mut last_is_dot = false;
@@ -2761,28 +3446,25 @@ pub(crate) fn literal_walk_check(
             // The cwd / root anchor is a directory by construction; only a
             // prefix that names something needs looking at.
             if seen_named {
-                literal_prefix_is_dir(task, &raw[..start])?;
+                literal_prefix_is_dir(task, &raw[..start], creds)?;
             }
         } else {
             seen_named = true;
         }
     }
-    if seen_named && (last_is_dot || raw.ends_with('/')) {
-        return literal_prefix_is_dir(task, raw).map(Some);
-    }
-    Ok(None)
+    Ok(seen_named && (last_is_dot || raw.ends_with('/')))
 }
 
-fn literal_prefix_is_dir(task: u64, prefix: &str) -> Result<alloc::string::String, i64> {
+fn literal_prefix_is_dir(task: u64, prefix: &str, creds: PtraceCreds) -> Result<(), i64> {
     let host = resolve_from_pin(task, prefix);
     // Expand links first, as chdir does: a symlink-to-directory is a valid
     // non-final component, and the per-fs file lookup does not always hand
     // a directory back as a node.
-    let Some(resolved) = resolve_vfs_symlink_path(&host, true) else {
+    let Ok((resolved, _)) = resolve_vfs_symlink_path_impl(&host, true, false, None, creds) else {
         return Err(ELOOP);
     };
     match stat_ino_path_dir_aware_ext(&resolved, true) {
-        Ok((st, ..)) if st.mode.file_type == narf_filesystem::FileType::Dir => Ok(resolved),
+        Ok((st, ..)) if st.mode.file_type == narf_filesystem::FileType::Dir => Ok(()),
         Ok(_) => Err(ENOTDIR),
         Err(error) => Err(path_lookup_errno(&resolved, Some(error))),
     }
@@ -2796,7 +3478,7 @@ fn literal_prefix_is_dir(task: u64, prefix: &str) -> Result<alloc::string::Strin
 /// hop count here: a second implementation of the walk would be free to
 /// disagree with the first about what counts as a hop, and then the errno
 /// would depend on which one ran.
-/// The walk failure (see [`narf_filesystem::FsError::is_walk_failure`]) that
+/// The failure (see [`narf_filesystem::FsError::stops_lookup`]) that
 /// stops resolving `path`, if that is why it fails. Runs only from the
 /// failure classifier, like [`path_symlink_loop`]; nothing a failed lookup
 /// returned was cached, so this walk asks the filesystem again.
@@ -2806,7 +3488,14 @@ fn path_walk_failure(path: &str) -> Option<narf_filesystem::FsError> {
             return None;
         }
         match poll_blocking(narf_filesystem::resolve_async_dentry_ext(root, rel, true)) {
-            Some(Err(error)) if error.is_walk_failure() => Some(error),
+            // PermissionDenied: a `/proc/<pid>` link that the caller may not
+            // follow.
+            Some(Err(error))
+                if error.stops_lookup()
+                    || error == narf_filesystem::FsError::PermissionDenied =>
+            {
+                Some(error)
+            }
             _ => None,
         }
     })
@@ -2851,8 +3540,18 @@ type PathStat = (
 /// The mount facts retained with an executable object. An unknown mount
 /// ID remains distinct from absence of a retained executable landing.
 type RetainedMountIdentity = (Option<u64>, bool);
-/// Metadata and, when a magic link changed the landed-on object, its mount.
-type PathStatWithMount = (PathStat, Option<RetainedMountIdentity>);
+
+/// What a path stat learns of the object it lands on besides the metadata.
+#[derive(Default)]
+struct StatLanding {
+    /// The metadata is for a caller of stat(2), so what a directory shows is
+    /// brought up to date first ([`update_dir_attributes`]).
+    getattr: bool,
+    mount: Option<RetainedMountIdentity>,
+    /// The filesystem does not admit the caller. The object is there all the
+    /// same: only `vfs_getattr` asks this, not the lookup.
+    refused: bool,
+}
 
 /// On failure, the error the path's lookup failed with (Linux
 /// `filename_lookup`'s): a walk that could not be carried out (EIO, EINTR,
@@ -2863,16 +3562,56 @@ fn stat_ino_path_dir_aware_ext(
     path: &str,
     follow_final: bool,
 ) -> Result<PathStat, narf_filesystem::FsError> {
-    stat_ino_path_dir_aware_with_mount(path, follow_final).map(|(stat, _)| stat)
+    stat_ino_path_dir_aware_depth(path, follow_final, 0, &mut StatLanding::default())
 }
 
-fn stat_ino_path_dir_aware_with_mount(
+/// The lookup of `vfs_statx`: [`stat_ino_path_dir_aware_ext`], with what
+/// `vfs_getattr` and `vfs_statx_path` then need to know.
+fn stat_path_landing(
     path: &str,
     follow_final: bool,
-) -> Result<PathStatWithMount, narf_filesystem::FsError> {
-    let mut retained_mount = None;
-    let stat = stat_ino_path_dir_aware_depth(path, follow_final, 0, &mut retained_mount)?;
-    Ok((stat, retained_mount))
+) -> Result<(PathStat, StatLanding), narf_filesystem::FsError> {
+    let mut landing = StatLanding {
+        getattr: true,
+        ..Default::default()
+    };
+    let stat = stat_ino_path_dir_aware_depth(path, follow_final, 0, &mut landing)?;
+    Ok((stat, landing))
+}
+
+/// [`stat_path_landing`] of a path that was walked: the link of a descriptor is
+/// one in any procfs, wherever that is mounted.
+fn stat_walked(
+    walked: &CheckedPath,
+    follow_final: bool,
+) -> Result<(PathStat, StatLanding), narf_filesystem::FsError> {
+    let landing = walked.fd_landing(PtraceCreds::Fs).filter(|_| follow_final);
+    match landing {
+        Some(ProcFdLanding::Object(ops)) => {
+            let mut landing = StatLanding {
+                getattr: true,
+                ..Default::default()
+            };
+            let stat = stat_open_file(&*ops, &mut landing)?;
+            Ok((stat, landing))
+        }
+        Some(ProcFdLanding::Refused) => Err(narf_filesystem::FsError::PermissionDenied),
+        _ => stat_path_landing(walked, follow_final),
+    }
+}
+
+/// The metadata of an open file that a walk landed on.
+fn stat_open_file(
+    ops: &dyn narf_filesystem::FileOps,
+    found: &mut StatLanding,
+) -> Result<PathStat, narf_filesystem::FsError> {
+    found.refused = !ops.admits_caller();
+    if found.getattr && !found.refused {
+        if let Some(dir) = ops.as_dir() {
+            update_dir_attributes(&*dir)?;
+        }
+    }
+    Ok(path_stat_of(ops))
 }
 
 /// `depth` bounds the two magic-link retries below. Each rewrites the path
@@ -2883,7 +3622,7 @@ fn stat_ino_path_dir_aware_depth(
     path: &str,
     follow_final: bool,
     depth: u8,
-    retained_mount: &mut Option<RetainedMountIdentity>,
+    found: &mut StatLanding,
 ) -> Result<PathStat, narf_filesystem::FsError> {
     const MAX_STAT_RETRY: u8 = 2;
     // A FOLLOWED proc-fd magic link lands on the descriptor's own file and
@@ -2902,9 +3641,10 @@ fn stat_ino_path_dir_aware_depth(
         if let Some(landing) = landing {
             return match landing {
                 ProcFdLanding::Path(host) => {
-                    stat_ino_path_dir_aware_depth(&host, false, depth + 1, retained_mount)
+                    stat_ino_path_dir_aware_depth(&host, false, depth + 1, found)
                 }
-                ProcFdLanding::Object(ops) => Ok(path_stat_of(&*ops)),
+                ProcFdLanding::Object(ops) => stat_open_file(&*ops, found),
+                ProcFdLanding::Refused => Err(narf_filesystem::FsError::PermissionDenied),
             };
         }
     }
@@ -2952,7 +3692,8 @@ fn stat_ino_path_dir_aware_depth(
                             return None;
                         }
                     }
-                    *retained_mount = Some((target.mount_id, target.mount_root));
+                    found.mount = Some((target.mount_id, target.mount_root));
+                    found.refused = !target.ops.admits_caller();
                     return Some(path_stat_of(&*target.ops));
                 }
                 Err(error) => {
@@ -2960,6 +3701,11 @@ fn stat_ino_path_dir_aware_depth(
                     return None;
                 }
                 Ok(None) => {}
+            }
+            // The walk of a checked path followed what there was to follow.
+            if checked_path::is_walked(path) {
+                first = Some(narf_filesystem::FsError::NotFound);
+                return None;
             }
             // An ordinary symlink keeps normal filesystem and mount-aware
             // follow behavior. A file-rooted link needs the latter below.
@@ -2970,8 +3716,16 @@ fn stat_ino_path_dir_aware_depth(
                 root, rel, true,
             ))
             .and_then(|result| result.map_err(|error| first = Some(error)).ok())
-            .map(|target| path_stat_of(&*target));
+            .map(|target| {
+                found.refused = !target.admits_caller();
+                path_stat_of(&*target)
+            });
         }
+        if checked_path::is_replaced(path, &ops) {
+            first = Some(narf_filesystem::FsError::NotFound);
+            return None;
+        }
+        found.refused = !ops.admits_caller();
         let (uid, gid) = ops.owners();
         Some((stat, ops.ino(), ops.rdev(), uid, gid, ops.inode_attrs()))
     })
@@ -2984,7 +3738,7 @@ fn stat_ino_path_dir_aware_depth(
     // turn it into a wrong ENOENT.
     if let Some(error) = first.filter(|error| {
         refused_link
-            || error.is_walk_failure()
+            || error.stops_lookup()
             || *error == narf_filesystem::FsError::PermissionDenied
     }) {
         return Err(error);
@@ -2993,7 +3747,12 @@ fn stat_ino_path_dir_aware_depth(
     // error stands.
     let retried = |result: Result<PathStat, narf_filesystem::FsError>| {
         result.map_err(|error| match first {
-            Some(first) if !error.is_walk_failure() => first,
+            Some(first)
+                if !error.stops_lookup()
+                    && error != narf_filesystem::FsError::PermissionDenied =>
+            {
+                first
+            }
             _ => error,
         })
     };
@@ -3011,16 +3770,15 @@ fn stat_ino_path_dir_aware_depth(
         if let Some(target) = proc_task_link_target(current_task_id(), probe) {
             let host = apply_chroot(&target);
             if host != probe && depth < MAX_STAT_RETRY {
-                return retried(stat_ino_path_dir_aware_depth(
-                    &host,
-                    true,
-                    depth + 1,
-                    retained_mount,
-                ));
+                return retried(stat_ino_path_dir_aware_depth(&host, true, depth + 1, found));
             }
         }
     }
     if let Some(dir) = resolve_dir_absolute(path) {
+        found.refused = !dir.admits_caller();
+        if found.getattr && !found.refused {
+            update_dir_attributes(&*dir)?;
+        }
         let (uid, gid) = dir.dir_owners();
         let attrs = dir.inode_attrs();
         // A directory has a real mtime on any filesystem that tracks one;
@@ -3090,9 +3848,10 @@ fn stat_ino_path_dir_aware_depth(
     // resolves today never pays for it. `follow_final` is threaded through,
     // which keeps `lstat` describing the final link itself while still
     // expanding the intermediate components the walk has to cross.
-    if depth < MAX_STAT_RETRY {
-        let expanded = match resolve_vfs_symlink_path_impl(path, follow_final, true) {
-            Ok(expanded) => Some(expanded),
+    if depth < MAX_STAT_RETRY && !checked_path::is_walked(path) {
+        let creds = PtraceCreds::Fs;
+        let expanded = match resolve_vfs_symlink_path_impl(path, follow_final, true, None, creds) {
+            Ok((expanded, _)) => Some(expanded),
             // A real proc exe reached through an ordinary alias still owes
             // the target access check; never turn that refusal into ENOENT.
             Err(crate::errno::wire::EACCES) => {
@@ -3113,7 +3872,7 @@ fn stat_ino_path_dir_aware_depth(
                     &expanded,
                     follow_final,
                     depth + 1,
-                    retained_mount,
+                    found,
                 ));
             }
         }
@@ -3131,11 +3890,19 @@ struct DirFdFile {
 }
 
 impl narf_filesystem::FileOps for DirFdFile {
+    fn admits_caller(&self) -> bool {
+        self.dir.admits_caller()
+    }
+
     fn ino(&self) -> u64 {
         // Forward the backing directory's real inode so fstat(2) on an
         // open dir fd matches a path-based stat of the same directory —
         // and stays distinct from the parent (systemd's rm_rf root-guard).
         self.dir.ino()
+    }
+
+    fn inode_key(&self) -> narf_filesystem::InodeKey {
+        self.dir.inode_key()
     }
 
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
@@ -3199,6 +3966,14 @@ impl narf_filesystem::FileOps for DirFdFile {
         out_size: usize,
     ) -> narf_filesystem::FsFuture<'a, narf_filesystem::FsIoctlReply> {
         self.dir.ioctl_async(cmd, arg, input, out_size)
+    }
+    fn ioctl_user<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        context: &'a dyn narf_filesystem::IoctlContext,
+    ) -> narf_filesystem::FsFuture<'a, u64> {
+        self.dir.ioctl_user(cmd, arg, context)
     }
     /// A directory fd has no readable/writable stream (read/write are
     /// EISDIR; enumeration is getdents64). Report NOT ready so a poll/epoll
@@ -3652,11 +4427,13 @@ impl crate::elf::ExecBytes for ExecSource {
 /// path resolution + shebang) — used by `execveat(fd,"",AT_EMPTY_PATH)` on a
 /// pathless fd (a memfd; systemd fexecve's its sd-executor from a sealed
 /// memfd copy). `path_owned` is then just the /proc/self/exe label.
+/// `start` is where the walk of `path_owned` starts.
 /// `sys_execve` (path from user) and `sys_execveat` (dirfd/AT_EMPTY_PATH)
 /// funnel through here.
 fn do_execve_resolved(
     ctx: &mut dyn TrapContext,
     mut path_owned: alloc::string::String,
+    start: WalkStart,
     argv_uptr: u64,
     envp_uptr: u64,
     mut image_override: Option<ExecOverride>,
@@ -3701,55 +4478,86 @@ fn do_execve_resolved(
     // ENOTDIR and `missing/../prog` ENOENT, though both normalise to a name
     // that exists. Linux opens the file before it counts argv, so these
     // errnos come ahead of an argv/envp EFAULT.
-    if image_override.is_none() && !path_owned.starts_with(HOST_ANCHORED) {
+    let mut opened = None;
+    if image_override.is_none() {
         let task = current_task_id();
-        match literal_walk_check(task, &path_owned) {
-            Err(errno) => {
-                ctx.set_return(errno_ret(errno));
-                return;
-            }
+        let anchored = path_owned.starts_with(HOST_ANCHORED);
+        let walked = if anchored {
+            walk_path(task, &path_owned, start).map(|walked| (walked, false))
+        } else {
+            walk_literal_path(task, &path_owned, start, PtraceCreds::Fs)
+        };
+        let mut walked = match walked {
+            Ok((walked, false)) => walked,
             // A named final slash/dot/dotdot was walked as a directory.
             // Do not normalize that proof away and reopen it as a file.
-            Ok(Some(_)) => {
+            Ok((_, true)) => {
                 ctx.set_return(errno_ret(EACCES));
                 return;
             }
-            Ok(None) => {}
-        }
-        if !path_owned.starts_with('/') {
+            Err(errno) => {
+                ctx.set_return(SyscallReturn::ok(errno as u64));
+                return;
+            }
+        };
+        if !anchored && !path_owned.starts_with('/') {
             path_owned = resolve_from_pin_user(task, &path_owned);
         }
-    }
 
-    // `/proc/<pid>/exe` is a magic link to the process's executable
-    // (`proc_exe_link` -> `mm->exe_file`); following it does not re-walk link
-    // text. Chromium launches every child (network service, renderers, GPU)
-    // with `execvp("/proc/self/exe", ...)`, so exec'ing the procfs node itself
-    // failed every launch.
-    if image_override.is_none() {
-        if let Some(exe) = proc_exe_magic_target(current_task_id(), &path_owned) {
+        // `/proc/<pid>/exe` is a magic link to the process's executable
+        // (`proc_exe_link` -> `mm->exe_file`); following it does not re-walk
+        // link text. Chromium launches every child (network service,
+        // renderers, GPU) with `execvp("/proc/self/exe", ...)`, so exec'ing
+        // the procfs node itself failed every launch.
+        let mut jumped = None;
+        if let Some(exe) = proc_exe_magic_target(task, &path_owned) {
+            jumped = Some(WalkStart::at(
+                &exe,
+                proc_exe_magic_inode(task, &path_owned),
+            ));
             path_owned = exe;
         }
-    }
 
-    // fexecve via the /proc/self/fd/N (or /proc/<pid>/fd/N) magic symlink:
-    // glibc's fexecve and systemd 257's sd-executor spawn open the binary
-    // O_PATH then execve("/proc/self/fd/<N>"). Resolve N to the fd's real
-    // filesystem path (on-disk binary) or, failing that, its bytes (memfd).
-    if image_override.is_none() {
-        if let Some(n) = parse_proc_self_fd(&path_owned) {
-            let t = current_task_id();
+        // fexecve via the /proc/self/fd/N (or /proc/<pid>/fd/N) magic symlink:
+        // glibc's fexecve and systemd 257's sd-executor spawn open the binary
+        // O_PATH then execve("/proc/self/fd/<N>"). Resolve N to the fd's real
+        // filesystem path (on-disk binary) or, failing that, its bytes (memfd).
+        if let Some((owner, n)) = proc_fd_link_owner(task, &path_owned) {
+            if !may_follow_proc_fd(task, owner, PtraceCreds::Fs) {
+                ctx.set_return(errno_ret(EACCES));
+                return;
+            }
             // Only an ABSOLUTE filesystem path is exec'able by re-reading the FS.
             // A pathless/anonymous fd (a memfd — systemd seals its sd-executor
             // into a memfd and fexecve's /proc/self/fd/N — whose recorded "path"
             // is an `anon_inode:` link, never a `/` path) must be exec'd from the
             // fd's own bytes instead.
-            let fs_path = fd_path_string_of(t, n).filter(|p| p.starts_with('/'));
+            let fs_path = linked_fd_path(task, owner, n);
             if let Some(real) = fs_path {
+                jumped = Some(WalkStart::at(&real, fd_inode(owner, n)));
                 path_owned = real;
-            } else if let Some(bytes) = read_fd_image(t, n) {
-                image_override = Some(bytes);
+            } else {
+                match read_fd_image(task, owner, n) {
+                    Ok(image) => image_override = image,
+                    Err(errno) => {
+                        ctx.set_return(errno_ret(errno));
+                        return;
+                    }
+                }
             }
+        }
+        // The jump lands on the file: nothing on the way to it is searched.
+        if let Some(start) = jumped {
+            walked = match walk_path(task, &path_owned, start) {
+                Ok(walked) => walked,
+                Err(errno) => {
+                    ctx.set_return(SyscallReturn::ok(errno as u64));
+                    return;
+                }
+            };
+        }
+        if image_override.is_none() {
+            opened = Some(walked);
         }
     }
     let path: &str = &path_owned;
@@ -3790,7 +4598,7 @@ fn do_execve_resolved(
         };
     let envp_refs: alloc::vec::Vec<&str> = envp_strs.iter().map(|s| s.as_str()).collect();
 
-    // Resolve an image under the caller's chroot and read its sniffing
+    // Open the image that a walk led to and read its sniffing
     // prefix. Returns the opened file, or a negative errno on failure. The errno
     // distinction is load-bearing: `execvp(3)` PATH-searches by execve'ing
     // each candidate and treating -ENOENT as "try the next dir" but -EINVAL/
@@ -3801,124 +4609,129 @@ fn do_execve_resolved(
     // Returns the image bytes AND the file they came from: the loader
     // demand-pages each PT_LOAD from the latter, so the bytes here serve only
     // the shebang sniff and the ELF metadata the parser needs.
-    let read_exec = |p: &str| -> Result<ExecOpen, i64> {
+    let read_exec = |walked: CheckedPath| -> Result<ExecOpen, i64> {
         // `do_open_execat` uses the namespace-wide LOOKUP_FOLLOW walk. A
         // filesystem-local walk restarts an absolute link at its mount root:
         // /home/daniel/.local/bin/codex then becomes /home/home/daniel/... on
         // a separately mounted /home, even though open/stat find the file.
-        // Expand through the caller's mounts and chroot before opening it.
-        // The scoped resolver already reports negative (wire) errnos, the
-        // same convention as this closure; negating them again made a
-        // symlink loop exec return +ELOOP (40) instead of -ELOOP.
-        // One walk, not two: `resolve_exec_fast` walks the path once and
-        // retains the leaf when it proves symlink-free in a single mount;
-        // only a path it cannot prove falls through to the scoped expansion
-        // plus a second resolving walk below, with all of its semantics.
-        let chrooted = resolve_from_pin(current_task_id(), p);
+        // The errnos of the walk are negative ones already, as this closure
+        // returns them.
+        let walked = walked.follow()?;
+        let ep: &str = &walked;
         // Linux checks path_noexec on the file it opened, including each
         // script interpreter, rather than the mount containing a symlink.
         // Anonymous fd images never enter this path and have no mount.
-        // One gate for both arms below, so the fast and slow paths cannot
-        // drift on which mount the check reads.
-        let check_noexec = |ep: &str| -> Result<(), i64> {
-            if narf_filesystem::any_restricted_mounts()
-                && current_mount_flags_at(ep) & narf_filesystem::mnt_flags::NOEXEC != 0
-            {
-                return Err(-EACCES);
-            }
-            Ok(())
-        };
+        if narf_filesystem::any_restricted_mounts()
+            && current_mount_flags_at(ep) & narf_filesystem::mnt_flags::NOEXEC != 0
+        {
+            return Err(-EACCES);
+        }
         // Linux keeps file::f_path from do_open_execat through
         // set_mm_exe_file; capture the selected mount with the inode before
         // any image I/O, rather than resampling a possibly overmounted path.
-        let (ep, ops, mount) = match resolve_exec_fast(&chrooted) {
-            Some((ep, ops, mount_id)) => {
-                check_noexec(&ep)?;
-                // The fast path rejects mount roots (empty relative path).
-                (ep, ops, (mount_id, false))
-            }
-            None => {
-                let ep = resolve_vfs_symlink_path_scoped(&chrooted, true)?;
-                check_noexec(&ep)?;
-                // Resolve through the caller's PRIVATE mount namespace, not the global
-                // registry: a systemd service sandbox unshare(NEWNS)s, recursively binds
-                // its rootfs onto /run/systemd/mount-rootfs, and pivot_roots into it, so
-                // the binary is reachable ONLY via that task's private mount table. The
-                // O_PATH open in find_executable already resolves namespace-aware
-                // (current_resolve_absolute); execve must match, or a pivoted service's
-                // binary (e.g. systemd-udevd → ../../bin/udevadm) is invisible → ENOENT
-                // → 203/EXIT_EXEC. (Global resolution only worked while a pivot_root bug
-                // leaked the bind into the global registry.)
-                // Pump every FS future with `poll_io_to_completion`, NOT the
-                // budget-capped `poll_blocking`: the image read streams the whole
-                // binary, and under concurrent block I/O (KDE startup streams tens of
-                // MB of DSOs while services exec) one healthy read legitimately takes
-                // more re-polls than poll_blocking's budget. The overrun surfaced as
-                // execve(2) = EIO for large binaries exec'd at busy moments
-                // (plasmashell, xdg-desktop-portal-kde, systemd-executor) while the
-                // same binaries exec'd fine when quiet. Overrunning ALSO drops the
-                // in-flight read future, abandoning a virtio-blk request that is
-                // still DMA'ing into a scratch buffer Drop just returned to the pool
-                // — the exact hazard poll_io_to_completion exists for, and which the
-                // PT_INTERP read (read_path_from_vfs) already avoids the same way.
-                let (ops, mount) = match current_resolve_absolute_with_root_identity(
-                    &ep,
-                    |fs, root, rel, mount| {
-                        let result = if rel.is_empty() {
-                            Some(fs.root_file().ok_or(narf_filesystem::FsError::InvalidPath))
-                        } else {
-                            poll_io_to_completion(narf_filesystem::resolve_async_dentry(root, rel))
-                        };
-                        (result, mount)
-                    },
-                ) {
-                    Some((Some(Ok(o)), mount)) => (o, mount),
-                    None => return Err(-ENOENT),
-                    Some((
-                        Some(Err(
-                            narf_filesystem::FsError::NotFound
-                            | narf_filesystem::FsError::InvalidPath,
-                        )),
-                        _,
-                    )) => {
-                        // This resolver opens files only: a directory (including a
-                        // mount root) is InvalidPath, not a storage failure. Linux's
-                        // do_open_execat/may_open rejects non-regular files as EACCES.
-                        if stat_path_dir_aware(&ep)
-                            .is_some_and(|st| st.mode.file_type == narf_filesystem::FileType::Dir)
-                        {
-                            return Err(-EACCES);
-                        }
-                        return Err(-path_lookup_errno(&ep, None));
-                    }
-                    // Genuinely-wedged device (2G-poll backstop exhausted) → EIO.
-                    // Loud: a silent EIO here cost a full debugging session (bash
-                    // reports only "Input/output error").
-                    Some((None, _)) => {
-                        use core::fmt::Write as _;
-                        let _ =
-                            writeln!(narf_console::Writer, "EXECVE-EIO resolve overrun path={ep}");
-                        return Err(-EIO);
-                    }
-                    // Preserve filesystem errors; only actual I/O failures are EIO.
-                    Some((Some(Err(e)), _)) => {
-                        let errno = copy_fs_errno(e);
-                        if errno == EIO {
-                            use core::fmt::Write as _;
-                            let _ = writeln!(
-                                narf_console::Writer,
-                                "EXECVE-EIO resolve err={e:?} path={ep}"
-                            );
-                        }
-                        return Err(-errno);
-                    }
+        //
+        // Resolve through the caller's PRIVATE mount namespace, not the global
+        // registry: a systemd service sandbox unshare(NEWNS)s, recursively binds
+        // its rootfs onto /run/systemd/mount-rootfs, and pivot_roots into it, so
+        // the binary is reachable ONLY via that task's private mount table. The
+        // O_PATH open in find_executable already resolves namespace-aware
+        // (current_resolve_absolute); execve must match, or a pivoted service's
+        // binary (e.g. systemd-udevd → ../../bin/udevadm) is invisible → ENOENT
+        // → 203/EXIT_EXEC. (Global resolution only worked while a pivot_root bug
+        // leaked the bind into the global registry.)
+        // Pump every FS future with `poll_io_to_completion`, NOT the
+        // budget-capped `poll_blocking`: the image read streams the whole
+        // binary, and under concurrent block I/O (KDE startup streams tens of
+        // MB of DSOs while services exec) one healthy read legitimately takes
+        // more re-polls than poll_blocking's budget. The overrun surfaced as
+        // execve(2) = EIO for large binaries exec'd at busy moments
+        // (plasmashell, xdg-desktop-portal-kde, systemd-executor) while the
+        // same binaries exec'd fine when quiet. Overrunning ALSO drops the
+        // in-flight read future, abandoning a virtio-blk request that is
+        // still DMA'ing into a scratch buffer Drop just returned to the pool
+        // — the exact hazard poll_io_to_completion exists for, and which the
+        // PT_INTERP read (read_path_from_vfs) already avoids the same way.
+        let follow = walked.follows(true);
+        let (ops, parent, mount) =
+            match current_resolve_walked_with_root_identity(ep, |fs, root, rel, mount| {
+                let result = if rel.is_empty() {
+                    Some(
+                        fs.root_file()
+                            .map(|file| (file, None))
+                            .ok_or(narf_filesystem::FsError::InvalidPath),
+                    )
+                } else if follow {
+                    poll_io_to_completion(narf_filesystem::resolve_async_dentry_parent(root, rel))
+                } else {
+                    poll_io_to_completion(narf_filesystem::resolve_async_dentry_parent_nofollow(
+                        root, rel,
+                    ))
                 };
-                (ep, ops, mount)
-            }
-        };
+                (result, mount)
+            }) {
+                Some((Some(Ok((o, parent))), mount)) => (o, parent, mount),
+                // Nothing to look the name up in: ENOTDIR below a file.
+                None => return Err(-path_lookup_errno(ep, None)),
+                Some((
+                    Some(Err(
+                        narf_filesystem::FsError::NotFound | narf_filesystem::FsError::InvalidPath,
+                    )),
+                    _,
+                )) => {
+                    // This resolver opens files only: a directory (including a
+                    // mount root) is InvalidPath, not a storage failure. Linux's
+                    // do_open_execat/may_open rejects non-regular files as EACCES.
+                    if stat_path_dir_aware(ep)
+                        .is_some_and(|st| st.mode.file_type == narf_filesystem::FileType::Dir)
+                    {
+                        return Err(-EACCES);
+                    }
+                    return Err(-path_lookup_errno(ep, None));
+                }
+                // Genuinely-wedged device (2G-poll backstop exhausted) → EIO.
+                // Loud: a silent EIO here cost a full debugging session (bash
+                // reports only "Input/output error").
+                Some((None, _)) => {
+                    use core::fmt::Write as _;
+                    let _ = writeln!(narf_console::Writer, "EXECVE-EIO resolve overrun path={ep}");
+                    return Err(-EIO);
+                }
+                // Preserve filesystem errors; only actual I/O failures are EIO.
+                Some((Some(Err(e)), _)) => {
+                    let errno = copy_fs_errno(e);
+                    if errno == EIO {
+                        use core::fmt::Write as _;
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "EXECVE-EIO resolve err={e:?} path={ep}"
+                        );
+                    }
+                    return Err(-errno);
+                }
+            };
+        may_exec_inode(current_task_id(), &*ops).map_err(|errno| -errno)?;
         let stat = ops.stat();
-        if stat.mode.file_type != narf_filesystem::FileType::File {
-            return Err(-EACCES);
+        // `security_file_open` for a file opened with `__FMODE_EXEC`.
+        let open = crate::landlock::OpenFor {
+            read: true,
+            write: false,
+            exec: true,
+        };
+        let image = crate::landlock::Found::File(&*ops);
+        crate::landlock::file_open(current_task_id(), ep, image, open).map_err(|errno| -errno)?;
+        // `do_open_execat` opens the image through `->open`, so the
+        // directory it was found in checks it as an open would
+        // (`fscrypt_file_open`: EPERM for a file not of an encrypted
+        // directory's policy, ENOKEY for a locked one).
+        if let Some(check) = parent
+            .as_ref()
+            .and_then(|parent| parent.check_open_child(ops.as_ref()))
+        {
+            match poll_io_to_completion(check) {
+                Some(Ok(())) => {}
+                Some(Err(e)) => return Err(-copy_fs_errno(e)),
+                None => return Err(-EIO),
+            }
         }
         let file_size = stat.size as usize;
         if file_size == 0 {
@@ -3983,7 +4796,7 @@ fn do_execve_resolved(
         }
         buf.truncate(off);
         crate::mapped_file::overlay_dirty(&ops, 0, &mut buf, epoch);
-        Ok((buf, ops, file_size as u64, ep, mount))
+        Ok((buf, ops, file_size as u64, walked.into_path(), mount))
     };
 
     // Step 3: read the image. A leading `#!` is an interpreter directive
@@ -4019,9 +4832,13 @@ fn do_execve_resolved(
         }
         exec_src = ExecSource::Mem(image.bytes);
     } else {
+        let Some(mut walked) = opened else {
+            ctx.set_return(errno_ret(ENOENT));
+            return;
+        };
         let mut depth = 0u32;
         loop {
-            let (prefix, resolved_ops, file_size, mount_path, mount) = match read_exec(&cur_path) {
+            let (prefix, resolved_ops, file_size, mount_path, mount) = match read_exec(walked) {
                 Ok(b) => b,
                 Err(code) => {
                     ctx.set_return(SyscallReturn::ok(code as u64));
@@ -4062,6 +4879,13 @@ fn do_execve_resolved(
                 new_argv.extend(cur_argv.iter().skip(1).cloned());
                 // `open_exec(i_name)` walks from AT_FDCWD too, so a relative
                 // interpreter (`#!./interp`) resolves against the cwd.
+                walked = match walk_path(current_task_id(), interp, WalkStart::default()) {
+                    Ok(walked) => walked,
+                    Err(errno) => {
+                        ctx.set_return(SyscallReturn::ok(errno as u64));
+                        return;
+                    }
+                };
                 cur_name = interp.into();
                 cur_path = resolve_from_pin_user(current_task_id(), interp);
                 cur_argv = new_argv;
@@ -4094,6 +4918,15 @@ fn do_execve_resolved(
 
     let task = current_task_id();
 
+    // `prepare_bprm_creds`: whether the program may gain privileges depends on
+    // who traces the thread, and that stays as it is from here until the
+    // program is in place or the exec has failed. Another thread's exec that
+    // came first ends this thread, or fails and lets it go on.
+    let Ok(cred_guard) = crate::exec_lock::CredGuard::lock_interruptible(task) else {
+        restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_NOINTR);
+        return;
+    };
+
     // `bprm_creds_from_file`: the credential this exec will install, from
     // the file actually being mapped — after a `#!` line that is the
     // interpreter, whose set-id bits apply while the script's do not, as in
@@ -4109,7 +4942,10 @@ fn do_execve_resolved(
     // the set-user-ID file's owner.)
     let exec_cred = {
         let mount_path = exec_mount_path.unwrap_or_else(|| resolve_from_pin(task, &cur_path));
-        match exec_prepare_credentials(task, exec_file.as_deref(), &mount_path) {
+        // `bprm->file->f_path.mnt`: for a descriptor's own file, the mount it
+        // was opened on, and not one that a path leads to now.
+        let mount_id = exe_identity.as_ref().and_then(|exe| exe.mount_id);
+        match exec_prepare_credentials(task, exec_file.as_deref(), &mount_path, mount_id) {
             Ok(cred) => cred,
             // `security_bprm_creds_from_file` failed (`get_file_caps`):
             // the exec fails before anything is loaded.
@@ -4161,9 +4997,14 @@ fn do_execve_resolved(
             ctx.set_return(errno_ret(ENOENT)); // -ENOENT
             return;
         }
-        // `open_exec` of the interpreter failed `path_noexec`.
-        Err(crate::process::ProcessLoadError::InterpNoExec) => {
-            ctx.set_return(errno_ret(EACCES));
+        // `open_exec` of the interpreter failed: its walk, or `path_noexec`.
+        Err(crate::process::ProcessLoadError::InterpRefused(errno)) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+        // `security_mmap_addr` refused one of the image's segments.
+        Err(crate::process::ProcessLoadError::Load(crate::LoadBytesError::BelowMmapMinAddr)) => {
+            ctx.set_return(errno_ret(EPERM));
             return;
         }
         Err(_) => {
@@ -4190,6 +5031,7 @@ fn do_execve_resolved(
     let image = alloc::boxed::Box::new(ExecImage {
         process: new_proc,
         cred: exec_cred,
+        cred_guard,
         argv: cur_argv,
         path: cur_path,
         exe: exe_identity,
@@ -4212,6 +5054,9 @@ fn do_execve_resolved(
 pub(crate) struct ExecImage {
     process: crate::UserProcess,
     cred: ExecCred,
+    /// Held since before `cred` was worked out. If the image runs on the group
+    /// leader's task, that one releases it.
+    cred_guard: crate::exec_lock::CredGuard,
     argv: alloc::vec::Vec<alloc::string::String>,
     /// The binary that is mapped (the interpreter, for a script).
     path: alloc::string::String,
@@ -4292,6 +5137,7 @@ pub(crate) fn exec_commit(
     let ExecImage {
         process: new_proc,
         cred: exec_cred,
+        cred_guard,
         argv: cur_argv,
         path: cur_path,
         exe,
@@ -4356,6 +5202,23 @@ pub(crate) fn exec_commit(
     // copied, so the sweep never closes the sibling's descriptors.
     crate::fd::unshare_table(task);
     crate::fd::close_cloexec(task);
+    let inodes =
+        crate::perf_event::exec_image_inodes(task, &new_proc.loaded_mappings, &cur_path);
+    // `exec_mmap` takes `exec_update_lock`: from the credential to the address
+    // space, nobody finds one of them new and another one old.
+    let Ok(update) = cred_guard.start_update() else {
+        // Killed, with the old program half gone. This need not return, so
+        // nothing may be left to drop.
+        drop(inodes);
+        drop(argv_refs);
+        drop(new_proc);
+        drop(cur_argv);
+        drop(cur_path);
+        drop(exe);
+        drop(cred_guard);
+        terminate_current_task(ctx, task, 9, false);
+        return;
+    };
     // Point of no return: install the credential. After the close-on-exec
     // sweep, as `begin_new_exec` orders it, so the dumpability change never
     // exposes descriptors that should already be gone.
@@ -4370,12 +5233,21 @@ pub(crate) fn exec_commit(
     }
     // Commit perf enable_on_exec and PERF_RECORD_COMM only after both the new
     // image and its Linux comm name have been published.
-    crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &cur_path);
+    let shown = cur_path.trim_start_matches(HOST_ANCHORED);
+    crate::perf_event::on_exec(task, &new_proc.loaded_mappings, &inodes, shown);
+    drop(inodes);
     // /proc/[pid]/exe: `cur_path` survived the shebang loop, so it names
     // the binary actually being mapped (the interpreter for scripts).
     set_proc_exe_image(task, &cur_path, exe);
-    set_proc_image_mappings(task, &new_proc.loaded_mappings, &cur_path);
+    set_proc_image_mappings(task, &new_proc.loaded_mappings, shown);
 
+    // `exec_task_namespaces`: the program goes into the time namespace that
+    // the old one had for its children, and nothing has run in its memory yet.
+    // `begin_new_exec` ends in SIGKILL if that fails.
+    #[cfg(feature = "container")]
+    if crate::time_ns::exec(task, &new_proc.address_space).is_err() {
+        raise_group_signal(task, 9, GroupSigInfo::Kernel);
+    }
 
     // Step 5: swap the scheduler slot's AS Arc. Without this the
     // poll path's later activate() would still target the old AS
@@ -4397,6 +5269,10 @@ pub(crate) fn exec_commit(
     if let Some(old) = prev_slot_as.as_ref() {
         narf_memory::ksm::execve(old, &new_proc.address_space);
     }
+    // `setup_new_exec`: who asks for access from now on asks about the new
+    // program. Before the tracer is told of the exec, as it may do so then.
+    drop(update);
+    drop(cred_guard);
 
     // Own-stack model: there is no poll trap-back half to apply a staged
     // ExecRequest after a longjmp. Apply the new image inline — activate the new
@@ -4488,14 +5364,11 @@ pub(crate) fn exec_commit(
         {
             // Linux arm64 flush_thread clears TLS and FPSIMD during exec.
             // NARF does not stage an AArch64 TLS image here, so the new image
-            // begins with an explicit zero thread pointer and clean Q/FP state.
-            // SAFETY: TPIDR_EL0 is writable at EL1; `reset_fp` is aligned and
-            // FPEN is enabled on every booted CPU.
+            // begins with an explicit zero thread pointer. The clean Q/FP
+            // state is loaded right before the jump into the new image below.
+            // SAFETY: TPIDR_EL0 is writable at EL1.
             unsafe { narf_scheduler::set_user_tls_base(0) };
             narf_scheduler::stackful::set_current_user_tls_base(0);
-            let reset_fp = narf_arch::aarch64::UserFpState::zeroed();
-            // SAFETY: `reset_fp` is live and aligned; FPEN is enabled at EL1.
-            unsafe { narf_arch::aarch64::restore_user_fp_state(reset_fp.as_ptr()) };
         }
         // The new AS is active and referenced by the slot; the pre-exec AS
         // (if Step 5 displaced one) is dead to this task. Release both local
@@ -4526,8 +5399,23 @@ pub(crate) fn exec_commit(
         // the tracer left in them.
         let traced = crate::ptrace::is_traced(task) && report_exec_with_image(ctx, entry, rsp, old_tid);
         let top = narf_scheduler::stackful::current_stackful_stack_top();
-        // This jump skips the syscall return path and its CPU-time hook.
+        // `flush_thread`'s clean FPSIMD state for the new image. Loaded last,
+        // right before each jump: kernel code is hard-float, so anything
+        // compiled in between could leave kernel values in the vector
+        // registers the new image starts with.
+        #[cfg(target_arch = "aarch64")]
+        let reset_fp = narf_arch::aarch64::UserFpState::zeroed();
+        // This jump skips the syscall return path: its CPU-time hook, and the
+        // end of the mark that a call restarted after a wait leaves.
         narf_scheduler::cputime::user_enter();
+        if let Some(uctx) = crate::user_task::current_user_task() {
+            // SAFETY: the task's own pinned context; atomic store only.
+            unsafe {
+                (*uctx)
+                    .syscall_parked_restarting
+                    .store(false, Ordering::Release);
+            }
+        }
         if traced {
             if let Some(uctx) = crate::user_task::current_user_task() {
                 // SAFETY: the task's own context, which holds the registers
@@ -4540,9 +5428,14 @@ pub(crate) fn exec_commit(
                         narf_arch::x86_64::user_mode::enter_user_mode_compat_resume_at_top(state, top)
                     };
                 }
-                // SAFETY: new AS active; the state is the new image's, as the
-                // tracer left it; resets the kernel stack to this task's top.
-                unsafe { narf_scheduler::enter_user_mode_resume_at_top(state, top) };
+                // SAFETY: `reset_fp` is live and aligned and FPEN is enabled;
+                // new AS active; the state is the new image's, as the tracer
+                // left it; resets the kernel stack to this task's top.
+                unsafe {
+                    #[cfg(target_arch = "aarch64")]
+                    narf_arch::aarch64::restore_user_fp_state(reset_fp.as_ptr());
+                    narf_scheduler::enter_user_mode_resume_at_top(state, top)
+                };
             }
         }
         #[cfg(target_arch = "x86_64")]
@@ -4554,9 +5447,14 @@ pub(crate) fn exec_commit(
                 narf_arch::x86_64::user_mode::enter_user_mode_compat_at_top(entry, rsp, top)
             };
         }
-        // SAFETY: new AS active; entry/rsp mapped by the loader; resets the EL1
-        // exception stack to this task's top and enters the new image.
-        unsafe { narf_scheduler::enter_user_mode_at_top(entry, rsp, top) };
+        // SAFETY: `reset_fp` (aarch64) is live and aligned and FPEN is
+        // enabled; new AS active; entry/rsp mapped by the loader; resets the
+        // EL1 exception stack to this task's top and enters the new image.
+        unsafe {
+            #[cfg(target_arch = "aarch64")]
+            narf_arch::aarch64::restore_user_fp_state(reset_fp.as_ptr());
+            narf_scheduler::enter_user_mode_at_top(entry, rsp, top)
+        };
     }
 
     // Tell the tracer the exec happened (see the own-stack path above).
@@ -4645,15 +5543,7 @@ pub(crate) fn exec_commit(
 /// `/proc/<pid>/exe` names for a caller `task`, as the caller-view path exec
 /// recorded. `None` for any other path, or a task that has not exec'd.
 pub(crate) fn proc_exe_magic_target(task: u64, path: &str) -> Option<alloc::string::String> {
-    let rest = path.strip_prefix("/proc/")?;
-    let (who, tail) = rest.split_once('/')?;
-    if tail != "exe" {
-        return None;
-    }
-    let owner = match who {
-        "self" | "thread-self" => task,
-        pid => proc_pid_to_tid(accept_pid_from(task, pid.parse::<u64>().ok()?)?),
-    };
+    let owner = proc_exe_link_owner(task, path)?;
     crate::proc_identity::read(owner, |state| state.exe.clone())
         .flatten()
         .or_else(|| {
@@ -4665,23 +5555,40 @@ pub(crate) fn proc_exe_magic_target(task: u64, path: &str) -> Option<alloc::stri
         .map(|exe| exe.as_ref().clone())
 }
 
-/// Parse `/proc/self/fd/<N>`, `/proc/thread-self/fd/<N>` or
-/// `/proc/<pid>/fd/<N>` → the fd number `N`. These are the magic symlinks
-/// glibc's fexecve / systemd's spawn execve.
+/// The task a `/proc/self/exe`, `/proc/thread-self/exe` or `/proc/<pid>/exe`
+/// link (caller view) refers to.
+fn proc_exe_link_owner(task: u64, path: &str) -> Option<u64> {
+    let rest = path.strip_prefix("/proc/")?;
+    let (who, tail) = rest.rsplit_once('/')?;
+    if tail != "exe" {
+        return None;
+    }
+    if who.contains("/task/") {
+        return proc_dir_task(task, who);
+    }
+    Some(match who {
+        "self" | "thread-self" => task,
+        pid => proc_pid_to_tid(accept_pid_from(task, pid.parse::<u64>().ok()?)?),
+    })
+}
+
+/// The file whose name [`proc_exe_magic_target`] returns.
+fn proc_exe_magic_inode(task: u64, path: &str) -> Option<narf_filesystem::HeldInode> {
+    let owner = proc_exe_link_owner(task, path)?;
+    let file = |task| crate::proc_identity::read(task, |state| state.exe_file.clone()).flatten();
+    file(owner)
+        .or_else(|| file(proc_pid_to_tid(task_to_pid_raw(owner)?)))
+        .map(|exe| narf_filesystem::HeldInode::of_file(exe.ops))
+}
+
+/// Parse `/proc/self/fd/<N>`, `/proc/thread-self/fd/<N>`,
+/// `/proc/<pid>/fd/<N>` or `/proc/<pid>/task/<tid>/fd/<N>` → the fd number
+/// `N`. These are the magic symlinks glibc's fexecve / systemd's spawn execve.
 pub(crate) fn parse_proc_self_fd(path: &str) -> Option<u32> {
-    let rest = if let Some(r) = path
-        .strip_prefix("/proc/self/fd/")
-        .or_else(|| path.strip_prefix("/proc/thread-self/fd/"))
-    {
-        r
-    } else {
-        let r = path.strip_prefix("/proc/")?;
-        let (pid, tail) = r.split_once("/fd/")?;
-        if pid.parse::<u64>().is_err() {
-            return None;
-        }
-        tail
-    };
+    let (who, rest) = path.strip_prefix("/proc/")?.split_once("/fd/")?;
+    if !is_proc_task_dir(who) {
+        return None;
+    }
     // Reject a trailing sub-path (e.g. /proc/self/fd/3/foo) — only the bare fd.
     if rest.is_empty() || rest.contains('/') {
         return None;
@@ -4738,13 +5645,10 @@ fn proc_task_link_path(task: u64, host_path: &str) -> bool {
     let Some(rest) = visible.strip_prefix("/proc/") else {
         return false;
     };
-    let Some((who, leaf)) = rest.split_once('/') else {
+    let Some((who, leaf)) = rest.rsplit_once('/') else {
         return false;
     };
-    if !matches!(leaf, "root" | "cwd" | "exe") {
-        return false;
-    }
-    who == "self" || who == "thread-self" || who.parse::<u64>().is_ok()
+    matches!(leaf, "root" | "cwd" | "exe") && is_proc_task_dir(who)
 }
 
 /// The pathname a `/proc/<pid>/{root,cwd,exe}` magic link points at, for a
@@ -4798,14 +5702,97 @@ pub(crate) fn proc_task_link_target(
     Some(alloc::string::String::from(target))
 }
 
+/// What the `/proc/<pid>/{root,cwd,exe}` link that [`proc_task_link_target`]
+/// read jumps to.
+fn proc_task_link_inode(task: u64, host_path: &str) -> Option<narf_filesystem::HeldInode> {
+    use narf_filesystem::procfs::pid_ext::PidExtField;
+    let (who, leaf) = visible_path_of(task, host_path)?
+        .strip_prefix("/proc/")?
+        .rsplit_once('/')?;
+    let owner = proc_dir_task(task, who)?;
+    let field = match leaf {
+        "root" => PidExtField::Root,
+        "cwd" => PidExtField::Cwd,
+        "exe" => PidExtField::Exe,
+        _ => return None,
+    };
+    let tid = task_to_linux_tid_raw(owner)
+        .or_else(|| task_to_pid_raw(owner))
+        .unwrap_or(owner);
+    proc_link_inode(tid, field)
+}
+
+/// What `do_open_execat` asks of the file it has found (`may_open` with
+/// MAY_EXEC): it is a regular file, and the task may execute it by its mode and
+/// ACL. A capability overrides those only for a file with at least one x bit.
+/// Errors are POSITIVE errnos.
+#[inline(never)]
+pub(crate) fn may_exec_inode(
+    task: u64,
+    file: &dyn narf_filesystem::FileOps,
+) -> Result<(), i64> {
+    let is_regular =
+        |mode: narf_filesystem::Mode| mode.file_type == narf_filesystem::FileType::File;
+    if !file.admits_caller() || !is_regular(file.stat().mode) {
+        return Err(EACCES);
+    }
+    // Some filesystems know the mode only once the inode is read.
+    let mode = match poll_io_to_completion(file.stat_async()) {
+        Some(Ok(stat)) => stat.mode,
+        Some(Err(error)) => return Err(copy_fs_errno(error)),
+        None => return Err(EIO),
+    };
+    if !is_regular(mode) {
+        return Err(EACCES);
+    }
+    // `fuse_permission` without `default_permissions`: whose x bit it is does
+    // not matter, the server decides when the file is opened.
+    if file.setattr_forced() {
+        return if mode.perms & 0o111 != 0 {
+            Ok(())
+        } else {
+            Err(EACCES)
+        };
+    }
+    let (uid, gid) = file.owners();
+    let request = narf_filesystem::AccessRequest {
+        read: false,
+        write: false,
+        exec: true,
+    };
+    node_permission(task, Some(file), mode.perms, uid, gid, false, request)
+}
+
 /// Read an entire open fd's contents into a Vec (for `execveat(fd,"",
 /// AT_EMPTY_PATH)` on a pathless fd such as a memfd). Returns None if the fd
 /// isn't open, isn't readable, or is empty.
-pub(crate) fn read_fd_image(task: u64, fd: u32) -> Option<ExecOverride> {
-    let (ops, description) = fd::with_table(task, |table| {
+///
+/// `Err` is the positive errno of a file that the calling `task` may not
+/// execute.
+pub(crate) fn read_fd_image(
+    task: u64,
+    owner: u64,
+    fd: u32,
+) -> Result<Option<ExecOverride>, i64> {
+    let opened = fd::with_table(owner, |table| {
         Some((table.get(fd)?.ops.clone(), table.description(fd)?))
     })
-    .flatten()?;
+    .flatten();
+    let Some((ops, description)) = opened else {
+        return Ok(None);
+    };
+    if path_noexec(&*ops, Some(&description)) {
+        return Err(EACCES);
+    }
+    may_exec_inode(task, &*ops)?;
+    crate::landlock::reopen_to_execute(task, &description, &*ops)?;
+    Ok(read_file_image(ops, &description))
+}
+
+fn read_file_image(
+    ops: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    description: &crate::fd::OpenFileDescription,
+) -> Option<ExecOverride> {
     // Pin source and OFD together before a CLONE_FILES sibling may reuse fd.
     // name() and all inode/I/O operations run after the fd-table lock.
     let name = description.name();
@@ -5657,12 +6644,7 @@ const MS_MOVE: u64 = 1 << 13;
 const MS_REC: u64 = 1 << 14;
 // Mount-propagation flags. When any of these is set, Linux `mount(2)` ONLY
 // changes the propagation type of the mount already at `target` — source,
-// fstype and data are ignored and nothing new is mounted. NARF does not model
-// propagation (all mounts are effectively private), so honouring these as a
-// no-op success is the correct behaviour. systemd's generator/service sandbox
-// does `mount(NULL, "/", NULL, MS_SLAVE|MS_REC, NULL)` right after
-// `clone(CLONE_NEWNS)`; failing it aborted the sandbox fork ("Protocol error")
-// and left an empty generator dir that tripped systemd's rm_rf root-guard.
+// fstype and data are ignored and nothing new is mounted (`do_change_type`).
 const MS_UNBINDABLE: u64 = 1 << 17;
 const MS_PRIVATE: u64 = 1 << 18;
 const MS_SLAVE: u64 = 1 << 19;
@@ -5748,26 +6730,14 @@ fn statfs_f_flags(mnt: u64, sb: u64) -> u64 {
 
 /// Errors are POSITIVE errnos. The destination is only touched after the
 /// filesystem answered — `user_statfs`/`fd_statfs` run `vfs_statfs` first and
-/// `copy_to_user` last — so a bad `buf` never hides a lookup error.
-fn fill_statfs_for_path(path: &str, buf_ptr: u64, follow: bool) -> Result<(), i64> {
-    // Both statfs(path) and fstatfs(fd) hand us a path in the caller's
-    // namespace: fds deliberately retain a chroot-relative path so
-    // /proc/self/fd can expose a reopenable link. Re-root it before finding
-    // the backing mount, otherwise a chrooted PID 1's /run resolves against
-    // NARF's host root rather than /mnt/run.
-    let path = resolve_from_pin(current_task_id(), path);
-    // `user_statfs` looks the name up with LOOKUP_FOLLOW, so a final symlink
-    // answers for its target's filesystem. A descriptor names its file.
-    let path = if follow {
-        resolve_vfs_symlink_path(&path, true).unwrap_or(path)
-    } else {
-        path
-    };
+/// `copy_to_user` last — so a bad `buf` never hides a lookup error. `path` is
+/// that of the file itself, in host coordinates.
+fn fill_statfs_for_path(path: &str, buf_ptr: u64) -> Result<(), i64> {
     // `statfs_by_dentry`: the superblock behind `path` answers. Its
     // `->statfs` reports `sb->s_magic` as `f_type` — `FsInstance::magic`,
     // which callers detect the filesystem by (elogind's CGROUP2_SUPER_MAGIC
     // at /sys/fs/cgroup, sd-device's SYSFS_MAGIC) — and the capacity numbers.
-    let fs = match current_fs_arc_at(&path) {
+    let fs = match current_fs_arc_at(path) {
         Some(fs) => fs,
         None => return Err(ENOENT),
     };
@@ -5784,13 +6754,13 @@ fn fill_statfs_for_path(path: &str, buf_ptr: u64, follow: bool) -> Result<(), i6
     };
     // `vfs_statfs`: `buf->f_flags = calculate_f_flags(path->mnt)`.
     let f_flags = statfs_f_flags(
-        current_mount_flags_at(&path),
+        current_mount_flags_at(path),
         narf_filesystem::sb_flags::of(&fs),
     );
     // `u64_to_fsid(huge_encode_dev(sb->s_dev))` unless the filesystem
     // derives its own; `huge_encode_dev` is the encoding `st_dev` reports.
     let f_fsid = fs.statfs_fsid().unwrap_or_else(|| {
-        stat_ino_path_dir_aware(&path)
+        stat_ino_path_dir_aware(path)
             .map(|stat| stat.5.dev)
             .unwrap_or(0)
     });
@@ -5847,6 +6817,9 @@ pub fn current_mount_namespace() -> Option<alloc::sync::Arc<narf_filesystem::Mou
         return None;
     }
     let task = current_task_id();
+    if crate::umh::walks_as_kernel(task) {
+        return None;
+    }
     let g = TASK_MOUNT_NS.lock();
     g.as_ref().and_then(|m| m.get(&task).cloned())
 }
@@ -5904,6 +6877,10 @@ pub fn __test_mount_namespaces_reset() {
     TASK_MOUNT_NS_COUNT.store(0, core::sync::atomic::Ordering::Release);
 }
 
+/// Run `resolve` on the filesystem that `path` leads to, with the directory to
+/// start from and the way from there. That is the root of the mount and all of
+/// the way on it, or where the walk of a [`CheckedPath`] ended and its last
+/// component.
 pub(crate) fn current_resolve_absolute<R, F>(path: &str, resolve: F) -> Option<R>
 where
     F: FnOnce(
@@ -5912,6 +6889,9 @@ where
         &str,
     ) -> R,
 {
+    if let Some(place) = checked_path::place_of(path) {
+        return place.resolve(|fs, dir, name, _| resolve(fs, dir, name));
+    }
     if let Some(ns) = current_mount_namespace() {
         ns.resolve_absolute_with_root(path, resolve)
     } else {
@@ -5919,10 +6899,27 @@ where
     }
 }
 
+/// [`current_resolve_absolute_with_root_identity`] that goes on from where the
+/// walk of `path` ended, as [`current_resolve_absolute`] does.
+fn current_resolve_walked_with_root_identity<R, F>(path: &str, resolve: F) -> Option<R>
+where
+    F: FnOnce(
+        &dyn narf_filesystem::FsInstance,
+        alloc::sync::Arc<narf_filesystem::Dentry>,
+        &str,
+        (u64, bool),
+    ) -> R,
+{
+    match checked_path::place_of(path) {
+        Some(place) => place.resolve(resolve),
+        None => current_resolve_absolute_with_root_identity(path, resolve),
+    }
+}
+
 // Linux fs/exec.c::do_open_execat retains the file's selected f_path;
 // local reference HEAD b90c984d615e8ce2af96f5b1411a962d83fed2ad. Select
 // the root, inode lookup context and mount facts from one routing snapshot.
-fn current_resolve_absolute_with_root_identity<R, F>(path: &str, resolve: F) -> Option<R>
+pub(crate) fn current_resolve_absolute_with_root_identity<R, F>(path: &str, resolve: F) -> Option<R>
 where
     F: FnOnce(
         &dyn narf_filesystem::FsInstance,
@@ -5950,6 +6947,10 @@ where
         &str,
     ) -> R,
 {
+    if let Some(place) = checked_path::parent_place_of(path) {
+        let (dir, name) = place.parent()?;
+        return Some(f(place.fs(), dir, name));
+    }
     if let Some(ns) = current_mount_namespace() {
         ns.resolve_parent_absolute(path, f)
     } else {
@@ -5957,38 +6958,12 @@ where
     }
 }
 
-/// Namespace-aware `resolve_two_parents_absolute` — the cross-DIRECTORY
-/// rename counterpart of [`current_resolve_parent_absolute`].
-pub(crate) fn current_resolve_two_parents_absolute<R, F>(a: &str, b: &str, f: F) -> Option<R>
-where
-    F: FnOnce(
-        &dyn narf_filesystem::FsInstance,
-        alloc::sync::Arc<dyn narf_filesystem::DirOps>,
-        &str,
-        alloc::sync::Arc<dyn narf_filesystem::DirOps>,
-        &str,
-    ) -> R,
-{
-    if let Some(ns) = current_mount_namespace() {
-        ns.resolve_two_parents_absolute(a, b, f)
-    } else {
-        narf_filesystem::registry().resolve_two_parents_absolute(a, b, f)
-    }
-}
-
-pub(crate) fn current_clone_tree_at(
-    path: &str,
-) -> Option<alloc::sync::Arc<dyn narf_filesystem::FsInstance>> {
-    if let Some(ns) = current_mount_namespace() {
-        ns.clone_tree_at(path)
-    } else {
-        narf_filesystem::registry().clone_tree_at(path)
-    }
-}
-
 pub(crate) fn current_fs_arc_at(
     path: &str,
 ) -> Option<alloc::sync::Arc<dyn narf_filesystem::FsInstance>> {
+    if let Some(place) = checked_path::place_of(path) {
+        return Some(place.mount_fs());
+    }
     if let Some(ns) = current_mount_namespace() {
         ns.fs_arc_at(path)
     } else {
@@ -6011,60 +6986,113 @@ pub(crate) fn current_mount_list() -> alloc::vec::Vec<alloc::string::String> {
         .unwrap_or_else(|| narf_filesystem::registry().list())
 }
 
-type DetachedMountSubtree = (
-    alloc::sync::Arc<dyn narf_filesystem::FsInstance>,
-    alloc::vec::Vec<(
-        alloc::string::String,
-        alloc::sync::Arc<dyn narf_filesystem::FsInstance>,
-    )>,
-);
-
-pub(crate) fn current_clone_mount_subtree(
+/// `__do_loopback` in the caller's mount namespace — see
+/// [`narf_filesystem::VfsRegistry::clone_mount_tree`].
+pub(crate) fn current_clone_mount_tree(
     path: &str,
     recursive: bool,
-) -> Option<DetachedMountSubtree> {
-    let base = if path == "/" {
-        "/"
+    purpose: narf_filesystem::propagation::CloneFor,
+) -> Result<alloc::vec::Vec<narf_filesystem::propagation::TreeMount>, narf_filesystem::FsError> {
+    let path = if path == "/" {
+        path
     } else {
         path.trim_end_matches('/')
     };
-    let root = current_clone_tree_at(base)?;
-    if !recursive {
-        return Some((root, alloc::vec::Vec::new()));
+    if let Some(ns) = current_mount_namespace() {
+        ns.clone_mount_tree(path, recursive, purpose)
+    } else {
+        narf_filesystem::registry().clone_mount_tree(path, recursive, purpose)
     }
-    let paths = current_mount_namespace()
-        .map(|ns| ns.list())
-        .unwrap_or_else(|| narf_filesystem::registry().list());
-    let mut seen = alloc::collections::BTreeSet::new();
-    let mut descendants = alloc::vec::Vec::new();
-    for mount_path in paths {
-        if mount_path.len() <= base.len()
-            || !mount_path.starts_with(base)
-            || (base != "/" && mount_path.as_bytes().get(base.len()) != Some(&b'/'))
-        {
-            continue;
-        }
-        let relative = if base == "/" {
-            alloc::format!("/{}", mount_path.trim_start_matches('/'))
+}
+
+/// Attach a tree of mounts, root first, on top at `path` (`graft_tree`).
+pub(crate) fn current_mount_tree_on_top(
+    authority: &narf_capabilities::Cap<narf_filesystem::MountPoint, narf_capabilities::Grant>,
+    path: &str,
+    tree: alloc::vec::Vec<narf_filesystem::propagation::TreeMount>,
+) -> Result<(), narf_filesystem::FsError> {
+    if let Some(ns) = current_mount_namespace() {
+        ns.mount_tree_on_top(authority, path, tree)
+    } else {
+        narf_filesystem::registry().mount_tree_on_top(authority, path, tree)
+    }
+    .map(|_| ())
+}
+
+/// `do_set_group` in the caller's mount namespace.
+pub(crate) fn current_share_mount_group(
+    from: &str,
+    to: &str,
+) -> Result<(), narf_filesystem::FsError> {
+    if let Some(ns) = current_mount_namespace() {
+        ns.share_group(from, to)
+    } else {
+        narf_filesystem::registry().share_group(from, to)
+    }
+}
+
+/// `MNT_DETACH`: detach the topmost mount at `path` with every mount below
+/// it.
+fn current_unmount_tree(path: &str) -> Result<(), narf_filesystem::FsError> {
+    if let Some(ns) = current_mount_namespace() {
+        ns.unmount_tree(path)
+    } else {
+        narf_filesystem::registry().unmount_tree(path)
+    }
+}
+
+/// `propagate_mount_busy`: whether unmounting the mount at `target` would
+/// take a copy of it, on a mount its parent propagates to, that is in use — a
+/// task of that namespace has its cwd or root there, or a file was opened
+/// through it.
+fn propagated_unmount_busy(target: &str) -> bool {
+    let own = current_mount_namespace();
+    let copies = match own.as_ref() {
+        Some(ns) => ns.propagated_unmounts(target),
+        None => narf_filesystem::registry().propagated_unmounts(target),
+    };
+    if copies.is_empty() {
+        return false;
+    }
+    let structs = fs_structs_by_table();
+    let mut ids = alloc::collections::BTreeSet::new();
+    // The copies in one table come one after the other.
+    let mut used: Option<(usize, alloc::collections::BTreeSet<u64>)> = None;
+    for copy in &copies {
+        let ns = if copy.own {
+            own.as_ref()
         } else {
-            alloc::string::String::from(&mount_path[base.len()..])
+            copy.namespace.as_ref()
         };
-        if !seen.insert(relative.clone()) {
-            continue;
+        let table = match ns {
+            Some(ns) => ns.store(),
+            None => narf_filesystem::registry(),
+        };
+        let key = mount_table_key(table);
+        if used.as_ref().is_none_or(|(of, _)| *of != key) {
+            used = Some((key, task_dir_mounts(table, structs.get(&key))));
         }
-        // A mount covered by a later one over a directory above it is out of
-        // reach from the source, and `current_fs_arc_at` would answer for
-        // its path with the covering filesystem instead.
-        let covering = current_covering_mount_info(&mount_path);
-        if covering.is_none_or(|(path, _)| path != mount_path) {
-            continue;
+        if (used.as_ref()).is_some_and(|(_, used)| is_task_dir_mount(table, used, copy.id)) {
+            return true;
         }
-        if let Some(fs) = current_fs_arc_at(&mount_path) {
-            descendants.push((relative, fs));
-        }
+        ids.extend(table.mount_aliases(copy.id));
     }
-    descendants.sort_by_key(|(relative, _)| relative.len());
-    Some((root, descendants))
+    crate::fd::names::any_on_mounts(&ids)
+}
+
+/// `propagate_mount_busy`'s reference count for the mount `id` at `target` of
+/// the caller's namespace: a cwd or root on it, or a file opened through it.
+fn mount_in_use(target: &str, id: u64) -> bool {
+    let ns = current_mount_namespace();
+    let table = match ns.as_ref() {
+        Some(ns) => ns.store(),
+        None => narf_filesystem::registry(),
+    };
+    let structs = fs_structs_by_table();
+    let used = task_dir_mounts(table, structs.get(&mount_table_key(table)));
+    is_task_dir_mount(table, &used, id)
+        || crate::fd::names::any_on_mounts(&table.mount_aliases(id).into_iter().collect())
+        || crate::fd::names::any_unpinned_under(target)
 }
 
 fn current_mount_list_with_names() -> alloc::vec::Vec<(alloc::string::String, alloc::string::String)>
@@ -6075,16 +7103,31 @@ fn current_mount_list_with_names() -> alloc::vec::Vec<(alloc::string::String, al
 }
 
 fn current_mount_identity_at(path: &str) -> Option<(u64, bool)> {
+    match checked_path::place_of(path) {
+        Some(place) => Some(place.mount_identity()),
+        None => table_mount_identity_at(path),
+    }
+}
+
+/// [`current_mount_identity_at`] of the mount that the table has for `path`,
+/// wherever a walk of it ended.
+fn table_mount_identity_at(path: &str) -> Option<(u64, bool)> {
     match current_mount_namespace() {
         Some(ns) => ns.mount_identity_at(path),
         None => narf_filesystem::registry().mount_identity_at(path),
     }
 }
 
-fn current_mount_id_at(path: &str) -> Option<u64> {
-    match current_mount_namespace() {
-        Some(ns) => ns.mount_id_at(path),
-        None => narf_filesystem::registry().mount_id_at(path),
+pub(crate) fn current_mount_id_at(path: &str) -> Option<u64> {
+    current_mount_identity_at(path).map(|(id, _)| id)
+}
+
+/// The id of the mount that the directory holding the last component of `path`
+/// is on.
+fn current_parent_mount_id_at(path: &str) -> Option<u64> {
+    match checked_path::parent_place_of(path) {
+        Some(place) => Some(place.walked_mount_id()),
+        None => current_mount_id_at(parent_of_abs(path)),
     }
 }
 
@@ -6145,21 +7188,13 @@ pub(crate) fn current_mount_arc_with_source(
     narf_filesystem::FsError,
 > {
     // `graft_tree`: a mount a task makes goes on top of whatever is mounted
-    // at or below `path`, and covers it.
-    let r = if let Some(ns) = current_mount_namespace() {
+    // at or below `path`, and covers it. Under a shared mount it is copied to
+    // every mount that receives from that one (`propagate_mnt`).
+    if let Some(ns) = current_mount_namespace() {
         ns.mount_arc_on_top(authority, path, fs, flags, devname)
     } else {
         narf_filesystem::registry().mount_arc_on_top(authority, path, fs, flags, devname)
-    };
-    // Mount propagation: a filesystem mount attached under a shared mount is
-    // mirrored into every peer namespace (Linux `propagate_mnt`). No-op unless
-    // the parent mount is shared. Propagated copies are attached through the raw
-    // namespace/registry methods (this wrapper's callees), never back through
-    // this wrapper, so there is no re-entrancy.
-    if r.is_ok() {
-        propagate_new_mount(path);
     }
-    r
 }
 
 /// `fs/namespace.c::path_mount` — the `MS_*` bits a caller passes to
@@ -6218,8 +7253,12 @@ pub(crate) fn current_mount_flags_exact(path: &str) -> Option<u64> {
 }
 
 /// The `MNT_*` flags of the mount covering `path` in the caller's
-/// namespace. A path no mount covers has no restrictions.
+/// namespace, or of the one that the walk of a [`CheckedPath`] ended on. A path
+/// no mount covers has no restrictions.
 pub(crate) fn current_mount_flags_at(path: &str) -> u64 {
+    if let Some(place) = checked_path::place_of(path) {
+        return place.mount_flags();
+    }
     if let Some(ns) = current_mount_namespace() {
         ns.flags_at(path)
     } else {
@@ -6250,6 +7289,28 @@ pub(crate) fn mnt_want_write(path: &str) -> Result<(), i64> {
         return Err(-EROFS); // -EROFS
     }
     Ok(())
+}
+
+/// `mnt_want_write_file`: [`mnt_want_write`] for the mount that `file` was
+/// opened on, whichever mount namespace that is in and whatever the path leads
+/// to by now.
+pub(crate) fn mnt_want_write_file(file: &crate::fd::OpenFileDescription) -> Result<(), i64> {
+    if !narf_filesystem::any_restricted_mounts() {
+        return Ok(());
+    }
+    let Some(name) = file.name() else {
+        return Ok(());
+    };
+    let Some(id) = name.mount_id else {
+        return mnt_want_write(&name.path);
+    };
+    match narf_filesystem::mount_flags_of(id) {
+        Some(flags) if flags & narf_filesystem::mnt_flags::READONLY == 0 => Ok(()),
+        // LINUX-GAP: a mount that was detached (`umount -l`) took its flags with
+        // it. Linux still knows them, and lets a file on a writable one change
+        // the filesystem.
+        _ => Err(-EROFS),
+    }
 }
 
 /// `IS_DIRSYNC(dir)`: after a namespace change under `path` (create,
@@ -6291,14 +7352,54 @@ pub(crate) fn dirsync_parent(
     }
 }
 
-/// Replace the `MNT_*` flags of the mount at exactly `path` — the
-/// `MS_REMOUNT` path's `do_reconfigure_mnt`.
-pub(crate) fn current_set_mount_flags(path: &str, flags: u64) -> bool {
+/// Change the `MNT_*` flags of the mount at exactly `path`, and of those below
+/// it when `recursive`, in the caller's mount namespace. See
+/// [`narf_filesystem::VfsRegistry::change_flags_at`].
+pub(crate) fn current_change_mount_flags(
+    path: &str,
+    recursive: bool,
+    change: &dyn Fn(u64) -> u64,
+) -> Result<(), narf_filesystem::FsError> {
     if let Some(ns) = current_mount_namespace() {
-        ns.set_flags_at(path, flags)
+        ns.change_flags_at(path, recursive, change)
     } else {
-        narf_filesystem::registry().set_flags_at(path, flags)
+        narf_filesystem::registry().change_flags_at(path, recursive, change)
     }
+}
+
+/// `has_locked_children`: whether something is locked in place at or below
+/// `path` on the mount `id` of the caller's mount namespace. See
+/// [`narf_filesystem::VfsRegistry::has_locked_children`].
+pub(crate) fn current_has_locked_children(id: u64, path: &str) -> bool {
+    // Nothing is in the initial namespace.
+    current_mount_namespace().is_some_and(|ns| ns.store().has_locked_children(id, path))
+}
+
+/// [`current_has_locked_children`] of the mount that `path` is on.
+fn current_locks_below(path: &str) -> bool {
+    current_mount_namespace().is_some()
+        && current_mount_id_at(path).is_some_and(|id| current_has_locked_children(id, path))
+}
+
+/// `mount_too_revealing`: the flags for a new mount of `fs`, which the caller
+/// asks to have `flags`. `None` where the caller's mount namespace is one of a
+/// user namespace that `fs` would show more than a mount in it already does,
+/// and Linux answers `EPERM`. Only proc and sysfs can (`SB_I_USERNS_VISIBLE`).
+///
+/// LINUX-GAP: `subset=pid` makes no smaller procfs, and does not exempt one.
+pub(crate) fn unrevealing_mount_flags(
+    fs: &dyn narf_filesystem::FsInstance,
+    flags: u64,
+) -> Option<u64> {
+    let fs_type = fs.fs_type();
+    let Some(ns) = current_mount_namespace() else {
+        return Some(flags);
+    };
+    if ns.owner().is_none() || !matches!(fs_type, "proc" | "sysfs") {
+        return Some(flags);
+    }
+    let locks = ns.store().already_visible(fs_type, flags)?;
+    Some(flags | locks)
 }
 
 /// `do_change_type` in the caller's mount namespace (its private table when it
@@ -6339,142 +7440,32 @@ fn current_child_mounts(
     }
 }
 
-/// Every DISTINCT private mount namespace currently installed, deduplicated by
-/// `Arc` pointer identity (tasks that share a namespace via fork/plain-clone map
-/// to the same Arc). Keyed on the pointer, NOT `ns.id()`: the id allocator
-/// returns 0 until the ns-id hook is installed (e.g. in kernel tests), so ids
-/// are not unique keys. The global registry (the initial namespace) is visited
-/// separately by callers through `narf_filesystem::registry()`.
-fn unique_private_mount_namespaces(
-) -> alloc::vec::Vec<alloc::sync::Arc<narf_filesystem::MountNamespace>> {
-    if TASK_MOUNT_NS_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
-        return alloc::vec::Vec::new();
-    }
-    let g = TASK_MOUNT_NS.lock();
-    let mut by_ptr: alloc::collections::BTreeMap<
-        usize,
-        alloc::sync::Arc<narf_filesystem::MountNamespace>,
-    > = alloc::collections::BTreeMap::new();
-    if let Some(map) = g.as_ref() {
-        for ns in map.values() {
-            let key = alloc::sync::Arc::as_ptr(ns) as *const () as usize;
-            by_ptr.entry(key).or_insert_with(|| ns.clone());
-        }
-    }
-    drop(g);
-    by_ptr.into_values().collect()
-}
-
-/// `fs/pnode.c::propagate_mnt` (peer-only first cut). After a mount is attached
-/// at `new_path` in the caller's current namespace, if the mount it was attached
-/// UNDER is shared (peer-group id != 0), replicate the new mount into every peer
-/// namespace at the corresponding path so the sub-mount is visible there too.
-///
-/// The copy SHARES the new mount's `Arc<dyn FsInstance>`, so every peer's copy
-/// points at the same underlying directory/superblock — this is what makes a
-/// file written through one peer's `/run/systemd/seats` visible through every
-/// other peer's, which is the whole point for logind's seat/session state.
-///
-/// Copies are attached through the RAW namespace/registry methods (not the
-/// `current_*` wrappers), so a propagated copy never re-propagates and this does
-/// not recurse. LINUX-GAP: copies are left private (group 0), so a further mount
-/// UNDER a propagated mount does not propagate on again, and one-way slave
-/// propagation is not modelled — sufficient for the shared-/run runtime state.
-fn propagate_new_mount(new_path: &str) {
-    // The parent mount is the mount covering the new mount's PARENT directory.
-    let parent_dir = match new_path.rfind('/') {
-        None => return,
-        Some(0) => "/",
-        Some(i) => &new_path[..i],
-    };
-    let Some((parent_path, parent_gid)) = current_covering_mount_info(parent_dir) else {
-        return;
-    };
-    if parent_gid == 0 {
-        // Parent is private — nothing propagates. This is the overwhelmingly
-        // common case, so it stays a single covering-mount lookup.
-        return;
-    }
-    // Relative path of the new mount beneath its parent mount, normalised to
-    // start with '/' for both the root-mount ("/") and nested-mount cases.
-    let parent_trim = if parent_path == "/" {
-        ""
-    } else {
-        parent_path.trim_end_matches('/')
-    };
-    if !new_path.starts_with(parent_trim) {
-        return;
-    }
-    let rel = &new_path[parent_trim.len()..];
-    if rel.is_empty() {
-        return;
-    }
-    // The just-attached mount's fs (shared into peers) and its per-mount flags.
-    let Some(fs) = current_fs_arc_at(new_path) else {
-        return;
-    };
-    let flags = current_mount_flags_at(new_path);
-    let auth = narf_filesystem::bootstrap_mount_authority();
-    // The origin namespace as an Arc (None = caller is in the global registry).
-    // Compared by pointer identity below, since ns ids are not reliably unique.
-    let origin_ns = current_mount_namespace();
-
-    let join = |peer: &str| -> alloc::string::String {
-        let peer_trim = if peer == "/" { "" } else { peer.trim_end_matches('/') };
-        alloc::format!("{peer_trim}{rel}")
-    };
-
-    // Peers in the global registry (the initial namespace). The origin is the
-    // global registry exactly when the caller has no private namespace.
-    for peer_path in narf_filesystem::registry().mount_paths_with_group(parent_gid) {
-        if origin_ns.is_none() && peer_path == parent_path {
-            continue;
-        }
-        let child = join(&peer_path);
-        let _ = narf_filesystem::registry().mount_arc_on_top(
-            &auth,
-            &child,
-            fs.clone(),
-            flags,
-            None,
-        );
-    }
-    // Peers in every distinct private namespace.
-    for ns in unique_private_mount_namespaces() {
-        let same_ns = origin_ns
-            .as_ref()
-            .is_some_and(|o| alloc::sync::Arc::ptr_eq(o, &ns));
-        for peer_path in ns.mount_paths_with_group(parent_gid) {
-            if same_ns && peer_path == parent_path {
-                continue;
-            }
-            let child = join(&peer_path);
-            let _ = ns.mount_arc_on_top(&auth, &child, fs.clone(), flags, None);
-        }
-    }
-}
-
+/// `do_loopback`: bind the tree at `source` at `target`, on top, with the
+/// mounts below it when `recursive`. Each keeps the flags it has at `source`
+/// (`clone_mnt`), whatever flags the bind was asked for with.
 fn current_bind_mount(
     authority: &narf_capabilities::Cap<narf_filesystem::MountPoint, narf_capabilities::Grant>,
     source: &str,
     target: &str,
-) -> Result<
-    narf_capabilities::Cap<narf_filesystem::MountPoint, narf_capabilities::Write>,
-    narf_filesystem::FsError,
-> {
-    // On top, as `do_loopback` grafts it (see `current_mount_arc_with_source`).
-    let r = if let Some(ns) = current_mount_namespace() {
-        ns.bind_mount_on_top(authority, source, target)
+    recursive: bool,
+) -> Result<(), narf_filesystem::FsError> {
+    let purpose = narf_filesystem::propagation::CloneFor::Bind;
+    let tree = current_clone_mount_tree(source, recursive, purpose)?;
+    current_mount_tree_on_top(authority, target, tree)
+}
+
+/// Whether `path_pivot_root` refuses this pivot because one of the mounts it
+/// would detach from or attach to is shared, or the new root is locked.
+pub(crate) fn current_pivot_is_refused(
+    old_root: &str,
+    new_root: &str,
+    put_old: &str,
+) -> bool {
+    if let Some(ns) = current_mount_namespace() {
+        ns.pivot_is_refused(old_root, new_root, put_old)
     } else {
-        narf_filesystem::registry().bind_mount_on_top(authority, source, target)
-    };
-    // Mount propagation: a bind attached under a shared mount is mirrored into
-    // every peer namespace (Linux `propagate_mnt`). Only fires when the parent
-    // mount is shared, so a private-parent bind pays a single lookup.
-    if r.is_ok() {
-        propagate_new_mount(target);
+        narf_filesystem::registry().pivot_is_refused(old_root, new_root, put_old)
     }
-    r
 }
 
 /// `pivot_root`'s reattachment of the old root — with every mount below it
@@ -6518,7 +7509,9 @@ pub(crate) fn current_move_mount(
 
 /// Look up the mount namespace of an arbitrary task by id.
 pub fn mount_namespace_of(task: u64) -> Option<alloc::sync::Arc<narf_filesystem::MountNamespace>> {
-    if TASK_MOUNT_NS_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
+    if TASK_MOUNT_NS_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0
+        || crate::umh::walks_as_kernel(task)
+    {
         return None;
     }
     let g = TASK_MOUNT_NS.lock();
@@ -6615,10 +7608,13 @@ pub fn install_mount_namespace(task: u64, ns: alloc::sync::Arc<narf_filesystem::
     task_mount_ns_init();
     let mut g = TASK_MOUNT_NS.lock();
     if let Some(m) = g.as_mut() {
-        if m.insert(task, ns).is_none() {
+        if m.insert(task, alloc::sync::Arc::clone(&ns)).is_none() {
             TASK_MOUNT_NS_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
         }
     }
+    drop(g);
+    // Only now is the task found to be in it.
+    ns.store().set_entered();
 }
 
 fn remove_mount_namespace(task: u64) {
@@ -6674,6 +7670,8 @@ pub fn proc_ns_readlink(pid: u64, tag: u8) -> Option<alloc::string::String> {
         ns_tag::MNT => crate::namespaces::NsFlavour::Mnt,
         ns_tag::USER => crate::namespaces::NsFlavour::User,
         ns_tag::CGROUP => crate::namespaces::NsFlavour::Cgroup,
+        ns_tag::TIME => crate::namespaces::NsFlavour::Time,
+        ns_tag::TIME_FOR_CHILDREN => crate::namespaces::NsFlavour::TimeForChildren,
         _ => return None,
     };
     namespace_fd_for_task(task, flavour).map(|fd| fd.link_text())
@@ -6716,18 +7714,38 @@ pub fn proc_ns_mountinfo(pid: u64) -> Option<alloc::string::String> {
     let task = proc_pid_to_tid(pid);
     let mut s = alloc::string::String::new();
     use core::fmt::Write as _;
-    for (id, parent, visible, name, mnt_opts, sb_opts, super_flags, source, root) in
-        mountinfo_rows_seen_by(task)
+    for (
+        id,
+        parent,
+        visible,
+        name,
+        mnt_opts,
+        sb_opts,
+        super_flags,
+        source,
+        root,
+        propagation,
+    ) in mountinfo_rows_seen_by(task)
     {
         // Then the option halves: this attachment's MNT_* flags, the
         // filesystem's `show_options` text, and the superblock's `rw`/`ro` +
         // `show_sb_opts` (procfs renders the first before mountinfo's `-`
         // and the other two after it); then the source (`show_devname`, else
-        // `mnt_devname`) and the mount root's path inside its filesystem.
+        // `mnt_devname`), the mount root's path inside its filesystem and the
+        // propagation fields that go before the `-`.
         let _ = writeln!(
             s,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            id, parent, visible, name, mnt_opts, sb_opts, super_flags, source, root
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            id,
+            parent,
+            visible,
+            name,
+            mnt_opts,
+            sb_opts,
+            super_flags,
+            source,
+            root,
+            propagation
         );
     }
     Some(s)
@@ -6746,19 +7764,19 @@ pub(crate) fn mountinfo_rows_seen_by(task: u64) -> alloc::vec::Vec<narf_filesyst
         .map(|ns| ns.list_mountinfo_from(&process_root))
         .unwrap_or_else(|| narf_filesystem::registry().list_mountinfo_from(&process_root));
     rows.into_iter()
-        .filter_map(|(id, parent, path, name, mnt_opts, sb_opts, super_flags, source, root)| {
-            let visible = if process_root == "/" {
-                path
-            } else if path == process_root {
-                alloc::string::String::from("/")
-            } else if path.starts_with(process_root.as_str())
-                && path.as_bytes().get(process_root.len()) == Some(&b'/')
-            {
-                alloc::string::String::from(&path[process_root.len()..])
-            } else {
-                return None;
-            };
-            Some((id, parent, visible, name, mnt_opts, sb_opts, super_flags, source, root))
+        .filter_map(|mut row| {
+            if process_root != "/" {
+                row.2 = if row.2 == process_root {
+                    alloc::string::String::from("/")
+                } else {
+                    let rel = row.2.strip_prefix(process_root.as_str())?;
+                    if !rel.starts_with('/') {
+                        return None;
+                    }
+                    alloc::string::String::from(rel)
+                };
+            }
+            Some(row)
         })
         .collect()
 }
@@ -6771,6 +7789,33 @@ pub fn proc_ns_mountinfo_generation(pid: u64) -> u64 {
     mount_namespace_of(task)
         .map(|ns| ns.mountinfo_generation())
         .unwrap_or_else(|| narf_filesystem::registry().mountinfo_generation())
+}
+
+/// `file->f_cred`, as far as [`Self::capable`] needs it.
+#[cfg(feature = "container")]
+#[derive(Clone, Debug)]
+pub(crate) struct OpenerCred {
+    user_ns: Arc<crate::namespaces::UserNamespace>,
+    euid: u32,
+    effective: u64,
+}
+
+#[cfg(feature = "container")]
+impl OpenerCred {
+    /// Of the current task, which opens a file.
+    pub(crate) fn current() -> Self {
+        let opener = current_task_id();
+        Self {
+            user_ns: crate::namespaces::current_user_ns(opener),
+            euid: read_uidgid(opener).euid,
+            effective: read_caps(opener).effective,
+        }
+    }
+
+    /// `file_ns_capable`: whoever opened the file has `cap` over `target`.
+    pub(crate) fn capable(&self, target: &crate::namespaces::UserNamespace, cap: u32) -> bool {
+        cred_ns_capable(&self.user_ns, self.euid, self.effective, target, cap)
+    }
 }
 
 /// Per-open procfs state, mirroring proc_id_map_open and file->f_cred.
@@ -7119,12 +8164,10 @@ pub(crate) fn pivot_cwd(
 /// that did not move is left where it is when the new root falls outside
 /// that root.
 ///
-/// The pins move with the strings: a moved root takes the new root's
-/// dentry (`new_root_pin`, resolved by the caller before the attach
-/// rearranged the spellings); a moved cwd keeps its dentry — the
-/// directory object does not change, only its spelling — so its pin is
-/// preserved, and its mount half goes stale exactly as the caller's does
-/// ([`set_fs_pwd_mount`]; L5 re-pins it). Refs #3177.
+/// The pins move with the strings: a moved root or cwd takes the new root's
+/// (`new_root_pin`, resolved by the caller before the attach rearranged the
+/// spellings); a cwd elsewhere keeps its own, as the directory does not
+/// change, only its spelling. Refs #3177.
 pub(crate) fn chroot_fs_refs(
     task: u64,
     old_root: &str,
@@ -7182,7 +8225,10 @@ pub(crate) fn chroot_fs_refs(
             );
             if cwd_moves {
                 set_fs_mount_key(key, false, active.clone());
-                ensure_fs_paths_key(key, initial_pwd.clone());
+                match &new_root_pin {
+                    Some(pin) => set_pwd_pin_key(key, pin.clone()),
+                    None => ensure_fs_paths_key(key, initial_pwd.clone()),
+                }
             }
             continue;
         }
@@ -7202,7 +8248,10 @@ pub(crate) fn chroot_fs_refs(
         if let Some(cwd) = in_frame {
             task_map_set(&CWD_TABLE, key, cwd);
             set_fs_mount_key(key, false, active.clone());
-            ensure_fs_paths_key(key, initial_pwd.clone());
+            match &new_root_pin {
+                Some(pin) => set_pwd_pin_key(key, pin.clone()),
+                None => ensure_fs_paths_key(key, initial_pwd.clone()),
+            }
         }
     }
 }
@@ -7597,6 +8646,35 @@ fn ioprio_of_task(task: u64) -> u32 {
         .unwrap_or(IOPRIO_DEFAULT)
 }
 
+/// `get_current_ioprio`: what `ioprio_set` gave the calling task, or by its
+/// scheduling policy and nice value (`task_nice_ioclass`,
+/// `task_nice_ioprio`).
+pub(crate) fn current_ioprio() -> u16 {
+    const CLASS_SHIFT: u32 = 13;
+    let task = current_task_id();
+    let given = if IOPRIO_ROWS.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        0
+    } else {
+        IOPRIO_TABLE
+            .lock()
+            .as_ref()
+            .and_then(|m| m.get(&task))
+            .map_or(0, |v| v.load(core::sync::atomic::Ordering::Acquire))
+    };
+    if given >> CLASS_SHIFT != 0 {
+        return given as u16;
+    }
+    let class = match sched_policy_of(task).0 {
+        // SCHED_FIFO, SCHED_RR, SCHED_DEADLINE.
+        1 | 2 | 6 => 1,
+        // SCHED_IDLE.
+        5 => 3,
+        _ => 2,
+    };
+    let level = (nice_of_task(task) + 20).clamp(0, 39) / 5;
+    ((class << CLASS_SHIFT) | level) as u16
+}
+
 /// Materialise/update a task's `io_context`. The Arc is load-bearing:
 /// `clone(CLONE_IO)` installs the same Arc in parent and child, so a later
 /// ioprio_set through either task is immediately visible through the other.
@@ -7953,6 +9031,16 @@ fn signal_return_needs_work(uctx: &crate::user_task::UserTaskCtx) -> bool {
     uctx.sigpending.load(Ordering::Acquire) || uctx.signal_delivery_notified.load(Ordering::Acquire)
 }
 
+/// Whether `task` has a signal, stop or trap to take (`recalc_sigpending`). The
+/// hint that [`signal_return_needs_work`] tests starts out set, so for a task
+/// that has not been in user mode it says nothing.
+pub(crate) fn has_work_before_user_mode(task: u64, uctx: &crate::user_task::UserTaskCtx) -> bool {
+    uctx.signal_delivery_notified.load(Ordering::Acquire)
+        || signal_pending_private(task) & !signal_mask_of(task) != 0
+        || crate::jobctl::pending(task)
+        || crate::group_exec::condemned(task)
+}
+
 #[cfg(feature = "kernel-test")]
 pub(crate) fn __test_signal_return_needs_work(task: u64) -> Option<bool> {
     crate::task::with_task_ref(task, |t| signal_return_needs_work(&t.uctx))
@@ -8004,7 +9092,7 @@ pub fn __test_signal_bucket_index(task: u64) -> usize {
 // * `proc_stat_usage` — `/proc/<pid>/stat` and `/proc/<pid>/task/<tid>/stat`;
 // * `account_reaped_child` — the `wait_task_zombie` fold.
 
-/// Task creation timestamp (monotonic ns) — /proc/[pid]/stat field 22
+/// Task creation timestamp (`start_boottime`, in ns) — /proc/[pid]/stat field 22
 /// (starttime, in USER_HZ ticks since boot). Recorded by
 /// `Task::new_registered`, swept with the other per-task tables.
 static TASK_START_NS: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, u64>>> =
@@ -8012,7 +9100,7 @@ static TASK_START_NS: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, u64>>
 
 /// Record `tid`'s creation time. Called from `Task::new_registered`.
 pub(crate) fn record_task_start_ns(tid: u64) {
-    let now = narf_scheduler::narf_time::monotonic_ns();
+    let now = narf_scheduler::narf_time::boottime_ns();
     let mut g = TASK_START_NS.lock();
     g.get_or_insert_with(BTreeMap::new)
         .entry(tid)
@@ -8025,6 +9113,16 @@ fn task_start_ns(tid: u64) -> u64 {
         .as_ref()
         .and_then(|m| m.get(&tid).copied())
         .unwrap_or(0)
+}
+
+/// When `tid` was created, in ticks since boot, as the time namespace of the
+/// task that reads `/proc` has it: `nsec_to_clock_t(timens_add_boottime_ns(
+/// task->start_boottime))`.
+fn seen_start_ticks(tid: u64) -> u64 {
+    // USER_HZ = 100 → 10ms per tick.
+    const NS_PER_TICK: u64 = 10_000_000;
+    let boottime = narf_scheduler::narf_time::hrtimer::ClockId::Boottime;
+    crate::time_ns::shifted(boottime, task_start_ns(tid)) / NS_PER_TICK
 }
 
 /// `utime`/`stime` of thread `task` (a TaskId), including its open span.
@@ -8884,13 +9982,18 @@ pub fn is_signal_pending(task_id: u64) -> bool {
 /// action. Keep `is_signal_pending` as the raw deliverability probe used by
 /// diagnostics and signal consumption; blocking waits use this filtered form.
 pub(crate) fn has_interrupting_signal(task_id: u64) -> bool {
+    has_interrupting_signal_except(task_id, 0)
+}
+
+/// [`has_interrupting_signal`], leaving out the signals in `except`.
+fn has_interrupting_signal_except(task_id: u64, except: u64) -> bool {
     if crate::jobctl::pending(task_id) {
         // A stop or trap to take: the call is interrupted, and restarts once it
         // is over (`signal_wake_up` from `task_set_jobctl_pending`).
         return true;
     }
     let pending = signal_pending_for_delivery(task_id);
-    let mut deliverable = pending & !signal_mask_of(task_id);
+    let mut deliverable = pending & !signal_mask_of(task_id) & !except;
     if deliverable != 0 && crate::ptrace::is_traced(task_id) {
         // Its tracer sees every signal, the ignored ones too.
         return true;
@@ -9812,6 +10915,34 @@ pub fn current_task_fatal_signal_pending() -> bool {
     task_fatal_signal_pending(current_task_id())
 }
 
+/// The signals that the current task leaves for its `rt_sigtimedwait`.
+fn sigwait_reserved() -> u64 {
+    crate::user_task::current_user_task()
+        .map(|u| {
+            // SAFETY: in-flight task's poller-pinned UserTaskCtx; atomic load only.
+            unsafe {
+                (*u).sigwait_set.load(Ordering::Acquire)
+                    | (*u).sigwait_reserve.load(Ordering::Acquire)
+            }
+        })
+        .unwrap_or(0)
+}
+
+/// Whether a signal waits that the current task would take on its way to user
+/// mode (Linux `signal_pending`, without the ignored ones).
+pub fn current_task_signal_pending() -> bool {
+    has_interrupting_signal_except(current_task_id(), sigwait_reserved())
+}
+
+/// Whether the current task's whole process is exiting. One thread that leaves a
+/// process alone does not count: others may join it.
+pub fn current_process_exiting() -> bool {
+    crate::task::with_task_ref(current_task_id(), |t| {
+        t.group_exiting.load(Ordering::Acquire) || t.group_exec.is_exiting()
+    })
+    .unwrap_or(false)
+}
+
 /// [`current_task_fatal_signal_pending`] for an explicit task. The pending
 /// mask keeps signal N at bit N-1 (`sig_bit`), so SIGKILL is bit 8; testing
 /// bit 9 asked about SIGUSR1 instead — every task with a SIGUSR1 queued looked
@@ -9958,7 +11089,7 @@ fn proc_image_mappings_snapshot(task: u64) -> Option<Arc<alloc::vec::Vec<ProcIma
 }
 
 fn proc_absolute_path(task: u64, path: &str) -> alloc::string::String {
-    if path.starts_with('/') {
+    if path.starts_with('/') || path.starts_with(HOST_ANCHORED) {
         alloc::string::String::from(path)
     } else {
         let mut absolute = cwd_of(task);
@@ -10180,13 +11311,28 @@ fn proc_exe_node_landing(
 pub fn proc_exe_path(pid: u64) -> Option<alloc::string::String> {
     crate::proc_identity::read(proc_pid_to_tid(pid), |state| state.exe.clone())
         .flatten()
-        .map(|exe| exe.as_ref().clone())
+        // Of a file outside the root it was started in.
+        .map(|exe| alloc::string::String::from(exe.trim_start_matches(HOST_ANCHORED)))
 }
 
-/// `/proc/[pid]/cwd` hook — `cwd_of` defaults to `/` for a task that
-/// never chdir'd, which is also the Linux boot-task answer.
+/// `/proc/[pid]/cwd` hook — rendered from the target's pwd pin
+/// (Refs #3177), so a renamed cwd reports its current name and an
+/// unlinked one carries ` (deleted)`, neither of which the cwd
+/// string can express. The host path is rendered in the READER's
+/// root frame, as Linux `proc_pid_readlink`/`d_path` does. When no
+/// pin renders, the string tables compose the same host spelling.
 pub fn proc_cwd_path(pid: u64) -> Option<alloc::string::String> {
-    Some(cwd_of(proc_pid_to_tid(pid)))
+    let tid = proc_pid_to_tid(pid);
+    let root = root_dir_prefix(tid).unwrap_or_else(|| alloc::string::String::from("/"));
+    let string_host = compose_host_path(&root, &cwd_of(tid));
+    Some(match pwd_pin(tid) {
+        Some(pin) => match render_pin_host(tid, &pin) {
+            PinRender::Path(host) => render_proc_link(&host, false),
+            PinRender::Deleted => render_proc_link(&string_host, true),
+            PinRender::Unavailable => render_proc_link(&string_host, false),
+        },
+        None => render_proc_link(&string_host, false),
+    })
 }
 
 /// Render `target` (a host-view absolute path) the way Linux's `d_path()`
@@ -10232,11 +11378,21 @@ fn d_path_from_root(target: &str, reader_root: &str) -> alloc::string::String {
 /// PipeWire client in the container hangs at connect.
 pub fn proc_root_path(pid: u64) -> Option<alloc::string::String> {
     let tid = proc_pid_to_tid(pid);
+    // From the target's root pin when it renders (Refs #3177): a
+    // renamed root directory reports its current name, an unlinked
+    // one ` (deleted)`. No root pin is the initial root, whose
+    // string spelling is `/` unless the dual-write missed a chroot,
+    // so the string table stays the fallback either way.
     let target = task_map_get(&ROOT_DIR_TABLE, fs_key(tid))
         .unwrap_or_else(|| alloc::string::String::from("/"));
-    let reader =
-        root_dir_prefix(current_task_id()).unwrap_or_else(|| alloc::string::String::from("/"));
-    Some(d_path_from_root(&target, &reader))
+    Some(match root_pin(tid) {
+        Some(pin) => match render_pin_host(tid, &pin) {
+            PinRender::Path(host) => render_proc_link(&host, false),
+            PinRender::Deleted => render_proc_link(&target, true),
+            PinRender::Unavailable => render_proc_link(&target, false),
+        },
+        None => render_proc_link(&target, false),
+    })
 }
 
 /// Store NUL-separated argv bytes for a task. /proc/[pid]/cmdline
@@ -11233,7 +12389,6 @@ pub fn proc_task_info(
             .unwrap_or_default();
         let (tty_nr, tpgid) = proc_stat_tty(tid);
         let used = proc_stat_usage(tid, true);
-        const NS_PER_TICK: u64 = 10_000_000;
         return Some(ProcTaskInfo {
             pid: visible_pid,
             comm: proc_comm_of_task(tid).unwrap_or_else(|| {
@@ -11257,7 +12412,7 @@ pub fn proc_task_info(
             cstime_ticks: used.cstime_ticks,
             faults: used.faults,
             num_threads: thread_group_live_count(pid),
-            starttime_ticks: task_start_ns(tid) / NS_PER_TICK,
+            starttime_ticks: seen_start_ticks(tid),
             vm_size_bytes: stats.mapped_bytes,
             resident_pages: stats.resident_pages,
             processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(tid)).unwrap_or(0),
@@ -11483,8 +12638,7 @@ pub fn proc_task_info(
     let (tty_nr, tpgid) = proc_stat_tty(tid);
     // stat fields 4-6, 14, 22: parentage + CPU + start time. `tid` (hoisted
     // above) resolves the accounting tables (they key on TaskId); PARENT_OF
-    // keys on the visible pid. USER_HZ = 100 → 10ms per tick.
-    const NS_PER_TICK: u64 = 10_000_000;
+    // keys on the visible pid.
     // One pass over the disposition table; it is behind a lock.
     let dispositions = sig_disposition_masks(thread);
     let ids = read_uidgid(thread);
@@ -11551,7 +12705,7 @@ pub fn proc_task_info(
         cutime_ticks: used.cutime_ticks,
         cstime_ticks: used.cstime_ticks,
         faults: used.faults,
-        starttime_ticks: task_start_ns(tid) / NS_PER_TICK,
+        starttime_ticks: seen_start_ticks(tid),
         // Effective uid/gid from the task's credential — surfaced as
         // the status Uid:/Gid: lines. Defaults to 0/0 (root) for tasks that
         // never called setuid/setgid, matching NARF's default identity.
@@ -11747,6 +12901,15 @@ pub fn proc_environ_of(pid: u64) -> alloc::vec::Vec<u8> {
 /// little-endian u64s (key, value).  AT_NULL (0, 0) terminates.
 pub fn proc_auxv_of(pid: u64) -> alloc::vec::Vec<u8> {
     crate::proc_identity::read(proc_pid_to_tid(pid), |state| state.auxv.clone())
+        .flatten()
+        .map(|bytes| bytes.as_ref().clone())
+        .unwrap_or_else(|| alloc::vec![0u8; 16])
+}
+
+/// Packed auxv bytes keyed by scheduler task id directly (no pid
+/// translation) — `PR_GET_AUXV` reads the caller's own saved vector.
+pub(crate) fn auxv_of_task(task: u64) -> alloc::vec::Vec<u8> {
+    crate::proc_identity::read(task, |state| state.auxv.clone())
         .flatten()
         .map(|bytes| bytes.as_ref().clone())
         .unwrap_or_else(|| alloc::vec![0u8; 16])
@@ -12922,13 +14085,17 @@ pub(crate) fn check_kill_permission(sender: u64, signum: u32, target: u64) -> Re
     if signum > 64 {
         return Err(EINVAL);
     }
-    if same_thread_group(sender, target) || kill_ok_by_cred(sender, target) {
+    if same_thread_group(sender, target) {
         return Ok(());
+    }
+    if kill_ok_by_cred(sender, target) {
+        // `security_task_kill`.
+        return crate::landlock::may_signal(sender, target);
     }
     // A shell continues the jobs of its session, whoever they run as.
     let session = |task| read_sid(process_state_key(task));
     if signum == SIGCONT && session(sender) == session(target) {
-        return Ok(());
+        return crate::landlock::may_signal(sender, target);
     }
     // One that was released meanwhile has no credentials to compare.
     if !signal_target_exists(target) {
@@ -13153,7 +14320,8 @@ const FUTEX_OP_MASK: u64 = !(FUTEX_PRIVATE | FUTEX_CLOCK_REALTIME);
 
 /// `futex_init_timeout`: when the wait with the optional `struct timespec *` of
 /// a futex call ends. `FUTEX_WAIT` supplies a relative duration; all others
-/// supply an absolute time, on CLOCK_REALTIME only when requested.
+/// supply an absolute time, on CLOCK_REALTIME only when requested, and
+/// otherwise on the CLOCK_MONOTONIC of the caller's time namespace.
 fn futex_timeout_deadline(
     timeout_ptr: u64,
     absolute: bool,
@@ -13193,7 +14361,11 @@ fn futex_timeout_deadline(
         .saturating_mul(1_000_000_000)
         .saturating_add(nanoseconds as u64);
     Ok(Some(match absolute {
-        true => SleepTarget::at(realtime, requested),
+        true if realtime => SleepTarget::at(true, requested),
+        true => {
+            let monotonic = narf_scheduler::narf_time::hrtimer::ClockId::Monotonic;
+            SleepTarget::at(false, crate::time_ns::ktime_to_host(monotonic, requested))
+        }
         false => {
             let now = narf_scheduler::narf_time::monotonic_ns();
             SleepTarget::at(false, now.saturating_add(requested))
@@ -13455,9 +14627,11 @@ pub(crate) fn get_futex_key_flags(
         return Err(EINVAL);
     }
     // `access_ok(uaddr, size)`. A null address is not special-cased here;
-    // it passes range validation, as in Linux, and the futex access
-    // below faults on it — which is exactly how Linux rejects it and
-    // why no separate `uaddr == 0` arm should ever be written again.
+    // it passes range validation, as in Linux. A shared op faults on it
+    // below, where it looks up the page. A private op gets a key for it, and
+    // faults only if it goes on to read the word: a private wake or plain
+    // requeue does not, and finds nobody. So no separate `uaddr == 0` arm
+    // should ever be written again.
     if validate_user_range(uaddr, span as usize).is_err() {
         return Err(EFAULT);
     }
@@ -15602,7 +16776,7 @@ fn build_delivery_params(
     }
 }
 
-/// Default delivery hook: pick the lowest pending unmasked
+/// Default delivery hook: pick SIGKILL, or else the lowest pending unmasked
 /// signal, look up its handler, ask the trap context to rewrite
 /// itself to deliver. Fast path — when nothing's pending it
 /// takes a single lock + a single bitmap read and returns.
@@ -15647,7 +16821,7 @@ pub fn default_signal_delivery_restart_pending(ctx: &mut dyn TrapContext, syscal
 }
 
 /// Body of `default_signal_delivery`, but only signals whose bit is set in
-/// `restrict` are eligible. Picks the lowest eligible deliverable signal
+/// `restrict` are eligible. Picks SIGKILL, or else the lowest eligible signal
 /// (`pending & !mask & restrict`) and delivers it through the same handler
 /// / default-action path.
 #[inline]
@@ -15726,7 +16900,8 @@ fn signal_delivery_with(
     // stop to take part in. Avoid locking the task's sharded B-tree until a
     // writer has published a non-empty pending bitmap.
     if SIGNAL_PENDING_TASKS.load(Ordering::Acquire) == 0
-        && crate::jobctl::flags(task) & crate::jobctl::PENDING_MASK == 0
+        && crate::jobctl::flags(task) & (crate::jobctl::PENDING_MASK | crate::jobctl::TRAP_FREEZE)
+            == 0
         && !crate::jobctl::notify_pending(task)
     {
         return false;
@@ -15751,13 +16926,16 @@ fn signal_delivery_with(
     delivered
 }
 
-/// What the default action of a signal left to do.
+/// How [`dispatch_signal`] went.
 enum Dispatched {
     /// The thread runs a handler or is gone: the return goes ahead.
     Done,
     /// The signal was dropped, or the thread stopped and went on: look for
     /// more.
     Again,
+    /// The handler's frame could not be written, and the signal is gone: the
+    /// thread is to take a SIGSEGV ([`force_signal_frame_fault`]).
+    NoFrame,
 }
 
 /// `get_signal`, the loop: the stops and traps the running thread has to take,
@@ -15812,6 +16990,19 @@ fn signal_delivery_loop(
                     crate::ptrace::TrapEnd::Stays => return true,
                 }
             }
+            if crate::jobctl::freezer_trap(crate::jobctl::flags(task)) {
+                // `do_freezer_trap`: the thread's cgroup is frozen. It sleeps
+                // with its signals pending until a thaw, SIGKILL, or a stop
+                // or trap to take first, then looks again.
+                match freeze_current(ctx, task) {
+                    StopTaken::Stopped => {
+                        acted = true;
+                        continue;
+                    }
+                    StopTaken::Stays => return true,
+                    StopTaken::Not => {}
+                }
+            }
         }
         // Private and group-shared pending together (`dequeue_signal` reads
         // `tsk->pending`, then `signal->shared_pending`).
@@ -15860,13 +17051,18 @@ fn signal_delivery_loop(
         match dispatch_signal(ctx, task, signum, src, info, syscall_no, prerewound) {
             Dispatched::Done => return true,
             Dispatched::Again => continue,
+            Dispatched::NoFrame => {
+                force_signal_frame_fault(ctx, signum);
+                return true;
+            }
         }
     }
 }
 
 /// `next_signal` for the running thread over what it may take now: not what it
-/// blocks, not what a sigwait of its waits for, but SIGKILL and SIGSTOP always.
-fn pick_deliverable(task: u64, restrict: u64) -> Option<(u32, u64)> {
+/// blocks, not what a sigwait of its waits for, but SIGKILL and SIGSTOP always,
+/// and SIGKILL before all others.
+pub(crate) fn pick_deliverable(task: u64, restrict: u64) -> Option<(u32, u64)> {
     let pending = signal_pending_of(task);
     if pending == 0 {
         return None;
@@ -15886,15 +17082,7 @@ fn pick_deliverable(task: u64, restrict: u64) -> Option<(u32, u64)> {
     // BETWEEN consecutive sigtimedwaits, where the nop-handler sigreturn
     // chain would otherwise drain the waiter's queue (and eat stress-ng
     // --sigrt's shutdown marker).
-    let sigwait_reserved = crate::user_task::current_user_task()
-        .map(|u| {
-            // SAFETY: in-flight task's poller-pinned UserTaskCtx; atomic load only.
-            unsafe {
-                (*u).sigwait_set.load(Ordering::Acquire)
-                    | (*u).sigwait_reserve.load(Ordering::Acquire)
-            }
-        })
-        .unwrap_or(0);
+    let sigwait_reserved = sigwait_reserved();
     // SIGKILL(9)/SIGSTOP(19) are unblockable AND unwaitable: Linux never lets a
     // signal mask OR a sigtimedwait set/reservation swallow them. The mask
     // already strips them at sigprocmask time, but `sigwait_reserved` does not —
@@ -15909,6 +17097,15 @@ fn pick_deliverable(task: u64, restrict: u64) -> Option<(u32, u64)> {
     if pending & allowed == 0 {
         return None;
     }
+    // `get_signal` finds the thread marked for death before it dequeues
+    // anything. A signal with a lower number must not come first: with a
+    // SIGKILL pending a traced thread does not trap for it but puts it back
+    // (`ptrace_signal`), and would find it again each time.
+    let allowed = if pending & allowed & sig_bit(9) != 0 {
+        sig_bit(9)
+    } else {
+        allowed
+    };
     // `src` is the set the signal is dequeued from: every consume below
     // (pending bit, queued payload) operates on that set, not blindly on the
     // thread's private one.
@@ -15945,6 +17142,21 @@ fn stop_current(ctx: &mut dyn TrapContext, task: u64, signum: u32) -> StopTaken 
                 StopTaken::Stays
             }
         }
+    }
+}
+
+/// `do_freezer_trap` for the running thread: it sleeps in the cgroup freezer
+/// until [`crate::jobctl::CGROUP_FROZEN`] is cleared. Unlike a stop, nobody is
+/// told: the parent gets no SIGCHLD, and SIGCONT does not end it.
+fn freeze_current(ctx: &mut dyn TrapContext, task: u64) -> StopTaken {
+    if !crate::jobctl::enter_freezer(task) {
+        return StopTaken::Not;
+    }
+    if crate::user_task::stop_sleep(ctx, crate::jobctl::CGROUP_FROZEN) {
+        crate::jobctl::leave_freezer(task);
+        StopTaken::Stopped
+    } else {
+        StopTaken::Stays
     }
 }
 
@@ -16015,12 +17227,15 @@ fn dispatch_signal(
         purge_sigqueue(src, signum);
         return Dispatched::Again;
     }
-    let _ = deliver_to_handler(ctx, task, signum, action, info, syscall_no, prerewound);
-    Dispatched::Done
+    if deliver_to_handler(ctx, task, signum, action, info, syscall_no, prerewound) {
+        Dispatched::Done
+    } else {
+        Dispatched::NoFrame
+    }
 }
 
 /// `handle_signal`: build the frame of `action`'s handler for `signum` with
-/// `info`.
+/// `info`. False if it could not be written.
 fn deliver_to_handler(
     ctx: &mut dyn TrapContext,
     task: u64,
@@ -16063,7 +17278,7 @@ fn deliver_to_handler(
         // Linux signal_setup_done -> force_sigsegv: this instance is already
         // consumed. Retrying a peeked payload is not safe against another
         // consumer, and an unwritable frame must not silently lose a signal.
-        return force_signal_frame_fault(ctx, signum);
+        return false;
     }
     // The frame builder just converted a restart-pending syscall to a
     // completed -EINTR (prerewound + no SA_RESTART keep). The re-execution
@@ -16146,8 +17361,16 @@ fn finish_signal_delivery(task: u64, signum: u32, flags: u32) {
 /// Linux force_sigsegv: a failed SIGSEGV frame is fatal; an ignored or
 /// blocked SIGSEGV also becomes default/unblocked so bad stacks cannot evade
 /// termination. A usable SIGSEGV handler may recover using its altstack.
-fn force_signal_frame_fault(ctx: &mut dyn TrapContext, failed_signal: u32) -> bool {
+fn force_signal_frame_fault(ctx: &mut dyn TrapContext, failed_signal: u32) {
     let task = current_task_id();
+    reset_unusable_sigsegv(task, failed_signal);
+    if !sync_signal_hook().is_some_and(|hook| hook(ctx, 13, SyncFaultInfo::default())) {
+        terminate_current_task(ctx, task, SIGSEGV, true);
+    }
+}
+
+/// The disposition half of [`force_signal_frame_fault`].
+fn reset_unusable_sigsegv(task: u64, failed_signal: u32) {
     let mask = signal_mask_of(task);
     let blocked = mask & sig_bit(SIGSEGV) != 0;
     let ignored = sigaction_lookup_full(task, SIGSEGV as usize)
@@ -16160,11 +17383,6 @@ fn force_signal_frame_fault(ctx: &mut dyn TrapContext, failed_signal: u32) -> bo
     if blocked {
         set_signal_mask_for_task(task, mask & !sig_bit(SIGSEGV));
     }
-    if sync_signal_hook().is_some_and(|hook| hook(ctx, 13, SyncFaultInfo::default())) {
-        return true;
-    }
-    terminate_current_task(ctx, task, SIGSEGV, true);
-    true
 }
 
 // ── Synchronous-signal delivery for CPU exceptions ────────────────
@@ -16280,7 +17498,6 @@ pub fn sync_signal_hook() -> Option<SyncSignalHook> {
 ///
 /// Returns `false` (no rewrite) when:
 ///   - the vector has no signal mapping (e.g. #NMI)
-///   - the arch's `deliver_signal` rejects the rewrite
 ///
 /// Returns `true` when:
 ///   - a sigaction handler was installed and the frame was rewritten
@@ -16315,6 +17532,37 @@ pub fn sync_signal_hook() -> Option<SyncSignalHook> {
 ///                                 si_addr = trapping RIP.
 ///   #BP (3)         → SIGTRAP, si_code = TRAP_BRKPT (1),
 ///                                 si_addr = trapping RIP.
+///
+/// A tracer may put another signal in the place of the fault's, and that one's
+/// frame may be as impossible to write. The SIGSEGV for that is forced in the
+/// next round of a loop: Linux queues it (`force_sigsegv`), and `get_signal`
+/// takes it. The tracer may do the same to every one of them, so a call from
+/// here for each would use up the kernel stack.
+pub fn default_sync_signal_delivery(
+    ctx: &mut dyn TrapContext,
+    vector: u64,
+    info: SyncFaultInfo,
+) -> bool {
+    let (mut vector, mut info) = (vector, info);
+    loop {
+        match deliver_sync_signal(ctx, vector, info) {
+            SyncDelivery::Answered(handled) => return handled,
+            SyncDelivery::NoFrame(failed) => {
+                reset_unusable_sigsegv(current_task_id(), failed);
+                (vector, info) = (13, SyncFaultInfo::default());
+            }
+        }
+    }
+}
+
+/// How one round of [`default_sync_signal_delivery`] went.
+enum SyncDelivery {
+    /// It is over, and this is what it returns.
+    Answered(bool),
+    /// The frame of this signal, which the tracer chose, could not be written.
+    NoFrame(u32),
+}
+
 #[cfg(target_arch = "x86_64")]
 fn dump_fatal_x86_address_space(fault_va: u64) {
     use core::fmt::Write;
@@ -16433,11 +17681,11 @@ impl Drop for FatalDiagnosticGuard {
 }
 
 /// `(si_code, si_addr)` of the signal a user CPU exception raises (see the
-/// table above `dump_fatal_x86_address_space`).
+/// table above [`default_sync_signal_delivery`]).
 fn sync_fault_si(vector: u64, info: &SyncFaultInfo) -> (i32, u64) {
     match vector {
         // The si_code of an x86 #DB is DR6's reason (`get_si_code`), which
-        // `default_sync_signal_delivery` puts in its place.
+        // `deliver_sync_signal` puts in its place.
         1 => (2 /* TRAP_TRACE */, info.addr),
         // BUS_ADRERR (2): "nonexistent physical address" — the page is
         // mapped, but the file behind it could not supply it.
@@ -16526,11 +17774,12 @@ pub(crate) fn force_sig_action(task: u64, signum: u32, handler_exit: bool) -> Op
     None
 }
 
-pub fn default_sync_signal_delivery(
+/// One round of [`default_sync_signal_delivery`].
+fn deliver_sync_signal(
     ctx: &mut dyn TrapContext,
     vector: u64,
     info: SyncFaultInfo,
-) -> bool {
+) -> SyncDelivery {
     // An x86 #DB says why it trapped in DR6, read first (`exc_debug_user`):
     // a step, a hardware breakpoint, an icebp, or nothing that raises a
     // signal.
@@ -16538,7 +17787,7 @@ pub fn default_sync_signal_delivery(
     let db_code = if vector == 1 {
         match crate::ptrace::debugreg::user_trap_now(ctx) {
             Some(code) => Some(code),
-            None => return true,
+            None => return SyncDelivery::Answered(true),
         }
     } else {
         None
@@ -16553,7 +17802,7 @@ pub fn default_sync_signal_delivery(
     } else {
         match vector_to_signum(vector) {
             Some(s) => s,
-            None => return false,
+            None => return SyncDelivery::Answered(false),
         }
     };
     // A tracer sees the fault's own siginfo at the signal-delivery stop
@@ -16573,7 +17822,8 @@ pub fn default_sync_signal_delivery(
     // jumped to address 1, which faulted again).
     let forced = force_sig_action(task, signum, false);
     let traced = match trace_forced_signal(ctx, task, signum, ptrace_info, crate::ptrace::At::User) {
-        ForcedTrace::Done => return true,
+        ForcedTrace::Done => return SyncDelivery::Answered(true),
+        ForcedTrace::NoFrame(failed) => return SyncDelivery::NoFrame(failed),
         ForcedTrace::Deliver(info) => info,
     };
     let action = match forced {
@@ -16727,13 +17977,13 @@ pub fn default_sync_signal_delivery(
                 DefaultAction::Terminate => {
                     terminate_current_task(ctx, task, signum, false);
                     // Caller treats `true` as "we handled it, don't panic."
-                    return true;
+                    return SyncDelivery::Answered(true);
                 }
                 DefaultAction::CoreDump => {
                     terminate_current_task(ctx, task, signum, true);
-                    return true;
+                    return SyncDelivery::Answered(true);
                 }
-                _ => return false,
+                _ => return SyncDelivery::Answered(false),
             }
         }
     };
@@ -16773,7 +18023,7 @@ pub fn default_sync_signal_delivery(
             params.altstack_sp != 0,
         );
         finish_signal_delivery(task, signum, action.flags);
-        return true;
+        return SyncDelivery::Answered(true);
     }
     // The handler's signal frame couldn't be placed — `deliver_signal` only
     // fails here when the target user stack is unwritable, i.e. it overflowed
@@ -16784,7 +18034,7 @@ pub fn default_sync_signal_delivery(
     // the whole system down for one runaway user task. Terminate the task so
     // the kernel survives.
     terminate_current_task(ctx, task, signum, false);
-    true
+    SyncDelivery::Answered(true)
 }
 
 /// The `last_siginfo` of a ptrace notification stop (`ptrace_do_notify`):
@@ -16874,6 +18124,8 @@ enum ForcedTrace {
     Deliver([u8; 128]),
     /// The tracer cancelled it, or replaced it and the other signal was taken.
     Done,
+    /// The tracer replaced it by this signal, whose frame could not be written.
+    NoFrame(u32),
 }
 
 /// `ptrace_signal` for the signal `signum` with `info`, which the running thread
@@ -16899,8 +18151,10 @@ fn trace_forced_signal(
                 ..SigDeliveryParams::default()
             };
             params.set_siginfo_bytes(&info);
-            let _ = dispatch_signal(ctx, task, signr, task, params, SYSCALL_NUM_NONE, false);
-            ForcedTrace::Done
+            match dispatch_signal(ctx, task, signr, task, params, SYSCALL_NUM_NONE, false) {
+                Dispatched::Done | Dispatched::Again => ForcedTrace::Done,
+                Dispatched::NoFrame => ForcedTrace::NoFrame(signr),
+            }
         }
     }
 }
@@ -17047,6 +18301,7 @@ pub(crate) fn force_sigsys_seccomp(
         let at = crate::ptrace::At::Returned(u64::from(nr));
         match trace_forced_signal(ctx, task, SIGSYS, ptrace_info, at) {
             ForcedTrace::Done => return,
+            ForcedTrace::NoFrame(failed) => return force_signal_frame_fault(ctx, failed),
             ForcedTrace::Deliver(info) => info,
         }
     };
@@ -17396,7 +18651,7 @@ fn current_socket(fd: u32) -> Option<alloc::sync::Arc<crate::socket::SocketFile>
 /// errors.  `current_socket()` predates exact errno reporting and returns
 /// `None` for both an absent slot and a live non-socket file; send-family
 /// syscalls must distinguish those as `EBADF` and `ENOTSOCK` respectively.
-fn current_socket_result(fd: u32) -> Result<alloc::sync::Arc<crate::socket::SocketFile>, i64> {
+pub(crate) fn current_socket_result(fd: u32) -> Result<alloc::sync::Arc<crate::socket::SocketFile>, i64> {
     let task = current_task_id();
     let file = fd::lookup(task, fd).ok_or(EBADF)?;
     socket_from_file_ops(file.ops).ok_or(ENOTSOCK)
@@ -17670,6 +18925,13 @@ fn accept_common(ctx: &mut dyn TrapContext, flags: u32) {
             // name is reported through `move_addr_to_user` BEFORE the new fd
             // is installed; a faulting addrlen/address (-EFAULT) or a negative
             // *addrlen (-EINVAL) fails the call and the connection is dropped.
+            // AF_ALG has no getname (`sock_no_getname`): asking for the
+            // peer fails the accept with -ECONNABORTED and drops the new
+            // socket.
+            if addr_out != 0 && socket.domain == crate::socket::AF_ALG {
+                ctx.set_return(errno_ret(ECONNABORTED));
+                return;
+            }
             if addr_out != 0 {
                 let peer = peer.or_else(|| socket.peer_addr()).or_else(|| {
                     // `unix_getname(peer=2)` of an unbound client: family only.
@@ -17774,6 +19036,9 @@ struct ScmSendAncillary {
     ts_opt_id: Option<u32>,
     /// `sockc.priority` from an `SO_PRIORITY` cmsg (`__sock_cmsg_send`).
     priority: Option<u32>,
+    /// kTLS `tls_process_cmsg`: the last `TLS_SET_RECORD_TYPE`, or the
+    /// -EINVAL of the first malformed `SOL_TLS` record.
+    tls: Option<Result<u8, i64>>,
 }
 
 /// Parse Linux `SOL_SOCKET` send control messages. `SCM_RIGHTS` descriptors
@@ -17802,6 +19067,7 @@ fn parse_scm_send_ancillary(
         tsflags: None,
         ts_opt_id: None,
         priority: None,
+        tls: None,
     };
     if ctrl_len == 0 {
         return Ok(out);
@@ -17851,6 +19117,7 @@ fn parse_scm_send_ancillary(
                                 ops,
                                 status_flags,
                                 description: Some(description),
+                                counted: false,
                             })
                         })
                         .flatten()
@@ -17924,6 +19191,18 @@ fn parse_scm_send_ancillary(
                 out.udp_gso = Some(
                     if ctype as u32 == narf_net::udp_gso::UDP_SEGMENT && cmsg_len == 16 + 2 {
                         Ok(u16::from_ne_bytes([ctrl[off + 16], ctrl[off + 17]]))
+                    } else {
+                        Err(EINVAL)
+                    },
+                );
+            }
+        } else if level == narf_net::ktls::SOL_TLS as i32 {
+            // `tls_process_cmsg`: TLS_SET_RECORD_TYPE needs CMSG_LEN(1);
+            // any other SOL_TLS type is -EINVAL.
+            if !matches!(out.tls, Some(Err(_))) {
+                out.tls = Some(
+                    if ctype == narf_net::ktls::TLS_SET_RECORD_TYPE && cmsg_len > 16 {
+                        Ok(ctrl[off + 16])
                     } else {
                         Err(EINVAL)
                     },
@@ -18343,8 +19622,8 @@ fn install_recv_ancillary(
         // `ttyname` of the session's stdin reads that link.
         if let Some(newfd) = fd::with_table_alloc(task, |t| {
             t.open_transferred(
-                passed.ops,
-                passed.description,
+                passed.ops.clone(),
+                passed.description.clone(),
                 passed.status_flags,
                 if cloexec { crate::fd::FD_CLOEXEC } else { 0 },
             )
@@ -18991,6 +20270,9 @@ pub fn install_core_syscalls(table: &mut SyscallTable) {
     table.install_raw(Syscall::Mount, "mount", RawFnHandler(sys_mount));
     table.install_raw(Syscall::Umount2, "umount2", RawFnHandler(sys_umount2));
     table.install_raw(Syscall::Quotactl, "quotactl", RawFnHandler(sys_quotactl));
+    // x86_64 only: the variants have no aarch64 wire number.
+    table.install_raw(Syscall::Swapon, "swapon", RawFnHandler(sys_swapon));
+    table.install_raw(Syscall::Swapoff, "swapoff", RawFnHandler(sys_swapoff));
     table.install_raw(Syscall::Statfs, "statfs", RawFnHandler(sys_statfs));
     table.install_raw(Syscall::Fstatfs, "fstatfs", RawFnHandler(sys_fstatfs));
     table.install_raw(Syscall::Unshare, "unshare", RawFnHandler(sys_unshare));
@@ -19885,6 +21167,16 @@ pub fn install_core_syscalls(table: &mut SyscallTable) {
     table.install_raw(Syscall::Utimes, "utimes", RawFnHandler(sys_utimes));
     table.install_raw(Syscall::Futimesat, "futimesat", RawFnHandler(sys_futimesat));
     table.install_raw(Syscall::Reboot, "reboot", RawFnHandler(sys_reboot));
+    table.install_raw(
+        Syscall::KexecLoad,
+        "kexec_load",
+        RawFnHandler(sys_kexec_load),
+    );
+    table.install_raw(
+        Syscall::KexecFileLoad,
+        "kexec_file_load",
+        RawFnHandler(sys_kexec_file_load),
+    );
     table.install_raw(Syscall::Utimensat, "utimensat", RawFnHandler(sys_utimensat));
     // Batch 15: credential gaps (real/effective/fs uid+gid).
     table.install_raw(Syscall::Geteuid, "geteuid", RawFnHandler(sys_geteuid));
@@ -20102,11 +21394,13 @@ pub(crate) fn aio_test_nr() -> u64 {
 
 mod aio {
     use super::{
-        copy_from_user, copy_to_user, current_address_space, current_task_id, fd, poll_blocking,
-        validate_user_range, SyscallReturn, TrapContext, MMAP_CURSOR,
+        copy_from_user, copy_to_user, current_address_space, current_task_id, validate_user_range,
+        SyscallReturn, TrapContext, MMAP_CURSOR,
     };
     use alloc::collections::{BTreeMap, VecDeque};
+    use alloc::sync::Arc;
     use alloc::vec::Vec;
+    use narf_filesystem::FileOps;
     use narf_lib::sync::IrqSafeSpinLock;
 
     // ── errno constants (negated on return, Linux convention) ────────
@@ -20397,6 +21691,7 @@ mod aio {
             let removed = with_task_ctxs(tid, |m| m.remove(&id));
             if let (Some(removed), Some(as_ref)) = (removed, current_address_space()) {
                 if let Some(page) = removed.libaio_guard_page {
+                    let _quiesced = as_ref.quiesce_swap();
                     let _ = as_ref.unmap_region(narf_memory::VirtAddr::new(page));
                 }
             }
@@ -20414,6 +21709,7 @@ mod aio {
         let removed = with_task_ctxs(tid, |m| m.remove(&ctx_id));
         if let Some(gone) = removed {
             if let (Some(page), Some(as_ref)) = (gone.libaio_guard_page, current_address_space()) {
+                let _quiesced = as_ref.quiesce_swap();
                 let _ = as_ref.unmap_region(narf_memory::VirtAddr::new(page));
             }
             aio_refund(gone.nr_events);
@@ -20429,218 +21725,122 @@ mod aio {
         ctx.set_return(SyscallReturn::ok(EINVAL as u64));
     }
 
-    /// Positioned read: resolve `fd`, read `len` bytes at `offset` into a
-    /// kernel buffer, then copy them to the user `buf`. Reuses the same
-    /// fd-resolution + `FileOps::read` path as `sys_pread64`. Returns
-    /// bytes read or -errno.
-    fn do_pread(tid: u64, fd_no: u32, buf: u64, len: usize, offset: u64) -> i64 {
-        if len == 0 {
-            return 0;
-        }
-        if validate_user_range(buf, len).is_err() {
-            return EFAULT;
-        }
-        if !fd::with_table(tid, |t| t.get(fd_no).is_some()).unwrap_or(false) {
-            return EBADF;
-        }
-        let mut kbuf = alloc::vec![0u8; len];
-        // Clone the ops out from under the fd-table lock, then run the BLOCKING
-        // read outside it. `poll_blocking` parks/yields, and `FileOps::read`
-        // on a /proc node re-enters `with_table` — holding this non-reentrant
-        // IrqSafeSpinLock (IF=0) across either self-deadlocks (e.g. aio PREAD of
-        // /proc/self/fd/N) or parks a CPU with the lock held. See the stat-family
-        // fix in the same class.
-        let ops = fd::with_table(tid, |t| t.get(fd_no).map(|e| e.ops.clone())).flatten();
-        let outcome = ops.map(|ops| {
-            let epoch = crate::mapped_file::read_epoch();
-            let read = poll_blocking(ops.read(offset, &mut kbuf))
-                .unwrap_or(Err(narf_filesystem::FsError::ReadOnly))
-                .ok();
-            // As `read(2)`: a `MAP_SHARED` store not written back yet is
-            // part of the file.
-            if let Some(n) = read {
-                let n = n.min(kbuf.len());
-                crate::mapped_file::overlay_dirty(&ops, offset, &mut kbuf[..n], epoch);
-            }
-            read
-        });
-        match outcome {
-            Some(Some(n)) => {
-                // SAFETY: `buf` range-validated above; copy_to_user brackets it.
-                if unsafe { copy_to_user(buf, &kbuf[..n]) }.is_err() {
-                    EFAULT
-                } else {
-                    n as i64
-                }
-            }
-            _ => EINVAL,
-        }
-    }
-
-    /// Positioned write: reuses the `sys_pwrite64` fd-resolution +
-    /// `FileOps::write` path. Returns bytes written or -errno.
-    fn do_pwrite(tid: u64, fd_no: u32, buf: u64, len: usize, offset: u64) -> i64 {
-        if len == 0 {
-            return 0;
-        }
-        // SAFETY: single-threaded syscall; AS active. copy_from_user_vec
-        // range-validates + brackets the read of the user source buffer.
-        let kbuf = match unsafe { super::copy_from_user_vec(buf, len) } {
-            Ok(b) => b,
-            Err(_) => return EFAULT,
-        };
-        if !fd::with_table(tid, |t| t.get(fd_no).is_some()).unwrap_or(false) {
-            return EBADF;
-        }
-        // Clone ops out, then run the blocking write outside the lock — same
-        // non-reentrant / park-with-lock-held hazard as do_pread.
-        let ops = fd::with_table(tid, |t| t.get(fd_no).map(|e| e.ops.clone())).flatten();
-        let stamp = crate::mapped_file::write_stamp();
-        let outcome = ops.as_ref().map(|ops| {
-            poll_blocking(ops.write(offset, &kbuf))
-                .unwrap_or(Err(narf_filesystem::FsError::ReadOnly))
-                .ok()
-        });
-        // This helper is the write(2) path for AIO PWRITE/PWRITEV: keep
-        // any live generic-fallback MAP_SHARED page of this file coherent
-        // with the write (mapped_file::note_file_written, #676) exactly as
-        // sys_write/sys_pwrite64 do.
-        if let (Some(ops), Some(Some(n))) = (&ops, &outcome) {
-            if *n != 0 && *n <= kbuf.len() {
-                crate::mapped_file::note_file_written(ops, offset, &kbuf[..*n], stamp);
-            }
-        }
-        match outcome {
-            Some(Some(n)) => n as i64,
-            _ => EINVAL,
-        }
-    }
-
-    /// Vectored positioned read/write over a user iovec array. Mirrors the
-    /// `preadv_pwritev` loop but drives it off explicit args (the AIO iocb
-    /// carries the iovec base in `aio_buf` and the count in `aio_nbytes`).
-    fn do_preadv_pwritev(
+    /// `aio_read` and `aio_write` (fs/aio.c): one PREAD, PWRITE, PREADV or
+    /// PWRITEV. The access mode, the user range, `rw_verify_area`, the file
+    /// size limit and the transfer itself are those of `pread64`, `pwrite64`,
+    /// `preadv` and `pwritev`. Returns bytes moved or -errno.
+    ///
+    /// Unlike those calls Linux has no FMODE_PREAD test here: a stream moves
+    /// its next bytes. A stream that is not ready is -EAGAIN, blocking
+    /// descriptor or not, because this backend cannot leave a request in
+    /// flight.
+    fn do_rw(
         tid: u64,
-        fd_no: u32,
-        iov_ptr: u64,
-        iovcnt: usize,
-        mut off: u64,
+        file: &super::CopyFdEndpoint,
+        iocb: &Iocb,
         is_write: bool,
+        vectored: bool,
     ) -> i64 {
-        const IOV_MAX: usize = 1024;
-        if iovcnt > IOV_MAX {
+        let permitted = if is_write {
+            file.writable()
+        } else {
+            file.readable()
+        };
+        if !permitted {
+            return EBADF;
+        }
+        // `if (unlikely(!file->f_op->read_iter)) return -EINVAL;`: a
+        // directory has none, and neither has any file whose positions are
+        // addresses (FOP_UNSIGNED_OFFSET).
+        if file.ops.as_dir().is_some() || file.ops.unsigned_offsets() {
             return EINVAL;
         }
-        if iovcnt == 0 {
-            return 0;
-        }
-        if !fd::with_table(tid, |t| t.get(fd_no).is_some()).unwrap_or(false) {
-            return EBADF;
-        }
-        // SAFETY: single-threaded syscall; copy_from_user_vec validates
-        // + brackets the iovec array (16 bytes each).
-        let iov_buf = match unsafe { super::copy_from_user_vec(iov_ptr, iovcnt.saturating_mul(16)) }
-        {
-            Ok(b) => b,
-            Err(_) => return EFAULT,
+        let (buf, len) = (iocb.aio_buf, iocb.aio_nbytes as usize);
+        let offset = iocb.aio_offset as u64;
+        let moved = match (vectored, is_write) {
+            (true, _) => rw_iovecs(tid, file, buf, len, offset, is_write),
+            (false, true) => super::handler_sys_pwrite64::write_at(tid, file, buf, len, offset),
+            (false, false) => super::handler_sys_pread64::read_at(file, buf, len, offset),
         };
-        let mut total: usize = 0;
-        for i in 0..iovcnt {
-            let o = i * 16;
-            let base = u64::from_le_bytes(iov_buf[o..o + 8].try_into().unwrap());
-            let len = u64::from_le_bytes(iov_buf[o + 8..o + 16].try_into().unwrap()) as usize;
-            if len == 0 {
-                continue;
-            }
-            let done = if is_write {
-                do_pwrite(tid, fd_no, base, len, off)
-            } else {
-                do_pread(tid, fd_no, base, len, off)
-            };
-            if done < 0 {
-                if total == 0 {
-                    return done;
-                }
-                break;
-            }
-            let n = done as usize;
-            total = total.saturating_add(n);
-            off = off.saturating_add(n as u64);
-            if n < len {
-                break; // short transfer / EOF
-            }
+        match moved {
+            Ok(moved) => moved as i64,
+            Err(errno) => -errno,
         }
-        total as i64
     }
 
-    /// If the iocb requested eventfd completion notification
-    /// (`IOCB_FLAG_RESFD`), bump the `aio_resfd` eventfd by 1 by writing an
-    /// 8-byte counter increment through its `FileOps::write` — the same
-    /// path a userspace `write(efd, &1u64, 8)` takes. Silently ignored if
-    /// the fd isn't open.
-    fn signal_resfd(tid: u64, iocb: &Iocb) {
-        if iocb.aio_flags & IOCB_FLAG_RESFD == 0 {
-            return;
+    /// The vectored half of [`do_rw`]: `aio_buf` carries the iovec array and
+    /// `aio_nbytes` its length. The error is a positive errno, as in the
+    /// bodies it shares with `preadv` and `pwritev`.
+    fn rw_iovecs(
+        tid: u64,
+        file: &super::CopyFdEndpoint,
+        iov_ptr: u64,
+        iovcnt: usize,
+        offset: u64,
+        is_write: bool,
+    ) -> Result<usize, i64> {
+        let iovecs = super::import_rw_iovecs(iov_ptr, iovcnt).map_err(|errno| errno as i64)?;
+        let count: usize = iovecs.iter().map(|iov| iov.len).sum();
+        super::rw_verify_area_file(file.ops.as_ref(), offset, count)?;
+        if count == 0 {
+            return Ok(0);
         }
-        let one = 1u64.to_le_bytes();
-        // Clone ops out, then write outside the lock — aio_resfd is any
-        // caller-supplied fd, so the blocking write must not run with the
-        // fd-table lock held (see do_pread).
-        let ops = fd::with_table(tid, |t| t.get(iocb.aio_resfd).map(|e| e.ops.clone())).flatten();
-        if let Some(ops) = ops {
-            let stamp = crate::mapped_file::write_stamp_for(ops.as_ref());
-            if let Some(Ok(n)) = poll_blocking(ops.write(0, &one)) {
-                // Same write(2)-family fold-in as do_pwrite (#676); a no-op
-                // unless the resfd's file has fallback-cached pages.
-                if n != 0 && n <= one.len() {
-                    crate::mapped_file::note_file_written(&ops, 0, &one[..n], stamp);
-                }
-            }
+        super::transfer_iovecs_at(tid, file, &iovecs, count, offset, is_write, 0)
+    }
+
+    /// `eventfd_ctx_fdget(aio_resfd)`: only an eventfd can be told of a
+    /// completion. -EBADF for a descriptor that is not open, -EINVAL for one
+    /// that is anything else.
+    fn completion_eventfd(tid: u64, fd_no: u32) -> Result<Arc<dyn FileOps>, i64> {
+        let file = super::copy_fd_endpoint(tid, fd_no).ok_or(EBADF)?;
+        let is_eventfd = file
+            .ops
+            .as_any()
+            .is_some_and(|any| any.is::<crate::io_mux::EventFd>());
+        if is_eventfd {
+            Ok(file.ops)
+        } else {
+            Err(EINVAL)
         }
     }
 
     /// Execute one decoded iocb synchronously; return its `res` (bytes or
-    /// -errno). NOOP/FSYNC/FDSYNC succeed (in-memory FS has nothing to
-    /// flush; the fd is still validated for FSYNC/FDSYNC).
+    /// -errno).
+    ///
+    /// `__io_submit_one`: the file is taken first (`fget`, to which an
+    /// `O_PATH` descriptor is not open) and the eventfd second, and a request
+    /// that names either wrongly does nothing. Both are held for the whole
+    /// request, whatever another thread does to the descriptor numbers.
     fn execute_iocb(tid: u64, iocb: &Iocb) -> i64 {
+        let file = super::copy_fd_endpoint(tid, iocb.aio_fildes);
+        let resfd = (iocb.aio_flags & IOCB_FLAG_RESFD != 0)
+            .then(|| completion_eventfd(tid, iocb.aio_resfd));
+        let res = match (&file, &resfd) {
+            (None, _) if iocb.aio_lio_opcode != IOCB_CMD_NOOP => EBADF,
+            (_, Some(Err(errno))) => *errno,
+            // NOOP: nothing to do, and no file to do it to.
+            (None, _) => 0,
+            (Some(file), _) => run_iocb(tid, file, iocb),
+        };
+        // `eventfd_signal(iocb->ki_eventfd)` when the completion is posted.
+        if let Some(Ok(eventfd)) = &resfd {
+            eventfd.signal_eventfd();
+        }
+        res
+    }
+
+    /// The opcode switch of `__io_submit_one`, on an open file.
+    fn run_iocb(tid: u64, file: &super::CopyFdEndpoint, iocb: &Iocb) -> i64 {
         match iocb.aio_lio_opcode {
-            IOCB_CMD_PREAD => do_pread(
-                tid,
-                iocb.aio_fildes,
-                iocb.aio_buf,
-                iocb.aio_nbytes as usize,
-                iocb.aio_offset as u64,
-            ),
-            IOCB_CMD_PWRITE => do_pwrite(
-                tid,
-                iocb.aio_fildes,
-                iocb.aio_buf,
-                iocb.aio_nbytes as usize,
-                iocb.aio_offset as u64,
-            ),
-            IOCB_CMD_PREADV => do_preadv_pwritev(
-                tid,
-                iocb.aio_fildes,
-                iocb.aio_buf,
-                iocb.aio_nbytes as usize,
-                iocb.aio_offset as u64,
-                false,
-            ),
-            IOCB_CMD_PWRITEV => do_preadv_pwritev(
-                tid,
-                iocb.aio_fildes,
-                iocb.aio_buf,
-                iocb.aio_nbytes as usize,
-                iocb.aio_offset as u64,
-                true,
-            ),
+            IOCB_CMD_PREAD => do_rw(tid, file, iocb, false, false),
+            IOCB_CMD_PWRITE => do_rw(tid, file, iocb, true, false),
+            IOCB_CMD_PREADV => do_rw(tid, file, iocb, false, true),
+            IOCB_CMD_PWRITEV => do_rw(tid, file, iocb, true, true),
             IOCB_CMD_FSYNC | IOCB_CMD_FDSYNC => {
-                // In-memory FS: nothing to flush. Success for a valid fd,
-                // -EBADF otherwise (matches sys_fsync).
-                if fd::with_table(tid, |t| t.get(iocb.aio_fildes).is_some()).unwrap_or(false) {
-                    0
-                } else {
-                    EBADF
+                let data_only = iocb.aio_lio_opcode == IOCB_CMD_FDSYNC;
+                match super::handler_sys_fsync::sync_file(&file.ops, data_only) {
+                    Ok(()) => 0,
+                    Err(errno) => -errno,
                 }
             }
             IOCB_CMD_NOOP => 0,
@@ -20703,7 +21903,6 @@ mod aio {
             // Execute synchronously; a bad fd is NOT a syscall error — it
             // surfaces as io_event.res = -EBADF.
             let res = execute_iocb(tid, &iocb);
-            signal_resfd(tid, &iocb);
 
             pending.push(Completion {
                 data: iocb.aio_data,
@@ -21147,13 +22346,14 @@ mod handler_sys_mlock2;
 mod handler_sys_mlockall;
 #[path = "sys_mmap.rs"]
 mod handler_sys_mmap;
-pub(crate) use handler_sys_mmap::load_file_demand_page;
+pub(crate) use handler_sys_mmap::{load_file_demand_page, path_noexec, user_fixed_floor};
 #[path = "sys_mount.rs"]
 mod handler_sys_mount;
 #[path = "sys_mount_for_test.rs"]
 mod handler_sys_mount_for_test;
 #[path = "sys_move_pages.rs"]
 mod handler_sys_move_pages;
+pub(crate) use handler_sys_move_pages::move_registry_frame;
 #[path = "sys_mprotect.rs"]
 mod handler_sys_mprotect;
 #[path = "sys_mremap.rs"]
@@ -21242,6 +22442,8 @@ mod handler_sys_readlink;
 mod handler_sys_readlinkat;
 #[path = "sys_readv.rs"]
 mod handler_sys_readv;
+#[path = "sys_kexec.rs"]
+mod handler_sys_kexec;
 #[path = "sys_reboot.rs"]
 mod handler_sys_reboot;
 #[path = "sys_removexattr.rs"]
@@ -21442,6 +22644,8 @@ mod handler_sys_stat_linux;
 mod handler_sys_statfs;
 #[path = "sys_statx.rs"]
 mod handler_sys_statx;
+#[path = "sys_swapon.rs"]
+mod handler_sys_swapon;
 #[path = "sys_symlink.rs"]
 mod handler_sys_symlink;
 #[path = "sys_symlinkat.rs"]
@@ -21484,6 +22688,7 @@ mod handler_sys_umount2;
 mod handler_sys_umount2_for_test;
 #[path = "sys_uname.rs"]
 mod handler_sys_uname;
+use handler_sys_rename::{probe_rename_side, RenameSide};
 pub(crate) use handler_sys_uname::UTS_RELEASE;
 #[path = "sys_unlink.rs"]
 mod handler_sys_unlink;
@@ -21723,9 +22928,10 @@ pub(crate) use {
     handler_sys_readlink::sys_readlink,
     handler_sys_readlinkat::sys_readlinkat,
     handler_sys_readv::sys_readv,
+    handler_sys_kexec::{sys_kexec_file_load, sys_kexec_load},
     handler_sys_reboot::sys_reboot,
     handler_sys_removexattr::{sys_lremovexattr, sys_removexattr},
-    handler_sys_rename::{rename_absolute, sys_rename},
+    handler_sys_rename::{rename_at, sys_rename},
     handler_sys_renameat::sys_renameat,
     handler_sys_renameat2::sys_renameat2,
     handler_sys_restart_syscall::sys_restart_syscall,
@@ -21812,6 +23018,7 @@ pub(crate) use {
     handler_sys_socketpair::sys_socketpair,
     handler_sys_splice::sys_splice,
     handler_sys_statfs::sys_statfs,
+    handler_sys_swapon::{device_holds_swap, sys_swapoff, sys_swapon},
     handler_sys_symlink::{symlink_absolute, sys_symlink},
     handler_sys_symlinkat::sys_symlinkat,
     handler_sys_sync::sys_sync,

@@ -46,6 +46,7 @@ pub(super) fn domain() -> narf_wireless::reg::RegulatoryDomain {
             max_bandwidth_mhz: 20,
             max_power_dbm: 20,
             flags: narf_wireless::reg::RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }

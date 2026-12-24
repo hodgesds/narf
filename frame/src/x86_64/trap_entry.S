@@ -8,7 +8,7 @@
  * One stub per CPU exception vector (0..=31). Each stub:
  *   - For vectors that do NOT push an error code (CPU won't), push 0 first.
  *   - Push the vector number.
- *   - Jump to `common_trap`.
+ *   - Jump to `common_trap` (NMI, #MC and #DB to entries of their own).
  *
  * `common_trap`:
  *   - Sanitise the live RFLAGS for the kernel context (`cld` so
@@ -38,6 +38,20 @@ int_\vec:
     .size   int_\vec, . - int_\vec
 .endm
 
+/* The stub of #DB, NMI and #MC, which can arrive at CPL0 with the user's GS
+ * base live: `entry` is debug_trap or paranoid_trap, not common_trap. They
+ * push no error code; the 0 pushed for it is the slot paranoid_trap saves the
+ * interrupted GS base in. */
+.macro TRAP_STUB_IST, vec, entry
+    .global int_\vec
+    .type   int_\vec, @function
+int_\vec:
+    push 0
+    push \vec
+    jmp \entry
+    .size   int_\vec, . - int_\vec
+.endm
+
 /* Generate a with-error-code stub: CPU already pushed the error, so we
  * only push the vector. */
 .macro TRAP_STUB_ERR, vec
@@ -49,9 +63,28 @@ int_\vec:
     .size   int_\vec, . - int_\vec
 .endm
 
+/* Restore the general-purpose registers in reverse push order. */
+.macro POP_GPRS
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+.endm
+
 TRAP_STUB_NOERR 0
-TRAP_STUB_NOERR 1
-TRAP_STUB_NOERR 2
+TRAP_STUB_IST 1, debug_trap
+TRAP_STUB_IST 2, paranoid_trap
 TRAP_STUB_NOERR 3
 TRAP_STUB_NOERR 4
 TRAP_STUB_NOERR 5
@@ -67,7 +100,7 @@ TRAP_STUB_ERR   14
 TRAP_STUB_NOERR 15
 TRAP_STUB_NOERR 16
 TRAP_STUB_ERR   17
-TRAP_STUB_NOERR 18
+TRAP_STUB_IST 18, paranoid_trap
 TRAP_STUB_NOERR 19
 TRAP_STUB_NOERR 20
 TRAP_STUB_ERR   21
@@ -124,19 +157,23 @@ TRAP_STUB_NOERR 255
 .global common_trap
 .type   common_trap, @function
 common_trap:
-    /* At entry: RSP points at [error_code, vector] followed upward by
-     * [rip, cs, rflags, rsp, ss] that the CPU pushed.
+    /* At entry: [rsp] is the vector and [rsp + 8] the error code (the
+     * stub pushes the error code, or 0, first and the vector last),
+     * followed upward by [rip, cs, rflags, rsp, ss] that the CPU pushed.
      *
      * If the trap came from user mode (CS.RPL != 0) we need to
      * swapgs into the kernel's per-CPU area so any kernel code
      * that reads `gs:offset` finds kernel data, not user-controlled
      * state. The CPU-pushed CS is at rsp + 24 (after error + vec +
      * rip). RPL lives in the low 2 bits of the selector.
+     *
+     * The NMI, #MC and a #DB taken at CPL0 do not use that rule: they
+     * come in through paranoid_trap and join at .Lgs_entry_done.
      */
     test qword ptr [rsp + 24], 0x3
-    jz 1f
+    jz .Lgs_entry_done
     swapgs
-1:
+.Lgs_entry_done:
     /* Interrupt/trap entry preserves the live DF bit. Userspace may be
      * interrupted between STD and CLD, but Rust and the SysV kernel ABI
      * require forward string operations. The user's original RFLAGS is
@@ -281,22 +318,22 @@ common_trap:
 .Ldomain_exit_done:
     add rsp, 16
 
-    /* Restore general-purpose registers in reverse push order. */
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rbp
-    pop rdi
-    pop rsi
-    pop rdx
-    pop rcx
-    pop rbx
-    pop rax
+    /* A GS base that paranoid_trap saved (error-code slot, rsp + 128) goes
+     * back as it was, whatever the frame's CS. The vector (rsp + 120) tells
+     * it from another exception's error code. */
+    mov rax, qword ptr [rsp + 128]
+    test rax, rax
+    jz .Lgs_exit_by_cs
+    mov rcx, qword ptr [rsp + 120]
+    cmp rcx, 1
+    je .Lgs_exit_paranoid
+    cmp rcx, 2
+    je .Lgs_exit_paranoid
+    cmp rcx, 18
+    je .Lgs_exit_paranoid
+
+.Lgs_exit_by_cs:
+    POP_GPRS
 
     /* Discard the vector + error_code we pushed. */
     add rsp, 16
@@ -318,7 +355,115 @@ common_trap:
      * Rust handler.
      */
     iretq
+
+.Lgs_exit_paranoid:
+    btc rax, 63                        /* undo paranoid_trap's mark */
+    mov rdx, rax
+    shr rdx, 32
+    mov ecx, 0xC0000101                /* IA32_GS_BASE */
+    wrmsr
+    POP_GPRS
+    add rsp, 16
+    iretq
 .size common_trap, . - common_trap
+
+/* Entry of the NMI, the #MC and, through debug_trap, of a #DB taken at CPL0
+ * (Linux `paranoid_entry` with FSGSBASE). Each can land at CPL0 while the
+ * user's GS base is live: on the first instruction of syscall_entry_x86_64
+ * or of a gate user mode can call, and between the exit swapgs and sysretq /
+ * iretq. The CS rule would then run the handler on a GS base the user chose.
+ * Instead: read this CPU's id from IA32_TSC_AUX (RDTSCP; the kernel alone
+ * writes it), save IA32_GS_BASE in the error-code slot (these vectors push
+ * none; the stub's 0 is unused), and load the kernel base for that id from
+ * NARF_X86_NMI_KERNEL_GS. IA32_KERNEL_GS_BASE is left as it was. The exit
+ * writes the saved base back and skips swapgs.
+ *
+ * The base is saved with bit 63 inverted. A canonical address has bits 63 and
+ * 62 equal, so the slot is never 0 once a base (0 included) is in it.
+ *
+ * Until RDTSCP is known to exist, or while this CPU's table entry is not
+ * yet published (early AP bring-up), the slot stays 0 and the CS rule
+ * applies, on entry and on exit.
+ *
+ * At entry: [rsp] vector, [rsp + 8] error-code slot, [rsp + 24] CS (the
+ * stub pushes the 0 first and the vector last). */
+.type   paranoid_trap, @function
+paranoid_trap:
+    push rax
+    push rcx
+    push rdx
+    /* The vector and error-code slots are now at rsp + 24 / rsp + 32. */
+    cmp qword ptr [rip + NARF_X86_NMI_GS_READY], 0
+    je .Lparanoid_by_cs
+    rdtscp                             /* ecx = TSC_AUX; zero-extends */
+    cmp rcx, qword ptr [rip + NARF_X86_NMI_KERNEL_GS_LEN]
+    jae .Lparanoid_by_cs
+    lea rax, [rip + NARF_X86_NMI_KERNEL_GS]
+    mov rax, qword ptr [rax + rcx * 8]
+    test rax, rax
+    jz .Lparanoid_by_cs
+    push rax                           /* kernel GS base */
+    mov ecx, 0xC0000101                /* IA32_GS_BASE */
+    rdmsr                              /* interrupted base, edx:eax */
+    shl rdx, 32
+    or rax, rdx
+    btc rax, 63                        /* never 0: see above */
+    mov qword ptr [rsp + 40], rax      /* error-code slot */
+    pop rax
+    mov rdx, rax
+    shr rdx, 32
+    wrmsr                              /* ecx is still IA32_GS_BASE */
+    pop rdx
+    pop rcx
+    pop rax
+    jmp .Lgs_entry_done
+
+.Lparanoid_by_cs:
+    pop rdx
+    pop rcx
+    pop rax
+    test qword ptr [rsp + 24], 0x3     /* CS, as on the ordinary path */
+    jz .Lgs_entry_done
+    swapgs
+    jmp .Lgs_entry_done
+.size paranoid_trap, . - paranoid_trap
+
+/* #DB entry, on this CPU's #DB IST stack.
+ *
+ * A #DB may be taken at CPL0 on the first instruction of a kernel entry,
+ * before that entry has loaded the kernel's GS base and, for SYSCALL, its
+ * stack. So neither is assumed: the CPU switches to the IST stack, and
+ * paranoid_trap finds the GS base. Such a #DB stays on the IST stack: its
+ * handler (`debug_kernel` in trap.rs) never sleeps, and keeps DR7 clear while
+ * it runs so that no #DB nests on the stack.
+ *
+ * A #DB from CPL3 raises a signal and may stop for a tracer, so its handler
+ * sleeps, and the CPU's one IST stack must be free by then. Move the frame to
+ * where the CPU would have pushed it without an IST: the top of the task's
+ * kernel stack (gs:[8], the same value as TSS.rsp0), aligned down to 16. From
+ * there it is an ordinary trap (Linux `sync_regs`). Interrupts are masked and
+ * TF is clear, and an NMI or #MC has a stack of its own, so nothing reuses
+ * the IST stack under the copy. */
+.type   debug_trap, @function
+debug_trap:
+    test qword ptr [rsp + 24], 0x3     /* CS */
+    jz paranoid_trap
+    swapgs
+    push rax
+    mov rax, rsp
+    /* From rax: saved rax, vector, error code, rip, cs, rflags, rsp, ss. */
+    mov rsp, gs:[8]
+    and rsp, -16
+    push qword ptr [rax + 56]          /* ss */
+    push qword ptr [rax + 48]          /* rsp */
+    push qword ptr [rax + 40]          /* rflags */
+    push qword ptr [rax + 32]          /* cs */
+    push qword ptr [rax + 24]          /* rip */
+    push qword ptr [rax + 16]          /* error code (0) */
+    push qword ptr [rax + 8]           /* vector */
+    mov rax, qword ptr [rax]
+    jmp .Lgs_entry_done
+.size debug_trap, . - debug_trap
 
 /*
  * run_irq_dispatch_on_stack(TrapFrame *frame in rdi)

@@ -42,6 +42,7 @@
 //! blocks at 0x100*n).
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicU32, Ordering};
 use narf_drivers_sound::{
     format::{ChannelCount, HwParams, SampleFormat, SampleRate},
     hardware::{PcmCapabilities, PcmDevice, PcmHardware},
@@ -231,6 +232,11 @@ pub struct StreamConfig {
     /// binding derives it from its manager clock and frame shape; e.g.
     /// a 4.8 Mbit/s bus carrying 48 kHz audio uses 100.
     pub sample_interval: u16,
+    /// Manager data-rate frequency in Hz (`curr_dr_freq`), the
+    /// input vendor clock-select programming keys on (RT711
+    /// `rt711_clock_config`, #1606). 0 = unknown: vendor clock
+    /// programming is skipped rather than guessed.
+    pub dr_freq_hz: u32,
 }
 
 /// A SoundWire bus behind one manager transport.
@@ -661,6 +667,28 @@ pub trait PayloadEngineFactory: Send + Sync + core::fmt::Debug {
 /// samples moved. A full stop invalidates prepare on both layers
 /// (acp63 semantics: restart needs a fresh prepare); pause/resume is
 /// the path that preserves queued samples and position.
+/// ALSA jack type bits (Linux `include/sound/jack.h`):
+/// `SND_JACK_HEADPHONE` / `SND_JACK_MICROPHONE`, whose union is
+/// `SND_JACK_HEADSET`. Button bits live in
+/// [`crate::soundwire_rt711::JACK_BTN_MASK`].
+pub const JACK_HEADPHONE: u32 = 0x0001;
+pub const JACK_MICROPHONE: u32 = 0x0002;
+
+/// The RT711 card's jack-sense control identity (index 0 of its
+/// control list); the binding names it in `control_changed`
+/// notifications when the service task reports a plug/unplug.
+pub const JACK_SENSE_CONTROL: narf_drivers_sound::mixer::ControlId =
+    narf_drivers_sound::mixer::ControlId {
+        index: 0,
+        kind: narf_drivers_sound::mixer::ControlKind::JackSense,
+    };
+/// The RT711 card's headset-button control identity (index 1).
+pub const JACK_BUTTON_CONTROL: narf_drivers_sound::mixer::ControlId =
+    narf_drivers_sound::mixer::ControlId {
+        index: 1,
+        kind: narf_drivers_sound::mixer::ControlKind::JackButton,
+    };
+
 #[derive(Debug)]
 pub struct CodecCard<T: Transport> {
     bus: Arc<IrqSafeSpinLock<Bus<T>>>,
@@ -671,6 +699,10 @@ pub struct CodecCard<T: Transport> {
     capture_claimed: Arc<IrqSafeSpinLock<bool>>,
     capture_claimed2: Arc<IrqSafeSpinLock<bool>>,
     payload_factory: Option<Arc<dyn PayloadEngineFactory>>,
+    /// Last reported ALSA jack status (type bits | button bits),
+    /// written by the binding's jack service task and read through
+    /// the jack controls. Only RT711-profile cards expose them.
+    jack_status: AtomicU32,
 }
 
 impl<T: Transport> CodecCard<T> {
@@ -690,7 +722,21 @@ impl<T: Transport> CodecCard<T> {
             capture_claimed: Arc::new(IrqSafeSpinLock::new(false)),
             capture_claimed2: Arc::new(IrqSafeSpinLock::new(false)),
             payload_factory: None,
+            jack_status: AtomicU32::new(0),
         }
+    }
+
+    /// Report an ALSA jack status (`snd_soc_jack_report`): store
+    /// the type|button mask the jack controls read back, returning
+    /// whether it changed so the caller notifies subscribers only
+    /// on a real transition.
+    pub fn report_jack_status(&self, status: u32) -> bool {
+        self.jack_status.swap(status, Ordering::AcqRel) != status
+    }
+
+    /// The last reported ALSA jack status mask.
+    pub fn jack_status(&self) -> u32 {
+        self.jack_status.load(Ordering::Acquire)
     }
 
     /// The codec profile this card was built with (vendor profiles
@@ -751,6 +797,37 @@ impl<T: Transport + 'static> PcmDevice for CodecCard<T> {
     fn capabilities(&self, capture: bool) -> PcmCapabilities {
         PcmCapabilities::fixed(self.default_params(capture))
     }
+    fn controls(&self) -> Vec<narf_drivers_sound::mixer::ControlId> {
+        // The RT711 headset codec is the jack consumer's card:
+        // jack sense + headset button, both read-only reports
+        // from the binding's service task. Other profiles have
+        // no jack to report.
+        if self.profile == RT711_CODEC_PROFILE {
+            alloc::vec![JACK_SENSE_CONTROL, JACK_BUTTON_CONTROL]
+        } else {
+            Vec::new()
+        }
+    }
+    fn get_control(
+        &self,
+        id: narf_drivers_sound::mixer::ControlId,
+    ) -> Result<narf_drivers_sound::mixer::ControlValue, SoundError> {
+        use narf_drivers_sound::mixer::ControlValue;
+        if !self.controls().contains(&id) {
+            return Err(SoundError::NoSuchControl);
+        }
+        let status = self.jack_status();
+        match id.kind {
+            narf_drivers_sound::mixer::ControlKind::JackSense => {
+                Ok(ControlValue::boolean(status & JACK_HEADPHONE != 0))
+            }
+            narf_drivers_sound::mixer::ControlKind::JackButton => Ok(ControlValue::integer(
+                (status & crate::soundwire_rt711::JACK_BTN_MASK) as i32,
+                0,
+            )),
+            _ => Err(SoundError::NoSuchControl),
+        }
+    }
     fn open(&self, capture: bool, device: u32) -> Result<Box<dyn PcmHardware>, SoundError> {
         let direction = if capture {
             Direction::Capture
@@ -786,6 +863,7 @@ impl<T: Transport + 'static> PcmDevice for CodecCard<T> {
                 bus: self.bus.clone(),
                 dev_num: self.dev_num,
                 stream: self.stream,
+                profile: self.profile,
             },
             claim,
             port: port.port,
@@ -806,6 +884,7 @@ struct SdwCardRef<T: Transport> {
     bus: Arc<IrqSafeSpinLock<Bus<T>>>,
     dev_num: u8,
     stream: StreamConfig,
+    profile: CodecProfile,
 }
 
 #[derive(Debug)]
@@ -875,6 +954,16 @@ impl<T: Transport> PcmHardware for SdwPcm<T> {
         }
         let config = self.card.stream;
         let mask = self.ch_mask();
+        // RT711 clock select (#1606): program the bus-clock
+        // divider registers from the manager data rate before
+        // the port prepare, as `rt711_clock_config` runs in
+        // stream setup. Skipped when the binding did not report
+        // a data rate (0) — never guess a clock.
+        if self.card.profile == RT711_CODEC_PROFILE && config.dr_freq_hz != 0 {
+            self.bus_op(|bus| {
+                crate::soundwire_rt711::clock_config(bus, self.card.dev_num, config.dr_freq_hz)
+            })?;
+        }
         let result =
             self.bus_op(|bus| bus.port_prepare(self.card.dev_num, self.port, mask, config));
         if result.is_err() {
@@ -1294,6 +1383,7 @@ mod tests {
         let config = StreamConfig {
             word_length: 16,
             sample_interval: 100,
+            dr_freq_hz: 0,
         };
         let base = regs::dpn_base(1);
         let before = bus.transport().log().len();
@@ -1384,6 +1474,7 @@ mod tests {
         let config = StreamConfig {
             word_length: 16,
             sample_interval: 100,
+            dr_freq_hz: 0,
         };
         if bus.port_prepare(1, 1, 0b11, config) != Err(SdwError::Timeout) {
             return TestResult::Fail("stuck prepare must time out");
@@ -1590,6 +1681,7 @@ mod tests {
         let stream = StreamConfig {
             word_length: 16,
             sample_interval: 100,
+            dr_freq_hz: 0,
         };
         let regs = FakeRegs::new();
         let mut card = CodecCard::new(
@@ -1694,6 +1786,7 @@ mod tests {
         let stream = StreamConfig {
             word_length: 16,
             sample_interval: 100,
+            dr_freq_hz: 0,
         };
         let card = CodecCard::new(
             Arc::new(IrqSafeSpinLock::new(bus)),
@@ -1781,6 +1874,8 @@ mod tests {
     );
 
     fn vendor_profile_card_routing() -> TestResult {
+        // dr_freq_hz set below: RT711 prepare must also program
+        // the clock-select registers (#1606).
         // An RT711 card routes playback to DP3, capture device 0
         // to DP4 and capture device 1 to DP2; an RT1316 card
         // routes playback to DP1 and capture to DP2. The port
@@ -1789,6 +1884,7 @@ mod tests {
         let stream = StreamConfig {
             word_length: 16,
             sample_interval: 100,
+            dr_freq_hz: 9_600_000,
         };
         let mut bus = Bus::new(ModelTransport::new(&[RT711]));
         if bus.enumerate().map(|found| found.len()) != Ok(1) {
@@ -1836,6 +1932,15 @@ mod tests {
             .collect();
         if blockctrl != [0x0303, 0x0403, 0x0203] {
             return TestResult::Fail("RT711 port routing mismatch");
+        }
+        // #1606: each RT711 prepare programmed the clock-select
+        // registers 0xe0/0xf0 with the 9.6 MHz table value 0x3.
+        let clock_writes = log
+            .iter()
+            .filter(|xfer| (xfer.addr == 0xe0 || xfer.addr == 0xf0) && xfer.write == Some(0x3))
+            .count();
+        if clock_writes != 6 {
+            return TestResult::Fail("RT711 prepare must program clock select 0xe0/0xf0");
         }
         drop(playback);
         drop(capture0);

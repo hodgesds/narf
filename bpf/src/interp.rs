@@ -129,6 +129,11 @@ pub const MAX_RESERVE: usize = 512;
 /// exist here because the probe ABI *is* that array.
 pub const MAX_CTX_WORDS: usize = 4;
 
+/// Context words a hook-built context may have: the sockmap hooks' contexts
+/// (`crate::sockmap::SK_MSG_CTX`, `SK_SKB_CTX`) are wider than a probe's
+/// four. Only [`Vm::with_hook_ctx`] fills past [`MAX_CTX_WORDS`].
+pub const MAX_HOOK_CTX_WORDS: usize = 9;
+
 /// Maximum nested subprogram frames. Matches Linux's `MAX_CALL_FRAMES`.
 pub const MAX_CALL_FRAMES: usize = 8;
 
@@ -345,9 +350,13 @@ where
     regs: [u64; 11],
     fuel: u64,
     insns: &'a [Insn],
-    ctx: [u64; MAX_CTX_WORDS],
+    ctx: [u64; MAX_HOOK_CTX_WORDS],
     ctx_len: usize,
     stack: S,
+    /// The run is an SK_MSG verdict over [`Self::packet_region`]
+    /// ([`Vm::with_sk_msg`]), the one case in which the message intrinsics
+    /// (`crate::sockmap::is_msg_intrinsic`) run.
+    sk_msg: bool,
     /// Active subprogram frames, innermost last.
     ///
     /// A fixed array, not a `Vec`: [`MAX_CALL_FRAMES`] is a compile-time
@@ -480,13 +489,16 @@ impl<'a, S: VmStack> Vm<'a, S> {
         // BPF entry convention: R1 = context pointer, R10 = frame pointer.
         regs[1] = CTX_REGION;
         regs[10] = STACK_REGION + stack.len() as u64;
+        let mut wide = [0u64; MAX_HOOK_CTX_WORDS];
+        wide[..MAX_CTX_WORDS].copy_from_slice(&ctx);
         Self {
             regs,
             fuel,
             insns,
-            ctx,
+            ctx: wide,
             ctx_len: ctx_len.min(MAX_CTX_WORDS),
             stack,
+            sk_msg: false,
             frames: [Frame::default(); MAX_CALL_FRAMES],
             depth: 0,
             subprogs,
@@ -538,6 +550,24 @@ impl<'a, S: VmStack> Vm<'a, S> {
         self
     }
 
+    /// Replace the context with a hook-built one of up to
+    /// [`MAX_HOOK_CTX_WORDS`] words, `len` of them live.
+    #[must_use]
+    pub fn with_hook_ctx(mut self, ctx: [u64; MAX_HOOK_CTX_WORDS], len: usize) -> Self {
+        self.ctx = ctx;
+        self.ctx_len = len.min(MAX_HOOK_CTX_WORDS);
+        self
+    }
+
+    /// Mark the run an SK_MSG verdict: the context is
+    /// `crate::sockmap::SK_MSG_CTX` and the packet region the message
+    /// buffer, which the message intrinsics edit.
+    #[must_use]
+    pub fn with_sk_msg(mut self) -> Self {
+        self.sk_msg = true;
+        self
+    }
+
     /// Fuel remaining.
     #[inline]
     #[must_use]
@@ -562,6 +592,15 @@ impl<'a, S: VmStack> Vm<'a, S> {
     #[inline]
     #[must_use]
     pub const fn context_words(&self) -> [u64; MAX_CTX_WORDS] {
+        [self.ctx[0], self.ctx[1], self.ctx[2], self.ctx[3]]
+    }
+
+    /// The whole context, as [`Self::context_words`], for a hook-built one
+    /// ([`Self::with_hook_ctx`]). The SK_MSG message intrinsics rewrite
+    /// `data`, `data_end` and `size` here.
+    #[inline]
+    #[must_use]
+    pub const fn hook_context_words(&self) -> [u64; MAX_HOOK_CTX_WORDS] {
         self.ctx
     }
 
@@ -1704,6 +1743,25 @@ impl<'a, S: VmStack> Vm<'a, S> {
         // which the intrinsic does not dereference.
         if crate::kfuncs::is_xdp_intrinsic(id) {
             self.regs[0] = self.xdp_intrinsic(at, id)?;
+            self.regs[1..6].fill(0);
+            return Ok(());
+        }
+        // `bpf_msg_pull_data` / `_push_data` / `_pop_data`: the same shape as
+        // the XDP ones — they move the message window and change its size in
+        // the context words and the message buffer, which the JIT refuses to
+        // lower. Only an SK_MSG run has a message; anywhere else (the load
+        // gate already refuses such a program) the call is a trap.
+        if crate::sockmap::is_msg_intrinsic(id) {
+            if !self.sk_msg {
+                return Err(Trap::WrongContext { at });
+            }
+            let args = [self.regs[2], self.regs[3], self.regs[4]];
+            self.regs[0] = crate::sockmap::msg_intrinsic(
+                id,
+                self.packet_region.as_deref_mut(),
+                &mut self.ctx,
+                args,
+            );
             self.regs[1..6].fill(0);
             return Ok(());
         }

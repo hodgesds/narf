@@ -96,6 +96,11 @@ pub struct VideoDevice {
     pub format: crate::v4l2_ioctl::PixFormat,
     /// Supported pixel formats for `VIDIOC_ENUM_FMT`.
     pub formats: Vec<crate::v4l2_ioctl::FmtEntry>,
+    /// The frame interval `VIDIOC_S_PARM` asked for, in 100 ns units; 0
+    /// when the application never set one. STREAMON requests the nearest
+    /// one the committed frame size supports
+    /// ([`VideoDevice::frame_interval_100ns`]).
+    pub frame_interval: u32,
     /// User controls (`VIDIOC_QUERYCTRL` / `G_CTRL` / `S_CTRL`).
     ///
     /// Synthetic nodes start with the invented
@@ -105,6 +110,10 @@ pub struct VideoDevice {
     /// [`set_controls`]) — a camera whose descriptors advertise no
     /// controls advertises none.
     pub controls: Vec<crate::v4l2_ioctl::ControlState>,
+    /// The class driver is still querying the camera for its controls
+    /// ([`set_controls_pending`]); control ioctls wait (bounded) for the
+    /// list rather than report an empty one. Cleared by [`set_controls`].
+    pub controls_pending: bool,
     /// Hardware control hooks installed by the owning class driver
     /// (see [`crate::v4l2_ioctl::ControlOps`]). `None` for synthetic
     /// nodes with no hardware behind them: G_CTRL/S_CTRL then keep
@@ -154,7 +163,9 @@ impl VideoDevice {
             frames: Vec::new(),
             format,
             formats,
+            frame_interval: 0,
             controls: crate::v4l2_ioctl::default_controls(),
+            controls_pending: false,
             control_ops: None,
             streaming: false,
             stream_ops: None,
@@ -164,6 +175,19 @@ impl VideoDevice {
             queue_error: false,
             disconnected: false,
         }
+    }
+
+    /// The frame interval (100 ns units) a stream of the committed format
+    /// runs at: the `VIDIOC_S_PARM` request snapped to what the frame size
+    /// supports, or 30 fps when none was made. This is what `VIDIOC_G_PARM`
+    /// reports and what the class driver puts in the UVC PROBE.
+    pub fn frame_interval_100ns(&self) -> u32 {
+        crate::v4l2_ioctl::effective_frame_interval(
+            &self.formats,
+            &self.format,
+            self.frame_interval,
+        )
+        .0
     }
 
     /// Enqueue a complete frame. Drops oldest if over capacity (4).
@@ -332,7 +356,27 @@ pub fn set_stream_ops(index: usize, ops: crate::v4l2_ioctl::StreamOps) -> bool {
 pub fn set_controls(index: usize, controls: Vec<crate::v4l2_ioctl::ControlState>) -> bool {
     match get_device(index) {
         Some(dev) => {
-            dev.lock().controls = controls;
+            let mut g = dev.lock();
+            g.controls = controls;
+            g.controls_pending = false;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Mark a registered video device's control list as still being queried
+/// from the camera: the list is emptied (never the synthetic default table)
+/// and, until [`set_controls`] installs the real one, control ioctls wait
+/// for it (bounded) instead of reporting no controls, because applications
+/// enumerate controls once, when they open the node. Returns `false` when
+/// no device with `index` is registered.
+pub fn set_controls_pending(index: usize) -> bool {
+    match get_device(index) {
+        Some(dev) => {
+            let mut g = dev.lock();
+            g.controls = Vec::new();
+            g.controls_pending = true;
             true
         }
         None => false,
@@ -1392,15 +1436,15 @@ pub mod v4l2_tests {
         // device-reported range (not the invented default range).
         if !set_controls(
             idx,
-            alloc::vec![crate::v4l2_ioctl::ControlState {
-                id: BRIGHTNESS,
-                name: "Brightness",
-                min: -10,
-                max: 10,
-                step: 1,
-                default: 0,
-                value: 0,
-            }],
+            alloc::vec![crate::v4l2_ioctl::ControlState::integer(
+                BRIGHTNESS,
+                "Brightness",
+                -10,
+                10,
+                1,
+                0,
+                0
+            )],
         ) {
             return TestResult::Fail("installing the descriptor control list failed");
         }
@@ -1539,6 +1583,245 @@ pub mod v4l2_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/video/v4l2", register_with_formats_advertises_real);
+
+    /// Boolean and menu controls behave as their V4L2 type says: QUERYCTRL
+    /// and QUERY_EXT_CTRL report the type, QUERYMENU names only the items
+    /// the camera offers, S_CTRL rejects a menu gap (EINVAL) or an
+    /// out-of-range item (ERANGE), normalises a boolean, and refuses a
+    /// read-only control (EACCES).
+    fn menu_and_boolean_controls_follow_their_type() -> TestResult {
+        use crate::uvc::control::{EXPOSURE_AUTO_MENU, POWER_LINE_FREQUENCY_MENU};
+        use crate::v4l2_ioctl::{ControlState, V4L2_CTRL_FLAG_READ_ONLY};
+        const BRIGHTNESS: u32 = 0x0098_0900;
+        const POWER_LINE: u32 = 0x0098_0918;
+        const AE_MODE: u32 = 0x009a_0901;
+        const AUTO_FOCUS: u32 = 0x009a_090c;
+        const PRIVACY: u32 = 0x009a_0910;
+        let dev = fresh("c");
+        let idx = dev.lock().index;
+        let mut power_line =
+            ControlState::integer(POWER_LINE, "Power Line Frequency", 0, 3, 1, 1, 1);
+        power_line.ctrl_type = 3;
+        power_line.menu_mask = 0b0111;
+        power_line.menu = POWER_LINE_FREQUENCY_MENU;
+        // Manual and aperture priority only (V4L2 items 1 and 3).
+        // Menus span the whole V4L2 menu; the mask says what is offered.
+        let mut ae = ControlState::integer(AE_MODE, "Exposure, Auto", 0, 3, 1, 1, 1);
+        ae.ctrl_type = 3;
+        ae.menu_mask = 0b1010;
+        ae.menu = EXPOSURE_AUTO_MENU;
+        let mut focus = ControlState::integer(AUTO_FOCUS, "Focus, Automatic", 0, 1, 1, 1, 1);
+        focus.ctrl_type = 2;
+        let mut privacy = ControlState::integer(PRIVACY, "Privacy", 0, 1, 1, 0, 0);
+        privacy.ctrl_type = 2;
+        privacy.flags = V4L2_CTRL_FLAG_READ_ONLY;
+        let brightness = ControlState::integer(BRIGHTNESS, "Brightness", -64, 64, 1, 0, 0);
+        if !set_controls(idx, alloc::vec![brightness, power_line, ae, focus, privacy]) {
+            return TestResult::Fail("installing the control list failed");
+        }
+        let m = Mock::new(true);
+        // QUERYCTRL reports the menu type and its item range.
+        m.put_u32(0, POWER_LINE);
+        if ioctl(&dev, &m, ioc(DIR_WR, 36, 68)) != 0
+            || m.get_u32(4) != 3
+            || m.get_i32(40) != 0
+            || m.get_i32(44) != 3
+        {
+            return TestResult::Fail("QUERYCTRL must report a menu control and its items");
+        }
+        // QUERYMENU names offered items and refuses the gaps.
+        let menu = |id: u32, index: u32| -> Option<alloc::string::String> {
+            m.put_u32(0, id);
+            m.put_u32(4, index);
+            (ioctl(&dev, &m, ioc(DIR_WR, 37, 44)) == 0).then(|| m.get_str(8, 32))
+        };
+        if menu(POWER_LINE, 1).as_deref() != Some("50 Hz")
+            || menu(POWER_LINE, 3).is_some()
+            || menu(AE_MODE, 0).is_some()
+            || menu(AE_MODE, 2).is_some()
+            || menu(AE_MODE, 3).as_deref() != Some("Aperture Priority Mode")
+            || menu(BRIGHTNESS, 0).is_some()
+        {
+            return TestResult::Fail("QUERYMENU must name exactly the offered items");
+        }
+        // S_CTRL on a menu: a gap is EINVAL, past the range ERANGE.
+        let set = |id: u32, value: i32| -> u64 {
+            m.put_u32(0, id);
+            m.put_u32(4, value as u32);
+            ioctl(&dev, &m, ioc(DIR_WR, 28, 8))
+        };
+        if set(AE_MODE, 2) != eno(22) || set(AE_MODE, 5) != eno(34) || set(AE_MODE, 0) != eno(22) {
+            return TestResult::Fail("S_CTRL must refuse menu items the camera does not offer");
+        }
+        if set(AE_MODE, 3) != 0 || m.get_i32(4) != 3 {
+            return TestResult::Fail("S_CTRL must accept an offered menu item");
+        }
+        // A boolean takes any non-zero value as 1.
+        if set(AUTO_FOCUS, 7) != 0 || m.get_i32(4) != 1 || set(AUTO_FOCUS, 0) != 0 {
+            return TestResult::Fail("S_CTRL must normalise a boolean");
+        }
+        if set(PRIVACY, 1) != eno(13) {
+            return TestResult::Fail("S_CTRL on a read-only control must be EACCES");
+        }
+        // QUERY_EXT_CTRL walks the list in id order with 64-bit ranges.
+        for off in (0..232).step_by(4) {
+            m.put_u32(off, 0);
+        }
+        m.put_u32(0, 0x8000_0000);
+        if ioctl(&dev, &m, ioc(DIR_WR, 103, 232)) != 0
+            || m.get_u32(0) != BRIGHTNESS
+            || m.get_u32(4) != 1
+            || m.get_i32(40) != -64
+            || m.get_i32(44) != -1 // sign extension of the s64 minimum
+            || m.get_i32(48) != 64
+            || m.get_u32(76) != 4
+            || m.get_u32(80) != 1
+        {
+            return TestResult::Fail("QUERY_EXT_CTRL must report the first control");
+        }
+        m.put_u32(0, PRIVACY);
+        if ioctl(&dev, &m, ioc(DIR_WR, 103, 232)) != 0
+            || m.get_u32(4) != 2
+            || m.get_u32(72) != V4L2_CTRL_FLAG_READ_ONLY
+        {
+            return TestResult::Fail("QUERY_EXT_CTRL must report a read-only boolean");
+        }
+        // Only simple controls exist: NEXT_COMPOUND alone finds none.
+        m.put_u32(0, 0x4000_0000);
+        if ioctl(&dev, &m, ioc(DIR_WR, 103, 232)) != eno(22) {
+            return TestResult::Fail("NEXT_COMPOUND alone must find no control");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/video/v4l2",
+        menu_and_boolean_controls_follow_their_type
+    );
+
+    /// S_PARM stores the requested frame interval snapped to the frame size,
+    /// G_PARM reports it, the device hands it to STREAMON, and S_PARM is
+    /// refused while streaming.
+    fn s_parm_snaps_and_reaches_streamon() -> TestResult {
+        let dev = fresh("c");
+        let m = Mock::new(true);
+        let parm = |nr: u32, num: u32, den: u32| -> u64 {
+            for off in (0..204).step_by(4) {
+                m.put_u32(off, 0);
+            }
+            m.put_u32(0, 1); // VIDEO_CAPTURE
+            m.put_u32(12, num);
+            m.put_u32(16, den);
+            ioctl(&dev, &m, ioc(DIR_WR, nr, 204))
+        };
+        // Default: 30 fps, with the time-per-frame capability.
+        if parm(21, 0, 0) != 0
+            || m.get_u32(4) != 0x1000
+            || m.get_u32(12) != 1
+            || m.get_u32(16) != 30
+        {
+            return TestResult::Fail("G_PARM must report 30 fps by default");
+        }
+        // 10 fps on YUYV 640x480 (30 and 15 fps offered) snaps to 15.
+        if parm(22, 1, 10) != 0 || m.get_u32(12) != 1 || m.get_u32(16) != 15 {
+            return TestResult::Fail("S_PARM must report the nearest offered interval");
+        }
+        if dev.lock().frame_interval_100ns() != 666_667 {
+            return TestResult::Fail("STREAMON must see the chosen interval");
+        }
+        if parm(21, 0, 0) != 0 || m.get_u32(16) != 15 {
+            return TestResult::Fail("G_PARM must report the chosen interval");
+        }
+        // A frame size with only 30 fps streams at 30 fps.
+        dev.lock().format.width = 1280;
+        dev.lock().format.height = 720;
+        if parm(21, 0, 0) != 0
+            || m.get_u32(16) != 30
+            || dev.lock().frame_interval_100ns() != 333_333
+        {
+            return TestResult::Fail("the interval must follow the committed frame size");
+        }
+        dev.lock().format.width = 640;
+        dev.lock().format.height = 480;
+        // A zero fraction asks for the default again.
+        if parm(22, 0, 0) != 0 || m.get_u32(16) != 30 {
+            return TestResult::Fail("S_PARM 0/0 must restore the default");
+        }
+        dev.lock().streaming = true;
+        let busy = parm(22, 1, 15);
+        dev.lock().streaming = false;
+        if busy != eno(16) {
+            return TestResult::Fail("S_PARM while streaming must be EBUSY");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", s_parm_snaps_and_reaches_streamon);
+
+    /// A continuous frame-interval range is enumerated as one CONTINUOUS
+    /// entry (Linux `uvc_ioctl_enum_frameintervals()`), and S_PARM snaps a
+    /// request to its nearest step.
+    fn continuous_intervals_enumerate_and_snap() -> TestResult {
+        use crate::uvc::{FrameMode, PixelFmt, StreamFormat};
+        __reset_for_test();
+        let uvc = alloc::vec![StreamFormat {
+            format_index: 1,
+            pixel_fmt: PixelFmt::Mjpeg,
+            guid_format: None,
+            default_frame_index: 1,
+            frames: alloc::vec![FrameMode {
+                frame_index: 1,
+                width: 1280,
+                height: 720,
+                frame_intervals: alloc::vec::Vec::new(),
+                // 60 fps to 5 fps in 1/60 s steps.
+                continuous_min: Some(166_666),
+                continuous_max: Some(2_000_000),
+                continuous_step: Some(166_666),
+                default_frame_interval: 333_333,
+            }],
+        }];
+        let idx =
+            register_video_with_formats("RangeCam", crate::v4l2_ioctl::uvc_to_v4l2_formats(&uvc));
+        let dev = get_device(idx).unwrap();
+        let m = Mock::new(true);
+        let enum_ival = |index: u32| -> u64 {
+            for off in (0..52).step_by(4) {
+                m.put_u32(off, 0);
+            }
+            m.put_u32(0, index);
+            m.put_u32(4, MJPG);
+            m.put_u32(8, 1280);
+            m.put_u32(12, 720);
+            ioctl(&dev, &m, ioc(DIR_WR, 75, 52))
+        };
+        if enum_ival(0) != 0
+            || m.get_u32(16) != 2
+            || (m.get_u32(20), m.get_u32(24)) != (1, 60)
+            || (m.get_u32(28), m.get_u32(32)) != (1, 5)
+            || (m.get_u32(36), m.get_u32(40)) != (1, 60)
+        {
+            return TestResult::Fail("ENUM_FRAMEINTERVALS must report the continuous range");
+        }
+        if enum_ival(1) != eno(22) {
+            return TestResult::Fail("a continuous range is a single entry");
+        }
+        // 24 fps lands on the third 1/60 s step (20 fps).
+        for off in (0..204).step_by(4) {
+            m.put_u32(off, 0);
+        }
+        m.put_u32(0, 1);
+        m.put_u32(12, 1);
+        m.put_u32(16, 24);
+        if ioctl(&dev, &m, ioc(DIR_WR, 22, 204)) != 0
+            || dev.lock().frame_interval_100ns() != 499_998
+        {
+            return TestResult::Fail("S_PARM must snap to the nearest step of the range");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/video/v4l2",
+        continuous_intervals_enumerate_and_snap
+    );
 
     /// deliver_frame fills a queued buffer, raises POLL_IN, stamps a capture
     /// timestamp, and the readiness clears once the buffer is dequeued.

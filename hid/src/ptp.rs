@@ -85,6 +85,12 @@ pub struct ContactFields {
     pub pressure: Option<Field>,
     pub in_range: Option<Field>,
     pub confidence: Option<Field>,
+    /// Contact bounding-box Width (Digitizer 0x48), Linux
+    /// `ABS_MT_TOUCH_MAJOR`. Optional in the PTP spec.
+    pub width: Option<Field>,
+    /// Contact bounding-box Height (Digitizer 0x49), Linux
+    /// `ABS_MT_TOUCH_MINOR`.
+    pub height: Option<Field>,
 }
 
 /// Result of [`detect`]. Carries the parsed [`Field`]s a runtime
@@ -101,6 +107,14 @@ pub struct PtpProfile {
     /// Button 1 (primary touchpad button), Usage Page Button (0x09)
     /// usage 0x01.
     pub button1: Option<Field>,
+    /// Button 2 (external left button on Win8 PTP devices),
+    /// Usage Page Button (0x09) usage 0x02. Linux
+    /// `mt_touch_input_mapping` maps it to `BTN_LEFT` (the
+    /// `code--` adjustment for usages > 1), OR-ed with Button 1
+    /// under `MT_QUIRK_WIN8_PTP_BUTTONS`.
+    pub button2: Option<Field>,
+    /// Button 3, usage 0x03 — Linux maps it to `BTN_RIGHT`.
+    pub button3: Option<Field>,
     /// Configuration TLC report id (Feature) — present iff the
     /// descriptor exposes a Device Mode Feature item.
     pub config_report_id: Option<u8>,
@@ -138,15 +152,29 @@ pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
     })?;
     let input_report_id = tip_switch_field.report_id;
     let mut contacts = Vec::new();
-    let mut current: [Option<Field>; 7] = core::array::from_fn(|_| None);
+    let mut current: [Option<Field>; 9] = core::array::from_fn(|_| None);
     let mut contact_count = None;
     let mut scan_time = None;
     let mut button1 = None;
+    let mut button2 = None;
+    let mut button3 = None;
+    let mut previous: &[(u16, u16)] = &[];
     for f in d
         .fields
         .iter()
         .filter(|f| f.kind == FieldKind::Input && f.report_id == input_report_id && in_touchpad(f))
     {
+        // Constant padding may name a usage, and is no data all the same.
+        if f.flags.contains(FieldFlags::CONSTANT) {
+            previous = &[];
+            continue;
+        }
+        // The second X and Y of a finger are the centre of its contact
+        // (`ABS_MT_TOOL_X`), not the next finger's.
+        if f.usages.len() == 1 && core::mem::replace(&mut previous, &f.usages) == f.usages {
+            continue;
+        }
+        previous = &f.usages;
         let members = [
             (digitizer::PAGE, digitizer::TIP_SWITCH),
             (digitizer::PAGE, digitizer::CONTACT_ID),
@@ -155,22 +183,24 @@ pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
             (digitizer::PAGE, digitizer::TIP_PRESSURE),
             (digitizer::PAGE, digitizer::IN_RANGE),
             (digitizer::PAGE, digitizer::CONFIDENCE),
+            (digitizer::PAGE, digitizer::WIDTH),
+            (digitizer::PAGE, digitizer::HEIGHT),
         ]
         .map(|(page, usage)| usage_field(f, page, usage));
         // Sibling Finger collections share a usage path in the parser. A
         // repeated contact member starts the next slot, even when Confidence
-        // precedes Tip Switch or both occupy the same packed Main item.
-        if members
+        // precedes Tip Switch or both occupy the same packed Main item. Until
+        // a contact has its id and position a repeat is ignored instead
+        // (`mt_store_field`).
+        let repeats = members
             .iter()
             .zip(&current)
-            .any(|(new, old)| new.is_some() && old.is_some())
-        {
-            if let Some(contact) = finish_contact(&mut current) {
-                contacts.push(contact);
-            }
+            .any(|(new, old)| new.is_some() && old.is_some());
+        if repeats && current[1..4].iter().all(Option::is_some) {
+            contacts.extend(finish_contact(&mut current));
         }
         for (slot, member) in current.iter_mut().zip(members) {
-            if member.is_some() {
+            if slot.is_none() {
                 *slot = member;
             }
         }
@@ -182,6 +212,12 @@ pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
         }
         if let Some(field) = usage_field(f, button::PAGE, button::PRIMARY) {
             button1 = Some(field);
+        }
+        if let Some(field) = usage_field(f, button::PAGE, button::SECONDARY) {
+            button2 = Some(field);
+        }
+        if let Some(field) = usage_field(f, button::PAGE, button::TERTIARY) {
+            button3 = Some(field);
         }
     }
     if let Some(contact) = finish_contact(&mut current) {
@@ -214,6 +250,8 @@ pub fn detect(d: &ReportDescriptor) -> Option<PtpProfile> {
         contact_count,
         scan_time,
         button1,
+        button2,
+        button3,
         config_report_id,
         device_mode_feature,
         device_mode_report_bytes,
@@ -234,6 +272,10 @@ pub struct DecodedReport {
     pub scan_time: u32,
     /// State of the touchpad's primary mechanical button.
     pub button1: bool,
+    /// Button 2 (external left); absent field decodes false.
+    pub button2: bool,
+    /// Button 3 (right); absent field decodes false.
+    pub button3: bool,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -245,6 +287,10 @@ pub struct DecodedContact {
     pub pressure: Option<i32>,
     pub in_range: bool,
     pub confidence: bool,
+    /// Bounding-box width when the descriptor carries it.
+    pub width: Option<i32>,
+    /// Bounding-box height when the descriptor carries it.
+    pub height: Option<i32>,
 }
 
 /// Decode one Input report. `report` is the wire bytes including
@@ -293,6 +339,14 @@ pub fn decode_input(p: &PtpProfile, report: &[u8]) -> Result<DecodedReport, Repo
             // assume true.
             None => true,
         };
+        let width = match &c.width {
+            Some(f) => Some(first_value(f, body)?),
+            None => None,
+        };
+        let height = match &c.height {
+            Some(f) => Some(first_value(f, body)?),
+            None => None,
+        };
         contacts.push(DecodedContact {
             tip_switch: tip,
             contact_id: cid,
@@ -301,6 +355,8 @@ pub fn decode_input(p: &PtpProfile, report: &[u8]) -> Result<DecodedReport, Repo
             pressure,
             in_range,
             confidence,
+            width,
+            height,
         });
     }
 
@@ -316,12 +372,22 @@ pub fn decode_input(p: &PtpProfile, report: &[u8]) -> Result<DecodedReport, Repo
         Some(f) => first_value(f, body)? != 0,
         None => false,
     };
+    let button2 = match &p.button2 {
+        Some(f) => first_value(f, body)? != 0,
+        None => false,
+    };
+    let button3 = match &p.button3 {
+        Some(f) => first_value(f, body)? != 0,
+        None => false,
+    };
 
     Ok(DecodedReport {
         contacts,
         contact_count,
         scan_time,
         button1,
+        button2,
+        button3,
     })
 }
 
@@ -381,8 +447,8 @@ fn usage_field(f: &Field, page: u16, usage: u16) -> Option<Field> {
     Some(scalar)
 }
 
-fn finish_contact(fields: &mut [Option<Field>; 7]) -> Option<ContactFields> {
-    let [tip_switch, contact_id, x, y, pressure, in_range, confidence] =
+fn finish_contact(fields: &mut [Option<Field>; 9]) -> Option<ContactFields> {
+    let [tip_switch, contact_id, x, y, pressure, in_range, confidence, width, height] =
         core::mem::replace(fields, core::array::from_fn(|_| None));
     Some(ContactFields {
         tip_switch: tip_switch?,
@@ -392,6 +458,8 @@ fn finish_contact(fields: &mut [Option<Field>; 7]) -> Option<ContactFields> {
         pressure,
         in_range,
         confidence,
+        width,
+        height,
     })
 }
 

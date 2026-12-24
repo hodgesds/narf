@@ -1422,7 +1422,20 @@ fn smoke_userspace_sched_affinity_round_trip() -> TestResult {
 }
 kernel_test_in!("userspace", smoke_userspace_sched_affinity_round_trip);
 
+/// `prctl` belongs to a process: the dumpable flag is its mm's
+/// (`set_dumpable(me->mm, ...)`, kernel/sys.c), and no caller is without one. So the
+/// calls are made as a registered task, not as whatever id the test before
+/// this one left behind.
 fn smoke_userspace_prctl_name_round_trip() -> TestResult {
+    const TASK: u64 = 0x5052_4354;
+    crate::task::release_task(TASK);
+    let _task = crate::task::Task::new_registered(TASK, TASK);
+    let result = crate::handlers::with_test_task_id(|| TASK, prctl_name_round_trip);
+    crate::task::release_task(TASK);
+    result
+}
+
+fn prctl_name_round_trip() -> TestResult {
     // Kernel-test fixture: this smoke calls the syscall entry point directly and
     // passes it kernel `.rodata` / stack / heap pointers as stand-in user
     // buffers. `validate_user_range` confines a real syscall to the user half,
@@ -1537,6 +1550,56 @@ fn smoke_userspace_prctl_name_round_trip() -> TestResult {
         );
         if !rejected {
             return TestResult::Fail("PR_FUTEX_HASH non-GET_SLOTS must return -EINVAL");
+        }
+    }
+
+    // PR_GET_AUXV = 63: returns the full saved-auxv size and copies
+    // min(size, arg3). No exec recorded one for this fixture task, so
+    // the saved vector is the lone AT_NULL entry (16 bytes).
+    fn call2(op: u64, a: u64, b: u64) -> Option<SyscallReturn> {
+        let mut ctx = FakeCtx {
+            args: SyscallArgs {
+                arg0: op,
+                arg1: a,
+                arg2: b,
+                ..SyscallArgs::default()
+            },
+            ret: None,
+        };
+        kernel_syscall_entry(Syscall::Prctl.raw(), &mut ctx);
+        ctx.ret
+    }
+    let mut auxv_buf = [0xAAu8; 32];
+    let r = call2(63, auxv_buf.as_mut_ptr() as u64, 32);
+    if !matches!(r, Some(rr) if rr.status == SyscallReturn::OK && rr.value == 16) {
+        return TestResult::Fail("PR_GET_AUXV did not return the saved auxv size");
+    }
+    if auxv_buf[..16] != [0u8; 16] || auxv_buf[16] != 0xAA {
+        return TestResult::Fail("PR_GET_AUXV copied past the AT_NULL entry");
+    }
+    // A zero-length buffer still reports the size (Linux returns
+    // sizeof(saved_auxv) regardless of the copy length).
+    let r = call2(63, 0, 0);
+    if !matches!(r, Some(rr) if rr.status == SyscallReturn::OK && rr.value == 16) {
+        return TestResult::Fail("PR_GET_AUXV with len 0 did not report the size");
+    }
+
+    // PR_SET_PTRACER = 0x59616d61: ANY (-1) and clear (0) succeed; a
+    // nonexistent pid and values below -1 are EINVAL.
+    for (arg, want_ok) in [
+        ((-1i64) as u64, true),
+        (0, true),
+        (999_999, false),
+        ((-2i64) as u64, false),
+    ] {
+        let r = call(0x5961_6d61, arg);
+        let ok = matches!(r, Some(rr) if rr.status == SyscallReturn::OK && rr.value == 0);
+        let einval = matches!(
+            r,
+            Some(rr) if rr.status == SyscallReturn::OK && rr.value == (-22i64) as u64,
+        );
+        if ok != want_ok || (!want_ok && !einval) {
+            return TestResult::Fail("PR_SET_PTRACER validation diverged from Linux");
         }
     }
 
@@ -2399,7 +2462,7 @@ fn smoke_userspace_cleartid_exit_wake_reaches_shared_waiter() -> TestResult {
     const TID: u64 = 71_101;
     const PID: u64 = 71_100;
     const JOINER_TID: u64 = 71_142;
-    // A word no other test touches (as_root=0 in the scoped entry skips the
+    // A word no other test touches (no address space in the scoped entry skips the
     // word write; the wake still fires — the subject of this test).
     const UADDR: u64 = 0x5EC0_5000;
     // Models the exiting thread's private namespace (an AddressSpace Arc

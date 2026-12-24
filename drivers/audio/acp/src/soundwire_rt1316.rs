@@ -36,14 +36,18 @@
 //! (`amd_program_scp_addr`).
 //!
 //! Boundaries, stated plainly:
-//! - The BQ filter parameters (`realtek,bq-params`, applied by
-//!   Linux from device-tree/firmware) have no in-tree values and
-//!   are not programmed here; the blind-write table is the whole
-//!   static init.
+//! - The BQ filter parameters (`realtek,bq-params`) are
+//!   platform-supplied, exactly as in Linux: [`apply_bq_params`]
+//!   programs the firmware/DT triples the binding hands it after
+//!   `io_init` (Linux's component-probe apply), and no platform
+//!   values are baked in here. No parameters supplied is the
+//!   Linux `bq_params_cnt == 0` case: nothing is programmed.
 //! - The IV-sense channel select (UDMPU cluster control) keeps its
 //!   reset default (`L,R`); no caller changes it yet.
-//! - SDCA reads are not implemented: every control this module
-//!   touches is write-only in the Linux sequences used.
+//! - SDCA reads (`paged_read` / `amp_power_state` / `mute_state`)
+//!   mirror the write paging exactly; no Linux sequence used here
+//!   reads back, so they are the readback surface for consumers
+//!   that need to verify amp state, not a ported sequence.
 
 use crate::soundwire::{regs, Bus, SdwError, Transport, BROADCAST_DEV_NUM, MAX_DEV_NUM};
 
@@ -132,6 +136,36 @@ pub fn paged_write<T: Transport>(
     bus.write_reg(dev, regs::SCP_ADDRPAGE1, page1)?;
     bus.write_reg(dev, regs::SCP_ADDRPAGE2, page2)?;
     bus.write_reg(dev, (addr & 0x7FFF) | 0x8000, value)
+}
+
+/// Read one byte from a paged address: the exact mirror of
+/// [`paged_write`] — program `SCP_ADDRPAGE1`/`SCP_ADDRPAGE2`,
+/// then read the low 15 bits with bit 15 set (Linux
+/// `sdw_fill_msg` paging is direction-independent). Same
+/// rejections as the write path.
+pub fn paged_read<T: Transport>(bus: &Bus<T>, dev: u8, addr: u32) -> Result<u8, SdwError> {
+    if dev == BROADCAST_DEV_NUM || !(1..=MAX_DEV_NUM).contains(&dev) {
+        return Err(SdwError::InvalidDevice);
+    }
+    if !(REG_NO_PAGE..REG_MAX).contains(&addr) {
+        return Err(SdwError::InvalidAddress);
+    }
+    let page1 = ((addr >> 23) & 0xFF) as u8;
+    let page2 = ((addr >> 15) & 0xFF) as u8;
+    bus.write_reg(dev, regs::SCP_ADDRPAGE1, page1)?;
+    bus.write_reg(dev, regs::SCP_ADDRPAGE2, page2)?;
+    bus.read_reg(dev, (addr & 0x7FFF) | 0x8000)
+}
+
+/// Read one byte from an RT1316 register: plain addresses below
+/// 0x8000 go out directly; at or above, paged — the read mirror
+/// of [`reg_write`].
+pub fn reg_read<T: Transport>(bus: &Bus<T>, dev: u8, addr: u32) -> Result<u8, SdwError> {
+    if addr < REG_NO_PAGE {
+        bus.read_reg(dev, addr)
+    } else {
+        paged_read(bus, dev, addr)
+    }
 }
 
 /// Write one byte to an RT1316 register: plain addresses below
@@ -232,6 +266,26 @@ pub fn io_init<T: Transport>(bus: &Bus<T>, dev: u8) -> Result<(), SdwError> {
     Ok(())
 }
 
+/// Apply platform BQ filter parameters (`rt1316_apply_bq_params`):
+/// `params` is the raw `realtek,bq-params` byte array, a sequence
+/// of `(reg_lo, reg_hi, data)` triples; each programs the 16-bit
+/// register `reg_lo | reg_hi << 8` with `data`, in order, through
+/// the same paged write path as the blind-write table. Linux
+/// trusts `realtek,bq-params-cnt` and reads past the end of a
+/// count that is not a multiple of three; here a malformed length
+/// fails closed with `InvalidParams` before anything is written.
+/// An empty slice is Linux's no-property case and writes nothing.
+pub fn apply_bq_params<T: Transport>(bus: &Bus<T>, dev: u8, params: &[u8]) -> Result<(), SdwError> {
+    if params.len() % 3 != 0 {
+        return Err(SdwError::InvalidParams);
+    }
+    for triple in params.chunks_exact(3) {
+        let reg = u32::from(triple[0]) | (u32::from(triple[1]) << 8);
+        reg_write(bus, dev, reg, triple[2])?;
+    }
+    Ok(())
+}
+
 fn pde_power<T: Transport>(bus: &Bus<T>, dev: u8, ent: u32, state: u8) -> Result<(), SdwError> {
     paged_write(
         bus,
@@ -282,6 +336,42 @@ pub fn set_mute<T: Transport>(bus: &Bus<T>, dev: u8, muted: bool) -> Result<(), 
     let value = if muted { MUTE_ON } else { MUTE_OFF };
     fu_mute(bus, dev, CH_L, value)?;
     fu_mute(bus, dev, CH_R, value)
+}
+
+/// Read back one PDE requested-power-state control (the read
+/// side of `pde_power`): `POWER_PS0`/`POWER_PS3` as programmed
+/// by [`amp_enable`]/[`amp_disable`], per PDE entity index
+/// 0..=3 (PDE23/27/22/24 in enable order).
+pub fn amp_power_state<T: Transport>(
+    bus: &Bus<T>,
+    dev: u8,
+    pde_index: usize,
+) -> Result<u8, SdwError> {
+    let ent = [ENT_PDE23, ENT_PDE27, ENT_PDE22, ENT_PDE24]
+        .get(pde_index)
+        .copied()
+        .ok_or(SdwError::InvalidAddress)?;
+    paged_read(
+        bus,
+        dev,
+        sdca_ctl(FUNC_SMART_AMP, ent, CTL_REQ_POWER_STATE, 0),
+    )
+}
+
+/// Read back the DAC mute state on both channels (the read side
+/// of [`set_mute`]): `(left_muted, right_muted)`.
+pub fn mute_state<T: Transport>(bus: &Bus<T>, dev: u8) -> Result<(bool, bool), SdwError> {
+    let left = paged_read(
+        bus,
+        dev,
+        sdca_ctl(FUNC_SMART_AMP, ENT_FU21, CTL_FU_MUTE, CH_L),
+    )?;
+    let right = paged_read(
+        bus,
+        dev,
+        sdca_ctl(FUNC_SMART_AMP, ENT_FU21, CTL_FU_MUTE, CH_R),
+    )?;
+    Ok((left != MUTE_OFF, right != MUTE_OFF))
 }
 
 #[cfg(feature = "kernel-test")]
@@ -417,6 +507,36 @@ mod tests {
     }
     kernel_test_in!("audio/soundwire-rt1316", paged_write_framing);
 
+    fn paged_read_framing_and_readback() -> TestResult {
+        let bus = Bus::new(FakeTransport::new());
+        // Program mute on, then read it back through the SDCA
+        // read path: page writes then a read of the low 15 bits
+        // with bit 15 set, mirroring paged_write framing.
+        if set_mute(&bus, 1, true) != Ok(()) {
+            return TestResult::Fail("set_mute failed");
+        }
+        match mute_state(&bus, 1) {
+            Ok((true, true)) => {}
+            _ => return TestResult::Fail("mute readback mismatch"),
+        }
+        if amp_enable(&bus, 1) != Ok(()) {
+            return TestResult::Fail("amp_enable failed");
+        }
+        match (amp_power_state(&bus, 1, 0), mute_state(&bus, 1)) {
+            (Ok(POWER_PS0), Ok((false, false))) => {}
+            _ => return TestResult::Fail("power/mute readback after enable mismatch"),
+        }
+        // Same rejections as the write path.
+        if paged_read(&bus, 1, 0x7fff) != Err(SdwError::InvalidAddress)
+            || paged_read(&bus, 0, 0x4100_1888) != Err(SdwError::InvalidDevice)
+            || amp_power_state(&bus, 1, 4) != Err(SdwError::InvalidAddress)
+        {
+            return TestResult::Fail("paged read must reject like paged write");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("audio/soundwire-rt1316", paged_read_framing_and_readback);
+
     fn io_init_conversation() -> TestResult {
         let bus = Bus::new(FakeTransport::new());
         if io_init(&bus, 1) != Ok(()) {
@@ -519,6 +639,36 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("audio/soundwire-rt1316", io_init_conversation);
+
+    fn apply_bq_params_triples() -> TestResult {
+        let bus = Bus::new(FakeTransport::new());
+        // No property supplied: nothing written (Linux cnt == 0).
+        if apply_bq_params(&bus, 1, &[]) != Ok(()) || !bus.transport().log().is_empty() {
+            return TestResult::Fail("empty BQ params must write nothing");
+        }
+        // Malformed length fails closed before any write.
+        if apply_bq_params(&bus, 1, &[0x10, 0xc0]) != Err(SdwError::InvalidParams)
+            || !bus.transport().log().is_empty()
+        {
+            return TestResult::Fail("malformed BQ params must fail closed");
+        }
+        // Triples are (reg_lo, reg_hi, data): a direct register
+        // below 0x8000 and a paged one above it, in order.
+        if apply_bq_params(&bus, 1, &[0x04, 0x30, 0xa0, 0x10, 0xc0, 0x5a]) != Ok(()) {
+            return TestResult::Fail("apply_bq_params failed");
+        }
+        let expected = [
+            w(1, 0x3004, 0xa0),
+            w(1, 0x0048, 0x00),
+            w(1, 0x0049, 0x01),
+            w(1, 0xc010, 0x5a),
+        ];
+        if bus.transport().log() != expected {
+            return TestResult::Fail("BQ params framing mismatch");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("audio/soundwire-rt1316", apply_bq_params_triples);
 
     fn amp_enable_disable_conversations() -> TestResult {
         let bus = Bus::new(FakeTransport::new());

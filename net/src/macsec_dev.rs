@@ -415,8 +415,7 @@ pub(crate) fn macsec_validate_attr(data: Option<&LinkData>) -> Result<()> {
     };
     if let Some(icv_len) = data.icv_len {
         if u16::from(icv_len) != MACSEC_DEFAULT_ICV_LEN {
-            narf_crypto::gcm::Key::new(&[0; MACSEC_KEY_LEN_128 as usize], usize::from(icv_len))
-                .map_err(|_| EINVAL)?;
+            super::icv_len_supported(u16::from(icv_len)).map_err(|_| EINVAL)?;
         }
     }
     let es = data.es.unwrap_or(false);
@@ -2722,9 +2721,10 @@ fn handle_not_macsec(
     Pass(None)
 }
 
-/// `macsec_decrypt`: `Ok(valid)` (`-EBADMSG` is `Ok(false)`: the frame
-/// goes on unvalidated, decrypted as Linux's in-place transform leaves
-/// it), `Err` for the other failures, which drop it.
+/// `macsec_decrypt`: `Ok(valid)` (`-EBADMSG` is `Ok(false)`: the caller
+/// applies 10.6.5; an encrypted frame has C set and is dropped there, so
+/// its payload is left as received), `Err` for the other failures, which
+/// drop it.
 fn macsec_decrypt(
     frame: &mut [u8],
     rx_sa: &RxSa,
@@ -2754,29 +2754,20 @@ fn macsec_decrypt(
     let total = frame.len();
     let (head, icv) = frame.split_at_mut(total - icv_len);
     let tfm = rx_sa.tfm();
-    if tci & MACSEC_TCI_E != 0 {
+    let r = if tci & MACSEC_TCI_E != 0 {
         // Confidentiality: Ethernet + SecTAG authenticated, payload
         // encrypted.
         let (aad, body) = head.split_at_mut(macsec_hdr_len(has_sci));
-        match tfm.open(&iv, aad, body, icv) {
-            Ok(()) => Ok(true),
-            Err(narf_crypto::gcm::Error::Authentication) => {
-                let mut scratch = [0u8; 16];
-                // The keystream still applies (Linux decrypts in place
-                // before it compares the tag).
-                tfm.seal(&iv, aad, body, &mut scratch[..icv_len])
-                    .map_err(|_| EINVAL)?;
-                Ok(false)
-            }
-            Err(_) => Err(EINVAL),
-        }
+        tfm.open(&iv, aad, body, icv)
     } else {
         // Integrity only: all headers + data authenticated.
-        match tfm.open(&iv, head, &mut [], icv) {
-            Ok(()) => Ok(true),
-            Err(narf_crypto::gcm::Error::Authentication) => Ok(false),
-            Err(_) => Err(EINVAL),
-        }
+        tfm.open(&iv, head, &mut [], icv)
+    };
+    match r {
+        Ok(()) => Ok(true),
+        // -EBADMSG: invalid, validated by the caller (10.6.5).
+        Err(narf_crypto::api::CryptoError::Auth) => Ok(false),
+        Err(_) => Err(EINVAL),
     }
 }
 

@@ -201,6 +201,8 @@ struct DisplayPrep {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     ResetOnInit,
+    /// `nv_common_hw_init`'s `nv_program_aspm` (NBIO 2.3 ASPM).
+    Common,
     MemoryTraining,
     Sos,
     Ring,
@@ -232,8 +234,11 @@ pub enum Stage {
     MediaIbTests,
     ReadTopology,
 }
-const STAGES: [Stage; 31] = [
+const STAGES: [Stage; 32] = [
     Stage::ResetOnInit,
+    // The COMMON block's hw_init (phase 1) precedes PSP and SMU hw_init,
+    // memory training included, and follows the reset on init.
+    Stage::Common,
     Stage::MemoryTraining,
     Stage::Sos,
     Stage::Ring,
@@ -713,6 +718,12 @@ impl Backend for Hardware {
                 if let Some(reset) = self.reset.as_mut() {
                     self.reset_report = reset.run().await.map_err(Error::Reset)?;
                 }
+            }
+            Stage::Common => {
+                // SAFETY: ColdBoot owns the GPU exclusively and no engine
+                // runs yet; the SMN pair goes through amdgpu_smn's latch.
+                unsafe { crate::amdgpu_nbio_v2_3::common_hw_init(&self.gpu, self.authority) }
+                    .map_err(|_| Error::Invalid)?;
             }
             Stage::MemoryTraining => {
                 if let Some(training) = self.training.as_mut() {
@@ -2047,10 +2058,37 @@ impl ColdBoot {
     /// Every old owner is dropped without I/O, so its
     /// published VRAM stays quarantined. No device I/O happens here.
     ///
+    /// The PMFW this owner booted and messaged is still running, so the
+    /// reset follows `amdgpu_device_mode1_reset` with its
+    /// `smu->smc_fw_version` (see `Reset::new_recovery`).
+    ///
     /// # Safety
     /// `quiesce_for_reset` completed, `device` is this GPU's PCI function
     /// and recovery's whole-device contract holds. Run the result once.
     pub(crate) unsafe fn into_recovery(self, device: narf_bus::BusDevice) -> Result<Self, Error> {
+        let smu_version = self.sequence.backend.versions.map(|v| v.firmware);
+        // SAFETY: forwarded contract.
+        unsafe { self.rebuild(device, smu_version) }
+    }
+    /// [`Self::into_recovery`] for the rebuild after S3 or BACO runtime
+    /// resume. Linux resets nothing there (it posts and resumes each IP,
+    /// `smu_resume` restarting the mailbox in SMU_FW_INIT); S3 cut PMFW's
+    /// power, so the reset asks PMFW for its version and sends its first
+    /// message without the pre-poll, as reset on init does.
+    ///
+    /// # Safety
+    /// As [`Self::into_recovery`], with the device back in D0.
+    pub(crate) unsafe fn into_resumed(self, device: narf_bus::BusDevice) -> Result<Self, Error> {
+        // SAFETY: forwarded contract.
+        unsafe { self.rebuild(device, None) }
+    }
+    /// # Safety
+    /// As [`Self::into_recovery`].
+    unsafe fn rebuild(
+        self,
+        device: narf_bus::BusDevice,
+        smu_version: Option<u32>,
+    ) -> Result<Self, Error> {
         if !self.recoverable() {
             return Err(Error::Busy);
         }
@@ -2097,8 +2135,15 @@ impl ColdBoot {
         let h = &mut boot.sequence.backend;
         // SAFETY: forwarded recovery contract; construction has no I/O.
         h.reset = Some(
-            unsafe { crate::amdgpu_reset_navi22::Reset::new_recovery(&h.gpu, h.authority, device) }
-                .map_err(Error::Reset)?,
+            unsafe {
+                crate::amdgpu_reset_navi22::Reset::new_recovery(
+                    &h.gpu,
+                    h.authority,
+                    device,
+                    smu_version,
+                )
+            }
+            .map_err(Error::Reset)?,
         );
         boot.prepare_memory_hubs()?;
         boot.prepare_sdma()?;
@@ -2364,6 +2409,12 @@ impl ColdBoot {
     ) -> Result<crate::amdgpu_navi22_modeset::Output, Error> {
         use crate::amdgpu_navi22_modeset::{self as modeset, State as M, Step};
         self.display_mut()?;
+        // The memory DPM grant power saving made stays with the display
+        // across a relight: the new context's own p-state support decides
+        // UCLK (`dcn3_update_clocks`).
+        let memory_dpm = self
+            .power_saving()
+            .is_some_and(|applied| applied.uclk_floor_mhz.is_some());
         let h = &mut self.sequence.backend;
         if h.scanout.is_some()
             || h.modeset
@@ -2398,6 +2449,7 @@ impl ColdBoot {
         let mut pipeline = unsafe { modeset::Pipeline::new(&h.gpu, h.authority, connector, route) }
             .map_err(Error::Modeset)?;
         pipeline.request(want);
+        pipeline.clock_manager().grant_memory_dpm(memory_dpm);
         pipeline.set_hdmi_settings(hdmi_settings);
         pipeline.set_lttpr_policy(crate::amdgpu_dcn30_dp_link::VbiosLttpr::from_vbios(vbios));
         pipeline.assume_link_cap(display.verified_link(index, sink.dpcd));
@@ -3050,12 +3102,12 @@ impl ColdBoot {
             .arm_two_planes(kind, external, overlay_address, pipeline, update, blend)
             .await
     }
-    /// `optimize_bandwidth` once a plane update latched: the watermarks it
-    /// lowers.
-    pub fn optimize_display_plane(&mut self) -> Result<(), crate::amdgpu_dcn_clk::Error> {
+    /// `optimize_bandwidth` once a plane update latched: the watermarks and
+    /// DC clocks it lowers.
+    pub async fn optimize_display_plane(&mut self) -> Result<(), crate::amdgpu_dcn_clk::Error> {
         use crate::amdgpu_dcn_clk::Error as E;
         let pipeline = self.sequence.backend.modeset.as_mut().ok_or(E::Invalid)?;
-        pipeline.optimize_plane().map_err(|e| match e {
+        pipeline.optimize_plane().await.map_err(|e| match e {
             crate::amdgpu_navi22_modeset::Error::Block(e) => e,
             _ => E::Busy,
         })

@@ -271,6 +271,10 @@ pub struct DmaDevice {
     /// The device's IOMMU DMA domain in `IommuMode::PerDomain` (Linux
     /// `iommu_get_dma_domain(dev)`); `None` = DMA addresses are physical.
     iommu: Option<Arc<crate::iommu::IommuDomain>>,
+    /// The device is a PCI function: IOVA allocation tries a 32-bit
+    /// window first (Linux unless `iommu.forcedac`), and its requester
+    /// ID is the BDF. Platform devices behind an SMMU are not PCI.
+    pci: bool,
     /// `*dev->dma_mask` (streaming) and `dev->coherent_dma_mask`.
     dma_mask: u64,
     coherent_dma_mask: u64,
@@ -317,6 +321,7 @@ impl DmaDevice {
             coherence: DmaCoherence::Coherent,
             pool: None,
             iommu: None,
+            pci: false,
             dma_mask: u64::MAX,
             coherent_dma_mask: u64::MAX,
         }
@@ -391,6 +396,7 @@ impl DmaDevice {
             coherence,
             pool,
             iommu: None,
+            pci: false,
             dma_mask: u64::MAX,
             coherent_dma_mask: u64::MAX,
         }
@@ -407,6 +413,35 @@ impl DmaDevice {
     /// The device's IOMMU DMA domain, if it translates.
     pub fn iommu_domain(&self) -> Option<&Arc<crate::iommu::IommuDomain>> {
         self.iommu.as_ref()
+    }
+
+    /// Mark the device a PCI function (bus code, from the device kind).
+    pub fn with_pci(mut self) -> Self {
+        self.pci = true;
+        self
+    }
+
+    /// Whether the device is a PCI function.
+    pub fn is_pci(&self) -> bool {
+        self.pci
+    }
+
+    /// Linux `dma_map_sg(dev, …)`: map `list` into this device's IOMMU
+    /// domain under its streaming `dma_mask`, so
+    /// [`crate::sg::PageList::segments`] yields IOVAs. Outside
+    /// per-domain mode there is nothing to map and segments are
+    /// physical. In per-domain mode a device without a domain is
+    /// refused (`NotMapped`) — its segments would be physical
+    /// addresses under translation. The mapping lives until the list
+    /// drops (strict unmap + invalidation there).
+    pub fn map_sg(&self, list: &mut crate::sg::PageList) -> Result<(), IoError> {
+        match &self.iommu {
+            Some(domain) => list.map_into_masked(domain, self.dma_mask, self.pci),
+            None if crate::iommu::mode() == crate::iommu::IommuMode::PerDomain => {
+                Err(IoError::NotMapped)
+            }
+            None => Ok(()),
+        }
     }
 
     pub fn coherence(&self) -> DmaCoherence {
@@ -435,6 +470,32 @@ pub fn alloc_coherent_for(
     domain: DomainId,
     dma_mask: u64,
 ) -> Result<DmaBuffer, IoError> {
+    alloc_coherent_for_zeroed(dev, len, domain, dma_mask, true)
+}
+
+/// [`alloc_coherent_for`] without the zero-fill, the device-scoped
+/// counterpart of [`crate::alloc_coherent_masked_unzeroed`] (same caller
+/// contract: no stale byte is ever consumed). This is what lets
+/// streaming-buffer callers — RX refill, TX bounce — migrate to a
+/// `DmaDevice` without paying a page of stores per packet. A reserved
+/// coherent pool still zeroes (Linux memsets pool memory too); only the
+/// buddy path skips the fill.
+pub fn alloc_coherent_for_unzeroed(
+    dev: &DmaDevice,
+    len: usize,
+    domain: DomainId,
+    dma_mask: u64,
+) -> Result<DmaBuffer, IoError> {
+    alloc_coherent_for_zeroed(dev, len, domain, dma_mask, false)
+}
+
+fn alloc_coherent_for_zeroed(
+    dev: &DmaDevice,
+    len: usize,
+    domain: DomainId,
+    dma_mask: u64,
+    zero: bool,
+) -> Result<DmaBuffer, IoError> {
     let phys_mask = match &dev.iommu {
         Some(_) => u64::MAX,
         None if crate::iommu::mode() == crate::iommu::IommuMode::PerDomain => {
@@ -449,13 +510,13 @@ pub fn alloc_coherent_for(
         (Some(pool), _) => pool.alloc(len, domain, phys_mask)?,
         (None, DmaCoherence::Coherent) => {
             let mask = (phys_mask != u64::MAX).then_some(phys_mask);
-            alloc_with(len, domain, Coherency::Coherent, mask, true)?
+            alloc_with(len, domain, Coherency::Coherent, mask, zero)?
         }
         (None, DmaCoherence::NonCoherent) => return Err(IoError::NoCoherentPool),
     };
     if let Some(iommu) = &dev.iommu {
         // On failure `buf` drops and returns its frames: nothing was mapped.
-        buf.map_into(iommu, dma_mask, true)?;
+        buf.map_into(iommu, dma_mask, dev.pci)?;
     }
     Ok(buf)
 }
@@ -468,4 +529,14 @@ pub fn dma_alloc_coherent(
     domain: DomainId,
 ) -> Result<DmaBuffer, IoError> {
     alloc_coherent_for(dev, len, domain, dev.coherent_dma_mask)
+}
+
+/// [`dma_alloc_coherent`] without the zero-fill; see
+/// [`alloc_coherent_for_unzeroed`] for the caller contract.
+pub fn dma_alloc_coherent_unzeroed(
+    dev: &DmaDevice,
+    len: usize,
+    domain: DomainId,
+) -> Result<DmaBuffer, IoError> {
+    alloc_coherent_for_unzeroed(dev, len, domain, dev.coherent_dma_mask)
 }

@@ -49,7 +49,7 @@ narf_driver! {
         author: "narf",
         description: "Qualcomm Atheros ath9k (AR5008..AR9003 PCIe)",
         target_domain: "net",
-        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read",
+        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read,Rng:Read",
     },
     register: do_register,
     // Module exit (`rmmod`): remove the bound radio as built-in device

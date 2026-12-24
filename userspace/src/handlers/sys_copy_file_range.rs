@@ -87,6 +87,14 @@ pub(crate) fn sys_copy_file_range(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    // `if (IS_SWAPFILE(inode_in) || IS_SWAPFILE(inode_out)) return -ETXTBSY;`
+    for file in [&input.ops, &output.ops] {
+        if let Err(errno) = swapfile_check(file.as_ref()) {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    }
+
     let start_in = explicit_in.unwrap_or_else(|| input.description.offset());
     let start_out = explicit_out.unwrap_or_else(|| output.description.offset());
 

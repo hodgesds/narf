@@ -7,9 +7,13 @@
 //! Each read samples the current online set and published register readbacks.
 
 use super::{get_or_create_child, kobject_add_attr, Kobject};
-use crate::procfs::{vulnerability_facts, VulnerabilityFacts};
-use alloc::sync::Arc;
-use narf_arch::speculation::{x86_controls, X86Controls};
+use crate::procfs::vulnerability_facts;
+use alloc::{format, string::String, sync::Arc};
+use narf_arch::speculation::{self, State, X86Controls};
+use narf_arch::x86_64::cpu_bugs::{
+    CpuBug, CpuFacts, ARCH_CAP_GDS_NO, ARCH_CAP_IBRS_ALL, ARCH_CAP_ITS_NO, ARCH_CAP_MMIO_NO,
+    ARCH_CAP_RFDS_CLEAR, ARCH_CAP_RFDS_NO, ARCH_CAP_TAA_NO, ARCH_CAP_TSX_CTRL_MSR,
+};
 use narf_arch::x86_64::ident::Vendor;
 use narf_arch::x86_64::spec_ctrl::{
     spectre_v2_bug_present, spectre_v2_status, ssb_status, SpectreV2Status, SsbMode, SsbStatus,
@@ -22,98 +26,153 @@ enum Vulnerability {
     StoreBypass,
 }
 
-// Linux drivers/base/cpu.c, arch/x86/kernel/cpu/common.c (cpu_set_bug_bits)
-// and arch/x86/include/asm/msr-index.h. Report only positive evidence.
-// Mitigation support bits (e.g. RFDS_CLEAR) do not prove an active defense.
+// Linux drivers/base/cpu.c and arch/x86/kernel/cpu/bugs.c (cpu_show_common).
+// A flaw the CPU has is reported with what is done about it
+// (`CpuFacts::mitigation`). `Not affected` needs positive evidence, which
+// Linux does not ask for where it lists the affected models: a model on
+// neither side stays `Unknown`.
 #[derive(Clone, Copy)]
 enum HardwareIssue {
+    Flaw(CpuBug),
     Unassessed,
-    MeltdownOrL1tf,
-    Mds,
-    Taa,
-    ItlbMultihit,
-    Srbds,
-    MmioStaleData,
-    Retbleed,
-    Srso,
-    Gds,
-    Rfds,
     Ghostwrite,
-    Its,
-    Tsa,
 }
 
 const HARDWARE_REPORTS: &[(&str, HardwareIssue)] = &[
-    ("meltdown", HardwareIssue::MeltdownOrL1tf),
-    ("spectre_v1", HardwareIssue::Unassessed),
-    ("l1tf", HardwareIssue::MeltdownOrL1tf),
-    ("mds", HardwareIssue::Mds),
-    ("tsx_async_abort", HardwareIssue::Taa),
-    ("itlb_multihit", HardwareIssue::ItlbMultihit),
-    ("srbds", HardwareIssue::Srbds),
-    ("mmio_stale_data", HardwareIssue::MmioStaleData),
-    ("retbleed", HardwareIssue::Retbleed),
-    ("spec_rstack_overflow", HardwareIssue::Srso),
-    ("gather_data_sampling", HardwareIssue::Gds),
-    ("reg_file_data_sampling", HardwareIssue::Rfds),
+    ("meltdown", HardwareIssue::Flaw(CpuBug::Meltdown)),
+    ("spectre_v1", HardwareIssue::Flaw(CpuBug::SpectreV1)),
+    ("l1tf", HardwareIssue::Flaw(CpuBug::L1tf)),
+    ("mds", HardwareIssue::Flaw(CpuBug::Mds)),
+    ("tsx_async_abort", HardwareIssue::Flaw(CpuBug::Taa)),
+    ("itlb_multihit", HardwareIssue::Flaw(CpuBug::ItlbMultihit)),
+    ("srbds", HardwareIssue::Flaw(CpuBug::Srbds)),
+    (
+        "mmio_stale_data",
+        HardwareIssue::Flaw(CpuBug::MmioStaleData),
+    ),
+    ("retbleed", HardwareIssue::Flaw(CpuBug::Retbleed)),
+    ("spec_rstack_overflow", HardwareIssue::Flaw(CpuBug::Srso)),
+    ("gather_data_sampling", HardwareIssue::Flaw(CpuBug::Gds)),
+    ("reg_file_data_sampling", HardwareIssue::Flaw(CpuBug::Rfds)),
     ("ghostwrite", HardwareIssue::Ghostwrite),
     ("old_microcode", HardwareIssue::Unassessed),
-    ("indirect_target_selection", HardwareIssue::Its),
-    ("tsa", HardwareIssue::Tsa),
-    ("vmscape", HardwareIssue::Unassessed),
+    (
+        "indirect_target_selection",
+        HardwareIssue::Flaw(CpuBug::Its),
+    ),
+    ("tsa", HardwareIssue::Flaw(CpuBug::Tsa)),
+    ("vmscape", HardwareIssue::Flaw(CpuBug::Vmscape)),
 ];
 
-impl HardwareIssue {
-    fn immune(self, facts: VulnerabilityFacts) -> bool {
-        let amd = matches!(facts.vendor, Vendor::Amd | Vendor::Hygon);
-        let intel = facts.vendor == Vendor::Intel;
-        // Linux's generic AMD/Hygon whitelist covers only selected issues.
-        // For model-table exclusions, require a native family actually
-        // enumerated in cpu_vuln_blacklist. Future families stay unassessed.
-        let known_native_amd = !facts.hypervisor
-            && matches!(
-                (facts.vendor, facts.family),
-                (Vendor::Amd, 0x15 | 0x16 | 0x17 | 0x19 | 0x1a) | (Vendor::Hygon, 0x18)
-            );
-        let caps = facts.arch_caps.unwrap_or(0);
-        match self {
-            Self::Unassessed => false,
-            Self::MeltdownOrL1tf => amd || caps & 1 != 0, // RDCL_NO
-            Self::Mds => amd || caps & (1 << 5) != 0,     // MDS_NO
-            Self::Taa => {
-                caps & (1 << 8) != 0 // TAA_NO
-                || (known_native_amd && !facts.rtm && facts.arch_caps.is_some_and(|bits| bits & (1 << 7) == 0))
-            } // TSX_CTRL
-            Self::ItlbMultihit => amd || caps & (1 << 6) != 0, // PSCHANGE_MC_NO
-            Self::Srbds => known_native_amd,              // Intel model blacklist
-            Self::MmioStaleData => amd || caps & (7 << 13) == 7 << 13, // SBDR_SSDP_NO, FBSDP_NO, PSDP_NO
-            Self::Retbleed => facts.btc_no,
-            Self::Srso => intel || facts.srso_no,
-            Self::Gds => known_native_amd || caps & (1 << 26) != 0, // GDS_NO
-            Self::Rfds => {
-                caps & (1 << 27) != 0 // RFDS_NO
-                || (known_native_amd && facts.arch_caps.is_some_and(|bits| bits & (1 << 28) == 0))
-            } // RFDS_CLEAR can enumerate susceptibility
-            Self::Ghostwrite => true,                               // RISC-V-specific
-            Self::Its => amd || caps & (1 << 62) != 0,              // ITS_NO
-            Self::Tsa => intel || facts.tsa_no,
-        }
+/// Whether something the CPU enumerates, or its model, rules `bug` out.
+fn immune(bug: CpuBug, facts: CpuFacts) -> bool {
+    if facts.bugs().has(bug) {
+        return false;
     }
+    let amd = matches!(facts.vendor, Vendor::Amd | Vendor::Hygon);
+    let intel = facts.vendor == Vendor::Intel;
+    // Linux's generic AMD/Hygon whitelist covers only selected issues.
+    // For model-table exclusions, require a native family actually
+    // enumerated in cpu_vuln_blacklist. Future families stay unassessed.
+    let known_native_amd = !facts.hypervisor
+        && matches!(
+            (facts.vendor, facts.family),
+            (Vendor::Amd, 0x15 | 0x16 | 0x17 | 0x19 | 0x1a) | (Vendor::Hygon, 0x18)
+        );
+    // The bit reads as zero, which a read that faulted does not say.
+    let clear = |bit: u64| facts.arch_caps.is_some_and(|caps| caps & bit == 0);
+    match bug {
+        // Assumed of every CPU that nothing rules out.
+        CpuBug::Meltdown
+        | CpuBug::SpectreV1
+        | CpuBug::L1tf
+        | CpuBug::Mds
+        | CpuBug::ItlbMultihit => true,
+        CpuBug::Taa => {
+            facts.arch_cap(ARCH_CAP_TAA_NO)
+                || (known_native_amd && !facts.rtm && clear(ARCH_CAP_TSX_CTRL_MSR))
+        }
+        CpuBug::Srbds => known_native_amd,
+        CpuBug::MmioStaleData => amd || facts.arch_cap(ARCH_CAP_MMIO_NO),
+        CpuBug::Retbleed => facts.btc_no,
+        CpuBug::Srso => intel || facts.srso_no,
+        CpuBug::Gds => known_native_amd || facts.arch_cap(ARCH_CAP_GDS_NO),
+        // RFDS_CLEAR can enumerate susceptibility.
+        CpuBug::Rfds => {
+            facts.arch_cap(ARCH_CAP_RFDS_NO) || (known_native_amd && clear(ARCH_CAP_RFDS_CLEAR))
+        }
+        CpuBug::Its => amd || facts.arch_cap(ARCH_CAP_ITS_NO),
+        CpuBug::Tsa => intel || facts.tsa_no,
+        _ => false,
+    }
+}
 
+impl HardwareIssue {
+    /// The system's line: of the online CPUs that have the flaw, the least
+    /// mitigated answers for it, whatever is known of the others; without one,
+    /// every online CPU must be known not to have it. `ibrs` is a CPU's
+    /// verified `SPEC_CTRL.IBRS`, and `smt` Linux's `sched_smt_active()`.
     fn status(
         self,
         online: CpuMask,
-        get: impl Fn(usize) -> Option<VulnerabilityFacts>,
-    ) -> &'static str {
-        if online.is_empty() {
-            return "Unknown: no online CPUs\n";
-        }
+        get: impl Fn(usize) -> Option<CpuFacts>,
+        ibrs: impl Fn(usize) -> bool,
+        smt: bool,
+    ) -> String {
+        const UNVERIFIED: &str = "Unknown: CPU susceptibility or mitigation unverified\n";
+        let bug = match self {
+            // The attribute is RISC-V's.
+            Self::Ghostwrite => return "Not affected\n".into(),
+            _ if online.is_empty() => return "Unknown: no online CPUs\n".into(),
+            Self::Unassessed => return UNVERIFIED.into(),
+            Self::Flaw(bug) => bug,
+        };
+        let mut worst: Option<(CpuFacts, &'static str)> = None;
+        let mut all_immune = true;
         for cpu in online.iter() {
-            if !get(cpu).is_some_and(|facts| self.immune(facts)) {
-                return "Unknown: CPU susceptibility or mitigation unverified\n";
+            let Some(facts) = get(cpu) else {
+                all_immune = false;
+                continue;
+            };
+            if !facts.bugs().has(bug) {
+                all_immune &= immune(bug, facts);
+                continue;
+            }
+            let line = facts.mitigation(bug, ibrs(cpu));
+            // CPUs that differ are only as good as the unmitigated one.
+            if worst.is_none_or(|(_, prior)| severity(line) > severity(prior)) {
+                worst = Some((facts, line));
             }
         }
-        "Not affected\n"
+        match worst {
+            // Linux `mds_show_state`. Without a mitigation, a CPU open only
+            // to MSBDS is open across threads too.
+            Some((facts, line)) if bug == CpuBug::Mds => {
+                let smt = if facts.hypervisor {
+                    "Host state unknown"
+                } else if smt || facts.bugs().has(CpuBug::MsbdsOnly) {
+                    "vulnerable"
+                } else {
+                    "disabled"
+                };
+                format!("{line}; SMT {smt}\n")
+            }
+            Some((_, line)) => format!("{line}\n"),
+            None if all_immune => "Not affected\n".into(),
+            None => UNVERIFIED.into(),
+        }
+    }
+}
+
+/// Orders the status lines of [`CpuFacts::mitigation`], the most exposed
+/// last.
+fn severity(line: &str) -> u8 {
+    if line.contains("Mitigation") {
+        0
+    } else if line.starts_with("Unknown") {
+        1
+    } else {
+        2
     }
 }
 
@@ -139,14 +198,28 @@ struct Selected {
     spectre_v2: SpectreV2Status,
     /// The boot CPU has the Spectre v2 flaw (Linux `X86_BUG_SPECTRE_V2`).
     spectre_v2_bug: bool,
+    /// An online CPU has the legacy IBRS ([`CpuFacts::legacy_ibrs`]).
+    legacy_ibrs: bool,
+}
+
+/// A CPU's verified controls. One that has no speculation control at all
+/// runs without any.
+fn live_controls(cpu: usize) -> Option<X86Controls> {
+    match speculation::state(cpu) {
+        State::Unsupported => Some(X86Controls::default()),
+        _ => speculation::x86_controls(cpu),
+    }
 }
 
 impl Selected {
-    fn live() -> Self {
+    fn live(online: CpuMask) -> Self {
         Self {
             ssb: ssb_status(),
             spectre_v2: spectre_v2_status(),
             spectre_v2_bug: spectre_v2_bug_present(),
+            legacy_ibrs: online
+                .iter()
+                .any(|cpu| vulnerability_facts(cpu).is_some_and(|facts| facts.legacy_ibrs())),
         }
     }
 }
@@ -160,14 +233,14 @@ impl Vulnerability {
         if let (Self::StoreBypass, Some(line)) = (self, store_bypass_unconditional(ssb)) {
             return line;
         }
-        // The kernel mitigation was deselected (`mitigations=off`, or the
-        // user-to-kernel vector), and this CPU indeed runs without it:
-        // Linux's `spectre_v2_strings[SPECTRE_V2_NONE]`, with its IBPB and
-        // STIBP states.
+        // This CPU runs without a kernel mitigation, whether it was
+        // deselected (`mitigations=off`, both the user-to-kernel and
+        // guest-to-host vectors, or `speculation_control`) or the CPU has
+        // none: Linux's `spectre_v2_strings[SPECTRE_V2_NONE]`, with its IBPB
+        // and STIBP states.
         if matches!(self, Self::SpectreV2)
-            && !selected.spectre_v2.kernel
             && !controls.auto_ibrs
-            && !controls.ibrs
+            && (!controls.ibrs || selected.legacy_ibrs)
         {
             return if !selected.spectre_v2_bug {
                 "Not affected\n"
@@ -177,29 +250,24 @@ impl Vulnerability {
                 "Vulnerable; IBPB: disabled; STIBP: disabled\n"
             };
         }
-        if controls == X86Controls::default() {
-            return "Unknown: NARF baseline disabled, CPU susceptibility unassessed\n";
-        }
         match self {
             Self::SpectreV2 if controls.auto_ibrs && controls.stibp => {
                 "Mitigation: AMD Automatic IBRS; IBPB: disabled; STIBP: always-on\n"
             }
-            // STIBP was deselected (the user-to-user vector, or
-            // `no_cross_thread`).
+            // STIBP was deselected (both the user-to-user and
+            // guest-to-guest vectors, or `no_cross_thread`).
             Self::SpectreV2 if controls.auto_ibrs && !selected.spectre_v2.stibp => {
                 "Mitigation: AMD Automatic IBRS; IBPB: disabled; STIBP: disabled\n"
             }
             Self::SpectreV2 if controls.auto_ibrs => {
                 "Mitigation: AMD Automatic IBRS; IBPB: disabled; STIBP: unverified\n"
             }
-            // Asserting legacy IBRS once cannot establish kernel-entry protection.
-            Self::SpectreV2 if controls.ibrs && controls.stibp => {
+            // Neither AutoIBRS nor known to be the legacy control. What
+            // enhanced IBRS leaves open (BHI, PBRSB) is not assessed.
+            Self::SpectreV2 if controls.stibp => {
                 "Unknown: IBRS enabled, kernel-entry protection unverified; STIBP: always-on\n"
             }
-            Self::SpectreV2 if controls.ibrs => {
-                "Unknown: IBRS enabled, kernel-entry protection unverified\n"
-            }
-            Self::SpectreV2 => "Unknown: no verified kernel branch prediction mitigation\n",
+            Self::SpectreV2 => "Unknown: IBRS enabled, kernel-entry protection unverified\n",
             // Linux `ssb_strings[]`, each with its newline.
             Self::StoreBypass => match ssb.mode {
                 SsbMode::Disable if controls.ssbd => {
@@ -211,6 +279,7 @@ impl Vulnerability {
                 SsbMode::Seccomp if controls.ssbd_switch => {
                     "Mitigation: Speculative Store Bypass disabled via prctl and seccomp\n"
                 }
+                _ if !controls.ssbd && !controls.ssbd_switch => "Vulnerable\n",
                 _ => "Unknown: SSBD control unverified on this CPU\n",
             },
         }
@@ -247,14 +316,20 @@ pub(super) fn populate(cpu_dir: &Arc<Kobject>, online_mask: fn() -> CpuMask) {
         ("spec_store_bypass", Vulnerability::StoreBypass),
     ] {
         kobject_add_attr(&dir, name, move || {
+            let online = online_mask();
             issue
-                .status(online_mask(), x86_controls, Selected::live())
+                .status(online, live_controls, Selected::live(online))
                 .into()
         });
     }
     for &(name, issue) in HARDWARE_REPORTS {
         kobject_add_attr(&dir, name, move || {
-            issue.status(online_mask(), vulnerability_facts).into()
+            issue.status(
+                online_mask(),
+                vulnerability_facts,
+                |cpu| live_controls(cpu).is_some_and(|controls| controls.ibrs),
+                narf_scheduler::current().smt_active(),
+            )
         });
     }
 }
@@ -285,6 +360,7 @@ fn smoke_sysfs_vulnerability_reports() -> narf_kernel_test::TestResult {
         },
         spectre_v2: auto,
         spectre_v2_bug: true,
+        legacy_ibrs: false,
     };
     if Vulnerability::SpectreV2.status(CpuMask::from_u64(0b1001), get, on)
         != "Mitigation: AMD Automatic IBRS; IBPB: disabled; STIBP: always-on\n"
@@ -351,6 +427,7 @@ fn smoke_sysfs_spec_store_bypass_modes() -> narf_kernel_test::TestResult {
             stibp: true,
         },
         spectre_v2_bug: true,
+        legacy_ibrs: false,
     };
     let status = |mode: SsbMode, bug: bool, controls: X86Controls| {
         Vulnerability::StoreBypass.status(CpuMask::from_u64(0b11), all(controls), system(mode, bug))
@@ -398,6 +475,10 @@ fn smoke_sysfs_spec_store_bypass_modes() -> narf_kernel_test::TestResult {
     {
         return TestResult::Fail("spec_store_bypass claimed a mode no CPU control backs");
     }
+    // Verified to have neither, the CPU is open to the flaw.
+    if status(SsbMode::Prctl, true, X86Controls::default()) != "Vulnerable\n" {
+        return TestResult::Fail("spec_store_bypass hid a CPU without any SSBD");
+    }
     // One CPU that cannot switch SSBD makes the per-task claim unknown.
     let mixed = |cpu: usize| Some(if cpu == 0 { switching } else { always });
     let prctl = system(SsbMode::Prctl, true);
@@ -413,8 +494,8 @@ fn smoke_sysfs_spec_store_bypass_modes() -> narf_kernel_test::TestResult {
     let live = root
         .get_child("vulnerabilities")
         .and_then(|dir| dir.attr_show("spec_store_bypass"));
-    let want =
-        Vulnerability::StoreBypass.status(CpuMask::from_u64(1), x86_controls, Selected::live());
+    let online = CpuMask::single(0);
+    let want = Vulnerability::StoreBypass.status(online, live_controls, Selected::live(online));
     if live.as_deref() != Some(want) {
         return TestResult::Fail("spec_store_bypass attribute does not report the live mode");
     }
@@ -438,6 +519,7 @@ fn smoke_sysfs_spectre_v2_follows_mitigations() -> narf_kernel_test::TestResult 
         ssb,
         spectre_v2: SpectreV2Status { kernel, stibp },
         spectre_v2_bug: bug,
+        legacy_ibrs: false,
     };
     let none = X86Controls::default();
     let stibp_only = X86Controls {
@@ -468,13 +550,13 @@ fn smoke_sysfs_spectre_v2_follows_mitigations() -> narf_kernel_test::TestResult 
             "Vulnerable; IBPB: disabled; STIBP: disabled\n",
         ),
         (none, system(false, false, false), "Not affected\n"),
-        // mitigations=auto,no_user_kernel: STIBP stays.
+        // mitigations=auto,no_user_kernel,no_guest_host: STIBP stays.
         (
             stibp_only,
             system(false, true, true),
             "Vulnerable; IBPB: disabled; STIBP: always-on\n",
         ),
-        // mitigations=auto,no_user_user or auto,no_cross_thread.
+        // mitigations=auto,no_cross_thread, or no_user_user,no_guest_guest.
         (
             auto_ibrs,
             system(true, false, true),
@@ -497,12 +579,28 @@ fn smoke_sysfs_spectre_v2_follows_mitigations() -> narf_kernel_test::TestResult 
             return TestResult::Fail("spectre_v2 does not follow the mitigations= selection");
         }
     }
-    // A selected mitigation that no CPU control backs is not `Vulnerable`
-    // by choice, and is not claimed either.
-    if !status(none, system(true, true, true)).starts_with("Unknown")
+    // A selected mitigation that the CPUs are known to run without leaves
+    // them as open as a deselected one.
+    if status(none, system(true, true, true)) != "Vulnerable; IBPB: disabled; STIBP: disabled\n"
         || !status(auto_ibrs, system(true, true, true)).ends_with("STIBP: unverified\n")
     {
         return TestResult::Fail("spectre_v2 misreports a selected, unverified mitigation");
+    }
+    // Legacy IBRS is not a mitigation without a write on every kernel entry.
+    let ibrs = X86Controls {
+        ibrs: true,
+        stibp: true,
+        ..none
+    };
+    let legacy = Selected {
+        legacy_ibrs: true,
+        ..system(true, true, true)
+    };
+    if status(ibrs, legacy) != "Vulnerable; IBPB: disabled; STIBP: always-on\n"
+        || !status(ibrs, system(true, true, true)).starts_with("Unknown")
+        || !status(full, legacy).starts_with("Mitigation: AMD Automatic IBRS")
+    {
+        return TestResult::Fail("spectre_v2 misreports legacy IBRS");
     }
     TestResult::Pass
 }
@@ -511,72 +609,179 @@ narf_kernel_test::kernel_test_in!(
     smoke_sysfs_spectre_v2_follows_mitigations
 );
 
-fn smoke_sysfs_vulnerability_evidence() -> narf_kernel_test::TestResult {
-    use narf_kernel_test::TestResult;
-    let amd = VulnerabilityFacts {
+/// An AMD CPU of family 19h with nothing enumerated, on bare metal.
+fn amd_facts() -> CpuFacts {
+    CpuFacts {
         vendor: Vendor::Amd,
         family: 0x19,
+        model: 0x61,
+        stepping: 2,
         hypervisor: false,
+        vmx: false,
+        avx: true,
         rtm: false,
+        rng: true,
+        atom: false,
+        srbds_ctrl: false,
+        bhi_ctrl: false,
         arch_caps: Some(0),
+        mcu_opt_ctrl: None,
+        auto_ibrs: true,
+        amd_ibpb: true,
+        amd_ibpb_ret: false,
+        amd_ssb_no: false,
         btc_no: false,
         srso_no: false,
         tsa_no: false,
-    };
-    let mut intel = VulnerabilityFacts {
+    }
+}
+
+/// `Not affected` needs evidence from every online CPU.
+fn smoke_sysfs_vulnerability_evidence() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let amd = amd_facts();
+    // An Intel CPU no table lists, which enumerates nothing.
+    let mut intel = CpuFacts {
         vendor: Vendor::Intel,
+        family: 6,
+        model: 0xFF,
         ..amd
     };
-    let get = |cpu| match cpu {
+    let show = |bug: CpuBug, online: u64, get: &dyn Fn(usize) -> Option<CpuFacts>| {
+        HardwareIssue::Flaw(bug).status(CpuMask::from_u64(online), get, |_| false, false)
+    };
+    let get = |cpu: usize| match cpu {
         0 | 4 => Some(amd),
-        3 => Some(intel),
         _ => None,
     };
-    if HardwareIssue::MeltdownOrL1tf.status(CpuMask::from_u64(0x11), get) != "Not affected\n" {
+    if show(CpuBug::Meltdown, 0x11, &get) != "Not affected\n" {
         return TestResult::Fail("failed to use documented AMD hardware immunity");
     }
-    for online in [0, 3, 9].map(CpuMask::from_u64) {
-        if !HardwareIssue::Mds
-            .status(online, get)
-            .starts_with("Unknown")
-        {
-            return TestResult::Fail("reported immunity with missing or mixed CPU evidence");
+    for online in [0, 3] {
+        if !show(CpuBug::Mds, online, &get).starts_with("Unknown") {
+            return TestResult::Fail("reported immunity with missing CPU evidence");
         }
     }
     let partial = (1 << 13) | (1 << 14) | (1 << 28);
     intel.arch_caps = Some(partial);
-    if HardwareIssue::MmioStaleData.immune(intel)
-        || HardwareIssue::Rfds.immune(intel)
-        || HardwareIssue::Srso.immune(amd)
-        || HardwareIssue::Tsa.immune(amd)
-        || HardwareIssue::Unassessed.immune(amd)
+    if immune(CpuBug::MmioStaleData, intel)
+        || immune(CpuBug::Rfds, intel)
+        || immune(CpuBug::Srso, amd)
+        || immune(CpuBug::Tsa, amd)
+        || HardwareIssue::Unassessed.status(CpuMask::single(0), get, |_| false, false)
+            == "Not affected\n"
     {
         return TestResult::Fail("incomplete evidence or mitigation support reported as immunity");
     }
-    let faulted = VulnerabilityFacts {
+    let faulted = CpuFacts {
         arch_caps: None,
         ..amd
     };
-    if HardwareIssue::Rfds.immune(faulted)
-        || HardwareIssue::Taa.immune(faulted)
-        || HardwareIssue::Gds.immune(VulnerabilityFacts {
-            family: 0xff,
-            ..amd
-        })
-        || HardwareIssue::Srbds.immune(VulnerabilityFacts {
-            hypervisor: true,
-            ..amd
-        })
+    if immune(CpuBug::Rfds, faulted)
+        || immune(CpuBug::Taa, faulted)
+        || immune(
+            CpuBug::Gds,
+            CpuFacts {
+                family: 0xff,
+                ..amd
+            },
+        )
+        || immune(
+            CpuBug::Srbds,
+            CpuFacts {
+                hypervisor: true,
+                ..amd
+            },
+        )
     {
         return TestResult::Fail("unverified MSR or family extrapolated to immunity");
     }
     intel.arch_caps = Some(partial | (1 << 15) | (1 << 27) | 1);
-    if !HardwareIssue::MmioStaleData.immune(intel)
-        || !HardwareIssue::Rfds.immune(intel)
-        || !HardwareIssue::MeltdownOrL1tf.immune(intel)
+    if !immune(CpuBug::MmioStaleData, intel)
+        || !immune(CpuBug::Rfds, intel)
+        || !immune(CpuBug::Meltdown, intel)
+        || !immune(CpuBug::L1tf, intel)
     {
         return TestResult::Fail("architectural immunity bits were ignored");
     }
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("filesystem/sysfs/lscpu", smoke_sysfs_vulnerability_evidence);
+
+/// A flaw an online CPU has reads in Linux's words, whatever is known of the
+/// other CPUs, and the least mitigated CPU answers for the system.
+fn smoke_sysfs_unmitigated_flaws_read_vulnerable() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let amd = amd_facts();
+    // Skylake with TSX, and a guest on one.
+    let skylake = CpuFacts {
+        vendor: Vendor::Intel,
+        family: 6,
+        model: 0x5E,
+        stepping: 3,
+        vmx: true,
+        rtm: true,
+        auto_ibrs: false,
+        amd_ibpb: false,
+        ..amd
+    };
+    let guest = CpuFacts {
+        hypervisor: true,
+        ..skylake
+    };
+    let patched = CpuFacts {
+        srbds_ctrl: true,
+        mcu_opt_ctrl: Some(0),
+        ..skylake
+    };
+    let get = |cpu: usize| match cpu {
+        0 => Some(amd),
+        1 => Some(skylake),
+        2 => Some(guest),
+        3 => Some(patched),
+        _ => None,
+    };
+    let show = |name: &str, online: u64, smt: bool| {
+        HARDWARE_REPORTS
+            .iter()
+            .find(|(report, _)| *report == name)
+            .map(|(_, issue)| issue.status(CpuMask::from_u64(online), get, |_| true, smt))
+    };
+    for (name, online, smt, want) in [
+        ("meltdown", 0b00010, false, "Vulnerable\n"),
+        ("spectre_v1", 0b00001, false, "Vulnerable\n"),
+        ("l1tf", 0b00010, false, "Vulnerable\n"),
+        ("mds", 0b00010, true, "Vulnerable; SMT vulnerable\n"),
+        ("mds", 0b00010, false, "Vulnerable; SMT disabled\n"),
+        ("mds", 0b00100, true, "Vulnerable; SMT Host state unknown\n"),
+        ("tsx_async_abort", 0b00010, false, "Vulnerable\n"),
+        ("mmio_stale_data", 0b00010, false, "Vulnerable\n"),
+        ("retbleed", 0b00010, false, "Vulnerable\n"),
+        ("spec_rstack_overflow", 0b00001, false, "Vulnerable\n"),
+        ("tsa", 0b00001, false, "Vulnerable\n"),
+        ("vmscape", 0b00001, false, "Vulnerable\n"),
+        ("itlb_multihit", 0b00010, false, "Processor vulnerable\n"),
+        // A CPU without the flaw, and one that has not reported yet.
+        ("meltdown", 0b10011, false, "Vulnerable\n"),
+        ("meltdown", 0b00001, false, "Not affected\n"),
+        ("srbds", 0b01000, false, "Mitigation: Microcode\n"),
+        ("srbds", 0b01010, false, "Vulnerable: No microcode\n"),
+        ("ghostwrite", 0b00010, false, "Not affected\n"),
+    ] {
+        if show(name, online, smt).as_deref() != Some(want) {
+            return TestResult::Fail("a flaw without a mitigation does not read as Linux's would");
+        }
+    }
+    let enhanced = CpuFacts {
+        arch_caps: Some(ARCH_CAP_IBRS_ALL),
+        ..skylake
+    };
+    if !skylake.legacy_ibrs() || enhanced.legacy_ibrs() || amd.legacy_ibrs() {
+        return TestResult::Fail("legacy IBRS misclassified");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "filesystem/sysfs/lscpu",
+    smoke_sysfs_unmitigated_flaws_read_vulnerable
+);

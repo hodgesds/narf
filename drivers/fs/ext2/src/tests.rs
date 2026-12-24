@@ -2586,6 +2586,16 @@ kernel_test_in!("drivers/fs/ext2", smoke_ext4_extent_max_len_is_initialized);
 /// fixture. Logical block zero is the checksummed index root and logical block
 /// one is a classic checksummed leaf containing the original entries.
 fn build_ext4_metadata_csum_htree_fixture() -> Result<Vec<u8>, &'static str> {
+    build_ext4_metadata_csum_htree_fixture_blocks(2)
+}
+
+/// [`build_ext4_metadata_csum_htree_fixture`] with `dir_blocks` directory
+/// blocks (2..=8) at blocks `9..9 + dir_blocks`: the root, the leaf with
+/// the original entries, then empty checksummed leaves the index does not
+/// name yet. The file's data moves to block `9 + dir_blocks`.
+fn build_ext4_metadata_csum_htree_fixture_blocks(
+    dir_blocks: usize,
+) -> Result<Vec<u8>, &'static str> {
     const BS: usize = 1024;
     const SB: usize = BS;
     const GDT: usize = 2 * BS;
@@ -2594,24 +2604,30 @@ fn build_ext4_metadata_csum_htree_fixture() -> Result<Vec<u8>, &'static str> {
     const ROOT_INODE: usize = ITABLE + INODE_SIZE;
     const FILE_INODE: usize = ITABLE + 11 * INODE_SIZE;
 
+    if !(2..=8).contains(&dir_blocks) {
+        return Err("HTREE fixture takes 2..=8 directory blocks");
+    }
+    let file_block = 9 + dir_blocks;
     let mut image = build_ext4_extent_image(b"htree-data");
 
-    // Move the regular file from block 10 to 11 so blocks 9..10 can be the
-    // root directory's contiguous two-block extent.
-    image.copy_within(10 * BS..11 * BS, 11 * BS);
-    image[10 * BS..11 * BS].fill(0);
-    put_u32(&mut image, FILE_INODE + 60, 11);
-    image[3 * BS + 1] |= 1 << 3; // block 11 is allocated
+    // Move the regular file from block 10 past the directory so blocks
+    // 9..file_block can be the root directory's contiguous extent.
+    image.copy_within(10 * BS..11 * BS, file_block * BS);
+    image[10 * BS..file_block * BS].fill(0);
+    put_u32(&mut image, FILE_INODE + 60, file_block as u32);
+    for block in 11..=file_block {
+        image[3 * BS + block / 8] |= 1 << (block % 8);
+    }
     set_free_counts(&mut image, 64, 32);
 
-    put_u32(&mut image, ROOT_INODE + 4, (2 * BS) as u32);
-    put_u32(&mut image, ROOT_INODE + 28, (2 * BS / 512) as u32);
+    put_u32(&mut image, ROOT_INODE + 4, (dir_blocks * BS) as u32);
+    put_u32(&mut image, ROOT_INODE + 28, (dir_blocks * BS / 512) as u32);
     put_u32(
         &mut image,
         ROOT_INODE + 32,
         super::inode::I_FLAGS_EXTENTS | super::inode::I_FLAGS_INDEX,
     );
-    put_u16(&mut image, ROOT_INODE + 56, 2); // extent length
+    put_u16(&mut image, ROOT_INODE + 56, dir_blocks as u16); // extent length
 
     // Preserve the original linear directory as HTREE leaf block 1.
     image.copy_within(9 * BS..10 * BS, 10 * BS);
@@ -2622,6 +2638,12 @@ fn build_ext4_metadata_csum_htree_fixture() -> Result<Vec<u8>, &'static str> {
     image[leaf_tail + 6] = 0;
     image[leaf_tail + 7] = 0xde;
     put_u32(&mut image, leaf_tail + 8, 0);
+    // Later leaves: one empty record, then the same tail.
+    for block in 11..file_block {
+        let leaf = &mut image[block * BS..(block + 1) * BS];
+        put_u16(leaf, 4, (BS - 12) as u16);
+        leaf[BS - 12..BS].copy_from_slice(&[0, 0, 0, 0, 12, 0, 0, 0xde, 0, 0, 0, 0]);
+    }
 
     // Build the HTREE root. Entry zero's hash word is the `(limit, count)`
     // overlay; its block word points at logical directory block 1.
@@ -2662,17 +2684,20 @@ fn build_ext4_metadata_csum_htree_fixture() -> Result<Vec<u8>, &'static str> {
         put_u32(&mut image, SB + 236 + i * 4, *word);
     }
     put_u32(&mut image, SB + 624, 0x4d3c_2b1a);
-    put_u32(&mut image, SB + 12, 52); // 64 total - blocks 0..=11
+    let free = (64 - 1 - file_block) as u32; // 64 total - blocks 0..=file_block
+    put_u32(&mut image, SB + 12, free);
     put_u32(&mut image, SB + 16, 29);
-    put_u16(&mut image, GDT + 12, 52);
+    put_u16(&mut image, GDT + 12, free as u16);
     put_u16(&mut image, GDT + 14, 29);
 
     let sb = Superblock::parse(&image[SB..SB + 1024]).ok_or("HTREE superblock parse")?;
     if sb.hash_seed != [1, 2, 3, 4] {
         return Err("HTREE hash seed did not parse");
     }
-    write_directory_block_checksum(&sb, 2, 0, &mut image[10 * BS..11 * BS])
-        .ok_or("HTREE leaf checksum")?;
+    for block in 10..file_block {
+        write_directory_block_checksum(&sb, 2, 0, &mut image[block * BS..(block + 1) * BS])
+            .ok_or("HTREE leaf checksum")?;
+    }
     write_htree_block_checksum(&sb, 2, 0, &mut image[9 * BS..10 * BS])
         .ok_or("HTREE root checksum")?;
     let block_bitmap = image[3 * BS..3 * BS + 8].to_vec();
@@ -2924,6 +2949,326 @@ fn smoke_ext4_htree_lookup_fails_on_a_bad_index_block() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext4_htree_lookup_fails_on_a_bad_index_block
+);
+
+/// `ext4_dx_find_entry` searches the leaf the name's hash selects, then
+/// each next leaf whose index hash continues that hash
+/// (`ext4_htree_next_block`: the low bit marks a run of equal hashes split
+/// across leaves), and no other leaf. A name filed in a leaf the index does
+/// not route its hash to is not found, though a linear scan would find it;
+/// a continued leaf that cannot be read fails the lookup. `.` and `..` are
+/// found in the first block.
+fn smoke_ext4_htree_lookup_follows_only_continued_leaves() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsError;
+    use narf_lib::id::DomainId;
+
+    use crate::htree::{ext4fs_dirhash, hash_version, lookup_hash_version};
+    use crate::volume::Ext2Volume;
+
+    const BS: usize = 1024;
+    let fixture = match build_ext4_metadata_csum_htree_fixture_blocks(3) {
+        Ok(image) => image,
+        Err(error) => return TestResult::Fail(error),
+    };
+    let (root, leaf2) = (9 * BS, 11 * BS);
+    let (sb, generation) = {
+        let device = RamBlockDevice::from_image(512, fixture.clone());
+        let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+            Some(Ok(volume)) => volume,
+            _ => return TestResult::Fail("three-block HTREE fixture did not mount"),
+        };
+        match poll_once(volume.read_inode(crate::EXT2_ROOT_INO)) {
+            Some(Ok(inode)) => (volume.superblock, inode.generation),
+            _ => return TestResult::Fail("root inode read failed"),
+        }
+    };
+    let version = lookup_hash_version(hash_version::TEA, sb.hash_unsigned());
+    let hash = |name: &[u8]| ext4fs_dirhash(name, version, &sb.hash_seed).map(|h| h.hash);
+    let Some(data) = hash(b"data") else {
+        return TestResult::Fail("no hash for data");
+    };
+    // A name hashing above "data", with room above its hash.
+    let Some((moved, moved_hash)) = (0..64)
+        .map(|i| alloc::format!("moved{i}"))
+        .filter_map(|name| hash(name.as_bytes()).map(|h| (name, h)))
+        .find(|&(_, h)| h > data && h < 0xffff_fff0)
+    else {
+        return TestResult::Fail("no candidate name hashes above data");
+    };
+    let moved = moved.as_bytes();
+    // The fixture with root entry 1 = (`entry_hash`, logical `entry_block`)
+    // and `moved` (inode 12, a regular file) filed in logical block 2.
+    let image_with = |entry_hash: u32, entry_block: u32| -> Option<Vec<u8>> {
+        let mut image = fixture.clone();
+        put_u16(&mut image, root + 34, 2);
+        put_u32(&mut image, root + 40, entry_hash);
+        put_u32(&mut image, root + 44, entry_block);
+        put_u32(&mut image, leaf2, 12);
+        image[leaf2 + 6] = moved.len() as u8;
+        image[leaf2 + 7] = ftype::REGULAR;
+        image[leaf2 + 8..leaf2 + 8 + moved.len()].copy_from_slice(moved);
+        write_directory_block_checksum(&sb, 2, generation, &mut image[leaf2..leaf2 + BS])?;
+        write_htree_block_checksum(&sb, 2, generation, &mut image[root..root + BS])?;
+        Some(image)
+    };
+    let lookup = |image: &Option<Vec<u8>>, name: &[u8]| {
+        let device = RamBlockDevice::from_image(512, image.clone()?);
+        let volume = poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0))?.ok()?;
+        let dir = poll_once(volume.read_inode(crate::EXT2_ROOT_INO))?.ok()?;
+        poll_once(volume.dir_lookup(crate::EXT2_ROOT_INO, &dir, name))
+    };
+    let found =
+        |r: Option<Result<(u32, u8), FsError>>, ino: u32| matches!(r, Some(Ok((i, _))) if i == ino);
+
+    // The index routes `moved`'s hash to logical 2.
+    let direct = image_with(moved_hash, 2);
+    // Logical 2 continues the hash that starts in logical 1.
+    let continued = image_with(moved_hash | 1, 2);
+    // Logical 2 starts a higher hash: `moved` is filed in the wrong leaf.
+    let misfiled = image_with(moved_hash + 2, 2);
+    // The continuing leaf lies past `i_size`.
+    let past_size = image_with(moved_hash | 1, 5);
+    for image in [&direct, &continued, &misfiled, &past_size] {
+        if image.is_none() {
+            return TestResult::Fail("could not sign a three-block HTREE image");
+        }
+        if !found(lookup(image, b"data"), 12) {
+            return TestResult::Fail("data, in the leaf its hash selects, was not found");
+        }
+    }
+    if !found(lookup(&direct, moved), 12) {
+        return TestResult::Fail("a name in the leaf its hash selects was not found");
+    }
+    if !found(lookup(&continued, moved), 12) {
+        return TestResult::Fail("a name in a leaf continuing its hash was not found");
+    }
+    if !matches!(lookup(&misfiled, moved), Some(Err(FsError::NotFound))) {
+        return TestResult::Fail(
+            "a name in a leaf its hash does not reach was found: the lookup scanned the directory",
+        );
+    }
+    match lookup(&past_size, moved) {
+        Some(Err(FsError::NotFound)) | Some(Ok(_)) | None => {
+            return TestResult::Fail("a continued leaf past i_size must fail the lookup")
+        }
+        Some(Err(_)) => {}
+    }
+    if !found(lookup(&misfiled, b"."), crate::EXT2_ROOT_INO)
+        || !found(lookup(&misfiled, b".."), crate::EXT2_ROOT_INO)
+    {
+        return TestResult::Fail(". and .. must be found in the first block");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_htree_lookup_follows_only_continued_leaves
+);
+
+/// [`build_ext2_image`] with a two-block root: block 0 (physical 9) keeps
+/// ".", ".." and "data" with room to spare, and block 1 (physical 11)
+/// holds only "late", a second link to inode 12. An insert that looks for
+/// a duplicate only in the block it writes adds "late" again to block 0.
+fn build_ext2_name_in_later_block_image() -> Vec<u8> {
+    const BS: usize = 1024;
+    const INODE_SIZE: usize = 128;
+    let mut img = build_ext2_image(b"later block");
+    let root_off = 5 * BS + INODE_SIZE;
+    put_u32(&mut img, root_off + 4, (2 * BS) as u32);
+    put_u32(&mut img, root_off + 28, (2 * BS / 512) as u32);
+    put_u32(&mut img, root_off + 44, 11); // i_block[1]
+    put_u16(&mut img, 5 * BS + 11 * INODE_SIZE + 26, 2); // inode 12's links
+    img[3 * BS + 1] |= 1 << 3; // block 11 in use
+    let late = 11 * BS;
+    put_u32(&mut img, late, 12);
+    put_u16(&mut img, late + 4, BS as u16);
+    img[late + 6] = 4;
+    img[late + 7] = ftype::REGULAR;
+    img[late + 8..late + 12].copy_from_slice(b"late");
+    set_free_counts(&mut img, 64, 32);
+    img
+}
+
+/// `filename_create`'s EEXIST is decided again under the update lock. The
+/// VFS looks a new name up before it calls the filesystem but holds no
+/// lock across the call, so a name another task created in between
+/// reaches the driver: each call here is that call. mkdir and symlink
+/// never looked, and added a second "late" to the first block with room;
+/// in an indexed directory they found the name only in the leaf they
+/// wrote, and answered EINVAL/EPERM there instead of EEXIST.
+fn smoke_ext2_create_refuses_a_name_another_task_added() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    let root = crate::EXT2_ROOT_INO;
+    let device = RamBlockDevice::from_image(512, build_ext2_name_in_later_block_image());
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(volume)) => volume,
+        _ => return TestResult::Fail("later-block fixture did not mount"),
+    };
+    let listed = |name: &str| {
+        poll_once(volume.root().enumerate_async(0, 64))
+            .and_then(Result::ok)
+            .map(|entries| entries.iter().filter(|(n, _)| n == name).count())
+    };
+    if listed("late") != Some(1) {
+        return TestResult::Fail("fixture: late must be listed once");
+    }
+    // EEXIST (`Busy`), and the root still lists the name once.
+    let refused = |result: Option<Result<(), FsError>>| {
+        matches!(result, Some(Err(FsError::Busy))) && listed("late") == Some(1)
+    };
+    if !refused(poll_once(volume.dir_create_directory(root, b"late", 0o755)).map(|r| r.map(drop))) {
+        return TestResult::Fail(
+            "mkdir of a name in a later block was not EEXIST, or added it again",
+        );
+    }
+    if !refused(poll_once(volume.dir_create_symlink(root, b"late", b"data")).map(|r| r.map(drop))) {
+        return TestResult::Fail(
+            "symlink of a name in a later block was not EEXIST, or added it again",
+        );
+    }
+    if !refused(poll_once(volume.dir_create_regular(root, b"late", 0o644)).map(|r| r.map(drop))) {
+        return TestResult::Fail(
+            "create of a name in a later block was not EEXIST, or added it again",
+        );
+    }
+    if !refused(poll_once(volume.dir_hardlink(root, b"late", 12))) {
+        return TestResult::Fail(
+            "link of a name in a later block was not EEXIST, or added it again",
+        );
+    }
+    // Positive control: a free name is created, once.
+    if !matches!(
+        poll_once(volume.dir_create_directory(root, b"fresh", 0o755)),
+        Some(Ok(_))
+    ) || listed("fresh") != Some(1)
+    {
+        return TestResult::Fail("mkdir of a free name failed beside the refused ones");
+    }
+
+    // An indexed directory: "data" lives in the leaf its hash selects.
+    let image = match build_ext4_metadata_csum_htree_fixture() {
+        Ok(image) => image,
+        Err(error) => return TestResult::Fail(error),
+    };
+    let device = RamBlockDevice::from_image(512, image);
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(volume)) => volume,
+        _ => return TestResult::Fail("HTREE fixture did not mount"),
+    };
+    if !matches!(
+        poll_once(volume.dir_create_directory(root, b"data", 0o755)),
+        Some(Err(FsError::Busy))
+    ) {
+        return TestResult::Fail("mkdir of a name in an indexed directory was not EEXIST");
+    }
+    if !matches!(
+        poll_once(volume.dir_create_symlink(root, b"data", b"x")),
+        Some(Err(FsError::Busy))
+    ) {
+        return TestResult::Fail("symlink of a name in an indexed directory was not EEXIST");
+    }
+    let found = poll_once(volume.read_inode(root))
+        .and_then(Result::ok)
+        .and_then(|dir| poll_once(volume.dir_lookup(root, &dir, b"data")).and_then(Result::ok));
+    if !matches!(found, Some((12, _))) {
+        return TestResult::Fail("the refused creates changed what data names");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_create_refuses_a_name_another_task_added
+);
+
+/// `RENAME_NOREPLACE` is decided under the update lock, as `do_renameat2`
+/// decides it with both parents locked. The rename here waits for that
+/// lock while another task, holding it, files the target name; the rename
+/// must then refuse (EEXIST). The check used to run before the lock, so
+/// the rename replaced the new name and dropped a link of its inode.
+fn smoke_ext2_rename_noreplace_sees_a_name_made_while_it_waited() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    const RENAME_NOREPLACE: u32 = 1;
+    let root_ino = crate::EXT2_ROOT_INO;
+    let device = RamBlockDevice::from_image(512, build_ext2_image(b"noreplace"));
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(volume)) => volume,
+        _ => return TestResult::Fail("ext2 fixture did not mount"),
+    };
+    let Some(Ok(src)) = poll_once(volume.dir_create_regular(root_ino, b"src", 0o644)) else {
+        return TestResult::Fail("could not create src");
+    };
+    let look = |name: &[u8]| {
+        poll_once(async {
+            let dir = volume.authoritative_inode(root_ino).await?;
+            volume.dir_lookup(root_ino, &dir, name).await
+        })
+        .and_then(Result::ok)
+        .map(|(ino, _)| ino)
+    };
+    let root = volume.root();
+    // The other task holds the update lock ...
+    let Some(Ok(update)) = poll_once(volume.lock_inode_updates()) else {
+        return TestResult::Fail("could not take the update lock");
+    };
+    let mut rename = root.rename_to("src", &*root, "t", RENAME_NOREPLACE);
+    if poll_once(&mut rename).is_some() {
+        return TestResult::Fail("the rename finished without the update lock");
+    }
+    // ... and files "t", a second link to "data" (inode 12), under it.
+    let filed = poll_once(async {
+        let mut dir = volume.authoritative_inode(root_ino).await?;
+        let mut data = volume.authoritative_inode(12).await?;
+        data.links_count += 1;
+        volume.write_inode(12, &data).await?;
+        volume
+            .dir_insert(root_ino, &mut dir, b"t", 12, data.mode)
+            .await
+    });
+    if !matches!(filed, Some(Ok(()))) {
+        return TestResult::Fail("could not file t under the lock");
+    }
+    drop(update);
+    match poll_once(&mut rename) {
+        Some(Err(FsError::AlreadyExists)) => {}
+        Some(Ok(())) => {
+            return TestResult::Fail(
+                "RENAME_NOREPLACE replaced a name created while it waited for the lock",
+            )
+        }
+        _ => return TestResult::Fail("RENAME_NOREPLACE did not finish with EEXIST"),
+    }
+    drop(rename);
+    let links = poll_once(volume.authoritative_inode(12))
+        .and_then(Result::ok)
+        .map(|inode| inode.links_count);
+    if look(b"t") != Some(12) || look(b"src") != Some(src) || links != Some(2) {
+        return TestResult::Fail("the refused rename changed a name or a link count");
+    }
+    // Positive control: with no name in the way the same rename moves src.
+    if !matches!(
+        poll_once(root.rename_to("src", &*root, "u", RENAME_NOREPLACE)),
+        Some(Ok(()))
+    ) || look(b"u") != Some(src)
+        || look(b"src").is_some()
+    {
+        return TestResult::Fail("RENAME_NOREPLACE onto a free name did not move src");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_rename_noreplace_sees_a_name_made_while_it_waited
 );
 
 /// `ext4_dx_readdir`: an indexed directory is read in hash order from hash
@@ -3229,6 +3574,114 @@ fn smoke_ext4_extent_truncate_and_unlink() -> TestResult {
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext4_extent_truncate_and_unlink);
 
+/// Fails every read of one filesystem block (1 KiB blocks on 512-byte
+/// sectors) while `bad` names it.
+#[derive(Debug)]
+struct BadBlockRam {
+    inner: alloc::sync::Arc<narf_block::ram::RamBlockDevice>,
+    bad: core::sync::atomic::AtomicU64,
+}
+
+impl narf_block::BlockDevice for BadBlockRam {
+    fn logical_block_size(&self) -> u32 {
+        self.inner.logical_block_size()
+    }
+    fn physical_block_size(&self) -> u32 {
+        self.inner.physical_block_size()
+    }
+    fn capacity_blocks(&self) -> u64 {
+        self.inner.capacity_blocks()
+    }
+    fn supports(&self, feature: narf_block::BlockFeature) -> bool {
+        self.inner.supports(feature)
+    }
+    async fn submit(&self, request: narf_block::BlockRequest) -> narf_block::BlockCompletion {
+        let bad = self.bad.load(core::sync::atomic::Ordering::Acquire) * 2;
+        let (first, end) = (request.lba, request.lba + u64::from(request.blocks));
+        if bad != 0 && request.op == narf_block::BlockOp::Read && first < bad + 2 && end > bad {
+            return narf_block::BlockCompletion {
+                tag: 0,
+                user_tag: request.user_tag,
+                result: Err(narf_block::BlockError::IOError),
+            };
+        }
+        self.inner.submit(request).await
+    }
+    async fn flush(&self) {
+        self.inner.flush().await
+    }
+    async fn discard(&self, range: narf_block::LbaRange) {
+        self.inner.discard(range).await
+    }
+    async fn cancel(&self, tag: u64) -> narf_block::CancelResult {
+        self.inner.cancel(tag).await
+    }
+}
+
+/// The release of an unlinked inode that fails part-way is recorded as an
+/// error and not started again from the block map it began with
+/// (`ext4_evict_inode`): the blocks it did free belong to other files by then.
+fn smoke_ext2_failed_release_is_not_retried() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    // `data` maps block 10 in group 0 and block 60 in group 1, whose bitmap
+    // (block 35) stops reading once the file is unlinked.
+    const INODE: usize = 5 * 1024 + 11 * 128;
+    let mut image = build_ext2_image_2group();
+    put_u32(&mut image, INODE + 4, 2 * 1024);
+    put_u32(&mut image, INODE + 28, 4);
+    put_u32(&mut image, INODE + 44, 60);
+    image[3 * 1024 + 1..3 * 1024 + 4].copy_from_slice(&[0x03, 0, 0]);
+    let device = alloc::sync::Arc::new(BadBlockRam {
+        inner: RamBlockDevice::from_image(512, image),
+        bad: core::sync::atomic::AtomicU64::new(0),
+    });
+    let volume = match poll_once(crate::volume::Ext2Volume::mount(
+        device.clone(),
+        narf_lib::id::DomainId::DRIVER_0,
+    )) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let root = volume.root();
+    let victim = match poll_once(root.lookup_async("data")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("lookup failed"),
+    };
+    if !matches!(poll_once(root.unlink("data")), Some(Ok(()))) {
+        return TestResult::Fail("unlink of the open file failed");
+    }
+    device.bad.store(35, core::sync::atomic::Ordering::Release);
+    drop(victim);
+    // The next change runs the release: block 10 goes, block 60 cannot.
+    let block_10_used = || device.inner.snapshot()[3 * 1024 + 1] & 0x02 != 0;
+    let keep = match poll_once(root.create("keep")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("create after the failed release failed"),
+    };
+    if block_10_used() || volume.orphans_queued() {
+        return TestResult::Fail("the release must run once, up to the unreadable bitmap");
+    }
+    if device.inner.snapshot()[1024 + 58] & 0x02 == 0 {
+        return TestResult::Fail("a failed release must be recorded as an error");
+    }
+    // `keep` is given block 10, and every later change leaves it alone.
+    if !matches!(poll_once(keep.write(0, &[b'k'; 1024])), Some(Ok(1024)))
+        || !matches!(poll_once(keep.fsync(false)), Some(Ok(())))
+        || !block_10_used()
+    {
+        return TestResult::Fail("the freed block was not allocated again");
+    }
+    if !matches!(poll_once(root.create("other")), Some(Ok(_))) {
+        return TestResult::Fail("a later create failed");
+    }
+    if !block_10_used() {
+        return TestResult::Fail("a retried release freed a block another file owns");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext2_failed_release_is_not_retried);
+
 /// A write into an UNWRITTEN (fallocated) extent converts just that block:
 /// the rest of the extent still reads as zeros, and the written block holds
 /// the new bytes with zeros around them (`ext4_split_convert_extents`).
@@ -3274,6 +3727,194 @@ kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext4_extent_write_converts_unwritten
 );
+
+/// Deleting a file whose block map or `i_file_acl` is damaged frees nothing
+/// through the damage: an extent node must pass `__ext4_ext_check`, a block
+/// an indirect map names must lie in the data zone, and an xattr block must
+/// be one. Each is recorded as a filesystem error instead.
+fn smoke_ext4_delete_of_damaged_file_frees_nothing() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    const INODE: usize = 5 * 1024 + 11 * 128;
+    const NODE: usize = 20 * 1024;
+    // An extent node header, then one entry: the logical key and the block.
+    fn node(image: &mut [u8], at: usize, max: u16, depth: u16, key: u32, block: u32) {
+        put_u16(image, at, 0xF30A);
+        put_u16(image, at + 2, 1);
+        put_u16(image, at + 4, max);
+        put_u16(image, at + 6, depth);
+        put_u32(image, at + 12, key);
+        let len_or_block = if depth == 0 { 1 } else { block };
+        put_u32(image, at + 16, len_or_block);
+        put_u32(image, at + 20, if depth == 0 { block } else { 0 });
+    }
+    type Damage = fn(&mut [u8]);
+    let cases: [(&str, bool, Damage); 7] = [
+        ("a leaf that runs into its sibling's range", true, |i| {
+            node(i, INODE + 40, 4, 1, 0, 20);
+            put_u16(i, INODE + 42, 2);
+            put_u32(i, INODE + 64, 1);
+            put_u32(i, INODE + 68, 21);
+            put_u32(i, INODE + 72, 0);
+            node(i, NODE, 84, 0, 0, 30);
+            put_u32(i, NODE + 16, 2);
+            node(i, NODE + 1024, 84, 0, 1, 33);
+        }),
+        ("a leaf that does not start at its index key", true, |i| {
+            node(i, INODE + 40, 4, 1, 0, 20);
+            node(i, NODE, 84, 0, 5, 30);
+        }),
+        ("a leaf with an extent in the inode table", true, |i| {
+            node(i, INODE + 40, 4, 1, 0, 20);
+            node(i, NODE, 84, 0, 0, 6);
+        }),
+        ("an index node that names itself", true, |i| {
+            node(i, INODE + 40, 4, 2, 0, 20);
+            node(i, NODE, 84, 1, 0, 20);
+        }),
+        ("a direct pointer to the inode table", false, |i| {
+            put_u32(i, INODE + 40, 6);
+        }),
+        (
+            "an indirect block with a pointer to the bitmap",
+            false,
+            |i| {
+                put_u32(i, INODE + 40, 0);
+                put_u32(i, INODE + 40 + 12 * 4, 20);
+                put_u32(i, NODE, 30);
+                put_u32(i, NODE + 4, 3);
+            },
+        ),
+        ("an i_file_acl naming a data block", false, |i| {
+            put_u32(i, INODE + 104, 30);
+        }),
+    ];
+    // Each deleted with nothing holding it, and with its release left to the
+    // last user, which later changes must not run again.
+    for ((what, extents, damage), held) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
+        let mut image = if extents {
+            build_ext4_extent_image(b"x")
+        } else {
+            build_ext2_image(b"x")
+        };
+        damage(&mut image);
+        // Blocks 20 and 21 (nodes) and 30 to 33 (another file's) are in use.
+        image[3 * 1024 + 2] |= 0x18;
+        image[3 * 1024 + 3] |= 0xE0;
+        image[3 * 1024 + 4] |= 0x01;
+        set_free_counts(&mut image, 64, 32);
+        let device = RamBlockDevice::from_image(512, image);
+        let volume = match poll_once(crate::volume::Ext2Volume::mount(
+            device.clone(),
+            narf_lib::id::DomainId::DRIVER_0,
+        )) {
+            Some(Ok(v)) => v,
+            _ => return TestResult::Fail(what),
+        };
+        let before = device.snapshot();
+        let root = volume.root();
+        let node = match poll_once(root.lookup_async("data")) {
+            Some(Ok(node)) => held.then_some(node),
+            _ => return TestResult::Fail(what),
+        };
+        if !matches!(poll_once(root.unlink("data")), Some(Ok(()))) {
+            return TestResult::Fail(what);
+        }
+        drop(node);
+        for _ in 0..2 {
+            if !matches!(poll_once(root.syncfs()), Some(Ok(()))) {
+                return TestResult::Fail("a damaged file must not fail later syncs");
+            }
+        }
+        let after = device.snapshot();
+        // The xattr case still frees the file's own block 10.
+        let own = if what.contains("acl") { 0x02 } else { 0 };
+        let kept = |at: usize, but: u8| before[at] & !but == after[at] & !but;
+        if !(0..8).all(|i| kept(3 * 1024 + i, if i == 1 { own } else { 0 })) {
+            return TestResult::Fail(what);
+        }
+        if after[1024 + 58] & 0x02 == 0 || volume.orphans_queued() {
+            return TestResult::Fail("damage found by a delete must be recorded as an error");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_delete_of_damaged_file_frees_nothing
+);
+
+/// Moving extents checks every node it will change before it writes one: a
+/// damaged later leaf leaves the leaves before it as they were.
+fn smoke_ext4_shift_checks_all_nodes_first() -> TestResult {
+    const INODE: usize = 5 * 1024 + 11 * 128;
+    fn header(image: &mut [u8], at: usize, entries: u16, max: u16, depth: u16) {
+        for (i, v) in [0xF30A, entries, max, depth].into_iter().enumerate() {
+            put_u16(image, at + i * 2, v);
+        }
+    }
+    let mut image = build_ext4_extent_image(b"x");
+    put_u32(&mut image, INODE + 4, 4 * 1024); // i_size
+    put_u32(&mut image, INODE + 28, 12); // i_blocks: four data, two nodes
+    header(&mut image, INODE + 40, 2, 4, 1);
+    for (i, (key, block)) in [(0u32, 20u32), (2, 21)].into_iter().enumerate() {
+        put_u32(&mut image, INODE + 52 + i * 12, key);
+        put_u32(&mut image, INODE + 56 + i * 12, block);
+        put_u32(&mut image, INODE + 60 + i * 12, 0);
+    }
+    // Leaf 20 maps blocks 0 and 1 apart; leaf 21 says 3, not 2.
+    header(&mut image, 20 * 1024, 2, 84, 0);
+    for (i, block) in [30u32, 32].into_iter().enumerate() {
+        put_u32(&mut image, 20 * 1024 + 12 + i * 12, i as u32);
+        put_u32(&mut image, 20 * 1024 + 16 + i * 12, 1);
+        put_u32(&mut image, 20 * 1024 + 20 + i * 12, block);
+    }
+    header(&mut image, 21 * 1024, 1, 84, 0);
+    put_u32(&mut image, 21 * 1024 + 12, 3);
+    put_u32(&mut image, 21 * 1024 + 16, 1);
+    put_u32(&mut image, 21 * 1024 + 20, 34);
+    image[3 * 1024 + 2] |= 0x18;
+    image[3 * 1024 + 3] |= 0xA0;
+    image[3 * 1024 + 4] |= 0x02;
+    set_free_counts(&mut image, 64, 32);
+    let device = narf_block::ram::RamBlockDevice::from_image(512, image);
+    let (_volume, file) = match mount_ext4_data(device.clone()) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let before = device.snapshot();
+    const INSERT_RANGE: u32 = 0x20;
+    if !matches!(
+        poll_once(file.fallocate(INSERT_RANGE, 1024, 1024)),
+        Some(Err(narf_filesystem::FsError::Corrupted))
+    ) {
+        return TestResult::Fail("a shift over a damaged leaf must be EFSCORRUPTED");
+    }
+    if device.snapshot()[20 * 1024..22 * 1024] != before[20 * 1024..22 * 1024] {
+        return TestResult::Fail("a refused shift left part of the tree moved");
+    }
+    // The same with the last leaf sound, but mapping the last logical block:
+    // the shift has nowhere to move it.
+    let mut image = before;
+    let last = u32::MAX - 1;
+    put_u32(&mut image, INODE + 64, last);
+    put_u32(&mut image, 21 * 1024 + 12, last);
+    let device = narf_block::ram::RamBlockDevice::from_image(512, image);
+    let (_volume, file) = match mount_ext4_data(device.clone()) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let before = device.snapshot();
+    if !matches!(
+        poll_once(file.fallocate(INSERT_RANGE, 1024, 1024)),
+        Some(Err(narf_filesystem::FsError::InvalidData))
+    ) || device.snapshot()[20 * 1024..22 * 1024] != before[20 * 1024..22 * 1024]
+    {
+        return TestResult::Fail("a shift past the last logical block must be EINVAL");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_shift_checks_all_nodes_first);
 
 /// `data=ordered` for an unwritten-extent conversion in an external
 /// leaf block: converting it changes neither `i_blocks` nor the inode
@@ -4046,15 +4687,21 @@ fn smoke_ext_check_incompat_rejects_unknown_features() -> TestResult {
     let mut buf = alloc::vec![0u8; 512];
     buf[56..58].copy_from_slice(&0xEF53u16.to_le_bytes());
     buf[76..80].copy_from_slice(&1u32.to_le_bytes());
-    // ENCRYPT bit (0x10000) — driver doesn't support, must reject.
-    buf[96..100].copy_from_slice(&incompat::ENCRYPT.to_le_bytes());
+    // CASEFOLD bit (0x20000): the driver does not support it, so the
+    // mount must be refused.
+    buf[96..100].copy_from_slice(&incompat::CASEFOLD.to_le_bytes());
     let sb = Superblock::parse(&buf).expect("parse");
     match sb.check_incompat_features() {
-        Err(FeatureError::UnsupportedIncompat(bits)) if bits & incompat::ENCRYPT != 0 => {
-            TestResult::Pass
-        }
-        _ => TestResult::Fail("ENCRYPT incompat must trigger rejection"),
+        Err(FeatureError::UnsupportedIncompat(bits)) if bits & incompat::CASEFOLD != 0 => {}
+        _ => return TestResult::Fail("CASEFOLD incompat must trigger rejection"),
     }
+    // ENCRYPT (fscrypt) is supported, so it alone must not be refused.
+    buf[96..100].copy_from_slice(&incompat::ENCRYPT.to_le_bytes());
+    let sb = Superblock::parse(&buf).expect("parse");
+    if sb.check_incompat_features().is_err() {
+        return TestResult::Fail("ENCRYPT incompat must be accepted");
+    }
+    TestResult::Pass
 }
 kernel_test_in!(
     "drivers/fs/ext2",
@@ -4778,7 +5425,7 @@ fn smoke_ext2_rename_across_dirs() -> TestResult {
         Some(Ok((i, _))) => i,
         _ => return TestResult::Fail("dir_lookup destdir failed"),
     };
-    if poll_once(volume.dir_rename(root_ino, b"data", dest_ino, b"data"))
+    if poll_once(volume.dir_rename(root_ino, b"data", dest_ino, b"data", false))
         .and_then(|r| r.ok())
         .is_none()
     {
@@ -5172,6 +5819,110 @@ kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext2_unlink_fast_symlink_skips_block_walk
 );
+
+/// A device node's `i_block` is its device number, a FIFO's is unused: the
+/// node reports its type and `st_rdev`, refuses data operations, and its last
+/// unlink releases the inode and no block (`ext4_can_truncate`).
+fn smoke_ext2_special_inodes_own_no_blocks() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FileType, FsInstance};
+    const INODE: usize = 5 * 1024 + 11 * 128;
+    // The device number 0:10 reads as a pointer to block 10, in use here;
+    // 259:300 is past 8 + 8 bits, so it sits in the second word.
+    let wide = 0x0010_0000 | (259 << 8) | (300 & 0xFF);
+    let cases = [
+        (
+            0x2000u16,
+            [10u32, 0],
+            ftype::CHRDEV,
+            FileType::Special,
+            10u64,
+        ),
+        (0x6000, [10, 0], ftype::BLKDEV, FileType::Block, 10),
+        (
+            0x6000,
+            [0, wide],
+            ftype::BLKDEV,
+            FileType::Block,
+            u64::from(wide),
+        ),
+        (0x1000, [10, 0], ftype::FIFO, FileType::Fifo, 0),
+        (0xC000, [10, 0], ftype::SOCK, FileType::Socket, 0),
+    ];
+    for (mode, words, dirent, kind, rdev) in cases {
+        let mut image = build_ext2_image(b"");
+        put_u32(&mut image, 1024 + 96, 0x2); // INCOMPAT_FILETYPE
+        put_u16(&mut image, INODE, mode | 0o644);
+        put_u32(&mut image, INODE + 40, words[0]);
+        put_u32(&mut image, INODE + 44, words[1]);
+        image[9 * 1024 + 24 + 7] = dirent;
+        set_free_counts(&mut image, 64, 32);
+        let device = RamBlockDevice::from_image(512, image);
+        let used = count_used_blocks(&device.snapshot());
+        let (volume, node) = match mount_ext4_data(device.clone()) {
+            Ok(v) => v,
+            Err(e) => return TestResult::Fail(e),
+        };
+        if node.stat().mode.file_type != kind || node.rdev() != rdev {
+            return TestResult::Fail("a special inode reports the wrong type or st_rdev");
+        }
+        let root = volume.root();
+        let linked = poll_once(root.link("data", "alias"));
+        let listed = poll_once(root.readdir_async(0, 16));
+        let types: Vec<_> = match (linked, listed) {
+            (Some(Ok(())), Some(Ok(entries))) => entries
+                .iter()
+                .filter(|e| e.name == "data" || e.name == "alias")
+                .map(|e| e.file_type)
+                .collect(),
+            _ => return TestResult::Fail("linking or listing a special inode failed"),
+        };
+        if types != [kind, kind] {
+            return TestResult::Fail("readdir reports the wrong type for a special inode");
+        }
+        let mut buf = [0u8; 16];
+        // A FIFO opens on the one buffer its openers share, the rest not.
+        let opens = match (node.fifo_shared(), node.fifo_shared()) {
+            (Some(a), Some(b)) => kind == FileType::Fifo && alloc::sync::Arc::ptr_eq(&a, &b),
+            _ => {
+                kind != FileType::Fifo
+                    && matches!(
+                        node.open_instance_checked(false),
+                        Err(narf_filesystem::FsError::NoDeviceAddress)
+                    )
+            }
+        };
+        if !opens {
+            return TestResult::Fail("a special inode opens as if it were a file");
+        }
+        if !matches!(poll_once(node.read(0, &mut buf)), Some(Err(_)))
+            || !matches!(poll_once(node.write(0, b"not data")), Some(Err(_)))
+            || !matches!(poll_once(node.truncate(4096)), Some(Err(_)))
+            || !matches!(poll_once(node.bmap(0, 1024)), Some(Err(_)))
+            || node.swap_device().is_some()
+        {
+            return TestResult::Fail("a special inode accepted a data operation");
+        }
+        drop(node);
+        for name in ["data", "alias"] {
+            if !matches!(poll_once(root.unlink(name)), Some(Ok(()))) {
+                return TestResult::Fail("unlink of a special inode failed");
+            }
+        }
+        if !matches!(poll_once(root.syncfs()), Some(Ok(()))) {
+            return TestResult::Fail("syncfs failed");
+        }
+        let after = device.snapshot();
+        if count_used_blocks(&after) != used {
+            return TestResult::Fail("unlinking a special inode freed the block its rdev names");
+        }
+        if after[4 * 1024 + 1] & 0b1000 != 0 {
+            return TestResult::Fail("unlinking a special inode kept its inode");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext2_special_inodes_own_no_blocks);
 
 // ── VFS-layer symlink hardening ────────────────────────────────────────
 // The fast/slow round-trip tests above call `read_symlink_target` directly on
@@ -6047,9 +6798,9 @@ kernel_test_in!("drivers/fs/ext2", smoke_ext2_inode_flags_htree_roundtrip);
 // ── Item 2: RENAME_NOREPLACE ──────────────────────────────────────
 
 fn smoke_ext2_rename_noreplace_dest_exists_rejected() -> TestResult {
-    // Simulate the collision check: inserting the same name twice in a
-    // directory block should return InsertResult::Exists, which
-    // dir_rename translates to InvalidPath.
+    // The block-level collision check: inserting the same name twice in a
+    // directory block returns InsertResult::Exists, which `dir_insert`
+    // reports as EEXIST (`Busy`, `ext4_find_dest_de`).
     use crate::dir::ftype;
     use crate::dir::splice;
 
@@ -6637,6 +7388,233 @@ fn smoke_ext2_icache_one_node_per_inode() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext2_icache_one_node_per_inode);
+
+/// Directory reads take no lock and check afterwards that no change to the
+/// directory overlapped them (`volume/dir_seq.rs`; Linux keeps them apart
+/// with the directory's `i_rwsem`). A read stamp is refused while a change
+/// runs and goes stale once one ran; a change to another directory leaves
+/// it alone. A lookup that finds a change running waits for it on
+/// `inode_update_lock`, which the change holds, then finds the name. The
+/// host harness's `dirrace` scenario races real leaf splits against
+/// lookups and readdir.
+fn smoke_ext4_dir_read_retries_overlapped_changes() -> TestResult {
+    use core::task::{Context, Poll, Waker};
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use crate::testing;
+    use crate::volume::Ext2Volume;
+
+    let device = RamBlockDevice::from_image(512, testing::hard_link_image(b"one inode"));
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let dir = crate::EXT2_ROOT_INO;
+    let Some(stamp) = volume.dir_read_stamp(dir) else {
+        return TestResult::Fail("an idle directory must give a read stamp");
+    };
+    if !volume.dir_read_unchanged(dir, stamp) {
+        return TestResult::Fail("a read no change overlapped must pass its check");
+    }
+    {
+        let _other = volume.dir_change(dir + 1);
+        if volume.dir_read_stamp(dir).is_none() || !volume.dir_read_unchanged(dir, stamp) {
+            return TestResult::Fail(
+                "a change to another directory must not fail this one's reads",
+            );
+        }
+    }
+    {
+        let _change = volume.dir_change(dir);
+        if volume.dir_read_stamp(dir).is_some() {
+            return TestResult::Fail("no read may be stamped while its directory is changing");
+        }
+        if volume.dir_read_unchanged(dir, stamp) {
+            return TestResult::Fail("a read a running change overlapped must fail its check");
+        }
+    }
+    if volume.dir_read_unchanged(dir, stamp) {
+        return TestResult::Fail("a read a finished change overlapped must fail its check");
+    }
+    if volume.dir_read_stamp(dir).is_none() {
+        return TestResult::Fail("a directory must be readable once its change has ended");
+    }
+
+    let root = volume.root();
+    let Some(update) = poll_once(volume.inode_update_lock.lock()) else {
+        return TestResult::Fail("the idle volume's update lock was held");
+    };
+    let change = volume.dir_change(dir);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut lookup = root.lookup_async("data");
+    for _ in 0..4 {
+        if lookup.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail(
+                "a lookup must wait for a running change on inode_update_lock",
+            );
+        }
+    }
+    drop(change);
+    drop(update);
+    let mut found = None;
+    for _ in 0..1000 {
+        if let Poll::Ready(r) = lookup.as_mut().poll(&mut cx) {
+            found = Some(r);
+            break;
+        }
+    }
+    match found {
+        Some(Ok(node)) if node.ino() == u64::from(testing::FILE_INO) => TestResult::Pass,
+        Some(Ok(_)) => TestResult::Fail("the locked lookup found the wrong inode"),
+        Some(Err(_)) => TestResult::Fail("the locked lookup failed"),
+        None => TestResult::Fail("the lookup never finished once the change let go of the lock"),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_dir_read_retries_overlapped_changes
+);
+
+/// Runs `hook` once, before the first read that covers filesystem block
+/// `block` (1 KiB blocks on 512-byte sectors) once it is set.
+struct HookedRam {
+    inner: alloc::sync::Arc<narf_block::ram::RamBlockDevice>,
+    block: u64,
+    hook: narf_lib::sync::IrqSafeSpinLock<Option<alloc::boxed::Box<dyn FnOnce() + Send>>>,
+}
+
+impl core::fmt::Debug for HookedRam {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HookedRam").finish_non_exhaustive()
+    }
+}
+
+impl narf_block::BlockDevice for HookedRam {
+    fn logical_block_size(&self) -> u32 {
+        self.inner.logical_block_size()
+    }
+    fn physical_block_size(&self) -> u32 {
+        self.inner.physical_block_size()
+    }
+    fn capacity_blocks(&self) -> u64 {
+        self.inner.capacity_blocks()
+    }
+    fn supports(&self, feature: narf_block::BlockFeature) -> bool {
+        self.inner.supports(feature)
+    }
+    async fn submit(&self, request: narf_block::BlockRequest) -> narf_block::BlockCompletion {
+        let (first, end) = (request.lba, request.lba + u64::from(request.blocks));
+        if request.op == narf_block::BlockOp::Read
+            && first < self.block * 2 + 2
+            && end > self.block * 2
+        {
+            let hook = self.hook.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        self.inner.submit(request).await
+    }
+    async fn flush(&self) {
+        self.inner.flush().await
+    }
+    async fn discard(&self, range: narf_block::LbaRange) {
+        self.inner.discard(range).await
+    }
+    async fn cancel(&self, tag: u64) -> narf_block::CancelResult {
+        self.inner.cancel(tag).await
+    }
+}
+
+/// A lookup reads the name, then its inode. An unlink that runs in between
+/// leaves it an inode with no links, which is the race and not damage: the
+/// lookup is made again and finds the name gone (Linux keeps the two apart
+/// with the directory's `i_rwsem`). The same inode under a name that stays
+/// is EFSCORRUPTED and recorded.
+fn smoke_ext2_lookup_racing_unlink_is_not_corruption() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsError, FsInstance};
+    // `data` names inode 40, whose slot in group 1's table (block 37) is
+    // already the freed inode the racing unlink leaves.
+    for unlinked in [true, false] {
+        let mut image = build_ext2_image_2group();
+        put_u32(&mut image, 9 * 1024 + 24, 40);
+        put_u16(&mut image, 37 * 1024 + 7 * 128, 0x8000 | 0o644);
+        let device = alloc::sync::Arc::new(HookedRam {
+            inner: RamBlockDevice::from_image(512, image),
+            block: 37,
+            hook: narf_lib::sync::IrqSafeSpinLock::new(None),
+        });
+        let volume = match poll_once(crate::volume::Ext2Volume::mount(
+            device.clone(),
+            narf_lib::id::DomainId::DRIVER_0,
+        )) {
+            Some(Ok(v)) => v,
+            _ => return TestResult::Fail("mount failed"),
+        };
+        let racing = volume.clone();
+        *device.hook.lock() = Some(alloc::boxed::Box::new(move || {
+            let _change = racing.dir_change(crate::EXT2_ROOT_INO);
+            if unlinked {
+                // The entry's inode number goes to 0: the name is unused.
+                let _ = poll_once(racing.write_byte_range(9 * 1024 + 24, &[0; 4]));
+            }
+        }));
+        let found = poll_once(volume.root().lookup_async("data"));
+        if device.hook.lock().is_some() {
+            return TestResult::Fail("the lookup never read the inode");
+        }
+        let recorded = device.inner.snapshot()[1024 + 58] & 0x02 != 0;
+        match (unlinked, found) {
+            (true, Some(Err(FsError::NotFound))) if !recorded => {}
+            (false, Some(Err(FsError::Corrupted))) if recorded => {}
+            (true, _) => {
+                return TestResult::Fail("a lookup racing an unlink was taken for corruption")
+            }
+            (false, _) => {
+                return TestResult::Fail("a name of a deleted inode must be EFSCORRUPTED")
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_lookup_racing_unlink_is_not_corruption
+);
+
+/// `link` of a file whose last name went while it was open is ENOENT
+/// (`vfs_link`), not a new name for an inode about to be released.
+fn smoke_ext2_link_of_an_unlinked_inode_is_enoent() -> TestResult {
+    use narf_filesystem::{FsError, FsInstance};
+    let device = narf_block::ram::RamBlockDevice::from_image(512, build_ext2_image(b"x"));
+    let volume = match poll_once(crate::volume::Ext2Volume::mount(
+        device,
+        narf_lib::id::DomainId::DRIVER_0,
+    )) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let root = volume.root();
+    let file = match poll_once(root.lookup_async("data")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("lookup failed"),
+    };
+    if !matches!(poll_once(root.unlink("data")), Some(Ok(()))) {
+        return TestResult::Fail("unlink failed");
+    }
+    let linked = poll_once(volume.dir_hardlink(crate::EXT2_ROOT_INO, b"again", file.ino() as u32));
+    if linked != Some(Err(FsError::NotFound)) {
+        return TestResult::Fail("an inode with no links was given a new name");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_link_of_an_unlinked_inode_is_enoent
+);
 
 /// `write(2)` updates the cached page in place (Linux
 /// `generic_perform_write` copies into the page-cache folio) and dirties
@@ -7522,6 +8500,15 @@ fn smoke_ext4_zero_range_zeroes_and_keeps_allocation() -> TestResult {
     }
     if file.stat().size != 12 * BS || file.stat().blocks < grown + 2 * sectors {
         return TestResult::Fail("KEEP_SIZE zero range moved i_size or did not allocate");
+    }
+    // Past the largest file size: EFBIG, also where i_size would stay.
+    for mode in [ZERO_RANGE, ZERO_RANGE | KEEP_SIZE, 0, KEEP_SIZE] {
+        if !matches!(
+            poll_once(file.fallocate(mode, 0xFFFF_FFFE * BS, BS)),
+            Some(Err(narf_filesystem::FsError::FileTooLarge))
+        ) {
+            return TestResult::Fail("fallocate past the largest file size must be EFBIG");
+        }
     }
     let mut tail = alloc::vec![0xffu8; 3 * BS as usize];
     if !matches!(poll_once(file.read(9 * BS, &mut tail)), Some(Ok(n)) if n == tail.len())
@@ -8436,8 +9423,10 @@ fn fitrim_fixture() -> Option<(
 )> {
     use narf_block::ram::RamBlockDevice;
     use narf_lib::id::DomainId;
+    let mut image = build_ext2_image(b"page cache");
+    set_free_counts(&mut image, 64, 32);
     let device = alloc::sync::Arc::new(RecordingDiscardBlock {
-        inner: RamBlockDevice::from_image(512, build_ext2_image(b"page cache")),
+        inner: RamBlockDevice::from_image(512, image),
         discards: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
     });
     let volume = poll_once(crate::volume::Ext2Volume::mount(
@@ -8668,6 +9657,21 @@ impl narf_filesystem::IoctlContext for FitrimTestCtx {
     }
 }
 
+/// The caller's capabilities as a test sets them, put back when dropped.
+struct CapableHook(Option<fn(u32) -> bool>);
+
+impl CapableHook {
+    fn set(hook: fn(u32) -> bool) -> Self {
+        Self(narf_filesystem::__test_swap_caller_capable_hook(Some(hook)))
+    }
+}
+
+impl Drop for CapableHook {
+    fn drop(&mut self) {
+        narf_filesystem::__test_swap_caller_capable_hook(self.0);
+    }
+}
+
 /// FITRIM reaches the volume through both ioctl transports: the
 /// directory fd (`DirOps::ioctl_async`, the path `fstrim(8)` uses
 /// on the mount point) and a regular-file fd
@@ -8686,8 +9690,27 @@ fn smoke_ext2_fitrim_ioctl_paths() -> TestResult {
         minlen: 0,
     }
     .encode();
-    // Directory fd.
     let root = volume.root();
+    // Without CAP_SYS_ADMIN both are EPERM, and nothing is discarded.
+    let _hook = CapableHook::set(|_| false);
+    let ctx = FitrimTestCtx {
+        input,
+        output: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+    };
+    let refused = Err(narf_filesystem::FsError::OperationNotPermitted);
+    let by_dir = poll_once(root.ioctl_async(crate::fitrim::FITRIM, 0, &input, 24));
+    let by_file = match poll_once(root.lookup_async("data")) {
+        Some(Ok(file)) => poll_once(file.ioctl_user(crate::fitrim::FITRIM, 0x1000, &ctx)),
+        _ => return TestResult::Fail("lookup of the fitrim fixture file failed"),
+    };
+    if by_dir.map(|r| r.map(|_| 0)) != Some(refused) || by_file != Some(refused) {
+        return TestResult::Fail("FITRIM without CAP_SYS_ADMIN must be EPERM");
+    }
+    if !device.discards.lock().is_empty() {
+        return TestResult::Fail("a refused FITRIM reached the device");
+    }
+    narf_filesystem::__test_swap_caller_capable_hook(Some(|cap| cap == 21));
+    // Directory fd.
     let reply = match poll_once(root.ioctl_async(crate::fitrim::FITRIM, 0, &input, 24)) {
         Some(Ok(reply)) => reply,
         _ => return TestResult::Fail("FITRIM on the root directory fd failed"),
@@ -8733,6 +9756,283 @@ fn smoke_ext2_fitrim_ioctl_paths() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext2_fitrim_ioctl_paths);
+
+/// FITRIM discards only what the bitmaps can vouch for: `noload` leaves a
+/// journal that may hold files they do not show (EROFS, as `ext4_ioctl`
+/// answers), as does one on another device; a `bigalloc` bitmap counts
+/// clusters; and a bitmap that disagrees with its descriptor is damaged.
+/// Nothing is discarded. A group of more blocks than its bitmap has bits is
+/// refused at mount (`ext4_handle_clustersize`).
+fn smoke_ext4_fitrim_refuses_bitmaps_it_cannot_trust() -> TestResult {
+    use crate::superblock::ro_compat;
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsError;
+    let mut bigalloc = build_ext4_extent_image(b"x");
+    put_u32(&mut bigalloc, 1024 + 28, 4); // s_log_cluster_size: 16 KiB
+    put_u32(&mut bigalloc, 1024 + 36, 64 / 16); // s_clusters_per_group
+    put_u32(&mut bigalloc, 1024 + 100, ro_compat::BIGALLOC);
+    let mut journaled = crate::journal_tests::ext3_image(true, 1, 0x8000 | 0o600);
+    let blocks = journaled.len() as u32 / 1024;
+    set_free_counts(&mut journaled, blocks, 32);
+    let mut external = journaled.clone();
+    put_u32(&mut external, 1024 + 224, 0); // s_journal_inum
+    let mut damaged = build_ext2_image(b"x");
+    set_free_counts(&mut damaged, 64, 32);
+    damaged[3 * 1024..4 * 1024].fill(0);
+    let mut oversized = damaged.clone();
+    oversized.resize(9000 * 1024, 0);
+    put_u32(&mut oversized, 1024 + 4, 9000); // s_blocks_count
+    put_u32(&mut oversized, 1024 + 32, 16384); // s_blocks_per_group
+    if !matches!(
+        poll_once(crate::volume::Ext2Volume::mount(
+            RamBlockDevice::from_image(512, oversized),
+            narf_lib::id::DomainId::DRIVER_0,
+        )),
+        Some(Err(FsError::InvalidData))
+    ) {
+        return TestResult::Fail("a group larger than its bitmap must not mount");
+    }
+    let cases = [
+        (journaled.clone(), true, Err(FsError::ReadOnly)),
+        (external, false, Err(FsError::ReadOnly)),
+        (damaged, false, Err(FsError::Corrupted)),
+        (bigalloc, false, Err(FsError::Unsupported)),
+        // The same filesystem with its journal loaded is trimmed.
+        (journaled, false, Ok(())),
+    ];
+    for (image, noload, want) in cases {
+        let device = alloc::sync::Arc::new(RecordingDiscardBlock {
+            inner: RamBlockDevice::from_image(512, image),
+            discards: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+        });
+        let volume = match poll_once(crate::volume::Ext2Volume::mount_with_options(
+            device.clone(),
+            narf_lib::id::DomainId::DRIVER_0,
+            true,
+            noload,
+            Default::default(),
+        )) {
+            Some(Ok(volume)) => volume,
+            _ => return TestResult::Fail("read-only mount failed"),
+        };
+        let got = poll_once(volume.fitrim(0, u64::MAX, 0));
+        if got.map(|r| r.map(|_| ())) != Some(want) {
+            return TestResult::Fail("fitrim gave the wrong answer for its bitmaps");
+        }
+        if device.discards.lock().is_empty() != want.is_err() {
+            return TestResult::Fail("a refused fitrim must discard nothing");
+        }
+        // Once the journal aborts, what it had not committed is free in the
+        // bitmaps and not on disk.
+        if want.is_ok() {
+            device.discards.lock().clear();
+            let writable = poll_once(volume.remount_read_write());
+            volume.journal_abort();
+            if writable != Some(Ok(()))
+                || poll_once(volume.fitrim(0, u64::MAX, 0)) != Some(Err(FsError::ReadOnly))
+                || !device.discards.lock().is_empty()
+            {
+                return TestResult::Fail("fitrim trusted the bitmaps of an aborted journal");
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_fitrim_refuses_bitmaps_it_cannot_trust
+);
+
+/// #3590: the bitmap checksum covers `s_blocks_per_group / 8` bytes
+/// (floor, as Linux `ext4_block_bitmap_csum_set` and e2fsprogs hash
+/// it), not the ceil. A crafted 63-blocks-per-group volume signed the
+/// Linux way allocates; hashing the eighth byte too would fail the
+/// checksum and quarantine the only group.
+fn smoke_ext4_bitmap_csum_length_is_floor() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_lib::id::DomainId;
+    let mut img = build_ext4_extent_image(b"x");
+    if sign_ext4_metadata_csum_fixture(&mut img).is_err() {
+        return TestResult::Fail("could not sign the metadata_csum fixture");
+    }
+    // 63 blocks per group: the checksum covers 7 bitmap bytes.
+    put_u32(&mut img, 1024 + 32, 63);
+    let sb = match Superblock::parse(&img[1024..2048]) {
+        Some(sb) => sb,
+        None => return TestResult::Fail("crafted superblock did not parse"),
+    };
+    let bitmap = img[3 * 1024..3 * 1024 + 7].to_vec();
+    if write_bitmap_checksum(&sb, &mut img[2 * 1024..2 * 1024 + 32], &bitmap, false).is_none()
+        || write_group_desc_checksum(&sb, 0, &mut img[2 * 1024..2 * 1024 + 32]).is_none()
+        || write_superblock_checksum(&sb, &mut img[1024..2048]).is_none()
+    {
+        return TestResult::Fail("could not re-sign the 63-per-group fixture");
+    }
+    let device = RamBlockDevice::from_image(512, img);
+    let volume = match poll_once(crate::volume::Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("63-blocks-per-group volume did not mount"),
+    };
+    // First free bit is 11, absolute block 12.
+    if poll_once(volume.alloc_block()) != Some(Ok(12)) {
+        return TestResult::Fail("allocation refused a Linux-signed bitmap checksum");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_bitmap_csum_length_is_floor);
+
+/// #3590: FITRIM on a `BLOCK_UNINIT` group trims the computed bitmap
+/// (`ext4_init_block_bitmap`, as Linux `ext4_read_block_bitmap` gives
+/// `ext4_trim_fs`), not the unwritten on-disk bytes — and writes no
+/// metadata doing it, so the flag and the garbage bitmap survive.
+fn smoke_ext4_fitrim_block_uninit_group() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_lib::id::DomainId;
+    let mut img = build_ext4_extent_image(b"x");
+    if sign_ext4_metadata_csum_fixture(&mut img).is_err() {
+        return TestResult::Fail("could not sign the metadata_csum fixture");
+    }
+    // Group 0 holds blocks 1..=63; the computed bitmap marks the base
+    // metadata (bits 0,1), both bitmaps (2,3) and the inode table
+    // (4..=7) used, leaving 55 free. Say so, set BLOCK_UNINIT, and
+    // leave the on-disk bitmap all-ones garbage.
+    put_u16(&mut img, 2 * 1024 + 12, 55);
+    put_u16(&mut img, 2 * 1024 + 18, super::group_desc::BG_BLOCK_UNINIT);
+    img[3 * 1024..4 * 1024].fill(0xff);
+    let sb = match Superblock::parse(&img[1024..2048]) {
+        Some(sb) => sb,
+        None => return TestResult::Fail("fixture superblock did not parse"),
+    };
+    if write_group_desc_checksum(&sb, 0, &mut img[2 * 1024..2 * 1024 + 32]).is_none() {
+        return TestResult::Fail("could not re-sign the group descriptor");
+    }
+    let device = alloc::sync::Arc::new(RecordingDiscardBlock {
+        inner: RamBlockDevice::from_image(512, img),
+        discards: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+    });
+    let volume = match poll_once(crate::volume::Ext2Volume::mount(
+        device.clone(),
+        DomainId::DRIVER_0,
+    )) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("BLOCK_UNINIT volume did not mount"),
+    };
+    let fs_bytes = volume.superblock.total_blocks() * volume.block_size() as u64;
+    if poll_once(volume.fitrim(0, fs_bytes, 0)) != Some(Ok(55 * 1024)) {
+        return TestResult::Fail("FITRIM did not trim the computed uninit bitmap");
+    }
+    // Free blocks are 9..=63, in 512-byte device LBAs 18..=127.
+    if !discards_cover(&device.discards.lock(), 18, 110) {
+        return TestResult::Fail("FITRIM discards do not cover the uninit free run");
+    }
+    drop(volume);
+    let after = device.inner.snapshot();
+    if after[3 * 1024..4 * 1024].iter().any(|&b| b != 0xff)
+        || u16::from_le_bytes([after[2 * 1024 + 18], after[2 * 1024 + 19]])
+            & super::group_desc::BG_BLOCK_UNINIT
+            == 0
+    {
+        return TestResult::Fail("FITRIM wrote metadata for an uninit group");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_fitrim_block_uninit_group);
+
+/// #3590: a free-count clamp is recorded, not silent. With
+/// `s_free_blocks_count` stale at zero the allocation still proceeds
+/// on the authoritative bitmap and the count stays clamped at zero,
+/// but the clean unmount leaves `EXT2_ERROR_FS` set for e2fsck.
+fn smoke_ext4_free_count_drift_is_recorded() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_lib::id::DomainId;
+    let mut img = clean_ext4_extent_image(b"x");
+    put_u32(&mut img, 1024 + 12, 0); // s_free_blocks_count, stale
+    let device = RamBlockDevice::from_image(512, img);
+    let volume = match poll_once(crate::volume::Ext2Volume::mount(
+        device.clone(),
+        DomainId::DRIVER_0,
+    )) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("stale-counter volume did not mount"),
+    };
+    if !matches!(poll_once(volume.alloc_block()), Some(Ok(_))) {
+        return TestResult::Fail("allocation on a stale zero counter was refused");
+    }
+    if !matches!(poll_once(volume.remount_read_only()), Some(Ok(()))) {
+        return TestResult::Fail("remount read-only failed");
+    }
+    drop(volume);
+    let after = device.snapshot();
+    let free = u32::from_le_bytes([
+        after[1024 + 12],
+        after[1024 + 13],
+        after[1024 + 14],
+        after[1024 + 15],
+    ]);
+    if free != 0 {
+        return TestResult::Fail("clamped free count did not stay at zero");
+    }
+    if sb_on(&device).state & super::superblock::EXT2_ERROR_FS == 0 {
+        return TestResult::Fail("free-count drift was absorbed silently");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_free_count_drift_is_recorded);
+
+/// #3590: `xattr_store` stores `i_blocks` through
+/// `ext4_inode_blocks_set` (low half, high half, `EXT4_HUGE_FILE_FL`)
+/// like the `write_inode` funnel, instead of the low half alone over
+/// the raw slot's stale high half and flag. An inode counting in
+/// filesystem blocks under the flag comes back counting sectors with
+/// the flag clear and the high half rewritten, xattr block included.
+fn smoke_ext4_xattr_store_encodes_i_blocks_huge_file() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    const DATA_INODE: usize = 5 * 1024 + 11 * 128;
+    let mut img = build_ext2_image(b"data");
+    put_u32(
+        &mut img,
+        1024 + 100,
+        super::superblock::ro_compat::HUGE_FILE,
+    );
+    // i_blocks = (1 << 32) | 2 filesystem blocks under HUGE_FILE_FL:
+    // ((1 << 32) + 2) << 1 sectors at 1 KiB blocks. The xattr block
+    // adds 2 sectors, so the stored count is (2 << 32) | 6 sectors,
+    // flag clear.
+    put_u32(&mut img, DATA_INODE + 28, 2);
+    put_u16(&mut img, DATA_INODE + 116, 1);
+    put_u32(&mut img, DATA_INODE + 32, super::inode::I_FLAGS_HUGE_FILE);
+    let device = RamBlockDevice::from_image(512, img);
+    let (volume, file) = match mount_ext4_data(device.clone()) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    if !matches!(poll_once(file.set_xattr("user.k", b"v", 0)), Some(Ok(()))) {
+        return TestResult::Fail("setxattr on a huge-file inode failed");
+    }
+    drop((file, volume));
+    let after = device.snapshot();
+    let lo = u32::from_le_bytes([
+        after[DATA_INODE + 28],
+        after[DATA_INODE + 29],
+        after[DATA_INODE + 30],
+        after[DATA_INODE + 31],
+    ]);
+    let high = u16::from_le_bytes([after[DATA_INODE + 116], after[DATA_INODE + 117]]);
+    let flags = u32::from_le_bytes([
+        after[DATA_INODE + 32],
+        after[DATA_INODE + 33],
+        after[DATA_INODE + 34],
+        after[DATA_INODE + 35],
+    ]);
+    if lo != 6 || high != 2 || flags & super::inode::I_FLAGS_HUGE_FILE != 0 {
+        return TestResult::Fail("xattr_store left a stale i_blocks high half or flag");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_xattr_store_encodes_i_blocks_huge_file
+);
 
 // ── Superblock lifecycle and the write gate (`volume::sb_state`) ─────
 
@@ -8960,6 +10260,181 @@ fn smoke_ext4_rw_mount_marks_dirty_and_remount_ro_clean() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext4_rw_mount_marks_dirty_and_remount_ro_clean
+);
+
+/// A RAM disk whose writes and flushes, once `delay` is set, pend a
+/// few polls before completing — a device whose completion arrives by
+/// interrupt, not synchronously in the poll that submitted it.
+struct SlowRam {
+    inner: alloc::sync::Arc<narf_block::ram::RamBlockDevice>,
+    delay: core::sync::atomic::AtomicBool,
+    pends: core::sync::atomic::AtomicUsize,
+}
+
+impl SlowRam {
+    async fn pend(&self) {
+        use core::sync::atomic::Ordering;
+        if !self.delay.load(Ordering::Acquire) {
+            return;
+        }
+        for _ in 0..3 {
+            let mut done = false;
+            core::future::poll_fn(|cx| {
+                if done {
+                    core::task::Poll::Ready(())
+                } else {
+                    done = true;
+                    self.pends.fetch_add(1, Ordering::AcqRel);
+                    cx.waker().wake_by_ref();
+                    core::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+    }
+}
+
+impl narf_block::BlockDevice for SlowRam {
+    fn logical_block_size(&self) -> u32 {
+        narf_block::BlockDevice::logical_block_size(&*self.inner)
+    }
+    fn physical_block_size(&self) -> u32 {
+        narf_block::BlockDevice::physical_block_size(&*self.inner)
+    }
+    fn capacity_blocks(&self) -> u64 {
+        narf_block::BlockDevice::capacity_blocks(&*self.inner)
+    }
+    fn supports(&self, f: narf_block::BlockFeature) -> bool {
+        narf_block::BlockDevice::supports(&*self.inner, f)
+    }
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    async fn submit(&self, req: narf_block::BlockRequest) -> narf_block::BlockCompletion {
+        if matches!(req.op, narf_block::BlockOp::Write { .. }) {
+            self.pend().await;
+        }
+        narf_block::BlockDevice::submit(&*self.inner, req).await
+    }
+    async fn flush(&self) {
+        self.pend().await;
+        narf_block::BlockDevice::flush(&*self.inner).await;
+    }
+    async fn discard(&self, r: narf_block::LbaRange) {
+        narf_block::BlockDevice::discard(&*self.inner, r).await;
+    }
+    async fn cancel(&self, tag: u64) -> narf_block::CancelResult {
+        narf_block::BlockDevice::cancel(&*self.inner, tag).await
+    }
+}
+
+/// The last reference dropping drives the flush and `mark_clean` to
+/// completion even when they pend: polling the future once and
+/// abandoning it mid-commit left `RECOVER` set, so the next boot
+/// recovered the journal after an orderly unmount.
+fn smoke_ext4_drop_drives_pending_mark_clean_to_completion() -> TestResult {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use narf_block::ram::RamBlockDevice;
+    use narf_lib::id::DomainId;
+
+    use crate::superblock::incompat;
+    use crate::volume::Ext2Volume;
+
+    let mut image = crate::journal_tests::ext3_image(false, 1, 0x8000 | 0o600);
+    crate::journal_tests::empty_log(&mut image);
+    let ram = RamBlockDevice::from_image(512, image);
+    let device = Arc::new(SlowRam {
+        inner: ram.clone(),
+        delay: AtomicBool::new(false),
+        pends: AtomicUsize::new(0),
+    });
+    let volume = match poll_once(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("journaled mount failed"),
+    };
+    if volume.is_read_only() {
+        return TestResult::Fail("the fixture must mount read-write");
+    }
+    let recover = |ram: &RamBlockDevice| {
+        let img = ram.snapshot();
+        u32::from_le_bytes(img[1024 + 96..1024 + 100].try_into().unwrap()) & incompat::RECOVER != 0
+    };
+    if !recover(&ram) {
+        return TestResult::Fail("a journaled read-write mount must set RECOVER");
+    }
+    // From here every write and flush pends before completing, as an
+    // interrupt-driven device's do. The drop must wait them out.
+    device.delay.store(true, Ordering::Release);
+    drop(volume);
+    if device.pends.load(Ordering::Acquire) == 0 {
+        return TestResult::Fail("the fixture device never pended; the test proves nothing");
+    }
+    if recover(&ram) {
+        return TestResult::Fail("Drop abandoned the pending mark_clean; RECOVER stayed set");
+    }
+    let img = ram.snapshot();
+    let jsb = &img[16 * 1024..16 * 1024 + 1024];
+    if u32::from_be_bytes(jsb[0x1C..0x20].try_into().unwrap()) != 0 {
+        return TestResult::Fail("the clean unmount must leave the log empty");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_drop_drives_pending_mark_clean_to_completion
+);
+
+/// `s_mount_state` semantics: a filesystem mounted with `EXT4_VALID_FS`
+/// clear (unchecked) keeps it clear after a clean unmount, while
+/// `RECOVER` is cleared — journal replay does not revalidate the
+/// filesystem, and Linux restores the mount-time state verbatim
+/// (`ext4_put_super`), so e2fsck is still recommended.
+fn smoke_ext4_unchecked_mount_state_survives_clean_unmount() -> TestResult {
+    use narf_block::disk_policy::{self, DiskPolicy};
+    use narf_block::ram::RamBlockDevice;
+    use narf_lib::id::DomainId;
+
+    use crate::superblock::{incompat, EXT2_VALID_FS};
+    use crate::volume::Ext2Volume;
+
+    let mut image = crate::journal_tests::ext3_image(false, 1, 0x8000 | 0o600);
+    crate::journal_tests::empty_log(&mut image);
+    // s_state: unchecked.
+    put_u16(&mut image, 1024 + 0x3a, 0);
+    // Linux mounts an unchecked filesystem read-write with a warning;
+    // the root-rw gate would refuse it, so name the default profile.
+    disk_policy::__set_policy_for_test(Some(DiskPolicy::All));
+    let device = RamBlockDevice::from_image(512, image);
+    let volume = poll_once(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0));
+    let read_only = match &volume {
+        Some(Ok(v)) => Some(v.is_read_only()),
+        _ => None,
+    };
+    drop(volume);
+    disk_policy::__set_policy_for_test(None);
+    let Some(read_only) = read_only else {
+        return TestResult::Fail("unchecked journaled mount failed");
+    };
+    if read_only {
+        return TestResult::Fail("an unchecked filesystem must mount read-write by default");
+    }
+    let img = device.snapshot();
+    let incompat_bits = u32::from_le_bytes(img[1024 + 96..1024 + 100].try_into().unwrap());
+    if incompat_bits & incompat::RECOVER != 0 {
+        return TestResult::Fail("the clean unmount must clear RECOVER");
+    }
+    if sb_on(&device).state & EXT2_VALID_FS != 0 {
+        return TestResult::Fail(
+            "a clean unmount must not revalidate an unchecked filesystem (s_mount_state)",
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_unchecked_mount_state_survives_clean_unmount
 );
 
 fn smoke_ext4_fs_error_records_and_root_rw_stops_writing() -> TestResult {
@@ -9351,9 +10826,10 @@ fn smoke_ext4_extent_grow_enospc_frees_the_data_block() -> TestResult {
     use narf_block::ram::RamBlockDevice;
     use narf_filesystem::FsError;
     let mut image = clean_ext4_extent_image(b"x");
-    // Four free blocks (60..=63): three take the root to its four extents,
-    // the fourth is the data block of the write that cannot grow the tree.
-    for bit in 11..59usize {
+    // Five free blocks (59..=63): three take the root to its four extents,
+    // the fourth is the data block of the write that cannot grow the tree,
+    // and an ordinary allocation leaves the fifth (2% of 64 blocks).
+    for bit in 11..58usize {
         image[3 * 1024 + bit / 8] |= 1 << (bit % 8);
     }
     set_free_counts(&mut image, 64, 32);
@@ -9412,6 +10888,233 @@ fn smoke_ext4_extent_grow_enospc_frees_the_data_block() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext4_extent_grow_enospc_frees_the_data_block
+);
+
+/// The extent fixture grown to 2048 blocks of 1 KiB, of which an ordinary
+/// allocation leaves 2% (40) free.
+fn roomy_ext4_extent_image() -> Vec<u8> {
+    const TOTAL: u32 = 2048;
+    let mut image = clean_ext4_extent_image(b"x");
+    image.resize(TOTAL as usize * 1024, 0);
+    put_u32(&mut image, 1024 + 4, TOTAL);
+    put_u32(&mut image, 1024 + 32, 8192); // s_blocks_per_group
+                                          // The bits past the end of the volume.
+    for bit in TOTAL as usize - 1..8192 {
+        image[3 * 1024 + bit / 8] |= 1 << (bit % 8);
+    }
+    set_free_counts(&mut image, TOTAL, 32);
+    image
+}
+
+/// Writing into space `fallocate` gave a file does not fail for want of
+/// space. On a volume that is full for everyone else the writes split the
+/// unwritten extent with tree blocks from the reserve (`s_resv_clusters`),
+/// and a full leaf splits in half, so the tree stays small in any order.
+fn smoke_ext4_write_into_fallocated_space_on_a_full_volume() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsError, FsInstance};
+    const BS: u64 = 1024;
+    const N: u64 = 800;
+    let device = RamBlockDevice::from_image(512, roomy_ext4_extent_image());
+    let (volume, file) = match mount_ext4_data(device.clone()) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    if !matches!(poll_once(file.fallocate(0, 0, N * BS)), Some(Ok(()))) {
+        return TestResult::Fail("fallocate failed");
+    }
+    let Some(Ok(filler)) = poll_once(volume.root().create("filler")) else {
+        return TestResult::Fail("create failed");
+    };
+    let mut at = 0;
+    loop {
+        match poll_once(filler.write(at, &[7; 1024])) {
+            Some(Ok(1024)) => at += BS,
+            Some(Err(FsError::NoSpace)) => break,
+            _ => return TestResult::Fail("filling the volume failed"),
+        }
+    }
+    match poll_once(volume.statfs()) {
+        Some(Ok(fs)) if fs.blocks_available == 0 && fs.blocks_free == 40 => {}
+        _ => return TestResult::Fail("an ordinary writer must leave the reserve"),
+    }
+    // Every other block, all over the file.
+    for i in 0..N / 2 {
+        let block = (i * 37 % (N / 2)) * 2 + 1;
+        let data = [block as u8 | 1; 1024];
+        if !matches!(poll_once(file.write(block * BS, &data)), Some(Ok(1024))) {
+            return TestResult::Fail("a write into fallocated space failed");
+        }
+    }
+    // 801 extents at 84 a leaf, every leaf at least half full.
+    let tree = file.stat().blocks / 2 - N;
+    if !(11..=21).contains(&tree) {
+        return TestResult::Fail("the extent tree is larger than its extents need");
+    }
+    if poll_once(filler.write(at, b"x")) != Some(Err(FsError::NoSpace)) {
+        return TestResult::Fail("an ordinary write took the reserve");
+    }
+    if !matches!(poll_once(volume.root().syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("sync failed");
+    }
+    drop((file, filler, volume));
+    let (_volume, file) = match mount_ext4_data(device) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let mut got = [0u8; 1024];
+    // Block 0 is the fixture's own.
+    for block in 1..N {
+        let want = if block % 2 == 1 { block as u8 | 1 } else { 0 };
+        if !matches!(poll_once(file.read(block * BS, &mut got)), Some(Ok(1024)))
+            || got.iter().any(|&b| b != want)
+        {
+            return TestResult::Fail("the file reads back wrong");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_write_into_fallocated_space_on_a_full_volume
+);
+
+/// A page read in while a write splits the leaf that maps it does not take
+/// the extents that moved for holes.
+fn smoke_ext4_page_read_during_a_leaf_split() -> TestResult {
+    use crate::volume::Ext2Volume;
+    use core::sync::atomic::Ordering;
+    use core::task::{Context, Poll};
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+    const PAGE: u64 = 4096;
+    let device = GatedCountingBlock::new(roomy_ext4_extent_image());
+    let mount = || match poll_once(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0)) {
+        Some(Ok(volume)) => match poll_once(volume.root().lookup_async("data")) {
+            Some(Ok(file)) => Some((volume, file)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some((volume, file)) = mount() else {
+        return TestResult::Fail("mount failed");
+    };
+    if !matches!(poll_once(file.fallocate(0, 0, 50 * PAGE)), Some(Ok(()))) {
+        return TestResult::Fail("fallocate failed");
+    }
+    // About 82 extents, in a leaf that holds 84. A page adds two more.
+    for block in (1..82u64).step_by(2) {
+        if !matches!(
+            poll_once(file.write(block * 1024, &[5; 1024])),
+            Some(Ok(1024))
+        ) {
+            return TestResult::Fail("write failed");
+        }
+    }
+    if !matches!(poll_once(volume.root().syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("sync failed");
+    }
+    drop((file, volume));
+    let Some((volume, file)) = mount() else {
+        return TestResult::Fail("remount failed");
+    };
+    // The leaf is in the cache for the read below.
+    if !matches!(poll_once(file.read(0, &mut [0])), Some(Ok(1))) {
+        return TestResult::Fail("read failed");
+    }
+    // Blocks 60..64: hole, data, hole, data. The first read waits.
+    let mut got = [0u8; 4096];
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    device.held.store(true, Ordering::Release);
+    {
+        let mut read = file.read(15 * PAGE, &mut got);
+        if read.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("the read did not wait for the device");
+        }
+        // It goes on only when it is polled again.
+        device.held.store(false, Ordering::Release);
+        let blocks = file.stat().blocks;
+        for page in [30, 32, 34] {
+            if !matches!(
+                poll_once(file.write(page * PAGE, &[6; 4096])),
+                Some(Ok(4096))
+            ) {
+                return TestResult::Fail("write failed");
+            }
+        }
+        if file.stat().blocks == blocks {
+            return TestResult::Fail("the writes were to split the leaf");
+        }
+        if !matches!(read.as_mut().poll(&mut cx), Poll::Ready(Ok(4096))) {
+            return TestResult::Fail("the read did not finish");
+        }
+    }
+    if got[1024..2048] != [5; 1024] || got[3072..] != [5; 1024] {
+        return TestResult::Fail("the page has zeros in place of data");
+    }
+    drop((file, volume));
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_page_read_during_a_leaf_split);
+
+/// A block that becomes written joins the written extents next to it
+/// (`ext4_ext_try_to_merge`): fallocated space written once, forwards,
+/// backwards or odd blocks first, ends as one extent in the inode.
+fn smoke_ext4_written_blocks_merge_into_one_extent() -> TestResult {
+    use crate::extent::{ExtentHeader, ExtentLeaf};
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    const N: u64 = 100;
+    type Order = fn(u64) -> u64;
+    let orders: [(&str, Order); 3] = [
+        ("written forwards, the extents do not merge", |i| i),
+        ("written backwards, the extents do not merge", |i| N - 1 - i),
+        ("written with gaps, the extents do not merge", |i| {
+            // 1, 0, 3, 2, ...
+            i ^ 1
+        }),
+    ];
+    for (what, order) in orders {
+        let device = RamBlockDevice::from_image(512, roomy_ext4_extent_image());
+        let (volume, _data) = match mount_ext4_data(device) {
+            Ok(v) => v,
+            Err(e) => return TestResult::Fail(e),
+        };
+        let Some(Ok(file)) = poll_once(volume.root().create("f")) else {
+            return TestResult::Fail("create failed");
+        };
+        if !matches!(poll_once(file.fallocate(0, 0, N * 1024)), Some(Ok(()))) {
+            return TestResult::Fail("fallocate failed");
+        }
+        for i in 0..N {
+            if !matches!(
+                poll_once(file.write(order(i) * 1024, &[3; 1024])),
+                Some(Ok(1024))
+            ) {
+                return TestResult::Fail("write failed");
+            }
+        }
+        if !matches!(poll_once(file.fsync(false)), Some(Ok(()))) {
+            return TestResult::Fail("fsync failed");
+        }
+        let inode = match poll_once(volume.read_inode(file.ino() as u32)) {
+            Some(Ok(inode)) => inode,
+            _ => return TestResult::Fail("could not read the inode"),
+        };
+        let root: Vec<u8> = inode.block.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let one = ExtentHeader::parse(&root).is_some_and(|h| h.is_leaf() && h.entries == 1)
+            && ExtentLeaf::parse(&root[12..24])
+                .is_some_and(|e| u64::from(e.len) == N && !e.is_uninitialized);
+        if !one {
+            return TestResult::Fail(what);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_written_blocks_merge_into_one_extent
 );
 
 /// The namespace keeps Linux's no-journal-safe shapes and link limits.
@@ -10639,3 +12342,5 @@ kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext4_extent_read_checks_the_tail_checksum
 );
+
+mod fscrypt;

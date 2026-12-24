@@ -465,14 +465,20 @@ pub unsafe fn scalar_copy_backward(dst: *mut u8, src: *const u8, len: usize) {
         while i >= 32 {
             i -= 32;
             for j in [24usize, 16, 8, 0] {
-                let v = src.add(i + j).cast::<u64>().read_volatile();
-                dst.add(i + j).cast::<u64>().write_volatile(v);
+                // Unaligned, not volatile: memmove pointers carry no
+                // alignment guarantee (kexec-guest 50403654387 panicked
+                // on write_volatile alignment in acpi-scan). The fence
+                // keeps the load-before-store order volatile pinned.
+                let v = src.add(i + j).cast::<u64>().read_unaligned();
+                dst.add(i + j).cast::<u64>().write_unaligned(v);
+                core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
             }
         }
         while i >= 8 {
             i -= 8;
-            let v = src.add(i).cast::<u64>().read_volatile();
-            dst.add(i).cast::<u64>().write_volatile(v);
+            let v = src.add(i).cast::<u64>().read_unaligned();
+            dst.add(i).cast::<u64>().write_unaligned(v);
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         }
         while i > 0 {
             i -= 1;
@@ -527,8 +533,11 @@ pub unsafe fn scalar_copy_forward(dst: *mut u8, src: *const u8, len: usize) {
         } else {
             let mut i = 0;
             while i + 8 <= len {
-                let v = src.add(i).cast::<u64>().read_volatile();
-                dst.add(i).cast::<u64>().write_volatile(v);
+                // See scalar_copy_backward: unaligned + fence, not
+                // volatile (no alignment guarantee on memmove).
+                let v = src.add(i).cast::<u64>().read_unaligned();
+                dst.add(i).cast::<u64>().write_unaligned(v);
+                core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
                 i += 8;
             }
             while i < len {

@@ -166,6 +166,49 @@ kernel_test_in!(
     navi48_transfer_quiesce_retains_inflight_until_reset_proof
 );
 
+/// Quiescing records the clears that finished in the old generation, so the
+/// reset gives up only those that did not.
+fn navi48_quiesce_keeps_finished_clears_complete() -> TestResult {
+    use narf_filesystem::DrmFence;
+    let progress = Arc::new(AtomicU64::new(1));
+    let seen = progress.clone();
+    let clearer = VramClearer::new(Arc::new(move || {
+        let value = seen.load(Ordering::Acquire);
+        (value != u64::MAX).then_some(value as u32)
+    }));
+    let request = |seq: u64| {
+        let fence = Arc::new(ClearFence::new(clearer.0.progress.clone()));
+        fence.seq.store(seq, Ordering::Release);
+        clearer.0.state.lock().inflight.push_back(Clear {
+            work: Work::Fill {
+                address: 0x1000,
+                bytes: 4096,
+            },
+            fence: fence.clone(),
+            _held: None,
+        });
+        fence
+    };
+    let finished = request(1);
+    let skipped = request(2);
+    clearer.collect_finished();
+    // The generation's progress ends with it.
+    progress.store(u64::MAX, Ordering::Release);
+    assert_eq!(finished.status(), 1);
+    assert_eq!(skipped.status(), 0);
+    // SAFETY: this model never submitted hardware work; represent the
+    // successful full-reset proof.
+    let retired = unsafe { clearer.0.state.lock().retire_after_reset() };
+    drop(retired);
+    assert_eq!(finished.status(), 1);
+    assert_eq!(skipped.status(), -19);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi48-transfer",
+    navi48_quiesce_keeps_finished_clears_complete
+);
+
 fn navi48_transfer_queued_copy_retains_stage_until_proven_retirement() -> TestResult {
     use crate::amdgpu_gem::GemState;
     use crate::amdgpu_uapi as u;

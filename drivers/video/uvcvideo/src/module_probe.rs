@@ -31,13 +31,24 @@
 //!    the shared [`FrameReassembler`]; each whole frame goes to the node.
 //! 5. **STREAMOFF** cancels the posted transfers, drains them and selects
 //!    alternate setting 0 before it answers.
+//! 6. **controls**: the kernel builds the node's V4L2 control list itself,
+//!    as it does the format table, and sends each Processing Unit / Camera
+//!    Terminal class request it needs through the node's control relay
+//!    (`narf_usb_video_ctrl_request`). This module only carries a request
+//!    to its VideoControl interface and answers with the result
+//!    (`narf_usb_video_ctrl_done`), between its own EP0 requests, so
+//!    brightness and the other controls work while streaming as they do
+//!    built in.
 //!
 //! Everything runs from completion callbacks and a 1 ms poller in the
 //! module's own domain; nothing blocks.
 //!
-//! Not forwarded yet (built-in only): V4L2 controls, `S_PARM` frame
-//! intervals (the default interval of the chosen frame is used), still
-//! images and the VideoControl status endpoint.
+//! STREAMON requests the frame interval the application chose with
+//! `VIDIOC_S_PARM` (`narf_usb_video_interval`), snapped to what the frame
+//! supports.
+//!
+//! Not forwarded yet (built-in only too): still images and the
+//! VideoControl status endpoint.
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -74,6 +85,10 @@ const RT_CLASS_INTERFACE_IN: u8 = 0xA1;
 /// `narf_usb_video_request` operations.
 const VIDEO_OP_START: u32 = 1;
 const VIDEO_OP_STOP: u32 = 2;
+
+/// Largest control payload the relay carries (UVC standard controls are at
+/// most 4 bytes; GET_LEN answers 2).
+const CTRL_MAX: usize = 8;
 
 /// Largest configuration descriptor the datapath hands out
 /// (`narf_bus::module_usb::MAX_CONFIG_DESCRIPTOR`).
@@ -145,6 +160,16 @@ unsafe extern "C" {
     fn narf_usb_video_request(dev: u64, node: u32, out: *mut u32) -> i32;
     fn narf_usb_video_done(dev: u64, node: u32, seq: u32, status: i32) -> i32;
     fn narf_usb_video_frame(dev: u64, node: u32, data: *const u8, len: usize) -> i32;
+    fn narf_usb_video_interval(dev: u64, node: u32, out: *mut u32) -> i32;
+    fn narf_usb_video_ctrl_request(dev: u64, node: u32, out: *mut u32) -> i32;
+    fn narf_usb_video_ctrl_done(
+        dev: u64,
+        node: u32,
+        seq: u32,
+        status: i32,
+        data: *const u8,
+        len: usize,
+    ) -> i32;
 }
 
 // ── USB requests ────────────────────────────────────────────────────────
@@ -275,6 +300,7 @@ enum Phase {
 #[derive(Debug)]
 struct State {
     phase: Phase,
+    vc_iface: u8,
     vs_iface: u8,
     bcd_uvc: u16,
     clock_frequency: u32,
@@ -296,6 +322,11 @@ struct State {
     tds: VecDeque<u64>,
     reassembler: FrameReassembler,
     stream_errors: u32,
+    /// The relayed control request in flight (0 when none), its sequence
+    /// number, and its IN length (0 for SET_CUR).
+    ctrl_urb: u64,
+    ctrl_seq: u32,
+    ctrl_in: usize,
 }
 
 #[derive(Debug)]
@@ -329,6 +360,100 @@ impl Device {
             Phase::Drain => self.drain(&mut state),
             Phase::Park => self.park_done(&mut state),
             Phase::Failed => {}
+        }
+        if !matches!(state.phase, Phase::SetConfig | Phase::Failed) {
+            self.control(&mut state);
+        }
+    }
+
+    /// Carry the node's control requests: finish the one in flight, or
+    /// take up a new one while no other EP0 request of ours is pending.
+    fn control(&self, state: &mut State) {
+        let Some(node) = state.node else {
+            return;
+        };
+        if state.ctrl_urb != 0 {
+            let mut buf = [0u8; CTRL_MAX];
+            let in_len = state.ctrl_in;
+            let Some(result) = collect(self.token, state.ctrl_urb, &mut buf[..in_len]) else {
+                return;
+            };
+            state.ctrl_urb = 0;
+            let (status, len) = match result {
+                Ok(n) => (0, n),
+                Err(error) => (error, 0),
+            };
+            // SAFETY: `buf` names `len` readable bytes; a stale `seq` is
+            // refused harmlessly.
+            let _ = unsafe {
+                narf_usb_video_ctrl_done(
+                    self.token,
+                    node,
+                    state.ctrl_seq,
+                    status,
+                    buf.as_ptr(),
+                    len,
+                )
+            };
+            return;
+        }
+        // New requests only between our own EP0 requests: the default
+        // pipe takes one transfer at a time.
+        if state.setup_urb != 0 || !matches!(state.phase, Phase::Idle | Phase::Streaming) {
+            return;
+        }
+        let mut words = [0u32; 6];
+        // SAFETY: `words` is six writable, aligned `u32`s.
+        let rc = unsafe { narf_usb_video_ctrl_request(self.token, node, words.as_mut_ptr()) };
+        let [seq, request, selector, unit, len, data] = words;
+        if rc != 0 || seq == state.ctrl_seq {
+            return;
+        }
+        state.ctrl_seq = seq;
+        let len = len as usize;
+        // Only Processing Unit / Camera Terminal class requests on this
+        // camera's VideoControl interface: SET_CUR or a GET_*.
+        let valid = (request == u32::from(UVC_SET_CUR) || (0x81..=0x87).contains(&request))
+            && (1..=255).contains(&unit)
+            && (1..=255).contains(&selector)
+            && (1..=CTRL_MAX).contains(&len)
+            && (request != u32::from(UVC_SET_CUR) || len <= 4);
+        if !valid {
+            // SAFETY: no data; a stale `seq` is refused harmlessly.
+            let _ = unsafe {
+                narf_usb_video_ctrl_done(self.token, node, seq, EINVAL, core::ptr::null(), 0)
+            };
+            return;
+        }
+        let out = request == u32::from(UVC_SET_CUR);
+        let setup = setup_packet(
+            if out {
+                RT_CLASS_INTERFACE_OUT
+            } else {
+                RT_CLASS_INTERFACE_IN
+            },
+            request as u8,
+            (selector as u16) << 8,
+            ((unit as u16) << 8) | u16::from(state.vc_iface),
+            len as u16,
+        );
+        let bytes = data.to_le_bytes();
+        let submitted = if out {
+            submit_control(self.token, setup, &bytes[..len], 0)
+        } else {
+            submit_control(self.token, setup, &[], len)
+        };
+        match submitted {
+            Ok(urb) => {
+                state.ctrl_urb = urb;
+                state.ctrl_in = if out { 0 } else { len };
+            }
+            Err(error) => {
+                // SAFETY: no data; a stale `seq` is refused harmlessly.
+                let _ = unsafe {
+                    narf_usb_video_ctrl_done(self.token, node, seq, error, core::ptr::null(), 0)
+                };
+            }
         }
     }
 
@@ -394,6 +519,10 @@ impl Device {
     }
 
     fn idle(&self, state: &mut State) {
+        // A relayed control request owns EP0 until it completes.
+        if state.ctrl_urb != 0 {
+            return;
+        }
         let Some([seq, op, fourcc, width, height]) = self.new_request(state) else {
             return;
         };
@@ -408,7 +537,17 @@ impl Device {
 
     /// STREAMON: PROBE SET_CUR with the committed format.
     fn start(&self, state: &mut State, fourcc: u32, width: u32, height: u32) {
-        let Some(selection) = negotiate::select_format(&state.formats, fourcc, width, height)
+        // The frame interval VIDIOC_S_PARM chose (30 fps by default); 0,
+        // or a refused read, streams at the frame's default interval.
+        let mut interval = 0u32;
+        if let Some(node) = state.node {
+            // SAFETY: `interval` is a live local.
+            if unsafe { narf_usb_video_interval(self.token, node, &mut interval) } != 0 {
+                interval = 0;
+            }
+        }
+        let Some(selection) =
+            negotiate::select_format(&state.formats, fourcc, width, height, interval)
         else {
             self.answer(state, state.seq, EINVAL);
             return;
@@ -695,6 +834,11 @@ impl Device {
                 }
             }
         }
+        // A relayed control request still holds EP0; SET_INTERFACE waits
+        // for it rather than fail against the busy default pipe.
+        if state.ctrl_urb != 0 {
+            return;
+        }
         match set_interface(self.token, state.vs_iface, 0) {
             Ok(urb) => {
                 state.setup_urb = urb;
@@ -737,6 +881,25 @@ impl Device {
             let _ = unsafe { narf_usb_cancel(self.token, urb) };
         }
         state.tds.clear();
+        if state.ctrl_urb != 0 {
+            // SAFETY: this module's own pending request on `token`.
+            let _ = unsafe { narf_usb_cancel(self.token, state.ctrl_urb) };
+            state.ctrl_urb = 0;
+            if let Some(node) = state.node {
+                // Fail the waiting control ioctl now rather than at its
+                // timeout. SAFETY: no data; a stale `seq` is refused.
+                let _ = unsafe {
+                    narf_usb_video_ctrl_done(
+                        self.token,
+                        node,
+                        state.ctrl_seq,
+                        EIO,
+                        core::ptr::null(),
+                        0,
+                    )
+                };
+            }
+        }
         state.phase = Phase::Failed;
     }
 }
@@ -795,6 +958,7 @@ fn probe(token: u64) -> Result<(), i32> {
         token,
         state: SpinLock::new(State {
             phase: Phase::SetConfig,
+            vc_iface: found.vc_interface,
             vs_iface: found.vs_interface,
             bcd_uvc,
             clock_frequency,
@@ -810,6 +974,9 @@ fn probe(token: u64) -> Result<(), i32> {
             tds: VecDeque::new(),
             reassembler: FrameReassembler::new(),
             stream_errors: 0,
+            ctrl_urb: 0,
+            ctrl_seq: 0,
+            ctrl_in: 0,
         }),
     });
     {

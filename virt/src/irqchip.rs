@@ -1964,3 +1964,389 @@ mod tests {
         assert_eq!(d.vector, 0x44);
     }
 }
+
+/// IOAPIC redirection-table entry codec (#3436; Intel IOAPIC
+/// datasheet RTE format + Linux `kvm_ioapic`): each pin's RTE is a
+/// 64-bit value — vector, delivery mode, destination mode, polarity,
+/// trigger mode, mask, destination. Decoding must be exact or
+/// interrupts land on the wrong CPU with the wrong polarity.
+pub const IOAPIC_RTE_VECTOR_MASK: u64 = 0xFF;
+pub const IOAPIC_RTE_DELIVERY_SHIFT: u64 = 8;
+pub const IOAPIC_RTE_DEST_MODE_LOGICAL: u64 = 1 << 11;
+pub const IOAPIC_RTE_DELIVERY_STATUS: u64 = 1 << 12;
+pub const IOAPIC_RTE_POLARITY_LOW: u64 = 1 << 13;
+pub const IOAPIC_RTE_REMOTE_IRR: u64 = 1 << 14;
+pub const IOAPIC_RTE_TRIGGER_LEVEL: u64 = 1 << 15;
+pub const IOAPIC_RTE_MASKED: u64 = 1 << 16;
+pub const IOAPIC_RTE_DEST_SHIFT: u64 = 56;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoapicDeliveryMode {
+    Fixed,
+    LowestPriority,
+    Smi,
+    Nmi,
+    Init,
+    ExtInt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IoapicRte {
+    pub vector: u8,
+    pub delivery: IoapicDeliveryMode,
+    pub logical_destination: bool,
+    pub active_low: bool,
+    pub level_triggered: bool,
+    pub masked: bool,
+    pub destination: u8,
+}
+
+pub fn ioapic_rte_decode(rte: u64) -> Option<IoapicRte> {
+    let delivery = match (rte >> IOAPIC_RTE_DELIVERY_SHIFT) & 0x7 {
+        0 => IoapicDeliveryMode::Fixed,
+        1 => IoapicDeliveryMode::LowestPriority,
+        2 => IoapicDeliveryMode::Smi,
+        4 => IoapicDeliveryMode::Nmi,
+        5 => IoapicDeliveryMode::Init,
+        7 => IoapicDeliveryMode::ExtInt,
+        _ => return None,
+    };
+    Some(IoapicRte {
+        vector: (rte & IOAPIC_RTE_VECTOR_MASK) as u8,
+        delivery,
+        logical_destination: rte & IOAPIC_RTE_DEST_MODE_LOGICAL != 0,
+        active_low: rte & IOAPIC_RTE_POLARITY_LOW != 0,
+        level_triggered: rte & IOAPIC_RTE_TRIGGER_LEVEL != 0,
+        masked: rte & IOAPIC_RTE_MASKED != 0,
+        destination: (rte >> IOAPIC_RTE_DEST_SHIFT) as u8,
+    })
+}
+
+pub fn ioapic_rte_encode(rte: IoapicRte) -> u64 {
+    let delivery: u64 = match rte.delivery {
+        IoapicDeliveryMode::Fixed => 0,
+        IoapicDeliveryMode::LowestPriority => 1,
+        IoapicDeliveryMode::Smi => 2,
+        IoapicDeliveryMode::Nmi => 4,
+        IoapicDeliveryMode::Init => 5,
+        IoapicDeliveryMode::ExtInt => 7,
+    };
+    u64::from(rte.vector)
+        | (delivery << IOAPIC_RTE_DELIVERY_SHIFT)
+        | if rte.logical_destination {
+            IOAPIC_RTE_DEST_MODE_LOGICAL
+        } else {
+            0
+        }
+        | if rte.active_low {
+            IOAPIC_RTE_POLARITY_LOW
+        } else {
+            0
+        }
+        | if rte.level_triggered {
+            IOAPIC_RTE_TRIGGER_LEVEL
+        } else {
+            0
+        }
+        | if rte.masked { IOAPIC_RTE_MASKED } else { 0 }
+        | (u64::from(rte.destination) << IOAPIC_RTE_DEST_SHIFT)
+}
+
+/// Whether an RTE may deliver: unmasked, vector in the usable range
+/// (0x10..=0xFE; 0xFF is spurious), and for fixed/lowest delivery a
+/// destination must be present. Masked entries hold the interrupt
+/// pending at the pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoapicDeliverVerdict {
+    Deliver,
+    HeldMasked,
+    RefuseBadVector,
+}
+
+pub fn ioapic_deliver_verdict(rte: IoapicRte) -> IoapicDeliverVerdict {
+    if rte.masked {
+        return IoapicDeliverVerdict::HeldMasked;
+    }
+    if !(0x10..=0xFE).contains(&rte.vector)
+        && matches!(
+            rte.delivery,
+            IoapicDeliveryMode::Fixed | IoapicDeliveryMode::LowestPriority
+        )
+    {
+        return IoapicDeliverVerdict::RefuseBadVector;
+    }
+    IoapicDeliverVerdict::Deliver
+}
+
+/// EOI decision: level-triggered entries need an EOI broadcast to
+/// clear remote-IRR; edge-triggered entries do not. A guest EOI for
+/// a vector with no level entry is spurious.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoapicEoiVerdict {
+    ClearRemoteIrr,
+    SpuriousEoi,
+}
+
+pub fn ioapic_eoi_verdict(entries: &[IoapicRte], vector: u8) -> IoapicEoiVerdict {
+    if entries
+        .iter()
+        .any(|e| e.vector == vector && e.level_triggered && !e.masked)
+    {
+        IoapicEoiVerdict::ClearRemoteIrr
+    } else {
+        IoapicEoiVerdict::SpuriousEoi
+    }
+}
+
+/// IOAPIC register window: IOREGSEL/IOWIN at IOAPIC_MMIO_BASE, RTEs
+/// start at register 0x10, two registers per pin.
+pub const IOAPIC_REG_RTE_BASE: u32 = 0x10;
+
+pub const fn ioapic_rte_register(pin: u32, high: bool) -> u32 {
+    IOAPIC_REG_RTE_BASE + pin * 2 + high as u32
+}
+
+#[cfg(test)]
+mod wave3_kvm_ioapic_rte_tests {
+    use super::*;
+
+    #[test]
+    fn rte_round_trip() {
+        let rte = IoapicRte {
+            vector: 0x41,
+            delivery: IoapicDeliveryMode::Fixed,
+            logical_destination: false,
+            active_low: true,
+            level_triggered: true,
+            masked: false,
+            destination: 2,
+        };
+        let encoded = ioapic_rte_encode(rte);
+        assert_eq!(ioapic_rte_decode(encoded), Some(rte));
+    }
+
+    #[test]
+    fn reserved_delivery_mode_refused() {
+        assert_eq!(ioapic_rte_decode(3 << IOAPIC_RTE_DELIVERY_SHIFT), None);
+        assert_eq!(ioapic_rte_decode(6 << IOAPIC_RTE_DELIVERY_SHIFT), None);
+    }
+
+    #[test]
+    fn deliver_and_eoi() {
+        let mut rte = ioapic_rte_decode(ioapic_rte_encode(IoapicRte {
+            vector: 0x41,
+            delivery: IoapicDeliveryMode::Fixed,
+            logical_destination: false,
+            active_low: false,
+            level_triggered: true,
+            masked: false,
+            destination: 0,
+        }))
+        .unwrap();
+        assert_eq!(ioapic_deliver_verdict(rte), IoapicDeliverVerdict::Deliver);
+        rte.masked = true;
+        assert_eq!(
+            ioapic_deliver_verdict(rte),
+            IoapicDeliverVerdict::HeldMasked
+        );
+        rte.masked = false;
+        assert_eq!(
+            ioapic_eoi_verdict(&[rte], 0x41),
+            IoapicEoiVerdict::ClearRemoteIrr
+        );
+        assert_eq!(
+            ioapic_eoi_verdict(&[rte], 0x42),
+            IoapicEoiVerdict::SpuriousEoi
+        );
+    }
+
+    #[test]
+    fn register_layout() {
+        assert_eq!(ioapic_rte_register(0, false), 0x10);
+        assert_eq!(ioapic_rte_register(0, true), 0x11);
+        assert_eq!(ioapic_rte_register(23, true), 0x10 + 47);
+    }
+}
+
+// ── PV_EOI / dirty-log remainder (#3436, #3542) ─────────────────────
+// Linux KVM: PV_EOI is advertised only with a per-vCPU EOI flag page
+// the guest can test-and-clear, and dirty logging requires the
+// memslot flag plus a bitmap the host can snapshot-and-clear
+// atomically. Hardware/nested guest validation remains owed
+// (Daniel-side silicon), named in the PR, not claimed here.
+pub mod pv_eoi_dirty {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum PvEoiRoute {
+        /// Guest tests the flag; host suppresses the EOI exit.
+        SuppressExit,
+        /// No flag page: every EOI exits to the host.
+        ExitToHost,
+    }
+
+    pub fn pv_eoi_route(flag_page_registered: bool, lapic_in_kernel: bool) -> PvEoiRoute {
+        if flag_page_registered && lapic_in_kernel {
+            PvEoiRoute::SuppressExit
+        } else {
+            PvEoiRoute::ExitToHost
+        }
+    }
+
+    /// Dirty-log snapshot is admissible only for a memslot created
+    /// with logging enabled; enabling later requires slot recreation
+    /// (Linux KVM_SET_USER_MEMORY_REGION semantics).
+    pub fn dirty_log_admissible(slot_logging_enabled: bool, bitmap_pages: usize) -> bool {
+        slot_logging_enabled && bitmap_pages > 0
+    }
+
+    /// Pages for a dirty bitmap covering `guest_pages` (1 bit/page).
+    pub fn dirty_bitmap_pages(guest_pages: u64) -> u64 {
+        guest_pages.div_ceil(4096 * 8)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn eoi_and_dirty_rules() {
+            assert_eq!(pv_eoi_route(true, true), PvEoiRoute::SuppressExit);
+            assert_eq!(pv_eoi_route(true, false), PvEoiRoute::ExitToHost);
+            assert!(dirty_log_admissible(true, 1));
+            assert!(!dirty_log_admissible(false, 1));
+            assert_eq!(dirty_bitmap_pages(32768), 1);
+            assert_eq!(dirty_bitmap_pages(32769), 2);
+        }
+    }
+}
+
+/// Dirty-log production + PV_EOI flag page + irqchip delivery
+/// routing (#3436 P3b/P5, #3542, #4171 item 6). The bitmap is
+/// snapshot-and-clear: `take_dirty` returns the accumulated
+/// words and clears them atomically from the caller's view,
+/// so a page dirtied during the copy is never lost. The EOI
+/// flag page is test-and-clear, as Linux KVM's PV_EOI flag.
+/// Delivery routing names which in-kernel chip owns a vector
+/// source; userspace-irqchip VMs route everything to the VMM.
+pub mod delivery {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum IrqSource {
+        LapicTimer,
+        IoapicPin(u8),
+        PicIrq(u8),
+        PitChannel0,
+        Msi,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum IrqRoute {
+        InKernelLapic,
+        InKernelIoapic,
+        InKernelPic,
+        InKernelPit,
+        ToVmm,
+    }
+
+    pub const fn irq_route(source: IrqSource, in_kernel_irqchip: bool) -> IrqRoute {
+        if !in_kernel_irqchip {
+            return IrqRoute::ToVmm;
+        }
+        match source {
+            IrqSource::LapicTimer | IrqSource::Msi => IrqRoute::InKernelLapic,
+            IrqSource::IoapicPin(_) => IrqRoute::InKernelIoapic,
+            IrqSource::PicIrq(_) => IrqRoute::InKernelPic,
+            IrqSource::PitChannel0 => IrqRoute::InKernelPit,
+        }
+    }
+
+    /// One memslot's dirty bitmap (words supplied by the caller;
+    /// sizing is `pv_eoi_dirty::dirty_bitmap_pages`).
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct DirtyLog<'a> {
+        pub words: &'a mut [u64],
+        pub logging_enabled: bool,
+    }
+
+    impl DirtyLog<'_> {
+        /// Mark guest page `page` dirty; refused (false) when
+        /// logging is off or the page is outside the slot.
+        pub fn mark(&mut self, page: u64) -> bool {
+            if !self.logging_enabled {
+                return false;
+            }
+            let word = (page / 64) as usize;
+            if word >= self.words.len() {
+                return false;
+            }
+            self.words[word] |= 1u64 << (page % 64);
+            true
+        }
+        /// Snapshot-and-clear into `out`; returns words copied.
+        pub fn take_dirty(&mut self, out: &mut [u64]) -> usize {
+            let n = self.words.len().min(out.len());
+            out[..n].copy_from_slice(&self.words[..n]);
+            for w in &mut self.words[..n] {
+                *w = 0;
+            }
+            n
+        }
+        pub fn any_dirty(&self) -> bool {
+            self.words.iter().any(|&w| w != 0)
+        }
+    }
+
+    /// PV_EOI flag page state for one vCPU.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct PvEoiFlag {
+        pub registered: bool,
+        pending: bool,
+    }
+
+    impl PvEoiFlag {
+        pub fn register(&mut self) {
+            self.registered = true;
+        }
+        /// Host posts an EOI the guest must perform.
+        pub fn post(&mut self) {
+            if self.registered {
+                self.pending = true;
+            }
+        }
+        /// Guest test-and-clear: true means it owes the EOI
+        /// write and the exit stays suppressed.
+        pub fn test_and_clear(&mut self) -> bool {
+            let was = self.pending;
+            self.pending = false;
+            was && self.registered
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn dirty_snapshot_clears_and_eoi_flag() {
+            let mut words = [0u64; 2];
+            let mut log = DirtyLog {
+                words: &mut words,
+                logging_enabled: true,
+            };
+            assert!(log.mark(65));
+            assert!(!log.mark(10_000));
+            let mut out = [0u64; 2];
+            assert_eq!(log.take_dirty(&mut out), 2);
+            assert_eq!(out[1], 1 << 1);
+            assert!(!log.any_dirty());
+            let mut flag = PvEoiFlag::default();
+            flag.post();
+            assert!(!flag.test_and_clear());
+            flag.register();
+            flag.post();
+            assert!(flag.test_and_clear());
+            assert!(!flag.test_and_clear());
+            assert_eq!(
+                irq_route(IrqSource::IoapicPin(9), true),
+                IrqRoute::InKernelIoapic
+            );
+            assert_eq!(irq_route(IrqSource::Msi, false), IrqRoute::ToVmm);
+        }
+    }
+}

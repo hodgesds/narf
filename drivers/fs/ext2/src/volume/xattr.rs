@@ -411,20 +411,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         };
         let block_no = u64::from(le32(&raw, 104)) | (u64::from(le16(&raw, 118)) << 32);
         let (block, block_refcount) = if block_no != 0 {
-            let mut buf = vec![0u8; self.block_size()];
-            self.read_block(block_no, &mut buf).await?;
-            if le32(&buf, 0) != XATTR_MAGIC || le32(&buf, 8) != 1 {
-                return Err(corrupt());
-            }
-            if self.superblock.has_metadata_csum()
-                && le32(&buf, 16) != self.xattr_block_csum(block_no, &buf)
-            {
-                return Err(corrupt());
-            }
-            (
-                parse_entries(&buf, BLOCK_HEADER_LEN, 0, self.has_ea_inode())?,
-                le32(&buf, 4),
-            )
+            self.read_xattr_block(block_no).await?
         } else {
             (Vec::new(), 0)
         };
@@ -436,6 +423,25 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             block,
             block_refcount,
         })
+    }
+
+    /// The entries and `h_refcount` of xattr block `block_no`, checked as
+    /// `ext4_xattr_check_block` checks it.
+    async fn read_xattr_block(&self, block_no: u64) -> Result<(Vec<XEntry>, u32), FsError> {
+        let mut buf = vec![0u8; self.block_size()];
+        self.read_block(block_no, &mut buf).await?;
+        if le32(&buf, 0) != XATTR_MAGIC || le32(&buf, 8) != 1 {
+            return Err(corrupt());
+        }
+        if self.superblock.has_metadata_csum()
+            && le32(&buf, 16) != self.xattr_block_csum(block_no, &buf)
+        {
+            return Err(corrupt());
+        }
+        Ok((
+            parse_entries(&buf, BLOCK_HEADER_LEN, 0, self.has_ea_inode())?,
+            le32(&buf, 4),
+        ))
     }
 
     /// `ext4_xattr_block_csum`: crc32c(seed, le64 block number, block with
@@ -474,12 +480,13 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// Drop this inode's reference to its xattr block: free it, or just
     /// decrement a shared block's refcount (`ext4_xattr_release_block`).
-    async fn release_xattr_block(&self, block_no: u64) -> Result<(), FsError> {
-        let mut buf = vec![0u8; self.block_size()];
-        self.read_block(block_no, &mut buf).await?;
-        let refcount = le32(&buf, 4);
-        if le32(&buf, 0) == XATTR_MAGIC && refcount > 1 {
-            let entries = parse_entries(&buf, BLOCK_HEADER_LEN, 0, self.has_ea_inode())?;
+    /// The block is given as [`Self::read_xattr_block`] read it.
+    async fn release_xattr_block(
+        &self,
+        block_no: u64,
+        (entries, refcount): (Vec<XEntry>, u32),
+    ) -> Result<(), FsError> {
+        if refcount > 1 {
             self.write_xattr_block(block_no, &entries, refcount - 1)
                 .await
         } else {
@@ -525,9 +532,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         entries: Vec<XEntry>,
         mode: Option<u16>,
     ) -> Result<(), FsError> {
-        if !entries.is_empty() {
-            self.ensure_ext_attr_feature().await?;
-        }
+        let has_entries = !entries.is_empty();
         // The authoritative inode: its `i_blocks` already counts the old
         // xattr block (if any) and every deferred data allocation, so the
         // block accounting below is a delta on it, never on the raw
@@ -557,6 +562,33 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         in_block.sort_by(|a, b| {
             (a.index, a.name.len(), &a.name).cmp(&(b.index, b.name.len(), &b.name))
         });
+        // `ext4_xattr_block_set` lays the entries out before it allocates
+        // their block: a block taken only to be given back would look like
+        // space that a commit frees.
+        if !in_block.is_empty() {
+            let mut scratch = vec![0u8; self.block_size()];
+            if !layout(&mut scratch, BLOCK_HEADER_LEN, 0, &in_block) {
+                return Err(FsError::NoSpace);
+            }
+        }
+        // The `i_blocks` this store will leave: the old block's sectors
+        // come off when it goes away, a fresh block's go on when there
+        // was none, a rewrite in place or a copy-on-write changes
+        // nothing. Encode it now, before anything is allocated or
+        // written: `ext4_inode_blocks_set` can refuse a count that
+        // needs `huge_file`, and that refusal must not strand a fresh
+        // xattr block or a half-updated slot.
+        let final_blocks = if in_block.is_empty() && st.block_no != 0 {
+            inode.blocks.saturating_sub(spb)
+        } else if !in_block.is_empty() && st.block_no == 0 {
+            inode.blocks.saturating_add(spb)
+        } else {
+            inode.blocks
+        };
+        let (blocks_lo, blocks_high, huge_file_fl) = self.encode_inode_blocks(final_blocks)?;
+        if has_entries {
+            self.ensure_ext_attr_feature().await?;
+        }
         if let Some(magic_at) = region {
             if in_body.is_empty() {
                 // Linux leaves an empty body without its magic.
@@ -568,7 +600,6 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 }
             }
         }
-        let mut blocks = inode.blocks;
         let mut block_no = st.block_no;
         // The old block is released only after the inode slot below no
         // longer names it. Releasing first (the old order) left a crash
@@ -582,7 +613,6 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let mut release_old = None;
         if in_block.is_empty() {
             if block_no != 0 {
-                blocks = blocks.saturating_sub(spb);
                 release_old = Some(block_no);
                 block_no = 0;
             }
@@ -597,12 +627,18 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             }
             if block_no != 0 {
                 release_old = Some(block_no);
-            } else {
-                blocks = blocks.saturating_add(spb);
             }
             block_no = fresh;
         }
-        inode.blocks = blocks;
+        inode.blocks = final_blocks;
+        // Keep the cached inode's flag in step with the encoding below,
+        // so the cache installed after the write names the same units
+        // the slot does.
+        if huge_file_fl {
+            inode.flags |= super::super::inode::I_FLAGS_HUGE_FILE;
+        } else {
+            inode.flags &= !super::super::inode::I_FLAGS_HUGE_FILE;
+        }
         inode.file_acl = block_no;
         inode.has_xattrs = block_no != 0 || !in_body.is_empty();
         if let Some(perms) = mode {
@@ -612,8 +648,21 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // Overlay the authoritative inode on the raw slot. `encode_into`
         // writes neither `i_file_acl` nor the in-inode region, so the
         // attribute bytes laid out above survive; `i_file_acl` is then
-        // written explicitly, as before.
+        // written explicitly, as before. `i_blocks` likewise goes
+        // through `ext4_inode_blocks_set` exactly as the `write_inode`
+        // funnel stores it — low half, high half at 116 and
+        // `EXT4_HUGE_FILE_FL` together — instead of `encode_into`'s
+        // low half alone over the raw slot's stale high half and flag,
+        // which mis-scales or truncates the count past 2 TiB.
         inode.encode_into(&mut st.raw);
+        st.raw[28..32].copy_from_slice(&blocks_lo.to_le_bytes());
+        st.raw[116..118].copy_from_slice(&blocks_high.to_le_bytes());
+        let mut flags = u32::from_le_bytes([st.raw[32], st.raw[33], st.raw[34], st.raw[35]])
+            & !super::super::inode::I_FLAGS_HUGE_FILE;
+        if huge_file_fl {
+            flags |= super::super::inode::I_FLAGS_HUGE_FILE;
+        }
+        st.raw[32..36].copy_from_slice(&flags.to_le_bytes());
         st.raw[104..108].copy_from_slice(&(block_no as u32).to_le_bytes());
         st.raw[118..120].copy_from_slice(&((block_no >> 32) as u16).to_le_bytes());
         let _ = metadata_csum::write_inode_checksum(&self.superblock, inode_no, &mut st.raw);
@@ -630,6 +679,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if inode_no == super::super::EXT2_ROOT_INO {
             *self.root_inode.lock() = Some(inode);
         }
+        self.note_inode_write(inode_no);
         if let Some(node) = self.icache_get(inode_no) {
             node.set_cached_inode(inode);
         }
@@ -637,7 +687,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // go. A failure here leaks it (or leaves a shared refcount one
         // high); the attribute set itself is already stored.
         if let Some(old) = release_old {
-            self.release_xattr_block(old).await?;
+            let block = self.read_xattr_block(old).await?;
+            self.release_xattr_block(old, block).await?;
         }
         Ok(())
     }
@@ -651,6 +702,25 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if block_no == 0 {
             return Ok(());
         }
+        // `ext4_xattr_delete_inode` lets go only of a block that is an xattr
+        // block (`ext4_xattr_check_block`): a damaged `i_file_acl` can name
+        // any other file's block.
+        let block = match self.read_xattr_block(block_no).await {
+            Ok(block) => block,
+            Err(error) => {
+                self.fs_error(super::sb_state::ErrorSite {
+                    func: "ext4_xattr_delete_inode",
+                    ino: inode_no,
+                    block: block_no,
+                    errno: 0,
+                })
+                .await;
+                return Err(match error {
+                    FsError::InvalidData => FsError::Corrupted,
+                    error => error,
+                });
+            }
+        };
         // Clear the slot's pointer before releasing the block, as
         // `xattr_store` does: a crash between the two then leaks the
         // block instead of leaving `i_file_acl` naming a freed one.
@@ -658,7 +728,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         raw[118..120].fill(0);
         let _ = metadata_csum::write_inode_checksum(&self.superblock, inode_no, &mut raw);
         self.write_byte_range(raw_off, &raw).await?;
-        self.release_xattr_block(block_no).await
+        self.release_xattr_block(block_no, block).await
     }
 
     /// `listxattr`: NUL-separated names, `system.posix_acl_*` included.

@@ -2885,6 +2885,7 @@ mod tests {
                     max_bandwidth_mhz: 20,
                     max_power_dbm: 17,
                     flags: RegFlags::empty(),
+                    dfs_cac_ms: 0,
                 },
                 RegRule {
                     freq_start_mhz: 5170,
@@ -2892,6 +2893,7 @@ mod tests {
                     max_bandwidth_mhz: 20,
                     max_power_dbm: 14,
                     flags: RegFlags::empty(),
+                    dfs_cac_ms: 0,
                 },
                 RegRule {
                     freq_start_mhz: 5250,
@@ -2899,6 +2901,7 @@ mod tests {
                     max_bandwidth_mhz: 20,
                     max_power_dbm: 14,
                     flags: RegFlags::DFS,
+                    dfs_cac_ms: 0,
                 },
             ],
         };
@@ -2931,6 +2934,7 @@ mod tests {
             max_bandwidth_mhz: 20,
             max_power_dbm: 17,
             flags: RegFlags::NO_IR,
+            dfs_cac_ms: 0,
         };
         request.channels = vec![6, 1];
         if active_channels(&request, vec![6, 1], &domain) != Ok((vec![1], vec![6])) {

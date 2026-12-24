@@ -412,3 +412,149 @@ mod tests {
     }
     kernel_test_in!("drivers-gpio", smoke_gpio_chardev_chip_info_and_values);
 }
+
+/// gpiochip v2 line-request validation: an empty request and a request
+/// wider than the chip are refused, edge detection on an output line is
+/// refused, and debounce without edge detection is refused instead of being
+/// silently dropped by the controller trait.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpioLineRequestInput {
+    /// line count.
+    pub line_count: u32,
+    /// chip lines.
+    pub chip_lines: u32,
+    /// debounce us.
+    pub debounce_us: u32,
+    /// edge events.
+    pub edge_events: bool,
+    /// output.
+    pub output: bool,
+}
+
+/// Outcome of the line-request validation decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpioLineRequestDecision {
+    /// Accept.
+    Accept,
+    /// RefuseEmpty.
+    RefuseEmpty,
+    /// RefuseRange.
+    RefuseRange,
+    /// RefuseEdgeOnOutput.
+    RefuseEdgeOnOutput,
+    /// RefuseDebounceWithoutEdge.
+    RefuseDebounceWithoutEdge,
+}
+
+/// Decide the gpio line request outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_gpio_line_request(input: GpioLineRequestInput) -> GpioLineRequestDecision {
+    if input.line_count == 0 {
+        return GpioLineRequestDecision::RefuseEmpty;
+    }
+    if input.line_count > input.chip_lines {
+        return GpioLineRequestDecision::RefuseRange;
+    }
+    if input.edge_events && input.output {
+        return GpioLineRequestDecision::RefuseEdgeOnOutput;
+    }
+    if input.debounce_us > 0 && !input.edge_events {
+        return GpioLineRequestDecision::RefuseDebounceWithoutEdge;
+    }
+    GpioLineRequestDecision::Accept
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn gpio_line_request_decision_code(decision: GpioLineRequestDecision) -> u32 {
+    match decision {
+        GpioLineRequestDecision::Accept => 0,
+        GpioLineRequestDecision::RefuseEmpty => 1,
+        GpioLineRequestDecision::RefuseRange => 2,
+        GpioLineRequestDecision::RefuseEdgeOnOutput => 3,
+        GpioLineRequestDecision::RefuseDebounceWithoutEdge => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn gpio_line_request_is_refusal(decision: GpioLineRequestDecision) -> bool {
+    matches!(
+        decision,
+        GpioLineRequestDecision::RefuseEmpty
+            | GpioLineRequestDecision::RefuseRange
+            | GpioLineRequestDecision::RefuseEdgeOnOutput
+            | GpioLineRequestDecision::RefuseDebounceWithoutEdge
+    )
+}
+
+#[cfg(feature = "kernel-test")]
+mod gpio_line_request_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_gpio_line_request_wave3700() -> TestResult {
+        if decide_gpio_line_request(GpioLineRequestInput {
+            line_count: 0,
+            chip_lines: 32,
+            debounce_us: 0,
+            edge_events: false,
+            output: false,
+        }) != GpioLineRequestDecision::RefuseEmpty
+        {
+            return TestResult::Fail("gpio-line-request decision wrong");
+        }
+        if decide_gpio_line_request(GpioLineRequestInput {
+            line_count: 33,
+            chip_lines: 32,
+            debounce_us: 0,
+            edge_events: false,
+            output: false,
+        }) != GpioLineRequestDecision::RefuseRange
+        {
+            return TestResult::Fail("gpio-line-request decision wrong");
+        }
+        if decide_gpio_line_request(GpioLineRequestInput {
+            line_count: 1,
+            chip_lines: 32,
+            debounce_us: 0,
+            edge_events: true,
+            output: true,
+        }) != GpioLineRequestDecision::RefuseEdgeOnOutput
+        {
+            return TestResult::Fail("gpio-line-request decision wrong");
+        }
+        if decide_gpio_line_request(GpioLineRequestInput {
+            line_count: 1,
+            chip_lines: 32,
+            debounce_us: 100,
+            edge_events: false,
+            output: false,
+        }) != GpioLineRequestDecision::RefuseDebounceWithoutEdge
+        {
+            return TestResult::Fail("gpio-line-request decision wrong");
+        }
+        if decide_gpio_line_request(GpioLineRequestInput {
+            line_count: 4,
+            chip_lines: 32,
+            debounce_us: 100,
+            edge_events: true,
+            output: false,
+        }) != GpioLineRequestDecision::Accept
+        {
+            return TestResult::Fail("gpio-line-request decision wrong");
+        }
+        if gpio_line_request_decision_code(GpioLineRequestDecision::Accept) != 0 {
+            return TestResult::Fail("gpio-line-request decision code wrong");
+        }
+        if !gpio_line_request_is_refusal(GpioLineRequestDecision::RefuseEmpty) {
+            return TestResult::Fail("gpio-line-request refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/gpio/src", smoke_gpio_line_request_wave3700);
+}

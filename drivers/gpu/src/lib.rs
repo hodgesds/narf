@@ -176,9 +176,12 @@ pub mod amdgpu_compute;
 pub mod amdgpu_cp_fw;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_panel_backlight;
+pub mod amdgpu_poll_caps;
 #[path = "amdgpu_cp_navi22.rs"]
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_rdna2_cp;
+pub mod fixture_deadline;
+pub mod fixture_poll_budget;
 #[cfg(feature = "amdgpu")]
 pub(crate) mod out_of_line;
 /// Compatibility alias for the original Navi22 API.
@@ -319,6 +322,7 @@ pub mod amdgpu_dmub_firmware;
 pub mod amdgpu_rdna2_dmub;
 #[cfg(feature = "amdgpu")]
 pub(crate) mod amdgpu_smn;
+pub mod vc4;
 /// Compatibility alias for the original Navi22 API.
 #[cfg(feature = "amdgpu")]
 pub use amdgpu_rdna2_dmub as amdgpu_dmub_navi22;
@@ -488,6 +492,9 @@ pub mod amdgpu_rdna2_gating;
 /// Compatibility alias for the original Navi22 API.
 #[cfg(feature = "amdgpu")]
 pub use amdgpu_rdna2_gating as amdgpu_navi22_gating;
+/// GC11 (`gfx_v11_0`) clock gating for Navi31, Phoenix and Strix Point.
+#[cfg(feature = "amdgpu")]
+pub mod amdgpu_gc11_gating;
 #[path = "amdgpu_navi22_gfxoff.rs"]
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_rdna2_gfxoff;
@@ -625,6 +632,8 @@ pub mod amdgpu_offsets;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_pageflip;
 #[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_pcie_info;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_pcie_recovery;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_phoenix_handoff;
@@ -642,6 +651,8 @@ pub mod amdgpu_rdna2_board_power;
 pub use amdgpu_rdna2_board_power as amdgpu_power_navi22;
 #[cfg(feature = "amdgpu")]
 mod amdgpu_admission;
+#[cfg(feature = "amdgpu")]
+pub mod amdgpu_gfx12_gating;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_pp_dpm;
 #[cfg(feature = "amdgpu")]
@@ -737,6 +748,8 @@ pub(crate) mod amdgpu_dm_i2c;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_dp_bridge;
 #[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_nbio_v2_3;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_nbio_v7_2;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_phoenix_boot;
@@ -819,6 +832,8 @@ mod amdgpu_media_reservation;
 #[path = "amdgpu_video_caps_navi22.rs"]
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_rdna2_video_caps;
+#[cfg(feature = "amdgpu")]
+pub mod amdgpu_vcn_apu_power;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_vcn_navi31;
 #[cfg(feature = "amdgpu")]
@@ -1214,7 +1229,7 @@ pub fn register_initcalls() {
     // binds against the same host whichever customer converts first.
     // Allocates nothing until a module binds.
     drm_module_host::install();
-    #[cfg(feature = "amdgpu")]
+    #[cfg(all(feature = "amdgpu", not(feature = "amdgpu-module-only")))]
     narf_init::register(Stage::Subsys, "amdgpu-pci", || {
         amdgpu::register_pci_driver();
         InitResult::Ok
@@ -1228,7 +1243,7 @@ pub fn register_initcalls() {
         aspeed::register_pci_driver();
         InitResult::Ok
     });
-    #[cfg(feature = "intel")]
+    #[cfg(all(feature = "intel", not(feature = "intel-module-only")))]
     narf_init::register(Stage::Subsys, "intel-gpu-pci", || {
         intel_gpu::register_pci_driver();
         InitResult::Ok
@@ -1241,7 +1256,7 @@ pub fn register_initcalls() {
         vmware_svga::register_pci_driver();
         InitResult::Ok
     });
-    #[cfg(feature = "intel")]
+    #[cfg(all(feature = "intel", not(feature = "intel-module-only")))]
     narf_init::register(Stage::Late, "intel-gpu-dp-bridge", || {
         intel_gpu_dp_bridge::register_bridge();
         InitResult::Ok
@@ -1406,10 +1421,6 @@ pub fn register_initcalls() {
     // Linux ref: drm_dev_register (drivers/gpu/drm/drm_drv.c).
     narf_init::register(Stage::Late, "drm-devfs-bridge", || {
         drm_devfs_bridge::install_dri_dir();
-        // Let the syscall layer export a GEM handle as a dma-buf fd
-        // (DRM_IOCTL_PRIME_HANDLE_TO_FD): Mesa GBM's gbm_bo_get_fd needs it
-        // to CPU-mmap the kwin QPainter swapchain buffer.
-        narf_filesystem::install_drm_prime_export_hook(drm_devfs_bridge::prime_export_fileops);
         InitResult::Ok
     });
     // DRM debugfs: /sys/kernel/debug/dri/ (drm_debugfs.c).
@@ -1434,6 +1445,6 @@ pub fn register_initcalls() {
 /// mounted; `bare_main` calls this after
 /// `narf_firmware::register_rootfs_scan_initcall()`.
 pub fn register_rootfs_firmware_initcalls() {
-    #[cfg(feature = "amdgpu")]
+    #[cfg(all(feature = "amdgpu", not(feature = "amdgpu-module-only")))]
     amdgpu_phoenix_handoff::register_initcalls();
 }

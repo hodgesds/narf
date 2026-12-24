@@ -718,9 +718,13 @@ unsafe impl packet::Port for Access<'_> {
                 event: Some(event),
             });
         }
+        // NAPI-shaped batch (audit #2947 D1): one hardware step drains
+        // up to 32 descriptors per ring into the backlog instead of a
+        // single BD per poll; the station progress budget (64) then
+        // consumes the backlog without further hardware steps.
         let batch = self
             .native
-            .rx_hardware_step(1)
+            .rx_hardware_step(32)
             .map_err(|_| packet::Error::Access)?;
         for event in batch.events {
             self.native.retain_event(event)?;

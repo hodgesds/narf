@@ -66,7 +66,7 @@ narf_driver! {
         author: "narf",
         description: "Broadcom/Infineon FullMAC Wi-Fi (brcmfmac PCIe + CYW43439 SDIO)",
         target_domain: "net",
-        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read",
+        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read,Rng:Read",
     },
     register: do_register,
 }

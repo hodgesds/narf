@@ -320,6 +320,32 @@ impl WirelessNetIface for Rtw88Device {
     fn phy_capabilities(&self, band: u32) -> Option<narf_wireless::iface::PhyCapabilities> {
         self.interface.as_ref()?.phy_capabilities(band)
     }
+    fn current_iftype(&self) -> u32 {
+        self.interface
+            .as_ref()
+            .map_or(2, |device| device.current_iftype())
+    }
+    fn set_iftype(&self, mode: u32) -> Result<(), WirelessError> {
+        match &self.interface {
+            Some(device) => device.set_iftype(mode),
+            None => Err(WirelessError::NotSupported),
+        }
+    }
+    fn validate_monitor_flags(&self, flags: u32) -> Result<(), WirelessError> {
+        match &self.interface {
+            Some(device) => device.validate_monitor_flags(flags),
+            None => Err(WirelessError::NotSupported),
+        }
+    }
+    fn set_monitor_channel(
+        &self,
+        channel: narf_wireless::monitor::Channel,
+    ) -> Result<(), WirelessError> {
+        match &self.interface {
+            Some(device) => device.set_monitor_channel(channel),
+            None => Err(WirelessError::NotSupported),
+        }
+    }
 
     async fn scan(&self, req: ScanRequest) -> Result<Vec<BssInfo>, WirelessError> {
         match &self.interface {

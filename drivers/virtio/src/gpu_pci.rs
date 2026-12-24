@@ -36,20 +36,18 @@ use alloc::vec::Vec;
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_graphics::Framebuffer;
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::pci::{
-    discover, map_cap, VirtioCaps, VirtioPciError, VirtioRegion, CC_DEVICE_FEATURE,
-    CC_DEVICE_FEATURE_SELECT, CC_DEVICE_STATUS, CC_DRIVER_FEATURE, CC_DRIVER_FEATURE_SELECT,
-    CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE, CC_QUEUE_NOTIFY_OFF,
-    CC_QUEUE_SELECT, CC_QUEUE_SIZE,
+    discover, map_cap, VirtioCaps, VirtioPciError, VirtioRegion, CC_DEVICE_STATUS, CC_QUEUE_SELECT,
+    CC_QUEUE_SIZE,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
 use crate::req_gate::ReqGate;
 use crate::{
-    VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
+    VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
 };
 
@@ -253,6 +251,7 @@ fn programmed_scanout_mode(width: u32, height: u32) -> DisplayMode {
 
 #[doc(hidden)]
 pub struct VirtioGpuPci {
+    dma: DmaDevice,
     notify: VirtioRegion,
     notify_off_multiplier: u32,
     pub irq_vector: Option<u8>,
@@ -354,6 +353,7 @@ impl VirtioGpuPci {
         device: &BusDevice,
         cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Self, VirtioPciError> {
+        let dma = crate::pci::configure_dma(device)?;
         // SAFETY: bounded walk.
         let caps: VirtioCaps = unsafe { discover(device) }?;
         // SAFETY: caller-owned.
@@ -362,78 +362,50 @@ impl VirtioGpuPci {
         let notify = unsafe { map_cap(device, &caps.notify) }?;
         let notify_off_multiplier = caps.notify.notify_off_multiplier;
 
-        // Reset + ACK + DRIVER.
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            common.write8(CC_DEVICE_STATUS, 0);
-            common.write8(CC_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE as u8);
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER) as u8,
-            );
-        }
-
-        // Feature negotiation. VERSION_1 is mandatory for the modern PCI
-        // transport. Accept VirGL precisely when the host offered it; all
-        // subsequent 3D operations are gated on the immutable result.
-        // SAFETY: same.
-        let feats_lo = unsafe {
-            common.write32(CC_DEVICE_FEATURE_SELECT, 0);
-            common.read32(CC_DEVICE_FEATURE)
-        };
-        // SAFETY: same.
-        let feats_hi = unsafe {
-            common.write32(CC_DEVICE_FEATURE_SELECT, 1);
-            common.read32(CC_DEVICE_FEATURE)
-        };
-        let feats = (feats_hi as u64) << 32 | feats_lo as u64;
-        if feats & (1u64 << VIRTIO_F_VERSION_1) == 0 {
-            return Err(VirtioPciError::DeviceRejectedFeatures);
-        }
-        let virgl_enabled = features_offer_virgl(feats);
-        // Blob resources and context-init are only meaningful alongside VirGL
-        // 3D; accept them precisely when the host offered them so the DRM
-        // native-context (capset 6) path can allocate blobs and bind capset 6.
+        // Shared transport bring-up (#4102): reset+wait, ACK/DRIVER,
+        // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered;
+        // VirGL accepted precisely when offered, blob/context-init
+        // only alongside VirGL; FEATURES_OK verified, FAILED on
+        // rejection.
+        // The complete offered bitmap is retained on the controller
+        // for capability diagnostics (`host_offers_virgl`); capture it
+        // from the select closure, as `bring_up_select` returns only
+        // the negotiated mask.
+        let mut offered_features = 0u64;
+        // SAFETY: caller-owned device.
+        let negotiated = unsafe {
+            crate::pci::bring_up_select(&common, |feats| {
+                offered_features = feats;
+                let mut want = 0u64;
+                if features_offer_virgl(feats) {
+                    want |= 1u64 << VIRTIO_GPU_F_VIRGL;
+                    if feats & (1u64 << VIRTIO_GPU_F_RESOURCE_BLOB) != 0 {
+                        want |= 1u64 << VIRTIO_GPU_F_RESOURCE_BLOB;
+                    }
+                    if feats & (1u64 << VIRTIO_GPU_F_CONTEXT_INIT) != 0 {
+                        want |= 1u64 << VIRTIO_GPU_F_CONTEXT_INIT;
+                    }
+                }
+                want
+            })
+        }?;
+        let virgl_enabled = negotiated & (1u64 << VIRTIO_GPU_F_VIRGL) != 0;
         let resource_blob_enabled =
-            virgl_enabled && feats & (1u64 << VIRTIO_GPU_F_RESOURCE_BLOB) != 0;
+            virgl_enabled && negotiated & (1u64 << VIRTIO_GPU_F_RESOURCE_BLOB) != 0;
         let context_init_enabled =
-            virgl_enabled && feats & (1u64 << VIRTIO_GPU_F_CONTEXT_INIT) != 0;
-        // SAFETY: same.
-        unsafe {
-            let mut lo_ack = 0u32;
-            if virgl_enabled {
-                lo_ack |= 1u32 << VIRTIO_GPU_F_VIRGL;
-            }
-            if resource_blob_enabled {
-                lo_ack |= 1u32 << VIRTIO_GPU_F_RESOURCE_BLOB;
-            }
-            if context_init_enabled {
-                lo_ack |= 1u32 << VIRTIO_GPU_F_CONTEXT_INIT;
-            }
-            common.write32(CC_DRIVER_FEATURE_SELECT, 0);
-            common.write32(CC_DRIVER_FEATURE, lo_ack);
-            common.write32(CC_DRIVER_FEATURE_SELECT, 1);
-            common.write32(CC_DRIVER_FEATURE, 1u32 << (VIRTIO_F_VERSION_1 - 32));
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK)
-                    as u8,
-            );
-        }
-        // SAFETY: same.
-        let post = unsafe { common.read8(CC_DEVICE_STATUS) };
-        if post & VIRTIO_STATUS_FEATURES_OK as u8 == 0 {
-            return Err(VirtioPciError::DeviceRejectedFeatures);
-        }
+            virgl_enabled && negotiated & (1u64 << VIRTIO_GPU_F_CONTEXT_INIT) != 0;
+        let event_idx = negotiated & (1u64 << crate::pci::VIRTIO_RING_F_EVENT_IDX) != 0;
 
         // Set up controlQ (queue 0) and cursorQ (queue 1).
-        let (ctrl_q, ctrl_buf, ctrl_q_notify_off) =
+        let (mut ctrl_q, ctrl_buf, ctrl_q_notify_off) =
             // SAFETY: identity-mapped MMIO.
-            unsafe { setup_queue(&common, 0, 16)? };
-        let (cursor_q, cursor_buf, _) =
+            unsafe { setup_queue(&dma, &common, 0, 16)? };
+        let (mut cursor_q, cursor_buf, _) =
             // SAFETY: same.
-            unsafe { setup_queue(&common, 1, 4)? };
+            unsafe { setup_queue(&dma, &common, 1, 4)? };
 
+        ctrl_q.set_event_idx(event_idx);
+        cursor_q.set_event_idx(event_idx);
         // DRIVER_OK.
         // SAFETY: same.
         unsafe {
@@ -449,10 +421,10 @@ impl VirtioGpuPci {
         // Buffers for the request/response pair. Mesa's opaque VirGL command
         // streams can span multiple pages; responses remain bounded to one
         // page (the largest enumerated capset currently fits in 1,408 bytes).
-        let req_buf = alloc_coherent(CONTROL_REQUEST_BYTES, DomainId::DRIVER_0)
+        let req_buf = narf_io::dma_alloc_coherent(&dma, CONTROL_REQUEST_BYTES, DomainId::DRIVER_0)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let resp_buf =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let resp_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
 
         // Best-effort MSI-X for the controlq (queue 0).
         // SAFETY: caller-asserted exclusive ownership.
@@ -480,12 +452,19 @@ impl VirtioGpuPci {
             _ => None,
         };
 
+        // Allocated once here and retained for the controller lifetime;
+        // this makes `/dev/fb0` aliases and the `&'static` accessor
+        // stable. Four MiB covers the normal QEMU GTK desktop mode.
+        let scanout_buf = narf_io::dma_alloc_coherent(&dma, MAX_SCANOUT_BYTES, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
+
         let me = Self {
+            dma,
             notify,
             notify_off_multiplier,
             irq_vector,
             msix,
-            offered_features: feats,
+            offered_features,
             virgl_enabled,
             resource_blob_enabled,
             context_init_enabled,
@@ -495,11 +474,7 @@ impl VirtioGpuPci {
             _cursor_layout_buf: cursor_buf,
             req_buf,
             resp_buf,
-            // Allocated once here and retained for the controller lifetime;
-            // this makes `/dev/fb0` aliases and the `&'static` accessor
-            // stable. Four MiB covers the normal QEMU GTK desktop mode.
-            scanout_buf: alloc_coherent(MAX_SCANOUT_BYTES, DomainId::DRIVER_0)
-                .map_err(|_| VirtioPciError::BarMapFailed)?,
+            scanout_buf,
             ctrl_q_notify_off,
             mode: IrqSafeSpinLock::new(DisplayMode::default()),
             ready: AtomicBool::new(false),
@@ -892,9 +867,10 @@ impl VirtioGpuPci {
         }
         let mut pool = Vec::with_capacity(FENCE_SLOT_COUNT);
         for _ in 0..FENCE_SLOT_COUNT {
-            let req = alloc_coherent(CONTROL_REQUEST_BYTES, DomainId::DRIVER_0)
-                .map_err(|_| VirtioPciError::BarMapFailed)?;
-            let resp = alloc_coherent(FENCE_RESP_BYTES, DomainId::DRIVER_0)
+            let req =
+                narf_io::dma_alloc_coherent(&self.dma, CONTROL_REQUEST_BYTES, DomainId::DRIVER_0)
+                    .map_err(|_| VirtioPciError::BarMapFailed)?;
+            let resp = narf_io::dma_alloc_coherent(&self.dma, FENCE_RESP_BYTES, DomainId::DRIVER_0)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             pool.push(FenceSlot {
                 req,
@@ -1050,7 +1026,7 @@ impl VirtioGpuPci {
         let data = if commands.is_empty() {
             None
         } else {
-            let buf = alloc_coherent(commands.len(), DomainId::DRIVER_0)
+            let buf = narf_io::dma_alloc_coherent(&self.dma, commands.len(), DomainId::DRIVER_0)
                 .map_err(|_| VirtioPciError::OutOfMemory)?;
             // SAFETY: `buf` is a fresh coherent kernel-mapped allocation of
             // exactly `commands.len()` bytes, owned here until it is parked
@@ -1918,6 +1894,7 @@ impl VirtioGpuPci {
 /// returning the queue, its layout backing buffer, and the
 /// notify-off slot.
 unsafe fn setup_queue(
+    dma: &DmaDevice,
     common: &VirtioRegion,
     idx: u16,
     default_depth: u16,
@@ -1937,23 +1914,14 @@ unsafe fn setup_queue(
     if qsize == 0 {
         qsize = 1;
     }
-    let buf = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+    let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_0)
+        .map_err(|_| VirtioPciError::BarMapFailed)?;
     let layout =
         VirtqueueLayout::new(qsize, buf.dma_addr().raw()).ok_or(VirtioPciError::QueueTooSmall)?;
-    // SAFETY: identity-mapped MMIO.
-    unsafe {
-        common.write16(CC_QUEUE_SIZE, qsize);
-        common.write64_split(CC_QUEUE_DESC, layout.desc_table);
-        common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring);
-        common.write64_split(CC_QUEUE_DEVICE, layout.used_ring);
-        common.write16(crate::pci::CC_QUEUE_MSIX_VECTOR, 0xFFFF);
-    }
-    // SAFETY: same.
-    let notify_off = unsafe { common.read16(CC_QUEUE_NOTIFY_OFF) };
-    // SAFETY: same.
-    unsafe {
-        common.write16(CC_QUEUE_ENABLE, 1);
-    }
+    // Shared queue-setup helper (#4102): size clamp already done
+    // above; programming, NO_VECTOR and enable are the core's.
+    // SAFETY: identity-mapped MMIO; layout over buf.
+    let notify_off = unsafe { crate::pci::setup_queue(common, idx, &layout, 0xFFFF) }?;
     // SAFETY: zero-initialised coherent DMA.
     let q = unsafe { Virtqueue::new(layout) };
     Ok((q, buf, notify_off))

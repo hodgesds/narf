@@ -120,9 +120,10 @@ impl SocketFile {
                 OK
             }
             SO_DONTROUTE => {
-                // LINUX-GAP: sk_setsockopt SO_DONTROUTE (SOCK_LOCALROUTE) —
-                // stored and reported; NARF's route lookup does not restrict
-                // the socket to directly connected destinations.
+                // SO_DONTROUTE (SOCK_LOCALROUTE): enforced on the
+                // IPv4 UDP send path (gateway routes refused
+                // ENETUNREACH, #4093); TCP connect / IPv6 remain
+                // remainder.
                 self.options.lock().ext.dontroute = on;
                 OK
             }
@@ -174,9 +175,13 @@ impl SocketFile {
                 OK
             }
             SO_OOBINLINE => {
-                // LINUX-GAP: sk_setsockopt SO_OOBINLINE (SOCK_URGINLINE) —
-                // stored and reported; NARF's TCP has no urgent-data path.
+                // SO_OOBINLINE (SOCK_URGINLINE): urgent data is
+                // delivered inline in the normal stream (#4124);
+                // the wired-TCB URG pointer remains the remainder.
                 self.options.lock().ext.oobinline = on;
+                if let Some(id) = self.kernel_tcb_id() {
+                    narf_net::tcp_stack::set_oobinline(id, on);
+                }
                 OK
             }
             SO_NO_CHECK => {
@@ -193,9 +198,10 @@ impl SocketFile {
                     // `tcp_set_rcvlowat`: capped at half of tcp_rmem[2].
                     v = v.min(6_291_456 >> 1);
                 }
-                // LINUX-GAP: sk_setsockopt SO_RCVLOWAT — stored and reported;
-                // readiness and blocking reads do not wait for the low-water
-                // mark.
+                // `sk_setsockopt` SO_RCVLOWAT: stream readiness and
+                // blocking reads wait for this many buffered bytes
+                // (`tcp_poll` / `sock_rcvlowat`); datagram poll does not
+                // consult it (Linux `datagram_poll`).
                 self.options.lock().ext.rcvlowat = if v == 0 { 1 } else { v };
                 OK
             }
@@ -224,8 +230,8 @@ impl SocketFile {
                 if !net_raw_or_admin() {
                     return Some(EPERM_R);
                 }
-                // LINUX-GAP: sk_setsockopt SO_MARK — stored and reported;
-                // NARF has no fwmark policy routing or netfilter mark match.
+                // sk_mark: fwmark policy routing (route::fib_rules)
+                // and nft `meta mark` matching consume it (#4093).
                 self.options.lock().ext.mark = val as u32;
                 OK
             }
@@ -484,7 +490,7 @@ impl SocketFile {
     }
 
     /// `sock_gen_cookie`: a stable, unique, non-zero id per socket.
-    fn sock_cookie(&self) -> u64 {
+    pub(crate) fn sock_cookie(&self) -> u64 {
         let mut o = self.options.lock();
         if o.ext.cookie == 0 {
             o.ext.cookie = NEXT_SOCK_COOKIE.fetch_add(1, Ordering::Relaxed);

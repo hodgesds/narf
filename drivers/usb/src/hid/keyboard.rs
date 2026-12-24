@@ -41,7 +41,10 @@ extern crate alloc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_input::{
-    evdev::{dispatch_key_to_node, key, DeviceCaps, DeviceId, DeviceNode, InputId, ROUTER},
+    evdev::{
+        dispatch_key_with_scan_to_node, key, msc, DeviceCaps, DeviceId, DeviceNode, InputId,
+        Keymap, ROUTER,
+    },
     push_key, update_modifiers, KeyCode, Modifiers,
 };
 
@@ -54,7 +57,7 @@ use crate::xhci::Xhci;
 
 use super::report_descriptor::{
     build_led_report, find_keyboard_fields, has_keyboard_collection, parse, FieldKind,
-    ReportDescriptor, USAGE_PAGE_LED,
+    ReportDescriptor, USAGE_PAGE_KEYBOARD, USAGE_PAGE_LED,
 };
 
 // HID class request codes.
@@ -179,6 +182,13 @@ pub static ATTACHED_USB_KBD_COUNT: core::sync::atomic::AtomicU32 =
 // parent mod re-export.
 use crate::hid::kbd_mod;
 
+/// The scancode Linux hid-input gives a keyboard-page usage
+/// (`usage->hid`): `page << 16 | usage`. It is the `MSC_SCAN` value and what
+/// `EVIOCSKEYCODE` looks a key up by.
+fn hid_scancode(usage: u32) -> u32 {
+    (u32::from(USAGE_PAGE_KEYBOARD) << 16) | usage
+}
+
 /// Decode the HID modifier byte into a Modifiers bitset and push
 /// individual modifier KeyEvents for any bit transitions. Also dispatches
 /// each modifier to the evdev DeviceNode for ROUTER delivery.
@@ -194,30 +204,35 @@ fn diff_modifiers(prev_byte: u8, cur_byte: u8, node: &DeviceNode) -> (usize, Mod
 
     // HID modifier bit → (KeyCode for legacy ring, evdev code for ROUTER).
     // Evdev codes from linux/include/uapi/linux/input-event-codes.h.
-    let mod_pairs: &[(u8, KeyCode, u16)] = &[
-        (kbd_mod::LCTRL, KeyCode::LeftCtrl, 29),
-        (kbd_mod::LSHIFT, KeyCode::LeftShift, 42),
-        (kbd_mod::LALT, KeyCode::LeftAlt, 56),
-        (kbd_mod::LGUI, KeyCode::LeftMeta, 125),
-        (kbd_mod::RCTRL, KeyCode::RightCtrl, 97),
-        (kbd_mod::RSHIFT, KeyCode::RightShift, 54),
-        (kbd_mod::RALT, KeyCode::RightAlt, 100),
-        (kbd_mod::RGUI, KeyCode::RightMeta, 126),
+    // HID keyboard-page usages for the modifiers are 0xE0..=0xE7
+    // in bit order; MSC_SCAN carries (page << 16) | usage, as
+    // Linux hid-input reports it (`usage->hid`).
+    let mod_pairs: &[(u8, KeyCode, u16, u32)] = &[
+        (kbd_mod::LCTRL, KeyCode::LeftCtrl, 29, 0xE0),
+        (kbd_mod::LSHIFT, KeyCode::LeftShift, 42, 0xE1),
+        (kbd_mod::LALT, KeyCode::LeftAlt, 56, 0xE2),
+        (kbd_mod::LGUI, KeyCode::LeftMeta, 125, 0xE3),
+        (kbd_mod::RCTRL, KeyCode::RightCtrl, 97, 0xE4),
+        (kbd_mod::RSHIFT, KeyCode::RightShift, 54, 0xE5),
+        (kbd_mod::RALT, KeyCode::RightAlt, 100, 0xE6),
+        (kbd_mod::RGUI, KeyCode::RightMeta, 126, 0xE7),
     ];
     let mut emitted = 0usize;
-    for &(bit, code, evdev_code) in mod_pairs {
+    for &(bit, code, evdev_code, usage) in mod_pairs {
         let was = prev_byte & bit != 0;
         let now = cur_byte & bit != 0;
         if was != now {
-            // Legacy global ring.
+            // Legacy global ring, through the node's keymap.
+            let scan = hid_scancode(usage);
+            let code = node.console_key_for(scan, code);
             let mods = update_modifiers(code, now);
             push_global(InputEvent::Key(KeyEvent {
                 code,
                 pressed: now,
                 modifiers: mods,
             }));
-            // evdev ROUTER.
-            dispatch_key_to_node(node, evdev_code, now);
+            // evdev ROUTER, MSC_SCAN (keyboard page 0x07) first.
+            dispatch_key_with_scan_to_node(node, evdev_code, now, scan);
             emitted += 1;
         }
     }
@@ -249,10 +264,11 @@ pub fn diff_keycodes(
         }
         if !cur.contains(&k) {
             let kc = usage_to_keycode(k);
+            let scan = hid_scancode(u32::from(k));
             // Legacy ring.
-            push_key(kc, false);
+            push_key(node.console_key_for(scan, kc), false);
             // evdev ROUTER — use KeyCode as u16 (matches set-1/evdev code).
-            dispatch_key_to_node(node, kc as u16, false);
+            dispatch_key_with_scan_to_node(node, kc as u16, false, scan);
             emitted += 1;
         }
     }
@@ -263,10 +279,11 @@ pub fn diff_keycodes(
         }
         if !prev.contains(&k) {
             let kc = usage_to_keycode(k);
+            let scan = hid_scancode(u32::from(k));
             // Legacy ring.
-            push_key(kc, true);
+            push_key(node.console_key_for(scan, kc), true);
             // evdev ROUTER.
-            dispatch_key_to_node(node, kc as u16, true);
+            dispatch_key_with_scan_to_node(node, kc as u16, true, scan);
             emitted += 1;
         }
     }
@@ -404,7 +421,12 @@ pub async fn try_switch_to_report_protocol(
 ///
 /// Mirrors the i8042 keyboard capability setup in
 /// `drivers/input/src/i8042.rs::init`.
+///
+/// The keymap covers what a boot report can carry: usages 0x04 (`a`) to
+/// 0xE7 (Right GUI); 0x00 to 0x03 are "no key" and the error codes.
 pub fn keyboard_evdev_caps() -> DeviceCaps {
+    const FIRST_KEY_USAGE: u8 = 0x04;
+    const LAST_MODIFIER_USAGE: u8 = 0xE7;
     let mut caps = DeviceCaps::new();
     // Boot-protocol keycode range (set-1 / evdev 1..=127).
     for c in 1u16..=127 {
@@ -423,6 +445,21 @@ pub fn keyboard_evdev_caps() -> DeviceCaps {
     ] {
         caps.add_key(c);
     }
+    // One row per key usage, unmapped ones included, so EVIOCSKEYCODE can
+    // give any of them a keycode.
+    let mut keymap = Keymap::new();
+    for usage in FIRST_KEY_USAGE..=LAST_MODIFIER_USAGE {
+        let code = match usage_to_keycode(usage) {
+            KeyCode::Unknown => key::KEY_UNKNOWN,
+            code => code as u16,
+        };
+        keymap.push(hid_scancode(u32::from(usage)), code);
+    }
+    caps.set_keymap(keymap);
+    // Autorepeat (EV_REP): boot-protocol keyboard.
+    caps.add_rep();
+    // Raw HID usage as MSC_SCAN before each EV_KEY (#4139).
+    caps.add_msc(msc::MSC_SCAN);
     caps
 }
 
@@ -619,6 +656,42 @@ pub(crate) mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/hid/keyboard", smoke_kbd_boot_no_keys);
+
+    /// #4139: boot keyboard emits EV_MSC MSC_SCAN ((page 0x07 << 16)
+    /// | usage) before the EV_KEY in the same frame, and advertises
+    /// the mscbit.
+    fn smoke_kbd_msc_scan_emission() -> TestResult {
+        use narf_input::evdev::EventType;
+        init_global_ring(64);
+        __reset_global_ring_for_test();
+        narf_input::__reset_modifiers_for_test();
+        let mut kbd = make_test_kbd();
+        let Some(reader) = ROUTER.open_reader(kbd.evdev_id) else {
+            return TestResult::Fail("open_reader for test keyboard failed");
+        };
+        // LSHIFT + A.
+        let raw: [u8; 8] = [0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00];
+        if process_boot_report(&mut kbd, &raw) != 2 {
+            return TestResult::Fail("expected modifier + key events");
+        }
+        let mut scans = alloc::vec::Vec::new();
+        let mut keys = alloc::vec::Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            match ev.type_ {
+                EventType::Msc => scans.push((ev.code, ev.value)),
+                EventType::Key => keys.push((ev.code, ev.value)),
+                _ => {}
+            }
+        }
+        if scans != alloc::vec![(msc::MSC_SCAN, 0x7_00E1), (msc::MSC_SCAN, 0x7_0004)] {
+            return TestResult::Fail("MSC_SCAN values are not (0x07<<16)|usage in order");
+        }
+        if keys.len() != 2 {
+            return TestResult::Fail("EV_KEY events missing beside MSC_SCAN");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/hid/keyboard", smoke_kbd_msc_scan_emission);
 
     // ── Test 2: boot-protocol — 3 keys + LSHIFT ──────────────────────
 

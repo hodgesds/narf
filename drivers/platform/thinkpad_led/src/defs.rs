@@ -212,3 +212,53 @@ impl GenericLed {
         }
     }
 }
+
+/// Generic-LED level decision (#2448): the EC `LED` object's
+/// second argument shapes from Linux `led_set_status`
+/// (`thinkpad_acpi.c:5680-5689`, NEW mode) — `0x00` off, `0x80`
+/// on, `0xC0` blink. Both backends previously open-coded these
+/// literals (builtin a match, module an if/else with no blink
+/// arm), so the shapes could drift between builds. This is the
+/// one definition at the defs boundary both consume.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GenericLedState {
+    Off,
+    On,
+    Blink,
+}
+
+impl GenericLedState {
+    /// The `LED(index, arg)` second argument for this state.
+    pub const fn acpi_arg(self) -> u64 {
+        match self {
+            GenericLedState::Off => 0x00,
+            GenericLedState::On => 0x80,
+            GenericLedState::Blink => 0xC0,
+        }
+    }
+
+    /// Validate a classdev brightness level for a generic LED:
+    /// 0 off, 1 on, 2 blink; anything above is refused rather
+    /// than clamped into a state the caller did not ask for.
+    /// (The registered generic defs cap `max_brightness` at 1,
+    /// so blink stays unreachable through sysfs until a def
+    /// opts into it — the validation is ready either way.)
+    pub const fn from_level(level: u32) -> Option<Self> {
+        match level {
+            0 => Some(GenericLedState::Off),
+            1 => Some(GenericLedState::On),
+            2 => Some(GenericLedState::Blink),
+            _ => None,
+        }
+    }
+
+    /// The on/off projection the current `Backend::set_generic`
+    /// shape carries.
+    pub const fn from_on(on: bool) -> Self {
+        if on {
+            GenericLedState::On
+        } else {
+            GenericLedState::Off
+        }
+    }
+}

@@ -2,109 +2,22 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! X25519 Diffie-Hellman (RFC 7748 §5) over the in-tree Curve25519 field.
+//! X25519 Diffie-Hellman (RFC 7748 §5) for the TLS 1.3 key share.
 //!
-//! The Montgomery ladder runs on `narf_crypto::curve25519::FieldElement`
-//! (5×51-bit limbs, `mul` fully reduces, `sub` weak-reduces), so the
-//! ladder needs no local field code. Conditional swaps are done with
-//! field-arithmetic masks — no branch on a secret bit — and the scalar is
-//! clamped per RFC 7748 §5 (`k[0] &= 248; k[31] &= 127; k[31] |= 64`).
+//! The implementation is `narf_crypto::x25519`, NARF's single X25519
+//! (also behind the crypto API's `curve25519` kpp and the
+//! X25519MLKEM768 / X-Wing hybrids); this module re-exports it under the
+//! names the TLS client uses. `x25519` refuses an all-zero shared secret
+//! (RFC 7748 §6.1; RFC 8446 §7.4.2 requires the check for TLS), and the
+//! scalar is clamped per RFC 7748 §5.
 //!
 //! References (public-only):
-//! - RFC 7748 §5 — the X25519 function, ladder pseudocode, `A = 486662`,
-//!   base point `u = 9`, `a24 = (A - 2) / 4 = 121665`.
+//! - RFC 7748 §5.2 / §6.1 — test vectors (used by the tests below).
 //!   <https://datatracker.ietf.org/doc/html/rfc7748#section-5>
-//! - RFC 7748 §5.2 — Alice/Bob test vectors (used by the unit test below).
 //! - RFC 8446 §4.2.7 — TLS 1.3 key_share: the client offers the X25519
 //!   public key; the shared secret feeds the handshake key schedule.
-//!
-//! An all-zero shared secret is rejected (RFC 7748 §6.1: the check "MAY"
-//! be performed; we fail closed — a zero output means the peer sent a
-//! small-order point and contributed nothing).
 
-use narf_crypto::curve25519::FieldElement;
-
-/// `a24 = (A - 2) / 4 = 121665` for Curve25519 (`A = 486662`, RFC 7748
-/// §4.1), little-endian.
-const A24: FieldElement = FieldElement::from_bytes(&[
-    0x41, 0xdb, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0,
-]);
-
-/// The X25519 base point, `u = 9` (RFC 7748 §4.1), little-endian.
-const BASE_POINT: [u8; 32] = [
-    9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
-
-/// Constant-time conditional swap of two field elements, `swap ∈ {0, 1}`.
-///
-/// Implemented with a field-arithmetic mask (`mask` is the field element
-/// 0 or 1, built without branching on `swap`): `t = mask * (a - b)`,
-/// `a' = a - t`, `b' = b + t`. When `swap == 1`, `t = a - b` and the pair
-/// exchanges; when `swap == 0`, `t = 0` and the pair is unchanged.
-fn cswap(swap: u8, a: &mut FieldElement, b: &mut FieldElement) {
-    let mut mask_bytes = [0u8; 32];
-    mask_bytes[0] = swap & 1;
-    let mask = FieldElement::from_bytes(&mask_bytes);
-    let diff = a.sub(b);
-    let t = mask.mul(&diff);
-    *a = a.sub(&t);
-    *b = b.add(&t);
-}
-
-/// X25519 scalar multiplication, RFC 7748 §5.
-///
-/// `scalar` is clamped in place per the spec. Returns `None` when the
-/// shared secret is all zero (small-order peer point — fail closed).
-pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> Option<[u8; 32]> {
-    let mut k = *scalar;
-    k[0] &= 248;
-    k[31] &= 127;
-    k[31] |= 64;
-
-    let x1 = FieldElement::from_bytes(point);
-    let mut x2 = FieldElement::ONE;
-    let mut z2 = FieldElement::ZERO;
-    let mut x3 = x1;
-    let mut z3 = FieldElement::ONE;
-    let mut swap: u8 = 0;
-
-    // RFC 7748 §5 ladder, bits 254 down to 0.
-    for t in (0..=254).rev() {
-        let k_t = (k[t >> 3] >> (t & 7)) & 1;
-        swap ^= k_t;
-        cswap(swap, &mut x2, &mut x3);
-        cswap(swap, &mut z2, &mut z3);
-        swap = k_t;
-
-        let a = x2.add(&z2);
-        let aa = a.square();
-        let b = x2.sub(&z2);
-        let bb = b.square();
-        let e = aa.sub(&bb);
-        let c = x3.add(&z3);
-        let d = x3.sub(&z3);
-        let da = d.mul(&a);
-        let cb = c.mul(&b);
-        x3 = da.add(&cb).square();
-        z3 = x1.mul(&da.sub(&cb).square());
-        x2 = aa.mul(&bb);
-        z2 = e.mul(&aa.add(&A24.mul(&e)));
-    }
-    cswap(swap, &mut x2, &mut x3);
-    cswap(swap, &mut z2, &mut z3);
-
-    let out = x2.mul(&z2.invert()).to_bytes();
-    if out.iter().all(|&b| b == 0) {
-        return None;
-    }
-    Some(out)
-}
-
-/// X25519 public key for a private scalar: `X25519(scalar, 9)`.
-pub fn x25519_public(scalar: &[u8; 32]) -> Option<[u8; 32]> {
-    x25519(scalar, &BASE_POINT)
-}
+pub use narf_crypto::x25519::{x25519, x25519_public};
 
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {

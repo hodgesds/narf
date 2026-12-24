@@ -702,7 +702,8 @@ fn smoke_xe_pxp_protected_queue_lrc_registers_run_alone_through_the_guc() -> Tes
                 }
             }
             now = t;
-            if fence.result().is_some() {
+            // The fence signals at the breadcrumb; deregistration follows.
+            if fence.result().is_some() && gt.contexts_retired() {
                 break;
             }
         }

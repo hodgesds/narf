@@ -56,14 +56,14 @@ The scheduler debugfs choice files (`sched/policy`,
 bracketed first among the fixed option set, Linux block-scheduler style
 (e.g. `sched/quantum_unit` reads `[nanos] cycles instructions`), and
 `sched/classes` lists the classes the installed policy dispatches
-(`realtime interactive [default] batch idle` under the class and eevdf
-schedulers, which both dispatch `SchedClass`; `(none)` under fifo,
+(`realtime interactive [default] batch idle` under the class, eevdf
+and boost schedulers, which all dispatch `SchedClass`; `(none)` under fifo,
 priority, or an external policy). The bracket is the default class an
 unspecified kernel spawn gets; writing a class name sets it only where
 the read lists classes — under a `(none)` policy the write fails with
 `EINVAL` and changes nothing, and user tasks always keep their Linux
 policy class rather than the kernel default. `sched/policy` is writable: writing one
-of the four built-in names (`eevdf`, `class`, `fifo`, `priority`) installs
+of the five built-in names (`eevdf`, `boost`, `class`, `fifo`, `priority`) installs
 that policy (Linux `sched_features` is likewise a writable name list that
 rejects unknown names, `kernel/sched/debug.c::sched_feat_write`); any other
 input fails with `EINVAL` and leaves the installed policy unchanged.
@@ -79,6 +79,12 @@ fair slice that `sched_getattr` and `sched_rr_get_interval` report
 (`debugfs::sched_base_slice_ns()`); a write is clamped to 0.1–100 ms and
 reads back clamped. `sched/tunable_scaling` (`0`, the slice does not scale
 with CPUs) is 0444.
+`sched/boost/` has one 0644 file per value of the boost policy that can be tuned
+(`narf_scheduler::BOOST_TUNABLES`: `name()`, `range()`, `get()`, `set(u64) ->
+bool`). They parse as the `u32` files do, but a value outside the file's range
+fails with `EINVAL` and changes nothing: none is truncated or clamped. The files
+exist under every policy, and only the boost policy uses them. What each does is
+in `scheduler/specification/scheduling-policies.md` §5.1.
 Instruction-mode admission and limits are defined in
 `scheduler/specification/spec.md` §3.1.1.
 
@@ -117,10 +123,12 @@ request queue gets the queue files (`state` with the `run` / `start` /
 `kick` writes, `pm_only`, `poll_stat`, `requeue_list`, `zone_wplugs`),
 `hctx<N>/` per hardware queue (`state`, `flags`, `dispatch`, `ctx_map`,
 `tags_bitmap` from the block stage's numbered tags in
-`sbitmap_bitmap_show` form, `sched_tags`, `sched_tags_bitmap`, `active`,
-`dispatch_busy`, `type`) and `hctx<N>/cpu<M>/` (the three empty rq lists)
-for the CPUs it serves (`cpu % nr_hw_queues`). `busy` and `tags` are not
-published (no per-request records, no `sbitmap_queue`).
+`sbitmap_bitmap_show` form, `sched_tags`, `sched_tags_bitmap` from its
+scheduler tags, `active`, `dispatch_busy`, `type`) and `hctx<N>/cpu<M>/` (the three empty rq lists)
+for the CPUs it serves (`cpu % nr_hw_queues`). With mq-deadline there is
+`sched/` (`batching`, `starved`, `async_depth`, `dispatch`,
+`owned_by_driver`, `queued`). `busy`, `tags` and the scheduler's request
+lists are not published (no per-request records, no `sbitmap_queue`).
 `dynamic_debug/control` (0644, also `/proc/dynamic_debug/control`) reads
 and writes `narf_console::dynamic_debug`'s callsite table; a write over
 4095 bytes is `E2BIG`, a failing query `EINVAL`. `dyndbg=` boot parameters
@@ -133,6 +141,68 @@ is installed before the boot snapshot. Late registrations emit parent then
 child ADD notifications after publication; removal emits child then parent
 REMOVE notifications and removes discovery links. Refresh preserves existing
 kobject identity and emits no duplicate ADD notifications.
+A lookup of `/dev/input/eventN` returns the node without an evdev client;
+`open(2)` creates one, so `stat` and `O_PATH` take no events and count as no
+reader. Reads return whole 24-byte `struct input_event` records: `EAGAIN` (or
+a wait on the client's readiness) while the client's queue is empty, `EINVAL`
+below one record, `ENODEV` once the device is gone or the client revoked. The
+`EVIOC*` ioctls follow `evdev_do_ioctl`, with `EINVAL` for an unknown request.
+`EVIOCSFF` and `EVIOCRMFF` wait for the device's driver. The last close of the
+open file erases the effects the client uploaded (`evdev_release`), in a task
+of its own where the driver has to be told, or before the device's next upload
+if that comes first. A write to a hardware `eventN` may
+hold `EV_LED`, `EV_SND` and `EV_FF` records the device declares and the
+`SYN_REPORT` behind them, nothing else.
+
+`/dev/input/jsN` (13:N), `/dev/input/mouseN` (13:(32+N)) and
+`/dev/input/mice` (13:63) follow `drivers/input/joydev.c` and `mousedev.c`
+(`filesystem/src/devfs_input/legacy.rs`). `mice` is always there; the others
+come and go with their devices, and with them their sysfs nodes beside
+`eventN`, their class and `/sys/dev/char` links, their `-joystick` and
+`-mouse` aliases and their `ADD` and `REMOVE` notifications. Numbers are used
+again, so owner and mode (root, 0600 at first) belong to the device and a
+looked-up node opens whichever device has its number then. A joystick read
+below 8 bytes is `EINVAL`, one of exactly 12 the state in the 0.x layout, any
+other whole events; an unknown request is `EINVAL`. A mouse has no requests
+(`ENOTTY`). `/dev/psaux` is not there, as in a Linux without
+`CONFIG_INPUT_MOUSEDEV_PSAUX`.
+
+`/dev/uinput` follows `drivers/input/misc/uinput.c`. An open describes one
+device (`UI_SET_*BIT`, `UI_DEV_SETUP`, `UI_ABS_SETUP`, or a written `struct
+uinput_user_dev`), `UI_DEV_CREATE` registers it, and `UI_DEV_DESTROY` or the
+last close removes it. Writes are the device's events; those of a type or code
+it did not declare are dropped. Reads are what clients sent it: LED, sound and
+`EV_FF` play events, and `EV_UINPUT` for an effect upload or erase the process
+settles with `UI_BEGIN_FF_*` / `UI_END_FF_*` within 30 seconds. A read is
+`ENODEV` without a device and would-block, never 0 bytes, while nothing is
+queued.
+
+`/dev/uhid` (misc 10:239, mode 0600, `filesystem/src/devfs_uhid.rs`) follows
+`drivers/hid/uhid.c`: the process describes a HID device and plays its
+transport. Each write is one `struct uhid_event`, zero where it is cut short.
+`UHID_CREATE2` registers the device with `narf_input::hid_device` and binds a
+driver (`HidDevice::bind`), so it has a hidraw node and the evdev nodes its
+descriptor asks for; a second one is `EALREADY` (`FsError::AlreadyStarted`),
+an empty descriptor or one above 4096 bytes `EINVAL`. A descriptor that does
+not parse makes a device no driver takes. `UHID_INPUT2` and the older
+`UHID_INPUT` deliver a report, dropped when it is empty or its id is not an
+input report of the descriptor. `UHID_DESTROY` or the last close removes the
+device. Without one these are `EINVAL`, and an event that is not the
+process's to send is `EOPNOTSUPP`. A read is one event, zero-filled to 4376
+bytes and cut to the buffer (below 4 bytes `EINVAL`): `UHID_START` with which
+report types have ids, `UHID_OPEN` / `UHID_CLOSE` for the first and the last
+user, `UHID_OUTPUT`, `UHID_GET_REPORT` / `UHID_SET_REPORT`, `UHID_STOP`. The
+queue holds 31 and loses the newest. A report request is one at a time, waits
+at most 5 seconds for the `*_REPLY` with its id, and is `EIO` when that is
+late, holds an error, or the device goes away.
+
+`FileOps::write_refers_to(buf)` names memory of the caller that a `write(2)`
+request points to; `sys_write` copies it in and calls `write_referring` in
+place of `write`. The old `UHID_CREATE`, which holds its descriptor's address,
+is the one user. LINUX-GAP: through `writev(2)` and the other write calls it is
+`EFAULT`, Linux's `EACCES` for a writer whose credentials are not the opener's
+is not checked, and a `writev(2)` or `readv(2)` of several segments is one
+event, not one for each.
 
 `FileOps::hardware_clock()` optionally returns the retained precision-clock
 interface for a dynamic clock fd, and `FileOps::ptp_clock()` its
@@ -166,6 +236,12 @@ options, creator uid/gid and whether this is the initial mount namespace.
   callback; `register_block_fstype` also records the block-device requirement.
 - Duplicate registration replaces the descriptor. Exact names precede
   explicitly enabled `name.subtype` matches. Aliases are separate entries.
+- `FileSystemType::owner` (`MountOwner`, set with `owned_by`) says whose
+  CAP_SYS_ADMIN a new instance takes, as Linux's `FS_USERNS_MOUNT` and
+  `fc->user_ns` do: `Host` unless the type says otherwise, `User` (tmpfs, ramfs,
+  devpts, bpf, binfmt_misc, overlay, fuse), `Pid` (proc), `Net` (sysfs), `Ipc`
+  (mqueue) or `Cgroup` (cgroup, cgroup2). An alias has its type's. The mount
+  system calls ask it; `init` does not, so a kernel caller may build any type.
 - `registered_fstypes()` snapshots this same catalog for `/proc/filesystems`,
   including unmounted types and the correct `nodev` classification.
 - Registration and lookup never probe devices or construct instances. Callback
@@ -183,37 +259,91 @@ options, creator uid/gid and whether this is the initial mount namespace.
 ### 3.0a.1 Device-mapper activation
 
 `device_mapper::Control` implements `/dev/mapper/control` (character device
-10:236, mode 0600) using Linux's `dm_ioctl` ABI. Every request also requires
-`caller_capable(CAP_SYS_ADMIN)` in the initial user namespace. The supported
-interface version is 4.26.0 and the `crypt` target reports 1.17.0; in
-particular, kernel keyring descriptors and deferred removal are not advertised.
+10:236, mode 0600) using Linux's `dm_ioctl` ABI, as `dmsetup`, LVM and
+`cryptsetup` drive it. Every request requires `caller_capable(CAP_SYS_ADMIN)`
+in the initial user namespace (EACCES without it). The interface version is
+Linux v6.8's, 4.48.0; a status asked for as an IMA measurement is EINVAL. The
+targets are those of `narf_block::dm` (block spec §3.10): `linear`, `striped`,
+`zero`, `error`, `crypt` and `verity`.
 
-The initial command set supports VERSION, LIST_DEVICES, LIST_VERSIONS,
-DEV_CREATE, DEV_REMOVE, DEV_RENAME (including initial UUID assignment),
-DEV_STATUS, TABLE_LOAD, TABLE_CLEAR, TABLE_DEPS, TABLE_STATUS and activation
-through DEV_SUSPEND with the suspend flag clear. A created mapping has no
-active table and zero capacity. TABLE_LOAD builds one inactive crypt target;
-resume publishes that target. Active table replacement, live suspension,
-key messages, event waits, and unsupported targets/options return errors.
-These are not simulated successes. Removal returns EBUSY while any open,
-mounted filesystem or stacked mapping retains the mapped block device, and so
-does suspension of such an active mapping (an unheld one reports the
-unimplemented live suspension as unsupported).
+All 18 commands are implemented (`drivers/md/dm-ioctl.c`):
+
+- DEV_CREATE makes a device with no table: zero capacity, I/O fails, not
+  suspended. A name or UUID in use is EBUSY. With PERSISTENT_DEV the minor
+  asked for is used.
+- TABLE_LOAD builds a table of any number of targets beside the one in use;
+  the first is also checked against its devices' limits (`dm_setup_md_queue`).
+  It announces the disk (ADD) the first time. A table may not map onto its own
+  device, directly or through others, nor make a stack of more than 17 mapped
+  devices, and is refused (EROFS) for writing over
+  a device that is read-only or that `narf.disks` protects.
+- DEV_SUSPEND with the suspend flag holds back new I/O and waits for what is in
+  the table; without NOFLUSH or SKIP_LOCKFS it first syncs the filesystems
+  mounted from the device. Without the flag it switches to the loaded table,
+  if any (a table its devices cannot hold is EINVAL and leaves the device
+  suspended on the old one, as does one with another logical block size while
+  something holds the device), lets I/O through, and emits CHANGE with
+  `DM_COOKIE=<event_nr>` and, when the size changed, `RESIZE=1`. The queue
+  limits, the size every open handle sees and the `slaves`/`holders` links
+  follow the new table.
+- DEV_REMOVE is EBUSY while an open, mounted filesystem or stacked mapping
+  holds the device, or with DEFERRED_REMOVE is put off until the last holder
+  is gone (looked for every 50 ms); `@cancel_deferred_remove` takes that back.
+  REMOVE_ALL removes what nothing holds.
+- DEV_RENAME sets a name, or the UUID of a device without one, and emits
+  CHANGE.
+- DEV_STATUS, TABLE_CLEAR, TABLE_DEPS, TABLE_STATUS (info and table lines,
+  with BUFFER_FULL when the reply does not fit), LIST_DEVICES (event numbers,
+  UUIDs, prefix filter), LIST_VERSIONS and GET_TARGET_VERSION report state;
+  QUERY_INACTIVE_TABLE selects the loaded table.
+- DEV_WAIT sleeps until the device's event number differs from the caller's or
+  a signal arrives. A poll of the control file reports events after its open or
+  its last DEV_ARM_POLL.
+- TARGET_MSG goes to the target at a sector. DEV_SET_GEOMETRY sets what
+  `HDIO_GETGEO` reports, until the size changes.
+
+I/O of a suspended device sleeps, uninterruptibly as on Linux. Removal ends the
+wait with an error. An async submitter sleeps in its own future
+(`BlockDeviceSync::held_back`, block spec §3.10), so the task that will resume
+the device can run. `sync(2)` sends no cache flush to a suspended device.
+
+DEV_SUSPEND waits for the write-back and for the requests in the table under a
+lock of the one mapping (`md->suspend_lock`), not under the lock the other
+commands share: a request may be waiting for another mapping to be resumed. A
+signal ends the wait for the requests (EINTR) and lets I/O through again.
+
+Differences from Linux: the logical block size of a held device is fixed, since
+requests are numbered in blocks and not in sectors; suspension syncs but does not freeze the filesystem, so
+a snapshot taken under it is one a journal recovers; a crypt table is not
+loaded over a live crypt table (below); the `@stats` messages, the crypt
+target's key messages and IMA measurement are absent; a table's device paths
+are registry names, `/dev/mapper/<name>` or `major:minor`, not arbitrary
+symlinks.
 
 `cryptsetup` performs LUKS parsing, key derivation and key authentication in
-userspace. The target accepts an explicit 32- or 64-byte AES-XTS key with
-`aes-xts-plain64` (or `capi:xts(aes)-plain64`), validated payload bounds and
-512/1024/2048/4096-byte encryption sectors. The ordinary single-segment
-LUKS1/LUKS2 activation path can therefore use the existing Linux tool.
-`sector_size`, `iv_large_sectors`, and explicit `allow_discards` are supported.
-The workqueue placement options are accepted by the synchronous crypt engine;
-unsupported ciphers, integrity profiles and options are rejected.
+userspace. TABLE_LOAD hands the target line to `narf_block::dm_crypt::crypt_ctr`
+(block `encrypted.md` §3.5): any cipher specification in either Linux syntax
+whose transforms the crypto API has (`aes-xts-plain64`,
+`capi:xts(aes)-plain64`, `aes-cbc-essiv:sha256`, `aes-cbc-lmk`, ...), a hex
+key or a `:<size>:logon|user:<desc>` key from the caller's keyrings,
+validated payload bounds and 512/1024/2048/4096-byte encryption sectors. The
+ordinary single-segment LUKS1/LUKS2 activation path can therefore use the
+existing Linux tool. `sector_size`, `iv_large_sectors`, and explicit
+`allow_discards` are supported. The workqueue placement options are
+accepted by the synchronous crypt engine and reported in the status.
+Integrity profiles (`integrity:`, AEAD, the `random` IV) and unknown options
+are rejected. A refused table logs Linux's `device-mapper: table: 253:<minor>:
+crypt: <message>` and fails with its errno where the filesystem error set has
+it (ENOENT, ENOMEM, ENODEV, EROFS, EACCES; otherwise EINVAL). The status
+lists the features in Linux's fixed order and a keyring key by its
+description.
 
-Ioctl allocation is capped at 1 MiB and mapping count at 256. Copied table
+Ioctl allocation is capped at 1 MiB. Copied table
 buffers and decoded keys use zeroizing storage. SECURE_DATA requests clear
 the user input buffer before processing; table status returns a zero-filled
-key placeholder preserving key length, never the volume key. Active reload is
-refused so this redacted status cannot be used to replace a live key.
+key placeholder preserving key length, never the volume key. Loading a crypt
+table over a live crypt table is refused (EBUSY), so this redacted status
+cannot be used to replace a live key.
 The mapped adapter retains guarded backing devices. Neither raw supplied
 keys nor mapping creation confer authenticated encrypted-root write authority;
 `narf.disks` continues to gate both the mapped view and its backing disk.
@@ -225,23 +355,48 @@ sysfs; procfs reports the same major/minor. Node discovery is synchronous and
 does not require udev. `/dev/mapper` also accepts symlinks, renames and
 unlinks as devtmpfs does, so udev's own `mapper/<name>` link (a temporary
 name renamed into place) replaces the synthesized one; such links are dropped
-with their mapping. Udev-cookie events are not claimed for control-device
-activations: the UEVENT_GENERATED output flag remains clear. `block_source_name` resolves mapper
+with their mapping. A resume, rename or removal that emitted its uevent sets the
+UEVENT_GENERATED output flag, and udev's rules then complete the cookie.
+`block_source_name` resolves mapper
 aliases for named filesystem constructors, including Btrfs and ext4 mounts.
 Linux's historical libdevmapper existence bit is preserved in successful
-responses. With the advertised ABI version, libdevmapper completes its own
-udev cookie when the response reports no generated event.
+responses.
 Block nodes implement `BLKROGET` using their effective read-only state, in
 addition to the existing size and sector-geometry queries used by cryptsetup.
 `BLKBSZGET` writes a four-byte C `int`, matching Linux's historical payload
 ABI even though its command number encodes an eight-byte `size_t`; bytes
-after that result remain untouched.
+after that result remain untouched. `BLKCRYPTOIMPORTKEY`,
+`BLKCRYPTOGENERATEKEY` and `BLKCRYPTOPREPAREKEY` go to
+`narf_block::blk_crypto::ioctl` with the device's crypto profile (a
+partition's is its disk's; `EOPNOTSUPP` without one).
+
+`BLKRRPART` reads a disk's partition table again and `BLKPG` adds, deletes or
+resizes one partition without looking at the table (block §3.5). Both need
+`CAP_SYS_ADMIN` (`EACCES`) and a whole disk (`EINVAL` on a partition). A
+partition to be removed must not be in use, and one to be added must not take
+blocks or a number of another (`EBUSY`); a range that is empty, unaligned to
+the logical block or past the end of the disk is `EINVAL`, and a partition
+that does not exist `ENXIO`, as is a disk that another has replaced since it
+was opened. A partition that is writable only by a `narf.disks` designation
+cannot grow (`EPERM`). `BLKRRPART` is `EINVAL` on a device-mapper disk, and on a loop device without `LO_FLAGS_PARTSCAN`, which `BLKPG` does not need.
+`sysfs::partitions_changed` then brings the tree up to date and emits `remove`
+for the partitions that went, `change` for the disk when it was read again and
+has a table, and `add` for those that came. Owner and mode set on a node in
+`/dev` go with its partition (LINUX-GAP: not when a driver takes a whole disk
+away, where the next one of that name has them).
+LINUX-GAP: `BLKRRPART` does not look for an exclusive opener of the whole disk,
+`BLKPG_RESIZE_PARTITION` past the end of the disk is `EINVAL`, where v6.8
+accepts it, and `BLKPG` takes the 64-bit layout of its argument only.
+
+A target may announce a condition of its own in a CHANGE uevent of the mapping
+(`EventSink::uevent`): `verity` names a corrupt block.
 
 `sysfs::refresh_block_devices()` refreshes discovery links without emitting
 uevents or completing cookies. DM nodes live at `/sys/devices/virtual/block/dm-N`
 with `/sys/block`, `/sys/class/block` and `/sys/dev/block/253:N` aliases;
 `dm/{name,uuid,suspended}` and size/geometry attributes reflect live state.
-Identity-bound `slaves`/`holders` links describe the backing dependency.
+Identity-bound `slaves`/`holders` links describe the backing dependencies, one
+pair per device of the active table.
 `/sys/class/misc/device-mapper` and `/proc/misc` identify control device 10:236;
 `/proc/partitions` and `/proc/diskstats` use the same block device numbers.
 
@@ -276,8 +431,8 @@ dependency. `crypt` must be an authenticated LUKS open of exactly the
 registered `backing_name`; the entry is registered through
 `narf_block::registry::register_encrypted_root`, so it keeps exactly that
 partition's write authority and `narf.disks` gates it as before. Its table is
-never replaced while registered (TABLE_LOAD and resume refuse an active
-mapping); DEV_REMOVE and DEV_SUSPEND return EBUSY while the root is mounted.
+never replaced while registered: TABLE_LOAD and suspension of this mapping
+return EBUSY, and so does DEV_REMOVE while the root is mounted.
 No `allow_discards`, cryptsetup's default. DEV_STATUS reports it ACTIVE with
 a nonzero open count while mounted, which libcryptsetup's `crypt_status`
 reports as `CRYPT_BUSY`: the installed system's `systemd-cryptsetup attach`
@@ -301,7 +456,7 @@ initrd. A first ADD without it is treated as Linux treats `dm_create`'s ADD:
 
 `device_mapper::device_number(registry_name)` and
 `device_mapper::mapping_info(registry_name)` supply non-secret discovery
-snapshots. Dependency snapshots include the immutable backing registration ID,
+snapshots. Dependency snapshots include the immutable backing registration IDs,
 so removal/reuse of a registry name cannot relink a stale mapping to new media.
 
 ### 3.0d Random devices and the userspace CSPRNG floor
@@ -316,9 +471,11 @@ and the ELF `AT_RANDOM` aux vector. The pool's entropy contract (issue
   x86_64 / RNDR-RNDRRS on aarch64, SP 800-90B health-tested) whenever a
   seed-grade source is present, else — x86_64 only — the protocol adapter
   over RDRAND, recorded as the pool's **Conditioned** seed class, else —
-  when no architectural source exists at all — a registered virtio-rng
-  device draw (VirtIO 1.2 §5.4), recorded as the pool's **VirtioRng**
-  seed class. VirtioRng is host-provided entropy, not architectural
+  when no architectural source exists at all — 256 bits credited by
+  the hardware RNG core's feeder from a device source (virtio-rng,
+  VirtIO 1.2 §5.4; a TPM; the SMCCC TRNG; an SoC RNG block; crypto
+  spec §3.2), recorded as the pool's **HwRng** seed class. HwRng is
+  device-provided entropy, not architectural
   entropy: it is explicitly labelled wherever the class is observable
   and is never permitted to seed key generation. No other source
   exists: there is no cycle-counter or timer fallback, and a
@@ -335,7 +492,7 @@ and the ELF `AT_RANDOM` aux vector. The pool's entropy contract (issue
   cryptographic interface.
 - The seed class is observable, never silent: `csprng::seed_class()`,
   the boot console line, and the kernel log announce a Conditioned or
-  VirtioRng seed or an unseeded pool; `RNDGETENTCNT` and
+  HwRng seed or an unseeded pool; `RNDGETENTCNT` and
   `/proc/sys/kernel/random/entropy_avail` report `entropy_avail_bits()`
   (4096 seeded, 0 unseeded) rather than constants. The read-only
   `/proc/sys/kernel/random/poolsize` reports that capacity in bits
@@ -365,7 +522,9 @@ video and RFCOMM installation wrappers adapt to this provider API.
 The existing `/dev/disk/by-*` and `/dev/input/by-*` writable symlink
 overlays support same-directory atomic rename, including replacement of an
 alias, so udev can publish a staged symlink. An overlay takes precedence over
-a generated alias of the same name and enumeration lists that name once.
+a generated alias of the same name and enumeration lists that name once. A
+generated `by-label`, `by-uuid` or `by-partuuid` alias that several disks carry
+names a built-in one before a removable one, as `root=` does.
 Protected static root paths cannot be replaced: renaming a staged symlink to
 a static symlink with the same destination only consumes the staged entry,
 preserving the static inode and target. `/dev/rtc0` ownership and permissions
@@ -403,6 +562,10 @@ callback. `populate_all()` snapshots callbacks and invokes them without its
 lock. Providers support explicit refresh after probes and use the existing
 kobject/class registration API. Every sysfs mount shares that live graph;
 mounting a new view never repopulates it or emits device ADD events.
+`sysfs::class_device_unregister(class, name)` removes a class device's
+`/sys/class/<class>/<name>` entry (directory or link placement) at driver
+teardown, returning whether an entry was removed; a second call is a
+no-op, and readers holding the kobject keep it alive.
 For network interfaces registered or updated after boot population,
 `sysfs::sync_net_iface(name, emit)` publishes or reparents `/sys/class/net/<name>`,
 its canonical `/sys/devices/.../net/<name>` kobject, and any wireless
@@ -536,7 +699,13 @@ and runs again when woken; a signal ends it with `EINTR`. `poll` is unchanged.
 
 `root_mount::try_mount_root` and `try_mount_root_with` apply every explicit
 `root=` selector strictly, including `UUID=` via immutable block-volume
-metadata. A selected LUKS1/LUKS2 container is opened through block's installed
+metadata. For an identity (`UUID=`, `PARTUUID=`, `PARTLABEL=`) the built-in
+disks are tried first and the removable ones (USB mass storage `usb-msc<N>`, SD
+cards `sdhci<N>`, `mmcblk<N>` and `sd<N>`; not eMMC `emmc<N>`) after them,
+whatever the probe order. A removable disk that carries the identity as well as
+the built-in disk mounted is named on the console with the `root=/dev/<name>`
+that selects it. A removable disk alone with the identity, or selected by name,
+is the root. A selected LUKS1/LUKS2 container is opened through block's installed
 credential provider, its inner filesystem is detected and mounted, and the
 adapter is published as a device-mapper mapping (`device_mapper::
 activate_boot_root`, §3.0a.1): registry entry `dm-<minor>` (the first, `dm-0`,
@@ -613,6 +782,10 @@ boot). `sync(2)` and the emergency sync of a forced orderly power-off
 (`narf_power::orderly::emergency_sync`) use it; `reboot(2)` does not sync
 (userspace has). `sync_all::runs()` counts the passes started.
 
+`mount_flags_of(id: u64) -> Option<u64>` gives the `MNT_*` flags of the mount `id`
+in whichever mount namespace it is. `None` means that it is mounted nowhere, also
+where files on it are still open.
+
 `/dev` block nodes (`BlockFile`) split a request into device calls of at
 most `max_chunk_lbas(block_size)` LBAs (≤ 65 535, ≤ 1 MiB) and return the
 short count when a later chunk fails. `efivarfs` is read-only (EROFS, mounted
@@ -632,6 +805,12 @@ per call site, and it panics in kernel-test builds unless a test calls
 kernel tasks between polls (`poll_one_round_nested`, one level deep), so a
 lock handed to another task on the same CPU is still claimed.
 `spins_with_user_task()` counts spins that happen with a user task current.
+`wait_sync_can_complete()` reports whether `wait_sync` here can sleep to
+completion (stackful task, or no task current) rather than wait where
+waiting is not allowed (interrupt or trap handler, plain task poll, user
+task without a stackful continuation); a synchronous caller that may not
+start work it cannot finish — ext4's last-reference `mark_clean` in
+`Drop` — asks first and does not start the future when it is false.
 
 ### 3.1 Path and node types
 
@@ -674,6 +853,17 @@ pub fn resolve_async_dentry(
 // Symlink expansion is bounded to one page and returns
 // FsError::OutOfMemory when that scratch page cannot be reserved.
 
+pub type OpenTarget = (Arc<dyn FileOps>, Option<Arc<dyn DirOps>>);
+
+pub fn resolve_async_dentry_parent(
+    root: Arc<Dentry>,
+    path: &str,
+) -> FsFuture<'_, OpenTarget>;
+// resolve_async_dentry plus the directory the walk found the file in
+// (Linux dget_parent of the opened dentry: through a symlink, the
+// directory its target names; for a hard link, the one opened through).
+pub fn resolve_async_parent(root: Arc<dyn DirOps>, path: &str) -> FsFuture<'_, OpenTarget>;
+
 pub fn resolve_directory_dentry_async(
     root: Arc<Dentry>,
     path: &str,
@@ -708,6 +898,7 @@ pub trait DirOps {
     fn dcache_identity(&self) -> (usize, u64, u64); // superblock, inode namespace, inode
     fn rcu_walkable(&self) -> bool;
     fn dcache_case_insensitive(&self) -> bool;
+    fn inode_key(&self) -> InodeKey; // default: (0, dcache_identity().1, ino())
 
     // Name lookup. Ok(node) = positive; Err(NotFound) = the name is absent;
     // any other Err = the lookup failed (Linux `->lookup` returning ERR_PTR).
@@ -717,13 +908,26 @@ pub trait DirOps {
     fn lookup_dir_async(&self, name: &str) -> FsFuture<'_, Arc<dyn DirOps>>;  // default: try_lookup_dir
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>>;                 // infallible convenience
     fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>>;              // infallible convenience
+
+    // Linux `fscrypt_file_open`: the check opening `child`, a file the walk
+    // found here, makes against this directory. The open path (openat
+    // without O_PATH, exec, an ELF interpreter) runs it for an existing
+    // file before O_TRUNC truncates; an error fails the open. None
+    // (default, and any unencrypted directory) = no check.
+    fn check_open_child<'a>(&'a self, child: &'a dyn FileOps) -> Option<FsFuture<'a, ()>>;
 }
 
 impl FsError {
     pub fn is_walk_failure(self) -> bool; // Io | Interrupted | OutOfMemory
+    // A walk failure, or an entry the filesystem refuses to use
+    // or cannot make out (OperationNotPermitted | InvalidData | Corrupted |
+    // BadChecksum): the syscall's answer, never ENOENT.
+    pub fn stops_lookup(self) -> bool;
 }
 // FsError::Interrupted: a killable wait (narf_filesystem::killable) was
 // abandoned because the caller was sent SIGKILL. Maps to EINTR.
+// FsError::NoKey: an fscrypt key is absent (an encrypted file opened or a
+// directory changed while locked, a key the keyring does not hold). ENOKEY.
 
 pub fn begin_path_mutation(
     parent: &dyn DirOps,
@@ -747,6 +951,13 @@ pub fn rename_dentry_same_dir(
     old_name: &str,
     new_name: &str,
 ) -> Option<Arc<Dentry>>; // in-place d_move; None when nothing was cached
+
+pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
+// d_prune_aliases + shrink_dcache_parent for the inodes whose FileOps/DirOps
+// data addresses are `targets`: unhashes every cached dentry naming one and
+// every cached child of one, then awaits one RCU grace period (only when any
+// went) so retired bucket snapshots drop their references. fscrypt key
+// removal (`FscryptInode::lock_files`) uses it.
 ```
 
 - Resolution is **always scoped to `root`**. There is no path escape.
@@ -867,9 +1078,9 @@ pub fn rename_dentry_same_dir(
   failure into `None` and are not used by the walk. A directory with no
   synchronous answer (FAT, exFAT, MINIX, UDF, SquashFS, ISO 9660, 9p, FUSE)
   returns `Err(Unsupported)` from the `try_*` forms rather than a miss.
-  Overlay lookups fail with a layer's walk failure (`is_walk_failure`)
-  instead of treating it as absence in that layer (`ovl_lookup_single`). The
-  syscall layer maps a walk failure on the path to its errno before any
+  Overlay lookups fail with any error of a layer that does not say the name is
+  absent, instead of treating it as absence there (`ovl_lookup_single`). The
+  syscall layer maps one on the path to its errno before any
   ENOENT/ENOTDIR classification, and `open` does not fall through to its
   directory or `O_CREAT` handling on one. That errno is the failing walk's
   own: the stat helpers (`stat_ino_path_dir_aware_ext` and its callers)
@@ -884,6 +1095,18 @@ pub fn rename_dentry_same_dir(
   inode identity)` triple instead, so mutation through any wrapper unhashes
   every cached alias. The namespace is zero for ordinary filesystems and
   distinguishes inode-number domains such as btrfs subvolumes.
+- `DirOps::inode_key` and `FileOps::inode_key` name the inode within its
+  superblock, as the address of a `struct inode` does in Linux: every object
+  for one inode returns the same `InodeKey { dev, space, ino }`, and two
+  inodes of one superblock never share one while an object for each exists.
+  `space` is a btrfs subvolume, or what tells a file from an earlier one with
+  the same number (FAT, exFAT, minix, devpts, `/proc/<pid>`), and `dev` tells
+  the layers of an overlay apart. An `ino` of 0 says that the filesystem
+  cannot name its inodes. Landlock rules are kept by this key.
+- `SuperActive::hold_inode` keeps an inode in use, and so its key from naming
+  another, until the `InodeHold` is dropped. It does not keep the superblock
+  active: the shutdown lets every held inode go before its final sync, as
+  Linux's `security_sb_delete` does.
 - `dcache_case_insensitive` declares that a directory's names are
   case-insensitive: names differing only in letter case denote one entry.
   It defaults to `false` (byte-exact dcache keys) and must be wait-free.
@@ -939,12 +1162,15 @@ pub trait FileOps {
     fn mmap_shared_backing(&self, offset: u64, len: usize, prot: u32) -> Result<MmapBacking, FsError>; // default mmap_backing
     fn validate_mmap(&self, offset: u64, len: usize, prot: u32, flags: u32) -> Result<u32, FsError>;
     fn mmap_max_prot(&self, offset: u64) -> u32;
+    fn mmap_shared_max_prot(&self, offset: u64, prot: u32) -> u32; // default mmap_max_prot
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>>;
     fn mmap_private_pfn(&self, offset: u64) -> Option<PrivatePfnMap>; // default None
     fn mmap_vm_flags(&self, offset: u64) -> MmapVmFlags; // default: none set
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>); // default no-op
     fn mmap_is_ram(&self) -> bool;
     fn supports_mmap_fault(&self) -> bool;
+    fn prepare_shared_writable_mmap(&self) -> Option<FsFuture<'_, ()>>; // default None
+    fn prepare_shared_mmap(&self, offset: u64, len: usize) -> Option<FsFuture<'_, ()>>; // default None
     fn mmap_pinned_file(&self, own: Arc<dyn FileOps>) -> Arc<dyn FileOps>;
     fn mmap_backing_identity(&self) -> usize;
     fn mmap_fault_async(&self, offset: u64) -> FsFuture<'_, u64>;
@@ -992,6 +1218,16 @@ pub trait DrmFence: Send + Sync {
 pub enum InstallFdError { NoDescriptor /* EMFILE */, Report(FsError) }
 
 // IoctlContext additions (defaults: None / Err / false):
+fn fsuid(&self) -> Option<u32>;  // current_fsuid(): fscrypt v2 key claims
+fn euid(&self) -> Option<u32>;   // current_euid()
+fn in_egroup(&self, gid: u32) -> bool; // in_egroup_p
+fn make_kuid(&self, uid: u32) -> Option<u32>; // None: no mapping; also make_kgid
+fn net_ns(&self) -> Option<Arc<dyn NetNs>>; // the calling task's, kept by the Arc
+pub trait NetNs: Send + Sync + Debug {
+    fn id(&self) -> u64;                 // 0: initial namespace
+    fn capable(&self, cap: u32) -> bool; // ns_capable(net->user_ns, cap), now
+}
+fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool;
 fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool)
     -> Result<i32, FsError>; // O_RDONLY; full table is TooManyOpenFiles (EMFILE)
 fn reserve_fd(&self, cloexec: bool)
@@ -1085,12 +1321,17 @@ pub fn unmap_mapping_range(file: &dyn FileOps, new_len: u64) -> Result<(), FsErr
 mode as one create operation when the backend supports it. The default adapts
 legacy backends by creating first and applying both metadata updates; tmpfs /
 `MemFs` initialises the inode and its quota charge atomically before insertion.
+`MemFs::with_seeds` makes its files with mode 0666, `MemFs::with_programs` with
+0755: `execve` refuses a file without an x bit to everybody.
 
 `DirOps::create_socket_with_attrs` carries the resolved filesystem owner and
 mode for a pathname Unix socket. `MemFs` / tmpfs initialise both ownership and
 the inode quota charge before publishing the node; overlayfs forwards all
 attributes to its upper directory. The default adapts legacy socket creators
 by applying ownership to the returned inode and propagating metadata errors.
+FUSE sends `FUSE_MKNOD` with the type and the mode and leaves the owner to the
+server; a reply with no node id, that of the root, or a node of another type is
+`EIO`. An error fails the `bind(2)` that asked for the node.
 
 `FileOps::read_with_options` receives a `ReadOptions { nonblocking }` snapshot
 for one invocation. The default delegates to `read`, preserving ordinary files.
@@ -1221,6 +1462,13 @@ text:
 The state is per thread: `ThreadStat` carries the same two fields, and
 `/proc/<pid>/task/<tid>/status` and `/proc/<tid>/status` report the
 thread's own.
+
+`procfs::install_time_ns_hooks` connects time namespaces (container builds).
+`/proc/<pid>/timens_offsets` (0644) shows and sets the offsets of the namespace
+that the process's children get, and `/proc/<pid>/ns/` has `time` and
+`time_for_children`. `/proc/uptime` and `btime` in `/proc/stat` are in the
+reader's CLOCK_BOOTTIME.
+
 `open_instance_checked` runs after open permission checks, accepts whether
 write access was requested, and can reject the open. It defaults to calling
 `open_instance`; `O_PATH` bypasses per-open setup. Procfs map nodes use it to
@@ -1307,8 +1555,25 @@ the backing object's lock; overlay forwards the operation to its active file.
 device-specific ioctl handlers. Descriptor lookup returns a retained open file
 from the caller's table; process_id supplies its Linux thread-group ID.
 Its default FileOps implementation delegates to the existing ioctl hook;
-overlay forwards it to the active file. Drivers never dereference process
-addresses themselves. `BadFileState` maps to EBADFD (77), `NoDeviceAddress`
+overlay forwards it to the active file of a special file, and refuses one on a
+regular file that was in a lower layer when it was looked up, as
+`ovl_file_operations` has no ioctl handler.
+Drivers never dereference process addresses themselves.
+
+A device that overrides plain `FileOps::ioctl(cmd, arg)` gets `arg` as the
+caller passed it and copies through `uaccess`:
+`unsafe fn copy_in(uptr: usize, dst: &mut [u8]) -> Result<(), FsError>` and
+`unsafe fn copy_out(uptr: usize, src: &[u8]) -> Result<(), FsError>`. The range
+must end at or below `(1 << 47) - 4096` on x86_64 and `1 << 48` on aarch64. A
+null pointer, a range outside that and a fault that cannot be resolved are all
+`BadAddress` (EFAULT). Both need syscall context with the caller's address
+space active and no spin lock held, because a fault may sleep. The tty, VT,
+random and framebuffer nodes use them. In a `kernel-test` build a range wholly
+inside the kernel half also passes, so that smokes can use a kernel buffer;
+`uaccess::kernel_test_buffers::StrictUserCopies` turns that off on the calling
+CPU.
+
+`BadFileState` maps to EBADFD (77), `NoDeviceAddress`
 to ENXIO (6), `StreamSuspended` to ESTRPIPE (86), and `StreamXrun` to EPIPE
 (32) without generating SIGPIPE.
 
@@ -1323,8 +1588,19 @@ or a device error; only Unsupported from mmap_backing selects generic file
 fallback. A `MAP_SHARED` `mmap` asks `mmap_shared_backing`, which adds the
 mapping's `PROT_*` bits (as `validate_mmap` left them) for a provider whose
 `f_op->mmap` reads `vm_flags`, as Linux `perf_mmap` does to make a ring
-without `VM_WRITE` overwrite; the default calls `mmap_backing`. `mmap_max_prot` defaults to RWX and constrains later mprotect calls,
-including after fd close, fork and mapping splits. Overlay forwards these hooks.
+without `VM_WRITE` overwrite; the default calls `mmap_backing`. Before it asks,
+it awaits `prepare_shared_mmap`: device memory whose clear or move is still
+pending, which Linux waits for in the first fault. A failed wait fails the
+`mmap` (`EAGAIN` for `TimedOut`); a backing refused as `Busy` while
+`prepare_shared_mmap` has something to wait for again is waited for again, and
+is asked for once more when it has nothing. LINUX-GAP: no signal ends the wait,
+which a fatal one does in Linux's fault. `mmap_max_prot` defaults to RWX and constrains later mprotect calls,
+including after fd close, fork and mapping splits: the syscall layer asks once,
+at `mmap`, and records the write and exec limits in the mapping. For a
+`MAP_SHARED` mapping it asks `mmap_shared_max_prot`, which adds the mapping's
+`PROT_*` bits, for a file whose `f_op->mmap` clears `VM_MAYWRITE` by them (a
+BPF map) or by its own state (a write-sealed memfd); the default calls
+`mmap_max_prot`. Overlay forwards these hooks.
 `mmap_private_pfn` returning `Some(PrivatePfnMap { dont_copy })` makes a
 `MAP_PRIVATE` request that passed `validate_mmap` a read-only alias of the
 `mmap_backing` frames and lifetime, as a driver's `remap_pfn_range` into a
@@ -1579,21 +1855,41 @@ by a child. Cgroup-namespace paths are relative to the namespace root and use
 `..` components for visible sibling cgroups. The writable `cgroup.type`
 transition rejects populated groups and domain-controller conflicts.
 `fork_thread_inherit(parent_tid, parent_tgid, child_tid)` inherits a creating
-thread's css-set override, while
-`attach_thread_by_path(path, parent_tid, parent_tgid, child_tid)` implements
-`CLONE_INTO_CGROUP|CLONE_THREAD`: the destination must share the source's
-threaded domain or the call fails with `EOPNOTSUPP`. `thread_exited(tid)`
+thread's css-set override. `clone_into(dst, parent_tid, parent_tgid, child,
+thread)` implements `CLONE_INTO_CGROUP` for the calling thread; with
+`CLONE_THREAD` the destination must share the source's threaded domain or the
+call fails with `EOPNOTSUPP`. `attach_by_path` and `attach_thread_by_path` are
+the kernel's own moves and ask no permission. `thread_exited(tid)`
 removes per-thread membership and controller charges. General migration of an
 existing process's complete thread group and automatic threaded-subtree type
 propagation are not yet provided.
+
+Moving a task needs write permission on the `cgroup.procs` of the common
+ancestor of the two cgroups, else `EACCES` (`cgroup_procs_write_permission`).
+A `cgroup.procs` or `cgroup.threads` write is judged by the credential and the
+cgroup namespace that the file was opened with, whoever writes; `clone_into` by
+those of the caller, who also needs write permission on `dst` itself. The
+credentials are the userspace crate's: `install_current_cred_hook` gives
+cgroupfs the current one as a `Credential`, which answers `may_write(uid, gid,
+perms)`. `rmdir` ends a cgroup for good, however long a mount or a descriptor
+still shows it: a move into it and a `mkdir` in it are `ENODEV`. A refused move
+leaves the task charged where it was, whatever the limits there; moving a task
+that exits meanwhile is `ESRCH`.
+
+A `cgroup2` mount made in a cgroup namespace (`CgroupFs::for_mounter`) starts
+at the namespace's root; `CgroupFs::new` is the whole hierarchy. Which cgroup
+an open directory is comes from the directory itself (`cgroup_of_dir`), not
+from its path. `cgroup.events` changes are published for every cgroup2 mount in
+any mount namespace, by the mount's path and the path from the cgroup at its
+root.
 
 `cgroup2` mount options are the hierarchy's flags (`cgroupfs::root_flags`):
 `nsdelegate`, `favordynmods` and `memory_recursiveprot` are accepted, anything
 else is `EINVAL`. A mount or remount from the initial cgroup namespace sets
 the flags to exactly what it names; one from another namespace changes
-nothing. Every mount shows them (`,nsdelegate,…`). With `nsdelegate`, a writer
-inside a cgroup namespace gets `EPERM` writing any file of its namespace root
-but `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control`,
+nothing. Every mount shows them (`,nsdelegate,…`). With `nsdelegate`, a file
+opened inside a cgroup namespace gets `EPERM` for a write to any of its namespace
+root's files but `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control`,
 `memory.oom.group` and `memory.reclaim`, and `ENOENT` moving a process whose
 source or destination cgroup is outside its namespace. `favordynmods` and
 `memory_recursiveprot` are recorded and shown only (no `cgroup_threadgroup_rwsem`;
@@ -1627,33 +1923,52 @@ final free uncharges that cgroup and its ancestors, never whichever task is
 running at the time. `memory.current` therefore equals the user memory a
 cgroup's tasks allocated and still hold. A cgroup removed (rmdir, or `memory`
 disabled in its parent's `subtree_control`) while pages are charged to it goes
-offline but keeps its id and counters until `memory.current` reaches 0, so
+offline but keeps its id and counters until `memory.current` and
+`memory.swap.current` reach 0, so
 late uncharges reach it and its ancestors exactly as the charges did; the id
 is then released. (Linux reparents the dying cgroup's objcg; ancestor counters
 come out the same.) The older pid-keyed charge/uncharge pair remains for BPF
 maps and zswap payloads, which charge and uncharge from their owner's context.
 
 The memory-controller charge hook is nonblocking in every allocation
-context. Crossing `memory.high` commits the charge and publishes a capped,
-coalesced background-reclaim request. Breaching `memory.max` publishes the
-same non-OOM-authorized reclaim work, bumps the `max` event, and refuses the
-charge. A refused user-page charge queues a memory-cgroup OOM (Linux
-`mem_cgroup_out_of_memory`) that the OOM reaper runs with no allocator or
-address-space lock held: it kills one process of the cgroup's subtree chosen
-by the OOM policy, or, if none is eligible, the task whose charge was refused,
-and bumps `oom`/`oom_kill`. The refused allocation returns `ReservePressure`,
-so a faulting task waits for a reclaim cycle and retries instead of taking
-SIGSEGV; at worst it is the OOM victim. A copy-on-write break of a page the
-task already owns is force-charged past `memory.max` (Linux `__GFP_NOFAIL`).
-Page-cache and tmpfs allocations that are refused fail with `ENOMEM`. The hook
-never invokes shrinkers, waits, or selects an OOM victim inline because its
-caller may hold an IRQ-safe lock that those paths need. Hierarchical current
-counters use atomic reservation with rollback, so concurrent charges cannot
-individually pass a stale max check and overrun the limit. Background reclaim
-is global rather than cgroup-keyed, so a cgroup at `memory.max` is relieved by
-its OOM kill rather than by reclaiming its own pages; per-cgroup LRU reclaim
-and `memory.high` throttling remain follow-up work. `memory.stat` reports the
-whole of `memory.current` as `anon`; file, shmem and kernel are not split out.
+context: its caller may hold an IRQ-safe lock that reclaim or the OOM killer
+needs. Hierarchical counters use atomic reservation with rollback, so concurrent
+charges cannot individually pass a stale max check and overrun the limit.
+
+Breaching `memory.max` bumps the `max` event and refuses the charge. For a user
+page, kswapd then reclaims from the cgroup that refused it and those below it
+(`narf_memory::memcg`), while the faulting task waits and then retries
+(`ReservePressure`). When several rounds in a row free nothing, a memory-cgroup
+OOM (Linux `mem_cgroup_out_of_memory`) runs in the OOM reaper: it kills one
+process of the cgroup's subtree chosen by the OOM policy, or, if none is
+eligible, the task whose charge was refused, and bumps `oom`/`oom_kill`. A
+copy-on-write break of a page the task already owns is force-charged past
+`memory.max` (Linux `__GFP_NOFAIL`). A page-cache page that is refused has the
+cgroup drop clean page cache of its own and is charged again. If that fails, and
+for tmpfs pages, a system call fails with `ENOMEM` and a page fault waits as
+above. While a
+killed process is still exiting, for up to two seconds, no other one is killed in
+its cgroups.
+
+Crossing `memory.high` commits the charge, bumps `high` and requests reclaim from
+the cgroup; the faulting task waits for one cycle of it. Writing `memory.max` or
+`memory.high` below the usage reclaims before the write returns, and
+`memory.max` kills when that is not enough. `memory.reclaim` takes a size and an
+optional `swappiness=`, and is `EAGAIN` when less could be reclaimed
+(`FsError::TryAgain`, which never waits).
+
+Reclaim swaps out private anonymous pages and drops clean, unmapped page cache,
+by the cgroup recorded on each page. Pages shared after a fork, tmpfs pages, and
+mapped or dirty file pages stay; dirty ones are written back meanwhile. LINUX-GAP:
+there is no LRU list per cgroup, no throttling beyond that one cycle, and none for
+file I/O by system calls. A refused BPF charge has global reclaim run instead.
+
+A swapped page counts in `memory.swap.current` of the cgroup its frame was
+charged to, and of the ancestors, until its slot is freed. `memory.swap.max`
+keeps what does not fit in memory and counts it as `max` and `fail` in
+`memory.swap.events`; going over `memory.swap.high` counts as `high`. A removed
+cgroup keeps its id until its swapped pages are gone too. zswap is not
+accounted. Limits take a `K`, `M`, `G` or `T` suffix.
 
 `/proc/numastat` exposes live per-node allocation events supplied by
 `memory/`: hit, miss, foreign, interleave-hit, local, and other counters.
@@ -1801,8 +2116,42 @@ replayed.
   the size checks (`EFAULT` beats `EINVAL` for an unreadable 1-byte
   write); an unknown `_IOW('H', nr > 0x0D)` with a bad pointer is
   `EFAULT` (the syscall relay copies it first); `HIDIOCREVOKE` wakes the
-  fd's waiters; no `SIGIO`, no `hid_hw_open`/`hid_hw_power` on first
-  open, no `DRIVER=`.
+  fd's waiters; no `SIGIO`, no `hid_hw_power` on first open, no
+  `DRIVER=`.
+
+### 3.3.5 SCSI generic (`/dev/sg<N>`, `SG_IO`; `filesystem/src/{scsi_generic,scsi_ioctl}.rs`)
+
+Linux `drivers/scsi/{sg.c,scsi_ioctl.c}` for every logical unit in
+`narf_block::scsi_device`: ATA disks and ATAPI drives (`drivers/storage/ahci`
+and `ata_piix`, through a translation like libata's), PVSCSI, USB storage and
+virtio-scsi.
+
+- **Node.** Char major 21, listed in `/proc/devices` as `21 sg`; the lowest
+  free minor, which stays taken until a removed device's last open file is
+  closed. `root:root 0600`. `/sys/class/scsi_generic/sg<N>` and
+  `/sys/dev/char/21:<N>` lead to `<scsi device>/scsi_generic/sg<N>`, and the
+  SCSI device has a `generic` link to it. Uevents `add` and `remove`.
+- **open.** `FileOps::open_with` gives the device the flags. `O_EXCL`
+  with `O_RDONLY` is `EPERM`; a file that others keep from opening is `EBUSY`
+  with `O_NONBLOCK`, else the caller waits and tries again.
+- **read, write.** They go through `FileOps::user_io`, since a request
+  points to other memory of the caller's. Both the `sg_io_hdr` and the older
+  `sg_header` interface. At most 16 requests in a file (`EDOM`), 1 before it
+  uses `sg_io_hdr` or `SG_SET_COMMAND_Q`. A command runs in a task of its own,
+  one at a time for each device; its data are copied in the `write` and in the
+  `read`. Both need the credential that opened the file (`EPERM`), so that a
+  descriptor cannot be used on the memory of a program with more privilege.
+- **SG_IO on a block device.** The same command, answered at once, on a
+  disk that is a SCSI logical unit, with the other ioctls of `scsi_ioctl()`.
+  On a partition they need `CAP_SYS_RAWIO` (else `ENOTTY`).
+- **Who may send what.** `scsi_cmd_allowed`'s list, unless the caller has
+  `CAP_SYS_RAWIO` or, on `/dev/sg*`, has the file open for reading and
+  writing. On top of that a disk that `narf.disks` protects takes no command
+  that might change it, whoever asks: `EROFS`.
+- **Gaps.** No interrupted `SG_IO` and so no orphans, no `mmap(2)`, no
+  `SIGPOLL`, a bad data pointer is `EFAULT` in the `write` also where Linux
+  finds it in the `read`, no `/proc/scsi/sg`, no `readv`/`writev`, no `HDIO_*` ioctls, no
+  32-bit structures. The module heads have the whole list.
 
 ### 3.4 Directory operations
 
@@ -1817,6 +2166,13 @@ pub struct FsQuotaInherit {
     pub flags: u64,
     pub parents: Vec<u64>,
     pub limit: [u64; 5],
+}
+
+/// What the root directory of a new subvolume is born with.
+pub struct NewDirAttrs {
+    pub perms: u16,
+    pub uid: u32,
+    pub gid: u32,
 }
 
 pub trait DirOps {
@@ -2004,7 +2360,17 @@ impl MountNamespace {
     // The attachment with mount id `id` (parent-chain walk, Linux follow_up).
     pub fn mount_by_id(&self, id: u64) -> Option<MountLink>;
 }
+
+// `dir` and every directory above it, up to the root of the mount tree.
+pub fn ancestors_async<'a>(dir: Arc<Dentry>, mount: MountLink, mounts: &'a dyn PinnedMountLookup)
+    -> FsFuture<'a, Vec<(Arc<Dentry>, MountLink)>>;
 ```
+
+`ancestors_async` is the upward walk of Landlock's
+`is_access_to_paths_allowed`: it steps from the root of a mount to the parent
+of its mountpoint, leaves the hidden mountpoint out, and reports `NotFound`
+when a directory on the way was renamed or removed, on which the caller walks
+its path again.
 
 `Mount` records `mountpoint` (the dentry the attachment is grafted at)
 and `parent` (the covering mount's id) at attach time, in `attach_arc` /
@@ -2059,10 +2425,25 @@ with `CrossDevice` on leaving the measured mount
 (`PinnedScope.xdev_mount`, defaulting to the start mount). Under
 `PinnedScope.beneath` (`RESOLVE_BENEATH`) a `..` at the pinned root
 and an absolute symlink stop the walk with `CrossDevice` (`follow_dotdot`
-`in_root`, `nd_jump_root`). Proc-fd
+`in_root`, `nd_jump_root`). The pinned root is the directory, not one
+dentry of it: on a filesystem outside the dcache, or after an eviction, a
+walk reaches it through another, and two dentries of one mount with the
+same inode or the same path are the same directory. Proc-fd
 magic links stop the walk with `PinnedTarget::MagicLink` and
 `/proc/[pid]/exe` links with `PinnedTarget::ExeLink` (only when
-`PinnedScope.stop_at_exe` asks for it) instead of being spelled.
+`PinnedScope.stop_at_exe` asks for it) instead of being spelled. A
+followed `/proc/<pid>` link of either kind, `root` and `cwd` included, stops
+the walk with `SymlinkLoop` under `PinnedScope.no_magiclinks` and with
+`CrossDevice` under `PinnedScope.no_jumps` (`nd_jump_link`). A symlink that is
+mounted on the last component is a `Leaf` that no walk follows.
+A caller that owes `may_lookup` passes a `PinnedSearch`: the walk records
+every directory it looks a component up in, and the caller checks them after
+it, before it uses the result. `PinnedSearch::start_at` says that the next
+components only spell the way to an object the caller holds (`HeldInode`: a
+`dirfd`, the target of a proc-fd link); that way is dropped from the record
+when the walk does arrive at that inode, and kept otherwise. The walk calls
+it itself for `/proc/[pid]/{root,cwd,exe}`, with the inode that
+`PinnedSearch::new`'s callback names.
 Partial progress is reported (`PinnedWalk { dir, mount, remaining,
 error, target }`), so a path that does not exist yet still renders
 from the longest resolved prefix. `PinnedMountLookup` is the trait
@@ -2081,11 +2462,14 @@ descended (and, as a final component, stands) as a placeholder
 directory on the covering mount. Crossing into a file-rooted mount
 classifies as a leaf, not a directory. Follow-up derives the
 covering mount by path when no parent is recorded in the table
-(boot-order orphans) and rebuilds the placeholder chain when the
-recorded mountpoint was dropped. Known limits: renaming an ancestor
-of a mountpoint does not update mount paths (the string funnel and
-the consult then disagree about where the mount is, as they did for
-real mountpoints), and a placeholder shared by several namespaces
+(boot-order orphans) and rebuilds the chain of dentries down to the
+mountpoint when none was recorded or the recorded one was dropped. It
+waits for the covering filesystem's asynchronous lookups there: a disk
+filesystem answers no other, so attaching on one may record no
+mountpoint, and each `..` from its root asks the filesystem again.
+Known limits: renaming an ancestor of a mountpoint does not update
+mount paths (the string funnel and the consult then disagree about
+where the mount is, as they did for real mountpoints), and a placeholder shared by several namespaces
 invalidated by one namespace's unmount is re-crossed by the others
 through the consult rather than by identity.
 
@@ -2126,8 +2510,101 @@ The kernel's own assembly of the initial tree (`mount`, `mount_arc*`,
 `bind_mount`) goes beneath the mounts already made below its mountpoint —
 the initramfs at `/` after `/dev`, `/proc` and `/sys`, the installed root at
 `/mnt` after its ESP at `/mnt/boot` — the result a Linux initramfs reaches by
-moving those mounts onto the new root. A mountinfo parent is the mount
+moving those mounts onto the new root. Mounts that are now attached on the new
+one get it as their recorded parent, and no recorded mountpoint, so that a walk
+finds them by path from it. A mountinfo parent is the mount
 attached at or above the mountpoint just before it.
+
+`propagation` is mount propagation (`fs/pnode.c`) over every mount table: the
+registry's and each live namespace's. `MountPropagation` is a mount's state:
+shared (a member of a peer group), slave (it receives from a master group),
+both, private, or unbindable; a clone of it is what `clone_mnt` gives a copy.
+`change_propagation_at(path, type, recursive)` is `do_change_type`, `false`
+where nothing is mounted. `share_group(from, to)` is `do_set_group`.
+
+- Attaching a tree on a shared mount makes each of its mounts shared and puts
+  a copy at the same place in every mount that receives from that one: a peer
+  in peers, a slave in slaves, a slave with a group of its own in shared
+  slaves. A mount already at that place in a receiver stays on top of the
+  copy. A receiver whose root does not contain the mountpoint gets none.
+  `NoSpace` where a table would hold more than `fs.mount-max` mounts
+  (`count_mounts`), `InvalidData` for a tree holding an unbindable mount.
+- `unmount` and `unmount_tree` (`MNT_DETACH`: with every mount below) take the
+  copies too, except one that something else is mounted on;
+  `propagated_unmounts` lists the ones a plain unmount would take.
+- `clone_mount_tree` (`__do_loopback`) is `InvalidData` for an unbindable
+  source and leaves unbindable mounts below it out, as `copied_mounts` picks
+  them; `CloneFor` says what the copy is for. `mount_tree_on_top` attaches the
+  result as one tree.
+- `move_mount` is `InvalidData` for a mount whose parent is shared, and for a
+  tree holding an unbindable mount onto a shared one. `pivot_is_refused`
+  says whether `pivot_root` must refuse for the same reason, or for a new root
+  that is locked.
+- A namespace snapshot for another user namespace holds slaves of the shared
+  mounts it copies (`CL_SHARED_TO_SLAVE`); one for the same user namespace
+  holds peers.
+- What a namespace of another user namespace gets, by a snapshot or by
+  propagation, is locked (`lock_mnt_tree`). `mnt_flags::LOCK_*` keep the
+  restrictions and the access time policy a mount has, and `mnt_flags::LOCKED`
+  every mount but the root of what it got on the mount it is on. Binds, clones
+  and further snapshots keep both, except that the root of a bind or clone is
+  not `LOCKED`. A root that `pivot_root` installed is on what the old one was
+  on, so as on Linux it is `LOCKED` in a nested user namespace. LINUX-GAP: the
+  first mount of a table is on nothing and is not `LOCKED`; on Linux it is on
+  the rootfs, and is.
+  - `change_flags_at(path, recursive, change)` gives mounts new `MNT_*` flags.
+    It is `OperationNotPermitted`, with nothing changed, where that would
+    change a locked one (`mnt_flags::may_change`).
+  - A `LOCKED` mount cannot be unmounted or moved (`InvalidData`), and goes by
+    propagation only with the one it is on.
+  - `clone_mount_tree` that is not recursive is `InvalidData` where a mount at
+    or below the source is `LOCKED` to it (`has_locked_children`), and a
+    recursive one `OperationNotPermitted` where one is unbindable besides.
+  - `attach_old_root` moves the lock of the old root to the new one, and marks
+    every entry that is not in the new root `mnt_flags::LEFT_BEHIND`: it is no
+    mount of the namespace any more, nor of a snapshot of it. The mark is not
+    shown to user space, and a bind or clone does not have it. LINUX-GAP: there,
+    mounts outside the old root stay in the namespace. `leave_outside(root)`
+    marks what is outside the root of the first process, as it is on no mount
+    table on Linux.
+  - `already_visible(fs_type, flags)` is `mnt_already_visible`, for a new mount
+    of proc or sysfs. It skips what is `LEFT_BEHIND`. LINUX-GAP: the always
+    empty directories, which may be covered, are known by their path.
+
+A `MountInfoRow` ends with the mount's `PropagationInfo`, whose `Display` is
+mountinfo's `shared:N master:N propagate_from:N unbindable` fields.
+LINUX-GAP: a copy that would go on a mount whose root is the root of its
+namespace or of a task there (`install_task_root_hook`) is not made: on Linux it
+hides nothing from that task, here it would hide every path. A task whose root
+is a directory below the mountpoint does lose sight of it. Nor is a copy made on
+a mount's root in a namespace that no task has entered yet, as the one it is
+made for may have its root there. Whatever is mounted where a copy was made is
+unmounted with the original, but what is mounted where a copy was left out
+stays. A mountpoint is matched by its path inside the filesystem when it is
+attached, so renaming the root directory of a bind mount leaves that bind
+receiving under the old name.
+
+`idmap` is ID-mapped mounts (`fs/mnt_idmapping.c`). `IdMap` pairs runs of a
+filesystem's ids with a mount's, and `IdmappedFs::mapped(fs, map)` is the
+filesystem as such a mount shows it: owners, ACL entries and the root id of
+`security.capability` are translated both ways in everything reached from its
+root. `IdmappedFs::unmapped` takes a mapping off, and `FsInstance::idmapped`
+returns the filesystem below it and the map. A bind or clone keeps the mapping.
+
+- An id without a counterpart shows as `INVALID_ID`; `has_unmapped_id` tells.
+  Such an inode is never writable (`posix_access_ok`), and changing its mode or
+  times is `Overflow`, as is giving any inode an owner without a counterpart.
+  `DirOps::can_own(uid, gid)` says beforehand whether a new entry can have
+  these owners.
+- `FileOps::unmapped` returns the node below the mount's view of it, for a
+  directory that stores a node it is handed (`link_node`).
+- Making one takes CAP_SYS_ADMIN over the superblock's owner
+  (`FsInstance::user_ns`, §3.5.2).
+- A method added to `FileOps`, `DirOps`, `FsInstance` or `IoctlContext` has to be
+  forwarded in `idmap.rs`.
+
+LINUX-GAP: an ACL entry for an id without a counterpart is left out, where
+Linux shows it with id -1.
 
 Persistent-format drivers may expose a typed assembly entry point in addition
 to the generic mount registry. Btrfs provides
@@ -2273,11 +2750,12 @@ read-only vulnerability attributes. For `spectre_v2` and
 `spec_store_bypass`, each read samples the online CPU mask and the controls
 verified by the most recent per-CPU policy transition. A common verified
 AutoIBRS configuration reports the mechanism, STIBP and IBPB policy.
-Where `mitigations=` deselected the kernel mitigation and the CPUs run
-without it, `spectre_v2` reads Linux's
-`Vulnerable; IBPB: disabled; STIBP: disabled` (or `STIBP: always-on` while
-STIBP is still selected), and `Not affected` on a CPU without the flaw; a
-deselected STIBP reads `STIBP: disabled` rather than `unverified`.
+Where the CPUs are known to run without a kernel mitigation (`mitigations=`
+or `speculation_control` deselected it, they have no such control, or only
+Intel's legacy IBRS, which NARF does not write on kernel entry), `spectre_v2`
+reads Linux's `Vulnerable; IBPB: disabled; STIBP: disabled` (or
+`STIBP: always-on` while STIBP is set), and `Not affected` on a CPU without
+the flaw; a deselected STIBP reads `STIBP: disabled` rather than `unverified`.
 `spec_store_bypass` carries Linux's `ssb_strings[]` for the system's
 Speculative Store Bypass mode (`arch/specification/cpu-security.md`):
 `Not affected` on a CPU without the flaw, `Vulnerable` when nothing mitigates
@@ -2287,12 +2765,19 @@ every online CPU's baseline, and
 `... via prctl and seccomp` when every online CPU's task switch is verified
 and armed. Other outcomes
 describe the known state or report unknown, including mixed or unverified
-online CPUs. The remaining attributes report `Not affected` only when
-the per-CPU telemetry snapshots establish hardware immunity across every
+online CPUs. The remaining attributes follow the per-CPU telemetry
+snapshots. As soon as one online CPU has the flaw, by Linux's own rules, the
+attribute carries Linux's string for what is done about it, which is
+`Vulnerable` unless the hardware or its microcode helps without the kernel
+(`arch/specification/cpu-security.md`, "CPU flaws"); where CPUs differ the
+least mitigated one answers. They report `Not affected` only when
+the snapshots establish hardware immunity across every
 online CPU. These checks use the x86 architecture, applicable vendor
 classifications and enumerated hardware immunity bits. The pinned worker
 samples IA32_ARCH_CAPABILITIES on CPUs advertising it. Missing evidence,
-unassessed vulnerabilities and unverified mitigations report `Unknown`.
+unassessed vulnerabilities (`old_microcode`) and models on neither of
+Linux's lists report `Unknown`, where Linux takes an unlisted model to be
+unaffected.
 
 On aarch64, each online CPU records its MIDR, ID registers, CLIDR and
 firmware SMCCC workaround answers from a pinned task at the boot populate
@@ -2362,7 +2847,9 @@ On x86 a pinned power task snapshots CPUID once on its owning CPU,
 including identity, address widths, CLFLUSH size and Linux feature names.
 The long-mode flag supplies the x86-64 operating mode to `lscpu`. AVX-family
 flags require OSXSAVE and enabled XMM/YMM state. Unavailable address widths
-and CLFLUSH sizes are omitted.
+and CLFLUSH sizes are omitted. The `bugs` line lists the CPU's speculation
+flaws under Linux's names, mitigated or not; Linux's other errata are not
+listed.
 
 `/proc/cpuinfo` emits one record per online logical CPU, preserving sparse
 CPU IDs. `install_cpu_frequency_hook(fn(u32) -> Option<u64>)` supplies cached
@@ -2472,6 +2959,7 @@ what the target had.
 ```rust
 pub struct SuperActive; // one per superblock, shared through Arc
 impl SuperActive {
+    pub fn filesystem(&self) -> Option<&Arc<dyn FsInstance>>; // None once shut down
     pub fn sb_noexec(&self) -> bool; // SB_I_NOEXEC: super_magic::sb_noexec(fs.magic())
 }
 pub async fn sync_filesystem(fs: &Arc<dyn FsInstance>) -> Result<(), FsError>;
@@ -2517,6 +3005,14 @@ as `generic_shutdown_super` ignores them.
 - A remount (`mount(MS_REMOUNT)`, `fsconfig(FSCONFIG_CMD_RECONFIGURE)`) runs
   `sync_filesystem` before the filesystem's reconfigure, as every Linux disk
   filesystem's `->reconfigure` does.
+- `FsInstance::user_ns()` is the user namespace the superblock belongs to
+  (`sb->s_user_ns`), `None` for the initial one. The mount system calls tell
+  `super_owner::record(fs, owner)` when they have made a filesystem, and it does
+  not change: a second `record`, or one for a filesystem that is mounted
+  already, has no effect. It goes by `FsInstance::backing_identity`, so binds,
+  clones, ID-mapped views and namespace copies answer the same. The record holds
+  the namespace until the filesystem is gone; whoever may have dropped the last
+  reference to one calls `super_owner::release_unused`.
 
 Every file mapping is one: those `mmap(2)` makes, the private copies
 `MAP_POPULATE` and `MAP_LOCKED` read at once (which keep their file-owner
@@ -2546,6 +3042,8 @@ pub trait DirOps: Send + Sync {
     async fn fsync(&self, data_only: bool) -> Result<(), FsError>;
     async fn syncfs(&self) -> Result<(), FsError>;
     async fn ioctl_async(&self, cmd: u32, arg: u64, input: &[u8], out_size: usize)
+        -> Result<FsIoctlReply, FsError>;
+    async fn ioctl_new_dir_async(&self, cmd: u32, arg: u64, input: &[u8], attrs: NewDirAttrs)
         -> Result<FsIoctlReply, FsError>;
     async fn snapshot_async(
         &self,
@@ -2640,6 +3138,11 @@ cache lookup and writeback for that VMA names the pinned object, whose
 forwarding target changes over time — overlayfs at copy-up — returns the file
 current at publication; the switch affects only mappings created afterwards.
 Linux pins the real file in the VMA the same way (`ovl_mmap`).
+Before it pins the file of a `MAP_SHARED` mapping of a descriptor open for
+writing, which stores may reach now or after an `mprotect`, the syscall layer
+awaits `prepare_shared_writable_mmap`: overlayfs copies a lower file up there,
+and the `mmap` fails when that does. Linux makes this copy at `open(2)`
+(`ovl_open`).
 
 Ordinary unlocked generic shared mappings are demand-backed: VMA publication
 records absent page slots and first access resolves the canonical cache page.
@@ -2820,6 +3323,7 @@ pub trait InodeWritebackOps: Send + Sync {
     fn writepages<'a>(&'a self, wbc: &'a mut WritebackControl) -> FsFuture<'a, ()>;
     fn write_inode<'a>(&'a self, wbc: &'a WritebackControl) -> FsFuture<'a, ()>; // default Ok
     fn note_mapped_store(&self); // default no-op: page_mkwrite times
+    fn refuses_mapped_stores(&self) -> bool; // default false; an active swap file
 }
 
 pub const I_DIRTY_SYNC: u32;      // inode changed; fdatasync need not write it
@@ -3136,6 +3640,21 @@ metadata and lifecycle operations remain on the FUSE connection. Unknown
 IDs, non-zero backing-map flags/padding, and passthrough without successful
 capability negotiation are rejected.
 
+Both ioctls need `CAP_SYS_ADMIN` in the initial user namespace. A backing is
+an open regular file (`O_PATH` is `EBADF`, a directory `EISDIR`), and
+`FuseConnection::register_backing` keeps the access mode of its descriptor: a
+read or write that the descriptor would not allow is `EACCES` through every
+FUSE file on that backing. Linux opens the backing again with the server's
+credential instead.
+
+`FileOps::fs_stack_depth` and `DirOps::fs_stack_depth` are Linux's
+`s_stack_depth`: 0 for a filesystem that stores its files itself, the
+negotiated `max_stack_depth` for a FUSE connection with passthrough, and one
+more than its deepest layer for an overlay. Passthrough is negotiated only
+with a `max_stack_depth` from 1 to 2 (`FILESYSTEM_MAX_STACK_DEPTH`), fixed by
+the connection's first INIT, and a backing on a filesystem stacked that deep
+or deeper is `ELOOP`, so a file never backs itself.
+
 Dropping an initialized `FuseFs` sends exactly one forced `FUSE_DESTROY`
 request with an empty body, retires registered passthrough backings, and
 does not retain an unobserved reply slot. Failed INIT and already-disconnected
@@ -3256,6 +3775,12 @@ copies no more than the encoded `_IOC_SIZE`, rejects oversized replies,
 and rejects `FUSE_IOCTL_RETRY`; daemon-selected retry iovecs are reserved
 for the separately privileged CUSE unrestricted-ioctl contract.
 
+`DirOps::ioctl_new_dir_async` is `ioctl_async` for a request that makes a
+directory (`BTRFS_IOC_SUBVOL_CREATE`, `_V2`). The syscall layer passes the owner
+and the mode, and the filesystem stores them with the directory itself; an
+ID-mapped mount translates the owner first (`EOVERFLOW` for one that it does not
+map). The default ignores them and calls `ioctl_async`.
+
 `DirOps::snapshot_async` receives a source directory already resolved from the
 calling process's fd table. This keeps process-local descriptor lookup in the
 syscall layer while allowing a filesystem to validate same-instance ancestry
@@ -3296,8 +3821,8 @@ Linux UAPI error precedence survives the `FileOps` boundary.
 `FileOps::drm_prime_import_file(dma_buf)` are the type-erased VFS handoff for
 per-open DRM GEM namespaces. The syscall layer owns descriptor allocation;
 the DRM file owns handle lookup/import and may recover its driver-specific
-dma-buf through `FileOps::as_any`. Drivers without a per-open implementation
-return `Unsupported` and retain the card-global compatibility hook.
+dma-buf through `FileOps::as_any`. An export of a handle the open does not hold
+is `NotFound` (`ENOENT`), as is one from a file without an implementation.
 
 `FileOps::drm_execbuf_fence()` hands the descriptor-owning syscall layer the
 exact driver-owned completion object from the calling task's successful DRM
@@ -3338,9 +3863,10 @@ guarded qword primitive while the caller's address space is active.
 caller's resident pages without exposing its address space. The syscall
 boundary checks each page's range and region permissions (unreadable or
 unmapped `BadAddress`, a write pin of a read-only mapping
-`OperationNotPermitted`). It faults lazy pages through a guarded read, resolves
-private COW copies for write pins and pins through `AddressSpace::pin_user_page`,
-which refuses device/PFN mappings. Failure releases every pin. Pins never move
+`OperationNotPermitted`). It faults lazy pages through a guarded read and pins
+through `AddressSpace::pin_user_page`, or `pin_user_page_for_write`, which
+resolves a private COW copy and pins the page only while the caller may write
+it. Both refuse device/PFN mappings. Failure releases every pin. Pins never move
 on a later remap or COW split.
 
 `dma_buf` is the generic dma-buf core, mirroring Linux `drivers/dma-buf/`.
@@ -3522,14 +4048,23 @@ writable knobs `max_sectors_kb`, `discard_max_bytes`, `read_ahead_kb`,
 validates them. They read and write the disk's `narf_block::QueueKnobs`
 (block §3.8), shared with its partitions, and take effect there: request
 and discard splitting, write-through, tag depth, merging, iostats,
-add_random and rotational (which btrfs turns into `ssd`). `read_ahead_kb`
+add_random and rotational (which btrfs turns into `ssd`). `scheduler`
+(`elv_iosched_show`: `none [mq-deadline] `) chooses between mq-deadline and
+none (block §3.3), any other name is `EINVAL`; a disk without a queue shows
+`none` and ignores a store. While it is mq-deadline, `iosched/` holds
+`read_expire`, `write_expire`, `writes_starved`, `front_merges`,
+`async_depth`, `fifo_batch` and `prio_aging_expire`. `read_ahead_kb`
 sizes the on-demand read-ahead of files on the disk: a description's
 `file_ra_state` (`userspace/src/fd/readahead.rs`, `page_cache_sync_ra` /
 `page_cache_async_ra`) takes `ra_pages` from it on first use, and
 `posix_fadvise` NORMAL / RANDOM / SEQUENTIAL / WILLNEED and `readahead(2)`
 act on that state as `generic_fadvise` does. `rq_affinity` picks the
 completion CPU (`block/` §3). `stable_writes` and `io_poll` are reported
-only. Disks also expose `inflight`, `alignment_offset`,
+only. A disk whose device has an inline encryption profile (block §3.9) also
+gets `queue/crypto/` (`blk-crypto-sysfs.c`): `max_dun_bits`, `num_keyslots`,
+`raw_keys` / `hw_wrapped_keys` for the supported key types, and
+`modes/<mode name>` with the data unit size bitmask of each supported mode.
+Disks also expose `inflight`, `alignment_offset`,
 `discard_alignment`, `capability`, `range`, `ext_range`, `hidden`, `diskseq`
 (the registry `DiskId`), `events`, `events_async` and `events_poll_msecs`;
 partitions expose `start`, `inflight` and their own `alignment_offset` /
@@ -3746,9 +4281,17 @@ removed, new ones created with `added(dev, n)` run for each
 (`rx_queue_add_kobject` → `rx_queue_default_mask`); other `queues/`
 entries are not touched. Ethernet
 interfaces have no `dev_t` and therefore no per-interface devfs node (Linux
-also controls them through sockets, ioctl, and rtnetlink); `/dev/net/tun` is
-reserved for a future implemented TUN/TAP backend and is not synthesized as an
-inert device.
+also controls them through sockets, ioctl, and rtnetlink). `/dev/net/tun`
+(`devfs_misc::DevTun`, mode 0666) makes a file per open, which keeps the
+opener's network namespace (`IoctlContext::net_ns`). The device core is reached
+through `install_tun_hooks(TunHooks { set_iff, detach, read, write,
+set_persist, set_owner_group, readable })`: `set_iff(name, flags,
+&TunIffCaller { net_ns_id, net_admin, euid, in_egroup }) -> (id, name)` decides
+who may create or attach (net spec, "TUN/TAP devices"), and the file uses the
+device by that id until its last close calls `detach(id)`. A file without a
+device answers EBADFD, a second `TUNSETIFF` EEXIST; `TUNSETOWNER` and
+`TUNSETGROUP` take ids of the caller's user namespace (`make_kuid`, EINVAL
+without a mapping).
 The bounded boot udev replay begins at the first completed late device
 projection and never advances past already-queued ADD events when another
 projection completes. This lets independently registered DRM and block
@@ -3787,8 +4330,10 @@ RTM, PERF_CAPABILITIES, CPUID 0x23) and the core-PMU topology
 - `caps/`: `pmu_name` from the `intel_pmu_init` model switch (or its
   `generic_arch_v*` fallback) and `max_precise` (0: NARF has no PEBS).
   Non-hybrid model-specific `format/` and `events/` extras, `caps/branches`
-  and the PMU-root `rdpmc` / `freeze_on_smi` controls are not published.
+  and the PMU-root `freeze_on_smi` control are not published.
 - Non-Intel: `cpu` (`type` 4) with the architectural raw-event fields.
+- Every core PMU above, hybrid or not, Intel or not, has the PMU-root
+  `rdpmc` control of `x86_pmu_attr_group`, mode 0600.
 
 The device set is decided when the projection is populated, after SMP
 bring-up has recorded each CPU's core type; populating again replaces it.
@@ -3985,13 +4530,80 @@ consume whiteouts from every layer, and stop below an opaque directory.
 
 Writable overlays lazily copy missing upper parent directories before the
 first descendant mutation. Regular-file copy-up is chunked and preserves
-data, owner, mode, mtime, and supported xattrs. Copy-up never retargets an
-existing mapping: a VMA faults from the layer that was active when it was
-published (`mmap_pinned_file`, §3.6), matching Linux's pinned real file. Lower-file rename and hard
-link copy the source up first; unlink/rmdir/rename retain a whiteout whenever
-a lower object would otherwise reappear. With redirect directories disabled,
-renaming a lower or merged directory returns `FsError::CrossDevice` (EXDEV),
-matching Linux's default behavior.
+data, owner, mode, mtime (unless the upper layer cannot store one), and
+supported xattrs. Copy-up never retargets an existing mapping: a VMA faults
+from the layer that was active when it was published (`mmap_pinned_file`,
+§3.6), matching Linux's pinned real file. Lower-file rename and hard link copy
+the source up first; unlink/rmdir/rename retain a whiteout whenever a lower
+object would otherwise reappear. A directory created or moved to where a lower
+one was deleted is marked opaque, so it starts without the lower one's
+contents.
+
+**The mounter's credentials** (`overlay_access.rs`). The VFS checks the caller
+against the overlay's inode. What the overlay then does in a layer is checked
+against the credentials it was mounted with (Linux `ofs->creator_cred`), which
+`OverlayFs::mounted_by` takes as an `OverlayMounter`; `None` checks nothing and
+is for the kernel's own mounts and for a mounter that none of these checks would
+refuse. With a mounter:
+
+- a lookup in a layer needs search permission on that layer's directory, and a
+  listing read permission on every one (EACCES);
+- making, renaming or removing a name needs write and search permission on the
+  upper directory (EACCES), and in a sticky one what is replaced or removed, or
+  the directory, has to be the mounter's (EPERM);
+- a copy-up needs a mapping of the lower object's owners in the mounter's user
+  namespace (EOVERFLOW) and the right to give them away, read permission on
+  the file, and the host's CAP_MKNOD for a device (EPERM);
+- a copy has the lower file's xattrs as if the mounter had read and set them:
+  a `security.capability` that is anyone else's becomes that of the mounter's
+  root, one that is malformed is left out, as is `trusted.*`, and any other
+  `security.*` refuses the copy (EPERM) unless the mounter has the host's
+  CAP_SYS_ADMIN;
+- `DirOps::can_own` says whether both ids have a mapping there.
+
+The overlay's own xattrs (`trusted.overlay.*`, or `user.overlay.*` with
+`userxattr`) are never copied. A name that turns up in the upper layer without
+the overlay having made it, where a held handle still shows the lower one, is
+used only if it is the mounter's to change and, a file, neither immutable nor
+append-only. It keeps its owners and mode.
+LINUX-GAP: opening a file asks for the caller alone, and opaque marks and
+redirects are read without asking.
+
+**Directory redirects** (`overlay_redirect.rs`) follow Linux's
+`redirect_dir=` modes. With `on`, renaming a lower or merged directory copies
+up the directory alone and stores where its lower part is in the upper
+directory's `trusted.overlay.redirect` xattr: the old name for a rename inside
+one directory, or a `/`-rooted path from the layer roots for one across
+directories. `RENAME_EXCHANGE` does the same for both sides. In every other
+mode, or when the redirect cannot be stored (a path over 256 bytes, an upper
+filesystem without xattrs), the rename returns `FsError::CrossDevice` (EXDEV)
+and the caller copies the tree. Lookup follows redirects in every layer except
+under `nofollow`, where a directory that needs one fails with `EPERM`; an
+invalid redirect fails with `EINVAL`. `follow` is the default and `off` means
+`follow`, as Linux builds by default. `OverlayRequest::resolve` settles
+`redirect_dir`, `metacopy` and `userxattr` against each other as
+`ovl_fs_params_verify` does, and refuses conflicts with `EINVAL`.
+
+All lookups of one directory share its upper-layer state (`UpperDir`) while
+any of them is held, so a directory handle opened before a rename follows the
+directory, and later copy-ups below it land under the new name. All lookups of
+one lower file share an `OverlayFile` the same way, so a handle from before a
+rename, an exchange or an unlink sees and makes the one copy: a copy-up after
+its name is gone is a file without a name. Everything that makes, renames or
+removes a name is serialised across the mount, and a lookup that overlaps a
+rename, a removal or the end of a copy-up is done again.
+
+`DirOps::supports_exchange` says whether a filesystem's `rename_to` takes
+`RENAME_EXCHANGE` (default `false`; memfs, exFAT, MINIX and FUSE say `true`, an
+overlay what its upper says). An overlay on an upper that does not returns
+`Unsupported` (EINVAL) for an exchange before it copies anything up.
+
+LINUX-GAP: an upper filesystem without xattrs is found out by the first rename
+that needs one, not at mount: lookup keeps following the lower layers'
+redirects there, where Linux falls back to `redirect_dir=nofollow`. A directory
+copied up keeps its owner and mode; its xattrs and times are not copied. With
+`metacopy=on`, renaming or linking a file whose upper part is metadata alone is
+`CrossDevice`, as NARF writes no redirect on files.
 
 NARF backing filesystems encode a whiteout as a hidden zero-length
 `.wh.<name>` file and opacity as `.wh..wh..opq`; these are internal storage
@@ -4083,7 +4695,8 @@ type letter, and the `nm -C` name (Rust names demangled without the hash,
 at most `KSYM_NAME_LEN - 1` = 511 bytes). Text and data symbols are listed
 (`CONFIG_KALLSYMS_ALL`), including `_text`, `_stext`, `_etext`, `_sdata`,
 `_edata` and `_end`; addresses are runtime (KASLR-slid) addresses. There are
-no module symbols yet and no `\t[module]` suffix; `/proc/modules` is empty.
+no module symbols yet and no `\t[module]` suffix; `/proc/modules` lists
+loaded modules in Linux's format with the same address gate.
 An image linked without the patch step has an empty `/proc/kallsyms`.
 
 ```rust
@@ -4092,9 +4705,21 @@ pub const CAP_SYSLOG: u32;                                   // 34
 pub fn kallsyms_show_value(cap_syslog: impl FnOnce() -> bool) -> bool;
 pub fn register_all();
 
+// procfs::keys: /proc/keys, /proc/key-users and kernel.keys.*. The key service
+// is in narf-userspace and installs the tables, each bound to its opener.
+pub trait KeyTables: Sync {
+    fn keys(&self) -> Arc<dyn ProcFile>;
+    fn key_users(&self) -> Arc<dyn ProcFile>;
+}
+pub fn install_key_tables(tables: &'static dyn KeyTables);
+pub fn quota_of(uid: u32) -> (usize, usize);  // live [root_]maxkeys, [root_]maxbytes
+pub fn gc_delay() -> u32;                      // live kernel.keys.gc_delay; boots 300
+pub fn persistent_expiry() -> u32;             // boots 259200
+
 // procfs::sys_kernel
-pub fn kptr_restrict() -> u32;           // live kernel.kptr_restrict, 0..=2
-pub fn perf_event_paranoid() -> i32;     // live kernel.perf_event_paranoid
+pub fn kptr_restrict() -> u32;           // live kernel.kptr_restrict, 0..=2; boots 0
+pub const PERF_EVENT_PARANOID_DEFAULT: i32; // 1
+pub fn perf_event_paranoid() -> i32;     // live kernel.perf_event_paranoid; boots 1
 pub fn set_perf_event_paranoid(n: i32) -> Result<(), FsError>; // -1..=3, else InvalidData
 pub const PERF_EVENT_MLOCK_KB_DEFAULT: i32;                     // 512 + PAGE_SIZE / 1024 = 516
 pub fn perf_event_mlock_kb() -> i32;     // live kernel.perf_event_mlock_kb
@@ -4121,14 +4746,17 @@ continue, any other offset re-renders from the start).
 
 `kernel.kptr_restrict` is a 0644 sysctl, `proc_dointvec_minmax_sysadmin`
 over `[0, 2]`: a write needs `CAP_SYS_ADMIN` (`EPERM` otherwise, whatever the
-file mode allowed) and anything else is `EINVAL`. It boots at **1**, the
-value Linux distributions apply over the kernel's compiled-in 0 (systemd's
-`50-default.conf`); NARF has no sysctl.d pass, so the boot value is the
-distribution value. A `CAP_SYSLOG` holder (root) sees addresses — `perf
-record -a` as root records its kernel reference relocation symbol from
-`_stext` instead of warning that the kernel address maps are restricted —
-and an unprivileged reader sees zeros. **2** (hidden from everyone) is an
-administrator's explicit setting, never the boot state.
+file mode allowed) and anything else is `EINVAL`. It boots at **0**, Linux's
+compiled-in value, and `kernel.perf_event_paranoid` boots at **1**: the pair
+under which an unprivileged `perf record -p PID` sees `_stext`, records its
+kernel reference relocation symbol, and may take kernel samples for its own
+task. Linux distributions raise both from sysctl.d (systemd's
+`50-default.conf`: `kptr_restrict=1`, `perf_event_paranoid=3`) and give perf
+file capabilities instead; NARF has no sysctl.d pass, so booting at the
+distribution values left an ordinary user's perf with zeroed addresses. The
+distribution posture is an administrator's explicit
+`sysctl kernel.kptr_restrict=1 kernel.perf_event_paranoid=3`; **2** (hidden
+from everyone) likewise, never the boot state.
 
 `ProcFile` gains a per-open hook, the analogue of `proc_ops::proc_open`:
 
@@ -4258,7 +4886,8 @@ Who may look is Linux's: `maps`, `smaps`, `smaps_rollup`, `numa_maps`,
 file stays with that mm: after an exec it is empty. A task without an mm, such as
 a kernel thread or a zombie, has empty `maps`, `smaps` and `numa_maps`, and the
 others do not open (`ESRCH`). `syscall`, `stack` and
-`personality` ask at the read (`EPERM`). `stat` and `wchan` leave out addresses
+`personality` ask at the read (`EPERM`), after they looked at the task, so that
+nothing of a program that an exec started in between gets out. `stat` and `wchan` leave out addresses
 for who may not trace the task. `pagemap` shows frame numbers, and `stack`
 anything at all, to `CAP_SYS_ADMIN` only. Without an installed `ProcTaskOps`
 there are no tasks (`ESRCH`).
@@ -4268,6 +4897,188 @@ there are no tasks (`ESRCH`).
 CPU has protection keys. `sched` has the load averages of the scheduler's `pelt` and what
 NUMA balancing counted (`numa_faults`). `FileOps::is_shmem()` says that a file's
 pages are shared memory, for `RssShmem`.
+
+### 3.18 fscrypt (`filesystem/src/fscrypt/`)
+
+Linux-compatible per-file encryption (`Documentation/filesystems/fscrypt.rst`),
+byte-compatible with Linux on disk and at the ioctl ABI so a tree Linux
+encrypted unlocks here and the other way round.
+
+```rust
+pub mod policy;  // Policy::{V1, V2}, Context (28 / 40 bytes on disk), FsParams,
+                 // mode_info(num) -> ModeInfo { cipher, key_size, iv_size, .. },
+                 // Policy::supported(&FsParams) (fscrypt_supported_policy)
+pub mod kdf;     // Hkdf (HKDF-SHA512 over the crypto API's hmac(sha512)),
+                 // v1_derive (AES-128-ECB KDF), siphash24
+pub mod keyring; // Keyring (per superblock): add / add_hw_wrapped / begin_remove /
+                 // finish_remove(mk) / status / verify_added / clear; v2 user
+                 // claims by fsuid; MasterKey::active_inodes() (mk_active_refs
+                 // less presence); set_inline_crypt(Option<InlineCryptDev>) /
+                 // inline_crypt() (SB_INLINECRYPT + the device's CryptoProfile);
+                 // PreparedKey::{Tfm, Inline(InlineKey)} (blk-crypto key,
+                 // evicted from the device on drop)
+pub mod inode;   // InodeKey::setup(keyring, ctx, ino, kind, fs, uuid, dirhash)
+                 //   -> Setup::{Unlocked(Arc<InodeKey>), Locked};
+                 // crypt_block (async, per data unit), crypt_data_unit_sync
+                 // (one short unit: UBIFS data nodes), encrypt_name /
+                 // decrypt_name, iv(index); is_inline(), inline_crypt(lblk)
+                 //   -> Option<BioCryptContext> (key + fscrypt_generate_dun)
+pub mod fname;   // encrypted_len, nokey_name / decode_nokey_name (base64url of
+                 // {le32 hash[2]; bytes[149]; sha256[32]}), symlink_disk
+// DirOps::ioctl_user(cmd, arg, ctx) -> FsFuture<u64>: guarded user access for
+// directory fds (default Unsupported, which falls back to ioctl_async).
+pub mod ioctl;   // FS_IOC_{SET,GET}_ENCRYPTION_POLICY(_EX), _PWSALT, _NONCE,
+                 // {ADD,REMOVE}_ENCRYPTION_KEY(_ALL_USERS), _KEY_STATUS over
+                 // trait FscryptInode; ioctl(inode, cmd, arg, cx) -> Option<Result>;
+                 // FscryptInode::lock_files(&mk) -> FsFuture<()>
+                 // (try_to_lock_encrypted_files: sync, evict dentries, evict
+                 // unused inodes; busy ones are counted by mk's active refs)
+pub enum DummyPolicy { V1, V2 } // test_dummy_encryption
+```
+
+Ciphers are allocated from the crypto API by Linux name (`xts(aes)`,
+`cts(cbc(aes))`, `hctr2(aes)`, `essiv(cbc(aes),sha256)`,
+`adiantum(xchacha12,aes)`); a mode whose algorithm is not registered cannot be
+unlocked (`EOPNOTSUPP`). Errors without an `FsError` variant (`ENOTDIR`,
+`ENOTEMPTY` from SET_POLICY) are returned as a raw negative errno in the
+ioctl's `Ok` value. Every unlocked inode's `InodeKey` holds an active reference
+on its master key. Key removal wipes the secret; the filesystem's `lock_files`
+then writes back, drops the dentries pinning the key's inodes and evicts every
+one nothing else uses (its key and plaintext page cache go). Inodes still in
+use keep their keys: the removal reports `FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY`,
+the key stays `INCOMPLETELY_REMOVED` (no new inode unlocks with it, any user
+may retry, a re-add makes it present again) and leaves the keyring when the
+last such `InodeKey` drops.
+
+On a filesystem mounted `-o inlinecrypt` (`Keyring::set_inline_crypt`) a
+regular file's contents key is a blk-crypto key (block §3.9) with
+`fscrypt_get_dun_bytes`' DUN size and the inode's data unit size; the
+filesystem submits each block with `inline_crypt(lblk)` and the device's
+inline engine or the blk-crypto fallback en/decrypts it, writing the same
+ciphertext as the software path. Per-mode keys are cached per implementation.
+`FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED` (identifier key specs only, 16..=128 bytes)
+asks the device to derive the 32-byte software secret
+(`blk_crypto::derive_sw_secret`; `EOPNOTSUPP` without `-o inlinecrypt` or
+wrapped-key support); HKDF is keyed with it and the identifier taken with
+context 8. A wrapped key unlocks only IV_INO_LBLK_64 / _32 policies (`EINVAL`):
+regular files use the wrapped key itself as their `HwWrapped` blk-crypto key
+(`EINVAL` without `-o inlinecrypt`, `EOPNOTSUPP` without device support), and
+names keys derived from the software secret. Without `-o inlinecrypt` contents
+are encrypted through the crypto API, where Linux 7.3 uses
+blk-crypto-fallback; the bytes are the same. LINUX-GAP: no `key_id` from
+process keyrings, no legacy `fscrypt:` session-keyring keys.
+
+ext4 (`drivers/fs/ext2`) mounts `INCOMPAT_ENCRYPT`: `EXT4_ENCRYPT_FL` inodes
+with their context in xattr index 9 name `c`, per-block contents encryption
+in the page cache's read and write paths, ciphertext directory entries
+(linear and htree, hashed over the ciphertext), encrypted symlinks,
+`test_dummy_encryption[=v1|v2]`, `inlinecrypt` (contents through
+`Ext2Volume::read_crypt_block` / `write_crypt_block`, one block per
+blk-crypto request), and the password salt at superblock offset
+0x258. Without the key a directory lists and resolves no-key names, removal by
+no-key name works, and create / link / rename / open of a regular file are
+`ENOKEY`; linking or renaming an inode into a directory of another policy is
+`EXDEV`. An encrypted directory may hold only inodes of its own policy
+(`fscrypt_has_permitted_context`, comparing the two contexts, so no key is
+needed): looking up a directory or symlink that is not is `EPERM`
+(`ext4_lookup`), and so is opening such a regular file through it
+(`DirOps::check_open_child`, `fscrypt_file_open`; the file's own missing key
+is `ENOKEY` first). LINUX-GAP: no casefolded encrypted directories, no
+inline-data encrypted inodes. UBIFS (read-only) serves encrypted images the
+same way for reading: contents per data node through
+`InodeKey::crypt_data_unit_sync`, ciphertext-hashed names with long no-key
+names resolved by hash and cookie, encrypted symlinks, the hidden `c`
+context attribute, the same lookup and open checks, and the fscrypt ioctls
+(`SET_ENCRYPTION_POLICY` is `EROFS`, `GET_ENCRYPTION_PWSALT` `ENOTTY`).
+
+### 3.19 Swap files and `/proc/swaps` (`filesystem/src/swapfile.rs`)
+
+```rust
+pub fn activate(path: String, file: Arc<dyn FileOps>, mount: Option<Arc<SuperActive>>,
+    options: SwapOnOptions, in_use: impl FnOnce() -> bool) -> Result<(), SwapOnError>;
+pub fn start_deactivation(file: &dyn FileOps) -> Option<u8>;    // swapoff: the swap type
+pub fn finish_deactivation(swap_type: u8) -> Result<(), RemoveSwapError>;
+pub fn any_active() -> bool;
+pub fn is_active(file: &dyn FileOps) -> bool;      // IS_SWAPFILE
+pub fn claimed_with(name: &str) -> Vec<&'static str>; // itself, its disk, its partitions
+pub fn device_is_active(name: &str) -> bool;       // one of those is an area
+pub fn device_holds_area(name: &str) -> bool;      // or holds a swap file
+pub fn any_file_on(dev: u64, which: impl Fn(&str) -> bool) -> bool;
+pub fn any_in(fs: &Arc<dyn FsInstance>) -> bool;
+pub fn totals() -> (u64, u64);                     // si_swapinfo, in pages
+// FileOps
+fn swap_device(&self) -> Option<Arc<dyn BlockDeviceSync>>;
+fn pin_blocks(&self) -> FsFuture<'_, ()>;
+fn unpin_blocks(&self);
+```
+
+Swap I/O goes to the blocks of the area's device and bypasses the filesystem,
+as on Linux. `activate` syncs the file, reads the `mkswap` header, asks
+`FileOps::bmap` for the block of every page up to the header's `last_page`, and
+keeps the runs. A hole, a page that is not contiguous and page-aligned on the
+device, bad pages in a file's header, an encrypted file, and a filesystem
+without `bmap` and `swap_device` are `EINVAL`. ext2, ext3 and ext4 provide them;
+Btrfs, FAT and tmpfs do not. All that is done once to find out what is no swap
+area, and again with the file pinned. A block node is used whole. A loop device, and
+whatever lies on one, is `EINVAL` too, unlike on Linux: its I/O goes through a
+filesystem that may be waiting for the memory a page-out is to free.
+
+While an area is active its file's blocks belong to the swap code. The system
+call layer therefore refuses, with Linux's errnos, to write, shrink, `fallocate`
+or map it shared and writable (`ETXTBSY`), and to unlink or rename it (`EPERM`).
+Below that check the filesystem and the block node refuse the same changes with
+`FsError::Busy`: ext2 tests the pin under the inode-update lock, so a write that
+passed the check just before the swapon cannot move a block the area has mapped,
+and a store through a mapping made before it is a `SIGBUS`. The file may still
+grow. A read-only remount of its filesystem is `EBUSY`; one of a single mount
+(`MS_BIND`) is not, unlike on Linux, and does not keep `swapoff` from working.
+A device that is an area, or holds a swap file, cannot be opened with `O_EXCL`
+(`EBUSY`; nor can its disk or its partitions). A device that is an area cannot be
+mounted, nor can its disk or its partitions, and a mounted one cannot be
+activated. The mount of a swap file is busy,
+and a lazy unmount leaves its superblock alive until `swapoff`. Two names of one
+inode, or two nodes of one device, are one area.
+
+`/proc/swaps` prints `swap_show`'s lines. Only areas `swapon(2)` activated are
+listed; `/proc/meminfo` and `sysinfo(2)` count every area that has a size, and of
+one that a `swapoff` is emptying only the pages still in it. An open file polls
+`POLLERR | POLLPRI` once after each swapon or swapoff (`swaps_poll`).
+
+### 3.20 zram disks (`filesystem/src/devfs_zram.rs`, `sysfs/zram.rs`)
+
+```rust
+pub fn init(devices: u32);                  // zram.num_devices=, default 1
+pub fn add() -> Result<u32, FsError>;       // hot_add
+pub fn remove(number: u32) -> Result<(), FsError>;   // hot_remove
+```
+
+`/dev/zram<N>` (major 251) is a disk of 4 KiB blocks whose pages are kept
+compressed in RAM (`narf_memory::zram`). It is in the block registry from the
+start, with size 0 until `disksize` is written. `/sys/block/zram<N>/` has the
+driver's attributes with its formats and errors: `disksize`, `initstate`,
+`reset`, `comp_algorithm`, `max_comp_streams`, `mem_limit`, `mem_used_max`,
+`compact`, `idle`, `io_stat`, `mm_stat` and `debug_stat`.
+`/sys/class/zram-control/` has `hot_add` and `hot_remove`. `reset` and
+`hot_remove` are `EBUSY` while the node is open or the device is mounted, an
+active swap area or mapped by device-mapper. Something that only walks the block
+registry also holds a device for a moment, so they wait up to 200 ms before they
+say so.
+
+`devfs_block::device_number` (crate-private) gives the device number that `/dev`,
+sysfs, `/proc/partitions`, `/proc/diskstats`, device-mapper and the io controller
+show for a disk. `/proc/partitions` leaves out a disk of size 0.
+
+A discard frees the pages it covers, and swap frees each page as soon as it no
+longer needs it. The write policy for disks (`narf.disks=`) does not apply.
+
+LZ4 is the only `comp_algorithm`; any other is `EINVAL`, as for one that a Linux
+kernel was built without. There is no writeback (`CONFIG_ZRAM_WRITEBACK`), no
+recompression (`CONFIG_ZRAM_MULTI_COMP`) and no `block_state`. The pool has
+nothing to compact, so `compact` only checks that the device is configured.
+
+`sysfs::kobject_add_read_effect_attr` (crate-private) is for an attribute that
+does something when it is read, like `hot_add`: its callback runs once for a
+read from the start, and not for a `stat`.
 
 ## 4. Invariants & safety properties
 

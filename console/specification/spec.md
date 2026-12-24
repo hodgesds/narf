@@ -30,6 +30,10 @@ pub fn early_init(base: PhysAddr, uart: UartKind);
 /// The PL011 backend derives baud divisors from it; `None` keeps
 /// the QEMU virt 24 MHz assumption for a UART firmware left
 /// disabled, and a firmware-enabled UART keeps its line settings.
+/// `UartKind::Bcm2835Aux` (aarch64 mini-UART) never derives a
+/// divisor here: the aux clock rate is unresolved this early, so
+/// the firmware-programmed baud is preserved and only IRQ mask,
+/// 8-bit line and RX/TX enable are written.
 pub fn early_init_with_clock(base: PhysAddr, uart: UartKind, clock_hz: Option<u32>);
 
 /// PL011 `(IBRD, FBRD)` for `baud` from `clock_hz`; `None` when
@@ -84,6 +88,11 @@ pub fn klog::syslog_clear();
 pub fn klog::text_since(seq: u64) -> Vec<u8>; pub fn klog::snapshot() -> Vec<u8>;
 pub struct klog::Export { pub text: Vec<u8>, pub next_seq: u64, pub lost: u64 }
 pub fn klog::export_since(seq: u64, max_bytes: usize, wait: bool) -> Option<Export>;
+// Linux panic_notifier_list: run by panic_sink before the persist hook, and
+// by the fatal CPU exception handlers, once the report is out.
+pub type PanicNotifier = fn();
+pub fn register_panic_notifier(notifier: PanicNotifier) -> bool;
+pub fn run_panic_notifiers();
 // Persistent-log sink: run last by panic_sink (Some(report)) and by
 // narf_power::system::{reboot, power_off} (None).
 pub type PersistHook = fn(Option<&[u8]>);
@@ -170,6 +179,13 @@ records already evicted. `wait == false` only tries the store lock, for the
 panic path. The persist hook runs after the UART and framebuffer sinks, so a
 stalled flush can never hide the panic report; the slot is taken before the
 call so a panic inside the hook cannot recurse into it.
+
+`register_panic_notifier` is for devices that tell a hypervisor the guest
+died (pvpanic). A notifier runs on the dying CPU after the report reached the
+UART and the framebuffer; the hypervisor may stop the machine there, so the
+persist hook, which can stall, comes after it, as `kmsg_dump` does in Linux's
+`panic()`. Each notifier is taken out of its slot before it runs, takes no
+lock it would have to wait for, and allocates nothing. The table holds 8.
 
 `set_panic_stop_hook(fn() -> (u64, u64))` installs the panic-time
 `smp_send_stop` (x86_64: `narf_interrupts::x86_64::panic_stop`, installed with
@@ -270,7 +286,10 @@ goes silent at the worst possible moment.
 
 ### aarch64
 - PL011 UART on QEMU virt (MMIO at `0x0900_0000`).
-- Real hardware: usually PL011 via devicetree; configurable.
+- Real hardware: the UART `chosen.stdout-path` names via
+  devicetree — PL011, or the BCM2835 mini-UART on a Raspberry Pi
+  routing its console there; PL011 fallback when it names
+  nothing usable.
 
 ## 6. Dependencies
 

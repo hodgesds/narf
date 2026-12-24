@@ -33,6 +33,8 @@ pub enum ModelEvent {
         bdf: Bdf,
         domain_id: u16,
     },
+    /// `enable_per_domain` blocked unattached requesters.
+    BlockUnattached,
     /// `cleared`: every page of the range was absent from the domain's
     /// table when the invalidation was issued (`None` = no attached
     /// device, so no root to walk).
@@ -51,6 +53,7 @@ pub struct ModelIommu {
     format: PageTableFormat,
     fail_flush: AtomicBool,
     fail_detach: AtomicBool,
+    fail_block: AtomicBool,
     events: IrqSafeSpinLock<Vec<ModelEvent>>,
     roots: IrqSafeSpinLock<Vec<(u16, u64)>>,
 }
@@ -61,6 +64,7 @@ impl ModelIommu {
             format,
             fail_flush: AtomicBool::new(false),
             fail_detach: AtomicBool::new(false),
+            fail_block: AtomicBool::new(false),
             events: IrqSafeSpinLock::new(Vec::new()),
             roots: IrqSafeSpinLock::new(Vec::new()),
         }
@@ -75,6 +79,12 @@ impl ModelIommu {
     /// timeout): the device stays attached and able to translate.
     pub fn set_fail_detach(&self, fail: bool) {
         self.fail_detach.store(fail, Ordering::SeqCst);
+    }
+
+    /// Make every following `block_unattached` fail (blocking-entry
+    /// invalidation timeout): per-domain mode must not be entered.
+    pub fn set_fail_block(&self, fail: bool) {
+        self.fail_block.store(fail, Ordering::SeqCst);
     }
 
     /// Snapshot of recorded calls.
@@ -123,6 +133,14 @@ impl IommuHw for ModelIommu {
             domain_id,
             root,
         });
+        Ok(())
+    }
+
+    fn block_unattached(&self) -> Result<(), IoError> {
+        if self.fail_block.load(Ordering::SeqCst) {
+            return Err(IoError::Timeout);
+        }
+        self.events.lock().push(ModelEvent::BlockUnattached);
         Ok(())
     }
 

@@ -636,3 +636,140 @@ const _: () = assert!(offset_of!(HalRxDescWcn6855, rx_padding1) == 248);
 const _: () = assert!(offset_of!(HalRxDescWcn6855, hdr_status_tag) == 264);
 const _: () = assert!(offset_of!(HalRxDescWcn6855, phy_ppdu_id) == 268);
 const _: () = assert!(offset_of!(HalRxDescWcn6855, hdr_status) == 272);
+
+/// TX push-loop budget core for remainder item 1/4: in-flight count is
+/// computed once per dequeue pass and charged locally, completions drain
+/// before new pushes when both are pending, and a full ring or a reached
+/// in-flight cap defers instead of rescanning the IDR per frame.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ath11kTxBudgetInput {
+    /// inflight.
+    pub inflight: u32,
+    /// cap.
+    pub cap: u32,
+    /// queued.
+    pub queued: u32,
+    /// completions pending.
+    pub completions_pending: u32,
+    /// ring full.
+    pub ring_full: bool,
+}
+
+/// Outcome of the TX push budget accounting decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ath11kTxBudgetDecision {
+    /// PushBatch.
+    PushBatch,
+    /// DrainCompletionsFirst.
+    DrainCompletionsFirst,
+    /// DeferCap.
+    DeferCap,
+    /// DeferRingFull.
+    DeferRingFull,
+    /// Idle.
+    Idle,
+}
+
+/// Decide the ath11k tx budget outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_ath11k_tx_budget(input: Ath11kTxBudgetInput) -> Ath11kTxBudgetDecision {
+    if input.ring_full {
+        return Ath11kTxBudgetDecision::DeferRingFull;
+    }
+    if input.inflight >= input.cap {
+        return Ath11kTxBudgetDecision::DeferCap;
+    }
+    if input.queued == 0 && input.completions_pending == 0 {
+        return Ath11kTxBudgetDecision::Idle;
+    }
+    if input.completions_pending > 0 {
+        return Ath11kTxBudgetDecision::DrainCompletionsFirst;
+    }
+    Ath11kTxBudgetDecision::PushBatch
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn ath11k_tx_budget_decision_code(decision: Ath11kTxBudgetDecision) -> u32 {
+    match decision {
+        Ath11kTxBudgetDecision::PushBatch => 0,
+        Ath11kTxBudgetDecision::DrainCompletionsFirst => 1,
+        Ath11kTxBudgetDecision::DeferCap => 2,
+        Ath11kTxBudgetDecision::DeferRingFull => 3,
+        Ath11kTxBudgetDecision::Idle => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn ath11k_tx_budget_is_refusal(decision: Ath11kTxBudgetDecision) -> bool {
+    let _ = decision;
+    false
+}
+
+#[cfg(test)]
+mod ath11k_tx_budget_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn ath11k_tx_budget_decision_table() {
+        assert_eq!(
+            decide_ath11k_tx_budget(Ath11kTxBudgetInput {
+                inflight: 0,
+                cap: 128,
+                queued: 10,
+                completions_pending: 0,
+                ring_full: true
+            }),
+            Ath11kTxBudgetDecision::DeferRingFull
+        );
+        assert_eq!(
+            decide_ath11k_tx_budget(Ath11kTxBudgetInput {
+                inflight: 128,
+                cap: 128,
+                queued: 10,
+                completions_pending: 0,
+                ring_full: false
+            }),
+            Ath11kTxBudgetDecision::DeferCap
+        );
+        assert_eq!(
+            decide_ath11k_tx_budget(Ath11kTxBudgetInput {
+                inflight: 0,
+                cap: 128,
+                queued: 0,
+                completions_pending: 0,
+                ring_full: false
+            }),
+            Ath11kTxBudgetDecision::Idle
+        );
+        assert_eq!(
+            decide_ath11k_tx_budget(Ath11kTxBudgetInput {
+                inflight: 10,
+                cap: 128,
+                queued: 10,
+                completions_pending: 3,
+                ring_full: false
+            }),
+            Ath11kTxBudgetDecision::DrainCompletionsFirst
+        );
+        assert_eq!(
+            decide_ath11k_tx_budget(Ath11kTxBudgetInput {
+                inflight: 10,
+                cap: 128,
+                queued: 10,
+                completions_pending: 0,
+                ring_full: false
+            }),
+            Ath11kTxBudgetDecision::PushBatch
+        );
+        assert_eq!(
+            ath11k_tx_budget_decision_code(Ath11kTxBudgetDecision::PushBatch),
+            0
+        );
+    }
+}

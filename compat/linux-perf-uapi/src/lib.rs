@@ -24,6 +24,72 @@ pub const PERF_TYPE_HW_CACHE: u32 = 3;
 pub const PERF_TYPE_RAW: u32 = 4;
 pub const PERF_TYPE_BREAKPOINT: u32 = 5;
 
+/// `HW_BREAKPOINT_*` (`include/uapi/linux/hw_breakpoint.h`):
+/// `perf_event_attr::bp_type` values for PERF_TYPE_BREAKPOINT.
+pub const HW_BREAKPOINT_EMPTY: u32 = 0;
+pub const HW_BREAKPOINT_R: u32 = 1;
+pub const HW_BREAKPOINT_W: u32 = 2;
+pub const HW_BREAKPOINT_RW: u32 = HW_BREAKPOINT_R | HW_BREAKPOINT_W;
+pub const HW_BREAKPOINT_X: u32 = 4;
+/// `HW_BREAKPOINT_LEN_*`: `bp_len` values (bytes).
+pub const HW_BREAKPOINT_LEN_1: u64 = 1;
+pub const HW_BREAKPOINT_LEN_2: u64 = 2;
+pub const HW_BREAKPOINT_LEN_4: u64 = 4;
+pub const HW_BREAKPOINT_LEN_8: u64 = 8;
+
+/// Why a PERF_TYPE_BREAKPOINT attr is refused before any PMU
+/// is consulted, in Linux's errno terms: malformed
+/// bp_type/bp_len/alignment is EINVAL, a kernel breakpoint
+/// without CAP_SYS_ADMIN is EACCES. A well-formed, permitted
+/// breakpoint is `Ok` here and still EOPNOTSUPP at open until
+/// the DR/DBGBVR data path lands (#4101) — validation is not
+/// a claim the hardware path works.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BreakpointRefusal {
+    /// EINVAL: unknown bp_type, bad bp_len, or bp_addr not
+    /// aligned to bp_len (x86 DR7 LEN encoding requires it).
+    Invalid,
+    /// EACCES: kernel-address breakpoint without CAP_SYS_ADMIN.
+    Permission,
+}
+
+/// Validate `bp_type`/`bp_addr`/`bp_len` (Linux
+/// `arch_validate_hwbkpt_settings` + the perf breakpoint
+/// CAP_SYS_ADMIN rule). `kernel_addr` is the caller's
+/// arch judgement that `bp_addr` names kernel space;
+/// `cap_sys_admin` is the caller's capability check. Pure.
+pub fn validate_breakpoint(
+    bp_type: u32,
+    bp_addr: u64,
+    bp_len: u64,
+    kernel_addr: bool,
+    cap_sys_admin: bool,
+) -> Result<(), BreakpointRefusal> {
+    if !matches!(
+        bp_type,
+        HW_BREAKPOINT_R | HW_BREAKPOINT_W | HW_BREAKPOINT_RW | HW_BREAKPOINT_X
+    ) {
+        return Err(BreakpointRefusal::Invalid);
+    }
+    if !matches!(
+        bp_len,
+        HW_BREAKPOINT_LEN_1 | HW_BREAKPOINT_LEN_2 | HW_BREAKPOINT_LEN_4 | HW_BREAKPOINT_LEN_8
+    ) {
+        return Err(BreakpointRefusal::Invalid);
+    }
+    // An execute breakpoint is instruction-length only.
+    if bp_type == HW_BREAKPOINT_X && bp_len != HW_BREAKPOINT_LEN_1 {
+        return Err(BreakpointRefusal::Invalid);
+    }
+    if bp_addr % bp_len != 0 {
+        return Err(BreakpointRefusal::Invalid);
+    }
+    if kernel_addr && !cap_sys_admin {
+        return Err(BreakpointRefusal::Permission);
+    }
+    Ok(())
+}
+
 pub const PERF_COUNT_HW_CPU_CYCLES: u64 = 0;
 pub const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
 pub const PERF_COUNT_HW_CACHE_REFERENCES: u64 = 2;
@@ -238,5 +304,171 @@ mod tests {
         assert_eq!(PERF_SAMPLE_IDENTIFIER, 1 << 16);
         assert_eq!(PERF_RECORD_SAMPLE, 9);
         assert_eq!(PERF_RECORD_MMAP2, 10);
+        assert_eq!(HW_BREAKPOINT_RW, 3);
+        assert!(validate_breakpoint(HW_BREAKPOINT_W, 0x1000, 8, false, false).is_ok());
+        assert!(validate_breakpoint(HW_BREAKPOINT_X, 0x1000, 1, false, false).is_ok());
+        assert_eq!(
+            validate_breakpoint(HW_BREAKPOINT_EMPTY, 0x1000, 8, false, false),
+            Err(BreakpointRefusal::Invalid)
+        );
+        assert_eq!(
+            validate_breakpoint(HW_BREAKPOINT_R, 0x1000, 3, false, false),
+            Err(BreakpointRefusal::Invalid)
+        );
+        assert_eq!(
+            validate_breakpoint(HW_BREAKPOINT_X, 0x1000, 4, false, false),
+            Err(BreakpointRefusal::Invalid)
+        );
+        assert_eq!(
+            validate_breakpoint(HW_BREAKPOINT_W, 0x1004, 8, false, false),
+            Err(BreakpointRefusal::Invalid)
+        );
+        assert_eq!(
+            validate_breakpoint(HW_BREAKPOINT_W, 0xffff_8000_0000_1000, 8, true, false),
+            Err(BreakpointRefusal::Permission)
+        );
+        assert!(validate_breakpoint(HW_BREAKPOINT_W, 0xffff_8000_0000_1000, 8, true, true).is_ok());
+    }
+}
+
+/// perf sample record sizing (#4100; Linux `perf_output_sample` /
+/// PERF_SAMPLE_* layout, kernel/events/core.c + perf_event.h): the
+/// fields of a PERF_RECORD_SAMPLE appear in a fixed order regardless
+/// of attr bit order, each 8-byte aligned, and the header size must
+/// cover them exactly or `perf report` desynchronises. This planner
+/// computes the record size and field offsets from sample_type so
+/// capture and rendering agree.
+pub const PERF_SAMPLE_KNOWN_MASK: u64 = (1 << 25) - 1;
+pub const PERF_RECORD_HEADER_BYTES: usize = 8;
+
+/// Fixed-size field bytes per sample bit, in record order. Variable
+/// fields (callchain, raw, branch stack, regs, stack user, aux,
+/// read-format groups) are sized by the caller.
+pub const PERF_SAMPLE_FIXED_FIELDS: &[(u64, usize)] = &[
+    (PERF_SAMPLE_IDENTIFIER, 8),
+    (PERF_SAMPLE_IP, 8),
+    (PERF_SAMPLE_TID, 8),
+    (PERF_SAMPLE_TIME, 8),
+    (PERF_SAMPLE_ADDR, 8),
+    (PERF_SAMPLE_ID, 8),
+    (PERF_SAMPLE_STREAM_ID, 8),
+    (PERF_SAMPLE_CPU, 8),
+    (PERF_SAMPLE_PERIOD, 8),
+    (PERF_SAMPLE_WEIGHT, 8),
+    (PERF_SAMPLE_DATA_SRC, 8),
+    (PERF_SAMPLE_TRANSACTION, 8),
+    (PERF_SAMPLE_PHYS_ADDR, 8),
+    (PERF_SAMPLE_CGROUP, 8),
+    (PERF_SAMPLE_DATA_PAGE_SIZE, 8),
+    (PERF_SAMPLE_CODE_PAGE_SIZE, 8),
+];
+
+/// Bytes of the fixed part of a sample record (excluding header).
+pub fn perf_sample_fixed_bytes(sample_type: u64) -> usize {
+    PERF_SAMPLE_FIXED_FIELDS
+        .iter()
+        .filter(|(bit, _)| sample_type & bit != 0)
+        .map(|(_, bytes)| bytes)
+        .sum()
+}
+
+/// Offset of a fixed field within the record (after the 8-byte
+/// header), or `None` if the field is not in sample_type or is a
+/// variable field. IDENTIFIER is always first when present.
+pub fn perf_sample_field_offset(sample_type: u64, field: u64) -> Option<usize> {
+    if sample_type & field == 0 {
+        return None;
+    }
+    let mut offset = PERF_RECORD_HEADER_BYTES;
+    for (bit, bytes) in PERF_SAMPLE_FIXED_FIELDS {
+        if *bit == field {
+            return Some(offset);
+        }
+        if sample_type & bit != 0 {
+            offset += bytes;
+        }
+    }
+    None
+}
+
+/// Total record size given variable-field byte counts. Returns
+/// `None` on unknown sample bits (Linux refuses them at open with
+/// `-EINVAL`) or size overflow past the u16 header field.
+pub fn perf_sample_record_bytes(sample_type: u64, variable_bytes: usize) -> Option<usize> {
+    if sample_type & !PERF_SAMPLE_KNOWN_MASK != 0 {
+        return None;
+    }
+    let total = PERF_RECORD_HEADER_BYTES
+        .checked_add(perf_sample_fixed_bytes(sample_type))?
+        .checked_add(variable_bytes)?;
+    if total > u16::MAX as usize {
+        return None;
+    }
+    Some(total)
+}
+
+/// Callchain field bytes: nr (u64) + nr addresses (u64 each),
+/// including PERF_CONTEXT markers.
+pub fn perf_callchain_bytes(nr: u64) -> Option<usize> {
+    usize::try_from(nr.checked_add(1)?.checked_mul(8)?).ok()
+}
+
+/// Branch-stack field bytes: nr (u64) + nr entries of
+/// {from, to, flags} (24 bytes each), plus hw_idx (u64) when
+/// PERF_SAMPLE_BRANCH_HW_INDEX is set.
+pub fn perf_branch_stack_bytes(nr: u64, hw_index: bool) -> Option<usize> {
+    let entries = usize::try_from(nr.checked_mul(24)?).ok()?;
+    Some(8 + entries + if hw_index { 8 } else { 0 })
+}
+
+/// Raw field bytes: size (u32) + payload padded to 8-byte alignment.
+pub fn perf_raw_bytes(payload: usize) -> usize {
+    4 + payload.div_ceil(8) * 8
+}
+
+#[cfg(test)]
+mod wave3_perf_record_sizing_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_bytes_and_offsets() {
+        let sample = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME;
+        assert_eq!(perf_sample_fixed_bytes(sample), 24);
+        assert_eq!(perf_sample_field_offset(sample, PERF_SAMPLE_IP), Some(8));
+        assert_eq!(perf_sample_field_offset(sample, PERF_SAMPLE_TID), Some(16));
+        assert_eq!(perf_sample_field_offset(sample, PERF_SAMPLE_CPU), None);
+    }
+
+    #[test]
+    fn identifier_is_first() {
+        let sample = PERF_SAMPLE_IDENTIFIER | PERF_SAMPLE_IP;
+        assert_eq!(
+            perf_sample_field_offset(sample, PERF_SAMPLE_IDENTIFIER),
+            Some(8)
+        );
+        assert_eq!(perf_sample_field_offset(sample, PERF_SAMPLE_IP), Some(16));
+    }
+
+    #[test]
+    fn record_bytes_bounds() {
+        assert_eq!(
+            perf_sample_record_bytes(PERF_SAMPLE_IP, 0),
+            Some(PERF_RECORD_HEADER_BYTES + 8)
+        );
+        assert_eq!(perf_sample_record_bytes(1 << 40, 0), None);
+        assert_eq!(
+            perf_sample_record_bytes(PERF_SAMPLE_IP, u16::MAX as usize),
+            None
+        );
+    }
+
+    #[test]
+    fn variable_field_sizes() {
+        assert_eq!(perf_callchain_bytes(10), Some(88));
+        assert_eq!(perf_branch_stack_bytes(32, false), Some(8 + 32 * 24));
+        assert_eq!(perf_branch_stack_bytes(32, true), Some(16 + 32 * 24));
+        assert_eq!(perf_raw_bytes(5), 12);
+        assert_eq!(perf_raw_bytes(8), 12);
+        assert_eq!(perf_raw_bytes(9), 20);
     }
 }

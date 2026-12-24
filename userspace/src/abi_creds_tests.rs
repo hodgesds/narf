@@ -1610,6 +1610,279 @@ fn smoke_abi_caps_capset_inheritable_bounded() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_caps_capset_inheritable_bounded);
 
+/// `mk_kernel_cap`: capability bits that do not exist are dropped before any
+/// rule looks at them, so all ones asks for every capability there is.
+fn smoke_abi_caps_capset_ignores_unknown_bits() -> TestResult {
+    with_setup(|| {
+        const EVERY_CAP: u64 = (1 << 41) - 1;
+        set_caps(EVERY_CAP, EVERY_CAP);
+        if do_capset(!0, !0, !0) != Some(0) {
+            return Err("capset with all ones must not fail for a full credential");
+        }
+        match do_capget()? {
+            (EVERY_CAP, EVERY_CAP, EVERY_CAP) => Ok(()),
+            _ => Err("capset stored capability bits that do not exist"),
+        }
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_caps_capset_ignores_unknown_bits);
+
+/// `securebits_need_setpcap`: the two exec bits, which only an interpreter
+/// reads, need no CAP_SETPCAP. Their locks hold all the same, and a call that
+/// changes nothing does need it.
+fn smoke_abi_caps_exec_securebits_are_unprivileged() -> TestResult {
+    with_setup(|| {
+        const PR_GET_SECUREBITS: u64 = 27;
+        const PR_SET_SECUREBITS: u64 = 28;
+        const RESTRICT_FILE: u64 = 1 << 8;
+        const RESTRICT_FILE_LOCKED: u64 = 1 << 9;
+        const DENY_INTERACTIVE: u64 = 1 << 10;
+        let set = |bits| call(Syscall::Prctl.raw(), a1(PR_SET_SECUREBITS, bits));
+        drop_all_caps();
+        if set(RESTRICT_FILE | RESTRICT_FILE_LOCKED) != Some(0) {
+            return Err("the exec securebits must need no CAP_SETPCAP");
+        }
+        if set(RESTRICT_FILE | RESTRICT_FILE_LOCKED) != Some(-1) {
+            return Err("setting the same securebits needs CAP_SETPCAP");
+        }
+        if set(RESTRICT_FILE_LOCKED) != Some(-1) || set(0) != Some(-1) {
+            return Err("a locked exec securebit was changed");
+        }
+        let both = RESTRICT_FILE | RESTRICT_FILE_LOCKED | DENY_INTERACTIVE;
+        if set(both | 1) != Some(-1) {
+            return Err("SECURE_NOROOT needs CAP_SETPCAP next to an exec bit too");
+        }
+        if set(both) != Some(0) {
+            return Err("the second exec securebit must be independent of the first");
+        }
+        if call(Syscall::Prctl.raw(), a0(PR_GET_SECUREBITS)) != Some(both as i64) {
+            return Err("PR_GET_SECUREBITS did not read back the exec securebits");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_caps_exec_securebits_are_unprivileged
+);
+
+/// Every PR_CAP_AMBIENT operation wants its unused arguments to be zero.
+fn smoke_abi_caps_ambient_rejects_extra_arguments() -> TestResult {
+    with_setup(|| {
+        const PR_CAP_AMBIENT: u64 = 47;
+        for (op, cap) in [(1, 7), (2, 7), (3, 7), (4, 0)] {
+            for (arg4, arg5) in [(1, 0), (0, 1)] {
+                let args = a4(PR_CAP_AMBIENT, op, cap, arg4, arg5);
+                if call(Syscall::Prctl.raw(), args) != Some(-22) {
+                    return Err("PR_CAP_AMBIENT with a fourth or fifth argument: want -EINVAL");
+                }
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_caps_ambient_rejects_extra_arguments
+);
+
+// ── the capability bounding set (security/commoncap.c) ───────────────
+
+const PR_CAPBSET_READ: u64 = 23;
+const PR_CAPBSET_DROP: u64 = 24;
+const CAP_SETPCAP_BIT: u64 = 1 << 8;
+const CAP_LAST_CAP: u64 = 40;
+
+fn capbset(option: u64, cap: u64) -> Option<i64> {
+    call(Syscall::Prctl.raw(), a1(option, cap))
+}
+
+/// `cap_prctl_drop`: CAP_SETPCAP is asked for before the capability number is
+/// judged, a drop shows in PR_CAPBSET_READ for that capability alone, and
+/// neither a second drop nor anything else puts it back.
+fn smoke_abi_caps_bounding_set_drop_is_read_back() -> TestResult {
+    with_setup(|| {
+        const CAP_SYS_ADMIN: u64 = 21;
+        const CAP_SYS_BOOT: u64 = 22;
+        set_caps(CAP_SYS_ADMIN_BIT, CAP_SYS_ADMIN_BIT);
+        if capbset(PR_CAPBSET_READ, CAP_SYS_ADMIN) != Some(1) {
+            return Err("a full bounding set must report CAP_SYS_ADMIN");
+        }
+        if capbset(PR_CAPBSET_DROP, CAP_SYS_ADMIN) != Some(-1) {
+            return Err("PR_CAPBSET_DROP without CAP_SETPCAP: want -EPERM");
+        }
+        if capbset(PR_CAPBSET_DROP, CAP_LAST_CAP + 1) != Some(-1) {
+            return Err("CAP_SETPCAP is checked before the capability number");
+        }
+        if capbset(PR_CAPBSET_READ, CAP_SYS_ADMIN) != Some(1) {
+            return Err("a refused drop changed the bounding set");
+        }
+
+        set_caps(CAP_SETPCAP_BIT, CAP_SETPCAP_BIT | CAP_SYS_ADMIN_BIT);
+        if capbset(PR_CAPBSET_DROP, CAP_LAST_CAP + 1) != Some(-22)
+            || capbset(PR_CAPBSET_READ, CAP_LAST_CAP + 1) != Some(-22)
+        {
+            return Err("an unknown capability number: want -EINVAL");
+        }
+        for _ in 0..2 {
+            if capbset(PR_CAPBSET_DROP, CAP_SYS_ADMIN) != Some(0) {
+                return Err("PR_CAPBSET_DROP with CAP_SETPCAP must succeed");
+            }
+            if capbset(PR_CAPBSET_READ, CAP_SYS_ADMIN) != Some(0) {
+                return Err("a dropped capability still reads as bounded");
+            }
+        }
+        if capbset(PR_CAPBSET_READ, CAP_SYS_BOOT) != Some(1) {
+            return Err("the drop took another capability with it");
+        }
+        // The drop limits what can be gained later, not what is held now.
+        match do_capget()? {
+            (e, p, 0) if e == CAP_SETPCAP_BIT && p == CAP_SETPCAP_BIT | CAP_SYS_ADMIN_BIT => {}
+            _ => return Err("PR_CAPBSET_DROP must leave the held sets alone"),
+        }
+        // `/proc/<pid>/status` CapBnd.
+        let query = narf_filesystem::procfs::TaskInfoQuery::Basic;
+        let info = crate::handlers::proc_task_info(FAKE_TASK, query)
+            .ok_or("no /proc entry for the test task")?;
+        if info.caps[3] != ((1 << (CAP_LAST_CAP + 1)) - 1) & !CAP_SYS_ADMIN_BIT {
+            return Err("CapBnd does not show the drop");
+        }
+        // copy_creds: the child is bounded as its parent is.
+        const CHILD: u64 = 0xCAB5;
+        crate::handlers::cred_fork(FAKE_TASK, CHILD);
+        if crate::handlers::task_bounding(CHILD) & CAP_SYS_ADMIN_BIT != 0 {
+            return Err("a fork child got the dropped capability back");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_caps_bounding_set_drop_is_read_back);
+
+/// `cap_capset`'s two inheritable rules. CAP_SETPCAP lifts the first
+/// (`cap_inh_is_capped`), so its holder may make a capability inheritable
+/// that it does not have permitted. Nothing lifts the second: a capability
+/// outside the bounding set cannot become inheritable.
+fn smoke_abi_caps_capset_inheritable_follows_bounding_set() -> TestResult {
+    with_setup(|| {
+        const CAP_SETUID: u64 = 7;
+        set_caps(CAP_SETPCAP_BIT, CAP_SETPCAP_BIT);
+        if do_capset(CAP_SETPCAP_BIT, CAP_SETPCAP_BIT, CAP_SETUID_BIT) != Some(0) {
+            return Err("CAP_SETPCAP must allow pI from the bounding set");
+        }
+        if do_capset(CAP_SETPCAP_BIT, CAP_SETPCAP_BIT, 0) != Some(0) {
+            return Err("clearing the inheritable set failed");
+        }
+        if capbset(PR_CAPBSET_DROP, CAP_SETUID) != Some(0) {
+            return Err("PR_CAPBSET_DROP(CAP_SETUID) failed");
+        }
+        match do_capset(CAP_SETPCAP_BIT, CAP_SETPCAP_BIT, CAP_SETUID_BIT) {
+            Some(-1) => Ok(()),
+            Some(0) => Err("a capability outside the bounding set became inheritable"),
+            _ => Err("pI outside the bounding set: want -EPERM"),
+        }
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_caps_capset_inheritable_follows_bounding_set
+);
+
+/// The point of the drop: root gets `pP' = cap_bset | pI` at every execve, so
+/// only the bounding set stops it from regaining what it gave up.
+fn smoke_abi_caps_bounding_set_limits_root_exec() -> TestResult {
+    with_memfs("/capbset", "capbset", &[("prog", b"\x7fELF")], || {
+        let task = FAKE_TASK;
+        let run = || {
+            let (euid, _, _, effective) =
+                crate::handlers::__test_bprm_fill_uid(task, "/capbset/prog");
+            (
+                euid,
+                effective,
+                crate::handlers::__test_caps_permitted(task),
+            )
+        };
+        let outcome = (|| {
+            // Control: a root task that only narrowed pP and pE is root again
+            // after exec.
+            set_caps(CAP_SETPCAP_BIT, CAP_SETPCAP_BIT);
+            let (euid, effective, permitted) = run();
+            if euid != 0 || effective & permitted & CAP_SYS_ADMIN_BIT == 0 {
+                return Err("root did not regain its bounding set at exec");
+            }
+            if capbset(PR_CAPBSET_DROP, 21 /* CAP_SYS_ADMIN */) != Some(0) {
+                return Err("PR_CAPBSET_DROP(CAP_SYS_ADMIN) failed");
+            }
+            for _ in 0..2 {
+                let (_, effective, permitted) = run();
+                if (effective | permitted) & CAP_SYS_ADMIN_BIT != 0 {
+                    return Err("exec gave root a capability outside its bounding set");
+                }
+                if effective & permitted & CAP_SYS_BOOT_BIT == 0 {
+                    return Err("exec lost a capability that was not dropped");
+                }
+            }
+            Ok(())
+        })();
+        crate::handlers::__test_caps_reset();
+        outcome
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_caps_bounding_set_limits_root_exec);
+
+/// `ns_capable(current_user_ns(), CAP_SETPCAP)`: a credential is governed by
+/// its own user namespace, so the root of a container may narrow its bounding
+/// set and lock its securebits without host privilege. A new user namespace
+/// starts with the full bounding set (`set_cred_user_ns`).
+#[cfg(feature = "container")]
+fn smoke_abi_caps_bounding_set_is_the_user_namespaces_own() -> TestResult {
+    with_setup(|| {
+        const CLONE_NEWUSER: u64 = 0x1000_0000;
+        const PR_SET_SECUREBITS: u64 = 28;
+        const PR_GET_SECUREBITS: u64 = 27;
+        const NOROOT_AND_LOCK: u64 = 0b11;
+        const CAP_SYS_ADMIN: u64 = 21;
+        set_caps(CAP_SETPCAP_BIT, CAP_SETPCAP_BIT);
+        if capbset(PR_CAPBSET_DROP, CAP_SYS_ADMIN) != Some(0) {
+            return Err("PR_CAPBSET_DROP with CAP_SETPCAP must succeed");
+        }
+        if call(Syscall::Prctl.raw(), a1(PR_SET_SECUREBITS, NOROOT_AND_LOCK)) != Some(0) {
+            return Err("PR_SET_SECUREBITS with CAP_SETPCAP must succeed");
+        }
+        if do_capset(0, 0, 0) != Some(0) {
+            return Err("giving up every capability failed");
+        }
+        if call(Syscall::Prctl.raw(), a1(PR_SET_SECUREBITS, NOROOT_AND_LOCK)) != Some(-1) {
+            return Err("PR_SET_SECUREBITS without CAP_SETPCAP: want -EPERM");
+        }
+        if call(Syscall::Unshare.raw(), a0(CLONE_NEWUSER)) != Some(0) {
+            return Err("unshare(CLONE_NEWUSER) failed");
+        }
+        if capbset(PR_CAPBSET_READ, CAP_SYS_ADMIN) != Some(1) {
+            return Err("a new user namespace must start with the full bounding set");
+        }
+        if call(Syscall::Prctl.raw(), a0(PR_GET_SECUREBITS)) != Some(0) {
+            return Err("a new user namespace must start with the default securebits");
+        }
+        if capbset(PR_CAPBSET_DROP, CAP_SYS_ADMIN) != Some(0)
+            || capbset(PR_CAPBSET_READ, CAP_SYS_ADMIN) != Some(0)
+        {
+            return Err("the owner of a user namespace could not drop from its bounding set");
+        }
+        if call(Syscall::Prctl.raw(), a1(PR_SET_SECUREBITS, 1)) != Some(0) {
+            return Err("the owner of a user namespace could not set its securebits");
+        }
+        if call(Syscall::Prctl.raw(), a1(PR_SET_SECUREBITS, 0)) != Some(0) {
+            return Err("clearing an unlocked securebit failed");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_caps_bounding_set_is_the_user_namespaces_own
+);
+
 // ── setuid / setgid: the CAP_SETUID rule from kernel/sys.c ───────────
 
 fn smoke_abi_caps_setuid_unprivileged_is_eperm() -> TestResult {
@@ -2468,6 +2741,48 @@ fn clone_child(flags: u64) -> Result<u64, i64> {
     }
 }
 
+/// `copy_cgroup_ns`: without CLONE_NEWCGROUP the child is in its parent's
+/// cgroup namespace. The namespaces are kept by process id, which in a real
+/// process is not the scheduler's id for its task.
+#[cfg(all(feature = "container", feature = "cgroup", target_arch = "x86_64"))]
+fn smoke_abi_cgroup_namespace_is_inherited_by_a_child() -> TestResult {
+    use narf_filesystem::cgroupfs::{cgroup_namespace_of, install_cgroup_namespace};
+    const CLONE_NEWCGROUP: u64 = 0x0200_0000;
+    const PARENT_PID: u64 = FAKE_TASK + 9;
+    with_setup(|| {
+        install_test_address_space()?;
+        narf_scheduler::__reset_queues_for_test();
+        let before = cgroup_namespace_of(PARENT_PID);
+        crate::handlers::register_task_to_pid(FAKE_TASK, PARENT_PID);
+        let result = (|| {
+            if call(Syscall::Unshare.raw(), a0(CLONE_NEWCGROUP)) != Some(0) {
+                return Err("unshare(CLONE_NEWCGROUP) failed");
+            }
+            let own = cgroup_namespace_of(PARENT_PID);
+            if own.id() == before.id() {
+                return Err("unshare(CLONE_NEWCGROUP) is not kept by the process id");
+            }
+            let child = clone_child(0).map_err(|_| "clone failed")?;
+            let child_pid = crate::handlers::task_to_pid_raw(child).unwrap_or(child);
+            let inherited = cgroup_namespace_of(child_pid);
+            install_cgroup_namespace(child_pid, before.clone());
+            release_clone_child(child);
+            if inherited.id() != own.id() {
+                return Err("a child is not in the cgroup namespace of its parent");
+            }
+            Ok(())
+        })();
+        install_cgroup_namespace(PARENT_PID, before);
+        crate::handlers::register_task_to_pid(FAKE_TASK, FAKE_TASK);
+        result
+    })
+}
+#[cfg(all(feature = "container", feature = "cgroup", target_arch = "x86_64"))]
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_cgroup_namespace_is_inherited_by_a_child
+);
+
 /// Drop the synthetic child [`clone_child`] made and switch back to the
 /// harness task. Namespace, credential and mount tables are reset by the
 /// harness teardown.
@@ -2980,11 +3295,13 @@ fn bwrap_openat2(
 /// list the mount points `bind_mount()` would remount for `root`: the topmost
 /// mount AT `root`, then every mount below it by parent id, skipping one a
 /// later sibling covers (bubblewrap's `parse_mountinfo` / `collect_mounts`).
+/// Each comes with the `MS_*` flags its options name (`decode_mountoptions`),
+/// which the remount restates: some may be locked.
 #[cfg(all(feature = "container", target_arch = "x86_64"))]
 fn bwrap_mount_tab(
     proc_fd: u64,
     root: &str,
-) -> Result<alloc::vec::Vec<alloc::string::String>, &'static str> {
+) -> Result<alloc::vec::Vec<(alloc::string::String, u64)>, &'static str> {
     use alloc::vec::Vec;
     use core::fmt::Write as _;
     const O_CLOEXEC: u64 = 0o2_000_000;
@@ -3010,8 +3327,22 @@ fn bwrap_mount_tab(
     }
     let _ = call(Syscall::Close.raw(), a0(fd));
     let text = core::str::from_utf8(&text).map_err(|_| "mountinfo is not UTF-8")?;
-    // (id, parent id, mount point) per line, in file order.
-    let lines: Vec<(u64, u64, &str)> = text
+    let decode = |options: &str| -> u64 {
+        const FLAGS: [(&str, u64); 7] = [
+            ("ro", 0x1),
+            ("nosuid", 0x2),
+            ("nodev", 0x4),
+            ("noexec", 0x8),
+            ("noatime", 0x400),
+            ("nodiratime", 0x800),
+            ("relatime", 1 << 21),
+        ];
+        (FLAGS.iter())
+            .filter(|(name, _)| options.split(',').any(|option| option == *name))
+            .fold(0, |flags, (_, flag)| flags | *flag)
+    };
+    // (id, parent id, mount point, flags) per line, in file order.
+    let lines: Vec<(u64, u64, &str, u64)> = text
         .lines()
         .filter_map(|line| {
             let mut f = line.split(' ');
@@ -3019,14 +3350,14 @@ fn bwrap_mount_tab(
             let parent = f.next()?.parse().ok()?;
             let _devno = f.next()?;
             let _mnt_root = f.next()?;
-            Some((id, parent, f.next()?))
+            Some((id, parent, f.next()?, decode(f.next()?)))
         })
         .collect();
-    let Some(top) = lines.iter().rposition(|(_, _, path)| *path == root) else {
+    let Some(top) = lines.iter().rposition(|(_, _, path, _)| *path == root) else {
         let _ = writeln!(narf_console::Writer, "userns-bwrap: mountinfo:\n{text}");
         return Err("bind_mount: the destination is not in /proc/self/mountinfo");
     };
-    let mut out = alloc::vec![alloc::string::String::from(root)];
+    let mut out = alloc::vec![(alloc::string::String::from(root), lines[top].3)];
     let mut stack = alloc::vec![lines[top].0];
     while let Some(parent) = stack.pop() {
         let children: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].1 == parent).collect();
@@ -3038,7 +3369,7 @@ fn bwrap_mount_tab(
                     || (path.starts_with(later) && path.as_bytes().get(later.len()) == Some(&b'/'))
             });
             if !covered {
-                out.push(alloc::string::String::from(path));
+                out.push((alloc::string::String::from(path), lines[i].3));
             }
             stack.push(lines[i].0);
         }
@@ -3466,14 +3797,14 @@ fn bwrap_replay(build: BwrapBuild, child: u64, proc_fd: u64) -> Result<(), &'sta
                 &alloc::format!("/oldroot/proc/self/fd/{dest}"),
                 "/newroot",
             )?;
-            for path in bwrap_mount_tab(proc_fd, "/newroot")? {
+            for (path, current) in bwrap_mount_tab(proc_fd, "/newroot")? {
                 let target = alloc::format!("{path}\0");
                 mount(
                     "mount(none, <bound mount>, MS_BIND|MS_REMOUNT|MS_NOSUID|MS_NODEV)",
                     c"none".as_ptr() as u64,
                     target.as_ptr() as u64,
                     0,
-                    MS_NOSUID | MS_NODEV | MS_REMOUNT | MS_BIND | MS_SILENT,
+                    current | MS_NOSUID | MS_NODEV | MS_REMOUNT | MS_BIND | MS_SILENT,
                 )?;
             }
         }
@@ -3978,7 +4309,6 @@ fn smoke_abi_caps_clone_new_namespaces_need_sys_admin() -> TestResult {
         const CLONE_NEWUSER: u64 = 0x1000_0000;
         const CLONE_NEWPID: u64 = 0x2000_0000;
         const CLONE_NEWNET: u64 = 0x4000_0000;
-        const CLONE_NEWTIME: u64 = 0x0000_0080;
 
         install_test_address_space()?;
         narf_scheduler::__reset_queues_for_test();
@@ -3995,7 +4325,6 @@ fn smoke_abi_caps_clone_new_namespaces_need_sys_admin() -> TestResult {
             CLONE_NEWPID,
             CLONE_NEWNET,
             CLONE_NEWCGROUP,
-            CLONE_NEWTIME,
         ] {
             match clone_child(flag) {
                 Err(-1) => {}
@@ -4006,22 +4335,13 @@ fn smoke_abi_caps_clone_new_namespaces_need_sys_admin() -> TestResult {
                 Err(_) => return Err("unprivileged clone(CLONE_NEW*): want -EPERM"),
             }
         }
+        // CLONE_NEWTIME is for clone3 alone: `abi_timens_tests`.
         match clone_child(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWUTS) {
-            Ok(child) => release_clone_child(child),
-            Err(_) => {
-                return Err("clone(CLONE_NEWUSER|CLONE_NEWNS|CLONE_NEWUTS) was refused");
-            }
-        }
-        // Past the capability gate (capable in the new user namespace),
-        // CLONE_NEWTIME is copy_time_ns's -EINVAL: no time namespace, and
-        // no child.
-        match clone_child(CLONE_NEWUSER | CLONE_NEWTIME) {
-            Err(-22) => Ok(()),
             Ok(child) => {
                 release_clone_child(child);
-                Err("clone(CLONE_NEWUSER|CLONE_NEWTIME) silently succeeded")
+                Ok(())
             }
-            Err(_) => Err("clone(CLONE_NEWUSER|CLONE_NEWTIME): want -EINVAL"),
+            Err(_) => Err("clone(CLONE_NEWUSER|CLONE_NEWNS|CLONE_NEWUTS) was refused"),
         }
     })
 }
@@ -4046,14 +4366,14 @@ fn smoke_abi_caps_unshare_einval_precedes_eperm() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_caps_unshare_einval_precedes_eperm);
 
-/// NARF has no time namespace, so CLONE_NEWTIME gets Linux's
-/// CONFIG_TIME_NS=n answer (`copy_time_ns` -> -EINVAL) instead of the old
-/// silent success — a runtime probing for time isolation must not conclude
-/// it exists. Order matches Linux: the CAP_SYS_ADMIN gate in
-/// `unshare_nsproxy_namespaces`/`copy_namespaces` runs first, so an
-/// unprivileged caller without CLONE_NEWUSER sees -EPERM, while
+/// A build without the namespace bundle gives CLONE_NEWTIME Linux's
+/// CONFIG_TIME_NS=n answer (`copy_time_ns` -> -EINVAL): a runtime probing for
+/// time isolation must not conclude it exists. Order matches Linux: the
+/// CAP_SYS_ADMIN gate in `unshare_nsproxy_namespaces`/`copy_namespaces` runs
+/// first, so an unprivileged caller without CLONE_NEWUSER sees -EPERM, while
 /// CLONE_NEWUSER|CLONE_NEWTIME (capable in the new user namespace) and a
 /// privileged caller see -EINVAL and nothing changes.
+#[cfg(not(feature = "container"))]
 fn smoke_abi_caps_newtime_is_einval_not_silent_success() -> TestResult {
     with_setup(|| {
         const CLONE_NEWTIME: u64 = 0x0000_0080;
@@ -4076,6 +4396,7 @@ fn smoke_abi_caps_newtime_is_einval_not_silent_success() -> TestResult {
         }
     })
 }
+#[cfg(not(feature = "container"))]
 kernel_test_in!(
     "syscall_abi",
     smoke_abi_caps_newtime_is_einval_not_silent_success

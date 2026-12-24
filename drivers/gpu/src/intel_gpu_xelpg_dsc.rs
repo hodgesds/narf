@@ -1125,7 +1125,10 @@ fn round_up(x: u32, step: u32) -> u32 {
 fn pipe_bpp_limits(dpcd: &DscDpcd, max_bpp: u32) -> Option<(u32, u32)> {
     let (bpcs, n) = dpcd.input_bpcs();
     let min = MIN_PIPE_BPP.max(SRC_MIN_INPUT_BPC * 3);
-    let max = max_bpp.min(PIPE_BPP).min(SRC_MAX_INPUT_BPC * 3);
+    // Deep colour (#3516): the pipe maximum the caller supplies
+    // (30/36 under hdmi14_ext) bounds the DSC pipe, not the 8 bpc
+    // ceiling; MST callers pass their own 24 bpp cap first.
+    let max = max_bpp.min(SRC_MAX_INPUT_BPC * 3);
     // align_min_sink_dsc_input_bpp: lowest first; align_max: highest first.
     let min = bpcs[..n]
         .iter()
@@ -1584,15 +1587,71 @@ const MAX_QP_444_8BPC: [[u8; 37]; 15] = [
     ],
 ];
 
-/// `DIV_ROUND_UP` on C `int`s (truncating division, negative divisors
-/// included).
+/// `DIV_ROUND_UP` on C `int`s (truncating division).
 fn div_round_up_i32(n: i32, d: i32) -> i32 {
     (n + d - 1) / d
 }
 
-/// `get_range_bpg_offset`.
+/// `get_range_bpg_offset`: the line through `(bpp_low, ofs_low)` and
+/// `(bpp_high, ofs_high)` at `bpp`, rounded up.
 fn range_bpg_offset(bpp_low: i32, ofs_low: i32, bpp_high: i32, ofs_high: i32, bpp: i32) -> i32 {
-    ofs_low + div_round_up_i32((ofs_high - ofs_low) * (bpp - bpp_low), bpp_low - bpp_high)
+    ofs_low + div_round_up_i32((ofs_high - ofs_low) * (bpp - bpp_low), bpp_high - bpp_low)
+}
+
+/// Bpp index into the `rc_range_*qp444_*bpc` tables (#3516):
+/// tables start at bpp 6 and step 0.5, so an integer bpp step is
+/// two columns and a fractional part >= 0.5 (8/16 in Q4) adds one.
+/// Clamped to the widest table (12 bpc, 61 columns, bpp <= 36).
+pub(crate) const fn qp_bpp_index(bits_per_pixel_x16: u16) -> usize {
+    let bpp = (bits_per_pixel_x16 >> 4) as i32;
+    let frac = (bits_per_pixel_x16 & 0xf) as i32;
+    let idx = 2 * (bpp - 6) + if frac >= 8 { 1 } else { 0 };
+    if idx < 0 {
+        0
+    } else if idx > 60 {
+        60
+    } else {
+        idx as usize
+    }
+}
+
+/// DSC input-bpc decision (#3516): Linux selects from sink DPCD +
+/// source limits (ICL 10, TGL+ 12), MST stays <= 8 bpc. The pipe
+/// bpp the decision feeds is 3*bpc; deep colour (30/36) is only
+/// admitted when the caller supplies it — the 8-bpc cap in
+/// `pipe_bpp_limits`/`max_pipe_bpp` is the current pipe limit, not
+/// a DSC limit. QP tables for 10/12 bpc are the remaining blocker
+/// (exact `intel_qp_tables.c` contents, blob 6f8e4ec5 in the Linux
+/// tree consulted; not derivable from the 8-bpc table), so
+/// `compute_params` still refuses bpc != 8 by name.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DscBpcVerdict {
+    Admit(u8),
+    RefuseQpTablesMissing(u8),
+    RefuseMstDeepColour,
+}
+
+#[cfg(test)]
+pub(crate) const fn dsc_bpc_verdict(
+    sink_max_bpc: u8,
+    source_max_bpc: u8,
+    mst: bool,
+    qp_tables_10_12_present: bool,
+) -> DscBpcVerdict {
+    let bpc = if sink_max_bpc < source_max_bpc {
+        sink_max_bpc
+    } else {
+        source_max_bpc
+    };
+    let bpc = if bpc > 12 { 12 } else { bpc };
+    if mst && bpc > 8 {
+        return DscBpcVerdict::RefuseMstDeepColour;
+    }
+    if bpc > 8 && !qp_tables_10_12_present {
+        return DscBpcVerdict::RefuseQpTablesMissing(bpc);
+    }
+    DscBpcVerdict::Admit(bpc)
 }
 
 /// `calculate_rc_params` for a non-4:2:0 stream.
@@ -1633,8 +1692,10 @@ fn calculate_rc_params(c: &mut Pps) {
         2, 0, 0, -2, -4, -6, -8, -8, -8, -10, -10, -10, -12, -12, -12,
     ];
     const OFS_UND15: [i32; 15] = [10, 8, 6, 4, 2, 0, -2, -4, -6, -8, -10, -10, -12, -12, -12];
-    // fxp_q4_to_frac is in 1/16ths, never >= 5000: the index is bpp - 6.
-    let bpp_i = (bpp - 6) as usize;
+    // QP tables step 0.5 bpp: index = 2*(bpp-6) + (frac >= 0.5).
+    // (Linux dropped the factor of 2 in its fractional-bpp refactor
+    // and restored it in the 2026 QP-index fix; #3516.)
+    let bpp_i = qp_bpp_index(c.bits_per_pixel);
     for buf in 0..drm_dsc::NUM_BUF_RANGES {
         let ofs = if bpp <= 6 {
             OFS_UND6[buf]
@@ -1680,7 +1741,10 @@ fn compute_params(
     c.bits_per_pixel = compressed_bpp_x16;
     c.bits_per_component = (pipe_bpp / 3) as u8;
     if c.bits_per_component != 8 {
-        // The QP tables carried here are the 8 bpc ones (NARF's pipe).
+        // The QP tables carried here are the 8 bpc ones; 10/12 bpc
+        // admission is decided by `dsc_bpc_verdict` and refused by
+        // name until the exact Linux QP tables are transcribed and
+        // byte-verified (#3516) -- never derived from the 8 bpc table.
         return Err(DscRefusal::NoBppRange);
     }
     drm_dsc::set_rc_buf_thresh(&mut c);

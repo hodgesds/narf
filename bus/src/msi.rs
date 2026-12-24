@@ -117,7 +117,7 @@ pub fn enable_msi(
     cap.check_live()?;
     let cfg_phys = match device.kind {
         BusKind::Pcie { cfg_phys, .. } => cfg_phys,
-        BusKind::VirtioMmio { .. } => return Err(MsiError::NotPcie),
+        _ => return Err(MsiError::NotPcie),
     };
     // SAFETY: bounded cap-list walk.
     let cap_off = unsafe { pci_cap::find_cap(device, MSI_CAP_ID) }
@@ -637,7 +637,7 @@ impl SavedMsi {
 fn msi_layout(device: &BusDevice) -> Result<(PhysAddr, u64), MsiError> {
     let cfg_phys = match device.kind {
         BusKind::Pcie { cfg_phys, .. } => cfg_phys,
-        BusKind::VirtioMmio { .. } => return Err(MsiError::NotPcie),
+        _ => return Err(MsiError::NotPcie),
     };
     // SAFETY: bounded cap-list walk.
     let cap_off = unsafe { pci_cap::find_cap(device, MSI_CAP_ID) }

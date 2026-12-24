@@ -572,3 +572,63 @@ pub fn smccc_arch_features(fid: u32) -> i32 {
     }
     dispatch(SMCCC_ARCH_FEATURES, u64::from(fid), 0, 0)[0] as i32
 }
+
+// ── SMCCC TRNG (Arm DEN0098) ───────────────────────────────────
+//
+// Clean-room from Arm DEN0098 "TRNG Firmware Interface" 1.0: the
+// four function ids, the return codes, and RND64's packing of up to
+// 192 bits into X1..X3 with X3 holding the least significant 64.
+// Every call needs an SMCCC 1.1+ conduit: an HVC/SMC the firmware
+// does not know is not safe to issue (QEMU TCG raises UNDEFINED for
+// it), so [`trng_version`] asks only after SMCCC_VERSION says 1.1+,
+// as Linux's `smccc_probe_trng` does.
+
+/// `ARM_SMCCC_TRNG_VERSION`.
+pub const TRNG_VERSION: u32 = 0x8400_0050;
+/// `ARM_SMCCC_TRNG_FEATURES`.
+pub const TRNG_FEATURES: u32 = 0x8400_0051;
+/// `ARM_SMCCC_TRNG_GET_UUID`.
+pub const TRNG_GET_UUID: u32 = 0x8400_0052;
+/// `ARM_SMCCC_TRNG_RND32`.
+pub const TRNG_RND32: u32 = 0x8400_0053;
+/// `ARM_SMCCC_TRNG_RND64`.
+pub const TRNG_RND64: u32 = 0xC400_0053;
+/// `ARM_SMCCC_TRNG_MIN_VERSION`: 1.0.
+pub const TRNG_MIN_VERSION: u32 = 0x1_0000;
+/// `SMCCC_RET_TRNG_NO_ENTROPY`: no entropy available now; retry.
+pub const TRNG_NO_ENTROPY: i32 = -3;
+/// Most bits one TRNG_RND64 returns.
+pub const TRNG_RND64_MAX_BITS: u32 = 192;
+
+/// The TRNG interface version (`(major << 16) | minor`), or `None`
+/// when there is no SMCCC 1.1+ conduit, the firmware does not
+/// implement TRNG_VERSION, or it reports a version below 1.0
+/// (Linux `smccc_probe_trng`). Needs [`init`] to have negotiated
+/// PSCI first.
+pub fn trng_version() -> Option<u32> {
+    if smccc_version() < SMCCC_VERSION_1_1 {
+        return None;
+    }
+    let v = dispatch(TRNG_VERSION, 0, 0, 0)[0] as i32;
+    if v < 0 || (v as u32) < TRNG_MIN_VERSION {
+        return None;
+    }
+    Some(v as u32)
+}
+
+/// TRNG_FEATURES for `fid`: non-negative when the function is
+/// implemented, `SMCCC_RET_NOT_SUPPORTED` otherwise. Only after
+/// [`trng_version`] returned `Some`.
+pub fn trng_features(fid: u32) -> i32 {
+    dispatch(TRNG_FEATURES, u64::from(fid), 0, 0)[0] as i32
+}
+
+/// TRNG_RND64 for `bits` (1..=[`TRNG_RND64_MAX_BITS`]): the status
+/// (0, [`TRNG_NO_ENTROPY`], or another SMCCC error) and X1, X2, X3.
+/// The `bits` requested are the low bits of X3:X2:X1 read as one
+/// 192-bit number with X3 least significant. Only after
+/// [`trng_version`] returned `Some`.
+pub fn trng_rnd64(bits: u32) -> (i32, [u64; 3]) {
+    let r = dispatch(TRNG_RND64, u64::from(bits), 0, 0);
+    (r[0] as i32, [r[1], r[2], r[3]])
+}

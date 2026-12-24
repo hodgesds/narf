@@ -2366,8 +2366,10 @@ fn smoke_rtw8852b_recipient_block_ack_reorders_and_tears_down() -> TestResult {
         return TestResult::Fail("BA CAM H2C missing or differs");
     }
     let response = h.peer.lock().actions.last().cloned().unwrap_or_default();
-    // category3 action1 token5 status0, capab policy1|TID0|buf64, timeout0.
-    if response.get(24..) != Some(&[3, 1, 5, 0, 0, 0x02, 0x10, 0, 0][..]) {
+    // category3 action1 token5 status0, capab A-MSDU|policy1|TID0|buf64,
+    // timeout0. The A-MSDU bit is ours (rtw89 core.c sets
+    // SUPPORTS_AMSDU_IN_AMPDU), whatever the request carried.
+    if response.get(24..) != Some(&[3, 1, 5, 0, 0, 0x03, 0x10, 0, 0][..]) {
         return TestResult::Fail("ADDBA response differs");
     }
     // 101 is held until the hole at 100 fills, then both release in order.
@@ -3315,6 +3317,7 @@ fn smoke_rtw8852b_dfs_channel_scanned_passively_without_probe() -> TestResult {
         max_bandwidth_mhz: 80,
         max_power_dbm: 23,
         flags,
+        dfs_cac_ms: 0,
     };
     *NEXT_REGULATORY.lock() = Some(Arc::new(RegulatoryDomain {
         country_code: *b"US",

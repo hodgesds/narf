@@ -16,6 +16,11 @@
 //!   and [`HidDevice::subscribe`];
 //! - in-kernel raw clients through [`HidDevice::subscribe`].
 //!
+//! USB HID and I2C-HID turn their devices' reports into input events
+//! themselves. A transport that does not, `/dev/uhid`, calls
+//! [`HidDevice::bind`], and the driver installed with [`set_probe`]
+//! (hid-generic, in the input driver crate) takes the device.
+//!
 //! Identity follows `struct hid_device`. Vendor, product and version are
 //! 32-bit, as sysfs prints them in `HID_ID=%04X:%08X:%08X`, and devices
 //! are numbered in registration order (`hid->id`, the `.%04X` of the
@@ -93,7 +98,24 @@ pub trait HidTransport: Send + Sync + core::fmt::Debug {
         kind: ReportType,
         set: bool,
     ) -> Result<usize, HidIoError>;
+
+    /// `hid_ll_driver::open`: someone wants the device's reports now. Called
+    /// with a lock held, so it must return at once.
+    fn open(&self) {}
+
+    /// `hid_ll_driver::close`: nobody does any more. As [`Self::open`].
+    fn close(&self) {}
 }
+
+/// What takes a device's reports apart (`struct hid_driver`, bound).
+/// Dropping it is `hid_driver::remove`.
+pub trait HidDriver: Send + Sync {
+    /// One input report, as received.
+    fn report(&self, data: &[u8]);
+}
+
+/// `hid_driver::probe`: `None` for a device the driver does not want.
+pub type HidProbe = fn(&Arc<HidDevice>) -> Option<Arc<dyn HidDriver>>;
 
 /// A device's identity, as the transport discovered it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -129,6 +151,9 @@ pub struct HidDevice {
     alive: AtomicBool,
     sinks: IrqSafeSpinLock<Vec<(u64, ReportSink)>>,
     next_sink: AtomicU32,
+    driver: IrqSafeSpinLock<Option<Arc<dyn HidDriver>>>,
+    /// `hdev->ll_open_count`.
+    opens: IrqSafeSpinLock<u32>,
 }
 
 impl core::fmt::Debug for HidDevice {
@@ -185,6 +210,44 @@ impl HidDevice {
         for sink in &sinks {
             sink(data);
         }
+        let driver = self.driver.lock().clone();
+        if let Some(driver) = driver {
+            driver.report(data);
+        }
+    }
+
+    /// Have the installed driver take the device. Returns whether it did.
+    pub fn bind(self: &Arc<Self>) -> bool {
+        let probe = *PROBE.lock();
+        let Some(driver) = probe.and_then(|probe| probe(self)) else {
+            return false;
+        };
+        *self.driver.lock() = Some(driver);
+        true
+    }
+
+    /// `hid_hw_open`: someone reads the device; the first one opens it.
+    pub fn hw_open(&self) {
+        let mut opens = self.opens.lock();
+        if !self.is_alive() {
+            return;
+        }
+        *opens += 1;
+        if *opens == 1 {
+            self.transport.open();
+        }
+    }
+
+    /// `hid_hw_close`, once for each [`Self::hw_open`].
+    pub fn hw_close(&self) {
+        let mut opens = self.opens.lock();
+        if !self.is_alive() || *opens == 0 {
+            return;
+        }
+        *opens -= 1;
+        if *opens == 0 {
+            self.transport.close();
+        }
     }
 
     /// Subscribe to raw input reports. Returns the handle for
@@ -212,6 +275,12 @@ type ChangeHook = fn(&Arc<HidDevice>, Change);
 static DEVICES: IrqSafeSpinLock<Vec<Arc<HidDevice>>> = IrqSafeSpinLock::new(Vec::new());
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 static HOOK: IrqSafeSpinLock<Option<ChangeHook>> = IrqSafeSpinLock::new(None);
+static PROBE: IrqSafeSpinLock<Option<HidProbe>> = IrqSafeSpinLock::new(None);
+
+/// Install the driver [`HidDevice::bind`] offers devices to.
+pub fn set_probe(probe: HidProbe) {
+    *PROBE.lock() = Some(probe);
+}
 
 /// Install the publisher's change hook (one per boot: the filesystem's
 /// hidraw bridge). Devices already registered are replayed as
@@ -241,19 +310,31 @@ pub fn register(mut info: HidInfo, transport: Arc<dyn HidTransport>) -> Arc<HidD
         alive: AtomicBool::new(true),
         sinks: IrqSafeSpinLock::new(Vec::new()),
         next_sink: AtomicU32::new(1),
+        driver: IrqSafeSpinLock::new(None),
+        opens: IrqSafeSpinLock::new(0),
     });
     DEVICES.lock().push(dev.clone());
     notify(&dev, Change::Added);
     dev
 }
 
-/// Remove a device (`hid_destroy_device`): it stops delivering reports,
-/// its subscribers are dropped, and the publisher is told. Opens that
+/// Remove a device (`hid_destroy_device`): it stops delivering reports, its
+/// driver and subscribers are dropped, it is closed, and the publisher is
+/// told. Opens that
 /// still hold the `Arc` see [`HidDevice::is_alive`] go false.
 pub fn unregister(dev: &Arc<HidDevice>) {
-    dev.alive.store(false, Ordering::Release);
+    {
+        // With the lock, so that no open or close is under way or follows.
+        let mut opens = dev.opens.lock();
+        dev.alive.store(false, Ordering::Release);
+        if core::mem::take(&mut *opens) != 0 {
+            dev.transport.close();
+        }
+    }
     DEVICES.lock().retain(|d| !Arc::ptr_eq(d, dev));
     dev.sinks.lock().clear();
+    let driver = dev.driver.lock().take();
+    drop(driver);
     notify(dev, Change::Removed);
 }
 

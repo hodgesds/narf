@@ -827,8 +827,11 @@ impl<I: Io> Engine<I> {
         let mut idle_fclk = mhz_ceil(cur.idle_fclk_khz);
         let (mut uclk_active, mut uclk_idle) = (false, false);
         let (mut fclk_active, mut fclk_idle) = (false, false);
-        // FCLK P-state support: DCN401 has no FCLK switch message.
-        let fclk = (new.fclk_pstate && (!self.status.dynamic_power || idle_dpm)) || !planes;
+        // FCLK P-state support: DCN401 has no FCLK switch message, and
+        // older PMFW without the active/idle pair gets no FCLK floor at all
+        // ("No need to send active FCLK hardmin, automatically set based on
+        // DCFCLK", dcn401_build_update_bandwidth_clocks_sequence).
+        let fclk = new.fclk_pstate || !planes;
         if should_update_pstate(safe_to_lower, fclk, cur.fclk_pstate) {
             next.fclk_pstate = fclk;
             fclk_active = true;
@@ -934,10 +937,6 @@ impl<I: Io> Engine<I> {
         } else {
             levels.range(Clock::Memory).max_khz()
         };
-        if self.status.dynamic_power && planes && !next.fclk_pstate {
-            next.fclk_khz = levels.range(Clock::Fabric).max_khz();
-            next.idle_fclk_khz = next.fclk_khz;
-        }
         Ok((next, floor))
     }
     /// The bandwidth sequence towards `new` while the display owner's
@@ -1026,9 +1025,6 @@ impl<I: Io> Engine<I> {
             }
             let memory = levels.range(Clock::Memory);
             let fabric = levels.range(Clock::Fabric);
-            if self.status.dynamic_power && !self.idle_dpm(&levels) {
-                self.hard_min(Clock::Fabric, fabric.min_khz()).await?;
-            }
             let none = Bandwidth {
                 uclk_pstate: true,
                 fclk_pstate: true,

@@ -976,3 +976,68 @@ fn smoke_io_registry_bounded_by_live_objects() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("io", smoke_io_registry_bounded_by_live_objects);
+
+/// Per-domain mode: an unmapped page list yields no segment (never a
+/// physical address), `DmaDevice::map_sg` maps it to IOVAs, and a
+/// domain-less device is refused. Also the unzeroed scoped allocator.
+fn smoke_io_sg_perdomain_fail_closed() -> TestResult {
+    use crate::iommu::{self, Bdf, PageTableFormat};
+    use crate::iommu_model::ModelIommu;
+    use crate::sg::PageList;
+    use crate::{dma_alloc_coherent_unzeroed, DmaDevice, IoError};
+    use narf_lib::id::DomainId;
+    use narf_memory::frame::{alloc_frame, free_frame};
+
+    static MODEL: ModelIommu = ModelIommu::new(PageTableFormat::AmdV1);
+    let frame = match alloc_frame() {
+        Ok(f) => f,
+        Err(_) => return TestResult::Skip("frame allocator unavailable"),
+    };
+    let page = frame.start_address();
+    if MODEL.install().is_err() {
+        free_frame(frame);
+        return TestResult::Fail("enable_per_domain refused");
+    }
+    let check = (|| -> Result<(), &'static str> {
+        let mut list =
+            PageList::new(alloc::vec![page], 4096, DomainId::DRIVER_0).map_err(|_| "list")?;
+        if list.dma_addr(0).is_some() || !list.segments().is_empty() || list.is_mapped() {
+            return Err("unmapped list handed out a physical segment in PerDomain");
+        }
+        if DmaDevice::coherent().map_sg(&mut list) != Err(IoError::NotMapped) {
+            return Err("domain-less device mapped an sg list in PerDomain");
+        }
+        let domain = iommu::default_domain(Bdf::new(0x7c, 0, 0)).map_err(|_| "domain")?;
+        let dev = DmaDevice::coherent()
+            .with_pci()
+            .with_iommu_domain(domain.clone());
+        dev.map_sg(&mut list).map_err(|_| "map_sg")?;
+        let segs = list.segments();
+        if !list.is_mapped()
+            || segs.len() != 1
+            || segs[0].dma == page.raw()
+            || domain.translate(segs[0].dma).map(|(p, _)| p) != Some(page.raw())
+        {
+            return Err("mapped segment is not an IOVA for the frame");
+        }
+        drop(list);
+        if domain.mapping_count() != 0 {
+            return Err("list drop left the sg mapping live");
+        }
+        let buf = dma_alloc_coherent_unzeroed(&dev, 4096, DomainId::DRIVER_0)
+            .map_err(|_| "unzeroed scoped alloc")?;
+        if buf.dma_addr().raw() == buf.phys_addr().raw() {
+            return Err("unzeroed scoped buffer carries a physical dma_addr");
+        }
+        drop(buf);
+        Ok(())
+    })();
+    iommu::__reset_for_test();
+    MODEL.clear();
+    free_frame(frame);
+    match check {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("io", smoke_io_sg_perdomain_fail_closed);

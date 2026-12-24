@@ -33,6 +33,8 @@ pub use narf_drivers_net_atheros::atheros;
 pub use narf_drivers_net_bnxt::bnxt;
 #[cfg(feature = "cxgb4")]
 pub use narf_drivers_net_cxgb4::cxgb4;
+#[cfg(feature = "e100")]
+pub use narf_drivers_net_e100 as e100;
 #[cfg(feature = "e1000")]
 pub use narf_drivers_net_e1000::e1000;
 #[cfg(feature = "enic")]
@@ -65,6 +67,9 @@ pub use narf_drivers_net_vmxnet3::vmxnet3;
 
 pub use narf_drivers_net_core::*;
 
+/// Bosch M_CAN controller driver (#1060): built in, DT-probed.
+pub mod m_can;
+
 // Per-driver smoke tests register against `narf-kernel-test` and land in the
 // same `narf.tests` ELF section. They reach into the driver modules via the
 // re-exports above, so the suite compiles only when every driver crate is
@@ -75,6 +80,7 @@ pub use narf_drivers_net_core::*;
     feature = "atheros",
     feature = "bnxt",
     feature = "cxgb4",
+    feature = "e100",
     feature = "e1000",
     feature = "enic",
     feature = "forcedeth",
@@ -109,6 +115,8 @@ pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     "cxgb4",
     #[cfg(all(feature = "aqc1xx", not(feature = "aqc1xx-module-only")))]
     "aqc1xx",
+    #[cfg(feature = "e100")]
+    "e100",
     #[cfg(all(feature = "e1000", not(feature = "e1000-module-only")))]
     "e1000",
     #[cfg(feature = "i40e")]
@@ -139,7 +147,7 @@ pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     "bnxt",
     #[cfg(feature = "enic")]
     "enic",
-    #[cfg(feature = "genet")]
+    #[cfg(all(feature = "genet", not(feature = "genet-module-only")))]
     "genet",
     #[cfg(feature = "realtek")]
     "rtl8127-phy-firmware",
@@ -210,6 +218,7 @@ pub fn register_initcalls() {
         feature = "atheros",
         feature = "bnxt",
         feature = "cxgb4",
+        feature = "e100",
         feature = "e1000",
         feature = "enic",
         feature = "forcedeth",
@@ -234,6 +243,11 @@ pub fn register_initcalls() {
     #[cfg(all(feature = "aqc1xx", not(feature = "aqc1xx-module-only")))]
     narf_init::register(Stage::Subsys, "aqc1xx", || {
         narf_drivers_net_aqc1xx::register();
+        InitResult::Ok
+    });
+    #[cfg(feature = "e100")]
+    narf_init::register(Stage::Subsys, "e100", || {
+        narf_drivers_net_e100::register();
         InitResult::Ok
     });
     #[cfg(all(feature = "e1000", not(feature = "e1000-module-only")))]
@@ -311,9 +325,13 @@ pub fn register_initcalls() {
         narf_drivers_net_enic::register();
         InitResult::Ok
     });
-    #[cfg(feature = "genet")]
+    #[cfg(all(feature = "genet", not(feature = "genet-module-only")))]
     narf_init::register(Stage::Subsys, "genet", || {
         narf_drivers_net_genet::register();
         InitResult::Ok
     });
+    // M_CAN (#1060): registering a DT match is not itself an
+    // initcall — the Stage::Device probe walk binds enabled
+    // nodes — so it needs no census entry.
+    m_can::register_dt_driver();
 }

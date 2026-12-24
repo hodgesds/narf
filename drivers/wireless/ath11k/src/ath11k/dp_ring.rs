@@ -896,6 +896,8 @@ pub struct DpStats {
     pub rx_dup: u32,
     pub rx_delivered: u32,
     pub rx_buf_alloc_fail: u32,
+    /// RX refill retry deadlines serviced (`service_refill_retry`).
+    pub rx_refill_retries: u32,
     /// Fragments refused by `ath11k_dp_rx_frag_h_mpdu` (freed, link
     /// descriptor returned).
     pub rx_err_frags_dropped: u32,
@@ -1270,6 +1272,10 @@ pub struct DpServiceOutput {
 
 // ── the DP context ────────────────────────────────────────────────
 
+/// RX refill retry interval after an allocation short-post, mirroring
+/// the CE replenish retry (`ATH11K_CE_RX_POST_RETRY_MS`).
+pub const ATH11K_DP_RX_REFILL_RETRY_MS: u64 = 50;
+
 /// `struct ath11k_dp` + the single pdev's `struct ath11k_pdev_dp`.
 #[derive(Debug)]
 pub struct Dp {
@@ -1326,6 +1332,10 @@ pub struct Dp {
     pub peer_rx: super::dp_peer::DpPeerRx,
     /// The service pass's clock (ms; `jiffies` for the fragment timer).
     pub now_ms: u64,
+    /// Deadline for retrying an RX refill that short-posted on an
+    /// allocation / IDR failure, if one is armed
+    /// ([`Self::service_refill_retry`]).
+    rx_refill_retry_at: Option<u64>,
 }
 
 fn dp_err(step: u32, detail: u32, errno: i32) -> TransportError {
@@ -2101,6 +2111,7 @@ impl Dp {
             stats: DpStats::default(),
             peer_rx: super::dp_peer::DpPeerRx::default(),
             now_ms: 0,
+            rx_refill_retry_at: None,
         })
     }
 
@@ -2871,6 +2882,7 @@ impl Dp {
         }
         req = req.min(num_free);
         let mut num_remain = req;
+        let mut short = false;
         while num_remain > 0 {
             // Unzeroed, as Linux posts refill skbs: the device writes
             // the RX descriptor and MSDU, and every host read is
@@ -2884,6 +2896,7 @@ impl Dp {
                 Ok(m) => m,
                 Err(_) => {
                     self.stats.rx_buf_alloc_fail += 1;
+                    short = true;
                     break;
                 }
             };
@@ -2898,10 +2911,14 @@ impl Dp {
                 rx_ring.bufs_max * 3 + 1,
             ) {
                 Ok(b) => b,
-                Err(_) => break,
+                Err(_) => {
+                    short = true;
+                    break;
+                }
             };
             let Some(off) = hal.src_get_next_entry(id) else {
                 rx_ring.bufs.remove(buf_id);
+                short = true;
                 break;
             };
             let cookie = field_prep(DP_RXDMA_BUF_COOKIE_PDEV_ID, mac_id)
@@ -2910,7 +2927,87 @@ impl Dp {
             hal.desc_wr(id, off, &buf_addr_words(paddr, cookie, mgr));
         }
         hal.access_end(io, id);
+        if short && num_remain > 0 {
+            self.note_refill_shortfall();
+        }
         req - num_remain
+    }
+
+    /// Arm the RX refill retry after a short-post. Linux has no DP
+    /// equivalent of the CE replenish retry
+    /// (`ath11k_ce_rx_replenish_retry`, 50 ms): a refill that fails an
+    /// allocation there is only retried by the next reap, and NARF's
+    /// `req_entries = 0` top-up only fires when more than 3/4 of the
+    /// ring is free, so a partially drained ring can stay underfilled
+    /// indefinitely once traffic stops. Mirror the CE interval. The
+    /// earliest deadline wins: reap paths that keep failing must not
+    /// push the retry out forever.
+    pub(super) fn note_refill_shortfall(&mut self) {
+        if self.rx_refill_retry_at.is_none() {
+            self.rx_refill_retry_at =
+                Some(self.now_ms.saturating_add(ATH11K_DP_RX_REFILL_RETRY_MS));
+        }
+    }
+
+    /// Armed RX refill retry deadline, if any (tests / diagnostics).
+    pub fn refill_retry_at(&self) -> Option<u64> {
+        self.rx_refill_retry_at
+    }
+
+    /// Service a due RX refill retry: top every pdev's refill ring
+    /// back to full (an explicit request, not the `req_entries = 0`
+    /// 3/4-free top-up). A retry that short-posts again re-arms from
+    /// the service pass's clock. Monitor/status buffer rings are
+    /// topped too (#4096): the monitor buffer ring's manager is
+    /// `SW3_BM` in full-monitor mode and `rx_buf_rbm` otherwise
+    /// (the two reap paths in `dp_mon`), the status refill rings
+    /// always take `rx_buf_rbm` (the status reap path).
+    pub fn service_refill_retry(&mut self, hal: &mut Hal, io: &impl ChipIo, now_ms: u64) {
+        let Some(at) = self.rx_refill_retry_at else {
+            return;
+        };
+        if now_ms < at || self.crash_flush {
+            return;
+        }
+        self.rx_refill_retry_at = None;
+        self.stats.rx_refill_retries += 1;
+        for mac_id in self.pdev_mac_ids() {
+            // Capped to the ring's free entries inside
+            // `rxbufs_replenish`; `u32::MAX` is "fill the ring".
+            self.replenish_refill_for(hal, io, mac_id, u32::MAX);
+            self.replenish_monitor_for(hal, io, mac_id);
+        }
+    }
+
+    /// Top one pdev's monitor buffer ring and monitor-status
+    /// refill rings back to full, with the buffer manager each
+    /// reap path uses (see `service_refill_retry`). The pdev is
+    /// taken out of its slot while replenishing, as in
+    /// `replenish_refill_for`.
+    pub fn replenish_monitor_for(&mut self, hal: &mut Hal, io: &impl ChipIo, mac_id: u32) {
+        let status_mgr = self.cfg.hal_params.rx_buf_rbm;
+        let mon_mgr = if self.cfg.full_monitor_mode {
+            rbm::SW3_BM
+        } else {
+            status_mgr
+        };
+        let (mut pdev, slot) = if self.pdev.as_ref().is_some_and(|p| p.mac_id == mac_id) {
+            (self.pdev.take().unwrap(), None)
+        } else if let Some(idx) = self.extra_pdevs.iter().position(|p| p.mac_id == mac_id) {
+            (self.extra_pdevs.remove(idx), Some(idx))
+        } else {
+            return;
+        };
+        if let Some(ring) = pdev.rxdma_mon_buf_ring.as_mut() {
+            self.rxbufs_replenish(hal, io, mac_id, ring, u32::MAX, mon_mgr);
+        }
+        for ring in pdev.rx_mon_status_refill_ring.iter_mut() {
+            self.rxbufs_replenish(hal, io, mac_id, ring, u32::MAX, status_mgr);
+        }
+        match slot {
+            None => self.pdev = Some(pdev),
+            Some(idx) => self.extra_pdevs.insert(idx, pdev),
+        }
     }
 
     /// Post `n` buffers to the owning pdev's refill ring with the RX
@@ -4616,6 +4713,28 @@ impl Dp {
         grp_id: usize,
         budget: u32,
     ) -> DpServiceOutput {
+        self.service_srng_bounded(hal, io, grp_id, budget, DP_TX_COMPLETION_BUDGET)
+    }
+
+    /// [`Self::service_srng`] with the TX-completion allowance
+    /// additionally capped at `tx_cap`. Linux runs each ext
+    /// group as its own NAPI owner, so a per-group TX floor is
+    /// a per-CPU bound there; NARF multiplexes every group
+    /// under one runtime lock (the all-group poll fallback), so
+    /// the caller shares one TX budget across the groups of a
+    /// service pass or a single executor turn reclaims up to
+    /// `groups * DP_TX_COMPLETION_BUDGET` completions (#3663
+    /// executor-turn latency). A cap of 0 defers this group's
+    /// TX reclaim entirely; `tx_capped` reports the deferral
+    /// so the caller reschedules instead of losing the work.
+    pub fn service_srng_bounded(
+        &mut self,
+        hal: &mut Hal,
+        io: &impl ChipIo,
+        grp_id: usize,
+        budget: u32,
+        tx_cap: u32,
+    ) -> DpServiceOutput {
         let mut o = DpServiceOutput::default();
         let mask = *self.cfg.hw.ring_mask;
         if grp_id >= mask.tx.len() {
@@ -4624,8 +4743,20 @@ impl Dp {
         let mut budget = budget as i64;
         // TX rings in this group share one completion budget, floored
         // at NAPI_POLL_WEIGHT so zero RX allowance still reclaims
-        // in-flight ownership (bounded, and charged to tx_work_done).
-        let mut tx_budget = budget.max(i64::from(DP_TX_COMPLETION_BUDGET));
+        // in-flight ownership (bounded, and charged to tx_work_done),
+        // and capped by the caller's whole-pass TX allowance.
+        let mut tx_budget = budget
+            .max(i64::from(DP_TX_COMPLETION_BUDGET))
+            .min(i64::from(tx_cap));
+        if tx_cap == 0
+            && (0..self.cfg.num_tx_rings()).any(|i| {
+                (1u8 << self.cfg.hal_params.tcl2wbm_rbm_map[i].wbm_ring_num) & mask.tx[grp_id] != 0
+            })
+        {
+            // TX work may be pending but the pass budget is
+            // spent: report capped so the group reschedules.
+            o.tx_capped = true;
+        }
         for i in 0..self.cfg.num_tx_rings() {
             let wbm = self.cfg.hal_params.tcl2wbm_rbm_map[i].wbm_ring_num;
             if (1u8 << wbm) & mask.tx[grp_id] != 0 {
@@ -4724,5 +4855,41 @@ impl Dp {
             timer.started = false;
         }
         self.reo_cmd_timer.started = false;
+        // Firmware owns the radio in M3: no refill MMIO until resume,
+        // whose service passes re-top the ring via the usual paths.
+        self.rx_refill_retry_at = None;
+    }
+}
+
+/// WoW-resume refill-retry re-arm decision (#4096 item 2),
+/// pure for the resume path: a retry cancelled at M3 entry
+/// must re-arm on resume when its ring is still underfilled,
+/// or the ring stays underfilled until reap traffic happens
+/// to top it. Re-arm only when the ring was underfilled at
+/// suspend *and* is still short of its posted target after
+/// resume — a ring firmware refilled across M3 needs no
+/// retry, and a full ring must not arm a spurious one.
+/// Whether firmware preserves ring pointers across M3 is
+/// still unverified; this decision takes the post-resume
+/// posted count as observed, never assumed.
+pub fn wow_refill_rearm(
+    underfilled_at_suspend: bool,
+    posted_after_resume: usize,
+    target_entries: usize,
+) -> bool {
+    underfilled_at_suspend && target_entries > 0 && posted_after_resume < target_entries
+}
+
+#[cfg(test)]
+mod w2l5_wow_rearm_tests {
+    use super::wow_refill_rearm;
+
+    #[test]
+    fn rearm_only_when_still_underfilled() {
+        assert!(wow_refill_rearm(true, 10, 64));
+        assert!(!wow_refill_rearm(true, 64, 64));
+        assert!(!wow_refill_rearm(true, 128, 64));
+        assert!(!wow_refill_rearm(false, 10, 64));
+        assert!(!wow_refill_rearm(true, 0, 0));
     }
 }

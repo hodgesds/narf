@@ -557,7 +557,7 @@ Initial namespaces are registered explicitly at boot:
 | PID | `pid_ns::PidNamespace` | yes — `initial_pid_ns()` |
 | MNT | `filesystem::MountNamespace` | yes — `initial_mount_ns()` |
 | CGROUP | `filesystem::cgroupfs::CgroupNamespace` | yes |
-| TIME | none | declared in `NS_ALL`, never registered (D4) |
+| TIME | `time_ns::initial()` | real `Arc<TimeNamespace>`, no offsets, frozen |
 
 **Satisfied for every flavour NARF implements.** An id in the tree with no
 object behind it cannot answer `NS_GET_*`, cannot be `Weak`-upgraded, and
@@ -661,7 +661,6 @@ never held across a read, and the only thing published under it is a map of
 | D2 | No separate active refcount (R8–R11) | NARF has no `nsproxy`, so "installed somewhere" and "alive" are the same predicate. `Weak::upgrade` failing covers every place Linux calls `ns_get_unless_inactive`. The owner-chain cascade (R9) has no observable consequence without the active/alive split. |
 | D3 | COW publish instead of in-place RCU insert (R31) | `narf-rcu`'s `Atomic<T>` is a whole-value pointer cell; there is no RCU-safe in-place ordered map. O(n) writes on a rare path buy an O(1) lock-free read path. Retiring one map per publish is safe now that the collector's queue is intrusive and unbounded. |
 | D5 | `listns` snapshots rather than streaming (R14) | Linux's drop-and-retake exists because it must hold a live reference across `put_user` into an intrusive list it cannot copy. NARF copies the filtered entries — `Weak` handles — under one pin, so it holds no borrow into the tree and needs no reference at all. Costs freshness within a page, which the cursor makes harmless. |
-| D4 | No TIME namespace | NARF has no time namespace at all. `TIME` stays in `NS_ALL` so a filter naming it returns an empty list rather than `-EOPNOTSUPP` — which is what a Linux kernel with `CONFIG_TIME_NS=n` would do for a *type* it knows but has no instances of. |
 
 ---
 

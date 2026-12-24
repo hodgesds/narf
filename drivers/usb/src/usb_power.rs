@@ -22,15 +22,18 @@
 //!
 //! Defaults: a device starts with `usbcore.autosuspend`'s delay
 //! ([`AUTOSUSPEND_DELAY_S`], as `usb_alloc_dev` does) and with the policy
-//! NARF applies to it: "auto" on a hub port, "on" on a root port (NARF
-//! does not suspend root ports) and for HID devices, which the pass never
-//! suspends because NARF arms no remote wakeup (Linux's usbhid default is
-//! "on" too).
+//! NARF applies to it: "auto" on a hub port, "on" on a root port and
+//! for HID devices (Linux's usbhid default is "on" too). An explicit
+//! "auto" on a root-port device is honoured by the idle pass, which
+//! suspends the root port itself (PLS=U3, wake enables armed, device
+//! remote wakeup requested first — #3747); the root-port *default*
+//! stays "on" until Daniel calls it.
 //!
-//! Gaps against Linux (each `// LINUX-GAP` below): "auto" on a root-port
-//! or HID device is recorded but the pass still leaves the device
-//! running; `persist` is recorded but NARF has no reset-resume across
-//! system sleep, which re-enumerates every device.
+//! Gaps against Linux (each `// LINUX-GAP` below): "auto" on a HID
+//! device behind a hub is recorded but the pass still leaves the
+//! device running; `persist` is recorded but NARF has no
+//! reset-resume across system sleep, which re-enumerates every
+//! device.
 
 use alloc::format;
 use alloc::string::String;
@@ -63,6 +66,12 @@ struct Entry {
     key: (u8, u8, u64),
     /// Parent hub slot and port, `None` on a root port.
     hub_port: Option<(u8, u8)>,
+    /// xHCI root port the device's branch hangs off.
+    root_port: u8,
+    /// Device slot (for remote-wakeup arming on root suspend).
+    slot: u8,
+    /// Config `bmAttributes` remote-wakeup bit, when known.
+    remote_wakeup: bool,
     /// Explicit `control` / `level` choice; `None` keeps NARF's default.
     runtime_auto: Option<bool>,
     delay_ms: i32,
@@ -78,6 +87,8 @@ struct Entry {
 
 impl Entry {
     fn runtime_auto(&self, hid: &[(u8, u8)]) -> bool {
+        // Explicit choice wins everywhere (root ports included,
+        // #3747); the default is auto only on a non-HID hub port.
         self.runtime_auto
             .unwrap_or_else(|| self.hub_port.is_some_and(|p| !hid.contains(&p)))
     }
@@ -146,6 +157,12 @@ pub(crate) fn track(dev: &UsbDev) {
     let e = Entry {
         key: key_of(dev),
         hub_port,
+        root_port: dev.root_port,
+        slot: dev.slot,
+        remote_wakeup: dev
+            .configs
+            .first()
+            .is_some_and(|c| c.get(7).is_some_and(|a| a & 0x20 != 0)),
         runtime_auto: None,
         delay_ms: AUTOSUSPEND_DELAY_S
             .load(Ordering::Relaxed)
@@ -222,6 +239,52 @@ pub(crate) fn delay_for(delays: &[((u8, u8), Option<u64>)], hub_slot: u8, port: 
         .map_or(Some(crate::attach::IDLE_SUSPEND_NS), |(_, d)| *d)
 }
 
+/// Root-port devices of `controller` the idle pass may suspend
+/// now: explicit "auto", delay elapsed since connect/last
+/// resume, not already suspended. Returns
+/// `(root_port, slot, remote_wakeup)`.
+pub(crate) fn root_suspend_candidates(controller: u8) -> Vec<(u8, u8, bool)> {
+    let now = narf_time::monotonic_ns();
+    DEVICES
+        .lock()
+        .iter()
+        .filter(|e| {
+            e.key.0 == controller
+                && e.hub_port.is_none()
+                && !e.suspended
+                && e.runtime_auto == Some(true)
+                && e.delay_ms >= 0
+                && !e.reset_resume
+                && now.saturating_sub(e.since_ns)
+                    >= u64::from(e.delay_ms.unsigned_abs()) * 1_000_000
+        })
+        .map(|e| (e.root_port, e.slot, e.remote_wakeup))
+        .collect()
+}
+
+/// The idle pass suspended/resumed root port `root_port`:
+/// account the time spent in the previous state.
+pub(crate) fn note_root_port_suspend(controller: u8, root_port: u8, suspended: bool) {
+    let now = narf_time::monotonic_ns();
+    let mut g = DEVICES.lock();
+    for e in g
+        .iter_mut()
+        .filter(|e| e.key.0 == controller && e.hub_port.is_none() && e.root_port == root_port)
+    {
+        if e.suspended == suspended {
+            continue;
+        }
+        let spent = now.saturating_sub(e.since_ns);
+        if e.suspended {
+            e.suspended_ns += spent;
+        } else {
+            e.active_ns += spent;
+        }
+        e.suspended = suspended;
+        e.since_ns = now;
+    }
+}
+
 /// Resume every suspended device of `xhci` whose policy no longer allows
 /// suspend (`pm_runtime_forbid` and a negative delay resume the device).
 /// Run by the supervisor before it pumps the bindings.
@@ -235,6 +298,19 @@ pub(crate) async fn resume_forbidden(xhci: &crate::xhci::Xhci) {
         .collect();
     for (hub_slot, port) in targets {
         crate::attach::resume_port(xhci, hub_slot, port).await;
+    }
+    let root_targets: Vec<u8> = DEVICES
+        .lock()
+        .iter()
+        .filter(|e| {
+            e.key.0 == xhci.id() && e.suspended && e.hub_port.is_none() && !e.allows_suspend(&hid)
+        })
+        .map(|e| e.root_port)
+        .collect();
+    for root_port in root_targets {
+        if xhci.root_port_resume(root_port).await {
+            note_root_port_suspend(xhci.id(), root_port, false);
+        }
     }
 }
 
@@ -290,8 +366,8 @@ impl RuntimePmSysfs for UsbRpm {
 }
 
 /// `usb_enable_autosuspend` / `usb_disable_autosuspend`.
-// LINUX-GAP: the idle pass leaves root-port and HID devices running
-// whatever their policy says.
+// LINUX-GAP: the idle pass leaves hub-port HID devices running
+// whatever their policy says; root-port "auto" is honoured.
 fn set_runtime_auto(dev: &UsbDev, auto: bool) -> Result<(), FsError> {
     update(key_of(dev), |e| e.runtime_auto = Some(auto))?;
     // A forbidden, suspended device is resumed by the supervisor.

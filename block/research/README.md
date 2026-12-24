@@ -25,8 +25,9 @@
 
 ## Distilled summaries
 
-- (None at Stage 1. Add an mq-deadline summary if we adopt a
-  derivative algorithm.)
+- (None at Stage 1. The I/O scheduler is Linux's mq-deadline itself, see
+  specification §3.3; the "deadline + fair-share" of design-notes.md was not
+  built.)
 
 ## Fetched this round
 

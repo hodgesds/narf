@@ -1348,7 +1348,7 @@ pub mod regdb {
     }
 
     /// The largest NRGD record: 12-byte header, 64 rules of 16 bytes.
-    const MAX: usize = 12 + 64 * 16;
+    const MAX: usize = 12 + 64 * 20;
 
     /// The shared NRGD record decoder (`parse_policy`'s layout, world `00`
     /// accepted), the one the kernel's own smokes parse the export with.

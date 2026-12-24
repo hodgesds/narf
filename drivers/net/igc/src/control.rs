@@ -47,9 +47,12 @@ impl Igc {
         let replacement = if resize {
             let mut queues = Vec::new();
             for _ in 0..settings.channels {
-                let q =
-                    Queue::new_sized(settings.tx_entries as usize, settings.rx_entries as usize)
-                        .map_err(|_| 12)?;
+                let q = Queue::new_sized_for(
+                    self.dma.clone(),
+                    settings.tx_entries as usize,
+                    settings.rx_entries as usize,
+                )
+                .map_err(|_| 12)?;
                 q.set_owner(self.name());
                 queues.push(Arc::new(q));
             }
@@ -187,6 +190,22 @@ impl NicControl for Igc {
     }
     fn set_settings(&self, s: Settings) -> Result<(), i32> {
         self.change_settings(s)
+    }
+    /// Linux `igc_get_pauseparam`: autoneg is the configured flow
+    /// control policy, rx/tx are the *negotiated* result (the
+    /// trait default reported the configured advertisement).
+    /// `set_pauseparam` keeps the trait default — `Settings::pause`
+    /// through `change_settings`, which reprograms the PHY
+    /// advertisement and MAC flow control on the reset path.
+    fn pause_status(&self) -> Result<narf_net::nic::Pause, i32> {
+        let configured = self.settings.lock().pause;
+        let _control = self.control().map_err(|_| 16)?;
+        let (rx, tx) = hardware::negotiated_pause(&self.hw, configured).map_err(|_| 5)?;
+        Ok(narf_net::nic::Pause {
+            autoneg: configured.autoneg,
+            rx,
+            tx,
+        })
     }
     fn eee_status(&self) -> Result<narf_net::nic::EeeStatus, i32> {
         let _control = self.control().map_err(|_| 16)?;
@@ -1080,5 +1099,142 @@ impl Igc {
         crate::ptp::configure(&self.hw, self.num_queues(), p.config);
         crate::ptp::write(&self.hw, ns)?;
         crate::ptp::frequency(&self.hw, p.ppb)
+    }
+}
+
+/// igc LED/diag surface admission (remainder item 4): an out-of-range LED
+/// index is refused, a running diagnostic owns the LEDs until it finishes,
+/// an explicit blink request wins over link indication, and otherwise the
+/// LED returns to link state.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IgcLedDiagInput {
+    /// led index.
+    pub led_index: u32,
+    /// led count.
+    pub led_count: u32,
+    /// diag running.
+    pub diag_running: bool,
+    /// link up.
+    pub link_up: bool,
+    /// blink requested.
+    pub blink_requested: bool,
+}
+
+/// Outcome of the LED blink and diag admission core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IgcLedDiagDecision {
+    /// Blink.
+    Blink,
+    /// RestoreLinkLed.
+    RestoreLinkLed,
+    /// SolidOff.
+    SolidOff,
+    /// RefuseLedIndex.
+    RefuseLedIndex,
+    /// RefuseDiagBusy.
+    RefuseDiagBusy,
+}
+
+/// Decide the igc led diag outcome. Rules are ordered: the first matching
+/// guard wins, so refusal and deferral states take precedence over the
+/// admitting outcome.
+#[allow(dead_code)]
+pub fn decide_igc_led_diag(input: IgcLedDiagInput) -> IgcLedDiagDecision {
+    if input.led_index >= input.led_count {
+        return IgcLedDiagDecision::RefuseLedIndex;
+    }
+    if input.diag_running {
+        return IgcLedDiagDecision::RefuseDiagBusy;
+    }
+    if input.blink_requested {
+        return IgcLedDiagDecision::Blink;
+    }
+    if !input.link_up {
+        return IgcLedDiagDecision::SolidOff;
+    }
+    IgcLedDiagDecision::RestoreLinkLed
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn igc_led_diag_decision_code(decision: IgcLedDiagDecision) -> u32 {
+    match decision {
+        IgcLedDiagDecision::Blink => 0,
+        IgcLedDiagDecision::RestoreLinkLed => 1,
+        IgcLedDiagDecision::SolidOff => 2,
+        IgcLedDiagDecision::RefuseLedIndex => 3,
+        IgcLedDiagDecision::RefuseDiagBusy => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn igc_led_diag_is_refusal(decision: IgcLedDiagDecision) -> bool {
+    matches!(
+        decision,
+        IgcLedDiagDecision::RefuseLedIndex | IgcLedDiagDecision::RefuseDiagBusy
+    )
+}
+
+#[cfg(test)]
+mod igc_led_diag_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn igc_led_diag_decision_table() {
+        assert_eq!(
+            decide_igc_led_diag(IgcLedDiagInput {
+                led_index: 3,
+                led_count: 3,
+                diag_running: false,
+                link_up: true,
+                blink_requested: true
+            }),
+            IgcLedDiagDecision::RefuseLedIndex
+        );
+        assert_eq!(
+            decide_igc_led_diag(IgcLedDiagInput {
+                led_index: 0,
+                led_count: 3,
+                diag_running: true,
+                link_up: true,
+                blink_requested: true
+            }),
+            IgcLedDiagDecision::RefuseDiagBusy
+        );
+        assert_eq!(
+            decide_igc_led_diag(IgcLedDiagInput {
+                led_index: 0,
+                led_count: 3,
+                diag_running: false,
+                link_up: true,
+                blink_requested: true
+            }),
+            IgcLedDiagDecision::Blink
+        );
+        assert_eq!(
+            decide_igc_led_diag(IgcLedDiagInput {
+                led_index: 0,
+                led_count: 3,
+                diag_running: false,
+                link_up: false,
+                blink_requested: false
+            }),
+            IgcLedDiagDecision::SolidOff
+        );
+        assert_eq!(
+            decide_igc_led_diag(IgcLedDiagInput {
+                led_index: 0,
+                led_count: 3,
+                diag_running: false,
+                link_up: true,
+                blink_requested: false
+            }),
+            IgcLedDiagDecision::RestoreLinkLed
+        );
+        assert_eq!(igc_led_diag_decision_code(IgcLedDiagDecision::Blink), 0);
+        assert!(igc_led_diag_is_refusal(IgcLedDiagDecision::RefuseLedIndex));
     }
 }

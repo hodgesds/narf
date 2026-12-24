@@ -15,11 +15,12 @@ use super::{
     runtime::Hardware,
     station_api,
 };
-#[cfg(feature = "builtin")]
+#[cfg(feature = "module")]
+use crate::iwlwifi::module::kernel::*;
 use alloc::{collections::VecDeque, vec::Vec};
 #[cfg(feature = "builtin")]
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(feature = "builtin")]
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 #[cfg(feature = "builtin")]
 use narf_wireless::monitor::Channel;
@@ -27,7 +28,8 @@ use narf_wireless::monitor::Channel;
 /// Netdev-side monitor state shared by the Gen2 and Gen3 netdevs: the
 /// selected channel (`local->monitor_chanreq`) and the capture generation.
 /// The module build keeps its own (`module/monitor.rs`): its capture token
-/// is the KABI's, and it carries no injection hook.
+/// is the KABI's, and injection reaches it through the KABI monitor-TX
+/// hook into the same [`InjectQueue`] the built-in hook buffers into.
 #[cfg(feature = "builtin")]
 pub(super) struct Host {
     pub capable: bool,
@@ -38,23 +40,83 @@ pub(super) struct Host {
     pub refused: AtomicBool,
     /// System suspend holds the listener down until resume.
     pub held: AtomicBool,
-    /// Frames from the `narf_net` injection hook of the current capture
-    /// generation (`inject_generation`), drained by the pump.
-    inject: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
-    inject_generation: AtomicU64,
+    /// Frames from the injection hook of the current capture generation,
+    /// drained by the pump.
+    pub inject_queue: InjectQueue,
     /// MU-MIMO air-sniffer groups (monitor_mu.rs).
     pub mu: IrqSafeSpinLock<super::monitor_mu::Follow>,
 }
 
 /// Injected frames buffered between the netdev hook and the pump (the
 /// mac80211 TXQ depth is not modelled; a full buffer drops, NET_XMIT_DROP).
-#[cfg(feature = "builtin")]
 const INJECT_DEPTH: usize = 32;
 
 /// The last injection cookie issued by any host: cookies are unique across
 /// Gen2 and Gen3 netdevs, so a hook can find its device by cookie.
-#[cfg(feature = "builtin")]
 static INJECT_COOKIE: AtomicU64 = AtomicU64::new(0);
+
+/// The injection buffer of one listener: frames the netdev hook (built in,
+/// `narf_net::iface::enable_monitor_tx`; in `iwlwifi.ko`, the KABI
+/// `narf_netif_monitor_enable_tx` callback) accepts for the current capture
+/// generation, drained by the pump onto the monitor station queue. A
+/// closed queue (no emission program, listener retired) refuses every
+/// frame, so a hook that outlives its generation drops, never transmits.
+pub(super) struct InjectQueue {
+    frames: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
+    generation: AtomicU64,
+}
+
+impl InjectQueue {
+    pub fn new() -> Self {
+        Self {
+            frames: IrqSafeSpinLock::new(VecDeque::new()),
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    /// Open a new injection generation for a listener whose emission
+    /// program is installed; returns the hook cookie.
+    pub fn open(&self) -> Option<u64> {
+        self.frames.lock().clear();
+        let next = INJECT_COOKIE
+            .fetch_add(1, Ordering::AcqRel)
+            .checked_add(1)
+            .filter(|&next| next != u64::MAX)?;
+        self.generation.store(next, Ordering::Release);
+        Some(next)
+    }
+
+    /// Retire the current injection generation and its buffered frames
+    /// (cookie 0 is never accepted).
+    pub fn close(&self) {
+        self.generation.store(0, Ordering::Release);
+        self.frames.lock().clear();
+    }
+
+    /// The netdev hook: buffer a radiotap frame for the current generation.
+    pub fn inject(&self, cookie: u64, frame: &[u8]) -> Result<(), ()> {
+        let mut queue = self.frames.lock();
+        if cookie == 0
+            || cookie != self.generation.load(Ordering::Acquire)
+            || queue.len() >= INJECT_DEPTH
+        {
+            return Err(());
+        }
+        queue.push_back(frame.to_vec());
+        Ok(())
+    }
+
+    /// Buffer a frame the KABI hook already bound to this capture
+    /// generation; refused while the queue is closed.
+    pub fn inject_current(&self, frame: &[u8]) -> Result<(), ()> {
+        let cookie = self.generation.load(Ordering::Acquire);
+        self.inject(cookie, frame)
+    }
+
+    pub fn next(&self) -> Option<Vec<u8>> {
+        self.frames.lock().pop_front()
+    }
+}
 
 #[cfg(feature = "builtin")]
 impl Host {
@@ -65,8 +127,7 @@ impl Host {
             token: IrqSafeSpinLock::new(None),
             refused: AtomicBool::new(false),
             held: AtomicBool::new(false),
-            inject: IrqSafeSpinLock::new(VecDeque::new()),
-            inject_generation: AtomicU64::new(0),
+            inject_queue: InjectQueue::new(),
             mu: IrqSafeSpinLock::new(super::monitor_mu::Follow::default()),
         }
     }
@@ -74,37 +135,17 @@ impl Host {
     /// Open a new injection generation for a listener whose emission
     /// program is installed; returns the hook cookie.
     pub fn open_injection(&self) -> Option<u64> {
-        self.inject.lock().clear();
-        let next = INJECT_COOKIE
-            .fetch_add(1, Ordering::AcqRel)
-            .checked_add(1)
-            .filter(|&next| next != u64::MAX)?;
-        self.inject_generation.store(next, Ordering::Release);
-        Some(next)
+        self.inject_queue.open()
     }
 
-    /// Retire the current injection generation and its buffered frames
-    /// (cookie 0 is never accepted).
+    /// Retire the current injection generation and its buffered frames.
     pub fn close_injection(&self) {
-        self.inject_generation.store(0, Ordering::Release);
-        self.inject.lock().clear();
+        self.inject_queue.close()
     }
 
     /// The netdev hook: buffer a radiotap frame for the current generation.
     pub fn inject(&self, cookie: u64, frame: &[u8]) -> Result<(), ()> {
-        let mut queue = self.inject.lock();
-        if cookie == 0
-            || cookie != self.inject_generation.load(Ordering::Acquire)
-            || queue.len() >= INJECT_DEPTH
-        {
-            return Err(());
-        }
-        queue.push_back(frame.to_vec());
-        Ok(())
-    }
-
-    pub fn next_injected(&self) -> Option<Vec<u8>> {
-        self.inject.lock().pop_front()
+        self.inject_queue.inject(cookie, frame)
     }
 }
 
@@ -208,7 +249,6 @@ impl Session {
         hw.ap_peer(&monitor_wire::station(0)).await?;
         let queue = hw.allocate_tx(0, monitor_wire::TID).await?;
         let injector = match injection {
-            #[cfg(feature = "builtin")]
             Some((policy, tx_chains)) => {
                 if emission(hw, &plan, policy).await? {
                     Some(super::monitor_inject::Injector {
@@ -221,8 +261,6 @@ impl Session {
                     None
                 }
             }
-            #[cfg(not(feature = "builtin"))]
-            Some(_) => None,
             None => None,
         };
         hw.source_fence()?.invoke(|| Ok(()))?;
@@ -238,9 +276,8 @@ impl Session {
 /// A frame mac80211 would drop (radiotap, extent, rate width) or one the
 /// emission program refuses is dropped; only a failed transport is an
 /// error, which stops the listener.
-#[cfg(feature = "builtin")]
 pub(super) fn drain_injection(
-    host: &Host,
+    queue: &InjectQueue,
     hw: &mut Hardware,
     session: &Session,
 ) -> Result<(), &'static str> {
@@ -251,7 +288,7 @@ pub(super) fn drain_injection(
         if !hw.transmit_space(session.queue)? {
             break;
         }
-        let Some(frame) = host.next_injected() else {
+        let Some(frame) = queue.next() else {
             break;
         };
         if let Some((mpdu, header, rate)) = injector.prepare(&frame) {
@@ -274,7 +311,6 @@ pub(super) fn drain_injection(
 /// installs an initiating (AP-class) program on the primary at the lowest
 /// subchannel ceiling and programs that TX power, as the AP owner does.
 /// `Ok(false)` leaves the listener receive-only.
-#[cfg(feature = "builtin")]
 async fn emission(
     hw: &mut Hardware,
     plan: &Plan,

@@ -105,12 +105,18 @@ fn pi4_tree(status: &'static [u8]) -> Vec<u8> {
     )
 }
 
-fn pi4_host() -> Host {
-    parse_node(&pi4_tree(b"okay\0"), "/scb/pcie@7d500000").expect("pi4 host parses")
+/// The host of [`pi4_tree`]. A parser that refuses it fails the test that asks,
+/// not the whole boot.
+fn pi4_host() -> Result<Host, TestResult> {
+    parse_node(&pi4_tree(b"okay\0"), "/scb/pcie@7d500000")
+        .map_err(|_| TestResult::Fail("the Pi 4 host bridge does not parse"))
 }
 
 fn smoke_brcmstb_dt_parse_pi4() -> TestResult {
-    let host = pi4_host();
+    let host = match pi4_host() {
+        Ok(host) => host,
+        Err(failed) => return failed,
+    };
     if host.reg != 0xfd50_0000 || host.reg_size != 0x9310 || host.domain != 0 || !host.enable_ssc {
         return TestResult::Fail("reg/domain/ssc mismatch");
     }
@@ -242,7 +248,10 @@ impl Regs for Fake {
 }
 
 fn smoke_brcmstb_setup_programming() -> TestResult {
-    let host = pi4_host();
+    let host = match pi4_host() {
+        Ok(host) => host,
+        Err(failed) => return failed,
+    };
     let mut fake = Fake::new();
     // SerDes starts in IDDQ; endian mode starts non-zero.
     fake.regs[(HARD_DEBUG / 4) as usize] = 0x0800_0000;
@@ -375,7 +384,10 @@ fn smoke_brcmstb_config_translation() -> TestResult {
 kernel_test_in!("bus/brcmstb", smoke_brcmstb_config_translation);
 
 fn smoke_brcmstb_enumerate_and_bridge() -> TestResult {
-    let host = pi4_host();
+    let host = match pi4_host() {
+        Ok(host) => host,
+        Err(failed) => return failed,
+    };
     let mut fake = Fake::new();
     fake.add_downstream(
         1 << 20,
@@ -439,7 +451,10 @@ fn smoke_brcmstb_msi_controller() -> TestResult {
         MSI_DATA_CONFIG, MSI_INTR2_BASE, MSI_INT_CLR, MSI_INT_MASK_CLR, MSI_INT_MASK_SET,
         MSI_INT_STATUS,
     };
-    let host = pi4_host();
+    let host = match pi4_host() {
+        Ok(host) => host,
+        Err(failed) => return failed,
+    };
     // Pi 4 inbound: PCI 0, 4 GiB viewport -> ends at 4 GiB, not
     // below it, so Linux picks the >4 GiB target.
     if msi_target_addr(host.inbound) != 0xf_ffff_fffc {
@@ -542,6 +557,7 @@ fn smoke_brcmstb_intx_routing() -> TestResult {
             props: &[
                 ("compatible", b"brcm,bcm2711-pcie\0"),
                 ("device_type", b"pci\0"),
+                ("#address-cells", &three[..]),
                 ("#interrupt-cells", &one[..]),
                 ("interrupt-map-mask", &mask[..]),
                 ("interrupt-map", &map[..]),

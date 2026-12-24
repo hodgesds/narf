@@ -34,6 +34,31 @@ mod module {
 
     pub mod ffi {
         unsafe extern "C" {
+            pub fn narf_register_dt_driver(
+                name: *const u8,
+                len: usize,
+                compatible: *const u8,
+                compatible_len: usize,
+                probe: usize,
+            ) -> i32;
+            pub fn narf_dt_property(
+                dev: u64,
+                name: *const u8,
+                name_len: usize,
+                out: *mut u8,
+                cap: usize,
+                out_len: *mut usize,
+            ) -> i32;
+            pub fn narf_dt_phandle_property(
+                dev: u64,
+                handle_name: *const u8,
+                handle_name_len: usize,
+                name: *const u8,
+                name_len: usize,
+                out: *mut u8,
+                cap: usize,
+                out_len: *mut usize,
+            ) -> i32;
             pub fn narf_register_pci_driver(
                 name: *const u8,
                 len: usize,
@@ -152,12 +177,76 @@ mod module {
             })
         }
 
+        /// A Devicetree platform device: the token the DT probe
+        /// received, whose first `reg` window the kernel pre-mapped
+        /// as BAR handle 1. No PCI identity exists to read.
+        pub fn dt(token: u64) -> Self {
+            Self {
+                token,
+                vendor: 0,
+                device: 0,
+                function: 0,
+            }
+        }
+
+        /// Raw bytes of a property on this device's DT node.
+        pub fn dt_property(&self, name: &str, out: &mut [u8]) -> Result<usize, i32> {
+            let mut len = 0;
+            // SAFETY: name/out/out_len live through the call; the
+            // kernel validates the token and bounds the copy.
+            result(unsafe {
+                ffi::narf_dt_property(
+                    self.token,
+                    name.as_ptr(),
+                    name.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut len,
+                )
+            })?;
+            Ok(len)
+        }
+
+        /// Raw bytes of property `name` on the node this device's
+        /// `handle` property references by phandle.
+        pub fn dt_phandle_property(
+            &self,
+            handle: &str,
+            name: &str,
+            out: &mut [u8],
+        ) -> Result<usize, i32> {
+            let mut len = 0;
+            // SAFETY: as `dt_property`.
+            result(unsafe {
+                ffi::narf_dt_phandle_property(
+                    self.token,
+                    handle.as_ptr(),
+                    handle.len(),
+                    name.as_ptr(),
+                    name.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut len,
+                )
+            })?;
+            Ok(len)
+        }
+
         pub fn prepare(&self) -> Result<(), i32> {
             // SAFETY: token was supplied to this module's probe; KABI checks ownership.
             result(unsafe { ffi::narf_pci_prepare_probe(self.token) })?;
             // A timeout does not prove DMA quiescence. Keep mappings pinned on
             // failed probe/unload until a real reset-and-drain path exists.
             // SAFETY: device token belongs to this probe; KABI checks its live grant.
+            result(unsafe { ffi::narf_dma_retain_on_teardown(self.token, 1) })
+        }
+
+        /// DT probe preparation: pin DMA mappings on teardown (a
+        /// timeout does not prove DMA quiescence), as `prepare`
+        /// does for PCI. There is no PCI decode to park or enable.
+        pub fn dt_prepare(&self) -> Result<(), i32> {
+            // SAFETY: device token belongs to this probe; KABI checks
+            // its live grant.
             result(unsafe { ffi::narf_dma_retain_on_teardown(self.token, 1) })
         }
 
@@ -242,6 +331,16 @@ mod module {
                 ))?;
             }
             Ok(vector)
+        }
+    }
+
+    /// The DT node's pre-mapped `reg` window (BAR handle 1, installed
+    /// by the kernel's DT probe trampoline).
+    pub fn dt_region(device: &BusDevice) -> MmioRegion {
+        MmioRegion {
+            dev: device.token,
+            bar: 1,
+            failed: AtomicBool::new(false),
         }
     }
 

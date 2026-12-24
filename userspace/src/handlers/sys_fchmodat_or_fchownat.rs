@@ -15,6 +15,10 @@ fn chown_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::ReadOnly => EROFS,
         narf_filesystem::FsError::Unsupported => EOPNOTSUPP,
         narf_filesystem::FsError::ArgumentListTooLong => E2BIG,
+        narf_filesystem::FsError::Overflow => EOVERFLOW,
+        // A server's own answer, or none.
+        narf_filesystem::FsError::OperationNotPermitted => EPERM,
+        error if error.is_unanswered() => copy_fs_errno(error),
         _ => EIO,
     }
 }
@@ -91,16 +95,20 @@ pub(crate) fn sys_fchmodat_or_fchownat(ctx: &mut dyn TrapContext) {
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
         }
+        if let Err(errno) = fresh_attr_permission(&*file) {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
         let (old_uid, old_gid) = file.owners();
         // `may_setattr` (immutable / append-only), then `chown_ok` /
         // `chgrp_ok`: EPERM for a caller who may not make this change.
         if let Err(errno) = chown_setattr_check(
             task,
             file.inode_flags(),
-            old_uid,
-            old_gid,
+            (old_uid, old_gid),
             requested_uid,
             requested_gid,
+            setattr_forced(&*file),
         ) {
             ctx.set_return(errno_ret(errno));
             return;
@@ -117,6 +125,7 @@ pub(crate) fn sys_fchmodat_or_fchownat(ctx: &mut dyn TrapContext) {
         };
         match poll_blocking(file.set_owners(uid, gid)) {
             Some(Ok(())) => {
+                chown_drop_sgid(task, &*file, (old_uid, old_gid));
                 crate::mqueue::notify_attrib(&path, file.as_dir().is_some());
                 ctx.set_return(SyscallReturn::ok(0));
             }
@@ -147,14 +156,19 @@ fn chown_dir(
         ctx.set_return(SyscallReturn::ok(errno as u64));
         return;
     }
+    // `fuse_setattr`, ahead of `setattr_prepare`.
+    if let Err(errno) = dir_fresh_attr_permission(&*dir) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     let (old_uid, old_gid) = dir.dir_owners();
     if let Err(errno) = chown_setattr_check(
         task,
         path_inode_flags(path),
-        old_uid,
-        old_gid,
+        (old_uid, old_gid),
         requested_uid,
         requested_gid,
+        dir_setattr_forced(&*dir),
     ) {
         ctx.set_return(errno_ret(errno));
         return;

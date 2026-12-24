@@ -377,6 +377,7 @@ impl Harness {
                     max_bandwidth_mhz: width,
                     max_power_dbm: 17,
                     flags,
+                    dfs_cac_ms: 0,
                 });
             }
         }

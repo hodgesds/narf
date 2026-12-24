@@ -709,8 +709,6 @@ pub fn htree_split_leaf(
 // an entry's position is its hash (`hash2pos`), which no split, insert or
 // unlink changes.
 
-use alloc::string::String;
-
 use narf_block::BlockDevice;
 use narf_filesystem::FsError;
 
@@ -743,7 +741,8 @@ pub const DX_POS_EOF: u64 = (HTREE_EOF_32BIT as u64) << 32;
 #[derive(Debug, Clone)]
 pub struct DxName {
     pub hash: DirHash,
-    pub name: String,
+    /// The on-disk name bytes (UTF-8 unless `binary` was asked for).
+    pub name: Vec<u8>,
     pub inode: u32,
     pub file_type: u8,
 }
@@ -751,14 +750,16 @@ pub struct DxName {
 /// `htree_dirblock_to_tree`: the live names of a directory block whose
 /// hash is at least `start`, appended to `out`. A malformed record is
 /// `Corrupted`. `.` and `..`
-/// (which the VFS lists itself) and names that are not UTF-8 (which the
-/// linear walk passes over too) are left out.
+/// (which the VFS lists itself) and, unless `binary` (an encrypted
+/// directory, whose names are ciphertext hashed as stored), names that are
+/// not UTF-8 (which the linear walk passes over too) are left out.
 fn dx_block_names(
     block: &[u8],
     start: DirHash,
     version: u8,
     seed: &[u32; 4],
     inodes_count: u32,
+    binary: bool,
     out: &mut Vec<DxName>,
 ) -> Result<(), FsError> {
     let mut off = 0usize;
@@ -777,12 +778,12 @@ fn dx_block_names(
         if (hash.hash, hash.minor) < (start.hash, start.minor) {
             continue;
         }
-        let Ok(name) = core::str::from_utf8(entry.name) else {
+        if !binary && core::str::from_utf8(entry.name).is_err() {
             continue;
-        };
+        }
         out.push(DxName {
             hash,
-            name: String::from(name),
+            name: entry.name.to_vec(),
             inode: entry.inode,
             file_type: entry.file_type,
         });
@@ -856,6 +857,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         dir: &Inode,
         pos: u64,
         max: usize,
+        binary: bool,
     ) -> Result<Option<Vec<(DxName, u64)>>, FsError> {
         if pos >= DX_POS_EOF || max == 0 {
             return Ok(Some(Vec::new()));
@@ -929,6 +931,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 version,
                 &seed,
                 self.superblock.inodes_count,
+                binary,
                 &mut names,
             )?;
             match self

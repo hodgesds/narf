@@ -475,3 +475,114 @@ pub mod tests {
     }
     kernel_test_in!("drivers/gpu/amdgpu_dp_bridge", smoke_bridge_name_is_amdgpu);
 }
+
+// ── Modeset consumer plan (#3523 remainder) ─────────────────
+//
+// The modeset stage consumes `entered_links()`: it may
+// train only an unambiguous entry whose caps cover the
+// requested mode's bandwidth, composing the PD-negotiated
+// lane/rate ceiling with the sink's DPCD ceiling. An
+// ambiguous entry (several sinks of the resolved class)
+// is refused here rather than modeset onto a guessed
+// endpoint; board wiring (VBT/ATOM) disambiguates first.
+
+/// A modeset the stage may program for an entered link.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DpModesetPlan {
+    pub endpoint: DpEndpoint,
+    pub lanes: u8,
+    /// Per-lane rate ceiling to train at, Mbps.
+    pub rate_per_lane_mbps: u32,
+}
+
+/// Why a modeset was refused.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ModesetRefusal {
+    /// Several candidate sinks; identity map required.
+    AmbiguousEndpoint,
+    /// Signalling ceiling unknown: never invent a rate.
+    UnknownRate,
+    /// Requested mode exceeds the negotiated aggregate.
+    InsufficientBandwidth,
+    /// Sink DPCD ceiling below the negotiated ceiling and
+    /// below the mode: train would fail.
+    SinkCeilingTooLow,
+}
+
+/// Plan a modeset for `link` carrying a mode needing
+/// `mode_mbps` aggregate. `sink_max_rate_mbps` is the
+/// DPCD per-lane ceiling when read.
+pub fn plan_modeset(
+    link: &EnteredDpLink,
+    mode_mbps: u32,
+    sink_max_rate_mbps: Option<u32>,
+) -> Result<DpModesetPlan, ModesetRefusal> {
+    if link.ambiguous {
+        return Err(ModesetRefusal::AmbiguousEndpoint);
+    }
+    let negotiated = link
+        .caps
+        .max_rate_per_lane_mbps
+        .ok_or(ModesetRefusal::UnknownRate)?;
+    let rate = match sink_max_rate_mbps {
+        Some(sink) => negotiated.min(sink),
+        None => negotiated,
+    };
+    if u32::from(link.lanes) * rate < mode_mbps {
+        return Err(if sink_max_rate_mbps.is_some_and(|s| s < negotiated) {
+            ModesetRefusal::SinkCeilingTooLow
+        } else {
+            ModesetRefusal::InsufficientBandwidth
+        });
+    }
+    Ok(DpModesetPlan {
+        endpoint: link.endpoint,
+        lanes: link.lanes,
+        rate_per_lane_mbps: rate,
+    })
+}
+
+#[cfg(test)]
+mod modeset_plan_tests {
+    use super::*;
+    use narf_usbpd::vdm::DpPinAssignment;
+
+    fn link(ambiguous: bool, rate: Option<u32>) -> EnteredDpLink {
+        EnteredDpLink {
+            connector: ConnectorId::from_index(0),
+            lanes: 4,
+            pin_assignment: DpPinAssignment::C,
+            signaling: 0,
+            caps: DpLinkCaps {
+                max_lanes: 4,
+                max_rate_per_lane_mbps: rate,
+            },
+            multi_function: false,
+            endpoint: DpEndpoint::Tunnel { instance: 0 },
+            ambiguous,
+        }
+    }
+
+    #[test]
+    fn modeset_plan_decisions() {
+        // 4 lanes x HBR3 (8100 Mbps) covers a 25 Gbps mode.
+        let p = plan_modeset(&link(false, Some(8100)), 25_000, None).unwrap();
+        assert_eq!(p.rate_per_lane_mbps, 8100);
+        assert_eq!(
+            plan_modeset(&link(true, Some(8100)), 1_000, None),
+            Err(ModesetRefusal::AmbiguousEndpoint)
+        );
+        assert_eq!(
+            plan_modeset(&link(false, None), 1_000, None),
+            Err(ModesetRefusal::UnknownRate)
+        );
+        assert_eq!(
+            plan_modeset(&link(false, Some(1620)), 25_000, None),
+            Err(ModesetRefusal::InsufficientBandwidth)
+        );
+        assert_eq!(
+            plan_modeset(&link(false, Some(8100)), 25_000, Some(2700)),
+            Err(ModesetRefusal::SinkCeilingTooLow)
+        );
+    }
+}

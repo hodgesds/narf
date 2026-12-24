@@ -63,12 +63,54 @@ DEFAULT|3D (0x3) while GFX is busy and the user profile (DEFAULT, 0x1) when
 idle, never empty, and is sent only on a change. Under `manual` the hint is
 ignored. On RDNA2 `Smu::switch_power_profile(PowerProfile, bool)` carries it;
 Navi31, without a `pp_power_profile_mode` surface, sends the same two masks
-(`GFX_ACTIVE_MASK`, `GFX_IDLE_MASK`) directly.
+(`GFX_ACTIVE_MASK`, `GFX_IDLE_MASK`) directly, and its
+`Smu::set_workload_mask` sends nothing under `manual`
+(`amdgpu_dpm_level::freezes_workload`, as `smu_switch_power_profile` skips
+`MANUAL`).
 
 `amdgpu_dpm_level::ForcedLevel` and `transition` are Linux's
 `enum amd_dpm_forced_level` and `amdgpu_dpm_force_performance_level`'s rules,
-shared by the discrete owners; Navi31 and Navi48 implement `auto|low|high`
-and refuse the other levels with `EOPNOTSUPP`.
+shared by the discrete owners; Navi31 and Navi48 implement
+`auto|low|high|manual` (`amdgpu_dpm_level::soft_limit_level`) and refuse the
+profiling levels and `perf_determinism` with `EOPNOTSUPP`. `manual` sends
+nothing: every clock keeps the bounds the previous level left, and it admits
+`pp_dpm_*` writes, which every discrete owner refuses with `EINVAL` under any
+other level (`smu_force_smuclk_levels`). Level and `pp_dpm_*` writes apply on a
+task, one at a time in the order they were accepted
+(`amdgpu_dpm_level::ControlQueue`: a store pushes its write and spawns a task
+that applies the oldest one under the owner's mutex, so the executor's poll
+order cannot reorder them), and none is folded into a later one; a store checks the level the queued writes
+leave (`amdgpu_dpm_level::PendingLevel`, which mirrors `dpm_level` and
+`saved_dpm_level` through `transition`) and the task checks the applied level
+again before a pin. Every level moves the clocks Linux's `*_set_performance_level`
+moves, each only while its DPM feature runs, SoftMax then SoftMin: `high`
+pins each at its DPM table's top level, `low` at its first, `auto` restores
+PMFW's automatic 0xffff/0 range. Navi22 moves GFXCLK, UCLK and SOCCLK
+(`Smu::force_performance_level`, `smu_v11_0_set_performance_level`); Navi31
+and Navi48 move GFXCLK, UCLK, SOCCLK, VCLK, DCLK and FCLK
+(`Smu::set_performance_level(ForcedLevel)`, `smu_v13_0_set_performance_level`
+/ `smu_v14_0_set_performance_level`, bounds from
+`amdgpu_dpm_level::soft_limit_range`) after one running-mask read, Navi31 from
+its boot DPM tables, Navi48 from the `GetDpmFreqByIndex` walk its `pp_dpm_*`
+reads take; an unchanged level sends nothing. Soft limits never lower the
+display owners' DAL hard minimums (separate DALSMC mailbox), which PMFW keeps
+above any soft maximum. On Navi31 MM_DPM is withheld, so VCLK/DCLK do not
+move; on Navi48 they move once the media owner has MM_DPM running. Their
+GFXCLK maximum, which
+`high` pins, is `amdgpu_dpm_level::reported_gfx_max_mhz`: PMFW's maximum
+lowered to the board's `SkuTable.DriverReportedClocks.GameClockAc` when that is
+nonzero and lower, as `smu_v13_0_0_set_default_dpm_table` and
+`smu_v14_0_2_set_default_dpm_table` cap the table's top level. On Navi31 the
+cap is applied to the DPM table itself: `amdgpu_smu_navi31::Smu::dpm_levels`
+returns the `DpmTable` (levels, `fine_grained`) built once in
+`configure_power` for each clock whose DPM runs, in Linux's order (SOCCLK,
+GFXCLK, UCLK, FCLK, VCLK/DCLK under MM_DPM, DCEFCLK under DPM_DCN), so
+`pp_dpm_sclk` (rendered by `smu_cmn_print_dpm_clk_levels`' rules), mask
+writes (`smu_v13_0_0_force_clk_levels`: a fine-grained table clamps each
+selected level past 0 to level 1) and `PowerStatus::gfx_{min,max}_mhz` all read one capped table
+with no PMFW message. A clock whose DPM does not run has no table and its
+`pp_dpm_*` read fails (Linux prints its VBIOS boot clock, which NARF does not
+read for SMU 13.0.0).
 
 Discrete amdgpu boots at `power_dpm_force_performance_level` `high` (Navi22
 family, Navi31, Navi48) or `auto` (APUs), unless the boot option
@@ -79,8 +121,32 @@ deliberate divergence from Linux, which always boots at `auto`; comparisons
 with Linux must set `auto` explicitly. The level is applied once DPM and the
 SMU are up, through the sysfs write path, so the file reads it back;
 `auto` returns to PMFW's ramp. Navi31 and Navi48 warn and keep the default
-for a boot level other than `auto|low|high`, and Navi48 re-applies the
-user's level after a reset.
+for a boot level other than `auto|low|high|manual`, and Navi48 re-applies the
+user's level after a reset (not its `pp_dpm_*` pins).
+
+The boot options `amdgpu.pp_dpm_sclk=`, `amdgpu.pp_dpm_mclk=`,
+`amdgpu.pp_dpm_socclk=` and `amdgpu.pp_dpm_fclk=` (NARF-only, the same
+deliberate divergence; `BootOptions::pp_dpm_*`,
+`amdgpu_dpm_level::{Knob, boot_knobs, plan_knobs}`) set one clock's DPM range
+once per boot, right after the boot level: `auto` (every level), `min`/`low`
+(the first), `max`/`high` (the top) or level indices `N` / `N,M,...` (lowest
+to highest named, as a `pp_dpm_*` mask). Each knob is compared, on the clock's
+live table, with what the effective level sets for it (`auto` and a boot
+`manual` every level; `low`/`high` the first/top level of a clock their
+`*_set_performance_level` moves and every level of one it does not, so FCLK on
+Navi22; a profiling level never matches). If every knob matches nothing
+changes and the level stays. Otherwise the device goes to `manual` through the
+level write path, which keeps every other clock's bounds, and then each knob
+is written through the `pp_dpm_*` path in the order sclk, mclk, socclk, fclk:
+`amdgpu.performance_level=high amdgpu.pp_dpm_mclk=auto` leaves GFXCLK and
+SOCCLK (and on Navi31/Navi48 VCLK, DCLK and FCLK) at their top level, UCLK at
+its whole range and the level reading `manual`. An unknown value, a level past
+the table or a clock the device cannot pin (no table; on Navi22 a clock whose
+DPM feature does not run) is one console line naming the option, and only
+that knob is ignored. Navi22 applies them inside its first `publish`; Navi31
+and Navi48 queue them on the control queue right after the boot level. The
+APUs, whose perf-level owner takes no `pp_dpm_*` writes, print one line naming
+every given knob and ignore them.
 
 The shared AMD client GPU VM uses leaf PTE fragments for contiguous VRAM
 runs aligned in both the virtual and device address spaces. A fragment fits
@@ -198,11 +264,30 @@ fixed-mode KMS card when no native display driver registered one.
     no longer matches the boot framebuffer, so the card's copies are
     dropped.
 - A dumb buffer exported through PRIME re-imports on the same present card
-  through either primary-node open. This resolves the existing live
-  card-global GEM handle and its exact retained backing before attempting a
+  through either primary-node open. This resolves the live buffer of the
+  card's dumb table and its exact retained backing before attempting a
   VirtIO resource import. A different card or stale backing returns EINVAL;
-  an unplugged card returns ENODEV. This retains the legacy card-global
-  namespace; it does not create an independent per-open GEM handle.
+  an unplugged card returns ENODEV. The importing open gets a handle of its
+  own, with its own reference, or the one it has already.
+- A dumb buffer of a card's own table (`Card::dumb_backings`: simpledrm,
+  bochs, VirtIO-GPU and other cards without native buffers) has one handle
+  number and one `MAP_DUMB` offset on the card, but the number names it only
+  in the opens that hold it (`Card::dumb_handles`, Linux's per-file
+  `object_idr`). CREATE_DUMB gives the handle to the calling open
+  (`grant_dumb_handle`), a PRIME import to the importing one
+  (`open_dumb_handle`). In another open MAP_DUMB, ADDFB, ADDFB2 and
+  PRIME_HANDLE_TO_FD answer ENOENT, DESTROY_DUMB and GEM_CLOSE EINVAL, and
+  `mmap` of the offset EACCES.
+  - Each handle, framebuffer, dma-buf file and mapping owns one reference.
+    `close_dumb_handle` drops the handle's own; a second close is EINVAL and
+    drops nothing. The device file's last close drops the handles left
+    (`release_file_dumb_handles`, as drm_gem_release).
+  - CREATE_DUMB, MAP_DUMB and DESTROY_DUMB on a render node are EACCES.
+    CREATE_DUMB refuses a pitch or size past 32 bits (EINVAL).
+  - A mapping's frames and its reference are taken in one hold of the card's
+    lock.
+  - LINUX-GAP: the numbers are the card's, not each file's, so an import
+    into another open returns the exporter's number.
 - `sysfb::remove_conflicting_framebuffers(base, size, name)` is
   `aperture_remove_conflicting_devices`. A native driver calls it with
   each range it is about to drive, before it registers its own card.
@@ -1681,6 +1766,10 @@ ENOSYS, where Linux uses the binder's mm); an address + length overflow is
 EFAULT rather than -EOVERFLOW. i915 GEM_USERPTR registers the same notifier
 unless `I915_USERPTR_UNSYNCHRONIZED`. LINUX-GAP: amdgpu GEM_USERPTR does not
 yet use the notifier.
+An i915 READ_ONLY userptr shares the open's handle table on a native Xe card:
+MAP of its handle needs DRM_XE_VM_BIND_FLAG_READONLY (else EINVAL), and no
+batch builder (`ResidentBatch::from_vm`, `fault_map`, `ExecRequest`) writes a
+writable page-table entry for a read-only object.
 All handles and synchronization payloads are retained before waiting. A bind
 prepares a replacement mapping set without mutating the published VM, waits for
 its prior GPU users and then commits under an async VM mutex. Cancelled waits,
@@ -2447,7 +2536,9 @@ before Xe2, xe2_bcs on BMG). First execution starts from that engine's primed
 golden image; later executions restore that context's
 own saved state and overwrite ring/control/status/root fields with fresh owned
 values. Capture synchronizes device writes only after exact head/breadcrumb,
-deregistration and final TLB proof. Global saved-image storage is capped at
+deregistration and final TLB proof. The context stays claimed until then, so a
+submission that follows the previous job's fence before its retirement is
+refused WouldBlock; the EXECBUFFER2 and xe EXEC ioctls retry it. Global saved-image storage is capped at
 64 MiB. Allocation/cache/admission failure before publication rolls back the
 context claim. Capture failure retains the entire job until full reset.
 Pending jobs retain the context Arc. A proven reset bans affected contexts;
@@ -2955,7 +3046,14 @@ platform's Xe LRC layout.
 `GuCGt::submit_kernel_probe` and async `intel_gpu_gt_runtime::kernel_probe(card)`
 return a completion fence for a fixed owned command stream that writes its
 request stamp to its own breadcrumb. They accept no user GPU instructions or
-external addresses. A round-robin pool reuses GuC IDs 1..64 only after
+external addresses. A job's completion fence signals `Ok` once every lane's
+breadcrumb (and any GPU join) is observed, as Linux xe (`xe_hw_fence_signaled`)
+and i915 (`__i915_request_is_complete`) do, while disable, deregistration and
+the retire TLB invalidation are still owed; a timed-out, reset or killed job
+signals its error at retirement instead. `GuCGt::contexts_retired()` is true
+when the GT is SchedulingReady and every submitted context has retired; unlike
+`GuCGt::idle` it ignores OA, EU-stall, log and MERT owners and holds before
+priming. Callers that need retirement wait for it, not for the fence. A round-robin pool reuses GuC IDs 1..64 only after
 disable/deregister, exact head/breadcrumb and final TLB acknowledgement; all
 unretired IDs remain leased, including during failed cleanup. Priming retains
 the seed's ID until the different switch context retires and capture succeeds.
@@ -2982,8 +3080,9 @@ PDP0/PTBP receives the full root descriptor, and MI_BATCH_BUFFER_START selects
 PPGTT. The ring brackets execution with preparser/TLB/cache invalidation,
 MTL AuxCCS invalidation and DG2/Xe-LPG's extra depth flush as applicable, and a full
 render-cache drain before the separate GGTT post-sync breadcrumb. Retirement
-checks the submitted tail, not a fixed probe size; all residency is dropped
-before the terminal fence is signalled.
+checks the submitted tail, not a fixed probe size; all residency is dropped at
+retirement, after the breadcrumb has signalled the fence (before the error of a
+hung, reset or killed job).
 
 `GuCGt::submit_ppgtt_probe` and async `kernel_ppgtt_probe(card)` construct a
 fixed store batch with private, unexported read-only code and writable result
@@ -2992,7 +3091,10 @@ ID, completion fence and read-only `PpgttProbeResult`; `verify()` checks the
 entire result and unchanged code pages after successful completion. Physical
 startup requires the original GGTT probe, context priming below, and one
 private PPGTT probe on every advertised physical engine to retire and validate
-before publishing userspace readiness. Failure retains uncertain ownership
+before publishing userspace readiness: the runtime waits for
+`contexts_retired()` after the GGTT probe's fence before priming, and
+qualification waits for it after each PPGTT probe before the next engine's
+probe and before readiness. Failure retains uncertain ownership
 and cannot publish a partial engine set.
 
 `GuCGt::begin_context_defaults(now)` requires an awake SchedulingReady GT with
@@ -3608,9 +3710,9 @@ Before context registration and after deregistration, a heavy GuC GGTT TLB
 invalidation (0x7000, operation 0x80000003) requires its matching 0x7001 cookie.
 Scheduling advances REGISTER_CONTEXT, scheduling policy, enable/ACK, execution,
 disable/ACK and deregister/ACK. CT-full leaves the current phase intact for
-retry. An enable ACK cannot signal completion: retirement also requires the
-GPU breadcrumb, saved ring head, matching deregistration ACK and final TLB
-completion. Cancellation removes only fence waiters. Malformed/stale/foreign
+retry. An enable ACK cannot signal completion: the fence signals at the GPU
+breadcrumb, and retirement additionally requires the saved ring head, matching
+deregistration ACK and final TLB completion. Cancellation removes only fence waiters. Malformed/stale/foreign
 events, timeout or wake loss close admission and retain every uncertain
 context. Stop cancels an in-flight reload, proves GuC reset and firmware DMA
 idle, then completes GRDOM_FULL and rechecks both proofs before releasing
@@ -3740,8 +3842,8 @@ Unrelated display/media/tile causes remain unacknowledged and close IRQ
 delivery. The worker snapshots the dispatch epoch before servicing causes,
 then drains the actual GT/GuC owner and awaits that IRQ or a 10 millisecond
 watchdog. Startup, cleanup and unavailable/failed routing use 500 microsecond
-timer progression. IRQ delivery never completes a fence by itself: breadcrumb,
-saved head, deregistration and final TLB proofs still govern retirement.
+timer progression. IRQ delivery never completes a fence by itself: the breadcrumb signals it,
+and saved head, deregistration and final TLB proofs still govern retirement.
 
 Reset and async suspend mask device causes, disable MSI, remove and synchronize
 the handler, then release its cookie/vector before stopping the powered GT.
@@ -4971,7 +5073,16 @@ external metadata aliases (`retain_cpu_frame`/`release_cpu_frame`, reached
 through the filesystem alias hooks), so the backing survives fork's interval
 before owner publication. A token is pending until `mmap_published`; pending
 tokens, a moving backing, and any extra placement lease refuse the move
-(`Busy`). `amdgpu_vm::relocate`'s CPU-visible path allocates the destination
+(`Busy`). No CPU mapping shows bytes that are not the buffer's yet:
+`cpu_mapping::backing` is `Busy` while a KERNEL fence of the buffer (its
+clear, or an engine move) is pending, and `mmap` first waits for those
+fences through `FileOps::prepare_shared_mmap` (`cpu_mapping::prepare`, up to
+5 s, NoDevice once the card is lost), where Linux waits in the fault
+(`ttm_bo_vm_fault_idle`). Job fences do not hold a mapping up. VRAM of a lost
+card, and a buffer whose clear was given up (its fence's status is negative),
+are NoDevice to map. LINUX-GAP: Linux's wait has no limit and a fatal signal
+ends it; this one is not killable, and after 5 s `mmap` is EAGAIN.
+`amdgpu_vm::relocate`'s CPU-visible path allocates the destination
 and registers its rows, samples an empty reservation set and its generation,
 then asks the VM to revoke every CPU alias. The frozen commit releases the
 backing lease, rechecks exclusive ownership, domain and resv generation, copies
@@ -5027,9 +5138,10 @@ pg_mask}`. Switches
 corresponding `amdgpu.navi22_*` spellings remain aliases; the canonical name
 wins. Defaults: native display, accel and hardware cursor on; multi-display
 off (secondary CRTCs cannot present or deliver vblank yet). `power_saving` is
-the `amdgpu.rdna2_pg=` list, or `DEFAULT_POWER_SAVING` (every feature except
-`gfxoff`, which Linux enables only at SMU init alongside its GFX siblings) when
-absent; `=none|off|0` or an empty value applies nothing. The first canonical
+the `amdgpu.rdna2_pg=` list, or `DEFAULT_POWER_SAVING` (every feature,
+`gfxoff` included, as Linux's default `ppfeaturemask` and Navi22 `pg_flags`)
+when absent; `=none|off|0` or an empty value applies nothing, and a list
+without `gfxoff` keeps GFX powered. The first canonical
 power value takes precedence over the first legacy value, including an empty
 or invalid canonical value; invalid power lists enable nothing. Defaulted
 power features still pass every display-admission and driver prerequisite.
@@ -5041,9 +5153,11 @@ Navi22 boot modeset light that kind of sink first when one is connected
 (`amdgpu_navi22_modeset::set_connector_preference`, `choose_preferring`);
 `Any` keeps Linux's order, HDMI first. Raphael takes Linux's own knobs:
 `gfxoff` is `amdgpu.ppfeaturemask`'s `PP_GFXOFF_MASK`, and `cg_mask` and
-`pg_mask` are `amdgpu.cg_mask` and `amdgpu.pg_mask`. Each is a `uint`
-(`0x` hex, a leading `0` octal, otherwise decimal), and a malformed value
-keeps Linux's default (`0xfff7bfff`, all ones, all ones). Raphael keeps
+`pg_mask` are `amdgpu.cg_mask` and `amdgpu.pg_mask`. `ppfeaturemask` and
+`pg_mask` are `uint`s and `cg_mask` (`u64`) a `ullong`, as in Linux, so the
+GC11 flags above bit 31 (`REPEATER_FGCG`, `GFX_PERF_CLK`) survive the default
+mask; each takes `0x` hex, a leading `0` octal, otherwise decimal, and a
+malformed value keeps Linux's default (`0xfff7bfff`, all ones, all ones). Raphael keeps
 `RAPHAEL_CG & cg_mask` and `RAPHAEL_PG & pg_mask` of `nv_common_early_init`'s
 GC 10.3.6 flags. Its `pg_flags` decide three things:
 - whether GATE sets RLC's CGPG enable (`AMD_PG_SUPPORT_GFX_PG`);
@@ -5292,6 +5406,58 @@ wiring; #2459 RDNA3 identity + owner skeleton), which also supplies the
 board limits (`Limits::from_board` from the VBIOS powerplay table — no
 `amdgpu_power_navi31` preparation exists yet) and the metrics reads.
 
+**SMU 13.0.0 boot allowed mask.** `amdgpu_smu_navi31` sends Linux's
+`init_allowed_features` mask (`Variant::linux_allowed`: every bit on 13.0.0
+and 13.0.10, GFXOFF only from PMFW 0x004e3a00; 13.0.7's explicit list on
+Navi33; ATHUB_MMHUB_PG only when the die's soc21 `pg_flags` under
+`amdgpu.pg_mask` have ATHUB and MMHUB, which Navi32's do not) less
+`WITHHELD`, on the board's FeaturesToRun. `WITHHELD` is the bits whose Linux
+cooperation does not exist in NARF: DS_FCLK, DS_DCFCLK, DS_UCLK and DF_CSTATE
+(DCN 3.2's `dcn32_notify_wm_ranges`, hubbub32 watermark sets A-D from
+`dcn32_calculate_wm_and_dlg`, and `dcn32_update_clocks`' deep-sleep DCFCLK;
+the GOP's pipes keep scanning out on the GOP's watermarks), DPM_LINK and
+DS_LCLK (`smu_v13_0_update_pcie_parameters`), MM_DPM and DS_VCN (no VCN
+owner), and GFXOFF (no Allow/DisallowGfxOff reference count). Under SCPM the
+mask messages are skipped, as before.
+
+**GC11 late init.** After every stage, `ColdBoot::run` runs
+`amdgpu_device_ip_late_init`'s `set_cg_state(GATE)`: the shared GC11
+clock-gating owner under GC 11.0.0's flags and `amdgpu.cg_mask`. A failure is
+logged and not fatal; `Report::gfx_clock_gating` carries the owner's state.
+GC 11.0.0 has no GFX power-gating half (`set_pg_state` only toggles GFXOFF).
+Until Submitter, Vcn and Dcn execute, late init is not reached on hardware.
+
+### GC11 clock gating (Navi31, Phoenix, Strix Point)
+
+`amdgpu_gc11_gating::Gating` is `gfx_v11_0_update_gfx_clock_gating` for
+every GC11 version NARF drives, one module for all three: `Asic::of_gc`
+selects `soc21_common_early_init`'s arm from discovery's GC version (11.0.0
+Navi31, 11.0.1 Phoenix, 11.5.0 Strix Point; others are `Unsupported`), whose
+`cg_flags` (`NAVI31_CG`, `PHOENIX_CG`, `STRIX_CG`; `*_PG` alongside) are
+masked by `amdgpu.cg_mask`. `Gating::new(gpu, authority, cg_mask)` resolves
+both GC segments (`gc_11_0_0_offset.h` offsets, identical in
+`gc_11_5_0_offset.h`) and the SDMA instance count (discovery's SDMA0-3
+blocks) with no register access; `set_clockgating(gate)` (`unsafe`: GC
+powered, RLC running, sole RLC programmer) runs, inside one RLC safe-mode
+bracket (requested only with CGCG, MGCG or 3D CGCG), coarse grain (CGCG/CGLS
+and 3D overrides, the FSMs at idle threshold 0x36 and CGLS delay 0xf, the
+idle poll count 0x00900100, CP_INT_CNTL's busy/idle interrupts, each SDMA
+instance's CGCG_INT_ENABLE), medium grain, repeater FGCG, SRAM FGCG, the
+perfmon clock and ring 0's GUI idle interrupt, in Linux's order and values for
+GATE and UNGATE. Read-modify-writes write only on a change except where
+Linux writes unconditionally. An all-ones RLC_CGTT_MGCG_OVERRIDE is data when
+RLC_CNTL shows the RLC running; any other all-ones read is `DeviceGone`. A
+halted RLC (`RlcHalted`) or an unacknowledged safe-mode request (`Timeout`,
+request withdrawn) is refused, not programmed through. A failed or cancelled
+transition leaves the owner `Failed`. Phoenix and Strix build it in their
+coordinators' constructors: `gate_gfx` gates clocks, then power (a clock
+failure is reported after power gating proceeds, as Linux ignores
+`set_cg_state`'s result at late init), `ungate_gfx` ungates power, then
+clocks, and Phoenix's `gate_clocks` gates clocks alone while clients keep GFX
+powered. GFX power gating (`gfx_v11_cntl_pg`) stays with the coordinators'
+`GcPower`. No GC11 hardware has run it: it is model-tested only
+(`drivers/gpu/gc11-gating`).
+
 ### RDNA4 family: Navi48 and Navi44 (RX 9000)
 
 Every "Navi 48" section below applies to both RDNA4 dies. The `navi48`
@@ -5350,7 +5516,7 @@ DCHUB reference — there is no per-SKU bounding box).
 | `smu_v14_0_2_get_gpu_metrics` energy accumulator | PMFW ≥ 0x685000 | never | not exported |
 | `dcn401_calc_num_avail_chans_for_mall` clamp | 16 channels | 8 channels | `mall_channel_limit`, `mall_bytes` (4 MiB/channel) |
 | `dcn401_resource_construct` `dcc_plane_width_limit` | none | 7680 | `dcc_capable` reads the bound die |
-| `dcn401_is_ppclk_idle_dpm_enabled` | PMFW ≥ 0x681800 | PMFW ≥ 0x661300 | recorded; UCLK/FCLK stay pinned |
+| `dcn401_is_ppclk_idle_dpm_enabled` | PMFW ≥ 0x681800 | PMFW ≥ 0x661300 | recorded; without it the UCLK hard minimum alone, no FCLK message |
 | `dcn401_is_df_throttle_opt_enabled` | never | PMFW ≥ 0x663500 | recorded; no SubVP |
 | `gmc_v12_0_sw_init` ECC IRQ client | `SOC_V1_0_IH_CLIENTID_DF` | `SOC21_IH_CLIENTID_DF` | both 0x17: no difference |
 
@@ -5747,11 +5913,21 @@ state), boot framebuffer and explicit other clients remain protected before
 CPU-visible BAR clipping. `into_pool` retains the existing unsafe exclusive-
 client contract. The inventory performs no hardware writes.
 
-`unsafe amdgpu_smu_navi48::Smu::after_upload(gpu, pci_cap, pool)` requires
+`unsafe amdgpu_smu_navi48::Smu::after_upload(gpu, pci_cap, pool, pci)` requires
 successfully loaded SMU14 firmware, trained VRAM, retained PSP/TMR and exclusive
 MP1/index/HDP/reset/power ownership. It validates the exact MP1 14.0.2/3 bank-one
 mailbox (`0x82/0x92/0x9a`) and the GMC12/BAR0 pool mapping, then reserves a
-16 KiB transfer buffer without publishing it. `verify().await` requires driver
+16 KiB transfer buffer without publishing it. It also reads the platform link
+caps from the PCI function `pci` and its upstream bridges, as
+`amdgpu_device_get_pcie_info` does at probe (`pcie::platform_caps`): on a root
+bus the default GEN1|GEN2 / x1..x16 masks; otherwise, with dynamic switching
+(`amdgpu_device_pcie_dynamic_switching_supported`: not on an Intel host; narf
+detects no removable device), the LNKCAP/LNKCAP2 speed and width of the first
+bridge outside the dGPU's own ATI switches
+(`amdgpu_device_partner_bandwidth`), or without it the narrowest negotiated
+link of the chain (`pcie_bandwidth_available`); reduced to `pcie_gen`
+(0 = Gen1..4 = Gen5) and `pcie_width` (1 = x1..6 = x16, 7 = x32) as
+`smu_smc_hw_setup` reduces them. `verify().await` requires driver
 interface `0x2e` and a nonzero firmware version.
 
 `read_board().await` obtains TABLE_COMBO_PPTABLE from the running SMU. It checks
@@ -5762,13 +5938,27 @@ TABLE_PPTABLE. The combined driver's 1344-byte prefix is never sent as power
 settings. Board information comes from this GPU's running firmware; no
 Navi22 table layout, reference-board replacement or overdrive is used.
 
-After graphics/RLC boot, `configure_power().await` runs DC BTC, installs a
-board-supported mask for GFX DPM, autonomous thermal/fan/electrical
-protection and BACO (FEATURE_BACO_BIT 19, which runtime PM needs and Linux
-always allows), enables it and verifies the running mask and GFX frequency
-range.
-Boot display/memory/link clocks and automatic gating remain excluded until
-native DCN owns their constraints. The owner publishes `PowerStatus` only
+After graphics/RLC boot, `configure_power().await` runs DC BTC, installs
+`smu_v14_0_2_init_allowed_features`' allow-everything mask restricted to the
+board's FeaturesToRun, less the media owner's MM_DPM and DS_VCN (bits 20 and
+44): GFX/memory/fabric/SoC/link/DCN DPM, every deep sleep including
+DS_DCFCLK, GFX_ULV, GFXOFF, the GFX power optimizer, memory-voltage scaling,
+the MPCLK deep sleeps, SmartShift, GFX DCS, SOC CG, DF C-states, BACO,
+PMFW's own idle states and every autonomous protection. It enables that mask
+with EnableAllSmuFeatures and verifies the running mask (nothing outside the
+mask; GFX DPM, throttlers, FW_CTF and GFX_IMU running) and the GFX frequency
+range. Between the allowed
+mask and EnableAllSmuFeatures it applies `smu_v14_0_2_update_pcie_parameters`
+to the board's SkuTable link levels (PcieGenSpeed/PcieLaneCount/LclkFreq at
+combo 2480/2483/2486; all-zero levels skipped, the rest renumbered): with
+dynamic switching each level above the platform `pcie_gen`/`pcie_width` is
+lowered to it, without it every level is forced to the lower of those caps and
+the top level; each changed level is one OverridePcieParameters (0x20,
+`level << 16 | gen << 8 | lanes`), and a refusal fails the configuration as it
+fails Linux's hw_init. Deep sleep therefore runs from hw_init, headless or
+not, as in Linux; the driver cooperation the other features need is the link
+override above, the GFXOFF controller, the workload's deep-sleep walk and
+`set_df_cstate`. Model-tested only. The owner publishes `PowerStatus` only
 after the whole sequence succeeds. Each operation is single-attempt; timeout,
 cancellation, revocation or an unknown reply prevents reuse. Incomplete SMU
 DMA retains its published buffer. Acknowledged transfer completion alone
@@ -5780,9 +5970,9 @@ only with UCLK/FCLK/SOCCLK/DCN DPM (bits 3/4/5/7). The board must support all
 four; SCPM is checked again and required autonomous protections must remain
 enabled. Only those four bits are enabled with EnableSmuFeaturesLow;
 EnableAll is avoided so a COMPUTE workload cannot regain admitted sleep
-features during display startup. Memory-voltage scaling, link DPM and DF
-C-states stay excluded. Deep sleep, GFX_ULV and GFXOFF have separate owned
-transitions below. It requires retired display consumers and idle engines. Success
+features during display startup. After a cold boot that already started
+those bits it re-sends the same mask; every other board feature already runs
+from hw_init. It requires retired display consumers and idle engines. Success
 publishes the new `PowerStatus`; partial failure/cancellation retains the
 owner and prevents replay. Only the retained DCN4 clock owner initiates this
 transition, after checking every display consumer. With UCLK DPM running it
@@ -5821,18 +6011,19 @@ failed, busy or powered-down owner returns its error instead of an older
 table. `read_ppt_limit().await` is `GetPptLimit` for the AC source with the PPT
 feature running (`smu_v14_0_get_current_power_limit`); the platform asks once
 per owner, as `smu_late_init` fills `smu->current_power_limit`.
-`set_gfx_level(Auto|Low|High)` issues only
-GFXCLK `SetSoftMaxByFreq` then `SetSoftMinByFreq`, as Linux
-`smu_v14_0_set_performance_level` does for GFXCLK (automatic `0xffff`/0
-bounds, `SMU_V14_SOFT_FREQ_ROUND` on manual maxima); display, memory and
-fabric constraints remain with the display owner. Runtime commands run from
+`set_performance_level(ForcedLevel)` is Linux
+`smu_v14_0_set_performance_level`: `SetSoftMaxByFreq` then
+`SetSoftMinByFreq` on GFXCLK, UCLK, SOCCLK, VCLK, DCLK and FCLK while each
+one's DPM runs (automatic `0xffff`/0 bounds, `SMU_V14_SOFT_FREQ_ROUND` on
+pinned maxima); the display owner's hard minimums stay in force. Runtime commands run from
 `PowerReady`/`DisplayPowerReady` through a transient `Runtime` state: a clean
 PMFW rejection restores the previous state as in Linux, while timeout,
 revocation, device loss or cancellation leave the owner unusable.
 
-APU machines (Renoir SMU 12.0, Phoenix SMU 13.0.4) have their own
-telemetry owner, `amdgpu_smu_apu_telemetry::ApuTelemetryOwner`, because
-the discrete owners' VRAM transfer buffer does not exist there: the
+APU machines (Renoir SMU 12.0, Rembrandt 13.0.1/3, Raphael 13.0.5,
+Phoenix 13.0.4/13.0.11, Strix Point 14.0.0) have their own telemetry
+owner, `amdgpu_smu_apu_telemetry::ApuTelemetryOwner`, because the
+discrete owners' VRAM transfer buffer does not exist there: the
 owner holds a DMA-coherent page-sized buffer and publishes its device
 address with `SetDriverDramAddrHigh` then `SetDriverDramAddrLow`
 (Linux `smu_v13_0_set_driver_table_location`). Nothing polls it: when a
@@ -5863,76 +6054,183 @@ It registers the Linux APU hwmon set that the metrics table backs
 (`hwmon_attributes_visible`: no fan, PWM, temperature limits,
 temp2/temp3, power caps or freq2 on an APU): `temp1_input`/`_label`
 (edge, whole degrees as `METRICS_TEMPERATURE_EDGE`), `in0` vddgfx,
-`in1` vddnb and `freq1` sclk, each measurement one `read_metrics`.
-`power1_average` is not published: Renoir's socket-power unit depends
-on the PMFW version. The same node is published under the DRM device
+`in1` vddnb and `freq1` sclk, each measurement one `read_metrics`, and
+`power1_label` (`PPT`, `amdgpu_hwmon_show_power_label` off Van Gogh).
+Renoir/Cezanne also publish `power1_input`
+(`AMDGPU_PP_SENSOR_GPU_INPUT_POWER`, `METRICS_CURR_SOCKETPOWER`):
+`CurrentSocketPower` is whole watts from PMFW 0x40000f on MP1 12.0.1 and
+0x373200 on 12.0.0 and milliwatts before, read once at attach with
+`GetSmuVersion` (`adev->pm.fw_version`), and is reported as Linux does
+(8.8 fixed point, then `amdgpu_hwmon_get_power`'s microwatts, the
+milliwatt division truncating). A PMFW that does not answer the version
+leaves `power1_input` unpublished. Renoir's `power1_average` stays hidden
+(its sensor is `EOPNOTSUPP` in Linux); the SMU 13/14 APUs' power sensors
+are not published yet. The same node is published under the DRM device
 directory (`.../device/hwmon/hwmon<N>`), the Linux path, with the same
 attributes, for every APU that registers a DRM card (Renoir/Cezanne/
 Rembrandt/Raphael); Phoenix registers no DRM card, so it has the class
-node only. There are no `pp_dpm_*` files on an APU yet: no DPM-level
-enumeration exists for the V12/V13 SMU (the `GetDpmFreqByIndex` message
-exists, but the count semantics, the Phoenix PPCLK ids — Phoenix
-renumbers some — and a memory-clock current for the `mclk` mark are all
-unverified), and the Linux APU set has no power caps, so `power1_cap`
-is not applicable rather than blocked. The owner does not itself register the
+node only. The card's `power_dpm_force_performance_level` and the device
+node's `pp_dpm_*` files are the APU perf-level owner
+(`amdgpu_apu_platform::{performance_level, request_level, pp_dpm,
+pp_dpm_names}`): its `ApuDpm` is retained with the telemetry owner in
+`TELEMETRY`, every operation goes through the route that owns the mailbox
+in the sensor read's lock order (graphics owner, then `TELEMETRY`), the
+level reads back from an atomic without the mailbox, and the files follow
+the discovered MP1 (`MetricsLayout::for_mp1`; none without an APU
+controller). `pp_dpm_*` writes stay `Unsupported`: Linux takes them only
+under `manual`, through `*_force_clk_levels`, which is not implemented; the
+`amdgpu.pp_dpm_*=` boot knobs are reported once (one line naming them) and
+ignored. A
+non-`auto` `amdgpu.performance_level=` is applied once per boot: at attach
+on the register route, and by `apply_boot_level` from the Raphael, Phoenix
+and Strix GFX gate (graphics owner held) on a coordinator; Linux, booting
+at `auto`, sends nothing then. Phoenix and Strix register no DRM card, so
+their owner has no sysfs file yet. The Linux APU set has no power caps, so
+`power1_cap` is not applicable rather than blocked. The owner does not itself register the
 `gpu_temp_mc` provider: `amdgpu_smu_temp::gpu_temp_mc` consults its
 snapshot after the discrete owners'.
 
-`unsafe deep_sleep_control().await` is `smu_v14_0_deep_sleep_control(true)`
-as SMU 14.0.2 maps it: for each DS feature of Linux's walk the board supports
-(FeaturesToRun), in Linux's order DS_GFXCLK, DS_UCLK, DS_FCLK, DS_SOCCLK,
-DS_LCLK, EnableSmuFeaturesLow/High of that bit (sent again when already
-running, as Linux does). DS_VCN, the walk's last bit, is deferred to the
-separate proved media DPG transition below. DS_MP0CLK/DS_MP1CLK have no
-14.0.2 bit. Narf's boot allowed only a restricted mask, so the walk's bits are first
-added to the allowed mask (SetAllowedFeaturesMaskHigh/Low). It runs only
-after the display power transition. The first PMFW refusal ends the walk and
-is returned in `DeepSleep::refused` (`DeepSleepRefused { feature, error }`)
-with the owner reusable, as Linux logs and returns it and its caller ignores
-it. Every recorded protection and display DPM bit must still run afterwards,
-or the owner fails; transport failures are terminal, as for every runtime
-command. Linux runs it from `smu_v14_0_2_set_power_profile_mode`
-(`smu_bump_power_profile_mode` at COMPLETE_INIT and on every profile
-change), and with `PP_SMC_POWER_PROFILE_COMPUTE` in the workload mask it
-disables deep sleep instead. The retained workload selection now applies to
-this walk as well: COMPUTE admits the supported bits without enabling them.
-The display owner runs it after its clock startup and acknowledged watermark
-range transfer. DS_VCN is admitted by the retained media DPG owner; a media
-recovery withdraws that admission before static re-proof. Each later profile
-change affects only bits those owners already admitted.
+The owner decodes a `MetricsLayout` chosen from the discovered MP1 IP
+(`MetricsLayout::for_mp1`, the `*_set_ppt_funcs` split): `V12` (Renoir),
+`V13_0_4` (Phoenix/HawkPoint, 13.0.4 and 13.0.11), `YellowCarp`
+(Rembrandt, 13.0.1/13.0.3, `smu13_driver_if_yellow_carp.h`, 116 bytes —
+the 13.0.4 table cut before its `Average*` fields, so it is not decoded
+as 13.0.4), `V13_0_5` (Raphael, 36 bytes) and `V14_0_0` (Strix Point,
+272 bytes; `GfxActivity` is centi-percent up to PMFW 0x5d4600 and whole
+percent after, DCLK and both voltages read 0 as in
+`smu_v14_0_0_get_smu_metrics_data`). The three new layouts decode to
+`ApuMetrics::Table(MetricsLayout, ApuTable)`; offsets come from
+`offsetof` on the Linux headers and are pinned by tests. Two routes
+carry the messages. The register route (`Route::Registers`, the generic
+C2PMSG_66/82/90 mailbox) serves Renoir, Rembrandt (`GetDriverIfVersion`
+must answer `SMU13_YELLOW_CARP_DRIVER_IF_VERSION` = 4; the table ids are
+13.0.4's) and Phoenix without native graphics. Where a native coordinator
+owns the PMFW mailbox — Raphael, Strix Point, native Phoenix — the owner
+is attached with `ApuTelemetryOwner::for_coordinator` and every read
+locks the graphics owner, then `TELEMETRY`, and sends through that
+coordinator's SMU (`Graphics::apu_table_mailbox` →
+`amdgpu_smu_apu_telemetry::Coordinator`, implementing
+`amdgpu_smu_apu_telemetry::TableMailbox`): `SetDriverDramAddrHigh/Low`
+once per PMFW lifetime (`Smu::driver_table`, so a rebuilt coordinator is
+published again), then `TransferTableSmu2Dram(7)`. No coordinator, or one
+not started, reads as `ApuError::Unavailable` (not terminal). Rembrandt's
+coordinator is not wired into the platform, so its mailbox stays free for
+the register route. `mp1_mailbox_base` uses MP1 window 0 for 13.0.11 and
+14.0.0 as Linux's generic `smu_v13_0_init_msg_ctl` and
+`smu_v14_0_0_init_msg_ctl` do; only 13.0.4 is on window 1. Model-tested
+only: no APU hardware ran any of these routes.
+
+APU DPM clocks tables. `amdgpu_dpm_level::apu_tables::parse(Generation,
+&[u8]) -> Option<DpmClocks>` decodes `DpmClocks_t` (`TABLE_DPMCLOCKS` = 4)
+for each APU power-play file (`Generation::{Renoir, YellowCarp, Phoenix,
+Raphael, Strix}`, one per `*_set_ppt_funcs`): 328 bytes of `{Freq, Vol}`
+pairs on Renoir, read to the array sizes and with MCLK taken from `FClocks`
+as `renoir_get_dpm_clk_limited` does; 304 bytes on 13.0.1/13.0.3 and
+13.0.4/13.0.11 with FCLK/MCLK from 16-byte `DfPstateTable` entries; 176 bytes
+on 13.0.5 (four levels, 12-byte DF p-states); 404 bytes on 14.0.0 (FCLK from
+`FclkClocks_Freq`, MCLK from `MemPstateTable`). `Levels::get` is
+`*_get_dpm_freq_by_index`, bounded by the enabled count; a count past its
+array refuses the table. `DpmClocks::gfx` is `MinGfxClk`/`MaxGfxClk` (none
+on Renoir). `apu_tables::current_clocks` reads the clocks
+`*_get_smu_metrics_data` serves from a metrics table (Renoir's
+`ClockFrequency[CLOCK_*]`, the 13.0.x `*Frequency` prefix, 14.0.0's own
+offsets with DCLK 0). Offsets are `offsetof` on the v7.1-rc5 headers, pinned
+by tests.
+
+The perf-level messages are `apu_tables::DpmMsg` (`GetEnabledSmuFeatures`,
+`Get{,Min,Max}GfxclkFrequency`, `GetFclkFrequency`, `SetHardMin*`/`SetSoftMax*`
+for GFXCLK, FCLK, SOCCLK and VCN); `Generation::message` gives each
+generation's id from its `*_ppsmc.h`, `None` where its `*_message_map` has
+no entry (13.0.5 has no FCLK/SOCCLK setters, 14.0.0 no clock getters, only
+Renoir has `GetMin/MaxGfxclkFrequency`), and `Generation::feature_bit` the
+`*_pmfw.h` bit `*_clk_dpm_is_enabled` tests (`None` on Renoir, where
+`renoir_get_enabled_mask` reports every feature). The Phoenix, Raphael and
+Strix coordinator SMUs carry them as `Smu::dpm_message(DpmMsg, u32) ->
+Result<u32, Error>` (`Unsupported` without an id, `NotStarted` before
+`start`) and `Smu::transfer_dpm_clocks` (`TransferTableSmu2Dram(4)`);
+`TableMailbox` gains `transfer_dpm_clocks` and `dpm`. `ApuTelemetryOwner`
+transfers the clocks table through its own published buffer, the one
+driver table Linux shares between tables: `dpm_clocks(mmio)` on the
+register route once, `dpm_clocks_with(mailbox)` once per coordinator PMFW
+lifetime (a republished driver table drops the cached table, as
+`smu_hw_init` refetches it). Each metrics decode also keeps
+`ApuTelemetryOwner::clocks`, the current clocks of that table.
+
+The APU perf-level owner is `amdgpu_dpm_level::apu::ApuDpm` (one per
+APU, `level()` starting at `auto`) over the crate-internal `DpmSmu` trait
+(`send(DpmMsg, u32)`, `dpm_clocks()`, `clocks()`). `set_level(smu,
+ForcedLevel)` is `amdgpu_dpm_force_performance_level` with the shared
+`transition` rules and the generation's `*_set_performance_level`; the
+level is kept only once its clocks were accepted, and every failure is
+`InvalidData` (`-EINVAL`). SMU 13/14 (`yellow_carp_ppt.c`,
+`smu_v13_0_4_ppt.c`, `smu_v13_0_5_ppt.c`, `smu_v14_0_0_ppt.c`): one
+`GetEnabledSmuFeatures` pair, then GFXCLK, FCLK, SOCCLK, VCLK, DCLK
+(13.0.5: GFXCLK, VCLK, DCLK) each set with hard minimum then soft maximum
+when both bounds are nonzero; `high`/`low`/`auto` take the
+`*_get_dpm_ultimate_freq` ends, the `profile_*` levels the UMD clocks
+(`umd_pstate`) with the requested end overriding them and VCN at its
+maximum; a clock whose DPM feature is off fails at its turn (Linux's VBIOS
+boot clock there is refused the same way); VCLK is shifted by 16 on SMU 13
+only; 14.0.0 answers only the last message of a pair; `manual` and
+`profile_exit` change no clock, `perf_determinism` and 13.0.5's
+`profile_min_mclk` are refused. Renoir (`renoir_ppt.c`): no feature
+query, GFXCLK limits from `GetMax/GetMinGfxclkFrequency`, MCLK on the FCLK
+messages, `profile_standard` the eight fixed UMD messages,
+`profile_min_*` results ignored, `perf_determinism` accepted without a
+message. `pp_dpm(smu, Clock)` is `amdgpu_get_pp_dpm_clock` over the
+generation's `*_emit_clk_levels` (`"\n"` when empty), and
+`apu::pp_dpm_clocks`/`pp_dpm_names` the files Linux creates (no
+`pp_dpm_vclk`/`pp_dpm_dclk` on Renoir). The UMD stable-pstate GFX
+power/clock ungating (`amdgpu_dpm_enter_umd_state`) and the workload
+profile bump are not run.
+
+Deep sleep has no separate admission: hw_init starts every DS bit the board
+selects. `smu_v14_0_deep_sleep_control` remains as the workload profile's
+walk (`profile::SLEEP`): DS_GFXCLK, DS_UCLK, DS_FCLK, DS_SOCCLK, DS_LCLK and
+DS_VCN, Linux's order; DS_MP0CLK/DS_MP1CLK have no 14.0.2 bit, and DS_DCFCLK
+and GFX_ULV are not in it. `smu_v14_0_2_set_power_profile_mode` runs it
+disabled for COMPUTE and enabled otherwise, over the allowed, board-selected
+bits only (DS_VCN once the retained media DPG owner allowed it; a media
+recovery withdraws that before static re-proof).
 
 `PowerProfile` exposes the seven factory presets in SMU14's workload map:
 BOOTUP_DEFAULT (0), 3D_FULL_SCREEN (1), POWER_SAVING (2), VIDEO (3), VR (4),
 COMPUTE (5) and WINDOW_3D (7). `Smu::set_power_profile` preserves board limits,
-GFXCLK soft bounds, display constraints and all protections. It checks fresh
-running/protection masks, adjusts only already admitted sleep features, then
+performance-level soft bounds, display constraints and all protections. It checks fresh
+running/protection masks, adjusts only the deep-sleep walk's bits, then
 sends SetWorkloadMask (0x24) with the corresponding single-bit factory mask.
-COMPUTE disables admitted DS_GFXCLK/SOCCLK/FCLK/LCLK/UCLK/VCN, DS_DCFCLK and
-GFX_ULV; other profiles restore only admitted, board-supported bits. A clean
+COMPUTE disables DS_GFXCLK/UCLK/FCLK/SOCCLK/LCLK and an allowed DS_VCN;
+other profiles re-enable them. DS_DCFCLK and GFX_ULV keep running, as in
+Linux, where only UMD pstates (which NARF does not offer) switch GFX_ULV.
+NARF sends the walk as one mask per half where Linux sends one bit at a
+time, and a refusal fails the selection where Linux's caller ignores it. A clean
 refusal before a mutation leaves the previous selection reusable; failure
 after partial policy changes is terminal. Cancellation leaves Runtime closed,
 and the selected profile changes only after the whole operation succeeds.
 
-GFX_ULV (feature 16) is admitted after fresh GC/RLC/GMC/IRQ proofs. DS_DCFCLK
-(feature 14) requires the matching display owner's acknowledged watermark
-ranges, successful strict clock-admission replay, and a positive DML deep-sleep
-DCFCLK floor. Both are restricted by FeaturesToRun and the selected profile.
-`amdgpu.rdna4_gfx_ulv=0` and `amdgpu.rdna4_dcf_sleep=0` independently skip
-these admissions. All admitted features retain PMFW's board-defined limits;
-there is no voltage or coefficient tuning interface. Reset/resume reconstructs
-the clock and sleep admissions and restores the last successfully applied
-factory profile before fresh queue/media/display proofs and client publication.
+GFX_ULV (feature 16) and DS_DCFCLK (feature 14) run from hw_init whenever
+FeaturesToRun selects them, as Linux allows them; NARF's former GC-proof and
+display-admission gates and their `amdgpu.rdna4_gfx_ulv` /
+`amdgpu.rdna4_dcf_sleep` switches are gone. DCN still sends DML's deep-sleep
+DCFCLK floor (SetMinDeepSleepDcfclk) with each bandwidth update. All features
+retain PMFW's board-defined limits; there is no voltage or coefficient tuning
+interface. Reset/resume restores the last successfully applied factory
+profile before fresh queue/media/display proofs and client publication.
 
 After the native queue and requested media proofs complete,
 `amdgpu_navi48_gfxoff` starts a separate GC12 controller on both Navi48 and
 Navi44. It shares RDNA2's request-count state machine, with independent
 device epochs and delayed work. The board must support FEATURE_GFXOFF
 (bit 18); the retained RS64 owner requires a running RLC and clears only
-RLC_PG_CNTL.SMU_HANDSHAKE_DISABLE. SMU14 extends the existing allowed mask
-with GFXOFF alone, enables that feature, verifies all previous running
-features/protections, and sends DisallowGfxOff. A zero request count schedules
+RLC_PG_CNTL.SMU_HANDSHAKE_DISABLE. FEATURE_GFXOFF already runs from hw_init;
+SMU14 checks that it and every protection still run and sends
+DisallowGfxOff, so PMFW matches the controller's starting request count (Linux
+assumes that state without a message). A zero request count schedules
 AllowGfxOff after 100 ms. Failed/cancelled messages refuse GC access.
-`amdgpu.rdna4_gfxoff=0` disables startup; unsupported boards remain powered.
+`amdgpu.rdna4_gfxoff=0` disables startup, so AllowGfxOff is never sent;
+unsupported boards remain powered. Linux's equivalent (a ppfeaturemask
+without PP_GFXOFF_MASK) also sets RLC_PG_CNTL.SMU_HANDSHAKE_DISABLE at RLC
+start, which NARF does not.
 
 `amdgpu_navi48_platform::gc_owner().await` acquires a GC reference before
 OWNER and rechecks activation/reset epoch under OWNER. GFX/compute jobs,
@@ -5944,6 +6242,42 @@ Initialization holds the controller until its result is known, so a waiting
 submission cannot misclassify initialization as device loss.
 `Diagnostics::gfxoff` / `gfxoff::status()` expose the software request state;
 SMU acceptance does not establish physical GFXOFF entry.
+
+`Smu::set_df_cstate(allow).await` is `smu_v14_0_2_set_df_cstate`:
+SetExternalClientDfCstateAllow (0x3b) with `DF_CSTATE_DISALLOW` (0) or
+`DF_CSTATE_ALLOW` (1), whatever FEATURE_DF_CSTATE's state. A refusal leaves
+the owner reusable; a timeout, revocation or cancellation closes it.
+`ColdBoot::disallow_df_cstate().await` sends DISALLOW from
+`amdgpu_navi48_platform::quiesce`, once the IH service has stopped, for every
+reset, recovery, S3 and runtime (BACO) suspend, as
+`amdgpu_device_ip_suspend_phase1` does "per PMFW team's suggestion". A
+failure is only logged, as Linux warns; without an SMU owner nothing is sent.
+Like Linux, which re-allows them only in that function's failure unwind,
+NARF sends no ALLOW afterwards. FEATURE_DF_CSTATE itself runs from hw_init.
+Model-tested only.
+
+`amdgpu_gfx12_gating` is GC 12's graphics clock gating,
+`gfx_v12_0_update_gfx_clock_gating` with `soc24_common_early_init`'s
+cg_flags (`NAVI48_CG`, equal to `NAVI44_CG`; `cg_flags(chip)`): RLC safe
+mode (`gfx_v12_0_set_safe_mode`, polled for `usec_timeout`), coarse grain
+(RLC_CGCG_CGLS_CTRL and _3D, CP_RB_WPTR_POLL_CNTL idle poll, the SDMA RLC
+CGCG interrupt enables), medium grain, repeater and SRAM fine grain, the
+perfmon clock and CP_INT_CNTL_RING0's GUI-idle interrupt enables, then
+safe-mode exit, in Linux's order both ways. `unsafe Gating::new(gpu,
+authority)` resolves the die, both GC banks and the SDMA count without I/O;
+`update_gfx_clock_gating(enable).await` runs the sequence (where Linux logs
+a safe-mode timeout and goes on, NARF withdraws the request and returns
+`Error::Timeout`; any failure or cancellation leaves the owner refusing
+reuse); `clockgating_state()` is `gfx_v12_0_get_clockgating_state`. ATHUB,
+MC and HDP gating, whose flags soc24 also sets, have no RDNA4 owner yet.
+`ColdBoot::set_gfx_clock_gating(gate).await` gates after GC hw_init on cold
+boot and on every reset/resume (`amdgpu_device_ip_late_init`), before
+`start_interrupt_service`, so the fault service records the GUI-idle enables
+as part of the CP_INT_CNTL_RING0 value it owns; `quiesce` ungates after
+`stop_for_reset` and before DF C-states are disallowed
+(`amdgpu_device_ip_suspend_phase1`). The outcome, with the active
+`AMD_CG_SUPPORT_*` flags, is logged; a failure does not stop the transition.
+Model-tested only.
 
 After a successful retained boot, `amdgpu_navi48_platform::run` starts
 `amdgpu_navi48_power` with `ColdBoot::power_seed()` (board limits, the
@@ -5992,7 +6326,11 @@ polling. The levels come from `Smu::dpm_levels` (`PPSMC_MSG_GetDpmFreqByIndex`
 0x1f, 0xff count, then one read per level); the fine-grained flag is bit 31
 of the count response (Linux `dcn30_smu_get_dpm_freq_by_index`: bit 31 set
 means fine-grained, only min and max); the current clock is the metrics
-table's current clock. Both Navi48 and Navi44 take this path.
+table's current clock. GFXCLK's top level is `reported_gfx_max_mhz` (the
+board's GameClockAc when nonzero and lower), as
+`smu_v14_0_2_set_default_dpm_table` caps `gfx_table`, so `pp_dpm_sclk` lists,
+and a level pin resolves to, the same maximum `high` pins. Both Navi48 and
+Navi44 take this path.
 `power1_input` uses the firmware-averaged socket power of that read, and
 `in1_input` reports VDD_SOC as described above. A board limit that does not
 exist reads empty, never as a fake zero. Nothing diffs successive readings:
@@ -6011,18 +6349,18 @@ between the reading and the notification is never notified by the stale
 task. Only the first trip per hot episode notifies; a reading below the limit ends that episode. Platform
 diagnostics carry the latest snapshot: the last reading and when it was
 read, the count of reads, and the stop cause. The DRM card's `power_dpm_force_performance_level` accepts native
-RX 9000 `auto|low|high` through `amdgpu_navi48_power::request_level` and
-`amdgpu_navi48_platform::set_gfx_level`; listed Navi48/Navi44 cards and the
+RX 9000 `auto|low|high|manual` through `amdgpu_navi48_power::request_level` and
+`amdgpu_navi48_platform::set_performance_level`; listed Navi48/Navi44 cards and the
 exact discovery-supported OEM controller use the same owner. The parser
-rejects unsupported Linux manual/profile levels with EOPNOTSUPP and malformed
-values with EINVAL. Synchronous stores validate and enqueue; a normal async
-mutex serializes changes, and a newer pending write supersedes an older one.
-Queued writes recheck their owner generation under OWNER after runtime-PM
+rejects the Linux profiling levels and `perf_determinism` with EOPNOTSUPP and
+malformed values with EINVAL. Synchronous stores validate and enqueue on the
+`ControlQueue`, which applies level and `pp_dpm_*` writes one at a time in the
+order they were accepted, none folded into a later one. Queued writes recheck their owner generation under OWNER after runtime-PM
 access and before any SMU write, so reset/suspend successors reject stale
 requests. Reads report the last successfully applied level (initially `auto`),
-updated synchronously under OWNER only after both GFXCLK bounds succeed;
-rejected or cancelled changes never publish the requested level. Display,
-memory and fabric floors remain with their existing admission owners.
+updated synchronously under OWNER only after every clock's bounds succeed;
+rejected or cancelled changes never publish the requested level. Display
+floors remain the display owner's hard minimums.
 The card and PCI-device sysfs `pp_power_profile_mode` use
 `DrmCard::{power_profiles, set_power_profile}` (defaults None/Unsupported),
 backed on both RDNA4 dies by `amdgpu_navi48_power::{profiles, request_profile}`.
@@ -6034,23 +6372,42 @@ GPU-busy% and the `pp_dpm_*` files are the shared diagnostics surface
 `gpu_busy_percent` is read live on every open from the current metrics
 table — `AverageGfxActivity` on Navi22/Navi48 and the APU metrics tables
 — falling back to a snapshot no older than 5 s, never a fabricated zero;
-Navi31 has no runtime SMU owner and reads empty. The PCI device node
+Navi31 has no runtime SMU owner and reads empty. `gpu_busy_percent` and
+`mem_busy_percent` are attributes of the PCI device node, as Linux's
+amdgpu_pm device attributes are (`/sys/class/drm/card<N>/device/...`); the
+DRM minor directory carries neither. The PCI device node
 carries `pp_dpm_sclk`, `pp_dpm_mclk`, `pp_dpm_fclk` and `pp_dpm_socclk`
-on Navi22 and Navi48 only (the APU has no DPM-table source, Navi31 has
-no SMU owner). A read walks the live DPM table with
+on Navi22, Navi31 and Navi48 (plus `pp_dpm_vclk`/`pp_dpm_dclk` on Navi31
+and Navi48), and the APU perf-level owner's files on the APUs. A read walks the live DPM table with
 `GetDpmFreqByIndex` (count first, then every level) and marks the level
 matching the current frequency — instantaneous `CurrClock` on Navi22,
 the metrics average for GFXCLK on Navi48 — with `*`, in Linux's
-`"%d: %uMhz %s\n"` format. A write pins that domain's soft min/max to
-the level's frequency (Linux `smu_force_clk_levels`), without requiring
-`manual` first — `manual` stays refused with EOPNOTSUPP — and a later
-force-level write restores AUTO bounds and drops the pin; last writer
-wins per domain. The hwmon node is linked from the DRM device node as
+`"%d: %uMhz %s\n"` format. A write is Linux's level list
+(`amdgpu_pp_dpm::parse_mask` = `amdgpu_read_mask`: the first 416 bytes,
+split on spaces and newlines, each token a `kstrtoul` base-0 index 0..=31
+setting one bit, the first empty token ending the list; anything else
+`EINVAL`). `amdgpu_pp_dpm::resolve_mask` is `*_force_clk_levels`: the soft
+minimum is the frequency of the mask's lowest level (`ffs - 1`), the soft
+maximum that of its highest (`fls - 1`), level 0 for the empty mask, a
+fine-grained clock clamped to levels 0..=1 (Navi22 by its `DpmDescriptor`,
+Navi31 by its boot table, Navi48 by bit 31 of the `GetDpmFreqByIndex`
+count), and a level past the table refused. The table lives behind the
+async SMU lock, so that refusal is a console line from the write's task
+where SMU 13/14 Linux fails the write with `EINVAL` (and sienna_cichlid sends
+the index to PMFW unchecked). A write needs `manual` first on every discrete
+owner (`EINVAL` otherwise, as `smu_force_smuclk_levels`); the next level
+write replaces the bounds it moves and drops the range. APU `pp_dpm_*`
+writes are `EOPNOTSUPP`. The hwmon node is linked from the DRM device node as
 `device/hwmon` with a `hwmon<N>` symlink to
 `../../../../class/hwmon/hwmon<N>`, as on Linux: `amdgpu_hwmon::publish`
 returns the node name, the platform links it when the PCI device node
 already exists, and the sysfs projection completes the link from the
-recorded name if hwmon published first.
+recorded name if hwmon published first. Each generation's own
+device-directory publication (Navi22, Navi31, Navi48, APU) goes through one
+`amdgpu_hwmon::DeviceNode`: `class_node(index, publish)` records the class
+index, `device_dir(dir, publish)` the PCI device directory, and whichever
+arrives second publishes, once, outside the lock, so the link appears in
+either initcall order.
 They issue no mailbox transaction. Stores accept one decimal profile ID or
 `6 <clock> <fps> <min_type> <min_mhz> <booster_type> <booster_mhz> <limit>
 <error> <error_rate>`; clock 0 is GFXCLK and 1 FCLK. Surrounding whitespace is
@@ -6201,12 +6558,13 @@ so a partially sent watermark sequence cannot be reused.
 `Status::watermarks_ready` records actual success of all three table messages;
 a saturated ignored-message counter cannot manufacture it. Native
 `prepare_display_clocks` and every live bandwidth update pass through
-`admit_dynamic_power(regs, held)` before runtime relaxation or DS_DCFCLK
-admission. It checks owned consumers and acknowledged watermarks, refuses
+`admit_dynamic_power(regs, held)` before runtime relaxation. It checks owned consumers and acknowledged watermarks, refuses
 an outstanding legacy transaction, marks Applying before awaits, then replays
 NumOfDisplays, DCFCLK's maximum floor, and pinned UCLK/FCLK active/idle
-floors with real acknowledgements. On older PMFW without paired idle DPM,
-FCLK keeps an explicitly acknowledged maximum while displays run.
+floors with real acknowledgements. On older PMFW without paired idle DPM no
+FCLK floor is sent at all, as in Linux, whose sequence leaves the active FCLK
+hard minimum out ("automatically set based on DCFCLK"); FCLK P-state support
+is DML's answer on every PMFW version. Model-tested only.
 
 A successful replay publishes `Status::dynamic_power` with Applied. From
 then on bandwidth, display-count, deep-sleep-floor and watermark messages
@@ -9265,9 +9623,12 @@ with it as the `UnmappedHeap`. Its `VramClear` queues clears in order; one
 drain task at a time submits the front ones (at most 32 fill packets) as a
 kernel job (`ColdBoot::submit_client_sdma_kernel`) under the platform owner,
 retrying while the ring is full, so clears run and complete in queue
-order. A clear's fence is its job's SDMA ticket, judged by the card's
+order. Each request keeps the range's reservation until it leaves the ring.
+A clear's fence is its job's SDMA ticket, judged by the card's
 submitter; a device that refuses the job for good (or has no owner)
-signals it, as nothing can run there any more.
+signals it with status ENODEV, as nothing can run there any more. A
+reset or suspend first collects the clears that finished, so only the others
+are given up.
 
 `unsafe amdgpu_ih7::Rings::new` prepares native OSSSYS7.0.0 rings with exact
 GC12/NBIO discovery banks. It rejects inherited enabled rings, enabled host
@@ -10966,7 +11327,7 @@ its one per-open object table. Another open's same-numbered handle names
 only that other open's object. Counter exhaustion returns NoSpace permanently,
 without wrapping onto a live id. Native primary-node selection is made when
 the file opens from its published KMS capabilities. Legacy primary cards that
-still use the separate card-global dumb table retain their disjoint large
+still use the separate card-wide dumb table retain their disjoint large
 handle range; compact primary handles are not claimed for that older path.
 
 GEM_MMAP and native MAP_DUMB return the opaque byte offset
@@ -11047,7 +11408,7 @@ owning open, so drm_fb_release leaves it). Deviations: a System RAM/GTT placemen
 direct-map alias (NARF does not retag RAM as USWC). User VRAM mappings are
 write-combined through the typed mmap backing. Migration back to VRAM runs before the commit
 rather than inside the pin;
-DRM_MODE_CREATE_DUMB from the render node keeps the card's table.
+DRM_MODE_CREATE_DUMB from the render node is EACCES, as every DUMB ioctl.
 SETCRTC admits such a framebuffer as a placed primary
 (`drm_native_planes::setcrtc_planes`), PAGE_FLIP requests the display's
 planes so a tiling change is a plane update.
@@ -11694,15 +12055,14 @@ expanded lists (`dcn401_pstate_strategy_lists_match_linux`).
 The display owner applies the answer as dcn401_prepare/optimize_bandwidth.
 `ColdBoot::start_display_clocks`, once the clock owner started, writes
 `wm_range_table` to a 4-KiB VRAM range kept out of reuse, sends
-`notify_wm_ranges` and, only with acknowledged ranges, runs the selected
-profile's `deep_sleep_control`. A table that cannot be placed or acknowledged
-keeps runtime clock relaxation and DS_DCFCLK unavailable. Bootstrap may keep
+`notify_wm_ranges`. A table that cannot be placed or acknowledged keeps
+runtime clock relaxation unavailable; deep sleep is not the display's (it runs
+from SMU hw_init). Bootstrap may keep
 the pinned path, while strict runtime admission requires fresh acknowledged
 constraints before enabling any relaxation. An interrupted or
 authority-failed watermark transaction retains an unusable clock owner,
 which subsequent preparation refuses. Every refusal or error is logged in
-`ColdBoot::display_power_policy()` (`DisplayPowerPolicy { wm_ranges,
-deep_sleep }`). `ColdBoot::converge_uclk_pstate(drr)`, from every display monitor
+`ColdBoot::display_power_policy()` (`DisplayPowerPolicy { wm_ranges }`). `ColdBoot::converge_uclk_pstate(drr)`, from every display monitor
 pass after DRR converges, searches the running configuration on the current
 board clocks, live refresh ranges and FAMS version. A pinned configuration is
 cached with all those inputs. Prepare raises/pins clocks with switching off,
@@ -12042,9 +12402,24 @@ hardware. The immutable `BootPolicy` intersects board features with the driver
 allowlist; it cannot enable a feature absent from the board table.
 
 `unsafe Smu::configure_power().await` requires the uploaded board table and
-confirmed RLC autoload, exclusive ownership and idle queues. It sends `RunDcBtc`,
-sets the high/low allowed feature words, enables SMU features, verifies both
-running feature words, and reads the board's minimum/maximum GFX DPM frequencies.
+confirmed RLC autoload, exclusive ownership and idle queues. It follows
+`smu_smc_hw_setup`: `RunDcBtc`, the high/low allowed feature words (skipped
+under SCPM), `OverridePcieParameters` (0x20) for each link level
+`sienna_cichlid_update_pcie_parameters` overrides
+(`amdgpu_smu_navi22::pcie_overrides(gen, lane, caps) -> [Option<u32>; 2]`,
+`level << 16 | gen << 8 | lane`, from the table's `PcieGenSpeed` /
+`PcieLaneCount` at PPTable bytes 980/982, `Prepared::pcie_levels`), then
+`EnableAllSmuFeatures`; it verifies both running feature words and reads the
+board's minimum/maximum GFX DPM frequencies.
+`amdgpu_pcie_info` is the platform half of `amdgpu_device_get_pcie_info`:
+`Caps { gen, width, dpm }` from the CAIL platform masks
+(`platform_gen_mask`, `platform_mlw_mask`, `smu_gen`, `smu_width`) of the
+partner link (`switching_partner`: the first upstream bridge that is not the
+GPU's own ATI switch, by `pci_link::speed_cap`/`width_cap`, with dynamic
+switching; else `pci_link::bandwidth_available`), the root-bus defaults
+`DEFAULT_GEN_MASK`/`DEFAULT_MLW_MASK`, and `dpm` =
+`dynamic_switching_supported(removable, intel_host)` (`PP_PCIE_DPM_MASK`).
+`amdgpu.pcie_gen_cap`/`pcie_lane_cap` are not implemented.
 Missing required protection, unexpected enabled features or invalid frequency
 limits fail closed. `PowerStatus` reports allowed/enabled masks and the observed
 MHz range. State is `ConfiguringPower` until `PowerReady` or `Failed`; dropping
@@ -12053,14 +12428,90 @@ hardware or releases its transfer buffer.
 
 The boot allowlist includes GFX DPM/prefetch, PPT/TDC, VR0HOT, firmware critical
 temperature, fan/thermal control, GFX spread spectrum, out-of-band monitoring
-and APCC DFLL when present in the board table. UCLK/FCLK/SOC/display/PCIe DPM,
-memory-voltage scaling, deep sleep, GFXOFF, BACO and hub gating remain
-disabled until their owners supply constraints. Multimedia DPM/power gating
+and APCC DFLL when present in the board table; `cold_boot_allowed` adds the
+display DPM bits (UCLK/FCLK/SOCCLK/DCEFCLK, memory-voltage scaling).
+`BootPolicy::with_init(Init { link_dpm, power_saving, acdc })` completes
+`sienna_cichlid_init_allowed_features`: FEATURE_BACO always, DPM_LINK with
+`Caps::dpm`, ACDC with GPIO-signalled DC (`Limits::dc_by_gpio`), and the
+deep-sleep (DS_*, GFX_ULV, FW_DSTATE), MMHUB/ATHUB power-gating and GFXOFF
+bits of the boot's `amdgpu.rdna2_pg` opt-in (or `DEFAULT_POWER_SAVING`),
+DS_LCLK only with `amdgpu::should_use_aspm`; each only where the board's
+`FeaturesToRun` runs it. `Smu::upload_power_table` applies it, so
+`EnableAllSmuFeatures` enables them at SMU hw_init, before DC, as Linux does.
+GFXOFF then runs disallowed until the GFXOFF controller's first
+`AllowGfxOff`; nothing is sent for it at init. The display transition
+(`enable_display_power`) sends no feature mask: it verifies the running
+words only. Multimedia DPM/power gating
 (MM_DPM_PG) is allowed when the board has it, as Linux's Navi22 `pg_flags`
 (`AMD_PG_SUPPORT_VCN`/`_JPEG`) make `sienna_cichlid_get_allowed_feature_mask`
 do; the VCN owner sends PowerUpVcn/PowerUpJpeg at start and PowerDownVcn at
 its idle gate. `amdgpu.rdna2_vcn_smu_pg=0` leaves it off. This does not install OS
 thermal interrupts or override board frequencies, voltages or fan curves.
+
+Runtime PM through BACO (`amdgpu_navi22_runtime_pm`, `amdgpu_smu_navi22`):
+
+```rust
+pub const BACO_SUPPORT: u8;                                 // amdgpu_dpm.h
+pub enum BacoState { Exit, Enter }                          // smu_baco->state
+impl Smu {
+    pub async fn bamaco_support(&mut self) -> u8;           // smu_v11_0_get_bamaco_support
+    pub fn baco_state(&self) -> BacoState;
+    pub unsafe async fn suspend_for_baco(&mut self) -> Result<(), Error>;   // smu_smc_hw_cleanup
+    pub unsafe async fn baco_enter(&mut self, armd3: bool) -> Result<(), Error>;
+    pub unsafe async fn baco_exit(&mut self, armd3: bool) -> Result<(), Error>;
+}
+// amdgpu_navi22_runtime_pm
+pub enum Mode { None, Baco }
+pub enum Audio { Absent, Unbound, Bound { d3: bool } }
+pub fn detect_mode(runpm: i32, support: u8, platform: Platform) -> Mode;
+pub fn describe(runpm: i32, mode: Mode, platform: Platform) -> &'static str;
+pub fn armd3(audio: Audio) -> bool;                         // smu_cmn_is_audio_func_enabled
+pub unsafe async fn register(runpm: i32, console_on_gpu: bool) -> Option<Mode>;
+// amdgpu_navi22_platform
+pub async fn bamaco_support() -> u8;
+pub unsafe async fn runtime_suspend(armd3: bool) -> Result<(), boot::Error>;
+pub unsafe async fn runtime_resume() -> Result<(), boot::Error>;
+```
+
+`platform_support` is `sienna_cichlid_check_bxco_support`, evaluated at the
+power-table upload: the board's `SMU_11_0_7_PP_PLATFORM_CAP_BACO`, the
+RCC_BIF_STRAP0 PX_CAPABLE strap, and not one of Linux's excluded
+(device, revision) pairs (73A1/00, 73BF/CF, 7422/00, 73A3/00, 73E3/00).
+`bamaco_support` is then 0 without it, `BACO_SUPPORT` in BACO, 0 when
+FEATURE_BACO ran after hw_init but no longer runs, else `BACO_SUPPORT`;
+sienna_cichlid has no MACO. `detect_mode` is
+`amdgpu_device_detect_runtime_pm_mode` without PX or BOCO (NARF evaluates no
+AML): `runpm` 2 falls back to BACO, 1 forces it, -1/-2 pick it unless
+unsupported or passed through, 0 and anything else disable; externally
+attached functions are refused. `register` logs `describe` with the support
+byte and registers the PCI function only for BACO, with the 5000 ms
+autosuspend, the ioctl/open references, one reference per lit CRTC and the
+console's permanent reference, so a card with a lit display or a kernel
+console in its VRAM never enters BACO.
+
+`runtime_suspend` follows `amdgpu_pmops_runtime_suspend`: the runtime-idle
+display checks, a refusal (Busy, warned once; NARF, as on Navi48: PMFW
+would wait for that function's D3 forever) while a bound HDMI audio
+function is still in D0, then the ring drain, `amdgpu_device_evict_resources`
+(client VRAM to system memory, placement held, heap withdrawn), the S3
+quiesce without the console pause (services withdrawn, display stopped, IH
+disabled, GFXOFF forgotten), `smu_smc_hw_cleanup` (thermal alert masked;
+on MP1 11.0.11 every feature but BACO disabled, or DisableAllSmuFeatures
+without BACO; sienna_cichlid leaves this to PMFW), and
+`sienna_cichlid_baco_enter`: ArmD3(BACO_SEQ_BACO) when
+`smu_cmn_is_audio_func_enabled` (audio function absent or its driver
+bound), else EnterBaco(0) and 10 ms. A refused entry is logged and ignored,
+as Linux ignores `amdgpu_device_baco_enter`; an SMU cleanup failure rebuilds
+the card and is a hard error. The PCI layer then saves config state and
+enters D3hot. `runtime_resume`, after D0 and the config restore,
+runs `sienna_cichlid_baco_exit` (10 ms then ArmD3(BACO_SEQ_ULPS), or ExitBaco,
+BIOS_SCRATCH_6/7 cleared and `smu_v11_0_poll_baco_exit`'s 100 x 1 ms wait on
+THM_BACO_CNTL bit 8; errors logged and ignored, as Linux does), then rebuilds
+the owner through `into_resumed` (mode1, post, full bring-up, requested
+power saving re-applied, GFXOFF controller restarted) and puts the evicted
+buffers' domains back. Divergence: Linux resumes the IP blocks after
+`amdgpu_device_need_post`'s ASIC_Init; NARF rebuilds as recovery does. S3
+does not evict client VRAM.
 
 ### Shared discrete RDNA2 PSP ring, TMR and firmware upload
 
@@ -12798,24 +13249,38 @@ successes; platform `Diagnostics` adds `tdr` and `recovery`. Model-tested only.
 Linux enables by default on sienna_cichlid — GFXOFF, SoC clock gating
 (`ClockGating`: MMHUB/ATHUB/HDP/IH/SDMA/SMUIO), GC clock gating
 (`GfxClockGating`), MMHUB/ATHUB power gating, memory (UCLK) and fabric (FCLK)
-DPM and deep sleep. `requirement` states what each needs: SMU feature bits,
-display admission (`DisplayAdmission`: watermark sets/PMFW watermark table,
-DML DRAM- and FCLK-change support, stutter with the deep-sleep DCEFCLK floor,
-bandwidth floors) and driver readiness (GFXOFF-safe GC access, RLC safe mode,
-validated recovery). `Policy::new()`/`Default` disable everything; `request`
-refuses with `NotValidated` while `HARDWARE_VALIDATED` is false.
+DPM and deep sleep (`SMU_DEEP_SLEEP`: DS_GFXCLK/SOCCLK/FCLK/LCLK/DCEFCLK/UCLK,
+GFX_ULV and FW_DSTATE, bits 12-19). `requirement` states what each needs: SMU
+feature bits, display admission (`DisplayAdmission { active_streams,
+dram_clock_change, watermarks, min_uclk_mhz }`) and driver readiness
+(`DriverReadiness`: GFXOFF-safe GC access, RLC safe mode, validated recovery,
+`aspm`). It asks only what Linux's ordering implies: hub power gating, FCLK
+DPM and deep sleep are in the mask `sienna_cichlid_init_allowed_features`
+enables at SMU hw_init before DC exists, so they need no admission; memory
+DPM needs the watermark sets and DML DRAM clock change (the UCLK floor of
+`dcn3_update_clocks`); SoC clock gating needs the watermark sets (late init
+after `dcn30_init_hw`'s `notify_wm_ranges`); GFXOFF needs GFXOFF-safe GC
+access and RLC safe mode; GC clock gating RLC safe mode. DS_LCLK
+(`SMU_DS_LCLK`) runs only when `aspm` holds (`amdgpu::should_use_aspm`, Linux
+`amdgpu_device_should_use_aspm` at `amdgpu.aspm=-1`: not an APU, not an
+`amdgpu_device_aspm_support_quirk` Intel host, and ASPM enabled on the GPU's
+link). `Policy::new()`/`Default` disable everything; `request` refuses with
+`NotValidated` while `HARDWARE_VALIDATED` is false.
 `OptIn::parse(Option<&str>)` reads the `amdgpu.rdna2_pg=` value, or
 `DEFAULT_POWER_SAVING` when it is absent (tokens
 `gfxoff`, `cg`, `gfxcg`, `hubpg`, `memdpm`, `fclkdpm`, `ds`, `wm`; any unknown
 token yields `OptIn::NONE`), and `request_opted_in(feature, admission, driver,
 optin)` opens a gate only for a named feature whose display and driver-software
 prerequisites hold (`NotOptedIn` otherwise), waiving only the hardware
-validation facts. `revoke` closes a gate.
+validation facts. `revoke` closes a gate. `OptIn::with_smu_mask` (the
+`pp_features` view) takes each feature all-or-none, deep sleep with or
+without DS_LCLK but never DS_LCLK alone.
 
 `amdgpu_navi22_power_saving::plan(optin, admission, driver) -> Plan` evaluates
-every feature (pure; `Plan::blocks`, `smu_enable`, per-feature `refusals`);
-`readiness()` reports RLC safe mode implemented, recovery unvalidated and GC
-access GFXOFF-safe only after `amdgpu_navi22_gfxoff::declare_submission_guarded`.
+every feature (pure; `Plan::blocks`, `smu_enable` without DS_LCLK unless
+`Plan::aspm`, per-feature `refusals`); `readiness()` reports RLC safe mode
+implemented, recovery unvalidated, ASPM from the GPU's link and GC access
+GFXOFF-safe only after `amdgpu_navi22_gfxoff::declare_submission_guarded`.
 `amdgpu_navi22_platform::power_saving(value)` (fb calls it with the boot
 argument's list, or the default list) runs `ColdBoot::apply_power_saving`: optional PMFW
 watermark upload (`amdgpu_dcn30_watermarks`: `navi22_ranges`, `encode`,
@@ -12823,14 +13288,23 @@ watermark upload (`amdgpu_dcn30_watermarks`: `navi22_ranges`, `encode`,
 (`amdgpu_navi22_gating::Gating::set_clockgating(gate, Blocks)`, Linux IP order
 common→gmc→ih→gfx→sdma, reverse to ungate, GC under RLC safe mode),
 `Smu::update_gating_features(mask, enable)` (only `GATING_FEATURES`,
-smu_cmn_feature_update_enable_state with running-set and protection checks),
-the initial `DisallowGfxOff`, and UCLK/FCLK hard minimums at the admitted
-floors (`ClockManager::hard_min`). It then starts the GFXOFF controller.
-An all-ones gating read logs its discovery block, BAR5 byte address and the
-number of register writes by that gating owner. Status/control reads fail
-with `DeviceGone`. RLC_CGTT_MGCG_OVERRIDE alone is a full-word RMW operand:
-an all-set value is retained only after a fresh RLC_CNTL read proves the
-RLC F32 is running; a missing or halted RLC still refuses programming.
+smu_cmn_feature_update_enable_state with running-set and protection checks;
+an enable asks only for the bits the board's `FeaturesToRun` lists, `Applied::
+smu_bits` records what runs), and the memory DPM grant
+(`ClockManager::memory_dpm(true)`: the UCLK hard minimum then follows
+`dcn3_update_clocks` — the context's `dramclk` while it supports the DRAM
+clock change, the top level while not; a relit display keeps the grant; DC
+sets no FCLK floor). It then starts the GFXOFF controller. The PMFW bits
+normally already run from SMU hw_init (`BootPolicy::with_init`); the apply
+enables only those still off (after a `pp_features` removal), sending
+`DisallowGfxOff` only when it enabled FEATURE_GFXOFF itself.
+Status/control reads that return all ones fail with `DeviceGone`, and only
+such a read logs its discovery block, BAR5 byte address and the number of
+register writes by that gating owner. RLC_CGTT_MGCG_OVERRIDE alone is a
+full-word RMW operand (`gfx_v10_0_update_medium_grain_clock_gating`): every
+override and reserved bit set is a valid value, so an all-set word is register
+data, neither logged nor refused once a fresh RLC_CNTL read proves the RLC F32
+is running; a missing or halted RLC still refuses programming.
 The gating owner remains terminal `Failed`: earlier IP blocks may already be
 programmed, and no successful rollback is implied. Failure returns before
 subsequent SMU feature enables, floor reductions or GFXOFF startup.
@@ -12846,12 +13320,19 @@ power_profiles, set_power_profile, pp_features, set_pp_features}` (defaults:
 saving; recovery, after success) samples the PMFW running mask, sends the
 boot workload profile (`Smu::complete_init`, `AMD_PP_TASK_COMPLETE_INIT`),
 applies the boot level (first publish: `amdgpu.performance_level=`, default
-`high`) or, after a recovery, the user's last level and profile, reads the
+`high`, then the `amdgpu.pp_dpm_*=` boot knobs) or, after a recovery, the
+user's last level and profile (not its `pp_dpm_*` ranges), reads the
 activity-monitor tables and marks the controls ready; `withdraw()` clears
 that. Writes validate synchronously (`EINVAL` malformed, `ENODEV` before
 publication, `EOPNOTSUPP` unsupported, `EPERM` forbidden bits) and queue the
-change to a task; `CONTROL` serializes changes and a newer write of the same
-attribute supersedes one not yet started. Reads report the applied state.
+change to a task; `CONTROL` serializes changes. Level and `pp_dpm_*` writes
+apply in the order they were accepted (`amdgpu_dpm_level::ControlQueue`; each
+level depends on the one before:
+`manual` keeps what it finds, `profile_exit` returns to the saved level, so
+`profile_exit` is checked against the level the queued writes leave,
+`amdgpu_dpm_level::PendingLevel`); a newer `pp_power_profile_mode` or
+`pp_features` write supersedes one of the same attribute not yet started.
+Reads report the applied state.
 - `power_dpm_force_performance_level`: every Linux level but
   `perf_determinism` (`EINVAL`, as sienna_cichlid), through
   `Smu::force_performance_level(ForcedLevel)` = `smu_v11_0_set_performance_level`
@@ -12865,9 +13346,10 @@ attribute supersedes one not yet started. Reads report the applied state.
   (`DisallowGpo(1)` (0x56; `SetGpoFeaturePMask` before PMFW 0x3a2500) while
   DPM_GFX_GPO runs, then the running GFX_ULV and DS_* bits off) and holds a
   GFXOFF reference; leaving reverses it; a refused clock rolls the entry
-  back. Divergences: `low`/`high` pin GFXCLK only (UCLK/SOCCLK automatic above
-  the display's DAL hard minimums), and GFX CG ungate, RLC safe mode, perfmon
-  MGCG and ASPM of `nv_update_umd_stable_pstate` are not applied yet.
+  back. `low`/`high` pin GFXCLK, UCLK and SOCCLK at their table minimum or
+  maximum (the display's DAL hard minimums still bound them). Divergence:
+  GFX CG ungate, RLC safe mode, perfmon MGCG and ASPM of
+  `nv_update_umd_stable_pstate` are not applied yet.
 - `pp_power_profile_mode`: show is `sienna_cichlid_get_power_profile_mode`'s
   text over PMFW's TABLE_ACTIVITY_MONITOR_COEFF (7) for workload bits 0..=6
   (`amdgpu_navi22_power_profile::format`), re-read at publish and after each
@@ -12878,7 +13360,12 @@ attribute supersedes one not yet started. Reads report the applied state.
   re-sends; read-modify-write of the CUSTOM table, then SetWorkloadMask).
   WINDOW_3D/CAPPED/UNCAPPED (unmapped on Sienna Cichlid) and negative clock
   indices are refused; a failed write restores the previous user profile.
-- `pp_dpm_*` pins need `manual` (Linux `smu_force_smuclk_levels`).
+- `pp_dpm_*` writes are level masks (`sienna_cichlid_force_clk_levels` over
+  `amdgpu_pp_dpm::resolve_mask`, fine-grained clocks per
+  `Limits::fine_grained`) and need `manual` (Linux
+  `smu_force_smuclk_levels`): `EINVAL` unless the queued level writes leave
+  `manual`, and refused with a console line if the applied level is not
+  `manual` when the write runs.
 - `pp_features`: show is `smu_cmn_get_pp_feature_mask`'s text over
   sienna_cichlid's 43 mapped feature bits. A write is a hex mask; bits outside
   `power_policy::policy_smu_bits()` must equal the running mask, each policy
@@ -12893,9 +13380,14 @@ attribute supersedes one not yet started. Reads report the applied state.
 at 1, `DELAY_MS` (100) before `AllowGfxOff`, cancellation by a disable request,
 `DisallowGfxOff` before the count rises, imbalance refused, failed or cancelled
 allow/disallow terminal. `Reference::acquire().await` is the disable reference every
-GC MMIO path (queue submission, `READ_MMR_REG`, the TDR sampler) holds; it is
+GC MMIO path (`READ_MMR_REG`, the TDR sampler) holds, and every SDMA ring
+emit from allocation to commit (`sdma_v5_2_ring_begin_use`/`end_use`; GFX and
+compute submissions take none, as `amdgpu_ib_schedule`); it is
 a no-op without the opt-in, and must not be awaited with the platform owner
 lock held. Native submitter registration now declares these paths guarded.
+`start` turns a stopped or reset controller on again in Linux's init state
+(a re-applied opt-in, or the rebuild after recovery or BACO); a running
+controller refuses `Busy`.
 `amdgpu_navi22_platform::gc_owner().await` acquires the reference before
 OWNER and rechecks controller activation and reset epoch under OWNER,
 retrying a stale/no-op lease. Kernel SDMA VRAM work uses the same guard.
@@ -12903,6 +13395,19 @@ This closes the race with enabling GFXOFF while a caller waits for OWNER.
 Failed/cancelled controller stop and device loss refuse GC access until
 reset; recovery calls `forget_for_reset`. `status()` is diagnostic. Physical
 GFXOFF transitions remain unverified.
+CPU accesses to GC after hw_init, audited against Linux's GFXOFF rules:
+submission writes ring memory, the NBIO-remapped HDP flush and the doorbell
+(which wakes GC) only; TDR samples fence writeback after an HDP invalidate;
+VM flushes, PASID mapping and GFXHUB TLB invalidations after boot are ring
+packets (`gmc_v10_0_emit_flush_gpu_tlb`); the timestamp counter is SMUIO;
+DCN modesets use the cached GB_ADDR_CONFIG; the VM fault service reads the
+GFXHUB fault status only when GC raised a fault, as
+`gmc_v10_0_process_interrupt`; `READ_MMR_REG`, the hang snapshot, SDMA rings
+and kernel SDMA staging hold a `Reference`. VCN and JPEG starts after boot
+(`begin_use` from the idle gate) program the tiling from the boot sample of
+GB_ADDR_CONFIG (`adev->gfx.config.gb_addr_config`, as `vcn_v3_0_start` and
+`jpeg_v3_0_start`), never a live GC read. A display turned off sends PMFW
+NumOfDisplays(0) like DC's zero-stream commit (Navi 22 DCN30 clocks).
 
 ### Navi 22 VCN 3.0 and JPEG 3.0
 
@@ -12987,8 +13492,10 @@ five ring dwords at the hardware read pointer. The polling path does no
 logging. A timeout does not release the IB,
 session or fence storage: they share the instance's published reservation,
 which remains excluded from reuse even if the failed owner is dropped.
-`unsafe stop()` runs `vcn_v3_0_stop` (DPG or static) and
-`jpeg_v3_0_stop` without re-enabling static power gating. Each operation has one predecessor state;
+`unsafe stop()` runs `vcn_v3_0_stop` (DPG or static) and, unless the JPEG
+idle work already gated it, `jpeg_v3_0_stop` (`Engine::jpeg_stop_hw`: UVDJ
+off with `AMD_PG_SUPPORT_JPEG`, which `StaticPg::NAVI22` carries as the
+Navi21-23 Linux flags do). Each operation has one predecessor state;
 failure, cancellation, revocation and device loss are terminal and retain
 published memory. `status()` returns `Status { state, jpeg, proof }`.
 `route_interrupts(ih, status)` subscribes the started rings' VCN/VCN1
@@ -13012,7 +13519,31 @@ running, sends PowerDownVcn (0x2b, instance in bits 16+).
 PowerUpVcn (0x2a) when previously gated, then static or PSP DPG restore and
 encode pause when required. It preserves VCPU context, firmware images,
 writebacks and logical fence sequences; cached GB_ADDR_CONFIG avoids GC
-MMIO during resume. JPEG stays independent of VCN idle.
+MMIO during resume.
+
+JPEG 3.0 (Navi22, Raphael, Rembrandt) has its own idle work, gated and
+ungated independently of VCN (`idle::JpegRuntime`, Linux
+`adev->jpeg.cur_state`). `Engine::idle` runs it after VCN's:
+JPEG_IDLE_TIMEOUT (1 s) after the JPEG ring's last use, with the ring's
+fence signalled (`amdgpu_jpeg_idle_work_handler`), it runs `jpeg_v3_0_stop`
+(JMI soft reset, clock gating, anti-hang, UVDJ off and its PGFSM wait), then
+`idle::Control::power_jpeg(false)` (`amdgpu_dpm_enable_jpeg`: PowerDownJpeg,
+0x2d on SMU 11.0.7 only while MM_DPM_PG runs, 0x21 on 13.0.1/3, 18 on
+13.0.5); while a fence is outstanding it looks again a timeout later.
+`begin_use(MediaRing::Jpeg)` (`amdgpu_jpeg_ring_begin_use`) re-arms the
+idle work and, when gated, sends PowerUpJpeg then runs `jpeg_v3_0_start`
+(`Engine::jpeg_start_hw`: UVDJ on, clock gating off, tiling, JMI and
+interrupt enables, ring registers with the ring restarted at zero and its
+fence sequence kept). The tiling is the GB_ADDR_CONFIG sampled once at boot
+(by the VCN start, or the JPEG start when VCN did not take it), as
+`jpeg_v3_0_start` programs `adev->gfx.config.gb_addr_config`: an ungate
+while GFXOFF is allowed reads no GC register. A gated JPEG takes no job
+(`submit_client` is `Busy`). `Engine::idle_recheck` reports the sooner of
+the two idle works.
+A JPEG gate or ungate that fails or is cancelled withdraws JPEG alone
+(`JpegState::Failed`; Linux ignores the idle gate's result), and VCN keeps
+serving. Model-tested; on the RX 6750 XT this is the first time UVDJ is
+powered off.
 Quiescing/Waking markers precede the first await; cancellation, failed
 shutdown or failed restore prevents replay and keeps client VCN closed.
 A failed idle work run (`idle::gate_failed`) also withdraws the media rings
@@ -13436,13 +13967,42 @@ cancellation and reject replay after incomplete or failed transitions.
 query establishes the SMU's presence; header/interface mismatches are recorded
 and rejected level queries produce empty ranges, as in `dcn3_init_clocks`.
 An unusable range is refused by the subsequent clock plan.
-`Levels::plan` rounds DISP/DPP requests to DENTIST frequencies within board
-limits; `ceiling` supplies their highest representable rates. `prepare(plan)`
-requires every stream idle and follows `dcn3_update_clocks`: display-count
-notification, DCF floor, deep-sleep hint, UCLK pinned at its upper board state,
-then PIX/DISP floors and DISP/DPP divider completion. DCN30's bounding box uses
-DCFCLK as its fabric clock; separate SOC/FCLK floors and the unused DF C-state
-message are not sent. Refused display-count/deep-sleep notifications are logged
+`Levels::plan(display_khz, pixel_khz)` rounds DISP/DPP requests to DENTIST
+frequencies within board limits; `ceiling` supplies their highest
+representable rates. `prepare(plan, DcClocks { dcfclk_khz,
+dcfclk_deep_sleep_khz, dramclk_khz, p_state_change_support })` (the context
+clocks `dcn20_calculate_dlg_params` fills from the DML30 plan:
+`dml30::Plan::dc_clocks`) requires every stream idle and runs
+`dcn3_update_clocks` twice, `safe_to_lower` false then true (nothing fetches
+between), then PIX/DISP floors and DISP/DPP divider completion. Each pass:
+the display count (sent when `(count == 0) == safe_to_lower`), the DCEFCLK
+hard minimum and `SetMinDeepSleepDcefclk` (ceil MHz), each raised at once and
+lowered only when safe (`should_set_clock`); then p-state support
+(`should_update_pstate_support`: lost before an update, regained only after;
+losing it pins UCLK at the top DAL level) and the UCLK hard minimum at the
+context's `dramclk` while p-state switching is supported (re-sent when
+support returns). `clks` caches what was sent from `dcn3_init_clocks`'
+zeroed state with p-state support set. The context's p-state support reaches
+PMFW only under the memory DPM grant (`memory_dpm(granted) -> Result<u32
+MHz>`: re-applies the running context, withdrawing as `safe_to_lower` false,
+granting as true, and returns the UCLK floor in force; `grant_memory_dpm`
+carries a grant into a new owner before its modeset); without it UCLK stays at
+the top level, as before memory DPM was opted into. `update_clocks(clocks,
+streams, safe_to_lower)` is the runtime pass for a plane update
+(`prepare_bandwidth` / `optimize_bandwidth`); DISPCLK and DPPCLK stay
+modeset-only. `display_off()` is DC's commit of a zero-stream context (a
+CRTC turned off; `amdgpu_dm_commit_zero_streams` before a reset): both
+passes with `display_count` 0 over the running context's clocks, so the only
+message is NumOfDisplays(0) from the `safe_to_lower` pass ("pplib is notified
+if disp_num changed"); floors and p-state support stay, a later memory DPM
+grant re-applies the dark context with no display, and the next modeset's
+first pass reports its streams again. It is a no-op before the first
+modeset. `Pipeline::disable` and `Group::disable` run it
+(`modeset::zero_streams`) after a completed teardown, once every OTG is off;
+a refusal is logged and the teardown stands, as DC only logs DAL failures.
+Before this, PMFW still counted the stopped stream while the display was
+dark. DCN30's bounding box uses DCFCLK as its fabric clock; separate
+SOC/FCLK floors and the unused DF C-state message are not sent. Refused display-count/deep-sleep notifications are logged
 without aborting the modeset, as with Linux's void notification wrappers;
 transport errors and rejected, inadequate or out-of-range required floors
 still fail before DENTIST programming. Rejection diagnostics retain the
@@ -13503,7 +14063,25 @@ Navi: when MP0 C2PMSG_81 shows a running SOS, `amdgpu_reset_navi22::Reset`
 caches PCI state (type-0 header, PCIe DevCtl/LnkCtl/DevCtl2/LnkCtl2 and
 Resizable BAR controls), clears bus mastering, and issues a mode1 reset through
 PMFW (`Mode1Reset`, PMFW >= 58.26) or else through the PSP
-(`GFX_CTRL_CMD_ID_MODE1_RST` after TOS ready). After the 500 ms settle — with no
+(`GFX_CTRL_CMD_ID_MODE1_RST` after TOS ready). Every message follows
+`smu_msg_v1_send_msg`: the first after load skips the pre-poll (SMU_FW_INIT);
+every later one first waits up to the message timeout for the previous
+response and is not sent while the mailbox still answers nothing
+(`Error::Timeout`, Linux `-ETIME`) or answers an undecodable status. Reset on
+init asks `GetSmuVersion`. `Reset::new_recovery(.., Some(smu_version))`
+(`ColdBoot::into_recovery`, for `amdgpu_device_gpu_recover`) takes the
+version the booted SMU owner read (`smu->smc_fw_version`, which
+`smu_cmn_get_smc_version` returns cached), runs with SMU_FW_RUNTIME and
+chooses SMU mode1 only with SOS alive (C2PMSG_81 != 0, "mode1 reset relies
+on PSP", as `sienna_cichlid_is_mode1_reset_supported`). A recovery after a
+PMFW message timed out (a `DisallowGfxOff` that never completed) therefore
+fails at the Mode1Reset pre-poll before any reset, PCI restore or post, as
+Linux's "GPU mode1 reset failed", instead of falling back to a PSP mode1 on
+a version query that timed out and posting a card that was not reset. The
+rebuild after S3 or BACO resume (`ColdBoot::into_resumed`, `None`) has no
+running PMFW to trust: it asks `GetSmuVersion` with the first message
+unpolled and the version alone decides, as before; Linux resets nothing
+there (the runtime PM divergence). After the 500 ms settle — with no
 MMIO while config space is reset — it restores and verifies config space,
 waits up to 2 s for the PSP bootloader (C2PMSG_35 bit 31) and 100 ms for NBIO
 MEMSIZE, and brackets the reset with the ATOM BIOS_SCRATCH_3 engine-hung flag.
@@ -13616,7 +14194,7 @@ DISPCLK and one DPPCLK DFS step (each plane its 1/255 DPPCLK share), the summed
 read bandwidth, deep-sleep DCFCLK over all planes, extra latency per active
 DPP, one VStartup search (each plane capped at its own MaxVStartupLines), the
 multi-plane DRAM clock change margin (SynchronizedVBlank false: no OTG sync)
-and stutter critical plane, one watermark set, DSC delay (`dscceComputeDelay`)
+and stutter critical plane, the watermark sets, DSC delay (`dscceComputeDelay`)
 and ODM after-scaler allowance — and `display_rq_dlg_calc_30.c` per pipe (an
 ODM slice's viewport, swath and blank end). `Stream { config, dsc:
 Option<Dsc { slices, bits_per_pixel_x16 }>, phy_khz, odm, scale:
@@ -13635,21 +14213,40 @@ and cursor bandwidth times VRatio, deep-sleep DCFCLK, the scaler's DPP delay
 (`scl_enable`), `CalculatePrefetchSourceLines`, the urgent burst factors,
 the p-state margin's line-buffer and DET hiding, and the DLG/TTU's
 `hscale_pixel_rate`, recout-paced delivery, PTE row per destination line and
-cursor pacing. A recout outside the active area is `Invalid`; `JointPlan { prefetch_mode, clocks, watermarks, hubbub,
-dram_clock_change, urgent_bandwidth_thousandths, planes: Vec<PlanePlan { odm,
-geometry, prefetch, dppclk_khz, dsc_delay, pipes: [Option<PipePlan {
-viewport_x, viewport_width, registers, cursor }>; 2] }> }`. The prefetch-mode
-policy is `dcn30_internal_validate_bw`'s: mode 0, then mode 1 when mode 0 fails
-or leaves the DRAM clock change unsupported; never mode 2. Without p-state
-support the set A p-state watermark is 0 (`dcn30_fpu_calculate_wm_and_dlg`).
-A top DCFCLK below `dcn3_0_soc.min_dcfclk` (500 MHz) is refused.
+cursor pacing. A recout outside the active area is `Invalid`; `JointPlan { prefetch_mode, clocks, watermarks, hubbub:
+WatermarkSets { a, b, c, d }, dram_clock_change, dramclk_khz,
+urgent_bandwidth_thousandths, planes: Vec<PlanePlan { odm, geometry, prefetch,
+dppclk_khz, dsc_delay, pipes: [Option<PipePlan { viewport_x, viewport_width,
+registers, cursor }>; 2] }> }`; `dc_clocks()` gives the clock owner's
+`DcClocks`. `plan_joint` plans at the one state `soc`;
+`plan_joint_lowest(&[Stream], &States) -> Result<(usize, JointPlan), Error>`
+is `dcn30_internal_validate_bw` with `DC_VALIDATE_MODE_AND_PROGRAMMING`
+(`dml_get_voltage_level`): the lowest state prefetch mode 0 supports, kept
+when it also supports the DRAM clock change, else the lowest state prefetch
+mode 1 supports; never mode 2 (MPC combine is off, so
+`dcn20_validate_apply_pipe_split_flags` changes nothing). Mode support runs at
+the state's DCFCLK; the plan (`dcn30_fpu_calculate_wm_and_dlg`) at that
+DCFCLK raised to `min_dcfclk` (500 MHz), which is also its `clocks.dcfclk_khz`,
+with the state's return bandwidth, fabric and DRAM clocks. Set B uses set A's
+latencies (WM_B is not valid on DCN30); set C the dummy p-state latency of
+`dummy_pstate_table` {1600: 38, 8000: 9, 10000: 8, 16000: 5 µs} for the
+state's DRAM speed plus 160 MT/s (the top UCLK's without p-state support;
+firmware-based vblank stretch is not implemented); set A the 404 µs latency,
+or without p-state support set C's values with no p-state watermark; D is A.
+The plan's DLG/TTU follow set A's calculation, or C's without p-state
+support. `dramclk_khz` is the state's `DRAMSpeed * 1000 / 16`. A board top
+DCFCLK below `min_dcfclk` is refused.
 `plan(&Config, &Soc) -> Result<Plan, Error>` is the one-stream, one-pipe form
 (`Plan { prefetch_mode, geometry, clocks, watermarks, prefetch, registers:
-amdgpu_dml_regs::Registers, hubbub: WatermarkSet, dram_clock_change,
-urgent_bandwidth_thousandths, cursor }`; a stream needing ODM is
-`Unsupported` there). `plan_odm(&Config, &Soc, Odm) -> Result<(Plan,
-PlanePlan), Error>` is the one-stream form on at least `Odm`'s pipes: the
-first pipe's `Plan` and the plane with every slice. `dcn3_0_ip` / `dcn3_0_soc` constants (184 KiB DET per
+amdgpu_dml_regs::Registers, hubbub: WatermarkSets, dram_clock_change,
+dramclk_khz, urgent_bandwidth_thousandths, cursor }`, `dc_clocks()`; a stream
+needing ODM is `Unsupported` there); `plan_stream_lowest(&Stream, &States) ->
+Result<(usize, Plan), Error>` its state search. `plan_odm_lowest(&Config,
+&States, Odm) -> Result<(usize, Plan, PlanePlan), Error>` is the one-stream
+form on at least `Odm`'s pipes: the first pipe's `Plan` and the plane with
+every slice. `validate_mode(&Config, &Soc) -> Result<Odm, Error>` is
+mode-only validation (`dm_validate_stream_and_context`: the top state,
+`validate_max_state`, prefetch mode 1) and answers the ODM it needs. `dcn3_0_ip` / `dcn3_0_soc` constants (184 KiB DET per
 pipe, 84 PTE requests, 191-cycle ping, 404 us p-state, 15.5/20 us self refresh,
 fabric-adjusted urgent latency) in `amdgpu_dml::Fx` fixed point. Register
 fields are Linux's `(unsigned int)` truncations and are refused (not wrapped)
@@ -13684,12 +14281,17 @@ It defaults `Soc::dcn_revision` to 0. `Soc::for_gpu(gpu)` selects revision
 0/2/3 from an exact discrete RDNA2 profile before admission; other values
 are rejected. This selects resource limits and the corresponding latency
 and DPTE parameters for DCN 3.0, 3.0.2 or 3.0.3.
-`Soc::states(memory_mhz) -> Vec<Soc>` lists one state per lower UCLK level
-ascending, then the top one (deviation: every state keeps the top DCFCLK,
-where Linux pairs each UCLK with `dcn_bw_get_optimal_dcfclk_fclk_for_uclk`'s);
-`plan_joint_lowest(&[Stream], &[Soc]) -> Result<(usize, JointPlan), Error>`
-is `dcn30_internal_validate_bw`'s voltage-level search: the lowest supporting
-state and its plan.
+`States::bounding_box(board, dcfclk_mhz, memclk_mhz)` is
+`dcn30_update_bw_bounding_box` over the DAL DPM table: the DCFCLK STA targets
+{694, 875, 1000, 1200} (the top DCFCLK appended above them, or capping the
+first target above it and dropping the rest), each paired with the first
+UCLK whose optimal DCFCLK (`dcn30_fpu_get_optimal_dcfclk_fclk_for_uclk`: 40%
+of its DRAM bandwidth over 60% of the 64-byte return bus, at least DPM0's
+DCFCLK) exceeds it, merged with each UCLK at its optimal DCFCLK while that
+fits the top DCFCLK; each state's fabric clock is its DCFCLK, DISP/DPP/PHY
+the board's. `States::for_board(soc, levels)` builds it for DCN 3.0 and keeps
+the one top state for 3.0.2/3.0.3 (their VBIOS bounding box is not
+modelled); `single`, `state(i)`, `top()`, `len()`, `max_memclk_khz()`.
 `amdgpu_dcn_inventory::vram_channels(vbios)` reads `vram_info` v2.5 module 0
 (`channel_num`, `(1 << channel_width) / 8` bytes) as `get_vram_info_v25` does;
 other revisions are refused.
@@ -13697,13 +14299,14 @@ other revisions are refused.
 `unsafe amdgpu_dcn30_hubbub::Hubbub::new(gpu, pci_cap)` owns the DCN3.0
 arbiter. `dchub_refclk_khz(dccg_ref)` mirrors `hubbub2_get_dchub_ref_freq`
 but refuses a disabled global timer or a reference outside 40–60 MHz.
-`program_live(&WatermarkSet, &mut current, refclk, safe_to_lower)` is the
-live `hubbub3_program_watermarks` around a plane update: each watermark is
-written only when lowering is safe or it rises, `current` follows what was
-written, and it returns whether a lower value is pending.
-`unsafe program(&WatermarkSet, refclk)` (no HUBP fetching) writes sets A–D
-identically (data/VM-row urgency, trip to memory, SR enter/exit, DRAM clock
-change, FRAC_URG_BW nom/flip), `ARB_SAT_LEVEL = 60 * refclk_mhz`,
+`program_live(&WatermarkSets, &mut current, refclk, safe_to_lower)` is the
+live `hubbub3_program_watermarks` around a plane update: each set's each
+watermark is written only when lowering is safe or it rises, `current`
+follows what was written, and it returns whether a lower value is pending.
+`unsafe program(&WatermarkSets, refclk)` (no HUBP fetching) writes sets A–D
+each with its own values (data/VM-row urgency, trip to memory, SR
+enter/exit, DRAM clock change, FRAC_URG_BW nom/flip; PMFW picks the set by
+its `TABLE_WATERMARKS` ranges, C for a dummy p-state), `ARB_SAT_LEVEL = 60 * refclk_mhz`,
 `MIN_REQ_OUTSTAND = 0x1ff`, forces self refresh off, and reads every write
 back; values wider than their DCN3.0 field are refused rather than masked.
 
@@ -13716,12 +14319,14 @@ identical synchronizable HDMI timing (`resource_find_used_clk_src_for_sharing`,
 `resource_are_streams_timing_synchronizable`; refcounted, freed by its last
 sharer) or the DP DTO, the ODM secondary pipe from the top of the pool
 (`dcn30_find_split_pipe`) and DSC n for pipe n; `release_stream(&Lease)`.
-`admit(requests, extras, states, vco) -> (Vec<StreamPlan>, JointPlan, Soc)`
+`admit(requests, extras, &States, vco) -> (Vec<StreamPlan>, JointPlan, usize)`
 chooses each `Request { link, connector, sink, want, mst }` stream (HDMI by
 `select_hdmi`, DP SST within its verified link by `dp_link::decide_link_settings`
 / `bandwidth_kbps`, with DSC (`amdgpu_dcn30_dsc::select`) when the
 uncompressed stream does not fit and the sink has DSC and FEC, MST slots
-within one link) and plans them jointly at the lowest supporting state.
+within one link) and plans them jointly at the lowest supporting state
+(`plan_joint_lowest`, whose index it returns); the group's clock owner gets
+no memory DPM grant (UCLK stays at the top level).
 `unsafe Group::new(gpu, cap, &[Request])`, `unsafe enable(power, pool,
 tables, board, links, aux: impl Links, draw(k, y, row)) -> Vec<Output>` and
 `disable(tables, aux)` light the context as `dc_commit_state`:
@@ -13976,9 +14581,11 @@ releases it.
 
 Pipeline hooks: `request(Option<Timing>)` makes `enable` light exactly that
 timing (`select_wanted`: it must be in `offered`, else `NoMode` before any
-write); `admitted()` is the retained `Admitted { soc, refclk_khz, plan,
-offered }` (`offered(sink, soc, vco)`: every distinct EDID timing inside the
-TMDS ceiling that DML30 admits); `scanout_address()`/`scanout_mapping()`;
+write); `admitted()` is the retained `Admitted { soc, states, refclk_khz,
+vco_khz, plan, offered }` (`soc` the top state; `plan` at the lowest state
+of `states` that supports it; `offered(sink, soc, vco)`: every distinct EDID
+timing inside the TMDS ceiling that `dml30::validate_mode` admits on one
+pipe); `scanout_address()`/`scanout_mapping()`;
 `unsafe release_scanout()` returns the activation surface after a successful
 `disable`.
 
@@ -14048,10 +14655,11 @@ it. A frame whose placement (`amdgpu_navi22_plane::Request { pitch, width,
 height, src, dst }`: `frame_copy::direct_request`, or for a copy
 `frame_copy::copied_request`, its SRC unscaled at the owned back surface's
 origin) differs from what the pipe shows (`ColdBoot::display_plane_request`)
-is a DC full update: `amdgpu_navi22_plane::plan(timing, vco, soc, lit,
+is a DC full update: `amdgpu_navi22_plane::plan(timing, vco, states, lit,
 &request) -> Result<Update { request, scaler, plan }, Refusal>` (also
-`Basis::plan`) runs `amdgpu_dcn30_scl::build` and `dml30::plan_stream` on
-the lit stream; `Refusal::{Invalid, Geometry, Mode, Clock, Odm}`
+`Basis { timing, vco_khz, states, lit, odm }::plan`) runs
+`amdgpu_dcn30_scl::build` and `dml30::plan_stream_lowest` on the lit stream
+(the update's own voltage level); `Refusal::{Invalid, Geometry, Mode, Clock, Odm}`
 (LINUX-GAP: an update needing more DPPCLK/DISPCLK than the lit stream, or a
 stream on two ODM pipes, is refused where DC would raise the clocks or
 place a viewport per slice). The lit owned surface is itself the
@@ -14059,15 +14667,16 @@ full-screen request (`Request::full_screen`), whose plan is the modeset's.
 `ColdBoot::arm_display_plane(kind, external, &update)` →
 `Scanout::arm_plane(kind, external, &mut Pipeline, &update)` is
 `commit_planes_for_stream`: the HDP flush, `Pipeline::prepare_plane`
-(`prepare_bandwidth`: `Hubbub::program_live(.., safe_to_lower = false)`),
+(`prepare_bandwidth`: `ClockManager::update_clocks(.., safe_to_lower =
+false)`, then `Hubbub::program_live(.., safe_to_lower = false)`),
 then under `Flip::pipe_control_lock` `Pipeline::program_plane`
 (`dcn20_program_pipe`: `Otg::update_global_sync` when the plan moved
 VSTARTUP/VUPDATE/VREADY, `Hubp::setup`, the cursor TTU,
 `Dpp::set_scaler`, `Mpc::set_bg_color(black)`, `Hubp::set_viewport`,
 `Hubp::set_pitch`) and `Flip::program_locked(address)`, the lock always
 released (a failure inside it fails the owner). Once the flip latches the
-presenter calls `ColdBoot::optimize_display_plane` (`optimize_bandwidth`:
-the lowered watermarks). A frame the lit pipe cannot fetch in place
+presenter awaits `ColdBoot::optimize_display_plane` (`optimize_bandwidth`:
+the lowered watermarks, then `update_clocks(.., safe_to_lower = true)`). A frame the lit pipe cannot fetch in place
 (`Direct::Refused`) takes the copy path; a placement refused there too is
 dropped with its event completed (logged once per refusal). Lastclose
 (`return_display_to_owned`, also when only a placed copy is shown:
@@ -14141,7 +14750,9 @@ attempt waits for the next request, `attempted_group`).
 apply to any CRTC. `display_admission(admitted, streams)` (`DisplayAdmission`:
 DML30 DRAM clock change; `watermarks` the HUBBUB half — sets A-D programmed
 from the plan — which power saving ANDs with its PMFW table upload;
-stutter/FCLK/deep sleep false). `amdgpu_native_kms`
+`min_uclk_mhz` the UCLK hard minimum `dcn3_update_clocks` sets for the plan:
+ceil MHz of its `dramclk_khz` with DRAM clock change support, the top DAL
+level without). `amdgpu_native_kms`
 dispatches the DRM bridges to Navi22 once it published, else Navi48.
 `amdgpu_navi22_platform::{modeset_displays(draw), spawn_display_monitor(),
 flip_display(), set_display_cursor(), set_hw_cursor(), present_frame(),
@@ -14404,7 +15015,10 @@ paths; only the tables differ.
 
 - Placement (`amdgpu_gem`): a card may register a `VramHeap` (its owned
   pool plus `fb_base`/`fb_offset`); `GemState::for_card` opens then place
-  VRAM-allowed buffers there, zeroed through the BAR, with entries carrying
+  VRAM-allowed buffers there, always zeroed (GEM_CREATE sets
+  `VRAM_CLEARED` for every buffer, as amdgpu_gem_create_ioctl): by the
+  card's registered `VramClear` fill, whose fence becomes the buffer's
+  KERNEL reservation fence, or through the BAR without one. Entries carry
   `address - fb_base + fb_offset` and neither SYSTEM nor SNOOPED
   (`base_flags(false)` is VALID only, as `amdgpu_ttm_tt_pte_flags`). GTT
   buffers, VRAM|GTT ones when the heap is full, and every buffer on a card
@@ -14433,16 +15047,20 @@ paths; only the tables differ.
   the hardware sizes as before.
   A heap may also carry an `UnmappedHeap` (an `UnmappedPool` past the BAR
   and a `VramClear` engine): a `NO_CPU_ACCESS` VRAM buffer goes there
-  first, falling back to the visible heap. It is cleared by
-  `VramClear::clear(fb-aperture address, bytes)` — clears complete in
-  queue order, and a refused clear fails the create — whose fence becomes
-  the buffer's KERNEL reservation fence. Such a buffer has `phys` 0 and
+  first, falling back to the visible heap. It is always cleared by
+  `VramClear::clear(fb-aperture address, bytes, held)` — a refused clear
+  fails the create — whose fence becomes the buffer's KERNEL reservation
+  fence. For both heaps `held` is the range's reservation, shared with the
+  buffer's placement: the queued request keeps it until the engine is done,
+  so a buffer closed earlier returns the range to its pool only then. Such a buffer has `phys` 0 and
   `cpu_visible()` false: `frames`, `mmap_frames`, `load_u64`/`store_u64`
   refuse it. `GEM_MMAP` of any `NO_CPU_ACCESS` buffer is EPERM
   (`OperationNotPermitted`), as amdgpu_gem_mmap_ioctl. `GEM_VA` MAP adds
   the buffer's unsignalled KERNEL fences to its space
   (`VmState::depend_on`), and `AMDGPU_CS` waits for the space's
-  `VmState::kernel_fences()` before queueing.
+  `VmState::kernel_fences()` before queueing. A buffer whose clear was given
+  up is NoDevice to MAP, and while one is mapped (it was given up after the
+  MAP) `AMDGPU_CS` in that space is NoDevice; unmapping it ends that.
   On Navi48 the heap's `VramTransfer` (`amdgpu_navi48_platform` transfer
   mover) migrates these buffers: SDMA0 `COPY_LINEAR` kernel jobs move each
   chunk through a private 1 MiB CPU-mapped window of the driver's pool,
@@ -14521,12 +15139,15 @@ paths; only the tables differ.
 - `GEM_USERPTR` (`amdgpu_gem_userptr_ioctl`): page-aligned non-empty
   ranges and known flags (else EINVAL); a writable range needs REGISTER
   (EACCES); ANONONLY refuses file-backed, shared and SysV ranges (EPERM).
-  Every page is faulted in with a guarded user read, COW-resolved when
-  writable (`AddressSpace::user_page_writable_or_resolve`) and pinned
-  (`pin_user_page`) at creation, VALIDATE or not. The buffer is GTT-only,
-  its entries follow each pin, READONLY maps without WRITEABLE (internal
+  Every page is faulted in with a guarded user read and pinned at creation,
+  VALIDATE or not: COW-resolved and pinned in one step when writable
+  (`AddressSpace::pin_user_page_for_write`), else by `pin_user_page`. The
+  buffer is GTT-only, its entries follow each pin, READONLY maps without WRITEABLE (internal
   `BO_GPU_READONLY`, masked from GEM_OP), and GEM_MMAP, PRIME export and
-  placement moves refuse it, as Linux does. LINUX-GAP: no MMU interval
+  placement moves refuse it, as Linux does. Its handle's mmap offset has no
+  CPU mapping either (EPERM, `amdgpu_gem_object_mmap`), and a CS FENCE chunk
+  naming it is EINVAL (`amdgpu_cs_p1_user_fence`), READONLY or not:
+  `GemPlacement::frames` gives no frames of a userptr. LINUX-GAP: no MMU interval
   notifier, so the pins are a snapshot: later CPU remaps, fork-COW splits or
   munmap leave the GPU on the pinned frames (never freed memory).
 - PRT (`GEM_VA` with `AMDGPU_VM_PAGE_PRT`): MAP/REPLACE record a range
@@ -15897,11 +16518,23 @@ MMHUB receipt without clearing its backing pages or reprogramming MMHUB.
 Failure or cancellation spends a phase; retry requires the existing verified
 all-engine reset contract and fresh owners, retaining published allocations.
 
-Phoenix SMU uses MP1 window1 C2PMSG66 as **message**, C2PMSG82 as
-**argument/result**, and C2PMSG90 as response. Version discovery reads the
+Phoenix SMU uses MP1 C2PMSG66 as **message**, C2PMSG82 as
+**argument/result**, and C2PMSG90 as response: window 1 on MP1 13.0.4
+(`smu_v13_0_4_init_msg_ctl`), window 0 on 13.0.11 (the generic
+`smu_v13_0_init_msg_ctl`). Version discovery reads the
 driver interface before PMFW, logs an interface mismatch as Linux does,
 and issues no sentinel-echo probe. Cold boot sends EnableGfxImu(0x16,1)
 before media power-up and display/GC startup; reset skips IMU enable.
+Media power-up is `Smu::dpm_set_vcn_enable`/`dpm_set_jpeg_enable`, Linux's
+`smu_dpm_set_vcn_enable`/`smu_dpm_set_jpeg_enable` over
+`amdgpu_vcn_apu_power::PowerGate` (`smu_power_gate`: blocks start gated,
+a message is sent only on a state change and the state follows only an
+accepted message). Phoenix's VCN/JPEG 4.0.2 have no engine owner, so
+`is_vcn_enabled` is false and `smu_hw_init` powers neither up; PMFW keeps
+them power gated. The raw PowerUp/PowerDown senders are not public.
+`Smu::set_driver_table`/`driver_table`/`transfer_metrics` carry the APU
+telemetry owner's table messages through this owner (also on Raphael's
+and Strix Point's SMU owners).
 Control exchanges use a cooperative two-second deadline. PSP control waits
 require `(CTRL & 0x8000ffff) == 0x80000000`, including readiness, CREATE and
 DESTROY acknowledgements. Completed bare-metal firmware replies use Linux's
@@ -16062,9 +16695,15 @@ No secondary GFX, SDMA or media client queue is published by this owner.
 retirement receipt. Every native lifetime uses a distinct ticket epoch.
 Unregister, faults, cancellation and the 10-second hang watcher wake API
 waiters with errors while unconfirmed hardware resources remain retained.
-Only observed writebacks retire client jobs. The coordinator keeps GFXOFF
-excluded for the whole queue lifetime; Phoenix suspend/resume remains
-unsupported and is refused before hardware changes when clients exist.
+Only observed writebacks retire client jobs. Late init gates GFX with or
+without clients (`gate_graphics_phoenix`, `gfx_v11_0_set_powergating_state`
+GATE: RLC power gating on, `AllowGfxOff` 100 ms later through the
+`amdgpu_gfx_off_ctrl` count). As in Linux a job takes no GFXOFF reference:
+ring and doorbell writes wake GFX, and the client path reads no GC register
+(writeback fences, packet TLB flushes, cached `GB_ADDR_CONFIG` for
+`READ_MMR_REG`, SMUIO timestamps). Reset UNGATEs first. Model-tested only;
+no APU hardware ran it. Phoenix suspend/resume remains unsupported and is
+refused before hardware changes when clients exist.
 
 A generation-bound service polls/drains the selected IH6 rings in bounded batches
 (Phoenix ring0 only)

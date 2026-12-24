@@ -557,6 +557,7 @@ fn us_domain() -> narf_wireless::reg::RegulatoryDomain {
         max_bandwidth_mhz: bandwidth,
         max_power_dbm: power,
         flags,
+        dfs_cac_ms: 0,
     };
     narf_wireless::reg::RegulatoryDomain {
         country_code: *b"US",

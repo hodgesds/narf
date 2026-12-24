@@ -70,6 +70,7 @@ pub mod class_glue;
 mod clocksource;
 #[cfg(target_arch = "aarch64")]
 mod cpu_arm64;
+mod domain_slab;
 mod edac;
 mod firmware;
 pub mod firmware_acpi;
@@ -79,6 +80,7 @@ mod firmware_efi;
 #[cfg(target_arch = "x86_64")]
 mod firmware_memmap;
 mod hugetlb;
+mod hw_random;
 pub(crate) mod kernel_irq;
 mod ksm;
 mod ksysfs;
@@ -95,6 +97,7 @@ mod speculation_control;
 mod vulnerabilities;
 #[cfg(target_arch = "aarch64")]
 mod vulnerabilities_arm64;
+mod zram;
 pub use ksysfs::install_fscaps_hook;
 pub use module_kobj::{
     __forget_builtin_module_for_test, add_builtin_param, add_builtin_param_rw, find_module_kobject,
@@ -143,6 +146,30 @@ fn numa_node_count() -> u32 {
     // SAFETY: narf-frame provides the definition; weak-linked elsewhere.
     let n = unsafe { narf_numa_node_count() };
     n.max(1)
+}
+
+/// Nodes with at least one CPU in their proximity domain
+/// (Linux `node_states[N_CPU]`, `/sys/devices/system/node/has_cpu`).
+fn numa_has_cpu_mask() -> u64 {
+    let mut mask = 0u64;
+    for node in 0..narf_memory::FRAME_MAX_NUMA_NODES as u32 {
+        if node_cpulist_string(node) != "\n" {
+            mask |= 1u64 << node;
+        }
+    }
+    mask
+}
+
+/// Nodes with memory online (Linux `node_states[N_MEMORY]`,
+/// `has_memory`): the online set, plus node 0 on a firmware-less
+/// single-node machine whose allocator reports no online mask yet.
+fn numa_has_memory_mask() -> u64 {
+    let mask = narf_memory::online_node_mask();
+    if mask == 0 {
+        1
+    } else {
+        mask
+    }
 }
 
 fn numa_online_list() -> String {
@@ -407,6 +434,40 @@ pub fn install_net_snapshot_hook(f: NetSnapshotFn) {
     NET_SNAPSHOT_HOOK.store(f as usize, Ordering::Release);
 }
 
+/// SR-IOV admin hook: `(segment, bus, device, function, set)` —
+/// `set: None` reads the PF netdev's enabled VF count, `Some(n)`
+/// enables `n` VFs (0 disables). `None` back means no netdev is
+/// bound to that function (the sysfs show then falls back to the
+/// capability's NumVFs, the store answers EOPNOTSUPP); `Some(Err)`
+/// is the driver's errno. Installed by frame, which resolves the
+/// function to its netdev — this crate keeps no `narf-net` dep,
+/// the `install_net_snapshot_hook` shape.
+pub type SriovFn = fn(u16, u8, u8, u8, Option<u16>) -> Option<Result<u16, i32>>;
+
+static SRIOV_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the SR-IOV admin hook. Called by frame at boot.
+pub fn install_sriov_hook(f: SriovFn) {
+    SRIOV_HOOK.store(f as usize, Ordering::Release);
+}
+
+pub(crate) fn sriov_hook(
+    segment: u16,
+    bus: u8,
+    device: u8,
+    function: u8,
+    set: Option<u16>,
+) -> Option<Result<u16, i32>> {
+    let ptr = SRIOV_HOOK.load(Ordering::Acquire);
+    if ptr == 0 {
+        return None;
+    }
+    // SAFETY: ptr was stored via SRIOV_HOOK, which only accepts
+    // function pointers matching the SriovFn signature.
+    let f: SriovFn = unsafe { core::mem::transmute(ptr) };
+    f(segment, bus, device, function, set)
+}
+
 fn net_snapshots() -> Vec<NetIfaceInfo> {
     let ptr = NET_SNAPSHOT_HOOK.load(Ordering::Acquire);
     if ptr == 0 {
@@ -482,6 +543,9 @@ pub struct Kobject {
     /// default (0444, or 0644 with a store; 0444 for a binary one) — a
     /// root-only 0400 one, say. Linux ref: `struct attribute::mode`.
     modes: IrqSafeSpinLock<BTreeMap<&'static str, u16>>,
+    /// Attributes whose show callback changes something
+    /// ([`kobject_add_read_effect_attr`]).
+    read_effects: IrqSafeSpinLock<BTreeMap<&'static str, FallibleAttrShow>>,
     /// `bin_attribute::size` of a binary attribute that has one (its
     /// `st_size`; 0 when absent).
     bin_sizes: IrqSafeSpinLock<BTreeMap<&'static str, u64>>,
@@ -515,6 +579,7 @@ impl Kobject {
             store_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
             bin_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
             modes: IrqSafeSpinLock::new(BTreeMap::new()),
+            read_effects: IrqSafeSpinLock::new(BTreeMap::new()),
             bin_sizes: IrqSafeSpinLock::new(BTreeMap::new()),
             symlinks: IrqSafeSpinLock::new(BTreeMap::new()),
         })
@@ -534,6 +599,7 @@ impl Kobject {
             store_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
             bin_attrs: IrqSafeSpinLock::new(BTreeMap::new()),
             modes: IrqSafeSpinLock::new(BTreeMap::new()),
+            read_effects: IrqSafeSpinLock::new(BTreeMap::new()),
             bin_sizes: IrqSafeSpinLock::new(BTreeMap::new()),
             symlinks: IrqSafeSpinLock::new(BTreeMap::new()),
         });
@@ -782,6 +848,23 @@ pub fn class_device_register(class: Arc<Kobject>, name: &str) -> Arc<Kobject> {
     get_or_create_child(&class, name)
 }
 
+/// Unregister a device from `/sys/class/<class>/<name>/`: remove the
+/// class-directory entry, whether it is the device directory itself
+/// (legacy [`class_device_register`] placement) or the link to a
+/// device placed elsewhere (`class_glue` placement). Returns whether
+/// an entry was removed; unregistering twice is a no-op `false`, so
+/// teardown paths need no presence check. The device kobject itself
+/// survives in any `Arc` a reader still holds — only its sysfs name
+/// goes away, as in Linux.
+/// Linux ref: `device_unregister` → `device_del` → `kobject_del`
+/// (drivers/base/core.c), which removes the class link and the
+/// device directory from sysfs.
+pub fn class_device_unregister(class: &Arc<Kobject>, name: &str) -> bool {
+    let removed_dir = class.remove_child(name);
+    let removed_link = class.remove_symlink(name);
+    removed_dir || removed_link
+}
+
 /// Register a `/sys/dev/char/<major>:<minor>` symlink pointing at the
 /// canonical `/sys/class/<class>/<name>` node (and ensure `/sys/dev/block`
 /// exists so a udev scandir of it doesn't fail).
@@ -861,6 +944,7 @@ pub fn kobject_remove_attr(kobj: &Kobject, name: &str) {
     kobj.attrs.lock().remove(name);
     kobj.store_attrs.lock().remove(name);
     kobj.modes.lock().remove(name);
+    kobj.read_effects.lock().remove(name);
     kobj.attr_events.lock().remove(name);
 }
 
@@ -880,6 +964,22 @@ where
 {
     kobj.modes.lock().insert(name, mode);
     kobject_add_attr(kobj, name, show);
+}
+
+/// An attribute that does something when it is read, like
+/// `zram-control/hot_add`: `show` runs once per read from the start of the
+/// file, and not for a `stat` or for the read that finds the end of the file
+/// (the `seq_file` Linux puts between keeps the text).
+pub(crate) fn kobject_add_read_effect_attr<F>(
+    kobj: &Kobject,
+    name: &'static str,
+    mode: u16,
+    show: F,
+) where
+    F: Fn() -> Result<String, FsError> + Send + Sync + 'static,
+{
+    kobj.read_effects.lock().insert(name, Arc::new(show));
+    kobject_add_attr_mode(kobj, name, mode, String::new);
 }
 
 /// [`kobject_add_bin_attr`] with the `bin_attribute`'s `mode` and `size`,
@@ -1236,8 +1336,8 @@ struct BlockProjection {
     /// (`block_host::Placement::dir`).
     dir: String,
     number: (u32, u32),
-    backing: Option<&'static str>,
-    backing_id: Option<narf_block::disk_policy::DevId>,
+    /// What a device-mapper mapping is stacked on: names and registrations.
+    backings: Vec<(&'static str, narf_block::disk_policy::DevId)>,
 }
 
 // Serializes graph refreshes, never held by the block or device-mapper registries.
@@ -1259,6 +1359,7 @@ fn block_node(
 
 /// Publish canonical disk and partition kobjects and their Linux discovery links.
 pub fn populate_block_class() {
+    zram::populate_control_class();
     refresh_block_devices();
 }
 
@@ -1266,7 +1367,15 @@ pub fn populate_block_class() {
 /// Callers release device-mapper and block-registry locks before entering here.
 /// This updates the graph only; the caller owns its operation's uevent/cookie.
 pub fn refresh_block_devices() {
-    use crate::devfs_block::BLOCK_EXT_MAJOR;
+    // A disk gets its scheduler with its limits, for which the driver is
+    // asked outside the lock.
+    let mut disks = narf_block::block_devices();
+    disks.retain(|disk| disk.partno.is_none());
+    for disk in disks {
+        if disk.dev.queue().is_some() {
+            disk.knobs.ensure(&*disk.dev);
+        }
+    }
     let mut published = BLOCK_PUBLICATION.lock();
     let registered = narf_block::block_devices();
     // A partition lives in its disk's directory.
@@ -1277,8 +1386,7 @@ pub fn refresh_block_devices() {
         .collect();
     let current: BTreeMap<_, _> = registered
         .iter()
-        .enumerate()
-        .map(|(index, dev)| {
+        .map(|dev| {
             let mapping = crate::device_mapper::mapping_info(dev.name);
             let disk = partition_parent(dev).unwrap_or(dev.name);
             (
@@ -1289,10 +1397,8 @@ pub fn refresh_block_devices() {
                     dir: placements
                         .get(disk)
                         .map_or_else(|| block_host::VIRTUAL_BLOCK.to_string(), |p| p.dir.clone()),
-                    number: crate::device_mapper::device_number(dev.name)
-                        .unwrap_or((BLOCK_EXT_MAJOR, index as u32)),
-                    backing: mapping.as_ref().and_then(|info| info.backing),
-                    backing_id: mapping.and_then(|info| info.backing_id),
+                    number: crate::devfs_block::device_number(dev.name, dev.minor),
+                    backings: mapping.map_or_else(Vec::new, |info| info.backings),
                 },
             )
         })
@@ -1316,28 +1422,26 @@ pub fn refresh_block_devices() {
         let same = replacement.is_some_and(|next| {
             next.id == previous.id && next.parent == previous.parent && next.dir == previous.dir
         });
-        let backing_changed = previous.backing.is_some_and(|backing| {
-            current.get(backing).map(|info| info.id) != published.get(backing).map(|info| info.id)
-        });
-        if !same
-            || backing_changed
-            || replacement.and_then(|next| next.backing) != previous.backing
-            || replacement.and_then(|next| next.backing_id) != previous.backing_id
-        {
-            if let Some(backing) = previous.backing {
-                if let Some(backing_info) = published.get(backing) {
-                    if let Some(holders) =
-                        block_node(&devices, &backing_info.dir, backing, backing_info.parent)
-                            .and_then(|node| node.get_child("holders"))
-                    {
-                        holders.remove_symlink(name);
-                    }
-                }
-                if let Some(slaves) = block_node(&devices, &previous.dir, name, previous.parent)
-                    .and_then(|node| node.get_child("slaves"))
-                {
-                    slaves.remove_symlink(backing);
-                }
+        // Drop the links to every backing this device no longer has, or
+        // whose registration was replaced.
+        for &(backing, id) in &previous.backings {
+            let kept = same
+                && replacement.is_some_and(|next| next.backings.contains(&(backing, id)))
+                && current.get(backing).is_some_and(|info| info.id == id);
+            if kept {
+                continue;
+            }
+            if let Some(holders) = published
+                .get(backing)
+                .and_then(|info| block_node(&devices, &info.dir, backing, info.parent))
+                .and_then(|node| node.get_child("holders"))
+            {
+                holders.remove_symlink(name);
+            }
+            if let Some(slaves) = block_node(&devices, &previous.dir, name, previous.parent)
+                .and_then(|node| node.get_child("slaves"))
+            {
+                slaves.remove_symlink(backing);
             }
         }
         if !same {
@@ -1358,8 +1462,9 @@ pub fn refresh_block_devices() {
     }
 
     block_host::materialize_controllers();
-    // Device-mapper owns major 253 and its allocated minor. Other block
-    // devices use major 259 and their current registry index, matching devfs.
+    // Device-mapper owns major 253 and its allocated minor; loop and zram
+    // devices have a major of their own. Other block devices use major 259
+    // and their registry minor, matching devfs.
     for dev in registered {
         let name: &'static str = dev.name;
         let (major, minor) = current[name].number;
@@ -1458,7 +1563,9 @@ pub fn refresh_block_devices() {
         if is_partition {
             block_queue::add_partition_attrs(&kobj, &dev);
         } else {
-            let no_part = crate::device_mapper::mapping_info(name).is_some();
+            // `GENHD_FL_NO_PART`.
+            let is_zram = crate::devfs_zram::device_number(name).is_some();
+            let no_part = is_zram || crate::device_mapper::mapping_info(name).is_some();
             block_queue::add_disk_attrs(&kobj, &dev, no_part);
         }
         kobject_add_attr(&kobj, "dev", move || format!("{major}:{minor}\n"));
@@ -1468,6 +1575,9 @@ pub fn refresh_block_devices() {
         // udev's to create, on the resume CHANGE (see `dm_activated`).
         if crate::device_mapper::mapping_info(name).is_some() {
             add_dm_attrs(&kobj, name, dev.dev_id);
+        }
+        if let Some(device) = crate::devfs_zram::by_name(name) {
+            zram::add_disk_attrs(&kobj, &device);
         }
         // `dev` (<major>:<minor>) + writable `uevent` (MAJOR/MINOR/DEVNAME)
         // are what `udevadm info` and the coldplug walker read to synthesise
@@ -1492,30 +1602,28 @@ pub fn refresh_block_devices() {
         }
     }
     for (&name, projection) in &current {
-        let Some(backing) = projection.backing else {
-            continue;
-        };
-        let Some(backing_info) = current.get(backing) else {
-            continue;
-        };
-        if Some(backing_info.id) != projection.backing_id {
+        if projection.backings.is_empty() {
             continue;
         }
         let Some(mapped) = block_node(&devices, &projection.dir, name, projection.parent) else {
             continue;
         };
-        let Some(backing_node) =
-            block_node(&devices, &backing_info.dir, backing, backing_info.parent)
-        else {
-            continue;
-        };
         let slaves = get_or_create_child(&mapped, "slaves");
-        slaves.add_symlink(
-            backing,
-            block_host::rel_link(&slaves.path(), &backing_node.path()),
-        );
-        let holders = get_or_create_child(&backing_node, "holders");
-        holders.add_symlink(name, block_host::rel_link(&holders.path(), &mapped.path()));
+        for &(backing, id) in &projection.backings {
+            let Some(backing_node) = current
+                .get(backing)
+                .filter(|info| info.id == id)
+                .and_then(|info| block_node(&devices, &info.dir, backing, info.parent))
+            else {
+                continue;
+            };
+            slaves.add_symlink(
+                backing,
+                block_host::rel_link(&slaves.path(), &backing_node.path()),
+            );
+            let holders = get_or_create_child(&backing_node, "holders");
+            holders.add_symlink(name, block_host::rel_link(&holders.path(), &mapped.path()));
+        }
     }
     *published = current;
     populate_device_mapper_control(&root);
@@ -2238,14 +2346,94 @@ pub fn emit_block_device_add_events() -> usize {
 static BLOCK_ADDS_EMITTED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
+/// `device_add_disk`: tell udev about the disk `name`, which
+/// [`refresh_block_devices`] published. Before boot has queued the block ADD
+/// events, it is announced with them.
+pub(crate) fn block_device_added(name: &str) {
+    if BLOCK_ADDS_EMITTED.load(core::sync::atomic::Ordering::Acquire) {
+        emit_block_event(name, UeventAction::Add);
+    }
+}
+
+/// `del_gendisk`: the disk `name` is about to go.
+pub(crate) fn block_device_removed(name: &str) {
+    emit_block_event(name, UeventAction::Remove);
+}
+
+fn emit_block_event(name: &str, action: UeventAction) {
+    let registered = narf_block::block_devices();
+    if let Some(kobj) = registered
+        .iter()
+        .find(|entry| entry.name == name)
+        .and_then(block_kobject)
+    {
+        kobject_emit_uevent(&kobj, action);
+    }
+}
+
 /// The canonical `/sys/devices/...` kobject of `entry`.
 fn block_kobject(entry: &narf_block::RegisteredBlockDevice) -> Option<Arc<Kobject>> {
-    let dir = BLOCK_PUBLICATION
+    published_block(entry.name)
+}
+
+/// The kobject of the published block device `name`.
+fn published_block(name: &str) -> Option<Arc<Kobject>> {
+    let (name, dir, parent) = BLOCK_PUBLICATION
         .lock()
-        .get(entry.name)
-        .map(|projection| projection.dir.clone())?;
+        .get_key_value(name)
+        .map(|(name, shown)| (*name, shown.dir.clone(), shown.parent))?;
     let devices = get_root().get_child("devices")?;
-    block_node(&devices, &dir, entry.name, partition_parent(entry))
+    block_node(&devices, &dir, name, parent)
+}
+
+/// The kobjects of `disk`'s partitions, to be taken before a change for
+/// [`partitions_changed`]: anyone may refresh the tree as soon as a partition
+/// is gone.
+pub(crate) fn partition_nodes(disk: &str) -> Vec<Arc<Kobject>> {
+    let names: Vec<&'static str> = BLOCK_PUBLICATION
+        .lock()
+        .iter()
+        .filter(|(_, shown)| shown.parent == Some(disk))
+        .map(|(name, _)| *name)
+        .collect();
+    names.into_iter().filter_map(published_block).collect()
+}
+
+/// The partitions of `disk` changed: REMOVE for those that went, CHANGE for
+/// the disk when it was read again and has a table, ADD for those that came
+/// (`bdev_disk_changed`). Before boot queues the block ADD events only the
+/// tree is brought up to date, and theirs go out with the others. `before` is
+/// what [`partition_nodes`] gave.
+pub(crate) fn partitions_changed(
+    disk: &str,
+    before: &[Arc<Kobject>],
+    change: &narf_block::registry::PartitionChange,
+) {
+    // The nodes in /dev go too, and with them what was set on them.
+    for entry in &change.removed {
+        crate::devfs_block::forget_block_attrs(entry.name);
+    }
+    let announce = BLOCK_ADDS_EMITTED.load(core::sync::atomic::Ordering::Acquire);
+    if announce {
+        let gone = |node: &&Arc<Kobject>| change.removed.iter().any(|e| e.name == node.name());
+        for kobj in before.iter().filter(gone) {
+            kobject_emit_uevent(kobj, UeventAction::Remove);
+        }
+    }
+    refresh_block_devices();
+    if !announce {
+        return;
+    }
+    if change.table {
+        if let Some(kobj) = published_block(disk) {
+            kobject_emit_uevent(&kobj, UeventAction::Change);
+        }
+    }
+    for added in &change.added {
+        if let Some(kobj) = published_block(added.name) {
+            kobject_emit_uevent(&kobj, UeventAction::Add);
+        }
+    }
 }
 
 /// Linux `do_resume` → `dm_kobject_uevent(md, KOBJ_CHANGE, cookie)`: the
@@ -2255,6 +2443,44 @@ fn emit_dm_activation(kobj: &Kobject, registry_name: &str) {
         let cookie = format!("{cookie}");
         kobject_emit_uevent_env(kobj, UeventAction::Change, &[("DM_COOKIE", &cookie)]);
     }
+}
+
+/// Linux `dm_kobject_uevent`: announce `action` on mapping `registry_name`,
+/// with the ioctl's udev `cookie` unless 0, and `RESIZE=1` when the mapping
+/// changed size. Returns whether the device was there to announce.
+pub(crate) fn dm_uevent(
+    registry_name: &str,
+    action: UeventAction,
+    cookie: u32,
+    resized: bool,
+) -> bool {
+    let cookie = (cookie != 0).then(|| format!("{cookie}"));
+    let mut env = Vec::new();
+    if let Some(cookie) = &cookie {
+        env.push(("DM_COOKIE", cookie.as_str()));
+    }
+    if resized {
+        env.push(("RESIZE", "1"));
+    }
+    block_uevent(registry_name, action, &env)
+}
+
+/// Emit `action` with the variables `env` for the registered block device
+/// `registry_name`. Returns whether it was there.
+pub(crate) fn block_uevent(
+    registry_name: &str,
+    action: UeventAction,
+    env: &[(&str, &str)],
+) -> bool {
+    let Some(kobj) = narf_block::block_devices()
+        .iter()
+        .find(|entry| entry.name == registry_name)
+        .and_then(block_kobject)
+    else {
+        return false;
+    };
+    kobject_emit_uevent_env(&kobj, action, env);
+    true
 }
 
 /// A boot-activated mapping `registry_name` was published. Before boot
@@ -2362,11 +2588,13 @@ fn add_net_rx_queues(kobj: &Arc<Kobject>, name: &str) {
     }
 }
 
-/// The network stack's `queues/tx-<n>/byte_queue_limits/` attributes (Linux
-/// `net-sysfs.c` `dql_group`: `hold_time`, `inflight`, `limit`, `limit_max`,
-/// `limit_min`, `stall_cnt`, `stall_max`, `stall_thrs`): the device's TX queue
-/// count and show / store by `(device, queue, attribute)`; a store returns
-/// the positive Linux errno.
+/// The network stack's `queues/tx-<n>/` attributes (Linux
+/// `net-sysfs.c`: the `dql_group` under `byte_queue_limits/` —
+/// `hold_time`, `inflight`, `limit`, `limit_max`, `limit_min`,
+/// `stall_cnt`, `stall_max`, `stall_thrs` — and the queue's own
+/// `xps_cpus`, `xps_rxqs` and `tx_maxrate`): the device's TX queue
+/// count and show / store by `(device, queue, attribute)`; a store
+/// returns the positive Linux errno.
 #[derive(Clone, Copy, Debug)]
 pub struct NetTxQueueHooks {
     pub count: fn(&str) -> u16,
@@ -2385,9 +2613,13 @@ pub fn install_net_tx_queue_hooks(hooks: NetTxQueueHooks) {
     }
 }
 
-/// `netdev_queue_add_kobject` → `sysfs_create_group(kobj, &dql_group)` for
-/// each TX queue of `name` under `kobj`: `stall_cnt` and `inflight` are
-/// read-only (0444), the rest 0644.
+/// `netdev_queue_add_kobject` for each TX queue of `name` under
+/// `kobj`: `sysfs_create_group(kobj, &dql_group)` under
+/// `byte_queue_limits/` (`stall_cnt` and `inflight` read-only 0444,
+/// the rest 0644) and the queue's `xps_cpus` / `xps_rxqs` /
+/// `tx_maxrate` (0644, `tx_queue_default_groups`). The `tx-<n>`
+/// directories at or past the count are removed (a channel change
+/// lowered it), as `netdev_queue_update_kobjects` removes them.
 fn add_net_tx_queues(kobj: &Arc<Kobject>, name: &str) {
     let Some(hooks) = *NET_TX_QUEUE_HOOKS.lock() else {
         return;
@@ -2397,8 +2629,29 @@ fn add_net_tx_queues(kobj: &Arc<Kobject>, name: &str) {
         return;
     }
     let queues = get_or_create_child(kobj, "queues");
+    for child in queues.child_names() {
+        let stale = child
+            .strip_prefix("tx-")
+            .and_then(|n| n.parse::<u16>().ok())
+            .is_some_and(|n| n >= count);
+        if stale {
+            queues.remove_child(&child);
+        }
+    }
     for q in 0..count {
         let tx = get_or_create_child(&queues, &format!("tx-{q}"));
+        for attr in ["xps_cpus", "xps_rxqs", "tx_maxrate"] {
+            let show_name = String::from(name);
+            let store_name = String::from(name);
+            kobject_add_writable_attr(
+                &tx,
+                attr,
+                move || (hooks.show)(&show_name, q, attr),
+                move |data: &[u8]| {
+                    (hooks.store)(&store_name, q, attr, data).map_err(net_rx_queue_errno)
+                },
+            );
+        }
         let bql = get_or_create_child(&tx, "byte_queue_limits");
         for (attr, writable) in [
             ("hold_time", true),
@@ -2531,6 +2784,103 @@ pub fn populate_net_class() {
 
     for info in net_snapshots() {
         publish_net_iface_entry(&root, &class_net, &devices, &virtual_net, &info, false);
+    }
+}
+
+/// Install `/sys/class/net/bonding_masters` (Linux `bond_sysfs.c`):
+/// show lists bond devices, store takes `+name`/`-name`. The bond
+/// state lives in `narf-net`; frame wires the callbacks here so
+/// filesystem keeps no net dependency.
+pub fn install_bonding_masters<F, G>(show: F, store: G)
+where
+    F: Fn() -> String + Send + Sync + 'static,
+    G: Fn(&[u8]) -> Result<(), crate::FsError> + Send + Sync + 'static,
+{
+    let root = get_root();
+    let class_dir = get_or_create_child(&root, "class");
+    let class_net = get_or_create_child(&class_dir, "net");
+    kobject_add_writable_attr(&class_net, "bonding_masters", show, store);
+}
+
+/// Per-bond `/sys/class/net/<bond>/bonding/*` hooks (frame wires
+/// these to `narf-net` bonding show/store).
+#[derive(Debug)]
+pub struct BondingAttrHooks {
+    pub is_bond: fn(&str) -> bool,
+    pub show: fn(&str, &str) -> Option<String>,
+    pub store: fn(&str, &str, &[u8]) -> Result<(), i32>,
+}
+
+static BONDING_ATTR_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<BondingAttrHooks>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Install the per-bond bonding sysfs hooks.
+pub fn install_bonding_attrs(hooks: BondingAttrHooks) {
+    *BONDING_ATTR_HOOKS.lock() = Some(hooks);
+}
+
+/// `bonding/*` attribute names published for bond devices.
+const BONDING_ATTRS: &[&str] = &[
+    "mode",
+    "miimon",
+    "updelay",
+    "downdelay",
+    "arp_interval",
+    "arp_ip_target",
+    "arp_validate",
+    "arp_all_targets",
+    "fail_over_mac",
+    "primary_reselect",
+    "num_peer_notif",
+    "all_slaves_active",
+    "packets_per_slave",
+    "ad_lacp_rate",
+    "ad_select",
+    "tlb_dynamic_lb",
+    "xmit_hash_policy",
+    "min_links",
+    "resend_igmp",
+    "active_slave",
+    "primary",
+    "slaves",
+];
+
+fn publish_bonding_attrs(kobj: &Arc<Kobject>, name: &str) {
+    let is_bond = BONDING_ATTR_HOOKS
+        .lock()
+        .as_ref()
+        .is_some_and(|hooks| (hooks.is_bond)(name));
+    if !is_bond {
+        return;
+    }
+    let bonding = get_or_create_child(kobj, "bonding");
+    for attr in BONDING_ATTRS {
+        let bond_name = String::from(name);
+        let attr_name = *attr;
+        kobject_add_writable_attr(
+            &bonding,
+            attr_name,
+            move || {
+                BONDING_ATTR_HOOKS
+                    .lock()
+                    .as_ref()
+                    .and_then(|hooks| (hooks.show)(&bond_name, attr_name))
+                    .unwrap_or_default()
+            },
+            {
+                let bond_name = String::from(name);
+                move |buf: &[u8]| {
+                    let hooks = BONDING_ATTR_HOOKS.lock();
+                    let hooks = hooks.as_ref().ok_or(crate::FsError::NoDevice)?;
+                    (hooks.store)(&bond_name, attr_name, buf).map_err(|errno| match errno {
+                        19 => crate::FsError::NoDevice,
+                        16 => crate::FsError::Busy,
+                        95 => crate::FsError::Unsupported,
+                        _ => crate::FsError::InvalidData,
+                    })
+                }
+            },
+        );
     }
 }
 
@@ -2705,6 +3055,7 @@ fn publish_net_iface_entry(
         ),
     };
     class_net.add_symlink(name_owned.clone(), class_target);
+    publish_bonding_attrs(&kobj, &name_owned);
 
     if info.is_wireless {
         let class_ieee80211 = {
@@ -3061,6 +3412,51 @@ fn fmt_cap_bitmap(words: &[u64]) -> alloc::string::String {
     s
 }
 
+/// udev's `input_id`: a sensor by its property, or by three axes and no key.
+fn is_accelerometer(caps: &narf_input::evdev::DeviceCaps) -> bool {
+    use narf_input::{abs, evdev::prop};
+    let has_keys = caps.evbit & (1 << (narf_input::evdev::EventType::Key as u16)) != 0;
+    let axes = [abs::ABS_X, abs::ABS_Y, abs::ABS_Z];
+    caps.has_prop(prop::ACCELEROMETER)
+        || (!has_keys && axes.iter().all(|axis| caps.absbit.get(*axis)))
+}
+
+/// udev's `input_id` on a device without mouse buttons: joystick or gamepad
+/// buttons and axes beyond X, Y and Z make a joystick (pedals have no
+/// button), unless there is but one of them, the device is a sensor, a
+/// tablet or a touch device, or it is a keyboard that declares every key
+/// there is.
+pub(crate) fn is_joystick(caps: &narf_input::evdev::DeviceCaps) -> bool {
+    use narf_input::{abs, btn, evdev::prop};
+    /// LEFTCTRL, CAPSLOCK, NUMLOCK, INSERT, MUTE, CALC, FILE, MAIL,
+    /// PLAYPAUSE and BRIGHTNESSDOWN.
+    const WELL_KNOWN_KEYBOARD_KEYS: [u16; 10] = [29, 58, 69, 110, 113, 140, 144, 155, 164, 224];
+    let keyboard_keys = WELL_KNOWN_KEYBOARD_KEYS
+        .iter()
+        .filter(|key| caps.keybit.get(**key))
+        .count();
+    // Joystick and gamepad buttons, BTN_DPAD_* and BTN_TRIGGER_HAPPY1 to 40.
+    let buttons = (btn::BTN_TRIGGER..btn::BTN_TOOL_PEN)
+        .chain(0x220..=0x223)
+        .chain(0x2c0..=0x2e7)
+        .filter(|button| caps.keybit.get(*button))
+        .count();
+    // ABS_RX to ABS_PRESSURE, that is beyond X, Y and Z.
+    let axes = (3..0x18).filter(|axis| caps.absbit.get(*axis)).count();
+    let pointer = caps.absbit.get(abs::ABS_X)
+        && caps.absbit.get(abs::ABS_Y)
+        && (caps.has_prop(prop::DIRECT)
+            || [
+                btn::BTN_STYLUS,
+                btn::BTN_TOOL_PEN,
+                btn::BTN_TOOL_FINGER,
+                btn::BTN_TOUCH,
+            ]
+            .iter()
+            .any(|tool| caps.keybit.get(*tool)));
+    !is_accelerometer(caps) && !pointer && keyboard_keys < 4 && buttons + axes >= 2
+}
+
 /// Build the `EV=`/`KEY=`/`REL=`/`ABS=` uevent lines a device's capability
 /// set contributes. udev (libudev/libudev-zero, replacing the kernel's
 /// `60-input-id` builtin) reads these to set `ID_INPUT*` — without them
@@ -3081,6 +3477,9 @@ pub(crate) fn evdev_caps_uevent(caps: &narf_input::evdev::DeviceCaps) -> alloc::
     if has_abs {
         s.push_str(&format!("ABS={}\n", fmt_cap_bitmap(&caps.absbit.words)));
     }
+    if caps.evbit & (1 << (EventType::Ff as u16)) != 0 {
+        s.push_str(&format!("FF={}\n", fmt_cap_bitmap(&caps.ffbit.words)));
+    }
     // ID_INPUT* properties. On real Linux these are added by udev's
     // `input_id` builtin (reading the same capability bitmaps) and are
     // what libinput keys on to accept + classify a device. NARF has no
@@ -3100,14 +3499,28 @@ pub(crate) fn evdev_caps_uevent(caps: &narf_input::evdev::DeviceCaps) -> alloc::
     // ABS axes (the heuristic below would call it a mouse or a
     // touchscreen); a DIRECT device with a tool key is a tablet, and
     // with BTN_TOUCH a touchscreen.
+    if is_accelerometer(caps) {
+        s.push_str("ID_INPUT_ACCELEROMETER=1\n");
+        return s;
+    }
     {
         use narf_input::evdev::{key, prop};
         if caps.has_prop(prop::BUTTONPAD) {
             s.push_str("ID_INPUT_TOUCHPAD=1\n");
             return s;
         }
-        if caps.has_prop(prop::DIRECT) && caps.keybit.get(key::BTN_TOOL_PEN) {
+        // udev's `input_id`: with X and Y, a pen or a stylus button makes a
+        // tablet and a finger off the screen a touchpad.
+        let has_position =
+            caps.absbit.get(narf_input::abs::ABS_X) && caps.absbit.get(narf_input::abs::ABS_Y);
+        let is_direct = caps.has_prop(prop::DIRECT);
+        let has_pen = caps.keybit.get(key::BTN_TOOL_PEN) || caps.keybit.get(key::BTN_STYLUS);
+        if has_pen && (has_position || is_direct) {
             s.push_str("ID_INPUT_TABLET=1\n");
+            return s;
+        }
+        if has_position && caps.keybit.get(key::BTN_TOOL_FINGER) && !is_direct {
+            s.push_str("ID_INPUT_TOUCHPAD=1\n");
             return s;
         }
         if caps.has_prop(prop::DIRECT) && caps.keybit.get(key::BTN_TOUCH) {
@@ -3127,6 +3540,8 @@ pub(crate) fn evdev_caps_uevent(caps: &narf_input::evdev::DeviceCaps) -> alloc::
         // position. Tagging it TOUCHSCREEN instead would route it through
         // touch handling and starve apps of pointer/click events.
         s.push_str("ID_INPUT_MOUSE=1\n");
+    } else if is_joystick(caps) {
+        s.push_str("ID_INPUT_JOYSTICK=1\n");
     } else if has_abs {
         s.push_str("ID_INPUT_TOUCHSCREEN=1\n");
     } else if has_key {
@@ -3141,6 +3556,7 @@ static INPUT_PUBLICATION: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 pub fn populate_input_class() {
     class_register("input");
+    publish_mice();
     narf_input::evdev::ROUTER.set_device_change_hook(input_device_changed);
     for id in narf_input::evdev::ROUTER.device_ids() {
         publish_input_device(id, false);
@@ -3158,11 +3574,57 @@ fn input_device_changed(
     }
 }
 
+/// A `/dev/input` node beside `eventN` as a device of its own under
+/// `parent`, `devpath` being where that is below `/sys/devices`.
+fn publish_legacy_input_node(
+    parent: &Arc<Kobject>,
+    devpath: &str,
+    node: crate::devfs_input::legacy::LegacyNode,
+) -> Arc<Kobject> {
+    let (name, minor) = (node.name(), node.minor());
+    let kobj = Kobject::new_child(parent.clone(), name.clone());
+    kobject_add_attr(&kobj, "dev", move || format!("13:{minor}\n"));
+    let uevent = format!("MAJOR=13\nMINOR={minor}\nDEVNAME=input/{name}\n");
+    let weak = alloc::sync::Arc::downgrade(&kobj);
+    kobject_add_writable_attr(
+        &kobj,
+        "uevent",
+        move || uevent.clone(),
+        move |data: &[u8]| {
+            if let Some(k) = weak.upgrade() {
+                kobject_emit_uevent_from_write(&k, data);
+            }
+            Ok(())
+        },
+    );
+    // From /sys/devices/<devpath>/<name>.
+    let up = "../".repeat(devpath.split('/').count() + 2);
+    kobj.add_symlink("subsystem", format!("{up}class/input"));
+    class_register("input").add_symlink(name.clone(), format!("../../devices/{devpath}/{name}"));
+    let dev_dir = get_or_create_child(&get_root(), "dev");
+    get_or_create_child(&dev_dir, "char").add_symlink(
+        format!("13:{minor}"),
+        format!("../../devices/{devpath}/{name}"),
+    );
+    kobj
+}
+
+/// `/sys/devices/virtual/input/mice`, which is there without any device.
+fn publish_mice() {
+    let devices = get_or_create_child(&get_root(), "devices");
+    let virtual_devices = get_or_create_child(&devices, "virtual");
+    let input = get_or_create_child(&virtual_devices, "input");
+    let mice = crate::devfs_input::legacy::LegacyNode::Mice;
+    if input.get_child(&mice.name()).is_none() {
+        publish_legacy_input_node(&input, "virtual/input", mice);
+    }
+}
+
 fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
     let _publication = INPUT_PUBLICATION.lock();
-    if narf_input::evdev::ROUTER.caps(id).is_none() {
+    let Some(device) = narf_input::evdev::ROUTER.node(id) else {
         return;
-    }
+    };
     let class_input = class_register("input");
     let root = get_root();
     // Mirror Linux's /sys/devices/.../inputN/eventN topology. This is
@@ -3401,9 +3863,23 @@ fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
         format!("13:{}", minor),
         format!("../../devices/platform/narf-input/input{}/event{}", n, n),
     );
+
+    // ── …/inputN/{mouseN,jsN}, for a device that has them ──
+    let devpath = format!("platform/narf-input/input{n}");
+    let legacy: Vec<_> = crate::devfs_input::legacy::LegacyNode::of(&device)
+        .map(|node| {
+            let kobj = publish_legacy_input_node(&inputn, &devpath, node);
+            // `device_add_class_symlinks`.
+            kobj.add_symlink("device", format!("../../input{n}"));
+            kobj
+        })
+        .collect();
     if emit {
         kobject_emit_uevent(&inputn, UeventAction::Add);
         kobject_emit_uevent(&eventn, UeventAction::Add);
+        for node in &legacy {
+            kobject_emit_uevent(node, UeventAction::Add);
+        }
     }
 }
 
@@ -3421,6 +3897,26 @@ fn unpublish_input_device(id: narf_input::evdev::DeviceId) {
     let Some(inputn) = parent.get_child(&format!("input{}", n)) else {
         return;
     };
+    let class = root
+        .get_child("class")
+        .and_then(|class| class.get_child("input"));
+    let chars = root.get_child("dev").and_then(|dev| dev.get_child("char"));
+    // The names are still the device's: they are freed after this.
+    for name in inputn.child_names() {
+        let Some(node) = crate::devfs_input::legacy::LegacyNode::parse(&name) else {
+            continue;
+        };
+        if let Some(kobj) = inputn.get_child(&name) {
+            kobject_emit_uevent(&kobj, UeventAction::Remove);
+        }
+        inputn.remove_child(&name);
+        if let Some(class) = &class {
+            class.remove_symlink(&name);
+        }
+        if let Some(chars) = &chars {
+            chars.remove_symlink(&format!("13:{}", node.minor()));
+        }
+    }
     if let Some(eventn) = inputn.get_child(&format!("event{}", n)) {
         kobject_emit_uevent(&eventn, UeventAction::Remove);
     }
@@ -3428,14 +3924,11 @@ fn unpublish_input_device(id: narf_input::evdev::DeviceId) {
     // Children retain their parent. Break the reverse edge so detached
     // devices are reclaimed after their last open sysfs reference closes.
     inputn.remove_child(&format!("event{}", n));
-    if let Some(class) = root
-        .get_child("class")
-        .and_then(|class| class.get_child("input"))
-    {
+    if let Some(class) = &class {
         class.remove_symlink(&format!("event{}", n));
         class.remove_symlink(&format!("input{}", n));
     }
-    if let Some(chars) = root.get_child("dev").and_then(|dev| dev.get_child("char")) {
+    if let Some(chars) = &chars {
         chars.remove_symlink(&format!("13:{}", 64 + n));
     }
     parent.remove_child(&format!("input{}", n));
@@ -3445,6 +3938,10 @@ fn unpublish_input_device(id: narf_input::evdev::DeviceId) {
 ///
 /// Entries:
 /// - `uevent_seqnum`              — current netlink uevent sequence number.
+/// - `sections/{.text,.data,.bss}` — kernel image section starts at
+///   0400 (Linux `kernel/ksysfs.c` `__ATTR_RO_MODE(..., 0400)`): the
+///   addresses defeat KASLR, so only root may open them, unlike the
+///   0444 default every other attr here gets.
 /// - `mm/transparent_hugepage/enabled` — THP policy string; NARF has no THP,
 ///   so the active value is always `[never]`. redis probes this at startup to
 ///   issue its THP warning; jemalloc reads it to tune huge-page hinting.
@@ -3457,13 +3954,345 @@ pub fn populate_kernel_dir() {
     let root = get_root();
     let kernel = get_or_create_child(&root, "kernel");
     kobject_add_attr(&kernel, "uevent_seqnum", crate::uevent::gen_uevent_seqnum);
+    let sections = get_or_create_child(&kernel, "sections");
+    for (name, addr) in narf_observability::kallsyms::section_addresses() {
+        kobject_add_attr_mode(&sections, name, 0o400, move || format!("0x{:016x}\n", addr));
+    }
     kobject_add_bin_attr(&kernel, "notes", Arc::new(kernel_notes_read));
     ksysfs::populate(&kernel);
+
+    populate_tracing_dir(&kernel);
 
     let mm = get_or_create_child(&kernel, "mm");
     populate_thp_dir(&mm);
     hugetlb::populate(&mm);
     ksm::populate(&mm);
+    domain_slab::populate(&mm);
+}
+
+/// `/sys/kernel/tracing` (tracefs projection, #4099): the
+/// discovery surface `perf list` / `perf trace` read first.
+/// Dynamic kprobe/uprobe definitions create live registry events
+/// projected under `events/<system>/<event>/{id,format,enable}`
+/// and listed in `available_events`; `set_event` validates names
+/// against the registry. No static tracepoints are advertised —
+/// inventing `sched:sched_switch` would claim an event that never
+/// fires; the only tracer is `nop`. Created probes are placed in
+/// the armed-probe table keyed by target symbol/path;
+/// `trace_probe_hit` records hits for enabled events and
+/// `trace_pipe` streams them (`perf trace` surface).
+fn populate_tracing_dir(kernel: &Arc<Kobject>) {
+    let tracing = get_or_create_child(kernel, "tracing");
+    kobject_add_attr(&tracing, "available_events", trace_available_events);
+    kobject_add_attr(&tracing, "available_tracers", || "nop\n".to_string());
+    kobject_add_attr(&tracing, "trace_pipe", trace_pipe_show);
+    kobject_add_writable_attr(
+        &tracing,
+        "tracing_on",
+        || {
+            if TRACE_ON.load(Ordering::Relaxed) {
+                "1\n".to_string()
+            } else {
+                "0\n".to_string()
+            }
+        },
+        |data: &[u8]| {
+            let text = core::str::from_utf8(data).map_err(|_| crate::FsError::InvalidData)?;
+            TRACE_ON.store(text.trim() != "0", Ordering::Relaxed);
+            Ok(())
+        },
+    );
+    kobject_add_attr(&tracing, "current_tracer", || "nop\n".to_string());
+    kobject_add_writable_attr(
+        &tracing,
+        "set_event",
+        trace_set_event_show,
+        trace_set_event_store,
+    );
+    let events = get_or_create_child(&tracing, "events");
+    // Project every registered dynamic event (kprobe/uprobe
+    // definitions created through the files below).
+    for event in trace_registry_snapshot() {
+        project_trace_event(&events, &event);
+    }
+    // Dynamic-event definition files (`trace_kprobe.c` /
+    // `trace_uprobe.c` / `trace_events.c`): a definition write
+    // creates the event (registry + `events/<group>/<name>/`
+    // projection + id for perf), `-:name` deletes it, and the
+    // empty write clears all definitions of that kind, as Linux.
+    // Placement arms the probe in the target table below.
+    kobject_add_writable_attr(
+        &tracing,
+        "dynamic_events",
+        || trace_definitions_show(None),
+        |data: &[u8]| trace_definitions_store(data, None),
+    );
+    kobject_add_writable_attr(
+        &tracing,
+        "kprobe_events",
+        || trace_definitions_show(Some(false)),
+        |data: &[u8]| trace_definitions_store(data, Some(false)),
+    );
+    kobject_add_writable_attr(
+        &tracing,
+        "uprobe_events",
+        || trace_definitions_show(Some(true)),
+        |data: &[u8]| trace_definitions_store(data, Some(true)),
+    );
+}
+
+/// One live tracefs event (dynamic kprobe/uprobe definition).
+#[derive(Clone, Debug)]
+pub struct TraceRegistryEvent {
+    pub system: String,
+    pub name: String,
+    pub id: u32,
+    pub definition: String,
+    pub uprobe: bool,
+    pub enabled: bool,
+}
+
+static TRACE_REGISTRY: IrqSafeSpinLock<Vec<TraceRegistryEvent>> = IrqSafeSpinLock::new(Vec::new());
+static TRACE_NEXT_ID: AtomicU32 = AtomicU32::new(1);
+static TRACE_SET_EVENT: IrqSafeSpinLock<Vec<String>> = IrqSafeSpinLock::new(Vec::new());
+static TRACE_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// Armed probes: (target symbol/path, event id, hit count).
+static TRACE_PROBES: IrqSafeSpinLock<Vec<(String, u32, u64)>> = IrqSafeSpinLock::new(Vec::new());
+/// Recent hit lines for `trace_pipe`.
+static TRACE_PIPE: IrqSafeSpinLock<Vec<String>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Place (arm) a probe on `target` for event `id`.
+pub fn trace_probe_arm(target: &str, id: u32) {
+    let mut probes = TRACE_PROBES.lock();
+    if let Some(entry) = probes.iter_mut().find(|(t, i, _)| t == target && *i == id) {
+        let _ = entry;
+        return;
+    }
+    probes.push((String::from(target), id, 0));
+}
+
+/// Record a probe hit: bumps the counter and, when the event is
+/// enabled and tracing is on, appends a `trace_pipe` line.
+/// Returns the event id hit, if any probe is armed on `target`.
+pub fn trace_probe_hit(target: &str) -> Option<u32> {
+    let id = {
+        let mut probes = TRACE_PROBES.lock();
+        let entry = probes.iter_mut().find(|(t, _, _)| t == target)?;
+        entry.2 = entry.2.saturating_add(1);
+        entry.1
+    };
+    if TRACE_ON.load(Ordering::Relaxed) {
+        let enabled = TRACE_REGISTRY
+            .lock()
+            .iter()
+            .any(|e| e.id == id && e.enabled);
+        if enabled {
+            let mut pipe = TRACE_PIPE.lock();
+            if pipe.len() >= 1024 {
+                pipe.remove(0);
+            }
+            pipe.push(alloc::format!("probe {target} id={id}\n"));
+        }
+    }
+    Some(id)
+}
+
+fn trace_pipe_show() -> String {
+    let mut pipe = TRACE_PIPE.lock();
+    let out = pipe.concat();
+    pipe.clear();
+    out
+}
+
+/// Snapshot of the live trace event registry.
+pub fn trace_registry_snapshot() -> Vec<TraceRegistryEvent> {
+    TRACE_REGISTRY.lock().clone()
+}
+
+/// Look up a live event by `system:name` (or bare name).
+pub fn trace_registry_lookup(spec: &str) -> Option<u32> {
+    let registry = TRACE_REGISTRY.lock();
+    let defs: Vec<TraceEventDef> = registry
+        .iter()
+        .map(|e| TraceEventDef {
+            system: Box::leak(e.system.clone().into_boxed_str()),
+            name: Box::leak(e.name.clone().into_boxed_str()),
+            id: e.id,
+        })
+        .collect();
+    match trace_event_lookup(&defs, spec) {
+        TraceEventLookup::Found(id) => Some(id),
+        _ => None,
+    }
+}
+
+fn trace_available_events() -> String {
+    let mut out = String::new();
+    for event in trace_registry_snapshot() {
+        out.push_str(&alloc::format!("{}:{}\n", event.system, event.name));
+    }
+    out
+}
+
+fn trace_set_event_show() -> String {
+    let mut out = String::new();
+    for spec in TRACE_SET_EVENT.lock().iter() {
+        out.push_str(spec);
+        out.push('\n');
+    }
+    out
+}
+
+fn trace_set_event_store(data: &[u8]) -> Result<(), crate::FsError> {
+    let text = core::str::from_utf8(data).map_err(|_| crate::FsError::InvalidData)?;
+    let mut specs = Vec::new();
+    for token in text.split_whitespace() {
+        // `!system:event` removes; a bare spec must name a live event.
+        let spec = token.strip_prefix('!').unwrap_or(token);
+        if trace_registry_lookup(spec).is_none() {
+            return Err(crate::FsError::InvalidData);
+        }
+        if !token.starts_with('!') {
+            specs.push(String::from(spec));
+        }
+    }
+    *TRACE_SET_EVENT.lock() = specs;
+    Ok(())
+}
+
+fn trace_definitions_show(uprobe: Option<bool>) -> String {
+    let mut out = String::new();
+    for event in trace_registry_snapshot() {
+        if uprobe.is_none_or(|u| u == event.uprobe) {
+            out.push_str(&event.definition);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn trace_definitions_store(data: &[u8], uprobe: Option<bool>) -> Result<(), crate::FsError> {
+    let text = core::str::from_utf8(data).map_err(|_| crate::FsError::InvalidData)?;
+    if text.trim().is_empty() {
+        // Truncate: clear definitions of this kind.
+        TRACE_REGISTRY
+            .lock()
+            .retain(|e| uprobe.is_some_and(|u| u != e.uprobe));
+        return Ok(());
+    }
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("-:") {
+            let mut registry = TRACE_REGISTRY.lock();
+            let before = registry.len();
+            registry.retain(|e| e.name != name);
+            if registry.len() == before {
+                return Err(crate::FsError::InvalidData);
+            }
+            continue;
+        }
+        // dynamic_events accepts both forms; a leading `/` target
+        // is a uprobe path.
+        let is_uprobe = uprobe.unwrap_or_else(|| {
+            line.split_whitespace()
+                .nth(1)
+                .is_some_and(|t| t.starts_with('/'))
+        });
+        let def = crate::dynamic_events::parse_definition(line, is_uprobe)
+            .map_err(|_| crate::FsError::InvalidData)?;
+        let system = if def.group.is_empty() {
+            String::from(if is_uprobe { "uprobes" } else { "kprobes" })
+        } else {
+            def.group.clone()
+        };
+        let name = if def.event.is_empty() {
+            // Linux auto-names from the target symbol.
+            def.target
+                .rsplit('/')
+                .next()
+                .unwrap_or("probe")
+                .replace(['.', '-'], "_")
+        } else {
+            def.event.clone()
+        };
+        if !trace_event_name_valid(&system) || !trace_event_name_valid(&name) {
+            return Err(crate::FsError::InvalidData);
+        }
+        let mut registry = TRACE_REGISTRY.lock();
+        if registry
+            .iter()
+            .any(|e| e.system == system && e.name == name)
+        {
+            return Err(crate::FsError::InvalidData);
+        }
+        let id = TRACE_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        registry.push(TraceRegistryEvent {
+            system,
+            name,
+            id,
+            definition: String::from(line),
+            uprobe: is_uprobe,
+            enabled: false,
+        });
+        drop(registry);
+        trace_probe_arm(&def.target, id);
+    }
+    // Re-project so new events appear under events/.
+    if let Some(kernel) = get_root().get_child("kernel") {
+        if let Some(tracing) = kernel.get_child("tracing") {
+            let events = get_or_create_child(&tracing, "events");
+            for event in trace_registry_snapshot() {
+                project_trace_event(&events, &event);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn project_trace_event(events: &Arc<Kobject>, event: &TraceRegistryEvent) {
+    let system = get_or_create_child(events, &event.system);
+    let dir = get_or_create_child(&system, &event.name);
+    let id = event.id;
+    kobject_add_attr(&dir, "id", move || alloc::format!("{id}\n"));
+    let (sys, name) = (event.system.clone(), event.name.clone());
+    kobject_add_attr(&dir, "format", move || {
+        alloc::format!(
+            "name: {name}\nID: {id}\nformat:\n\tfield:unsigned short common_type;\toffset:0;\tsize:2;\tsigned:0;\n\tfield:unsigned char common_flags;\toffset:2;\tsize:1;\tsigned:0;\n\tfield:unsigned char common_preempt_count;\toffset:3;\tsize:1;\tsigned:0;\n\tfield:int common_pid;\toffset:4;\tsize:4;\tsigned:1;\n\nprint fmt: \"{sys}:{name}\"\n"
+        )
+    });
+    let (sys2, name2) = (event.system.clone(), event.name.clone());
+    let (sys3, name3) = (event.system.clone(), event.name.clone());
+    kobject_add_writable_attr(
+        &dir,
+        "enable",
+        move || {
+            let enabled = TRACE_REGISTRY
+                .lock()
+                .iter()
+                .any(|e| e.system == sys2 && e.name == name2 && e.enabled);
+            String::from(if enabled { "1\n" } else { "0\n" })
+        },
+        move |data: &[u8]| {
+            let text = core::str::from_utf8(data).map_err(|_| crate::FsError::InvalidData)?;
+            match trace_enable_write_verdict(text) {
+                TraceEnableWrite::Enable | TraceEnableWrite::Disable => {
+                    let on = matches!(trace_enable_write_verdict(text), TraceEnableWrite::Enable);
+                    if let Some(e) = TRACE_REGISTRY
+                        .lock()
+                        .iter_mut()
+                        .find(|e| e.system == sys3 && e.name == name3)
+                    {
+                        e.enabled = on;
+                    }
+                    Ok(())
+                }
+                _ => Err(crate::FsError::InvalidData),
+            }
+        },
+    );
 }
 
 // ── /sys/kernel/mm/transparent_hugepage ─────────────────────────────
@@ -3782,13 +4611,24 @@ pub fn populate_numa_nodes() {
         format!("{:x}\n", narf_memory::MEMORY_BLOCK_SIZE)
     });
 
-    // Online membership is live: allocator hotplug updates are immediately
-    // visible without rebuilding sysfs. All architectural slots are possible.
+    // Online membership is live: allocator hotplug updates are
+    // immediately visible without rebuilding sysfs. `possible`
+    // (Linux `node_states[N_POSSIBLE]`) is the set firmware made
+    // present — online memory nodes plus CPU-only domains — not
+    // every architectural slot: reporting `0-{MAX-1}` made
+    // numactl/libnuma probe dozens of nodes that do not exist
+    // (#3705 defect 19). NARF has no separate possible set from
+    // SRAT hotplug flags yet, so present is the honest bound.
     kobject_add_attr(&node_dir, "online", numa_online_list);
     kobject_add_attr(&node_dir, "possible", || {
-        format!("0-{}\n", narf_memory::FRAME_MAX_NUMA_NODES - 1)
+        node_mask_list(numa_has_memory_mask() | numa_has_cpu_mask())
+    });
+    kobject_add_attr(&node_dir, "has_cpu", || node_mask_list(numa_has_cpu_mask()));
+    kobject_add_attr(&node_dir, "has_memory", || {
+        node_mask_list(numa_has_memory_mask())
     });
     kobject_add_attr(&node_dir, "has_normal_memory", numa_online_list);
+    kobject_add_attr(&node_dir, "has_high_memory", || "\n".to_string());
 
     let present = narf_memory::online_node_mask();
     for node in 0..narf_memory::FRAME_MAX_NUMA_NODES as u32 {
@@ -4467,6 +5307,40 @@ pub fn populate_perf_event_sources() {
     kobject_add_attr(&narf_trace, "type", || "2\n".to_string());
     let trace_format = get_or_create_child(&narf_trace, "format");
     kobject_add_attr(&trace_format, "id", || "config:0-63\n".to_string());
+
+    // Dynamic-probe PMUs (`perf probe`): Linux allocates their
+    // types dynamically; NARF pins kprobe=6, uprobe=7 above the
+    // fixed PERF_TYPE_* range. `format` mirrors trace_kprobe.c.
+    for (name, ty) in [("kprobe", "6\n"), ("uprobe", "7\n")] {
+        let pmu = get_or_create_child(&devices, name);
+        kobject_add_attr(&pmu, "type", move || String::from(ty));
+        let format = get_or_create_child(&pmu, "format");
+        kobject_add_attr(&format, "retprobe", || "config:0\n".to_string());
+        kobject_add_attr(&format, "probe", || "config1:0-63\n".to_string());
+        kobject_add_attr(&format, "offset", || "config2:0-63\n".to_string());
+        let caps = get_or_create_child(&pmu, "caps");
+        kobject_add_attr(&caps, "max_precise", || "0\n".to_string());
+    }
+    // Uncore PMU: system-wide counting (cpumask present, as perf
+    // expects of uncore), memory-controller style events. Counts
+    // come from the uncore counter registry; with no IMC driver
+    // bound they read zero rather than being unadvertised.
+    let uncore = get_or_create_child(&devices, "uncore");
+    kobject_add_attr(&uncore, "type", || "8\n".to_string());
+    kobject_add_attr(&uncore, "cpumask", || "0\n".to_string());
+    let uncore_format = get_or_create_child(&uncore, "format");
+    kobject_add_attr(&uncore_format, "event", || "config:0-7\n".to_string());
+    kobject_add_attr(&uncore_format, "umask", || "config:8-15\n".to_string());
+    let uncore_events = get_or_create_child(&uncore, "events");
+    for (name, encoding) in [
+        ("cas_count_read", "event=0x04,umask=0x03\n"),
+        ("cas_count_write", "event=0x04,umask=0x0c\n"),
+        ("clockticks", "event=0x00,umask=0x00\n"),
+    ] {
+        kobject_add_attr(&uncore_events, name, move || String::from(encoding));
+    }
+    let uncore_caps = get_or_create_child(&uncore, "caps");
+    kobject_add_attr(&uncore_caps, "max_precise", || "0\n".to_string());
 }
 
 // ── x86 core PMUs (/sys/bus/event_source/devices/{cpu,cpu_core,cpu_atom}) ──
@@ -5754,6 +6628,10 @@ fn builtin_providers() -> Vec<SysfsProvider> {
             populate: crate::hidraw::populate_hidraw_class
         },
         SysfsProvider {
+            name: "scsi_generic",
+            populate: crate::scsi_generic::populate_scsi_generic_class
+        },
+        SysfsProvider {
             name: "tty",
             populate: populate_tty_class
         },
@@ -5764,6 +6642,10 @@ fn builtin_providers() -> Vec<SysfsProvider> {
         SysfsProvider {
             name: "clocksource",
             populate: clocksource::populate
+        },
+        SysfsProvider {
+            name: "hw_random",
+            populate: hw_random::populate
         },
         SysfsProvider {
             name: "edac",
@@ -6303,6 +7185,9 @@ struct SysAttrFile {
     attr_name: &'static str,
     events: Arc<AttrEvents>,
     observed: AtomicU64,
+    /// What the last read from the start gave, of an attribute that does
+    /// something when it is read.
+    effect: IrqSafeSpinLock<String>,
 }
 
 impl SysAttrFile {
@@ -6323,7 +7208,22 @@ impl SysAttrFile {
             attr_name,
             events,
             observed: AtomicU64::new(0),
+            effect: IrqSafeSpinLock::new(String::new()),
         }
+    }
+
+    /// The attribute's text, for a read at `offset`.
+    fn show(&self, offset: u64) -> Result<String, FsError> {
+        let effect = self.kobj.read_effects.lock().get(self.attr_name).cloned();
+        let Some(effect) = effect else {
+            return self.kobj.attr_show_result(self.attr_name);
+        };
+        if offset == 0 {
+            let text = effect()?;
+            *self.effect.lock() = text.clone();
+            return Ok(text);
+        }
+        Ok(self.effect.lock().clone())
     }
 }
 
@@ -6406,7 +7306,7 @@ impl FileOps for SysAttrFile {
                 Ordering::Release,
             );
         }
-        let content = self.kobj.attr_show_result(self.attr_name);
+        let content = self.show(offset);
         Box::pin(async move {
             let content = content?;
             let bytes = content.as_bytes();
@@ -6668,6 +7568,88 @@ kernel_test_in!(
     smoke_sysfs_kernel_notes_has_gnu_build_id
 );
 
+/// #4162: `/sys/kernel/sections/{.text,.data,.bss}` exist, render the
+/// linker section starts, and are 0400 — not the 0444 default, since
+/// the addresses defeat KASLR (Linux `kernel/ksysfs.c`).
+fn smoke_sysfs_kernel_sections_root_only() -> TestResult {
+    populate_kernel_dir();
+    let Some(sections) = get_root()
+        .get_child("kernel")
+        .and_then(|k| k.get_child("sections"))
+    else {
+        return TestResult::Fail("/sys/kernel/sections missing");
+    };
+    for (name, addr) in narf_observability::kallsyms::section_addresses() {
+        if sections.attr_mode(name) != Some(0o400) {
+            return TestResult::Fail("kernel section attr is not 0400");
+        }
+        let want = format!("0x{:016x}\n", addr);
+        if sections.attr_show(name).as_deref() != Some(want.as_str()) {
+            return TestResult::Fail("kernel section attr renders the wrong address");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/sysfs", smoke_sysfs_kernel_sections_root_only);
+
+/// #4099: /sys/kernel/tracing discovery surface: dynamic
+/// definitions create registry events projected under events/,
+/// available_events lists them, set_event validates names.
+fn smoke_sysfs_tracing_projection() -> TestResult {
+    populate_kernel_dir();
+    let Some(tracing) = get_root()
+        .get_child("kernel")
+        .and_then(|k| k.get_child("tracing"))
+    else {
+        return TestResult::Fail("/sys/kernel/tracing missing");
+    };
+    if tracing.attr_show("available_tracers").as_deref() != Some("nop\n")
+        || tracing.attr_show("current_tracer").as_deref() != Some("nop\n")
+        || tracing.get_child("events").is_none()
+    {
+        return TestResult::Fail("tracing discovery attrs wrong");
+    }
+    // Unknown event names refuse; a definition creates the event.
+    if !matches!(
+        tracing.attr_store("set_event", b"sched:sched_switch\n"),
+        Some(Err(FsError::InvalidData))
+    ) {
+        return TestResult::Fail("set_event must refuse unknown events");
+    }
+    if tracing.attr_store("kprobe_events", b"p:myprobe do_sys_open\n") != Some(Ok(())) {
+        return TestResult::Fail("kprobe definition must create an event");
+    }
+    let available = tracing.attr_show("available_events").unwrap_or_default();
+    if !available.contains("kprobes:myprobe") {
+        return TestResult::Fail("available_events must list the created event");
+    }
+    let projected = tracing
+        .get_child("events")
+        .and_then(|e| e.get_child("kprobes"))
+        .and_then(|s| s.get_child("myprobe"));
+    match projected {
+        Some(dir) => {
+            if dir.attr_show("id").is_none() || dir.attr_show("format").is_none() {
+                return TestResult::Fail("projected event needs id/format");
+            }
+            if dir.attr_store("enable", b"1\n") != Some(Ok(()))
+                || dir.attr_show("enable").as_deref() != Some("1\n")
+            {
+                return TestResult::Fail("enable write must stick");
+            }
+        }
+        None => return TestResult::Fail("events/kprobes/myprobe not projected"),
+    }
+    if tracing.attr_store("set_event", b"kprobes:myprobe\n") != Some(Ok(())) {
+        return TestResult::Fail("set_event must accept a live event");
+    }
+    // Clear definitions again for later cases.
+    let _ = tracing.attr_store("kprobe_events", b"");
+    let _ = tracing.attr_store("set_event", b"\n");
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/sysfs", smoke_sysfs_tracing_projection);
+
 // ── Reset helper for tests ────────────────────────────────────────────
 
 /// Reset global sysfs state for test isolation.  NOT for production.
@@ -6692,4 +7674,261 @@ pub fn __reset_for_test() {
     BLOCK_PUBLICATION.lock().clear();
     *SYSFS_ROOT.lock() = None;
     *PROVIDERS.lock() = None;
+}
+
+/// tracefs event registry projection (#4099; Linux tracefs
+/// `events/<system>/<event>/{id,format,enable}` + `available_events`,
+/// kernel/trace/trace_events.c): `perf list`/`perf record -e
+/// sched:sched_switch` discover tracepoints by name, and an unknown
+/// tracepoint id fails open with `-ENOENT` instead of silently
+/// counting zero. The registry decision: name validation, id
+/// allocation stability, and the format-file field layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceEventDef {
+    pub system: &'static str,
+    pub name: &'static str,
+    pub id: u32,
+}
+
+/// Tracepoint system/event names are C identifiers (Linux registers
+/// them from TRACE_EVENT macros); anything else cannot be a real
+/// event and must not be projected into tracefs.
+pub fn trace_event_name_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Parse a `system:event` specifier as perf passes it. A bare event
+/// name is accepted only if it is unambiguous in the registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceEventLookup {
+    Found(u32),
+    UnknownSystem,
+    UnknownEvent,
+    Ambiguous,
+    Malformed,
+}
+
+pub fn trace_event_lookup(registry: &[TraceEventDef], spec: &str) -> TraceEventLookup {
+    match spec.split_once(':') {
+        Some((system, name)) => {
+            if !trace_event_name_valid(system) || !trace_event_name_valid(name) {
+                return TraceEventLookup::Malformed;
+            }
+            if !registry.iter().any(|e| e.system == system) {
+                return TraceEventLookup::UnknownSystem;
+            }
+            match registry
+                .iter()
+                .find(|e| e.system == system && e.name == name)
+            {
+                Some(event) => TraceEventLookup::Found(event.id),
+                None => TraceEventLookup::UnknownEvent,
+            }
+        }
+        None => {
+            if !trace_event_name_valid(spec) {
+                return TraceEventLookup::Malformed;
+            }
+            let mut found: Option<u32> = None;
+            for event in registry.iter().filter(|e| e.name == spec) {
+                if found.is_some() {
+                    return TraceEventLookup::Ambiguous;
+                }
+                found = Some(event.id);
+            }
+            match found {
+                Some(id) => TraceEventLookup::Found(id),
+                None => TraceEventLookup::UnknownEvent,
+            }
+        }
+    }
+}
+
+/// Id allocation: ids are stable once published (perf.data files
+/// embed them), never reused, and 0 is reserved. The next id is
+/// max+1; a registry with a duplicate id is corrupt.
+pub fn trace_event_next_id(registry: &[TraceEventDef]) -> Option<u32> {
+    let mut seen_max = 0u32;
+    for event in registry {
+        if event.id == 0 {
+            return None;
+        }
+        seen_max = seen_max.max(event.id);
+    }
+    // Duplicate check (registries are small; O(n^2) is fine and
+    // allocation-free).
+    for (i, a) in registry.iter().enumerate() {
+        for b in &registry[i + 1..] {
+            if a.id == b.id {
+                return None;
+            }
+        }
+    }
+    seen_max.checked_add(1)
+}
+
+/// `format` file common-field layout: every event record starts
+/// with common_type (u16, offset 0), common_flags (u8, 2),
+/// common_preempt_count (u8, 3), common_pid (s32, 4). The planner
+/// pins those offsets so the projection and the record writer agree.
+pub const TRACE_COMMON_FIELDS: &[(&str, usize, usize)] = &[
+    ("common_type", 0, 2),
+    ("common_flags", 2, 1),
+    ("common_preempt_count", 3, 1),
+    ("common_pid", 4, 4),
+];
+
+pub const TRACE_COMMON_HEADER_BYTES: usize = 8;
+
+/// Enable-file write domain: `0`, `1`, or a filter expression.
+/// Writing `1` to a system-level enable enables all its events;
+/// the verdict distinguishes the three shapes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceEnableWrite {
+    Disable,
+    Enable,
+    Filter,
+    Invalid,
+}
+
+pub fn trace_enable_write_verdict(text: &str) -> TraceEnableWrite {
+    match text.trim() {
+        "0" => TraceEnableWrite::Disable,
+        "1" => TraceEnableWrite::Enable,
+        "" => TraceEnableWrite::Invalid,
+        _ => TraceEnableWrite::Filter,
+    }
+}
+
+#[cfg(test)]
+mod wave3_tracefs_registry_tests {
+    use super::*;
+
+    const REGISTRY: &[TraceEventDef] = &[
+        TraceEventDef {
+            system: "sched",
+            name: "sched_switch",
+            id: 1,
+        },
+        TraceEventDef {
+            system: "sched",
+            name: "sched_wakeup",
+            id: 2,
+        },
+        TraceEventDef {
+            system: "irq",
+            name: "irq_handler_entry",
+            id: 3,
+        },
+    ];
+
+    #[test]
+    fn name_domain() {
+        assert!(trace_event_name_valid("sched_switch"));
+        assert!(!trace_event_name_valid("sched-switch"));
+        assert!(!trace_event_name_valid("9lives"));
+        assert!(!trace_event_name_valid(""));
+    }
+
+    #[test]
+    fn lookup_matrix() {
+        assert_eq!(
+            trace_event_lookup(REGISTRY, "sched:sched_switch"),
+            TraceEventLookup::Found(1)
+        );
+        assert_eq!(
+            trace_event_lookup(REGISTRY, "sched_wakeup"),
+            TraceEventLookup::Found(2)
+        );
+        assert_eq!(
+            trace_event_lookup(REGISTRY, "bogus:event"),
+            TraceEventLookup::UnknownSystem
+        );
+        assert_eq!(
+            trace_event_lookup(REGISTRY, "sched:bogus"),
+            TraceEventLookup::UnknownEvent
+        );
+        assert_eq!(
+            trace_event_lookup(REGISTRY, "sched:bad-name"),
+            TraceEventLookup::Malformed
+        );
+    }
+
+    #[test]
+    fn id_allocation_stability() {
+        assert_eq!(trace_event_next_id(REGISTRY), Some(4));
+        let dup = [
+            TraceEventDef {
+                system: "a",
+                name: "x",
+                id: 1,
+            },
+            TraceEventDef {
+                system: "a",
+                name: "y",
+                id: 1,
+            },
+        ];
+        assert_eq!(trace_event_next_id(&dup), None);
+    }
+
+    #[test]
+    fn common_fields_and_enable() {
+        assert_eq!(TRACE_COMMON_FIELDS[0], ("common_type", 0, 2));
+        assert_eq!(TRACE_COMMON_HEADER_BYTES, 8);
+        assert_eq!(trace_enable_write_verdict("1\n"), TraceEnableWrite::Enable);
+        assert_eq!(trace_enable_write_verdict("0"), TraceEnableWrite::Disable);
+        assert_eq!(
+            trace_enable_write_verdict("pid == 42"),
+            TraceEnableWrite::Filter
+        );
+        assert_eq!(trace_enable_write_verdict(""), TraceEnableWrite::Invalid);
+    }
+}
+
+// ── NUMA remainder admission (#3705) ────────────────────────────────
+// Linux: `possible` is the hotplug-capable set from SRAT, `present`
+// the populated subset; move_pages(2) needs CAP_SYS_NICE for another
+// process and reports per-page status; AutoNUMA migrates only on
+// sustained fault locality, never on a single hint fault.
+pub mod numa_remainder {
+    /// Present must be a subset of possible; render the honest bound
+    /// (present) until SRAT hotplug flags give a wider possible set.
+    pub fn possible_mask(present: u64, srat_hotplug: u64) -> u64 {
+        present | (srat_hotplug & present)
+    }
+
+    pub fn move_pages_admissible(same_process: bool, privileged: bool) -> Result<(), i32> {
+        if same_process || privileged {
+            Ok(())
+        } else {
+            Err(-1) // EPERM
+        }
+    }
+
+    /// AutoNUMA migration gate: migrate only when remote faults
+    /// dominate local ones by the given factor over a full scan.
+    pub fn autonuma_migrate(remote_faults: u64, local_faults: u64) -> bool {
+        remote_faults > local_faults.saturating_mul(2) && remote_faults >= 16
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn numa_rules() {
+            assert_eq!(possible_mask(0b101, 0b111), 0b101);
+            assert!(move_pages_admissible(true, false).is_ok());
+            assert_eq!(move_pages_admissible(false, false), Err(-1));
+            assert!(autonuma_migrate(100, 10));
+            assert!(!autonuma_migrate(20, 15));
+            assert!(!autonuma_migrate(3, 0));
+        }
+    }
 }

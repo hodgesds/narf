@@ -87,7 +87,11 @@ impl CprmanIo for Shared {
     fn write32(&self, off: usize, val: u32) {
         let mut inner = self.0.inner.lock();
         inner.writes.push((off, val));
-        let stored = val & !CM_PASSWORD;
+        let mut stored = val & !CM_PASSWORD;
+        if off == 0x0f0 {
+            // The generator's status bit, not a stored one.
+            stored &= !CM_BUSY;
+        }
         match inner.regs.iter_mut().find(|(o, _)| *o == off) {
             Some(slot) => slot.1 = stored,
             None => inner.regs.push((off, stored)),
@@ -267,12 +271,17 @@ fn smoke_cprman_gating() -> TestResult {
     if writes.last() != Some(&(0x070, CM_PASSWORD | 1 | CM_ENABLE | CM_GATE)) {
         return TestResult::Fail("gp0 prepare write carries password+enable+gate");
     }
-    // Unprepare waits out BUSY and clears ENABLE.
+    // Unprepare clears ENABLE and waits out BUSY. A running generator
+    // reads as busy, and the read-modify-write puts that bit back as
+    // Linux's does.
     model.inner.lock().uart_busy_reads = 3;
     p.unprepare(&[id::UART]);
     let writes = model.writes();
-    if writes.last() != Some(&(0x0f0, CM_PASSWORD | 6 | CM_GATE | CM_FRAC)) {
+    if writes.last() != Some(&(0x0f0, CM_PASSWORD | 6 | CM_BUSY | CM_GATE | CM_FRAC)) {
         return TestResult::Fail("uart unprepare clears enable only");
+    }
+    if model.inner.lock().uart_busy_reads != 0 {
+        return TestResult::Fail("uart unprepare did not wait out BUSY");
     }
     // Critical clocks are never gated off: VPU and GP1
     // unprepare write nothing.

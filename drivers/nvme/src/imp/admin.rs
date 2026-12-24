@@ -72,6 +72,7 @@ pub const LID_FW_SLOT: u8 = 0x03;
 pub const LID_CHANGED_NAMESPACE_LIST: u8 = 0x04;
 pub const LID_COMMANDS_SUPPORTED_AND_EFFECTS: u8 = 0x05;
 pub const LID_DEVICE_SELF_TEST: u8 = 0x06;
+pub const LID_ANA: u8 = 0x0C;
 pub const LID_TELEMETRY_HOST_INITIATED: u8 = 0x07;
 pub const LID_TELEMETRY_CONTROLLER_INITIATED: u8 = 0x08;
 pub const LID_SANITIZE_STATUS: u8 = 0x81;
@@ -360,6 +361,142 @@ pub fn get_smart_log(cid: u16, prp1: u64) -> AdminSqe {
     get_log_page(cid, 0xFFFF_FFFF, LID_SMART_HEALTH, 127, prp1, 0)
 }
 
+/// ANA state of one group (Asymmetric Namespace Access log page,
+/// LID 0x0C, descriptor byte 16). Values match Linux
+/// `include/linux/nvme.h` (`NVME_ANA_*`); anything else is reserved
+/// and kept raw rather than guessed at.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AnaState {
+    /// 1: optimized — the preferred path for this group.
+    Optimized,
+    /// 2: non-optimized — accessible, but not preferred.
+    NonOptimized,
+    /// 3: inaccessible — no I/O through this controller.
+    Inaccessible,
+    /// 4: persistent loss — inaccessible, and not expected back
+    /// without administrative action.
+    PersistentLoss,
+    /// 5: change — the group is transitioning; re-read the log.
+    Change,
+    /// Reserved state value, reported verbatim.
+    Reserved(u8),
+}
+
+impl AnaState {
+    /// Whether I/O may be routed through a path in this state
+    /// (Linux `nvme_ana_state_is_live`-equivalent for routing:
+    /// optimized and non-optimized only).
+    pub fn is_accessible(self) -> bool {
+        matches!(self, Self::Optimized | Self::NonOptimized)
+    }
+}
+
+/// One ANA group descriptor: the namespaces sharing an access state
+/// through this controller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnaGroup {
+    /// ANA Group ID (ANAGRPID).
+    pub group_id: u32,
+    /// This group's change count.
+    pub change_count: u64,
+    /// Access state through this controller.
+    pub state: AnaState,
+    /// NSIDs in the group, in log order.
+    pub nsids: Vec<u32>,
+}
+
+/// Decoded Asymmetric Namespace Access log page (LID 0x0C).
+/// Layout matches Linux `struct nvme_ana_rsp_hdr` +
+/// `struct nvme_ana_group_desc` (include/linux/nvme.h): a 16-byte
+/// header (le64 change count, le16 group count, 6 reserved), then
+/// per group a 32-byte descriptor (le32 group id, le32 namespace
+/// count, le64 change count, state byte, 15 reserved) followed by
+/// that many le32 NSIDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnaLog {
+    /// Log-level change count; a host caches the log and re-reads
+    /// when an ANA-change AER arrives, comparing this first.
+    pub change_count: u64,
+    /// Groups in log order.
+    pub groups: Vec<AnaGroup>,
+}
+
+impl AnaLog {
+    /// Decode a whole log buffer. `None` on any truncation — a
+    /// short buffer must not read as "no groups" or drop a group's
+    /// tail namespaces, either of which would misroute I/O once
+    /// multipath consumes this (#3752).
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < 16 {
+            return None;
+        }
+        let le16 = |o: usize| u16::from_le_bytes([buf[o], buf[o + 1]]);
+        let le32 = |o: usize| u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+        let le64 = |o: usize| {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&buf[o..o + 8]);
+            u64::from_le_bytes(b)
+        };
+        let change_count = le64(0);
+        let ngrps = usize::from(le16(8));
+        let mut groups = Vec::new();
+        let mut off = 16usize;
+        for _ in 0..ngrps {
+            if off.checked_add(32)? > buf.len() {
+                return None;
+            }
+            let group_id = le32(off);
+            let nnsids = le32(off + 4) as usize;
+            let group_change_count = le64(off + 8);
+            let state = match buf[off + 16] {
+                1 => AnaState::Optimized,
+                2 => AnaState::NonOptimized,
+                3 => AnaState::Inaccessible,
+                4 => AnaState::PersistentLoss,
+                5 => AnaState::Change,
+                other => AnaState::Reserved(other),
+            };
+            let nsids_off = off + 32;
+            let nsids_end = nsids_off.checked_add(nnsids.checked_mul(4)?)?;
+            if nsids_end > buf.len() {
+                return None;
+            }
+            let mut nsids = Vec::with_capacity(nnsids);
+            for i in 0..nnsids {
+                nsids.push(le32(nsids_off + i * 4));
+            }
+            groups.push(AnaGroup {
+                group_id,
+                change_count: group_change_count,
+                state,
+                nsids,
+            });
+            off = nsids_end;
+        }
+        Some(Self {
+            change_count,
+            groups,
+        })
+    }
+
+    /// The group (and its state through this controller) owning
+    /// `nsid`, if the log lists it.
+    pub fn group_for_nsid(&self, nsid: u32) -> Option<&AnaGroup> {
+        self.groups.iter().find(|g| g.nsids.contains(&nsid))
+    }
+}
+
+/// Convenience: ANA log (LID 0x0C) for the controller. `numd` is
+/// "number of dwords - 1" for the caller's buffer, as
+/// [`get_log_page`]; Linux sizes it from ANAGRPMAX/NN at identify
+/// (`nvme_mpath_init_identify`). Decode with [`AnaLog::decode`].
+/// Multipath routing over the result stays the #3752 remainder;
+/// this is the log read it will consume, gated on
+/// `IdentifyControllerData::supports_ana`.
+pub fn get_ana_log(cid: u16, prp1: u64, numd: u32) -> AdminSqe {
+    get_log_page(cid, 0xFFFF_FFFF, LID_ANA, numd, prp1, 0)
+}
+
 /// Convenience: Sanitize Status log (LID 0x81) for the
 /// controller, 512-byte payload (`numd = 127`). Decode with
 /// [`SanitizeStatusLog::decode`]. Issuing sanitize itself stays
@@ -367,6 +504,126 @@ pub fn get_smart_log(cid: u16, prp1: u64) -> AdminSqe {
 /// 3); this is the status read that slice will poll.
 pub fn get_sanitize_status_log(cid: u16, prp1: u64) -> AdminSqe {
     get_log_page(cid, 0xFFFF_FFFF, LID_SANITIZE_STATUS, 127, prp1, 0)
+}
+
+/// One Sanitize action (§5.21 SANACT), as a type so a plan cannot
+/// carry a reserved action code.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SanitizeAction {
+    ExitFailureMode,
+    BlockErase,
+    Overwrite,
+    CryptoErase,
+}
+
+impl SanitizeAction {
+    pub fn sanact(self) -> u8 {
+        match self {
+            Self::ExitFailureMode => SANACT_EXIT_FAILURE_MODE,
+            Self::BlockErase => SANACT_BLOCK_ERASE,
+            Self::Overwrite => SANACT_OVERWRITE,
+            Self::CryptoErase => SANACT_CRYPTO_ERASE,
+        }
+    }
+
+    /// The SANICAP bit advertising this action (bits 2..0: crypto,
+    /// block, overwrite). Exit Failure Mode has no capability bit:
+    /// it is available exactly when a failure mode exists to exit.
+    fn sanicap_bit(self) -> Option<u32> {
+        match self {
+            Self::ExitFailureMode => None,
+            Self::CryptoErase => Some(1 << 0),
+            Self::BlockErase => Some(1 << 1),
+            Self::Overwrite => Some(1 << 2),
+        }
+    }
+}
+
+/// Why a sanitize plan was refused before any command was built.
+/// Each is a state the execute slice must surface, not paper over
+/// by issuing the command and letting the controller fail it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SanitizeRefusal {
+    /// SANICAP does not advertise the requested action.
+    UnsupportedAction,
+    /// A sanitize is already in progress; poll the status log.
+    InProgress,
+    /// The last sanitize failed: only Exit Failure Mode may run.
+    FailureMode,
+    /// Exit Failure Mode requested with no failure to exit.
+    NotInFailureMode,
+    /// The status log reported a reserved SSTAT value.
+    ReservedStatus,
+}
+
+/// A validated Sanitize command plus the controller's own time
+/// estimate for it, when the status log reported one.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SanitizePlan {
+    pub sqe: AdminSqe,
+    /// Estimated seconds from the status log's ET* fields; `None`
+    /// when the controller reported 0 or 0xFFFF_FFFF (no estimate).
+    pub estimate_s: Option<u32>,
+}
+
+/// Gate and build a Sanitize command (#3752 remainder 3, the pure
+/// half): the action must be SANICAP-advertised, no sanitize may
+/// be in progress, a failed sanitize must be exited before any
+/// other action, and Exit Failure Mode is refused without a
+/// failure. `no_deallocate` sets CDW10 bit 9 (ND: do not
+/// deallocate LBAs after the sanitize). Quiesce/execute/sysfs
+/// wiring stays the remainder; this is what it will call, so the
+/// destructive command can only be built through the gate.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_sanitize(
+    cid: u16,
+    id: &IdentifyControllerData,
+    status: &SanitizeStatusLog,
+    action: SanitizeAction,
+    ause: bool,
+    owpass: u8,
+    oipbp: bool,
+    no_deallocate: bool,
+    overwrite_pattern: u32,
+) -> Result<SanitizePlan, SanitizeRefusal> {
+    if let Some(bit) = action.sanicap_bit() {
+        if id.sanicap & bit == 0 {
+            return Err(SanitizeRefusal::UnsupportedAction);
+        }
+    }
+    match status.status {
+        SanitizeStatus::InProgress => return Err(SanitizeRefusal::InProgress),
+        SanitizeStatus::Reserved(_) => return Err(SanitizeRefusal::ReservedStatus),
+        SanitizeStatus::CompletedFailed => {
+            if action != SanitizeAction::ExitFailureMode {
+                return Err(SanitizeRefusal::FailureMode);
+            }
+        }
+        SanitizeStatus::NeverSanitized | SanitizeStatus::CompletedSuccess => {
+            if action == SanitizeAction::ExitFailureMode {
+                return Err(SanitizeRefusal::NotInFailureMode);
+            }
+        }
+    }
+    let mut sqe = sanitize(cid, action.sanact(), ause, owpass, oipbp, overwrite_pattern);
+    if no_deallocate {
+        sqe.cdw10 |= 1 << 9;
+    }
+    let estimate = match (action, no_deallocate) {
+        (SanitizeAction::BlockErase, false) => status.est_block_erase_s,
+        (SanitizeAction::BlockErase, true) => status.est_block_erase_no_dealloc_s,
+        (SanitizeAction::Overwrite, _) => status.est_overwrite_s,
+        (SanitizeAction::CryptoErase, false) => status.est_crypto_erase_s,
+        (SanitizeAction::CryptoErase, true) => status.est_crypto_erase_no_dealloc_s,
+        (SanitizeAction::ExitFailureMode, _) => 0,
+    };
+    Ok(SanitizePlan {
+        sqe,
+        estimate_s: match estimate {
+            0 | 0xFFFF_FFFF => None,
+            secs => Some(secs),
+        },
+    })
 }
 
 /// Set Features — Boot Partition Write Protection Configuration
@@ -1133,4 +1390,116 @@ pub fn encode_opal_discovery(revision: u32, features: &[(u16, &[u8])]) -> Vec<u8
         pos += 4 + data.len();
     }
     buf
+}
+
+// Ungated like the apst/tests_* smokes: `imp` only builds under the
+// `builtin` feature, which always deps narf-kernel-test, and this crate
+// declares no `kernel-test` feature for a cfg gate to name.
+mod sanitize_plan_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn id_with_sanicap(sanicap: u32) -> IdentifyControllerData {
+        let mut buf = alloc::vec![0u8; 4096];
+        buf[328..332].copy_from_slice(&sanicap.to_le_bytes());
+        IdentifyControllerData::parse(&buf).expect("identify buffer")
+    }
+
+    fn status(sstat: u16) -> SanitizeStatusLog {
+        let mut buf = [0u8; 512];
+        buf[2..4].copy_from_slice(&sstat.to_le_bytes());
+        buf[8..12].copy_from_slice(&60u32.to_le_bytes()); // ETBE
+        buf[24..28].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // ETCE
+        SanitizeStatusLog::decode(&buf).expect("status log")
+    }
+
+    fn smoke_nvme_sanitize_plan_gate() -> TestResult {
+        // Block-erase only controller (SANICAP bit 1), never sanitized.
+        let id = id_with_sanicap(1 << 1);
+        let plan = plan_sanitize(
+            7,
+            &id,
+            &status(0),
+            SanitizeAction::BlockErase,
+            false,
+            0,
+            false,
+            true,
+            0,
+        );
+        match plan {
+            Ok(p)
+                if p.sqe.opcode == OPC_SANITIZE
+                    && p.sqe.cdw10 == u32::from(SANACT_BLOCK_ERASE) | (1 << 9)
+                    && p.estimate_s.is_none() => {}
+            _ => return TestResult::Fail("gated block-erase plan wrong"),
+        }
+        // Unadvertised action, in-progress, failure-mode and
+        // exit-without-failure all refuse before building a command.
+        if plan_sanitize(
+            7,
+            &id,
+            &status(0),
+            SanitizeAction::CryptoErase,
+            false,
+            0,
+            false,
+            false,
+            0,
+        ) != Err(SanitizeRefusal::UnsupportedAction)
+            || plan_sanitize(
+                7,
+                &id,
+                &status(1),
+                SanitizeAction::BlockErase,
+                false,
+                0,
+                false,
+                false,
+                0,
+            ) != Err(SanitizeRefusal::InProgress)
+            || plan_sanitize(
+                7,
+                &id,
+                &status(3),
+                SanitizeAction::BlockErase,
+                false,
+                0,
+                false,
+                false,
+                0,
+            ) != Err(SanitizeRefusal::FailureMode)
+            || plan_sanitize(
+                7,
+                &id,
+                &status(2),
+                SanitizeAction::ExitFailureMode,
+                false,
+                0,
+                false,
+                false,
+                0,
+            ) != Err(SanitizeRefusal::NotInFailureMode)
+        {
+            return TestResult::Fail("sanitize gate accepted a refused state");
+        }
+        // Exit Failure Mode is the one action a failure admits.
+        if plan_sanitize(
+            7,
+            &id,
+            &status(3),
+            SanitizeAction::ExitFailureMode,
+            false,
+            0,
+            false,
+            false,
+            0,
+        )
+        .is_err()
+        {
+            return TestResult::Fail("exit-failure-mode refused in failure mode");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/nvme/sanitize", smoke_nvme_sanitize_plan_gate);
 }

@@ -46,6 +46,7 @@ pub mod kallsyms;
 pub mod peek;
 pub mod watchdog;
 
+#[cfg(any(test, feature = "kernel-test"))]
 mod tests;
 
 pub use gdb::{

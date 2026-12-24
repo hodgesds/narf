@@ -31,14 +31,20 @@ use crate::volume::BtrfsVolume;
 /// The decoder state comes from a [`crate::workspace`] pool, as Linux takes a
 /// workspace: built here per call, it gave this function a 19 KiB frame on
 /// every compressed read.
+///
+/// No extent decodes to more than [`MAX_UNCOMPRESSED`]; a stream that tries
+/// is corrupt, and is refused before its output takes the memory.
 fn decompress(compression: u8, input: &[u8], sectorsize: usize) -> Result<Vec<u8>, FsError> {
     match compression {
         format::COMPRESS_ZLIB => inflate_zlib(input),
         format::COMPRESS_ZSTD => decode_zstd(input),
-        format::COMPRESS_LZO => crate::lzo::decompress_extent(input, sectorsize),
+        format::COMPRESS_LZO => crate::lzo::decompress_extent(input, sectorsize, MAX_UNCOMPRESSED),
         _ => Err(FsError::InvalidData),
     }
 }
+
+/// `BTRFS_MAX_UNCOMPRESSED`: the most data one compressed extent holds.
+const MAX_UNCOMPRESSED: usize = 128 * 1024;
 
 /// A zlib stream, inflated by a pooled inflater (miniz's
 /// `decompress_to_vec_zlib` loop, which would build its own each call).
@@ -49,7 +55,8 @@ fn inflate_zlib(mut input: &[u8]) -> Result<Vec<u8>, FsError> {
         | inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
     let mut ws = crate::workspace::ZLIB.get();
     ws.init();
-    let mut out: Vec<u8> = alloc::vec![0; input.len().saturating_mul(2).max(64)];
+    let mut out: Vec<u8> =
+        alloc::vec![0; input.len().saturating_mul(2).clamp(64, MAX_UNCOMPRESSED)];
     let mut at = 0;
     loop {
         let (status, consumed, produced) = decompress(&mut ws, input, &mut out, at, flags);
@@ -61,7 +68,10 @@ fn inflate_zlib(mut input: &[u8]) -> Result<Vec<u8>, FsError> {
             }
             TINFLStatus::HasMoreOutput if consumed <= input.len() => {
                 input = &input[consumed..];
-                let grown = out.len().saturating_mul(2);
+                if out.len() >= MAX_UNCOMPRESSED {
+                    return Err(FsError::InvalidData);
+                }
+                let grown = out.len().saturating_mul(2).min(MAX_UNCOMPRESSED);
                 out.resize(grown, 0);
             }
             _ => return Err(FsError::InvalidData),
@@ -87,6 +97,9 @@ fn decode_zstd(input: &[u8]) -> Result<Vec<u8>, FsError> {
         out.truncate(at + n);
         if n == 0 {
             return Ok(out);
+        }
+        if out.len() > MAX_UNCOMPRESSED {
+            return Err(FsError::InvalidData);
         }
     }
 }
@@ -245,11 +258,10 @@ pub async fn read_file<B: BlockDevice + 'static>(
                 } else {
                     decompress(compression, &data, sectorsize)?
                 };
-                for pos in ov_start..ov_end {
-                    let src_idx = (pos - file_start) as usize;
-                    let byte = *plain.get(src_idx).ok_or(FsError::InvalidData)?;
-                    dst[(pos - offset) as usize] = byte;
-                }
+                let src = plain
+                    .get((ov_start - file_start) as usize..(ov_end - file_start) as usize)
+                    .ok_or(FsError::InvalidData)?;
+                dst[(ov_start - offset) as usize..(ov_end - offset) as usize].copy_from_slice(src);
             }
             // Holes and preallocated ranges stay zero-filled; still advance
             // the cursor (or finish this window) below.

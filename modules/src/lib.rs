@@ -43,18 +43,29 @@
 
 extern crate alloc;
 
+pub mod callback_scope;
 pub mod compression;
+pub mod config_resolve;
 mod device_pm;
 pub mod domain;
 pub mod elf;
+pub mod fault_containment;
+pub mod fault_guard;
+pub mod fs_cabi_file_ops;
+pub mod fs_cabi_mount;
+pub mod fs_module_unload;
 pub mod got;
 pub mod kabi;
 mod kabi_accel;
 pub mod kabi_cpufreq;
+pub mod kabi_crypto;
 pub mod kabi_ctl;
 pub mod kabi_data;
 pub mod kabi_data_rx;
 pub mod kabi_data_xdp;
+pub mod kabi_dmaengine;
+pub mod kabi_dt;
+pub mod kabi_export_gate;
 pub mod kabi_gpu;
 pub mod kabi_gpu_abi;
 pub mod kabi_hci;
@@ -65,6 +76,7 @@ pub mod kabi_pci_firmware;
 pub mod kabi_pci_firmware_abi;
 pub mod kabi_platform;
 pub mod kabi_ptp;
+pub mod kabi_relocator;
 pub mod kabi_sound;
 pub mod lifecycle;
 pub mod loader;
@@ -196,6 +208,8 @@ fn autoload_initramfs_modules() -> narf_init::InitResult {
 /// its separately compiled probe callback. The bus stores only the opaque
 /// module id and delegates placement policy back here.
 fn call_in_module_context(owner: u64, call: impl FnOnce() -> i32) -> i32 {
+    use core::fmt::Write as _;
+
     if owner == symbols::KERNEL_MODULE_ID.0 {
         return call();
     }
@@ -214,9 +228,34 @@ fn call_in_module_context(owner: u64, call: impl FnOnce() -> i32) -> i32 {
     drop(state);
     let previous_owner = symbols::swap_execution_context(module.id);
     let scope = domain::enter(module.domain);
-    let rc = call();
+    // Fault-contained entry (#4011 S2): a domain-enforcement fault
+    // inside the module image abandons the callback's frames and
+    // lands here instead of panicking. The scope exit below restores
+    // PKRS/CR3 exactly as on the normal path.
+    let outcome = fault_guard::run_module_code(&module, call);
     domain::exit(scope);
     symbols::swap_execution_context(previous_owner);
+    let rc = match outcome {
+        Ok(rc) => rc,
+        Err(fault) => {
+            // Quarantine before dropping the pin: the gate admits only
+            // Live, so no new callback can enter while in-flight ones
+            // on other CPUs finish. The image and registrations are
+            // deliberately leaked until reboot — the abandoned frames
+            // may have held locks, and running exit or retire sweeps
+            // against that state is how containment becomes corruption.
+            if fault_guard::quarantine(&module) {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  modules: {} quarantined after domain fault at {:#x} (rip {:#x})",
+                    module.name(),
+                    fault.addr,
+                    fault.rip
+                );
+            }
+            -5 // -EIO: the callback faulted against its domain fence.
+        }
+    };
     module.refcount.put();
     rc
 }
@@ -375,6 +414,7 @@ fn module_context_retired(owner: u64, token: u64) {
     module_block::retire_token(owner, token);
     kabi_hci::retire_token(owner, token);
     kabi_accel::retire_token(owner, token);
+    kabi_dmaengine::retire_token(owner, token);
     kabi_gpu::retire_token(owner, token);
     usb_wifi::retire_token(owner, token);
     kabi_net::retire_token(owner, token);
@@ -489,13 +529,28 @@ pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
 
     narf_init::register(Stage::Subsys, "modules-abi", || {
+        // #4011 S5 slice 1: `frame_confinement` reclaims key 15
+        // (SCRATCH) as FRAME_TCB; undeclared modules then refuse to
+        // load instead of sharing the TCB key. Off by default until
+        // the docs/FRAME_CONFINEMENT.md perf gate passes on PKS
+        // hardware. Set before any module can resolve a domain.
+        domain::set_frame_confinement(narf_boot::args().has_flag("frame_confinement"));
+        // #4165 slice 2: per-domain slab backing behind `domain_slab`.
+        // Off by default until footprint/throughput are measured; sysfs
+        // (/sys/kernel/mm/domain_slab/enabled) can toggle it at runtime.
+        narf_memory::slab::domain::set_enabled(narf_boot::args().has_flag("domain_slab"));
         domain::install_standard_domains();
+        // Domains exist now: open the domain-slab ready phase (before any
+        // driver probe). Before this point domain allocation fails closed.
+        narf_memory::slab::domain::mark_domains_ready();
         install_bus_call_gate();
         install_module_mount_pin_hooks();
         kabi::register_all();
-        symbols::set_kernel_abi(symbols::compute_abi_hash());
+        // The table's own hash, as `cargo narf` stamps it, whatever else
+        // has been exported by now.
+        symbols::set_kernel_abi(kabi::table_hash());
         sign::install_build_trusted_signers();
-        sign::install_verifier(alloc::boxed::Box::new(sign::Ed25519Verifier));
+        sign::install_verifier(alloc::boxed::Box::new(sign::SignatureVerifier::from_build()));
         InitResult::Ok
     });
 

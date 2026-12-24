@@ -64,9 +64,13 @@ pub mod eval;
 pub mod gpe;
 pub mod irq_routing;
 pub mod oregion;
+pub mod pci_osc;
 pub mod pnp;
 pub mod prt_crs;
 pub mod resource;
+pub mod serial_bus;
+#[doc(hidden)]
+pub mod serial_bus_fixture;
 pub mod sync;
 pub mod table_load;
 pub mod wmi;
@@ -893,6 +897,18 @@ pub fn find_node(path: &str) -> Option<AmlNode> {
         node.value = Some(live.name_snapshot().ok()?);
     }
     Some(node)
+}
+
+/// Whether a Method node exists at the exact canonical `path`
+/// (Linux `acpi_has_method`). A Name/Device/etc. at the path is
+/// not a method and returns false — callers probing availability
+/// must not be told a data object is callable.
+pub fn method_exists(path: &str) -> bool {
+    NAMESPACE
+        .lock()
+        .nodes
+        .iter()
+        .any(|n| n.path == path && n.kind == NodeKind::Method)
 }
 
 /// Suffix-match fallback for the AML evaluator's relative-name

@@ -2662,6 +2662,7 @@ fn smoke_dev_input_dispatch_wakes_only_its_durable_poller() -> TestResult {
                 code: 30,
                 value: 1,
             });
+            node.dispatch(EvdevEvent::syn_report(1));
             if DEV_INPUT_READINESS_WAKE_COUNT.load(core::sync::atomic::Ordering::SeqCst) == 0 {
                 Some("evdev dispatch did not wake its armed poller")
             } else if file.poll_readiness() & POLL_IN == 0 {
@@ -2672,9 +2673,9 @@ fn smoke_dev_input_dispatch_wakes_only_its_durable_poller() -> TestResult {
             ) {
                 Some("armed evdev poller did not observe the dispatched event")
             } else {
-                let mut buf = [0u8; LINUX_INPUT_EVENT_SIZE];
+                let mut buf = [0u8; 2 * LINUX_INPUT_EVENT_SIZE];
                 match poll_once_devfs_input(file.read(0, &mut buf)) {
-                    Some(Ok(n)) if n == LINUX_INPUT_EVENT_SIZE => {
+                    Some(Ok(n)) if n == buf.len() => {
                         match file.arm_readiness(0xE0D1, POLL_IN, &waker) {
                             Some(core::task::Poll::Pending) => {
                                 file.disarm_readiness(0xE0D1);
@@ -2701,7 +2702,7 @@ kernel_test_in!(
     smoke_dev_input_dispatch_wakes_only_its_durable_poller
 );
 
-/// `EVDEV_NODE_META` keys ownership by event number and never removes
+/// `EVDEV_NODE_META` keys an `eventN` by its device id and never removes
 /// entries. That is only safe because `ROUTER.register_device` allocates ids
 /// monotonically (`next_id += 1`) and never recycles them after an
 /// unregister — so a replugged device gets a FRESH node rather than
@@ -2771,6 +2772,7 @@ kernel_test_in!(
 ///    Linux `input_event`, with tv_sec/tv_usec present and type/code/value
 ///    unpacking to the event that was dispatched.
 fn smoke_dev_input_read_one_event_correct_layout() -> TestResult {
+    use crate::devfs_input::evdev_tests::ioctl_into;
     use crate::devfs_input::{DeviceKind, InputEventFile, LINUX_INPUT_EVENT_SIZE};
     use crate::FileOps;
     use narf_input::evdev::key::KEY_A;
@@ -2789,7 +2791,6 @@ fn smoke_dev_input_read_one_event_correct_layout() -> TestResult {
         code: KEY_A,
         value: 1,
     };
-    node.dispatch(sent);
 
     let file = match InputEventFile::open(id, DeviceKind::Hardware) {
         Some(f) => f,
@@ -2798,6 +2799,14 @@ fn smoke_dev_input_read_one_event_correct_layout() -> TestResult {
             return TestResult::Fail("open returned None");
         }
     };
+    // EVIOCSCLOCKID(CLOCK_MONOTONIC): report the stamp as the driver made
+    // it, as libinput asks for.
+    if ioctl_into(&file, 0x4004_45a0, &mut 1u32.to_ne_bytes()) != Ok(0) {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("EVIOCSCLOCKID refused CLOCK_MONOTONIC");
+    }
+    node.dispatch(sent);
+    node.dispatch(EvdevEvent::syn_report(now));
 
     let mut buf = [0u8; LINUX_INPUT_EVENT_SIZE];
     let result = poll_once_devfs_input(file.read(0, &mut buf));
@@ -2839,7 +2848,7 @@ kernel_test_in!(
 );
 
 /// 4. InputEventFile read with 5 events available and a 10-event buffer →
-///    exactly 5 events returned in one call.
+///    exactly those and their SYN_REPORT returned in one call.
 fn smoke_dev_input_read_five_events_in_one_call() -> TestResult {
     use crate::devfs_input::{DeviceKind, InputEventFile, LINUX_INPUT_EVENT_SIZE};
     use crate::FileOps;
@@ -2859,6 +2868,8 @@ fn smoke_dev_input_read_five_events_in_one_call() -> TestResult {
             value: v,
         });
     }
+    // Nothing is readable until the frame is closed.
+    node.dispatch(EvdevEvent::syn_report(now));
 
     let file = match InputEventFile::open(id, DeviceKind::Hardware) {
         Some(f) => f,
@@ -2873,7 +2884,7 @@ fn smoke_dev_input_read_five_events_in_one_call() -> TestResult {
     ROUTER.unregister_device(id);
 
     match result {
-        Some(Ok(n)) if n == LINUX_INPUT_EVENT_SIZE * 5 => TestResult::Pass,
+        Some(Ok(n)) if n == LINUX_INPUT_EVENT_SIZE * 6 => TestResult::Pass,
         Some(Ok(_)) => TestResult::Fail("read returned wrong byte count for 5 events"),
         _ => TestResult::Fail("read failed or returned Pending"),
     }
@@ -2890,8 +2901,10 @@ kernel_test_in!(
 ///    device must stay impossible); an EV_LED record for a device
 ///    with no LED capability; a mixed buffer (validated whole —
 ///    nothing from it is dispatched); an EV_LED record naming a
-///    code the device does not declare. Accepted: a pure EV_LED
-///    buffer of declared codes on an LED-capable device.
+///    code the device does not declare; a SYN_REPORT for a device
+///    that has no LED.
+///    Accepted: a buffer of declared EV_LED codes on an LED-capable
+///    device, with the SYN_REPORT that closes them.
 fn smoke_dev_input_write_hardware_denied() -> TestResult {
     use crate::devfs_input::{DeviceKind, InputEventFile, LINUX_INPUT_EVENT_SIZE};
     use crate::{FileOps, FsError};
@@ -2976,9 +2989,41 @@ fn smoke_dev_input_write_hardware_denied() -> TestResult {
         }
     }
     let state = ROUTER.led_state(id);
-    ROUTER.unregister_device(id);
     if state != Some(1 << led::LED_CAPSL) {
+        ROUTER.unregister_device(id);
         return TestResult::Fail("accepted EV_LED write did not set the LED state");
+    }
+    // What libevdev and libinput write: the LEDs and a SYN_REPORT, which
+    // makes them readable, stamped with the time of the write.
+    let other = InputEventFile::open(id, DeviceKind::Hardware);
+    let mut closed = [0u8; LINUX_INPUT_EVENT_SIZE * 2];
+    closed[..LINUX_INPUT_EVENT_SIZE].copy_from_slice(&record(EventType::Led, led::LED_NUML, 1));
+    let wrote = poll_once_devfs_input(file.write(0, &closed));
+    let mut seen = [0u8; LINUX_INPUT_EVENT_SIZE * 4];
+    let read = other
+        .as_ref()
+        .and_then(|other| poll_once_devfs_input(other.read(0, &mut seen)));
+    // The same state again is no event, and a SYN_REPORT may come alone.
+    let again = poll_once_devfs_input(file.write(0, &closed));
+    let alone = poll_once_devfs_input(file.write(0, &[0u8; LINUX_INPUT_EVENT_SIZE]));
+    let mut more = [0u8; LINUX_INPUT_EVENT_SIZE];
+    let nothing = other
+        .as_ref()
+        .and_then(|other| poll_once_devfs_input(other.read(0, &mut more)));
+    ROUTER.unregister_device(id);
+    if !matches!(again, Some(Ok(n)) if n == closed.len())
+        || !matches!(alone, Some(Ok(n)) if n == LINUX_INPUT_EVENT_SIZE)
+        || !matches!(nothing, Some(Err(FsError::WouldBlock)))
+    {
+        return TestResult::Fail("an LED write that changes nothing wakes nobody");
+    }
+    if !matches!(wrote, Some(Ok(n)) if n == closed.len())
+        || !matches!(read, Some(Ok(n)) if n == closed.len())
+    {
+        return TestResult::Fail("an EV_LED write with its SYN_REPORT reaches other clients");
+    }
+    if seen[16..24] != closed[16..24] || seen[..16] == [0; 16] {
+        return TestResult::Fail("the LED event, with a time");
     }
     TestResult::Pass
 }
@@ -3006,6 +3051,15 @@ fn smoke_dev_input_write_uinput_injects_event() -> TestResult {
         }
     };
 
+    // Each open has its own queue, so the reader has to be there first.
+    let reader = match ROUTER.open_reader(id) {
+        Some(r) => r,
+        None => {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("open_reader returned None");
+        }
+    };
+
     // Build a 24-byte Linux input_event (tv_sec/tv_usec zero, EV_KEY KEY_A press).
     let mut payload = [0u8; LINUX_INPUT_EVENT_SIZE];
     payload[16..18].copy_from_slice(&(EventType::Key as u16).to_le_bytes());
@@ -3022,14 +3076,6 @@ fn smoke_dev_input_write_uinput_injects_event() -> TestResult {
         }
     }
 
-    // Open a reader and check the event arrived.
-    let reader = match ROUTER.open_reader(id) {
-        Some(r) => r,
-        None => {
-            ROUTER.unregister_device(id);
-            return TestResult::Fail("open_reader returned None after inject");
-        }
-    };
     let ev_got = reader.poll_event();
     ROUTER.unregister_device(id);
 
@@ -3077,87 +3123,6 @@ fn smoke_dev_input_open_by_path() -> TestResult {
 }
 kernel_test_in!("filesystem/devfs_input", smoke_dev_input_open_by_path);
 
-/// 8. EVIOCGVERSION / EVIOCGBIT(EV_KEY) / EVIOCGNAME — the capability
-///    ioctls evdev readers issue at startup.
-///
-/// The handlers copy into `arg` via `copy_to_user_bytes`, whose only
-/// effect in kernel-test context is the SMAP STAC/CLAC bracket; a kernel
-/// stack buffer address is a valid destination inside that window.
-fn smoke_dev_input_eviocg_ioctls() -> TestResult {
-    use crate::devfs_input::{DeviceKind, InputEventFile};
-    use crate::FileOps;
-    use narf_input::evdev::key::KEY_A;
-    use narf_input::evdev::{DeviceCaps, EventType, ROUTER};
-
-    // _IOC(dir, type, nr, size) helper mirroring the kernel macro.
-    fn ioc(dir: u32, nr: u32, size: u32) -> u32 {
-        (dir << 30) | (size << 16) | ((b'E' as u32) << 8) | nr
-    }
-    const READ: u32 = 2;
-
-    let mut caps = DeviceCaps::new();
-    caps.add_key(KEY_A);
-    let (id, _node) = ROUTER.register_device(caps);
-
-    let file = match InputEventFile::open(id, DeviceKind::Hardware) {
-        Some(f) => f,
-        None => {
-            ROUTER.unregister_device(id);
-            return TestResult::Fail("open returned None");
-        }
-    };
-
-    // EVIOCGVERSION → i32 0x010001.
-    let mut ver = 0i32;
-    let cmd = ioc(READ, 0x01, 4);
-    match file.ioctl(cmd, &mut ver as *mut i32 as usize) {
-        Ok(4) => {}
-        _ => {
-            ROUTER.unregister_device(id);
-            return TestResult::Fail("EVIOCGVERSION returned wrong count");
-        }
-    }
-    if ver != 0x01_0001 {
-        ROUTER.unregister_device(id);
-        return TestResult::Fail("EVIOCGVERSION value mismatch");
-    }
-
-    // EVIOCGBIT(EV_KEY, 96) → keybit; bit KEY_A must be set.
-    let mut keybit = [0u8; 96];
-    let cmd = ioc(READ, 0x20 + EventType::Key as u32, keybit.len() as u32);
-    match file.ioctl(cmd, keybit.as_mut_ptr() as usize) {
-        Ok(n) if n as usize == keybit.len() => {}
-        _ => {
-            ROUTER.unregister_device(id);
-            return TestResult::Fail("EVIOCGBIT(EV_KEY) returned wrong count");
-        }
-    }
-    let byte = (KEY_A / 8) as usize;
-    let bit = KEY_A % 8;
-    if keybit[byte] & (1u8 << bit) == 0 {
-        ROUTER.unregister_device(id);
-        return TestResult::Fail("EVIOCGBIT(EV_KEY) did not reflect KEY_A");
-    }
-
-    // EVIOCGNAME(32) → non-empty NUL-terminated string.
-    let mut name = [0u8; 32];
-    let cmd = ioc(READ, 0x06, name.len() as u32);
-    let nlen = match file.ioctl(cmd, name.as_mut_ptr() as usize) {
-        Ok(n) => n as usize,
-        _ => {
-            ROUTER.unregister_device(id);
-            return TestResult::Fail("EVIOCGNAME failed");
-        }
-    };
-    ROUTER.unregister_device(id);
-
-    if nlen < 2 || name[0] == 0 || name[nlen - 1] != 0 {
-        return TestResult::Fail("EVIOCGNAME did not return a NUL-terminated name");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("filesystem/devfs_input", smoke_dev_input_eviocg_ioctls);
-
 static DEVFS_LED_SINK_LAST: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
 static DEVFS_LED_SINK_CALLS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
@@ -3172,6 +3137,7 @@ fn devfs_recording_led_sink(bitmap: u16) {
 ///     sink, and is reported back truthfully by EVIOCGLED;
 ///     EVIOCGBIT(EV_LED) reflects the declared ledbit.
 fn smoke_dev_input_hardware_write_drives_leds() -> TestResult {
+    use crate::devfs_input::evdev_tests::ioctl_into;
     use crate::devfs_input::{DeviceKind, InputEventFile, LINUX_INPUT_EVENT_SIZE};
     use crate::FileOps;
     use core::sync::atomic::Ordering;
@@ -3225,7 +3191,7 @@ fn smoke_dev_input_hardware_write_drives_leds() -> TestResult {
     // EVIOCGLED(4) → byte 0 bit LED_CAPSL (1) set, all else zero.
     let mut ledbuf = [0u8; 4];
     let cmd = ioc(READ, 0x19, ledbuf.len() as u32);
-    match file.ioctl(cmd, ledbuf.as_mut_ptr() as usize) {
+    match ioctl_into(&file, cmd, &mut ledbuf) {
         Ok(n) if n as usize == ledbuf.len() => {}
         _ => {
             ROUTER.unregister_device(id);
@@ -3240,7 +3206,7 @@ fn smoke_dev_input_hardware_write_drives_leds() -> TestResult {
     // EVIOCGBIT(EV_LED, 4) → ledbit byte 0 has Num/Caps/Scroll.
     let mut ledbit = [0u8; 4];
     let cmd = ioc(READ, 0x20 + EventType::Led as u32, ledbit.len() as u32);
-    match file.ioctl(cmd, ledbit.as_mut_ptr() as usize) {
+    match ioctl_into(&file, cmd, &mut ledbit) {
         Ok(n) if n as usize == ledbit.len() => {}
         _ => {
             ROUTER.unregister_device(id);
@@ -3257,145 +3223,6 @@ kernel_test_in!(
     "filesystem/devfs_input",
     smoke_dev_input_hardware_write_drives_leds
 );
-
-/// 9. `/dev/uinput` end-to-end loopback: declare caps + create a virtual
-///    device via the control ioctls, inject an EV_KEY/KEY_A press through
-///    the control file's `write`, read it back from the new `eventN`
-///    reader, then destroy the device and confirm it disappears.
-///
-/// This is the userspace input-injection path (ydotool/wtype) exercised
-/// entirely in-kernel, with no musl and no hardware key events.
-fn smoke_uinput_loopback() -> TestResult {
-    use crate::devfs_input::{UinputControlFile, LINUX_INPUT_EVENT_SIZE};
-    use crate::FileOps;
-    use narf_input::evdev::key::KEY_A;
-    use narf_input::evdev::{bus, EventType, InputId, ROUTER};
-
-    // _IOC(dir, 'U', nr, size) — uinput type byte is 'U' = 0x55.
-    fn ioc(dir: u32, nr: u32, size: u32) -> u32 {
-        (dir << 30) | (size << 16) | ((b'U' as u32) << 8) | nr
-    }
-    const NONE: u32 = 0;
-    const WRITE: u32 = 1;
-    const EV_KEY: u32 = 1;
-
-    // uinput ioctl nr values (linux/uinput.h).
-    const UI_DEV_CREATE: u32 = 1;
-    const UI_DEV_DESTROY: u32 = 2;
-    const UI_DEV_SETUP: u32 = 3;
-    const UI_SET_EVBIT: u32 = 100;
-    const UI_SET_KEYBIT: u32 = 101;
-
-    let before: alloc::vec::Vec<_> = ROUTER.device_ids();
-
-    let ctrl = UinputControlFile::new();
-
-    // Declare capabilities: EV_KEY support + KEY_A. For SET_*BIT the arg is
-    // the code VALUE itself, not a user pointer.
-    if ctrl
-        .ioctl(ioc(WRITE, UI_SET_EVBIT, 4), EV_KEY as usize)
-        .is_err()
-    {
-        return TestResult::Fail("UI_SET_EVBIT failed");
-    }
-    if ctrl
-        .ioctl(ioc(WRITE, UI_SET_KEYBIT, 4), KEY_A as usize)
-        .is_err()
-    {
-        return TestResult::Fail("UI_SET_KEYBIT failed");
-    }
-    // UI_DEV_SETUP: pass a real `struct uinput_setup` image (input_id +
-    // name[80] + ff_effects_max). The handler copies the image from the
-    // user pointer and lands name/id on the created device's caps, so a
-    // null arg is rejected (as on Linux, where copy_from_user(NULL)
-    // faults). A kernel stack buffer address is a valid source pointer
-    // in kernel-test context — the copy_from_user mirror of the EVIOCG*
-    // smokes' destination buffers.
-    let mut setup = [0u8; 92];
-    setup[0..2].copy_from_slice(&bus::VIRTUAL.to_le_bytes());
-    setup[2..4].copy_from_slice(&0x1234u16.to_le_bytes());
-    setup[4..6].copy_from_slice(&0x5678u16.to_le_bytes());
-    setup[6..8].copy_from_slice(&0x0001u16.to_le_bytes());
-    setup[8..8 + 17].copy_from_slice(b"narf-uinput-smoke");
-    // ff_effects_max (bytes 88..92) stays 0.
-    if ctrl
-        .ioctl(ioc(WRITE, UI_DEV_SETUP, 92), setup.as_ptr() as usize)
-        .is_err()
-    {
-        return TestResult::Fail("UI_DEV_SETUP failed");
-    }
-    // Create the virtual device.
-    if ctrl.ioctl(ioc(NONE, UI_DEV_CREATE, 0), 0).is_err() {
-        return TestResult::Fail("UI_DEV_CREATE failed");
-    }
-
-    // A new device id must have appeared in the router.
-    let after: alloc::vec::Vec<_> = ROUTER.device_ids();
-    let new_id = match after.iter().find(|id| !before.contains(id)) {
-        Some(id) => *id,
-        None => return TestResult::Fail("UI_DEV_CREATE did not register a new device"),
-    };
-
-    // The setup identity must have landed on the created device's caps.
-    match ROUTER.caps(new_id) {
-        Some(caps)
-            if caps.name == "narf-uinput-smoke"
-                && caps.id == InputId::new(bus::VIRTUAL, 0x1234, 0x5678, 0x0001) => {}
-        _ => {
-            ctrl.ioctl(ioc(NONE, UI_DEV_DESTROY, 0), 0).ok();
-            return TestResult::Fail("UI_DEV_SETUP identity did not land on created device");
-        }
-    }
-
-    // Open a reader on the freshly-created device (the eventN node).
-    let reader = match ROUTER.open_reader(new_id) {
-        Some(r) => r,
-        None => {
-            ctrl.ioctl(ioc(NONE, UI_DEV_DESTROY, 0), 0).ok();
-            return TestResult::Fail("open_reader returned None for created device");
-        }
-    };
-
-    // Build EV_KEY/KEY_A press + EV_SYN report, two 24-byte records.
-    let mut payload = [0u8; LINUX_INPUT_EVENT_SIZE * 2];
-    // Record 0: EV_KEY, KEY_A, value=1 (press).
-    payload[16..18].copy_from_slice(&(EventType::Key as u16).to_le_bytes());
-    payload[18..20].copy_from_slice(&KEY_A.to_le_bytes());
-    payload[20..24].copy_from_slice(&1i32.to_le_bytes());
-    // Record 1: EV_SYN, SYN_REPORT(0), value=0 — type/code/value all zero,
-    // which decodes to EventType::Syn so it is left as-is.
-
-    let write_result = poll_once_devfs_input(ctrl.write(0, &payload));
-    match write_result {
-        Some(Ok(n)) if n == LINUX_INPUT_EVENT_SIZE * 2 => {}
-        _ => {
-            ctrl.ioctl(ioc(NONE, UI_DEV_DESTROY, 0), 0).ok();
-            return TestResult::Fail("uinput write failed or wrong count");
-        }
-    }
-
-    // Read back the injected press from the reader.
-    let press = reader.poll_event();
-    let got_press = matches!(
-        press,
-        Some(e) if e.type_ == EventType::Key && e.code == KEY_A && e.value == 1
-    );
-    if !got_press {
-        ctrl.ioctl(ioc(NONE, UI_DEV_DESTROY, 0), 0).ok();
-        return TestResult::Fail("reader did not see injected EV_KEY/KEY_A press");
-    }
-
-    // Destroy the device; it must vanish from the router.
-    if ctrl.ioctl(ioc(NONE, UI_DEV_DESTROY, 0), 0).is_err() {
-        return TestResult::Fail("UI_DEV_DESTROY failed");
-    }
-    if ROUTER.device_ids().contains(&new_id) {
-        return TestResult::Fail("device still present after UI_DEV_DESTROY");
-    }
-
-    TestResult::Pass
-}
-kernel_test_in!("filesystem/devfs_input", smoke_uinput_loopback);
 
 /// MemFs hard links: `DirOps::link` must alias the SAME backing node
 /// (a write through one name is visible through the other — the
@@ -4105,6 +3932,119 @@ fn smoke_fs_fuse_reply_errno_e2big_round_trips() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_reply_errno_e2big_round_trips);
 
+/// The node of a pathname Unix socket is made with FUSE_MKNOD, which has the
+/// type and the permissions (`fuse_mknod`).
+fn smoke_fs_fuse_makes_socket_nodes() -> TestResult {
+    use crate::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseEntryOut, FuseInHeader, FuseMknodIn, S_IFSOCK,
+    };
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::{FileType, FsInstance};
+    use alloc::sync::Arc;
+    use core::mem::size_of;
+    use core::task::{Context, Poll, Waker};
+
+    const FUSE_MKNOD: u32 = 8;
+    let conn = Arc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-socket", Arc::clone(&conn));
+    let root = fs.root();
+    let mut made = root.create_socket_with_attrs("s", 0o750, 1000, 1000);
+    let mut cx = Context::from_waker(Waker::noop());
+    if made.as_mut().poll(&mut cx).is_ready() {
+        return TestResult::Fail("a socket node was made without the server");
+    }
+    let Some(request) = conn.dequeue_request() else {
+        return TestResult::Fail("FUSE_MKNOD was not queued");
+    };
+    let body = request.get(size_of::<FuseInHeader>()..).unwrap_or(&[]);
+    let name = body.get(size_of::<FuseMknodIn>()..).unwrap_or(&[]);
+    let (Some(header), Some(input)) = (
+        pod_from_bytes::<FuseInHeader>(&request),
+        pod_from_bytes::<FuseMknodIn>(body),
+    ) else {
+        return TestResult::Fail("the FUSE_MKNOD request is malformed");
+    };
+    if header.opcode != FUSE_MKNOD || input.mode != S_IFSOCK | 0o750 || !name.starts_with(b"s\0") {
+        return TestResult::Fail("the server was not asked for a socket node");
+    }
+    let entry = FuseEntryOut {
+        nodeid: 2,
+        attr: FuseAttr {
+            ino: 2,
+            mode: input.mode,
+            nlink: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let reply = fuse_reply(header.unique, 0, &pod_as_bytes(&entry));
+    if conn.complete_reply(&reply).is_err() {
+        return TestResult::Fail("the FUSE_MKNOD reply was not accepted");
+    }
+    match made.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(file)) => {
+            let mode = file.stat().mode;
+            if mode.file_type != FileType::Socket || mode.perms != 0o750 {
+                return TestResult::Fail("the node is not the socket that the server made");
+            }
+            TestResult::Pass
+        }
+        Poll::Ready(Err(_)) => TestResult::Fail("the server's node was not taken"),
+        Poll::Pending => TestResult::Fail("completed FUSE reply stayed pending"),
+    }
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_makes_socket_nodes);
+
+/// `create_new_entry`: a reply without a node of its own, or with one of another
+/// type than was asked for, is EIO.
+fn smoke_fs_fuse_checks_the_node_it_is_given() -> TestResult {
+    use crate::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseEntryOut, FuseInHeader, FUSE_ROOT_ID, S_IFREG,
+        S_IFSOCK,
+    };
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::{FsError, FsInstance};
+    use alloc::sync::Arc;
+    use core::task::{Context, Poll, Waker};
+
+    for (nodeid, node_type) in [(0, S_IFSOCK), (FUSE_ROOT_ID, S_IFSOCK), (2, S_IFREG)] {
+        let conn = Arc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-node", Arc::clone(&conn));
+        let root = fs.root();
+        let mut made = root.create_socket("s", 0o755);
+        let mut cx = Context::from_waker(Waker::noop());
+        if made.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("a socket node was made without the server");
+        }
+        let request = conn.dequeue_request();
+        let header = request.and_then(|request| pod_from_bytes::<FuseInHeader>(&request));
+        let Some(header) = header else {
+            return TestResult::Fail("FUSE_MKNOD was not queued");
+        };
+        let entry = FuseEntryOut {
+            nodeid,
+            attr: FuseAttr {
+                ino: 2,
+                mode: node_type | 0o755,
+                nlink: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let reply = fuse_reply(header.unique, 0, &pod_as_bytes(&entry));
+        if conn.complete_reply(&reply).is_err() {
+            return TestResult::Fail("the FUSE_MKNOD reply was not accepted");
+        }
+        match made.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(FsError::Io(_))) => {}
+            Poll::Ready(_) => return TestResult::Fail("a node that is not one was not EIO"),
+            Poll::Pending => return TestResult::Fail("completed FUSE reply stayed pending"),
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_checks_the_node_it_is_given);
+
 fn smoke_fs_fuse_reply_wakes_exact_waiter() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use alloc::sync::Arc;
@@ -4532,6 +4472,10 @@ static FUSE_OPEN_ENOSYS_COUNT: core::sync::atomic::AtomicU8 = core::sync::atomic
 static FUSE_OPENDIR_ENOSYS_COUNT: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
 
+/// Node `FUSE_BACKED_NODE + id` is a file the emulated daemon opens onto the
+/// passthrough backing `id`.
+const FUSE_BACKED_NODE: u64 = 0x1000;
+
 fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
     use crate::fuse::*;
     let hdr: FuseInHeader = pod_from_bytes(req)?;
@@ -4576,7 +4520,7 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
                 max_pages: 32,
                 map_alignment: 0,
                 flags2: init.flags2,
-                max_stack_depth: 0,
+                max_stack_depth: 1,
                 request_timeout: 1,
                 unused: [0; 11],
             };
@@ -4586,14 +4530,22 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
         1 => {
             let name_len = body.iter().position(|&b| b == 0).unwrap_or(body.len());
             let name = core::str::from_utf8(&body[..name_len]).unwrap_or("");
-            if hdr.nodeid == FUSE_ROOT_ID && (name == "hello" || name == "sym") {
+            // `backed-1` and `backed-2` open onto the backing with that id.
+            let nodeid = match name {
+                "hello" => Some(2),
+                "sym" => Some(5),
+                "backed-1" => Some(FUSE_BACKED_NODE + 1),
+                "backed-2" => Some(FUSE_BACKED_NODE + 2),
+                _ => None,
+            };
+            if let (FUSE_ROOT_ID, Some(nodeid)) = (hdr.nodeid, nodeid) {
                 let mut attr = file_attr;
                 if name == "sym" {
                     attr.mode = S_IFLNK | 0o777;
                     attr.size = 5;
                 }
                 let out = FuseEntryOut {
-                    nodeid: if name == "sym" { 5 } else { 2 },
+                    nodeid,
                     generation: 1,
                     attr,
                     ..Default::default()
@@ -4625,10 +4577,11 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
                 }
                 return Some(fuse_reply(unique, -38, &[]));
             }
+            let backing = hdr.nodeid.saturating_sub(FUSE_BACKED_NODE);
             let out = FuseOpenOut {
                 fh: 0x42,
-                open_flags: 0,
-                padding: 0,
+                open_flags: if backing != 0 { FOPEN_PASSTHROUGH } else { 0 },
+                padding: backing as u32,
             };
             Some(fuse_reply(unique, 0, &pod_as_bytes(&out)))
         }
@@ -4935,10 +4888,15 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
         // FUSE_MKNOD / MKDIR / SYMLINK / LINK return an entry.
         6 | 8 | 9 | 13 => {
             let is_dir = opcode == 9;
+            let mut attr = if is_dir { dir_attr } else { file_attr };
+            if opcode == 8 {
+                // The node is of the type that was asked for.
+                attr.mode = pod_from_bytes::<FuseMknodIn>(body)?.mode;
+            }
             let entry = FuseEntryOut {
                 nodeid: if is_dir { 3 } else { 4 },
                 generation: 1,
-                attr: if is_dir { dir_attr } else { file_attr },
+                attr,
                 ..Default::default()
             };
             Some(fuse_reply(unique, 0, &pod_as_bytes(&entry)))
@@ -5625,7 +5583,7 @@ fn smoke_fs_fuse_mutations() -> TestResult {
             || file.get_xattr("user.foo").await != Ok(b"bar".to_vec())
             || file.list_xattr().await != Ok(b"user.foo\0".to_vec())
             || file.remove_xattr("user.foo").await.is_err()
-            || file.access(6).await.is_err()
+            || file.access(6, false).await != Err(crate::FsError::Unsupported)
             || file
                 .set_lock(
                     7,
@@ -6169,7 +6127,7 @@ fn smoke_fs_fuse_passthrough_backing_registry() -> TestResult {
             return;
         }
         let backing: Arc<dyn FileOps> = Arc::new(Backing);
-        let id = match client_conn.register_backing(Arc::clone(&backing)) {
+        let id = match client_conn.register_backing(Arc::clone(&backing), true, true) {
             Ok(id) => id,
             Err(_) => {
                 DONE.store(3, Ordering::Relaxed);
@@ -6182,7 +6140,7 @@ fn smoke_fs_fuse_passthrough_backing_registry() -> TestResult {
             padding: id as u32,
         };
         match client_conn.backing_for_open(&open) {
-            Ok(Some(found)) if Arc::ptr_eq(&found, &backing) => {}
+            Ok(Some(found)) if Arc::ptr_eq(&found.file, &backing) => {}
             _ => {
                 DONE.store(4, Ordering::Relaxed);
                 return;
@@ -6211,6 +6169,97 @@ fn smoke_fs_fuse_passthrough_backing_registry() -> TestResult {
     }
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_passthrough_backing_registry);
+
+/// A passthrough file gives no more access than the descriptor its server
+/// registered had, and no file is stacked on itself: a connection's own files
+/// are too deep to back it.
+fn smoke_fs_fuse_passthrough_access_and_depth() -> TestResult {
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::overlayfs::OverlayFs;
+    use crate::{FileOps, FsError, FsInstance, MemFs};
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    static DONE: AtomicU8 = AtomicU8::new(0);
+
+    async fn check(conn: &FuseConnection, fs: &FuseFs) -> Result<(), u8> {
+        let store = MemFs::with_seeds("fuse-backing", &[("f", b"back")]);
+        let backing: Arc<dyn FileOps> = store.root().lookup("f").ok_or(2)?;
+        // No connection may be a backing's before its depth is known.
+        let early = FuseFs::new("fuse-early", Arc::new(FuseConnection::new()));
+        if early.root().fs_stack_depth() != 2 {
+            return Err(3);
+        }
+        fs.init().await.map_err(|_| 4)?;
+        // The server of these tests opens `backed-<id>` onto backing `id`.
+        for (id, writable) in [(1, false), (2, true)] {
+            if conn.register_backing(Arc::clone(&backing), true, writable) != Ok(id) {
+                return Err(5);
+            }
+        }
+        let root = fs.root();
+        let read_only = root.lookup_async("backed-1").await.map_err(|_| 6)?;
+        let mut buf = [0u8; 8];
+        if read_only.read(0, &mut buf).await != Ok(4) || &buf[..4] != b"back" {
+            return Err(7);
+        }
+        if read_only.write(0, b"BACK").await != Err(FsError::PermissionDenied) {
+            return Err(8);
+        }
+        let read_write = root.lookup_async("backed-2").await.map_err(|_| 6)?;
+        if read_write.write(0, b"BA").await != Ok(2)
+            || read_only.read(0, &mut buf).await != Ok(4)
+            || &buf[..4] != b"BAck"
+        {
+            return Err(9);
+        }
+        if conn.register_backing(read_write, true, true) != Err(FsError::SymlinkLoop) {
+            return Err(10);
+        }
+        let overlay = OverlayFs::new_read_only("fuse-overlay", alloc::vec![store.root()]);
+        let second = OverlayFs::new_read_only("fuse-overlay", alloc::vec![overlay.root()]);
+        if overlay.root().fs_stack_depth() != 1 || second.root().fs_stack_depth() != 2 {
+            return Err(11);
+        }
+        // Only a depth within the kernel's limit gives passthrough.
+        for depth in [0, 3] {
+            let other = FuseConnection::new();
+            other.__test_negotiate_passthrough(depth);
+            if other.passthrough() {
+                return Err(12);
+            }
+        }
+        Ok(())
+    }
+
+    DONE.store(0, Ordering::Relaxed);
+    let conn = Arc::new(FuseConnection::new());
+    let fs = Arc::new(FuseFs::new("fuse-passthrough", Arc::clone(&conn)));
+    narf_scheduler::__reset_queues_for_test();
+    spawn_fuse_daemon(Arc::clone(&conn), &DONE);
+    narf_scheduler::spawn(async move {
+        let outcome = check(&conn, &fs).await.err().unwrap_or(1);
+        DONE.store(outcome, Ordering::Relaxed);
+    });
+    narf_scheduler::run_until_empty();
+
+    match DONE.load(Ordering::Relaxed) {
+        1 => TestResult::Pass,
+        2 => TestResult::Fail("no backing file"),
+        3 => TestResult::Fail("a connection without FUSE_INIT must count as deepest"),
+        4 => TestResult::Fail("FUSE_INIT failed"),
+        5 => TestResult::Fail("a stored regular file could not be registered"),
+        6 => TestResult::Fail("lookup of a passthrough file failed"),
+        7 => TestResult::Fail("a passthrough read did not reach the backing file"),
+        8 => TestResult::Fail("a write went through a backing registered read-only"),
+        9 => TestResult::Fail("a write through a writable backing was lost"),
+        10 => TestResult::Fail("a connection's own file was accepted as its backing"),
+        11 => TestResult::Fail("an overlay is not one deeper than its layers"),
+        12 => TestResult::Fail("passthrough was negotiated without a valid depth"),
+        _ => TestResult::Fail("passthrough tasks never completed"),
+    }
+}
+kernel_test_in!("filesystem", smoke_fs_fuse_passthrough_access_and_depth);
 
 fn smoke_fs_fuse_destroy_after_init() -> TestResult {
     use crate::fuse::{pod_from_bytes, FuseInHeader, FuseOpcode};
@@ -6392,6 +6441,463 @@ fn smoke_fs_fuse_statfs_errors_are_the_daemons_or_enotconn() -> TestResult {
 kernel_test_in!(
     "filesystem/fuse-portal",
     smoke_fs_fuse_statfs_errors_are_the_daemons_or_enotconn
+);
+
+fn smoke_fs_fuse_mount_options() -> TestResult {
+    use crate::fuse_conn::FuseMountOptions;
+    use crate::FsError;
+
+    let all = "rw,fd=7,rootmode=40000,user_id=1000,group_id=0x64,max_read=131072";
+    let expected = FuseMountOptions {
+        fd: 7,
+        user_id: 1000,
+        group_id: 100,
+        default_permissions: false,
+        allow_other: false,
+        max_read: Some(131_072),
+    };
+    if FuseMountOptions::parse(all) != Ok(expected) {
+        return TestResult::Fail("the options of an ordinary mount were misread");
+    }
+    let shared = alloc::format!("{all},default_permissions,allow_other,user_id=5");
+    if FuseMountOptions::parse(&shared)
+        != Ok(FuseMountOptions {
+            user_id: 5,
+            default_permissions: true,
+            allow_other: true,
+            ..expected
+        })
+    {
+        return TestResult::Fail("allow_other or a repeated option was misread");
+    }
+    for bad in [
+        "",
+        "rootmode=40000,user_id=0,group_id=0",
+        "fd=7,user_id=0,group_id=0",
+        "fd=7,rootmode=40000,group_id=0",
+        "fd=7,rootmode=40000,user_id=0",
+        // Not octal, and not a file type.
+        "fd=7,rootmode=48000,user_id=0,group_id=0",
+        "fd=7,rootmode=755,user_id=0,group_id=0",
+        "fd=7,rootmode=40000,user_id=-1,group_id=0",
+        "fd=7,rootmode=40000,user_id,group_id=0",
+        "fd=7,rootmode=40000,user_id=0,group_id=0,max_read=lots",
+        "fd=7,rootmode=40000,user_id=0,group_id=0,blksize=512",
+        "fd=7,rootmode=40000,user_id=0,group_id=0,allow_other=1",
+        "fd=7,rootmode=40000,user_id=0,group_id=0,default_permissions=1",
+    ] {
+        if FuseMountOptions::parse(bad) != Err(FsError::InvalidData) {
+            return TestResult::Fail("a missing or malformed option was accepted");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/fuse-portal", smoke_fs_fuse_mount_options);
+
+/// `fuse_allow_current_process`, by the ids and the user namespace of the
+/// caller, and that a refused walk does not reach the daemon.
+fn smoke_fs_fuse_admits_the_mounter_or_allow_other() -> TestResult {
+    use crate::fuse_conn::{
+        FuseAccess, FuseCaller, FuseCallerProvider, FuseConnection, FuseFs, FuseMountOptions,
+        __test_swap_caller_provider,
+    };
+    use crate::{FsError, FsInstance, FsStat, NsOwner};
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+
+    static UID: AtomicU32 = AtomicU32::new(0);
+    static SUID: AtomicU32 = AtomicU32::new(0);
+    static GID: AtomicU32 = AtomicU32::new(0);
+    static IN_USER_NS: AtomicU8 = AtomicU8::new(1);
+    static OUTCOME: AtomicU8 = AtomicU8::new(0);
+
+    static CALLER: FuseCallerProvider = FuseCallerProvider { ids, in_user_ns };
+
+    fn ids() -> FuseCaller {
+        let uid = UID.load(Ordering::Relaxed);
+        FuseCaller {
+            uids: [uid, uid, SUID.load(Ordering::Relaxed)],
+            gids: [GID.load(Ordering::Relaxed); 3],
+        }
+    }
+    fn in_user_ns(_: Option<&dyn NsOwner>) -> bool {
+        IN_USER_NS.load(Ordering::Relaxed) != 0
+    }
+    fn become_ids(uid: u32, suid: u32, gid: u32) {
+        UID.store(uid, Ordering::Relaxed);
+        SUID.store(suid, Ordering::Relaxed);
+        GID.store(gid, Ordering::Relaxed);
+    }
+    let mounted = |allow_other| {
+        let conn = Arc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-access", Arc::clone(&conn)).with_access(FuseAccess {
+            user_id: 1000,
+            group_id: 100,
+            options: FuseMountOptions {
+                fd: 7,
+                user_id: 1000,
+                group_id: 100,
+                default_permissions: false,
+                allow_other,
+                max_read: None,
+            },
+            user_ns: None,
+        });
+        (conn, Arc::new(fs))
+    };
+    let run = || -> Result<(), &'static str> {
+        IN_USER_NS.store(1, Ordering::Relaxed);
+        OUTCOME.store(0, Ordering::Relaxed);
+        let (conn, fs) = mounted(false);
+        for (uid, suid, gid, admitted) in [
+            (0, 0, 0, false),
+            (2000, 2000, 100, false),
+            (1000, 0, 100, false),
+            (1000, 1000, 0, false),
+            (1000, 1000, 100, true),
+        ] {
+            become_ids(uid, suid, gid);
+            if fs.root().admits_caller() != admitted {
+                return Err("the wrong caller was admitted without allow_other");
+            }
+        }
+
+        // Root, refused: a walk does not ask the daemon, nor does statfs.
+        become_ids(0, 0, 0);
+        if !matches!(
+            crate::procfs::poll_once(crate::resolve_async(fs.root(), "hello")),
+            Some(Err(FsError::PermissionDenied))
+        ) || !matches!(
+            crate::resolve(fs.root(), "hello"),
+            Err(FsError::PermissionDenied)
+        ) {
+            return Err("a walk into the filesystem was not refused");
+        }
+        if !matches!(
+            crate::procfs::poll_once(fs.statfs()),
+            Some(Ok(stat)) if stat == FsStat::default()
+        ) {
+            return Err("statfs by a stranger does not succeed with zeroes");
+        }
+        if conn.dequeue_request().is_some() {
+            return Err("a refused call reached the daemon");
+        }
+
+        // The mounter gets through.
+        become_ids(1000, 1000, 100);
+        narf_scheduler::__reset_queues_for_test();
+        spawn_fuse_daemon(Arc::clone(&conn), &OUTCOME);
+        let client = Arc::clone(&fs);
+        narf_scheduler::spawn(async move {
+            let found = client.init().await.is_ok()
+                && matches!(
+                    crate::resolve_async(client.root(), "hello").await,
+                    Ok(file) if file.admits_caller()
+                );
+            OUTCOME.store(if found { 1 } else { 2 }, Ordering::Relaxed);
+        });
+        narf_scheduler::run_until_empty();
+        if OUTCOME.load(Ordering::Relaxed) != 1 {
+            return Err("the mounter's walk failed");
+        }
+
+        // An ID-mapped mount shows the same filesystem.
+        let fs_dyn: Arc<dyn FsInstance> = fs;
+        let map = crate::idmap::IdMap::new(alloc::vec::Vec::new(), alloc::vec::Vec::new());
+        let mapped = crate::idmap::IdmappedFs::mapped(&fs_dyn, map);
+        if !mapped.root().admits_caller() {
+            return Err("an ID-mapped mount refused the mounter");
+        }
+        become_ids(0, 0, 0);
+        if mapped.root().admits_caller() {
+            return Err("an ID-mapped mount admitted a stranger");
+        }
+
+        let (_conn, fs) = mounted(true);
+        if !fs.root().admits_caller() {
+            return Err("allow_other refused somebody in the mounter's user namespace");
+        }
+        IN_USER_NS.store(0, Ordering::Relaxed);
+        become_ids(1000, 1000, 100);
+        if fs.root().admits_caller() {
+            return Err("allow_other admitted a caller from outside the user namespace");
+        }
+        Ok(())
+    };
+    let saved = __test_swap_caller_provider(Some(&CALLER));
+    let outcome = run();
+    __test_swap_caller_provider(saved);
+    match outcome {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "filesystem/fuse-portal",
+    smoke_fs_fuse_admits_the_mounter_or_allow_other
+);
+
+/// `fuse_permission`: whose check it is with and without
+/// `default_permissions`, what a directory's attributes are then, and
+/// `fuse_show_options`.
+fn smoke_fs_fuse_default_permissions() -> TestResult {
+    use crate::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseAttrOut, FuseInHeader, FuseOpcode,
+        FuseSetattrIn, FATTR_GID, FATTR_MODE, FATTR_UID, S_IFDIR,
+    };
+    use crate::fuse_conn::{FuseAccess, FuseConnection, FuseFs, FuseMountOptions};
+    use crate::{FsError, FsInstance, ModeCheck};
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    static OUTCOME: AtomicU8 = AtomicU8::new(0);
+
+    /// The root is 1000:100's with mode 1770, for as long as anybody may care,
+    /// but for what a FUSE_SETATTR changes. There is no FUSE_ACCESS.
+    fn answer(request: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+        let header: FuseInHeader = pod_from_bytes(request)?;
+        let mut attr = FuseAttr {
+            ino: 1,
+            mode: S_IFDIR | 0o1770,
+            nlink: 2,
+            uid: 1000,
+            gid: 100,
+            ..Default::default()
+        };
+        if header.opcode == FuseOpcode::Setattr as u32 {
+            let body = request.get(core::mem::size_of::<FuseInHeader>()..)?;
+            let change: FuseSetattrIn = pod_from_bytes(body)?;
+            if change.valid & FATTR_MODE != 0 {
+                attr.mode = change.mode;
+            }
+            if change.valid & FATTR_UID != 0 {
+                attr.uid = change.uid;
+            }
+            if change.valid & FATTR_GID != 0 {
+                attr.gid = change.gid;
+            }
+        } else if header.opcode != FuseOpcode::Getattr as u32 {
+            return Some(fuse_reply(header.unique, -38, &[]));
+        }
+        let out = FuseAttrOut {
+            attr_valid: u64::MAX,
+            attr,
+            ..Default::default()
+        };
+        Some(fuse_reply(header.unique, 0, &pod_as_bytes(&out)))
+    }
+    let mounted = |options: FuseMountOptions| {
+        let conn = Arc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-modes", Arc::clone(&conn)).with_access(FuseAccess {
+            user_id: 1000,
+            group_id: 100,
+            options,
+            user_ns: None,
+        });
+        (conn, fs)
+    };
+
+    let plain = FuseMountOptions {
+        fd: 7,
+        user_id: 1000,
+        group_id: 100,
+        default_permissions: false,
+        allow_other: false,
+        max_read: None,
+    };
+    let bare = FuseFs::new("fuse-modes", Arc::new(FuseConnection::new()));
+    if bare.root().mode_check() != ModeCheck::Vfs || !bare.show_options().is_empty() {
+        return TestResult::Fail("a filesystem that nobody mounted has the options of one");
+    }
+
+    let (conn, fs) = mounted(plain);
+    if fs.show_options() != ",user_id=1000,group_id=100" {
+        return TestResult::Fail("the options of a plain mount are not fuse_show_options'");
+    }
+    let root = fs.root();
+    if root.mode_check() != ModeCheck::Server {
+        return TestResult::Fail("the VFS checks modes without default_permissions");
+    }
+    // Shown through an ID mapping, it is the same server that decides.
+    let fs: Arc<dyn FsInstance> = Arc::new(fs);
+    let map = crate::idmap::IdMap::new(alloc::vec::Vec::new(), alloc::vec::Vec::new());
+    let mapped = crate::idmap::IdmappedFs::mapped(&fs, map);
+    if mapped.root().mode_check() != ModeCheck::Server {
+        return TestResult::Fail("the VFS checks modes on an ID-mapped mount");
+    }
+    // A server without FUSE_ACCESS allows everything, and is asked once.
+    OUTCOME.store(0, Ordering::Relaxed);
+    narf_scheduler::__reset_queues_for_test();
+    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
+    let dir = Arc::clone(&root);
+    narf_scheduler::spawn(async move {
+        let allowed = dir.dir_access(2, true).await == Ok(());
+        OUTCOME.store(if allowed { 1 } else { 2 }, Ordering::Relaxed);
+    });
+    narf_scheduler::run_until_empty();
+    if OUTCOME.load(Ordering::Relaxed) != 1 {
+        return TestResult::Fail("a server without FUSE_ACCESS refused an access");
+    }
+    if !matches!(
+        crate::procfs::poll_once(root.dir_access(2, true)),
+        Some(Ok(()))
+    ) {
+        return TestResult::Fail("FUSE_ACCESS was sent again to a server without it");
+    }
+
+    let (conn, fs) = mounted(FuseMountOptions {
+        default_permissions: true,
+        allow_other: true,
+        max_read: Some(512),
+        ..plain
+    });
+    if fs.show_options()
+        != ",user_id=1000,group_id=100,default_permissions,allow_other,max_read=4096"
+    {
+        return TestResult::Fail("the options shown are not fuse_show_options'");
+    }
+    let root = fs.root();
+    if root.mode_check() != ModeCheck::Refresh {
+        return TestResult::Fail("default_permissions goes by attributes that nobody fetched");
+    }
+    if !matches!(
+        crate::procfs::poll_once(root.dir_access(2, true)),
+        Some(Err(FsError::Unsupported))
+    ) {
+        return TestResult::Fail("the server was to be asked for access with default_permissions");
+    }
+    OUTCOME.store(0, Ordering::Relaxed);
+    narf_scheduler::__reset_queues_for_test();
+    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
+    let dir = Arc::clone(&root);
+    narf_scheduler::spawn(async move {
+        let fetched = dir.refresh_mode().await == Ok(())
+            && dir.mode_check() == ModeCheck::Cached
+            && dir.dir_mode() == 0o1770
+            && dir.dir_owners() == (1000, 100);
+        // chmod and chown go to the server, and what it answers is shown.
+        let changed = dir.set_dir_mode_async(0o700).await == Ok(())
+            && dir.dir_mode() == 0o700
+            && dir.set_dir_owners_async(5, 6).await == Ok(())
+            && dir.dir_owners() == (5, 6);
+        let outcome = match (fetched, changed) {
+            (true, true) => 1,
+            (true, false) => 3,
+            (false, _) => 2,
+        };
+        OUTCOME.store(outcome, Ordering::Relaxed);
+    });
+    narf_scheduler::run_until_empty();
+    match OUTCOME.load(Ordering::Relaxed) {
+        1 => {}
+        3 => return TestResult::Fail("a change of the root's owner or mode was not the server's"),
+        _ => return TestResult::Fail("default_permissions does not go by the server's attributes"),
+    }
+    // Without a server there is nothing to go by.
+    conn.disconnect();
+    match crate::procfs::poll_once(root.refresh_mode()) {
+        Some(Err(FsError::NotConnected)) => TestResult::Pass,
+        _ => TestResult::Fail("the attributes of a disconnected filesystem were fetched"),
+    }
+}
+kernel_test_in!("filesystem/fuse-portal", smoke_fs_fuse_default_permissions);
+
+/// A walk goes through the directories of a FUSE mount, and each is there for
+/// the search check: `lookup_async` leaves a directory to `lookup_dir_async`. A
+/// remount takes the options it is shown, and syncing asks nothing.
+fn smoke_fs_fuse_walks_through_directories() -> TestResult {
+    use crate::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseEntryOut, FuseInHeader, FuseOpcode, S_IFDIR,
+        S_IFREG,
+    };
+    use crate::fuse_conn::{FuseAccess, FuseConnection, FuseFs, FuseMountOptions};
+    use crate::{FsError, FsInstance};
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    static OUTCOME: AtomicU8 = AtomicU8::new(0);
+
+    /// `/sub` is node 2, `/sub/f` node 3, and FUSE_LOOKUP all there is.
+    fn answer(request: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+        let header: FuseInHeader = pod_from_bytes(request)?;
+        if header.opcode != FuseOpcode::Lookup as u32 {
+            return Some(fuse_reply(header.unique, -38, &[]));
+        }
+        let name = request.get(core::mem::size_of::<FuseInHeader>()..)?;
+        let (nodeid, mode) = match (header.nodeid, name) {
+            (1, b"sub\0") => (2, S_IFDIR | 0o700),
+            (2, b"f\0") => (3, S_IFREG | 0o644),
+            _ => return Some(fuse_reply(header.unique, -2, &[])),
+        };
+        let entry = FuseEntryOut {
+            nodeid,
+            generation: 1,
+            attr: FuseAttr {
+                ino: nodeid,
+                mode,
+                nlink: 1,
+                uid: 1000,
+                gid: 100,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Some(fuse_reply(header.unique, 0, &pod_as_bytes(&entry)))
+    }
+
+    let conn = Arc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-nested", Arc::clone(&conn)).with_access(FuseAccess {
+        user_id: 1000,
+        group_id: 100,
+        options: FuseMountOptions {
+            fd: 7,
+            user_id: 1000,
+            group_id: 100,
+            default_permissions: true,
+            allow_other: true,
+            max_read: None,
+        },
+        user_ns: None,
+    });
+    if fs.reconfigure(&fs.show_options()) != Ok(()) {
+        return TestResult::Fail("a remount refused the options that the mount shows");
+    }
+    OUTCOME.store(0, Ordering::Relaxed);
+    narf_scheduler::__reset_queues_for_test();
+    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
+    let root = fs.root();
+    narf_scheduler::spawn(async move {
+        let as_file = matches!(root.lookup_async("sub").await, Err(FsError::NotFound));
+        let owners = root
+            .lookup_dir_async("sub")
+            .await
+            .map(|dir| dir.dir_owners());
+        let start = crate::Dentry::root(Arc::clone(&root));
+        let below = crate::resolve_async_dentry_ext(start, "sub/f", true).await;
+        let outcome = match (as_file, owners, below.map(|file| file.ino())) {
+            (true, Ok((1000, 100)), Ok(3)) => 1,
+            (true, Ok((1000, 100)), _) => 3,
+            _ => 2,
+        };
+        OUTCOME.store(outcome, Ordering::Relaxed);
+    });
+    narf_scheduler::run_until_empty();
+    match OUTCOME.load(Ordering::Relaxed) {
+        1 => {}
+        3 => return TestResult::Fail("a file below a directory of a FUSE mount was not found"),
+        _ => return TestResult::Fail("a directory of a FUSE mount was not found as one"),
+    }
+    if !matches!(
+        crate::procfs::poll_once(conn.request_syncfs()),
+        Some(Ok(()))
+    ) {
+        return TestResult::Fail("syncing a mount from user space waits for its server");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/fuse-portal",
+    smoke_fs_fuse_walks_through_directories
 );
 
 fn smoke_fs_fuse_sysfs_connection_controls() -> TestResult {
@@ -6616,6 +7122,83 @@ fn smoke_overlay_linux_whiteout_hides_lower() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_overlay_linux_whiteout_hides_lower);
 
+/// A layer produced by Linux marks an opaque directory with the
+/// `trusted.overlay.opaque=y` xattr (or `user.overlay.opaque=y` from a
+/// rootless `userxattr` mount), not NARF's `.wh..wh..opq` marker. Names
+/// below such a directory must not leak into the merged view — neither
+/// through lookup nor through the merged listing.
+fn smoke_overlay_linux_opaque_xattr_hides_lower() -> TestResult {
+    use crate::{DirOps, FsInstance, MemFs, OverlayFs};
+    use alloc::sync::Arc;
+    use alloc::vec;
+
+    let lower = Arc::new(MemFs::new("ovo-lower"));
+    let upper = Arc::new(MemFs::new("ovo-upper"));
+    for (root, xattr) in [
+        (lower.root(), None),
+        (upper.root(), Some("trusted.overlay.opaque")),
+    ] {
+        let Some(Some(dir)) = poll_once_overlay(root.mkdir("dir")).map(|r| r.ok()) else {
+            return TestResult::Fail("could not plant opaque-test directory");
+        };
+        let name = if xattr.is_some() { "kept" } else { "secret" };
+        if !matches!(poll_once_overlay(dir.create(name)), Some(Ok(_))) {
+            return TestResult::Fail("could not plant opaque-test file");
+        }
+        if let Some(xattr) = xattr {
+            if !matches!(
+                poll_once_overlay(dir.set_xattr(xattr, b"y", 0)),
+                Some(Ok(()))
+            ) {
+                return TestResult::Fail("could not plant opaque xattr");
+            }
+        }
+    }
+    // The userxattr form on a second directory, upper-only.
+    let Some(Some(dir2)) = poll_once_overlay(upper.root().mkdir("dir2")).map(|r| r.ok()) else {
+        return TestResult::Fail("could not plant userxattr directory");
+    };
+    if !matches!(
+        poll_once_overlay(dir2.set_xattr("user.overlay.opaque", b"y", 0)),
+        Some(Ok(()))
+    ) {
+        return TestResult::Fail("could not plant user opaque xattr");
+    }
+    let Some(Some(lower_dir2)) = poll_once_overlay(lower.root().mkdir("dir2")).map(|r| r.ok())
+    else {
+        return TestResult::Fail("could not plant lower dir2");
+    };
+    if !matches!(poll_once_overlay(lower_dir2.create("secret2")), Some(Ok(_))) {
+        return TestResult::Fail("could not plant lower secret2");
+    }
+
+    let ov = OverlayFs::new("ovo", upper.root(), vec![lower.root() as Arc<dyn DirOps>]);
+    let root = ov.root();
+    for (dir_name, kept, secret) in [("dir", Some("kept"), "secret"), ("dir2", None, "secret2")] {
+        let Some(Some(dir)) = poll_once_overlay(root.lookup_dir_async(dir_name)).map(|r| r.ok())
+        else {
+            return TestResult::Fail("merged opaque directory did not resolve");
+        };
+        if poll_once_overlay(dir.lookup_async(secret)).is_some_and(|r| r.is_ok()) {
+            return TestResult::Fail("opaque xattr did not hide the lower name from lookup");
+        }
+        if let Some(kept) = kept {
+            if poll_once_overlay(dir.lookup_async(kept)).is_none_or(|r| r.is_err()) {
+                return TestResult::Fail("upper name in opaque directory went missing");
+            }
+        }
+        let Some(Some(entries)) = poll_once_overlay(dir.enumerate_async(0, 64)).map(|r| r.ok())
+        else {
+            return TestResult::Fail("merged opaque directory did not enumerate");
+        };
+        if entries.iter().any(|(name, _)| name == secret) {
+            return TestResult::Fail("opaque xattr did not hide the lower name from listing");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_overlay_linux_opaque_xattr_hides_lower);
+
 /// A file created through the overlay lands in the upper layer and is
 /// invisible in the lower layer.
 fn smoke_overlay_create_lands_in_upper() -> TestResult {
@@ -6825,6 +7408,51 @@ fn smoke_overlay_whiteout_unlink() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem", smoke_overlay_whiteout_unlink);
+
+/// A refused `link_node` leaves a removed lower file removed, and an accepted
+/// one takes its name.
+fn smoke_overlay_refused_link_keeps_whiteout() -> TestResult {
+    use crate::{DirOps, FsInstance, MemFs, OverlayFs};
+    use alloc::sync::Arc;
+    use alloc::vec;
+
+    let lower = Arc::new(MemFs::with_seeds("ov-link-lower", &[("gone", b"g")]));
+    let upper = Arc::new(MemFs::new("ov-link-upper"));
+    let ov = OverlayFs::new(
+        "ov-link",
+        upper.root(),
+        vec![lower.root() as Arc<dyn DirOps>],
+    );
+    let root = ov.root();
+    if !matches!(poll_once_overlay(root.unlink("gone")), Some(Ok(()))) {
+        return TestResult::Fail("overlay unlink(gone) failed");
+    }
+    let Some(Ok(exclusive)) = poll_once_overlay(root.tmpfile(0o600)) else {
+        return TestResult::Fail("overlay tmpfile failed");
+    };
+    exclusive.forbid_first_link();
+    if !matches!(
+        poll_once_overlay(root.link_node("gone", exclusive)),
+        Some(Err(crate::FsError::NotFound))
+    ) {
+        return TestResult::Fail("an O_EXCL tmpfile was not refused with NotFound");
+    }
+    if root.lookup("gone").is_some() {
+        return TestResult::Fail("a refused link brought a removed lower file back");
+    }
+    let Some(Ok(node)) = poll_once_overlay(root.tmpfile(0o600)) else {
+        return TestResult::Fail("overlay tmpfile failed");
+    };
+    if !matches!(
+        poll_once_overlay(root.link_node("gone", node)),
+        Some(Ok(()))
+    ) || root.lookup("gone").is_none()
+    {
+        return TestResult::Fail("a tmpfile could not take a removed file's name");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_overlay_refused_link_keeps_whiteout);
 
 /// Copy-up on write: writing to a lower-only file copies it into upper
 /// and directs the write there; the lower stays unmodified.
@@ -7759,45 +8387,6 @@ fn smoke_devfs_console_vt_activate_forwards() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_devfs_console_vt_activate_forwards);
 
-/// An empty `/dev/uinput` read must NOT report end-of-file.
-///
-/// `read() == 0` on a character device means the device hung up. The control
-/// file previously returned `Ok(0)` unconditionally, with a comment calling
-/// EOF "the safe answer" — it is the opposite. A reader takes it as the
-/// device going away and tears it down.
-///
-/// Linux's uinput read drains pending force-feedback requests; with none
-/// pending it BLOCKS, or returns EAGAIN on an O_NONBLOCK fd. It returns 0
-/// only at a real hangup.
-///
-/// This is the third instance of this bug class in this tree: PtyMaster::read
-/// returning 0 on an empty ring left the `foot` terminal blank (the terminal
-/// concluded its shell had exited), and the same phantom 0 on a pipe broke
-/// GLib's dbus line-read ("Unexpected lack of content trying to read a
-/// line"). The file op now expresses the empty-live-device case directly as
-/// `FsError::WouldBlock`; `sys_read` turns that into EAGAIN or a park.
-fn smoke_dev_uinput_empty_read_is_not_eof() -> TestResult {
-    use crate::devfs_input::UinputControlFile;
-    use crate::{FileOps, FsError};
-
-    let file = UinputControlFile::new();
-
-    if !file.nonblock_read_eagain() {
-        return TestResult::Fail(
-            "uinput does not opt into EAGAIN-on-empty; an O_NONBLOCK reader gets a \
-             phantom EOF and tears the device down",
-        );
-    }
-    // The raw op explicitly distinguishes "no request yet" from EOF.
-    let mut buf = [0u8; 32];
-    match poll_once_devfs_input(file.read(0, &mut buf)) {
-        Some(Err(FsError::WouldBlock)) => TestResult::Pass,
-        Some(Ok(_)) => TestResult::Fail("uinput read returned bytes NARF never synthesises"),
-        _ => TestResult::Fail("uinput empty read did not report would-block"),
-    }
-}
-kernel_test_in!("filesystem", smoke_dev_uinput_empty_read_is_not_eof);
-
 /// `fs_inode_can_poll` follows the inode's type, not the filesystem.
 ///
 /// Linux installs `file_operations` at open time, and which set it picks
@@ -8133,12 +8722,135 @@ kernel_test_in!(
     smoke_root_mount_boot_only_skips_unidentified_disks
 );
 
+/// With `root=UUID=` / `PARTUUID=` / `PARTLABEL=` naming an identity that
+/// built-in and removable disks carry, the walk tries the built-in ones first
+/// although they were registered last, and the removable ones after them. A
+/// removable disk that alone carries the identity, or is selected by name,
+/// gives way to none.
+fn smoke_root_mount_built_in_disk_before_removable_copy() -> TestResult {
+    use crate::root_mount::{passed_over, walk_order};
+    use crate::root_selector::RootSelector;
+    use alloc::string::String;
+    use alloc::sync::Arc;
+    use narf_block::disk_policy::{self, DiskPolicy};
+    use narf_block::registry::PartitionMetadata;
+
+    struct Zeros;
+    impl narf_block::BlockDeviceSync for Zeros {
+        fn lba_size(&self) -> u32 {
+            512
+        }
+        fn capacity(&self) -> u64 {
+            64
+        }
+        fn read(&self, _: u64, n: u16, out: &mut [u8]) -> Result<(), narf_block::BlockIoError> {
+            out[..n as usize * 512].fill(0);
+            Ok(())
+        }
+        fn write(&self, _: u64, _: u16, _: &[u8]) -> Result<(), narf_block::BlockIoError> {
+            Ok(())
+        }
+    }
+    const SHARED: &str = "5f1c7a52-9d0e-4b7e-8c55-aa0c1b2d3e4f";
+    const CARD_ONLY: &str = "5f1c7a52-9d0e-4b7e-8c55-aa0c1b2d3e50";
+    let meta = |fs_uuid: &str, partuuid: &str| {
+        Some(PartitionMetadata {
+            fs_uuid: String::from(fs_uuid),
+            partuuid: String::from(partuuid),
+            partlabel: String::from("narf-root-copy"),
+            ..Default::default()
+        })
+    };
+    const REMOVABLE: [(&str, &str); 4] = [
+        ("usb-msc93", "usb-msc93p1"),
+        ("sdhci93", "sdhci93p1"),
+        ("mmcblk93", "mmcblk93p1"),
+        ("sd93", "sd93p1"),
+    ];
+    const BUILT_IN: [(&str, &str); 2] = [("emmc93", "emmc93p1"), ("rootcopy0", "rootcopy0p1")];
+    const CARD: &str = "sdhci93p2";
+    for (disk, partition) in REMOVABLE.into_iter().chain(BUILT_IN) {
+        narf_block::register_block_device(disk, Arc::new(Zeros));
+        let meta = meta(SHARED, SHARED);
+        narf_block::register_partition_device(partition, disk, Arc::new(Zeros), meta);
+    }
+    let card_only = meta(CARD_ONLY, CARD_ONLY);
+    narf_block::register_partition_device(CARD, "sdhci93", Arc::new(Zeros), card_only);
+
+    let result = (|| {
+        disk_policy::__set_policy_for_test(Some(DiskPolicy::All));
+        let position = |devices: &[narf_block::RegisteredBlockDevice], name: &str| {
+            devices
+                .iter()
+                .position(|entry| entry.name == name)
+                .ok_or("test disk missing")
+        };
+        for selector in [
+            RootSelector::ByFsUuid(String::from(SHARED)),
+            RootSelector::ByPartUuid(SHARED.to_ascii_uppercase()),
+            RootSelector::ByPartLabel(String::from("narf-root-copy")),
+        ] {
+            let devices = walk_order(Some(&selector));
+            for (_, built_in) in BUILT_IN {
+                let at = position(&devices, built_in)?;
+                let over = passed_over(&devices[at], &devices, &selector);
+                for (_, removable) in REMOVABLE {
+                    if position(&devices, removable)? < at {
+                        return Err("a removable copy came before a built-in disk");
+                    }
+                    if !over.contains(&removable) {
+                        return Err("a removable copy was passed over without a word");
+                    }
+                }
+                if BUILT_IN.iter().any(|(_, name)| over.contains(name)) {
+                    return Err("a built-in disk was counted as removable");
+                }
+            }
+            for (_, removable) in REMOVABLE {
+                let at = position(&devices, removable)?;
+                if !passed_over(&devices[at], &devices, &selector).is_empty() {
+                    return Err("a removable root was reported as passed over");
+                }
+            }
+        }
+        let only = RootSelector::ByFsUuid(String::from(CARD_ONLY));
+        let devices = walk_order(Some(&only));
+        position(&devices, CARD)?;
+        let built_in = position(&devices, BUILT_IN[1].1)?;
+        if passed_over(&devices[built_in], &devices, &only) != [CARD] {
+            return Err("disks without the identity were taken for copies");
+        }
+        let named = RootSelector::ByName(String::from("usb-msc93p1"));
+        for selector in [None, Some(&named)] {
+            let devices = walk_order(selector);
+            if position(&devices, "usb-msc93p1")? > position(&devices, "rootcopy0p1")? {
+                return Err("a walk without an identity left registration order");
+            }
+        }
+        Ok(())
+    })();
+    disk_policy::__set_policy_for_test(None);
+    narf_block::unregister_block_device(CARD);
+    for (disk, partition) in REMOVABLE.into_iter().chain(BUILT_IN) {
+        narf_block::unregister_block_device(partition);
+        narf_block::unregister_block_device(disk);
+    }
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "filesystem/root_selector",
+    smoke_root_mount_built_in_disk_before_removable_copy
+);
+
 // ── #3177 L1b: Mount mountpoint + parent id ─────────────────────────────
 // Refs #3177. The mountpoint dentry and covering-mount id recorded on
 // `Mount` at attach time, and the `mount_at_dentry` / `mount_by_id`
 // lookups the pinned walk uses for follow-down / follow-up.
 //
-// The fixture is a fresh, empty mount namespace (`from_mounts(&[], None)`)
+// The fixture is a fresh, empty mount namespace (`from_mounts(&[], None, None)`)
 // so no boot-time mount can cover the test paths: the first attach in it
 // is a genuine root attach (no mountpoint, no parent), and a second
 // attach at the same path stacks exactly on the first — its mountpoint is
@@ -8164,7 +8876,7 @@ type StackedMounts = (
 fn l1b_stacked_mounts() -> Option<StackedMounts> {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace};
     use alloc::sync::Arc;
-    let ns = MountNamespace::from_mounts(&[], None);
+    let ns = MountNamespace::from_mounts(&[], None, None);
     let auth = bootstrap_mount_authority();
     let parent_fs: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("l1b-parent", &[]));
     ns.mount_arc(&auth, "/l1b-a", parent_fs).ok()?;
@@ -8214,7 +8926,7 @@ kernel_test_in!("filesystem", smoke_mount_records_mountpoint_and_parent);
 fn smoke_mount_initial_root_has_no_mountpoint_or_parent() -> TestResult {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace};
     use alloc::sync::Arc;
-    let ns = MountNamespace::from_mounts(&[], None);
+    let ns = MountNamespace::from_mounts(&[], None, None);
     let auth = bootstrap_mount_authority();
     let fs: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("l1b-root", &[]));
     if ns.mount_arc(&auth, "/", fs).is_err() {
@@ -8302,7 +9014,7 @@ fn pinned_walk_ns(
 ) -> Option<(alloc::sync::Arc<crate::MountNamespace>, crate::MountLink)> {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace};
     use alloc::sync::Arc;
-    let ns = MountNamespace::from_mounts(&[], None);
+    let ns = MountNamespace::from_mounts(&[], None, None);
     let auth = bootstrap_mount_authority();
     let root_fs: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds(name, &[("marker", b"")]));
     poll_once_resolve(root_fs.root().mkdir("dir"))?.ok()?;
@@ -8353,6 +9065,7 @@ fn pinned_walk_scoped(
         true,
         scope,
         ns,
+        None,
     ))?
     .ok()
 }
@@ -8381,7 +9094,7 @@ fn smoke_pinned_walk_follows_down_to_the_topmost_overmount() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != upper_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "upper")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "upper")
     {
         return TestResult::Fail("the walk did not reach the topmost mount at /dir");
     }
@@ -8420,7 +9133,7 @@ fn smoke_pinned_walk_pivot_preserves_the_covered_mount() -> TestResult {
         return TestResult::Fail("walk into the old mount did not complete");
     };
     if ns.mount_id_at("/dir/oldroot/dir") != Some(walk.mount.id)
-        || !matches!(walk.target, Some(PinnedTarget::Leaf { ref name }) if name == "original")
+        || !matches!(walk.target, Some(PinnedTarget::Leaf { ref name, .. }) if name == "original")
     {
         return TestResult::Fail("old root's directory crossed into the new root's overmount");
     }
@@ -8454,7 +9167,7 @@ fn smoke_pinned_walk_dotdot_from_a_mount_root_lands_beside_its_mountpoint() -> T
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != root.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "marker")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "marker")
         || Dentry::d_path(&walk.dir, &root.root).as_deref() != Some("/")
     {
         return TestResult::Fail("`..` from the mount root did not land beside its mountpoint");
@@ -8508,7 +9221,8 @@ fn smoke_pinned_walk_no_xdev_measures_from_a_nested_dirfd_mount() -> TestResult 
         Some(walk)
             if walk.error.is_none()
                 && walk.mount.id == inner_id
-                && matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "f") => {}
+                && matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "f") => {
+        }
         _ => return TestResult::Fail("NO_XDEV refused a path on the dirfd's own mount"),
     }
     let past_it = pinned_walk_scoped(
@@ -8607,7 +9321,7 @@ fn smoke_pinned_walk_crosses_fresh_mountpoint() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != sub_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
     {
         return TestResult::Fail("the walk did not cross the fresh mountpoint");
     }
@@ -8662,7 +9376,7 @@ fn smoke_pinned_walk_negative_dentry_does_not_shadow_fresh_mount() -> TestResult
             return TestResult::Fail("the post-mount walk did not complete");
         };
         let target_ok = if leaf {
-            matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+            matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
         } else {
             matches!(&walk.target, Some(PinnedTarget::Directory))
         };
@@ -8726,7 +9440,7 @@ fn smoke_pinned_walk_fresh_mountpoint_namespace_isolation() -> TestResult {
         return TestResult::Fail("the owning walk did not complete");
     };
     if walk.mount.id != sub_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
     {
         return TestResult::Fail("the owning namespace stopped crossing after mkdir");
     }
@@ -8768,7 +9482,7 @@ fn smoke_pinned_walk_deep_fresh_mountpoint() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != sub_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
     {
         return TestResult::Fail("the walk did not reach the deep fresh mount");
     }
@@ -8810,7 +9524,7 @@ fn smoke_pinned_walk_stacked_fresh_mounts_and_unmount() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != upper_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "upper")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "upper")
     {
         return TestResult::Fail("the walk did not reach the topmost fresh mount");
     }
@@ -8825,7 +9539,7 @@ fn smoke_pinned_walk_stacked_fresh_mounts_and_unmount() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != lower_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "lower")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "lower")
     {
         return TestResult::Fail("the walk did not reach the revealed fresh mount");
     }
@@ -8870,7 +9584,7 @@ fn smoke_pinned_walk_dotdot_and_no_xdev_at_fresh_mountpoint() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != root.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "marker")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "marker")
         || Dentry::d_path(&walk.dir, &root.root).as_deref() != Some("/")
     {
         return TestResult::Fail("`..` from a fresh mount root did not land beside it");
@@ -8917,7 +9631,7 @@ fn smoke_pinned_walk_moved_fresh_mount() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != sub_id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
     {
         return TestResult::Fail("the walk did not reach the moved fresh mount");
     }
@@ -8968,7 +9682,7 @@ fn smoke_pinned_walk_snapshot_of_fresh_mount() -> TestResult {
         return TestResult::Fail("the snapshot walk did not complete");
     };
     if walk.mount.id != snap_sub.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
     {
         return TestResult::Fail("the snapshot walk did not cross the fresh mountpoint");
     }
@@ -8984,7 +9698,7 @@ fn smoke_pinned_walk_snapshot_of_fresh_mount() -> TestResult {
         return TestResult::Fail("the snapshot `..` walk did not complete");
     };
     if walk.mount.id != snap_root.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "marker")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "marker")
     {
         return TestResult::Fail("snapshot `..` did not land beside the fresh mountpoint");
     }
@@ -9010,7 +9724,7 @@ fn smoke_pinned_walk_fresh_file_bind_mount() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != root.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "freshfile")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "freshfile")
     {
         return TestResult::Fail("the fresh file bind did not classify as a leaf");
     }
@@ -9042,7 +9756,7 @@ fn smoke_pinned_walk_covered_fresh_mount_stays_covered() -> TestResult {
     }
     // Overmount the ancestor: the deep mount is covered and must not
     // be reached through the overmount by path equality.
-    if ns.mount_arc(&auth, "/a", upper).is_err() {
+    if ns.mount_arc_on_top(&auth, "/a", upper, 0, None).is_err() {
         return TestResult::Fail("overmounting the ancestor failed");
     }
     let Some(upper_id) = ns.mount_id_at("/a") else {
@@ -9071,8 +9785,8 @@ fn smoke_pinned_walk_mount_attached_before_covering_root() -> TestResult {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace, PinnedTarget};
     use alloc::sync::Arc;
     // Boot assembly order: /dev before /, so the /dev mount records
-    // no parent and no mountpoint.
-    let ns = MountNamespace::from_mounts(&[], None);
+    // no mountpoint, and a parent only once the root is there.
+    let ns = MountNamespace::from_mounts(&[], None, None);
     let auth = bootstrap_mount_authority();
     let dev: Arc<dyn FsInstance> =
         Arc::new(MemFs::with_seeds("fresh-orphan-dev", &[("file", b"")]));
@@ -9094,7 +9808,7 @@ fn smoke_pinned_walk_mount_attached_before_covering_root() -> TestResult {
         return TestResult::Fail("the walk did not complete");
     };
     if walk.mount.id != dev.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "file")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "file")
     {
         return TestResult::Fail("the walk did not cross into the orphan mount");
     }
@@ -9102,7 +9816,7 @@ fn smoke_pinned_walk_mount_attached_before_covering_root() -> TestResult {
         return TestResult::Fail("the `..` walk did not complete");
     };
     if walk.mount.id != root.id
-        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "marker")
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name, .. }) if name == "marker")
     {
         return TestResult::Fail("`..` from the orphan mount did not land beside it");
     }
@@ -9111,6 +9825,339 @@ fn smoke_pinned_walk_mount_attached_before_covering_root() -> TestResult {
 kernel_test_in!(
     "filesystem/pinned_walk",
     smoke_pinned_walk_mount_attached_before_covering_root
+);
+
+/// A directory of a disk or network filesystem: it answers no synchronous
+/// lookup, and says so.
+struct DiskDir {
+    inner: alloc::sync::Arc<dyn crate::DirOps>,
+    /// Whether the dcache holds its entries, as those of a disk filesystem; a
+    /// network filesystem makes a new handle for each lookup.
+    cached: bool,
+}
+impl crate::DirOps for DiskDir {
+    fn ino(&self) -> u64 {
+        self.inner.ino()
+    }
+    fn rcu_walkable(&self) -> bool {
+        self.cached
+    }
+    fn dcache_identity(&self) -> (usize, u64, u64) {
+        if self.cached {
+            self.inner.dcache_identity()
+        } else {
+            (core::ptr::from_ref(self).addr(), 0, 0)
+        }
+    }
+    fn lookup(&self, _name: &str) -> Option<alloc::sync::Arc<dyn crate::FileOps>> {
+        None
+    }
+    fn lookup_dir(&self, _name: &str) -> Option<alloc::sync::Arc<dyn crate::DirOps>> {
+        None
+    }
+    fn try_lookup(
+        &self,
+        _name: &str,
+    ) -> Result<alloc::sync::Arc<dyn crate::FileOps>, crate::FsError> {
+        Err(crate::FsError::Unsupported)
+    }
+    fn try_lookup_dir(
+        &self,
+        _name: &str,
+    ) -> Result<alloc::sync::Arc<dyn crate::DirOps>, crate::FsError> {
+        Err(crate::FsError::Unsupported)
+    }
+    fn iter<'a>(&'a self) -> alloc::boxed::Box<dyn Iterator<Item = crate::DirEntry> + 'a> {
+        alloc::boxed::Box::new(core::iter::empty())
+    }
+    fn lookup_async<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> crate::FsFuture<'a, alloc::sync::Arc<dyn crate::FileOps>> {
+        self.inner.lookup_async(name)
+    }
+    fn lookup_dir_async<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> crate::FsFuture<'a, alloc::sync::Arc<dyn crate::DirOps>> {
+        alloc::boxed::Box::pin(async move {
+            let inner = match self.inner.lookup_dir_async(name).await {
+                // What several filesystems say of a name that is no directory.
+                Err(crate::FsError::NotFound) if self.inner.lookup(name).is_some() => {
+                    return Err(crate::FsError::InvalidPath);
+                }
+                found => found?,
+            };
+            let cached = self.cached;
+            Ok(alloc::sync::Arc::new(DiskDir { inner, cached })
+                as alloc::sync::Arc<dyn crate::DirOps>)
+        })
+    }
+}
+
+struct DiskFs {
+    inner: crate::MemFs,
+    cached: bool,
+}
+impl crate::FsInstance for DiskFs {
+    fn root(&self) -> alloc::sync::Arc<dyn crate::DirOps> {
+        alloc::sync::Arc::new(DiskDir {
+            inner: crate::FsInstance::root(&self.inner),
+            cached: self.cached,
+        })
+    }
+    fn name(&self) -> &str {
+        "disk"
+    }
+}
+
+/// The way up from a mount leads through the filesystem it is on, also when that
+/// answers no synchronous lookup: from `/dev`, mounted before a root on a disk
+/// was, and from mounts on a file and below a directory of that root.
+fn smoke_mounts_on_a_disk_root_can_be_left() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace, PinnedTarget};
+    use alloc::sync::Arc;
+    for cached in [true, false] {
+        let ns = MountNamespace::from_mounts(&[], None, None);
+        let auth = bootstrap_mount_authority();
+        let disk = MemFs::with_seeds("disk-root", &[("file", b"")]);
+        let Some(Ok(sub)) = poll_once_resolve(disk.root().mkdir("sub")) else {
+            return TestResult::Fail("mkdir failed");
+        };
+        let disk = Arc::new(DiskFs {
+            inner: disk,
+            cached,
+        });
+        // The kernel's own mounts, which go beneath those made before.
+        let table = ns.store();
+        let memfs = |name| Arc::new(MemFs::with_seeds(name, &[])) as Arc<dyn FsInstance>;
+        if table.mount_arc(&auth, "/dev", memfs("disk-dev")).is_err()
+            || table.mount_arc(&auth, "/", disk).is_err()
+            || table.mount_arc(&auth, "/file", memfs("disk-file")).is_err()
+            || table
+                .mount_arc(&auth, "/sub/deep", memfs("disk-deep"))
+                .is_err()
+        {
+            return TestResult::Fail("mounting failed");
+        }
+        let mount_at = |path| ns.mount_id_at(path).and_then(|id| ns.mount_by_id(id));
+        let Some(root) = mount_at("/") else {
+            return TestResult::Fail("no root mount");
+        };
+        let ways = [("/dev", None), ("/file", None), ("/sub/deep", Some(&sub))];
+        for (path, between) in ways {
+            let Some(mount) = mount_at(path).filter(|mount| mount.path == path) else {
+                return TestResult::Fail("a mount is not there");
+            };
+            let walk = crate::ancestors_async(mount.root.clone(), mount.clone(), &*ns);
+            let Some(Ok(above)) = poll_once_resolve(walk) else {
+                return TestResult::Fail("no way up from a mount on a disk root");
+            };
+            let [first, middle @ .., last] = above.as_slice() else {
+                return TestResult::Fail("the way up ended on the mount itself");
+            };
+            if first.1.id != mount.id || last.1.id != root.id || !Arc::ptr_eq(&last.0, &root.root) {
+                return TestResult::Fail("the way up does not end at the root");
+            }
+            // Without the mountpoint itself, which the mount hides.
+            let middle = middle
+                .iter()
+                .map(|(dir, _)| dir.directory().map(|dir| dir.ino()));
+            if !middle.eq(between.map(|dir| Some(dir.ino()))) {
+                return TestResult::Fail("wrong directories on the way up");
+            }
+        }
+
+        let Some(dev) = mount_at("/dev") else {
+            return TestResult::Fail("no mount at /dev");
+        };
+        let Some(walk) = pinned_walk(&ns, &dev, dev.root.clone(), &root, "../sub") else {
+            return TestResult::Fail("the walk did not complete");
+        };
+        if walk.mount.id != root.id || !matches!(walk.target, Some(PinnedTarget::Directory)) {
+            return TestResult::Fail(".. from /dev did not lead into the root filesystem");
+        }
+        // A name that the filesystem does have is no placeholder afterwards.
+        let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "sub/none") else {
+            return TestResult::Fail("the walk back did not complete");
+        };
+        let reached = walk.dir.directory().map(|dir| dir.ino());
+        if reached != Some(sub.ino()) || walk.dir.is_mountpoint_placeholder() {
+            return TestResult::Fail("a directory of the disk was replaced by a placeholder");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_mounts_on_a_disk_root_can_be_left
+);
+
+/// `..` stops at the root of the task (`path_equal(&nd->path, &nd->root)`), also
+/// where the filesystem gives each walk another dentry for that directory: from
+/// a directory below it, and from the root of a mount below it.
+fn smoke_dotdot_stops_at_a_root_with_another_dentry() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace, PinnedStart};
+    use alloc::sync::Arc;
+    for cached in [true, false] {
+        let ns = MountNamespace::from_mounts(&[], None, None);
+        let auth = bootstrap_mount_authority();
+        let disk = MemFs::with_seeds("jail-disk", &[]);
+        let Some(Ok(jail)) = poll_once_resolve(disk.root().mkdir("jail")) else {
+            return TestResult::Fail("mkdir failed");
+        };
+        let Some(Ok(_)) = poll_once_resolve(jail.mkdir("dir")) else {
+            return TestResult::Fail("mkdir failed");
+        };
+        let disk = Arc::new(DiskFs {
+            inner: disk,
+            cached,
+        });
+        let deep: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("jail-deep", &[]));
+        let table = ns.store();
+        if table.mount_arc(&auth, "/", disk).is_err()
+            || table.mount_arc(&auth, "/jail/dir/deep", deep).is_err()
+        {
+            return TestResult::Fail("mounting failed");
+        }
+        let mount_at = |path| ns.mount_id_at(path).and_then(|id| ns.mount_by_id(id));
+        let (Some(root), Some(deep)) = (mount_at("/"), mount_at("/jail/dir/deep")) else {
+            return TestResult::Fail("a mount is not there");
+        };
+        let from_top = |path| {
+            pinned_walk(&ns, &root, root.root.clone(), &root, path)
+                .filter(|walk| walk.remaining.is_empty())
+                .map(|walk| PinnedStart {
+                    dentry: walk.dir,
+                    mount: walk.mount,
+                })
+        };
+        let (Some(pin), Some(dir)) = (from_top("jail"), from_top("jail/dir")) else {
+            return TestResult::Fail("a directory was not found");
+        };
+        if cached {
+            // For want of room, or because the name changed for a while.
+            let Some(top) = root.root.directory() else {
+                return TestResult::Fail("the root is no directory");
+            };
+            drop(crate::pathwalk::begin_path_mutation(&*top, &["jail"]));
+        }
+        let deep = PinnedStart {
+            dentry: deep.root.clone(),
+            mount: deep,
+        };
+        for (start, path) in [
+            (&dir, ".."),
+            (&dir, "../.."),
+            (&deep, "../.."),
+            (&deep, "../../.."),
+            (&deep, "../../../dir/../.."),
+        ] {
+            let walk = crate::resolve_pinned_async(
+                start.clone(),
+                pin.clone(),
+                path,
+                true,
+                crate::PinnedScope::default(),
+                &*ns,
+                None,
+            );
+            let Some(Ok(walk)) = poll_once_resolve(walk) else {
+                return TestResult::Fail("the walk did not complete");
+            };
+            let reached = walk.dir.directory().map(|dir| dir.ino());
+            if walk.mount.id != root.id || reached != Some(jail.ino()) {
+                return TestResult::Fail(".. did not stop at the root of the task");
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_dotdot_stops_at_a_root_with_another_dentry
+);
+
+/// The kernel mounts `/tmp` and the like before the root. A mount on top of one
+/// of those is found by a walk, and led out of, whether or not the root has a
+/// directory there.
+fn smoke_pinned_walk_mount_stacked_on_one_made_before_the_root() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace};
+    use alloc::sync::Arc;
+    for with_dirs in [false, true] {
+        let ns = MountNamespace::from_mounts(&[], None, None);
+        let auth = bootstrap_mount_authority();
+        let disk = MemFs::with_seeds("stack-root", &[("marker", b"")]);
+        if with_dirs {
+            let Some(Ok(_)) = poll_once_resolve(disk.root().mkdir("tmp")) else {
+                return TestResult::Fail("mkdir failed");
+            };
+        }
+        let table = ns.store();
+        let memfs = |name| Arc::new(MemFs::with_seeds(name, &[])) as Arc<dyn FsInstance>;
+        if table
+            .mount_arc(&auth, "/tmp", memfs("stack-first"))
+            .is_err()
+            || table
+                .mount_arc(&auth, "/mnt/boot", memfs("stack-boot"))
+                .is_err()
+            || table.mount_arc(&auth, "/", Arc::new(disk)).is_err()
+            || table.mount_arc(&auth, "/mnt", memfs("stack-mnt")).is_err()
+            || table
+                .mount_arc(&auth, "/tmp", memfs("stack-second"))
+                .is_err()
+        {
+            return TestResult::Fail("mounting failed");
+        }
+        let mount_at = |path| ns.mount_id_at(path).and_then(|id| ns.mount_by_id(id));
+        let Some(root) = mount_at("/") else {
+            return TestResult::Fail("no root mount");
+        };
+        for (path, missing, up) in [
+            ("/tmp", "tmp/missing", "../marker"),
+            ("/mnt/boot", "mnt/boot/missing", "../../marker"),
+        ] {
+            let Some(mount) = mount_at(path).filter(|mount| mount.path == path) else {
+                return TestResult::Fail("a mount is not there");
+            };
+            let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, missing) else {
+                return TestResult::Fail("the walk down did not complete");
+            };
+            if walk.mount.id != mount.id || walk.remaining != ["missing"] {
+                return TestResult::Fail("the walk did not reach the mount on top");
+            }
+            let Some(walk) = pinned_walk(&ns, &mount, mount.root.clone(), &root, up) else {
+                return TestResult::Fail("the walk up did not complete");
+            };
+            if walk.mount.id != root.id || !walk.remaining.is_empty() {
+                return TestResult::Fail("the walk up did not reach the root");
+            }
+            let way = crate::ancestors_async(mount.root.clone(), mount, &*ns);
+            let Some(Ok(above)) = poll_once_resolve(way) else {
+                return TestResult::Fail("no way up from the mount");
+            };
+            if above.last().is_none_or(|(_, on)| on.id != root.id) {
+                return TestResult::Fail("the way up does not end at the root");
+            }
+        }
+
+        // They outlive the mount that was slid in beneath them.
+        let Some(second) = mount_at("/tmp") else {
+            return TestResult::Fail("no mount at /tmp");
+        };
+        if table.mount_arc(&auth, "/", memfs("stack-over")).is_err() || ns.unmount("/").is_err() {
+            return TestResult::Fail("mounting another root for a while failed");
+        }
+        let walk = pinned_walk(&ns, &root, root.root.clone(), &root, "tmp/missing");
+        if walk.is_none_or(|walk| walk.mount.id != second.id) {
+            return TestResult::Fail("the mount on top was lost with the other root");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_mount_stacked_on_one_made_before_the_root
 );
 
 // Fd-install primitive (`IoctlContext::reserve_fd` +

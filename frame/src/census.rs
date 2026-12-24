@@ -530,12 +530,49 @@ pub fn capture() {
 // `intel-npu` entry keeps main's `intel-npu-no-builtin` cfg
 // gate (semantic union). CI's census smoke on the rebased
 // head is the judge.
+// DELTA (2026-12-16, platform sensors lane, #3755 remainder 4):
+// Subsys gains `hwmon-lm75` and `hwmon-ina226` (directly after
+// `hwmon-spd5118`, their registration order in
+// `drivers/hwmon/src/lib.rs`); each registers a Stage::Device
+// bind job, so device gains `lm75` and `ina226` after `spd5118`.
+// Subsys is now 198, device 46, total 364. Derived from the
+// registration sites, not a fresh capture; CI's census smoke
+// is the judge.
+// DELTA (2026-12-17, #4329 ina219 lane): Subsys gains
+// `hwmon-ina219` (after `hwmon-ina226`, its registration order
+// in `drivers/hwmon/src/lib.rs`) and the `hwmon-sht3x` entry
+// the #4198 lane omitted; device gains `ina219` and `sht3x`
+// after `ina226`. Subsys is now 200, device 48. Derived from
+// the registration sites; CI's census smoke is the judge.
+// CORRECTION (2026-12-22, tip e0597255): the table predates twenty
+// registrations and one removal that landed on main since the last
+// entry. Read from CI run 51111889142's x86_64 `init:` lines; the six
+// Subsys names that other initcalls register print no such line and make
+// up the rest of the 208 its `census-mismatch` line counts. core gains
+// `psi-averages`; postcore `syscore-ops`; subsys `smbus-opregion`,
+// `dwc2`, `dwc3`, `acpi-pcc`, `hwmon-vendor-laptop`, `amd-ccp`,
+// `leds/fw-dt`, `serial-bcm2835-aux-uart` and `goodix-berlin-dt`, and
+// loses the second `ipmi` (now `ipmi-si` in device); device
+// `gpiochip-devfs`, `acpi-gpio-opregion`, `spidev-devfs`,
+// `goodix-gt9xx`, `pcieport` and `ipmi-si`; late `acpi-gpio-events`,
+// `goodix-berlin-dt-late` and `bluetooth-h4-boot`. Total is now 387.
+// DELTA (2026-12-22, PVSCSI): Subsys gains `pvscsi` (after `mpt3sas`,
+// its registration order in `drivers/storage/src/lib.rs`), Late gains
+// `pvscsi-monitor` (before `rtsx-card-poll`). Derived from the
+// registration sites.
+// DELTA (2026-12-22, ata_piix): Subsys gains `ata_piix` (after `ahci`),
+// Late gains `scsi-media-monitor` (after `pvscsi-monitor`).
+// DELTA (2026-12-22, e100): Subsys gains `e100` (before `e1000`).
+// DELTA (2026-12-22, /dev/watchdog): Subsys gains `watchdog-i6300esb`
+// (after `watchdog-bcm2835`), Device drops `watchdog-bridge`.
+// DELTA (2026-12-22, pvpanic): Subsys gains `pvpanic` (after `tpm`),
+// Device gains `pvpanic-acpi` (before `intel-pmc-core`).
 //
-// The recording is reality, not an ideal: `ipmi`, `itco_wdt`,
-// and `usb-r8152` each register
-// twice at Subsys (pre-existing duplicate registrations; the census
-// exists to surface exactly this kind of drift — fixing them is not
-// this lane's scope).
+// The recording is reality, not an ideal: `itco_wdt`,
+// `usb-r8152`, `usb-ax88179` and `usb-lan95xx` each register twice at
+// Subsys (pre-existing duplicate registrations; the census exists to
+// surface exactly this kind of drift — fixing them is not this lane's
+// scope).
 //
 // aarch64: NOT YET RECORDED. The capture run was interrupted twice
 // by VM replacements; rather than ship an unverified table, the
@@ -551,9 +588,14 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "luks-credential-provider",
         "dynamic-debug",
     ], // early: 3
-    &["loadavg-sampler", "ntp-second-timer", "dmi-scan"], // core: 3
-    &["cpu-idle", "thermal-registry"],                    // postcore: 2
-    &["mce"],                                             // arch: 1
+    &[
+        "loadavg-sampler",
+        "psi-averages",
+        "ntp-second-timer",
+        "dmi-scan",
+    ], // core: 4
+    &["cpu-idle", "syscore-ops", "thermal-registry"], // postcore: 3
+    &["mce"],                                         // arch: 1
     &[
         "modules-abi",
         "modules-initramfs-autoload",
@@ -582,6 +624,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "virtio-console-pci",
         "cxgb4",
         "aqc1xx",
+        "e100",
         "e1000",
         "i40e",
         "realtek",
@@ -613,13 +656,16 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "bcm2835-gpio-dt",
         "i2c-dev",
         "lpss-i2c-pci",
+        "smbus-opregion",
         "i801-smbus",
         "bcm2835-i2c-dt",
         "piix4-smbus",
         "ahci",
+        "ata_piix",
         "megaraid",
         "smartpqi",
         "mpt3sas",
+        "pvscsi",
         "sdhci",
         "rtsx",
         "usbfs-devfs",
@@ -646,10 +692,13 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "ehci",
         "ohci",
         "uhci",
+        "dwc2",
+        "dwc3",
         "usb-hid-vendor-quirks",
         "usb-r8152",
         "usb-ax88179",
         "usb-lan95xx",
+        #[cfg(not(feature = "btusb-no-builtin"))]
         "usb-btusb",
         "video-devfs",
         "intel-ipu3-pci",
@@ -671,6 +720,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "acpi-scan",
         "smbus",
         "tpm",
+        "pvpanic",
         "acpi-ec",
         "rtc-cmos",
         "acpi-battery",
@@ -682,10 +732,12 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "platform-thermal-pm",
         "acpi-lid",
         "acpi-buttons",
+        #[cfg(not(feature = "acpi-input-module-only"))]
         "acpi-input",
         "acpi-ec-hotkeys",
         "intel-hid",
         "amd-asf",
+        "acpi-pcc",
         "ipmi",
         "itco_wdt",
         "mei-me",
@@ -705,13 +757,23 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "hwmon-dell-smm",
         "hwmon-jc42",
         "hwmon-spd5118",
+        "hwmon-lm75",
+        "hwmon-ina226",
+        "hwmon-ina219",
+        "hwmon-sht3x",
+        "hwmon-vendor-laptop",
         "hwmon-bcm-thermal",
         "watchdog-bcm2835",
+        "watchdog-i6300esb",
         "rng200-bcm2711",
+        "amd-ccp",
+        "leds/fw-dt",
         "serial-8250",
         "serial-lpss",
         "serial-pci",
         "serial-acpi",
+        #[cfg(not(feature = "bcm2835-aux-uart-no-builtin"))]
+        "serial-bcm2835-aux-uart",
         "serial-pl011",
         "intel-spi-flash",
         "bcm2835-spi-dt",
@@ -724,6 +786,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "qxl-gpu-pci",
         "vmware-svga-pci",
         "nvidia-pci",
+        "goodix-berlin-dt",
         "fb-intel-lnl-reset-exclusion",
         "fb-amdgpu-handoff-register",
         "fb-syscall-vtable",
@@ -731,12 +794,12 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "hda-pci",
         "acp6-pci",
         "acp63-sdw-pci",
+        #[cfg(not(feature = "btintel-pcie-no-builtin"))]
         "btintel-pcie",
         "devfreq",
         "lps0",
         "s3-resume-hook",
         "cpu-pstate",
-        "watchdog-bridge",
         #[cfg(not(feature = "intel-npu-no-builtin"))]
         "intel-npu",
         "pwm-lpss",
@@ -748,11 +811,10 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "rtl8xxxu-usb-ids",
         "rtw88-8821cu-usb-ids",
         "rtw88-8822bu-usb-ids",
-        "ipmi",
         "itco_wdt",
         "pl011",
         "psmouse",
-    ], // subsys: 196
+    ], // subsys: 208
     &[
         "modules-sysfs",
         "dynamic-debug-control",
@@ -770,6 +832,8 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "amd-fch-gpio",
         "bcm2835-gpio",
         "intel-pch-gpio",
+        "gpiochip-devfs",
+        "acpi-gpio-opregion",
         "amd-fch-i2c",
         "lpss-i2c",
         "bcm2835-i2c",
@@ -778,6 +842,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "fingerprint",
         "amd64-edac",
         "igen6-edac",
+        "pvpanic-acpi",
         "intel-pmc-core",
         "amd-pmc",
         "amd-pmf",
@@ -798,28 +863,39 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "cadence-spi",
         "bcm2835-spi",
         "bcm2835-aux-spi",
+        "spidev-devfs",
         "pl022-spi",
         "i2c-hid-probe",
         "i2c-hid-bind",
         "hid-multitouch",
         "goodix-berlin-i2c",
         "smbus-rmi-probe",
+        "goodix-gt9xx",
         "i8042-kbd",
         "i8042-mouse",
         "psmouse-extensions",
         "brcmstb-pcie",
+        "pcieport",
         "pci-probe-all",
+        "ipmi-si",
         "jc42",
         "spd5118",
-    ], // device: 44
+        "lm75",
+        "ina226",
+        "ina219",
+        "sht3x",
+    ], // device: 54
     &[
         "bpf-leds/worker",
         "nvme-aer-supervisor",
         "virtio-input-pump",
         "virtio-mem-config-pump",
+        "acpi-gpio-events",
         "typec-usb-role-class",
         "usbpd-ucsi-acpi",
         "usbpd-tcpc-probe",
+        "pvscsi-monitor",
+        "scsi-media-monitor",
         "rtsx-card-poll",
         "sdhci-idle-monitor",
         "sdhci-card-poll",
@@ -849,6 +925,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "drm-devfs-bridge",
         "drm-debugfs",
         "drm-sysfs-bridge",
+        "goodix-berlin-dt-late",
         "smbus-rmi-attn",
         "fb-scanout-picker",
         "fb-external-scanout",
@@ -861,6 +938,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "native-audio-devices",
         "audio-playback-picker",
         "bluetooth-h5-boot",
+        "bluetooth-h4-boot",
         "bluetooth-stage0",
         "bluetooth-pump",
         "bluetooth-devfs",
@@ -894,6 +972,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "root-mount-settled",
         "firmware-scan-rootfs",
         "amdgpu-phoenix-display",
+        #[cfg(not(feature = "btintel-pcie-no-builtin"))]
         "btintel-pcie-firmware",
         "bluetooth-bringup",
         "rtl8127-phy-firmware",
@@ -914,7 +993,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "virtio-gpu-splash",
         "mt76-firmware",
         "amdgpu-discrete-firmware",
-    ], // late: 101
+    ], // late: 104
 ];
 
 /// The recorded baseline for the running arch, if one has been
@@ -927,7 +1006,7 @@ const BASELINE: Option<&[&[&str]; 8]> = None;
 // ── group-owned names ─────────────────────────────────────────────
 
 /// Names the net facade registers when frame's `drivers-net` group
-/// is selected: the eighteen per-driver Subsys registrations from
+/// is selected: the nineteen per-driver Subsys registrations from
 /// `narf_drivers_net::register_initcalls` (in the facade's own
 /// order) plus the Late Realtek PHY-firmware patches from
 /// `register_late_firmware_initcalls` (rtl8127, then rtl8125, then
@@ -940,6 +1019,7 @@ const BASELINE: Option<&[&[&str]; 8]> = None;
 const NET_GROUP_NAMES: &[&str] = &[
     "cxgb4",
     "aqc1xx",
+    "e100",
     "e1000",
     "i40e",
     "realtek",
@@ -962,8 +1042,8 @@ const NET_GROUP_NAMES: &[&str] = &[
 ];
 
 /// Names the storage facade registers when frame's
-/// `drivers-storage` group is selected: six Subsys registrations,
-/// the Late RTSX card-detect poll and the two Late SDHCI monitors,
+/// `drivers-storage` group is selected: eight Subsys registrations,
+/// the Late PVSCSI, SCSI media, RTSX card-detect and two SDHCI monitors,
 /// and the Device-stage VMD registration, from
 /// `narf_drivers_storage::register_initcalls`. Same maintenance
 /// rule as `NET_GROUP_NAMES`. (The two SDHCI Late names were
@@ -975,11 +1055,15 @@ const NET_GROUP_NAMES: &[&str] = &[
 /// tables must agree.)
 const STORAGE_GROUP_NAMES: &[&str] = &[
     "ahci",
+    "ata_piix",
     "megaraid",
     "smartpqi",
     "mpt3sas",
+    "pvscsi",
     "sdhci",
     "rtsx",
+    "pvscsi-monitor",
+    "scsi-media-monitor",
     "rtsx-card-poll",
     "sdhci-idle-monitor",
     "sdhci-card-poll",
@@ -1043,7 +1127,7 @@ const STORAGE_GROUP_NAMES: &[&str] = &[
 // check) but cannot map an unknown stem to a manifest name, so it
 // excuses one unknown loaded name per unknown `modules_load`
 // entry. The exclusion smoke ignores unknown stems entirely. A
-// `--module-crate` entry for one of the fifteen drivers below in a
+// `--module-crate` entry for one of the twenty-two drivers below in a
 // build where that driver is ALSO built in (no `*-module-only`
 // hatch) trips the exclusion smoke: built-in + `.ko` for the same
 // driver is only sound with the hatch, which suppresses the
@@ -1051,8 +1135,8 @@ const STORAGE_GROUP_NAMES: &[&str] = &[
 
 /// One config `"m"` driver as the census can observe it.
 struct ModuleDriver {
-    /// Config group (`"net"` / `"storage"`), for the
-    /// group-granular assertion.
+    /// Config group (`"net"` / `"storage"` / `"platform"` /
+    /// `"serial"` / `"bluetooth"`), for the group-granular assertion.
     group: &'static str,
     /// Guest `.ko` stem: the cargo package with `-` → `_`
     /// (`composition::module_guest_path`), e.g.
@@ -1060,7 +1144,8 @@ struct ModuleDriver {
     /// `lib/modules/narf_drivers_net_e1000.ko`.
     stem: &'static str,
     /// `Module::name()`: the crate's `narf_driver! { name: ... }`
-    /// manifest name — equal to the config key for all fifteen.
+    /// manifest name — equal to the config key for the net/storage/
+    /// bluetooth rows; the bcm2835 leaf rows use the hyphenated form.
     module_name: &'static str,
     /// Built-in initcall names the driver registers when linked
     /// (`narf_init::registered_names`), from the facade register
@@ -1071,17 +1156,25 @@ struct ModuleDriver {
     builtin_names: &'static [&'static str],
 }
 
-/// The fifteen net and storage valid `"m"` keys (translator authority:
+/// Twenty-two census rows for valid `"m"` keys (net, storage,
+/// platform, serial, bluetooth; accel, the lane-H platform keys,
+/// the storage `ahci`/`rtsx`/`sdhci` keys and the wireless keys
+/// have no row yet)
+/// (translator authority:
 /// `configs::MODULE_CRATES` in `build/cargo-narf/src/dev/configs.rs`),
 /// as the census observes them. Stems grounded in
 /// `composition::module_guest_path` (package with `-` → `_` plus
 /// `.ko`); module names grounded in each crate's `narf_driver!`
 /// name (`atheros`, `e1000`, `forcedeth`, `i40e`, `igb`, `igc`,
 /// `ixgbe`, `mlx4`, `mlx5`, `aqc1xx`, `realtek`, `rtl8139`, `tg3`, `vmxnet3`,
-/// `nvme`);
+/// `nvme`, `genet`, `bcm2835-aux-clk`, `bcm2835-pwm`,
+/// `bcm2835-i2s`, `bcm2835-aux-uart`, `btintel_pcie`, `btusb`);
 /// built-in names grounded in the facade register sites and the
-/// `*_GROUP_NAMES` tables above. A key gains a row here exactly
-/// when it gains a row in `MODULE_CRATES` — never ahead of it.
+/// `*_GROUP_NAMES` tables above. A key gains a row here when
+/// it gains a row in `MODULE_CRATES` — never ahead of it; the
+/// accel, lane-H platform, storage `ahci`/`rtsx`/`sdhci` and
+/// wireless rows are the known lag (22 rows of 36 valid `"m"`
+/// keys).
 const MODULE_DRIVERS: &[ModuleDriver] = &[
     ModuleDriver {
         group: "net",
@@ -1173,10 +1266,58 @@ const MODULE_DRIVERS: &[ModuleDriver] = &[
         builtin_names: &["vmxnet3"],
     },
     ModuleDriver {
+        group: "net",
+        stem: "narf_drivers_net_genet",
+        module_name: "genet",
+        builtin_names: &["genet"],
+    },
+    ModuleDriver {
         group: "storage",
         stem: "narf_drivers_nvme",
         module_name: "nvme",
         builtin_names: &["nvme"],
+    },
+    // bcm2835 leaves (tracker #3944, Lane 8): the platform
+    // leaves register DT matches directly inside the facade's
+    // register_initcalls, with no initcall names of their own, so
+    // the exclusion check is vacuous for them (empty names) —
+    // suppression is by the *-module-only facade features. The
+    // mini-UART does own an initcall name.
+    ModuleDriver {
+        group: "platform",
+        stem: "narf_drivers_platform_bcm2835_aux_clk",
+        module_name: "bcm2835-aux-clk",
+        builtin_names: &[],
+    },
+    ModuleDriver {
+        group: "platform",
+        stem: "narf_drivers_platform_bcm2835_pwm",
+        module_name: "bcm2835-pwm",
+        builtin_names: &[],
+    },
+    ModuleDriver {
+        group: "platform",
+        stem: "narf_drivers_platform_bcm2835_i2s",
+        module_name: "bcm2835-i2s",
+        builtin_names: &[],
+    },
+    ModuleDriver {
+        group: "serial",
+        stem: "narf_drivers_serial_bcm2835_aux_uart",
+        module_name: "bcm2835-aux-uart",
+        builtin_names: &["serial-bcm2835-aux-uart"],
+    },
+    ModuleDriver {
+        group: "bluetooth",
+        stem: "narf_drivers_bluetooth_btintel_pcie",
+        module_name: "btintel_pcie",
+        builtin_names: &["btintel-pcie", "btintel-pcie-firmware"],
+    },
+    ModuleDriver {
+        group: "bluetooth",
+        stem: "narf_drivers_bluetooth_btusb",
+        module_name: "btusb",
+        builtin_names: &["usb-btusb"],
     },
 ];
 

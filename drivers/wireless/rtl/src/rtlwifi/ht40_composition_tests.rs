@@ -413,6 +413,7 @@ fn smoke_rtl8188ee_ht40_secondary_span_policy_and_revoked_v4_keep_native_own() -
                     max_bandwidth_mhz: 40,
                     max_power_dbm: 17,
                     flags: narf_wireless::reg::RegFlags::NO_IR,
+                    dfs_cac_ms: 0,
                 });
                 require(
                     power::calibration_for_channel(&power::factory(), 6)

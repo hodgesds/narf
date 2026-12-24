@@ -19,6 +19,10 @@
 // `__ehdr_start - 4096` (a hidden, PC-relative reference — no GOT, no
 // runtime relocations).
 //
+// In a time namespace, the page there is one of the namespace's (Linux's
+// TIMENS page): its `seq` is odd for good, and it holds what to add to the
+// clocks. The vvar page is then the page before it.
+//
 // Built per-arch by verification/build.rs with clang + lld; see
 // vdso_x86_64.lds / vdso_aarch64.lds for the layout + version script.
 
@@ -37,6 +41,11 @@ struct vvar {
     uint32_t raw_mult; // CLOCK_MONOTONIC_RAW: ns = (cyc * raw_mult) >> raw_shift
     uint32_t raw_shift; // == time crate C2N_MULT / C2N_SHIFT
     uint64_t base_frac; // sub-ns rest of base_ns, 2^-shift ns (Linux's shifted xtime_nsec)
+    // Only set on a time namespace's page, along with an odd seq.
+    uint32_t timens; // 1 (Linux's VDSO_CLOCKMODE_TIMENS)
+    uint32_t pad;
+    int64_t timens_monotonic_ns; // to add to CLOCK_MONOTONIC and CLOCK_MONOTONIC_RAW
+    int64_t timens_boottime_ns; // to add to CLOCK_BOOTTIME
 };
 
 struct vdso_timespec {
@@ -58,6 +67,8 @@ struct vdso_timeval {
 // The vDSO ELF header address; the vvar page sits one page before it.
 extern const char __ehdr_start[] __attribute__((visibility("hidden")));
 #define VVAR ((const volatile struct vvar *)(__ehdr_start - 4096))
+// Where the vvar page is in a time namespace.
+#define TIMENS_VVAR ((const volatile struct vvar *)(__ehdr_start - 8192))
 
 static inline uint64_t read_cycles(void) {
 #if defined(__x86_64__)
@@ -78,16 +89,24 @@ static inline uint64_t read_cycles(void) {
 // Read a stable (cycles_per_ns, wall_offset) snapshot under the seqlock,
 // then convert the current counter to nanoseconds. Returns 0 and stores ns
 // for a supported clock; returns -1 for clocks the fast path doesn't cover.
+// In a time namespace a clock can be before its zero: the ns are then those of
+// a negative int64_t.
 static int vdso_now_ns(int clk, uint64_t *out_ns) {
     const volatile struct vvar *vv = VVAR;
     uint32_t cpns;
     int64_t off;
     uint32_t mult, shift, raw_mult, raw_shift;
     uint64_t suspended, boot_off, cycle_last, base_ns, base_frac, cyc;
+    int64_t timens_monotonic = 0, timens_boottime = 0;
     for (;;) {
         uint32_t seq = __atomic_load_n(&vv->seq, __ATOMIC_ACQUIRE);
         if (seq & 1u) {
-            continue; // update in progress; retry
+            if (vv->timens) {
+                timens_monotonic = vv->timens_monotonic_ns;
+                timens_boottime = vv->timens_boottime_ns;
+                vv = TIMENS_VVAR;
+            }
+            continue; // or an update is in progress; retry
         }
         cpns = vv->cycles_per_ns;
         off = vv->wall_offset_ns;
@@ -135,12 +154,13 @@ static int vdso_now_ns(int clk, uint64_t *out_ns) {
     }
     switch (clk) {
     case CLOCK_MONOTONIC:
+        ns += (uint64_t)timens_monotonic;
         break;
     case CLOCK_MONOTONIC_RAW:
-        ns = raw_ns;
+        ns = raw_ns + (uint64_t)timens_monotonic;
         break;
     case CLOCK_BOOTTIME:
-        ns += boot_off;
+        ns += boot_off + (uint64_t)timens_boottime;
         break;
     case CLOCK_REALTIME:
         ns += (uint64_t)off;
@@ -193,8 +213,14 @@ static long vdso_syscall2(long n, long a0, long a1) {
 static int impl_clock_gettime(int clk, struct vdso_timespec *ts) {
     uint64_t ns;
     if (vdso_now_ns(clk, &ns) == 0) {
-        ts->tv_sec = (int64_t)(ns / NS_PER_SEC);
-        ts->tv_nsec = (int64_t)(ns % NS_PER_SEC);
+        int64_t sec = (int64_t)ns / (int64_t)NS_PER_SEC;
+        int64_t nsec = (int64_t)ns % (int64_t)NS_PER_SEC;
+        if (nsec < 0) {
+            sec -= 1;
+            nsec += (int64_t)NS_PER_SEC;
+        }
+        ts->tv_sec = sec;
+        ts->tv_nsec = nsec;
         return 0;
     }
     return (int)vdso_syscall2(SYS_clock_gettime, clk, (long)ts);

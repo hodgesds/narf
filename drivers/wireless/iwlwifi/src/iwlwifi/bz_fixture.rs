@@ -222,3 +222,249 @@ const WH_CAPS: [u32; 8] = [
     0x9de7037e, 0xff7f7aeb, 0x9b91eedb, 0x24dfffbc, 0xd, 0x0, 0x0, 0x0,
 ];
 const WH_API: [u32; 8] = [0xfd9bfffb, 0xfff7ffff, 0x1f, 0x0, 0x0, 0x0, 0x0, 0x0];
+
+/// Fixture DMA budget admission for the aarch64 exhaustion tracker: a
+/// fixture whose coherent-DMA peak would consume the reserve is skipped
+/// before allocating, not after failing mid-setup, so later smaller
+/// fixtures in the group boot still run and coverage loss is explicit.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IwlFixtureDmaBudgetInput {
+    /// requested pages.
+    pub requested_pages: u64,
+    /// free pages.
+    pub free_pages: u64,
+    /// reserve pages.
+    pub reserve_pages: u64,
+    /// queues.
+    pub queues: u32,
+}
+
+/// Outcome of the fixture DMA budget admission core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IwlFixtureDmaBudgetDecision {
+    /// Allocate.
+    Allocate,
+    /// SkipExhausted.
+    SkipExhausted,
+    /// SkipWouldExhaust.
+    SkipWouldExhaust,
+    /// RefuseZero.
+    RefuseZero,
+    /// RefuseQueues.
+    RefuseQueues,
+}
+
+/// Decide the iwl fixture dma budget outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_iwl_fixture_dma_budget(
+    input: IwlFixtureDmaBudgetInput,
+) -> IwlFixtureDmaBudgetDecision {
+    if input.requested_pages == 0 {
+        return IwlFixtureDmaBudgetDecision::RefuseZero;
+    }
+    if input.queues == 0 {
+        return IwlFixtureDmaBudgetDecision::RefuseQueues;
+    }
+    if input.free_pages <= input.reserve_pages {
+        return IwlFixtureDmaBudgetDecision::SkipExhausted;
+    }
+    if input.requested_pages > input.free_pages - input.reserve_pages {
+        return IwlFixtureDmaBudgetDecision::SkipWouldExhaust;
+    }
+    IwlFixtureDmaBudgetDecision::Allocate
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn iwl_fixture_dma_budget_decision_code(decision: IwlFixtureDmaBudgetDecision) -> u32 {
+    match decision {
+        IwlFixtureDmaBudgetDecision::Allocate => 0,
+        IwlFixtureDmaBudgetDecision::SkipExhausted => 1,
+        IwlFixtureDmaBudgetDecision::SkipWouldExhaust => 2,
+        IwlFixtureDmaBudgetDecision::RefuseZero => 3,
+        IwlFixtureDmaBudgetDecision::RefuseQueues => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn iwl_fixture_dma_budget_is_refusal(decision: IwlFixtureDmaBudgetDecision) -> bool {
+    matches!(
+        decision,
+        IwlFixtureDmaBudgetDecision::RefuseZero | IwlFixtureDmaBudgetDecision::RefuseQueues
+    )
+}
+
+/// Running fixture DMA ledger for one group boot (#3986
+/// wiring): admission is judged against free pages minus the
+/// reserve and minus what earlier fixtures still hold, so a
+/// large fixture skips *before* allocating instead of failing
+/// mid-setup and starving every later fixture. Peak held pages
+/// are recorded so the exhaustion is measurable, not silent.
+/// Pool sizing / group splitting remain Daniel's call; this
+/// makes the current budget explicit and the skip honest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixtureDmaLedger {
+    free_pages: u64,
+    reserve_pages: u64,
+    held_pages: u64,
+    peak_held_pages: u64,
+    skipped: u32,
+}
+
+impl FixtureDmaLedger {
+    /// Ledger over `free_pages` with `reserve_pages` kept back
+    /// for the rest of the boot.
+    pub fn new(free_pages: u64, reserve_pages: u64) -> Self {
+        Self {
+            free_pages,
+            reserve_pages,
+            held_pages: 0,
+            peak_held_pages: 0,
+            skipped: 0,
+        }
+    }
+
+    /// Admit a fixture needing `requested_pages` across
+    /// `queues` RX queues. On Allocate the pages are held
+    /// until [`FixtureDmaLedger::release`]; on a skip the
+    /// fixture must not allocate and the skip is counted.
+    pub fn admit(&mut self, requested_pages: u64, queues: u32) -> IwlFixtureDmaBudgetDecision {
+        let decision = decide_iwl_fixture_dma_budget(IwlFixtureDmaBudgetInput {
+            requested_pages,
+            free_pages: self.free_pages.saturating_sub(self.held_pages),
+            reserve_pages: self.reserve_pages,
+            queues,
+        });
+        match decision {
+            IwlFixtureDmaBudgetDecision::Allocate => {
+                self.held_pages = self.held_pages.saturating_add(requested_pages);
+                self.peak_held_pages = self.peak_held_pages.max(self.held_pages);
+            }
+            IwlFixtureDmaBudgetDecision::SkipExhausted
+            | IwlFixtureDmaBudgetDecision::SkipWouldExhaust => {
+                self.skipped = self.skipped.saturating_add(1);
+            }
+            _ => {}
+        }
+        decision
+    }
+
+    /// Fixture teardown: return its pages to the budget.
+    pub fn release(&mut self, pages: u64) {
+        self.held_pages = self.held_pages.saturating_sub(pages);
+    }
+
+    /// Pages currently held by live fixtures.
+    pub fn held_pages(&self) -> u64 {
+        self.held_pages
+    }
+
+    /// Peak pages held at once this boot.
+    pub fn peak_held_pages(&self) -> u64 {
+        self.peak_held_pages
+    }
+
+    /// Fixtures skipped by budget admission this boot.
+    pub fn skipped(&self) -> u32 {
+        self.skipped
+    }
+}
+
+#[cfg(test)]
+mod fixture_dma_ledger_tests {
+    use super::*;
+
+    #[test]
+    fn ledger_admits_skips_and_releases() {
+        // 660 MiB free frames in the 1 GiB aarch64 guest, in
+        // 4 KiB pages, with a reserve for the rest of the boot.
+        let mut ledger = FixtureDmaLedger::new(168_960, 16_384);
+        // One Bz device peaks ~101 MiB = ~25_856 pages.
+        assert_eq!(
+            ledger.admit(25_856, 3),
+            IwlFixtureDmaBudgetDecision::Allocate
+        );
+        assert_eq!(ledger.held_pages(), 25_856);
+        // A multi-device fixture that would eat the reserve
+        // skips before allocating; smaller ones still run.
+        assert_eq!(
+            ledger.admit(140_000, 3),
+            IwlFixtureDmaBudgetDecision::SkipWouldExhaust
+        );
+        assert_eq!(ledger.skipped(), 1);
+        assert_eq!(
+            ledger.admit(2_053, 3),
+            IwlFixtureDmaBudgetDecision::Allocate
+        );
+        ledger.release(25_856);
+        ledger.release(2_053);
+        assert_eq!(ledger.held_pages(), 0);
+        assert_eq!(ledger.peak_held_pages(), 27_909);
+    }
+}
+
+#[cfg(test)]
+mod iwl_fixture_dma_budget_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn iwl_fixture_dma_budget_decision_table() {
+        assert_eq!(
+            decide_iwl_fixture_dma_budget(IwlFixtureDmaBudgetInput {
+                requested_pages: 0,
+                free_pages: 100000,
+                reserve_pages: 10000,
+                queues: 3
+            }),
+            IwlFixtureDmaBudgetDecision::RefuseZero
+        );
+        assert_eq!(
+            decide_iwl_fixture_dma_budget(IwlFixtureDmaBudgetInput {
+                requested_pages: 1000,
+                free_pages: 100000,
+                reserve_pages: 10000,
+                queues: 0
+            }),
+            IwlFixtureDmaBudgetDecision::RefuseQueues
+        );
+        assert_eq!(
+            decide_iwl_fixture_dma_budget(IwlFixtureDmaBudgetInput {
+                requested_pages: 1000,
+                free_pages: 9000,
+                reserve_pages: 10000,
+                queues: 3
+            }),
+            IwlFixtureDmaBudgetDecision::SkipExhausted
+        );
+        assert_eq!(
+            decide_iwl_fixture_dma_budget(IwlFixtureDmaBudgetInput {
+                requested_pages: 95000,
+                free_pages: 100000,
+                reserve_pages: 10000,
+                queues: 3
+            }),
+            IwlFixtureDmaBudgetDecision::SkipWouldExhaust
+        );
+        assert_eq!(
+            decide_iwl_fixture_dma_budget(IwlFixtureDmaBudgetInput {
+                requested_pages: 8000,
+                free_pages: 100000,
+                reserve_pages: 10000,
+                queues: 3
+            }),
+            IwlFixtureDmaBudgetDecision::Allocate
+        );
+        assert_eq!(
+            iwl_fixture_dma_budget_decision_code(IwlFixtureDmaBudgetDecision::Allocate),
+            0
+        );
+        assert!(iwl_fixture_dma_budget_is_refusal(
+            IwlFixtureDmaBudgetDecision::RefuseZero
+        ));
+    }
+}

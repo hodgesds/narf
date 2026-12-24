@@ -43,6 +43,10 @@ fn pivot_lookup_dir(raw: &str, resolved: &str) -> Result<(), i64> {
     if raw.is_empty() {
         return Err(ENOENT);
     }
+    // The walk itself, which searches every directory on the way. It is not
+    // kept: the mount table is about to change, and is asked by path.
+    let walked = walk_path(current_task_id(), raw, WalkStart::default());
+    drop(walked.and_then(CheckedPath::follow).map_err(|errno| -errno)?);
     // `resolve_dir_absolute`, not `resolve_absolute(|_,_| true)`: the latter
     // matches the root `/` mount as a fallback for ANY absolute path, so a
     // non-existent new_root (e.g. `pivot_root("/nonexistent", ...)`) would
@@ -56,6 +60,15 @@ fn pivot_lookup_dir(raw: &str, resolved: &str) -> Result<(), i64> {
     } else {
         ENOENT
     })
+}
+
+/// `path` as the mount table spells it: no trailing slash, but for `/`.
+fn host_path(path: &str) -> &str {
+    if path.len() > 1 {
+        path.trim_end_matches('/')
+    } else {
+        path
+    }
 }
 
 pub(crate) fn sys_pivot_root(ctx: &mut dyn TrapContext) {
@@ -115,18 +128,64 @@ pub(crate) fn sys_pivot_root(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(errno));
         return;
     }
+    // `path_pivot_root` -> `security_sb_pivotroot`.
+    if let Err(errno) = crate::landlock::change_mounts(task) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     // The caller's cwd as a host path, resolved in the CURRENT (pre-swap) root
     // frame. systemd does `fchdir(new_root_fd); pivot_root(".", ".")`, so this
     // equals new_root_resolved for that idiom. Captured before ROOT_DIR_TABLE is
     // updated so it uses the old chroot prefix.
     let cwd_host = resolve_cwd_path(task, ".");
     let prior_root = root_dir_of(task).unwrap_or_else(|| alloc::string::String::from("/"));
+    // `path_pivot_root` moves mounts, which a shared parent would have to
+    // propagate: `if (IS_MNT_SHARED(old_mnt) || IS_MNT_SHARED(ex_parent) ||
+    // IS_MNT_SHARED(root_parent)) return -EINVAL;`, ahead of the -EBUSY below,
+    // as is `if (new_mnt->mnt.mnt_flags & MNT_LOCKED) return -EINVAL;`.
+    if current_pivot_is_refused(
+        host_path(&prior_root),
+        host_path(&new_root_resolved),
+        host_path(&put_old_resolved),
+    ) {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
     // `new_mnt == root_mnt` → -EBUSY ("loop, on the same file system"): the
     // new root may not be the root the caller is already standing on, or the
     // swap would have nothing to move the old root onto. NARF compares the
     // task root path, which is the whole of its root identity.
-    if new_root_resolved.trim_end_matches('/') == prior_root.trim_end_matches('/') {
+    // `old_mnt == root_mnt` is the same -EBUSY: put_old may not be the
+    // current root itself either.
+    if new_root_resolved.trim_end_matches('/') == prior_root.trim_end_matches('/')
+        || put_old_resolved.trim_end_matches('/') == prior_root.trim_end_matches('/')
+    {
         ctx.set_return(errno_ret(EBUSY));
+        return;
+    }
+    // `path_pivot_root`'s remaining topology checks, which were missing:
+    // a pivot that Linux refuses succeeded here and installed a root the
+    // runtime had not actually assembled (a plain directory, or an old
+    // root parked outside the new one where the post-pivot detach can
+    // never reach it). Both are -EINVAL in the man page's terms:
+    //   * "new_root is not a mount point" — runtimes bind-mount the
+    //     assembled root onto itself first precisely to satisfy this;
+    //   * "put_old is not at or underneath new_root" — `is_subdir`
+    //     admits put_old == new_root (the `pivot_root(".", ".")` idiom).
+    // The comparison is on the resolved host paths, the same identity
+    // the rest of this handler swaps.
+    if !path_is_mountpoint(task, &new_root_resolved) {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
+    let new_trimmed = new_root_resolved.trim_end_matches('/');
+    let old_trimmed = put_old_resolved.trim_end_matches('/');
+    let put_old_under_new = old_trimmed == new_trimmed
+        || old_trimmed
+            .strip_prefix(new_trimmed)
+            .is_some_and(|rest| rest.starts_with('/'));
+    if !put_old_under_new {
+        ctx.set_return(errno_ret(EINVAL));
         return;
     }
     // `path_pivot_root` attaches the old root mount at put_old with its
@@ -190,7 +249,7 @@ pub(crate) fn sys_pivot_root(ctx: &mut dyn TrapContext) {
     // `chroot_fs_refs`: a cwd at the old root moves onto the new root's
     // mount; any other keeps the mount it is on.
     if cwd_host.trim_end_matches('/') == prior_root.trim_end_matches('/') {
-        set_fs_pwd_mount(task, new_root_active.clone());
+        set_fs_pwd_mount(task, new_root_active.clone(), new_root_pin.clone());
     }
     // And for every other task of the namespace: one whose root or cwd is
     // the old root moves to the new one.

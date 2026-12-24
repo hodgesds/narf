@@ -60,16 +60,43 @@
 //! `DESIGN.md` deferred CRC generation to "build-system integration". It turns
 //! out none is needed.
 
-use alloc::alloc::{alloc, dealloc};
 use core::alloc::Layout;
+
+/// Required-right bits for `requires (CapKind::X, CAP_WRITE);` entries.
+/// The right is part of the gate (#4018 item 5): a manifest declaring
+/// only `X:Read` no longer resolves a write export.
+const CAP_READ: u32 = <narf_capabilities::Read as narf_capabilities::Rights>::BITS;
+const CAP_WRITE: u32 = <narf_capabilities::Write as narf_capabilities::Rights>::BITS;
+
+/// The deliberately ambient exports: no manifest cap, because each is
+/// either a pure read of clock/CPU state, the caller's own module
+/// parameters, console output, or the heap pair every module needs
+/// before it could declare anything finer. Everything else in the
+/// `kernel_abi!` block carries a `requires` gate; the smoke
+/// `smoke_kabi_ambient_exports_are_pinned` fails if a new ungated export
+/// appears without being added here as a reviewed decision (#4018).
+pub const AMBIENT_EXPORTS: &[&str] = &[
+    "narf_printk",
+    "narf_kmalloc",
+    "narf_kfree",
+    "narf_monotonic_ns",
+    "narf_udelay",
+    "narf_module_param",
+    "narf_cpu_count",
+    "narf_current_cpu",
+    "narf_cpuid",
+    "narf_cpu_current",
+    "narf_wall_time",
+];
 
 macro_rules! register_kernel_abi_export {
     ($name:ident, $crc:expr) => {
         crate::symbols::export(stringify!($name), $name as usize, $crc)
     };
-    ($name:ident, $crc:expr, $required_cap:expr) => {
-        crate::symbols::export_with_cap(stringify!($name), $name as usize, $crc, $required_cap)
-    };
+    ($name:ident, $crc:expr, $required_cap:expr) => {{
+        let (kind, right) = $required_cap;
+        crate::symbols::export_with_cap_right(stringify!($name), $name as usize, $crc, kind, right)
+    }};
 }
 
 /// FNV-1a over a signature string, evaluated at compile time.
@@ -77,6 +104,16 @@ macro_rules! register_kernel_abi_export {
 /// Not a real CRC despite the field name it feeds; the property that matters
 /// is that any change to the signature changes the value, and FNV-1a gives
 /// that in a `const fn` with no table.
+/// CRCs for the stack-protector runtime pair modules reference.
+/// Registered by the frame (which owns the symbols) into KSYMTAB;
+/// cargo-narf's symvers table carries the same values.
+pub const STACK_CHK_GUARD_CRC: u32 = crc_for_signature("__stack_chk_guard");
+pub const STACK_CHK_FAIL_CRC: u32 = crc_for_signature("__stack_chk_fail()");
+/// The names of that pair. They are compiler runtime, not part of the
+/// `kernel_abi!` table, so the ABI hash leaves them out (as cargo-narf's
+/// does) and their own CRCs guard them.
+pub const RUNTIME_EXPORTS: [&str; 2] = ["__stack_chk_guard", "__stack_chk_fail"];
+
 pub const fn crc_for_signature(sig: &str) -> u32 {
     let b = sig.as_bytes();
     let mut h: u32 = 0x811C_9DC5;
@@ -136,6 +173,25 @@ macro_rules! kernel_abi {
                 );
                 }
             )*
+        }
+
+        /// The ABI hash of this table alone, as cargo-narf stamps it.
+        pub fn table_hash() -> u32 {
+            const SIGNATURES: &[(&str, &str)] = &[$(
+                (
+                    stringify!($name),
+                    concat!(
+                        stringify!($name),
+                        "(",
+                        $(stringify!($aty), ",",)*
+                        ")",
+                        $("->", stringify!($ret),)?
+                    ),
+                ),
+            )*];
+            SIGNATURES.iter().fold(0, |acc: u32, (name, sig)| {
+                acc.wrapping_add(crate::symbols::export_hash(name, crc_for_signature(sig)))
+            })
         }
     };
 }
@@ -205,11 +261,19 @@ kernel_abi! {
         }
     }
 
-    /// Allocate `size` bytes with `align` from the kernel heap. Returns null
-    /// on failure or on an invalid layout.
+    /// Allocate `size` bytes with `align` from the calling domain's
+    /// protected heap. Returns null on failure or on an invalid layout.
+    ///
+    /// There is no shared-heap fallback (#4165 slice 1): a module
+    /// allocation either lands in its own domain's window — which grows
+    /// on demand up to its capacity — or it is refused by name
+    /// (`narf_memory::domain_heap::AllocRefusal`, counted there, first
+    /// occurrence logged here) and null is returned. FRAME context and
+    /// machines with no protection backend (no MTE / PKS inactive)
+    /// refuse rather than serve unprotected memory.
     ///
     /// Paired strictly with [`narf_kfree`], which must be given the same size
-    /// and alignment — the kernel heap is not `malloc` and does not record
+    /// and alignment — the domain heap is not `malloc` and does not record
     /// the layout for you.
     ///
     /// # Safety
@@ -221,23 +285,21 @@ kernel_abi! {
         let Ok(layout) = Layout::from_size_align(size, align) else {
             return core::ptr::null_mut();
         };
-        if layout.size() == 0 {
-            return core::ptr::null_mut();
-        }
-        // Module allocations come from the calling domain's tagged heap when
-        // one can serve them, so a buffer a module allocates is reachable only
-        // through a pointer carrying that domain's tag — the same property its
-        // image already has. Falls through to the ordinary kernel heap
-        // whenever the tagged path declines (no MTE, FRAME, oversized, or the
-        // window full), which is a capacity answer and not an error.
-        {
-            let domain = narf_lib::assert::current_domain();
-            if let Some(p) = narf_memory::domain_heap::alloc(layout, domain) {
-                return p;
+        let domain = narf_lib::assert::current_domain();
+        match narf_memory::domain_heap::alloc_result(layout, domain) {
+            Ok(p) => p,
+            Err(reason) => {
+                // First occurrence only: a module retrying in a loop
+                // must not turn the refusal log into a console flood.
+                // The running total stays in the refusal census.
+                if narf_memory::domain_heap::refusal_count(reason) == 1 {
+                    narf_console::write_str("narf_kmalloc: refused (");
+                    narf_console::write_str(reason.name());
+                    narf_console::write_str("); no shared-heap fallback\n");
+                }
+                core::ptr::null_mut()
             }
         }
-        // SAFETY: the layout is non-zero-sized and valid, as `alloc` requires.
-        unsafe { alloc(layout) }
     }
 
     /// Release an allocation from [`narf_kmalloc`].
@@ -245,9 +307,12 @@ kernel_abi! {
     /// # Safety
     /// `ptr` must have come from [`narf_kmalloc`], must not have been freed
     /// already, and `size`/`align` must be exactly the values it was
-    /// allocated with — the kernel heap does not record the layout, so a
+    /// allocated with — the domain heap does not record the layout, so a
     /// mismatch corrupts the allocator rather than failing. A null `ptr` is a
-    /// no-op.
+    /// no-op. A pointer the domain heap does not own is refused by name
+    /// (`foreign-pointer`) and freed nowhere: no `narf_kmalloc`
+    /// allocation lives in the shared heap any more, so forwarding it
+    /// there would corrupt that allocator.
     fn narf_kfree(ptr: *mut u8, size: usize, align: usize) {
         if ptr.is_null() {
             return;
@@ -266,9 +331,12 @@ kernel_abi! {
             unsafe { narf_memory::domain_heap::free(ptr, layout) };
             return;
         }
-        // SAFETY: forwarded from the module's contract — `ptr` came from
-        // `narf_kmalloc` with this exact layout.
-        unsafe { dealloc(ptr, layout) }
+        let reason = narf_memory::domain_heap::AllocRefusal::ForeignPointer;
+        if narf_memory::domain_heap::record_refusal(reason) == 1 {
+            narf_console::write_str("narf_kfree: refused (");
+            narf_console::write_str(reason.name());
+            narf_console::write_str("); pointer not freed\n");
+        }
     }
 
     /// Nanoseconds on the monotonic clock. The one every driver needs first,
@@ -298,6 +366,7 @@ kernel_abi! {
     /// must be a valid `ModuleProbeFn` pointer that stays mapped for as long
     /// as the driver is registered. Module unload removes the callback and
     /// its device contexts before unmapping the owner's text.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_register_pci_driver(
         name: *const u8,
         name_len: usize,
@@ -315,10 +384,40 @@ kernel_abi! {
         };
         // SAFETY: `probe` is non-null (checked) and the module promises it is a
         // valid `ModuleProbeFn` for as long as the match is registered.
-        let owner = crate::symbols::current_init_id().0;
+        let owner = crate::symbols::calling_owner().0;
+        if owner == crate::symbols::KERNEL_MODULE_ID.0 {
+            // Owner-0 registration is never swept on unload (#4018 item 6).
+            return -13; // -EACCES
+        }
         // SAFETY: the validated callback remains owned by `owner`; the module
         // unload path removes it before that owner's text is unmapped.
         unsafe { narf_bus::register_module_pci_driver(owner, name, vendor, device, probe) }
+    }
+
+    /// Register a virtio leaf driver (`register_virtio_driver`)
+    /// for `device_id`; `probe` is an
+    /// `extern "C" fn(name_ptr, name_len) -> i32` called for each
+    /// bound device of that class. Returns 0 or `-EINVAL`.
+    ///
+    /// # Safety
+    /// `probe` must stay mapped while registered; module unload
+    /// removes it before unmapping the owner's text.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
+    fn narf_virtio_register_driver(device_id: u32, probe: usize) -> i32 {
+        if probe == 0 {
+            return -22;
+        }
+        // SAFETY: module promises the callback stays mapped.
+        unsafe { narf_drivers_virtio::register_module_leaf_driver(device_id, probe) }
+    }
+
+    /// Number of bound virtio-mmio devices.
+    ///
+    /// # Safety
+    /// No preconditions beyond the ABI's blanket one.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_READ);
+    fn narf_virtio_mmio_bound_count() -> usize {
+        narf_drivers_virtio::mmio_bound_count()
     }
 
     /// Publish the child bus behind an Intel VMD bridge this
@@ -342,7 +441,7 @@ kernel_abi! {
     /// # Safety
     /// Every out pointer must name writable storage of its type
     /// for the call.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_vmd_child_bus_publish(
         dev_token: u64,
         generation_out: *mut u64,
@@ -378,7 +477,7 @@ kernel_abi! {
     /// # Safety
     /// No pointers are taken. The call is unsafe because it is
     /// part of the module ABI surface (see the header).
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_vmd_child_bus_unpublish(generation: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         narf_bus::module_vmd_child_bus_unpublish(owner, generation)
@@ -392,7 +491,7 @@ kernel_abi! {
     /// `name` must point to `name_len` readable bytes for this call, and
     /// `probe` must be a module probe callback that stays mapped while
     /// the registration is live.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_register_pci_class_driver(
         name: *const u8,
         name_len: usize,
@@ -409,7 +508,11 @@ kernel_abi! {
         let Ok(name) = core::str::from_utf8(bytes) else {
             return -22;
         };
-        let owner = crate::symbols::current_init_id().0;
+        let owner = crate::symbols::calling_owner().0;
+        if owner == crate::symbols::KERNEL_MODULE_ID.0 {
+            // Owner-0 registration is never swept on unload (#4018 item 6).
+            return -13; // -EACCES
+        }
         // SAFETY: the module keeps the callback mapped until its match retires.
         unsafe {
             narf_bus::driver_match::register_module_pci_class_driver(
@@ -438,6 +541,7 @@ kernel_abi! {
     // Flat C arguments, one per `usb_device_id` field, so no `repr(C)` struct
     // has to be shared with separately compiled modules.
     #[allow(clippy::too_many_arguments)]
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_register_usb_driver(
         name: *const u8,
         name_len: usize,
@@ -463,7 +567,11 @@ kernel_abi! {
             Ok(m) => m,
             Err(errno) => return errno,
         };
-        let owner = crate::symbols::current_init_id().0;
+        let owner = crate::symbols::calling_owner().0;
+        if owner == crate::symbols::KERNEL_MODULE_ID.0 {
+            // Owner-0 registration is never swept on unload (#4018 item 6).
+            return -13; // -EACCES
+        }
         // SAFETY: `probe` is non-null (checked); the unload path removes the
         // match before the owner's text is unmapped.
         unsafe { narf_bus::module_usb::register_module_usb_driver(owner, name, m, probe) }
@@ -483,6 +591,7 @@ kernel_abi! {
     /// must be a valid `ModuleProbeFn` pointer that stays mapped for as long as
     /// the driver is registered; module unload removes the callback and its
     /// device contexts before unmapping the owner's text.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_register_sdio_driver(
         name: *const u8,
         name_len: usize,
@@ -503,7 +612,11 @@ kernel_abi! {
             Ok(m) => m,
             Err(errno) => return errno,
         };
-        let owner = crate::symbols::current_init_id().0;
+        let owner = crate::symbols::calling_owner().0;
+        if owner == crate::symbols::KERNEL_MODULE_ID.0 {
+            // Owner-0 registration is never swept on unload (#4018 item 6).
+            return -13; // -EACCES
+        }
         // SAFETY: `probe` is non-null (checked); the unload path removes the
         // match before the owner's text is unmapped.
         unsafe { narf_bus::module_sdio::register_module_sdio_driver(owner, name, m, probe) }
@@ -513,16 +626,21 @@ kernel_abi! {
     /// name the driver; `compatible`/`compatible_len` are the single
     /// `of_device_id.compatible` string it claims. `probe` is a `ModuleProbeFn`
     /// called through the module call gate, in task context, for a DT node no
-    /// built-in driver claimed; its `dev_token` is an opaque DT token (no DT
-    /// datapath export accepts it yet) and a 0 return binds the node. Returns
-    /// 0, `-EINVAL` for a bad/non-UTF-8 name or compatible or a null probe,
-    /// `-EBUSY` when another module already claims the compatible.
+    /// built-in driver claimed; its `dev_token` is a real datapath token —
+    /// the node's first `reg` window is BAR handle 1 for the `narf_mmio_*`
+    /// exports, and DMA/netif/poller exports accept the token exactly as a
+    /// PCI token — and a 0 return binds the node. Registration also walks
+    /// the boot tree for this compatible, so a late-loaded module binds.
+    /// Returns 0, `-EINVAL` for a bad/non-UTF-8 name or compatible or a
+    /// null probe, `-EBUSY` when another module already claims the
+    /// compatible.
     ///
     /// # Safety
     /// `name`/`compatible` must name their readable byte lengths for the call.
     /// `probe` must be a valid `ModuleProbeFn` pointer that stays mapped for as
     /// long as the driver is registered; module unload removes the callback and
     /// its device contexts before unmapping the owner's text.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_register_dt_driver(
         name: *const u8,
         name_len: usize,
@@ -544,10 +662,385 @@ kernel_abi! {
         let Ok(compatible) = core::str::from_utf8(compat_bytes) else {
             return -22;
         };
-        let owner = crate::symbols::current_init_id().0;
+        let owner = crate::symbols::calling_owner().0;
+        if owner == crate::symbols::KERNEL_MODULE_ID.0 {
+            // Owner-0 registration is never swept on unload (#4018 item 6).
+            return -13; // -EACCES
+        }
         // SAFETY: `probe` is non-null (checked); the unload path removes the
         // match before the owner's text is unmapped.
         unsafe { narf_bus::module_dt::register_module_dt_driver(owner, name, compatible, probe) }
+    }
+
+
+    /// Copy property `name` of the module's DT node into `out`
+    /// (Linux `of_get_property`): raw bytes, `out_len` always set to
+    /// the property length. Returns 0, `-ENODEV` for a foreign/non-DT
+    /// token, `-ENOENT` when the node has no such property,
+    /// `-ENOSPC` when `cap` is too small (nothing copied), `-EINVAL`
+    /// for a bad name or null output.
+    ///
+    /// # Safety
+    /// `name` must name `name_len` readable bytes; `out`/`out_len`
+    /// must name writable storage of `cap` bytes / one `usize`.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_READ);
+    fn narf_dt_property(
+        dev: u64,
+        name: *const u8,
+        name_len: usize,
+        out: *mut u8,
+        cap: usize,
+        out_len: *mut usize,
+    ) -> i32 {
+        if name.is_null() || name_len == 0 || name_len > 64 || out.is_null() || out_len.is_null() {
+            return -22;
+        }
+        // SAFETY: the module promises `name` names `name_len` readable bytes.
+        let name_bytes = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let Ok(name) = core::str::from_utf8(name_bytes) else {
+            return -22;
+        };
+        let owner = crate::symbols::current_execution_id().0;
+        if narf_bus::driver_match::module_dt_info(owner, dev).is_none() {
+            return -19;
+        }
+        let Some(value) = narf_bus::driver_match::module_dt_property(owner, dev, name) else {
+            // SAFETY: non-null checked; writable per contract.
+            unsafe { out_len.write(0) };
+            return -2;
+        };
+        // SAFETY: as above.
+        unsafe { out_len.write(value.len()) };
+        if value.len() > cap {
+            return -28;
+        }
+        // SAFETY: `out` names `cap` writable bytes and the value fits.
+        unsafe { core::ptr::copy_nonoverlapping(value.as_ptr(), out, value.len()) };
+        0
+    }
+
+    /// Copy property `name` of the node this module's node references
+    /// through its `handle_name` property's first cell (a phandle):
+    /// `phy-handle` → the PHY node's `reg`, `clocks` → the provider's
+    /// `#clock-cells`. Only nodes the module's own node references
+    /// are reachable. Errors as `narf_dt_property`.
+    ///
+    /// # Safety
+    /// Both names must name their readable byte lengths; `out` and
+    /// `out_len` as `narf_dt_property`.
+    #[allow(clippy::too_many_arguments)]
+    requires (narf_capabilities::CapKind::BusDevice, CAP_READ);
+    fn narf_dt_phandle_property(
+        dev: u64,
+        handle_name: *const u8,
+        handle_name_len: usize,
+        name: *const u8,
+        name_len: usize,
+        out: *mut u8,
+        cap: usize,
+        out_len: *mut usize,
+    ) -> i32 {
+        if handle_name.is_null()
+            || handle_name_len == 0
+            || handle_name_len > 64
+            || name.is_null()
+            || name_len == 0
+            || name_len > 64
+            || out.is_null()
+            || out_len.is_null()
+        {
+            return -22;
+        }
+        // SAFETY: the module promises both names name readable bytes.
+        let handle_bytes = unsafe { core::slice::from_raw_parts(handle_name, handle_name_len) };
+        let Ok(handle_name) = core::str::from_utf8(handle_bytes) else {
+            return -22;
+        };
+        // SAFETY: as above.
+        let name_bytes = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let Ok(name) = core::str::from_utf8(name_bytes) else {
+            return -22;
+        };
+        let owner = crate::symbols::current_execution_id().0;
+        if narf_bus::driver_match::module_dt_info(owner, dev).is_none() {
+            return -19;
+        }
+        let Some(value) =
+            narf_bus::driver_match::module_dt_phandle_property(owner, dev, handle_name, name)
+        else {
+            // SAFETY: non-null checked; writable per contract.
+            unsafe { out_len.write(0) };
+            return -2;
+        };
+        // SAFETY: as above.
+        unsafe { out_len.write(value.len()) };
+        if value.len() > cap {
+            return -28;
+        }
+        // SAFETY: `out` names `cap` writable bytes and the value fits.
+        unsafe { core::ptr::copy_nonoverlapping(value.as_ptr(), out, value.len()) };
+        0
+    }
+
+    /// The phandle of the module's DT node (0 when the node carries
+    /// none), through `out`. Provider registration derives identity
+    /// from this same value kernel-side; this export is for logging
+    /// and consumer matching.
+    ///
+    /// # Safety
+    /// `out` must name writable `u32` storage.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_READ);
+    fn narf_dt_phandle(dev: u64, out: *mut u32) -> i32 {
+        if out.is_null() {
+            return -22;
+        }
+        let owner = crate::symbols::current_execution_id().0;
+        let Some(info) = narf_bus::driver_match::module_dt_info(owner, dev) else {
+            return -19;
+        };
+        // SAFETY: non-null checked; writable per contract.
+        unsafe { out.write(info.phandle) };
+        0
+    }
+
+    /// Register this module as the clock provider for its DT node
+    /// (Linux `of_clk_add_provider`): the phandle is the node's own,
+    /// never module-supplied. `callback` is
+    /// `extern "C" fn(cookie, op, spec, spec_len, value) -> i32`
+    /// with ops 0 rate / 1 set_rate / 2 round_rate (value in/out,
+    /// Hz) / 3 prepare / 4 unprepare / 5 enable / 6 disable;
+    /// `spec` is the consumer's specifier cells. Returns 0,
+    /// `-ENODEV` for a foreign/non-DT token, `-EINVAL` for a null
+    /// callback or a node without a phandle, `-EBUSY` when another
+    /// module already provides this node.
+    ///
+    /// # Safety
+    /// `callback` must stay mapped while registered; unload
+    /// unregisters it before unmapping the owner's text.
+    requires (narf_capabilities::CapKind::Clock, CAP_WRITE);
+    fn narf_clk_register_provider(dev: u64, callback: usize, cookie: u64) -> i32 {
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_dt::register_clk_provider(owner, dev, callback, cookie)
+    }
+
+    /// Withdraw this module's clock provider for `dev`.
+    ///
+    /// # Safety
+    /// `dev` must be the caller's DT token.
+    requires (narf_capabilities::CapKind::Clock, CAP_WRITE);
+    fn narf_clk_unregister_provider(dev: u64) -> i32 {
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_dt::unregister_clk_provider(owner, dev)
+    }
+
+    /// Prepare+enable the clock `spec` names at provider `phandle`
+    /// (Linux `clk_prepare_enable`), ledgered to this module so its
+    /// matching disable can never drop another consumer's gate.
+    /// `-EPROBE_DEFER` (-517) when no provider has registered yet.
+    ///
+    /// # Safety
+    /// `spec` must name `spec_len` readable cells.
+    requires (narf_capabilities::CapKind::Clock, CAP_WRITE);
+    fn narf_clk_prepare_enable(phandle: u32, spec: *const u32, spec_len: usize) -> i32 {
+        if spec_len > 8 || (spec_len > 0 && spec.is_null()) {
+            return -22;
+        }
+        let spec = if spec_len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: the module promises `spec` names `spec_len` cells.
+            unsafe { core::slice::from_raw_parts(spec, spec_len) }
+        };
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_dt::clk_prepare_enable(owner, phandle, spec)
+    }
+
+    /// Drop one prepare+enable reference this module holds on the
+    /// clock (Linux `clk_disable_unprepare`). `-EINVAL` when this
+    /// module holds none — the shared framework count is untouched.
+    ///
+    /// # Safety
+    /// As `narf_clk_prepare_enable`.
+    requires (narf_capabilities::CapKind::Clock, CAP_WRITE);
+    fn narf_clk_disable_unprepare(phandle: u32, spec: *const u32, spec_len: usize) -> i32 {
+        if spec_len > 8 || (spec_len > 0 && spec.is_null()) {
+            return -22;
+        }
+        let spec = if spec_len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: as `narf_clk_prepare_enable`.
+            unsafe { core::slice::from_raw_parts(spec, spec_len) }
+        };
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_dt::clk_disable_unprepare(owner, phandle, spec)
+    }
+
+    /// Current rate in Hz of the clock through `out_hz`
+    /// (Linux `clk_get_rate`). `-ENODATA` when the provider states
+    /// no rate — never a guessed one.
+    ///
+    /// # Safety
+    /// `spec` names `spec_len` cells; `out_hz` writable `u64`.
+    requires (narf_capabilities::CapKind::Clock, CAP_READ);
+    fn narf_clk_get_rate(
+        phandle: u32,
+        spec: *const u32,
+        spec_len: usize,
+        out_hz: *mut u64,
+    ) -> i32 {
+        if spec_len > 8 || (spec_len > 0 && spec.is_null()) || out_hz.is_null() {
+            return -22;
+        }
+        let spec = if spec_len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: as `narf_clk_prepare_enable`.
+            unsafe { core::slice::from_raw_parts(spec, spec_len) }
+        };
+        match crate::kabi_dt::clk_rate(phandle, spec) {
+            Ok(hz) => {
+                // SAFETY: non-null checked; writable per contract.
+                unsafe { out_hz.write(hz) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Set the clock's rate; the achieved rate through `out_hz`
+    /// (Linux `clk_set_rate`).
+    ///
+    /// # Safety
+    /// As `narf_clk_get_rate`.
+    requires (narf_capabilities::CapKind::Clock, CAP_WRITE);
+    fn narf_clk_set_rate(
+        phandle: u32,
+        spec: *const u32,
+        spec_len: usize,
+        rate_hz: u64,
+        out_hz: *mut u64,
+    ) -> i32 {
+        if spec_len > 8 || (spec_len > 0 && spec.is_null()) || out_hz.is_null() {
+            return -22;
+        }
+        let spec = if spec_len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: as `narf_clk_prepare_enable`.
+            unsafe { core::slice::from_raw_parts(spec, spec_len) }
+        };
+        match crate::kabi_dt::clk_set_rate(phandle, spec, rate_hz) {
+            Ok(hz) => {
+                // SAFETY: non-null checked; writable per contract.
+                unsafe { out_hz.write(hz) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Closest achievable rate to `rate_hz` through `out_hz`
+    /// (Linux `clk_round_rate`).
+    ///
+    /// # Safety
+    /// As `narf_clk_get_rate`.
+    requires (narf_capabilities::CapKind::Clock, CAP_READ);
+    fn narf_clk_round_rate(
+        phandle: u32,
+        spec: *const u32,
+        spec_len: usize,
+        rate_hz: u64,
+        out_hz: *mut u64,
+    ) -> i32 {
+        if spec_len > 8 || (spec_len > 0 && spec.is_null()) || out_hz.is_null() {
+            return -22;
+        }
+        let spec = if spec_len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: as `narf_clk_prepare_enable`.
+            unsafe { core::slice::from_raw_parts(spec, spec_len) }
+        };
+        match crate::kabi_dt::clk_round_rate(phandle, spec, rate_hz) {
+            Ok(hz) => {
+                // SAFETY: non-null checked; writable per contract.
+                unsafe { out_hz.write(hz) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Register this module as the PWM controller for its DT node
+    /// (Linux `pwmchip_add`): phandle from the node, `channels` the
+    /// channel count. `callback` is
+    /// `extern "C" fn(cookie, op, channel, frequency_hz, duty_ns,
+    /// polarity) -> i32`, ops 0 set_config / 1 enable / 2 disable,
+    /// polarity 0 normal / 1 inversed.
+    ///
+    /// # Safety
+    /// `callback` must stay mapped while registered.
+    requires (narf_capabilities::CapKind::Pwm, CAP_WRITE);
+    fn narf_pwm_register_controller(
+        dev: u64,
+        channels: u32,
+        callback: usize,
+        cookie: u64,
+    ) -> i32 {
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_dt::register_pwm_controller(owner, dev, channels, callback, cookie)
+    }
+
+    /// Withdraw this module's PWM controller for `dev`.
+    ///
+    /// # Safety
+    /// `dev` must be the caller's DT token.
+    requires (narf_capabilities::CapKind::Pwm, CAP_WRITE);
+    fn narf_pwm_unregister_controller(dev: u64) -> i32 {
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_dt::unregister_pwm_controller(owner, dev)
+    }
+
+    /// Publish this module's DT node in the serial registry.
+    /// `family`: 0 = 8250, 1 = PL011, 2 = BCM2835 mini-UART. The
+    /// entry's base and kernel VA come from the node's `reg`
+    /// context; `clock_hz`/`baud` are what the probe programmed.
+    /// `-EBUSY` when the base is already published.
+    ///
+    /// # Safety
+    /// `name` must name `name_len` readable bytes.
+    #[allow(clippy::too_many_arguments)]
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
+    fn narf_serial_register_dt(
+        dev: u64,
+        family: u32,
+        reg_shift: u32,
+        clock_hz: u32,
+        baud: u32,
+        name: *const u8,
+        name_len: usize,
+    ) -> i32 {
+        if name.is_null() || name_len == 0 || name_len > 32 {
+            return -22;
+        }
+        // SAFETY: the module promises `name` names `name_len` bytes.
+        let name_bytes = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let Ok(name) = core::str::from_utf8(name_bytes) else {
+            return -22;
+        };
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_dt::register_serial_port(owner, dev, family, reg_shift, clock_hz, baud, name)
+    }
+
+    /// Withdraw this module's serial entry for `dev`.
+    ///
+    /// # Safety
+    /// `dev` must be the caller's DT token.
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
+    fn narf_serial_unregister_dt(dev: u64) -> i32 {
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_dt::unregister_serial_port(owner, dev)
     }
 
     // ── Device datapath: PCI/MMIO (Stage 1) + coherent DMA (Stage 2) ───────
@@ -564,6 +1057,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dev` is the caller's fresh probe token; no concurrent setup may run.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_prepare_probe(dev: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         narf_bus::module_pci_prepare_probe(owner, dev)
@@ -583,7 +1077,7 @@ kernel_abi! {
     /// Task context only, with no IRQ lock held. `out` names `out_len`
     /// writable bytes (at most 65536); `out_needed` is a separate writable
     /// usize. Both pointers remain valid for the call.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_firmware_query(
         dev: u64,
         source: u32,
@@ -609,6 +1103,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller serializes this fresh probe after `narf_pci_prepare_probe`.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_mlx4_reset(dev: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         narf_bus::driver_match::module_mlx4_reset(owner, dev)
@@ -619,6 +1114,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dev` must be the token the module's probe was invoked with.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_enable(dev: u64, cmd_bits: u16) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         narf_bus::module_pci_enable(owner, dev, cmd_bits)
@@ -629,6 +1125,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dev` must be the token the module's probe was invoked with.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_bar_map(dev: u64, bar_idx: u8) -> u64 {
         let owner = crate::symbols::current_execution_id().0;
         narf_bus::module_bar_map(owner, dev, bar_idx)
@@ -639,6 +1136,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out_len` must point to writable `u64` storage.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_READ);
     fn narf_bar_len(dev: u64, bar: u64, out_len: *mut u64) -> i32 {
         if out_len.is_null() {
             return -22;
@@ -659,6 +1157,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out` must point to a writable `u32`. `dev`/`bar` identify a mapped BAR.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_READ);
     fn narf_mmio_read32(dev: u64, bar: u64, off: u64, out: *mut u32) -> i32 {
         if out.is_null() {
             return -22; // -EINVAL
@@ -679,6 +1178,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dev`/`bar` identify a mapped BAR of the module's device.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_mmio_write32(dev: u64, bar: u64, off: u64, val: u32) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         narf_bus::module_mmio_write32(owner, dev, bar, off, val)
@@ -690,6 +1190,7 @@ kernel_abi! {
     /// # Safety
     /// `dev`/`bar` identify a mapped BAR and `off` names a register safe to
     /// poll repeatedly.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_READ);
     fn narf_mmio_wait32(
         dev: u64,
         bar: u64,
@@ -708,7 +1209,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// Clearing retention promises that no device can still access any buffer.
-    requires narf_capabilities::CapKind::DmaBuffer;
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
     fn narf_dma_retain_on_teardown(dev:u64,retain:u32)->i32{
         if retain>1{return -22;}
         let owner=crate::symbols::current_execution_id().0;
@@ -721,7 +1222,7 @@ kernel_abi! {
     /// # Safety
     /// `dev` must be the token the module's probe was invoked with. The caller
     /// must not use the returned handle after `narf_dma_free` or unload.
-    requires narf_capabilities::CapKind::DmaBuffer;
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
     fn narf_dma_alloc(dev: u64, len: usize) -> u64 {
         let owner = crate::symbols::current_execution_id().0;
         let domain = narf_lib::assert::current_domain();
@@ -737,7 +1238,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out` must point to writable `u64` storage for the call's duration.
-    requires narf_capabilities::CapKind::DmaBuffer;
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
     fn narf_dma_addr(dev: u64, dma: u64, off: u64, out: *mut u64) -> i32 {
         if out.is_null() {
             return -22;
@@ -760,7 +1261,7 @@ kernel_abi! {
     /// # Safety
     /// `src` must name `len` readable bytes. `dev`/`dma` must identify a live
     /// buffer owned by the current module callback.
-    requires narf_capabilities::CapKind::DmaBuffer;
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
     fn narf_dma_write(dev: u64, dma: u64, off: u64, src: *const u8, len: usize) -> i32 {
         if src.is_null() {
             return -22;
@@ -778,7 +1279,7 @@ kernel_abi! {
     /// # Safety
     /// `dst` must name `len` writable bytes. `dev`/`dma` must identify a live
     /// buffer owned by the current module callback.
-    requires narf_capabilities::CapKind::DmaBuffer;
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
     fn narf_dma_read(dev: u64, dma: u64, off: u64, dst: *mut u8, len: usize) -> i32 {
         if dst.is_null() {
             return -22;
@@ -796,7 +1297,7 @@ kernel_abi! {
     /// # Safety
     /// `dev`/`dma` identify a live DMA handle and `off` names a device-owned
     /// status byte safe to sample repeatedly.
-    requires narf_capabilities::CapKind::DmaBuffer;
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
     fn narf_dma_wait8(
         dev: u64,
         dma: u64,
@@ -814,7 +1315,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dev`/`dma` must be opaque handles returned to this module.
-    requires narf_capabilities::CapKind::DmaBuffer;
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
     fn narf_dma_free(dev: u64, dma: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         narf_bus::module_dma_free(owner, dev, dma)
@@ -828,7 +1329,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dev` must be the live token supplied to the current module callback.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_msix_enable(dev: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         narf_bus::module_msix_enable(owner, dev)
@@ -839,7 +1340,7 @@ kernel_abi! {
     /// through the live module/domain gate and removed with the device.
     /// # Safety
     /// callback must remain valid until context retirement.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_device_pm_register(dev: u64, callback: usize) -> i32 {
         if callback == 0 { return -22; }
         // SAFETY: module promises the documented C function and lifetime.
@@ -852,7 +1353,7 @@ kernel_abi! {
     /// 6 disable unsafe endpoint L1.
     /// # Safety
     /// Driver serializes transitions and quiesces DMA before D3 entry.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_power(dev: u64, op: u32, arg: u32) -> i32 {
         narf_bus::driver_match::module_pci_power(crate::symbols::current_execution_id().0, dev, op, arg)
     }
@@ -862,7 +1363,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out_vector` must point to writable `u16` storage for the call.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_msix_claim(dev: u64, out_vector: *mut u16) -> i32 {
         if out_vector.is_null() {
             return -22;
@@ -885,7 +1386,7 @@ kernel_abi! {
     /// # Safety
     /// `callback` must be a valid `extern "C" fn(u64) -> i32` address that
     /// remains mapped until device teardown.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_irq_set_handler(dev: u64, vector: u16, callback: usize, cookie: u64) -> i32 {
         if callback == 0 {
             return -22;
@@ -903,7 +1404,7 @@ kernel_abi! {
     /// # Safety
     /// `callback` has the same lifetime/signature contract as
     /// [`narf_irq_set_handler`].
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_spawn_poller(dev: u64, callback: usize, cookie: u64) -> i32 {
         if callback == 0 {
             return -22;
@@ -934,7 +1435,7 @@ kernel_abi! {
     /// # Safety
     /// `callback` must be a valid callback of that signature in the
     /// module's text, mapped until the device context is retired.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_register_device_pm(dev: u64, callback: usize, cookie: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::module_pm::register(owner, dev, callback, cookie)
@@ -945,7 +1446,7 @@ kernel_abi! {
     /// (sleep 1 ms), otherwise retire. Same callback lifetime as narf_spawn_poller.
     /// # Safety
     /// callback is valid module text until callback teardown completes.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_spawn_budgeted_poller(dev: u64, callback: usize, cookie: u64) -> i32 {
         if callback == 0 { return -22; }
         // SAFETY: caller supplies the documented callback signature/lifetime.
@@ -956,7 +1457,7 @@ kernel_abi! {
     /// IRQ-woken budgeted poller with a 100-ms watchdog fallback.
     /// # Safety
     /// callback has the same signature/lifetime as narf_spawn_poller.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_spawn_irq_poller(dev: u64, vector: u16, callback: usize, cookie: u64) -> i32 {
         if callback == 0 { return -22; }
         // SAFETY: caller supplies the registered module callback signature.
@@ -967,7 +1468,7 @@ kernel_abi! {
     /// Clear a validated device mask register in the hard IRQ stub.
     /// # Safety
     /// offset names a 32-bit interrupt-mask register where zero masks delivery.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_irq_mask_on_entry(dev: u64, vector: u16, bar: u64, offset: u64) -> i32 {
         narf_bus::driver_match::module_irq_mask_on_entry(crate::symbols::current_execution_id().0, dev, vector, bar, offset)
     }
@@ -976,7 +1477,7 @@ kernel_abi! {
     /// # Safety
     /// Callback must not wait, configure PHY/firmware or reset hardware. It
     /// returns 1 on packet progress, 0 otherwise, and remains valid until unload.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_set_rx_drain(dev: u64, ifindex: u32, callback: usize) -> i32 {
         if callback == 0 { return -22; }
         // SAFETY: caller promises the ModuleCallbackFn signature/lifetime.
@@ -998,7 +1499,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out` must name `len` writable bytes for the call.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_identity(dev: u64, out: *mut u8, len: usize) -> i32 {
         if out.is_null() || len < narf_bus::driver_match::MODULE_PCI_IDENTITY_LEN {
             return -22;
@@ -1024,7 +1525,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// Every output pointer must name writable storage of its type.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_msi_enable(
         dev: u64,
         want: u16,
@@ -1058,7 +1559,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dev` must be the live token supplied to the current module callback.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_msi_set_enabled(dev: u64, enabled: u32) -> i32 {
         if enabled > 1 {
             return -22;
@@ -1073,7 +1574,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out_prev` must point to writable `u16` storage.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pcie_aspm(dev: u64, aspmc: u16, out_prev: *mut u16) -> i32 {
         if out_prev.is_null() {
             return -22;
@@ -1094,7 +1595,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The token must belong to the caller's bound accelerator.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_accel_dma_prepare(dev: u64) -> i32 {
         crate::kabi_accel::prepare_dma(crate::symbols::current_execution_id().0, dev)
     }
@@ -1104,7 +1605,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The token must identify the caller's bound accelerator.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_accel_dma_stop(dev: u64) -> i32 {
         crate::kabi_accel::stop_dma(crate::symbols::current_execution_id().0, dev)
     }
@@ -1116,7 +1617,7 @@ kernel_abi! {
     /// # Safety
     /// Outputs must name disjoint writable storage, and the CPU address
     /// stays valid only for the lifetime of the returned DMA handle.
-    requires narf_capabilities::CapKind::DmaBuffer;
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
     fn narf_accel_dma_alloc(dev: u64, len: usize, cpu: *mut usize, iova: *mut u64, actual: *mut usize) -> u64 {
         let owner = crate::symbols::current_execution_id().0;
         let domain = narf_lib::assert::current_domain();
@@ -1142,7 +1643,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// Use the handle only while the module still owns its DMA allocation.
-    requires narf_capabilities::CapKind::DmaBuffer;
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
     fn narf_accel_dma_sync(dev: u64, dma: u64, offset: usize, len: usize, direction: u32) -> i32 {
         if direction > 1 {
             return -22;
@@ -1158,7 +1659,7 @@ kernel_abi! {
     /// # Safety
     /// Callback is valid module text with signature
     /// `extern "C" fn(u64, u32, u64, *const u8, usize) -> i32`.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_accel_register(dev: u64, version: u32, compute_units: u32, callback: usize) -> i32 {
         if version != narf_accel::module_abi::VERSION || callback == 0 {
             return -22;
@@ -1179,7 +1680,7 @@ kernel_abi! {
     /// module text with signature
     /// `extern "C" fn(u64, u64, u32, u64) -> i32` (token, generation, op,
     /// arg), mapped until the bind retires.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_gpu_register(dev: u64, version: u32, caps: u32, callback: usize, out_generation: *mut u64) -> i32 {
         if version != crate::kabi_gpu_abi::VERSION || callback == 0 || out_generation.is_null() {
             return -22;
@@ -1199,7 +1700,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The token/generation pair must be the caller's own bind.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_gpu_unregister(dev: u64, generation: u64) -> i32 {
         crate::kabi_gpu::unregister(crate::symbols::current_execution_id().0, dev, generation)
     }
@@ -1213,7 +1714,7 @@ kernel_abi! {
     /// # Safety
     /// The framebuffer memory behind the geometry stays module-owned and
     /// must remain valid until unpublish/retire.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_gpu_scanout_publish(dev: u64, generation: u64, width: u32, height: u32, stride: u32, format: u32) -> i32 {
         crate::kabi_gpu::scanout_publish(
             crate::symbols::current_execution_id().0,
@@ -1227,7 +1728,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The token/generation pair must be the caller's own bind.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_gpu_scanout_unpublish(dev: u64, generation: u64) -> i32 {
         crate::kabi_gpu::scanout_unpublish(crate::symbols::current_execution_id().0, dev, generation)
     }
@@ -1242,7 +1743,7 @@ kernel_abi! {
     /// # Safety
     /// Each output pointer must name writable storage of its type. The module
     /// must not touch the mapping after freeing the handle.
-    requires narf_capabilities::CapKind::DmaBuffer;
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
     fn narf_dma_alloc_mapped(
         dev: u64,
         len: usize,
@@ -1296,6 +1797,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `buf` must name `len` writable bytes.
+    requires (narf_capabilities::CapKind::Rng, CAP_READ);
     fn narf_random_bytes(buf: *mut u8, len: usize) -> i32 {
         if buf.is_null() || len == 0 || len > 4096 {
             return -22;
@@ -1311,6 +1813,196 @@ kernel_abi! {
         }
     }
 
+    /// Queue a crypto API algorithm served by this module (Linux
+    /// `crypto_register_alg`). `desc` is a `kabi_crypto::AlgDesc` of
+    /// `desc_len` bytes for `version` 1 (hash, skcipher, AEAD), or a
+    /// `kabi_crypto::AlgDescV2` for `version` 2 (adds kpp, akcipher and
+    /// the fallback flag), or a `kabi_crypto::AlgDescV3` for
+    /// `version` 3 (sig and kem, with their object sizes); the handle
+    /// is written to `out_handle`. The
+    /// self-test runs after this call returns; poll
+    /// `narf_crypto_alg_state`. `-EINVAL` for an unknown version, a bad
+    /// descriptor or callback, `-EEXIST` for a driver name already
+    /// queued, `-EACCES` outside a module's init or callbacks (the
+    /// registration could not be swept on unload).
+    ///
+    /// # Safety
+    /// `desc` must name `desc_len` readable bytes and `out_handle`
+    /// writable storage. Callback is valid module text with signature
+    /// `extern "C" fn(u64, u32, *const u8, usize, *mut u8, usize,
+    /// *mut usize) -> i32` (`kabi_crypto::AlgCallback`), mapped until
+    /// the algorithm is unregistered.
+    requires (narf_capabilities::CapKind::HwCrypto, CAP_WRITE);
+    fn narf_crypto_register_alg(version: u32, desc: *const u8, desc_len: usize, callback: usize, cookie: u64, out_handle: *mut u64) -> i32 {
+        use crate::kabi_crypto::{AlgDesc, AlgDescV2, AlgDescV3, VERSION_1, VERSION_2, VERSION_3};
+        if desc.is_null() || out_handle.is_null() {
+            return -22;
+        }
+        let owner = crate::symbols::calling_owner().0;
+        if owner == crate::symbols::KERNEL_MODULE_ID.0 {
+            // Owner-0 registrations are never swept on unload (#4018 item 6).
+            return -13; // -EACCES
+        }
+        let r = match version {
+            VERSION_1 if desc_len == core::mem::size_of::<AlgDesc>() => {
+                // SAFETY: non-null, `desc_len` bytes promised readable;
+                // the descriptor is plain data, read unaligned.
+                let d = unsafe { desc.cast::<AlgDesc>().read_unaligned() };
+                crate::kabi_crypto::register_alg(owner, &d, callback, cookie)
+            }
+            VERSION_2 if desc_len == core::mem::size_of::<AlgDescV2>() => {
+                // SAFETY: as above, for the version-2 layout.
+                let d = unsafe { desc.cast::<AlgDescV2>().read_unaligned() };
+                crate::kabi_crypto::register_alg_v2(owner, &d, callback, cookie)
+            }
+            VERSION_3 if desc_len == core::mem::size_of::<AlgDescV3>() => {
+                // SAFETY: as above, for the version-3 layout.
+                let d = unsafe { desc.cast::<AlgDescV3>().read_unaligned() };
+                crate::kabi_crypto::register_alg_v3(owner, &d, callback, cookie)
+            }
+            _ => return -22,
+        };
+        match r {
+            Ok(handle) => {
+                // SAFETY: non-null; the module promises writable storage.
+                unsafe { out_handle.write_unaligned(handle) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Where this module's algorithm `handle` stands: 0 queued, 1 live,
+    /// `-ELIBBAD` failed its self-test, `-EEXIST` refused, `-ENOENT`
+    /// unknown.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract; it holds the calling upcall.
+    requires (narf_capabilities::CapKind::HwCrypto, CAP_WRITE);
+    fn narf_crypto_alg_state(handle: u64) -> i32 {
+        crate::kabi_crypto::alg_state(crate::symbols::calling_owner().0, handle)
+    }
+
+    /// Remove this module's algorithm `handle` from the crypto API
+    /// (Linux `crypto_unregister_alg`). Transforms still holding it fail
+    /// with `NotFound` from then on.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract; it holds the calling upcall.
+    requires (narf_capabilities::CapKind::HwCrypto, CAP_WRITE);
+    fn narf_crypto_unregister_alg(handle: u64) -> i32 {
+        crate::kabi_crypto::unregister_alg(crate::symbols::calling_owner().0, handle)
+    }
+
+    /// Register an entropy source (Linux `hwrng_register`); `quality`
+    /// is entropy bits per 1024 bits, 0 for the default. Errors are
+    /// `-EEXIST` (name taken), `-EINVAL`, `-EIO` (its init failed),
+    /// `-EACCES` outside a module's init or callbacks.
+    ///
+    /// # Safety
+    /// `name` must name `name_len` readable UTF-8 bytes. Callback is
+    /// valid module text with signature
+    /// `extern "C" fn(u64, *mut u8, usize, u32) -> i64`
+    /// (`kabi_crypto::RngCallback`), mapped until unregistered.
+    requires (narf_capabilities::CapKind::HwCrypto, CAP_WRITE);
+    fn narf_hwrng_register(version: u32, name: *const u8, name_len: usize, quality: u32, callback: usize, cookie: u64) -> i32 {
+        if !(crate::kabi_crypto::VERSION_1..=crate::kabi_crypto::VERSION).contains(&version)
+            || name.is_null()
+            || name_len == 0
+            || name_len > 64
+        {
+            return -22;
+        }
+        // SAFETY: non-null; the module promises `name_len` readable bytes.
+        let raw = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let Ok(name) = core::str::from_utf8(raw) else {
+            return -22;
+        };
+        let quality = u16::try_from(quality).unwrap_or(u16::MAX);
+        let owner = crate::symbols::calling_owner().0;
+        if owner == crate::symbols::KERNEL_MODULE_ID.0 {
+            // As for narf_crypto_register_alg.
+            return -13; // -EACCES
+        }
+        crate::kabi_crypto::register_hwrng(owner, name, quality, callback, cookie)
+    }
+
+    /// Remove this module's entropy source `name`.
+    ///
+    /// # Safety
+    /// `name` must name `name_len` readable bytes.
+    requires (narf_capabilities::CapKind::HwCrypto, CAP_WRITE);
+    fn narf_hwrng_unregister(name: *const u8, name_len: usize) -> i32 {
+        if name.is_null() || name_len == 0 || name_len > 64 {
+            return -22;
+        }
+        // SAFETY: non-null; the module promises `name_len` readable bytes.
+        let raw = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let Ok(name) = core::str::from_utf8(raw) else {
+            return -22;
+        };
+        crate::kabi_crypto::unregister_hwrng(crate::symbols::calling_owner().0, name)
+    }
+
+    /// Register a DMA engine memcpy device served by this module for its
+    /// bound device `dev` (Linux `dma_async_device_register` with
+    /// `DMA_MEMCPY`, as `ccp-dmaengine.c` offers the CCP passthrough):
+    /// `channels` channels (1..=16), segments up to `max_segment` bytes,
+    /// named `name` (1..=64 printable ASCII bytes, unique among DMA
+    /// devices). The kernel runs each descriptor through `callback`
+    /// synchronously, with the channel lock held; it must return once
+    /// the copy has finished. The handle is written to `out_handle`.
+    /// `-EINVAL`, `-EEXIST` (name taken), `-ENODEV` (`dev` is not this
+    /// module's live device), `-EACCES` outside a module's init or
+    /// callbacks. The device goes away with `dev`, on
+    /// `narf_dmaengine_unregister` and at unload.
+    ///
+    /// # Safety
+    /// `name` must name `name_len` readable bytes and `out_handle`
+    /// writable storage. Callback is valid module text with signature
+    /// `extern "C" fn(u64, u32, u64, u64, u64) -> i32`
+    /// (`kabi_dmaengine::MemcpyCallback`), mapped until unregistered.
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
+    fn narf_dmaengine_register_memcpy(version: u32, dev: u64, name: *const u8, name_len: usize, channels: u32, max_segment: u64, callback: usize, cookie: u64, out_handle: *mut u64) -> i32 {
+        if version != crate::kabi_dmaengine::VERSION
+            || name.is_null()
+            || name_len == 0
+            || name_len > crate::kabi_dmaengine::NAME_LEN
+            || out_handle.is_null()
+        {
+            return -22;
+        }
+        let owner = crate::symbols::calling_owner().0;
+        if owner == crate::symbols::KERNEL_MODULE_ID.0 {
+            // Owner-0 registrations are never swept on unload (#4018 item 6).
+            return -13; // -EACCES
+        }
+        // SAFETY: non-null; the module promises `name_len` readable bytes.
+        let raw = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let Ok(name) = core::str::from_utf8(raw) else {
+            return -22;
+        };
+        match crate::kabi_dmaengine::register_memcpy(owner, dev, name, channels, max_segment, callback, cookie) {
+            Ok(handle) => {
+                // SAFETY: non-null; the module promises writable storage.
+                unsafe { out_handle.write_unaligned(handle) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Remove this module's memcpy device `handle` (Linux
+    /// `dma_async_device_unregister`); channels clients still hold fail
+    /// with `Gone` from then on.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract; it holds the calling upcall.
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
+    fn narf_dmaengine_unregister(handle: u64) -> i32 {
+        crate::kabi_dmaengine::unregister(crate::symbols::calling_owner().0, handle)
+    }
+
     /// Copy the firmware's SMBIOS structure table, starting `off` bytes in,
     /// into `buf` (up to `len` bytes; `len` may be 0 to only size it). The
     /// table's total length is written through `out_total`. `-ENODATA` when
@@ -1319,6 +2011,7 @@ kernel_abi! {
     /// # Safety
     /// `buf` must name `len` writable bytes (or be null with `len == 0`);
     /// `out_total` must point to writable `usize` storage.
+    requires (narf_capabilities::CapKind::Firmware, CAP_READ);
     fn narf_smbios_read(off: usize, buf: *mut u8, len: usize, out_total: *mut usize) -> i32 {
         if out_total.is_null() || (buf.is_null() && len != 0) {
             return -22;
@@ -1348,7 +2041,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// None beyond the ABI's blanket contract.
-    requires narf_capabilities::CapKind::Firmware;
+    requires (narf_capabilities::CapKind::Firmware, CAP_READ);
     fn narf_firmware_signed(handle: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         match narf_firmware::module_fetch::signed(owner, handle) {
@@ -1418,7 +2111,7 @@ kernel_abi! {
     /// # Safety
     /// `mac` names six readable bytes, `out_ifindex` names writable `u32`
     /// storage, and `tx_callback` remains valid until device teardown.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_register(
         dev: u64,
         mac: *const u8,
@@ -1454,7 +2147,7 @@ kernel_abi! {
     /// # Safety
     /// `mac` names six readable bytes, `out_ifindex` names writable `u32`
     /// storage, and `tx_callback` remains valid until device teardown.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_register_with_context(
         dev: u64,
         mac: *const u8,
@@ -1495,7 +2188,7 @@ kernel_abi! {
     /// # Safety
     /// The caller must use its module execution context. The kernel
     /// validates device/interface ownership.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_unregister(dev: u64, ifindex: u32) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         narf_bus::driver_match::module_netif_unregister(owner, dev, ifindex)
@@ -1505,7 +2198,7 @@ kernel_abi! {
     /// # Safety
     /// MAC/output must be valid and callback has signature
     /// extern C fn(device, frame, len, metadata:u64)->i32 until retirement.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_register_with_metadata(dev:u64, mac:*const u8, callback:usize, out:*mut u32)->i32 {
         if mac.is_null() || callback==0 || out.is_null() {return -22;}
         let mut address=[0;6];
@@ -1525,7 +2218,7 @@ kernel_abi! {
     /// # Safety
     /// callback is extern C fn(device, op, buffer, len)->i32; buffer is
     /// borrowed for the call and callback remains live until retirement.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_set_control(dev:u64,index:u32,callback:usize)->i32 {
         if callback==0 {return -22;}
         // SAFETY: caller promises the signature and lifetime above.
@@ -1539,7 +2232,7 @@ kernel_abi! {
     /// # Safety
     /// The caller must use its module execution context. The kernel validates
     /// device/interface ownership and rejects invalid carrier values.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_set_link(dev: u64, ifindex: u32, carrier: u32) -> i32 {
         if carrier > 1 { return -22; }
         let owner = crate::symbols::current_execution_id().0;
@@ -1550,7 +2243,7 @@ kernel_abi! {
     /// they must never wait or reenter the stack/completion exports.
     /// # Safety
     /// Caller obeys the nonblocking enqueue and ordered completion contract.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_enable_tx_queue(dev: u64, ifindex: u32, ring_len: u32) -> i32 {
         narf_bus::driver_match::module_netif_enable_tx_queue(crate::symbols::current_execution_id().0, dev, ifindex, ring_len)
     }
@@ -1558,7 +2251,7 @@ kernel_abi! {
     /// Complete an ordered batch; validates packet and byte counts.
     /// # Safety
     /// Module serializes completion and recovery, outside its ring locks.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_tx_complete(dev: u64, ifindex: u32, packets: u32, bytes: u64) -> i32 {
         narf_bus::driver_match::module_netif_tx_complete(crate::symbols::current_execution_id().0, dev, ifindex, packets, bytes)
     }
@@ -1566,7 +2259,7 @@ kernel_abi! {
     /// Stop admissions and drain active enqueue callbacks before a reset.
     /// # Safety
     /// Called outside the driver's ring locks, never from TX callback.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_tx_quiesce(dev: u64, ifindex: u32) -> i32 {
         narf_bus::driver_match::module_netif_tx_quiesce(crate::symbols::current_execution_id().0, dev, ifindex)
     }
@@ -1576,7 +2269,7 @@ kernel_abi! {
     /// queue after suspend. Does not release DMA resources.
     /// # Safety
     /// Caller reopens only after hardware reset/rearm succeeds.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_tx_reset(dev: u64, ifindex: u32, running: u32) -> i32 {
         if running > 2 { return -22; }
         if running == 2 { return narf_bus::driver_match::module_netif_tx_suspend(crate::symbols::current_execution_id().0, dev, ifindex); }
@@ -1589,7 +2282,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `frame` names `len` writable bytes for the duration of the call.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_rx(dev: u64, ifindex: u32, frame: *mut u8, len: usize) -> i32 {
         if frame.is_null() || len == 0 || len > u16::MAX as usize {
             return -22;
@@ -1609,7 +2302,7 @@ kernel_abi! {
     /// # Safety
     /// `out` names `cap` writable bytes (or is null with `cap == 0`);
     /// `out_len` names writable `usize` storage.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_name(dev: u64, ifindex: u32, out: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
         if out_len.is_null() || (out.is_null() && cap != 0) {
             return -22;
@@ -1639,7 +2332,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `frame` names `len` writable bytes for the duration of the call.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_rx_meta(
         dev: u64,
         ifindex: u32,
@@ -1667,7 +2360,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_set_link_info(dev: u64, ifindex: u32, carrier: u32, speed_mbps: u32, duplex: u32) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_net::set_link_info(owner, dev, ifindex, carrier, speed_mbps, duplex)
@@ -1680,7 +2373,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_set_offloads(dev: u64, ifindex: u32, flags: u32, max_tso_bytes: u32) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_net::set_offloads(owner, dev, ifindex, flags, max_tso_bytes)
@@ -1691,7 +2384,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_set_hw_features(dev: u64, ifindex: u32, hw_features: u64, features: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_net::set_hw_features(owner, dev, ifindex, hw_features, features)
@@ -1703,7 +2396,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_set_admin(dev: u64, ifindex: u32, up: u32) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_net::set_admin(owner, dev, ifindex, up)
@@ -1717,7 +2410,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `callback` has that signature and stays mapped until device teardown.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_set_tx_meta_callback(dev: u64, ifindex: u32, callback: usize) -> i32 {
         if callback == 0 {
             return -22;
@@ -1739,7 +2432,7 @@ kernel_abi! {
     /// # Safety
     /// `callback` has that signature and stays mapped until device teardown
     /// (the interface, and with it the hook, goes with the context).
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_set_config_callback(dev: u64, ifindex: u32, callback: usize, cookie: u64) -> i32 {
         if callback == 0 {
             return -22;
@@ -1764,7 +2457,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `callback` has that signature and stays mapped until device teardown.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_set_tx_frame_callback(dev: u64, ifindex: u32, callback: usize) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         let domain = narf_lib::assert::current_domain();
@@ -1786,7 +2479,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// Both callbacks have those signatures and stay mapped until teardown.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_set_tx_backpressure(dev: u64, ifindex: u32, query: usize, select: usize, flags: u32) -> i32 {
         if query == 0 || select == 0 {
             return -22;
@@ -1809,7 +2502,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `pools` names `n` readable `u64`s (or is null with `n == 0`).
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_set_tx_pools(dev: u64, ifindex: u32, pools: *const u64, n: usize, headroom: usize, flow_affine: u32) -> i32 {
         if (pools.is_null() && n != 0) || n > crate::kabi_data_rx::RING_QUEUES_MAX || flow_affine > 1 {
             return -22;
@@ -1830,7 +2523,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// None beyond the ABI's blanket contract.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_txq_create(ring_len: u32, max_frame_descs: u32) -> u64 {
         let owner = crate::symbols::current_execution_id().0;
         if owner == crate::symbols::KERNEL_MODULE_ID.0 {
@@ -1846,7 +2539,7 @@ kernel_abi! {
     /// # Safety
     /// None beyond the ABI's blanket contract. `TXQ_RUN_WAKEUPS` may call
     /// back into the module: hold none of its locks across it.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_txq_op(txq: u64, op: u32, a: u64, b: u64) -> i64 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_data::txq_op(owner, txq, op, a, b)
@@ -1856,7 +2549,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// None beyond the ABI's blanket contract.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_txq_release(txq: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         if crate::kabi_data::owner_release(owner, txq) { 0 } else { -22 }
@@ -1868,7 +2561,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// None beyond the ABI's blanket contract.
-    requires narf_capabilities::CapKind::DmaBuffer;
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
     fn narf_txpool_create(buf_len: usize, cap: usize) -> u64 {
         let owner = crate::symbols::current_execution_id().0;
         let domain = narf_lib::assert::current_domain();
@@ -1883,7 +2576,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// None beyond the ABI's blanket contract.
-    requires narf_capabilities::CapKind::DmaBuffer;
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
     fn narf_txpool_op(pool: u64, op: u32, arg: u64) -> i64 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_data::pool_op(owner, pool, op, arg)
@@ -1894,7 +2587,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// None beyond the ABI's blanket contract.
-    requires narf_capabilities::CapKind::DmaBuffer;
+    requires (narf_capabilities::CapKind::DmaBuffer, CAP_WRITE);
     fn narf_txpool_release(pool: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         if crate::kabi_data::owner_release(owner, pool) { 0 } else { -22 }
@@ -1905,7 +2598,7 @@ kernel_abi! {
     /// # Safety
     /// None beyond the ABI's blanket contract; the module stops using the
     /// frame's buffer before the call.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_txf_free(dev: u64, frame: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_data::frame_free(owner, dev, frame)
@@ -1916,7 +2609,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// As [`narf_txf_free`].
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_txf_recycle(dev: u64, frame: u64, pool: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_data::frame_recycle(owner, dev, frame, pool)
@@ -1928,7 +2621,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out` names writable `u64` storage.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_tx_tstamp_op(dev: u64, tstamp: u64, op: u32, out: *mut u64) -> i32 {
         if out.is_null() {
             return -22;
@@ -1947,7 +2640,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// None beyond the ABI's blanket contract.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_tx_tstamp_complete(dev: u64, ifindex: u32, cookie: u64, ns: u64, error: u32) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_data::tstamp_complete(owner, dev, ifindex, cookie, ns, error)
@@ -1959,7 +2652,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// None beyond the ABI's blanket contract.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_publish_rings(dev: u64, ifindex: u32) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         let domain = narf_lib::assert::current_domain();
@@ -1973,7 +2666,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// None beyond the ABI's blanket contract.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_set_queue_info(dev: u64, ifindex: u32, nrx: u32, ntx: u32) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_data_rx::set_queue_info(owner, dev, ifindex, nrx, ntx)
@@ -1985,7 +2678,7 @@ kernel_abi! {
     /// # Safety
     /// `key` / `table` name `key_len` / `table_len` readable bytes (or are
     /// null with a zero length).
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_set_rss(dev: u64, ifindex: u32, key: *const u8, key_len: usize, table: *const u8, table_len: usize) -> i32 {
         if (key.is_null() && key_len != 0) || (table.is_null() && table_len != 0)
             || key_len > crate::kabi_data_rx::RSS_KEY_MAX || table_len > crate::kabi_data_rx::RSS_TABLE_MAX
@@ -2008,7 +2701,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// None beyond the ABI's blanket contract.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_set_queue_affinity(dev: u64, ifindex: u32, q: u32, core: u32, irq: u32) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_data_rx::set_queue_affinity(owner, dev, ifindex, q, core, irq)
@@ -2019,7 +2712,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// Both outputs name writable storage.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_ring_attach_state(dev: u64, ifindex: u32, out_all: *mut u32, out_queues: *mut u64) -> i32 {
         if out_all.is_null() || out_queues.is_null() {
             return -22;
@@ -2044,7 +2737,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `frame` names `len` readable bytes.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_ring_rx(
         dev: u64,
         ifindex: u32,
@@ -2079,7 +2772,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_ring_rx_dma(
         dev: u64,
         ifindex: u32,
@@ -2125,7 +2818,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `callback` has that signature and stays mapped until teardown.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_set_xdp(dev: u64, ifindex: u32, callback: usize, features: u64) -> i32 {
         let callback: Option<crate::kabi_data_xdp::ModuleXdpFn> = if callback == 0 {
             None
@@ -2141,7 +2834,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// None beyond the ABI's blanket contract.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_xdp_prog_release(prog: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_data_xdp::prog_release(owner, prog)
@@ -2158,7 +2851,7 @@ kernel_abi! {
     /// # Safety
     /// `hard`, `rec` and every frag address name writable, non-overlapping
     /// module memory of their lengths for the call.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_xdp_run(prog: u64, hard: *mut u8, hard_len: usize, rec: *mut u64, rec_len: usize) -> i64 {
         if hard.is_null() || hard_len == 0 || hard_len > 1 << 20 || rec.is_null() || rec_len == 0 || rec_len > 128 {
             return -22;
@@ -2178,7 +2871,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out` names `cap` writable `u32`s; `out_exclude` writable storage.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_xdp_take_broadcast(out: *mut u32, cap: usize, out_exclude: *mut u32) -> i32 {
         if (out.is_null() && cap != 0) || out_exclude.is_null() || cap > 1024 {
             return -22;
@@ -2199,7 +2892,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out_target` names writable `u64` storage.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_xdp_redirect(ifindex: u32, len: usize, has_frags: u32, out_target: *mut u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         if out_target.is_null() || has_frags > 1 || owner == crate::symbols::KERNEL_MODULE_ID.0 {
@@ -2221,7 +2914,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `rec` and every address in it name readable memory for the call.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_xdp_flush(target: u64, rec: *const u64, rec_len: usize) -> i32 {
         if rec.is_null() || rec_len == 0 || rec_len > 1 + 1024 * (3 + 2 * 17) {
             return -22;
@@ -2237,7 +2930,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// None beyond the ABI's blanket contract.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_xdp_target_release(target: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_data_xdp::target_release(owner, target)
@@ -2268,7 +2961,7 @@ kernel_abi! {
     /// # Safety
     /// `callback` is an `extern "C" fn(u64, u32) -> i32` that stays mapped
     /// until the registration is withdrawn (unload withdraws it).
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_pm_register(dev: u64, ifindex: u32, callback: usize, cookie: u64) -> i32 {
         if callback == 0 {
             return -22;
@@ -2288,7 +2981,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_pm_op(dev: u64, op: u32, arg: u32) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_net::pm_op(owner, dev, op, arg)
@@ -2298,7 +2991,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_pm_unregister(dev: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_net::pm_unregister(owner, dev)
@@ -2311,7 +3004,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out_state` names writable `u32` storage.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_link_state(dev: u64, ifindex: u32, out_state: *mut u32) -> i32 {
         if out_state.is_null() {
             return -22;
@@ -2336,7 +3029,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_set_link_layer(dev: u64, ifindex: u32, layer: u32) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         narf_bus::module_netif_set_link_layer(owner, dev, ifindex, layer)
@@ -2353,7 +3046,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out_token` names writable `u64` storage.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_monitor_begin(dev: u64, ifindex: u32, out_token: *mut u64) -> i32 {
         if out_token.is_null() {
             return -22;
@@ -2377,7 +3070,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `frame` names `len` readable bytes for the duration of the call.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_monitor_frame(dev: u64, token: u64, frame: *const u8, len: usize) -> i32 {
         if frame.is_null() || len == 0 || len > u16::MAX as usize {
             return -22;
@@ -2396,10 +3089,35 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_monitor_end(dev: u64, token: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         narf_bus::module_netif_monitor_end(owner, dev, token)
+    }
+
+    /// Register this module monitor injection callback for the capture
+    /// generation `token` names (`ieee80211_monitor_start_xmit`): radiotap
+    /// transmits on the monitor netdev reach `callback(dev, frame, len)`
+    /// through the transmit call gate, which pins the live module and
+    /// enters its effective domain. The hook is bound to that generation
+    /// only - DOWN, mode, namespace, rebind or `narf_netif_monitor_end`
+    /// retire it, and a fresh capture starts receive-only. `-19` when the
+    /// device/handle/owner is unknown, `-16` when the generation is no
+    /// longer current, `-22` for a null callback.
+    ///
+    /// # Safety
+    /// `callback` is 0 or the address of an `extern "C" fn(u64, *const u8,
+    /// usize) -> i32` in the calling module text, which stays mapped
+    /// until the capture ends or the device context is retired.
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
+    fn narf_netif_monitor_enable_tx(dev: u64, token: u64, callback: usize) -> i32 {
+        if callback == 0 {
+            return -22;
+        }
+        // SAFETY: the caller promises the documented C callback address.
+        let callback: narf_bus::ModuleTxCtxFn = unsafe { core::mem::transmute(callback) };
+        let owner = crate::symbols::current_execution_id().0;
+        narf_bus::module_netif_monitor_enable_tx(owner, dev, token, callback)
     }
 
     /// Open a versioned permanent wireless host on this module's existing
@@ -2408,7 +3126,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dev` is this module's probe token; `out_session` is writable/aligned.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_wireless_open(dev: u64, family: u32, version: u32, out_session: *mut u64) -> i32 {
         if out_session.is_null() { return -22; }
         let owner = crate::symbols::current_execution_id().0;
@@ -2443,7 +3161,7 @@ kernel_abi! {
     /// the calling module's text, which stays mapped until the module's
     /// wireless session is closed or its device context is retired;
     /// `out_session` is writable/aligned.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_wireless_open_with_event(
         dev: u64, family: u32, version: u32, event_callback: usize, out_session: *mut u64,
     ) -> i32 {
@@ -2468,7 +3186,7 @@ kernel_abi! {
     /// # Safety
     /// Request storage is readable for `request_len` and `out_operation` is
     /// writable/aligned. Ids must come from this module's exact probe service.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_wireless_submit(
         dev: u64, session: u64, opcode: u32,
         request: *const u8, request_len: usize, out_operation: *mut u64,
@@ -2498,7 +3216,7 @@ kernel_abi! {
     /// # Safety
     /// Reply storage is writable for `reply_len` and `out_len` is writable/
     /// aligned. The two output ranges must not overlap.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_wireless_poll(
         dev: u64, session: u64, operation: u64,
         reply: *mut u8, reply_len: usize, out_len: *mut usize,
@@ -2522,7 +3240,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// Ids identify an operation submitted by this module's exact service.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_wireless_cancel(dev: u64, session: u64, operation: u64) -> i32 {
         narf_bus::module_wireless::cancel(crate::symbols::current_execution_id().0,
             dev, session, operation)
@@ -2533,7 +3251,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// Ids identify this module's service; no later use of them is permitted.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_wireless_close(dev: u64, session: u64) -> i32 {
         narf_bus::module_wireless::close(crate::symbols::current_execution_id().0, dev, session)
     }
@@ -2547,7 +3265,7 @@ kernel_abi! {
     /// # Safety
     /// `name` names `name_len` readable bytes; `out_handle`/`out_size` are
     /// writable/aligned and must not overlap.
-    requires narf_capabilities::CapKind::Firmware;
+    requires (narf_capabilities::CapKind::Firmware, CAP_READ);
     fn narf_firmware_open(
         name: *const u8, name_len: usize, out_handle: *mut u64, out_size: *mut usize,
     ) -> i32 {
@@ -2581,7 +3299,7 @@ kernel_abi! {
     /// # Safety
     /// `buf` names `len` writable bytes; `out_len` is writable/aligned. The
     /// handle must come from this module's `narf_firmware_open`.
-    requires narf_capabilities::CapKind::Firmware;
+    requires (narf_capabilities::CapKind::Firmware, CAP_READ);
     fn narf_firmware_read(
         handle: u64, offset: u64, buf: *mut u8, len: usize, out_len: *mut usize,
     ) -> i32 {
@@ -2609,7 +3327,7 @@ kernel_abi! {
     /// # Safety
     /// The handle must come from this module's `narf_firmware_open`; no later
     /// use of it is permitted.
-    requires narf_capabilities::CapKind::Firmware;
+    requires (narf_capabilities::CapKind::Firmware, CAP_READ);
     fn narf_firmware_close(handle: u64) -> i32 {
         narf_firmware::module_fetch::close(crate::symbols::current_execution_id().0, handle)
     }
@@ -2626,7 +3344,7 @@ kernel_abi! {
     /// Send returns 0 or a negative errno. Receive returns the byte count,
     /// 0 for an empty queue, or a negative errno. The buffers are borrowed
     /// for the call only. Both addresses must refer to this module's text.
-    requires narf_capabilities::CapKind::Bluetooth;
+    requires (narf_capabilities::CapKind::Bluetooth, CAP_WRITE);
     fn narf_hci_register(dev: u64, send: usize, receive: usize) -> i32 {
         crate::kabi_hci::register(crate::symbols::current_execution_id().0, dev, send, receive)
     }
@@ -2636,7 +3354,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::Bluetooth;
+    requires (narf_capabilities::CapKind::Bluetooth, CAP_WRITE);
     fn narf_hci_control(dev: u64, op: u32) -> i32 {
         crate::kabi_hci::control(crate::symbols::current_execution_id().0, dev, op)
     }
@@ -2658,7 +3376,7 @@ kernel_abi! {
     /// # Safety
     /// `buf` names `len` writable bytes (it may be null when `len` is 0) and
     /// `out_len` names writable, aligned `usize` storage.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb_config_descriptor(dev: u64, buf: *mut u8, len: usize, out_len: *mut usize) -> i32 {
         if out_len.is_null() || len > narf_bus::module_usb::MAX_CONFIG_DESCRIPTOR
             || (len != 0 && buf.is_null()) { return -22; }
@@ -2681,7 +3399,7 @@ kernel_abi! {
     /// # Safety
     /// `endpoints` names `count` readable bytes; `out_urb` names writable
     /// `u64` storage; `callback` is 0 or stays mapped until unload.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb_configure(
         dev: u64, endpoints: *const u8, count: usize,
         callback: usize, cookie: u64, out_urb: *mut u64,
@@ -2707,7 +3425,7 @@ kernel_abi! {
     /// `setup` names 8 readable bytes, `data` names `len` readable bytes
     /// (null when `len` is 0), `out_urb` names writable `u64` storage, and
     /// `callback` is 0 or stays mapped until unload.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb_control(
         dev: u64, setup: *const u8, data: *const u8, len: usize,
         callback: usize, cookie: u64, out_urb: *mut u64,
@@ -2737,7 +3455,7 @@ kernel_abi! {
     /// # Safety
     /// For OUT, `data` names `len` readable bytes; `out_urb` names writable
     /// `u64` storage; `callback` is 0 or stays mapped until unload.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb_submit(
         dev: u64, endpoint: u8, data: *const u8, len: usize,
         callback: usize, cookie: u64, out_urb: *mut u64,
@@ -2766,7 +3484,7 @@ kernel_abi! {
     /// # Safety
     /// `buf` names `len` writable bytes (null when `len` is 0); `out_len`
     /// names writable, aligned `usize` storage not overlapping `buf`.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb_poll(dev: u64, urb: u64, buf: *mut u8, len: usize, out_len: *mut usize) -> i32 {
         if out_len.is_null() || len > narf_bus::module_usb::MAX_TRANSFER
             || (len != 0 && buf.is_null()) { return -22; }
@@ -2787,7 +3505,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dev`/`urb` are this module's own token and request id.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb_cancel(dev: u64, urb: u64) -> i32 {
         narf_bus::module_usb::cancel(crate::symbols::current_execution_id().0, dev, urb)
     }
@@ -2801,7 +3519,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dev`/`urb` are this module's own token and request id.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb_wait(dev: u64, urb: u64, timeout_ns: u64) -> i32 {
         narf_bus::module_usb::wait(crate::symbols::current_execution_id().0, dev, urb, timeout_ns)
     }
@@ -2816,7 +3534,7 @@ kernel_abi! {
     /// # Safety
     /// `out_port` names writable `u32` storage; `kick` is 0 or stays mapped
     /// until unload.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb_serial_register(
         dev: u64, family: u32, kick: usize, cookie: u64, out_port: *mut u32,
     ) -> i32 {
@@ -2840,7 +3558,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `buf` names `len` writable bytes; `out_len` names writable `usize`.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb_serial_tx(dev: u64, port: u32, buf: *mut u8, len: usize, out_len: *mut usize) -> i32 {
         if buf.is_null() || out_len.is_null() || len == 0
             || len > narf_bus::module_usb::MAX_TRANSFER { return -22; }
@@ -2863,7 +3581,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `data` names `len` readable bytes.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb_serial_rx(dev: u64, port: u32, data: *const u8, len: usize) -> i32 {
         if data.is_null() || len == 0 || len > narf_bus::module_usb::MAX_TRANSFER { return -22; }
         // SAFETY: non-null, bounded readable module storage; copied here.
@@ -2888,7 +3606,7 @@ kernel_abi! {
     /// # Safety
     /// `out_urb` names writable `u64` storage; `callback` is 0 or stays
     /// mapped until unload.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb_set_interface(
         dev: u64, iface: u8, alt: u8, callback: usize, cookie: u64, out_urb: *mut u64,
     ) -> i32 {
@@ -2911,7 +3629,7 @@ kernel_abi! {
     /// # Safety
     /// `out_node` names writable `u32` storage; `event` stays mapped until
     /// unload.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb_video_register(
         dev: u64, vs_iface: u8, event: usize, cookie: u64, out_node: *mut u32,
     ) -> i32 {
@@ -2936,7 +3654,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out` names five writable, aligned `u32`s.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb_video_request(dev: u64, node: u32, out: *mut u32) -> i32 {
         if out.is_null() { return -22; }
         let owner = crate::symbols::current_execution_id().0;
@@ -2956,7 +3674,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dev`/`node` are this module's own token and node.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb_video_done(dev: u64, node: u32, seq: u32, status: i32) -> i32 {
         narf_bus::module_usb::video_done(crate::symbols::current_execution_id().0, dev, node, seq, status)
     }
@@ -2966,12 +3684,80 @@ kernel_abi! {
     ///
     /// # Safety
     /// `data` names `len` readable bytes.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb_video_frame(dev: u64, node: u32, data: *const u8, len: usize) -> i32 {
         if data.is_null() || len == 0 || len > narf_bus::module_usb::MAX_VIDEO_FRAME { return -22; }
         // SAFETY: non-null, bounded readable module storage; copied here.
         let data = unsafe { core::slice::from_raw_parts(data, len) };
         narf_bus::module_usb::video_frame(crate::symbols::current_execution_id().0, dev, node, data)
+    }
+
+    /// Write to `out` the frame interval, in 100 ns units, that the latest
+    /// start request on video node `node` asks for: what `VIDIOC_S_PARM`
+    /// chose, snapped to the committed frame size (30 fps when the
+    /// application set none). 0 before any start request.
+    ///
+    /// # Safety
+    /// `out` names writable `u32` storage.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
+    fn narf_usb_video_interval(dev: u64, node: u32, out: *mut u32) -> i32 {
+        if out.is_null() { return -22; }
+        match narf_bus::module_usb::video_interval(crate::symbols::current_execution_id().0, dev, node) {
+            Ok(interval) => {
+                // SAFETY: non-null above; the module promises writable storage.
+                unsafe { out.write(interval) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Read the VideoControl class request waiting on video node `node`
+    /// into `out` as six `u32`s: sequence number, `bRequest` (0x01 SET_CUR
+    /// or a GET_* 0x81..=0x87), control selector, unit id, length (1..=8),
+    /// and for SET_CUR the payload as a little-endian `u32`. Send it to the
+    /// camera's VideoControl interface (`wValue = selector << 8`, `wIndex =
+    /// unit << 8 | interface`) and answer with `narf_usb_video_ctrl_done`.
+    /// The event callback runs when one is posted. `-EAGAIN` when none is
+    /// waiting.
+    ///
+    /// # Safety
+    /// `out` names six writable, aligned `u32`s.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
+    fn narf_usb_video_ctrl_request(dev: u64, node: u32, out: *mut u32) -> i32 {
+        if out.is_null() { return -22; }
+        let owner = crate::symbols::current_execution_id().0;
+        match narf_bus::module_usb::video_ctrl_request(owner, dev, node) {
+            Ok(words) => {
+                // SAFETY: the module promises six writable, aligned `u32`s.
+                unsafe { core::slice::from_raw_parts_mut(out, 6) }.copy_from_slice(&words);
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Answer control request `seq` on video node `node`: 0 with the `len`
+    /// bytes a GET read (at most 8; none for SET_CUR), or a negative errno,
+    /// which fails the waiting control ioctl. `-EINVAL` for a stale
+    /// sequence number.
+    ///
+    /// # Safety
+    /// `data` names `len` readable bytes (it may be null when `len` is 0).
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
+    fn narf_usb_video_ctrl_done(
+        dev: u64, node: u32, seq: u32, status: i32, data: *const u8, len: usize,
+    ) -> i32 {
+        if len > narf_bus::module_usb::MAX_VIDEO_CTRL || (data.is_null() && len != 0) { return -22; }
+        let data = if len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: non-null, bounded readable module storage; copied here.
+            unsafe { core::slice::from_raw_parts(data, len) }
+        };
+        narf_bus::module_usb::video_ctrl_done(
+            crate::symbols::current_execution_id().0, dev, node, seq, status, data,
+        )
     }
 
     /// Register a module-backed disk `name` (lowercase ASCII, digits, `_`,
@@ -2988,7 +3774,7 @@ kernel_abi! {
     /// # Safety
     /// `name` names `name_len` readable bytes and `geometry` four readable,
     /// aligned `u64`s. `request` stays valid until the module is unloaded.
-    requires narf_capabilities::CapKind::BlockDevice;
+    requires (narf_capabilities::CapKind::BlockDevice, CAP_WRITE);
     fn narf_blk_register(
         dev: u64, name: *const u8, name_len: usize,
         geometry: *const u64, request: usize, cookie: u64,
@@ -3025,7 +3811,7 @@ kernel_abi! {
     /// # Safety
     /// `dev`/`dma` are this module's handles; nothing is dereferenced in
     /// module memory.
-    requires narf_capabilities::CapKind::BlockDevice;
+    requires (narf_capabilities::CapKind::BlockDevice, CAP_WRITE);
     fn narf_blk_copy_in(
         dev: u64, request: u64, dma: u64, dma_off: u64, req_off: usize, len: usize,
     ) -> i32 {
@@ -3042,7 +3828,7 @@ kernel_abi! {
     /// # Safety
     /// `dev`/`dma` are this module's handles; nothing is dereferenced in
     /// module memory.
-    requires narf_capabilities::CapKind::BlockDevice;
+    requires (narf_capabilities::CapKind::BlockDevice, CAP_WRITE);
     fn narf_blk_copy_out(
         dev: u64, request: u64, dma: u64, dma_off: u64, req_off: usize, len: usize,
     ) -> i32 {
@@ -3058,7 +3844,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `src` names `len` readable bytes of module memory.
-    requires narf_capabilities::CapKind::BlockDevice;
+    requires (narf_capabilities::CapKind::BlockDevice, CAP_WRITE);
     fn narf_blk_fill(dev: u64, request: u64, req_off: usize, src: *const u8, len: usize) -> i32 {
         if src.is_null() { return -22; }
         let Some(end) = req_off.checked_add(len) else { return -22; };
@@ -3073,7 +3859,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dst` names `len` writable bytes of module memory.
-    requires narf_capabilities::CapKind::BlockDevice;
+    requires (narf_capabilities::CapKind::BlockDevice, CAP_WRITE);
     fn narf_blk_fetch(dev: u64, request: u64, req_off: usize, dst: *mut u8, len: usize) -> i32 {
         if dst.is_null() { return -22; }
         let Some(end) = req_off.checked_add(len) else { return -22; };
@@ -3093,7 +3879,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out_cmd` must point to writable `u16` storage.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_command(dev: u64, clear: u16, set: u16, out_cmd: *mut u16) -> i32 {
         if out_cmd.is_null() {
             return -22;
@@ -3122,7 +3908,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out_mask` must point to writable `u32` storage. Task context.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb4_native_control(dev: u64, out_mask: *mut u32) -> i32 {
         if out_mask.is_null() {
             return -22;
@@ -3160,7 +3946,7 @@ kernel_abi! {
     /// # Safety
     /// `callback` has the same lifetime/signature contract as
     /// [`narf_irq_set_handler`].
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb_spawn_poller(dev: u64, callback: usize, cookie: u64) -> i32 {
         if callback == 0 {
             return -22;
@@ -3184,7 +3970,7 @@ kernel_abi! {
     /// # Safety
     /// `mac` names six readable bytes; `out_ifindex` names writable `u32`
     /// storage; `tx_callback` stays mapped until unload.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_usb_netif_register_with_context(
         dev: u64,
         mac: *const u8,
@@ -3217,7 +4003,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `frame` names `len` readable and writable bytes.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_usb_netif_rx(dev: u64, ifindex: u32, frame: *mut u8, len: usize) -> i32 {
         if frame.is_null() || len == 0 || len > 65_535 {
             return -22;
@@ -3238,7 +4024,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `address` and `gateway` name four readable bytes each.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_usb_netif_set_ipv4(
         dev: u64,
         ifindex: u32,
@@ -3260,7 +4046,7 @@ kernel_abi! {
     }
 
     /// Copy the kernel's installed regulatory domain (the one built-in
-    /// drivers read from `narf_wireless::reg::db`) into `buf` as one NRGD v1
+    /// drivers read from `narf_wireless::reg::db`) into `buf` as one NRGD
     /// record — `narf_wireless::reg::parse_policy`'s layout, with the world
     /// domain's country "00" allowed; decode it with
     /// `narf_wireless::reg::parse_domain_record` — and store its length through
@@ -3272,7 +4058,7 @@ kernel_abi! {
     /// # Safety
     /// `buf` names `len` writable bytes (null when `len` is 0); `out_len`
     /// names writable, aligned `usize` storage.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_wireless_regdomain(buf: *mut u8, len: usize, out_len: *mut usize) -> i32 {
         if out_len.is_null() || (len != 0 && buf.is_null()) {
             return -22;
@@ -3309,7 +4095,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out` must name `len` writable bytes for the call.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pcie_state(dev: u64, out: *mut u8, len: usize) -> i32 {
         if out.is_null() || len < narf_bus::driver_match::MODULE_PCIE_STATE_LEN {
             return -22;
@@ -3333,7 +4119,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out` must point to writable `u32` storage.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_config_read32(dev: u64, offset: u16, out: *mut u32) -> i32 {
         if out.is_null() {
             return -22;
@@ -3366,7 +4152,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dev` must be the live token supplied to the current module callback.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_config_write32(dev: u64, offset: u16, value: u32) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         match narf_bus::driver_match::module_pci_config_write32(owner, dev, offset, value) {
@@ -3392,6 +4178,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dev` must be the token the module's probe was invoked with.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_bar_map_control(dev: u64, bar_idx: u8) -> u64 {
         let owner = crate::symbols::current_execution_id().0;
         narf_bus::driver_match::module_bar_map_control(owner, dev, bar_idx)
@@ -3402,6 +4189,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out` must point to a writable `u8`. `dev`/`bar` identify a mapped BAR.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_READ);
     fn narf_mmio_read8(dev: u64, bar: u64, off: u64, out: *mut u8) -> i32 {
         if out.is_null() {
             return -22;
@@ -3424,6 +4212,7 @@ kernel_abi! {
     /// # Safety
     /// `out` must point to a writable, aligned `u16`. `dev`/`bar` identify a
     /// mapped BAR.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_READ);
     fn narf_mmio_read16(dev: u64, bar: u64, off: u64, out: *mut u16) -> i32 {
         if out.is_null() {
             return -22;
@@ -3444,6 +4233,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dev`/`bar` identify a mapped BAR of the module's device.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_mmio_write8(dev: u64, bar: u64, off: u64, val: u8) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         narf_bus::driver_match::module_mmio_write8(owner, dev, bar, off, val)
@@ -3455,6 +4245,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dev`/`bar` identify a mapped BAR of the module's device.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_mmio_write16(dev: u64, bar: u64, off: u64, val: u16) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         narf_bus::driver_match::module_mmio_write16(owner, dev, bar, off, val)
@@ -3474,7 +4265,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out` must name `len` writable bytes for the call.
-    requires narf_capabilities::CapKind::Firmware;
+    requires (narf_capabilities::CapKind::Firmware, CAP_READ);
     fn narf_firmware_signer(handle: u64, out: *mut u8, len: usize) -> i32 {
         if out.is_null() || len < 32 {
             return -22;
@@ -3520,7 +4311,7 @@ kernel_abi! {
     /// `hids_len` readable bytes; `probe` (and `remove`, when
     /// non-zero) must stay mapped for as long as the driver is
     /// registered — unload removes them before unmapping the text.
-    requires narf_capabilities::CapKind::PlatformDriver;
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
     fn narf_register_acpi_driver(
         name: *const u8,
         name_len: usize,
@@ -3556,7 +4347,7 @@ kernel_abi! {
     /// No pointers are taken. The call is unsafe because it is part
     /// of the module ABI surface (see the header): it mutates
     /// module-owned registration state on the caller's behalf.
-    requires narf_capabilities::CapKind::PlatformDriver;
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
     fn narf_unregister_acpi_driver() -> i32 {
         let owner = crate::kabi_platform::calling_owner();
         crate::kabi_platform::unregister_acpi_driver(owner)
@@ -3590,7 +4381,7 @@ kernel_abi! {
     /// name `out_len` writable bytes; `out_needed` must be a writable
     /// `usize`. All pointers must stay valid for the call.
     #[allow(clippy::too_many_arguments)]
-    requires narf_capabilities::CapKind::PlatformDriver;
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
     fn narf_aml_evaluate_method(
         path: *const u8,
         path_len: usize,
@@ -3649,6 +4440,31 @@ kernel_abi! {
         }
     }
 
+    /// Whether an AML method exists at `path` (Linux
+    /// `acpi_has_method`, tracker #2448): exact per-method
+    /// availability probing for module drivers, so a missing
+    /// method means "do not register the LED" instead of a
+    /// registered-but-dead device. Returns `1` when a Method
+    /// node exists at the path, `0` when it does not (including
+    /// a non-Method node at the path), `-EINVAL` for a
+    /// null/empty/non-UTF-8 path.
+    ///
+    /// # Safety
+    /// `path` must name `path_len` readable bytes, valid for the
+    /// call.
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
+    fn narf_aml_method_exists(path: *const u8, path_len: usize) -> i32 {
+        if path.is_null() || path_len == 0 {
+            return -22;
+        }
+        // SAFETY: the module promises the path bytes are readable.
+        let path_bytes = unsafe { core::slice::from_raw_parts(path, path_len) };
+        let Ok(path) = core::str::from_utf8(path_bytes) else {
+            return -22;
+        };
+        i32::from(narf_aml::method_exists(path))
+    }
+
     /// Discover ACPI devices by HID (Linux `acpi_get_devices` /
     /// the namespace walk by HID). Writes the matching device paths
     /// NUL-separated into `out_buf`, in namespace order; `out_count`
@@ -3665,7 +4481,7 @@ kernel_abi! {
     /// `hid` must name `hid_len` readable bytes; `out_buf` must name
     /// `out_buf_len` writable bytes when non-null; `out_count` and
     /// `out_needed` must be writable `usize`s.
-    requires narf_capabilities::CapKind::PlatformDriver;
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
     fn narf_acpi_find_devices_by_hid(
         hid: *const u8,
         hid_len: usize,
@@ -3731,7 +4547,7 @@ kernel_abi! {
     /// `path` must name `path_len` readable bytes; `handler` must
     /// stay mapped while subscribed — unload removes it before
     /// unmapping the text.
-    requires narf_capabilities::CapKind::PlatformDriver;
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
     fn narf_acpi_register_notify_handler(
         path: *const u8,
         path_len: usize,
@@ -3760,7 +4576,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `path` must name `path_len` readable bytes.
-    requires narf_capabilities::CapKind::PlatformDriver;
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
     fn narf_acpi_unregister_notify_handler(
         path: *const u8,
         path_len: usize,
@@ -3802,7 +4618,7 @@ kernel_abi! {
     /// the callbacks must stay mapped while registered — unload
     /// removes them before unmapping the text.
     #[allow(clippy::too_many_arguments)]
-    requires narf_capabilities::CapKind::PlatformDriver;
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
     fn narf_led_register(
         name: *const u8,
         name_len: usize,
@@ -3863,7 +4679,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `name` must name `name_len` readable bytes.
-    requires narf_capabilities::CapKind::PlatformDriver;
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
     fn narf_led_unregister(name: *const u8, name_len: usize) -> i32 {
         if name.is_null() || name_len == 0 {
             return -22;
@@ -3878,6 +4694,90 @@ kernel_abi! {
         };
         let owner = crate::kabi_platform::calling_owner();
         crate::kabi_platform::unregister_module_led(owner, name, true)
+    }
+
+    /// Register a multicolor LED (Linux
+    /// `led_classdev_multicolor_register_ext`). The LED is published
+    /// at `/sys/class/leds/<name>/` with `multi_index` and
+    /// `multi_intensity` beside the usual attributes; the core keeps
+    /// brightness, intensities and trigger, and drives the hardware
+    /// by computing each channel's level (`brightness * intensity /
+    /// max_brightness`) and calling `set_channels`. `colors` points
+    /// at `num_colors` `u32` `LED_COLOR_ID_*` values, one per
+    /// channel (`1` red, `2` green, `3` blue, …). `set_channels` is
+    /// `extern "C" fn(cookie: u64, levels: *const u32, n: usize)`:
+    /// `levels` holds `n` channel levels, each in
+    /// `[0, max_brightness]`, in `colors` order, readable for the
+    /// call only. `default_trigger` is as for `narf_led_register`.
+    /// Remove it with `narf_led_unregister`. Returns `0`, `-EINVAL`
+    /// for a null/empty/non-UTF-8 name, a null `colors` or
+    /// `set_channels`, no channels or more than eight, an unknown
+    /// color or a `multicolor` / `rgb` channel, `max_brightness ==
+    /// 0`, or a bad default-trigger name, `-EBUSY` when another
+    /// module owns this LED name or when called from inside a
+    /// LED/trigger module callback.
+    ///
+    /// # Safety
+    /// `name` must name `name_len` readable bytes; `colors` must name
+    /// `num_colors` readable `u32`s; `default_trigger` must name
+    /// `default_trigger_len` readable bytes when non-null; the
+    /// callback must stay mapped while registered — unload removes it
+    /// before unmapping the text.
+    #[allow(clippy::too_many_arguments)]
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
+    fn narf_led_register_multicolor(
+        name: *const u8,
+        name_len: usize,
+        colors: *const u32,
+        num_colors: usize,
+        max_brightness: u32,
+        set_channels: usize,
+        cookie: u64,
+        default_trigger: *const u8,
+        default_trigger_len: usize,
+    ) -> i32 {
+        if name.is_null()
+            || name_len == 0
+            || colors.is_null()
+            || num_colors == 0
+            || num_colors > narf_drivers_leds::multicolor::MAX_CHANNELS
+            || max_brightness == 0
+            || set_channels == 0
+        {
+            return -22;
+        }
+        if crate::kabi_platform::in_led_callback() {
+            return -16; // -EBUSY: no re-entrant registration.
+        }
+        // SAFETY: the module promises the name bytes are readable.
+        let name_bytes = unsafe { core::slice::from_raw_parts(name, name_len) };
+        let Ok(name) = core::str::from_utf8(name_bytes) else {
+            return -22;
+        };
+        // SAFETY: non-null (checked), bounded by MAX_CHANNELS, and
+        // promised readable.
+        let colors = unsafe { core::slice::from_raw_parts(colors, num_colors) };
+        let trigger = if default_trigger.is_null() || default_trigger_len == 0 {
+            None
+        } else {
+            // SAFETY: non-null (checked) and promised readable.
+            let trigger_bytes =
+                unsafe { core::slice::from_raw_parts(default_trigger, default_trigger_len) };
+            let Ok(trigger) = core::str::from_utf8(trigger_bytes) else {
+                return -22;
+            };
+            Some(trigger)
+        };
+        let owner = crate::kabi_platform::calling_owner();
+        crate::kabi_platform::register_module_multicolor_led(
+            owner,
+            name,
+            colors,
+            max_brightness,
+            set_channels,
+            cookie,
+            trigger,
+        )
     }
 
     /// Register an input-report sink for this module (Linux
@@ -3897,7 +4797,7 @@ kernel_abi! {
     /// # Safety
     /// `name` must name `name_len` readable bytes;
     /// `generation_out` must name a writable `u64`.
-    requires narf_capabilities::CapKind::PlatformDriver;
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
     fn narf_input_register(
         name: *const u8,
         name_len: usize,
@@ -3934,7 +4834,7 @@ kernel_abi! {
     /// No pointers are taken. The call is unsafe because it is part
     /// of the module ABI surface (see the header): it injects input
     /// events on the caller's behalf.
-    requires narf_capabilities::CapKind::PlatformDriver;
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
     fn narf_input_report_key(generation: u64, code: u32, pressed: u32) -> i32 {
         let Ok(code) = u16::try_from(code) else {
             return -22;
@@ -3954,7 +4854,7 @@ kernel_abi! {
     /// No pointers are taken. The call is unsafe because it is part
     /// of the module ABI surface (see the header): it injects input
     /// events on the caller's behalf.
-    requires narf_capabilities::CapKind::PlatformDriver;
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
     fn narf_input_report_switch(generation: u64, code: u32, on: u32) -> i32 {
         let Ok(code) = u16::try_from(code) else {
             return -22;
@@ -3975,7 +4875,7 @@ kernel_abi! {
     /// No pointers are taken. The call is unsafe because it is part
     /// of the module ABI surface (see the header): it mutates
     /// module-owned registration state on the caller's behalf.
-    requires narf_capabilities::CapKind::PlatformDriver;
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
     fn narf_input_unregister(generation: u64) -> i32 {
         let owner = crate::kabi_platform::calling_owner();
         crate::kabi_input::unregister_input_sink(owner, generation)
@@ -3996,7 +4896,7 @@ kernel_abi! {
     /// `name` must name `name_len` readable bytes; `compute` must
     /// stay mapped while registered — unload removes it before
     /// unmapping the text.
-    requires narf_capabilities::CapKind::PlatformDriver;
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
     fn narf_led_register_trigger(
         name: *const u8,
         name_len: usize,
@@ -4026,7 +4926,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `name` must name `name_len` readable bytes.
-    requires narf_capabilities::CapKind::PlatformDriver;
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
     fn narf_led_unregister_trigger(name: *const u8, name_len: usize) -> i32 {
         if name.is_null() || name_len == 0 {
             return -22;
@@ -4071,7 +4971,7 @@ kernel_abi! {
     /// must stay mapped while registered — unload removes them
     /// before unmapping the text.
     #[allow(clippy::too_many_arguments)]
-    requires narf_capabilities::CapKind::PlatformDriver;
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
     fn narf_led_register_trigger_attrs(
         name: *const u8,
         name_len: usize,
@@ -4116,13 +5016,14 @@ kernel_abi! {
     /// attribute has not been written since the trigger was installed
     /// on that LED (the trigger applies its default), `-ENOBUFS` with
     /// the needed length written when `cap` is too small, `-EINVAL`
-    /// for bad pointers or a non-UTF-8 name. No cap: a read of a
-    /// value the trigger itself published.
+    /// for bad pointers or a non-UTF-8 name. Cap-gated
+    /// `PlatformDriver:Read` (#4018): a read of a value the trigger published.
     ///
     /// # Safety
     /// `attr` names `attr_len` readable bytes; `out` names `cap`
     /// writable bytes (or is null with `cap == 0`); `out_len` names a
     /// writable `usize`.
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_READ);
     fn narf_led_trigger_param(
         led: u64,
         attr: *const u8,
@@ -4159,14 +5060,128 @@ kernel_abi! {
     /// Read the core audio mic-mute state bit (`1` muted, `0`
     /// unmuted) for the `audio-micmute` trigger module. Mirrors
     /// `triggers::audio_muted()`; the bit defaults `false` until
-    /// the lane-4 sound feed lands. No cap: a read-only state bit,
-    /// like the other plain state reads.
+    /// the lane-4 sound feed lands. Cap-gated `PlatformDriver:Read`
+    /// (#4018), like the other platform state reads.
     ///
     /// # Safety
     /// No pointers are taken. The call is unsafe because it is part
     /// of the module ABI surface (see the header).
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_READ);
     fn narf_led_audio_mic_muted() -> u8 {
         u8::from(narf_drivers_leds::triggers::audio_mic_muted())
+    }
+
+    /// Read one system activity counter for an LED trigger module
+    /// (the state Linux's `ledtrig-activity`, `ledtrig-cpu`,
+    /// `ledtrig-input-events` and `ledtrig-backlight` watch). `source`
+    /// picks the counter; `index` is a CPU id where the source takes
+    /// one and is ignored otherwise:
+    ///
+    /// - `0` possible CPUs: how many CPU ids the firmware reported.
+    /// - `1` CPU online: `1` when CPU `index` is online, else `0`.
+    /// - `2` CPU idle: CPU `index`'s accumulated idle time in ns
+    ///   (iowait included), `0` for an unknown CPU.
+    /// - `3` now: the monotonic clock in ns.
+    /// - `4` input events: a counter that moves on every key and
+    ///   pointer event (Linux counts `EV_KEY`, `EV_REL` and `EV_ABS`).
+    /// - `5` backlight: `1` when the panel backlight is lit, `0` when
+    ///   it is at zero, `2` when there is no panel.
+    ///
+    /// An unknown source reads `u64::MAX`. Cap-gated
+    /// `PlatformDriver:Read`, like the other platform state reads.
+    ///
+    /// # Safety
+    /// No pointers are taken. The call is unsafe because it is part
+    /// of the module ABI surface (see the header).
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_READ);
+    fn narf_led_activity(source: u32, index: u32) -> u64 {
+        crate::kabi_platform::led_activity(source, index)
+    }
+
+    // ── Firmware LEDs (leds-gpio / leds-pwm) ─────────────────────────
+    //
+    // The kernel decodes `gpio-leds` / `pwm-leds` Devicetree nodes into
+    // a table (`narf_drivers_leds::fw_leds`); a loadable leds-gpio /
+    // leds-pwm lists it, claims an entry, registers the LED through
+    // `narf_led_register`, and drives only the line or channel it
+    // claimed. `kind` is `0` for a GPIO LED, `1` for a PWM LED.
+
+    /// Number of firmware LEDs of `kind`, or `-EINVAL` for an unknown
+    /// kind.
+    ///
+    /// # Safety
+    /// No pointers are taken. The call is unsafe because it is part
+    /// of the module ABI surface (see the header).
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_READ);
+    fn narf_led_fw_count(kind: u32) -> i32 {
+        crate::kabi_platform::fw_led_count(kind)
+    }
+
+    /// Copy firmware LED `index` of `kind` as `key=value` lines
+    /// (`name`, `default-state`, optional `trigger`, `active-low`,
+    /// `max-brightness`, and `period-ns` for a PWM LED) into `out`, its
+    /// length into `out_len`. Returns `0`, `-EINVAL` for an unknown kind
+    /// or null `out_len`, `-ENOENT` for no such entry, `-ENOBUFS`
+    /// (length still written) when `cap` is too small.
+    ///
+    /// # Safety
+    /// `out` names `cap` writable bytes; `out_len` a writable `usize`.
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_READ);
+    fn narf_led_fw_describe(kind: u32, index: u32, out: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
+        if out_len.is_null() || (out.is_null() && cap != 0) {
+            return -22;
+        }
+        let text = match crate::kabi_platform::fw_led_describe(kind, index) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        // SAFETY: non-null (checked); the module promises it is writable.
+        unsafe { out_len.write(text.len()) };
+        if text.len() > cap {
+            return -105;
+        }
+        // SAFETY: `out` names `cap >= text.len()` writable bytes.
+        unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len()) };
+        0
+    }
+
+    /// Claim firmware LED `index` of `kind` for the calling module.
+    /// Returns `0` (also when the caller already holds it), `-EINVAL`
+    /// for an unknown kind or a line/channel its controller lacks,
+    /// `-ENOENT` for no such entry, `-EBUSY` when another module holds
+    /// it, `-EPROBE_DEFER` when its controller is not registered yet.
+    /// Module unload releases every claim.
+    ///
+    /// # Safety
+    /// No pointers are taken.
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
+    fn narf_led_fw_claim(kind: u32, index: u32) -> i32 {
+        crate::kabi_platform::fw_led_claim(kind, index)
+    }
+
+    /// Release a claim the calling module holds. Returns `0` or
+    /// `-ENOENT` when it holds no such claim.
+    ///
+    /// # Safety
+    /// No pointers are taken.
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
+    fn narf_led_fw_release(kind: u32, index: u32) -> i32 {
+        crate::kabi_platform::fw_led_release(kind, index)
+    }
+
+    /// Drive a firmware LED the calling module holds: for a GPIO LED
+    /// `value != 0` raises the line and `0` lowers it (the raw level);
+    /// for a PWM LED `value` is the duty cycle in ns, capped at the
+    /// described period, with the channel left enabled. Returns `0`,
+    /// `-EINVAL` for an unknown kind, `-ENOENT` for no such entry,
+    /// `-EPERM` when the caller does not hold it, `-EIO` when the
+    /// controller refused or went away.
+    ///
+    /// # Safety
+    /// No pointers are taken.
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
+    fn narf_led_fw_drive(kind: u32, index: u32, value: u64) -> i32 {
+        crate::kabi_platform::fw_led_drive(kind, index, value)
     }
 
     /// Subscribe to the fixed-hardware power/sleep button events
@@ -4192,7 +5207,7 @@ kernel_abi! {
     /// `handler` must stay mapped while subscribed — unload
     /// removes it before unmapping the text. `generation_out`
     /// must name writable storage for the call.
-    requires narf_capabilities::CapKind::PlatformDriver;
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
     fn narf_acpi_fixed_event_subscribe(
         mask: u32,
         handler: usize,
@@ -4228,7 +5243,7 @@ kernel_abi! {
     /// part of the module ABI surface (see the header): it
     /// mutates module-owned registration state on the caller's
     /// behalf.
-    requires narf_capabilities::CapKind::PlatformDriver;
+    requires (narf_capabilities::CapKind::PlatformDriver, CAP_WRITE);
     fn narf_acpi_fixed_event_unsubscribe(generation: u64) -> i32 {
         let owner = crate::kabi_platform::calling_owner();
         crate::kabi_platform::unsubscribe_module_fixed_events(owner, generation)
@@ -4272,7 +5287,7 @@ kernel_abi! {
     /// that stays mapped for as long as the driver is registered —
     /// unload removes the registration before unmapping the text.
     #[allow(clippy::too_many_arguments)]
-    requires narf_capabilities::CapKind::CpufreqDriver;
+    requires (narf_capabilities::CapKind::CpufreqDriver, CAP_WRITE);
     fn narf_register_cpufreq_driver(
         name: *const u8,
         name_len: usize,
@@ -4307,7 +5322,7 @@ kernel_abi! {
     /// No pointers are taken. The call is unsafe because it is part
     /// of the module ABI surface (see the header): it mutates
     /// module-owned registration state on the caller's behalf.
-    requires narf_capabilities::CapKind::CpufreqDriver;
+    requires (narf_capabilities::CapKind::CpufreqDriver, CAP_WRITE);
     fn narf_unregister_cpufreq_driver() -> i32 {
         let owner = crate::kabi_platform::calling_owner();
         crate::kabi_cpufreq::unregister_cpufreq_driver(owner)
@@ -4322,7 +5337,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out` must name writable, aligned `u64` storage.
-    requires narf_capabilities::CapKind::CpufreqDriver;
+    requires (narf_capabilities::CapKind::CpufreqDriver, CAP_WRITE);
     fn narf_rdmsr_safe(msr: u32, out: *mut u64) -> i32 {
         // SAFETY: `out` is validated inside the helper (null → -EINVAL)
         // before any dereference; the contract above is the caller's.
@@ -4341,7 +5356,7 @@ kernel_abi! {
     /// No pointers are taken. The call is unsafe because it is part
     /// of the module ABI surface (see the header): it writes a
     /// privileged register on the calling CPU.
-    requires narf_capabilities::CapKind::CpufreqDriver;
+    requires (narf_capabilities::CapKind::CpufreqDriver, CAP_WRITE);
     fn narf_wrmsr_safe(msr: u32, value: u64) -> i32 {
         crate::kabi_cpufreq::wrmsr_safe(msr, value)
     }
@@ -4421,7 +5436,7 @@ kernel_abi! {
     /// mounted — unload refuses while a mount is live and removes
     /// the registration before unmapping the text.
     #[allow(clippy::too_many_arguments)]
-    requires narf_capabilities::CapKind::FilesystemDriver;
+    requires (narf_capabilities::CapKind::FilesystemDriver, CAP_WRITE);
     fn narf_fs_register(
         name: *const u8,
         name_len: usize,
@@ -4479,7 +5494,7 @@ kernel_abi! {
     /// As `narf_fs_register`; every non-zero callback must be a
     /// valid `extern "C" fn` with the `module_fs.rs` signature.
     #[allow(clippy::too_many_arguments)]
-    requires narf_capabilities::CapKind::FilesystemDriver;
+    requires (narf_capabilities::CapKind::FilesystemDriver, CAP_WRITE);
     fn narf_fs_register2(
         name: *const u8,
         name_len: usize,
@@ -4545,7 +5560,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `name` must name `name_len` readable bytes.
-    requires narf_capabilities::CapKind::FilesystemDriver;
+    requires (narf_capabilities::CapKind::FilesystemDriver, CAP_WRITE);
     fn narf_fs_unregister(name: *const u8, name_len: usize) -> i32 {
         if name.is_null() || name_len == 0 {
             return -22;
@@ -4568,7 +5583,7 @@ kernel_abi! {
     /// # Safety
     /// `name` must name `name_len` readable bytes; `out_dev` must
     /// name writable, aligned `u64` storage.
-    requires narf_capabilities::CapKind::FilesystemDriver;
+    requires (narf_capabilities::CapKind::FilesystemDriver, CAP_WRITE);
     fn narf_fs_blk_open(
         name: *const u8,
         name_len: usize,
@@ -4601,7 +5616,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dst` must name `len` writable bytes of module memory.
-    requires narf_capabilities::CapKind::FilesystemDriver;
+    requires (narf_capabilities::CapKind::FilesystemDriver, CAP_WRITE);
     fn narf_fs_blk_read(
         dev: u64,
         lba: u64,
@@ -4626,7 +5641,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `src` must name `len` readable bytes of module memory.
-    requires narf_capabilities::CapKind::FilesystemDriver;
+    requires (narf_capabilities::CapKind::FilesystemDriver, CAP_WRITE);
     fn narf_fs_blk_write(
         dev: u64,
         lba: u64,
@@ -4650,7 +5665,7 @@ kernel_abi! {
     /// # Safety
     /// No pointers are taken. The call is unsafe because it is part
     /// of the module ABI surface (see the header).
-    requires narf_capabilities::CapKind::FilesystemDriver;
+    requires (narf_capabilities::CapKind::FilesystemDriver, CAP_WRITE);
     fn narf_fs_blk_flush(dev: u64) -> i32 {
         let owner = crate::kabi_platform::calling_owner();
         crate::module_fs::blk_flush(owner, dev)
@@ -4662,7 +5677,7 @@ kernel_abi! {
     /// # Safety
     /// No pointers are taken. The call is unsafe because it is part
     /// of the module ABI surface (see the header).
-    requires narf_capabilities::CapKind::FilesystemDriver;
+    requires (narf_capabilities::CapKind::FilesystemDriver, CAP_WRITE);
     fn narf_fs_blk_close(dev: u64) -> i32 {
         let owner = crate::kabi_platform::calling_owner();
         crate::module_fs::blk_close(owner, dev)
@@ -4680,7 +5695,7 @@ kernel_abi! {
     /// # Safety
     /// `out_lba_size` must name writable, aligned `u32` storage and
     /// `out_capacity` writable, aligned `u64` storage.
-    requires narf_capabilities::CapKind::FilesystemDriver;
+    requires (narf_capabilities::CapKind::FilesystemDriver, CAP_WRITE);
     fn narf_fs_blk_geometry(dev: u64, out_lba_size: *mut u32, out_capacity: *mut u64) -> i32 {
         if out_lba_size.is_null() || out_capacity.is_null() {
             return -22;
@@ -4717,6 +5732,7 @@ kernel_abi! {
     /// # Safety
     /// `out` must point to a writable, aligned `u64`. `dev`/`bar` identify a
     /// mapped BAR.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_READ);
     fn narf_mmio_read64(dev: u64, bar: u64, off: u64, out: *mut u64) -> i32 {
         if out.is_null() {
             return -22;
@@ -4737,6 +5753,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `dev`/`bar` identify a mapped BAR of the module's device.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_mmio_write64(dev: u64, bar: u64, off: u64, val: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         narf_bus::driver_match::module_mmio_write64(owner, dev, bar, off, val)
@@ -4753,7 +5770,7 @@ kernel_abi! {
     /// # Safety
     /// `callback` is a `CtlFn` that stays mapped until device teardown;
     /// `priv_names` names `priv_len` readable bytes for the call.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_set_ethtool_callback(
         dev: u64,
         ifindex: u32,
@@ -4782,7 +5799,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `info` names `len` readable bytes for the call.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_set_driver_info(dev: u64, ifindex: u32, info: *const u8, len: usize) -> i32 {
         // SAFETY: the module lends `len` bytes for the call.
         let Some(info) = (unsafe { crate::kabi_ctl::arg_bytes(info, len) }) else {
@@ -4796,7 +5813,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `fw` names `len` readable UTF-8 bytes for the call.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_netif_set_fw_version(dev: u64, ifindex: u32, fw: *const u8, len: usize) -> i32 {
         // SAFETY: the module lends `len` bytes for the call.
         let Some(fw) = (unsafe { crate::kabi_ctl::arg_bytes(fw, len) }) else {
@@ -4816,7 +5833,7 @@ kernel_abi! {
     /// # Safety
     /// `info` names `len` readable bytes, `out_id` a writable `u32`;
     /// `callback` is a `CtlFn` that stays mapped until device teardown.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_hwmon_register(
         dev: u64,
         info: *const u8,
@@ -4850,7 +5867,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_hwmon_unregister(dev: u64, id: u32) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_ctl::hwmon_unregister(owner, dev, id)
@@ -4863,7 +5880,7 @@ kernel_abi! {
     /// # Safety
     /// `callback` is an `extern "C" fn(u64, u32) -> i32` that stays mapped
     /// until device teardown.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_register_shutdown(dev: u64, callback: usize, cookie: u64) -> i32 {
         if callback == 0 {
             return -22;
@@ -4882,7 +5899,7 @@ kernel_abi! {
     /// # Safety
     /// `callback` is an `extern "C" fn(u64) -> i32` that stays mapped
     /// until device teardown.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_register_remove(dev: u64, callback: usize, cookie: u64) -> i32 {
         if callback == 0 {
             return -22;
@@ -4901,7 +5918,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out` names 6 writable bytes.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_of_mac_nvmem(dev: u64, out: *mut u8) -> i32 {
         if out.is_null() {
             return -22;
@@ -4924,7 +5941,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out` names `cap` writable bytes, `out_len` a writable `usize`.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_of_node_props(dev: u64, out: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
         if out_len.is_null() || (out.is_null() && cap != 0) {
             return -22;
@@ -4948,7 +5965,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out_pin` must point to a writable `u8`.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_intx_pin(dev: u64, out_pin: *mut u8) -> i32 {
         if out_pin.is_null() {
             return -22;
@@ -4971,7 +5988,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out_line` / `out_flags` must point to writable `u32`s.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_intx_route(dev: u64, out_line: *mut u32, out_flags: *mut u32) -> i32 {
         if out_line.is_null() || out_flags.is_null() {
             return -22;
@@ -5000,7 +6017,7 @@ kernel_abi! {
     /// # Safety
     /// `callback` is an `extern "C" fn(u64) -> i32` that stays mapped until
     /// device teardown; `out_vector` points to a writable `u16`.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_intx_bind(dev: u64, callback: usize, cookie: u64, out_vector: *mut u16) -> i32 {
         if callback == 0 || out_vector.is_null() {
             return -22;
@@ -5022,7 +6039,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_intx_unmask(dev: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_ctl::intx_unmask(owner, dev)
@@ -5034,7 +6051,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_intx_set_wake(dev: u64, on: u32) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_ctl::intx_set_wake(owner, dev, on != 0)
@@ -5044,7 +6061,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_pci_intx_release(dev: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_ctl::intx_release(owner, dev)
@@ -5063,7 +6080,7 @@ kernel_abi! {
     /// # Safety
     /// `info` names `len` readable bytes, `out_index` a writable `u32`;
     /// `callback` is a `CtlFn` that stays mapped until device teardown.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_phc_register(
         dev: u64,
         info: *const u8,
@@ -5097,7 +6114,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_phc_unregister(dev: u64, index: u32) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_ptp::phc_unregister(owner, dev, index)
@@ -5109,7 +6126,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_phc_clock_event(dev: u64, index: u32, kind: u32, channel: u32, value: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_ptp::phc_clock_event(owner, dev, index, kind, channel, value)
@@ -5158,7 +6175,7 @@ kernel_abi! {
     /// `info` names `len` readable bytes, `out_card` /
     /// `out_generation` writable `u32` / `u64`; `callback` is a
     /// `CtlFn` that stays mapped until device teardown.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_snd_card_register(
         dev: u64,
         info: *const u8,
@@ -5199,7 +6216,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_snd_card_unregister(dev: u64, card: u32, generation: u64) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_sound::card_unregister(owner, dev, card, generation)
@@ -5212,7 +6229,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::BusDevice;
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_snd_control_changed(
         dev: u64,
         card: u32,
@@ -5245,7 +6262,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `callback` is a `CtlFn` that stays mapped until device teardown.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_macsec_set_offload(dev: u64, ifindex: u32, version: u32, callback: usize, cookie: u64) -> i32 {
         if callback == 0 {
             return -22;
@@ -5260,7 +6277,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_macsec_clear_offload(dev: u64, ifindex: u32) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_macsec::clear_offload(owner, dev, ifindex)
@@ -5273,7 +6290,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out` names `cap` writable bytes, `out_len` a writable `usize`.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_macsec_secy_get(dev: u64, handle: u64, out: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
         if out_len.is_null() || (out.is_null() && cap != 0) {
             return -22;
@@ -5298,7 +6315,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// `out_flags` must point to a writable `u32`.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_macsec_secy_state(dev: u64, handle: u64, out_flags: *mut u32) -> i32 {
         if out_flags.is_null() {
             return -22;
@@ -5317,7 +6334,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_macsec_sa_set_next_pn(
         dev: u64,
         handle: u64,
@@ -5335,7 +6352,7 @@ kernel_abi! {
     ///
     /// # Safety
     /// The caller must use its module execution context.
-    requires narf_capabilities::CapKind::NetIface;
+    requires (narf_capabilities::CapKind::NetIface, CAP_WRITE);
     fn narf_macsec_pn_wrapped(dev: u64, handle: u64, an: u32) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_macsec::pn_wrapped(owner, dev, handle, an)
@@ -5451,6 +6468,7 @@ fn smoke_kabi_netif_exports_require_cap() -> TestResult {
         "narf_netif_monitor_begin",
         "narf_netif_monitor_frame",
         "narf_netif_monitor_end",
+        "narf_netif_monitor_enable_tx",
         "narf_wireless_open",
         "narf_wireless_open_with_event",
         "narf_wireless_submit",
@@ -5479,7 +6497,7 @@ kernel_test_in!("modules/kabi", smoke_kabi_netif_exports_require_cap);
 
 /// The softMAC exports (ath9k.ko) and the regulatory record: link-time cap
 /// gated like their neighbours, bounded to their fields, and the record
-/// (NRGD v1) parses back to the host's active domain, world domain included.
+/// (NRGD) parses back to the host's active domain, world domain included.
 fn smoke_kabi_softmac_exports() -> TestResult {
     use narf_wireless::reg::{db, RegFlags, RegRule, RegulatoryDomain};
     register_all();
@@ -5535,6 +6553,7 @@ fn smoke_kabi_softmac_exports() -> TestResult {
                 max_bandwidth_mhz: 40,
                 max_power_dbm: 20,
                 flags: RegFlags::empty(),
+                dfs_cac_ms: 0,
             },
             RegRule {
                 freq_start_mhz: 5250,
@@ -5542,6 +6561,7 @@ fn smoke_kabi_softmac_exports() -> TestResult {
                 max_bandwidth_mhz: 80,
                 max_power_dbm: 20,
                 flags: RegFlags::NO_IR | RegFlags::AUTO_BW,
+                dfs_cac_ms: 0,
             },
         ],
     };
@@ -5681,6 +6701,27 @@ fn smoke_kabi_abi_hash_follows_the_table() -> TestResult {
 }
 kernel_test_in!("modules/kabi", smoke_kabi_abi_hash_follows_the_table);
 
+/// A reset restores the boot surface, and the stack-protector pair the frame
+/// registers is part of it: every `.ko` with a protected function needs it.
+fn smoke_kabi_reset_keeps_runtime_exports() -> TestResult {
+    crate::symbols::__reset_for_test();
+    let mf = crate::manifest::Manifest::default();
+    for (name, crc) in RUNTIME_EXPORTS
+        .into_iter()
+        .zip([STACK_CHK_GUARD_CRC, STACK_CHK_FAIL_CRC])
+    {
+        if crate::symbols::resolve(name, Some(crc), &mf).is_err() {
+            return TestResult::Fail("reset dropped a stack-protector export");
+        }
+    }
+    // cargo-narf stamps the table's own hash into a `.ko` at build time.
+    if crate::symbols::compute_abi_hash() != table_hash() {
+        return TestResult::Fail("the kernel's ABI hash is not the export table's");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_reset_keeps_runtime_exports);
+
 /// `narf_printk` must reject rather than dereference bad input — a module
 /// passing a null pointer is a bug to report, not a kernel fault.
 fn smoke_kabi_printk_rejects_bad_input() -> TestResult {
@@ -5703,19 +6744,17 @@ fn smoke_kabi_printk_rejects_bad_input() -> TestResult {
 kernel_test_in!("modules/kabi", smoke_kabi_printk_rejects_bad_input);
 
 /// The heap pair must round-trip, including the layouts it documents as
-/// rejected.
+/// rejected. A module calls it from its domain's scope, so this does too: from
+/// FRAME it is refused (`smoke_kabi_kmalloc_refuses_without_fallback`).
 fn smoke_kabi_kmalloc_round_trip() -> TestResult {
-    // SAFETY: valid layout.
-    let p = unsafe { narf_kmalloc(64, 8) };
-    if p.is_null() {
-        return TestResult::Fail("narf_kmalloc(64, 8) returned null");
-    }
-    // SAFETY: `p` names 64 writable bytes just allocated.
-    unsafe { core::ptr::write_bytes(p, 0xA5, 64) };
-    // SAFETY: `p` came from `narf_kmalloc` with exactly this layout.
-    let readback = unsafe { *p };
-    // SAFETY: as above; freed exactly once.
-    unsafe { narf_kfree(p, 64, 8) };
+    let scope = crate::domain::enter(narf_lib::id::DomainId::SCRATCH);
+    let result = kmalloc_round_trip_in_scope();
+    crate::domain::exit(scope);
+    result
+}
+
+fn kmalloc_round_trip_in_scope() -> TestResult {
+    use narf_memory::domain_heap::{refusal_count, AllocRefusal};
 
     // Zero size and a non-power-of-two alignment are both invalid layouts.
     // SAFETY: no allocation is performed for either.
@@ -5724,12 +6763,27 @@ fn smoke_kabi_kmalloc_round_trip() -> TestResult {
     let bad_align = unsafe { narf_kmalloc(64, 3) };
     // SAFETY: null is documented as a no-op.
     unsafe { narf_kfree(core::ptr::null_mut(), 64, 8) };
-
-    if readback != 0xA5 {
-        return TestResult::Fail("kmalloc'd memory did not hold what was written");
-    }
     if !zero.is_null() || !bad_align.is_null() {
         return TestResult::Fail("narf_kmalloc accepted an invalid layout");
+    }
+
+    let unprotected = refusal_count(AllocRefusal::NoProtectionBackend);
+    // SAFETY: valid layout.
+    let p = unsafe { narf_kmalloc(64, 8) };
+    if p.is_null() {
+        if refusal_count(AllocRefusal::NoProtectionBackend) != unprotected {
+            return TestResult::Skip("no domain protection backend on this CPU");
+        }
+        return TestResult::Fail("narf_kmalloc(64, 8) returned null");
+    }
+    // SAFETY: `p` names 64 writable bytes just allocated.
+    unsafe { core::ptr::write_bytes(p, 0xA5, 64) };
+    // SAFETY: `p` came from `narf_kmalloc` with exactly this layout.
+    let readback = unsafe { *p };
+    // SAFETY: as above; freed exactly once.
+    unsafe { narf_kfree(p, 64, 8) };
+    if readback != 0xA5 {
+        return TestResult::Fail("kmalloc'd memory did not hold what was written");
     }
     TestResult::Pass
 }
@@ -5753,6 +6807,26 @@ fn smoke_kabi_register_pci_driver_round_trips() -> TestResult {
     const DEVICE: u16 = 0xFACE;
     let name = b"narf-kabi-smoke-drv";
 
+    // Outside any module init/gate context the registration would be
+    // attributed to owner 0 and never swept on unload: refused (#4018).
+    crate::symbols::set_init_context(crate::symbols::KERNEL_MODULE_ID);
+    // SAFETY: `name` names its bytes; the thunk is a valid fn pointer.
+    let unowned = unsafe {
+        narf_register_pci_driver(
+            name.as_ptr(),
+            name.len(),
+            VENDOR,
+            DEVICE,
+            kabi_smoke_probe_thunk as usize,
+        )
+    };
+    if unowned != -13 {
+        return TestResult::Fail("owner-0 narf_register_pci_driver was not refused");
+    }
+    // Register as a module would: inside its init-attribution context.
+    let owner = crate::symbols::alloc_module_id();
+    crate::symbols::set_init_context(owner);
+
     // SAFETY: `name` names its bytes for the call; the thunk pointer is a
     // valid `extern "C"` fn for the program's lifetime.
     let rc = unsafe {
@@ -5764,6 +6838,7 @@ fn smoke_kabi_register_pci_driver_round_trips() -> TestResult {
             kabi_smoke_probe_thunk as usize,
         )
     };
+    crate::symbols::set_init_context(crate::symbols::KERNEL_MODULE_ID);
     if rc != 0 {
         return TestResult::Fail("narf_register_pci_driver rejected a valid registration");
     }
@@ -5829,8 +6904,15 @@ fn smoke_kabi_register_usb_driver_validates_and_forwards() -> TestResult {
     if call(bad_utf8.as_ptr(), bad_utf8.len(), VP, 0xFEED, probe) != -22 {
         return TestResult::Fail("narf_register_usb_driver accepted a non-UTF-8 name");
     }
+    // Owner-0 registration is refused; register inside an init context.
+    if call(name.as_ptr(), name.len(), VP, 0xFEED, probe) != -13 {
+        return TestResult::Fail("owner-0 narf_register_usb_driver was not refused");
+    }
+    let owner_id = crate::symbols::alloc_module_id();
+    crate::symbols::set_init_context(owner_id);
     let rc = call(name.as_ptr(), name.len(), VP, 0xFEED, probe);
-    let owner = crate::symbols::current_init_id().0;
+    crate::symbols::set_init_context(crate::symbols::KERNEL_MODULE_ID);
+    let owner = owner_id.0;
     narf_bus::module_usb::unregister_module_usb_drivers(owner);
     narf_bus::module_sdio::unregister_module_sdio_drivers(owner);
     narf_bus::module_dt::unregister_module_dt_drivers(owner);
@@ -5881,12 +6963,18 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
             && narf_usb_video_request(UNKNOWN, 0, core::ptr::null_mut()) == -22
             && narf_usb_video_frame(UNKNOWN, 0, core::ptr::null(), 4) == -22
             && narf_usb_video_frame(UNKNOWN, 0, buf.as_ptr(), 0) == -22
+            && narf_usb_video_interval(UNKNOWN, 0, core::ptr::null_mut()) == -22
+            && narf_usb_video_ctrl_request(UNKNOWN, 0, core::ptr::null_mut()) == -22
+            && narf_usb_video_ctrl_done(UNKNOWN, 0, 1, 0, core::ptr::null(), 2) == -22
+            && narf_usb_video_ctrl_done(UNKNOWN, 0, 1, 0, buf.as_ptr(), 9) == -22
     };
     if !rejected {
         return TestResult::Fail("a USB datapath export accepted a malformed argument");
     }
     let mut port = 0u32;
     let mut request = [0u32; 5];
+    let mut ctrl_request = [0u32; 6];
+    let mut interval = 0u32;
     // A registration event that is never called: no context exists.
     extern "C" fn event(_: u64) -> i32 {
         0
@@ -5915,6 +7003,9 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
             narf_usb_video_request(UNKNOWN, 0, request.as_mut_ptr()),
             narf_usb_video_done(UNKNOWN, 0, 1, 0),
             narf_usb_video_frame(UNKNOWN, 0, buf.as_ptr(), buf.len()),
+            narf_usb_video_interval(UNKNOWN, 0, &mut interval),
+            narf_usb_video_ctrl_request(UNKNOWN, 0, ctrl_request.as_mut_ptr()),
+            narf_usb_video_ctrl_done(UNKNOWN, 0, 1, 0, buf.as_ptr(), 2),
         ]
     };
     if unknown.iter().any(|&rc| rc != -19) {
@@ -6033,8 +7124,9 @@ fn smoke_kabi_bar_len_validates_arguments() -> TestResult {
 }
 kernel_test_in!("modules/kabi", smoke_kabi_bar_len_validates_arguments);
 
-/// Device-bound additions need their manifest cap to resolve; the
-/// device-independent services need none.
+/// Device-bound additions need their manifest cap to resolve, and so do
+/// entropy and the firmware's tables; the ambient services
+/// ([`AMBIENT_EXPORTS`]) need none.
 fn smoke_kabi_pci_ext_and_runtime_exports_cap_gating() -> TestResult {
     use narf_capabilities::CapKind;
     register_all();
@@ -6046,18 +7138,15 @@ fn smoke_kabi_pci_ext_and_runtime_exports_cap_gating() -> TestResult {
         ("narf_pcie_aspm", CapKind::BusDevice),
         ("narf_dma_alloc_mapped", CapKind::DmaBuffer),
         ("narf_firmware_signed", CapKind::Firmware),
+        ("narf_random_bytes", CapKind::Rng),
+        ("narf_smbios_read", CapKind::Firmware),
     ] {
         match crate::symbols::resolve(name, None, &denied) {
             Err(crate::symbols::ResolveError::CapMissing(k)) if k == kind => {}
-            _ => return TestResult::Fail("a device export resolved without its cap"),
+            _ => return TestResult::Fail("a gated export resolved without its cap"),
         }
     }
-    for name in [
-        "narf_udelay",
-        "narf_random_bytes",
-        "narf_smbios_read",
-        "narf_module_param",
-    ] {
+    for name in ["narf_udelay", "narf_module_param"] {
         if crate::symbols::resolve(name, None, &denied).is_err() {
             return TestResult::Fail("a runtime service export required a cap");
         }

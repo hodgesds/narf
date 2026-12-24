@@ -119,6 +119,8 @@ pub struct UdpOptions {
     /// every fragment/GSO segment, `ip_copy_metadata`) until then;
     /// other qdiscs ignore it, as in Linux.
     pub edt_ns: u64,
+    /// `sk_mark` (SO_MARK): fwmark policy routing + nft meta mark.
+    pub mark: u32,
 }
 
 impl Default for UdpOptions {
@@ -140,6 +142,7 @@ impl Default for UdpOptions {
             priority: 0,
             tstamp: None,
             edt_ns: 0,
+            mark: 0,
         }
     }
 }
@@ -700,7 +703,7 @@ fn udp_send_inner(
         dev: iface,
         nexthop,
         src,
-    } = iface::ethernet_route_in(net_ns_id, dst.ip, options.bind_to_device)
+    } = iface::ethernet_route_marked_in(net_ns_id, dst.ip, options.bind_to_device, options.mark)
         .ok_or(UdpError::NoInterface)?;
     let src_ip = options.ip_src_override.unwrap_or(src);
     let dst_ip = dst.ip;
@@ -1128,6 +1131,20 @@ pub fn deliver_in(
     // than what arrived, or smaller than the header, is a short packet and is
     // dropped; bytes past the length field (link-layer padding) are trimmed.
     if udp_len > datagram.len() || udp_len < UDP_HDR_LEN {
+        return;
+    }
+    // `udp_queue_rcv_one_skb` → `encap_rcv`: a UDP tunnel socket (a
+    // `wireguard` device's) takes the datagram before the socket table.
+    if crate::wireguard::device::encap_rcv_v4(
+        net_ns_id,
+        src_ip,
+        dst_ip,
+        &datagram[..udp_len],
+        in_ifindex,
+    ) {
+        return;
+    }
+    if crate::vxlan::encap_rcv_v4(net_ns_id, src_ip, dst_ip, &datagram[..udp_len], in_ifindex) {
         return;
     }
     let payload = &datagram[UDP_HDR_LEN..udp_len];
@@ -2261,3 +2278,32 @@ fn smoke_udp_ip_src_override() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/udp", smoke_udp_ip_src_override);
+
+/// `SO_RCVLOWAT` readiness decision (#4093), pure for the
+/// poll/recv paths: a socket is readable when queued bytes
+/// reach the low-water mark; a mark of 0 or 1 is Linux's
+/// default (any data readable), and a closed/error socket
+/// is always readable so waiters wake to observe the error
+/// instead of sleeping past it. Enforcing the mark in
+/// poll/epoll/recv is the wiring remainder.
+pub fn rcvlowat_readable(queued_bytes: usize, lowat: usize, closed_or_error: bool) -> bool {
+    if closed_or_error {
+        return true;
+    }
+    queued_bytes >= lowat.max(1)
+}
+
+#[cfg(test)]
+mod w2l5_rcvlowat_tests {
+    use super::rcvlowat_readable;
+
+    #[test]
+    fn lowat_readiness() {
+        assert!(!rcvlowat_readable(0, 0, false));
+        assert!(rcvlowat_readable(1, 0, false));
+        assert!(rcvlowat_readable(1, 1, false));
+        assert!(!rcvlowat_readable(99, 100, false));
+        assert!(rcvlowat_readable(100, 100, false));
+        assert!(rcvlowat_readable(0, 100, true));
+    }
+}

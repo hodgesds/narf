@@ -62,7 +62,7 @@ pub(crate) fn sys_socket_recv(ctx: &mut dyn TrapContext) {
     const MSG_WAITALL: u32 = 0x100;
     if flags & MSG_WAITALL != 0 && flags & crate::socket::MSG_PEEK == 0 && !nonblock && buf_len > 0
     {
-        if let Some(tcb) = sock.kernel_tcb_id() {
+        if let Some(tcb) = sock.tcp_fast_path_id() {
             match tcp_recv_waitall(ctx, &sock, tcb, buf_ptr, buf_len, resumed) {
                 None => {}
                 Some(Ok(n)) => {
@@ -91,6 +91,20 @@ pub(crate) fn sys_socket_recv(ctx: &mut dyn TrapContext) {
     let mut resumed = resumed;
     let mut waited = false;
     let result = loop {
+        // SO_RCVLOWAT: a blocking stream receive waits until the
+        // low-water mark (or EOF/error) even though some bytes are
+        // already buffered; a non-blocking receive takes what is there.
+        if !nonblock && sock.stream_rcv_below_lowat(buf_len) {
+            match lowat_wait(ctx, &sock, wake_interest, resumed) {
+                LowatWait::Again(deadline) => {
+                    resumed = deadline;
+                    waited = true;
+                    continue;
+                }
+                LowatWait::Proceed => {}
+                LowatWait::Done => return,
+            }
+        }
         let result = sock.dispatch_op(crate::socket::SocketOp::Recv {
             buf: &mut buf,
             flags,
@@ -218,6 +232,22 @@ pub(super) fn sock_timeo_take(ctx: &dyn TrapContext, sock: &crate::socket::Socke
     let key = uc.sock_timeo_key.swap(0, Ordering::AcqRel);
     let deadline = uc.sock_timeo_deadline_ns.swap(0, Ordering::AcqRel);
     (key != 0 && key == sock_timeo_key(ctx, sock) && deadline != 0).then_some(deadline)
+}
+
+/// Persist this call's SO_*TIMEO deadline across its re-executions
+/// (the store half of [`sock_timeo_take`]), for waits that park on
+/// the net-I/O backstop rather than fd readiness — a fresh AF_UNIX
+/// client's poll mask is always OUT|HUP, so arming readiness on it
+/// would busy-re-execute (#4094).
+pub(super) fn sock_timeo_store(ctx: &dyn TrapContext, sock: &crate::socket::SocketFile, deadline: u64) {
+    use core::sync::atomic::Ordering;
+    if let Some(uctx) = crate::user_task::current_user_task() {
+        // SAFETY: as in `sock_timeo_take`.
+        let uc = unsafe { &*uctx };
+        uc.sock_timeo_deadline_ns.store(deadline, Ordering::Release);
+        uc.sock_timeo_key
+            .store(sock_timeo_key(ctx, sock), Ordering::Release);
+    }
 }
 
 /// A blocking socket operation that cannot make progress. `timeo` is the
@@ -351,6 +381,38 @@ pub(super) fn socket_wait_in_place(
             None
         }
         StreamWait::Return | StreamWait::Restart => None,
+    }
+}
+
+/// Outcome of waiting for `SO_RCVLOWAT` with bytes already buffered.
+pub(super) enum LowatWait {
+    /// Woken: re-check the mark, keeping this `SO_RCVTIMEO` deadline.
+    Again(Option<u64>),
+    /// Timeout or signal with bytes buffered: Linux returns the partial
+    /// count, so proceed to take what is queued.
+    Proceed,
+    /// The return value is already set (error or restart-pending).
+    Done,
+}
+
+/// Wait for the low-water mark. The buffered byte count is the wait's
+/// progress, so an expired `SO_RCVTIMEO` or a signal returns the partial
+/// data instead of `-EAGAIN`/`-EINTR` (`tcp_recvmsg` copied > 0).
+pub(super) fn lowat_wait(
+    ctx: &mut dyn TrapContext,
+    sock: &crate::socket::SocketFile,
+    interest: u32,
+    resumed: Option<u64>,
+) -> LowatWait {
+    match stream_wait_with_progress(ctx, sock, interest, sock.rcvtimeo(), resumed, sock.inq_bytes())
+    {
+        StreamWait::Retry(deadline) => LowatWait::Again(deadline),
+        StreamWait::Return => LowatWait::Proceed,
+        StreamWait::Fail(err) => {
+            ctx.set_return(SyscallReturn::ok((-(err.errno() as i64)) as u64));
+            LowatWait::Done
+        }
+        StreamWait::Restart => LowatWait::Done,
     }
 }
 
@@ -519,6 +581,20 @@ pub(super) fn unix_blocking_recv(
     let mut total = 0usize;
     let mut waited = false;
     loop {
+        // SO_RCVLOWAT (`unix_stream_read_generic` target): before taking
+        // anything, a blocking read waits for the mark when some bytes
+        // are buffered but fewer than it; EOF ends the wait.
+        if total == 0 && !nonblocking && sock.stream_rcv_below_lowat(buf_len) {
+            match lowat_wait(ctx, sock, wake_interest, resumed) {
+                LowatWait::Again(deadline) => {
+                    resumed = deadline;
+                    waited = true;
+                    continue;
+                }
+                LowatWait::Proceed => {}
+                LowatWait::Done => return,
+            }
+        }
         let left = buf_len - total;
         // The staging buffer is sized by what the ring holds, not by what the
         // caller asked for: a large buffer offered for a short message is

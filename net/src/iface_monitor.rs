@@ -14,6 +14,9 @@ pub enum LinkLayer {
     #[default]
     Ethernet,
     Ieee80211Radiotap,
+    /// CAN bus (`ARPHRD_CAN`): no Ethernet header, frames are
+    /// `can_frame`/`canfd_frame` on the PF_CAN surface only.
+    Can,
 }
 
 /// Serializes capture publication with mode/down/removal/namespace changes.

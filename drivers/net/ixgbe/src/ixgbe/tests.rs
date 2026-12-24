@@ -39,14 +39,132 @@ use super::{
 /// the driver module would trip dead-code on aarch64.
 struct FakeBank {
     regs: alloc::vec::Vec<u32>,
+    /// The IPsec security block's SA tables as the device latched them
+    /// (see [`IpsModel`]).
+    ips: IpsModel,
 }
 
 impl FakeBank {
     fn new() -> Self {
         Self {
             regs: alloc::vec![0u32; 0x30000 / 4],
+            ips: IpsModel::default(),
         }
     }
+
+    fn reg(&self, offset: u64) -> u32 {
+        self.regs.get((offset / 4) as usize).copied().unwrap_or(0)
+    }
+
+    /// The device side of `IPSTXIDX` / `IPSRXIDX`: a write with `WRITE`
+    /// set copies the staged registers into the table row the index
+    /// names, and the bit self-clears.
+    fn ips_latch(&mut self, offset: u64, value: u32) {
+        use super::ipsec::*;
+        if value & RXTXIDX_WRITE == 0 {
+            return;
+        }
+        let idx = ((value >> RXTXIDX_IDX_SHIFT) & 0x3ff) as usize;
+        if offset == REG_IPSTXIDX {
+            let mut row = [0u32; 5];
+            for (i, w) in row[..4].iter_mut().enumerate() {
+                *w = self.reg(REG_IPSTXKEY + 4 * i as u64);
+            }
+            row[4] = self.reg(REG_IPSTXSALT);
+            self.ips.tx.insert(idx, row);
+        } else {
+            match (value >> RXIDX_TBL_SHIFT) & 0x3 {
+                RX_TBL_IP => {
+                    if idx >= MAX_RX_IP {
+                        self.ips.bad_index = true;
+                    }
+                    let row = core::array::from_fn(|i| self.reg(REG_IPSRXIPADDR + 4 * i as u64));
+                    self.ips.rx_ip.insert(idx, row);
+                }
+                RX_TBL_SPI => {
+                    let row = (self.reg(REG_IPSRXSPI), self.reg(REG_IPSRXIPIDX));
+                    self.ips.rx_spi.insert(idx, row);
+                }
+                RX_TBL_KEY => {
+                    let mut row = [0u32; 6];
+                    for (i, w) in row[..4].iter_mut().enumerate() {
+                        *w = self.reg(REG_IPSRXKEY + 4 * i as u64);
+                    }
+                    row[4] = self.reg(REG_IPSRXSALT);
+                    row[5] = self.reg(REG_IPSRXMOD);
+                    self.ips.rx_key.insert(idx, row);
+                }
+                _ => self.ips.bad_index = true,
+            }
+        }
+        if let Some(slot) = self.regs.get_mut((offset / 4) as usize) {
+            *slot &= !RXTXIDX_WRITE;
+        }
+    }
+
+    /// Whether any key or salt is left in the model: a latched row or a
+    /// staging register.
+    fn ips_key_material(&self) -> bool {
+        use super::ipsec::*;
+        let staged = (0..4)
+            .any(|i| self.reg(REG_IPSTXKEY + 4 * i) != 0 || self.reg(REG_IPSRXKEY + 4 * i) != 0)
+            || self.reg(REG_IPSTXSALT) != 0
+            || self.reg(REG_IPSRXSALT) != 0;
+        staged
+            || self.ips.tx.values().any(|r| r.iter().any(|w| *w != 0))
+            || self
+                .ips
+                .rx_key
+                .values()
+                .any(|r| r[..5].iter().any(|w| *w != 0))
+    }
+
+    /// Scrub every key and salt from the model.
+    fn ips_scrub(&mut self) {
+        use super::ipsec::*;
+        for i in 0..4 {
+            self.write_raw(REG_IPSTXKEY + 4 * i, 0);
+            self.write_raw(REG_IPSRXKEY + 4 * i, 0);
+        }
+        self.write_raw(REG_IPSTXSALT, 0);
+        self.write_raw(REG_IPSRXSALT, 0);
+        for r in self.ips.tx.values_mut() {
+            *r = [0; 5];
+        }
+        for r in self.ips.rx_key.values_mut() {
+            *r = [0; 6];
+        }
+        self.ips = IpsModel::default();
+    }
+
+    fn write_raw(&mut self, offset: u64, value: u32) {
+        if let Some(slot) = self.regs.get_mut((offset / 4) as usize) {
+            *slot = value;
+        }
+    }
+}
+
+impl Drop for FakeBank {
+    fn drop(&mut self) {
+        self.ips_scrub();
+    }
+}
+
+/// The 82599 security block's SA tables in the fixture: what each
+/// `IPSTXIDX` / `IPSRXIDX` latch stored, by row (`ixgbe_ipsec.c`'s
+/// `set_tx_sa` / `set_rx_item`).
+#[derive(Default)]
+struct IpsModel {
+    /// TX rows: `IPSTXKEY(0..4)`, `IPSTXSALT`.
+    tx: alloc::collections::BTreeMap<usize, [u32; 5]>,
+    /// RX IP rows: `IPSRXIPADDR(0..4)`.
+    rx_ip: alloc::collections::BTreeMap<usize, [u32; 4]>,
+    /// RX SPI rows: `IPSRXSPI`, `IPSRXIPIDX`.
+    rx_spi: alloc::collections::BTreeMap<usize, (u32, u32)>,
+    /// RX key rows: `IPSRXKEY(0..4)`, `IPSRXSALT`, `IPSRXMOD`.
+    rx_key: alloc::collections::BTreeMap<usize, [u32; 6]>,
+    /// A latch named a row the table does not have.
+    bad_index: bool,
 }
 
 impl super::queues::RegBank for FakeBank {
@@ -63,8 +181,13 @@ impl super::queues::RegBank for FakeBank {
         if let Some(slot) = self.regs.get_mut((offset / 4) as usize) {
             *slot = value;
         }
+        if offset == super::ipsec::REG_IPSTXIDX || offset == super::ipsec::REG_IPSRXIDX {
+            self.ips_latch(offset, value);
+        }
     }
 }
+
+mod ipsec_tests;
 
 // ── Stage 1: PCI match table ───────────────────────────────────────
 
@@ -4342,7 +4465,7 @@ fn smoke_ixgbe_tx_plan() -> TestResult {
     use narf_net::{L4CsumKind, TxMeta};
     // Plain frame: no context, no TSE/VLE, PAYLEN = full length.
     let frame = [0u8; 100];
-    let (ctxt, desc) = match tx_plan(0x1000, frame.len(), &frame, &TxMeta::plain()) {
+    let (ctxt, desc) = match tx_plan(0x1000, frame.len(), &frame, &TxMeta::plain(), None) {
         Ok(x) => x,
         Err(_) => return TestResult::Fail("plain plan rejected"),
     };
@@ -4361,7 +4484,13 @@ fn smoke_ixgbe_tx_plan() -> TestResult {
     tso_frame[14] = 0x45;
     tso_frame[14 + 9] = 6;
     tso_frame[14 + 20 + 12] = 0x50;
-    let (ctxt, desc) = match tx_plan(0x2000, tso_frame.len(), &tso_frame, &TxMeta::with_tso(1460)) {
+    let (ctxt, desc) = match tx_plan(
+        0x2000,
+        tso_frame.len(),
+        &tso_frame,
+        &TxMeta::with_tso(1460),
+        None,
+    ) {
         Ok(x) => x,
         Err(_) => return TestResult::Fail("tso plan rejected"),
     };
@@ -4381,7 +4510,7 @@ fn smoke_ixgbe_tx_plan() -> TestResult {
     // VLAN-only: context + VLE, no TSE.
     let mut m = TxMeta::plain();
     m.vlan_tag = Some(0x00AB);
-    let (ctxt, desc) = match tx_plan(0x3000, frame.len(), &frame, &m) {
+    let (ctxt, desc) = match tx_plan(0x3000, frame.len(), &frame, &m, None) {
         Ok(x) => x,
         Err(_) => return TestResult::Fail("vlan plan rejected"),
     };
@@ -4394,7 +4523,7 @@ fn smoke_ixgbe_tx_plan() -> TestResult {
     // VLAN + TSO: context carries tag, desc carries TSE + VLE.
     let mut mt = TxMeta::with_tso(1460);
     mt.vlan_tag = Some(0x00AB);
-    let (ctxt, desc) = match tx_plan(0x4000, tso_frame.len(), &tso_frame, &mt) {
+    let (ctxt, desc) = match tx_plan(0x4000, tso_frame.len(), &tso_frame, &mt, None) {
         Ok(x) => x,
         Err(_) => return TestResult::Fail("vlan+tso plan rejected"),
     };
@@ -4412,11 +4541,19 @@ fn smoke_ixgbe_tx_plan() -> TestResult {
     // (no context could place the checksum).
     let mut mc = TxMeta::with_csum(L4CsumKind::Tcp);
     mc.vlan_tag = Some(1);
-    if tx_plan(0x5000, frame.len(), &frame, &mc).is_ok() {
+    if tx_plan(0x5000, frame.len(), &frame, &mc, None).is_ok() {
         return TestResult::Fail("csum plan on a non-IP frame accepted");
     }
     // TSO with mss 0: rejected.
-    if tx_plan(0x6000, tso_frame.len(), &tso_frame, &TxMeta::with_tso(0)).is_ok() {
+    if tx_plan(
+        0x6000,
+        tso_frame.len(),
+        &tso_frame,
+        &TxMeta::with_tso(0),
+        None,
+    )
+    .is_ok()
+    {
         return TestResult::Fail("tso mss 0 accepted");
     }
     TestResult::Pass
@@ -4438,7 +4575,13 @@ fn smoke_ixgbe_tx_csum_context() -> TestResult {
     v4[14] = 0x45;
     v4[14 + 9] = 6;
     v4[14 + 20 + 12] = 0x50;
-    let (ctxt, desc) = match tx_plan(0x1000, v4.len(), &v4, &TxMeta::with_csum(L4CsumKind::Tcp)) {
+    let (ctxt, desc) = match tx_plan(
+        0x1000,
+        v4.len(),
+        &v4,
+        &TxMeta::with_csum(L4CsumKind::Tcp),
+        None,
+    ) {
         Ok(x) => x,
         Err(_) => return TestResult::Fail("ipv4/tcp csum plan rejected"),
     };
@@ -4470,7 +4613,7 @@ fn smoke_ixgbe_tx_csum_context() -> TestResult {
     u[14 + 9] = 17;
     let mut mu = TxMeta::with_csum(L4CsumKind::Udp);
     mu.vlan_tag = Some(0x0123);
-    let (ctxt, desc) = match tx_plan(0x2000, u.len(), &u, &mu) {
+    let (ctxt, desc) = match tx_plan(0x2000, u.len(), &u, &mu, None) {
         Ok(x) => x,
         Err(_) => return TestResult::Fail("vlan+udp csum plan rejected"),
     };
@@ -4493,7 +4636,13 @@ fn smoke_ixgbe_tx_csum_context() -> TestResult {
     v6[17] = 0xDD;
     v6[18] = 0x60;
     v6[18 + 6] = 6;
-    let (ctxt, _) = match tx_plan(0x3000, v6.len(), &v6, &TxMeta::with_csum(L4CsumKind::Tcp)) {
+    let (ctxt, _) = match tx_plan(
+        0x3000,
+        v6.len(),
+        &v6,
+        &TxMeta::with_csum(L4CsumKind::Tcp),
+        None,
+    ) {
         Ok(x) => x,
         Err(_) => return TestResult::Fail("tagged ipv6/tcp csum plan rejected"),
     };
@@ -4505,7 +4654,15 @@ fn smoke_ixgbe_tx_csum_context() -> TestResult {
     }
     // Rejections: kind/protocol mismatch, SCTP, IPv4 fragment,
     // IPv6 extension header, truncated L4 header.
-    if tx_plan(0x4000, v4.len(), &v4, &TxMeta::with_csum(L4CsumKind::Udp)).is_ok() {
+    if tx_plan(
+        0x4000,
+        v4.len(),
+        &v4,
+        &TxMeta::with_csum(L4CsumKind::Udp),
+        None,
+    )
+    .is_ok()
+    {
         return TestResult::Fail("udp csum on a tcp frame accepted");
     }
     let mut sctp = v4.clone();
@@ -4515,6 +4672,7 @@ fn smoke_ixgbe_tx_csum_context() -> TestResult {
         sctp.len(),
         &sctp,
         &TxMeta::with_csum(L4CsumKind::Sctp),
+        None,
     )
     .is_ok()
     {
@@ -4527,6 +4685,7 @@ fn smoke_ixgbe_tx_csum_context() -> TestResult {
         frag.len(),
         &frag,
         &TxMeta::with_csum(L4CsumKind::Tcp),
+        None,
     )
     .is_ok()
     {
@@ -4534,10 +4693,26 @@ fn smoke_ixgbe_tx_csum_context() -> TestResult {
     }
     let mut ext = v6.clone();
     ext[18 + 6] = 0;
-    if tx_plan(0x4000, ext.len(), &ext, &TxMeta::with_csum(L4CsumKind::Tcp)).is_ok() {
+    if tx_plan(
+        0x4000,
+        ext.len(),
+        &ext,
+        &TxMeta::with_csum(L4CsumKind::Tcp),
+        None,
+    )
+    .is_ok()
+    {
         return TestResult::Fail("csum past an ipv6 extension header accepted");
     }
-    if tx_plan(0x4000, 50, &v4[..50], &TxMeta::with_csum(L4CsumKind::Tcp)).is_ok() {
+    if tx_plan(
+        0x4000,
+        50,
+        &v4[..50],
+        &TxMeta::with_csum(L4CsumKind::Tcp),
+        None,
+    )
+    .is_ok()
+    {
         return TestResult::Fail("csum on a truncated tcp header accepted");
     }
     TestResult::Pass
@@ -5278,8 +5453,9 @@ fn smoke_ixgbe_vmdq_dispatch_messages() -> TestResult {
     use super::queues::RegBank;
     use super::vmdq::{
         dispatch_vf_message, pfmbmem, rah, ral, vlvf, vlvfb, DispatchOutcome, VfTable, REG_MAXFRS,
-        VF_API_NEGOTIATE, VF_GET_QUEUES, VF_RESET, VF_SET_LPE, VF_SET_MACVLAN, VF_SET_MAC_ADDR,
-        VF_SET_MULTICAST, VF_SET_VLAN, VLVF_VIEN, VT_MSGTYPE_ACK, VT_MSGTYPE_CTS, VT_MSGTYPE_NACK,
+        VF_API_NEGOTIATE, VF_GET_LINK_STATE, VF_GET_QUEUES, VF_RESET, VF_SET_LPE, VF_SET_MACVLAN,
+        VF_SET_MAC_ADDR, VF_SET_MULTICAST, VF_SET_VLAN, VLVF_VIEN, VT_MSGTYPE_ACK, VT_MSGTYPE_CTS,
+        VT_MSGTYPE_NACK,
     };
     let mut bank = FakeBank::new();
     let mut table = VfTable::new();
@@ -5445,7 +5621,7 @@ fn smoke_ixgbe_vmdq_dispatch_messages() -> TestResult {
     if bank3.read32(pfmbmem(0)) != 0 {
         return TestResult::Fail("ignored message wrote to the mailbox");
     }
-    // Unknown type + SET_MULTICAST: NACK|CTS.
+    // Unknown type: NACK|CTS.
     match dispatch_vf_message(&mut bank3, &mut table5, 0, &vmdq_msg(0x77, 0)) {
         Ok(DispatchOutcome::Replied) => {}
         _ => return TestResult::Fail("unknown message did not reply"),
@@ -5453,12 +5629,32 @@ fn smoke_ixgbe_vmdq_dispatch_messages() -> TestResult {
     if bank3.read32(pfmbmem(0)) != (0x77 | VT_MSGTYPE_NACK | VT_MSGTYPE_CTS) {
         return TestResult::Fail("unknown message reply wrong");
     }
+    // GET_LINK_STATE: ACK|CTS, word 1 = link_enable (default on,
+    // then off after the admin state flips).
+    match dispatch_vf_message(&mut bank3, &mut table5, 0, &vmdq_msg(VF_GET_LINK_STATE, 0)) {
+        Ok(DispatchOutcome::Replied) => {}
+        _ => return TestResult::Fail("GET_LINK_STATE did not reply"),
+    }
+    if bank3.read32(pfmbmem(0)) != (VF_GET_LINK_STATE | VT_MSGTYPE_ACK | VT_MSGTYPE_CTS)
+        || bank3.read32(pfmbmem(0) + 4) != 1
+    {
+        return TestResult::Fail("GET_LINK_STATE enabled reply wrong");
+    }
+    table5.vfs[0].link_enable = false;
+    match dispatch_vf_message(&mut bank3, &mut table5, 0, &vmdq_msg(VF_GET_LINK_STATE, 0)) {
+        Ok(DispatchOutcome::Replied) => {}
+        _ => return TestResult::Fail("GET_LINK_STATE (disabled) did not reply"),
+    }
+    if bank3.read32(pfmbmem(0) + 4) != 0 {
+        return TestResult::Fail("GET_LINK_STATE disabled reply wrong");
+    }
     match dispatch_vf_message(&mut bank3, &mut table5, 0, &vmdq_msg(VF_SET_MULTICAST, 0)) {
         Ok(DispatchOutcome::Replied) => {}
         _ => return TestResult::Fail("SET_MULTICAST did not reply"),
     }
-    if bank3.read32(pfmbmem(0)) & VT_MSGTYPE_NACK == 0 {
-        return TestResult::Fail("SET_MULTICAST not NACKed");
+    // Empty SET_MULTICAST ACKs (Linux always ACKs it).
+    if bank3.read32(pfmbmem(0)) & VT_MSGTYPE_ACK == 0 {
+        return TestResult::Fail("empty SET_MULTICAST not ACKed");
     }
     // Out-of-range VF: error before any bank access.
     if dispatch_vf_message(&mut bank3, &mut table5, 63, &vmdq_msg(VF_RESET, 0)).is_ok() {
@@ -5467,6 +5663,99 @@ fn smoke_ixgbe_vmdq_dispatch_messages() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_vmdq_dispatch_messages);
+
+fn smoke_ixgbe_vmdq_mailbox_remainder() -> TestResult {
+    use super::queues::RegBank;
+    use super::regs::{REG_RETA_BASE, REG_RSSRK_BASE};
+    use super::vmdq::{
+        dispatch_vf_message, pfmbmem, vmolr, DispatchOutcome, VfTable, API_12, API_17,
+        PF_SUP_ESX_MBX, PF_SUP_IPSEC, REG_MTA_BASE, VF_FEATURES_NEGOTIATE, VF_GET_RETA,
+        VF_GET_RSS_KEY, VF_SET_MULTICAST, VF_UPDATE_XCAST_MODE, VMOLR_BAM, VMOLR_MPE, VMOLR_ROMPE,
+        VT_MSGTYPE_ACK, VT_MSGTYPE_NACK, XCAST_MODE_ALLMULTI, XCAST_MODE_MULTI,
+    };
+    let mut bank = FakeBank::new();
+    let mut table = VfTable::new();
+    table.vfs[0].api = API_12;
+    // SET_MULTICAST: 2 hashes packed in word 1 -> MTA bits + ROMPE.
+    let mut msg = vmdq_msg(VF_SET_MULTICAST | (2 << 16), 0x2222_1111);
+    match dispatch_vf_message(&mut bank, &mut table, 0, &msg) {
+        Ok(DispatchOutcome::Replied) => {}
+        _ => return TestResult::Fail("SET_MULTICAST did not reply"),
+    }
+    if bank.read32(pfmbmem(0)) & VT_MSGTYPE_ACK == 0
+        || table.vfs[0].mc_count != 2
+        || table.vfs[0].mc_hashes[0] != 0x1111
+        || table.vfs[0].mc_hashes[1] != 0x2222
+        || bank.read32(REG_MTA_BASE + 4 * ((0x1111u64 >> 5) & 0x7F)) & (1 << (0x1111 & 0x1F)) == 0
+        || bank.read32(vmolr(0)) & (VMOLR_BAM | VMOLR_ROMPE) != (VMOLR_BAM | VMOLR_ROMPE)
+        || bank.read32(vmolr(0)) & VMOLR_MPE != 0
+    {
+        return TestResult::Fail("SET_MULTICAST MTA/VMOLR wrong");
+    }
+    // Overflowing list flips to multicast-promiscuous.
+    msg = vmdq_msg(VF_SET_MULTICAST | (31 << 16), 0);
+    let _ = dispatch_vf_message(&mut bank, &mut table, 0, &msg);
+    if bank.read32(vmolr(0)) & VMOLR_MPE == 0 || table.vfs[0].mc_count != 31 {
+        return TestResult::Fail("SET_MULTICAST overflow not MPE");
+    }
+    // XCAST: untrusted ALLMULTI clamps to MULTI; trusted gets MPE;
+    // PROMISC (3) NACKs on 82599.
+    let _ = dispatch_vf_message(
+        &mut bank,
+        &mut table,
+        0,
+        &vmdq_msg(VF_UPDATE_XCAST_MODE, XCAST_MODE_ALLMULTI),
+    );
+    if table.vfs[0].xcast_mode != XCAST_MODE_MULTI || bank.read32(vmolr(0)) & VMOLR_MPE != 0 {
+        return TestResult::Fail("untrusted ALLMULTI not clamped");
+    }
+    table.vfs[0].trusted = true;
+    let _ = dispatch_vf_message(
+        &mut bank,
+        &mut table,
+        0,
+        &vmdq_msg(VF_UPDATE_XCAST_MODE, XCAST_MODE_ALLMULTI),
+    );
+    if table.vfs[0].xcast_mode != XCAST_MODE_ALLMULTI || bank.read32(vmolr(0)) & VMOLR_MPE == 0 {
+        return TestResult::Fail("trusted ALLMULTI not MPE");
+    }
+    let _ = dispatch_vf_message(&mut bank, &mut table, 0, &vmdq_msg(VF_UPDATE_XCAST_MODE, 3));
+    if bank.read32(pfmbmem(0)) & VT_MSGTYPE_NACK == 0 {
+        return TestResult::Fail("xcast PROMISC not NACKed on 82599");
+    }
+    // RETA/key queries refuse until the admin enables them, then
+    // answer compressed RETA + raw key words from the registers.
+    bank.write32(REG_RETA_BASE, 0x0302_0100);
+    bank.write32(REG_RSSRK_BASE, 0xDEAD_BEEF);
+    let _ = dispatch_vf_message(&mut bank, &mut table, 0, &vmdq_msg(VF_GET_RETA, 0));
+    if bank.read32(pfmbmem(0)) & VT_MSGTYPE_NACK == 0 {
+        return TestResult::Fail("GET_RETA not refused while query disabled");
+    }
+    table.vfs[0].rss_query_enabled = true;
+    let _ = dispatch_vf_message(&mut bank, &mut table, 0, &vmdq_msg(VF_GET_RETA, 0));
+    // Entries 0..4 = queues 0,1,2,3 -> 2-bit fields 0b11100100.
+    if bank.read32(pfmbmem(0)) & VT_MSGTYPE_ACK == 0 || bank.read32(pfmbmem(0) + 4) != 0b1110_0100 {
+        return TestResult::Fail("GET_RETA compressed word wrong");
+    }
+    let _ = dispatch_vf_message(&mut bank, &mut table, 0, &vmdq_msg(VF_GET_RSS_KEY, 0));
+    if bank.read32(pfmbmem(0) + 4) != 0xDEAD_BEEF {
+        return TestResult::Fail("GET_RSS_KEY word wrong");
+    }
+    // FEATURES_NEGOTIATE: API 1.7 only; without an IPsec engine
+    // nothing is advertised, ESX never is.
+    let feat = vmdq_msg(VF_FEATURES_NEGOTIATE, PF_SUP_IPSEC | PF_SUP_ESX_MBX);
+    let _ = dispatch_vf_message(&mut bank, &mut table, 0, &feat);
+    if bank.read32(pfmbmem(0)) & VT_MSGTYPE_NACK == 0 {
+        return TestResult::Fail("FEATURES_NEGOTIATE not refused pre-1.7");
+    }
+    table.vfs[0].api = API_17;
+    let _ = dispatch_vf_message(&mut bank, &mut table, 0, &feat);
+    if bank.read32(pfmbmem(0)) & VT_MSGTYPE_ACK == 0 || bank.read32(pfmbmem(0) + 4) != 0 {
+        return TestResult::Fail("FEATURES_NEGOTIATE advertised unsupported features");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_vmdq_mailbox_remainder);
 
 // ── Mailbox pump fixtures (issue #1261) ───────────────────────────
 
@@ -5648,6 +5937,7 @@ impl SriovFixture {
             vlan_filter: IrqSafeSpinLock::new(None),
             vlan_strip: IrqSafeSpinLock::new(0),
             vmdq_cfg: IrqSafeSpinLock::new(None),
+            ipsec: IrqSafeSpinLock::new(None),
             vf_table: IrqSafeSpinLock::new(super::vmdq::VfTable::new()),
             fcoe_queues: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             fdir_state: IrqSafeSpinLock::new(super::fdir::FdirState::default()),
@@ -5676,6 +5966,8 @@ impl SriovFixture {
             msix: None,
             rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
             tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
+            ptp: IrqSafeSpinLock::new(super::PtpState::new()),
+            phc_index: core::sync::atomic::AtomicI32::new(-1),
             sriov: IrqSafeSpinLock::new(None),
             sriov_auth: IrqSafeSpinLock::new(None),
         };
@@ -5700,6 +5992,86 @@ fn fake_sriov_enabled(num_vfs: u16) -> narf_bus::sriov::SriovEnabled {
         vf_bars: [None; 6],
     }
 }
+
+/// #4076: ixgbe PHC clock over fake MMIO — set/read round-trip
+/// through SYSTIML/SYSTIMH, TIMINCA ppb programming, hwtstamp
+/// enable refused (capture not delivered), PHC registration.
+fn smoke_ixgbe_phc_clock() -> TestResult {
+    use narf_net::nic::NicControl;
+    let fixture = SriovFixture::new();
+    let device = alloc::sync::Arc::new(fixture.device);
+    if device.clock_set_ns(1_500_000_001).is_err() || device.clock_read_ns() != Ok(1_500_000_001) {
+        return TestResult::Fail("ixgbe SYSTIM set/read round-trip wrong");
+    }
+    if device.clock_set_ns(u64::MAX).is_ok() {
+        return TestResult::Fail("ixgbe clock accepted out-of-range set");
+    }
+    if device.clock_adjust(500_000_000, -1_000).is_err()
+        || device.clock_read_ns() != Ok(2_000_000_001)
+        || device.ptp.lock().ppb != -1_000
+    {
+        return TestResult::Fail("ixgbe clock adjust step/frequency wrong");
+    }
+    let control = super::IxgbeMtuControl {
+        controller: device.clone(),
+    };
+    if control.clock_index() != -1 || control.timestamp_info() != (0x47, 3, 3) {
+        return TestResult::Fail("ixgbe ts_info/clock_index wrong before registration");
+    }
+    if control
+        .timestamps(narf_net::nic::TimestampConfig { tx: true, rx: true })
+        .is_err()
+        || !device.ptp_reserve_tx(77)
+        || device.ptp_reserve_tx(78)
+    {
+        return TestResult::Fail("ixgbe hwtstamp enable/reserve wrong");
+    }
+    // SAFETY: fixture-owned MMIO backing.
+    unsafe {
+        device.mmio.write32(super::ptp::REG_TXSTMPL, 500_000_001);
+        device.mmio.write32(super::ptp::REG_TXSTMPH, 2);
+        device.mmio.write32(
+            super::ptp::REG_TSYNCTXCTL,
+            super::ptp::TSYNC_ENABLED | super::ptp::TSYNC_VALID,
+        );
+        device.mmio.write32(super::ptp::REG_RXSTMPL, 250);
+        device.mmio.write32(super::ptp::REG_RXSTMPH, 3);
+        device.mmio.write32(
+            super::ptp::REG_TSYNCRXCTL,
+            super::ptp::TSYNC_ENABLED | super::ptp::TSYNCRXCTL_TYPE_ALL | super::ptp::TSYNC_VALID,
+        );
+    }
+    let event = control.take_timestamp();
+    if !matches!(event, Ok(Some(e)) if e.cookie == 77
+        && e.nanoseconds == 2_500_000_001 && e.error.is_none())
+        || device.ptp_rx_timestamp_ns() != Some(3_000_000_250)
+    {
+        return TestResult::Fail("ixgbe TX/RX timestamp capture delivery wrong");
+    }
+    if control
+        .timestamps(narf_net::nic::TimestampConfig::default())
+        .is_err()
+    {
+        return TestResult::Fail("ixgbe hwtstamp disable refused");
+    }
+    let index = narf_time::phc::register(alloc::sync::Arc::new(super::IxgbePhcDevice(
+        alloc::sync::Arc::downgrade(&device),
+    )));
+    device
+        .phc_index
+        .store(index as i32, core::sync::atomic::Ordering::Release);
+    let registered = control.clock_index() == index as i32
+        && narf_time::phc::get(index).is_some_and(|c| c.read_ns() == Ok(2_000_000_001));
+    narf_time::phc::unregister(index);
+    device
+        .phc_index
+        .store(-1, core::sync::atomic::Ordering::Release);
+    if !registered || narf_time::phc::get(index).is_some() {
+        return TestResult::Fail("ixgbe PHC registration/unregistration wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_phc_clock);
 
 fn smoke_ixgbe_sriov_admin_enable_disable() -> TestResult {
     use super::regs::REG_MRQC;
@@ -6495,6 +6867,7 @@ impl TxTimeoutFixture {
             vlan_filter: IrqSafeSpinLock::new(None),
             vlan_strip: IrqSafeSpinLock::new(0),
             vmdq_cfg: IrqSafeSpinLock::new(None),
+            ipsec: IrqSafeSpinLock::new(None),
             vf_table: IrqSafeSpinLock::new(super::vmdq::VfTable::new()),
             fcoe_queues: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             fdir_state: IrqSafeSpinLock::new(super::fdir::FdirState::default()),
@@ -6523,6 +6896,8 @@ impl TxTimeoutFixture {
             msix: None,
             rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
             tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
+            ptp: IrqSafeSpinLock::new(super::PtpState::new()),
+            phc_index: core::sync::atomic::AtomicI32::new(-1),
             sriov: IrqSafeSpinLock::new(None),
             sriov_auth: IrqSafeSpinLock::new(None),
         };
@@ -7134,6 +7509,7 @@ impl AtrFixture {
             vlan_filter: IrqSafeSpinLock::new(None),
             vlan_strip: IrqSafeSpinLock::new(0),
             vmdq_cfg: IrqSafeSpinLock::new(None),
+            ipsec: IrqSafeSpinLock::new(None),
             vf_table: IrqSafeSpinLock::new(super::vmdq::VfTable::new()),
             fcoe_queues: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             fdir_state: IrqSafeSpinLock::new(super::fdir::FdirState::default()),
@@ -7162,6 +7538,8 @@ impl AtrFixture {
             msix: None,
             rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
             tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
+            ptp: IrqSafeSpinLock::new(super::PtpState::new()),
+            phc_index: core::sync::atomic::AtomicI32::new(-1),
             sriov: IrqSafeSpinLock::new(None),
             sriov_auth: IrqSafeSpinLock::new(None),
         };

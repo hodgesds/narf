@@ -138,6 +138,16 @@ impl HidDescriptor {
         if bcd >> 8 != HID_PROTOCOL_VERSION >> 8 {
             return Err(I2cHidError::BadDescriptor);
         }
+        // A zero report-descriptor length can never parse into an
+        // application usage (Linux `i2c_hid_parse` sizes the
+        // descriptor buffer from it and `hid_parse_report` fails
+        // on an empty descriptor); reject it here so the device
+        // cannot bind as a touchpad with a 0-length descriptor
+        // (issue #2812). Likewise `wMaxInputLength` must at least
+        // carry the 2-byte length prefix every input report has.
+        if r16(4) == 0 || r16(10) < 2 {
+            return Err(I2cHidError::BadDescriptor);
+        }
         Ok(Self {
             w_hid_desc_length: len,
             bcd_version: bcd,

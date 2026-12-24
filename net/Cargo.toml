@@ -26,6 +26,8 @@ narf-kernel-test  = { path = "../verification/kernel-test" }
 narf-memory       = { path = "../memory", optional = true }
 aes-gcm = { version = "0.10", default-features = false, features = ["alloc", "aes"] }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
+# IPComp deflate (`xfrm::ipcomp`), as drivers/fs/btrfs uses it.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 
 [features]
 # Compile the in-kernel test suite (the `kernel_test_in!` smokes). Off by

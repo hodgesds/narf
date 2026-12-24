@@ -62,28 +62,33 @@ pub(crate) fn sys_execveat(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EBADF));
             return;
         }
-        if let Some(p) = fd_path_for_task(task, dirfd as u32) {
-            do_execve_resolved(ctx, p, a.arg2, a.arg3, None);
+        // The name of a file that no path leads to does not start with a slash.
+        let path = fd_path_for_task(task, dirfd as u32).filter(|path| path.starts_with('/'));
+        if let Some(p) = path {
+            let start = WalkStart::at(&p, fd_inode(task, dirfd as u32));
+            do_execve_resolved(ctx, p, start, a.arg2, a.arg3, None);
             return;
         }
         // No filesystem path for the fd. For an AT_EMPTY_PATH fexecve this is the
         // memfd case (systemd seals its sd-executor into a memfd and fexecve's it):
         // read the ELF straight out of the fd's FileOps and exec those bytes.
-        if let Some(bytes) = read_fd_image(task, dirfd as u32) {
-            let label = alloc::format!("/proc/self/fd/{}", dirfd);
-            do_execve_resolved(ctx, label, a.arg2, a.arg3, Some(bytes));
-            return;
+        match read_fd_image(task, task, dirfd as u32) {
+            Ok(Some(bytes)) => {
+                let label = alloc::format!("/proc/self/fd/{}", dirfd);
+                do_execve_resolved(ctx, label, WalkStart::default(), a.arg2, a.arg3, Some(bytes));
+            }
+            Ok(None) => ctx.set_return(errno_ret(ENOENT)),
+            Err(errno) => ctx.set_return(errno_ret(errno)),
         }
-        ctx.set_return(errno_ret(ENOENT));
         return;
     }
 
-    let resolved = match resolve_at_path(task, dirfd as i64, &path_str) {
+    let (resolved, start) = match resolve_at_path_from(task, dirfd as i64, &path_str) {
         Ok(p) => p,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
         }
     };
-    do_execve_resolved(ctx, resolved, a.arg2, a.arg3, None);
+    do_execve_resolved(ctx, resolved, start, a.arg2, a.arg3, None);
 }

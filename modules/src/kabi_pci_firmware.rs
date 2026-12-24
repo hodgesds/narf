@@ -182,3 +182,138 @@ impl Response {
         .unwrap_or_else(|errno| errno)
     }
 }
+
+/// Module load admission: an already-loaded module is idempotent, a
+/// vermagic mismatch is refused before any relocation, unloaded
+/// dependencies defer rather than fail, and an unsigned module is refused
+/// under the signed-module policy. Allocation happens only after admission.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleLoadGateInput {
+    /// already loaded.
+    pub already_loaded: bool,
+    /// vermagic match.
+    pub vermagic_match: bool,
+    /// deps loaded.
+    pub deps_loaded: bool,
+    /// signed.
+    pub signed: bool,
+}
+
+/// Outcome of the load admission gate decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleLoadGateDecision {
+    /// Load.
+    Load,
+    /// AlreadyLoaded.
+    AlreadyLoaded,
+    /// DeferDeps.
+    DeferDeps,
+    /// RefuseVermagic.
+    RefuseVermagic,
+    /// RefuseUnsigned.
+    RefuseUnsigned,
+}
+
+/// Decide the module load gate outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_module_load_gate(input: ModuleLoadGateInput) -> ModuleLoadGateDecision {
+    if input.already_loaded {
+        return ModuleLoadGateDecision::AlreadyLoaded;
+    }
+    if !input.vermagic_match {
+        return ModuleLoadGateDecision::RefuseVermagic;
+    }
+    if !input.deps_loaded {
+        return ModuleLoadGateDecision::DeferDeps;
+    }
+    if !input.signed {
+        return ModuleLoadGateDecision::RefuseUnsigned;
+    }
+    ModuleLoadGateDecision::Load
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn module_load_gate_decision_code(decision: ModuleLoadGateDecision) -> u32 {
+    match decision {
+        ModuleLoadGateDecision::Load => 0,
+        ModuleLoadGateDecision::AlreadyLoaded => 1,
+        ModuleLoadGateDecision::DeferDeps => 2,
+        ModuleLoadGateDecision::RefuseVermagic => 3,
+        ModuleLoadGateDecision::RefuseUnsigned => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn module_load_gate_is_refusal(decision: ModuleLoadGateDecision) -> bool {
+    matches!(
+        decision,
+        ModuleLoadGateDecision::RefuseVermagic | ModuleLoadGateDecision::RefuseUnsigned
+    )
+}
+
+#[cfg(test)]
+mod module_load_gate_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn module_load_gate_decision_table() {
+        assert_eq!(
+            decide_module_load_gate(ModuleLoadGateInput {
+                already_loaded: true,
+                vermagic_match: false,
+                deps_loaded: false,
+                signed: false
+            }),
+            ModuleLoadGateDecision::AlreadyLoaded
+        );
+        assert_eq!(
+            decide_module_load_gate(ModuleLoadGateInput {
+                already_loaded: false,
+                vermagic_match: false,
+                deps_loaded: true,
+                signed: true
+            }),
+            ModuleLoadGateDecision::RefuseVermagic
+        );
+        assert_eq!(
+            decide_module_load_gate(ModuleLoadGateInput {
+                already_loaded: false,
+                vermagic_match: true,
+                deps_loaded: false,
+                signed: true
+            }),
+            ModuleLoadGateDecision::DeferDeps
+        );
+        assert_eq!(
+            decide_module_load_gate(ModuleLoadGateInput {
+                already_loaded: false,
+                vermagic_match: true,
+                deps_loaded: true,
+                signed: false
+            }),
+            ModuleLoadGateDecision::RefuseUnsigned
+        );
+        assert_eq!(
+            decide_module_load_gate(ModuleLoadGateInput {
+                already_loaded: false,
+                vermagic_match: true,
+                deps_loaded: true,
+                signed: true
+            }),
+            ModuleLoadGateDecision::Load
+        );
+        assert_eq!(
+            module_load_gate_decision_code(ModuleLoadGateDecision::Load),
+            0
+        );
+        assert!(module_load_gate_is_refusal(
+            ModuleLoadGateDecision::RefuseVermagic
+        ));
+    }
+}

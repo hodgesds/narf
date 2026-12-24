@@ -71,6 +71,7 @@ fn rule(start: u32, end: u32, bw: u32, flags: RegFlags) -> RegRule {
         max_bandwidth_mhz: bw,
         max_power_dbm: 20,
         flags,
+        dfs_cac_ms: 0,
     }
 }
 fn domain(rules: alloc::vec::Vec<RegRule>) -> Arc<RegulatoryDomain> {

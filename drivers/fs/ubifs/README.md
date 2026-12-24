@@ -13,7 +13,9 @@ replays the journal and serves the tree. Images made by `mkfs.ubifs` and by
 Linux mount as they are, including after a power cut: like Linux on a
 read-only mount, the torn tail of the journal is dropped, unlinked orphans
 are deleted and file sizes are fixed, all in memory. Data compressed with
-LZO, zlib or zstd is read; authenticated and encrypted images are refused.
+LZO, zlib or zstd is read; authenticated images are refused. Encrypted
+(fscrypt) images mount: `FS_IOC_ADD_ENCRYPTION_KEY` unlocks them, and
+without the key names show as no-key names.
 
 A read-write mount returns `EROFS`, so `mount(8)` retries read-only.
 Nothing attaches UBI at boot yet, so the volume must be attached first.
@@ -28,7 +30,8 @@ Nothing attaches UBI at boot yet, so the volume must be attached first.
 | `src/compr.rs`, `src/lzo.rs` | LZO (`lib/lzo`), zlib (raw deflate) and zstd decompression. |
 | `src/node.rs` | The VFS `FileOps` and `DirOps`. |
 | `src/lib.rs` | Mount options, mount sources, the superblock and `register_fstypes()`. |
-| `testdata/` | `fixture.lebs` and the script that builds it. |
+| `src/tests/crypt.rs` | fscrypt tests on `testdata/crypt.lebs`. |
+| `testdata/` | `fixture.lebs`, `crypt.lebs` and the scripts that build them. |
 
 What is not ported is listed in `src/lib.rs` and
 [`specification/spec.md`](specification/spec.md).
@@ -37,3 +40,11 @@ What is not ported is listed in `src/lib.rs` and
 the on-flash format with Python's own zlib and CRC and hand-made LZO and
 zstd streams, independently of this crate. Run
 `python3 gen_fixture.py fixture.lebs` in `testdata/` to rebuild it.
+
+`testdata/crypt.lebs` is built the same way by
+`testdata/gen_crypt_fixture.py`, with fscrypt-encrypted names, data and a
+symlink from the reference model in `filesystem/testdata/fscrypt/fsref.py`
+(fixed key, nonces and cookies; it prints the no-key names the tests
+expect). mkfs.ubifs and fscryptctl are not available to the build, so no
+Linux-made encrypted image is used. Run `python3 gen_crypt_fixture.py` in
+`testdata/` to rebuild it.

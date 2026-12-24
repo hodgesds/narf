@@ -97,6 +97,7 @@ narf-tpm             = { path = "../tpm" }
 narf-i3c             = { path = "../i3c" }
 narf-pwm             = { path = "../pwm" }
 narf-clk             = { path = "../clk" }
+narf-regulator       = { path = "../regulator" }
 narf-drivers-pwm-lpss = { path = "../drivers/pwm-lpss" }
 narf-drivers-leds      = { path = "../drivers/leds" }
 narf-drivers-backlight = { path = "../drivers/backlight" }
@@ -128,6 +129,41 @@ intel-npu-no-builtin = ["narf-accel/intel-npu-no-builtin"]
 # `[drivers.platform] thinkpad_led = "m"`/`"n"`: suppress the
 # built-in ThinkPad LED initcall (see drivers/platform/Cargo.toml).
 thinkpad-led-module-only = ["narf-drivers-platform/thinkpad-led-module-only"]
+# bcm2835 leaf config `"m"`/`"n"` suppression (tracker #3944,
+# Lane 8), forwarded to the always-linked facades.
+bcm2835-aux-clk-no-builtin = ["narf-drivers-platform/bcm2835-aux-clk-module-only"]
+bcm2835-pwm-no-builtin = ["narf-drivers-platform/bcm2835-pwm-module-only"]
+bcm2835-i2s-no-builtin = ["narf-drivers-platform/bcm2835-i2s-module-only"]
+bcm2835-aux-uart-no-builtin = ["narf-drivers-serial/bcm2835-aux-uart-module-only"]
+# `[drivers.platform] acpi_input`/`samsung_hotkey`/`thinkpad_hkey`
+# = "m"/"n": suppress the built-in input-leaf registration so the
+# .ko owns the notifies (see drivers/platform/Cargo.toml).
+acpi-input-module-only = ["narf-drivers-platform/acpi-input-module-only"]
+samsung-hotkey-module-only = ["narf-drivers-platform/samsung-hotkey-module-only"]
+thinkpad-hkey-module-only = ["narf-drivers-platform/thinkpad-hkey-module-only"]
+# Bluetooth controller selection ([drivers.bluetooth] in configs/*.toml):
+# "n"/"m" suppress the linked built-in's registration via each crate's
+# module-only feature, so a loaded btintel_pcie.ko / btusb.ko (or no
+# controller at all) owns the match. The narf-bluetooth host stack stays in.
+btintel-pcie-no-builtin = ["narf-drivers-bluetooth-btintel-pcie/module-only"]
+btusb-no-builtin = ["narf-drivers-bluetooth-btusb/module-only"]
+# [drivers.thunderbolt] nhi = "m"/"n": suppress the built-in NHI/CM
+# initcalls so the loaded .ko (or nothing) owns the match (#4080).
+thunderbolt-nhi-no-builtin = ["narf-drivers-thunderbolt/module-only"]
+# [drivers.gpu] amdgpu/intel = "n": suppress that vendor's built-in
+# PCI registration in the always-linked GPU facade (#3976). "m" is
+# refused in configs.rs until the GPU datapath KABI lands.
+amdgpu-no-builtin = ["narf-drivers-gpu/amdgpu-module-only"]
+intel-gpu-no-builtin = ["narf-drivers-gpu/intel-module-only"]
+# [drivers.fs] minix/iso9660/fat/exfat = "m"/"n": suppress the
+# built-in type registration so a loaded .ko owns the name
+# (#3978). fat/exfat .kos are the labelled read-only
+# intermediates; root/ESP factory registration is suppressed
+# with the type, never handed to a module.
+fs-minix-no-builtin = ["narf-drivers-fs-minix/module-only"]
+fs-iso9660-no-builtin = ["narf-drivers-fs-iso9660/module-only"]
+fs-fat-no-builtin = ["narf-drivers-fs-fat/module-only"]
+fs-exfat-no-builtin = ["narf-drivers-fs-exfat/module-only"]
 # Native userspace ring ABI. Kernel IPC remains available independently.
 # Off by default; enable with `cargo narf build build --features native-ring`.
 native-ring = ["narf-userspace/native-ring"]
@@ -262,6 +298,12 @@ cgroup-all = [
 # a long-lived heisenbug). `--no-default-features` pins user tasks to the
 # BSP; the per-CPU AP setup stays on either way.
 default = [
+    # Container stack default-on (#4120): namespaces + the full
+    # cgroup-v2 controller set ship in the default kernel, as a
+    # distro kernel ships CONFIG_NAMESPACES/CGROUP; opt out with
+    # --no-default-features / config selection.
+    "container",
+    "cgroup-all",
     "user-task-smp",
     "drivers-net",
     "drivers-storage",
@@ -270,6 +312,7 @@ default = [
     "narf-drivers-net/atheros",
     "narf-drivers-net/bnxt",
     "narf-drivers-net/cxgb4",
+    "narf-drivers-net/e100",
     "narf-drivers-net/e1000",
     "narf-drivers-net/enic",
     "narf-drivers-net/forcedeth",
@@ -284,10 +327,12 @@ default = [
     "narf-drivers-net/tg3",
     "narf-drivers-net/vmxnet3",
     "narf-drivers-storage/ahci",
+    "narf-drivers-storage/ata_piix",
     "narf-drivers-storage/megaraid",
     "narf-drivers-storage/mpt3sas",
     "narf-drivers-storage/rtsx",
     "narf-drivers-storage/sdhci",
+    "narf-drivers-storage/pvscsi",
     "narf-drivers-storage/smartpqi",
     "narf-drivers-storage/vmd",
 ]
@@ -367,6 +412,7 @@ kernel-test  = [
     "narf-usbpd/kernel-test",
     "narf-drivers-usb/kernel-test",
     "narf-drivers-wwan/kernel-test",
+    "narf-drivers-net?/kernel-test",
     "narf-drivers-storage/kernel-test",
     "narf-drivers-video/kernel-test",
     "narf-drivers-usbpd/kernel-test",
@@ -387,6 +433,7 @@ kernel-test  = [
     "narf-drivers-gpio/kernel-test",
     "narf-pwm/kernel-test",
     "narf-clk/kernel-test",
+    "narf-regulator/kernel-test",
     "narf-drivers-pwm-lpss/kernel-test",
     "narf-drivers-leds/kernel-test",
     "narf-drivers-backlight/kernel-test",
@@ -402,6 +449,8 @@ kernel-test  = [
     "narf-scheduler/kernel-test",
     "narf-userspace/kernel-test",
     "narf-filesystem/kernel-test",
+    "narf-modules/kernel-test",
+    "narf-observability/kernel-test",
     "bpf",
 ]
 # In-kernel BPF smokes (`cargo narf test test --subsystem bpf`).

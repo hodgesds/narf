@@ -18,7 +18,8 @@
 //! Gen3 MLD and Gen2 MVM configuration, scan, association with the in-driver
 //! WPA2/WPA3 supplicant and the data path, with one `wlan%d` netdev and wiphy
 //! through the netif bridge and the `WIFI` family host. The module also
-//! carries receive-only monitor mode, idle scheduled scan, Gen3 roaming,
+//! carries monitor mode (capture and injection), idle scheduled scan,
+//! Gen3 roaming,
 //! system PM and WoWLAN/net-detect. AP/P2P, associated scheduled scan,
 //! MLO further links and BIOS SAR/PPAG stay built in.
 //!
@@ -54,6 +55,8 @@ pub(crate) use narf_drivers_wireless_core::{firmware_asset, future_heap};
 /// The driver. Built in, every layer; as a module, the kernel-free subset
 /// plus [`iwlwifi::module`] (see the crate docs).
 pub mod iwlwifi;
+pub mod iwlwifi_rx_napi_budget;
+pub mod iwlwifi_rx_queue_irq;
 
 narf_driver! {
     name: "iwlwifi",
@@ -63,7 +66,7 @@ narf_driver! {
         author: "narf",
         description: "Intel iwlwifi PCIe Wi-Fi (AX200/AX201/AX210/AX211/BE200)",
         target_domain: "net",
-        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read",
+        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read,Rng:Read",
     },
     register: do_register,
 }

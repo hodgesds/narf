@@ -21,35 +21,26 @@ use core::fmt::Write;
 use narf_console::TrapWriter;
 
 /// Copy a kernel object into the active user address space under the x86
-/// recoverable-uaccess probe. A healable supervisor #PF first follows the
-/// ordinary demand-page, stack-growth, or COW path and resumes the copy. An
+/// recoverable-uaccess probe. A range that is not all in the user half is
+/// refused. A healable supervisor #PF first follows the ordinary demand-page,
+/// stack-growth, or COW path and resumes the copy. An
 /// unmapped/read-only/overflow target reaches the probe fixup and returns
 /// `false`, so signal delivery can force the default action instead of
 /// panicking the kernel. This single guarded access is also race-safe when a
 /// CLONE_VM sibling changes the mapping while the frame is being written.
 #[cfg(target_arch = "x86_64")]
-unsafe fn signal_copy_to_user<T>(dst: u64, src: &T) -> bool {
-    // SAFETY: `src` is a live kernel object for exactly size_of::<T>() bytes.
-    // `dst` is the user address being probed; copy_user_guarded is specifically
-    // allowed to receive an arbitrary/faulting user-side pointer.
-    unsafe {
-        narf_arch::x86_64::smap::copy_user_guarded(
-            dst as *mut u8,
-            (src as *const T).cast::<u8>(),
-            core::mem::size_of::<T>(),
-        )
-        .is_ok()
-    }
+unsafe fn signal_copy_to_user<T: Copy>(dst: u64, src: &T) -> bool {
+    // SAFETY: the kernel is about to return to the task being signalled, from a
+    // system call, an exception or an interrupt that is over: its address space
+    // is active and no spinlock is held. `dst` may be any address.
+    unsafe { narf_userspace::signal_frame::write(dst, src) }
 }
 
 /// [`signal_copy_to_user`] for a byte slice (the variable-size xstate area).
 #[cfg(target_arch = "x86_64")]
 unsafe fn signal_copy_bytes_to_user(dst: u64, src: &[u8]) -> bool {
-    // SAFETY: `src` is a live kernel slice; `copy_user_guarded` accepts an
-    // arbitrary/faulting user destination.
-    unsafe {
-        narf_arch::x86_64::smap::copy_user_guarded(dst as *mut u8, src.as_ptr(), src.len()).is_ok()
-    }
+    // SAFETY: as in `signal_copy_to_user`.
+    unsafe { narf_userspace::signal_frame::write_bytes(dst, src) }
 }
 
 /// Stall watchdog: Linux's hung-task detector (`kernel/hung_task.c`) and
@@ -1637,6 +1628,28 @@ extern "C" fn irq_dispatch_body(frame: *mut TrapFrame) {
     // runs and leaves it again on return (Linux `rcu_irq_enter`/`_exit`).
     let _rcu = narf_rcu::IrqEntry::enter();
     narf_lib::context::enter_trap_handler();
+    let user_state = interrupted_state(frame);
+    narf_interrupts::with_interrupted_state(frame.rip, Some(&user_state), || {
+        let tick_vector =
+            narf_time::clockevent::TICK_VECTOR.load(core::sync::atomic::Ordering::Acquire);
+        if frame.vector == 32 && (tick_vector == 0 || tick_vector == 32) {
+            // Hard hrtimers (including perf software clocks) need the original
+            // interrupted IP/CPL before expiry. Keep local timer service ahead
+            // of the generic soft-mask check, on the hardirq stack.
+            narf_interrupts::x86_64::apic::on_timer_tick();
+        }
+        narf_interrupts::on_irq(frame.vector as u8);
+    });
+    // SAFETY: APIC is initialised before interrupts are enabled.
+    unsafe {
+        narf_interrupts::eoi_vector(frame.vector as u8);
+    }
+    narf_lib::context::exit_trap_handler();
+}
+
+/// The register snapshot an interrupt handler may sample from `frame`
+/// (perf's `PERF_SAMPLE_REGS_USER` order; see [`narf_interrupts::InterruptedUserState`]).
+fn interrupted_state(frame: &TrapFrame) -> narf_interrupts::InterruptedUserState {
     let mut regs = [0; 34];
     regs[..20].copy_from_slice(&[
         frame.rax,
@@ -1660,29 +1673,13 @@ extern "C" fn irq_dispatch_body(frame: *mut TrapFrame) {
         frame.r14,
         frame.r15,
     ]);
-    let user_state = narf_interrupts::InterruptedUserState {
+    narf_interrupts::InterruptedUserState {
         user: frame.cs & 3 == 3,
         abi: 1, // PERF_SAMPLE_REGS_ABI_64
         ip: frame.rip,
         sp: frame.rsp,
         regs,
-    };
-    narf_interrupts::with_interrupted_state(frame.rip, Some(&user_state), || {
-        let tick_vector =
-            narf_time::clockevent::TICK_VECTOR.load(core::sync::atomic::Ordering::Acquire);
-        if frame.vector == 32 && (tick_vector == 0 || tick_vector == 32) {
-            // Hard hrtimers (including perf software clocks) need the original
-            // interrupted IP/CPL before expiry. Keep local timer service ahead
-            // of the generic soft-mask check, on the hardirq stack.
-            narf_interrupts::x86_64::apic::on_timer_tick();
-        }
-        narf_interrupts::on_irq(frame.vector as u8);
-    });
-    // SAFETY: APIC is initialised before interrupts are enabled.
-    unsafe {
-        narf_interrupts::eoi_vector(frame.vector as u8);
     }
-    narf_lib::context::exit_trap_handler();
 }
 
 /// Rewrite `frame` so `iretq` resumes kernel code at `pc` on `sp` with
@@ -1900,9 +1897,50 @@ fn sanitize_user_ss(frame: &mut TrapFrame) {
 }
 
 /// IST continuations must return on their exception stack without scheduling.
-/// In particular, NMI handling is not an ordinary interrupt-exit boundary.
+/// In particular, NMI handling is not an ordinary interrupt-exit boundary. A
+/// #DB (vector 1) with a user CS is not one: `debug_trap` moved it to the
+/// task's kernel stack.
 const fn scheduler_user_return_allowed(cs: u64, vector: u64) -> bool {
     cs & 3 == 3 && !matches!(vector, 2 | 8 | 18 | 29)
+}
+
+/// A #DB taken at CPL0 (`exc_debug_kernel`), on this CPU's #DB IST stack: it
+/// must not sleep, and nothing may raise another #DB until it returns.
+///
+/// It is a user task's data breakpoint, hit by the kernel's own access to the
+/// watched user address (copy to or from user memory), or by user code just
+/// before it entered the kernel. The breakpoint traps after the access
+/// completes: note it in the task's virtual DR6 for its tracer and carry on at
+/// the interrupted instruction, which may be the first of a kernel entry. The
+/// kernel uses no #DB of its own, so one with another reason, or none, has
+/// nothing to do.
+fn debug_kernel(frame: &mut TrapFrame) {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use narf_arch::x86_64::debugreg::{self, DR_STEP, DR_TRAP_BITS};
+
+    // `local_db_save`: DR7 back when it drops.
+    let _db = debugreg::NmiGuard::enter();
+    #[cfg(feature = "kernel-test")]
+    super::debug_trap_tests::observe(frame);
+    // SAFETY: CPL0, in the #DB handler of a kernel-mode trap.
+    let dr6 = unsafe { debugreg::kernel_trap() };
+    if dr6 & DR_TRAP_BITS != 0 {
+        narf_scheduler::stackful::note_current_user_breakpoints(dr6 & DR_TRAP_BITS);
+    }
+    // No kernel code runs with TF set. Were it, it would trap here on every
+    // instruction: clear it and say so once, as Linux does.
+    if dr6 & DR_STEP != 0 {
+        const TF: u64 = 1 << 8;
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        frame.rflags &= !TF;
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            let _ = writeln!(
+                TrapWriter,
+                "WARNING: single step in kernel mode at rip {:#x}",
+                frame.rip
+            );
+        }
+    }
 }
 
 fn dispatch_trap(frame: &mut TrapFrame) {
@@ -1973,7 +2011,10 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         // An NMI on an idle CPU rejoins the RCU census for its handlers (the
         // stall detector and crash dump run here) — Linux `rcu_nmi_enter`.
         let _rcu = narf_rcu::IrqEntry::enter();
-        narf_interrupts::on_nmi();
+        // The PMI is delivered here (LVT-PC in NMI mode): publish where the
+        // NMI landed so a sample records it, as an IRQ dispatch does.
+        let state = interrupted_state(frame);
+        narf_interrupts::on_nmi_with_state(frame.rip, Some(&state));
         return;
     }
 
@@ -2166,18 +2207,10 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         return;
     }
 
-    // #DB in kernel mode from a user task's data breakpoint, which the
-    // kernel's own access to the watched user address hit (copy to or from
-    // user memory). A data breakpoint traps after the access completes: note
-    // it in the task's virtual DR6 for its tracer and carry on
-    // (`exc_debug_kernel` → `hw_breakpoint_handler` → `ptrace_triggered`).
-    // Any other kernel #DB goes on to the fatal path as before.
+    // #DB in kernel mode, on the #DB IST stack.
     if frame.vector == 1 && (frame.cs & 3) == 0 {
-        // SAFETY: CPL0, in the #DB handler of a kernel-mode trap.
-        if let Some(bits) = unsafe { narf_arch::x86_64::debugreg::kernel_trap() } {
-            let _ = narf_scheduler::stackful::with_current_user_debug(|d| d.note_triggered(bits));
-            return;
-        }
+        debug_kernel(frame);
+        return;
     }
 
     // Deferred FP/SIMD restore. The scheduler saves every live image before a
@@ -2376,24 +2409,15 @@ fn dispatch_trap(frame: &mut TrapFrame) {
             if let Some(as_arc) = narf_userspace::active_user_as() {
                 let v = narf_memory::VirtAddr::new(cr2);
                 // A guarded kernel uaccess owns a per-CPU recovery slot (and
-                // has SMAP's AC window open). It may heal by allocating now,
-                // but does not park for reclaim: reserve pressure falls
-                // through to the probe fixup, which gives the syscall
-                // ordinary EFAULT.
-                //
-                // A file-backed page can still park the task on its read
-                // (`mapped_file::demand_frame`), and the task can come back on
-                // another CPU. The recovery travels with the task across that
-                // heal: left on this CPU it would strand — the copy's next
+                // has SMAP's AC window open). The heal can park the task, on
+                // the read of a file-backed page (`mapped_file::demand_frame`)
+                // or on reclaim, and the task can come back on another CPU.
+                // The recovery travels with the task across that heal: left on this CPU it would strand — the copy's next
                 // fault (the write-protect fault once a read-only page is in)
                 // finds nothing armed on the new CPU and panics, and this
                 // CPU's next task could consume a recovery into our stack.
                 let suspended = narf_arch::x86_64::smap::suspend_guarded_copy();
-                let r = if suspended.is_some() {
-                    crate::bare::reclaim_wait::demand_page_no_wait(&as_arc, v)
-                } else {
-                    crate::bare::reclaim_wait::demand_page(&as_arc, v)
-                };
+                let r = crate::bare::reclaim_wait::demand_page(&as_arc, v, from_user);
                 if let Some(s) = suspended {
                     narf_arch::x86_64::smap::resume_guarded_copy(s);
                 }
@@ -2412,17 +2436,22 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 // whole address space outlived it (a kill storm's ~14 page
                 // tables and the pages of every such child). Should the hook
                 // return, take a fresh reference for the stack-grow attempt.
-                let as_arc =
-                    if from_user && narf_userspace::handlers::current_task_fatal_signal_pending() {
-                        drop(as_arc);
-                        let mut ctx = X86TrapContext::from_int80(frame);
-                        if let Some(hook) = narf_userspace::handlers::signal_delivery_hook() {
-                            hook(&mut ctx, narf_userspace::handlers::SYSCALL_NUM_NONE);
-                        }
-                        narf_userspace::active_user_as()
-                    } else {
-                        Some(as_arc)
-                    };
+                let refused = from_user && crate::bare::reclaim_wait::refused_at_limit(r);
+                let as_arc = if refused
+                    || (from_user && narf_userspace::handlers::current_task_fatal_signal_pending())
+                {
+                    drop(as_arc);
+                    let mut ctx = X86TrapContext::from_int80(frame);
+                    if let Some(hook) = narf_userspace::handlers::signal_delivery_hook() {
+                        hook(&mut ctx, narf_userspace::handlers::SYSCALL_NUM_NONE);
+                    }
+                    if refused {
+                        return;
+                    }
+                    narf_userspace::active_user_as()
+                } else {
+                    Some(as_arc)
+                };
                 file_fault_bus = r == Err(narf_memory::AddressSpaceError::Bus);
                 // A guard marker is a final SIGSEGV, never a stack grow.
                 let guard_fault = r == Err(narf_memory::AddressSpaceError::GuardPage);
@@ -2448,14 +2477,21 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                     .filter(|_| !file_fault_bus && !guard_fault && (from_user || cr2_in_user_half))
                 {
                     // SAFETY: same identity-map argument.
-                    if unsafe {
+                    let grown = unsafe {
                         as_arc.try_grow_stack_with_limits(
                             v,
                             narf_userspace::handlers::current_stack_growth_limits,
                         )
+                    };
+                    // The stack grew but there is no memory for the page. The
+                    // retried access faults on it as on any other and waits.
+                    if matches!(
+                        grown,
+                        Err(narf_memory::AddressSpaceError::ReclaimPressure(_))
+                    ) {
+                        return;
                     }
-                    .is_ok()
-                    {
+                    if grown.is_ok() {
                         // Stack growth heals without I/O: a minor fault.
                         narf_lib::kstat::account_fault(
                             narf_userspace::handlers::current_task_id(),
@@ -2485,19 +2521,31 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 // initialised at boot. AS is the active user AS by
                 // construction (cr2 in user half + active_user_as).
                 // SAFETY: Valid memory or trusted environment
-                let split_ok = unsafe { as_arc.cow_split_on_write(v) }.is_ok();
-                if split_ok {
+                let split = unsafe { as_arc.cow_split_on_write(v) };
+                // The file refused the store (`page_mkwrite`).
+                file_fault_bus |= split == Err(narf_memory::AddressSpaceError::Bus);
+                if split.is_ok() {
                     // SAFETY: same identity-map argument; the
                     // region was just touched by cow_split_on_write
                     // so it definitely exists.
                     // SAFETY: Valid memory or trusted environment
-                    let remap_ok = unsafe { as_arc.remap_page(v) }.is_ok();
-                    if remap_ok {
+                    let remapped = unsafe { as_arc.remap_page(v) };
+                    // Reclaim can take the page between this fault and the
+                    // remap. Its leaf is then a swap entry: the retried
+                    // access faults again and pages it back in.
+                    if remapped == Err(narf_memory::AddressSpaceError::InSwap) {
+                        return;
+                    }
+                    if remapped.is_ok() {
                         // A COW split heals without I/O: a minor fault.
                         narf_lib::kstat::account_fault(
                             narf_userspace::handlers::current_task_id(),
                             false,
                         );
+                        if from_user {
+                            drop(as_arc);
+                            crate::bare::reclaim_wait::throttle_over_high();
+                        }
                         return;
                     }
                 }
@@ -2638,6 +2686,38 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 zero_trap_frame_gpr(frame, rec.zero_reg.0);
             }
             frame.rip = rec.resume_pc;
+            return;
+        }
+    }
+
+    // Domain-enforcement fault containment (#4011 S2). A module inside
+    // its domain that touched another domain's memory — PF_PK under
+    // PKS, a private/confined slot refusal under PCID — resumes at
+    // the entry trampoline, which quarantines the module, instead of
+    // panicking the kernel. Placement mirrors the BPF extable above:
+    // after every legitimate recovery surface (demand paging, COW,
+    // user signal, BPF fixup) and before `probe::consume`, whose
+    // single-shot latch a contained fault must not consume. The
+    // classifier and the armed-entry match (owner task, open domain,
+    // RIP inside the module image) are the gate; everything else
+    // falls through unchanged.
+    if (frame.cs & 3) == 0 && frame.vector == 14 {
+        let cr2: u64;
+        // SAFETY: reading CR2 at CPL=0 is always defined.
+        unsafe {
+            core::arch::asm!("mov {v}, cr2", v = out(reg) cr2,
+                options(nostack, preserves_flags));
+        }
+        let owner = narf_scheduler::current_task_id().raw();
+        if let Some((rip, rsp)) = narf_arch::x86_64::domain_fault::recover(
+            owner,
+            narf_arch::current_domain_byte(),
+            frame.rip,
+            frame.error_code,
+            cr2,
+        ) {
+            frame.rip = rip;
+            frame.rsp = rsp;
             return;
         }
     }
@@ -2860,6 +2940,8 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         kcore::dump(frame);
     }
     let _ = writeln!(TrapWriter, "*** kernel core written ***");
+    // The report is out: tell whoever wants to know that the kernel died.
+    narf_console::run_panic_notifiers();
 
     // SAFETY: after a fatal exception we have no policy to resume; exit with
     // a non-zero code so cargo narf / verification can see the failure.
@@ -3286,6 +3368,7 @@ impl<'a> TrapContext for X86TrapContext<'a> {
                 } else {
                     0
                 },
+                _pad: 0,
                 uc_stack_size: params.altstack_size,
                 uc_mcontext: McContext {
                     r8: self.frame.r8,
@@ -3368,7 +3451,7 @@ impl<'a> TrapContext for X86TrapContext<'a> {
             // SA_ONSTACK trampoline path: [fallback_return][SigContext].
             // The libc trampoline reads SigContext via RSI and calls
             // sigreturn to restore the trapped register state.
-            let ctx_vaddr = new_rsp + 8;
+            let ctx_vaddr = new_rsp.wrapping_add(8);
             let ctx = SigContext {
                 r15: self.frame.r15,
                 r14: self.frame.r14,
@@ -3536,7 +3619,8 @@ pub struct UContext {
     pub uc_stack_flags: i32,
     // 4 bytes pad to align uc_stack_size to 8 bytes — matches the
     // Linux `stack_t` layout (`ss_size` is `size_t` after a 4-byte
-    // hole on 64-bit).
+    // hole on 64-bit). A field, so that it is written as zeros.
+    pub _pad: u32,
     pub uc_stack_size: u64,
     pub uc_mcontext: McContext,
     pub uc_sigmask: u64,
@@ -3627,20 +3711,12 @@ unsafe fn perform_sigreturn(ctx: &mut X86TrapContext<'_>, sc_vaddr: u64, is_rt: 
         // ucontext sits directly below it (`narf_arch::x86_64::sigframe`).
         let mc_vaddr = narf_arch::x86_64::sigframe::uc_from_info(sc_vaddr)
             .wrapping_add(narf_arch::x86_64::sigframe::MCONTEXT_OFFSET);
-        let mut mc = McContext::default();
-        // SAFETY: `mc` is a live local of exactly size_of::<McContext>() bytes;
-        // `copy_user_guarded` tolerates an arbitrary/faulting user source, so
-        // a forged frame address is a bad frame, not a kernel fault.
-        let read = unsafe {
-            narf_arch::x86_64::smap::copy_user_guarded(
-                (&mut mc as *mut McContext).cast::<u8>(),
-                mc_vaddr as *const u8,
-                core::mem::size_of::<McContext>(),
-            )
-        };
-        if read.is_err() {
+        // SAFETY: the caller's address space is active, and an `McContext` is
+        // all integers. A forged frame address is a bad frame.
+        let Some(mc) = (unsafe { narf_userspace::signal_frame::read::<McContext>(mc_vaddr) })
+        else {
             return false;
-        }
+        };
         sc_rip = mc.rip;
         sc_rsp = mc.rsp;
         sc_rax = mc.rax;
@@ -3674,12 +3750,7 @@ unsafe fn perform_sigreturn(ctx: &mut X86TrapContext<'_>, sc_vaddr: u64, is_rt: 
             // materialized above. Each user read is fault-guarded.
             let restored = unsafe {
                 narf_arch::x86_64::sigframe::restore(mc.fpstate, |addr, dst| {
-                    narf_arch::x86_64::smap::copy_user_guarded(
-                        dst.as_mut_ptr(),
-                        addr as *const u8,
-                        dst.len(),
-                    )
-                    .is_ok()
+                    narf_userspace::signal_frame::read_bytes(addr, dst)
                 })
             };
             if restored.is_err() {
@@ -3688,16 +3759,10 @@ unsafe fn perform_sigreturn(ctx: &mut X86TrapContext<'_>, sc_vaddr: u64, is_rt: 
         }
     } else {
         // Legacy SigContext.
-        // SAFETY: legacy-frame path — `sc_vaddr` points at the `SigContext`
-        // the kernel pushed onto the user stack, validated non-zero and
-        // CPL=3 above, so a full `SigContext` is readable there.
-        // `read_volatile` takes a plain POD copy and `with_user_access`
-        // opens the SMAP window for this read of a user PTE.
-        // SAFETY: Valid memory or trusted environment
-        let sc = unsafe {
-            narf_arch::x86_64::smap::with_user_access(|| {
-                core::ptr::read_volatile(sc_vaddr as *const SigContext)
-            })
+        // SAFETY: as above; a `SigContext` is all integers too.
+        let Some(sc) = (unsafe { narf_userspace::signal_frame::read::<SigContext>(sc_vaddr) })
+        else {
+            return false;
         };
         sc_rip = sc.rip;
         sc_rsp = sc.rsp;
@@ -3832,6 +3897,7 @@ fn smoke_signal_trap_frame(rip: u64, rsp: u64) -> TrapFrame {
 /// sigreturn will restore on handler return) must be rewound by
 /// 2 bytes so the user re-executes `int 0x80`.
 fn smoke_x86_64_sa_restart_rewinds_saved_rip() -> TestResult {
+    let _on_kernel_stack = narf_userspace::signal_frame::allow_kernel_stack();
     let stack = SmokeStack::new();
     // Post-trap RIP (the instruction AFTER int 0x80). Saved RIP
     // for SA_RESTART must land 2 bytes earlier — the int 0x80
@@ -3903,6 +3969,7 @@ fn smoke_x86_64_int80_restart_pending_frame_reloads_eax_or_is_eintr() -> TestRes
         (SA_SIGINFO | SA_RESTART, GATE_RIP, 3u64),
         (SA_SIGINFO, GATE_RIP + 2, (-4i64) as u64),
     ] {
+        let _on_kernel_stack = narf_userspace::signal_frame::allow_kernel_stack();
         let stack = SmokeStack::new();
         let mut frame = smoke_signal_trap_frame(GATE_RIP, stack.top());
         frame.rax = ENTRY_RAX;
@@ -4057,10 +4124,97 @@ kernel_test_in!(
     smoke_x86_64_signal_copy_survives_racing_unmap
 );
 
+/// `setup_rt_frame` and `rt_sigreturn` ask `access_ok` about the frame: neither
+/// goes to memory that is not the program's, whatever the stack pointer or the
+/// alternate stack says.
+fn smoke_x86_64_signal_frame_stays_in_user_memory() -> TestResult {
+    const FILL: u8 = 0xA5;
+    const RIP: u64 = 0x0040_1000;
+    let mut stack = SmokeStack::new();
+    stack.bytes.fill(FILL);
+    let intact = |stack: &SmokeStack| {
+        // SAFETY: in the buffer. Volatile, as nothing else says that it can
+        // have changed.
+        (0..stack.bytes.len() as u64)
+            .all(|at| unsafe { ((stack.base() + at) as *const u8).read_volatile() } == FILL)
+    };
+    let params = |flags, restorer| SigDeliveryParams {
+        handler: 0x0040_2000,
+        restorer,
+        signum: 10,
+        flags,
+        altstack_sp: stack.base(),
+        altstack_size: stack.bytes.len() as u64,
+        restartable_syscall: false,
+        prerewound_syscall: false,
+        si_raw: None,
+        si_code: 0,
+        si_addr: 0,
+        si_value: 0,
+        si_pid: 0,
+        si_uid: 0,
+    };
+    // The three layouts, and the first of them on the alternate stack.
+    let layouts = [
+        params(SA_SIGINFO, 0x0040_3000),
+        params(0, 0),
+        params(SA_ONSTACK, 0),
+        params(SA_SIGINFO | SA_ONSTACK, 0x0040_3000),
+    ];
+    for params in &layouts {
+        let mut frame = smoke_signal_trap_frame(RIP, stack.top());
+        let delivered = X86TrapContext::from_int80(&mut frame).deliver_signal(params);
+        if delivered || frame.rip != RIP || frame.rsp != stack.top() {
+            return TestResult::Fail("a signal frame was built outside user memory");
+        }
+        if !intact(&stack) {
+            return TestResult::Fail("a refused signal frame was written outside user memory");
+        }
+    }
+    // Nor is it the FPU state's address that has the frame below refused.
+    let fpstate = 1024 - narf_arch::x86_64::sigframe::UCONTEXT_BYTES as usize
+        + narf_arch::x86_64::sigframe::MCONTEXT_OFFSET as usize
+        + core::mem::offset_of!(McContext, fpstate);
+    stack.bytes[fpstate..fpstate + 8].fill(0);
+    for is_rt in [true, false] {
+        let mut frame = smoke_signal_trap_frame(RIP, stack.top());
+        let mut ctx = X86TrapContext::from_int80(&mut frame);
+        // SAFETY: a synthetic trap frame; the address may be anything.
+        let restored = unsafe { perform_sigreturn(&mut ctx, stack.base() + 1024, is_rt) };
+        if restored || frame.rip != RIP {
+            return TestResult::Fail("sigreturn read a frame outside user memory");
+        }
+    }
+    let mut word = [0u8; 8];
+    // SAFETY: the address may be anything.
+    if unsafe { narf_userspace::signal_frame::read_bytes(stack.base(), &mut word) } {
+        return TestResult::Fail("sigreturn would read FPU state outside user memory");
+    }
+    // At the end of the address space a frame does not go on at its start.
+    let top: u64 = 0xb0; // of the alternate stack
+    for (params, rsp) in [(&layouts[0], 0x3c0), (&layouts[2], 0)] {
+        let params = SigDeliveryParams {
+            altstack_sp: top.wrapping_sub(0x800),
+            altstack_size: 0x800,
+            ..*params
+        };
+        let mut frame = smoke_signal_trap_frame(RIP, rsp);
+        if X86TrapContext::from_int80(&mut frame).deliver_signal(&params) {
+            return TestResult::Fail("a signal frame wrapped around the address space");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "frame/x86_64",
+    smoke_x86_64_signal_frame_stays_in_user_memory
+);
+
 /// SA_RESTART cleared: even on a restartable syscall, the saved
 /// RIP must NOT be rewound — the syscall returns EINTR and the
 /// next instruction after `int 0x80` runs on handler return.
 fn smoke_x86_64_sa_restart_clear_does_not_rewind() -> TestResult {
+    let _on_kernel_stack = narf_userspace::signal_frame::allow_kernel_stack();
     let stack = SmokeStack::new();
     const POST_TRAP_RIP: u64 = 0x1234_5678_9ABC_DE56;
     let mut frame = smoke_signal_trap_frame(POST_TRAP_RIP, stack.top());
@@ -4103,6 +4257,7 @@ kernel_test_in!(
 /// rewind RIP regardless of the flag — POSIX-2017 §2.4 says the
 /// timeout family observes the abbreviated wait, not auto-restart.
 fn smoke_x86_64_sa_restart_non_restartable_syscall() -> TestResult {
+    let _on_kernel_stack = narf_userspace::signal_frame::allow_kernel_stack();
     let stack = SmokeStack::new();
     const POST_TRAP_RIP: u64 = 0xFEEDFACE_C0DEBABE;
     let mut frame = smoke_signal_trap_frame(POST_TRAP_RIP, stack.top());
@@ -4146,6 +4301,7 @@ kernel_test_in!(
 fn smoke_x86_64_sa_onstack_uses_altstack_top() -> TestResult {
     // Two separate scratch regions so we can prove the frame
     // landed in the altstack, not the user stack.
+    let _on_kernel_stack = narf_userspace::signal_frame::allow_kernel_stack();
     let user_stack = SmokeStack::new();
     let altstack = SmokeStack::new();
     let mut frame = smoke_signal_trap_frame(0xDEAD_F00D, user_stack.top());
@@ -4212,6 +4368,7 @@ fn smoke_x86_64_rt_sigframe_linux_layout() -> TestResult {
     const GLIBC_UCONTEXT_T_BYTES: u64 = 0x3c8;
     const SIGINFO_BYTES: u64 = 128;
 
+    let _on_kernel_stack = narf_userspace::signal_frame::allow_kernel_stack();
     let user_stack = SmokeStack::new();
     let altstack = SmokeStack::new();
     let mut frame = smoke_signal_trap_frame(0xDEAD_F00D, user_stack.top());
@@ -4269,6 +4426,7 @@ kernel_test_in!("frame/x86_64", smoke_x86_64_rt_sigframe_linux_layout);
 /// behaviour (`sigsp` returns the regular sp when no altstack
 /// is configured).
 fn smoke_x86_64_sa_onstack_no_altstack_falls_back() -> TestResult {
+    let _on_kernel_stack = narf_userspace::signal_frame::allow_kernel_stack();
     let user_stack = SmokeStack::new();
     let mut frame = smoke_signal_trap_frame(0xDEAD_F00D, user_stack.top());
 
@@ -4312,6 +4470,7 @@ kernel_test_in!(
 /// laid out at known offsets relative to the frame base so the
 /// trampoline (which is libc-side) can walk them.
 fn smoke_x86_64_sa_siginfo_sets_three_args() -> TestResult {
+    let _on_kernel_stack = narf_userspace::signal_frame::allow_kernel_stack();
     let stack = SmokeStack::new();
     let mut frame = smoke_signal_trap_frame(0xDEAD_F00D, stack.top());
 
@@ -4401,6 +4560,7 @@ kernel_test_in!("frame/x86_64", smoke_x86_64_sa_siginfo_sets_three_args);
 /// so a handler's XMM/MXCSR/x87 clobbers do not leak into the
 /// interrupted context.
 fn smoke_x86_64_rt_fpstate_saved_and_restored() -> TestResult {
+    let _on_kernel_stack = narf_userspace::signal_frame::allow_kernel_stack();
     let stack = SmokeStack::new();
     let interrupted_rsp = stack.top();
     let mut frame = smoke_signal_trap_frame(0xDEAD_F00D, interrupted_rsp);
@@ -4512,6 +4672,7 @@ fn smoke_x86_64_rt_frame_preserves_ymm_upper() -> TestResult {
     if !narf_arch::x86_64::xsave::caps().avx {
         return TestResult::Skip("no AVX");
     }
+    let _on_kernel_stack = narf_userspace::signal_frame::allow_kernel_stack();
     let stack = SmokeStack::new();
     let mut frame = smoke_signal_trap_frame(0xDEAD_F00D, stack.top());
     let pattern: [u64; 4] = [1, 2, 0x0BAD_C0DE_0000_0003, 0x0BAD_C0DE_0000_0004];
@@ -4573,6 +4734,7 @@ fn smoke_x86_64_sigreturn_rejects_bad_xstate_header() -> TestResult {
     if narf_arch::x86_64::xsave::caps().xcr0_supported == 0 {
         return TestResult::Skip("no XSAVE");
     }
+    let _on_kernel_stack = narf_userspace::signal_frame::allow_kernel_stack();
     let stack = SmokeStack::new();
     let mut frame = smoke_signal_trap_frame(0xDEAD_F00D, stack.top());
     let params = SigDeliveryParams {
@@ -4626,6 +4788,7 @@ fn smoke_x86_64_sigreturn_restores_arithmetic_rflags() -> TestResult {
     const AC: u64 = 1 << 18;
     const IOPL: u64 = 3 << 12;
 
+    let _on_kernel_stack = narf_userspace::signal_frame::allow_kernel_stack();
     let stack = SmokeStack::new();
     let mut frame = smoke_signal_trap_frame(0xDEAD_F00D, stack.top());
 
@@ -4696,7 +4859,7 @@ fn smoke_scheduler_return_excludes_ist_exceptions() -> TestResult {
             return TestResult::Fail("IST exception allowed to suspend its shared stack");
         }
     }
-    for vector in [0, 7, 14, 32, 128, 0xf0] {
+    for vector in [0, 1, 7, 14, 32, 128, 0xf0] {
         if !scheduler_user_return_allowed(0x23, vector)
             || scheduler_user_return_allowed(0x08, vector)
         {

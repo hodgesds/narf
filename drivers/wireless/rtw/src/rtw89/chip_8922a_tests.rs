@@ -150,3 +150,22 @@ kernel_test_in!(
     "drivers/wireless/rtw89",
     smoke_rtw89_8922a_container_identity
 );
+
+fn smoke_rtw89_8922a_admit_bandwidth() -> TestResult {
+    for band in [Band::Ghz24, Band::Ghz5, Band::Ghz6] {
+        for mhz in [20, 40, 80, 160] {
+            if admit_bandwidth(band, mhz).is_err() {
+                return TestResult::Fail("8922A mask width must admit on every band");
+            }
+        }
+        // 320 MHz refused by name on every band.
+        if admit_bandwidth(band, 320) != Err(BandwidthRefusal::Width320NotInMask) {
+            return TestResult::Fail("8922A 320 MHz must refuse by name");
+        }
+    }
+    if admit_bandwidth(Band::Ghz5, 60) != Err(BandwidthRefusal::WidthNotInMask) {
+        return TestResult::Fail("8922A off-mask width must refuse");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("rtw89/chip-8922a", smoke_rtw89_8922a_admit_bandwidth);

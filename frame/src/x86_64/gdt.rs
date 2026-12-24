@@ -6,7 +6,8 @@
 //!
 //! Stage 1 Wave 2 per `frame/` spec §3–§5 and STAGE1.md Wave 2 item #7:
 //! every fault that could share a stack with a victim of the very fault
-//! it's handling (NMI, #DF, #MC, #VC) gets its own IST-backed stack.
+//! it's handling (NMI, #DF, #MC, #VC), or that can arrive before a kernel
+//! entry has loaded its stack (#DB), gets its own IST-backed stack.
 //!
 //! Every CPU's GDT has Linux's 64-bit layout (`arch/x86/include/asm/
 //! segment.h`, 16 descriptors) for every user-visible selector; the
@@ -66,7 +67,7 @@ unsafe fn write_gdt(gdt: *mut u64, tss_base: u64) {
     //   low:  type=0x9 (available 64-bit TSS), P=1, limit=sizeof(TSS)-1,
     //         base[31:0] stitched in.
     //   high: base[63:32] in the low 32 bits.
-    let tss_limit = (core::mem::size_of::<Tss>() - 1) as u64;
+    let tss_limit = u64::from(TSS_LIMIT);
     let tss_lo: u64 = (tss_limit & 0xFFFF)
         | ((tss_base & 0x00FF_FFFF) << 16)
         | (0x9 << 40)                     // type: available 64-bit TSS
@@ -103,6 +104,12 @@ pub const IST_NMI: u8 = 1;
 pub const IST_DF: u8 = 2;
 pub const IST_MC: u8 = 3;
 pub const IST_VC: u8 = 4;
+/// #DB. Only a kernel-mode one is handled on it: `debug_trap` in
+/// `trap_entry.S` moves one from user mode to the task's kernel stack.
+pub const IST_DB: u8 = 5;
+/// The slots above, IST1 to IST5, each with a stack of its own on every CPU.
+const IST_COUNT: usize = 5;
+const _: () = assert!(IST_DB as usize == IST_COUNT);
 
 /// Long-mode TSS (Intel SDM Vol 3 §7.7). Reserved / unused fields kept
 /// at the documented offsets. 104 bytes.
@@ -120,6 +127,22 @@ struct Tss {
     io_map_base: u16,
 }
 
+/// Segment limit of every CPU's TSS: the 104 bytes above and nothing after
+/// them, so no I/O permission bitmap.
+const TSS_LIMIT: u16 = (core::mem::size_of::<Tss>() - 1) as u16;
+
+/// `io_map_base` of a TSS without an I/O permission bitmap (Linux
+/// `IO_BITMAP_OFFSET_INVALID`): past the segment limit, so that `in` and `out`
+/// at CPL 3 raise #GP for every port. An offset within the limit would name
+/// the TSS's own fields. NARF has no `ioperm` or `iopl`, so no task has a
+/// bitmap.
+const IO_BITMAP_OFFSET_INVALID: u16 = TSS_LIMIT + 1;
+const _: () = {
+    assert!(core::mem::size_of::<Tss>() == 104);
+    assert!(core::mem::offset_of!(Tss, io_map_base) == 102);
+    assert!(IO_BITMAP_OFFSET_INVALID > TSS_LIMIT);
+};
+
 impl core::fmt::Debug for Tss {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Tss").finish_non_exhaustive()
@@ -133,12 +156,8 @@ const IST_STACK_BYTES: usize = 16 * 1024;
 #[repr(C, align(16))]
 struct IstStack([u8; IST_STACK_BYTES]);
 
-static mut IST_STACKS: [IstStack; 4] = [
-    IstStack([0; IST_STACK_BYTES]),
-    IstStack([0; IST_STACK_BYTES]),
-    IstStack([0; IST_STACK_BYTES]),
-    IstStack([0; IST_STACK_BYTES]),
-];
+static mut IST_STACKS: [IstStack; IST_COUNT] =
+    [const { IstStack([0; IST_STACK_BYTES]) }; IST_COUNT];
 
 /// Kernel stack used by `TSS.rsp0`. On a user→kernel trap (CPL=3 →
 /// CPL=0) the CPU reads `TSS.rsp0` and atomically switches to it
@@ -189,7 +208,7 @@ static mut TSS: Tss = Tss {
     ist: [0; 7],
     _reserved2: 0,
     _reserved3: 0,
-    io_map_base: 0,
+    io_map_base: IO_BITMAP_OFFSET_INVALID,
 };
 
 /// The BSP's GDT: `GDT_ENTRIES` (16) × 8 bytes in Linux's layout (see the
@@ -235,7 +254,7 @@ pub unsafe fn init() {
     // SAFETY: Valid memory or trusted environment
     unsafe {
         let stacks_base = core::ptr::addr_of!(IST_STACKS) as *const u8;
-        for i in 0..4 {
+        for i in 0..IST_COUNT {
             let top = stacks_base.add((i + 1) * IST_STACK_BYTES) as u64;
             core::ptr::addr_of_mut!(TSS)
                 .cast::<u8>()
@@ -384,7 +403,38 @@ pub fn df_ist_top() -> u64 {
     }
 }
 
-/// Move this CPU's four IST stacks (NMI, #DF, #MC, #VC) onto guarded
+/// Top of `cpu`'s stack for IST slot `ist` (1..=7) as its TSS holds it; None
+/// for a CPU that has not installed its TSS.
+#[cfg(feature = "kernel-test")]
+pub(super) fn ist_top_of(cpu: usize, ist: u8) -> Option<u64> {
+    let tss = TSS_PTRS.get(cpu)?.load(Ordering::Acquire);
+    if tss.is_null() {
+        return None;
+    }
+    // SAFETY: a published TSS is never freed; `ist[n - 1]` is at byte offset
+    // 36 + 8 * (n - 1) of the 104, read unaligned as `Tss` is packed.
+    Some(unsafe {
+        tss.cast::<u8>()
+            .add(36 + (usize::from(ist) - 1) * 8)
+            .cast::<u64>()
+            .read_unaligned()
+    })
+}
+
+/// `cpu`'s I/O permission bitmap offset as its TSS holds it; None for a CPU
+/// that has not installed its TSS.
+#[cfg(feature = "kernel-test")]
+fn io_map_base_of(cpu: usize) -> Option<u16> {
+    let tss = TSS_PTRS.get(cpu)?.load(Ordering::Acquire);
+    if tss.is_null() {
+        return None;
+    }
+    // SAFETY: a published TSS is never freed; the field is read unaligned as
+    // `Tss` is packed.
+    Some(unsafe { core::ptr::addr_of!((*tss).io_map_base).read_unaligned() })
+}
+
+/// Move this CPU's IST stacks (NMI, #DF, #MC, #VC, #DB) onto guarded
 /// `KernelStack`s (Linux keeps them in `cpu_entry_area` with guard pages), so
 /// an IST handler that overflows faults instead of running into the next
 /// stack of the per-CPU block. The boot-time stacks stay in force until this
@@ -403,7 +453,7 @@ pub fn guard_ist_stacks() {
     if tss.is_null() {
         tss = core::ptr::addr_of_mut!(TSS);
     }
-    for i in 0..4 {
+    for i in 0..IST_COUNT {
         let Ok(stack) = narf_memory::kstack::KernelStack::alloc(IST_STACK_BYTES) else {
             return; // keep the remaining boot-time stacks
         };
@@ -416,6 +466,44 @@ pub fn guard_ist_stacks() {
                 .add(36 + i * 8)
                 .cast::<u64>()
                 .write_unaligned(top);
+        }
+    }
+}
+
+/// Move this CPU's baseline kernel-entry stack (`TSS.rsp0` + SYSCALL
+/// `gs:[8]`) off its unguarded boot static (`KERNEL_RSP0_STACK` on the
+/// BSP, `ApCpuBlock::rsp0_stack` on an AP) onto a guarded
+/// `KernelStack`, the rsp0 counterpart of [`guard_ist_stacks`] and
+/// `percpu::guard_irq_stack` (#4036: the boot stacks were the
+/// unguarded remainder). The guarded top becomes the per-CPU
+/// baseline `set_task_kernel_stack(0)` restores, so a later per-task
+/// retarget cannot resurrect the .bss stack. If a task stack is the
+/// live entry target already, only the baseline moves; the live
+/// target is left alone. Allocation failure keeps the boot stack
+/// (logged by the caller's other guard steps' convention: silent
+/// here, the stack still works, it is just unguarded).
+pub fn guard_rsp0_stack() {
+    use core::sync::atomic::Ordering;
+    let Ok(stack) = narf_memory::kstack::KernelStack::alloc(KERNEL_RSP0_BYTES) else {
+        return;
+    };
+    let top = stack.top() & !0xF;
+    core::mem::forget(stack); // per-CPU baseline, lives as long as the CPU
+    let cpu = narf_arch::x86_64::cpu::current_cpu() as usize;
+    let old = KERNEL_STACK_BASELINE
+        .get(cpu)
+        .map(|b| b.swap(top, Ordering::AcqRel))
+        .unwrap_or(0);
+    // The live entry target is the boot baseline (or was never
+    // captured, in which case gs:[8] still names it): retarget both
+    // entry slots at the guarded stack. A live per-task target
+    // (old != 0 and gs:[8] != old) keeps running on its own stack.
+    if old == 0 || super::percpu::kernel_stack_top() == old {
+        // SAFETY: CPL=0 with kernel GS (boot / AP bring-up, as the
+        // other guard steps); `top` is the guarded stack just leaked.
+        unsafe {
+            set_kernel_rsp0(top);
+            super::percpu::set_kernel_stack_top(top);
         }
     }
 }
@@ -472,7 +560,7 @@ struct ApCpuBlock {
     /// per-AP leaked block, never shared with another CPU). See the
     /// shared-TSS/IST corruption lesson that motivated per-CPU AP stacks.
     irq_stack: IrqStack,
-    ist_stacks: [IstStack; 4],
+    ist_stacks: [IstStack; IST_COUNT],
 }
 
 // Align the fields themselves: the packed 104-byte TSS leaves the next
@@ -485,7 +573,7 @@ const _: () = {
 
 /// Install a per-AP GDT + TSS on the calling CPU. Allocates this AP's
 /// own `ApCpuBlock` (leaked — lives forever), points `TSS.rsp0` and
-/// the four IST entries at this CPU's stacks, then `LGDT` + reloads
+/// the IST entries at this CPU's stacks, then `LGDT` + reloads
 /// the data segments + `LTR`. Returns the top of this CPU's `rsp0`
 /// stack so the caller can mirror it into `PerCpu.kernel_stack_top`
 /// for the SYSCALL entry path (which reads `gs:8`, not `TSS.rsp0`).
@@ -518,7 +606,7 @@ pub unsafe fn init_ap() -> (u64, u64) {
 
         // IST stack tops (highest address of each 16 KiB stack).
         let ist_base = core::ptr::addr_of_mut!((*block).ist_stacks).cast::<u8>();
-        for i in 0..4 {
+        for i in 0..IST_COUNT {
             let top = ist_base.add((i + 1) * IST_STACK_BYTES) as u64;
             tss_ptr
                 .add(36 /* offset of ist[] within Tss */ + i * 8)
@@ -534,6 +622,10 @@ pub unsafe fn init_ap() -> (u64, u64) {
             .add(4 /* offset of rsp0 */)
             .cast::<u64>()
             .write_unaligned(rsp0_top);
+
+        // No I/O permission bitmap: the zeroed block would place one inside
+        // the TSS.
+        core::ptr::addr_of_mut!((*block).tss.io_map_base).write_unaligned(IO_BITMAP_OFFSET_INVALID);
 
         // This AP's dedicated hardirq stack top (for `gs:[24]`).
         let irq_top = core::ptr::addr_of_mut!((*block).irq_stack)
@@ -710,3 +802,72 @@ fn smoke_ia32_gdt_matches_linux_layout() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("frame/ia32-gdt", smoke_ia32_gdt_matches_linux_layout);
+
+/// Every CPU's TSS gives each IST slot a stack no other slot and no other CPU
+/// uses, and each of those stacks has an unmapped guard below it.
+#[cfg(feature = "kernel-test")]
+fn smoke_ist_stacks_are_distinct_and_guarded() -> TestResult {
+    use narf_memory::kstack;
+
+    let mut seen: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    for cpu in 0..narf_lib::percpu::MAX_CPUS {
+        for ist in 1..=IST_COUNT as u8 {
+            let Some(top) = ist_top_of(cpu, ist) else {
+                if cpu == 0 {
+                    return TestResult::Fail("the boot CPU has no TSS");
+                }
+                break; // not brought up
+            };
+            if top == 0 || top & 0xF != 0 {
+                return TestResult::Fail("an IST slot has no aligned stack");
+            }
+            if seen.contains(&top) {
+                return TestResult::Fail("two IST slots share a stack");
+            }
+            seen.push(top);
+            let Some((base, end)) = kstack::stack_containing(top - 8) else {
+                return TestResult::Fail("an IST stack is not a guarded kernel stack");
+            };
+            if end != top || end - base < IST_STACK_BYTES as u64 {
+                return TestResult::Fail("an IST slot does not name the top of its stack");
+            }
+            if kstack::guard_hit(base - 8).map(|hit| hit.stack_top) != Some(top) {
+                return TestResult::Fail("an IST stack has no guard below it");
+            }
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!("frame/x86_64", smoke_ist_stacks_are_distinct_and_guarded);
+
+/// Every CPU's TSS places its I/O permission bitmap past the limit its TSS
+/// descriptor sets, so user mode has access to no port.
+#[cfg(feature = "kernel-test")]
+fn smoke_no_tss_carries_an_io_bitmap() -> TestResult {
+    let mut checked = 0;
+    for cpu in 0..narf_lib::percpu::MAX_CPUS {
+        let Some(offset) = io_map_base_of(cpu) else {
+            continue; // not brought up
+        };
+        let gdt = segments::cpu_gdt(cpu);
+        if gdt.is_null() {
+            return TestResult::Fail("a CPU with a TSS published no GDT");
+        }
+        // SAFETY: a published GDT has GDT_ENTRIES descriptors and is never
+        // freed; index 8 is below that.
+        let desc = unsafe { core::ptr::read_volatile(gdt.add(segments::GDT_ENTRY_TSS)) };
+        let limit = (desc & 0xFFFF) | (((desc >> 48) & 0xF) << 16);
+        // Granularity set would scale the limit by a page.
+        if desc & (1 << 55) != 0 || u64::from(offset) <= limit {
+            return TestResult::Fail("an I/O permission bitmap lies within a CPU's TSS");
+        }
+        checked += 1;
+    }
+    if checked == 0 {
+        return TestResult::Fail("no CPU has a TSS");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!("frame/x86_64", smoke_no_tss_carries_an_io_bitmap);

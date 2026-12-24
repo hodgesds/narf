@@ -4992,6 +4992,157 @@ kernel_test_in!(
     smoke_abi_pathx_statx_slow_lookup_preserves_metadata
 );
 
+/// `may_delete` checks a directory that the filesystem has to wait for like any
+/// other, and nothing is removed after a lookup that did not say whose it is.
+/// Where a server is asked for each name, one that it did not have is not
+/// removed either.
+fn smoke_abi_pathx_rmdir_checks_a_directory_it_waits_for() -> TestResult {
+    use alloc::boxed::Box;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use narf_filesystem::{DirEntry, DirOps, FileOps, FsError, FsFuture, FsInstance, ModeCheck};
+
+    struct Sub {
+        owner: u32,
+    }
+    impl DirOps for Sub {
+        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+            None
+        }
+        fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
+            Box::new(core::iter::empty())
+        }
+        fn dir_owners(&self) -> (u32, u32) {
+            (self.owner, self.owner)
+        }
+    }
+
+    /// Mode 1777 and uid 0's, with `theirs` and `mine` in it. Looking `slow` up
+    /// is interrupted.
+    struct Top {
+        removed: AtomicUsize,
+        served: bool,
+    }
+    impl DirOps for Top {
+        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+            None
+        }
+        fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+            Box::pin(async move {
+                Err(if name == "slow" {
+                    FsError::Interrupted
+                } else {
+                    FsError::NotFound
+                })
+            })
+        }
+        fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+            Box::pin(async move {
+                let owner = match name {
+                    "theirs" => 3000,
+                    "mine" => 2000,
+                    _ => return Err(FsError::NotFound),
+                };
+                Ok(Arc::new(Sub { owner }) as Arc<dyn DirOps>)
+            })
+        }
+        fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
+            Box::new(core::iter::empty())
+        }
+        fn dir_mode(&self) -> u16 {
+            0o1777
+        }
+        fn dir_owners(&self) -> (u32, u32) {
+            (0, 0)
+        }
+        fn mode_check(&self) -> ModeCheck {
+            if self.served {
+                ModeCheck::Cached
+            } else {
+                ModeCheck::Vfs
+            }
+        }
+        fn rmdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, ()> {
+            self.removed.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(()) })
+        }
+        fn unlink<'a>(&'a self, _name: &'a str) -> FsFuture<'a, ()> {
+            self.removed.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct Fs {
+        root: Arc<Top>,
+    }
+    impl FsInstance for Fs {
+        fn root(&self) -> Arc<dyn DirOps> {
+            self.root.clone()
+        }
+        fn name(&self) -> &str {
+            "waits-for-directories"
+        }
+    }
+
+    with_setup(|| {
+        const MOUNT: &str = "/rmdir-waits";
+        const SERVED: &str = "/rmdir-served";
+        const EINTR: i64 = -4;
+        let top = Arc::new(Top {
+            removed: AtomicUsize::new(0),
+            served: false,
+        });
+        let server = Arc::new(Top {
+            removed: AtomicUsize::new(0),
+            served: true,
+        });
+        let auth: Cap<MountPoint, Grant> = bootstrap_mount_authority();
+        let root = Arc::clone(&top);
+        let handle = registry()
+            .mount(&auth, MOUNT, Fs { root })
+            .map_err(|_| "could not mount the test filesystem")?;
+        let root = Arc::clone(&server);
+        let Ok(served) = registry().mount(&auth, SERVED, Fs { root }) else {
+            let _ = registry().unmount(&handle, MOUNT);
+            return Err("could not mount the second test filesystem");
+        };
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        crate::handlers::__test_set_all_ids(FAKE_TASK, 2000, 2000);
+        let theirs = call_rmdir(c"/rmdir-waits/theirs".as_ptr() as u64);
+        let slow = [&top, &server].map(|dir| crate::handlers::entry_owner(&**dir, "slow"));
+        let refused = top.removed.load(Ordering::Relaxed);
+        let mine = call_rmdir(c"/rmdir-waits/mine".as_ptr() as u64);
+        let absent = [
+            call_rmdir(c"/rmdir-served/absent".as_ptr() as u64),
+            call_unlink(c"/rmdir-served/absent".as_ptr() as u64),
+        ];
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_set_caps(FAKE_TASK, u64::MAX, u64::MAX);
+        let _ = registry().unmount(&handle, MOUNT);
+        let _ = registry().unmount(&served, SERVED);
+        if absent != [Some(ENOENT); 2] || server.removed.load(Ordering::Relaxed) != 0 {
+            return Err("a server was asked to remove a name that it did not have");
+        }
+        if theirs != Some(EPERM) {
+            return Err("rmdir of another user's directory in a sticky one is not EPERM");
+        }
+        if slow != [Err(EINTR); 2] {
+            return Err("an interrupted lookup of the victim is not EINTR");
+        }
+        if refused != 0 {
+            return Err("a refused rmdir reached the filesystem");
+        }
+        if mine != Some(0) || top.removed.load(Ordering::Relaxed) != 1 {
+            return Err("the owner could not remove their directory");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_pathx_rmdir_checks_a_directory_it_waits_for
+);
+
 /// `btrfs_symlink` -> `btrfs_new_inode` -> `inode_init_owner`: a new symlink
 /// belongs to its creator's fsuid, with its fsgid or a setgid parent's group,
 /// as every new inode does. NARF stamped owners after mkdir and create but
@@ -5396,15 +5547,19 @@ fn proc_self_fd_path(fd: u64) -> [u8; 32] {
 // When the walk stopped on the link, the ACL landed on procfs instead of
 // card0, so card0 never got the greeter's `user:<uid>:rw` ACL and kwin's open of card0 was -EACCES.
 //
-// The walk recognises the magic link by its place (`/proc/<pid|self>/fd/N`)
-// and jumps through the caller's real fd table, so a MemFs at `/proc` with a
-// symlink there stands in for procfs. Its text is `pipe:[1]` — what an
-// anonymous descriptor reads back, naming nothing — so reaching the file
-// proves the walk jumped rather than following the text.
+// The text of the link is no way to the file here: it is made to read
+// `pipe:[1]`, so reaching the file proves that the walk jumped.
 fn smoke_abi_pathx_proc_self_fd_jump_reaches_the_file() -> TestResult {
     const O_PATH: u64 = 0o10000000;
-    with_memfs("/proc", "proc", &[("data", b"hello")], || {
-        let path = b"/proc/data\0";
+    fn no_path(pid: u64, fd: u32) -> Option<narf_filesystem::procfs::ProcFdSnapshot> {
+        let mut link = crate::handlers::fd_path_of(pid, fd)?;
+        link.path = alloc::string::String::from("pipe:[1]");
+        Some(link)
+    }
+    with_memfs("/pfd", "pfd", &[("data", b"hello")], || {
+        let _before = narf_filesystem::procfs::__TestTaskHooks::save();
+        narf_filesystem::procfs::__test_fd_path_hook_restore(no_path as usize);
+        let path = b"/pfd/data\0";
         let fd = match call(
             Syscall::Openat.raw(),
             a3(AT_FDCWD, path.as_ptr() as u64, O_PATH, 0),
@@ -5412,24 +5567,7 @@ fn smoke_abi_pathx_proc_self_fd_jump_reaches_the_file() -> TestResult {
             Some(fd) if fd >= 0 => fd as u64,
             _ => return Err("could not O_PATH-open the seeded file"),
         };
-        for dir in [&b"/proc/self\0"[..], &b"/proc/self/fd\0"[..]] {
-            if call(
-                Syscall::Mkdirat.raw(),
-                a3(AT_FDCWD, dir.as_ptr() as u64, 0o755, 0),
-            ) != Some(0)
-            {
-                return Err("could not build /proc/self/fd");
-            }
-        }
         let magic = proc_self_fd_path(fd);
-        let text = b"pipe:[1]\0";
-        if call(
-            Syscall::Symlinkat.raw(),
-            a3(text.as_ptr() as u64, AT_FDCWD, magic.as_ptr() as u64, 0),
-        ) != Some(0)
-        {
-            return Err("could not create the fd link");
-        }
         let name = b"user.k\0";
         let val = b"v";
         let set = SyscallArgs {
@@ -6372,7 +6510,8 @@ kernel_test_in!("syscall_abi", smoke_abi_pathx_chdir_needs_search_permission);
 
 fn smoke_abi_pathx_futex_null_word_is_efault() -> TestResult {
     with_setup(|| {
-        // `get_futex_key`: a null word is aligned but fails access_ok, so
+        // A null word passes `get_futex_key`'s access_ok, but a shared op
+        // looks up its page and a wait reads it, and nothing is mapped there:
         // -EFAULT. This returned SUCCESS — a "POSIX-permitted spurious
         // wake" — with the comment explaining it existed "so wake-path
         // smokes run without a backing mapping".

@@ -58,6 +58,8 @@ impl EpDesc {
             max_packet: self.max_packet,
             kind,
             interval: self.interval,
+
+            companion: None,
         })
     }
 }

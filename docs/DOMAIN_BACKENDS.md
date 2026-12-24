@@ -11,7 +11,7 @@ and the per-domain count differ.
 | Intel Sapphire Rapids and later (server), Alder Lake / Raptor Lake (client, where exposed) | **PKS** | One `WRMSR IA32_PKRS` (~tens of cycles, no TLB hit) | 16 | The reference fast path. CR4.PKS=1, per-PTE 4-bit PK field selects the domain. |
 | aarch64 with **MTE** (Cortex-X2+, Apple M-series with MTE exposed, ARMv9 server cores) | **MTE** | One SR write (`SCTLR_EL1.TCF` + tag bits) | 16 | Tag-on-load enforcement at the 16-byte granule. Same hot-path cost class as PKS. |
 | **AMD** Zen 3 / Zen 4 / Zen 5 (no PKS), pre-SPR Intel Xeon and Core (no PKS exposed) | **PCID** | One `MOV CR3` with PCID-preserve flag (~50–100 cycles, hot PCID stays warm) | 16 (capped — architecture has 4096 PCIDs) | Domain N → PCID N+1; 16 byte-cloned PML4s share downstream PDPTs (KAISER-style fan-out for kernel-shared mappings), each domain owns a private PDPT installed at PML4 slot 256+N. Accesses to a domain's private VA range from any other domain hard-fault at PML4 level. `memory::map_domain_private(D, va, pa, flags)` lands a leaf in domain D's subtree only. |
-| aarch64 without MTE | **ASID-PT** *(planned)* | One `TTBR0_EL1` write with ASID | 16 | Conceptual mirror of PCID on x86_64. Not yet implemented; today's `frame/` boot path reports the fallback intent. |
+| aarch64 without MTE | **Unenforced** | — | 1 | Single-domain mode. Boot reports `DomainBackend::Unenforced` and domain entry is bookkeeping only. An ASID-PT backend is **not** a PCID mirror (TTBR1 kernel half is shared across ASIDs); see `docs/FRAME_CONFINEMENT.md` S7 for the decision owed. |
 | AMD SEV-SNP guest | *Could* use **VMPL** | `RMPADJUST` / `VMGEXIT` (~thousand cycles) | 4 (architectural cap) | Research only — see `memory/research/snp_vmpl.md`. Composes with SEV memory encryption. |
 | Older silicon, no PK / MTE / PCID-class fallback acceptable | **SFI** *(research)* | Zero per crossing; cost in inserted bounds checks per memory op | Compiler-defined | Software fault isolation — Rust dialect verified at compile time. See `memory/research/sfi.md`. |
 
@@ -116,8 +116,12 @@ Confinement is safe only if nothing running inside a driver-domain guard
 legitimately needs those regions. That graph is small enough to state in
 full:
 
-  * Driver domains are entered at exactly two sites, both in
-    `modules/src/loader.rs`: around a module's `init()` and its `exit()`.
+  * Driver domains are entered around a module's `init()` and
+    `exit()` (`modules/src/loader.rs`) and around every call-gate
+    callback into module text (`call_in_module_context` in
+    `modules/src/lib.rs`, which the probe/poll/datapath shims all
+    route through). Built-in drivers and IRQ work still run unscoped
+    in FRAME; that is the S4 remainder in #4011.
   * The kernel ABI a module may call is the `kernel_abi!` table in
     `modules/src/kabi.rs` — `narf_printk`, `narf_kmalloc`, `narf_kfree`,
     `narf_monotonic_ns`. None reach slots 273 or 275, and `register_all`
@@ -159,6 +163,43 @@ Every slot in the table above now has exactly one tenant, which is the
 property that makes it reviewable. Anything added later should hold to it:
 confine a slot only when its whole span belongs to the domains listed.
 
+### Fault containment: a refused access quarantines, it does not panic
+
+Cross-domain enforcement used to contain integrity only: the fault
+that proved the fence worked panicked the kernel, so a buggy module
+was a denial of service. On x86_64 every synchronous entry into
+module code (init, exit, call-gate callbacks) now runs under a
+recoverable trampoline (`arch/src/x86_64/domain_fault.rs`, entered
+via `modules/src/fault_guard.rs`). A domain-enforcement fault —
+`PF_PK` under PKS, or a not-present fault on another domain's
+private slot (256+D) or a confined slot (273/275) under PCID —
+whose RIP is inside the module image abandons the module's frames
+and resumes at the entry point, which restores the domain scope and
+quarantines the module: state `Quarantined`, no new callbacks or
+provider pins admitted (both require `Live`), callback callers get
+`-EIO`, and the image and registrations are leaked until reboot
+rather than swept against abandoned frames that may have held
+locks. A fault during `init` unwinds the load like an init error; a
+fault during `exit` aborts the unload the same way.
+
+The boundary is deliberate. Only enforcement refusals are
+contained: a null dereference, a write to sealed text, or a fault
+in kernel ABI code the module called still panics, because those
+say nothing about which locks the abandoned frames held. Even a
+contained fault leaks whatever the faulting call held — containment
+is availability for the rest of the kernel, not a module restart.
+aarch64 has no trampoline yet, so an MTE tag fault inside a module
+still reaches the panic surface; that is the S2 remainder in #4011,
+along with deferred retire-sweeps once a quarantined module's
+refcount drains.
+
+`smoke_domain_fault_contained_by_trampoline` executes the whole
+path on any x86_64 runner: a load of a foreign private slot from
+inside a domain scope is not-present with or without PCID silicon,
+so classifier, trap hook and trampoline resume all run. The PKS
+`PF_PK` arm of the classifier is unit-covered there but, like the
+rest of the PKS path, only executes on PKS hardware.
+
 ### What is verified and what is not
 
 The policy is covered by `smoke_pcid_confined_slot_policy`, which is
@@ -171,10 +212,22 @@ enforcement path has never executed on hardware we have. Treat the
 confinement as reviewed and unexercised until a PCID-capable runner
 exists.
 
-The aarch64 ASID-PT fallback for non-MTE silicon is conceptually
-identical to PCID and is the planned analog. Today, aarch64 boot
-without MTE reports the fallback intent but does not yet install
-private subtrees.
+The cross-domain fault itself is covered by
+`smoke_pcid_cross_domain_private_va_faults` — foreign private-slot
+and confined-slot loads from inside a driver clone must #PF
+not-present — which skips under the same gate. Executing those two
+smokes on any PCID-capable machine closes the validation; until
+then the disclosure above stands.
+
+aarch64 without MTE has no backend and no near-term analog: the
+kernel half is TTBR1, shared across ASIDs, so per-domain TTBR0
+roots cannot confine upper-half module or kernel memory the way
+PCID clones confine slots. Boot reports `Unenforced` and domain
+entry is bookkeeping only. Whether to build lower-half domain
+windows or declare non-MTE aarch64 unsupported for isolation
+claims is a decision owed; `docs/FRAME_CONFINEMENT.md` (S7) lays
+out both. Frame confinement proper (S5) is designed there too,
+with its perf gate.
 
 ## How the kernel picks at boot
 
@@ -186,8 +239,8 @@ features at BSP startup:
    is chosen.
 2. Otherwise, if PCID is available (Intel + AMD on x86_64), the
    PCID-tagged backend is wired.
-3. Otherwise, the ASID-PT fallback intent is logged and the boot
-   continues in single-domain mode.
+3. Otherwise, `Unenforced` is logged and the boot continues in
+   single-domain mode. No isolation claim applies on that boot.
 
 The choice is logged in `boot-init`'s subsystem table. `domain::backend()`
 returns the active backend at runtime.

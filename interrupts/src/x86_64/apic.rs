@@ -53,6 +53,18 @@ const APIC_TIMER_INIT_MSR: u32 = 0x0000_0838;
 const APIC_TIMER_DIV_MSR: u32 = 0x0000_083E;
 /// LVT Error register (Intel SDM Vol 3 §10.5.1).
 const APIC_LVT_ERROR_MSR: u32 = 0x0000_0837;
+/// The remaining LVT entries (SDM Vol 3 §10.5.1): CMCI, Thermal,
+/// Performance Counter, LINT0, LINT1. None is routed at bring-up;
+/// each is parked masked by [`park_inherited_lvt_x2apic`].
+const APIC_LVT_CMCI_MSR: u32 = 0x0000_082F;
+const APIC_LVT_THERMAL_MSR: u32 = 0x0000_0833;
+const APIC_LVT_PERF_MSR: u32 = 0x0000_0834;
+const APIC_LVT_LINT0_MSR: u32 = 0x0000_0835;
+const APIC_LVT_LINT1_MSR: u32 = 0x0000_0836;
+/// Task Priority register (SDM Vol 3 §10.8.3.1): an inherited nonzero
+/// TPR would silently block every vector at or below its priority
+/// class, so bring-up parks it at 0 (accept all).
+const APIC_TPR_MSR: u32 = 0x0000_0808;
 /// IA32_X2APIC_ESR — Error Status Register. Read after writing
 /// 0 to itself per Intel SDM §11.5.3.
 const APIC_ESR_MSR: u32 = 0x0000_0828;
@@ -86,6 +98,9 @@ const LAPIC_LVTT: u64 = 0x320;
 const LAPIC_TMICT: u64 = 0x380;
 const LAPIC_TMCCT: u64 = 0x390;
 const LAPIC_TDCR: u64 = 0x3E0;
+/// The first of the eight Interrupt Request Registers, one bit per vector
+/// (SDM Vol 3 §10.8.4). They are read as the timer registers are.
+const LAPIC_IRR: u64 = 0x200;
 
 /// Programmable one-shot range in divide-by-16 ticks: Linux
 /// `lapic_init_clockevent` (`min_delta_ticks = 0xF`,
@@ -325,6 +340,43 @@ pub fn x2apic_active() -> bool {
     X2APIC_ACTIVE.load(core::sync::atomic::Ordering::Acquire)
 }
 
+/// Park every LVT entry this kernel does not route at bring-up —
+/// CMCI, Thermal, Performance Counter, LINT0, LINT1 — plus the timer
+/// (until `start_timer` arms it), and clear TPR (#4268).
+///
+/// LVT programming survives a kexec handoff: the source kernel (Linux,
+/// an earlier NARF, or firmware) may leave LINT0 as ExtINT, LINT1 as
+/// NMI, or Thermal/PMC/CMCI naming its own vectors, and re-enabling
+/// x2APIC on an already-x2APIC CPU does not clear them. The xAPIC path
+/// has always masked every LVT ([`init_lapic_xapic`]); the x2APIC path
+/// masked only the timer, on the assumption that enabling x2APIC
+/// zeroes the rest — true of QEMU's emulation, not of a handoff where
+/// x2APIC was already live. Masking is source-agnostic: it assumes
+/// nothing about how well the source kernel quiesced, which is what
+/// makes it correct for Linux→NARF and NARF→NARF alike. Owners
+/// reprogram their entry whole when they route it (PMI via
+/// `program_current_lvt_pc*`).
+///
+/// Writes go through `wrmsr_or_gp`: an LVT entry the CPU does not
+/// implement (CMCI without CPUID CMCI) faults instead of parking.
+///
+/// # Safety
+/// x2APIC must be live on this CPU; interrupts disabled.
+unsafe fn park_inherited_lvt_x2apic() {
+    use narf_arch::x86_64::msr::wrmsr_or_gp;
+    for msr in [
+        APIC_LVT_TIMER_MSR,
+        APIC_LVT_CMCI_MSR,
+        APIC_LVT_THERMAL_MSR,
+        APIC_LVT_PERF_MSR,
+        APIC_LVT_LINT0_MSR,
+        APIC_LVT_LINT1_MSR,
+    ] {
+        let _ = wrmsr_or_gp(msr, LVT_MASKED);
+    }
+    let _ = wrmsr_or_gp(APIC_TPR_MSR, 0);
+}
+
 /// Initialise the BSP's LAPIC in x2APIC mode (no timer yet).
 ///
 /// Also masks both legacy 8259 PICs so their IRQs can't land on our
@@ -424,8 +476,10 @@ pub unsafe fn init_bsp() {
             APIC_SIVR_MSR,
             SIVR_ENABLE | (super::super::VECTOR_SPURIOUS as u64),
         );
-        // Mask the timer explicitly until `start_timer` is called.
-        wrmsr(APIC_LVT_TIMER_MSR, LVT_MASKED);
+        // Park every inherited LVT entry (timer included, until
+        // `start_timer` arms it) and clear TPR: a kexec source
+        // kernel's LVT vectors must not deliver into this kernel.
+        park_inherited_lvt_x2apic();
         // LVT Error: program vector + unmask. The handler reads
         // ESR for diagnostics. Spec: Intel SDM Vol 3 §10.5.1.
         wrmsr(APIC_LVT_ERROR_MSR, super::super::VECTOR_APIC_ERROR as u64);
@@ -461,9 +515,10 @@ fn calibrate_boot_lapic_timer(feats: &narf_arch::x86_64::Features) {
 /// installed handlers for. The first `sti` after this routine
 /// would then deliver those stale-vector IRQs and trigger a
 /// cascading #DF when the trap path tries to dispatch them. The
-/// x2APIC path doesn't trip because QEMU's x2APIC emulation
-/// implicitly zeroes the LVTs on x2APIC-enable; xAPIC + TCG does
-/// not, so the masks have to be programmed explicitly.
+/// x2APIC path parks the same entries explicitly
+/// ([`park_inherited_lvt_x2apic`]): enabling x2APIC zeroes the LVTs
+/// only in QEMU's emulation, not on a kexec handoff where the source
+/// kernel already had x2APIC live with its own vectors programmed.
 ///
 /// LVT register offsets (Intel SDM Vol 3 §10.5.1, AMD APM Vol 2
 /// §16.4.6 — layout identical):
@@ -480,6 +535,8 @@ fn calibrate_boot_lapic_timer(feats: &narf_arch::x86_64::Features) {
 /// - APIC_BASE.EN must already be set.
 unsafe fn init_lapic_xapic() {
     let sivr = lapic_reg(0x0F0);
+    let tpr = lapic_reg(0x080);
+    let lvt_cmci = lapic_reg(0x2F0);
     let lvt_timer = lapic_reg(0x320);
     let lvt_thermal = lapic_reg(0x330);
     let lvt_perf = lapic_reg(0x340);
@@ -499,6 +556,9 @@ unsafe fn init_lapic_xapic() {
         // `start_timer` arms it; the others stay masked for the
         // lifetime of the boot (NARF doesn't route LINT / PMC /
         // thermal yet).
+        // An inherited nonzero TPR would block low-priority vectors.
+        core::ptr::write_volatile(tpr, 0);
+        core::ptr::write_volatile(lvt_cmci, LVT_MASKED as u32);
         core::ptr::write_volatile(lvt_timer, LVT_MASKED as u32);
         core::ptr::write_volatile(lvt_thermal, LVT_MASKED as u32);
         core::ptr::write_volatile(lvt_perf, LVT_MASKED as u32);
@@ -1000,6 +1060,30 @@ pub fn send_fixed_ipi_cpu(cpu: usize, vector: u8) {
     send_fixed_ipi_icr(cpu, vector);
 }
 
+/// Send `vector` to this CPU and wait until it is pending here, so that the
+/// next instruction with interrupts enabled is preceded by it. An ICR write
+/// alone does not promise that: the IPI may arrive some instructions later.
+///
+/// Call it with interrupts disabled, or the interrupt is taken in here. Returns
+/// false if it did not show up as pending.
+pub fn raise_on_self(vector: u8) -> bool {
+    send_fixed_ipi_icr(narf_lib::percpu::current_cpu(), vector);
+    let register = LAPIC_IRR + u64::from(vector / 32) * 0x10;
+    for _ in 0..SELF_IPI_SPINS {
+        // SAFETY: this CPU's LAPIC is enabled, as for the send above, and the
+        // IRR is one of its readable registers in both modes.
+        if unsafe { timer_read(register) } & (1 << (vector % 32)) != 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// How often [`raise_on_self`] looks. The IPI is local and takes well under a
+/// microsecond.
+const SELF_IPI_SPINS: u32 = 10_000;
+
 /// Global singleton for registration with the clockevent registry.
 pub static LAPIC_CLOCKEVENT: LapicClockEvent = LapicClockEvent;
 
@@ -1085,6 +1169,30 @@ pub unsafe fn self_ipi(vector: u8) {
         // SAFETY: LAPIC MMIO reached via `lapic_reg`; high half irrelevant
         // for self-shorthand but Intel mandates writing it first.
         unsafe { xapic_icr_send(0, icr_low) };
+    }
+}
+
+/// [`self_ipi`] from NMI context, to hand work to a maskable vector (Linux
+/// `irq_work`). The x2APIC Self-IPI MSR is one write. The xAPIC ICR is two,
+/// and the NMI may have landed between an interrupted sender's high and low
+/// writes, so this leaves the high half (ignored by the self shorthand) alone
+/// and writes only the low half once the ICR is idle.
+///
+/// # Safety
+/// `init_bsp` must have run.
+pub unsafe fn self_ipi_from_nmi(vector: u8) {
+    if X2APIC_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
+        // SAFETY: MSR 0x83F is the x2APIC Self-IPI register.
+        unsafe { wrmsr(0x83F, vector as u64) };
+    } else {
+        let lo_reg = lapic_reg(0x300);
+        let icr_low: u32 = (vector as u32) | (1 << 14) | (1 << 18);
+        // SAFETY: LAPIC MMIO reached via `lapic_reg`; the low-half write is
+        // the architectural trigger of a self-shorthand IPI.
+        unsafe {
+            wait_icr_idle(lo_reg);
+            core::ptr::write_volatile(lo_reg, icr_low);
+        }
     }
 }
 
@@ -1331,6 +1439,33 @@ pub unsafe fn program_current_lvt_pc(vector: u8, masked: bool) -> bool {
     }
 }
 
+/// [`program_current_lvt_pc`] with NMI delivery (`APIC_DM_NMI`, as Linux's
+/// perf programs LVT-PC). The PMI then samples code running with interrupts
+/// masked, which a fixed vector can only report once they are unmasked.
+/// Lock-free and NMI-safe: the PMI handler re-arms the entry with it, since
+/// the APIC masks LVT-PC on every delivery.
+///
+/// # Safety
+/// As [`program_current_lvt_pc`].
+pub unsafe fn program_current_lvt_pc_nmi(masked: bool) -> bool {
+    if x2apic_active() {
+        const APIC_LVT_PC_MSR: u32 = 0x834;
+        const APIC_DM_NMI: u64 = 0x400;
+        let value = APIC_DM_NMI | if masked { LVT_MASKED } else { 0 };
+        // SAFETY: bring-up confirmed x2APIC, so this CPU has the LVT-PC MSR.
+        unsafe { wrmsr(APIC_LVT_PC_MSR, value) };
+        true
+    } else {
+        let mapped_base = LAPIC_VA.load(Ordering::Acquire);
+        if mapped_base == 0 {
+            return false;
+        }
+        // SAFETY: as `program_xapic_lvt_pc`; NMI delivery ignores the vector.
+        unsafe { narf_arch::x86_64::pmi::program_lvt_pc(mapped_base, 0, true, masked) };
+        true
+    }
+}
+
 unsafe fn program_xapic_lvt_pc(mapped_base: usize, vector: u8, masked: bool) -> bool {
     if mapped_base == 0 {
         return false;
@@ -1530,7 +1665,9 @@ pub unsafe fn init_ap() {
             APIC_SIVR_MSR,
             SIVR_ENABLE | (super::super::VECTOR_SPURIOUS as u64),
         );
-        wrmsr(APIC_LVT_TIMER_MSR, LVT_MASKED);
+        // Park this AP's inherited LVT entries + TPR, as on the BSP:
+        // the source kernel ran its own vectors on this CPU too.
+        park_inherited_lvt_x2apic();
         // LVT Error: per-CPU; APs need this independently of
         // BSP since LVT MSRs are not shared.
         wrmsr(APIC_LVT_ERROR_MSR, super::super::VECTOR_APIC_ERROR as u64);

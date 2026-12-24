@@ -22,10 +22,16 @@
 //! always budgets for a graphics plane (`number_of_cursors` = 1), progressive
 //! scan, packed linear RGB, scaled through the 4:4:4 RGB DSCL path (one ratio
 //! and tap pair, no chroma); ODM 2:1 where mode support needs it (never 4:1),
-//! DSC as an input (slices and compressed bpp), no MPC combine (Linux's
-//! `MPC_SPLIT_AVOID`), and OTGs never synchronized (`disable_timing_sync`).
-//! Every plane shares one DISPCLK, one DPPCLK DFS step, the return bandwidth,
-//! the VStartup search and one watermark set; each pipe gets its own DLG/TTU.
+//! DSC as an input (slices and compressed bpp), no MPC combine (DCN30's
+//! `MPC_SPLIT_DYNAMIC` may split a plane to stay at a lower state; here the
+//! voltage-level search moves up to the lowest state one pipe per plane
+//! supports, as `MPC_SPLIT_AVOID` would), and OTGs never synchronized
+//! (`disable_timing_sync`). The bounding box is `dcn30_update_bw_bounding_box`'s
+//! ([`States`]); the plan is the lowest state `dcn30_internal_validate_bw`
+//! accepts ([`plan_joint_lowest`]), with `dcn30_fpu_calculate_wm_and_dlg`'s
+//! watermark sets A–D. Every plane shares one DISPCLK, one DPPCLK DFS step,
+//! the return bandwidth, the VStartup search and the watermark sets; each
+//! pipe gets its own DLG/TTU.
 //! With GPUVM disabled `CalculateVMAndRowBytes` returns zero page-table and
 //! meta bytes, so `CalculatePrefetchSchedule`'s bandwidth cases 1 and 3 can
 //! never be selected (they need row bytes at least the row trip time); only
@@ -138,6 +144,20 @@ const ROUND_TRIP_PING_LATENCY_DCFCLK_CYCLES: i64 = 191;
 /// `dram_clock_change_latency_us`, the WM_A p-state latency.
 // linux: n/a (dcn30_fpu.c dcn3_0_soc.dram_clock_change_latency_us)
 pub const DRAM_CLOCK_CHANGE_LATENCY_US: i64 = 404;
+/// `dcn3_fpu_build_wm_range_table`'s `dummy_pstate_table`: the set C
+/// p-state latency (µs) by DRAM speed (MT/s).
+// linux: n/a (dcn30_fpu.c dcn3_fpu_build_wm_range_table dummy_pstate_table[0..3])
+const DUMMY_PSTATE: [(u32, i64); 4] = [(1600, 38), (8000, 9), (10000, 8), (16000, 5)];
+/// `dcn30_fpu_calculate_wm_and_dlg`'s `min_dram_speed_mts_margin`.
+// linux: n/a (literal 160 in dcn30_fpu.c dcn30_fpu_calculate_wm_and_dlg)
+const DUMMY_PSTATE_MARGIN_MTS: u32 = 160;
+/// `dcn30_update_bw_bounding_box`'s `dcfclk_sta_targets` (MHz).
+// linux: n/a (dcn30_resource.c dcn30_update_bw_bounding_box dcfclk_sta_targets)
+const DCFCLK_STA_TARGETS_MHZ: [u32; 4] = [694, 875, 1000, 1200];
+/// The bounding-box states a board can produce: the STA targets plus the
+/// top DCFCLK, and one per UCLK DPM level the DAL table holds.
+// linux: n/a (NARF bound; Linux clock_limits holds DC__VOLTAGE_STATES = 40)
+pub const MAX_STATES: usize = 24;
 /// `max_avg_sdp_bw_use_normal_percent` and `max_avg_dram_bw_use_normal_percent`.
 const MAX_AVG_SDP_PERCENT: i64 = 60;
 const MAX_AVG_DRAM_PERCENT: i64 = 40;
@@ -172,9 +192,13 @@ pub struct Soc {
     pub dentist_vco_khz: u32,
     pub dchub_refclk_khz: u32,
 }
-/// `dcn3_0_soc.min_dcfclk`: `dcn30_fpu_calculate_wm_and_dlg` plans with at
-/// least this DCFCLK whatever the state, so a board whose top DCFCLK is lower
-/// would get watermarks for a clock it cannot run; such a board is refused.
+/// `dcn3_0_soc.min_dcfclk`: `dcn30_fpu_calculate_wm_and_dlg` runs the
+/// watermark and DLG calculation with at least this DCFCLK whatever the
+/// state (a lower state's own DCFCLK decides mode support), and
+/// `dcn3_update_clocks` then holds DCEFCLK at it. A board whose top DCFCLK is
+/// lower would get watermarks for a clock it cannot run; such a board is
+/// refused.
+// linux: n/a (dcn30_fpu.c dcn3_0_soc.min_dcfclk = 500.0)
 const MIN_DCFCLK_KHZ: u32 = 500_000;
 
 impl Soc {
@@ -227,7 +251,7 @@ impl Soc {
     }
     fn valid(&self) -> bool {
         matches!(self.dcn_revision, 0 | 2 | 3)
-            && self.dcfclk_khz >= MIN_DCFCLK_KHZ
+            && self.dcfclk_khz > 0
             && self.fabric_khz > 0
             && self.socclk_khz > 0
             && self.dram_speed_mts > 0
@@ -268,29 +292,183 @@ impl Soc {
             dentist_vco_khz: levels.vco_khz,
             dchub_refclk_khz,
         };
-        if !soc.valid() {
+        if !soc.valid() || soc.dcfclk_khz < MIN_DCFCLK_KHZ {
             return Err(Error::Invalid);
         }
         Ok(soc)
     }
-    /// The bounding-box states up to this (top) one, one per UCLK DPM
-    /// level ascending, as `dcn30_fpu_update_bw_bounding_box` lists them.
-    /// Deviation: Linux pairs each UCLK with the DCFCLK/FCLK that just
-    /// carries its bandwidth (`dcn_bw_get_optimal_dcfclk_fclk_for_uclk`);
-    /// here every state keeps the top DCFCLK, so only the memory floor drops.
-    pub fn states(&self, memory_mhz: &[u16]) -> Vec<Soc> {
-        let mut states: Vec<Soc> = memory_mhz
-            .iter()
-            .map(|&mhz| u32::from(mhz) * 16)
-            .filter(|&mts| mts > 0 && mts < self.dram_speed_mts)
-            .map(|dram_speed_mts| Soc {
-                dram_speed_mts,
-                ..*self
-            })
-            .collect();
-        states.dedup_by_key(|s| s.dram_speed_mts);
-        states.push(*self);
-        states
+}
+
+/// The DCN30 bounding box: `dcn3_0_soc.clock_limits`, ascending. Each state
+/// is the board's top state with its own DCFCLK (also the fabric clock) and
+/// DRAM speed; the display, DPP and PHY ceilings are the board's in every
+/// state, as `dcn30_fpu_update_bw_bounding_box` fills them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct States {
+    /// The board: top DCFCLK, and the last UCLK level's `memclk * 16`
+    /// (`clk_table.entries[num_entries - 1]`, what `dcn3_update_clocks`
+    /// pins UCLK to without p-state support).
+    board: Soc,
+    /// `(dcfclk_khz, dram_speed_mts)` per state.
+    clocks: [(u32, u32); MAX_STATES],
+    count: u8,
+}
+impl States {
+    /// One state, the board itself (a bounding box Linux has no UCLK table
+    /// for, and the planning tests).
+    pub fn single(board: Soc) -> Self {
+        let mut clocks = [(0, 0); MAX_STATES];
+        clocks[0] = (board.dcfclk_khz, board.dram_speed_mts);
+        Self {
+            board,
+            clocks,
+            count: 1,
+        }
+    }
+    /// The bounding box for the running board: `dcn30_update_bw_bounding_box`
+    /// over the DAL DPM table for DCN 3.0. DCN 3.0.2 and 3.0.3 build theirs
+    /// from VBIOS bounding-box data (`dcn302/303_fpu_update_bw_bounding_box`),
+    /// which is not modelled: they keep the one top state.
+    pub fn for_board(board: Soc, levels: &crate::amdgpu_dcn30_clk::Levels) -> Result<Self, Error> {
+        use crate::amdgpu_dcn30_clk::Clock;
+        if board.dcn_revision != 0 {
+            return Ok(Self::single(board));
+        }
+        Self::bounding_box(
+            board,
+            levels.range(Clock::Dcf).mhz(),
+            levels.range(Clock::Memory).mhz(),
+        )
+    }
+    /// `dcn30_update_bw_bounding_box` for `board` from the DAL table's
+    /// DCEFCLK levels (`clk_table.entries[i].dcfclk_mhz`) and UCLK levels
+    /// (`entries[i].memclk_mhz`, ascending): each DCFCLK STA target paired
+    /// with the lowest UCLK whose bandwidth needs more DCFCLK than it, merged
+    /// with each UCLK at the DCFCLK that just carries its bandwidth, up to
+    /// the board's top DCFCLK.
+    pub fn bounding_box(board: Soc, dcfclk_mhz: &[u16], memclk_mhz: &[u16]) -> Result<Self, Error> {
+        if !board.valid()
+            || board.dcfclk_khz < MIN_DCFCLK_KHZ
+            || memclk_mhz.first().is_none_or(|&m| m == 0)
+            || memclk_mhz.len() > MAX_STATES
+        {
+            return Err(Error::Invalid);
+        }
+        let max_dcfclk = dcfclk_mhz.iter().map(|&m| u32::from(m)).max().unwrap_or(0);
+        let min_dcfclk = dcfclk_mhz.first().map_or(0, |&m| u32::from(m));
+        if max_dcfclk == 0 {
+            return Err(Error::Invalid);
+        }
+        // The STA targets: the top DCFCLK appended above them, or the first
+        // target above it capped to it and the rest dropped.
+        let mut targets = [0u32; DCFCLK_STA_TARGETS_MHZ.len() + 1];
+        targets[..DCFCLK_STA_TARGETS_MHZ.len()].copy_from_slice(&DCFCLK_STA_TARGETS_MHZ);
+        let mut num_targets = DCFCLK_STA_TARGETS_MHZ.len();
+        let last = targets[num_targets - 1];
+        if max_dcfclk > last {
+            targets[num_targets] = max_dcfclk;
+            num_targets += 1;
+        } else if max_dcfclk < last {
+            let mut i = 0;
+            while i < num_targets {
+                if targets[i] > max_dcfclk {
+                    targets[i] = max_dcfclk;
+                    break;
+                }
+                i += 1;
+            }
+            num_targets = i + 1;
+        }
+        let targets = &targets[..num_targets];
+        // dcn30_fpu_get_optimal_dcfclk_fclk_for_uclk: the DCFCLK whose
+        // return bus (60% of 64 bytes per clock) carries 40% of the UCLK's
+        // DRAM bandwidth, at least the lowest DCFCLK level. Exact rational
+        // here; Linux's doubles can truncate an exact quotient one lower.
+        let uclk_mts = |j: usize| u32::from(memclk_mhz[j]) * 16;
+        let mut optimal = [0u32; MAX_STATES];
+        for (j, o) in optimal.iter_mut().enumerate().take(memclk_mhz.len()) {
+            let bytes = u64::from(uclk_mts(j))
+                * u64::from(board.channels)
+                * u64::from(board.channel_width_bytes)
+                * MAX_AVG_DRAM_PERCENT as u64;
+            let per_dcfclk = RETURN_BUS_WIDTH_BYTES as u64 * MAX_AVG_SDP_PERCENT as u64;
+            *o = ((bytes / per_dcfclk) as u32).max(min_dcfclk);
+        }
+        let optimal = &optimal[..memclk_mhz.len()];
+        // Each STA target's UCLK: the first whose optimal DCFCLK exceeds it,
+        // else the top UCLK.
+        let mut target_uclk = [0u32; DCFCLK_STA_TARGETS_MHZ.len() + 1];
+        for (t, u) in targets.iter().zip(target_uclk.iter_mut()) {
+            *u = optimal
+                .iter()
+                .position(|&o| *t < o)
+                .map_or(uclk_mts(memclk_mhz.len() - 1), uclk_mts);
+        }
+        let mut clocks = [(0u32, 0u32); MAX_STATES];
+        let mut n = 0;
+        let (mut i, mut j) = (0, 0);
+        while i < targets.len() && j < optimal.len() && n < MAX_STATES {
+            if targets[i] < optimal[j] {
+                clocks[n] = (targets[i] * 1000, target_uclk[i]);
+                n += 1;
+                i += 1;
+            } else if optimal[j] <= max_dcfclk {
+                clocks[n] = (optimal[j] * 1000, uclk_mts(j));
+                n += 1;
+                j += 1;
+            } else {
+                j = optimal.len();
+            }
+        }
+        while i < targets.len() && n < MAX_STATES {
+            clocks[n] = (targets[i] * 1000, target_uclk[i]);
+            n += 1;
+            i += 1;
+        }
+        while j < optimal.len() && n < MAX_STATES && optimal[j] <= max_dcfclk {
+            clocks[n] = (optimal[j] * 1000, uclk_mts(j));
+            n += 1;
+            j += 1;
+        }
+        let states = Self {
+            board,
+            clocks,
+            count: n as u8,
+        };
+        if n == 0 || (0..n).any(|k| states.state(k).is_none_or(|s| !s.valid())) {
+            return Err(Error::Invalid);
+        }
+        Ok(states)
+    }
+    pub fn len(&self) -> usize {
+        usize::from(self.count)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+    /// State `i` (`clock_limits[i]`): its DCFCLK is also its fabric clock.
+    pub fn state(&self, i: usize) -> Option<Soc> {
+        let &(dcfclk_khz, dram_speed_mts) = self.clocks[..self.len()].get(i)?;
+        Some(Soc {
+            dcfclk_khz,
+            fabric_khz: dcfclk_khz,
+            dram_speed_mts,
+            ..self.board
+        })
+    }
+    /// The top state, which mode-only validation checks
+    /// (`validate_max_state`).
+    pub fn top(&self) -> Soc {
+        self.state(self.len().saturating_sub(1))
+            .unwrap_or(self.board)
+    }
+    /// `clk_table.entries[num_entries - 1].memclk_mhz * 16`.
+    pub fn max_dram_speed_mts(&self) -> u32 {
+        self.board.dram_speed_mts
+    }
+    /// The top UCLK level, kHz: the hard minimum without p-state support.
+    pub fn max_memclk_khz(&self) -> u32 {
+        self.board.dram_speed_mts / 16 * 1000
     }
 }
 
@@ -306,6 +484,44 @@ pub struct WatermarkSet {
     /// `frac_urg_bw_nom` / `frac_urg_bw_flip`, thousandths.
     pub frac_urg_bw_nom: u32,
     pub frac_urg_bw_flip: u32,
+}
+
+/// `struct dcn_watermark_set`: HUBBUB sets A–D as
+/// `dcn30_fpu_calculate_wm_and_dlg` fills them. B carries set A's latencies
+/// (WM_B is not valid on DCN30), C the dummy p-state latency, A the 404 µs
+/// p-state latency (C's values with no p-state watermark when the DRAM
+/// clock change is unsupported), and D is A until MALL is enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WatermarkSets {
+    pub a: WatermarkSet,
+    pub b: WatermarkSet,
+    pub c: WatermarkSet,
+    pub d: WatermarkSet,
+}
+impl WatermarkSets {
+    /// One set in all four slots.
+    pub const fn same(set: WatermarkSet) -> Self {
+        Self {
+            a: set,
+            b: set,
+            c: set,
+            d: set,
+        }
+    }
+    /// A, B, C, D, in register order.
+    pub const fn sets(&self) -> [WatermarkSet; 4] {
+        [self.a, self.b, self.c, self.d]
+    }
+    /// The set `index` (0 = A).
+    pub fn set_mut(&mut self, index: usize) -> Option<&mut WatermarkSet> {
+        match index {
+            0 => Some(&mut self.a),
+            1 => Some(&mut self.b),
+            2 => Some(&mut self.c),
+            3 => Some(&mut self.d),
+            _ => None,
+        }
+    }
 }
 
 /// Whether the DRAM may switch p-state in this configuration.
@@ -327,13 +543,34 @@ pub struct Plan {
     pub watermarks: Watermarks,
     pub prefetch: Prefetch,
     pub registers: Registers,
-    pub hubbub: WatermarkSet,
+    pub hubbub: WatermarkSets,
     pub dram_clock_change: DramClockChange,
+    /// `dramclk_khz` (`DRAMSpeed * 1000 / 16`): the planned state's UCLK.
+    pub dramclk_khz: u32,
     /// Fraction of the urgent return bandwidth this plane needs, thousandths.
     pub urgent_bandwidth_thousandths: u32,
     /// `DCN_CUR0_TTU_CNTL0/1` for the budgeted cursor (`calculate_ttu_cursor`),
     /// or `None` without one.
     pub cursor: Option<CursorTtu>,
+}
+impl Plan {
+    /// The context clocks `dcn3_update_clocks` applies for this plan
+    /// (`dcn20_calculate_dlg_params`).
+    pub fn dc_clocks(&self) -> crate::amdgpu_dcn30_clk::DcClocks {
+        dc_clocks(&self.clocks, self.dramclk_khz, self.dram_clock_change)
+    }
+}
+fn dc_clocks(
+    clocks: &ClockState,
+    dramclk_khz: u32,
+    change: DramClockChange,
+) -> crate::amdgpu_dcn30_clk::DcClocks {
+    crate::amdgpu_dcn30_clk::DcClocks {
+        dcfclk_khz: clocks.dcfclk_khz,
+        dcfclk_deep_sleep_khz: clocks.deep_sleep_dcfclk_khz,
+        dramclk_khz,
+        p_state_change_support: change != DramClockChange::Unsupported,
+    }
 }
 /// The cursor's request pacing, as `dml30_rq_dlg_get_dlg_reg` fills
 /// `refcyc_per_req_delivery_{pre_,}cur0`, `qos_level_fixed_cur0` and
@@ -565,17 +802,27 @@ pub struct JointPlan {
     /// The prefetch mode Linux's validation settles on: 0, or 1 when mode 0
     /// fails or leaves the DRAM clock change unsupported.
     pub prefetch_mode: u8,
-    /// DISPCLK, the highest plane DPPCLK and deep-sleep DCFCLK; DCFCLK,
-    /// FCLK and SOCCLK are the top state's.
+    /// DISPCLK, the highest plane DPPCLK and deep-sleep DCFCLK; DCFCLK is
+    /// the watermark calculation's (the state's, at least `min_dcfclk`),
+    /// FCLK the state's, SOCCLK the board's.
     pub clocks: ClockState,
+    /// The calculation set A (or, without DRAM clock change support, set C)
+    /// ran: its latencies and bandwidth.
     pub watermarks: Watermarks,
-    pub hubbub: WatermarkSet,
+    pub hubbub: WatermarkSets,
+    /// Mode support's `DRAMClockChangeSupport` at the chosen state.
     pub dram_clock_change: DramClockChange,
+    /// `dramclk_khz` (`DRAMSpeed * 1000 / 16`): the chosen state's UCLK.
+    pub dramclk_khz: u32,
     pub urgent_bandwidth_thousandths: u32,
     /// In the order the streams were given.
     pub planes: Vec<PlanePlan>,
 }
 impl JointPlan {
+    /// The context clocks `dcn3_update_clocks` applies for this plan.
+    pub fn dc_clocks(&self) -> crate::amdgpu_dcn30_clk::DcClocks {
+        dc_clocks(&self.clocks, self.dramclk_khz, self.dram_clock_change)
+    }
     /// HUBP/DPP pipes the configuration occupies.
     pub fn pipes(&self) -> u32 {
         self.planes.iter().map(|p| p.odm.pipes()).sum()
@@ -775,9 +1022,8 @@ struct PlaneCalc {
     cursor_burst: Fx,
 }
 
-/// `CalculateTWait`.
-fn t_wait(mode: u8, urgent: Fx, sr: Fx) -> Fx {
-    let pstate = Fx::int(DRAM_CLOCK_CHANGE_LATENCY_US);
+/// `CalculateTWait` with the soc's `dram_clock_change_latency_us`.
+fn t_wait(mode: u8, urgent: Fx, sr: Fx, pstate: Fx) -> Fx {
     match mode {
         0 => pstate.plus(urgent).max(sr.max(urgent)),
         1 => sr.max(urgent),
@@ -918,48 +1164,48 @@ fn per_pipe(clock: Fx, pipes: u32) -> Fx {
     }
 }
 
-/// Mode support plus the performance calculation for one plane. Fails before
-/// any hardware is touched when the board cannot carry the mode.
+/// Mode support plus the performance calculation for one plane on one
+/// state ([`plan_stream`]). Fails before any hardware is touched when the
+/// board cannot carry the mode.
 pub fn plan(config: &Config, soc: &Soc) -> Result<Plan, Error> {
     plan_stream(&Stream::tmds(*config), soc)
 }
 
+/// Mode-only validation of `config` at `soc`, the top state ([`States::top`]),
+/// as `dm_validate_stream_and_context` checks the modes a sink offers:
+/// `dcn30_internal_validate_bw` without `DC_VALIDATE_MODE_AND_PROGRAMMING`
+/// runs only its second search, at the top state (`validate_max_state`)
+/// with prefetch mode 1 (`dm_allow_self_refresh`). The ODM mode support
+/// chose for it.
+pub fn validate_mode(config: &Config, soc: &Soc) -> Result<Odm, Error> {
+    let joint = joint(
+        &[Stream::tmds(*config)],
+        soc,
+        soc.dcfclk_khz,
+        1,
+        Fx::int(DRAM_CLOCK_CHANGE_LATENCY_US),
+    )?;
+    Ok(joint.planes.first().ok_or(Error::Invalid)?.odm)
+}
+
 /// [`plan`] for one stream whose plane may be positioned or scaled
-/// (`Stream::scale`), on one pipe.
+/// (`Stream::scale`), on one pipe, at the one state `soc`.
 pub fn plan_stream(stream: &Stream, soc: &Soc) -> Result<Plan, Error> {
-    let joint = plan_joint(core::slice::from_ref(stream), soc)?;
+    plan_stream_lowest(stream, &States::single(*soc)).map(|(_, plan)| plan)
+}
+
+/// [`plan_stream`] at the lowest of `states` the voltage-level search of
+/// `dcn30_internal_validate_bw` accepts, and that state's index.
+pub fn plan_stream_lowest(stream: &Stream, states: &States) -> Result<(usize, Plan), Error> {
+    let (state, joint) = plan_joint_lowest(core::slice::from_ref(stream), states)?;
     let plane = joint.planes.first().ok_or(Error::Invalid)?;
     let pipe = plane.pipes[0].ok_or(Error::Invalid)?;
     if plane.odm != Odm::None {
         // The single-stream callers drive one pipe.
         return Err(Error::Unsupported);
     }
-    Ok(Plan {
-        prefetch_mode: joint.prefetch_mode,
-        geometry: plane.geometry,
-        clocks: joint.clocks,
-        watermarks: joint.watermarks,
-        prefetch: plane.prefetch,
-        registers: pipe.registers,
-        hubbub: joint.hubbub,
-        dram_clock_change: joint.dram_clock_change,
-        urgent_bandwidth_thousandths: joint.urgent_bandwidth_thousandths,
-        cursor: pipe.cursor,
-    })
-}
-
-/// One stream's plan on at least `odm`'s pipes: [`plan`]'s first-pipe
-/// view, and the plane with every ODM slice for the caller that drives
-/// them.
-pub fn plan_odm(config: &Config, soc: &Soc, odm: Odm) -> Result<(Plan, PlanePlan), Error> {
-    let stream = Stream {
-        odm,
-        ..Stream::tmds(*config)
-    };
-    let joint = plan_joint(&[stream], soc)?;
-    let plane = *joint.planes.first().ok_or(Error::Invalid)?;
-    let pipe = plane.pipes[0].ok_or(Error::Invalid)?;
     Ok((
+        state,
         Plan {
             prefetch_mode: joint.prefetch_mode,
             geometry: plane.geometry,
@@ -969,6 +1215,45 @@ pub fn plan_odm(config: &Config, soc: &Soc, odm: Odm) -> Result<(Plan, PlanePlan
             registers: pipe.registers,
             hubbub: joint.hubbub,
             dram_clock_change: joint.dram_clock_change,
+            dramclk_khz: joint.dramclk_khz,
+            urgent_bandwidth_thousandths: joint.urgent_bandwidth_thousandths,
+            cursor: pipe.cursor,
+        },
+    ))
+}
+
+/// One stream's plan on at least `odm`'s pipes at the one state `soc`:
+/// [`plan`]'s first-pipe view, and the plane with every ODM slice for the
+/// caller that drives them.
+pub fn plan_odm(config: &Config, soc: &Soc, odm: Odm) -> Result<(Plan, PlanePlan), Error> {
+    plan_odm_lowest(config, &States::single(*soc), odm).map(|(_, plan, plane)| (plan, plane))
+}
+
+/// [`plan_odm`] at the lowest of `states` the voltage-level search accepts.
+pub fn plan_odm_lowest(
+    config: &Config,
+    states: &States,
+    odm: Odm,
+) -> Result<(usize, Plan, PlanePlan), Error> {
+    let stream = Stream {
+        odm,
+        ..Stream::tmds(*config)
+    };
+    let (state, joint) = plan_joint_lowest(&[stream], states)?;
+    let plane = *joint.planes.first().ok_or(Error::Invalid)?;
+    let pipe = plane.pipes[0].ok_or(Error::Invalid)?;
+    Ok((
+        state,
+        Plan {
+            prefetch_mode: joint.prefetch_mode,
+            geometry: plane.geometry,
+            clocks: joint.clocks,
+            watermarks: joint.watermarks,
+            prefetch: plane.prefetch,
+            registers: pipe.registers,
+            hubbub: joint.hubbub,
+            dram_clock_change: joint.dram_clock_change,
+            dramclk_khz: joint.dramclk_khz,
             urgent_bandwidth_thousandths: joint.urgent_bandwidth_thousandths,
             cursor: pipe.cursor,
         },
@@ -976,28 +1261,141 @@ pub fn plan_odm(config: &Config, soc: &Soc, odm: Odm) -> Result<(Plan, PlanePlan
     ))
 }
 
-/// The voltage-level search of `dcn30_internal_validate_bw`
-/// (`dcn20_validate_apply_pipe_split_flags` aside): the lowest of `states`
-/// (ascending, as [`Soc::states`] lists them) whose joint plan is
-/// supported, and that plan. Its UCLK is the admission's memory floor.
-pub fn plan_joint_lowest(streams: &[Stream], states: &[Soc]) -> Result<(usize, JointPlan), Error> {
+/// The voltage-level search of `dcn30_internal_validate_bw` for
+/// `DC_VALIDATE_MODE_AND_PROGRAMMING` (`dcn20_validate_apply_pipe_split_flags`
+/// aside: no MPC combine), then `dcn30_fpu_calculate_wm_and_dlg` at the
+/// state found. "DML favors voltage over p-state, but we're more interested
+/// in supporting p-state over voltage": the prefetch mode is first capped
+/// at 0 (`dm_allow_self_refresh_and_mclk_switch`) and the lowest state
+/// whose mode support passes is taken (`dml_get_voltage_level`); when none
+/// does, or that state leaves the DRAM clock change unsupported, the search
+/// runs again over every state with prefetch mode 1
+/// (`dm_allow_self_refresh`). Mode support runs at each state's own DCFCLK
+/// (`DCFCLKState`); the plan's watermarks and DLG at least `min_dcfclk`.
+pub fn plan_joint_lowest(streams: &[Stream], states: &States) -> Result<(usize, JointPlan), Error> {
+    let wm_a = Fx::int(DRAM_CLOCK_CHANGE_LATENCY_US);
     let mut last = Error::Unsupported;
-    for (i, soc) in states.iter().enumerate() {
-        match plan_joint(streams, soc) {
-            Ok(plan) => return Ok((i, plan)),
+    let mut first = None;
+    for i in 0..states.len() {
+        let soc = states.state(i).ok_or(Error::Invalid)?;
+        match joint(streams, &soc, soc.dcfclk_khz, 0, wm_a) {
+            Ok(support) => {
+                first = Some((i, soc, support.dram_clock_change));
+                break;
+            }
+            Err(e) => last = e,
+        }
+    }
+    if let Some((i, soc, change)) = first {
+        if change != DramClockChange::Unsupported {
+            return program(streams, &soc, states, 0, change).map(|plan| (i, plan));
+        }
+    }
+    for i in 0..states.len() {
+        let soc = states.state(i).ok_or(Error::Invalid)?;
+        match joint(streams, &soc, soc.dcfclk_khz, 1, wm_a) {
+            Ok(support) => {
+                return program(streams, &soc, states, 1, support.dram_clock_change)
+                    .map(|plan| (i, plan))
+            }
             Err(e) => last = e,
         }
     }
     Err(last)
 }
 
+/// `dcn30_fpu_calculate_wm_and_dlg` at `soc`, the state mode support chose
+/// with prefetch mode `mode` and `change`: the calculation runs at the
+/// state's DCFCLK raised to `min_dcfclk` (its return bandwidth, fabric and
+/// DRAM clocks stay the state's). Set B with set A's latencies (WM_B is not
+/// valid), set C with the dummy p-state latency for the state's DRAM speed
+/// (the top UCLK's without p-state support; firmware-based vblank stretch
+/// is not used), then set A with the 404 µs latency — or, without p-state
+/// support, set C's values with no p-state watermark. D is A. The DLG
+/// follows the last calculation: A's, or C's without p-state support.
+fn program(
+    streams: &[Stream],
+    soc: &Soc,
+    states: &States,
+    mode: u8,
+    change: DramClockChange,
+) -> Result<JointPlan, Error> {
+    let dcfclk_khz = soc.dcfclk_khz.max(MIN_DCFCLK_KHZ);
+    let pstate_en = change != DramClockChange::Unsupported;
+    let b = joint(
+        streams,
+        soc,
+        dcfclk_khz,
+        mode,
+        Fx::int(DRAM_CLOCK_CHANGE_LATENCY_US),
+    )?;
+    let min_dram_speed_mts = if pstate_en {
+        soc.dram_speed_mts
+    } else {
+        states.max_dram_speed_mts()
+    };
+    let c = joint(
+        streams,
+        soc,
+        dcfclk_khz,
+        mode,
+        Fx::int(dummy_pstate_latency_us(min_dram_speed_mts)),
+    )?;
+    let set_b = b.hubbub.a;
+    let set_c = c.hubbub.a;
+    let mut plan = if pstate_en { b } else { c };
+    let set_a = if pstate_en {
+        set_b
+    } else {
+        WatermarkSet {
+            dram_clock_change: 0,
+            ..set_c
+        }
+    };
+    plan.hubbub = WatermarkSets {
+        a: set_a,
+        b: set_b,
+        c: set_c,
+        d: set_a,
+    };
+    plan.dram_clock_change = change;
+    plan.dramclk_khz = (u64::from(soc.dram_speed_mts) * 1000 / 16) as u32;
+    Ok(plan)
+}
+
+/// Set C's latency: the largest `dummy_pstate_table` entry whose speed is
+/// below `dram_speed_mts` plus the 160 MT/s margin, DPM0's below them all.
+fn dummy_pstate_latency_us(dram_speed_mts: u32) -> i64 {
+    let index = (1..DUMMY_PSTATE.len())
+        .rev()
+        .find(|&i| dram_speed_mts + DUMMY_PSTATE_MARGIN_MTS > DUMMY_PSTATE[i].0)
+        .unwrap_or(0);
+    DUMMY_PSTATE[index].1
+}
+
 /// Joint mode support and the performance calculation for every stream of a
 /// configuration at once, as `dcn30_validate_bandwidth` runs DML30 on the
-/// whole context: ODM per stream, one DISPCLK and DPPCLK DFS step for all,
-/// the summed read bandwidth against the return bandwidth, one VStartup
-/// search across every plane, one urgent/stutter/p-state watermark set, and
-/// each pipe's DLG/TTU registers. Fails before any hardware is touched.
+/// whole context, at the one state `soc` ([`plan_joint_lowest`]).
 pub fn plan_joint(streams: &[Stream], soc: &Soc) -> Result<JointPlan, Error> {
+    plan_joint_lowest(streams, &States::single(*soc)).map(|(_, plan)| plan)
+}
+
+/// One DML30 pass over the configuration at state `soc` with prefetch mode
+/// `mode` and p-state latency `pstate`: ODM per stream, one DISPCLK and
+/// DPPCLK DFS step for all, the summed read bandwidth against the state's
+/// return bandwidth, one VStartup search across every plane, one
+/// urgent/stutter/p-state watermark set (in every slot of `hubbub`), and
+/// each pipe's DLG/TTU registers. `dcfclk_khz` is the DCFCLK the extra
+/// latency runs at: the state's for mode support (`DCFCLKState`), the
+/// watermark calculation's (`clks_cfg.dcfclk_mhz`) for the plan. Fails
+/// before any hardware is touched.
+fn joint(
+    streams: &[Stream],
+    soc: &Soc,
+    dcfclk_khz: u32,
+    mode: u8,
+    pstate: Fx,
+) -> Result<JointPlan, Error> {
     if streams.is_empty() || streams.len() > soc.pipes() {
         return Err(Error::Unsupported);
     }
@@ -1014,10 +1412,16 @@ pub fn plan_joint(streams: &[Stream], soc: &Soc) -> Result<JointPlan, Error> {
     if !soc.valid() || vco_khz == 0 {
         return Err(Error::Invalid);
     }
+    if dcfclk_khz == 0 || mode > 1 {
+        return Err(Error::Invalid);
+    }
     let vco = mhz(vco_khz);
     let downspread = one_plus_hundredths(DOWNSPREAD_HUNDREDTHS);
     let ramp = one_plus_hundredths(DISPCLK_RAMP_MARGIN_HUNDREDTHS);
-    let dcfclk = mhz(soc.dcfclk_khz);
+    // The state's DCFCLK bounds its return bandwidth and reorder buffer;
+    // the extra latency runs at `dcfclk_khz`.
+    let state_dcfclk = mhz(soc.dcfclk_khz);
+    let dcfclk = mhz(dcfclk_khz);
     let fabric = mhz(soc.fabric_khz);
     let max_dispclk = mhz(soc.max_dispclk_khz);
     let max_dispclk_down = dfs_down(max_dispclk, vco);
@@ -1073,7 +1477,7 @@ pub fn plan_joint(streams: &[Stream], soc: &Soc) -> Result<JointPlan, Error> {
 
     // IdealSDPPortBandwidthPerState and ReturnBW (HostVM disabled).
     let ideal = Fx::int(RETURN_BUS_WIDTH_BYTES)
-        .times(dcfclk)
+        .times(state_dcfclk)
         .min(
             Fx::int(soc.dram_speed_mts as i64)
                 .times(Fx::int(soc.channels as i64))
@@ -1090,7 +1494,7 @@ pub fn plan_joint(streams: &[Stream], soc: &Soc) -> Result<JointPlan, Error> {
     // ROBSupport: the reorder buffer outlasts the round trip.
     if Fx::int((ROB_BUFFER_KBYTES - PIXEL_CHUNK_KBYTES) * 1024).over(return_bw)
         <= Fx::int(soc.ping_cycles() + 32)
-            .over(dcfclk)
+            .over(state_dcfclk)
             .plus(reorder.over(return_bw))
     {
         return Err(Error::Unsupported);
@@ -1332,84 +1736,77 @@ pub fn plan_joint(streams: &[Stream], soc: &Soc) -> Result<JointPlan, Error> {
     }
     let maximum_max_v_startup = planes.iter().map(|p| p.max_v_startup).max().unwrap_or(0);
 
-    // dcn30_internal_validate_bw: prefetch mode 0 (self refresh and the DRAM
-    // clock change allowed in vblank); mode 1 when that fails or leaves the
-    // clock change unsupported. Mode 2 is never used. Each mode runs DML's
-    // VStartup search: one VStartupLines for every plane, each capped at
-    // its own MaxVStartupLines, until the configuration fits.
+    // DML's VStartup search at the prefetch mode the voltage-level search
+    // fixed (`MinPrefetchMode` = `MaxPrefetchMode`, as
+    // `CalculateMinAndMaxPrefetchMode` gives for either capped mode): one
+    // VStartupLines for every plane, each capped at its own
+    // MaxVStartupLines, until the configuration fits.
     let mut schedules: Vec<Schedule> = Vec::new();
     schedules
         .try_reserve_exact(planes.len())
         .map_err(|_| Error::Unsupported)?;
-    for mode in 0..=1u8 {
-        let wait = t_wait(mode, urgent_latency, soc.sr_enter_exit());
-        let mut lines = FIRST_VSTARTUP_LINES;
-        loop {
-            schedules.clear();
-            let mut total = Fx::ZERO;
-            let mut fits = true;
-            for p in &planes {
-                let v_startup = lines.min(p.max_v_startup);
-                let Some(s) = schedule(&global, p, v_startup, wait) else {
-                    fits = false;
-                    break;
-                };
-                let pre =
-                    urgent_burst(&p.geometry, p.line_time, urgent_latency, s.v_ratio_prefetch);
-                let cursor_pre = cursor_burst(
-                    p.config.cursors,
-                    p.line_time,
-                    urgent_latency,
-                    s.v_ratio_prefetch,
-                );
-                let (Some(pre), Some(cursor_pre)) = (pre, cursor_pre) else {
-                    fits = false;
-                    break;
-                };
-                // MaxTotalRDBandwidth: active fetch plus cursor, or every
-                // pipe's prefetch plus the cursor at the prefetch VRatio.
-                total = total.plus(
-                    p.read_bandwidth
-                        .times(p.burst)
-                        .plus(
-                            p.cursor_bandwidth
-                                .times(p.scaler.v_ratio)
-                                .times(p.cursor_burst),
-                        )
-                        .max(
-                            Fx::int(p.dpp as i64)
-                                .times(s.required_bandwidth.times(pre))
-                                .plus(
-                                    p.cursor_bandwidth
-                                        .times(s.v_ratio_prefetch)
-                                        .times(cursor_pre),
-                                ),
-                        ),
-                );
-                if s.dst_y_prefetch < Fx::int(2)
-                    || s.v_ratio_prefetch > Fx::int(MAX_VRATIO_PREFETCH)
-                {
-                    fits = false;
-                    break;
-                }
-                schedules.push(s);
-            }
-            if fits && total <= return_bw {
-                let plan = finish(soc, &global, &planes, &schedules, mode, lines)?;
-                if mode == 0 && plan.dram_clock_change == DramClockChange::Unsupported {
-                    break;
-                }
-                return Ok(plan);
-            }
-            lines += 1;
-            if lines > maximum_max_v_startup {
+    let wait = t_wait(mode, urgent_latency, soc.sr_enter_exit(), pstate);
+    let mut lines = FIRST_VSTARTUP_LINES;
+    loop {
+        schedules.clear();
+        let mut total = Fx::ZERO;
+        let mut fits = true;
+        for p in &planes {
+            let v_startup = lines.min(p.max_v_startup);
+            let Some(s) = schedule(&global, p, v_startup, wait) else {
+                fits = false;
+                break;
+            };
+            let pre = urgent_burst(&p.geometry, p.line_time, urgent_latency, s.v_ratio_prefetch);
+            let cursor_pre = cursor_burst(
+                p.config.cursors,
+                p.line_time,
+                urgent_latency,
+                s.v_ratio_prefetch,
+            );
+            let (Some(pre), Some(cursor_pre)) = (pre, cursor_pre) else {
+                fits = false;
+                break;
+            };
+            // MaxTotalRDBandwidth: active fetch plus cursor, or every
+            // pipe's prefetch plus the cursor at the prefetch VRatio.
+            total = total.plus(
+                p.read_bandwidth
+                    .times(p.burst)
+                    .plus(
+                        p.cursor_bandwidth
+                            .times(p.scaler.v_ratio)
+                            .times(p.cursor_burst),
+                    )
+                    .max(
+                        Fx::int(p.dpp as i64)
+                            .times(s.required_bandwidth.times(pre))
+                            .plus(
+                                p.cursor_bandwidth
+                                    .times(s.v_ratio_prefetch)
+                                    .times(cursor_pre),
+                            ),
+                    ),
+            );
+            if s.dst_y_prefetch < Fx::int(2) || s.v_ratio_prefetch > Fx::int(MAX_VRATIO_PREFETCH) {
+                fits = false;
                 break;
             }
+            schedules.push(s);
+        }
+        if fits && total <= return_bw {
+            return finish(
+                soc, &global, &planes, &schedules, mode, lines, pstate, dcfclk_khz,
+            );
+        }
+        lines += 1;
+        if lines > maximum_max_v_startup {
+            return Err(Error::NoTimeForPrefetch);
         }
     }
-    Err(Error::NoTimeForPrefetch)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish(
     soc: &Soc,
     g: &Global,
@@ -1417,10 +1814,11 @@ fn finish(
     schedules: &[Schedule],
     mode: u8,
     lines: u32,
+    pstate_latency: Fx,
+    dcfclk_khz: u32,
 ) -> Result<JointPlan, Error> {
     let n = planes.len();
     // CalculateWatermarksAndDRAMSpeedChangeSupport.
-    let pstate_latency = Fx::int(DRAM_CLOCK_CHANGE_LATENCY_US);
     let sr_exit = soc.sr_exit();
     let sr_enter_plus_exit = soc.sr_enter_exit();
     let urgent_wm = g.urgent_latency.plus(g.extra_latency);
@@ -1548,7 +1946,7 @@ fn finish(
             v_ready_offset_pix: p.v_ready_offset.floor().max(0) as u32,
             t_setup_us: p.t_setup,
             t_calc_us: g.t_calc,
-            t_wait_us: t_wait(mode, g.urgent_latency, soc.sr_enter_exit()),
+            t_wait_us: t_wait(mode, g.urgent_latency, soc.sr_enter_exit(), pstate_latency),
             prefetch_source_lines: p.source_lines,
             v_init_pre_fill: p.v_init_pre_fill,
             max_num_swath: p.max_num_swath,
@@ -1603,23 +2001,18 @@ fn finish(
         // linux: n/a (clamp 0x1fffff, literal in dcn21_hubbub.c convert_and_clamp calls)
         (ns as u64 * (soc.dchub_refclk_khz as u64 / 1000) / 1000).min(0x1f_ffff) as u32
     };
-    let hubbub = WatermarkSet {
+    // This pass's set; `program` assigns the passes to sets A–D.
+    let hubbub = WatermarkSets::same(WatermarkSet {
         urgent: cycles(urgent_wm),
         urgent_latency: cycles(g.urgent_latency),
         sr_enter: cycles(stutter_enter),
         sr_exit: cycles(stutter_exit),
-        // dcn30_fpu_calculate_wm_and_dlg: without p-state support set A
-        // takes set C's values with no p-state watermark.
-        dram_clock_change: if dram_clock_change == DramClockChange::Unsupported {
-            0
-        } else {
-            cycles(pstate_wm)
-        },
+        dram_clock_change: cycles(pstate_wm),
         frac_urg_bw_nom,
         frac_urg_bw_flip: 0,
-    };
+    });
     let clocks = ClockState {
-        dcfclk_khz: soc.dcfclk_khz,
+        dcfclk_khz,
         fclk_khz: soc.fabric_khz,
         socclk_khz: soc.socclk_khz,
         dispclk_khz: khz(g.dispclk),
@@ -1632,6 +2025,7 @@ fn finish(
         watermarks,
         hubbub,
         dram_clock_change,
+        dramclk_khz: (u64::from(soc.dram_speed_mts) * 1000 / 16) as u32,
         urgent_bandwidth_thousandths: frac_urg_bw_nom,
         planes: out,
     })

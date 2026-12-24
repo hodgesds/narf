@@ -55,6 +55,7 @@ fn install_proc_mountinfo_hook() {
         narf_userspace::handlers::proc_ns_mountinfo_generation,
     );
     narf_filesystem::install_mount_change_hook(wake_mountinfo_waiters);
+    narf_filesystem::propagation::install_task_root_hook(narf_userspace::handlers::task_roots_in);
 
     // cgroup.events changes on a KERNEL-side transition (a task entering or
     // leaving a cgroup), so no userspace write path exists to hang an
@@ -84,6 +85,10 @@ fn install_ns_proc_hooks() {
         narf_userspace::handlers::proc_ns_mountinfo,
         narf_userspace::handlers::proc_ns_idmap_open,
         narf_userspace::handlers::proc_ns_idmap_owners,
+    );
+    narf_filesystem::procfs::install_time_ns_hooks(
+        narf_userspace::time_ns::proc_offsets_open,
+        narf_userspace::time_ns::proc_boottime_offset,
     );
 }
 
@@ -304,6 +309,30 @@ fn install_proc_ext_hooks() {
             })
             .collect()
     });
+    // /sys/bus/pci/devices/<PF>/sriov_numvfs: resolve the function
+    // to its netdev (the driver_info bus_info match the snapshot
+    // hook above uses for pci_parent) and drive the PF's
+    // NicControl SR-IOV admin path.
+    narf_filesystem::install_sriov_hook(|segment, bus, device, function, set| {
+        let address = narf_bus::PcieAddr {
+            segment,
+            bus,
+            device,
+            function,
+        };
+        let expected = alloc::format!("{address:?}");
+        let name = narf_net::iface::snapshot_all()
+            .into_iter()
+            .find_map(|nic| {
+                let (_, _, bus_info) = narf_net::iface::driver_info(&nic.name)?;
+                let bus_str = bus_info.strip_prefix("pcie:").unwrap_or(&bus_info);
+                (bus_str == expected).then_some(nic.name)
+            })?;
+        Some(match set {
+            None => narf_net::nic::sriov_num_vfs(&name),
+            Some(num_vfs) => narf_net::nic::set_sriov_num_vfs(&name, num_vfs).map(|()| num_vfs),
+        })
+    });
     // /proc/<pid>/fdinfo/<n> "Pid:"/"NSpid:" lines for pidfd fds —
     // systemd's pidfd_get_pid() fallback parses these after pidfd_spawn.
     narf_filesystem::procfs::set_fd_pidfd_pid_hook(narf_userspace::handlers::proc_fd_pidfd_pid);
@@ -457,6 +486,64 @@ fn install_net_stack() {
 
 fn install_procfs_net_hooks() {
     use narf_filesystem::procfs::net as pn;
+
+    // /proc/net/bonding/<dev> (#4074): net owns the bond state,
+    // filesystem owns the proc registry.
+    fn bond_proc_add(name: &str) {
+        let path = alloc::format!("net/bonding/{name}");
+        narf_filesystem::procfs::net::register_named_table(
+            &path,
+            name,
+            narf_net::bonding::proc_dev_show,
+        );
+    }
+    fn bond_proc_remove(name: &str) {
+        let path = alloc::format!("net/bonding/{name}");
+        narf_filesystem::procfs::net::unregister_named_table(&path);
+    }
+    narf_net::bonding::install_proc_hooks(bond_proc_add, bond_proc_remove);
+    // /sys/class/net/bonding_masters (#4074): same ownership split.
+    narf_filesystem::sysfs::install_bonding_masters(narf_net::bonding::masters_show, |buf| {
+        narf_net::bonding::masters_store(buf).map_err(|errno| match errno {
+            17 => narf_filesystem::FsError::AlreadyExists,
+            19 => narf_filesystem::FsError::NoDevice,
+            _ => narf_filesystem::FsError::InvalidData,
+        })
+    });
+    narf_filesystem::sysfs::install_bonding_attrs(narf_filesystem::sysfs::BondingAttrHooks {
+        is_bond: narf_net::bonding::is_bond_master,
+        show: narf_net::bonding::bonding_sysfs_show,
+        store: narf_net::bonding::bonding_sysfs_store,
+    });
+    // /dev/net/tun (#4092): chardev hooks into the tun device core.
+    narf_filesystem::devfs_misc::install_tun_hooks(narf_filesystem::devfs_misc::TunHooks {
+        set_iff: |name, flags, caller| {
+            narf_net::tun_pi::tun_set_iff(
+                name,
+                flags,
+                &narf_net::tun_pi::TunCaller {
+                    net_ns_id: caller.net_ns_id,
+                    net_admin: caller.net_admin,
+                    euid: caller.euid,
+                    in_egroup: caller.in_egroup,
+                },
+            )
+        },
+        detach: narf_net::tun_pi::tun_detach,
+        read: narf_net::tun_pi::tun_read,
+        write: narf_net::tun_pi::tun_write,
+        set_persist: narf_net::tun_pi::tun_set_persist,
+        set_owner_group: narf_net::tun_pi::tun_set_owner_group,
+        readable: narf_net::tun_pi::tun_readable,
+    });
+    // /dev/vhost-* (#4107): chardev hooks into the vhost core.
+    narf_filesystem::devfs_misc::install_vhost_hooks(narf_filesystem::devfs_misc::VhostHooks {
+        open: narf_drivers_virtio::vhost_model::vhost_open,
+        close: narf_drivers_virtio::vhost_model::vhost_close,
+        ioctl: narf_drivers_virtio::vhost_model::vhost_ioctl_bytes,
+    });
+    // Builtin virtio leaf drivers claim bound mmio devices.
+    narf_drivers_virtio::register_builtin_leaf_drivers();
 
     pn::install_hooks(
         tcp_adapter,

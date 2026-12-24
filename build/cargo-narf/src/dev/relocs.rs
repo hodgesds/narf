@@ -436,6 +436,26 @@ pub fn extract(elf_path: &Path) -> Result<RelocTable> {
         }
     }
 
+    // LLD's aarch64 long-branch thunks carry no relocation record at all
+    // (see `aarch64_abs_long_thunk_sites`), so the loop above cannot see
+    // the absolute literals they jump through. Collect them explicitly:
+    // once `.text` outgrows CALL26's +/-128 MiB, the kernel-test image
+    // has hundreds, including the thunk `_start_rust`'s first call
+    // (`select_console`) goes through — unpatched, a nonzero slide sends
+    // that call to the unslid address before the console exists, and the
+    // boot faults with zero serial output.
+    let mut thunk_sites = 0usize;
+    if e_machine == EM_AARCH64 {
+        let sites = aarch64_abs_long_thunk_sites(&bytes, &sections, img_lo, img_hi)?;
+        thunk_sites = sites.len();
+        if !sites.is_empty() {
+            let existing: std::collections::HashSet<u64> = table.abs64.iter().copied().collect();
+            table
+                .abs64
+                .extend(sites.into_iter().filter(|site| !existing.contains(site)));
+        }
+    }
+
     table.base = base;
 
     // x86_64's apply pass in `boot.S` reads three counts and stops; a fourth
@@ -454,7 +474,8 @@ pub fn extract(elf_path: &Path) -> Result<RelocTable> {
         bail!("no absolute relocations found — was the kernel linked with --emit-relocs?");
     }
     eprintln!(
-        "cargo narf build relocs: {} abs64 + {} abs32s + {} cross-half pcrel + {} low abs64 \
+        "cargo narf build relocs: {} abs64 (incl. {thunk_sites} long-branch thunk literals) \
+         + {} abs32s + {} cross-half pcrel + {} low abs64 \
          = {} sites ({} bytes), {skipped_low} low + {skipped_static} non-moving left alone",
         table.abs64.len(),
         table.abs32s.len(),
@@ -532,6 +553,10 @@ fn section_by_name(bytes: &[u8], want: &str) -> Result<Option<(u64, u64)>> {
 const SHT_SYMTAB: u32 = 2;
 const SHT_DYNSYM: u32 = 11;
 
+/// One section header, as `(sh_type, sh_flags, sh_addr, sh_offset,
+/// sh_size, sh_link, sh_info, sh_entsize)`.
+type Section = (u32, u64, u64, u64, u64, u32, u32, u64);
+
 /// Map `(symtab section index, symbol index) -> st_value`.
 ///
 /// Keyed by the owning table because a relocation section names its symbol
@@ -539,7 +564,7 @@ const SHT_DYNSYM: u32 = 11;
 /// against the wrong one when an image carries both `.symtab` and `.dynsym`.
 fn symbol_values(
     bytes: &[u8],
-    sections: &[(u32, u64, u64, u64, u64, u32, u32, u64)],
+    sections: &[Section],
 ) -> Result<std::collections::HashMap<(u32, usize), u64>> {
     let mut out = std::collections::HashMap::new();
     for (idx, &(sh_type, _, _, sh_offset, sh_size, _, _, sh_entsize)) in sections.iter().enumerate()
@@ -563,4 +588,176 @@ fn symbol_values(
         }
     }
     Ok(out)
+}
+
+/// Virtual addresses of the absolute literals inside LLD's aarch64
+/// long-branch thunks (`__AArch64AbsLongThunk_*`).
+///
+/// A `bl`/`b` reaches +/-128 MiB (CALL26/JUMP26). Once `.text` outgrows
+/// that, LLD redirects far branches through a thunk it synthesizes:
+///
+/// ```text
+///     ldr x16, [pc, #8]   ; 0x58000050
+///     br  x16             ; 0xd61f0200
+///     .quad <target>      ; link-time kernel-half VA
+/// ```
+///
+/// The `.quad` is resolved by the linker itself and carries NO
+/// relocation record — `--emit-relocs` reports nothing for it — so the
+/// relocation loop in [`extract`] never sees it and the slide pass
+/// leaves it pointing at the unslid image. That is the same invisibility
+/// the boot-stub cross-half branch refusal above guards, except inside
+/// the kernel half there is no branch record to refuse on either: the
+/// CALL26 that reaches the thunk is an ordinary in-range branch. The
+/// only evidence the literal exists is the thunk symbol, so collect the
+/// sites from the symbol table and verify each thunk's shape before
+/// trusting it. A 4-byte thunk is a plain PC-relative `b` (the target
+/// was in range from the thunk's placement) and slides with the image;
+/// any other size or shape is refused rather than guessed at.
+fn aarch64_abs_long_thunk_sites(
+    bytes: &[u8],
+    sections: &[Section],
+    img_lo: u64,
+    img_hi: u64,
+) -> Result<Vec<u64>> {
+    const PREFIX: &[u8] = b"__AArch64AbsLongThunk_";
+    // `ldr x16, [pc, #8]` then `br x16`, little-endian instruction words.
+    const LDR_X16_PC8: u32 = 0x5800_0050;
+    const BR_X16: u32 = 0xd61f_0200;
+
+    let mut sites = std::collections::BTreeSet::new();
+    for &(sh_type, _, _, sh_offset, sh_size, sh_link, _, sh_entsize) in sections {
+        if sh_type != SHT_SYMTAB && sh_type != SHT_DYNSYM {
+            continue;
+        }
+        let Some(&(_, _, _, str_offset, str_size, _, _, _)) = sections.get(sh_link as usize) else {
+            bail!("symbol table links to missing string table section {sh_link}");
+        };
+        let strtab = bytes
+            .get(str_offset as usize..(str_offset + str_size) as usize)
+            .ok_or_else(|| anyhow::anyhow!("symbol string table runs past the end of the file"))?;
+        let entsize = if sh_entsize == 0 {
+            24
+        } else {
+            sh_entsize as usize
+        };
+        for i in 0..(sh_size as usize) / entsize {
+            let sym = sh_offset as usize + i * entsize;
+            if sym + 24 > bytes.len() {
+                bail!("symbol entry runs past the end of the file");
+            }
+            // Elf64_Sym: name u32, info u8, other u8, shndx u16,
+            // value u64, size u64.
+            let name_off = u32_at(bytes, sym) as usize;
+            let Some(name_tail) = strtab.get(name_off..) else {
+                continue;
+            };
+            if !name_tail.starts_with(PREFIX) {
+                continue;
+            }
+            let shndx = u16_at(bytes, sym + 6) as usize;
+            let value = u64_at(bytes, sym + 8);
+            let size = u64_at(bytes, sym + 16);
+            let Some(&(_, t_flags, t_addr, t_offset, t_size, _, _, _)) = sections.get(shndx) else {
+                bail!("long-branch thunk at {value:#x} names missing section {shndx}");
+            };
+            if t_flags & SHF_ALLOC == 0 || value < t_addr || value + size > t_addr + t_size {
+                bail!("long-branch thunk at {value:#x} (+{size}) is outside its section");
+            }
+            let file_off = (t_offset + (value - t_addr)) as usize;
+            match size {
+                // Plain `b <target>`: PC-relative, slides with the image.
+                4 => {
+                    if u32_at(bytes, file_off) & 0x7c00_0000 != 0x1400_0000 {
+                        bail!("4-byte long-branch thunk at {value:#x} is not a plain branch");
+                    }
+                }
+                16 => {
+                    if u32_at(bytes, file_off) != LDR_X16_PC8
+                        || u32_at(bytes, file_off + 4) != BR_X16
+                    {
+                        bail!(
+                            "16-byte long-branch thunk at {value:#x} is not \
+                             `ldr x16, [pc, #8]; br x16; .quad target`"
+                        );
+                    }
+                    let target = u64_at(bytes, file_off + 8);
+                    if !(img_lo..img_hi).contains(&target) {
+                        bail!(
+                            "long-branch thunk at {value:#x} jumps to {target:#x}, \
+                             outside the kernel image"
+                        );
+                    }
+                    sites.insert(value + 8);
+                }
+                other => bail!(
+                    "long-branch thunk at {value:#x} has unexpected size {other}; \
+                     the slide cannot patch a shape it does not model"
+                ),
+            }
+        }
+    }
+    Ok(sites.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Synthetic image: one 16-byte absolute thunk and one 4-byte branch
+    /// thunk in `.text`, named through a minimal symtab/strtab pair.
+    fn fixture(thunk_size: u64, first_insn: u32) -> (Vec<u8>, Vec<Section>, u64, u64) {
+        let img_lo = KIMAGE_VOFFSET_AARCH64;
+        let img_hi = img_lo + 0x1_0000;
+        let text_va = img_lo + 0x1000;
+        let mut bytes = vec![0u8; 0x2200];
+        // Thunk at text+0: `ldr x16, [pc, #8]; br x16; .quad img_lo+0x2000`.
+        bytes[0x1000..0x1004].copy_from_slice(&first_insn.to_le_bytes());
+        bytes[0x1004..0x1008].copy_from_slice(&0xd61f_0200u32.to_le_bytes());
+        bytes[0x1008..0x1010].copy_from_slice(&(img_lo + 0x2000).to_le_bytes());
+        // Branch thunk at text+0x10: `b .+4`.
+        bytes[0x1010..0x1014].copy_from_slice(&0x1400_0001u32.to_le_bytes());
+        let names: &[u8] = b"\0__AArch64AbsLongThunk_far\0__AArch64AbsLongThunk_near\0";
+        bytes[0x2000..0x2000 + names.len()].copy_from_slice(names);
+        let near_name = 1 + b"__AArch64AbsLongThunk_far\0".len();
+        for (i, (name_off, value, size)) in [
+            (0usize, 0u64, 0u64),
+            (1, text_va, thunk_size),
+            (near_name, text_va + 0x10, 4),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sym = 0x2100 + i * 24;
+            bytes[sym..sym + 4].copy_from_slice(&(name_off as u32).to_le_bytes());
+            bytes[sym + 6..sym + 8].copy_from_slice(&1u16.to_le_bytes()); // shndx = .text
+            bytes[sym + 8..sym + 16].copy_from_slice(&value.to_le_bytes());
+            bytes[sym + 16..sym + 24].copy_from_slice(&size.to_le_bytes());
+        }
+        let sections = vec![
+            (0, 0, 0, 0, 0, 0, 0, 0),
+            // .text
+            (1, SHF_ALLOC, text_va, 0x1000, 0x20, 0, 0, 0),
+            // .strtab
+            (3, 0, 0, 0x2000, names.len() as u64, 0, 0, 0),
+            // .symtab, linked to .strtab
+            (SHT_SYMTAB, 0, 0, 0x2100, 72, 2, 0, 24),
+        ];
+        (bytes, sections, img_lo, img_hi)
+    }
+
+    #[test]
+    fn absolute_thunk_literal_is_a_slide_site_branch_thunk_is_not() {
+        let (bytes, sections, img_lo, img_hi) = fixture(16, 0x5800_0050);
+        let sites = aarch64_abs_long_thunk_sites(&bytes, &sections, img_lo, img_hi).unwrap();
+        assert_eq!(sites, vec![img_lo + 0x1008]);
+    }
+
+    #[test]
+    fn unmodelled_thunk_shapes_are_refused() {
+        let (bytes, sections, img_lo, img_hi) = fixture(8, 0x5800_0050);
+        assert!(aarch64_abs_long_thunk_sites(&bytes, &sections, img_lo, img_hi).is_err());
+        let (bytes, sections, img_lo, img_hi) = fixture(16, 0xd503_201f); // nop, not the load
+        assert!(aarch64_abs_long_thunk_sites(&bytes, &sections, img_lo, img_hi).is_err());
+    }
 }

@@ -83,6 +83,9 @@ pub const RMI_PDT_PROPS_HAS_BSR: u8 = 0x02;
 pub const F01_DEVICE_CONTROL: u8 = 0x01;
 pub const F11_2D_TOUCHPAD: u8 = 0x11;
 pub const F12_2D_TOUCHPAD_NEXT: u8 = 0x12;
+pub const F03_PASSTHROUGH: u8 = 0x03;
+pub const F1A_CAPACITIVE_BUTTONS: u8 = 0x1A;
+pub const F21_FORCE_CLICK: u8 = 0x21;
 pub const F30_GPIO_LED: u8 = 0x30;
 pub const F34_FLASH_REFLASH: u8 = 0x34;
 pub const F54_TEST_AND_REPORTING: u8 = 0x54;
@@ -201,17 +204,67 @@ pub fn f01_device_control_byte(sleep_mode: u8, configured: bool, report_rate_hig
 /// holds (Linux `rmi_f01_probe`, `rmi_f01.c:740-810`):
 /// clear a stale sleep mode left over from a crash or a
 /// reboot without a power cycle, preserve every other bit
-/// (NOSLEEP, charger, report-rate, reserved — NARF holds no
-/// platform data, so NOSLEEP stays whatever the device
-/// holds, Linux's `RMI_REG_STATE_DEFAULT` arm), and set
+/// (NOSLEEP, charger, report-rate, reserved — NOSLEEP stays
+/// whatever the device holds here, Linux's
+/// `RMI_REG_STATE_DEFAULT` arm; the platform override is
+/// [`f01_probe_ctrl0_with_nosleep`]), and set
 /// CONFIGURED. Returns the new byte and whether a stale
 /// sleep mode was cleared (the caller logs Linux's
 /// "Non-zero sleep mode found. Clearing..." warning).
 pub fn f01_probe_ctrl0(current: u8) -> (u8, bool) {
+    f01_probe_ctrl0_with_nosleep(current, None)
+}
+
+/// [`f01_probe_ctrl0`] with the platform `syna,nosleep-mode`
+/// override applied (issue #2780, Linux `rmi_f01_probe` NOSLEEP
+/// per platform data): mode 1 (allow sleep) clears
+/// [`F01_NOSLEEP`], mode 2 (disable sleep) sets it, and mode
+/// 0 / absent preserves the bit as read — the
+/// `RMI_REG_STATE_DEFAULT` arm. Values outside the binding
+/// enum never reach here (`RmiF01PlatformData::from_properties`
+/// rejects them); any other value preserves, defensively.
+pub fn f01_probe_ctrl0_with_nosleep(current: u8, nosleep_mode: Option<u8>) -> (u8, bool) {
     let stale = (current & F01_SLEEP_MODE_MASK) != F01_SLEEP_NORMAL;
     let mut next = current & !F01_SLEEP_MODE_MASK;
+    match nosleep_mode {
+        Some(1) => next &= !F01_NOSLEEP,
+        Some(2) => next |= F01_NOSLEEP,
+        _ => {}
+    }
     next |= F01_CONFIGURED;
     (next, stale)
+}
+
+/// Compute the F$01 control byte for suspend (Linux
+/// `rmi_f01_suspend`, `rmi_f01.c:631`, issue #2775): save the
+/// current NOSLEEP bit, clear it, and write the sleep mode —
+/// `F01_SLEEP_SENSOR_SLEEP`, or `F01_SLEEP_RESERVED` when the
+/// device is wake-capable (Linux's RESERVED1 wake arm). Every
+/// other bit (CONFIGURED, charger, report-rate, reserved) is
+/// preserved. Returns the byte to write and the saved NOSLEEP
+/// state [`f01_resume_ctrl0`] restores.
+pub fn f01_suspend_ctrl0(current: u8, wake_capable: bool) -> (u8, bool) {
+    let old_nosleep = current & F01_NOSLEEP != 0;
+    let sleep = if wake_capable {
+        F01_SLEEP_RESERVED
+    } else {
+        F01_SLEEP_SENSOR_SLEEP
+    };
+    let next = (current & !F01_SLEEP_MODE_MASK & !F01_NOSLEEP) | sleep;
+    (next, old_nosleep)
+}
+
+/// Compute the F$01 control byte for resume (Linux
+/// `rmi_f01_resume`, `rmi_f01.c:660`, issue #2775): sleep mode
+/// back to NORMAL, NOSLEEP restored to the value
+/// [`f01_suspend_ctrl0`] saved, CONFIGURED set. Every other
+/// bit is preserved as read.
+pub fn f01_resume_ctrl0(current: u8, old_nosleep: bool) -> u8 {
+    let mut next = current & !F01_SLEEP_MODE_MASK & !F01_NOSLEEP;
+    if old_nosleep {
+        next |= F01_NOSLEEP;
+    }
+    next | F01_CONFIGURED
 }
 
 /// Decoded F$01 status byte 0 (Device Status, §4.5.5):

@@ -1417,6 +1417,22 @@ pub(in crate::ath9k) async fn tx_iq_cal_run(
     wait_clear(io, start, TX_IQCAL_START_DO_CAL, AH_WAIT_TIMEOUT).await
 }
 
+/// One chain's OSDAC step decision (#1949), the pure half of
+/// `dynamic_osdac_selection`'s inner loop: offsets inside
+/// [`OFF_LOWER_LT`, `OFF_UPPER_LT`] finish the chain at its
+/// current setting; any offset out of range bumps OSDAC by one
+/// and re-measures, except at the 3 cap where the chain is done
+/// regardless (Linux gives up stepping rather than wrapping).
+/// Returns `(next_osdac, done)`; `next_osdac` equals the input
+/// when done.
+pub(in crate::ath9k) const fn osdac_step(osdac: u32, offsets_out_of_range: bool) -> (u32, bool) {
+    if !offsets_out_of_range || osdac >= 3 {
+        (osdac, true)
+    } else {
+        (osdac + 1, false)
+    }
+}
+
 /// `ar9003_hw_dynamic_osdac_selection(ah, txiqcal_done)`: the AR9550
 /// 2 GHz DC-offset DAC selection from `ar9003_hw_init_cal_soc`
 /// (`ar9003_calib.c:333`): an AGC calibration without offset
@@ -1478,21 +1494,15 @@ pub(in crate::ath9k) async fn dynamic_osdac_selection(
             }
         }
         for chain in 0..3 {
-            if dc_off[chain]
+            let out_of_range = dc_off[chain]
                 .iter()
-                .any(|off| *off > OFF_UPPER_LT || *off < OFF_LOWER_LT)
-            {
-                if osdac[chain] == 3 {
-                    done[chain] = true;
-                } else {
-                    let osdac = osdac[chain] + 1;
-                    let bb1 = (read(io, BB1[chain])? & 0x3fff_ffff) | (osdac << 30);
-                    write(io, BB1[chain], bb1)?;
-                    done[chain] = false;
-                }
-            } else {
-                done[chain] = true;
+                .any(|off| *off > OFF_UPPER_LT || *off < OFF_LOWER_LT);
+            let (next, chain_done) = osdac_step(osdac[chain], out_of_range);
+            if !chain_done {
+                let bb1 = (read(io, BB1[chain])? & 0x3fff_ffff) | (next << 30);
+                write(io, BB1[chain], bb1)?;
             }
+            done[chain] = chain_done;
         }
     }
 

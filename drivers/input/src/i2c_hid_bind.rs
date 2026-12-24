@@ -451,6 +451,15 @@ pub fn bind_all() -> usize {
     // when their parent doesn't have a recognisable controller
     // HID. Verbose but it's one-shot at boot.
     narf_aml::dump_all_devices();
+    // Goodix direct-I2C touchscreens (#2810 P2): route
+    // GDIX/GDX9110 to the GT9xx driver, never i2c-hid.
+    for &hid in crate::goodix::GOODIX_TOUCHSCREEN_ACPI_IDS {
+        for child in narf_aml::find_all_devices_by_hid(hid) {
+            if seen.insert(child.path.clone()) && bind_one(&child.path) {
+                bound += 1;
+            }
+        }
+    }
     // First pass: devices whose _HID matches directly.
     for &hid in &["PNP0C50", "ACPI0C50"] {
         for child in narf_aml::find_all_devices_by_hid(hid) {
@@ -526,11 +535,14 @@ fn bind_one(path: &str) -> bool {
             return false;
         }
         if crate::goodix::is_goodix_touchscreen(&hid) {
+            // Route to the direct-I2C Goodix driver (#2810
+            // P2) instead of binding as HID.
+            let bound = crate::goodix::bind_acpi_device(path);
             let _ = writeln!(
                 narf_console::Writer,
-                "  i2c-hid-bind: {path} _HID {hid} is a Goodix touchscreen (direct-I2C driver), not i2c-hid; not binding"
+                "  i2c-hid-bind: {path} _HID {hid} routed to goodix GT9xx (bound={bound})"
             );
-            return false;
+            return bound;
         }
     }
     // A live pump already owns this path — `bind_all()` is
@@ -855,9 +867,9 @@ pub(crate) fn route_sensor_report(
 }
 
 /// Linux `i2c_hid_open` / `i2c_hid_close` analogue (issue
-/// #2824, G39): an evdev node receives reports only while a
-/// reader has it open. Linux `i2c_hid_get_input`
-/// (`drivers/hid/i2c-hid/i2c-hid-core.c`, v7.4-rc5) delivers a
+/// #2824, G39): an evdev node receives reports only while
+/// someone has it open, as `eventN`, `mouseN`, `mice` or `jsN`. Linux
+/// `i2c_hid_get_input` (`drivers/hid/i2c-hid/i2c-hid-core.c`, v7.4-rc5) delivers a
 /// report to the HID core only while `I2C_HID_STARTED` is set,
 /// and that bit is set by `i2c_hid_open` — when a handle (input
 /// or hidraw) opens the device — and cleared by `i2c_hid_close`.
@@ -870,7 +882,7 @@ pub(crate) fn route_sensor_report(
 /// The gate is per node, and it gates only the evdev-node
 /// dispatch — never the global-ring feeds or the hidraw tee:
 /// the pointer ring's consumer is the always-on in-kernel fb
-/// cursor pump, which never opens an evdev node, and the hidraw
+/// cursor pump, which never opens an input node, and the hidraw
 /// bridge already drops reports while no fd is open
 /// (`filesystem/src/hidraw.rs`, `report_event` iterates open
 /// lists only). So a touchpad keeps driving the cursor with no
@@ -888,7 +900,7 @@ pub(crate) fn route_sensor_report(
 /// a key held across the closed→open boundary then reports its
 /// press on open, as Linux's never-having-seen-it driver does.
 fn evdev_open(node: &narf_input::evdev::DeviceNode) -> bool {
-    node.reader_count() > 0
+    node.is_open()
 }
 
 /// Push the keyboard node's LED state to the device when it moved
@@ -1460,35 +1472,15 @@ async fn pump_task_inner(
         )
     });
     let ptp_quirks = ptp_class
-        .map(|c| crate::hid_multitouch::lookup_class(c).quirks)
+        .map(|c| {
+            crate::hid_multitouch::quirks_with_confidence(
+                crate::hid_multitouch::lookup_class(c).quirks,
+                c.is_win8_ptp(),
+                ptp.as_ref()
+                    .is_some_and(|p| p.contacts.iter().any(|ct| ct.confidence.is_some())),
+            )
+        })
         .unwrap_or(crate::hid_multitouch::MtQuirks::EMPTY);
-
-    // Register evdev nodes for the digitizer collections so userspace
-    // (libinput) enumerates a real touchpad / touchscreen / pen with
-    // this device's identity — previously these collections reached
-    // only the in-kernel global ring and no `/dev/input/event*` node
-    // existed for them at all (issue #764).
-    let ptp_node = ptp.as_ref().map(|profile| {
-        let mut caps =
-            crate::i2c_hid_touch::build_ptp_caps(profile, &identity.caps("Touchpad", &hid_desc));
-        // Hovering classes report `ABS_MT_DISTANCE` per slot
-        // (Linux `mt_touch_input_mapping`).
-        if ptp_quirks.contains(crate::hid_multitouch::MtQuirks::HOVERING) {
-            crate::i2c_hid_touch::add_mt_distance_axis(&mut caps);
-        }
-        bound.register(caps)
-    });
-    let touch_node = touchscreen.as_ref().map(|profile| {
-        let caps = crate::i2c_hid_touch::build_touchscreen_caps(
-            profile,
-            &identity.caps("Touchscreen", &hid_desc),
-        );
-        bound.register(caps)
-    });
-    let pen_node = pen.as_ref().map(|profile| {
-        let caps = crate::i2c_hid_touch::build_pen_caps(profile, &identity.caps("Pen", &hid_desc));
-        bound.register(caps)
-    });
 
     // MT feature get/set at probe (issue #2801): Linux `mt_probe`
     // (hid-multitouch.c:2116) fetches ContactMax / Button Type /
@@ -1499,7 +1491,9 @@ async fn pump_task_inner(
     // (`mt_allocate_application` sets TOUCHPAD; the probe default
     // is TOUCHSCREEN). The wire values feed `MtDevice::attach`
     // below and the PM snapshot, so suspend/resume re-apply the
-    // same modes instead of only the PTP mode byte.
+    // same modes instead of only the PTP mode byte. The fetch
+    // runs before evdev node registration so the PTP caps can
+    // publish the Button Type props (issue #2804).
     let mt_probe = if ptp.is_some() || touchscreen.is_some() {
         let class = ptp
             .as_ref()
@@ -1521,6 +1515,40 @@ async fn pump_task_inner(
     } else {
         None
     };
+
+    // Register evdev nodes for the digitizer collections so userspace
+    // (libinput) enumerates a real touchpad / touchscreen / pen with
+    // this device's identity — previously these collections reached
+    // only the in-kernel global ring and no `/dev/input/event*` node
+    // existed for them at all (issue #764).
+    let ptp_node = ptp.as_ref().map(|profile| {
+        let button_type = mt_probe
+            .as_ref()
+            .map(|(features, _, _)| features.button_type)
+            .unwrap_or_default();
+        let mut caps = crate::i2c_hid_touch::build_ptp_caps(
+            profile,
+            &identity.caps("Touchpad", &hid_desc),
+            button_type,
+        );
+        // Hovering classes report `ABS_MT_DISTANCE` per slot
+        // (Linux `mt_touch_input_mapping`).
+        if ptp_quirks.contains(crate::hid_multitouch::MtQuirks::HOVERING) {
+            crate::i2c_hid_touch::add_mt_distance_axis(&mut caps);
+        }
+        bound.register(caps)
+    });
+    let touch_node = touchscreen.as_ref().map(|profile| {
+        let caps = crate::i2c_hid_touch::build_touchscreen_caps(
+            profile,
+            &identity.caps("Touchscreen", &hid_desc),
+        );
+        bound.register(caps)
+    });
+    let pen_node = pen.as_ref().map(|profile| {
+        let caps = crate::i2c_hid_touch::build_pen_caps(profile, &identity.caps("Pen", &hid_desc));
+        bound.register(caps)
+    });
 
     // Record the device for system suspend/resume (#770): the PM
     // hooks rebuild a throwaway driver from this snapshot (bus +
@@ -1623,7 +1651,7 @@ async fn pump_task_inner(
     // on first contact movement).
     let mut last_x: Option<i32> = None;
     let mut last_y: Option<i32> = None;
-    let mut last_button = false;
+    let mut last_button = 0u8;
     // Per-device PTP evdev slot tracker (the evdev node gets every
     // contact; the global-ring feed keeps first-contact
     // relative-pointer semantics for in-kernel consumers — that is
@@ -1665,6 +1693,11 @@ async fn pump_task_inner(
     // and a device that cannot RESET gives up boundedly — the
     // pump unregisters its nodes and exits.
     let mut recovery = PumpRecovery::new(RetryPolicy::default());
+    // Resume generation last observed by this pump (issue
+    // #2805): when the PM resume hook bumps it, contacts held
+    // at suspend are released below before the next report is
+    // read, as Linux `mt_reset_resume` releases them.
+    let mut seen_resume_generation = crate::i2c_hid_pm::resume_generation();
     // Set while recovering: the next read must be attempted
     // immediately, not gated on the GPIO wake flag — a wedged
     // device never raises INT.
@@ -1733,7 +1766,76 @@ async fn pump_task_inner(
             touch_state.expire_sticky(now, touch_node.as_deref());
         }
 
-        let n = match driver.read_input_report(&mut buf).await {
+        // Contact release on resume (issue #2805, Linux
+        // `mt_reset_resume` -> `mt_release_contacts`): the PM
+        // hook cannot reach these pump-owned slot tables, so it
+        // bumps a generation and the pump releases everything
+        // it still holds — evdev PTP/touchscreen slots, the MT
+        // class devices, and the RMI pump — before reading the
+        // next report. A finger the firmware dropped across
+        // suspend/reset must not stay down in userspace.
+        {
+            let generation = crate::i2c_hid_pm::resume_generation();
+            if generation != seen_resume_generation {
+                seen_resume_generation = generation;
+                if let Some(node) = &ptp_node {
+                    ptp_state.release_all(node);
+                }
+                touch_state.release_all(touch_node.as_deref());
+                if let Some(mt) = &mt_pad {
+                    mt.release_contacts();
+                }
+                if let Some(mt) = &mt_screen {
+                    mt.release_contacts();
+                }
+                if let (Some(probe), Some(node)) = (&rmi_probe, &rmi_node) {
+                    rmi_state.release_all(Some(node.as_ref()), probe.sensor_bounds());
+                }
+                last_x = None;
+                last_y = None;
+                last_button = 0;
+            }
+        }
+
+        // Pump pause gate (issue #2817): while suspend has
+        // quiesced the device, park instead of reading the
+        // input register of a sleeping device; resume clears
+        // the gate after power/mode restore.
+        if crate::i2c_hid_pm::pump_suspended() {
+            narf_time::sleep_ms(INPUT_POLL_INTERVAL_MS).await;
+            continue;
+        }
+        // In-flight accounting + generation fence (issue
+        // #2817): count this read so suspend's drain waits
+        // for it, and stamp it so a completion that lands
+        // after the suspend boundary is dropped as stale
+        // rather than delivered against post-resume state.
+        // The gate check above is not enough on its own: a
+        // suspend landing between it and the read must see
+        // this read in the drain count (`pump_read_begin`
+        // re-checks the gate after counting).
+        if !crate::i2c_hid_pm::pump_read_begin() {
+            narf_time::sleep_ms(INPUT_POLL_INTERVAL_MS).await;
+            continue;
+        }
+        let Some(pump_stamp) = crate::i2c_hid_pm::pump_stamp() else {
+            crate::i2c_hid_pm::pump_read_end();
+            narf_time::sleep_ms(INPUT_POLL_INTERVAL_MS).await;
+            continue;
+        };
+
+        let read_result = driver.read_input_report(&mut buf).await;
+        crate::i2c_hid_pm::pump_read_end();
+        if crate::i2c_hid_pm::pump_admit(pump_stamp)
+            != crate::i2c_hid_pump_fence::CompletionAdmission::Deliver
+        {
+            // Stale/paused completion: the report predates
+            // the suspend boundary; drop it (counted in the
+            // fence) and let resume's generation release
+            // held contacts before the next fresh report.
+            continue;
+        }
+        let n = match read_result {
             Ok(n) => {
                 recovery.on_report_ok();
                 n
@@ -2009,6 +2111,8 @@ async fn pump_task_inner(
                         y: f.y as i32,
                         pressure: f.pressure as i32,
                         touch_major: Some(f.w_x.max(f.w_y) as i32),
+                        touch_minor: None,
+                        tool_type: None,
                     })
                     .collect();
                 // Delivery gate (issue #2824, G39):
@@ -2228,7 +2332,7 @@ fn push_ptp_pointer(
     decoded: &narf_hid::ptp::DecodedReport,
     last_x: &mut Option<i32>,
     last_y: &mut Option<i32>,
-    last_button: &mut bool,
+    last_button: &mut u8,
 ) {
     let active = decoded
         .contacts
@@ -2255,16 +2359,18 @@ fn push_ptp_pointer(
             (0, 0)
         }
     };
-    let buttons = if decoded.button1 {
-        narf_input::PointerButtons::LEFT
-    } else {
-        narf_input::PointerButtons::EMPTY
-    };
+    let mut buttons = narf_input::PointerButtons::EMPTY;
+    if decoded.button1 || decoded.button2 {
+        buttons |= narf_input::PointerButtons::LEFT;
+    }
+    if decoded.button3 {
+        buttons |= narf_input::PointerButtons::RIGHT;
+    }
     // Emit on any motion or any button transition; suppress
     // zero-delta no-button-change frames so the ring doesn't fill
     // with idle hover noise.
-    let button_changed = decoded.button1 != *last_button;
-    *last_button = decoded.button1;
+    let button_changed = buttons.bits() != *last_button;
+    *last_button = buttons.bits();
     if dx == 0 && dy == 0 && !button_changed {
         return;
     }
@@ -2525,7 +2631,11 @@ pub(crate) async fn pump_rmi_attn(
 
     let f12_mask = probe.source_mask_for(F12_2D_TOUCHPAD_NEXT);
     let f11_mask = probe.source_mask_for(F11_2D_TOUCHPAD);
-    let buttons = read_rmi_buttons(session, probe, sources).await;
+    let read = read_rmi_buttons(session, probe, sources).await;
+    let buttons = read.map(|(buttons, _)| buttons);
+    if let Some((_, extra)) = read {
+        state.set_extra_buttons(extra);
+    }
     // Rel-only F$11 pump takes the left button alone (issue
     // #2788) — same projection as the SMBus pump.
     let btn_left = buttons.map(|(left, _, _)| left);
@@ -2585,11 +2695,13 @@ pub(crate) async fn pump_rmi_attn(
                     .map(|o| {
                         let (x, y) = probe.align_contact(o.x as i32, o.y as i32);
                         Rmi4Contact {
-                            present: o.present && o.is_touching_finger(),
+                            present: o.present && o.tool_type().is_some(),
                             x,
                             y,
                             pressure: o.z as i32,
                             touch_major: Some(o.w_x.max(o.w_y) as i32),
+                            touch_minor: None,
+                            tool_type: o.tool_type(),
                         }
                     })
                     .collect();
@@ -2665,11 +2777,24 @@ pub(crate) async fn pump_rmi_attn(
                             y,
                             pressure: f.z as i32,
                             touch_major: Some(f.w_x.max(f.w_y) as i32),
+                            touch_minor: None,
+                            tool_type: None,
                         }
                     })
                     .collect();
                 state.pump_contacts(node, &contacts, buttons, probe.sensor_bounds());
             }
+        }
+        return;
+    }
+    // Buttons-only ATTN: no 2D source fired, but the F$30
+    // state changed — pump it with no contacts rather than
+    // dropping the button edges (SMBus pump parity).
+    if buttons.is_some() {
+        if probe.f11_report_rel() {
+            state.pump_rel(node, &[], btn_left);
+        } else {
+            state.pump_contacts(node, &[], buttons, probe.sensor_bounds());
         }
     }
 }
@@ -2688,7 +2813,7 @@ async fn read_rmi_buttons(
     session: &mut crate::hid_rmi::HidRmiSession<'_>,
     probe: &crate::rmi4_core::Rmi4DeviceProbe,
     sources: u32,
-) -> Option<(bool, bool, bool)> {
+) -> Option<((bool, bool, bool), [bool; 3])> {
     use crate::rmi4_core::{decode_f30_buttons, F30_GPIO_LED};
     // A disabled F$30 (`HAS_PHYS_BUTTONS`, issue #2781) is never
     // read: the buttons come from the HID layer, and a read here
@@ -2709,7 +2834,10 @@ async fn read_rmi_buttons(
         return None;
     }
     match decode_f30_buttons(&buf, probe.f30_gpio_count) {
-        Ok(bitmap) => Some(probe.f30_buttons.buttons(bitmap)),
+        Ok(bitmap) => Some((
+            probe.f30_buttons.buttons(bitmap),
+            probe.f30_buttons.extra_buttons(bitmap),
+        )),
         Err(_) => None,
     }
 }
@@ -2772,7 +2900,7 @@ pub fn __push_ptp_pointer_for_test(
     decoded: &narf_hid::ptp::DecodedReport,
     last_x: &mut Option<i32>,
     last_y: &mut Option<i32>,
-    last_button: &mut bool,
+    last_button: &mut u8,
 ) {
     push_ptp_pointer(decoded, last_x, last_y, last_button);
 }
@@ -3230,6 +3358,20 @@ pub mod tests {
             return TestResult::Fail("evdev node must read closed after the last reader drops");
         }
         ROUTER.unregister_device(id);
+        // `mice` counts as well: Linux starts the device for any handler.
+        let mut caps = DeviceCaps::new();
+        caps.add_key(narf_input::btn::BTN_LEFT);
+        caps.add_rel(narf_input::evdev::rel::REL_X);
+        caps.add_rel(narf_input::evdev::rel::REL_Y);
+        let (id, node) = ROUTER.register_device(caps);
+        let mice = narf_input::mousedev::MouseReader::open_mice();
+        let while_open = evdev_open(&node);
+        drop(mice);
+        let after = evdev_open(&node);
+        ROUTER.unregister_device(id);
+        if !while_open || after {
+            return TestResult::Fail("evdev node must be open while mice is");
+        }
         TestResult::Pass
     }
     kernel_test_in!(

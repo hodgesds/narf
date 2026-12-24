@@ -18,7 +18,7 @@ builtin = [
     "dep:narf-console", "dep:narf-crypto", "dep:narf-drivers", "dep:narf-filesystem", "dep:narf-firmware-fdt",
     "dep:narf-interrupts", "dep:narf-io", "dep:narf-kernel-test",
     "dep:narf-lib", "dep:narf-memory", "dep:narf-power", "dep:narf-scheduler", "dep:narf-time",
-    "dep:narf-clk",
+    "dep:narf-clk", "dep:narf-regulator",
 ]
 module = []
 # Source-level cfg in sdhci.rs; declared to satisfy unexpected_cfgs.
@@ -45,5 +45,6 @@ narf-power        = { path = "../../../power", optional = true }
 narf-scheduler    = { path = "../../../scheduler", optional = true }
 narf-time         = { path = "../../../time", optional = true }
 narf-clk          = { path = "../../../clk", optional = true }
+narf-regulator    = { path = "../../../regulator", optional = true }
 [lints]
 workspace = true

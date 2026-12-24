@@ -55,12 +55,14 @@ fn mount_target_exists(target: &str) -> bool {
 ///
 /// Both halves open with `if (!path_mounted(path)) return -EINVAL;` — a
 /// remount names a mount, and "mount point not mounted or bad option" is
-/// util-linux's text for exactly that -EINVAL. `do_reconfigure_mnt` only
-/// replaces the attachment's flags. `do_remount` reconfigures the SUPERBLOCK
-/// first — `fs_context_for_reconfigure(dentry, sb_flags, MS_RMT_MASK)`, then
-/// `parse_monolithic_mount_data(fc, data)` (the generic `ro`/`rw`/`sync`
-/// keys, then the filesystem's own), then `reconfigure_super` — and sets the
-/// mount's flags only once that succeeded.
+/// util-linux's text for exactly that -EINVAL — and `if
+/// (!can_change_locked_flags(mnt, mnt_flags)) return -EPERM;`. runc and crun
+/// answer that one by asking again with the flags `statfs` reports.
+/// `do_reconfigure_mnt` only replaces the attachment's flags. `do_remount`
+/// reconfigures the SUPERBLOCK first — `fs_context_for_reconfigure(dentry,
+/// sb_flags, MS_RMT_MASK)`, then `parse_monolithic_mount_data(fc, data)` (the
+/// generic `ro`/`rw`/`sync` keys, then the filesystem's own), then
+/// `reconfigure_super` — and sets the mount's flags only once that succeeded.
 ///
 /// This used to write the flags before looking at `data`, so a remount the
 /// filesystem refused still changed the mount, and any `data` at all went
@@ -82,6 +84,9 @@ fn remount(target: &str, flags: u64, mnt_flags: u64, data: &str) -> Result<(), i
     if flags & (MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME) == 0 {
         mnt_flags = (mnt_flags & !mnt::ATIME_MASK) | (current & mnt::ATIME_MASK);
     }
+    if !mnt::may_change(current, mnt_flags) {
+        return Err(EPERM);
+    }
     if flags & MS_BIND == 0 {
         let fs = current_fs_arc_at(target).ok_or(EINVAL)?;
         // `fs_context_for_reconfigure(..., sb_flags, MS_RMT_MASK)`: the
@@ -99,19 +104,44 @@ fn remount(target: &str, flags: u64, mnt_flags: u64, data: &str) -> Result<(), i
         let (set, clear, fs_options) = crate::mount_api::split_monolithic_options(data);
         sb_flags = (sb_flags | set) & !clear;
         sb_mask |= set | clear;
+        // LINUX-GAP: a parameter the filesystem does not know is -EINVAL there
+        // before the caller's authority over the superblock is asked about.
         crate::mount_api::reconfigure_super(&fs, sb_flags, sb_mask, &fs_options)?;
     }
     // `set_mount_attributes`.
-    if current_set_mount_flags(target, mnt_flags) {
-        Ok(())
-    } else {
-        Err(EINVAL)
+    match current_change_mount_flags(target, false, &|_| mnt_flags) {
+        Ok(()) => Ok(()),
+        Err(narf_filesystem::FsError::OperationNotPermitted) => Err(EPERM),
+        Err(_) => Err(EINVAL),
     }
 }
 
 /// `path` positively resolves to something that is not a directory.
 fn target_is_non_dir(path: &str) -> bool {
     resolve_dir_absolute(path).is_none() && current_file_exists(path)
+}
+
+/// `user_path_at(AT_FDCWD, name, LOOKUP_FOLLOW)` of a mount's source or target,
+/// in host coordinates. Errors are negative errnos.
+///
+/// `mount(2)` resolves symlinks in both. Fedora's `/var/mail -> spool/mail` is
+/// one ordinary example: binding the link inode as a file mount makes later
+/// namespace remounts fail instead of binding the directory it names. A
+/// `/proc/self/fd/N` magic link leads to its descriptor's file; other procfs
+/// magic links are left to the procfs-specific resolver.
+///
+/// The path is all that is returned. The mount table is keyed by it, and is to be
+/// asked what is there now, not where the walk ended.
+fn walk_mount_path(name: &str) -> Result<alloc::string::String, i64> {
+    let task = current_task_id();
+    if let Some(landed) = walk_fd_link(task, name)? {
+        return Ok(landed.into_path());
+    }
+    let walked = walk_path(task, name, WalkStart::default())?;
+    if walked.starts_with("/proc/") {
+        return Ok(walked.into_path());
+    }
+    Ok(walked.follow()?.into_path())
 }
 
 /// `graft_tree`'s `d_is_dir(mountpoint) != d_is_dir(mnt_root)` for a bind,
@@ -210,11 +240,9 @@ const MS_NOUSER: u64 = 1 << 31;
 ///     `mount_type_mismatch` / `target_is_non_dir`); overlay, FUSE and
 ///     block-device mounts do not yet make it.
 ///   * -ENOTBLK (a block-device fstype whose `source` names a non-block file)
-///     and -EACCES (an unsearchable target directory) have no NARF analogue:
-///     the block layer here is a flat name→device registry with no file
-///     identity, and there is no directory permission walk on the mount path.
-///   * MS_REC / MS_RELATIME are accepted and then ignored: NARF has no
-///     mount propagation (every mount is private) and no per-inode atime
+///     has no NARF analogue: the block layer here is a flat name→device
+///     registry with no file identity.
+///   * MS_RELATIME is accepted and then ignored: NARF has no per-inode atime
 ///     policy to relax. MS_RDONLY / MS_NOSUID / MS_NODEV / MS_NOEXEC are
 ///     translated into the mount's `MNT_*` set and enforced.
 pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
@@ -318,29 +346,19 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     // those checks is what keeps "mkdir the target first" distinguishable
     // from "you may not mount" — the collapse this handler's header comment
     // is about.
-    let target_path = parse_proc_self_fd(target_raw.as_str())
-        .and_then(|fd| fd_path_for_task(current_task_id(), fd))
-        .filter(|path| path.starts_with('/'))
-        .unwrap_or(target_raw);
+    //
     // Resolve target under the calling task's chroot. `user_path_at(AT_FDCWD,
     // dir_name, ...)` is an ordinary lookup: a relative `dir_name` starts at
     // the caller's working directory. bubblewrap builds its root that way —
     // `chdir("/tmp"); mkdir("newroot"); mount("newroot", "newroot", NULL,
     // MS_BIND | MS_REC, NULL)` — and treating "newroot" as "/newroot" made
     // that -ENOENT.
-    // `resolve_from_pin` starts an absolute path at the root pin and a
-    // relative one at the pwd pin, so there is no branch to take here.
-    let target = resolve_from_pin(current_task_id(), target_path.as_str());
-    // `mount(2)` resolves symlinks in the target before attaching. Fedora's
-    // `/var/mail -> spool/mail` is one ordinary example: binding the link
-    // inode as a file mount makes later namespace remounts fail instead of
-    // binding the directory it names. `/proc/self/fd/N` magic links were
-    // expanded above from their descriptor's backing path; leave other
-    // procfs magic links to the procfs-specific resolver.
-    let target = if target.starts_with("/proc/") {
-        target
-    } else {
-        resolve_vfs_symlink_path(target.as_str(), true).unwrap_or(target)
+    let target = match walk_mount_path(&target_raw) {
+        Ok(target) => target,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
     };
     // The -ENOENT `user_path_at` would have produced. Without it NARF's flat
     // mount table registered a mount at a path with no node: the call
@@ -353,7 +371,7 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
             ENOENT,
             &target,
             args.arg3,
-            Some(&target_path),
+            Some(&target_raw),
         );
         ctx.set_return(errno_ret(ENOENT));
         return;
@@ -392,6 +410,11 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
+    // `path_mount` -> `security_sb_mount`.
+    if let Err(errno) = crate::landlock::change_mounts(current_task_id()) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
 
     // Propagation-only change (MS_SLAVE/MS_SHARED/MS_PRIVATE/MS_UNBINDABLE,
     // optionally |MS_REC) is dispatched AFTER target resolution below (it needs
@@ -408,34 +431,36 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     // Resolve source under chroot too when it's a path (bind / tmpfs
     // source-as-label is harmless to pass through; block-device names
     // don't start with `/` so apply_chroot is a no-op).
-    let source_path = parse_proc_self_fd(source.as_str())
-        .and_then(|fd| fd_path_for_task(current_task_id(), fd))
-        .filter(|path| path.starts_with('/'))
-        .unwrap_or_else(|| source.clone());
     // A bind or move source is a path (`kern_path(dev_name, LOOKUP_FOLLOW)`
     // in `do_loopback` / `do_move_mount_old`), so a relative one is relative
     // to the working directory. For every other mount the source is a device
-    // or a label and is left as given.
+    // or a label and is left as given. A remount and a change of propagation
+    // look at none.
     const SOURCE_IS_PATH: u64 = (1 << 12) | (1 << 13); // MS_BIND | MS_MOVE
-    let source_resolved = if source_path.starts_with('/')
-        || (!source_path.is_empty() && args.arg3 & SOURCE_IS_PATH != 0)
+    let source_unused = flags & MS_REMOUNT != 0
+        || (flags & MS_PROPAGATION != 0 && flags & (MS_BIND | MS_REMOUNT) == 0);
+    let source_resolved = if !source_unused
+        && (source.starts_with('/') || (!source.is_empty() && flags & SOURCE_IS_PATH != 0))
     {
-        resolve_from_pin(current_task_id(), source_path.as_str())
+        match walk_mount_path(&source) {
+            Ok(source) => source,
+            // A label may look like a path that leads nowhere.
+            Err(_)
+                if flags & SOURCE_IS_PATH == 0
+                    && fstype != "bind"
+                    && narf_filesystem::lookup_fstype(&fstype)
+                        .is_none_or(|fs_type| !fs_type.requires_device) =>
+            {
+                source.clone()
+            }
+            Err(errno) => {
+                ctx.set_return(SyscallReturn::ok(errno as u64));
+                return;
+            }
+        }
     } else {
-        source_path.clone()
+        source.clone()
     };
-    // `mount(2)` resolves symlinks in both source and target before doing a
-    // bind. Fedora's `/var/mail -> spool/mail` is one ordinary example:
-    // binding the link inode as a file mount makes later namespace remounts
-    // fail instead of binding the directory it names. `/proc/self/fd/N` magic
-    // links were expanded above from their descriptor's backing path; leave
-    // other procfs magic links to the procfs-specific resolver.
-    let source_resolved =
-        if !source_resolved.starts_with('/') || source_resolved.starts_with("/proc/") {
-            source_resolved
-        } else {
-            resolve_vfs_symlink_path(source_resolved.as_str(), true).unwrap_or(source_resolved)
-        };
     // `path_mount` translates the restriction flags into the `MNT_*` set
     // the mount carries, which the VFS then enforces per mount. MS_REC is
     // honoured for bind mounts (the bind branch replicates the source's
@@ -474,17 +499,21 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
             return;
         };
         let recursive = (flags & MS_REC) != 0;
-        // `change_propagation_at` re-types the mount at `target` and returns
-        // whether it found one. LINUX-GAP: `do_change_type` answers -EINVAL when
-        // the path is not a mountpoint, but NARF's flat, string-prefix mount
-        // table registers a mount only where one was explicitly attached (see
-        // the target-existence LINUX-GAP in this handler's doc), so a make-shared
-        // on a path with no registered mount has no propagation state to change.
-        // Reporting EINVAL there would break systemd's `make-rshared /` and
-        // per-service `make-*` on the many paths NARF does not track as mounts;
-        // a path with nothing to re-type is a no-op success, which is also the
-        // behaviour this branch had before propagation existed.
-        let _ = current_change_propagation(target.as_str(), prop, recursive);
+        // `do_change_type`: `if (!path_mounted(path)) return -EINVAL;`. A
+        // runtime that wants the mount its root is on made private asks for
+        // each directory above it in turn until one succeeds, so an answer of
+        // 0 for a directory nothing is mounted at would leave that mount
+        // shared. The path of a chrooted "/" keeps its trailing slash (see
+        // `sys_umount2`), and the table's paths have none.
+        let mountpoint = if target.len() > 1 {
+            target.trim_end_matches('/')
+        } else {
+            target.as_str()
+        };
+        if !current_change_propagation(mountpoint, prop, recursive) {
+            ctx.set_return(einval);
+            return;
+        }
         ctx.set_return(SyscallReturn::ok(0));
         return;
     }
@@ -502,7 +531,7 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
                     errno,
                     &target,
                     flags,
-                    Some(&target_path),
+                    Some(&target_raw),
                 );
                 errno_ret(errno)
             }
@@ -550,6 +579,8 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
             Err(narf_filesystem::FsError::Busy) => ctx.set_return(ebusy),
             // `do_move_mount`: the target is inside the tree being moved.
             Err(narf_filesystem::FsError::SymlinkLoop) => ctx.set_return(errno_ret(ELOOP)),
+            // `count_mounts`, for the copies a shared target makes.
+            Err(narf_filesystem::FsError::NoSpace) => ctx.set_return(errno_ret(ENOSPC)),
             Err(_) => ctx.set_return(einval),
         };
     }
@@ -582,14 +613,11 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
         // `__do_loopback`: a recursive bind is `copy_tree` of the source mount
         // and every mount below it, grafted at the target — a self-bind
         // (`mount --rbind /x /x`) included, which stacks a copy of `/x` and of
-        // each submount, exactly as mountinfo shows on Linux.
-        let descendants = if flags & MS_REC != 0 {
-            current_clone_mount_subtree(source_base, true)
-                .map(|(_, descendants)| descendants)
-                .unwrap_or_default()
-        } else {
-            alloc::vec::Vec::new()
-        };
+        // each submount, exactly as mountinfo shows on Linux. An unbindable
+        // source is -EINVAL, and an unbindable mount below it is left out. A
+        // bind that is not recursive is -EINVAL as well where something is
+        // locked in place on the source (`has_locked_children`).
+        let recursive = flags & MS_REC != 0;
         // systemd protects procfs control files (ProtectHostname=,
         // ProtectKernelTunables=) by bind-mounting a file over itself before a
         // read-only remount. That must create a REAL mount entry — even for a
@@ -623,19 +651,9 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
         // binds as a FileMount, and overmounting is explicitly supported
         // (see `VfsRegistry::mount`'s doc), so a self-bind succeeds and never
         // reaches this arm at all.
-        return match current_bind_mount(&auth, source_resolved.as_str(), target.as_str()) {
-            Ok(_h) => {
-                for (relative, fs) in descendants {
-                    let child_target = if target == "/" {
-                        alloc::format!("/{}", relative.trim_start_matches('/'))
-                    } else {
-                        alloc::format!("{}{}", target.trim_end_matches('/'), relative)
-                    };
-                    let _ =
-                        current_mount_arc_with_flags(&auth, child_target.as_str(), fs, mnt_flags);
-                }
-                ctx.set_return(SyscallReturn::ok(0));
-            }
+        let bound = current_bind_mount(&auth, source_base, target.as_str(), recursive);
+        return match bound {
+            Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
             Err(e) => {
                 let result = bind_errno(e);
                 pressure_ns_diag::report(
@@ -660,6 +678,11 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
         ctx.set_return(enodev);
         return;
     };
+    // `do_new_mount`: `if (!err && !mount_capable(fc)) err = -EPERM;`.
+    if !mount_capable(&fs_type) {
+        ctx.set_return(errno_ret(EPERM));
+        return;
+    }
     if target_is_non_dir(&target) {
         ctx.set_return(errno_ret(ENOTDIR));
         return;
@@ -685,12 +708,20 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
         source.as_str()
     };
     ctx.set_return(match fs_type.init(&request) {
-        Ok(fs) => {
-            match current_mount_arc_with_source(&auth, &target, fs, mnt_flags, Some(devname)) {
-                Ok(_) => SyscallReturn::ok(0),
-                Err(error) => mount_attach_errno(error),
+        // `do_new_mount_fc`: `mount_too_revealing`.
+        Ok(fs) => match unrevealing_mount_flags(&*fs, mnt_flags) {
+            None => errno_ret(EPERM),
+            Some(mnt_flags) => {
+                narf_filesystem::super_owner::record(&fs, new_superblock_owner(&fs_type));
+                match current_mount_arc_with_source(&auth, &target, fs, mnt_flags, Some(devname)) {
+                    Ok(_) => SyscallReturn::ok(0),
+                    Err(error) => {
+                        narf_filesystem::super_owner::release_unused();
+                        mount_attach_errno(error)
+                    }
+                }
             }
-        }
+        },
         Err(error) => mount_attach_errno(error),
     });
 }

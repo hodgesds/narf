@@ -33,7 +33,12 @@ extern crate alloc;
 use narf_drivers_audio_core::{native_firmware, native_irq, native_pci, native_pcm};
 
 pub mod codec;
+pub mod dyn_pcm;
 pub mod ids;
+#[cfg(feature = "builtin")]
+pub mod pin_retask;
+pub mod sof;
+pub mod sof_dsp_param;
 
 #[cfg(feature = "builtin")]
 pub mod hda;
@@ -51,6 +56,7 @@ narf_driver! {
         author: "narf",
         description: "HD Audio controller",
         target_domain: "scratch",
+        required_caps: "BusDevice:Write",
     },
     register: do_register,
 }

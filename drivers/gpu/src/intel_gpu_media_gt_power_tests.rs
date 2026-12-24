@@ -447,7 +447,11 @@ fn smoke_media_gt_slpc_failures_stop_gt1_and_disable_c6() -> TestResult {
     let (_, fence) = guc
         .submit_user(now + 2, context.clone(), UserBatch(batch), None)
         .unwrap();
-    let (now, _) = media_until(&mut guc, &w, &mut hw, now + 3, |_| fence.result().is_some());
+    // Retired, not only signalled at the breadcrumb: the stop below must
+    // find no retirement H2G still queued ahead of the GUCRC handback.
+    let (now, _) = media_until(&mut guc, &w, &mut hw, now + 3, |_| {
+        fence.result().is_some() && !context.busy()
+    });
     assert_eq!(fence.result(), Some(Ok(())));
     assert_eq!(result.verify(), Ok(()));
     assert_eq!(context.check_epoch(publication.epoch), Ok(()));

@@ -223,6 +223,52 @@ fn smoke_fdt_console_stdout_pl011() -> TestResult {
 }
 kernel_test_in!("firmware/fdt", smoke_fdt_console_stdout_pl011);
 
+fn smoke_fdt_console_stdout_mini_uart() -> TestResult {
+    use fdt::console::{ConsoleKind, ConsoleNode};
+    // The Pi default with Bluetooth on the PL011: stdout-path names
+    // the mini-UART by alias. It resolves through /soc ranges, with
+    // no clock rate invented for the aux clock.
+    let want_aux = ConsoleNode {
+        kind: ConsoleKind::Bcm2835Aux,
+        base: 0xfe21_5040,
+        size: 0x40,
+        clock_hz: None,
+    };
+    if fdt::console::stdout_console_node(&pi_tree(b"serial1:115200n8\0")) != Some(want_aux) {
+        return TestResult::Fail("stdout-path alias to the mini-UART");
+    }
+    if fdt::console::stdout_console_node(&pi_tree(b"/soc/serial@7e215040\0")) != Some(want_aux) {
+        return TestResult::Fail("stdout-path path to the mini-UART");
+    }
+    // Naming the PL011 still picks the PL011, and an unusable named
+    // node (the disabled uart2) falls back to the first enabled
+    // PL011 — never to the unnamed mini-UART.
+    for stdout in [&b"serial0\0"[..], b"/soc/serial@7e201400\0", b"/nowhere\0"] {
+        match fdt::console::stdout_console_node(&pi_tree(stdout)) {
+            Some(node)
+                if node.kind == ConsoleKind::Pl011
+                    && node.base == 0xfe20_1000
+                    && node.clock_hz.is_none() => {}
+            _ => return TestResult::Fail("PL011 console / fallback selection"),
+        }
+    }
+    // QEMU virt keeps its stated fixed-clock rate through the
+    // family-agnostic lookup.
+    match fdt::console::stdout_console_node(&virt_tree(b"/pl011@9000000\0")) {
+        Some(node)
+            if node.kind == ConsoleKind::Pl011
+                && node.base == 0x0900_0000
+                && node.clock_hz == Some(24_000_000) => {}
+        _ => return TestResult::Fail("QEMU virt console node"),
+    }
+    let bare = build_rooted(&[], &[]);
+    if fdt::console::stdout_console_node(&bare).is_some() {
+        return TestResult::Fail("a tree without a UART");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("firmware/fdt", smoke_fdt_console_stdout_mini_uart);
+
 fn smoke_fdt_pl011_nodes_enumeration() -> TestResult {
     use fdt::console::Pl011Node;
     let blank = Pl011Node {

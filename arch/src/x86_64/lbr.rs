@@ -130,3 +130,174 @@ pub unsafe fn read_tos() -> u8 {
     // SAFETY: caller-asserted.
     (unsafe { rdmsr(MSR_LBR_TOS) } & 0xFF) as u8
 }
+
+/// LBR branch-filter programming (#4100; Intel SDM Vol.3 §18.4
+/// LBR + MSR_LBR_SELECT): the select MSR filters captured branches
+/// by privilege (CPL_EQ_0 / CPL_NEQ_0), type (JCC, near rel call,
+/// near ind call, near ret, near ind jump, other), and call-stack
+/// mode. perf's branch_sample_type must translate to exactly these
+/// bits; a filter that captures nothing is a bug, not an empty stack.
+pub const LBR_SELECT_CPL_EQ_0: u64 = 1 << 0;
+pub const LBR_SELECT_CPL_NEQ_0: u64 = 1 << 1;
+pub const LBR_SELECT_JCC: u64 = 1 << 2;
+pub const LBR_SELECT_NEAR_REL_CALL: u64 = 1 << 3;
+pub const LBR_SELECT_NEAR_IND_CALL: u64 = 1 << 4;
+pub const LBR_SELECT_NEAR_RET: u64 = 1 << 5;
+pub const LBR_SELECT_NEAR_IND_JUMP: u64 = 1 << 6;
+pub const LBR_SELECT_OTHER: u64 = 1 << 7;
+pub const LBR_SELECT_EN_CALLSTACK: u64 = 1 << 8;
+
+pub const LBR_SELECT_TYPE_MASK: u64 = LBR_SELECT_JCC
+    | LBR_SELECT_NEAR_REL_CALL
+    | LBR_SELECT_NEAR_IND_CALL
+    | LBR_SELECT_NEAR_RET
+    | LBR_SELECT_NEAR_IND_JUMP
+    | LBR_SELECT_OTHER;
+
+/// perf branch_sample_type bits (perf_event.h) this translator
+/// consumes; duplicated here so the arch layer does not depend on
+/// the userspace perf module.
+pub const BRANCH_USER: u64 = 1 << 0;
+pub const BRANCH_KERNEL: u64 = 1 << 1;
+pub const BRANCH_ANY: u64 = 1 << 3;
+pub const BRANCH_ANY_CALL: u64 = 1 << 4;
+pub const BRANCH_ANY_RETURN: u64 = 1 << 5;
+pub const BRANCH_IND_CALL: u64 = 1 << 6;
+pub const BRANCH_COND: u64 = 1 << 10;
+pub const BRANCH_CALL_STACK: u64 = 1 << 11;
+pub const BRANCH_IND_JUMP: u64 = 1 << 12;
+pub const BRANCH_CALL: u64 = 1 << 13;
+
+/// Translate a perf branch filter to MSR_LBR_SELECT. No privilege
+/// bits means both (Linux default); ANY sets every type bit.
+pub fn lbr_select_from_branch_type(branch_sample_type: u64) -> u64 {
+    let mut select = 0u64;
+    let user = branch_sample_type & BRANCH_USER != 0;
+    let kernel = branch_sample_type & BRANCH_KERNEL != 0;
+    if kernel || !user {
+        select |= LBR_SELECT_CPL_EQ_0;
+    }
+    if user || !kernel {
+        select |= LBR_SELECT_CPL_NEQ_0;
+    }
+    if branch_sample_type & BRANCH_ANY != 0 {
+        select |= LBR_SELECT_TYPE_MASK;
+    }
+    if branch_sample_type & BRANCH_COND != 0 {
+        select |= LBR_SELECT_JCC;
+    }
+    if branch_sample_type & (BRANCH_ANY_CALL | BRANCH_CALL) != 0 {
+        select |= LBR_SELECT_NEAR_REL_CALL | LBR_SELECT_NEAR_IND_CALL;
+    }
+    if branch_sample_type & BRANCH_IND_CALL != 0 {
+        select |= LBR_SELECT_NEAR_IND_CALL;
+    }
+    if branch_sample_type & BRANCH_ANY_RETURN != 0 {
+        select |= LBR_SELECT_NEAR_RET;
+    }
+    if branch_sample_type & BRANCH_IND_JUMP != 0 {
+        select |= LBR_SELECT_NEAR_IND_JUMP;
+    }
+    if branch_sample_type & BRANCH_CALL_STACK != 0 {
+        select |= LBR_SELECT_EN_CALLSTACK
+            | LBR_SELECT_NEAR_REL_CALL
+            | LBR_SELECT_NEAR_IND_CALL
+            | LBR_SELECT_NEAR_RET;
+    }
+    select
+}
+
+/// LBR stack depth by family (architectural LBR records): the
+/// branch stack record count perf reports is min(depth, requested).
+pub const fn lbr_depth_for_family(family: u32, model: u32) -> u32 {
+    match (family, model) {
+        // Nehalem/Westmere: 16; Sandy/Ivy: 16; Haswell+: 32.
+        (6, 0x1A..=0x2F) => 16,
+        (6, 0x3A..=0x4F) => 32,
+        (6, _) => 32,
+        _ => 0,
+    }
+}
+
+/// LBR_INFO decode: mispredict bit, cycle count field, TSX flags.
+pub const LBR_INFO_MISPRED: u64 = 1 << 63;
+pub const LBR_INFO_IN_TX: u64 = 1 << 62;
+pub const LBR_INFO_ABORT: u64 = 1 << 61;
+pub const LBR_INFO_CYCLES_MASK: u64 = 0xFFFF;
+
+pub const fn lbr_info_mispredicted(info: u64) -> bool {
+    info & LBR_INFO_MISPRED != 0
+}
+
+pub const fn lbr_info_cycles(info: u64) -> u64 {
+    info & LBR_INFO_CYCLES_MASK
+}
+
+/// Freeze-on-PMI is required for a coherent stack snapshot; without
+/// it the stack mutates while being read. The verdict names the
+/// requirement for the entry path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LbrSnapshotVerdict {
+    Coherent,
+    RefuseNoFreeze,
+    RefuseNoLbr,
+}
+
+pub fn lbr_snapshot_verdict(lbr_present: bool, freeze_on_pmi: bool) -> LbrSnapshotVerdict {
+    if !lbr_present {
+        LbrSnapshotVerdict::RefuseNoLbr
+    } else if !freeze_on_pmi {
+        LbrSnapshotVerdict::RefuseNoFreeze
+    } else {
+        LbrSnapshotVerdict::Coherent
+    }
+}
+
+#[cfg(test)]
+mod wave3_perf_lbr_filter_tests {
+    use super::*;
+
+    #[test]
+    fn any_user_filter() {
+        let select = lbr_select_from_branch_type(BRANCH_ANY | BRANCH_USER);
+        assert_eq!(select & LBR_SELECT_TYPE_MASK, LBR_SELECT_TYPE_MASK);
+        assert_ne!(select & LBR_SELECT_CPL_NEQ_0, 0);
+        assert_eq!(select & LBR_SELECT_CPL_EQ_0, 0);
+    }
+
+    #[test]
+    fn call_return_kernel_filter() {
+        let select =
+            lbr_select_from_branch_type(BRANCH_ANY_CALL | BRANCH_ANY_RETURN | BRANCH_KERNEL);
+        assert_ne!(select & LBR_SELECT_NEAR_REL_CALL, 0);
+        assert_ne!(select & LBR_SELECT_NEAR_RET, 0);
+        assert_eq!(select & LBR_SELECT_JCC, 0);
+        assert_ne!(select & LBR_SELECT_CPL_EQ_0, 0);
+        assert_eq!(select & LBR_SELECT_CPL_NEQ_0, 0);
+    }
+
+    #[test]
+    fn call_stack_mode() {
+        let select = lbr_select_from_branch_type(BRANCH_CALL_STACK | BRANCH_USER);
+        assert_ne!(select & LBR_SELECT_EN_CALLSTACK, 0);
+        assert_ne!(select & LBR_SELECT_NEAR_RET, 0);
+    }
+
+    #[test]
+    fn depth_and_info_decode() {
+        assert_eq!(lbr_depth_for_family(6, 0x1A), 16);
+        assert_eq!(lbr_depth_for_family(6, 0x3C), 32);
+        assert_eq!(lbr_depth_for_family(25, 0x61), 0);
+        let info = LBR_INFO_MISPRED | 123;
+        assert!(lbr_info_mispredicted(info));
+        assert_eq!(lbr_info_cycles(info), 123);
+        assert_eq!(
+            lbr_snapshot_verdict(true, false),
+            LbrSnapshotVerdict::RefuseNoFreeze
+        );
+        assert_eq!(
+            lbr_snapshot_verdict(true, true),
+            LbrSnapshotVerdict::Coherent
+        );
+    }
+}

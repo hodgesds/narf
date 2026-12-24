@@ -1,14 +1,15 @@
 # All drivers built in — today's build, bit-for-bit.
 # Every key the file expresses is "y"; groups with no selection
-# surface yet (gpu, wireless, usb, ...) are always in, so the
-# effective selection is exactly a plain `cargo narf build`.
-# Lane 1: net + storage tables only (design §5.2).
+# surface yet (gpu, ...) are always in, so the effective
+# selection is exactly a plain `cargo narf build`.
+# Net + storage + wireless + bluetooth + usb tables (design §5.2).
 
 [drivers.net]
 aqc1xx = "y"
 atheros = "y"
 bnxt = "y"
 cxgb4 = "y"
+e100 = "y"
 e1000 = "y"
 enic = "y"
 forcedeth = "y"
@@ -26,8 +27,10 @@ vmxnet3 = "y"
 
 [drivers.storage]
 ahci = "y"
+ata_piix = "y"
 megaraid = "y"
 mpt3sas = "y"
+pvscsi = "y"
 rtsx = "y"
 sdhci = "y"
 smartpqi = "y"
@@ -35,5 +38,52 @@ vmd = "y"
 nvme = "y"
 
 [drivers.platform]
+acpi_input = "y"
+samsung_hotkey = "y"
 system76_kbd = "y"
+thinkpad_hkey = "y"
 thinkpad_led = "y"
+[drivers.wireless]
+ath9k = "y"
+ath10k = "y"
+ath11k = "y"
+brcm = "y"
+iwlwifi = "y"
+mt76 = "y"
+rtl = "y"
+rtw = "y"
+[drivers.bluetooth]
+btintel_pcie = "y"
+btusb = "y"
+
+[drivers.usb]
+ax88179 = "y"
+cdc_acm = "y"
+cdc_ecm = "y"
+cdc_ncm = "y"
+ch341 = "y"
+cp210x = "y"
+ftdi = "y"
+pl2303 = "y"
+r8152 = "y"
+rndis = "y"
+storage = "y"
+
+[drivers.thunderbolt]
+nhi = "y"
+
+[drivers.video]
+uvcvideo = "y"
+
+[drivers.virtio]
+blk = "y"
+
+[drivers.gpu]
+amdgpu = "y"
+intel = "y"
+
+[drivers.fs]
+minix = "y"
+iso9660 = "y"
+fat = "y"
+exfat = "y"

@@ -70,6 +70,7 @@ pub const RTM_NEWNEIGH: u16 = 28;
 pub const RTM_DELNEIGH: u16 = 29;
 pub const RTM_GETNEIGH: u16 = 30;
 pub const RTM_NEWRULE: u16 = 32;
+pub const RTM_DELRULE: u16 = 33;
 pub const RTM_GETRULE: u16 = 34;
 pub const RTM_NEWQDISC: u16 = 36;
 pub const RTM_DELQDISC: u16 = 37;
@@ -161,6 +162,8 @@ pub const NDA_DST: u16 = 1;
 pub const NDA_LLADDR: u16 = 2;
 
 pub const FRA_PRIORITY: u16 = 6;
+pub const FRA_FWMARK: u16 = 10;
+pub const FRA_FWMASK: u16 = 16;
 pub const FRA_TABLE: u16 = 15;
 
 pub const TCA_KIND: u16 = 1;
@@ -755,6 +758,17 @@ fn build_newneigh(neigh: &NeighInfo<'_>, seq: u32, pid: u32) -> Vec<u8> {
 }
 
 fn build_newrule(family: u8, table: u8, priority: u32, seq: u32, pid: u32) -> Vec<u8> {
+    build_newrule_fwmark(family, table, priority, None, seq, pid)
+}
+
+fn build_newrule_fwmark(
+    family: u8,
+    table: u8,
+    priority: u32,
+    fwmark: Option<(u32, u32)>,
+    seq: u32,
+    pid: u32,
+) -> Vec<u8> {
     // struct fib_rule_hdr: family, dst_len, src_len, tos, table,
     // res1, res2, action, flags.
     let mut body = Vec::new();
@@ -765,6 +779,12 @@ fn build_newrule(family: u8, table: u8, priority: u32, seq: u32, pid: u32) -> Ve
     body.push(FR_ACT_TO_TBL);
     body.extend_from_slice(&0u32.to_ne_bytes());
     push_rtattr(&mut body, FRA_PRIORITY, &priority.to_ne_bytes());
+    if let Some((mark, mask)) = fwmark {
+        push_rtattr(&mut body, FRA_FWMARK, &mark.to_ne_bytes());
+        if mask != u32::MAX {
+            push_rtattr(&mut body, FRA_FWMASK, &mask.to_ne_bytes());
+        }
+    }
     push_rtattr(&mut body, FRA_TABLE, &(table as u32).to_ne_bytes());
     frame_message(RTM_NEWRULE, NLM_F_MULTI, seq, pid, &body)
 }
@@ -2091,7 +2111,8 @@ fn apply_qdisc_mutation(
         return apply_mqprio(msg_type, request, handle, parent, target);
     }
     // The software qdiscs of a device with a transmit-queue contract
-    // (`mq`, `pfifo_fast`, `pfifo`, `noqueue`, `fq_codel`); a kind-less
+    // (`mq`, `pfifo_fast`, `pfifo`, `pfifo_head_drop`, `bfifo`,
+    // `noqueue`, `fq_codel`, `fq`); a kind-less
     // delete names
     // one when no offload schedule is installed.
     if let Some(dev) = crate::iface::lookup_in(authority.net_ns_id, target) {
@@ -2461,6 +2482,13 @@ fn rtnl_newlink_create(
     if find_attr(request, 16, 12).is_some() || find_attr(request, 16, 14).is_some() {
         return Err(EOPNOTSUPP);
     }
+    // Creating a device already enslaved (`IFLA_MASTER` on the create
+    // request) is not wired; enslave it after creation instead.
+    if find_attr(request, 16, IFLA_MASTER)
+        .is_some_and(|raw| raw.get(..4).is_some_and(|v| v != [0, 0, 0, 0]))
+    {
+        return Err(EOPNOTSUPP);
+    }
     let Some(ops) = ops else {
         *msg = Some("Unknown device type");
         return Err(EOPNOTSUPP);
@@ -2716,6 +2744,45 @@ fn apply_mutation(
                     .and_then(|ops| ops.changelink)
                     .ok_or(EOPNOTSUPP)?;
                 changelink(&iface_name, Some(data))?;
+            }
+            // `IFLA_MASTER` (`rtnl_setlink` → `netdev_master_upper_dev_link`
+            // through the master's `ndo_add_slave`): enslave to a bond, or
+            // release with index 0 (`nomaster`). Before the flags, so one
+            // request can enslave a down slave and bring it up. A master
+            // that is not a bond is -EOPNOTSUPP, never a silent no-op.
+            if let Some(raw) = find_attr(request, 16, IFLA_MASTER) {
+                if !authority.net_admin {
+                    return Err(EPERM);
+                }
+                let master: [u8; 4] = raw.get(..4).ok_or(EINVAL)?.try_into().unwrap();
+                let master = u32::from_ne_bytes(master);
+                let current = crate::bonding::bond_of_slave(&iface_name)
+                    .or_else(|| crate::bridge::bridge_of_port(&iface_name));
+                if master == 0 {
+                    if let Some(bond) = crate::bonding::bond_of_slave(&iface_name) {
+                        crate::bonding::release_slave(&bond, &iface_name)?;
+                    } else if let Some(bridge) = crate::bridge::bridge_of_port(&iface_name) {
+                        crate::bridge::remove_port(&bridge, &iface_name)?;
+                    }
+                } else {
+                    let bond =
+                        iface_name_for_index_in(authority.net_ns_id, master).ok_or(ENODEV)?;
+                    if current.as_deref() != Some(bond.as_str()) {
+                        let _ = link_ops::take_extack();
+                        if crate::bonding::is_bond_master(&bond) {
+                            crate::bonding::enslave(&bond, &iface_name).inspect_err(|_| {
+                                *msg = link_ops::take_extack();
+                            })?;
+                        } else if crate::bridge::is_bridge_master(&bond) {
+                            crate::bridge::add_port(&bond, &iface_name).inspect_err(|_| {
+                                *msg = link_ops::take_extack();
+                            })?;
+                        } else {
+                            *msg = Some("master device is not a bond or bridge");
+                            return Err(EOPNOTSUPP);
+                        }
+                    }
+                }
             }
             let flags = u32::from_ne_bytes(request[24..28].try_into().map_err(|_| EINVAL)?);
             let change = u32::from_ne_bytes(request[28..32].try_into().map_err(|_| EINVAL)?);
@@ -3199,6 +3266,41 @@ fn apply_mutation(
                 _ => Err(EINVAL),
             }
         }
+        RTM_NEWRULE | RTM_DELRULE => {
+            // `ip rule add fwmark M[/mask] table T` (#4093).
+            if request.len() < NLMSG_HDRLEN + 12 {
+                return Err(EINVAL);
+            }
+            if request[NLMSG_HDRLEN] != AF_INET {
+                return Err(EOPNOTSUPP);
+            }
+            let attr_u32 = |kind: u16| -> Option<u32> {
+                find_attr(request, 12, kind)
+                    .filter(|raw| raw.len() == 4)
+                    .map(|raw| u32::from_ne_bytes(raw.try_into().unwrap()))
+            };
+            let priority = attr_u32(FRA_PRIORITY).unwrap_or(0);
+            if hdr.msg_type == RTM_DELRULE {
+                return if crate::route::fib_rule_delete(authority.net_ns_id, priority) {
+                    Ok(())
+                } else {
+                    Err(ENOENT)
+                };
+            }
+            let mark = attr_u32(FRA_FWMARK).ok_or(EOPNOTSUPP)?;
+            let mask = attr_u32(FRA_FWMASK).unwrap_or(u32::MAX);
+            let table = attr_u32(FRA_TABLE)
+                .map(|t| t as u8)
+                .unwrap_or(request[NLMSG_HDRLEN + 4]);
+            crate::route::fib_rule_add(crate::route::FibRule {
+                net_ns_id: authority.net_ns_id,
+                priority,
+                mark,
+                mask,
+                table,
+            });
+            Ok(())
+        }
         RTM_NEWQDISC | RTM_DELQDISC => apply_qdisc_mutation(request, hdr.msg_type, authority),
         RTM_DELLINK => rtnl_dellink(request, authority, events),
         _ => Err(EOPNOTSUPP),
@@ -3219,6 +3321,8 @@ fn is_mutation(msg_type: u16) -> bool {
             | RTM_DELNEIGH
             | RTM_NEWQDISC
             | RTM_DELQDISC
+            | RTM_NEWRULE
+            | RTM_DELRULE
     )
 }
 

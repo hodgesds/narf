@@ -25,6 +25,7 @@ aqc1xx = "y"
 atheros = "y"
 bnxt = "y"
 cxgb4 = "y"
+e100 = "y"
 e1000 = "n"
 enic = "y"
 forcedeth = "y"
@@ -42,10 +43,51 @@ vmxnet3 = "y"
 
 [drivers.storage]
 ahci = "y"
+ata_piix = "y"
 megaraid = "y"
 mpt3sas = "y"
+pvscsi = "y"
 rtsx = "y"
 sdhci = "y"
 smartpqi = "y"
 vmd = "y"
 nvme = "y"
+
+[drivers.wireless]
+ath9k = "y"
+ath10k = "y"
+ath11k = "y"
+brcm = "y"
+iwlwifi = "y"
+mt76 = "y"
+rtl = "y"
+rtw = "y"
+[drivers.bluetooth]
+btintel_pcie = "y"
+btusb = "y"
+
+[drivers.usb]
+ax88179 = "y"
+cdc_acm = "y"
+cdc_ecm = "y"
+cdc_ncm = "y"
+ch341 = "y"
+cp210x = "y"
+ftdi = "y"
+pl2303 = "y"
+r8152 = "y"
+rndis = "y"
+storage = "y"
+
+[drivers.thunderbolt]
+nhi = "y"
+
+[drivers.video]
+uvcvideo = "y"
+
+[drivers.virtio]
+blk = "y"
+
+[drivers.gpu]
+amdgpu = "y"
+intel = "y"

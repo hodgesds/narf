@@ -35,11 +35,20 @@
 //! `Prepared` borrows its image and VBIOS, so it cannot be retained
 //! here). Silicon-untested: no 7000-series card; fixture-validated
 //! sequencing only.
+//!
+//! Once every stage completes, `amdgpu_device_ip_late_init`'s
+//! `set_cg_state(GATE)` runs: the shared GC11 clock-gating owner
+//! ([`crate::amdgpu_gc11_gating`], `soc21.c`'s GC 11.0.0 flags under
+//! `amdgpu.cg_mask`). Its failure is logged, not fatal, as Linux ignores
+//! that call's result. GC 11.0.0's `set_pg_state(GATE)` is
+//! `amdgpu_gfx_off_ctrl(true)` only, and this boot never allows GFXOFF, so
+//! there is no power-gating half. Until Submitter, Vcn and Dcn execute the
+//! late init is unreachable on hardware; it is model-tested only.
 use crate::{
     amdgpu::AmdGpu,
     amdgpu_cp_navi22::Doorbells,
-    amdgpu_dmub as dmub, amdgpu_gddr6 as training, amdgpu_gmc_navi31 as gmc,
-    amdgpu_ih_navi31 as ih,
+    amdgpu_dmub as dmub, amdgpu_gc11_gating as gc11, amdgpu_gddr6 as training,
+    amdgpu_gmc_navi31 as gmc, amdgpu_ih_navi31 as ih,
     amdgpu_navi31_platform::{Skeleton, Stage, STAGES},
     amdgpu_navi31_power as power,
     amdgpu_psp13::Psp13FirmwareSet,
@@ -78,6 +87,10 @@ pub struct Report {
     pub gfx_boot: Option<psp::GfxBootStatus>,
     /// SDMA ring/IB proof once the Sdma stage has run.
     pub sdma: Option<sdma_queues::Proof>,
+    /// The GC11 clock-gating owner's state after late init (`Gated`, or
+    /// `Failed` / `Idle` when the GATE did not complete); `None` when the
+    /// owner could not be built.
+    pub gfx_clock_gating: Option<gc11::State>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,6 +221,10 @@ impl Firmware {
 
 trait Backend {
     async fn step(&mut self, stage: Stage) -> Result<(), Error>;
+    /// `amdgpu_device_ip_late_init`, once every stage completed. Its
+    /// failures are logged, never returned: Linux ignores the
+    /// `set_cg_state(GATE)` result there.
+    async fn late_init(&mut self);
     fn report(&self) -> Result<Report, Error>;
 }
 #[derive(Debug)]
@@ -227,6 +244,7 @@ impl<B: Backend> Sequence<B> {
                 return Err(e);
             }
         }
+        self.backend.late_init().await;
         let report = self.backend.report().inspect_err(|&e| {
             self.state = State::Failed(Stage::Dcn, e);
         })?;
@@ -306,6 +324,8 @@ struct Hardware {
     /// The retained BAR2 doorbell page, consumed by the Sdma stage.
     doorbells: Option<Doorbells>,
     sdma: Option<sdma_queues::Sdma>,
+    /// GC11 GFX clock gating, built at late init.
+    gating: Option<gc11::Gating>,
 }
 impl Backend for Hardware {
     async fn step(&mut self, stage: Stage) -> Result<(), Error> {
@@ -520,6 +540,32 @@ impl Backend for Hardware {
         }
         Ok(())
     }
+    async fn late_init(&mut self) {
+        use core::fmt::Write as _;
+        let cg_mask =
+            crate::amdgpu_rdna2::options::BootOptions::parse(narf_boot::args().raw()).cg_mask;
+        // SAFETY: constructor ownership of the GPU persists and this
+        // backend alone writes the GFX clock-gating registers; no access.
+        let gating = match unsafe { gc11::Gating::new(&self.gpu, self.authority, cg_mask) } {
+            Ok(gating) => self.gating.insert(gating),
+            Err(error) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: navi31 clock gating unavailable: {error:?}"
+                );
+                return;
+            }
+        };
+        // SAFETY: every stage completed: the Cp stage proved the RLC
+        // booted, GFXOFF was never allowed (GC is powered), and nothing
+        // else programs the RLC.
+        if let Err(error) = unsafe { gating.set_clockgating(true) }.await {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: navi31 GFX clock gating {error:?}"
+            );
+        }
+    }
     fn report(&self) -> Result<Report, Error> {
         Ok(Report {
             chip: self.chip,
@@ -530,6 +576,7 @@ impl Backend for Hardware {
             ih_delivery: self.ih_delivery,
             gfx_boot: self.gfx_boot,
             sdma: self.sdma.as_ref().map(sdma_queues::Sdma::proof),
+            gfx_clock_gating: self.gating.as_ref().map(gc11::Gating::state),
         })
     }
 }
@@ -666,6 +713,7 @@ impl ColdBoot {
                     gfx_boot: None,
                     doorbells: Some(doorbells),
                     sdma: None,
+                    gating: None,
                 },
                 state: State::Prepared,
             }),
@@ -702,3 +750,191 @@ impl ColdBoot {
 #[cfg(feature = "kernel-test")]
 #[path = "amdgpu_navi31_boot_tests.rs"]
 mod tests;
+
+/// ColdBoot stage gate: an out-of-range stage is refused, graphics firmware
+/// must be loaded and the BAR2 doorbell mapped before Cp/Sdma-class stages
+/// execute, and without silicon verification a stage is fixture-only and
+/// never claimed as hardware-proven.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Navi31StageGateInput {
+    /// stage index.
+    pub stage_index: u32,
+    /// stage count.
+    pub stage_count: u32,
+    /// fw loaded.
+    pub fw_loaded: bool,
+    /// doorbell mapped.
+    pub doorbell_mapped: bool,
+    /// silicon verified.
+    pub silicon_verified: bool,
+}
+
+/// Outcome of the Navi31 ColdBoot stage gate core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Navi31StageGateDecision {
+    /// ExecuteStage.
+    ExecuteStage,
+    /// FixtureOnly.
+    FixtureOnly,
+    /// DeferFirmware.
+    DeferFirmware,
+    /// DeferDoorbell.
+    DeferDoorbell,
+    /// RefuseStage.
+    RefuseStage,
+}
+
+/// Decide the navi31 stage gate outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_navi31_stage_gate(input: Navi31StageGateInput) -> Navi31StageGateDecision {
+    if input.stage_index >= input.stage_count {
+        return Navi31StageGateDecision::RefuseStage;
+    }
+    if !input.fw_loaded {
+        return Navi31StageGateDecision::DeferFirmware;
+    }
+    if !input.doorbell_mapped {
+        return Navi31StageGateDecision::DeferDoorbell;
+    }
+    if !input.silicon_verified {
+        return Navi31StageGateDecision::FixtureOnly;
+    }
+    Navi31StageGateDecision::ExecuteStage
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn navi31_stage_gate_decision_code(decision: Navi31StageGateDecision) -> u32 {
+    match decision {
+        Navi31StageGateDecision::ExecuteStage => 0,
+        Navi31StageGateDecision::FixtureOnly => 1,
+        Navi31StageGateDecision::DeferFirmware => 2,
+        Navi31StageGateDecision::DeferDoorbell => 3,
+        Navi31StageGateDecision::RefuseStage => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn navi31_stage_gate_is_refusal(decision: Navi31StageGateDecision) -> bool {
+    matches!(decision, Navi31StageGateDecision::RefuseStage)
+}
+
+#[cfg(test)]
+mod navi31_stage_gate_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn navi31_stage_gate_decision_table() {
+        assert_eq!(
+            decide_navi31_stage_gate(Navi31StageGateInput {
+                stage_index: 9,
+                stage_count: 9,
+                fw_loaded: true,
+                doorbell_mapped: true,
+                silicon_verified: true
+            }),
+            Navi31StageGateDecision::RefuseStage
+        );
+        assert_eq!(
+            decide_navi31_stage_gate(Navi31StageGateInput {
+                stage_index: 6,
+                stage_count: 9,
+                fw_loaded: false,
+                doorbell_mapped: true,
+                silicon_verified: false
+            }),
+            Navi31StageGateDecision::DeferFirmware
+        );
+        assert_eq!(
+            decide_navi31_stage_gate(Navi31StageGateInput {
+                stage_index: 7,
+                stage_count: 9,
+                fw_loaded: true,
+                doorbell_mapped: false,
+                silicon_verified: false
+            }),
+            Navi31StageGateDecision::DeferDoorbell
+        );
+        assert_eq!(
+            decide_navi31_stage_gate(Navi31StageGateInput {
+                stage_index: 7,
+                stage_count: 9,
+                fw_loaded: true,
+                doorbell_mapped: true,
+                silicon_verified: false
+            }),
+            Navi31StageGateDecision::FixtureOnly
+        );
+        assert_eq!(
+            decide_navi31_stage_gate(Navi31StageGateInput {
+                stage_index: 7,
+                stage_count: 9,
+                fw_loaded: true,
+                doorbell_mapped: true,
+                silicon_verified: true
+            }),
+            Navi31StageGateDecision::ExecuteStage
+        );
+        assert_eq!(
+            navi31_stage_gate_decision_code(Navi31StageGateDecision::ExecuteStage),
+            0
+        );
+        assert!(navi31_stage_gate_is_refusal(
+            Navi31StageGateDecision::RefuseStage
+        ));
+    }
+}
+
+/// ColdBoot stage execution matrix (#3795 census closure):
+/// the first eight stages execute; Submitter/Vcn/Dcn fail
+/// closed by name until verified GFX11/MES kernel queues and
+/// the DCN executor exist. This table is the single record
+/// the census tracker closes against -- a stage may move to
+/// `Executes` only with its owner in tree, never by editing
+/// this table alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageExecution {
+    Executes,
+    FailsClosedNamed,
+}
+
+pub const NAVI31_STAGE_EXECUTION: [(Stage, StageExecution); 11] = [
+    (Stage::MemoryTraining, StageExecution::Executes),
+    (Stage::Psp, StageExecution::Executes),
+    (Stage::Smu, StageExecution::Executes),
+    (Stage::Gmc, StageExecution::Executes),
+    (Stage::Ih, StageExecution::Executes),
+    (Stage::Thermal, StageExecution::Executes),
+    (Stage::Cp, StageExecution::Executes),
+    (Stage::Sdma, StageExecution::Executes),
+    (Stage::Submitter, StageExecution::FailsClosedNamed),
+    (Stage::Vcn, StageExecution::FailsClosedNamed),
+    (Stage::Dcn, StageExecution::FailsClosedNamed),
+];
+
+pub const fn navi31_executing_stages() -> u32 {
+    let mut n = 0;
+    let mut i = 0;
+    while i < NAVI31_STAGE_EXECUTION.len() {
+        if matches!(NAVI31_STAGE_EXECUTION[i].1, StageExecution::Executes) {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+#[cfg(test)]
+mod navi31_stage_matrix_tests {
+    use super::*;
+    #[test]
+    fn eight_execute_three_fail_closed() {
+        assert_eq!(navi31_executing_stages(), 8);
+        assert_eq!(NAVI31_STAGE_EXECUTION.len(), 11);
+    }
+}

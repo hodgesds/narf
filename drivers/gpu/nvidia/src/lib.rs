@@ -61,6 +61,7 @@ narf_driver! {
         author: "narf",
         description: "NVIDIA GPU driver (Maxwell through Ada Lovelace)",
         target_domain: "graphics",
+        required_caps: "BusDevice:Write",
     },
     register: do_register => i32,
 }

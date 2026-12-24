@@ -141,7 +141,18 @@ impl DevWatchdog {
     fn start_inner(dev: Weak<dyn NetdevWatchdog>, timeo_ns: u64) -> Arc<Inner> {
         let inner = Arc::new(Inner {
             timer: TimerList::new(watchdog_timer_fn, 0),
-            work: WorkStruct::new(WorkFn::Sync(watchdog_work_fn)),
+            // Built-in domain scoping (#4011 S4, census in
+            // `docs/BUILTIN_DOMAIN_SCOPING.md`): the recovery work
+            // runs in DRIVER_0 ("net"). Audit: every
+            // `NetdevWatchdog` implementor is a built-in NIC driver
+            // (FRAME code resetting its own hardware); no module
+            // callback, BPF program, foreign tagged heap or private
+            // slot is on this path. Recovery may wait on hardware,
+            // as the LED engine's I2C `set_brightness` may.
+            work: WorkStruct::new_in_domain(
+                WorkFn::Sync(watchdog_work_fn),
+                narf_lib::id::DomainId::DRIVER_0,
+            ),
             dev,
             timeo_jiffies: timer::ns_to_jiffies(timeo_ns).max(1),
             fired: AtomicU64::new(0),

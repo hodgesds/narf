@@ -175,9 +175,12 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static, E: Environment + 'static> De
         };
         if spawn {
             let device = self.clone();
-            crate::platform::scheduler::spawn(async move {
+            // Boxed: constructing the run_admin future by value in
+            // this sync callback was a 60 KiB stack frame
+            // (frame-budget gate, ci 50418063293).
+            crate::platform::scheduler::spawn(alloc::boxed::Box::pin(async move {
                 device.run_admin().await;
-            });
+            }));
         }
     }
     /// `rtl.ko`: the `IFF_UP` a module never receives (the netif bridge owns
@@ -290,9 +293,12 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static, E: Environment + 'static> De
         }
         if spawn {
             let device = self.clone();
-            crate::platform::scheduler::spawn(async move {
+            // Boxed: constructing the run_admin future by value in
+            // this sync callback was a 60 KiB stack frame
+            // (frame-budget gate, ci 50418063293).
+            crate::platform::scheduler::spawn(alloc::boxed::Box::pin(async move {
                 device.run_admin().await;
-            });
+            }));
         }
         result.map_err(|_| WirelessError::HardwareError)
     }
@@ -308,16 +314,23 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static, E: Environment + 'static> De
             };
             let mut state = self.state.lock().await;
             state.clear_transmit();
+            // Heap-built sub-futures: holding the park/resume_parked
+            // state machines by value made this closure a 30008-byte
+            // frame (frame-budget gate, ci 50422896967), and a direct
+            // `Box::pin(..)` here still reserves the child future's
+            // slot in this frame (29992 bytes, ci 50449116849).
+            // `future_heap::build` constructs in an inline-never frame
+            // and retains the future on the heap.
             let result = if event.up() && event.current() {
                 // Every real UP follows initial DOWN or another real DOWN.
                 // Even a coalesced reversal must retire the old association;
                 // an unfinished earlier wake may have left RX-only state.
-                match state.service.park().await {
-                    Ok(()) => state.service.resume_parked().await,
+                match crate::future_heap::build(|| state.service.park()).await {
+                    Ok(()) => crate::future_heap::build(|| state.service.resume_parked()).await,
                     Err(error) => Err(error),
                 }
             } else {
-                state.service.park().await
+                crate::future_heap::build(|| state.service.park()).await
             };
             if result.is_err() {
                 state.clear_transmit();
@@ -339,7 +352,7 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static, E: Environment + 'static> De
             if event.up() && !current && same {
                 // Registration loss during an actual wake cannot publish to a
                 // successor. Finish this old device's park under its own grant.
-                let _ = state.service.park().await;
+                let _ = crate::future_heap::build(|| state.service.park()).await;
                 drop(state);
                 self.close();
                 self.admin.lock().running = false;

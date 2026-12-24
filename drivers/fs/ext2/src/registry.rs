@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux kernel credits: see LICENSES.md.
+// Linux kernel credits: fs/super.c:sget_fc / grab_super at b90c984d615e;
+// see LICENSES.md#linux-kernel-credits.
+// NARF source: drivers/fs/btrfs/src/registry.rs at 84787f2e98da,
+// https://github.com/hodgesds/narf (MOUNT_LOCK lookup-or-create).
 
 //! One mounted volume per block device.
 //!
@@ -12,13 +15,34 @@
 //! each other. A second mount that would change the read-only state is
 //! refused with EBUSY, as Linux refuses it ("Can't mount, would change RO
 //! state").
+//!
+//! Only one volume is ever built over a device at a time, and never while
+//! the previous one is still being torn down:
+//!
+//! - [`MOUNT_LOCK`] serialises lookup-or-create, as `sget_fc` publishes a
+//!   nascent superblock under `sb_lock` and `grab_super` makes a concurrent
+//!   mounter wait for `SB_BORN`. Two racing first mounts used to each run
+//!   `ext4_fill_super`'s superblock update; the loser's volume then dropped
+//!   and marked the device clean under the winner's live mount.
+//! - A registered volume holds its [`Registration`] until its last-unmount
+//!   teardown has finished, which runs under the same lock. A mount that
+//!   finds the device's volume dead but still registered waits for that
+//!   teardown, as `grab_super` waits out `SB_DYING`, instead of building a
+//!   new volume that the old one's final "clean" superblock write would
+//!   overwrite.
 
+use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_block::{BlockDeviceSync, SyncBlock};
 use narf_driver_runtime::DomainId;
+use narf_filesystem::fs_registry::mount_wait;
 use narf_filesystem::FsError;
+use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::mount_opts::PolicyOptions;
@@ -26,20 +50,51 @@ use crate::volume::Ext2Volume;
 
 type Volume = Ext2Volume<SyncBlock>;
 
-/// Live volumes by the identity of the registered device they mount.
-static MOUNTED: IrqSafeSpinLock<Vec<(usize, Weak<Volume>)>> = IrqSafeSpinLock::new(Vec::new());
+/// Serialises volume construction and last-unmount teardown (see the
+/// module documentation). Held across the construction's device I/O, so an
+/// async mutex. Never held while a registered volume's last reference can
+/// drop on the holder's task: that volume's teardown takes it.
+pub(crate) static MOUNT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Set while a registered volume exists, alive or still tearing down;
+/// cleared by its teardown under [`MOUNT_LOCK`].
+pub(crate) type Registration = Arc<AtomicBool>;
+
+struct Entry {
+    /// The identity of the registered device the volume mounts.
+    key: usize,
+    volume: Weak<Volume>,
+    registered: Registration,
+}
+
+static MOUNTED: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
 
 fn device_key(dev: &Arc<dyn BlockDeviceSync>) -> usize {
     Arc::as_ptr(dev) as *const () as usize
 }
 
-fn live(key: usize) -> Option<Arc<Volume>> {
+enum Lookup {
+    Live(Arc<Volume>),
+    /// Dropped, its teardown not yet finished.
+    Dying,
+    Vacant,
+}
+
+fn lookup(key: usize) -> Lookup {
     let mut mounted = MOUNTED.lock();
-    mounted.retain(|(_, weak)| weak.strong_count() > 0);
-    mounted
-        .iter()
-        .find(|(k, _)| *k == key)
-        .and_then(|(_, weak)| weak.upgrade())
+    mounted.retain(|e| e.volume.strong_count() > 0 || e.registered.load(Ordering::Acquire));
+    let mut dying = false;
+    for entry in mounted.iter().filter(|e| e.key == key) {
+        match entry.volume.upgrade() {
+            Some(volume) => return Lookup::Live(volume),
+            None => dying = true,
+        }
+    }
+    if dying {
+        Lookup::Dying
+    } else {
+        Lookup::Vacant
+    }
 }
 
 fn share(
@@ -60,7 +115,15 @@ fn share(
 /// `read_only` is what the caller asked for; a refused read-write request
 /// is the caller's to report (the named `ext4` constructor does).
 pub fn mount(dev: Arc<dyn BlockDeviceSync>, read_only: bool) -> Result<Arc<Volume>, FsError> {
-    mount_with_options(dev, read_only, false, PolicyOptions::default())
+    mount_wait(mount_async(dev, read_only))
+}
+
+/// [`mount`], awaited.
+pub async fn mount_async(
+    dev: Arc<dyn BlockDeviceSync>,
+    read_only: bool,
+) -> Result<Arc<Volume>, FsError> {
+    mount_with_options_async(dev, read_only, false, PolicyOptions::default()).await
 }
 
 /// [`mount`] with ext4's `noload` and the `errors=` / `data_err=`
@@ -73,32 +136,70 @@ pub fn mount_with_options(
     noload: bool,
     policy: PolicyOptions,
 ) -> Result<Arc<Volume>, FsError> {
-    let key = device_key(&dev);
-    if let Some(existing) = live(key) {
-        return share(existing, read_only, policy);
-    }
-    let async_dev = SyncBlock::new(dev);
-    let volume = narf_filesystem::fs_registry::mount_wait(Volume::mount_with_options(
-        async_dev,
+    mount_wait(mount_with_options_async(dev, read_only, noload, policy))
+}
+
+type Construction = Pin<Box<dyn Future<Output = Result<Arc<Volume>, FsError>>>>;
+
+/// The new volume's mount, built in this frame straight into the heap and
+/// polled through the box: its state stays out of the caller's poll frame,
+/// which the kernel stack-frame budget bounds (`build/frame-budget.txt`).
+#[inline(never)]
+fn construct(
+    dev: Arc<dyn BlockDeviceSync>,
+    read_only: bool,
+    noload: bool,
+    policy: PolicyOptions,
+) -> Construction {
+    Box::pin(Volume::mount_with_options(
+        SyncBlock::new(dev),
         DomainId::DRIVER_0,
         read_only,
         noload,
         policy,
-    ))?;
-    let mut mounted = MOUNTED.lock();
-    mounted.retain(|(_, weak)| weak.strong_count() > 0);
-    // A mount that raced this one and registered first wins: this volume is
-    // dropped unused.
-    if let Some(existing) = mounted
-        .iter()
-        .find(|(k, _)| *k == key)
-        .and_then(|(_, weak)| weak.upgrade())
-    {
-        drop(mounted);
-        return share(existing, read_only, policy);
+    ))
+}
+
+/// [`mount_with_options`], awaited.
+pub async fn mount_with_options_async(
+    dev: Arc<dyn BlockDeviceSync>,
+    read_only: bool,
+    noload: bool,
+    policy: PolicyOptions,
+) -> Result<Arc<Volume>, FsError> {
+    let key = device_key(&dev);
+    loop {
+        let serial = MOUNT_LOCK.lock().await;
+        match lookup(key) {
+            // Released before `share`: a refused share drops `existing`,
+            // which may by then be the last reference, and its teardown
+            // takes the lock.
+            Lookup::Live(existing) => {
+                drop(serial);
+                return share(existing, read_only, policy);
+            }
+            // The old volume's teardown is queued on, or about to take,
+            // the lock: let it run, then look again.
+            Lookup::Dying => {
+                drop(serial);
+                narf_scheduler::yield_now().await;
+                continue;
+            }
+            Lookup::Vacant => {}
+        }
+        // A volume that fails to mount is dropped here, unregistered: its
+        // teardown does not take the lock.
+        let volume = construct(dev, read_only, noload, policy).await?;
+        let registered = Arc::new(AtomicBool::new(true));
+        volume.register(registered.clone());
+        MOUNTED.lock().push(Entry {
+            key,
+            volume: Arc::downgrade(&volume),
+            registered,
+        });
+        drop(serial);
+        return Ok(volume);
     }
-    mounted.push((key, Arc::downgrade(&volume)));
-    Ok(volume)
 }
 
 #[doc(hidden)]

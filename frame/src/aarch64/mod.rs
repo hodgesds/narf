@@ -59,6 +59,15 @@ pub fn loaded_low() -> bool {
 /// # Safety
 /// Must be called exactly once, on the BSP, at EL1, with IRQs masked.
 pub unsafe fn init_traps() {
+    // TPIDR_EL1 is UNKNOWN at reset and entry code treats zero as
+    // "per-CPU stacks not installed yet" (trap::init_percpu_stacks
+    // publishes the real block later); zero it before the vector
+    // table goes live so that check is sound from the first entry.
+    // SAFETY: TPIDR_EL1 is an EL1 software register with no
+    // architectural side effect.
+    unsafe {
+        core::arch::asm!("msr tpidr_el1, xzr", options(nomem, nostack));
+    }
     let vbar = core::ptr::addr_of!(__narf_vector_table) as u64;
     // SAFETY: address is the linker-provided vector-table base; 2 KiB
     // aligned by the asm's `.align 11`.

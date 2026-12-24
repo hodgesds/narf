@@ -35,13 +35,11 @@
 //!
 //! ## Big-integer arithmetic
 //!
-//! RSA-3072 means we work with 384-byte / 48-u64-limb numbers. The
-//! routines here use textbook schoolbook multiplication + binary
-//! square-and-multiply for modular exponentiation. This is slow but
-//! ample for the AKE_Init step (one encrypt per session). No
-//! Montgomery / Barrett reduction; we use the simple "shift then
-//! conditional-subtract" reduce. All operations are little-endian
-//! limb-array.
+//! RSA-3072 means 384-byte / 48-limb numbers. The exponentiation is
+//! [`crate::bignum`]'s Montgomery arithmetic (shared with the `rsa`
+//! akcipher in [`crate::rsa`]): square-and-multiply over the public
+//! exponent, the constant-time fixed window for the test-only private
+//! path.
 //!
 //! No GPL Linux source consulted; RFC 8017 + the PKCS #1 v2.2 erratum
 //! are self-contained.
@@ -52,6 +50,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+use crate::bignum::{self, Monty};
 use crate::sha256::Sha256;
 
 /// RSA-3072 modulus length in bytes.
@@ -71,7 +70,8 @@ pub const HDCP_RSA_PUB_EXP_F4: u64 = 65537;
 pub enum OaepError {
     /// Message too long for the RSA modulus length (RFC 8017 §7.1.1).
     MessageTooLong,
-    /// Modulus length not the expected RSA-3072 size.
+    /// Modulus length not the expected RSA-3072 size, or a modulus the
+    /// primitive cannot use (even or zero).
     BadModulusLen,
     /// Seed wasn't `hLen` bytes.
     BadSeedLen,
@@ -84,191 +84,29 @@ pub enum OaepError {
     DecryptionError,
 }
 
-// ── Big-integer (u64-limb little-endian) ─────────────────────────────
+// ── RSA primitive ─────────────────────────────────────────────────────
 
-/// Big-endian byte array → little-endian u64-limb array.
-fn be_bytes_to_limbs(be: &[u8; RSA_3072_LEN]) -> [u64; N_LIMBS] {
-    let mut out = [0u64; N_LIMBS];
-    // Limb 0 is the least-significant 8 bytes. Bytes at indices [376..384]
-    // are LS-byte octets in BE → limb 0.
-    for (i, limb) in out.iter_mut().enumerate() {
-        let off = RSA_3072_LEN - (i + 1) * 8;
-        *limb = u64::from_be_bytes([
-            be[off],
-            be[off + 1],
-            be[off + 2],
-            be[off + 3],
-            be[off + 4],
-            be[off + 5],
-            be[off + 6],
-            be[off + 7],
-        ]);
-    }
-    out
-}
-
-/// little-endian u64-limb array → big-endian byte array.
-fn limbs_to_be_bytes(limbs: &[u64; N_LIMBS]) -> [u8; RSA_3072_LEN] {
+/// `base^exp mod n` on 384-byte big-endian operands over
+/// [`crate::bignum`]'s Montgomery arithmetic (constant-time when
+/// `secret`). `None` for an even or zero modulus.
+fn rsa_pow(
+    n_be: &[u8; RSA_3072_LEN],
+    base_be: &[u8; RSA_3072_LEN],
+    exp: &[u64],
+    secret: bool,
+) -> Option<[u8; RSA_3072_LEN]> {
+    let n = bignum::from_be_bytes(n_be, N_LIMBS)?;
+    let top = n.iter().rposition(|&l| l != 0)? + 1;
+    let ctx = Monty::new(&n[..top])?;
+    let base = ctx.reduce(&bignum::from_be_bytes(base_be, N_LIMBS)?);
+    let r = if secret {
+        ctx.pow_ct(&base, exp)
+    } else {
+        ctx.pow_vartime(&base, exp)
+    };
     let mut out = [0u8; RSA_3072_LEN];
-    for (i, limb) in limbs.iter().enumerate() {
-        let off = RSA_3072_LEN - (i + 1) * 8;
-        out[off..off + 8].copy_from_slice(&limb.to_be_bytes());
-    }
-    out
-}
-
-/// Compare two limb arrays. Returns:
-///   <0  if a < b
-///    0  if a == b
-///   >0  if a > b
-fn limb_cmp(a: &[u64], b: &[u64]) -> core::cmp::Ordering {
-    debug_assert_eq!(a.len(), b.len());
-    for i in (0..a.len()).rev() {
-        match a[i].cmp(&b[i]) {
-            core::cmp::Ordering::Equal => {}
-            o => return o,
-        }
-    }
-    core::cmp::Ordering::Equal
-}
-
-/// Schoolbook multiplication: `out[0..2N] = a[0..N] * b[0..N]`. Each
-/// limb is u64 → the product per inner step fits a u128, accumulated
-/// with carry.
-fn mul_full(a: &[u64; N_LIMBS], b: &[u64; N_LIMBS]) -> [u64; 2 * N_LIMBS] {
-    let mut out = [0u64; 2 * N_LIMBS];
-    for i in 0..N_LIMBS {
-        let mut carry: u64 = 0;
-        for j in 0..N_LIMBS {
-            // (out[i+j] + a[i]*b[j] + carry) fits in 128 bits even when
-            // each operand is at its max u64::MAX.
-            let prod = (a[i] as u128) * (b[j] as u128) + out[i + j] as u128 + carry as u128;
-            out[i + j] = prod as u64;
-            carry = (prod >> 64) as u64;
-        }
-        out[i + N_LIMBS] = carry;
-    }
-    out
-}
-
-/// Subtract `b` from `a` in place (assumes `a >= b`). Returns the borrow
-/// out (0 if no underflow, 1 if underflow).
-fn sub_in_place(a: &mut [u64], b: &[u64]) -> u64 {
-    debug_assert_eq!(a.len(), b.len());
-    let mut borrow: u64 = 0;
-    for i in 0..a.len() {
-        let (t1, b1) = a[i].overflowing_sub(b[i]);
-        let (t2, b2) = t1.overflowing_sub(borrow);
-        a[i] = t2;
-        borrow = (b1 as u64) | (b2 as u64);
-    }
-    borrow
-}
-
-/// Bit count of a number stored as limbs (returns position of highest
-/// set bit + 1 → "bit length"). Used only by the slow division below;
-/// not in the hot path.
-fn bit_len(x: &[u64]) -> usize {
-    for i in (0..x.len()).rev() {
-        if x[i] != 0 {
-            return 64 * i + (64 - x[i].leading_zeros() as usize);
-        }
-    }
-    0
-}
-
-/// Shift-left `x` by 1 bit, in place; returns the bit shifted out the top.
-fn shl1_in_place(x: &mut [u64]) -> u64 {
-    let mut carry: u64 = 0;
-    for limb in x.iter_mut() {
-        let new_carry = *limb >> 63;
-        *limb = (*limb << 1) | carry;
-        carry = new_carry;
-    }
-    carry
-}
-
-/// `r = x mod m` for `x` of 2N limbs and `m` of N limbs. Bitwise long
-/// division — one bit shifted in per step. Slow but the bit-count is
-/// 2N*64 = 6144 bits for RSA-3072, ~6k iterations per reduce. We do this
-/// once per square / multiply (≈ 17 multiplies for F4), so ~100k
-/// iterations total per OAEP encrypt. Fine for AKE_Init.
-fn mod_reduce(x: &[u64; 2 * N_LIMBS], m: &[u64; N_LIMBS]) -> [u64; N_LIMBS] {
-    // Working remainder, big enough to hold one extra bit.
-    let mut r = [0u64; N_LIMBS + 1];
-    // Walk from highest bit of x down to bit 0.
-    let total_bits = 64 * 2 * N_LIMBS;
-    for bit_idx in (0..total_bits).rev() {
-        // Shift r left by 1, pulling in the next bit from x.
-        let bit_of_x = (x[bit_idx / 64] >> (bit_idx % 64)) & 1;
-        let _ = shl1_in_place(&mut r);
-        r[0] |= bit_of_x;
-
-        // If r >= m, subtract m. r is N+1 limbs; m is N limbs. The
-        // comparison must include r's top limb (which is 0 unless the
-        // last shift carried).
-        if r[N_LIMBS] > 0 || limb_cmp(&r[..N_LIMBS], m) != core::cmp::Ordering::Less {
-            // Subtract m from r[..N_LIMBS] and borrow into r[N_LIMBS].
-            let borrow = sub_in_place(&mut r[..N_LIMBS], m);
-            r[N_LIMBS] = r[N_LIMBS].wrapping_sub(borrow);
-        }
-    }
-    let mut out = [0u64; N_LIMBS];
-    out.copy_from_slice(&r[..N_LIMBS]);
-    out
-}
-
-/// `r = (a * b) mod m`.
-fn mul_mod(a: &[u64; N_LIMBS], b: &[u64; N_LIMBS], m: &[u64; N_LIMBS]) -> [u64; N_LIMBS] {
-    let prod = mul_full(a, b);
-    mod_reduce(&prod, m)
-}
-
-/// Modular exponentiation `r = base^exp mod m`. Right-to-left binary;
-/// `exp` is a u64 — sufficient for RSA-OAEP encrypt with public
-/// exponent F4 = 65537 (17 bits). The private-key path uses the bytes
-/// variant.
-fn pow_mod_u64(base: &[u64; N_LIMBS], exp: u64, m: &[u64; N_LIMBS]) -> [u64; N_LIMBS] {
-    // Identity (1 in limbs).
-    let mut result = [0u64; N_LIMBS];
-    result[0] = 1;
-    // result mod m — for any sensible modulus (>1), this is just 1.
-    let mut base = *base;
-    let mut e = exp;
-    while e > 0 {
-        if e & 1 == 1 {
-            result = mul_mod(&result, &base, m);
-        }
-        e >>= 1;
-        if e > 0 {
-            base = mul_mod(&base, &base, m);
-        }
-    }
-    result
-}
-
-/// Modular exponentiation with a big-int exponent (RSA-3072 private
-/// key path used for round-trip tests). Right-to-left binary.
-fn pow_mod_limbs(
-    base: &[u64; N_LIMBS],
-    exp: &[u64; N_LIMBS],
-    m: &[u64; N_LIMBS],
-) -> [u64; N_LIMBS] {
-    let mut result = [0u64; N_LIMBS];
-    result[0] = 1;
-    let mut base = *base;
-    let exp_bits = bit_len(exp);
-    for bit_idx in 0..exp_bits {
-        let limb_idx = bit_idx / 64;
-        let bit_in_limb = bit_idx % 64;
-        if (exp[limb_idx] >> bit_in_limb) & 1 == 1 {
-            result = mul_mod(&result, &base, m);
-        }
-        if bit_idx + 1 < exp_bits {
-            base = mul_mod(&base, &base, m);
-        }
-    }
-    result
+    out.copy_from_slice(&bignum::to_be_bytes(&r, RSA_3072_LEN));
+    Some(out)
 }
 
 // ── MGF1-SHA256 (RFC 8017 §B.2.1) ────────────────────────────────────
@@ -414,10 +252,7 @@ pub fn rsaes_oaep_sha256_encrypt(
 ) -> Result<[u8; RSA_3072_LEN], OaepError> {
     let em = oaep_encode(m, label, seed)?;
     // RSA primitive: c = em^e mod n.
-    let em_limbs = be_bytes_to_limbs(&em);
-    let n_limbs = be_bytes_to_limbs(n_be);
-    let c_limbs = pow_mod_u64(&em_limbs, e, &n_limbs);
-    Ok(limbs_to_be_bytes(&c_limbs))
+    rsa_pow(n_be, &em, &[e], false).ok_or(OaepError::BadModulusLen)
 }
 
 /// RSAES-OAEP-SHA256 decrypt — see module-level Manger-attack note;
@@ -429,11 +264,8 @@ pub fn rsaes_oaep_sha256_decrypt_for_test(
     c_be: &[u8; RSA_3072_LEN],
     label: &[u8],
 ) -> Result<Vec<u8>, OaepError> {
-    let c_limbs = be_bytes_to_limbs(c_be);
-    let n_limbs = be_bytes_to_limbs(n_be);
-    let d_limbs = be_bytes_to_limbs(d_be);
-    let em_limbs = pow_mod_limbs(&c_limbs, &d_limbs, &n_limbs);
-    let em = limbs_to_be_bytes(&em_limbs);
+    let d = bignum::from_be_bytes(d_be, N_LIMBS).ok_or(OaepError::DecryptionError)?;
+    let em = rsa_pow(n_be, c_be, &d, true).ok_or(OaepError::BadModulusLen)?;
     oaep_decode(em, label)
 }
 
@@ -496,7 +328,7 @@ pub mod tests {
 
     // Small RSA self-consistency test — we build a working 3072-bit
     // keypair from a small seed of primes is impractical inline. Instead,
-    // for the RSA primitive we exercise `pow_mod_u64` against a tractable
+    // for the RSA primitive we exercise `rsa_pow` against a tractable
     // identity: `1^e mod n == 1`, `(n-1)^2 mod n == 1`, etc. The full
     // OAEP round-trip is covered by the encode/decode smoke above; the
     // RSAEP primitive itself is covered here.
@@ -505,31 +337,27 @@ pub mod tests {
         let mut n_be = [0u8; RSA_3072_LEN];
         n_be[0] = 0x80; // MSB of bit 3071
         n_be[RSA_3072_LEN - 1] = 7;
-        let n_limbs = be_bytes_to_limbs(&n_be);
 
         // 1^65537 mod n == 1
-        let mut one = [0u64; N_LIMBS];
-        one[0] = 1;
-        let r = pow_mod_u64(&one, HDCP_RSA_PUB_EXP_F4, &n_limbs);
-        if r != one {
+        let mut one = [0u8; RSA_3072_LEN];
+        one[RSA_3072_LEN - 1] = 1;
+        if rsa_pow(&n_be, &one, &[HDCP_RSA_PUB_EXP_F4], false) != Some(one) {
             return TestResult::Fail("1^e mod n != 1");
         }
 
-        // (n-1)^2 mod n == 1 (since (-1)^2 = 1)
-        let mut nm1 = n_limbs;
-        // subtract 1
-        let mut borrow: u64 = 1;
-        for limb in nm1.iter_mut() {
-            let (t, b) = limb.overflowing_sub(borrow);
-            *limb = t;
-            borrow = b as u64;
-            if borrow == 0 {
-                break;
-            }
-        }
-        let r = pow_mod_u64(&nm1, 2, &n_limbs);
-        if r != one {
+        // (n-1)^2 mod n == 1 (since (-1)^2 = 1), both exponentiations.
+        let mut nm1 = n_be;
+        nm1[RSA_3072_LEN - 1] = 6;
+        if rsa_pow(&n_be, &nm1, &[2], false) != Some(one)
+            || rsa_pow(&n_be, &nm1, &[2], true) != Some(one)
+        {
             return TestResult::Fail("(n-1)^2 mod n != 1");
+        }
+        // An even modulus is refused, not miscomputed.
+        let mut even = n_be;
+        even[RSA_3072_LEN - 1] = 8;
+        if rsa_pow(&even, &one, &[3], false).is_some() {
+            return TestResult::Fail("even modulus accepted");
         }
         TestResult::Pass
     }
@@ -553,14 +381,14 @@ pub mod tests {
         // source size, we use a much smaller "pretend RSA-3072" check:
         // we artificially limit our test by forcing both exponents to
         // small u64 values and confirm `c^d mod n == m`. This tests
-        // the math layer (pow_mod_u64 / pow_mod_limbs / mod_reduce) for
+        // the math layer (`rsa_pow` over `crate::bignum`) for
         // self-consistency — full OAEP wrapping is covered by the
         // encode/decode smoke and the MGF1 smoke.
         //
         // n must be at least 3072 bits, so it stays as the synthetic
         // 2^3071 + small_value. We exercise encrypt → "decrypt with d=1"
         // sanity: c = m^1 mod n == m mod n. This proves the wiring of
-        // be_bytes_to_limbs / limbs_to_be_bytes / pow_mod through the
+        // the byte conversion and exponentiation through the
         // public API.
         let mut n_be = [0u8; RSA_3072_LEN];
         n_be[0] = 0xFF; // top bit set → 3072-bit modulus
@@ -575,16 +403,8 @@ pub mod tests {
         }
         // c^1 mod n should equal (c mod n). Since c is already in
         // [0, n), this gives back c. Verifies the RSAEP path end-to-end.
-        let mut d_be = [0u8; RSA_3072_LEN];
-        d_be[RSA_3072_LEN - 1] = 1;
-        let decrypted_em_limbs = pow_mod_limbs(
-            &be_bytes_to_limbs(&c),
-            &be_bytes_to_limbs(&d_be),
-            &be_bytes_to_limbs(&n_be),
-        );
-        let decrypted_em = limbs_to_be_bytes(&decrypted_em_limbs);
-        if decrypted_em != c {
-            return TestResult::Fail("c^1 mod n != c — pow_mod_limbs broken");
+        if rsa_pow(&n_be, &c, &[1], true) != Some(c) {
+            return TestResult::Fail("c^1 mod n != c — rsa_pow broken");
         }
         TestResult::Pass
     }

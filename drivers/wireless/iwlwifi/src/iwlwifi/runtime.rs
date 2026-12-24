@@ -2872,6 +2872,8 @@ mod bz_tests;
 #[cfg(feature = "builtin")]
 #[path = "runtime_ap.rs"]
 mod ap;
+#[path = "runtime_monitor.rs"]
+mod monitor;
 
 #[cfg(feature = "builtin")]
 #[path = "runtime_p2p.rs"]

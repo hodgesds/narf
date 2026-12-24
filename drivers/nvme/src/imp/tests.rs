@@ -213,6 +213,53 @@ fn smoke_nvme_admin_passthrough_identify() -> TestResult {
 }
 kernel_test_in!("drivers/nvme", smoke_nvme_admin_passthrough_identify);
 
+/// The controller's Commands Supported and Effects log decides which I/O
+/// commands need no privilege: QEMU lists Read and Write as supported, and
+/// no vendor command.
+fn smoke_nvme_effects_log() -> TestResult {
+    use super::chardev::{EFFECTS_CSUPP, EFFECTS_LBCC};
+    use super::Controller;
+    use narf_bus::x86_64::ECAM_DEFAULT_BASE;
+    use narf_bus::{bootstrap_registry_authority, claim_device_cap, devices, BusKind};
+    // SAFETY: ECAM is identity-mapped; bus::init is idempotent.
+    let _ = unsafe { narf_bus::init(ECAM_DEFAULT_BASE) };
+    let devs = devices();
+    let nvme_dev = devs.iter().find(|d| {
+        matches!(d.kind, BusKind::Pcie { .. }) && d.id.vendor == 0x1B36 && d.id.device == 0x0010
+    });
+    let Some(dev) = nvme_dev.copied() else {
+        return TestResult::Skip("no QEMU NVMe controller in this flavour");
+    };
+    let authority = bootstrap_registry_authority();
+    let (_handle, dev_cap) = match claim_device_cap(&authority, dev.addr) {
+        Ok(ok) => ok,
+        Err(_) => return TestResult::Fail("claim_device_cap failed for NVMe"),
+    };
+    let mut ctrl = Controller::from_device(dev);
+    // As after a log that never came: bring-up forgets it.
+    ctrl.io_effects = Some(alloc::vec::Vec::new());
+    if ctrl.bring_up(&dev_cap).is_err() {
+        return TestResult::Fail("Controller::bring_up failed");
+    }
+    if ctrl
+        .identify
+        .is_none_or(|i| i.lpa & super::LPA_CMD_EFFECTS_LOG == 0)
+    {
+        return TestResult::Skip("this QEMU has no command effects log");
+    }
+    if ctrl.io_command_effects(0x02) != EFFECTS_CSUPP {
+        return TestResult::Fail("Read must be supported and change nothing");
+    }
+    if ctrl.io_command_effects(0x01) != EFFECTS_CSUPP | EFFECTS_LBCC {
+        return TestResult::Fail("Write must be supported and change blocks");
+    }
+    if ctrl.io_command_effects(0xc0) & EFFECTS_CSUPP != 0 {
+        return TestResult::Fail("a vendor command must not be listed as supported");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/nvme", smoke_nvme_effects_log);
+
 fn smoke_nvme_io_round_trip() -> TestResult {
     // End-to-end NVMe I/O: bring up, create one I/O queue pair,
     // write a 512-byte pattern at LBA 0, read it back, compare.
@@ -1100,6 +1147,24 @@ fn smoke_nvme_rescan_no_change_qemu() -> TestResult {
     if ctrl.namespaces().len() != before {
         return TestResult::Fail("rescan changed the namespace set without reporting it");
     }
+    // A recorded block size that is out of date is a change, and reaches the
+    // gate-free data path's snapshot too.
+    let Some(ns) = ctrl.namespaces.first_mut() else {
+        return TestResult::Skip("the QEMU controller has no namespace");
+    };
+    let lba_bytes = ns.lba_bytes;
+    ns.lba_bytes = lba_bytes * 2;
+    ctrl.io_path_dirty = false;
+    ctrl.geometry_unknown = true;
+    if !matches!(ctrl.rescan_namespaces(), Ok(true)) {
+        return TestResult::Fail("rescan did not report a changed block size");
+    }
+    if ctrl.namespaces()[0].lba_bytes != lba_bytes {
+        return TestResult::Fail("rescan did not correct the block size");
+    }
+    if !ctrl.io_path_dirty || ctrl.geometry_unknown {
+        return TestResult::Fail("rescan must refresh the data path and settle the geometry");
+    }
     TestResult::Pass
 }
 kernel_test_in!("drivers/nvme", smoke_nvme_rescan_no_change_qemu);
@@ -1546,6 +1611,78 @@ fn smoke_admin_sanitize_status_log_decode() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/nvme/admin", smoke_admin_sanitize_status_log_decode);
+
+fn smoke_admin_ana_log_decode() -> TestResult {
+    use super::admin::{get_ana_log, AnaLog, AnaState, LID_ANA, OPC_GET_LOG_PAGE};
+    // Builder: Get Log Page, LID 0x0C, controller NSID, caller numd.
+    let sqe = get_ana_log(3, 0x2000, 255);
+    if sqe.opcode != OPC_GET_LOG_PAGE
+        || sqe.cdw10 & 0xff != LID_ANA as u32
+        || sqe.nsid != 0xFFFF_FFFF
+        || (sqe.cdw10 >> 16) & 0xffff != 255
+    {
+        return TestResult::Fail("ANA log SQE layout wrong");
+    }
+    // Two groups: group 1 optimized with NSIDs 1,2; group 2
+    // inaccessible with NSID 3. Header 16 B, descriptors 32 B each.
+    let mut buf = alloc::vec![0u8; 16 + (32 + 8) + (32 + 4)];
+    buf[0..8].copy_from_slice(&9u64.to_le_bytes());
+    buf[8..10].copy_from_slice(&2u16.to_le_bytes());
+    let g1 = 16;
+    buf[g1..g1 + 4].copy_from_slice(&1u32.to_le_bytes());
+    buf[g1 + 4..g1 + 8].copy_from_slice(&2u32.to_le_bytes());
+    buf[g1 + 8..g1 + 16].copy_from_slice(&4u64.to_le_bytes());
+    buf[g1 + 16] = 1;
+    buf[g1 + 32..g1 + 36].copy_from_slice(&1u32.to_le_bytes());
+    buf[g1 + 36..g1 + 40].copy_from_slice(&2u32.to_le_bytes());
+    let g2 = g1 + 40;
+    buf[g2..g2 + 4].copy_from_slice(&2u32.to_le_bytes());
+    buf[g2 + 4..g2 + 8].copy_from_slice(&1u32.to_le_bytes());
+    buf[g2 + 16] = 3;
+    buf[g2 + 32..g2 + 36].copy_from_slice(&3u32.to_le_bytes());
+    let Some(log) = AnaLog::decode(&buf) else {
+        return TestResult::Fail("ANA log refused");
+    };
+    if log.change_count != 9
+        || log.groups.len() != 2
+        || log.groups[0].group_id != 1
+        || log.groups[0].change_count != 4
+        || log.groups[0].state != AnaState::Optimized
+        || !log.groups[0].state.is_accessible()
+        || log.groups[0].nsids != [1, 2]
+        || log.groups[1].state != AnaState::Inaccessible
+        || log.groups[1].state.is_accessible()
+        || log.group_for_nsid(3).map(|g| g.group_id) != Some(2)
+        || log.group_for_nsid(99).is_some()
+    {
+        return TestResult::Fail("ANA log fields wrong");
+    }
+    // Truncations refuse: short header, cut descriptor, cut NSID
+    // list, and a namespace count that overruns the buffer.
+    if AnaLog::decode(&buf[..15]).is_some()
+        || AnaLog::decode(&buf[..40]).is_some()
+        || AnaLog::decode(&buf[..buf.len() - 1]).is_some()
+    {
+        return TestResult::Fail("truncated ANA log accepted");
+    }
+    buf[g1 + 4..g1 + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+    if AnaLog::decode(&buf).is_some() {
+        return TestResult::Fail("ANA log with overrunning nnsids accepted");
+    }
+    // Reserved state kept raw; zero groups is a valid empty log.
+    buf[g1 + 4..g1 + 8].copy_from_slice(&2u32.to_le_bytes());
+    buf[g1 + 16] = 0x77;
+    if AnaLog::decode(&buf).map(|l| l.groups[0].state) != Some(AnaState::Reserved(0x77)) {
+        return TestResult::Fail("reserved ANA state not kept raw");
+    }
+    let mut empty = [0u8; 16];
+    empty[0..8].copy_from_slice(&1u64.to_le_bytes());
+    if AnaLog::decode(&empty).map(|l| l.groups.len()) != Some(0) {
+        return TestResult::Fail("empty ANA log refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/nvme/admin", smoke_admin_ana_log_decode);
 
 fn smoke_admin_get_log_page_smart_layout() -> TestResult {
     use super::admin::{get_smart_log, LID_SMART_HEALTH, OPC_GET_LOG_PAGE};

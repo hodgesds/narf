@@ -1296,6 +1296,7 @@ fn smoke_rtl8821ae_napc_v2_permission_bw40_and_5ghz() -> TestResult {
         max_bandwidth_mhz: bw,
         max_power_dbm: 20,
         flags: RegFlags::empty(),
+        dfs_cac_ms: 0,
     };
     let domain = RegulatoryDomain {
         country_code: *b"US",
@@ -1898,6 +1899,7 @@ fn smoke_rtl8821ae_ht40_regrant_and_iqk_bandwidth_restore() -> TestResult {
             max_bandwidth_mhz: bw,
             max_power_dbm: 20,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     };
     let op = Operating {
@@ -2136,6 +2138,7 @@ fn smoke_rtl8821ae_5ghz_band_channel_and_bw80() -> TestResult {
             max_bandwidth_mhz: 80,
             max_power_dbm: 20,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     };
     let run = |width| {
@@ -2433,6 +2436,7 @@ fn smoke_rtl8821ae_host_vht_capability_per_band() -> TestResult {
         max_bandwidth_mhz: bw,
         max_power_dbm: 20,
         flags: RegFlags::empty(),
+        dfs_cac_ms: 0,
     };
     let both = RegulatoryDomain {
         country_code: *b"US",

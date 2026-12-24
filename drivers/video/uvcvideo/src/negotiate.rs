@@ -8,7 +8,9 @@
 //! table, so they are host-tested and shared by both builds:
 //!
 //! * [`select_format`] maps the `VIDIOC_S_FMT`-committed V4L2 format back to
-//!   UVC `bFormatIndex`/`bFrameIndex` (Linux `uvc_v4l2_try_format()`).
+//!   UVC `bFormatIndex`/`bFrameIndex` (Linux `uvc_v4l2_try_format()`), and
+//!   the `VIDIOC_S_PARM` frame interval to one the frame supports (Linux
+//!   `uvc_try_frame_interval()`).
 //! * [`streaming_alts`] / [`select_alt`] pick the least-bandwidth
 //!   isochronous alternate setting that carries the committed
 //!   `dwMaxPayloadTransferSize` (Linux `uvc_video_init()` /
@@ -24,18 +26,20 @@ use crate::streaming::StreamFormat;
 pub struct Selection {
     pub format_index: u8,
     pub frame_index: u8,
-    /// The frame's default interval (100 ns units); `VIDIOC_S_PARM` is not
-    /// forwarded to modules, so the module streams at the frame default.
+    /// The frame interval to request (100 ns units): the supported one
+    /// nearest what the application asked for, or the frame's default.
     pub frame_interval: u32,
 }
 
-/// Resolve `(fourcc, width, height)` against the camera's formats. `None`
-/// when no advertised format matches exactly.
+/// Resolve `(fourcc, width, height)` against the camera's formats, and
+/// `interval` (100 ns units, 0 for the frame's default) to the supported
+/// interval nearest it. `None` when no advertised format matches exactly.
 pub fn select_format(
     formats: &[StreamFormat],
     fourcc: u32,
     width: u32,
     height: u32,
+    interval: u32,
 ) -> Option<Selection> {
     formats
         .iter()
@@ -47,7 +51,11 @@ pub fn select_format(
                 .map(|m| Selection {
                     format_index: f.format_index,
                     frame_index: m.frame_index,
-                    frame_interval: m.default_frame_interval,
+                    frame_interval: if interval == 0 {
+                        m.default_frame_interval
+                    } else {
+                        m.nearest_interval(interval)
+                    },
                 })
         })
 }
@@ -201,7 +209,7 @@ mod tests {
         let yuyv = u32::from_le_bytes(*b"YUYV");
         let mjpg = u32::from_le_bytes(*b"MJPG");
         assert_eq!(
-            select_format(&f, yuyv, 320, 240),
+            select_format(&f, yuyv, 320, 240, 0),
             Some(Selection {
                 format_index: 1,
                 frame_index: 2,
@@ -209,14 +217,45 @@ mod tests {
             })
         );
         assert_eq!(
-            select_format(&f, mjpg, 1280, 720).map(|s| (s.format_index, s.frame_index)),
+            select_format(&f, mjpg, 1280, 720, 0).map(|s| (s.format_index, s.frame_index)),
             Some((2, 1))
         );
         // A size only the other format offers, or an unknown fourcc.
-        assert_eq!(select_format(&f, yuyv, 1280, 720), None);
+        assert_eq!(select_format(&f, yuyv, 1280, 720, 0), None);
         assert_eq!(
-            select_format(&f, u32::from_le_bytes(*b"NV12"), 640, 480),
+            select_format(&f, u32::from_le_bytes(*b"NV12"), 640, 480, 0),
             None
         );
+    }
+
+    #[test]
+    fn requested_interval_snaps_to_what_the_frame_supports() {
+        let f = formats();
+        let yuyv = u32::from_le_bytes(*b"YUYV");
+        // The fixture frames list only 30 fps, so any request lands there.
+        assert_eq!(
+            select_format(&f, yuyv, 640, 480, 666_666).map(|s| s.frame_interval),
+            Some(333_333)
+        );
+        let mode = |list: Vec<u32>, cont: Option<(u32, u32, u32)>| crate::streaming::FrameMode {
+            frame_index: 1,
+            width: 640,
+            height: 480,
+            frame_intervals: list,
+            continuous_min: cont.map(|c| c.0),
+            continuous_max: cont.map(|c| c.1),
+            continuous_step: cont.map(|c| c.2),
+            default_frame_interval: 333_333,
+        };
+        // Discrete 30/15/5 fps: 12 fps is nearest 15.
+        let discrete = mode(alloc::vec![333_333, 666_666, 2_000_000], None);
+        assert_eq!(discrete.nearest_interval(833_333), 666_666);
+        assert_eq!(discrete.nearest_interval(1), 333_333);
+        // Continuous 60..5 fps in 1/60 s steps: a request snaps to the
+        // nearest step inside the range.
+        let cont = mode(Vec::new(), Some((166_666, 2_000_000, 166_666)));
+        assert_eq!(cont.nearest_interval(333_333), 333_332);
+        assert_eq!(cont.nearest_interval(10), 166_666);
+        assert_eq!(cont.nearest_interval(9_000_000), 1_999_992);
     }
 }

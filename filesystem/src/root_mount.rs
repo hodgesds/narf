@@ -346,13 +346,111 @@ pub fn automount_devices() -> (alloc::vec::Vec<narf_block::RegisteredBlockDevice
     (allowed, skipped)
 }
 
+/// Whether `entry` is on a disk made to be taken out: USB mass storage, or an
+/// SD card (`sdhci0`, `mmcblk0`, and `sd<N>` from the `sdhci` module). An eMMC
+/// (`emmc0`) is soldered in and counts as built in.
+fn on_removable_disk(entry: &narf_block::RegisteredBlockDevice) -> bool {
+    let disk = entry.parent.unwrap_or(entry.name);
+    ["usb-msc", "sdhci", "mmcblk"]
+        .iter()
+        .any(|prefix| disk.starts_with(*prefix))
+        || disk
+            .strip_prefix("sd")
+            .is_some_and(|number| number.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Whether `entry` carries the identity `selector` names, by what the
+/// partition scanner recorded or, for a disk without partitions, by its own
+/// superblock. A device name is no identity.
+fn carries_identity(
+    entry: &narf_block::RegisteredBlockDevice,
+    selector: &crate::root_selector::RootSelector,
+) -> bool {
+    use crate::root_selector::RootSelector;
+    match (selector, &entry.partition) {
+        (RootSelector::ByName(_), _) => false,
+        (RootSelector::ByPartLabel(label), Some(meta)) => meta.partlabel == *label,
+        (RootSelector::ByPartUuid(uuid), Some(meta)) => meta.partuuid.eq_ignore_ascii_case(uuid),
+        (RootSelector::ByFsUuid(uuid), Some(meta)) => meta.fs_uuid.eq_ignore_ascii_case(uuid),
+        (RootSelector::ByFsUuid(uuid), None) => {
+            narf_block::partition::discover_volume_uuid(entry.dev.as_ref())
+                .is_some_and(|found| found.eq_ignore_ascii_case(uuid))
+        }
+        (_, None) => false,
+    }
+}
+
+/// The registered block devices in the order an identity (a filesystem UUID,
+/// partition UUID or partition label) is looked up in: registration order, with
+/// every built-in disk before the removable ones. An identity is meant to be
+/// unique, so when both kinds carry it one is a copy, and the buses may be
+/// probed in any order.
+pub(crate) fn built_in_first() -> Vec<narf_block::RegisteredBlockDevice> {
+    let mut devices = narf_block::block_devices();
+    devices.sort_by_key(on_removable_disk);
+    devices
+}
+
+/// The registered block devices in the order the root walk tries them:
+/// [`built_in_first`] for an identity (`UUID=`, `PARTUUID=`, `PARTLABEL=`),
+/// registration order otherwise.
+pub(crate) fn walk_order(
+    selector: Option<&crate::root_selector::RootSelector>,
+) -> Vec<narf_block::RegisteredBlockDevice> {
+    if selector.is_some_and(|selector| !selector.is_name_only()) {
+        built_in_first()
+    } else {
+        narf_block::block_devices()
+    }
+}
+
+/// The names of the removable disks that carry the identity `selector` names
+/// as well, when the root was taken from the built-in disk `root`.
+pub(crate) fn passed_over(
+    root: &narf_block::RegisteredBlockDevice,
+    devices: &[narf_block::RegisteredBlockDevice],
+    selector: &crate::root_selector::RootSelector,
+) -> Vec<&'static str> {
+    if on_removable_disk(root) {
+        return Vec::new();
+    }
+    devices
+        .iter()
+        .filter(|other| {
+            on_removable_disk(other)
+                && narf_block::disk_policy::automount_allowed(other.name)
+                && carries_identity(other, selector)
+        })
+        .map(|other| other.name)
+        .collect()
+}
+
+/// Say which removable disks a mounted root was preferred to, and how to
+/// select one of them.
+#[inline(never)]
+fn report_passed_over(
+    root: &narf_block::RegisteredBlockDevice,
+    devices: &[narf_block::RegisteredBlockDevice],
+    selector: &crate::root_selector::RootSelector,
+) {
+    use core::fmt::Write as _;
+    for name in passed_over(root, devices, selector) {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  root-mount: {name} matches root= as well; built-in {} is used, root=/dev/{name} selects the other",
+            root.name
+        );
+    }
+}
+
 /// Walk the block registry and mount the first viable filesystem on /.
 /// Returns the report so the boot log knows what got mounted.
 ///
 /// Selection policy:
 /// - If `narf_boot::cmdline()` carries `root=<spec>`, only consider
 ///   devices that match the spec; no-match → return
-///   `RootMountError::SelectorNoMatch`.
+///   `RootMountError::SelectorNoMatch`. When a removable disk and a
+///   built-in one carry the same identity, the built-in one is tried first.
 /// - Otherwise, fall back to "first detected FS wins" in
 ///   registration order — the existing behaviour.
 pub fn try_mount_root(
@@ -452,7 +550,7 @@ pub fn try_mount_root_with_options(
     selector: Option<&crate::root_selector::RootSelector>,
     options: RootMountOptions,
 ) -> Result<MountReport, RootMountError> {
-    let devices = narf_block::block_devices();
+    let devices = walk_order(selector);
     let mut last_error: Option<RootMountError> = None;
     let mut saw_candidate = false;
     let mut skipped_by_policy = false;
@@ -474,8 +572,9 @@ pub fn try_mount_root_with_options(
         // for. ByName matches the registry-string; ByPartLabel /
         // ByPartUuid match the GPT metadata the partition scanner
         // attached at register_block_device_with_meta time
-        // (None = whole-disk parent or legacy-MBR partition, both
-        // never match a PARTLABEL/PARTUUID selector).
+        // (None = whole-disk parent, which never matches a
+        // PARTLABEL/PARTUUID selector; an MBR partition has no
+        // label).
         if let Some(sel) = selector {
             use crate::root_selector::RootSelector;
             match sel {
@@ -656,6 +755,9 @@ pub fn try_mount_root_with_options(
             && crate::root_bootlog::enabled(narf_boot::cmdline())
         {
             crate::root_bootlog::start(fs.as_ref());
+        }
+        if let Some(selector) = selector {
+            report_passed_over(entry, &devices, selector);
         }
         return Ok(MountReport {
             device_name: String::from(device_name),

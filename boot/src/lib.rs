@@ -19,13 +19,18 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
 
+extern crate alloc;
+
 pub mod args;
 pub mod bgrt;
+pub mod bzimage;
 pub mod dtb_crc;
+pub mod e820_map;
 pub mod esrt;
 pub mod firmware;
 pub mod info;
 pub mod memattr;
+pub mod psci_conduit;
 pub mod tpm_eventlog;
 
 #[cfg(target_arch = "x86_64")]
@@ -36,10 +41,11 @@ pub mod aarch64;
 
 pub use args::KernelCmdline;
 pub use firmware::{
-    efi_config_tables, find_efi_config_table, firmware_handoff, EfiConfigTables, FirmwareHandoff,
-    SmbiosEntryCopy,
+    efi_config_tables, find_efi_config_table, firmware_handoff, kexec_firmware, EfiConfigTables,
+    FirmwareHandoff, KexecFirmware, SmbiosEntryCopy,
 };
 pub use info::{validate_memory_map, BootError, BootInfo, MemRegion, MemRegionKind, RawBootInfo};
+pub use narf_boot_protocol::kexec;
 
 /// Bootloader-supplied kernel command-line as a `&'static str`.
 /// Empty before the per-arch `parse_raw` runs, or when the loader

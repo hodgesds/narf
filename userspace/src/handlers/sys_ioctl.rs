@@ -62,11 +62,13 @@ impl narf_filesystem::RemoteMm for GrabbedMm {
                     return Err(FsError::BadAddress);
                 }
             }
-            // SAFETY: as above; the identity map and COW tables are live.
-            if writable && !unsafe { mm.user_page_writable_or_resolve(at) } {
-                return Err(FsError::BadAddress);
-            }
-            pins.push(mm.pin_user_page(at).ok_or(FsError::BadAddress)?);
+            let pin = if writable {
+                // SAFETY: as above; the identity map and COW tables are live.
+                unsafe { mm.pin_user_page_for_write(at) }
+            } else {
+                mm.pin_user_page(at)
+            };
+            pins.push(pin.ok_or(FsError::BadAddress)?);
         }
         Ok(pins)
     }
@@ -139,7 +141,35 @@ impl narf_filesystem::ReservedFd for ReservedDeviceFd {
     }
 }
 
-struct DeviceIoctlContext {
+/// A network namespace as a device file keeps it
+/// ([`narf_filesystem::IoctlContext::net_ns`]).
+#[derive(Debug)]
+struct CallerNetNs {
+    /// `None` is the initial network namespace.
+    #[cfg(feature = "container")]
+    ns: Option<Arc<crate::namespaces::NetNamespace>>,
+}
+
+impl narf_filesystem::NetNs for CallerNetNs {
+    fn id(&self) -> u64 {
+        #[cfg(feature = "container")]
+        if let Some(ns) = &self.ns {
+            return ns.id();
+        }
+        0
+    }
+
+    fn capable(&self, cap: u32) -> bool {
+        let task = current_task_id();
+        #[cfg(feature = "container")]
+        if let Some(ns) = &self.ns {
+            return task_ns_capable(task, &ns.owner_user_ns(), cap);
+        }
+        task_capable(task, cap)
+    }
+}
+
+pub(super) struct DeviceIoctlContext {
     nonblocking: bool,
     /// The descriptor's access mode allows writing (`FMODE_WRITE`).
     writable: bool,
@@ -148,6 +178,18 @@ struct DeviceIoctlContext {
     /// `CLOCK_MONOTONIC` re-poll deadline of the park.
     restart_deadline_ns: core::sync::atomic::AtomicU64,
     restart_hint: narf_lib::sync::IrqSafeSpinLock<Option<narf_filesystem::FsFuture<'static, bool>>>,
+}
+
+impl DeviceIoctlContext {
+    /// For the caller's file with the status flags `status_flags`.
+    pub(super) fn new(status_flags: u32) -> Self {
+        Self {
+            nonblocking: status_flags & crate::fd::O_NONBLOCK != 0,
+            writable: crate::fd::opened_for_writing(status_flags),
+            restart_deadline_ns: core::sync::atomic::AtomicU64::new(0),
+            restart_hint: narf_lib::sync::IrqSafeSpinLock::new(None),
+        }
+    }
 }
 
 impl narf_filesystem::IoctlContext for DeviceIoctlContext {
@@ -218,12 +260,14 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
             if region.phys.get(index).is_none_or(|phys| phys.raw() == 0) {
                 self.read(va, &mut [0])?;
             }
-            // SAFETY: the calling task's live address space; the kernel
-            // identity map and COW tables are live during this syscall.
-            if writable && !unsafe { space.user_page_writable_or_resolve(at) } {
-                return Err(FsError::BadAddress);
-            }
-            pins.push(space.pin_user_page(at).ok_or(FsError::BadAddress)?);
+            let pin = if writable {
+                // SAFETY: the calling task's live address space; the kernel
+                // identity map and COW tables are live during this syscall.
+                unsafe { space.pin_user_page_for_write(at) }
+            } else {
+                space.pin_user_page(at)
+            };
+            pins.push(pin.ok_or(FsError::BadAddress)?);
         }
         Ok(pins)
     }
@@ -264,12 +308,40 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
     fn capable(&self, cap: u32) -> bool {
         capable(cap)
     }
+    fn fsuid(&self) -> Option<u32> {
+        Some(current_host_fsuid(current_task_id()))
+    }
+    fn euid(&self) -> Option<u32> {
+        Some(read_uidgid(current_task_id()).euid)
+    }
+    fn in_egroup(&self, gid: u32) -> bool {
+        let task = current_task_id();
+        read_uidgid(task).egid == gid || in_supplementary_groups(task, gid)
+    }
+    fn make_kuid(&self, uid: u32) -> Option<u32> {
+        uid_from_user(current_task_id(), uid)
+    }
+    fn make_kgid(&self, gid: u32) -> Option<u32> {
+        gid_from_user(current_task_id(), gid)
+    }
+    fn net_ns(&self) -> Option<Arc<dyn narf_filesystem::NetNs>> {
+        Some(Arc::new(CallerNetNs {
+            #[cfg(feature = "container")]
+            ns: crate::namespaces::current_net_ns(current_task_id()),
+        }))
+    }
+    fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool {
+        inode_owner_or_capable(current_task_id(), uid, gid)
+    }
     fn file(
         &self,
         number: i32,
     ) -> Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
+        // `fget`, which does not hand out an `O_PATH` file.
         crate::fd::with_table(current_task_id(), |t| {
-            t.get(number as u32).map(|entry| entry.ops.clone())
+            let flags = t.status_flags(number as u32)?;
+            let entry = t.get(number as u32)?;
+            (flags & crate::fd::O_PATH == 0).then(|| entry.ops.clone())
         })
         .flatten()
         .ok_or(narf_filesystem::FsError::BadFd)
@@ -1223,6 +1295,286 @@ fn pty_peer_path(task: u64, master_fd: u32, pty_id: u32) -> Option<alloc::string
     own.or_else(|| under(&alloc::format!("{dir}/pts")))
 }
 
+/// `fs/fuse/backing.c::fuse_backing_open` for the `struct fuse_backing_map`
+/// `map`:
+///
+/// ```text
+/// if (!fc->passthrough || !capable(CAP_SYS_ADMIN))      -EPERM
+/// if (map->flags || map->padding)                       -EINVAL
+/// file = fget(map->fd);                                 -EBADF
+/// if (!d_is_reg(...))                                   -EISDIR / -EINVAL
+/// if (backing_sb->s_stack_depth >= fc->max_stack_depth) -ELOOP
+/// ```
+///
+/// Linux opens the file again for each FUSE file with the credential kept
+/// here. NARF reads and writes the registered file itself, so it keeps to the
+/// access this descriptor was opened for. The error is a positive errno.
+fn fuse_backing_open(
+    task: u64,
+    conn: &narf_filesystem::fuse_conn::FuseConnection,
+    map: &[u8; 16],
+) -> Result<i32, i64> {
+    use narf_filesystem::FsError;
+    if !conn.passthrough() || !capable(CAP_SYS_ADMIN) {
+        return Err(EPERM);
+    }
+    // `flags` and `padding`.
+    if map[4..].iter().any(|&byte| byte != 0) {
+        return Err(EINVAL);
+    }
+    let backing_fd = u32::from_ne_bytes(map[..4].try_into().unwrap());
+    let backing = copy_fd_endpoint(task, backing_fd).ok_or(EBADF)?;
+    if backing.ops.stat().mode.file_type == narf_filesystem::FileType::Dir {
+        return Err(EISDIR);
+    }
+    let (readable, writable) = (backing.readable(), backing.writable());
+    conn.register_backing(backing.ops, readable, writable)
+        .map_err(|error| match error {
+            FsError::Unsupported => EPERM,
+            FsError::SymlinkLoop => ELOOP,
+            FsError::NoSpace => ENOSPC,
+            _ => EINVAL,
+        })
+}
+
+/// `BTRFS_IOCTL_MAGIC`, the type of every btrfs ioctl.
+const BTRFS_IOCTL_MAGIC: u32 = 0x94;
+const BTRFS_IOC_SUBVOL_CREATE: u32 = 0x5000_940e;
+const BTRFS_IOC_SUBVOL_CREATE_V2: u32 = 0x5000_9418;
+const BTRFS_IOC_SUBVOL_SETFLAGS: u32 = 0x4008_941a;
+const BTRFS_IOC_SNAP_DESTROY: u32 = 0x5000_940f;
+const BTRFS_IOC_SNAP_DESTROY_V2: u32 = 0x5000_943f;
+/// `BTRFS_SUBVOL_SPEC_BY_ID`: the argument names a subvolume by its id.
+const BTRFS_SUBVOL_SPEC_BY_ID: u64 = 1 << 4;
+
+/// Who answers a btrfs ioctl on a file, by the superblock it was opened on.
+enum BtrfsIoctlTarget {
+    /// A btrfs, or a file that no superblock is known of.
+    Btrfs(Option<Arc<narf_filesystem::SuperActive>>),
+    /// A FUSE server, which answers the ioctls on its files itself.
+    Server,
+    /// A filesystem without such ioctls, whoever the caller is.
+    Other,
+}
+
+fn btrfs_ioctl_target(file: Option<&crate::fd::OpenFileDescription>) -> BtrfsIoctlTarget {
+    let superblock = file.and_then(crate::fd::OpenFileDescription::mount_reference);
+    match superblock.as_ref().and_then(|active| active.filesystem()) {
+        Some(fs) if fs.magic() == narf_filesystem::super_magic::FUSE_SUPER_MAGIC => {
+            BtrfsIoctlTarget::Server
+        }
+        Some(fs) if fs.name() != "btrfs" => BtrfsIoctlTarget::Other,
+        _ => BtrfsIoctlTarget::Btrfs(superblock),
+    }
+}
+
+/// `mnt_want_write_file` for a btrfs ioctl. The error is a positive errno.
+fn btrfs_want_write(file: Option<&crate::fd::OpenFileDescription>) -> Result<(), i64> {
+    file.map_or(Ok(()), |file| {
+        mnt_want_write_file(file).map_err(|errno| -errno)
+    })
+}
+
+/// What the btrfs ioctls that change subvolumes or quotas ask of the caller
+/// and of the mount, in the order of `fs/btrfs/ioctl.c`:
+///
+/// ```text
+/// btrfs_ioctl_subvol_setflags: inode_owner_or_capable -EPERM, mnt_want_write_file
+/// __btrfs_ioctl_snap_create:   S_ISDIR -ENOTDIR, mnt_want_write_file, btrfs_may_create
+/// btrfs_ioctl_snap_destroy:    mnt_want_write_file, S_ISDIR -ENOTDIR, the lookup;
+///                              without CAP_SYS_ADMIN: -EPERM unless mounted with
+///                              user_subvol_rm_allowed, MAY_WRITE | MAY_EXEC on the
+///                              subvolume; btrfs_may_delete
+/// btrfs_ioctl_quota_ctl, ...:  mnt_want_write_file (after CAP_SYS_ADMIN)
+/// ```
+///
+/// It is done here because `DirOps::ioctl_async` carries no credential. `file`
+/// is what `ops` belongs to, and `input` the argument (empty for SETFLAGS,
+/// which is checked before it is read). The error is a positive errno: ENOTTY
+/// where `file` is on a filesystem that has none of these ioctls. `Some` is the
+/// id of the one subvolume that the caller may delete, for [`relay_fs_ioctl`].
+#[inline(never)]
+fn btrfs_ioctl_permission(
+    task: u64,
+    ops: &dyn narf_filesystem::FileOps,
+    file: Option<&crate::fd::OpenFileDescription>,
+    cmd: u32,
+    input: &[u8],
+) -> Result<Option<u64>, i64> {
+    const QUOTA_CTL: u32 = 0xc010_9428;
+    const QGROUP_ASSIGN: u32 = 0x4018_9429;
+    const QGROUP_CREATE: u32 = 0x4010_942a;
+    const QGROUP_LIMIT: u32 = 0x8030_942b;
+    const QUOTA_RESCAN: u32 = 0x4040_942c;
+
+    if !matches!(
+        cmd,
+        BTRFS_IOC_SUBVOL_SETFLAGS
+            | BTRFS_IOC_SUBVOL_CREATE
+            | BTRFS_IOC_SUBVOL_CREATE_V2
+            | BTRFS_IOC_SNAP_DESTROY
+            | BTRFS_IOC_SNAP_DESTROY_V2
+            | QUOTA_CTL
+            | QGROUP_ASSIGN
+            | QGROUP_CREATE
+            | QGROUP_LIMIT
+            | QUOTA_RESCAN
+    ) {
+        return Ok(None);
+    }
+    let superblock = match btrfs_ioctl_target(file) {
+        BtrfsIoctlTarget::Btrfs(superblock) => superblock,
+        BtrfsIoctlTarget::Server => return Ok(None),
+        BtrfsIoctlTarget::Other => return Err(ENOTTY),
+    };
+    let allowed = match cmd {
+        BTRFS_IOC_SUBVOL_SETFLAGS => {
+            let (uid, gid) = ops.owners();
+            if !inode_owner_or_capable(task, uid, gid) {
+                return Err(EPERM);
+            }
+            btrfs_want_write(file)
+        }
+        BTRFS_IOC_SUBVOL_CREATE | BTRFS_IOC_SUBVOL_CREATE_V2 => {
+            let dir = ops.as_dir().ok_or(ENOTDIR)?;
+            btrfs_want_write(file)?;
+            may_create_in(&*dir, task).map_err(|errno| -errno)
+        }
+        BTRFS_IOC_SNAP_DESTROY | BTRFS_IOC_SNAP_DESTROY_V2 => {
+            // `struct btrfs_ioctl_vol_args`, `struct btrfs_ioctl_vol_args_v2`.
+            let v2 = cmd == BTRFS_IOC_SNAP_DESTROY_V2;
+            let flags = input.get(16..24).ok_or(EINVAL)?;
+            let flags = u64::from_ne_bytes(flags.try_into().map_err(|_| EINVAL)?);
+            let name_offset = if v2 { 56 } else { 8 };
+            let raw_name = input.get(name_offset..).ok_or(EINVAL)?;
+            let by_id = v2 && flags & BTRFS_SUBVOL_SPEC_BY_ID != 0;
+            btrfs_want_write(file)?;
+            let dir = ops.as_dir().ok_or(ENOTDIR)?;
+            let admin = task_capable(task, CAP_SYS_ADMIN);
+            if by_id {
+                // LINUX-GAP: only the driver finds the subvolume of an id, so
+                // its owner is not known here. Whoever names one by its id
+                // needs CAP_SYS_ADMIN whatever the mount options are, and in a
+                // sticky directory counts as its owner only by owning the
+                // directory.
+                if !admin {
+                    return Err(EPERM);
+                }
+                let (uid, gid) = dir.dir_owners();
+                return may_delete_in(&*dir, uid, gid, task)
+                    .map(|()| None)
+                    .map_err(|errno| -errno);
+            }
+            let end = raw_name.iter().position(|&byte| byte == 0).ok_or(EINVAL)?;
+            let name = core::str::from_utf8(&raw_name[..end]).map_err(|_| EINVAL)?;
+            if matches!(name, "" | "." | "..") || name.contains('/') {
+                return Err(EINVAL);
+            }
+            dir_search_permitted_resolved(&*dir, task).map_err(copy_fs_errno)?;
+            let victim = poll_blocking(dir.lookup_dir_async(name))
+                .ok_or(EIO)?
+                .map_err(copy_fs_errno)?;
+            if !admin {
+                let user_may = superblock
+                    .as_ref()
+                    .and_then(|active| active.filesystem())
+                    .is_some_and(|fs| {
+                        fs.show_options()
+                            .split(',')
+                            // The last options hold the path of the subvolume.
+                            .take_while(|option| !option.starts_with("subvol"))
+                            .any(|option| option == "user_subvol_rm_allowed")
+                    });
+                if !user_may {
+                    return Err(EPERM);
+                }
+                dir_write_access(&*victim, task).map_err(copy_fs_errno)?;
+            }
+            let (uid, gid) = victim.dir_owners();
+            may_delete_in(&*dir, uid, gid, task).map_err(|errno| -errno)?;
+            if admin {
+                return Ok(None);
+            }
+            // The namespace of a btrfs inode is its subvolume. A plain
+            // directory in the mounted one has 0, which the driver does not
+            // find.
+            return Ok(Some(victim.dcache_identity().1));
+        }
+        // Those that change quotas.
+        _ => btrfs_want_write(file),
+    };
+    allowed.map(|()| None)
+}
+
+/// Has the filesystem of `ops` answer `cmd`. A new subvolume belongs to the
+/// caller, whatever the directory is like: `btrfs_new_subvol_inode` runs
+/// `inode_init_owner(.., NULL, S_IFDIR | (~current_umask() & S_IRWXUGO))`, so it
+/// takes no group and no setgid bit from a setgid directory. The default access
+/// list of the directory narrows the mode (`posix_acl_create`), but "Subvolumes
+/// don't inherit ACLs" (`btrfs_create_new_inode`).
+///
+/// `subvolume` is what [`btrfs_ioctl_permission`] answered: the subvolume to
+/// delete in place of the one that has the name by now.
+#[inline(never)]
+fn relay_fs_ioctl(
+    ops: &dyn narf_filesystem::FileOps,
+    cmd: u32,
+    arg: u64,
+    input: &[u8],
+    out_size: usize,
+    subvolume: Option<u64>,
+) -> Option<Result<narf_filesystem::FsIoctlReply, narf_filesystem::FsError>> {
+    if matches!(cmd, BTRFS_IOC_SUBVOL_CREATE | BTRFS_IOC_SUBVOL_CREATE_V2) {
+        if let Some(dir) = ops.as_dir() {
+            let mode = (0o777 & !current_umask()) as u16;
+            let (uid, gid) = current_fs_ids();
+            let attrs = narf_filesystem::NewDirAttrs {
+                perms: inherit_acls_from_parent(&*dir, mode, true).mode & 0o777,
+                uid,
+                gid,
+            };
+            return poll_blocking(dir.ioctl_new_dir_async(cmd, arg, input, attrs));
+        }
+    }
+    if let Some(id) = subvolume {
+        // `struct btrfs_ioctl_vol_args_v2`: `flags` is at 16, `subvolid` at 56.
+        // Flags that the driver does not know are its to refuse.
+        let mut by_id = input.to_vec();
+        let mut flags = BTRFS_SUBVOL_SPEC_BY_ID;
+        if cmd == BTRFS_IOC_SNAP_DESTROY_V2 {
+            flags |= u64::from_ne_bytes(input[16..24].try_into().unwrap());
+        }
+        by_id[16..24].copy_from_slice(&flags.to_ne_bytes());
+        by_id[56..64].copy_from_slice(&id.to_ne_bytes());
+        return poll_blocking(ops.ioctl_async(BTRFS_IOC_SNAP_DESTROY_V2, arg, &by_id, 0));
+    }
+    poll_blocking(ops.ioctl_async(cmd, arg, input, out_size))
+}
+
+/// [`btrfs_ioctl_permission`] for a snapshot of `source` in `destination`,
+/// which `file` has open (`__btrfs_ioctl_snap_create`): "Subvolume creation is
+/// not restricted, but snapshots are limited to own subvolumes only". A
+/// filesystem without snapshots answers EOPNOTSUPP.
+#[inline(never)]
+fn btrfs_snapshot_permission(
+    task: u64,
+    file: Option<&crate::fd::OpenFileDescription>,
+    source: &dyn narf_filesystem::DirOps,
+    destination: &dyn narf_filesystem::DirOps,
+) -> Result<(), i64> {
+    match btrfs_ioctl_target(file) {
+        BtrfsIoctlTarget::Btrfs(_) => {}
+        BtrfsIoctlTarget::Server => return Ok(()),
+        BtrfsIoctlTarget::Other => return Err(EOPNOTSUPP),
+    }
+    btrfs_want_write(file)?;
+    let (uid, gid) = source.dir_owners();
+    if !inode_owner_or_capable(task, uid, gid) {
+        return Err(EPERM);
+    }
+    may_create_in(destination, task).map_err(|errno| -errno)
+}
+
 // `drivers/tty/pty.c::ptm_open_peer` ends in `FD_ADD`, which is
 // `FD_PREPARE` + `fd_publish` over `get_unused_fd_flags`: a descriptor table
 // at RLIMIT_NOFILE is -EMFILE (the shared `errno::EMFILE`). These arms only
@@ -1239,16 +1591,38 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
     // before invoking the FileOps::ioctl body (which may take
     // device-internal locks of its own).
     let entry = fd::with_table(task, |t| {
-        t.get(fd)
-            .map(|e| (e.ops.clone(), t.status_flags(fd).unwrap_or(e.status_flags)))
+        let no_device_ioctl = t
+            .description(fd)
+            .is_some_and(|file| file.landlock_denies(crate::landlock::access_fs::IOCTL_DEV));
+        // A btrfs ioctl goes by the mount that this very file was opened on.
+        let btrfs_file = if (cmd >> 8) & 0xff == BTRFS_IOCTL_MAGIC {
+            t.description(fd)
+        } else {
+            None
+        };
+        t.get(fd).map(|e| {
+            let status_flags = t.status_flags(fd).unwrap_or(e.status_flags);
+            (e.ops.clone(), status_flags, no_device_ioctl, btrfs_file)
+        })
     });
-    let (ops, status_flags) = match entry {
+    let (ops, status_flags, no_device_ioctl, btrfs_file) = match entry {
         Some(Some(entry)) => entry,
         _ => {
             ctx.set_return(errno_ret(EBADF));
             return;
         }
     };
+    // `CLASS(fd, f)(fd)`: an `O_PATH` file is not open here. Nobody has checked
+    // what it may be used for.
+    if status_flags & crate::fd::O_PATH != 0 {
+        ctx.set_return(errno_ret(EBADF));
+        return;
+    }
+    // `security_file_ioctl` -> `hook_file_ioctl_common`.
+    if no_device_ioctl && !crate::landlock::device_ioctl_always_allowed(cmd) {
+        ctx.set_return(errno_ret(EACCES));
+        return;
+    }
     if cmd == 0x541B {
         if let Some(fifo) = ops
             .as_any()
@@ -1331,7 +1705,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             SyscallReturn::ok(0)
         } else if ops.tty_id().is_none() {
             errno_ret(ENOTTY)
-        } else if status_flags & crate::fd::O_ACCMODE == crate::fd::O_RDONLY {
+        } else if !crate::fd::opened_for_writing(status_flags) {
             errno_ret(EBADF)
         } else if narf_filesystem::console_tty::set_redirect(ops.clone()).is_err() {
             errno_ret(EBUSY)
@@ -1370,6 +1744,11 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
     const FS_IOC_GETFLAGS: u32 = 0x8008_6601;
     const FS_IOC_SETFLAGS: u32 = 0x4008_6602;
     if cmd == FS_IOC_GETFLAGS {
+        // `fuse_priv_ioctl_prepare`.
+        if !ops.admits_caller() {
+            ctx.set_return(errno_ret(EACCES));
+            return;
+        }
         let flags = ops.inode_flags();
         // SAFETY: the UAPI argument is a single `int`; copy_to_user
         // range-validates the four bytes.
@@ -1388,6 +1767,19 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             return;
         }
         let requested = u32::from_ne_bytes(raw);
+        // `vfs_fileattr_set` -> `may_fileattr_set` requires ownership:
+        // "Verify that we are the owner or have CAP_FOWNER".
+        let (uid, gid) = ops.owners();
+        if !inode_owner_or_capable(task, uid, gid) {
+            ctx.set_return(errno_ret(EPERM));
+            return;
+        }
+        // Then `vfs_fileattr_get` of the old flags, and with it
+        // `fuse_priv_ioctl_prepare`.
+        if !ops.admits_caller() {
+            ctx.set_return(errno_ret(EACCES));
+            return;
+        }
         let current = ops.inode_flags();
         // `fileattr_set_prepare`:
         //
@@ -1408,13 +1800,6 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EPERM));
             return;
         }
-        // `vfs_fileattr_set` -> `may_fileattr_set` requires ownership:
-        // "Verify that we are the owner or have CAP_FOWNER".
-        let (uid, gid) = ops.owners();
-        if !inode_owner_or_capable(task, uid, gid) {
-            ctx.set_return(errno_ret(EPERM));
-            return;
-        }
         let result = match ops.set_inode_flags(requested) {
             Ok(()) => 0,
             // A filesystem that cannot store them must not pretend it
@@ -1424,6 +1809,14 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             Err(_) => -ENOTTY,
         };
         ctx.set_return(SyscallReturn::ok(result as u64));
+        return;
+    }
+    // Every filesystem that trims starts with
+    // `if (!capable(CAP_SYS_ADMIN)) return -EPERM;` (`ext4_ioctl`,
+    // `btrfs_ioctl_fitrim`, `fat_ioctl_fitrim`, ...).
+    const FITRIM: u32 = 0xc018_5879;
+    if cmd == FITRIM && !capable(CAP_SYS_ADMIN) {
+        ctx.set_return(errno_ret(EPERM));
         return;
     }
 
@@ -1537,6 +1930,12 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(ENOTTY));
             return;
         };
+        if let Err(errno) =
+            btrfs_snapshot_permission(task, btrfs_file.as_deref(), &*source, &*destination)
+        {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
         let result = match quota {
             Some(quota) => {
                 poll_blocking(destination.snapshot_with_quota_async(source, name, readonly, quota))
@@ -1609,25 +2008,9 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EFAULT));
             return;
         }
-        let backing_fd = i32::from_ne_bytes(map[0..4].try_into().unwrap());
-        let flags = u32::from_ne_bytes(map[4..8].try_into().unwrap());
-        let padding = u64::from_ne_bytes(map[8..16].try_into().unwrap());
-        if backing_fd < 0 || flags != 0 || padding != 0 {
-            ctx.set_return(errno_ret(EINVAL));
-            return;
-        }
-        let backing =
-            fd::with_table(task, |t| t.get(backing_fd as u32).map(|e| e.ops.clone())).flatten();
-        let Some(backing) = backing else {
-            ctx.set_return(errno_ret(EINVAL));
-            return;
-        };
-        match conn.register_backing(backing) {
+        match fuse_backing_open(task, &conn, &map) {
             Ok(id) => ctx.set_return(SyscallReturn::ok(id as u64)),
-            Err(narf_filesystem::FsError::Unsupported) => {
-                ctx.set_return(errno_ret(EOPNOTSUPP));
-            }
-            Err(_) => ctx.set_return(errno_ret(EINVAL)),
+            Err(errno) => ctx.set_return(errno_ret(errno)),
         }
         return;
     }
@@ -1642,9 +2025,14 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EFAULT));
             return;
         }
-        let id = i32::from_ne_bytes(id_bytes);
-        match conn.unregister_backing(id) {
+        // `fuse_backing_close`: `if (!fc->passthrough || !capable(CAP_SYS_ADMIN))`.
+        if !conn.passthrough() || !capable(CAP_SYS_ADMIN) {
+            ctx.set_return(errno_ret(EPERM));
+            return;
+        }
+        match conn.unregister_backing(i32::from_ne_bytes(id_bytes)) {
             Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
+            Err(narf_filesystem::FsError::NotFound) => ctx.set_return(errno_ret(ENOENT)),
             Err(_) => ctx.set_return(errno_ret(EINVAL)),
         }
         return;
@@ -1662,12 +2050,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         if let Some(pty_id) = master_id.or(slave_id) {
             match cmd {
                 TIOCSCTTY => {
-                    // O_PATH has no tty file_operations on Linux.
-                    if status_flags & crate::fd::O_PATH != 0 {
-                        ctx.set_return(errno_ret(EBADF));
-                        return;
-                    }
-                    let readable = status_flags & crate::fd::O_ACCMODE != crate::fd::O_WRONLY;
+                    let readable = crate::fd::opened_for_reading(status_flags);
                     let result = ops.tty_acquire_controlling(arg, readable);
                     let rc = match result {
                         Ok(true) => 0,
@@ -1823,9 +2206,32 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         // exactly as open(2) would — `do_dentry_open` drops O_CREAT/O_EXCL/
         // O_NOCTTY/O_TRUNC, and O_CLOEXEC is not a file status flag.
         let open_flags = arg as u32;
-        let new_fd = fd::install(
-            task,
-            fd::FdEntry {
+        let peer_path = pty_peer_path(task, fd, idx);
+        // `dentry_open` has the `security_file_open` of any open.
+        let access = open_flags & fd::O_ACCMODE;
+        let open_for = crate::landlock::OpenFor {
+            read: access == 0 || access == 2,
+            write: access == 1 || access == 2,
+            exec: false,
+        };
+        let allowed = match &peer_path {
+            Some(path) => {
+                let file = crate::landlock::Found::File(&*ops_dyn);
+                crate::landlock::file_open(task, path, file, open_for)
+            }
+            None if crate::landlock::restricts_files(task) => Err(EACCES),
+            None => Ok(0),
+        };
+        let landlock_denied = match allowed {
+            Ok(denied) => denied,
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        };
+        let new_fd = fd::reserve(task).and_then(|mut reservation| {
+            reservation.deny_landlock(landlock_denied);
+            reservation.install(fd::FdEntry {
                 ops: ops_dyn,
                 offset: 0,
                 flags: if open_flags & fd::O_CLOEXEC != 0 {
@@ -1834,8 +2240,8 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                     0
                 },
                 status_flags: open_flags & (fd::O_ACCMODE | fd::O_SETFL_MASK),
-            },
-        );
+            })
+        });
         match new_fd {
             Some(f) => {
                 // `ptm_open_peer` opens `{devpts_mntget(master), slave
@@ -1844,7 +2250,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 // `openpty` gets its slave this way and `ttyname` resolves it
                 // through that link; without a path sshd dies with "openpty
                 // returns device for which ttyname fails".
-                if let Some(path) = pty_peer_path(task, fd, idx) {
+                if let Some(path) = peer_path {
                     let mount_id = current_mount_id_at(&path);
                     crate::mqueue::register_fd_path_owned(task, f, path, mount_id);
                 }
@@ -1857,18 +2263,14 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
     // DRM_IOCTL_PRIME_HANDLE_TO_FD (_IOWR('d'=0x64, 0x2d, drm_prime_handle)):
     // export a GEM handle on a DRM card as a fresh mmap-able dma-buf fd. Like
     // TIOCGPTPEER, the fd-allocation side must live HERE (the syscall layer
-    // owns the fd table); the gpu driver only supplies the buffer FileOps via
-    // the registered PRIME hook. Mesa GBM's gbm_bo_get_fd relies on this to
+    // owns the fd table); the gpu driver only supplies the buffer FileOps
+    // (`FileOps::drm_prime_export_file`). Mesa GBM's gbm_bo_get_fd relies on this to
     // CPU-mmap the kwin QPainter swapchain buffer — without it kwin logged
     // "drmPrimeHandleToFD() failed: Not a tty" and could not render.
     if (cmd & 0xFF) == 0x2d && ((cmd >> 8) & 0xFF) == 0x64 {
-        // Export works from a card node OR a render node (a render node reports
-        // the card index it renders for); `drm_prime_export` keys on that index
-        // either way. Mesa may export from either fd it holds.
-        if let Some(card_idx) = ops
-            .as_drm_card_index()
-            .or_else(|| ops.as_drm_render_index())
-        {
+        // Export works from a card node OR a render node: Mesa may export
+        // from either fd it holds. The handle is looked up in that open.
+        if ops.as_drm_card_index().is_some() || ops.as_drm_render_index().is_some() {
             // struct drm_prime_handle { u32 handle; u32 flags; s32 fd; }
             let handle = read_user_u32(arg as u64);
             // UAPI drm.h aliases DRM_CLOEXEC to O_CLOEXEC (0x80000) and
@@ -1884,18 +2286,9 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             }
             let dmabuf = match ops.drm_prime_export_file(handle) {
                 Ok(file) => file,
-                // Non-VirtIO cards and dumb buffers retain the legacy
-                // card-global export hook.
-                Err(narf_filesystem::FsError::Unsupported) => {
-                    match narf_filesystem::drm_prime_export(card_idx, handle) {
-                        Some(file) => file,
-                        None => {
-                            ctx.set_return(errno_ret(ENOENT));
-                            return;
-                        }
-                    }
-                }
-                Err(narf_filesystem::FsError::NotFound) => {
+                Err(
+                    narf_filesystem::FsError::NotFound | narf_filesystem::FsError::Unsupported,
+                ) => {
                     ctx.set_return(errno_ret(ENOENT));
                     return;
                 }
@@ -2013,10 +2406,10 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 // 5 = PID ns, 6 = PID-for-children: NARF tracks one
                 // per-task pid-ns, serve it for both.
                 5 | 6 => Some(NsFlavour::Pid),
+                7 => Some(NsFlavour::Time),
+                8 => Some(NsFlavour::TimeForChildren),
                 9 => Some(NsFlavour::User),
                 10 => Some(NsFlavour::Uts),
-                // 7/8 = time namespaces — not modelled; fall through to
-                // the generic ENOTTY arm below (Linux pre-6.13 shape).
                 _ => None,
             };
             let Some(target_task) = pidfd_task(&state) else {
@@ -2184,12 +2577,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         }
     }
 
-    let ioctl_context = DeviceIoctlContext {
-        nonblocking: status_flags & crate::fd::O_NONBLOCK != 0,
-        writable: status_flags & crate::fd::O_ACCMODE != crate::fd::O_RDONLY,
-        restart_deadline_ns: core::sync::atomic::AtomicU64::new(0),
-        restart_hint: narf_lib::sync::IrqSafeSpinLock::new(None),
-    };
+    let ioctl_context = DeviceIoctlContext::new(status_flags);
     let ioctl_result = poll_blocking(ops.ioctl_user(cmd, arg as u64, &ioctl_context))
         .unwrap_or(Err(narf_filesystem::FsError::WouldBlock));
     // An interruptible driver wait (-ERESTARTSYS): park, then re-execute the
@@ -2341,6 +2729,15 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 ctx.set_return(errno_ret(ENOTTY));
                 return;
             }
+            // `btrfs_ioctl_subvol_setflags` asks before it reads the flags.
+            if cmd == BTRFS_IOC_SUBVOL_SETFLAGS {
+                if let Err(errno) =
+                    btrfs_ioctl_permission(task, &*ops, btrfs_file.as_deref(), cmd, &[])
+                {
+                    ctx.set_return(errno_ret(errno));
+                    return;
+                }
+            }
             // Linux restricted FUSE ioctls derive their transfer buffers
             // solely from the command's _IOC direction and size fields.
             const IOC_WRITE: u32 = 1;
@@ -2370,11 +2767,23 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                     return;
                 }
             }
+            // `BTRFS_IOC_FS_INFO` is `_IOR`, but `btrfs_ioctl_fs_info` reads
+            // the whole argument first (`memdup_user`): its `flags` field
+            // asks for the checksum, generation and metadata UUID.
+            const BTRFS_IOC_FS_INFO: u32 = 0x8400_941f;
+            if cmd == BTRFS_IOC_FS_INFO && input.is_empty() {
+                input.resize(1024, 0);
+                // SAFETY: the fixed UAPI structure is 1024 bytes and
+                // copy_from_user validates the whole pointed-to range.
+                if unsafe { copy_from_user(&mut input, arg as u64) }.is_err() {
+                    ctx.set_return(errno_ret(EFAULT));
+                    return;
+                }
+            }
             // `btrfs_ioctl_vol_args_v2` carries qgroup inheritance through a
             // second userspace pointer. Flatten that bounded payload after the
             // 4096-byte ioctl struct so the filesystem driver never
             // dereferences process memory itself.
-            const BTRFS_IOC_SUBVOL_CREATE_V2: u32 = 0x5000_9418;
             const BTRFS_SUBVOL_QGROUP_INHERIT: u64 = 1 << 2;
             if cmd == BTRFS_IOC_SUBVOL_CREATE_V2
                 && input.len() == 4096
@@ -2430,11 +2839,38 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 ctx.set_return(errno_ret(EPERM));
                 return;
             }
-            match poll_blocking(ops.ioctl_async(cmd, arg as u64, &input, out_size)) {
+            // `btrfs_ioctl_tree_search` likewise starts with
+            // `if (!capable(CAP_SYS_ADMIN)) return -EPERM;`: it reads any
+            // tree of the filesystem.
+            const BTRFS_IOC_TREE_SEARCH: u32 = 0xd000_9411;
+            if cmd == BTRFS_IOC_TREE_SEARCH && !task_capable(task, CAP_SYS_ADMIN) {
+                ctx.set_return(errno_ret(EPERM));
+                return;
+            }
+            let mut subvolume = None;
+            if cmd != BTRFS_IOC_SUBVOL_SETFLAGS {
+                match btrfs_ioctl_permission(task, &*ops, btrfs_file.as_deref(), cmd, &input) {
+                    Ok(checked) => subvolume = checked,
+                    Err(errno) => {
+                        ctx.set_return(errno_ret(errno));
+                        return;
+                    }
+                }
+            }
+            // `fuse_ioctl_common`.
+            if !ops.admits_caller() {
+                ctx.set_return(errno_ret(EACCES));
+                return;
+            }
+            match relay_fs_ioctl(&*ops, cmd, arg as u64, &input, out_size, subvolume) {
                 Some(Ok(reply)) => {
                     if !reply.output.is_empty() {
-                        // SAFETY: output length was bounded by _IOC_SIZE in
-                        // the filesystem layer; copy_to_user validates arg.
+                        // SAFETY: copy_to_user validates the whole range at
+                        // arg. The output is _IOC_SIZE bytes, except for
+                        // `BTRFS_IOC_SPACE_INFO`, whose entries follow the
+                        // 16-byte header in the caller's buffer, up to the
+                        // `space_slots` it asked for (`btrfs_ioctl_space_info`
+                        // writes them there too).
                         if unsafe { copy_to_user(arg as u64, &reply.output) }.is_err() {
                             ctx.set_return(errno_ret(EFAULT));
                             return;
@@ -2447,6 +2883,9 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 }
                 Some(Err(narf_filesystem::FsError::PermissionDenied)) => {
                     ctx.set_return(errno_ret(EACCES));
+                }
+                Some(Err(narf_filesystem::FsError::OperationNotPermitted)) => {
+                    ctx.set_return(errno_ret(EPERM));
                 }
                 Some(Err(narf_filesystem::FsError::Busy)) => {
                     let errno = match cmd {
@@ -2477,6 +2916,24 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 }
                 Some(Err(narf_filesystem::FsError::ArgumentListTooLong)) => {
                     ctx.set_return(errno_ret(E2BIG));
+                }
+                // `BTRFS_IOC_DEV_INFO` for a devid the filesystem does not
+                // have (`btrfs_ioctl_dev_info`): btrfs-progs walks every
+                // devid up to `max_id` and skips the ENODEV ones.
+                Some(Err(narf_filesystem::FsError::NoDevice)) => {
+                    ctx.set_return(errno_ret(ENODEV));
+                }
+                Some(Err(narf_filesystem::FsError::Io(_))) => {
+                    ctx.set_return(errno_ret(EIO));
+                }
+                // EUCLEAN and EBADMSG: FITRIM over damaged bitmaps. EBADF:
+                // what a FUSE server answers.
+                Some(Err(
+                    e @ (narf_filesystem::FsError::Corrupted
+                    | narf_filesystem::FsError::BadChecksum
+                    | narf_filesystem::FsError::BadFd),
+                )) => {
+                    ctx.set_return(errno_ret(crate::handlers::copy_fs_errno(e)));
                 }
                 _ => ctx.set_return(errno_ret(EINVAL)),
             }
@@ -2602,15 +3059,76 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(62)); // ETIME
         }
         Err(narf_filesystem::FsError::WouldBlock) => ctx.set_return(errno_ret(EAGAIN)),
-        // PERF_EVENT_IOC_SET_OUTPUT naming a descriptor that is not a perf
-        // event's: `perf_ioctl`'s `if (!is_perf_file(output)) return -EBADF;`.
-        Err(narf_filesystem::FsError::BadFd) if crate::perf_event::is_set_output(&ops, cmd) => {
+        // The argument names a descriptor that is not open, or not of the kind
+        // the request takes: `fget` or `sockfd_lookup` in LOOP_SET_FD,
+        // BNEPCONNADD and others, `perf_ioctl` in PERF_EVENT_IOC_SET_OUTPUT.
+        Err(narf_filesystem::FsError::BadFd) => {
             ctx.set_return(errno_ret(EBADF));
+        }
+        // An fscrypt ioctl on a filesystem with no key for it, or a key the
+        // keyring does not hold (`FS_IOC_REMOVE_ENCRYPTION_KEY`).
+        Err(narf_filesystem::FsError::NoKey) => {
+            ctx.set_return(errno_ret(narf_lib::errno::ENOKEY));
+        }
+        // The fscrypt ioctls' remaining errors are the filesystem's own
+        // (EOPNOTSUPP without the `encrypt` feature, EROFS, EUCLEAN): the
+        // full FsError map, not the blanket EINVAL below. FITRIM's likewise
+        // (EROFS for a journal that was not loaded, EUCLEAN).
+        Err(e) if narf_filesystem::fscrypt::ioctl::is_fscrypt_ioctl(cmd) || cmd == 0xC018_5879 => {
+            ctx.set_return(errno_ret(crate::handlers::copy_fs_errno(e)));
         }
         Err(_) => {
             ctx.set_return(errno_ret(EINVAL));
         }
     }
+}
+
+#[cfg(feature = "kernel-test")]
+mod btrfs_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// The subvolume that the caller's permissions were checked on is the one
+    /// that goes, not the one that has its name when the driver looks.
+    fn smoke_ioctl_btrfs_deletes_the_checked_subvolume() -> TestResult {
+        crate::abi_test_support::with_setup(|| {
+            let volume = crate::abi_fault_write_tests::btrfs_volume_with_file_on(
+                crate::abi_fault_write_tests::BTRFS_FST_FIXTURE_SPARSE,
+                b"seed",
+            )?;
+            let dir = narf_filesystem::FsInstance::root(&*volume);
+            let file = DirFdFile { dir: dir.clone() };
+            let find = |name: &str| poll_blocking(dir.lookup_dir_async(name)).and_then(Result::ok);
+            for destroy in [BTRFS_IOC_SNAP_DESTROY, BTRFS_IOC_SNAP_DESTROY_V2] {
+                let relay = |cmd: u32, name: &str, checked: Option<u64>| {
+                    // `name` in the two forms of the argument.
+                    let at = if cmd == BTRFS_IOC_SNAP_DESTROY_V2 { 56 } else { 8 };
+                    let mut args = alloc::vec![0u8; 4096];
+                    args[at..at + name.len()].copy_from_slice(name.as_bytes());
+                    matches!(relay_fs_ioctl(&file, cmd, 0, &args, 0, checked), Some(Ok(_)))
+                };
+                for name in ["checked", "other"] {
+                    if find(name).is_none() && !relay(BTRFS_IOC_SUBVOL_CREATE, name, None) {
+                        return Err("creating a subvolume failed");
+                    }
+                }
+                let id = find("checked")
+                    .map(|dir| dir.dcache_identity().1)
+                    .ok_or("a new subvolume is missing")?;
+                if !relay(destroy, "other", Some(id)) {
+                    return Err("deleting the checked subvolume failed");
+                }
+                if find("checked").is_some() || find("other").is_none() {
+                    return Err("another subvolume than the checked one was deleted");
+                }
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "syscall_abi/btrfs",
+        smoke_ioctl_btrfs_deletes_the_checked_subvolume
+    );
 }
 
 #[cfg(feature = "kernel-test")]

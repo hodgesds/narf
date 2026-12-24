@@ -384,7 +384,7 @@ kernel_test_in!(
 
 fn e2e_ipv6_forwarding_propagates_to_accessor() -> TestResult {
     sys_net::register_all();
-    sys_net::IPV6_FORWARDING.store(0, Ordering::Relaxed);
+    narf_lib::sysctl::ipv6::__reset_for_test();
 
     let path = &["sys", "net", "ipv6", "conf", "all", "forwarding"];
     match sysctl_write(path, b"1\n") {
@@ -393,10 +393,10 @@ fn e2e_ipv6_forwarding_propagates_to_accessor() -> TestResult {
     }
 
     let fwd = sys_net::ipv6_forwarding();
-    let raw = sys_net::IPV6_FORWARDING.load(Ordering::Relaxed);
+    let raw = narf_lib::sysctl::ipv6::all(narf_lib::sysctl::ipv6::Key::Forwarding);
 
     // Restore.
-    sys_net::IPV6_FORWARDING.store(0, Ordering::Relaxed);
+    narf_lib::sysctl::ipv6::__reset_for_test();
 
     if !fwd {
         return TestResult::Fail(
@@ -404,7 +404,7 @@ fn e2e_ipv6_forwarding_propagates_to_accessor() -> TestResult {
         );
     }
     if raw != 1 {
-        return TestResult::Fail("IPV6_FORWARDING atomic not 1 after write");
+        return TestResult::Fail("conf.all.forwarding not 1 after write");
     }
     TestResult::Pass
 }

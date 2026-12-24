@@ -1483,6 +1483,53 @@ pub fn register_cpufreq_cpu(cpu_dir: &Arc<narf_filesystem::sysfs::Kobject>, cpu:
         alloc::format!("{}\n", crate::cpufreq::available_governors())
     });
 
+    // ondemand/ + conservative/ tunable groups (rw, #4085
+    // remainder): Linux publishes the dbs governor's group under
+    // the policy while that governor is selected; NARF registers
+    // both groups unconditionally on acpi-cpufreq policies (the
+    // only backend offering the generic governors) so the ABI
+    // files exist before selection, with Linux defaults and
+    // validation in `cpufreq::store_dbs_tunable`.
+    if crate::cpufreq::backend() == crate::cpufreq::Backend::AcpiPss {
+        for (gov, group, names) in [
+            (
+                crate::cpufreq::DbsGovernor::Ondemand,
+                "ondemand",
+                ["sampling_rate", "up_threshold", "down_differential"].as_slice(),
+            ),
+            (
+                crate::cpufreq::DbsGovernor::Conservative,
+                "conservative",
+                [
+                    "sampling_rate",
+                    "up_threshold",
+                    "down_threshold",
+                    "freq_step",
+                ]
+                .as_slice(),
+            ),
+        ] {
+            let dir = get_or_create_child(&policy, group);
+            for &name in names {
+                kobject_add_writable_attr(
+                    &dir,
+                    name,
+                    move || {
+                        crate::cpufreq::dbs_tunable(gov, name)
+                            .map(|v| alloc::format!("{v}\n"))
+                            .unwrap_or_default()
+                    },
+                    move |data: &[u8]| {
+                        let value = parse_u64_store(data)?;
+                        let value = u32::try_from(value).map_err(|_| FsError::InvalidData)?;
+                        crate::cpufreq::store_dbs_tunable(gov, name, value)
+                            .map_err(|()| FsError::InvalidData)
+                    },
+                );
+            }
+        }
+    }
+
     // scaling_driver (ro): intel_pstate / amd-pstate-epp / acpi-cpufreq.
     kobject_add_attr(&policy, "scaling_driver", move || {
         crate::cpufreq::scaling_driver_name()

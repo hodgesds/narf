@@ -68,8 +68,8 @@ with `domain::enter` switching `SP` and `exit` restoring it. On aarch64
 the `SP` must carry the domain's tag or every push faults once TCF is
 Sync; a tagged `SP` translates correctly because `TCR_EL1.TBI1` is set.
 
-**Exception entry lands on it.** On x86 only NMI, `#DF` and `#MC` have
-their own IST stacks (`idt.rs`); an ordinary IRQ or `#PF` taken at CPL0
+**Exception entry lands on it.** On x86 only NMI, `#DF`, `#MC` and `#DB`
+have their own IST stacks (`idt.rs`); an ordinary IRQ or `#PF` taken at CPL0
 pushes onto the interrupted task's stack, which would be the domain stack.
 That works while the scope is open, since PKRS permits the key, but it
 means kernel exception frames would sit in domain-owned memory. On aarch64

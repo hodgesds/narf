@@ -1356,7 +1356,7 @@ pub fn alps_enable_absolute<T: Ps2Transport>(t: &mut T) -> Result<AlpsInfo, Alps
     let mut adapter = AlpsTransportAdapter(t);
     let (protocol, dev_id) =
         alps::probe_alps_with_id(&mut adapter).ok_or(AlpsEnableError::Identify)?;
-    if !alps::enter_absolute_mode(&mut adapter, protocol.version) {
+    if !alps::hw_init(&mut adapter, protocol) {
         return Err(AlpsEnableError::AbsoluteMode);
     }
     Ok(AlpsInfo { protocol, dev_id })

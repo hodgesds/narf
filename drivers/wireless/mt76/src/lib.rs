@@ -51,6 +51,9 @@ use narf_driver_macros::narf_driver;
 mod tests;
 
 /// Kernel services under one name in both builds.
+pub mod mt76_gro_eligibility;
+pub mod mt76_rx_reassembly;
+pub mod mt76_wtbl_translation;
 pub mod platform;
 
 /// The driver. One source tree in both builds.
@@ -96,7 +99,7 @@ narf_driver! {
         author: "narf",
         description: "MediaTek CONNAC2/CONNAC3 Wi-Fi (MT7921/MT7922/MT7961/MT7920/MT7925)",
         target_domain: "net",
-        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read",
+        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write,Firmware:Read,Rng:Read",
     },
     register: do_register,
     exit: mt7921::pci::exit,

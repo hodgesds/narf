@@ -88,6 +88,13 @@ impl ErrorsPolicy {
 pub struct PolicyOptions {
     pub errors: Option<ErrorsPolicy>,
     pub data_err_abort: Option<bool>,
+    /// `test_dummy_encryption[=v1|v2]`; `Some(None)` for a value fscrypt
+    /// does not know.
+    pub dummy_encryption: Option<Option<narf_filesystem::fscrypt::DummyPolicy>>,
+    /// `inlinecrypt` (`SB_INLINECRYPT`): file contents go through the
+    /// block layer's inline encryption. Set only, never cleared, as
+    /// Linux's `ctx_set_flags` leaves it.
+    pub inlinecrypt: bool,
 }
 
 /// Extract the policies from an option string [`validate_remount`] has
@@ -102,7 +109,16 @@ pub fn parse_policy(options: &str) -> PolicyOptions {
             "errors=panic" => policy.errors = Some(ErrorsPolicy::Panic),
             "data_err=abort" => policy.data_err_abort = Some(true),
             "data_err=ignore" => policy.data_err_abort = Some(false),
-            _ => {}
+            "inlinecrypt" => policy.inlinecrypt = true,
+            "test_dummy_encryption" => {
+                policy.dummy_encryption = Some(narf_filesystem::fscrypt::DummyPolicy::parse(None));
+            }
+            _ => {
+                if let Some(v) = item.strip_prefix("test_dummy_encryption=") {
+                    policy.dummy_encryption =
+                        Some(narf_filesystem::fscrypt::DummyPolicy::parse(Some(v)));
+                }
+            }
         }
     }
     policy

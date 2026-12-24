@@ -910,6 +910,7 @@ mod tests {
     /// `Device (\<name>) { Name (<leaf>, <word>) ... <extra> }`. A Device
     /// without a thermal HID keeps the fixture out of the shared
     /// kernel-test boot's thermal-zone discovery.
+    #[cfg(feature = "wake-test")]
     fn zone_fixture(name: &[u8; 4], words: &[(&[u8; 4], u16)], extra: &[u8]) -> Vec<u8> {
         // PkgLength counts itself; one byte holds up to 63.
         let len = 1 + 5 + words.len() * 8 + extra.len();
@@ -926,6 +927,7 @@ mod tests {
     }
 
     /// `Name (_PSL, Package () { <elements> })`.
+    #[cfg(feature = "wake-test")]
     fn psl(count: u8, elements: &[u8]) -> Vec<u8> {
         let mut v = alloc::vec![0x08, b'_', b'P', b'S', b'L', 0x12];
         v.push(2 + elements.len() as u8); // PkgLength counts itself
@@ -941,7 +943,13 @@ mod tests {
     /// `_PSV` alone (the shape of a board's placeholder zone) has no
     /// passive trip: Linux logs "_PSL evaluation failure" and throttles
     /// nothing for it.
+    #[cfg(feature = "wake-test")]
     fn smoke_acpi_thermal_passive_trip_needs_psl() -> TestResult {
+        // `_PSL` takes the strict evaluator, which needs the Integer width
+        // a DSDT gives the namespace; a Devicetree boot has none.
+        // SAFETY: serialized kernel test; no AML node or evaluation
+        // outlives the scope.
+        let _namespace = unsafe { narf_aml::__test_namespace_scope() };
         // 3532 deciK = 80.05 C.
         let full: [(&[u8; 4], u16); 5] = [
             (b"_TMP", 3000),
@@ -1014,6 +1022,7 @@ mod tests {
         }
         TestResult::Pass
     }
+    #[cfg(feature = "wake-test")]
     kernel_test_in!(
         "power/acpi_thermal",
         smoke_acpi_thermal_passive_trip_needs_psl

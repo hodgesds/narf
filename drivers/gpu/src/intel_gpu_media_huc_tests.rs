@@ -478,10 +478,11 @@ fn smoke_media_huc_failures_keep_gt1_published() -> TestResult {
         let context = UserContext::for_engine(Engine::Vcs0);
         let (batch, result) = PpgttProbeResult::prepare(MTL).unwrap();
         let (_, fence) = guc
-            .submit_user(now + 1, context, UserBatch(batch), None)
+            .submit_user(now + 1, context.clone(), UserBatch(batch), None)
             .unwrap();
+        // Run to retirement, which follows the breadcrumb fence.
         let (now, _) = run(&mut guc, &w, &mut hw, now + 2, &mut dma, |_| {
-            fence.result().is_some()
+            fence.result().is_some() && !context.busy()
         });
         assert_eq!(fence.result(), Some(Ok(())));
         assert_eq!(result.verify(), Ok(()));

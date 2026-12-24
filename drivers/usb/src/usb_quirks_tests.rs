@@ -173,6 +173,8 @@ fn smoke_usb_quirks_interval() -> TestResult {
             max_packet: 8,
             kind: EndpointKind::InterruptIn,
             interval: 10,
+
+            companion: None,
         };
         let mut bulk = EndpointConfig {
             kind: EndpointKind::BulkIn,

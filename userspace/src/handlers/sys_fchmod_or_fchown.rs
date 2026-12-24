@@ -32,6 +32,10 @@ fn fd_metadata_errno(error: narf_filesystem::FsError, chown: bool) -> i64 {
         narf_filesystem::FsError::ReadOnly => EROFS,
         narf_filesystem::FsError::Unsupported => EOPNOTSUPP,
         narf_filesystem::FsError::ArgumentListTooLong => E2BIG,
+        narf_filesystem::FsError::Overflow => EOVERFLOW,
+        // A server's own answer, or none.
+        narf_filesystem::FsError::OperationNotPermitted => EPERM,
+        error if error.is_unanswered() => copy_fs_errno(error),
         _ => EIO,
     }
 }
@@ -49,13 +53,22 @@ pub(crate) fn fchmod_fd(ctx: &mut dyn TrapContext, fd: u32, mode: u64, allow_pat
         ctx.set_return(errno_ret(EBADF));
         return;
     };
-    let (uid, gid) = ops.owners();
-    let is_symlink = ops.stat().mode.file_type == narf_filesystem::FileType::Symlink;
-    if let Err(errno) = chmod_setattr_check(task, ops.inode_flags(), is_symlink, uid, gid) {
+    // `fuse_setattr`, ahead of `setattr_prepare`.
+    if let Err(errno) = attr_permission(&*ops) {
         ctx.set_return(errno_ret(errno));
         return;
     }
+    let owners = ops.owners();
+    let is_symlink = ops.stat().mode.file_type == narf_filesystem::FileType::Symlink;
+    let (iflags, forced) = (ops.inode_flags(), setattr_forced(&*ops));
     let mode = (mode as u32 & 0o7777) as u16;
+    let mode = match chmod_setattr_check(task, iflags, is_symlink, owners, forced, mode) {
+        Ok(mode) => mode,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    };
     match poll_blocking(ops.set_perms(mode)) {
         Some(Ok(())) => {
             crate::mqueue::notify_attrib_fd(task, fd);
@@ -92,14 +105,19 @@ pub(crate) fn fchown_fd(
         ctx.set_return(errno_ret(EBADF));
         return;
     };
+    // `fuse_setattr`, ahead of `setattr_prepare`.
+    if let Err(errno) = fresh_attr_permission(&*ops) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     let (old_uid, old_gid) = ops.owners();
     if let Err(errno) = chown_setattr_check(
         task,
         ops.inode_flags(),
-        old_uid,
-        old_gid,
+        (old_uid, old_gid),
         requested_uid,
         requested_gid,
+        setattr_forced(&*ops),
     ) {
         ctx.set_return(errno_ret(errno));
         return;
@@ -116,6 +134,7 @@ pub(crate) fn fchown_fd(
     };
     match poll_blocking(ops.set_owners(uid, gid)) {
         Some(Ok(())) => {
+            chown_drop_sgid(task, &*ops, (old_uid, old_gid));
             crate::mqueue::notify_attrib_fd(task, fd);
             ctx.set_return(SyscallReturn::ok(0));
         }

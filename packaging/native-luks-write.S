@@ -4,10 +4,35 @@
 
 /* Linux x86_64 syscall fixture: exercise the mounted encrypted root and fsync.
  * No host libraries, startup code, credentials, or NARF implementation helpers.
+ *
+ * Two boots share this fixture. On the first, /luks-rw-proof is absent:
+ * create it, write the payload, and fsync — durability then rests on the
+ * btrfs tree-log the fsync leaves behind. On the second boot the proof is
+ * already there (the mount replayed that log, or a commit had already
+ * covered it): sync(2) instead, committing the replayed state so the
+ * host can judge the committed tree. A failed replay leaves the proof
+ * absent, so the second boot reports the write marker, not the sync one.
  */
 .section .text
 .global _start
 _start:
+    mov $257, %eax                 /* openat(AT_FDCWD, path, RDONLY, 0) */
+    mov $-100, %rdi
+    lea path(%rip), %rsi
+    xor %edx, %edx
+    xor %r10d, %r10d
+    syscall
+    test %rax, %rax
+    js create_proof
+    mov %rax, %rdi
+    mov $3, %eax                   /* close(fd) */
+    syscall
+    mov $162, %eax                 /* sync() */
+    syscall
+    lea synced(%rip), %rsi
+    mov $synced_len, %edx
+    jmp report
+create_proof:
     mov $257, %eax                 /* openat(AT_FDCWD, path, WRONLY|CREAT|TRUNC, 0600) */
     mov $-100, %rdi
     lea path(%rip), %rsi
@@ -77,6 +102,8 @@ payload: .ascii "NARF-LUKS-PERSISTED\n"
 .set payload_len, . - payload
 success: .ascii "NARF-LUKS-RW-SYNCED\n"
 .set success_len, . - success
+synced: .ascii "NARF-LUKS-SYNCED\n"
+.set synced_len, . - synced
 failure_open: .ascii "NARF-LUKS-RW-OPEN-FAILED\n"
 .set failure_open_len, . - failure_open
 failure_write: .ascii "NARF-LUKS-RW-WRITE-FAILED\n"

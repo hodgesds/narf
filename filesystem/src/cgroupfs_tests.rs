@@ -35,7 +35,7 @@ use alloc::sync::Arc;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::cgroupfs::{fork_inherit, task_exited, CgroupFs};
-use crate::{DirOps, FileType, FsInstance};
+use crate::{DirOps, FileType, FsError, FsInstance};
 
 #[cfg(feature = "cgroup-hugetlb")]
 #[path = "cgroupfs_hugetlb_tests.rs"]
@@ -835,6 +835,56 @@ fn smoke_cgroup_pids() -> TestResult {
 #[cfg(feature = "cgroup-pids")]
 kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_pids);
 
+/// A move that is refused leaves the process charged where it was, on every
+/// level, also when the limit there would not let it in again.
+#[cfg(feature = "cgroup-pids")]
+fn smoke_cgroup_pids_refused_move_keeps_the_charge() -> TestResult {
+    const PID: u64 = 4_100_000_011;
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    with_root_controller("pids", "t_pids_move", |cg| {
+        let result = (|| {
+            write_attr(cg, "cgroup.subtree_control", b"+pids")
+                .map_err(|()| "enabling pids in the parent failed")?;
+            let (a, b) = match (poll_once(cg.mkdir("a")), poll_once(cg.mkdir("b"))) {
+                (Some(Ok(a)), Some(Ok(b))) => (a, b),
+                _ => return Err("mkdir of the children failed"),
+            };
+            attach_pid(&a, PID).map_err(|()| "attaching the pid failed")?;
+            for dir in [&a, &b] {
+                write_attr(dir, "pids.max", b"0").map_err(|()| "setting pids.max failed")?;
+            }
+            if attach_pid(&b, PID).is_ok() {
+                return Err("a move past pids.max was not refused");
+            }
+            let charged =
+                |dir: &Arc<dyn DirOps>| read_attr(dir, "pids.current").unwrap_or_default();
+            if charged(cg).trim() != "1" || charged(&a).trim() != "1" {
+                return Err("a refused move lost the charge of the old cgroup");
+            }
+            if charged(&b).trim() != "0" {
+                return Err("a refused move charged the new cgroup");
+            }
+            task_exited(PID);
+            if charged(cg).trim() != "0" || charged(&a).trim() != "0" {
+                return Err("the exit did not take the charge back");
+            }
+            Ok(())
+        })();
+        task_exited(PID);
+        let _ = poll_once(cg.rmdir("a"));
+        let _ = poll_once(cg.rmdir("b"));
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(msg),
+        }
+    })
+}
+#[cfg(feature = "cgroup-pids")]
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_pids_refused_move_keeps_the_charge
+);
+
 #[cfg(feature = "cgroup-misc")]
 fn smoke_cgroup_misc() -> TestResult {
     crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::misc::MiscController));
@@ -907,12 +957,30 @@ fn smoke_cgroup_memory() -> TestResult {
         {
             return TestResult::Fail("memory.oom.group did not round-trip");
         }
-        // memory.reclaim accepts a well-formed request, rejects junk.
-        if write_attr(cg, "memory.reclaim", b"1048576").is_err() {
+        // memory.reclaim fails when it cannot free as much, and rejects junk.
+        if write_attr(cg, "memory.reclaim", b"0").is_err() {
             return TestResult::Fail("memory.reclaim rejected a valid write");
         }
-        if write_attr(cg, "memory.reclaim", b"lots").is_ok() {
-            return TestResult::Fail("memory.reclaim accepted junk");
+        for text in [&b"1M"[..], b"lots", b"0 swappiness=201", b"0 now"] {
+            if write_attr(cg, "memory.reclaim", text).is_ok() {
+                return TestResult::Fail("memory.reclaim accepted what it must refuse");
+            }
+        }
+        // `WouldBlock` would have a blocking write wait and try for ever.
+        let error = cg
+            .lookup("memory.reclaim")
+            .and_then(|file| poll_once(file.write(0, b"1M")));
+        if error != Some(Err(FsError::TryAgain)) {
+            return TestResult::Fail("memory.reclaim must fail with EAGAIN");
+        }
+        for name in ["memory.min", "memory.low"] {
+            if write_attr(cg, name, b"2K").is_err()
+                || read_attr(cg, name).as_deref() != Some("2048\n")
+                || write_attr(cg, name, b"max").is_err()
+                || read_attr(cg, name).as_deref() != Some("max\n")
+            {
+                return TestResult::Fail("memory.min and memory.low take a size or max");
+            }
         }
         TestResult::Pass
     })
@@ -973,6 +1041,18 @@ kernel_test_in!(
     smoke_cgroup_memory_limit_files_read_clean
 );
 
+/// The `MAJ:MIN` of a registered block device, for `io.max` /
+/// `io.latency` writes: blkcg refuses a device that does not exist
+/// (`ENODEV`), so the round-trips must name a real disk. `None` when
+/// no disk registered (the caller then only checks the refusal).
+#[cfg(feature = "cgroup-io")]
+fn registered_dev() -> Option<String> {
+    narf_block::registry::block_devices()
+        .iter()
+        .find_map(|entry| crate::cgroupfs::io::unit_dev(entry.name))
+        .map(|dev| alloc::format!("{}:{}", dev >> 20, dev & 0xf_ffff))
+}
+
 #[cfg(feature = "cgroup-io")]
 fn smoke_cgroup_io() -> TestResult {
     crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::io::IoController));
@@ -984,23 +1064,40 @@ fn smoke_cgroup_io() -> TestResult {
             return TestResult::Fail("set io.weight failed");
         }
         let w = read_attr(cg, "io.weight").unwrap_or_default();
-        if write_attr(cg, "io.max", b"8:0 wbps=1048576").is_err() {
+        if !w.contains("200") {
+            return TestResult::Fail("io.weight round-trip failed");
+        }
+        // A device that does not exist is refused (ENODEV), and no
+        // inert row is kept for it.
+        if write_attr(cg, "io.max", b"8:0 wbps=1048576").is_ok()
+            || write_attr(cg, "io.latency", b"8:0 target=75000").is_ok()
+            || !read_attr(cg, "io.max").unwrap_or_default().is_empty()
+        {
+            return TestResult::Fail("io.max/io.latency accepted a nonexistent device");
+        }
+        let Some(dev) = registered_dev() else {
+            return TestResult::Pass;
+        };
+        let row = alloc::format!("{dev} wbps=1048576");
+        if write_attr(cg, "io.max", row.as_bytes()).is_err() {
             return TestResult::Fail("set io.max failed");
         }
         let m = read_attr(cg, "io.max").unwrap_or_default();
-        if !w.contains("200") || !m.contains("8:0") || !m.contains("wbps=1048576") {
-            return TestResult::Fail("io.weight/io.max round-trip failed");
+        if !m.contains(&dev) || !m.contains("wbps=1048576") {
+            return TestResult::Fail("io.max round-trip failed");
         }
         // io.latency (systemd IODeviceLatencyTargetSec=) round-trips;
         // target=0 clears the entry.
-        if write_attr(cg, "io.latency", b"8:0 target=75000").is_err() {
+        let row = alloc::format!("{dev} target=75000");
+        if write_attr(cg, "io.latency", row.as_bytes()).is_err() {
             return TestResult::Fail("set io.latency failed");
         }
         let lat = read_attr(cg, "io.latency").unwrap_or_default();
-        if !lat.contains("8:0 target=75000") {
+        if !lat.contains(&alloc::format!("{dev} target=75000")) {
             return TestResult::Fail("io.latency round-trip failed");
         }
-        if write_attr(cg, "io.latency", b"8:0 target=0").is_err()
+        let row = alloc::format!("{dev} target=0");
+        if write_attr(cg, "io.latency", row.as_bytes()).is_err()
             || !read_attr(cg, "io.latency").unwrap_or_default().is_empty()
         {
             return TestResult::Fail("io.latency clear failed");
@@ -2329,12 +2426,21 @@ fn smoke_cgroup_io_stat_and_max_merge() -> TestResult {
         if !read_attr(cg, "io.stat").unwrap_or_default().is_empty() {
             return TestResult::Fail("fresh io.stat not empty");
         }
+        let Some(dev) = registered_dev() else {
+            // No disk to name: only the ENODEV refusal is checkable.
+            return if write_attr(cg, "io.max", b"8:16 rbps=1000").is_err() {
+                TestResult::Pass
+            } else {
+                TestResult::Fail("io.max accepted a nonexistent device")
+            };
+        };
         // Multi-field per-device write.
-        if write_attr(cg, "io.max", b"8:16 rbps=1000 wbps=2000 riops=30").is_err() {
+        let row = alloc::format!("{dev} rbps=1000 wbps=2000 riops=30");
+        if write_attr(cg, "io.max", row.as_bytes()).is_err() {
             return TestResult::Fail("multi-field io.max write failed");
         }
         let m1 = read_attr(cg, "io.max").unwrap_or_default();
-        if !m1.contains("8:16")
+        if !m1.contains(&dev)
             || !m1.contains("rbps=1000")
             || !m1.contains("wbps=2000")
             || !m1.contains("riops=30")
@@ -2343,7 +2449,8 @@ fn smoke_cgroup_io_stat_and_max_merge() -> TestResult {
         }
         // Partial write merges into the existing row: only wbps changes,
         // the others persist.
-        if write_attr(cg, "io.max", b"8:16 wbps=9999").is_err() {
+        let row = alloc::format!("{dev} wbps=9999");
+        if write_attr(cg, "io.max", row.as_bytes()).is_err() {
             return TestResult::Fail("io.max merge write failed");
         }
         let m2 = read_attr(cg, "io.max").unwrap_or_default();
@@ -2351,7 +2458,8 @@ fn smoke_cgroup_io_stat_and_max_merge() -> TestResult {
             return TestResult::Fail("io.max merge did not preserve prior fields");
         }
         // "max" clears a single field (it renders back as key=max).
-        if write_attr(cg, "io.max", b"8:16 rbps=max").is_err() {
+        let row = alloc::format!("{dev} rbps=max");
+        if write_attr(cg, "io.max", row.as_bytes()).is_err() {
             return TestResult::Fail("io.max rbps=max write failed");
         }
         let m3 = read_attr(cg, "io.max").unwrap_or_default();
@@ -2359,10 +2467,11 @@ fn smoke_cgroup_io_stat_and_max_merge() -> TestResult {
             return TestResult::Fail("io.max did not clear a single field to 'max'");
         }
         // A bad field key is rejected.
-        if write_attr(cg, "io.max", b"8:16 bogus=1").is_ok() {
+        let row = alloc::format!("{dev} bogus=1");
+        if write_attr(cg, "io.max", row.as_bytes()).is_ok() {
             return TestResult::Fail("io.max accepted an unknown field key");
         }
-        if write_attr(cg, "io.max", b"8:16").is_ok() {
+        if write_attr(cg, "io.max", dev.as_bytes()).is_ok() {
             return TestResult::Fail("io.max accepted a device with no limits");
         }
         if write_attr(cg, "io.weight", b"bogus 100").is_ok() {
@@ -3427,6 +3536,273 @@ kernel_test_in!(
     smoke_cgroup_events_inotify_reaches_every_mount_point
 );
 
+/// A mount made in a cgroup namespace starts at the namespace's root, and a
+/// watch on a `cgroup.events` there is told of its changes by the name that
+/// the file has there, below whatever directory the mount namespace's tasks
+/// have as their root, for as long as the mount lives. A mount outlives its
+/// root's `rmdir`, but nothing is made in that cgroup any more.
+fn smoke_cgroup_namespace_mount_root_and_events() -> TestResult {
+    use crate::cgroupfs::{cgroup_namespace_of, unshare_cgroup_ns};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    const READER: u64 = 3_300_000_721;
+    const PID: u64 = 3_300_000_722;
+    const POINT: &str = "/t-cgroup-pivot/sys/fs/cgroup";
+
+    fn record(path: &str) {
+        if path == "/t-cgroup-pivot/sys/fs/cgroup/t_evt_inner/cgroup.events" {
+            SEEN.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    SEEN.store(0, Ordering::Release);
+    crate::set_modify_notifier(record);
+    let root = root_dir();
+    let result = (|| {
+        let top = match poll_once(root.mkdir("t_evt_ns")) {
+            Some(Ok(dir)) => dir,
+            _ => return Err("mkdir t_evt_ns failed"),
+        };
+        let inner = match poll_once(top.mkdir("t_evt_inner")) {
+            Some(Ok(dir)) => dir,
+            _ => return Err("mkdir t_evt_ns/t_evt_inner failed"),
+        };
+        attach_pid(&top, READER).map_err(|()| "attaching the namespace's process failed")?;
+        unshare_cgroup_ns(READER);
+        let mount_ns = crate::MountNamespace::snapshot_global();
+        let fs = Arc::new(CgroupFs::in_namespace(&cgroup_namespace_of(READER)));
+        mount_ns
+            .mount_arc(&crate::bootstrap_mount_authority(), POINT, fs.clone())
+            .map_err(|_| "mounting cgroup2 in the mount namespace failed")?;
+        let shown = fs.root();
+        if shown.ino() != top.ino() || shown.lookup_dir("t_evt_ns").is_some() {
+            return Err("the mount does not start at the namespace's root");
+        }
+        if shown.lookup_dir("t_evt_inner").map(|dir| dir.ino()) != Some(inner.ino()) {
+            return Err("a cgroup below the namespace's root is missing from the mount");
+        }
+        attach_pid(&inner, PID).map_err(|()| "attaching a pid to t_evt_inner failed")?;
+        let populated = SEEN.load(Ordering::Acquire);
+        task_exited(PID);
+        let emptied = SEEN.load(Ordering::Acquire);
+        if populated == 0 || emptied <= populated {
+            return Err("a populated change was not published under the mount's own name");
+        }
+        mount_ns
+            .unmount(POINT)
+            .map_err(|_| "unmounting cgroup2 failed")?;
+        attach_pid(&inner, PID).map_err(|()| "attaching a pid to t_evt_inner failed")?;
+        if SEEN.load(Ordering::Acquire) != emptied {
+            return Err("a change was published for a mount that is gone");
+        }
+        task_exited(PID);
+        if poll_once(root.rmdir("t_evt_ns")) != Some(Err(FsError::Busy)) {
+            return Err("a cgroup with a child or a process was removed");
+        }
+        task_exited(READER);
+        if poll_once(shown.rmdir("t_evt_inner")) != Some(Ok(()))
+            || poll_once(root.rmdir("t_evt_ns")) != Some(Ok(()))
+        {
+            return Err("the emptied cgroups could not be removed");
+        }
+        if !matches!(
+            poll_once(shown.mkdir("t_evt_late")),
+            Some(Err(FsError::NoDevice))
+        ) {
+            return Err("a cgroup was made in one that is gone");
+        }
+        // The file is still there to be opened, as through a descriptor.
+        let procs = shown
+            .lookup("cgroup.procs")
+            .ok_or("cgroup.procs is missing")?;
+        let pid = PID.to_string();
+        if poll_once(procs.write(0, pid.as_bytes())) != Some(Err(FsError::NoDevice))
+            || crate::cgroupfs::task_cgroup(PID).is_some()
+        {
+            return Err("a process was put into a cgroup that is gone");
+        }
+        Ok(())
+    })();
+    task_exited(PID);
+    task_exited(READER);
+    if let Some(top) = root.lookup_dir("t_evt_ns") {
+        let _ = poll_once(top.rmdir("t_evt_inner"));
+    }
+    let _ = poll_once(root.rmdir("t_evt_ns"));
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_namespace_mount_root_and_events
+);
+
+/// A `cgroup.threads` write needs write permission on the `cgroup.procs` of
+/// the common ancestor, and it is the opener's that counts.
+fn smoke_cgroup_threads_write_needs_the_common_ancestor() -> TestResult {
+    use crate::cgroupfs::{
+        __test_swap_current_cred_hook, fork_thread_inherit, thread_exited, Credential,
+    };
+    const UID: u32 = 1000;
+    const PID: u64 = 3_300_000_731;
+    const TID: u64 = 3_300_000_732;
+
+    struct User;
+    impl Credential for User {
+        fn may_write(&self, uid: u32, _gid: u32, perms: u16) -> bool {
+            uid == UID && perms & 0o200 != 0
+        }
+    }
+    fn user() -> Arc<dyn Credential> {
+        Arc::new(User)
+    }
+
+    let root = root_dir();
+    let result = (|| {
+        let dom = match poll_once(root.mkdir("t_thr_perm")) {
+            Some(Ok(dir)) => dir,
+            _ => return Err("mkdir of the thread root failed"),
+        };
+        let (from, to) = match (poll_once(dom.mkdir("from")), poll_once(dom.mkdir("to"))) {
+            (Some(Ok(from)), Some(Ok(to))) => (from, to),
+            _ => return Err("mkdir of the threaded cgroups failed"),
+        };
+        for dir in [&from, &to] {
+            write_attr(dir, "cgroup.type", b"threaded")
+                .map_err(|()| "a cgroup could not become threaded")?;
+            dir.set_dir_owners(UID, UID);
+        }
+        attach_pid(&dom, PID).map_err(|()| "attaching the process failed")?;
+        fork_thread_inherit(PID, PID, TID);
+        let tid = TID.to_string();
+        write_attr(&from, "cgroup.threads", tid.as_bytes())
+            .map_err(|()| "the kernel could not move a thread")?;
+
+        let file = to
+            .lookup("cgroup.threads")
+            .ok_or("cgroup.threads is missing")?;
+        if !matches!(file.open_instance_checked(false), Ok(None)) {
+            return Err("an open for reading made a file of its own");
+        }
+        let saved = __test_swap_current_cred_hook(Some(user));
+        let opened = file.open_instance_checked(true);
+        __test_swap_current_cred_hook(saved);
+        let Ok(Some(opened)) = opened else {
+            return Err("an open for writing did not keep who opened it");
+        };
+        if poll_once(opened.write(0, tid.as_bytes())) != Some(Err(FsError::PermissionDenied)) {
+            return Err("a thread moved without write permission on the common ancestor");
+        }
+        dom.set_dir_owners(UID, UID);
+        if !matches!(poll_once(opened.write(0, tid.as_bytes())), Some(Ok(_))) {
+            return Err("the owner of the common ancestor could not move a thread");
+        }
+        Ok(())
+    })();
+    thread_exited(TID);
+    task_exited(PID);
+    if let Some(dom) = root.lookup_dir("t_thr_perm") {
+        let _ = poll_once(dom.rmdir("from"));
+        let _ = poll_once(dom.rmdir("to"));
+    }
+    let _ = poll_once(root.rmdir("t_thr_perm"));
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_threads_write_needs_the_common_ancestor
+);
+
+/// A task that exits while its move is being decided is not placed again: the
+/// write is `ESRCH`, for a thread and for a process.
+fn smoke_cgroup_move_of_a_task_that_exits() -> TestResult {
+    use crate::cgroupfs::{
+        __test_swap_current_cred_hook, fork_thread_inherit, task_cgroup, thread_exited, Credential,
+        CurrentCredHook,
+    };
+    const PID: u64 = 3_300_000_741;
+    const TID: u64 = 3_300_000_742;
+
+    /// Has every permission, and is asked for it just when a task exits.
+    struct AskedAtExit(fn());
+    impl Credential for AskedAtExit {
+        fn may_write(&self, _uid: u32, _gid: u32, _perms: u16) -> bool {
+            (self.0)();
+            true
+        }
+    }
+    fn thread_exits() -> Arc<dyn Credential> {
+        Arc::new(AskedAtExit(|| thread_exited(TID)))
+    }
+    fn process_exits() -> Arc<dyn Credential> {
+        Arc::new(AskedAtExit(|| task_exited(PID)))
+    }
+    fn write_as(
+        dir: &Arc<dyn DirOps>,
+        name: &str,
+        id: u64,
+        hook: CurrentCredHook,
+    ) -> Option<Result<usize, FsError>> {
+        let file = dir.lookup(name)?;
+        let saved = __test_swap_current_cred_hook(Some(hook));
+        let opened = file.open_instance_checked(true);
+        __test_swap_current_cred_hook(saved);
+        let opened = opened.ok()??;
+        poll_once(opened.write(0, id.to_string().as_bytes()))
+    }
+
+    let root = root_dir();
+    let result = (|| {
+        let dom = match poll_once(root.mkdir("t_exit_move")) {
+            Some(Ok(dir)) => dir,
+            _ => return Err("mkdir of the thread root failed"),
+        };
+        let (from, to) = match (poll_once(dom.mkdir("from")), poll_once(dom.mkdir("to"))) {
+            (Some(Ok(from)), Some(Ok(to))) => (from, to),
+            _ => return Err("mkdir of the threaded cgroups failed"),
+        };
+        for dir in [&from, &to] {
+            write_attr(dir, "cgroup.type", b"threaded")
+                .map_err(|()| "a cgroup could not become threaded")?;
+        }
+        attach_pid(&dom, PID).map_err(|()| "attaching the process failed")?;
+        fork_thread_inherit(PID, PID, TID);
+        write_attr(&from, "cgroup.threads", TID.to_string().as_bytes())
+            .map_err(|()| "moving the thread failed")?;
+
+        if write_as(&to, "cgroup.threads", TID, thread_exits) != Some(Err(FsError::NoSuchProcess)) {
+            return Err("moving a thread that exited was not ESRCH");
+        }
+        if write_as(&to, "cgroup.procs", PID, process_exits) != Some(Err(FsError::NoSuchProcess)) {
+            return Err("moving a process that exited was not ESRCH");
+        }
+        if task_cgroup(PID).is_some() || read_attr(&to, "cgroup.threads").as_deref() != Some("") {
+            return Err("a task that exited was placed again");
+        }
+        Ok(())
+    })();
+    thread_exited(TID);
+    task_exited(PID);
+    if let Some(dom) = root.lookup_dir("t_exit_move") {
+        let _ = poll_once(dom.rmdir("from"));
+        let _ = poll_once(dom.rmdir("to"));
+    }
+    let _ = poll_once(root.rmdir("t_exit_move"));
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_move_of_a_task_that_exits
+);
+
 fn smoke_clone_thread_cgroup_domain_rules() -> TestResult {
     let root = root_dir();
     let threaded_name = "t_clone_threaded";
@@ -3659,8 +4035,8 @@ fn smoke_memcg_kernel_allocations_are_not_charged() -> TestResult {
             (heap, frame.is_ok(), block.is_ok(), user_kind)
         });
         let current = read_current(cg);
-        let queued = narf_memory::memcg_oom_requests() > oom_before;
         let _ = narf_memory::cgroup_charge::__run_memcg_oom_for_test();
+        let queued = narf_memory::memcg_oom_requests() > oom_before;
         let events = read_attr(cg, "memory.events").unwrap_or_default();
         task_exited(pid);
         let (heap, frame, block, user_kind) = outcome;
@@ -4039,6 +4415,508 @@ fn smoke_memcg_swap_files() -> TestResult {
 }
 #[cfg(feature = "cgroup-memory")]
 kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_swap_files);
+
+/// Swap is charged at every level up to the first `memory.swap.max` it meets,
+/// what does not fit is counted, and a removed cgroup keeps its id until its
+/// last swapped page is gone.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_swap_charge_hierarchy() -> TestResult {
+    use crate::cgroupfs::memory;
+    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    with_root_controller("memory", "t_memcg_swapcharge", |parent| {
+        let pid: u64 = 4_200_000_121;
+        if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
+            return TestResult::Fail("could not enable memory in the parent");
+        }
+        let Some(Ok(child)) = poll_once(parent.mkdir("inner")) else {
+            return TestResult::Fail("mkdir failed");
+        };
+        let fail = |message: &'static str| {
+            task_exited(pid);
+            let _ = poll_once(parent.rmdir("inner"));
+            TestResult::Fail(message)
+        };
+        if attach_pid(&child, pid).is_err()
+            || write_attr(parent, "memory.swap.max", b"12K").is_err()
+            || write_attr(&child, "memory.swap.high", b"4096").is_err()
+        {
+            return fail("could not set the cgroups up");
+        }
+        let Ok(id) = memory::charge_page_for_test(pid, 4096) else {
+            return fail("a page was refused");
+        };
+        memory::uncharge_page_for_test(id, 4096);
+
+        if memory::swap_room_for_test(id) != 3 || memory::charge_swap_for_test(id, 5) != 3 {
+            return fail("the parent's memory.swap.max was not enforced");
+        }
+        if memory::swap_room_for_test(id) != 0 || memory::charge_swap_for_test(id, 1) != 0 {
+            return fail("a full cgroup took more swap");
+        }
+        for cg in [parent, &child] {
+            if read_attr(cg, "memory.swap.current").as_deref() != Some("12288\n")
+                || read_attr(cg, "memory.swap.peak").as_deref() != Some("12288\n")
+                || read_attr(cg, "memory.swap.events").as_deref() != Some("high 1\nmax 3\nfail 3\n")
+            {
+                return fail("a level does not show the swap of the cgroup below");
+            }
+        }
+        memory::uncharge_swap_for_test(id, 1);
+        task_exited(pid);
+        if !matches!(poll_once(parent.rmdir("inner")), Some(Ok(()))) {
+            return TestResult::Fail("rmdir of a cgroup with swapped pages failed");
+        }
+        if read_attr(parent, "memory.swap.current").as_deref() != Some("8192\n") {
+            return TestResult::Fail("the parent lost the swap of the removed cgroup");
+        }
+        memory::uncharge_swap_for_test(id, 2);
+        if read_attr(parent, "memory.swap.current").as_deref() != Some("0\n") {
+            return TestResult::Fail("swap of a removed cgroup stays charged");
+        }
+        // The id is free now: nothing answers to it.
+        if memory::swap_room_for_test(id) != u64::MAX {
+            return TestResult::Fail("the id of a drained cgroup was not released");
+        }
+        TestResult::Pass
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_swap_charge_hierarchy
+);
+
+/// Pages move between `memory.current` and `memory.swap.current` of the cgroup
+/// they belong to, whoever swaps them out or in, and `memory.swap.max` keeps
+/// the rest in memory.
+#[cfg(all(feature = "cgroup-memory", target_arch = "x86_64"))]
+fn smoke_memcg_swap_out_and_in() -> TestResult {
+    use alloc::vec::Vec;
+    use narf_memory::swap::SwapError;
+    use narf_memory::{AddressSpace, Region, RegionPerms, SwapAreaSpec, SwapTier, VirtAddr};
+
+    const BASE: u64 = 0x0000_0080_3600_0000;
+    const PAGES: usize = 4;
+
+    fn run(cg: &Arc<dyn DirOps>, pid: u64, swap_type: u8) -> Result<(), &'static str> {
+        let shows = |memory: u64, swap: u64| {
+            read_current(cg) == memory * 4096
+                && read_attr(cg, "memory.swap.current") == Some((swap * 4096).to_string() + "\n")
+        };
+        set_test_pid(pid);
+        // SAFETY: kernel tests run with paging and the frame allocator live.
+        let space = unsafe { AddressSpace::new_for_user() }.map_err(|_| "no address space")?;
+        let mut frames = Vec::new();
+        for page in 0..PAGES {
+            let phys = narf_memory::frame::alloc_user_frame()
+                .map_err(|_| "no frame")?
+                .start_address();
+            // SAFETY: a fresh frame nothing else refers to.
+            unsafe { core::ptr::write_bytes(phys.kernel_mut_ptr::<u8>(), page as u8 + 1, 4096) };
+            frames.push(phys);
+        }
+        space
+            .map_region(Region {
+                base: VirtAddr::new(BASE),
+                len: (PAGES * 4096) as u64,
+                perms: RegionPerms::READ | RegionPerms::WRITE,
+                phys: frames.into(),
+            })
+            .map_err(|_| "fixture mapping")?;
+        // SAFETY: the inactive root is live and owns the region just mapped.
+        unsafe { space.materialize() }.map_err(|_| "materialize")?;
+        if !shows(4, 0) {
+            return Err("the resident pages are not charged");
+        }
+
+        // By no task in particular, as kswapd does it.
+        set_test_pid(0);
+        // SAFETY: the fixture's live root and private resident run.
+        let out = unsafe { space.swap_out_private_batch(VirtAddr::new(BASE), PAGES) };
+        if out != Ok(2) || !shows(2, 2) {
+            return Err("memory.swap.max did not stop page-out after two pages");
+        }
+        if read_attr(cg, "memory.swap.events").as_deref() != Some("high 0\nmax 2\nfail 2\n") {
+            return Err("the refused pages were not counted");
+        }
+        // A full cgroup is not even scanned.
+        let mut candidates = Vec::new();
+        for _ in 0..2 {
+            space.collect_anon_reclaim_candidates(&mut candidates, PAGES);
+        }
+        if !candidates.is_empty() {
+            return Err("pages of a cgroup without room for swap are candidates");
+        }
+
+        let mut cursor = 0;
+        while space
+            .unuse_swap_area(swap_type, &mut cursor)
+            .map_err(|_| "reading back failed")?
+        {}
+        if !shows(4, 0) {
+            return Err("the pages did not return to their cgroup");
+        }
+        let region = space.lookup(VirtAddr::new(BASE)).ok_or("no region")?;
+        for (page, phys) in region.phys.iter().enumerate() {
+            // SAFETY: a resident frame of the fixture, by its kernel alias.
+            if phys.raw() == 0 || unsafe { phys.kernel_ptr::<u8>().read() } != page as u8 + 1 {
+                return Err("a page came back with other contents");
+            }
+        }
+
+        // With room for one page, the page after it is not read ahead, and with
+        // no room at all the fault waits for reclaim.
+        // SAFETY: as above.
+        let out = unsafe { space.swap_out_private_batch(VirtAddr::new(BASE), 2) };
+        write_attr(cg, "memory.max", b"12K").map_err(|()| "set memory.max failed")?;
+        set_test_pid(pid);
+        cursor = 0;
+        if out != Ok(2) || space.unuse_swap_area(swap_type, &mut cursor).is_err() || !shows(3, 1) {
+            return Err("a batch with room for one page did not bring one page");
+        }
+        cursor = 0;
+        let refused = space.unuse_swap_area(swap_type, &mut cursor);
+        if !matches!(refused, Err(SwapError::ReclaimPressure(ticket)) if ticket.memcg)
+            || !shows(3, 1)
+        {
+            return Err("a page was read back over memory.max");
+        }
+        write_attr(cg, "memory.max", b"max").map_err(|()| "lift memory.max failed")?;
+        narf_memory::memcg::__run_requests_for_test();
+        set_test_pid(0);
+        cursor = 0;
+        while space
+            .unuse_swap_area(swap_type, &mut cursor)
+            .map_err(|_| "reading back failed")?
+        {}
+        if !shows(4, 0) {
+            return Err("a page was lost at the limit");
+        }
+
+        // What is swapped when the memory goes is uncharged too.
+        // SAFETY: as above.
+        let out = unsafe { space.swap_out_private_batch(VirtAddr::new(BASE), 2) };
+        if out != Ok(2) || !shows(2, 2) {
+            return Err("the pages were not swapped out again");
+        }
+        drop(space);
+        if !shows(0, 0) {
+            return Err("an address space left a charge behind");
+        }
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    let area = narf_memory::activate_swap_area(SwapAreaSpec {
+        backend: Arc::new(narf_memory::ZramBackend::new()),
+        priority: i32::MAX,
+        tier: SwapTier::CompressedRam,
+        capacity_pages: 64,
+        bad_slots: &[],
+        discard_clusters: false,
+    });
+    let Ok(swap_type) = area else {
+        return TestResult::Fail("no swap area");
+    };
+    let result = with_root_controller("memory", "t_memcg_swapout", |cg| {
+        let pid: u64 = 4_200_000_122;
+        if attach_pid(cg, pid).is_err() || write_attr(cg, "memory.swap.max", b"8K").is_err() {
+            return TestResult::Fail("could not set the cgroup up");
+        }
+        let outcome = with_test_pid_provider(|| run(cg, pid, swap_type));
+        task_exited(pid);
+        match outcome {
+            Ok(()) => TestResult::Pass,
+            Err(message) => TestResult::Fail(message),
+        }
+    });
+    if narf_memory::remove_swap_area(swap_type).is_err() {
+        return TestResult::Fail("the swap area is still in use");
+    }
+    result
+}
+#[cfg(all(feature = "cgroup-memory", target_arch = "x86_64"))]
+kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_swap_out_and_in);
+
+/// Anonymous memory for the reclaim tests: user frames that a pass of reclaim
+/// for a cgroup may take, first in first out.
+#[cfg(feature = "cgroup-memory")]
+static MEMCG_TEST_FRAMES: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<narf_memory::PhysFrame>> =
+    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+#[cfg(feature = "cgroup-memory")]
+struct FrameReclaimer;
+
+#[cfg(feature = "cgroup-memory")]
+impl narf_memory::reclaim::AnonReclaimer for FrameReclaimer {
+    fn reclaim_anon(&self, ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
+        let mut freed = 0;
+        while ctx.memcg != 0 && freed < ctx.target_pages {
+            let Some(frame) = MEMCG_TEST_FRAMES.lock().pop() else {
+                break;
+            };
+            narf_memory::frame::free_frame(frame);
+            freed += 1;
+        }
+        freed
+    }
+}
+
+/// A charge refused at `memory.max` has the cgroup reclaimed, and the retry
+/// succeeds without an OOM kill; with nothing to reclaim the OOM killer is
+/// asked. `memory.high`, `memory.max` and `memory.reclaim` reclaim as they are
+/// written.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_reclaim_at_the_limit() -> TestResult {
+    static RECLAIMER: FrameReclaimer = FrameReclaimer;
+
+    fn fill(pages: usize) -> Result<(), &'static str> {
+        for _ in 0..pages {
+            let frame = narf_memory::frame::alloc_user_frame().map_err(|_| "a page was refused")?;
+            MEMCG_TEST_FRAMES.lock().push(frame);
+        }
+        Ok(())
+    }
+
+    fn run(cg: &Arc<dyn DirOps>, pid: u64) -> Result<(), &'static str> {
+        set_test_pid(pid);
+        write_attr(cg, "memory.max", b"64K").map_err(|()| "set memory.max failed")?;
+        fill(16)?;
+        let ooms = narf_memory::memcg_oom_requests();
+        if narf_memory::frame::alloc_user_frame().is_ok() {
+            return Err("a page over memory.max was admitted");
+        }
+        narf_memory::memcg::__run_requests_for_test();
+        if narf_memory::memcg_oom_requests() != ooms {
+            return Err("an OOM was queued although there was memory to reclaim");
+        }
+        fill(1)?;
+
+        write_attr(cg, "memory.max", b"max").map_err(|()| "lift memory.max failed")?;
+        fill(100)?;
+        let before = read_current(cg);
+        write_attr(cg, "memory.reclaim", b"40K").map_err(|()| "memory.reclaim failed")?;
+        if read_current(cg) + 10 * 4096 != before {
+            return Err("memory.reclaim did not reclaim what was asked for");
+        }
+        write_attr(cg, "memory.high", b"200K").map_err(|()| "set memory.high failed")?;
+        if read_current(cg) > 200 * 1024 {
+            return Err("memory.high did not reclaim");
+        }
+        write_attr(cg, "memory.max", b"40K").map_err(|()| "set memory.max failed")?;
+        if read_current(cg) > 40 * 1024 {
+            return Err("memory.max did not reclaim");
+        }
+
+        // A charge over `memory.high` succeeds and tells the task to wait.
+        write_attr(cg, "memory.max", b"max").map_err(|()| "lift memory.max failed")?;
+        write_attr(cg, "memory.high", b"40K").map_err(|()| "set memory.high failed")?;
+        while narf_memory::memcg::take_high_wait().is_some() {}
+        fill(11)?;
+        if narf_memory::memcg::take_high_wait().is_none()
+            || narf_memory::memcg::take_high_wait().is_some()
+        {
+            return Err("a task over memory.high does not wait once");
+        }
+        narf_memory::memcg::__run_requests_for_test();
+        if read_current(cg) > 40 * 1024 {
+            return Err("the charge over memory.high had nothing reclaimed");
+        }
+
+        // Nothing left that could go.
+        if write_attr(cg, "memory.reclaim", b"1G").is_ok() || read_current(cg) != 0 {
+            return Err("memory.reclaim must fail once nothing is left");
+        }
+        write_attr(cg, "memory.max", b"0").map_err(|()| "set memory.max failed")?;
+        if narf_memory::frame::alloc_user_frame().is_ok() {
+            return Err("a page over memory.max was admitted");
+        }
+        narf_memory::memcg::__run_requests_for_test();
+        if narf_memory::memcg_oom_requests() == ooms {
+            return Err("no OOM was queued with nothing to reclaim");
+        }
+        let _ = narf_memory::cgroup_charge::__run_memcg_oom_for_test();
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    narf_memory::memcg::__run_requests_for_test();
+    narf_memory::reclaim::register_anon_reclaimer(&RECLAIMER);
+    let result = with_root_controller("memory", "t_memcg_reclaim", |cg| {
+        let pid: u64 = 4_200_000_123;
+        if attach_pid(cg, pid).is_err() {
+            return TestResult::Fail("attach pid failed");
+        }
+        let outcome = with_test_pid_provider(|| run(cg, pid));
+        let left = core::mem::take(&mut *MEMCG_TEST_FRAMES.lock());
+        for frame in left {
+            narf_memory::frame::free_frame(frame);
+        }
+        task_exited(pid);
+        match outcome {
+            Ok(()) => TestResult::Pass,
+            Err(message) => TestResult::Fail(message),
+        }
+    });
+    narf_memory::reclaim::__reset_anon_reclaimer_for_test();
+    result
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_reclaim_at_the_limit
+);
+
+/// How many processes [`PickingOomKiller`] took.
+#[cfg(feature = "cgroup-memory")]
+static OOM_PICKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Takes the first process it is offered.
+#[cfg(feature = "cgroup-memory")]
+struct PickingOomKiller;
+
+#[cfg(feature = "cgroup-memory")]
+impl narf_memory::oom::OomKiller for PickingOomKiller {
+    fn select_victim(&self) -> Option<narf_memory::oom::OomVictim> {
+        None
+    }
+    fn select_victim_in(&self, pids: &[u64]) -> Option<narf_memory::oom::OomVictim> {
+        // SAFETY: kernel tests run with paging and the frame allocator live.
+        let space = unsafe { narf_memory::AddressSpace::new_for_user() }.ok()?;
+        let pid = *pids.first()?;
+        OOM_PICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        Some(narf_memory::oom::OomVictim {
+            pid,
+            tid: pid,
+            rss_pages: 1,
+            address_space: Arc::new(space),
+            retries_left: 0,
+        })
+    }
+}
+
+/// While the process that the OOM killer took is still exiting, no other one is
+/// killed for the same shortage.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_oom_waits_for_its_victim() -> TestResult {
+    use core::sync::atomic::Ordering;
+    static KILLER: PickingOomKiller = PickingOomKiller;
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    narf_memory::memcg::__run_requests_for_test();
+    narf_memory::oom::register_oom_killer(&KILLER);
+    OOM_PICKS.store(0, Ordering::Relaxed);
+    let result = with_root_controller("memory", "t_memcg_victim", |cg| {
+        let pids = [4_200_000_125u64, 4_200_000_126];
+        if pids.iter().any(|pid| attach_pid(cg, *pid).is_err())
+            || write_attr(cg, "memory.max", b"0").is_err()
+        {
+            return TestResult::Fail("could not set the cgroup up");
+        }
+        let short_of_memory = |pid: u64| {
+            set_test_pid(pid);
+            let refused = narf_memory::frame::alloc_user_frame().is_err();
+            let _ = narf_memory::cgroup_charge::__run_memcg_oom_for_test();
+            refused
+        };
+        let picks = with_test_pid_provider(|| {
+            let first = short_of_memory(pids[0]) && OOM_PICKS.load(Ordering::Relaxed) == 1;
+            let waited = short_of_memory(pids[1]) && OOM_PICKS.load(Ordering::Relaxed) == 1;
+            // Whichever of the two it was.
+            for pid in pids {
+                task_exited(pid);
+            }
+            let other = 4_200_000_127;
+            let again = attach_pid(cg, other).is_ok()
+                && short_of_memory(other)
+                && OOM_PICKS.load(Ordering::Relaxed) == 2;
+            task_exited(other);
+            (first, waited, again)
+        });
+        match picks {
+            (true, true, true) => TestResult::Pass,
+            (false, ..) => TestResult::Fail("no process was killed at the limit"),
+            (_, false, _) => TestResult::Fail("a second process was killed too early"),
+            _ => TestResult::Fail("no process was killed after the first had exited"),
+        }
+    });
+    let _ = narf_memory::oom::reap_all();
+    narf_memory::oom::__reset_oom_killer_for_test();
+    result
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_oom_waits_for_its_victim
+);
+
+/// A task that reads files at its cgroup's limit reuses its own page cache, and
+/// leaves that of others alone.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_page_cache_at_the_limit() -> TestResult {
+    use crate::page_cache::{register_for_reclaim, CacheFolio, PageCache, PageKey};
+
+    fn insert(cache: &PageCache, inode: u64, pages: u64) -> bool {
+        (0..pages).all(|page_off| {
+            let key = PageKey {
+                fs_id: u32::MAX,
+                inode,
+                page_off,
+            };
+            CacheFolio::alloc_zeroed()
+                .is_some_and(|folio| cache.__insert_folio_for_test(key, folio))
+        })
+    }
+
+    fn run(cg: &Arc<dyn DirOps>, pid: u64, cache: &PageCache) -> Result<(), &'static str> {
+        // Not charged to the cgroup.
+        set_test_pid(0);
+        if !insert(cache, 1, 32) {
+            return Err("no page for the cache");
+        }
+        set_test_pid(pid);
+        if !insert(cache, 2, 400) {
+            return Err("reading on at the limit failed");
+        }
+        let events = read_attr(cg, "memory.events").unwrap_or_default();
+        if read_current(cg) > 512 * 1024 || !events.contains("oom 0\n") {
+            return Err("the limit was not kept by reclaim");
+        }
+        let before = read_current(cg);
+        write_attr(cg, "memory.reclaim", b"64K swappiness=0")
+            .map_err(|()| "memory.reclaim found no page cache")?;
+        if read_current(cg) + 64 * 1024 != before {
+            return Err("memory.reclaim did not take 16 pages");
+        }
+        let _ = write_attr(cg, "memory.reclaim", b"1G");
+        if read_current(cg) != 0 || cache.len() != 32 {
+            return Err("reclaim did not take exactly the pages of the cgroup");
+        }
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    let cache = Arc::new(PageCache::new());
+    register_for_reclaim(&cache);
+    with_root_controller("memory", "t_memcg_pagecache", |cg| {
+        let pid: u64 = 4_200_000_124;
+        if attach_pid(cg, pid).is_err() || write_attr(cg, "memory.max", b"512K").is_err() {
+            return TestResult::Fail("could not set the cgroup up");
+        }
+        let outcome = with_test_pid_provider(|| run(cg, pid, &cache));
+        cache.clear();
+        task_exited(pid);
+        match outcome {
+            Ok(()) => TestResult::Pass,
+            Err(message) => TestResult::Fail(message),
+        }
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_page_cache_at_the_limit
+);
 
 /// A cgroup removed while pages are still charged to it stays accountable:
 /// freeing those pages later returns the parent to its baseline, and the
@@ -4512,6 +5390,160 @@ kernel_test_in!(
     "filesystem/cgroupfs",
     smoke_cgroup_threads_write_moves_one_thread
 );
+
+// Per-thread freeze (Linux `cgroup_freeze_task`, `cgroup_freezer_migrate_task`
+// and `cgroup_post_fork`): `cgroup.freeze` reaches each THREAD in the
+// subtree, not whole processes, so freezing a threaded cgroup leaves the
+// process's other threads running. Moves into and out of a frozen cgroup
+// freeze and thaw the moved thread, and a nested `cgroup.freeze` keeps its
+// subtree frozen when an ancestor thaws.
+static FREEZE_CALLS: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u64, bool)>> =
+    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+fn record_freeze(tid: u64, freeze: bool) {
+    // Only this smoke's ids: a real process frozen meanwhile is not ours.
+    if (3_300_000_400..3_300_000_500).contains(&tid) {
+        FREEZE_CALLS.lock().push((tid, freeze));
+    }
+}
+
+fn take_freeze_calls() -> alloc::vec::Vec<(u64, bool)> {
+    let mut calls = core::mem::take(&mut *FREEZE_CALLS.lock());
+    calls.sort_unstable();
+    calls
+}
+
+fn smoke_cgroup_freeze_per_thread() -> TestResult {
+    use crate::cgroupfs::{
+        __test_swap_freeze_hook, fork_thread_inherit, thread_exited, thread_frozen,
+    };
+
+    let root = root_dir();
+    let dom_name = "t_thr_freeze_dom";
+    let pid: u64 = 3_300_000_401;
+    let tid1: u64 = 3_300_000_402;
+    let tid2: u64 = 3_300_000_403;
+    let late: u64 = 3_300_000_404;
+    let previous_hook = __test_swap_freeze_hook(Some(record_freeze));
+    let _ = take_freeze_calls();
+    let finish = |result: TestResult| -> TestResult {
+        thread_exited(tid1);
+        thread_exited(tid2);
+        thread_exited(late);
+        task_exited(pid);
+        let root = root_dir();
+        if let Some(d) = root.lookup_dir(dom_name) {
+            if let Some(t) = d.lookup_dir("thr") {
+                let _ = write_attr(&t, "cgroup.freeze", b"0");
+                let _ = poll_once(t.rmdir("deep"));
+            }
+            let _ = write_attr(&d, "cgroup.freeze", b"0");
+            let _ = poll_once(d.rmdir("thr"));
+        }
+        let _ = poll_once(root.rmdir(dom_name));
+        let _ = __test_swap_freeze_hook(previous_hook);
+        let _ = take_freeze_calls();
+        result
+    };
+    let dom = match poll_once(root.mkdir(dom_name)) {
+        Some(Ok(d)) => d,
+        _ => return finish(TestResult::Fail("mkdir failed")),
+    };
+    let thr = match poll_once(dom.mkdir("thr")) {
+        Some(Ok(t)) => t,
+        _ => return finish(TestResult::Fail("mkdir threaded child failed")),
+    };
+    if write_attr(&thr, "cgroup.type", b"threaded").is_err() {
+        return finish(TestResult::Fail("could not make threaded child"));
+    }
+    if attach_pid(&dom, pid).is_err() {
+        return finish(TestResult::Fail("attach process to thread root failed"));
+    }
+    fork_thread_inherit(pid, pid, tid1);
+    fork_thread_inherit(pid, pid, tid2);
+    if write_attr(&thr, "cgroup.threads", tid1.to_string().as_bytes()).is_err() {
+        return finish(TestResult::Fail("cgroup.threads write failed"));
+    }
+    let _ = take_freeze_calls();
+
+    // Freezing the threaded child freezes tid1 alone: not the leader, not tid2.
+    if write_attr(&thr, "cgroup.freeze", b"1").is_err() {
+        return finish(TestResult::Fail("cgroup.freeze=1 on threaded child failed"));
+    }
+    if take_freeze_calls() != [(tid1, true)] {
+        return finish(TestResult::Fail(
+            "threaded freeze did not reach exactly its one thread",
+        ));
+    }
+    if !thread_frozen(tid1, pid) || thread_frozen(tid2, pid) || thread_frozen(pid, pid) {
+        return finish(TestResult::Fail(
+            "thread_frozen disagrees with the placement",
+        ));
+    }
+    // A thread moved in is frozen; moved back out, it is thawed.
+    if write_attr(&thr, "cgroup.threads", tid2.to_string().as_bytes()).is_err()
+        || take_freeze_calls() != [(tid2, true)]
+    {
+        return finish(TestResult::Fail(
+            "a thread moved into a frozen cgroup was not frozen",
+        ));
+    }
+    if write_attr(&dom, "cgroup.threads", tid2.to_string().as_bytes()).is_err()
+        || take_freeze_calls() != [(tid2, false)]
+    {
+        return finish(TestResult::Fail(
+            "a thread moved out of a frozen cgroup was not thawed",
+        ));
+    }
+    // A thread born to a thread in the frozen cgroup starts frozen.
+    fork_thread_inherit(tid1, pid, late);
+    if !thread_frozen(late, pid) {
+        return finish(TestResult::Fail(
+            "a thread cloned in a frozen cgroup is not frozen",
+        ));
+    }
+    thread_exited(late);
+    let _ = take_freeze_calls();
+
+    // Freezing the thread root reaches the threads that were not frozen
+    // yet (the leader and tid2), not tid1 again.
+    if write_attr(&dom, "cgroup.freeze", b"1").is_err() {
+        return finish(TestResult::Fail("cgroup.freeze=1 on thread root failed"));
+    }
+    if take_freeze_calls() != [(pid, true), (tid2, true)] {
+        return finish(TestResult::Fail(
+            "root freeze did not reach exactly the unfrozen threads",
+        ));
+    }
+    // Thawing the root leaves the child, which has its own freeze, frozen.
+    if write_attr(&dom, "cgroup.freeze", b"0").is_err() {
+        return finish(TestResult::Fail("cgroup.freeze=0 on thread root failed"));
+    }
+    if take_freeze_calls() != [(pid, false), (tid2, false)] {
+        return finish(TestResult::Fail(
+            "root thaw thawed a still-frozen descendant",
+        ));
+    }
+    // A freeze under a frozen ancestor moves nobody.
+    let deep = match poll_once(thr.mkdir("deep")) {
+        Some(Ok(d)) => d,
+        _ => return finish(TestResult::Fail("mkdir under threaded child failed")),
+    };
+    if write_attr(&deep, "cgroup.freeze", b"1").is_err() || !take_freeze_calls().is_empty() {
+        return finish(TestResult::Fail(
+            "freeze under a frozen ancestor called the hook",
+        ));
+    }
+    let _ = write_attr(&deep, "cgroup.freeze", b"0");
+    let _ = poll_once(thr.rmdir("deep"));
+    if write_attr(&thr, "cgroup.freeze", b"0").is_err() || take_freeze_calls() != [(tid1, false)] {
+        return finish(TestResult::Fail(
+            "thaw of the threaded child did not reach its thread",
+        ));
+    }
+    finish(TestResult::Pass)
+}
+kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_freeze_per_thread);
 
 // Threaded-controller rules: a threaded cgroup sees only threaded
 // controllers, a thread root refuses domain controllers, and threaded

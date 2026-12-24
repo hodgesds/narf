@@ -517,6 +517,17 @@ impl<B: BlockDevice + 'static> FatNode<B> {
         }
     }
 
+    /// The slot of a directory entry can move with a rename, and another file
+    /// can get it. The locator belongs to the file, whichever slot it is in.
+    fn key(&self) -> narf_filesystem::InodeKey {
+        narf_filesystem::InodeKey {
+            dev: 0,
+            space: (self.entry_locator.as_ref())
+                .map_or(0, |locator| Arc::as_ptr(locator) as usize as u64),
+            ino: 1,
+        }
+    }
+
     /// `fat_fill_inode`'s mode: `fat_make_mode(sbi, de->attr, S_IRWXUGO)`
     /// for a directory, and the same for a file except under `showexec`,
     /// where a non-executable 8.3 extension starts at `S_IRUGO|S_IWUGO`.
@@ -1323,6 +1334,29 @@ impl<B: BlockDevice + 'static> FatNode<B> {
 }
 
 impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
+    /// `flush` mount option: Linux syncs the file on close
+    /// (`fat_file_release` under `sbi->options.flush`) so removable
+    /// media can be pulled sooner. The option was accepted and
+    /// ignored (#3687); now a close under `flush` runs the same
+    /// metadata-resubmit + volume sync as fsync. Without the option
+    /// this is the default no-op and `has_flush` keeps close from
+    /// polling it.
+    fn flush<'a>(&'a self, _lock_owner: u64) -> FsFuture<'a, ()> {
+        if !self.volume.opts.flush {
+            return Box::pin(async { Ok(()) });
+        }
+        Box::pin(async move {
+            if self.state.lock().metadata_dirty {
+                self.sync_metadata().await?;
+            }
+            self.volume.sync().await
+        })
+    }
+
+    fn has_flush(&self) -> bool {
+        self.volume.opts.flush
+    }
+
     fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
         // Resubmit the directory entry before the volume flush: an
         // earlier grow/shrink may have published size/head in memory
@@ -1343,6 +1377,10 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
 
     fn ino(&self) -> u64 {
         self.inode_number()
+    }
+
+    fn inode_key(&self) -> narf_filesystem::InodeKey {
+        self.key()
     }
 
     /// `fat_fill_inode`: `inode->i_uid = sbi->options.fs_uid; i_gid =
@@ -1543,6 +1581,10 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
 
     fn ino(&self) -> u64 {
         self.inode_number()
+    }
+
+    fn inode_key(&self) -> narf_filesystem::InodeKey {
+        self.key()
     }
 
     /// The directory's own `fat_make_mode(..., S_IRWXUGO)` — `dmask`, not
@@ -1964,14 +2006,49 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
             }
             let (mut entry, old_lba, old_offset, old_lfn_run) = src.ok_or(FsError::NotFound)?;
 
-            // Verify destination doesn't already exist.
+            // Locate the destination, if any. Linux rename(2) replaces
+            // it: a file replaces a file, a directory replaces an empty
+            // directory, and the type mismatches are refused
+            // (EISDIR/ENOTDIR, ENOTEMPTY for a non-empty directory).
+            // This used to refuse every existing destination with
+            // Busy, so `mv` onto an existing FAT file always failed
+            // (#3687).
             let mut check = DirectoryScanner::new(self.volume.clone(), {
                 let g = self.state.lock();
                 g.first_cluster
             });
-            while let Some((n, _, _, _)) = check.next().await? {
+            let mut dst = None;
+            while let Some((n, dst_entry, dst_lba, dst_offset)) = check.next().await? {
                 if n.eq_ignore_ascii_case(new_name) {
-                    return Err(FsError::Busy);
+                    dst = Some((
+                        dst_entry,
+                        dst_lba,
+                        dst_offset,
+                        check.last_lfn_run().to_vec(),
+                    ));
+                    break;
+                }
+            }
+            if let Some((dst_entry, dst_lba, dst_offset, _)) = &dst {
+                if *dst_lba == old_lba && *dst_offset == old_offset {
+                    // Renaming a name onto itself (possibly a case-only
+                    // change, which FAT cannot represent distinctly):
+                    // Linux succeeds without touching anything.
+                    return Ok(());
+                }
+                match (entry.is_directory(), dst_entry.is_directory()) {
+                    (false, true) => return Err(FsError::IsADirectory),
+                    (true, false) => return Err(FsError::InvalidPath),
+                    (true, true) => {
+                        let mut sub =
+                            DirectoryScanner::new(self.volume.clone(), dst_entry.first_cluster());
+                        while let Some((n, _, _, _)) = sub.next().await? {
+                            if n != "." && n != ".." {
+                                return Err(FsError::Busy);
+                            }
+                        }
+                    }
+                    (false, false) => {}
                 }
             }
 
@@ -1998,6 +2075,20 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
             self.write_dir_slots(new_lba, new_offset, &slots).await?;
             self.tombstone_entry(old_lba, old_offset, &old_lfn_run)
                 .await?;
+            // The replaced destination goes only after the new entry
+            // is written, so a failure above loses neither name. The
+            // brief duplicate-name window is the rename duplicate
+            // window FAT already has without a journal (#3687).
+            if let Some((dst_entry, dst_lba, dst_offset, dst_lfn_run)) = dst {
+                self.tombstone_entry(dst_lba, dst_offset, &dst_lfn_run)
+                    .await?;
+                self.volume.bump_cache_generation(dst_lba, dst_offset);
+                self.volume.detach_entry_locator((dst_lba, dst_offset));
+                let first = dst_entry.first_cluster();
+                if first >= 2 {
+                    self.free_chain(first).await?;
+                }
+            }
             // Occupant changes on both slots. The source slot is now
             // vacant: pages the moved file retained under it must not
             // validate against a later tenant, nor against the moved

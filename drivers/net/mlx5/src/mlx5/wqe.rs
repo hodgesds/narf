@@ -82,17 +82,25 @@ pub enum SendOpcode {
     AtomicFa = 0x12,
 }
 
-/// Completion-enable bits (control-segment fm_ce_se field).
+/// Completion-enable (`ce`) values of the control segment's `fm_ce_se`
+/// byte, bits 3:2 (PRM send WQE control segment; Linux
+/// `MLX5_WQE_CTRL_CQ_UPDATE` is `2 << 2`). Fence mode is bits 7:5 and
+/// solicited event bit 1; this builder sets neither.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CqeRequest {
-    /// No completion is generated for this WQE.
+    /// `ce = 00b`: a CQE only if the WQE completes in error.
     NoCqe = 0b00,
-    /// Always generate a CQE.
+    /// `ce = 10b`: always generate a CQE (`MLX5_WQE_CTRL_CQ_UPDATE`).
     AlwaysCqe = 0b10,
-    /// Generate a CQE on first error or solicited completion.
+    /// `ce = 01b`: a CQE on the first error only.
     SolicitedOnly = 0b01,
 }
+
+/// Shift of the `ce` field inside the `fm_ce_se` byte.
+pub const CTRL_CE_SHIFT: u8 = 2;
+/// Offset of the `fm_ce_se` byte in the control segment.
+pub const CTRL_FM_CE_SE: usize = 0x0B;
 
 /// Build a 16-byte send-WQE control segment.
 pub fn build_ctrl_segment(
@@ -119,11 +127,10 @@ pub fn build_ctrl_segment(
     );
     write_bits_be(&mut seg, CTRL_BIT_DS, CTRL_BIT_DS_W, ds as u64);
     write_bits_be(&mut seg, CTRL_BIT_SIG, CTRL_BIT_SIG_W, signature as u64);
-    // ce|se flags — bits[7:2]=ce, bits[1:0]=se. We pack the 2-bit
-    // CqeRequest variant into bits[7:6] of byte 0x0B (the low byte
-    // of dword 2 after signature).
-    let flags = (cqe_req as u8) << 6;
-    seg[0x0B] = flags;
+    // `fm_ce_se` (byte 0x0B): fm bits 7:5, ce bits 3:2, se bit 1. The
+    // ce value used to land in bits 7:6, which asked for fence mode 4
+    // and left ce at 0 (no CQE on success).
+    seg[CTRL_FM_CE_SE] = (cqe_req as u8) << CTRL_CE_SHIFT;
     seg
 }
 

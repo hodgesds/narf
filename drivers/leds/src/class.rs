@@ -93,6 +93,9 @@ pub fn register_led(dev: Arc<dyn LedDevice>) {
         REGISTERED_COUNT.store(g.len() as u32, Ordering::Release);
         replaced
     };
+    // A single-color LED replacing a multicolor one of the same name
+    // takes its multicolor attributes away with it.
+    crate::multicolor::forget_unless_current(&name);
     // Publication follows the registry dynamically (#956). The
     // sysfs attribute closures capture the device `Arc`, so a
     // same-name replacement must rebuild its directory rather than
@@ -117,6 +120,7 @@ pub fn unregister_led(name: &str) {
         g.retain(|d| d.name() != name);
         REGISTERED_COUNT.store(g.len() as u32, Ordering::Release);
     }
+    crate::multicolor::forget(name);
     crate::sysfs_bridge::sync_publication();
 }
 

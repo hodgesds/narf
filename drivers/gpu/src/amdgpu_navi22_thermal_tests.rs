@@ -30,6 +30,8 @@ fn limits(shutdown_c: u16) -> Limits {
         ppt_max_w: 203,
         gfx_fine_grained: true,
         uclk_fine_grained: false,
+        socclk_fine_grained: false,
+        fclk_fine_grained: false,
         thermal_controller: 0x13,
         dc_by_gpio: false,
     }

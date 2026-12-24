@@ -621,12 +621,17 @@ impl SocketFile {
         }
     }
 
-    fn inet6_dgram_send(
+    pub(super) fn inet6_dgram_send(
         self: &Arc<Self>,
         buf: &[u8],
         flags: u32,
         addr: Option<&SockAddr>,
     ) -> SocketOpResult {
+        if let Some(result) = self.udp_cork_gate(buf, flags, addr, |sock, combined, dest| {
+            sock.inet6_dgram_send(combined, 0, dest)
+        }) {
+            return result;
+        }
         // This send's IPV6_PKTINFO (`ip6_datagram_send_ctl`), taken before
         // any early return so it never outlives the sendmsg that carried it:
         // a nonzero `ipi6_ifindex` is the flow's output device and

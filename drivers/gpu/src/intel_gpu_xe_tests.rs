@@ -3,7 +3,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 // Native Xe ioctl -> actual GuC/CT/private PPGTT conversations. No fence is
-// completed by the fixture: device stores and retirement/reset establish it.
+// completed by the fixture: the device's breadcrumb store or a reset
+// establishes it, and retirement follows the breadcrumb.
 use super::*;
 use crate::{drm::syncobj as so, intel_gpu_xe_uapi as xe};
 use narf_filesystem::{IoctlContext, MmapBacking};
@@ -546,6 +547,27 @@ fn finish_policy<M: MmioWindow, A: BootAllocator>(
     start: u64,
     priority: u32,
 ) {
+    finish_policy_until(gt, w, fence, registered, start, priority, |gt| {
+        gt.contexts_retired()
+    });
+}
+
+/// Run `fence`'s job until it has retired, as `retired` observes it. The
+/// fence signals at the GPU breadcrumb (Linux xe_hw_fence_signaled,
+/// xe_hw_fence.c:145), while disable, deregistration and the retire
+/// invalidation are still owed; callers then check reclaimed backing, an
+/// idle user context or a fresh `registered` map, so they wait for both.
+/// `finish_policy` waits for every context; a caller that keeps another
+/// job in flight passes that job's own retirement instead.
+fn finish_policy_until<M: MmioWindow, A: BootAllocator>(
+    gt: &mut GuCGt<M, A>,
+    w: &Window,
+    fence: &CompletionFence,
+    registered: &mut BTreeMap<u32, u32>,
+    start: u64,
+    priority: u32,
+    retired: impl Fn(&GuCGt<M, A>) -> bool,
+) {
     for now in start..start + 60 {
         assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
         // Native queues retain their selected high1/normal2/low3 policy;
@@ -565,7 +587,7 @@ fn finish_policy<M: MmioWindow, A: BootAllocator>(
             }
         }
         service_contexts(w, registered, true);
-        if fence.result().is_some() {
+        if fence.result().is_some() && retired(&*gt) {
             break;
         }
     }
@@ -1355,7 +1377,7 @@ fn smoke_xe_hung_exec_bans_only_its_queue() -> TestResult {
     for now in late..late + 60 {
         assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
         service_contexts(&w, &mut registered, false);
-        if hung.result().is_some() {
+        if hung.result().is_some() && registered.is_empty() {
             break;
         }
     }
@@ -1682,6 +1704,68 @@ fn smoke_xe2_compressed_binds_clear_flat_ccs_once() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/intel_gpu_user",
     smoke_xe2_compressed_binds_clear_flat_ccs_once
+);
+
+/// An i915 GEM_USERPTR handle in the Xe VM_BIND of the same open: a
+/// READ_ONLY one is EINVAL without DRM_XE_VM_BIND_FLAG_READONLY, leaving
+/// the VM as it was, and binds with it; a read/write one binds either way.
+fn smoke_xe_bind_keeps_i915_read_only_userptr_read_only() -> TestResult {
+    let platform = GtPlatform::Integrated(crate::intel_gpu::Generation::LunarLake);
+    let info = DeviceInfo {
+        device_id: 0x6420,
+        platform,
+        memory_bytes: 0x8000_0000,
+        hwconfig: None,
+        topology: None,
+        vram: None,
+        backend: Some(Arc::new(CcsBackend {
+            platform,
+            clears: core::sync::atomic::AtomicU32::new(0),
+        })),
+    };
+    let file = RenderFile::new();
+    let user = Cpu::new();
+    let vm = create_vm(&file, &info, &user);
+    // The process's page, at 0x4000 read/write and 0x6000 read-only.
+    let host = create_placed(&file, &info, &user, 4096, 1, 0, 1).unwrap();
+    *user.mapping.lock() = Some(file.gem.object(host).unwrap().backing(0, 4096).unwrap());
+    let userptr = |address, flags| {
+        let mut wire = [0; 24];
+        put64(&mut wire, 0, address);
+        put64(&mut wire, 8, 4096);
+        put32(&mut wire, 16, flags);
+        user.wire.store(64, &wire);
+        assert_eq!(invoke(&file, &info, &user, abi::GEM_USERPTR), Ok(0));
+        u32_at(&user.wire.load(64, 24), 20)
+    };
+    let read_only = userptr(0x6000, abi::I915_USERPTR_READ_ONLY);
+    let writable = userptr(0x4000, 0);
+    let bind = |object, va, flags| {
+        bind_wire(&user, vm, &[mapping(object, va, 0, 4096, 2, flags)], &[]);
+        bind_now(&file, &info, &user)
+    };
+    let bound = |handle| file.gem.object(handle).unwrap().vm_bound();
+    for flags in [0, 8] {
+        assert_eq!(
+            bind(read_only, 0x10_0000, flags),
+            Err(FsError::InvalidData)
+        );
+    }
+    assert!(!bound(read_only));
+    assert_eq!(bind(read_only, 0x10_0000, 1), Ok(0));
+    assert!(bound(read_only));
+    assert_eq!(bind(writable, 0x20_0000, 0), Ok(0));
+    assert_eq!(bind(writable, 0x30_0000, 1), Ok(0));
+    assert!(bound(writable));
+    for handle in [read_only, writable] {
+        assert_eq!(close(&file, &info, &user, abi::GEM_CLOSE, handle), Ok(0));
+    }
+    assert_eq!(close(&file, &info, &user, xe::VM_DESTROY, vm), Ok(0));
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_gpu_user",
+    smoke_xe_bind_keeps_i915_read_only_userptr_read_only
 );
 
 fn smoke_xe_vm_slices_nulls_private_objects_and_transactions() -> TestResult {
@@ -2695,8 +2779,10 @@ fn smoke_xe_mtl_media_gt1_published_queries_queues_and_exec() -> TestResult {
         call.as_mut().poll(&mut Context::from_waker(Waker::noop())),
         Poll::Ready(Some(Ok(0)))
     );
+    // The fence signals at the breadcrumb (xe_hw_fence_signaled,
+    // xe_hw_fence.c:145); the queue is destroyed below once it retired.
     let (now, _) = media_until(&mut guc, &mw, &mut hw, now + 1, |_| {
-        fence.result().is_some()
+        fence.result().is_some() && !pending.context.busy()
     });
     assert_eq!(fence.result(), Some(Ok(())));
     assert!(hw_ran_on(&hw, 0x1d0000));

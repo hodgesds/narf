@@ -20,6 +20,12 @@ fn smoke_userspace_parse_proc_self_fd() -> TestResult {
     if p("/proc/1234/fd/7") != Some(7) {
         return TestResult::Fail("/proc/<pid>/fd/7 should parse to 7");
     }
+    if p("/proc/1234/task/1235/fd/7") != Some(7) || p("/proc/thread-self/fd/7") != Some(7) {
+        return TestResult::Fail("a thread's fd link should parse");
+    }
+    if p("/proc/1234/cwd/fd/7").is_some() {
+        return TestResult::Fail("a directory below cwd must not parse as a thread's");
+    }
     if p("/proc/self/fd/3/foo").is_some() {
         return TestResult::Fail("a trailing sub-path must not parse");
     }
@@ -3295,7 +3301,7 @@ fn smoke_userspace_execve_loads_elf_then_bails_without_user_ctx() -> TestResult 
             .mount(
                 &auth,
                 "/execve-load",
-                MemFs::with_seeds("execve-load", &[("init", elf.as_slice())]),
+                MemFs::with_programs("execve-load", &[("init", elf.as_slice())]),
             )
             .ok()
     };
@@ -3360,7 +3366,7 @@ fn smoke_userspace_execve_absolute_links_cross_mounts() -> TestResult {
             }
         }
         let elf = build_minimal_elf_for_execve();
-        let executable = MemFs::with_seeds("execve-real", &[("prog", &elf)]);
+        let executable = MemFs::with_programs("execve-real", &[("prog", &elf)]);
         let target_mount = match registry().mount(&auth, "/execve-real", executable) {
             Ok(handle) => handle,
             Err(_) => return TestResult::Fail("cannot mount execve target"),
@@ -3432,7 +3438,7 @@ kernel_test_in!(
 fn smoke_userspace_execve_interp_through_absolute_link_in_root() -> TestResult {
     // ENOSYS is the fixture's bail after a complete load (no user context to
     // return into); ENOENT is the interpreter lookup failing.
-    match execve_in_lib64_link_root(0) {
+    match execve_in_lib64_link_root(0, 0o755) {
         Ok(ret) if ret == Some(errno_ret(ENOSYS)) => TestResult::Pass,
         Ok(ret) if ret == Some(errno_ret(ENOENT)) => {
             TestResult::Fail("PT_INTERP via /lib64 -> /usr/lib missed the task root")
@@ -3452,7 +3458,7 @@ kernel_test_in!(
 /// `load_elf_binary` returns it from the execve.
 #[cfg(target_arch = "x86_64")]
 fn smoke_userspace_execve_interp_on_a_noexec_mount_is_eacces() -> TestResult {
-    match execve_in_lib64_link_root(narf_filesystem::mnt_flags::NOEXEC) {
+    match execve_in_lib64_link_root(narf_filesystem::mnt_flags::NOEXEC, 0o755) {
         Ok(ret) if ret == Some(errno_ret(EACCES)) => TestResult::Pass,
         Ok(_) => TestResult::Fail("an interpreter on a noexec mount was not refused with EACCES"),
         Err(why) => TestResult::Fail(why),
@@ -3464,12 +3470,31 @@ kernel_test_in!(
     smoke_userspace_execve_interp_on_a_noexec_mount_is_eacces
 );
 
+/// `open_exec` wants the execute permission for the interpreter as for the
+/// image. Without an x bit nobody has it, root included.
+#[cfg(target_arch = "x86_64")]
+fn smoke_userspace_execve_interp_without_an_x_bit_is_eacces() -> TestResult {
+    match execve_in_lib64_link_root(0, 0o644) {
+        Ok(ret) if ret == Some(errno_ret(EACCES)) => TestResult::Pass,
+        Ok(_) => TestResult::Fail("an interpreter without an x bit was not refused with EACCES"),
+        Err(why) => TestResult::Fail(why),
+    }
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "userspace/exec-interp",
+    smoke_userspace_execve_interp_without_an_x_bit_is_eacces
+);
+
 /// Build the glycin-shaped sandbox root — `prog` (PT_INTERP
 /// `/lib64/ld-narf-interp.so`) and `lib64 -> /usr/lib` on one filesystem, the
-/// interpreter on a second mounted at its `usr` with `usr_flags` — root the
-/// task there and `execve("/prog")`. Returns what the execve returned.
+/// interpreter with `perms` on a second mounted at its `usr` with `usr_flags` —
+/// root the task there and `execve("/prog")`. Returns what the execve returned.
 #[cfg(target_arch = "x86_64")]
-fn execve_in_lib64_link_root(usr_flags: u64) -> Result<Option<SyscallReturn>, &'static str> {
+fn execve_in_lib64_link_root(
+    usr_flags: u64,
+    perms: u16,
+) -> Result<Option<SyscallReturn>, &'static str> {
     use narf_filesystem::{bootstrap_mount_authority, registry, FsInstance, MemFs};
     const ROOT: &str = "/execve-interp-root";
     const USR: &str = "/execve-interp-root/usr";
@@ -3511,7 +3536,7 @@ fn execve_in_lib64_link_root(usr_flags: u64) -> Result<Option<SyscallReturn>, &'
     // The sandbox root: the dynamic program, `lib64 -> /usr/lib`, and the
     // `usr` directory the /usr mount covers. /usr holds the interpreter.
     let prog = build_pt_interp_elf("/lib64/ld-narf-interp.so");
-    let sandbox = MemFs::with_seeds("execve-interp-root", &[("prog", &prog)]);
+    let sandbox = MemFs::with_programs("execve-interp-root", &[("prog", &prog)]);
     let usr = MemFs::new("execve-interp-usr");
     let staged = (|| {
         let root = sandbox.root();
@@ -3535,8 +3560,12 @@ fn execve_in_lib64_link_root(usr_flags: u64) -> Result<Option<SyscallReturn>, &'
         };
         let bytes = interp_elf();
         match crate::handlers::poll_blocking(file.write(0, &bytes)) {
-            Some(Ok(n)) if n == bytes.len() => Ok(()),
-            _ => Err("cannot write the interpreter"),
+            Some(Ok(n)) if n == bytes.len() => {}
+            _ => return Err("cannot write the interpreter"),
+        }
+        match crate::handlers::poll_blocking(file.set_perms(perms)) {
+            Some(Ok(())) => Ok(()),
+            _ => Err("cannot set the interpreter's mode"),
         }
     })();
     if let Err(why) = staged {
@@ -3630,7 +3659,7 @@ fn execve_staged(mount_point: &'static str, elf: &[u8]) -> Option<crate::syscall
         .mount(
             &auth,
             mount_point,
-            MemFs::with_seeds(mount_point, &[("init", elf)]),
+            MemFs::with_programs(mount_point, &[("init", elf)]),
         )
         .ok();
     let path = alloc::format!("{mount_point}/init\0");
@@ -3681,6 +3710,87 @@ fn smoke_userspace_execve_demand_image_loads_and_bails() -> TestResult {
 kernel_test_in!(
     "userspace",
     smoke_userspace_execve_demand_image_loads_and_bails
+);
+
+/// An `ET_EXEC` image of one R|X page at `vaddr`, after an empty `PT_LOAD` at
+/// address 0.
+fn one_page_exec_at(vaddr: u64) -> alloc::vec::Vec<u8> {
+    let mut b = alloc::vec![0u8; 0x2000];
+    b[..16].copy_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    b[0x10..0x12].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    b[0x12..0x14].copy_from_slice(&EM_NATIVE_TEST.to_le_bytes());
+    b[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+    b[0x18..0x20].copy_from_slice(&(vaddr + 0x100).to_le_bytes()); // e_entry
+    b[0x20..0x28].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    b[0x34..0x36].copy_from_slice(&64u16.to_le_bytes());
+    b[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+    b[0x38..0x3A].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+    for (index, at, size) in [(0usize, 0u64, 0u64), (1, vaddr, 0x1000)] {
+        let ph = 64 + index * 56;
+        b[ph..ph + 0x04].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        b[ph + 0x04..ph + 0x08].copy_from_slice(&5u32.to_le_bytes()); // R|X
+        b[ph + 0x08..ph + 0x10].copy_from_slice(&0x1000u64.to_le_bytes());
+        b[ph + 0x10..ph + 0x18].copy_from_slice(&at.to_le_bytes());
+        b[ph + 0x18..ph + 0x20].copy_from_slice(&at.to_le_bytes());
+        b[ph + 0x20..ph + 0x28].copy_from_slice(&size.to_le_bytes());
+        b[ph + 0x28..ph + 0x30].copy_from_slice(&size.to_le_bytes());
+        b[ph + 0x30..ph + 0x38].copy_from_slice(&0x1000u64.to_le_bytes());
+    }
+    b
+}
+
+/// `elf_map` goes through `security_mmap_addr` like `mmap(2)`: a segment below
+/// `mmap_min_addr` is refused, one at it or at the usual 0x400000 loads, and an
+/// empty segment maps nothing wherever it says it lies.
+fn smoke_userspace_load_elf_respects_mmap_min_addr() -> TestResult {
+    use crate::{load_elf_bytes, LoadBytesError};
+    use narf_memory::{AddressSpace, VirtAddr};
+
+    const FLOOR: u64 = AddressSpace::USER_FIXED_FLOOR;
+    for low in [0, 0x1000, FLOOR - 0x1000] {
+        // SAFETY: the kernel-test harness supplies the loader's identity-map
+        // and initialized-frame-allocator preconditions.
+        match unsafe { load_elf_bytes(&one_page_exec_at(low)) } {
+            Err(LoadBytesError::BelowMmapMinAddr) => {}
+            Err(_) => return TestResult::Fail("a low segment failed for another reason"),
+            Ok(_) => return TestResult::Fail("a segment below mmap_min_addr was loaded"),
+        }
+    }
+    for vaddr in [FLOOR, 0x40_0000] {
+        // SAFETY: as above.
+        let Ok((space, _, _)) = (unsafe { load_elf_bytes(&one_page_exec_at(vaddr)) }) else {
+            return TestResult::Fail("a segment at or above mmap_min_addr was refused");
+        };
+        if space.lookup(VirtAddr::new(vaddr)).is_none() {
+            return TestResult::Fail("the image's segment was not mapped");
+        }
+        if space.region_count() != 1 {
+            return TestResult::Fail("an empty segment was mapped");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace", smoke_userspace_load_elf_respects_mmap_min_addr);
+
+#[cfg(target_arch = "x86_64")]
+fn smoke_userspace_execve_below_mmap_min_addr_eperm() -> TestResult {
+    crate::syscall::__test_clear_global();
+    let _kbuf = crate::handlers::kernel_buffers_guard();
+    let mut t = SyscallTable::new();
+    install_core_syscalls(&mut t);
+    install_global(t);
+
+    let r = execve_staged("/execve-low", &one_page_exec_at(0));
+    crate::syscall::__test_clear_global();
+    match r {
+        Some(r) if r == errno_ret(EPERM) => TestResult::Pass,
+        _ => TestResult::Fail("execve of a segment below mmap_min_addr was not -EPERM"),
+    }
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "userspace",
+    smoke_userspace_execve_below_mmap_min_addr_eperm
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -3830,7 +3940,7 @@ fn smoke_userspace_execve_does_not_leak_pid() -> TestResult {
             .mount(
                 &auth,
                 "/execve-pid-leak",
-                MemFs::with_seeds("execve-pid-leak", &[("init", elf.as_slice())]),
+                MemFs::with_programs("execve-pid-leak", &[("init", elf.as_slice())]),
             )
             .ok()
     };
@@ -3939,7 +4049,7 @@ fn smoke_userspace_execve_divergence_frees_address_space() -> TestResult {
             .mount(
                 &auth,
                 "/execve-as-leak",
-                MemFs::with_seeds("execve-as-leak", &[("init", elf.as_slice())]),
+                MemFs::with_programs("execve-as-leak", &[("init", elf.as_slice())]),
             )
             .ok()
     };

@@ -97,6 +97,45 @@ fn smoke_workqueue_queue_runs_once() -> TestResult {
 }
 kernel_test_in!("scheduler/workqueue", smoke_workqueue_queue_runs_once);
 
+static DOMAIN_SEEN: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn domain_recording_fn(_: WorkRef) {
+    DOMAIN_SEEN.store(
+        u64::from(narf_arch::current_domain_byte()),
+        Ordering::Release,
+    );
+}
+
+/// #4011 S4: work that declares a domain runs inside it, and the
+/// worker is back in FRAME afterwards. Undeclared work (above) runs
+/// in FRAME exactly as before.
+fn smoke_workqueue_work_runs_in_declared_domain() -> TestResult {
+    DOMAIN_SEEN.store(u64::MAX, Ordering::Release);
+    let wq = workqueue::system_wq();
+    let work = Box::new(WorkStruct::new_in_domain(
+        WorkFn::Sync(domain_recording_fn),
+        narf_lib::id::DomainId::DRIVER_3,
+    ));
+    // SAFETY: the Box outlives the work; it is flushed below.
+    unsafe { queue_work_on(me(), wq, &work) };
+    let ran = rounds_until(1000, || DOMAIN_SEEN.load(Ordering::Acquire) != u64::MAX);
+    flush_work_blocking(&work);
+    if !ran {
+        return TestResult::Fail("domain work did not run");
+    }
+    if DOMAIN_SEEN.load(Ordering::Acquire) != u64::from(narf_lib::id::DomainId::DRIVER_3.raw()) {
+        return TestResult::Fail("work did not run inside its declared domain");
+    }
+    if narf_arch::current_domain_byte() != narf_lib::id::DomainId::FRAME.raw() {
+        return TestResult::Fail("domain scope leaked past the work");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/workqueue",
+    smoke_workqueue_work_runs_in_declared_domain
+);
+
 static GATE: AtomicBool = AtomicBool::new(false);
 static ASYNC_DONE: AtomicUsize = AtomicUsize::new(0);
 

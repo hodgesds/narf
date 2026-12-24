@@ -106,37 +106,28 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
     // against the mount list either way: the flag changed nothing, and
     // unmounting through a symlink (how /etc/mtab-era tooling and
     // `/dev/shm`-style aliases spell a mount) was -EINVAL.
-    //
-    // The hops run in the task's OWN view and are re-rooted once at the end,
-    // because a symlink's stored target is a name in that view: following it
-    // in host space would escape a chroot through its own links.
     let task = current_task_id();
-    let mut visible = resolve_from_pin_user(task, target_raw.as_str());
-    if flags & UMOUNT_NOFOLLOW == 0 {
-        for _ in 0..SYMLOOP_MAX {
-            let probe = apply_chroot(visible.trim_end_matches('/'));
-            let Some(link) = resolve_final_symlink_target(&probe) else {
-                break;
-            };
-            visible = if link.starts_with('/') {
-                resolve_from_pin_user(task, &link)
-            } else {
-                // A relative target resolves against the link's directory.
-                let dir = visible
-                    .trim_end_matches('/')
-                    .rsplit_once('/')
-                    .map(|(dir, _)| dir)
-                    .unwrap_or("");
-                resolve_from_pin_user(task, &alloc::format!("{}/{}", dir, link))
-            };
-        }
-    }
-    let target = {
-        let t = apply_chroot(&visible);
-        if t.len() > 1 {
-            alloc::string::String::from(t.trim_end_matches('/'))
+    let walked = walk_path(task, &target_raw, WalkStart::default()).and_then(|path| {
+        if flags & UMOUNT_NOFOLLOW == 0 {
+            path.follow()
         } else {
-            t
+            Ok(path)
+        }
+    });
+    let target = match walked {
+        // Only the path is kept. The walk holds a reference on the superblock
+        // it ended in, and the shutdown of that would wait for the walk to go.
+        Ok(walked) => {
+            let path = walked.into_path();
+            if path.len() > 1 {
+                alloc::string::String::from(path.trim_end_matches('/'))
+            } else {
+                path
+            }
+        }
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
         }
     };
 
@@ -157,6 +148,22 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
     if !mount_admin(current_task_id()) {
         ctx.set_return(fail(EPERM));
         return;
+    }
+    // `can_umount`: `if (mnt->mnt.mnt_flags & MNT_LOCKED) return -EINVAL;`.
+    // `unmount` asks again.
+    if mounted
+        && current_mount_flags_exact(&target)
+            .is_some_and(|flags| flags & narf_filesystem::mnt_flags::LOCKED != 0)
+    {
+        ctx.set_return(fail(EINVAL));
+        return;
+    }
+    // `do_umount` -> `security_sb_umount`, for what is a mount.
+    if mounted {
+        if let Err(errno) = crate::landlock::change_mounts(task) {
+            ctx.set_return(fail(errno));
+            return;
+        }
     }
 
     // Protect the core API pseudo-filesystems from destructive unmount ONLY in
@@ -234,10 +241,11 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
     // recursively-bound new root, then lazily detaches the top mount. Entries
     // that predate that stack operation belong to the new root and must
     // survive, including its recursively cloned `/run` mount.
-    let topmost = mount_list
-        .iter()
-        .rposition(|mount| mount == &target)
-        .expect("mounted target must have a topmost attachment");
+    let Some(topmost) = mount_list.iter().rposition(|mount| mount == &target) else {
+        // Unmounted since `mounted` was read.
+        ctx.set_return(fail(EINVAL));
+        return;
+    };
     let submounts: alloc::vec::Vec<alloc::string::String> = mount_list
         .into_iter()
         .skip(topmost + 1)
@@ -262,12 +270,18 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
         .filter(|device| *device != 0);
     if !lazy
         && (!submounts.is_empty()
-            || any_task_cwd_under(target.as_str())
-            || any_task_root_under(target.as_str())
-            || crate::mqueue::any_fd_path_under(target.as_str())
+            || current_mount_id_at(&target).is_some_and(|id| mount_in_use(&target, id))
+            // `propagate_mount_busy`: the copies that would go with it.
+            || propagated_unmount_busy(target.as_str())
             // A shared mapping of one of its files holds the mount, as
             // `vma->vm_file` does on Linux.
-            || device.is_some_and(crate::mapped_file::device_mapped))
+            || device.is_some_and(crate::mapped_file::device_mapped)
+            // And so does an active swap file: swapon keeps it open.
+            || device.is_some_and(|device| {
+                narf_filesystem::swapfile::any_file_on(device, |path| {
+                    path_at_or_under(path, target.as_str())
+                })
+            }))
     {
         ctx.set_return(fail(EBUSY));
         return;
@@ -288,22 +302,16 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
         narf_capabilities::Cap::<narf_filesystem::MountPoint, narf_capabilities::Write>::bootstrap(
         );
     let _ = auth;
-    let unmount_one = |path: &str| {
-        if let Some(ns) = private_ns.as_ref() {
-            ns.unmount(path)
-        } else {
-            narf_filesystem::registry().unmount(&handle, path)
-        }
+    // `umount_tree(mnt, UMOUNT_PROPAGATE)`: a lazy unmount takes every mount
+    // below the target too, and either takes the copies on the mounts its
+    // parent propagates to.
+    let result = if lazy {
+        current_unmount_tree(target.as_str())
+    } else if let Some(ns) = private_ns.as_ref() {
+        ns.unmount(target.as_str())
+    } else {
+        narf_filesystem::registry().unmount(&handle, target.as_str())
     };
-    if lazy {
-        // Deepest first, so no entry is left parented on a popped mount.
-        let mut nested = submounts;
-        nested.sort_by_key(|path| core::cmp::Reverse(path.len()));
-        for path in &nested {
-            let _ = unmount_one(path.as_str());
-        }
-    }
-    let result = unmount_one(target.as_str());
     // A real mount (including the old root systemd detaches after pivot_root)
     // unmounts and returns 0. A racing unmount that emptied the slot between
     // the check above and here lands on `NotFound` → -EINVAL, Linux's answer

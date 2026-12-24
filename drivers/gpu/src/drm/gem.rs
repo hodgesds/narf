@@ -6,7 +6,9 @@
 //! GEM is the kernel-side buffer-object (BO) framework used by DRM.
 //! Each GPU driver creates GEM objects for GPU-accessible allocations;
 //! userspace identifies them by opaque 32-bit handles that are
-//! per-open-file in Linux but per-card in our simplified model.
+//! per-open-file in Linux. Here a card's objects have one number each, which
+//! names a dumb buffer only in the opens that hold its handle
+//! ([`Card::holds_dumb_handle`](super::card::Card::holds_dumb_handle)).
 //!
 //! ## Linux reference
 //!

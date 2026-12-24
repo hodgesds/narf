@@ -585,6 +585,54 @@ pub fn dump_completed_qtds(qtd_blob: &[u8]) -> Vec<Qtd> {
     out
 }
 
+// ── Operational block decode ─────────────────────────────────────
+
+/// Decoded operational-register snapshot (§2.3), read from an MMIO
+/// byte window at the capability block's `CAPLENGTH` offset. The
+/// live driver will read these through MMIO accessors; decoding
+/// from a byte slice first pins the offsets and bounds so bring-up
+/// cannot read PORTSC from the capability block by mistake
+/// (#749).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct OperationalRegs {
+    pub cmd: UsbCmd,
+    pub sts: UsbSts,
+    pub intr: u32,
+    pub frindex: u32,
+    pub config_flag: u32,
+}
+
+impl OperationalRegs {
+    /// Decode from the whole MMIO window plus the capability
+    /// block's `cap_length`. `None` when the window does not
+    /// reach the end of `CONFIGFLAG` (operational base + 0x44).
+    pub fn decode(mmio: &[u8], cap_length: u8) -> Option<Self> {
+        let base = cap_length as usize;
+        let end = base.checked_add(op_regs::PORTSC_BASE)?;
+        let op = mmio.get(base..end)?;
+        let reg = |off: usize| u32::from_le_bytes([op[off], op[off + 1], op[off + 2], op[off + 3]]);
+        Some(Self {
+            cmd: UsbCmd(reg(op_regs::USBCMD)),
+            sts: UsbSts(reg(op_regs::USBSTS)),
+            intr: reg(op_regs::USBINTR),
+            frindex: reg(op_regs::FRINDEX),
+            config_flag: reg(op_regs::CONFIGFLAG),
+        })
+    }
+
+    /// `PORTSC[port]` from the same window. `None` when the port
+    /// register lies outside the window.
+    pub fn port_sc(mmio: &[u8], cap_length: u8, port: usize) -> Option<PortSc> {
+        let off = (cap_length as usize)
+            .checked_add(op_regs::PORTSC_BASE)?
+            .checked_add(port.checked_mul(4)?)?;
+        let bytes = mmio.get(off..off.checked_add(4)?)?;
+        Some(PortSc(u32::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ])))
+    }
+}
+
 // ── PCI bind glue ───────────────────────────────────────────────
 //
 // EHCI controllers identify on PCI as base class 0x0C (Serial Bus),
@@ -594,11 +642,7 @@ pub fn dump_completed_qtds(qtd_blob: &[u8]) -> Vec<Qtd> {
 // USB-2.0 expansion cards, so the structural binding lands here to
 // keep the dispatcher uniform across host-controller types.
 //
-// Full bring-up (async schedule, periodic schedule, port reset,
-// transfer execution) is intentionally out of scope this pass. The
-// probe maps the BAR, decodes capability registers, logs a one-line
-// summary, and returns `ProbeError::Other("ehci: not implemented")`
-// so the bus walker continues without binding.
+// Live bring-up is in `crate::legacy` (#749).
 
 /// PCI base class for "Serial Bus Controllers" (USB lives here).
 const PCI_CLASS_SERIAL_BUS: u8 = 0x0C;
@@ -607,75 +651,16 @@ const PCI_SUBCLASS_USB: u8 = 0x03;
 /// PCI prog-if for EHCI under USB (USB 2.0 host).
 const PCI_PROGIF_EHCI: u8 = 0x20;
 
-/// PCI BAR0 carries the EHCI MMIO window (Memory-BAR per §2.1).
-const EHCI_BAR_INDEX: u8 = 0;
-
+/// Live probe: delegate to the shared legacy host-controller
+/// driver, which validates class/prog-if, claims ownership,
+/// programs schedules and starts the controller (#749).
+/// Non-matching functions decline with
+/// `ProbeError::NotForThisDriver` inside `legacy::probe`.
 pub fn probe(
     device: narf_bus::BusDevice,
     cap: narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
 ) -> Result<(), narf_bus::ProbeError> {
-    let class = ((device.id.class >> 16) & 0xFF) as u8;
-    let subclass = ((device.id.class >> 8) & 0xFF) as u8;
-    let prog_if = (device.id.class & 0xFF) as u8;
-    if class != PCI_CLASS_SERIAL_BUS || subclass != PCI_SUBCLASS_USB || prog_if != PCI_PROGIF_EHCI {
-        return Err(narf_bus::ProbeError::NotForThisDriver);
-    }
-    // Bring the controller's MMIO + bus-master enable bits up so the
-    // (future) live-driver path doesn't have to repeat this work.
-    // Stage-0 still maps the BAR + decodes the cap registers so a
-    // real-HW boot logs which EHCI silicon is present even when the
-    // live driver isn't wired up yet.
-    let _ = narf_bus::pci::set_command(
-        &cap,
-        &device,
-        narf_bus::pci::cmd::MEM_SPACE
-            | narf_bus::pci::cmd::BUS_MASTER
-            | narf_bus::pci::cmd::INTX_DISABLE,
-    );
-    // SAFETY: caller-authority. BAR0 is a 32- or 64-bit Memory BAR.
-    let mmio = match unsafe { narf_bus::map_bar(&device, EHCI_BAR_INDEX) } {
-        Ok(m) => m,
-        Err(_) => {
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::Writer,
-                "  ehci: BAR{} map failed for {:04x}:{:04x}",
-                EHCI_BAR_INDEX,
-                device.id.vendor,
-                device.id.device
-            );
-            return Err(narf_bus::ProbeError::BadDevice);
-        }
-    };
-    let mut head = [0u8; 16];
-    let len = head.len().min(mmio.len as usize);
-    // SAFETY: BAR-backed MMIO region, exclusively claimed.
-    unsafe {
-        for (i, b) in head.iter_mut().take(len).enumerate() {
-            *b = mmio.read8(i as u64);
-        }
-    }
-    if let Some(regs) = CapabilityRegs::decode(&head) {
-        use core::fmt::Write as _;
-        let _ = writeln!(
-            narf_console::Writer,
-            "  ehci: probed {:04x}:{:04x} v{:04x} n_ports={} cap_len={} (not implemented)",
-            device.id.vendor,
-            device.id.device,
-            regs.hci_version,
-            regs.hcs_params.n_ports(),
-            regs.cap_length,
-        );
-    } else {
-        use core::fmt::Write as _;
-        let _ = writeln!(
-            narf_console::Writer,
-            "  ehci: probed {:04x}:{:04x} (capreg decode failed)",
-            device.id.vendor,
-            device.id.device
-        );
-    }
-    Err(narf_bus::ProbeError::Other("ehci: not implemented"))
+    crate::legacy::probe(crate::legacy::Kind::Ehci, device, cap)
 }
 
 pub fn register_pci_driver() {
@@ -688,4 +673,149 @@ pub fn register_pci_driver() {
         },
         probe,
     });
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod ehci_live_probe_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_ehci_probe_is_live() -> TestResult {
+        if PCI_PROGIF_EHCI != 0x20 {
+            return TestResult::Fail("ehci prog-if drift");
+        }
+        if crate::legacy::Kind::Ehci.prog_if() != PCI_PROGIF_EHCI {
+            return TestResult::Fail("ehci legacy kind prog-if drift");
+        }
+        // Operational decode (#749): registers land at CAPLENGTH,
+        // PORTSC after CONFIGFLAG; a short window is None.
+        let mut mmio = [0u8; 0x20 + 0x44 + 8];
+        let put = |mmio: &mut [u8], off: usize, v: u32| {
+            mmio[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put(&mut mmio, 0x20, UsbCmd::RUN_STOP);
+        put(&mut mmio, 0x24, UsbSts::HC_HALTED);
+        put(&mut mmio, 0x20 + 0x40, 1);
+        put(
+            &mut mmio,
+            0x20 + 0x44 + 4,
+            PortSc::CURRENT_CONNECT_STATUS | PortSc::PORT_POWER,
+        );
+        let Some(op) = OperationalRegs::decode(&mmio, 0x20) else {
+            return TestResult::Fail("ehci operational decode failed");
+        };
+        if !op.cmd.run_stop() || !op.sts.halted() || op.config_flag != 1 {
+            return TestResult::Fail("ehci operational fields misdecoded");
+        }
+        match OperationalRegs::port_sc(&mmio, 0x20, 1) {
+            Some(port) if port.connected() && !port.enabled() => {}
+            _ => return TestResult::Fail("ehci PORTSC[1] misdecoded"),
+        }
+        if OperationalRegs::decode(&mmio[..0x40], 0x20).is_some()
+            || OperationalRegs::port_sc(&mmio, 0x20, 9).is_some()
+        {
+            return TestResult::Fail("ehci decode must bound-check the window");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/ehci", smoke_ehci_probe_is_live);
+}
+
+// ── Periodic frame-list link pointer (EHCI §3.7) ────────────────
+
+/// Typ field of a frame-list / horizontal link pointer (§3.7):
+/// what structure the pointer addresses.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum LinkKind {
+    IsoTransferDescriptor = 0,
+    QueueHead = 1,
+    SplitIsoTransferDescriptor = 2,
+    FrameSpanTraversalNode = 3,
+}
+
+impl LinkKind {
+    pub fn from_bits(bits: u32) -> Option<Self> {
+        Some(match bits & 0x3 {
+            0 => Self::IsoTransferDescriptor,
+            1 => Self::QueueHead,
+            2 => Self::SplitIsoTransferDescriptor,
+            3 => Self::FrameSpanTraversalNode,
+            _ => return None,
+        })
+    }
+}
+
+/// One periodic frame-list entry / horizontal link pointer: a
+/// 32-byte-aligned DMA address (bits 31:5), the Typ field
+/// (bits 2:1), and the terminate bit (bit 0). A terminated entry
+/// ends the schedule walk for that frame; its address/Typ fields
+/// are ignored by hardware.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FrameListLink {
+    pub address: u32,
+    pub kind: LinkKind,
+    pub terminate: bool,
+}
+
+impl FrameListLink {
+    /// Encode, refusing a misaligned address instead of silently
+    /// truncating it into a pointer at the wrong structure.
+    pub fn encode(self) -> Option<u32> {
+        if self.address & 0x1f != 0 {
+            return None;
+        }
+        Some(self.address | ((self.kind as u32) << 1) | u32::from(self.terminate))
+    }
+
+    pub fn decode(word: u32) -> Self {
+        Self {
+            address: word & !0x1f,
+            // Typ is two bits; from_bits cannot fail on a masked value.
+            kind: LinkKind::from_bits(word >> 1).unwrap_or(LinkKind::QueueHead),
+            terminate: word & 1 != 0,
+        }
+    }
+
+    /// The canonical terminated entry (T=1, no target).
+    pub const TERMINATED: Self = Self {
+        address: 0,
+        kind: LinkKind::QueueHead,
+        terminate: true,
+    };
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod ehci_frame_list_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_ehci_frame_list_link_codec() -> TestResult {
+        let link = FrameListLink {
+            address: 0x0010_0040,
+            kind: LinkKind::QueueHead,
+            terminate: false,
+        };
+        let Some(word) = link.encode() else {
+            return TestResult::Fail("ehci frame-list encode refused aligned QH");
+        };
+        if word != 0x0010_0042 || FrameListLink::decode(word) != link {
+            return TestResult::Fail("ehci frame-list link round-trip drift");
+        }
+        if FrameListLink::TERMINATED.encode() != Some(0x3) || !FrameListLink::decode(0x1).terminate
+        {
+            return TestResult::Fail("ehci terminated link misencoded");
+        }
+        let misaligned = FrameListLink {
+            address: 0x1004,
+            ..link
+        };
+        if misaligned.encode().is_some() {
+            return TestResult::Fail("ehci misaligned link must be refused");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/ehci", smoke_ehci_frame_list_link_codec);
 }

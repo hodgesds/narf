@@ -734,7 +734,7 @@ async fn attach(config: Arc<[u8]>, endpoints: Endpoints) -> Result<(), Error> {
         "{name} {vendor:04x}:{product:04x} {speed:?} {} bulk-out, mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         endpoints.out_count, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
     ));
-    let pending = IrqSafeSpinLock::new(Some(backend));
+    let pending = IrqSafeSpinLock::new(Some(Box::new(backend)));
     let result = drive(&lifecycle, &station, &factory, &pending).await;
     match &result {
         Ok(()) => {
@@ -756,7 +756,7 @@ async fn drive(
     lifecycle: &Lifecycle<Backend>,
     station: &Station,
     factory: &Factory,
-    pending: &IrqSafeSpinLock<Option<Backend>>,
+    pending: &IrqSafeSpinLock<Option<Box<Backend>>>,
 ) -> Result<(), Error> {
     let mut last = Error::State;
     for attempt in 0..usb_driver::ATTEMPTS {

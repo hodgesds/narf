@@ -16,7 +16,7 @@
 //! `Image` the board loads, boots it on `-machine raspi4b` with a
 //! caller-supplied `bcm2711-rpi-4-b.dtb`, and judges the serial
 //! transcript by markers instead of by QEMU exiting: the Stage 1
-//! banner (Image relocation, EL2→EL1, DT console on the PL011, the
+//! banner (Image relocation, EL2→EL1, DT console (mini-UART per stdout-path), the
 //! `-lse` Cortex-A72 baseline past the first atomic) and all four
 //! spin-table CPUs online. QEMU is killed as soon as both markers
 //! have been seen; a panic marker before that point, QEMU exiting
@@ -306,9 +306,10 @@ fn validate_dtb(bytes: &[u8]) -> Result<()> {
 ///   QEMU models (BCM2711, 4× Cortex-A72, 2 GiB); the generic
 ///   aarch64 arm's `virt` machine, `-cpu max`, MTE and virtio
 ///   devices do not exist here.
-/// - Serial slot 0 is the PL011 UART0 the kernel console resolves
-///   to (`serial1` in the DT aliases; `serial0` is the mini UART),
-///   so it gets stdio and the mini UART gets `null`.
+/// - Both serial slots (PL011 UART0 and the mini-UART) mux onto
+///   stdio: the DTB's `stdout-path` names the mini-UART
+///   (`serial0`), so the console transcript arrives on that slot,
+///   not the PL011 — capturing only one slot reads as a boot hang.
 /// - `-nic none`: no SD image and no network are attached; this
 ///   smoke stops at SMP-online, before either could matter, and a
 ///   default user-net backend would only add host variance.
@@ -324,10 +325,12 @@ fn qemu_args(image: &Path, dtb: &Path, display: &str, append: &str) -> Vec<Strin
         "4",
         "-m",
         "2G",
+        "-chardev",
+        "stdio,id=sermux,mux=on,signal=off",
         "-serial",
-        "stdio",
+        "chardev:sermux",
         "-serial",
-        "null",
+        "chardev:sermux",
         "-display",
         display,
         "-no-reboot",
@@ -571,10 +574,12 @@ mod tests {
                 "4",
                 "-m",
                 "2G",
+                "-chardev",
+                "stdio,id=sermux,mux=on,signal=off",
                 "-serial",
-                "stdio",
+                "chardev:sermux",
                 "-serial",
-                "null",
+                "chardev:sermux",
                 "-display",
                 "none",
                 "-no-reboot",

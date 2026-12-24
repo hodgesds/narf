@@ -42,8 +42,10 @@
 //!   the user TX power, as `step_native` raises and applies them;
 //! - **monitor** (`module/monitor.rs`) — `mvm_monitor_device.rs`'s
 //!   down-only role switch and channel, and on administrative UP the
-//!   receive-only API77 listener (`Owner::monitor_start` without a power
-//!   source) with its captures published to AF_PACKET;
+//!   API77 listener (`Owner::monitor_start` with the injection power
+//!   source) with its captures published to AF_PACKET and, when its
+//!   emission program is installed, radiotap injection through the KABI
+//!   monitor-TX hook onto the sniffer queue;
 //! - **scheduled scan** (`module/mvm_scheduled.rs`) — the idle station's
 //!   API77 periodic scan (`mvm_scheduled_device.rs`'s owner) over
 //!   `ext::SCHED_SCAN`; a host scan, join or close stops it first.
@@ -71,7 +73,7 @@ use zeroize::Zeroizing;
 
 use super::super::connection::AuthMethod;
 use super::super::monitor_rx::{Capture, Decoder, Layout};
-use super::super::monitor_session::Session;
+use super::super::monitor_session::{self, Session};
 use super::super::mvm_boot::{
     self, Credential, LegacyReceive, Owner, Phase, PowerEmission, TxPowerSource,
 };
@@ -1207,9 +1209,9 @@ impl Radio {
         let _ = state.owner.monitor_stop().await;
     }
 
-    /// `monitor_start_locked`, receive-only (no power source, so no
-    /// emission program): the listener's firmware sequence, then the
-    /// capture only after its receipts.
+    /// `monitor_start_locked`: the listener's firmware sequence with the
+    /// injection power source (absent leaves it receive-only, as built
+    /// in), then the capture and injection hook only after its receipts.
     async fn monitor_start(&self, state: &mut State) {
         let plan = self
             .monitor
@@ -1220,9 +1222,10 @@ impl Radio {
             return;
         };
         let policy = super::super::mld_policy::Source::native();
+        let source = monitor_power_source(&mut state.owner);
         let started = {
             let owner = &mut state.owner;
-            crate::future_heap::build(|| owner.monitor_start(plan, None, &policy)).await
+            crate::future_heap::build(|| owner.monitor_start(plan, source, &policy)).await
         };
         let rates = state.owner.monitor_rates();
         let hw = state.owner.monitor_hardware();
@@ -1234,20 +1237,32 @@ impl Radio {
             Capture::new(Decoder::Mvm, Layout::V1, rates, band_in_rx)
                 .map(|capture| capture.with_no_data_version(no_data))
         });
-        let (Ok((queue, _)), Some(capture)) = (started, capture) else {
+        let tx_chains = state.owner.identity().map(|(_, nvm)| nvm.tx_chains);
+        let (Ok((queue, injecting)), Some(capture)) = (started, capture) else {
             netdev::log(format_args!("Gen2 monitor listener start failed"));
             self.monitor.refuse();
             self.monitor_stop(state).await;
             return;
         };
-        if !self.monitor.begin() {
+        let injector = match (injecting, tx_chains, rates) {
+            (true, Some(tx_chains), Some(rates_version)) => {
+                Some(super::super::monitor_inject::Injector {
+                    width_mhz: plan.width_mhz(),
+                    two_ghz: plan.primary.band == super::super::native_band::Band::Two,
+                    tx_chains,
+                    rates_version,
+                })
+            }
+            _ => None,
+        };
+        if !self.monitor.begin(injector.is_some(), monitor_tx_callback) {
             self.monitor_stop(state).await;
             return;
         }
         state.monitor = Some(Box::new(Session {
             capture,
             queue,
-            injector: None,
+            injector,
         }));
     }
 
@@ -1309,7 +1324,13 @@ impl Radio {
                     };
                     frames.extend(frame);
                 }
-                Some(frames)
+                // Drain buffered injections onto the sniffer queue, as
+                // the built-in pump does; a failed transport stops the
+                // listener.
+                match monitor_session::drain_injection(&self.monitor.inject_queue, hw, session) {
+                    Ok(()) => Some(frames),
+                    Err(_) => None,
+                }
             }
         };
         match frames.map(|frames| self.monitor.publish(frames)) {
@@ -1369,6 +1390,33 @@ impl Radio {
             activity.await;
         }
     }
+}
+
+/// The injection program's power source (`monitor_power_source` built
+/// in): Linux by default; with signed role power, the tag11 program,
+/// whose absence leaves the listener receive-only.
+fn monitor_power_source(owner: &mut Owner) -> Option<TxPowerSource> {
+    if !TxPowerSource::REQUIRED {
+        return Some(TxPowerSource::Linux);
+    }
+    let request = owner.monitor_power_request().ok()?;
+    let source = load_signed(&request.name).ok()?;
+    Some(TxPowerSource::Signed(source, request.binding))
+}
+
+/// The KABI monitor-TX hook (`ieee80211_monitor_start_xmit`): buffer one
+/// radiotap frame for the current capture generation; the service step
+/// drains it onto the sniffer queue.
+extern "C" fn monitor_tx_callback(_dev: u64, frame: *const u8, len: usize) -> i32 {
+    let Some(radio) = radio() else {
+        return ENODEV;
+    };
+    if frame.is_null() || len == 0 {
+        return EINVAL;
+    }
+    // SAFETY: the kernel lends `len` readable bytes for the call.
+    let bytes = unsafe { core::slice::from_raw_parts(frame, len) };
+    radio.monitor.inject_frame(bytes)
 }
 
 /// Netif TX: one Ethernet frame (borrowed for this call).

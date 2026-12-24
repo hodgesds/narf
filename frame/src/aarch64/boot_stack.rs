@@ -47,6 +47,28 @@ pub fn usage() -> Usage {
         // words are only read, and a racing write is just a newer value.
         unsafe { core::ptr::read_volatile(PhysAddr::new(phys).kernel_ptr::<u64>()) }
     };
+    scan(guard, bottom, top, word)
+}
+
+/// Pure paint scan behind [`usage`] (#4036): given the guard/stack
+/// bounds and a word reader, compute high-water use and guard
+/// damage. Split out so the audit logic is fixture-testable
+/// without boot memory: an untouched stack reports `used == 0`, a
+/// frame that reached into the guard is counted and located, and
+/// a fully painted guard is clean. Bounds are trusted as the
+/// linker/boot.S contract states them (`guard <= bottom <= top`,
+/// 8-byte aligned); degenerate bounds report zero use rather than
+/// wrapping.
+pub fn scan(guard: u64, bottom: u64, top: u64, word: impl Fn(u64) -> u64) -> Usage {
+    if guard > bottom || bottom > top {
+        return Usage {
+            size: 0,
+            used: 0,
+            guard: 0,
+            guard_written: 0,
+            lowest_written: None,
+        };
+    }
     let mut guard_written = 0;
     let mut lowest_written = None;
     for phys in (guard..bottom).step_by(8) {
@@ -66,4 +88,56 @@ pub fn usage() -> Usage {
         guard_written,
         lowest_written,
     }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// #4036: paint scan — clean guard, high-water from the
+    /// deepest written word, guard damage counted and located,
+    /// degenerate bounds never wrap.
+    fn smoke_boot_stack_scan() -> TestResult {
+        // Guard 0x1000..0x2000, stack 0x2000..0x6000; deepest
+        // written stack word at 0x5000, guard clean.
+        let clean = scan(0x1000, 0x2000, 0x6000, |phys| {
+            if phys >= 0x5000 {
+                0xdead
+            } else {
+                PAINT
+            }
+        });
+        if clean.size != 0x4000 || clean.used != 0x1000 || clean.guard != 0x1000 {
+            return TestResult::Fail("scan sizes");
+        }
+        if clean.guard_written != 0 || clean.lowest_written.is_some() {
+            return TestResult::Fail("clean guard reported damaged");
+        }
+        // Overflow into the guard: two words written from 0x1ff0.
+        let damaged = scan(0x1000, 0x2000, 0x6000, |phys| {
+            if phys >= 0x1ff0 {
+                0xdead
+            } else {
+                PAINT
+            }
+        });
+        if damaged.guard_written != 2 || damaged.lowest_written != Some(0x1ff0) {
+            return TestResult::Fail("guard damage not located");
+        }
+        if damaged.used != 0x4000 {
+            return TestResult::Fail("full stack use");
+        }
+        // Untouched and degenerate.
+        let untouched = scan(0x1000, 0x2000, 0x6000, |_| PAINT);
+        if untouched.used != 0 {
+            return TestResult::Fail("untouched stack used");
+        }
+        let degenerate = scan(0x6000, 0x2000, 0x1000, |_| 0);
+        if degenerate.size != 0 || degenerate.used != 0 || degenerate.guard_written != 0 {
+            return TestResult::Fail("degenerate bounds wrapped");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("frame/aarch64", smoke_boot_stack_scan);
 }

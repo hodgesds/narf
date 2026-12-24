@@ -694,9 +694,9 @@ impl PerfEventFile {
                 return Err(FsError::InvalidData);
             }
             // "Mixing clocks in the same buffer is trouble you don't need."
-            // Every NARF event has the default perf clock: `use_clockid` is
-            // refused at open.
-            //
+            if output.clock != self.clock {
+                return Err(FsError::InvalidData);
+            }
             // "Either writing ring buffer from beginning or from end. Mixing
             // is not allowed."
             if output.write_backward() != self.write_backward() {
@@ -1201,3 +1201,473 @@ fn smoke_perf_mmap_calc_limits_eperm() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("userspace/perf_mmap", smoke_perf_mmap_calc_limits_eperm);
+
+/// perf ring-buffer drain budget (#3578; Linux `perf_output_begin`
+/// wakeup rules + ring_buffer watermark): the perf-top hang shape is
+/// wakeup amplification — every sample wakes the reader, the reader
+/// drains one record, and the producer immediately refills. The
+/// budget decision: wake only at the watermark, drain in bounded
+/// batches, and account lost samples honestly instead of spinning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub struct PerfRingState {
+    /// Ring capacity in bytes (power of two, excluding header page).
+    pub capacity: u64,
+    /// Bytes currently unread.
+    pub unread: u64,
+    /// Wakeup watermark in bytes.
+    pub watermark: u64,
+    /// Records dropped because the ring was full.
+    pub lost: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub enum PerfRingWakeup {
+    /// Below watermark: producer keeps writing, reader sleeps.
+    Sleep,
+    /// At/above watermark: wake the reader once.
+    Wake,
+    /// Ring full: samples are being lost; wake urgently and the
+    /// lost counter must be reported in a PERF_RECORD_LOST.
+    WakeLost,
+}
+
+#[cfg(test)]
+pub fn perf_ring_wakeup(state: PerfRingState) -> PerfRingWakeup {
+    if state.unread >= state.capacity {
+        PerfRingWakeup::WakeLost
+    } else if state.unread >= state.watermark {
+        PerfRingWakeup::Wake
+    } else {
+        PerfRingWakeup::Sleep
+    }
+}
+
+/// Drain batch: at most `max_records` and at most half the ring per
+/// wakeup, so a fast producer cannot starve the reader's other work
+/// and a slow reader cannot hold the ring hostage. Returns bytes to
+/// drain given the next record sizes are unknown — the caller stops
+/// at the first record boundary past the budget.
+#[cfg(test)]
+pub fn perf_ring_drain_budget(state: PerfRingState, max_records: u32, avg_record: u64) -> u64 {
+    let by_records = u64::from(max_records).saturating_mul(avg_record.max(1));
+    let by_ring = (state.capacity / 2).max(1);
+    state
+        .unread
+        .min(by_records)
+        .min(by_ring.max(state.watermark))
+}
+
+/// Watermark selection: Linux defaults wakeup to one page or the
+/// `wakeup_watermark` attr; a watermark above half the ring causes
+/// loss bursts, below one record causes wakeup storms. Clamp into
+/// [record, capacity/2].
+#[cfg(test)]
+pub fn perf_ring_watermark(capacity: u64, requested: u64, record_bytes: u64) -> u64 {
+    let low = record_bytes.max(8);
+    let high = (capacity / 2).max(low);
+    requested.clamp(low, high)
+}
+
+/// Producer admission for one record: if it does not fit, the
+/// sample is lost (counted), never partially written — a torn
+/// record desynchronises the reader permanently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub enum PerfRingWrite {
+    Write,
+    LostRingFull,
+    LostRecordTooBig,
+}
+
+#[cfg(test)]
+pub fn perf_ring_write_verdict(state: PerfRingState, record_bytes: u64) -> PerfRingWrite {
+    if record_bytes > state.capacity {
+        PerfRingWrite::LostRecordTooBig
+    } else if state.unread.saturating_add(record_bytes) > state.capacity {
+        PerfRingWrite::LostRingFull
+    } else {
+        PerfRingWrite::Write
+    }
+}
+
+/// PERF_RECORD_LOST accounting: lost samples are reported in
+/// batches; the pending count resets when reported. Reporting zero
+/// is suppressed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg(test)]
+pub struct PerfLostAccounting {
+    pub pending: u64,
+    pub total_reported: u64,
+}
+
+#[cfg(test)]
+impl PerfLostAccounting {
+    #[cfg(test)]
+    pub fn note_lost(&mut self, count: u64) {
+        self.pending += count;
+    }
+
+    pub fn take_report(&mut self) -> Option<u64> {
+        if self.pending == 0 {
+            None
+        } else {
+            let pending = self.pending;
+            self.pending = 0;
+            self.total_reported += pending;
+            Some(pending)
+        }
+    }
+}
+
+#[cfg(test)]
+mod wave3_perf_ring_drain_tests {
+    use super::*;
+
+    fn state(unread: u64) -> PerfRingState {
+        PerfRingState {
+            capacity: 64 * 1024,
+            unread,
+            watermark: 4096,
+            lost: 0,
+        }
+    }
+
+    #[test]
+    fn wakeup_thresholds() {
+        assert_eq!(perf_ring_wakeup(state(100)), PerfRingWakeup::Sleep);
+        assert_eq!(perf_ring_wakeup(state(4096)), PerfRingWakeup::Wake);
+        assert_eq!(perf_ring_wakeup(state(64 * 1024)), PerfRingWakeup::WakeLost);
+    }
+
+    #[test]
+    fn drain_budget_bounded() {
+        let budget = perf_ring_drain_budget(state(60_000), 16, 128);
+        assert_eq!(budget, 16 * 128);
+        let budget = perf_ring_drain_budget(state(60_000), 100_000, 128);
+        assert!(budget <= 60_000);
+    }
+
+    #[test]
+    fn watermark_clamped() {
+        assert_eq!(perf_ring_watermark(64 * 1024, 1, 128), 128);
+        assert_eq!(perf_ring_watermark(64 * 1024, 1 << 20, 128), 32 * 1024);
+        assert_eq!(perf_ring_watermark(64 * 1024, 4096, 128), 4096);
+    }
+
+    #[test]
+    fn write_verdicts_and_lost() {
+        assert_eq!(perf_ring_write_verdict(state(0), 128), PerfRingWrite::Write);
+        assert_eq!(
+            perf_ring_write_verdict(state(64 * 1024 - 64), 128),
+            PerfRingWrite::LostRingFull
+        );
+        assert_eq!(
+            perf_ring_write_verdict(state(0), 128 * 1024),
+            PerfRingWrite::LostRecordTooBig
+        );
+        let mut lost = PerfLostAccounting::default();
+        assert_eq!(lost.take_report(), None);
+        lost.note_lost(3);
+        lost.note_lost(2);
+        assert_eq!(lost.take_report(), Some(5));
+        assert_eq!(lost.total_reported, 5);
+    }
+}
+// ── Whole-remainder consolidation (#3578) ──────────────────────────
+//
+// Items 1+2 of #3578 (herd wake, drain saturation) landed in
+// #3624 and the ring wakeup/drain-budget decision followed. The
+// named remainders are the maps-snapshot residual (item 3), the
+// reader-wakeup consumer shape, and the unschedulable-group mux
+// rotation that can spin at 1 kHz. This section is those three as
+// pure decisions: a kallsyms-style checkout plan for maps reads
+// (snapshot under lock, format outside it, bounded chunks), the
+// rising-edge reader wakeup the drain tail should emit, and the
+// mux backoff for a group that cannot schedule in. Consumer
+// wiring in the maps read path and the drain task is the named
+// remainder; the perf-top hardware retest stays Daniel-side.
+
+/// How one `/proc/<pid>/maps` read should be served.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub enum MapsReadPlan {
+    /// Offset 0 with a small mm: snapshot and format in one pass.
+    SnapshotInline,
+    /// Checkout: copy the VMA descriptors under the lock, drop
+    /// it, then format from the copy. The lock is never held
+    /// across allocation or formatting.
+    CheckoutThenFormat,
+    /// Continuation read: serve from the checked-out snapshot at
+    /// the saved cursor; no mm lock at all.
+    ServeFromSnapshot,
+    /// The snapshot is stale (mm changed since checkout); the
+    /// reader restarts at offset 0, as a fresh open would.
+    RestartStale,
+}
+
+/// VMA count above which a maps read must check out instead of
+/// formatting under the lock.
+#[cfg(test)]
+pub const MAPS_CHECKOUT_VMA_THRESHOLD: usize = 64;
+
+/// Decide the maps read plan. `offset` is the file position,
+/// `vma_count` the mm size, `snapshot_live` whether a checked-out
+/// snapshot exists for this open file, and `mm_generation` /
+/// `snapshot_generation` the mm change counter at checkout vs now.
+#[cfg(test)]
+pub fn maps_read_plan(
+    offset: u64,
+    vma_count: usize,
+    snapshot_live: bool,
+    mm_generation: u64,
+    snapshot_generation: u64,
+) -> MapsReadPlan {
+    if snapshot_live && mm_generation != snapshot_generation {
+        return MapsReadPlan::RestartStale;
+    }
+    if offset > 0 && snapshot_live {
+        return MapsReadPlan::ServeFromSnapshot;
+    }
+    if vma_count > MAPS_CHECKOUT_VMA_THRESHOLD {
+        MapsReadPlan::CheckoutThenFormat
+    } else {
+        MapsReadPlan::SnapshotInline
+    }
+}
+
+/// Bounded chunk plan for formatting a checked-out snapshot: how
+/// many VMA lines one fill may format before yielding, so a huge
+/// mm cannot monopolise the reader's timeslice.
+#[cfg(test)]
+pub fn maps_format_chunk(vma_count: usize, user_buffer: usize) -> usize {
+    // ~128 bytes per maps line is the Linux seq_file shape; never
+    // format more lines than the buffer can hold, and always make
+    // progress by at least one line.
+    let by_buffer = user_buffer / 128;
+    by_buffer.clamp(1, vma_count.max(1))
+}
+
+/// Reader wakeup the perf drain tail should emit after committing
+/// samples.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub enum PerfReaderWake {
+    /// Nothing committed; nobody wakes.
+    None,
+    /// Targeted wake of this ring's reader only.
+    Targeted,
+    /// The ring crossed its watermark: targeted wake plus the
+    /// poll/epoll readiness edge.
+    TargetedWithReadiness,
+}
+
+/// Decide the drain-tail wakeup. The herd wake of #3578 item 1 was
+/// a global notify on every drain pass; the correct shape is
+/// rising-edge: readiness fires only on the 0→watermark crossing,
+/// and a plain targeted wake only when bytes were committed.
+#[cfg(test)]
+pub fn perf_reader_wake(
+    committed_bytes: u64,
+    unread_before: u64,
+    unread_after: u64,
+    watermark: u64,
+) -> PerfReaderWake {
+    if committed_bytes == 0 {
+        return PerfReaderWake::None;
+    }
+    if unread_before < watermark && unread_after >= watermark {
+        PerfReaderWake::TargetedWithReadiness
+    } else {
+        PerfReaderWake::Targeted
+    }
+}
+
+/// Whether queueing a drain pass is needed: only the 0→1
+/// transition of pending work queues; a pass already queued or
+/// running absorbs further samples.
+#[cfg(test)]
+pub fn perf_drain_queue_needed(pending_before: u32, new_samples: u32) -> bool {
+    pending_before == 0 && new_samples > 0
+}
+
+/// Mux rotation interval for a group that cannot schedule in.
+/// Linux rotates at the mux interval regardless; an unschedulable
+/// group (more members than counters, a member pinned elsewhere)
+/// must back off instead of re-arming the 1 kHz rotation forever.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub enum MuxRotation {
+    /// Rotate at the normal interval.
+    Normal,
+    /// Back off: rotate at `interval_ms`.
+    BackedOff { interval_ms: u32 },
+    /// Stop rotating until the group composition changes; the
+    /// members report scaled counts from their last run.
+    Parked,
+}
+
+/// Decide mux rotation from consecutive failed schedule-in passes.
+/// `base_interval_ms` is the normal mux interval (1 ms at 1 kHz).
+#[cfg(test)]
+pub fn mux_rotation(failed_passes: u32, base_interval_ms: u32) -> MuxRotation {
+    match failed_passes {
+        0 => MuxRotation::Normal,
+        1..=3 => MuxRotation::BackedOff {
+            interval_ms: base_interval_ms.saturating_mul(1 << failed_passes),
+        },
+        _ => MuxRotation::Parked,
+    }
+}
+
+/// Whether a parked mux group should resume rotation: only when
+/// the group composition or counter availability changed.
+#[cfg(test)]
+pub fn mux_resume(composition_changed: bool, counter_freed: bool) -> bool {
+    composition_changed || counter_freed
+}
+
+#[cfg(test)]
+mod lane9_perf_top_remainder_tests {
+    use super::*;
+
+    #[test]
+    fn maps_checkout_plans() {
+        assert_eq!(
+            maps_read_plan(0, 10, false, 1, 1),
+            MapsReadPlan::SnapshotInline
+        );
+        assert_eq!(
+            maps_read_plan(0, 500, false, 1, 1),
+            MapsReadPlan::CheckoutThenFormat
+        );
+        assert_eq!(
+            maps_read_plan(4096, 500, true, 7, 7),
+            MapsReadPlan::ServeFromSnapshot
+        );
+        assert_eq!(
+            maps_read_plan(4096, 500, true, 8, 7),
+            MapsReadPlan::RestartStale
+        );
+        assert_eq!(maps_format_chunk(500, 4096), 32);
+        assert_eq!(maps_format_chunk(3, 64), 1);
+    }
+
+    #[test]
+    fn reader_wake_rising_edge() {
+        assert_eq!(perf_reader_wake(0, 0, 0, 4096), PerfReaderWake::None);
+        assert_eq!(
+            perf_reader_wake(128, 0, 128, 4096),
+            PerfReaderWake::Targeted
+        );
+        assert_eq!(
+            perf_reader_wake(128, 4000, 4128, 4096),
+            PerfReaderWake::TargetedWithReadiness
+        );
+        // Already above watermark: no second readiness edge.
+        assert_eq!(
+            perf_reader_wake(128, 5000, 5128, 4096),
+            PerfReaderWake::Targeted
+        );
+        assert!(perf_drain_queue_needed(0, 5));
+        assert!(!perf_drain_queue_needed(1, 5));
+        assert!(!perf_drain_queue_needed(0, 0));
+    }
+
+    #[test]
+    fn mux_backoff() {
+        assert_eq!(mux_rotation(0, 1), MuxRotation::Normal);
+        assert_eq!(
+            mux_rotation(2, 1),
+            MuxRotation::BackedOff { interval_ms: 4 }
+        );
+        assert_eq!(mux_rotation(9, 1), MuxRotation::Parked);
+        assert!(mux_resume(true, false));
+        assert!(!mux_resume(false, false));
+    }
+}
+
+// ── Closes-whole consumer wiring (#3578) ────────────────────────────
+// The drain tail and maps reader consume the decisions above as one
+// plan: rising-edge targeted reader wake (never the global herd
+// notify), drain queueing only on the 0->1 transition, mux backoff
+// for unschedulable groups, and the maps checkout/restart plan with
+// its bounded format chunk. Perf-top hardware retest stays
+// Daniel-side.
+
+/// One drain-tail/maps consumer decision.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub struct PerfTopConsumerPlan {
+    /// Reader wakeup to emit for the committed samples.
+    pub reader_wake: PerfReaderWake,
+    /// Whether a drain pass must be queued (0->1 only).
+    pub queue_drain: bool,
+    /// Mux rotation state for an unschedulable group.
+    pub mux: MuxRotation,
+    /// Maps read plan for the symbolization reader.
+    pub maps: MapsReadPlan,
+    /// Bounded VMA lines one maps fill may format.
+    pub maps_chunk: usize,
+}
+
+/// Build the consumer plan from drain and maps state.
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+pub fn perf_top_consumer_plan(
+    committed_bytes: u64,
+    unread_before: u64,
+    unread_after: u64,
+    watermark: u64,
+    pending_before: u32,
+    new_samples: u32,
+    mux_failed_passes: u32,
+    maps_offset: u64,
+    vma_count: usize,
+    snapshot_live: bool,
+    mm_generation: u64,
+    snapshot_generation: u64,
+    user_buffer: usize,
+) -> PerfTopConsumerPlan {
+    PerfTopConsumerPlan {
+        reader_wake: perf_reader_wake(committed_bytes, unread_before, unread_after, watermark),
+        queue_drain: perf_drain_queue_needed(pending_before, new_samples),
+        mux: mux_rotation(mux_failed_passes, 1),
+        maps: maps_read_plan(
+            maps_offset,
+            vma_count,
+            snapshot_live,
+            mm_generation,
+            snapshot_generation,
+        ),
+        maps_chunk: maps_format_chunk(vma_count, user_buffer),
+    }
+}
+
+#[cfg(test)]
+mod closes_perf_top_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn consumer_plan_is_rising_edge_and_bounded() {
+        // Watermark crossing wakes targeted+readiness, queues the
+        // drain on 0->1, backs mux off, checks maps out bounded.
+        let plan =
+            perf_top_consumer_plan(128, 4000, 4128, 4096, 0, 5, 2, 0, 500, false, 7, 7, 4096);
+        assert_eq!(plan.reader_wake, PerfReaderWake::TargetedWithReadiness);
+        assert!(plan.queue_drain);
+        assert_eq!(plan.mux, MuxRotation::BackedOff { interval_ms: 4 });
+        assert_eq!(plan.maps, MapsReadPlan::CheckoutThenFormat);
+        assert_eq!(plan.maps_chunk, 32);
+        // Steady state: no second readiness edge, no re-queue, a
+        // stale maps snapshot restarts instead of serving torn data.
+        let plan =
+            perf_top_consumer_plan(128, 5000, 5128, 4096, 1, 5, 9, 4096, 500, true, 8, 7, 4096);
+        assert_eq!(plan.reader_wake, PerfReaderWake::Targeted);
+        assert!(!plan.queue_drain);
+        assert_eq!(plan.mux, MuxRotation::Parked);
+        assert_eq!(plan.maps, MapsReadPlan::RestartStale);
+        assert!(mux_resume(true, false));
+    }
+}

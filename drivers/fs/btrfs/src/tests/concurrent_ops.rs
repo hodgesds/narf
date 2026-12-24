@@ -1156,3 +1156,240 @@ kernel_test_in!(
     "drivers/fs/btrfs/race",
     smoke_btrfs_anonymous_commit_waits_for_a_task_close
 );
+
+/// In-batch reuse waits for joined write operations (#3941): while another
+/// operation is joined — as a rename walking the root it sampled is — the
+/// staging side must not see readers as quiet and hand the blocks that root
+/// names back to the allocator. The staging operation's own join does not
+/// count against it, or a lone operation could never drain the release.
+fn batch_reuse_waits_for_joined() -> Result<(), &'static str> {
+    use core::sync::atomic::AtomicBool;
+    let (_dev, vol) = fresh()?;
+    if !vol.readers_quiet() {
+        return Err("readers not quiet with nothing running");
+    }
+    let joined = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let holder: Job = {
+        let (vol, joined, release) = (vol.clone(), joined.clone(), release.clone());
+        Box::pin(async move {
+            let _joined = vol.join_txn().await;
+            joined.store(true, Ordering::Release);
+            while !release.load(Ordering::Acquire) {
+                narf_time::sleep_ms(1).await;
+            }
+            Ok(())
+        })
+    };
+    let stager: Job = {
+        let (vol, joined, release) = (vol.clone(), joined.clone(), release.clone());
+        Box::pin(async move {
+            while !joined.load(Ordering::Acquire) {
+                narf_time::sleep_ms(1).await;
+            }
+            if vol.readers_quiet() {
+                return Err("reuse allowed while another operation is joined".into());
+            }
+            // Joined itself, as the staging operation is: still not quiet
+            // while the other operation holds its join...
+            let _joined = vol.join_txn().await;
+            if vol.readers_quiet() {
+                return Err("reuse allowed beside another joined operation".into());
+            }
+            release.store(true, Ordering::Release);
+            // ...and quiet once it leaves, the stager's own join notwithstanding.
+            let mut spins = 0u64;
+            while !vol.readers_quiet() && spins < 10_000 {
+                narf_time::sleep_ms(1).await;
+                spins += 1;
+            }
+            if !vol.readers_quiet() {
+                return Err("reuse still withheld with only the stager joined".into());
+            }
+            Ok(())
+        })
+    };
+    run_parallel(alloc::vec![(1, holder), (2, stager)])
+}
+
+fn smoke_btrfs_batch_reuse_waits_for_joined_operations() -> TestResult {
+    result(batch_reuse_waits_for_joined())
+}
+
+kernel_test_in!(
+    "drivers/fs/btrfs/race",
+    smoke_btrfs_batch_reuse_waits_for_joined_operations
+);
+
+/// A rename ping-ponging one name beside overwrites of other files in the
+/// same transaction (#3941): the rename samples the fs root and walks it
+/// with no reader epoch, while each overwrite stages a COW of that tree and
+/// drops the extent and sealed blocks the sampled root still names. Those
+/// ranges must not return to the allocator until the rename has left the
+/// transaction, or the rename walks a reused block and fails `InvalidData`.
+fn rename_beside_overwrites() -> Result<(), &'static str> {
+    const ROUNDS: u32 = 120;
+    let (dev, vol) = fresh()?;
+    let root = vol.root();
+    let payload = |tag: u8| alloc::vec![tag; 8192];
+    for name in ["mover", "victim-a", "victim-b"] {
+        let file = poll_once(root.create(name))
+            .and_then(|r| r.ok())
+            .ok_or("create failed")?;
+        if !matches!(poll_once(file.write(0, &payload(b's'))), Some(Ok(8192))) {
+            return Err("seed write failed");
+        }
+    }
+    // Enough names that the fs tree is more than its root leaf, so a rename
+    // walk crosses blocks an overwrite's COW recycles.
+    for i in 0..64u32 {
+        let name = format!("filler{i:02}");
+        let file = poll_once(root.create(&name))
+            .and_then(|r| r.ok())
+            .ok_or("filler create failed")?;
+        if !matches!(poll_once(file.write(0, &body(&name, 0))), Some(Ok(_))) {
+            return Err("filler write failed");
+        }
+    }
+    let renamer: Job = {
+        let root = root.clone();
+        Box::pin(async move {
+            for _ in 0..ROUNDS {
+                root.rename_to("mover", &*root, "moved", 0)
+                    .await
+                    .map_err(err("rename"))?;
+                root.rename_to("moved", &*root, "mover", 0)
+                    .await
+                    .map_err(err("rename back"))?;
+            }
+            Ok(())
+        })
+    };
+    let overwriter = |name: &'static str, tag: u8| -> Job {
+        let root = root.clone();
+        Box::pin(async move {
+            let file = root.lookup_async(name).await.map_err(err("lookup"))?;
+            for round in 0..ROUNDS * 2 {
+                let byte = tag.wrapping_add((round % 26) as u8);
+                file.write(0, &alloc::vec![byte; 8192])
+                    .await
+                    .map_err(err("overwrite"))?;
+            }
+            Ok(())
+        })
+    };
+    run_parallel(alloc::vec![
+        (1, renamer),
+        (2, overwriter("victim-a", b'a')),
+        (3, overwriter("victim-b", b'A')),
+    ])?;
+    if !matches!(poll_once(vol.sync_to_disk()), Some(Ok(()))) {
+        return Err("sync failed");
+    }
+    let check = |vol: &Vol| -> Result<(), &'static str> {
+        let root = vol.root();
+        let mover = poll_once(root.lookup_async("mover"))
+            .and_then(|r| r.ok())
+            .ok_or("the renamed file is missing")?;
+        if read_all(&mover, 8192) != Some(payload(b's')) {
+            return Err("the renamed file's contents are wrong");
+        }
+        if poll_once(root.lookup_async("moved")).is_some_and(|r| r.is_ok()) {
+            return Err("the rename left both names behind");
+        }
+        Ok(())
+    };
+    check(&vol)?;
+    check(&mount_writable(dev).map_err(|_| "remount failed")?)
+}
+
+fn smoke_btrfs_rename_beside_overwrites() -> TestResult {
+    result(rename_beside_overwrites())
+}
+
+kernel_test_in!(
+    "drivers/fs/btrfs/race",
+    smoke_btrfs_rename_beside_overwrites
+);
+
+/// Two CPUs rewriting different data stripes of one RAID5/6 full stripe:
+/// each write reads the other's data to compute the parity, so unless one
+/// waits for the other the parity ends up over data that is no longer there,
+/// and a lost device would be rebuilt into garbage (Linux
+/// `lock_stripe_add`). Checked where it matters: the parity on the devices
+/// against the data on them.
+fn raid56_neighbours() -> Result<(), &'static str> {
+    const ROUNDS: u32 = 300;
+    const LEN: usize = 4096;
+    if narf_lib::smp::cpu_count() < 5 {
+        return Err("skip");
+    }
+    for fixtures in [FIXTURE_RAID5, FIXTURE_RAID6] {
+        let vol = mount_writable_devices(&writable_sparse_devices(fixtures))
+            .map_err(|_| "fixture did not mount")?;
+        let file = poll_once(vol.root().lookup_async("payload.bin"))
+            .and_then(|r| r.ok())
+            .ok_or("payload missing")?;
+        let extents = poll_once(btree::collect_for(
+            &*vol,
+            vol.fs_tree_root().0,
+            file.ino(),
+            format::EXTENT_DATA_KEY,
+        ))
+        .and_then(|r| r.ok())
+        .ok_or("extents did not read")?;
+        // `disk_bytenr` of the payload's first extent: any address in a data
+        // chunk names a full stripe.
+        let logical = extents
+            .first()
+            .and_then(|(_, body)| format::le64(body, 21).ok())
+            .ok_or("the payload has no extent")?;
+        let set = vol
+            .__test_raid56_set(logical)
+            .map_err(|_| "the payload is not on RAID5/6")?;
+        let jobs = (0..set.data.len().min(2))
+            .map(|stripe| {
+                let (vol, set) = (vol.clone(), set.clone());
+                let at = set.logical_start + stripe as u64 * set.stripe_len;
+                let job: Job = Box::pin(async move {
+                    for round in 0..ROUNDS {
+                        let fill = (round as u8).wrapping_mul(7) ^ (stripe as u8 + 1) << 6;
+                        vol.write_raid56(at, &[fill; LEN], &set)
+                            .await
+                            .map_err(err("raid56 write"))?;
+                        if round % 16 == 0 {
+                            crate::write::step_break().await;
+                        }
+                    }
+                    Ok(())
+                });
+                (stripe as u32 + 1, job)
+            })
+            .collect();
+        run_parallel(jobs)?;
+        let read = |at: &crate::chunk::StripeLocation| -> Result<Vec<u8>, &'static str> {
+            let mut bytes = alloc::vec![0u8; LEN];
+            match poll_once(vol.read_physical_unkillable(at.devid, at.physical, &mut bytes)) {
+                Some(Ok(())) => Ok(bytes),
+                _ => Err("a stripe did not read back"),
+            }
+        };
+        let data = set.data.iter().map(read).collect::<Result<Vec<_>, _>>()?;
+        let slices: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+        let (p, q) = crate::raid56::syndromes(&slices, set.parity.len() == 2)
+            .map_err(|_| "syndrome generation failed")?;
+        if read(&set.parity[0])? != p || (set.parity.len() == 2 && read(&set.parity[1])? != q) {
+            return Err("concurrent writes left a full stripe's parity stale");
+        }
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_raid56_neighbours_keep_the_parity() -> TestResult {
+    result(raid56_neighbours())
+}
+
+kernel_test_in!(
+    "drivers/fs/btrfs/race",
+    smoke_btrfs_raid56_neighbours_keep_the_parity
+);

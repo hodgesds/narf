@@ -239,3 +239,59 @@ fn smoke_bus_dma_configure_reserved_pools() -> TestResult {
 }
 #[cfg(target_arch = "aarch64")]
 kernel_test_in!("bus/dma", smoke_bus_dma_configure_reserved_pools);
+
+/// Per-domain mode: segment-0 PCI configures with a domain; a non-zero
+/// segment and a non-PCI (virtio-mmio) device are refused — no trusted
+/// exemption. x86_64 only: aarch64 coherence comes from the DTB.
+#[cfg(target_arch = "x86_64")]
+fn smoke_bus_dma_configure_perdomain_refusals() -> TestResult {
+    use narf_io::iommu::PageTableFormat;
+    use narf_io::iommu_model::ModelIommu;
+    use narf_memory::PhysAddr;
+
+    use crate::{BusAddr, BusDevice, BusKind, DeviceId, PcieAddr};
+
+    static MODEL: ModelIommu = ModelIommu::new(PageTableFormat::AmdV1);
+    if MODEL.install().is_err() {
+        return TestResult::Fail("enable_per_domain refused");
+    }
+    let id = DeviceId {
+        vendor: 0x1af4,
+        device: 0x1044,
+        class: 0,
+        subsystem_vendor: 0,
+        subsystem_id: 0,
+    };
+    let pci = |segment| BusDevice {
+        addr: BusAddr::Pcie(PcieAddr::new(segment, 0x7d, 0, 0)),
+        id,
+        kind: BusKind::Pcie {
+            addr: PcieAddr::new(segment, 0x7d, 0, 0),
+            cfg_phys: PhysAddr::new(0),
+        },
+    };
+    let mmio = BusDevice {
+        addr: BusAddr::Mmio(PhysAddr::new(0x1000)),
+        id,
+        kind: BusKind::VirtioMmio {
+            base: PhysAddr::new(0x1000),
+            len: 0x200,
+            device_id: 4,
+        },
+    };
+    let ok = super::configure(&pci(0));
+    let seg = super::configure(&pci(1));
+    let plat = super::configure(&mmio);
+    narf_io::iommu::__reset_for_test();
+    MODEL.clear();
+    match ok {
+        Ok(d) if d.is_pci() && d.iommu_domain().is_some() => {}
+        _ => return TestResult::Fail("segment-0 PCI did not configure with a domain"),
+    }
+    if seg.err() != Some(IoError::NotMapped) || plat.err() != Some(IoError::NotMapped) {
+        return TestResult::Fail("segment!=0 / non-PCI not refused in PerDomain");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("bus/dma", smoke_bus_dma_configure_perdomain_refusals);

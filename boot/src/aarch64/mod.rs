@@ -45,7 +45,7 @@ pub const RAM_FLOOR: u64 = 0x4000_0000;
 /// low-loaded board `hi_L1[3]`): `phys | KERNEL_PHYS_OFFSET`.
 const DEVICE_WINDOW_VIRT: u64 = 0xFFFF_FF80_0000_0000;
 
-/// Physical base of the boot console's PL011. Starts at QEMU virt's and is
+/// Physical base of the boot console UART. Starts at QEMU virt's and is
 /// replaced by [`select_console`]; [`uart_putc`] and [`parse_raw`] read it.
 static CONSOLE_PHYS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(PL011_QEMU_VIRT);
@@ -54,6 +54,11 @@ static CONSOLE_PHYS: core::sync::atomic::AtomicU64 =
 /// rate. Starts at QEMU virt's, matching [`CONSOLE_PHYS`]'s start.
 static CONSOLE_CLOCK_HZ: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(24_000_000);
+
+/// Whether the boot console is the BCM2835 mini-UART rather than a
+/// PL011 ([`select_console`] records it; [`uart_putc`] reads it so
+/// boot warnings use the right register model).
+static CONSOLE_IS_AUX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Whether the boot page tables map `base` as Device memory. QEMU virt's
 /// layout maps the first GiB Device; a board the loader put below 1 GiB
@@ -67,19 +72,29 @@ pub fn boot_device_window(base: u64, low_board: bool) -> bool {
     }
 }
 
-/// Pick the boot console from the devicetree: the PL011 `/chosen`
-/// `stdout-path` names, or failing that the first enabled one
-/// ([`narf_firmware_fdt::console::stdout_pl011_node`]), as long as the boot
-/// page tables map it Device ([`boot_device_window`]). Otherwise QEMU
-/// virt's [`PL011_QEMU_VIRT`], which is what NARF always used. Records
-/// the choice for [`parse_raw`] and returns its base and UARTCLK — the
-/// clock only when the tree states a rate (QEMU virt's 24 MHz on the
-/// fallback base; `None` on the Pi 4, whose tree states none).
+/// Pick the boot console from the devicetree: the UART `/chosen`
+/// `stdout-path` names — a PL011, or the BCM2835 mini-UART on a Pi
+/// whose firmware routes the console there — or failing that the
+/// first enabled PL011
+/// ([`narf_firmware_fdt::console::stdout_console_node`]), as long as
+/// the boot page tables map it Device ([`boot_device_window`]).
+/// Otherwise QEMU virt's [`PL011_QEMU_VIRT`], which is what NARF
+/// always used. Records the choice for [`parse_raw`] and returns
+/// its base, family and UARTCLK — the clock only when the tree
+/// states a rate (QEMU virt's 24 MHz on the fallback base; `None`
+/// on the Pi 4, whose tree states none for either family).
 ///
 /// # Safety
 /// As [`locate_dtb`]: called on the boot CPU before the boot identity map is
 /// dropped, with the devicetree the loader passed still in place.
-pub unsafe fn select_console(raw: &RawBootInfo, low_board: bool) -> (PhysAddr, Option<u32>) {
+pub unsafe fn select_console(
+    raw: &RawBootInfo,
+    low_board: bool,
+) -> (
+    PhysAddr,
+    Option<u32>,
+    narf_firmware_fdt::console::ConsoleKind,
+) {
     const MAX_DTB_SIZE: usize = 4 * 1024 * 1024;
     // SAFETY: caller contract.
     let blob = unsafe { locate_dtb(raw) }
@@ -87,15 +102,74 @@ pub unsafe fn select_console(raw: &RawBootInfo, low_board: bool) -> (PhysAddr, O
         // parser checks the magic and caps the size.
         .and_then(|p| unsafe { narf_firmware_fdt::discover(p.raw() as usize, MAX_DTB_SIZE) });
     let node = blob
-        .and_then(narf_firmware_fdt::console::stdout_pl011_node)
+        .and_then(narf_firmware_fdt::console::stdout_console_node)
         .filter(|node| boot_device_window(node.base, low_board));
-    let (base, clock_hz) = match node {
-        Some(node) => (node.base, node.clock_hz),
-        None => (PL011_QEMU_VIRT, Some(24_000_000)),
+    let (base, clock_hz, kind) = match node {
+        Some(node) => (node.base, node.clock_hz, node.kind),
+        None => (
+            PL011_QEMU_VIRT,
+            Some(24_000_000),
+            narf_firmware_fdt::console::ConsoleKind::Pl011,
+        ),
     };
     CONSOLE_PHYS.store(base, core::sync::atomic::Ordering::Relaxed);
     CONSOLE_CLOCK_HZ.store(clock_hz.unwrap_or(0), core::sync::atomic::Ordering::Relaxed);
-    (PhysAddr::new(base), clock_hz)
+    CONSOLE_IS_AUX.store(
+        kind == narf_firmware_fdt::console::ConsoleKind::Bcm2835Aux,
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    (PhysAddr::new(base), clock_hz, kind)
+}
+
+/// Early EFI/ACPI discovery for the aarch64 boot arm (#3222):
+/// record the EFI handoff + configuration tables from the DTB
+/// `/chosen` properties before `parse_raw`, so the frame can parse
+/// MADT/GTDT/SPCR and drive the GIC from ACPI (ACPI-preferred, DT
+/// fallback) instead of probing the GIC from DT first and only
+/// publishing ACPI discovery afterwards. `parse_raw` repeats the
+/// recording idempotently. `None` on a DT-only boot, when firmware
+/// published no ACPI GUID, or when the RSDP sits outside the
+/// direct map the early table walk can read (the later, post-MMU
+/// parse still gets its chance; DT decides the GIC meanwhile).
+///
+/// # Safety
+/// As [`locate_dtb`]: boot CPU, boot identity map installed, the
+/// loader's devicetree untouched, single-threaded.
+pub unsafe fn early_efi_rsdp(raw: &RawBootInfo) -> Option<PhysAddr> {
+    const MAX_DTB_SIZE: usize = 4 * 1024 * 1024;
+    // SAFETY: caller contract.
+    let blob = unsafe { locate_dtb(raw) }
+        // SAFETY: the loader's devicetree, readable through the boot
+        // map; the parser checks the magic and caps the size.
+        .and_then(|p| unsafe { narf_firmware_fdt::discover(p.raw() as usize, MAX_DTB_SIZE) })?;
+    store_efi_handoff(blob);
+    let read = crate::esrt::early_reader(narf_memory::direct_map_phys_end());
+    // SAFETY: single-threaded boot, before any reader runs.
+    unsafe { crate::firmware::record_efi_config_tables(&read) };
+    let rsdp = crate::firmware::efi_config_tables()?.acpi_rsdp()?;
+    (rsdp != 0 && rsdp < narf_memory::direct_map_phys_end()).then(|| PhysAddr::new(rsdp))
+}
+
+/// Adopt an SPCR-described PL011 as the boot console (#3222 P4):
+/// ACPI-preferred means the firmware console UART wins over the
+/// DT/QEMU-virt default when the boot page tables map it Device.
+/// Returns whether the base was adopted; `parse_raw` then reports
+/// it as `uart_phys` like a DT-selected console.
+pub fn select_spcr_console(base: u64, low_board: bool) -> bool {
+    // A DT-selected mini-UART console is a board whose firmware
+    // routes stdout there; the console backend refuses a kind
+    // switch mid-boot, and SPCR does not override that board fact.
+    if base == 0
+        || !boot_device_window(base, low_board)
+        || CONSOLE_IS_AUX.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        return false;
+    }
+    CONSOLE_PHYS.store(base, core::sync::atomic::Ordering::Relaxed);
+    // SPCR states no UARTCLK; none is invented (firmware baud stands).
+    CONSOLE_CLOCK_HZ.store(0, core::sync::atomic::Ordering::Relaxed);
+    CONSOLE_IS_AUX.store(false, core::sync::atomic::Ordering::Relaxed);
+    true
 }
 
 fn console_phys() -> u64 {
@@ -281,7 +355,11 @@ impl<const N: usize> core::fmt::Write for LineBuf<N> {
 /// PL011 flag-register bit: transmit FIFO full.
 const PL011_FR_TXFF: u32 = 1 << 5;
 
-/// Write one byte to the PL011, polling the FIFO-full flag first.
+/// Mini-UART LSR bit: transmit FIFO empty (the 16550 THRE shape).
+const AUX_LSR_TX_EMPTY: u32 = 1 << 5;
+
+/// Write one byte to the boot console UART, polling its TX flag
+/// first (PL011 FR.TXFF, mini-UART LSR TX-empty).
 ///
 /// The poll is generously bounded: a draining FIFO clears in a
 /// handful of iterations, and the bound exists only so a platform
@@ -303,16 +381,27 @@ fn uart_putc(byte: u8) {
     // valid at store time on the boot path and in every later
     // context that can call `store_cmdline`.
     let uart = PhysAddr::new(console_phys());
-    let fr = uart.kernel_ptr::<u32>().wrapping_byte_add(0x18);
+    let is_aux = CONSOLE_IS_AUX.load(core::sync::atomic::Ordering::Relaxed);
+    // Status register: PL011 FR at +0x18, mini-UART LSR at +0x14.
+    // Data register is +0x00 on both.
+    let status = uart
+        .kernel_ptr::<u32>()
+        .wrapping_byte_add(if is_aux { 0x14 } else { 0x18 });
     let dr = uart.kernel_mut_ptr::<u32>().wrapping_byte_add(0x00);
     for _ in 0..100_000 {
-        // SAFETY: direct-mapped Device window (see above); FR is a
-        // read-only status register.
-        if unsafe { fr.read_volatile() } & PL011_FR_TXFF == 0 {
+        // SAFETY: direct-mapped Device window (see above); the
+        // status register is read-only.
+        let word = unsafe { status.read_volatile() };
+        let ready = if is_aux {
+            word & AUX_LSR_TX_EMPTY != 0
+        } else {
+            word & PL011_FR_TXFF == 0
+        };
+        if ready {
             break;
         }
     }
-    // SAFETY: same mapping contract; DR is the transmit register.
+    // SAFETY: same mapping contract; DR/IO is the transmit register.
     unsafe { dr.write_volatile(u32::from(byte)) };
 }
 
@@ -1253,4 +1342,139 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("boot/aarch64", smoke_aarch64_console_window);
+}
+
+// ── ARM64 Image header parse (#1049) ─────────────────────────────
+
+/// Linux ARM64 Image header (Documentation/arch/arm64/booting.rst):
+/// `text_offset` at 8, `image_size` at 16, `flags` at 24, magic
+/// `0x644d5241` ("ARM\x64") at 56. Parsing it is what lets a
+/// U-Boot `booti`-style handoff be recognised and validated
+/// instead of jumped into blind.
+pub const ARM64_IMAGE_MAGIC: u32 = 0x644d_5241;
+pub const ARM64_IMAGE_HEADER_LEN: usize = 64;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Arm64ImageHeader {
+    pub text_offset: u64,
+    pub image_size: u64,
+    pub flags: u64,
+}
+
+pub fn parse_arm64_image_header(buf: &[u8]) -> Option<Arm64ImageHeader> {
+    if buf.len() < ARM64_IMAGE_HEADER_LEN {
+        return None;
+    }
+    let word = |off: usize| {
+        u64::from_le_bytes([
+            buf[off],
+            buf[off + 1],
+            buf[off + 2],
+            buf[off + 3],
+            buf[off + 4],
+            buf[off + 5],
+            buf[off + 6],
+            buf[off + 7],
+        ])
+    };
+    let magic = u32::from_le_bytes([buf[56], buf[57], buf[58], buf[59]]);
+    if magic != ARM64_IMAGE_MAGIC {
+        return None;
+    }
+    let header = Arm64ImageHeader {
+        text_offset: word(8),
+        image_size: word(16),
+        flags: word(24),
+    };
+    // image_size 0 means "unknown, assume 2 MiB" in old images;
+    // a nonzero size smaller than the header is corrupt.
+    if header.image_size != 0 && header.image_size < ARM64_IMAGE_HEADER_LEN as u64 {
+        return None;
+    }
+    Some(header)
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod arm64_image_header_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_arm64_image_header_parse() -> TestResult {
+        let mut buf = [0u8; ARM64_IMAGE_HEADER_LEN];
+        buf[8..16].copy_from_slice(&0x80000u64.to_le_bytes());
+        buf[16..24].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        buf[56..60].copy_from_slice(&ARM64_IMAGE_MAGIC.to_le_bytes());
+        let Some(header) = parse_arm64_image_header(&buf) else {
+            return TestResult::Fail("arm64 image header refused");
+        };
+        if header.text_offset != 0x80000 || header.image_size != 0x10_0000 {
+            return TestResult::Fail("arm64 image header fields drift");
+        }
+        buf[56] = 0;
+        if parse_arm64_image_header(&buf).is_some()
+            || parse_arm64_image_header(&buf[..32]).is_some()
+        {
+            return TestResult::Fail("arm64 bad magic/short header accepted");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("boot/aarch64", smoke_arm64_image_header_parse);
+}
+
+// ── ACPI boot-arm consumer remainder (#3222) ────────────────────────
+// ACPI-preferred with DT fallback (Daniel, 2026-12-10): the boot arm
+// consumes ACPI only when RSDP + MADT validate and the GICC count is
+// within the landing cap; any failure falls back to DT wholesale —
+// never a mix of ACPI CPUs with DT interrupt routing.
+pub mod acpi_consumer {
+    pub const MAX_ACPI_CPUS: usize = 64;
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum BootSource {
+        Acpi,
+        DeviceTree,
+    }
+
+    pub fn boot_source(
+        rsdp_valid: bool,
+        madt_valid: bool,
+        gicc_count: usize,
+        dt_present: bool,
+    ) -> Option<BootSource> {
+        if rsdp_valid && madt_valid && gicc_count > 0 && gicc_count <= MAX_ACPI_CPUS {
+            Some(BootSource::Acpi)
+        } else if dt_present {
+            Some(BootSource::DeviceTree)
+        } else {
+            None
+        }
+    }
+
+    /// SPCR console is taken only on the ACPI path with a recognised
+    /// interface type (16550=0, PL011=3 per ACPI SPCR); DT path keeps
+    /// its DT-described UART.
+    pub fn spcr_console_admissible(source: BootSource, interface_type: u8) -> bool {
+        source == BootSource::Acpi && matches!(interface_type, 0 | 3)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn acpi_preferred_dt_fallback() {
+            assert_eq!(boot_source(true, true, 8, true), Some(BootSource::Acpi));
+            assert_eq!(
+                boot_source(true, false, 8, true),
+                Some(BootSource::DeviceTree)
+            );
+            assert_eq!(
+                boot_source(true, true, 65, true),
+                Some(BootSource::DeviceTree)
+            );
+            assert_eq!(boot_source(false, false, 0, false), None);
+            assert!(spcr_console_admissible(BootSource::Acpi, 3));
+            assert!(!spcr_console_admissible(BootSource::DeviceTree, 3));
+        }
+    }
 }

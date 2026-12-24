@@ -92,7 +92,15 @@ using a laptop touchpad in Windows-compliant multi-touch mode.
   indicating whether any Sensor-page Physical/Application
   Collection opened (`has_sensor_collection` — the
   `HID_GROUP_SENSOR_HUB` signal Linux's `hid_scan_collection()`
-  assigns, issue #2794).
+  assigns, issue #2794). `ReportDescriptor::is_numbered(kind)` is
+  `report_enum->numbered`; `within_limits(max_report)` checks element
+  size, element count and report length against Linux's bounds, before a
+  driver allocates by an untrusted descriptor. `Field::as_linux` holds
+  every usage and usage range in the order declared, under the page Linux
+  gives them (a collection's usage too), and the logical and physical ranges
+  with a maximum read as unsigned unless the minimum is negative; the older
+  `usages`, `usage_min` / `usage_max` and signed maxima stay as they were
+  for the decoders written against them.
 - `group::scan_group(descriptor, vendor, product) -> HidGroup` —
   Linux `hid_scan_report()` as a pure function
   (`drivers/hid/hid-core.c:934-998`, v7.4-rc5): assigns Generic /

@@ -134,7 +134,8 @@ pub fn frame::charge_frame_to_current(frame: PhysFrame, order: u8) -> Result<(),
 pub fn frame::transfer_frame_memcg(old: PhysAddr, new: PhysAddr);
 /// (feature `cgroup`) Per-page charge seam installed by the cgroupfs memory
 /// controller: charge(pid, bytes, force) -> Result<MemcgId, MemcgId>,
-/// uncharge(MemcgId, bytes), memcg OOM(MemcgId, pid) run by the OOM reaper.
+/// uncharge(MemcgId, bytes), memcg OOM(MemcgId, pid) run by the OOM reaper
+/// once reclaim from the cgroup got nowhere.
 pub fn install_page_charge_hooks(
     charge: fn(u64, u64, bool) -> Result<MemcgId, MemcgId>,
     uncharge: fn(MemcgId, u64),
@@ -215,7 +216,14 @@ pub fn cow::count_batch(frames: &[PhysAddr]) -> Vec<u32>;
 /// Internal physical lifetime holds, separate from fork's COW transition.
 pub(crate) fn cow::pin_ref(phys: PhysAddr);
 pub(crate) fn cow::unpin_ref(phys: PhysAddr);
+/// The same hold without a pin (FOLL_GET): fork shares the page. get_ref
+/// fails when the count of such holds is full.
+pub(crate) fn cow::get_ref(phys: PhysAddr) -> bool;
+pub(crate) fn cow::put_ref(phys: PhysAddr);
+/// Held in either way; with a pin; without one.
 pub(crate) fn cow::is_pinned(phys: PhysAddr) -> bool;
+pub(crate) fn cow::is_dma_pinned(phys: PhysAddr) -> bool;
+pub(crate) fn cow::is_got(phys: PhysAddr) -> bool;
 /// Drop one owner per input and return frames whose final owner was removed.
 pub fn cow::dec_ref_batch(frames: &[PhysAddr]) -> Vec<PhysAddr>;
 /// Install scatter backing under one root lock; the callback index preserves
@@ -469,12 +477,34 @@ pub trait SwapBackend: Send + Sync {
     fn read_batch_into(&self, slots: &[SwapSlot], frames: &[PhysAddr])
         -> Result<(), SwapError>;
     fn discard_batch(&self, slots: &[SwapSlot]);
+    /// The storage of these free slots may be discarded.
+    fn discard_range(&self, base: SwapSlot, slots: u64);
 }
+/// Installed by the cgroupfs memory controller; see `memory/src/memcg.rs`.
+pub fn memcg::install_memcg_ops(ops: &'static MemcgOps);
 /// Swap remains disabled until a backend is explicitly installed; pageout
 /// never creates an implicit area. This matches Linux's swapless boot state.
 pub fn install_swap_backend<B: SwapBackend>(backend: B);
-/// Used by frame's explicit `zram` boot option until swapon(2) is available.
+/// Used by frame's explicit `zram` boot option.
 pub fn install_default_swap_if_unset();
+/// zram's table and pool (`memory/src/zram.rs`), without the disk around it:
+/// pages by number, compressed with LZ4 under no lock, looked up and
+/// decompressed under a lock per group of pages. `read` allocates nothing. A
+/// page that repeats a word takes no pool memory; one that compresses to more
+/// than 3/4 is kept as it is. `limit_pages` (0: none) bounds the pool's
+/// memory at each write.
+pub struct ZramStore { /* … */ }
+impl ZramStore {
+    pub fn new(pages: u64, streams: usize) -> Result<Self, ZramError>;
+    pub fn read(&self, page: u64, out: &mut [u8; 4096]) -> Result<(), ZramError>;
+    pub fn write(&self, page: u64, data: &[u8; 4096], limit_pages: u64)
+        -> Result<(), ZramError>;
+    pub fn free(&self, page: u64, count: u64);   // discard, or a freed swap slot
+    pub fn stats(&self) -> ZramStats;
+    pub fn reset_max_used(&self);
+    pub fn pages(&self) -> u64;
+}
+pub enum ZramError { OutOfRange, NoMemory, Corrupt }
 /// zswap-first: a bounded compressed cache fronts a block swap tier.
 /// Writes compress into the pool until the accept threshold, then write
 /// through; `writeback_batch` bulk-demotes oldest cached pages to the
@@ -507,6 +537,10 @@ pub unsafe fn swap_out_batch(victims: &[SwapVictim]) -> Result<usize, SwapError>
 pub unsafe fn swap_out_plan(plan: &ReclaimBatchPlan) -> SwapBatchReport;
 #[cfg(target_arch = "x86_64")]
 pub fn swap_in_batch(requests: &[SwapInRequest]) -> Result<Vec<PhysAddr>, SwapError>;
+/// A slot counts the swap entries that name it: fork gives the child its
+/// own entries for the parent's swapped-out pages, and the slot and its
+/// backend copy are released with the last one. A batch may swap out fewer
+/// pages than asked when an area has no contiguous run for all of them.
 /// Bulk is the default unit: a folio is an order-aligned run swapped,
 /// faulted in, or tier-moved whole (chunked only by the batch knob).
 /// Single-page fault-in (`swap_in_pte`) is preserved.
@@ -523,6 +557,19 @@ pub fn add_swap_area_tiered<B: SwapBackend>(
     backend: B, priority: i32, tier: SwapTier, capacity_pages: u64,
 ) -> Option<u8>;
 pub fn swap_area_descs() -> Vec<SwapAreaDesc>;
+/// swapon(2) below the filesystem: install an area with its bad slots and
+/// its discard policy. Page-out fills the area of the highest priority, and
+/// takes areas of equal priority in turn.
+pub struct SwapAreaSpec<'a> { /* backend, priority, tier, capacity_pages,
+                                 bad_slots, discard_clusters */ }
+pub enum ActivateSwapError { TableFull, NoMemory, Empty }
+pub fn activate_swap_area(spec: SwapAreaSpec<'_>) -> Result<u8, ActivateSwapError>;
+/// swapoff(2): stop new pages (`false` if already in that state), read every
+/// page back with `AddressSpace::unuse_swap_area`, then remove the area,
+/// which is refused while a slot is in use or being discarded.
+pub fn set_swap_area_writable(swap_type: u8, writable: bool) -> bool;
+pub fn swap_area_used(swap_type: u8) -> Option<u64>;
+pub fn remove_swap_area(swap_type: u8) -> Result<(), RemoveSwapError>;
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn move_swap_batch(
     requests: &[SwapMoveRequest], target_type: u8,
@@ -673,9 +720,17 @@ impl UserPagePin {
 /// cannot be pinned. Base-page pin references are tracked separately. Fork
 /// gives the child a private copy of every pinned private page, whatever the
 /// region's current protection (Linux page_needs_cow_for_dma), and leaves the
-/// parent's leaf exclusive (and writable if it was), so a DMA/GPU/pipe pin
-/// keeps aliasing the parent's memory and never a frame shared with the child
-/// (the CVE-2020-29374 class), even across a later mprotect(PROT_WRITE).
+/// parent's leaf exclusive (and writable if it was), so a DMA/GPU pin
+/// keeps aliasing the parent's memory and never a frame shared with the child,
+/// even across a later mprotect(PROT_WRITE).
+/// A page held with get_user_page (FOLL_GET, a vmsplice'd pipe buffer) is not
+/// copied: fork shares it and write-protects the parent's leaf, whatever the
+/// frame's owner count was. The holder is one more owner, so a write on either
+/// side goes to a copy and the holder keeps the page as it was
+/// (wp_can_reuse_anon_folio). Everything below holds for it as for a pin.
+/// LINUX-GAP: this is for base pages. A held private huge page is still copied
+/// for the child, and the parent's leaf stays writable; Linux copies on the
+/// parent's write while the child has the page mapped (hugetlb_wp).
 /// Physical migration to another node rejects pinned backing with
 /// AddressSpaceError::Pinned (move_pages reports per-page EBUSY).
 /// Reclaim and compaction never move or drop a pinned base page (Linux
@@ -799,7 +854,7 @@ pub unsafe fn revoke_device_frames(spaces: &[Arc<AddressSpace>], start: PhysAddr
     len: u64, census: DeviceAliasCensus,
     refault: Arc<dyn DeviceFrameRefault>) -> Result<DeviceFrameRevocation, AddressSpaceError>;
 /// While a revocation lives: materialize (mmap, fork child), mprotect and
-/// with_revoked_shared_frames/replace_shared_frame never map a frame of it in
+/// with_revoked_shared_frames/migrate_shared_frame_locked never map a frame of it in
 /// a SHARED region; copy_user_bytes_nofault stops at one; a fault on one
 /// calls its refault with no lock held and waits through the installed
 /// waiter. Ok retries the access (once the revocation is dropped, the
@@ -867,6 +922,13 @@ impl RegionPerms {
     pub const FILE_DEMAND: RegionPerms;
     /// Lazy memory locking; always accompanied by LOCKED.
     pub const LOCK_ONFAULT: RegionPerms;
+    /// The opposites of Linux VM_MAYWRITE and VM_MAYEXEC: mprotect never
+    /// gives the mapping that access (AddressSpaceError::AccessDenied). Set
+    /// when the mapping is published; asked by mprotect_range under the region
+    /// locks it publishes the change under, ahead of a later hole's Unmapped.
+    pub const NO_MAY_WRITE: RegionPerms;
+    pub const NO_MAY_EXEC: RegionPerms;
+    pub const fn may(self, prot: RegionPerms) -> bool;
     /// Linux VM_SPECIAL analogue; never memory-lock eligible.
     pub const LOCK_EXEMPT: RegionPerms;
     /// Provenance for growable user-stack fragments.
@@ -1067,6 +1129,12 @@ impl AddressSpace {
         &self,
         plan: &ReclaimBatchPlan,
     ) -> SwapBatchReport;
+    /// Read one batch of this address space's pages back from an area, for
+    /// swapoff; `Ok(false)` at the end of the walk. Pages in transit are
+    /// passed over, so the caller walks again until the area is empty. A page
+    /// of a PROT_NONE mapping comes back without a leaf.
+    pub fn unuse_swap_area(&self, swap_type: u8, cursor: &mut u64)
+        -> Result<bool, SwapError>;
     /// Select bounded private-anonymous resident runs with CLOCK ageing.
     /// A region-lock-protected virtual cursor resumes after the last inspected
     /// page and wraps through the address space, so successive bounded passes
@@ -1306,6 +1374,17 @@ impl AddressSpace {
     /// holes, lazy pages, unreadable mappings and special/device mappings.
     /// The caller faults lazy pages through guarded user access first.
     pub fn pin_user_page(&self, vaddr: VirtAddr) -> Option<UserPagePin>;
+    /// pin_user_page without the pin (FOLL_GET), for a holder of the bytes
+    /// and not of the address: vmsplice. Fork shares the page.
+    pub fn get_user_page(&self, vaddr: VirtAddr) -> Option<UserPagePin>;
+    /// pin_user_page for a device or guest that writes to the page
+    /// (FOLL_WRITE). Resolves COW and a clean shared file page's write notify
+    /// first; the mapping permission, the COW owner count and the pin are then
+    /// taken in one region-lock hold, repeated if the page became shared in
+    /// between. None also for a read-only mapping. Every writable device view
+    /// of user memory pins through this.
+    pub unsafe fn pin_user_page_for_write(&self, vaddr: VirtAddr)
+        -> Option<UserPagePin>;
     /// Linux `access_remote_vm` / GUP-for-another-mm over the region table
     /// (never the target's leaves): copies between `buf` (`RemoteBuf::Read`
     /// or `Write`) and this AS, returning the bytes moved before the first
@@ -1319,6 +1398,13 @@ impl AddressSpace {
     /// in this AS only and repoints its leaf with a broadcast flush.
     pub unsafe fn access_remote(&self, addr: u64, buf: RemoteBuf<'_>,
         access: RemoteAccess) -> usize;
+    /// Linux `get_dump_page`: read within one page of RAM, whatever its
+    /// protection, for a core dump. Copies under the region lock. A swapped-out
+    /// page is read back (`access_remote`, forced, no stack expansion), which
+    /// may sleep; nothing else is faulted in. `false` for a hole, an absent
+    /// page, a guard marker, a hugetlb mapping, device memory and a page that
+    /// swap could not give back.
+    pub fn read_dump_page(&self, addr: u64, buf: &mut [u8]) -> bool;
     /// Non-owning per-region resident-page counts grouped by SRAT node.
     pub fn numa_regions_snapshot(&self) -> Vec<NumaRegionSnapshot>;
     /// One mincore-shaped residency byte per rounded base page; holes fail.
@@ -1433,7 +1519,17 @@ impl AddressSpace {
         limit_bytes: u64, bypass_limit: bool,
     ) -> Result<(), AddressSpaceError>;
     /// Run a VMA/external-owner transaction in VMA -> owner lock order.
+    /// It neither waits for swap batches nor keeps them out: without
+    /// `quiesce_swap`, `op` may find a page in transit and refuse the range.
     pub fn with_vma_transaction<R>(&self, op: impl FnOnce() -> R) -> R;
+    /// Waits for the swap batches in flight, sleeping through the hook
+    /// installed with `install_vma_wait_hook`, and keeps new ones out until
+    /// the guard is dropped. System calls take it before the first spinlock
+    /// of munmap, mprotect, mremap and a destructive MAP_FIXED; fork, mlock*
+    /// and MADV_DONTNEED take it themselves. The holder must not page in.
+    pub fn quiesce_swap(&self) -> SwapQuiesced<'_>;
+    /// `va` is swapped out, or on its way to or from swap.
+    pub fn is_page_swapping(&self, va: VirtAddr) -> bool;
     /// Serialize ordinary shared-alias publication and retirement for one
     /// address-space incarnation against cross-address-space migration.
     pub fn with_address_space_shared_mapping_transaction<R>(
@@ -1585,7 +1681,7 @@ pub fn install_shared_frame_hooks(retain: fn(u64), release: fn(u64));
 /// region carries the write bit only while `write_enabled(phys)` says so; a
 /// store to a read-only one reaches `cow_split_on_write`, which calls
 /// `write_notify(phys)` instead of copying, and the fault path re-installs
-/// the PTE. Both hooks run under the region lock and must not re-enter this
+/// the PTE, or raises SIGBUS where the hook answers false. Both hooks run under the region lock and must not re-enter this
 /// crate. Uninstalled, such PTEs are writable as before.
 pub fn install_shared_page_write_hooks(write_enabled: fn(u64) -> bool, write_notify: fn(u64) -> bool);
 impl AddressSpace {
@@ -1799,14 +1895,6 @@ impl AddressSpace {
         allowed_nodes: u64,
     ) -> Result<usize, AddressSpaceError>;
 
-    /// Replace all aliases of one externally-owned shared base page in this
-    /// address space without releasing either frame.
-    pub unsafe fn replace_shared_frame(
-        &self,
-        old: PhysAddr,
-        new: PhysAddr,
-    ) -> Result<usize, AddressSpaceError>;
-
     /// Audit or migrate resident pages in a virtual range to a node mask.
     pub unsafe fn conform_range_to_nodes(
         &self,
@@ -1836,6 +1924,23 @@ pub unsafe fn address_space::with_revoked_shared_frames(
     new: &[PhysAddr],
     aliases: fn(u64) -> usize,
     commit: impl FnOnce() -> Result<(), AddressSpaceError>,
+) -> Result<(), AddressSpaceError>;
+
+/// The same protocol for one externally owned base page and its contents
+/// (NUMA migration): every alias is revoked on every CPU, the page is copied,
+/// and the aliases are rebound to `new`. `references` is the owner's count of
+/// the aliases of `old`; one that `spaces` does not hold, or a pin, refuses
+/// `Pinned` before mutation, and 0 is `Unmapped`. An `mlock`'d alias moves.
+/// The caller holds `with_shared_mapping_transaction` from before it reads
+/// `references` until it has handed the owner's references on to `new`: no
+/// owner hook runs. It frees `old` only after success. Each of `spaces` is
+/// looked at under its own region lock, and only those that map `old` are
+/// locked together.
+pub unsafe fn address_space::migrate_shared_frame_locked(
+    spaces: &[Arc<AddressSpace>],
+    old: PhysAddr,
+    new: PhysAddr,
+    references: usize,
 ) -> Result<(), AddressSpaceError>;
 
 // --- Kernel heap (slab-style object allocator) ------------------------
@@ -1896,6 +2001,51 @@ pub fn slab::shrink() -> usize;
 /// `drop_slab`: run all shrinkers until a pass frees nothing, then
 /// `slab::shrink`. Backs `/proc/sys/vm/drop_caches`.
 pub fn reclaim::drop_slab() -> usize;
+
+/// Per-domain slab backing (#4165 slice 2), behind the `domain_slab` boot
+/// flag (off by default; runtime-toggleable via
+/// `/sys/kernel/mm/domain_slab/enabled`). With it on, an allocation made
+/// inside a non-FRAME domain scope is served from that domain's own slab
+/// pages — one central list per (domain, class), no page ever shared
+/// between domains, no shared-heap fallback — and charged against the
+/// domain's quota. Frees route by the owner recorded in the frame
+/// descriptor, so cross-domain frees return home. Pages are not yet
+/// PKS-keyed/MTE-tagged and FRAME stays open (slice 4); there is no
+/// (cpu, domain, class) magazine layer yet.
+/// Bootstrap phases: pre-domain (bump/shared FRAME slab; domain allocation
+/// refused, fail-closed) -> transition -> ready, opened by
+/// `mark_domains_ready` once standard domains are installed, before driver
+/// probe. Domain pages are lazy (unused domain = no pages) and empty pages
+/// are reclaimed on watermark drain/quota pressure/shrink. Tight
+/// small-machine defaults, root-raisable via sysfs: 2 MiB limit / 1 MiB
+/// watermark per non-FRAME domain, 16 MiB global footprint budget
+/// (`total_limit_bytes`).
+pub fn slab::domain::mark_domains_ready();
+pub fn slab::domain::phase() -> BootstrapPhase;
+pub fn slab::domain::set_enabled(on: bool);
+pub fn slab::domain::enabled() -> bool;
+pub fn slab::domain::alloc_in_domain(layout: Layout, domain: DomainId)
+    -> Result<NonNull<u8>, SlabError>;
+pub fn slab::domain::owner(ptr: NonNull<u8>) -> Option<(DomainId, usize)>;
+/// Hard per-domain cap on live usage and footprint (0 = unlimited) and
+/// soft reclaim watermark (0 = disabled; must not exceed a nonzero
+/// limit). Root-writable via `/sys/kernel/mm/domain_slab/domain<N>/`
+/// `limit_bytes` / `watermark_bytes`; accounting (`usage_bytes`,
+/// `footprint_bytes`, `peak_usage_bytes`, `live_objects`, `pages`,
+/// `empty_pages`, `quota_rejects`, `cross_domain_frees`, ...) is readable
+/// in the same directory. Lowering a limit evicts nothing live.
+pub fn slab::domain::set_limit(domain: DomainId, bytes: usize)
+    -> Result<(), DomainSlabError>;
+pub fn slab::domain::set_watermark(domain: DomainId, bytes: usize)
+    -> Result<(), DomainSlabError>;
+pub fn slab::domain::stats(domain: DomainId) -> DomainSlabStats;
+/// Parallel per-domain reclaim: claim distinct over-watermark domains on
+/// distinct CPUs and run the installed hook (default: return that
+/// domain's empty pages to the buddy).
+pub fn slab::domain::reclaim_domain(domain: DomainId, target_pages: usize) -> usize;
+pub fn slab::domain::claim_reclaim_work() -> Option<DomainId>;
+pub fn slab::domain::finish_reclaim_claim(domain: DomainId);
+pub fn slab::domain::install_reclaim_hook(hook: Option<DomainReclaimHook>);
 
 /// Ordinary slab frames use per-frame central chains and intrusive partial /
 /// empty frame lists. Frame descriptors keep their 64-byte footprint: slab
@@ -1993,7 +2143,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   encodes exactly as before memory types existed. Memory-type bits are
   disjoint from the PKS key field (59..=62), NX, USER, WRITABLE and the
   aarch64 AP/GP bits; a type never grants write or execute permission
-  (aarch64 non-cacheable types force UXN|PXN like Linux arm64). User leaves
+  (aarch64 non-cacheable types force UXN|PXN like Linux arm64). Every aarch64
+  user leaf carries PXN: EL1 never executes a user page. User leaves
   never select `ATTR_TAGGED`; a future `PROT_MTE` must refuse non-write-back
   regions as Linux `arch_validate_flags` refuses non-RAM VMAs.
 - Large x86_64 leaves carry their PAT bit at 12 (`protval_4k_2_large`);
@@ -2085,9 +2236,30 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   uncharges that cgroup. A frame on a buddy free list never carries a record.
   Page migration moves the record to the destination
   (`transfer_frame_memcg`, Linux `mem_cgroup_migrate`); migration destinations
-  are not charged themselves. A refused user charge queues a memcg OOM for the
-  OOM reaper and returns `ReservePressure`; a copy-on-write break is
-  force-charged.
+  are not charged themselves. A refused user charge leaves a request for
+  memory-cgroup reclaim (`memory/src/memcg.rs`) and returns `ReservePressure`;
+  a copy-on-write break is force-charged.
+- Memory-cgroup reclaim runs with no lock held: in the kswapd of the node, which
+  works off a node's requests side by side (`memcg::take_requests`) before it
+  completes the ticket of the refused charge, or in a task that writes a limit
+  (`memcg::ReclaimRounds`). It takes only pages whose recorded cgroup is the one
+  being reclaimed or below it: private anonymous pages through swap, clean
+  unmapped page cache through `memcg::register_file_reclaimer`. The memcg OOM is
+  queued only after several rounds in a row, some milliseconds apart, freed
+  nothing, and does nothing when there is room by then. The last of these rounds
+  also takes pages in active use, and those of processes that left the cgroup.
+  A fault retries at a cgroup's limit (`ReclaimTicket::memcg`) until there is
+  room or its task is killed; `reclaim::retry_at_limit` does the same for pages
+  that the kernel brings in without a fault. Such a wait asks the kswapd for a
+  cycle without a page target, so that it costs other cgroups nothing. A cgroup refused a page-cache page first drops
+  clean page cache of its own, without waiting, and is charged again.
+- Every used swap slot records the memory cgroup charged for it (Linux
+  `swap_cgroup`). The charge is made before the slot is allocated, against the
+  cgroup the frame is charged to, and given back by the one place that frees a
+  slot, `release_slots`; moving a page to another area moves the record. A page
+  read back is charged to the recorded cgroup, or to the current task's when
+  that one is offline. Pages read ahead with it stay swapped out when there is no
+  room for them.
 - Runtime memory online is transactional: overlapping/unmapped ranges are
   rejected before donation, and allocator metadata may not grow while the
   frame lock is held. The free-state words for the new range are installed
@@ -2733,12 +2905,17 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   any frame is freed; page-in republishes Region ownership before retiring
   slots. A fault on `Evicting` (its swap entry may be committed with the
   write still pending, so its slot is unreadable) or `Loading` neither reads
-  a slot nor maps a page: it returns for a retry until the batch publishes
-  or restores the leaf. A fault on `Swapped`
+  a slot nor maps a page: it waits until the batch publishes or restores the
+  leaf, and fails with `InSwap` where it may not sleep and the batch does not
+  finish soon. A fault on `Swapped`
   collects consecutive leaves ahead of the fault for one vector read/PTE
   commit. Teardown atomically clears all stable swap leaves and discards their
-  slots as one backend batch. Shared, COW, file-backed, and locked pages are
-  ineligible until reverse-map/slot-sharing semantics are defined.
+  slots as one backend batch. Fork gives the child a reference to each slot.
+  Shared, file-backed and locked pages, and pages another address space still
+  shares copy-on-write, stay resident.
+- A COW break removes a leaf that still maps the shared frame, and retires its
+  translations, before it drops this owner's reference (`ptep_clear_flush`);
+  `remap_page` or a fault then installs the private copy.
 
 - **Soft-dirty tracking takes write access and nothing else.**
   `clear_refs(SoftDirty)` (x86_64 only, Linux `CONFIG_MEM_SOFT_DIRTY`) first

@@ -175,6 +175,10 @@ fn probe_one(path: &str) -> Option<()> {
         kind: crate::registry::UartFamily::Uart8250,
         virt: None,
     });
+    crate::serdev::controller_add(
+        crate::uart_8250::UartBase::Mmio(PhysAddr::new(base)),
+        crate::serdev::ControllerNode::Acpi(path.to_string()),
+    );
 
     Some(())
 }

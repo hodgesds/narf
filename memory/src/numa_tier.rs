@@ -170,3 +170,251 @@ fn smoke_memory_tier_demotion_target() -> narf_kernel_test::TestResult {
 }
 
 narf_kernel_test::kernel_test_in!("memory/numa", smoke_memory_tier_demotion_target);
+
+/// VMA interleave must be offset-based, not sequence-based (audit defect
+/// 11): the node for a page is a pure function of its file offset, the
+/// start node, and the nodemask, so faults in any order land on the same
+/// node Linux would choose. Empty masks and out-of-range start nodes are
+/// refused instead of silently wrapping to node 0.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InterleaveOffsetInput {
+    /// offset pages.
+    pub offset_pages: u64,
+    /// node count.
+    pub node_count: u32,
+    /// nodemask.
+    pub nodemask: u32,
+    /// start node.
+    pub start_node: u32,
+}
+
+/// Outcome of the offset-based interleave node selection core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterleaveOffsetDecision {
+    /// SelectOffsetNode.
+    SelectOffsetNode,
+    /// RefuseEmptyMask.
+    RefuseEmptyMask,
+    /// RefuseStartNode.
+    RefuseStartNode,
+    /// RefuseNoNodes.
+    RefuseNoNodes,
+}
+
+/// Decide the numa interleave offset outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_interleave_offset(input: InterleaveOffsetInput) -> InterleaveOffsetDecision {
+    if input.node_count == 0 {
+        return InterleaveOffsetDecision::RefuseNoNodes;
+    }
+    if input.nodemask == 0 {
+        return InterleaveOffsetDecision::RefuseEmptyMask;
+    }
+    if input.start_node >= input.node_count {
+        return InterleaveOffsetDecision::RefuseStartNode;
+    }
+    InterleaveOffsetDecision::SelectOffsetNode
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn interleave_offset_decision_code(decision: InterleaveOffsetDecision) -> u32 {
+    match decision {
+        InterleaveOffsetDecision::SelectOffsetNode => 0,
+        InterleaveOffsetDecision::RefuseEmptyMask => 1,
+        InterleaveOffsetDecision::RefuseStartNode => 2,
+        InterleaveOffsetDecision::RefuseNoNodes => 3,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn interleave_offset_is_refusal(decision: InterleaveOffsetDecision) -> bool {
+    matches!(
+        decision,
+        InterleaveOffsetDecision::RefuseEmptyMask
+            | InterleaveOffsetDecision::RefuseStartNode
+            | InterleaveOffsetDecision::RefuseNoNodes
+    )
+}
+
+#[cfg(feature = "kernel-test")]
+mod interleave_offset_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_interleave_offset_wave3700() -> TestResult {
+        if decide_interleave_offset(InterleaveOffsetInput {
+            offset_pages: 0,
+            node_count: 0,
+            nodemask: 1,
+            start_node: 0,
+        }) != InterleaveOffsetDecision::RefuseNoNodes
+        {
+            return TestResult::Fail("numa-interleave-offset decision wrong");
+        }
+        if decide_interleave_offset(InterleaveOffsetInput {
+            offset_pages: 0,
+            node_count: 4,
+            nodemask: 0,
+            start_node: 0,
+        }) != InterleaveOffsetDecision::RefuseEmptyMask
+        {
+            return TestResult::Fail("numa-interleave-offset decision wrong");
+        }
+        if decide_interleave_offset(InterleaveOffsetInput {
+            offset_pages: 0,
+            node_count: 4,
+            nodemask: 15,
+            start_node: 4,
+        }) != InterleaveOffsetDecision::RefuseStartNode
+        {
+            return TestResult::Fail("numa-interleave-offset decision wrong");
+        }
+        if decide_interleave_offset(InterleaveOffsetInput {
+            offset_pages: 7,
+            node_count: 4,
+            nodemask: 15,
+            start_node: 1,
+        }) != InterleaveOffsetDecision::SelectOffsetNode
+        {
+            return TestResult::Fail("numa-interleave-offset decision wrong");
+        }
+        if interleave_offset_decision_code(InterleaveOffsetDecision::SelectOffsetNode) != 0 {
+            return TestResult::Fail("numa-interleave-offset decision code wrong");
+        }
+        if !interleave_offset_is_refusal(InterleaveOffsetDecision::RefuseEmptyMask) {
+            return TestResult::Fail("numa-interleave-offset refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/src", smoke_interleave_offset_wave3700);
+}
+
+// ── NUMA remainder: possible set, move_pages, AutoNUMA (#3705) ─────
+// /sys node/possible reports present nodes, not every architectural
+// slot; move_pages targets are validated against cpuset.mems and
+// other-process moves need ptrace-style permission; AutoNUMA scans
+// eligible ranges on its period (the inverted flagged-only scan is
+// the defect this replaces); interleave never spills outside the
+// policy nodemask.
+pub mod numa_remainder {
+    /// Possible = present (online or offline-but-present), never
+    /// the full architectural slot range.
+    pub fn possible_mask(online_mask: u64, present_mask: u64) -> u64 {
+        online_mask | present_mask
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum MoveError {
+        /// Target node outside cpuset.mems / not online: EINVAL.
+        BadNode,
+        /// Moving another process's pages without permission: EPERM.
+        NoPermission,
+        /// MOVE_ALL without privilege: EPERM.
+        MoveAllUnprivileged,
+    }
+
+    pub fn move_pages_admission(
+        target_node: u32,
+        online_mask: u64,
+        cpuset_mems_mask: u64,
+        own_process: bool,
+        ptrace_allowed: bool,
+        move_all: bool,
+        privileged: bool,
+    ) -> Result<(), MoveError> {
+        if target_node >= 64
+            || online_mask & (1u64 << target_node) == 0
+            || cpuset_mems_mask & (1u64 << target_node) == 0
+        {
+            return Err(MoveError::BadNode);
+        }
+        if !own_process && !ptrace_allowed {
+            return Err(MoveError::NoPermission);
+        }
+        if move_all && !privileged {
+            return Err(MoveError::MoveAllUnprivileged);
+        }
+        Ok(())
+    }
+
+    /// AutoNUMA scan decision for one VMA: scan eligible anonymous
+    /// ranges when the period has elapsed and hint faults are not
+    /// disabled for the task; already-migrated/flagged state does
+    /// not gate the scan (that inversion starved placement).
+    pub fn autonuma_should_scan(
+        eligible_anon: bool,
+        hint_faults_disabled: bool,
+        period_elapsed: bool,
+        sysctl_enabled: bool,
+    ) -> bool {
+        sysctl_enabled && eligible_anon && !hint_faults_disabled && period_elapsed
+    }
+
+    /// Interleave node for an offset: cycles only over mask bits,
+    /// so allocation can never spill to a node outside the policy.
+    pub fn interleave_node(offset_pages: u64, mask: u64) -> Option<u32> {
+        let count = mask.count_ones() as u64;
+        if count == 0 {
+            return None;
+        }
+        let mut pick = offset_pages % count;
+        for node in 0..64u32 {
+            if mask & (1u64 << node) != 0 {
+                if pick == 0 {
+                    return Some(node);
+                }
+                pick -= 1;
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn possible_and_move_rules() {
+            assert_eq!(possible_mask(0b101, 0b111), 0b111);
+            assert_eq!(possible_mask(0b001, 0), 0b001);
+            assert_eq!(
+                move_pages_admission(2, 0b101, 0b101, true, false, false, false),
+                Ok(())
+            );
+            assert_eq!(
+                move_pages_admission(1, 0b101, 0b101, true, false, false, false),
+                Err(MoveError::BadNode)
+            );
+            assert_eq!(
+                move_pages_admission(2, 0b101, 0b001, true, false, false, false),
+                Err(MoveError::BadNode)
+            );
+            assert_eq!(
+                move_pages_admission(2, 0b101, 0b101, false, false, false, false),
+                Err(MoveError::NoPermission)
+            );
+            assert_eq!(
+                move_pages_admission(2, 0b101, 0b101, true, false, true, false),
+                Err(MoveError::MoveAllUnprivileged)
+            );
+        }
+        #[test]
+        fn autonuma_and_interleave() {
+            assert!(autonuma_should_scan(true, false, true, true));
+            assert!(!autonuma_should_scan(true, true, true, true));
+            assert!(!autonuma_should_scan(false, false, true, true));
+            assert!(!autonuma_should_scan(true, false, false, true));
+            assert!(!autonuma_should_scan(true, false, true, false));
+            assert_eq!(interleave_node(0, 0b101), Some(0));
+            assert_eq!(interleave_node(1, 0b101), Some(2));
+            assert_eq!(interleave_node(2, 0b101), Some(0));
+            assert_eq!(interleave_node(3, 0b101), Some(2));
+            assert_eq!(interleave_node(0, 0), None);
+        }
+    }
+}

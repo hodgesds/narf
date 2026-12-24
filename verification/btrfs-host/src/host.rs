@@ -28,6 +28,20 @@ static __text_start: u8 = 0;
 static __build_id_note_start: u8 = 0;
 #[no_mangle]
 static __build_id_note_end: u8 = 0;
+// Inert kallsyms/probes anchors (observability/tracing declare them):
+// every binary linking `narf_filesystem` references them. On the host
+// the reservations are empty, so `kallsyms::table()` fails closed.
+// Same as `verification/ext4-host/src/host.rs`.
+#[no_mangle]
+static _text: u8 = 0;
+#[no_mangle]
+static __kallsyms_start: u8 = 0;
+#[no_mangle]
+static __kallsyms_end: u8 = 0;
+#[no_mangle]
+static __narf_probes_start: u8 = 0;
+#[no_mangle]
+static __narf_probes_end: u8 = 0;
 
 /// Inert NUMA topology (one node), as `frame/src/bare_main.rs` reports when
 /// ACPI has no SRAT.

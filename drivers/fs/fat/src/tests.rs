@@ -10,7 +10,7 @@
 use alloc::string::String;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-use super::bpb::Bpb;
+use super::bpb::{Bpb, Fat32ExtBpb};
 use super::dir::calculate_checksum;
 use super::fat::{parse_entry, write_entry, FatEntry};
 use super::FatVersion;
@@ -194,6 +194,82 @@ kernel_test_in!(
 kernel_test_in!("drivers/fs/fat", smoke_fat_sfn_reassemble_round_trip);
 kernel_test_in!("drivers/fs/fat", smoke_fat_entry_codec_round_trip_fat32);
 kernel_test_in!("drivers/fs/fat", smoke_fat_entry_codec_fat12_packed);
+
+fn smoke_fat_ext_flags_active_fat() -> TestResult {
+    let ext = |ext_flags: u16| Fat32ExtBpb {
+        fat_sz_32: 100,
+        ext_flags,
+        fs_ver: 0,
+        root_clus: 2,
+        fs_info: 1,
+        bk_boot_sec: 6,
+        reserved: [0; 12],
+        drv_num: 0x80,
+        reserved1: 0,
+        boot_sig: 0x29,
+        vol_id: 0,
+        vol_lab: [b' '; 11],
+        fil_sys_type: *b"FAT32   ",
+    };
+    // Mirroring on: active field ignored, primary + mirror all.
+    if ext(0x0001).mirroring_disabled() || ext(0x0001).active_fat(2).is_some() {
+        return TestResult::Fail("fat mirroring-on ext_flags misread");
+    }
+    // Mirroring off, active = second copy of two.
+    if !ext(0x0081).mirroring_disabled() || ext(0x0081).active_fat(2) != Some(1) {
+        return TestResult::Fail("fat active-FAT index misread");
+    }
+    // Mirroring off naming a copy the volume does not have:
+    // corrupt geometry mount refuses, never a primary fallback.
+    if ext(0x0082).active_fat(2).is_some() || ext(0x0080).active_fat(0).is_some() {
+        return TestResult::Fail("fat out-of-range active FAT accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/fat", smoke_fat_ext_flags_active_fat);
+
+fn smoke_fat_volume_state_entry1() -> TestResult {
+    use super::fat::VolumeState;
+    // FAT32 FAT[1]: EOC + clean + no-error is the formatted
+    // value 0x0FFF_FFFF (reserved nibble aside).
+    let clean = VolumeState::from_entry1(FatVersion::Fat32, 0x0FFF_FFFF);
+    if clean
+        != Some(VolumeState {
+            clean_shutdown: true,
+            hard_error: false,
+        })
+    {
+        return TestResult::Fail("fat32 clean volume state misread");
+    }
+    // Dirty + hard error: both state bits clear.
+    let dirty = VolumeState::from_entry1(FatVersion::Fat32, 0x0FFF_FFFF & !(0b11 << 26));
+    if dirty
+        != Some(VolumeState {
+            clean_shutdown: false,
+            hard_error: true,
+        })
+    {
+        return TestResult::Fail("fat32 dirty/error volume state misread");
+    }
+    // FAT16 bits 15/14; apply preserves EOC and other bits.
+    let state = VolumeState {
+        clean_shutdown: false,
+        hard_error: false,
+    };
+    if state.apply_to_entry1(FatVersion::Fat16, 0xFFFF) != Some(0x7FFF)
+        || VolumeState::from_entry1(FatVersion::Fat16, 0x7FFF) != Some(state)
+    {
+        return TestResult::Fail("fat16 volume state apply/decode wrong");
+    }
+    // FAT12 carries no state bits.
+    if VolumeState::from_entry1(FatVersion::Fat12, 0xFFF).is_some()
+        || state.apply_to_entry1(FatVersion::Fat12, 0xFFF).is_some()
+    {
+        return TestResult::Fail("fat12 volume state invented");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/fat", smoke_fat_volume_state_entry1);
 
 /// FAT12 parity is the CLUSTER's (`fs/fat/fatent.c::fat12_ent_get` tests
 /// `entry & 1`), while the codec is handed an offset inside whichever FAT
@@ -969,6 +1045,84 @@ kernel_test_in!(
     smoke_fat_rename_open_node_stamps_own_entry
 );
 
+fn smoke_fat_rename_replaces_destination() -> TestResult {
+    // #3687: rename onto an existing destination refused with Busy,
+    // so `mv` onto an existing FAT file always failed. Linux
+    // rename(2) replaces: file onto file, directory onto empty
+    // directory; file onto directory is EISDIR, directory onto file
+    // ENOTDIR, and renaming a name onto itself succeeds untouched.
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::FatVolume;
+
+    let img = build_fat12_image(256, &[]);
+    let device = RamBlockDevice::from_image(512, img);
+    let volume = match poll_once(FatVolume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let root = volume.root();
+
+    let node_a = match poll_once(root.create("A.TXT")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("create A.TXT failed"),
+    };
+    if !matches!(poll_once(node_a.write(0, b"new content")), Some(Ok(11))) {
+        return TestResult::Fail("seed write through A failed");
+    }
+    let node_b = match poll_once(root.create("B.TXT")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("create B.TXT failed"),
+    };
+    if !matches!(poll_once(node_b.write(0, b"old")), Some(Ok(3))) {
+        return TestResult::Fail("seed write through B failed");
+    }
+
+    // File onto file replaces; the old name is gone.
+    if !matches!(poll_once(root.rename("A.TXT", "B.TXT")), Some(Ok(()))) {
+        return TestResult::Fail("rename A.TXT onto existing B.TXT failed");
+    }
+    if poll_once(root.lookup_async("A.TXT")).is_some_and(|r| r.is_ok()) {
+        return TestResult::Fail("A.TXT still resolves after rename-replace");
+    }
+    let fresh_b = match poll_once(root.lookup_async("B.TXT")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("lookup B.TXT after replace failed"),
+    };
+    let mut buf = [0u8; 11];
+    match poll_once(fresh_b.read(0, &mut buf)) {
+        Some(Ok(11)) if &buf == b"new content" => {}
+        _ => return TestResult::Fail("B.TXT does not carry the replacing file's content"),
+    }
+
+    // Renaming a name onto itself succeeds and changes nothing.
+    if !matches!(poll_once(root.rename("B.TXT", "b.txt")), Some(Ok(()))) {
+        return TestResult::Fail("rename onto itself failed");
+    }
+
+    // File onto directory is refused; directory onto empty directory
+    // replaces.
+    if poll_once(root.mkdir("DIR1")).is_none_or(|r| r.is_err()) {
+        return TestResult::Fail("mkdir DIR1 failed");
+    }
+    if poll_once(root.mkdir("DIR2")).is_none_or(|r| r.is_err()) {
+        return TestResult::Fail("mkdir DIR2 failed");
+    }
+    if !matches!(
+        poll_once(root.rename("B.TXT", "DIR1")),
+        Some(Err(narf_filesystem::FsError::IsADirectory))
+    ) {
+        return TestResult::Fail("rename file onto directory was not EISDIR");
+    }
+    if !matches!(poll_once(root.rename("DIR1", "DIR2")), Some(Ok(()))) {
+        return TestResult::Fail("rename directory onto empty directory failed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/fat", smoke_fat_rename_replaces_destination);
+
 // ── Timestamps ──────────────────────────────────────────────────────
 //
 // Linux `fat_fill_inode` (vfat): mtime = ctime = `fat_time_fat2unix`
@@ -1616,6 +1770,13 @@ fn smoke_fat_mmap_identity_slot_reuse_after_rename() -> TestResult {
     };
     if b.mmap_backing_identity() == id_a {
         return TestResult::Fail("renamed file kept its old slot identity on fresh lookup");
+    }
+    // The inode key names the file, not the slot.
+    if a.inode_key() != b.inode_key() {
+        return TestResult::Fail("a rename gave the file another inode key");
+    }
+    if c.inode_key() == b.inode_key() {
+        return TestResult::Fail("the new tenant of a slot has the old one's inode key");
     }
     TestResult::Pass
 }

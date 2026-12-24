@@ -47,3 +47,136 @@ pub fn map_data_role(pd: PdDataRole) -> DataRole {
         PdDataRole::Ufp => DataRole::Device,
     }
 }
+
+/// PD revision negotiation in tenths (20, 30, 31): an unknown partner
+/// revision falls back to 2.0 as Linux does, structured VDMs require a
+/// negotiated 3.0-or-better link, and the negotiated revision is the lower
+/// of the two ends. Cable revision does not raise the port-to-port
+/// revision.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PdRevisionInput {
+    /// local rev x10.
+    pub local_rev_x10: u32,
+    /// partner rev x10.
+    pub partner_rev_x10: u32,
+    /// cable rev x10.
+    pub cable_rev_x10: u32,
+    /// structured vdm.
+    pub structured_vdm: bool,
+}
+
+/// Outcome of the revision negotiation decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PdRevisionDecision {
+    /// UseRev20.
+    UseRev20,
+    /// UseRev30.
+    UseRev30,
+    /// UseRev31.
+    UseRev31,
+    /// RefuseVdmNeedsRev3.
+    RefuseVdmNeedsRev3,
+    /// RefuseLocalRev.
+    RefuseLocalRev,
+}
+
+/// Decide the pd revision outcome. Rules are ordered: the first matching
+/// guard wins, so refusal and deferral states take precedence over the
+/// admitting outcome.
+#[allow(dead_code)]
+pub fn decide_pd_revision(input: PdRevisionInput) -> PdRevisionDecision {
+    if input.local_rev_x10 < 20 {
+        return PdRevisionDecision::RefuseLocalRev;
+    }
+    if input.structured_vdm && (input.local_rev_x10 < 30 || input.partner_rev_x10 < 30) {
+        return PdRevisionDecision::RefuseVdmNeedsRev3;
+    }
+    if input.local_rev_x10 >= 31 && input.partner_rev_x10 >= 31 {
+        return PdRevisionDecision::UseRev31;
+    }
+    if input.local_rev_x10 >= 30 && input.partner_rev_x10 >= 30 {
+        return PdRevisionDecision::UseRev30;
+    }
+    PdRevisionDecision::UseRev20
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn pd_revision_decision_code(decision: PdRevisionDecision) -> u32 {
+    match decision {
+        PdRevisionDecision::UseRev20 => 0,
+        PdRevisionDecision::UseRev30 => 1,
+        PdRevisionDecision::UseRev31 => 2,
+        PdRevisionDecision::RefuseVdmNeedsRev3 => 3,
+        PdRevisionDecision::RefuseLocalRev => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn pd_revision_is_refusal(decision: PdRevisionDecision) -> bool {
+    matches!(
+        decision,
+        PdRevisionDecision::RefuseVdmNeedsRev3 | PdRevisionDecision::RefuseLocalRev
+    )
+}
+
+#[cfg(test)]
+mod pd_revision_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn pd_revision_decision_table() {
+        assert_eq!(
+            decide_pd_revision(PdRevisionInput {
+                local_rev_x10: 10,
+                partner_rev_x10: 30,
+                cable_rev_x10: 30,
+                structured_vdm: false
+            }),
+            PdRevisionDecision::RefuseLocalRev
+        );
+        assert_eq!(
+            decide_pd_revision(PdRevisionInput {
+                local_rev_x10: 30,
+                partner_rev_x10: 20,
+                cable_rev_x10: 30,
+                structured_vdm: true
+            }),
+            PdRevisionDecision::RefuseVdmNeedsRev3
+        );
+        assert_eq!(
+            decide_pd_revision(PdRevisionInput {
+                local_rev_x10: 31,
+                partner_rev_x10: 31,
+                cable_rev_x10: 20,
+                structured_vdm: true
+            }),
+            PdRevisionDecision::UseRev31
+        );
+        assert_eq!(
+            decide_pd_revision(PdRevisionInput {
+                local_rev_x10: 31,
+                partner_rev_x10: 30,
+                cable_rev_x10: 31,
+                structured_vdm: false
+            }),
+            PdRevisionDecision::UseRev30
+        );
+        assert_eq!(
+            decide_pd_revision(PdRevisionInput {
+                local_rev_x10: 30,
+                partner_rev_x10: 0,
+                cable_rev_x10: 30,
+                structured_vdm: false
+            }),
+            PdRevisionDecision::UseRev20
+        );
+        assert_eq!(pd_revision_decision_code(PdRevisionDecision::UseRev20), 0);
+        assert!(pd_revision_is_refusal(
+            PdRevisionDecision::RefuseVdmNeedsRev3
+        ));
+    }
+}

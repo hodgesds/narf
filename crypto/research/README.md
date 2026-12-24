@@ -1,5 +1,14 @@
 # crypto — Research
 
+## Linux hardware-crypto parity ledger
+
+[`linux-hw-crypto-gaps.tsv`](./linux-hw-crypto-gaps.tsv) lists every
+hardware-crypto item Linux v7.3-rc4 carries (CPU-instruction paths, RNGs,
+offload engines, the crypto API's user interfaces, post-quantum) with
+NARF's status (`have` / `partial` / `missing` / `deferred` /
+`out-of-scope`), where it lives and which work item owns it. Update the
+row in the same change that moves an item.
+
 ## Primary sources
 
 ### Standards
@@ -15,7 +24,8 @@
 - **RFC 9381 — VRF** (for future attestation schemes).
 
 ### Post-quantum
-- **NIST FIPS 203 (ML-KEM)** and **FIPS 204 (ML-DSA)** — finalised 2024.
+- **NIST FIPS 203 (ML-KEM)**, **FIPS 204 (ML-DSA)** and **FIPS 205
+  (SLH-DSA)** — finalised 2024.
   <https://csrc.nist.gov/projects/post-quantum-cryptography/post-quantum-cryptography-standardization>
 
 ### Hardware

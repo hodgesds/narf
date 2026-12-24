@@ -1020,3 +1020,122 @@ mod tests {
         ucsi_publish_registers_typec_connector
     );
 }
+
+/// UCSI connector-status handling: a change indication for a connector that
+/// does not exist is refused, an empty change word is a no-op, and a change
+/// is only acknowledged back to the PPM when one is actually pending;
+/// otherwise it is recorded for the Type-C class surface without an ack
+/// write.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UcsiAckInput {
+    /// change bits.
+    pub change_bits: u32,
+    /// connector.
+    pub connector: u32,
+    /// connector count.
+    pub connector_count: u32,
+    /// ack pending.
+    pub ack_pending: bool,
+}
+
+/// Outcome of the connector-change acknowledgement decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UcsiAckDecision {
+    /// AckChange.
+    AckChange,
+    /// RecordOnly.
+    RecordOnly,
+    /// NoChange.
+    NoChange,
+    /// RefuseConnector.
+    RefuseConnector,
+}
+
+/// Decide the ucsi ack outcome. Rules are ordered: the first matching guard
+/// wins, so refusal and deferral states take precedence over the admitting
+/// outcome.
+#[allow(dead_code)]
+pub fn decide_ucsi_ack(input: UcsiAckInput) -> UcsiAckDecision {
+    if input.connector >= input.connector_count {
+        return UcsiAckDecision::RefuseConnector;
+    }
+    if input.change_bits == 0 {
+        return UcsiAckDecision::NoChange;
+    }
+    if !input.ack_pending {
+        return UcsiAckDecision::RecordOnly;
+    }
+    UcsiAckDecision::AckChange
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn ucsi_ack_decision_code(decision: UcsiAckDecision) -> u32 {
+    match decision {
+        UcsiAckDecision::AckChange => 0,
+        UcsiAckDecision::RecordOnly => 1,
+        UcsiAckDecision::NoChange => 2,
+        UcsiAckDecision::RefuseConnector => 3,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn ucsi_ack_is_refusal(decision: UcsiAckDecision) -> bool {
+    matches!(decision, UcsiAckDecision::RefuseConnector)
+}
+
+#[cfg(feature = "kernel-test")]
+mod ucsi_ack_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_ucsi_ack_wave3700() -> TestResult {
+        if decide_ucsi_ack(UcsiAckInput {
+            change_bits: 1,
+            connector: 2,
+            connector_count: 2,
+            ack_pending: true,
+        }) != UcsiAckDecision::RefuseConnector
+        {
+            return TestResult::Fail("ucsi-ack decision wrong");
+        }
+        if decide_ucsi_ack(UcsiAckInput {
+            change_bits: 0,
+            connector: 0,
+            connector_count: 2,
+            ack_pending: true,
+        }) != UcsiAckDecision::NoChange
+        {
+            return TestResult::Fail("ucsi-ack decision wrong");
+        }
+        if decide_ucsi_ack(UcsiAckInput {
+            change_bits: 4,
+            connector: 1,
+            connector_count: 2,
+            ack_pending: false,
+        }) != UcsiAckDecision::RecordOnly
+        {
+            return TestResult::Fail("ucsi-ack decision wrong");
+        }
+        if decide_ucsi_ack(UcsiAckInput {
+            change_bits: 4,
+            connector: 1,
+            connector_count: 2,
+            ack_pending: true,
+        }) != UcsiAckDecision::AckChange
+        {
+            return TestResult::Fail("ucsi-ack decision wrong");
+        }
+        if ucsi_ack_decision_code(UcsiAckDecision::AckChange) != 0 {
+            return TestResult::Fail("ucsi-ack decision code wrong");
+        }
+        if !ucsi_ack_is_refusal(UcsiAckDecision::RefuseConnector) {
+            return TestResult::Fail("ucsi-ack refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usbpd/src", smoke_ucsi_ack_wave3700);
+}

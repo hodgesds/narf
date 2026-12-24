@@ -144,6 +144,7 @@ fn smoke_ath10k_world_beacon_keeps_host_flags_overlap_and_unobserved_span_denied
         max_bandwidth_mhz: 10,
         max_power_dbm: 1,
         flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
     });
     let h = harness(4, Dialect::Tlv, false, Some(policy));
     let before = h.model(|m| m.sent.len());

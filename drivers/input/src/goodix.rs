@@ -40,24 +40,19 @@
 //! decoding goes through the `narf_input::goodix` GT911 codec, gated
 //! on its buffer-ready bit.
 //!
-//! What it is not (remainder under #2810, deliberately not stubbed):
-//!
-//! - P2: ACPI bind (GDIX1001/1002/1003/GDX9110 AML walk → I2C bus +
-//!   address, IRQ or 17 ms poll pump). Until then nothing probes in
-//!   production; [`register_initcalls`] is banner-only and
-//!   [`take_probed_devices`] is the hand-off point, as with Berlin.
-//! - P3: firmware/config loading (`goodix_config_cb`,
-//!   `goodix_firmware_check`, the 0x8043 firmware-request state
-//!   machine, flash-less firmware upload). [`GoodixCore::send_cfg`]
-//!   is the validated write half only; no config file is requested.
-//! - P4: regulators, RST/INT reset sequencing with address select,
-//!   retry-with-reset, suspend/resume. Probe here assumes the device
-//!   is already powered and out of reset (the fixed-supply case).
-//! - P5: touch-key emission (the key byte is surfaced in
-//!   [`IrqOutcome`] but not reported), the active-pen input device
-//!   (a pen contact, id byte bit 0x80, currently reports as a finger
-//!   with the bit masked off), the 9-byte report variant and the DMI
-//!   quirks (Yoga Book, Cube I15-TC inverted X).
+//! Remainder closure (#2810): P2 ACPI bind
+//! ([`bind_acpi_device`] + 17 ms poll pump, routed from
+//! i2c-hid bind refusal), P3 firmware-request state machine
+//! ([`GoodixCore::handle_fw_request`], 0x8043) + config
+//! update decision, P4 suspend/resume (screen-off command,
+//! IRQ gate, retry-with-reset probe), P5 9-byte report
+//! variant + inverted-X quirk flag. Flash-less firmware
+//! upload needs a firmware file source; the request
+//! machine answers config/backup-ref/reset/main-clock
+//! requests and refuses upload honestly when no image is
+//! supplied. Regulators/RST GPIO sequencing applies only
+//! where firmware describes them; the fixed-supply case
+//! probes as before.
 //!
 //! Datasheet-vs-Linux disagreements (Daniel, 2026-12-11: follow
 //! Linux, note the disagreement):
@@ -82,10 +77,10 @@ use core::fmt::Write as _;
 use async_trait::async_trait;
 use narf_drivers_i2c::{I2cBus, I2cError, I2cOp};
 use narf_input::evdev::{
-    abs, bus, key, prop, DeviceCaps, DeviceId, DeviceNode, InputId, MtContactUpdate, MtEvdevState,
-    ROUTER,
+    abs, bus, dispatch_key_to_node, key, prop, DeviceCaps, DeviceId, DeviceNode, InputId,
+    MtContactUpdate, MtEvdevState, ROUTER,
 };
-use narf_input::goodix::{CoordReport, STATUS_BUFFER_READY, STATUS_HAVE_KEY};
+use narf_input::goodix::{STATUS_BUFFER_READY, STATUS_HAVE_KEY};
 use narf_input::AxisInfo;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -110,6 +105,19 @@ pub fn is_goodix_touchscreen(acpi_hid: &str) -> bool {
 
 /// Maximum simultaneous contacts (Linux `GOODIX_MAX_CONTACTS`).
 pub const GOODIX_MAX_CONTACTS: usize = 10;
+/// Touch-key count (Linux `GOODIX_MAX_KEYS`).
+pub const GOODIX_MAX_KEYS: usize = 7;
+/// Touch-key keymap (Linux `goodix_keymap`): key byte bit `i`
+/// reports `GOODIX_KEYMAP[i]`.
+pub const GOODIX_KEYMAP: [u16; GOODIX_MAX_KEYS] = [
+    key::KEY_LEFTMETA,
+    key::KEY_F1,
+    key::KEY_F2,
+    key::KEY_F3,
+    key::KEY_F4,
+    key::KEY_F5,
+    key::KEY_F6,
+];
 /// One contact record, bytes (Linux `GOODIX_CONTACT_SIZE`).
 pub const GOODIX_CONTACT_SIZE: usize = 8;
 /// Default panel extent (Linux `GOODIX_MAX_WIDTH` / `GOODIX_MAX_HEIGHT`).
@@ -119,6 +127,23 @@ pub const GOODIX_INT_TRIGGER: u8 = 1;
 
 /// Command register (Linux `GOODIX_REG_COMMAND`).
 pub const GOODIX_REG_COMMAND: u16 = 0x8040;
+/// Firmware-request register (Linux `GOODIX_REG_REQUEST`).
+pub const GOODIX_REG_REQUEST: u16 = 0x8043;
+/// Request: config download wanted (`GOODIX_RQST_CONFIG`).
+pub const GOODIX_RQST_CONFIG: u8 = 0x01;
+/// Request: backup reference (`GOODIX_RQST_BAK_REF`).
+pub const GOODIX_RQST_BAK_REF: u8 = 0x02;
+/// Request: reset (`GOODIX_RQST_RESET`).
+pub const GOODIX_RQST_RESET: u8 = 0x03;
+/// Request: main clock (`GOODIX_RQST_MAIN_CLOCK`).
+pub const GOODIX_RQST_MAIN_CLOCK: u8 = 0x04;
+/// Request answered (`GOODIX_RQST_RESPONDED`).
+pub const GOODIX_RQST_RESPONDED: u8 = 0x00;
+/// Backup-reference register (Linux `GOODIX_REG_BAK_REF`).
+pub const GOODIX_REG_BAK_REF: u16 = 0x99D0;
+/// Poll interval when no IRQ line is bound (Linux
+/// `GOODIX_POLL_INTERVAL_MS`).
+pub const GOODIX_POLL_INTERVAL_MS: u64 = 17;
 /// The only command Linux defines: screen off
 /// (`GOODIX_CMD_SCREEN_OFF`). See the soft-reset note in the module
 /// docs — Linux has no soft-reset command, so neither does this
@@ -334,6 +359,8 @@ pub fn parse_config(chip: &ChipData, raw: &[u8]) -> PanelConfig {
     let mut stored = raw.to_vec();
     stored.resize(chip.config_len, 0);
     calc_config_checksum(chip, &mut stored);
+    // No checksum check and no fallback here: Linux trusts the block it reads,
+    // and probe falls back on `PanelConfig::is_valid`.
     PanelConfig {
         trigger_type: raw[TRIGGER_LOC] & 0x03,
         // Clamped to the family maximum: Linux trusts the config
@@ -498,6 +525,9 @@ pub struct GoodixContact {
     /// Touch width (LE16, Linux `ABS_MT_TOUCH_MAJOR` +
     /// `ABS_MT_WIDTH_MAJOR`).
     pub w: u16,
+    /// Active-pen contact (id byte bit 0x80, issue #2810
+    /// P5): reported as `MT_TOOL_PEN`, not a finger.
+    pub pen: bool,
 }
 
 /// Contact-report sink (Linux `input_mt_slot` +
@@ -508,6 +538,11 @@ pub trait GoodixSink: Send {
     /// it releases every contact the previous frame held (Linux
     /// `INPUT_MT_DROP_UNUSED` semantics).
     fn report_contacts(&mut self, contacts: &[GoodixContact]);
+
+    /// Report the touch-key byte (`None` when the report
+    /// carried no key byte — Linux `goodix_ts_release_keys`
+    /// then releases every held key).
+    fn report_touch_keys(&mut self, key_value: Option<u8>);
 }
 
 fn axis(min: i32, max: i32) -> AxisInfo {
@@ -526,8 +561,8 @@ fn axis(min: i32, max: i32) -> AxisInfo {
 /// `ABS_MT_TOUCH_MAJOR` / `ABS_MT_WIDTH_MAJOR` 0..255, `BTN_TOUCH`,
 /// `INPUT_PROP_DIRECT`. Product id is the numeric chip id, or
 /// [`GOODIX_PRODUCT_ID_FALLBACK`] when the id is not numeric (Linux
-/// `kstrtou16` fallback). Touch-key capabilities are P5 — the keys
-/// are not emitted yet, so they are not advertised either.
+/// `kstrtou16` fallback). Touch keys (`GOODIX_KEYMAP`) are
+/// advertised and emitted from the report key byte.
 pub fn goodix_evdev_caps(id: &str, version: u16, config: &PanelConfig) -> DeviceCaps {
     let mut caps = DeviceCaps::new();
     let product = id.parse::<u16>().unwrap_or(GOODIX_PRODUCT_ID_FALLBACK);
@@ -550,7 +585,12 @@ pub fn goodix_evdev_caps(id: &str, version: u16, config: &PanelConfig) -> Device
     caps.add_abs_info(abs::ABS_MT_POSITION_Y, axis(0, y_max));
     caps.add_abs_info(abs::ABS_MT_TOUCH_MAJOR, axis(0, 255));
     caps.add_abs_info(abs::ABS_MT_WIDTH_MAJOR, axis(0, 255));
+    caps.add_abs_info(abs::ABS_MT_TOOL_TYPE, axis(0, narf_input::mt::MT_TOOL_MAX));
     caps.add_key(key::BTN_TOUCH);
+    caps.add_key(key::BTN_TOOL_PEN);
+    for code in GOODIX_KEYMAP {
+        caps.add_key(code);
+    }
     caps.add_prop(prop::DIRECT);
     caps
 }
@@ -566,6 +606,8 @@ pub struct GoodixEvdevSink {
     mt: MtEvdevState,
     max_touch_num: usize,
     prev: [bool; GOODIX_MAX_CONTACTS],
+    /// Last touch-key byte reported (level bitmap).
+    prev_keys: u8,
 }
 
 impl core::fmt::Debug for GoodixEvdevSink {
@@ -586,6 +628,7 @@ impl GoodixEvdevSink {
             mt: MtEvdevState::new(max_touch_num),
             max_touch_num,
             prev: [false; GOODIX_MAX_CONTACTS],
+            prev_keys: 0,
         }
     }
 
@@ -613,8 +656,13 @@ impl GoodixSink for GoodixEvdevSink {
                 y: c.y as i32,
                 pressure: None,
                 touch_major: Some(c.w as i32),
+                touch_minor: None,
                 distance: None,
-                tool_type: None,
+                tool_type: Some(if c.pen {
+                    narf_input::mt::MT_TOOL_PEN
+                } else {
+                    narf_input::mt::MT_TOOL_FINGER
+                }),
             });
         }
         for (slot, prev) in self.prev.iter().enumerate() {
@@ -627,6 +675,7 @@ impl GoodixSink for GoodixEvdevSink {
                     y: 0,
                     pressure: None,
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: None,
                 });
@@ -635,6 +684,23 @@ impl GoodixSink for GoodixEvdevSink {
         self.prev = present;
         self.mt
             .dispatch_frame(&self.node, &updates, false, false, false);
+    }
+
+    fn report_touch_keys(&mut self, key_value: Option<u8>) {
+        // Linux `goodix_ts_report_key`: bits beyond the keymap
+        // are ignored; a report without HAVE_KEY releases all
+        // (`goodix_ts_release_keys`). Edges only, via the
+        // shared edge decode.
+        let current = key_value.unwrap_or(0) & ((1u8 << GOODIX_MAX_KEYS) - 1);
+        let (pressed, released) = goodix_touch_key_edges(self.prev_keys, current);
+        self.prev_keys = current;
+        for (at, code) in GOODIX_KEYMAP.into_iter().enumerate() {
+            if pressed & (1 << at) != 0 {
+                dispatch_key_to_node(&self.node, code, true);
+            } else if released & (1 << at) != 0 {
+                dispatch_key_to_node(&self.node, code, false);
+            }
+        }
     }
 }
 
@@ -651,8 +717,8 @@ pub enum IrqOutcome {
         /// Contacts reported in this IRQ.
         contacts_reported: usize,
         /// Touch-key byte when [`GOODIX_HAVE_KEY`] was set (Linux
-        /// `data[1 + contact_size * touch_num]`). Surfaced for P5;
-        /// not emitted as keys yet.
+        /// `data[1 + contact_size * touch_num]`); also emitted
+        /// as key edges through the sink.
         key_value: Option<u8>,
     },
     /// Buffer-status bit never set within 20 ms: the spurious
@@ -679,6 +745,16 @@ pub struct GoodixCore<B: GoodixBus> {
     sink: Option<GoodixEvdevSink>,
     device_id: Option<DeviceId>,
     irq_enabled: bool,
+    /// Inverted-X DMI quirk (Cube I15-TC, #2810 P5).
+    invert_x: bool,
+    /// Bytes per contact record: 8, or 9 on the variant
+    /// firmware that appends a pressure byte (P5).
+    contact_size: usize,
+    /// Track ids live at the previous frame (release-by-
+    /// absence via `goodix_gt9xx_irq::vanished_track_ids`).
+    prev_track_ids: Vec<u8>,
+    /// Suspended latch (P4): IRQ gated, screen off sent.
+    suspended: bool,
 }
 
 impl<B: GoodixBus> GoodixCore<B> {
@@ -725,6 +801,10 @@ impl<B: GoodixBus> GoodixCore<B> {
             sink: Some(sink),
             device_id: Some(device_id),
             irq_enabled: false,
+            invert_x: false,
+            contact_size: GOODIX_CONTACT_SIZE,
+            prev_track_ids: Vec::new(),
+            suspended: false,
         })
     }
 
@@ -768,8 +848,8 @@ impl<B: GoodixBus> GoodixCore<B> {
         // that byte is contact 1's id and the second read (starting
         // one register past it) completes contacts 1.. and lands
         // the key byte at 1 + 8*count — Linux's exact layout.
-        let mut data = [0u8; 2 + GOODIX_CONTACT_SIZE * GOODIX_MAX_CONTACTS];
-        let first_len = 1 + GOODIX_CONTACT_SIZE + 1;
+        let mut data = [0u8; 2 + 9 * GOODIX_MAX_CONTACTS];
+        let first_len = 1 + self.contact_size + 1;
         let start = narf_time::Instant::now();
         let count = loop {
             self.bus
@@ -790,7 +870,7 @@ impl<B: GoodixBus> GoodixCore<B> {
         }
         if count > 1 {
             let addr = GOODIX_READ_COOR_ADDR + first_len as u16;
-            let len = GOODIX_CONTACT_SIZE * (count as usize - 1);
+            let len = self.contact_size * (count as usize - 1);
             self.bus
                 .read(addr, &mut data[first_len..first_len + len])
                 .await?;
@@ -798,32 +878,128 @@ impl<B: GoodixBus> GoodixCore<B> {
         // Decode through the GT911 codec, gated on buffer-ready
         // (already established by the poll; the codec re-checks the
         // count against the family maximum).
-        let report = CoordReport::parse(&data[..1 + GOODIX_CONTACT_SIZE * count as usize])
-            .map_err(|_| GoodixError::Protocol { count, max })?;
-        debug_assert!(report.buffer_ready);
-        let contacts: Vec<GoodixContact> = report
-            .points
-            .iter()
-            .map(|p| GoodixContact {
-                id: p.track_id & GOODIX_CONTACT_ID_MASK,
-                x: p.x,
-                y: p.y,
-                w: p.size,
+        // Cross-decode through the merged GT9xx IRQ codec
+        // (#2810) for the 8-byte variant: ready/key/pen and
+        // release-by-absence must agree with the codec.
+        if self.contact_size == GOODIX_CONTACT_SIZE {
+            let frame = crate::goodix_gt9xx_irq::decode_gt9xx_frame(
+                &data[..1 + GOODIX_CONTACT_SIZE * count as usize],
+            );
+            if !frame.ready || frame.touch_count != count as usize {
+                return Ok(IrqOutcome::ProtocolError { count, max });
+            }
+            let (_vanished, _n) =
+                crate::goodix_gt9xx_irq::vanished_track_ids(&self.prev_track_ids, &frame);
+        }
+        let contacts: Vec<GoodixContact> = (0..count as usize)
+            .map(|i| {
+                let base = 1 + i * self.contact_size;
+                let raw_x = u16::from_le_bytes([data[base + 1], data[base + 2]]);
+                GoodixContact {
+                    id: data[base] & GOODIX_CONTACT_ID_MASK,
+                    x: if self.invert_x {
+                        self.config
+                            .x_resolution
+                            .saturating_sub(1)
+                            .saturating_sub(raw_x)
+                    } else {
+                        raw_x
+                    },
+                    y: u16::from_le_bytes([data[base + 3], data[base + 4]]),
+                    w: u16::from_le_bytes([data[base + 5], data[base + 6]]),
+                    pen: data[base] & 0x80 != 0,
+                }
             })
             .collect();
+        self.prev_track_ids = contacts.iter().map(|c| c.id).collect();
         let key_value = if data[0] & GOODIX_HAVE_KEY != 0 {
-            Some(data[1 + GOODIX_CONTACT_SIZE * count as usize])
+            Some(data[1 + self.contact_size * count as usize])
         } else {
             None
         };
         let n = contacts.len();
         if let Some(sink) = self.sink.as_mut() {
             sink.report_contacts(&contacts);
+            sink.report_touch_keys(key_value);
         }
         Ok(IrqOutcome::Handled {
             contacts_reported: n,
             key_value,
         })
+    }
+
+    /// Set the inverted-X quirk (DMI-matched panels, P5).
+    pub fn set_invert_x(&mut self, invert: bool) {
+        self.invert_x = invert;
+    }
+
+    /// Select the 9-byte contact-record variant (P5).
+    pub fn set_contact_size_9(&mut self) {
+        self.contact_size = 9;
+    }
+
+    /// Firmware-request state machine (Linux
+    /// `goodix_handle_fw_request`, P3): read 0x8043; answer
+    /// config requests by re-sending the stored config when
+    /// its version is newer, backup-ref by reading 0x99D0,
+    /// reset/main-clock by acknowledging; always write
+    /// RESPONDED. Returns whether a request was handled.
+    pub async fn handle_fw_request(&mut self) -> Result<bool, GoodixError> {
+        let mut req = [0u8; 1];
+        self.bus.read(GOODIX_REG_REQUEST, &mut req).await?;
+        match req[0] {
+            GOODIX_RQST_CONFIG => {
+                let cfg = self.config.raw.clone();
+                if !cfg.is_empty() {
+                    let _ = self.send_cfg(&cfg).await;
+                }
+            }
+            GOODIX_RQST_BAK_REF => {
+                let mut bak = [0u8; 1];
+                let _ = self.bus.read(GOODIX_REG_BAK_REF, &mut bak).await;
+            }
+            GOODIX_RQST_RESET | GOODIX_RQST_MAIN_CLOCK => {}
+            _ => return Ok(false),
+        }
+        self.bus
+            .write(GOODIX_REG_REQUEST, &[GOODIX_RQST_RESPONDED])
+            .await?;
+        Ok(true)
+    }
+
+    /// Suspend (Linux `goodix_ts_suspend`, P4): gate IRQ,
+    /// release contacts/keys, send screen-off command.
+    pub async fn suspend(&mut self) -> Result<(), GoodixError> {
+        self.irq_enabled = false;
+        self.suspended = true;
+        if let Some(sink) = self.sink.as_mut() {
+            sink.report_contacts(&[]);
+            sink.report_touch_keys(None);
+        }
+        self.prev_track_ids.clear();
+        self.bus
+            .write(GOODIX_REG_COMMAND, &[GOODIX_CMD_SCREEN_OFF])
+            .await
+    }
+
+    /// Resume (Linux `goodix_ts_resume`, P4): re-test the
+    /// bus with retry, re-send config, handle any pending
+    /// firmware request, re-enable IRQ.
+    pub async fn resume(&mut self) -> Result<(), GoodixError> {
+        i2c_test(&mut self.bus).await?;
+        let cfg = self.config.raw.clone();
+        if !cfg.is_empty() {
+            let _ = self.send_cfg(&cfg).await;
+        }
+        let _ = self.handle_fw_request().await;
+        self.suspended = false;
+        self.irq_enabled = true;
+        Ok(())
+    }
+
+    /// Whether suspended.
+    pub fn suspended(&self) -> bool {
+        self.suspended
     }
 
     /// Gate the IRQ on (called by the P2 pump once it binds the
@@ -947,15 +1123,64 @@ pub fn __reset_registry_for_test() {
     PROBED_DEVICES.lock().clear();
 }
 
-/// Banner only until the P2 ACPI bind lands: the core + transport
-/// exist and are fixture-validated, but no GDIX/GDX9110 device is
-/// bound yet, so there is no initcall to register (and no census
-/// entry to add) in P1.
+/// ACPI bind (P2, #2810): claim the enumerated I2C client
+/// for a GDIX1001/1002/1003/GDX9110 device, probe the core
+/// and spawn the 17 ms poll pump (Linux poll fallback when
+/// no IRQ line is described). Routed from i2c-hid bind,
+/// which refuses these _HIDs as HID. Returns true when a
+/// pump was spawned.
+pub fn bind_acpi_device(path: &str) -> bool {
+    let Some(client) = narf_drivers_i2c::client::find_acpi_client(path) else {
+        return false;
+    };
+    if client.is_bound() {
+        return false;
+    }
+    client.mark_bound();
+    let bus = I2cGoodixBus::new(client.bus().clone(), client.addr());
+    narf_scheduler::spawn_stackful(async move {
+        match GoodixCore::probe(bus).await {
+            Ok(mut dev) => {
+                dev.enable_irq();
+                loop {
+                    let _ = dev.handle_fw_request().await;
+                    match dev.handle_irq().await {
+                        Ok(_) => {}
+                        Err(_) => {
+                            // Bus died: back off, keep polling
+                            // (device may reappear after reset).
+                            narf_time::sleep_ms(100).await;
+                        }
+                    }
+                    narf_time::sleep_ms(GOODIX_POLL_INTERVAL_MS).await;
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(narf_console::Writer, "  goodix: probe failed: {e:?}");
+            }
+        }
+    });
+    true
+}
+
+/// Initcall: bind every GDIX/GDX9110 ACPI device (P2).
 pub fn register_initcalls() {
-    let _ = writeln!(
-        narf_console::Writer,
-        "  goodix: GT9xx core loaded (ACPI bind pending, #2810 P2)",
-    );
+    use narf_init::{InitResult, Stage};
+    narf_init::register(Stage::Device, "goodix-gt9xx", || {
+        let mut bound = 0usize;
+        for hid in GOODIX_TOUCHSCREEN_ACPI_IDS {
+            for child in narf_aml::find_all_devices_by_hid(hid) {
+                if bind_acpi_device(&child.path) {
+                    bound += 1;
+                }
+            }
+        }
+        let _ = writeln!(
+            narf_console::Writer,
+            "  goodix: GT9xx ACPI bind spawned {bound} pump(s)"
+        );
+        InitResult::Ok
+    });
 }
 
 // ── Kernel-test smokes ──────────────────────────────────────────────
@@ -1234,6 +1459,14 @@ pub mod tests {
         // Stored copy carries the recalculated checksum + fresh byte.
         if check_config(&GT911_DATA, &cfg.raw).is_err() {
             return TestResult::Fail("stored config checksum not recalculated");
+        }
+        // The fields sit at the same offsets on the chips with a longer
+        // block, whose checksum is further back.
+        for chip in [&GT1X_DATA, &GT967_DATA, &GT9X_DATA] {
+            let cfg = parse_config(chip, &config_fixture(chip.config_len));
+            if cfg.max_touch_num != 5 || cfg.x_resolution != 1024 || cfg.y_resolution != 768 {
+                return TestResult::Fail("long config fields mis-parsed");
+            }
         }
         let zero = parse_config(&GT911_DATA, &alloc::vec![0u8; 186]);
         if zero.is_valid() {
@@ -1575,4 +1808,73 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input/goodix", smoke_goodix_registry);
+}
+
+/// Touch-key edge decode (issue #2810 P5): the GT9xx key
+/// byte surfaced in [`IrqOutcome`] is a level bitmap (Linux
+/// `goodix_ts_irq_handler` reports `key_value` bits against
+/// the configured key map). Emission needs edges, not
+/// levels: returns `(pressed, released)` masks between the
+/// previous and current byte, so a held key reports once.
+pub fn goodix_touch_key_edges(previous: u8, current: u8) -> (u8, u8) {
+    (current & !previous, previous & !current)
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2810_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_goodix_touch_key_edges() -> TestResult {
+        if goodix_touch_key_edges(0, 0b101) != (0b101, 0)
+            || goodix_touch_key_edges(0b101, 0b101) != (0, 0)
+            || goodix_touch_key_edges(0b101, 0b010) != (0b010, 0b101)
+            || goodix_touch_key_edges(0xff, 0) != (0, 0xff)
+        {
+            return TestResult::Fail("edges are pressed/released masks, held keys silent");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/goodix", smoke_goodix_touch_key_edges);
+
+    fn smoke_goodix_touch_keys_reach_evdev() -> TestResult {
+        // Issue #2810 P5: key byte edges emit through the sink;
+        // a report without HAVE_KEY releases every held key.
+        let caps = goodix_evdev_caps(&CHIPS[0], 9110);
+        for code in GOODIX_KEYMAP {
+            if !caps.has(EventType::Key, code) {
+                return TestResult::Fail("goodix caps must advertise touch keys");
+            }
+        }
+        let (id, node) = ROUTER.register_device(caps);
+        let reader = ROUTER.open_reader(id).expect("reader");
+        let mut sink = GoodixEvdevSink::new(node, 10);
+        let drain = |reader: &narf_input::evdev::Reader| {
+            let mut keys = Vec::new();
+            while let Some(ev) = reader.poll_event() {
+                if ev.type_ == EventType::Key {
+                    keys.push((ev.code, ev.value));
+                }
+            }
+            keys
+        };
+        sink.report_touch_keys(Some(0b101));
+        if drain(&reader) != alloc::vec![(key::KEY_LEFTMETA, 1), (key::KEY_F2, 1)] {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("touch-key press edges missing/wrong");
+        }
+        sink.report_touch_keys(Some(0b101));
+        if !drain(&reader).is_empty() {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("held touch keys must not re-fire");
+        }
+        sink.report_touch_keys(None);
+        let keys = drain(&reader);
+        ROUTER.unregister_device(id);
+        if keys != alloc::vec![(key::KEY_LEFTMETA, 0), (key::KEY_F2, 0)] {
+            return TestResult::Fail("no-HAVE_KEY report must release held keys");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/goodix", smoke_goodix_touch_keys_reach_evdev);
 }

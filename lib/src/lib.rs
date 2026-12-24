@@ -20,12 +20,21 @@ extern crate alloc;
 
 pub mod assert;
 pub mod bitmap;
+pub mod boundary;
 pub mod clockevent_scale;
 pub mod context;
 pub mod cpumask;
 pub mod cputime;
 pub mod crc32;
 pub mod crc32c;
+pub mod crc64;
+#[cfg(all(target_arch = "aarch64", not(test)))]
+mod crc_arm64;
+#[cfg_attr(not(any(test, target_arch = "aarch64")), allow(dead_code))]
+mod crc_fold;
+#[cfg(all(target_arch = "aarch64", not(test)))]
+mod crc_pmull_arm64;
+pub mod crc_t10dif;
 pub mod deferred_wake;
 pub mod directmap;
 pub mod errno;
@@ -41,5 +50,6 @@ pub mod smp;
 pub mod smp_call;
 pub mod sync;
 pub mod sysctl;
+pub mod zeroed;
 
 mod tests;

@@ -24,8 +24,8 @@
 //! `utf8`/`uni_xlate` (NARF decodes long names as UTF-16 → UTF-8
 //! unconditionally and has no NLS table set), `shortname=` (the 8.3 name is
 //! only ever a lookup fallback, never what readdir reports),
-//! `flush`/`discard`/`usefree`/`nfs=`/`dos1xfloppy`/`quiet`/`debug`/
-//! `errors=`, `check=`, `allow_utime=` (NARF's `utime` path does not consult
+//! `usefree`/`nfs=`/`dos1xfloppy`/`quiet`/`debug`/
+//! `check=`, `allow_utime=` (NARF's `utime` path does not consult
 //! it) and `sys_immutable`. Linux accepts each of them, so refusing them
 //! would break a legitimate mount line; applying them needs subsystems NARF
 //! does not have. `nocase` and `dots`/`nodots`/`dotsOK` belong to the msdos
@@ -33,6 +33,19 @@
 
 use narf_filesystem::fsopts::{self, Opt, OwnerOpts};
 use narf_filesystem::FsError;
+
+/// `errors=` policy (Linux `sbi->options.errors`): what a
+/// critical I/O error does to the volume.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ErrorsMode {
+    /// `errors=continue` (default): report and carry on.
+    #[default]
+    Continue,
+    /// `errors=panic`: panic on a critical I/O error.
+    Panic,
+    /// `errors=remount-ro`: poison the volume read-only.
+    RemountRo,
+}
 
 /// The parsed mount state a volume keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +61,19 @@ pub struct FatOpts {
     /// `tz=UTC` / `time_offset=`: seconds to ADD to an on-disk local time to
     /// get UTC (`fat_tz_offset`, negated minutes).
     pub tz_offset_secs: i64,
+    /// `flush`: sync the volume when a file is closed
+    /// (`sbi->options.flush`; Linux `fat_file_release` flushes the
+    /// inode's data and metadata on last close so removable media can
+    /// be pulled sooner). Acted on in `FatNode::flush`.
+    pub flush: bool,
+    /// `discard`: issue a device discard for freed clusters
+    /// (`sbi->options.discard`; Linux `fat_free_clusters` collects
+    /// the freed run and discards it so flash media can reclaim
+    /// the blocks). Acted on in `FatVolume::free_chain`.
+    pub discard: bool,
+    /// `errors=` critical-error policy; acted on in
+    /// `FatVolume::note_io_error`.
+    pub errors: ErrorsMode,
 }
 
 impl FatOpts {
@@ -58,6 +84,9 @@ impl FatOpts {
             showexec: false,
             rodir: false,
             tz_offset_secs: 0,
+            flush: false,
+            discard: false,
+            errors: ErrorsMode::Continue,
         }
     }
 
@@ -148,6 +177,18 @@ fn apply(opts: &mut FatOpts, opt: Opt<'_>) -> Result<(), FsError> {
             fsopts::flag_only(opt.value)?;
             opts.rodir = true;
         }
+        "flush" => {
+            fsopts::flag_only(opt.value)?;
+            opts.flush = true;
+        }
+        "discard" => {
+            fsopts::flag_only(opt.value)?;
+            opts.discard = true;
+        }
+        "nodiscard" => {
+            fsopts::flag_only(opt.value)?;
+            opts.discard = false;
+        }
         // `tz=UTC` pins the on-disk times to UTC, which is what NARF decodes
         // them as already (it keeps no kernel timezone).
         "tz" => fsopts::enum_value(opt.value, TZ)?,
@@ -168,14 +209,19 @@ fn apply(opts: &mut FatOpts, opt: Opt<'_>) -> Result<(), FsError> {
         }
         "iocharset" | "cvf_format" | "cvf_options" => fsopts::string_value(opt.value)?,
         "check" => fsopts::enum_value(opt.value, CHECK)?,
-        "errors" => fsopts::enum_value(opt.value, ERRORS)?,
+        "errors" => {
+            fsopts::enum_value(opt.value, ERRORS)?;
+            opts.errors = match opt.value {
+                Some("panic") => ErrorsMode::Panic,
+                Some("remount-ro") => ErrorsMode::RemountRo,
+                _ => ErrorsMode::Continue,
+            };
+        }
         "shortname" => fsopts::enum_value(opt.value, SHORTNAME)?,
         "conv" => fsopts::string_value(opt.value)?,
         // `fsparam_flag` / `fsparam_flag_no` / `fsparam_bool` shapes.
-        "usefree" | "nocase" | "quiet" | "debug" | "sys_immutable" | "flush" | "discard"
-        | "dos1xfloppy" | "uni_xlate" | "nonumtail" | "dots" | "nodots" => {
-            fsopts::flag_only(opt.value)?
-        }
+        "usefree" | "nocase" | "quiet" | "debug" | "sys_immutable" | "dos1xfloppy"
+        | "uni_xlate" | "nonumtail" | "dots" | "nodots" => fsopts::flag_only(opt.value)?,
         "utf8" | "dotsOK" => {
             if let Some(v) = opt.value {
                 if !BOOL.contains(&v) {
@@ -190,9 +236,8 @@ fn apply(opts: &mut FatOpts, opt: Opt<'_>) -> Result<(), FsError> {
                 }
             }
         }
-        // `fsparam_flag_no("discard")` also spells the negative form, and
         // `posix` is Linux's deprecated-but-accepted no-op.
-        "nodiscard" | "posix" => fsopts::flag_only(opt.value)?,
+        "posix" => fsopts::flag_only(opt.value)?,
         // `"%s: Unknown parameter '%s'"` — EINVAL.
         _ => return Err(FsError::InvalidData),
     }
@@ -229,6 +274,40 @@ fn smoke_fat_opts_accept_removable_media_lines() -> TestResult {
     // umask=077 is octal: 0777 & ~0077 = 0700.
     if opts.make_mode(false, false, false) != 0o700 || opts.make_mode(false, true, false) != 0o700 {
         return TestResult::Fail("umask= did not reach the mode");
+    }
+    // `flush` is acted on (sync on close), not just accepted (#3687).
+    match parse("flush", 0, 0, 0o022) {
+        Ok(o) if o.flush => {}
+        _ => return TestResult::Fail("flush did not reach the mount state"),
+    }
+    // `errors=` reaches the mount state (acted on in
+    // FatVolume::note_io_error, #3687); default is continue.
+    match parse("errors=remount-ro", 0, 0, 0o022) {
+        Ok(o) if o.errors == ErrorsMode::RemountRo => {}
+        _ => return TestResult::Fail("errors=remount-ro did not reach the mount state"),
+    }
+    match parse("errors=panic", 0, 0, 0o022) {
+        Ok(o) if o.errors == ErrorsMode::Panic => {}
+        _ => return TestResult::Fail("errors=panic did not reach the mount state"),
+    }
+    if FatOpts::defaults(0, 0, 0o022).errors != ErrorsMode::Continue {
+        return TestResult::Fail("errors must default to continue");
+    }
+    if FatOpts::defaults(0, 0, 0o022).flush {
+        return TestResult::Fail("flush must default off");
+    }
+    // `discard` is acted on (freed clusters discarded), and the
+    // negative form clears it again (#3687).
+    match parse("discard", 0, 0, 0o022) {
+        Ok(o) if o.discard => {}
+        _ => return TestResult::Fail("discard did not reach the mount state"),
+    }
+    match parse("discard,nodiscard", 0, 0, 0o022) {
+        Ok(o) if !o.discard => {}
+        _ => return TestResult::Fail("nodiscard must clear discard"),
+    }
+    if FatOpts::defaults(0, 0, 0o022).discard {
+        return TestResult::Fail("discard must default off");
     }
     TestResult::Pass
 }

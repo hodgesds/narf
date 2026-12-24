@@ -1,0 +1,39 @@
+# ledtrig-backlight — backlight LED trigger, loadable module only.
+#
+# Linux `drivers/leds/trigger/ledtrig-backlight.c`: the LED follows
+# the display backlight (`inverted`).
+# Module only: the `builtin` build registers nothing and carries the
+# pure level maths and its smokes.
+#
+#   * `builtin` (default): the level maths + smokes. Nothing is
+#     registered.
+#   * `module`: built to a relocatable `.ko` via
+#     `cargo narf build build-module --package narf-drivers-leds-backlight \
+#        --no-default-features --features module`. The only undefined
+#     symbols in the `.ko` are the C-ABI KSYMTAB exports.
+
+[package]
+name         = "narf-drivers-leds-backlight"
+description  = "backlight LED trigger (ledtrig-backlight) — loadable module only."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_leds_backlight"
+path = "src/lib.rs"
+
+[features]
+default = ["builtin"]
+builtin = ["dep:narf-kernel-test"]
+module = []
+kernel-test = ["dep:narf-kernel-test"]
+
+[dependencies]
+narf-driver-macros = { path = "../../../driver-macros" }
+narf-kernel-test = { path = "../../../verification/kernel-test", optional = true }
+
+[lints]
+workspace = true

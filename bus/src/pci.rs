@@ -65,6 +65,27 @@ pub enum PciError {
     BadOffset,
     /// A function disappeared or did not latch the required parked/D0 state.
     NotReady,
+    /// Bus mastering refused: identity DMA would run under
+    /// IOMMU translation inherited from the previous kernel
+    /// (#4268). Per-domain mode reprograms the units and
+    /// lifts the refusal; translated-by-default is #1286.
+    StaleTranslation,
+}
+
+/// Refuse a bus-master grant while inherited IOMMU
+/// translation is recorded (#4268): parking `BUS_MASTER` at
+/// enumeration is only half the contract if the first driver
+/// to probe re-enables mastering under tables pointing at
+/// the previous kernel's memory. Every bus path that sets
+/// `BUS_MASTER` — endpoint `set_command`, bridge forwarding,
+/// config restore — passes through here first. Memory/IO
+/// decode and INTx changes are not DMA and stay allowed, so
+/// a driver can still identify and reset the function.
+fn refuse_stale_mastering(bits: u16) -> Result<(), PciError> {
+    if bits & cmd::BUS_MASTER != 0 && narf_io::iommu::bus_mastering_refused() {
+        return Err(PciError::StaleTranslation);
+    }
+    Ok(())
 }
 
 impl From<narf_capabilities::CapError> for PciError {
@@ -133,6 +154,74 @@ pub fn write_config32(
     Ok(())
 }
 
+/// The configuration window for a naturally aligned access of `len` bytes
+/// at `offset`.
+fn cfg_field(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    offset: u16,
+    len: u64,
+) -> Result<PhysAddr, PciError> {
+    cap.check_live()?;
+    if u64::from(offset) % len != 0 || u64::from(offset) + len > CFG_WINDOW_BYTES {
+        return Err(PciError::BadOffset);
+    }
+    pcie_cfg_phys(device)
+}
+
+/// Read a byte of the device's config space, for a register that is defined
+/// as one: some functions decode the access width. Otherwise as
+/// [`read_config32`].
+pub fn read_config8(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    offset: u16,
+) -> Result<u8, PciError> {
+    let cfg = cfg_field(cap, device, offset, 1)?;
+    // SAFETY: this function's config window; `cfg_field` checked the offset.
+    Ok(unsafe { cfg_read8(cfg, u64::from(offset)) })
+}
+
+/// Read a word of the device's config space; see [`read_config8`].
+pub fn read_config16(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    offset: u16,
+) -> Result<u16, PciError> {
+    let cfg = cfg_field(cap, device, offset, 2)?;
+    // SAFETY: this function's config window; `cfg_field` checked the offset.
+    Ok(unsafe { cfg_read16(cfg, u64::from(offset)) })
+}
+
+/// Write a byte of the device's config space and leave its neighbours
+/// alone; otherwise as [`write_config32`].
+pub fn write_config8(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    offset: u16,
+    value: u8,
+) -> Result<(), PciError> {
+    let cfg = cfg_field(cap, device, offset, 1)?;
+    // SAFETY: this function's config window; `cfg_field` checked the
+    // offset, and the live Write cap proves authority over the device.
+    unsafe { cfg_write8(cfg, u64::from(offset), value) };
+    Ok(())
+}
+
+/// Write a word of the device's config space; see [`write_config8`].
+pub fn write_config16(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    offset: u16,
+    value: u16,
+) -> Result<(), PciError> {
+    let cfg = cfg_field(cap, device, offset, 2)?;
+    // SAFETY: this function's config window; `cfg_field` checked the
+    // offset, and the live Write cap proves authority over the device.
+    unsafe { cfg_write16(cfg, u64::from(offset), value) };
+    Ok(())
+}
+
 /// Size of one PCIe function's configuration window.
 pub const CFG_WINDOW_BYTES: u64 = 4096;
 
@@ -186,6 +275,7 @@ pub(crate) fn set_command_uncounted(device: &BusDevice, bits: u16) -> Result<u16
 }
 
 fn set_command_current(device: &BusDevice, bits: u16) -> Result<u16, PciError> {
+    refuse_stale_mastering(bits)?;
     let cfg = pcie_cfg_phys(device)?;
     // SAFETY: same window, inside the caller's current Write invocation.
     let old = unsafe { cfg_read16(cfg, COMMAND_OFFSET) };
@@ -285,6 +375,10 @@ pub fn enable_upstream_bridges(device: &BusDevice) -> usize {
 /// Resolve the complete path before any mutation, then enable root first.
 /// Memory-only endpoint setup must not grant bridge or endpoint mastering.
 fn enable_upstream_bridges_for(device: &BusDevice, bits: u16) -> Result<usize, PciError> {
+    // Bridge mastering forwards endpoint DMA/MSI upstream;
+    // granting it under stale translation is the same
+    // exposure as the endpoint grant (#4268).
+    refuse_stale_mastering(bits)?;
     let registered = crate::registry::devices();
     let mut path = alloc::vec::Vec::new();
     let mut current = *device;
@@ -375,6 +469,204 @@ pub fn clear_command(
     Ok(new)
 }
 
+/// Command image with inherited bus mastering parked: only
+/// `BUS_MASTER` clears. Memory/IO decode and INTx state are left
+/// exactly as firmware (or, after kexec, Linux) left them — decode
+/// is what lets the eventual driver read the device, and an
+/// INTx-only driver may never clear `INTX_DISABLE` itself, so
+/// parking must not set it.
+pub const fn parked_command(command: u16) -> u16 {
+    command & !cmd::BUS_MASTER
+}
+
+/// Park bus mastering inherited from the previous owner (#4158
+/// slice 2). On a firmware boot this is usually already clear; on
+/// the kexec path Linux quiesces its drivers, but a function it
+/// left mastering — or one no NARF driver ever probes — could
+/// otherwise DMA into RAM this kernel has already reused, for the
+/// whole window between enumeration and that driver's
+/// [`prepare_memory_probe`]. Clearing `BUS_MASTER` at enumeration
+/// closes the window for every enumerated function at once; the
+/// driver re-enables mastering only after it owns its DMA rings,
+/// which is the existing probe contract.
+///
+/// Returns whether mastering was actually parked (`false` = it
+/// was already clear, nothing written). An absent function
+/// (all-ones Command) is `NotReady` and is never written. This
+/// stops *new* DMA initiation; it is not proof that a transfer
+/// already in flight when the previous kernel handed off has
+/// drained — that remains the device reset in probe.
+pub fn park_inherited_mastering(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+) -> Result<bool, PciError> {
+    let command = read_command(cap, device)?;
+    if command == u16::MAX {
+        return Err(PciError::NotReady);
+    }
+    if command & cmd::BUS_MASTER == 0 {
+        return Ok(false);
+    }
+    clear_command(cap, device, cmd::BUS_MASTER)?;
+    if read_command(cap, device)? & cmd::BUS_MASTER != 0 {
+        return Err(PciError::NotReady);
+    }
+    Ok(true)
+}
+
+/// MSI Message Control bit 0: MSI Enable (PCIe spec \u00a77.7.1).
+const MSI_CONTROL_ENABLE: u16 = 1 << 0;
+/// MSI-X Message Control bit 14: Function Mask (PCIe spec \u00a77.7.2).
+const MSIX_CONTROL_MASK_ALL: u16 = 1 << 14;
+/// MSI-X Message Control bit 15: MSI-X Enable.
+const MSIX_CONTROL_ENABLE: u16 = 1 << 15;
+
+/// MSI Message Control with inherited delivery parked: only Enable
+/// clears. Multi-Message Enable / Capable and the 64-bit / masking
+/// capability bits are the function's own description and stay.
+pub const fn parked_msi_control(control: u16) -> u16 {
+    control & !MSI_CONTROL_ENABLE
+}
+
+/// MSI-X Message Control with inherited delivery parked: Function
+/// Mask set, Enable clear, table size untouched. The mask is what
+/// stops an entry the previous owner left unmasked from delivering
+/// if a driver flips Enable before programming the table.
+pub const fn parked_msix_control(control: u16) -> u16 {
+    (control | MSIX_CONTROL_MASK_ALL) & !MSIX_CONTROL_ENABLE
+}
+
+/// Park MSI / MSI-X delivery inherited from the previous owner
+/// (#4268, the IRQ half of #4158 slice 2). Config space survives a
+/// Linux kexec handoff: a function left with MSI Enable set holds a
+/// message address/data naming Linux's APIC/vector (or an
+/// interrupt-remapping entry Linux owned), and one left with MSI-X
+/// enabled may hold unmasked table entries with the same. Parking
+/// `BUS_MASTER` ([`park_inherited_mastering`]) stops delivery only
+/// while mastering stays off \u2014 the probing driver re-enables
+/// mastering for its DMA rings, and if that precedes reprogramming
+/// MSI(-X), or the driver never touches the MSI caps (INTx/polling),
+/// a pending interrupt fires as a DMA write to the inherited
+/// address/vector. Clearing both enables (and setting the MSI-X
+/// function mask) at enumeration and at probe closes that window;
+/// drivers re-enable only through `msi::enable` /
+/// `MsixTable::enable` after programming their own message/table.
+///
+/// Config-space only: no BAR or MSI-X table mapping is needed, so
+/// this runs before any driver maps the function. INTx state is
+/// deliberately untouched here \u2014 enumeration leaves it as handed
+/// off and [`prepare_memory_probe`] sets `INTX_DISABLE`. The
+/// inherited PCI PME enable parks with MSI/MSI-X: a function
+/// left with PME_Enable set can assert PME# for a wake event
+/// the previous owner armed, on a line this kernel has not
+/// routed; drivers re-enable it only through their own PM
+/// policy. PME_Status is preserved (written back as 0, the
+/// RW1C no-op), so parking does not erase the evidence.
+///
+/// Returns whether anything was actually parked. An absent function
+/// (all-ones Command) is `NotReady` and is never written; a function
+/// without MSI/MSI-X caps is `Ok(false)`.
+pub fn park_inherited_interrupts(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+) -> Result<bool, PciError> {
+    cap.check_live()?;
+    if read_command(cap, device)? == u16::MAX {
+        return Err(PciError::NotReady);
+    }
+    let cfg = pcie_cfg_phys(device)?;
+    let mut parked = false;
+    // SAFETY: `device` is a live PCIe function (Command read back
+    // above); the walker only does bounded aligned cfg reads.
+    // A cap-walk error other than "no cap list" must not read
+    // as "parked": NotPcie means this function was never
+    // inspected, and reporting success would leave inherited
+    // MSI delivery armed under a parked claim.
+    let msi = match unsafe { crate::pci_cap::find_cap(device, crate::pci_cap::id::MSI) } {
+        Ok(found) => found,
+        Err(crate::pci_cap::CapError::NoCapList) => None,
+        Err(crate::pci_cap::CapError::NotPcie) => return Err(PciError::NotPcie),
+    };
+    if let Some(off) = msi {
+        // SAFETY: cap offset + 2 is Message Control, inside the
+        // 256-byte standard config window at `cfg`.
+        let control = unsafe { cfg_read16(cfg, off + 2) };
+        if control == u16::MAX {
+            return Err(PciError::NotReady);
+        }
+        let want = parked_msi_control(control);
+        if want != control {
+            // SAFETY: same register; caller owns the function.
+            unsafe { cfg_write16(cfg, off + 2, want) };
+            // SAFETY: readback of the same register.
+            if unsafe { cfg_read16(cfg, off + 2) } & MSI_CONTROL_ENABLE != 0 {
+                return Err(PciError::NotReady);
+            }
+            parked = true;
+        }
+    }
+    // SAFETY: as above.
+    let msix = match unsafe { crate::pci_cap::find_cap(device, crate::pci_cap::id::MSI_X) } {
+        Ok(found) => found,
+        Err(crate::pci_cap::CapError::NoCapList) => None,
+        Err(crate::pci_cap::CapError::NotPcie) => return Err(PciError::NotPcie),
+    };
+    if let Some(off) = msix {
+        // SAFETY: cap offset + 2 is Message Control, as above.
+        let control = unsafe { cfg_read16(cfg, off + 2) };
+        if control == u16::MAX {
+            return Err(PciError::NotReady);
+        }
+        let want = parked_msix_control(control);
+        if want != control {
+            // SAFETY: same register; caller owns the function.
+            unsafe { cfg_write16(cfg, off + 2, want) };
+            // SAFETY: readback of the same register.
+            let back = unsafe { cfg_read16(cfg, off + 2) };
+            if back & MSIX_CONTROL_ENABLE != 0 || back & MSIX_CONTROL_MASK_ALL == 0 {
+                return Err(PciError::NotReady);
+            }
+            parked = true;
+        }
+    }
+    // Inherited PME enable (PMCSR bit 8, PCI PM 1.2 §3.2.4):
+    // park it with the MSI enables above. No PM cap is not an
+    // error here — parking is best-effort over what exists.
+    // SAFETY: as above, bounded cfg reads on a live function.
+    let pm = match unsafe { crate::pci_cap::find_cap(device, PM_CAP_ID) } {
+        Ok(found) => found,
+        Err(crate::pci_cap::CapError::NoCapList) => None,
+        Err(crate::pci_cap::CapError::NotPcie) => return Err(PciError::NotPcie),
+    };
+    if let Some(off) = pm {
+        let pmcsr_off = off + PM_PMCSR_OFFSET;
+        // SAFETY: PMCSR is a 2-byte aligned register inside
+        // the PM capability.
+        let pmcsr = unsafe { cfg_read16(cfg, pmcsr_off) };
+        if pmcsr == u16::MAX {
+            return Err(PciError::NotReady);
+        }
+        let want = parked_pmcsr(pmcsr);
+        if want != pmcsr {
+            // SAFETY: same register; caller owns the function.
+            unsafe { cfg_write16(cfg, pmcsr_off, want) };
+            // SAFETY: readback of the same register.
+            if unsafe { cfg_read16(cfg, pmcsr_off) } & PM_PMCSR_PME_ENABLE != 0 {
+                return Err(PciError::NotReady);
+            }
+            parked = true;
+        }
+    }
+    Ok(parked)
+}
+
+/// PMCSR with inherited PME delivery parked: PME_Enable
+/// (bit 8) clears, PME_Status (bit 15, RW1C) is written as 0
+/// so parking preserves it, every other field untouched.
+pub const fn parked_pmcsr(pmcsr: u16) -> u16 {
+    pmcsr & !PM_PMCSR_PME_ENABLE & !PM_PMCSR_PME_STATUS
+}
+
 /// PCI capability ID for Power Management (PCI Bus PM Interface
 /// Spec rev 1.2 §3.2.1).
 const PM_CAP_ID: u8 = 0x01;
@@ -383,6 +675,10 @@ const PM_CAP_ID: u8 = 0x01;
 /// PowerState field (00=D0, 01=D1, 10=D2, 11=D3hot).
 const PM_PMCSR_OFFSET: u64 = 0x04;
 const PM_PMCSR_STATE_MASK: u16 = 0x3;
+/// PMCSR PME_Enable (bit 8).
+const PM_PMCSR_PME_ENABLE: u16 = 1 << 8;
+/// PMCSR PME_Status (bit 15, RW1C).
+const PM_PMCSR_PME_STATUS: u16 = 1 << 15;
 #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 const PM_STATE_D0: u16 = 0;
 const PM_STATE_D3HOT: u16 = 3;
@@ -564,6 +860,10 @@ fn prepare_memory_probe_current(
         {
             return Err(PciError::NotReady);
         }
+        // Inherited MSI/MSI-X enable parks with mastering (#4268):
+        // re-enabling BME for DMA rings must not re-arm a message
+        // the previous owner programmed.
+        park_inherited_interrupts(cap, device)?;
         Ok(())
     };
     park()?;
@@ -719,7 +1019,7 @@ pub fn sibling_function(device: &BusDevice, function: u8) -> Option<BusDevice> {
 fn pcie_cfg_phys(device: &BusDevice) -> Result<PhysAddr, PciError> {
     match device.kind {
         BusKind::Pcie { cfg_phys, .. } => Ok(cfg_phys),
-        BusKind::VirtioMmio { .. } => Err(PciError::NotPcie),
+        _ => Err(PciError::NotPcie),
     }
 }
 
@@ -843,6 +1143,10 @@ pub fn restore_config(
     saved: &SavedPciConfig,
 ) -> Result<(), PciError> {
     cap.check_live()?;
+    // A snapshot taken with mastering on must not re-arm DMA
+    // under inherited translation (#4268); refuse before any
+    // write so the function stays parked, not half-restored.
+    refuse_stale_mastering(saved.command)?;
     let cfg = pcie_cfg_phys(device)?;
     // SAFETY: cfg-space writes within the type-0 header; the device
     // is in D0 (woken by the platform) but not yet command-enabled.
@@ -981,6 +1285,6 @@ pub fn requester_id(device: &BusDevice) -> Option<u16> {
         BusKind::Pcie { addr, .. } => {
             Some(((addr.bus as u16) << 8) | ((addr.device as u16) << 3) | (addr.function as u16))
         }
-        BusKind::VirtioMmio { .. } => None,
+        _ => None,
     }
 }

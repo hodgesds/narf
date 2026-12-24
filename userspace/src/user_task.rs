@@ -1733,12 +1733,29 @@ mod realtime_park_tests {
 /// resume that lands between the two is not lost.
 fn park_while_stopped(waker: &core::task::Waker) -> bool {
     let tp = crate::handlers::current_task_id();
-    let stopped = || crate::handlers::is_task_stopped(tp);
+    // A stop, a trap or the cgroup freezer (`crate::jobctl::parked`).
+    let stopped = || crate::jobctl::parked(tp);
     if !stopped() {
         return false;
     }
     crate::handlers::register_signal_waker(tp, waker.clone());
     stopped()
+}
+
+/// Linux `ret_from_fork` leaves through `exit_to_user_mode_loop`, so a new task
+/// takes the signals, stops and traps that are pending before its first
+/// instruction. Here the first entry goes straight to user mode, and that work is
+/// done on the way out of an interrupt: have one pending for the moment the task
+/// is there. Without it a child that a tracer follows ran until something else
+/// interrupted it, and one that only calls `_exit`, as after vfork, was gone
+/// before it took the SIGSTOP it is born with.
+///
+/// Call it with interrupts masked, before the switch to user mode.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn interrupt_first_entry(uctx: &UserTaskCtx) {
+    if crate::handlers::has_work_before_user_mode(crate::handlers::current_task_id(), uctx) {
+        let _ = narf_interrupts::interrupt_self();
+    }
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -1773,13 +1790,13 @@ fn park_should_block(
         }
     }
 
-    // A stop of the process or a trap (`stop_sleep` in the legacy model):
-    // parked until SIGCONT, the tracer or SIGKILL clears the flag and wakes the
-    // signal waker. Armed before the second look, so that a resume between the
+    // A stop of the process, a trap or the cgroup freezer (`stop_sleep` in the
+    // legacy model): parked until SIGCONT, the tracer, a thaw or SIGKILL
+    // clears the flag and wakes the signal waker. Armed before the second look, so that a resume between the
     // two is not lost.
-    if crate::handlers::is_task_stopped(task_id) {
+    if crate::jobctl::parked(task_id) {
         crate::handlers::register_signal_waker(task_id, waker.clone());
-        if !crate::handlers::is_task_stopped(task_id) {
+        if !crate::jobctl::parked(task_id) {
             crate::handlers::drop_signal_waker(task_id);
             uc.sleep_deadline_ns.store(0, Ordering::Release);
             return false;
@@ -2292,9 +2309,10 @@ pub(crate) fn own_stack_wait(
     }
 }
 
-/// Sleep in a stop, `TASK_STOPPED` or `TASK_TRACED`, until none of `flags`
-/// ([`crate::jobctl::STOPPED`], [`crate::jobctl::TRACED`]) is set for the
-/// running thread any more: SIGCONT, its tracer or SIGKILL ends it. Whoever
+/// Sleep in a stop, `TASK_STOPPED` or `TASK_TRACED`, or in the cgroup freezer,
+/// until none of `flags` ([`crate::jobctl::STOPPED`], [`crate::jobctl::TRACED`],
+/// [`crate::jobctl::CGROUP_FROZEN`]) holds the running thread any more:
+/// SIGCONT, its tracer, a thaw or SIGKILL ends it. Whoever
 /// clears the flag wakes the thread's signal waker, which is armed before each
 /// look. A freeze stops the thread here too.
 ///
@@ -2305,7 +2323,7 @@ pub(crate) fn own_stack_wait(
 #[track_caller]
 pub(crate) fn stop_sleep(ctx: &mut dyn crate::syscall::TrapContext, flags: u32) -> bool {
     let task = crate::handlers::current_task_id();
-    let stopped = || crate::jobctl::flags(task) & flags != 0;
+    let stopped = || crate::jobctl::holds(task, flags);
     if !stopped() {
         return true;
     }
@@ -3246,6 +3264,7 @@ impl UserTaskFuture {
         process: crate::UserProcess,
         task: alloc::sync::Arc<crate::task::Task>,
         state: UserState,
+        _parent_fp: Option<crate::syscall::UserFpBytes>,
     ) -> Self {
         // SAFETY: the task was just registered and has never been
         // enqueued — no other CPU can touch its `uctx` yet, so the
@@ -3990,6 +4009,7 @@ impl core::future::Future for UserTaskFuture {
             narf_scheduler::stackful::set_current_user_fpu(&*this.fpu as *const FpuArea as *mut u8);
             narf_scheduler::stackful::set_current_user_pkru(this.pkru);
             narf_scheduler::stackful::arm_current_user_fpu();
+            interrupt_first_entry(&this.task.uctx);
             let top = narf_scheduler::stackful::current_stackful_stack_top();
             match this.state {
                 TaskState::Initial => {
@@ -4309,6 +4329,7 @@ impl UserTaskFuture {
         process: crate::UserProcess,
         task: alloc::sync::Arc<crate::task::Task>,
         state: UserState,
+        parent_fp: Option<crate::syscall::UserFpBytes>,
     ) -> Self {
         // SAFETY: the task was just registered and never enqueued —
         // no other CPU can touch its `uctx` yet.
@@ -4316,12 +4337,21 @@ impl UserTaskFuture {
             *task.uctx.state.get() = state;
         }
         let mut fp = alloc::boxed::Box::new(narf_scheduler::UserFpState::zeroed());
-        // `resume_with` is called while handling clone/fork on the parent's
-        // syscall continuation. Kernel code is soft-float, so the architectural
-        // Q/FPCR/FPSR state is still the parent's and must seed the child (in
-        // particular AAPCS64's callee-saved v8-v15 state).
-        // SAFETY: `fp` is live and 16-byte aligned; FPEN is enabled at EL1.
-        unsafe { narf_arch::aarch64::save_user_fp_state(fp.as_mut_ptr()) };
+        // The child starts with the parent's Q/FPCR/FPSR as they stood at the
+        // `svc`, AAPCS64's callee-saved d8-d15 included (Linux
+        // `arch_dup_task_struct`, arch/arm64/kernel/process.c, saves the
+        // effective FPSIMD state, a tracer's writes included, before copying
+        // it). That image is the one the exception entry saved in the
+        // parent's trap frame: kernel code is hard-float, so the live
+        // registers no longer hold it here.
+        // Synthetic test contexts carry no frame image: their child starts
+        // with the zeroed state, never the live registers, which hold kernel
+        // values.
+        if let Some(bytes) = parent_fp {
+            // SAFETY: `fp` is a live 528-byte UserFpState and `bytes` is the
+            // same layout (Q0..Q31, FPCR, FPSR); they do not overlap.
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), fp.as_mut_ptr(), bytes.len()) };
+        }
         Self {
             process,
             task,
@@ -4572,29 +4602,52 @@ impl core::future::Future for UserTaskFuture {
         // kernel_switch on preemption/park. This branch never re-enters the
         // polling future; exit_current_stackful completes the adapter directly.
         if narf_scheduler::stackful::user_own_stack_enabled() {
+            // Masked from here to the `eret`, which takes EL0's DAIF from
+            // SPSR. A preemption between publishing `fp` and loading it would
+            // otherwise save this CPU's live kernel vector registers over it.
+            // SAFETY: msr DAIFSet has no memory effect.
+            unsafe {
+                core::arch::asm!(
+                    "msr DAIFSet, #0xF",
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
             narf_scheduler::stackful::set_current_user_fpu(this.fp.as_mut_ptr());
-            // SAFETY: `fp` is a live, aligned UserFpState and FPEN is enabled.
-            unsafe { narf_arch::aarch64::restore_user_fp_state(this.fp.as_ptr()) };
+            interrupt_first_entry(&this.task.uctx);
             let top = narf_scheduler::stackful::current_stackful_stack_top();
+            // The user FP/SIMD state goes in last, right before each `eret`:
+            // kernel code is hard-float, so any call after the restore could
+            // overwrite vector registers the task is about to see.
+            let fp = this.fp.as_ptr();
             match this.state {
                 TaskState::Initial => {
                     this.state = TaskState::Running;
                     let pc = this.process.entry.0.as_u64();
                     let sp = this.process.stack_top.as_u64();
                     if let Some(arg) = this.process.entry_arg {
-                        // SAFETY: active TTBR0 maps pc/sp; top is this task's
-                        // dedicated EL1 exception-stack top.
-                        unsafe { narf_scheduler::enter_user_mode_with_arg_at_top(pc, sp, arg, top) }
+                        // SAFETY: `fp` is a live, aligned UserFpState and FPEN
+                        // is enabled; active TTBR0 maps pc/sp; top is this
+                        // task's dedicated EL1 exception-stack top.
+                        unsafe {
+                            narf_arch::aarch64::restore_user_fp_state(fp);
+                            narf_scheduler::enter_user_mode_with_arg_at_top(pc, sp, arg, top)
+                        }
                     } else {
-                        // SAFETY: same mapping and stack ownership invariant.
-                        unsafe { narf_scheduler::enter_user_mode_at_top(pc, sp, top) }
+                        // SAFETY: same FP-state, mapping and stack ownership
+                        // invariants.
+                        unsafe {
+                            narf_arch::aarch64::restore_user_fp_state(fp);
+                            narf_scheduler::enter_user_mode_at_top(pc, sp, top)
+                        }
                     }
                 }
                 TaskState::Running => {
                     narf_lib::perf::ctx_switch();
-                    // SAFETY: state came from a prior EL0 trap/fork snapshot;
+                    // SAFETY: `fp` is a live, aligned UserFpState and FPEN is
+                    // enabled; state came from a prior EL0 trap/fork snapshot;
                     // top is the current stackful task's empty exception stack.
                     unsafe {
+                        narf_arch::aarch64::restore_user_fp_state(fp);
                         narf_scheduler::enter_user_mode_resume_at_top(
                             this.task.uctx.state.get(),
                             top,
@@ -4739,6 +4792,7 @@ impl UserTaskFuture {
         process: crate::UserProcess,
         _task: alloc::sync::Arc<crate::task::Task>,
         _state: UserState,
+        _parent_fp: Option<crate::syscall::UserFpBytes>,
     ) -> Self {
         Self { _process: process }
     }
@@ -4848,14 +4902,19 @@ pub fn prepare_user_process_initial(
 
 /// Register a fork/clone child with its saved user state, but do not make it
 /// runnable until the caller has installed all inherited kernel state.
+///
+/// `parent_fp` is the parent's user FP/SIMD image from its trap frame
+/// ([`crate::syscall::TrapContext::user_fp_state`]), where the frame holds
+/// one (AArch64); the child starts with it.
 pub fn prepare_user_process_resume(
     process: crate::UserProcess,
     state: UserState,
+    parent_fp: Option<crate::syscall::UserFpBytes>,
     spec: narf_scheduler::TaskSpec,
 ) -> PendingUserProcess {
     prepare_user_process(
         process,
-        move |process, task| UserTaskFuture::resume_with(process, task, state),
+        move |process, task| UserTaskFuture::resume_with(process, task, state, parent_fp),
         spec,
     )
 }
@@ -4876,7 +4935,7 @@ pub fn spawn_user_process_resume(
     state: UserState,
     spec: narf_scheduler::TaskSpec,
 ) -> narf_scheduler::TaskId {
-    prepare_user_process_resume(process, state, spec).spawn()
+    prepare_user_process_resume(process, state, None, spec).spawn()
 }
 
 /// The scheduling spec the distro init (PID 1) starts with: an ordinary user

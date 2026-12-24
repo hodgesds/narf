@@ -566,10 +566,11 @@ pub fn apply_memslot<C: SlatCodec>(
         let gpa = desc.guest_phys_addr + done * PAGE_SIZE;
         let hpa = scratch[done as usize];
         if let Err(e) = builder.map_range(pool, gpa, hpa, run * PAGE_SIZE, perms, cache) {
-            // Best-effort rollback: the original error is the
-            // one reported. A rollback failure here means the
-            // tree was not in the documented precondition
-            // state (range already mapped).
+            // The failing run left no leaf (`map_range`); undo
+            // the runs before it. Best-effort: the original
+            // error is the one reported. A rollback failure
+            // here means the tree was not in the documented
+            // precondition state (range already mapped).
             let _ = builder.unmap_range(pool, desc.guest_phys_addr, done * PAGE_SIZE);
             unpin_range(authority, desc, pages);
             return Err(MapError::Slat(e));
@@ -685,6 +686,8 @@ pub enum BackendExit {
         arg0: u64,
         arg1: u64,
         arg2: u64,
+        /// RSI: carries the ICR word of `KVM_HC_SEND_IPI`.
+        arg3: u64,
     },
     SystemEvent {
         event: SystemEvent,
@@ -746,11 +749,13 @@ pub fn translate_svm_exit(exit: SvmExit) -> BackendExit {
             arg0,
             arg1,
             arg2,
+            arg3,
         } => BackendExit::Hypercall {
             nr,
             arg0,
             arg1,
             arg2,
+            arg3,
         },
         SvmExit::Shutdown => BackendExit::Shutdown,
         SvmExit::Intr => BackendExit::Intr,

@@ -770,6 +770,7 @@ fn de_domain() -> narf_wireless::reg::RegulatoryDomain {
                 max_bandwidth_mhz: 40,
                 max_power_dbm: 20,
                 flags: RegFlags::empty(),
+                dfs_cac_ms: 0,
             },
             RegRule {
                 freq_start_mhz: 5140,
@@ -777,6 +778,7 @@ fn de_domain() -> narf_wireless::reg::RegulatoryDomain {
                 max_bandwidth_mhz: 80,
                 max_power_dbm: 30,
                 flags: RegFlags::empty(),
+                dfs_cac_ms: 0,
             },
             RegRule {
                 freq_start_mhz: 5460,
@@ -784,6 +786,7 @@ fn de_domain() -> narf_wireless::reg::RegulatoryDomain {
                 max_bandwidth_mhz: 80,
                 max_power_dbm: 30,
                 flags: RegFlags::empty(),
+                dfs_cac_ms: 0,
             },
         ],
     }

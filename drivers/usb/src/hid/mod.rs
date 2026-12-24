@@ -224,6 +224,8 @@ pub(crate) fn find_boot_interface(
                                 max_packet: u16::from_le_bytes([descriptor[4], descriptor[5]]),
                                 kind: EndpointKind::InterruptIn,
                                 interval: descriptor[6],
+
+                                companion: None,
                             },
                         ));
                     }

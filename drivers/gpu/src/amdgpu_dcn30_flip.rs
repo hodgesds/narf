@@ -488,11 +488,12 @@ impl<I: Io> Engine<I> {
         wake: &mut impl Wake,
     ) -> Result<(), Error> {
         let deadline = narf_time::Deadline::after_us(timeout_us);
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_us(timeout_us);
         loop {
             if !self.pending()? {
                 return Ok(());
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return Err(Error::Timeout);
             }
             wake.wait(POLL_US).await;

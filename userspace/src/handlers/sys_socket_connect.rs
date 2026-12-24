@@ -35,6 +35,12 @@ pub(crate) fn sys_socket_connect(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    // `security_socket_connect`.
+    let action = crate::landlock::TcpAction::Connect;
+    if let Err(errno) = crate::landlock::tcp_socket(task, &sock, &addr, action) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     // A blocking connect parked on the handshake re-executes this syscall;
     // pick up its SO_SNDTIMEO deadline.
     let mut resumed = super::handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
@@ -47,6 +53,50 @@ pub(crate) fn sys_socket_connect(ctx: &mut dyn TrapContext) {
             crate::socket::SocketOpResult::Ok(_) => ctx.set_return(SyscallReturn::ok(0)),
             crate::socket::SocketOpResult::Err(e) => {
                 let errno = e.errno() as i64;
+                // AF_UNIX accept queue full (#4094): a blocking
+                // connect parks on peer_wait in Linux
+                // (`unix_stream_connect` / `unix_wait_for_peer`);
+                // here it parks and re-executes, woken by the
+                // readiness notify accept()/re-listen/listener-
+                // close fire (the fresh client's poll mask is
+                // always OUT|HUP, so fd readiness cannot gate
+                // this wait), the client still Fresh/Bound, until
+                // accept() drains a slot or the listener closes
+                // (then ECONNREFUSED). Nonblocking callers keep
+                // the EAGAIN. The wait is bounded by SO_SNDTIMEO:
+                // expiry is -EAGAIN, a signal during a finite wait
+                // is -EINTR (`sock_intr_errno`), as in
+                // `unix_wait_for_peer`.
+                if errno == EAGAIN && sock.is_unix() && !socket_listener_nonblock(task, fd, &sock) {
+                    let mut sndtimeo_deadline = None;
+                    if let Some(timeo_ns) = crate::socket::timeo_ns(sock.sndtimeo()) {
+                        let now = narf_scheduler::narf_time::monotonic_ns();
+                        let deadline = resumed.unwrap_or_else(|| now.saturating_add(timeo_ns));
+                        if timeo_ns == 0 || now >= deadline {
+                            ctx.set_return(errno_ret(EAGAIN));
+                            return;
+                        }
+                        if has_interrupting_signal(task) {
+                            ctx.set_return(errno_ret(EINTR));
+                            return;
+                        }
+                        super::handler_sys_socket_recv::sock_timeo_store(ctx, &sock, deadline);
+                        sndtimeo_deadline = Some(deadline);
+                    }
+                    // Wake-driven park: deadline is the
+                    // SO_SNDTIMEO bound when set, else a 1 s
+                    // backstop behind the peer_wait notify.
+                    let park_deadline = sndtimeo_deadline.unwrap_or_else(|| {
+                        narf_scheduler::narf_time::monotonic_ns().saturating_add(1_000_000_000)
+                    });
+                    if park_reexecute_on_io_deadline(ctx, park_deadline) {
+                        return;
+                    }
+                    // No executor to park on (kernel-test context):
+                    // surface the retryable EAGAIN.
+                    ctx.set_return(errno_ret(EAGAIN));
+                    return;
+                }
                 let waitable = (errno == EINPROGRESS || errno == EALREADY)
                     && !socket_listener_nonblock(task, fd, &sock);
                 let waited = if waitable && sock.inet_connect_pending() {

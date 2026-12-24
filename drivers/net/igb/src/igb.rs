@@ -45,7 +45,7 @@
 //! | 0x5400  | RAL0   | Receive Address Low                    |
 //! | 0x5404  | RAH0   | Receive Address High + Address Valid   |
 
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 use alloc::{sync::Arc, vec::Vec};
 use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
@@ -861,7 +861,7 @@ pub const fn wus_clear_word() -> u32 {
 // the RX drain and the TX completion paths below bump them, so the
 // snapshot reports observed traffic, not constants. Set-side ops
 // (set_wol, set_rxfh, set_coalesce, set_ringparam) are deliberately
-// absent: changing rings or the RETA table on a live device needs
+// absent (pause is wired through NicControl, #4075): changing rings or the RETA table on a live device needs
 // the stop/reconfigure sequence the PM commit adds, and advertising
 // setters before it would be a lie. EEE set is the exception (see
 // `Igb::set_eee`): it programs PHY advertisement + MAC LPI live
@@ -899,8 +899,9 @@ pub struct EthtoolCoalesce {
     pub tx_usecs: u32,
 }
 
-/// Pause parameters in Linux `igb_get_pauseparam` shape. NARF's igb
-/// programs no flow-control registers, so all three report off.
+/// Pause parameters in Linux `igb_get_pauseparam` shape: the
+/// configured policy (default all off — bring-up programs no
+/// flow control until userspace asks).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct EthtoolPause {
     pub autoneg: bool,
@@ -1820,6 +1821,10 @@ pub struct Igb {
     stats: IgbStats,
     /// WoL filters the suspend sequence will arm (default: none).
     wol_filters: IrqSafeSpinLock<WolFilters>,
+    /// Configured pause policy (`igb_get/set_pauseparam`),
+    /// programmed into CTRL.RFCE/TFCE, FCRTL/FCRTH and the PHY
+    /// advertisement by [`Igb::set_pause`].
+    pause: IrqSafeSpinLock<EthtoolPause>,
     /// Datapath gates (see [`datapath_allowed`]).
     suspended: AtomicBool,
     detached: AtomicBool,
@@ -1865,6 +1870,61 @@ pub struct Igb {
     mb_pending: AtomicBool,
     pub rx_ipc_ring: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     pub tx_ipc_ring: IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>,
+    /// PTP clock state (#4076): hwtstamp config + dialed frequency.
+    ptp: IrqSafeSpinLock<PtpState>,
+    /// Registered PHC index (`/dev/ptpN`), -1 before probe registers
+    /// it / after detach unregisters it.
+    phc_index: AtomicI32,
+}
+
+/// igb PTP clock state (Linux `igb_ptp.c`): the SYSTIM block at
+/// `0xb600` driven through [`ptp_codec`], registered as a PHC at
+/// probe so `/dev/ptpN` and ethtool `ts_info` report a real clock
+/// index. TX/RX packet-timestamp capture delivers through the
+/// TSYNC register pair (`ptp_reserve_tx`/`ptp_take_timestamp`/
+/// `ptp_rx_timestamp_ns`, #4076).
+#[derive(Debug)]
+struct PtpState {
+    config: narf_net::nic::TimestampConfig,
+    ppb: i32,
+    /// Outstanding TX timestamp request (cookie, monotonic start):
+    /// the TSYNC block has one TXSTMP register pair, so one request
+    /// at a time (Linux `ptp_tx_skb`).
+    pending_tx: Option<(u64, u64)>,
+    /// Completed/cancelled TX timestamp events awaiting
+    /// `take_timestamp` (Linux `skb_complete_tx_timestamp` queue).
+    events: alloc::collections::VecDeque<narf_net::nic::Timestamp>,
+    /// Requests dropped because the register was busy
+    /// (Linux `tx_hwtstamp_skipped`).
+    skipped: u64,
+    /// Requests that timed out waiting for TXSTMP valid
+    /// (Linux `tx_hwtstamp_timeouts`).
+    timeouts: u64,
+}
+impl PtpState {
+    const fn new() -> Self {
+        Self {
+            config: narf_net::nic::TimestampConfig {
+                tx: false,
+                rx: false,
+            },
+            ppb: 0,
+            pending_tx: None,
+            events: alloc::collections::VecDeque::new(),
+            skipped: 0,
+            timeouts: 0,
+        }
+    }
+    fn cancel_pending(&mut self, error: i32) {
+        if let Some((cookie, _)) = self.pending_tx.take() {
+            self.events.push_back(narf_net::nic::Timestamp {
+                cookie,
+                nanoseconds: 0,
+                transmit: true,
+                error: Some(error),
+            });
+        }
+    }
 }
 
 impl core::fmt::Debug for Igb {
@@ -2158,6 +2218,7 @@ impl Igb {
             sriov_auth: IrqSafeSpinLock::new(Some((*device, *cap))),
             stats: IgbStats::default(),
             wol_filters: IrqSafeSpinLock::new(WolFilters::default()),
+            pause: IrqSafeSpinLock::new(EthtoolPause::default()),
             suspended: AtomicBool::new(false),
             detached: AtomicBool::new(false),
             recovering: AtomicBool::new(false),
@@ -2173,6 +2234,8 @@ impl Igb {
             mb_pending: AtomicBool::new(false),
             rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
             tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
+            ptp: IrqSafeSpinLock::new(PtpState::new()),
+            phc_index: AtomicI32::new(-1),
         });
 
         // TX async pump: drains the TX IPC ring for any registry
@@ -2225,6 +2288,74 @@ impl Igb {
         );
     }
 
+    /// Read a 16-bit internal-PHY register via MDIC; `None` on
+    /// timeout or the MDIC error bit.
+    ///
+    /// # Safety
+    /// Caller owns BAR0; `mmio` is mapped.
+    unsafe fn phy_read(mmio: &MmioRegion, reg: u32) -> Option<u16> {
+        let cmd = ((reg & 0x1F) << 16) | MDIC_PHY_ADDR | MDIC_OP_READ;
+        // SAFETY: caller-asserted mapped MMIO.
+        unsafe {
+            mmio.write32(REG_MDIC, cmd);
+        }
+        narf_scheduler::responsive_spin_until(
+            // SAFETY: mapped MMIO.
+            || unsafe { mmio.read32(REG_MDIC) } & MDIC_READY != 0,
+            narf_time::Deadline::after_ms(10),
+        );
+        // SAFETY: mapped MMIO.
+        let value = unsafe { mmio.read32(REG_MDIC) };
+        (value & MDIC_READY != 0 && value & MDIC_ERROR == 0).then_some(value as u16)
+    }
+
+    /// `igb_set_pauseparam`: store the policy, program the MAC
+    /// flow-control enables (CTRL.RFCE/TFCE) and the RX FIFO
+    /// thresholds (FCRTL/FCRTH, igc's watermark math over the PBA
+    /// packet buffer), and rewrite the PHY pause advertisement
+    /// (MII_ADVERTISE Annex 28B bits) when autoneg is on. The
+    /// forced-link bring-up means the advertisement takes effect
+    /// on the next autoneg the PHY runs; the MAC enables are live
+    /// immediately, which is what forced rx/tx pause needs.
+    pub fn set_pause(&self, pause: EthtoolPause) {
+        *self.pause.lock() = pause;
+        // SAFETY: this controller owns BAR0.
+        unsafe {
+            let ctrl = self.mmio.read32(REG_CTRL);
+            let ctrl = (ctrl & !0x1800_0000)
+                | if pause.rx_pause { 0x0800_0000 } else { 0 }
+                | if pause.tx_pause { 0x1000_0000 } else { 0 };
+            self.mmio.write32(REG_CTRL, ctrl);
+            if pause.tx_pause {
+                let high = ((self.mmio.read32(0x2404) & 63) * 1024)
+                    .saturating_sub(*self.mtu.lock() + 22 + 9728)
+                    & !15;
+                self.mmio
+                    .write32(0x2160, high.saturating_sub(16) | 0x8000_0000);
+                self.mmio.write32(0x2168, high | 0x8000_0000);
+            } else {
+                self.mmio.write32(0x2160, 0);
+                self.mmio.write32(0x2168, 0);
+            }
+            if pause.autoneg {
+                if let Some(adv) = Self::phy_read(&self.mmio, 4) {
+                    let bits = match (pause.rx_pause, pause.tx_pause) {
+                        (true, true) => 0x0400,
+                        (true, false) => 0x0c00,
+                        (false, true) => 0x0800,
+                        (false, false) => 0,
+                    };
+                    Self::phy_write(&self.mmio, 4, (adv & !0x0c00) | bits);
+                }
+            }
+        }
+    }
+
+    /// The configured pause policy (`igb_get_pauseparam`).
+    pub fn pause(&self) -> EthtoolPause {
+        *self.pause.lock()
+    }
+
     pub fn mac(&self) -> [u8; 6] {
         self.mac
     }
@@ -2254,7 +2385,7 @@ impl Igb {
                 rx_usecs: eitr_to_usecs(EITR_START | EITR_CNT_IGNR),
                 tx_usecs: eitr_to_usecs(EITR_START | EITR_CNT_IGNR),
             },
-            pause: EthtoolPause::default(),
+            pause: *self.pause.lock(),
             wol_supported: None,
             wol: *self.wol_filters.lock(),
             rss_indir_size: RETA_SIZE,
@@ -2292,6 +2423,184 @@ impl Igb {
             return Err(IgbError::Other("eee requires copper media"));
         }
         eee::set_eee(&eee::MmioEeeRegs(&self.mmio), enable)
+    }
+
+    /// Read the PTP clock (SYSTIML latch + SYSTIMH, #4076).
+    /// `Err(ENODEV)` while detached or when the nanoseconds field
+    /// reads out of range (clock unavailable / floating bus).
+    pub fn clock_read_ns(&self) -> Result<u64, i32> {
+        if self.detached.load(Ordering::Acquire) {
+            return Err(19);
+        }
+        let _ptp = self.ptp.lock();
+        // SAFETY: mapped BAR0, owned by this controller.
+        let ns = unsafe { self.mmio.read32(ptp_codec::REG_SYSTIML) };
+        // SAFETY: same mapping; low read latches high.
+        let sec = unsafe { self.mmio.read32(ptp_codec::REG_SYSTIMH) };
+        ptp_codec::systim_join(ns, sec).ok_or(19)
+    }
+
+    /// Set the PTP clock. `Err(EINVAL)` past the 32-bit seconds
+    /// field, `Err(ENODEV)` while detached.
+    pub fn clock_set_ns(&self, ns: u64) -> Result<(), i32> {
+        if self.detached.load(Ordering::Acquire) {
+            return Err(19);
+        }
+        let (ns_field, sec_field) = ptp_codec::systim_split(ns).ok_or(22)?;
+        let _ptp = self.ptp.lock();
+        // SAFETY: mapped BAR0, owned by this controller.
+        unsafe {
+            self.mmio.write32(ptp_codec::REG_SYSTIML, ns_field);
+            self.mmio.write32(ptp_codec::REG_SYSTIMH, sec_field);
+        }
+        Ok(())
+    }
+
+    /// Adjust the PTP clock: `delta_ns` steps SYSTIM, `ppb`
+    /// programs TIMINCA (Linux `igb_ptp_adjfine`/`adjtime`).
+    /// `Err(ERANGE)` past the TIMINCA ppb bound, with nothing
+    /// programmed.
+    pub fn clock_adjust(&self, delta_ns: i64, ppb: i32) -> Result<(), i32> {
+        if self.detached.load(Ordering::Acquire) {
+            return Err(19);
+        }
+        let word = ptp_codec::timinca_word(ppb).ok_or(34)?;
+        if delta_ns != 0 {
+            let now = self.clock_read_ns()?;
+            let next = i128::from(now) + i128::from(delta_ns);
+            let next = u64::try_from(next).map_err(|_| 22)?;
+            self.clock_set_ns(next)?;
+        }
+        let mut ptp = self.ptp.lock();
+        // SAFETY: mapped BAR0, owned by this controller.
+        unsafe { self.mmio.write32(ptp_codec::REG_TIMINCA, word) };
+        ptp.ppb = ppb;
+        Ok(())
+    }
+
+    /// Current hwtstamp config.
+    pub fn ptp_config(&self) -> narf_net::nic::TimestampConfig {
+        self.ptp.lock().config
+    }
+
+    /// Apply an hwtstamp config (Linux `igb_ptp_set_timestamp_mode`):
+    /// TX enables TSYNCTXCTL, RX enables TSYNCRXCTL with TYPE_ALL
+    /// (every frame, reported as `HWTSTAMP_FILTER_ALL`). Disabling
+    /// TX cancels an outstanding request with ECANCELED.
+    pub fn set_ptp_config(&self, config: narf_net::nic::TimestampConfig) -> Result<(), i32> {
+        if self.detached.load(Ordering::Acquire) {
+            return Err(19);
+        }
+        let mut ptp = self.ptp.lock();
+        if !config.tx && ptp.config.tx {
+            ptp.cancel_pending(125);
+        }
+        // SAFETY: mapped BAR0, owned by this controller.
+        unsafe {
+            self.mmio.write32(
+                ptp_codec::REG_TSYNCTXCTL,
+                if config.tx {
+                    ptp_codec::TSYNC_ENABLED
+                } else {
+                    0
+                },
+            );
+            self.mmio.write32(
+                ptp_codec::REG_TSYNCRXCTL,
+                if config.rx {
+                    ptp_codec::TSYNC_ENABLED | ptp_codec::TSYNCRXCTL_TYPE_ALL
+                } else {
+                    0
+                },
+            );
+        }
+        ptp.config = config;
+        Ok(())
+    }
+    /// Claim the single TXSTMP register for `cookie` (Linux
+    /// `igb_ptp_tx_hwtstamp` request side). False when TX
+    /// timestamping is off or a request is already outstanding;
+    /// the frame still leaves, unstamped.
+    pub fn ptp_reserve_tx(&self, cookie: u64) -> bool {
+        let mut ptp = self.ptp.lock();
+        if !ptp.config.tx {
+            return false;
+        }
+        if ptp.pending_tx.is_some() || ptp.events.len() >= 252 {
+            ptp.skipped += 1;
+            return false;
+        }
+        ptp.pending_tx = Some((cookie, narf_time::monotonic_ns()));
+        true
+    }
+
+    /// Drop a reservation whose frame never reached the wire.
+    pub fn ptp_unreserve_tx(&self, cookie: u64) {
+        let mut ptp = self.ptp.lock();
+        if ptp.pending_tx.is_some_and(|(c, _)| c == cookie) {
+            ptp.pending_tx = None;
+        }
+    }
+
+    /// Collect a completed TX timestamp into the event queue and
+    /// pop the oldest event (`take_timestamp`). A request older
+    /// than a second with no TXSTMP valid bit completes with
+    /// ETIMEDOUT and the register lock is cleared by reading
+    /// TXSTMPH (Linux `igb_ptp_tx_work` timeout path).
+    pub fn ptp_take_timestamp(&self) -> Option<narf_net::nic::Timestamp> {
+        let mut ptp = self.ptp.lock();
+        if let Some((cookie, start)) = ptp.pending_tx {
+            // SAFETY: mapped BAR0, owned by this controller.
+            let ctl = unsafe { self.mmio.read32(ptp_codec::REG_TSYNCTXCTL) };
+            if ctl & ptp_codec::TSYNC_VALID != 0 {
+                // SAFETY: same mapping; TXSTMPH read clears valid.
+                let (lo, hi) = unsafe {
+                    (
+                        self.mmio.read32(ptp_codec::REG_TXSTMPL),
+                        self.mmio.read32(ptp_codec::REG_TXSTMPH),
+                    )
+                };
+                ptp.pending_tx = None;
+                let ns = ptp_codec::systim_join(lo, hi);
+                ptp.events.push_back(narf_net::nic::Timestamp {
+                    cookie,
+                    nanoseconds: ns.unwrap_or(0),
+                    transmit: true,
+                    error: ns.is_none().then_some(5),
+                });
+            } else if narf_time::monotonic_ns().saturating_sub(start) > 1_000_000_000 {
+                // SAFETY: same mapping; clears a late lock.
+                let _ = unsafe { self.mmio.read32(ptp_codec::REG_TXSTMPH) };
+                ptp.timeouts += 1;
+                ptp.cancel_pending(110);
+            }
+        }
+        ptp.events.pop_front()
+    }
+
+    /// The captured RX timestamp for the frame just drained, when
+    /// RX timestamping is on and RXSTMP holds a valid stamp
+    /// (reading RXSTMPH clears the lock). One register pair, so
+    /// at most one frame per drain batch carries it — the same
+    /// limit Linux's 82576 register path has.
+    pub fn ptp_rx_timestamp_ns(&self) -> Option<u64> {
+        let ptp = self.ptp.lock();
+        if !ptp.config.rx {
+            return None;
+        }
+        // SAFETY: mapped BAR0, owned by this controller.
+        let ctl = unsafe { self.mmio.read32(ptp_codec::REG_TSYNCRXCTL) };
+        if ctl & ptp_codec::TSYNC_VALID == 0 {
+            return None;
+        }
+        // SAFETY: same mapping; RXSTMPH read clears valid.
+        let (lo, hi) = unsafe {
+            (
+                self.mmio.read32(ptp_codec::REG_RXSTMPL),
+                self.mmio.read32(ptp_codec::REG_RXSTMPH),
+            )
+        };
+        ptp_codec::systim_join(lo, hi)
     }
 
     /// Opt a VID into the hardware VLAN filter: update the shadow and
@@ -4204,6 +4513,56 @@ impl narf_net::iface::DeviceControl for IgbMtuControl {
 }
 
 impl narf_net::nic::NicControl for IgbMtuControl {
+    /// Linux `igb_get_pauseparam`: the configured policy.
+    fn pause_status(&self) -> narf_net::nic::Result<narf_net::nic::Pause> {
+        let p = self.controller.pause();
+        Ok(narf_net::nic::Pause {
+            autoneg: p.autoneg,
+            rx: p.rx_pause,
+            tx: p.tx_pause,
+        })
+    }
+
+    /// Linux `igb_set_pauseparam`.
+    fn set_pauseparam(&self, pause: narf_net::nic::Pause) -> narf_net::nic::Result<()> {
+        self.controller.set_pause(EthtoolPause {
+            autoneg: pause.autoneg,
+            rx_pause: pause.rx,
+            tx_pause: pause.tx,
+        });
+        Ok(())
+    }
+
+    /// ethtool `ts_info` (#4076): software timestamping plus
+    /// `SOF_TIMESTAMPING_RAW_HARDWARE` for the registered PHC;
+    /// TX_ON + FILTER_ALL capture claimed (delivery below).
+    fn timestamp_info(&self) -> (u32, u32, u32) {
+        // igc's tuple for the same TSYNC block: TX_OFF|TX_ON,
+        // FILTER_NONE|FILTER_ALL, RAW_HARDWARE PHC.
+        (0x47, 3, 3)
+    }
+    fn take_timestamp(&self) -> narf_net::nic::Result<Option<narf_net::nic::Timestamp>> {
+        Ok(self.controller.ptp_take_timestamp())
+    }
+    fn clock_index(&self) -> i32 {
+        self.controller.phc_index.load(Ordering::Acquire)
+    }
+    fn clock_get(&self) -> narf_net::nic::Result<u64> {
+        self.controller.clock_read_ns()
+    }
+    fn clock_set(&self, ns: u64) -> narf_net::nic::Result<()> {
+        self.controller.clock_set_ns(ns)
+    }
+    fn clock_adjust(&self, delta_ns: i64, ppb: i32) -> narf_net::nic::Result<()> {
+        self.controller.clock_adjust(delta_ns, ppb)
+    }
+    fn timestamp_config(&self) -> narf_net::nic::Result<narf_net::nic::TimestampConfig> {
+        Ok(self.controller.ptp_config())
+    }
+    fn timestamps(&self, config: narf_net::nic::TimestampConfig) -> narf_net::nic::Result<()> {
+        self.controller.set_ptp_config(config)
+    }
+
     /// Linux `sriov_numvfs` read: VFs enabled through the admin path.
     fn sriov_num_vfs(&self) -> narf_net::nic::Result<u16> {
         Ok(self.controller.sriov_num_vfs())
@@ -4608,6 +4967,29 @@ fn live_controller(index: usize) -> Option<Arc<Igb>> {
         .cloned()
 }
 
+/// PHC registry handle for one igb port (#4076): weak, so an open
+/// `/dev/ptpN` never keeps a detached controller alive; reads
+/// after detach fail ENODEV through the clock methods.
+#[derive(Debug)]
+struct IgbPhcDevice(alloc::sync::Weak<Igb>);
+impl narf_time::phc::HardwareClock for IgbPhcDevice {
+    fn read_ns(&self) -> Result<u64, i32> {
+        self.0.upgrade().ok_or(19)?.clock_read_ns()
+    }
+    fn set_ns(&self, ns: u64) -> Result<(), i32> {
+        self.0.upgrade().ok_or(19)?.clock_set_ns(ns)
+    }
+    fn adjust(&self, delta_ns: i64, ppb: i32) -> Result<(), i32> {
+        self.0.upgrade().ok_or(19)?.clock_adjust(delta_ns, ppb)
+    }
+    fn max_adjust_ppb(&self) -> u32 {
+        ptp_codec::MAX_PPB
+    }
+    fn frequency_ppb(&self) -> i32 {
+        self.0.upgrade().map_or(0, |c| c.ptp.lock().ppb)
+    }
+}
+
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
     // A second probe of the SAME live function is a no-op success
     // (the old idempotent behaviour): the bus re-walks devices, and
@@ -4672,6 +5054,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     };
     narf_net::iface::set_driver_info(&name, "igb", None, bus_info);
     narf_net::iface::set_device_control(&name, mtu_control);
+    narf_net::iface::set_owned_send_context(&name, index as u64, igb_send_frame_owned);
     crate::publish::publish_link(&name, link_sample);
     narf_net::iface::set_offloads(
         &name,
@@ -4680,6 +5063,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         },
     );
     dev.ifname.set(name);
+    // PTP hardware clock (#4076): register before publishing the
+    // datapath so ethtool ts_info never reports a clock index
+    // that /dev/ptpN cannot open. Detach unregisters it.
+    let phc = narf_time::phc::register(Arc::new(IgbPhcDevice(Arc::downgrade(&dev))));
+    dev.phc_index.store(phc as i32, Ordering::Release);
+    narf_filesystem::devfs_ptp::register();
     // Device-PM registration (#793): system suspend fans out
     // through `Igb::suspend(false)` / `Igb::resume` via the
     // `DevicePmOps` impl above. The registry is idempotent on the
@@ -4714,6 +5103,34 @@ fn igb_send_frame(cookie: u64, frame: &[u8], meta: narf_net::TxMeta) -> Result<(
     let ctrl = live_controller(cookie as usize).ok_or(())?;
     ctrl.tx(frame, &meta).map_err(|_| ())
 }
+/// Owned-frame send hook: carries `tx_timing()`'s timestamp
+/// cookie, which the slice hook cannot. Reserves the TXSTMP
+/// register before the frame leaves; on success the request is
+/// marked in-progress so the stack keeps it alive until
+/// `take_timestamp` delivers (or times out) the stamp.
+fn igb_send_frame_owned(
+    cookie: u64,
+    frame: narf_net::Frame,
+    meta: narf_net::TxMeta,
+) -> Result<(), ()> {
+    let ctrl = live_controller(cookie as usize).ok_or(())?;
+    let stamp_cookie = frame.tx_timing().timestamp_cookie;
+    let tstamp = frame.tx_tstamp().cloned();
+    let reserved = stamp_cookie.is_some_and(|c| ctrl.ptp_reserve_tx(c));
+    let result = ctrl.tx(frame.payload(), &meta).map_err(|_| ());
+    match (&result, stamp_cookie) {
+        (Ok(()), Some(_)) if reserved => {
+            if let Some(tstamp) = tstamp {
+                tstamp.set_in_progress();
+                tstamp.keep();
+                tstamp.skb_tx_timestamp();
+            }
+        }
+        (Err(()), Some(c)) if reserved => ctrl.ptp_unreserve_tx(c),
+        _ => {}
+    }
+    result
+}
 
 /// Detach the bound igb device at `index`, if any: device half (mask,
 /// disable queues, clear WoL, set the datapath gate), then the
@@ -4734,6 +5151,10 @@ pub fn igb_detach(index: usize) {
         return;
     }
     device.detach_device();
+    let phc = device.phc_index.swap(-1, Ordering::AcqRel);
+    if phc >= 0 {
+        narf_time::phc::unregister(phc as u32);
+    }
     let name = device.ifname();
     crate::publish::publish_link(name, crate::publish::LinkSample::DOWN);
     crate::publish::clear_rx_mirror_attached(name);
@@ -4762,7 +5183,8 @@ pub fn igb_rx_pump_step() -> bool {
     let mut any = false;
     for c in controllers {
         if c.rx_recv_in_place(|frame| {
-            narf_net::iface::on_rx_frame_from(c.ifname(), frame);
+            let ts = c.ptp_rx_timestamp_ns();
+            narf_net::iface::on_native_rx_timestamped(c.ifname(), frame, ts);
         }) {
             any = true;
         }
@@ -4904,7 +5326,8 @@ const RX_DRAIN_BUDGET: usize = narf_net::napi::DEFAULT_BUDGET as usize;
 /// whole budget (work may be left).
 fn igb_napi_poll(device: &Igb) -> (u32, bool) {
     let drained = device.rx_drain_in_place(RX_DRAIN_BUDGET, |frame| {
-        narf_net::iface::on_rx_frame_from(device.ifname(), frame);
+        let ts = device.ptp_rx_timestamp_ns();
+        narf_net::iface::on_native_rx_timestamped(device.ifname(), frame, ts);
     });
     (drained as u32, drained == RX_DRAIN_BUDGET)
 }
@@ -5031,7 +5454,7 @@ impl narf_net::watchdog::NetdevWatchdog for Igb {
 
 #[cfg(any(test, feature = "builtin"))]
 mod tests {
-    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
     use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -5044,25 +5467,25 @@ mod tests {
         rxcsum_rss_word, rxdctl_word, strip_vlan_tag_in_place, txdctl_word, usecs_to_eitr,
         vfta_bit, vfta_word, wol_supported, wol_suspend_program, wus_clear_word,
         wus_delivered_wake_packet, AdvRxDescRead, AdvRxDescWb, AdvTxCtxtDesc, AdvTxDataDesc,
-        DmaBuffer, DomainId, Frame, Igb, IgbStats, IrqSafeSpinLock, IvarScheme, MmioRegion, TxMeta,
-        TxRingCursor, VlanFilter, WolFilters, ADVTXD_DCMD_DEXT, ADVTXD_DTYP_CTXT, ADV_RXD_STAT_VP,
-        CTRL_ADVD3WUC, CTRL_RST, EEPROM_APME, EITR_CNT_IGNR, EITR_START, IGB_82576, IGB_82576_NS,
-        IGB_DRIVER_VERSION, IGB_I210_COPPER, IGB_I211_COPPER, IGB_I350_COPPER, IGB_MAX_QUEUES,
-        IGB_MAX_QUEUES_82575, IGB_MAX_QUEUES_I211, IGB_STAT_NAMES, IVAR_VALID, MRQC_ENABLE_RSS_MQ,
-        MRQC_ENABLE_VMDQ, MRQC_ENABLE_VMDQ_RSS_MQ, MRQC_FIELD_IPV4, MRQC_FIELD_IPV4_TCP,
-        MRQC_FIELD_IPV4_UDP, MRQC_FIELD_IPV6, MRQC_FIELD_IPV6_TCP, MRQC_FIELD_IPV6_TCP_EX,
-        MRQC_FIELD_IPV6_UDP, PHY_BMCR_PWRDOWN, QUEUE_ENABLE, RAH_AV, RCTL_BAM, RCTL_BSIZE_16K,
-        RCTL_EN, RCTL_LPE, RCTL_MPE, RCTL_SECRC, RCTL_SUSPEND_ARMED, RCTL_SUSPEND_OFF, RCTL_UPE,
-        REG_CTRL, REG_EIAC, REG_EIAM, REG_EIMC, REG_EIMS, REG_EITR0, REG_ICR, REG_IMC, REG_IMS,
-        REG_IVAR0, REG_IVAR_MISC, REG_MRQC, REG_RAH0, REG_RAL0, REG_RDBAH, REG_RDBAL, REG_RDH,
-        REG_RDLEN, REG_RDT, REG_RETA_BASE, REG_RLPML, REG_RSSRK_BASE, REG_RXCSUM, REG_RXDCTL0,
-        REG_SRRCTL_Q0, REG_STATUS, REG_TDBAH, REG_TDBAL, REG_TDH, REG_TDLEN, REG_TDT, REG_TXDCTL0,
-        REG_VET, REG_VFTA_BASE, REG_WUC, REG_WUFC, REG_WUS, RETA_REGS, RETA_SIZE, RSS_KEY_SIZE,
-        RXCSUM_CRCOFL, RXCSUM_PCSD, RX_RING_LEN, RX_RING_N, SRRCTL_BSIZEPKT_MASK,
-        SRRCTL_DESCTYPE_ADV_ONEBUF, TCTL_EN, TCTL_PSP, TCTL_SUSPEND_OFF, TXD_STAT_DD,
-        TX_CTXT_VLAN_MASK, TX_CTXT_VLAN_SHIFT, TX_RING_LEN, TX_RING_N, TX_RING_USABLE,
-        TX_TIMEOUT_NS, VET_8021Q, VFTA_WORDS, WUC_PME_EN, WUFC_LNKC, WUFC_MAG, WUFC_MC, WUS_ARPD,
-        WUS_IPV6,
+        DmaBuffer, DomainId, EthtoolPause, Frame, Igb, IgbStats, IrqSafeSpinLock, IvarScheme,
+        MmioRegion, PtpState, TxMeta, TxRingCursor, VlanFilter, WolFilters, ADVTXD_DCMD_DEXT,
+        ADVTXD_DTYP_CTXT, ADV_RXD_STAT_VP, CTRL_ADVD3WUC, CTRL_RST, EEPROM_APME, EITR_CNT_IGNR,
+        EITR_START, IGB_82576, IGB_82576_NS, IGB_DRIVER_VERSION, IGB_I210_COPPER, IGB_I211_COPPER,
+        IGB_I350_COPPER, IGB_MAX_QUEUES, IGB_MAX_QUEUES_82575, IGB_MAX_QUEUES_I211, IGB_STAT_NAMES,
+        IVAR_VALID, MRQC_ENABLE_RSS_MQ, MRQC_ENABLE_VMDQ, MRQC_ENABLE_VMDQ_RSS_MQ, MRQC_FIELD_IPV4,
+        MRQC_FIELD_IPV4_TCP, MRQC_FIELD_IPV4_UDP, MRQC_FIELD_IPV6, MRQC_FIELD_IPV6_TCP,
+        MRQC_FIELD_IPV6_TCP_EX, MRQC_FIELD_IPV6_UDP, PHY_BMCR_PWRDOWN, QUEUE_ENABLE, RAH_AV,
+        RCTL_BAM, RCTL_BSIZE_16K, RCTL_EN, RCTL_LPE, RCTL_MPE, RCTL_SECRC, RCTL_SUSPEND_ARMED,
+        RCTL_SUSPEND_OFF, RCTL_UPE, REG_CTRL, REG_EIAC, REG_EIAM, REG_EIMC, REG_EIMS, REG_EITR0,
+        REG_ICR, REG_IMC, REG_IMS, REG_IVAR0, REG_IVAR_MISC, REG_MRQC, REG_RAH0, REG_RAL0,
+        REG_RDBAH, REG_RDBAL, REG_RDH, REG_RDLEN, REG_RDT, REG_RETA_BASE, REG_RLPML,
+        REG_RSSRK_BASE, REG_RXCSUM, REG_RXDCTL0, REG_SRRCTL_Q0, REG_STATUS, REG_TDBAH, REG_TDBAL,
+        REG_TDH, REG_TDLEN, REG_TDT, REG_TXDCTL0, REG_VET, REG_VFTA_BASE, REG_WUC, REG_WUFC,
+        REG_WUS, RETA_REGS, RETA_SIZE, RSS_KEY_SIZE, RXCSUM_CRCOFL, RXCSUM_PCSD, RX_RING_LEN,
+        RX_RING_N, SRRCTL_BSIZEPKT_MASK, SRRCTL_DESCTYPE_ADV_ONEBUF, TCTL_EN, TCTL_PSP,
+        TCTL_SUSPEND_OFF, TXD_STAT_DD, TX_CTXT_VLAN_MASK, TX_CTXT_VLAN_SHIFT, TX_RING_LEN,
+        TX_RING_N, TX_RING_USABLE, TX_TIMEOUT_NS, VET_8021Q, VFTA_WORDS, WUC_PME_EN, WUFC_LNKC,
+        WUFC_MAG, WUFC_MC, WUS_ARPD, WUS_IPV6,
     };
 
     fn smoke_igb_extended_interrupt_layout() -> TestResult {
@@ -5170,6 +5593,7 @@ mod tests {
             sriov_auth: IrqSafeSpinLock::new(None),
             stats: IgbStats::default(),
             wol_filters: IrqSafeSpinLock::new(WolFilters::default()),
+            pause: IrqSafeSpinLock::new(EthtoolPause::default()),
             suspended: AtomicBool::new(false),
             detached: AtomicBool::new(false),
             recovering: AtomicBool::new(false),
@@ -5188,9 +5612,103 @@ mod tests {
             mb_pending: AtomicBool::new(false),
             rx_ipc_ring: IrqSafeSpinLock::new(None),
             tx_ipc_ring: IrqSafeSpinLock::new(None),
+            ptp: IrqSafeSpinLock::new(PtpState::new()),
+            phc_index: AtomicI32::new(-1),
         };
         Some((igb, backing))
     }
+
+    /// #4076: igb PHC clock over fake MMIO — set/read round-trip
+    /// through SYSTIML/SYSTIMH, TIMINCA ppb programming with range
+    /// refusal, hwtstamp enable refused (capture not delivered),
+    /// and PHC registration reporting a live clock index.
+    fn smoke_igb_phc_clock() -> TestResult {
+        use narf_net::nic::NicControl;
+        let Some((igb, _backing)) = fixture_igb_vt() else {
+            return TestResult::Fail("igb PHC fixture allocation failed");
+        };
+        let igb = alloc::sync::Arc::new(igb);
+        if igb.clock_set_ns(1_500_000_001).is_err() || igb.clock_read_ns() != Ok(1_500_000_001) {
+            return TestResult::Fail("igb SYSTIM set/read round-trip wrong");
+        }
+        if igb.clock_set_ns(u64::MAX).is_ok() {
+            return TestResult::Fail("igb clock accepted out-of-range set");
+        }
+        if igb.clock_adjust(500_000_000, -1_000).is_err()
+            || igb.clock_read_ns() != Ok(2_000_000_001)
+            || igb.ptp.lock().ppb != -1_000
+        {
+            return TestResult::Fail("igb clock adjust step/frequency wrong");
+        }
+        // SAFETY: fixture-owned MMIO backing.
+        let timinca = unsafe { igb.mmio.read32(super::ptp_codec::REG_TIMINCA) };
+        if timinca & 0x8000_0000 == 0 {
+            return TestResult::Fail("igb TIMINCA sign bit not programmed");
+        }
+        if igb.clock_adjust(0, 62_500_000).is_ok() || igb.ptp.lock().ppb != -1_000 {
+            return TestResult::Fail("igb clock accepted out-of-range ppb");
+        }
+        let control = super::IgbMtuControl {
+            controller: igb.clone(),
+        };
+        if control.clock_index() != -1 || control.timestamp_info() != (0x47, 3, 3) {
+            return TestResult::Fail("igb ts_info/clock_index wrong before registration");
+        }
+        // Capture delivery: enable TX+RX, reserve a cookie, plant a
+        // valid TXSTMP, and collect it through take_timestamp; RX
+        // stamp reads back through ptp_rx_timestamp_ns.
+        if control
+            .timestamps(narf_net::nic::TimestampConfig { tx: true, rx: true })
+            .is_err()
+            || !igb.ptp_reserve_tx(77)
+            || igb.ptp_reserve_tx(78)
+        {
+            return TestResult::Fail("igb hwtstamp enable/reserve wrong");
+        }
+        // SAFETY: fixture-owned MMIO backing.
+        unsafe {
+            igb.mmio.write32(super::ptp_codec::REG_TXSTMPL, 500_000_001);
+            igb.mmio.write32(super::ptp_codec::REG_TXSTMPH, 2);
+            igb.mmio.write32(
+                super::ptp_codec::REG_TSYNCTXCTL,
+                super::ptp_codec::TSYNC_ENABLED | super::ptp_codec::TSYNC_VALID,
+            );
+            igb.mmio.write32(super::ptp_codec::REG_RXSTMPL, 250);
+            igb.mmio.write32(super::ptp_codec::REG_RXSTMPH, 3);
+            igb.mmio.write32(
+                super::ptp_codec::REG_TSYNCRXCTL,
+                super::ptp_codec::TSYNC_ENABLED
+                    | super::ptp_codec::TSYNCRXCTL_TYPE_ALL
+                    | super::ptp_codec::TSYNC_VALID,
+            );
+        }
+        let event = control.take_timestamp();
+        if !matches!(event, Ok(Some(e)) if e.cookie == 77
+            && e.nanoseconds == 2_500_000_001 && e.error.is_none())
+            || igb.ptp_rx_timestamp_ns() != Some(3_000_000_250)
+        {
+            return TestResult::Fail("igb TX/RX timestamp capture delivery wrong");
+        }
+        if control
+            .timestamps(narf_net::nic::TimestampConfig::default())
+            .is_err()
+        {
+            return TestResult::Fail("igb hwtstamp disable refused");
+        }
+        let index = narf_time::phc::register(alloc::sync::Arc::new(super::IgbPhcDevice(
+            alloc::sync::Arc::downgrade(&igb),
+        )));
+        igb.phc_index.store(index as i32, Ordering::Release);
+        let registered = control.clock_index() == index as i32
+            && narf_time::phc::get(index).is_some_and(|c| c.read_ns() == Ok(2_000_000_001));
+        narf_time::phc::unregister(index);
+        igb.phc_index.store(-1, Ordering::Release);
+        if !registered || narf_time::phc::get(index).is_some() {
+            return TestResult::Fail("igb PHC registration/unregistration wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/igb", smoke_igb_phc_clock);
 
     fn smoke_igb_mailbox_pump_reset_and_mac() -> TestResult {
         let Some((igb, _backing)) = fixture_igb_vt() else {
@@ -6813,6 +7331,7 @@ mod tests {
                 sriov_auth: IrqSafeSpinLock::new(None),
                 stats: IgbStats::default(),
                 wol_filters: IrqSafeSpinLock::new(WolFilters::default()),
+                pause: IrqSafeSpinLock::new(EthtoolPause::default()),
                 suspended: AtomicBool::new(false),
                 detached: AtomicBool::new(false),
                 recovering: AtomicBool::new(false),
@@ -6831,6 +7350,8 @@ mod tests {
                 mb_pending: AtomicBool::new(false),
                 rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
                 tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
+                ptp: IrqSafeSpinLock::new(PtpState::new()),
+                phc_index: AtomicI32::new(-1),
             };
             // Bring-up register program (steps 3, 6–7), minus the
             // IRQ install: link up, rings, filters.
@@ -7665,4 +8186,91 @@ mod tests {
         "drivers/net/igb-softirq",
         smoke_igb_softirq_pump_runs_like_napi
     );
+}
+
+/// igb PTP clock registers (Linux `igb_ptp.c`, I210/I350 family):
+/// the same SYSTIM block the igc driver already drives at
+/// `0xb600..0xb60c`. This is the pure codec half of registering
+/// an igb PHC (#4076): register offsets, the latched
+/// seconds/nanoseconds split, and the TIMINCA frequency word.
+/// Wired to `narf_time::phc::register` at probe (#4076); TX/RX
+/// TX/RX capture delivers through the TSYNC register pair.
+pub mod ptp_codec {
+    /// `SYSTIML`: nanoseconds, reading it latches `SYSTIMH`.
+    pub const REG_SYSTIML: u64 = 0xb600;
+    /// `SYSTIMH`: seconds.
+    pub const REG_SYSTIMH: u64 = 0xb604;
+    /// `TIMINCA`: increment attributes (rate + sign).
+    pub const REG_TIMINCA: u64 = 0xb608;
+    /// `TSYNCTXCTL`: TX timestamp control (igc programs 0xb614).
+    pub const REG_TSYNCTXCTL: u64 = 0xb614;
+    /// `TSYNCRXCTL`: RX timestamp control (igc programs 0xb620).
+    pub const REG_TSYNCRXCTL: u64 = 0xb620;
+    /// `TXSTMPL`: captured TX timestamp, nanoseconds.
+    pub const REG_TXSTMPL: u64 = 0xb618;
+    /// `TXSTMPH`: captured TX timestamp, seconds; reading clears valid.
+    pub const REG_TXSTMPH: u64 = 0xb61c;
+    /// `RXSTMPL`: captured RX timestamp, nanoseconds.
+    pub const REG_RXSTMPL: u64 = 0xb624;
+    /// `RXSTMPH`: captured RX timestamp, seconds; reading clears valid.
+    pub const REG_RXSTMPH: u64 = 0xb628;
+    /// `TSYNCTXCTL.VALID` / `TSYNCRXCTL.VALID`: stamp captured.
+    pub const TSYNC_VALID: u32 = 1 << 0;
+    /// `TSYNCTXCTL.ENABLED` / `TSYNCRXCTL.ENABLED`.
+    pub const TSYNC_ENABLED: u32 = 1 << 4;
+    /// `TSYNCRXCTL.TYPE_ALL`: timestamp every RX frame.
+    pub const TSYNCRXCTL_TYPE_ALL: u32 = 0x08;
+
+    /// Largest |ppb| the TIMINCA encoding accepts (igc bound).
+    pub const MAX_PPB: u32 = 62_499_999;
+
+    /// Split a nanosecond clock reading into the SYSTIML/SYSTIMH
+    /// pair; `None` past the 32-bit seconds field.
+    pub fn systim_split(ns: u64) -> Option<(u32, u32)> {
+        let sec = ns / 1_000_000_000;
+        if sec > u64::from(u32::MAX) {
+            return None;
+        }
+        Some(((ns % 1_000_000_000) as u32, sec as u32))
+    }
+
+    /// Join a SYSTIML/SYSTIMH pair; `None` when the nanoseconds
+    /// field is out of range (clock unavailable / floating bus).
+    pub fn systim_join(ns_field: u32, sec_field: u32) -> Option<u64> {
+        if ns_field >= 1_000_000_000 {
+            return None;
+        }
+        Some(u64::from(sec_field) * 1_000_000_000 + u64::from(ns_field))
+    }
+
+    /// TIMINCA word for a frequency adjustment in ppb, sign in
+    /// bit 31 (the igc `frequency` encoding); `None` out of range.
+    pub fn timinca_word(ppb: i32) -> Option<u32> {
+        if ppb.unsigned_abs() > MAX_PPB {
+            return None;
+        }
+        let rate = (u64::from(ppb.unsigned_abs()) * 1_073_741_824 / 78_125_000) as u32;
+        Some(rate | if ppb < 0 { 0x8000_0000 } else { 0 })
+    }
+}
+
+#[cfg(test)]
+mod lanef_igb_ptp_tests {
+    use super::ptp_codec::*;
+
+    #[test]
+    fn systim_round_trip_and_range() {
+        assert_eq!(systim_split(1_500_000_001), Some((500_000_001, 1)));
+        assert_eq!(systim_join(500_000_001, 1), Some(1_500_000_001));
+        assert_eq!(systim_join(1_000_000_000, 1), None);
+        assert_eq!(systim_split(u64::MAX), None);
+    }
+
+    #[test]
+    fn timinca_sign_and_range() {
+        assert_eq!(timinca_word(0), Some(0));
+        assert!(timinca_word(-1).is_some_and(|w| w & 0x8000_0000 != 0));
+        assert_eq!(timinca_word(62_500_000), None);
+        assert_eq!(REG_SYSTIML + 4, REG_SYSTIMH);
+    }
 }

@@ -1,6 +1,6 @@
 # Linux `perf` compatibility audit
 
-Status: initial full-surface audit, 2026-07-25.
+Status: initial full-surface audit, 2026-07-25; permission/cgroup rows refreshed 2026-12-16 against main fc9ce1ab (other rows may lag merged work — verify in code).
 
 Target: run an unmodified Linux `perf` CLI on NARF, beginning with
 `perf stat` and fixed-period `perf record`. Remaining scheduler-attribution
@@ -40,7 +40,7 @@ over that authority; it is not a second PMU subsystem.
 | `perf trace` | tracepoint PMU, tracefs event metadata | unsupported | NARF tracing rings are not yet projected as Linux tracepoints. |
 | `perf top` | sampling plus periodic display | partial (x86_64 and aarch64 PMUv3) | Uses the same genuine overflow and mmap-ring path as `perf record`, including CPU-scoped attribution for system-wide events. A bounded 64-snapshot per-CPU IRQ ring absorbs bursts and preserves each overflow's event identity and period; full rings report event-attributed loss. Symbolized kernel display remains unavailable while the Linux adapter intentionally restricts `/proc/kallsyms` pending capability authorization. |
 | probes (`kprobe`, `uprobe`) | probe PMUs, tracefs dynamic events | unsupported | Must be capability-gated when added. |
-| cgroup mode | `PERF_FLAG_PID_CGROUP`, cgroup scheduler hooks | unsupported | Deferred with scheduler attribution. |
+| cgroup mode | `PERF_FLAG_PID_CGROUP`, cgroup scheduler hooks | supported slice | Counting events for a cgroup subtree on a CPU (#3896); `PERF_SAMPLE_CGROUP` sample field still refused (EINVAL). |
 | BPF attachment | SET_BPF ioctl, BPF runtime | **SET_BPF supported** | Returns `ENOTTY`; no BPF program loading, execution, attachment, query, or synthesized BPF records are implemented. Perf's `bpf_event` metadata selector is accepted only on its dummy sideband event; because no BPF objects can exist, that event domain is empty and perf may print its normal synthesis warning. |
 
 ## `perf_event_open` audit
@@ -64,21 +64,26 @@ Implemented:
 - `PERF_EVENT_IOC_ENABLE`, `DISABLE`, `REFRESH`, `RESET`, and `ID`.
 
 Software-event admission (`PERF_TYPE_SOFTWARE`): `cpu-clock`,
-`task-clock`, and `dummy` are implemented. `page-faults`,
+`task-clock`, `dummy`, and the seven real counters (`page-faults`,
 `context-switches`, `cpu-migrations`, `page-faults-min`,
-`page-faults-maj`, `alignment-faults`, `emulation-faults`,
-`bpf-output`, and `cgroup-switches` are recognized and declined with
-`EOPNOTSUPP` — no scheduler, fault, emulation, BPF-output, or cgroup
-attribution backend exists yet, so the CLI reports them as
-`<not supported>` rather than receiving fabricated counts.
+`page-faults-maj`, `alignment-faults`, `cgroup-switches`) are
+implemented. `emulation-faults` and `bpf-output` are recognized and
+declined with `EOPNOTSUPP` — no countable source exists, so the CLI
+reports them as `<not supported>` rather than fabricated counts.
 
 Gaps:
 
-- Pinned/exclusive events, filters, SIGTRAP delivery, and
-  namespace/cgroup modes are absent.
-- No security policy equivalent to Linux
-  `perf_event_paranoid`/`CAP_PERFMON` has been projected into the Linux ABI.
-  The final adapter must derive authorization from NARF PMU capabilities.
+- `perf_check_permission` is enforced: `perf_event_paranoid` gates
+  kernel-inclusive (> 1), CPU-wide (> 0) and `PERF_SAMPLE_RAW` (> -1)
+  events for callers without `CAP_PERFMON`/`CAP_SYS_ADMIN`, and a named
+  task needs ptrace access; refusals are `EACCES`.
+- Remaining gaps include `PERF_TYPE_BREAKPOINT`, branch-stack
+  (`PERF_SAMPLE_BRANCH_STACK`), `PERF_SAMPLE_REGS_INTR`,
+  `PERF_SAMPLE_CGROUP`, `context_switch`/`namespaces`/`inherit_stat`/
+  `exclude_idle` attr flags, kprobe/uprobe PMUs and tracefs event
+  projection for `perf trace`, uncore/IBS/PEBS precise sampling, and
+  kernel callchains (user FP callchains and DWARF via
+  `STACK_USER`+`REGS_USER` work).
 
 ## Accuracy findings
 

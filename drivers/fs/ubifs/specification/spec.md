@@ -36,7 +36,8 @@ The mount follows `ubifs_fill_super` and `mount_ubifs`:
   empty UBI volume: read-only").
 - The superblock is checked as `validate_sb` does. A format newer than 5
   mounts only if its read-only compatibility version is 0. Unknown feature
-  flags, authentication and encryption are `EINVAL`. When the volume is
+  flags and authentication are `EINVAL`, and so is encryption on a format
+  older than 5 (format 5 has the double hash encrypted names need). When the volume is
   bigger than the filesystem, the LEB count grows to it (up to the
   superblock's maximum) in memory, as Linux's auto-resize does read-only.
 - The master node is the last one in LEB 1, which must match LEB 2's. When
@@ -78,6 +79,31 @@ Nothing is written to the volume.
   `validate_inode` and `ubifs_iget` do.
 - Extended attributes are read by name and listed in key order; a missing
   name is `ENODATA`.
+- fscrypt (`crypto.c`), read-only. An inode with `UBIFS_CRYPT_FL` keeps
+  its fscrypt context in the extended attribute `c`, which listings hide
+  and `getxattr` cannot read (`EOPNOTSUPP`). The volume holds an fscrypt
+  keyring (`FsParams`: 4 KiB data units, no stable or 32-bit inode
+  numbers, so `IV_INO_LBLK_*` policies are refused); a node unlocks when
+  its master key is present. An encrypted data node holds the compressed
+  block zero-padded to 16 bytes and encrypted as data unit `block`;
+  `compr_size` must be non-zero, at most 4 KiB and within the data
+  (`EINVAL`), and only that much is decompressed. Directory entries are
+  hashed over the ciphertext name and carry a cookie: with the key, names
+  are decrypted and a lookup encrypts the name; without it, the listing
+  gives no-key names, a short one resolves by its ciphertext and a long
+  one by hash and cookie (`ubifs_tnc_lookup_dh`, `EOPNOTSUPP` without the
+  double hash). A locked regular file cannot be opened or read
+  (`ENOKEY`); an encrypted symlink reads as its target or no-key name,
+  and `stat` reports that length. A directory or symlink under an
+  encrypted directory with another policy is `EPERM` to look up, and a
+  regular file that is not of the directory's policy is `EPERM` to open
+  through it (`DirOps::check_open_child`, `fscrypt_file_open`; `ENOKEY`
+  first when the file's own key is absent). The fscrypt ioctls
+  are served on files and directories: `FS_IOC_SET_ENCRYPTION_POLICY` is
+  `EROFS` (first, on a filesystem without the encryption flag, as
+  `ubifs_enable_encryption`), `FS_IOC_GET_ENCRYPTION_PWSALT` is `ENOTTY`,
+  and key removal locks the inodes nothing holds (`FILES_BUSY` for the
+  rest).
 - `statfs` reports `UBIFS_SUPER_MAGIC` (`0x24051905`), 4 KiB blocks, the
   block count of `init_constants_master`, free space as
   `ubifs_get_free_space` computes it from the master node's totals, 255-byte
@@ -89,6 +115,7 @@ Nothing is written to the volume.
   and budgeting. UBIFS is read-only, so `statfs` cannot count journal
   changes since the last commit.
 - The index is loaded whole at mount instead of being paged in.
-- Authentication (`auth.c`), fscrypt (`crypto.c`), bulk read, and ACL or
-  security-label handlers for extended attributes. Data CRCs are always
+- Authentication (`auth.c`), bulk read, and ACL or security-label
+  handlers for extended attributes. fscrypt writes (new encrypted inodes,
+  setting a policy) go with the rest of writing. Data CRCs are always
   checked, whatever `chk_data_crc` says.

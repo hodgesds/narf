@@ -89,6 +89,7 @@ fn restrict(domain: &mut narf_wireless::reg::RegulatoryDomain, flags: RegFlags, 
         max_bandwidth_mhz: width,
         max_power_dbm: 27,
         flags,
+            dfs_cac_ms: 0,
     });
 }
 

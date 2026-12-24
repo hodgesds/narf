@@ -18,7 +18,7 @@ use narf_memory::module_text::{self, ModuleTextError, Prot};
 
 use crate::domain;
 use crate::elf::{
-    enumerate_sections, parse_header, parse_section, sections::SECT_MODINFO,
+    enumerate_sections, parse_header, parse_section, section_name, sections::SECT_MODINFO,
     sections::SECT_NARF_KPARAMS, Elf64Header, HeaderError, SymbolTable, EM_AARCH64, EM_X86_64,
     SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHT_NOBITS, SHT_PROGBITS, SHT_RELA, SHT_STRTAB,
     SHT_SYMTAB,
@@ -126,6 +126,14 @@ impl From<VersionsError> for LoadError {
     }
 }
 
+/// One retained module symbol for `/proc/kallsyms`.
+#[derive(Clone, Debug)]
+pub struct ModuleSymbol {
+    pub name: String,
+    pub addr: u64,
+    pub kind: u8,
+}
+
 /// A fully-loaded module.
 ///
 /// Storage in `text` / `rodata` / `data` / `bss` is owned by this
@@ -153,6 +161,12 @@ pub struct Module {
     /// Where each loadable section landed inside [`Module::image`]. Address
     /// and size only; the bytes live in the image.
     pub placements: Vec<SectionPlacement>,
+    /// Defined symbols retained for `/proc/kallsyms` (#4161):
+    /// name, runtime address and nm type letter, sorted by
+    /// address. Linux keeps the module symtab for the same reason
+    /// (`layout_symtab`); without it module samples do not
+    /// symbolise in perf.
+    pub kallsyms: Vec<ModuleSymbol>,
     /// Resolved init address — set during loading.
     pub init_addr: usize,
     /// Resolved exit address — `None` if module has no exit.
@@ -309,6 +323,7 @@ fn load_identified_elf(
     let built = build_image(image, &hdr, &manifest, &layout, &mut mem, symtab_pair);
     let BuiltImage {
         placements,
+        kallsyms,
         init_addr,
         exit_addr,
         params,
@@ -331,6 +346,7 @@ fn load_identified_elf(
         image_size: stored_size,
         image: IrqSafeSpinLock::new(Some(mem)),
         placements,
+        kallsyms,
         init_addr,
         exit_addr,
         params,
@@ -384,6 +400,7 @@ fn region_of(sh_flags: u64) -> Region {
 #[derive(Debug)]
 struct BuiltImage {
     placements: Vec<SectionPlacement>,
+    kallsyms: Vec<ModuleSymbol>,
     init_addr: usize,
     exit_addr: Option<usize>,
     params: Vec<ParamSlot>,
@@ -651,6 +668,7 @@ fn build_image(
         }
         placements.push(SectionPlacement {
             section_idx: idx,
+            name: alloc::string::String::from(section_name(bytes, hdr, &shdr)),
             target_addr: va,
             size,
         });
@@ -703,8 +721,11 @@ fn build_image(
         LoadError::Image(e)
     })?;
 
+    // Collect before `placements` moves into the image below.
+    let kallsyms = collect_kallsyms(&symbols, &placements);
     Ok(BuiltImage {
         placements,
+        kallsyms,
         init_addr,
         exit_addr,
         params,
@@ -796,15 +817,83 @@ fn find_symtab(
     Some((symtab, strtab))
 }
 
+/// Retain the module's defined symbols for `/proc/kallsyms`
+/// (#4161). Undefined references, section/file symbols and
+/// `SHN_ABS` symbols are skipped — an ABS value is an address the
+/// image merely claims, and publishing it would let a module
+/// forge a kernel-looking symbol. Kind letters follow `nm`:
+/// text/data/rodata/bss from the containing section, uppercase
+/// for global/weak binding. Names and count are capped so a
+/// hostile symtab cannot balloon kernel memory.
+fn collect_kallsyms(symbols: &SymbolTable, placements: &[SectionPlacement]) -> Vec<ModuleSymbol> {
+    use crate::elf::symbols::{STB_LOCAL, STT_FUNC, STT_NOTYPE, STT_OBJECT};
+    const MAX_SYMBOLS: usize = 65_536;
+    const MAX_NAME: usize = 512;
+    let mut out = Vec::new();
+    for i in 0..symbols.len() {
+        if out.len() >= MAX_SYMBOLS {
+            break;
+        }
+        let Some(sym) = symbols.get(i) else { continue };
+        if sym.is_undefined() || sym.st_shndx >= crate::elf::symbols::SHN_LORESERVE {
+            continue;
+        }
+        if !matches!(sym.ty(), STT_FUNC | STT_OBJECT | STT_NOTYPE) {
+            continue;
+        }
+        let name = symbols.name(&sym);
+        if name.is_empty() || name.len() > MAX_NAME {
+            continue;
+        }
+        let Some(addr) = resolve_local_address(&sym, placements) else {
+            continue;
+        };
+        let section = placements
+            .iter()
+            .find(|p| p.section_idx == sym.st_shndx as usize)
+            .map(|p| p.name.as_str())
+            .unwrap_or("");
+        let lower = if sym.ty() == STT_FUNC || section.starts_with(".text") {
+            b't'
+        } else if section.starts_with(".bss") {
+            b'b'
+        } else if section.starts_with(".rodata") {
+            b'r'
+        } else {
+            b'd'
+        };
+        let kind = if sym.bind() == STB_LOCAL {
+            lower
+        } else {
+            lower.to_ascii_uppercase()
+        };
+        out.push(ModuleSymbol {
+            name: String::from(name),
+            addr: addr as u64,
+            kind,
+        });
+    }
+    out.sort_by_key(|s| s.addr);
+    out
+}
+
 /// Locate `narf_module_init` (required) and `narf_module_exit`
 /// (optional) within the module's local symbols.
 ///
-/// Both `SHN_ABS` symbols (absolute address baked into `st_value` —
-/// commonly used by build-time tooling that knows the function's
-/// final VA) and section-relative symbols are honoured. Linux's
-/// `find_module_sections` does the same in `kernel/module/main.c`
-/// (`main.c:2606`); ABS symbols there land at their `st_value`
-/// unchanged.
+/// Production loads require section-relative symbols inside
+/// the module image. An `SHN_ABS` lifecycle symbol is an
+/// absolute address baked into `st_value` — honouring it
+/// verbatim would call an arbitrary kernel address chosen by
+/// the image author, bypassing the KABI link gate entirely
+/// (#4018 item 2; the relocator already rejects ABS for
+/// relocations, #4019). Linux honours ABS here
+/// (`kernel/module/main.c` `find_module_sections`), but real
+/// `.ko`s are section-relative; the only ABS users are the
+/// e2e fixtures pointing init/exit at kernel-resident
+/// functions, so ABS honouring is gated behind the
+/// `kernel-test` feature and refused otherwise. Any ABS
+/// lifecycle symbol refuses the load, even if a later
+/// section-relative symbol would override it — fail closed.
 fn find_lifecycle_symbols(
     symbols: &SymbolTable,
     placements: &[SectionPlacement],
@@ -821,30 +910,81 @@ fn find_lifecycle_symbols(
         }
         let name = symbols.name(&s);
         if name == "narf_module_init" {
-            init = resolve_local_address(&s, placements);
+            init = Some(resolve_lifecycle_address(&s, placements)?);
         } else if name == "narf_module_exit" {
-            exit = resolve_local_address(&s, placements);
+            exit = Some(resolve_lifecycle_address(&s, placements)?);
         }
     }
     let init = init.ok_or(LoadError::MissingInit)?;
     Ok((init, exit))
 }
 
-/// Resolve a defined symbol to a runtime address. Handles ABS
-/// (st_shndx == SHN_ABS) and section-relative symbols. Returns
-/// `None` if the symbol references a section we didn't lay out.
+/// Resolve one lifecycle symbol to a runtime address inside
+/// the module image. ABS is refused outside `kernel-test`
+/// builds; a section-relative `st_value` must land inside
+/// its placement (an unchecked offset is the same arbitrary
+/// address by another route).
+fn resolve_lifecycle_address(
+    sym: &crate::elf::Elf64Symbol,
+    placements: &[SectionPlacement],
+) -> Result<usize, LoadError> {
+    if sym.st_shndx == crate::elf::symbols::SHN_ABS {
+        #[cfg(feature = "kernel-test")]
+        {
+            // E2E fixtures only: ABS points at a kernel-resident
+            // function so init/exit firing is observable.
+            return Ok(sym.st_value as usize);
+        }
+        #[cfg(not(feature = "kernel-test"))]
+        {
+            return Err(LoadError::BadSection(
+                "SHN_ABS lifecycle symbol refused; section-relative required",
+            ));
+        }
+    }
+    resolve_local_address(sym, placements).ok_or(LoadError::BadSection(
+        "lifecycle symbol outside its placed section",
+    ))
+}
+
+/// Resolve a section-relative defined symbol to a runtime
+/// address, bounds-checked against its placement. `None`
+/// for ABS/reserved indices and out-of-section offsets —
+/// callers that publish or call the address must not see an
+/// author-chosen value.
 fn resolve_local_address(
     sym: &crate::elf::Elf64Symbol,
     placements: &[SectionPlacement],
 ) -> Option<usize> {
-    if sym.st_shndx == crate::elf::symbols::SHN_ABS {
-        // Absolute symbol — the value is the runtime address.
-        return Some(sym.st_value as usize);
-    }
     let p = placements
         .iter()
         .find(|p| p.section_idx == sym.st_shndx as usize)?;
-    Some((p.target_addr.wrapping_add(sym.st_value)) as usize)
+    section_relative_addr(p.target_addr, p.size, sym.st_value)
+}
+
+/// `target + offset` iff `offset` lands inside a section of
+/// `size` bytes at `target`. Pure, host-tested.
+fn section_relative_addr(target: u64, size: usize, offset: u64) -> Option<usize> {
+    if offset >= size as u64 {
+        return None;
+    }
+    target.checked_add(offset).map(|a| a as usize)
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::section_relative_addr;
+
+    #[test]
+    fn section_relative_addr_bounds() {
+        assert_eq!(section_relative_addr(0x1000, 0x100, 0), Some(0x1000));
+        assert_eq!(section_relative_addr(0x1000, 0x100, 0xff), Some(0x10ff));
+        // One past the end and far offsets refuse: an unchecked
+        // st_value is an arbitrary kernel address.
+        assert_eq!(section_relative_addr(0x1000, 0x100, 0x100), None);
+        assert_eq!(section_relative_addr(0x1000, 0x100, u64::MAX), None);
+        assert_eq!(section_relative_addr(0x1000, 0, 0), None);
+    }
 }
 
 /// Call the module's init function, transitioning to Live on success.
@@ -887,17 +1027,29 @@ pub unsafe fn invoke_init(module: &Module) -> Result<(), crate::lifecycle::Lifec
     // single non-null code pointer).
     // SAFETY: Valid memory or trusted environment
     let init: ModuleInitFn = unsafe { core::mem::transmute(module.init_addr) };
+    // Fault-contained entry (#4011 S2): an enforcement fault inside
+    // the image abandons init's frames and reports `Faulted`; the
+    // load unwind in `sys_init_module_with_params` then retires the
+    // registrations init made before faulting, exactly as for an
+    // init that returned an error. No callback was ever admitted
+    // (the gate requires Live), so that unwind stays sound.
     // SAFETY: `init` points at the module's relocated init routine (see
     // above). It is the module's documented entry point and is sound to call
     // here because we are running in the kernel context with the
     // init-attribution context armed and the module in state `Loading`.
-    // SAFETY: Valid memory or trusted environment
-    let rc = unsafe { init() };
+    let outcome = crate::fault_guard::run_module_code(module, || unsafe { init() });
     // Restore unconditionally — even on failure the next init call
     // must start clean. Same for the domain scope: leaving PKRS narrowed
     // would deny the rest of the kernel access to every other domain.
     crate::domain::exit(domain_scope);
     crate::symbols::set_init_context(crate::symbols::KERNEL_MODULE_ID);
+    let rc = match outcome {
+        Ok(rc) => rc,
+        Err(fault) => {
+            crate::fault_guard::quarantine(module);
+            return Err(crate::lifecycle::LifecycleError::Faulted { addr: fault.addr });
+        }
+    };
     if rc != 0 {
         return Err(crate::lifecycle::LifecycleError::InitFailed(rc));
     }
@@ -954,13 +1106,22 @@ pub unsafe fn invoke_exit(module: &Module) -> Result<(), crate::lifecycle::Lifec
         // Same domain scope as init: the exit handler is module code and
         // runs under the module's own rights.
         let domain_scope = crate::domain::enter(module.domain);
+        // Fault-contained entry (#4011 S2), as in `invoke_init`. On a
+        // contained fault the module is quarantined from `Going`:
+        // `sys_delete_module` aborts on the error, so the image,
+        // exports and registrations are leaked rather than swept
+        // against abandoned exit frames.
         // SAFETY: `exit` points at the module's relocated cleanup routine
         // (see above). The module is Live/Going with refcount zero, so no
         // other code holds references into it; calling its documented exit
         // entry point here is sound.
-        unsafe { exit() };
+        let outcome = crate::fault_guard::run_module_code(module, || unsafe { exit() });
         crate::domain::exit(domain_scope);
         crate::symbols::swap_execution_context(previous_owner);
+        if let Err(fault) = outcome {
+            *module.state.lock() = ModuleState::Quarantined;
+            return Err(crate::lifecycle::LifecycleError::Faulted { addr: fault.addr });
+        }
     }
     *module.state.lock() = ModuleState::Dead;
     Ok(())

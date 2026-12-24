@@ -192,7 +192,7 @@ kernel_test_in!(
     smoke_debugfs_quantum_unit_lists_options
 );
 
-// The `policy` reflector lists the four built-in policies with the live one
+// The `policy` reflector lists the five built-in policies with the live one
 // bracketed first, so the file is both the value and the option list. The
 // bracketed token is the live policy (or "(none)" before any install); the
 // remaining tokens are the other built-ins, each exactly once.
@@ -207,15 +207,15 @@ fn smoke_debugfs_policy_lists_options() -> TestResult {
         None => return TestResult::Fail("policy read did not end with a newline"),
     };
     let parts: Vec<&str> = line.split(' ').collect();
-    if parts.len() < 4 || parts.len() > 5 {
+    if parts.len() < 5 || parts.len() > 6 {
         return TestResult::Fail("policy read did not list the built-in policies");
     }
     let current = match parts[0].strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         Some(c) => c,
         None => return TestResult::Fail("policy read did not bracket the current value first"),
     };
-    let names = ["eevdf", "class", "fifo", "priority"];
-    let mut seen = [false; 4];
+    let names = ["eevdf", "boost", "class", "fifo", "priority"];
+    let mut seen = [false; 5];
     for (i, part) in parts.iter().enumerate() {
         let name = if i == 0 { current } else { *part };
         match names.iter().position(|n| n == &name) {
@@ -232,8 +232,8 @@ fn smoke_debugfs_policy_lists_options() -> TestResult {
             }
         }
     }
-    // With a policy installed all four names appear; pre-install the
-    // bracketed "(none)" sits ahead of the same four names.
+    // With a policy installed all five names appear; pre-install the
+    // bracketed "(none)" sits ahead of the same five names.
     if !seen.iter().all(|s| *s) {
         return TestResult::Fail("policy read did not list every built-in");
     }
@@ -242,7 +242,7 @@ fn smoke_debugfs_policy_lists_options() -> TestResult {
 kernel_test_in!("filesystem/debugfs", smoke_debugfs_policy_lists_options);
 
 // The `policy` selector is writable (scheduling-policies.md §6): writing one
-// of the four built-in names installs it (the read-back brackets it first),
+// of the five built-in names installs it (the read-back brackets it first),
 // an unknown name fails with EINVAL and leaves the installed policy
 // untouched, and the file reports mode 0644. Restores the previously
 // installed policy so later smokes start clean.

@@ -66,7 +66,8 @@ use alloc::vec::Vec;
 
 use narf_filesystem::securityfs::{self, SecurityFsFile};
 use narf_filesystem::sysfs::{
-    class_device_register, class_register, kobject_add_attr, kobject_add_bin_attr, BinAttrRead,
+    class_device_register, class_device_unregister, class_register, kobject_add_attr,
+    kobject_add_bin_attr, BinAttrRead,
 };
 
 use crate::devfs_bridge::TpmTransport;
@@ -500,6 +501,21 @@ pub fn register_sysfs_tpm0(transport: Arc<dyn TpmTransport>) {
             present: Some(event_log_present),
         },
     );
+}
+
+/// Remove `/sys/class/tpm/tpm0/` and the securityfs event-log node:
+/// the teardown half of [`register_sysfs_tpm0`] (#942).
+///
+/// Linux removes both in `tpm_chip_unregister` → `tpm_sysfs_del_device`
+/// + `tpm_bios_log_teardown` (drivers/char/tpm/tpm-chip.c,
+///   eventlog/common.c). Idempotent: unregistering a node that was
+///   never registered (or already removed) is a no-op, so the shutdown
+///   hook needs no presence check. Attribute closures holding a
+///   transport `Arc` die with the kobject once readers drop it.
+pub fn unregister_sysfs_tpm0() {
+    let class_tpm = class_register("tpm");
+    let _ = class_device_unregister(&class_tpm, "tpm0");
+    securityfs::remove_file(Some("tpm0"), "binary_bios_measurements");
 }
 
 /// Whether the measurement log has any event — the condition under

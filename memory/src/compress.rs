@@ -23,7 +23,7 @@
 //!    a one-pass hash-chain matcher is sufficient.
 //!
 //! Limitations vs. the reference encoder:
-//!  - 4096-entry hash table (12-bit index). Smaller working set than
+//!  - 2048-entry hash table (11-bit index). Smaller working set than
 //!    `LZ4HC`; ratio is closer to fast-mode LZ4.
 //!  - No cross-block dictionary, no acceleration parameter.
 //!  - No safety against adversarial input that could blow the
@@ -56,8 +56,12 @@ pub const fn lz4_max_compressed_len(input_len: usize) -> usize {
 
 // ── Encoder ────────────────────────────────────────────────────────
 
-/// 12-bit hash table size; one `u16` offset per slot. 8 KiB on stack.
-const HASH_LOG: u32 = 12;
+/// 11-bit hash table size; one `u16` offset per slot. 4 KiB on
+/// stack — half the 8 KiB kernel frame budget, leaving the rest of
+/// the frame for the encoder loop. (12 bits put the table alone at
+/// the budget; the frame gate allowlisted this function until the
+/// table shrank, #4035.)
+const HASH_LOG: u32 = 11;
 const HASH_SIZE: usize = 1 << HASH_LOG;
 const HASH_MASK: u32 = (HASH_SIZE as u32) - 1;
 
@@ -68,7 +72,7 @@ const MFLIMIT: usize = 12;
 const LAST_LITERALS: usize = 5;
 const MIN_MATCH: usize = 4;
 
-/// 4-byte FNV-ish hash → 12-bit slot. Cheap, well-distributed for
+/// 4-byte FNV-ish hash → 11-bit slot. Cheap, well-distributed for
 /// the typical 4 KiB page payloads we feed the zpool.
 #[inline]
 fn hash4(seq: u32) -> u32 {
@@ -269,7 +273,57 @@ fn emit_last_literals(
 
 /// Decode `input` into `output`. Returns the number of bytes written.
 pub fn lz4_decode(input: &[u8], output: &mut [u8]) -> Result<usize, CompressError> {
-    if input.is_empty() {
+    lz4_decode_split(input, &[], output)
+}
+
+/// Compressed input that is stored in two pieces.
+#[derive(Copy, Clone)]
+struct SplitInput<'a> {
+    head: &'a [u8],
+    tail: &'a [u8],
+}
+
+impl SplitInput<'_> {
+    #[inline]
+    fn len(self) -> usize {
+        self.head.len() + self.tail.len()
+    }
+
+    /// The byte at `at`, which is less than `len()`.
+    #[inline]
+    fn byte(self, at: usize) -> u8 {
+        match self.head.get(at) {
+            Some(byte) => *byte,
+            None => self.tail[at - self.head.len()],
+        }
+    }
+
+    /// Copy the bytes from `at` on, all of them inside `len()`, to `to`.
+    #[inline]
+    fn copy(self, at: usize, to: &mut [u8]) {
+        let end = at + to.len();
+        let head = self.head.len();
+        if end <= head {
+            to.copy_from_slice(&self.head[at..end]);
+        } else if at >= head {
+            to.copy_from_slice(&self.tail[at - head..end - head]);
+        } else {
+            let (first, second) = to.split_at_mut(head - at);
+            first.copy_from_slice(&self.head[at..]);
+            second.copy_from_slice(&self.tail[..end - head]);
+        }
+    }
+}
+
+/// [`lz4_decode`] of `head` followed by `tail`, for a caller that keeps the
+/// compressed bytes in two pieces and has no memory to join them.
+pub fn lz4_decode_split(
+    head: &[u8],
+    tail: &[u8],
+    output: &mut [u8],
+) -> Result<usize, CompressError> {
+    let input = SplitInput { head, tail };
+    if input.len() == 0 {
         return Err(CompressError::ShortInput);
     }
     let mut ip: usize = 0;
@@ -279,7 +333,7 @@ pub fn lz4_decode(input: &[u8], output: &mut [u8]) -> Result<usize, CompressErro
         if ip >= input.len() {
             return Err(CompressError::MalformedInput);
         }
-        let token = input[ip];
+        let token = input.byte(ip);
         ip += 1;
 
         // ── Literal length ────────────────────────────────────────
@@ -289,7 +343,7 @@ pub fn lz4_decode(input: &[u8], output: &mut [u8]) -> Result<usize, CompressErro
                 if ip >= input.len() {
                     return Err(CompressError::MalformedInput);
                 }
-                let b = input[ip];
+                let b = input.byte(ip);
                 ip += 1;
                 lit_len += b as usize;
                 if b != 0xFF {
@@ -305,7 +359,7 @@ pub fn lz4_decode(input: &[u8], output: &mut [u8]) -> Result<usize, CompressErro
         if op + lit_len > output.len() {
             return Err(CompressError::OutputTooSmall);
         }
-        output[op..op + lit_len].copy_from_slice(&input[ip..ip + lit_len]);
+        input.copy(ip, &mut output[op..op + lit_len]);
         op += lit_len;
         ip += lit_len;
 
@@ -319,7 +373,7 @@ pub fn lz4_decode(input: &[u8], output: &mut [u8]) -> Result<usize, CompressErro
         if ip + 2 > input.len() {
             return Err(CompressError::MalformedInput);
         }
-        let offset = (input[ip] as usize) | ((input[ip + 1] as usize) << 8);
+        let offset = (input.byte(ip) as usize) | ((input.byte(ip + 1) as usize) << 8);
         ip += 2;
         if offset == 0 || offset > op {
             return Err(CompressError::MalformedInput);
@@ -332,7 +386,7 @@ pub fn lz4_decode(input: &[u8], output: &mut [u8]) -> Result<usize, CompressErro
                 if ip >= input.len() {
                     return Err(CompressError::MalformedInput);
                 }
-                let b = input[ip];
+                let b = input.byte(ip);
                 ip += 1;
                 match_len += b as usize;
                 if b != 0xFF {

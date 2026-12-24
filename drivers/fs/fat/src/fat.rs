@@ -128,3 +128,59 @@ pub fn write_entry(
         }
     }
 }
+
+/// Volume state carried in FAT entry 1 (FATGEN §4: the
+/// `ClnShutBitMask` / `HrdErrBitMask` bits of the second FAT
+/// entry; Linux `fat_get_state` / `fat_set_state` in
+/// `fs/fat/inode.c`). FAT16 uses bits 15/14 of the 16-bit
+/// entry, FAT32 bits 27/26 of the 28-bit entry. FAT12 has
+/// no volume-state bits. A set clean-shutdown bit means the
+/// last unmount was clean; clear means the volume was not
+/// cleanly unmounted (or is currently mounted read-write)
+/// and a checker should run. A clear hard-error bit means
+/// an I/O error was hit while mounted.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VolumeState {
+    pub clean_shutdown: bool,
+    pub hard_error: bool,
+}
+
+impl VolumeState {
+    /// Decode from the raw FAT[1] value. `None` for FAT12,
+    /// which carries no state bits to report.
+    pub fn from_entry1(version: FatVersion, raw: u32) -> Option<Self> {
+        let (clean_bit, error_bit) = match version {
+            FatVersion::Fat12 => return None,
+            FatVersion::Fat16 => (1 << 15, 1 << 14),
+            FatVersion::Fat32 => (1 << 27, 1 << 26),
+        };
+        Some(Self {
+            clean_shutdown: raw & clean_bit != 0,
+            // HrdErr is active-low: set bit = no error seen.
+            hard_error: raw & error_bit == 0,
+        })
+    }
+
+    /// The FAT[1] value with this state applied, preserving
+    /// the EOC marker and every other bit (including the
+    /// FAT32 reserved nibble). `None` for FAT12.
+    pub fn apply_to_entry1(&self, version: FatVersion, raw: u32) -> Option<u32> {
+        let (clean_bit, error_bit) = match version {
+            FatVersion::Fat12 => return None,
+            FatVersion::Fat16 => (1 << 15, 1 << 14),
+            FatVersion::Fat32 => (1 << 27, 1 << 26),
+        };
+        let mut out = raw;
+        if self.clean_shutdown {
+            out |= clean_bit;
+        } else {
+            out &= !clean_bit;
+        }
+        if self.hard_error {
+            out &= !error_bit;
+        } else {
+            out |= error_bit;
+        }
+        Some(out)
+    }
+}

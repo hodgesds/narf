@@ -58,22 +58,26 @@
 //!    hardware. The class is never silent: it is recorded in
 //!    [`seed_class`], announced on the kernel log when installed, and
 //!    printed by the boot console line.
-//! 3. **VirtioRng** — when no architectural source exists at all, but
-//!    a virtio-rng device has been probed and registered a seed draw
-//!    (see [`register_virtio_rng_source`]), the pool seeds from the
-//!    host-provided bytes. This is a degraded class with a different
-//!    trust story from either architectural rung: the host is in the
-//!    entropy path, so the class is explicitly labelled everywhere
-//!    the other classes are — [`seed_class`], the kernel log, the
-//!    boot console line — and it is never permitted to seed key
-//!    generation, which stays seed-grade-only. A present-but-refusing
-//!    higher rung is terminal, exactly as for seed-grade: the virtio
-//!    draw is never consulted to route around a starved or latched
-//!    architectural source. It exists only for hardware with no
-//!    architectural source, and only once the device has probed — a
-//!    fill attempted before probe still refuses, and the next fill
-//!    after probe seeds, because [`try_fill`] re-attempts seeding
-//!    while unseeded.
+//! 3. **HwRng** — when no architectural source exists at all, the
+//!    pool seeds from the hardware RNG input
+//!    ([`add_hwgenerator_randomness`]) once the hwrng core's feeder
+//!    has credited 256 bits from the current device source
+//!    (virtio-rng, a TPM, the SMCCC TRNG, an SoC RNG block; see
+//!    `narf_crypto::hwrng`). This is a degraded class with a
+//!    different trust story from either architectural rung: a device
+//!    (for virtio-rng, the host) is in the entropy path, so the class
+//!    is explicitly labelled everywhere the other classes are —
+//!    [`seed_class`], the kernel log, the boot console line — and it
+//!    is never permitted to seed key generation, which stays
+//!    seed-grade-only. A present-but-refusing higher rung is
+//!    terminal, exactly as for seed-grade: the hwrng input is never
+//!    consulted to route around a starved or latched architectural
+//!    source. It exists only for hardware with no architectural
+//!    source, and only once a source has fed enough — the feed that
+//!    reaches 256 credited bits seeds the pool, and [`try_fill`]
+//!    re-attempts seeding while unseeded. On every other machine the
+//!    hardware RNG input rides along with each hardware (re)seed,
+//!    uncredited, as device timings do.
 //!
 //! When no class is available the pool **stays unseeded** and
 //! every cryptographic fill refuses (see "Blocking semantics"). A
@@ -399,15 +403,17 @@ pub enum SeedClass {
     /// time. A `SeedGrade` pool can never become `Conditioned`, and a
     /// `Conditioned` pool never claims to be `SeedGrade`.
     Conditioned,
-    /// No architectural source exists, so the pool seeded from a
-    /// registered virtio-rng device (VirtIO 1.2 §5.4, issue #1074).
-    /// The bytes are host-provided: the host is in the entropy path,
-    /// so the class is announced — kernel log at install, boot
-    /// console line, and this queryable state — every time, and it
-    /// is never permitted to seed key generation. A higher-class pool
-    /// never downgrades to `VirtioRng`, and a `VirtioRng` pool never
-    /// claims to be architectural.
-    VirtioRng,
+    /// No architectural source exists, so the pool seeded from the
+    /// hardware RNG input: 256 bits credited by the hwrng core's
+    /// feeder from a device source (virtio-rng, VirtIO 1.2 §5.4,
+    /// issue #1074; a TPM; the SMCCC TRNG; an SoC RNG block). A
+    /// device — for virtio-rng, the host — is in the entropy path, so
+    /// the class is announced — kernel log at install, boot console
+    /// line, and this queryable state — every time, and it is never
+    /// permitted to seed key generation. A higher-class pool never
+    /// downgrades to `HwRng`, and an `HwRng` pool never claims to be
+    /// architectural.
+    HwRng,
 }
 
 /// The pool could not produce bytes: it is unseeded and no seed could
@@ -415,8 +421,8 @@ pub enum SeedClass {
 /// health tests latched it off). ABI consumers map this to `EAGAIN`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CsprngError {
-    /// No seed-grade, conditioned, or registered virtio-rng entropy
-    /// is available.
+    /// No seed-grade, conditioned, or hardware-RNG entropy is
+    /// available.
     EntropyUnavailable,
 }
 
@@ -476,9 +482,8 @@ fn conditioned_present() -> bool {
 ///   with RDRAND would defeat the latch. Only when no seed-grade
 ///   source exists at all may the conditioned draw seed the pool.
 ///   Only when no architectural source exists at all may the
-///   registered virtio-rng draw seed the pool (issue #1074), as the
-///   labelled `VirtioRng` class — never as a route around a refusing
-///   higher rung.
+///   hardware RNG input seed the pool (issue #1074), as the labelled
+///   `HwRng` class — never as a route around a refusing higher rung.
 fn obtain_seed(
     draws: SeedDraws<'_>,
     current: Option<SeedClass>,
@@ -493,9 +498,9 @@ fn obtain_seed(
             (draws.conditioned)(&mut seed)?;
             SeedClass::Conditioned
         }
-        Some(SeedClass::VirtioRng) => {
-            (draws.virtio)(&mut seed)?;
-            SeedClass::VirtioRng
+        Some(SeedClass::HwRng) => {
+            (draws.hwrng)(&mut seed)?;
+            SeedClass::HwRng
         }
         None => {
             if draws.seed_grade_present {
@@ -504,9 +509,9 @@ fn obtain_seed(
             } else if draws.conditioned_present {
                 (draws.conditioned)(&mut seed)?;
                 SeedClass::Conditioned
-            } else if draws.virtio_present {
-                (draws.virtio)(&mut seed)?;
-                SeedClass::VirtioRng
+            } else if draws.hwrng_present {
+                (draws.hwrng)(&mut seed)?;
+                SeedClass::HwRng
             } else {
                 return Err(CsprngError::EntropyUnavailable);
             }
@@ -534,10 +539,10 @@ fn wipe(seed: &mut [u8; 32]) {
 struct SeedDraws<'a> {
     seed_grade_present: bool,
     conditioned_present: bool,
-    virtio_present: bool,
+    hwrng_present: bool,
     key_material: &'a mut dyn FnMut(&mut [u8; 32]) -> Result<(), CsprngError>,
     conditioned: &'a mut dyn FnMut(&mut [u8; 32]) -> Result<(), CsprngError>,
-    virtio: &'a mut dyn FnMut(&mut [u8; 32]) -> Result<(), CsprngError>,
+    hwrng: &'a mut dyn FnMut(&mut [u8; 32]) -> Result<(), CsprngError>,
 }
 
 // ── Pool state ───────────────────────────────────────────────────────────────
@@ -645,7 +650,7 @@ static POOL: IrqSafeSpinLock<PoolState> = IrqSafeSpinLock::new(PoolState::uninit
 pub static CSPRNG_SEEDED: AtomicBool = AtomicBool::new(false);
 
 /// Encoding of the pool's [`SeedClass`] for lock-free readers:
-/// 0 = unseeded, 1 = seed-grade, 2 = conditioned, 3 = virtio-rng.
+/// 0 = unseeded, 1 = seed-grade, 2 = conditioned, 3 = hardware RNG.
 static SEED_CLASS_CODE: AtomicU8 = AtomicU8::new(0);
 
 /// One-shot guard for the unseeded-refusal kernel-log line: the
@@ -670,10 +675,10 @@ pub enum EntropySource {
     Rndrrs,
     /// aarch64 FEAT_RNG RNDR instruction.
     Rndr,
-    /// Host-provided entropy via a registered virtio-rng device
-    /// (VirtIO 1.2 §5.4). Not an architectural instruction: the
-    /// host is in the entropy path.
-    VirtioRng,
+    /// A hardware RNG device through the hwrng core (virtio-rng, a
+    /// TPM, the SMCCC TRNG, an SoC RNG block). Not an architectural
+    /// instruction: a device is in the entropy path.
+    HwRng,
 }
 
 /// Atomic encoding of the last entropy source used (255 = none yet).
@@ -693,7 +698,7 @@ fn source_of(class: SeedClass) -> EntropySource {
             }
         }
         SeedClass::Conditioned => EntropySource::Rdrand,
-        SeedClass::VirtioRng => EntropySource::VirtioRng,
+        SeedClass::HwRng => EntropySource::HwRng,
     }
 }
 
@@ -703,7 +708,7 @@ fn record_source(src: EntropySource) {
         EntropySource::Rdrand => 1,
         EntropySource::Rndrrs => 2,
         EntropySource::Rndr => 3,
-        EntropySource::VirtioRng => 4,
+        EntropySource::HwRng => 4,
     };
     LAST_SOURCE.store(val, Ordering::Release);
 }
@@ -716,7 +721,7 @@ pub fn last_entropy_source() -> Option<EntropySource> {
         1 => Some(EntropySource::Rdrand),
         2 => Some(EntropySource::Rndrrs),
         3 => Some(EntropySource::Rndr),
-        4 => Some(EntropySource::VirtioRng),
+        4 => Some(EntropySource::HwRng),
         _ => None,
     }
 }
@@ -735,7 +740,7 @@ pub fn seed_class() -> Option<SeedClass> {
     match SEED_CLASS_CODE.load(Ordering::Acquire) {
         1 => Some(SeedClass::SeedGrade),
         2 => Some(SeedClass::Conditioned),
-        3 => Some(SeedClass::VirtioRng),
+        3 => Some(SeedClass::HwRng),
         _ => None,
     }
 }
@@ -776,12 +781,12 @@ fn log_reseed_failure_once() {
 
 /// Publish a successfully installed seed class to the lock-free
 /// observers, announcing a first-time degraded seed on the kernel
-/// log (conditioned or virtio-rng).
+/// log (conditioned or hardware RNG).
 fn publish_class(class: SeedClass) {
     let code = match class {
         SeedClass::SeedGrade => 1,
         SeedClass::Conditioned => 2,
-        SeedClass::VirtioRng => 3,
+        SeedClass::HwRng => 3,
     };
     let previous = SEED_CLASS_CODE.swap(code, Ordering::AcqRel);
     CSPRNG_SEEDED.store(true, Ordering::Release);
@@ -792,48 +797,12 @@ fn publish_class(class: SeedClass) {
              RDRAND conditioned output (DEGRADED class, #1026)",
         );
     }
-    if class == SeedClass::VirtioRng && previous == 0 {
+    if class == SeedClass::HwRng && previous == 0 {
         narf_console::klog::record(
             "csprng: WARNING - no architectural entropy source; pool seeded \
-             from host-provided virtio-rng entropy (DEGRADED class, #1074)",
+             from a hardware RNG device (DEGRADED class, #1074)",
         );
     }
-}
-
-// ── Virtio-rng seed draw registration ────────────────────────────────────────
-
-/// A seed draw supplied by a probed virtio-rng device: fills a full
-/// 32-byte seed or fails. The driver registers exactly one draw (its
-/// controller is a singleton); the fill runs with no pool lock held,
-/// so the device conversation cannot deadlock against the pool.
-pub type VirtioRngFill = fn(&mut [u8; 32]) -> Result<(), CsprngError>;
-
-/// The registered virtio-rng draw, if any device has probed.
-static VIRTIO_SOURCE: IrqSafeSpinLock<Option<VirtioRngFill>> = IrqSafeSpinLock::new(None);
-
-/// Register a virtio-rng seed draw. First-wins: a second device (the
-/// driver probes at most one controller) must not silently replace
-/// the source the pool may already have seeded from.
-pub fn register_virtio_rng_source(fill: VirtioRngFill) {
-    let mut slot = VIRTIO_SOURCE.lock();
-    if slot.is_none() {
-        *slot = Some(fill);
-    }
-}
-
-/// Whether a virtio-rng device has registered a seed draw. Presence
-/// is what the ladder consults — the draw itself runs only when the
-/// ladder reaches the virtio rung.
-pub fn virtio_rng_source_present() -> bool {
-    VIRTIO_SOURCE.lock().is_some()
-}
-
-/// Test-only setter for the registered virtio-rng draw, mirroring
-/// [`__test_unseed`]: kernel-test smokes install a fake draw and
-/// clear it at the end of the test. Production code never calls this.
-#[doc(hidden)]
-pub fn __test_set_virtio_rng_source(source: Option<VirtioRngFill>) {
-    *VIRTIO_SOURCE.lock() = source;
 }
 
 /// One seed attempt against the global pool, drawing through
@@ -849,26 +818,30 @@ fn global_seed_attempt() -> Result<SeedClass, CsprngError> {
     let mut conditioned = |buf: &mut [u8; 32]| {
         narf_crypto::try_fill_random_bytes(buf).map_err(|_| CsprngError::EntropyUnavailable)
     };
-    // The registered draw is read out of its lock before the draw
-    // runs, so no lock is held across the device conversation.
-    let registered = *VIRTIO_SOURCE.lock();
-    let mut virtio = |buf: &mut [u8; 32]| match registered {
-        Some(fill) => fill(buf),
-        None => Err(CsprngError::EntropyUnavailable),
+    // The hardware RNG draw takes the feeder's credited input; no
+    // device conversation happens on this path.
+    let mut hwrng = |buf: &mut [u8; 32]| {
+        if hwrng_input::draw_seed(buf) {
+            Ok(())
+        } else {
+            Err(CsprngError::EntropyUnavailable)
+        }
     };
     let draws = SeedDraws {
         seed_grade_present: seed_grade_present(),
         conditioned_present: conditioned_present(),
-        virtio_present: virtio_rng_source_present(),
+        hwrng_present: hwrng_input::seed_ready(),
         key_material: &mut key_material,
         conditioned: &mut conditioned,
-        virtio: &mut virtio,
+        hwrng: &mut hwrng,
     };
     match obtain_seed(draws, current) {
         Ok((mut seed, class)) => {
-            // Device timings ride along with a hardware seed, never in
-            // place of one (`device_input`).
+            // Device timings and hardware RNG input ride along with a
+            // hardware seed, never in place of one (`device_input`,
+            // `hwrng_input`).
             device_input::fold_into_seed(&mut seed);
+            hwrng_input::fold_into_seed(&mut seed);
             POOL.lock().install(&seed, class);
             wipe(&mut seed);
             publish_class(class);
@@ -902,6 +875,9 @@ fn global_seed_attempt() -> Result<SeedClass, CsprngError> {
 /// pool stays unseeded and fills refuse with `EAGAIN` semantics
 /// rather than serving predictable bytes.
 pub fn init_csprng() {
+    // Hardware RNG sources feed the pool from here on (Linux
+    // `hwrng_fillfn` → `add_hwgenerator_randomness`).
+    narf_crypto::hwrng::set_entropy_sink(hwrng_input::add_hwgenerator_randomness);
     let _ = global_seed_attempt();
 }
 
@@ -953,6 +929,10 @@ pub fn __test_unseed() {
 #[path = "csprng_device_input.rs"]
 mod device_input;
 pub use device_input::add_device_randomness;
+
+#[path = "csprng_hwrng_input.rs"]
+mod hwrng_input;
+pub use hwrng_input::{add_hwgenerator_randomness, hwrng_credit_bits};
 
 // ── Tests ────────────────────────────────────────────────────────────
 

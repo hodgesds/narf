@@ -65,16 +65,16 @@ use narf_hid::descriptor::{FieldKind, ReportDescriptor};
 
 use crate::i2c_hid::{I2cHidDriver, I2cHidError};
 use crate::rmi4_core::{
-    build_interrupt_map, f01_probe_ctrl0, f12_sensor_from_descriptors, f30_build_key_map,
-    f30_control_offsets, f30_control_size, find_function, parse_register_descriptor,
-    register_descriptor_header, F01DeviceStatus, F01ExtendedQuery, F01ProductInfo, F11SensorInfo,
-    F12SensorInfo, F30ButtonMap, F30Query, PdtEntry, Rmi4DeviceProbe, Rmi4Transport,
-    RmiRegDescriptor, SensorDecodeError, TransportError, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD,
-    F11_CTRL_REG_COUNT, F11_CTRL_SENSOR_MAX_X_POS_OFFSET, F12_2D_TOUCHPAD_NEXT, F12_CTRL_DRIBBLE,
-    F12_CTRL_SENSOR_TUNING, F12_QUERY_HAS_DESCRIPTORS, F12_QUERY_HAS_DRIBBLE, F30_GPIO_LED,
-    F34_FLASH_REFLASH, F34_STATUS_BOOTLOADER_MODE, PDT_ENTRY_SIZE, PDT_FIRST_SLOT_OFFSET,
-    PDT_LAST_SLOT_OFFSET, PDT_PROPERTIES_LOCATION, RMI4_MAX_PAGE, RMI_F01_BASIC_QUERY_LEN,
-    RMI_REG_DESC_PRESENCE_MAX, RMI_REG_DESC_STRUCT_MAX,
+    build_interrupt_map, f01_probe_ctrl0_with_nosleep, f12_sensor_from_descriptors,
+    f30_build_key_map, f30_control_offsets, f30_control_size, find_function,
+    parse_register_descriptor, register_descriptor_header, F01DeviceStatus, F01ExtendedQuery,
+    F01ProductInfo, F11SensorInfo, F12SensorInfo, F30ButtonMap, F30Query, PdtEntry,
+    Rmi4DeviceProbe, Rmi4Transport, RmiRegDescriptor, SensorDecodeError, TransportError,
+    F01_DEVICE_CONTROL, F11_2D_TOUCHPAD, F11_CTRL_REG_COUNT, F11_CTRL_SENSOR_MAX_X_POS_OFFSET,
+    F12_2D_TOUCHPAD_NEXT, F12_CTRL_DRIBBLE, F12_CTRL_SENSOR_TUNING, F12_QUERY_HAS_DESCRIPTORS,
+    F12_QUERY_HAS_DRIBBLE, F30_GPIO_LED, F34_FLASH_REFLASH, F34_STATUS_BOOTLOADER_MODE,
+    PDT_ENTRY_SIZE, PDT_FIRST_SLOT_OFFSET, PDT_LAST_SLOT_OFFSET, PDT_PROPERTIES_LOCATION,
+    RMI4_MAX_PAGE, RMI_F01_BASIC_QUERY_LEN, RMI_REG_DESC_PRESENCE_MAX, RMI_REG_DESC_STRUCT_MAX,
 };
 
 // ── Device ID table ────────────────────────────────────────────────
@@ -699,6 +699,14 @@ impl<H: HidIo> HidRmiTransport<H> {
         self.io
     }
 
+    /// Drop the cached page-select (mirror of the async
+    /// session's `invalidate_page_cache`): a device reset
+    /// invalidates the page the host thinks is selected.
+    pub fn invalidate_page_cache(&mut self) {
+        self.current_page = None;
+        self.read_request_pending = false;
+    }
+
     /// Switch into RMI mode by writing the Set_RMI_Mode Feature
     /// report. Idempotent — the device echoes its current mode in
     /// the next ATTN report.
@@ -722,6 +730,14 @@ impl<H: HidIo> HidRmiTransport<H> {
 }
 
 impl<H: HidIo> Rmi4Transport for HidRmiTransport<H> {
+    fn set_attn_mode(&mut self) -> Result<(), TransportError> {
+        // Linux `rmi_reset_attn_mode`: set_mode(RMI_MODE_ATTN_REPORTS)
+        // and drop the cached page-select — the mode switch can
+        // reset the device's page state (issue #2795).
+        self.invalidate_page_cache();
+        self.set_mode(RMI_MODE_ATTN_REPORTS)
+    }
+
     fn read_block(&mut self, addr: u16, dst: &mut [u8]) -> Result<(), TransportError> {
         let page = rmi_page(addr);
         self.set_page(page)?;
@@ -863,12 +879,9 @@ pub fn is_clickpad(has_phys_buttons_quirk: bool, mech_mouse_btns: u8) -> bool {
     !has_phys_buttons_quirk && mech_mouse_btns <= 1
 }
 
-/// On a clickpad, the F$30 button bitmap collapses into a single
-/// BTN_LEFT (bit 0 of bitmap → pressed). Returns the BTN_LEFT
-/// state directly.
-pub fn clickpad_btn_left(f30_bitmap: u32) -> bool {
-    (f30_bitmap & 1) != 0
-}
+// The F$30 bitmap is routed through the probe's key map
+// (`rmi4_core::F30ButtonMap::buttons`) on every transport —
+// there is no bit-0 clickpad collapse (tracker #3723).
 
 // ── Physical buttons through the HID layer (issue #2781) ─────────────
 //
@@ -1502,7 +1515,8 @@ impl<'d> HidRmiSession<'d> {
             .ok_or(TransportError::Protocol)?;
         let mut current = [0u8; 1];
         self.read_block(f01.control_addr(), &mut current).await?;
-        let (ctrl, stale_sleep) = f01_probe_ctrl0(current[0]);
+        let (ctrl, stale_sleep) =
+            f01_probe_ctrl0_with_nosleep(current[0], probe.platform.f01.nosleep_mode);
         self.write_block(f01.control_addr(), &[ctrl]).await?;
         let mut irq = [0u8; 1];
         self.read_block(f01.data_addr() + 1, &mut irq).await?;
@@ -1814,6 +1828,7 @@ impl<'d> HidRmiSession<'d> {
         if f11.is_none() && f12.is_none() {
             return Err(TransportError::Protocol);
         }
+        let optional = crate::rmi4_core::optional_functions(&table);
         let probe = Rmi4DeviceProbe {
             table,
             product,
@@ -1829,6 +1844,7 @@ impl<'d> HidRmiSession<'d> {
             f12_sensor,
             interrupt_map,
             platform: crate::rmi4_platform::RmiDevicePlatformData::laptop_default(),
+            optional,
         };
         // F$01 status at bring-up (issue #2774): a device that
         // reset before probe finished reports UNCONFIGURED here.

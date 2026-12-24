@@ -20,6 +20,12 @@
 
 extern crate alloc;
 
+/// CAN frame codec + fault confinement (#1060).
+pub mod can;
+pub mod can_bittiming;
+pub mod can_mcan;
+pub mod can_mcan_host;
+pub mod can_socket;
 pub mod phy;
 pub mod publish;
 pub mod rtl_phy;
@@ -31,6 +37,8 @@ use narf_net::{Frame, RX_RING_N, TX_RING_N};
 /// Chipset families the Stage-4 driver set targets.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum NicModel {
+    /// Intel 8255x (PRO/100) — "e100".
+    IntelE100,
     /// Intel 8254x / 8257x — "e1000" / "e1000e".
     IntelE1000,
     /// Intel 82575-onwards Gigabit — "igb".
@@ -75,6 +83,7 @@ impl NicModel {
     /// coverage lives in each driver's probe table.
     pub const fn primary_pci_id(self) -> (u16, u16) {
         match self {
+            NicModel::IntelE100 => (0x8086, 0x1229),
             NicModel::IntelE1000 => (0x8086, 0x100E),
             NicModel::IntelIgb => (0x8086, 0x10C9),
             NicModel::IntelIgc => (0x8086, 0x15F3),

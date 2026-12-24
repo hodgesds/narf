@@ -21,6 +21,7 @@
 
 use alloc::sync::Arc;
 
+use crate::handlers::CheckedPath;
 use narf_memory::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
 
 use crate::{
@@ -166,10 +167,12 @@ pub enum ProcessLoadError {
     /// and the process dies at rip=0 before its first instruction of
     /// real code. execve maps this to -ENOENT (Linux semantics).
     InterpUnavailable,
-    /// The `PT_INTERP` interpreter lives on a `noexec` mount: `open_exec`'s
-    /// `do_open_execat` refuses it with -EACCES (`path_noexec`), as it
-    /// refuses an image there.
-    InterpNoExec,
+    /// `open_exec` of the `PT_INTERP` interpreter failed with this (positive)
+    /// errno, which is execve's: EACCES for a file that the caller may not
+    /// execute, on a `noexec` mount (`path_noexec`) or behind a directory that
+    /// the caller may not search, and that of a walk which could not be carried
+    /// out.
+    InterpRefused(i64),
     StackAllocFailed,
     StackMapFailed,
     StackMaterializeFailed,
@@ -426,7 +429,8 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
     // does would restart the link at the root of the filesystem holding it.
     // The image itself and `#!` interpreters already resolve this way
     // (`do_execve_resolved`'s `read_exec`).
-    let mut interp_noexec = false;
+    // Why `open_exec` failed, where that is not for want of the file.
+    let mut interp_refused = None;
     // Filesystem-backed interpreter, resolved but NOT read here: the
     // file is handed to the loader as `ExecSource::File` and
     // demand-paged like the program, so execve reads only its headers
@@ -442,12 +446,26 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         .filter(|name| interp::lookup_interpreter(name).is_none())
         .and_then(|name| {
             let resolved = match root {
-                Some(prefix) if prefix != "/" => alloc::format!("{}{}", prefix, name),
-                Some(_) => alloc::string::String::from(name),
-                None => crate::handlers::resolve_vfs_symlink_path(
-                    &crate::handlers::resolve_from_pin(crate::handlers::current_task_id(), name),
-                    true,
-                )?,
+                Some(prefix) if prefix != "/" => {
+                    CheckedPath::unwalked(alloc::format!("{}{}", prefix, name))
+                }
+                // The initial root, for a program that the kernel starts.
+                Some(_) => {
+                    CheckedPath::unwalked(crate::handlers::resolve_vfs_symlink_path(name, true)?)
+                }
+                None => {
+                    let task = crate::handlers::current_task_id();
+                    let start = crate::handlers::WalkStart::default();
+                    let walked =
+                        crate::handlers::walk_path(task, name, start).and_then(CheckedPath::follow);
+                    match walked {
+                        Ok(walked) => walked,
+                        Err(errno) => {
+                            interp_refused = Some(-errno);
+                            return None;
+                        }
+                    }
+                }
             };
             // `do_open_execat`: `if (path_noexec(&file->f_path)) goto exit;`
             // with -EACCES, on the mount the interpreter was opened from.
@@ -455,16 +473,33 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
             if narf_filesystem::any_restricted_mounts()
                 && crate::handlers::current_mount_flags_at(&resolved) & noexec != 0
             {
-                interp_noexec = true;
+                interp_refused = Some(crate::handlers::EACCES);
                 return None;
             }
             let opened = resolve_exec_file(&resolved)?;
+            let open = crate::landlock::OpenFor {
+                read: true,
+                write: false,
+                exec: true,
+            };
+            let file = crate::landlock::Found::File(&*opened.0);
+            let task = crate::handlers::current_task_id();
+            // With a root given it is a helper, which the kernel starts.
+            let is_own = root.is_none();
+            if is_own {
+                let allowed = crate::handlers::may_exec_inode(task, &*opened.0)
+                    .and_then(|()| crate::landlock::file_open(task, &resolved, file, open));
+                if let Err(errno) = allowed {
+                    interp_refused = Some(errno);
+                    return None;
+                }
+            }
             interp_mount =
                 crate::handlers::mount_active_at(crate::handlers::current_task_id(), &resolved);
             Some(opened)
         });
-    if interp_noexec {
-        return Err(ProcessLoadError::InterpNoExec);
+    if let Some(errno) = interp_refused {
+        return Err(ProcessLoadError::InterpRefused(errno));
     }
 
     if let Some(name) = image.interp.as_deref() {
@@ -528,8 +563,6 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
                         inode: file.ino(),
                         pathname: Some(alloc::string::String::from(name)),
                         writable: false,
-                        // `execve` refused an interpreter on a noexec path.
-                        noexec: false,
                         _mount: interp_mount.take(),
                     });
                     // SAFETY: Live AS, well-separated `interp_bias`
@@ -1073,8 +1106,13 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
     // The proc tables are task-keyed while this loader is process-keyed; a
     // boot-time process has no mapping yet and deliberately falls back to
     // its PID, whereas execve resolves the already-running task id here.
+    // A helper that the kernel starts has none yet either, and its PID can be
+    // the id of another task by now (`umh::prepare_quietly` does the rest).
+    let is_helper = crate::umh::walks_as_kernel(crate::handlers::current_task_id());
     let task = crate::handlers::proc_pid_to_tid(pid.raw());
-    crate::handlers::set_proc_environ(task, envp);
+    if !is_helper {
+        crate::handlers::set_proc_environ(task, envp);
+    }
     let proc_auxv: alloc::vec::Vec<(u64, u64)> = final_aux
         .iter()
         // init_sysv_stack stops at an explicit caller-supplied AT_NULL, so
@@ -1084,7 +1122,9 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         .map(aux_pair)
         .map(|(tag, value)| (u64::from(tag), value))
         .collect();
-    crate::handlers::set_proc_auxv_pairs(task, &proc_auxv);
+    if !is_helper {
+        crate::handlers::set_proc_auxv_pairs(task, &proc_auxv);
+    }
 
     Ok(UserProcess {
         pid,
@@ -1636,10 +1676,28 @@ pub fn resolve_exec_file(
 ) -> Option<(alloc::sync::Arc<dyn narf_filesystem::FileOps>, u64)> {
     use crate::handlers::poll_io_to_completion;
 
-    let file = crate::handlers::current_resolve_absolute(abs_path, |_fs, root, rel| {
-        poll_io_to_completion(narf_filesystem::resolve_async_dentry(root, rel)).and_then(|r| r.ok())
+    let walked = crate::handlers::is_walked(abs_path);
+    let (file, parent) = crate::handlers::current_resolve_absolute(abs_path, |_fs, root, rel| {
+        let found = if walked {
+            narf_filesystem::resolve_async_dentry_parent_nofollow(root, rel)
+        } else {
+            narf_filesystem::resolve_async_dentry_parent(root, rel)
+        };
+        poll_io_to_completion(found).and_then(|r| r.ok())
     })
     .flatten()?;
+    if !file.admits_caller() {
+        return None;
+    }
+    // `open_exec` goes through `->open`: the directory the file was found
+    // in checks it (`fscrypt_file_open`, see `DirOps::check_open_child`).
+    // A refusal fails the load as a missing file does.
+    if let Some(check) = parent
+        .as_ref()
+        .and_then(|parent| parent.check_open_child(file.as_ref()))
+    {
+        poll_io_to_completion(check)?.ok()?;
+    }
     let stat = poll_io_to_completion(file.stat_async()).and_then(|r| r.ok())?;
     if stat.size == 0 {
         return None;
@@ -1745,4 +1803,152 @@ fn read_path_and_file_from_vfs(
 
 pub fn read_path_from_vfs(abs_path: &str) -> Option<alloc::vec::Vec<u8>> {
     read_path_and_file_from_vfs(abs_path).map(|(bytes, _)| bytes)
+}
+// ── Whole-remainder consolidation (#3133) ──
+//
+// Guard decisions for the ranked structural-perf follow-ons;
+// wiring each follow-on remains gated on the hardware probes
+// named in the issue. No benchmark claim is made.
+
+/// fork/execve follow-on admission (E3/E5a/E6/E7): each small
+/// follow-on is safe only under its stated precondition; this
+/// decision refuses the ones whose precondition is unproven
+/// instead of bundling them blind.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ForkExecFollowons {
+    /// E5a: drop the post-interp `materialize()` — safe only when
+    /// nothing between it and the post-stack one reads interp
+    /// pages (vdso mapping included).
+    pub drop_post_interp_materialize: bool,
+    /// E3: resolve phys once per page and memcpy byte runs in
+    /// `init_sysv_stack` — always shape-preserving.
+    pub stack_memcpy_runs: bool,
+    /// E6: lower the demand floor — only with fault-around proven
+    /// on the exec path and a measured floor, never a guess.
+    pub lower_demand_floor: bool,
+    /// E7: fold the literal walk check into the resolving walk —
+    /// safe when the resolving walk reports the same errors.
+    pub fold_literal_walk: bool,
+}
+
+/// Decide which follow-ons may land given their preconditions.
+pub fn fork_exec_followons(
+    vdso_needs_installed_ptes: bool,
+    fault_around_on_exec: bool,
+    measured_floor_bytes: Option<u64>,
+    current_floor_bytes: u64,
+    resolving_walk_same_errors: bool,
+) -> ForkExecFollowons {
+    ForkExecFollowons {
+        drop_post_interp_materialize: !vdso_needs_installed_ptes,
+        stack_memcpy_runs: true,
+        lower_demand_floor: fault_around_on_exec
+            && matches!(measured_floor_bytes, Some(f) if f < current_floor_bytes),
+        fold_literal_walk: resolving_walk_same_errors,
+    }
+}
+
+/// Probe verdict separating clock from mechanism for the
+/// structural gaps: given the measured gap ratio and the clock
+/// ratio (permille, 1000 = parity), decide whether a mechanism
+/// fix is still owed or the remainder is clock.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GapVerdict {
+    /// Gap is explained by clock; do not optimise.
+    ClockOnly,
+    /// A mechanism remainder stands after clock apportionment.
+    MechanismRemainder,
+    /// Inputs cannot decide (no clock measurement).
+    Unpinned,
+}
+
+/// Apportion a measured gap. `gap_permille` is NARF time over
+/// Linux time ×1000; `clock_permille` is the same for the clock
+/// frequency ratio. A mechanism remainder is owed only when the
+/// gap exceeds clock by more than the 10% noise band.
+pub fn gap_verdict(gap_permille: u32, clock_permille: Option<u32>) -> GapVerdict {
+    match clock_permille {
+        None => GapVerdict::Unpinned,
+        Some(clock) => {
+            if gap_permille.saturating_mul(10) > clock.saturating_mul(11) {
+                GapVerdict::MechanismRemainder
+            } else {
+                GapVerdict::ClockOnly
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod lane9_fork_exec_remainder_tests {
+    use super::*;
+
+    #[test]
+    fn fork_exec_and_gap() {
+        let f = fork_exec_followons(false, true, Some(16_384), 65_536, true);
+        assert!(f.drop_post_interp_materialize && f.lower_demand_floor);
+        let f = fork_exec_followons(true, false, None, 65_536, false);
+        assert!(!f.drop_post_interp_materialize && !f.lower_demand_floor);
+        assert!(f.stack_memcpy_runs);
+        assert_eq!(
+            gap_verdict(2400, Some(1240)),
+            GapVerdict::MechanismRemainder
+        );
+        assert_eq!(gap_verdict(1300, Some(1240)), GapVerdict::ClockOnly);
+        assert_eq!(gap_verdict(2400, None), GapVerdict::Unpinned);
+    }
+}
+
+// ── Closes-whole consumer wiring (#3133) ────────────────────────────
+// The exec path consumes the follow-on admission and the gap
+// verdict together: a follow-on runs only under its precondition,
+// and mechanism work is owed only when the gap exceeds clock by
+// more than the noise band. Numbers stay out of the tree.
+
+/// Exec consumer decision: admitted follow-ons plus whether a
+/// mechanism remainder is still owed.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ForkExecConsumer {
+    /// Follow-ons admitted under their preconditions.
+    pub followons: ForkExecFollowons,
+    /// Clock-vs-mechanism verdict for the residual gap.
+    pub gap: GapVerdict,
+}
+
+/// Build the exec consumer decision.
+pub fn fork_exec_consumer(
+    vdso_needs_installed_ptes: bool,
+    fault_around_on_exec: bool,
+    measured_floor_bytes: Option<u64>,
+    current_floor_bytes: u64,
+    resolving_walk_same_errors: bool,
+    gap_permille: u32,
+    clock_permille: Option<u32>,
+) -> ForkExecConsumer {
+    ForkExecConsumer {
+        followons: fork_exec_followons(
+            vdso_needs_installed_ptes,
+            fault_around_on_exec,
+            measured_floor_bytes,
+            current_floor_bytes,
+            resolving_walk_same_errors,
+        ),
+        gap: gap_verdict(gap_permille, clock_permille),
+    }
+}
+
+#[cfg(test)]
+mod closes_fork_exec_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn exec_consumer_admission_and_gap() {
+        let c = fork_exec_consumer(false, true, Some(16_384), 65_536, true, 2400, Some(1240));
+        assert!(c.followons.drop_post_interp_materialize);
+        assert!(c.followons.lower_demand_floor);
+        assert_eq!(c.gap, GapVerdict::MechanismRemainder);
+        let c = fork_exec_consumer(true, false, None, 65_536, false, 1300, Some(1240));
+        assert!(!c.followons.drop_post_interp_materialize);
+        assert_eq!(c.gap, GapVerdict::ClockOnly);
+    }
 }

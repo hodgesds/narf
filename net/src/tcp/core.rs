@@ -57,7 +57,8 @@ use crate::pkt::{
     IP_PROTO_TCP,
 };
 use crate::pkt_tcp::{
-    ipv4_pseudo_checksum, TcpHeader, FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_RST, FLAG_SYN, TCP_HDR_MIN,
+    ipv4_pseudo_checksum, TcpHeader, FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_RST, FLAG_SYN, FLAG_URG,
+    TCP_HDR_MIN,
 };
 use crate::txq::TxRefusal;
 
@@ -186,6 +187,7 @@ pub const TCP_KEEPIDLE: i32 = 4;
 pub const TCP_KEEPINTVL: i32 = 5;
 pub const TCP_KEEPCNT: i32 = 6;
 pub const TCP_USER_TIMEOUT: i32 = 18;
+pub const TCP_LINGER2: i32 = 8;
 pub const TCP_CONGESTION: i32 = 13;
 pub const TCP_QUICKACK: i32 = 12;
 pub const TCP_MAXSEG: i32 = 2;
@@ -232,6 +234,8 @@ pub struct Tcb {
     /// (`__ip_queue_xmit`, `ip_build_and_send_pkt`), inherited by a
     /// passive child from its listener (`sk_clone_lock`).
     pub priority: u32,
+    /// `sk->sk_mark` (SO_MARK): fwmark policy routing for egress.
+    pub mark: u32,
     /// `sk->sk_max_pacing_rate` (`SO_MAX_PACING_RATE`): the ceiling on
     /// the pacing rate, `u64::MAX` when unset. Inherited by a passive
     /// child from its listener (`sk_clone_lock`).
@@ -260,6 +264,13 @@ pub struct Tcb {
     // ── Send / receive buffers ──
     pub send_buf: SendBuf,
     pub recv_buf: RecvBuf,
+    /// Sequence number of the pending urgent byte to mark with
+    /// URG + urgent pointer on the segment carrying it (#4124).
+    pub urg_send_seq: Option<u32>,
+    /// Receiver urgent state (mark, held byte, inline mode).
+    pub urgent: crate::urgent_state::UrgentState,
+    /// A new urgent mark advanced: SIGURG owed to the socket owner.
+    pub sigurg_pending: bool,
     /// Receive-buffer autotuning (`tcp_rcv_space_adjust`) and the user's
     /// `SO_RCVBUF` lock.
     pub rcv_space: super::autotune::RcvSpace,
@@ -364,6 +375,9 @@ pub struct Tcb {
     pub cork_enabled: bool,
     pub quickack_left: u8,
     pub user_timeout_ns: u64,
+    /// `TCP_LINGER2` (`tp->linger2`, seconds): orphan FIN-WAIT-2
+    /// lifetime; negative disables the timeout.
+    pub linger2_secs: i32,
     pub syn_retries: u8,
     pub notsent_lowat: u32,
     pub thin_linear_timeouts: bool,
@@ -393,6 +407,27 @@ pub struct Tcb {
     pub accept_queue: VecDeque<u32>,
     /// Max accept-queue depth.
     pub backlog: usize,
+    /// When this TCB is in LISTEN state: SYN-RECEIVED children charged
+    /// against `net.ipv4.tcp_max_syn_backlog`. Incremented when a SYN
+    /// is admitted, decremented exactly once per child when it leaves
+    /// SYN-RECEIVED or is removed (see `in_syn_queue`).
+    pub syn_queue_len: usize,
+    /// Listener teardown has begun (`remove_tcb` claimed it): no new
+    /// SYN may claim a queue slot and no child may join the accept
+    /// queue, so the child purge cannot be outrun by a routed SYN.
+    pub listen_stopped: bool,
+    /// On a passive-open child: the listener that owns it until
+    /// `accept` hands it to a socket — SYN-RECEIVED, deferred-accept,
+    /// and accept-queued children all carry it, so listener teardown
+    /// can reset and reap every not-yet-accepted child and a dead
+    /// child's id can be pruned from the queue it sat in. `None` for
+    /// listeners, active opens, and accepted children.
+    pub parent_listener: Option<u32>,
+    /// This child is currently charged to its parent listener's
+    /// `syn_queue_len`. Taken (cleared) by whichever path first moves
+    /// it out of SYN-RECEIVED or removes it, so the charge is released
+    /// exactly once.
+    pub in_syn_queue: bool,
 
     // ── Drop cause + waker bookkeeping ──
     pub drop_cause: Option<DropCause>,
@@ -409,6 +444,11 @@ pub struct Tcb {
     /// Linux `RCV_SHUTDOWN`: the user shut down the read side. Queued data
     /// stays readable; once it is drained, reads return 0.
     pub rcv_shutdown: bool,
+    /// Linux `SEND_SHUTDOWN`: the user shut down the write side.
+    /// Recorded even in SYN-SENT (where no FIN can go out yet) so
+    /// establishment queues the FIN instead of silently dropping
+    /// the shutdown (`inet_shutdown` records the bit first).
+    pub send_shutdown: bool,
 
     /// Output device selected with the IPv4 next hop at active or passive
     /// open. IPv6 fills this on first data send. Data segments reuse the
@@ -417,6 +457,11 @@ pub struct Tcb {
     /// `SO_TIMESTAMPING`: the requests of unacknowledged sends and the
     /// receive timestamps of unread data ([`super::tstamp`]).
     pub tstamp: Option<Box<super::tstamp::TcpTstamp>>,
+    /// kTLS device offload of the transmit side (`sk_validate_xmit_skb`
+    /// plus `icsk_clean_acked`): every data segment's payload passes
+    /// through it before the frame is built, and acknowledgements trim
+    /// its record list.
+    pub tls_tx: Option<Arc<crate::ktls::device::TlsDevCtx>>,
 }
 
 /// Cached per-connection egress: the chosen NIC's source MAC and its
@@ -446,6 +491,16 @@ fn ipv4_tcp_route(
     oif: u32,
     dif: u32,
 ) -> Result<iface::Ipv4Egress, i32> {
+    ipv4_tcp_route_marked(net_ns_id, peer, oif, dif, 0)
+}
+
+fn ipv4_tcp_route_marked(
+    net_ns_id: u64,
+    peer: [u8; 4],
+    oif: u32,
+    dif: u32,
+    mark: u32,
+) -> Result<iface::Ipv4Egress, i32> {
     let dst = crate::ipv4::Ipv4Addr(peer);
     if oif != 0 {
         let dev = iface::by_index_in(net_ns_id, oif).ok_or(errno::ENODEV as i32)?;
@@ -456,8 +511,12 @@ fn ipv4_tcp_route(
         .then(|| iface::by_index_in(net_ns_id, dif))
         .flatten();
     let preferred = ingress.as_ref().map(|dev| dev.name.as_str());
-    let route = crate::route::route_lookup_preferred_in(net_ns_id, dst, preferred)
-        .ok_or(errno::ENETUNREACH as i32)?;
+    let route = if mark != 0 {
+        crate::route::route_lookup_marked_in(net_ns_id, dst, mark)
+    } else {
+        crate::route::route_lookup_preferred_in(net_ns_id, dst, preferred)
+    }
+    .ok_or(errno::ENETUNREACH as i32)?;
     let dev = iface::lookup_in(net_ns_id, &route.iface).ok_or(errno::ENETUNREACH as i32)?;
     Ok(iface::Ipv4Egress::from_route(dev, route))
 }
@@ -626,12 +685,21 @@ fn emit_tcb_frame_on(
         discard(frame);
         return Ok(());
     }
-    let accepted = is_ipv6
-        || crate::tcp_stack::nf_tx_filter_in(
+    let accepted = if is_ipv6 {
+        // IPsec output for IPv6 (IPv4's is in `nf_tx_filter_in`).
+        !(crate::xfrm::active()
+            && crate::xfrm::output::local_out(
+                net_ns_id,
+                &frame.bytes()[crate::pkt::ETH_HDR_LEN..],
+                dev.mtu,
+            ) == crate::xfrm::output::Out::Consumed)
+    } else {
+        crate::tcp_stack::nf_tx_filter_in(
             net_ns_id,
             iface_name,
             &mut frame.bytes_mut()[crate::pkt::ETH_HDR_LEN..],
-        ) == crate::netfilter::Verdict::Accept;
+        ) == crate::netfilter::Verdict::Accept
+    };
     if !accepted {
         discard(frame);
         return Ok(());
@@ -949,7 +1017,28 @@ impl Tcb {
                 .tx_wait_since_cycles
                 .saturating_add(narf_scheduler::narf_time::ns_to_cycles(TX_WAIT_PROBE_NS)));
         }
-        if self.keepalive_enabled && self.state == TcpState::Established {
+        // `TCP_USER_TIMEOUT` (`icsk_user_timeout`): unacked data may
+        // not outlive the timeout without ACK progress. The clock
+        // starts at the later of the last ACK progress
+        // (`icsk_ack.lrcvtime`) and the oldest unacked segment's
+        // first transmission, so data queued after a long idle gets
+        // its full timeout. `tick_user_timeout` acts on this.
+        if self.user_timeout_ns != 0 {
+            if let Some(oldest) = self.retx_queue.front() {
+                let base = self.last_progress_cycles.max(oldest.sent_at_cycles);
+                at(base
+                    .saturating_add(narf_scheduler::narf_time::ns_to_cycles(
+                        self.user_timeout_ns,
+                    ))
+                    .max(1));
+            }
+        }
+        // Linux `tcp_keepalive_timer` probes ESTABLISHED and
+        // CLOSE-WAIT alike: a half-closed connection whose peer then
+        // dies is still detected.
+        if self.keepalive_enabled
+            && matches!(self.state, TcpState::Established | TcpState::CloseWait)
+        {
             let idle = narf_scheduler::narf_time::ns_to_cycles(self.keepalive_idle_ns);
             let intvl = narf_scheduler::narf_time::ns_to_cycles(self.keepalive_intvl_ns);
             at(self
@@ -1047,6 +1136,7 @@ impl Tcb {
             nexthop: remote_addr,
             oif: 0,
             priority: 0,
+            mark: 0,
             max_pacing_rate: u64::MAX,
             pacing_rate: u64::MAX,
             wstamp_ns: 0,
@@ -1102,6 +1192,7 @@ impl Tcb {
             cork_enabled: false,
             quickack_left: 0,
             user_timeout_ns: 0,
+            linger2_secs: 60,
             syn_retries: 6,
             notsent_lowat: u32::MAX,
             thin_linear_timeouts: false,
@@ -1115,13 +1206,22 @@ impl Tcb {
             fin_received: false,
             accept_queue: VecDeque::new(),
             backlog: 0,
+            syn_queue_len: 0,
+            listen_stopped: false,
+            parent_listener: None,
+            in_syn_queue: false,
             drop_cause: None,
             last_error: 0,
             sk_err: 0,
             sk_err_soft: 0,
             rcv_shutdown: false,
+            send_shutdown: false,
             egress: None,
             tstamp: None,
+            tls_tx: None,
+            urg_send_seq: None,
+            urgent: crate::urgent_state::UrgentState::new(),
+            sigurg_pending: false,
         }
     }
 
@@ -1641,18 +1741,162 @@ pub fn endpoints6(id: u32) -> Option<([u8; 16], u16, [u8; 16], u16)> {
     ))
 }
 
+/// Release a child's SYN-queue charge on its parent listener, exactly
+/// once: whoever takes `in_syn_queue` (the SYN-RECEIVED → ESTABLISHED
+/// transition, or `remove_tcb`) decrements the listener's count. Must
+/// not be called with the child's lock held (lock order is
+/// listener → child elsewhere).
+fn release_syn_charge(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    let parent = {
+        let mut t = arc.lock();
+        if !core::mem::take(&mut t.in_syn_queue) {
+            return;
+        }
+        t.parent_listener
+    };
+    if let Some(parent) = parent.and_then(lookup_tcb) {
+        let mut l = parent.lock();
+        l.syn_queue_len = l.syn_queue_len.saturating_sub(1);
+    }
+}
+
+/// Admit one SYN-RECEIVED child to `listen_arc`, charging it against
+/// `net.ipv4.tcp_max_syn_backlog` (Linux `tcp_synq_overflow`). Returns
+/// the listener id to stamp as the child's `parent_listener`, or
+/// `None` when the SYN queue is full or the listener is stopping —
+/// the caller drops the SYN silently (no RST, no SYN cookie yet), so
+/// the peer's SYN retransmit retries once a slot frees. The check and
+/// the charge are one critical section, so concurrent SYNs cannot
+/// over-admit.
+fn claim_syn_slot(listen_arc: &Arc<IrqSafeSpinLock<Tcb>>) -> Option<u32> {
+    let mut l = listen_arc.lock();
+    if l.state != TcpState::Listen
+        || l.listen_stopped
+        || l.syn_queue_len >= narf_lib::sysctl::ipv4::tcp_max_syn_backlog()
+    {
+        return None;
+    }
+    l.syn_queue_len += 1;
+    Some(l.id)
+}
+
+/// Reset and reap a not-yet-accepted child (accept-queue overflow,
+/// deferred-accept overflow, listener teardown): Linux
+/// `tcp_abort_on_overflow` / `inet_csk_listen_stop` semantics — the
+/// peer gets an RST instead of a hung connection, and no TCB or
+/// tombstone is left behind for a socket that never existed.
+///
+/// The child is claimed by taking `parent_listener` under its lock, so
+/// a racing `accept` (which clears the same field) or a second purge
+/// cannot also take it. `expected_parent` is the listener that must
+/// still own it; `None` accepts any owning listener (the overflow
+/// path, where `SO_REUSEPORT` steering may have moved ownership).
+fn reset_and_remove_child(arc: &Arc<IrqSafeSpinLock<Tcb>>, expected_parent: Option<u32>) {
+    let (id, seq, ack, state, owner, syn_charge_taken) = {
+        let mut t = arc.lock();
+        match (expected_parent, t.parent_listener) {
+            (Some(want), Some(owner)) if want == owner => {}
+            (None, Some(_)) => {}
+            _ => return,
+        }
+        let owner = t.parent_listener.take();
+        let syn_charge_taken = core::mem::take(&mut t.in_syn_queue);
+        t.defer_accept_listener = None;
+        t.defer_accept_deadline_cycles = 0;
+        (t.id, t.snd_nxt, t.rcv_nxt, t.state, owner, syn_charge_taken)
+    };
+    // `parent_listener` is already taken, so `remove_tcb` cannot find
+    // the listener to release a SYN-queue charge; do it here.
+    if syn_charge_taken {
+        if let Some(parent) = owner.and_then(lookup_tcb) {
+            let mut l = parent.lock();
+            l.syn_queue_len = l.syn_queue_len.saturating_sub(1);
+        }
+    }
+    if !matches!(state, TcpState::Closed | TcpState::TimeWait) {
+        send_rst(arc, seq, ack, true);
+    }
+    {
+        let mut t = arc.lock();
+        t.state = TcpState::Closed;
+        t.drop_cause = Some(DropCause::PeerReset);
+    }
+    remove_tcb(id);
+    // No socket ever owned this child; drop any tombstone so the id
+    // leaves nothing behind.
+    release(id);
+}
+
+/// `inet_csk_listen_stop`'s queue purge: every not-yet-accepted child
+/// of `listen_id` — SYN-RECEIVED, deferred-accept, and accept-queued —
+/// is reset and reaped. Accepted children have `parent_listener`
+/// cleared and are untouched. Called from `remove_tcb` after the
+/// listener leaves the listen index (no new SYN can be routed to it)
+/// and `listen_stopped` is claimed (no in-flight SYN can claim a
+/// queue slot, and a second teardown does not purge twice).
+fn purge_listener_children(listen_id: u32, accept_queue: &[u32]) {
+    let mut children: Vec<Arc<IrqSafeSpinLock<Tcb>>> = Vec::new();
+    for shard in TCB_TABLE.iter() {
+        // Clone the arcs out under the shard lock; lock TCBs only
+        // after dropping it (no shard → TCB nesting).
+        let arcs: Vec<_> = match shard.lock().as_ref() {
+            Some(m) => m.values().cloned().collect(),
+            None => Vec::new(),
+        };
+        for arc in arcs {
+            if arc.lock().parent_listener == Some(listen_id) {
+                children.push(arc);
+            }
+        }
+    }
+    for &child_id in accept_queue {
+        if child_id != listen_id && !children.iter().any(|c| c.lock().id == child_id) {
+            if let Some(arc) = lookup_tcb(child_id) {
+                children.push(arc);
+            }
+        }
+    }
+    for child in &children {
+        reset_and_remove_child(child, Some(listen_id));
+    }
+}
+
 /// Remove a TCB from the table (and its fast-lookup index entry).
+///
+/// Removing a listener also purges its not-yet-accepted children
+/// (RST + reap), so every listener teardown path — close, shutdown,
+/// disconnect, namespace removal — drops them as Linux
+/// `inet_csk_listen_stop` does. Removing a child prunes its id from
+/// its parent listener's accept queue and releases its SYN-queue
+/// charge, so `accept`/`poll` never see a dead id.
 pub fn remove_tcb(id: u32) {
     // Resolve the TCB first so we can drop its index entry by its
     // (immutable) key. Read fields under the per-TCB lock, then DROP
     // that lock before touching the indexes (no nested locking).
+    let mut accept_queue = Vec::new();
+    let mut parent_listener = None;
+    let mut syn_charge_taken = false;
+    let mut purge_children = false;
     if let Some(arc) = lookup_tcb(id) {
         let (ns, ipv6, is_listen, la, la6, lp, ra, ra6, rp) = {
-            let t = arc.lock();
+            let mut t = arc.lock();
+            let was_listen = t.state == TcpState::Listen;
+            if was_listen && !t.listen_stopped {
+                // Claim teardown before the purge: a SYN already
+                // routed to this listener must not claim a slot (and
+                // leak a child) once teardown has scanned for
+                // children, and a racing second `remove_tcb` must
+                // not purge again.
+                t.listen_stopped = true;
+                purge_children = true;
+                accept_queue = t.accept_queue.iter().copied().collect();
+            }
+            parent_listener = t.parent_listener;
+            syn_charge_taken = core::mem::take(&mut t.in_syn_queue);
             (
                 t.net_ns_id,
                 t.is_ipv6,
-                t.state == TcpState::Listen,
+                was_listen,
                 t.local_addr,
                 t.local_addr6,
                 t.local_port,
@@ -1669,6 +1913,20 @@ pub fn remove_tcb(id: u32) {
             conn_index6_remove((ns, ra6, rp, la6, lp));
         } else {
             conn_index_remove(conn_key(ns, ra, rp, la, lp));
+        }
+        if purge_children {
+            purge_listener_children(id, &accept_queue);
+        }
+    }
+    if let Some(parent_id) = parent_listener {
+        if parent_id != id {
+            if let Some(parent) = lookup_tcb(parent_id) {
+                let mut l = parent.lock();
+                l.accept_queue.retain(|&queued| queued != id);
+                if syn_charge_taken {
+                    l.syn_queue_len = l.syn_queue_len.saturating_sub(1);
+                }
+            }
         }
     }
     if let Some(arc) = lookup_tcb(id) {
@@ -2186,29 +2444,61 @@ pub fn listen6_in(
     Ok(install_tcb(tcb).0)
 }
 
+/// Is `child_id` still a live, unaccepted child of `listen_id`?
+/// Dead ids — aborted/removed children, or one a listener purge has
+/// claimed — are pruned by `accept` and `listen_has_pending` instead
+/// of being handed to userspace as a bogus fd or keeping `poll`
+/// readable on a corpse. Caller holds the listener lock (lock order
+/// listener → child).
+fn accept_child_live(listen_id: u32, child_id: u32) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
+    let child = lookup_tcb(child_id)?;
+    let live = {
+        let t = child.lock();
+        t.parent_listener == Some(listen_id) && t.state != TcpState::Closed
+    };
+    live.then_some(child)
+}
+
 /// Non-blocking accept. Returns Ok(Some(child_id)) when a new
-/// connection is ready, Ok(None) if the queue is empty.
+/// connection is ready, Ok(None) if the queue is empty. Dead queued
+/// ids are skipped (and dropped) in favour of the next live child.
 pub fn accept(listen_id: u32) -> Result<Option<u32>, ()> {
     let arc = lookup_tcb(listen_id).ok_or(())?;
     let mut t = arc.lock();
     if t.state != TcpState::Listen {
         return Err(());
     }
-    Ok(t.accept_queue.pop_front())
+    while let Some(child_id) = t.accept_queue.pop_front() {
+        if let Some(child) = accept_child_live(listen_id, child_id) {
+            // Ownership passes to the accepting socket: listener
+            // teardown must no longer purge this connection.
+            child.lock().parent_listener = None;
+            return Ok(Some(child_id));
+        }
+    }
+    Ok(None)
 }
 
 /// Non-destructive accept-readiness check: true iff the listener has at
 /// least one completed connection waiting in its accept-queue. Used by
 /// `poll`/`epoll` so an event-driven server (e.g. redis) wakes on an
-/// inbound off-box connection without consuming it.
+/// inbound off-box connection without consuming it. Dead ids at the
+/// head of the queue are pruned so readiness never sticks on one.
 pub fn listen_has_pending(listen_id: u32) -> bool {
-    match lookup_tcb(listen_id) {
-        Some(arc) => {
-            let t = arc.lock();
-            t.state == TcpState::Listen && !t.accept_queue.is_empty()
-        }
-        None => false,
+    let Some(arc) = lookup_tcb(listen_id) else {
+        return false;
+    };
+    let mut t = arc.lock();
+    if t.state != TcpState::Listen {
+        return false;
     }
+    while let Some(&child_id) = t.accept_queue.front() {
+        if accept_child_live(listen_id, child_id).is_some() {
+            return true;
+        }
+        t.accept_queue.pop_front();
+    }
+    false
 }
 
 // ── Public API: connect ─────────────────────────────────────────────
@@ -2235,6 +2525,8 @@ pub struct ConnectOptions {
     /// `sk->sk_priority` of the connecting socket: the SYN's
     /// `skb->priority` already.
     pub priority: u32,
+    /// `sk->sk_mark` (SO_MARK) of the connecting socket.
+    pub mark: u32,
 }
 
 impl Default for ConnectOptions {
@@ -2245,6 +2537,7 @@ impl Default for ConnectOptions {
             local_port: 0,
             oif: 0,
             priority: 0,
+            mark: 0,
         }
     }
 }
@@ -2299,7 +2592,7 @@ pub fn connect_start_in(
         dev: iface,
         nexthop,
         src,
-    } = ipv4_tcp_route(net_ns_id, remote_addr, options.oif, 0)?;
+    } = ipv4_tcp_route_marked(net_ns_id, remote_addr, options.oif, 0, options.mark)?;
     let mac = crate::arp_cache::lookup(&iface.name, nexthop).unwrap_or([0; 6]);
     // A bound source address is kept (`inet->inet_saddr`).
     let local_addr = options.local_addr.filter(|a| *a != [0; 4]).unwrap_or(src);
@@ -2465,6 +2758,86 @@ pub fn poll_err_hup(id: u32) -> (bool, bool) {
                 .is_some_and(|t| t.err != 0),
             true,
         ),
+    }
+}
+
+/// `tcp_poll`'s EPOLLRDHUP input: the receive side is shut down
+/// (`RCV_SHUTDOWN`), whether by the peer's FIN, a local `shutdown(SHUT_RD)`,
+/// or teardown (`tcp_done` shuts both ways). This is distinct from
+/// EPOLLHUP, which is TCP_CLOSE only: a peer that half-closed with
+/// `shutdown(SHUT_WR)` leaves this end in CLOSE-WAIT, still able to send
+/// (a WebSocket close reply, say), and must report RDHUP without HUP or
+/// event loops tear the connection down before flushing that reply.
+/// A reaped connection was shut down by `tcp_done`, so it reports RDHUP
+/// alongside the HUP from [`poll_err_hup`].
+pub fn poll_rdhup(id: u32) -> bool {
+    poll_state(id).rdhup
+}
+
+/// Every `tcp_poll` input for one connection, sampled under one TCB lock.
+/// The readiness wake path runs per RX event; sampling readable, writable,
+/// error, hangup and RDHUP through separate lookups multiplied that cost.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PollState {
+    pub readable: bool,
+    /// In-order bytes buffered for the reader (`rcv_nxt - copied_seq`):
+    /// `tcp_poll` compares it against `SO_RCVLOWAT`, and `SIOCINQ`
+    /// reports it.
+    pub rcv_bytes: usize,
+    pub writable: bool,
+    pub err: bool,
+    pub hup: bool,
+    pub rdhup: bool,
+    /// EPOLLPRI: an out-of-band urgent byte is held.
+    pub pri: bool,
+}
+
+/// See [`PollState`]. A reaped connection is readable and writable (the
+/// retry reports EOF/EPIPE), hung up, and RDHUP, with the tombstone's
+/// error if one is still pending.
+pub fn poll_state(id: u32) -> PollState {
+    let mut p = poll_state_tcp(id);
+    // An ESP-in-TCP stream polls its IKE queue (`espintcp_poll`).
+    if let Some((readable, writable, err)) = crate::xfrm::espintcp::poll(id) {
+        p.readable = readable;
+        p.writable &= writable;
+        p.err |= err;
+    }
+    p
+}
+
+fn poll_state_tcp(id: u32) -> PollState {
+    match lookup_tcb(id) {
+        Some(arc) => {
+            let t = arc.lock();
+            PollState {
+                readable: t.user_can_read(),
+                rcv_bytes: t.recv_buf.in_order_len(),
+                writable: t.user_can_write(),
+                err: t.sk_err != 0,
+                hup: t.state == TcpState::Closed,
+                rdhup: t.fin_received
+                    || t.rcv_shutdown
+                    || matches!(
+                        t.state,
+                        TcpState::CloseWait | TcpState::Closed | TcpState::TimeWait
+                    ),
+                pri: t.urgent.poll_pri(),
+            }
+        }
+        None => PollState {
+            readable: true,
+            rcv_bytes: 0,
+            writable: true,
+            err: TOMBSTONES
+                .lock()
+                .as_ref()
+                .and_then(|m| m.get(&id))
+                .is_some_and(|t| t.err != 0),
+            hup: true,
+            rdhup: true,
+            pri: false,
+        },
     }
 }
 
@@ -2644,6 +3017,9 @@ pub fn recv(id: u32, buf: &mut [u8]) -> Result<usize, ()> {
 /// reported readable so a poller proceeds to a read that returns EOF
 /// instead of hanging.
 pub fn readable(id: u32) -> bool {
+    if let Some((readable, _, _)) = crate::xfrm::espintcp::poll(id) {
+        return readable;
+    }
     match lookup_tcb(id) {
         Some(arc) => arc.lock().user_can_read(),
         None => true,
@@ -2702,6 +3078,11 @@ pub fn send_errno_sockc(
         match t.state {
             TcpState::Established | TcpState::CloseWait => {}
             TcpState::SynSent | TcpState::SynReceived => {
+                // `SEND_SHUTDOWN` recorded during the handshake:
+                // Linux `sk_stream_error` answers EPIPE, not EAGAIN.
+                if t.send_shutdown {
+                    return Err(take_sk_err(&mut t).unwrap_or(epipe));
+                }
                 return Err(take_sk_err(&mut t).unwrap_or(errno::EAGAIN as i32));
             }
             _ => return Err(take_sk_err(&mut t).unwrap_or(epipe)),
@@ -2732,6 +3113,84 @@ pub fn send_errno_sockc(
     }
     pump_send(&arc);
     Ok(n)
+}
+
+/// `send(MSG_OOB)` on a wired connection: queue the bytes and mark
+/// the last queued byte urgent; the segment carrying it goes out
+/// with URG and an urgent pointer naming it (Linux
+/// `tcp_sendmsg_locked` MSG_OOB path, #4124).
+pub fn send_oob_errno(id: u32, buf: &[u8]) -> Result<usize, i32> {
+    if buf.is_empty() {
+        return send_errno(id, buf);
+    }
+    let arc = lookup_tcb(id).ok_or(errno::EPIPE as i32)?;
+    let n = send_errno(id, buf)?;
+    if n > 0 {
+        let mut t = arc.lock();
+        let end = t
+            .send_buf
+            .unacked_head_seq
+            .wrapping_add(t.send_buf.len() as u32);
+        // Only mark when the whole buffer queued: a partial queue
+        // means the urgent (last) byte was not accepted yet.
+        if n == buf.len() {
+            t.urg_send_seq = Some(end.wrapping_sub(1));
+        }
+    }
+    if n == buf.len() {
+        pump_send(&arc);
+    }
+    Ok(n)
+}
+
+/// `recv(MSG_OOB)` on a wired connection (`tcp_recv_urg`): the held
+/// urgent byte, or `EINVAL` when none waits / inline mode.
+pub fn recv_oob_errno(id: u32, peek: bool) -> Result<u8, i32> {
+    let arc = lookup_tcb(id).ok_or(errno::EINVAL as i32)?;
+    let mut t = arc.lock();
+    if t.urgent.inline() {
+        return Err(errno::EINVAL as i32);
+    }
+    if peek {
+        // UrgentState has no peek; poll_pri + held byte via recv on
+        // a copy keeps the real state untouched.
+        let mut copy = t.urgent;
+        return copy.recv_oob().ok_or(errno::EINVAL as i32);
+    }
+    t.urgent.recv_oob().ok_or(errno::EINVAL as i32)
+}
+
+/// `SIOCATMARK` on a wired connection: read position at the mark.
+pub fn at_urgent_mark(id: u32) -> bool {
+    match lookup_tcb(id) {
+        Some(arc) => {
+            let t = arc.lock();
+            // Bytes ahead of the urgent byte still unread means not
+            // yet at the mark; mark offset is relative to irs+1.
+            let copied = t
+                .rcv_nxt
+                .wrapping_sub(t.recv_buf.in_order_len() as u32)
+                .wrapping_sub(u32::from(t.fin_received));
+            let read_offset = copied.wrapping_sub(t.irs.wrapping_add(1)) as u64;
+            t.urgent.at_mark(read_offset)
+        }
+        None => false,
+    }
+}
+
+/// Set `SO_OOBINLINE` on a wired connection.
+pub fn set_oobinline(id: u32, inline: bool) {
+    if let Some(arc) = lookup_tcb(id) {
+        arc.lock().urgent.set_inline(inline);
+    }
+}
+
+/// Take the owed SIGURG notification, if a new urgent mark arrived.
+pub fn take_sigurg(id: u32) -> bool {
+    match lookup_tcb(id) {
+        Some(arc) => core::mem::take(&mut arc.lock().sigurg_pending),
+        None => false,
+    }
 }
 
 /// What `sock_set_timestamping` reads off connection `id` for
@@ -2937,6 +3396,7 @@ fn do_shutdown(t: &mut Tcb, how: Shutdown) {
             t.recv_buf = RecvBuf::new(t.recv_buf.limit);
         }
         Shutdown::Write | Shutdown::Both => {
+            t.send_shutdown = true;
             if !t.fin_sent
                 && matches!(
                     t.state,
@@ -2966,6 +3426,37 @@ fn do_shutdown(t: &mut Tcb, how: Shutdown) {
 
 pub fn close(id: u32) -> Result<(), ()> {
     close_linger(id, false)
+}
+
+/// `SO_LINGER {1, secs>0}` close (#4083 item 6): Linux `tcp_close`
+/// waits up to `linger` seconds for unsent/unacked data to be
+/// ACKed before returning. Wait (pumping RX/timers like
+/// `connect_wait`) until the send queue drains or the deadline
+/// passes, then the normal FIN close. `{1,0}` keeps the RST path.
+pub fn close_linger_wait(id: u32, linger_on: bool, linger_secs: u32) -> Result<(), ()> {
+    if linger_on && linger_secs > 0 {
+        if let Some(arc) = lookup_tcb(id) {
+            let drained = |arc: &Arc<IrqSafeSpinLock<Tcb>>| {
+                let t = arc.lock();
+                t.send_buf.is_empty() && t.snd_una == t.snd_nxt
+                    || matches!(t.state, TcpState::Closed | TcpState::TimeWait)
+            };
+            if !drained(&arc) {
+                let deadline = narf_scheduler::narf_time::Deadline::after_ns(
+                    u64::from(linger_secs).saturating_mul(1_000_000_000),
+                );
+                let _ = narf_scheduler::responsive_spin_until(
+                    || {
+                        while iface::drain_pump() {}
+                        tick_retransmit(&arc);
+                        drained(&arc)
+                    },
+                    deadline,
+                );
+            }
+        }
+    }
+    close_linger(id, linger_on && linger_secs == 0)
 }
 
 /// Linux `tcp_close` for the last reference to a socket. `zero_linger` is
@@ -3026,11 +3517,25 @@ pub const FIN_TIMEOUT_NS: u64 = 60_000_000_000;
 /// (`tcp_close` / `tcp_rcv_state_process` → `tcp_time_wait(TCP_FIN_WAIT2,
 /// tmo)`); a socket the application still holds (a half-close) waits as
 /// long as it likes.
+/// Orphan FIN-WAIT-2 lifetime for a `TCP_LINGER2` value (Linux
+/// `tcp_fin_timeout`): negative disables (`None`), otherwise the
+/// value in seconds (default 60 = `FIN_TIMEOUT_NS`).
+pub const fn fin_wait2_timeout_ns(linger2_secs: i32) -> Option<u64> {
+    if linger2_secs < 0 {
+        None
+    } else {
+        Some(linger2_secs as u64 * 1_000_000_000)
+    }
+}
+
 fn arm_orphan_fin_wait2(t: &mut Tcb) {
     if t.orphan && t.state == TcpState::FinWait2 && t.time_wait_deadline_cycles == 0 {
-        t.time_wait_deadline_cycles = narf_scheduler::narf_time::now_cycles()
-            .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(FIN_TIMEOUT_NS));
-        t.tcp_timer_reduce();
+        if let Some(ns) = fin_wait2_timeout_ns(t.linger2_secs) {
+            t.time_wait_deadline_cycles = narf_scheduler::narf_time::now_cycles()
+                .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(ns))
+                .max(1);
+            t.tcp_timer_reduce();
+        }
     }
 }
 
@@ -3060,6 +3565,12 @@ pub fn setsockopt_int(id: u32, opt: i32, val: i32) -> Result<(), ()> {
         }
         TCP_USER_TIMEOUT => {
             t.user_timeout_ns = (val as u64).saturating_mul(1_000_000);
+            t.tcp_timer_reduce();
+        }
+        TCP_LINGER2 => {
+            // Linux `tcp_sock_set_linger2`: negative disables,
+            // positive clamps to TCP_FIN_TIMEOUT_MAX/HZ (120 s).
+            t.linger2_secs = if val < 0 { -1 } else { val.min(120) };
         }
         TCP_QUICKACK => {
             if val != 0 {
@@ -3156,6 +3667,7 @@ pub fn getsockopt_int(id: u32, opt: i32) -> Result<i32, ()> {
         TCP_KEEPINTVL => (t.keepalive_intvl_ns / 1_000_000_000) as i32,
         TCP_KEEPCNT => t.keepalive_cnt as i32,
         TCP_USER_TIMEOUT => (t.user_timeout_ns / 1_000_000) as i32,
+        TCP_LINGER2 => t.linger2_secs,
         TCP_MAXSEG => t.opts.our_mss as i32,
         TCP_QUICKACK => (t.quickack_left > 0) as i32,
         TCP_CORK => t.cork_enabled as i32,
@@ -3219,6 +3731,7 @@ fn build_frame_into(
     options: Vec<u8>,
     payload: &[u8],
     offload_csum: bool,
+    urgent_ptr: u16,
 ) {
     let opt_len = options.len();
     let tcp_hdr_len = TCP_HDR_MIN + opt_len;
@@ -3244,7 +3757,7 @@ fn build_frame_into(
         flags,
         window,
         checksum: 0,
-        urgent_ptr: 0,
+        urgent_ptr,
         options,
     };
     let bytes = hdr.encode();
@@ -3279,6 +3792,7 @@ fn build_frame(
     options: Vec<u8>,
     payload: &[u8],
     offload_csum: bool,
+    urgent_ptr: u16,
 ) -> Vec<u8> {
     let mut frame = vec![0u8; ipv4_frame_len(options.len(), payload.len())];
     build_frame_into(
@@ -3296,6 +3810,7 @@ fn build_frame(
         options,
         payload,
         offload_csum,
+        urgent_ptr,
     );
     frame
 }
@@ -3327,6 +3842,7 @@ fn build_frame6_into(
     options: Vec<u8>,
     payload: &[u8],
     offload_csum: bool,
+    urgent_ptr: u16,
 ) {
     use crate::pkt_ipv6::{Ipv6Header, IPV6_HDR_LEN, NEXT_HEADER_TCP};
     let tcp_hdr_len = TCP_HDR_MIN + options.len();
@@ -3355,7 +3871,7 @@ fn build_frame6_into(
         flags,
         window,
         checksum: 0,
-        urgent_ptr: 0,
+        urgent_ptr,
         options,
     };
     let bytes = hdr.encode();
@@ -3390,6 +3906,7 @@ fn build_frame6(
     options: Vec<u8>,
     payload: &[u8],
     offload_csum: bool,
+    urgent_ptr: u16,
 ) -> Vec<u8> {
     let mut frame = vec![0u8; ipv6_frame_len(options.len(), payload.len())];
     build_frame6_into(
@@ -3407,6 +3924,7 @@ fn build_frame6(
         options,
         payload,
         offload_csum,
+        urgent_ptr,
     );
     frame
 }
@@ -3428,6 +3946,16 @@ fn tcb_skb_info(t: &Tcb) -> crate::iface::TxSkbInfo {
 pub fn set_priority(id: u32, priority: u32) -> Result<(), ()> {
     let arc = lookup_tcb(id).ok_or(())?;
     arc.lock().priority = priority;
+    Ok(())
+}
+
+/// `SO_MARK` on a connection: `sk->sk_mark`, consulted by the
+/// egress route lookup (fwmark policy routing, #4093).
+pub fn set_mark(id: u32, mark: u32) -> Result<(), ()> {
+    let arc = lookup_tcb(id).ok_or(())?;
+    let mut t = arc.lock();
+    t.mark = mark;
+    t.egress = None;
     Ok(())
 }
 
@@ -3474,7 +4002,25 @@ fn build_tcb_frame(
     options: Vec<u8>,
     payload: &[u8],
     offload_csum: bool,
+    urgent_ptr: u16,
 ) -> TxFrame {
+    // `sk_validate_xmit_skb` (kTLS device offload): the offloading device
+    // gets the plaintext through its driver step, any other device the
+    // software-encrypted record bytes; a segment that cannot be encrypted
+    // is dropped (an empty frame is discarded by the emitter) and TCP
+    // retransmits what is still unacknowledged.
+    let tls_payload;
+    let payload = match t.tls_tx.as_ref() {
+        Some(ctx) if !payload.is_empty() => match ctx.validate_xmit(dev, seq, payload) {
+            Ok(Some(p)) => {
+                tls_payload = p;
+                &tls_payload[..]
+            }
+            Ok(None) => payload,
+            Err(_) => return TxFrame::Owned(Vec::new()),
+        },
+        _ => payload,
+    };
     // When the egress iface offers zero-copy TX and a pool buffer is big
     // enough for this frame, build straight into it — no copy before the DMA.
     // A TSO super-frame larger than the pool buffer, or a non-zero-copy iface,
@@ -3536,6 +4082,7 @@ fn build_tcb_frame(
                     options,
                     payload,
                     offload_csum,
+                    urgent_ptr,
                 );
             } else {
                 build_frame_into(
@@ -3553,6 +4100,7 @@ fn build_tcb_frame(
                     options,
                     payload,
                     offload_csum,
+                    urgent_ptr,
                 );
             }
             return TxFrame::Dma(f);
@@ -3573,6 +4121,7 @@ fn build_tcb_frame(
             options,
             payload,
             offload_csum,
+            urgent_ptr,
         ))
     } else {
         TxFrame::Owned(build_frame(
@@ -3589,6 +4138,7 @@ fn build_tcb_frame(
             options,
             payload,
             offload_csum,
+            urgent_ptr,
         ))
     }
 }
@@ -3650,6 +4200,7 @@ fn send_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool) {
         opts,
         &[],
         iface.offloads.tx_checksum,
+        0,
     );
     emit_tcb_frame(arc, &iface, frame, offload_meta(&iface, None, false));
     // Track SYN in the retransmit queue so a missed SYN-ACK
@@ -3687,6 +4238,7 @@ fn send_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>, extra_flags: u8) {
         opt_bytes,
         &[],
         iface.offloads.tx_checksum,
+        0,
     );
     let refused = emit_tcb_frame_on(
         arc,
@@ -3732,8 +4284,22 @@ fn send_rst(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32, ack: u32, ack_flag: bool)
         Vec::new(),
         &[],
         iface.offloads.tx_checksum,
+        0,
     );
     emit_tcb_frame(arc, &iface, frame, offload_meta(&iface, None, false));
+}
+
+/// Urgent pointer for a segment at `seq` carrying `payload_len`
+/// bytes: nonzero (with URG) when the pending urgent byte lies in
+/// this segment. Linux `tcp_urg` reads the mark as
+/// `seq + urg_ptr - 1`, so the pointer is offset+1.
+fn segment_urgent_ptr(t: &Tcb, seq: u32, payload_len: usize) -> u16 {
+    match t.urg_send_seq {
+        Some(urg) if seq_leq(seq, urg) && seq_lt(urg, seq.wrapping_add(payload_len as u32)) => {
+            (urg.wrapping_sub(seq) + 1).min(u16::MAX as u32) as u16
+        }
+        _ => 0,
+    }
 }
 
 /// Build & send one data segment carrying `payload` from sequence
@@ -3771,17 +4337,20 @@ fn send_data(
     // the checksum seed in either offload case.
     let tso = tso_mss.filter(|_| egress.dev.offloads.max_tso_bytes > 0);
     let csum_off = tso.is_some() || egress.dev.offloads.tx_checksum;
+    let urgent_ptr = segment_urgent_ptr(&arc.lock(), seq, payload.len());
+    let urg_flag = if urgent_ptr != 0 { FLAG_URG } else { 0 };
     let frame = build_tcb_frame(
         &egress.dev,
         &arc.lock(),
         egress.mac,
         seq,
         ack,
-        FLAG_ACK | extra_flags,
+        FLAG_ACK | extra_flags | urg_flag,
         window,
         opt_bytes,
         payload,
         csum_off,
+        urgent_ptr,
     );
     emit_tcb_frame(
         arc,
@@ -4157,6 +4726,8 @@ pub fn tick_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     // A connection still waiting on its device after the probe interval
     // tries again by itself.
     tick_tx_wait(arc);
+    // TCP_USER_TIMEOUT bound on unacked data.
+    tick_user_timeout(arc);
     // Also pump delayed ACKs that timed out.
     tick_delayed_ack(arc);
     // Persist timer for zero-window probing.
@@ -4287,6 +4858,7 @@ fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         opt_bytes,
         &payload,
         iface.offloads.tx_checksum,
+        0,
     );
     let refused = emit_tcb_frame_on(
         arc,
@@ -4392,8 +4964,36 @@ fn send_persist_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         opt_bytes,
         &[],
         iface.offloads.tx_checksum,
+        0,
     );
     emit_tcb_frame(arc, &iface, frame, offload_meta(&iface, None, false));
+}
+
+/// `TCP_USER_TIMEOUT` enforcement (Linux `tcp_retransmit_timer`:
+/// when the time since the last ACK progress exceeds
+/// `icsk_user_timeout` while data is unacked, `tcp_write_err`
+/// aborts the connection instead of waiting out the retransmit
+/// give-up). The clock base matches `next_timer_cycles`: the later
+/// of last ACK progress and the oldest unacked segment's first
+/// transmission.
+fn tick_user_timeout(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    let err = {
+        let t = arc.lock();
+        if t.user_timeout_ns == 0 {
+            return;
+        }
+        let Some(oldest) = t.retx_queue.front() else {
+            return;
+        };
+        let base = t.last_progress_cycles.max(oldest.sent_at_cycles);
+        let deadline =
+            base.saturating_add(narf_scheduler::narf_time::ns_to_cycles(t.user_timeout_ns));
+        if narf_scheduler::narf_time::now_cycles() < deadline {
+            return;
+        }
+        write_err(&t)
+    };
+    abort_tcb(arc, err, DropCause::RetransmitGiveUp);
 }
 
 fn tick_keepalive(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
@@ -4409,7 +5009,8 @@ fn tick_keepalive(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             t.state,
         )
     };
-    if !enabled || state != TcpState::Established {
+    // Linux `tcp_keepalive_timer` also probes CLOSE-WAIT.
+    if !enabled || !matches!(state, TcpState::Established | TcpState::CloseWait) {
         return;
     }
     let now = narf_scheduler::narf_time::now_cycles();
@@ -4456,6 +5057,7 @@ fn tick_keepalive(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         opt_bytes,
         &[],
         iface.offloads.tx_checksum,
+        0,
     );
     emit_tcb_frame(arc, &iface, frame, offload_meta(&iface, None, false));
 }
@@ -4544,7 +5146,10 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                 // not a zero-window condition — ACKs for the data in flight
                 // re-open it, and the RTO covers their loss. Arming here
                 // sent probes in the middle of fast recovery.
-                if t.snd_wnd == 0 && t.persist_deadline_cycles == 0 && !t.send_buf.is_empty() {
+                if t.snd_wnd == 0
+                    && t.persist_deadline_cycles == 0
+                    && (!t.send_buf.is_empty() || (t.fin_sent && t.snd_nxt == t.fin_seq))
+                {
                     t.persist_backoff_ns = PERSIST_INITIAL_NS;
                     t.persist_deadline_cycles = narf_scheduler::narf_time::now_cycles()
                         .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(PERSIST_INITIAL_NS));
@@ -4731,7 +5336,10 @@ fn pump_send_queued_once(
             if usable == 0 {
                 // Same rule as the batch sender: persist only for a closed
                 // receive window.
-                if t.snd_wnd == 0 && t.persist_deadline_cycles == 0 && !t.send_buf.is_empty() {
+                if t.snd_wnd == 0
+                    && t.persist_deadline_cycles == 0
+                    && (!t.send_buf.is_empty() || (t.fin_sent && t.snd_nxt == t.fin_seq))
+                {
                     t.persist_backoff_ns = PERSIST_INITIAL_NS;
                     t.persist_deadline_cycles = narf_scheduler::narf_time::now_cycles()
                         .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(PERSIST_INITIAL_NS));
@@ -4998,11 +5606,13 @@ fn unsend(t: &mut Tcb, marked: &Marked) {
 }
 
 /// The connection's transmit-queue binding, made from the first frame it
-/// sends: the driver maps the flow to a queue once (`ndo_select_queue`) and
-/// the connection keeps it, so its waits and its byte account are on the
+/// sends: `netdev_pick_tx` (XPS, else the driver's `ndo_select_queue`)
+/// maps the flow to a queue once and the connection keeps it
+/// (`sk_tx_queue_set`), so its waits and its byte account are on the
 /// queue its frames actually use.
 fn tx_binding(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    ifindex: u32,
     driver: &dyn crate::txq::TxBackpressure,
     frame: &[u8],
 ) -> Option<TxBinding> {
@@ -5013,7 +5623,7 @@ fn tx_binding(
         }
         tcb_skb_info(&t)
     };
-    let queue = driver.tx_select_queue_skb(frame, info);
+    let queue = crate::xps::netdev_pick_tx(ifindex, driver, frame, info);
     let state = driver.tx_queue(queue)?;
     let mut t = arc.lock();
     let id = t.id;
@@ -5053,19 +5663,22 @@ fn send_data_queued(
     };
     let tso = tso_mss.filter(|_| egress.dev.offloads.max_tso_bytes > 0);
     let csum_off = tso.is_some() || egress.dev.offloads.tx_checksum;
+    let urgent_ptr = segment_urgent_ptr(&arc.lock(), seq, payload.len());
+    let urg_flag = if urgent_ptr != 0 { FLAG_URG } else { 0 };
     let frame = build_tcb_frame(
         &egress.dev,
         &arc.lock(),
         egress.mac,
         seq,
         ack,
-        FLAG_ACK | extra_flags,
+        FLAG_ACK | extra_flags | urg_flag,
         window,
         opt_bytes,
         payload,
         csum_off,
+        urgent_ptr,
     );
-    let bind = tx_binding(arc, driver, frame.bytes());
+    let bind = tx_binding(arc, egress.dev.ifindex, driver, frame.bytes());
     let result = emit_tcb_frame_on(
         arc,
         &egress.dev,
@@ -5197,6 +5810,11 @@ pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
             crate::rps::sock_rps_save_rxhash(arc.lock().id);
         }
         process_in_state(&arc, src, dst, &hdr, segment);
+        // An ESP-in-TCP stream (`TCP_ULP` "espintcp") parses what came in.
+        if crate::xfrm::espintcp::any() {
+            let id = arc.lock().id;
+            crate::xfrm::espintcp::after_segment(id, dif);
+        }
         return;
     }
     // LISTEN bucket: any listener on (dst | 0.0.0.0, dst_port) drives the
@@ -5234,6 +5852,10 @@ pub fn handle_segment6_in(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
             crate::rps::sock_rps_save_rxhash(arc.lock().id);
         }
         process_in_state(&arc, [0; 4], [0; 4], &hdr, segment);
+        if crate::xfrm::espintcp::any() {
+            let id = arc.lock().id;
+            crate::xfrm::espintcp::after_segment(id, 0);
+        }
         return;
     }
     if let Some(listener) = listen_index6_group(net_ns_id, dst, hdr.dst_port)
@@ -5296,6 +5918,7 @@ fn send_stateless_rst6(
         Vec::new(),
         &[],
         false,
+        0,
     );
     let _ = iface.xmit(&frame);
 }
@@ -5361,6 +5984,7 @@ fn send_stateless_rst(
         Vec::new(),
         &[],
         false,
+        0,
     );
     if crate::tcp_stack::nf_tx_filter_in(
         net_ns_id,
@@ -5414,6 +6038,13 @@ fn accept_into_listen(
     };
     // Resolution may be pending; queue the SYN-ACK on the route's device.
     let mac = crate::arp_cache::lookup(&dev.name, nexthop).unwrap_or([0; 6]);
+    // Bound half-open children per listener (`tcp_max_syn_backlog`):
+    // past the bound the SYN is dropped, not answered — no full child
+    // TCB is allocated for a SYN flood to pin, and the peer's SYN
+    // retransmit is the retry (no SYN cookies yet).
+    let Some(parent_listener) = claim_syn_slot(listen_arc) else {
+        return;
+    };
     let id = fresh_tcb_id();
     // `tcp_v4_init_seq`: our address and port first.
     let iss = secure_tcp_seq(net_ns_id, dst, src, hdr.dst_port, hdr.src_port);
@@ -5424,6 +6055,8 @@ fn accept_into_listen(
     child.max_pacing_rate = max_pacing_rate;
     child.oif = oif;
     child.egress = Some(dev.into());
+    child.parent_listener = Some(parent_listener);
+    child.in_syn_queue = true;
     child.state = TcpState::SynReceived;
     child.irs = hdr.sequence;
     child.rcv_nxt = hdr.sequence.wrapping_add(1);
@@ -5481,12 +6114,18 @@ fn accept_into_listen6(
     let Some(mac) = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &iface_name, &neighbor) else {
         return;
     };
+    // Same per-listener SYN-RECEIVED bound as IPv4: drop past it.
+    let Some(parent_listener) = claim_syn_slot(listen_arc) else {
+        return;
+    };
     let id = fresh_tcb_id();
     let iss = secure_tcpv6_seq(net_ns_id, dst, src, hdr.dst_port, hdr.src_port);
     let mut child =
         Tcb::new_active6(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss).with_net_ns(net_ns_id);
     child.priority = priority;
     child.max_pacing_rate = max_pacing_rate;
+    child.parent_listener = Some(parent_listener);
+    child.in_syn_queue = true;
     child.state = TcpState::SynReceived;
     child.irs = hdr.sequence;
     child.rcv_nxt = hdr.sequence.wrapping_add(1);
@@ -5563,13 +6202,29 @@ fn process_in_state(
 
     // ── RST handling (RFC 9293 §3.10.7.3) ──
     if hdr.flags & FLAG_RST != 0 {
-        handle_rst(arc, hdr);
+        handle_rst(arc, hdr, payload.len());
         return;
     }
 
-    // ── PAWS (RFC 7323 §5.3) ──
+    // ── `tcp_check_req`, then PAWS (RFC 7323 §5.3) ──
+    //
+    // A half-open child judges the acknowledgement number first: a segment
+    // that fails here changes nothing, `ts_recent` included.
     {
         let t = arc.lock();
+        match check_req(&t, hdr, payload.len()) {
+            ReqCheck::Pass => {}
+            ReqCheck::Reset => {
+                drop(t);
+                send_rst(arc, hdr.acknowledgement, 0, false);
+                return;
+            }
+            ReqCheck::Ack => {
+                drop(t);
+                send_ack(arc, 0);
+                return;
+            }
+        }
         if let Some((tsv, _)) = parsed.timestamps {
             // `tcp_validate_incoming` reaches PAWS through `tcp_paws_discard`,
             // which passes TCP_PAWS_WINDOW — a one-tick replay tolerance, so
@@ -5617,8 +6272,61 @@ fn process_in_state(
     }
 }
 
-fn handle_rst(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader) {
+/// [`check_req`]'s verdict on a segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReqCheck {
+    /// Process the segment.
+    Pass,
+    /// It acknowledges something we never sent: answer with a reset and
+    /// keep the half-open child for the segment that completes it.
+    Reset,
+    /// It lies outside the window the SYN-ACK advertised: answer with an ACK
+    /// and drop it.
+    Ack,
+}
+
+/// Linux `tcp_check_req` (`net/ipv4/tcp_minisocks.c`), the checks a segment
+/// for a listener's half-open child must pass before it can complete, reset
+/// or otherwise change it. Shared by IPv4 and IPv6. Only the exact
+/// acknowledgement of our SYN-ACK (`snt_isn + 1`) passes; a segment with no
+/// ACK flag is left to [`handle_in_syn_received`], which ignores it. The
+/// caller never answers a RST, whatever the verdict.
+fn check_req(t: &Tcb, hdr: &TcpHeader, payload_len: usize) -> ReqCheck {
+    if t.state != TcpState::SynReceived || !t.in_syn_queue {
+        return ReqCheck::Pass;
+    }
+    // "Check for pure retransmitted SYN": the SYN-ACK timer answers it.
+    if hdr.flags & (FLAG_SYN | FLAG_ACK | FLAG_RST) == FLAG_SYN && hdr.sequence == t.irs {
+        return ReqCheck::Pass;
+    }
+    if hdr.flags & FLAG_ACK != 0 && hdr.acknowledgement != t.iss.wrapping_add(1) {
+        return ReqCheck::Reset;
+    }
+    // `tcp_in_window` against the unscaled window of the SYN-ACK
+    // (`tcp_synack_window`).
+    let seq = hdr.sequence;
+    let end_seq = seq
+        .wrapping_add(payload_len as u32)
+        .wrapping_add(u32::from(hdr.flags & FLAG_SYN != 0))
+        .wrapping_add(u32::from(hdr.flags & FLAG_FIN != 0));
+    let win_end = t.rcv_nxt.wrapping_add(u32::from(u16::MAX));
+    if seq == t.rcv_nxt
+        || (seq_gt(end_seq, t.rcv_nxt) && seq_lt(seq, win_end))
+        || (seq == win_end && seq == end_seq)
+    {
+        ReqCheck::Pass
+    } else {
+        ReqCheck::Ack
+    }
+}
+
+fn handle_rst(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload_len: usize) {
     let t = arc.lock();
+    // A half-open child of a listener takes a reset only from a segment
+    // `tcp_check_req` accepts.
+    if check_req(&t, hdr, payload_len) != ReqCheck::Pass {
+        return;
+    }
     // SYN-SENT (RFC 9293 §3.10.7.3, `tcp_rcv_synsent_state_process`): a
     // reset counts only when it acknowledges our SYN.
     if t.state == TcpState::SynSent
@@ -5726,6 +6434,12 @@ fn handle_in_syn_sent(
         let una = t.snd_una;
         t.send_buf.unacked_head_seq = una;
         t.state = TcpState::Established;
+        // A shutdown(SHUT_WR) recorded in SYN-SENT/SYN-RECEIVED
+        // (`SEND_SHUTDOWN`, #4083 item 5) queues its FIN now that
+        // the connection exists, instead of being lost.
+        if t.send_shutdown && !t.fin_sent {
+            do_shutdown(&mut t, Shutdown::Write);
+        }
         t.tcp_timer_reduce();
         // Take an RTT sample from the SYN's queue entry.
         if let Some(seg) = t.retx_queue.pop_front() {
@@ -5743,6 +6457,9 @@ fn handle_in_syn_sent(
     }
     // Final ACK of the handshake.
     send_ack(arc, 0);
+    if arc.lock().fin_sent {
+        pump_send(arc);
+    }
     let _ = payload; // SYN+ACK shouldn't carry data
                      // `tcp_finish_connect` → `sk_state_change`: wake a connect(2) parked on
                      // this socket (`inet_wait_for_connect`) and pollers waiting for POLLOUT.
@@ -5757,7 +6474,12 @@ fn handle_in_syn_received(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payl
     }
     {
         let mut t = arc.lock();
-        if !seq_geq(hdr.acknowledgement, t.iss.wrapping_add(1)) {
+        // Nothing but our SYN is outstanding, so only its exact
+        // acknowledgement establishes; anything else is reset
+        // (`tcp_rcv_state_process`, TCP_SYN_RECV).
+        if hdr.acknowledgement != t.iss.wrapping_add(1) {
+            drop(t);
+            send_rst(arc, hdr.acknowledgement, 0, false);
             return;
         }
         t.snd_una = hdr.acknowledgement;
@@ -5767,6 +6489,12 @@ fn handle_in_syn_received(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payl
         t.snd_wl2 = hdr.acknowledgement;
         t.send_buf.unacked_head_seq = t.snd_una;
         t.state = TcpState::Established;
+        // A shutdown(SHUT_WR) recorded in SYN-SENT/SYN-RECEIVED
+        // (`SEND_SHUTDOWN`, #4083 item 5) queues its FIN now that
+        // the connection exists, instead of being lost.
+        if t.send_shutdown && !t.fin_sent {
+            do_shutdown(&mut t, Shutdown::Write);
+        }
         t.tcp_timer_reduce();
         if let Some(seg) = t.retx_queue.pop_front() {
             if !seg.retransmitted {
@@ -5781,6 +6509,9 @@ fn handle_in_syn_received(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payl
         t.last_progress_cycles = narf_scheduler::narf_time::now_cycles();
         t.tcp_timer_reduce();
     }
+    // No longer half-open: free the SYN-queue slot for the next SYN.
+    // (A simultaneous open was never charged; this is a no-op there.)
+    release_syn_charge(arc);
     let win = rcv_window(arc);
     let mut advanced = false;
     if !payload.is_empty() {
@@ -5848,6 +6579,7 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
         remote_port,
         oif,
         id,
+        parent_listener,
     ) = {
         let t = arc.lock();
         (
@@ -5861,8 +6593,13 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
             t.remote_port,
             t.oif,
             t.id,
+            t.parent_listener,
         )
     };
+    // Only a passive-open child joins an accept queue. A simultaneous
+    // open completing here is an active connect(2) owned by its
+    // socket; queueing (or overflow-resetting) it would steal it.
+    parent_listener?;
     // EVERY LISTEN TCB on this (addr, port). Normally exactly one, but a
     // `SO_REUSEPORT`/`SO_REUSEADDR` server (e.g. a multithreaded daemon
     // with one listener per worker thread, each its own kernel TCB)
@@ -5876,7 +6613,13 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
         group
     };
     let listen_arc = match group.len() {
-        0 => return None,
+        // The listener is gone (closed mid-handshake, purge already
+        // claimed or about to claim this child): reset and reap it
+        // rather than leaving an established orphan with no owner.
+        0 => {
+            reset_and_remove_child(arc, None);
+            return None;
+        }
         // Single listener: the common, non-REUSEPORT case — no steering.
         1 => group[0].clone(),
         // Multiple listeners (REUSEPORT group): steer this flow to one of
@@ -5892,21 +6635,33 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
         }
     };
     let mut l = listen_arc.lock();
-    if l.defer_accept_secs != 0 && !has_data {
-        let timeout = narf_scheduler::narf_time::ns_to_cycles(
-            (l.defer_accept_secs as u64).saturating_mul(1_000_000_000),
-        );
-        let mut child = arc.lock();
-        child.defer_accept_listener = Some(l.id);
-        child.defer_accept_deadline_cycles =
-            narf_scheduler::narf_time::now_cycles().wrapping_add(timeout);
-        child.tcp_timer_reduce();
-        return None;
+    if l.state == TcpState::Listen && !l.listen_stopped {
+        if l.defer_accept_secs != 0 && !has_data {
+            let timeout = narf_scheduler::narf_time::ns_to_cycles(
+                (l.defer_accept_secs as u64).saturating_mul(1_000_000_000),
+            );
+            let mut child = arc.lock();
+            // Ownership follows REUSEPORT steering to this listener.
+            child.parent_listener = Some(l.id);
+            child.defer_accept_listener = Some(l.id);
+            child.defer_accept_deadline_cycles =
+                narf_scheduler::narf_time::now_cycles().wrapping_add(timeout);
+            child.tcp_timer_reduce();
+            return None;
+        }
+        if l.accept_queue.len() < l.backlog {
+            arc.lock().parent_listener = Some(l.id);
+            l.accept_queue.push_back(id);
+            return Some(l.id);
+        }
     }
-    if l.accept_queue.len() < l.backlog {
-        l.accept_queue.push_back(id);
-    }
-    Some(l.id)
+    // Accept queue full (or the listener is stopping): reset and reap
+    // the child — Linux `tcp_abort_on_overflow` — instead of leaving
+    // an established TCB with no owner and no reaping timer, and do
+    // not notify the listener as if a connection had queued.
+    drop(l);
+    reset_and_remove_child(arc, None);
+    None
 }
 
 fn complete_deferred_accept(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
@@ -5919,13 +6674,24 @@ fn complete_deferred_accept(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         (listener_id, child.id)
     };
     let Some(listener) = lookup_tcb(listener_id) else {
+        // Listener closed while this child was deferred: reset and
+        // reap it instead of orphaning an established TCB.
+        reset_and_remove_child(arc, Some(listener_id));
         return;
     };
     let mut listener = listener.lock();
-    if listener.state == TcpState::Listen && listener.accept_queue.len() < listener.backlog {
+    if listener.state == TcpState::Listen
+        && !listener.listen_stopped
+        && listener.accept_queue.len() < listener.backlog
+    {
         listener.accept_queue.push_back(child_id);
         drop(listener);
         crate::readiness::notify(listener_id as u64);
+    } else {
+        // Deferred-accept overflow (or stopping listener): same
+        // reset-and-reap as accept-queue overflow, no notification.
+        drop(listener);
+        reset_and_remove_child(arc, Some(listener_id));
     }
 }
 
@@ -5940,6 +6706,25 @@ fn tick_deferred_accept(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     }
 }
 
+/// `tcp_urg`: record an URG segment's urgent byte/mark and owe
+/// SIGURG when the mark advances (#4124).
+fn note_urgent(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload: &[u8]) {
+    if hdr.flags & FLAG_URG == 0 || hdr.urgent_ptr == 0 {
+        return;
+    }
+    let urg_seq = hdr.sequence.wrapping_add(u32::from(hdr.urgent_ptr) - 1);
+    let idx = urg_seq.wrapping_sub(hdr.sequence) as usize;
+    let Some(&byte) = payload.get(idx) else {
+        return;
+    };
+    let mut t = arc.lock();
+    let offset = urg_seq.wrapping_sub(t.irs.wrapping_add(1)) as u64;
+    let (_how, sig) = t.urgent.on_urgent(offset, byte);
+    if sig {
+        t.sigurg_pending = true;
+    }
+}
+
 fn handle_in_established(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
     hdr: &TcpHeader,
@@ -5948,6 +6733,7 @@ fn handle_in_established(
 ) {
     let win = rcv_window(arc);
     handle_ack(arc, hdr, parsed, payload.len());
+    note_urgent(arc, hdr, payload);
     let mut advanced = false;
     if !payload.is_empty() {
         rxtx_note_rx();
@@ -6073,6 +6859,7 @@ fn handle_in_fin_wait2(
 ) {
     let win = rcv_window(arc);
     handle_ack(arc, hdr, parsed, payload.len());
+    note_urgent(arc, hdr, payload);
     let mut advanced = false;
     if !payload.is_empty() {
         advanced = enqueue_recv(
@@ -6220,6 +7007,10 @@ fn handle_ack(
         let acked = ack.wrapping_sub(t.snd_una);
         let prior_snd_una = t.snd_una;
         t.snd_una = ack;
+        // `icsk_clean_acked` (`tls_tcp_clean_acked`).
+        if let Some(tls) = t.tls_tx.as_ref() {
+            tls.clean_acked(ack);
+        }
         // `tcp_clean_rtx_queue` → `tcp_ack_tstamp`.
         if t.tstamp.is_some() {
             acked_tstamps = super::tstamp::ack_tstamps(&mut t, prior_snd_una, ack);
@@ -6470,6 +7261,7 @@ fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32) {
         opt_bytes,
         &payload,
         iface.offloads.tx_checksum,
+        0,
     );
     emit_tcb_frame(arc, &iface, frame, offload_meta(&iface, None, false));
     let mut t = arc.lock();
@@ -6725,6 +7517,74 @@ pub fn __send_rst_for_test(id: u32) -> Option<()> {
     Some(())
 }
 
+/// What kTLS reads of a connection when it offloads a direction
+/// (`tls_set_device_offload{,_rx}`, `tls_device_rx_resync_new_rec`).
+#[derive(Clone, Debug)]
+pub struct TlsSockInfo {
+    /// Network namespace.
+    pub net_ns_id: u64,
+    /// `tp->write_seq`: sequence number of the next byte written.
+    pub write_seq: u32,
+    /// `tp->copied_seq`: sequence number of the next byte read.
+    pub copied_seq: u32,
+    /// `tcp_inq`: bytes readable now.
+    pub inq: u32,
+    /// The device the connection's segments leave through
+    /// (`get_netdev_for_sock`); `None` without a route.
+    pub egress: Option<iface::NetIfaceSnapshot>,
+    /// The 4-tuple.
+    pub flow: crate::ktls::device::TlsFlow,
+}
+
+/// [`TlsSockInfo`] of connection `id`.
+pub fn tls_sock_info(id: u32) -> Option<TlsSockInfo> {
+    let arc = lookup_tcb(id)?;
+    let t = arc.lock();
+    let egress = match &t.egress {
+        Some(e) => Some(e.dev.clone()),
+        None => iface_for_tcb(&t),
+    };
+    let inq = t.recv_buf.in_order_len() as u32;
+    let mut flow = crate::ktls::device::TlsFlow {
+        ipv6: t.is_ipv6,
+        sport: t.local_port,
+        dport: t.remote_port,
+        ..Default::default()
+    };
+    if t.is_ipv6 {
+        flow.saddr = t.local_addr6;
+        flow.daddr = t.remote_addr6;
+    } else {
+        flow.saddr[..4].copy_from_slice(&t.local_addr);
+        flow.daddr[..4].copy_from_slice(&t.remote_addr);
+    }
+    Some(TlsSockInfo {
+        net_ns_id: t.net_ns_id,
+        write_seq: t
+            .send_buf
+            .unacked_head_seq
+            .wrapping_add(t.send_buf.len() as u32),
+        copied_seq: t.rcv_nxt.wrapping_sub(inq),
+        inq,
+        egress,
+        flow,
+    })
+}
+
+/// Install (or with `None` remove) connection `id`'s kTLS transmit
+/// offload hook (`sk_validate_xmit_skb` + `icsk_clean_acked`). Returns
+/// `false` for an unknown connection.
+pub fn set_tls_tx(id: u32, ctx: Option<Arc<crate::ktls::device::TlsDevCtx>>) -> bool {
+    let Some(arc) = lookup_tcb(id) else {
+        return false;
+    };
+    // Dropped outside the connection lock: the context's last reference
+    // may go with it.
+    let old = core::mem::replace(&mut arc.lock().tls_tx, ctx);
+    drop(old);
+    true
+}
+
 /// Test-only: borrow the TCB lock for assertion.
 #[doc(hidden)]
 pub fn __with_tcb<R>(id: u32, f: impl FnOnce(&Tcb) -> R) -> Option<R> {
@@ -6761,6 +7621,7 @@ pub fn __tcb_frame_pool_queue_for_test(
         Vec::new(),
         &[],
         false,
+        0,
     );
     match frame {
         TxFrame::Dma(f) => {
@@ -6987,5 +7848,61 @@ fn apply_icmp_error(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, seq: u32) {
     };
     if fatal {
         abort_tcb(arc, err, DropCause::IcmpError);
+    }
+}
+
+/// `SO_LINGER` close decision (#4083; TCP_LINGER2 and
+/// keepalive-in-CLOSE-WAIT are already wired), pure for the
+/// close path: linger off closes gracefully in the
+/// background; linger on with a zero timeout aborts with
+/// RST when data is unsent/unacked (Linux `tcp_close` ->
+/// `tcp_disconnect`); linger on with a timeout waits up to
+/// it for the send queue to drain, then aborts.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LingerClose {
+    /// Graceful FIN, close returns immediately.
+    Graceful,
+    /// Abortive RST now.
+    Reset,
+    /// Block up to this many seconds for drain, then abort.
+    WaitSecs(u32),
+}
+
+pub fn linger_close_decision(
+    linger_on: bool,
+    linger_secs: i32,
+    unsent_or_unacked: bool,
+) -> LingerClose {
+    if !linger_on {
+        return LingerClose::Graceful;
+    }
+    if linger_secs <= 0 {
+        return if unsent_or_unacked {
+            LingerClose::Reset
+        } else {
+            LingerClose::Graceful
+        };
+    }
+    if unsent_or_unacked {
+        LingerClose::WaitSecs(linger_secs as u32)
+    } else {
+        LingerClose::Graceful
+    }
+}
+
+#[cfg(test)]
+mod w2l5_linger_close_tests {
+    use super::{linger_close_decision, LingerClose};
+
+    #[test]
+    fn linger_decision() {
+        assert_eq!(linger_close_decision(false, 0, true), LingerClose::Graceful);
+        assert_eq!(linger_close_decision(true, 0, true), LingerClose::Reset);
+        assert_eq!(linger_close_decision(true, 0, false), LingerClose::Graceful);
+        assert_eq!(
+            linger_close_decision(true, 5, true),
+            LingerClose::WaitSecs(5)
+        );
+        assert_eq!(linger_close_decision(true, 5, false), LingerClose::Graceful);
     }
 }

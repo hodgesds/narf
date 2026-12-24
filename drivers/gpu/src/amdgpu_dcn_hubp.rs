@@ -549,6 +549,7 @@ impl<I: Io> Engine<I> {
             }
             if live != 0 {
                 let deadline = narf_time::Deadline::after_ms(100);
+                let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(100);
                 loop {
                     let value = self.access(|io| io.read(cntl))?;
                     if value == u32::MAX {
@@ -558,7 +559,7 @@ impl<I: Io> Engine<I> {
                     if value & 1 << 1 != 0 {
                         break;
                     }
-                    if deadline.expired() {
+                    if poll_cap.tripped() || deadline.expired() {
                         use core::fmt::Write;
                         self.blank_stalls = self.blank_stalls.saturating_add(1);
                         let _ = writeln!(
@@ -584,6 +585,7 @@ impl<I: Io> Engine<I> {
         self.update(DCHUBP_CNTL, 1 | 1 << 12, 1)?;
         let reg = self.reg(DCHUBP_CNTL);
         let deadline = narf_time::Deadline::after_ms(100);
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(100);
         #[cfg(feature = "kernel-test")]
         let mut remaining = self.io.wait_poll_limit();
         loop {
@@ -605,7 +607,7 @@ impl<I: Io> Engine<I> {
                 narf_scheduler::yield_now().await;
                 continue;
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 self.blank_stalls = self.blank_stalls.saturating_add(1);
                 return Err(Error::Timeout);
             }

@@ -15,7 +15,7 @@ use narf_drivers_sound::{
     mixer::{ControlId, ControlInfo, ControlKind, ControlValue},
     SoundError,
 };
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::DmaBuffer;
 use narf_lib::{id::DomainId, sync::IrqSafeSpinLock};
 
 #[derive(Debug)]
@@ -601,10 +601,15 @@ impl PcmHardware for Playback {
         if slots == 0 {
             return Err(SoundError::BadState);
         }
-        let payload = alloc_coherent(slots * message_bytes, DomainId::DRIVER_0)
-            .map_err(|_| SoundError::NoMemory)?;
-        let meta = alloc_coherent(slots * META_BYTES, DomainId::DRIVER_0)
-            .map_err(|_| SoundError::NoMemory)?;
+        let payload = narf_io::dma_alloc_coherent(
+            &self.device.dma,
+            slots * message_bytes,
+            DomainId::DRIVER_0,
+        )
+        .map_err(|_| SoundError::NoMemory)?;
+        let meta =
+            narf_io::dma_alloc_coherent(&self.device.dma, slots * META_BYTES, DomainId::DRIVER_0)
+                .map_err(|_| SoundError::NoMemory)?;
         let mut tx = self.tx.lock();
         if !tx.in_flight.is_empty() {
             return Err(SoundError::BadState);
@@ -1038,10 +1043,15 @@ impl PcmHardware for Capture {
         if slots == 0 {
             return Err(SoundError::BadState);
         }
-        let payload = alloc_coherent(slots * message_bytes, DomainId::DRIVER_0)
-            .map_err(|_| SoundError::NoMemory)?;
-        let meta = alloc_coherent(slots * META_BYTES, DomainId::DRIVER_0)
-            .map_err(|_| SoundError::NoMemory)?;
+        let payload = narf_io::dma_alloc_coherent(
+            &self.device.dma,
+            slots * message_bytes,
+            DomainId::DRIVER_0,
+        )
+        .map_err(|_| SoundError::NoMemory)?;
+        let meta =
+            narf_io::dma_alloc_coherent(&self.device.dma, slots * META_BYTES, DomainId::DRIVER_0)
+                .map_err(|_| SoundError::NoMemory)?;
         let mut rx = self.rx.lock();
         if !rx.in_flight.is_empty() {
             return Err(SoundError::BadState);

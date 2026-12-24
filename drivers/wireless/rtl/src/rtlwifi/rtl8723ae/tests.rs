@@ -874,6 +874,7 @@ fn us_domain() -> narf_wireless::reg::RegulatoryDomain {
             max_bandwidth_mhz: 40,
             max_power_dbm: 20,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }

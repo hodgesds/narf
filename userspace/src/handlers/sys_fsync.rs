@@ -22,6 +22,18 @@ fn sync_fd(ctx: &mut dyn TrapContext, data_only: bool) {
         ctx.set_return(errno_ret(EBADF));
         return;
     };
+    match sync_file(&ops, data_only) {
+        Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
+        Err(errno) => ctx.set_return(errno_ret(errno)),
+    }
+}
+
+/// `vfs_fsync(file, datasync)`, for `fsync(2)`, `fdatasync(2)` and the
+/// `io_submit(2)` FSYNC and FDSYNC commands. The error is a positive errno.
+pub(super) fn sync_file(
+    ops: &Arc<dyn narf_filesystem::FileOps>,
+    data_only: bool,
+) -> Result<(), i64> {
     // `fs/sync.c::vfs_fsync_range` opens with
     // `if (!file->f_op->fsync) return -EINVAL;`. Neither `pipefifo_fops`/
     // `pipeanon_fops` nor `socket_file_ops` defines one, so fsync on a pipe,
@@ -32,8 +44,7 @@ fn sync_fd(ctx: &mut dyn TrapContext, data_only: bool) {
         use narf_filesystem::FileType;
         let ty = ops.stat().mode.file_type;
         if ty == FileType::Fifo || ty == FileType::Socket {
-            ctx.set_return(errno_ret(EINVAL));
-            return;
+            return Err(EINVAL);
         }
     }
     // `file_write_and_wait_range` before `->fsync`: the file's dirty
@@ -42,30 +53,22 @@ fn sync_fd(ctx: &mut dyn TrapContext, data_only: bool) {
     // failure — this call's, or a background one nobody has been told
     // about — is this fsync's result, with its own errno (ENOSPC is not
     // EIO to a database deciding whether to retry).
-    if let Err(error) = crate::mapped_file::flush_current_file(&ops) {
-        ctx.set_return(errno_ret(copy_fs_errno(error)));
-        return;
-    }
+    crate::mapped_file::flush_current_file(ops).map_err(copy_fs_errno)?;
     // A fatal signal ends the wait for the commit; the commit itself
     // finishes without this task (`killable_wait::fsync`).
-    let outcome = match crate::killable_wait::fsync(&ops, data_only) {
+    let outcome = match crate::killable_wait::fsync(ops, data_only) {
         Ok(outcome) => outcome,
-        Err(crate::killable_wait::Killed) => {
-            ctx.set_return(errno_ret(EINTR));
-            return;
-        }
+        Err(crate::killable_wait::Killed) => return Err(EINTR),
     };
     match outcome {
-        Some(Ok(())) => ctx.set_return(SyscallReturn::ok(0)),
+        Some(Ok(())) => Ok(()),
         // `fs/sync.c::vfs_fsync_range` opens with
         // `if (!file->f_op->fsync) return -EINVAL;`, so a descriptor whose
         // file type has no fsync operation at all — a pipe, a socket — is
         // -EINVAL, not an I/O error. Callers that fsync whatever they were
         // handed (a log writer whose output is a pipe) treat EINVAL as
         // "nothing to flush" and EIO as data loss.
-        Some(Err(narf_filesystem::FsError::Unsupported)) => {
-            ctx.set_return(errno_ret(EINVAL))
-        }
-        _ => ctx.set_return(errno_ret(EIO)),
+        Some(Err(narf_filesystem::FsError::Unsupported)) => Err(EINVAL),
+        _ => Err(EIO),
     }
 }

@@ -57,6 +57,7 @@ fn fixture_domain(id: u32) -> Domain {
         device,
         version: 1,
         identity: None,
+        nvm_version: None,
         ports: Vec::new(),
     };
     Domain {

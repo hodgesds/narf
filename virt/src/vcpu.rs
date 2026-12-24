@@ -23,11 +23,12 @@ use alloc::vec::Vec;
 
 use crate::abi::{
     get_u32, get_u64, put_u32, put_u64, Errno, KvmCpuidEntry2, KvmMsrEntry, KvmResult,
-    KVM_CPUID_FEATURES, KVM_CPUID_SIGNATURE, KVM_FEATURES_IMPLEMENTED, KVM_MAX_XCRS,
-    KVM_MSR_ENABLED, MSR_KVM_POLL_CONTROL, MSR_KVM_PV_EOI_EN, MSR_KVM_STEAL_TIME,
-    MSR_KVM_SYSTEM_TIME, MSR_KVM_SYSTEM_TIME_NEW, MSR_KVM_WALL_CLOCK, MSR_KVM_WALL_CLOCK_NEW,
+    KVM_CPUID_FEATURES, KVM_CPUID_FLAG_SIGNIFICANT_INDEX, KVM_CPUID_SIGNATURE,
+    KVM_FEATURES_IMPLEMENTED, KVM_MAX_XCRS, KVM_MSR_ENABLED, MSR_KVM_POLL_CONTROL,
+    MSR_KVM_PV_EOI_EN, MSR_KVM_STEAL_TIME, MSR_KVM_SYSTEM_TIME, MSR_KVM_SYSTEM_TIME_NEW,
+    MSR_KVM_WALL_CLOCK, MSR_KVM_WALL_CLOCK_NEW,
 };
-use crate::clock::{StealTime, TscState};
+use crate::clock::{StealTime, TscState, VmClock};
 use crate::irq::PendingIrq;
 use crate::memslot::MemslotRegistry;
 
@@ -209,6 +210,13 @@ pub enum VcpuThreadState {
     RunningGuest,
     BlockedHlt,
     ExitedToUserspace,
+    /// `KVM_MP_STATE_STOPPED`: the VMM stopped this vCPU
+    /// (suspend). Unlike `BlockedHlt`, interrupt injection
+    /// and forced exit do not wake it — only an explicit
+    /// `KVM_SET_MP_STATE(RUNNABLE)` resumes it, and that
+    /// transition marks the VM clock guest-stopped so the
+    /// pvclock page warns the guest time may have jumped.
+    Stopped,
 }
 
 /// General-purpose registers in `kvm_regs` wire order
@@ -220,6 +228,20 @@ pub struct Regs {
 }
 
 impl Regs {
+    /// Architectural reset image (SDM reset state, as Linux
+    /// `kvm_vcpu_reset` installs it): every GPR zero, RIP at
+    /// the reset vector offset `0xfff0` (CS base carries the
+    /// `0xffff_0000` half, see [`Sregs::reset`]), RFLAGS the
+    /// fixed `0x2`. The reset EDX signature (family/model/
+    /// stepping) is not modelled — it reads zero, a named
+    /// divergence a firmware payload must not rely on.
+    pub fn reset() -> Self {
+        let mut words = [0u64; 18];
+        words[16] = 0xfff0; // rip
+        words[17] = 0x2; // rflags (bit 1 fixed)
+        Self { words }
+    }
+
     pub fn rip(&self) -> u64 {
         self.words[16]
     }
@@ -255,7 +277,72 @@ impl Default for Sregs {
     }
 }
 
+/// Write one 24-byte `kvm_segment` image at `off`
+/// (base, limit, selector, type, present, dpl, db, s, l, g,
+/// avl, unusable, padding — `linux/kvm.h` order).
+#[allow(clippy::too_many_arguments)]
+fn put_segment(
+    image: &mut [u8; 312],
+    off: usize,
+    base: u64,
+    limit: u32,
+    selector: u16,
+    type_: u8,
+    s: u8,
+) {
+    put_u64(image, off, base);
+    put_u32(image, off + 8, limit);
+    image[off + 12..off + 14].copy_from_slice(&selector.to_le_bytes());
+    image[off + 14] = type_;
+    // Present; dpl/db/l/g/avl/unusable stay zero (16-bit
+    // real-mode reset segments are byte-granular).
+    image[off + 15] = 1;
+    image[off + 18] = s;
+}
+
 impl Sregs {
+    /// Architectural reset image (SDM reset state, as Linux
+    /// `kvm_vcpu_reset` installs it): CS selector `0xf000`
+    /// base `0xffff_0000` limit `0xffff` type `0xb`
+    /// (execute/read/accessed), DS/ES/FS/GS/SS selector 0
+    /// base 0 limit `0xffff` type 3 (read/write/accessed),
+    /// TR type `0xb` and LDT type 2, both selector/base 0
+    /// limit `0xffff`, GDTR/IDTR base 0 limit `0xffff`,
+    /// CR0 `0x6000_0010` (CD+NW+ET, PE/PG clear — real
+    /// mode), CR2/CR3/CR4/CR8/EFER zero, interrupt bitmap
+    /// zero, and `apic_base` at the architectural default
+    /// `0xfee0_0000` with the enable bit (and the BSP bit
+    /// when `bsp`). TR/LDT attribute encodings follow the
+    /// in-tree SVM reset attribs (`svm::seg_attrib`).
+    ///
+    /// A VMM that wants a payload guest overwrites this
+    /// wholesale with `KVM_SET_SREGS` (flat long-mode
+    /// segments, paging CRs) before the first `KVM_RUN`;
+    /// a VMM that runs the reset image as-is enters at
+    /// `0xffff_fff0` real-mode, which is only meaningful
+    /// with firmware mapped there. No hardware run of
+    /// either shape is claimed by this image existing.
+    pub fn reset(bsp: bool) -> Self {
+        let mut image = [0u8; 312];
+        // Segments in cs, ds, es, fs, gs, ss, tr, ldt order.
+        put_segment(&mut image, 0, 0xffff_0000, 0xffff, 0xf000, 0xb, 1);
+        for off in [24, 48, 72, 96, 120] {
+            put_segment(&mut image, off, 0, 0xffff, 0, 3, 1);
+        }
+        // tr, then ldt.
+        put_segment(&mut image, 144, 0, 0xffff, 0, 0xb, 0);
+        put_segment(&mut image, 168, 0, 0xffff, 0, 2, 0);
+        // gdt (192) / idt (208): base 0 (already), limit
+        // 0xffff in the u16 at +8.
+        image[200..202].copy_from_slice(&0xffffu16.to_le_bytes());
+        image[216..218].copy_from_slice(&0xffffu16.to_le_bytes());
+        // cr0 CD|NW|ET; cr2/cr3/cr4/cr8/efer stay zero.
+        put_u64(&mut image, 224, 0x6000_0010);
+        let apic_base = 0xfee0_0000 | (1 << 11) | if bsp { 1 << 8 } else { 0 };
+        put_u64(&mut image, 272, apic_base);
+        Self { image }
+    }
+
     pub fn cr0(&self) -> u64 {
         get_u64(&self.image, 224)
     }
@@ -505,9 +592,11 @@ impl XcrsState {
 /// `kvm_debugregs` storage: DR0..DR3, DR6, DR7. flags must
 /// be cleared on SET (api.rst §4.34) and DR6/DR7 must fit
 /// in 32 bits, both `EINVAL` as in Linux; flags/reserved
-/// marshal as zero. The backend does not yet load these
-/// on guest entry, so `KVM_CAP_DEBUGREGS` answers 0
-/// (stored-but-not-applied, as XSAVE above).
+/// marshal as zero. The SVM backend loads DR6/DR7 from
+/// here into the VMCB save area on entry and reads them
+/// back on exit; DR0..DR3 have no VMCB home and are not
+/// yet loaded into the host DRs, so breakpoints cannot
+/// fire and `KVM_CAP_DEBUGREGS` answers 0.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DebugregsState {
     pub db: [u64; 4],
@@ -560,10 +649,14 @@ impl DebugregsState {
 /// before the first refusal; dispatch preserves that). The list
 /// is the set a first Linux guest needs: paravirt clock/steal,
 /// syscall/segment bases, APIC base, PAT, sysenter, TSC, EFER.
-/// Host MSRs (power, thermal, speculation control, topology)
-/// are never guest-visible.
+/// Host MSRs (power, thermal, topology) are never
+/// guest-visible. IA32_SPEC_CTRL is the exception: the guest's
+/// own IBRS/STIBP/SSBD state lives in the VMCB field under
+/// V_SPEC_CTRL (#4424), so the VMM must be able to save and
+/// restore it like Linux `msr_based_features` allows.
 pub const MSR_ALLOWLIST: &[u32] = &[
     0x0000_0010, // IA32_TSC
+    0x0000_0048, // IA32_SPEC_CTRL (guest IBRS/STIBP/SSBD)
     0x0000_001b, // IA32_APIC_BASE
     0x0000_0174, // IA32_SYSENTER_CS
     0x0000_0175, // IA32_SYSENTER_ESP
@@ -579,6 +672,7 @@ pub const MSR_ALLOWLIST: &[u32] = &[
     0xc000_0100, // IA32_FS_BASE
     0xc000_0101, // IA32_GS_BASE
     0xc000_0102, // IA32_KERNEL_GS_BASE
+    0xc000_0103, // IA32_TSC_AUX (RDTSCP is guest-advertised)
     MSR_KVM_WALL_CLOCK_NEW,
     MSR_KVM_SYSTEM_TIME_NEW,
     MSR_KVM_STEAL_TIME,
@@ -629,6 +723,26 @@ impl MsrState {
 
     pub fn set(&mut self, index: u32, data: u64) -> KvmResult<()> {
         if !msr_allowed(index) {
+            return Err(Errno::Einval);
+        }
+        // POLL_CONTROL defines only bit 0 (1 = disable halt
+        // polling); a VMM/migration value with reserved
+        // bits is refused here so it can never sync into a
+        // vendor dispatch that would #GP the guest's own
+        // read-back of it (#4171).
+        if index == MSR_KVM_POLL_CONTROL && data & !1 != 0 {
+            return Err(Errno::Einval);
+        }
+        // SPEC_CTRL defines IBRS/STIBP/SSBD (bits 0..2); a
+        // reserved bit would #GP the guest's own read-back in
+        // SVM dispatch, so refuse it at SET_MSRS like
+        // POLL_CONTROL above.
+        if index == 0x0000_0048 && data & !0b111 != 0 {
+            return Err(Errno::Einval);
+        }
+        // TSC_AUX is 32-bit; high bits would #GP the guest's
+        // own WRMSR read-back in dispatch.
+        if index == 0xc000_0103 && data >> 32 != 0 {
             return Err(Errno::Einval);
         }
         match index {
@@ -689,15 +803,203 @@ impl MsrState {
 /// Maximum CPUID entries a VMM may install (NARF limit).
 pub const MAX_CPUID_ENTRIES: usize = 80;
 
+/// Guest CPUID feature whitelists, shared by the
+/// `KVM_GET_SUPPORTED_CPUID` template ([`supported_cpuid_entries`])
+/// and mirrored by the SVM dispatch fallback
+/// (`narf_arch::x86_64::svm::filter_cpuid`). Whitelist, never
+/// blacklist: topology, nested-virt and host-identifying bits
+/// stay clear. Widening a mask is a deliberate policy change,
+/// reviewed like the MSR allowlist — a bit may only be set
+/// when the backend can actually run a guest that uses it.
+pub mod cpuid_mask {
+    /// Leaf 1 ECX: SSE3, PCLMULQDQ, SSSE3, FMA, CMPXCHG16B,
+    /// SSE4.1, SSE4.2, MOVBE, POPCNT, AES, XSAVE, OSXSAVE,
+    /// AVX, F16C, RDRAND. VMX/SMX and topology bits clear;
+    /// the hypervisor-present bit (31) is forced on top.
+    pub const LEAF1_ECX: u32 = (1 << 0)
+        | (1 << 1)
+        | (1 << 9)
+        | (1 << 12)
+        | (1 << 13)
+        | (1 << 19)
+        | (1 << 20)
+        | (1 << 22)
+        | (1 << 23)
+        | (1 << 25)
+        | (1 << 26)
+        | (1 << 27)
+        | (1 << 28)
+        | (1 << 29)
+        | (1 << 30);
+    /// Leaf 1 EDX: FPU, VME, DE, PSE, TSC, MSR, PAE, MCE,
+    /// CX8, APIC, SEP, MTRR, PGE, MCA, CMOV, PAT, PSE-36,
+    /// CLFSH, MMX, FXSR, SSE, SSE2. HTT and thermal/topology
+    /// bits clear.
+    pub const LEAF1_EDX: u32 = (1 << 0)
+        | (1 << 1)
+        | (1 << 2)
+        | (1 << 3)
+        | (1 << 4)
+        | (1 << 5)
+        | (1 << 6)
+        | (1 << 7)
+        | (1 << 8)
+        | (1 << 9)
+        | (1 << 11)
+        | (1 << 12)
+        | (1 << 13)
+        | (1 << 14)
+        | (1 << 15)
+        | (1 << 16)
+        | (1 << 17)
+        | (1 << 19)
+        | (1 << 23)
+        | (1 << 24)
+        | (1 << 25)
+        | (1 << 26);
+    /// Leaf 7 subleaf 0 EBX: FSGSBASE, BMI1, AVX2, BMI2,
+    /// RDSEED, ADX, SHA. SMAP/SMEP/UMIP and the rest stay
+    /// clear until the guest state model covers them.
+    pub const LEAF7_EBX: u32 =
+        (1 << 0) | (1 << 3) | (1 << 5) | (1 << 8) | (1 << 18) | (1 << 19) | (1 << 29);
+    /// Leaf 0x80000001 ECX: LAHF/SAHF, LZCNT, PREFETCHW.
+    /// SVM (bit 2) and topology extensions clear.
+    pub const EXT1_ECX: u32 = (1 << 0) | (1 << 5) | (1 << 8);
+    /// Leaf 0x80000001 EDX: SYSCALL, NX, MMXEXT, FFXSR,
+    /// RDTSCP, LM.
+    pub const EXT1_EDX: u32 = (1 << 11) | (1 << 20) | (1 << 22) | (1 << 25) | (1 << 27) | (1 << 29);
+    /// Leaf 0x80000008 EBX (AMD only): IBPB (12), IBRS (14),
+    /// STIBP (15), SSBD (24) — the speculation controls whose
+    /// MSRs guest dispatch honours (SPEC_CTRL through the
+    /// VMCB field under V_SPEC_CTRL, PRED_CMD issuing the
+    /// host IBPB; #3542). Every other EBX bit (CLZERO,
+    /// RDPRU, WBNOINVD, ...) stays clear: dispatch does not
+    /// honour those instructions. The mask is applied only
+    /// when the host vendor is AuthenticAMD — on Intel the
+    /// same EBX bits are unrelated features and the VMX
+    /// path has no SPEC_CTRL swap yet.
+    pub const EXT8_EBX_SPEC: u32 = (1 << 12) | (1 << 14) | (1 << 15) | (1 << 24);
+}
+
+/// The `KVM_GET_SUPPORTED_CPUID` template: exactly the leaves
+/// guest dispatch answers, with feature bits masked from the
+/// host result by [`cpuid_mask`] — a VMM that installs this
+/// table verbatim with `KVM_SET_CPUID2` gets a guest whose
+/// CPUID matches what dispatch would have answered anyway.
+/// `host` reads a raw host leaf/subleaf; it is injected so
+/// the template is fixture-testable and this crate stays
+/// arch-independent (the host layer passes the real CPUID
+/// instruction on x86_64). Leaves outside this set read as
+/// absent in dispatch, so they are not claimed here; the
+/// hypervisor leaves are forced by [`filter_cpuid`] like any
+/// installed table.
+pub fn supported_cpuid_entries(
+    host: &dyn Fn(u32, u32) -> (u32, u32, u32, u32),
+) -> Vec<KvmCpuidEntry2> {
+    let entry = |function: u32, index: u32, flags: u32, r: (u32, u32, u32, u32)| KvmCpuidEntry2 {
+        function,
+        index,
+        flags,
+        eax: r.0,
+        ebx: r.1,
+        ecx: r.2,
+        edx: r.3,
+        padding: [0; 3],
+    };
+    let leaf0 = host(0, 0);
+    let leaf1 = host(1, 0);
+    let leaf7 = host(7, 0);
+    let ext0 = host(0x8000_0000, 0);
+    let ext1 = host(0x8000_0001, 0);
+    let ext8 = host(0x8000_0008, 0);
+    let mut entries = alloc::vec![
+        // Max basic leaf 7: leaf 7 is the highest answered.
+        entry(0, 0, 0, (7, leaf0.1, leaf0.2, leaf0.3)),
+        entry(
+            1,
+            0,
+            0,
+            (
+                leaf1.0, // family/model/stepping
+                0,       // brand/CLFLUSH/APIC-ID: single vCPU 0
+                (leaf1.2 & cpuid_mask::LEAF1_ECX) | (1 << 31),
+                leaf1.3 & cpuid_mask::LEAF1_EDX,
+            ),
+        ),
+        entry(
+            7,
+            0,
+            KVM_CPUID_FLAG_SIGNIFICANT_INDEX,
+            (0, leaf7.1 & cpuid_mask::LEAF7_EBX, 0, 0),
+        ),
+        entry(0x8000_0000, 0, 0, (0x8000_0008, ext0.1, ext0.2, ext0.3)),
+        entry(
+            0x8000_0001,
+            0,
+            0,
+            (
+                0,
+                0,
+                ext1.2 & cpuid_mask::EXT1_ECX,
+                ext1.3 & cpuid_mask::EXT1_EDX,
+            ),
+        ),
+        // Physical/virtual address sizes; core count reads
+        // as one vCPU. Feature EBX carries only the AMD
+        // speculation bits dispatch honours, and only on an
+        // AMD host (see cpuid_mask::EXT8_EBX_SPEC).
+        entry(
+            0x8000_0008,
+            0,
+            0,
+            (
+                ext8.0 & 0xFFFF,
+                if (leaf0.1, leaf0.3, leaf0.2) == (0x6874_7541, 0x6974_6E65, 0x444D_4163) {
+                    ext8.1 & cpuid_mask::EXT8_EBX_SPEC
+                } else {
+                    0
+                },
+                0,
+                0,
+            ),
+        ),
+    ];
+    filter_cpuid(&mut entries);
+    entries
+}
+
+/// Look a leaf/subleaf up in an installed CPUID table, with
+/// Linux `kvm_find_cpuid_entry_index` semantics: an entry
+/// matches when its function equals the leaf and either it
+/// has no significant index or its index equals the subleaf.
+/// `None` means the table has no answer — dispatch falls
+/// back to its own policy filter rather than inventing one.
+pub fn lookup_cpuid(
+    entries: &[KvmCpuidEntry2],
+    leaf: u32,
+    subleaf: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    entries
+        .iter()
+        .find(|e| {
+            e.function == leaf
+                && (e.flags & KVM_CPUID_FLAG_SIGNIFICANT_INDEX == 0 || e.index == subleaf)
+        })
+        .map(|e| (e.eax, e.ebx, e.ecx, e.edx))
+}
+
 /// Filter a VMM-supplied CPUID table before the guest sees it:
 /// - nested virtualization off: VMX (leaf 1 ECX.5) and SVM
 ///   (0x80000001 ECX.2) stripped, SVM leaf 0x8000000A dropped;
 /// - hypervisor leaves forced to the KVM signature and the
 ///   implemented-feature mask, whatever the VMM asked for —
 ///   a guest must never be told about PV features the backend
-///   cannot honour.
+///   cannot honour. Other leaves in the hypervisor range
+///   (0x40000002..0x40010000, e.g. a Hyper-V signature a VMM
+///   tries to install) are dropped for the same reason.
 pub fn filter_cpuid(entries: &mut Vec<KvmCpuidEntry2>) {
-    entries.retain(|e| e.function != 0x8000_000a);
+    entries
+        .retain(|e| e.function != 0x8000_000a && !(0x4000_0002..0x4001_0000).contains(&e.function));
     for e in entries.iter_mut() {
         match e.function {
             0x0000_0001 => {
@@ -759,6 +1061,15 @@ pub fn filter_cpuid(entries: &mut Vec<KvmCpuidEntry2>) {
 /// vCPU.
 pub trait VcpuBackend {
     fn run(&mut self, vcpu: &mut Vcpu, memslots: &MemslotRegistry) -> KvmResult<Exit>;
+
+    /// Hand the backend the VM clock snapshot for the next
+    /// `KVM_RUN` (#4155): pvclock/wall-clock production on
+    /// entry is anchored on it. `now_ns` is the host
+    /// monotonic instant of dispatch (0 = unsupplied),
+    /// `host_tsc_khz` the platform TSC frequency (0 =
+    /// unknown; the backend falls back to its calibrated
+    /// frequency). Default: ignore (no PV production).
+    fn set_run_clock(&mut self, _clock: VmClock, _now_ns: u64, _host_tsc_khz: u32) {}
 }
 
 /// No backend installed: entry fails honestly.
@@ -798,11 +1109,21 @@ pub struct Vcpu {
 }
 
 impl Vcpu {
+    /// Fresh vCPU at the architectural reset image: regs/
+    /// sregs per [`Regs::reset`]/[`Sregs::reset`] (id 0 is
+    /// the BSP for `apic_base`), FPU/XSAVE/XCRS/debugregs
+    /// at their reset images, MSRs unset (allowlisted reads
+    /// answer 0 until set — PAT's reset value lives in the
+    /// backend, not this storage). This is what
+    /// `KVM_GET_REGS`/`KVM_GET_SREGS` report before any
+    /// `KVM_SET_*`, matching Linux; it replaces the old
+    /// all-zero image, whose RIP/RFLAGS/segments/CR0 no
+    /// guest could enter on.
     pub fn new(id: u32) -> Self {
         Self {
             id,
-            regs: Regs::default(),
-            sregs: Sregs::default(),
+            regs: Regs::reset(),
+            sregs: Sregs::reset(id == 0),
             xsave: XsaveState::default(),
             xcrs: XcrsState::default(),
             debugregs: DebugregsState::default(),
@@ -816,6 +1137,34 @@ impl Vcpu {
             tsc: TscState::default(),
             run_area: alloc::vec![0; VCPU_MMAP_SIZE],
         }
+    }
+
+    /// Restore the architectural reset image in place, as
+    /// a VMM system-reset does before re-entering: regs,
+    /// sregs, FPU/XSAVE/XCRS/debugregs and MSR storage
+    /// back to fresh-vCPU state, pending interrupts and
+    /// the forced-exit flag dropped, thread runnable.
+    /// Deliberately not reset: the installed CPUID table
+    /// (VMM policy, survives guest reset in Linux), TSC/
+    /// steal accounting (host time does not rewind), task
+    /// mode charges, and the run area (the VMM owns its
+    /// input fields; the next exit marshal overwrites the
+    /// output image). The vendor backend object is the
+    /// bridge's and resets separately
+    /// (`SvmRunBackend::reset` / `VmxRunBackend::reset`);
+    /// this method alone does not make a faulted backend
+    /// runnable again. No production caller yet — the
+    /// bridge reset path is the wiring that remains.
+    pub fn reset(&mut self) {
+        self.regs = Regs::reset();
+        self.sregs = Sregs::reset(self.id == 0);
+        self.xsave = XsaveState::default();
+        self.xcrs = XcrsState::default();
+        self.debugregs = DebugregsState::default();
+        self.msrs = MsrState::default();
+        self.pending.clear();
+        self.forced_exit = false;
+        self.thread_state = VcpuThreadState::Runnable;
     }
 
     /// Queue an interrupt; wakes a halted vCPU (HLT wait queue).
@@ -971,6 +1320,15 @@ impl Vcpu {
             self.marshal_exit(&Exit::Intr);
             self.thread_state = VcpuThreadState::ExitedToUserspace;
             return Ok(ExitReason::Intr);
+        }
+        if self.thread_state == VcpuThreadState::Stopped {
+            // Stopped by the VMM: never enter the guest, and
+            // pending interrupts do not change that (they
+            // deliver after an explicit resume). Report HLT
+            // like the halted path; the bridge sleeps rather
+            // than spinning here.
+            self.marshal_exit(&Exit::Hlt);
+            return Ok(ExitReason::Hlt);
         }
         if self.thread_state == VcpuThreadState::BlockedHlt && self.pending.is_empty() {
             // Still halted with nothing to wake for: report HLT
@@ -1160,6 +1518,17 @@ mod tests {
         // Disabling via enable-bit clear unregisters the page.
         msrs.set(MSR_KVM_SYSTEM_TIME_NEW, 0x1000).unwrap();
         assert_eq!(msrs.pv_pages.system_time_gpa, None);
+        // SPEC_CTRL round-trips for VMM save/restore; reserved
+        // bits are refused.
+        msrs.set(0x48, 0b101).unwrap();
+        assert_eq!(msrs.get(0x48), Ok(0b101));
+        assert_eq!(msrs.set(0x48, 1 << 3), Err(Errno::Einval));
+        assert_eq!(msrs.get(0x48), Ok(0b101));
+        // TSC_AUX round-trips; high bits are refused.
+        msrs.set(0xc000_0103, 7).unwrap();
+        assert_eq!(msrs.get(0xc000_0103), Ok(7));
+        assert_eq!(msrs.set(0xc000_0103, 1 << 32), Err(Errno::Einval));
+        assert_eq!(msrs.get(0xc000_0103), Ok(7));
     }
 
     #[test]
@@ -1201,6 +1570,94 @@ mod tests {
             .find(|e| e.function == KVM_CPUID_SIGNATURE)
             .unwrap();
         assert_eq!(sig.ebx, u32::from_le_bytes(*b"KVMK"));
+        // A foreign hypervisor signature a VMM tries to
+        // install is dropped, not passed to the guest.
+        let mut entries = vec![KvmCpuidEntry2 {
+            function: 0x4000_0002,
+            eax: u32::MAX,
+            ..Default::default()
+        }];
+        filter_cpuid(&mut entries);
+        assert!(!entries.iter().any(|e| e.function == 0x4000_0002));
+    }
+
+    #[test]
+    fn supported_cpuid_template_is_the_dispatch_policy() {
+        // Host with every feature bit set: the template must
+        // still claim only whitelisted bits.
+        let host = |_leaf: u32, _subleaf: u32| (u32::MAX, u32::MAX, u32::MAX, u32::MAX);
+        let entries = supported_cpuid_entries(&host);
+        let functions: Vec<u32> = entries.iter().map(|e| e.function).collect();
+        assert_eq!(
+            functions,
+            vec![
+                0,
+                1,
+                7,
+                0x8000_0000,
+                0x8000_0001,
+                0x8000_0008,
+                KVM_CPUID_SIGNATURE,
+                KVM_CPUID_FEATURES,
+            ]
+        );
+        let leaf1 = lookup_cpuid(&entries, 1, 0).unwrap();
+        assert_eq!(leaf1.2 & (1 << 5), 0, "VMX hidden");
+        assert_ne!(leaf1.2 & (1 << 31), 0, "hypervisor bit set");
+        assert_eq!(leaf1.3 & (1 << 28), 0, "HTT hidden");
+        let ext1 = lookup_cpuid(&entries, 0x8000_0001, 0).unwrap();
+        assert_eq!(ext1.2 & (1 << 2), 0, "SVM hidden");
+        assert_ne!(ext1.3 & (1 << 29), 0, "LM kept");
+        // Exactly the guest-honoured PV set (#4155, #4171).
+        let feat = lookup_cpuid(&entries, KVM_CPUID_FEATURES, 0).unwrap();
+        assert_eq!(feat.0, KVM_FEATURES_IMPLEMENTED);
+        assert_eq!(feat.0, 0x1aa9);
+        // Leaves dispatch does not answer are not claimed.
+        assert_eq!(lookup_cpuid(&entries, 0x8000_000a, 0), None);
+        assert_eq!(lookup_cpuid(&entries, 2, 0), None);
+        // Non-AMD vendor (all-ones here): the AMD speculation
+        // EBX bits are not claimed.
+        let ext8 = lookup_cpuid(&entries, 0x8000_0008, 0).unwrap();
+        assert_eq!(ext8.1, 0, "speculation EBX is AMD-gated");
+        // AMD host: exactly IBPB/IBRS/STIBP/SSBD survive.
+        let amd = |leaf: u32, _subleaf: u32| match leaf {
+            0 => (7, 0x6874_7541, 0x444D_4163, 0x6974_6E65),
+            _ => (u32::MAX, u32::MAX, u32::MAX, u32::MAX),
+        };
+        let entries = supported_cpuid_entries(&amd);
+        let ext8 = lookup_cpuid(&entries, 0x8000_0008, 0).unwrap();
+        assert_eq!(ext8.1, cpuid_mask::EXT8_EBX_SPEC);
+    }
+
+    #[test]
+    fn cpuid_lookup_honours_significant_index() {
+        let entries = vec![
+            KvmCpuidEntry2 {
+                function: 7,
+                index: 0,
+                flags: KVM_CPUID_FLAG_SIGNIFICANT_INDEX,
+                eax: 1,
+                ..Default::default()
+            },
+            KvmCpuidEntry2 {
+                function: 7,
+                index: 1,
+                flags: KVM_CPUID_FLAG_SIGNIFICANT_INDEX,
+                eax: 2,
+                ..Default::default()
+            },
+            KvmCpuidEntry2 {
+                function: 1,
+                ecx: 0x55,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(lookup_cpuid(&entries, 7, 0).unwrap().0, 1);
+        assert_eq!(lookup_cpuid(&entries, 7, 1).unwrap().0, 2);
+        assert_eq!(lookup_cpuid(&entries, 7, 2), None);
+        // No significant-index flag: any subleaf matches.
+        assert_eq!(lookup_cpuid(&entries, 1, 9).unwrap().2, 0x55);
+        assert_eq!(lookup_cpuid(&entries, 0x4000_0000, 0), None);
     }
 
     #[test]
@@ -1216,11 +1673,291 @@ mod tests {
     }
 
     #[test]
+    fn fresh_vcpu_reset_image() {
+        let vcpu = Vcpu::new(0);
+        // Regs: GPRs zero, RIP reset vector, RFLAGS fixed bit.
+        assert!(vcpu.regs.words[..16].iter().all(|&w| w == 0));
+        assert_eq!(vcpu.regs.rip(), 0xfff0);
+        assert_eq!(vcpu.regs.rflags(), 0x2);
+        // Sregs: CS is the reset segment, data segments
+        // flat real-mode, CR0 real-mode with CD/NW/ET.
+        let img = &vcpu.sregs.image;
+        assert_eq!(get_u64(img, 0), 0xffff_0000); // cs base
+        assert_eq!(get_u32(img, 8), 0xffff); // cs limit
+        assert_eq!(u16::from_le_bytes([img[12], img[13]]), 0xf000);
+        assert_eq!(img[14], 0xb); // cs type exec/read/accessed
+        assert_eq!(img[15], 1); // present
+        assert_eq!(img[18], 1); // s
+        assert_eq!(img[22], 0); // usable
+        for off in [24, 48, 72, 96, 120] {
+            assert_eq!(get_u64(img, off), 0, "data base at {off}");
+            assert_eq!(get_u32(img, off + 8), 0xffff);
+            assert_eq!(img[off + 14], 3, "data type at {off}");
+            assert_eq!(img[off + 15], 1);
+        }
+        assert_eq!(img[144 + 14], 0xb); // tr type
+        assert_eq!(img[144 + 18], 0); // tr s=0 (system)
+        assert_eq!(img[168 + 14], 2); // ldt type
+        assert_eq!(img[168 + 18], 0);
+        assert_eq!(u16::from_le_bytes([img[200], img[201]]), 0xffff); // gdt limit
+        assert_eq!(u16::from_le_bytes([img[216], img[217]]), 0xffff); // idt limit
+        assert_eq!(vcpu.sregs.cr0(), 0x6000_0010);
+        assert_eq!(vcpu.sregs.cr3(), 0);
+        assert_eq!(vcpu.sregs.cr4(), 0);
+        assert_eq!(vcpu.sregs.efer(), 0);
+        // BSP apic_base: default base + enable + BSP bits.
+        assert_eq!(get_u64(img, 272), 0xfee0_0900);
+        assert_eq!(vcpu.sregs.validate(), Ok(()));
+        // AP: no BSP bit.
+        let ap = Vcpu::new(1);
+        assert_eq!(get_u64(&ap.sregs.image, 272), 0xfee0_0800);
+        // The other reset images ride along.
+        assert_eq!(vcpu.xcrs.xcr0(), Some(1));
+        assert_eq!(vcpu.debugregs.dr6, 0xffff_0ff0);
+        assert_eq!(vcpu.debugregs.dr7, 0x400);
+    }
+
+    #[test]
+    fn stopped_vcpu_is_not_woken_by_inject_or_forced_exit() {
+        let mut vcpu = Vcpu::new(0);
+        vcpu.thread_state = VcpuThreadState::Stopped;
+        // Injection queues but does not resume a stopped vCPU.
+        assert!(!vcpu.inject(PendingIrq::Vector(0x41)));
+        assert_eq!(vcpu.thread_state, VcpuThreadState::Stopped);
+        vcpu.request_forced_exit();
+        assert_eq!(vcpu.thread_state, VcpuThreadState::Stopped);
+        // KVM_RUN never enters the guest while stopped, even
+        // with a pending interrupt: HLT exit, state kept.
+        vcpu.forced_exit = false;
+        let memslots = MemslotRegistry::new();
+        let mut backend = NoBackend;
+        assert_eq!(
+            vcpu.run_once(&mut backend, &memslots, 0),
+            Ok(ExitReason::Hlt)
+        );
+        assert_eq!(vcpu.thread_state, VcpuThreadState::Stopped);
+    }
+
+    #[test]
+    fn vcpu_reset_restores_image_and_keeps_cpuid() {
+        let mut vcpu = Vcpu::new(0);
+        // Dirty every resettable field, as a run would.
+        vcpu.regs.words[16] = 0x4000;
+        vcpu.regs.words[17] = 0x202;
+        put_u64(&mut vcpu.sregs.image, 224, 0x8000_0031);
+        vcpu.xsave.image[160] = 0x5a;
+        vcpu.xcrs.set_xcr0(0b111);
+        vcpu.debugregs.dr7 = 0x401;
+        vcpu.msrs.set(0xc000_0082, 0x1000).unwrap();
+        vcpu.inject(PendingIrq::Vector(0x41));
+        vcpu.thread_state = VcpuThreadState::BlockedHlt;
+        vcpu.cpuid.push(KvmCpuidEntry2 {
+            function: 1,
+            ..Default::default()
+        });
+        vcpu.reset();
+        let fresh = Vcpu::new(0);
+        assert_eq!(vcpu.regs, fresh.regs);
+        assert_eq!(vcpu.sregs, fresh.sregs);
+        assert_eq!(vcpu.xsave, fresh.xsave);
+        assert_eq!(vcpu.xcrs, fresh.xcrs);
+        assert_eq!(vcpu.debugregs, fresh.debugregs);
+        assert_eq!(vcpu.msrs.get(0xc000_0082), Ok(0));
+        assert!(vcpu.pending.is_empty());
+        assert_eq!(vcpu.thread_state, VcpuThreadState::Runnable);
+        // CPUID policy survives guest reset.
+        assert_eq!(vcpu.cpuid.len(), 1);
+    }
+
+    #[test]
     fn task_mode_charges_guest_vs_host() {
         let mut mode = TaskMode::default();
         mode.enter_guest(1_000);
         mode.leave_guest(4_000);
         assert_eq!(mode.guest_ns, 3_000);
         assert!(!mode.guest_execution);
+    }
+}
+
+/// KVM MP-state decision (#3436; Linux `kvm_vcpu_ioctl_get_mpstate`
+/// / set_mpstate + INIT/SIPI handling, arch/x86/kvm/x86.c): vCPU
+/// runnability states (RUNNABLE, UNINITIALIZED, INIT_RECEIVED,
+/// HALTED, SIPI_RECEIVED) gate whether KVM_RUN may enter the guest.
+/// An AP that never received SIPI must not run; a BSP starts
+/// runnable.
+pub const KVM_MP_STATE_RUNNABLE: u32 = 0;
+pub const KVM_MP_STATE_UNINITIALIZED: u32 = 1;
+pub const KVM_MP_STATE_INIT_RECEIVED: u32 = 2;
+pub const KVM_MP_STATE_HALTED: u32 = 3;
+pub const KVM_MP_STATE_SIPI_RECEIVED: u32 = 4;
+pub const KVM_MP_STATE_STOPPED: u32 = 5;
+pub const KVM_MP_STATE_CHECK_STOP: u32 = 6;
+pub const KVM_MP_STATE_OPERATING: u32 = 7;
+pub const KVM_MP_STATE_LOAD: u32 = 8;
+pub const KVM_MP_STATE_AP_RESET_HOLD: u32 = 9;
+pub const KVM_MP_STATE_SUSPENDED: u32 = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MpState {
+    Runnable,
+    Uninitialized,
+    InitReceived,
+    Halted,
+    SipiReceived,
+    Stopped,
+    Suspended,
+}
+
+pub const fn mp_state_decode(raw: u32) -> Option<MpState> {
+    match raw {
+        KVM_MP_STATE_RUNNABLE => Some(MpState::Runnable),
+        KVM_MP_STATE_UNINITIALIZED => Some(MpState::Uninitialized),
+        KVM_MP_STATE_INIT_RECEIVED => Some(MpState::InitReceived),
+        KVM_MP_STATE_HALTED => Some(MpState::Halted),
+        KVM_MP_STATE_SIPI_RECEIVED => Some(MpState::SipiReceived),
+        KVM_MP_STATE_STOPPED => Some(MpState::Stopped),
+        KVM_MP_STATE_SUSPENDED => Some(MpState::Suspended),
+        _ => None,
+    }
+}
+
+pub const fn mp_state_encode(state: MpState) -> u32 {
+    match state {
+        MpState::Runnable => KVM_MP_STATE_RUNNABLE,
+        MpState::Uninitialized => KVM_MP_STATE_UNINITIALIZED,
+        MpState::InitReceived => KVM_MP_STATE_INIT_RECEIVED,
+        MpState::Halted => KVM_MP_STATE_HALTED,
+        MpState::SipiReceived => KVM_MP_STATE_SIPI_RECEIVED,
+        MpState::Stopped => KVM_MP_STATE_STOPPED,
+        MpState::Suspended => KVM_MP_STATE_SUSPENDED,
+    }
+}
+
+/// Initial state: BSP runnable, APs uninitialized (wait-for-SIPI).
+pub const fn mp_state_initial(is_bsp: bool) -> MpState {
+    if is_bsp {
+        MpState::Runnable
+    } else {
+        MpState::Uninitialized
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MpEvent {
+    InitIpi,
+    Sipi { vector: u8 },
+    Hlt,
+    InterruptWake,
+    Reset,
+    Suspend,
+    Resume,
+}
+
+/// State transition decision. SIPI is only meaningful after INIT;
+/// HLT from runnable parks until an interrupt; INIT from any state
+/// resets to INIT_RECEIVED (except a running BSP mid-execution is
+/// still reset — INIT is not maskable).
+pub fn mp_state_transition(state: MpState, event: MpEvent) -> Option<MpState> {
+    match (state, event) {
+        (_, MpEvent::InitIpi) => Some(MpState::InitReceived),
+        (MpState::InitReceived | MpState::Uninitialized, MpEvent::Sipi { .. }) => {
+            Some(MpState::SipiReceived)
+        }
+        (MpState::Runnable, MpEvent::Hlt) => Some(MpState::Halted),
+        (MpState::Halted, MpEvent::InterruptWake) => Some(MpState::Runnable),
+        (_, MpEvent::Reset) => Some(MpState::Uninitialized),
+        (MpState::Runnable | MpState::Halted, MpEvent::Suspend) => Some(MpState::Suspended),
+        (MpState::Suspended, MpEvent::Resume) => Some(MpState::Runnable),
+        _ => None,
+    }
+}
+
+/// KVM_RUN admission by state: only Runnable (and SipiReceived,
+/// which becomes runnable at the SIPI vector) may enter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MpRunVerdict {
+    Enter,
+    EnterAtSipiVector(u8),
+    BlockWaitForSipi,
+    BlockHalted,
+    RefuseStopped,
+}
+
+pub fn mp_run_verdict(state: MpState, sipi_vector: u8) -> MpRunVerdict {
+    match state {
+        MpState::Runnable => MpRunVerdict::Enter,
+        MpState::SipiReceived => MpRunVerdict::EnterAtSipiVector(sipi_vector),
+        MpState::Uninitialized | MpState::InitReceived => MpRunVerdict::BlockWaitForSipi,
+        MpState::Halted => MpRunVerdict::BlockHalted,
+        MpState::Stopped | MpState::Suspended => MpRunVerdict::RefuseStopped,
+    }
+}
+
+/// SIPI vector to start address: vector << 12 (real-mode CS base).
+pub const fn sipi_start_address(vector: u8) -> u64 {
+    (vector as u64) << 12
+}
+
+/// SET_MP_STATE admission: a VMM may set RUNNABLE/UNINITIALIZED/
+/// INIT_RECEIVED/HALTED/SIPI_RECEIVED for migration; STOPPED and
+/// SUSPENDED are host-internal and refused from userspace on x86.
+pub const fn mp_state_settable_from_userspace(state: MpState) -> bool {
+    matches!(
+        state,
+        MpState::Runnable
+            | MpState::Uninitialized
+            | MpState::InitReceived
+            | MpState::Halted
+            | MpState::SipiReceived
+    )
+}
+
+#[cfg(test)]
+mod wave3_kvm_mp_state_tests {
+    use super::*;
+
+    #[test]
+    fn encode_decode_round_trip() {
+        for raw in 0..=4 {
+            assert_eq!(mp_state_encode(mp_state_decode(raw).unwrap()), raw);
+        }
+        assert_eq!(mp_state_decode(999), None);
+    }
+
+    #[test]
+    fn ap_boot_sequence() {
+        let mut state = mp_state_initial(false);
+        assert_eq!(state, MpState::Uninitialized);
+        assert_eq!(mp_run_verdict(state, 0), MpRunVerdict::BlockWaitForSipi);
+        state = mp_state_transition(state, MpEvent::InitIpi).unwrap();
+        state = mp_state_transition(state, MpEvent::Sipi { vector: 0x10 }).unwrap();
+        assert_eq!(
+            mp_run_verdict(state, 0x10),
+            MpRunVerdict::EnterAtSipiVector(0x10)
+        );
+        assert_eq!(sipi_start_address(0x10), 0x1_0000);
+        assert_eq!(mp_state_initial(true), MpState::Runnable);
+    }
+
+    #[test]
+    fn hlt_and_invalid_transitions() {
+        assert_eq!(
+            mp_state_transition(MpState::Runnable, MpEvent::Hlt),
+            Some(MpState::Halted)
+        );
+        assert_eq!(
+            mp_state_transition(MpState::Halted, MpEvent::InterruptWake),
+            Some(MpState::Runnable)
+        );
+        assert_eq!(
+            mp_state_transition(MpState::Runnable, MpEvent::Sipi { vector: 1 }),
+            None
+        );
+    }
+
+    #[test]
+    fn userspace_settable() {
+        assert!(mp_state_settable_from_userspace(MpState::Runnable));
+        assert!(!mp_state_settable_from_userspace(MpState::Stopped));
     }
 }

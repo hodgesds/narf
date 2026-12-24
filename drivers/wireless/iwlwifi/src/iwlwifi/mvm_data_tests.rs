@@ -32,6 +32,7 @@ pub(in crate::iwlwifi::mvm_boot) fn policy() -> RegulatoryDomain {
             max_bandwidth_mhz: 20,
             max_power_dbm: 10,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }
@@ -938,6 +939,7 @@ fn smoke_gen2_data_observed_port_restriction_cannot_reinstall_or_reopen() -> Tes
                     max_bandwidth_mhz: 20,
                     max_power_dbm: 10,
                     flags: RegFlags::NO_IR,
+                    dfs_cac_ms: 0,
                 });
                 if case == 2 {
                     retained_source(owner).revoke();

@@ -19,6 +19,15 @@
 //!   `svm::dispatch_exit_with` (multi-slot NPF
 //!   classification), and exit translation into the
 //!   `kvm_run` image ([`crate::vcpu::Exit`]).
+//! - **PV guest path** (#4155): both vendor dispatches
+//!   accept the KVM paravirt MSR registrations (whole page
+//!   in writable RAM or `#GP`); [`PvState`] produces the
+//!   pvclock/wall-clock/steal pages into guest memory
+//!   through the pin token on every entry and marks steal
+//!   preempted on exit to the VMM. CPUID claims
+//!   `CLOCKSOURCE|CLOCKSOURCE2|STEAL_TIME|PV_UNHALT|
+//!   PV_TLB_FLUSH|PV_SEND_IPI|POLL_CONTROL` (hypercalls
+//!   serviced in `host`, #4171).
 //! - **VMX**: the run loop, VMX chardev bridge and per-CPU
 //!   VMXON live in [`crate::vmx_backend`] and
 //!   [`crate::vmx_cpu`]; this module supplies the shared
@@ -107,7 +116,11 @@ use narf_arch::x86_64::svm::{
 use narf_arch::x86_64::vmx::VmxCaps;
 use narf_arch::x86_64::xsave;
 
-use crate::abi::{get_u32, get_u64, put_u32, put_u64, Errno, KvmResult};
+use crate::abi::{
+    get_u32, get_u64, put_u32, put_u64, Errno, KvmResult, MSR_KVM_POLL_CONTROL, MSR_KVM_STEAL_TIME,
+    MSR_KVM_SYSTEM_TIME, MSR_KVM_SYSTEM_TIME_NEW, MSR_KVM_WALL_CLOCK, MSR_KVM_WALL_CLOCK_NEW,
+};
+use crate::clock::{PvclockVcpuTimeInfo, PvclockWallClock, StealTime, TscScaling, VmClock};
 use crate::irq::PendingIrq;
 use crate::memslot::{Memslot, MemslotRegistry, PinToken};
 use crate::residency::{BridgeHsaveAllocator, RunGate};
@@ -129,6 +142,262 @@ pub const KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON: u32 = 4;
 /// forced-exit flag is the equivalent here, checked by
 /// [`crate::vcpu::Vcpu::run_once`] before entry).
 pub const MAX_INTERNAL_EXITS: u32 = 1024;
+
+// ── Guest-memory access + PV page production (#4155) ───────
+
+/// Read/write host-physical memory. The HPAs handed here
+/// come only from installed SLAT leaves / pin tokens
+/// (pinned memslot pages), never from guest input; the
+/// kernel adapter supplies its direct map. VMX MMIO decode
+/// reads through it; PV page production writes through it.
+pub trait HostPhysAccess: core::fmt::Debug {
+    /// Copy `buf.len()` bytes at host-physical `pa` (never
+    /// crossing a page, the caller splits). False if the
+    /// address is not readable.
+    fn read_phys(&self, pa: u64, buf: &mut [u8]) -> bool;
+    /// Write `buf` at host-physical `pa` (never crossing a
+    /// page). False if not writable.
+    fn write_phys(&self, pa: u64, buf: &[u8]) -> bool;
+}
+
+/// No accessor wired: every guest-memory access fails, so
+/// MMIO decode reports an emulation error and PV pages are
+/// not produced rather than guessed at.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct NoPhysAccess;
+
+impl HostPhysAccess for NoPhysAccess {
+    fn read_phys(&self, _pa: u64, _buf: &mut [u8]) -> bool {
+        false
+    }
+    fn write_phys(&self, _pa: u64, _buf: &[u8]) -> bool {
+        false
+    }
+}
+
+/// What a bridge gives a backend for guest-memory access
+/// when none has been set.
+pub(crate) static NO_PHYS_ACCESS: NoPhysAccess = NoPhysAccess;
+
+fn read_gpa(
+    memslots: &MemslotRegistry,
+    phys: &dyn HostPhysAccess,
+    gpa: u64,
+    buf: &mut [u8],
+) -> bool {
+    match memslots.hpa_for_gpa(gpa, buf.len() as u64, false) {
+        Some(hpa) => phys.read_phys(hpa, buf),
+        None => false,
+    }
+}
+
+fn write_gpa(memslots: &MemslotRegistry, phys: &dyn HostPhysAccess, gpa: u64, buf: &[u8]) -> bool {
+    // Writable slots only: production must never write a
+    // read-only slot, whatever the guest registered.
+    match memslots.hpa_for_gpa(gpa, buf.len() as u64, true) {
+        Some(hpa) => phys.write_phys(hpa, buf),
+        None => false,
+    }
+}
+
+/// Per-backend paravirt production state (#4155): the VM
+/// clock snapshot handed over at `KVM_RUN` dispatch, the
+/// steal schedule-in/out bracket around a run, and the
+/// pvclock/wall-clock/steal page writes on entry. Shared
+/// by the SVM and VMX backends; the vendor loops call
+/// [`Self::on_entry`] before every entry (internal
+/// re-entries included, so a registration the guest just
+/// wrote is produced before it resumes) and
+/// [`Self::on_exit`] when returning to the VMM.
+#[derive(Debug, Default)]
+pub(crate) struct PvState {
+    clock: Option<VmClock>,
+    incoming: Option<VmClock>,
+    now_ns: u64,
+    host_tsc_khz: u32,
+    run_start_tsc: u64,
+    scheduled_in: bool,
+}
+
+impl PvState {
+    pub(crate) fn set_run_clock(&mut self, clock: VmClock, now_ns: u64, host_tsc_khz: u32) {
+        // Adopt a fresh snapshot only when the VM clock
+        // actually changed (SET_CLOCK / first anchor): the
+        // backend copy carries the production version
+        // counter and the TSC anchor across runs, and
+        // re-adopting an identical snapshot would rewind
+        // both.
+        if self.incoming != Some(clock) {
+            self.clock = Some(clock);
+            self.incoming = Some(clock);
+        }
+        self.now_ns = now_ns;
+        self.host_tsc_khz = host_tsc_khz;
+    }
+
+    pub(crate) fn reset_schedule(&mut self) {
+        self.scheduled_in = false;
+    }
+
+    fn tsc_khz(&self) -> u32 {
+        if self.host_tsc_khz != 0 {
+            return self.host_tsc_khz;
+        }
+        // Platform layer supplied none: the calibrated TSC
+        // frequency (HPET cross-check or CPUID 15h/16h).
+        let hz = narf_arch::x86_64::tsc::frequency_hz();
+        let hz = if hz != 0 {
+            hz
+        } else {
+            narf_arch::x86_64::tsc::calibrate_via_cpuid()
+        };
+        (hz / 1000) as u32
+    }
+
+    fn scaling(&self) -> Option<TscScaling> {
+        TscScaling::from_tsc_khz(self.tsc_khz())
+    }
+
+    pub(crate) fn on_entry(
+        &mut self,
+        vcpu: &mut Vcpu,
+        memslots: &MemslotRegistry,
+        phys: &dyn HostPhysAccess,
+    ) -> bool {
+        self.on_entry_at(vcpu, memslots, phys, narf_arch::x86_64::tsc::rdtsc())
+    }
+
+    /// Entry production at an explicit host TSC (fixtures).
+    /// Returns true when the guest requested a TLB flush
+    /// while scheduled out (`KVM_VCPU_FLUSH_TLB`); the
+    /// caller arms its vendor flush before entry.
+    pub(crate) fn on_entry_at(
+        &mut self,
+        vcpu: &mut Vcpu,
+        memslots: &MemslotRegistry,
+        phys: &dyn HostPhysAccess,
+        host_tsc: u64,
+    ) -> bool {
+        let pages = vcpu.msrs.pv_pages;
+        let mut flush = false;
+        if !self.scheduled_in {
+            self.scheduled_in = true;
+            self.run_start_tsc = host_tsc;
+            // Steal schedule-in: read the guest's preempted
+            // byte back first — its FLUSH_TLB CAS is the
+            // whole point of the byte.
+            let mut guest_byte = 0u8;
+            if let Some(gpa) = pages.steal_time_gpa {
+                let mut b = [0u8; 1];
+                if read_gpa(memslots, phys, gpa + 16, &mut b) {
+                    guest_byte = b[0];
+                }
+            }
+            flush = vcpu.steal.schedule_in(self.now_ns, guest_byte);
+        }
+        if pages.system_time_gpa.is_none()
+            && pages.wall_clock_gpa.is_none()
+            && pages.steal_time_gpa.is_none()
+        {
+            return flush;
+        }
+        let scaling = self.scaling();
+        let khz = u128::from(self.tsc_khz());
+        let clock = self.clock.get_or_insert_with(VmClock::default);
+        // Anchor the TSC epoch on first production: a clock
+        // SET without KVM_CLOCK_HOST_TSC (or never SET) has
+        // host_tsc_at_set == 0, which would make system_time
+        // count from TSC zero. Back-date the anchor by the
+        // host time elapsed since the SET instead.
+        if clock.host_tsc_at_set == 0 {
+            let elapsed_ns = match clock.host_ns_at_set {
+                Some(anchor) => self.now_ns.saturating_sub(anchor),
+                None => 0,
+            };
+            let elapsed_ticks = (u128::from(elapsed_ns) * khz / 1_000_000) as u64;
+            clock.host_tsc_at_set = host_tsc.wrapping_sub(elapsed_ticks);
+            if clock.host_ns_at_set.is_none() && self.now_ns != 0 {
+                clock.host_ns_at_set = Some(self.now_ns);
+            }
+        }
+        if pages.system_time_gpa.is_some() || pages.wall_clock_gpa.is_some() {
+            clock.bump_version();
+        }
+        if let (Some(gpa), Some(scaling)) = (pages.system_time_gpa, scaling) {
+            // No honest page without a TSC frequency: a
+            // zero mul would freeze guest time. Wall/steal
+            // production below does not need the scaling.
+            let guest_tsc = host_tsc.wrapping_add(vcpu.tsc.offset as u64);
+            let (updating, stable) = clock.page_images(host_tsc, guest_tsc, scaling);
+            let mut buf = [0u8; PvclockVcpuTimeInfo::SIZE];
+            updating.write_to(&mut buf);
+            if write_gpa(memslots, phys, gpa, &buf) {
+                stable.write_to(&mut buf);
+                write_gpa(memslots, phys, gpa, &buf);
+            }
+        }
+        if let Some(gpa) = pages.wall_clock_gpa {
+            let (updating, stable) = clock.wall_clock_images();
+            let mut buf = [0u8; PvclockWallClock::SIZE];
+            updating.write_to(&mut buf);
+            if write_gpa(memslots, phys, gpa, &buf) {
+                stable.write_to(&mut buf);
+                write_gpa(memslots, phys, gpa, &buf);
+            }
+        }
+        if let Some(gpa) = pages.steal_time_gpa {
+            write_steal_page(&vcpu.steal, memslots, phys, gpa);
+        }
+        flush
+    }
+
+    pub(crate) fn on_exit(
+        &mut self,
+        vcpu: &mut Vcpu,
+        memslots: &MemslotRegistry,
+        phys: &dyn HostPhysAccess,
+    ) {
+        self.on_exit_at(vcpu, memslots, phys, narf_arch::x86_64::tsc::rdtsc())
+    }
+
+    /// Exit bracket at an explicit host TSC (fixtures):
+    /// mark preempted and produce the steal page so guest
+    /// shootdowns take the PV_TLB_FLUSH CAS path while this
+    /// vCPU is out. Exit host time is dispatch time plus
+    /// the TSC-measured run duration.
+    pub(crate) fn on_exit_at(
+        &mut self,
+        vcpu: &mut Vcpu,
+        memslots: &MemslotRegistry,
+        phys: &dyn HostPhysAccess,
+        host_tsc: u64,
+    ) {
+        if !self.scheduled_in {
+            return;
+        }
+        self.scheduled_in = false;
+        let elapsed_ns = self
+            .scaling()
+            .map(|s| s.delta_ns(host_tsc.wrapping_sub(self.run_start_tsc)))
+            .unwrap_or(0);
+        vcpu.steal
+            .schedule_out(self.now_ns.wrapping_add(elapsed_ns));
+        if let Some(gpa) = vcpu.msrs.pv_pages.steal_time_gpa {
+            write_steal_page(&vcpu.steal, memslots, phys, gpa);
+        }
+    }
+}
+
+fn write_steal_page(
+    steal: &StealTime,
+    memslots: &MemslotRegistry,
+    phys: &dyn HostPhysAccess,
+    gpa: u64,
+) {
+    let mut buf = [0u8; StealTime::SIZE];
+    steal.write_to(&mut buf);
+    write_gpa(memslots, phys, gpa, &buf);
+}
 
 pub(crate) fn backend_error_errno(e: BackendError) -> Errno {
     match e {
@@ -480,9 +749,10 @@ pub fn exit_from_backend(exit: BackendExit, cpu: u32) -> Exit {
             arg0,
             arg1,
             arg2,
+            arg3,
         } => Exit::Hypercall {
             nr,
-            args: [arg0, arg1, arg2, 0, 0, 0],
+            args: [arg0, arg1, arg2, arg3, 0, 0],
             longmode: true,
         },
         BackendExit::SystemEvent { event } => Exit::SystemEvent {
@@ -569,7 +839,8 @@ pub struct MmioInsn {
 /// Decode the common MMIO instruction forms from
 /// decode-assist bytes: `MOV r/m,r` / `MOV r,r/m`
 /// (88/89/8A/8B), `MOV r/m,imm` (C6/C7 /0), `MOVZX` /
-/// `MOVSX` (0F B6/B7/BE/BF), and moffs `MOV` (A0..A3).
+/// `MOVSX` (0F B6/B7/BE/BF), `MOVSXD` (63, long mode
+/// only — ARPL in 32-bit mode), and moffs `MOV` (A0..A3).
 /// `reg_value` supplies guest register values by encoding
 /// index for write data. Returns `None` for anything else
 /// — the caller reports an emulation error rather than
@@ -586,8 +857,9 @@ pub fn decode_mmio_insn(bytes: &[u8], reg_value: &dyn Fn(u8) -> u64) -> Option<M
 /// there is no REX (0x40..0x4F are INC/DEC, not MMIO
 /// forms, and decode refuses them), moffs addresses are 4
 /// bytes (2 with 0x67), and a 0x67 ModRM form switches to
-/// 16-bit addressing, which is refused rather than
-/// mis-sized. 16-bit code and real mode are not decoded:
+/// 16-bit addressing (no SIB; disp16 for mod=0 r/m=6 and
+/// mod=2, disp8 for mod=1). 16-bit code and real mode are
+/// not decoded:
 /// their default operand size and ModRM addressing differ,
 /// and the caller reports an emulation error.
 pub fn decode_mmio_insn_mode(
@@ -669,6 +941,16 @@ pub fn decode_mmio_insn_mode(
         0x8b => (false, opsize, extend_for(opsize), 0),
         0xc6 => (true, 1, MmioExtend::Preserve, 1),
         0xc7 => (true, opsize, MmioExtend::Preserve, opsize.min(4)),
+        // MOVSXD: source is r/m16 (66) or r/m32, sign-extended
+        // to 64 with REX.W, else 32. Long mode only.
+        0x63 if long_mode => (
+            false,
+            if operand16 { 2 } else { 4 },
+            MmioExtend::Sign {
+                result_bits: if rex_w { 64 } else { 32 },
+            },
+            0,
+        ),
         0x0f => {
             let op2 = *bytes.get(i)?;
             i += 1;
@@ -684,9 +966,6 @@ pub fn decode_mmio_insn_mode(
         _ => return None,
     };
 
-    if addr32 && !long_mode {
-        return None; // 16-bit ModRM addressing
-    }
     let modrm = *bytes.get(i)?;
     i += 1;
     let mode = modrm >> 6;
@@ -700,21 +979,33 @@ pub fn decode_mmio_insn_mode(
     let reg = reg_field | if rex_r { 8 } else { 0 };
     let rm = modrm & 0x7;
     let mut disp_len = 0usize;
-    if rm == 4 {
-        // SIB byte follows.
-        let sib = *bytes.get(i)?;
-        i += 1;
-        if mode == 0 && sib & 0x7 == 5 {
-            disp_len = 4;
+    if addr32 && !long_mode {
+        // 16-bit addressing: no SIB, no RIP-relative.
+        // mod=0 r/m=6 is a bare disp16; mod=1 disp8;
+        // mod=2 disp16.
+        disp_len = match mode {
+            0 if rm == 6 => 2,
+            1 => 1,
+            2 => 2,
+            _ => 0,
+        };
+    } else {
+        if rm == 4 {
+            // SIB byte follows.
+            let sib = *bytes.get(i)?;
+            i += 1;
+            if mode == 0 && sib & 0x7 == 5 {
+                disp_len = 4;
+            }
+        } else if mode == 0 && rm == 5 {
+            disp_len = 4; // RIP-relative
         }
-    } else if mode == 0 && rm == 5 {
-        disp_len = 4; // RIP-relative
+        disp_len += match mode {
+            1 => 1,
+            2 => 4,
+            _ => 0,
+        };
     }
-    disp_len += match mode {
-        1 => 1,
-        2 => 4,
-        _ => 0,
-    };
     let len = (i + disp_len + imm_len as usize) as u32;
     if len > 15 || (len as usize) > bytes.len() {
         return None;
@@ -1053,6 +1344,7 @@ pub(crate) const MSR_SYSENTER_CS: u32 = 0x0000_0174;
 pub(crate) const MSR_SYSENTER_ESP: u32 = 0x0000_0175;
 pub(crate) const MSR_SYSENTER_EIP: u32 = 0x0000_0176;
 pub(crate) const MSR_PAT: u32 = 0x0000_0277;
+pub(crate) const MSR_SPEC_CTRL: u32 = 0x0000_0048;
 pub(crate) const MSR_STAR: u32 = 0xc000_0081;
 pub(crate) const MSR_LSTAR: u32 = 0xc000_0082;
 pub(crate) const MSR_CSTAR: u32 = 0xc000_0083;
@@ -1060,6 +1352,7 @@ pub(crate) const MSR_SFMASK: u32 = 0xc000_0084;
 pub(crate) const MSR_FS_BASE: u32 = 0xc000_0100;
 pub(crate) const MSR_GS_BASE: u32 = 0xc000_0101;
 pub(crate) const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102;
+pub(crate) const MSR_TSC_AUX: u32 = 0xc000_0103;
 
 /// VMM-set MSRs into the VMCB (only explicitly set values;
 /// see [`crate::vcpu::MsrState::iter`]).
@@ -1077,6 +1370,9 @@ pub fn msrs_to_svm(vcpu: &Vcpu, vmcb: &mut Vmcb) {
             MSR_SYSENTER_ESP => vmcb.save.sysenter_esp = value,
             MSR_SYSENTER_EIP => vmcb.save.sysenter_eip = value,
             MSR_PAT => vmcb.save.g_pat = value,
+            // Guest SPEC_CTRL: hardware swaps the VMCB field
+            // around VMRUN under V_SPEC_CTRL (#4424).
+            MSR_SPEC_CTRL => vmcb.save.spec_ctrl = value,
             _ => {}
         }
     }
@@ -1097,9 +1393,71 @@ pub fn msrs_from_svm(vmcb: &Vmcb, vcpu: &mut Vcpu) {
         (MSR_SYSENTER_ESP, vmcb.save.sysenter_esp),
         (MSR_SYSENTER_EIP, vmcb.save.sysenter_eip),
         (MSR_PAT, vmcb.save.g_pat),
+        (MSR_SPEC_CTRL, vmcb.save.spec_ctrl),
     ];
     for (index, value) in pairs {
         let _ = vcpu.msrs.set(index, value);
+    }
+}
+
+/// Stored `kvm_debugregs` DR6/DR7 into the VMCB save area
+/// (#3436): the two debug registers SVM swaps in hardware.
+/// DR0..DR3 have no VMCB home — loading them into the host
+/// DRs around VMRUN (and restoring the host's) is the
+/// remainder, so breakpoints cannot fire yet and
+/// `KVM_CAP_DEBUGREGS` stays 0; what this closes is
+/// SET_DEBUGREGS DR6/DR7 silently never reaching the guest.
+pub fn debugregs_to_svm(vcpu: &Vcpu, vmcb: &mut Vmcb) {
+    vmcb.save.dr6 = vcpu.debugregs.dr6;
+    vmcb.save.dr7 = vcpu.debugregs.dr7;
+}
+
+/// Guest DR6/DR7 back into stored state after an exit, so
+/// `KVM_GET_DEBUGREGS` sees what the guest (or a #DB)
+/// left there.
+pub fn debugregs_from_svm(vmcb: &Vmcb, vcpu: &mut Vcpu) {
+    vcpu.debugregs.dr6 = vmcb.save.dr6;
+    vcpu.debugregs.dr7 = vmcb.save.dr7;
+}
+
+/// VMM-set PV registrations into the SVM guest state.
+/// Only explicitly set values sync in, as with
+/// [`msrs_to_svm`]; a guest registration from a previous
+/// run is already in `vcpu.msrs` via [`pv_msrs_from_svm`].
+pub(crate) fn pv_msrs_to_svm(vcpu: &Vcpu, pv: &mut svm::PvMsrs) {
+    for (index, value) in vcpu.msrs.iter() {
+        match index {
+            MSR_KVM_WALL_CLOCK => pv.wall_clock = value,
+            MSR_KVM_SYSTEM_TIME => pv.system_time = value,
+            MSR_KVM_WALL_CLOCK_NEW => pv.wall_clock_new = value,
+            MSR_KVM_SYSTEM_TIME_NEW => pv.system_time_new = value,
+            MSR_KVM_STEAL_TIME => pv.steal_time = value,
+            MSR_KVM_POLL_CONTROL => pv.poll_control = value,
+            _ => {}
+        }
+    }
+}
+
+/// Guest PV registrations back into vCPU state, so
+/// `KVM_GET_MSRS` and page production see what the guest
+/// registered. Called before every entry production and
+/// on sync-out.
+pub(crate) fn pv_msrs_from_svm(pv: &svm::PvMsrs, vcpu: &mut Vcpu) {
+    for (index, value) in [
+        (MSR_KVM_WALL_CLOCK, pv.wall_clock),
+        (MSR_KVM_SYSTEM_TIME, pv.system_time),
+        (MSR_KVM_WALL_CLOCK_NEW, pv.wall_clock_new),
+        (MSR_KVM_SYSTEM_TIME_NEW, pv.system_time_new),
+        (MSR_KVM_STEAL_TIME, pv.steal_time),
+        (MSR_KVM_POLL_CONTROL, pv.poll_control),
+    ] {
+        // Only record registrations that exist: writing a
+        // zero for a never-registered MSR would make it
+        // "explicitly set" and sync-in would then clobber
+        // a later guest registration with zero.
+        if value != 0 || vcpu.msrs.get(index).unwrap_or(0) != 0 {
+            let _ = vcpu.msrs.set(index, value);
+        }
     }
 }
 
@@ -1182,6 +1540,8 @@ pub struct SvmRunBackend<P: PagePool> {
     built: bool,
     pending: PendingCompletion,
     tlb_flush_pending: bool,
+    phys: &'static (dyn HostPhysAccess + Sync),
+    pv: PvState,
 }
 
 impl<P: PagePool> core::fmt::Debug for SvmRunBackend<P> {
@@ -1268,6 +1628,8 @@ impl<P: PagePool> SvmRunBackend<P> {
             built: false,
             pending: PendingCompletion::None,
             tlb_flush_pending: false,
+            phys: &NO_PHYS_ACCESS,
+            pv: PvState::default(),
         })
     }
 
@@ -1296,6 +1658,19 @@ impl<P: PagePool> SvmRunBackend<P> {
         self.built = false;
         self.pending = PendingCompletion::None;
         self.tlb_flush_pending = true;
+        self.pv.reset_schedule();
+    }
+
+    /// Install the guest-memory accessor PV production
+    /// writes through (the bridge's direct map).
+    ///
+    /// # Safety
+    /// The accessor may only be handed HPAs from pinned
+    /// memslot pages — which is all production ever passes
+    /// it (see `MemslotRegistry::hpa_for_gpa`) — and must
+    /// stay valid for the backend's life (`'static`).
+    pub unsafe fn set_phys_access(&mut self, phys: &'static (dyn HostPhysAccess + Sync)) {
+        self.phys = phys;
     }
 
     /// The vCPU is about to enter on a different CPU than
@@ -1423,6 +1798,10 @@ pub(crate) unsafe fn sync_out_xsave(vcpu: &mut Vcpu, areas: XsaveAreas, guest_xc
 }
 
 impl<P: PagePool> VcpuBackend for SvmRunBackend<P> {
+    fn set_run_clock(&mut self, clock: VmClock, now_ns: u64, host_tsc_khz: u32) {
+        self.pv.set_run_clock(clock, now_ns, host_tsc_khz);
+    }
+
     fn run(&mut self, vcpu: &mut Vcpu, memslots: &MemslotRegistry) -> KvmResult<Exit> {
         if vcpu.tsc.guest_tsc_khz != 0 {
             // TSC scaling (MSR_TSC_RATIO) is not applied yet
@@ -1497,6 +1876,7 @@ impl<P: PagePool> VcpuBackend for SvmRunBackend<P> {
                 msrpm_pa: self.msrpm_pa,
                 npt: Some(npt),
                 tsc_offset: vcpu.tsc.offset as u64,
+                pause_filter_thresh: 0,
             };
             svm::build_vmcb(vmcb, &self.caps, &cfg).map_err(|_| Errno::Einval)?;
             self.guest = Some(
@@ -1521,6 +1901,14 @@ impl<P: PagePool> VcpuBackend for SvmRunBackend<P> {
         regs_to_svm(&vcpu.regs, vmcb, &mut guest.regs);
         sregs_to_svm(&vcpu.sregs, vmcb, &mut guest.cr8);
         msrs_to_svm(vcpu, vmcb);
+        // TSC_AUX has no VMCB home; it lives in the SVM
+        // vCPU (RDTSCP/MSR dispatch). Only an explicitly
+        // VMM-set value syncs in, so guest writes survive.
+        if let Some((_, value)) = vcpu.msrs.iter().find(|(i, _)| *i == MSR_TSC_AUX) {
+            guest.tsc_aux = value as u32;
+        }
+        debugregs_to_svm(vcpu, vmcb);
+        pv_msrs_to_svm(vcpu, &mut guest.pv_msrs);
         vmcb.control.nested_cr3 = npt.pa();
         vmcb.control.misc_ctl |= svm::misc_ctl::NP_ENABLE;
         vmcb.control.tsc_offset = vcpu.tsc.offset as u64;
@@ -1566,14 +1954,36 @@ impl<P: PagePool> VcpuBackend for SvmRunBackend<P> {
             // Zero before every entry so the CPU reloads all
             // state instead of trusting stale clean bits.
             vmcb.control.clean = 0;
+            // PV production before every entry (#4155): a
+            // registration written on the last internal exit
+            // is produced before the guest resumes, and the
+            // steal schedule-in flush request arms here.
+            pv_msrs_from_svm(&guest.pv_msrs, vcpu);
+            let phys = self.phys;
+            if self.pv.on_entry(vcpu, memslots, phys) {
+                vmcb.control.tlb_ctl = svm::tlb_ctl::FLUSH_ALL_ASID;
+            }
             // SAFETY: constructor contract (SVM enabled on
             // this CPU, VMCB/IOPM/MSRPM/NPT/memslot pages
             // pinned and live). A guest that never exits
             // holds this CPU; the INTR intercept bounds that
             // to the next host interrupt.
             unsafe { guest.run_once() };
-            let dispatch =
-                svm::dispatch_exit_with(vmcb, guest, &|gpa| memslots.lookup_gpa(gpa).is_some());
+            // CPUID exits consult the VMM's installed
+            // SET_CPUID2 table first (filtered at install),
+            // falling back to the arch policy filter for
+            // leaves the table does not carry.
+            let dispatch = svm::dispatch_exit_full(
+                vmcb,
+                guest,
+                &|gpa| match memslots.lookup_gpa(gpa) {
+                    Some(slot) => svm::GpaKind::Ram {
+                        writable: !slot.readonly(),
+                    },
+                    None => svm::GpaKind::Mmio,
+                },
+                &|leaf, subleaf| crate::vcpu::lookup_cpuid(&vcpu.cpuid, leaf, subleaf),
+            );
             let exit = match dispatch {
                 Dispatch::Reenter => continue,
                 Dispatch::Exit(exit) => exit,
@@ -1597,6 +2007,9 @@ impl<P: PagePool> VcpuBackend for SvmRunBackend<P> {
                         }
                     }
                 }
+                pv_msrs_from_svm(&guest.pv_msrs, vcpu);
+                let phys = self.phys;
+                self.pv.on_exit(vcpu, memslots, phys);
                 sync_out(vcpu, vmcb, guest, self.xsave);
                 return Ok(Exit::IrqWindowOpen);
             }
@@ -1626,9 +2039,15 @@ impl<P: PagePool> VcpuBackend for SvmRunBackend<P> {
                 // forever. Fault until the VMM resets.
                 guest.state = svm::VcpuState::Faulted;
             }
+            pv_msrs_from_svm(&guest.pv_msrs, vcpu);
+            let phys = self.phys;
+            self.pv.on_exit(vcpu, memslots, phys);
             sync_out(vcpu, vmcb, guest, self.xsave);
             return Ok(translated);
         }
+        pv_msrs_from_svm(&guest.pv_msrs, vcpu);
+        let phys = self.phys;
+        self.pv.on_exit(vcpu, memslots, phys);
         sync_out(vcpu, vmcb, guest, self.xsave);
         Ok(Exit::Intr)
     }
@@ -1638,6 +2057,9 @@ fn sync_out(vcpu: &mut Vcpu, vmcb: &Vmcb, guest: &svm::Vcpu, xsave: Option<Xsave
     vcpu.regs = regs_from_svm(vmcb, &guest.regs);
     vcpu.sregs = sregs_from_svm(vmcb, guest.cr8, &vcpu.sregs);
     msrs_from_svm(vmcb, vcpu);
+    let _ = vcpu.msrs.set(MSR_TSC_AUX, u64::from(guest.tsc_aux));
+    debugregs_from_svm(vmcb, vcpu);
+    pv_msrs_from_svm(&guest.pv_msrs, vcpu);
     if let Some(areas) = xsave {
         // SAFETY: constructor contract, as sync-in; the
         // guest area holds the image `run_once` XSAVEd on
@@ -1881,6 +2303,10 @@ impl CheckedOutBackend {
 }
 
 impl VcpuBackend for CheckedOutBackend {
+    fn set_run_clock(&mut self, clock: VmClock, now_ns: u64, host_tsc_khz: u32) {
+        self.backend.set_run_clock(clock, now_ns, host_tsc_khz);
+    }
+
     fn run(&mut self, vcpu: &mut Vcpu, memslots: &MemslotRegistry) -> KvmResult<Exit> {
         self.backend.run(vcpu, memslots)
     }
@@ -1935,6 +2361,11 @@ pub struct SvmBridge<
     /// constructed without XSAVE areas and the gate's
     /// `xsave_areas` flag must stay false.
     host_xsave_mask: u64,
+    /// Guest-memory accessor handed to constructed
+    /// backends for PV page production (#4155);
+    /// [`NoPhysAccess`] until the adapter installs its
+    /// direct map.
+    phys: &'static (dyn HostPhysAccess + Sync),
 }
 
 impl<S: BridgePageSource> SvmBridge<S> {
@@ -2004,7 +2435,19 @@ impl<S: BridgePageSource, O: SvmCpuOps, A: HsaveAllocator> SvmBridge<S, O, A> {
             enablement: SvmCpuEnablement::new(ops, hsave_alloc),
             gate,
             host_xsave_mask,
+            phys: &NO_PHYS_ACCESS,
         }
+    }
+
+    /// Install the guest-memory accessor constructed
+    /// backends produce PV pages through. Call before
+    /// creating vCPUs; existing backends keep the accessor
+    /// they were constructed with.
+    ///
+    /// # Safety
+    /// As [`SvmRunBackend::set_phys_access`].
+    pub unsafe fn set_phys_access(&mut self, phys: &'static (dyn HostPhysAccess + Sync)) {
+        self.phys = phys;
     }
 
     /// The current run gate. On main today both
@@ -2178,7 +2621,7 @@ impl<S: BridgePageSource, O: SvmCpuOps, A: HsaveAllocator> SvmBridge<S, O, A> {
                 xsave_areas,
             )
         };
-        let backend = match backend {
+        let mut backend = match backend {
             Ok(backend) => backend,
             Err(e) => {
                 for block in blocks {
@@ -2187,6 +2630,9 @@ impl<S: BridgePageSource, O: SvmCpuOps, A: HsaveAllocator> SvmBridge<S, O, A> {
                 return Err(e);
             }
         };
+        // SAFETY: bridge phys contract (set_phys_access);
+        // production only passes pinned-memslot HPAs.
+        unsafe { backend.set_phys_access(self.phys) };
         self.used_asids.push(asid);
         self.entries.push(BridgeEntry {
             vm,
@@ -2422,14 +2868,15 @@ mod tests {
                     nr: 7,
                     arg0: 1,
                     arg1: 2,
-                    arg2: 3
+                    arg2: 3,
+                    arg3: 4
                 },
                 0,
                 None
             ),
             Exit::Hypercall {
                 nr: 7,
-                args: [1, 2, 3, 0, 0, 0],
+                args: [1, 2, 3, 4, 0, 0],
                 longmode: true
             }
         );
@@ -2553,11 +3000,28 @@ mod tests {
         // SIB + disp32: mov [rax+rcx*4+0x1000], edx
         let insn = decode_mmio_insn(&[0x89, 0x94, 0x88, 0x00, 0x10, 0x00, 0x00], &|_| 7).unwrap();
         assert_eq!(insn.len, 7);
-        // Refusals: register operand, LOCK, unknown opcode,
-        // truncated displacement.
+        // movsxd rax, dword [rbx]
+        let insn = decode_mmio_insn(&[0x48, 0x63, 0x03], &|_| 0).unwrap();
+        assert_eq!(
+            (insn.len, insn.access_len, insn.extend),
+            (3, 4, MmioExtend::Sign { result_bits: 64 })
+        );
+        let mut data = [0u8; 8];
+        data[..4].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+        assert_eq!(mmio_read_writeback(&insn, 0, &data), 0xffff_ffff_8000_0000);
+        // 16-bit addressing in 32-bit mode: mov eax, [bx+si+0x1234]
+        // (67 8b 80 34 12) and bare disp16 (67 8b 06 34 12).
+        let insn = decode_mmio_insn_mode(&[0x67, 0x8b, 0x80, 0x34, 0x12], &|_| 0, false).unwrap();
+        assert_eq!((insn.len, insn.access_len), (5, 4));
+        let insn = decode_mmio_insn_mode(&[0x67, 0x8b, 0x06, 0x34, 0x12], &|_| 0, false).unwrap();
+        assert_eq!(insn.len, 5);
+        let insn = decode_mmio_insn_mode(&[0x67, 0x8b, 0x40, 0x08], &|_| 0, false).unwrap();
+        assert_eq!(insn.len, 4);
+        // Refusals: register operand, LOCK, ARPL (63 in
+        // 32-bit mode), truncated displacement.
         assert!(decode_mmio_insn(&[0x89, 0xc8], &|_| 0).is_none());
         assert!(decode_mmio_insn(&[0xf0, 0x89, 0x08], &|_| 0).is_none());
-        assert!(decode_mmio_insn(&[0x63, 0x03], &|_| 0).is_none());
+        assert!(decode_mmio_insn_mode(&[0x63, 0x03], &|_| 0, false).is_none());
         assert!(decode_mmio_insn(&[0x8b, 0x83, 0x00], &|_| 0).is_none());
     }
 
@@ -2586,6 +3050,7 @@ mod tests {
             msrpm_pa: 0x21_0000,
             npt: Some(NptRoot::new(0x22_0000).unwrap()),
             tsc_offset: 0,
+            pause_filter_thresh: 0,
         };
         svm::build_vmcb(&mut vmcb, &caps, &cfg).unwrap();
         let mut guest = svm::GuestRegs::default();
@@ -2634,6 +3099,142 @@ mod tests {
         vmcb.save.star = 0x23;
         msrs_from_svm(&vmcb, &mut vcpu);
         assert_eq!(vcpu.msrs.get(MSR_STAR), Ok(0x23));
+
+        // DEBUGREGS DR6/DR7 sync through the VMCB save
+        // area both ways (#3436); DR0..DR3 stay stored.
+        vcpu.debugregs.dr6 = 0xffff_0ff1;
+        vcpu.debugregs.dr7 = 0x401;
+        debugregs_to_svm(&vcpu, &mut vmcb);
+        assert_eq!({ vmcb.save.dr6 }, 0xffff_0ff1);
+        assert_eq!({ vmcb.save.dr7 }, 0x401);
+        vmcb.save.dr6 = 0xffff_0ff0;
+        debugregs_from_svm(&vmcb, &mut vcpu);
+        assert_eq!(vcpu.debugregs.dr6, 0xffff_0ff0);
+        assert_eq!(vcpu.debugregs.dr7, 0x401);
+    }
+
+    /// Fixture guest RAM behind synthetic HPAs
+    /// (FIXTURE_HPA_BASE + GPA for the slot below).
+    #[derive(Debug)]
+    struct FixturePhys {
+        mem: Vec<core::sync::atomic::AtomicU8>,
+    }
+
+    impl FixturePhys {
+        fn new(size: usize) -> Self {
+            Self {
+                mem: (0..size)
+                    .map(|_| core::sync::atomic::AtomicU8::new(0))
+                    .collect(),
+            }
+        }
+        fn read(&self, gpa: usize, buf: &mut [u8]) {
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = self.mem[gpa + i].load(core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    impl HostPhysAccess for FixturePhys {
+        fn read_phys(&self, pa: u64, buf: &mut [u8]) -> bool {
+            let Some(off) = pa.checked_sub(0x80_0000) else {
+                return false;
+            };
+            let off = off as usize;
+            if off + buf.len() > self.mem.len() {
+                return false;
+            }
+            self.read(off, buf);
+            true
+        }
+        fn write_phys(&self, pa: u64, buf: &[u8]) -> bool {
+            let Some(off) = pa.checked_sub(0x80_0000) else {
+                return false;
+            };
+            let off = off as usize;
+            if off + buf.len() > self.mem.len() {
+                return false;
+            }
+            for (i, b) in buf.iter().enumerate() {
+                self.mem[off + i].store(*b, core::sync::atomic::Ordering::Relaxed);
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn pv_pages_produced_on_entry_and_steal_brackets_run() {
+        let reg = registry_with(&[(0, 0, 0, 0x1_0000, 0x1000_0000)]);
+        let phys = FixturePhys::new(0x1_0000);
+        let mut vcpu = Vcpu::new(0);
+        vcpu.msrs.set(MSR_KVM_SYSTEM_TIME_NEW, 0x8001).unwrap();
+        vcpu.msrs.set(MSR_KVM_WALL_CLOCK_NEW, 0x9001).unwrap();
+        vcpu.msrs.set(MSR_KVM_STEAL_TIME, 0xA001).unwrap();
+
+        // SET_CLOCK 2.5s at host TSC 3e9 / now 10ms, with
+        // realtime; entry 1ms later at 3 GHz.
+        let mut clock = VmClock::default();
+        clock.set_clock_at(2_500_000_000, 3_000_000_000, Some(10_000_000));
+        clock.set_realtime(1_700_000_002_500_000_000);
+        let mut pv = PvState::default();
+        pv.set_run_clock(clock, 11_000_000, 3_000_000);
+        assert!(!pv.on_entry_at(&mut vcpu, &reg, &phys, 3_003_000_000));
+
+        let mut buf = [0u8; PvclockVcpuTimeInfo::SIZE];
+        phys.read(0x8000, &mut buf);
+        let page = PvclockVcpuTimeInfo::read_from(&buf);
+        assert_eq!(page.version & 1, 0);
+        assert_ne!(page.version, 0);
+        assert_eq!(page.tsc_timestamp, 3_003_000_000);
+        assert_eq!(page.system_time, 2_501_000_000);
+        // Guest read 1ms of TSC later ticks 1ms.
+        assert_eq!(page.system_time_at(3_006_000_000), Some(2_502_000_000));
+        let mut wall = [0u8; PvclockWallClock::SIZE];
+        phys.read(0x9000, &mut wall);
+        assert_eq!(get_u32(&wall, 0) & 1, 0);
+        assert_eq!(get_u32(&wall, 4), 1_700_000_000);
+        assert_eq!(get_u32(&wall, 8), 0);
+        // Steal page: scheduled in, not preempted.
+        let mut steal = [0u8; StealTime::SIZE];
+        phys.read(0xA000, &mut steal);
+        assert_eq!(steal[16], 0);
+
+        // Exit after 1ms of guest run: preempted set.
+        pv.on_exit_at(&mut vcpu, &reg, &phys, 3_006_000_000);
+        phys.read(0xA000, &mut steal);
+        assert_eq!(steal[16], crate::clock::KVM_VCPU_PREEMPTED);
+
+        // Guest CASes FLUSH_TLB while out; next entry 8ms
+        // after schedule-out accumulates steal and reports
+        // the flush request.
+        phys.mem[0xA010].store(
+            crate::clock::KVM_VCPU_PREEMPTED | crate::clock::KVM_VCPU_FLUSH_TLB,
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        pv.set_run_clock(clock, 20_000_000, 3_000_000);
+        assert!(pv.on_entry_at(&mut vcpu, &reg, &phys, 3_030_000_000));
+        assert_eq!(vcpu.steal.steal_ns, 8_000_000);
+        phys.read(0xA000, &mut steal);
+        assert_eq!(steal[16], 0);
+        assert_eq!(get_u64(&steal, 0), 8_000_000);
+        // Version moved between productions.
+        phys.read(0x8000, &mut buf);
+        assert_ne!(PvclockVcpuTimeInfo::read_from(&buf).version, page.version);
+    }
+
+    #[test]
+    fn pv_production_refuses_readonly_slot() {
+        // flags 2 = KVM_MEM_READONLY.
+        let reg = registry_with(&[(0, 2, 0, 0x1_0000, 0x1000_0000)]);
+        let phys = FixturePhys::new(0x1_0000);
+        let mut vcpu = Vcpu::new(0);
+        vcpu.msrs.set(MSR_KVM_SYSTEM_TIME_NEW, 0x8001).unwrap();
+        let mut pv = PvState::default();
+        pv.set_run_clock(VmClock::default(), 1_000_000, 3_000_000);
+        pv.on_entry_at(&mut vcpu, &reg, &phys, 3_000_000_000);
+        let mut buf = [0xFFu8; 32];
+        phys.read(0x8000, &mut buf);
+        assert!(buf.iter().all(|&b| b == 0), "readonly page untouched");
     }
 
     // Fixture SLAT pool, same shape as the kvm_backend
@@ -2756,6 +3357,27 @@ mod tests {
         assert_eq!(slat.sync(&reg, &mut || {}), Err(Errno::Eperm));
         assert_eq!(slat.applied_len(), 0);
         assert!(slat.lookup(0).is_none());
+    }
+
+    #[test]
+    fn failed_slot_map_leaves_no_leaf_behind() {
+        // The root and one table of each lower level: a slot
+        // that crosses a 2 MiB boundary runs out part-way
+        // through its one contiguous run.
+        let mut pool = FixturePool::new();
+        pool.tables.truncate(4);
+        let mut slat = SvmSlat::new(pool, 0, vec![]).unwrap();
+        let reg = registry_with(&[(0, 0, 0x1F_E000, 0x4000, 0x1000_0000)]);
+        assert_eq!(slat.sync(&reg, &mut || {}), Err(Errno::Enomem));
+        assert_eq!(slat.applied_len(), 0);
+        for page in 0..4 {
+            assert!(slat.lookup(0x1F_E000 + page * 4096).is_none());
+        }
+        // The VMM replaces the slot with one that fits.
+        let smaller = registry_with(&[(0, 0, 0x1F_E000, 0x2000, 0x1000_0000)]);
+        assert!(slat.sync(&smaller, &mut || {}).unwrap());
+        assert_eq!(slat.lookup(0x1F_F000), Some((0x80_1000, Perms::RWX)));
+        assert!(slat.lookup(0x20_0000).is_none());
     }
 
     #[test]
@@ -2919,6 +3541,7 @@ mod tests {
             msrpm_pa: 0x21_0000,
             npt: Some(NptRoot::new(0x22_0000).unwrap()),
             tsc_offset: 0,
+            pause_filter_thresh: 0,
         };
         svm::build_vmcb(&mut vmcb, &caps, &cfg).unwrap();
         let mut guest = svm::Vcpu::new(0x23_0000, 0x24_0000, &caps, None).unwrap();
@@ -3092,6 +3715,86 @@ mod tests {
             gate,
             host_xsave_mask,
         )
+    }
+
+    /// Guest payload fixture, state half: a fresh vCPU's
+    /// reset image syncs into the VMCB as the architectural
+    /// reset state (not the old zeros), and the VMM's
+    /// payload setup — flat long-mode sregs + entry regs,
+    /// the shape a minimal VMM installs for the serial/HLT
+    /// payload — replaces it wholesale with no reset
+    /// residue. Fixture only: no VMRUN, no hardware claim;
+    /// the live payload run still needs SVM silicon/
+    /// nesting (see `svm_payload_skip_reason`).
+    #[test]
+    fn reset_image_then_payload_setup_syncs_to_vmcb() {
+        let mut vcpu = Vcpu::new(0);
+        let mut vmcb = Vmcb::zeroed();
+        let mut guest = svm::GuestRegs::default();
+        let mut cr8 = 0;
+        regs_to_svm(&vcpu.regs, &mut vmcb, &mut guest);
+        sregs_to_svm(&vcpu.sregs, &mut vmcb, &mut cr8);
+        assert_eq!({ vmcb.save.rip }, 0xfff0);
+        assert_eq!({ vmcb.save.rflags }, 0x2);
+        assert_eq!({ vmcb.save.rsp }, 0);
+        assert_eq!({ vmcb.save.cs.selector }, 0xf000);
+        assert_eq!({ vmcb.save.cs.base }, 0xffff_0000);
+        assert_eq!({ vmcb.save.cs.limit }, 0xffff);
+        assert_eq!({ vmcb.save.cs.attrib }, 0x9b);
+        assert_eq!({ vmcb.save.ds.attrib }, 0x93);
+        assert_eq!({ vmcb.save.ss.attrib }, 0x93);
+        assert_eq!({ vmcb.save.tr.attrib }, 0x8b);
+        assert_eq!({ vmcb.save.ldtr.attrib }, 0x82);
+        assert_eq!({ vmcb.save.gdtr.limit }, 0xffff);
+        assert_eq!({ vmcb.save.idtr.limit }, 0xffff);
+        assert_eq!({ vmcb.save.cr0 }, 0x6000_0010);
+        assert_eq!({ vmcb.save.cr3 }, 0);
+        assert_eq!({ vmcb.save.cr4 }, 0);
+        // EFER reset zero; SVME is the host-owned forced bit.
+        assert_eq!({ vmcb.save.efer }, svm::EFER_SVME);
+        assert_eq!({ vmcb.save.cpl }, 0);
+        // Sync-out round-trips the reset image, apic_base
+        // preserved from the stored image.
+        let back = sregs_from_svm(&vmcb, cr8, &vcpu.sregs);
+        assert_eq!(back, vcpu.sregs);
+
+        // VMM payload setup: entry at 0x4000, stack top
+        // 0x1_0000, flat long-mode segments + paging CRs.
+        vcpu.regs.words[16] = 0x4000; // rip
+        vcpu.regs.words[R_RSP] = 0x1_0000;
+        vcpu.regs.words[17] = 0x2;
+        let mut sregs = Sregs::default();
+        let seg = |image: &mut [u8; 312], off: usize, sel: u16, type_: u8, l: u8| {
+            put_u32(image, off + 8, 0xffff_ffff);
+            image[off + 12..off + 14].copy_from_slice(&sel.to_le_bytes());
+            image[off + 14] = type_;
+            image[off + 15] = 1; // present
+            image[off + 17] = 1; // db
+            image[off + 18] = 1; // s
+            image[off + 19] = l;
+            image[off + 20] = 1; // g
+        };
+        seg(&mut sregs.image, SREG_CS, 0x08, 0xb, 1);
+        seg(&mut sregs.image, SREG_DS, 0x10, 0x3, 0);
+        seg(&mut sregs.image, SREG_SS, 0x10, 0x3, 0);
+        put_u64(&mut sregs.image, SREG_CR0, svm::GUEST_CR0_LONG_MODE);
+        put_u64(&mut sregs.image, SREG_CR3, 0x1000);
+        put_u64(&mut sregs.image, SREG_CR4, svm::GUEST_CR4_LONG_MODE);
+        put_u64(&mut sregs.image, SREG_EFER, 0xd00);
+        vcpu.sregs = sregs;
+        regs_to_svm(&vcpu.regs, &mut vmcb, &mut guest);
+        sregs_to_svm(&vcpu.sregs, &mut vmcb, &mut cr8);
+        assert_eq!({ vmcb.save.rip }, 0x4000);
+        assert_eq!({ vmcb.save.rsp }, 0x1_0000);
+        // No reset residue: CS base/selector/limit are the
+        // payload's flat segment, not F000/FFFF0000/FFFF.
+        assert_eq!({ vmcb.save.cs.selector }, 0x08);
+        assert_eq!({ vmcb.save.cs.base }, 0);
+        assert_eq!({ vmcb.save.cs.limit }, 0xffff_ffff);
+        assert_eq!({ vmcb.save.cs.attrib }, 0x0a9b);
+        assert_eq!({ vmcb.save.cr0 }, svm::GUEST_CR0_LONG_MODE);
+        assert_eq!({ vmcb.save.cr3 }, 0x1000);
+        assert_eq!({ vmcb.save.efer }, 0xd00 | svm::EFER_SVME);
     }
 
     #[test]

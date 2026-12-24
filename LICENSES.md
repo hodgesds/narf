@@ -15,6 +15,7 @@ material with a separate license.
 | `CC0-1.0` | [CC0 1.0](LICENSES/CC0-1.0.txt) |
 | `ISC` | [ISC](LICENSES/ISC.txt) |
 | `MIT` | [MIT](LICENSES/MIT.txt) |
+| `NIST-Software` | [NIST Software](LICENSES/NIST-Software.txt) |
 | `Linux-syscall-note` | [Linux syscall exception](LICENSES/Linux-syscall-note.txt) |
 
 The additional texts come from [Linux `LICENSES/` at v7.4-rc5](https://github.com/torvalds/linux/tree/v7.4-rc5/LICENSES).
@@ -26,6 +27,13 @@ to the files it covers.
 
 The Redis server fixture is built from [Redis 7.2.5](https://github.com/redis/redis/tree/7.2.5),
 including its [bundled dependencies](https://github.com/redis/redis/tree/7.2.5/deps).
+The ML-KEM, ML-DSA and SLH-DSA known-answer subsets under `crypto/src/mlkem/testdata/`,
+`crypto/src/mldsa/testdata/` and `crypto/src/slhdsa/testdata/` come from the National
+Institute of Standards and Technology's [ACVP-Server](https://github.com/usnistgov/ACVP-Server)
+`gen-val/json-files`, selected and re-encoded by NARF contributors; each file's
+header records the revision and the modification. The SP 800-90A DRBG vectors in
+`crypto/src/drbg_cavp.rs` and `crypto/src/api/drbg_kat.rs` come from NIST's CAVP
+DRBG test vectors (CAVS 14.3), likewise selected and re-encoded.
 The libdrm modetest fixture comes from [libdrm 2.4.134](https://dri.freedesktop.org/libdrm/libdrm-2.4.134.tar.xz).
 The Weston simple-shm sources include their full notices under
 [`verification/data/musl-demo/`](verification/data/musl-demo/).
@@ -43,4 +51,10 @@ license terms of upstream material used in NARF.
 
 - [Linux kernel source tree at v7.4-rc5](https://github.com/torvalds/linux/tree/v7.4-rc5)
 - [Intel iwlwifi](https://github.com/torvalds/linux/tree/v7.4-rc5/drivers/net/wireless/intel/iwlwifi)
+- [libata and ata_piix](https://github.com/torvalds/linux/tree/v6.8/drivers/ata) ([`ata_piix.c`](https://github.com/torvalds/linux/blob/v6.8/drivers/ata/ata_piix.c), `libata-core.c`, `libata-eh.c`, `libata-sff.c`, `libata-scsi.c`), in `drivers/storage/ata_piix/`
+- [Intel e100](https://github.com/torvalds/linux/blob/v6.8/drivers/net/ethernet/intel/e100.c), in `drivers/net/e100/`
+- [Watchdog core](https://github.com/torvalds/linux/blob/v6.8/drivers/watchdog/watchdog_dev.c) and [i6300esb](https://github.com/torvalds/linux/blob/v6.8/drivers/watchdog/i6300esb.c), in `drivers/watchdog/src/{dev,i6300esb}.rs`
+- [iTCO_wdt](https://github.com/torvalds/linux/blob/v6.8/drivers/watchdog/iTCO_wdt.c), with the chipset tables of [`lpc_ich.c`](https://github.com/torvalds/linux/blob/v6.8/drivers/mfd/lpc_ich.c) and [`i2c-i801.c`](https://github.com/torvalds/linux/blob/v6.8/drivers/i2c/busses/i2c-i801.c), in `drivers/watchdog/src/{itco,itco_pci}.rs`
+- [pvpanic](https://github.com/torvalds/linux/tree/v6.8/drivers/misc/pvpanic), in `drivers/platform/src/pvpanic.rs`
+- [VMware PVSCSI](https://github.com/torvalds/linux/blob/v6.8/drivers/scsi/vmw_pvscsi.c) and the SCSI midlayer and disk driver ([`scsi_lib.c`](https://github.com/torvalds/linux/blob/v6.8/drivers/scsi/scsi_lib.c), [`scsi_error.c`](https://github.com/torvalds/linux/blob/v6.8/drivers/scsi/scsi_error.c), [`sd.c`](https://github.com/torvalds/linux/blob/v6.8/drivers/scsi/sd.c)), in `drivers/storage/pvscsi/` and `drivers/storage/core/src/scsi_{cmd,disk}.rs`
 - [Realtek rtlwifi](https://github.com/torvalds/linux/tree/v7.4-rc5/drivers/net/wireless/realtek/rtlwifi), [rtw88](https://github.com/torvalds/linux/tree/v7.4-rc5/drivers/net/wireless/realtek/rtw88), and [rtw89](https://github.com/torvalds/linux/tree/v7.4-rc5/drivers/net/wireless/realtek/rtw89)

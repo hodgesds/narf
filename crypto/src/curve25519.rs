@@ -82,21 +82,19 @@ impl FieldElement {
     pub fn to_bytes(self) -> [u8; 32] {
         let mut h = self;
         h.full_reduce();
-        let t = h.0;
+        // Fully reduced: five limbs below 2^51 and the value below p.
+        // Pack the 255 bits into four little-endian words with shifts
+        // (no branch on a bit of the value, which may be a secret).
+        let t = h.0.map(|l| l as u64);
+        let words = [
+            t[0] | (t[1] << 51),
+            (t[1] >> 13) | (t[2] << 38),
+            (t[2] >> 26) | (t[3] << 25),
+            (t[3] >> 39) | (t[4] << 12),
+        ];
         let mut res = [0u8; 32];
-
-        let mut bit_total = 0;
-        for byte in res.iter_mut() {
-            let mut val = 0u8;
-            for bit_in_byte in 0..8 {
-                let limb_idx = bit_total / 51;
-                let bit_offset = bit_total % 51;
-                if limb_idx < 5 && (t[limb_idx] & (1i64 << bit_offset)) != 0 {
-                    val |= 1u8 << bit_in_byte;
-                }
-                bit_total += 1;
-            }
-            *byte = val;
+        for (chunk, w) in res.chunks_exact_mut(8).zip(words) {
+            chunk.copy_from_slice(&w.to_le_bytes());
         }
         res
     }

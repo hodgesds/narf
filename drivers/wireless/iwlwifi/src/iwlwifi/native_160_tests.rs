@@ -16,6 +16,7 @@ pub(super) fn policy() -> narf_wireless::reg::RegulatoryDomain {
             max_bandwidth_mhz: 160,
             max_power_dbm: 17,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }
@@ -379,6 +380,7 @@ fn smoke_iwl_native160_needs_raw_nvm_and_every_host_mcc_constituent() -> TestRes
             max_bandwidth_mhz: 80,
             max_power_dbm: 1,
             flags: narf_wireless::reg::RegFlags::empty(),
+            dfs_cac_ms: 0,
         });
         require(
             connection::channel_power_width(&narrowed, 36, 3, 50, &permissions).is_none()
@@ -608,6 +610,7 @@ fn smoke_iwl_native160_late_upper_channel_policy_loss_keeps_held_native_owner() 
             max_bandwidth_mhz: 160,
             max_power_dbm: 17,
             flags: narf_wireless::reg::RegFlags::NO_IR,
+            dfs_cac_ms: 0,
         });
         guard.policy_db.install(denied);
         {

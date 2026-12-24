@@ -329,6 +329,16 @@ pub struct SockOptExt {
     pub udp_gro: bool,
     /// `UDP_NO_CHECK6_TX`.
     pub udp_no_check6_tx: bool,
+    /// `UDP_NO_CHECK6_RX`: accept zero-checksum IPv6 UDP.
+    pub udp_no_check6_rx: bool,
+    /// `UDP_CORK`: accumulate sends into one datagram (#4093).
+    pub udp_cork: bool,
+    /// Corked payload awaiting flush (MSG_MORE / UDP_CORK).
+    pub udp_cork_buf: Vec<u8>,
+    /// Destination captured by the first corked send.
+    pub udp_cork_addr: Option<SockAddr>,
+    /// Re-entry guard while flushing a corked datagram.
+    pub udp_cork_flushing: bool,
 }
 
 impl Default for SockOptExt {
@@ -421,6 +431,11 @@ impl Default for SockOptExt {
             udp_gso_size: 0,
             udp_gro: false,
             udp_no_check6_tx: false,
+            udp_no_check6_rx: false,
+            udp_cork: false,
+            udp_cork_buf: Vec::new(),
+            udp_cork_addr: None,
+            udp_cork_flushing: false,
         }
     }
 }
@@ -776,6 +791,12 @@ impl SocketFile {
     /// The current `SO_RCVTIMEO` in jiffies (`None` = forever).
     pub fn rcvtimeo(&self) -> Option<u64> {
         self.options.lock().ext.rcvtimeo
+    }
+
+    /// `sk_rcvlowat`: the receive low-water mark `SO_RCVLOWAT` set
+    /// (Linux `sock_rcvlowat` without MSG_WAITALL). Always >= 1.
+    pub fn rcvlowat(&self) -> usize {
+        self.options.lock().ext.rcvlowat.max(1) as usize
     }
 
     /// The current `SO_SNDTIMEO` in jiffies (`None` = forever).

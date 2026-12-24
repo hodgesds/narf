@@ -5,10 +5,13 @@
 //! Platform-driver KABI family (tracker #2448).
 //!
 //! The kernel-side implementation behind the `narf_register_acpi_driver`,
-//! `narf_aml_evaluate_method`, `narf_acpi_find_devices_by_hid`,
+//! `narf_aml_evaluate_method`, `narf_aml_method_exists`,
+//! `narf_acpi_find_devices_by_hid`,
 //! `narf_acpi_register_notify_handler`, `narf_led_register`,
+//! `narf_led_register_multicolor`,
 //! `narf_led_register_trigger`, `narf_led_register_trigger_attrs`,
-//! `narf_led_trigger_param`, and `narf_led_audio_mic_muted` exports
+//! `narf_led_trigger_param`, `narf_led_audio_mic_muted` and
+//! `narf_led_fw_{count,describe,claim,release,drive}` exports
 //! (see `kabi.rs` — the exports themselves are thin validation +
 //! delegation; the registries and the module-text shims live here).
 //!
@@ -56,7 +59,6 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use narf_drivers_leds::LedDevice;
 use narf_lib::sync::IrqSafeSpinLock;
 
 // ── Owner attribution ────────────────────────────────────────────────
@@ -1007,12 +1009,67 @@ impl narf_drivers_leds::LedDevice for ModuleLedShim {
     }
 }
 
-/// One (owner → LED name) record, holding the shim so the exit path
-/// can drive the LED off through the gate while still Live.
+/// A module multicolor LED's hardware, as seen by the multicolor
+/// class: the channel table the module declared, and its
+/// `set_channels` callback behind the gate. The class device
+/// ([`narf_drivers_leds::McClassDev`]) keeps brightness, intensities
+/// and trigger in the core; only the computed per-channel levels
+/// cross into module text.
+pub struct ModuleMcShim {
+    name: String,
+    channels: Vec<narf_drivers_leds::LedColor>,
+    max_brightness: u32,
+    owner: u64,
+    set_channels: usize,
+    cookie: u64,
+}
+
+impl core::fmt::Debug for ModuleMcShim {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ModuleMcShim")
+            .field("name", &self.name)
+            .field("channels", &self.channels)
+            .field("owner", &self.owner)
+            .finish_non_exhaustive()
+    }
+}
+
+impl narf_drivers_leds::MulticolorLed for ModuleMcShim {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn channels(&self) -> &[narf_drivers_leds::LedColor] {
+        &self.channels
+    }
+
+    fn max_brightness(&self) -> u32 {
+        self.max_brightness
+    }
+
+    /// Hand the module every channel's level at once. Infallible: a
+    /// refused gate call leaves the LED at its last color.
+    fn set_channels(&self, levels: &[u32]) {
+        let set: extern "C" fn(u64, *const u32, usize) =
+            // SAFETY: validated non-null at registration; the module
+            // promises it stays mapped while registered.
+            unsafe { core::mem::transmute(self.set_channels) };
+        let cookie = self.cookie;
+        let _guard = LedCallbackGuard::enter();
+        let _ = call_module(self.owner, || {
+            set(cookie, levels.as_ptr(), levels.len());
+            0
+        });
+    }
+}
+
+/// One (owner → LED name) record, holding the class device so the
+/// exit path can drive the LED off through the gate while still
+/// Live. Single-color and multicolor LEDs share it.
 struct LedOwnerEntry {
     owner: u64,
     name: String,
-    shim: Arc<ModuleLedShim>,
+    shim: Arc<dyn narf_drivers_leds::LedDevice>,
 }
 
 static LED_OWNERS: IrqSafeSpinLock<Vec<LedOwnerEntry>> = IrqSafeSpinLock::new(Vec::new());
@@ -1052,22 +1109,95 @@ pub fn register_module_led(
         cookie,
         trigger: IrqSafeSpinLock::new(narf_drivers_leds::Trigger::None),
     });
-    {
-        let mut g = LED_OWNERS.lock();
-        if g.iter().any(|e| e.name == name && e.owner != owner) {
-            return -16; // -EBUSY: another module owns this LED name.
-        }
-        if let Some(pos) = g.iter().position(|e| e.owner == owner && e.name == name) {
-            g[pos].shim = shim.clone();
-        } else {
-            g.push(LedOwnerEntry {
-                owner,
-                name: String::from(name),
-                shim: shim.clone(),
-            });
-        }
+    if !record_led_owner(owner, name, shim.clone()) {
+        return -16; // -EBUSY: another module owns this LED name.
     }
     narf_drivers_leds::register_led(shim);
+    if let Some(trigger_name) = default_trigger {
+        narf_drivers_leds::set_led_default_trigger(name, trigger_name);
+    }
+    0
+}
+
+/// Record `owner` as the owner of LED `name`, with `shim` as its
+/// class device. `false` when another module owns that name. A
+/// same-owner record is replaced.
+fn record_led_owner(owner: u64, name: &str, shim: Arc<dyn narf_drivers_leds::LedDevice>) -> bool {
+    let mut g = LED_OWNERS.lock();
+    if g.iter().any(|e| e.name == name && e.owner != owner) {
+        return false;
+    }
+    if let Some(pos) = g.iter().position(|e| e.owner == owner && e.name == name) {
+        g[pos].shim = shim;
+    } else {
+        g.push(LedOwnerEntry {
+            owner,
+            name: String::from(name),
+            shim,
+        });
+    }
+    true
+}
+
+/// True when a module other than `owner` owns LED `name`.
+fn led_owned_by_other(owner: u64, name: &str) -> bool {
+    LED_OWNERS
+        .lock()
+        .iter()
+        .any(|e| e.name == name && e.owner != owner)
+}
+
+/// Register a module multicolor LED (`led_classdev_multicolor`):
+/// build the hardware shim, publish it through the multicolor class
+/// (which adds `multi_index` / `multi_intensity`), record ownership
+/// so `narf_led_unregister` and the unload backstop remove it like
+/// any module LED, and apply the default trigger. `colors` are
+/// `LED_COLOR_ID_*` values. Returns `0`, `-EINVAL` for an unknown
+/// color, a `multicolor` / `rgb` channel, no channels or too many,
+/// or `-EBUSY` when another module owns the name.
+#[allow(clippy::too_many_arguments)]
+pub fn register_module_multicolor_led(
+    owner: u64,
+    name: &str,
+    colors: &[u32],
+    max_brightness: u32,
+    set_channels: usize,
+    cookie: u64,
+    default_trigger: Option<&str>,
+) -> i32 {
+    let mut channels = Vec::with_capacity(colors.len());
+    for &id in colors {
+        let Some(color) = narf_drivers_leds::LedColor::from_id(id) else {
+            return -22;
+        };
+        channels.push(color);
+    }
+    if narf_drivers_leds::multicolor::validate_channels(&channels).is_err() || max_brightness == 0 {
+        return -22;
+    }
+    if led_owned_by_other(owner, name) {
+        return -16; // -EBUSY: another module owns this LED name.
+    }
+    let hw = Arc::new(ModuleMcShim {
+        name: String::from(name),
+        channels,
+        max_brightness,
+        owner,
+        set_channels,
+        cookie,
+    });
+    let Ok(dev) = narf_drivers_leds::register_multicolor_led(hw) else {
+        return -22;
+    };
+    if !record_led_owner(owner, name, dev.clone()) {
+        // Lost a race with another module's registration of the same
+        // name: take back what was just published, unless that
+        // module's LED has already replaced it.
+        if narf_drivers_leds::lookup_multicolor_led(name).is_some_and(|d| Arc::ptr_eq(&d, &dev)) {
+            narf_drivers_leds::unregister_led(name);
+        }
+        return -16;
+    }
     if let Some(trigger_name) = default_trigger {
         narf_drivers_leds::set_led_default_trigger(name, trigger_name);
     }
@@ -1116,6 +1246,123 @@ pub fn unregister_module_leds(owner: u64) {
     };
     for name in names {
         narf_drivers_leds::unregister_led(&name);
+    }
+    // After the LEDs went dark: free the firmware lines they drove.
+    narf_drivers_leds::fw_leds::release_owner(owner);
+}
+
+// ── Firmware LEDs (leds-gpio / leds-pwm) ───────────────────────────
+
+/// `narf_led_fw_*`'s kinds, checked before reaching the table.
+fn fw_kind_ok(kind: u32) -> bool {
+    kind == narf_drivers_leds::fw_leds::KIND_GPIO || kind == narf_drivers_leds::fw_leds::KIND_PWM
+}
+
+/// `narf_led_fw_count`.
+pub fn fw_led_count(kind: u32) -> i32 {
+    if !fw_kind_ok(kind) {
+        return -22;
+    }
+    narf_drivers_leds::fw_leds::count(kind).min(i32::MAX as usize) as i32
+}
+
+/// `narf_led_fw_describe`: the descriptor text.
+pub fn fw_led_describe(kind: u32, index: u32) -> Result<String, i32> {
+    if !fw_kind_ok(kind) {
+        return Err(-22);
+    }
+    narf_drivers_leds::fw_leds::get(kind, index)
+        .map(|led| led.describe())
+        .ok_or(-2)
+}
+
+/// `narf_led_fw_claim` for the calling module.
+pub fn fw_led_claim(kind: u32, index: u32) -> i32 {
+    use narf_drivers_leds::fw_leds::ClaimError;
+    if !fw_kind_ok(kind) {
+        return -22;
+    }
+    let owner = calling_owner();
+    if owner == crate::symbols::KERNEL_MODULE_ID.0 {
+        // An owner-0 claim is never swept on unload.
+        return -13; // -EACCES
+    }
+    match narf_drivers_leds::fw_leds::claim(kind, index, owner) {
+        Ok(()) => 0,
+        Err(ClaimError::NoEntry) => -2,
+        Err(ClaimError::Busy) => -16,
+        Err(ClaimError::Defer) => -517, // -EPROBE_DEFER
+        Err(ClaimError::Invalid) => -22,
+    }
+}
+
+/// `narf_led_fw_release` for the calling module.
+pub fn fw_led_release(kind: u32, index: u32) -> i32 {
+    if !fw_kind_ok(kind) {
+        return -22;
+    }
+    if narf_drivers_leds::fw_leds::release(kind, index, calling_owner()) {
+        0
+    } else {
+        -2
+    }
+}
+
+/// `narf_led_fw_drive` for the calling module.
+pub fn fw_led_drive(kind: u32, index: u32, value: u64) -> i32 {
+    use narf_drivers_leds::fw_leds::DriveError;
+    if !fw_kind_ok(kind) {
+        return -22;
+    }
+    match narf_drivers_leds::fw_leds::drive(kind, index, calling_owner(), value) {
+        Ok(()) => 0,
+        Err(DriveError::NoEntry) => -2,
+        Err(DriveError::NotClaimed) => -1,
+        Err(DriveError::Hardware) => -5,
+    }
+}
+
+// ── Activity counters for trigger modules ────────────────────────────
+
+/// `narf_led_activity` sources. Module triggers that follow system
+/// state (Linux `ledtrig-activity`, `-cpu`, `-input-events`,
+/// `-backlight`) sample these from their `compute` callback; the core
+/// keeps no per-trigger state for them.
+pub mod led_activity_source {
+    /// CPU ids the firmware reported (`cpu_possible_mask` weight).
+    pub const POSSIBLE_CPUS: u32 = 0;
+    /// `1` when CPU `index` is online.
+    pub const CPU_ONLINE: u32 = 1;
+    /// CPU `index`'s accumulated idle ns, iowait included.
+    pub const CPU_IDLE_NS: u32 = 2;
+    /// The monotonic clock, ns.
+    pub const NOW_NS: u32 = 3;
+    /// Moves on every key and pointer event.
+    pub const INPUT_EVENTS: u32 = 4;
+    /// `1` panel backlight lit, `0` at zero, `2` no panel.
+    pub const BACKLIGHT: u32 = 5;
+}
+
+/// Read one activity counter (see [`led_activity_source`]). An
+/// unknown source reads `u64::MAX`.
+pub fn led_activity(source: u32, index: u32) -> u64 {
+    use led_activity_source as src;
+    match source {
+        src::POSSIBLE_CPUS => u64::from(narf_lib::smp::cpu_count()),
+        src::CPU_ONLINE => u64::from(narf_lib::smp::is_online(index)),
+        src::CPU_IDLE_NS => narf_scheduler::cpu_idle_ns(index as usize),
+        src::NOW_NS => narf_time::monotonic_ns(),
+        src::INPUT_EVENTS => {
+            u64::from(narf_input::KEY_PUSH_COUNT.load(core::sync::atomic::Ordering::Relaxed))
+                .wrapping_add(narf_input::pointer_generation())
+        }
+        src::BACKLIGHT => match narf_drivers_backlight::panel_owner() {
+            Some(panel) => {
+                u64::from(narf_drivers_backlight::BacklightDevice::current_brightness(&*panel) > 0)
+            }
+            None => 2,
+        },
+        _ => u64::MAX,
     }
 }
 
@@ -1560,6 +1807,89 @@ fn smoke_kabi_platform_led_register_rules() -> TestResult {
 kernel_test_in!(
     "modules/kabi-platform",
     smoke_kabi_platform_led_register_rules
+);
+
+extern "C" fn test_mc_set(_cookie: u64, _levels: *const u32, _n: usize) {}
+
+/// Multicolor registration checks the channel table, shares the
+/// cross-owner name rule with single-color LEDs, publishes
+/// `multi_index`, and unregisters through the common LED path.
+fn smoke_kabi_platform_multicolor_register_rules() -> TestResult {
+    narf_drivers_leds::__reset_all_for_test();
+    let owner_a = 0xA10u64;
+    let owner_b = 0xB10u64;
+    unregister_module_leds(owner_a);
+    unregister_module_leds(owner_b);
+    let set = test_mc_set as usize;
+    let fail = |msg| {
+        unregister_module_leds(owner_a);
+        unregister_module_leds(owner_b);
+        narf_drivers_leds::__reset_all_for_test();
+        TestResult::Fail(msg)
+    };
+    // Unknown color id, `rgb` as a channel, too many channels.
+    for colors in [&[1u32, 99][..], &[1, 9], &[1; 9]] {
+        if register_module_multicolor_led(owner_a, "test::kabi-mc", colors, 255, set, 1, None)
+            != -22
+        {
+            return fail("a bad channel table must be -EINVAL");
+        }
+    }
+    if register_module_multicolor_led(owner_a, "test::kabi-mc", &[1, 2, 3], 0, set, 1, None) != -22
+    {
+        return fail("max_brightness 0 must be -EINVAL");
+    }
+    if register_module_multicolor_led(owner_a, "test::kabi-mc", &[1, 2, 3], 255, set, 1, None) != 0
+    {
+        return fail("a valid multicolor registration must succeed");
+    }
+    // A single-color LED of another module cannot take the name, and
+    // neither can another module's multicolor LED.
+    let get = test_led_get as usize;
+    if register_module_led(
+        owner_b,
+        "test::kabi-mc",
+        1,
+        test_led_set as usize,
+        get,
+        0,
+        3,
+        None,
+    ) != -16
+        || register_module_multicolor_led(owner_b, "test::kabi-mc", &[1], 255, set, 1, None) != -16
+    {
+        return fail("another module's multicolor LED name must be -EBUSY");
+    }
+    let Some(mc) = narf_drivers_leds::lookup_multicolor_led("test::kabi-mc") else {
+        return fail("the module multicolor LED is not in the multicolor class");
+    };
+    if mc.multi_index() != "red green blue" {
+        return fail("the module's channel colors did not round-trip");
+    }
+    // The owner is a fake id, so the gate refuses: the levels never
+    // reach module text, and the core keeps its own state.
+    narf_drivers_leds::LedDevice::set_brightness(&*mc, 200);
+    if narf_drivers_leds::LedDevice::brightness(&*mc) != 200 {
+        return fail("the class device did not keep its brightness");
+    }
+    if unregister_module_led(owner_a, "test::kabi-mc", true) != 0
+        || narf_drivers_leds::lookup_led_by_name("test::kabi-mc").is_some()
+        || narf_drivers_leds::lookup_multicolor_led("test::kabi-mc").is_some()
+    {
+        return fail("unregister must remove the multicolor LED everywhere");
+    }
+    // The unload backstop removes a multicolor LED too.
+    let _ = register_module_multicolor_led(owner_a, "test::kabi-mc2", &[0, 4], 1, set, 1, None);
+    unregister_module_leds(owner_a);
+    if narf_drivers_leds::multicolor::multicolor_led_count() != 0 {
+        return fail("the unload backstop left a multicolor LED behind");
+    }
+    narf_drivers_leds::__reset_all_for_test();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "modules/kabi-platform",
+    smoke_kabi_platform_multicolor_register_rules
 );
 
 /// Trigger registration round-trips through the LED core: the

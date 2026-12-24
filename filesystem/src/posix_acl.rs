@@ -21,15 +21,13 @@
 //!   [`posix_acl_create`] / [`posix_acl_update_mode`] — the
 //!   mode↔ACL coherence rules.
 //!
+//! Every id here is the mount's (`vfsuid_t`): Linux runs the uids and gids
+//! of an ACL and its inode through `make_vfsuid`/`i_uid_into_vfsuid`, and
+//! NARF's ID-mapped mounts do the same before a filesystem's ids get here
+//! ([`crate::idmap`]).
+//!
 //! What NARF cannot express, stated once here rather than repeated at
 //! every call site:
-//!
-//! LINUX-GAP (idmapped mounts): Linux runs every uid/gid in this file
-//! through `make_vfsuid`/`i_uid_into_vfsuid` so an idmapped mount can
-//! shift ownership per-mount. NARF has no `mnt_idmap`, so every
-//! comparison here is against the raw filesystem id — equivalent to
-//! Linux on a non-idmapped mount (`nop_mnt_idmap`), which is every mount
-//! NARF creates today.
 //!
 //! LINUX-GAP (user namespaces): `posix_acl_valid` additionally requires
 //! `kuid_has_mapping(user_ns, e_uid)`, and `posix_acl_from_xattr` maps

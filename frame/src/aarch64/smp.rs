@@ -405,9 +405,15 @@ pub extern "C" fn _ap_start_rust(logical_id: u64) -> ! {
         narf_arch::halt_forever();
     }
 
-    // 2. Install the EL1 vector table — APs share the BSP's table
-    //    in .text but each CPU writes its own VBAR_EL1 to point at
-    //    it.
+    // 2. Zero TPIDR_EL1 (UNKNOWN at reset) so entry code's
+    //    no-per-CPU-stacks fallback is sound from the first vector,
+    //    then install the EL1 vector table — APs share the BSP's
+    //    table in .text but each CPU writes its own VBAR_EL1.
+    // SAFETY: TPIDR_EL1 is an EL1 software register; zeroing it
+    // before the vector table is live has no architectural effect.
+    unsafe {
+        core::arch::asm!("msr tpidr_el1, xzr", options(nomem, nostack));
+    }
     extern "C" {
         static __narf_vector_table: u8;
     }
@@ -418,9 +424,9 @@ pub extern "C" fn _ap_start_rust(logical_id: u64) -> ! {
     unsafe {
         narf_arch::aarch64::sysreg::write_vbar_el1(vbar);
     }
-    // 2b. This CPU's kernel-stack overflow stack (TPIDR_EL1), before it can
-    //     run a task on a guarded stack.
-    crate::aarch64::trap::init_overflow_stack();
+    // 2b. This CPU's overflow and IRQ stacks (TPIDR_EL1), before it can
+    //     run a task on a guarded stack or unmask IRQs.
+    crate::aarch64::trap::init_percpu_stacks();
 
     // 3. Per-CPU GIC init (v2 or v3): cpu interface + SGI/PPI bank +
     //    timer-PPI enable.

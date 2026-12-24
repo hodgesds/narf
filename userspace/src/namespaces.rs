@@ -38,6 +38,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::time_ns::{TimeNamespace, CLONE_NEWTIME};
+
 // ── Stable namespace identity (NsId) ─────────────────────────────
 //
 // Every namespace flavour (uts/net/ipc/pid/mount/cgroup/user) carries
@@ -176,8 +178,7 @@ pub fn is_init_ns_id(id: NsId) -> bool {
 /// filtering `listns` by type writes the same constant it would pass to
 /// `unshare`, and there is no second numbering to keep in step.
 pub mod ns_type {
-    /// CLONE_NEWTIME. NARF has no time namespace; named so the mask is
-    /// complete and a filter naming it returns nothing rather than erroring.
+    /// CLONE_NEWTIME.
     pub const TIME: u32 = 1 << 7;
     /// CLONE_NEWNS — the mount namespace, which predates the others.
     pub const MNT: u32 = 1 << 17;
@@ -455,6 +456,7 @@ pub fn init_namespaces() {
     // rather than a leak, and the reason Linux's `init_*_ns` are static.
     register_ns(initial_net_ns(), ns_type::NET, 0);
     crate::pid_ns::register_initial();
+    crate::time_ns::register_initial();
     // MNT's initial namespace lives in `narf-filesystem` (it borrows the
     // global mount registry rather than snapshotting it), but it registers
     // through the same hooks.
@@ -468,7 +470,7 @@ pub fn init_namespaces() {
 /// other, and a flavour that allocated without registering would be invisible
 /// to `listns` in a way nothing would notice until someone went looking for
 /// it.
-fn register_ns<T>(ns: &Arc<T>, ns_type: u32, owner_user_ns: NsId)
+pub(crate) fn register_ns<T>(ns: &Arc<T>, ns_type: u32, owner_user_ns: NsId)
 where
     T: narf_filesystem::NsObject + 'static,
 {
@@ -622,6 +624,7 @@ impl_ns_object!(UtsNamespace, ns_type::UTS);
 impl_ns_object!(NetNamespace, ns_type::NET);
 impl_ns_object!(IpcNamespace, ns_type::IPC);
 impl_ns_object!(UserNamespace, ns_type::USER);
+impl_ns_object!(TimeNamespace, ns_type::TIME);
 
 /// Test hook — empty the tree.
 #[doc(hidden)]
@@ -682,6 +685,10 @@ pub enum NsFlavour {
     Mnt,
     Cgroup,
     User,
+    Time,
+    /// `/proc/<pid>/ns/time_for_children`: a second way to a time namespace,
+    /// the one that the task's next child gets. The fd is an ordinary one.
+    TimeForChildren,
 }
 
 impl NsFlavour {
@@ -695,6 +702,8 @@ impl NsFlavour {
             NsFlavour::Mnt => "mnt",
             NsFlavour::Cgroup => "cgroup",
             NsFlavour::User => "user",
+            // `real_ns_name` of `timens_for_children_operations`.
+            NsFlavour::Time | NsFlavour::TimeForChildren => "time",
         }
     }
 
@@ -717,6 +726,7 @@ impl NsFlavour {
             NsFlavour::Mnt => CLONE_NEWNS,
             NsFlavour::Cgroup => CLONE_NEWCGROUP,
             NsFlavour::User => CLONE_NEWUSER,
+            NsFlavour::Time | NsFlavour::TimeForChildren => CLONE_NEWTIME,
         }
     }
 }
@@ -1259,11 +1269,7 @@ pub fn unshare_uts(task: u64) {
 /// Install a fresh per-task net namespace (just `lo`).
 pub fn unshare_net(task: u64) {
     let fresh = NetNamespace::new_with_loopback_in(user_ns_of(task));
-    ensure_net_table();
-    let mut g = NET_BY_TASK.lock();
-    if let Some(map) = g.as_mut() {
-        map.insert(task, fresh);
-    }
+    setns_net(task, fresh);
 }
 
 /// Install a fresh per-task IPC namespace.
@@ -1292,10 +1298,13 @@ pub fn setns_uts(task: u64, ns: Arc<UtsNamespace>) {
 
 pub fn setns_net(task: u64, ns: Arc<NetNamespace>) {
     ensure_net_table();
-    let mut g = NET_BY_TASK.lock();
-    if let Some(map) = g.as_mut() {
-        map.insert(task, ns);
-    }
+    // Dropped after the table's lock is released: the last reference to a
+    // namespace unregisters the devices that go with it.
+    let old = NET_BY_TASK
+        .lock()
+        .as_mut()
+        .and_then(|map| map.insert(task, ns));
+    drop(old);
 }
 
 pub fn setns_ipc(task: u64, ns: Arc<IpcNamespace>) {
@@ -1303,9 +1312,12 @@ pub fn setns_ipc(task: u64, ns: Arc<IpcNamespace>) {
 }
 
 fn setns_initial_net(task: u64) {
-    if let Some(map) = NET_BY_TASK.lock().as_mut() {
-        map.remove(&task);
-    }
+    // Dropped after the table's lock is released, as in `setns_net`.
+    let old = NET_BY_TASK
+        .lock()
+        .as_mut()
+        .and_then(|map| map.remove(&task));
+    drop(old);
 }
 
 fn setns_initial_ipc(task: u64) {
@@ -1320,15 +1332,14 @@ pub fn release_task(task: u64) {
     if let Some(map) = UTS_BY_TASK.lock().as_mut() {
         map.remove(&task);
     }
-    if let Some(map) = NET_BY_TASK.lock().as_mut() {
-        map.remove(&task);
-    }
+    setns_initial_net(task);
     if let Some(map) = ipc_task_shard(task).namespaces.lock().as_mut() {
         map.remove(&task);
     }
+    crate::time_ns::release_task(task);
 }
 
-// ── fork(2)/clone(2) inheritance (UTS / NET / IPC) ────────────────
+// ── fork(2)/clone(2) inheritance (UTS / NET / IPC / time) ─────────
 //
 // Mirrors Linux copy_*ns with no CLONE_NEW* flag: the child SHARES the
 // parent's namespace (an extra Arc ref to the SAME ns), not a fresh
@@ -1346,6 +1357,7 @@ pub fn inherit_into_child(parent: u64, child: u64) {
     if let Some(ns) = ipc_ns_of(parent) {
         setns_ipc(child, ns);
     }
+    crate::time_ns::inherit(parent, child);
 }
 
 // ── User namespace (CLONE_NEWUSER) ───────────────────────────────
@@ -1427,6 +1439,8 @@ pub struct UserNamespace {
     /// The owner's counts in the parent namespace, and the owner's limits when
     /// the namespace was made.
     above: Option<Arc<crate::ucounts::Above>>,
+    /// The keyrings that it keeps for its users.
+    keyrings: crate::keyring::NsKeyrings,
     inner: IrqSafeSpinLock<UserInner>,
 }
 
@@ -1471,6 +1485,7 @@ impl UserNamespace {
             owner_gid: 0,
             parent_could_setfcap: true,
             above: None,
+            keyrings: crate::keyring::NsKeyrings::new(),
             inner: IrqSafeSpinLock::new(UserInner {
                 uid_map: alloc::vec![IdMapEntry {
                     inner_start: 0,
@@ -1527,6 +1542,7 @@ impl UserNamespace {
             owner_gid,
             parent_could_setfcap,
             above: Some(Arc::new(crate::ucounts::Above { owner, limits })),
+            keyrings: crate::keyring::NsKeyrings::new(),
             inner: IrqSafeSpinLock::new(UserInner {
                 setgroups_allowed,
                 ..UserInner::default()
@@ -1554,6 +1570,10 @@ impl UserNamespace {
 
     pub fn is_initial(&self) -> bool {
         self.parent.is_none()
+    }
+
+    pub(crate) fn keyrings(&self) -> &crate::keyring::NsKeyrings {
+        &self.keyrings
     }
 
     pub(crate) fn above(&self) -> Option<&Arc<crate::ucounts::Above>> {
@@ -1621,6 +1641,25 @@ impl UserNamespace {
             }
         }
         OVERFLOW_ID
+    }
+
+    /// The ID mapping of a mount made with this namespace
+    /// (`alloc_mnt_idmap`), for a filesystem mounted from the namespace `fs`,
+    /// or from the initial one. The filesystem's ids are read as ids in this
+    /// namespace: `make_vfsuid` is `from_kuid(fs)`, then `map_id_down`.
+    pub fn mount_idmap(&self, fs: Option<&UserNamespace>) -> Arc<narf_filesystem::idmap::IdMap> {
+        // One after the other: `fs` may be this namespace's parent, and is
+        // never locked together with it.
+        let maps = |ns: &UserNamespace| {
+            let inner = ns.inner.lock();
+            (inner.uid_map.clone(), inner.gid_map.clone())
+        };
+        let (uid, gid) = maps(self);
+        let (fs_uid, fs_gid) = fs.map(maps).unzip();
+        narf_filesystem::idmap::IdMap::new(
+            idmap_ranges(&uid, fs_uid.as_deref()),
+            idmap_ranges(&gid, fs_gid.as_deref()),
+        )
     }
 
     /// Translate a host uid to the id this ns sees, or `None` if the
@@ -1897,6 +1936,36 @@ fn translate_range_to_host(map: &[IdMapEntry], start: u32, count: u32) -> Option
     })
 }
 
+/// Where a mount with the map `mount` shows the ids of a filesystem whose own
+/// namespace has the map `fs`: an id in one is the same id in the other.
+fn idmap_ranges(
+    mount: &[IdMapEntry],
+    fs: Option<&[IdMapEntry]>,
+) -> Vec<narf_filesystem::idmap::IdRange> {
+    // Without a namespace of its own, the filesystem's ids are the kernel's.
+    let identity = [IdMapEntry {
+        inner_start: 0,
+        outer_start: 0,
+        count: u32::MAX,
+    }];
+    let mut ranges = Vec::new();
+    for shown in mount {
+        for stored in fs.unwrap_or(&identity) {
+            let start = shown.inner_start.max(stored.inner_start);
+            let end = |run: &IdMapEntry| run.inner_start.saturating_add(run.count);
+            let end = end(shown).min(end(stored));
+            if start < end {
+                ranges.push(narf_filesystem::idmap::IdRange {
+                    fs: stored.outer_start + (start - stored.inner_start),
+                    mount: shown.outer_start + (start - shown.inner_start),
+                    count: end - start,
+                });
+            }
+        }
+    }
+    ranges
+}
+
 /// `translate` is the parent's `map_id_range_down`.
 fn normalize_idmap(
     entries: &[IdMapEntry],
@@ -1991,6 +2060,7 @@ pub enum HeldNs {
     #[cfg(feature = "cgroup")]
     Cgroup(Arc<narf_filesystem::cgroupfs::CgroupNamespace>),
     User(Arc<UserNamespace>),
+    Time(Arc<TimeNamespace>),
 }
 
 impl HeldNs {
@@ -2004,6 +2074,7 @@ impl HeldNs {
             #[cfg(feature = "cgroup")]
             HeldNs::Cgroup(_) => NsFlavour::Cgroup,
             HeldNs::User(_) => NsFlavour::User,
+            HeldNs::Time(_) => NsFlavour::Time,
         }
     }
     pub fn id(&self) -> NsId {
@@ -2016,6 +2087,7 @@ impl HeldNs {
             #[cfg(feature = "cgroup")]
             HeldNs::Cgroup(n) => n.id(),
             HeldNs::User(n) => n.id(),
+            HeldNs::Time(n) => n.id(),
         }
     }
 }
@@ -2139,6 +2211,7 @@ pub fn owner_user_ns_of(held: &HeldNs) -> Option<Arc<UserNamespace>> {
         #[cfg(feature = "cgroup")]
         HeldNs::Cgroup(n) => Some(owner_by_ns_id(n.owner().map(|o| o.ns_id()))),
         HeldNs::User(n) => n.parent().cloned(),
+        HeldNs::Time(n) => Some(n.owner_user_ns()),
     }
 }
 
@@ -2167,6 +2240,7 @@ pub fn held_from_ns_object(
         t if t == ns_type::NET => any.downcast::<NetNamespace>().ok().map(HeldNs::Net),
         t if t == ns_type::IPC => any.downcast::<IpcNamespace>().ok().map(HeldNs::Ipc),
         t if t == ns_type::USER => any.downcast::<UserNamespace>().ok().map(HeldNs::User),
+        t if t == ns_type::TIME => any.downcast::<TimeNamespace>().ok().map(HeldNs::Time),
         t if t == ns_type::PID => any
             .downcast::<crate::pid_ns::PidNamespace>()
             .ok()
@@ -2197,6 +2271,7 @@ pub fn task_is_in_namespace(task: u64, held: &HeldNs) -> bool {
         NsFlavour::Ipc => current_ipc_ns(task).map_or(init_ns_id::IPC, |n| n.id()),
         NsFlavour::Pid => crate::pid_ns::ns_of(task).map_or(init_ns_id::PID, |n| n.id()),
         NsFlavour::User => current_user_ns(task).id(),
+        NsFlavour::Time | NsFlavour::TimeForChildren => crate::time_ns::ns_of(task).id(),
         NsFlavour::Mnt | NsFlavour::Cgroup => {
             // Both live in `narf-filesystem` and are bridged by the
             // handlers layer, which owns the per-task tables for them.
@@ -2225,6 +2300,8 @@ pub fn ns_fd_for(task: u64, flavour: NsFlavour) -> Option<Arc<NsFd>> {
             crate::pid_ns::ns_of(task).unwrap_or_else(|| crate::pid_ns::initial_pid_ns().clone()),
         ),
         NsFlavour::User => HeldNs::User(current_user_ns(task)),
+        NsFlavour::Time => HeldNs::Time(crate::time_ns::ns_of(task)),
+        NsFlavour::TimeForChildren => HeldNs::Time(crate::time_ns::ns_for_children_of(task)),
         // Mount and cgroup namespace ownership spans the handlers/filesystem
         // layers; the handlers' namespace_fd_for_task bridge mints those.
         NsFlavour::Mnt | NsFlavour::Cgroup => return None,
@@ -2279,6 +2356,10 @@ pub fn install_held_ns(caller: u64, outer_pid: u64, held: &HeldNs, nstype: u64) 
             // (install_mount_namespace); the caller handles it.
             return false;
         }
+        HeldNs::Time(_) => {
+            // `time_ns::join` can fail; the caller handles it too.
+            return false;
+        }
         #[cfg(feature = "cgroup")]
         HeldNs::Cgroup(n) => {
             narf_filesystem::cgroupfs::install_cgroup_namespace(outer_pid, n.clone());
@@ -2292,12 +2373,210 @@ pub fn install_held_ns(caller: u64, outer_pid: u64, held: &HeldNs, nstype: u64) 
 #[doc(hidden)]
 pub fn __test_reset_all() {
     *UTS_BY_TASK.lock() = None;
-    *NET_BY_TASK.lock() = None;
+    let nets = NET_BY_TASK.lock().take();
+    drop(nets);
     for shard in &IPC_BY_TASK {
         *shard.namespaces.lock() = None;
     }
+    crate::time_ns::__test_reset();
     crate::cred::update_all(|cred| cred.user_ns = None);
     *GLOBAL_UTS.lock() = None;
     *GLOBAL_IPC.lock() = None;
     *GLOBAL_USER.lock() = None;
+}
+
+/// Namespace ucount limit domains (#4120; Linux kernel/ucount.c +
+/// kernel/sysctl.c `max_*_namespaces`): each namespace type has a
+/// per-real-uid count and a `max_*_namespaces` sysctl. Linux
+/// defaults are large (INT_MAX for most, derived from the user
+/// namespace nesting rules); writing 0 disables creation for
+/// unprivileged users, and the count check is `count >= max` at
+/// creation time in the creating user namespace's ucount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamespaceKind {
+    User,
+    Pid,
+    Net,
+    Uts,
+    Ipc,
+    Mnt,
+    Cgroup,
+    Time,
+}
+
+pub const NAMESPACE_KINDS: &[NamespaceKind] = &[
+    NamespaceKind::User,
+    NamespaceKind::Pid,
+    NamespaceKind::Net,
+    NamespaceKind::Uts,
+    NamespaceKind::Ipc,
+    NamespaceKind::Mnt,
+    NamespaceKind::Cgroup,
+    NamespaceKind::Time,
+];
+
+/// `/proc/sys/user/max_<kind>_namespaces` sysctl name per kind.
+pub const fn namespace_max_sysctl_name(kind: NamespaceKind) -> &'static str {
+    match kind {
+        NamespaceKind::User => "max_user_namespaces",
+        NamespaceKind::Pid => "max_pid_namespaces",
+        NamespaceKind::Net => "max_net_namespaces",
+        NamespaceKind::Uts => "max_uts_namespaces",
+        NamespaceKind::Ipc => "max_ipc_namespaces",
+        NamespaceKind::Mnt => "max_mnt_namespaces",
+        NamespaceKind::Cgroup => "max_cgroup_namespaces",
+        NamespaceKind::Time => "max_time_namespaces",
+    }
+}
+
+/// CLONE_NEW* flag per kind (linux/sched.h).
+pub const fn namespace_clone_flag(kind: NamespaceKind) -> u64 {
+    match kind {
+        NamespaceKind::User => 0x1000_0000,
+        NamespaceKind::Pid => 0x2000_0000,
+        NamespaceKind::Net => 0x4000_0000,
+        NamespaceKind::Uts => 0x0400_0000,
+        NamespaceKind::Ipc => 0x0800_0000,
+        NamespaceKind::Mnt => 0x0002_0000,
+        NamespaceKind::Cgroup => 0x0200_0000,
+        NamespaceKind::Time => 0x0000_0080,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UcountVerdict {
+    Admit,
+    /// Count at limit: `-ENOSPC` in Linux `inc_ucount`.
+    RefuseAtLimit,
+    /// Limit is 0: creation disabled for this uid.
+    RefuseDisabled,
+}
+
+pub fn ucount_creation_verdict(
+    _kind: NamespaceKind,
+    current_count: u64,
+    max: u64,
+    privileged: bool,
+) -> UcountVerdict {
+    if max == 0 && !privileged {
+        return UcountVerdict::RefuseDisabled;
+    }
+    if current_count >= max && !privileged {
+        return UcountVerdict::RefuseAtLimit;
+    }
+    UcountVerdict::Admit
+}
+
+/// Sysctl write domain: 0..=INT_MAX, root-only. A non-container
+/// build publishes 0 read-only (namespaces unavailable); a container
+/// build publishes INT_MAX writable. Publishing 0 in a container
+/// build would claim namespaces are disabled, so the published
+/// default is decided here, once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaxNamespacesSysctl {
+    pub value: u64,
+    pub writable: bool,
+}
+
+pub const fn max_namespaces_default(container_build: bool) -> MaxNamespacesSysctl {
+    if container_build {
+        MaxNamespacesSysctl {
+            value: i32::MAX as u64,
+            writable: true,
+        }
+    } else {
+        MaxNamespacesSysctl {
+            value: 0,
+            writable: false,
+        }
+    }
+}
+
+pub fn max_namespaces_write_verdict(
+    sysctl: MaxNamespacesSysctl,
+    new_value: i64,
+    is_root: bool,
+) -> Option<u64> {
+    if !sysctl.writable || !is_root {
+        return None;
+    }
+    if (0..=i64::from(i32::MAX)).contains(&new_value) {
+        Some(new_value as u64)
+    } else {
+        None
+    }
+}
+
+/// User-namespace nesting depth limit (Linux `USERNS_MAX_DEPTH`):
+/// creation beyond depth 32 is refused `-EUSERS`.
+pub const USERNS_MAX_DEPTH: u32 = 32;
+
+pub const fn userns_depth_admissible(parent_depth: u32) -> bool {
+    parent_depth < USERNS_MAX_DEPTH
+}
+
+#[cfg(test)]
+mod wave3_ns_ucount_tests {
+    use super::*;
+
+    #[test]
+    fn sysctl_names_and_flags() {
+        assert_eq!(
+            namespace_max_sysctl_name(NamespaceKind::User),
+            "max_user_namespaces"
+        );
+        assert_eq!(
+            namespace_max_sysctl_name(NamespaceKind::Time),
+            "max_time_namespaces"
+        );
+        assert_eq!(namespace_clone_flag(NamespaceKind::User), 0x1000_0000);
+        assert_eq!(namespace_clone_flag(NamespaceKind::Time), 0x80);
+        assert_eq!(NAMESPACE_KINDS.len(), 8);
+    }
+
+    #[test]
+    fn creation_matrix() {
+        assert_eq!(
+            ucount_creation_verdict(NamespaceKind::Net, 5, 10, false),
+            UcountVerdict::Admit
+        );
+        assert_eq!(
+            ucount_creation_verdict(NamespaceKind::Net, 10, 10, false),
+            UcountVerdict::RefuseAtLimit
+        );
+        assert_eq!(
+            ucount_creation_verdict(NamespaceKind::User, 0, 0, false),
+            UcountVerdict::RefuseDisabled
+        );
+        assert_eq!(
+            ucount_creation_verdict(NamespaceKind::User, 0, 0, true),
+            UcountVerdict::Admit
+        );
+        assert_eq!(
+            ucount_creation_verdict(NamespaceKind::Time, 0, i32::MAX as u64, true),
+            UcountVerdict::Admit
+        );
+    }
+
+    #[test]
+    fn sysctl_defaults_and_writes() {
+        let container = max_namespaces_default(true);
+        assert!(container.writable);
+        assert_eq!(container.value, i32::MAX as u64);
+        let plain = max_namespaces_default(false);
+        assert!(!plain.writable);
+        assert_eq!(
+            max_namespaces_write_verdict(container, 100, true),
+            Some(100)
+        );
+        assert_eq!(max_namespaces_write_verdict(container, 100, false), None);
+        assert_eq!(max_namespaces_write_verdict(container, -1, true), None);
+        assert_eq!(max_namespaces_write_verdict(plain, 100, true), None);
+    }
+
+    #[test]
+    fn depth_limit() {
+        assert!(userns_depth_admissible(31));
+        assert!(!userns_depth_admissible(32));
+    }
 }

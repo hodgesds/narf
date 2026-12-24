@@ -48,12 +48,13 @@
 //! `round_rate` is the parent's current rate.
 //!
 //! What this slice does not do, by design / unresolved:
-//! - The nested AUX interrupt controller Linux hangs off
-//!   the same node (`AUX_IRQ` status demultiplexed to
-//!   per-peripheral lines). [`AuxClkProvider::irq_status`]
-//!   exposes the raw status word for that slice; the
-//!   mini-UART/SPI1/SPI2 IRQ lines stay shared until it
-//!   lands, exactly as they were for #3835.
+//! - The nested AUX interrupt controller is not this
+//!   provider: it lives in `interrupts`
+//!   (`bcm2835_aux_intc`, the dedicated
+//!   `brcm,bcm2835-aux-intc` node) and demultiplexes
+//!   `AUX_IRQ` to per-peripheral lines.
+//!   [`AuxClkProvider::irq_status`] still exposes the
+//!   raw status word for diagnostics.
 //! - Pin muxing for the AUX pins (pinctrl/GPIO slice).
 //! - Hardware validation. No Pi is attached to this
 //!   lane; validation is fixture-only (register model +

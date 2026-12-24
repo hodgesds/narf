@@ -197,6 +197,7 @@ fn test_permission_for(channel: u8) -> crate::mt7921::association::TxPermission 
                 max_bandwidth_mhz: 20,
                 max_power_dbm: 17,
                 flags: narf_wireless::reg::RegFlags::empty(),
+                dfs_cac_ms: 0,
             }],
         },
         channel,
@@ -3584,6 +3585,15 @@ fn mt76_eapol_rx_requires_native_peer_and_declared_pdu() -> TestResult {
     if join::peer_eapol(&padded, own, ap, 6, false) != Some(&pdu[..]) {
         return TestResult::Fail("EAPOL link padding entered the MIC/length extent");
     }
+    // An EAP packet (type 0) passes too, for WPS enrollment (#2986). The
+    // RSNA supplicant ignores it, as wpa_supplicant does.
+    let mut eap = valid.clone();
+    eap[57] = 0;
+    let mut eap_pdu = pdu.clone();
+    eap_pdu[1] = 0;
+    if join::peer_eapol(&eap, own, ap, 6, false) != Some(&eap_pdu[..]) {
+        return TestResult::Fail("native authenticator EAP packet rejected");
+    }
     for (offset, value) in [
         (3, 0),
         (7, 2),
@@ -3596,7 +3606,9 @@ fn mt76_eapol_rx_requires_native_peer_and_declared_pdu() -> TestResult {
         (40, 4),
         (46, 1),
         (54, 8),
-        (57, 0),
+        (57, 1),
+        (57, 2),
+        (57, 4),
         (58, 0xff),
     ] {
         let mut bad = valid.clone();
@@ -3838,6 +3850,7 @@ fn mt76_tx_policy_requires_full_channel_and_keeps_open_tx_unprotected() -> TestR
         max_bandwidth_mhz: 20,
         max_power_dbm: 17,
         flags: narf_wireless::reg::RegFlags::empty(),
+        dfs_cac_ms: 0,
     };
     let mut domain = narf_wireless::reg::RegulatoryDomain {
         country_code: *b"US",
@@ -3895,6 +3908,7 @@ fn mt76_world_country_keeps_regulatory_channel_bounds() -> TestResult {
             max_bandwidth_mhz: 40,
             max_power_dbm: 20,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     };
     if TxPermission::from_domain(&domain, 6).is_none_or(|p| p.country != *b"00")
@@ -4743,6 +4757,7 @@ fn mt76_dual_band_scan_encodes_extension_and_rejects_6ghz_aliases() -> TestResul
             max_bandwidth_mhz: 20,
             max_power_dbm: 17,
             flags: narf_wireless::reg::RegFlags::DFS,
+            dfs_cac_ms: 0,
         }],
     };
     if crate::mt7921::association::TxPermission::from_domain(&dfs, 52).is_some() {

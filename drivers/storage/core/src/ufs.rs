@@ -19,10 +19,12 @@
 //! ## What this module is
 //!
 //! Register layout + transfer-descriptor + UPIU codecs for the
-//! UFSHCI 3.0 host controller. Live MMIO bring-up + DMA submission
-//! lands on top of these wire-format codecs once the platform glue
-//! (clock control + LVDS PHY init) is wired; this codec layer is
-//! the bytes-on-the-wire half.
+//! UFSHCI 3.0 host controller, plus the bring-up sequence planner
+//! (CAP/VER decode and the ordered register program). The live
+//! driver that executes it — probe/platform glue, UTRL/UTMRL DMA
+//! submission, SCSI UPIU data path, LUN block publication — is
+//! `ufshci_driver` (#938); this layer is the bytes-on-the-wire
+//! half and the order they must be written in.
 //!
 //! Memory model:
 //!
@@ -471,5 +473,479 @@ impl PrdtEntry {
             data_addr: ((hi as u64) << 32) | (lo as u64),
             byte_count: bc0 + 1,
         }
+    }
+}
+
+// ── Host bring-up planner (#938) ─────────────────────────────────
+//
+// The ordered register program between "BAR mapped" and "transfer
+// list running", as data: a live driver executes the steps against
+// MMIO, a fixture asserts the order. Sequence follows UFSHCI 3.0
+// §7.1 (host controller initialization) as Linux `ufshcd` performs
+// it: HCE enable, wait for the list/UIC ready bits, DME_LINKSTARTUP,
+// then program the list bases and set the run/stop bits. The list
+// bases are programmed only after link startup so a failed link
+// never leaves DMA pointers armed in a half-initialised controller.
+
+/// CAP register fields (§5.2.1).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    /// Transfer-request slots: NUTRS (bits 4:0) + 1, so 1..=32.
+    pub transfer_slots: u8,
+    /// Raw NUTMRS field (bits 17:16); the slot-count encoding is
+    /// left raw rather than guessed.
+    pub task_mgmt_slots_field: u8,
+    /// AUTOH8 (bit 23): auto-hibernate supported.
+    pub auto_hibernate: bool,
+    /// 64AS (bit 24): 64-bit addressing supported.
+    pub addr64: bool,
+    /// OODDS (bit 25): out-of-order data delivery supported.
+    pub out_of_order: bool,
+    /// LSDBS (bit 27): large segment descriptor supported.
+    pub large_segment: bool,
+    /// HSS (bit 28): high-speed series supported.
+    pub high_speed_series: bool,
+}
+
+impl Capabilities {
+    pub fn decode(cap: u32) -> Self {
+        Self {
+            transfer_slots: ((cap & 0x1f) as u8) + 1,
+            task_mgmt_slots_field: ((cap >> 16) & 0x3) as u8,
+            auto_hibernate: cap & (1 << 23) != 0,
+            addr64: cap & (1 << 24) != 0,
+            out_of_order: cap & (1 << 25) != 0,
+            large_segment: cap & (1 << 27) != 0,
+            high_speed_series: cap & (1 << 28) != 0,
+        }
+    }
+}
+
+/// VER register (§5.2.2): major in bits 15:8, minor in bits 7:4,
+/// suffix in bits 3:0 (e.g. 0x0310 is UFSHCI 3.1).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Version {
+    pub major: u8,
+    pub minor: u8,
+    pub suffix: u8,
+}
+
+impl Version {
+    pub fn decode(ver: u32) -> Self {
+        Self {
+            major: (ver >> 8) as u8,
+            minor: ((ver >> 4) & 0xf) as u8,
+            suffix: (ver & 0xf) as u8,
+        }
+    }
+}
+
+/// UIC command codes written to UICCMD (§5.6).
+pub mod uic {
+    pub const DME_GET: u32 = 0x01;
+    pub const DME_SET: u32 = 0x02;
+    pub const DME_PEER_GET: u32 = 0x03;
+    pub const DME_PEER_SET: u32 = 0x04;
+    pub const DME_POWERON: u32 = 0x10;
+    pub const DME_POWEROFF: u32 = 0x11;
+    pub const DME_ENABLE: u32 = 0x12;
+    pub const DME_RESET: u32 = 0x14;
+    pub const DME_ENDPOINTRESET: u32 = 0x15;
+    pub const DME_LINKSTARTUP: u32 = 0x16;
+    pub const DME_HIBERNATE_ENTER: u32 = 0x17;
+    pub const DME_HIBERNATE_EXIT: u32 = 0x18;
+}
+
+/// Interrupt bits a bring-up enables: transfer/task completion,
+/// UIC events, and every fatal-error source. Error bits are enabled
+/// from the start so a bring-up failure is reported, not polled for.
+pub const IE_BRINGUP: u32 = is::UTP_TRANSFER_REQ_COMPL
+    | is::UIC_ERROR
+    | is::UIC_POWER_MODE
+    | is::UIC_HIBERNATE_EXIT
+    | is::UIC_HIBERNATE_ENTER
+    | is::UIC_LINK_LOST
+    | is::UIC_LINK_STARTUP
+    | is::UTP_TASK_REQ_COMPL
+    | is::UIC_COMMAND_COMPL
+    | is::DEVICE_FATAL_ERROR
+    | is::CONTROLLER_FATAL_ERROR
+    | is::SYSTEM_BUS_FATAL_ERROR;
+
+/// One step of the bring-up program. `Wait*` steps poll until every
+/// mask bit reads 1 (the executor owns the timeout; a timeout is a
+/// bring-up failure, never a reason to continue to the next step).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BringupStep {
+    Write { reg: usize, value: u32 },
+    WaitHcs { mask: u32 },
+    WaitIs { mask: u32 },
+    UicCommand { code: u32 },
+}
+
+/// A validated bring-up plan: capabilities plus the two DMA list
+/// bases. Construction refuses misaligned bases (UTRLBA/UTMRLBA
+/// require 1 KiB alignment, §5.2) and a 32-bit-only controller
+/// handed a base above 4 GiB.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BringupPlan {
+    pub caps: Capabilities,
+    pub utrl_phys: u64,
+    pub utmrl_phys: u64,
+}
+
+impl BringupPlan {
+    pub fn new(cap: u32, utrl_phys: u64, utmrl_phys: u64) -> Option<Self> {
+        let caps = Capabilities::decode(cap);
+        for base in [utrl_phys, utmrl_phys] {
+            if base == 0 || base & 0x3ff != 0 {
+                return None;
+            }
+            if !caps.addr64 && base > u64::from(u32::MAX) {
+                return None;
+            }
+        }
+        Some(Self {
+            caps,
+            utrl_phys,
+            utmrl_phys,
+        })
+    }
+
+    /// The ordered program. List bases are programmed after link
+    /// startup; run/stop bits are set last, transfer list first.
+    pub fn steps(&self) -> [BringupStep; 14] {
+        use BringupStep::{UicCommand, WaitHcs, WaitIs, Write};
+        [
+            // HCE 0 -> 1 is the controller reset/enable edge.
+            Write {
+                reg: regs::HCE,
+                value: 0,
+            },
+            Write {
+                reg: regs::HCE,
+                value: 1,
+            },
+            WaitHcs {
+                mask: hcs::UTRLRDY | hcs::UTMRLRDY | hcs::UCRDY,
+            },
+            // Clear any latched interrupt state before enabling.
+            Write {
+                reg: regs::IS,
+                value: u32::MAX,
+            },
+            UicCommand {
+                code: uic::DME_LINKSTARTUP,
+            },
+            WaitIs {
+                mask: is::UIC_LINK_STARTUP,
+            },
+            Write {
+                reg: regs::UTRLBA,
+                value: self.utrl_phys as u32,
+            },
+            Write {
+                reg: regs::UTRLBAU,
+                value: (self.utrl_phys >> 32) as u32,
+            },
+            Write {
+                reg: regs::UTMRLBA,
+                value: self.utmrl_phys as u32,
+            },
+            Write {
+                reg: regs::UTMRLBAU,
+                value: (self.utmrl_phys >> 32) as u32,
+            },
+            // Doorbell registers start cleared: no slot is rung
+            // until a descriptor is actually built.
+            Write {
+                reg: regs::UTRLDBR,
+                value: 0,
+            },
+            Write {
+                reg: regs::IE,
+                value: IE_BRINGUP,
+            },
+            Write {
+                reg: regs::UTRLRSR,
+                value: 1,
+            },
+            Write {
+                reg: regs::UTMRLRSR,
+                value: 1,
+            },
+        ]
+    }
+
+    /// Doorbell mask for one transfer slot, or `None` when the slot
+    /// is outside the controller's advertised slot count. Ringing
+    /// an unadvertised slot is a host bug, not a device error.
+    pub fn doorbell_mask(&self, slot: u8) -> Option<u32> {
+        if slot < self.caps.transfer_slots {
+            Some(1u32 << slot)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod bringup_tests {
+    use super::*;
+
+    #[test]
+    fn cap_and_version_decode() {
+        // 32 slots, NUTMRS=1, AUTOH8 + 64AS + HSS.
+        let cap = 31 | (1 << 16) | (1 << 23) | (1 << 24) | (1 << 28);
+        let caps = Capabilities::decode(cap);
+        assert_eq!(caps.transfer_slots, 32);
+        assert_eq!(caps.task_mgmt_slots_field, 1);
+        assert!(caps.auto_hibernate && caps.addr64 && caps.high_speed_series);
+        assert!(!caps.out_of_order && !caps.large_segment);
+        assert_eq!(
+            Version::decode(0x0310),
+            Version {
+                major: 3,
+                minor: 1,
+                suffix: 0
+            }
+        );
+        assert_eq!(Version::decode(0x0200).major, 2);
+    }
+
+    #[test]
+    fn plan_refuses_bad_bases() {
+        let cap64 = 7 | (1 << 24);
+        assert!(BringupPlan::new(cap64, 0x10_0000, 0x20_0000).is_some());
+        assert!(BringupPlan::new(cap64, 0, 0x20_0000).is_none());
+        assert!(BringupPlan::new(cap64, 0x10_0404, 0x20_0000).is_none());
+        // Above 4 GiB needs 64AS.
+        assert!(BringupPlan::new(7, 0x1_0000_0000, 0x20_0000).is_none());
+        assert!(BringupPlan::new(cap64, 0x1_0000_0000, 0x20_0000).is_some());
+    }
+
+    #[test]
+    fn steps_are_ordered_link_before_lists_before_run() {
+        let plan = BringupPlan::new(7 | (1 << 24), 0x1_2340_0000, 0x5678_0000).expect("plan");
+        let steps = plan.steps();
+        assert_eq!(
+            steps[0],
+            BringupStep::Write {
+                reg: regs::HCE,
+                value: 0
+            }
+        );
+        assert_eq!(
+            steps[1],
+            BringupStep::Write {
+                reg: regs::HCE,
+                value: 1
+            }
+        );
+        let pos = |want: BringupStep| steps.iter().position(|s| *s == want).expect("step");
+        let link = pos(BringupStep::UicCommand {
+            code: uic::DME_LINKSTARTUP,
+        });
+        let base = pos(BringupStep::Write {
+            reg: regs::UTRLBA,
+            value: 0x2340_0000,
+        });
+        let base_hi = pos(BringupStep::Write {
+            reg: regs::UTRLBAU,
+            value: 1,
+        });
+        let run = pos(BringupStep::Write {
+            reg: regs::UTRLRSR,
+            value: 1,
+        });
+        assert!(link < base && base < base_hi && base_hi < run);
+        assert_eq!(
+            steps[13],
+            BringupStep::Write {
+                reg: regs::UTMRLRSR,
+                value: 1
+            }
+        );
+    }
+
+    #[test]
+    fn doorbell_mask_is_bounded_by_slots() {
+        let plan = BringupPlan::new(7, 0x10_0000, 0x20_0000).expect("plan");
+        assert_eq!(plan.caps.transfer_slots, 8);
+        assert_eq!(plan.doorbell_mask(0), Some(1));
+        assert_eq!(plan.doorbell_mask(7), Some(0x80));
+        assert_eq!(plan.doorbell_mask(8), None);
+    }
+}
+
+// ── Query-request UPIU (JESD220 §10.8) ───────────────────────────
+
+/// Query opcodes (byte 12 of a Query Request UPIU).
+pub mod query_opcode {
+    pub const NOP: u8 = 0x00;
+    pub const READ_DESCRIPTOR: u8 = 0x01;
+    pub const WRITE_DESCRIPTOR: u8 = 0x02;
+    pub const READ_ATTRIBUTE: u8 = 0x03;
+    pub const WRITE_ATTRIBUTE: u8 = 0x04;
+    pub const READ_FLAG: u8 = 0x05;
+    pub const SET_FLAG: u8 = 0x06;
+    pub const CLEAR_FLAG: u8 = 0x07;
+    pub const TOGGLE_FLAG: u8 = 0x08;
+}
+
+/// Descriptor IDs for READ_DESCRIPTOR (JESD220 descriptor table).
+pub mod descriptor_id {
+    pub const DEVICE: u8 = 0x00;
+    pub const CONFIGURATION: u8 = 0x01;
+    pub const UNIT: u8 = 0x02;
+    pub const INTERCONNECT: u8 = 0x04;
+    pub const STRING: u8 = 0x05;
+    pub const GEOMETRY: u8 = 0x07;
+    pub const POWER: u8 = 0x08;
+    pub const DEVICE_HEALTH: u8 = 0x09;
+}
+
+/// Query function byte: standard read (0x01) vs write (0x81).
+pub const QUERY_FUNCTION_READ: u8 = 0x01;
+pub const QUERY_FUNCTION_WRITE: u8 = 0x81;
+
+/// Build a 32-byte Query Request UPIU: header (kind QueryRequest,
+/// query function from the opcode's direction), then opcode /
+/// descriptor-or-attribute id / index / selector, reserved bytes,
+/// and the big-endian length-or-value field at bytes 18..20 for
+/// descriptor reads (value at 16..20 for attribute writes).
+pub fn build_query_upiu(
+    task_tag: u8,
+    opcode: u8,
+    id: u8,
+    index: u8,
+    selector: u8,
+    length_or_value: u32,
+) -> [u8; 32] {
+    let write = matches!(
+        opcode,
+        query_opcode::WRITE_DESCRIPTOR
+            | query_opcode::WRITE_ATTRIBUTE
+            | query_opcode::SET_FLAG
+            | query_opcode::CLEAR_FLAG
+            | query_opcode::TOGGLE_FLAG
+    );
+    let hdr = UpiuHeader {
+        kind: UpiuType::QueryRequest,
+        flags: 0,
+        lun: 0,
+        task_tag,
+        iid_cmd_set_type: 0,
+        query_function: if write {
+            QUERY_FUNCTION_WRITE
+        } else {
+            QUERY_FUNCTION_READ
+        },
+        response: 0,
+        status: 0,
+        total_ehs_length: 0,
+        device_information: 0,
+        data_segment_length: 0,
+    };
+    let mut buf = [0u8; 32];
+    buf[..12].copy_from_slice(&hdr.pack());
+    buf[12] = opcode;
+    buf[13] = id;
+    buf[14] = index;
+    buf[15] = selector;
+    buf[16..20].copy_from_slice(&length_or_value.to_be_bytes());
+    buf
+}
+
+#[cfg(test)]
+mod query_upiu_tests {
+    use super::*;
+
+    #[test]
+    fn query_upiu_layout_and_direction() {
+        let read = build_query_upiu(
+            7,
+            query_opcode::READ_DESCRIPTOR,
+            descriptor_id::UNIT,
+            2,
+            0,
+            0x23,
+        );
+        assert_eq!(read[0], UpiuType::QueryRequest as u8);
+        assert_eq!(read[3], 7);
+        assert_eq!(read[5], QUERY_FUNCTION_READ);
+        assert_eq!(&read[12..16], &[0x01, 0x02, 0x02, 0x00]);
+        assert_eq!(&read[16..20], &0x23u32.to_be_bytes());
+
+        let set = build_query_upiu(8, query_opcode::SET_FLAG, 0x02, 0, 0, 0);
+        assert_eq!(set[5], QUERY_FUNCTION_WRITE);
+        assert_eq!(set[12], query_opcode::SET_FLAG);
+    }
+}
+
+// ── Descriptor header parse (JESD220 descriptors) ────────────────
+
+/// Every UFS descriptor starts with length + descriptor ID bytes.
+/// The length is the descriptor's total size; a reply shorter
+/// than its own length field is truncated and must not be parsed
+/// as if complete.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DescriptorHeader {
+    pub length: u8,
+    pub id: u8,
+}
+
+pub fn parse_descriptor_header(buf: &[u8], want_id: u8) -> Option<DescriptorHeader> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let header = DescriptorHeader {
+        length: buf[0],
+        id: buf[1],
+    };
+    if header.id != want_id || (header.length as usize) < 2 || buf.len() < header.length as usize {
+        return None;
+    }
+    Some(header)
+}
+
+/// Whether `id` is a descriptor ID this codec knows; unknown IDs
+/// are refused at enumeration instead of misparsed.
+pub fn descriptor_id_known(id: u8) -> bool {
+    matches!(
+        id,
+        descriptor_id::DEVICE
+            | descriptor_id::CONFIGURATION
+            | descriptor_id::UNIT
+            | descriptor_id::INTERCONNECT
+            | descriptor_id::STRING
+            | descriptor_id::GEOMETRY
+            | descriptor_id::POWER
+            | descriptor_id::DEVICE_HEALTH
+    )
+}
+
+#[cfg(test)]
+mod ufs_descriptor_header_tests {
+    use super::*;
+
+    #[test]
+    fn descriptor_header_bounds_and_id() {
+        let unit = [0x23u8, descriptor_id::UNIT, 0, 0];
+        // Declared length exceeds the buffer: truncated reply.
+        assert_eq!(parse_descriptor_header(&unit, descriptor_id::UNIT), None);
+        let mut full = [0u8; 0x23];
+        full[0] = 0x23;
+        full[1] = descriptor_id::UNIT;
+        assert_eq!(
+            parse_descriptor_header(&full, descriptor_id::UNIT),
+            Some(DescriptorHeader {
+                length: 0x23,
+                id: descriptor_id::UNIT
+            })
+        );
+        assert_eq!(parse_descriptor_header(&full, descriptor_id::DEVICE), None);
+        assert!(descriptor_id_known(descriptor_id::GEOMETRY));
+        assert!(!descriptor_id_known(0x03));
     }
 }

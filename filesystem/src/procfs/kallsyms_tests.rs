@@ -113,6 +113,8 @@ struct Line<'a> {
     addr: u64,
     kind: u8,
     name: &'a str,
+    /// `Some(module)` for a module line (`name\t[module]`, #4161).
+    module: Option<&'a str>,
 }
 
 /// Parse one `%px %c %s` line (without its newline) strictly.
@@ -131,14 +133,25 @@ fn parse_line(line: &[u8]) -> Result<Line<'_>, &'static str> {
     if !b[17].is_ascii_alphabetic() {
         return Err("type is not an nm letter");
     }
-    let name = &line[19..];
-    if name.len() > ksyms::MAX_NAME || name.contains('\t') {
-        return Err("name too long, or carries a module tab");
+    let rest = &line[19..];
+    let (name, module) = match rest.split_once('\t') {
+        Some((name, suffix)) => {
+            let module = suffix
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .ok_or("module suffix is not [module]")?;
+            (name, Some(module))
+        }
+        None => (rest, None),
+    };
+    if name.len() > ksyms::MAX_NAME {
+        return Err("name too long");
     }
     Ok(Line {
         addr: u64::from_str_radix(&line[..16], 16).map_err(|_| "bad hex")?,
         kind: b[17],
         name,
+        module,
     })
 }
 
@@ -185,7 +198,7 @@ fn for_each_line(
             rest = &rest[i + 1..];
         }
         carry.extend_from_slice(rest);
-        if carry.len() > 16 + 3 + ksyms::MAX_NAME {
+        if carry.len() > 16 + 3 + ksyms::MAX_NAME + 128 {
             return Err("a /proc/kallsyms line is longer than the format allows");
         }
     }
@@ -240,7 +253,14 @@ fn smoke_proc_kallsyms_format_order_and_addresses() -> TestResult {
         let mut kinds = [false; 4]; // text, data, rodata, bss
         let (mut text, mut stext, mut etext, mut edata) = (None, None, None, None);
         let mut probe_line = None;
+        let mut kernel_lines = 0usize;
         let n = for_each_line(&*open()?, |l| {
+            if l.module.is_some() {
+                // Module phase follows the kernel table (#4161);
+                // its addresses are the modules' own.
+                return Ok(());
+            }
+            kernel_lines += 1;
             if l.addr < prev {
                 return Err("/proc/kallsyms is not sorted by address");
             }
@@ -267,7 +287,7 @@ fn smoke_proc_kallsyms_format_order_and_addresses() -> TestResult {
             Ok(())
         })?;
 
-        if n != t.len() || n == 0 {
+        if kernel_lines != t.len() || n < kernel_lines || n == 0 {
             return Err("/proc/kallsyms line count differs from the table");
         }
         if kinds.iter().any(|seen| !seen) {
@@ -385,7 +405,7 @@ fn smoke_proc_kallsyms_zero_unless_allowed() -> TestResult {
                 Ok(())
             }
         })?;
-        if n != table()?.len() {
+        if n < table()?.len() {
             return Err("the hidden file does not list every symbol");
         }
         Ok(())
@@ -463,4 +483,72 @@ fn smoke_proc_kallsyms_reads_are_offset_exact() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/kallsyms",
     smoke_proc_kallsyms_reads_are_offset_exact
+);
+
+fn fixture_module_symbols() -> Vec<super::ModuleKallsym> {
+    vec![
+        super::ModuleKallsym {
+            addr: 0xffff_ffff_8000_1000,
+            kind: b'T',
+            name: String::from("fixture_init"),
+            module: String::from("fixture_mod"),
+        },
+        super::ModuleKallsym {
+            addr: 0xffff_ffff_8000_2000,
+            kind: b'd',
+            name: String::from("fixture_state"),
+            module: String::from("fixture_mod"),
+        },
+    ]
+}
+
+/// Module symbols append after the kernel table with the
+/// `name\t[module]` suffix, under the same show_value rule (#4161).
+fn smoke_proc_kallsyms_module_symbols() -> TestResult {
+    let prev = super::register_module_kallsym_provider(Some(fixture_module_symbols));
+    let result = outcome((|| {
+        for (kptr, shown) in [(1u32, true), (2, false)] {
+            let _p = policy(kptr, 2, privileged);
+            let mut found = Vec::new();
+            let mut seen_module = false;
+            for_each_line(&*open()?, |l| {
+                match l.module {
+                    Some(m) => {
+                        seen_module = true;
+                        found.push((l.addr, l.kind, String::from(l.name), String::from(m)));
+                    }
+                    None if seen_module => {
+                        return Err("a kernel symbol follows the module phase");
+                    }
+                    None => {}
+                }
+                Ok(())
+            })?;
+            // Real modules may add their own lines; the fixture's
+            // two must be present, in address order.
+            let fixture: Vec<_> = found
+                .iter()
+                .filter(|(_, _, _, m)| m == "fixture_mod")
+                .collect();
+            if fixture.len() != 2
+                || fixture[0].2 != "fixture_init"
+                || fixture[1].2 != "fixture_state"
+            {
+                return Err("fixture module symbols missing or out of order");
+            }
+            if shown && fixture[0].0 != 0xffff_ffff_8000_1000 {
+                return Err("privileged reader saw a wrong module address");
+            }
+            if !shown && fixture.iter().any(|(a, _, _, _)| *a != 0) {
+                return Err("unprivileged reader saw a module address");
+            }
+        }
+        Ok(())
+    })());
+    super::register_module_kallsym_provider(prev);
+    result
+}
+kernel_test_in!(
+    "filesystem/procfs/kallsyms",
+    smoke_proc_kallsyms_module_symbols
 );

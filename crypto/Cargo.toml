@@ -71,6 +71,8 @@ kernel = [
 # ECDSA/P-256 signing (RFC 6979 deterministic nonces). Off by default; the
 # verify path is always available. Pulled in by WPA3 SAE-PK AP-side generation.
 ecdsa-sign = []
+# Kernel-test registry smokes (simd level selection).
+kernel-test = []
 
 [lints]
 workspace = true

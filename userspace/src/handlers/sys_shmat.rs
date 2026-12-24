@@ -110,6 +110,22 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
+    // An address is `do_mmap(MAP_FIXED)`, whose `security_mmap_addr` refuses
+    // one below `mmap_min_addr`. `do_shmat` has looked for an overlap (EINVAL)
+    // before that.
+    if base != 0 {
+        if let Some(as_ref) = current_address_space() {
+            if base < user_fixed_floor(&as_ref) {
+                let overlaps = flg & SHM_REMAP == 0
+                    && !as_ref
+                        .perms_intersecting(VirtAddr::new(base), reserve_len)
+                        .is_empty();
+                shm_cancel_attach(object);
+                ctx.set_return(errno_ret(if overlaps { EINVAL } else { EPERM }));
+                return;
+            }
+        }
+    }
 
     let vtable = match shmem_vtable() {
         Some(vtable) => vtable,
@@ -158,6 +174,7 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
     // userspace equivalent of Linux's mmap write lock plus shm ids lock for
     // CLONE_VM siblings sharing this address space.
     shm_register_as_owner(as_key, lpid);
+    let _quiesced = as_ref.quiesce_swap();
     let mapping_transaction = shm_mapping_transaction(as_key);
     let _mapping_guard = mapping_transaction.lock();
 
@@ -165,9 +182,15 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
         | RegionPerms::SHARED
         | RegionPerms::EXTERNAL_REFS
         | RegionPerms::SYSV_SHM;
-    if flg & SHM_RDONLY == 0 {
-        perms = perms | RegionPerms::WRITE;
-    }
+    // `do_shmat` opens the segment `O_RDONLY` for SHM_RDONLY, and `do_mmap`
+    // clears VM_MAYWRITE for a file that is not open for writing: the segment
+    // may be one that the caller has no permission to write.
+    perms = perms
+        | if flg & SHM_RDONLY == 0 {
+            RegionPerms::WRITE
+        } else {
+            RegionPerms::NO_MAY_WRITE
+        };
     if flg & SHM_EXEC != 0 {
         perms = perms | RegionPerms::EXEC;
     }

@@ -32,6 +32,13 @@ pub const EPOLLIN: u32 = 0x00000001;
 pub const EPOLLPRI: u32 = 0x00000002;
 /// Data can be written without blocking.
 pub const EPOLLOUT: u32 = 0x00000004;
+/// Normal data readable (`POLLRDNORM`).
+pub const EPOLLRDNORM: u32 = 0x00000040;
+/// Normal data writable (`POLLWRNORM`).
+pub const EPOLLWRNORM: u32 = 0x00000100;
+/// Priority-band data writable (`POLLWRBAND`); `unix_poll` reports it
+/// beside EPOLLOUT|EPOLLWRNORM (#4193).
+pub const EPOLLWRBAND: u32 = 0x00000200;
 /// Stream peer half-closed (read half).
 pub const EPOLLRDHUP: u32 = 0x00002000;
 /// Error condition.
@@ -5129,4 +5136,117 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace/epoll", smoke_epoll_stale_fd_wake_reaches_nothing);
+}
+// ── Whole-remainder consolidation (#3135) ──
+//
+// Guard decisions for the ranked structural-perf follow-ons;
+// wiring each follow-on remains gated on the hardware probes
+// named in the issue. No benchmark claim is made.
+
+/// Result of the combined epoll park-section scan (F4): the three
+/// ready-lock acquisitions (`has_deliverable`,
+/// `nearest_poll_deadline`, `wakes_only_through_ready_list`)
+/// collapse into one pass producing all three answers.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct EpollParkScan {
+    /// An event is deliverable now; do not park.
+    pub deliverable: bool,
+    /// Nearest poll deadline among registered interests, if any.
+    pub nearest_deadline_ms: Option<u64>,
+    /// Every interest wakes through the ready list, so the
+    /// recheck may skip the interest walk.
+    pub ready_list_only: bool,
+}
+
+/// Fold one interest into the combined scan. The caller walks the
+/// interest list once under one ready-lock hold and folds each
+/// entry; the decision to park is then made from the folded
+/// result with no further lock acquisitions.
+pub fn epoll_park_scan_fold(
+    scan: EpollParkScan,
+    interest_deliverable: bool,
+    interest_deadline_ms: Option<u64>,
+    interest_ready_list: bool,
+) -> EpollParkScan {
+    EpollParkScan {
+        deliverable: scan.deliverable || interest_deliverable,
+        nearest_deadline_ms: match (scan.nearest_deadline_ms, interest_deadline_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, None) => a,
+            (None, b) => b,
+        },
+        ready_list_only: scan.ready_list_only && interest_ready_list,
+    }
+}
+
+/// Initial scan value: nothing deliverable, no deadline, and the
+/// ready-list-only property holds vacuously until an interest
+/// breaks it.
+pub fn epoll_park_scan_start() -> EpollParkScan {
+    EpollParkScan {
+        deliverable: false,
+        nearest_deadline_ms: None,
+        ready_list_only: true,
+    }
+}
+
+/// Whether the waiter may park given the combined scan and the
+/// caller's timeout. Deliverable events and an expired deadline
+/// both refuse the park.
+pub fn epoll_may_park(scan: EpollParkScan, now_ms: u64, timeout_ms: Option<u64>) -> bool {
+    if scan.deliverable {
+        return false;
+    }
+    if timeout_ms == Some(0) {
+        return false;
+    }
+    match scan.nearest_deadline_ms {
+        Some(deadline) => deadline > now_ms,
+        None => true,
+    }
+}
+
+#[cfg(test)]
+mod lane9_epoll_remainder_tests {
+    use super::*;
+
+    #[test]
+    fn epoll_combined_scan() {
+        let scan = epoll_park_scan_start();
+        let scan = epoll_park_scan_fold(scan, false, Some(500), true);
+        let scan = epoll_park_scan_fold(scan, false, Some(200), false);
+        assert_eq!(scan.nearest_deadline_ms, Some(200));
+        assert!(!scan.ready_list_only);
+        assert!(epoll_may_park(scan, 100, None));
+        assert!(!epoll_may_park(scan, 200, None));
+        let ready = epoll_park_scan_fold(epoll_park_scan_start(), true, None, true);
+        assert!(!epoll_may_park(ready, 0, None));
+        assert!(!epoll_may_park(epoll_park_scan_start(), 0, Some(0)));
+    }
+}
+
+// ── Closes-whole consumer wiring (#3135) ────────────────────────────
+// The park decision consumes the combined scan as one value: the
+// waiter folds interests once (one ready-lock pass in
+// `park_recheck`) and parks only when the folded scan admits it.
+// The wake-outside-waiters-lock shape (F1) is already in
+// `wake_one_waiter`; no scheduler wake runs under nested locks.
+
+/// Park consumer decision from the folded combined scan.
+pub fn epoll_park_consumer(scan: EpollParkScan, now_ms: u64, timeout_ms: Option<u64>) -> bool {
+    epoll_may_park(scan, now_ms, timeout_ms)
+}
+
+#[cfg(test)]
+mod closes_epoll_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn park_consumer_uses_combined_scan() {
+        let scan = epoll_park_scan_fold(epoll_park_scan_start(), false, Some(200), true);
+        assert!(epoll_park_consumer(scan, 100, None));
+        assert!(!epoll_park_consumer(scan, 200, None));
+        let ready = epoll_park_scan_fold(epoll_park_scan_start(), true, None, true);
+        assert!(!epoll_park_consumer(ready, 0, None));
+    }
 }

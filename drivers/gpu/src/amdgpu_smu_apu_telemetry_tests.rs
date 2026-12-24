@@ -400,7 +400,7 @@ fn apu_refresh_v12_end_to_end() -> TestResult {
     if metrics.edge_temperature_milli_c() != 48750 {
         return TestResult::Fail("v12 refresh must decode edge 48750 mC from the DMA table");
     }
-    if metrics.version() != SmuVersion::V12 {
+    if metrics.layout() != MetricsLayout::V12 {
         return TestResult::Fail("v12 refresh must report the v12 generation");
     }
     let arg = MP1_BASE + MP1_C2PMSG_ARG_REL;
@@ -774,4 +774,237 @@ fn apu_terminal_errors_are_only_unfixable_ones() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/amdgpu/smu_apu_telemetry",
     apu_terminal_errors_are_only_unfixable_ones
+);
+
+fn run<T>(f: impl core::future::Future<Output = T>) -> T {
+    narf_scheduler::block_on_spin(f)
+}
+
+/// A one-page buffer whose "DMA" lands the next staged table at
+/// `sync_after_transfer`, for any layout size.
+struct PageBuffer {
+    bytes: alloc::vec::Vec<u8>,
+    staged: alloc::vec::Vec<u8>,
+}
+impl MetricsBuffer for PageBuffer {
+    fn dma_addr(&self) -> u64 {
+        DMA_ADDR
+    }
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+    fn sync_after_transfer(&mut self) {
+        let n = self.staged.len();
+        self.bytes[..n].copy_from_slice(&self.staged);
+    }
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+/// A coordinator's PMFW mailbox: records the messages, holds the address
+/// of its lifetime, and can refuse.
+#[derive(Default)]
+struct Coordinator {
+    table: Option<u64>,
+    log: alloc::vec::Vec<&'static str>,
+    refuse: Option<ApuError>,
+    pmfw: Option<u32>,
+}
+impl TableMailbox for Coordinator {
+    fn driver_table(&self) -> Option<u64> {
+        self.table
+    }
+    async fn set_driver_table(&mut self, addr: u64) -> Result<(), ApuError> {
+        self.log.push("dram addr high");
+        self.log.push("dram addr low");
+        self.table = Some(addr);
+        Ok(())
+    }
+    async fn transfer_metrics(&mut self) -> Result<(), ApuError> {
+        if let Some(error) = self.refuse {
+            return Err(error);
+        }
+        self.log.push("transfer metrics");
+        Ok(())
+    }
+    fn pmfw_version(&self) -> Option<u32> {
+        self.pmfw
+    }
+    async fn transfer_dpm_clocks(&mut self) -> Result<(), ApuError> {
+        if let Some(error) = self.refuse {
+            return Err(error);
+        }
+        self.log.push("transfer dpm clocks");
+        Ok(())
+    }
+    async fn dpm(&mut self, _msg: DpmMsg, _arg: u32) -> Result<u32, ApuError> {
+        self.log.push("dpm message");
+        Ok(0)
+    }
+}
+
+/// `smu_smc_hw_setup` publishes the driver table once per PMFW lifetime and
+/// `smu_cmn_get_metrics_table` transfers through the same `smu_context`:
+/// through a coordinator, the first read publishes then transfers, a read
+/// inside 1 ms is cached, a later read only transfers, and a rebuilt
+/// coordinator (no address) is published again. A coordinator refusal is
+/// not terminal, and a missing coordinator is `Unavailable`.
+fn apu_telemetry_through_coordinator_mailbox() -> TestResult {
+    let mut table = alloc::vec![0u8; layouts::V14_0_0_BYTES];
+    table[0x60..0x62].copy_from_slice(&5500u16.to_le_bytes());
+    table[0x72..0x74].copy_from_slice(&33u16.to_le_bytes());
+    let buffer = PageBuffer {
+        bytes: alloc::vec![0; APU_METRICS_BUFFER_BYTES],
+        staged: table,
+    };
+    let Ok(mut owner) = ApuTelemetryOwner::for_coordinator(MetricsLayout::V14_0_0, buffer) else {
+        return TestResult::Fail("coordinator owner refused");
+    };
+    let mut smu = Coordinator {
+        pmfw: Some(0x5d_5000),
+        ..Default::default()
+    };
+    let Ok(ApuMetrics::Table(MetricsLayout::V14_0_0, m)) = run(owner.metrics_with(&mut smu, 0))
+    else {
+        return TestResult::Fail("first coordinator read");
+    };
+    if m.gfx_activity_percent != 33
+        || m.edge_temperature_milli_c() != 55_000
+        || smu.log != ["dram addr high", "dram addr low", "transfer metrics"]
+    {
+        return TestResult::Fail("publish-then-transfer order or decode");
+    }
+    if run(owner.metrics_with(&mut smu, METRICS_CACHE_NS)).is_err() || smu.log.len() != 3 {
+        return TestResult::Fail("a read inside 1 ms reached the PMFW");
+    }
+    if run(owner.metrics_with(&mut smu, METRICS_CACHE_NS + 1)).is_err()
+        || smu.log[3..] != ["transfer metrics"]
+    {
+        return TestResult::Fail("a later read re-published or skipped the transfer");
+    }
+    let mut rebuilt = Coordinator {
+        refuse: Some(ApuError::Smu(SmuError::Rejected(SMU_RESP_FAIL))),
+        ..Default::default()
+    };
+    if run(owner.metrics_with(&mut rebuilt, 10 * METRICS_CACHE_NS)).is_ok()
+        || rebuilt.log != ["dram addr high", "dram addr low"]
+        || owner.last().is_none()
+    {
+        return TestResult::Fail("a rebuilt coordinator was not re-published");
+    }
+    rebuilt.refuse = None;
+    if run(owner.metrics_with(&mut rebuilt, 20 * METRICS_CACHE_NS)).is_err() {
+        return TestResult::Fail("a refusal was terminal");
+    }
+    if run(read_with(
+        &mut owner,
+        None::<&mut Coordinator>,
+        30 * METRICS_CACHE_NS,
+    )) != Err(ApuError::Unavailable)
+        || owner.refresh(&mut MockSmu::new()) != Err(ApuError::Unavailable)
+    {
+        return TestResult::Fail("no coordinator, or a register read on a coordinator owner");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/smu_apu_telemetry",
+    apu_telemetry_through_coordinator_mailbox
+);
+
+/// `set_default_dpm_table` on the register route: one
+/// `TransferTableSmu2Dram(TABLE_DPMCLOCKS)` through the published buffer,
+/// decoded for the owner's generation and kept; never before publication.
+fn apu_dpm_clocks_through_registers_once() -> TestResult {
+    let mut table = alloc::vec![0u8; 328];
+    table[128..132].copy_from_slice(&1600u32.to_le_bytes());
+    let buffer = PageBuffer {
+        bytes: alloc::vec![0; APU_METRICS_BUFFER_BYTES],
+        staged: table,
+    };
+    let Ok(mut owner) = ApuTelemetryOwner::new(SmuVersion::V12, MP1_BASE, buffer) else {
+        return TestResult::Fail("owner construction failed");
+    };
+    let mut smu = MockSmu::new();
+    if owner.dpm_clocks(&mut smu) != Err(ApuError::NotPublished) || !smu.writes.is_empty() {
+        return TestResult::Fail("clocks table transferred before publication");
+    }
+    stage_ok(&mut smu, MP1_BASE);
+    stage_ok(&mut smu, MP1_BASE);
+    if owner.publish_dram_addr(&mut smu).is_err() {
+        return TestResult::Fail("publish_dram_addr failed");
+    }
+    stage_ok(&mut smu, MP1_BASE);
+    let Ok(clocks) = owner.dpm_clocks(&mut smu) else {
+        return TestResult::Fail("clocks table transfer failed");
+    };
+    let arg = MP1_BASE + MP1_C2PMSG_ARG_REL;
+    let msg = MP1_BASE + MP1_C2PMSG_MSG_REL;
+    if clocks.fclk.get(0) != Some(1600)
+        || clocks.mclk.get(0) != Some(1600)
+        || smu.writes[7] != (arg, 4)
+        || smu.writes[8] != (msg, 0x1C)
+    {
+        return TestResult::Fail("TABLE_DPMCLOCKS transfer or Renoir decode");
+    }
+    let writes = smu.writes.len();
+    if owner.dpm_clocks(&mut smu) != Ok(clocks) || smu.writes.len() != writes {
+        return TestResult::Fail("clocks table transferred twice");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/smu_apu_telemetry",
+    apu_dpm_clocks_through_registers_once
+);
+
+/// Through a coordinator the clocks table is transferred once per PMFW
+/// lifetime: a rebuilt coordinator (no driver table) is published and
+/// asked again, and a refused transfer caches nothing.
+fn apu_dpm_clocks_once_per_coordinator_lifetime() -> TestResult {
+    let mut table = alloc::vec![0u8; 404];
+    table[224..228].copy_from_slice(&1600u32.to_le_bytes());
+    table[390] = 1;
+    let buffer = PageBuffer {
+        bytes: alloc::vec![0; APU_METRICS_BUFFER_BYTES],
+        staged: table,
+    };
+    let Ok(mut owner) = ApuTelemetryOwner::for_coordinator(MetricsLayout::V14_0_0, buffer) else {
+        return TestResult::Fail("coordinator owner refused");
+    };
+    let mut smu = Coordinator::default();
+    let Ok(first) = run(owner.dpm_clocks_with(&mut smu)) else {
+        return TestResult::Fail("first clocks table");
+    };
+    let published = ["dram addr high", "dram addr low", "transfer dpm clocks"];
+    if first.fclk.last() != Some(1600) || smu.log != published {
+        return TestResult::Fail("publish-then-transfer or 14.0.0 decode");
+    }
+    if run(owner.dpm_clocks_with(&mut smu)) != Ok(first) || smu.log.len() != 3 {
+        return TestResult::Fail("transferred twice in one lifetime");
+    }
+    let mut rebuilt = Coordinator {
+        refuse: Some(ApuError::Smu(SmuError::Rejected(SMU_RESP_FAIL))),
+        ..Default::default()
+    };
+    if run(owner.dpm_clocks_with(&mut rebuilt)).is_ok()
+        || rebuilt.log != ["dram addr high", "dram addr low"]
+    {
+        return TestResult::Fail("a refused transfer succeeded");
+    }
+    rebuilt.refuse = None;
+    if run(owner.dpm_clocks_with(&mut rebuilt)) != Ok(first)
+        || rebuilt.log[2..] != ["transfer dpm clocks"]
+    {
+        return TestResult::Fail("a new lifetime kept the old table");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/smu_apu_telemetry",
+    apu_dpm_clocks_once_per_coordinator_lifetime
 );

@@ -1,0 +1,89 @@
+# Embedded / DT-board profile (issue #1062): device-tree-selected
+# board drivers only. The SoC Ethernet MAC (genet) and SDHCI
+# storage are built in; every PCI/desktop family is out, wireless
+# families leave their module-carried ids unclaimed, and the
+# Bluetooth controllers do not bind (host stack stays in).
+# Groups with no selection surface yet (serial, gpio, watchdog,
+# RTC, ...) are always in — see build/cargo-narf/src/dev/configs.rs.
+# Footprint budgets/census from the audit spec live in
+# build/cargo-narf/src/dev/configs.rs (FootprintBudget::EMBEDDED
+# + the exact-census test); `cargo narf ci embedded-budget
+# --image <built-image>` measures a built image against them.
+
+[drivers.net]
+aqc1xx = "n"
+atheros = "n"
+bnxt = "n"
+cxgb4 = "n"
+e100 = "n"
+e1000 = "n"
+enic = "n"
+forcedeth = "n"
+genet = "y"
+i40e = "n"
+igb = "n"
+igc = "n"
+ixgbe = "n"
+mlx4 = "n"
+mlx5 = "n"
+realtek = "n"
+rtl8139 = "n"
+tg3 = "n"
+vmxnet3 = "n"
+
+[drivers.storage]
+ahci = "n"
+ata_piix = "n"
+megaraid = "n"
+mpt3sas = "n"
+pvscsi = "n"
+rtsx = "n"
+sdhci = "y"
+smartpqi = "n"
+vmd = "n"
+nvme = "n"
+
+[drivers.wireless]
+ath9k = "n"
+ath10k = "n"
+ath11k = "n"
+brcm = "n"
+iwlwifi = "n"
+mt76 = "n"
+rtl = "n"
+rtw = "n"
+[drivers.bluetooth]
+btintel_pcie = "n"
+btusb = "n"
+
+[drivers.usb]
+ax88179 = "n"
+cdc_acm = "n"
+cdc_ecm = "n"
+cdc_ncm = "n"
+ch341 = "n"
+cp210x = "n"
+ftdi = "n"
+pl2303 = "n"
+r8152 = "n"
+rndis = "n"
+storage = "n"
+
+[drivers.thunderbolt]
+nhi = "n"
+
+[drivers.video]
+uvcvideo = "n"
+
+[drivers.virtio]
+blk = "n"
+
+[drivers.gpu]
+amdgpu = "n"
+intel = "n"
+
+[drivers.fs]
+minix = "n"
+iso9660 = "n"
+fat = "n"
+exfat = "n"

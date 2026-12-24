@@ -17,7 +17,7 @@ use narf_bus::pci_resources::{IORESOURCE_IO, IORESOURCE_MEM, IORESOURCE_PREFETCH
 use narf_bus::{BusDevice, BusKind, PcieAddr};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-use crate::sysfs::pci_dev::{device_kobj, kstrtoul0};
+use crate::sysfs::pci_dev::{device_kobj, kstrtoul0, sriov_caps_with, sriov_errno};
 use crate::sysfs::{bin_ops, get_root, pci_config_read, Kobject};
 use crate::FsError;
 
@@ -787,3 +787,47 @@ fn smoke_sysfs_pci_remove_rescan() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_remove_rescan);
+
+/// #4077: the SR-IOV capability walk behind `sriov_totalvfs` /
+/// `sriov_numvfs` visibility, and the hook-errno mapping.
+fn smoke_sysfs_pci_sriov_caps_walk() -> TestResult {
+    // Config image: AER cap (0x0001) at 0x100 chaining to SR-IOV
+    // (0x0010) at 0x140; TotalVFs 8, NumVFs 2.
+    let mut config = [0u8; 0x200];
+    let put = |config: &mut [u8], at: usize, value: u32| {
+        config[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    put(&mut config, 0x100, 0x0001 | (0x140 << 20));
+    put(&mut config, 0x140, 0x0010);
+    put(&mut config, 0x140 + 0x0c, 8 << 16); // InitialVFs 0, TotalVFs 8
+    put(&mut config, 0x140 + 0x10, 2); // NumVFs 2
+    fn read(config: &[u8], offset: usize) -> Option<u32> {
+        config
+            .get(offset..offset + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    }
+    let Some(caps) = sriov_caps_with(|offset| read(&config, offset)) else {
+        return TestResult::Fail("SR-IOV capability not found in fixture");
+    };
+    if caps.total_vfs != 8 || caps.num_vfs != 2 || caps.pos != 0x140 {
+        return TestResult::Fail("SR-IOV capability decoded wrong");
+    }
+    // No SR-IOV cap: chain ends after AER.
+    put(&mut config, 0x100, 0x0001);
+    if sriov_caps_with(|offset| read(&config, offset)).is_some() {
+        return TestResult::Fail("SR-IOV capability invented");
+    }
+    // A self-chaining header terminates (bounded walk).
+    put(&mut config, 0x100, 0x0001 | (0x100 << 20));
+    if sriov_caps_with(|offset| read(&config, offset)).is_some() {
+        return TestResult::Fail("cyclic ext-cap chain not bounded");
+    }
+    if sriov_errno(22) != FsError::InvalidData
+        || sriov_errno(16) != FsError::Busy
+        || sriov_errno(95) != FsError::OperationNotSupported
+    {
+        return TestResult::Fail("SR-IOV errno mapping drift");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_sriov_caps_walk);

@@ -55,8 +55,8 @@ use narf_input::{
 
 use crate::hid_elan::{ElanDeviceParams, ELAN_MAX_FINGERS, ELAN_MAX_PRESSURE};
 use crate::hid_multitouch::{
-    compute_slot, has_direct_slot_quirk, is_contact_valid, CompletedFrame, FrameAccumulator,
-    MtQuirks, STICKY_FINGERS_TIMEOUT_MS,
+    compute_slot, contact_tool_type, has_direct_slot_quirk, is_contact_valid, CompletedFrame,
+    FrameAccumulator, MtQuirks, STICKY_FINGERS_TIMEOUT_MS,
 };
 use crate::rmi4_core::Rmi4DeviceProbe;
 
@@ -77,6 +77,33 @@ fn axis(min: i32, max: i32) -> AxisInfo {
         flat: 0,
         res: 0,
     }
+}
+
+/// Contact geometry as Linux `mt_process_slot`
+/// (`drivers/hid/hid-multitouch.c`) reports it: `ABS_MT_TOUCH_MAJOR`
+/// is the larger of width/height and `ABS_MT_TOUCH_MINOR` the
+/// smaller — not raw width/height (issue #2808). With only one
+/// dimension present it rides as the major and no minor is
+/// reported, as Linux does when only the width usage exists.
+pub(crate) fn touch_major_minor(
+    width: Option<i32>,
+    height: Option<i32>,
+) -> (Option<i32>, Option<i32>) {
+    match (width, height) {
+        (Some(w), Some(h)) => (Some(w.max(h)), Some(w.min(h))),
+        (Some(w), None) => (Some(w), None),
+        (None, Some(h)) => (Some(h), None),
+        (None, None) => (None, None),
+    }
+}
+
+/// Test hook for [`touch_major_minor`].
+#[doc(hidden)]
+pub fn __touch_major_minor_for_test(
+    width: Option<i32>,
+    height: Option<i32>,
+) -> (Option<i32>, Option<i32>) {
+    touch_major_minor(width, height)
 }
 
 // HID length globals describe physical extent in cm or inches. Publish the
@@ -147,9 +174,18 @@ pub fn add_mt_distance_axis(caps: &mut DeviceCaps) {
 }
 
 /// Caps for a Precision Touchpad collection: slot-protocol-B axes over
-/// the profile's logical ranges, clickpad button, `INPUT_PROP_POINTER
-/// | INPUT_PROP_BUTTONPAD`.
-pub fn build_ptp_caps(profile: &PtpProfile, identity: &DeviceCaps) -> DeviceCaps {
+/// the profile's logical ranges, clickpad button, `INPUT_PROP_POINTER`,
+/// plus `INPUT_PROP_BUTTONPAD` only for a clickpad/pressurepad
+/// (Linux `mt_touch_input_configured`: pressurepad is BUTTONPAD +
+/// PRESSUREPAD; an unknown Button Type keeps BUTTONPAD only
+/// under the `buttons_count == 1` inference — a pad with
+/// discrete left/right buttons is not a buttonpad, and
+/// libinput must not classify it as one, #4139). Issue #2804.
+pub fn build_ptp_caps(
+    profile: &PtpProfile,
+    identity: &DeviceCaps,
+    button_type: crate::hid_mt_features::ButtonType,
+) -> DeviceCaps {
     let mut caps = identity.clone();
     let first = profile.contacts.first();
     let x = first
@@ -162,17 +198,51 @@ pub fn build_ptp_caps(profile: &PtpProfile, identity: &DeviceCaps) -> DeviceCaps
         .unwrap_or_else(|| axis(0, 0x7FFF));
     add_mt_axes(&mut caps, profile.contacts_max.max(1), x, y);
     add_touchpad_tools(&mut caps, profile.contacts_max);
+    // Palm/finger tool type per slot (Linux
+    // `input_mt_report_slot_state` under MT_QUIRK_CONFIDENCE).
+    caps.add_abs_info(abs::ABS_MT_TOOL_TYPE, axis(0, MT_TOOL_MAX));
     if let Some(f) = profile.contacts.iter().find_map(|c| c.pressure.as_ref()) {
         let p = axis(f.logical_min, f.logical_max);
         caps.add_abs_info(abs::ABS_PRESSURE, p);
         caps.add_abs_info(abs::ABS_MT_PRESSURE, p);
     }
+    // Contact size axes when the descriptor carries them
+    // (Linux hid-multitouch declares the major axis from the
+    // Width field and the minor from Height; the reported
+    // values are max/min of the two, see `touch_major_minor`).
+    if let Some(f) = profile.contacts.iter().find_map(|c| c.width.as_ref()) {
+        caps.add_abs_info(abs::ABS_MT_TOUCH_MAJOR, axis(f.logical_min, f.logical_max));
+    }
+    if let Some(f) = profile.contacts.iter().find_map(|c| c.height.as_ref()) {
+        caps.add_abs_info(abs::ABS_MT_TOUCH_MINOR, axis(f.logical_min, f.logical_max));
+    }
     caps.add_key(evkey::BTN_TOUCH);
-    if profile.button1.is_some() {
+    if profile.button1.is_some() || profile.button2.is_some() {
         caps.add_key(evkey::BTN_LEFT);
     }
+    if profile.button3.is_some() {
+        caps.add_key(evkey::BTN_RIGHT);
+    }
     caps.add_prop(prop::POINTER);
-    caps.add_prop(prop::BUTTONPAD);
+    let buttons = [
+        profile.button1.is_some(),
+        profile.button2.is_some(),
+        profile.button3.is_some(),
+    ]
+    .iter()
+    .filter(|present| **present)
+    .count();
+    let buttonpad = match button_type {
+        crate::hid_mt_features::ButtonType::Clickpad
+        | crate::hid_mt_features::ButtonType::Pressurepad => true,
+        crate::hid_mt_features::ButtonType::Unknown => buttons == 1,
+    };
+    if buttonpad {
+        caps.add_prop(prop::BUTTONPAD);
+    }
+    if button_type == crate::hid_mt_features::ButtonType::Pressurepad {
+        caps.add_prop(prop::PRESSUREPAD);
+    }
     caps
 }
 
@@ -191,6 +261,13 @@ pub fn build_touchscreen_caps(profile: &TouchscreenProfile, identity: &DeviceCap
         caps.add_abs_info(abs::ABS_PRESSURE, p);
         caps.add_abs_info(abs::ABS_MT_PRESSURE, p);
     }
+    if let Some(f) = profile.contacts.iter().find_map(|c| c.width.as_ref()) {
+        caps.add_abs_info(abs::ABS_MT_TOUCH_MAJOR, axis(f.logical_min, f.logical_max));
+    }
+    if let Some(f) = profile.contacts.iter().find_map(|c| c.height.as_ref()) {
+        caps.add_abs_info(abs::ABS_MT_TOUCH_MINOR, axis(f.logical_min, f.logical_max));
+    }
+    caps.add_abs_info(abs::ABS_MT_TOOL_TYPE, axis(0, MT_TOOL_MAX));
     caps.add_key(evkey::BTN_TOUCH);
     caps.add_prop(prop::DIRECT);
     caps
@@ -324,6 +401,11 @@ pub fn build_rmi_caps(probe: &Rmi4DeviceProbe, identity: &DeviceCaps) -> DeviceC
         caps.add_rel(evrel::REL_Y);
         if !probe.f30_gpio_disabled {
             caps.add_key(evkey::BTN_LEFT);
+            for code in [evkey::BTN_SIDE, evkey::BTN_EXTRA, evkey::BTN_FORWARD] {
+                if probe.f30_buttons.has_key(code) {
+                    caps.add_key(code);
+                }
+            }
         }
         caps.add_prop(prop::POINTER);
         if !probe.f30_gpio_disabled {
@@ -362,6 +444,13 @@ pub fn build_rmi_caps(probe: &Rmi4DeviceProbe, identity: &DeviceCaps) -> DeviceC
     }
     if n_buttons >= 3 {
         caps.add_key(evkey::BTN_MIDDLE);
+    }
+    // 4th-6th mapped lines: advertised exactly when the key
+    // map carries them; the pump emits their edges in-frame.
+    for code in [evkey::BTN_SIDE, evkey::BTN_EXTRA, evkey::BTN_FORWARD] {
+        if probe.f30_buttons.has_key(code) {
+            caps.add_key(code);
+        }
     }
     caps.add_prop(prop::POINTER);
     if n_buttons == 1 {
@@ -562,6 +651,16 @@ impl TouchPumpState {
         if now_ns.saturating_sub(self.last_frame_ns) < STICKY_FINGERS_TIMEOUT_MS * 1_000_000 {
             return 0;
         }
+        self.release_all(node)
+    }
+
+    /// Release every held slot unconditionally (Linux
+    /// `mt_release_contacts` in `mt_reset_resume`, issue #2805):
+    /// contacts the firmware dropped across suspend/reset must
+    /// not stay allocated. The release rides the evdev frame on
+    /// `node` (`None` releases slot ownership without evdev
+    /// emission). Returns the number of contacts released.
+    pub fn release_all(&mut self, node: Option<&DeviceNode>) -> usize {
         let mut updates: Vec<MtContactUpdate> = Vec::new();
         for (slot, s) in self.slots.iter().enumerate() {
             if s.contact_id.is_some() {
@@ -573,6 +672,7 @@ impl TouchPumpState {
                     y: 0,
                     pressure: None,
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: None,
                 });
@@ -686,16 +786,13 @@ fn pump_touchscreen_core(
         } else {
             None
         };
+        // `IGNORE_DUPLICATES`: a contact already emitted in this frame is a
+        // firmware duplicate, up or down: emit once.
+        if state.quirks.contains(MtQuirks::IGNORE_DUPLICATES) && state.slot_seen_this_frame(cid) {
+            continue;
+        }
         if active {
             let was_active = state.slot_of(cid).is_some();
-            // `IGNORE_DUPLICATES`: a contact already emitted in
-            // this frame is a firmware duplicate — emit once.
-            if state.quirks.contains(MtQuirks::IGNORE_DUPLICATES)
-                && was_active
-                && state.slot_seen_this_frame(cid)
-            {
-                continue;
-            }
             let slot = match state.map_contact(cid, num_received) {
                 Some(s) => s,
                 None => {
@@ -729,9 +826,10 @@ fn pump_touchscreen_core(
                 x: c.x,
                 y: c.y,
                 pressure: c.pressure,
-                touch_major: None,
+                touch_major: touch_major_minor(c.width, c.height).0,
+                touch_minor: touch_major_minor(c.width, c.height).1,
                 distance,
-                tool_type: None,
+                tool_type: Some(contact_tool_type(state.quirks, c.confidence)),
             });
         } else if let Some(slot) = state.slot_of(cid) {
             // Valid but inactive: tip dropped and not hovering →
@@ -751,6 +849,7 @@ fn pump_touchscreen_core(
                 y: c.y,
                 pressure: None,
                 touch_major: None,
+                touch_minor: None,
                 distance: None,
                 tool_type: None,
             });
@@ -790,6 +889,7 @@ fn pump_touchscreen_core(
                 y: 0,
                 pressure: None,
                 touch_major: None,
+                touch_minor: None,
                 distance: None,
                 tool_type: None,
             });
@@ -837,6 +937,9 @@ fn push_touch_event(
         pressure,
         state,
         distance,
+        touch_major: 0,
+        touch_minor: 0,
+        orientation: 0,
     }));
 }
 
@@ -854,6 +957,9 @@ fn push_release_touch_event(slot: u8, contact_id: u8) {
         pressure: 0,
         state: TouchState::Up,
         distance: 0,
+        touch_major: 0,
+        touch_minor: 0,
+        orientation: 0,
     }));
 }
 
@@ -979,6 +1085,15 @@ impl PtpPumpState {
         if now_ns.saturating_sub(self.last_frame_ns) < STICKY_FINGERS_TIMEOUT_MS * 1_000_000 {
             return 0;
         }
+        self.release_all(node)
+    }
+
+    /// Release every held slot unconditionally (Linux
+    /// `mt_release_contacts`, issues #2805/#2806): contacts the
+    /// firmware dropped across suspend/reset, or that are still
+    /// down when the device unregisters, must not stay
+    /// allocated. Returns the number of contacts released.
+    pub fn release_all(&mut self, node: &DeviceNode) -> usize {
         let mut updates: Vec<MtContactUpdate> = Vec::new();
         for (slot, cid) in self.slots.iter().enumerate() {
             if cid.is_some() {
@@ -990,6 +1105,7 @@ impl PtpPumpState {
                     y: 0,
                     pressure: None,
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: None,
                 });
@@ -1049,7 +1165,8 @@ pub fn pump_ptp_report_to_evdev(
     let frames = state.accum.feed(
         decoded.contact_count,
         scan_key,
-        decoded.button1,
+        decoded.button1 || decoded.button2,
+        decoded.button3,
         &decoded.contacts,
         &active_ids,
     );
@@ -1092,6 +1209,7 @@ fn dispatch_ptp_frame(
                         y: 0,
                         pressure: None,
                         touch_major: None,
+                        touch_minor: None,
                         distance: None,
                         tool_type: None,
                     });
@@ -1120,14 +1238,14 @@ fn dispatch_ptp_frame(
             } else {
                 None
             };
+            // `IGNORE_DUPLICATES`: a contact already emitted in this frame
+            // is a firmware duplicate, up or down: emit once.
+            if state.quirks.contains(MtQuirks::IGNORE_DUPLICATES)
+                && state.slot_seen_this_frame(c.contact_id)
+            {
+                continue;
+            }
             if active {
-                // `IGNORE_DUPLICATES`: a contact already emitted
-                // in this frame is a firmware duplicate — emit once.
-                if state.quirks.contains(MtQuirks::IGNORE_DUPLICATES)
-                    && state.slot_seen_this_frame(c.contact_id)
-                {
-                    continue;
-                }
                 match state.map_contact(c.contact_id, num_received) {
                     Some(slot) => updates.push(MtContactUpdate {
                         slot,
@@ -1136,9 +1254,10 @@ fn dispatch_ptp_frame(
                         x: c.x,
                         y: c.y,
                         pressure: c.pressure,
-                        touch_major: None,
+                        touch_major: touch_major_minor(c.width, c.height).0,
+                        touch_minor: touch_major_minor(c.width, c.height).1,
                         distance,
-                        tool_type: None,
+                        tool_type: Some(contact_tool_type(state.quirks, c.confidence)),
                     }),
                     None => {
                         num_received += 1;
@@ -1154,6 +1273,7 @@ fn dispatch_ptp_frame(
                     y: c.y,
                     pressure: None,
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: None,
                 });
@@ -1189,6 +1309,7 @@ fn dispatch_ptp_frame(
                     y: 0,
                     pressure: None,
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: None,
                 });
@@ -1198,7 +1319,7 @@ fn dispatch_ptp_frame(
     }
     state
         .evdev
-        .dispatch_frame(node, &updates, frame.button1, false, false)
+        .dispatch_frame(node, &updates, frame.button1, frame.button_right, false)
 }
 
 /// Per-device pen state carried between reports.
@@ -1541,7 +1662,16 @@ pub fn __new_ptp_state_for_class_for_test(
     max_slots: usize,
     class: crate::hid_multitouch::MtClass,
 ) -> PtpPumpState {
-    PtpPumpState::new(max_slots, crate::hid_multitouch::lookup_class(class).quirks)
+    // Test devices carry a Confidence usage, so Win8 classes
+    // gain MT_QUIRK_CONFIDENCE exactly as at bind.
+    PtpPumpState::new(
+        max_slots,
+        crate::hid_multitouch::quirks_with_confidence(
+            crate::hid_multitouch::lookup_class(class).quirks,
+            class.is_win8_ptp(),
+            true,
+        ),
+    )
 }
 
 #[doc(hidden)]
@@ -1582,6 +1712,8 @@ pub fn __build_decoded_for_test(contacts: &[(u8, bool, i32, i32)]) -> DecodedTou
             pressure: None,
             in_range: tip,
             confidence: true,
+            width: None,
+            height: None,
         });
     }
     let n = decoded.len() as u8;
@@ -1609,6 +1741,8 @@ pub fn __build_decoded_flags_for_test(
             pressure: None,
             in_range,
             confidence,
+            width: None,
+            height: None,
         });
     }
     let n = decoded.len() as u8;

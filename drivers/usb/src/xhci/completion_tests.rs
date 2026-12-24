@@ -35,6 +35,7 @@ fn smoke_xhci_owned_bulk_completion_survives_isr_queue_overflow() -> TestResult 
                 generation: 42,
                 slot: 5,
                 dci: 3,
+                stream: 0,
             },
             Direction::In,
             512,
@@ -127,6 +128,7 @@ fn smoke_xhci_owned_completion_duplicates_and_conflicts() -> TestResult {
                 generation: 42,
                 slot: 5,
                 dci: 3,
+                stream: 0,
             },
             Direction::In,
             512,
@@ -148,7 +150,8 @@ fn smoke_xhci_owned_completion_duplicates_and_conflicts() -> TestResult {
                 Endpoint {
                     generation: 42,
                     slot: 5,
-                    dci: 3
+                    dci: 3,
+                    stream: 0,
                 },
                 Direction::In,
                 512,

@@ -1107,7 +1107,7 @@ fn root_cmdline(uuid: &str, rootflags: Option<&str>, rw: bool, extra: &[String])
         "init=/usr/lib/systemd/systemd".to_string(),
         format!("narf.disks={}", if rw { "root-rw" } else { "root-ro" }),
     ]);
-    // Same as the grub-image bundle: no zram device, so no zram swap units.
+    // Same as the grub-image bundle: no zram swap units.
     if !extra.iter().any(|a| a.starts_with("systemd.zram=")) {
         tokens.push(super::NO_ZRAM_ARG.to_string());
     }

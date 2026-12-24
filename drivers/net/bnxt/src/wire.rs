@@ -432,6 +432,127 @@ pub fn parse_func_qcaps(resp: &[u8], expect_seq_id: u16) -> Result<FuncQcaps, Re
     })
 }
 
+/// Which mailbox channel admission may use, decided from the
+/// VER_GET `dev_caps_cfg` bits the spec records. Kong is used
+/// only when firmware advertises it; the Chimp channel is the
+/// default for parts that do not. This names the channel, it
+/// does not transcribe either channel's doorbell layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailboxChannel {
+    Chimp,
+    Kong,
+}
+
+/// How requests must be framed after VER_GET: parts advertising
+/// `SHORT_CMD_REQUIRED` cannot take the long request format, so
+/// admission must stop and wait for the short-command transport
+/// instead of posting long requests firmware will refuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestFraming {
+    Long,
+    ShortRequired,
+}
+
+/// The decision admission makes from one VER_GET response before
+/// any further command is posted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionDecision {
+    /// `DEV_NOT_RDY`: retry VER_GET (bounded by the caller) or
+    /// refuse probe; never proceed to FUNC_RESET.
+    RetryVerGet,
+    /// Firmware requires short commands this slice cannot frame;
+    /// refuse honestly until that transport lands.
+    RefuseShortCmdRequired,
+    /// Proceed with FUNC_RESET (RESETME) then FUNC_QCAPS on this
+    /// channel/framing.
+    Proceed {
+        channel: MailboxChannel,
+        framing: RequestFraming,
+    },
+}
+
+/// Decide admission from a parsed VER_GET response. Order
+/// matters: not-ready wins over every capability bit, and a
+/// short-command requirement refuses even when Kong is offered,
+/// because the framing problem is independent of the channel.
+pub fn admission_decision(ver: VerGetResp) -> AdmissionDecision {
+    if ver.dev_not_ready() {
+        return AdmissionDecision::RetryVerGet;
+    }
+    if ver.dev_caps_cfg & VER_GET_CAP_SHORT_CMD_REQUIRED != 0 {
+        return AdmissionDecision::RefuseShortCmdRequired;
+    }
+    AdmissionDecision::Proceed {
+        channel: if ver.dev_caps_cfg & VER_GET_CAP_KONG_MB_CHNL != 0 {
+            MailboxChannel::Kong
+        } else {
+            MailboxChannel::Chimp
+        },
+        framing: RequestFraming::Long,
+    }
+}
+
+/// One step of the admission sequence the spec records:
+/// VER_GET -> FUNC_RESET -> FUNC_QCAPS, then driver/buffer
+/// registration before any VNIC/ring allocation. Allocation
+/// steps are named only as the boundary admission must not
+/// cross until QCAPS admits a datapath.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionStep {
+    VerGet,
+    FuncReset,
+    FuncQcaps,
+    FuncDrvRgtr,
+    FuncBufRgtr,
+}
+
+impl AdmissionStep {
+    pub const fn req_type(self) -> ReqType {
+        match self {
+            Self::VerGet => ReqType::VerGet,
+            Self::FuncReset => ReqType::FuncReset,
+            Self::FuncQcaps => ReqType::FuncQcaps,
+            Self::FuncDrvRgtr => ReqType::FuncDrvRgtr,
+            Self::FuncBufRgtr => ReqType::FuncBufRgtr,
+        }
+    }
+}
+
+/// The full admission order. Registration follows QCAPS: a
+/// function firmware will not grant rings/VNICs to must not be
+/// registered as a live driver first.
+pub const ADMISSION_PLAN: &[AdmissionStep] = &[
+    AdmissionStep::VerGet,
+    AdmissionStep::FuncReset,
+    AdmissionStep::FuncQcaps,
+    AdmissionStep::FuncDrvRgtr,
+    AdmissionStep::FuncBufRgtr,
+];
+
+/// Whether the plan may advance past FUNC_QCAPS to registration:
+/// only when QCAPS admits a datapath. A zero in any maximum is a
+/// refusal, not a degraded single-queue fallback.
+pub fn may_register(qcaps: FuncQcaps) -> bool {
+    qcaps.admits_datapath()
+}
+
+/// The unwind for an admission that completed `completed` plan
+/// steps: driver registration is undone with FUNC_DRV_UNRGTR
+/// (which also drops the async-event buffer registration in
+/// Linux's teardown order); before registration there is nothing
+/// firmware-side to undo — VER_GET/FUNC_RESET/FUNC_QCAPS create
+/// no allocation. Returns the request types in execution order
+/// in a fixed buffer plus their count.
+pub const fn admission_unwind(completed: usize) -> ([ReqType; 1], usize) {
+    // Plan indices: VerGet 0, FuncReset 1, FuncQcaps 2,
+    // FuncDrvRgtr 3, FuncBufRgtr 4.
+    if completed > 3 {
+        ([ReqType::FuncDrvUnrgtr], 1)
+    } else {
+        ([ReqType::FuncDrvUnrgtr], 0)
+    }
+}
+
 #[cfg(feature = "builtin")]
 mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -524,4 +645,386 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/bnxt", smoke_bnxt_func_qcaps_parse);
+
+    fn smoke_bnxt_admission_plan() -> TestResult {
+        let ver = |caps: u32, flags: u8| VerGetResp {
+            hwrm_intf: (1, 10, 3),
+            hwrm_fw: (220, 1, 2),
+            dev_caps_cfg: caps,
+            chip_num: 0x5741,
+            max_req_win_len: 128,
+            max_resp_len: 704,
+            def_req_timeout: 0,
+            flags,
+        };
+        // DEV_NOT_RDY wins over every capability bit.
+        if admission_decision(ver(VER_GET_CAP_KONG_MB_CHNL, VER_GET_FLAG_DEV_NOT_RDY))
+            != AdmissionDecision::RetryVerGet
+        {
+            return TestResult::Fail("bnxt DEV_NOT_RDY not retry");
+        }
+        // Short-command-required refuses even with Kong offered.
+        if admission_decision(ver(
+            VER_GET_CAP_SHORT_CMD_REQUIRED | VER_GET_CAP_KONG_MB_CHNL,
+            0,
+        )) != AdmissionDecision::RefuseShortCmdRequired
+        {
+            return TestResult::Fail("bnxt short-cmd-required not refused");
+        }
+        if admission_decision(ver(VER_GET_CAP_KONG_MB_CHNL, 0))
+            != (AdmissionDecision::Proceed {
+                channel: MailboxChannel::Kong,
+                framing: RequestFraming::Long,
+            })
+            || admission_decision(ver(0, 0))
+                != (AdmissionDecision::Proceed {
+                    channel: MailboxChannel::Chimp,
+                    framing: RequestFraming::Long,
+                })
+        {
+            return TestResult::Fail("bnxt channel decision wrong");
+        }
+        if ADMISSION_PLAN.len() != 5
+            || ADMISSION_PLAN[0].req_type() != ReqType::VerGet
+            || ADMISSION_PLAN[2].req_type() != ReqType::FuncQcaps
+            || ADMISSION_PLAN[4].req_type() != ReqType::FuncBufRgtr
+        {
+            return TestResult::Fail("bnxt admission order wrong");
+        }
+        let qcaps = FuncQcaps {
+            fid: 3,
+            port_id: 0,
+            flags: 0,
+            mac_address: [0, 0x0a, 0xf7, 1, 2, 3],
+            max_cmpl_rings: 16,
+            max_tx_rings: 16,
+            max_rx_rings: 16,
+            max_vnics: 4,
+        };
+        if !may_register(qcaps)
+            || may_register(FuncQcaps {
+                max_vnics: 0,
+                ..qcaps
+            })
+        {
+            return TestResult::Fail("bnxt register gate wrong");
+        }
+        // Nothing to undo before registration; UNRGTR after it.
+        if admission_unwind(3).1 != 0 {
+            return TestResult::Fail("bnxt unwind before register not empty");
+        }
+        let (steps, n) = admission_unwind(5);
+        if steps[..n] != [ReqType::FuncDrvUnrgtr] {
+            return TestResult::Fail("bnxt unwind after register wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/bnxt", smoke_bnxt_admission_plan);
+}
+
+/// HWRM reply-wait decision over the slice-1 wire codecs: a not-ready
+/// channel defers, no outstanding command is idle, a sequence mismatch is a
+/// channel error, and exceeding the timeout escalates to channel reset
+/// instead of waiting forever. No mailbox constants are invented.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BnxtHwrmTimeoutInput {
+    /// channel ready.
+    pub channel_ready: bool,
+    /// outstanding.
+    pub outstanding: u32,
+    /// seq matches.
+    pub seq_matches: bool,
+    /// elapsed ms.
+    pub elapsed_ms: u64,
+    /// timeout ms.
+    pub timeout_ms: u64,
+}
+
+/// Outcome of the HWRM reply wait decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BnxtHwrmTimeoutDecision {
+    /// WaitReply.
+    WaitReply,
+    /// Idle.
+    Idle,
+    /// DeferChannel.
+    DeferChannel,
+    /// ResetChannel.
+    ResetChannel,
+    /// RefuseSeqMismatch.
+    RefuseSeqMismatch,
+}
+
+/// Decide the bnxt hwrm timeout outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_bnxt_hwrm_timeout(input: BnxtHwrmTimeoutInput) -> BnxtHwrmTimeoutDecision {
+    if !input.channel_ready {
+        return BnxtHwrmTimeoutDecision::DeferChannel;
+    }
+    if input.outstanding == 0 {
+        return BnxtHwrmTimeoutDecision::Idle;
+    }
+    if !input.seq_matches {
+        return BnxtHwrmTimeoutDecision::RefuseSeqMismatch;
+    }
+    if input.elapsed_ms > input.timeout_ms {
+        return BnxtHwrmTimeoutDecision::ResetChannel;
+    }
+    BnxtHwrmTimeoutDecision::WaitReply
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn bnxt_hwrm_timeout_decision_code(decision: BnxtHwrmTimeoutDecision) -> u32 {
+    match decision {
+        BnxtHwrmTimeoutDecision::WaitReply => 0,
+        BnxtHwrmTimeoutDecision::Idle => 1,
+        BnxtHwrmTimeoutDecision::DeferChannel => 2,
+        BnxtHwrmTimeoutDecision::ResetChannel => 3,
+        BnxtHwrmTimeoutDecision::RefuseSeqMismatch => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn bnxt_hwrm_timeout_is_refusal(decision: BnxtHwrmTimeoutDecision) -> bool {
+    matches!(decision, BnxtHwrmTimeoutDecision::RefuseSeqMismatch)
+}
+
+#[cfg(feature = "kernel-test")]
+mod bnxt_hwrm_timeout_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_bnxt_hwrm_timeout_wave3700() -> TestResult {
+        if decide_bnxt_hwrm_timeout(BnxtHwrmTimeoutInput {
+            channel_ready: false,
+            outstanding: 1,
+            seq_matches: true,
+            elapsed_ms: 0,
+            timeout_ms: 1000,
+        }) != BnxtHwrmTimeoutDecision::DeferChannel
+        {
+            return TestResult::Fail("bnxt-hwrm-timeout decision wrong");
+        }
+        if decide_bnxt_hwrm_timeout(BnxtHwrmTimeoutInput {
+            channel_ready: true,
+            outstanding: 0,
+            seq_matches: true,
+            elapsed_ms: 0,
+            timeout_ms: 1000,
+        }) != BnxtHwrmTimeoutDecision::Idle
+        {
+            return TestResult::Fail("bnxt-hwrm-timeout decision wrong");
+        }
+        if decide_bnxt_hwrm_timeout(BnxtHwrmTimeoutInput {
+            channel_ready: true,
+            outstanding: 1,
+            seq_matches: false,
+            elapsed_ms: 0,
+            timeout_ms: 1000,
+        }) != BnxtHwrmTimeoutDecision::RefuseSeqMismatch
+        {
+            return TestResult::Fail("bnxt-hwrm-timeout decision wrong");
+        }
+        if decide_bnxt_hwrm_timeout(BnxtHwrmTimeoutInput {
+            channel_ready: true,
+            outstanding: 1,
+            seq_matches: true,
+            elapsed_ms: 2000,
+            timeout_ms: 1000,
+        }) != BnxtHwrmTimeoutDecision::ResetChannel
+        {
+            return TestResult::Fail("bnxt-hwrm-timeout decision wrong");
+        }
+        if decide_bnxt_hwrm_timeout(BnxtHwrmTimeoutInput {
+            channel_ready: true,
+            outstanding: 1,
+            seq_matches: true,
+            elapsed_ms: 10,
+            timeout_ms: 1000,
+        }) != BnxtHwrmTimeoutDecision::WaitReply
+        {
+            return TestResult::Fail("bnxt-hwrm-timeout decision wrong");
+        }
+        if bnxt_hwrm_timeout_decision_code(BnxtHwrmTimeoutDecision::WaitReply) != 0 {
+            return TestResult::Fail("bnxt-hwrm-timeout decision code wrong");
+        }
+        if !bnxt_hwrm_timeout_is_refusal(BnxtHwrmTimeoutDecision::RefuseSeqMismatch) {
+            return TestResult::Fail("bnxt-hwrm-timeout refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/bnxt/src", smoke_bnxt_hwrm_timeout_wave3700);
+}
+
+// ── HWRM datapath allocation plan (#3949) ───────────────────────────
+// Software remainder of the bnxt programme: vnic/ring/filter
+// allocation admitted against firmware-reported caps (FUNC_QCAPS
+// values supplied by the caller — no HWRM field offsets or doorbell
+// constants invented here), completion-ring sizing, and the unwind
+// order when allocation fails part-way. Linux bnxt frees in exact
+// reverse order of allocation; a partial vnic is never published.
+pub mod datapath_plan {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct Caps {
+        pub max_vnics: u32,
+        pub max_tx_rings: u32,
+        pub max_rx_rings: u32,
+        pub max_filters: u32,
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct Request {
+        pub vnics: u32,
+        pub tx_rings: u32,
+        pub rx_rings: u32,
+        pub filters: u32,
+        pub tx_depth: u32,
+        pub rx_depth: u32,
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum PlanError {
+        NoVnic,
+        OverCaps,
+        BadDepth,
+        NoFilters,
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct Plan {
+        pub vnics: u32,
+        pub tx_rings: u32,
+        pub rx_rings: u32,
+        pub filters: u32,
+        /// One completion ring per TX+RX pair must hold every
+        /// in-flight descriptor: depth is the sum, rounded up to a
+        /// power of two for index masking.
+        pub completion_depth: u32,
+    }
+
+    pub fn plan(caps: Caps, req: Request) -> Result<Plan, PlanError> {
+        if req.vnics == 0 || req.tx_rings == 0 || req.rx_rings == 0 {
+            return Err(PlanError::NoVnic);
+        }
+        if req.filters == 0 {
+            return Err(PlanError::NoFilters);
+        }
+        if !req.tx_depth.is_power_of_two() || !req.rx_depth.is_power_of_two() {
+            return Err(PlanError::BadDepth);
+        }
+        if req.vnics > caps.max_vnics
+            || req.tx_rings > caps.max_tx_rings
+            || req.rx_rings > caps.max_rx_rings
+            || req.filters > caps.max_filters
+        {
+            return Err(PlanError::OverCaps);
+        }
+        let want = req.tx_depth.saturating_add(req.rx_depth);
+        let completion_depth = want.next_power_of_two();
+        Ok(Plan {
+            vnics: req.vnics,
+            tx_rings: req.tx_rings,
+            rx_rings: req.rx_rings,
+            filters: req.filters,
+            completion_depth,
+        })
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum AllocStep {
+        Vnic,
+        TxRings,
+        RxRings,
+        CompletionRings,
+        Filters,
+        Publish,
+    }
+
+    /// Allocation order; unwind is its exact reverse, and Publish is
+    /// last so a failed allocation never exposes a half-built vnic.
+    pub fn alloc_order() -> [AllocStep; 6] {
+        [
+            AllocStep::Vnic,
+            AllocStep::TxRings,
+            AllocStep::RxRings,
+            AllocStep::CompletionRings,
+            AllocStep::Filters,
+            AllocStep::Publish,
+        ]
+    }
+
+    pub fn unwind_order(failed_at: AllocStep) -> [Option<AllocStep>; 6] {
+        let order = alloc_order();
+        let mut out = [None; 6];
+        let mut n = 0;
+        // Steps completed before the failure, in reverse order.
+        let mut completed = false;
+        for step in order.iter().rev() {
+            if *step == failed_at {
+                completed = true;
+                continue;
+            }
+            if completed && *step != AllocStep::Publish {
+                out[n] = Some(*step);
+                n += 1;
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn caps() -> Caps {
+            Caps {
+                max_vnics: 4,
+                max_tx_rings: 8,
+                max_rx_rings: 8,
+                max_filters: 64,
+            }
+        }
+        fn req() -> Request {
+            Request {
+                vnics: 1,
+                tx_rings: 1,
+                rx_rings: 1,
+                filters: 2,
+                tx_depth: 512,
+                rx_depth: 512,
+            }
+        }
+        #[test]
+        fn plan_admission() {
+            assert_eq!(plan(caps(), req()).unwrap().completion_depth, 1024);
+            let mut r = req();
+            r.vnics = 0;
+            assert_eq!(plan(caps(), r), Err(PlanError::NoVnic));
+            r = req();
+            r.filters = 0;
+            assert_eq!(plan(caps(), r), Err(PlanError::NoFilters));
+            r = req();
+            r.tx_depth = 500;
+            assert_eq!(plan(caps(), r), Err(PlanError::BadDepth));
+            r = req();
+            r.rx_rings = 9;
+            assert_eq!(plan(caps(), r), Err(PlanError::OverCaps));
+        }
+        #[test]
+        fn unwind_is_reverse_without_publish() {
+            assert_eq!(alloc_order()[5], AllocStep::Publish);
+            let u = unwind_order(AllocStep::Filters);
+            assert_eq!(u[0], Some(AllocStep::CompletionRings));
+            assert_eq!(u[1], Some(AllocStep::RxRings));
+            assert_eq!(u[2], Some(AllocStep::TxRings));
+            assert_eq!(u[3], Some(AllocStep::Vnic));
+            assert_eq!(u[4], None);
+            assert_eq!(unwind_order(AllocStep::Vnic), [None; 6]);
+        }
+    }
 }

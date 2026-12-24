@@ -86,6 +86,10 @@ pub mod accounting;
 pub mod admission;
 pub mod affinity;
 mod blocking;
+pub(crate) mod boost;
+pub mod bootstrap_install_rollback;
+pub mod bootstrap_ring_admission;
+pub mod bootstrap_slot_plan;
 pub mod budget;
 #[cfg(target_arch = "x86_64")]
 pub mod cache_allocation;
@@ -95,6 +99,7 @@ pub mod cpu_lifecycle;
 pub mod cputime;
 #[cfg(feature = "kernel-test")]
 mod cputime_tests;
+pub mod domain_scope;
 pub mod donation;
 pub mod eevdf;
 pub mod isolation;
@@ -135,6 +140,8 @@ pub use accounting::{
 pub use admission::{realtime_bandwidth, AdmissionError, RealtimeBandwidth, RT_CPU_LIMIT_PPM};
 pub use affinity::{Affinity, CpuId, CpuSet};
 pub use blocking::blocking_io_waker;
+pub use boost::tunables::{BoostTunable, BOOST_TUNABLES};
+pub use boost::BoostScheduler;
 pub use budget::{
     BudgetAccount, BudgetEligibility, BudgetView, ChargeOutcome, CpuBudget, ExhaustionPolicy,
     OverrunPolicy, PeriodBudget, ResourceBudget,
@@ -440,6 +447,11 @@ impl ParkedTasks {
         let entry = self.slots.get(index)?.task.as_ref()?;
         (entry.slot.id.raw() == cell.task && core::ptr::eq(Arc::as_ptr(&entry.slot.awake), cell))
             .then_some((index, entry))
+    }
+
+    fn for_cell_mut(&mut self, cpu: usize, cell: &WakeCell) -> Option<&mut ParkedSlot> {
+        let (index, _) = self.for_cell(cpu, cell)?;
+        self.slots.get_mut(index)?.task.as_mut()
     }
 
     fn clear(&mut self) {
@@ -1683,6 +1695,14 @@ pub fn current_address_space() -> Option<Arc<AddressSpace>> {
     active_user_as_slot().lock().clone()
 }
 
+/// [`current_address_space`] for NMI context: `None` as well when this CPU's
+/// slot lock is held, possibly by the code the NMI interrupted. The slot is
+/// per-CPU and only this CPU replaces it, so the reference taken here is
+/// never the last one and its drop frees nothing.
+pub fn try_current_address_space() -> Option<Arc<AddressSpace>> {
+    active_user_as_slot().slot.try_lock()?.clone()
+}
+
 /// A task's wake state, shared between its scheduler-owned slot and every
 /// `Waker` it has handed out. `flag` is the "needs-repoll" bit; `cpu` is
 /// the CPU whose runnable queue, parked map, or in-flight poll owns the slot —
@@ -1744,6 +1764,15 @@ pub(crate) struct WakeCell {
     /// Runtime accumulated while this resident slot ran through a direct
     /// handoff. Queue projections include it until dispatch or migration folds it.
     direct_runtime_cycles: AtomicU64,
+    /// The task blocked since it was last placed against its CPU's
+    /// virtual-time floor ([`TaskSlot::place_after_sleep`]). Set where a block
+    /// is known: when the slot parks, when the task blocks as the root of a
+    /// direct handoff, whose slot stays off every queue, and when a direct
+    /// target blocks, whose slot may stay in `READY`.
+    slept: AtomicBool,
+    /// What the boost policy knows about the task. Kept up only on the CPUs
+    /// that have the policy.
+    boost: boost::TaskBoost,
     /// The address space the task runs on next (Linux `task_struct::mm`):
     /// the only record of it, whichever path switches to the task. Empty
     /// while the task runs and for a kernel task.
@@ -1789,7 +1818,11 @@ impl WakeCell {
     /// first for a given wake owns the feed and the other sees zero.
     #[inline]
     pub(crate) fn take_wake_stamp(&self) -> u64 {
-        self.wake_cyc.swap(0, Ordering::Relaxed)
+        let stamp = self.wake_cyc.swap(0, Ordering::Relaxed);
+        if stamp != 0 {
+            self.boost.end_sleep(stamp);
+        }
+        stamp
     }
 
     /// Publish a wake: set the runnable bit, and return whether it was set
@@ -1811,6 +1844,17 @@ impl WakeCell {
         self.flag.swap(true, order)
     }
 
+    /// Count a sleep that a wake has ended as the task is queued, so that the
+    /// pick knows. The stamp of the wake stays for the dispatch, which counts
+    /// the sleep of a direct target whose slot never left the queue.
+    #[inline]
+    fn count_sleep(&self) {
+        let woken = self.wake_cyc.load(Ordering::Relaxed);
+        if woken != 0 {
+            self.boost.end_sleep(woken);
+        }
+    }
+
     /// The task stops running here. If it is still runnable its wait for a
     /// CPU starts now (Linux `sched_info_depart`), whatever an earlier wake
     /// stamped: a wake that found it running, such as a signal raised by its
@@ -1822,6 +1866,7 @@ impl WakeCell {
         if runnable {
             self.wake_cyc.store(now, Ordering::Relaxed);
         }
+        self.boost.depart(now);
         if let Some(cputime) = self.cputime.as_ref() {
             cputime.note_depart(runnable, now);
         }
@@ -1955,7 +2000,7 @@ fn sync_wake_affine_has_local_capacity(runnable_peer: bool) -> bool {
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn claim_direct_handoff_slot(cpu: usize, slot: &TaskSlot) -> Option<DirectHandoffTarget> {
+fn claim_direct_handoff_slot(cpu: usize, slot: &mut TaskSlot) -> Option<DirectHandoffTarget> {
     if !slot.awake.direct_eligible.load(Ordering::Acquire)
         || !direct_handoff_slot_eligible(slot, CpuId(cpu as u32))
     {
@@ -1971,6 +2016,8 @@ fn claim_direct_handoff_slot(cpu: usize, slot: &TaskSlot) -> Option<DirectHandof
     slot.awake.direct_claimed.store(true, Ordering::Release);
     slot.awake.flag.store(false, Ordering::Release);
     slot.awake.blocking_wake.store(false, Ordering::Release);
+    // The run about to start is a dispatch without the executor.
+    slot.settle_for_dispatch(cpu);
     let vruntime = slot.sched_vruntime();
     Some(DirectHandoffTarget {
         task,
@@ -1987,6 +2034,7 @@ fn claim_direct_handoff_slot(cpu: usize, slot: &TaskSlot) -> Option<DirectHandof
                 slot.sched_weight(),
             )),
             cgroup: slot.spec.cgroup,
+            boost_level: boost::level(slot),
         },
         reason: policy::DispatchReason::Policy,
     })
@@ -2006,7 +2054,10 @@ pub(crate) fn claim_direct_yield_target(cpu: usize, current: u64) -> Option<Dire
     }
     let mut ready = READY[cpu].lock();
     let queue = ready.as_mut()?;
-    let slot = queue.iter().find(|slot| {
+    if boost::wants_pick(cpu, queue) {
+        return None;
+    }
+    let slot = queue.iter_mut().find(|slot| {
         slot.awake.task != current
             && slot.awake.direct_eligible.load(Ordering::Acquire)
             && direct_handoff_slot_eligible(slot, CpuId(cpu as u32))
@@ -2094,10 +2145,9 @@ pub(crate) fn claim_direct_block_target(cpu: usize, current: u64) -> Option<Dire
         if !policy::policy_allows_direct_handoff(scheduler) {
             return None;
         }
-        let ready = READY[cpu].lock();
-        let queue = ready.as_ref()?;
-        let head = queue.front()?;
-        if !head.awake.executor_runnable() {
+        let mut ready = READY[cpu].lock();
+        let queue = ready.as_mut()?;
+        if !queue.front()?.awake.executor_runnable() || boost::wants_pick(cpu, queue) {
             return None;
         }
         // The executor offers a queued blocking-I/O wakee to the policy
@@ -2112,11 +2162,11 @@ pub(crate) fn claim_direct_block_target(cpu: usize, current: u64) -> Option<Dire
         let (slot, reason) = match preferred {
             Some(handle) => (
                 queue
-                    .iter()
+                    .iter_mut()
                     .find(|slot| slot.id == handle.task_id() && slot.awake.executor_runnable())?,
                 policy::DispatchReason::Wakeup,
             ),
-            None => (head, policy::DispatchReason::Policy),
+            None => (queue.front_mut()?, policy::DispatchReason::Policy),
         };
         if slot.awake.task == current {
             return None;
@@ -2157,27 +2207,30 @@ pub(crate) fn claim_direct_handoff_target(
     // A concurrent ownership change simply declines the optional handoff;
     // the durable activation node still drives ordinary dispatch.
     if cell.parked_location.load(Ordering::Acquire) != NOT_PARKED {
-        let parked = PARKED[cpu].lock();
-        let (_, entry) = parked.as_ref()?.for_cell(cpu, cell)?;
-        return claim_direct_handoff_slot(cpu, &entry.slot);
+        let mut parked = PARKED[cpu].lock();
+        let entry = parked.as_mut()?.for_cell_mut(cpu, cell)?;
+        return claim_direct_handoff_slot(cpu, &mut entry.slot);
     }
 
     let mut ready = READY[cpu].lock();
     let queue = ready.as_mut()?;
-    if let Some(slot) = queue.iter().find(|slot| Arc::ptr_eq(&slot.awake, cell)) {
+    if let Some(slot) = queue.iter_mut().find(|slot| Arc::ptr_eq(&slot.awake, cell)) {
         return claim_direct_handoff_slot(cpu, slot);
     }
     drop(ready);
-    let parked = PARKED[cpu].lock();
-    let slots = parked.as_ref()?;
-    let (_, entry) = slots.for_cell(cpu, cell)?;
-    claim_direct_handoff_slot(cpu, &entry.slot)
+    let mut parked = PARKED[cpu].lock();
+    let entry = parked.as_mut()?.for_cell_mut(cpu, cell)?;
+    claim_direct_handoff_slot(cpu, &mut entry.slot)
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn release_direct_handoff_target(cell: &WakeCell, completed: bool) {
     if completed {
         cell.flag.store(true, Ordering::SeqCst);
+    } else if !cell.flag.load(Ordering::SeqCst) {
+        // It blocked, and sleeps wherever its slot is: in PARKED, or still in
+        // READY if it was claimed from there.
+        cell.slept.store(true, Ordering::Relaxed);
     }
     cell.direct_claimed.store(false, Ordering::SeqCst);
     // A wake may have arrived while direct_claimed suppressed activation.
@@ -2276,6 +2329,8 @@ fn new_wake_cell_with_cputime(
         direct_eligible: AtomicBool::new(direct_eligible),
         direct_claimed: AtomicBool::new(false),
         direct_runtime_cycles: AtomicU64::new(0),
+        slept: AtomicBool::new(false),
+        boost: boost::TaskBoost::new(),
         mm: task_mm::TaskMm::new(),
         last_run_cycles: AtomicU64::new(0),
         sync_requeue_cpu: AtomicU32::new(NO_SYNC_REQUEUE_CPU),
@@ -2435,21 +2490,34 @@ static WAKE_PENDING: [PerCpuHandoffFlag; narf_lib::percpu::MAX_CPUS] =
 static NEED_RESCHED: [PerCpuHandoffFlag; narf_lib::percpu::MAX_CPUS] =
     [const { PerCpuHandoffFlag(AtomicBool::new(false)) }; narf_lib::percpu::MAX_CPUS];
 
-/// Per-CPU virtual-time floor (EEVDF-lite; see
-/// `specification/scheduling-policies.md` §4): the maximum `vruntime` this CPU
-/// has dispatched. Monotone (`fetch_max` at dispatch). A newly admitted task is
+/// Per-CPU virtual-time floors (EEVDF-lite; see
+/// `specification/scheduling-policies.md` §4), one per scheduling class: the
+/// maximum `vruntime` this CPU has dispatched in that class, less a base slice
+/// for a boosted run, see [`TaskSlot::advance_vfloor`] (for the idle
+/// class, plus the fair service since: see [`bump_vfloor`]). Monotone
+/// (`fetch_max` at dispatch, and at the ticks of a task that runs on alone past
+/// its slice, see [`advance_lone_vfloor`]). A newly admitted task is
 /// placed here so it neither starves the queue (starting at 0 = infinite credit)
-/// nor jumps ahead; a long sleeper's credit is clamped to one base slice of
-/// real time behind it (`vfloor - BASE * NICE_0_LOAD / weight`), and cross-CPU
-/// origin skew after a steal is
-/// renormalised against it. Read-only to policies via the core helper below.
-/// Cache-line-padded per-CPU floor cell — each CPU bumps its own `VFLOOR` at
+/// nor jumps ahead; a long sleeper is placed no further than one base slice of
+/// real time behind it (`vfloor - BASE * NICE_0_LOAD / weight`) when it wakes,
+/// and cross-CPU origin skew after a steal is renormalised against it.
+///
+/// Classes have a floor each because a class is only ever ordered by virtual
+/// runtime within itself, while a higher one can take the CPU for as long as it
+/// likes. With one floor for all of them, seconds of a realtime task or of the
+/// interactive receive pump would place every task that wakes in the default
+/// class seconds behind the ones that stayed runnable there. Linux keeps
+/// realtime work out of `cfs_rq` virtual time for the same reason.
+///
+/// Read-only to policies via the core helper below.
+/// Cache-line-padded per-CPU cell — each CPU bumps its own floors at
 /// every dispatch, so padding to 64 bytes stops one CPU's write from
 /// invalidating a neighbour's line (no false sharing).
 #[repr(align(64))]
-struct VFloorCell(AtomicU64);
+struct VFloorCell([AtomicU64; SchedClass::COUNT]);
 static VFLOOR: [VFloorCell; narf_lib::percpu::MAX_CPUS] =
-    [const { VFloorCell(AtomicU64::new(0)) }; narf_lib::percpu::MAX_CPUS];
+    [const { VFloorCell([const { AtomicU64::new(0) }; SchedClass::COUNT]) };
+        narf_lib::percpu::MAX_CPUS];
 
 /// EEVDF virtual-deadline horizon and lag-clamp width, in TSC cycles. Derived
 /// from the existing time-slice constant rather than a new wall-clock magic
@@ -2464,24 +2532,82 @@ static VFLOOR: [VFloorCell; narf_lib::percpu::MAX_CPUS] =
 /// Linux, where the EEVDF slice is `sysctl_sched_base_slice`.
 pub(crate) const EEVDF_BASE_SLICE: u64 = stackful::DEFAULT_SLICE_CYCLES / 16;
 
-/// Read a CPU's virtual-time floor (see [`VFLOOR`]). `0` before the CPU has
-/// dispatched anything.
+/// Read a CPU's virtual-time floor for `class` (see [`VFLOOR`]). `0` before the
+/// CPU has dispatched anything of it.
 #[inline]
-pub(crate) fn vfloor(cpu: usize) -> u64 {
-    if cpu < VFLOOR.len() {
-        VFLOOR[cpu].0.load(Ordering::Relaxed)
-    } else {
-        0
+pub(crate) fn vfloor(cpu: usize, class: SchedClass) -> u64 {
+    VFLOOR.get(cpu).map_or(0, |floors| {
+        floors.0[class.rank() as usize].load(Ordering::Relaxed)
+    })
+}
+
+/// Every class's floor on `cpu`, indexed by [`SchedClass::rank`], for a scan
+/// that meets several classes.
+#[inline]
+pub(crate) fn vfloors(cpu: usize) -> [u64; SchedClass::COUNT] {
+    VFLOOR.get(cpu).map_or([0; SchedClass::COUNT], |floors| {
+        core::array::from_fn(|rank| floors.0[rank].load(Ordering::Relaxed))
+    })
+}
+
+/// Advance a CPU's virtual-time floor for `class` to at least `v` (monotone).
+/// Called at dispatch with the picked task's `vruntime`, on the CPU itself.
+///
+/// Fair service also moves the idle class's floor on by as much. That class
+/// gets its tiny share by how far the work above it has come since it last ran
+/// (`eevdf::IDLE_BYPASS_INTERVAL`).
+#[inline]
+fn bump_vfloor(cpu: usize, class: SchedClass, v: u64) {
+    let Some(floors) = VFLOOR.get(cpu) else {
+        return;
+    };
+    let before = floors.0[class.rank() as usize].fetch_max(v, Ordering::Relaxed);
+    if v > before && matches!(class, SchedClass::Batch | SchedClass::Default) {
+        floors.0[SchedClass::Idle.rank() as usize].fetch_add(v - before, Ordering::Relaxed);
     }
 }
 
-/// Advance a CPU's virtual-time floor to at least `v` (monotone). Called at
-/// dispatch with the picked task's `vruntime`.
-#[inline]
-fn bump_vfloor(cpu: usize, v: u64) {
-    if cpu < VFLOOR.len() {
-        VFLOOR[cpu].0.fetch_max(v, Ordering::Relaxed);
+/// Bring this CPU's virtual-time floor up to the running task `current`, which
+/// has been on the CPU for `ran` cycles of its own and stays there because
+/// nothing else here can run.
+///
+/// Such a task is not dispatched again, so the floor would stand still at its
+/// last dispatch while its runtime grows. A task placed at that old floor would
+/// then hold the CPU for as long as `current` had run alone. Linux has no such
+/// gap: `update_curr` runs on every tick, and `place_entity` places against an
+/// average that includes `rq->curr`.
+///
+/// `ran` must not exceed what the executor will charge for the time so far. A
+/// floor past the task's own runtime would leave it behind everything placed
+/// there, and so make it the one that holds the CPU.
+pub(crate) fn advance_lone_vfloor(current: u64, ran: u64) {
+    let cpu = narf_lib::percpu::current_cpu();
+    if cpu >= CURRENT_SCHED.len() {
+        return;
     }
+    let snap = &CURRENT_SCHED[cpu];
+    // A nested poll leaves the snapshot of the task that it ran.
+    if snap.id.load(Ordering::Relaxed) != current {
+        return;
+    }
+    // Up to a base slice of a boosted run may cost next to nothing.
+    let ran = match snap.boost_level.load(Ordering::Relaxed) {
+        0 => ran,
+        _ => ran.saturating_sub(tunables::base_slice_cycles()),
+    };
+    let class = SchedClass::from_rank(snap.class_rank.load(Ordering::Relaxed));
+    let weight = eevdf::weight(
+        class,
+        Priority(snap.priority.load(Ordering::Relaxed)),
+        snap.cgroup_weight.load(Ordering::Relaxed),
+    );
+    bump_vfloor(
+        cpu,
+        class,
+        snap.vruntime
+            .load(Ordering::Relaxed)
+            .saturating_add(eevdf::calc_delta_fair(ran, weight)),
+    );
 }
 
 /// Per-CPU snapshot of the running task's scheduling identity, published ONCE at
@@ -2505,6 +2631,7 @@ struct CurrentSched {
     batch: AtomicBool,
     cgroup_weight: core::sync::atomic::AtomicU32,
     cgroup_idle: AtomicBool,
+    boost_level: core::sync::atomic::AtomicU8,
 }
 static CURRENT_SCHED: [CurrentSched; narf_lib::percpu::MAX_CPUS] = [const {
     CurrentSched {
@@ -2517,6 +2644,7 @@ static CURRENT_SCHED: [CurrentSched; narf_lib::percpu::MAX_CPUS] = [const {
         batch: AtomicBool::new(false),
         cgroup_weight: core::sync::atomic::AtomicU32::new(priority::CGROUP_CPU_WEIGHT_DEFAULT),
         cgroup_idle: AtomicBool::new(false),
+        boost_level: core::sync::atomic::AtomicU8::new(0),
     }
 }; narf_lib::percpu::MAX_CPUS];
 
@@ -2713,6 +2841,7 @@ fn publish_current_sched(cpu: usize, slot: &TaskSlot) {
         .store(slot.spec.cgroup.weight, Ordering::Relaxed);
     s.cgroup_idle
         .store(slot.spec.cgroup.idle, Ordering::Relaxed);
+    s.boost_level.store(boost::level(slot), Ordering::Relaxed);
     // id LAST: a same-CPU reader that sees the matching id has, by program
     // order, also seen the fields above.
     s.id.store(slot.id.raw(), Ordering::Relaxed);
@@ -2734,6 +2863,7 @@ pub(crate) fn current_sched_snapshot(cpu: usize) -> policy::CurrentTask {
             idle: s.cgroup_idle.load(Ordering::Relaxed),
             ..Default::default()
         },
+        boost_level: s.boost_level.load(Ordering::Relaxed),
     }
 }
 
@@ -2748,6 +2878,7 @@ pub(crate) fn publish_sched_snapshot(cpu: usize, saved: policy::CurrentTask) {
     s.cgroup_weight
         .store(saved.cgroup.weight, Ordering::Relaxed);
     s.cgroup_idle.store(saved.cgroup.idle, Ordering::Relaxed);
+    s.boost_level.store(saved.boost_level, Ordering::Relaxed);
     s.id.store(saved.id.raw(), Ordering::Relaxed);
     s.seq.fetch_add(1, Ordering::Release);
 }
@@ -2929,15 +3060,16 @@ pub(crate) fn wake_preempt_policy_decision(
     // protects its virtual request, and tests eligibility once that has run
     // out. See `EevdfScheduler::wakeup_preemption`.
     let dispatch_vruntime = snap.vruntime.load(Ordering::Relaxed);
+    let class = SchedClass::from_rank(snap.class_rank.load(Ordering::Relaxed));
     let ctx = policy::CpuSchedContext {
         cpu: CpuId(cpu as u32),
         topology: topology::current(),
-        vfloor: vfloor(cpu),
+        vfloor: vfloor(cpu, class),
         elapsed,
         quantum_unit: policy::active_quantum_unit(),
         current: policy::CurrentTask {
             id: TaskId(current_id),
-            class: crate::priority::SchedClass::from_rank(snap.class_rank.load(Ordering::Relaxed)),
+            class,
             priority: crate::priority::Priority(snap.priority.load(Ordering::Relaxed)),
             batch: snap.batch.load(Ordering::Relaxed),
             vruntime: dispatch_vruntime,
@@ -2947,6 +3079,7 @@ pub(crate) fn wake_preempt_policy_decision(
                 idle: snap.cgroup_idle.load(Ordering::Relaxed),
                 ..Default::default()
             },
+            boost_level: snap.boost_level.load(Ordering::Relaxed),
         },
     };
     let cpu_id = CpuId(cpu as u32);
@@ -3334,7 +3467,7 @@ pub fn for_each_peer_load(mut f: impl FnMut(policy::CpuLoad)) {
             cpu: CpuId(c as u32),
             nr_queued: nr,
             idle: CPU_HALTED[c].load(Ordering::SeqCst),
-            vfloor: vfloor(c),
+            vfloor: vfloor(c, SchedClass::Default),
         });
     }
 }
@@ -3469,15 +3602,16 @@ pub(crate) fn scheduler_on_tick(current_id: u64, elapsed: u64) {
         return;
     }
     let dispatch_vruntime = snap.vruntime.load(Ordering::Relaxed);
+    let class = SchedClass::from_rank(snap.class_rank.load(Ordering::Relaxed));
     let ctx = policy::CpuSchedContext {
         cpu: CpuId(cpu as u32),
         topology: topology::current(),
-        vfloor: vfloor(cpu),
+        vfloor: vfloor(cpu, class),
         elapsed,
         quantum_unit: policy::active_quantum_unit(),
         current: policy::CurrentTask {
             id: TaskId(current_id),
-            class: crate::priority::SchedClass::from_rank(snap.class_rank.load(Ordering::Relaxed)),
+            class,
             priority: crate::priority::Priority(snap.priority.load(Ordering::Relaxed)),
             batch: snap.batch.load(Ordering::Relaxed),
             vruntime: dispatch_vruntime,
@@ -3487,6 +3621,7 @@ pub(crate) fn scheduler_on_tick(current_id: u64, elapsed: u64) {
                 idle: snap.cgroup_idle.load(Ordering::Relaxed),
                 ..Default::default()
             },
+            boost_level: snap.boost_level.load(Ordering::Relaxed),
         },
     };
     let cpu_id = CpuId(cpu as u32);
@@ -4631,7 +4766,8 @@ pub(crate) struct TaskSlot {
     /// `specification/scheduling-policies.md` §4). Charged
     /// `elapsed * NICE_0_LOAD / weight` at the same charge sites as
     /// `account` — no extra `rdtsc`. Frozen while the task is parked (not
-    /// dispatched), which is
+    /// dispatched), and brought forward to within one base slice of the CPU's
+    /// floor when it wakes ([`TaskSlot::place_after_sleep`]): what is left is
     /// the sleeper credit an eligibility policy reads. Core-owned metadata
     /// projected read-only to policies via `TaskMeta::vruntime`; a policy never
     /// writes it. Initialised to the target CPU's `VFLOOR` at admission so a new
@@ -4666,6 +4802,36 @@ impl TaskSlot {
             .wrapping_add(eevdf::calc_delta_fair(elapsed, self.sched_weight()));
     }
 
+    /// Charge a run that the executor dispatched. A boosted one costs less.
+    #[inline]
+    fn charge_dispatch(&mut self, elapsed: u64) {
+        if self.dispatch_reason == policy::DispatchReason::Boost {
+            let delta = boost::boosted_delta(
+                elapsed,
+                self.sched_weight(),
+                self.awake.boost.dispatched_level(),
+            );
+            self.vruntime = self.vruntime.wrapping_add(delta);
+        } else {
+            self.charge_vruntime(elapsed);
+        }
+    }
+
+    /// Advance the virtual-time floor of `cpu` to this slot, which it is about
+    /// to run. A boosted task runs ahead of its turn, and others must not start
+    /// behind it by as much. They must not start further back than a boosted
+    /// task may be ahead either: a light task that has the CPU to itself is
+    /// boosted at every wake, and would leave the floor behind for good.
+    #[inline]
+    fn advance_vfloor(&self, cpu: usize) {
+        let ahead = if self.dispatch_reason == policy::DispatchReason::Boost {
+            boost::reach(self.sched_weight())
+        } else {
+            0
+        };
+        bump_vfloor(cpu, self.spec.class, self.vruntime.saturating_sub(ahead));
+    }
+
     /// Include service accrued while the slot remained in the run queue,
     /// charged at the same weight as an executor dispatch.
     #[inline]
@@ -4681,6 +4847,67 @@ impl TaskSlot {
     fn fold_direct_runtime(&mut self) {
         let direct = self.awake.direct_runtime_cycles.swap(0, Ordering::AcqRel);
         self.charge_vruntime(direct);
+    }
+
+    /// Place a task that slept ([`WakeCell::slept`]) and is about to compete or
+    /// run on `cpu`: at most one base slice of real time behind the CPU's
+    /// floor, whatever it slept through.
+    ///
+    /// A bound that a policy only reads the runtime through
+    /// ([`eevdf::v_eff`]) does not do: it moves with the floor, and a runtime
+    /// left far behind it stays there however much the task runs, so the task
+    /// would win every pick until it had run for as long as it had slept. Linux `place_entity` likewise
+    /// writes the new `se->vruntime` when it enqueues a waking entity.
+    ///
+    /// Once per sleep. A task that stayed runnable is owed whatever it lags by.
+    #[inline]
+    fn place_after_sleep(&mut self, cpu: usize) {
+        if !self.awake.slept.load(Ordering::Relaxed) {
+            return;
+        }
+        self.awake.slept.store(false, Ordering::Relaxed);
+        self.awake.count_sleep();
+        self.fold_direct_runtime();
+        let floor = vfloor(cpu, self.spec.class);
+        if self.vruntime < floor {
+            self.vruntime = eevdf::v_eff(self.vruntime, floor, self.sched_weight());
+        }
+    }
+
+    /// Settle the runtime of a task that is about to run on `cpu`: placed after
+    /// a sleep that nothing placed it for yet, and no further behind the floor
+    /// than [`eevdf::lag_limit`].
+    #[inline]
+    fn settle_for_dispatch(&mut self, cpu: usize) {
+        self.place_after_sleep(cpu);
+        let floor = vfloor(cpu, self.spec.class);
+        if self.sched_vruntime() < floor {
+            let slice = user_policy::request_slice_cycles(self);
+            let least = floor.saturating_sub(eevdf::lag_limit(slice, self.sched_weight()));
+            if self.sched_vruntime() < least {
+                self.fold_direct_runtime();
+                self.vruntime = self.vruntime.max(least);
+            }
+        }
+    }
+
+    /// Move the task to `class`, whose virtual time is another clock: it keeps
+    /// its lag, to within one base slice.
+    fn set_class(&mut self, cpu: usize, class: SchedClass) {
+        let old = self.spec.class;
+        if old == class {
+            return;
+        }
+        self.fold_direct_runtime();
+        let old_weight = self.sched_weight();
+        self.spec.class = class;
+        self.vruntime = eevdf::rebase_vruntime(
+            self.vruntime,
+            vfloor(cpu, old),
+            vfloor(cpu, class),
+            old_weight,
+            self.sched_weight(),
+        );
     }
 }
 
@@ -5019,7 +5246,7 @@ pub fn init() {
         RUNNABLE_STATE[cpu].class_mask.store(0, Ordering::Release);
         let _ = URGENT_WAKE[cpu].take_task();
     }
-    // Wire the default `ClassScheduler` into the policy slot
+    // Wire the default policy into the policy slot
     // before any `run_until_empty` call dispatches. Idempotent — if a
     // smoke installed an alternative impl ahead of init, leave it.
     policy::install_default_if_unset();
@@ -5090,8 +5317,8 @@ pub fn __reset_queues_for_test() {
     // behind. `smoke_scheduler_vruntime_accumulates_and_floor_inits` asserts
     // the admitted vruntime is small "with the test's fresh queues", which is
     // only true if the floor is part of what gets freshened.
-    for cell in VFLOOR.iter() {
-        cell.0.store(0, Ordering::Release);
+    for floor in VFLOOR.iter().flat_map(|cell| cell.0.iter()) {
+        floor.store(0, Ordering::Release);
     }
     // Clear pending tick-rebalance migrations + the balancer's per-CPU tick
     // counter so a request recorded by one smoke can't carry into the next.
@@ -5111,6 +5338,11 @@ pub fn __reset_queues_for_test() {
     policy::__reset_balance_state_for_test();
     eevdf::__reset_idle_bypass_for_test();
     user_policy::reset_for_test();
+    // The installed policy is part of the fresh state too: reinstall
+    // the boot default so a smoke that installed (or restored to) a
+    // non-default policy cannot leak it into the next smoke. A smoke
+    // that needs a specific policy installs it after resetting.
+    policy::reinstall_default_for_test();
 }
 
 /// Test-only hook: build a scheduler waker for a synthetic parked waiter.
@@ -6339,6 +6571,7 @@ fn try_activate_parked_local(cell: &WakeCell) -> bool {
             entry
         };
         let mut entry = entry;
+        entry.slot.place_after_sleep(cpu);
         publish_possible_class(cpu, entry.slot.spec.class.rank());
         publish_class_fifo_shape(cpu, &mut entry.slot);
         note_runnable_peer(cpu as u32, entry.slot.id.raw());
@@ -6727,6 +6960,7 @@ fn park_slot(
         unlink_parked_wake(cpu, &entry.slot.awake);
         Some(entry)
     } else {
+        cell.slept.store(true, Ordering::Relaxed);
         None
     }
 }
@@ -6776,17 +7010,25 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
     // infinitely starved) nor jumps ahead of resident work. Requeue/Migrate keep
     // the task's accumulated vruntime (migration renormalises it separately).
     if matches!(reason, policy::TaskEnqueueReason::Admitted) {
-        slot.vruntime = vfloor(cpu);
+        slot.vruntime = vfloor(cpu, slot.spec.class);
+        slot.awake.slept.store(false, Ordering::Relaxed);
     } else if matches!(reason, policy::TaskEnqueueReason::Migrated) {
         // A migrated task's vruntime originated against its SOURCE CPU's floor;
         // clamp it into one base slice of real time around the destination
         // floor (virtual width scaled by weight) so cross-CPU origin skew can
         // neither grant unbounded credit nor bury the task.
         let width = eevdf::calc_delta_fair(EEVDF_BASE_SLICE, slot.sched_weight());
-        let lo = vfloor(cpu).saturating_sub(width);
-        let hi = vfloor(cpu).saturating_add(width);
+        let floor = vfloor(cpu, slot.spec.class);
+        let lo = floor.saturating_sub(width);
+        let hi = floor.saturating_add(width);
         slot.fold_direct_runtime();
         slot.vruntime = slot.vruntime.clamp(lo, hi);
+        slot.awake.count_sleep();
+        slot.awake.slept.store(false, Ordering::Relaxed);
+    } else if slot.awake.executor_runnable() {
+        // A wake: out of PARKED, or of a task that blocked as the root of a
+        // direct handoff and is back from its executor.
+        slot.place_after_sleep(cpu);
     }
     // Record ownership before deciding between runnable and parked storage. A
     // racing waker's parked token names the same CPU whose storage receives
@@ -7390,6 +7632,12 @@ where
         user_scheduling.control.cputime.clone(),
     );
     user_policy::bind(&user_scheduling, &awake);
+    if boost::active(narf_lib::percpu::current_cpu()) {
+        let parent = stackful::current_stackful_waker().and_then(|w| scheduler_wake_cell(&w));
+        if let Some(parent) = parent {
+            awake.boost.inherit(&parent.boost);
+        }
+    }
     // Preserve the load-aware admission decision through the child's first
     // dispatch. Without this short locality window, an idle CPU can steal a
     // freshly admitted remote child while the forking parent is still filling
@@ -7997,6 +8245,7 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
                 let mut entry = entry?;
                 unlink_parked_wake(cpu, &entry.slot.awake);
                 activated_reason = Some(entry.reason);
+                entry.slot.place_after_sleep(cpu);
                 // The slot is queue-visible from here on, whichever way the
                 // donation below ends.
                 publish_class_fifo_shape(cpu, &mut entry.slot);
@@ -9149,7 +9398,7 @@ pub fn poll_one_round() -> usize {
         let Some((_handle, mut slot)) = policy::with_scheduler(cpu_id, |scheduler| {
             let mut q = READY[cpu].lock();
             q.as_mut()
-                .and_then(|d| policy::pick_next_slot(scheduler, cpu_id, d))
+                .and_then(|d| policy::pick_next_slot_in_turn(scheduler, cpu_id, d))
         }) else {
             break;
         };
@@ -9192,8 +9441,10 @@ pub fn poll_one_round() -> usize {
         // Advance this CPU's EEVDF virtual-time floor to the dispatched task's
         // vruntime (monotone), then publish its scheduling snapshot so a later
         // wake-preemption check can read it. See VFLOOR / CURRENT_SCHED.
+        slot.settle_for_dispatch(cpu);
         slot.fold_direct_runtime();
-        bump_vfloor(cpu, slot.vruntime);
+        slot.advance_vfloor(cpu);
+        boost::note_dispatch(cpu, &slot);
         publish_current_sched(cpu, &slot);
         let waker = make_waker(slot.awake.clone());
         let mut ctx = Context::from_waker(&waker);
@@ -9250,13 +9501,16 @@ pub fn poll_one_round() -> usize {
         user_policy::charge(&slot, cpu, elapsed);
         policy::account_task_runtime(cpu, slot.id, elapsed, slot.dispatch_reason);
         let burst_outcome = slot.account.charge(elapsed, &slot.spec.budget);
-        // A config write that landed mid-poll folds here, at the
-        // slice-end charge boundary (the running-thread case).
-        refresh_slot_cgroup(&mut slot);
         // Weighted EEVDF: charge the cycles this dispatch ran to the
         // task's virtual runtime at its effective weight (nice scaled
         // by hierarchical cpu.weight; see VFLOOR / TaskSlot::vruntime).
-        slot.charge_vruntime(elapsed);
+        slot.charge_dispatch(elapsed);
+        // A config write that landed mid-poll folds here, at the
+        // slice-end charge boundary (the running-thread case). It comes
+        // after the charge, as `reweight_entity` calls `update_curr`
+        // first: the time was run at the old weight, and the lag that a
+        // new weight scales is the one that includes it.
+        refresh_slot_cgroup(&mut slot);
         // cpu.max: charge the real elapsed to the shared quota groups.
         #[cfg(feature = "cgroup")]
         crate::cgroup::charge_cgroup_cpu(&slot, elapsed, end.as_cycles());
@@ -9300,7 +9554,7 @@ pub fn poll_one_round() -> usize {
                         continue;
                     }
                     ChargeOutcome::Demote => {
-                        slot.spec.class = SchedClass::Idle;
+                        slot.set_class(cpu, SchedClass::Idle);
                     }
                     ChargeOutcome::Throttle => {
                         slot.awake.flag.store(false, Ordering::Release);
@@ -9413,7 +9667,7 @@ fn idle_wait(next_deadline: Option<u64>) {
 /// The `block_on` bridge's halt: `idle_wait(None)` made race-free the way
 /// the executor's idle commit is.
 ///
-/// Two wakes used to be lost here, each costing the bridged future a wait
+/// Three wakes used to be lost here, each costing the bridged future a wait
 /// until this CPU's next unrelated interrupt (on a tickless CPU, the next
 /// armed timer):
 ///
@@ -9427,6 +9681,9 @@ fn idle_wait(next_deadline: Option<u64>) {
 ///    to a CPU published as halted, and the bridge published nothing, so a
 ///    wake from another CPU's interrupt or task set the awake flag and
 ///    left this CPU in `hlt`.
+/// 3. Same-CPU timer softirq: a timer interrupt after the last
+///    `bridge_pump` leaves the due timers whose waker is not hard-IRQ safe
+///    to the softirq, which only the bridge's own next round runs.
 ///
 /// Linux parity: a task blocked in `wait_for_completion` lets its CPU
 /// idle through the scheduler, whose idle entry is `sti;hlt` after
@@ -9464,7 +9721,15 @@ fn bridge_idle_wait(awake: &WakeCell) {
     BRIDGE_HALTED[cpu].store(true, Ordering::SeqCst);
     CPU_HALTED[cpu].store(true, Ordering::SeqCst);
     core::sync::atomic::fence(Ordering::SeqCst);
-    let woke = awake.flag.load(Ordering::SeqCst) || NEED_RESCHED[cpu].swap(false, Ordering::SeqCst);
+    let woke = awake.flag.load(Ordering::SeqCst)
+        || NEED_RESCHED[cpu].swap(false, Ordering::SeqCst)
+        // A timer interrupt since the loop's last `bridge_pump` raised a
+        // timer softirq. A due soft hrtimer is then no longer the
+        // clockevent's next event, so with the tick stopped nothing would
+        // end the halt (the timer wheel would end it a jiffy late); the
+        // caller's next `bridge_pump` runs it (Linux runs it at `irq_exit`,
+        // and `can_stop_idle_tick` refuses to idle over one).
+        || narf_time::softirq_pending_local();
     if !woke {
         // SAFETY: IRQs are masked (above) and the final check passed;
         // returns with IRQs masked.
@@ -9883,8 +10148,10 @@ pub fn run_until_empty() {
             // Advance this CPU's EEVDF virtual-time floor to the dispatched
             // task's vruntime (monotone), then publish its scheduling snapshot
             // for a later wake-preemption check. See VFLOOR / CURRENT_SCHED.
+            slot.settle_for_dispatch(cpu);
             slot.fold_direct_runtime();
-            bump_vfloor(cpu, slot.vruntime);
+            slot.advance_vfloor(cpu);
+            boost::note_dispatch(cpu, &slot);
             publish_current_sched(cpu, &slot);
 
             // Linux-style `active_mm` handoff: a task of the address space
@@ -9984,13 +10251,16 @@ pub fn run_until_empty() {
             user_policy::charge(&slot, cpu, elapsed);
             policy::account_task_runtime(cpu, slot.id, elapsed, slot.dispatch_reason);
             let burst_outcome = slot.account.charge(elapsed, &slot.spec.budget);
-            // A config write that landed mid-poll folds here, at the
-            // slice-end charge boundary (the running-thread case).
-            refresh_slot_cgroup(&mut slot);
             // Weighted EEVDF: charge the cycles this dispatch ran to the
             // task's virtual runtime at its effective weight (nice scaled
             // by hierarchical cpu.weight; see VFLOOR / TaskSlot::vruntime).
-            slot.charge_vruntime(elapsed);
+            slot.charge_dispatch(elapsed);
+            // A config write that landed mid-poll folds here, at the
+            // slice-end charge boundary (the running-thread case). It comes
+            // after the charge, as `reweight_entity` calls `update_curr`
+            // first: the time was run at the old weight, and the lag that a
+            // new weight scales is the one that includes it.
+            refresh_slot_cgroup(&mut slot);
             // cpu.max: charge the real elapsed to the shared quota groups.
             #[cfg(feature = "cgroup")]
             crate::cgroup::charge_cgroup_cpu(&slot, elapsed, end.as_cycles());
@@ -10046,7 +10316,7 @@ pub fn run_until_empty() {
                             // Hot cutover: mutate the slot's class
                             // to Idle so it only polls when no
                             // Default/Interactive/Realtime peer is runnable.
-                            slot.spec.class = SchedClass::Idle;
+                            slot.set_class(cpu, SchedClass::Idle);
                         }
                         ChargeOutcome::Throttle => {
                             // Clear awake so the next round skips
@@ -11285,7 +11555,7 @@ fn steal_key(slot: &TaskSlot, eligibility: BudgetEligibility, victim: usize) -> 
         priority: slot.spec.priority,
         vruntime: slot
             .sched_vruntime()
-            .max(vfloor(victim).saturating_sub(EEVDF_BASE_SLICE)),
+            .max(vfloor(victim, slot.spec.class).saturating_sub(EEVDF_BASE_SLICE)),
         rt_order: user_policy::order(slot),
         // Mirror `TaskMeta::from_slot_at`: a DL task's absolute CBS
         // deadline is its EDF key; native budgeted tasks keep their
@@ -12682,6 +12952,8 @@ fn block_on_inner<F: Future>(mut fut: F, allow_halt: bool) -> F::Output {
         direct_eligible: AtomicBool::new(false),
         direct_claimed: AtomicBool::new(false),
         direct_runtime_cycles: AtomicU64::new(0),
+        slept: AtomicBool::new(false),
+        boost: boost::TaskBoost::new(),
         mm: task_mm::TaskMm::new(),
         last_run_cycles: AtomicU64::new(0),
         sync_requeue_cpu: AtomicU32::new(NO_SYNC_REQUEUE_CPU),

@@ -7,7 +7,7 @@
 //! EMLINK and ENAMETOOLONG, never the mapper's fallback.
 use narf_filesystem::FsError;
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::errno::{EBADMSG, EMFILE, EMLINK, ENAMETOOLONG, EUCLEAN};
+use narf_lib::errno::{EBADMSG, EEXIST, EMFILE, EMLINK, ENAMETOOLONG, EUCLEAN};
 
 fn smoke_fs_integrity_errnos_reach_userspace() -> TestResult {
     let general = [
@@ -40,6 +40,9 @@ fn smoke_fs_integrity_errnos_reach_userspace() -> TestResult {
         if crate::mount_api::mount_error_errno(error) != errno {
             return TestResult::Fail("mount(2) hid EUCLEAN/EBADMSG behind EINVAL");
         }
+    }
+    if crate::mount_api::mount_error_errno(FsError::AlreadyExists) != EEXIST {
+        return TestResult::Fail("device_list_add's EEXIST must reach mount(2)");
     }
     if super::rename_errno(FsError::TooManyLinks) != (-EMLINK) as u64 {
         return TestResult::Fail("ext4_rename's EMLINK must reach rename(2)");

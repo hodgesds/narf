@@ -95,21 +95,20 @@ use alloc::vec::Vec;
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_io::pool::DmaPool;
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::cpumask::CpuMask;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::pci::{
     alloc_msix_config_vector, bind_config_msix_vector, bind_queue_msix_vector, discover, map_cap,
-    MsixQueueBinding, VirtioCaps, VirtioPciError, VirtioRegion, CC_DEVICE_FEATURE,
-    CC_DEVICE_FEATURE_SELECT, CC_DEVICE_STATUS, CC_DRIVER_FEATURE, CC_DRIVER_FEATURE_SELECT,
-    CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE, CC_QUEUE_NOTIFY_OFF,
-    CC_QUEUE_SELECT, CC_QUEUE_SIZE,
+    MsixQueueBinding, VirtioCaps, VirtioPciError, VirtioRegion, CC_DEVICE_STATUS, CC_QUEUE_DESC,
+    CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE, CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT,
+    CC_QUEUE_SIZE,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
 use crate::{
-    VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
+    VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
 };
 
@@ -537,6 +536,7 @@ const TX_POOL_CAP: usize = 32;
 const RX_POOL_CAP: usize = 256;
 
 pub struct VirtioNetPci {
+    dma: DmaDevice,
     common: VirtioRegion,
     notify: VirtioRegion,
     /// Device-specific config region. `None` when the device didn't
@@ -1421,6 +1421,7 @@ impl VirtioNetPci {
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Self, VirtioPciError> {
+        let dma = crate::pci::configure_dma(device)?;
         let cfg_phys = match device.kind {
             narf_bus::BusKind::Pcie { cfg_phys, .. } => cfg_phys.raw(),
             _ => 0,
@@ -1433,145 +1434,68 @@ impl VirtioNetPci {
         let notify = unsafe { map_cap(device, &caps.notify) }?;
         let notify_off_multiplier = caps.notify.notify_off_multiplier;
 
-        // Reset, wait for the device to acknowledge it, then ACK +
-        // DRIVER. The VirtIO PCI common-config driver requirements say
-        // that after writing 0 to device_status the driver must wait
-        // for a read of it to return 0 before reinitializing the
-        // device; Linux `vp_reset` (virtio_pci_modern.c) does this by
-        // polling `vp_modern_get_status` after `vp_modern_set_status(0)`.
-        // A device still resetting could otherwise drop or mix the
-        // ACKNOWLEDGE write and the feature negotiation that follows.
-        // SAFETY: identity-mapped MMIO.
-        unsafe { common.write8(CC_DEVICE_STATUS, 0) };
-        let reset_done = narf_scheduler::responsive_spin_until(
-            // SAFETY: identity-mapped MMIO.
-            || unsafe { common.read8(CC_DEVICE_STATUS) } == 0,
-            narf_time::Deadline::after_ms(1_000),
-        );
-        if !reset_done {
-            return Err(VirtioPciError::CompletionTimeout);
-        }
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            common.write8(CC_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE as u8);
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER) as u8,
-            );
-        }
-
-        // Feature negotiation: we only ask for VERSION_1.
-        // SAFETY: same.
-        let feats_lo = unsafe {
-            common.write32(CC_DEVICE_FEATURE_SELECT, 0);
-            common.read32(CC_DEVICE_FEATURE)
-        };
-        // SAFETY: same.
-        let feats_hi = unsafe {
-            common.write32(CC_DEVICE_FEATURE_SELECT, 1);
-            common.read32(CC_DEVICE_FEATURE)
-        };
-        let feats = (feats_hi as u64) << 32 | feats_lo as u64;
-        if feats & (1u64 << VIRTIO_F_VERSION_1) == 0 {
-            return Err(VirtioPciError::DeviceRejectedFeatures);
-        }
-        // Opportunistic negotiation: take F_MAC / F_STATUS / F_MTU and the
-        // checksum/GSO profile when the device offers it. Every HOST_* GSO
-        // feature depends on CSUM: a GSO packet must carry
-        // VIRTIO_NET_HDR_F_NEEDS_CSUM, and accepting any of them means the
-        // matching TX header is emitted below. Do not acknowledge an
-        // offload feature merely to inspect it; that would permit a
-        // partial packet to reach a device that was never told how to
-        // complete it. HOST_UFO is not taken (see
-        // `VIRTIO_NET_F_HOST_USO`): its fragmentation semantics do not
-        // match the segmentation `TxMeta` requests.
-        let want_mac = feats & (1u64 << VIRTIO_NET_F_MAC) != 0;
-        let want_mrg = feats & (1u64 << VIRTIO_NET_F_MRG_RXBUF) != 0;
-        let want_status = feats & (1u64 << VIRTIO_NET_F_STATUS) != 0;
-        let want_mtu = feats & (1u64 << VIRTIO_NET_F_MTU) != 0;
-        let want_csum = feats & (1u64 << VIRTIO_NET_F_CSUM) != 0;
-        let want_tso4 = want_csum && feats & (1u64 << VIRTIO_NET_F_HOST_TSO4) != 0;
-        let want_tso6 = want_csum && feats & (1u64 << VIRTIO_NET_F_HOST_TSO6) != 0;
-        let want_uso = want_csum && feats & (1u64 << VIRTIO_NET_F_HOST_USO) != 0;
-        // GUEST_CSUM is independent of the TX profile: the device
-        // validates RX checksums and reports DATA_VALID per frame.
-        // Negotiating it never changes a TX header (the RX verdict
-        // path below reads the device-supplied flag only).
-        let want_guest_csum = feats & (1u64 << VIRTIO_NET_F_GUEST_CSUM) != 0;
-        let want_ctrl_vq = feats & (1u64 << VIRTIO_NET_F_CTRL_VQ) != 0;
-        // F_CTRL_GUEST_OFFLOADS travels over the control queue too (Linux
-        // `virtnet_validate_features` fails it without CTRL_VQ). Taking it
-        // changes nothing until a SET command is sent: XDP attach is the
-        // only sender (`virtnet_xdp_set`).
-        let want_ctrl_guest_offloads =
-            (feats & (1u64 << VIRTIO_NET_F_CTRL_GUEST_OFFLOADS) != 0) && want_ctrl_vq;
-        // F_MQ requires F_CTRL_VQ (we can only command the device to
-        // enable a pair count through the control queue). Reject MQ
-        // when the device skipped F_CTRL_VQ — keeps the pair vector
-        // single-entry and avoids a control-queue-less code path.
-        let want_mq = (feats & (1u64 << VIRTIO_NET_F_MQ) != 0) && want_ctrl_vq;
-        // F_CTRL_MAC_ADDR gates MAC_ADDR_SET via the control queue.
-        // Same dependency as F_MQ: needs F_CTRL_VQ first.
-        let want_ctrl_mac_addr =
-            (feats & (1u64 << VIRTIO_NET_F_CTRL_MAC_ADDR) != 0) && want_ctrl_vq;
-        // F_CTRL_RX gates MAC_TABLE_SET; F_CTRL_VLAN gates VLAN_ADD /
-        // VLAN_DEL. Same F_CTRL_VQ dependency.
-        let want_ctrl_rx = (feats & (1u64 << VIRTIO_NET_F_CTRL_RX) != 0) && want_ctrl_vq;
-        let want_ctrl_vlan = (feats & (1u64 << VIRTIO_NET_F_CTRL_VLAN) != 0) && want_ctrl_vq;
-        // F_GUEST_ANNOUNCE gates the ANNOUNCE_ACK command; same
-        // F_CTRL_VQ dependency as the other control-queue features
-        // (Linux fails the feature without CTRL_VQ).
-        let want_guest_announce =
-            (feats & (1u64 << VIRTIO_NET_F_GUEST_ANNOUNCE) != 0) && want_ctrl_vq;
-        // F_RSS / F_HASH_REPORT gate on the control queue too: the
-        // steering + hash params travel via CTRL_MQ commands. Both
-        // live in the high feature half (bits 57/60), unlike the
-        // low-half bits above — see drv_hi.
-        let want_rss = (feats & (1u64 << VIRTIO_NET_F_RSS) != 0) && want_ctrl_vq;
-        let want_hash_report = (feats & (1u64 << VIRTIO_NET_F_HASH_REPORT) != 0) && want_ctrl_vq;
-        let want_event_idx = feats & (1u64 << VIRTIO_RING_F_EVENT_IDX) != 0;
-        // virtio-net F_* bits we care about live in the low 32
-        // (max is F_CTRL_MAC_ADDR = 23; RING_F_EVENT_IDX = 29) except
-        // the high half, which carries F_VERSION_1 = 32 (high-half
-        // bit 0), F_HOST_USO = 56 (high-half bit 24),
-        // F_HASH_REPORT = 57 and F_RSS = 60 — see drv_hi.
-        let drv_lo = ((1u32 << VIRTIO_NET_F_MAC) * (want_mac as u32))
-            | ((1u32 << VIRTIO_NET_F_MTU) * (want_mtu as u32))
-            | ((1u32 << VIRTIO_NET_F_CSUM) * (want_csum as u32))
-            | ((1u32 << VIRTIO_NET_F_GUEST_CSUM) * (want_guest_csum as u32))
-            | ((1u32 << VIRTIO_NET_F_CTRL_GUEST_OFFLOADS) * (want_ctrl_guest_offloads as u32))
-            | ((1u32 << VIRTIO_NET_F_HOST_TSO4) * (want_tso4 as u32))
-            | ((1u32 << VIRTIO_NET_F_HOST_TSO6) * (want_tso6 as u32))
-            | ((1u32 << VIRTIO_NET_F_MRG_RXBUF) * (want_mrg as u32))
-            | ((1u32 << VIRTIO_NET_F_STATUS) * (want_status as u32))
-            | ((1u32 << VIRTIO_NET_F_CTRL_VQ) * (want_ctrl_vq as u32))
-            | ((1u32 << VIRTIO_NET_F_MQ) * (want_mq as u32))
-            | ((1u32 << VIRTIO_RING_F_EVENT_IDX) * (want_event_idx as u32))
-            | ((1u32 << VIRTIO_NET_F_CTRL_RX) * (want_ctrl_rx as u32))
-            | ((1u32 << VIRTIO_NET_F_CTRL_VLAN) * (want_ctrl_vlan as u32))
-            | ((1u32 << VIRTIO_NET_F_GUEST_ANNOUNCE) * (want_guest_announce as u32))
-            | ((1u32 << VIRTIO_NET_F_CTRL_MAC_ADDR) * (want_ctrl_mac_addr as u32));
-        let drv_hi = (1u32 << (VIRTIO_F_VERSION_1 - 32))
-            | ((1u32 << (VIRTIO_NET_F_HOST_USO - 32)) * (want_uso as u32))
-            | ((1u32 << (VIRTIO_NET_F_HASH_REPORT - 32)) * (want_hash_report as u32))
-            | ((1u32 << (VIRTIO_NET_F_RSS - 32)) * (want_rss as u32));
-        // SAFETY: same.
-        unsafe {
-            common.write32(CC_DRIVER_FEATURE_SELECT, 0);
-            common.write32(CC_DRIVER_FEATURE, drv_lo);
-            common.write32(CC_DRIVER_FEATURE_SELECT, 1);
-            common.write32(CC_DRIVER_FEATURE, drv_hi);
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK)
-                    as u8,
-            );
-        }
-        // SAFETY: same.
-        let post = unsafe { common.read8(CC_DEVICE_STATUS) };
-        if post & VIRTIO_STATUS_FEATURES_OK as u8 == 0 {
-            return Err(VirtioPciError::DeviceRejectedFeatures);
-        }
+        // Shared transport bring-up (#4102): reset+wait, ACK/DRIVER,
+        // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered, plus
+        // the opportunistic net profile below; FEATURES_OK verified,
+        // FAILED on rejection. Opportunistic negotiation: take
+        // F_MAC / F_STATUS / F_MTU and the checksum/GSO profile when
+        // offered. Every HOST_* GSO feature depends on CSUM; HOST_UFO
+        // is not taken (see `VIRTIO_NET_F_HOST_USO`). Control-queue
+        // features (CTRL_GUEST_OFFLOADS, MQ, CTRL_MAC_ADDR, CTRL_RX,
+        // CTRL_VLAN, GUEST_ANNOUNCE, RSS, HASH_REPORT) gate on
+        // F_CTRL_VQ, as Linux `virtnet_validate_features` requires.
+        // SAFETY: caller-owned device.
+        let negotiated = unsafe {
+            crate::pci::bring_up_select(&common, |feats| {
+                let want_csum = feats & (1u64 << VIRTIO_NET_F_CSUM) != 0;
+                let want_ctrl_vq = feats & (1u64 << VIRTIO_NET_F_CTRL_VQ) != 0;
+                let mut want = 0u64;
+                for (bit, take) in [
+                    (VIRTIO_NET_F_MAC, true),
+                    (VIRTIO_NET_F_MRG_RXBUF, true),
+                    (VIRTIO_NET_F_STATUS, true),
+                    (VIRTIO_NET_F_MTU, true),
+                    (VIRTIO_NET_F_CSUM, true),
+                    (VIRTIO_NET_F_HOST_TSO4, want_csum),
+                    (VIRTIO_NET_F_HOST_TSO6, want_csum),
+                    (VIRTIO_NET_F_HOST_USO, want_csum),
+                    (VIRTIO_NET_F_GUEST_CSUM, true),
+                    (VIRTIO_NET_F_CTRL_VQ, true),
+                    (VIRTIO_NET_F_CTRL_GUEST_OFFLOADS, want_ctrl_vq),
+                    (VIRTIO_NET_F_MQ, want_ctrl_vq),
+                    (VIRTIO_NET_F_CTRL_MAC_ADDR, want_ctrl_vq),
+                    (VIRTIO_NET_F_CTRL_RX, want_ctrl_vq),
+                    (VIRTIO_NET_F_CTRL_VLAN, want_ctrl_vq),
+                    (VIRTIO_NET_F_GUEST_ANNOUNCE, want_ctrl_vq),
+                    (VIRTIO_NET_F_RSS, want_ctrl_vq),
+                    (VIRTIO_NET_F_HASH_REPORT, want_ctrl_vq),
+                ] {
+                    if take && feats & (1u64 << bit) != 0 {
+                        want |= 1u64 << bit;
+                    }
+                }
+                want
+            })
+        }?;
+        let want_mac = negotiated & (1u64 << VIRTIO_NET_F_MAC) != 0;
+        let want_mrg = negotiated & (1u64 << VIRTIO_NET_F_MRG_RXBUF) != 0;
+        let want_status = negotiated & (1u64 << VIRTIO_NET_F_STATUS) != 0;
+        let want_mtu = negotiated & (1u64 << VIRTIO_NET_F_MTU) != 0;
+        let want_csum = negotiated & (1u64 << VIRTIO_NET_F_CSUM) != 0;
+        let want_tso4 = negotiated & (1u64 << VIRTIO_NET_F_HOST_TSO4) != 0;
+        let want_tso6 = negotiated & (1u64 << VIRTIO_NET_F_HOST_TSO6) != 0;
+        let want_uso = negotiated & (1u64 << VIRTIO_NET_F_HOST_USO) != 0;
+        let want_guest_csum = negotiated & (1u64 << VIRTIO_NET_F_GUEST_CSUM) != 0;
+        let want_ctrl_vq = negotiated & (1u64 << VIRTIO_NET_F_CTRL_VQ) != 0;
+        let want_ctrl_guest_offloads = negotiated & (1u64 << VIRTIO_NET_F_CTRL_GUEST_OFFLOADS) != 0;
+        let want_mq = negotiated & (1u64 << VIRTIO_NET_F_MQ) != 0;
+        let want_ctrl_mac_addr = negotiated & (1u64 << VIRTIO_NET_F_CTRL_MAC_ADDR) != 0;
+        let want_ctrl_rx = negotiated & (1u64 << VIRTIO_NET_F_CTRL_RX) != 0;
+        let want_ctrl_vlan = negotiated & (1u64 << VIRTIO_NET_F_CTRL_VLAN) != 0;
+        let want_guest_announce = negotiated & (1u64 << VIRTIO_NET_F_GUEST_ANNOUNCE) != 0;
+        let want_rss = negotiated & (1u64 << VIRTIO_NET_F_RSS) != 0;
+        let want_hash_report = negotiated & (1u64 << VIRTIO_NET_F_HASH_REPORT) != 0;
+        let want_event_idx = negotiated & (1u64 << VIRTIO_RING_F_EVENT_IDX) != 0;
 
         // Per-queue setup. Helper to size + program one queue.
         let size_q = |idx: u16| -> Result<(VirtqueueLayout, DmaBuffer, u16, u16), VirtioPciError> {
@@ -1589,7 +1513,7 @@ impl VirtioNetPci {
             // headroom, and bounded by what the device actually supports.
             let qsize = qmax.min(256).next_power_of_two() / 2;
             let qsize = if qsize == 0 { 4 } else { qsize.min(qmax) };
-            let buf = alloc_coherent(4096, DomainId::DRIVER_0)
+            let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             let phys = buf.dma_addr().raw();
             let layout = VirtqueueLayout::new(qsize, phys).ok_or(VirtioPciError::QueueTooSmall)?;
@@ -1727,7 +1651,7 @@ impl VirtioNetPci {
             let mut rx_buffers: Vec<Option<DmaBuffer>> = (0..rx_qsize).map(|_| None).collect();
             let posted = RX_POOL_LEN.min(rx_qsize as usize);
             for _ in 0..posted {
-                let buf = alloc_coherent(4096, DomainId::DRIVER_0)
+                let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
                     .map_err(|_| VirtioPciError::BarMapFailed)?;
                 let phys = buf.dma_addr().raw();
                 let descs = [VirtqDesc {
@@ -1757,8 +1681,13 @@ impl VirtioNetPci {
             // One fixed-capacity recycler per hardware queue pair. Preparation
             // and allocation happen before the queues are exposed; RX/TX and
             // completion paths only pop/push their own queue-local pool.
-            let tx_pool = Arc::new(DmaPool::new(TX_BUF_LEN, DomainId::DRIVER_0, TX_POOL_CAP));
-            let rx_pool = DmaPool::new(4096, DomainId::DRIVER_0, RX_POOL_CAP);
+            let tx_pool = Arc::new(DmaPool::new_for(
+                dma.clone(),
+                TX_BUF_LEN,
+                DomainId::DRIVER_0,
+                TX_POOL_CAP,
+            ));
+            let rx_pool = DmaPool::new_for(dma.clone(), 4096, DomainId::DRIVER_0, RX_POOL_CAP);
 
             pairs.push(QueuePair {
                 rx_qidx,
@@ -1783,7 +1712,7 @@ impl VirtioNetPci {
         // tuple from the optional size_q call earlier.
         let ctrl = match ctrl_setup {
             Some((c_layout, c_layout_buf, _c_qsize, c_notify_off)) => {
-                let ctrl_buf = alloc_coherent(4096, DomainId::DRIVER_0)
+                let ctrl_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
                     .map_err(|_| VirtioPciError::BarMapFailed)?;
                 // SAFETY: Virtqueue::new zeros the layout regions.
                 let mut q = unsafe { Virtqueue::new(c_layout) };
@@ -1857,6 +1786,7 @@ impl VirtioNetPci {
         let _ = link_up_init;
 
         let mut this = Self {
+            dma,
             common,
             notify,
             device_cfg,
@@ -3468,7 +3398,7 @@ impl VirtioNetPci {
         // than an accident of cancelling errors.)
         let hdr = self.rx_hdr_len;
         let total = hdr + payload_len;
-        let mut merged = match alloc_coherent(total, DomainId::DRIVER_0) {
+        let mut merged = match narf_io::dma_alloc_coherent(&self.dma, total, DomainId::DRIVER_0) {
             Ok(b) => b,
             Err(_) => {
                 // Allocation failure must not strand the segments:
@@ -5412,7 +5342,7 @@ mod tx_tests {
     impl TxFixture {
         fn new() -> Result<Self, &'static str> {
             let registers =
-                alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "register page")?;
+                narf_io::alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "register page")?;
             let region = || VirtioRegion {
                 region: narf_bus::MmioRegion {
                     phys: registers.phys_addr(),
@@ -5429,8 +5359,10 @@ mod tx_tests {
             let mut pairs = Vec::new();
             let mut layouts = Vec::new();
             for n in 0..2 {
-                let rx = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "RX ring page")?;
-                let tx = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "TX ring page")?;
+                let rx = narf_io::alloc_coherent(4096, DomainId::DRIVER_0)
+                    .map_err(|_| "RX ring page")?;
+                let tx = narf_io::alloc_coherent(4096, DomainId::DRIVER_0)
+                    .map_err(|_| "TX ring page")?;
                 let layout =
                     VirtqueueLayout::new(QSIZE, tx.phys_addr().raw()).ok_or("TX layout")?;
                 // SAFETY: tx owns a coherent page containing this entire layout.
@@ -5463,6 +5395,7 @@ mod tx_tests {
                 layouts.push(layout);
             }
             let dev = VirtioNetPci {
+                dma: DmaDevice::coherent(),
                 common: region(),
                 notify: region(),
                 device_cfg: None,
@@ -6505,7 +6438,8 @@ mod tx_tests {
                 tso6: false,
                 uso: false,
             };
-            let mut buf = alloc_coherent(9018, DomainId::DRIVER_0).map_err(|_| "jumbo buf")?;
+            let mut buf =
+                narf_io::alloc_coherent(9018, DomainId::DRIVER_0).map_err(|_| "jumbo buf")?;
             let frame = &mut buf.as_mut_slice()[..9018];
             // Plain arm validates length only; zero-filled content is fine.
             if tx_header_for_frame(frame, narf_net::TxMeta::plain(), profile, 9018).is_err() {
@@ -6548,7 +6482,7 @@ mod tx_tests {
     impl RxFixture {
         fn new(rx_hdr_len: usize, guest_csum: bool, hdr_flags: u8) -> Result<Self, &'static str> {
             let registers =
-                alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "register page")?;
+                narf_io::alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "register page")?;
             let region = || VirtioRegion {
                 region: narf_bus::MmioRegion {
                     phys: registers.phys_addr(),
@@ -6562,8 +6496,10 @@ mod tx_tests {
                 offset: 0,
                 length: 4096,
             };
-            let rx_page = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "RX ring page")?;
-            let tx_page = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "TX ring page")?;
+            let rx_page =
+                narf_io::alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "RX ring page")?;
+            let tx_page =
+                narf_io::alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "TX ring page")?;
             let layout =
                 VirtqueueLayout::new(QSIZE, rx_page.phys_addr().raw()).ok_or("RX layout")?;
             // SAFETY: rx_page owns a coherent page containing this entire layout.
@@ -6637,6 +6573,7 @@ mod tx_tests {
             };
             let pairs = alloc::vec![pair];
             let dev = VirtioNetPci {
+                dma: DmaDevice::coherent(),
                 common: region(),
                 notify: region(),
                 device_cfg: None,
@@ -6860,12 +6797,13 @@ mod tx_tests {
             if !pool.prepare() {
                 return Err("rx pool prepare");
             }
-            let small = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "pool buf")?;
+            let small =
+                narf_io::alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "pool buf")?;
             fixture.dev.rx_buf_release_on(0, small);
             if pool.available() != 1 {
                 return Err("4 KiB buffer not retained");
             }
-            let big = alloc_coherent(9030, DomainId::DRIVER_0).map_err(|_| "jumbo buf")?;
+            let big = narf_io::alloc_coherent(9030, DomainId::DRIVER_0).map_err(|_| "jumbo buf")?;
             fixture.dev.rx_buf_release_on(0, big);
             if pool.available() != 1 {
                 return Err("oversized reassembled buffer pooled");
@@ -7358,7 +7296,7 @@ mod tx_tests {
     fn smoke_virtio_net_config_change_republishes_link() -> TestResult {
         let run = || -> Result<(), &'static str> {
             let mut fx = TxFixture::new()?;
-            let page = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "cfg page")?;
+            let page = narf_io::alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "cfg page")?;
             let region = VirtioRegion {
                 region: narf_bus::MmioRegion {
                     phys: page.phys_addr(),
@@ -7475,7 +7413,7 @@ mod tx_tests {
     fn smoke_virtio_net_announce_gating() -> TestResult {
         let run = || -> Result<(), &'static str> {
             let mut fx = TxFixture::new()?;
-            let page = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "cfg page")?;
+            let page = narf_io::alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "cfg page")?;
             let region = VirtioRegion {
                 region: narf_bus::MmioRegion {
                     phys: page.phys_addr(),
@@ -7561,7 +7499,7 @@ mod tx_tests {
     fn smoke_virtio_net_announce_handle_config_change() -> TestResult {
         let run = || -> Result<(), &'static str> {
             let mut fx = TxFixture::new()?;
-            let page = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "cfg page")?;
+            let page = narf_io::alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "cfg page")?;
             let region = VirtioRegion {
                 region: narf_bus::MmioRegion {
                     phys: page.phys_addr(),
@@ -7652,7 +7590,7 @@ mod tx_tests {
             use narf_net::pkt_ipv6::{NA_FLAG_OVERRIDE, NA_FLAG_SOLICITED};
 
             let mut fx = TxFixture::new()?;
-            let page = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "cfg page")?;
+            let page = narf_io::alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| "cfg page")?;
             let region = VirtioRegion {
                 region: narf_bus::MmioRegion {
                     phys: page.phys_addr(),

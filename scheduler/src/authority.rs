@@ -12,7 +12,9 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use core::task::{Context, Waker};
-use narf_capabilities::{Cap, CapError, CapSlot, CapTable, CapType, Grant, Rights};
+use narf_capabilities::{
+    Cap, CapError, CapKind, CapSlot, CapTable, CapType, Create, Grant, Read, Rights, Write,
+};
 use narf_lib::{id::DomainId, sync::IrqSafeSpinLock};
 
 use crate::TaskId;
@@ -69,15 +71,144 @@ pub struct CallerAuthority {
     pub(crate) domain: Arc<DomainState>,
     caps: IrqSafeSpinLock<CapTable>,
     watchers: IrqSafeSpinLock<Vec<Weak<AuthorityWatch>>>,
+    /// Bootstrap ring-id record (issue #2543): minted ids,
+    /// generation, already-bootstrapped latch. The dispatch
+    /// gate admits a presented ring id only through this
+    /// record plus the table entry it names.
+    bootstrap_rings: IrqSafeSpinLock<crate::bootstrap_ring_admission::BootstrapRingRecord>,
+}
+
+/// Bootstrap cap marker types (#2543 enumerated set).
+#[derive(Copy, Clone, Debug)]
+pub struct BootstrapRing;
+impl CapType for BootstrapRing {
+    const KIND: CapKind = CapKind::Ring;
+}
+#[derive(Copy, Clone, Debug)]
+pub struct BootstrapEndpoint;
+impl CapType for BootstrapEndpoint {
+    const KIND: CapKind = CapKind::Endpoint;
+}
+#[derive(Copy, Clone, Debug)]
+pub struct BootstrapMemory;
+impl CapType for BootstrapMemory {
+    const KIND: CapKind = CapKind::SharedRegion;
+}
+#[derive(Copy, Clone, Debug)]
+pub struct BootstrapClock;
+impl CapType for BootstrapClock {
+    const KIND: CapKind = CapKind::Timer;
+}
+
+/// Root creator provenance (#2543/#1538): the scheduler is
+/// the task creator; it mints its `Cap<Task, Create>` once
+/// at first task preparation and holds it kernel-side
+/// forever. It is never installed into any task table.
+fn root_creator() -> Cap<crate::Task, Create> {
+    static CREATOR: IrqSafeSpinLock<Option<Cap<crate::Task, Create>>> = IrqSafeSpinLock::new(None);
+    let mut slot = CREATOR.lock();
+    if let Some(cap) = *slot {
+        return cap;
+    }
+    let cap = Cap::<crate::Task, Create>::bootstrap();
+    *slot = Some(cap);
+    cap
+}
+
+/// Enumerated bootstrap set (#2543): slots 0..6 =
+/// Task(Read), SubmissionRing(Write), CompletionRing(Read),
+/// Endpoint(Write), Memory(Write), Clock(Read). Validated
+/// by `bootstrap_slot_plan`, minted creator-gated via
+/// `bootstrap_with`, installed transactionally (rollback
+/// on failure). Perf: cold path, task creation only.
+pub fn bootstrap_plan() -> crate::bootstrap_slot_plan::BootstrapPlan {
+    use crate::bootstrap_slot_plan::{
+        BootstrapEntry, BootstrapKind, BootstrapPlan, BootstrapRights,
+    };
+    BootstrapPlan::validate(&[
+        BootstrapEntry {
+            slot: 0,
+            kind: BootstrapKind::Task,
+            rights: BootstrapRights::READ,
+        },
+        BootstrapEntry {
+            slot: 1,
+            kind: BootstrapKind::SubmissionRing,
+            rights: BootstrapRights::WRITE,
+        },
+        BootstrapEntry {
+            slot: 2,
+            kind: BootstrapKind::CompletionRing,
+            rights: BootstrapRights::READ,
+        },
+        BootstrapEntry {
+            slot: 3,
+            kind: BootstrapKind::Endpoint,
+            rights: BootstrapRights::WRITE,
+        },
+        BootstrapEntry {
+            slot: 4,
+            kind: BootstrapKind::Memory,
+            rights: BootstrapRights::WRITE,
+        },
+        BootstrapEntry {
+            slot: 5,
+            kind: BootstrapKind::Clock,
+            rights: BootstrapRights::READ,
+        },
+    ])
+    .expect("enumerated bootstrap plan is well-formed")
 }
 
 impl CallerAuthority {
+    /// Populate this task's bootstrap slots (#2543).
+    /// Idempotent: an already-populated table is left alone.
+    pub fn populate_bootstrap(&self) -> Result<usize, CapError> {
+        if self.bootstrap_populated() {
+            return Ok(self.bootstrap_count());
+        }
+        let creator = root_creator();
+        let plan = bootstrap_plan();
+        self.install_bootstrap_plan(&plan, &mut |entry| {
+            use crate::bootstrap_slot_plan::BootstrapKind;
+            match entry.kind {
+                BootstrapKind::Task => {
+                    let cap = Cap::<crate::Task, Read>::bootstrap_with(&creator)?;
+                    self.install_bootstrap(&cap)
+                }
+                BootstrapKind::SubmissionRing => {
+                    let cap = Cap::<BootstrapRing, Write>::bootstrap_with(&creator)?;
+                    self.install_bootstrap(&cap)
+                }
+                BootstrapKind::CompletionRing => {
+                    let cap = Cap::<BootstrapRing, Read>::bootstrap_with(&creator)?;
+                    self.install_bootstrap(&cap)
+                }
+                BootstrapKind::Endpoint => {
+                    let cap = Cap::<BootstrapEndpoint, Write>::bootstrap_with(&creator)?;
+                    self.install_bootstrap(&cap)
+                }
+                BootstrapKind::Memory => {
+                    let cap = Cap::<BootstrapMemory, Write>::bootstrap_with(&creator)?;
+                    self.install_bootstrap(&cap)
+                }
+                BootstrapKind::Clock => {
+                    let cap = Cap::<BootstrapClock, Read>::bootstrap_with(&creator)?;
+                    self.install_bootstrap(&cap)
+                }
+            }
+        })
+    }
+
     pub(crate) fn prepared(id: TaskId, domain: DomainId) -> Self {
         Self {
             id,
             domain: Arc::new(DomainState::new(domain, false)),
             caps: IrqSafeSpinLock::new(CapTable::new()),
             watchers: IrqSafeSpinLock::new(Vec::new()),
+            bootstrap_rings: IrqSafeSpinLock::new(
+                crate::bootstrap_ring_admission::BootstrapRingRecord::new(),
+            ),
         }
     }
 
@@ -134,6 +265,119 @@ impl CallerAuthority {
             return Err(CapError::Revoked);
         }
         table.install_bootstrap(cap)
+    }
+
+    /// Bootstrap census for this task (#2543): reserved-region
+    /// slots populated at creation. Read-only forwarding to the
+    /// table; no authority is granted or checked here.
+    pub fn bootstrap_count(&self) -> usize {
+        self.caps.lock().bootstrap_count()
+    }
+
+    /// Whether this task's bootstrap set was populated (#2543).
+    pub fn bootstrap_populated(&self) -> bool {
+        self.caps.lock().bootstrap_populated()
+    }
+
+    /// Mint this task's bootstrap ring ids (issue #2543):
+    /// the Bootstrap syscall's SQ/CQ pair, recorded so a
+    /// presented id can be admitted fail-closed. A second
+    /// mint in the same generation is refused.
+    pub fn mint_bootstrap_rings(
+        &self,
+        sq_id: u64,
+        cq_id: u64,
+    ) -> Result<(), crate::bootstrap_ring_admission::MintError> {
+        self.bootstrap_rings.lock().mint(sq_id, cq_id)
+    }
+
+    /// Admit a presented ring id for `expected` side
+    /// (issue #2543): only `Admit` may proceed to table
+    /// resolution; every refusal collapses to the gate's
+    /// `Revoked` at the syscall edge.
+    pub fn admit_bootstrap_ring(
+        &self,
+        expected: crate::bootstrap_ring_admission::RingSide,
+        presented: u64,
+        presented_generation: u32,
+    ) -> crate::bootstrap_ring_admission::RingAdmission {
+        crate::bootstrap_ring_admission::admit_ring_id(
+            &self.bootstrap_rings.lock(),
+            expected,
+            presented,
+            presented_generation,
+        )
+    }
+
+    /// Current bootstrap generation (issue #2543).
+    pub fn bootstrap_generation(&self) -> u32 {
+        self.bootstrap_rings.lock().generation()
+    }
+
+    /// Install a validated bootstrap plan as one
+    /// transaction (issue #2543): entries install in slot
+    /// order through `install_one` (the caller supplies
+    /// the cap for each entry, since kinds are typed);
+    /// the first failure rolls back the installed prefix
+    /// in reverse order via the merged transaction
+    /// decision, so a task never starts half-populated.
+    /// Returns entries installed on commit.
+    pub fn install_bootstrap_plan(
+        &self,
+        plan: &crate::bootstrap_slot_plan::BootstrapPlan,
+        install_one: &mut dyn FnMut(
+            crate::bootstrap_slot_plan::BootstrapEntry,
+        ) -> Result<u32, CapError>,
+    ) -> Result<usize, CapError> {
+        use crate::bootstrap_install_rollback::{
+            decide_transaction, judge_rollback, InstallOutcome, RollbackVerdict,
+            TransactionDecision,
+        };
+        let entries: Vec<_> = plan.install_order().collect();
+        let slots: Vec<u16> = entries.iter().map(|e| e.slot).collect();
+        let mut outcomes = Vec::new();
+        let mut positions: Vec<u32> = Vec::new();
+        let mut first_err = None;
+        for entry in &entries {
+            match install_one(*entry) {
+                Ok(position) => {
+                    positions.push(position);
+                    outcomes.push(InstallOutcome::Installed);
+                }
+                Err(e) => {
+                    outcomes.push(match e {
+                        CapError::CapTableFull => InstallOutcome::OutOfMemory,
+                        CapError::RightsTooWeak => InstallOutcome::RightsRejected,
+                        _ => InstallOutcome::SlotOccupied,
+                    });
+                    first_err = Some(e);
+                    break;
+                }
+            }
+        }
+        match decide_transaction(&slots, &outcomes) {
+            TransactionDecision::Commit { installed } => Ok(installed),
+            TransactionDecision::Rollback { clear_count, .. } => {
+                // Roll back the installed prefix in reverse
+                // order; positions are in install order.
+                let mut clear_outcomes = Vec::new();
+                let mut table = self.caps.lock();
+                for position in positions.iter().rev().take(clear_count) {
+                    clear_outcomes.push(table.revoke_slot(*position));
+                }
+                drop(table);
+                // A poisoned table must not be reused: retire
+                // the authority so no dispatch resolves
+                // through the half-cleared set.
+                if let RollbackVerdict::PoisonedTable { .. } = judge_rollback(&clear_outcomes) {
+                    self.retire();
+                }
+                // The ring record must not claim a bootstrap
+                // whose caps were rolled back.
+                self.bootstrap_rings.lock().revoke();
+                Err(first_err.unwrap_or(CapError::Revoked))
+            }
+        }
     }
 
     pub fn transfer_to(
@@ -225,6 +469,7 @@ pub fn create_user_authority(
     id: TaskId,
 ) -> Result<(Arc<CallerAuthority>, AuthorityControl), CapError> {
     let owner = Arc::new(CallerAuthority::prepared(id, DomainId::USERSPACE_K));
+    let _ = owner.populate_bootstrap();
     let mut owners = OWNERS.lock();
     if owners.contains_key(&id) {
         return Err(CapError::Revoked);
@@ -284,6 +529,7 @@ pub(crate) fn prepare(id: TaskId, domain: DomainId) -> Arc<CallerAuthority> {
         return owner.clone();
     }
     let owner = Arc::new(CallerAuthority::prepared(id, domain));
+    let _ = owner.populate_bootstrap();
     owners.insert(id, owner.clone());
     owner
 }

@@ -27,6 +27,10 @@ extern "C" {
     static __kallsyms_end: u8;
     /// Start of the kernel image's text, the base every offset is relative to.
     static _text: u8;
+    /// Start of the kernel image's data (`build/linker/*.ld`).
+    static __data_start: u8;
+    /// Start of the kernel image's BSS (`build/linker/*.ld`).
+    static __bss_start: u8;
 }
 
 /// The reservation's bytes.
@@ -54,6 +58,18 @@ pub fn table() -> Result<Table<'static>, Error> {
 /// Runtime address of `_text`: its link-time address plus the KASLR slide.
 pub fn text_base() -> u64 {
     core::ptr::addr_of!(_text) as u64
+}
+
+/// The kernel image's section starts, as Linux publishes them under
+/// `/sys/kernel/sections/` (`kernel/ksysfs.c`): `.text`, `.data` and
+/// `.bss`, at their runtime (KASLR-slid) addresses. The presenter owns
+/// the 0400 mode; these addresses defeat KASLR for whoever reads them.
+pub fn section_addresses() -> [(&'static str, u64); 3] {
+    [
+        (".text", core::ptr::addr_of!(_text) as u64),
+        (".data", core::ptr::addr_of!(__data_start) as u64),
+        (".bss", core::ptr::addr_of!(__bss_start) as u64),
+    ]
 }
 
 /// Runtime address of a table entry.

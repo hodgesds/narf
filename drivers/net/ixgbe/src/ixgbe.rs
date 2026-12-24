@@ -11,7 +11,9 @@
 //! modules (credited in their headers); this file only drives them
 //! from the link task and the link interrupt.
 
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{
+    compiler_fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering,
+};
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -35,6 +37,7 @@ pub mod fc;
 pub mod fcoe;
 pub mod fdir;
 pub mod hic;
+pub mod ipsec;
 pub mod link;
 mod link_tests;
 pub mod mtu;
@@ -630,12 +633,21 @@ pub(crate) fn program_mtu_regs<B: RegBank>(
 /// (datasheet Table 7.35), so relying on the loaded one would
 /// checksum at the offsets of the last TSO/VLAN frame, or at the
 /// reset values.
+///
+/// `itd` is the frame's IPsec context ([`ipsec::TxData`]): its fields
+/// join the context descriptor, which `CC` makes mandatory, and the data
+/// descriptor asks for the security block (`ipsec::TX_OLINFO`). The
+/// stack segments no ESP, so TSO with IPsec is refused.
 fn tx_plan(
     phys: u64,
     frame_len: usize,
     head: &[u8],
     meta: &TxMeta,
+    itd: Option<ipsec::TxData>,
 ) -> Result<(Option<AdvTxCtxtDesc>, AdvTxDesc), IxgbeError> {
+    if itd.is_some() && meta.tso_mss.is_some() {
+        return Err(IxgbeError::Other("ixgbe: TSO of an ESP frame"));
+    }
     let tso = match meta.tso_mss {
         Some(0) => return Err(IxgbeError::Other("tso mss is zero")),
         Some(mss) => Some((mss, parse_tso_headers(head, frame_len)?)),
@@ -645,7 +657,7 @@ fn tx_plan(
         (None, Some(kind)) => Some(parse_csum_headers(head, frame_len, kind)?),
         _ => None,
     };
-    let ctxt = match (tso, csum, meta.vlan_tag) {
+    let mut ctxt = match (tso, csum, meta.vlan_tag) {
         (Some((mss, h)), _, tag) => Some(AdvTxCtxtDesc::new_tso_v4(
             h.mac_len, h.ip_len, h.l4_len, mss, tag,
         )),
@@ -653,6 +665,15 @@ fn tx_plan(
         (None, None, Some(tag)) => Some(AdvTxCtxtDesc::new_vlan(tag)),
         (None, None, None) => None,
     };
+    if let Some(d) = itd {
+        match ctxt.as_mut() {
+            Some(c) => d.apply(c),
+            None => {
+                let mac_len = narf_net::xfrm::device::l2_len(head);
+                ctxt = Some(d.bare_ctxt(mac_len as u8));
+            }
+        }
+    }
     let len = frame_len as u16;
     let mut desc = if let Some((_, h)) = tso {
         // PAYLEN is the TCP payload, not the frame (datasheet
@@ -672,6 +693,9 @@ fn tx_plan(
     };
     if meta.vlan_tag.is_some() {
         desc.cmd_type_len |= ADVTXD_DCMD_VLE;
+    }
+    if itd.is_some() {
+        desc.olinfo |= ipsec::TX_OLINFO;
     }
     Ok((ctxt, desc))
 }
@@ -963,6 +987,10 @@ pub struct Ixgbe {
     vlan_strip: IrqSafeSpinLock<u128>,
     /// Programmed VMDq config, if `configure_vmdq` ran.
     pub vmdq_cfg: IrqSafeSpinLock<Option<vmdq::VmdqConfig>>,
+    /// IPsec SA tables (Linux `adapter->ipsec`): `Some` once
+    /// [`Ixgbe::init_ipsec_offload`] found the security block. Taken
+    /// after `vf_table` and never held across another device lock.
+    pub(crate) ipsec: IrqSafeSpinLock<Option<ipsec::IpsecTables>>,
     /// Per-VF PF-side mailbox state, owned by the mailbox pump
     /// ([`Ixgbe::vt_mailbox_pump_step`]). Fresh at bring-up; reset
     /// by `configure_vmdq` so a VT re-enable starts from a clean
@@ -1081,6 +1109,61 @@ pub struct Ixgbe {
     pub(crate) msix: Option<MsixTable>,
     pub rx_ipc_ring: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     pub tx_ipc_ring: IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>,
+    /// PTP clock state (#4076): hwtstamp config + dialed frequency.
+    ptp: IrqSafeSpinLock<PtpState>,
+    /// Registered PHC index (`/dev/ptpN`), -1 before probe registers
+    /// it / after detach unregisters it.
+    phc_index: AtomicI32,
+}
+
+/// ixgbe PTP clock state (Linux `ixgbe_ptp.c`): the SYSTIM block
+/// at `0xb600` driven through [`ptp`], registered as a PHC at
+/// probe so `/dev/ptpN` and ethtool `ts_info` report a real clock
+/// index. TX/RX packet-timestamp capture delivers through the
+/// TSYNC register pair (`ptp_reserve_tx`/`ptp_take_timestamp`/
+/// `ptp_rx_timestamp_ns`, #4076).
+#[derive(Debug)]
+struct PtpState {
+    config: narf_net::nic::TimestampConfig,
+    ppb: i32,
+    /// Outstanding TX timestamp request (cookie, monotonic start):
+    /// the TSYNC block has one TXSTMP register pair, so one request
+    /// at a time (Linux `ptp_tx_skb`).
+    pending_tx: Option<(u64, u64)>,
+    /// Completed/cancelled TX timestamp events awaiting
+    /// `take_timestamp` (Linux `skb_complete_tx_timestamp` queue).
+    events: alloc::collections::VecDeque<narf_net::nic::Timestamp>,
+    /// Requests dropped because the register was busy
+    /// (Linux `tx_hwtstamp_skipped`).
+    skipped: u64,
+    /// Requests that timed out waiting for TXSTMP valid
+    /// (Linux `tx_hwtstamp_timeouts`).
+    timeouts: u64,
+}
+impl PtpState {
+    const fn new() -> Self {
+        Self {
+            config: narf_net::nic::TimestampConfig {
+                tx: false,
+                rx: false,
+            },
+            ppb: 0,
+            pending_tx: None,
+            events: alloc::collections::VecDeque::new(),
+            skipped: 0,
+            timeouts: 0,
+        }
+    }
+    fn cancel_pending(&mut self, error: i32) {
+        if let Some((cookie, _)) = self.pending_tx.take() {
+            self.events.push_back(narf_net::nic::Timestamp {
+                cookie,
+                nanoseconds: 0,
+                transmit: true,
+                error: Some(error),
+            });
+        }
+    }
 }
 
 /// The link task's MSI-X vector (Linux's `ixgbe_msix_other` vector).
@@ -1534,6 +1617,7 @@ impl Ixgbe {
             vlan_filter: IrqSafeSpinLock::new(None),
             vlan_strip: IrqSafeSpinLock::new(0),
             vmdq_cfg: IrqSafeSpinLock::new(None),
+            ipsec: IrqSafeSpinLock::new(None),
             vf_table: IrqSafeSpinLock::new(vmdq::VfTable::new()),
             sriov: IrqSafeSpinLock::new(None),
             sriov_auth: IrqSafeSpinLock::new(Some((*device, *cap))),
@@ -1562,6 +1646,8 @@ impl Ixgbe {
             msix: None,
             rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
             tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
+            ptp: IrqSafeSpinLock::new(PtpState::new()),
+            phc_index: AtomicI32::new(-1),
         });
 
         // Spawn the device's per-queue pump set — probe spawns none,
@@ -1570,6 +1656,179 @@ impl Ixgbe {
         spawn_pumps(ixgbe.clone(), tx_cons, tx_prods, tx_cons_q);
 
         Ok(ixgbe)
+    }
+
+    /// Read the PTP clock (SYSTIML latch + SYSTIMH, #4076).
+    /// `Err(ENODEV)` while quiesced or when the nanoseconds field
+    /// reads out of range (clock unavailable / floating bus).
+    pub fn clock_read_ns(&self) -> Result<u64, i32> {
+        if *self.quiesced.lock() {
+            return Err(19);
+        }
+        let _ptp = self.ptp.lock();
+        // SAFETY: mapped BAR0, owned by this controller.
+        let ns = unsafe { self.mmio.read32(ptp::REG_SYSTIML) };
+        // SAFETY: same mapping; low read latches high.
+        let sec = unsafe { self.mmio.read32(ptp::REG_SYSTIMH) };
+        ptp::systim_join(ns, sec).ok_or(19)
+    }
+
+    /// Set the PTP clock. `Err(EINVAL)` past the 32-bit seconds
+    /// field, `Err(ENODEV)` while quiesced.
+    pub fn clock_set_ns(&self, ns: u64) -> Result<(), i32> {
+        if *self.quiesced.lock() {
+            return Err(19);
+        }
+        let (ns_field, sec_field) = ptp::systim_split(ns).ok_or(22)?;
+        let _ptp = self.ptp.lock();
+        // SAFETY: mapped BAR0, owned by this controller.
+        unsafe {
+            self.mmio.write32(ptp::REG_SYSTIML, ns_field);
+            self.mmio.write32(ptp::REG_SYSTIMH, sec_field);
+        }
+        Ok(())
+    }
+
+    /// Adjust the PTP clock: `delta_ns` steps SYSTIM, `ppb`
+    /// programs TIMINCA (Linux `ixgbe_ptp_adjfine`/`adjtime`).
+    /// `Err(ERANGE)` past the TIMINCA ppb bound, with nothing
+    /// programmed.
+    pub fn clock_adjust(&self, delta_ns: i64, ppb: i32) -> Result<(), i32> {
+        if *self.quiesced.lock() {
+            return Err(19);
+        }
+        let word = ptp::timinca_word(i64::from(ppb)).ok_or(34)?;
+        if delta_ns != 0 {
+            let now = self.clock_read_ns()?;
+            let next = u64::try_from(i128::from(now) + i128::from(delta_ns)).map_err(|_| 22)?;
+            self.clock_set_ns(next)?;
+        }
+        let mut ptp = self.ptp.lock();
+        // SAFETY: mapped BAR0, owned by this controller.
+        unsafe { self.mmio.write32(ptp::REG_TIMINCA, word) };
+        ptp.ppb = ppb;
+        Ok(())
+    }
+
+    /// Current hwtstamp config.
+    pub fn ptp_config(&self) -> narf_net::nic::TimestampConfig {
+        self.ptp.lock().config
+    }
+
+    /// Apply an hwtstamp config (Linux
+    /// `ixgbe_ptp_set_timestamp_mode`): TX enables TSYNCTXCTL, RX
+    /// enables TSYNCRXCTL with TYPE_ALL. Disabling TX cancels an
+    /// outstanding request with ECANCELED.
+    pub fn set_ptp_config(&self, config: narf_net::nic::TimestampConfig) -> Result<(), i32> {
+        if *self.quiesced.lock() {
+            return Err(19);
+        }
+        let mut ptp = self.ptp.lock();
+        if !config.tx && ptp.config.tx {
+            ptp.cancel_pending(125);
+        }
+        // SAFETY: mapped BAR0, owned by this controller.
+        unsafe {
+            self.mmio.write32(
+                ptp::REG_TSYNCTXCTL,
+                if config.tx { ptp::TSYNC_ENABLED } else { 0 },
+            );
+            self.mmio.write32(
+                ptp::REG_TSYNCRXCTL,
+                if config.rx {
+                    ptp::TSYNC_ENABLED | ptp::TSYNCRXCTL_TYPE_ALL
+                } else {
+                    0
+                },
+            );
+        }
+        ptp.config = config;
+        Ok(())
+    }
+    /// Claim the single TXSTMP register for `cookie` (Linux
+    /// `igb_ptp_tx_hwtstamp` request side). False when TX
+    /// timestamping is off or a request is already outstanding;
+    /// the frame still leaves, unstamped.
+    pub fn ptp_reserve_tx(&self, cookie: u64) -> bool {
+        let mut ptp = self.ptp.lock();
+        if !ptp.config.tx {
+            return false;
+        }
+        if ptp.pending_tx.is_some() || ptp.events.len() >= 252 {
+            ptp.skipped += 1;
+            return false;
+        }
+        ptp.pending_tx = Some((cookie, narf_time::monotonic_ns()));
+        true
+    }
+
+    /// Drop a reservation whose frame never reached the wire.
+    pub fn ptp_unreserve_tx(&self, cookie: u64) {
+        let mut ptp = self.ptp.lock();
+        if ptp.pending_tx.is_some_and(|(c, _)| c == cookie) {
+            ptp.pending_tx = None;
+        }
+    }
+
+    /// Collect a completed TX timestamp into the event queue and
+    /// pop the oldest event (`take_timestamp`). A request older
+    /// than a second with no TXSTMP valid bit completes with
+    /// ETIMEDOUT and the register lock is cleared by reading
+    /// TXSTMPH (Linux `igb_ptp_tx_work` timeout path).
+    pub fn ptp_take_timestamp(&self) -> Option<narf_net::nic::Timestamp> {
+        let mut ptp = self.ptp.lock();
+        if let Some((cookie, start)) = ptp.pending_tx {
+            // SAFETY: mapped BAR0, owned by this controller.
+            let ctl = unsafe { self.mmio.read32(ptp::REG_TSYNCTXCTL) };
+            if ctl & ptp::TSYNC_VALID != 0 {
+                // SAFETY: same mapping; TXSTMPH read clears valid.
+                let (lo, hi) = unsafe {
+                    (
+                        self.mmio.read32(ptp::REG_TXSTMPL),
+                        self.mmio.read32(ptp::REG_TXSTMPH),
+                    )
+                };
+                ptp.pending_tx = None;
+                let ns = ptp::systim_join(lo, hi);
+                ptp.events.push_back(narf_net::nic::Timestamp {
+                    cookie,
+                    nanoseconds: ns.unwrap_or(0),
+                    transmit: true,
+                    error: ns.is_none().then_some(5),
+                });
+            } else if narf_time::monotonic_ns().saturating_sub(start) > 1_000_000_000 {
+                // SAFETY: same mapping; clears a late lock.
+                let _ = unsafe { self.mmio.read32(ptp::REG_TXSTMPH) };
+                ptp.timeouts += 1;
+                ptp.cancel_pending(110);
+            }
+        }
+        ptp.events.pop_front()
+    }
+
+    /// The captured RX timestamp for the frame just drained, when
+    /// RX timestamping is on and RXSTMP holds a valid stamp
+    /// (reading RXSTMPH clears the lock). One register pair, so
+    /// at most one frame per drain batch carries it — the same
+    /// limit Linux's 82576 register path has.
+    pub fn ptp_rx_timestamp_ns(&self) -> Option<u64> {
+        let ptp = self.ptp.lock();
+        if !ptp.config.rx {
+            return None;
+        }
+        // SAFETY: mapped BAR0, owned by this controller.
+        let ctl = unsafe { self.mmio.read32(ptp::REG_TSYNCRXCTL) };
+        if ctl & ptp::TSYNC_VALID == 0 {
+            return None;
+        }
+        // SAFETY: same mapping; RXSTMPH read clears valid.
+        let (lo, hi) = unsafe {
+            (
+                self.mmio.read32(ptp::REG_RXSTMPL),
+                self.mmio.read32(ptp::REG_RXSTMPH),
+            )
+        };
+        ptp::systim_join(lo, hi)
     }
 
     /// Read the EERD-decoded MAC bytes (Stage 2 surface).
@@ -1632,6 +1891,15 @@ impl Ixgbe {
             return Err(IxgbeError::FrameTooLong);
         }
         let ring_len = self.queue_config.ring_len;
+        let itd = self.ipsec_tx_data(
+            meta,
+            frame,
+            frame
+                .len()
+                .checked_sub(18)
+                .and_then(|i| frame.get(i))
+                .copied(),
+        )?;
         // Frames reclaimed from completed posts; declared before the
         // tail lock so they drop after every lock is released.
         let mut released = Vec::new();
@@ -1648,7 +1916,7 @@ impl Ixgbe {
         // Pure descriptor planning (no I/O); safe under the tail lock.
         // It reads the caller's bytes, not the slot buffer, so it runs
         // before the ring-space check that guards the buffer copy.
-        let (ctxt, desc) = tx_plan(phys, frame.len(), frame, meta)?;
+        let (ctxt, desc) = tx_plan(phys, frame.len(), frame, meta, itd)?;
         let ring_phys = queue.tx_ring.dma_addr().raw();
         // Context first (if any), then the data descriptor; the tail
         // advances past both. DD is polled on the data descriptor
@@ -1806,6 +2074,11 @@ impl Ixgbe {
                 *slot = core::ptr::read_volatile(base.add(i));
             }
         }
+        let padlen = len
+            .checked_sub(18)
+            .and_then(|i| frame.payload().get(i))
+            .copied();
+        let itd = self.ipsec_tx_data(&meta, &head[..head_len], padlen)?;
         // Frames reclaimed from completed posts; declared before the
         // tail lock so they drop after every lock is released.
         let mut released = Vec::new();
@@ -1817,7 +2090,7 @@ impl Ixgbe {
         let slot = (*tail_g) as usize % ring_len;
         let ring_phys = queue.tx_ring.dma_addr().raw();
         // Pure descriptor planning (no I/O); safe under the tail lock.
-        let (ctxt, desc) = tx_plan(phys, len, &head[..head_len], &meta)?;
+        let (ctxt, desc) = tx_plan(phys, len, &head[..head_len], &meta, itd)?;
         // Context first (if any), then the data descriptor; the tail
         // advances past both. DD is polled on the data descriptor
         // only (context descriptors carry no DD write-back).
@@ -2026,6 +2299,17 @@ impl Ixgbe {
     /// when no frame is pending, when the refill allocation fails,
     /// or when `q` is not a configured RX queue.
     pub fn rx_recv_frame_on_queue(&self, q: usize) -> Option<Frame> {
+        self.rx_recv_frame_xfrm_on_queue(q).map(|(f, _)| f)
+    }
+
+    /// [`Self::rx_recv_frame_on_queue`], with the IPsec mark of a frame
+    /// the security block decrypted (descriptor `SECP`, Linux
+    /// `ixgbe_ipsec_rx`): deliver it inside
+    /// `narf_net::xfrm::device::netif_receive_xfrm`.
+    pub fn rx_recv_frame_xfrm_on_queue(
+        &self,
+        q: usize,
+    ) -> Option<(Frame, Option<narf_net::xfrm::device::XfrmRxOffload>)> {
         if *self.quiesced.lock() {
             return None;
         }
@@ -2066,9 +2350,18 @@ impl Ixgbe {
             self.mmio.write32(rxq.rdt, head as u32);
         }
         *head_g = ((head + 1) % ring_len) as u32;
+        drop(head_g);
         let mut frame = Frame::new(filled, len as u32);
         frame.set_rx_meta(meta);
-        Some(frame)
+        let mark = if desc.status_error & ipsec::RXDADV_STAT_SECP != 0 {
+            self.ipsec
+                .lock()
+                .as_mut()
+                .and_then(|t| t.rx_mark(desc.lo & 0xffff, frame.payload()))
+        } else {
+            None
+        };
+        Some((frame, mark))
     }
 
     /// Whether queue 0 has a completed RX descriptor. See
@@ -2680,9 +2973,13 @@ impl Ixgbe {
         if self.vmdq_cfg.lock().is_none() {
             return vmdq::MailboxPumpOutcome::default();
         }
+        let env = self.ipsec_env();
         let mut bank = queues::MmioBank::new(&self.mmio);
         let mut table = self.vf_table.lock();
-        vmdq::mailbox_pump_step(&mut bank, &mut table, vmdq::MAX_VFS)
+        table.pf_link_up = *self.link_up.lock();
+        let mut ipsec = self.ipsec.lock();
+        let mut vf_ipsec = ipsec.as_mut().map(|tables| ipsec::VfIpsec { tables, env });
+        vmdq::mailbox_pump_step_ipsec(&mut bank, &mut table, vmdq::MAX_VFS, vf_ipsec.as_mut())
     }
 
     /// Program FCoE (Ethertype filters for FCoE/FIP, FCRETA
@@ -3000,6 +3297,8 @@ impl Ixgbe {
         // stays quiesced rather than resuming with a silently
         // missing filter set.
         self.fdir_restore()?;
+        // 3c. Reload the IPsec SA tables (`ixgbe_ipsec_restore`).
+        self.ipsec_restore();
         // 4. Reset the pump cursors to the rebuilt state (no TX
         // post outstanding on the zeroed rings), then unquiesce last,
         // so no pump runs against a half-rebuilt ring.
@@ -3312,6 +3611,8 @@ impl Ixgbe {
             })?;
         }
         self.fdir_restore()?;
+        // The reset cleared the IPsec engine (`ixgbe_ipsec_restore`).
+        self.ipsec_restore();
         if let Some(enabled) = eee_enabled {
             self.configure_eee(enabled)?;
         }
@@ -3503,6 +3804,84 @@ impl Ixgbe {
     /// Prepare detach: suspend with no WoL + clear DRV_LOAD, and
     /// mark quiesced. The framework half (CONTROLLER slot, mirror
     /// note, iface unregister) is `detach_controller`.
+    /// The device facts an IPsec engine operation needs.
+    fn ipsec_env(&self) -> ipsec::Env {
+        ipsec::Env {
+            link_up: *self.link_up.lock(),
+            udelay: |us| link::Delay::udelay(&mut link::BusyDelay, us),
+            vfs_veb: self.sriov_num_vfs() > 0,
+        }
+    }
+
+    /// `ixgbe_init_ipsec_offload`: when the part has the security block,
+    /// stop its engine, scrub its tables, install the `xfrmdev_ops` and
+    /// advertise `esp-hw-offload` / `esp-tx-csum-hw-offload` on the
+    /// published interface.
+    pub fn init_ipsec_offload(self: &Arc<Self>) {
+        let env = self.ipsec_env();
+        {
+            let mut bank = queues::MmioBank::new(&self.mmio);
+            if !ipsec::supported(&bank) {
+                return;
+            }
+            let mut tables = ipsec::IpsecTables::new();
+            tables.init(&mut bank, env);
+            *self.ipsec.lock() = Some(tables);
+        }
+        let name = self.ifname();
+        let ops = Arc::new(ipsec::IxgbeXfrmOps::new(IxgbeIpsecPort {
+            dev: Arc::downgrade(self),
+        }));
+        if narf_net::xfrm::device::set_xfrmdev_ops(name, ops) {
+            let _ =
+                narf_net::iface::set_hw_features(name, ipsec::ESP_FEATURES, ipsec::ESP_FEATURES);
+        }
+    }
+
+    /// Reload the IPsec engine after a reset (`ixgbe_ipsec_restore`).
+    fn ipsec_restore(&self) {
+        let env = self.ipsec_env();
+        if let Some(t) = self.ipsec.lock().as_mut() {
+            t.restore(&mut queues::MmioBank::new(&self.mmio), env);
+        }
+    }
+
+    /// Let trusted VFs add IPsec SAs through the mailbox (Linux private
+    /// flag `vf-ipsec`, off by default). Returns `false` without an
+    /// IPsec engine.
+    pub fn set_vf_ipsec(&self, on: bool) -> bool {
+        match self.ipsec.lock().as_mut() {
+            Some(t) => {
+                t.vf_ipsec = on;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The IPsec context of a frame carrying `meta.xfrm`
+    /// (`ixgbe_ipsec_tx`). `head` starts at the Ethernet header;
+    /// `padlen` is the ESP pad-length byte, 18 bytes before the end. A
+    /// handle that names no TX SA fails the post, as Linux drops it.
+    fn ipsec_tx_data(
+        &self,
+        meta: &TxMeta,
+        head: &[u8],
+        padlen: Option<u8>,
+    ) -> Result<Option<ipsec::TxData>, IxgbeError> {
+        let Some(xo) = meta.xfrm else {
+            return Ok(None);
+        };
+        let l2 = narf_net::xfrm::device::l2_len(head);
+        let ipv4 = l2 >= 2 && head.get(l2 - 2..l2) == Some(&[0x08, 0x00][..]);
+        self.ipsec
+            .lock()
+            .as_mut()
+            .and_then(|t| t.tx_data(&xo, ipv4, padlen))
+            .map(Some)
+            .ok_or(IxgbeError::Other("ixgbe IPsec: no TX SA"))
+    }
+
     pub fn prepare_detach(&self) {
         let mut bank = queues::MmioBank::new(&self.mmio);
         pm::detach_plan(&mut bank);
@@ -3674,6 +4053,27 @@ impl narf_power::device_pm::DevicePmOps for Ixgbe {
 
 // ── MTU control hook ────────────────────────────────────────────────
 
+/// The live device behind its `xfrmdev_ops`. Weak: the ops stay in the
+/// xfrm registry until the interface goes, and must not keep a detached
+/// device alive.
+struct IxgbeIpsecPort {
+    dev: alloc::sync::Weak<Ixgbe>,
+}
+
+impl ipsec::IpsecPort for IxgbeIpsecPort {
+    fn with_engine<R>(
+        &self,
+        f: impl FnOnce(&mut dyn RegBank, &mut ipsec::IpsecTables, ipsec::Env) -> R,
+    ) -> Option<R> {
+        let dev = self.dev.upgrade()?;
+        let env = dev.ipsec_env();
+        let mut g = dev.ipsec.lock();
+        let tables = g.as_mut()?;
+        let mut bank = queues::MmioBank::new(&dev.mmio);
+        Some(f(&mut bank, tables, env))
+    }
+}
+
 /// `DeviceControl` adapter for the stack's MTU switch (issue #802):
 /// the hook only acts on MTU — MAC, promiscuous and multicast pass
 /// through untouched. Installed by `probe` after `iface::register`.
@@ -3695,12 +4095,47 @@ impl narf_net::iface::DeviceControl for IxgbeMtuControl {
 /// EOPNOTSUPP, as it was with no `NicControl`: the trait's defaults,
 /// and the two defaults that would otherwise succeed.
 impl narf_net::nic::NicControl for IxgbeMtuControl {
-    fn set_features(&self, _features: u64, _changed: u64) -> narf_net::nic::Result<()> {
-        Err(95)
+    /// Only the ESP offload bits toggle (`esp-hw-offload`,
+    /// `esp-tx-csum-hw-offload`): the xfrm layer reads them per packet,
+    /// so the device needs no reprogramming (Linux `ixgbe_set_features`
+    /// does nothing for them either).
+    fn set_features(&self, _features: u64, changed: u64) -> narf_net::nic::Result<()> {
+        if changed & !ipsec::ESP_FEATURES != 0 {
+            return Err(95);
+        }
+        Ok(())
     }
 
     fn kick_xsk(&self, _queue: u16) -> narf_net::nic::Result<()> {
         Err(95)
+    }
+
+    /// ethtool `ts_info` (#4076): software timestamping plus
+    /// `SOF_TIMESTAMPING_RAW_HARDWARE` for the registered PHC;
+    /// TX_ON + FILTER_ALL capture claimed (delivery below).
+    fn timestamp_info(&self) -> (u32, u32, u32) {
+        (0x47, 3, 3)
+    }
+    fn take_timestamp(&self) -> narf_net::nic::Result<Option<narf_net::nic::Timestamp>> {
+        Ok(self.controller.ptp_take_timestamp())
+    }
+    fn clock_index(&self) -> i32 {
+        self.controller.phc_index.load(Ordering::Acquire)
+    }
+    fn clock_get(&self) -> narf_net::nic::Result<u64> {
+        self.controller.clock_read_ns()
+    }
+    fn clock_set(&self, ns: u64) -> narf_net::nic::Result<()> {
+        self.controller.clock_set_ns(ns)
+    }
+    fn clock_adjust(&self, delta_ns: i64, ppb: i32) -> narf_net::nic::Result<()> {
+        self.controller.clock_adjust(delta_ns, ppb)
+    }
+    fn timestamp_config(&self) -> narf_net::nic::Result<narf_net::nic::TimestampConfig> {
+        Ok(self.controller.ptp_config())
+    }
+    fn timestamps(&self, config: narf_net::nic::TimestampConfig) -> narf_net::nic::Result<()> {
+        self.controller.set_ptp_config(config)
     }
 
     /// Linux `ixgbe_get_pauseparam`: EOPNOTSUPP (95) off 82599/X540.
@@ -4044,6 +4479,16 @@ pub fn detach_controller(index: usize) {
     if *dev.quiesced.lock() {
         return;
     }
+    // Delete every offloaded SA while the device still answers, then
+    // drop the tables (`ixgbe_stop_ipsec_offload`).
+    if !dev.ifname().is_empty() {
+        narf_net::xfrm::device::clear_xfrmdev_ops(dev.ifname());
+    }
+    *dev.ipsec.lock() = None;
+    let phc = dev.phc_index.swap(-1, Ordering::AcqRel);
+    if phc >= 0 {
+        narf_time::phc::unregister(phc as u32);
+    }
     dev.prepare_detach();
     let name = dev.ifname();
     if !name.is_empty() {
@@ -4061,6 +4506,34 @@ pub fn detach_controller(index: usize) {
 fn ixgbe_send_frame(cookie: u64, frame: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let ctrl = live_controller(cookie as usize).ok_or(())?;
     ctrl.tx(frame, &meta).map_err(|_| ())
+}
+/// Owned-frame send hook: carries `tx_timing()`'s timestamp
+/// cookie, which the slice hook cannot. Reserves the TXSTMP
+/// register before the frame leaves; on success the request is
+/// marked in-progress so the stack keeps it alive until
+/// `take_timestamp` delivers (or times out) the stamp.
+fn ixgbe_send_frame_owned(
+    cookie: u64,
+    frame: narf_net::Frame,
+    meta: narf_net::TxMeta,
+) -> Result<(), ()> {
+    let ctrl = live_controller(cookie as usize).ok_or(())?;
+    let stamp_cookie = frame.tx_timing().timestamp_cookie;
+    let tstamp = frame.tx_tstamp().cloned();
+    let reserved = stamp_cookie.is_some_and(|c| ctrl.ptp_reserve_tx(c));
+    let result = ctrl.tx(frame.payload(), &meta).map_err(|_| ());
+    match (&result, stamp_cookie) {
+        (Ok(()), Some(_)) if reserved => {
+            if let Some(tstamp) = tstamp {
+                tstamp.set_in_progress();
+                tstamp.keep();
+                tstamp.skb_tx_timestamp();
+            }
+        }
+        (Err(()), Some(c)) if reserved => ctrl.ptp_unreserve_tx(c),
+        _ => {}
+    }
+    result
 }
 
 /// Decode a `LINKS` word into a publication sample (82599
@@ -4089,6 +4562,28 @@ fn ixgbe_link_sample(links: u32) -> crate::publish::LinkSample {
         media_available: None,
         phy_type: None,
         phy_type_name: None,
+    }
+}
+
+/// PHC registry handle for one ixgbe port (#4076): weak, so an
+/// open `/dev/ptpN` never keeps a detached controller alive.
+#[derive(Debug)]
+struct IxgbePhcDevice(alloc::sync::Weak<Ixgbe>);
+impl narf_time::phc::HardwareClock for IxgbePhcDevice {
+    fn read_ns(&self) -> Result<u64, i32> {
+        self.0.upgrade().ok_or(19)?.clock_read_ns()
+    }
+    fn set_ns(&self, ns: u64) -> Result<(), i32> {
+        self.0.upgrade().ok_or(19)?.clock_set_ns(ns)
+    }
+    fn adjust(&self, delta_ns: i64, ppb: i32) -> Result<(), i32> {
+        self.0.upgrade().ok_or(19)?.clock_adjust(delta_ns, ppb)
+    }
+    fn max_adjust_ppb(&self) -> u32 {
+        ptp::MAX_PPB as u32
+    }
+    fn frequency_ppb(&self) -> i32 {
+        self.0.upgrade().map_or(0, |c| c.ptp.lock().ppb)
     }
 }
 
@@ -4178,7 +4673,15 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             vlan_insert: true,
         },
     );
+    narf_net::iface::set_owned_send_context(&name, index as u64, ixgbe_send_frame_owned);
     dev.ifname.set(name);
+    // PTP hardware clock (#4076): register before publishing the
+    // datapath so ethtool ts_info never reports a clock index
+    // that /dev/ptpN cannot open. Detach unregisters it.
+    let phc = narf_time::phc::register(Arc::new(IxgbePhcDevice(Arc::downgrade(&dev))));
+    dev.phc_index.store(phc as i32, Ordering::Release);
+    narf_filesystem::devfs_ptp::register();
+    dev.init_ipsec_offload();
 
     // Device-PM registration (#793): system suspend fans out
     // through `Ixgbe::suspend(None)` / `Ixgbe::resume` via the
@@ -4469,8 +4972,13 @@ async fn ixgbe_rx_pump(device: Arc<Ixgbe>, q: usize, observe_link: bool) {
                 crate::publish::publish_link(device.ifname(), sample);
             }
         }
-        match device.rx_recv_frame_on_queue(q) {
-            Some(mut frame) => {
+        match device.rx_recv_frame_xfrm_on_queue(q) {
+            Some((mut frame, mark)) => {
+                if let Some(ts) = device.ptp_rx_timestamp_ns() {
+                    let mut meta = frame.rx_meta();
+                    meta.timestamp_ns = Some(ts);
+                    frame.set_rx_meta(meta);
+                }
                 // RX fan-out (issue #784), e1000's `dispatch_rx_frame`
                 // shape via the shared helper: an attached ring
                 // consumer gets a pristine pre-dispatch copy; the
@@ -4479,14 +4987,22 @@ async fn ixgbe_rx_pump(device: Arc<Ixgbe>, q: usize, observe_link: bool) {
                 // its copy, never the stack's packet. All RX pumps
                 // fan into the one mirror producer on the device.
                 let name = device.ifname();
-                crate::publish::dispatch_rx(
-                    name,
-                    &mut frame,
-                    crate::publish::rx_mirror_attached(name),
-                    |mirror| {
-                        let _ = device.rx_mirror.lock().try_send(mirror);
-                    },
-                );
+                let mut deliver = || {
+                    crate::publish::dispatch_rx(
+                        name,
+                        &mut frame,
+                        crate::publish::rx_mirror_attached(name),
+                        |mirror| {
+                            let _ = device.rx_mirror.lock().try_send(mirror);
+                        },
+                    )
+                };
+                // A frame the security block decrypted carries its SA
+                // for the stack's ESP input (`xo->flags = CRYPTO_DONE`).
+                match mark {
+                    Some(m) => narf_net::xfrm::device::netif_receive_xfrm(m, deliver),
+                    None => deliver(),
+                }
             }
             None => narf_scheduler::yield_now().await,
         }
@@ -4661,4 +5177,91 @@ pub fn with_controller_mut<R>(index: usize, f: impl FnOnce(&mut Ixgbe) -> R) -> 
         .get_mut(index)
         .filter(|c| !*c.quiesced.lock())
         .map(|a| f(Arc::get_mut(a).expect("Ixgbe static has multiple owners")))
+}
+
+/// ixgbe PTP clock codec (#4076): the SYSTIM block igb/igc
+/// already drive, at the same offsets on 82599/X540/X550.
+/// Pure split/join plus the TIMINCA frequency word, wired to
+/// PHC registration at probe (#4076); TX/RX capture delivers through the TSYNC register pair.
+pub mod ptp {
+    /// `SYSTIML`: nanoseconds; reading it latches `SYSTIMH`
+    /// (82599/X540/X550 TSYNC block at 0x8c00, Linux
+    /// `ixgbe_type.h` — not the igb 0xb600 block).
+    pub const REG_SYSTIML: u64 = 0x8c0c;
+    /// `SYSTIMH`: seconds.
+    pub const REG_SYSTIMH: u64 = 0x8c10;
+    /// `TIMINCA`: increment attributes (rate + sign).
+    pub const REG_TIMINCA: u64 = 0x8c14;
+    /// Largest |ppb| the TIMINCA encoding accepts (igc bound).
+    pub const MAX_PPB: i64 = 999_999_999;
+    /// `TSYNCTXCTL`: TX timestamp control.
+    pub const REG_TSYNCTXCTL: u64 = 0x8c00;
+    /// `TXSTMPL`: captured TX timestamp, nanoseconds.
+    pub const REG_TXSTMPL: u64 = 0x8c04;
+    /// `TXSTMPH`: captured TX timestamp, seconds; read clears valid.
+    pub const REG_TXSTMPH: u64 = 0x8c08;
+    /// `TSYNCRXCTL`: RX timestamp control.
+    pub const REG_TSYNCRXCTL: u64 = 0x5188;
+    /// `RXSTMPL`: captured RX timestamp, nanoseconds.
+    pub const REG_RXSTMPL: u64 = 0x51e8;
+    /// `RXSTMPH`: captured RX timestamp, seconds; read clears valid.
+    pub const REG_RXSTMPH: u64 = 0x51a4;
+    /// `TSYNCTXCTL.VALID` / `TSYNCRXCTL.VALID`.
+    pub const TSYNC_VALID: u32 = 1 << 0;
+    /// `TSYNCTXCTL.ENABLED` / `TSYNCRXCTL.ENABLED`.
+    pub const TSYNC_ENABLED: u32 = 1 << 4;
+    /// `TSYNCRXCTL.TYPE_ALL`: timestamp every RX frame.
+    pub const TSYNCRXCTL_TYPE_ALL: u32 = 0x08;
+
+    /// Split a nanosecond clock reading into SYSTIML/SYSTIMH.
+    pub fn systim_split(ns: u64) -> Option<(u32, u32)> {
+        let sec = ns / 1_000_000_000;
+        if sec > u64::from(u32::MAX) {
+            return None;
+        }
+        Some(((ns % 1_000_000_000) as u32, sec as u32))
+    }
+
+    /// Join a SYSTIML/SYSTIMH pair; `None` when the
+    /// nanoseconds field is out of range (a torn latch).
+    pub fn systim_join(ns_field: u32, sec_field: u32) -> Option<u64> {
+        if ns_field >= 1_000_000_000 {
+            return None;
+        }
+        Some(u64::from(sec_field) * 1_000_000_000 + u64::from(ns_field))
+    }
+
+    /// TIMINCA word for a frequency adjustment in ppb: the
+    /// increment value in the low bits, sign bit for a
+    /// negative adjustment. `None` beyond the encodable range
+    /// rather than clamping silently.
+    pub fn timinca_word(ppb: i64) -> Option<u32> {
+        if !(-MAX_PPB..=MAX_PPB).contains(&ppb) {
+            return None;
+        }
+        let magnitude = ppb.unsigned_abs() as u32;
+        Some(if ppb < 0 {
+            magnitude | (1 << 31)
+        } else {
+            magnitude
+        })
+    }
+}
+
+#[cfg(test)]
+mod w2l5_ixgbe_ptp_tests {
+    use super::ptp::*;
+
+    #[test]
+    fn systim_round_trip_and_range() {
+        assert_eq!(systim_split(1_500_000_001), Some((500_000_001, 1)));
+        assert_eq!(systim_join(500_000_001, 1), Some(1_500_000_001));
+        assert_eq!(systim_join(1_000_000_000, 1), None);
+        assert_eq!(systim_split(u64::MAX), None);
+        assert_eq!(REG_SYSTIML + 4, REG_SYSTIMH);
+        assert_eq!(REG_SYSTIMH + 4, REG_TIMINCA);
+        assert_eq!(timinca_word(0), Some(0));
+        assert_eq!(timinca_word(-1), Some(1 | (1 << 31)));
+        assert_eq!(timinca_word(MAX_PPB + 1), None);
+    }
 }

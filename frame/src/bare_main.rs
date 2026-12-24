@@ -213,10 +213,7 @@ fn kswapd_spawn_workers(node: usize, want: usize) {
     feature = "idt-selftest"
 )))]
 fn kswapd_resize_hook() {
-    let nodes = (narf_memory::frame::online_node_count() as usize)
-        .min(narf_memory::frame::MAX_NUMA_NODES)
-        .max(1);
-    for node in 0..nodes {
+    for node in narf_memory::frame::online_nodes() {
         kswapd_spawn_workers(node, kswapd_effective_workers(node));
         for worker in 0..KSWAPD_SPAWNED[node].load(core::sync::atomic::Ordering::Acquire) {
             kswapd_wake_worker(node, worker);
@@ -511,6 +508,7 @@ async fn oom_reaper_kthread() {
 )))]
 async fn kswapd_kthread(node: usize) {
     use core::sync::atomic::Ordering;
+    use narf_memory::memcg::MemcgStep;
     // Bound the passes per wake so a persistently-unbalanced node can't spin
     // the kthread; a still-pressured node re-wakes it on the next allocation.
     const MAX_PASSES: usize = 64;
@@ -542,6 +540,25 @@ async fn kswapd_kthread(node: usize) {
         let request_ticket = request.ticket;
         let mut explicit_remaining = requested;
 
+        // Memory cgroups at a limit first: the ticket completed below tells
+        // the task whose charge was refused to try again.
+        let mut requests = narf_memory::memcg::take_requests(node);
+        let mut total_freed = 0usize;
+        loop {
+            let step = requests.step();
+            // The node's own shortage does not wait for them.
+            if step != MemcgStep::Done && narf_memory::reclaim::under_low_watermark_node(node) {
+                let goal = narf_memory::reclaim::reclaim_goal_node(node).clamp(64, 1024);
+                total_freed = total_freed.saturating_add(kswapd_reclaim_chunk(node, 0, 1, goal));
+                narf_scheduler::yield_now().await;
+            }
+            match step {
+                MemcgStep::Done => break,
+                MemcgStep::Freed => narf_scheduler::yield_now().await,
+                MemcgStep::Wait(ms) => narf_time::sleep_ms(ms).await,
+            }
+        }
+
         // Batch floor scales with the online CPU count (concurrent allocators);
         // the low-watermark target also tracks the free-memory deficit.
         let cpu_floor =
@@ -552,7 +569,6 @@ async fn kswapd_kthread(node: usize) {
         // kills, so it is safe to run freely under the routine transient dips a
         // fork/vmalloc storm produces.
         let mut pass = 0;
-        let mut total_freed = 0usize;
         let mut zero_progress_passes = 0usize;
         // Once a node crosses low, keep balancing against its actual free-page
         // deficit until high. Gross eviction is not the stop condition because
@@ -916,6 +932,64 @@ fn sync_fb_console_to_active_scanout() {
     }
 }
 
+/// `_OSC` for every present ACPI PCI root (Linux `negotiate_os_control`):
+/// ask each root's firmware which PCIe features NARF may take over and
+/// record the answer in `narf_bus::pci_osc`, which the `pcieport`
+/// driver, the AER and hot-plug interrupt walks and ASPM/LTR setup
+/// follow. A refusal, an error or no `_OSC` leaves AER, native hot-plug
+/// and DPC with firmware on that root. Under `pcie_ports=compat` the
+/// roots are still queried, asking for nothing, as Linux does to report
+/// support; `native` / `dpc-native` override firmware for the port
+/// services.
+fn negotiate_pci_osc() {
+    use narf_aml::pci_osc::OscOutcome;
+    let over = narf_bus::pci_osc::apply_cmdline_override();
+    let request = if over.compat {
+        0
+    } else {
+        narf_aml::pci_osc::NARF_REQUEST
+    };
+    let note = if over.compat {
+        ", port services off (pcie_ports=compat)"
+    } else if over.native {
+        ", port services overridden by pcie_ports=native"
+    } else if over.dpc_native {
+        ", except DPC (pcie_ports=dpc-native)"
+    } else {
+        ""
+    };
+    for root in narf_aml::pci_osc::pci_roots() {
+        let Some(osc) = narf_aml::pci_osc::negotiate_root(&root, request) else {
+            let _ = writeln!(
+                console::Writer,
+                "  acpi: {root}: can't evaluate _SEG or _BBN, root skipped"
+            );
+            continue;
+        };
+        narf_bus::pci_osc::record_root(narf_bus::pci_osc::RootGrant {
+            segment: osc.segment,
+            bus_start: osc.bus_start,
+            bus_end: osc.bus_end,
+            control: osc.outcome.control(),
+            os_controls: matches!(osc.outcome, OscOutcome::Granted(_)),
+        });
+        let _ = match osc.outcome {
+            OscOutcome::Granted(mask) => writeln!(
+                console::Writer,
+                "  acpi: {root} _OSC: OS controls {mask:#x} \
+                 (domain {:04x} buses {:02x}-{:02x}){note}",
+                osc.segment,
+                osc.bus_start,
+                osc.bus_end
+            ),
+            other => writeln!(
+                console::Writer,
+                "  acpi: {root} _OSC: platform retains control of PCIe features ({other:?}){note}"
+            ),
+        };
+    }
+}
+
 /// Parse `stop_at=<stage>` and `safe_mode[=...]` from the structured
 /// kernel command-line ([`narf_boot::args`]). Returns the highest stage
 /// that should run; defaults to `Stage::Late` (run everything). Unknown
@@ -1066,6 +1140,36 @@ fn setup_pcid_domains() {
     );
 }
 
+/// Log the boot CPU's flaws, one line each with what is done about it, as
+/// Linux's `cpu_select_mitigations` does. Speculative Store Bypass, and a
+/// Spectre v2 mitigation that was deselected, are logged where they are
+/// selected; a selected one that this CPU does not have is logged here, once
+/// the CPU's policy is applied.
+///
+/// Its own frame: `_start_rust`'s stays on the boot stack.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn log_cpu_flaws() {
+    use narf_arch::x86_64::{
+        cpu_bugs::{CpuBug, CpuFacts},
+        spec_ctrl,
+    };
+    let facts = CpuFacts::read();
+    // A CPU without any speculation control publishes none.
+    let controls =
+        narf_arch::speculation::x86_controls(narf_arch::narf_arch_cpu_id()).unwrap_or_default();
+    if facts.bugs().has(CpuBug::SpectreV2)
+        && spec_ctrl::spectre_v2_status().kernel
+        && !controls.auto_ibrs
+        && (!controls.ibrs || facts.legacy_ibrs())
+    {
+        let _ = writeln!(console::Writer, "Spectre V2 : Vulnerable");
+    }
+    for (flaw, status) in facts.boot_report(controls.ibrs) {
+        let _ = writeln!(console::Writer, "{flaw}: {status}");
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     // Status-panel diag: first non-firmware phase. set_phase is a
@@ -1096,14 +1200,19 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // The PL011 the devicetree names (the Pi 4's uart0 at 0xfe20_1000),
-        // or QEMU virt's at 0x0900_0000 when it names none the boot page
-        // tables map.
+        // The UART the devicetree names (the Pi 4's PL011 uart0 at
+        // 0xfe20_1000, or its mini-UART at 0xfe21_5040 when firmware
+        // routes stdout-path there), or QEMU virt's PL011 at
+        // 0x0900_0000 when it names none the boot page tables map.
         // SAFETY: boot CPU, boot identity map still installed, the loader's
         // devicetree untouched.
-        let (console_base, console_clock_hz) =
+        let (console_base, console_clock_hz, console_kind) =
             unsafe { narf_boot::aarch64::select_console(&raw, crate::aarch64::loaded_low()) };
-        console::early_init_with_clock(console_base, UartKind::Pl011, console_clock_hz);
+        let uart_kind = match console_kind {
+            narf_firmware_fdt::console::ConsoleKind::Pl011 => UartKind::Pl011,
+            narf_firmware_fdt::console::ConsoleKind::Bcm2835Aux => UartKind::Bcm2835Aux,
+        };
+        console::early_init_with_clock(console_base, uart_kind, console_clock_hz);
 
         // Physical relocation must move the active BSP stack with the image.
         // Catch a stale direct-map alias before the source image is donated to
@@ -1147,7 +1256,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
 
     // Install the IDT so any exception from here on becomes a structured
     // panic instead of a silent triple-fault. Wave 2 will extend this
-    // with GDT/TSS and per-IST stacks for NMI, #DF, #MC.
+    // with GDT/TSS and per-IST stacks for NMI, #DF, #MC, #DB.
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: first call, BSP, pre-AP.
@@ -1420,8 +1529,8 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 ),
             );
         }
-        // KPTI detect — Renoir + Phoenix come back Posture::Native and
-        // we skip the dual-CR3 dance entirely. Log the decision once.
+        // Meltdown: Renoir + Phoenix come back Posture::Native. There is no
+        // page-table isolation, so a CPU with the flaw is Vulnerable.
         let pti = kpti::detect();
         let _ = writeln!(
             console::Writer,
@@ -1432,6 +1541,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             pti,
             speculation_state,
         );
+        log_cpu_flaws();
 
         // Initialise the global stack canary from RDRAND/RDSEED.
         // Subsequent stack-protected functions will see a real value
@@ -1448,7 +1558,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             p.kpti.store(
                 match pti {
                     kpti::Posture::Native => narf_security::posture::Posture::Native.as_byte(),
-                    kpti::Posture::Isolate => narf_security::posture::Posture::Isolate.as_byte(),
+                    kpti::Posture::Vulnerable => {
+                        narf_security::posture::Posture::Vulnerable.as_byte()
+                    }
                 },
                 Ordering::Release,
             );
@@ -1459,6 +1571,17 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             p.canary.store(true, Ordering::Release);
             p.w_xor_x.store(true, Ordering::Release);
         }
+    }
+
+    // The same canary on arm64, from RNDR where the CPU has it. Only the boot
+    // CPU runs, and this function, which never returns, is the only one with
+    // the initial value in its frame.
+    #[cfg(target_arch = "aarch64")]
+    {
+        canary::init_global_canary();
+        narf_security::posture::REPORT
+            .canary
+            .store(true, core::sync::atomic::Ordering::Release);
     }
 
     // Stage 2 feature probe. Print what the CPU supports; gate
@@ -1849,18 +1972,87 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             "  vbar_el1: loaded — 16 EL1 vectors routed"
         );
 
-        // GIC bring-up. Version (v2 / v3) and register windows come from
-        // the devicetree; `probe` falls back to the QEMU virt GICv3 bases
-        // only when the tree has no GIC node and the v3 sysreg interface
-        // exists. Selecting the backend here, once, before any IRQ is
+        // ACPI-preferred firmware discovery (#3222): record the EFI
+        // handoff early and parse MADT/GTDT/SPCR before the GIC probe,
+        // so a valid ACPI description drives the interrupt controller,
+        // timer PPI and console UART live — not merely published for
+        // later consumers. Any refusal leaves the DT description
+        // authoritative wholesale (Daniel, 2026-12-10; Linux arm64
+        // `acpi_disabled` fallback shape).
+        // SAFETY: pre-MMU boot environment, single-threaded, the same
+        // environment `parse_raw` below reads the DTB/EFI handoff in.
+        let early_rsdp = unsafe { narf_boot::aarch64::early_efi_rsdp(&raw) };
+        let acpi_gic = early_rsdp.and_then(|rsdp| {
+            // SAFETY: RSDP + table chain in the direct map (checked in
+            // `early_efi_rsdp`); checksums verified inside the walk.
+            match unsafe { narf_acpi::parse_madt_gic_tables(rsdp) } {
+                Ok(d) => {
+                    let _ = writeln!(
+                        console::Writer,
+                        "  acpi: early MADT GIC discovery ({} CPU(s), {} redistributor range(s), {} ITS, GTDT {})",
+                        d.cpus, d.redistributor_ranges, d.translators, d.gtdt
+                    );
+                    // GTDT timer PPI replaces the architectural default.
+                    if let Some(gtdt) = narf_acpi::madt_gic::discovered_gtdt() {
+                        if narf_interrupts::aarch64::set_timer_ppi_from_gtdt(
+                            gtdt.non_secure_el1_interrupt,
+                        ) {
+                            let _ = writeln!(
+                                console::Writer,
+                                "  acpi: GTDT timer PPI {}",
+                                gtdt.non_secure_el1_interrupt
+                            );
+                        }
+                    }
+                    // SPCR PL011 becomes the boot console when the boot
+                    // page tables map it Device.
+                    if let Some(spcr) = narf_acpi::spcr_info() {
+                        if spcr.iface == 3
+                            && spcr.addr_space_id == 0
+                            && narf_boot::aarch64::select_spcr_console(
+                                spcr.base,
+                                crate::aarch64::loaded_low(),
+                            )
+                        {
+                            console::early_init(
+                                narf_memory::PhysAddr::new(spcr.base),
+                                console::UartKind::Pl011,
+                            );
+                            let _ = writeln!(
+                                console::Writer,
+                                "  acpi: SPCR PL011 console at {:#x}",
+                                spcr.base
+                            );
+                        }
+                    }
+                    narf_interrupts::aarch64::gic::probe_acpi(feats.gicv3_sysreg)
+                }
+                Err(e) => {
+                    let _ = writeln!(
+                        console::Writer,
+                        "  acpi: early MADT GIC discovery refused: {e:?} (DT GIC description stands)"
+                    );
+                    None
+                }
+            }
+        });
+
+        // GIC bring-up. ACPI MADT first (above); otherwise version
+        // (v2 / v3) and register windows come from the devicetree, and
+        // `probe` falls back to the QEMU virt GICv3 bases only when
+        // the tree has no GIC node and the v3 sysreg interface exists.
+        // Selecting the backend here, once, before any IRQ is
         // unmasked, is what lets the trap path branch on a boot constant.
         // SAFETY: pre-MMU, low RAM identity-mapped (the same environment
         // `parse_raw` below reads the DTB in).
         let dtb = unsafe { narf_boot::aarch64::locate_dtb(&raw) };
-        // SAFETY: BSP, IRQs masked, before init_bsp; the DTB pointer is
-        // identity-reachable and header-validated inside `probe`.
-        let gic = unsafe {
-            narf_interrupts::aarch64::gic::probe(dtb.map(|p| p.raw()), feats.gicv3_sysreg)
+        let gic = match acpi_gic {
+            Some(desc) => Ok((desc, narf_interrupts::aarch64::gic::ProbeSource::Acpi)),
+            // SAFETY: BSP, IRQs masked, before init_bsp; the DTB pointer
+            // is identity-reachable and header-validated inside `probe`.
+            None => unsafe {
+                narf_interrupts::aarch64::gic::probe(dtb.map(|p| p.raw()), feats.gicv3_sysreg)
+            },
         };
         match gic {
             Ok((desc, source)) => {
@@ -1881,7 +2073,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     },
                     desc.cpu.base,
                     source,
-                    narf_interrupts::aarch64::TIMER_PPI
+                    narf_interrupts::aarch64::timer_ppi()
                 );
                 // Install the unified `narf_memory::tlb_shootdown::shootdown`
                 // → SGI fan-out hook on aarch64 too.
@@ -2323,6 +2515,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // is SPAWNED later (in `run_async_demo`), once the scheduler's ready
             // queues exist — `spawn` here, before `scheduler::init`, would panic.
             narf_memory::reclaim::set_kswapd_wake_hook(kswapd_wake);
+            narf_memory::reclaim::set_limit_wait_hook(reclaim_wait::wait_at_limit);
 
             // The image's placement is NOT printed here.
             //
@@ -2578,6 +2771,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 // stack off its unguarded .bss static.
                 crate::x86_64::percpu::guard_irq_stack();
                 crate::x86_64::gdt::guard_ist_stacks();
+                crate::x86_64::gdt::guard_rsp0_stack();
 
                 // Pre-populate the vmalloc window's kernel PML4 slot in the
                 // live kernel root, BEFORE the per-domain PML4 clones and any
@@ -2769,6 +2963,28 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                                     "  acpi: MADT parsed, {} entries, {} CPU(s), LAPIC base {:#x}",
                                     n, narf_acpi::cpu_count_from_madt(),
                                     narf_acpi::lapic_base().unwrap_or(0));
+                                // Park inherited IOAPIC redirection
+                                // entries before any route is
+                                // programmed (#4268): entries survive
+                                // a kexec handoff naming the source
+                                // kernel's (Linux's or an earlier
+                                // NARF's) vectors, and an asserted INTx
+                                // line would deliver into them. Every
+                                // route this kernel wants is
+                                // reprogrammed whole before unmasking.
+                                // SAFETY: MADT just published the IOAPIC
+                                // list; no route is live yet.
+                                #[cfg(target_arch = "x86_64")]
+                                let parked = unsafe { narf_acpi::ioapic::park_inherited() };
+                                #[cfg(not(target_arch = "x86_64"))]
+                                let parked = 0;
+                                if parked != 0 {
+                                    let _ = writeln!(
+                                        console::Writer,
+                                        "  acpi: parked {} inherited IOAPIC redirection entries",
+                                        parked
+                                    );
+                                }
                             }
                             Err(e) => {
                                 let _ = writeln!(
@@ -2776,6 +2992,87 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                                     "  acpi: MADT parse skipped: {:?}",
                                     e
                                 );
+                            }
+                        }
+                        // aarch64 ACPI interrupt/timer discovery
+                        // (#3222): MADT GIC subtables + GTDT + SPCR,
+                        // ACPI-preferred with DT fallback. The early
+                        // boot arm already consumed this discovery
+                        // live (GIC probe, GTDT timer PPI, SPCR
+                        // console); re-parsing here is idempotent
+                        // publication for the later consumers (SMP
+                        // CPU discovery from GICC, ITS, PSCI conduit
+                        // from FADT), and a refused publication
+                        // leaves the DT description authoritative.
+                        #[cfg(target_arch = "aarch64")]
+                        match unsafe { narf_acpi::parse_madt_gic_tables(p) } {
+                            Ok(d) => {
+                                let gicd =
+                                    narf_acpi::madt_gic::discovered().and_then(|m| m.distributor());
+                                let _ = writeln!(
+                                    console::Writer,
+                                    "  acpi: MADT GIC discovered ({} CPU(s), {} redistributor range(s), {} ITS, GTDT {}, GICD {:?})",
+                                    d.cpus,
+                                    d.redistributor_ranges,
+                                    d.translators,
+                                    d.gtdt,
+                                    gicd
+                                );
+                                if let Some(spcr) = narf_acpi::spcr_info() {
+                                    let _ = writeln!(
+                                        console::Writer,
+                                        "  acpi: SPCR console UART iface={} base={:#x} gsi={}",
+                                        spcr.iface,
+                                        spcr.base,
+                                        spcr.gsi
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                let _ = writeln!(
+                                    console::Writer,
+                                    "  acpi: MADT GIC discovery skipped: {:?} (DT GIC description stands)",
+                                    e
+                                );
+                            }
+                        }
+                        // PPTT (CPU/cache topology) + IORT (SMMU/ITS
+                        // ID mappings): the remaining ARM tables the
+                        // ACPI boot path consumes (#3222). IORT feeds
+                        // ITS DeviceID translation via discovery;
+                        // PPTT publication is what topology consumers
+                        // read. Absence is normal on DT-shaped boots.
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            // SAFETY: same validated RSDP.
+                            match unsafe { narf_acpi::parse_pptt(p) } {
+                                Ok(n) => {
+                                    let _ = writeln!(
+                                        console::Writer,
+                                        "  acpi: PPTT parsed, {n} topology node(s)"
+                                    );
+                                }
+                                Err(e) => {
+                                    let _ = writeln!(
+                                        console::Writer,
+                                        "  acpi: PPTT parse skipped: {e:?}"
+                                    );
+                                }
+                            }
+                            // SAFETY: same validated RSDP.
+                            match unsafe { narf_acpi::parse_iort(p) } {
+                                Ok(n) => {
+                                    let _ = writeln!(
+                                        console::Writer,
+                                        "  acpi: IORT parsed, {n} node(s)"
+                                    );
+                                }
+                                Err(e) => {
+                                    let _ = writeln!(
+                                        console::Writer,
+                                        "  acpi: IORT parse skipped: {e:?}"
+                                    );
+                                }
                             }
                         }
                         // SAFETY: same.
@@ -2855,6 +3152,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                                     e
                                 );
                             }
+                        }
+                        // PCCT: PCC subspaces for the PCC OpRegion handler
+                        // (Linux `acpi_pcc_probe`). Most machines have none.
+                        // SAFETY: same.
+                        if let Ok(n) = unsafe { narf_acpi::parse_pcct(p) } {
+                            let _ =
+                                writeln!(console::Writer, "  acpi: PCCT parsed, {} subspaces", n);
                         }
                         // SAFETY: same.
                         match unsafe { narf_acpi::parse_hmat(p) } {
@@ -3066,6 +3370,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                                         prt_total
                                     );
                                 }
+                                // _OSC per PCI root, before `pcieport`
+                                // probes at Stage::Device.
+                                negotiate_pci_osc();
                                 // Diagnostic 2: dump first few device
                                 // paths to see what we have.
                                 let mut shown = 0u32;
@@ -3107,6 +3414,11 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                             "  acpi: GPE blocks parsed, {} AML handler(s)",
                             n
                         );
+                        // SAFETY: same RSDP, validated above. Best
+                        // effort: no NHLT simply means no DSP-owned
+                        // links are known, and Intel DSP selection
+                        // (#869) decides on class + PCI id alone.
+                        let _ = unsafe { narf_acpi::parse_nhlt(p) };
                         // SAFETY: same.
                         match unsafe { narf_acpi::parse_pmtt(p) } {
                             Ok(n) => {
@@ -3194,7 +3506,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 x86_64::trap::stall_watchdog_init();
 
                 // Choose the boot default scheduler policy from the
-                // `sched_policy=<eevdf|class|fifo|priority>` cmdline arg, BEFORE
+                // `sched_policy=<eevdf|boost|class|fifo|priority>` cmdline arg, BEFORE
                 // `init` installs the default. Unknown/absent leaves the staged
                 // default. Runtime swaps go through `install_scheduler`.
                 if let Some(name) = narf_boot::args().value("sched_policy") {
@@ -3376,6 +3688,90 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     capable,
                 );
             }
+            // aarch64 ACPI consumption (#3222): the shared ACPI
+            // parse block above sits inside the x86_64 arm, so on
+            // this arch only the early MADT/GIC discovery ever ran
+            // — FADT was never parsed (PSCI conduit selection below
+            // fell back to the DT/default source, `method=Default`)
+            // and the AML namespace was never built. Parse the
+            // ARM-relevant tables here, before the MMU handoff:
+            // the boot identity window and the 4 GiB early ceiling
+            // still bound the table-window check, exactly as for
+            // the early MADT parse, whereas after
+            // `release_early_ceiling` the aarch64 window ends at
+            // the top of usable RAM and tables in ACPI-reclaim
+            // memory above it would be refused. Absence/refusal
+            // leaves the DT description authoritative, as early.
+            #[cfg(target_arch = "aarch64")]
+            if let Some(p) = info.acpi_rsdp_phys {
+                // SAFETY: RSDP from the EFI configuration table the
+                // loader handed over; table chain identity-mapped
+                // and window-checked inside each parser.
+                match unsafe { narf_acpi::parse_fadt_pm(p) } {
+                    Ok(pm) => {
+                        let _ = writeln!(
+                            console::Writer,
+                            "  acpi: FADT PM parsed (ARM_BOOT_ARCH {:#x})",
+                            pm.arm_boot_arch
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(console::Writer, "  acpi: FADT PM parse skipped: {e:?}");
+                    }
+                }
+                // SAFETY: same validated RSDP.
+                match unsafe { narf_acpi::parse_pptt(p) } {
+                    Ok(n) => {
+                        let _ =
+                            writeln!(console::Writer, "  acpi: PPTT parsed, {n} topology node(s)");
+                    }
+                    Err(e) => {
+                        let _ = writeln!(console::Writer, "  acpi: PPTT parse skipped: {e:?}");
+                    }
+                }
+                // SAFETY: same validated RSDP.
+                match unsafe { narf_acpi::parse_iort(p) } {
+                    Ok(n) => {
+                        let _ = writeln!(console::Writer, "  acpi: IORT parsed, {n} node(s)");
+                    }
+                    Err(e) => {
+                        let _ = writeln!(console::Writer, "  acpi: IORT parse skipped: {e:?}");
+                    }
+                }
+                // SAFETY: same validated RSDP.
+                match unsafe { narf_acpi::parse_mcfg(p) } {
+                    Ok(base) => {
+                        let _ = writeln!(console::Writer, "  acpi: MCFG ECAM base {base:#x}");
+                    }
+                    Err(e) => {
+                        let _ = writeln!(console::Writer, "  acpi: MCFG parse skipped: {e:?}");
+                    }
+                }
+                let _ = writeln!(console::Writer, "  aml: parsing namespace...");
+                // SAFETY: same validated RSDP.
+                match unsafe { narf_aml::parse_namespace(p) } {
+                    Ok(n) => {
+                        let mut devs = 0u32;
+                        narf_aml::for_each_device(|_| {
+                            devs += 1;
+                        });
+                        let _ = writeln!(
+                            console::Writer,
+                            "  aml: namespace built, {n} nodes ({devs} devices)"
+                        );
+                        // Snapshot — later tests that mutate the
+                        // live namespace can still consult the
+                        // boot-time numbers.
+                        narf_aml::capture_boot_snapshot();
+                        // _OSC per PCI root, as on x86_64, before
+                        // `pcieport` probes at Stage::Device.
+                        negotiate_pci_osc();
+                    }
+                    Err(e) => {
+                        let _ = writeln!(console::Writer, "  aml: namespace parse failed: {e:?}");
+                    }
+                }
+            }
             #[cfg(target_arch = "aarch64")]
             {
                 let _ = writeln!(console::Writer, "  mmu: handoff...");
@@ -3462,8 +3858,8 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     }
                 }
                 // The kernel-stack slot is reserved now; give the boot CPU its
-                // overflow stack before the first task stack exists.
-                crate::aarch64::trap::init_overflow_stack();
+                // overflow and IRQ stacks before the first task stack exists.
+                crate::aarch64::trap::init_percpu_stacks();
 
                 // vmalloc window: same treatment, and it was not reserved on
                 // aarch64 either — only the x86_64 path called it, so the
@@ -3604,8 +4000,39 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 // BSP's default SGI handlers (PANIC_HALT, RESCHED).
                 narf_interrupts::aarch64::sgi::install_defaults();
 
-                // SMP discovery: count CPUs from the DTB.
-                if let Some(p) = info.dtb_phys {
+                // SMP discovery, ACPI-preferred (#3222 P3): enabled
+                // GICC MPIDRs (capped at the 64-CPU landing cap) set
+                // the CPU count and the logical map AP `CPU_ON`
+                // targets, boot CPU logical 0, the rest in MADT
+                // order. Only when the boot CPU is among them —
+                // otherwise the table does not describe this machine
+                // and DT discovery below decides wholesale.
+                let acpi_cpus = narf_acpi::madt_gic::discovered().and_then(|madt| {
+                    let mpidrs = madt.enabled_mpidrs(narf_acpi::madt_gic::ACPI_BOOT_CPU_CAP);
+                    let boot = narf_arch::aarch64::cpu::mpidr_aff();
+                    mpidrs
+                        .iter()
+                        .any(|&m| narf_arch::aarch64::cpu::aff_of_mpidr(m) == boot)
+                        .then_some(mpidrs)
+                });
+                if let Some(mpidrs) = acpi_cpus {
+                    narf_lib::smp::set_cpu_count(mpidrs.len() as u32);
+                    let boot = narf_arch::aarch64::cpu::mpidr_aff();
+                    narf_arch::aarch64::cpu::set_cpu_logical_map(0, boot);
+                    let mut next = 1u32;
+                    for &mpidr in &mpidrs {
+                        let aff = narf_arch::aarch64::cpu::aff_of_mpidr(mpidr);
+                        if aff != boot {
+                            narf_arch::aarch64::cpu::set_cpu_logical_map(next, aff);
+                            next += 1;
+                        }
+                    }
+                    let _ = writeln!(
+                        console::Writer,
+                        "  smp: {} CPU(s) advertised (source: ACPI GICC)",
+                        narf_lib::smp::cpu_count()
+                    );
+                } else if let Some(p) = info.dtb_phys {
                     // SAFETY: DTB validated by boot/aarch64.
                     let n = unsafe { narf_lib::smp::count_aarch64_cpus_in_dtb(p.raw()) };
                     if n > 0 {
@@ -3650,20 +4077,24 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     );
                 }
 
-                // PSCI conduit selection: read the DT `/psci`
-                // `method` ("hvc" / "smc"), program the conduit in
-                // arch, and negotiate PSCI version + features.
-                // Falls back to HVC (the QEMU virt conduit) with no
-                // DTB / node / method. Must run before `start_aps`
-                // — CPU_ON follows the selected conduit — and before
-                // the scheduler goes idle.
+                // PSCI conduit selection, ACPI-preferred (#3222):
+                // FADT `ARM_BOOT_ARCH` when the ACPI boot path won
+                // (MADT published + FADT parsed), else the DT
+                // `/psci` `method` ("hvc" / "smc"). Must run before
+                // `start_aps` — CPU_ON follows the selected conduit
+                // — and before the scheduler goes idle.
+                let arm_boot_arch = narf_acpi::madt_gic::discovered()
+                    .and_then(|_| narf_acpi::fadt_pm())
+                    .map(|pm| pm.arm_boot_arch);
                 // SAFETY: DTB validated by boot/aarch64.
-                let psci = unsafe { aarch64::psci::init_from_dtb(info.dtb_phys.map(|p| p.raw())) };
+                let psci = unsafe {
+                    aarch64::psci::init_acpi_or_dtb(info.dtb_phys.map(|p| p.raw()), arm_boot_arch)
+                };
                 let _ = writeln!(
                     console::Writer,
-                    "  psci: conduit={:?} method={} present={} version={}.{} cpu_suspend={} cpu_on={}",
+                    "  psci: conduit={:?} method={:?} present={} version={}.{} cpu_suspend={} cpu_on={}",
                     psci.conduit,
-                    if psci.method_found { "dt" } else { "default" },
+                    psci.source,
                     psci.present,
                     psci.version.0,
                     psci.version.1,
@@ -3691,7 +4122,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 }
 
                 // Choose the boot default scheduler policy from the
-                // `sched_policy=<eevdf|class|fifo|priority>` cmdline arg, BEFORE
+                // `sched_policy=<eevdf|boost|class|fifo|priority>` cmdline arg, BEFORE
                 // `init` installs the default. Unknown/absent leaves the staged
                 // default. Runtime swaps go through `install_scheduler`.
                 if let Some(name) = narf_boot::args().value("sched_policy") {
@@ -3833,6 +4264,20 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // ABI hash from the surface. Until this runs KSYMTAB is empty,
             // so a module can be relocated but cannot call anything.
             narf_modules::register_initcalls();
+            // Stack-protector runtime pair for loadable modules:
+            // every .ko is built with -Z stack-protector=strong and
+            // references these symbols; resolve them to the kernel's
+            // guard so modules check against the same canary.
+            narf_modules::symbols::export(
+                "__stack_chk_guard",
+                core::ptr::addr_of!(canary::__stack_chk_guard) as usize,
+                narf_modules::kabi::STACK_CHK_GUARD_CRC,
+            );
+            narf_modules::symbols::export(
+                "__stack_chk_fail",
+                canary::__stack_chk_fail as usize,
+                narf_modules::kabi::STACK_CHK_FAIL_CRC,
+            );
             #[cfg(feature = "external-composition")]
             crate::external_composition::register_initcalls();
 
@@ -3945,6 +4390,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             narf_i3c::register_initcalls();
             narf_pwm::register_initcalls();
             narf_clk::register_initcalls();
+            narf_regulator::register_initcalls();
             // Intel LPSS PWM controller (#1699): the first production
             // `PwmDevice` implementor. Registers its PCI match entries
             // at Stage::Subsys; the bus probe_all walk binds matched
@@ -4009,14 +4455,14 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                             "  csprng: seeded DEGRADED (RDRAND conditioned output; no seed-grade source)"
                         );
                     }
-                    // Unreachable at Subsys time today — virtio-rng probes
-                    // at Stage::Device, after this line — but the match
-                    // must stay exhaustive over SeedClass, and the arm
-                    // keeps the line truthful if ordering ever changes.
-                    Some(narf_filesystem::csprng::SeedClass::VirtioRng) => {
+                    // Unreachable at Subsys time today — hwrng sources
+                    // probe at Stage::Device, after this line — but the
+                    // match must stay exhaustive over SeedClass, and the
+                    // arm keeps the line truthful if ordering ever changes.
+                    Some(narf_filesystem::csprng::SeedClass::HwRng) => {
                         let _ = writeln!(
                             console::Writer,
-                            "  csprng: seeded DEGRADED (host-provided entropy via virtio-rng; no architectural source)"
+                            "  csprng: seeded DEGRADED (hardware RNG device via hwrng; no architectural source)"
                         );
                     }
                     None => {
@@ -4103,29 +4549,83 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 if narf_fb::generic_phys().is_some() {
                     return narf_init::InitResult::Ok;
                 }
-                let fb = match narf_drivers_platform::bcm2835_mbox::allocate_firmware_framebuffer()
-                {
-                    Ok(fb) => fb,
-                    Err(narf_drivers_platform::bcm2835_mbox::Error::NotBound) => {
-                        return narf_init::InitResult::NotPresent;
-                    }
-                    Err(error) => {
-                        let _ = writeln!(
-                            console::Writer,
-                            "  pi-firmware-fb: allocation failed: {error:?}"
-                        );
-                        return narf_init::InitResult::Error("pi firmware fb");
+                // Mailbox allocation as a tuple matching the DT
+                // node's shape, so both sources share the
+                // map/register/console path below.
+                type FbTuple = (u64, u32, u32, u32, u8, u64, &'static str);
+                let mailbox_fb = || -> Result<FbTuple, narf_init::InitResult> {
+                    match narf_drivers_platform::bcm2835_mbox::allocate_firmware_framebuffer() {
+                        Ok(fb) => Ok((
+                            fb.phys,
+                            fb.width,
+                            fb.height,
+                            fb.pitch,
+                            fb.bpp as u8,
+                            u64::from(fb.size),
+                            "firmware mailbox",
+                        )),
+                        Err(narf_drivers_platform::bcm2835_mbox::Error::NotBound) => {
+                            Err(narf_init::InitResult::NotPresent)
+                        }
+                        Err(error) => {
+                            let _ = writeln!(
+                                console::Writer,
+                                "  pi-firmware-fb: allocation failed: {error:?}"
+                            );
+                            Err(narf_init::InitResult::Error("pi firmware fb"))
+                        }
                     }
                 };
-                let len = (u64::from(fb.size) + 0xfff) & !0xfff;
-                // SAFETY: `fb.phys`/`fb.size` are the firmware's
-                // allocation, geometry-checked against pitch and
-                // the dma-ranges alias in the mailbox driver, and
-                // firmware-owned for the boot (never released);
-                // the mapping is kept for good.
+                // A firmware-described simple-framebuffer node
+                // (#3681) wins over allocating a second display
+                // over the mailbox: firmware already owns that
+                // scanout. Only presentable formats with valid
+                // geometry register; anything else is named and
+                // the mailbox path decides.
+                let dt_fb = narf_bus::boot_dtb().and_then(|phys| {
+                    // SAFETY: boot DTB reserved in direct-mapped
+                    // RAM; `discover` bounds by totalsize.
+                    let blob = unsafe {
+                        narf_firmware_fdt::discover(phys.raw() as usize, 4 * 1024 * 1024)
+                    }?;
+                    narf_firmware_fdt::simplefb::simple_framebuffer_node(blob)
+                });
+                let (fb_phys, fb_width, fb_height, fb_pitch, fb_bpp, fb_size, fb_source) =
+                    match dt_fb {
+                        Some(node) if node.format.presentable() && node.geometry_valid() => (
+                            node.base,
+                            node.width,
+                            node.height,
+                            node.stride,
+                            node.format.bpp(),
+                            node.size,
+                            "simple-framebuffer DT node",
+                        ),
+                        Some(node) => {
+                            let _ = writeln!(
+                                console::Writer,
+                                "  pi-firmware-fb: simplefb {:?} {}x{} stride {} size {:#x} not presentable; mailbox decides",
+                                node.format, node.width, node.height, node.stride, node.size
+                            );
+                            match mailbox_fb() {
+                                Ok(fb) => fb,
+                                Err(result) => return result,
+                            }
+                        }
+                        None => match mailbox_fb() {
+                            Ok(fb) => fb,
+                            Err(result) => return result,
+                        },
+                    };
+                let len = (fb_size + 0xfff) & !0xfff;
+                // SAFETY: the framebuffer memory is firmware-owned
+                // for the boot (mailbox allocation geometry-checked
+                // in its driver, or the DT node's validated reg
+                // window) and never released; the mapping is kept
+                // for good.
                 let mapped = match unsafe {
                     narf_memory::ioremap::ioremap(
-                        fb.phys,
+                        fb_phys,
                         len,
                         narf_memory::ioremap::MmioAttrs::WriteCombining,
                     )
@@ -4135,17 +4635,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         let _ = writeln!(
                             console::Writer,
                             "  pi-firmware-fb: could not map {:#x}",
-                            fb.phys
+                            fb_phys
                         );
                         return narf_init::InitResult::Error("pi firmware fb map");
                     }
                 };
                 narf_fb::register_generic(narf_graphics_driver::generic::GenericFb::new(
-                    fb.phys,
-                    fb.width,
-                    fb.height,
-                    fb.pitch,
-                    fb.bpp as u8,
+                    fb_phys, fb_width, fb_height, fb_pitch, fb_bpp,
                 ));
                 narf_fb::rebase_generic(mapped);
                 if !narf_graphics::console::is_installed() {
@@ -4165,11 +4661,12 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 }
                 let _ = writeln!(
                     console::Writer,
-                    "  pi-firmware-fb: {}x{} pitch {} at {:#x} (firmware mailbox)",
-                    fb.width,
-                    fb.height,
-                    fb.pitch,
-                    fb.phys
+                    "  pi-firmware-fb: {}x{} pitch {} at {:#x} ({})",
+                    fb_width,
+                    fb_height,
+                    fb_pitch,
+                    fb_phys,
+                    fb_source
                 );
                 narf_init::InitResult::Ok
             });
@@ -5373,6 +5870,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // coldplug then sees `/sys/class/block/vblk0p1/uevent` with
             // DEVTYPE=partition and can satisfy fstab UUID .device units.
             narf_init::register(narf_init::Stage::Late, "sysfs-block-class", || {
+                // `zram_init`: the disks userspace expects to find, of size 0
+                // until it configures them.
+                let zram_disks = narf_boot::args()
+                    .value("zram.num_devices")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(1);
+                narf_filesystem::devfs_zram::init(zram_disks);
                 narf_filesystem::sysfs::populate_block_class();
                 // Only the finished block projection is replayable. Earlier
                 // bring-up uevents can predate their completed sysfs object.
@@ -5589,6 +6093,8 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // completion timeout (cycles_to_ns is identity until calibration).
             // Failure is non-fatal — alloc_coherent + the IommuContext::map
             // fallback still hand out identity-equivalent addresses.
+            // aarch64 SMMUv3 discovery (DT) must register before init.
+            let _ = narf_bus::smmu_dt::discover();
             match narf_io::iommu::init() {
                 Ok(mode) => {
                     let caps = narf_io::iommu::caps();
@@ -5639,6 +6145,21 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         let _ = narf_init::run_stage(s);
                         // The boot stack runs every initcall. One that reached past its
                         // bottom is named here, before what lies below is relied on.
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            let stack = x86_64::boot_stack::usage();
+                            if stack.guard_written != 0 {
+                                panic!(
+                                    "boot stack overflow in init stage {}: {} of {} bytes used, \
+                             {} guard words written, lowest at phys {:#x?}",
+                                    s.name(),
+                                    stack.used,
+                                    stack.size,
+                                    stack.guard_written,
+                                    stack.lowest_written
+                                );
+                            }
+                        }
                         #[cfg(target_arch = "aarch64")]
                         {
                             let stack = aarch64::boot_stack::usage();
@@ -5663,6 +6184,17 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             );
             init_depth::print_top(&mut console::Writer);
             let _ = narf_init::print_summary(&mut console::Writer);
+            #[cfg(target_arch = "x86_64")]
+            {
+                let stack = x86_64::boot_stack::usage();
+                let _ = writeln!(
+                    console::Writer,
+                    "  boot stack: {} of {} bytes used after init ({} byte guard intact)",
+                    stack.used,
+                    stack.size,
+                    stack.guard
+                );
+            }
             #[cfg(target_arch = "aarch64")]
             {
                 let stack = aarch64::boot_stack::usage();
@@ -5710,7 +6242,52 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             }
         }
         Err(e) => {
-            let _ = writeln!(console::Writer, "  boot parse failed: {e:?}");
+            // Name the handoff that failed: magic + payload are the
+            // two facts that distinguish a lost register magic from
+            // a loader-built page the parser rejected (kexec-guest
+            // run 50388929838 printed only `BadMagic` here, then
+            // panicked later with no memory map donated).
+            let _ = writeln!(
+                console::Writer,
+                "  boot parse failed: {e:?} (magic={:#x} payload={:#x})",
+                raw.magic,
+                raw.payload.raw()
+            );
+            // For a bzImage handoff, name the zero-page header fields
+            // the parser judged: a present-but-wrong mark vs a page
+            // that is not boot_params at all look identical in the
+            // error alone (kexec-guest 50397490037 still BadMagic
+            // with the right magic and payload).
+            #[cfg(target_arch = "x86_64")]
+            if raw.magic == narf_boot::x86_64::bzimage::BOOT_MAGIC {
+                // SAFETY: the shim contract guarantees a readable
+                // zero page at payload; the copy stays inside it.
+                let hdr: [u8; 0x270] =
+                    unsafe { core::ptr::read_unaligned(raw.payload.kernel_ptr::<[u8; 0x270]>()) };
+                let rd16 = |at: usize| u16::from_le_bytes([hdr[at], hdr[at + 1]]);
+                let rd32 = |at: usize| {
+                    u32::from_le_bytes([hdr[at], hdr[at + 1], hdr[at + 2], hdr[at + 3]])
+                };
+                let _ = writeln!(
+                    console::Writer,
+                    "  boot_params hdr: setup_sects={} boot_flag={:#06x} \
+                     magic={:02x}{:02x}{:02x}{:02x} version={:#06x} \
+                     xloadflags={:#06x} cmd_line_ptr={:#x} \
+                     ramdisk={:#x}+{:#x} e820_entries={}",
+                    hdr[0x1f1],
+                    rd16(0x1fe),
+                    hdr[0x202],
+                    hdr[0x203],
+                    hdr[0x204],
+                    hdr[0x205],
+                    rd16(0x206),
+                    rd16(0x236),
+                    rd32(0x228),
+                    rd32(0x218),
+                    rd32(0x21c),
+                    hdr[0x1e8],
+                );
+            }
         }
     }
 
@@ -5842,6 +6419,19 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     // `kernel-test` feature is on. `run_all_and_exit` never returns.
     #[cfg(feature = "kernel-test")]
     {
+        // The application processors started their ticks before the TSC was
+        // calibrated, from a fixed LAPIC count that is 160 us on QEMU: each
+        // took over 6000 timer interrupts a second for the whole suite.
+        // `run_async_demo` gives them HZ; this boot never reaches it.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let retuned = narf_interrupts::x86_64::apic::retune_local_ticks(1000);
+            let _ = writeln!(
+                console::Writer,
+                "  clockevent: {} AP tick(s) set to 1000 Hz",
+                retuned
+            );
+        }
         // Snapshot the composed initcall registry before any smoke
         // can add registrations of its own (configurable-drivers
         // census fixture, frame/src/census.rs).
@@ -6271,9 +6861,7 @@ fn run_async_demo() -> ! {
             narf_memory::reclaim::set_kswapd_threads_per_node(n);
         }
         narf_memory::reclaim::set_kswapd_resize_hook(kswapd_resize_hook);
-        let nodes = (narf_memory::frame::online_node_count() as usize)
-            .min(narf_memory::frame::MAX_NUMA_NODES);
-        for node in 0..nodes.max(1) {
+        for node in narf_memory::frame::online_nodes() {
             kswapd_spawn_workers(node, kswapd_effective_workers(node));
         }
     }
@@ -6390,11 +6978,16 @@ fn boot_userspace_init() {
 
     let bytes = narf_verification::NARF_INIT_ELF;
     if bytes.is_empty() {
+        // No baked init (built without musl-gcc, as the kexec-guest
+        // bzImage is): the syscall surface and the rootfs init
+        // spawn below still run — an `init=` path from the
+        // initramfs/root does not need the baked ELF. Only the
+        // baked init/getty spawns skip, via `spawn_one`'s own
+        // empty check.
         let _ = writeln!(
             console::Writer,
-            "  boot-init: NARF_INIT_ELF is empty — skipping init load"
+            "  boot-init: NARF_INIT_ELF is empty — baked init skipped, rootfs init still honored"
         );
-        return;
     }
 
     // Per-task subsystem stores. Idempotent — fine to call once.
@@ -6408,8 +7001,8 @@ fn boot_userspace_init() {
     // reclaim can no longer hold the free pool above the emergency watermark.
     narf_userspace::oom::install();
     // Linux boots without swap until userspace explicitly enables an area.
-    // NARF has no swapon(2) path yet, so the bare `zram` boot flag is the
-    // explicit opt-in for its built-in compressed-RAM backend.
+    // The bare `zram` boot flag is an opt-in for memory's built-in
+    // compressed-RAM backend, for a boot without a swapon(8).
     if narf_boot::args().has_flag("zram") {
         narf_memory::install_default_swap_if_unset();
     }
@@ -6692,13 +7285,18 @@ fn boot_userspace_init() {
 
     /// Demand-page the installed init and set its filesystem root before
     /// publishing the task to the scheduler.
-    fn spawn_rooted_pid1(name: &'static str, path: &str, root: &str, envp: &[&str]) -> bool {
-        let argv = [name];
+    fn spawn_rooted_pid1(
+        name: &'static str,
+        path: &str,
+        root: &str,
+        argv: &[&str],
+        envp: &[&str],
+    ) -> bool {
         // SAFETY: boot has the loader's identity mapping and frame allocator.
         let proc = match unsafe {
             narf_userspace::process::load_user_process_from_path(
                 path,
-                &argv,
+                argv,
                 envp,
                 &[],
                 Some(root),
@@ -6729,10 +7327,11 @@ fn boot_userspace_init() {
             let _ = narf_userspace::task::release_task(tid.raw());
             return false;
         }
+        narf_filesystem::registry().leave_outside(root);
         narf_userspace::handlers::register_pid_task_mapping(pid.raw(), tid.raw());
         #[cfg(feature = "cgroup")]
         narf_filesystem::cgroupfs::attach_to_root(pid.raw());
-        narf_userspace::handlers::set_proc_argv(tid.raw(), &argv);
+        narf_userspace::handlers::set_proc_argv(tid.raw(), argv);
         narf_userspace::handlers::set_proc_comm(tid.raw(), name);
         let _ = writeln!(
             console::Writer,
@@ -6814,16 +7413,34 @@ fn boot_userspace_init() {
     // disk-load once the storage IRQ path is healthy on Zen2 FCH.
     let _ = try_load_from_root; // keep symbol referenced
 
+    // A generic `init=<path>` that already resolves in the root
+    // filesystem (the initramfs at `/`) owns that rootfs: the demo
+    // MemFs mounts below would shadow its /bin, /etc and /lib —
+    // kexec-guest 50408003426 mounted /bin over the initramfs
+    // busybox, then reported init=/bin/busybox unavailable and
+    // fell back to the baked getty. Skip the demo mounts then;
+    // the rootfs init sees the filesystem it was shipped in.
+    let rootfs_init = narf_boot::args()
+        .init_path()
+        .is_some_and(|path| narf_userspace::process::resolve_exec_file(path).is_some());
+    if rootfs_init {
+        let _ = writeln!(
+            console::Writer,
+            "  boot-init: init={} resolves in rootfs; demo mounts skipped",
+            narf_boot::args().init_path().unwrap_or("")
+        );
+    }
+
     // Wave-49: mount a MemFs at /bin and seed it with the baked
     // coreutil ELFs. The shell's fork+exec resolves /bin/<name>
     // through libc::execve → posix_open(path, O_RDONLY) → kernel
     // VFS, so this single mount is the whole story for shipping
     // pwd / cat / ls / ps under `qemu -kernel` (no Limine
     // initramfs CPIO module is delivered there).
-    {
+    if !rootfs_init {
         use narf_filesystem::{bootstrap_mount_authority, registry, MemFs};
         let auth = bootstrap_mount_authority();
-        let fs = MemFs::with_seeds(
+        let fs = MemFs::with_programs(
             "bin",
             &[
                 ("echo", narf_verification::NARF_COREUTIL_ECHO_ELF),
@@ -7591,7 +8208,7 @@ BUG_REPORT_URL=\"https://github.com/dhodges-daniel/narf/issues\"\n";
             // when musl-gcc was absent at build time). liba/libb let
             // dso_smoke exercise a real DT_NEEDED chain (main → libb → liba
             // → libc), loaded by ld-musl via file-backed mmap.
-            let lib_fs = MemFs::with_seeds(
+            let lib_fs = MemFs::with_programs(
                 "lib",
                 &[
                     ("ld-musl-x86_64.so.1", narf_verification::NARF_LD_MUSL),
@@ -7654,7 +8271,7 @@ BUG_REPORT_URL=\"https://github.com/dhodges-daniel/narf/issues\"\n";
                 b"NAME=\"NARF-Container\"\nID=narf-container\nPRETTY_NAME=\"NARF OCI Container\"\n";
             let oci_fs = MemFs::with_seeds("oci", &[("config.json", OCI_CONFIG_JSON)]);
             let _ = registry().mount(&auth, "/oci", oci_fs);
-            let rootfs = MemFs::with_seeds(
+            let rootfs = MemFs::with_programs(
                 "ocirootfs",
                 &[("init", narf_verification::NARF_OCI_SMOKE_ELF)],
             );
@@ -7668,7 +8285,7 @@ BUG_REPORT_URL=\"https://github.com/dhodges-daniel/narf/issues\"\n";
             // process.rs), so the contained process loads *this* loader,
             // not the host's /lib — the container is self-contained.
             if !narf_verification::NARF_LD_MUSL.is_empty() {
-                let lib = MemFs::with_seeds(
+                let lib = MemFs::with_programs(
                     "ocilib",
                     &[("ld-musl-x86_64.so.1", narf_verification::NARF_LD_MUSL)],
                 );
@@ -7688,10 +8305,16 @@ BUG_REPORT_URL=\"https://github.com/dhodges-daniel/narf/issues\"\n";
 
         match init {
             DistroInit::Installed => {
-                spawn_rooted_pid1("init", "/mnt/sbin/init", "/mnt", &[PATH]);
+                spawn_rooted_pid1("init", "/mnt/sbin/init", "/mnt", &["init"], &[PATH]);
             }
             DistroInit::OpenRc => {
-                spawn_rooted_pid1("openrc-init", "/mnt/sbin/openrc-init", "/mnt", &[PATH]);
+                spawn_rooted_pid1(
+                    "openrc-init",
+                    "/mnt/sbin/openrc-init",
+                    "/mnt",
+                    &["openrc-init"],
+                    &[PATH],
+                );
             }
             DistroInit::Systemd => {
                 // Container-mode systemd reads ConditionKernelCommandLine from
@@ -7710,11 +8333,41 @@ BUG_REPORT_URL=\"https://github.com/dhodges-daniel/narf/issues\"\n";
                         "  boot-init: init=/usr/lib/systemd/systemd requested but {path} is unavailable"
                     );
                 } else {
-                    spawn_rooted_pid1("systemd", path, "/mnt", env);
+                    spawn_rooted_pid1("systemd", path, "/mnt", &["systemd"], env);
                 }
             }
         }
         return;
+    }
+
+    // Generic `init=<path>` (Linux parity): exec that path as PID 1
+    // from the root filesystem — the initramfs mounted at `/`, or a
+    // mounted root — with the cmdline's init argv after it
+    // (`init=/bin/busybox -- sh /uname.sh` is the kexec-guest
+    // uname test). The distro paths above keep their /mnt-rooted
+    // launch; any other absolute path lands here instead of being
+    // silently ignored.
+    if let Some(path) = narf_boot::args().init_path() {
+        const PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+        let mut argv: alloc::vec::Vec<&str> = alloc::vec![path];
+        // Bare kernel flags before `--` are consumed by the kernel,
+        // not init argv (Linux subtracts its own params); everything
+        // after `--` passes verbatim.
+        argv.extend(narf_boot::args().init_argv().filter(|tok| {
+            !matches!(
+                *tok,
+                "quiet" | "debug" | "nosmp" | "no_redis" | "safe_mode" | "stop_at"
+            )
+        }));
+        if narf_userspace::process::resolve_exec_file(path).is_none() {
+            let _ = writeln!(
+                console::Writer,
+                "  boot-init: init={path} requested but {path} is unavailable"
+            );
+        } else {
+            spawn_rooted_pid1("init", path, "/", &argv, &[PATH]);
+            return;
+        }
     }
 
     spawn_one("init", baked_init);

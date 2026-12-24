@@ -2092,7 +2092,9 @@ fn probe_sink_link<M: MmioWindow + ?Sized>(
             pipe_bpp = link.pipe_bpp;
         }
     } else if sink.dsc.dpcd.supports_dsc() {
-        match dsc::decide_dp(&sink, &limits, &mode, max_bpp) {
+        // #3516: the DSC decision takes the deep-colour pipe
+        // maximum under hdmi14_ext, as the uncompressed path does.
+        match dsc::decide_dp(&sink, &limits, &mode, if ext { deep_bpp } else { max_bpp }) {
             Ok(dsc::LinkDecision::Uncompressed(link)) if link.pipe_bpp == dsc::PIPE_BPP => {}
             Ok(dsc::LinkDecision::Uncompressed(link)) => {
                 negotiated = six_bpc(link)
@@ -2115,6 +2117,7 @@ fn probe_sink_link<M: MmioWindow + ?Sized>(
                     payload_kbps: rate.payload_kbps(p.lanes),
                     over_budget: false,
                 };
+                pipe_bpp = p.pipe_bpp;
                 plan = Some(p);
             }
             Err(refusal) => return Err(rollback(ExternalError::Dsc(refusal))),

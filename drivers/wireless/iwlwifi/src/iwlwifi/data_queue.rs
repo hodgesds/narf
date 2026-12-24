@@ -366,7 +366,6 @@ impl DataQueue {
     /// `IEEE80211_TX_INTFL_DONT_ENCRYPT`, so a Protected body is sent as
     /// injected), the host rate, and the frame's own MAC header, including
     /// the 10/16-octet control headers `ieee80211_hdrlen` allows.
-    #[cfg(feature = "builtin")]
     pub(super) fn send_injected(
         &mut self,
         mmio: &mut impl IwlMmio,

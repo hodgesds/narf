@@ -4,10 +4,11 @@
 
 //! aarch64 SMMUv3 register layout + caps decode.
 //!
-//! Spec: `arch/specification/iommu-interconnect.md` §4.
+//! Spec: `arch/specification/iommu-interconnect.md` §4. The backend
+//! that programs the unit is `narf_io::smmuv3` (#4016); this module
+//! keeps the arch-side register/caps surface.
 
 #![cfg(target_arch = "aarch64")]
-#![allow(dead_code)]
 
 use core::ptr::{read_volatile, write_volatile};
 
@@ -35,11 +36,19 @@ pub const CR0_ATSCHK: u32 = 1 << 4;
 pub struct SmmuCaps {
     pub s2p: bool,
     pub s1p: bool,
-    pub ttf16: bool,
-    pub ttf64: bool,
+    /// IDR0.TTF advertises AArch64 translation-table format.
+    pub ttf_aarch64: bool,
+    /// IDR0.COHACC: table/queue walks are coherent with CPU caches.
+    pub cohacc: bool,
+    pub gran4k: bool,
+    pub gran16k: bool,
+    pub gran64k: bool,
+    /// IDR5.OAS class (5 = 48-bit).
     pub oas: u8,
+    /// IDR1.SIDSIZE.
     pub sid_width: u8,
-    pub queue_base_share: u8,
+    /// IDR1.CMDQS: log2 of the command-queue entry count.
+    pub cmdq_log2: u8,
 }
 
 unsafe fn r32(base: usize, off: usize) -> u32 {
@@ -78,21 +87,21 @@ pub unsafe fn read_caps(reg_base: usize) -> SmmuCaps {
 
 /// Pure-data decoder for tests.
 pub fn decode_caps(idr0: u32, idr1: u32, idr5: u32) -> SmmuCaps {
-    // IDR0 bits per Arm IHI 0070:
-    //   [0]  = S2P
-    //   [1]  = S1P
-    //   [11:10] = TTF (granule support: 01 = 4K only, 10 = +16K, 11 = +16K+64K)
-    //   [13:12] = QUEUE_*SH share
-    let ttf = (idr0 >> 10) & 0x3;
+    // IDR bits per Arm IHI 0070 / Linux arm-smmu-v3.h:
+    //   IDR0[0] S2P, [1] S1P, [3:2] TTF (2 = AArch64, 3 = both),
+    //   [4] COHACC; IDR1[5:0] SIDSIZE, [25:21] CMDQS;
+    //   IDR5[2:0] OAS, [4] GRAN4K, [5] GRAN16K, [6] GRAN64K.
     SmmuCaps {
         s2p: idr0 & 1 != 0,
         s1p: idr0 & 2 != 0,
-        ttf16: ttf >= 0b10,
-        ttf64: ttf == 0b11,
+        ttf_aarch64: (idr0 >> 2) & 0x3 >= 2,
+        cohacc: idr0 & (1 << 4) != 0,
+        gran4k: idr5 & (1 << 4) != 0,
+        gran16k: idr5 & (1 << 5) != 0,
+        gran64k: idr5 & (1 << 6) != 0,
         oas: (idr5 & 0x7) as u8,
-        // IDR1 [5:0] = SIDSIZE
         sid_width: (idr1 & 0x3F) as u8,
-        queue_base_share: ((idr0 >> 12) & 0x3) as u8,
+        cmdq_log2: ((idr1 >> 21) & 0x1F) as u8,
     }
 }
 

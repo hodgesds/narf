@@ -802,12 +802,14 @@ impl Drop for ShimFixture {
     }
 }
 
-fn shim_fixture(slot: u8, pmcsr: u16, pme: u16, wake_valid: bool) -> ShimFixture {
+/// A probed function: `pci_pm_init` leaves it in D0 with PME off, so a test
+/// of a function that left D0 later sets PMCSR on the result.
+fn shim_fixture(slot: u8, pme: u16, wake_valid: bool) -> ShimFixture {
     let cap = Cap::<BusDeviceCap, Write>::bootstrap();
     let log: Log = Arc::new(IrqSafeSpinLock::new(Vec::new()));
     let model = Arc::new(Model {
         pmc: Some(pmc(pme)),
-        pmcsr: IrqSafeSpinLock::new(pmcsr),
+        pmcsr: IrqSafeSpinLock::new(0),
         log: log.clone(),
     });
     let io: Arc<dyn PciSleepIo> = model.clone();
@@ -838,7 +840,7 @@ fn shim_fixture(slot: u8, pmcsr: u16, pme: u16, wake_valid: bool) -> ShimFixture
 
 fn smoke_power_pci_pm_async_prepared_wow_arms_pme_d3cold_when_wake_supported() -> TestResult {
     // PME from D3hot and D3cold, valid ACPI wake route: WoW may D3cold.
-    let f = shim_fixture(51, 0x0000, 0b11000, true);
+    let f = shim_fixture(51, 0b11000, true);
     f.wow.store(true, Ordering::Release);
     if !f.layer.may_wakeup() || suspend3(&f.layer).is_err() {
         return TestResult::Fail("WoW-armed async-prepared suspend failed");
@@ -877,7 +879,7 @@ kernel_test_in!(
 );
 
 fn smoke_power_pci_pm_async_prepared_cold_no_pme_platform_d3cold() -> TestResult {
-    let f = shim_fixture(52, 0x0000, 0b11000, true);
+    let f = shim_fixture(52, 0b11000, true);
     if f.layer.may_wakeup() || suspend3(&f.layer).is_err() {
         return TestResult::Fail("cold async-prepared suspend failed");
     }
@@ -901,7 +903,8 @@ kernel_test_in!(
 
 fn smoke_power_pci_pm_async_prepared_self_d3hot_reconciles() -> TestResult {
     // mt76/rtw WoW: the async phase already armed PME and entered D3hot.
-    let f = shim_fixture(53, 0x0103, 0b11000, true);
+    let f = shim_fixture(53, 0b11000, true);
+    *f.model.pmcsr.lock() = 0x0103;
     f.wow.store(true, Ordering::Release);
     if suspend3(&f.layer).is_err() {
         return TestResult::Fail("self-D3hot suspend failed");
@@ -932,7 +935,7 @@ fn smoke_power_pci_pm_async_prepared_wow_d3hot_when_wake_from_d3cold_unsupported
     // Either missing half caps WoW at D3hot: no PME from D3cold
     // (pme_support D3hot only), or no valid ACPI wake route.
     for (slot, pme, wake_valid) in [(54, 0b01000, true), (55, 0b11000, false)] {
-        let f = shim_fixture(slot, 0x0000, pme, wake_valid);
+        let f = shim_fixture(slot, pme, wake_valid);
         f.wow.store(true, Ordering::Release);
         if suspend3(&f.layer).is_err() {
             return TestResult::Fail("WoW fallback suspend failed");

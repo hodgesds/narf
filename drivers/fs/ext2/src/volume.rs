@@ -42,9 +42,11 @@ use super::journal;
 use super::metadata_csum;
 use super::superblock::{ExtFlavour, Superblock};
 
+pub mod dir_seq;
 mod extent_write;
 mod file_data;
 mod free_list;
+pub(crate) mod fscrypt;
 pub(crate) mod jbd;
 pub(crate) mod orphan;
 pub mod sb_state;
@@ -339,6 +341,12 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// evicted when its last `Arc` drops (`Ext2Node::drop` removes its own
     /// entry). Never held while a node is dropped or across an `.await`.
     icache: IrqSafeSpinLock<BTreeMap<u32, Weak<super::node::Ext2Node<B>>>>,
+    /// Writes of inodes, counted per bucket of inode numbers
+    /// ([`Self::note_inode_write`]).
+    inode_writes: [core::sync::atomic::AtomicU64; 64],
+    /// Extents moved from one tree block to another, counted per
+    /// `inode_no % 64` ([`Self::note_extents_move`]).
+    extent_moves: [core::sync::atomic::AtomicU64; 64],
     /// Unlinked inodes whose last node has dropped and which are not yet
     /// released (Linux's deferred `iput_final`), each with the cached
     /// inode its node dropped with: a write after unlink defers its inode
@@ -380,7 +388,11 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// into memory only, an error under a read-only error policy, or a
     /// remount read-only. Cleared only by a remount read-write that passes
     /// the gate again.
-    read_only: core::sync::atomic::AtomicBool,
+    pub(crate) read_only: core::sync::atomic::AtomicBool,
+    /// `EXT4_FLAGS_SHUTDOWN`: an error stopped a mount that was writing,
+    /// and what it had not written is lost. Never cleared. Set before
+    /// `read_only`.
+    pub(crate) shut_down: core::sync::atomic::AtomicBool,
     /// The freeze/quiesce state of a remount read-only in progress (and,
     /// once it lands, of the read-only mount it leaves): new writers are
     /// refused at [`Self::lock_inode_updates`] while writeback, sync, the
@@ -407,12 +419,21 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     profile: sb_state::GateProfile,
     /// Why the gate refused a read-write mount, if it did.
     refusal: Option<sb_state::Refusal>,
-    /// `s_state` as the mount found it (Linux `s_mount_state`), restored
-    /// when the filesystem is marked clean again.
+    /// `s_state` as the mount found it, captured before journal replay
+    /// (Linux `s_mount_state`, set in `ext4_block_group_meta_init`
+    /// before `ext4_load_and_init_journal`) and restored verbatim when
+    /// the filesystem is marked clean again (`ext4_put_super`), plus
+    /// `EXT4_ERROR_FS` if this mount saw an error. Replay does not
+    /// revalidate the filesystem: a mount that found `EXT4_VALID_FS`
+    /// clear leaves it clear after a clean unmount, so e2fsck is still
+    /// recommended — Linux's semantics, not an oversight.
     mount_state: u16,
     /// An error was recorded during this mount (`EXT4_ERROR_FS` then
     /// survives the clean unmount).
-    errors_seen: core::sync::atomic::AtomicBool,
+    pub(crate) errors_seen: core::sync::atomic::AtomicBool,
+    /// Free blocks by the group descriptors' counts
+    /// (`s_freeclusters_counter`), changed under `allocation_lock`.
+    free_blocks: core::sync::atomic::AtomicU64,
     /// The superblock says "not clean" because this mount wrote it so.
     dirty_marked: core::sync::atomic::AtomicBool,
     /// The journal, when the filesystem has one and it was loaded
@@ -421,6 +442,34 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     pub(crate) jbd: Option<jbd::Jbd>,
     /// The superblock's `st_dev`, allocated at mount.
     pub dev: u64,
+    /// The fscrypt master keys added on this filesystem (`s_master_keys`),
+    /// wiped at unmount.
+    pub(crate) fscrypt: narf_filesystem::fscrypt::Keyring,
+    /// `test_dummy_encryption`: the policy new files in unencrypted
+    /// directories inherit.
+    pub(crate) dummy_encryption: Option<narf_filesystem::fscrypt::DummyPolicy>,
+    /// Set by the device registry once this volume is the device's mount;
+    /// cleared when the last-unmount teardown has finished, so no other
+    /// volume is built over the device before then (`registry.rs`).
+    registration: IrqSafeSpinLock<Option<super::registry::Registration>>,
+    /// Tasks writing ordered data ahead of a commit
+    /// ([`Self::prewrite_ordered`]). Their writeback takes
+    /// `inode_update_lock` per folio; it must not run the commit they are
+    /// preparing under the lock (see `lock_inode_updates_locked`).
+    prewriting: core::sync::atomic::AtomicUsize,
+    /// Changes to directories' entries, so a lookup or readdir that one
+    /// overlapped reads again (`dir_seq.rs`).
+    dir_changes: dir_seq::DirChanges,
+}
+
+/// Counts a task in [`Ext2Volume::prewrite_ordered`], also when its future
+/// is dropped part-way.
+struct Prewriting<'a>(&'a core::sync::atomic::AtomicUsize);
+
+impl Drop for Prewriting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// One filesystem block retained either directly from the unified folio cache
@@ -443,10 +492,27 @@ impl core::ops::Deref for BlockView {
     }
 }
 
+/// See [`Ext2Volume::alloc_retry`].
+pub(crate) struct AllocRetry {
+    left: u32,
+    /// The last transaction committed when the current try began.
+    committed: u32,
+}
+
 #[derive(Copy, Clone)]
 enum BitmapKind {
     Block,
     Inode,
+}
+
+/// Whether an allocation may take the last blocks
+/// ([`Ext2Volume::reserved_blocks`]).
+#[derive(Copy, Clone)]
+enum Reserve {
+    /// It leaves them: new data, and the metadata that maps it.
+    Keep,
+    /// `EXT4_MB_USE_RESERVED`: it may use them.
+    Use,
 }
 
 /// Free-function indirect-pointer read used by the pre-construction
@@ -896,6 +962,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // `io` drops on an error return, unregistering every pooled buffer.
         let (mut sb_bytes, mut superblock, mut group_descs) =
             Self::read_geometry(&*device, &io).await?;
+        // `s_mount_state`: captured now, before replay. The replay may
+        // rewrite the superblock and the geometry is then re-read, but
+        // the state the clean unmount restores is the one the mount
+        // found on disk, as Linux captures it before loading the
+        // journal (see the `mount_state` field).
+        let mount_state = superblock.state;
 
         // ── ext4_load_journal ───────────────────────────────────
         //
@@ -963,11 +1035,27 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .errors
             .unwrap_or_else(|| super::mount_opts::ErrorsPolicy::from_superblock(superblock.errors));
         let data_err_abort = policy.data_err_abort.unwrap_or(false);
+        // `ext4_check_test_dummy_encryption`: the option needs the
+        // `encrypt` feature, and a value fscrypt does not know is EINVAL.
+        let dummy_encryption = match policy.dummy_encryption {
+            None => None,
+            Some(None) => return Err(FsError::InvalidData),
+            Some(Some(_))
+                if superblock.feature_incompat & super::superblock::incompat::ENCRYPT == 0 =>
+            {
+                return Err(FsError::InvalidData);
+            }
+            Some(dummy) => dummy,
+        };
         let block_size = superblock.block_size() as usize;
         let page_cache = Arc::new(PageCache::new());
         let dev = narf_filesystem::inode_id::alloc_anon_dev();
         let bdi = BackingDevInfo::register(&alloc::format!("ext2-{dev}"));
         page_cache.attach_bdi(&bdi);
+        let free_blocks = group_descs
+            .iter()
+            .map(|gd| u64::from(gd.free_blocks_count))
+            .sum();
         let volume = Arc::new_cyclic(|self_weak| Ext2Volume {
             device,
             superblock,
@@ -981,6 +1069,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             bdi,
             ordered: IrqSafeSpinLock::new(Vec::new()),
             icache: IrqSafeSpinLock::new(BTreeMap::new()),
+            inode_writes: core::array::from_fn(|_| core::sync::atomic::AtomicU64::new(0)),
+            extent_moves: core::array::from_fn(|_| core::sync::atomic::AtomicU64::new(0)),
             orphans: IrqSafeSpinLock::new(Vec::new()),
             orphans_state: IrqSafeSpinLock::new(orphan::Orphans::default()),
             large_file: core::sync::atomic::AtomicBool::new(
@@ -995,21 +1085,31 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             allocation_lock: Mutex::new(()),
             root_inode: IrqSafeSpinLock::new(None),
             read_only: core::sync::atomic::AtomicBool::new(read_only),
+            shut_down: core::sync::atomic::AtomicBool::new(false),
             frozen: core::sync::atomic::AtomicBool::new(false),
             errors_policy: core::sync::atomic::AtomicU8::new(errors_policy.code()),
             data_err_abort: core::sync::atomic::AtomicBool::new(data_err_abort),
             profile,
             refusal,
-            mount_state: superblock.state,
+            mount_state,
             errors_seen: core::sync::atomic::AtomicBool::new(false),
+            free_blocks: core::sync::atomic::AtomicU64::new(free_blocks),
             dirty_marked: core::sync::atomic::AtomicBool::new(false),
             jbd: jbd_state.map(|(journal, inode)| jbd::Jbd::new(journal, inode, block_size)),
             dev,
+            fscrypt: narf_filesystem::fscrypt::Keyring::new(),
+            dummy_encryption,
+            registration: IrqSafeSpinLock::new(None),
+            prewriting: core::sync::atomic::AtomicUsize::new(0),
+            dir_changes: dir_seq::DirChanges::default(),
         });
         // `ext4_setup_system_zone`, before the root inode is read.
         volume.setup_system_zone().await?;
         let root_inode = volume.read_inode(super::EXT2_ROOT_INO).await?;
         *volume.root_inode.lock() = Some(root_inode);
+        if policy.inlinecrypt {
+            volume.enable_inlinecrypt();
+        }
         // `ext4_init_orphan_info`: a bad orphan block fails the mount (EIO).
         // Before anything is written.
         volume.init_orphan_info().await?;
@@ -1392,10 +1492,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// `byte_off`. Internally serialises on the volume's scratch
     /// buffer + cap.
     ///
-    /// A filesystem block the running journal transaction holds is read from
-    /// its copy there (`jbd.rs`): the device has the committed state.
+    /// A filesystem block the running or committing journal transaction
+    /// holds is read from its copy there (`jbd.rs`): the device has the
+    /// checkpointed state.
     pub async fn read_byte_range(&self, byte_off: u64, dst: &mut [u8]) -> Result<(), FsError> {
-        if !self.has_running_blocks() {
+        if !self.has_journaled_blocks() {
             return self.read_device(byte_off, dst).await;
         }
         let bs = self.block_size() as u64;
@@ -1452,6 +1553,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if self.journaling() {
             return self.journal_write(byte_off, src).await;
         }
+        // Not journaling since the journal aborted: nothing goes in place.
+        self.check_not_aborted()?;
         self.write_direct(byte_off, src, false).await
     }
 
@@ -1718,6 +1821,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let table_byte_off = gd.inode_table * bs;
         let inode_byte_off = table_byte_off + (index as u64) * inode_size as u64;
         let mut buf = vec![0u8; inode_size];
+        let mut before = None;
         if fresh {
             if inode_size >= 130 {
                 let extra = self
@@ -1728,6 +1832,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             }
         } else {
             self.read_byte_range(inode_byte_off, &mut buf).await?;
+            before = Some(buf.clone());
         }
         let (blocks_lo, blocks_high, huge_file_fl) = self.encode_inode_blocks(inode.blocks)?;
         // `ext4_update_inode`: the first file past 2 GiB turns the volume's
@@ -1753,17 +1858,51 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // Linux only marks the inode dirty here. Whoever writes it back dirties
         // the table, and is charged for that (`Ext2Node::write_inode`).
         self.write_metadata(inode_byte_off, &buf).await?;
+        self.note_inode_write(inode_no);
         if inode_no == super::EXT2_ROOT_INO {
             *self.root_inode.lock() = Some(*inode);
         }
+        // `ext4_do_update_inode`'s `need_datasync`, widened to every field
+        // a read of the data depends on: size, block count, flags, the
+        // block map or extent root.
+        let datasync = before.is_none_or(|old| {
+            [4..8, 28..36, 40..100, 108..112, 116..118]
+                .into_iter()
+                .any(|field| old[field.clone()] != buf[field])
+        });
         // The cached in-memory inode is the one every holder of this inode
         // reads; keep it identical to what was just written. The upgrade's
         // icache guard is released before the node is touched or dropped.
         let live = self.icache_get(inode_no);
         if let Some(node) = live {
             node.set_cached_inode(*inode);
+            node.note_transaction(self.journal_running_tid(), datasync);
         }
         Ok(())
+    }
+
+    /// An extent node of `inode_no` below the root changed (an allocation,
+    /// a split, an unwritten extent converted): `fdatasync` must commit it
+    /// (`ext4_update_inode_fsync_trans(handle, inode, 1)`).
+    pub(crate) fn note_block_map(&self, inode_no: u32) {
+        if let Some(node) = self.icache_get(inode_no) {
+            node.note_transaction(self.journal_running_tid(), true);
+        }
+    }
+
+    /// How often extents of inode `inode_no` moved between tree blocks.
+    pub(crate) fn extent_moves(&self, inode_no: u32) -> u64 {
+        self.extent_moves[inode_no as usize % 64].load(core::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Extents of `inode_no` are in their new tree block, which the inode
+    /// leads to, and are about to leave the old one. A page is read in
+    /// without a lock (Linux has `i_data_sem`): one that began from the
+    /// inode as it was before would find a hole in the old block, and goes
+    /// again when the count has changed.
+    pub(super) fn note_extents_move(&self, inode_no: u32) {
+        self.extent_moves[inode_no as usize % 64]
+            .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
     }
 
     /// The live node of `inode_no`, if any (no I/O).
@@ -1794,18 +1933,20 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     }
 
     /// Linux `iget_locked`: the one in-memory inode for `inode_no`, reading
-    /// it from disk only when no node is live.
+    /// it from disk only when no node is live. A damaged one is recorded as
+    /// a filesystem error.
     pub async fn iget(&self, inode_no: u32) -> Result<Arc<super::node::Ext2Node<B>>, FsError> {
-        if let Some(node) = self.icache_get(inode_no) {
-            return Ok(node);
-        }
-        let inode = self.read_inode(inode_no).await?;
-        // `__ext4_iget`: an inode with no links that nothing holds open is
-        // deleted or was never allocated (ESTALE), and `ext4_lookup` turns a
-        // name pointing at one into EFSCORRUPTED. Orphan recovery, which
-        // must read such inodes, uses `read_inode` directly. The boot
-        // loader inode is never linked and is let through, as Linux does.
-        if inode.links_count == 0 && inode_no != EXT4_BOOT_LOADER_INO {
+        let found = self.iget_unrecorded(inode_no).await;
+        self.record_bad_inode(inode_no, found).await
+    }
+
+    /// Record the damage [`Self::iget_unrecorded`] found in `inode_no`.
+    pub(crate) async fn record_bad_inode<T>(
+        &self,
+        inode_no: u32,
+        found: Result<T, FsError>,
+    ) -> Result<T, FsError> {
+        if matches!(found, Err(FsError::Corrupted)) {
             self.fs_error(sb_state::ErrorSite {
                 func: "iget",
                 ino: inode_no,
@@ -1813,6 +1954,51 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 errno: 0,
             })
             .await;
+        }
+        found
+    }
+
+    /// [`Self::iget`] for a lookup that has not yet checked that its
+    /// directory stayed the same: an inode freed since its name was read
+    /// looks damaged, and is not.
+    pub(crate) async fn iget_unrecorded(
+        &self,
+        inode_no: u32,
+    ) -> Result<Arc<super::node::Ext2Node<B>>, FsError> {
+        loop {
+            if let Some(node) = self.icache_get(inode_no) {
+                return Ok(node);
+            }
+            let stamp = self.inode_write_stamp(inode_no);
+            let inode = self.read_good_inode(inode_no).await?;
+            if let Some(node) = self.iget_if(inode_no, inode, Some(stamp)) {
+                return Ok(node);
+            }
+        }
+    }
+
+    fn inode_write_stamp(&self, inode_no: u32) -> u64 {
+        self.inode_writes[inode_no as usize % 64].load(core::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Inode `inode_no` was written, before its writer looks for a live node
+    /// to refresh. [`Self::iget`] reads without a lock and puts its copy in
+    /// the cache only when no write came after the read began: an inode freed
+    /// and used again in between would otherwise live on as the old file.
+    pub(crate) fn note_inode_write(&self, inode_no: u32) {
+        self.inode_writes[inode_no as usize % 64]
+            .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Read inode `inode_no` and check it as `__ext4_iget` does.
+    async fn read_good_inode(&self, inode_no: u32) -> Result<Inode, FsError> {
+        let inode = self.read_inode(inode_no).await?;
+        // `__ext4_iget`: an inode with no links that nothing holds open is
+        // deleted or was never allocated (ESTALE), and `ext4_lookup` turns a
+        // name pointing at one into EFSCORRUPTED. Orphan recovery, which
+        // must read such inodes, uses `read_inode` directly. The boot
+        // loader inode is never linked and is let through, as Linux does.
+        if inode.links_count == 0 && inode_no != EXT4_BOOT_LOADER_INO {
             return Err(FsError::Corrupted);
         }
         // `__ext4_iget`'s "bogus i_mode": a linked inode must be one of
@@ -1821,39 +2007,33 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             inode.mode & 0xF000,
             0x1000 | 0x2000 | 0x4000 | 0x6000 | 0x8000 | 0xA000 | 0xC000
         ) {
-            self.fs_error(sb_state::ErrorSite {
-                func: "iget",
-                ino: inode_no,
-                block: 0,
-                errno: 0,
-            })
-            .await;
             return Err(FsError::Corrupted);
         }
         // `__ext4_iget` on a fast symlink outside orphan recovery: the
         // target lives in `i_block`, so `i_size` must be 1..=59 with no NUL
         // before it and a NUL at it.
         if inode.is_fast_symlink(self.block_size() as u32) && !fast_symlink_ok(&inode) {
-            self.fs_error(sb_state::ErrorSite {
-                func: "iget",
-                ino: inode_no,
-                block: 0,
-                errno: 0,
-            })
-            .await;
             return Err(FsError::Corrupted);
         }
-        Ok(self.iget_with(inode_no, inode))
+        Ok(inode)
     }
 
     /// [`Self::iget`] when the caller has just read or written `inode`. A
     /// node that became live meanwhile wins (its cached inode was refreshed
     /// by the write funnel), so two racing lookups still share one node.
-    pub(crate) fn iget_with(
+    pub(crate) fn iget_with(&self, inode_no: u32, inode: Inode) -> Arc<super::node::Ext2Node<B>> {
+        self.iget_if(inode_no, inode, None)
+            .expect("no stamp to fail")
+    }
+
+    /// [`Self::iget_with`], or `None` when the inode was written since
+    /// `stamp` was taken.
+    fn iget_if(
         &self,
         inode_no: u32,
         mut inode: Inode,
-    ) -> Arc<super::node::Ext2Node<B>> {
+        stamp: Option<u64>,
+    ) -> Option<Arc<super::node::Ext2Node<B>>> {
         inode.ino = inode_no;
         let volume = self
             .self_weak
@@ -1861,11 +2041,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .expect("ext2 iget on a volume being dropped");
         let mut icache = self.icache.lock();
         if let Some(node) = icache.get(&inode_no).and_then(Weak::upgrade) {
-            return node;
+            return Some(node);
+        }
+        if stamp.is_some_and(|stamp| stamp != self.inode_write_stamp(inode_no)) {
+            return None;
         }
         let node = super::node::Ext2Node::new_cached(volume, inode_no, inode);
         icache.insert(inode_no, Arc::downgrade(&node));
-        node
+        Some(node)
     }
 
     /// The writeback state of a new in-memory inode of `inode_no`, whose
@@ -1892,8 +2075,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     }
 
     /// `ext4_jbd2_inode_add_write`: `node`'s buffered data must be on the
-    /// device before the running transaction commits. The caller has the
-    /// node's queued flag ([`super::node::Ext2Node::queue_ordered`]).
+    /// device before the running transaction commits. The caller has just
+    /// started the node's ordered range
+    /// ([`super::node::Ext2Node::queue_ordered_range`]).
     pub(crate) fn ordered_add(&self, node: Weak<super::node::Ext2Node<B>>) {
         self.ordered.lock().push(node);
     }
@@ -1917,6 +2101,49 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             }
         }
         result
+    }
+
+    /// Write the ordered data queued so far, before taking
+    /// `inode_update_lock` for a commit: kjournald2 commits without holding
+    /// up new handles, and the data is the bulk of a commit's I/O. The
+    /// commit's own pass under the lock then writes only what was dirtied
+    /// meanwhile. Writing ordered data early is always safe: it lands in
+    /// blocks only the uncommitted transaction references.
+    pub(crate) async fn prewrite_ordered(&self) {
+        let _counted = self.claim_prewrite();
+        self.prewrite_ordered_nodes().await;
+    }
+
+    /// Count the caller as writing ordered data ahead of a commit, until
+    /// the guard drops.
+    fn claim_prewrite(&self) -> Prewriting<'_> {
+        self.prewriting
+            .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        Prewriting(&self.prewriting)
+    }
+
+    /// Whether a task is writing ordered data ahead of a commit: the
+    /// commit is that task's to make once the data is on the device.
+    pub(crate) fn prewriting(&self) -> bool {
+        self.prewriting.load(core::sync::atomic::Ordering::SeqCst) != 0
+    }
+
+    /// [`Self::prewrite_ordered`] for a caller that has claimed it.
+    async fn prewrite_ordered_nodes(&self) {
+        let nodes: Vec<_> = self
+            .ordered
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for node in nodes {
+            node.prewrite_ordered().await;
+        }
+    }
+
+    /// Whether the running transaction has ordered data queued.
+    fn has_ordered(&self) -> bool {
+        !self.ordered.lock().is_empty()
     }
 
     /// Whether a live node holds an inode whose last link is gone (Linux's
@@ -1945,9 +2172,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         self.orphans.lock().pop()
     }
 
-    /// Caller holds `inode_update_lock`, between operations. Failed
-    /// releases stay queued so a later sync can retry rather than
-    /// silently leaking their allocation.
+    /// Caller holds `inode_update_lock`, between operations. A failed
+    /// release is recorded and not tried again ([`Self::end_release`]); an
+    /// error here is a failed commit. Once writing has stopped the queue is
+    /// left as it is, for a remount read-write.
     ///
     /// Each release is its own operation, so a transaction that reaches
     /// its limit is committed between releases, as Linux splits a large
@@ -1957,11 +2185,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// the commit then failed with NoSpace, aborted the journal and
     /// wedged the mount read-only, with the releases never written.
     async fn drain_orphans_locked(&self) -> Result<(), FsError> {
-        while let Some((inode_no, cached)) = self.pop_orphan() {
-            if let Err(error) = self.release_orphan(inode_no, cached).await {
-                self.queue_orphan(inode_no, cached);
-                return Err(error);
-            }
+        while !self.is_read_only() {
+            let Some((inode_no, cached)) = self.pop_orphan() else {
+                break;
+            };
+            self.release_queued(inode_no, cached).await;
             if self.journal_due() {
                 self.journal_commit().await?;
             }
@@ -1972,15 +2200,18 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// Directory metadata is write-through. Complete deferred inode teardown
     /// before flushing the device, and preserve a failed flush as an error.
     pub(crate) async fn sync_metadata(&self) -> Result<(), FsError> {
+        self.check_not_aborted()?;
         if self.is_read_only() {
-            return Ok(());
+            return self.check_not_aborted();
         }
-        let _update = self.inode_update_lock.lock().await;
+        self.prewrite_ordered().await;
+        let update = self.inode_update_lock.lock().await;
         self.drain_orphans_locked().await?;
         // `ext4_sync_file` / `ext4_sync_fs` on a journaled filesystem:
         // commit the running transaction (its commit flushes everything
-        // before it), then flush the device.
-        self.journal_commit().await?;
+        // before it; one committing already is waited for), then flush the
+        // device. Other operations go on during the commit's I/O.
+        self.journal_commit_released(update).await?;
         self.device.flush_result().await.map_err(FsError::Io)
     }
 
@@ -1989,8 +2220,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// (`sync_inodes_sb`), then `ext4_sync_fs`. A data write that failed is
     /// reported here once, as Linux's `syncfs` reports `s_wb_err`.
     pub(crate) async fn sync_filesystem(&self) -> Result<(), FsError> {
+        self.check_not_aborted()?;
         if self.is_read_only() {
-            return Ok(());
+            return self.check_not_aborted();
         }
         writeback::writeback_inodes_sb(&self.bdi, WbReason::Sync).await;
         writeback::sync_inodes_sb(&self.bdi).await;
@@ -2012,17 +2244,45 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     pub(crate) async fn lock_inode_updates(
         &self,
     ) -> Result<narf_lib::mutex::MutexGuard<'_, ()>, FsError> {
-        let guard = self.inode_update_lock.lock().await;
-        // The freeze check is after the lock, not before it: a writer
-        // that queued here before a remount read-only froze the volume
-        // must still be refused, or it would start a transaction after
-        // `mark_clean` cleared `RECOVER` and strand it. A writer that
-        // already holds the lock when the freeze lands is waited out by
-        // the remount's sync, which takes the raw lock below.
-        if self.is_frozen() {
-            return Err(FsError::ReadOnly);
+        let mut prewritten = false;
+        loop {
+            let guard = self.inode_update_lock.lock().await;
+            // The freeze check is after the lock, not before it: a writer
+            // that queued here before a remount read-only froze the volume
+            // must still be refused, or it would start a transaction after
+            // `mark_clean` cleared `RECOVER` and strand it. A writer that
+            // already holds the lock when the freeze lands is waited out by
+            // the remount's sync, which takes the raw lock below.
+            if self.is_frozen() {
+                return Err(FsError::ReadOnly);
+            }
+            // A full or aged transaction is committed below before this
+            // operation starts. Its ordered data goes first, with the lock
+            // let go, so the writers queued behind this one wait for the
+            // commit's metadata only. One writer does it, claimed under the
+            // lock; the others go on meanwhile without committing (see
+            // `lock_inode_updates_locked`). Once per call: the lock is
+            // retaken and the freeze checked again, and what was dirtied
+            // meanwhile is the commit's to write.
+            if !prewritten
+                && !self.prewriting()
+                && !self.journal_committing()
+                && (self.journal_due() || self.journal_aged())
+                && self.has_ordered()
+            {
+                let claim = self.claim_prewrite();
+                drop(guard);
+                self.prewrite_ordered_nodes().await;
+                drop(claim);
+                prewritten = true;
+                continue;
+            }
+            // A commit made with the lock let go: take it again, and check
+            // the freeze again.
+            if let Some(guard) = self.lock_inode_updates_locked(guard).await {
+                return Ok(guard);
+            }
         }
-        Ok(self.lock_inode_updates_locked(guard).await)
     }
 
     /// [`Self::lock_inode_updates`] for writeback and the commit timer:
@@ -2032,14 +2292,33 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// freeze. It still refuses nothing on a read-only mount either;
     /// the writes themselves fail there, as before.
     pub(crate) async fn lock_inode_updates_writeback(&self) -> narf_lib::mutex::MutexGuard<'_, ()> {
-        let guard = self.inode_update_lock.lock().await;
-        self.lock_inode_updates_locked(guard).await
+        loop {
+            let guard = self.inode_update_lock.lock().await;
+            if let Some(guard) = self.lock_inode_updates_locked(guard).await {
+                return guard;
+            }
+        }
     }
 
+    /// Whether the next operation commits the running transaction before
+    /// it starts: full or aged, unless a task is writing ordered data
+    /// ahead of a commit or another transaction is committing (the commit
+    /// is theirs to make or to wait for); held twice its limit, always.
+    fn commit_before_operation(&self, aged: bool) -> bool {
+        if !self.journaling() {
+            return false;
+        }
+        let wanted = self.journal_due() || (aged && self.journal_aged());
+        (wanted && !self.prewriting() && !self.journal_committing()) || self.journal_overfull()
+    }
+
+    /// Under `guard`: commit a full or aged transaction, release queued
+    /// orphans, commit again if that filled it. `None` when a commit let
+    /// the lock go for its I/O: the caller takes it again and comes back.
     async fn lock_inode_updates_locked<'a>(
         &'a self,
         guard: narf_lib::mutex::MutexGuard<'a, ()>,
-    ) -> narf_lib::mutex::MutexGuard<'a, ()> {
+    ) -> Option<narf_lib::mutex::MutexGuard<'a, ()>> {
         // Commit a full or aged transaction before draining orphans
         // into it, not only after: the drain is unbounded work (every
         // unlinked node a dcache sweep just dropped), and starting it
@@ -2052,22 +2331,76 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // and every block it freed — for the whole delete.
         // A failed commit aborts the journal and makes the volume
         // read-only; the operation then fails with EROFS.
-        if self.journal_due() || self.journal_aged() {
-            let _ = self.journal_commit().await;
+        // While a task writes ordered data ahead of a commit, its own
+        // writeback takes this lock per folio: committing here would write
+        // that very data under the lock, which the early write is there to
+        // avoid. The task commits once it is done; meanwhile only a
+        // transaction at twice its limit commits, so the log still cannot
+        // be outgrown. The same while another transaction commits: this
+        // one is not committed early behind it, unless it is that full.
+        // The commit lets the lock go for its I/O, so the writers queued
+        // behind this one run in the next transaction meanwhile; this one
+        // comes back for the lock. A failed commit does not: it takes the
+        // lock and goes on, and its writes fail.
+        if self.commit_before_operation(true) {
+            return self.commit_released_or_relock(guard).await;
         }
-        // An unrelated mutation can proceed if orphan cleanup fails. Sync
-        // instead calls the fallible drain directly and reports the failure.
+        // Only a commit in the drain fails, which stops writing: the
+        // operation's own writes then report it.
         let _ = self.drain_orphans_locked().await;
-        if self.journal_due() {
-            let _ = self.journal_commit().await;
+        if self.commit_before_operation(false) {
+            return self.commit_released_or_relock(guard).await;
         }
-        guard
+        Some(guard)
+    }
+
+    /// [`Self::journal_commit_released`] for `lock_inode_updates_locked`:
+    /// `None` once it committed, the lock retaken by the caller; after a
+    /// failure, the lock retaken here, so the caller does not try again.
+    async fn commit_released_or_relock<'a>(
+        &'a self,
+        guard: narf_lib::mutex::MutexGuard<'a, ()>,
+    ) -> Option<narf_lib::mutex::MutexGuard<'a, ()>> {
+        match self.journal_commit_released(guard).await {
+            Ok(()) => None,
+            Err(_) => Some(self.inode_update_lock.lock().await),
+        }
     }
 
     /// Whether an unlinked inode is queued for release (its last node
     /// dropped; [`Self::drain_orphans_locked`] has not run since).
     pub(crate) fn orphans_queued(&self) -> bool {
         !self.orphans.lock().is_empty()
+    }
+
+    /// Release one inode taken off the queue ([`Self::release_orphan`]),
+    /// recording a failure ([`Self::end_release`]).
+    async fn release_queued(&self, inode_no: u32, cached: Option<Inode>) {
+        let released = self.release_orphan(inode_no, cached).await;
+        self.end_release(inode_no, released).await;
+    }
+
+    /// The end of an inode's release, as in `ext4_evict_inode`: a failure is
+    /// recorded as a filesystem error and is nobody's to handle or to try
+    /// again. Part of the release may be on disk already, and starting over
+    /// from the block map it began with would free blocks, or the inode
+    /// number, that another file has been given since. The unlink or sync
+    /// that ran the release did its own work and goes on. What is left is
+    /// e2fsck's, which the recorded error asks for.
+    async fn end_release(&self, inode_no: u32, released: Result<(), FsError>) {
+        match released {
+            // Refused because writing has stopped, for an error of its own.
+            Ok(()) | Err(FsError::ReadOnly) => {}
+            Err(error) => {
+                self.fs_error(sb_state::ErrorSite {
+                    func: "ext4_evict_inode",
+                    ino: inode_no,
+                    block: 0,
+                    errno: extent_write::fs_errno(&error),
+                })
+                .await;
+            }
+        }
     }
 
     async fn release_orphan(&self, inode_no: u32, cached: Option<Inode>) -> Result<(), FsError> {
@@ -2084,6 +2417,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             Some(inode) => inode,
             None => self.read_inode(inode_no).await?,
         };
+        // Older orphans released since the node dropped have left the list
+        // this inode's `i_dtime` links into; it is written while its blocks
+        // go, and must not name one of them.
+        if let Some(next) = self.next_orphan(inode_no) {
+            inode.dtime = next;
+        }
         // Linked again while open (`linkat` of an `O_TMPFILE`): it lives on,
         // off the orphan record.
         if inode.links_count != 0 {
@@ -2103,7 +2442,20 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         inode: &mut Inode,
     ) -> Result<(), FsError> {
         self.truncate_inode(inode_no, inode).await?;
+        // `ext4_xattr_delete_inode` comes before `ext4_orphan_del`: until
+        // all it owns is gone, the inode stays on the orphan record.
+        self.xattr_release_on_free(inode_no).await?;
         self.orphan_del(inode_no, inode).await?;
+        // `orphan_del` clears `i_dtime` (it held the orphan-list
+        // link). Writing the inode that way left a links=0,
+        // dtime=0 allocated inode on disk until `free_inode`
+        // rewrote the slot: a hard poweroff in between is exactly
+        // the in-use deleted inode e2fsck must repair (#3586).
+        // Stamp the deletion time first, so every on-disk state
+        // after the orphan record goes is a recognisably deleted
+        // inode. (Journaled mounts commit atomically either way;
+        // this orders the non-journaled window.)
+        inode.dtime = Self::now_secs().max(1);
         self.write_inode(inode_no, inode).await?;
         if inode.is_dir() {
             self.note_dir_count_delta(inode_no, -1).await?;
@@ -2131,15 +2483,19 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             node.mark_orphaned();
             // Ours may have been the last reference; release it now if so.
             drop(node);
-            while let Some((queued, cached)) = self.pop_orphan() {
-                if let Err(error) = self.release_orphan(queued, cached).await {
-                    self.queue_orphan(queued, cached);
-                    return Err(error);
-                }
+            while !self.is_read_only() {
+                let Some((queued, cached)) = self.pop_orphan() else {
+                    break;
+                };
+                self.release_queued(queued, cached).await;
             }
             return Ok(());
         }
-        self.evict_inode(inode_no, inode).await
+        // It has no name any more, whatever a failed release leaves of it.
+        self.write_inode(inode_no, inode).await?;
+        let released = self.evict_inode(inode_no, inode).await;
+        self.end_release(inode_no, released).await;
+        Ok(())
     }
 
     /// `evict`: forget the icache entry of `inode_no` if it still names the
@@ -2178,12 +2534,44 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok((offset, bytes))
     }
 
+    /// Bytes of a bitmap the checksum covers. Linux
+    /// `ext4_block_bitmap_csum_set` / `ext4_inode_bitmap_csum_set` (and
+    /// e2fsprogs' `ext2fs_*_bitmap_csum_set`) hash
+    /// `s_blocks_per_group / 8` resp. `s_inodes_per_group / 8` — floor,
+    /// not ceil. Real geometry is a multiple of 8 either way, but a
+    /// crafted superblock with, say, 63 blocks per group gets the
+    /// checksum Linux and e2fsck compute, and theirs verify here.
     fn bitmap_bytes(&self, kind: BitmapKind) -> usize {
         let bits = match kind {
             BitmapKind::Block => self.superblock.blocks_per_group,
             BitmapKind::Inode => self.superblock.inodes_per_group,
         };
-        (bits as usize).div_ceil(8)
+        bits as usize / 8
+    }
+
+    /// A free/used counter update had to clamp: the on-disk count and
+    /// the bitmap disagree (drift, or a stale zero counter on a
+    /// damaged-but-mountable volume). The clamp itself stays — the
+    /// bitmap is authoritative and rejecting the allocation would
+    /// strand the bit already written — but it is no longer silent:
+    /// the error is logged once and `errors_seen` makes the clean
+    /// unmount leave `EXT2_ERROR_FS` set for e2fsck, instead of the
+    /// drift being absorbed until a recount. `fs_error` itself cannot
+    /// run here: every caller holds `allocation_lock`, which
+    /// `fs_error`'s superblock record (`sb_update`) also takes.
+    fn note_counter_drift(&self, func: &'static str) {
+        use core::fmt::Write as _;
+        if !self
+            .errors_seen
+            .swap(true, core::sync::atomic::Ordering::AcqRel)
+        {
+            let _ = writeln!(
+                narf_console::Writer,
+                "EXT4-fs error ({}): {}: free-count drift clamped; bitmap is authoritative",
+                sb_state::uuid_string(&self.superblock),
+                func
+            );
+        }
     }
 
     async fn verify_bitmap(
@@ -2222,6 +2610,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             let flags = u16::from_le_bytes([desc[F], desc[F + 1]]) & !clear_flags;
             desc[F..F + 2].copy_from_slice(&flags.to_le_bytes());
         }
+        let mut blocks_change = 0;
         for (lo_off, hi_off, delta) in
             [(12usize, 44usize, blocks), (14, 46, inodes), (16, 48, dirs)]
         {
@@ -2239,8 +2628,21 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             // Historic ext2 fixtures and damaged-but-mountable volumes can
             // carry stale zero counters even when the bitmap is authoritative.
             // Preserve the existing scan-the-bitmap recovery policy and clamp
-            // the accounting field instead of rejecting a valid allocation.
-            let updated = current.saturating_add(delta).max(0) as u64;
+            // the accounting field instead of rejecting a valid allocation —
+            // but record the drift (`note_counter_drift`) rather than
+            // absorbing it silently. The field is 32 bits with the high
+            // half, 16 without; clamp to that width too, so an overflowing
+            // count saturates instead of wrapping through the truncation
+            // below.
+            let max = if has_hi { i64::from(u32::MAX) } else { 0xffff };
+            let raw = current.saturating_add(delta);
+            if !(0..=max).contains(&raw) {
+                self.note_counter_drift("update_group_desc");
+            }
+            let updated = raw.clamp(0, max) as u64;
+            if lo_off == 12 {
+                blocks_change = updated as i64 - current;
+            }
             desc[lo_off..lo_off + 2].copy_from_slice(&(updated as u16).to_le_bytes());
             if has_hi {
                 desc[hi_off..hi_off + 2].copy_from_slice(&((updated >> 16) as u16).to_le_bytes());
@@ -2296,7 +2698,36 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         {
             return Err(FsError::InvalidData);
         }
-        self.write_byte_range(offset, &desc).await
+        self.write_byte_range(offset, &desc).await?;
+        self.free_blocks
+            .fetch_add(blocks_change as u64, core::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Blocks an ordinary allocation leaves free (`s_resv_clusters`,
+    /// `ext4_calculate_resv_clusters`): 2% of an extent-mapped filesystem,
+    /// at most 4096. They are for the tree blocks that a change to blocks a
+    /// file already has may need ([`Reserve`]).
+    fn reserved_blocks(&self) -> u64 {
+        if self.superblock.uses_extents() {
+            (self.superblock.total_blocks() / 50).min(4096)
+        } else {
+            0
+        }
+    }
+
+    /// `ext4_has_free_clusters` for one block. Blocks freed in a transaction
+    /// that has not committed are counted free, but cannot be had yet.
+    ///
+    /// LINUX-GAP: `s_r_blocks_count` is not kept from unprivileged writers.
+    fn has_free_block(&self, reserve: Reserve) -> bool {
+        let reserved = self.reserved_blocks();
+        if reserved == 0 || matches!(reserve, Reserve::Use) {
+            // The bitmaps tell.
+            return true;
+        }
+        let free = self.free_blocks.load(core::sync::atomic::Ordering::Relaxed);
+        free.saturating_sub(self.held_blocks()) > reserved
     }
 
     /// Turn on RO_COMPAT_LARGE_FILE in the on-disk superblock (byte 100 of
@@ -2353,7 +2784,22 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 ) as i64
             });
             let current = (hi << 32) | lo;
-            let updated = current.saturating_add(delta).max(0) as u64;
+            // As in `update_group_desc`: clamp (the bitmap is
+            // authoritative, and the descriptor update has already
+            // landed), but record the drift instead of masking it.
+            // `s_free_blocks_count` is 64 bits with its high half;
+            // `s_free_inodes_count` is 32 — clamp to the field width
+            // so overflow saturates rather than wraps.
+            let max = if hi_off.is_some() {
+                i64::MAX
+            } else {
+                i64::from(u32::MAX)
+            };
+            let raw = current.saturating_add(delta);
+            if !(0..=max).contains(&raw) {
+                self.note_counter_drift("update_superblock_counters");
+            }
+            let updated = raw.clamp(0, max) as u64;
             bytes[lo_off..lo_off + 4].copy_from_slice(&(updated as u32).to_le_bytes());
             if let Some(off) = hi_off {
                 bytes[off..off + 4].copy_from_slice(&((updated >> 32) as u32).to_le_bytes());
@@ -2511,9 +2957,16 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// group wrapping around; groups still lazily initialized only in a
     /// second pass, so initialized space is used first. The caller holds
     /// `allocation_lock`.
-    async fn alloc_block_locked(&self, goal: Option<u64>) -> Result<u64, FsError> {
+    async fn alloc_block_locked(
+        &self,
+        goal: Option<u64>,
+        reserve: Reserve,
+    ) -> Result<u64, FsError> {
         if self.is_read_only() {
             return Err(FsError::ReadOnly);
+        }
+        if !self.has_free_block(reserve) {
+            return Err(FsError::NoSpace);
         }
         let groups = self.group_descs.len();
         let first = u64::from(self.superblock.first_data_block);
@@ -2588,15 +3041,70 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok(())
     }
 
+    /// The tries an operation has when it finds no space, from just before
+    /// its first.
+    pub(crate) fn alloc_retry(&self) -> AllocRetry {
+        AllocRetry {
+            left: 3,
+            committed: self.journal_committed_tid(),
+        }
+    }
+
+    /// `ext4_should_retry_alloc`: whether an operation that ended with
+    /// `error` is worth another try, because blocks freed a moment ago wait
+    /// for their transaction, or have come free since this try began.
+    /// [`Self::next_alloc_try`] comes before that try.
+    pub(crate) fn should_retry_alloc(&self, error: FsError, retry: &AllocRetry) -> bool {
+        error == FsError::NoSpace
+            && retry.left > 0
+            && (self.frees_held() || self.journal_committed_tid() != retry.committed)
+    }
+
+    /// Commit the frees that wait. A commit already writing is waited for,
+    /// also when there is nothing new to commit. A failed one makes the next
+    /// try fail for good. Not to be called with `inode_update_lock` held.
+    pub(crate) async fn next_alloc_try(&self, retry: &mut AllocRetry) {
+        retry.left -= 1;
+        if self.frees_held() {
+            let update = self.inode_update_lock.lock().await;
+            let _ = self.journal_commit_released(update).await;
+        }
+        retry.committed = self.journal_committed_tid();
+    }
+
+    /// Run `op`, a whole operation that takes `inode_update_lock` itself and
+    /// that a failure for want of space leaves undone or resumable, again
+    /// for as long as [`Self::should_retry_alloc`] says: up to three times,
+    /// as other tasks can take the space first.
+    pub(crate) async fn retry_alloc<T, F, Fut>(&self, mut op: F) -> Result<T, FsError>
+    where
+        F: FnMut() -> Fut,
+        Fut: core::future::Future<Output = Result<T, FsError>>,
+    {
+        let mut retry = self.alloc_retry();
+        loop {
+            match op().await {
+                Err(error) if self.should_retry_alloc(error, &retry) => {
+                    if self.frees_held() {
+                        self.prewrite_ordered().await;
+                    }
+                    self.next_alloc_try(&mut retry).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// Allocate a free block anywhere ([`Self::alloc_block_locked`] with no
     /// goal). Returns the absolute block number.
     pub async fn alloc_block(&self) -> Result<u64, FsError> {
         let _allocation = self.allocation_lock.lock().await;
-        self.alloc_block_locked(None).await
+        self.alloc_block_locked(None, Reserve::Keep).await
     }
 
     /// Free block `block_no` (absolute 1-based).
     pub async fn free_block(&self, block_no: u64) -> Result<(), FsError> {
+        self.check_freeable(block_no, 1).await?;
         let _allocation = self.allocation_lock.lock().await;
         let bpg = self.superblock.blocks_per_group as u64;
         let first_block = self.superblock.first_data_block as u64;
@@ -2637,16 +3145,36 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     ///   updates. Without it a block freed by the scan could be
     ///   reallocated before its discard lands, and a live block
     ///   would be trimmed. A bitmap whose checksum does not verify
-    ///   aborts the ioctl rather than trimming on untrusted bits.
+    ///   aborts the ioctl rather than trimming on untrusted bits. A
+    ///   `BLOCK_UNINIT` group has no on-disk bitmap to verify: its
+    ///   bitmap is computed (`ext4_init_block_bitmap`, as Linux's
+    ///   `ext4_read_block_bitmap` does for `ext4_trim_fs`) and the
+    ///   group is trimmed on that, without writing it out.
     ///
     /// FITRIM writes no filesystem metadata, so it is allowed on a
-    /// read-only volume. No `CAP_SYS_ADMIN` gate is enforced here:
-    /// the ioctl seam carries no credential (see the PR body).
+    /// read-only volume, but only with bitmaps that say what is free: a
+    /// journal that was not loaded (`noload`, or on another device) may
+    /// hold files they do not show yet, which is EROFS as in `ext4_ioctl`,
+    /// and one that aborted leaves them ahead of the disk. A `bigalloc`
+    /// bitmap counts clusters, which this scan does not read. The caller
+    /// checks `CAP_SYS_ADMIN` ([`super::fitrim::check_permitted`]).
     pub async fn fitrim(&self, start: u64, len: u64, minlen: u64) -> Result<u64, FsError> {
-        if !self.device.supports(BlockFeature::Discard) {
+        use super::superblock::{compat::HAS_JOURNAL, ro_compat::BIGALLOC};
+        if !self.device.supports(BlockFeature::Discard)
+            || self.superblock.feature_ro_compat & BIGALLOC != 0
+        {
             return Err(FsError::Unsupported);
         }
-        if self.journaling() {
+        // The feature, not `has_journal()`: that is false for a journal on
+        // another device.
+        let journal_unknown = || {
+            self.superblock.feature_compat & HAS_JOURNAL != 0
+                && self.jbd.as_ref().is_none_or(jbd::Jbd::is_aborted)
+        };
+        if journal_unknown() {
+            return Err(FsError::ReadOnly);
+        }
+        if self.journaling() && !self.is_read_only() {
             // A block freed in the running transaction is still the old
             // file's until the commit: discarding it first would lose it.
             let _update = self.inode_update_lock.lock().await;
@@ -2671,9 +3199,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let lbs = u64::from(self.device.logical_block_size());
         let mut trimmed: u64 = 0;
         let _allocation = self.allocation_lock.lock().await;
+        // Again under the lock every free takes: from here on an abort
+        // leaves the blocks freed but not committed held.
+        if journal_unknown() {
+            return Err(FsError::ReadOnly);
+        }
         let bpg = self.superblock.blocks_per_group as u64;
         let first_block = self.superblock.first_data_block as u64;
-        for (gi, gd) in self.group_descs.iter().enumerate() {
+        for gi in 0..self.group_descs.len() {
             let group_first = first_block + gi as u64 * bpg;
             let group_last = (group_first + bpg).min(self.superblock.total_blocks());
             let bits_in_group = group_last.saturating_sub(group_first);
@@ -2682,9 +3215,40 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             if scan_last <= scan_first {
                 continue;
             }
-            let mut bitmap = vec![0u8; bs as usize];
-            self.read_block(gd.block_bitmap, &mut bitmap).await?;
-            self.verify_bitmap(gi, BitmapKind::Block, &bitmap).await?;
+            // A `BLOCK_UNINIT` group's on-disk bitmap was never written
+            // (mke2fs lazy init): Linux `ext4_trim_fs` reads it through
+            // `ext4_read_block_bitmap`, which computes it
+            // (`ext4_init_block_bitmap`) instead of trusting the disk
+            // bytes. Do the same, in memory only — FITRIM writes no
+            // metadata, so the flag and the unwritten bitmap stay as
+            // they are, and a read-only volume still trims. The
+            // descriptor is re-read: the mount-time snapshot's flags
+            // do not follow an allocation that initialized the group.
+            // A bitmap, computed or read, that disagrees with the
+            // descriptor's free count is untrusted bits, like a checksum
+            // failure: abort rather than discard on it.
+            let current = self.current_group_desc(gi).await?;
+            let bitmap = if uninit::has_group_desc_csum(&self.superblock)
+                && current.flags & super::group_desc::BG_BLOCK_UNINIT != 0
+            {
+                uninit::init_block_bitmap(&self.superblock, gi as u32, &current)
+                    .ok_or(FsError::Corrupted)?
+            } else {
+                let mut bitmap = vec![0u8; bs as usize];
+                self.read_block(current.block_bitmap, &mut bitmap).await?;
+                self.verify_bitmap(gi, BitmapKind::Block, &bitmap)
+                    .await
+                    .map_err(|error| match error {
+                        FsError::InvalidData => FsError::BadChecksum,
+                        error => error,
+                    })?;
+                bitmap
+            };
+            // `ext4_mb_generate_buddy`: ext2 and ext3 bitmaps carry no
+            // checksum, so this is what tells a damaged one.
+            if uninit::free_bits(&bitmap, bits_in_group as u32) != current.free_blocks_count {
+                return Err(FsError::Corrupted);
+            }
             let bit_is_free = |block: u64| -> bool {
                 let bit = (block - group_first) as usize;
                 bit < bits_in_group as usize
@@ -2853,6 +3417,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         inode: &mut Inode,
         logical: u64,
     ) -> Result<u64, FsError> {
+        if inode.is_special() {
+            return Err(FsError::InvalidPath);
+        }
         if self.superblock.uses_extents() && inode.uses_extents() {
             // `ext4_ext_map_blocks(EXT4_GET_BLOCKS_CREATE)` — see
             // `extent_write`. This used to answer `Unsupported` (-EINVAL at
@@ -2865,81 +3432,56 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let single_max = direct_max + p;
         let double_max = single_max + p * p;
         let triple_max = double_max + p * p * p;
-        let bs = self.block_size();
-        let sectors_per_block = (bs / 512) as u32;
-        if logical < direct_max {
-            let slot = &mut inode.block[logical as usize];
-            if *slot == 0 {
-                let b = self.alloc_block().await? as u32;
-                *slot = b;
-                inode.blocks = inode.blocks.saturating_add(u64::from(sectors_per_block));
-                self.zero_fresh_block(b as u64).await?;
-            }
-            return Ok(*slot as u64);
-        }
-        if logical < single_max {
-            let mut allocated = 0u32;
-            let slot = &mut inode.block[super::inode::SINGLE_IND_IDX];
-            if *slot == 0 {
-                let b = self.alloc_block().await? as u32;
-                *slot = b;
-                allocated += 1;
-                self.zero_fresh_block(b as u64).await?;
-            }
-            let ind = *slot;
-            let idx = logical - direct_max;
-            let (block, made) = self.alloc_indirect_slot(ind as u64, idx).await?;
-            allocated += made as u32;
-            inode.blocks = inode
-                .blocks
-                .saturating_add(u64::from(allocated.saturating_mul(sectors_per_block)));
-            return Ok(block);
-        }
-        if logical < double_max {
-            let mut allocated = 0u32;
-            let slot = &mut inode.block[super::inode::DOUBLE_IND_IDX];
-            if *slot == 0 {
-                let b = self.alloc_block().await? as u32;
-                *slot = b;
-                allocated += 1;
-                self.zero_fresh_block(b as u64).await?;
-            }
-            let dbl = *slot;
+        // `ext4_block_to_path`: the slot in `i_block`, and the index into
+        // each indirect block below it.
+        let (slot, path) = if logical < direct_max {
+            (logical as usize, [None; 3])
+        } else if logical < single_max {
+            let l = logical - direct_max;
+            (super::inode::SINGLE_IND_IDX, [Some(l), None, None])
+        } else if logical < double_max {
             let l = logical - single_max;
-            let l1 = l / p;
-            let l0 = l % p;
-            let (mid, made_mid) = self.alloc_indirect_slot(dbl as u64, l1).await?;
-            let (block, made_block) = self.alloc_indirect_slot(mid, l0).await?;
-            allocated += made_mid as u32 + made_block as u32;
-            inode.blocks = inode
-                .blocks
-                .saturating_add(u64::from(allocated.saturating_mul(sectors_per_block)));
-            return Ok(block);
-        }
-        if logical < triple_max {
-            let mut allocated = 0u32;
-            let slot = &mut inode.block[super::inode::TRIPLE_IND_IDX];
-            if *slot == 0 {
-                let b = self.alloc_block().await? as u32;
-                *slot = b;
-                allocated += 1;
-                self.zero_fresh_block(b as u64).await?;
-            }
-            let tri = *slot;
+            (
+                super::inode::DOUBLE_IND_IDX,
+                [Some(l / p), Some(l % p), None],
+            )
+        } else if logical < triple_max {
             let l = logical - double_max;
-            let l2 = l / (p * p);
-            let l1 = (l / p) % p;
-            let l0 = l % p;
-            let (mid, made_mid) = self.alloc_indirect_slot(tri as u64, l2).await?;
-            let (leaf, made_leaf) = self.alloc_indirect_slot(mid, l1).await?;
-            let (block, made_block) = self.alloc_indirect_slot(leaf, l0).await?;
-            allocated += made_mid as u32 + made_leaf as u32 + made_block as u32;
-            inode.blocks = inode
-                .blocks
-                .saturating_add(u64::from(allocated.saturating_mul(sectors_per_block)));
-            return Ok(block);
+            (
+                super::inode::TRIPLE_IND_IDX,
+                [Some(l / (p * p)), Some((l / p) % p), Some(l % p)],
+            )
+        } else {
+            return Err(FsError::Io(narf_block::BlockError::InvalidRange));
+        };
+        // Each block counts from when the map holds it.
+        let sectors = (self.block_size() / 512) as u64;
+        let blocks = inode.blocks;
+        let mapped = async {
+            if inode.block[slot] == 0 {
+                let block = self.alloc_block().await?;
+                inode.block[slot] = block as u32;
+                inode.blocks = inode.blocks.saturating_add(sectors);
+                self.zero_fresh_block(block).await?;
+            }
+            let mut block = u64::from(inode.block[slot]);
+            for idx in path.into_iter().flatten() {
+                let (next, made) = self.alloc_indirect_slot(block, idx).await?;
+                if made {
+                    inode.blocks = inode.blocks.saturating_add(sectors);
+                }
+                block = next;
+            }
+            Ok(block)
         }
-        Err(FsError::Io(narf_block::BlockError::InvalidRange))
+        .await;
+        if mapped == Err(FsError::NoSpace) && inode.blocks != blocks {
+            // An indirect block is in place without a block for it to
+            // point at. The next try uses it, so the inode has to name it,
+            // also when the caller gives up here.
+            self.write_inode(inode_no, inode).await?;
+        }
+        mapped
     }
 
     /// Read pointer `idx` from indirect block `ind_block`. If zero,
@@ -2966,6 +3508,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok((new as u64, true))
     }
 
+    /// Whether `i_block` maps blocks at all (`ext4_can_truncate`): it is the
+    /// link text in a fast symlink and the device number in a device node.
+    fn has_block_map(&self, inode: &Inode) -> bool {
+        !inode.is_special() && !inode.is_fast_symlink(self.block_size() as u32)
+    }
+
     /// Free every block an inode's map owns (an extent tree, or direct and
     /// indirect blocks) and leave an empty map, `i_size` 0. The inode is
     /// written with the empty map before any block is freed
@@ -2976,22 +3524,22 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // (or fails with EIO when they are out of range, which made
         // `unlink` of Firefox's `lock -> IP:+PID` profile symlink fail).
         // Linux never truncates one (`ext4_can_truncate`).
-        if inode.is_fast_symlink(self.block_size() as u32) {
+        // Nor a device node, whose `i_block` is its device number.
+        if !self.has_block_map(inode) {
             return Ok(());
         }
-        let mut deferred = free_list::FreeList::default();
-        let freed = if self.superblock.uses_extents() && inode.uses_extents() {
-            // `ext4_ext_remove_space` over the whole file.
-            self.extent_free_all(inode, &mut deferred).await?
-        } else {
-            self.blockmap_free_range(inode, 0, u64::MAX, &mut deferred)
-                .await?
-        };
+        // Free through the chunked path (#3587): evicting a huge
+        // unlink-while-open file in one transaction could outgrow
+        // the log and abort the journal exactly as an oversized
+        // truncate could. Each chunk's trimmed inode is written
+        // before its blocks are freed, and the caller's orphan
+        // record (evict/orphan cleanup) finishes the job after a
+        // crash between chunks. `i_blocks` drops per chunk inside
+        // `free_block_range`; what the file owns outside its map
+        // (an external xattr block) stays counted.
+        self.free_block_range(inode_no, inode, 0, u64::MAX).await?;
         inode.size = 0;
-        // What the file still owns outside its map (an external xattr
-        // block) stays counted.
-        inode.blocks = inode.blocks.saturating_sub(u64::from(freed));
-        self.release_deferred(inode_no, inode, deferred).await
+        self.write_inode(inode_no, inode).await
     }
 
     /// `ext4_truncate` for a shrink to a nonzero size: free every block
@@ -3022,26 +3570,99 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         first: u64,
         end: u64,
     ) -> Result<(), FsError> {
-        if inode.is_fast_symlink(self.block_size() as u32) || end <= first {
+        if !self.has_block_map(inode) || end <= first {
             return Ok(());
         }
-        let mut deferred = free_list::FreeList::default();
-        let freed = if self.superblock.uses_extents() && inode.uses_extents() {
-            // Logical block numbers are 32-bit in an extent tree; nothing is
-            // mapped at or past 2^32.
-            match u32::try_from(first) {
-                Ok(first) => {
-                    self.extent_free_range(inode_no, inode, first, end, &mut deferred)
-                        .await?
-                }
-                Err(_) => 0,
+        // Free in bounded chunks, committing the journal
+        // between them once the running transaction reaches
+        // its limit (#3587): one huge truncate/punch in a
+        // single transaction can outgrow the whole log,
+        // aborting the journal and wedging the mount
+        // read-only. Linux splits large truncates across
+        // transactions the same way. A chunk that frees
+        // nothing is a hole: double the chunk so a sparse
+        // range is skipped in log steps, not walked block
+        // by block. Each chunk's trimmed inode is written
+        // before its blocks are freed (release_deferred),
+        // so a crash between chunks leaves a consistent
+        // inode mapping only blocks not yet freed; the
+        // caller's orphan record finishes the rest.
+        let mut at = first;
+        // Size chunks by the planner against the live journal
+        // limit (#3587): a chunk's estimated credits fit one
+        // transaction, so freeing splits across transactions
+        // instead of aborting the journal. Without a journal
+        // there is nothing to split for.
+        let planned_chunk = |remaining: u64| -> u64 {
+            match self.journal_limit() {
+                Some(limit) => orphan::ext4_plan_free_chunk(
+                    orphan::Ext4FreeWork {
+                        blocks: remaining,
+                        extent_blocks: 0,
+                        indirect_blocks: 0,
+                    },
+                    limit as u64,
+                )
+                .map_or(8192, |plan| plan.blocks.max(1)),
+                None => 8192,
             }
-        } else {
-            self.blockmap_free_range(inode, first, end, &mut deferred)
-                .await?
         };
-        inode.blocks = inode.blocks.saturating_sub(u64::from(freed));
-        self.release_deferred(inode_no, inode, deferred).await
+        let mut chunk: u64 = planned_chunk(end - first);
+        // An extent tree from the end of the range backwards, as
+        // `ext4_ext_remove_space` goes, but an extent that starts in the
+        // range and reaches past it from its head. Each chunk then only
+        // shortens or removes extents, but for the one split a hole inside
+        // an extent needs. Another split can need a tree block that a full
+        // disk does not have. Looking up the last extent each time steps
+        // over holes.
+        if self.superblock.uses_extents() && inode.uses_extents() {
+            let mut stop = end;
+            while let Some((head, tail)) = self.extent_before(inode_no, inode, stop).await? {
+                let last = tail.min(stop);
+                if last <= first {
+                    break;
+                }
+                let (start, until) = if head >= first && tail > stop {
+                    (head, stop.min(head.saturating_add(chunk)))
+                } else {
+                    (first.max(last.saturating_sub(chunk)), stop)
+                };
+                let start32 = u32::try_from(start).map_err(|_| FsError::Corrupted)?;
+                let mut deferred = free_list::FreeList::default();
+                let freed = self
+                    .extent_free_range(inode_no, inode, start32, until, &mut deferred)
+                    .await?;
+                inode.blocks = inode.blocks.saturating_sub(u64::from(freed));
+                self.release_deferred(inode_no, inode, deferred).await?;
+                if until == stop {
+                    stop = start;
+                }
+                chunk = planned_chunk(stop - first);
+                if stop > first && self.journal_due() {
+                    self.journal_commit().await?;
+                }
+            }
+            return Ok(());
+        }
+        while at < end {
+            let chunk_end = end.min(at.saturating_add(chunk));
+            let mut deferred = free_list::FreeList::default();
+            let freed = self
+                .blockmap_free_range(inode, at, chunk_end, &mut deferred)
+                .await?;
+            inode.blocks = inode.blocks.saturating_sub(u64::from(freed));
+            self.release_deferred(inode_no, inode, deferred).await?;
+            at = chunk_end;
+            if freed == 0 {
+                chunk = chunk.saturating_mul(2);
+            } else {
+                chunk = planned_chunk(end - at);
+                if at < end && self.journal_due() {
+                    self.journal_commit().await?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `ext4_alloc_file_blocks` over logical blocks `first..end`: every hole
@@ -3057,11 +3678,21 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         first: u64,
         end: u64,
     ) -> Result<(), FsError> {
-        if !(self.superblock.uses_extents() && inode.uses_extents()) {
+        if !self.extent_mapped(inode) {
             return Err(FsError::Unsupported);
         }
         for logical in first..end {
             self.extent_prealloc(inode_no, inode, logical).await?;
+            // Bound the transaction like free_block_range
+            // (#3587): a huge fallocate must not outgrow
+            // the log in one transaction. The inode is
+            // written first so a committed chunk never
+            // publishes extent nodes the inode root does
+            // not yet name.
+            if self.journal_due() {
+                self.write_inode(inode_no, inode).await?;
+                self.journal_commit().await?;
+            }
         }
         Ok(())
     }
@@ -3082,7 +3713,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// Whether `inode` maps its data through an extent tree — the inodes
     /// Linux's `ext4_fallocate` modes other than punch hole require.
     pub(crate) fn extent_mapped(&self, inode: &Inode) -> bool {
-        self.superblock.uses_extents() && inode.uses_extents()
+        self.superblock.uses_extents() && inode.uses_extents() && !inode.is_special()
     }
 
     /// Turn every written extent at logical `first..end` unwritten
@@ -3155,6 +3786,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         for slot in first.min(N_DIRECT as u64)..direct_end {
             let slot = slot as usize;
             if inode.block[slot] != 0 {
+                self.check_mapped_block(inode, u64::from(inode.block[slot]))
+                    .await?;
                 deferred.push(u64::from(inode.block[slot]));
                 inode.block[slot] = 0;
                 freed = freed.saturating_add(spb);
@@ -3173,6 +3806,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             if root != 0 && first < tree_end && end > base {
                 let (empty, sub) = self
                     .blockmap_free_branch(
+                        inode,
                         root,
                         level,
                         first.saturating_sub(base),
@@ -3193,12 +3827,20 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok(freed)
     }
 
+    /// `ext4_clear_blocks` / `ext4_free_branches`: a block a map names is
+    /// freed, or read as the next level of the map, only when it lies in
+    /// the data zone ([`Self::check_block_validity`]).
+    async fn check_mapped_block(&self, inode: &Inode, block: u64) -> Result<(), FsError> {
+        self.check_block_validity(inode, block).await.map(|_| ())
+    }
+
     /// Free the entries of the `level`-deep indirect block `block` that map
     /// relative logical blocks `start..end`. Returns whether the block now
     /// maps nothing (the caller frees it) and the sectors released below it;
     /// a block that keeps entries is written back.
     fn blockmap_free_branch<'a>(
         &'a self,
+        inode: &'a Inode,
         block: u64,
         level: u32,
         start: u64,
@@ -3209,6 +3851,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             let spb = (self.block_size() / 512) as u32;
             let p = self.pointers_per_block() as u64;
             let child_span = p.saturating_pow(level - 1);
+            let limits = self.extent_limits(inode.ino);
+            self.check_mapped_block(inode, block).await?;
             let mut buf = vec![0u8; self.block_size()];
             self.read_block(block, &mut buf).await?;
             let mut freed = 0u32;
@@ -3229,10 +3873,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 }
                 let child = u64::from(ptr);
                 let empty = if level == 1 {
+                    if !limits.block_valid(child, 1) {
+                        self.check_mapped_block(inode, child).await?;
+                    }
                     true
                 } else {
                     let (empty, sub) = self
                         .blockmap_free_branch(
+                            inode,
                             child,
                             level - 1,
                             start.saturating_sub(child_first),
@@ -3519,6 +4167,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// [`Self::map_block`] without the block-validity check.
     async fn map_block_unchecked(&self, inode: &Inode, logical: u64) -> Result<u64, FsError> {
+        if inode.is_special() {
+            return Err(FsError::InvalidPath);
+        }
         if self.superblock.uses_extents() && inode.uses_extents() {
             return self.map_block_extents(inode, logical).await;
         }
@@ -3572,7 +4223,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// as Linux's swap-file setup (`iomap_swapfile_activate`) accepts
     /// unwritten extents.
     pub async fn map_block_allocated(&self, inode: &Inode, logical: u64) -> Result<u64, FsError> {
-        if self.superblock.uses_extents() && inode.uses_extents() {
+        if self.extent_mapped(inode) {
             let physical = self.map_block_extents_as(inode, logical, true).await?;
             return self.check_block_validity(inode, physical).await;
         }
@@ -3801,6 +4452,72 @@ impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
         "ext2"
     }
 
+    /// `ext4_statfs`. `f_blocks` leaves out the overhead
+    /// (`ext4_calculate_overhead`: everything before `s_first_data_block`,
+    /// each group's superblock backup, descriptor and reserved-GDT blocks,
+    /// bitmaps and inode table, and the internal journal), which is the
+    /// mount's system zone. The free counts are the superblock's, which
+    /// every allocation and free keeps current through the running
+    /// transaction. `f_bavail` holds back `s_r_blocks_count` and, on an
+    /// extent-mapped filesystem, `ext4_calculate_resv_clusters`' 2% (at
+    /// most 4096 clusters), as Linux reports it.
+    fn statfs<'a>(&'a self) -> narf_filesystem::FsFuture<'a, narf_filesystem::FsStat> {
+        alloc::boxed::Box::pin(async move {
+            let mut sb = [0u8; 1024];
+            self.read_byte_range(1024, &mut sb).await?;
+            let le32 = |off: usize| {
+                u64::from(u32::from_le_bytes(
+                    sb[off..off + 4].try_into().expect("four-byte field"),
+                ))
+            };
+            let sb_info = &self.superblock;
+            let bigalloc = sb_info.feature_ro_compat & super::superblock::ro_compat::BIGALLOC != 0;
+            // `EXT4_C2B`: the free and reserved counts are in clusters.
+            let cluster_bits = if bigalloc {
+                le32(0x1c).saturating_sub(u64::from(sb_info.log_block_size)) as u32
+            } else {
+                0
+            };
+            let c2b = |clusters: u64| clusters.checked_shl(cluster_bits).unwrap_or(u64::MAX);
+            let total = sb_info.total_blocks();
+            let overhead = if bigalloc {
+                // Recomputed only without bigalloc; with it Linux trusts
+                // `s_overhead_clusters` unless it is past the block count.
+                let stored = c2b(le32(0x248));
+                if stored > total {
+                    0
+                } else {
+                    stored
+                }
+            } else {
+                u64::from(sb_info.first_data_block)
+                    + self
+                        .system_zone
+                        .lock()
+                        .iter()
+                        .map(|range| range.count)
+                        .sum::<u64>()
+            };
+            let free = c2b((le32(0x158) << 32) | le32(0x0c));
+            let reserved = (le32(0x154) << 32) | le32(0x08);
+            let resv = if sb_info.uses_extents() {
+                c2b(((total >> cluster_bits) / 50).min(4096))
+            } else {
+                0
+            };
+            Ok(narf_filesystem::FsStat {
+                blocks: total.saturating_sub(overhead),
+                blocks_free: free,
+                blocks_available: free.saturating_sub(reserved.saturating_add(resv)),
+                files: le32(0x00),
+                files_free: le32(0x10),
+                block_size: sb_info.block_size(),
+                name_len: 255,
+                fragment_size: sb_info.block_size(),
+            })
+        })
+    }
+
     /// `ext2_statfs`: `buf->f_fsid = uuid_to_fsid(es->s_uuid)`, the two
     /// little-endian halves of the UUID XORed.
     fn statfs_fsid(&self) -> Option<u64> {
@@ -3815,6 +4532,7 @@ impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
     /// it names take effect at once.
     fn reconfigure(&self, options: &str) -> Result<(), FsError> {
         super::mount_opts::validate_remount(options)?;
+        self.check_dummy_remount(options)?;
         self.apply_policy(super::mount_opts::parse_policy(options));
         Ok(())
     }
@@ -3826,6 +4544,13 @@ impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
         let mut out = alloc::format!(",errors={}", self.errors_policy().as_str());
         if self.data_err_abort() {
             out.push_str(",data_err=abort");
+        }
+        if let Some(dummy) = self.dummy_encryption {
+            out.push_str(",test_dummy_encryption=");
+            out.push_str(dummy.name());
+        }
+        if self.fscrypt.inline_crypt().is_some() {
+            out.push_str(",inlinecrypt");
         }
         out
     }
@@ -3851,6 +4576,7 @@ impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
         alloc::boxed::Box::pin(async move {
             use narf_filesystem::sb_flags::RDONLY;
             super::mount_opts::validate_remount(options)?;
+            self.check_dummy_remount(options)?;
             let mut want_ro = (sb_mask & RDONLY != 0).then_some(sb_flags & RDONLY != 0);
             for option in options.split(',') {
                 match option {
@@ -3873,37 +4599,239 @@ impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
     }
 }
 
+impl<B: BlockDevice + 'static> Ext2Volume<B> {
+    /// Record that the device registry published this volume. Its
+    /// teardown then runs under [`super::registry::MOUNT_LOCK`] and clears
+    /// `registered` when done.
+    pub(crate) fn register(&self, registered: super::registry::Registration) {
+        *self.registration.lock() = Some(registered);
+    }
+}
+
+/// Clears a volume's registration when dropped: after its teardown, or on
+/// a path that writes nothing.
+struct Deregister(Option<super::registry::Registration>);
+
+impl Drop for Deregister {
+    fn drop(&mut self) {
+        if let Some(registered) = self.0.take() {
+            registered.store(false, core::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 impl<B: BlockDevice + 'static> Drop for Ext2Volume<B> {
-    /// The last reference went away (umount, which never syncs, or a
-    /// dropped internal mount): `ext4_put_super` marks the filesystem clean
-    /// after everything is on the device. Drop cannot block, so the flush
-    /// and superblock write are polled once in place, which completes on
-    /// NARF's synchronous block devices. If they cannot finish, the
-    /// superblock keeps saying "not clean", and e2fsck checks it, which is
-    /// safe.
+    /// The last reference went away: `ext4_put_super` marks the
+    /// filesystem clean after everything is on the device. The VFS
+    /// shutdown (`super_active`) has already synced by the time an
+    /// unmount drops this; a dropped internal mount may not have.
+    ///
+    /// The flush and `mark_clean` are driven to completion through
+    /// `wait_sync`, the bridge a synchronous filesystem entry point
+    /// waits on: parked on a stackful task (the unmount syscall, the
+    /// deferred-shutdown worker), spinning where no task is current
+    /// (boot, shutdown, a kernel test). Polling once in place instead
+    /// abandoned the future mid-commit whenever the final commit or
+    /// flush pended on a device interrupt, leaving `RECOVER` set for
+    /// the next boot to recover after an orderly unmount.
+    ///
+    /// Where waiting is not allowed — an interrupt or trap handler, a
+    /// plain kernel task's poll — the commit is not started at all:
+    /// starting one Drop cannot finish would strand it half done,
+    /// while not starting leaves the superblock saying "not clean"
+    /// (`RECOVER` still set), so the next mount recovers and e2fsck
+    /// checks it, which is safe. An orderly shutdown syncs or remounts
+    /// read-only before this, so that path does not rely on Drop.
     fn drop(&mut self) {
         use core::sync::atomic::Ordering;
+        // Every return below deregisters; the teardown that writes does so
+        // only once its writes are done, under the registry's lock.
+        let deregister = Deregister(self.registration.lock().take());
+        // `fscrypt_destroy_keyring`: every master key and key derived from
+        // it is wiped with the superblock.
+        self.fscrypt.clear();
         // `bdi_unregister`: no inode is left to write (each one on a
         // writeback list holds its node, and through it this volume).
         self.bdi.unregister();
         if self.read_only.load(Ordering::Acquire) || !self.dirty_marked.load(Ordering::Acquire) {
             return;
         }
-        use core::future::Future as _;
+        if !narf_filesystem::wait_sync_can_complete() {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "ext4 {}: last unmount in a context that cannot wait; \
+                 filesystem left not clean, e2fsck will check it",
+                sb_state::uuid_string(&self.superblock)
+            );
+            return;
+        }
         let this: &Self = self;
-        let mut finish = core::pin::pin!(async move {
+        let marked = narf_filesystem::wait_sync(async move {
+            // `generic_shutdown_super` runs under `s_umount`: no new mount
+            // of the device is built until this volume's final superblock
+            // write is on the device.
+            let _serial = match deregister.0 {
+                Some(_) => Some(super::registry::MOUNT_LOCK.lock().await),
+                None => None,
+            };
             let _ = this.device.flush_result().await;
-            this.mark_clean().await
+            let marked = this.mark_clean().await;
+            drop(deregister);
+            marked
         });
-        let waker = core::task::Waker::noop();
-        let mut cx = core::task::Context::from_waker(waker);
-        if finish.as_mut().poll(&mut cx).is_pending() {
+        if marked.is_err() {
             use core::fmt::Write as _;
             let _ = writeln!(
                 narf_console::Writer,
                 "ext4 {}: last unmount could not mark the filesystem clean; e2fsck will check it",
                 sb_state::uuid_string(&self.superblock)
             );
+        }
+    }
+}
+
+// ── Non-journaled ordering windows (#3586) ──────────────────────────
+// ext2 / noload mounts cannot be atomic without a journal, so each
+// operation orders its writes so the crash intermediate is the one
+// e2fsck repairs cheapest: never a dirent pointing at a freed or
+// zero inode, never a link count one low with both names live.
+// The crash-harness coverage matrix names the workloads that must
+// execute before the windows are claimed covered.
+pub mod ordering_windows {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum Step {
+        SetBitmapBit,
+        WriteInode,
+        FlushInode,
+        InsertDirent,
+        FlushDir,
+        RemoveDirent,
+        DropLinkCount,
+        IncLinkCount,
+        BumpDirsCount,
+        StampDtime,
+        OrphanDel,
+        FreeInode,
+    }
+
+    /// Alloc/create: inode slot written and flushed before the
+    /// dirent publishes it; dirs count bumped before insert so a
+    /// cut cannot leave it one low. Intermediate: unattached
+    /// inode (lost+found), never a dangling dirent.
+    pub fn create_order() -> [Step; 6] {
+        [
+            Step::SetBitmapBit,
+            Step::WriteInode,
+            Step::FlushInode,
+            Step::BumpDirsCount,
+            Step::InsertDirent,
+            Step::FlushDir,
+        ]
+    }
+
+    /// Unlink: dirent removed first; link count drops after, so a
+    /// cut leaves the count one high (repairable), never low.
+    pub fn unlink_order() -> [Step; 3] {
+        [Step::RemoveDirent, Step::FlushDir, Step::DropLinkCount]
+    }
+
+    /// Rename: target link count incremented and written before
+    /// the new name is inserted; old name removed before the count
+    /// drops back. An I/O error mid-rename cannot leave both
+    /// names live with the count one low.
+    pub fn rename_order() -> [Step; 5] {
+        [
+            Step::IncLinkCount,
+            Step::WriteInode,
+            Step::InsertDirent,
+            Step::RemoveDirent,
+            Step::DropLinkCount,
+        ]
+    }
+
+    /// Evict: dtime stamped before orphan_del, so a cut never
+    /// leaves a links=0, dtime=0 allocated inode.
+    pub fn evict_order() -> [Step; 4] {
+        [
+            Step::StampDtime,
+            Step::WriteInode,
+            Step::OrphanDel,
+            Step::FreeInode,
+        ]
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum Workload {
+        Truncate,
+        Unlink,
+        Mkdir,
+        Rmdir,
+        Symlink,
+        Rename,
+        Fsync,
+        Write,
+        Create,
+        XattrSet,
+        XattrRemove,
+        Fallocate,
+        Hardlink,
+        UnlinkWhileOpen,
+    }
+
+    pub fn workload_bit(workload: Workload) -> u32 {
+        1u32 << (workload as u32)
+    }
+
+    /// Harness coverage is complete only when every workload —
+    /// including xattr, fallocate conversion, hardlink and
+    /// unlink-while-open — has executed a crash cut.
+    pub fn harness_complete(executed_mask: u32) -> bool {
+        let all = (1u32 << 14) - 1;
+        executed_mask & all == all
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn repairable_intermediates() {
+            assert_eq!(create_order()[2], Step::FlushInode);
+            assert_eq!(create_order()[4], Step::InsertDirent);
+            assert_eq!(unlink_order()[0], Step::RemoveDirent);
+            assert_eq!(unlink_order()[2], Step::DropLinkCount);
+            assert_eq!(rename_order()[0], Step::IncLinkCount);
+            assert_eq!(rename_order()[2], Step::InsertDirent);
+            assert_eq!(evict_order()[0], Step::StampDtime);
+            assert_eq!(evict_order()[2], Step::OrphanDel);
+        }
+        #[test]
+        fn harness_matrix() {
+            let mut mask = 0u32;
+            for w in [
+                Workload::Truncate,
+                Workload::Unlink,
+                Workload::Mkdir,
+                Workload::Rmdir,
+                Workload::Symlink,
+                Workload::Rename,
+                Workload::Fsync,
+                Workload::Write,
+                Workload::Create,
+            ] {
+                mask |= workload_bit(w);
+            }
+            assert!(!harness_complete(mask));
+            for w in [
+                Workload::XattrSet,
+                Workload::XattrRemove,
+                Workload::Fallocate,
+                Workload::Hardlink,
+                Workload::UnlinkWhileOpen,
+            ] {
+                mask |= workload_bit(w);
+            }
+            assert!(harness_complete(mask));
         }
     }
 }

@@ -682,6 +682,44 @@ pub fn resolve_armctrl_by_path(blob: &[u8], path: &str, index: usize) -> Option<
     resolve_armctrl(blob, NodeId::by_path_str(blob, path)?, index)
 }
 
+/// Whether `phandle` is a BCM2835/BCM2711 AUX interrupt
+/// controller (`crate::bcm2835_aux_intc::DT_COMPATIBLE`).
+pub fn is_aux_intc(blob: &[u8], phandle: u32) -> bool {
+    let mut aux = false;
+    fdt::for_phandle(blob, phandle, |_, props, _| {
+        for (name, value) in props {
+            if name == "compatible"
+                && fdt::compatible_matches(value, crate::bcm2835_aux_intc::DT_COMPATIBLE)
+            {
+                aux = true;
+            }
+        }
+    });
+    aux
+}
+
+/// Resolve interrupt `index` of `device` to an AUX
+/// hwirq (mini-UART 0, SPI1 1, SPI2 2): parse through
+/// the interrupt-parent chain, require the final
+/// controller to be the AUX intc, and translate its
+/// one-cell specifier with Linux
+/// `bcm2835_aux_irq_xlate` range checks. The cascade
+/// counterpart of [`resolve_gic_spi`] /
+/// [`resolve_armctrl`], which keep refusing these
+/// specifiers.
+pub fn resolve_aux(blob: &[u8], device: NodeId, index: usize) -> Option<u32> {
+    let irq = of_irq_parse_one(blob, device, index)?;
+    if irq.count != 1 || !is_aux_intc(blob, irq.controller) {
+        return None;
+    }
+    crate::bcm2835_aux_intc::xlate(irq.args[0])
+}
+
+/// [`resolve_aux`] for the node at a full DT `path`.
+pub fn resolve_aux_by_path(blob: &[u8], path: &str, index: usize) -> Option<u32> {
+    resolve_aux(blob, NodeId::by_path_str(blob, path)?, index)
+}
+
 /// Why [`request_of_gic_spi`] did not bind.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RequestError {

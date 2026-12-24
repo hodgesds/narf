@@ -169,6 +169,54 @@ pub(super) const SUPPORT_BANDS_6GHZ: bool = true;
 /// `support_bandwidths`: 20/40/80/160 MHz (`rtw8922a.c:3263..3266`).
 /// 320 MHz is NOT in this mask; see the module docs.
 pub(super) const SUPPORT_BANDWIDTHS_MHZ: [u32; 4] = [20, 40, 80, 160];
+/// Operating band for [`admit_bandwidth`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Band {
+    Ghz24,
+    Ghz5,
+    Ghz6,
+}
+
+/// Why a (band, width) pair is refused on RTL8922A (#1867).
+/// Refusals are named so a 320 MHz EHT selection fails with its
+/// reason instead of a generic unsupported — the width
+/// programming in `eht.rs` sits on top of this chip row, and the
+/// mask here is the authority it must not exceed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BandwidthRefusal {
+    /// 320 MHz is not in `support_bandwidths` for this chip.
+    Width320NotInMask,
+    /// Width absent from `support_bandwidths` entirely.
+    WidthNotInMask,
+}
+
+/// Admit one (band, width) pair against `support_bands` /
+/// `support_bandwidths`. All three bands are supported, so the
+/// width mask is the only gate today; the band argument keeps
+/// the call shape ready for a per-band narrowing (e.g. a future
+/// regulatory row) without changing callers.
+pub(super) const fn admit_bandwidth(band: Band, mhz: u32) -> Result<(), BandwidthRefusal> {
+    let band_supported = match band {
+        Band::Ghz24 => SUPPORT_BANDS_2GHZ,
+        Band::Ghz5 => SUPPORT_BANDS_5GHZ,
+        Band::Ghz6 => SUPPORT_BANDS_6GHZ,
+    };
+    if !band_supported {
+        return Err(BandwidthRefusal::WidthNotInMask);
+    }
+    if mhz == 320 {
+        return Err(BandwidthRefusal::Width320NotInMask);
+    }
+    let mut i = 0;
+    while i < SUPPORT_BANDWIDTHS_MHZ.len() {
+        if SUPPORT_BANDWIDTHS_MHZ[i] == mhz {
+            return Ok(());
+        }
+        i += 1;
+    }
+    Err(BandwidthRefusal::WidthNotInMask)
+}
+
 /// `support_unii4` (`rtw8922a.c:3267`).
 pub(super) const SUPPORT_UNII4: bool = true;
 /// `support_ant_gain` (`rtw8922a.c:3268`).

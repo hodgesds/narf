@@ -118,3 +118,135 @@ fn smoke_gtdt_parse() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("acpi/madt_gic", smoke_gtdt_parse);
+
+fn smoke_madt_gic_enabled_mpidrs() -> TestResult {
+    // Issue #3222 P3: CPU discovery from GICC entries.
+    let mk = |flags: u32, mpidr: u64| Gicc {
+        flags,
+        mpidr,
+        ..Gicc::default()
+    };
+    let gic = MadtGic {
+        cpu_interfaces: alloc::vec![
+            mk(GICC_ENABLED, 0x0),
+            mk(GICC_ONLINE_CAPABLE, 0x100),
+            mk(0, 0x200),
+            mk(GICC_ENABLED, 0x100),
+            mk(GICC_ENABLED, 0x300),
+        ],
+        ..MadtGic::default()
+    };
+    if gic.enabled_mpidrs(64) != alloc::vec![0x0, 0x100, 0x300] {
+        return TestResult::Fail("enabled/online-capable MPIDRs wrong");
+    }
+    if gic.enabled_mpidrs(2) != alloc::vec![0x0, 0x100] {
+        return TestResult::Fail("MPIDR cap not honoured");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("acpi/madt_gic", smoke_madt_gic_enabled_mpidrs);
+
+fn smoke_madt_gic_redistributor_and_translator_lists() -> TestResult {
+    // Issue #3222: GICR ranges + ITS ids for boot discovery.
+    let gic = MadtGic {
+        redistributors: alloc::vec![
+            Gicr {
+                discovery_range_base_address: 0x8000_0000,
+                discovery_range_length: 0x20_0000,
+            },
+            Gicr {
+                discovery_range_base_address: 0x9000_0000,
+                discovery_range_length: 0,
+            },
+            Gicr {
+                discovery_range_base_address: 0x8000_0000,
+                discovery_range_length: 0x20_0000,
+            },
+        ],
+        translators: alloc::vec![
+            GicIts {
+                translation_id: 0,
+                physical_base_address: 0xa000_0000,
+            },
+            GicIts {
+                translation_id: 0,
+                physical_base_address: 0xa000_0000,
+            },
+            GicIts {
+                translation_id: 1,
+                physical_base_address: 0xa100_0000,
+            },
+        ],
+        ..MadtGic::default()
+    };
+    if gic.redistributor_ranges(64) != alloc::vec![(0x8000_0000, 0x20_0000)] {
+        return TestResult::Fail("zero-length/duplicate GICR ranges must drop");
+    }
+    if gic.translator_ids(64) != alloc::vec![0, 1] || gic.translator_ids(1) != alloc::vec![0] {
+        return TestResult::Fail("ITS ids must dedupe and cap");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "acpi/madt_gic",
+    smoke_madt_gic_redistributor_and_translator_lists
+);
+
+fn smoke_madt_gic_discovery_publication() -> TestResult {
+    // #3222: publication is the ACPI-over-DT decision point. A
+    // MADT without a usable distributor publishes nothing (DT
+    // stands); a usable one publishes MADT + GTDT for consumers.
+    __reset_discovery_for_test();
+    if discovered().is_some() || discovered_gtdt().is_some() {
+        return TestResult::Fail("discovery present before publish");
+    }
+    let no_gicd = MadtGic::default();
+    if publish_discovery(no_gicd, Some(Gtdt::default())) {
+        return TestResult::Fail("distributor-less MADT published");
+    }
+    if discovered().is_some() || discovered_gtdt().is_some() {
+        return TestResult::Fail("refused publish leaked state");
+    }
+    let usable = MadtGic {
+        cpu_interfaces: alloc::vec![Gicc {
+            flags: GICC_ENABLED,
+            mpidr: 0,
+            ..Gicc::default()
+        }],
+        distributor: Some(Gicd {
+            gic_id: 0,
+            physical_base_address: 0x0800_0000,
+            system_vector_base: 0,
+            gic_version: 3,
+        }),
+        redistributors: alloc::vec![Gicr {
+            discovery_range_base_address: 0x080a_0000,
+            discovery_range_length: 0x0040_0000,
+        }],
+        translators: alloc::vec![GicIts {
+            translation_id: 0,
+            physical_base_address: 0x0808_0000,
+        }],
+    };
+    let gtdt = Gtdt {
+        virtual_timer_interrupt: 27,
+        ..Gtdt::default()
+    };
+    if !publish_discovery(usable, Some(gtdt)) {
+        return TestResult::Fail("usable MADT refused");
+    }
+    match discovered() {
+        Some(m)
+            if m.distributor() == Some((0x0800_0000, 3))
+                && m.enabled_mpidrs(64) == alloc::vec![0]
+                && m.redistributor_ranges(64) == alloc::vec![(0x080a_0000, 0x0040_0000)]
+                && m.translator_ids(64) == alloc::vec![0] => {}
+        _ => return TestResult::Fail("published discovery wrong"),
+    }
+    if discovered_gtdt().map(|g| g.virtual_timer_interrupt) != Some(27) {
+        return TestResult::Fail("published GTDT wrong");
+    }
+    __reset_discovery_for_test();
+    TestResult::Pass
+}
+kernel_test_in!("acpi/madt_gic", smoke_madt_gic_discovery_publication);

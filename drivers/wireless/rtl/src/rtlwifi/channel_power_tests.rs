@@ -115,6 +115,7 @@ pub(crate) fn domain(power: i8) -> narf_wireless::reg::RegulatoryDomain {
             max_bandwidth_mhz: 20,
             max_power_dbm: power,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }

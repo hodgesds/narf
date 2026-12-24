@@ -244,7 +244,7 @@ fn smoke_e2e_kbd_registers_evdev_device() -> TestResult {
     // Verify enumerate shows the device.
     let dir = narf_filesystem::devfs_input::DevInputDir;
     use narf_filesystem::DirOps;
-    let entries = dir.enumerate(0, 64);
+    let entries = dir.enumerate(0, usize::MAX);
     let event_num = id.0.saturating_sub(1);
     let expected_name = alloc::format!("event{}", event_num);
     if !entries.iter().any(|(name, _)| *name == expected_name) {
@@ -266,6 +266,16 @@ kernel_test_in!("drivers/usb/hid/e2e", smoke_e2e_kbd_registers_evdev_device);
 // Ref: Linux `evdev.c::evdev_read` for the read-from-ring pattern.
 // Ref: `input-event-codes.h` KEY_A = 30.
 
+/// The next event but the `MSC_SCAN` that precedes every key.
+fn next_after_scancode(
+    reader: &narf_input::evdev::Reader,
+) -> Option<narf_input::evdev::EvdevEvent> {
+    match reader.poll_event() {
+        Some(ev) if ev.type_ == EventType::Msc => reader.poll_event(),
+        ev => ev,
+    }
+}
+
 fn smoke_e2e_kbd_keypress_end_to_end() -> TestResult {
     let mut bk = BridgedKbd::new();
     let id = bk.id;
@@ -281,8 +291,8 @@ fn smoke_e2e_kbd_keypress_end_to_end() -> TestResult {
     let press: [u8; 8] = [0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00];
     bk.process(&press);
 
-    // Expect: EV_KEY KEY_A=30 value=1, then EV_SYN SYN_REPORT.
-    let ev = match reader.poll_event() {
+    // Expect, after the scancode: EV_KEY KEY_A=30 value=1, then EV_SYN SYN_REPORT.
+    let ev = match next_after_scancode(&reader) {
         Some(e) => e,
         None => {
             bk.unregister();
@@ -302,7 +312,7 @@ fn smoke_e2e_kbd_keypress_end_to_end() -> TestResult {
         return TestResult::Fail("EV_KEY value != 1 for press");
     }
 
-    // Consume the SYN_REPORT emitted by dispatch_key_to_node.
+    // Consume the SYN_REPORT that closes the frame.
     if let Some(syn) = reader.poll_event() {
         if !(syn.type_ == EventType::Syn && syn.code == syn::SYN_REPORT) {
             bk.unregister();
@@ -314,7 +324,7 @@ fn smoke_e2e_kbd_keypress_end_to_end() -> TestResult {
     let release = [0u8; 8];
     bk.process(&release);
 
-    let ev_rel = match reader.poll_event() {
+    let ev_rel = match next_after_scancode(&reader) {
         Some(e) => e,
         None => {
             bk.unregister();
@@ -896,16 +906,7 @@ kernel_test_in!("drivers/usb/hid/e2e", smoke_e2e_hw_device_write_rejected);
 // ── Smoke 10: many-readers fan-out ────────────────────────────────────────────
 //
 // Register one device, open 3 readers, dispatch one keypress, verify all 3
-// readers receive the event.
-//
-// NOTE: The current evdev ROUTER uses a *single shared ring* per DeviceNode
-// (not per-reader rings).  This means three readers attached to the same ring
-// share the events — a pop by one reader removes the event from the ring, so
-// only one reader can see it.  The architecture comment in `evdev.rs` ("full
-// fan-out with per-reader rings is left as a TODO") acknowledges this.
-//
-// This smoke documents the current behaviour: a single shared ring means at
-// least one reader sees the event.  Full per-reader fan-out is deferred.
+// readers receive the event: each has its own ring.
 //
 // Ref: Linux `evdev.c` per-client ring (`struct evdev_client::buffer`).
 
@@ -913,28 +914,19 @@ fn smoke_e2e_many_readers_fanout() -> TestResult {
     let mut bk = BridgedKbd::new();
     let id = bk.id;
 
-    // Open 3 readers.
-    let r1 = ROUTER.open_reader(id).expect("reader1");
-    let r2 = ROUTER.open_reader(id).expect("reader2");
-    let r3 = ROUTER.open_reader(id).expect("reader3");
+    let readers = [(); 3].map(|()| ROUTER.open_reader(id).expect("reader"));
 
     // Dispatch one key press.
     let press: [u8; 8] = [0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00];
     bk.process(&press);
-
-    // At least one reader must see the event (shared ring).
-    let ev1 = r1.poll_event();
-    let ev2 = r2.poll_event();
-    let ev3 = r3.poll_event();
-
     bk.unregister();
 
-    let any_saw_key = [&ev1, &ev2, &ev3].iter().any(|e| {
-        matches!(e, Some(ev) if ev.type_ == EventType::Key && ev.code == KEY_A_CODE && ev.value == 1)
+    let all_saw_key = readers.iter().all(|reader| {
+        next_after_scancode(reader)
+            .is_some_and(|ev| ev.type_ == EventType::Key && ev.code == KEY_A_CODE && ev.value == 1)
     });
-
-    if !any_saw_key {
-        return TestResult::Fail("no reader received KEY_A press event");
+    if !all_saw_key {
+        return TestResult::Fail("a reader missed the KEY_A press");
     }
 
     TestResult::Pass
@@ -972,7 +964,7 @@ fn smoke_e2e_usb_kbd_plug_unplug_lifecycle() -> TestResult {
     let dir = narf_filesystem::devfs_input::DevInputDir;
     let event_num = id.0.saturating_sub(1);
     let expected_name = alloc::format!("event{}", event_num);
-    let entries = dir.enumerate(0, 64);
+    let entries = dir.enumerate(0, usize::MAX);
     if !entries.iter().any(|(name, _)| *name == expected_name) {
         ROUTER.unregister_device(id);
         return TestResult::Fail("DevInputDir did not list device before unplug");
@@ -1029,11 +1021,14 @@ fn smoke_e2e_mouse_boot_report_to_router() -> TestResult {
         evdev_node,
     };
 
-    // Boot report: LEFT button pressed (bit 0), dx=+5, dy=-3.
+    // Boot report: LEFT button pressed (bit 0), dx=+5, dy=-3,
+    // wheel=-1, hwheel=+2 (the trailing bytes boot mice send).
     let report = MouseReport {
         buttons: 0x01,
         dx: 5,
         dy: -3,
+        wheel: -1,
+        hwheel: 2,
     };
     let n = m.translate_report(report);
     if n == 0 {
@@ -1045,6 +1040,8 @@ fn smoke_e2e_mouse_boot_report_to_router() -> TestResult {
     let mut saw_rel_x = false;
     let mut saw_rel_y = false;
     let mut saw_btn_left = false;
+    let mut saw_wheel = false;
+    let mut saw_hwheel = false;
     let mut saw_syn = false;
 
     for _ in 0..16 {
@@ -1054,6 +1051,16 @@ fn smoke_e2e_mouse_boot_report_to_router() -> TestResult {
             }
             Some(ev) if ev.type_ == EventType::Rel && ev.code == rel::REL_Y && ev.value == -3 => {
                 saw_rel_y = true;
+            }
+            Some(ev)
+                if ev.type_ == EventType::Rel && ev.code == rel::REL_WHEEL && ev.value == -1 =>
+            {
+                saw_wheel = true;
+            }
+            Some(ev)
+                if ev.type_ == EventType::Rel && ev.code == rel::REL_HWHEEL && ev.value == 2 =>
+            {
+                saw_hwheel = true;
             }
             Some(ev) if ev.type_ == EventType::Key && ev.code == key::BTN_LEFT && ev.value == 1 => {
                 saw_btn_left = true;
@@ -1076,6 +1083,12 @@ fn smoke_e2e_mouse_boot_report_to_router() -> TestResult {
     }
     if !saw_btn_left {
         return TestResult::Fail("BTN_LEFT press not seen in ROUTER");
+    }
+    if !saw_wheel {
+        return TestResult::Fail("REL_WHEEL(-1) not seen in ROUTER");
+    }
+    if !saw_hwheel {
+        return TestResult::Fail("REL_HWHEEL(+2) not seen in ROUTER");
     }
     if !saw_syn {
         return TestResult::Fail("SYN_REPORT not seen after mouse report");

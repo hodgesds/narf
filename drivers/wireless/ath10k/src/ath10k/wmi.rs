@@ -368,6 +368,24 @@ pub fn build_vdev_create(
     e.finish()
 }
 
+/// Build a monitor-vdev `WMI_VDEV_CREATE_CMDID` (issue
+/// #2981): type `Monitor`, subtype `None`. The monitor
+/// interface creates its vdev through this instead of
+/// reusing the managed vdev's raw capture, which the spec
+/// explicitly says is not monitor.
+pub fn build_monitor_vdev_create(vdev_id: u32, mac_addr: [u8; 6]) -> Vec<u8> {
+    build_vdev_create(vdev_id, VdevType::Monitor, VdevSubtype::None, mac_addr)
+}
+
+/// Build a `WMI_VDEV_DELETE_CMDID` command frame: hdr +
+/// vdev_id. Teardown for the monitor vdev on interface
+/// down (issue #2981), and for any other vdev.
+pub fn build_vdev_delete(vdev_id: u32) -> Vec<u8> {
+    let mut e = Encoder::new(WmiCmdId::VdevDelete);
+    e.push_u32(vdev_id);
+    e.finish()
+}
+
 /// WMI_VDEV_PARAM_* constants from `wmi.h::enum wmi_vdev_param`.
 pub mod vdev_param {
     pub const RTS_THRESHOLD: u32 = 0x1;

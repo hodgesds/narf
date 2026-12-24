@@ -62,15 +62,14 @@ pub(crate) fn sys_futex_wake(ctx: &mut dyn TrapContext) {
     //     if (unlikely(ret != 0))                       return ret;   /* -EFAULT */
     //     if ((flags & FLAGS_STRICT) && !nr_wake)       return 0;
     //
-    // The key is resolved — and a null address faults — BEFORE the
-    // zero-count shortcut. This had the two inverted, so `futex_wake(NULL,
-    // 0)` reported success.
+    // The key is resolved BEFORE the zero-count shortcut. This had the two
+    // inverted, so a shared `futex_wake(NULL, 0)` reported success.
     //
-    // The note here argued a null uaddr was "the same observable answer
-    // Linux gives (a valid-but-empty key wakes nobody)". Linux never
-    // reaches a key for a null address; `get_futex_key`'s access_ok fails
-    // first. A caller waking a corrupted or uninitialised futex pointer was
-    // told it had successfully woken nobody.
+    // `get_futex_key`'s access_ok lets a null address through: it is in user
+    // space. A shared wake then looks up the page there
+    // (`get_user_pages_fast`) and is -EFAULT. A FUTEX2_PRIVATE one keys on
+    // the address alone and never reads the word, so it wakes nobody and
+    // returns 0.
     let key = match get_futex_key_flags((flags & FUTEX_PRIVATE) != 0, uaddr, flags) {
         Ok(k) => k,
         Err(errno) => {

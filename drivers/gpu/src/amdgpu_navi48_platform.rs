@@ -426,7 +426,11 @@ pub unsafe fn prepare(framebuffer: Option<GenericFb>) -> Result<Option<bool>, Er
 pub async unsafe fn run() -> Result<boot::Report, boot::Error> {
     let mut owner = OWNER.lock().await;
     let boot = owner.as_mut().ok_or(boot::Error::Invalid)?;
-    let mut report = boot.run().await?;
+    // The whole cold-boot sequence polls in a frame of its own: inlined
+    // here, it put this handoff's poll past the 8 KiB frame budget.
+    let mut report = crate::out_of_line::boxed!(boot.run()).await?;
+    // amdgpu_device_ip_late_init's clock gating, after GC hw_init.
+    boot.set_gfx_clock_gating(true).await;
     // SAFETY: final boot handoff has CPU IRQ/executor initialization and keeps
     // all device reset/PM access excluded. The service owns IH independently.
     unsafe { boot.start_interrupt_service() }.await?;
@@ -1189,7 +1193,7 @@ async unsafe fn quiesce(
     RECOVERY_STATE.store(1, Ordering::Release);
     idle::stop();
     crate::amdgpu_navi48_gfxoff::invalidate();
-    let retained = RecoveryOwner {
+    let mut retained = RecoveryOwner {
         boot: owner.take(),
         armed: true,
     };
@@ -1209,6 +1213,9 @@ async unsafe fn quiesce(
         clearer: CLEARER.lock().take(),
         quarantine: |clearer| QUARANTINED_CLEARERS.lock().push(clearer),
     };
+    if let Some(clearer) = &old_clearer.clearer {
+        clearer.collect_finished();
+    }
     *READ_GENERATION.lock() += 1;
     // Suspend's eviction used this engine while its heap was withdrawn.
     // Now every old reader is invalid and no new move may find it. Any
@@ -1231,6 +1238,13 @@ async unsafe fn quiesce(
     crate::amdgpu_navi48_interrupts::stop_for_reset()
         .await
         .map_err(boot::Error::Interrupts)?;
+    // amdgpu_device_ip_suspend_phase1, which every reset and suspend runs:
+    // GC clock gating released, then DF C-states disallowed, before the
+    // device goes down. The fresh owner gates GC again at its late init.
+    if let Some(boot) = retained.boot.as_mut() {
+        boot.set_gfx_clock_gating(false).await;
+        boot.disallow_df_cstate().await;
+    }
     Ok(Quiesced {
         retained,
         old_submitter,
@@ -1298,13 +1312,14 @@ async unsafe fn restart(
     let boot = retained.boot.as_mut().unwrap();
     let report = boot.run().await?;
     crate::amdgpu_navi48_dispatch::TABLE.lock().restart();
+    // The resumed/reset owner's late init gates GC again.
+    boot.set_gfx_clock_gating(true).await;
     // SAFETY: new retained IH/queues on the same exclusively owned GPU.
     unsafe { boot.start_interrupt_service() }.await?;
     // SAFETY: OWNER retains the new queues/GMC and the independent IH service.
     unsafe { boot.prove_queue_interrupts().await }.map_err(boot::Error::Queues)?;
     // SAFETY: GC12 proof drained; SDMA exclusively owns the same GMC test pages.
     unsafe { boot.prove_sdma_interrupts().await }.map_err(boot::Error::Sdma)?;
-    boot.configure_graphics_saving().await?;
     if SHADER_PROOF.load(Ordering::Acquire) {
         // SAFETY: new queues are drained and all test-page users stay under OWNER.
         unsafe { boot.prove_shaders().await }.map_err(boot::Error::Queues)?;
@@ -2499,15 +2514,17 @@ pub(crate) async fn read_metrics_with<T>(
     };
     publish(metrics)
 }
-/// The `pp_dpm_*` level list for one `PPCLK_e` domain, serialized by the
-/// SMU lock alone: never the platform owner, as [`read_metrics_with`].
-/// `DeviceGone` when no SMU is installed.
+/// The `pp_dpm_*` level list for one `PPCLK_e` domain and whether the
+/// clock is fine-grained (`SMU_DPM_TABLE_FINE_GRAINED`, which a mask write
+/// clamps to two levels), serialized by the SMU lock alone: never the
+/// platform owner, as [`read_metrics_with`]. `DeviceGone` when no SMU is
+/// installed.
 pub(crate) async fn dpm_levels(
     clock: u32,
-) -> Result<alloc::vec::Vec<u32>, crate::amdgpu_smu_navi48::Error> {
+) -> Result<(alloc::vec::Vec<u32>, bool), crate::amdgpu_smu_navi48::Error> {
     let mut slot = crate::amdgpu_smu_navi48::lock().await;
     match slot.as_mut() {
-        Some(smu) => smu.dpm_levels(clock).await.map(|(levels, _)| levels),
+        Some(smu) => smu.dpm_levels(clock).await,
         None => Err(crate::amdgpu_smu_navi48::Error::DeviceGone),
     }
 }
@@ -2564,20 +2581,23 @@ pub async fn set_power_cap(watts: u32) -> Result<(), boot::Error> {
     crate::amdgpu_navi48_power::applied_power_cap(watts);
     Ok(())
 }
-/// Linux `power_dpm_force_performance_level` restricted to GFXCLK soft
-/// limits. Display, memory and fabric clocks stay pinned by their owner.
-pub async fn set_gfx_level(level: crate::amdgpu_smu_navi48::GfxLevel) -> Result<(), boot::Error> {
-    apply_gfx_level(level, None).await
+/// Linux `power_dpm_force_performance_level`
+/// (`smu_v14_0_set_performance_level`): soft limits on every clock whose
+/// DPM runs. The display owner's hard minimums stay in force.
+pub async fn set_performance_level(
+    level: crate::amdgpu_dpm_level::ForcedLevel,
+) -> Result<(), boot::Error> {
+    apply_performance_level(level, None).await
 }
 /// A queued sysfs write belongs to exactly the owner that admitted it.
-pub(crate) async fn set_gfx_level_current(
-    level: crate::amdgpu_smu_navi48::GfxLevel,
+pub(crate) async fn set_performance_level_current(
+    level: crate::amdgpu_dpm_level::ForcedLevel,
     generation: u64,
 ) -> Result<(), boot::Error> {
-    apply_gfx_level(level, Some(generation)).await
+    apply_performance_level(level, Some(generation)).await
 }
-async fn apply_gfx_level(
-    level: crate::amdgpu_smu_navi48::GfxLevel,
+async fn apply_performance_level(
+    level: crate::amdgpu_dpm_level::ForcedLevel,
     generation: Option<u64>,
 ) -> Result<(), boot::Error> {
     let _rpm = crate::amdgpu_navi48_runtime_pm::access().await?;
@@ -2588,15 +2608,15 @@ async fn apply_gfx_level(
     owner
         .as_mut()
         .ok_or(boot::Error::Invalid)?
-        .set_gfx_level(level)
+        .set_performance_level(level)
         .await?;
-    crate::amdgpu_navi48_power::applied_level(level);
+    crate::amdgpu_navi48_power::publish_level(level);
     Ok(())
 }
 
 /// Pin one `PPCLK_e` domain's soft min/max, as a `pp_dpm_*` store asks.
-/// Bounds are MHz. The recorded GFXCLK level is untouched: a pin is
-/// per-domain, not a level change.
+/// Bounds are MHz. The recorded level is untouched: a pin is per-domain,
+/// not a level change.
 pub async fn set_soft_range(clock: u32, min_mhz: u32, max_mhz: u32) -> Result<(), boot::Error> {
     apply_soft_range(clock, min_mhz, max_mhz, None).await
 }
@@ -2660,14 +2680,6 @@ async fn prove_queue_interrupts() {
             let proved = unsafe { boot.prove_sdma_interrupts().await };
             // SDMA0 now runs jobs, so it can clear VRAM past the BAR.
             if proved.is_ok() {
-                if let Err(error) = boot.configure_graphics_saving().await {
-                    crate::amdgpu_navi48_interrupts::lose();
-                    let _ = core::fmt::Write::write_fmt(
-                        &mut narf_console::Writer,
-                        format_args!("amdgpu: rdna4 GFX ULV admission failed: {error:?}\n"),
-                    );
-                    return;
-                }
                 if SHADER_PROOF.load(Ordering::Acquire) {
                     // SAFETY: both interrupt proofs drained; OWNER retains every
                     // queue and test page before client/clear work can acquire it.
@@ -2823,7 +2835,11 @@ impl ClearState {
                 completed.wrapping_sub(c.fence.seq.load(Ordering::Acquire) as u32) as i32 >= 0
             })
             .count();
-        self.inflight.drain(..count).collect()
+        let landed: alloc::collections::VecDeque<Clear> = self.inflight.drain(..count).collect();
+        for c in &landed {
+            c.fence.landed.store(true, Ordering::Release);
+        }
+        landed
     }
     /// Forget the clears on the ring that SDMA0 completed by `completed`.
     fn retire(&mut self, completed: u32) {
@@ -2974,6 +2990,9 @@ struct ClearFence {
     seq: core::sync::atomic::AtomicU64,
     /// The device refused the job for good: nothing runs on it any more.
     gone: core::sync::atomic::AtomicBool,
+    /// The job was seen complete, which outlasts `progress`: that ends with
+    /// the device's generation.
+    landed: core::sync::atomic::AtomicBool,
 }
 impl core::fmt::Debug for ClearFence {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -2989,13 +3008,16 @@ impl ClearFence {
             progress,
             seq: core::sync::atomic::AtomicU64::new(u64::MAX),
             gone: core::sync::atomic::AtomicBool::new(false),
+            landed: core::sync::atomic::AtomicBool::new(false),
         }
     }
 }
 impl narf_filesystem::DrmFence for ClearFence {
+    /// Signalled for a job given up as well, so that its waiters go on;
+    /// `status` tells the two apart.
     fn is_signalled(&self) -> bool {
         use core::sync::atomic::Ordering;
-        if self.gone.load(Ordering::Acquire) {
+        if self.gone.load(Ordering::Acquire) || self.landed.load(Ordering::Acquire) {
             return true;
         }
         // A physical reset/test fence cannot prove a skipped clear ran.
@@ -3010,11 +3032,24 @@ impl narf_filesystem::DrmFence for ClearFence {
         seq != u64::MAX
             && (self.progress)().is_some_and(|done| done.wrapping_sub(seq as u32) as i32 >= 0)
     }
+    /// ENODEV for a job that was given up.
+    fn status(&self) -> i32 {
+        if self.gone.load(core::sync::atomic::Ordering::Acquire) {
+            return -19;
+        }
+        i32::from(self.is_signalled())
+    }
     fn wait(&self, timeout_ms: u64) -> bool {
         let deadline =
             narf_time::monotonic_ns().saturating_add(timeout_ms.saturating_mul(1_000_000));
+        // Iteration ceiling (#963): synchronous wait sleeping
+        // 50 us per iteration; only fires if the clock does
+        // not advance as modelled.
+        let ceiling = crate::fixture_deadline::ceiling_for_ms(timeout_ms, 50);
+        let mut iterations = 0u64;
         while !self.is_signalled() {
-            if narf_time::monotonic_ns() >= deadline {
+            iterations += 1;
+            if iterations >= ceiling || narf_time::monotonic_ns() >= deadline {
                 return false;
             }
             narf_scheduler::block_on_spin(narf_time::SleepUntil::new(
@@ -3070,6 +3105,17 @@ impl VramClearer {
     fn retire_completed(&self, completed: u32) {
         let retired = self.0.state.lock().take_completed(completed);
         drop(retired);
+    }
+    /// Under OWNER, before this generation ends: record the clears SDMA0
+    /// finished as complete, as nothing can show it afterwards. A blocked
+    /// ring's sequence proves nothing, so its clears stay in flight.
+    fn collect_finished(&self) {
+        if crate::amdgpu_navi48_interrupts::blocked() {
+            return;
+        }
+        if let Ok(completed) = self.live_progress() {
+            self.retire_completed(completed);
+        }
     }
     /// Run queued clears until none is left.
     async fn drain(self) {
@@ -3195,6 +3241,7 @@ impl crate::amdgpu_gem::VramClear for VramClearer {
         &self,
         address: u64,
         bytes: u64,
+        held: Arc<dyn Send + Sync>,
     ) -> Result<Arc<dyn narf_filesystem::DrmFence>, narf_filesystem::FsError> {
         if !clear_fits(address, bytes) {
             return Err(narf_filesystem::FsError::InvalidData);
@@ -3212,7 +3259,7 @@ impl crate::amdgpu_gem::VramClear for VramClearer {
             state.queued.push_back(Clear {
                 work: Work::Fill { address, bytes },
                 fence: fence.clone(),
-                _held: None,
+                _held: Some(held),
             });
             !core::mem::replace(&mut state.draining, true)
         };
@@ -9664,6 +9711,26 @@ mod tests {
         refused.gone.store(true, Ordering::Release);
         if early || before || !reached || vanished || !refused.is_signalled() {
             return TestResult::Fail("clear fence against SDMA0's sequence");
+        }
+        // A refused clear is an error, not a completion; one collected as
+        // complete stays so when the progress behind it is gone.
+        if refused.status() >= 0 || fence.status() != 0 {
+            return TestResult::Fail("status of a refused or pending clear");
+        }
+        let gone = Arc::new(ClearFence::new(Arc::new(|| None)));
+        gone.seq.store(1, Ordering::Release);
+        let mut state = ClearState::default();
+        state.inflight.push_back(Clear {
+            fence: gone.clone(),
+            ..fill()
+        });
+        if gone.is_signalled()
+            || !state.take_completed(0).is_empty()
+            || gone.is_signalled()
+            || state.take_completed(1).len() != 1
+            || gone.status() != 1
+        {
+            return TestResult::Fail("a collected clear did not stay complete");
         }
         TestResult::Pass
     }

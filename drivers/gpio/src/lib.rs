@@ -13,12 +13,13 @@
 //!   enable / level / polarity all in that single dword. The whole
 //!   block shares one GSI; the ISR scans pin status registers and
 //!   dispatches.
-//! - `intel_pch` — Intel PCH GPIO Stage-0 scaffold (Tiger Lake +
-//!   Alder Lake + Raptor Lake + Meteor Lake). Discovery only:
-//!   decodes `_CRS` `Memory32Fixed` per community, reads `REVID` /
-//!   `PADBAR`, registers the controller into the shared registry
-//!   so i2c-hid-bind can resolve a `GpioInt::resource_source`
-//!   referring to a PCH GPIO block. Pin programming is Stage-1.
+//! - `intel_pinctrl` — Intel PCH GPIO for the SoCs Linux has pinctrl
+//!   tables for (`intel_pinctrl_tables`, Sunrisepoint through Meteor
+//!   Lake): one controller per ACPI device, named by its path, with
+//!   pins in the ACPI GPIO number space, so `_AEI`, `GpioInt` and GPIO
+//!   OpRegions reach the right pads.
+//! - `intel_pch` — the older per-community Intel driver, kept for the
+//!   Intel HIDs without a table (registered as `<path>.C<n>`).
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -30,8 +31,12 @@ pub mod acpi_events;
 pub mod acpi_opregion;
 pub mod amd_fch;
 pub mod bcm2835;
+pub mod bitbang;
 pub mod chardev;
+pub mod gpiochip_dev;
 pub mod intel_pch;
+pub mod intel_pinctrl;
+pub mod intel_pinctrl_tables;
 pub mod registry;
 
 use alloc::vec::Vec;
@@ -80,6 +85,9 @@ pub enum GpioError {
     AlreadyRegistered,
     /// Hardware register read returned an impossible value.
     BadHardware,
+    /// The controller cannot do this at all (e.g. no interrupt
+    /// support on the device, direction not programmable).
+    Unsupported,
 }
 
 /// One GPIO controller. Methods take `&self` because each controller
@@ -101,6 +109,14 @@ pub trait GpioController: Send + Sync + core::fmt::Debug {
     /// Drive `pin` to `value`. Returns `WrongDirection` if the pin
     /// is currently configured as input.
     fn set_pin(&self, pin: u16, value: bool) -> Result<(), GpioError>;
+
+    /// Programme `pin`'s direction explicitly (Linux
+    /// `direction_input` / `direction_output`). Controllers whose
+    /// direction is fixed by firmware/ACPI keep the default refusal;
+    /// virtio-gpio overrides it with the wire request.
+    fn set_direction(&self, _pin: u16, _direction: GpioDirection) -> Result<(), GpioError> {
+        Err(GpioError::Unsupported)
+    }
 
     /// Configure `pin` as an interrupt input with the given pull
     /// configuration + trigger / polarity, then install `handler`.
@@ -185,6 +201,10 @@ pub fn register_initcalls() {
     // GeneralPurposeIo OpRegions (Linux `acpi_gpiochip_request_regions`):
     // installed once the controllers above have registered, so AML that
     // drives a GPIO line from `_PS0` / `_RST` reaches the hardware.
+    narf_init::register(Stage::Device, "gpiochip-devfs", || {
+        gpiochip_dev::init();
+        InitResult::Ok
+    });
     narf_init::register(Stage::Device, "acpi-gpio-opregion", || {
         acpi_opregion::install();
         InitResult::Ok

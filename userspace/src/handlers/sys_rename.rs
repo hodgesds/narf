@@ -35,38 +35,40 @@ pub(crate) fn sys_rename(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(ENOENT));
         return;
     }
+    rename_at(ctx, (-100, &old_path), (-100, &new_path), 0);
+}
+
+/// Shared by `rename`, `renameat` and `renameat2` (which has validated `flags`
+/// already): two names, each with its dirfd. As in `do_renameat2` the walk of the
+/// old one is done, down to its parent, before that of the new one starts.
+pub(crate) fn rename_at(
+    ctx: &mut dyn TrapContext,
+    (old_dirfd, old_raw): (i64, &str),
+    (new_dirfd, new_raw): (i64, &str),
+    flags: u32,
+) {
     let task = current_task_id();
-    let old_last = LastComponent::of(&old_path);
-    let new_last = LastComponent::of(&new_path);
-    let old_path = resolve_from_pin(task, &old_path);
-    let new_path = resolve_from_pin(task, &new_path);
-    rename_absolute(ctx, &old_path, &new_path, old_last, new_last, 0);
+    let old_last = LastComponent::of(old_raw);
+    let new_last = LastComponent::of(new_raw);
+    let walked = walk_path_at(task, old_dirfd, old_raw).and_then(|old_path| {
+        parentat_dir(&old_path, old_last)?;
+        let new_path = walk_path_at(task, new_dirfd, new_raw)?;
+        Ok((old_path, new_path))
+    });
+    let (old_path, new_path) = match walked {
+        Ok(paths) => paths,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
+    let ret = rename_impl(&old_path, &new_path, old_last, new_last, flags);
+    ctx.set_return(SyscallReturn::ok(ret as u64));
 }
 
 /// `RENAME_NOREPLACE` / `RENAME_EXCHANGE` (include/uapi/linux/fs.h).
 const RENAME_NOREPLACE: u32 = 1;
 const RENAME_EXCHANGE: u32 = 2;
-
-/// Rename with both paths ALREADY resolved to absolute.
-///
-/// Shared by `rename`, `renameat` and `renameat2` (which has validated
-/// `flags` already). `old_last` / `new_last` describe the caller's RAW last
-/// components, which the normalised paths no longer show.
-///
-/// `sys_renameat` previously proxied to `sys_rename` by handing over the raw
-/// user pointers, which forced the paths through `resolve_cwd_path` and
-/// silently discarded the dirfds — see `smoke_abi_fsx_renameat_honours_dirfd`.
-pub(crate) fn rename_absolute(
-    ctx: &mut dyn TrapContext,
-    old_path: &str,
-    new_path: &str,
-    old_last: LastComponent,
-    new_last: LastComponent,
-    flags: u32,
-) {
-    let ret = rename_impl(old_path, new_path, old_last, new_last, flags);
-    ctx.set_return(SyscallReturn::ok(ret as u64));
-}
 
 /// `fs/namei.c::do_renameat2` + `vfs_rename`, in their order. Returns 0 or a
 /// negative errno.
@@ -100,18 +102,20 @@ pub(crate) fn rename_absolute(
 /// `DirOps::rename` under 10% of the syscall's cycles. The probe keeps
 /// `do_renameat2`'s check ORDER (documented above `rename_impl`) while
 /// sourcing kind/owner/flags and the backend call from one resolution.
-struct RenameSide {
-    parent: alloc::sync::Arc<dyn narf_filesystem::DirOps>,
-    leaf: alloc::string::String,
+pub(super) struct RenameSide {
+    pub(super) parent: alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    pub(super) leaf: alloc::string::String,
     /// File-shaped child (regular file, symlink, device node, or a
     /// synthetic FS's directory-typed marker), when the leaf has one.
     node: Option<alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
     /// Directory-shaped child.
     subdir: Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>>,
+    /// Why the lookup of the leaf failed, when that does not say it is free.
+    failed: Option<narf_filesystem::FsError>,
 }
 
 impl RenameSide {
-    fn exists(&self) -> bool {
+    pub(super) fn exists(&self) -> bool {
         self.node.is_some() || self.subdir.is_some()
     }
     fn is_dir(&self) -> bool {
@@ -119,6 +123,16 @@ impl RenameSide {
             || self.node.as_ref().is_some_and(|n| {
                 n.stat().mode.file_type == narf_filesystem::FileType::Dir
             })
+    }
+    /// This side for Landlock; `path` is what it was probed at.
+    pub(super) fn name<'a>(&'a self, path: &'a str) -> crate::landlock::Name<'a> {
+        use crate::landlock::Found;
+        let dir = self.subdir.as_ref().map(|dir| Found::Dir(&**dir));
+        crate::landlock::Name {
+            path,
+            parent: &*self.parent,
+            found: dir.or_else(|| self.node.as_ref().map(|node| Found::File(&**node))),
+        }
     }
     /// `entry_owner`'s answer from the already-probed child: file-shaped
     /// owners first, then the directory's.
@@ -134,21 +148,32 @@ impl RenameSide {
 /// parent walk failed (missing component or a non-directory on the way);
 /// the caller classifies that with `path_lookup_errno` exactly as
 /// `parentat_dir` did.
-fn probe_rename_side(path: &str) -> Option<RenameSide> {
+pub(super) fn probe_rename_side(path: &str) -> Option<RenameSide> {
     current_resolve_parent_absolute(path, |_fs, parent, leaf| {
         // Sync lookup first (memfs and the synthetic FSes answer it);
         // the async form covers block-backed filesystems whose sync
         // lookup is stubbed. Mirrors `entry_owner`'s probe order.
+        let mut failed = None;
+        // `may_lookup`: a parent that may not be searched is asked nothing.
+        if !parent.admits_caller() {
+            return RenameSide {
+                leaf: alloc::string::String::from(leaf),
+                parent,
+                node: None,
+                subdir: None,
+                failed: Some(narf_filesystem::FsError::PermissionDenied),
+            };
+        }
         let node = parent
             .lookup(leaf)
-            .or_else(|| poll_blocking(parent.lookup_async(leaf)).and_then(|r| r.ok()));
+            .or_else(|| probed(poll_blocking(parent.lookup_async(leaf)), &mut failed));
         let node_is_dir_marker = node.as_ref().is_some_and(|n| {
             n.stat().mode.file_type == narf_filesystem::FileType::Dir
         });
         let subdir = if node.is_none() || node_is_dir_marker {
             parent
                 .lookup_dir(leaf)
-                .or_else(|| poll_blocking(parent.lookup_dir_async(leaf)).and_then(|r| r.ok()))
+                .or_else(|| probed(poll_blocking(parent.lookup_dir_async(leaf)), &mut failed))
         } else {
             None
         };
@@ -157,8 +182,26 @@ fn probe_rename_side(path: &str) -> Option<RenameSide> {
             parent,
             node,
             subdir,
+            failed,
         }
     })
+}
+
+/// What a lookup found; an error that says nothing about the name goes to
+/// `failed`.
+fn probed<T>(
+    result: Option<Result<T, narf_filesystem::FsError>>,
+    failed: &mut Option<narf_filesystem::FsError>,
+) -> Option<T> {
+    match result? {
+        Ok(found) => Some(found),
+        Err(error) => {
+            if error.stops_lookup() {
+                *failed = Some(error);
+            }
+            None
+        }
+    }
 }
 
 /// `filename_parentat` for one rename side: the parent directory's PATH
@@ -188,6 +231,7 @@ fn rename_walk_parent(
         _ => {
             let dir = parent_of_abs(path);
             match probe_rename_side(path) {
+                Some(side) if !side.parent.admits_caller() => Err(-EACCES),
                 Some(side) => Ok((alloc::string::String::from(dir), Some(side))),
                 None => Err(-path_lookup_errno(&alloc::format!("{dir}/."), None)),
             }
@@ -209,15 +253,14 @@ fn rename_side_kind(path: &str, side: &RenameSide) -> Option<bool> {
     None
 }
 
-/// `path_inode_flags` from the probe. A symlink's flags come from its
-/// TARGET (the file resolver follows the final link) and a directory
-/// answered through the file-shaped resolver — both keep the original
-/// helper; the overwhelmingly common regular-file leaf answers from the
-/// probed node directly.
+/// `path_inode_flags` from the probe. A symlink and a directory are asked
+/// through the file-shaped resolver, which finds the link itself for a path
+/// whose walk is checked; the overwhelmingly common regular-file leaf answers
+/// from the probed node directly.
 fn rename_side_inode_flags(path: &str, side: &RenameSide) -> u32 {
     match &side.node {
         Some(node) if node.stat().mode.file_type != narf_filesystem::FileType::Symlink => {
-            node.inode_flags()
+            may_delete_flags(node.as_ref())
         }
         Some(_) => path_inode_flags(path),
         None if side.subdir.is_some() => path_inode_flags(path),
@@ -242,7 +285,15 @@ fn rename_impl(
         Ok(walked) => walked,
         Err(errno) => return errno,
     };
-    if current_mount_id_at(&old_dir) != current_mount_id_at(&new_dir) {
+    // The directory that a name is in is on the mount its walk ended on.
+    let mount_of = |path: &str, last: LastComponent, dir: &str| {
+        if last.is_norm() {
+            current_parent_mount_id_at(path)
+        } else {
+            current_mount_id_at(dir)
+        }
+    };
+    if mount_of(old_path, old_last, &old_dir) != mount_of(new_path, new_last, &new_dir) {
         return -EXDEV;
     }
     // `.`, `..` or `/` as either last component. Lexical normalisation used
@@ -264,9 +315,20 @@ fn rename_impl(
     if let Err(errno) = mnt_want_write(old_path).and_then(|()| mnt_want_write(new_path)) {
         return errno;
     }
+    // `do_renameat2`: `lookup_one_qstr_excl`'s ERR_PTR, for the old name and,
+    // where there is one, the new.
+    let failure = |side: &RenameSide| {
+        (side.failed.filter(|_| !side.exists())).map(|error| rename_errno(error) as i64)
+    };
+    if let Some(errno) = failure(&old_side) {
+        return errno;
+    }
     let Some(old_is_dir) = rename_side_kind(old_path, &old_side) else {
         return -ENOENT;
     };
+    if let Some(errno) = failure(&new_side) {
+        return errno;
+    }
     let new_kind = rename_side_kind(new_path, &new_side);
     if noreplace && new_kind.is_some() {
         return -EEXIST;
@@ -285,10 +347,6 @@ fn rename_impl(
     if exchange && new_kind == Some(false) && new_last == LastComponent::NormSlash {
         return -ENOTDIR;
     }
-    if old_path == new_path {
-        // `vfs_rename`: `if (source == target) return 0;`
-        return 0;
-    }
     // `lock_rename`'s trap: moving a directory under itself is EINVAL, and
     // a destination that is an ancestor of the source is (necessarily) a
     // non-empty directory. Nothing checked either for a cross-directory
@@ -299,12 +357,26 @@ fn rename_impl(
     if new_kind == Some(true) && path_is_strictly_under(old_path, new_path) {
         return if exchange { -EINVAL } else { -ENOTEMPTY };
     }
+    let task = current_task_id();
+    // `security_path_rename`, before `vfs_rename`.
+    let action = if exchange {
+        crate::landlock::Refer::Exchange
+    } else {
+        crate::landlock::Refer::Rename
+    };
+    let (old_name, new_name) = (old_side.name(old_path), new_side.name(new_path));
+    if let Err(errno) = crate::landlock::path_refer(task, old_name, new_name, action) {
+        return -errno;
+    }
+    if old_path == new_path {
+        // `vfs_rename`: `if (source == target) return 0;`
+        return 0;
+    }
     // `vfs_rename` -> `may_delete(old_dir, old)`, then `may_delete(new_dir,
     // new)` for a destination that exists or `may_create(new_dir)` for one
     // that does not: write+exec on each directory, plus the sticky rule for
     // each victim — moving ANOTHER user's file out of /tmp is exactly what
     // S_ISVTX forbids.
-    let task = current_task_id();
     for (side, must_exist) in [(&old_side, true), (&new_side, new_kind.is_some())] {
         let verdict = match side.owner() {
             Some((uid, gid)) => may_delete_in(&*side.parent, uid, gid, task),
@@ -338,10 +410,16 @@ fn rename_impl(
     if current_path_is_mount_root(old_path) || current_path_is_mount_root(new_path) {
         return -EBUSY;
     }
+    // LINUX-GAP: there, what is mounted below a directory goes along with it.
+    // Here a mount keeps its path, so a directory with something locked in
+    // place below it keeps its name.
+    if current_locks_below(old_path) || current_locks_below(new_path) {
+        return -EBUSY;
+    }
 
     if exchange {
         // The parents are already in hand (same-mount was established by
-        // the EXDEV check above, which is all `resolve_two_parents` added).
+        // the EXDEV check above).
         let outcome = poll_blocking(old_side.parent.rename_to(
             &old_side.leaf,
             &*new_side.parent,
@@ -372,7 +450,11 @@ fn rename_impl(
 
     // Both paths must split into the same parent directory for
     // `DirOps::rename`; a differing parent goes through `cross_dir_rename`.
-    // RENAME_NOREPLACE was decided above, so from here it is a plain rename.
+    // RENAME_NOREPLACE was checked above with nothing locked, so a name
+    // created since would be replaced: the flag goes to the backend, which
+    // decides it again under its own lock (`do_renameat2` checks the new
+    // dentry with both parents locked). A backend without flags keeps the
+    // unlocked answer.
     if parent_of_abs(old_path) != parent_of_abs(new_path) {
         // Different parent directories. That is only EXDEV when the two
         // parents are on different MOUNTS — within one filesystem Linux
@@ -382,17 +464,31 @@ fn rename_impl(
         // file lands in a different directory a blanket EXDEV surfaces to
         // the user as "Invalid cross-device link" / "Disk full?" and the
         // config or cache is never written.
-        let ret = cross_dir_rename(old_path, new_path) as i64;
+        let ret = cross_dir_rename(old_path, &old_side, new_path, &new_side, noreplace);
         if ret == 0 {
             crate::fd::names::renamed(
                 &open_file_name(old_path),
                 &open_file_name(new_path),
                 old_is_dir,
+                &new_side.parent,
             );
         }
         return ret;
     }
-    let outcome = poll_blocking(old_side.parent.rename(&old_side.leaf, &new_side.leaf));
+    let plain = || poll_blocking(old_side.parent.rename(&old_side.leaf, &new_side.leaf));
+    let outcome = if noreplace {
+        match poll_blocking(old_side.parent.rename_to(
+            &old_side.leaf,
+            &*new_side.parent,
+            &new_side.leaf,
+            RENAME_NOREPLACE,
+        )) {
+            Some(Err(narf_filesystem::FsError::Unsupported)) => plain(),
+            outcome => outcome,
+        }
+    } else {
+        plain()
+    };
     match outcome {
         Some(Ok(())) => {
             // `IS_DIRSYNC(dir)`: the move commits before returning.
@@ -408,6 +504,7 @@ fn rename_impl(
                 &open_file_name(old_path),
                 &open_file_name(new_path),
                 old_is_dir,
+                &new_side.parent,
             );
             0
         }
@@ -418,6 +515,13 @@ fn rename_impl(
         // implement is EINVAL, while a flagless one is `vfs_rename`'s
         // `if (!old_dir->i_op->rename) return -EPERM;`.
         Some(Err(narf_filesystem::FsError::Unsupported)) if flags != 0 => -EINVAL,
+        // The backend's RENAME_NOREPLACE refusal: memfs, overlayfs and FUSE
+        // report it as `Busy`, the disk filesystems as `AlreadyExists`.
+        Some(Err(narf_filesystem::FsError::Busy | narf_filesystem::FsError::AlreadyExists))
+            if noreplace =>
+        {
+            -EEXIST
+        }
         Some(Err(e)) => rename_errno(e) as i64,
         // The backend never completed the future — treat as the source
         // having vanished, as the old parent-re-resolution path did.

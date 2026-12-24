@@ -437,7 +437,12 @@ fn smoke_media_gt_sched_engines_prime_probe_publish_and_stop() -> TestResult {
     let (_, fence) = guc
         .submit_user(now + 1, context.clone(), UserBatch(batch), None)
         .unwrap();
-    let (now, _) = media_until(&mut guc, &w, &mut hw, now + 2, |_| fence.result().is_some());
+    // The fence signals at the breadcrumb; the context retires (and its
+    // busy gate clears) only after disable, deregistration and the retire
+    // invalidation.
+    let (now, _) = media_until(&mut guc, &w, &mut hw, now + 2, |_| {
+        fence.result().is_some() && !context.busy()
+    });
     assert_eq!(fence.result(), Some(Ok(())));
     assert_eq!(result.verify(), Ok(()));
     assert_eq!(context.check_epoch(publication.epoch), Ok(()));

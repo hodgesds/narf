@@ -36,7 +36,13 @@ re-arm never cancels an imminent interrupt. `apic::start_timer(vector,
 initial_count)` starts the TMICT one-shot with a software tick every
 `initial_count` divide-16 ticks; only a timer that failed calibration falls back
 to the hardware periodic InitialCount mode. `apic::local_timer_mode(cpu)`
-reports `Stopped | Periodic | TscDeadline | Oneshot`.
+reports `Stopped | Periodic | TscDeadline | Oneshot`. LAPIC bring-up
+(`init_bsp`/`init_ap`, x2APIC and xAPIC alike) parks inherited state
+before anything unmasks: every LVT entry not routed at bring-up
+(CMCI/Thermal/PMC/LINT0/LINT1, timer until armed) is masked and TPR is
+cleared, so a kexec source kernel's (Linux's or an earlier NARF's) LVT
+vectors cannot deliver into this kernel (#4268); owners reprogram their
+entry whole when they route it.
 
 Both one-shot modes implement local tickless idle through
 `ClockEvent::set_idle_tick`. Periodic, hrtimer and scheduler budget deadlines
@@ -218,7 +224,10 @@ pub fn install_tlb_shootdown_bridge();
 #[cfg(target_arch = "x86_64")]
 pub fn install_resched_ipi(); // notification-only; no queue work in hard IRQ
 pub fn rcu_expedite_ipi();     // expedited-RCU request -> resched_current()
+pub fn interrupt_self() -> bool; // resched IPI/SGI to this CPU, pending on return; call with IRQs off
 
+/// `pages` 4 KiB pages from `va`. No address is special, 0 included; only a
+/// range of no pages sends nothing.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn ipi::shoot_range_mask(
     va: u64,
@@ -478,7 +487,8 @@ own device, quiesces it and returns `Handled`, or returns `None`, which the
 dispatcher's `note_interrupt` judges. `free_irq(name, cookie)` removes it and
 synchronizes (the last one masks the line); the last `SharedLine` dropped
 frees the vector. `oneshot::Line` claims its source exclusively in the same
-registry.
+registry; `shared_intx::is_exclusive(source)` tells such a claim from a route
+outside the registry.
 
 `of_irq::pci_intx(blob, domain, bus, devfn, pin) -> Option<OfIrq>` is
 Linux `of_irq_parse_pci` for a root-bus function (the caller swizzles a
@@ -696,6 +706,15 @@ the enclosing snapshot; the explicit-context dispatch wrappers establish their
 own scope. Outside all scopes the PC is zero and user state is absent. Generic
 soft masking still suppresses registered handlers, wakers and fire counts;
 local clockevent service remains independent of that mask.
+
+
+aarch64 ACPI GIC probe (#3222): `aarch64::gic::probe_acpi` installs
+the MADT-described GIC (GICD version/base, GICR range or boot-GICC
+frame on v3, boot-GICC CPU interface on v2) when discovery
+published a usable controller; `None` leaves the devicetree
+`probe` as the wholesale fallback. `aarch64::timer_ppi()` is the
+live generic-timer PPI — GTDT-described on ACPI boots via
+`set_timer_ppi_from_gtdt`, else the architectural 30.
 
 ## 4. Invariants & safety properties
 

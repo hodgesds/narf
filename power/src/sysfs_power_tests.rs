@@ -530,3 +530,186 @@ fn smoke_sysfs_power_suspend_stats_formats() -> TestResult {
     }
 }
 kernel_test_in!("power/sysfs_power", smoke_sysfs_power_suspend_stats_formats);
+
+/// `pm_test` / `pm_print_times` / `pm_debug_messages`
+/// (`kernel/power/main.c`, `CONFIG_PM_DEBUG`): bracketed levels,
+/// EINVAL for unoffered labels (incl. Linux's `processors`,
+/// which NARF has no phase for yet), 0/1 switches.
+fn smoke_sysfs_power_pm_debug_knobs() -> TestResult {
+    crate::pm_debug::__reset_for_test();
+    let power = fresh_power();
+    let r = (|| {
+        if power.attr_show("pm_test").as_deref() != Some("[none] freezer devices platform core\n") {
+            return Err("pm_test must list offered levels with [none] current");
+        }
+        if power.attr_store("pm_test", b"devices\n") != Some(Ok(()))
+            || power.attr_show("pm_test").as_deref()
+                != Some("none freezer [devices] platform core\n")
+            || crate::pm_debug::test_level() != crate::pm_debug::PmTestLevel::Devices
+        {
+            return Err("pm_test=devices must select the devices level");
+        }
+        // The phase plan (#4086): levels are cumulative in Linux
+        // order, `processors` sits between platform and core in
+        // the plan but is not offered until the CPU-disable
+        // phase exists.
+        {
+            use crate::pm_debug::{PmPhases, PmTestLevel};
+            if PmTestLevel::parse(b"processors").is_some()
+                || PmTestLevel::Processors.offered()
+                || !PmTestLevel::Core.offered()
+            {
+                return Err("processors must be planned but unoffered");
+            }
+            let platform = PmTestLevel::Platform.phases_before_abort();
+            let processors = PmTestLevel::Processors.phases_before_abort();
+            let core = PmTestLevel::Core.phases_before_abort();
+            if platform.contains(PmPhases::PROCESSORS)
+                || !processors.contains(PmPhases::PLATFORM)
+                || !processors.contains(PmPhases::PROCESSORS)
+                || processors.contains(PmPhases::SYSCORE)
+                || !core.contains(PmPhases::PROCESSORS)
+                || !core.contains(PmPhases::SYSCORE)
+                || PmTestLevel::None.phases_before_abort() != PmPhases::NONE
+            {
+                return Err("pm_test phase plan is not cumulative in Linux order");
+            }
+        }
+        for bad in [&b"processors"[..], b"bogus", b"devices ", b""] {
+            if power.attr_store("pm_test", bad) != Some(Err(FsError::InvalidData)) {
+                return Err("an unoffered pm_test level must be EINVAL");
+            }
+        }
+        for file in [
+            "pm_print_times",
+            "pm_debug_messages",
+            "pm_trace",
+            "pm_trace_dev_match",
+        ] {
+            if power.attr_show(file).as_deref() != Some("0\n")
+                || power.attr_store(file, b"1\n") != Some(Ok(()))
+                || power.attr_show(file).as_deref() != Some("1\n")
+                || power.attr_store(file, b"2") != Some(Err(FsError::InvalidData))
+            {
+                return Err("pm debug switches must be 0/1");
+            }
+        }
+        if !crate::pm_debug::print_times()
+            || !crate::pm_debug::debug_messages()
+            || !crate::pm_debug::trace()
+            || !crate::pm_debug::trace_dev_match()
+        {
+            return Err("the writes must reach the switches");
+        }
+        Ok(())
+    })();
+    crate::pm_debug::__reset_for_test();
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("power/sysfs_power", smoke_sysfs_power_pm_debug_knobs);
+
+/// `pm_test=devices`: suspend suspends devices, waits, resumes them
+/// and reports success instead of `NotImplemented`; `pm_print_times`
+/// times the callbacks. `pm_test=platform` likewise, past the
+/// framebuffer blank.
+fn smoke_pm_test_devices_and_platform_abort() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use narf_capabilities::{Cap, Invoke};
+    static SUSPENDS: AtomicU32 = AtomicU32::new(0);
+    static RESUMES: AtomicU32 = AtomicU32::new(0);
+    fn on_suspend() -> Result<(), crate::device_pm::DeviceSuspendError> {
+        SUSPENDS.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn on_resume() -> Result<(), crate::device_pm::DeviceSuspendError> {
+        RESUMES.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    let _registry = crate::device_pm::__test_isolate_registry();
+    crate::suspend::__test_reset();
+    crate::pm_debug::__reset_for_test();
+    crate::pm_debug::__test_set_delay_ms(0);
+    crate::device_pm::register_device_pm("pm-test-dev", on_suspend, on_resume);
+    let cap: Cap<crate::Power, Invoke> = Cap::bootstrap();
+    let r = (|| {
+        crate::pm_debug::set_test_level(crate::pm_debug::PmTestLevel::Devices);
+        crate::pm_debug::set_print_times(true);
+        if crate::suspend::suspend(&cap) != Ok(()) {
+            return Err("pm_test=devices suspend must report success");
+        }
+        if SUSPENDS.load(Ordering::SeqCst) != 1 || RESUMES.load(Ordering::SeqCst) != 1 {
+            return Err("pm_test=devices must suspend then resume devices");
+        }
+        if crate::suspend::current_phase() != crate::suspend::SuspendPhase::Idle {
+            return Err("phase must return to Idle after pm_test");
+        }
+        if crate::pm_debug::__test_times_printed() == 0 {
+            return Err("pm_print_times must time device callbacks");
+        }
+        crate::pm_debug::set_test_level(crate::pm_debug::PmTestLevel::Platform);
+        if crate::suspend::suspend(&cap) != Ok(())
+            || SUSPENDS.load(Ordering::SeqCst) != 2
+            || RESUMES.load(Ordering::SeqCst) != 2
+        {
+            return Err("pm_test=platform must suspend, prepare, resume, succeed");
+        }
+        // Back to none: the unarmed core refuses again.
+        crate::pm_debug::set_test_level(crate::pm_debug::PmTestLevel::None);
+        if crate::suspend::suspend(&cap) != Err(crate::suspend::SuspendError::NotImplemented) {
+            return Err("pm_test=none must restore normal suspend");
+        }
+        Ok(())
+    })();
+    crate::pm_debug::__reset_for_test();
+    crate::suspend::__test_reset();
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "power/sysfs_power",
+    smoke_pm_test_devices_and_platform_abort
+);
+
+fn smoke_autosleep_wakelock_registry() -> TestResult {
+    use crate::autosleep::{self, Autosleep};
+    // Pure decision: state + no locks + settled wakeup count.
+    if autosleep::should_suspend(Autosleep::Off, 0, true)
+        || autosleep::should_suspend(Autosleep::Mem, 1, true)
+        || autosleep::should_suspend(Autosleep::Mem, 0, false)
+        || !autosleep::should_suspend(Autosleep::Mem, 0, true)
+        || Autosleep::parse("standby").is_some()
+    {
+        return TestResult::Fail("autosleep decision");
+    }
+    // Registry: acquire/list/refresh/unlock, unknown unlock and
+    // bad names refused. Unique name: the registry is global.
+    let name = "smoke-autosleep-lock";
+    let _ = autosleep::wake_unlock(name);
+    if autosleep::wake_lock(name, None).is_err()
+        || !autosleep::active_locks().iter().any(|n| n == name)
+        || autosleep::wake_lock(name, Some(60_000)).is_err()
+        || autosleep::active_locks()
+            .iter()
+            .filter(|n| *n == name)
+            .count()
+            != 1
+        || autosleep::wake_lock("bad name", None).is_ok()
+        || autosleep::wake_unlock("smoke-no-such-lock").is_ok()
+        || autosleep::wake_unlock(name).is_err()
+        || autosleep::active_locks().iter().any(|n| n == name)
+    {
+        return TestResult::Fail("wake lock registry");
+    }
+    // Default state is off and setting off is always accepted
+    // (never set a real state here: it would attempt a suspend).
+    if autosleep::set_state(Autosleep::Off).is_err() || autosleep::state() != Autosleep::Off {
+        return TestResult::Fail("autosleep default off");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/sysfs_power", smoke_autosleep_wakelock_registry);

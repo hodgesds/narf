@@ -49,6 +49,10 @@ pub enum IoremapError {
     BadAlign,
     /// An overlapping mapping requests different memory attributes.
     AttributeConflict,
+    /// A RAM-class window was asked to map with device attributes
+    /// (or a device window write-back over RAM): refused so the
+    /// alias cannot change RAM's memory type (#4016).
+    SystemRam,
     /// An identical mapping is currently installing or tearing down.
     Busy,
     Exhausted,
@@ -225,4 +229,24 @@ pub unsafe fn iounmap(m: IoMapping) {
         len: m.len,
     });
     drop(reservation);
+}
+
+/// Map a claimed [`crate::ioremap_cap::MmioWindow`] (#4016): the
+/// capability form of [`ioremap`]. A RAM-class window may only map
+/// write-back; a device window was verified disjoint from System RAM
+/// at claim time.
+///
+/// # Safety
+/// Same exclusivity contract as the claim that minted `window`, held
+/// for the mapping's lifetime.
+pub unsafe fn ioremap_window(
+    window: &crate::ioremap_cap::MmioWindow,
+    attrs: MmioAttrs,
+) -> Result<IoMapping, IoremapError> {
+    if window.class() == crate::ioremap_cap::MmioWindowClass::Ram && attrs != MmioAttrs::WriteBack {
+        return Err(IoremapError::SystemRam);
+    }
+    // SAFETY: forwarded claim contract; the class/attrs check above
+    // keeps RAM aliases write-back.
+    unsafe { ioremap(window.phys(), window.len(), attrs) }
 }

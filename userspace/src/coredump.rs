@@ -16,7 +16,7 @@ use core::{
     task::{Context, Poll},
 };
 use narf_filesystem::{FileOps, FsError};
-use narf_memory::PhysAddr;
+use narf_memory::AddressSpace;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
@@ -849,8 +849,9 @@ mod filter {
     pub(super) const ELF_HEADERS: u32 = 1 << 4;
 }
 
-/// Bytes of `r` written to the core, by `/proc/<pid>/coredump_filter`: Linux
-/// `vma_dump_size`. What is left out keeps its PT_LOAD, with `p_filesz = 0`.
+/// Bytes of `space`'s mapping `r` written to the core, by
+/// `/proc/<pid>/coredump_filter`: Linux `vma_dump_size`. What is left out keeps
+/// its PT_LOAD, with `p_filesz = 0`.
 ///
 /// Nothing is dumped of `VM_IO`/`VM_PFNMAP` mappings. Here those are the device
 /// mappings a region marks with a non-write-back memory type (DRM GEM VRAM BAR
@@ -860,7 +861,7 @@ mod filter {
 /// LINUX-GAP: a region does not say whether a file mapping was written to
 /// (`vma->anon_vma`) nor whether its file still has a name. A writable private
 /// one counts as written, and shared memory as unnamed.
-fn dump_len(r: &narf_memory::address_space::Region, filters: u32) -> u64 {
+fn dump_len(space: &AddressSpace, r: &narf_memory::address_space::Region, filters: u32) -> u64 {
     use narf_memory::address_space::RegionPerms;
     let device = narf_memory::memtype::region_may_request(r.perms)
         && r.perms.memory_type() != narf_memory::MemoryType::WriteBack;
@@ -902,9 +903,7 @@ fn dump_len(r: &narf_memory::address_space::Region, filters: u32) -> u64 {
         && !has(RegionPerms::SHARED)
         && has(RegionPerms::FILE_DEMAND)
         && has(RegionPerms::READ)
-        && r.phys
-            .get(0)
-            .is_some_and(|phys| starts_with_elf_magic(*phys));
+        && starts_with_elf_magic(space, r.base.as_u64());
     if headers {
         4096
     } else {
@@ -918,6 +917,7 @@ fn dump_len(r: &narf_memory::address_space::Region, filters: u32) -> u64 {
 /// perf rings, private PFN mappings), in address order. Such a mapping is
 /// one region (splits refused or not merged), so overlap is enough.
 fn vma_dump_size(
+    space: &AddressSpace,
     r: &narf_memory::address_space::Region,
     filters: u32,
     dont_dump: &[(u64, u64)],
@@ -930,18 +930,13 @@ fn vma_dump_size(
     {
         return 0;
     }
-    dump_len(r, filters)
+    dump_len(space, r, filters)
 }
 
 /// `dump_vma_snapshot`'s look for `ELFMAG` at the start of a mapping.
-fn starts_with_elf_magic(page: PhysAddr) -> bool {
-    if page.raw() == 0 || !narf_memory::frame::is_system_ram(page) {
-        return false;
-    }
-    // SAFETY: a System RAM frame of the dying task's address space, which its
-    // region keeps, read through the kernel's direct map.
-    let start = unsafe { page.kernel_ptr::<[u8; 4]>().read() };
-    start == *b"\x7fELF"
+fn starts_with_elf_magic(space: &AddressSpace, start: u64) -> bool {
+    let mut magic = [0u8; 4];
+    space.read_dump_page(start, &mut magic) && magic == *b"\x7fELF"
 }
 
 /// Where `kernel.core_pattern` sends a dump (`fs/coredump.c` `core_type`).
@@ -1144,13 +1139,31 @@ fn dump_create(
 ) -> Option<Arc<dyn FileOps>> {
     let parent = parent.clone();
     let leaf = String::from(leaf);
-    let created = crate::killable_wait::wait(Box::pin(async move {
-        parent.create_with_attrs(&leaf, 0o600, uid, gid).await
-    }));
-    match created {
-        Ok(Some(Ok(file))) => Some(file),
-        _ => None,
+    // Retry once (#2402): on real hardware the first
+    // create can fail transiently (killable wait with no
+    // executor to park on in trap context, or a stale
+    // entry racing the unlink); a second attempt after
+    // re-unlinking distinguishes transient from permanent.
+    for attempt in 0..2 {
+        let parent2 = parent.clone();
+        let leaf2 = leaf.clone();
+        let created = crate::killable_wait::wait(Box::pin(async move {
+            parent2.create_with_attrs(&leaf2, 0o600, uid, gid).await
+        }));
+        match created {
+            Ok(Some(Ok(file))) => return Some(file),
+            _ if attempt == 0 => {
+                let parent3 = parent.clone();
+                let leaf3 = leaf.clone();
+                let _ =
+                    crate::killable_wait::wait(Box::pin(
+                        async move { parent3.unlink(&leaf3).await },
+                    ));
+            }
+            _ => return None,
+        }
     }
+    None
 }
 
 pub fn write_coredump(
@@ -1185,6 +1198,13 @@ pub fn write_coredump(
     // cprm.mm_flags)) return;` — a process that is not dumpable (a set-uid
     // image, `PR_SET_DUMPABLE(0)`) leaves no core anywhere.
     if !identity.dumpable {
+        // #2402: this bail-out was silent, so a missing core with
+        // RLIMIT_CORE=unlimited was indistinguishable from a
+        // dumper bug. Name it (fatal path only, once per crash).
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} not dumpable (PR_SET_DUMPABLE/set-uid); skipping core dump"
+        );
         return;
     }
     // `kernel.core_pattern` decides where the dump goes. This used to write
@@ -1264,29 +1284,94 @@ fn dump_to_file(
     // `coredump_file`: `if (cprm->limit < binfmt->min_coredump) return false;`
     // An empty name has nothing to create.
     if limit < ELF_MIN_COREDUMP || name.is_empty() {
+        // #2402: log the nonzero-but-too-small limit (the case an
+        // operator set deliberately and then wonders about);
+        // limit 0 is the stock default and stays silent, as on
+        // Linux. An empty pattern name is always worth naming.
+        if limit != 0 || name.is_empty() {
+            let _ = writeln!(
+                narf_console::Writer,
+                "coredump: pid={pid} RLIMIT_CORE={limit} below minimum {ELF_MIN_COREDUMP} or empty core name; skipping core dump"
+            );
+        }
         return;
     }
     if dump_interrupted(task) {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} dump interrupted before file creation; skipping core dump"
+        );
         return;
     }
 
     // Resolve address space
     let as_ref = match narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task)) {
         Some(a) => a,
-        None => return,
+        None => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "coredump: pid={pid} no live address space for crashing task; skipping core dump"
+            );
+            return;
+        }
     };
     let regions = as_ref.regions_snapshot();
     let dont_dump = crate::mapped_file::dont_dump_ranges(as_ref.identity());
     let filters = crate::proc_task::proc_coredump_filter_of(pid);
 
-    let path = resolve_from_pin(task, name);
+    let mut path = resolve_from_pin(task, name);
 
-    // Open/Create core file
+    // Open/Create core file. Fallback (#2402): if the
+    // cwd-relative parent cannot resolve on the live
+    // rootfs (the hardware failure mode), retry at the
+    // filesystem root with the same leaf name rather than
+    // writing nothing.
     let (parent, leaf) = match resolve_parent_dir_async(&path) {
         Some(x) => x,
-        None => return,
+        None => {
+            let leaf_name = String::from(path.rsplit('/').next().unwrap_or(name));
+            let mut fallback = String::from("/");
+            fallback.push_str(&leaf_name);
+            match resolve_parent_dir_async(&fallback) {
+                Some(x) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "coredump: pid={pid} parent {path} unresolvable; falling back to {fallback}"
+                    );
+                    path = fallback;
+                    x
+                }
+                None => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "coredump: pid={pid} cannot resolve core file parent directory; skipping core dump"
+                    );
+                    return;
+                }
+            }
+        }
     };
     if dump_interrupted(task) {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} dump interrupted after parent resolution; skipping core dump"
+        );
+        return;
+    }
+
+    // `may_lookup`, which comes ahead of any lookup in the directory.
+    if !parent.admits_caller() {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} may not create core file in target directory; skipping core dump"
+        );
+        return;
+    }
+    if crate::handlers::mnt_want_write(&path).is_err() {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} {path} is on a read-only mount; skipping core dump"
+        );
         return;
     }
 
@@ -1294,36 +1379,79 @@ fn dump_to_file(
     // the crashing task's credentials: without write permission on the
     // directory there is no core, and nothing of anyone else's is removed
     // from it.
-    if let Some((victim_uid, victim_gid, _)) = crate::handlers::entry_owner(&*parent, &leaf) {
-        if crate::handlers::may_delete_in(&*parent, victim_uid, victim_gid, task).is_err() {
+    let Ok(old_core) = crate::handlers::entry_owner(&*parent, &leaf) else {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} cannot tell whether there is a core file; skipping core dump"
+        );
+        return;
+    };
+    if let Some((victim_uid, victim_gid, _)) = old_core {
+        if crate::handlers::may_delete_in(&*parent, victim_uid, victim_gid, task).is_err()
+            || crate::landlock::path_remove(task, &path, &*parent, false).is_err()
+        {
+            let _ = writeln!(
+                narf_console::Writer,
+                "coredump: pid={pid} may not replace existing core file; skipping core dump"
+            );
             return;
         }
         // Clear an old core dump file.
         dump_unlink(&parent, &leaf);
         if dump_interrupted(task) {
+            let _ = writeln!(
+                narf_console::Writer,
+                "coredump: pid={pid} dump interrupted after unlinking old core; skipping core dump"
+            );
             return;
         }
     }
-    if crate::handlers::may_create_in(&*parent, task).is_err() {
+    // A Landlock domain of the crashing task has to allow both making the file
+    // and writing to it.
+    let kind = narf_filesystem::FileType::File;
+    if crate::handlers::may_create_in(&*parent, task).is_err()
+        || crate::landlock::path_make(task, &path, &*parent, kind).is_err()
+        || crate::landlock::new_file_open(task, &path, &*parent).is_err()
+    {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} may not create core file in target directory; skipping core dump"
+        );
         return;
     }
     let Some(file) = dump_create(&parent, &leaf, identity.fsuid, identity.fsgid) else {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} core file creation failed; skipping core dump"
+        );
         return;
     };
 
     let sink = DumpSink::File(file);
     match emit_dump(
-        task, signum, state, fp, pid, &regions, &dont_dump, filters, &sink, limit,
+        task, signum, state, fp, pid, &as_ref, &regions, &dont_dump, filters, &sink, limit,
     ) {
-        Ok(()) => {}
+        Ok(()) => {
+            // Success is named too (#2402): on hardware the
+            // absence of any line was the whole bug report.
+            let _ = writeln!(
+                narf_console::Writer,
+                "coredump: pid={pid} core written to {path}"
+            );
+        }
         Err(failure) => {
-            if failure.metadata {
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "coredump: pid={pid} metadata write failed: {:?}",
-                    failure.error
-                );
-            }
+            // #2402: a non-metadata emit failure truncated the
+            // core silently; name it too.
+            let _ = writeln!(
+                narf_console::Writer,
+                "coredump: pid={pid} {} write failed: {:?}; core truncated",
+                if failure.metadata {
+                    "metadata"
+                } else {
+                    "core data"
+                },
+                failure.error
+            );
         }
     }
 }
@@ -1365,12 +1493,22 @@ fn dump_to_pipe(
         return;
     };
     if dump_interrupted(task) {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} pipe dump interrupted before helper spawn; skipping core dump"
+        );
         return;
     }
 
     let as_ref = match narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task)) {
         Some(a) => a,
-        None => return,
+        None => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "coredump: pid={pid} no live address space for pipe dump; skipping core dump"
+            );
+            return;
+        }
     };
     let regions = as_ref.regions_snapshot();
     let dont_dump = crate::mapped_file::dont_dump_ranges(as_ref.identity());
@@ -1402,6 +1540,7 @@ fn dump_to_pipe(
         state,
         fp,
         pid,
+        &as_ref,
         &regions,
         &dont_dump,
         filters,
@@ -1412,17 +1551,18 @@ fn dump_to_pipe(
     // end's drop below.
     drop(sink);
     match emit {
-        Ok(()) => {}
+        Ok(()) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "coredump: pid={pid} core piped to helper"
+            );
+        }
         Err(failure) => {
-            if matches!(
-                failure.error,
-                DumpWriteError::Filesystem(FsError::BrokenPipe)
-            ) {
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "coredump: pid={pid} pipe to core helper broke; dump truncated"
-                );
-            }
+            let _ = writeln!(
+                narf_console::Writer,
+                "coredump: pid={pid} pipe dump write failed: {:?}; dump truncated",
+                failure.error
+            );
         }
     }
     // `wait_for_dump_helpers`, only when `core_pipe_limit` is nonzero: the
@@ -1447,6 +1587,7 @@ fn emit_dump(
     state: &UserState,
     fp: Option<&crate::syscall::UserFpBytes>,
     pid: u64,
+    space: &AddressSpace,
     regions: &[narf_memory::address_space::Region],
     dont_dump: &[(u64, u64)],
     filters: u32,
@@ -1606,7 +1747,7 @@ fn emit_dump(
             flags |= 1;
         }
 
-        let filesz = vma_dump_size(r, filters, dont_dump);
+        let filesz = vma_dump_size(space, r, filters, dont_dump);
         phdrs.push(Elf64_Phdr {
             p_type: 1, // PT_LOAD
             p_flags: flags,
@@ -1627,54 +1768,43 @@ fn emit_dump(
         });
     }
 
-    // Write segment data
-    for (i, r) in regions.iter().enumerate() {
-        let ph = &phdrs[i + 1];
-        if ph.p_filesz == 0 {
-            continue;
-        }
-        let mut offset = ph.p_offset;
-        let mut bytes_left = ph.p_filesz;
-        let mut page_idx = 0;
+    write_segments(task, space, regions, &phdrs[1..], sink, limit).map_err(|error| EmitFailure {
+        error,
+        metadata: false,
+    })
+}
 
-        while bytes_left > 0 {
+/// Write the contents of `regions`, each as its program header in `loads` says.
+///
+/// `regions` is a snapshot, and tasks that share the address space may go on
+/// changing it: the file write sleeps, and Linux's wait for all of them
+/// (`coredump_wait`) has no counterpart here. So each page is looked up again
+/// and copied when its turn comes. What has no page by then is a hole
+/// (`dump_user_range`), which reads as zeros.
+fn write_segments(
+    task: u64,
+    space: &AddressSpace,
+    regions: &[narf_memory::address_space::Region],
+    loads: &[Elf64_Phdr],
+    sink: &DumpSink,
+    limit: u64,
+) -> Result<(), DumpWriteError> {
+    let mut page = alloc::vec![0u8; 4096];
+    for (r, ph) in regions.iter().zip(loads) {
+        let mut done = 0;
+        while done < ph.p_filesz {
+            let offset = ph.p_offset + done;
             if offset >= limit {
                 // `__dump_emit` truncation: reaching the limit is a
                 // successful (if truncated) completion.
                 return Ok(());
             }
-            let chunk_len = core::cmp::min(bytes_left, 4096);
-            let phys = r.phys.get(page_idx).copied().unwrap_or(PhysAddr::new(0));
-
-            // Only System RAM is covered by the kernel direct map; any other
-            // frame (device memory that slipped past `dump_len`) is written
-            // as zeros instead of dereferenced.
-            if phys != PhysAddr::new(0) && narf_memory::frame::is_system_ram(phys) {
-                // SAFETY: phys is a System RAM frame, covered by the direct map.
-                let ptr = phys.kernel_ptr::<u8>();
-                // SAFETY: reading chunk_len <= 4096 from page is safe.
-                let slice = unsafe { core::slice::from_raw_parts(ptr, chunk_len as usize) };
-                if let Err(error) = write_at(task, sink, limit, offset, slice) {
-                    return Err(EmitFailure {
-                        error,
-                        metadata: false,
-                    });
-                }
-            } else {
-                let zeros = [0u8; 4096];
-                if let Err(error) =
-                    write_at(task, sink, limit, offset, &zeros[..chunk_len as usize])
-                {
-                    return Err(EmitFailure {
-                        error,
-                        metadata: false,
-                    });
-                }
+            let chunk = &mut page[..(ph.p_filesz - done).min(4096) as usize];
+            if !space.read_dump_page(r.base.as_u64() + done, chunk) {
+                chunk.fill(0);
             }
-
-            offset += chunk_len;
-            bytes_left -= chunk_len;
-            page_idx += 1;
+            write_at(task, sink, limit, offset, chunk)?;
+            done += chunk.len() as u64;
         }
     }
     Ok(())

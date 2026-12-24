@@ -89,3 +89,257 @@ mod tests {
         assert_eq!(map_for_revision(0xFF), None);
     }
 }
+
+/// ACP module-card registration gate (#3963 slice 2): PDM capture
+/// is the first ACP `.ko` body — a single-direction capture card.
+/// It may register only when it answers the capture op set
+/// (`modules/src/kabi_sound_abi.rs` op numbers, mask bit `1 << n`);
+/// SoundWire/RT711/RT1316 cards additionally need controls, and
+/// no card may advertise mmap without the zero-copy datapath.
+pub const SND_OP_OPEN: u32 = 1;
+pub const SND_OP_CLOSE: u32 = 2;
+pub const SND_OP_CONFIGURE: u32 = 3;
+pub const SND_OP_PREPARE: u32 = 4;
+pub const SND_OP_START: u32 = 5;
+pub const SND_OP_STOP: u32 = 6;
+pub const SND_OP_POINTER: u32 = 11;
+pub const SND_OP_READ: u32 = 13;
+pub const SND_OP_GET_CONTROL: u32 = 15;
+pub const SND_OP_SET_CONTROL: u32 = 16;
+
+const fn op_bit(op: u32) -> u32 {
+    1u32 << op
+}
+
+pub const REQUIRED_PDM_CAPTURE_OPS: u32 = op_bit(SND_OP_OPEN)
+    | op_bit(SND_OP_CLOSE)
+    | op_bit(SND_OP_CONFIGURE)
+    | op_bit(SND_OP_PREPARE)
+    | op_bit(SND_OP_START)
+    | op_bit(SND_OP_STOP)
+    | op_bit(SND_OP_POINTER)
+    | op_bit(SND_OP_READ);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcpCardVerdict {
+    Admit,
+    RefuseMissingOps(u32),
+    RefuseFakeMmap,
+}
+
+/// `soundwire` cards must also answer mixer controls.
+pub const fn acp_card_verdict(
+    answered_ops: u32,
+    soundwire: bool,
+    advertises_mmap: bool,
+    zero_copy_datapath: bool,
+) -> AcpCardVerdict {
+    if advertises_mmap && !zero_copy_datapath {
+        return AcpCardVerdict::RefuseFakeMmap;
+    }
+    let mut required = REQUIRED_PDM_CAPTURE_OPS;
+    if soundwire {
+        required |= op_bit(SND_OP_GET_CONTROL) | op_bit(SND_OP_SET_CONTROL);
+    }
+    let missing = required & !answered_ops;
+    if missing != 0 {
+        return AcpCardVerdict::RefuseMissingOps(missing);
+    }
+    AcpCardVerdict::Admit
+}
+
+#[cfg(test)]
+mod lane8_acp_gate_tests {
+    use super::*;
+    #[test]
+    fn pdm_first_no_dead_card() {
+        assert_eq!(
+            acp_card_verdict(REQUIRED_PDM_CAPTURE_OPS, false, false, false),
+            AcpCardVerdict::Admit
+        );
+        assert!(matches!(
+            acp_card_verdict(REQUIRED_PDM_CAPTURE_OPS, true, false, false),
+            AcpCardVerdict::RefuseMissingOps(_)
+        ));
+        assert_eq!(
+            acp_card_verdict(REQUIRED_PDM_CAPTURE_OPS, false, true, false),
+            AcpCardVerdict::RefuseFakeMmap
+        );
+    }
+}
+
+/// ACP PDM capture admission: at least one DMIC must be present, channels
+/// may not exceed the DMIC count, the FIFO must be ready before the stream
+/// starts, and only the PDM sample widths are accepted. SoundWire paths
+/// keep their own admission.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcpPdmCaptureInput {
+    /// channels.
+    pub channels: u32,
+    /// dmic count.
+    pub dmic_count: u32,
+    /// bits.
+    pub bits: u32,
+    /// fifo ready.
+    pub fifo_ready: bool,
+}
+
+/// Outcome of the PDM capture admission decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcpPdmCaptureDecision {
+    /// StartCapture.
+    StartCapture,
+    /// DeferFifo.
+    DeferFifo,
+    /// RefuseNoDmic.
+    RefuseNoDmic,
+    /// RefuseChannels.
+    RefuseChannels,
+    /// RefuseBits.
+    RefuseBits,
+}
+
+/// Decide the acp pdm capture outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_acp_pdm_capture(input: AcpPdmCaptureInput) -> AcpPdmCaptureDecision {
+    if input.dmic_count == 0 {
+        return AcpPdmCaptureDecision::RefuseNoDmic;
+    }
+    if input.channels == 0 || input.channels > input.dmic_count {
+        return AcpPdmCaptureDecision::RefuseChannels;
+    }
+    if !(input.bits == 16 || input.bits == 24 || input.bits == 32) {
+        return AcpPdmCaptureDecision::RefuseBits;
+    }
+    if !input.fifo_ready {
+        return AcpPdmCaptureDecision::DeferFifo;
+    }
+    AcpPdmCaptureDecision::StartCapture
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn acp_pdm_capture_decision_code(decision: AcpPdmCaptureDecision) -> u32 {
+    match decision {
+        AcpPdmCaptureDecision::StartCapture => 0,
+        AcpPdmCaptureDecision::DeferFifo => 1,
+        AcpPdmCaptureDecision::RefuseNoDmic => 2,
+        AcpPdmCaptureDecision::RefuseChannels => 3,
+        AcpPdmCaptureDecision::RefuseBits => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn acp_pdm_capture_is_refusal(decision: AcpPdmCaptureDecision) -> bool {
+    matches!(
+        decision,
+        AcpPdmCaptureDecision::RefuseNoDmic
+            | AcpPdmCaptureDecision::RefuseChannels
+            | AcpPdmCaptureDecision::RefuseBits
+    )
+}
+
+#[cfg(test)]
+mod acp_pdm_capture_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn acp_pdm_capture_decision_table() {
+        assert_eq!(
+            decide_acp_pdm_capture(AcpPdmCaptureInput {
+                channels: 2,
+                dmic_count: 0,
+                bits: 16,
+                fifo_ready: true
+            }),
+            AcpPdmCaptureDecision::RefuseNoDmic
+        );
+        assert_eq!(
+            decide_acp_pdm_capture(AcpPdmCaptureInput {
+                channels: 4,
+                dmic_count: 2,
+                bits: 16,
+                fifo_ready: true
+            }),
+            AcpPdmCaptureDecision::RefuseChannels
+        );
+        assert_eq!(
+            decide_acp_pdm_capture(AcpPdmCaptureInput {
+                channels: 2,
+                dmic_count: 2,
+                bits: 8,
+                fifo_ready: true
+            }),
+            AcpPdmCaptureDecision::RefuseBits
+        );
+        assert_eq!(
+            decide_acp_pdm_capture(AcpPdmCaptureInput {
+                channels: 2,
+                dmic_count: 2,
+                bits: 16,
+                fifo_ready: false
+            }),
+            AcpPdmCaptureDecision::DeferFifo
+        );
+        assert_eq!(
+            decide_acp_pdm_capture(AcpPdmCaptureInput {
+                channels: 2,
+                dmic_count: 2,
+                bits: 24,
+                fifo_ready: true
+            }),
+            AcpPdmCaptureDecision::StartCapture
+        );
+        assert_eq!(
+            acp_pdm_capture_decision_code(AcpPdmCaptureDecision::StartCapture),
+            0
+        );
+        assert!(acp_pdm_capture_is_refusal(
+            AcpPdmCaptureDecision::RefuseNoDmic
+        ));
+    }
+}
+
+/// ACP `.ko` body probe sequence (#3963 slice 2): PDM capture
+/// first (single-direction card), then the SoundWire manager
+/// with its codecs. Registration follows the same rule as
+/// HDA: only when the body answers every advertised op
+/// (`REQUIRED_PDM_CAPTURE_OPS`, plus controls for SoundWire).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcpBodyStep {
+    FirmwareLoad,
+    PdmCaptureStart,
+    SoundWireManager,
+    CardRegister,
+}
+
+pub const ACP_BODY_PROBE: [AcpBodyStep; 4] = [
+    AcpBodyStep::FirmwareLoad,
+    AcpBodyStep::PdmCaptureStart,
+    AcpBodyStep::SoundWireManager,
+    AcpBodyStep::CardRegister,
+];
+
+pub const fn acp_body_may_register(answered_ops: u32, soundwire: bool) -> bool {
+    let mut required = REQUIRED_PDM_CAPTURE_OPS;
+    if soundwire {
+        required |= op_bit(SND_OP_GET_CONTROL) | op_bit(SND_OP_SET_CONTROL);
+    }
+    answered_ops & required == required
+}
+
+#[cfg(test)]
+mod acp_body_tests {
+    use super::*;
+    #[test]
+    fn pdm_then_soundwire_ops() {
+        assert!(acp_body_may_register(REQUIRED_PDM_CAPTURE_OPS, false));
+        assert!(!acp_body_may_register(REQUIRED_PDM_CAPTURE_OPS, true));
+        assert_eq!(ACP_BODY_PROBE[1], AcpBodyStep::PdmCaptureStart);
+    }
+}

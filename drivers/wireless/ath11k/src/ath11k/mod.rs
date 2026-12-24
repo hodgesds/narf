@@ -58,6 +58,7 @@ pub mod board;
 pub mod ce;
 pub mod core;
 pub mod dp;
+pub mod dp_budget;
 pub mod dp_frag;
 pub mod dp_group_pn;
 pub mod dp_mon;
@@ -94,6 +95,7 @@ pub mod qmi_wlfw;
 pub mod qrtr;
 #[cfg(feature = "builtin")]
 pub mod qrtr_glink;
+pub mod refill_policy;
 pub mod runtime;
 pub mod rx_descriptor;
 pub mod stats_debugfs;

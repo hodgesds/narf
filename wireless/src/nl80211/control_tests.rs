@@ -711,6 +711,14 @@ fn smoke_nl80211_active_scan_and_ssid_connect() -> TestResult {
     {
         return TestResult::Fail("WPA1 / WEP / WPA3 crossed the PSK / SAE / Open filters");
     }
+    // The WPS enrollee open-associates to a protected registrar BSS:
+    // privacy is not a BSS filter for it (Linux IEEE80211_PRIVACY_ANY),
+    // while a plain Open connect still takes only an open BSS.
+    if select_bss(list[..2].iter(), b"home", None, None, Akm::Any).map(|b| b.bssid) != Some([4; 6])
+        || select_bss(list[..2].iter(), b"home", None, None, Akm::Open).is_some()
+    {
+        return TestResult::Fail("WPS enrollee selection filtered the protected registrar BSS");
+    }
     TestResult::Pass
 }
 kernel_test_in!(
@@ -2641,7 +2649,7 @@ fn smoke_nl80211_wps_enrollee_connect_classification() -> TestResult {
                         && !e.use_mfp
                         && e.control_port.enabled
                         && e.control_port.over_nl80211
-            ) && cred.akm() == Akm::Open
+            ) && cred.akm() == Akm::Any
                 && ie == wps => {}
         _ => return TestResult::Fail("WPS enrollee CONNECT not unprotected external"),
     }

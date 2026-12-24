@@ -330,6 +330,8 @@ pub(crate) fn endpoint_from_config(config: &[u8], address: u8) -> Result<Endpoin
                     EndpointKind::BulkIn | EndpointKind::BulkOut => 0,
                     _ => d[6],
                 },
+
+                companion: None,
             });
         }
         offset += len;
@@ -436,6 +438,8 @@ pub(crate) fn endpoints_for_alt(
                         EndpointKind::BulkIn | EndpointKind::BulkOut => 0,
                         _ => d[6],
                     },
+
+                    companion: None,
                 });
             }
             _ => {}
@@ -681,10 +685,7 @@ fn transfer(
                 if busy {
                     return Err(EBUSY);
                 }
-                ctx.device
-                    .controller()
-                    .arm_interrupt_out(ctx.device.slot_id(), dci, data)
-                    .map_err(|e| errno(UsbError::from_xhci(e)))?;
+                ctx.device.arm_interrupt_out(dci, data).map_err(errno)?;
                 Pending::InterruptOut { dci, len }
             }
             EndpointKind::IsochOut => return Err(EOPNOTSUPP),
@@ -771,16 +772,11 @@ fn poll_pending(device: &USBDevice, pending: &Pending) -> Option<(i32, usize, Ve
                 Err(e) => Some((errno(e), 0, Vec::new())),
             }
         }
-        Pending::InterruptOut { dci, len } => {
-            match device
-                .controller()
-                .poll_interrupt_out(device.slot_id(), *dci, *len as u32)
-            {
-                Ok(Some(n)) => Some((0, n, Vec::new())),
-                Ok(None) => None,
-                Err(e) => Some((errno(UsbError::from_xhci(e)), 0, Vec::new())),
-            }
-        }
+        Pending::InterruptOut { dci, len } => match device.poll_interrupt_out(*dci, *len as u32) {
+            Ok(Some(n)) => Some((0, n, Vec::new())),
+            Ok(None) => None,
+            Err(e) => Some((errno(e), 0, Vec::new())),
+        },
         Pending::Future | Pending::Stopping => None,
     }
 }
@@ -1227,6 +1223,18 @@ fn video_frame(owner: u64, token: u64, node: u32, data: &[u8]) -> i32 {
     crate::module_video::frame(owner, token, node, data)
 }
 
+fn video_interval(owner: u64, token: u64, node: u32) -> Result<u32, i32> {
+    crate::module_video::interval(owner, token, node)
+}
+
+fn video_ctrl_request(owner: u64, token: u64, node: u32) -> Result<[u32; 6], i32> {
+    crate::module_video::ctrl_request(owner, token, node)
+}
+
+fn video_ctrl_done(owner: u64, token: u64, node: u32, seq: u32, status: i32, data: &[u8]) -> i32 {
+    crate::module_video::ctrl_done(owner, token, node, seq, status, data)
+}
+
 fn context_live(owner: u64, token: u64) -> bool {
     CONTEXTS
         .lock()
@@ -1251,6 +1259,9 @@ static DATAPATH: Datapath = Datapath {
     video_request,
     video_done,
     video_frame,
+    video_interval,
+    video_ctrl_request,
+    video_ctrl_done,
 };
 
 /// Install the datapath hooks behind the `narf_usb_*` exports. Idempotent;

@@ -136,9 +136,9 @@ const FRAGMENT_PAYLOAD_MAX: usize = 252;
 
 /// Version TLV tags (Linux `btintel.h` INTEL_TLV_*).
 const TLV_CNVI_BT: u8 = 0x12;
-const TLV_IMAGE_TYPE: u8 = 0x15;
-const TLV_LIMITED_CCE: u8 = 0x1E;
-const TLV_SBE_TYPE: u8 = 0x1F;
+const TLV_IMAGE_TYPE: u8 = 0x1C;
+const TLV_LIMITED_CCE: u8 = 0x2E;
+const TLV_SBE_TYPE: u8 = 0x2F;
 
 /// `img_type` value for bootloader mode.
 const IMG_TYPE_BOOTLOADER: u8 = 0x01;
@@ -435,7 +435,7 @@ impl FakeUsbHci {
                 // legacy devices take none, newgen take [0xFF];
                 // either is a version query in bootloader mode.
                 let mut ret = vec![0u8];
-                ret.extend_from_slice(&[TLV_CNVI_BT, 4, 0x00, 0x00, 0x17, 0x37]);
+                ret.extend_from_slice(&[TLV_CNVI_BT, 4, 0x00, 0x37, 0x17, 0x00]);
                 ret.extend_from_slice(&[TLV_IMAGE_TYPE, 1, IMG_TYPE_BOOTLOADER]);
                 ret.extend_from_slice(&[TLV_LIMITED_CCE, 1, 0x00]);
                 ret.extend_from_slice(&[TLV_SBE_TYPE, 1, 0x01]);
@@ -551,6 +551,14 @@ impl FakeUsbHci {
                     &[0, 0x0C, 0x01, 0x00],
                 ));
             }
+            op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES => {
+                // Status + LE features: byte 1 bit 0 (LE 2M PHY),
+                // bit 3 (LE Coded PHY), bit 4 (Extended Adv).
+                self.enqueue_event(Self::cc(
+                    op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
+                    &[0, 0, 0x19, 0, 0, 0, 0, 0, 0],
+                ));
+            }
             _ => {
                 // Unmodelled command: recorded, unanswered (see
                 // module docs).
@@ -622,7 +630,7 @@ fn reset_all() {
 }
 
 /// Scan a Read Version return-params block for the IMAGE_TYPE TLV
-/// (tag 0x15) — fixture-owned TLV walk, independent of any
+/// (tag 0x1C) — fixture-owned TLV walk, independent of any
 /// production parser.
 fn tlv_image_type(ret: &[u8]) -> Option<u8> {
     let mut i = 0usize;
@@ -830,8 +838,9 @@ fn attach_firmware_bringup() -> Result<Arc<FakeUsbHci>, &'static str> {
         op::HCI_SET_EVENT_MASK,
         op::HCI_READ_LOCAL_NAME,
         op::HCI_READ_CLASS_OF_DEVICE,
+        op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
     ];
-    if sent.len() != 16 || sent[9..] != want_tail {
+    if sent.len() != 17 || sent[9..] != want_tail {
         return Err("bring-up command order/count drifted");
     }
     // Every control transfer's Setup packet must equal the
@@ -984,10 +993,10 @@ fn smoke_fake_usb_hci_e2e_attach_firmware_bringup_pump() -> TestResult {
         return fail("pump responses missing, misrouted, or off the bulk-OUT endpoint");
     }
     // USB-level accounting: every event the host consumed came off
-    // the interrupt-IN endpoint (9 firmware CCs + bootup + 7
+    // the interrupt-IN endpoint (9 firmware CCs + bootup + 8
     // bring-up CCs + 1 connection event), every inbound ACL off
     // bulk-IN, every outbound ACL onto bulk-OUT.
-    if fake.interrupt_in_served() != 18 {
+    if fake.interrupt_in_served() != 19 {
         return fail("interrupt-IN event count wrong");
     }
     if fake.bulk_in_served() != 2 {

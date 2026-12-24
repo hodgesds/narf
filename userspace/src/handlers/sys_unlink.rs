@@ -25,11 +25,17 @@ pub(crate) fn sys_unlink(ctx: &mut dyn TrapContext) {
         return;
     }
     let last = LastComponent::of(&path);
-    let path = resolve_from_pin(current_task_id(), &path);
+    let path = match walk_path(current_task_id(), &path, WalkStart::default()) {
+        Ok(path) => path,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
     unlink_absolute(ctx, &path, last);
 }
 
-/// Unlink a path that is ALREADY resolved to absolute.
+/// Unlink a path that is ALREADY resolved to absolute, by [`walk_path`].
 ///
 /// Split out so `sys_unlinkat` can join a relative path against its dirfd
 /// and share this body. It previously proxied here with the raw user
@@ -89,8 +95,21 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
     }
     let task = current_task_id();
     let mut refused = None;
+    let mut removed_from = None;
     let outcome = current_resolve_parent_absolute(path, |fs, parent, leaf| {
-        if let Some((victim_uid, victim_gid, victim_flags)) = entry_owner(&*parent, leaf) {
+        // `may_lookup`, ahead of the victim's lookup.
+        if !parent.admits_caller() {
+            refused = Some(-EACCES);
+            return (false, None);
+        }
+        let victim = match entry_owner(&*parent, leaf) {
+            Ok(victim) => victim,
+            Err(errno) => {
+                refused = Some(errno);
+                return (false, None);
+            }
+        };
+        if let Some((victim_uid, victim_gid, victim_flags)) = victim {
             // `may_delete`: `if (check_sticky(..) || IS_APPEND(inode) ||
             // IS_IMMUTABLE(inode) || ...) return -EPERM;` — an immutable
             // or append-only file cannot be removed, which is what makes
@@ -100,7 +119,15 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
             // used to pay two walks plus the unlink itself. A victim
             // that does not resolve has no flags to enforce, exactly as
             // the old probe's `unwrap_or(0)` answered.
-            if victim_flags & narf_filesystem::FS_PRIVILEGED_FL != 0 {
+            // `security_path_unlink`, ahead of `vfs_unlink`'s `may_delete`.
+            if let Err(errno) = crate::landlock::path_remove(task, path, &*parent, false) {
+                refused = Some(-errno);
+                return (false, None);
+            }
+            // An owner the mount does not map comes first: -EOVERFLOW, below.
+            if victim_flags & narf_filesystem::FS_PRIVILEGED_FL != 0
+                && !narf_filesystem::has_unmapped_id((victim_uid, victim_gid))
+            {
                 refused = Some(-EPERM);
                 return (false, None);
             }
@@ -108,13 +135,23 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
                 refused = Some(errno);
                 return (false, None);
             }
+        } else if crate::landlock::restricts_files(task) {
+            // Nobody checked the removal of what may be there by now.
+            refused = Some(-ENOENT);
+            return (false, None);
         }
         let was_socket = crate::socket::unbind_resolved_path(
             path,
             fs.backing_identity(),
-            parent.ino(),
+            parent.inode_key(),
             leaf,
         );
+        if victim.is_none() && parent.mode_check() != narf_filesystem::ModeCheck::Vfs {
+            // Nobody checked the removal of what may be there by now: a
+            // server is not asked to remove a name that it did not have.
+            return (was_socket, Some(Err(narf_filesystem::FsError::NotFound)));
+        }
+        removed_from = Some(alloc::sync::Arc::clone(&parent));
         let outcome = match poll_blocking(parent.unlink(leaf)) {
             // `IS_DIRSYNC(dir)`: the removal commits before returning.
             Some(Ok(())) => Some(dirsync_parent(path, &*parent)),
@@ -130,7 +167,7 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
         Some((_, Some(Ok(())))) => {
             crate::mqueue::notify_delete(path, false);
             // `d_delete`: a file still open under this name reads `(deleted)`.
-            crate::fd::names::unlinked(&open_file_name(path));
+            crate::fd::names::unlinked(&open_file_name(path), removed_from.as_ref());
             ctx.set_return(SyscallReturn::ok(0));
         }
         // The address was freed even if no filesystem node backed the path

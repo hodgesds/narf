@@ -30,7 +30,8 @@
 //! - [`vcpu`]: vCPU thread model (scheduler task mode bit,
 //!   forced-exit flag, HLT wait queue), `kvm_run` exit
 //!   marshalling, regs/sregs/FPU/XSAVE/XCRS/debugregs
-//!   storage (state save/restore; XSAVE/XCRS sync in/out
+//!   storage at the architectural reset image on a fresh
+//!   vCPU (state save/restore; XSAVE/XCRS sync in/out
 //!   of the SVM backend's guest area around entry, caps
 //!   stay 0 until the cap path is host-aware),
 //!   default-deny MSRs,
@@ -67,10 +68,19 @@
 //!   `KVM_CREATE_IRQCHIP` stays `ENOSYS` in [`host`].
 //! - [`irq`]: userspace-irqchip injection path —
 //!   `KVM_INTERRUPT`, irqfd/ioeventfd tables and matching, GSI
-//!   routing types.
-//! - [`clock`]: kvmclock pvclock page production,
-//!   steal-time production (guest half in
+//!   routing to decoded MSI delivery on the addressed vCPU
+//!   (irqchip-pin routes refused `ENXIO`; no in-kernel LAPIC).
+//! - [`clock`]: kvmclock pvclock/wall-clock page images,
+//!   steal-time accounting (guest half in
 //!   `memory/src/kvm_pv.rs`), TSC offset/scaling types.
+//!   Guest path (#4155): both vendor dispatches accept the
+//!   PV MSR registrations (whole page in writable RAM or
+//!   `#GP`) and the backends produce the pages into guest
+//!   memory on entry, steal preempted on exit; the host
+//!   run loop services SEND_IPI/KICK_CPU hypercalls
+//!   in-kernel (#4171); CPUID claims
+//!   `CLOCKSOURCE|CLOCKSOURCE2|STEAL_TIME|PV_UNHALT|
+//!   PV_TLB_FLUSH|PV_SEND_IPI`.
 //! - [`chardev`]: the `/dev/kvm` bridge contract — node spec
 //!   (misc 10:232), capability-gated open, ioctl marshalling
 //!   plans, fd-creation rollback, run-area mmap validation.

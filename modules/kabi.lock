@@ -3,6 +3,8 @@
 # A PR that adds, removes or changes an export updates its own
 # line here. Regenerate with:
 #   NARF_BLESS_KABI=1 cargo test -p cargo-narf kernel_abi_matches_lock
+__stack_chk_fail 1a7915b8
+__stack_chk_guard 38f29ba4
 narf_accel_dma_alloc a21b6bc7
 narf_accel_dma_prepare 68e33103
 narf_accel_dma_stop 4ca089f0
@@ -14,6 +16,7 @@ narf_acpi_fixed_event_unsubscribe 2d13194b
 narf_acpi_register_notify_handler be8fcbc0
 narf_acpi_unregister_notify_handler 9d3133b0
 narf_aml_evaluate_method 7fddce08
+narf_aml_method_exists e60aa506
 narf_bar_len 482e3183
 narf_bar_map 74a8a008
 narf_bar_map_control 82279c42
@@ -22,9 +25,19 @@ narf_blk_copy_out 2bc449eb
 narf_blk_fetch 88b70ea8
 narf_blk_fill 4d1227cc
 narf_blk_register 41301d7e
+narf_clk_disable_unprepare e721f8ee
+narf_clk_get_rate 57a9a803
+narf_clk_prepare_enable 40f9695c
+narf_clk_register_provider 59681f09
+narf_clk_round_rate a46c0ac2
+narf_clk_set_rate 8358643a
+narf_clk_unregister_provider a501b527
 narf_cpu_count 93767309
 narf_cpu_current 05e00c3b
 narf_cpuid 825220b2
+narf_crypto_alg_state bd708474
+narf_crypto_register_alg f16fe8e5
+narf_crypto_unregister_alg 1e2e6433
 narf_current_cpu 6e3272a3
 narf_device_pm_register d90f2e0c
 narf_dma_addr 216e0115
@@ -35,6 +48,11 @@ narf_dma_read 11ed108a
 narf_dma_retain_on_teardown 517fb831
 narf_dma_wait8 b7c5ee1f
 narf_dma_write 0ed42336
+narf_dmaengine_register_memcpy 818e9d51
+narf_dmaengine_unregister 2077705f
+narf_dt_phandle 75b604c9
+narf_dt_phandle_property 68db84ba
+narf_dt_property 62358a55
 narf_firmware_close cdbaf348
 narf_firmware_open 9f9708d2
 narf_firmware_read 6bbf70ca
@@ -57,6 +75,8 @@ narf_hci_control db7db930
 narf_hci_register 3af960a2
 narf_hwmon_register f9b38d76
 narf_hwmon_unregister 34383ef4
+narf_hwrng_register 2d548d4e
+narf_hwrng_unregister 80c47b22
 narf_input_register edfa2270
 narf_input_report_key 4815d077
 narf_input_report_switch 3f1d8b08
@@ -65,8 +85,15 @@ narf_irq_mask_on_entry 7092cd7a
 narf_irq_set_handler 7c6b820f
 narf_kfree 0899fc12
 narf_kmalloc ede73c0f
+narf_led_activity 4dd7f54f
 narf_led_audio_mic_muted 7ece62aa
+narf_led_fw_claim 35c55b83
+narf_led_fw_count 21549940
+narf_led_fw_describe f7415f0b
+narf_led_fw_drive 54daff28
+narf_led_fw_release 4fb3de80
 narf_led_register 6be0a3bf
+narf_led_register_multicolor 145b93ed
 narf_led_register_trigger 61f693c8
 narf_led_register_trigger_attrs d11cf823
 narf_led_trigger_param efd1aad5
@@ -97,6 +124,7 @@ narf_msix_enable bab125bf
 narf_netif_enable_tx_queue 7be3a0ad
 narf_netif_link_state d3b5b085
 narf_netif_monitor_begin 59be15c2
+narf_netif_monitor_enable_tx 229c54ab
 narf_netif_monitor_end c7b48b3e
 narf_netif_monitor_frame f81d9a7e
 narf_netif_name 7893855b
@@ -163,6 +191,8 @@ narf_phc_clock_event b9f44310
 narf_phc_register be975be6
 narf_phc_unregister 06ad64a4
 narf_printk 73fd64f5
+narf_pwm_register_controller abf66fdc
+narf_pwm_unregister_controller b4853558
 narf_random_bytes d5419649
 narf_rdmsr_safe 915e7136
 narf_register_acpi_driver 01052c2e
@@ -173,6 +203,8 @@ narf_register_pci_class_driver f3476746
 narf_register_pci_driver 039e5296
 narf_register_sdio_driver cbbcba32
 narf_register_usb_driver 1e0ef505
+narf_serial_register_dt 066a7f21
+narf_serial_unregister_dt 24757e9e
 narf_smbios_read 8c2e395a
 narf_snd_card_register 9dd1dc98
 narf_snd_card_unregister a1a2311e
@@ -207,11 +239,16 @@ narf_usb_serial_tx f27cceff
 narf_usb_set_interface ed67e3cf
 narf_usb_spawn_poller f3573618
 narf_usb_submit 0daf868a
+narf_usb_video_ctrl_done f3c49ebb
+narf_usb_video_ctrl_request 0dad78ee
 narf_usb_video_done 03a4f481
 narf_usb_video_frame 8cadd2ba
+narf_usb_video_interval 7493018c
 narf_usb_video_register 302ff378
 narf_usb_video_request 70a63c54
 narf_usb_wait aaae5994
+narf_virtio_mmio_bound_count 92bdd0c8
+narf_virtio_register_driver 76509521
 narf_wall_time 02fb6dc0
 narf_wireless_cancel 3cd548f9
 narf_wireless_close 88d25de4

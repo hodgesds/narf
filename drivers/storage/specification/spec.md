@@ -76,14 +76,14 @@ All driver code is derived strictly from the references below.
   `devices/mtdram.c`, `chips/cfi_probe.c`, `chips/gen_probe.c`,
   `chips/cfi_util.c`, `chips/cfi_cmdset_0001.c`,
   `chips/cfi_cmdset_0002.c`, `maps/physmap-core.c`,
-  `spi-nor/core.c`, `spi-nor/core.h`, `spi-nor/sfdp.c`,
+  `spi-nor/core.c`, `spi-nor/core.h`, `spi-nor/otp.c`, `spi-nor/sfdp.c`,
   `spi-nor/sfdp.h`, `spi-nor/gigadevice.c`, `spi-nor/macronix.c`,
   `spi-nor/winbond.c`, `include/linux/mtd/spi-nor.h`,
   `nand/raw/nand_base.c`, `nand/raw/nand_ids.c`,
   `nand/raw/nand_onfi.c`, `nand/raw/nand_bbt.c`,
   `nand/raw/nand_timings.c`, `nand/ecc.c`, `nand/ecc-sw-hamming.c`,
   `include/linux/mtd/rawnand.h`, `include/linux/mtd/onfi.h`,
-  `nand/core.c`, `nand/bbt.c`, `nand/spi/core.c`,
+  `nand/core.c`, `nand/bbt.c`, `nand/spi/core.c`, `nand/spi/otp.c`,
   `nand/spi/gigadevice.c`, `nand/spi/macronix.c`,
   `nand/spi/micron.c`, `nand/spi/toshiba.c`, `nand/spi/winbond.c`,
   `include/linux/mtd/nand.h`, `include/linux/mtd/spinand.h`,
@@ -93,16 +93,101 @@ All driver code is derived strictly from the references below.
   `ubi/upd.c`, `ubi/kapi.c`, `ubi/misc.c`, `ubi/build.c`,
   `ubi/cdev.c`, `ubi/ubi.h`, `ubi/ubi-media.h`,
   `include/linux/mtd/ubi.h` and `include/uapi/mtd/ubi-user.h`
-  (per-file credit headers), with the
+  (per-file credit headers), with the provider side of
+  `drivers/nvmem/core.c` (GPL-2.0, in `nvmem.rs`), the
   op encoding of `drivers/spi/spi-mem.c` and
   `include/linux/spi/spi-mem.h`. The
-  "no GPL source" note above covers the other drivers only.
+  "no GPL source" note above covers the other drivers only (and not
+  ata_piix, the SCSI layer and PVSCSI below).
 - **Devicetree `mtd/partitions/fixed-partitions.yaml`** and
   **`mtd/mtd-physmap.yaml`** bindings.
+
+### ata_piix and SCSI disk layer (`core::scsi_cmd`, `core::scsi_disk`) with PVSCSI
+
+- **Linux v6.8** `drivers/ata/ata_piix.c`, `libata-core.c`,
+  `libata-eh.c`, `libata-sff.c`, `libata-scsi.c`, `include/linux/ata.h`
+  (GPL-2.0-or-later): credited derived work — timing tables, port maps,
+  taskfile and bus-master protocols, transfer-mode selection, quirks and
+  error recovery.
+- **T13 ATA/ATAPI-7**, **SFF-8038i** — IDENTIFY words, taskfile protocols
+  and the bus-master register layout.
+
+- **Linux v6.8** `drivers/scsi/scsi_lib.c`, `drivers/scsi/scsi_error.c`,
+  `drivers/scsi/sd.c`, `include/scsi/scsi_proto.h` (GPL-2.0): credited
+  derived work — command timeouts, sense and host-status dispositions,
+  cache, FUA and discard rules.
+- **Linux v6.8** `drivers/scsi/vmw_pvscsi.c`, `drivers/scsi/vmw_pvscsi.h`
+  (GPL-2.0-only): credited derived work.
+- **T10 SPC-4 / SBC-3** — CDB, mode page, VPD page and sense layouts.
 
 ## Scope
 
 ### Landed
+- **SCSI disk layer** (`core::scsi_disk`): a host driver implements
+  `ScsiHost` — `limits()`, `dma()`, `submit(ScsiCmd) -> BoxedScsi`,
+  `execute(&ScsiCmd) -> ScsiResult` — and hands each logical unit to
+  `ScsiDisk::attach()` and `publish()`. The layer discovers capacity
+  (READ CAPACITY 16, then 10), write cache, write protection and DPOFUA
+  (MODE SENSE), limits, rotation and provisioning (VPD B0h/B1h/B2h);
+  serves `BlockDeviceSync` through bounce buffers and `BlockQueue`,
+  including `submit_sg`, from caller memory; emulates FUA by a cache
+  drain where DPOFUA is absent; and discards by UNMAP or WRITE SAME(16).
+  Contract: a host completes each command exactly once, reports a
+  timed-out command only after the device can no longer touch its memory,
+  and treats a dropped `submit` future as a request to cancel — the
+  command's `Payload` stays referenced until the device is done with it.
+  `ScsiHost::unit_changed` reports unit attentions; the host answers by
+  calling `revalidate()` from process context. A CD-ROM (peripheral type
+  5) attaches the same way and is published as `sr<N>`: read-only,
+  removable, 2048-byte blocks, no commands queued to an empty drive.
+  A `ScsiBlock` belongs to the medium that was in the drive when it was
+  made: once that medium is gone, every read, write, flush and discard of
+  it, and every further chunk or retry of one under way, fails.
+  `spawn_media_monitor()` runs the one task that asks published drives for
+  media events (`GET EVENT STATUS NOTIFICATION`, else TEST UNIT READY),
+  revalidates a changed one, registers it again under its name with a new
+  `ScsiBlock`, and replaces its partitions by those of the new medium; the
+  storage facade starts it at `Stage::Late` (`scsi-media-monitor`) when a
+  driver that can have such drives probed.
+- **SCSI units** (`core::scsi_unit`): `publish()` also registers every disk and
+  CD-ROM drive as a SCSI logical unit (`narf_block::scsi_device`), for
+  `/dev/sg*` and `SG_IO`, and `publish_other()` a unit of another type (tape,
+  changer), which has nothing else. `ScsiDisk::pass_through` sends such a
+  command once and passes its outcome on with the sense bytes as they came; it
+  takes note of a unit attention and rereads the disk after a MODE SELECT. A
+  host sends them with `execute_long()`, which lets other tasks run however
+  long the command may take and enforces its timeout without help from another
+  task, and offers `reset()` for `SG_SCSI_RESET`. A command moves 512 KiB at
+  most.
+- **Waiting for a lock across a command** (`core::req_gate`): a holder that
+  spins for the device takes `KeepCpu` before the lock, so that it is neither
+  preempted nor has a task polled on top of it, and whoever waits for the lock
+  calls `give_way()`, which yields unless the caller keeps the CPU itself. The
+  bounce buffers of `ScsiDisk`, the ata_piix channel and the PVSCSI error
+  recovery work like that.
+- **ATA disks as SCSI units** (`core::satl`): libata's SCSI translation over an
+  `AtaPort`, shared by `ahci` and `ata_piix`.
+- **IDENTIFY decoders** (`core::ata_id`): size, strings, topology, features,
+  TRIM payload and the flush choice, shared by `ahci` (which re-exports
+  them) and `ata_piix`.
+- **ata_piix** (x86_64): every function of Linux's `piix_pci_tbl` in native,
+  legacy or mixed mode; PIO, multiword and Ultra DMA timing per drive, cable
+  detection and laptop overrides, SATA port maps and SIDPR presence; one
+  command per channel, completed by interrupt (INTx, or ISA IRQ 14/15) with
+  a poll for lost ones; ATA read, write, flush, TRIM and packet commands;
+  timeouts, channel reset, retry with slow-down, and the check that the
+  device behind a reset channel is still the same; suspend, resume and
+  shutdown. Its disks are SCSI units through `satl` (commands of 64 KiB at
+  most, by PIO on a disk without DMA) and its packet devices by PACKET. The
+  write cache is reported as it is, also after a user switched it, and a disk
+  put to sleep is reset when next used. At shutdown a user's command is given
+  up after 10 s, and the caches are written. Built in only.
+- **PVSCSI** (`pvscsi`): request/completion/message rings, 256 or 1024
+  commands of up to 128 segments (four of them only for synchronous callers, as
+  a queued one keeps its slot until its task has run), request-kick coalescing where
+  the device offers it, MSI-X / MSI / INTx with a polled fallback,
+  hot-plug, abort → device → bus → adapter reset escalation, suspend,
+  resume and shutdown. Built in only.
 - **MTD core** (`mtd`): the `mtd_info` model (`MtdInfo` over a
   driver's `MtdOps`: read with ECC report, write, erase, OOB, bad
   blocks, lock/unlock, sync) with `mtdcore.c`'s bounds, read-only,
@@ -126,16 +211,30 @@ All driver code is derived strictly from the references below.
   the data, `fixed_size_llseek()`, and the `mtd-abi.h` ioctls
   (`MEMGETINFO`, `MEMERASE(64)`, `MEM{READ,WRITE}OOB(64)`,
   `MEMREAD`, `MEMWRITE`, `MEMLOCK`/`MEMUNLOCK`/`MEMISLOCKED`, erase
-  regions, bad blocks, `ECCGETSTATS`, `MTDFILEMODE` normal/raw,
-  `BLKRRPART`; flash-changing ones need a writable descriptor);
+  regions, bad blocks, `ECCGETSTATS`, `MTDFILEMODE`, `BLKRRPART`,
+  and the OTP requests `OTPSELECT`, `OTPGETREGIONCOUNT`,
+  `OTPGETREGIONINFO`, `OTPLOCK` and `OTPERASE`, after which `read`
+  and `write` reach the factory or user OTP area through the
+  `mtd_*_prot_*` wrappers; flash-changing ones need a writable
+  descriptor);
   `/proc/mtd` (`mtd_proc_show()`); and `/sys/class/mtd/mtdN` with
   the `mtd_attrs` group (writable `bitflip_threshold`), partition
   `offset`, `dev`/`uevent` (`DEVTYPE=mtd`) and the `mtdNro` twin,
   placed under `mtd->dev.parent` like `get_device_parent()`. Set up
   on the first registration, so the crate still has no initcalls.
-  OTP and the legacy layout ioctls are `EOPNOTSUPP` (no driver has
-  them), `BLKPG` is not offered, and `MTDFILEMODE` does not rewind
-  the descriptor.
+  The legacy layout ioctls are `EOPNOTSUPP` (no driver has them),
+  `BLKPG` is not offered, and `MTDFILEMODE` and `OTPSELECT` do not
+  rewind the descriptor.
+- **MTD NVMEM providers** (`mtd`): every registered MTD device is a
+  read-only, root-only NVMEM device of its own name under its class
+  device (`mtd_nvmem_add()`), and a flash with OTP areas also gets
+  `user-otpN` and `factory-otpN` devices on its physical parent,
+  sized by the sum of the regions (`mtd_otp_nvmem_add()`, with
+  `-ENODATA` meaning none). Each has `nvmem` (0400, `-ERANGE` past
+  the end), `type` and the `/sys/bus/nvmem/devices/` link; in-kernel
+  readers use `nvmem_device_read()` and `nvmem_device_cell_read()`
+  semantics. No Devicetree consumer, legacy fixed cell or
+  `nvmem-layout` reaches them yet.
 - **mtdblock** (`mtd`): `mtdblockN` in the block registry for every
   MTD device but absent ones and UBI volumes, with 512-byte sectors,
   read-only without `MTD_WRITEABLE`, and `mtdblock.c`'s one-erase-
@@ -165,8 +264,20 @@ All driver code is derived strictly from the references below.
   `mtd_device_parse_register()`. Its DT match is registered when the
   facade is composed (no initcall), so QEMU aarch64 `virt` gets
   `0.flash`: 128 MiB of 256 KiB blocks from two banks of two x16
-  chips. Buffered writes, erase suspend, OTP, XIP, vendor fixup
-  tables and the JEDEC and ROM probes are not ported.
+  chips. Intel parts read the primary extended query and expose
+  their protection registers as OTP areas, walked as
+  `cfi_intelext_otp_walk()` does: every factory or user group of
+  every protection field on every chip set, read in read-identifier
+  mode, programmed with `0xC0` and locked a whole group at a time
+  (`EXDEV` otherwise); a part without them answers `ENODATA`. AMD
+  parts get the `cfi_amdstd_otp_walk()` hooks: the Micron M29EW's
+  256-byte Secured Silicon region per chip set is factory locked or
+  user lockable (query byte 3, bit 7), read and programmed between
+  the `0x88` entry and `0x90`/`0x00` exit, and locked whole through
+  the lock register; the `fixup_use_secsi` AMD IDs read 8 SecSi bytes
+  per chip set instead, and other AMD parts have no OTP area.
+  Buffered writes, erase suspend, XIP, the other vendor fixups and
+  the JEDEC and ROM probes are not ported.
 - **SPI NOR flash** (`mtd`): `spi_nor` reads the JEDEC ID (`0x9F`),
   matches the Winbond, Macronix and GigaDevice parts of the vendor
   tables, and otherwise takes any chip with an SFDP signature as
@@ -184,14 +295,21 @@ All driver code is derived strictly from the references below.
   program and erase is WREN, the operation and a 40 s WIP poll, and a
   whole-chip erase is the die erase. Operations go through a
   `SpiMem` (`spi-mem` ops in the 1-1-1 protocol); `SpiDeviceMem`
-  runs them over a `narf-drivers-spi` device lease. No bus driver
-  creates SPI child devices from DT or ACPI yet, so nothing binds a
-  flash automatically: a controller driver calls
-  `spi_nor::new_device()` and registers the result. Erases must be
+  runs them over a `narf-drivers-spi` device lease. The SPI drivers in
+  `spi_drivers` (`spi-nor`, `spi-nand`) bind the flash devices the SPI
+  core creates from the Devicetree or ACPI and register the master
+  with its partitions; a controller with its own flash interface
+  calls `spi_nor::new_device()` itself. Erases must be
   aligned to the erase size at both ends (Linux checks only the
-  length). The sector map table and non-uniform erase, block
-  protection, OTP, quad/octal/DTR modes, vendor fixups, soft reset
-  and suspend are not ported.
+  length). Parts that describe security registers (the Winbond
+  `w25q32dw`, `w25q32jwm`, `w25q512nwq` and `w25q512nwm`) get the
+  `otp.c` user OTP area: three 256-byte registers seen back to back,
+  read with `RSECR`, programmed with `PSECR` (refused when a
+  register in the range is locked), erased whole with `ESECR`, and
+  locked for good through the SR2 lock bits with a read-back check.
+  The sector map table and non-uniform erase, block protection,
+  quad/octal/DTR modes, vendor fixups, soft reset and suspend are not
+  ported.
 - **Raw NAND flash** (`mtd`): `rawnand` drives a parallel NAND chip
   through a controller's `exec_op()` (`NandController` running
   command, address, data and wait-ready instructions).
@@ -247,7 +365,15 @@ All driver code is derived strictly from the references below.
   stopping at bad, reserved or failing blocks and a raw zero-marker
   `markbad` are as in Linux. A controller driver calls
   `spinand::new_device()` with a `SpiMem` and registers the result.
-  Continuous read, read retry, the randomizer, OTP, quad/dual/octal
+  OTP pages follow `otp.c`: the Micron MT29F2G01ABAGD's two factory
+  and twelve user pages (each a page and its OOB) are read and
+  programmed raw with the configuration register's OTP bit set, a
+  range past the area is refused whole, and the user area is locked
+  by a Program Execute in the vendor's lock state and reads as all
+  zeros there once locked. Linux tests each step of
+  `mt29f2g01abagd_otp_lock()` the wrong way round and so never
+  issues the program; narf issues it.
+  Continuous read, read retry, the randomizer, quad/dual/octal
   I/O, the other vendors' tables and an on-flash BBT are not ported.
 - **UBI** (`mtd::ubi`): `attach_mtd_dev()` scans every PEB's EC and
   VID headers (`attach.c`), picks the newer copy of each LEB by
@@ -327,6 +453,14 @@ All driver code is derived strictly from the references below.
   design); later HBAs poll. An HBA without CAP.S64A gets its DMA
   buffers below 4 GiB via the masked allocator. New
   `AhciError::AhciEnableFailed`.
+  Every ATA disk and every ATAPI drive is also a SCSI logical unit
+  (`narf_block::scsi_device`), for `/dev/sg*` and `SG_IO`: an ATA disk through
+  `core::satl`, which is libata's SCSI translation (INQUIRY with its pages, MODE
+  SENSE/SELECT, READ/WRITE/VERIFY, SYNCHRONIZE CACHE, START STOP UNIT, ATA
+  PASS-THROUGH 12 and 16), an ATAPI drive by PACKET. Their commands take the port as the
+  block layer's do, in turn. A command moves 128 KiB at most. Not translated: zoned disks, command duration
+  limits, NCQ, SECURITY PROTOCOL IN/OUT; WRITE SAME is refused to `SG_IO`, as
+  in Linux.
 - **SDHCI** (`sdhci`): full controller bring-up — software reset,
   power on at 3.3 V, supply 400 kHz init clock, run the SD
   identification sequence (CMD0 / CMD8 / ACMD41 / CMD2 / CMD3 / CMD7
@@ -422,6 +556,13 @@ All driver code is derived strictly from the references below.
   smoke tests independent of MMIO.
 
 ### Out of scope (deferred)
+- ata_piix: the 82450NX host-bridge errata, 4 KiB-sector PIO blocks
+  (`READ MULTIPLE`), hot-plug of SATA drives.
+- SCSI disk layer: LUNs other than 0, peripheral types other than
+  disks and CD-ROMs, CD writing, tray control and audio, protection information (T10 PI), persistent
+  reservations, zoned devices. `megaraid`,
+  `mpt3sas`, `smartpqi`, `virtio-scsi` and `usb-storage` keep their own
+  SCSI paths.
 - 3.3 V High-Speed 50 MHz switch (the follow-on to the UHS-I work
   in #838); CMD6 driver-strength / current-limit selection (cards
   stay at default strength); re-tuning (Capabilities retuning modes
@@ -433,11 +574,13 @@ All driver code is derived strictly from the references below.
   authenticated device-configuration accesses (0x0006/0x0007,
   §6.6.22.4.5/§6.6.22.4.6) — the single-frame protocol is landed;
   these are extensions, not the protocol itself.
-- MTD: OTP areas and `BLKPG` partition editing on `/dev/mtdN`,
+- MTD: OTP areas on SPI NAND, `BLKPG` partition editing
+  on `/dev/mtdN`,
   SPI NOR and SPI NAND beyond the 1-1-1 protocol, SPI NOR beyond
   uniform erase, raw NAND beyond 8-bit large-page single-target chips
   with Hamming or no ECC, software BCH ECC, the on-flash BBT,
   SLC-on-MLC emulation, UBI fastmap, character devices and
   `ubiblock`, UBIFS writes, other partition parsers (RedBoot, AFS, TRX,
   ...)
-  and the NVMEM provider. Each comes as its own change.
+  and Devicetree NVMEM cells on MTD providers. Each comes as its own
+  change.

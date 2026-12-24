@@ -197,6 +197,7 @@ fn domain() -> narf_wireless::reg::RegulatoryDomain {
             max_bandwidth_mhz: 160,
             max_power_dbm: 17,
             flags: narf_wireless::reg::RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }
@@ -834,7 +835,7 @@ fn mt76_mlo_basic_mle_ap_mld_mac() -> TestResult {
     // SSID IE, then Basic MLE: ext 107, control type 0 with
     // LINK_ID presence (0x0010), common len 8, AP MLD MAC, link id.
     let peer: [u8; 6] = [2, 0, 0, 0, 0, 0x60];
-    let mut ies = alloc::vec![0u8, 3, b'a', b'b', b'c', 255, 12, 107, 0x10, 0x00, 8];
+    let mut ies = alloc::vec![0u8, 3, b'a', b'b', b'c', 255, 11, 107, 0x10, 0x00, 8];
     ies.extend_from_slice(&peer);
     ies.push(1);
     if basic_mle_ap_mld_mac(&ies) != Some(peer) {

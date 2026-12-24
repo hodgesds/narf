@@ -940,9 +940,15 @@ impl narf_filesystem::DrmFence for Scheduled {
             return false;
         }
         let deadline = narf_time::Deadline::after_ms(timeout_ms);
+        // Iteration ceiling (#963): synchronous wait, nap is
+        // 100 us; the ceiling only fires if the clock does
+        // not advance as modelled.
+        let ceiling = crate::fixture_deadline::ceiling_for_ms(timeout_ms, 100);
+        let mut iterations = 0u64;
         narf_scheduler::block_on_spin(async {
             while !self.is_signalled() {
-                if deadline.expired() {
+                iterations += 1;
+                if iterations >= ceiling || deadline.expired() {
                     return false;
                 }
                 nap().await;
@@ -1095,15 +1101,20 @@ async fn nap() {
     .await;
 }
 
-async fn wait_kernel(
+/// Wait for `fences` (a buffer's clear or move), up to five seconds from
+/// `started`; `NoDevice` once the card is lost.
+pub(crate) async fn wait_kernel(
     card: u32,
     fences: Vec<Arc<dyn narf_filesystem::DrmFence>>,
     started: u64,
 ) -> Result<(), FsError> {
+    let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(5000);
     for fence in fences {
         while !fence.is_signalled() {
             crate::amdgpu_gem::ensure_placement_live(card)?;
-            if narf_time::monotonic_ns() >= started.saturating_add(5_000_000_000) {
+            if poll_cap.tripped()
+                || narf_time::monotonic_ns() >= started.saturating_add(5_000_000_000)
+            {
                 return Err(FsError::TimedOut);
             }
             nap().await;
@@ -1127,9 +1138,13 @@ async fn admit_submission<'a>(
     objects: &[&'a Arc<crate::amdgpu_gem::GemObject>],
     started: u64,
 ) -> Result<SubmissionAdmission<'a>, FsError> {
+    let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(5000);
     loop {
         crate::amdgpu_gem::ensure_placement_live(card)?;
         let mut pending = vm.kernel_fences();
+        if vm.clear_abandoned() {
+            return Err(FsError::NoDevice);
+        }
         let mut snapshots = Vec::with_capacity(objects.len());
         let mut implicit = Vec::new();
         for &object in objects {
@@ -1155,7 +1170,8 @@ async fn admit_submission<'a>(
                 });
             }
         }
-        if narf_time::monotonic_ns() >= started.saturating_add(5_000_000_000) {
+        if poll_cap.tripped() || narf_time::monotonic_ns() >= started.saturating_add(5_000_000_000)
+        {
             return Err(FsError::TimedOut);
         }
         if pending.is_empty() {
@@ -1207,6 +1223,7 @@ pub async fn dispatch_async(
         // through PRIME. A VM_ALWAYS_VALID buffer shares the VM root's
         // reservation, which every job of this address space fences — its
         // last job per ring here.
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(5000);
         let mut idle = true;
         if object.flags & u64::from(uapi::AMDGPU_GEM_CREATE_VM_ALWAYS_VALID) != 0 {
             for ticket in vm.last_jobs() {
@@ -1219,7 +1236,7 @@ pub async fn dispatch_async(
             .fences(narf_filesystem::dma_buf::DmaResvUsage::Read)
         {
             while idle && !fence.is_signalled() {
-                if narf_time::monotonic_ns() >= timeout {
+                if poll_cap.tripped() || narf_time::monotonic_ns() >= timeout {
                     idle = false;
                     break;
                 }
@@ -1328,13 +1345,13 @@ pub async fn dispatch_async(
         }
     }
     // amdgpu_cs_p1_user_fence: a one-page buffer of this open, with the
-    // 8-byte fence inside it. Its GPU address in this space is what the
-    // ring writes at emit time; without a mapping the CPU fallback writes
-    // on retire instead.
+    // 8-byte fence inside it, and never a userptr (EINVAL). Its GPU address
+    // in this space is what the ring writes at emit time; without a mapping
+    // the CPU fallback writes on retire instead.
     let user_fence = match submission.user_fence {
         Some((handle, offset)) => {
             let object = gem.lookup(handle).ok_or(FsError::InvalidData)?;
-            if object.byte_len != 4096 || offset > 4096 - 8 {
+            if object.byte_len != 4096 || offset > 4096 - 8 || object.is_userptr() {
                 return Err(FsError::InvalidData);
             }
             submission.user_fence_addr = vm.va_of(&object, u64::from(offset), 8);
@@ -1565,6 +1582,7 @@ async fn wait_fences(
             None => return reply(true, i as u32),
         }
     }
+    let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(5000);
     loop {
         if let Some(i) = tickets.iter().position(|j| j.engine.signalled(j.seq)) {
             if let Some(error) = tickets[i].engine.error(tickets[i].seq) {
@@ -1572,7 +1590,7 @@ async fn wait_fences(
             }
             return reply(true, i as u32);
         }
-        if narf_time::monotonic_ns() >= deadline {
+        if poll_cap.tripped() || narf_time::monotonic_ns() >= deadline {
             return reply(false, !0);
         }
         nap().await;

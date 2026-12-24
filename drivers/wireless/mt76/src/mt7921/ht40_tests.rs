@@ -15,6 +15,7 @@ fn domain(channel: u8) -> narf_wireless::reg::RegulatoryDomain {
             max_bandwidth_mhz: 40,
             max_power_dbm: 17,
             flags: narf_wireless::reg::RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }
@@ -71,6 +72,7 @@ fn mt76_ht40_occupied_policy_overlap_power_and_legacy_fallback() -> TestResult {
             max_bandwidth_mhz: 40,
             max_power_dbm: 12,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         });
         if TxPermission::from_domain40(&db, primary, secondary).is_none_or(|p| p.power_dbm != 12)
             || grant.current(&db)

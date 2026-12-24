@@ -2,28 +2,21 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! exFAT page-cache coherence matrix (#742): the read-only column.
+//! exFAT page-cache coherence matrix (#742).
 //!
-//! exFAT content is immutable within a mount today — `write` and
-//! `truncate` are `Unsupported` stubs and the crate has no
-//! create/unlink/rename — which is exactly why its cache generation
-//! may be constant per entry (#681). The matrix therefore pins the
-//! two halves of that bargain:
+//! exFAT is writable; its cache generation is the volume's tick
+//! for the entry's slot position, bumped ahead of every content
+//! mutation (#681). The matrix pins both halves:
 //!
 //! * the read/fault side works through the generic page cache: two
 //!   opens of one file fault the same retained pages in and read
-//!   the same bytes, and the generation both opens report is the
-//!   same constant before and after the faults;
-//! * the immutability side holds at the syscall surface:
-//!   `pwrite64` and `ftruncate` fail, and the file is byte-identical
-//!   afterwards. Together with the driver-level tripwire
-//!   (`smoke_exfat_cache_generation_constant_until_writable`), this
-//!   is what the future write path must break loudly, on its way to
-//!   bumping the writable epoch first.
-//!
-//! The write-side scenarios of the matrix (fault→write coherence,
-//! truncate-grow, msync) are not applicable until exFAT grows a
-//! write path.
+//!   the same bytes, and the generation both opens report does not
+//!   move under faults and reads;
+//! * the write side at the syscall surface: `pwrite64` and
+//!   `ftruncate` succeed, the generation moves for both opens,
+//!   and the new bytes/size are what the other open reads. The
+//!   driver-level counterpart is
+//!   `smoke_exfat_cache_generation_bumps_on_write`.
 
 use alloc::sync::Arc;
 
@@ -211,11 +204,16 @@ kernel_test_in!(
     smoke_exfat_fault_read_two_opens
 );
 
-/// The immutability half of the #681 bargain at the syscall
-/// surface: writes and truncates fail, and the file is untouched.
-fn smoke_exfat_write_and_truncate_are_unsupported() -> TestResult {
+/// The write half of the #681 bargain at the syscall surface:
+/// writes and truncates succeed, bump the generation for both
+/// opens, and are visible through the other open.
+fn smoke_exfat_write_and_truncate_bump_generation() -> TestResult {
     let seed = content(600);
     with_exfat(&seed, |fx| {
+        let g0 = fx.ops1.mmap_cache_generation();
+        if g0.is_none() || fx.ops2.mmap_cache_generation() != g0 {
+            return Err("two opens disagree on the generation before writing");
+        }
         let buf = alloc::vec![0xABu8; 16];
         let args = SyscallArgs {
             arg0: fx.fd1,
@@ -225,23 +223,39 @@ fn smoke_exfat_write_and_truncate_are_unsupported() -> TestResult {
             arg4: 0,
             arg5: 0,
         };
-        if let Some(16) = call(Syscall::Pwrite64.raw(), args) {
-            return Err("pwrite64 on an exFAT file unexpectedly succeeded");
+        if call(Syscall::Pwrite64.raw(), args) != Some(16) {
+            return Err("pwrite64 on an exFAT file failed");
         }
-        if let Some(0) = call(Syscall::Ftruncate.raw(), a1(fx.fd1, PAGE)) {
-            return Err("ftruncate on an exFAT file unexpectedly succeeded");
+        let g1 = fx.ops1.mmap_cache_generation();
+        if g1.is_none() || g1 == g0 || fx.ops2.mmap_cache_generation() != g1 {
+            return Err("pwrite64 did not bump the generation for both opens");
         }
         let mut disk = alloc::vec![0u8; 600];
         pread(fx.fd2, &mut disk, 0)?;
-        if disk != seed {
-            return Err("the failed mutations disturbed the file's bytes");
+        if disk[..16] != buf[..] || disk[16..] != seed[16..] {
+            return Err("the other open does not read the written bytes");
+        }
+        if call(Syscall::Ftruncate.raw(), a1(fx.fd1, PAGE)) != Some(0) {
+            return Err("ftruncate on an exFAT file failed");
+        }
+        let g2 = fx.ops1.mmap_cache_generation();
+        if g2.is_none() || g2 == g1 || fx.ops2.mmap_cache_generation() != g2 {
+            return Err("ftruncate did not bump the generation for both opens");
+        }
+        // The pre-truncate bytes survive the grow (zero-fill of
+        // the grown range is covered by the driver-level test;
+        // this open's stat snapshot still says 600).
+        let mut disk = alloc::vec![0u8; 600];
+        pread(fx.fd2, &mut disk, 0)?;
+        if disk[..16] != buf[..] || disk[16..] != seed[16..] {
+            return Err("truncate-grow disturbed the existing bytes");
         }
         Ok(())
     })
 }
 kernel_test_in!(
     "syscall_abi/coherence/exfat",
-    smoke_exfat_write_and_truncate_are_unsupported
+    smoke_exfat_write_and_truncate_bump_generation
 );
 
 // ── Fixture image ───────────────────────────────────────────────
@@ -327,6 +341,7 @@ fn exfat_image(file_name: &str, file_data: &[u8]) -> alloc::vec::Vec<u8> {
     }
     // Up-case table: 128 explicit ASCII entries + 0xFFFF escape.
     let upcase_stream_len: u32 = (0x80 * 2) + 4;
+    let upcase_table_checksum: u32;
     {
         let upcase_lba = (CLUSTER_HEAP_OFFSET + (UPCASE_CLUSTER - 2) * SECTORS_PER_CLUSTER) as u64;
         let s = lba_off(&mut img, upcase_lba);
@@ -341,6 +356,8 @@ fn exfat_image(file_name: &str, file_data: &[u8]) -> alloc::vec::Vec<u8> {
         let off = 0x80 * 2;
         s[off..off + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
         s[off + 2..off + 4].copy_from_slice(&((0x10000 - 0x80) as u16).to_le_bytes());
+        upcase_table_checksum =
+            narf_drivers_fs_exfat::upcase::upcase_checksum(&s[..upcase_stream_len as usize]);
     }
     // Allocation bitmap: clusters 2..=(4 + file_clusters) in use.
     let bitmap_byte_count: u64 = (CLUSTER_COUNT as u64).div_ceil(8);
@@ -363,6 +380,7 @@ fn exfat_image(file_name: &str, file_data: &[u8]) -> alloc::vec::Vec<u8> {
         write_le_u64(bm, 24, bitmap_byte_count);
         let uc = &mut s[32..64];
         uc[0] = entry_type::UPCASE_TABLE;
+        write_le_u32(uc, 4, upcase_table_checksum);
         write_le_u32(uc, 20, UPCASE_CLUSTER);
         write_le_u64(uc, 24, upcase_stream_len as u64);
 
@@ -398,12 +416,35 @@ fn exfat_image(file_name: &str, file_data: &[u8]) -> alloc::vec::Vec<u8> {
                 }
             }
         }
+        let group_len = (2 + name_slots as usize) * 32;
+        narf_drivers_fs_exfat::dir::finalize_set_checksum(&mut s[64..64 + group_len]);
     }
     // File data: the contiguous cluster run at FILE_CLUSTER.
     {
         let file_lba = (CLUSTER_HEAP_OFFSET + (FILE_CLUSTER - 2) * SECTORS_PER_CLUSTER) as u64;
         let start = file_lba as usize * LBS;
         img[start..start + file_data.len()].copy_from_slice(file_data);
+    }
+    // Boot-region checksum (§3.4) + backup boot region, so the
+    // volume mounts writable.
+    {
+        let mut checksum: u32 = 0;
+        for lba in 0..11usize {
+            for i in 0..LBS {
+                if lba == 0 && (i == 106 || i == 107 || i == 112) {
+                    continue;
+                }
+                let b = img[lba * LBS + i];
+                checksum = ((checksum & 1) << 31)
+                    .wrapping_add(checksum >> 1)
+                    .wrapping_add(u32::from(b));
+            }
+        }
+        for chunk in img[11 * LBS..12 * LBS].chunks_exact_mut(4) {
+            chunk.copy_from_slice(&checksum.to_le_bytes());
+        }
+        let (main, backup) = img.split_at_mut(12 * LBS);
+        backup[..12 * LBS].copy_from_slice(&main[..12 * LBS]);
     }
     img
 }

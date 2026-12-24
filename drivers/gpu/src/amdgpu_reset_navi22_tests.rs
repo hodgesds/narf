@@ -93,6 +93,10 @@ fn vbios(body: Option<&[u8]>) -> Vec<u8> {
 struct Fake {
     sos: u32,
     smu_version: Option<u32>,
+    /// MP1_C2PMSG_90 before this owner's first message: the response to
+    /// the last message the booted driver sent (OK), or 0 when PMFW never
+    /// answered it.
+    idle_response: u32,
     mode1_status: u32,
     mode1_drops_before_ack: bool,
     tos: u32,
@@ -117,6 +121,7 @@ impl Fake {
         Self {
             sos: 0x0004_0021,
             smu_version: Some(0x003a_4f00),
+            idle_response: 1,
             mode1_status: 1,
             mode1_drops_before_ack: false,
             tos: READY,
@@ -194,6 +199,7 @@ impl Io for Fake {
                 self.mode1_status
             }
             (ARGUMENT, Some(GET_SMU_VERSION)) => self.smu_version.unwrap_or(0),
+            (RESPONSE, None) => self.idle_response,
             _ => 0,
         }
     }
@@ -285,6 +291,18 @@ fn engine(io: Fake) -> Engine<Fake> {
         vbios: Some(vbios(None)),
         scratch: SCRATCH,
         post: None,
+        smu_version: None,
+        fw_init: true,
+    }
+}
+/// `Reset::new_recovery`'s engine: SMU_FW_RUNTIME, with the PMFW version
+/// the booted SMU owner cached.
+fn recovery(io: Fake, smu_version: Option<u32>) -> Engine<Fake> {
+    Engine {
+        mode: Mode::Recovery,
+        smu_version,
+        fw_init: smu_version.is_none(),
+        ..engine(io)
     }
 }
 /// The register writes ASIC_Init makes on the synthetic VBIOS.
@@ -573,18 +591,26 @@ kernel_test_in!(
 
 fn reset_navi22_recovery_mode_always_resets() -> TestResult {
     // Recovery never takes the cold-card shortcut, and runs the same core.
-    let mut e = engine(Fake {
-        sos: 0,
-        clears_s7: false,
-        ..Fake::posted()
-    });
-    e.mode = Mode::Recovery;
+    // For gpu_recover (the owner's PMFW version cached) with SOS silent
+    // (C2PMSG_81 == 0), sienna_cichlid_is_mode1_reset_supported is false
+    // whatever the PMFW version: the reset goes through the PSP.
+    let mut e = recovery(
+        Fake {
+            sos: 0,
+            clears_s7: false,
+            ..Fake::posted()
+        },
+        Some(0x003a_4f00),
+    );
     // amdgpu_device_reinit_after_reset posts after every full reset, even
     // if BIOS_SCRATCH_7 survived.
     match run(e.run()) {
         Ok(Some(report))
-            if report.method == Method::Smu && report.sos_before == 0 && report.post.ran => {}
+            if report.method == Method::Psp && report.sos_before == 0 && report.post.ran => {}
         _ => return TestResult::Fail("recovery skipped or failed the mode1 reset"),
+    }
+    if e.io.events.iter().any(|ev| matches!(ev, Event::Mp1(..))) {
+        return TestResult::Fail("SMU mode1 chosen with SOS not running");
     }
     if e.io.events.first() != Some(&Event::Reg(S3, 0x10 | ATOM_S3_ASIC_GUI_ENGINE_HUNG))
         || !e.io.events.contains(&Event::Restore)
@@ -595,11 +621,31 @@ fn reset_navi22_recovery_mode_always_resets() -> TestResult {
     if run(e.run()) != Err(Error::Busy) {
         return TestResult::Fail("recovery reset replayed");
     }
+    // The rebuild after S3 or BACO resume (`ColdBoot::into_resumed`) knows
+    // no running PMFW: it asks for the version, unpolled, and the version
+    // alone picks SMU mode1, as before; Linux resets nothing there.
     let mut e = engine(Fake {
-        sos: u32::MAX,
+        sos: 0,
+        idle_response: 0,
+        clears_s7: false,
         ..Fake::posted()
     });
     e.mode = Mode::Recovery;
+    match run(e.run()) {
+        Ok(Some(report))
+            if report.method == Method::Smu && report.sos_before == 0 && report.post.ran => {}
+        _ => return TestResult::Fail("resume rebuild skipped or failed the mode1 reset"),
+    }
+    if !e.io.events.contains(&Event::Mp1(MESSAGE, GET_SMU_VERSION)) {
+        return TestResult::Fail("resume rebuild did not ask PMFW for its version");
+    }
+    let mut e = recovery(
+        Fake {
+            sos: u32::MAX,
+            ..Fake::posted()
+        },
+        Some(0x003a_4f00),
+    );
     if run(e.run()) != Err(Error::DeviceGone) || !e.io.events.is_empty() {
         return TestResult::Fail("lost device reset");
     }
@@ -608,6 +654,122 @@ fn reset_navi22_recovery_mode_always_resets() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/amdgpu/navi22",
     reset_navi22_recovery_mode_always_resets
+);
+
+/// `amdgpu_device_gpu_recover`'s mode1 on a booted card: the SMU owner
+/// already read the PMFW version, so `smu_cmn_get_smc_version` sends no
+/// GetSmuVersion, and Mode1Reset first finds the previous message answered
+/// (pre-poll). A PMFW too old for SMU mode1 goes through the PSP, still
+/// without a version message.
+fn reset_navi22_recovery_uses_the_cached_pmfw_version() -> TestResult {
+    let mut e = recovery(
+        Fake {
+            // A version message would be refused: none may be sent.
+            smu_version: None,
+            ..Fake::posted()
+        },
+        Some(0x003a_4f00),
+    );
+    let report = match run(e.run()) {
+        Ok(Some(report)) => report,
+        _ => return TestResult::Fail("recovery mode1 reset failed"),
+    };
+    if report.method != Method::Smu || report.smu_version != Some(0x003a_4f00) || !report.post.ran {
+        return TestResult::Fail("recovery did not use the cached PMFW version");
+    }
+    let expected = [
+        Event::Reg(S3, 0x10 | ATOM_S3_ASIC_GUI_ENGINE_HUNG),
+        Event::SaveQuiesce,
+        Event::Mp1(RESPONSE, 0),
+        Event::Mp1(ARGUMENT, 0),
+        Event::Mp1(MESSAGE, MODE1_RESET),
+        Event::Restore,
+        Event::Reg(S3, 0x10),
+    ]
+    .into_iter()
+    .chain(asic_init_writes())
+    .collect::<Vec<_>>();
+    if e.io.events != expected || e.io.stray != 0 {
+        return TestResult::Fail("recovery reset sequence");
+    }
+    let mut e = recovery(
+        Fake {
+            smu_version: None,
+            ..Fake::posted()
+        },
+        Some(0x003a_19ff),
+    );
+    match run(e.run()) {
+        Ok(Some(report)) if report.method == Method::Psp => {}
+        _ => return TestResult::Fail("old cached PMFW did not take the PSP mode1"),
+    }
+    if e.io.events.iter().any(|ev| matches!(ev, Event::Mp1(..))) {
+        return TestResult::Fail("PMFW asked for its version during recovery");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/navi22",
+    reset_navi22_recovery_uses_the_cached_pmfw_version
+);
+
+/// The 2026-12-16 RX 6750 XT hang: DisallowGfxOff timed out (MP1 response
+/// still 0) and recovery then reset and posted a card PMFW never reset,
+/// leaving ASIC_Init stuck for atom.c's 20 s. Linux's Mode1Reset pre-poll
+/// finds the mailbox still busy and fails the reset (`-ETIME`, "GPU mode1
+/// reset failed") before any message, PSP command, PCI restore or post.
+/// The pre-poll waits the message timeout for a late answer first.
+fn reset_navi22_recovery_refuses_a_hung_pmfw_mailbox() -> TestResult {
+    let mut e = recovery(
+        Fake {
+            idle_response: 0,
+            ..Fake::posted()
+        },
+        Some(0x003a_4f00),
+    );
+    if run(e.run()) != Err(Error::Timeout) || e.state != State::Failed {
+        return TestResult::Fail("recovery reset through a hung PMFW mailbox");
+    }
+    if e.io.events
+        != [
+            Event::Reg(S3, 0x10 | ATOM_S3_ASIC_GUI_ENGINE_HUNG),
+            Event::SaveQuiesce,
+        ]
+        || e.post.is_some()
+        || e.io.clock < MESSAGE_MS
+    {
+        return TestResult::Fail("hung mailbox: message, restore or post issued");
+    }
+    if run(e.run()) != Err(Error::Busy) {
+        return TestResult::Fail("failed recovery reset replayed");
+    }
+    // An undecodable response (SMU_RESP_DEBUG_END) refuses at once.
+    let mut e = recovery(
+        Fake {
+            idle_response: 0xfb,
+            ..Fake::posted()
+        },
+        Some(0x003a_4f00),
+    );
+    if run(e.run()) != Err(Error::Rejected(0xfb))
+        || e.io.events.iter().any(|ev| matches!(ev, Event::Mp1(..)))
+    {
+        return TestResult::Fail("Mode1Reset sent after an undecodable response");
+    }
+    // Reset on init still sends its first message unpolled (SMU_FW_INIT).
+    let mut e = engine(Fake {
+        idle_response: 0,
+        ..Fake::posted()
+    });
+    match run(e.run()) {
+        Ok(Some(report)) if report.method == Method::Smu => {}
+        _ => return TestResult::Fail("reset on init pre-polled its first message"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/navi22",
+    reset_navi22_recovery_refuses_a_hung_pmfw_mailbox
 );
 
 fn reset_navi22_cold_card_without_init_complete_is_posted() -> TestResult {

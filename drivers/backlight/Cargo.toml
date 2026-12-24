@@ -26,6 +26,7 @@ narf-filesystem   = { path = "../../filesystem" }
 narf-driver-runtime = { path = "../runtime", default-features = false, features = ["kernel"] }
 narf-memory       = { path = "../../memory" }
 narf-pwm          = { path = "../../pwm" }
+narf-regulator    = { path = "../../regulator" }
 async-trait       = "0.1"
 
 [features]

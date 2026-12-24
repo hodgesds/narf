@@ -632,7 +632,9 @@ pub(crate) fn refresh(slot: &mut crate::TaskSlot, cpu: usize) {
             desired.config.priority(),
             slot.spec.cgroup.weight,
         );
-        if old_weight != new_weight {
+        let old_class = slot.spec.class;
+        let new_class = desired.config.class();
+        if old_weight != new_weight || old_class != new_class {
             // `fold_direct_runtime` borrows the whole slot, which conflicts
             // with the live `user` borrow; fold through the disjoint fields
             // instead, charging at the old weight exactly as it would.
@@ -640,19 +642,25 @@ pub(crate) fn refresh(slot: &mut crate::TaskSlot, cpu: usize) {
             slot.vruntime = slot
                 .vruntime
                 .wrapping_add(crate::eevdf::calc_delta_fair(direct, old_weight));
-            slot.vruntime = crate::eevdf::reweight_vruntime(
-                slot.vruntime,
-                crate::vfloor(cpu),
-                old_weight,
-                new_weight,
-            );
+            let floor = crate::vfloor(cpu, old_class);
+            slot.vruntime = if old_class == new_class {
+                crate::eevdf::reweight_vruntime(slot.vruntime, floor, old_weight, new_weight)
+            } else {
+                crate::eevdf::rebase_vruntime(
+                    slot.vruntime,
+                    floor,
+                    crate::vfloor(cpu, new_class),
+                    old_weight,
+                    new_weight,
+                )
+            };
         }
         if let Some(order) = desired.order {
             user.control.order.store(order, Ordering::Release);
         }
         user.config = desired.config;
         user.authority = desired.authority;
-        slot.spec.class = user.config.class();
+        slot.spec.class = new_class;
         slot.spec.priority = user.config.priority();
         slot.spec.budget_cap = if user.config.policy.needs_authority() {
             user.authority
@@ -754,7 +762,7 @@ pub(crate) fn request_slice_cycles(slot: &crate::TaskSlot) -> u64 {
             if user.config.slice_cycles != 0 {
                 user.config.slice_cycles
             } else {
-                crate::tunables::base_slice_cycles()
+                crate::boost::slice_cycles(slot)
             }
         }
         Some(user) if user.config.slice_cycles != 0 => user.config.slice_cycles,
@@ -1047,7 +1055,7 @@ pub(crate) fn reset_for_test() {
 }
 
 #[cfg(feature = "kernel-test")]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Affinity, CpuId, TaskSpec};
     use alloc::{boxed::Box, collections::VecDeque};
@@ -1061,7 +1069,17 @@ mod tests {
         ))
     }
 
-    fn slot() -> crate::TaskSlot {
+    /// [`slot`] with a slice of its own, as `sched_setattr` gives it.
+    pub(crate) fn slot_with_slice(cycles: u64) -> crate::TaskSlot {
+        let mut slot = slot();
+        if let Some(user) = slot.user_scheduling.as_mut() {
+            user.config.slice_cycles = cycles;
+        }
+        slot
+    }
+
+    /// A runnable user task of the default class, on this CPU and in no queue.
+    pub(crate) fn slot() -> crate::TaskSlot {
         let id = alloc_user_task_id();
         let cpu = narf_lib::percpu::current_cpu();
         let spec = TaskSpec {
@@ -1290,7 +1308,7 @@ mod tests {
         };
         set_user_scheduling(batch.id, request, None).unwrap();
         refresh(&mut batch, cpu);
-        let floor = crate::vfloor(cpu);
+        let floor = crate::vfloor(cpu, crate::SchedClass::Default);
         normal.vruntime = floor + 4 * crate::EEVDF_BASE_SLICE;
         batch.vruntime = floor;
         let batch_id = batch.id;
@@ -1338,7 +1356,7 @@ mod tests {
         )
         .unwrap();
         refresh(&mut a, cpu);
-        let floor = crate::vfloor(cpu);
+        let floor = crate::vfloor(cpu, crate::SchedClass::Default);
         a.vruntime = floor.saturating_sub(crate::EEVDF_BASE_SLICE);
         set_user_scheduling(
             a.id,
@@ -1403,6 +1421,7 @@ mod tests {
                 // Synthetic runner is in no cgroup: default weight,
                 // not idle.
                 cgroup: crate::priority::CgroupCpuConfig::default(),
+                boost_level: 0,
             },
         };
         let queue = VecDeque::from([batch]);
@@ -1682,10 +1701,10 @@ mod tests {
     // SCHED_DEADLINE sits above SCHED_FIFO 99, orders by earliest
     // absolute deadline, throttles on CBS runtime exhaustion (with an
     // overrun record), and replenishes at the absolute deadline. The
-    // reservations are in millions of cycles: the CBS server arms
-    // against the real clock, so a deadline a few thousand cycles out
+    // reservations are in billions of cycles: the CBS server arms
+    // against the real clock, so a deadline a few million cycles out
     // has already replenished by the time the fixture asserts the
-    // throttle.
+    // throttle on a slow or emulated CPU.
     fn smoke_user_deadline_preempts_fifo99_throttles_and_replenishes() -> TestResult {
         crate::__reset_queues_for_test();
         let grant = authority();
@@ -1694,8 +1713,8 @@ mod tests {
         let late = slot();
         let early = slot();
         configure(&fifo, UserPolicy::Fifo, 99, &grant);
-        configure_dl(&late, 1_000_000, 9_000_000, 10_000_000, &grant);
-        configure_dl(&early, 1_000_000, 2_000_000, 10_000_000, &grant);
+        configure_dl(&late, 1_000_000_000, 9_000_000_000, 10_000_000_000, &grant);
+        configure_dl(&early, 1_000_000_000, 2_000_000_000, 10_000_000_000, &grant);
         let fifo_id = fifo.id;
         let late_id = late.id;
         let early_id = early.id;
@@ -1708,7 +1727,7 @@ mod tests {
             Some(deadline) => deadline,
             None => return TestResult::Fail("DL server did not arm on dispatch view"),
         };
-        charge(&early, cpu, 1_000_000);
+        charge(&early, cpu, 1_000_000_000);
         if budget_view(&early, narf_time::now_cycles()).eligibility != BudgetEligibility::Throttled
         {
             return TestResult::Fail("exhausted DL runtime did not throttle");
@@ -1721,7 +1740,7 @@ mod tests {
         if late.id != late_id {
             return TestResult::Fail("throttled DL task blocked the next DL task");
         }
-        charge(&late, cpu, 1_000_000);
+        charge(&late, cpu, 1_000_000_000);
         q.push_back(late);
         let fifo = pick(&mut q);
         if fifo.id != fifo_id {
@@ -1733,8 +1752,8 @@ mod tests {
         let early = q.iter().find(|slot| slot.id == early_id).unwrap();
         let view = budget_view(early, abs_deadline);
         if view.eligibility != BudgetEligibility::Eligible
-            || view.remaining_cycles != 1_000_000
-            || view.replenish_at_cycles != Some(abs_deadline + 10_000_000)
+            || view.remaining_cycles != 1_000_000_000
+            || view.replenish_at_cycles != Some(abs_deadline + 10_000_000_000)
         {
             return TestResult::Fail("DL runtime did not replenish at its deadline");
         }

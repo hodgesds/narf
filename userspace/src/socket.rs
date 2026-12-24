@@ -17,7 +17,7 @@
 //! existing `read`/`write`/`close` syscalls work on a socket fd
 //! transparently.
 //!
-//! Stage-1 family: AF_UNIX SOCK_STREAM. A bound listener
+//! Stage-1 family: AF_UNIX SOCK_STREAM. A bound socket
 //! registers its path in a global `LISTENERS` map; `connect()`
 //! finds it, builds two SPSC ring buffers (one per direction),
 //! and pushes a fresh accepted endpoint into the listener's
@@ -34,19 +34,36 @@ use alloc::vec::Vec;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
-use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat};
+use narf_filesystem::{FileOps, FsError, FsFuture, InodeHold, InodeKey, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
 
+pub(crate) mod af_alg;
+mod alt;
+pub(crate) mod can;
 mod inet6_dgram;
 mod inet_dgram;
 mod inet_port;
 mod inet_raw;
+mod ktls;
+mod sockmap;
+#[cfg(feature = "kernel-test")]
+mod sockmap_tests;
+pub(crate) use ktls::render_tls_stat;
 pub(crate) mod packet;
+pub(crate) mod pfkey;
 pub(crate) mod proc_sockets;
 mod sockopt;
 mod tstamp;
+mod ulp;
+pub(crate) mod xfrm;
+pub use af_alg::{AF_ALG, SOL_ALG};
+pub use can::{
+    AF_CAN, CAN_BCM, CAN_ISOTP, CAN_J1939, CAN_NPROTO, CAN_RAW, SOL_CAN_BCM, SOL_CAN_ISOTP,
+    SOL_CAN_J1939, SOL_CAN_RAW,
+};
 pub use inet_dgram::{MSG_ERRQUEUE, SOCKADDR_IN_BODY_LEN};
 pub use packet::{AF_PACKET, SOCK_PACKET, SOL_PACKET};
+pub use pfkey::{AF_KEY, PF_KEY_V2};
 pub use proc_sockets::{
     raw4_snapshot_in, raw6_snapshot_in, tcp4_loopback_snapshot_in, tcp6_loopback_snapshot_in,
 };
@@ -95,10 +112,15 @@ pub const NETLINK_ROUTE: u32 = 0;
 /// `NETLINK_SOCK_DIAG` — Linux socket-table diagnostics used by `ss`.
 /// IPv4 TCP and UDP dumps are sourced from the kernel stack snapshots.
 pub const NETLINK_SOCK_DIAG: u32 = 4;
+/// `NETLINK_XFRM` — the IPsec key-manager protocol (`ip xfrm`, IKE daemons).
+pub const NETLINK_XFRM: u32 = 6;
 /// `NETLINK_AUDIT` — the kernel audit status and rule-enumeration protocol.
 pub const NETLINK_AUDIT: u32 = 9;
 /// `NETLINK_NETFILTER` — read-only nfnetlink conntrack dumps.
 pub const NETLINK_NETFILTER: u32 = 12;
+/// `NETLINK_CRYPTO` — the crypto API registry (`crypto_user`), answered by
+/// `narf_net::netlink_crypto`.
+pub const NETLINK_CRYPTO: u32 = narf_net::netlink_crypto::NETLINK_CRYPTO;
 /// `NETLINK_KOBJECT_UEVENT` — the udev hotplug-monitor netlink protocol.
 /// libudev opens `socket(AF_NETLINK, SOCK_DGRAM|SOCK_RAW, 15)` and reads
 /// device-uevent messages off it; we bridge it to the kernel uevent ring.
@@ -112,6 +134,8 @@ pub const NETLINK_GENERIC: u32 = 16;
 /// `btmgmt`) opens `socket(AF_BLUETOOTH, SOCK_RAW, BTPROTO_HCI)` and selects a
 /// channel via `bind(sockaddr_hci)`; the mgmt API is `HCI_CHANNEL_CONTROL`.
 pub const AF_BLUETOOTH: u16 = 31;
+/// Linux `AF_VSOCK`.
+pub const AF_VSOCK: u16 = 40;
 /// `BT_MAX_PROTO` = `BTPROTO_LAST(ISO=8) + 1` (net/bluetooth/af_bluetooth.c).
 pub const BT_MAX_PROTO: i32 = 9;
 /// Bluetooth protocols (include/net/bluetooth/bluetooth.h). BTPROTO_HCI is the
@@ -273,6 +297,10 @@ pub const BTPROTO_RFCOMM: u32 = 3;
 /// BNEP (PAN): a control-only socket for the `BNEPCONNADD` ioctls
 /// (net/bluetooth/bnep/sock.c).
 pub const BTPROTO_BNEP: u32 = 4;
+/// ISO (LE Audio): CIS/BIG isochronous socket
+/// (net/bluetooth/iso_sock.c). Admitted only once the
+/// pump ISO datapath installs its handler (#4062).
+pub const BTPROTO_ISO: u32 = 8;
 /// `sockaddr_hci.hci_channel` values (include/net/bluetooth/hci_sock.h).
 pub const HCI_CHANNEL_RAW: u16 = 0;
 pub const HCI_CHANNEL_USER: u16 = 1;
@@ -282,6 +310,33 @@ pub const HCI_CHANNEL_LOGGING: u16 = 4;
 /// `sockaddr_hci.hci_dev` sentinel meaning "no specific controller" — used by
 /// the mgmt/monitor channels (include/net/bluetooth/hci_sock.h).
 pub const HCI_DEV_NONE: u16 = 0xffff;
+/// HCI packet types on a raw socket (include/net/bluetooth/hci.h).
+const HCI_COMMAND_PKT: u8 = 0x01;
+const HCI_EVENT_PKT: u8 = 0x04;
+/// `sizeof(struct hci_ufilter)`: a 32-bit packet type mask, a 64-bit event
+/// mask, a 16-bit opcode and padding.
+const HCI_FILTER_LEN: usize = 16;
+/// Messages that wait unread on one HCI socket; any more are dropped.
+const HCI_RX_LIMIT: usize = 256;
+/// `hci_sec_filter` (net/bluetooth/hci_sock.c): the packet types, the events
+/// and, by command group and in-group number, the commands that a raw HCI
+/// socket may use without `CAP_NET_RAW`. The commands query the controller,
+/// look for devices or read the state of a link.
+const HCI_SEC_TYPE_MASK: u32 = 0x10;
+const HCI_SEC_EVENT_MASK: u64 = 0x0000_b00c_1000_d9fe;
+const HCI_SEC_OCF_MASK: [[u32; 4]; 6] = [
+    [0, 0, 0, 0],
+    // OGF_LINK_CTL
+    [0xbe00_0006, 0x0000_0001, 0, 0],
+    // OGF_LINK_POLICY
+    [0x0000_5200, 0, 0, 0],
+    // OGF_HOST_CTL
+    [0xaab0_0200, 0x2b40_2aaa, 0x0522_0154, 0],
+    // OGF_INFO_PARAM
+    [0x0000_02be, 0, 0, 0],
+    // OGF_STATUS_PARAM
+    [0x0000_00ea, 0, 0, 0],
+];
 
 /// `sockaddr_nl` body (the bytes after the 2-byte `nl_family`) identifying
 /// the KERNEL as a uevent's sender: `nl_pad=0`, `nl_pid=0` (kernel),
@@ -460,6 +515,13 @@ pub const SHUT_RD: u32 = 0;
 pub const SHUT_WR: u32 = 1;
 pub const SHUT_RDWR: u32 = 2;
 
+/// `sk_shutdown` bits (Linux `include/net/sock.h`): `shutdown(SHUT_RD)`
+/// sets `RCV_SHUTDOWN`, `SHUT_WR` sets `SEND_SHUTDOWN`, `SHUT_RDWR` both
+/// (`(how + 1) & SHUTDOWN_MASK`).
+const RCV_SHUTDOWN: u32 = 0b01;
+const SEND_SHUTDOWN: u32 = 0b10;
+const SHUTDOWN_MASK: u32 = RCV_SHUTDOWN | SEND_SHUTDOWN;
+
 /// `ioctl(fd, SIOCINQ, &int)` — bytes immediately readable. On Linux the
 /// value is shared with `FIONREAD`/`TIOCINQ` (0x541B). For a datagram
 /// socket it reports the size of the *next* pending datagram (0 when the
@@ -478,6 +540,10 @@ pub const SIOCINQ: u32 = 0x541B;
 /// recognised even though the answer is trivially 0.
 pub const SIOCOUTQ: u32 = 0x5411;
 
+/// `ioctl(fd, SIOCATMARK, &int)` — 1 when the read position is at
+/// the TCP urgent mark (`tcp_at_mark`, #4124), else 0.
+pub const SIOCATMARK: u32 = 0x8905;
+
 // ── Socket-option levels and names ──────────────────────────────
 // Numbers match Linux `<linux/socket.h>` / `<netinet/tcp.h>` /
 // `<linux/in.h>`. Used by both handlers.rs and the dispatcher.
@@ -490,6 +556,10 @@ pub const IPPROTO_UDP: u32 = 17;
 pub const IPPROTO_IPV6: u32 = 41;
 pub const IPPROTO_ICMPV6: u32 = 58;
 pub const IPPROTO_RAW: u32 = 255;
+/// `IPPROTO_DCCP` / `IPPROTO_SCTP` / `IPPROTO_MPTCP` (#4092).
+pub const IPPROTO_DCCP: u32 = 33;
+pub const IPPROTO_SCTP: u32 = 132;
+pub const IPPROTO_MPTCP: u32 = 262;
 
 pub const SO_REUSEADDR: u32 = 2;
 pub const SO_TYPE: u32 = 3;
@@ -607,11 +677,99 @@ pub const MSG_TRUNC: u32 = 0x20;
 /// `MSG_NOSIGNAL` (include/linux/socket.h): suppress the `SIGPIPE` that a
 /// broken-pipe send would otherwise raise to the caller.
 pub const MSG_NOSIGNAL: u32 = 0x4000;
+pub const MSG_MORE: u32 = 0x8000;
 /// AF_UNIX datagram send-buffer ceiling. Linux rejects a datagram with
 /// `len > sk_sndbuf - 32` → -EMSGSIZE (`unix_dgram_sendmsg`). NARF does not
 /// track a per-socket SO_SNDBUF, so this uses the Linux default sndbuf
 /// (net.core.wmem_default, 212992) to match the common case.
 const UNIX_DGRAM_SNDBUF: usize = 212992;
+/// `net.unix.max_dgram_qlen` default: a datagram socket's
+/// `sk_max_ack_backlog`. Linux `unix_recvq_full` is
+/// `sk_receive_queue` length > backlog, so 513 datagrams queue and
+/// the next send blocks / answers -EAGAIN (#4095 item 1).
+const UNIX_MAX_DGRAM_QLEN: usize = 512;
+
+/// Linux `unix_recvq_full` for a datagram inbox of `len` packets.
+const fn unix_recvq_full(len: usize) -> bool {
+    len > UNIX_MAX_DGRAM_QLEN
+}
+
+impl SocketFile {
+    /// UDP cork gate (`udp_sendmsg` corking, #4093): when
+    /// `UDP_CORK` is set or the send carries `MSG_MORE`, payload
+    /// accumulates and the send reports success without emitting;
+    /// the first uncorked send (or uncork via setsockopt) flushes
+    /// the accumulated bytes as ONE datagram through `flush`.
+    /// Returns `Some(result)` when the send is fully handled.
+    pub(crate) fn udp_cork_gate(
+        self: &Arc<Self>,
+        buf: &[u8],
+        flags: u32,
+        addr: Option<&SockAddr>,
+        flush: impl FnOnce(&Arc<Self>, &[u8], Option<&SockAddr>) -> SocketOpResult,
+    ) -> Option<SocketOpResult> {
+        let (corked, buffered) = {
+            let o = self.options.lock();
+            (o.ext.udp_cork, !o.ext.udp_cork_buf.is_empty())
+        };
+        if self.options.lock().ext.udp_cork_flushing {
+            return None;
+        }
+        if corked || flags & MSG_MORE != 0 {
+            let mut o = self.options.lock();
+            if o.ext.udp_cork_buf.len() + buf.len() > narf_net::udp_cork::MAX_UDP_PAYLOAD {
+                return Some(SocketOpResult::Err(SockError::MsgSize));
+            }
+            if o.ext.udp_cork_buf.is_empty() {
+                o.ext.udp_cork_addr = addr.cloned();
+            }
+            o.ext.udp_cork_buf.extend_from_slice(buf);
+            return Some(SocketOpResult::Ok(buf.len() as u64));
+        }
+        if buffered {
+            // Final send of a MSG_MORE sequence: append and flush
+            // as one datagram to the captured destination.
+            let (mut combined, saved_addr) = {
+                let mut o = self.options.lock();
+                if o.ext.udp_cork_buf.len() + buf.len() > narf_net::udp_cork::MAX_UDP_PAYLOAD {
+                    return Some(SocketOpResult::Err(SockError::MsgSize));
+                }
+                let combined = core::mem::take(&mut o.ext.udp_cork_buf);
+                let saved = o.ext.udp_cork_addr.take();
+                o.ext.udp_cork_flushing = true;
+                (combined, saved)
+            };
+            combined.extend_from_slice(buf);
+            let result = flush(self, &combined, saved_addr.as_ref().or(addr));
+            self.options.lock().ext.udp_cork_flushing = false;
+            return Some(match result {
+                SocketOpResult::Ok(_) => SocketOpResult::Ok(buf.len() as u64),
+                other => other,
+            });
+        }
+        None
+    }
+
+    /// Flush any corked datagram (uncork / close), #4093.
+    pub(crate) fn udp_cork_flush(self: &Arc<Self>) {
+        let (combined, saved_addr) = {
+            let mut o = self.options.lock();
+            if o.ext.udp_cork_buf.is_empty() || o.ext.udp_cork_flushing {
+                return;
+            }
+            let combined = core::mem::take(&mut o.ext.udp_cork_buf);
+            let saved = o.ext.udp_cork_addr.take();
+            o.ext.udp_cork_flushing = true;
+            (combined, saved)
+        };
+        if self.domain == AF_INET6 {
+            let _ = self.inet6_dgram_send(&combined, 0, saved_addr.as_ref());
+        } else {
+            let _ = self.inet_dgram_send(&combined, 0, saved_addr.as_ref());
+        }
+        self.options.lock().ext.udp_cork_flushing = false;
+    }
+}
 
 // ── Address shape ───────────────────────────────────────────────
 
@@ -663,7 +821,8 @@ pub enum UnixAddr {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct UnixPathKey {
     filesystem: usize,
-    parent_ino: u64,
+    /// The node or, where there is none yet, the directory that `name` is in.
+    inode: InodeKey,
     /// Legacy initramfs directory handles are rebuilt on every lookup and do
     /// not expose an inode. In that case retain the mount-relative parent
     /// spelling as the stable portion of the VFS key.
@@ -692,20 +851,45 @@ impl UnixPathKey {
         Self::compute(path, true)
     }
 
+    /// `unix_find_bsd`: [`Self::for_connect_path`] of a path that the calling
+    /// task asks to connect or send to, which it must be allowed to reach and
+    /// to write to.
+    fn find(path: &str) -> Result<Self, SockError> {
+        let found = crate::handlers::unix_find_path(path).map_err(|errno| match errno {
+            errno::EACCES => SockError::Access,
+            errno => SockError::Stack(errno as i32),
+        })?;
+        Ok(Self::from_parts(found, path))
+    }
+
     fn compute(path: &str, follow_final: bool) -> Self {
-        let (filesystem, parent_ino, fallback_parent_path, name) =
-            crate::handlers::unix_socket_path_key(path, follow_final).unwrap_or((
-                0,
-                0,
-                None,
-                String::from(path),
-            ));
+        Self::from_parts(
+            crate::handlers::unix_socket_path_key(path, follow_final),
+            path,
+        )
+    }
+
+    /// `parts` is `None` for a path in no directory that there is.
+    fn from_parts(parts: Option<crate::handlers::UnixNodeKey>, path: &str) -> Self {
+        const NO_INODE: InodeKey = InodeKey {
+            dev: 0,
+            space: 0,
+            ino: 0,
+        };
+        let (filesystem, inode, fallback_parent_path, name) =
+            parts.unwrap_or_else(|| (0, NO_INODE, None, String::from(path)));
         Self {
             filesystem,
-            parent_ino,
+            inode,
             fallback_parent_path,
             name,
         }
+    }
+
+    /// Whether there was a file when the key was made, so that it is that of an
+    /// inode and not of a name in a directory.
+    fn is_of_node(&self) -> bool {
+        self.name.is_empty()
     }
 }
 
@@ -910,6 +1094,8 @@ pub enum SockError {
     /// (Linux `sk_setsockopt`, net/core/sock.c: SO_TYPE / SO_PROTOCOL /
     /// SO_DOMAIN / SO_ERROR).
     NoProtoOpt,
+    /// `ETOOMANYREFS` — SCM_RIGHTS inflight cap (`unix_attach_fds`).
+    TooManyRefs,
     /// An errno produced by the kernel TCP stack (`narf_net::tcp::core`'s
     /// `*_errno` calls), which already chose Linux's errno for the condition
     /// (e.g. ECONNRESET, ETIMEDOUT, EHOSTUNREACH). Positive value.
@@ -961,6 +1147,7 @@ impl SockError {
             Self::HostUnreach => errno::EHOSTUNREACH as i32,
             Self::Busy => errno::EBUSY as i32,
             Self::NoProtoOpt => errno::ENOPROTOOPT as i32,
+            Self::TooManyRefs => errno::ETOOMANYREFS as i32,
             Self::Stack(e) => e,
         }
     }
@@ -1041,6 +1228,9 @@ pub struct SocketFile {
     /// `sk->sk_uid`: the creator's fsuid (Linux `sock_init_data` →
     /// `current_fsuid()`). The uid column of `/proc/net/{tcp,udp}*`.
     sk_uid: u32,
+    /// The Landlock domain that the socket was made in
+    /// (`sock->file->f_cred`).
+    landlock: Option<Arc<crate::landlock::Domain>>,
     /// Back-reference to this socket's own Arc (set by `Arc::new_cyclic` in
     /// `new`). `FileOps::read`/`write` only receive `&self`, but the
     /// per-family dispatchers need `&Arc<Self>` (bind registration holds
@@ -1112,7 +1302,10 @@ pub struct SocketFile {
     /// This task's in-flight `sendmsg` `SO_PRIORITY` cmsg.
     send_priority: IrqSafeSpinLock<BTreeMap<u64, u32>>,
     /// `sk_shutdown`: `RCV_SHUTDOWN` / `SEND_SHUTDOWN` bits set by
-    /// shutdown(2). Read by the AF_INET datagram path.
+    /// shutdown(2) on every family (#4193) — recorded before the state
+    /// error is returned where Linux does (fresh/bound TCP is ENOTCONN
+    /// yet gains the bits), never cleared by a later `listen()`, and
+    /// folded into poll bits for Fresh/bound/listener states.
     sk_shutdown: AtomicU8,
     /// `sk->sk_rxhash` of a connected AF_INET / AF_INET6 datagram socket:
     /// the hash of the last datagram it queued (`sock_rps_save_rxhash`),
@@ -1131,10 +1324,19 @@ pub struct SocketFile {
     /// with the endpoint so close/listen unregister the same inode even if an
     /// fd crossed into a different mount namespace.
     bound_unix_path: IrqSafeSpinLock<Option<UnixPathKey>>,
+    /// The inode that `bound_unix_path` names (`u->path`). For as long as this
+    /// socket has it, no other inode gets that key.
+    bound_unix_node: IrqSafeSpinLock<Option<InodeHold>>,
     /// Filesystem identity captured by a connected pathname datagram socket.
     /// `connect(2)` resolves its peer once; subsequent `send(2)` calls do not
     /// re-resolve it in whichever namespace happens to own a passed fd.
     connected_unix_path: IrqSafeSpinLock<Option<UnixPathKey>>,
+    /// Name of the connected AF_UNIX stream/seqpacket peer, captured at
+    /// connect() (the listener's address on the client end, the client's
+    /// bound address — if any — on the accepted end). `getpeername` and
+    /// accept()'s address report it; `None` is an unnamed peer (socketpair,
+    /// or a client that never bound), reported as family-only.
+    peer_unix_addr: IrqSafeSpinLock<Option<UnixAddr>>,
     #[cfg(feature = "container")]
     net_namespace: IrqSafeSpinLock<Option<Arc<crate::namespaces::NetNamespace>>>,
     /// Credentials of the process that owns this socket end. Stamped by
@@ -1312,6 +1514,11 @@ pub struct SocketFile {
     /// poll_readiness reconciles it against `subscribed && reader.has_pending()`.
     /// notify(0) stays belt-and-suspenders during the migration.
     uevent_readiness: Arc<narf_lib::readiness::Readiness>,
+    /// The `tls` upper-layer protocol (`TCP_ULP`), see `socket/ktls.rs`.
+    ktls: ktls::KtlsSlot,
+    /// The psock of a socket some sockmap or sockhash holds, see
+    /// `socket/sockmap.rs`.
+    psock: sockmap::PsockSlot,
 }
 
 /// Per-open ICMP echo compatibility state. The net socket is allocated on
@@ -1476,6 +1683,9 @@ impl Default for SockOptions {
 enum SocketState {
     /// Freshly-created, no bind/connect yet.
     Fresh,
+    /// AF_VSOCK / SCTP / DCCP / MPTCP endpoint (#4092), backed by
+    /// `narf_net::alt_proto`.
+    AltProto { id: u32 },
     /// AF_UNIX socket with a local address but not listening or connected.
     UnixBound { addr: UnixAddr },
     /// AF_UNIX listening socket at the named address (pathname or abstract).
@@ -1485,6 +1695,16 @@ enum SocketState {
         /// haven't yet been picked up by `accept()`. The other
         /// half of each pair is given to the connecter.
         pending: VecDeque<Arc<SocketFile>>,
+        /// `sk_max_ack_backlog`: the `listen(2)` backlog clamped to
+        /// `net.core.somaxconn` (#4094). The queue is full when
+        /// `pending.len() > backlog` (Linux `unix_recvq_full`).
+        backlog: u32,
+        /// `sk_shutdown` bits (`RCV_SHUTDOWN`/`SEND_SHUTDOWN`) recorded by
+        /// `shutdown()` on the listener. Linux keeps the socket in
+        /// TCP_LISTEN: a receive shutdown refuses new connects and polls
+        /// `IN|RDNORM|RDHUP` (plus `HUP` once both directions shut), but
+        /// connections already queued stay acceptable.
+        shutdown: u32,
     },
     /// AF_UNIX listening socket whose last descriptor closed:
     /// `unregister()` removed its name from the registry and retired
@@ -1634,6 +1854,10 @@ enum SocketState {
     Packet {
         sock: Arc<narf_net::raw_sock::PacketSock>,
     },
+    /// `AF_KEY` (PF_KEY v2) socket in its network namespace's table.
+    Key { sock: Arc<narf_net::key::PfkeySock> },
+    /// `PF_CAN`/`CAN_RAW` socket in the CAN framework's fan-out.
+    Can { sock: Arc<narf_net::can::CanSock> },
     /// AF_BYPASS / AF_XDP-equivalent socket. Carries an Arc to a
     /// kernel-bypass state struct so `dispatch_op` can route into
     /// `crate::xdp_socket` for the four-ring setup, bind, and
@@ -1662,6 +1886,13 @@ enum SocketState {
     NetlinkSink,
     /// `NETLINK_AUDIT` status and rule-enumeration response queue.
     NetlinkAudit { replies: VecDeque<Vec<u8>> },
+    /// `NETLINK_CRYPTO` registry report / update response queue.
+    NetlinkCrypto { replies: VecDeque<Vec<u8>> },
+    /// `AF_ALG`: unbound, bound to an algorithm, or an operation socket
+    /// accepted from a bound one (`af_alg`).
+    Alg(af_alg::AlgState),
+    /// `NETLINK_XFRM`: replies, dumps and IPsec events.
+    NetlinkXfrm { replies: VecDeque<Vec<u8>> },
     /// `NETLINK_GENERIC` control-family socket. Requests to `nlctrl` queue
     /// generic-netlink family discovery replies here.
     NetlinkGeneric { replies: VecDeque<Vec<u8>> },
@@ -1676,11 +1907,14 @@ enum SocketState {
     Bluetooth {
         dev: u16,
         channel: u16,
+        /// `HCI_SOCK_TRUSTED`: `bind` ran with `CAP_NET_ADMIN`. A mgmt socket
+        /// without it may only read adapter information.
+        trusted: bool,
         replies: VecDeque<Vec<u8>>,
-        /// Raw `struct hci_filter` from setsockopt(SOL_HCI, HCI_FILTER).
-        /// `None` passes every event (a lenient default); `Some` applies the
-        /// type + event-code masks on recv.
-        filter: Option<Vec<u8>>,
+        /// `struct hci_filter` from setsockopt(SOL_HCI, HCI_FILTER), which
+        /// decides what the `RAW` channel receives. It starts out empty and
+        /// lets nothing through.
+        filter: [u8; HCI_FILTER_LEN],
     },
     /// Connection-oriented AF_BLUETOOTH protocols (L2CAP/RFCOMM/SCO; the
     /// protocol is `self.protocol`). `bound` holds the raw sockaddr body set
@@ -1753,11 +1987,69 @@ pub fn deliver_wire_datagram(
 /// Descriptor flags such as `FD_CLOEXEC` belong to the sender's fd slot and
 /// are intentionally not carried. File status flags belong to the open file
 /// description and therefore must survive installation in the receiver.
-#[derive(Clone)]
 pub(crate) struct ScmRightsFile {
     pub(crate) ops: Arc<dyn FileOps>,
     pub(crate) status_flags: u32,
     pub(crate) description: Option<crate::fd::Description>,
+    /// Counted in [`SCM_INFLIGHT`] while queued for a receiver.
+    /// Clones (MSG_PEEK duplicates) are not counted: Linux counts
+    /// the queued reference once, the peek installs its own fd.
+    pub(crate) counted: bool,
+}
+
+/// Queued SCM_RIGHTS references system-wide (Linux
+/// `unix_tot_inflight`, per-user there; NARF has no per-user
+/// accounting object yet, so the cap is global — disclosed on
+/// #4095). Incremented when a batch is queued, decremented when
+/// the queued reference is dropped (received and installed,
+/// discarded with its socket, or refused at queue time).
+static SCM_INFLIGHT: AtomicU64 = AtomicU64::new(0);
+
+impl Clone for ScmRightsFile {
+    fn clone(&self) -> Self {
+        Self {
+            ops: self.ops.clone(),
+            status_flags: self.status_flags,
+            description: self.description.clone(),
+            counted: false,
+        }
+    }
+}
+
+impl Drop for ScmRightsFile {
+    fn drop(&mut self) {
+        if self.counted {
+            SCM_INFLIGHT.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl ScmRightsFile {
+    fn mark_inflight(&mut self) {
+        if !self.counted {
+            self.counted = true;
+            SCM_INFLIGHT.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Linux `unix_attach_fds`: refuse a batch that would push
+/// inflight SCM_RIGHTS past the sender's RLIMIT_NOFILE with
+/// -ETOOMANYREFS, so a sender cannot pin unbounded open files in
+/// receivers' queues.
+fn scm_inflight_check(fds: &[ScmRightsFile]) -> Result<(), SockError> {
+    if fds.is_empty() {
+        return Ok(());
+    }
+    let limit = crate::handlers::task_nofile_limit(crate::handlers::current_task_id());
+    if SCM_INFLIGHT
+        .load(Ordering::Acquire)
+        .saturating_add(fds.len() as u64)
+        > limit
+    {
+        return Err(SockError::TooManyRefs);
+    }
+    Ok(())
 }
 
 /// One enqueued UDP-style datagram. Owns the payload bytes (UDP
@@ -1874,6 +2166,28 @@ fn vlan_ioctl_error(errno: i32) -> FsError {
         95 => FsError::Unsupported,
         _ => FsError::InvalidData,
     }
+}
+
+/// Copy in the ethtool request whose command word, read once and checked by
+/// the caller, is `word`. `copy` fills a buffer from the start of the user's
+/// command struct: first the command's fixed header, then the whole request
+/// the header sizes. That memory stays shared with the program between the
+/// copies, so each keeps `word`, as `__dev_ethtool` keeps `ethcmd`: the
+/// command that runs is the one that was checked.
+pub(crate) fn copy_ethtool_request(
+    word: [u8; 4],
+    mut copy: impl FnMut(&mut [u8]) -> Result<(), FsError>,
+) -> Result<alloc::vec::Vec<u8>, FsError> {
+    let header_len =
+        narf_net::ethtool::header_size(u32::from_ne_bytes(word)).ok_or(FsError::Unsupported)?;
+    let mut request = alloc::vec![0u8; header_len];
+    copy(&mut request)?;
+    request[..word.len()].copy_from_slice(&word);
+    let size = narf_net::ethtool::request_size(&request).map_err(|_| FsError::InvalidPath)?;
+    request.resize(size, 0);
+    copy(&mut request)?;
+    request[..word.len()].copy_from_slice(&word);
+    Ok(request)
 }
 
 fn map_admin_ioctl_error(error: narf_net::AdminError) -> FsError {
@@ -2011,6 +2325,7 @@ impl SocketFile {
                 narf_net::tcp_stack::TCP_USER_TIMEOUT,
                 opts.tcp_user_timeout as i32,
             ),
+            (narf_net::tcp_stack::TCP_LINGER2, opts.tcp_linger2),
             (narf_net::tcp_stack::TCP_MAXSEG, opts.tcp_maxseg as i32),
             (narf_net::tcp_stack::TCP_CORK, opts.tcp_cork as i32),
             (narf_net::tcp_stack::TCP_QUICKACK, opts.tcp_quickack as i32),
@@ -2046,6 +2361,7 @@ impl SocketFile {
         }
         // `sk->sk_priority`: every segment's `skb->priority`.
         let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
+        let _ = narf_net::tcp::core::set_mark(id, opts.ext.mark);
         // `sk->sk_max_pacing_rate` (`SO_MAX_PACING_RATE` set before
         // connect): the EDT pacing ceiling.
         let _ = narf_net::tcp::core::set_max_pacing_rate(id, opts.ext.max_pacing_rate);
@@ -2065,7 +2381,19 @@ impl SocketFile {
         } else {
             0
         };
-        Self::with_protocol_in(domain, kind, protocol, net_ns_id, false)
+        Self::with_protocol_in(domain, kind, protocol, net_ns_id, false, None)
+    }
+
+    /// Wrap an already-created alt-protocol endpoint (an accepted
+    /// AF_VSOCK/SCTP/DCCP/MPTCP connection) in a socket file.
+    fn with_alt_endpoint(
+        domain: u16,
+        kind: u32,
+        protocol: u32,
+        net_ns_id: u64,
+        alt_id: u32,
+    ) -> Arc<Self> {
+        Self::with_protocol_in(domain, kind, protocol, net_ns_id, false, Some(alt_id))
     }
 
     fn with_protocol_in(
@@ -2074,6 +2402,7 @@ impl SocketFile {
         protocol: u32,
         net_ns_id: u64,
         pending_accept: bool,
+        alt_id: Option<u32>,
     ) -> Arc<Self> {
         // `inet_create` resolves protocol 0 to the type's default
         // (`net/ipv4/af_inet.c:281-283`), so SO_PROTOCOL on a
@@ -2083,7 +2412,30 @@ impl SocketFile {
         } else {
             protocol
         };
-        let state = if domain == AF_INET && kind == SOCK_RAW {
+        let state = if let Some(id) = alt_id {
+            SocketState::AltProto { id }
+        } else if domain == AF_VSOCK
+            || (matches!(domain, AF_INET | AF_INET6)
+                && kind != SOCK_RAW
+                && matches!(protocol, IPPROTO_SCTP | IPPROTO_DCCP | IPPROTO_MPTCP))
+        {
+            let alt_kind = if domain == AF_VSOCK {
+                if kind == SOCK_DGRAM {
+                    narf_net::alt_proto::AltKind::VsockDgram
+                } else {
+                    narf_net::alt_proto::AltKind::VsockStream
+                }
+            } else if protocol == IPPROTO_SCTP {
+                narf_net::alt_proto::AltKind::Sctp
+            } else if protocol == IPPROTO_DCCP {
+                narf_net::alt_proto::AltKind::Dccp
+            } else {
+                narf_net::alt_proto::AltKind::Mptcp
+            };
+            SocketState::AltProto {
+                id: narf_net::alt_proto::alt_create(alt_kind),
+            }
+        } else if domain == AF_INET && kind == SOCK_RAW {
             if let Some(transport) = narf_net::icmp_sock::raw::Protocol::from_number(protocol) {
                 transport.install_rx_hook(inet_raw::deliver);
             }
@@ -2116,6 +2468,8 @@ impl SocketFile {
             SocketState::Bypass {
                 state: Arc::new(crate::xdp_socket::XdpSocketState::new()),
             }
+        } else if domain == AF_ALG {
+            SocketState::Alg(af_alg::AlgState::Unbound)
         } else if domain == AF_NETLINK && protocol == NETLINK_ROUTE {
             // rtnetlink dump socket: replies are built on-demand from a
             // send(RTM_GET*) request, so start with an empty reply queue.
@@ -2140,6 +2494,15 @@ impl SocketFile {
             }
         } else if domain == AF_NETLINK && protocol == NETLINK_AUDIT {
             SocketState::NetlinkAudit {
+                replies: VecDeque::new(),
+            }
+        } else if domain == AF_NETLINK && protocol == NETLINK_CRYPTO {
+            SocketState::NetlinkCrypto {
+                replies: VecDeque::new(),
+            }
+        } else if domain == AF_NETLINK && protocol == NETLINK_XFRM {
+            narf_net::xfrm::install_event_sink(SocketFile::broadcast_netlink_xfrm);
+            SocketState::NetlinkXfrm {
                 replies: VecDeque::new(),
             }
         } else if domain == AF_NETLINK && protocol != NETLINK_KOBJECT_UEVENT {
@@ -2201,8 +2564,9 @@ impl SocketFile {
             SocketState::Bluetooth {
                 dev: HCI_DEV_NONE,
                 channel: HCI_CHANNEL_RAW,
+                trusted: false,
                 replies: VecDeque::new(),
-                filter: None,
+                filter: [0; HCI_FILTER_LEN],
             }
         } else if domain == AF_BLUETOOTH {
             // L2CAP / RFCOMM / SCO — connection-oriented protocol family.
@@ -2225,6 +2589,7 @@ impl SocketFile {
             protocol,
             inode: narf_filesystem::inode_id::PseudoFs::Sock.new_inode(),
             sk_uid: crate::handlers::current_fsuid(),
+            landlock: crate::landlock::domain_of(crate::handlers::current_task_id()),
             self_weak: self_weak.clone(),
             unix_pending_accept: AtomicBool::new(pending_accept),
             unix_dgram_established: AtomicBool::new(false),
@@ -2258,7 +2623,9 @@ impl SocketFile {
             net_ns_id: core::sync::atomic::AtomicU64::new(net_ns_id),
             icmp_echo: IrqSafeSpinLock::new(IcmpEchoState::default()),
             bound_unix_path: IrqSafeSpinLock::new(None),
+            bound_unix_node: IrqSafeSpinLock::new(None),
             connected_unix_path: IrqSafeSpinLock::new(None),
+            peer_unix_addr: IrqSafeSpinLock::new(None),
             #[cfg(feature = "container")]
             net_namespace: IrqSafeSpinLock::new(None),
             local_cred: IrqSafeSpinLock::new(Ucred::default()),
@@ -2304,7 +2671,12 @@ impl SocketFile {
             netlink_user_inbox: IrqSafeSpinLock::new(VecDeque::new()),
             netlink_uevent_subscribed: AtomicBool::new(false),
             uevent_readiness: Arc::new(narf_lib::readiness::Readiness::new(0)),
+            ktls: ktls::KtlsSlot::new(),
+            psock: sockmap::PsockSlot::new(),
         });
+        if let Some(id) = socket.alt_id() {
+            alt::register_alt_socket(id, &socket);
+        }
         if proc_sockets::tracked(domain, kind) && !pending_accept {
             proc_sockets::track(&socket);
         }
@@ -2508,18 +2880,12 @@ impl SocketFile {
                 Ok(0)
             }
             _ => {
-                let header_len =
-                    narf_net::ethtool::header_size(ethcmd).ok_or(FsError::Unsupported)?;
-                let mut request = alloc::vec![0u8;header_len];
-                // SAFETY: guarded user copy validates the bounded command header.
-                unsafe { crate::handlers::copy_from_user(&mut request, data) }
-                    .map_err(|_| FsError::BadAddress)?;
-                let size =
-                    narf_net::ethtool::request_size(&request).map_err(|_| FsError::InvalidPath)?;
-                request.resize(size, 0);
-                // SAFETY: codec bounds every variable-length request to 64 KiB.
-                unsafe { crate::handlers::copy_from_user(&mut request, data) }
-                    .map_err(|_| FsError::BadAddress)?;
+                let mut request = copy_ethtool_request(word, |request| {
+                    // SAFETY: guarded user copy; the codec bounds every
+                    // variable-length request to 64 KiB.
+                    unsafe { crate::handlers::copy_from_user(request, data) }
+                        .map_err(|_| FsError::BadAddress)
+                })?;
                 let result = match narf_net::ethtool::dev_ethtool_ioctl(name, &mut request) {
                     Ok(result) => result,
                     Err((e, copied)) => {
@@ -2749,11 +3115,31 @@ impl SocketFile {
         })
     }
 
+    /// Whether the calling task may change this socket's multicast groups:
+    /// Linux `netlink_allowed(sock, NL_CFG_F_NONROOT_RECV)`, asked by
+    /// `netlink_bind` for a non-zero `nl_groups` and by `netlink_setsockopt`
+    /// for both membership options. Of the families NARF implements, those
+    /// below register with that flag; every other one needs CAP_NET_ADMIN over the socket's network
+    /// namespace. Audit has the flag too, and `audit_multicast_bind` then
+    /// asks a socket that joins (`join`) for `capable(CAP_AUDIT_READ)`.
+    fn netlink_groups_allowed(&self, join: bool) -> bool {
+        const CAP_AUDIT_READ: u32 = 37;
+        let task = crate::handlers::current_task_id();
+        match self.protocol {
+            NETLINK_ROUTE | NETLINK_SOCK_DIAG | NETLINK_KOBJECT_UEVENT | NETLINK_GENERIC => true,
+            NETLINK_AUDIT => !join || crate::handlers::task_capable(task, CAP_AUDIT_READ),
+            _ => self.task_net_admin(task),
+        }
+    }
+
     fn bind_netlink(&self, addr: &SockAddr) -> SocketOpResult {
         let (requested, groups) = match Self::netlink_addr(addr) {
             Some(v) => v,
             None => return SocketOpResult::Err(SockError::InvalidArg),
         };
+        if groups != 0 && !self.netlink_groups_allowed(true) {
+            return SocketOpResult::Err(SockError::PermDenied);
+        }
         // `netlink_bind`: an already-bound socket may bind again only to its
         // own portid (updating its groups); any other nl_pid is EINVAL.
         let current = self.netlink_portid.load(Ordering::Acquire);
@@ -3190,6 +3576,14 @@ impl SocketFile {
         self.passcred.load(Ordering::Acquire)
     }
 
+    /// `SO_OOBINLINE` (`SOCK_URGINLINE`): urgent data is delivered
+    /// inline in the normal stream instead of held for
+    /// `recv(MSG_OOB)` (Linux `tcp_recv_urg` refuses MSG_OOB with
+    /// -EINVAL under it, and `tcp_poll` reports no EPOLLPRI).
+    fn oobinline(&self) -> bool {
+        self.options.lock().ext.oobinline
+    }
+
     fn set_passcred(&self, enabled: bool) {
         self.passcred.store(enabled, Ordering::Release);
         if let SocketState::UnixConnected { rx, .. } = &*self.state.lock() {
@@ -3403,6 +3797,10 @@ impl SocketFile {
         self.kind == SOCK_STREAM
     }
 
+    pub fn is_unix(&self) -> bool {
+        self.domain == AF_UNIX
+    }
+
     pub fn is_nonblock(&self) -> bool {
         self.nonblock.load(Ordering::Acquire)
     }
@@ -3611,6 +4009,9 @@ impl SocketFile {
             // inet_sport, so `getsockname` exposes it in sin_port.
             return Some(make_sockaddr_in(local_addr, echo_socket.identifier));
         }
+        if self.alt_id().is_some() {
+            return self.alt_local_addr();
+        }
         let state = self.state.lock();
         match &*state {
             // An unbound AF_INET socket of any type reports 0.0.0.0:0
@@ -3686,6 +4087,9 @@ impl SocketFile {
                 .peer
                 .map(|peer| make_sockaddr_in(peer, 0));
         }
+        if self.alt_id().is_some() {
+            return self.alt_peer_addr();
+        }
         let state = self.state.lock();
         match &*state {
             SocketState::InetConnected {
@@ -3720,11 +4124,16 @@ impl SocketFile {
             }),
             // Linux reports a connected unnamed AF_UNIX peer (including
             // socketpair endpoints) as a minimal sockaddr_un containing only
-            // sa_family.  The crossed-ring state does not currently retain a
-            // named peer address, but it still proves that a peer exists.
+            // sa_family; a named peer (the listener a client connected to,
+            // or a bound client on the accepted end) reports its address.
             SocketState::UnixConnected { .. } => Some(SockAddr {
                 family: AF_UNIX,
-                body: alloc::vec::Vec::new(),
+                body: self
+                    .peer_unix_addr
+                    .lock()
+                    .as_ref()
+                    .map(|a| a.to_body())
+                    .unwrap_or_default(),
             }),
             SocketState::Inet6Connected {
                 peer_addr,
@@ -3761,7 +4170,8 @@ impl SocketFile {
             | SocketState::InetDgram { .. }
             | SocketState::Inet6Dgram { .. }
             | SocketState::InetWired { .. }
-            | SocketState::Inet6Wired { .. } => return true,
+            | SocketState::Inet6Wired { .. }
+            | SocketState::AltProto { .. } => return true,
             SocketState::InetConnected { .. } => false,
             SocketState::Inet6Connected { .. } => true,
             _ => return false,
@@ -3797,6 +4207,7 @@ impl SocketFile {
             AbstractDgram((u64, Vec<u8>)),
             InetDgram(u16, bool),
             Inet6Dgram(u16, bool),
+            Alt(u32),
             Tcb(u32),
             None,
         }
@@ -3810,7 +4221,7 @@ impl SocketFile {
                     local_addr: Some(addr),
                     ..
                 } => match addr {
-                    // Registered only under the key `bind` or `listen` kept. An
+                    // Registered only under the key that `bind` kept. An
                     // accepted socket carries the listener's address but owns
                     // no name (Linux `unix_release_sock` drops `u->path`, it
                     // never looks the name up again).
@@ -3828,8 +4239,9 @@ impl SocketFile {
                     ..
                 } => {
                     // Tear down the kernel-stack listener TCB (if any);
-                    // accepted child TCBs are owned by their own InetWired
-                    // sockets and torn down separately.
+                    // `remove_tcb` resets and reaps its not-yet-accepted
+                    // children, while accepted child TCBs are owned by
+                    // their own InetWired sockets and torn down separately.
                     if let Some(id) = listen_id {
                         narf_net::tcp_stack::remove_tcb(*id);
                         crate::handlers::clear_tcb_owner(*id);
@@ -3871,6 +4283,7 @@ impl SocketFile {
                 SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } => {
                     Reg::Tcb(*tcb_id)
                 }
+                SocketState::AltProto { id } => Reg::Alt(*id),
                 // `tcp_close` → `inet_put_port`: the last descriptor of a
                 // loopback connection gives its local port back.
                 SocketState::InetConnected { .. } => {
@@ -3886,11 +4299,9 @@ impl SocketFile {
         };
         match reg {
             // Unix names, like the inet listeners below, are only unpublished
-            // when the entry is THIS socket. A merely-bound pathname socket
-            // never entered LISTENERS (listen() does that), a socket-activation
-            // handoff re-keys the path to the new listener, and a release that
-            // runs a second time (a later close of a duplicate) must not evict
-            // whoever has bound the name since.
+            // when the entry is THIS socket. unlink() may have freed the name,
+            // and a release that runs a second time (a later close of a
+            // duplicate) must not evict whoever has bound it since.
             Reg::Unix(p) => {
                 if let Some(map) = LISTENERS.lock().as_mut() {
                     remove_if_self(map, &p, self);
@@ -3934,12 +4345,19 @@ impl SocketFile {
             Reg::Tcb(id) => {
                 // `SO_LINGER {1, 0}` aborts with an RST (Linux `tcp_close` →
                 // `tcp_disconnect`).
-                let zero_linger = {
+                let (linger_on, linger_sec) = {
                     let opts = self.options.lock();
-                    opts.linger_on && opts.linger_sec == 0
+                    (opts.linger_on, opts.linger_sec)
                 };
-                let _ = narf_net::tcp_stack::close_linger(id, zero_linger);
+                let _ = narf_net::tcp_stack::close_linger_wait(id, linger_on, linger_sec);
                 crate::handlers::clear_tcb_owner(id);
+            }
+            Reg::Alt(id) => {
+                let peer = narf_net::alt_proto::alt_peer_id(id);
+                narf_net::alt_proto::alt_close(id);
+                if let Some(peer) = peer {
+                    alt::wake_alt_socket(peer);
+                }
             }
             Reg::None => {}
         }
@@ -3967,6 +4385,13 @@ impl SocketFile {
                 SocketState::InetListener { listening, .. }
                 | SocketState::Inet6Listener { listening, .. } => {
                     *listening = false;
+                    // Terminal level for any waiter still armed on the
+                    // accept cell (see `inet_stop_listening_locked`).
+                    let bits = narf_filesystem::POLL_OUT
+                        | narf_filesystem::POLL_WRNORM
+                        | narf_filesystem::POLL_HUP;
+                    self.set_listener_readiness_mask(bits);
+                    self.listener_readiness.notify(bits);
                 }
                 _ => {}
             }
@@ -3988,6 +4413,14 @@ impl SocketFile {
         let is_listener = matches!(&*self.state.lock(), SocketState::UnixListener { .. });
         if is_listener {
             *self.state.lock() = SocketState::UnixListenerClosed;
+            // Wake any waiter still armed on the accept cell with the
+            // terminal hangup; the closed state itself polls 0 because
+            // no fd remains to poll it through.
+            self.set_listener_readiness_mask(narf_filesystem::POLL_HUP);
+            self.listener_readiness.notify(narf_filesystem::POLL_HUP);
+            // peer_wait wake (#4094): parked connects re-execute
+            // and see ECONNREFUSED from the closed listener.
+            narf_net::readiness::notify(0);
         }
     }
 }
@@ -4280,6 +4713,7 @@ impl FileOps for SocketFile {
                 SocketOpResult::Ok(n) => Ok(n as usize),
                 SocketOpResult::Err(SockError::WouldBlock) => Err(FsError::WouldBlock),
                 SocketOpResult::Err(SockError::Pipe) => Err(FsError::BrokenPipe),
+                SocketOpResult::Err(SockError::PermDenied) => Err(FsError::OperationNotPermitted),
                 SocketOpResult::Err(_) => Err(FsError::Unsupported),
                 _ => Err(FsError::Unsupported),
             }
@@ -4427,6 +4861,9 @@ impl FileOps for SocketFile {
             const HCIGETDEVINFO: u32 = 0x8004_48d3;
             match cmd {
                 HCIDEVUP | HCIDEVDOWN => {
+                    if !crate::handlers::capable(crate::handlers::CAP_NET_ADMIN) {
+                        return Err(FsError::OperationNotPermitted);
+                    }
                     if narf_filesystem::bluetooth::hci_dev_power(arg as u16, cmd == HCIDEVUP) {
                         return Ok(0);
                     }
@@ -4727,6 +5164,11 @@ impl FileOps for SocketFile {
             }
             (SIOCINQ, None) => self.inq_bytes() as i32,
             (SIOCOUTQ, None) => 0,
+            // SIOCATMARK: at the urgent mark when an urgent byte is
+            // held and no normal bytes precede it. Wired TCBs carry
+            // no urgent pointer yet, so they answer 0 honestly.
+            (SIOCATMARK, None) => i32::from(self.at_urgent_mark()),
+            (SIOCATMARK, Some(_)) => 0,
             _ => return Err(FsError::Unsupported),
         };
         let bytes = value.to_le_bytes();
@@ -4748,7 +5190,11 @@ impl FileOps for SocketFile {
         if self.domain == AF_NETLINK && !self.netlink_user_inbox.lock().is_empty() {
             return narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT;
         }
-        self.readiness_bits_for_state(&self.state.lock())
+        if self.domain == AF_BLUETOOTH {
+            self.collect_hci_packets();
+        }
+        let bits = self.readiness_bits_for_state(&self.state.lock());
+        self.ktls_poll_adjust(bits)
     }
 
     fn arm_readiness(
@@ -4849,6 +5295,8 @@ impl FileOps for SocketFile {
             Uevent,
             Netlink,
             Packet(Arc<narf_net::raw_sock::PacketSock>),
+            Key(Arc<narf_net::key::PfkeySock>),
+            Can(Arc<narf_net::can::CanSock>),
             Legacy,
         }
         let d = match &*self.state.lock() {
@@ -4861,8 +5309,11 @@ impl FileOps for SocketFile {
             SocketState::UnixDgram { .. }
             | SocketState::InetDgram { .. }
             | SocketState::Inet6Dgram { .. }
-            | SocketState::InetRaw { .. } => D::Dgram,
+            | SocketState::InetRaw { .. }
+            | SocketState::AltProto { .. }
+            | SocketState::Alg(_) => D::Dgram,
             SocketState::UnixListener { .. }
+            | SocketState::UnixListenerClosed
             | SocketState::InetListener { .. }
             | SocketState::Inet6Listener { .. } => D::Listener,
             SocketState::NetlinkUevent { .. } => D::Uevent,
@@ -4870,8 +5321,12 @@ impl FileOps for SocketFile {
             | SocketState::NetlinkGeneric { .. }
             | SocketState::NetlinkSockDiag { .. }
             | SocketState::NetlinkNetfilter { .. }
-            | SocketState::NetlinkAudit { .. } => D::Netlink,
+            | SocketState::NetlinkAudit { .. }
+            | SocketState::NetlinkCrypto { .. }
+            | SocketState::NetlinkXfrm { .. } => D::Netlink,
             SocketState::Packet { sock } => D::Packet(sock.clone()),
+            SocketState::Key { sock } => D::Key(sock.clone()),
+            SocketState::Can { sock } => D::Can(sock.clone()),
             _ => D::Legacy,
         };
         match d {
@@ -4905,6 +5360,14 @@ impl FileOps for SocketFile {
                 sock.readiness().disarm(task_id);
                 true
             }
+            D::Key(sock) => {
+                sock.readiness().disarm(task_id);
+                true
+            }
+            D::Can(sock) => {
+                sock.readiness().disarm(task_id);
+                true
+            }
         }
     }
 }
@@ -4930,8 +5393,20 @@ impl SocketFile {
         mut arm_one: F,
         one_shot_id: Option<u64>,
     ) -> Option<u32> {
-        let want_in = interest & narf_filesystem::POLL_IN != 0;
-        let want_out = interest & narf_filesystem::POLL_OUT != 0;
+        if let Some(ready) = self.ktls_arm(interest, &mut arm_one, one_shot_id) {
+            return Some(ready);
+        }
+        // RDNORM/WRNORM are the normal-data spellings of IN/OUT
+        // (`tcp_poll`/`unix_poll` report them together): an interest in
+        // either alone is a real directional wait (#4124).
+        let want_in = interest & (narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM) != 0;
+        let want_out = interest & (narf_filesystem::POLL_OUT | narf_filesystem::POLL_WRNORM) != 0;
+        // An interest naming neither direction can still be a real wait on a
+        // connected stream or a listener: EPOLLRDHUP alone, or the
+        // EPOLLERR/EPOLLHUP epoll always adds (a listener shutdown is the
+        // terminal event such a waiter is parked for). Those states arm
+        // their cells below; everything else has nothing durable to wait
+        // for and keeps the rescan path.
         if !want_in
             && !want_out
             && !matches!(
@@ -4939,6 +5414,11 @@ impl SocketFile {
                 SocketState::UnixConnected { .. }
                     | SocketState::InetConnected { .. }
                     | SocketState::Inet6Connected { .. }
+                    | SocketState::InetWired { .. }
+                    | SocketState::Inet6Wired { .. }
+                    | SocketState::UnixListener { .. }
+                    | SocketState::InetListener { .. }
+                    | SocketState::Inet6Listener { .. }
             )
         {
             return None;
@@ -4987,6 +5467,15 @@ impl SocketFile {
             // reply queued OR a userspace unicast/broadcast in the inbox).
             Netlink(bool),
             Packet(Arc<narf_net::raw_sock::PacketSock>),
+            Key(Arc<narf_net::key::PfkeySock>),
+            Can(Arc<narf_net::can::CanSock>),
+            // AF_ALG: the datagram cell, reconciled to what a parked send or
+            // receive can make progress on (`AlgState::wake_mask`).
+            Alg(u32),
+            // AF_VSOCK / SCTP / DCCP / MPTCP: the datagram cell,
+            // reconciled to the endpoint's poll level; the alt
+            // dispatch wakes the peer cell on send/connect/shutdown.
+            Alt(u32),
             Legacy,
         }
         // A userspace message in the inbox makes ANY netlink socket readable
@@ -5021,10 +5510,16 @@ impl SocketFile {
             | SocketState::NetlinkGeneric { replies }
             | SocketState::NetlinkSockDiag { replies }
             | SocketState::NetlinkNetfilter { replies }
-            | SocketState::NetlinkAudit { replies } => {
+            | SocketState::NetlinkAudit { replies }
+            | SocketState::NetlinkCrypto { replies }
+            | SocketState::NetlinkXfrm { replies } => {
                 Arm::Netlink(!replies.is_empty() || nl_inbox_nonempty)
             }
             SocketState::Packet { sock } => Arm::Packet(sock.clone()),
+            SocketState::Key { sock } => Arm::Key(sock.clone()),
+            SocketState::Can { sock } => Arm::Can(sock.clone()),
+            SocketState::Alg(alg) => Arm::Alg(alg.wake_mask()),
+            SocketState::AltProto { id } => Arm::Alt(alt::alt_poll_bits_for(*id, self.kind)),
             _ => Arm::Legacy,
         };
         match arm {
@@ -5036,22 +5531,26 @@ impl SocketFile {
             // latches POLL_IN|POLL_HUP into the cell, so the arm still observes
             // readiness rather than parking on a dead ring.
             Arm::Connected(rx, tx) => {
-                use narf_filesystem::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT, POLL_RDNORM};
-                let (rx_mask, tx_mask) = if self.domain == AF_UNIX {
-                    // Each cell is shared with the opposite endpoint. EOF is
-                    // meaningful only on our rx, and a reset only on our tx.
-                    (
-                        POLL_HUP | (interest & (POLL_IN | POLL_RDNORM | crate::epoll::EPOLLRDHUP)),
-                        POLL_ERR | (interest & POLL_OUT),
-                    )
-                } else if !want_in && !want_out {
-                    (POLL_HUP, 0)
-                } else {
-                    (
-                        if want_in { POLL_IN | POLL_HUP } else { 0 },
-                        POLL_ERR | POLL_HUP | (interest & POLL_OUT),
-                    )
+                use narf_filesystem::{
+                    POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT, POLL_RDNORM, POLL_WRNORM,
                 };
+                // Each cell is shared with the opposite endpoint, for AF_UNIX
+                // and loopback INET alike. EOF/RDHUP is meaningful only on
+                // our rx, and a reset only on our tx; HUP is published on
+                // both rings once both directions are closed, so arming it
+                // on rx alone cannot miss it. The old INET masks dropped
+                // EPOLLRDHUP entirely, so an epoll watching a loopback TCP
+                // socket for RDHUP (a WebSocket peer's close) never woke
+                // from the cell and only a rescan could find it.
+                let (rx_mask, tx_mask) = (
+                    POLL_HUP
+                        | (interest
+                            & (POLL_IN
+                                | POLL_RDNORM
+                                | narf_filesystem::POLL_PRI
+                                | crate::epoll::EPOLLRDHUP)),
+                    POLL_ERR | (interest & (POLL_OUT | POLL_WRNORM)),
+                );
                 let mut ready = 0;
                 if rx_mask != 0 {
                     ready |= arm_one(rx.readiness(), rx_mask);
@@ -5074,15 +5573,43 @@ impl SocketFile {
             // drive POLL_IN; ACKs that free send-buffer space drive POLL_OUT.
             Arm::Wired(tcb_id) => {
                 let cell = crate::handlers::tcb_cell(tcb_id);
-                let directions = narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT;
+                // RDHUP/ERR/HUP ride the same cell as IN/OUT: an interest in
+                // RDHUP alone (or epoll's always-on ERR/HUP) must arm and
+                // wake from the cell, not fall back to rescanning.
+                let directions = narf_filesystem::POLL_IN
+                    | narf_filesystem::POLL_RDNORM
+                    | narf_filesystem::POLL_OUT
+                    | narf_filesystem::POLL_WRNORM
+                    | narf_filesystem::POLL_ERR
+                    | narf_filesystem::POLL_HUP
+                    | narf_filesystem::POLL_PRI
+                    | crate::epoll::EPOLLRDHUP;
                 let interested = interest & directions;
                 let armed = arm_one(&cell, interested);
-                let live = (if narf_net::tcp_stack::readable(tcb_id) {
-                    narf_filesystem::POLL_IN
+                let poll = narf_net::tcp_stack::poll_state(tcb_id);
+                // `tcp_poll`: readable is IN|RDNORM, writable OUT|WRNORM.
+                let live = (if poll.readable {
+                    narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM
                 } else {
                     0
-                }) | (if narf_net::tcp_stack::writable(tcb_id) {
-                    narf_filesystem::POLL_OUT
+                }) | (if poll.writable {
+                    narf_filesystem::POLL_OUT | narf_filesystem::POLL_WRNORM
+                } else {
+                    0
+                }) | (if poll.err || self.has_inet_err() {
+                    narf_filesystem::POLL_ERR
+                } else {
+                    0
+                }) | (if poll.hup {
+                    narf_filesystem::POLL_HUP
+                } else {
+                    0
+                }) | (if poll.rdhup {
+                    crate::epoll::EPOLLRDHUP
+                } else {
+                    0
+                }) | (if poll.pri && !self.oobinline() {
+                    narf_filesystem::POLL_PRI
                 } else {
                     0
                 });
@@ -5118,20 +5645,37 @@ impl SocketFile {
                 }
                 Some(ready)
             }
-            // Listener: only ever POLL_IN-ready (a pending connection to accept).
-            // A POLL_OUT-only interest has nothing durable to wait for.
+            // Listener: POLL_IN for a pending connection, plus the terminal
+            // bits a bound/stopped/shut-down listener reports (HUP|OUT for
+            // TCP_CLOSE, IN|RDNORM|RDHUP for a Unix receive shutdown). Arm
+            // ERR/HUP/RDHUP alongside the directions so an epoll parked on
+            // the listener wakes when another fd shuts it down, instead of
+            // only ever rescanning. Publish the waiter first, then sample
+            // and reconcile under the state lock: the connect enqueue and
+            // the shutdown/stop transitions publish the cell under that
+            // same lock, so no terminal edge can slip between the sample
+            // and the reconcile.
             Arm::Listener => {
-                if want_in {
-                    let ready = arm_one(&self.listener_readiness, narf_filesystem::POLL_IN);
-                    if ready != 0 {
-                        if let Some(id) = one_shot_id {
-                            self.listener_readiness.disarm(id);
-                        }
+                // ERR/HUP are always waited for, as epoll does: a blocking
+                // accept parked with a bare POLL_IN interest must still
+                // wake when the listener is shut down under it.
+                let interested = (interest & Self::LISTENER_POLL_MASK)
+                    | narf_filesystem::POLL_ERR
+                    | narf_filesystem::POLL_HUP;
+                let armed = arm_one(&self.listener_readiness, interested);
+                let bits = {
+                    let state = self.state.lock();
+                    let bits = self.listener_poll_bits(&state).unwrap_or(0);
+                    self.set_listener_readiness_mask(bits);
+                    bits
+                };
+                let ready = armed | (bits & interested);
+                if ready != 0 {
+                    if let Some(id) = one_shot_id {
+                        self.listener_readiness.disarm(id);
                     }
-                    Some(ready)
-                } else {
-                    None
                 }
+                Some(ready)
             }
             // uevent monitor: only POLL_IN-ready (a queued event). poll_readiness
             // reconciled the cell against subscribed && reader.has_pending, and
@@ -5183,6 +5727,38 @@ impl SocketFile {
                 }
                 Some(ready)
             }
+            // AF_ALG: publish the waiter, then reconcile the cell to the
+            // sampled mask; a send or receive racing the sample re-sets and
+            // notifies the cell itself (`alg_wake`).
+            Arm::Alg(mask) => {
+                let both = narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT;
+                let interested = interest & both;
+                let armed = arm_one(&self.dgram_readiness, interested);
+                self.dgram_readiness.set(mask & both, both & !mask);
+                let ready = armed | (self.dgram_readiness.mask() & interested);
+                if ready != 0 {
+                    if let Some(id) = one_shot_id {
+                        self.dgram_readiness.disarm(id);
+                    }
+                }
+                Some(ready)
+            }
+            Arm::Alt(mask) => {
+                let both = narf_filesystem::POLL_IN
+                    | narf_filesystem::POLL_OUT
+                    | narf_filesystem::POLL_HUP
+                    | crate::epoll::EPOLLRDHUP;
+                let interested = interest & both;
+                let armed = arm_one(&self.dgram_readiness, interested);
+                self.dgram_readiness.set(mask & both, both & !mask);
+                let ready = armed | (self.dgram_readiness.mask() & interested);
+                if ready != 0 {
+                    if let Some(id) = one_shot_id {
+                        self.dgram_readiness.disarm(id);
+                    }
+                }
+                Some(ready)
+            }
             Arm::Packet(sock) => {
                 let ready = arm_one(
                     sock.readiness(),
@@ -5190,6 +5766,34 @@ impl SocketFile {
                         & (narf_filesystem::POLL_IN
                             | narf_filesystem::POLL_OUT
                             | narf_filesystem::POLL_ERR),
+                );
+                if ready != 0 {
+                    if let Some(id) = one_shot_id {
+                        sock.readiness().disarm(id);
+                    }
+                }
+                Some(ready)
+            }
+            // `datagram_poll` on a PF_KEY socket: the cell holds POLL_IN
+            // while a message is queued and POLL_OUT always.
+            Arm::Key(sock) => {
+                let ready = arm_one(
+                    sock.readiness(),
+                    interest & (narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT),
+                );
+                if ready != 0 {
+                    if let Some(id) = one_shot_id {
+                        sock.readiness().disarm(id);
+                    }
+                }
+                Some(ready)
+            }
+            // `datagram_poll` on a CAN_RAW socket: POLL_IN
+            // while a frame is queued, POLL_OUT always.
+            Arm::Can(sock) => {
+                let ready = arm_one(
+                    sock.readiness(),
+                    interest & (narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT),
                 );
                 if ready != 0 {
                     if let Some(id) = one_shot_id {
@@ -5211,6 +5815,167 @@ impl SocketFile {
             if ready { narf_filesystem::POLL_IN } else { 0 },
             if ready { 0 } else { narf_filesystem::POLL_IN },
         );
+    }
+
+    /// Every bit a listener (or bound/stopped stream socket) can report.
+    const LISTENER_POLL_MASK: u32 = narf_filesystem::POLL_IN
+        | narf_filesystem::POLL_OUT
+        | narf_filesystem::POLL_ERR
+        | narf_filesystem::POLL_HUP
+        | narf_filesystem::POLL_RDNORM
+        | narf_filesystem::POLL_WRNORM
+        | narf_filesystem::POLL_WRBAND
+        | crate::epoll::EPOLLRDHUP;
+
+    /// Reconcile the listener cell to exactly `bits`. Callers hold the
+    /// state lock (see the arm path), so a racing connect/shutdown that
+    /// publishes under that lock cannot be overwritten by a stale level.
+    #[inline]
+    fn set_listener_readiness_mask(&self, bits: u32) {
+        self.listener_readiness
+            .set(bits, Self::LISTENER_POLL_MASK & !bits);
+    }
+
+    /// Poll bits for a socket with no association yet. Linux
+    /// `tcp_poll`/`unix_poll` report `EPOLLHUP|EPOLLOUT` for a
+    /// stream/seqpacket socket in TCP_CLOSE — fresh or merely bound — so
+    /// poll/epoll on an unconnected socket returns at once instead of
+    /// parking forever; a fresh Unix datagram socket is simply writable
+    /// (`unix_dgram_poll`). EPOLLWRNORM beside EPOLLOUT is #4124's slice.
+    fn unconnected_poll_bits(&self) -> u32 {
+        // `unix_poll` reports WRBAND beside OUT|WRNORM for a writable
+        // Unix socket; `tcp_poll` does not (#4193, verified on Linux).
+        let wrband = if self.domain == AF_UNIX {
+            narf_filesystem::POLL_WRBAND
+        } else {
+            0
+        };
+        let mut bits = match (self.domain, self.kind) {
+            (AF_INET | AF_INET6, SOCK_STREAM) | (AF_UNIX, SOCK_STREAM | SOCK_SEQPACKET) => {
+                // `tcp_poll`/`unix_poll` in TCP_CLOSE: OUT|WRNORM|HUP
+                // (WRNORM is the normal-data spelling of OUT, #4193).
+                narf_filesystem::POLL_OUT
+                    | narf_filesystem::POLL_WRNORM
+                    | wrband
+                    | narf_filesystem::POLL_HUP
+            }
+            (AF_UNIX, SOCK_DGRAM) => {
+                narf_filesystem::POLL_OUT | narf_filesystem::POLL_WRNORM | wrband
+            }
+            _ => return 0,
+        };
+        // A recorded receive shutdown is readable EOF even though the
+        // socket never connected: fresh/bound TCP shutdown(SHUT_RD)
+        // fails ENOTCONN yet polls IN|RDNORM|RDHUP beside the
+        // TCP_CLOSE mask (0x2155); fresh Unix datagram polls the same
+        // additions without HUP until both directions shut (#4193).
+        let shutdown = self.sk_shutdown();
+        if shutdown & (RCV_SHUTDOWN as u8) != 0 {
+            bits |=
+                narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM | crate::epoll::EPOLLRDHUP;
+        }
+        if self.kind == SOCK_DGRAM && shutdown & (SHUTDOWN_MASK as u8) == (SHUTDOWN_MASK as u8) {
+            bits |= narf_filesystem::POLL_HUP;
+        }
+        bits
+    }
+
+    /// Record `shutdown(how)` in `sk_shutdown` (`(how + 1) &
+    /// SHUTDOWN_MASK`, as `inet_shutdown`/`unix_shutdown` do before
+    /// their state checks return). Caller validated `how`.
+    fn record_shutdown(&self, how: u32) {
+        self.sk_shutdown
+            .fetch_or(((how + 1) & SHUTDOWN_MASK) as u8, Ordering::AcqRel);
+    }
+
+    /// Poll bits for the listener states, or `None` for any other state.
+    /// A listening socket is `POLL_IN` while a connection waits to be
+    /// accepted (loopback/unix `pending`, or the kernel-stack accept
+    /// queue for a wired listen — without that check an epoll-driven
+    /// server never sees an incoming off-box connection). A bound or
+    /// stopped TCP socket is back in TCP_CLOSE: `HUP|OUT`. A Unix
+    /// listener keeps TCP_LISTEN across `shutdown()`: a receive shutdown
+    /// adds `IN|RDNORM|RDHUP`, and `HUP` once both directions shut.
+    fn listener_poll_bits(&self, state: &SocketState) -> Option<u32> {
+        match state {
+            SocketState::InetListener {
+                pending,
+                listen_id,
+                listening,
+                ..
+            }
+            | SocketState::Inet6Listener {
+                pending,
+                listen_id,
+                listening,
+                ..
+            } => Some(if !listening {
+                // Bound/stopped TCP_CLOSE, with any recorded receive
+                // shutdown folded in (#4193).
+                self.unconnected_poll_bits()
+            } else if self.sk_shutdown() & (RCV_SHUTDOWN as u8) != 0 {
+                // Re-listened after shutdown(SHUT_RD): `listen()`
+                // succeeds and polls 0, but RCV_SHUTDOWN persists in
+                // `sk_shutdown` across `inet_csk_listen_start`, so no
+                // connection is ever accept-ready (#4193).
+                0
+            } else if !pending.is_empty()
+                || listen_id
+                    .map(narf_net::tcp_stack::listen_has_pending)
+                    .unwrap_or(false)
+            {
+                // `inet_csk_listen_poll`: IN|RDNORM accept-ready.
+                narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM
+            } else {
+                0
+            }),
+            SocketState::UnixListener {
+                pending, shutdown, ..
+            } => {
+                let mut bits = if pending.is_empty() {
+                    0
+                } else {
+                    // `unix_poll` listener: IN|RDNORM accept-ready.
+                    narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM
+                };
+                if shutdown & RCV_SHUTDOWN != 0 {
+                    bits |= narf_filesystem::POLL_IN
+                        | narf_filesystem::POLL_RDNORM
+                        | crate::epoll::EPOLLRDHUP;
+                }
+                if *shutdown == SHUTDOWN_MASK {
+                    bits |= narf_filesystem::POLL_HUP;
+                }
+                Some(bits)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this datagram socket's connected peer has a full
+    /// receive queue (`unix_dgram_poll` writability). `try_lock`:
+    /// readiness runs under our own state lock, and two connected
+    /// peers polling each other must not deadlock; a contended peer
+    /// reads as writable and the next poll reconciles.
+    fn unix_dgram_peer_recvq_full(&self, state: &SocketState) -> bool {
+        let SocketState::UnixDgram {
+            peer: Some((_, peer)),
+            ..
+        } = state
+        else {
+            return false;
+        };
+        let Some(peer) = peer.upgrade() else {
+            return false;
+        };
+        let peer_state = peer.state.try_lock();
+        match peer_state {
+            Some(peer_state) => match &*peer_state {
+                SocketState::UnixDgram { inbox, .. } => unix_recvq_full(inbox.len()),
+                _ => false,
+            },
+            None => false,
+        }
     }
 
     /// Per-state readiness bits (with durable-cell reconcile side-effects),
@@ -5237,55 +6002,28 @@ impl SocketFile {
             {
                 self.inet_dgram_poll_bits(false)
             }
-            SocketState::Fresh | SocketState::UnixBound { .. } => 0,
+            // Fresh or merely bound: TCP_CLOSE, which `tcp_poll`/
+            // `unix_poll` report as HUP|OUT (see `unconnected_poll_bits`)
+            // rather than never-ready.
+            SocketState::Fresh | SocketState::UnixBound { .. } => self.unconnected_poll_bits(),
+            // AF_VSOCK / SCTP / DCCP / MPTCP endpoint: the registry
+            // snapshot's level (`socket/alt.rs`).
+            SocketState::AltProto { id } => alt::alt_poll_bits_for(*id, self.kind),
             // A listener whose last descriptor closed is never ready:
             // its queue is gone and no fd can accept from it (#1103).
             SocketState::UnixListenerClosed => 0,
-            // An AF_INET listener is accept-ready (POLL_IN) when its
-            // loopback `pending` queue OR — for a wired (off-box) listen
-            // — the kernel-stack accept-queue has a completed connection.
-            // Without the kernel-queue check, an epoll-driven server like
-            // redis never sees an incoming off-box connection.
-            SocketState::InetListener {
-                pending, listen_id, ..
-            } => {
-                let ready = !pending.is_empty()
-                    || listen_id
-                        .map(narf_net::tcp_stack::listen_has_pending)
-                        .unwrap_or(false);
-                // Reconcile the durable accept cell against this level so it
-                // clears once accept drains the queue (else a re-arm spuriously
-                // returns Ready and a timed poll spins). The connect enqueue set
-                // the rising POLL_IN edge that fired the parked acceptor.
-                self.set_listener_readiness(ready);
-                if ready {
-                    narf_filesystem::POLL_IN
-                } else {
-                    0
-                }
-            }
-            SocketState::Inet6Listener {
-                pending, listen_id, ..
-            } => {
-                let ready = !pending.is_empty()
-                    || listen_id
-                        .map(narf_net::tcp_stack::listen_has_pending)
-                        .unwrap_or(false);
-                self.set_listener_readiness(ready);
-                if ready {
-                    narf_filesystem::POLL_IN
-                } else {
-                    0
-                }
-            }
-            SocketState::UnixListener { pending, .. } => {
-                let ready = !pending.is_empty();
-                self.set_listener_readiness(ready);
-                if ready {
-                    narf_filesystem::POLL_IN
-                } else {
-                    0
-                }
+            SocketState::InetListener { .. }
+            | SocketState::Inet6Listener { .. }
+            | SocketState::UnixListener { .. } => {
+                let bits = self.listener_poll_bits(state).unwrap_or(0);
+                // Reconcile the durable accept cell against this level so
+                // it clears once accept drains the queue (else a re-arm
+                // spuriously returns Ready and a timed poll spins) and so
+                // a stopped listener's terminal HUP|OUT replaces the
+                // accept-ready level. The connect enqueue / shutdown set
+                // the rising edge that fired the parked waiter.
+                self.set_listener_readiness_mask(bits);
+                bits
             }
             SocketState::UnixConnected { rx, tx, .. }
             | SocketState::InetConnected { rx, tx, .. }
@@ -5299,19 +6037,41 @@ impl SocketFile {
                 // no POLLIN dbus never entered its read/disconnect path and
                 // looped forever, wedging the whole session bus (Plasma stall).
                 let rx_closed = rx.is_closed();
-                if rx.has_data() || rx_closed {
+                // `tcp_poll` / `unix_poll`: readable once the buffered
+                // bytes reach SO_RCVLOWAT; a shut receive side (EOF) is
+                // readable at any count so the reader sees the close.
+                if rx.len() >= self.rcvlowat() || rx_closed {
                     bits |= narf_filesystem::POLL_IN;
-                    if self.domain == AF_UNIX {
+                    if self.domain == AF_UNIX || self.kind == SOCK_STREAM {
                         bits |= narf_filesystem::POLL_RDNORM;
                     }
                 }
                 if tx.has_space() || tx.is_closed() {
-                    bits |= narf_filesystem::POLL_OUT;
+                    // `unix_poll`/`tcp_poll`: OUT|WRNORM together;
+                    // Unix also reports WRBAND (#4193).
+                    bits |= narf_filesystem::POLL_OUT | narf_filesystem::POLL_WRNORM;
+                    if self.domain == AF_UNIX {
+                        bits |= narf_filesystem::POLL_WRBAND;
+                    }
                 }
-                if self.domain == AF_UNIX && rx_closed {
+                // `unix_poll` and `tcp_poll` agree here: a shut receive side
+                // is RDHUP, and HUP waits for both directions. Loopback
+                // INET used to report HUP (and no RDHUP) on a peer
+                // `shutdown(SHUT_WR)`, so a WebSocket server saw a hangup
+                // instead of a half-close it could still answer on.
+                if rx_closed {
                     bits |= crate::epoll::EPOLLRDHUP;
                 }
-                if rx_closed && (self.domain != AF_UNIX || tx.is_closed()) {
+                if rx.has_urgent() {
+                    if self.oobinline() {
+                        // Inline urgent data is ordinary readable
+                        // data, not EPOLLPRI (`tcp_poll`).
+                        bits |= narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM;
+                    } else {
+                        bits |= narf_filesystem::POLL_PRI;
+                    }
+                }
+                if rx_closed && tx.is_closed() {
                     bits |= narf_filesystem::POLL_HUP;
                 }
                 // `unix_poll`: a pending `sk_err` (peer closed with
@@ -5327,11 +6087,34 @@ impl SocketFile {
             SocketState::InetDgram { inbox, .. } | SocketState::UnixDgram { inbox, .. } => {
                 let mut bits = if self.domain == AF_INET {
                     self.inet_dgram_poll_bits(!inbox.is_empty())
+                } else if self.unix_dgram_peer_recvq_full(state) {
+                    // `unix_dgram_poll`: a connected peer whose
+                    // receive queue is full is not writable
+                    // (#4095 item 1).
+                    0
                 } else {
-                    narf_filesystem::POLL_OUT // always sendable
+                    // `unix_dgram_poll`: OUT|WRNORM|WRBAND when the
+                    // peer queue has room (#4193).
+                    narf_filesystem::POLL_OUT
+                        | narf_filesystem::POLL_WRNORM
+                        | narf_filesystem::POLL_WRBAND
                 };
                 if !inbox.is_empty() {
                     bits |= narf_filesystem::POLL_IN;
+                }
+                // `unix_poll` on a datagram socket after
+                // shutdown(SHUT_RD): IN|RDNORM|RDHUP, plus HUP once
+                // both directions are shut (#4095/#4193 masks).
+                if self.domain == AF_UNIX {
+                    let shutdown = self.sk_shutdown();
+                    if shutdown & (RCV_SHUTDOWN as u8) != 0 {
+                        bits |= narf_filesystem::POLL_IN
+                            | narf_filesystem::POLL_RDNORM
+                            | crate::epoll::EPOLLRDHUP;
+                    }
+                    if shutdown & (SHUTDOWN_MASK as u8) == (SHUTDOWN_MASK as u8) {
+                        bits |= narf_filesystem::POLL_HUP;
+                    }
                 }
                 // Reconcile the durable datagram cell's POLL_IN against this
                 // level so a recv that drained the inbox stops reporting
@@ -5354,23 +6137,40 @@ impl SocketFile {
             SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } => {
                 // Kernel-TCP-over-NIC: POLL_OUT follows actual send-buffer
                 // capacity, and POLL_IN follows buffered RX data or closure.
+                let poll = narf_net::tcp_stack::poll_state(*tcb_id);
                 let mut bits = 0;
-                if narf_net::tcp_stack::readable(*tcb_id) {
-                    bits |= narf_filesystem::POLL_IN;
+                // `tcp_poll`: EPOLLIN once `rcv_nxt - copied_seq` reaches
+                // SO_RCVLOWAT, or at once on receive shutdown / close /
+                // error (the reader must observe EOF and the error).
+                if poll.readable
+                    && (poll.rcv_bytes >= self.rcvlowat() || poll.rdhup || poll.hup || poll.err)
+                {
+                    bits |= narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM;
                 }
-                if narf_net::tcp_stack::writable(*tcb_id) {
-                    bits |= narf_filesystem::POLL_OUT;
+                if poll.writable {
+                    bits |= narf_filesystem::POLL_OUT | narf_filesystem::POLL_WRNORM;
+                }
+                if poll.pri && !self.oobinline() {
+                    bits |= narf_filesystem::POLL_PRI;
+                }
+                if narf_net::tcp_stack::take_sigurg(*tcb_id) {
+                    crate::handlers::raise_signal_pending(crate::handlers::current_task_id(), 23);
                 }
                 // `tcp_poll`: EPOLLERR while an error is pending, EPOLLHUP
                 // once TCP_CLOSE — how a failed non-blocking connect(2)
                 // reports (with IN|OUT, as `tcp_done` shut both ways).
-                let (err, hup) = narf_net::tcp_stack::poll_err_hup(*tcb_id);
+                // EPOLLRDHUP is the receive shutdown alone: a peer FIN
+                // (CLOSE-WAIT) reports it without HUP, so the app can still
+                // send its close reply before tearing down.
                 // A non-empty error queue is EPOLLERR too.
-                if err || self.has_inet_err() {
+                if poll.err || self.has_inet_err() {
                     bits |= narf_filesystem::POLL_ERR;
                 }
-                if hup {
+                if poll.hup {
                     bits |= narf_filesystem::POLL_HUP;
+                }
+                if poll.rdhup {
+                    bits |= crate::epoll::EPOLLRDHUP;
                 }
                 // Reconcile the durable cell against this level so a socket the
                 // app just drained stops reporting readable in the cell (else a
@@ -5378,7 +6178,13 @@ impl SocketFile {
                 // RX wake set the rising edge. Only touch an existing cell — do
                 // not create one here (poll may run on a never-armed fd).
                 if let Some(cell) = crate::handlers::tcb_cell_lookup(*tcb_id) {
-                    let directions = narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT;
+                    let directions = narf_filesystem::POLL_IN
+                        | narf_filesystem::POLL_RDNORM
+                        | narf_filesystem::POLL_OUT
+                        | narf_filesystem::POLL_WRNORM
+                        | narf_filesystem::POLL_ERR
+                        | narf_filesystem::POLL_HUP
+                        | crate::epoll::EPOLLRDHUP;
                     cell.set(bits & directions, directions & !bits);
                 }
                 bits
@@ -5405,6 +6211,8 @@ impl SocketFile {
                 bits
             }
             SocketState::Packet { sock } => sock.poll_mask(),
+            SocketState::Key { sock } => sock.poll_mask(),
+            SocketState::Can { sock } => sock.poll_mask(),
             SocketState::Bypass { state } => {
                 // Kernel-bypass path: readiness is managed by the XDP
                 // layer directly; drive any queued TX descriptors and report
@@ -5462,7 +6270,9 @@ impl SocketFile {
                 }
                 bits
             }
-            SocketState::NetlinkAudit { replies } => {
+            SocketState::NetlinkAudit { replies }
+            | SocketState::NetlinkCrypto { replies }
+            | SocketState::NetlinkXfrm { replies } => {
                 let mut bits = narf_filesystem::POLL_OUT;
                 if !replies.is_empty() {
                     bits |= narf_filesystem::POLL_IN;
@@ -5472,6 +6282,9 @@ impl SocketFile {
             // No-op sink (audit/netfilter/etc.): always writable (sends are
             // accepted + dropped), never readable (nothing is ever queued).
             SocketState::NetlinkSink => narf_filesystem::POLL_OUT,
+            // `af_alg_poll` for skcipher/aead operation sockets; every other
+            // AF_ALG socket has no poll and is never ready.
+            SocketState::Alg(alg) => alg.poll_mask(),
             // AF_BLUETOOTH/HCI: always sendable; readable when a mgmt/HCI
             // reply or event is queued.
             SocketState::Bluetooth { replies, .. } => {
@@ -5610,6 +6423,21 @@ impl SocketFile {
         }
     }
 
+    /// `tcp_at_mark` for the loopback ring: urgent byte held and
+    /// the normal stream ahead of it fully drained.
+    pub(crate) fn at_urgent_mark(&self) -> bool {
+        let state = self.state.lock();
+        match &*state {
+            SocketState::InetConnected { rx, .. } | SocketState::Inet6Connected { rx, .. } => {
+                rx.has_urgent() && rx.len() == 0
+            }
+            SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } => {
+                narf_net::tcp_stack::at_urgent_mark(*tcb_id)
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn inq_bytes(&self) -> usize {
         if self.is_inet_icmp_echo() {
             return self
@@ -5648,12 +6476,19 @@ impl SocketFile {
             SocketState::UnixConnected { rx, .. }
             | SocketState::InetConnected { rx, .. }
             | SocketState::Inet6Connected { rx, .. } => rx.len(),
+            // Kernel-TCP-over-NIC: the TCB's in-order buffered bytes.
+            SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } => {
+                narf_net::tcp_stack::poll_state(*tcb_id).rcv_bytes
+            }
             SocketState::NetlinkRoute { replies }
             | SocketState::NetlinkGeneric { replies }
             | SocketState::NetlinkSockDiag { replies }
             | SocketState::NetlinkNetfilter { replies }
-            | SocketState::NetlinkAudit { replies } => replies.front().map(Vec::len).unwrap_or(0),
+            | SocketState::NetlinkAudit { replies }
+            | SocketState::NetlinkCrypto { replies }
+            | SocketState::NetlinkXfrm { replies } => replies.front().map(Vec::len).unwrap_or(0),
             SocketState::Packet { sock } => sock.inq(),
+            SocketState::Can { sock } => sock.inq(),
             // An accepted L2CAP/RFCOMM channel reports its staged
             // inbound bytes; a listener or unconnected socket has
             // nothing queued.
@@ -5674,6 +6509,30 @@ impl SocketFile {
         }
     }
 
+    /// Whether a blocking stream receive of `buf_len` bytes must keep
+    /// waiting for `SO_RCVLOWAT`: some bytes are buffered but fewer than
+    /// `min(sk_rcvlowat, buf_len)` (Linux `sock_rcvlowat(sk, waitall,
+    /// len)` is the `tcp_recvmsg` target), and the stream is not at EOF
+    /// or in error, either of which ends the wait at any count. An empty
+    /// queue is the ordinary WouldBlock wait, not this one; datagram
+    /// sockets never wait for the mark (`datagram_poll`).
+    pub(crate) fn stream_rcv_below_lowat(&self, buf_len: usize) -> bool {
+        if self.kind != SOCK_STREAM {
+            return false;
+        }
+        let target = self.rcvlowat().min(buf_len);
+        if target <= 1 {
+            return false;
+        }
+        let queued = self.inq_bytes();
+        if queued == 0 || queued >= target {
+            return false;
+        }
+        let bits = self.poll_readiness();
+        bits & (narf_filesystem::POLL_HUP | crate::epoll::EPOLLRDHUP | narf_filesystem::POLL_ERR)
+            == 0
+    }
+
     /// Per-op dispatcher. The SocketOp enum carries the operation
     /// shape; the per-family branch executes it. POSIX syscall
     /// shims and ring opcodes both call this.
@@ -5683,10 +6542,27 @@ impl SocketFile {
         if self.domain == AF_PACKET {
             return self.dispatch_packet(op);
         }
+        // AF_KEY: `pfkey_ops`, mostly `sock_no_*`.
+        if self.domain == AF_KEY {
+            return self.dispatch_pfkey(op);
+        }
+        // PF_CAN: the CAN_RAW/BCM/ISO-TP/J1939 proto_ops.
+        if self.domain == AF_CAN {
+            return self.dispatch_can(op);
+        }
         // AF_BLUETOOTH owns getsockname/bind/options for its sockaddr_hci, so
         // route it before the cross-family defaults (like AF_PACKET).
         if self.domain == AF_BLUETOOTH {
             return self.dispatch_bluetooth(op);
+        }
+        // AF_ALG has its own (mostly `sock_no_*`) getname and option ops.
+        if self.domain == AF_ALG {
+            return self.dispatch_alg(op);
+        }
+        // AF_VSOCK / SCTP / DCCP / MPTCP endpoints (`socket/alt.rs`)
+        // own their sockaddr shapes and getname, like AF_PACKET.
+        if self.alt_id().is_some() {
+            return self.dispatch_alt(op);
         }
         let op = match op {
             SocketOp::Recv { buf, flags }
@@ -5697,6 +6573,21 @@ impl SocketFile {
                     .unwrap_or(SocketOpResult::Err(SockError::WouldBlock));
             }
             other => other,
+        };
+        // An ESP-in-TCP socket's data path (`socket/ulp.rs`).
+        let op = match self.ulp_dispatch(op) {
+            Ok(r) => return r,
+            Err(op) => op,
+        };
+        // A kernel-TLS socket's data path (`socket/ktls.rs`).
+        let op = match self.ktls_dispatch(op) {
+            Ok(r) => return r,
+            Err(op) => op,
+        };
+        // A socket in a sockmap: its SK_MSG verdict (`socket/sockmap.rs`).
+        let op = match self.sockmap_dispatch(op) {
+            Ok(r) => return r,
+            Err(op) => op,
         };
         // Cross-family ops handled here directly: getsockname /
         // getpeername / set/getsockopt operate on storage that's
@@ -5790,6 +6681,8 @@ impl SocketFile {
                 self.dispatch_netlink_netfilter(op)
             }
             (AF_NETLINK, _) if self.protocol == NETLINK_AUDIT => self.dispatch_netlink_audit(op),
+            (AF_NETLINK, _) if self.protocol == NETLINK_CRYPTO => self.dispatch_netlink_crypto(op),
+            (AF_NETLINK, _) if self.protocol == NETLINK_XFRM => self.dispatch_netlink_xfrm(op),
             (AF_NETLINK, _) if self.protocol != NETLINK_KOBJECT_UEVENT => {
                 self.dispatch_netlink_sink(op)
             }
@@ -5815,24 +6708,41 @@ impl SocketFile {
     }
 
     /// `bind(sockaddr_hci)` — select the HCI device + channel. Mirrors the
-    /// range checks in `hci_sock_bind`: a malformed address or an unknown
-    /// channel is -EINVAL.
+    /// checks in `hci_sock_bind`: a malformed address or an unknown channel is
+    /// -EINVAL, then a channel the caller has no capability for is -EPERM. The
+    /// controllers belong to the host, so the checks are `capable()`.
     fn bind_bluetooth(&self, addr: &SockAddr) -> SocketOpResult {
         if addr.family != AF_BLUETOOTH || addr.body.len() < 4 {
             return SocketOpResult::Err(SockError::InvalidArg);
         }
         let dev = u16::from_le_bytes([addr.body[0], addr.body[1]]);
         let channel = u16::from_le_bytes([addr.body[2], addr.body[3]]);
-        match channel {
-            HCI_CHANNEL_RAW | HCI_CHANNEL_USER => {}
+        let trusted = crate::handlers::capable(crate::handlers::CAP_NET_ADMIN);
+        let permitted = match channel {
+            // Any user may bind it; the security filter bounds what it does.
+            HCI_CHANNEL_RAW => true,
+            // The user channel names the controller it takes over.
+            HCI_CHANNEL_USER if dev == HCI_DEV_NONE => {
+                return SocketOpResult::Err(SockError::InvalidArg);
+            }
+            HCI_CHANNEL_USER => trusted,
             // Device-independent channels (mgmt/monitor/logging) carry the
             // controller index in-band, so they bind with HCI_DEV_NONE.
             HCI_CHANNEL_CONTROL | HCI_CHANNEL_MONITOR | HCI_CHANNEL_LOGGING => {
                 if dev != HCI_DEV_NONE {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
+                match channel {
+                    // Untrusted users get the restricted mgmt interface.
+                    HCI_CHANNEL_CONTROL => true,
+                    HCI_CHANNEL_MONITOR => crate::handlers::capable(crate::handlers::CAP_NET_RAW),
+                    _ => trusted,
+                }
             }
             _ => return SocketOpResult::Err(SockError::InvalidArg),
+        };
+        if !permitted {
+            return SocketOpResult::Err(SockError::PermDenied);
         }
         // Binding the monitor channel replays a NEW_INDEX packet per
         // controller (btmon's initial adapter list).
@@ -5847,11 +6757,17 @@ impl SocketFile {
                 SocketState::Bluetooth {
                     dev: d,
                     channel: c,
+                    trusted: t,
                     replies,
                     ..
                 } => {
+                    // What is queued was meant for the old binding.
+                    if (*d, *c) != (dev, channel) {
+                        replies.clear();
+                    }
                     *d = dev;
                     *c = channel;
+                    *t = trusted;
                     replies.extend(replay);
                     SocketOpResult::Ok(0)
                 }
@@ -5865,7 +6781,8 @@ impl SocketFile {
     }
 
     /// Fan an asynchronous mgmt event (INDEX_ADDED / NEW_SETTINGS) out to every
-    /// open mgmt socket (HCI_CHANNEL_CONTROL). Installed into the filesystem
+    /// open mgmt socket (HCI_CHANNEL_CONTROL); one that is not trusted gets
+    /// only the events meant for it. Installed into the filesystem
     /// broker so the native stack can publish without depending on this crate.
     fn broadcast_bluetooth_mgmt(event: &[u8]) {
         let targets: Vec<Arc<Self>> = {
@@ -5873,19 +6790,99 @@ impl SocketFile {
             sockets.retain(|weak| weak.strong_count() != 0);
             sockets.iter().filter_map(Weak::upgrade).collect()
         };
+        let untrusted_too = matches!(
+            event,
+            [lo, hi, ..] if narf_filesystem::bluetooth::mgmt_event_untrusted(
+                u16::from_le_bytes([*lo, *hi])
+            )
+        );
         let mut delivered = false;
         for socket in targets {
             let mut state = socket.state.lock();
             if let SocketState::Bluetooth {
-                channel, replies, ..
+                channel,
+                trusted,
+                replies,
+                ..
             } = &mut *state
             {
-                if *channel == HCI_CHANNEL_CONTROL && replies.len() < 256 {
+                if *channel == HCI_CHANNEL_CONTROL
+                    && (*trusted || untrusted_too)
+                    && replies.len() < HCI_RX_LIMIT
+                {
                     replies.push_back(event.to_vec());
                     delivered = true;
                 }
             }
         }
+        if delivered {
+            narf_net::readiness::notify(0);
+        }
+    }
+
+    /// Move what the controller of this raw or user socket has queued to the
+    /// sockets bound to it, this one included. The mgmt and monitor channels
+    /// name no controller.
+    fn collect_hci_packets(&self) {
+        let dev = match &*self.state.lock() {
+            SocketState::Bluetooth { dev, .. } => *dev,
+            _ => HCI_DEV_NONE,
+        };
+        if dev != HCI_DEV_NONE {
+            Self::distribute_hci_packets(dev);
+        }
+    }
+
+    /// Give every raw and user socket of controller `dev` its own copy of the
+    /// next packets the controller has queued (`hci_send_to_sock`), a raw
+    /// socket only of those its filter takes. A packet that no socket takes is
+    /// gone. One caller moves packets at a time, so that each socket gets them
+    /// in order; another one finds them in its queue after the wake.
+    fn distribute_hci_packets(dev: u16) {
+        static MOVING: AtomicBool = AtomicBool::new(false);
+        if MOVING.swap(true, Ordering::Acquire) {
+            return;
+        }
+        let packets: Vec<Vec<u8>> =
+            core::iter::from_fn(|| narf_filesystem::bluetooth::hci_drain(dev))
+                .take(64)
+                .collect();
+        let mut delivered = false;
+        if !packets.is_empty() {
+            let targets: Vec<Arc<Self>> = BLUETOOTH_SOCKETS
+                .lock()
+                .iter()
+                .filter_map(Weak::upgrade)
+                .collect();
+            for socket in targets {
+                let mut state = socket.state.lock();
+                let SocketState::Bluetooth {
+                    dev: bound,
+                    channel,
+                    filter,
+                    replies,
+                    ..
+                } = &mut *state
+                else {
+                    continue;
+                };
+                if *bound != dev {
+                    continue;
+                }
+                for packet in &packets {
+                    let wanted = match *channel {
+                        HCI_CHANNEL_USER => true,
+                        HCI_CHANNEL_RAW => Self::hci_filter_passes(filter, packet),
+                        _ => false,
+                    };
+                    if wanted && replies.len() < HCI_RX_LIMIT {
+                        replies.push_back(packet.clone());
+                        delivered = true;
+                    }
+                }
+            }
+        }
+        MOVING.store(false, Ordering::Release);
         if delivered {
             narf_net::readiness::notify(0);
         }
@@ -5903,13 +6900,15 @@ impl SocketFile {
             SocketOp::Bind { addr } => self.bind_bluetooth(&addr),
             SocketOp::GetSockName => SocketOpResult::Addr(self.bluetooth_sockaddr()),
             SocketOp::GetPeerName => SocketOpResult::Err(SockError::NotConnected),
-            // SOL_HCI(0) / HCI_FILTER(2): store the raw struct hci_filter for
-            // the raw/user channel recv path. Other options fall through to the
+            // SOL_HCI(0) / HCI_FILTER(2): store the struct hci_filter for the
+            // raw channel recv path, cut down to the security filter for a
+            // caller without CAP_NET_RAW. Other options fall through to the
             // generic handler.
             SocketOp::SetSockOpt { level, name, value } if level == 0 && name == 2 => {
+                let net_raw = crate::handlers::capable(crate::handlers::CAP_NET_RAW);
                 let mut state = self.state.lock();
                 if let SocketState::Bluetooth { filter, .. } = &mut *state {
-                    *filter = Some(value.to_vec());
+                    *filter = Self::hci_filter_update(*filter, value, net_raw);
                     SocketOpResult::Ok(0)
                 } else {
                     SocketOpResult::Err(SockError::InvalidArg)
@@ -5918,19 +6917,27 @@ impl SocketFile {
             SocketOp::SetSockOpt { level, name, value } => {
                 self.handle_setsockopt(level, name, value)
             }
-            SocketOp::GetSockOpt { level, name, buf } => self.handle_getsockopt(level, name, buf),
-            SocketOp::Recv { buf, flags } => {
-                let (channel, dev, filter) = match &*self.state.lock() {
+            // `hci_sock_getsockopt`: only a raw socket has a filter to report.
+            SocketOp::GetSockOpt { level, name, buf } if level == 0 && name == 2 => {
+                match &*self.state.lock() {
                     SocketState::Bluetooth {
-                        channel,
-                        dev,
+                        channel: HCI_CHANNEL_RAW,
                         filter,
                         ..
-                    } => (*channel, *dev, filter.clone()),
-                    _ => return SocketOpResult::Err(SockError::InvalidArg),
-                };
-                let message = if channel == HCI_CHANNEL_CONTROL || channel == HCI_CHANNEL_MONITOR {
-                    // mgmt / monitor: drain the per-socket reply/event queue.
+                    } => {
+                        let n = buf.len().min(HCI_FILTER_LEN);
+                        buf[..n].copy_from_slice(&filter[..n]);
+                        SocketOpResult::OptValue { n }
+                    }
+                    _ => SocketOpResult::Err(SockError::BadFdState),
+                }
+            }
+            SocketOp::GetSockOpt { level, name, buf } => self.handle_getsockopt(level, name, buf),
+            SocketOp::Recv { buf, flags } => {
+                // Raw/user: the controller's packets come through the
+                // socket's own queue, like mgmt and monitor messages.
+                self.collect_hci_packets();
+                let message = {
                     let mut state = self.state.lock();
                     match &mut *state {
                         SocketState::Bluetooth { replies, .. } => {
@@ -5942,22 +6949,6 @@ impl SocketFile {
                         }
                         _ => return SocketOpResult::Err(SockError::InvalidArg),
                     }
-                } else {
-                    // Raw/user: drain the controller's HCI events, skipping any
-                    // the socket's filter rejects (bounded to avoid spinning).
-                    let mut found = None;
-                    for _ in 0..64 {
-                        match narf_filesystem::bluetooth::hci_drain(dev) {
-                            Some(pkt) => {
-                                if Self::hci_filter_passes(filter.as_deref(), &pkt) {
-                                    found = Some(pkt);
-                                    break;
-                                }
-                            }
-                            None => break,
-                        }
-                    }
-                    found
                 };
                 match message {
                     Some(message) => {
@@ -5978,8 +6969,13 @@ impl SocketFile {
                 }
             }
             SocketOp::Send { buf, .. } => {
-                let channel = match &*self.state.lock() {
-                    SocketState::Bluetooth { channel, .. } => *channel,
+                let (channel, dev, trusted) = match &*self.state.lock() {
+                    SocketState::Bluetooth {
+                        channel,
+                        dev,
+                        trusted,
+                        ..
+                    } => (*channel, *dev, *trusted),
                     _ => return SocketOpResult::Err(SockError::InvalidArg),
                 };
                 if channel == HCI_CHANNEL_CONTROL {
@@ -5991,22 +6987,32 @@ impl SocketFile {
                     // The native BT stack (narf-bluetooth) installs the mgmt
                     // handler via the filesystem broker at boot; without it the
                     // channel accepts commands but produces no reply.
-                    if let Some(replies) = narf_filesystem::bluetooth::mgmt_handle(buf) {
+                    if let Some(replies) = narf_filesystem::bluetooth::mgmt_handle(buf, trusted) {
                         let mut state = self.state.lock();
                         if let SocketState::Bluetooth { replies: queue, .. } = &mut *state {
-                            queue.extend(replies);
+                            let room = HCI_RX_LIMIT.saturating_sub(queue.len());
+                            queue.extend(replies.into_iter().take(room));
                         }
                     }
                     // Wake any poller parked on this fd; recv drains the queue.
                     narf_net::readiness::notify(0);
                     SocketOpResult::Ok(buf.len() as u64)
                 } else {
+                    // `hci_sock_sendmsg`: no HCI packet is shorter than 4 bytes.
+                    if buf.len() < 4 {
+                        return SocketOpResult::Err(SockError::InvalidArg);
+                    }
+                    // `bind` checked the user channel; a raw socket may send
+                    // the commands of the security filter, and anything else
+                    // with CAP_NET_RAW.
+                    if channel == HCI_CHANNEL_RAW
+                        && !Self::hci_sec_command(buf)
+                        && !crate::handlers::capable(crate::handlers::CAP_NET_RAW)
+                    {
+                        return SocketOpResult::Err(SockError::PermDenied);
+                    }
                     // Raw/user channel: forward the type-prefixed HCI packet to
                     // the bound controller's transport.
-                    let dev = match &*self.state.lock() {
-                        SocketState::Bluetooth { dev, .. } => *dev,
-                        _ => return SocketOpResult::Err(SockError::InvalidArg),
-                    };
                     let _ = narf_filesystem::bluetooth::hci_send(dev, buf);
                     SocketOpResult::Ok(buf.len() as u64)
                 }
@@ -6016,29 +7022,63 @@ impl SocketFile {
         }
     }
 
+    /// Whether `packet` is a command that `hci_sec_filter` lets a raw socket
+    /// send without CAP_NET_RAW. The opcode is a 6-bit group and a 10-bit
+    /// number in it, of which the filter looks at the low 7 bits.
+    fn hci_sec_command(packet: &[u8]) -> bool {
+        let &[HCI_COMMAND_PKT, lo, hi, ..] = packet else {
+            return false;
+        };
+        let opcode = u16::from_le_bytes([lo, hi]);
+        let (ogf, ocf) = (usize::from(opcode >> 10), usize::from(opcode & 0x7f));
+        HCI_SEC_OCF_MASK
+            .get(ogf)
+            .is_some_and(|mask| mask[ocf >> 5] & (1u32 << (ocf & 31)) != 0)
+    }
+
+    /// setsockopt(SOL_HCI, HCI_FILTER): `value` over the filter `old`, of which
+    /// a short value replaces only the start. Without CAP_NET_RAW (`net_raw`)
+    /// the result takes no more than `hci_sec_filter` does.
+    fn hci_filter_update(
+        old: [u8; HCI_FILTER_LEN],
+        value: &[u8],
+        net_raw: bool,
+    ) -> [u8; HCI_FILTER_LEN] {
+        let mut filter = old;
+        let n = value.len().min(HCI_FILTER_LEN);
+        filter[..n].copy_from_slice(&value[..n]);
+        if !net_raw {
+            let (types, events) = Self::hci_filter_masks(&filter);
+            filter[..4].copy_from_slice(&(types & HCI_SEC_TYPE_MASK).to_le_bytes());
+            filter[4..12].copy_from_slice(&(events & HCI_SEC_EVENT_MASK).to_le_bytes());
+        }
+        filter
+    }
+
+    /// The packet type mask and the event mask of a `struct hci_filter`.
+    fn hci_filter_masks(f: &[u8; HCI_FILTER_LEN]) -> (u32, u64) {
+        (
+            u32::from_le_bytes([f[0], f[1], f[2], f[3]]),
+            u64::from_le_bytes([f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11]]),
+        )
+    }
+
     /// Apply a `struct hci_filter` to a type-prefixed HCI packet: pass when the
     /// packet type is set in `type_mask` and (for events) the event code is set
-    /// in `event_mask`. `None`/short filter passes everything. Mirrors Linux
-    /// `hci_sock.c` `hci_test_bit` checks in `hci_sock_recvmsg`.
-    fn hci_filter_passes(filter: Option<&[u8]>, pkt: &[u8]) -> bool {
-        let Some(f) = filter else { return true };
-        if f.len() < 4 || pkt.is_empty() {
-            return true;
-        }
-        let type_mask = u32::from_le_bytes([f[0], f[1], f[2], f[3]]);
-        let ptype = pkt[0] as u32;
-        if ptype < 32 && type_mask & (1 << ptype) == 0 {
+    /// in `event_mask`. Like `is_filtered_packet` in `hci_sock.c`, a type or
+    /// code past the end of its mask is looked up by its low bits.
+    fn hci_filter_passes(filter: &[u8; HCI_FILTER_LEN], pkt: &[u8]) -> bool {
+        let (types, events) = Self::hci_filter_masks(filter);
+        let Some(&ptype) = pkt.first() else {
+            return false;
+        };
+        if types & (1u32 << (ptype & 31)) == 0 {
             return false;
         }
-        // Event packets (0x04): also gate on the 64-bit event-code mask.
-        if pkt[0] == 0x04 && pkt.len() >= 2 && f.len() >= 12 {
-            let event_mask = u64::from_le_bytes(f[4..12].try_into().unwrap_or([0; 8]));
-            let code = pkt[1] as u64;
-            if code < 64 && event_mask & (1 << code) == 0 {
-                return false;
-            }
-        }
-        true
+        ptype != HCI_EVENT_PKT
+            || pkt
+                .get(1)
+                .is_some_and(|code| events & (1u64 << (code & 63)) != 0)
     }
 
     /// Connection-oriented AF_BLUETOOTH dispatcher (L2CAP/RFCOMM/SCO). bind
@@ -7510,7 +8550,7 @@ impl SocketFile {
     /// send-then-recv on the same fd (sd-netlink, libnl) get their dump back.
     fn dispatch_netlink_route(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
         match op {
-            // bind(sockaddr_nl{family=16, pid, groups}) — accept any.
+            // bind(sockaddr_nl{family=16, pid, groups}).
             SocketOp::Bind { addr } => self.bind_netlink(&addr),
             SocketOp::Connect { addr } => self.connect_netlink(&addr),
             SocketOp::Send { buf, addr, .. } => {
@@ -7807,10 +8847,17 @@ impl SocketFile {
                         inode: socket.inode,
                     })
                     .collect();
+                // `tcp_diag_get_aux` reports ULP info to `net_admin` only.
+                let net_admin = self.opener_net_admin.load(Ordering::Acquire);
                 let user = narf_net::netlink_diag::UserSockets {
                     udp4: &udp4,
                     udp6: &udp6,
                     tcp_identity: crate::handlers::tcb_socket,
+                    tcp_ulp_info: if net_admin {
+                        ktls::diag_ulp_info
+                    } else {
+                        |_| None
+                    },
                 };
                 let mut replies = match narf_net::netlink_diag::build_replies_in_with(
                     self.net_ns_id(),
@@ -8010,6 +9057,78 @@ impl SocketFile {
         }
     }
 
+    /// `AF_NETLINK` / `NETLINK_CRYPTO` dispatcher: each datagram is handed
+    /// to `narf_net::netlink_crypto`, which reads and changes the crypto
+    /// registry; the replies queue here, one message per datagram.
+    fn dispatch_netlink_crypto(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
+        match op {
+            SocketOp::Bind { addr } => self.bind_netlink(&addr),
+            SocketOp::Connect { addr } => self.connect_netlink(&addr),
+            SocketOp::Send { buf, addr, .. } => {
+                if let Some(result) = self.send_netlink_user(buf, addr.as_ref(), None) {
+                    return result;
+                }
+                let dest_portid = self.ensure_netlink_portid();
+                let ctx = narf_net::netlink_crypto::RequestContext {
+                    admin: self.netlink_init_net_admin(),
+                    cap_ack: self.netlink_cap_ack.load(Ordering::Acquire),
+                };
+                // Registry work (self-tests on a template instantiation
+                // included) runs before the state lock is taken.
+                let mut replies = narf_net::netlink_crypto::build_replies(buf, ctx);
+                Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
+                let reply_count = replies.len();
+                let mut state = self.state.lock();
+                match &mut *state {
+                    SocketState::NetlinkCrypto { replies: queue } => {
+                        queue.extend(replies);
+                        self.queue_netlink_reply_groups(reply_count);
+                    }
+                    _ => return SocketOpResult::Err(SockError::InvalidArg),
+                }
+                drop(state);
+                self.wake_netlink_readable();
+                narf_net::readiness::notify(0);
+                SocketOpResult::Ok(buf.len() as u64)
+            }
+            SocketOp::Recv { buf, flags } => {
+                let message = {
+                    let mut state = self.state.lock();
+                    match &mut *state {
+                        SocketState::NetlinkCrypto { replies } => {
+                            if flags & MSG_PEEK != 0 {
+                                replies.front().cloned()
+                            } else {
+                                replies.pop_front()
+                            }
+                        }
+                        _ => return SocketOpResult::Err(SockError::InvalidArg),
+                    }
+                };
+                match message {
+                    Some(message) => {
+                        let group = self.record_queued_netlink_group(flags);
+                        let n = buf.len().min(message.len());
+                        buf[..n].copy_from_slice(&message[..n]);
+                        let peer = Some(Self::netlink_sockaddr(0, Self::netlink_group_mask(group)));
+                        if n < message.len() {
+                            SocketOpResult::ReceivedTruncated {
+                                copied: n,
+                                full_len: message.len(),
+                                peer,
+                            }
+                        } else {
+                            SocketOpResult::Received { n, peer }
+                        }
+                    }
+                    None => SocketOpResult::Err(SockError::WouldBlock),
+                }
+            }
+            SocketOp::Shutdown { how: _ } => SocketOpResult::Ok(0),
+            _ => SocketOpResult::Err(SockError::NotSupported),
+        }
+    }
+
     /// `AF_NETLINK` / `NETLINK_KOBJECT_UEVENT` dispatcher. The monitor only
     /// ever binds (to a group mask we ignore) and receives; `recv` drains one
     /// uevent message from the ring per call (libudev reads one message per
@@ -8017,7 +9136,7 @@ impl SocketFile {
     /// EAGAIN, exactly like a quiet hardware monitor.
     fn dispatch_netlink(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
         match op {
-            // bind(sockaddr_nl{family=16, pid, groups}) — accept any.
+            // bind(sockaddr_nl{family=16, pid, groups}).
             SocketOp::Bind { addr } => self.bind_netlink(&addr),
             SocketOp::Connect { addr } => self.connect_netlink(&addr),
             // udev clients never send on the monitor; accept + discard.
@@ -8180,16 +9299,23 @@ impl SocketFile {
                 if addr.family != AF_BYPASS && addr.family != AF_XDP {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
-                let parsed = match crate::xdp_socket::parse_sockaddr_xdp(&addr.body) {
-                    Some(p) => p,
-                    None => return SocketOpResult::Err(SockError::InvalidArg),
+                let net_ns_id = self.net_ns_id();
+                let parsed = match crate::xdp_socket::parse_sockaddr_xdp(net_ns_id, &addr.body) {
+                    Ok(p) => p,
+                    Err(crate::xdp_socket::XdpOpError::NoDevice) => {
+                        return SocketOpResult::Err(SockError::NoDevice)
+                    }
+                    Err(_) => return SocketOpResult::Err(SockError::InvalidArg),
                 };
                 if parsed.flags & 4 != 0 && !self.task_net_admin(crate::handlers::current_task_id())
                 {
                     return SocketOpResult::Err(SockError::PermDenied);
                 }
-                match crate::xdp_socket::handle_bind(&state_arc, &parsed) {
+                match crate::xdp_socket::handle_bind(&state_arc, net_ns_id, &parsed) {
                     Ok(()) => SocketOpResult::Ok(0),
+                    Err(crate::xdp_socket::XdpOpError::NoDevice) => {
+                        SocketOpResult::Err(SockError::NoDevice)
+                    }
                     Err(_) => SocketOpResult::Err(SockError::InvalidArg),
                 }
             }
@@ -8278,12 +9404,14 @@ impl SocketFile {
         if level == IPPROTO_TCP && self.kind != SOCK_STREAM {
             return SocketOpResult::Err(SockError::NoProtoOpt);
         }
-        // Kernel TLS offload is not implemented. Reporting success for
-        // `TCP_ULP "tls"` / `SOL_TLS` would make OpenSSL/GnuTLS hand the kernel
-        // plaintext records it never encrypts. Linux answers an unknown ULP
-        // with -ENOENT (`tcp_set_ulp` → `__tcp_ulp_find_autoload`), and a
-        // SOL_TLS option with no TLS ULP attached reaches `ip_setsockopt`,
-        // which rejects the foreign level with -ENOPROTOOPT.
+        // `TCP_ULP "espintcp"` (`socket/ulp.rs`).
+        if let Some(r) = self.ulp_setsockopt(level, name, value) {
+            return r;
+        }
+        // `TCP_ULP "tls"` and the `SOL_TLS` options (kernel TLS).
+        if let Some(r) = self.ktls_setsockopt(level, name, value) {
+            return r;
+        }
         if level == IPPROTO_TCP && name == TCP_ULP {
             return SocketOpResult::Err(SockError::NoEntry);
         }
@@ -8306,6 +9434,9 @@ impl SocketFile {
             let flag = value != 0;
             match name {
                 NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP => {
+                    if !self.netlink_groups_allowed(name == NETLINK_ADD_MEMBERSHIP) {
+                        return SocketOpResult::Err(SockError::PermDenied);
+                    }
                     if value == 0 {
                         return SocketOpResult::Err(SockError::InvalidArg);
                     }
@@ -8373,6 +9504,7 @@ impl SocketFile {
                         TCP_KEEPINTVL => Some(narf_net::tcp_stack::TCP_KEEPINTVL),
                         TCP_KEEPCNT => Some(narf_net::tcp_stack::TCP_KEEPCNT),
                         TCP_USER_TIMEOUT => Some(narf_net::tcp_stack::TCP_USER_TIMEOUT),
+                        TCP_LINGER2 => Some(narf_net::tcp_stack::TCP_LINGER2),
                         TCP_MAXSEG => Some(narf_net::tcp_stack::TCP_MAXSEG),
                         TCP_CORK => Some(narf_net::tcp_stack::TCP_CORK),
                         TCP_QUICKACK => Some(narf_net::tcp_stack::TCP_QUICKACK),
@@ -8861,6 +9993,7 @@ impl SocketFile {
                         opts.ext.priority = narf_net::txq::rt_tos2priority(tos as u8);
                         if let Some(id) = tos_tcb {
                             let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
+                            let _ = narf_net::tcp::core::set_mark(id, opts.ext.mark);
                         }
                     }
                     opts.ip_tos = tos;
@@ -8907,6 +10040,12 @@ impl SocketFile {
     /// returns the byte count via `OptValue`. Integers are
     /// native-endian 4 bytes per Linux ABI.
     fn handle_getsockopt(&self, level: u32, name: u32, buf: &mut [u8]) -> SocketOpResult {
+        if let Some(r) = self.ulp_getsockopt(level, name, buf) {
+            return r;
+        }
+        if let Some(r) = self.ktls_getsockopt(level, name, buf) {
+            return r;
+        }
         if level == crate::xdp_socket::SOL_XDP {
             let state = match &*self.state.lock() {
                 SocketState::Bypass { state } => state.clone(),
@@ -9020,18 +10159,23 @@ impl SocketFile {
         if level == SOL_SOCKET && name == SO_ACCEPTCONN {
             // `sk_getsockopt`: `sk_state == TCP_LISTEN` — a merely-bound
             // INET socket reports 0.
-            let listening = matches!(
-                &*self.state.lock(),
-                SocketState::UnixListener { .. }
-                    | SocketState::InetListener {
-                        listening: true,
-                        ..
-                    }
-                    | SocketState::Inet6Listener {
-                        listening: true,
-                        ..
-                    }
-            );
+            let alt_listening = self
+                .alt_id()
+                .and_then(narf_net::alt_proto::alt_info)
+                .is_some_and(|i| i.listening);
+            let listening = alt_listening
+                || matches!(
+                    &*self.state.lock(),
+                    SocketState::UnixListener { .. }
+                        | SocketState::InetListener {
+                            listening: true,
+                            ..
+                        }
+                        | SocketState::Inet6Listener {
+                            listening: true,
+                            ..
+                        }
+                );
             return write_bool(buf, listening);
         }
         if let Some(r) = self.sockopt_get_ext(level, name, buf) {
@@ -10015,153 +11159,199 @@ impl SocketFile {
         listener.unregister();
     }
 
-    fn dispatch_unix_stream(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
-        match op {
-            SocketOp::Bind { addr } => {
-                if addr.family != AF_UNIX {
-                    return SocketOpResult::Err(SockError::InvalidArg);
-                }
-                // Autobind (`Unnamed`) mints a fresh abstract name; a leading
-                // NUL selects the abstract namespace; otherwise it's a path.
-                let uaddr = match UnixAddr::parse(&addr.body) {
-                    Some(UnixAddr::Unnamed) => UnixAddr::Abstract(autobind_name(true)),
-                    Some(a) => a,
-                    None => return SocketOpResult::Err(SockError::InvalidArg),
-                };
-                // The path walk can sleep, so it comes before any lock.
-                let key = match &uaddr {
-                    UnixAddr::Path(p) => Some(UnixPathKey::for_current_path(p)),
-                    _ => None,
-                };
-                let mut state = self.state.lock();
-                if !matches!(&*state, SocketState::Fresh) {
-                    return SocketOpResult::Err(SockError::InvalidArg);
-                }
-                // Address-in-use check up front against the right registry.
-                let in_use = match (&uaddr, &key) {
-                    (UnixAddr::Path(_), Some(key)) => LISTENERS
-                        .lock()
-                        .as_ref()
-                        .is_some_and(|m| m.contains_key(key)),
-                    (UnixAddr::Abstract(n), _) => ABSTRACT_STREAM
-                        .lock()
-                        .as_ref()
-                        .is_some_and(|m| m.contains_key(&(self.net_ns_id(), n.clone()))),
-                    _ => false,
-                };
+    /// [`SocketOp::Bind`] of an AF_UNIX socket to a pathname, whose node was
+    /// made. It has the key `key`, which `hold` keeps for it.
+    pub(crate) fn bind_unix_node(
+        self: &Arc<Self>,
+        addr: &SockAddr,
+        key: crate::handlers::UnixNodeKey,
+        hold: Option<InodeHold>,
+    ) -> SocketOpResult {
+        let key = Some(UnixPathKey::from_parts(Some(key), ""));
+        let bound = if self.kind == SOCK_DGRAM {
+            self.bind_unix_dgram(addr, key)
+        } else {
+            self.bind_unix_stream(addr, key)
+        };
+        if matches!(bound, SocketOpResult::Ok(_)) {
+            // A socket is bound once, so there was no other to drop here.
+            *self.bound_unix_node.lock() = hold;
+        }
+        bound
+    }
+
+    /// `made` is the key of the node of a pathname, if the caller has it.
+    fn bind_unix_stream(
+        self: &Arc<Self>,
+        addr: &SockAddr,
+        made: Option<UnixPathKey>,
+    ) -> SocketOpResult {
+        if addr.family != AF_UNIX {
+            return SocketOpResult::Err(SockError::InvalidArg);
+        }
+        // Autobind (`Unnamed`) mints a fresh abstract name; a leading
+        // NUL selects the abstract namespace; otherwise it's a path.
+        let uaddr = match UnixAddr::parse(&addr.body) {
+            Some(UnixAddr::Unnamed) => UnixAddr::Abstract(autobind_name()),
+            Some(a) => a,
+            None => return SocketOpResult::Err(SockError::InvalidArg),
+        };
+        // The path walk can sleep, so it comes before any lock.
+        let key = match &uaddr {
+            UnixAddr::Path(p) => Some(made.unwrap_or_else(|| UnixPathKey::for_current_path(p))),
+            _ => None,
+        };
+        let mut state = self.state.lock();
+        if !matches!(&*state, SocketState::Fresh) {
+            return SocketOpResult::Err(SockError::InvalidArg);
+        }
+        // Linux has ONE unix table: a name in use is EADDRINUSE
+        // whatever type holds it, so each bind checks the other
+        // type's registry too. The check and (for abstract) the
+        // insert run under both registry locks — dropping the lock
+        // between them let two binds of one name both pass, the
+        // second overwriting the first's registration. Lock order
+        // is ABSTRACT_STREAM -> ABSTRACT_DGRAM and LISTENERS ->
+        // UNIX_DGRAM_BOUND everywhere both are taken.
+        match (&uaddr, key) {
+            (UnixAddr::Abstract(n), _) => {
+                let name = (self.net_ns_id(), n.clone());
+                let mut stream_reg = ABSTRACT_STREAM.lock();
+                let dgram_reg = ABSTRACT_DGRAM.lock();
+                let in_use = stream_reg.as_ref().is_some_and(|m| m.contains_key(&name))
+                    || dgram_reg.as_ref().is_some_and(|m| m.contains_key(&name));
                 if in_use {
                     return SocketOpResult::Err(SockError::AddrInUse);
                 }
-                // Abstract binds are complete at bind() (no separate listen
-                // insert needed): register the socket now. Pathname binds keep
-                // the historical bind-records-path / listen-inserts sequence.
-                if let UnixAddr::Abstract(n) = &uaddr {
-                    let mut reg = ABSTRACT_STREAM.lock();
-                    reg.get_or_insert_with(BTreeMap::new)
-                        .insert((self.net_ns_id(), n.clone()), self.clone());
-                }
-                if key.is_some() {
-                    *self.bound_unix_path.lock() = key;
-                }
-                *state = SocketState::UnixBound { addr: uaddr };
-                SocketOpResult::Ok(0)
+                // Abstract binds are complete at bind() (no separate
+                // listen insert needed): register the socket now.
+                stream_reg
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(name, self.clone());
             }
-            SocketOp::Listen { backlog: _ } => {
+            (UnixAddr::Path(_), Some(key)) => {
+                // The name is this socket's from here on. A connect before
+                // listen() finds a socket that does not listen: ECONNREFUSED.
+                if !insert_bound_unix_path(&key, self) {
+                    return SocketOpResult::Err(SockError::AddrInUse);
+                }
+                *self.bound_unix_path.lock() = Some(key);
+            }
+            _ => return SocketOpResult::Err(SockError::InvalidArg),
+        }
+        *state = SocketState::UnixBound { addr: uaddr };
+        SocketOpResult::Ok(0)
+    }
+
+    /// See [`Self::bind_unix_stream`].
+    fn bind_unix_dgram(
+        self: &Arc<Self>,
+        addr: &SockAddr,
+        made: Option<UnixPathKey>,
+    ) -> SocketOpResult {
+        if addr.family != AF_UNIX {
+            return SocketOpResult::Err(SockError::InvalidArg);
+        }
+        let uaddr = match UnixAddr::parse(&addr.body) {
+            Some(UnixAddr::Unnamed) => UnixAddr::Abstract(autobind_name()),
+            Some(a) => a,
+            None => return SocketOpResult::Err(SockError::InvalidArg),
+        };
+        // The path walk can sleep, so it comes before any lock.
+        let key = match &uaddr {
+            UnixAddr::Path(p) => Some(made.unwrap_or_else(|| UnixPathKey::for_current_path(p))),
+            _ => None,
+        };
+        let mut state = self.state.lock();
+        if !matches!(&*state, SocketState::Fresh) {
+            return SocketOpResult::Err(SockError::InvalidArg);
+        }
+        // One unix table in Linux: check the stream registry as
+        // well as the datagram one, under both locks (order
+        // LISTENERS -> UNIX_DGRAM_BOUND, ABSTRACT_STREAM ->
+        // ABSTRACT_DGRAM, as in the stream bind).
+        match (&uaddr, key) {
+            (UnixAddr::Path(_), Some(key)) => {
+                if !insert_bound_unix_path(&key, self) {
+                    return SocketOpResult::Err(SockError::AddrInUse);
+                }
+                *self.bound_unix_path.lock() = Some(key);
+            }
+            (UnixAddr::Abstract(n), _) => {
+                let stream_reg = ABSTRACT_STREAM.lock();
+                let mut bound = ABSTRACT_DGRAM.lock();
+                let key = (self.net_ns_id(), n.clone());
+                let in_use = stream_reg.as_ref().is_some_and(|m| m.contains_key(&key))
+                    || bound.as_ref().is_some_and(|m| m.contains_key(&key));
+                if in_use {
+                    return SocketOpResult::Err(SockError::AddrInUse);
+                }
+                bound
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(key, self.clone());
+            }
+            _ => return SocketOpResult::Err(SockError::InvalidArg),
+        }
+        *state = SocketState::UnixDgram {
+            addr: Some(uaddr),
+            inbox: VecDeque::new(),
+            peer: None,
+        };
+        SocketOpResult::Ok(0)
+    }
+
+    fn dispatch_unix_stream(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
+        match op {
+            SocketOp::Bind { addr } => self.bind_unix_stream(&addr, None),
+            SocketOp::Listen { backlog } => {
                 // SO_PEERCRED on clients of a listening Unix socket reflects
                 // the credentials in effect when listen() established the
                 // endpoint (important for systemd socket activation).
                 self.set_local_cred(crate::handlers::current_ucred());
                 self.set_local_groups(crate::handlers::current_groups());
                 let mut state = self.state.lock();
-                let addr = match &*state {
+                let addr = match &mut *state {
                     SocketState::UnixBound { addr } => addr.clone(),
                     // `unix_listen` accepts TCP_LISTEN as well as TCP_CLOSE: a
-                    // repeat listen() only updates the backlog (NARF's accept
-                    // queue is unbounded). Socket-activated daemons re-listen
-                    // on inherited fds, so this must not be -EINVAL.
-                    SocketState::UnixListener { .. } => return SocketOpResult::Ok(0),
+                    // repeat listen() only updates the backlog (#4094).
+                    // Socket-activated daemons re-listen on inherited fds,
+                    // so this must not be -EINVAL.
+                    SocketState::UnixListener { backlog: b, .. } => {
+                        *b = narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize) as u32;
+                        drop(state);
+                        // peer_wait wake (#4094): a grown backlog may
+                        // admit a parked blocking connect.
+                        narf_net::readiness::notify(0);
+                        return SocketOpResult::Ok(0);
+                    }
                     _ => return SocketOpResult::Err(SockError::InvalidArg),
                 };
                 *state = SocketState::UnixListener {
                     addr: addr.clone(),
                     pending: VecDeque::new(),
+                    backlog: narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize) as u32,
+                    shutdown: 0,
                 };
+                // A fresh listener is not ready; drop any level a prior
+                // state left on the accept cell.
+                self.set_listener_readiness_mask(0);
                 #[cfg(feature = "unix-latency-trace")]
                 self.listen_owner_tid
                     .store(narf_scheduler::current_task_id().raw(), Ordering::Relaxed);
-                // Pathname listeners insert into LISTENERS here. Abstract
-                // addresses were reserved in bind(), so this is a no-op.
-                if let UnixAddr::Path(p) = addr {
+                // `unix_listen` looks at this socket alone: its name was made
+                // its own in bind(). A pathname that went when the last
+                // descriptor was closed with the socket in flight in an
+                // SCM_RIGHTS message is taken again, unless somebody has it by
+                // now.
+                if matches!(addr, UnixAddr::Path(_)) {
                     drop(state);
                     let bound = self.bound_unix_path.lock().clone();
-                    let key = bound.unwrap_or_else(|| {
-                        let key = UnixPathKey::for_current_path(&p);
-                        // Close unpublishes by this key.
-                        *self.bound_unix_path.lock() = Some(key.clone());
-                        key
-                    });
-                    // Socket-activation accept-queue handoff. A pathname AF_UNIX
-                    // socket is keyed by its resolved inode, so when a daemon
-                    // takes over a socket-activation listener by unlink()+bind()+
-                    // listen() (journald over PID1's /run/systemd/journal/stdout),
-                    // the NEW listener has a different key and does NOT find the
-                    // old one via `key` — leaving every connection that queued on
-                    // the old listener orphaned forever. In real systemd the
-                    // *listening fd, with its accept queue,* is passed to the
-                    // activated service, so those queued connections are accepted,
-                    // not lost. Emulate that: find any prior listener for the SAME
-                    // path and inherit its pending connections into this one.
-                    // Without it a service's stderr that connected before the
-                    // handoff blocks on write() forever — the observed KDE-greeter
-                    // black screen (kwin's stderr stuck on the orphaned listener,
-                    // kwin never becomes ready, systemd SIGTERMs it, greeter can't
-                    // connect to the dead compositor).
-                    let stale: alloc::vec::Vec<Arc<SocketFile>> = {
-                        let map = LISTENERS.lock();
-                        map.as_ref()
-                            .map(|m| {
-                                m.values()
-                                    .filter(|old| {
-                                        !Arc::ptr_eq(old, self)
-                                            && matches!(
-                                                &*old.state.lock(),
-                                                SocketState::UnixListener {
-                                                    addr: UnixAddr::Path(op),
-                                                    ..
-                                                } if *op == p
-                                            )
-                                    })
-                                    .cloned()
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    };
-                    // Drain each superseded listener's queue (its own state lock,
-                    // taken AFTER dropping the LISTENERS lock to keep the
-                    // LISTENERS→state order the connect path also uses).
-                    let mut inherited: alloc::collections::VecDeque<Arc<SocketFile>> =
-                        alloc::collections::VecDeque::new();
-                    for old in &stale {
-                        if let SocketState::UnixListener { pending, .. } = &mut *old.state.lock() {
-                            while let Some(conn) = pending.pop_front() {
-                                inherited.push_back(conn);
-                            }
-                        }
-                    }
-                    if !inherited.is_empty() {
-                        if let SocketState::UnixListener { pending, .. } = &mut *self.state.lock() {
-                            pending.append(&mut inherited);
-                        }
-                        // Wake anyone armed on THIS listener's accept cell.
-                        self.listener_readiness.set(narf_filesystem::POLL_IN, 0);
-                        self.listener_readiness.notify(narf_filesystem::POLL_IN);
-                    }
-                    {
-                        let mut guard = LISTENERS.lock();
-                        let map = guard.get_or_insert_with(BTreeMap::new);
-                        // Retire the superseded listener entries, then publish this one.
-                        map.retain(|_, v| !stale.iter().any(|o| Arc::ptr_eq(o, v)));
-                        map.insert(key, self.clone());
+                    if let Some(key) = bound {
+                        LISTENERS
+                            .lock()
+                            .get_or_insert_with(BTreeMap::new)
+                            .entry(key)
+                            .or_insert_with(|| self.clone());
                     }
                 }
                 SocketOpResult::Ok(0)
@@ -10176,6 +11366,9 @@ impl SocketFile {
                         if let Some(s) = pending.pop_front() {
                             s.unix_pending_accept.store(false, Ordering::Release);
                             self.set_listener_readiness(!pending.is_empty());
+                            // peer_wait wake (#4094): accept drained
+                            // a slot for a parked blocking connect.
+                            narf_net::readiness::notify(0);
                             SocketOpResult::Accepted {
                                 socket: s,
                                 peer: None,
@@ -10195,10 +11388,22 @@ impl SocketFile {
                     Some(a @ (UnixAddr::Path(_) | UnixAddr::Abstract(_))) => a,
                     _ => return SocketOpResult::Err(SockError::InvalidArg),
                 };
+                let mut path_key = None;
                 let listener = match &uaddr {
                     UnixAddr::Path(p) => {
-                        let key = UnixPathKey::for_connect_path(p);
-                        LISTENERS.lock().as_ref().and_then(|m| m.get(&key).cloned())
+                        let key = match UnixPathKey::find(p) {
+                            Ok(key) => key,
+                            Err(error) => return SocketOpResult::Err(error),
+                        };
+                        let found = LISTENERS.lock().as_ref().and_then(|m| m.get(&key).cloned());
+                        if let Some(Err(error)) = found
+                            .as_ref()
+                            .map(|found| found.landlock_unix_find(p, &key))
+                        {
+                            return SocketOpResult::Err(error);
+                        }
+                        path_key = Some(key);
+                        found
                     }
                     UnixAddr::Abstract(n) => ABSTRACT_STREAM
                         .lock()
@@ -10216,13 +11421,11 @@ impl SocketFile {
                     // no live stream listener is -ECONNREFUSED. Abstract names have
                     // no filesystem node, so a miss is always -ECONNREFUSED.
                     None => {
-                        return match &uaddr {
-                            UnixAddr::Path(p)
-                                if !crate::handlers::unix_path_final_node_exists(p) =>
-                            {
+                        return match &path_key {
+                            Some(key) if !key.is_of_node() => {
                                 SocketOpResult::Err(SockError::NoEntry)
                             }
-                            UnixAddr::Path(p) if unix_dgram_bound_at_path(p) => {
+                            Some(key) if unix_dgram_bound_at(key) => {
                                 SocketOpResult::Err(SockError::ProtoType)
                             }
                             _ => SocketOpResult::Err(SockError::ConnectionRefused),
@@ -10267,14 +11470,26 @@ impl SocketFile {
                     }
                     _ => return SocketOpResult::Err(SockError::InvalidArg),
                 };
+                // `security_unix_stream_connect`.
+                if matches!(uaddr, UnixAddr::Abstract(_)) {
+                    if let Err(error) = listener.landlock_reach_abstract() {
+                        return SocketOpResult::Err(error);
+                    }
+                }
                 // Mint two ring buffers; one direction each.
                 let a_to_b = Arc::new(RingBuf::new());
                 let b_to_a = Arc::new(RingBuf::new());
                 // Give the new accepted endpoint to the listener's
                 // pending queue; configure our local state with
                 // the matching pair.
-                let server_end =
-                    SocketFile::with_protocol_in(AF_UNIX, self.kind, 0, self.net_ns_id(), true);
+                let server_end = SocketFile::with_protocol_in(
+                    AF_UNIX,
+                    self.kind,
+                    0,
+                    self.net_ns_id(),
+                    true,
+                    None,
+                );
                 {
                     let mut srv_state = server_end.state.lock();
                     *srv_state = SocketState::UnixConnected {
@@ -10305,9 +11520,36 @@ impl SocketFile {
                 server_end.set_local_groups(listener_groups.clone());
                 server_end.set_peer_cred(client_cred);
                 server_end.set_peer_groups(client_groups);
+                // The accepted end's peer name is the client's bound address
+                // (unnamed when it never bound); the client's peer name is
+                // the listener address it connected to, set at commit below.
+                *server_end.peer_unix_addr.lock() = local_addr.clone();
                 {
                     let mut lst = listener.state.lock();
-                    if let SocketState::UnixListener { pending, addr } = &mut *lst {
+                    // A listener whose receive side was shut down refuses
+                    // new connects (`unix_stream_connect` on a
+                    // RCV_SHUTDOWN listener is ECONNREFUSED), while
+                    // connections queued before the shutdown stay
+                    // acceptable.
+                    if let SocketState::UnixListener {
+                        pending,
+                        addr,
+                        backlog,
+                        shutdown,
+                    } = &mut *lst
+                    {
+                        if *shutdown & RCV_SHUTDOWN != 0 {
+                            return SocketOpResult::Err(SockError::ConnectionRefused);
+                        }
+                        // `unix_recvq_full` (#4094): queue length past
+                        // `sk_max_ack_backlog` refuses the connect
+                        // with EAGAIN; the client stays Fresh/Bound,
+                        // so a blocking caller parks and re-executes
+                        // (handler) and a nonblocking one sees EAGAIN,
+                        // exactly as `unix_stream_connect`.
+                        if pending.len() > *backlog as usize {
+                            return SocketOpResult::Err(SockError::WouldBlock);
+                        }
                         if let SocketState::UnixConnected { local_addr, .. } =
                             &mut *server_end.state.lock()
                         {
@@ -10398,6 +11640,7 @@ impl SocketFile {
                 self.set_passcred(self.passcred());
                 self.set_peer_cred(listener_cred);
                 self.set_peer_groups(listener_groups);
+                *self.peer_unix_addr.lock() = Some(uaddr.clone());
                 SocketOpResult::Ok(0)
             }
             // `unix_stream_sendmsg`: a destination address on a stream socket
@@ -10425,6 +11668,11 @@ impl SocketFile {
             SocketOp::Recv { buf, flags }
                 if self.kind == SOCK_SEQPACKET || self.kind == SOCK_DGRAM =>
             {
+                // `unix_dgram_recvmsg` (seqpacket shares it): MSG_OOB is
+                // -EOPNOTSUPP without CONFIG_AF_UNIX_OOB, before any dequeue.
+                if flags & MSG_OOB != 0 {
+                    return SocketOpResult::Err(SockError::NotSupported);
+                }
                 let state = self.state.lock();
                 let rx = match &*state {
                     SocketState::UnixConnected { rx, .. } => rx.clone(),
@@ -10457,14 +11705,41 @@ impl SocketFile {
                 if how > SHUT_RDWR {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
-                let state = self.state.lock();
-                match &*state {
+                // `unix_shutdown` records the bits even on an
+                // unconnected socket, where it still returns 0 and
+                // poll gains IN|RDNORM|RDHUP (#4193).
+                self.record_shutdown(how);
+                let mut state = self.state.lock();
+                match &mut *state {
                     SocketState::UnixConnected { tx, rx, .. } => {
                         let (rx, tx) = (rx.clone(), tx.clone());
                         drop(state);
                         RingBuf::shutdown_unix(&rx, &tx, how);
                         // Explicit shutdown must wake an infinite-timeout
                         // poll/epoll waiter just like final descriptor close.
+                        narf_net::readiness::notify(0);
+                        SocketOpResult::Ok(0)
+                    }
+                    // A listening socket records the shutdown bits and
+                    // stays in TCP_LISTEN: a receive shutdown refuses new
+                    // connects and polls IN|RDNORM|RDHUP (HUP once both
+                    // directions shut), queued connections stay
+                    // acceptable, and a write shutdown alone changes
+                    // nothing observable. Publish and fire the new level
+                    // under the state lock so a waiter armed on the
+                    // listener wakes with the terminal bits.
+                    SocketState::UnixListener { shutdown, .. } => {
+                        *shutdown |= match how {
+                            SHUT_RD => RCV_SHUTDOWN,
+                            SHUT_WR => SEND_SHUTDOWN,
+                            _ => SHUTDOWN_MASK,
+                        };
+                        let bits = self.listener_poll_bits(&state).unwrap_or(0);
+                        self.set_listener_readiness_mask(bits);
+                        if bits != 0 {
+                            self.listener_readiness.notify(bits);
+                        }
+                        drop(state);
                         narf_net::readiness::notify(0);
                         SocketOpResult::Ok(0)
                     }
@@ -10556,18 +11831,28 @@ impl SocketFile {
                         addr,
                         port,
                         backlog: b,
+                        pending,
                         listen_id,
                         listening,
-                        ..
                     } => {
                         *b = backlog;
                         *listening = true;
+                        // Leaving TCP_CLOSE: drop the bound/stopped
+                        // terminal HUP|OUT level from the accept cell.
+                        self.set_listener_readiness_mask(if pending.is_empty() {
+                            0
+                        } else {
+                            narf_filesystem::POLL_IN
+                        });
                         let addr = *addr;
                         let port = *port;
                         // Non-loopback (0.0.0.0 / wired IP) binds also open a
                         // kernel-stack listener so off-box clients reach us.
                         // 127.x stays loopback-only (the INET_LISTENERS map).
-                        if (addr >> 24) != 127 && listen_id.is_none() {
+                        if (addr >> 24) != 127
+                            && listen_id.is_none()
+                            && self.sk_shutdown() & (RCV_SHUTDOWN as u8) == 0
+                        {
                             let a = addr.to_be_bytes();
                             let oif = self.options.lock().bindtodevice_index;
                             if let Ok(id) = narf_net::tcp_stack::listen_on_in(
@@ -10782,9 +12067,14 @@ impl SocketFile {
                         let is_loopback = (ip >> 24) == 127;
                         if !is_loopback {
                             let ip_bytes = ip.to_be_bytes();
-                            let (syn_retries, oif, priority) = {
+                            let (syn_retries, oif, priority, mark) = {
                                 let o = self.options.lock();
-                                (o.tcp_syncnt as u8, o.bindtodevice_index, o.ext.priority)
+                                (
+                                    o.tcp_syncnt as u8,
+                                    o.bindtodevice_index,
+                                    o.ext.priority,
+                                    o.ext.mark,
+                                )
                             };
                             // `tcp_v4_connect`: a bound socket keeps its
                             // address and port (`inet_saddr`, `inet_num`).
@@ -10805,6 +12095,7 @@ impl SocketFile {
                                 local_port: bound.map_or(0, |(_, p)| p),
                                 oif,
                                 priority,
+                                mark,
                             };
                             // `tcp_v4_connect` sends the SYN and returns; the
                             // handshake is waited for (or not) by the caller.
@@ -10868,8 +12159,14 @@ impl SocketFile {
                 };
                 let a_to_b = Arc::new(RingBuf::new());
                 let b_to_a = Arc::new(RingBuf::new());
-                let server_end =
-                    SocketFile::with_protocol_in(AF_INET, SOCK_STREAM, 0, self.net_ns_id(), false);
+                let server_end = SocketFile::with_protocol_in(
+                    AF_INET,
+                    SOCK_STREAM,
+                    0,
+                    self.net_ns_id(),
+                    false,
+                    None,
+                );
                 // `sk_clone_lock`: the child starts with the listener's
                 // timestamping state.
                 server_end.inherit_tstamp(&listener);
@@ -10890,12 +12187,18 @@ impl SocketFile {
                 }
                 {
                     let mut lst = listener.state.lock();
-                    if let SocketState::InetListener {
-                        listening: true,
-                        pending,
-                        ..
-                    } = &mut *lst
+                    if listener.sk_shutdown() & (RCV_SHUTDOWN as u8) == 0
+                        && matches!(
+                            &*lst,
+                            SocketState::InetListener {
+                                listening: true,
+                                ..
+                            }
+                        )
                     {
+                        let SocketState::InetListener { pending, .. } = &mut *lst else {
+                            unreachable!()
+                        };
                         pending.push_back(server_end);
                         // Durable accept wake; poll_readiness clears on accept.
                         listener.listener_readiness.set(narf_filesystem::POLL_IN, 0);
@@ -10944,7 +12247,10 @@ impl SocketFile {
                     return self.inet_recv_error(buf);
                 }
                 if flags & MSG_OOB != 0 {
-                    return SocketOpResult::Err(self.inet_stream_oob_recv_error());
+                    // `tcp_recv_urg`: a queued urgent byte is the
+                    // answer; none queued is EINVAL (listener
+                    // ENOTCONN), as before (#4124).
+                    return self.recv_urgent(buf, flags);
                 }
                 match self.do_recv(buf, flags) {
                     Ok((n, peer)) => SocketOpResult::Received { n, peer },
@@ -10957,16 +12263,20 @@ impl SocketFile {
                 if how > SHUT_RDWR {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
+                // `inet_shutdown` sets `sk_shutdown` before the
+                // TCP_CLOSE ENOTCONN, and the bits survive a later
+                // `listen()` (#4193).
+                self.record_shutdown(how);
                 let mut state = self.state.lock();
                 match &mut *state {
                     SocketState::InetConnected { tx, rx, .. } => {
-                        if how == SHUT_WR || how == SHUT_RDWR {
-                            tx.close();
-                        }
-                        if how == SHUT_RD || how == SHUT_RDWR {
-                            rx.close();
-                        }
+                        let (rx, tx) = (rx.clone(), tx.clone());
                         drop(state);
+                        // Half-close, as `tcp_shutdown`: only the named
+                        // direction closes, so the peer sees RDHUP and can
+                        // still send. `close()` on the ring also latched
+                        // HUP, reporting a hangup for a mere SHUT_WR.
+                        RingBuf::shutdown_unix(&rx, &tx, how);
                         narf_net::readiness::notify(0);
                         SocketOpResult::Ok(0)
                     }
@@ -11110,7 +12420,57 @@ impl SocketFile {
     }
 
     /// `tcp_recvmsg_locked` with MSG_OOB: a listener is ENOTCONN; otherwise
-    /// `tcp_recv_urg` finds no urgent byte (NARF carries none) → EINVAL.
+    /// `tcp_recv_urg` that finds no urgent byte is EINVAL.
+    /// `recv(MSG_OOB)` on an INET stream: consume the ring's urgent
+    /// byte (peek with MSG_PEEK), or the no-urgent-byte error.
+    fn recv_urgent(&self, buf: &mut [u8], flags: u32) -> SocketOpResult {
+        if let SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } =
+            &*self.state.lock()
+        {
+            let id = *tcb_id;
+            if buf.is_empty() {
+                return SocketOpResult::Received { n: 0, peer: None };
+            }
+            if self.oobinline() {
+                return SocketOpResult::Err(SockError::InvalidArg);
+            }
+            return match narf_net::tcp_stack::recv_oob_errno(id, flags & MSG_PEEK != 0) {
+                Ok(byte) => {
+                    buf[0] = byte;
+                    SocketOpResult::Received { n: 1, peer: None }
+                }
+                Err(e) => SocketOpResult::Err(SockError::from_stack(e)),
+            };
+        }
+        // The error looks at the state again, so the guard of this look, which
+        // lives as long as the `match`, has to be gone before it is made.
+        let rx = match &*self.state.lock() {
+            SocketState::InetConnected { rx, .. } | SocketState::Inet6Connected { rx, .. } => {
+                Some(rx.clone())
+            }
+            _ => None,
+        };
+        let Some(rx) = rx else {
+            return SocketOpResult::Err(self.inet_stream_oob_recv_error());
+        };
+        if buf.is_empty() {
+            return SocketOpResult::Received { n: 0, peer: None };
+        }
+        // `tcp_recv_urg`: under SO_OOBINLINE the urgent byte is in
+        // the normal stream, so recv(MSG_OOB) is -EINVAL and does
+        // not consume it.
+        if self.oobinline() {
+            return SocketOpResult::Err(SockError::InvalidArg);
+        }
+        match rx.take_urgent(flags & MSG_PEEK != 0) {
+            Some(byte) => {
+                buf[0] = byte;
+                SocketOpResult::Received { n: 1, peer: None }
+            }
+            None => SocketOpResult::Err(self.inet_stream_oob_recv_error()),
+        }
+    }
+
     fn inet_stream_oob_recv_error(&self) -> SockError {
         if matches!(
             &*self.state.lock(),
@@ -11206,6 +12566,19 @@ impl SocketFile {
                 }
             }
             _ => {}
+        }
+        // Back in TCP_CLOSE: publish the terminal HUP|OUT level and fire
+        // it, so an epoll/poll waiter armed on the listener before the
+        // shutdown/disconnect wakes with the hangup instead of parking
+        // on a listener that will never accept again. Caller holds the
+        // state lock, as the arm path's reconcile expects.
+        if matches!(
+            state,
+            SocketState::InetListener { .. } | SocketState::Inet6Listener { .. }
+        ) {
+            let bits = self.unconnected_poll_bits();
+            self.set_listener_readiness_mask(bits);
+            self.listener_readiness.notify(bits);
         }
     }
 
@@ -11408,7 +12781,7 @@ impl SocketFile {
             return;
         }
         loop {
-            let name = autobind_name(false);
+            let name = autobind_name();
             // Keep the same state -> registry lock order as bind(2). Holding
             // state across the registry insertion also makes a concurrent
             // explicit bind and this implicit bind mutually exclusive.
@@ -11419,14 +12792,23 @@ impl SocketFile {
             ) {
                 return;
             }
+            // ABSTRACT_STREAM -> ABSTRACT_DGRAM, as in bind(2): an explicit
+            // stream bind may have taken this autobind name since it was
+            // minted, and the name is one namespace across types.
+            let stream_registry = ABSTRACT_STREAM.lock();
             let mut registry = ABSTRACT_DGRAM.lock();
-            let map = registry.get_or_insert_with(BTreeMap::new);
             let key = (self.net_ns_id(), name.clone());
-            if map.contains_key(&key) {
+            let taken = stream_registry
+                .as_ref()
+                .is_some_and(|m| m.contains_key(&key))
+                || registry.as_ref().is_some_and(|m| m.contains_key(&key));
+            if taken {
                 drop(registry);
+                drop(stream_registry);
                 drop(state);
                 continue;
             }
+            let map = registry.get_or_insert_with(BTreeMap::new);
             let installed = match &mut *state {
                 SocketState::Fresh => {
                     *state = SocketState::UnixDgram {
@@ -11468,6 +12850,67 @@ impl SocketFile {
         }
     }
 
+    /// Linux `unix_may_send` (net/unix/af_unix.c): a datagram socket
+    /// connected to a peer accepts datagrams (and new connects) only
+    /// from that peer; anyone else gets -EPERM. An unconnected
+    /// (bound) socket accepts from anyone, which is what keeps
+    /// sd_notify/journal-style servers reachable.
+    fn unix_may_send(self: &Arc<Self>, dest: &Arc<Self>) -> bool {
+        let state = dest.state.lock();
+        match &*state {
+            SocketState::UnixDgram {
+                peer: Some((_, peer)),
+                ..
+            } => peer.upgrade().is_none_or(|peer| Arc::ptr_eq(&peer, self)),
+            _ => true,
+        }
+    }
+
+    /// `security_unix_find`: may the calling task reach this socket, which it
+    /// found under `key` at the pathname `path`?
+    fn landlock_unix_find(&self, path: &str, key: &UnixPathKey) -> Result<(), SockError> {
+        let task = crate::handlers::current_task_id();
+        crate::landlock::unix_find(task, self.landlock.as_ref(), || {
+            // The path may lead elsewhere by now, and the rules have to be about
+            // the place where this socket was found.
+            let (resolved, node, found) = crate::handlers::unix_socket_node(path)?;
+            let is_there = if key.is_of_node() || found.is_some() {
+                UnixPathKey::from_parts(found, path) == *key
+            } else {
+                UnixPathKey::for_connect_path(path) == *key
+            };
+            is_there.then_some((resolved, node))
+        })
+        .map_err(|_| SockError::Access)
+    }
+
+    /// Whether the calling task may reach this socket by its abstract address.
+    fn landlock_reach_abstract(&self) -> Result<(), SockError> {
+        let task = crate::handlers::current_task_id();
+        crate::landlock::abstract_unix(task, self.landlock.as_ref())
+            .map_err(|_| SockError::PermDenied)
+    }
+
+    /// `security_unix_may_send` to the socket `dest` with the address `addr`.
+    fn landlock_may_send(&self, dest: &Arc<Self>, addr: &UnixAddr) -> Result<(), SockError> {
+        if !matches!(addr, UnixAddr::Abstract(_)) {
+            return Ok(());
+        }
+        let Err(refused) = dest.landlock_reach_abstract() else {
+            return Ok(());
+        };
+        // Being connected to it already was allowed once, maybe before the
+        // task restricted itself.
+        let peer = match &*self.state.lock() {
+            SocketState::UnixDgram { peer, .. } => peer.as_ref().map(|(_, peer)| peer.clone()),
+            _ => None,
+        };
+        if peer.is_some_and(|peer| core::ptr::eq(peer.as_ptr(), Arc::as_ptr(dest))) {
+            return Ok(());
+        }
+        Err(refused)
+    }
+
     fn dispatch_unix_dgram_with_fds(
         self: &Arc<Self>,
         op: SocketOp<'_>,
@@ -11475,52 +12918,7 @@ impl SocketFile {
         explicit_cred: Option<Ucred>,
     ) -> SocketOpResult {
         match op {
-            SocketOp::Bind { addr } => {
-                if addr.family != AF_UNIX {
-                    return SocketOpResult::Err(SockError::InvalidArg);
-                }
-                let uaddr = match UnixAddr::parse(&addr.body) {
-                    Some(UnixAddr::Unnamed) => UnixAddr::Abstract(autobind_name(false)),
-                    Some(a) => a,
-                    None => return SocketOpResult::Err(SockError::InvalidArg),
-                };
-                // The path walk can sleep, so it comes before any lock.
-                let key = match &uaddr {
-                    UnixAddr::Path(p) => Some(UnixPathKey::for_current_path(p)),
-                    _ => None,
-                };
-                let mut state = self.state.lock();
-                if !matches!(&*state, SocketState::Fresh) {
-                    return SocketOpResult::Err(SockError::InvalidArg);
-                }
-                match (&uaddr, key) {
-                    (UnixAddr::Path(_), Some(key)) => {
-                        let mut bound = UNIX_DGRAM_BOUND.lock();
-                        let map = bound.get_or_insert_with(BTreeMap::new);
-                        if map.contains_key(&key) {
-                            return SocketOpResult::Err(SockError::AddrInUse);
-                        }
-                        *self.bound_unix_path.lock() = Some(key.clone());
-                        map.insert(key, self.clone());
-                    }
-                    (UnixAddr::Abstract(n), _) => {
-                        let mut bound = ABSTRACT_DGRAM.lock();
-                        let map = bound.get_or_insert_with(BTreeMap::new);
-                        let key = (self.net_ns_id(), n.clone());
-                        if map.contains_key(&key) {
-                            return SocketOpResult::Err(SockError::AddrInUse);
-                        }
-                        map.insert(key, self.clone());
-                    }
-                    _ => return SocketOpResult::Err(SockError::InvalidArg),
-                }
-                *state = SocketState::UnixDgram {
-                    addr: Some(uaddr),
-                    inbox: VecDeque::new(),
-                    peer: None,
-                };
-                SocketOpResult::Ok(0)
-            }
+            SocketOp::Bind { addr } => self.bind_unix_dgram(&addr, None),
             SocketOp::Connect { addr } => {
                 // `unix_dgram_connect`: AF_UNSPEC breaks the association
                 // ("1003.1g breaking connected state with AF_UNSPEC") and
@@ -11554,18 +12952,27 @@ impl SocketFile {
                 // -ECONNREFUSED. Abstract names resolve only in ABSTRACT_DGRAM.
                 let (target, path) = match &uaddr {
                     UnixAddr::Path(p) => {
-                        let key = UnixPathKey::for_connect_path(p);
+                        let key = match UnixPathKey::find(p) {
+                            Ok(key) => key,
+                            Err(error) => return SocketOpResult::Err(error),
+                        };
                         let target = UNIX_DGRAM_BOUND
                             .lock()
                             .as_ref()
                             .and_then(|m| m.get(&key).cloned());
                         if target.is_none() {
-                            if !crate::handlers::unix_path_final_node_exists(p) {
+                            if !key.is_of_node() {
                                 return SocketOpResult::Err(SockError::NoEntry);
                             }
-                            if unix_stream_listener_at_path(p) {
+                            if unix_stream_listener_at(&key) {
                                 return SocketOpResult::Err(SockError::ProtoType);
                             }
+                        }
+                        if let Some(Err(error)) = target
+                            .as_ref()
+                            .map(|target| target.landlock_unix_find(p, &key))
+                        {
+                            return SocketOpResult::Err(error);
                         }
                         (target, Some(key))
                     }
@@ -11581,6 +12988,15 @@ impl SocketFile {
                 let Some(target) = target else {
                     return SocketOpResult::Err(SockError::ConnectionRefused);
                 };
+                // `unix_dgram_connect` -> `unix_may_send`: connecting
+                // to a socket already connected to a different peer
+                // is -EPERM.
+                if !self.unix_may_send(&target) {
+                    return SocketOpResult::Err(SockError::PermDenied);
+                }
+                if let Err(error) = self.landlock_may_send(&target, &uaddr) {
+                    return SocketOpResult::Err(error);
+                }
                 let mut state = self.state.lock();
                 if matches!(&*state, SocketState::Fresh) {
                     *state = SocketState::UnixDgram {
@@ -11615,7 +13031,7 @@ impl SocketFile {
                 self.autobind_unix_dgram_for_passcred();
                 let explicit_dest = addr.is_some();
                 let state = self.state.lock();
-                let (local_addr, dest_addr, connected_path) = match &*state {
+                let (local_addr, dest_addr, connected_path, connected) = match &*state {
                     SocketState::UnixDgram { addr: la, peer, .. } => {
                         let dest = if let Some(a) = addr {
                             // `unix_validate_addr`: sun_family != AF_UNIX → EINVAL.
@@ -11635,7 +13051,9 @@ impl SocketFile {
                             // -ENOTCONN`. (A malformed dest addr above is EINVAL.)
                             return SocketOpResult::Err(SockError::NotConnected);
                         };
-                        (la.clone(), dest, self.connected_unix_path.lock().clone())
+                        let connected = peer.as_ref().map(|(_, peer)| peer.clone());
+                        let connected_path = self.connected_unix_path.lock().clone();
+                        (la.clone(), dest, connected_path, connected)
                     }
                     // Unbound datagram sendto: Linux auto-binds an unnamed
                     // local address and delivers to the explicit destination.
@@ -11655,27 +13073,62 @@ impl SocketFile {
                             // -ENOTCONN (net/unix/af_unix.c), not -EINVAL.
                             None => return SocketOpResult::Err(SockError::NotConnected),
                         };
-                        (None, dest, None)
+                        (None, dest, None, None)
                     }
                     _ => return SocketOpResult::Err(SockError::NotConnected),
                 };
                 drop(state);
+                let mut path_key = None;
                 let dest_sock = match &dest_addr {
+                    // `unix_peer_get`: without an address nothing is looked up,
+                    // and the datagram is for the connected peer alone, whoever
+                    // has its name now. A closed one is not registered.
+                    _ if !explicit_dest => {
+                        let found = match &dest_addr {
+                            UnixAddr::Path(_) => connected_path.and_then(|key| {
+                                UNIX_DGRAM_BOUND
+                                    .lock()
+                                    .as_ref()
+                                    .and_then(|m| m.get(&key).cloned())
+                            }),
+                            UnixAddr::Abstract(n) => ABSTRACT_DGRAM
+                                .lock()
+                                .as_ref()
+                                .and_then(|m| m.get(&(self.net_ns_id(), n.clone())).cloned()),
+                            UnixAddr::Unnamed => None,
+                        };
+                        let peer = found.filter(|found| {
+                            connected.as_ref().is_some_and(|peer| {
+                                core::ptr::eq(peer.as_ptr(), Arc::as_ptr(found))
+                            })
+                        });
+                        if peer.is_none() {
+                            return SocketOpResult::Err(SockError::ConnectionRefused);
+                        }
+                        peer
+                    }
                     UnixAddr::Path(p) => {
                         // A datagram destination follows a final symlink, same
                         // as a stream connect: /dev/log is a symlink to
                         // /run/systemd/journal/dev-log, so keying the sendto by
                         // the /dev/log symlink inode found no bound receiver and
                         // dropped every syslog/pam_syslog message (ECONNREFUSED).
-                        let key = if explicit_dest {
-                            UnixPathKey::for_connect_path(p)
-                        } else {
-                            connected_path.unwrap_or_else(|| UnixPathKey::for_connect_path(p))
+                        let key = match UnixPathKey::find(p) {
+                            Ok(key) => key,
+                            Err(error) => return SocketOpResult::Err(error),
                         };
-                        UNIX_DGRAM_BOUND
+                        let found = UNIX_DGRAM_BOUND
                             .lock()
                             .as_ref()
-                            .and_then(|m| m.get(&key).cloned())
+                            .and_then(|m| m.get(&key).cloned());
+                        if let Some(Err(error)) = found
+                            .as_ref()
+                            .map(|found| found.landlock_unix_find(p, &key))
+                        {
+                            return SocketOpResult::Err(error);
+                        }
+                        path_key = Some(key);
+                        found
                     }
                     UnixAddr::Abstract(n) => ABSTRACT_DGRAM
                         .lock()
@@ -11691,25 +13144,53 @@ impl SocketFile {
                     // -ECONNREFUSED. Abstract names have no filesystem node → a
                     // miss is always -ECONNREFUSED.
                     None => {
-                        return match &dest_addr {
-                            UnixAddr::Path(p)
-                                if !crate::handlers::unix_path_final_node_exists(p) =>
-                            {
+                        return match &path_key {
+                            Some(key) if !key.is_of_node() => {
                                 SocketOpResult::Err(SockError::NoEntry)
                             }
                             // A STREAM listener occupies the path a datagram send
                             // targeted → wrong type → -EPROTOTYPE (unix_find_bsd).
-                            UnixAddr::Path(p) if unix_stream_listener_at_path(p) => {
+                            Some(key) if unix_stream_listener_at(key) => {
                                 SocketOpResult::Err(SockError::ProtoType)
                             }
                             _ => SocketOpResult::Err(SockError::ConnectionRefused),
                         };
                     }
                 };
+                // `unix_dgram_sendmsg` -> `unix_may_send`: -EPERM when
+                // the destination is connected to a different peer.
+                if !self.unix_may_send(&dest_sock) {
+                    return SocketOpResult::Err(SockError::PermDenied);
+                }
+                // `sock_alloc_send_pskb`: send after shutdown(SHUT_WR)
+                // is -EPIPE.
+                if self.sk_shutdown() & (SEND_SHUTDOWN as u8) != 0 {
+                    return SocketOpResult::Err(SockError::Pipe);
+                }
+                if let Err(error) = self.landlock_may_send(&dest_sock, &dest_addr) {
+                    return SocketOpResult::Err(error);
+                }
                 let sender_cred = explicit_cred.or_else(|| {
                     (self.passcred() || dest_sock.passcred())
                         .then(crate::handlers::current_scm_ucred)
                 });
+                let mut ds = dest_sock.state.lock();
+                // `unix_dgram_sendmsg`: a full peer receive queue
+                // (`unix_recvq_full`) parks a blocking sender and
+                // answers -EAGAIN to a nonblocking one — both are
+                // WouldBlock here; the syscall layer parks/re-executes
+                // blocking sends. Checked under the dest lock and
+                // before SCM_RIGHTS are marked inflight, so a refused
+                // send counts nothing.
+                if let SocketState::UnixDgram { inbox, .. } = &*ds {
+                    if unix_recvq_full(inbox.len()) {
+                        return SocketOpResult::Err(SockError::WouldBlock);
+                    }
+                }
+                let mut fds = fds;
+                for fd in &mut fds {
+                    fd.mark_inflight();
+                }
                 let pkt = DgramPacket {
                     peer_unix: local_addr,
                     sender_cred,
@@ -11719,7 +13200,6 @@ impl SocketFile {
                     fds,
                     inet4_rx: None,
                 };
-                let mut ds = dest_sock.state.lock();
                 if let SocketState::UnixDgram { inbox, .. } = &mut *ds {
                     inbox.push_back(pkt);
                     // Durable per-fd wake: fire the reader armed on the dest's
@@ -11736,6 +13216,11 @@ impl SocketFile {
                 SocketOpResult::Ok(buf.len() as u64)
             }
             SocketOp::Recv { buf, flags } => {
+                // `unix_dgram_recvmsg`: MSG_OOB is -EOPNOTSUPP without
+                // CONFIG_AF_UNIX_OOB, before any dequeue.
+                if flags & MSG_OOB != 0 {
+                    return SocketOpResult::Err(SockError::NotSupported);
+                }
                 // MSG_PEEK must LOOK without consuming: Linux's
                 // `unix_dgram_recvmsg` takes a reference to the skb and leaves
                 // it queued. Ignoring the flag and popping destroys the very
@@ -11747,6 +13232,11 @@ impl SocketFile {
                 let mut state = self.state.lock();
                 if let SocketState::UnixDgram { inbox, .. } = &mut *state {
                     let Some(front) = inbox.front() else {
+                        // After shutdown(SHUT_RD) an empty queue is EOF,
+                        // not EAGAIN (`unix_dgram_recvmsg`).
+                        if self.sk_shutdown() & (RCV_SHUTDOWN as u8) != 0 {
+                            return SocketOpResult::Received { n: 0, peer: None };
+                        }
                         return SocketOpResult::Err(SockError::WouldBlock);
                     };
                     let full_len = front.payload.len();
@@ -11791,15 +13281,18 @@ impl SocketFile {
                         }
                     }
                     if peek {
-                        // Per-message credentials are still reported for a
-                        // peek, but the SCM_RIGHTS batch stays attached to the
-                        // queued datagram: taking it here would hand the fds
-                        // to the peek and leave the real receive with none.
+                        // Linux `unix_peek_fds`: a peek DUPLICATES the queued
+                        // SCM_RIGHTS references — each peek installs its own
+                        // descriptors and the real receive still gets the
+                        // original batch. (The stream/seqpacket ring peeks
+                        // already clone theirs.) Omitting them here made a
+                        // peeking receiver silently lose the descriptors
+                        // Linux would have handed it.
                         self.dgram_recv_ancillary.lock().insert(
                             receiver,
                             DgramRecvAncillary {
                                 cred: sender_cred,
-                                fds: Vec::new(),
+                                fds: front.fds.clone(),
                             },
                         );
                     } else if let Some(pkt) = inbox.pop_front() {
@@ -11849,7 +13342,26 @@ impl SocketFile {
             SocketOp::Shutdown { how } if how > SHUT_RDWR => {
                 SocketOpResult::Err(SockError::InvalidArg)
             }
-            SocketOp::Shutdown { .. } => SocketOpResult::Ok(0),
+            SocketOp::Shutdown { how } => {
+                // Linux `unix_shutdown` records `sk_shutdown` on
+                // datagram sockets too: SHUT_RD purges the receive
+                // queue and later recvs report EOF, SHUT_WR makes
+                // later sends -EPIPE, and poll reports RDHUP (plus
+                // HUP once both directions are shut).
+                let mask = ((how + 1) & SHUTDOWN_MASK) as u8;
+                self.sk_shutdown.fetch_or(mask, Ordering::AcqRel);
+                if mask & (RCV_SHUTDOWN as u8) != 0 {
+                    let mut state = self.state.lock();
+                    if let SocketState::UnixDgram { inbox, .. } = &mut *state {
+                        inbox.clear();
+                    }
+                    drop(state);
+                    self.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
+                    self.dgram_readiness.notify(narf_filesystem::POLL_IN);
+                }
+                narf_net::readiness::notify(0);
+                SocketOpResult::Ok(0)
+            }
             _ => SocketOpResult::Err(SockError::NotSupported),
         }
     }
@@ -11916,14 +13428,21 @@ impl SocketFile {
                     addr,
                     port,
                     backlog: b,
+                    pending,
                     listen_id,
                     listening,
-                    ..
                 } = &mut *state
                 {
                     *b = backlog;
                     *listening = true;
-                    if listen_id.is_none() {
+                    // Leaving TCP_CLOSE: drop the bound/stopped terminal
+                    // HUP|OUT level from the accept cell.
+                    self.set_listener_readiness_mask(if pending.is_empty() {
+                        0
+                    } else {
+                        narf_filesystem::POLL_IN
+                    });
+                    if listen_id.is_none() && self.sk_shutdown() & (RCV_SHUTDOWN as u8) == 0 {
                         if let Ok(id) = narf_net::tcp_stack::listen6_in(
                             self.net_ns_id(),
                             *addr,
@@ -12135,8 +13654,14 @@ impl SocketFile {
                 };
                 let a_to_b = Arc::new(RingBuf::new());
                 let b_to_a = Arc::new(RingBuf::new());
-                let server_end =
-                    SocketFile::with_protocol_in(AF_INET6, SOCK_STREAM, 0, self.net_ns_id(), false);
+                let server_end = SocketFile::with_protocol_in(
+                    AF_INET6,
+                    SOCK_STREAM,
+                    0,
+                    self.net_ns_id(),
+                    false,
+                    None,
+                );
                 server_end.inherit_tstamp(&listener);
                 #[cfg(feature = "container")]
                 if let Some(namespace) = listener.net_namespace.lock().clone() {
@@ -12155,12 +13680,18 @@ impl SocketFile {
                 }
                 {
                     let mut lst = listener.state.lock();
-                    if let SocketState::Inet6Listener {
-                        listening: true,
-                        pending,
-                        ..
-                    } = &mut *lst
+                    if listener.sk_shutdown() & (RCV_SHUTDOWN as u8) == 0
+                        && matches!(
+                            &*lst,
+                            SocketState::Inet6Listener {
+                                listening: true,
+                                ..
+                            }
+                        )
                     {
+                        let SocketState::Inet6Listener { pending, .. } = &mut *lst else {
+                            unreachable!()
+                        };
                         pending.push_back(server_end);
                         // Durable accept wake; poll_readiness clears on accept.
                         listener.listener_readiness.set(narf_filesystem::POLL_IN, 0);
@@ -12208,7 +13739,10 @@ impl SocketFile {
                     return self.inet_recv_error(buf);
                 }
                 if flags & MSG_OOB != 0 {
-                    return SocketOpResult::Err(self.inet_stream_oob_recv_error());
+                    // `tcp_recv_urg`: a queued urgent byte is the
+                    // answer; none queued is EINVAL (listener
+                    // ENOTCONN), as before (#4124).
+                    return self.recv_urgent(buf, flags);
                 }
                 match self.do_recv(buf, flags) {
                     Ok((n, peer)) => SocketOpResult::Received { n, peer },
@@ -12221,16 +13755,18 @@ impl SocketFile {
                 if how > SHUT_RDWR {
                     return SocketOpResult::Err(SockError::InvalidArg);
                 }
+                // As the AF_INET arm: bits recorded before ENOTCONN,
+                // surviving a later `listen()` (#4193).
+                self.record_shutdown(how);
                 let mut state = self.state.lock();
                 match &mut *state {
                     SocketState::Inet6Connected { tx, rx, .. } => {
-                        if how == SHUT_WR || how == SHUT_RDWR {
-                            tx.close();
-                        }
-                        if how == SHUT_RD || how == SHUT_RDWR {
-                            rx.close();
-                        }
+                        let (rx, tx) = (rx.clone(), tx.clone());
                         drop(state);
+                        // Half-close only the named direction (see the
+                        // AF_INET arm): RDHUP for the peer, no HUP until
+                        // both directions are closed.
+                        RingBuf::shutdown_unix(&rx, &tx, how);
                         narf_net::readiness::notify(0);
                         SocketOpResult::Ok(0)
                     }
@@ -12359,7 +13895,20 @@ impl SocketFile {
         }
     }
 
-    fn do_send(&self, buf: &[u8], flags: u32, _addr: Option<SockAddr>) -> Result<usize, SockError> {
+    fn do_send(&self, buf: &[u8], flags: u32, addr: Option<SockAddr>) -> Result<usize, SockError> {
+        self.do_send_at(buf, flags, addr, 0)
+    }
+
+    /// [`Self::do_send`] at sockmap redirect depth `depth`: a psock sending
+    /// out of this socket (`socket/sockmap.rs`) passes how many redirects
+    /// deep it is, which bounds the receiving psock's work.
+    fn do_send_at(
+        &self,
+        buf: &[u8],
+        flags: u32,
+        _addr: Option<SockAddr>,
+        depth: u32,
+    ) -> Result<usize, SockError> {
         // Linux `unix_stream_sendmsg`: without CONFIG_AF_UNIX_OOB (NARF's case) a
         // send with MSG_OOB is -EOPNOTSUPP. Scoped to AF_UNIX — INET keeps TCP
         // urgent-data support.
@@ -12381,6 +13930,9 @@ impl SocketFile {
             // `sockc` keys its timestamp request (`tcp_tx_timestamp`).
             let sockc = self.send_sockc();
             let tstamp = (sockc.tsflags != 0).then_some((&self.tstamp, &sockc));
+            if flags & MSG_OOB != 0 {
+                return narf_net::tcp_stack::send_oob_errno(id, buf).map_err(SockError::from_stack);
+            }
             return narf_net::tcp_stack::send_errno_sockc(id, buf, tstamp)
                 .map_err(SockError::from_stack);
         }
@@ -12435,11 +13987,31 @@ impl SocketFile {
         // As in `unix_sendmsg`: the ring is written, and its reader woken,
         // without this socket's state lock.
         drop(state);
+        // TCP urgent data on a loopback ring (#4124): every byte but
+        // the last is normal stream data; the last is the urgent byte,
+        // held for the peer's `recv(MSG_OOB)` and reported as
+        // POLL_PRI. (The wired TCB path above does not model the URG
+        // pointer yet — disclosed remainder on #4124.)
+        if flags & MSG_OOB != 0 && self.domain != AF_UNIX && !buf.is_empty() {
+            let normal = tx.write(&buf[..buf.len() - 1])?;
+            if normal < buf.len() - 1 {
+                if normal > 0 {
+                    tx.wake_reader();
+                }
+                return Ok(normal);
+            }
+            tx.set_urgent(buf[buf.len() - 1]);
+            tx.wake_reader();
+            return Ok(buf.len());
+        }
         let n = if self.kind == SOCK_SEQPACKET || self.kind == SOCK_DGRAM {
             tx.write_packet(buf, automatic_cred)
         } else if self.domain == AF_UNIX {
             tx.set_sndbuf(sndbuf);
             tx.write_stream(buf, automatic_cred)
+        } else if let Some(r) = self.psock_peer_rx(&tx, buf, depth) {
+            // The reading end runs a sockmap receive verdict.
+            r
         } else {
             tx.write(buf)
         }?;
@@ -12526,6 +14098,12 @@ impl SocketFile {
                 });
             }
         };
+        // `unix_stream_read_generic`: the state check above (-EINVAL)
+        // precedes MSG_OOB, which is -EOPNOTSUPP without CONFIG_AF_UNIX_OOB
+        // — it must not return (and consume) ordinary stream data.
+        if self.domain == AF_UNIX && flags & MSG_OOB != 0 {
+            return Err(SockError::NotSupported);
+        }
         // The ring is read, and a writer waiting for room woken, without this
         // socket's state lock: Linux `unix_write_space` runs from the skb
         // destructor, outside `unix_state_lock`.
@@ -12535,11 +14113,33 @@ impl SocketFile {
         // peer's next send targets ONLY this task instead of waking the herd.
         rx.set_owner(crate::handlers::current_task_id());
         let preserve_cred_boundary = self.domain == AF_UNIX && self.passcred();
-        let n = if flags & MSG_PEEK != 0 {
+        let inet = self.domain != AF_UNIX;
+        if inet {
+            // Sockmap: judged bytes waiting for room in this ring first.
+            self.psock_pump_rx(&rx);
+        }
+        let mut n = if flags & MSG_PEEK != 0 {
             rx.peek(buf, preserve_cred_boundary)
         } else {
             rx.read(buf, preserve_cred_boundary)
         };
+        // SO_OOBINLINE: once the normal bytes ahead of the urgent
+        // mark are drained, the urgent byte follows inline in the
+        // same stream (peek leaves it queued). Ordering caveat: a
+        // normal send that lands after the urgent byte but before
+        // this read is read first — the ring holds the urgent byte
+        // out of band, so exact stream position is the #4124
+        // remainder.
+        if inet && self.oobinline() && n < buf.len() {
+            if let Some(byte) = rx.take_urgent(flags & MSG_PEEK != 0) {
+                buf[n] = byte;
+                n += 1;
+            }
+        }
+        if inet && n > 0 {
+            // The read made room: let what waits for it move.
+            self.psock_pump_rx(&rx);
+        }
         // `unix_stream_read_generic`: with the queue empty, a pending
         // `sk_err` (peer closed with our data unread) is reported by
         // `sock_error` — ECONNRESET once — instead of EOF/EAGAIN.
@@ -12617,6 +14217,7 @@ impl SocketFile {
         fds: Vec<ScmRightsFile>,
         explicit_cred: Option<Ucred>,
     ) -> Result<usize, SockError> {
+        scm_inflight_check(&fds)?;
         let sndbuf = self.options.lock().sndbuf as usize;
         let state = self.state.lock();
         let tx = match &*state {
@@ -12700,6 +14301,7 @@ impl SocketFile {
         if self.domain != AF_UNIX || self.kind != SOCK_DGRAM {
             return Err(SockError::InvalidArg);
         }
+        scm_inflight_check(&fds)?;
         match self.dispatch_unix_dgram_with_fds(
             SocketOp::Send { buf, flags, addr },
             fds,
@@ -12827,6 +14429,27 @@ fn unix_skb_truesize(unit: usize) -> usize {
 /// so it does not pin the refcount.)
 impl Drop for SocketFile {
     fn drop(&mut self) {
+        // UDP_CORK/MSG_MORE: flush the pending datagram on close
+        // (Linux `udp_destruct_sock` -> `udp_flush_pending_frames`).
+        if let Some(sock) = self.self_weak.upgrade() {
+            sock.udp_cork_flush();
+        }
+        // Push sealed TLS records TCP will still take, scrub the keys.
+        self.ktls_release();
+        // `espintcp_close`.
+        self.ulp_release();
+        // sock_map_close: leave every sockmap and sockhash.
+        self.psock_release();
+        // An alt-protocol endpoint dies with its last descriptor
+        // (idempotent with `unregister` on the close path); the
+        // peer sees EOF and is woken to observe it.
+        if let Some(id) = self.alt_id() {
+            let peer = narf_net::alt_proto::alt_peer_id(id);
+            narf_net::alt_proto::alt_close(id);
+            if let Some(peer) = peer {
+                alt::wake_alt_socket(peer);
+            }
+        }
         // Reports for frames still in flight would reach a socket nobody
         // reads.
         narf_net::sock_tstamp::forget_socket(&self.tstamp);
@@ -12850,6 +14473,8 @@ impl Drop for SocketFile {
         if let SocketState::Packet { sock } = &*self.state.lock() {
             sock.release();
         }
+        self.release_pfkey();
+        self.release_can();
         if let SocketState::Inet6Raw {
             icmp6_sock_id: Some(id),
             ..
@@ -12900,11 +14525,11 @@ impl Drop for SocketFile {
             _ => None,
         };
         if let Some(id) = wired_tcb {
-            let zero_linger = {
+            let (linger_on, linger_sec) = {
                 let opts = self.options.lock();
-                opts.linger_on && opts.linger_sec == 0
+                (opts.linger_on, opts.linger_sec)
             };
-            let _ = narf_net::tcp_stack::close_linger(id, zero_linger);
+            let _ = narf_net::tcp_stack::close_linger_wait(id, linger_on, linger_sec);
             crate::handlers::clear_tcb_owner(id);
         }
         // Closing this endpoint deads BOTH directions of the connection:
@@ -12973,6 +14598,8 @@ pub struct RingBuf {
     /// fall back to wake-all. Best-effort like TCP's TCB owner; the readiness
     /// generation guard covers a stale/absent owner so it can never strand.
     owner_task: AtomicU64,
+    /// The sockmap psocks this ring feeds (`socket/sockmap.rs`).
+    psock: sockmap::RingPsock,
     /// Durable per-ring readiness cell — the sole readiness mechanism (there is
     /// no edge token). A RingBuf is SHARED: it
     /// is one endpoint's `rx` and the peer's `tx`, so its cell carries the full
@@ -12995,6 +14622,7 @@ struct RingSample {
     space: bool,
     shutdown: u8,
     reset: bool,
+    urgent: bool,
 }
 
 struct RingInner {
@@ -13036,6 +14664,12 @@ struct RingInner {
     /// The sending endpoint's `sk_sndbuf` (SO_SNDBUF), refreshed on every
     /// send and on setsockopt.
     sndbuf: usize,
+    /// TCP urgent byte (`tp->urg_data`): the last byte of a
+    /// `send(MSG_OOB)` on a loopback INET stream, held out of the
+    /// normal stream until `recv(MSG_OOB)` consumes it. Its presence
+    /// is the POLL_PRI level (#4124). A newer urgent byte supersedes
+    /// an unconsumed one, as a new urgent pointer does.
+    urgent_byte: Option<u8>,
 }
 
 /// One AF_UNIX stream send unit (Linux: one skb from `unix_stream_sendmsg`).
@@ -13134,14 +14768,18 @@ impl RingBuf {
                 stream_units: VecDeque::new(),
                 stream_wmem: 0,
                 sndbuf: UNIX_DEFAULT_SNDBUF,
+                urgent_byte: None,
             }),
             shutdown: AtomicU8::new(0),
             reset: AtomicBool::new(false),
             capture_credentials: AtomicBool::new(false),
             owner_task: AtomicU64::new(0),
+            psock: sockmap::RingPsock::new(),
             // A fresh ring is empty: writable (has space), not readable, not
             // closed.
-            readiness: narf_lib::readiness::Readiness::new(narf_filesystem::POLL_OUT),
+            readiness: narf_lib::readiness::Readiness::new(
+                narf_filesystem::POLL_OUT | narf_filesystem::POLL_WRNORM,
+            ),
         }
     }
 
@@ -13221,6 +14859,7 @@ impl RingBuf {
             space,
             shutdown,
             reset,
+            urgent: urgent_pending,
         } = sample;
         let closed = shutdown & Self::DIRECTION_CLOSED != 0;
         let readable = data || closed;
@@ -13229,18 +14868,20 @@ impl RingBuf {
         // for a full-but-closed ring stranded it — no further publish
         // ever comes from a closed ring.
         let writable = space || closed;
-        use narf_filesystem::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT, POLL_RDNORM};
-        let event = if event & POLL_IN != 0 {
-            event | POLL_RDNORM
-        } else {
-            event
-        };
+        use narf_filesystem::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT, POLL_RDNORM, POLL_WRNORM};
+        let mut event = event;
+        if event & POLL_IN != 0 {
+            event |= POLL_RDNORM;
+        }
+        if event & POLL_OUT != 0 {
+            event |= POLL_WRNORM;
+        }
         let mut add = 0;
         if readable {
             add |= POLL_IN | POLL_RDNORM;
         }
         if writable {
-            add |= POLL_OUT;
+            add |= POLL_OUT | POLL_WRNORM;
         }
         if closed {
             add |= crate::epoll::EPOLLRDHUP;
@@ -13251,9 +14892,19 @@ impl RingBuf {
         if reset {
             add |= POLL_ERR;
         }
-        let clear =
-            (POLL_IN | POLL_RDNORM | POLL_OUT | POLL_HUP | crate::epoll::EPOLLRDHUP | POLL_ERR)
-                & !add;
+        if urgent_pending {
+            // `tcp_poll`: EPOLLPRI while urgent data waits (#4124).
+            add |= narf_filesystem::POLL_PRI;
+        }
+        let clear = (POLL_IN
+            | POLL_RDNORM
+            | POLL_OUT
+            | POLL_WRNORM
+            | POLL_HUP
+            | crate::epoll::EPOLLRDHUP
+            | POLL_ERR
+            | narf_filesystem::POLL_PRI)
+            & !add;
         if closed {
             // Every blocked reader/writer must observe EOF/EPIPE, even if no
             // remaining data operation can relay the wake to another waiter.
@@ -13296,7 +14947,41 @@ impl RingBuf {
             space: g.has_space(),
             shutdown: self.shutdown.load(Ordering::Acquire),
             reset: self.reset.load(Ordering::Acquire),
+            urgent: g.urgent_byte.is_some(),
         }
+    }
+
+    /// Queue the TCP urgent byte and publish POLL_PRI (#4124).
+    fn set_urgent(&self, byte: u8) {
+        let sample = {
+            let mut g = self.inner.lock();
+            g.urgent_byte = Some(byte);
+            self.sample(&mut g)
+        };
+        self.publish_sampled(narf_filesystem::POLL_PRI, sample, true);
+    }
+
+    /// Whether an urgent byte waits for `recv(MSG_OOB)`.
+    fn has_urgent(&self) -> bool {
+        self.inner.lock().urgent_byte.is_some()
+    }
+
+    /// Consume (or peek) the urgent byte, clearing POLL_PRI.
+    fn take_urgent(&self, peek: bool) -> Option<u8> {
+        let (byte, sample) = {
+            let mut g = self.inner.lock();
+            let byte = if peek {
+                g.urgent_byte
+            } else {
+                g.urgent_byte.take()
+            };
+            let sample = self.sample(&mut g);
+            (byte, sample)
+        };
+        if byte.is_some() && !peek {
+            self.publish_sampled(0, sample, false);
+        }
+        byte
     }
 
     /// Recompute the durable readiness cell from the current ring state and
@@ -13446,7 +15131,10 @@ impl RingBuf {
             g.buf.extend(src[sent..sent + unit].iter().copied());
             g.stream_write_seq = end;
             if first {
-                if let Some(fds) = fds.take().filter(|f| !f.is_empty()) {
+                if let Some(mut fds) = fds.take().filter(|f| !f.is_empty()) {
+                    for fd in &mut fds {
+                        fd.mark_inflight();
+                    }
                     g.stream_controls.push_back(StreamControl {
                         offset: marker,
                         end,
@@ -13513,6 +15201,10 @@ impl RingBuf {
         data.try_reserve_exact(src.len())
             .map_err(|_| SockError::NoMemory)?;
         data.extend_from_slice(src);
+        let mut fds = fds;
+        for fd in &mut fds {
+            fd.mark_inflight();
+        }
         g.packets.push_back(PacketRecord { data, fds, cred });
         g.packet_bytes += src.len();
         let sample = self.sample(&mut g);
@@ -13706,9 +15398,10 @@ impl RingBuf {
         self.shutdown.load(Ordering::Acquire) & Self::DIRECTION_CLOSED != 0
     }
 
-    /// Linux net/unix/af_unix.c: unix_shutdown and unix_poll. The two
-    /// directions are shared in reverse order at the peer. Only the second
-    /// half-close publishes HUP, including when both peers close concurrently.
+    /// Linux net/unix/af_unix.c: unix_shutdown and unix_poll, and the
+    /// loopback INET pair's `tcp_shutdown`. The two directions are shared
+    /// in reverse order at the peer. Only the second half-close publishes
+    /// HUP, including when both peers close concurrently.
     fn shutdown_unix(rx: &Self, tx: &Self, how: u32) {
         if how == SHUT_RDWR {
             // Both directional closures must be visible before the first
@@ -13797,6 +15490,7 @@ type Inet4Map = BTreeMap<(u64, u32, u16), Vec<Arc<SocketFile>>>;
 /// Registry map keyed by AF_INET6 (ipv6, port).
 type Inet6Map = BTreeMap<(u64, [u8; 16], u16), Arc<SocketFile>>;
 
+/// The stream and seqpacket sockets bound to a pathname, listening or not.
 static LISTENERS: IrqSafeSpinLock<Option<BTreeMap<UnixPathKey, Arc<SocketFile>>>> =
     IrqSafeSpinLock::new(None);
 
@@ -13864,7 +15558,7 @@ pub fn unix_listener_stall_sweep() {
         // time (abstract addresses), which is precisely the systemd/KDE
         // shape this sweep is aimed at.
         let (npend, addr) = match l.state.try_lock().as_deref() {
-            Some(SocketState::UnixListener { pending, addr }) => (
+            Some(SocketState::UnixListener { pending, addr, .. }) => (
                 pending.len(),
                 match addr {
                     UnixAddr::Path(p) => p.clone(),
@@ -13971,32 +15665,50 @@ pub fn unbind_path(path: &str) -> bool {
 /// Release a pathname socket after the VFS has already resolved its parent.
 ///
 /// Directory-mutation syscalls already hold the exact backing filesystem and
-/// parent inode identity needed by [`UnixPathKey`]. Reusing it avoids a second
-/// complete mount/path walk for every ordinary `unlink(2)`. Legacy filesystems
-/// whose directory handles do not expose an inode still need the spelling-
-/// based fallback computed by [`unbind_path`].
-pub fn unbind_resolved_path(path: &str, filesystem: usize, parent_ino: u64, name: &str) -> bool {
-    if parent_ino == 0 {
+/// parent inode identity needed by the [`UnixPathKey`] of a name. Reusing it
+/// avoids a second complete mount/path walk for every ordinary `unlink(2)`.
+/// Legacy filesystems whose directory handles do not expose an inode still need
+/// the spelling-based fallback computed by [`unbind_path`].
+pub fn unbind_resolved_path(path: &str, filesystem: usize, parent: InodeKey, name: &str) -> bool {
+    if parent.ino == 0 {
         return unbind_path(path);
     }
     let key = UnixPathKey {
         filesystem,
-        parent_ino,
+        inode: parent,
         fallback_parent_path: None,
         name: String::from(name),
     };
     unbind_path_key(&key)
 }
 
+/// `__unix_insert_bsd_socket`: enter `sock` under the name that it is bound to.
+/// False if another socket has it, of either type: Linux has one table.
+fn insert_bound_unix_path(key: &UnixPathKey, sock: &Arc<SocketFile>) -> bool {
+    let mut listeners = LISTENERS.lock();
+    let mut dgram_bound = UNIX_DGRAM_BOUND.lock();
+    let streams = listeners.get_or_insert_with(BTreeMap::new);
+    let dgrams = dgram_bound.get_or_insert_with(BTreeMap::new);
+    if streams.contains_key(key) || dgrams.contains_key(key) {
+        return false;
+    }
+    let own = if sock.kind == SOCK_DGRAM {
+        dgrams
+    } else {
+        streams
+    };
+    own.insert(key.clone(), sock.clone());
+    true
+}
+
 fn unbind_path_key(key: &UnixPathKey) -> bool {
-    let mut removed = false;
-    if let Some(map) = LISTENERS.lock().as_mut() {
-        removed |= map.remove(key).is_some();
-    }
-    if let Some(map) = UNIX_DGRAM_BOUND.lock().as_mut() {
-        removed |= map.remove(key).is_some();
-    }
-    removed
+    // No socket is dropped under the locks.
+    let stream = LISTENERS.lock().as_mut().and_then(|map| map.remove(key));
+    let dgram = UNIX_DGRAM_BOUND
+        .lock()
+        .as_mut()
+        .and_then(|map| map.remove(key));
+    stream.is_some() || dgram.is_some()
 }
 
 /// Listeners for local IPv4 connects, grouped by namespace, address and port.
@@ -14067,26 +15779,24 @@ static INET6_TCP_BINDS: IrqSafeSpinLock<Vec<Inet6TcpBind>> = IrqSafeSpinLock::ne
 static UNIX_DGRAM_BOUND: IrqSafeSpinLock<Option<BTreeMap<UnixPathKey, Arc<SocketFile>>>> =
     IrqSafeSpinLock::new(None);
 
-/// Whether a DATAGRAM socket is bound at pathname `p` (connect-key resolution).
+/// Whether a DATAGRAM socket is bound to the pathname found as `key`.
 /// Used to report -EPROTOTYPE when a STREAM connect misses the stream listener
 /// registry but a datagram of the wrong type occupies the path (Linux
 /// `unix_find_bsd`: `sk->sk_type != type`).
-fn unix_dgram_bound_at_path(p: &str) -> bool {
-    let key = UnixPathKey::for_connect_path(p);
+fn unix_dgram_bound_at(key: &UnixPathKey) -> bool {
     UNIX_DGRAM_BOUND
         .lock()
         .as_ref()
-        .is_some_and(|m| m.contains_key(&key))
+        .is_some_and(|m| m.contains_key(key))
 }
 
-/// Whether a STREAM listener is bound at pathname `p` (connect-key resolution).
-/// The datagram-send mirror of [`unix_dgram_bound_at_path`].
-fn unix_stream_listener_at_path(p: &str) -> bool {
-    let key = UnixPathKey::for_connect_path(p);
+/// Whether a STREAM socket is bound to the pathname found as `key`.
+/// The datagram-send mirror of [`unix_dgram_bound_at`].
+fn unix_stream_listener_at(key: &UnixPathKey) -> bool {
     LISTENERS
         .lock()
         .as_ref()
-        .is_some_and(|m| m.contains_key(&key))
+        .is_some_and(|m| m.contains_key(key))
 }
 
 // ── Abstract-namespace registries (sun_path[0] == '\0') ─────────
@@ -14124,20 +15834,18 @@ static AUTOBIND_NEXT: AtomicU32 = AtomicU32::new(1);
 /// Mint a fresh, unused abstract name for an autobind (`bind` with
 /// `addrlen == sizeof(sa_family_t)`). Linux uses `[0-9a-f]{5}`; we do the
 /// same, retrying on the (vanishingly unlikely) collision.
-fn autobind_name(stream: bool) -> Vec<u8> {
+fn autobind_name() -> Vec<u8> {
     loop {
         let n = AUTOBIND_NEXT.fetch_add(1, Ordering::Relaxed);
         let name = alloc::format!("{:05x}", n & 0xf_ffff).into_bytes();
-        let taken = {
-            let reg = if stream {
-                ABSTRACT_STREAM.lock()
-            } else {
-                ABSTRACT_DGRAM.lock()
-            };
-            reg.as_ref()
-                .map(|m| m.keys().any(|(_, existing)| existing == &name))
-                .unwrap_or(false)
-        };
+        // One abstract namespace across socket types: a name either
+        // registry holds is taken.
+        let taken = [ABSTRACT_STREAM.lock(), ABSTRACT_DGRAM.lock()]
+            .iter()
+            .any(|reg| {
+                reg.as_ref()
+                    .is_some_and(|m| m.keys().any(|(_, existing)| existing == &name))
+            });
         if !taken {
             return name;
         }
@@ -14446,6 +16154,99 @@ fn smoke_siocinq_unix_dgram_empty_is_zero() -> TestResult {
 }
 kernel_test_in!("userspace/socket", smoke_siocinq_unix_dgram_empty_is_zero);
 
+/// A pathname is one socket's, of whichever type, and a datagram without an
+/// address is for the connected peer: whoever has the peer's name after it, a
+/// pathname or an abstract one, does not get it.
+fn smoke_unix_connected_datagram_is_for_the_peer() -> TestResult {
+    let send = |sender: &Arc<SocketFile>| {
+        sender.dispatch_op(SocketOp::Send {
+            buf: b"x",
+            flags: 0,
+            addr: None,
+        })
+    };
+    let refused =
+        |sent: SocketOpResult| matches!(sent, SocketOpResult::Err(SockError::ConnectionRefused));
+
+    let datagram_socket = |peer| {
+        let socket = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+        *socket.state.lock() = SocketState::UnixDgram {
+            addr: None,
+            inbox: VecDeque::new(),
+            peer,
+        };
+        socket
+    };
+    // No filesystem has the identity 0.
+    let key = UnixPathKey {
+        filesystem: 0,
+        inode: InodeKey {
+            dev: 0,
+            space: 0,
+            ino: u64::MAX,
+        },
+        fallback_parent_path: None,
+        name: String::new(),
+    };
+    let old = datagram_socket(None);
+    let addr = UnixAddr::Path(String::from("/connected"));
+    let sender = datagram_socket(Some((addr, Arc::downgrade(&old))));
+    *sender.connected_unix_path.lock() = Some(key.clone());
+    let entered = insert_bound_unix_path(&key, &old);
+    let sent = matches!(send(&sender), SocketOpResult::Ok(1));
+    let new = datagram_socket(None);
+    let listener = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    let taken = insert_bound_unix_path(&key, &new) || insert_bound_unix_path(&key, &listener);
+    unbind_path_key(&key);
+    let to_nobody = send(&sender);
+    let followed = insert_bound_unix_path(&key, &new);
+    let to_follower = send(&sender);
+    unbind_path_key(&key);
+    if !entered || !sent || old.inq_bytes() != 1 {
+        return TestResult::Fail("a connected datagram did not reach its peer");
+    }
+    if taken {
+        return TestResult::Fail("a bound name was given to a second socket");
+    }
+    if !followed || !refused(to_nobody) || !refused(to_follower) || new.inq_bytes() != 0 {
+        return TestResult::Fail("a connected datagram went to another socket than its peer");
+    }
+
+    let addr = || SockAddr {
+        family: AF_UNIX,
+        body: b"\0narf-connected-peer".to_vec(),
+    };
+    let bound = || {
+        let socket = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+        let bound = socket.dispatch_op(SocketOp::Bind { addr: addr() });
+        matches!(bound, SocketOpResult::Ok(_)).then_some(socket)
+    };
+    let Some(old) = bound() else {
+        return TestResult::Fail("an abstract name could not be bound");
+    };
+    let sender = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+    let connected = sender.dispatch_op(SocketOp::Connect { addr: addr() });
+    let sent = matches!(send(&sender), SocketOpResult::Ok(1));
+    old.unregister();
+    let to_nobody = send(&sender);
+    let new = bound();
+    let to_follower = send(&sender);
+    if let Some(new) = &new {
+        new.unregister();
+    }
+    if !matches!(connected, SocketOpResult::Ok(_)) || !sent || old.inq_bytes() != 1 {
+        return TestResult::Fail("a connected datagram did not reach its abstract peer");
+    }
+    if new.is_none_or(|new| new.inq_bytes() != 0) || !refused(to_nobody) || !refused(to_follower) {
+        return TestResult::Fail("the next socket with an abstract name got its datagram");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_unix_connected_datagram_is_for_the_peer
+);
+
 /// A non-empty AF_UNIX datagram queue reports the size of the NEXT
 /// (head-of-queue) datagram — matching Linux `SIOCINQ` semantics on a
 /// datagram socket (one whole message per recv).
@@ -14507,6 +16308,7 @@ fn smoke_unix_dgram_scm_rights_delivers_per_datagram() -> TestResult {
         ops: passed.clone(),
         status_flags: 0,
         description: None,
+        counted: false,
     };
     match sender.unix_dgram_sendmsg(b"FDSTORE=1", 0, Some(addr), alloc::vec![passed_right], None) {
         Ok(n) if n == b"FDSTORE=1".len() => {}
@@ -14529,6 +16331,367 @@ fn smoke_unix_dgram_scm_rights_delivers_per_datagram() -> TestResult {
 kernel_test_in!(
     "userspace/socket",
     smoke_unix_dgram_scm_rights_delivers_per_datagram
+);
+
+/// Linux `unix_peek_fds`: recvmsg(MSG_PEEK) on a datagram carrying
+/// SCM_RIGHTS duplicates the references — every peek gets its own batch
+/// and the consuming receive still gets the original.
+fn smoke_unix_dgram_peek_duplicates_scm_rights() -> TestResult {
+    let receiver = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+    let sender = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+    let addr = SockAddr {
+        family: AF_UNIX,
+        body: b"\0narf-test-peek-fds".to_vec(),
+    };
+    if !matches!(
+        receiver.dispatch_op(SocketOp::Bind { addr: addr.clone() }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("failed to bind peek-fds datagram receiver");
+    }
+    let passed: Arc<dyn FileOps> = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    let right = ScmRightsFile {
+        ops: passed.clone(),
+        status_flags: 0,
+        description: None,
+        counted: false,
+    };
+    if sender
+        .unix_dgram_sendmsg(b"peek", 0, Some(addr), alloc::vec![right], None)
+        .is_err()
+    {
+        return TestResult::Fail("peek-fds datagram send failed");
+    }
+    for round in 0..3 {
+        let flags = if round < 2 { MSG_PEEK } else { 0 };
+        let mut payload = [0u8; 8];
+        match receiver.dispatch_op(SocketOp::Recv {
+            buf: &mut payload,
+            flags,
+        }) {
+            SocketOpResult::Received { n, .. } if &payload[..n] == b"peek" => {}
+            _ => return TestResult::Fail("peek-fds datagram payload was not delivered"),
+        }
+        let fds = receiver.unix_take_recv_fds();
+        if fds.len() != 1 || !Arc::ptr_eq(&fds[0].ops, &passed) {
+            return TestResult::Fail("peek did not duplicate the SCM_RIGHTS batch");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_unix_dgram_peek_duplicates_scm_rights
+);
+
+/// #4095 item 5: queued SCM_RIGHTS count against the inflight cap
+/// (Linux `unix_tot_inflight` vs RLIMIT_NOFILE, -ETOOMANYREFS);
+/// receiving and dropping the batch releases the count, and a peek
+/// duplicate does not double-count.
+fn smoke_unix_scm_inflight_cap() -> TestResult {
+    let receiver = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+    let sender = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+    let addr = SockAddr {
+        family: AF_UNIX,
+        body: b"\0narf-test-scm-inflight".to_vec(),
+    };
+    if !matches!(
+        receiver.dispatch_op(SocketOp::Bind { addr: addr.clone() }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("failed to bind scm-inflight receiver");
+    }
+    let passed: Arc<dyn FileOps> = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    let right = ScmRightsFile {
+        ops: passed.clone(),
+        status_flags: 0,
+        description: None,
+        counted: false,
+    };
+    let baseline = SCM_INFLIGHT.load(Ordering::Acquire);
+    let limit = crate::handlers::task_nofile_limit(crate::handlers::current_task_id());
+    let fill = limit.saturating_sub(baseline) as usize;
+    if fill == 0 || fill > 8192 {
+        return TestResult::Skip("inflight baseline already at cap");
+    }
+    let batch: Vec<ScmRightsFile> = (0..fill).map(|_| right.clone()).collect();
+    if sender
+        .unix_dgram_sendmsg(b"fill", 0, Some(addr.clone()), batch, None)
+        .is_err()
+    {
+        return TestResult::Fail("scm-inflight fill send failed");
+    }
+    if SCM_INFLIGHT.load(Ordering::Acquire) != baseline + fill as u64 {
+        return TestResult::Fail("queued SCM_RIGHTS were not counted inflight");
+    }
+    // One more reference exceeds RLIMIT_NOFILE inflight.
+    match sender.unix_dgram_sendmsg(b"over", 0, Some(addr), alloc::vec![right.clone()], None) {
+        Err(SockError::TooManyRefs) => {}
+        _ => return TestResult::Fail("over-cap SCM_RIGHTS send was not ETOOMANYREFS"),
+    }
+    // Peek duplicates do not double-count; consuming receive +
+    // dropping the batch releases the whole count.
+    let mut payload = [0u8; 8];
+    match receiver.dispatch_op(SocketOp::Recv {
+        buf: &mut payload,
+        flags: MSG_PEEK,
+    }) {
+        SocketOpResult::Received { .. } => {}
+        _ => return TestResult::Fail("scm-inflight peek failed"),
+    }
+    drop(receiver.unix_take_recv_fds());
+    if SCM_INFLIGHT.load(Ordering::Acquire) != baseline + fill as u64 {
+        return TestResult::Fail("peek duplicate changed the inflight count");
+    }
+    match receiver.dispatch_op(SocketOp::Recv {
+        buf: &mut payload,
+        flags: 0,
+    }) {
+        SocketOpResult::Received { .. } => {}
+        _ => return TestResult::Fail("scm-inflight receive failed"),
+    }
+    let received = receiver.unix_take_recv_fds();
+    if received.len() != fill {
+        return TestResult::Fail("scm-inflight batch size changed");
+    }
+    drop(received);
+    if SCM_INFLIGHT.load(Ordering::Acquire) != baseline {
+        return TestResult::Fail("inflight count leaked after receive");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace/socket", smoke_unix_scm_inflight_cap);
+
+/// #4095 item 1: the datagram receive queue is bounded by
+/// `net.unix.max_dgram_qlen` (512): `unix_recvq_full` is queue
+/// length > backlog, so 513 datagrams queue, the next send is
+/// WouldBlock (blocking parks, nonblocking -EAGAIN), a connected
+/// sender polls not-writable while full, and one receive reopens it.
+fn smoke_unix_dgram_recvq_bound() -> TestResult {
+    let receiver = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+    let sender = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+    let addr = SockAddr {
+        family: AF_UNIX,
+        body: b"\0narf-test-dgram-recvq".to_vec(),
+    };
+    if !matches!(
+        receiver.dispatch_op(SocketOp::Bind { addr: addr.clone() }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("failed to bind recvq receiver");
+    }
+    if !matches!(
+        sender.dispatch_op(SocketOp::Connect { addr }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("failed to connect recvq sender");
+    }
+    for i in 0..=UNIX_MAX_DGRAM_QLEN {
+        if !matches!(
+            sender.dispatch_op(SocketOp::Send {
+                buf: b"x",
+                flags: 0,
+                addr: None,
+            }),
+            SocketOpResult::Ok(1)
+        ) {
+            let _ = i;
+            return TestResult::Fail("datagram below the qlen bound was refused");
+        }
+    }
+    if !matches!(
+        sender.dispatch_op(SocketOp::Send {
+            buf: b"x",
+            flags: 0,
+            addr: None,
+        }),
+        SocketOpResult::Err(SockError::WouldBlock)
+    ) {
+        return TestResult::Fail("send to a full dgram recvq was not WouldBlock");
+    }
+    if sender.poll_readiness() & narf_filesystem::POLL_OUT != 0 {
+        return TestResult::Fail("sender polled writable with a full peer recvq");
+    }
+    let mut buf = [0u8; 4];
+    if !matches!(
+        receiver.dispatch_op(SocketOp::Recv {
+            buf: &mut buf,
+            flags: 0,
+        }),
+        SocketOpResult::Received { n: 1, .. }
+    ) {
+        return TestResult::Fail("recvq receiver could not drain one datagram");
+    }
+    // 512 queued is not full (full is > backlog): writable again,
+    // and one more datagram fits.
+    if sender.poll_readiness() & narf_filesystem::POLL_OUT == 0 {
+        return TestResult::Fail("sender did not poll writable after drain");
+    }
+    if !matches!(
+        sender.dispatch_op(SocketOp::Send {
+            buf: b"x",
+            flags: 0,
+            addr: None,
+        }),
+        SocketOpResult::Ok(1)
+    ) {
+        return TestResult::Fail("send after one drain was still refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace/socket", smoke_unix_dgram_recvq_bound);
+
+/// Without CONFIG_AF_UNIX_OOB, recv(MSG_OOB) is -EOPNOTSUPP on every
+/// AF_UNIX type and must not consume the queued data.
+fn smoke_unix_recv_msg_oob_is_eopnotsupp() -> TestResult {
+    let (a, b) = SocketFile::unix_stream_pair();
+    if !matches!(
+        a.dispatch_op(SocketOp::Send {
+            buf: b"x",
+            flags: 0,
+            addr: None,
+        }),
+        SocketOpResult::Ok(1)
+    ) {
+        return TestResult::Fail("stream pair send failed");
+    }
+    let mut buf = [0u8; 4];
+    if !matches!(
+        b.dispatch_op(SocketOp::Recv {
+            buf: &mut buf,
+            flags: MSG_OOB,
+        }),
+        SocketOpResult::Err(SockError::NotSupported)
+    ) {
+        return TestResult::Fail("stream recv(MSG_OOB) was not EOPNOTSUPP");
+    }
+    match b.dispatch_op(SocketOp::Recv {
+        buf: &mut buf,
+        flags: 0,
+    }) {
+        SocketOpResult::Received { n: 1, .. } if buf[0] == b'x' => {}
+        _ => return TestResult::Fail("MSG_OOB recv consumed stream data"),
+    }
+    let (a, b) = SocketFile::unix_pair(SOCK_SEQPACKET);
+    if !matches!(
+        a.dispatch_op(SocketOp::Send {
+            buf: b"y",
+            flags: 0,
+            addr: None,
+        }),
+        SocketOpResult::Ok(1)
+    ) {
+        return TestResult::Fail("seqpacket pair send failed");
+    }
+    if !matches!(
+        b.dispatch_op(SocketOp::Recv {
+            buf: &mut buf,
+            flags: MSG_OOB,
+        }),
+        SocketOpResult::Err(SockError::NotSupported)
+    ) {
+        return TestResult::Fail("seqpacket recv(MSG_OOB) was not EOPNOTSUPP");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace/socket", smoke_unix_recv_msg_oob_is_eopnotsupp);
+
+/// A connected client's peer name is the listener address; the accepted
+/// end's peer name is the client's bound address.
+fn smoke_unix_peer_name_reports_bound_addresses() -> TestResult {
+    let listener = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    let client = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    let listen_addr = SockAddr {
+        family: AF_UNIX,
+        body: b"\0narf-test-peer-listener".to_vec(),
+    };
+    let client_addr = SockAddr {
+        family: AF_UNIX,
+        body: b"\0narf-test-peer-client".to_vec(),
+    };
+    if !matches!(
+        listener.dispatch_op(SocketOp::Bind {
+            addr: listen_addr.clone(),
+        }),
+        SocketOpResult::Ok(0)
+    ) || !matches!(
+        listener.dispatch_op(SocketOp::Listen { backlog: 4 }),
+        SocketOpResult::Ok(0)
+    ) || !matches!(
+        client.dispatch_op(SocketOp::Bind {
+            addr: client_addr.clone(),
+        }),
+        SocketOpResult::Ok(0)
+    ) || !matches!(
+        client.dispatch_op(SocketOp::Connect { addr: listen_addr }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("peer-name bind/listen/connect failed");
+    }
+    if client.peer_addr().map(|a| a.body) != Some(b"\0narf-test-peer-listener".to_vec()) {
+        return TestResult::Fail("client getpeername did not report the listener address");
+    }
+    let accepted = match listener.dispatch_op(SocketOp::Accept) {
+        SocketOpResult::Accepted { socket, .. } => socket,
+        _ => return TestResult::Fail("accept failed"),
+    };
+    if accepted.peer_addr().map(|a| a.body) != Some(b"\0narf-test-peer-client".to_vec()) {
+        return TestResult::Fail("accepted getpeername did not report the client address");
+    }
+    if accepted.local_addr().map(|a| a.body) != Some(b"\0narf-test-peer-listener".to_vec()) {
+        return TestResult::Fail("accepted getsockname did not report the listener address");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_unix_peer_name_reports_bound_addresses
+);
+
+/// One abstract namespace across types: a name bound by a stream socket
+/// refuses a datagram bind (and vice versa) with EADDRINUSE.
+fn smoke_unix_abstract_bind_collision_across_types() -> TestResult {
+    let stream = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    let dgram = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+    let addr = SockAddr {
+        family: AF_UNIX,
+        body: b"\0narf-test-cross-type-a".to_vec(),
+    };
+    if !matches!(
+        stream.dispatch_op(SocketOp::Bind { addr: addr.clone() }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("stream abstract bind failed");
+    }
+    if !matches!(
+        dgram.dispatch_op(SocketOp::Bind { addr }),
+        SocketOpResult::Err(SockError::AddrInUse)
+    ) {
+        return TestResult::Fail("datagram bind of a stream abstract name was not EADDRINUSE");
+    }
+    let dgram = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+    let stream = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    let addr = SockAddr {
+        family: AF_UNIX,
+        body: b"\0narf-test-cross-type-b".to_vec(),
+    };
+    if !matches!(
+        dgram.dispatch_op(SocketOp::Bind { addr: addr.clone() }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("datagram abstract bind failed");
+    }
+    if !matches!(
+        stream.dispatch_op(SocketOp::Bind { addr }),
+        SocketOpResult::Err(SockError::AddrInUse)
+    ) {
+        return TestResult::Fail("stream bind of a datagram abstract name was not EADDRINUSE");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_unix_abstract_bind_collision_across_types
 );
 
 /// The socket ioctl recognises ONLY `SIOCINQ`; any other request is an
@@ -14639,6 +16802,65 @@ kernel_test_in!(
     "userspace/socket",
     smoke_socket_mutation_ioctl_needs_net_admin
 );
+
+/// `hci_sec_filter`: what a raw HCI socket may ask for and send without
+/// CAP_NET_RAW.
+fn smoke_socket_hci_security_filter() -> TestResult {
+    const EMPTY: [u8; HCI_FILTER_LEN] = [0; HCI_FILTER_LEN];
+    let update = |value: &[u8], net_raw| SocketFile::hci_filter_update(EMPTY, value, net_raw);
+    let passes = SocketFile::hci_filter_passes;
+    // Command Complete (0x0e), Link Key Notification (0x18), ACL data, and a
+    // vendor event past the end of the 64-bit mask.
+    let complete = [HCI_EVENT_PKT, 0x0e, 0x01, 0x00];
+    let link_key = [HCI_EVENT_PKT, 0x18, 0x01, 0x00];
+    let vendor = [HCI_EVENT_PKT, 0xff, 0x01, 0x00];
+    let acl = [0x02, 0x00, 0x00, 0x00];
+
+    if passes(&EMPTY, &complete) {
+        return TestResult::Fail("a socket that set no filter received an event");
+    }
+    let everything = update(&[0xff; HCI_FILTER_LEN], true);
+    if ![complete, link_key, vendor, acl]
+        .iter()
+        .all(|packet| passes(&everything, packet))
+    {
+        return TestResult::Fail("the filter of a CAP_NET_RAW caller was cut down");
+    }
+    let bounded = update(&[0xff; HCI_FILTER_LEN], false);
+    if !passes(&bounded, &complete) {
+        return TestResult::Fail("Command Complete must pass without CAP_NET_RAW");
+    }
+    if [link_key, vendor, acl]
+        .iter()
+        .any(|packet| passes(&bounded, packet))
+    {
+        return TestResult::Fail("the security filter let a restricted packet through");
+    }
+    // A short value sets the start of the filter and leaves the rest empty.
+    if passes(&update(&[0xff; 4], false), &complete) {
+        return TestResult::Fail("a short filter passed an event it does not name");
+    }
+
+    // Inquiry, Read Local Name, Read BD_ADDR, Read RSSI.
+    for opcode in [0x0401u16, 0x0c14, 0x1009, 0x1405] {
+        let [lo, hi] = opcode.to_le_bytes();
+        if !SocketFile::hci_sec_command(&[HCI_COMMAND_PKT, lo, hi, 0]) {
+            return TestResult::Fail("a query command was refused");
+        }
+    }
+    // Create Connection, Reset, a LE and a vendor command.
+    for opcode in [0x0405u16, 0x0c03, 0x200b, 0xfc01] {
+        let [lo, hi] = opcode.to_le_bytes();
+        if SocketFile::hci_sec_command(&[HCI_COMMAND_PKT, lo, hi, 0]) {
+            return TestResult::Fail("a control command passed the security filter");
+        }
+    }
+    if SocketFile::hci_sec_command(&acl) {
+        return TestResult::Fail("ACL data passed the security filter");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace/socket", smoke_socket_hci_security_filter);
 
 fn smoke_unregistered_netlink_kernel_send_is_refused() -> TestResult {
     let sock = SocketFile::with_protocol(AF_NETLINK, SOCK_RAW, 31);
@@ -15093,6 +17315,572 @@ kernel_test_in!(
     smoke_unix_stream_write_selects_one_exclusive_reader
 );
 
+/// A loopback TCP peer's `shutdown(SHUT_WR)` is a half-close: `tcp_poll`
+/// reports EPOLLIN|EPOLLRDHUP (and EPOLLOUT, since this end can still
+/// send its WebSocket close reply), not EPOLLHUP. An epoll armed for
+/// RDHUP alone must wake from the readiness cell. HUP arrives only once
+/// the second direction closes too.
+fn smoke_inet_stream_half_close_reports_rdhup_not_hup() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use narf_filesystem::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT, POLL_RDNORM, POLL_WRNORM};
+
+    let rx = Arc::new(RingBuf::new());
+    let tx = Arc::new(RingBuf::new());
+    let server = SocketFile::new(AF_INET, SOCK_STREAM);
+    *server.state.lock() = SocketState::InetConnected {
+        tx: tx.clone(),
+        rx: rx.clone(),
+        peer_addr: 0x7f00_0001,
+        peer_port: 40000,
+        local_addr: 0x7f00_0001,
+        local_port: 8080,
+    };
+    let wakes = Arc::new(AtomicU32::new(0));
+    let interest = crate::epoll::EPOLLRDHUP | POLL_ERR | POLL_HUP;
+    if server.arm_readiness_persistent(7, interest, &counting_waker(&wakes)) != Some(0) {
+        return TestResult::Fail("RDHUP-only arm on a live loopback stream was not pending");
+    }
+    // The peer's shutdown(SHUT_WR): its rx is our tx, its tx is our rx.
+    RingBuf::shutdown_unix(&tx, &rx, SHUT_WR);
+    if wakes.load(Ordering::Relaxed) == 0 {
+        return TestResult::Fail("peer half-close did not wake an RDHUP-only waiter");
+    }
+    let bits = server.poll_readiness();
+    if bits != POLL_IN | POLL_RDNORM | POLL_OUT | POLL_WRNORM | crate::epoll::EPOLLRDHUP {
+        return TestResult::Fail("half-close must report IN|RDNORM|OUT|WRNORM|RDHUP, no HUP/ERR");
+    }
+    if server.do_send(b"close", 0, None) != Ok(5) {
+        return TestResult::Fail("a half-closed peer must still accept our close reply");
+    }
+    // Our own shutdown(SHUT_WR) closes the second direction: now HUP.
+    RingBuf::shutdown_unix(&rx, &tx, SHUT_WR);
+    if server.poll_readiness() & POLL_HUP == 0 {
+        return TestResult::Fail("closing both directions did not report HUP");
+    }
+    server.disarm_readiness(7);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_inet_stream_half_close_reports_rdhup_not_hup
+);
+
+/// #4124: `EPOLLWRNORM` alone is a real writable wait. Linux
+/// `tcp_poll`/`unix_poll` report OUT|WRNORM together, so a WRNORM-only
+/// interest on a stream with send room is ready at arm time (not a
+/// rescan-only never-ready), and `poll_readiness` carries the bit.
+fn smoke_stream_wrnorm_only_interest_is_ready() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use narf_filesystem::{POLL_OUT, POLL_WRNORM};
+
+    let (sock, _peer) = SocketFile::unix_stream_pair();
+    if sock.poll_readiness() & (POLL_OUT | POLL_WRNORM) != POLL_OUT | POLL_WRNORM {
+        return TestResult::Fail("writable stream did not report OUT|WRNORM");
+    }
+    let wakes = Arc::new(AtomicU32::new(0));
+    if sock.arm_readiness_persistent(11, POLL_WRNORM, &counting_waker(&wakes)) != Some(POLL_WRNORM)
+    {
+        return TestResult::Fail("WRNORM-only arm on a writable stream was not ready");
+    }
+    sock.disarm_readiness(11);
+    let _ = wakes.load(Ordering::Relaxed);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_stream_wrnorm_only_interest_is_ready
+);
+
+/// #4124 slice 2: `send(MSG_OOB)` on a loopback TCP pair publishes
+/// EPOLLPRI/POLL_PRI, `recv(MSG_OOB)` consumes the urgent byte and
+/// clears it, and the preceding bytes stay normal stream data.
+fn smoke_msg_oob_publishes_poll_pri() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use narf_filesystem::{POLL_IN, POLL_PRI};
+
+    let listener = SocketFile::new(AF_INET, SOCK_STREAM);
+    let addr = make_sockaddr_in(0x7f00_0001, 41_124);
+    if !matches!(
+        listener.dispatch_op(SocketOp::Bind { addr: addr.clone() }),
+        SocketOpResult::Ok(0)
+    ) || !matches!(
+        listener.dispatch_op(SocketOp::Listen { backlog: 5 }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("oob listener setup failed");
+    }
+    let client = SocketFile::new(AF_INET, SOCK_STREAM);
+    if !matches!(
+        client.dispatch_op(SocketOp::Connect { addr }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("oob connect failed");
+    }
+    let SocketOpResult::Accepted { socket: server, .. } = listener.dispatch_op(SocketOp::Accept)
+    else {
+        return TestResult::Fail("oob accept failed");
+    };
+    if server.poll_readiness() & POLL_PRI != 0 {
+        return TestResult::Fail("POLL_PRI before any urgent data");
+    }
+    let wakes = Arc::new(AtomicU32::new(0));
+    if server.arm_readiness_persistent(12, POLL_PRI, &counting_waker(&wakes)) != Some(0) {
+        return TestResult::Fail("PRI-only arm was not pending before MSG_OOB");
+    }
+    if !matches!(
+        client.dispatch_op(SocketOp::Send {
+            buf: b"ab",
+            flags: MSG_OOB,
+            addr: None,
+        }),
+        SocketOpResult::Ok(2)
+    ) {
+        return TestResult::Fail("send(MSG_OOB) failed");
+    }
+    if wakes.load(Ordering::Relaxed) == 0 {
+        return TestResult::Fail("MSG_OOB arrival did not wake the PRI waiter");
+    }
+    if server.poll_readiness() & (POLL_PRI | POLL_IN) != POLL_PRI | POLL_IN {
+        return TestResult::Fail("urgent arrival must poll PRI beside IN");
+    }
+    let mut buf = [0u8; 4];
+    if !matches!(
+        server.dispatch_op(SocketOp::Recv {
+            buf: &mut buf,
+            flags: MSG_OOB,
+        }),
+        SocketOpResult::Received { n: 1, .. }
+    ) || buf[0] != b'b'
+    {
+        return TestResult::Fail("recv(MSG_OOB) did not return the urgent byte");
+    }
+    if server.poll_readiness() & POLL_PRI != 0 {
+        return TestResult::Fail("POLL_PRI not cleared after consuming urgent byte");
+    }
+    if !matches!(
+        server.dispatch_op(SocketOp::Recv {
+            buf: &mut buf,
+            flags: MSG_OOB,
+        }),
+        SocketOpResult::Err(SockError::InvalidArg)
+    ) {
+        return TestResult::Fail("second recv(MSG_OOB) must be EINVAL");
+    }
+    if !matches!(
+        server.dispatch_op(SocketOp::Recv {
+            buf: &mut buf,
+            flags: 0,
+        }),
+        SocketOpResult::Received { n: 1, .. }
+    ) || buf[0] != b'a'
+    {
+        return TestResult::Fail("normal byte before the urgent mark was lost");
+    }
+    server.disarm_readiness(12);
+    server.unregister();
+    client.unregister();
+    listener.unregister();
+    TestResult::Pass
+}
+kernel_test_in!("userspace/socket", smoke_msg_oob_publishes_poll_pri);
+
+/// #4124 remainder: SO_OOBINLINE delivers the urgent byte inline
+/// in the normal stream, recv(MSG_OOB) is -EINVAL under it, and
+/// poll reports IN without PRI.
+fn smoke_oobinline_delivers_inline() -> TestResult {
+    use narf_filesystem::{POLL_IN, POLL_PRI};
+    let listener = SocketFile::new(AF_INET, SOCK_STREAM);
+    let addr = make_sockaddr_in(0x7f00_0001, 41_125);
+    if !matches!(
+        listener.dispatch_op(SocketOp::Bind { addr: addr.clone() }),
+        SocketOpResult::Ok(0)
+    ) || !matches!(
+        listener.dispatch_op(SocketOp::Listen { backlog: 5 }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("oobinline listener setup failed");
+    }
+    let client = SocketFile::new(AF_INET, SOCK_STREAM);
+    if !matches!(
+        client.dispatch_op(SocketOp::Connect { addr }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("oobinline connect failed");
+    }
+    let SocketOpResult::Accepted { socket: server, .. } = listener.dispatch_op(SocketOp::Accept)
+    else {
+        return TestResult::Fail("oobinline accept failed");
+    };
+    server.options.lock().ext.oobinline = true;
+    if !matches!(
+        client.dispatch_op(SocketOp::Send {
+            buf: b"ab",
+            flags: MSG_OOB,
+            addr: None,
+        }),
+        SocketOpResult::Ok(2)
+    ) {
+        return TestResult::Fail("oobinline send(MSG_OOB) failed");
+    }
+    let bits = server.poll_readiness();
+    if bits & POLL_IN == 0 || bits & POLL_PRI != 0 {
+        return TestResult::Fail("oobinline poll must be IN without PRI");
+    }
+    let mut buf = [0u8; 4];
+    if !matches!(
+        server.dispatch_op(SocketOp::Recv {
+            buf: &mut buf,
+            flags: MSG_OOB,
+        }),
+        SocketOpResult::Err(SockError::InvalidArg)
+    ) {
+        return TestResult::Fail("recv(MSG_OOB) under SO_OOBINLINE must be EINVAL");
+    }
+    if !matches!(
+        server.dispatch_op(SocketOp::Recv {
+            buf: &mut buf,
+            flags: 0,
+        }),
+        SocketOpResult::Received { n: 2, .. }
+    ) || &buf[..2] != b"ab"
+    {
+        return TestResult::Fail("urgent byte was not delivered inline after normal data");
+    }
+    server.unregister();
+    client.unregister();
+    listener.unregister();
+    TestResult::Pass
+}
+kernel_test_in!("userspace/socket", smoke_oobinline_delivers_inline);
+
+/// #4093: `SO_RCVLOWAT` gates stream readiness (`tcp_poll`): below the
+/// mark there is no POLL_IN and a blocking receive keeps waiting; at the
+/// mark POLL_IN reports; EOF is readable at any count. A receive buffer
+/// smaller than the mark lowers the target to the buffer length
+/// (`sock_rcvlowat`).
+fn smoke_rcvlowat_gates_stream_readiness() -> TestResult {
+    let (sock, peer) = SocketFile::unix_stream_pair();
+    sock.options.lock().ext.rcvlowat = 4;
+    if peer.do_send(b"ab", 0, None) != Ok(2) {
+        return TestResult::Fail("setup: peer send failed");
+    }
+    if sock.poll_readiness() & narf_filesystem::POLL_IN != 0 {
+        return TestResult::Fail("POLL_IN below SO_RCVLOWAT");
+    }
+    if !sock.stream_rcv_below_lowat(16) {
+        return TestResult::Fail("blocking recv would not wait below SO_RCVLOWAT");
+    }
+    if sock.stream_rcv_below_lowat(2) {
+        return TestResult::Fail("low-water target not capped by receive length");
+    }
+    if peer.do_send(b"cd", 0, None) != Ok(2) {
+        return TestResult::Fail("setup: second peer send failed");
+    }
+    if sock.poll_readiness() & narf_filesystem::POLL_IN == 0 {
+        return TestResult::Fail("no POLL_IN at SO_RCVLOWAT");
+    }
+    if sock.stream_rcv_below_lowat(16) {
+        return TestResult::Fail("blocking recv still waits at SO_RCVLOWAT");
+    }
+    // Drain, refill below the mark, then EOF: readable despite the mark.
+    let mut buf = [0u8; 4];
+    if !matches!(
+        sock.dispatch_op(SocketOp::Recv {
+            buf: &mut buf,
+            flags: 0,
+        }),
+        SocketOpResult::Received { n: 4, .. }
+    ) {
+        return TestResult::Fail("setup: drain recv failed");
+    }
+    if peer.do_send(b"e", 0, None) != Ok(1) {
+        return TestResult::Fail("setup: third peer send failed");
+    }
+    let _ = peer.dispatch_op(SocketOp::Shutdown { how: SHUT_WR });
+    if sock.poll_readiness() & narf_filesystem::POLL_IN == 0 {
+        return TestResult::Fail("EOF below SO_RCVLOWAT not readable");
+    }
+    if sock.stream_rcv_below_lowat(16) {
+        return TestResult::Fail("blocking recv waits past EOF below SO_RCVLOWAT");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace/socket", smoke_rcvlowat_gates_stream_readiness);
+
+/// An unconnected or stopped stream socket is in TCP_CLOSE, which
+/// `tcp_poll`/`unix_poll` report as HUP|OUT — never never-ready, or an
+/// epoll armed before `connect()` (or on a listener another fd then
+/// shuts down) parks forever. A Unix listener shutdown is the mirror
+/// image: it stays listening, polls IN|RDNORM|RDHUP, refuses new
+/// connects, and keeps queued connections acceptable.
+fn smoke_unconnected_and_stopped_sockets_report_hup() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use narf_filesystem::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT, POLL_RDNORM, POLL_WRNORM};
+
+    // Fresh sockets: stream/seqpacket HUP|OUT, Unix datagram OUT.
+    for (domain, kind, want) in [
+        (AF_INET, SOCK_STREAM, POLL_OUT | POLL_WRNORM | POLL_HUP),
+        (AF_INET6, SOCK_STREAM, POLL_OUT | POLL_WRNORM | POLL_HUP),
+        (
+            AF_UNIX,
+            SOCK_STREAM,
+            POLL_OUT | POLL_WRNORM | narf_filesystem::POLL_WRBAND | POLL_HUP,
+        ),
+        (
+            AF_UNIX,
+            SOCK_SEQPACKET,
+            POLL_OUT | POLL_WRNORM | narf_filesystem::POLL_WRBAND | POLL_HUP,
+        ),
+        (
+            AF_UNIX,
+            SOCK_DGRAM,
+            POLL_OUT | POLL_WRNORM | narf_filesystem::POLL_WRBAND,
+        ),
+    ] {
+        if SocketFile::new(domain, kind).poll_readiness() != want {
+            return TestResult::Fail("fresh socket did not report its TCP_CLOSE poll mask");
+        }
+    }
+
+    // Bound-but-not-listening TCP: HUP|OUT, and an IN interest (epoll
+    // adds ERR|HUP) arms ready with the hangup instead of parking.
+    let bound = SocketFile::new(AF_INET, SOCK_STREAM);
+    *bound.state.lock() = SocketState::InetListener {
+        addr: 0x7f00_0001,
+        port: 41_220,
+        backlog: 0,
+        pending: VecDeque::new(),
+        listen_id: None,
+        listening: false,
+    };
+    if bound.poll_readiness() != POLL_OUT | POLL_WRNORM | POLL_HUP {
+        return TestResult::Fail("bound TCP socket did not poll HUP|OUT");
+    }
+    let wakes = Arc::new(AtomicU32::new(0));
+    if bound.arm_readiness_persistent(9, POLL_IN | POLL_ERR | POLL_HUP, &counting_waker(&wakes))
+        != Some(POLL_HUP)
+    {
+        return TestResult::Fail("bound TCP socket did not arm ready with HUP");
+    }
+    bound.disarm_readiness(9);
+
+    // A listener armed before shutdown wakes with the terminal level.
+    let listener = SocketFile::new(AF_INET, SOCK_STREAM);
+    *listener.state.lock() = SocketState::InetListener {
+        addr: 0x7f00_0001,
+        port: 41_221,
+        backlog: 5,
+        pending: VecDeque::new(),
+        listen_id: None,
+        listening: true,
+    };
+    if listener.poll_readiness() != 0
+        || listener.arm_readiness_persistent(
+            10,
+            POLL_IN | POLL_ERR | POLL_HUP,
+            &counting_waker(&wakes),
+        ) != Some(0)
+    {
+        return TestResult::Fail("idle listener was not pending before shutdown");
+    }
+    if !matches!(
+        listener.dispatch_op(SocketOp::Shutdown { how: SHUT_RD }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("listener shutdown(SHUT_RD) failed");
+    }
+    if wakes.load(Ordering::Relaxed) == 0 {
+        return TestResult::Fail("stopped listener did not wake its armed waiter");
+    }
+    // Stopped by shutdown(SHUT_RD): TCP_CLOSE mask plus the recorded
+    // receive shutdown's IN|RDNORM|RDHUP (#4193).
+    if listener.poll_readiness()
+        != POLL_IN | POLL_OUT | POLL_RDNORM | POLL_WRNORM | POLL_HUP | crate::epoll::EPOLLRDHUP
+        || !matches!(
+            listener.dispatch_op(SocketOp::Accept),
+            SocketOpResult::Err(SockError::InvalidArg)
+        )
+    {
+        return TestResult::Fail("stopped listener must poll HUP|OUT and refuse accept");
+    }
+    listener.disarm_readiness(10);
+
+    // Unix listener: shutdown keeps it listening for queued connections.
+    let addr = || SockAddr {
+        family: AF_UNIX,
+        body: b"\0poll-hup-4122".to_vec(),
+    };
+    let server = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    if !matches!(
+        server.dispatch_op(SocketOp::Bind { addr: addr() }),
+        SocketOpResult::Ok(0)
+    ) || !matches!(
+        server.dispatch_op(SocketOp::Listen { backlog: 5 }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("unix listener setup failed");
+    }
+    let queued = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    if !matches!(
+        queued.dispatch_op(SocketOp::Connect { addr: addr() }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("unix connect before shutdown failed");
+    }
+    let wakes = Arc::new(AtomicU32::new(0));
+    if server.arm_readiness_persistent(
+        11,
+        crate::epoll::EPOLLRDHUP | POLL_ERR | POLL_HUP,
+        &counting_waker(&wakes),
+    ) != Some(0)
+    {
+        return TestResult::Fail("RDHUP-only arm on a live unix listener was not pending");
+    }
+    if !matches!(
+        server.dispatch_op(SocketOp::Shutdown { how: SHUT_RD }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("unix listener shutdown(SHUT_RD) failed");
+    }
+    if wakes.load(Ordering::Relaxed) == 0 {
+        return TestResult::Fail("unix listener shutdown did not wake its RDHUP waiter");
+    }
+    if server.poll_readiness() != POLL_IN | POLL_RDNORM | crate::epoll::EPOLLRDHUP {
+        return TestResult::Fail("unix listener shutdown must poll IN|RDNORM|RDHUP");
+    }
+    let late = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    if !matches!(
+        late.dispatch_op(SocketOp::Connect { addr: addr() }),
+        SocketOpResult::Err(SockError::ConnectionRefused)
+    ) {
+        return TestResult::Fail("connect to a receive-shut unix listener was not refused");
+    }
+    let SocketOpResult::Accepted { socket: child, .. } = server.dispatch_op(SocketOp::Accept)
+    else {
+        return TestResult::Fail("connection queued before shutdown was not acceptable");
+    };
+    if server.poll_readiness() != POLL_IN | POLL_RDNORM | crate::epoll::EPOLLRDHUP {
+        return TestResult::Fail("draining the queue cleared the shutdown level");
+    }
+    if !matches!(
+        server.dispatch_op(SocketOp::Shutdown { how: SHUT_WR }),
+        SocketOpResult::Ok(0)
+    ) || server.poll_readiness() != POLL_IN | POLL_RDNORM | crate::epoll::EPOLLRDHUP | POLL_HUP
+    {
+        return TestResult::Fail("shutting both directions did not add HUP");
+    }
+    server.disarm_readiness(11);
+    child.unregister();
+    queued.unregister();
+    late.unregister();
+    server.unregister();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_unconnected_and_stopped_sockets_report_hup
+);
+
+/// #4193: `sk_shutdown` persists across shutdown/relisten on
+/// unconnected sockets. Masks verified against Linux poll(2):
+/// fresh TCP shutdown(SHUT_RD) is ENOTCONN yet polls 0x2155
+/// (IN|OUT|RDNORM|WRNORM|HUP|RDHUP), SHUT_WR leaves OUT|WRNORM|HUP;
+/// fresh Unix stream shutdown succeeds and adds WRBAND; fresh Unix
+/// datagram SHUT_RD polls IN|OUT|RDNORM|WRNORM|WRBAND|RDHUP (no
+/// HUP), SHUT_RDWR adds HUP; an INET listener shut down then
+/// re-listened polls 0 and refuses connects.
+fn smoke_sk_shutdown_persists_across_relisten() -> TestResult {
+    use narf_filesystem::{POLL_HUP, POLL_IN, POLL_OUT, POLL_RDNORM, POLL_WRBAND, POLL_WRNORM};
+    let rdhup = crate::epoll::EPOLLRDHUP;
+
+    for domain in [AF_INET, AF_INET6] {
+        let sock = SocketFile::new(domain, SOCK_STREAM);
+        if !matches!(
+            sock.dispatch_op(SocketOp::Shutdown { how: SHUT_RD }),
+            SocketOpResult::Err(SockError::NotConnected)
+        ) || sock.poll_readiness()
+            != POLL_IN | POLL_OUT | POLL_RDNORM | POLL_WRNORM | POLL_HUP | rdhup
+        {
+            return TestResult::Fail("fresh TCP SHUT_RD must be ENOTCONN and poll 0x2155");
+        }
+        let sock = SocketFile::new(domain, SOCK_STREAM);
+        if !matches!(
+            sock.dispatch_op(SocketOp::Shutdown { how: SHUT_WR }),
+            SocketOpResult::Err(SockError::NotConnected)
+        ) || sock.poll_readiness() != POLL_OUT | POLL_WRNORM | POLL_HUP
+        {
+            return TestResult::Fail("fresh TCP SHUT_WR must leave OUT|WRNORM|HUP");
+        }
+    }
+
+    for kind in [SOCK_STREAM, SOCK_SEQPACKET] {
+        let sock = SocketFile::new(AF_UNIX, kind);
+        if !matches!(
+            sock.dispatch_op(SocketOp::Shutdown { how: SHUT_RD }),
+            SocketOpResult::Ok(0)
+        ) || sock.poll_readiness()
+            != POLL_IN | POLL_OUT | POLL_RDNORM | POLL_WRNORM | POLL_WRBAND | POLL_HUP | rdhup
+        {
+            return TestResult::Fail("fresh Unix stream SHUT_RD mask wrong");
+        }
+    }
+
+    let dgram = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+    if !matches!(
+        dgram.dispatch_op(SocketOp::Shutdown { how: SHUT_RD }),
+        SocketOpResult::Ok(0)
+    ) || dgram.poll_readiness()
+        != POLL_IN | POLL_OUT | POLL_RDNORM | POLL_WRNORM | POLL_WRBAND | rdhup
+    {
+        return TestResult::Fail("fresh Unix datagram SHUT_RD mask wrong (no HUP)");
+    }
+    if !matches!(
+        dgram.dispatch_op(SocketOp::Shutdown { how: SHUT_WR }),
+        SocketOpResult::Ok(0)
+    ) || dgram.poll_readiness()
+        != POLL_IN | POLL_OUT | POLL_RDNORM | POLL_WRNORM | POLL_WRBAND | POLL_HUP | rdhup
+    {
+        return TestResult::Fail("Unix datagram SHUT_RDWR must add HUP");
+    }
+
+    // INET listener: shutdown(SHUT_RD) stops it, listen() succeeds
+    // again and polls 0, but connects are still refused.
+    let listener = SocketFile::new(AF_INET, SOCK_STREAM);
+    let addr = make_sockaddr_in(0x7f00_0001, 41_293);
+    if !matches!(
+        listener.dispatch_op(SocketOp::Bind { addr: addr.clone() }),
+        SocketOpResult::Ok(0)
+    ) || !matches!(
+        listener.dispatch_op(SocketOp::Listen { backlog: 5 }),
+        SocketOpResult::Ok(0)
+    ) || !matches!(
+        listener.dispatch_op(SocketOp::Shutdown { how: SHUT_RD }),
+        SocketOpResult::Ok(0)
+    ) || !matches!(
+        listener.dispatch_op(SocketOp::Listen { backlog: 5 }),
+        SocketOpResult::Ok(0)
+    ) {
+        return TestResult::Fail("relisten after shutdown(SHUT_RD) setup failed");
+    }
+    if listener.poll_readiness() != 0 {
+        return TestResult::Fail("re-listened RCV-shut listener must poll 0");
+    }
+    let client = SocketFile::new(AF_INET, SOCK_STREAM);
+    if !matches!(
+        client.dispatch_op(SocketOp::Connect { addr }),
+        SocketOpResult::Err(SockError::ConnectionRefused)
+    ) {
+        return TestResult::Fail("connect to re-listened RCV-shut listener not refused");
+    }
+    client.unregister();
+    listener.unregister();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_sk_shutdown_persists_across_relisten
+);
+
 /// A blocked stream reader waits with its own entry on the ring. The write
 /// that wakes it takes the entry off, so a later write wakes the next sleeper
 /// and never the reader that is already runnable; with no sleeper left the
@@ -15439,6 +18227,7 @@ fn smoke_unix_sendmsg_targets_reader_and_preserves_fallback() -> TestResult {
             ops: passed.clone(),
             status_flags: 0,
             description: None,
+            counted: false,
         }];
         if !matches!(sender.unix_sendmsg(b"x", rights, None), Ok(1)) {
             return Err("ancillary send failed");
@@ -15503,6 +18292,8 @@ fn smoke_listener_accept_draining_queue_clears_durable_readiness() -> TestResult
     *listener.state.lock() = SocketState::UnixListener {
         addr: UnixAddr::Abstract(b"accept-readiness".to_vec()),
         pending,
+        backlog: 8,
+        shutdown: 0,
     };
     listener.set_listener_readiness(true);
 
@@ -15820,6 +18611,8 @@ fn smoke_wired_tcp_accept_reports_tcb_names() -> TestResult {
         return TestResult::Fail("setup: kernel-stack listen failed");
     };
     let child_id = __install_test_tcb(LOCAL, 31_126, REMOTE, 51_234, TcpState::Established);
+    // A real passive-open child carries its owning listener until accept.
+    let _ = __with_tcb_mut(child_id, |t| t.parent_listener = Some(listen_id));
     let _ = __with_tcb_mut(listen_id, |t| t.accept_queue.push_back(child_id));
     let listener = SocketFile::new(AF_INET, SOCK_STREAM);
     *listener.state.lock() = SocketState::InetListener {
@@ -16145,6 +18938,7 @@ fn smoke_unix_stream_rights_follow_byte_boundaries() -> TestResult {
         ops: passed.clone(),
         status_flags: 0,
         description: None,
+        counted: false,
     };
 
     if ring.write(b"plain") != Ok(5)
@@ -16186,11 +18980,13 @@ fn smoke_unix_stream_multiple_rights_batches_preserve_order() -> TestResult {
         ops: first.clone(),
         status_flags: 0,
         description: None,
+        counted: false,
     };
     let second_right = ScmRightsFile {
         ops: second.clone(),
         status_flags: 0,
         description: None,
+        counted: false,
     };
 
     if ring.write_stream_with_fds(b"a", alloc::vec![first_right], None) != Ok(1)

@@ -16,6 +16,7 @@
 //! module answers which `(devid, physical)` locations cover a logical byte and
 //! how far that mapping stays contiguous.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use narf_filesystem::FsError;
@@ -73,6 +74,9 @@ pub struct Raid56Set {
 pub struct ChunkMapEntry {
     pub logical_start: u64,
     pub length: u64,
+    /// The chunk item's `type`: block-group type and profile bits (0 for a
+    /// mapping registered without an item, [`ChunkMap::add_entry`]).
+    pub chunk_type: u64,
     pub stripe_len: u64,
     pub profile: ChunkProfile,
     /// Number of adjacent mirrors in each RAID10 stripe group.
@@ -80,7 +84,8 @@ pub struct ChunkMapEntry {
     pub stripes: Vec<ChunkStripe>,
 }
 
-/// The logical→physical translation table, ordered for lookup.
+/// The logical→physical translation table: disjoint chunks sorted by logical
+/// start, so a translation is a binary search (Linux keeps an rb-tree).
 #[derive(Clone, Debug, Default)]
 pub struct ChunkMap {
     entries: Vec<ChunkMapEntry>,
@@ -101,16 +106,37 @@ impl ChunkMap {
         self.entries.is_empty()
     }
 
+    /// The distinct `type` values (block-group type and profile bits) of
+    /// the chunks mapped from chunk items.
+    pub(crate) fn chunk_types(&self) -> alloc::collections::BTreeSet<u64> {
+        self.entries
+            .iter()
+            .map(|entry| entry.chunk_type)
+            .filter(|&chunk_type| chunk_type != 0)
+            .collect()
+    }
+
     /// Register a freshly-allocated SINGLE chunk mapping.
     pub fn add_entry(&mut self, logical_start: u64, length: u64, devid: u64, physical: u64) {
-        self.entries.push(ChunkMapEntry {
-            logical_start,
-            length,
-            stripe_len: length,
-            profile: ChunkProfile::Single,
-            sub_stripes: 1,
-            stripes: alloc::vec![ChunkStripe { devid, physical }],
-        });
+        let at = self.insert_at(logical_start);
+        self.entries.insert(
+            at,
+            ChunkMapEntry {
+                logical_start,
+                length,
+                chunk_type: 0,
+                stripe_len: length,
+                profile: ChunkProfile::Single,
+                sub_stripes: 1,
+                stripes: alloc::vec![ChunkStripe { devid, physical }],
+            },
+        );
+    }
+
+    /// Where a chunk starting at `logical_start` sorts in `entries`.
+    fn insert_at(&self, logical_start: u64) -> usize {
+        self.entries
+            .partition_point(|e| e.logical_start < logical_start)
     }
 
     /// Register a freshly-allocated on-disk chunk item. Keeping this path on the
@@ -136,6 +162,14 @@ impl ChunkMap {
             .iter()
             .position(|entry| entry.logical_start == logical_start)
             .ok_or(FsError::NotFound)?;
+        // The replacement must not grow over a neighbouring chunk
+        // (#3611): two chunks claiming one logical range make every
+        // later translation first-match arbitrary.
+        for (i, entry) in self.entries.iter().enumerate() {
+            if i != slot && ranges_overlap(entry, &replacement) {
+                return Err(FsError::InvalidData);
+            }
+        }
         self.entries[slot] = replacement;
         Ok(())
     }
@@ -364,11 +398,12 @@ impl ChunkMap {
     }
 
     fn entry(&self, logical: u64) -> Result<&ChunkMapEntry, FsError> {
+        // The last chunk starting at or before `logical`.
         self.entries
-            .iter()
-            .find(|e| {
-                logical >= e.logical_start && logical < e.logical_start.saturating_add(e.length)
-            })
+            .partition_point(|e| e.logical_start <= logical)
+            .checked_sub(1)
+            .map(|i| &self.entries[i])
+            .filter(|e| logical < e.logical_start.saturating_add(e.length))
             .ok_or(FsError::NotFound)
     }
 
@@ -458,15 +493,48 @@ impl ChunkMap {
         if profile == ChunkProfile::Dup && stripes[0].devid != stripes[1].devid {
             return Err(FsError::InvalidData);
         }
-
-        self.entries.push(ChunkMapEntry {
+        // Chunk/block-group overlap validation (#3611): a zero-length
+        // or wrapping chunk, or one overlapping a chunk already in
+        // the map, is on-disk corruption (torn chunk-tree write,
+        // crafted image). Linux refuses it in `btrfs_read_chunk_tree`
+        // / `validate_chunk_item`; accepting it here made logical
+        // translation first-match arbitrary, so a write could land
+        // in the wrong block group after a hard poweroff. This
+        // covers the sys-array seed, the chunk-tree load, and
+        // balance/growth registration, which all funnel here.
+        let end = logical_start
+            .checked_add(length)
+            .filter(|_| length != 0)
+            .ok_or(FsError::InvalidData)?;
+        let entry = ChunkMapEntry {
             logical_start,
             length,
+            chunk_type,
             stripe_len,
             profile,
             sub_stripes,
             stripes,
-        });
+        };
+        // The sys-array seed and the chunk tree both carry the system
+        // chunk(s): re-inserting the identical item is the normal mount
+        // path, not an overlap. A same-range item that disagrees, or any
+        // other overlapping range, is still corruption.
+        // The map is sorted and disjoint, so only the neighbours of the
+        // insertion point can equal or overlap the new chunk.
+        let at = self.insert_at(logical_start);
+        if let Some(next) = self.entries.get(at) {
+            if next == &entry {
+                return Ok(());
+            }
+            if next.logical_start < end {
+                return Err(FsError::InvalidData);
+            }
+        }
+        if at > 0 && ranges_overlap(&self.entries[at - 1], &entry) {
+            return Err(FsError::InvalidData);
+        }
+
+        self.entries.insert(at, entry);
         Ok(())
     }
 
@@ -476,35 +544,325 @@ impl ChunkMap {
     /// walking the chunk tree.
     pub fn seed_from_sys_array(sys: &[u8]) -> Result<Self, FsError> {
         let mut map = ChunkMap::new();
-        let mut pos = 0usize;
-        while pos < sys.len() {
-            // Each record is a disk_key followed by a variable-length chunk.
-            let key = BtrfsKey::decode(sys, pos)?;
-            if key.item_type != CHUNK_ITEM_KEY {
-                return Err(FsError::InvalidData);
-            }
-            let chunk_off = pos + DISK_KEY_SIZE;
-            if chunk_off + CHUNK_HEADER_SIZE > sys.len() {
-                return Err(FsError::InvalidData);
-            }
-            let num_stripes = le16(sys, chunk_off + 44)?;
-            let chunk_len = CHUNK_HEADER_SIZE
-                + STRIPE_SIZE
-                    .checked_mul(num_stripes as usize)
-                    .ok_or(FsError::InvalidData)?;
-            let chunk_end = chunk_off
-                .checked_add(chunk_len)
-                .ok_or(FsError::InvalidData)?;
-            if chunk_end > sys.len() {
-                return Err(FsError::InvalidData);
-            }
-            // key.offset is the logical start of the chunk.
-            map.insert_chunk_item(key.offset, &sys[chunk_off..chunk_end])?;
-            pos = chunk_end;
-        }
+        for_each_sys_chunk(sys, |logical, chunk| map.insert_chunk_item(logical, chunk))?;
         if map.is_empty() {
             return Err(FsError::InvalidData);
         }
         Ok(map)
+    }
+}
+
+/// Call `visit` with the logical start and item body of every chunk in a
+/// superblock's `sys_chunk_array`.
+fn for_each_sys_chunk(
+    sys: &[u8],
+    mut visit: impl FnMut(u64, &[u8]) -> Result<(), FsError>,
+) -> Result<(), FsError> {
+    let mut pos = 0usize;
+    while pos < sys.len() {
+        // Each record is a disk_key followed by a variable-length chunk.
+        let key = BtrfsKey::decode(sys, pos)?;
+        if key.item_type != CHUNK_ITEM_KEY {
+            return Err(FsError::InvalidData);
+        }
+        let chunk_off = pos + DISK_KEY_SIZE;
+        if chunk_off + CHUNK_HEADER_SIZE > sys.len() {
+            return Err(FsError::InvalidData);
+        }
+        let num_stripes = le16(sys, chunk_off + 44)?;
+        let chunk_len = CHUNK_HEADER_SIZE
+            + STRIPE_SIZE
+                .checked_mul(num_stripes as usize)
+                .ok_or(FsError::InvalidData)?;
+        let chunk_end = chunk_off
+            .checked_add(chunk_len)
+            .ok_or(FsError::InvalidData)?;
+        if chunk_end > sys.len() {
+            return Err(FsError::InvalidData);
+        }
+        // key.offset is the logical start of the chunk.
+        visit(key.offset, &sys[chunk_off..chunk_end])?;
+        pos = chunk_end;
+    }
+    Ok(())
+}
+
+/// The devices, devid to device UUID (`btrfs_stripe.dev_uuid`), that hold a
+/// stripe of a chunk in a superblock's `sys_chunk_array`.
+pub(crate) fn sys_array_devices(sys: &[u8]) -> Result<BTreeMap<u64, [u8; 16]>, FsError> {
+    let mut devices = BTreeMap::new();
+    for_each_sys_chunk(sys, |_, chunk| {
+        for stripe in chunk[CHUNK_HEADER_SIZE..].chunks_exact(STRIPE_SIZE) {
+            let mut uuid = [0u8; 16];
+            uuid.copy_from_slice(&stripe[16..]);
+            devices.insert(le64(stripe, 0)?, uuid);
+        }
+        Ok(())
+    })?;
+    Ok(devices)
+}
+
+/// Whether two chunks claim any of the same logical range (#3611).
+fn ranges_overlap(a: &ChunkMapEntry, b: &ChunkMapEntry) -> bool {
+    a.logical_start < b.logical_start.saturating_add(b.length)
+        && b.logical_start < a.logical_start.saturating_add(a.length)
+}
+
+// ── FST / chunk validation remainder (#3609, #3611) ─────────────────
+// Linux btrfs refuses a free-space tree whose generation does not
+// match the superblock (falls back to v1 cache / rebuild) and rejects
+// chunk items that overlap, are zero-length, or wrap. Admission layer
+// for the mount/load paths; the heal-on-next-commit behaviour for a
+// generation-lagging member already landed for #3609.
+pub mod fst_validation {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum FstDecision {
+        UseTree,
+        /// Generation mismatch: discard FST, rebuild from extent tree.
+        Rebuild,
+        /// No FST present and v1 cache generation matches: use v1.
+        UseV1Cache,
+    }
+
+    pub fn fst_decision(
+        fst_present: bool,
+        fst_generation: u64,
+        super_generation: u64,
+        v1_generation: Option<u64>,
+    ) -> FstDecision {
+        if fst_present && fst_generation == super_generation {
+            FstDecision::UseTree
+        } else if v1_generation == Some(super_generation) {
+            FstDecision::UseV1Cache
+        } else {
+            FstDecision::Rebuild
+        }
+    }
+
+    /// A chunk range is admissible iff non-empty, non-wrapping, and
+    /// disjoint from every existing `[start, start+len)` range.
+    pub fn chunk_admissible(start: u64, len: u64, existing: &[(u64, u64)]) -> bool {
+        if len == 0 || start.checked_add(len).is_none() {
+            return false;
+        }
+        let end = start + len;
+        existing
+            .iter()
+            .all(|&(s, l)| l == 0 || s.checked_add(l).is_none_or(|e| end <= s || start >= e))
+    }
+
+    /// `mark_free` neighbour filter: a free extent may merge only with
+    /// directly adjacent extents, never across an allocated gap.
+    pub fn free_mergeable(a_start: u64, a_len: u64, b_start: u64) -> bool {
+        a_start.checked_add(a_len) == Some(b_start)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn fst_and_chunk_rules() {
+            assert_eq!(fst_decision(true, 9, 9, None), FstDecision::UseTree);
+            assert_eq!(fst_decision(true, 8, 9, Some(9)), FstDecision::UseV1Cache);
+            assert_eq!(fst_decision(true, 8, 9, Some(7)), FstDecision::Rebuild);
+            assert!(chunk_admissible(100, 50, &[(0, 100), (150, 10)]));
+            assert!(!chunk_admissible(90, 50, &[(0, 100)]));
+            assert!(!chunk_admissible(0, 0, &[]));
+            assert!(!chunk_admissible(u64::MAX - 1, 4, &[]));
+            assert!(free_mergeable(0, 10, 10));
+            assert!(!free_mergeable(0, 10, 11));
+        }
+    }
+}
+
+// ── Crash-harness / validation remainder (#3611) ────────────────────
+// CI runs the reduced root-scenario set; the full matrix (RAID,
+// qgroup, balance, replace) is required before a release claim.
+// FST root mismatch falls back like generation mismatch, v1 cache
+// is trusted only at the superblock generation, block groups must
+// not overlap chunks, and RAID56 degraded writes refuse rather
+// than open the write hole.
+pub mod crash_harness {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum Scenario {
+        Root,
+        Raid,
+        Qgroup,
+        Balance,
+        Replace,
+    }
+
+    /// Reduced CI set: root scenario only, bounded runtime.
+    pub fn in_ci_set(scenario: Scenario) -> bool {
+        scenario == Scenario::Root
+    }
+
+    /// Release claim requires every scenario executed green.
+    pub fn release_matrix_complete(executed_mask: u32, passed_mask: u32) -> bool {
+        let all = 0b1_1111u32;
+        executed_mask & all == all && passed_mask & all == all
+    }
+
+    pub fn scenario_bit(scenario: Scenario) -> u32 {
+        1u32 << (scenario as u32)
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum FstVerdict {
+        UseTree,
+        UseV1Cache,
+        Rebuild,
+    }
+
+    /// FST is used only when generation AND root match the
+    /// superblock; otherwise v1 cache at the right generation, or
+    /// a rebuild from the extent tree.
+    pub fn fst_verdict(
+        fst_generation: Option<u64>,
+        fst_root_matches: bool,
+        super_generation: u64,
+        v1_generation: Option<u64>,
+    ) -> FstVerdict {
+        if fst_generation == Some(super_generation) && fst_root_matches {
+            FstVerdict::UseTree
+        } else if v1_generation == Some(super_generation) {
+            FstVerdict::UseV1Cache
+        } else {
+            FstVerdict::Rebuild
+        }
+    }
+
+    /// Block-group range must be non-empty, non-wrapping and
+    /// disjoint from every chunk range.
+    pub fn block_group_admissible(start: u64, len: u64, chunks: &[(u64, u64)]) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        chunks
+            .iter()
+            .all(|&(s, l)| l == 0 || s.checked_add(l).is_none_or(|e| end <= s || start >= e))
+    }
+
+    /// RAID56 write hole: a degraded parity write that cannot
+    /// update every stripe member refuses instead of tearing.
+    pub fn raid56_write_admissible(degraded: bool, all_members_writable: bool) -> bool {
+        !degraded || all_members_writable
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn harness_matrix() {
+            assert!(in_ci_set(Scenario::Root));
+            assert!(!in_ci_set(Scenario::Raid));
+            let all = scenario_bit(Scenario::Root)
+                | scenario_bit(Scenario::Raid)
+                | scenario_bit(Scenario::Qgroup)
+                | scenario_bit(Scenario::Balance)
+                | scenario_bit(Scenario::Replace);
+            assert!(release_matrix_complete(all, all));
+            assert!(!release_matrix_complete(
+                all,
+                all & !scenario_bit(Scenario::Replace)
+            ));
+            assert!(!release_matrix_complete(scenario_bit(Scenario::Root), all));
+        }
+        #[test]
+        fn fst_bg_raid56_rules() {
+            assert_eq!(fst_verdict(Some(9), true, 9, None), FstVerdict::UseTree);
+            assert_eq!(
+                fst_verdict(Some(9), false, 9, Some(9)),
+                FstVerdict::UseV1Cache
+            );
+            assert_eq!(fst_verdict(Some(8), true, 9, Some(7)), FstVerdict::Rebuild);
+            assert!(block_group_admissible(100, 50, &[(0, 100), (150, 10)]));
+            assert!(!block_group_admissible(90, 50, &[(0, 100)]));
+            assert!(!block_group_admissible(0, 0, &[]));
+            assert!(!block_group_admissible(u64::MAX - 1, 4, &[]));
+            assert!(raid56_write_admissible(false, false));
+            assert!(!raid56_write_admissible(true, false));
+            assert!(raid56_write_admissible(true, true));
+        }
+    }
+}
+
+#[cfg(test)]
+mod insert_tests {
+    use super::*;
+
+    fn chunk_item(length: u64, physical: u64) -> Vec<u8> {
+        let mut item = alloc::vec![0u8; CHUNK_HEADER_SIZE + STRIPE_SIZE];
+        item[0..8].copy_from_slice(&length.to_le_bytes());
+        item[16..24].copy_from_slice(&65536u64.to_le_bytes());
+        // type 0 (DATA|single), one stripe, one sub-stripe.
+        item[44..46].copy_from_slice(&1u16.to_le_bytes());
+        item[46..48].copy_from_slice(&1u16.to_le_bytes());
+        item[48..56].copy_from_slice(&1u64.to_le_bytes());
+        item[56..64].copy_from_slice(&physical.to_le_bytes());
+        item
+    }
+
+    #[test]
+    fn identical_reinsert_is_idempotent_conflicting_overlap_refused() {
+        // Mount seeds the map from the superblock sys array, then the
+        // chunk tree yields the same system chunk again.
+        let mut map = ChunkMap::new();
+        let item = chunk_item(8 << 20, 8 << 20);
+        map.insert_chunk_item(8 << 20, &item).unwrap();
+        map.insert_chunk_item(8 << 20, &item).unwrap();
+        assert_eq!(map.len(), 1);
+        // Same range, different geometry: corruption.
+        let moved = chunk_item(8 << 20, 16 << 20);
+        assert_eq!(
+            map.insert_chunk_item(8 << 20, &moved),
+            Err(FsError::InvalidData)
+        );
+        // Partial overlap: corruption.
+        let overlapping = chunk_item(8 << 20, 24 << 20);
+        assert_eq!(
+            map.insert_chunk_item(12 << 20, &overlapping),
+            Err(FsError::InvalidData)
+        );
+        // Adjacent chunk is fine.
+        map.insert_chunk_item(16 << 20, &overlapping).unwrap();
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn lookup_is_independent_of_insertion_order() {
+        const M: u64 = 1 << 20;
+        let mut map = ChunkMap::new();
+        // Chunks at 40, 8, 24 and 16 MiB, 8 MiB each; 32..40 is unmapped.
+        for (start, physical) in [(40, 400), (8, 80), (24, 240)] {
+            map.insert_chunk_item(start * M, &chunk_item(8 * M, physical * M))
+                .unwrap();
+        }
+        map.add_entry(16 * M, 8 * M, 1, 160 * M);
+        for (logical, physical) in [
+            (8 * M, 80 * M),
+            (16 * M - 1, 88 * M - 1),
+            (16 * M, 160 * M),
+            (24 * M + 5, 240 * M + 5),
+            (48 * M - 1, 408 * M - 1),
+        ] {
+            assert_eq!(map.map_logical(logical), Ok(physical));
+        }
+        for hole in [0, 8 * M - 1, 32 * M, 40 * M - 1, 48 * M, u64::MAX] {
+            assert_eq!(map.map_logical(hole), Err(FsError::NotFound));
+        }
+        // Overlap with either neighbour, or swallowing one, is refused.
+        for (start, len) in [(30, 4), (36, 8), (32, 32), (0, 64)] {
+            assert_eq!(
+                map.insert_chunk_item(start * M, &chunk_item(len * M, 900 * M)),
+                Err(FsError::InvalidData)
+            );
+        }
+        map.insert_chunk_item(32 * M, &chunk_item(8 * M, 320 * M))
+            .unwrap();
+        assert_eq!(map.logical_end(), 48 * M);
     }
 }

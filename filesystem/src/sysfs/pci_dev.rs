@@ -150,6 +150,7 @@ pub(super) fn populate(kobj: &Arc<Kobject>, device: BusDevice) {
         return;
     };
     identity(kobj, device, addr, cfg_phys);
+    sriov(kobj, addr, cfg_phys);
     link(kobj, device, cfg_phys);
     firmware_attrs(kobj, device);
     control(kobj, device);
@@ -198,6 +199,112 @@ fn identity(
             format!("{}\n", narf_bus::vgaarb::boot_vga(&device))
         });
     }
+}
+
+/// Walk the PCIe extended-capability list through `read` (dword
+/// reads at config offsets) for the SR-IOV capability (ID
+/// 0x0010) and decode it. Pure over the reader so a fixture can
+/// drive it; the production reader is `pci_config_read`.
+pub(super) fn sriov_caps_with<F: Fn(usize) -> Option<u32>>(
+    read: F,
+) -> Option<narf_bus::sriov::SriovCaps> {
+    let mut offset = 0x100usize;
+    // The ext-cap list is at most 48 entries of >= 8 bytes in the
+    // 4 KiB window; bound the walk independently of the chain.
+    for _ in 0..48 {
+        let header = read(offset)?;
+        if header == 0 || header == u32::MAX {
+            return None;
+        }
+        if header & 0xffff == 0x0010 {
+            let mut words = [0u32; 16];
+            for (i, word) in words.iter_mut().enumerate() {
+                *word = read(offset + i * 4)?;
+            }
+            return Some(narf_bus::sriov::SriovCaps::decode(offset as u64, &words));
+        }
+        let next = ((header >> 20) & 0xfff) as usize;
+        if next == 0 {
+            return None;
+        }
+        offset = next;
+    }
+    None
+}
+
+fn sriov_caps(cfg_phys: narf_memory::PhysAddr) -> Option<narf_bus::sriov::SriovCaps> {
+    sriov_caps_with(|offset| {
+        let mut bytes = [0u8; 4];
+        (pci_config_read(cfg_phys, offset, &mut bytes) == 4).then(|| u32::from_le_bytes(bytes))
+    })
+}
+
+/// A driver errno from the SR-IOV hook as an `FsError`.
+pub(super) fn sriov_errno(errno: i32) -> FsError {
+    match errno {
+        1 => FsError::OperationNotPermitted,
+        5 => eio(),
+        13 => FsError::PermissionDenied,
+        16 => FsError::Busy,
+        19 => FsError::NoDevice,
+        22 => FsError::InvalidData,
+        95 => FsError::OperationNotSupported,
+        _ => FsError::InvalidData,
+    }
+}
+
+/// `sriov_totalvfs` / `sriov_numvfs` (`drivers/pci/iov.c`
+/// `sriov_attrs`): visible only on a PF whose SR-IOV capability
+/// reports a nonzero TotalVFs. totalvfs is the capability value,
+/// read live. numvfs shows the PF netdev's enabled count through
+/// the frame-installed hook (falling back to the capability's
+/// NumVFs when no netdev is bound) and stores through the same
+/// hook — the standard `echo N > .../sriov_numvfs` admin path,
+/// CAP_SYS_ADMIN-gated and TotalVFs-bounded like Linux's
+/// `sriov_numvfs_store` / `pci_iov_set_numvfs`.
+fn sriov(kobj: &Arc<Kobject>, addr: PcieAddr, cfg_phys: narf_memory::PhysAddr) {
+    let Some(caps) = sriov_caps(cfg_phys) else {
+        return;
+    };
+    if caps.total_vfs == 0 {
+        return;
+    }
+    let total = caps.total_vfs;
+    kobject_add_attr(kobj, "sriov_totalvfs", move || {
+        let total = sriov_caps(cfg_phys).map_or(total, |c| c.total_vfs);
+        format!("{total}\n")
+    });
+    add_rw_attr(
+        kobj,
+        "sriov_numvfs",
+        0o644,
+        move || {
+            let num = super::sriov_hook(addr.segment, addr.bus, addr.device, addr.function, None)
+                .and_then(|r| r.ok())
+                .unwrap_or_else(|| sriov_caps(cfg_phys).map_or(0, |c| c.num_vfs));
+            format!("{num}\n")
+        },
+        move |buf| {
+            if !crate::caller_capable(CAP_SYS_ADMIN) {
+                return Err(FsError::OperationNotPermitted);
+            }
+            let value = kstrtoul0(buf)?;
+            if value > u64::from(total) {
+                return Err(FsError::InvalidData);
+            }
+            match super::sriov_hook(
+                addr.segment,
+                addr.bus,
+                addr.device,
+                addr.function,
+                Some(value as u16),
+            ) {
+                Some(Ok(_)) => Ok(()),
+                Some(Err(errno)) => Err(sriov_errno(errno)),
+                None => Err(FsError::OperationNotSupported),
+            }
+        },
+    );
 }
 
 fn link(kobj: &Arc<Kobject>, device: BusDevice, cfg_phys: narf_memory::PhysAddr) {

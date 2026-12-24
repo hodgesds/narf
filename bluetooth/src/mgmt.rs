@@ -85,6 +85,7 @@ const OP_START_DISCOVERY: u16 = 0x0023;
 const OP_STOP_DISCOVERY: u16 = 0x0024;
 const OP_BLOCK_DEVICE: u16 = 0x0026;
 const OP_UNBLOCK_DEVICE: u16 = 0x0027;
+const OP_SET_DEVICE_ID: u16 = 0x0028;
 const OP_SET_ADVERTISING: u16 = 0x0029;
 const OP_SET_BREDR: u16 = 0x002a;
 const OP_SET_STATIC_ADDRESS: u16 = 0x002b;
@@ -94,7 +95,26 @@ const OP_SET_PRIVACY: u16 = 0x002f;
 const OP_LOAD_IRKS: u16 = 0x0030;
 const OP_ADD_DEVICE: u16 = 0x0033;
 const OP_REMOVE_DEVICE: u16 = 0x0034;
+const OP_GET_CONN_INFO: u16 = 0x0031;
 const OP_LOAD_CONN_PARAM: u16 = 0x0035;
+const OP_GET_CLOCK_INFO: u16 = 0x0032;
+const OP_READ_UNCONF_INDEX_LIST: u16 = 0x0036;
+const OP_READ_CONFIG_INFO: u16 = 0x0037;
+const OP_SET_EXTERNAL_CONFIG: u16 = 0x0038;
+const OP_SET_PUBLIC_ADDRESS: u16 = 0x0039;
+const OP_START_SERVICE_DISCOVERY: u16 = 0x003a;
+const OP_READ_LOCAL_OOB_EXT_DATA: u16 = 0x003b;
+const OP_READ_EXT_INDEX_LIST: u16 = 0x003c;
+const OP_READ_ADV_FEATURES: u16 = 0x003d;
+const OP_ADD_ADVERTISING: u16 = 0x003e;
+const OP_REMOVE_ADVERTISING: u16 = 0x003f;
+const OP_GET_ADV_SIZE_INFO: u16 = 0x0040;
+const OP_START_LIMITED_DISCOVERY: u16 = 0x0041;
+const OP_READ_EXT_INFO: u16 = 0x0042;
+const OP_SET_APPEARANCE: u16 = 0x0043;
+const OP_GET_PHY_CONFIGURATION: u16 = 0x0044;
+const OP_SET_PHY_CONFIGURATION: u16 = 0x0045;
+const OP_SET_WIDEBAND_SPEECH: u16 = 0x0047;
 
 // Events (mgmt.h MGMT_EV_*).
 const EV_CMD_COMPLETE: u16 = 0x0001;
@@ -115,6 +135,8 @@ const EV_DEVICE_UNPAIRED: u16 = 0x0016;
 const EV_PASSKEY_NOTIFY: u16 = 0x0017;
 const EV_DEVICE_ADDED: u16 = 0x001a;
 const EV_DEVICE_REMOVED: u16 = 0x001b;
+const EV_ADVERTISING_ADDED: u16 = 0x0023;
+const EV_ADVERTISING_REMOVED: u16 = 0x0024;
 
 // Status codes (mgmt.h MGMT_STATUS_*). The three the pump's
 // pairing-completion hooks report are `pub(crate)`.
@@ -138,6 +160,8 @@ const STATUS_INVALID_INDEX: u8 = 0x11;
 /// The controller is soft-blocked by rfkill (Linux `MGMT_STATUS_RFKILLED`).
 const STATUS_RFKILLED: u8 = 0x12;
 const STATUS_ALREADY_PAIRED: u8 = 0x13;
+/// The command needs a trusted socket (`MGMT_STATUS_PERMISSION_DENIED`).
+const STATUS_PERMISSION_DENIED: u8 = 0x14;
 
 // Address types (mgmt.h `struct mgmt_addr_info`, mgmt(7)).
 pub(crate) const ADDR_BREDR: u8 = 0x00;
@@ -166,6 +190,7 @@ const SETTING_ADVERTISING: u32 = 1 << 10;
 const SETTING_SECURE_CONN: u32 = 1 << 11;
 const SETTING_PRIVACY: u32 = 1 << 13;
 const SETTING_STATIC_ADDRESS: u32 = 1 << 15;
+const SETTING_WIDEBAND_SPEECH: u32 = 1 << 17;
 
 /// Per-controller current settings bitmap, keyed by HCI index. A controller
 /// comes up configured (BR/EDR + LE capable) but not powered, matching how
@@ -179,12 +204,21 @@ const DEFAULT_SETTINGS: u32 = SETTING_BREDR | SETTING_LE;
 /// DEVICE_FOUND publication and validates STOP_DISCOVERY).
 static DISCOVERING: IrqSafeSpinLock<BTreeMap<u16, u8>> = IrqSafeSpinLock::new(BTreeMap::new());
 
+/// Controllers whose active discovery is START_LIMITED_DISCOVERY
+/// (0x0041): DEVICE_FOUND is published only for reports whose
+/// Flags AD carries LE Limited Discoverable (Linux
+/// `hci_discovery_filter` / `mgmt_start_limited_discovery`).
+static LIMITED_DISCOVERY: IrqSafeSpinLock<BTreeMap<u16, ()>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+
 /// Blocked peers per controller (BLOCK_DEVICE 0x0026 /
 /// UNBLOCK_DEVICE 0x0027): `[address_type, bd_addr]` keys, the
 /// same peer key shape as [`PENDING_PAIR`]. Linux keeps this as
 /// the hdev blocked list and refuses connections from it; the
-/// LE auto-connect engine skips blocked peers, and enforcement in
-/// the remaining connect paths is the follow-on (tracker #3748).
+/// Enforcement: the LE auto-connect engine skips blocked peers,
+/// PAIR_DEVICE refuses them, BLOCK_DEVICE drops a live link to
+/// the peer, and the pump disconnects a blocked peer whose link
+/// completes anyway (inbound or paged).
 static BLOCKED: IrqSafeSpinLock<BTreeMap<u16, BTreeSet<[u8; 7]>>> =
     IrqSafeSpinLock::new(BTreeMap::new());
 
@@ -196,6 +230,20 @@ pub(crate) fn is_blocked(index: u16, peer: &[u8; 7]) -> bool {
         .lock()
         .get(&index)
         .is_some_and(|set| set.contains(peer))
+}
+
+/// Device ID recorded by SET_DEVICE_ID (0x0028), keyed by HCI
+/// index: `(source, vendor, product, version)`. Linux puts this
+/// in the BR/EDR EIR; NARF does not emit EIR yet, so the value is
+/// stored (and survives power/SSP toggles, per mgmt(7)) for the
+/// EIR writer, not advertised today — disclosed, not faked.
+static DEVICE_ID: IrqSafeSpinLock<BTreeMap<u16, [u16; 4]>> = IrqSafeSpinLock::new(BTreeMap::new());
+
+/// Whether wideband speech (mSBC eSCO) is enabled on `index`
+/// (SET_WIDEBAND_SPEECH 0x0047). The SCO setup path consults
+/// this before accepting a transparent-air-coding voice setting.
+pub(crate) fn wideband_speech(index: u16) -> bool {
+    current_settings(index) & SETTING_WIDEBAND_SPEECH != 0
 }
 
 /// LE scan parameters recorded by SET_SCAN_PARAMS, keyed by HCI
@@ -329,6 +377,88 @@ static DISCOV_TIMEOUT: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(BTr
 /// bitmap cannot distinguish 0x01 from 0x02.
 static ADVERTISING: IrqSafeSpinLock<BTreeMap<u16, u8>> = IrqSafeSpinLock::new(BTreeMap::new());
 
+/// Appearance recorded by SET_APPEARANCE (0x0043), keyed by HCI
+/// index (`hdev->appearance`). Zero (absent) is Unknown and is not
+/// emitted; a nonzero value is carried in the legacy advertising
+/// scan response as the Appearance AD record (0x19), which is
+/// where the kernel's scan-response render puts it
+/// (`MGMT_ADV_FLAG_APPEARANCE`).
+static APPEARANCE: IrqSafeSpinLock<BTreeMap<u16, u16>> = IrqSafeSpinLock::new(BTreeMap::new());
+
+/// Selected PHYs recorded by SET_PHY_CONFIGURATION (0x0045), keyed
+/// by HCI index (`hdev->le_selected_phys`): a `MGMT_PHY_*` bitmask.
+/// Absent means the default selection — every supported PHY, which
+/// is what a controller comes up with before userspace narrows it.
+static SELECTED_PHY: IrqSafeSpinLock<BTreeMap<u16, u32>> = IrqSafeSpinLock::new(BTreeMap::new());
+
+/// SET_EXTERNAL_CONFIG (0x0038) toggle per controller: whether
+/// userspace owns controller configuration. Recorded only —
+/// no controller in tree needs external config to come up, so
+/// READ_CONFIG_INFO reports no missing options either way.
+static EXTERNAL_CONFIG: IrqSafeSpinLock<BTreeMap<u16, bool>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+
+/// The appearance recorded for controller `index` (0 = Unknown).
+pub(crate) fn appearance(index: u16) -> u16 {
+    APPEARANCE.lock().get(&index).copied().unwrap_or(0)
+}
+
+/// One advertising instance recorded by ADD_ADVERTISING (0x003e),
+/// keyed by HCI index. The legacy advertising path carries a single
+/// set, so at most one instance exists per controller
+/// (`max_instances` reports 1): adding a second, different instance
+/// is BUSY until the first is removed, and re-adding the same
+/// instance updates it in place. Extended-advertising multi-set
+/// rotation is the remainder of #4064. While an instance exists it
+/// is what the legacy set carries, ahead of the global
+/// SET_ADVERTISING mode (instance 0); removing it re-applies the
+/// global mode, or disables advertising when that is off.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AdvInstance {
+    id: u8,
+    flags: u32,
+    adv_data: Vec<u8>,
+    scan_rsp: Vec<u8>,
+    /// ADD_ADVERTISING duration/timeout seconds (0 = none);
+    /// expiry is driven by [`tick_advertising`] through the
+    /// shared adv-instance registry accounting (#4064).
+    duration_s: u16,
+    timeout_s: u16,
+    elapsed_s: u32,
+}
+/// Every recorded instance per controller, in add order. The
+/// legacy set carries the first; removing/expiring it rotates
+/// the next onto the set. Capacity is the shared registry's
+/// `MAX_INSTANCES`, reported by READ_ADV_FEATURES.
+static ADV_INSTANCE: IrqSafeSpinLock<BTreeMap<u16, Vec<AdvInstance>>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+
+/// The instance the legacy set currently carries for `index`.
+fn adv_instance(index: u16) -> Option<AdvInstance> {
+    ADV_INSTANCE
+        .lock()
+        .get(&index)
+        .and_then(|v| v.first().cloned())
+}
+
+/// All recorded instance IDs for `index`, in add order.
+fn adv_instance_ids(index: u16) -> Vec<u8> {
+    ADV_INSTANCE
+        .lock()
+        .get(&index)
+        .map(|v| v.iter().map(|i| i.id).collect())
+        .unwrap_or_default()
+}
+
+/// Whether anything (global mode or an instance) is advertising.
+fn advertising_active(index: u16) -> bool {
+    advertising_mode(index) != 0
+        || ADV_INSTANCE
+            .lock()
+            .get(&index)
+            .is_some_and(|v| !v.is_empty())
+}
+
 /// Static random address recorded by SET_STATIC_ADDRESS (0x002b),
 /// keyed by HCI index. Present only while a non-ANY address is
 /// configured; removing the entry disables it. The address is
@@ -386,9 +516,12 @@ static PROGRAMMED_RANDOM_ADDR: IrqSafeSpinLock<BTreeMap<u16, [u8; 6]>> =
 /// advertising / static-address / privacy / loaded-key state).
 #[doc(hidden)]
 pub fn __test_reset() {
+    crate::coex::__test_reset();
     SETTINGS.lock().clear();
     DISCOVERING.lock().clear();
+    LIMITED_DISCOVERY.lock().clear();
     BLOCKED.lock().clear();
+    DEVICE_ID.lock().clear();
     SCAN_PARAMS.lock().clear();
     PENDING_PAIR.lock().clear();
     PENDING_PAIR_BREDR.lock().clear();
@@ -400,12 +533,17 @@ pub fn __test_reset() {
     CLASS_SET.lock().clear();
     DISCOV_TIMEOUT.lock().clear();
     ADVERTISING.lock().clear();
+    APPEARANCE.lock().clear();
+    SELECTED_PHY.lock().clear();
+    ADV_INSTANCE.lock().clear();
     STATIC_ADDR.lock().clear();
     PRIVACY.lock().clear();
     IRKS.lock().clear();
     CURRENT_RPA.lock().clear();
     PROGRAMMED_RANDOM_ADDR.lock().clear();
     crate::autoconnect::__test_reset();
+    crate::iso_conn::__test_reset();
+    EXTERNAL_CONFIG.lock().clear();
 }
 
 fn current_settings(index: u16) -> u32 {
@@ -526,7 +664,7 @@ fn set_mode(index: u16, opcode: u16, params: &[u8], bit: u32, max_val: u8) -> Ve
     // without LE host support is meaningless, and the recorded
     // mode is dropped with the commit below (powered: the live
     // advertisement is disabled first; unpowered: nothing is live).
-    let clear_advertising = bit == SETTING_LE && !on && advertising_mode(index) != 0;
+    let clear_advertising = bit == SETTING_LE && !on && advertising_active(index);
     if powered {
         // Issue the HCI first; record only on success.
         let mut result = if bit == SETTING_DISCOVERABLE || bit == SETTING_CONNECTABLE {
@@ -546,7 +684,7 @@ fn set_mode(index: u16, opcode: u16, params: &[u8], bit: u32, max_val: u8) -> Ve
         // matches the settings, still before the commit.
         if result.is_ok()
             && (bit == SETTING_DISCOVERABLE || bit == SETTING_CONNECTABLE)
-            && advertising_mode(index) != 0
+            && advertising_active(index)
             && !DISCOVERING.lock().contains_key(&index)
         {
             result = apply_advertising_with(index, new);
@@ -574,6 +712,18 @@ fn set_mode(index: u16, opcode: u16, params: &[u8], bit: u32, max_val: u8) -> Ve
     }
     if clear_advertising {
         ADVERTISING.lock().remove(&index);
+        // The instance goes with the global mode (see
+        // ADV_INSTANCE): LE off drops recorded advertising, and
+        // userspace is told the instance is gone.
+        if let Some(instances) = ADV_INSTANCE.lock().remove(&index) {
+            for inst in instances {
+                narf_filesystem::bluetooth::publish_mgmt_event(&frame(
+                    EV_ADVERTISING_REMOVED,
+                    index,
+                    &[inst.id],
+                ));
+            }
+        }
     }
     if bit == SETTING_DISCOVERABLE {
         if on && params.len() >= 3 && u16::from_le_bytes([params[1], params[2]]) != 0 {
@@ -676,6 +826,19 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
     // the default power-on issues no extra commands.
     program_random_address(index, settings)?;
     apply_resolving_list(index)?;
+    // A recorded PHY selection survives the reset only if it is
+    // re-programmed (HCI_LE_Set_Default_PHY); no selection recorded
+    // means the controller default, so the common power-on issues
+    // no extra command.
+    if settings & SETTING_LE != 0 {
+        if let Some(selected) = SELECTED_PHY.lock().get(&index).copied() {
+            issue(
+                index,
+                op::HCI_LE_SET_DEFAULT_PHY,
+                &[0, selected as u8, selected as u8],
+            )?;
+        }
+    }
     if settings & SETTING_ADVERTISING != 0 {
         apply_advertising_with(index, settings)?;
     }
@@ -688,6 +851,7 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
 /// gone); the mgmt state is cleared either way.
 fn stop_discovery_quiet(index: u16) {
     if let Some(disc_type) = DISCOVERING.lock().remove(&index) {
+        LIMITED_DISCOVERY.lock().remove(&index);
         let _ = crate::pump::central_stop_scan(index as usize);
         narf_filesystem::bluetooth::publish_mgmt_event(&discovering(index, disc_type, false));
     }
@@ -857,25 +1021,25 @@ fn set_scan_params(index: u16, params: &[u8]) -> Vec<u8> {
 /// #1315; there is no random-address backend). LE public goes to
 /// the GAP central initiator (#1312) with the stored scan
 /// parameters; a second start while discovering is BUSY.
-fn start_discovery(index: u16, params: &[u8]) -> Vec<u8> {
+fn start_discovery(index: u16, params: &[u8], opcode: u16, limited: bool) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
-        return cmd_status(index, OP_START_DISCOVERY, STATUS_INVALID_INDEX);
+        return cmd_status(index, opcode, STATUS_INVALID_INDEX);
     }
     if params.is_empty() {
-        return cmd_status(index, OP_START_DISCOVERY, STATUS_INVALID_PARAMS);
+        return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
     }
     let disc_type = params[0];
     if disc_type == 0 || disc_type > 0x07 {
-        return cmd_status(index, OP_START_DISCOVERY, STATUS_INVALID_PARAMS);
+        return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
     }
     if disc_type & DISC_BREDR != 0 || disc_type & DISC_LE_RANDOM != 0 {
-        return cmd_status(index, OP_START_DISCOVERY, STATUS_NOT_SUPPORTED);
+        return cmd_status(index, opcode, STATUS_NOT_SUPPORTED);
     }
     if current_settings(index) & SETTING_POWERED == 0 {
-        return cmd_status(index, OP_START_DISCOVERY, STATUS_NOT_POWERED);
+        return cmd_status(index, opcode, STATUS_NOT_POWERED);
     }
     if DISCOVERING.lock().contains_key(&index) {
-        return cmd_status(index, OP_START_DISCOVERY, STATUS_BUSY);
+        return cmd_status(index, opcode, STATUS_BUSY);
     }
     let mut scan_params = crate::gap::ScanParameters::default();
     if let Some((interval, window)) = SCAN_PARAMS.lock().get(&index).copied() {
@@ -885,24 +1049,23 @@ fn start_discovery(index: u16, params: &[u8]) -> Vec<u8> {
     match crate::pump::central_start_scan(index as usize, scan_params) {
         Ok(()) => {
             DISCOVERING.lock().insert(index, disc_type);
+            if limited {
+                LIMITED_DISCOVERY.lock().insert(index, ());
+            }
             narf_filesystem::bluetooth::publish_mgmt_event(&discovering(index, disc_type, true));
-            cmd_complete(index, OP_START_DISCOVERY, STATUS_SUCCESS, &[disc_type])
+            cmd_complete(index, opcode, STATUS_SUCCESS, &[disc_type])
         }
         Err(crate::pump::CentralError::NoPump) | Err(crate::pump::CentralError::Transport) => {
-            cmd_status(index, OP_START_DISCOVERY, STATUS_FAILED)
+            cmd_status(index, opcode, STATUS_FAILED)
         }
-        Err(crate::pump::CentralError::WrongPhase) => {
-            cmd_status(index, OP_START_DISCOVERY, STATUS_BUSY)
-        }
-        Err(crate::pump::CentralError::Busy) => cmd_status(index, OP_START_DISCOVERY, STATUS_BUSY),
+        Err(crate::pump::CentralError::WrongPhase) => cmd_status(index, opcode, STATUS_BUSY),
+        Err(crate::pump::CentralError::Busy) => cmd_status(index, opcode, STATUS_BUSY),
         // BadParams is only produced by `central_connect_ext` — unreachable here.
         Err(crate::pump::CentralError::BadParams) => {
-            cmd_status(index, OP_START_DISCOVERY, STATUS_INVALID_PARAMS)
+            cmd_status(index, opcode, STATUS_INVALID_PARAMS)
         }
         // BadData is only produced by `ext_adv_start` — unreachable here.
-        Err(crate::pump::CentralError::BadData) => {
-            cmd_status(index, OP_START_DISCOVERY, STATUS_INVALID_PARAMS)
-        }
+        Err(crate::pump::CentralError::BadData) => cmd_status(index, opcode, STATUS_INVALID_PARAMS),
     }
 }
 
@@ -941,6 +1104,7 @@ fn stop_discovery(index: u16, params: &[u8]) -> Vec<u8> {
             match crate::pump::central_stop_scan(index as usize) {
                 Ok(()) | Err(crate::pump::CentralError::NoPump) => {
                     DISCOVERING.lock().remove(&index);
+                    LIMITED_DISCOVERY.lock().remove(&index);
                     narf_filesystem::bluetooth::publish_mgmt_event(&discovering(
                         index, active, false,
                     ));
@@ -967,6 +1131,7 @@ fn stop_discovery(index: u16, params: &[u8]) -> Vec<u8> {
                         cmd_status(index, OP_STOP_DISCOVERY, STATUS_BUSY)
                     } else {
                         DISCOVERING.lock().remove(&index);
+                        LIMITED_DISCOVERY.lock().remove(&index);
                         narf_filesystem::bluetooth::publish_mgmt_event(&discovering(
                             index, active, false,
                         ));
@@ -1113,6 +1278,14 @@ fn pair_device(index: u16, params: &[u8]) -> Vec<u8> {
     }
     if current_settings(index) & SETTING_POWERED == 0 {
         return cmd_status(index, OP_PAIR_DEVICE, STATUS_NOT_POWERED);
+    }
+    // BLOCK_DEVICE enforcement: Linux refuses pairing with a
+    // blocked peer (hci_bdaddr_is_blocked in pair_device).
+    let mut blocked_key = [0u8; 7];
+    blocked_key[0] = addr_type;
+    blocked_key[1..7].copy_from_slice(&params[..6]);
+    if is_blocked(index, &blocked_key) {
+        return cmd_status(index, OP_PAIR_DEVICE, STATUS_REJECTED);
     }
     if addr_type == ADDR_BREDR {
         return pair_device_bredr(index, params, io_cap);
@@ -1693,16 +1866,24 @@ const SUPPORTED_SETTINGS: u32 = SETTING_POWERED
     | SETTING_ADVERTISING
     | SETTING_SECURE_CONN
     | SETTING_PRIVACY
-    | SETTING_STATIC_ADDRESS;
+    | SETTING_STATIC_ADDRESS
+    | SETTING_WIDEBAND_SPEECH;
 
-fn read_info_rp(info: &controller::ControllerInfo, current: u32) -> Vec<u8> {
+/// Supported settings for `index`: the base bitmap plus the LE
+/// Audio bits 18-21 the controller's registered ISO features
+/// earn (#4062). Unregistered controllers advertise none.
+fn supported_settings(index: u16) -> u32 {
+    SUPPORTED_SETTINGS | crate::iso_conn::settings_bits_for(index as usize)
+}
+
+fn read_info_rp(index: u16, info: &controller::ControllerInfo, current: u32) -> Vec<u8> {
     let mut d = Vec::with_capacity(
         6 + 1 + 2 + 4 + 4 + 3 + MGMT_MAX_NAME_LENGTH + MGMT_MAX_SHORT_NAME_LENGTH,
     );
     d.extend_from_slice(&info.bd_addr);
     d.push(info.hci_version);
     d.extend_from_slice(&info.manufacturer.to_le_bytes());
-    d.extend_from_slice(&SUPPORTED_SETTINGS.to_le_bytes());
+    d.extend_from_slice(&supported_settings(index).to_le_bytes());
     d.extend_from_slice(&current.to_le_bytes());
     // Real identity, not zeros: the Class of Device and local name
     // the bring-up read from the controller (or userspace wrote via
@@ -1713,6 +1894,27 @@ fn read_info_rp(info: &controller::ControllerInfo, current: u32) -> Vec<u8> {
     d.push(0); // NUL-terminate the 248-byte name into 249 bytes.
     d.extend_from_slice(&info.short_name);
     d.push(0); // NUL-terminate the 10-byte short name into 11 bytes.
+    d
+}
+
+/// `mgmt_rp_read_ext_info` (0x0042): `mgmt_addr_info` (bdaddr(6) +
+/// addr type(1)) then the READ_INFO tail (version, manufacturer,
+/// supported/current settings, dev_class, name, short_name). The
+/// identity address from Read_BD_ADDR is the public address, so the
+/// type is BDADDR_BREDR while BR/EDR is enabled and BDADDR_LE_PUBLIC
+/// on an LE-only controller (Linux `read_ext_info` reports
+/// `hdev->addr_type` the same way).
+fn read_ext_info_rp(index: u16, info: &controller::ControllerInfo, current: u32) -> Vec<u8> {
+    let mut d = Vec::with_capacity(
+        6 + 1 + 1 + 2 + 4 + 4 + 3 + MGMT_MAX_NAME_LENGTH + MGMT_MAX_SHORT_NAME_LENGTH,
+    );
+    d.extend_from_slice(&info.bd_addr);
+    d.push(if current & SETTING_BREDR != 0 {
+        ADDR_BREDR
+    } else {
+        ADDR_LE_PUBLIC
+    });
+    d.extend_from_slice(&read_info_rp(index, info, current)[6..]);
     d
 }
 
@@ -1867,15 +2069,24 @@ const ADV_MAX_DATA_LEN: usize = 31;
 /// the Core Spec requires only the Flags record in advertising
 /// data (Vol 3 Part C §11.1.3): advertising data carries Flags
 /// plus the complete local name when it fits, else a shortened
-/// name; the scan response then carries the complete name when
-/// it fits there (≤ 29 bytes of name); a name that fits nowhere
-/// is shortened in advertising data and omitted from the scan
+/// name; the scan response carries the Appearance record when
+/// SET_APPEARANCE recorded a nonzero value, then the complete
+/// name when it fits there; a name that fits nowhere complete is
+/// shortened in advertising data and omitted from the scan
 /// response. An unset (all-zero) name contributes no name record
 /// at all.
 fn build_adv_data(index: u16, settings: u32) -> (Vec<u8>, Vec<u8>) {
     let mut adv = Vec::with_capacity(ADV_MAX_DATA_LEN);
     crate::gap::append_flags(&mut adv, adv_flags(settings));
     let mut scan_rsp = Vec::new();
+    let appearance = appearance(index);
+    if appearance != 0 {
+        crate::gap::append_record(
+            &mut scan_rsp,
+            crate::gap::AD_APPEARANCE,
+            &appearance.to_le_bytes(),
+        );
+    }
     let Some(ctrl) = controller(index) else {
         return (adv, scan_rsp);
     };
@@ -1894,7 +2105,8 @@ fn build_adv_data(index: u16, settings: u32) -> (Vec<u8>, Vec<u8>) {
         return (adv, scan_rsp);
     }
     // Shortened name fills the advertising data; the complete
-    // name goes in the scan response when it fits there.
+    // name goes in the scan response when it fits there (after
+    // any Appearance record).
     let short_len = ADV_MAX_DATA_LEN - adv.len() - 2;
     if short_len > 0 {
         crate::gap::append_record(
@@ -1903,7 +2115,7 @@ fn build_adv_data(index: u16, settings: u32) -> (Vec<u8>, Vec<u8>) {
             &name[..short_len],
         );
     }
-    if name.len() + 2 <= ADV_MAX_DATA_LEN {
+    if scan_rsp.len() + name.len() + 2 <= ADV_MAX_DATA_LEN {
         crate::gap::append_record(&mut scan_rsp, crate::gap::AD_COMPLETE_LOCAL_NAME, name);
     }
     (adv, scan_rsp)
@@ -2077,11 +2289,30 @@ fn apply_resolving_list(index: u16) -> Result<(), u8> {
 /// static address is in use.
 fn apply_advertising_with(index: u16, settings: u32) -> Result<(), u8> {
     let mode = advertising_mode(index);
-    if mode == 0 {
+    let instance = adv_instance(index);
+    if mode == 0 && instance.is_none() {
         return issue(index, op::HCI_LE_SET_ADVERTISING_ENABLE, &[0]).map(|_| ());
     }
-    let connectable = mode == 2 || settings & SETTING_CONNECTABLE != 0;
-    let adv_type = if connectable { 0x00 } else { 0x02 };
+    let connectable = match &instance {
+        Some(inst) => inst.flags & ADV_FLAG_CONNECTABLE != 0,
+        None => mode == 2 || settings & SETTING_CONNECTABLE != 0,
+    };
+    // Instance types follow the kernel's legacy choice: ADV_IND
+    // connectable, ADV_SCAN_IND when a scan response is carried,
+    // ADV_NONCONN_IND otherwise. The global path keeps its
+    // long-standing 0x02.
+    let adv_type = if connectable {
+        0x00
+    } else if let Some(inst) = &instance {
+        if inst.scan_rsp.is_empty() && inst.flags & (ADV_FLAG_APPEARANCE | ADV_FLAG_LOCAL_NAME) == 0
+        {
+            0x03
+        } else {
+            0x02
+        }
+    } else {
+        0x02
+    };
     let privacy_on = privacy_mode(index) != 0;
     let own_random = privacy_on || static_in_use(index, settings) || !connectable;
     if own_random {
@@ -2105,7 +2336,10 @@ fn apply_advertising_with(index: u16, settings: u32) -> Result<(), u8> {
     params.push(0x07); // all advertising channels
     params.push(0); // accept all scan/connect requests
     issue(index, op::HCI_LE_SET_ADVERTISING_PARAMETERS, &params)?;
-    let (adv_data, scan_rsp) = build_adv_data(index, settings);
+    let (adv_data, scan_rsp) = match &instance {
+        Some(inst) => build_instance_data(index, settings, inst),
+        None => build_adv_data(index, settings),
+    };
     issue(
         index,
         op::HCI_LE_SET_ADVERTISING_DATA,
@@ -2194,6 +2428,631 @@ fn set_advertising(index: u16, params: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Advertising instance flags (mgmt.h `MGMT_ADV_FLAG_*`).
+const ADV_FLAG_CONNECTABLE: u32 = 1 << 0;
+const ADV_FLAG_DISCOV: u32 = 1 << 1;
+const ADV_FLAG_LIMITED_DISCOV: u32 = 1 << 2;
+const ADV_FLAG_MANAGED_FLAGS: u32 = 1 << 3;
+const ADV_FLAG_TX_POWER: u32 = 1 << 4;
+const ADV_FLAG_APPEARANCE: u32 = 1 << 5;
+const ADV_FLAG_LOCAL_NAME: u32 = 1 << 6;
+
+/// The instance flags whose managed records this stack actually
+/// renders into legacy advertising / scan response data
+/// (`get_supported_adv_flags`): connectable and discoverable
+/// advertising types, the managed Flags record, Appearance and
+/// Local Name in the scan response. Not claimed: limited
+/// discoverable (not tracked), TX power (no per-instance TX power
+/// readback in the render), secondary-channel PHYs, scan-response
+/// and TX-power-setting flags of extended advertising. The
+/// legacy set carries one instance (ADD_ADVERTISING, #4064 slice
+/// 2), so `max_instances` reports 1.
+const ADV_SUPPORTED_FLAGS: u32 = ADV_FLAG_CONNECTABLE
+    | ADV_FLAG_DISCOV
+    | ADV_FLAG_MANAGED_FLAGS
+    | ADV_FLAG_APPEARANCE
+    | ADV_FLAG_LOCAL_NAME;
+
+/// READ_ADV_FEATURES (0x003d): `mgmt_rp_read_adv_features` —
+/// supported flags, the legacy 31-byte payload maxima
+/// (`HCI_MAX_AD_LENGTH`), `max_instances` 1 (the single legacy
+/// set) and the live instance IDs. LE off is NOT_SUPPORTED, as a
+/// controller without LE capability answers in the kernel.
+fn read_adv_features(index: u16) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_READ_ADV_FEATURES, STATUS_INVALID_INDEX);
+    }
+    if current_settings(index) & SETTING_LE == 0 {
+        return cmd_status(index, OP_READ_ADV_FEATURES, STATUS_NOT_SUPPORTED);
+    }
+    let mut data = Vec::with_capacity(8);
+    data.extend_from_slice(&ADV_SUPPORTED_FLAGS.to_le_bytes());
+    data.push(ADV_MAX_DATA_LEN as u8); // max_adv_data_len
+    data.push(ADV_MAX_DATA_LEN as u8); // max_scan_rsp_len
+    data.push(crate::adv_instances::MAX_INSTANCES as u8);
+    let ids = adv_instance_ids(index);
+    data.push(ids.len() as u8); // num_instances
+    data.extend_from_slice(&ids);
+    cmd_complete(index, OP_READ_ADV_FEATURES, STATUS_SUCCESS, &data)
+}
+
+/// The scan-response bytes the managed Local Name record takes
+/// (`calculate_name_len`): the 2-byte AD header plus the name
+/// truncated to the 10-byte short-name length
+/// (`HCI_MAX_SHORT_NAME_LENGTH`); an unset name takes none.
+fn adv_name_record_len(index: u16) -> usize {
+    let Some(ctrl) = controller(index) else {
+        return 0;
+    };
+    let name = ctrl.info().local_name;
+    let name_len = name.iter().position(|b| *b == 0).unwrap_or(name.len());
+    if name_len == 0 {
+        0
+    } else {
+        2 + name_len.min(10)
+    }
+}
+
+/// `tlv_data_max_len`: the user-data room left in a 31-byte legacy
+/// payload once the managed records `flags` asks for are rendered.
+/// Advertising data loses 3 bytes to the Flags record when any of
+/// discoverable/limited/managed-flags is set and 3 to TX power;
+/// the scan response loses the Local Name record and 4 bytes to
+/// Appearance. Flags outside the supported set still reserve
+/// their record here — the kernel computes from the flags as
+/// given — but READ_ADV_FEATURES does not advertise them.
+fn adv_data_max_len(index: u16, flags: u32, is_adv_data: bool) -> u8 {
+    let mut max_len = ADV_MAX_DATA_LEN;
+    if is_adv_data {
+        if flags & (ADV_FLAG_DISCOV | ADV_FLAG_LIMITED_DISCOV | ADV_FLAG_MANAGED_FLAGS) != 0 {
+            max_len -= 3;
+        }
+        if flags & ADV_FLAG_TX_POWER != 0 {
+            max_len -= 3;
+        }
+    } else {
+        if flags & ADV_FLAG_LOCAL_NAME != 0 {
+            max_len = max_len.saturating_sub(adv_name_record_len(index));
+        }
+        if flags & ADV_FLAG_APPEARANCE != 0 {
+            max_len = max_len.saturating_sub(4);
+        }
+    }
+    max_len as u8
+}
+
+/// GET_ADV_SIZE_INFO (0x0040): `instance (1) + flags (4)` in,
+/// the same echoed with the per-flag payload maxima out
+/// (`mgmt_rp_get_adv_size_info`). The instance is echoed, not
+/// validated against the live instance: the size math is what
+/// userspace asks before ADD_ADVERTISING, for any ID it may use.
+fn get_adv_size_info(index: u16, params: &[u8]) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_GET_ADV_SIZE_INFO, STATUS_INVALID_INDEX);
+    }
+    if params.len() < 5 {
+        return cmd_status(index, OP_GET_ADV_SIZE_INFO, STATUS_INVALID_PARAMS);
+    }
+    if current_settings(index) & SETTING_LE == 0 {
+        return cmd_status(index, OP_GET_ADV_SIZE_INFO, STATUS_NOT_SUPPORTED);
+    }
+    let instance = params[0];
+    let flags = u32::from_le_bytes([params[1], params[2], params[3], params[4]]);
+    let mut data = Vec::with_capacity(7);
+    data.push(instance);
+    data.extend_from_slice(&flags.to_le_bytes());
+    data.push(adv_data_max_len(index, flags, true));
+    data.push(adv_data_max_len(index, flags, false));
+    cmd_complete(index, OP_GET_ADV_SIZE_INFO, STATUS_SUCCESS, &data)
+}
+
+/// Render an instance's legacy payloads: the managed records its
+/// flags ask for (Flags in advertising data when
+/// discoverable/managed-flags, Appearance then Local Name in the
+/// scan response — the kernel's `hci_update_adv_data_sync` /
+/// `__hci_set_scan_rsp_data_sync` order), then the user data.
+/// Sizes were validated against [`adv_data_max_len`] at add time,
+/// so both payloads fit 31 bytes by construction.
+fn build_instance_data(index: u16, settings: u32, inst: &AdvInstance) -> (Vec<u8>, Vec<u8>) {
+    let mut adv = Vec::with_capacity(ADV_MAX_DATA_LEN);
+    if inst.flags & (ADV_FLAG_DISCOV | ADV_FLAG_MANAGED_FLAGS) != 0 {
+        let mut flags = adv_flags(settings);
+        if inst.flags & ADV_FLAG_DISCOV == 0 {
+            flags &= !ADV_FLAG_GENERAL_DISCOVERABLE;
+        }
+        crate::gap::append_flags(&mut adv, flags);
+    }
+    adv.extend_from_slice(&inst.adv_data);
+    let mut scan_rsp = Vec::with_capacity(ADV_MAX_DATA_LEN);
+    if inst.flags & ADV_FLAG_APPEARANCE != 0 && appearance(index) != 0 {
+        crate::gap::append_record(
+            &mut scan_rsp,
+            crate::gap::AD_APPEARANCE,
+            &appearance(index).to_le_bytes(),
+        );
+    }
+    if inst.flags & ADV_FLAG_LOCAL_NAME != 0 {
+        if let Some(ctrl) = controller(index) {
+            let name_bytes = ctrl.info().local_name;
+            let name_len = name_bytes
+                .iter()
+                .position(|b| *b == 0)
+                .unwrap_or(name_bytes.len());
+            if name_len > 0 {
+                // `calculate_name_len`: at most the 10-byte short
+                // name, shortened-type when truncated.
+                let shown = name_len.min(10);
+                let kind = if shown < name_len {
+                    crate::gap::AD_SHORTENED_LOCAL_NAME
+                } else {
+                    crate::gap::AD_COMPLETE_LOCAL_NAME
+                };
+                crate::gap::append_record(&mut scan_rsp, kind, &name_bytes[..shown]);
+            }
+        }
+    }
+    scan_rsp.extend_from_slice(&inst.scan_rsp);
+    debug_assert!(adv.len() <= ADV_MAX_DATA_LEN && scan_rsp.len() <= ADV_MAX_DATA_LEN);
+    (adv, scan_rsp)
+}
+
+/// Whether an advertising change must be recorded only (the
+/// SET_ADVERTISING conditions): unpowered, discovering, or a live
+/// LE connection. Recorded changes land on the next apply.
+fn adv_record_only(index: u16, settings: u32) -> bool {
+    settings & SETTING_POWERED == 0
+        || DISCOVERING.lock().contains_key(&index)
+        || crate::pump::connections(index as usize)
+            .map(|conns| conns.iter().any(|c| c.le))
+            .unwrap_or(false)
+}
+
+/// Reconcile SETTING_ADVERTISING with global mode + instance and
+/// publish NEW_SETTINGS when it moves. Returns the bitmap.
+fn refresh_advertising_bit(index: u16) -> u32 {
+    let want = advertising_active(index);
+    let current = current_settings(index);
+    if (current & SETTING_ADVERTISING != 0) == want {
+        return current;
+    }
+    let new = set_setting_bit(index, SETTING_ADVERTISING, want);
+    narf_filesystem::bluetooth::publish_mgmt_event(&new_settings(index, new));
+    new
+}
+
+/// ADD_ADVERTISING (0x003e): `instance (1) + flags (4) + duration
+/// (2) + timeout (2) + adv_data_len (1) + scan_rsp_len (1) + data`
+/// in, `instance (1)` out (`mgmt_cp/rp_add_advertising`). Instance
+/// 0 is the global set and is INVALID_PARAMS here; flags outside
+/// the supported set and payloads past the per-flag maxima are
+/// INVALID_PARAMS; a nonzero duration/timeout is NOT_SUPPORTED
+/// (there is no mgmt timer yet — accepting and never expiring
+/// would be a lie). One instance at a time (see [`AdvInstance`]):
+/// a different second instance is BUSY, the same instance updates
+/// in place with no ADVERTISING_ADDED event (the kernel events
+/// only when the count grows). Live applies run the HCI first and
+/// roll the record back on failure.
+fn add_advertising(index: u16, params: &[u8]) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_ADD_ADVERTISING, STATUS_INVALID_INDEX);
+    }
+    if params.len() < 11 {
+        return cmd_status(index, OP_ADD_ADVERTISING, STATUS_INVALID_PARAMS);
+    }
+    let settings = current_settings(index);
+    if settings & SETTING_LE == 0 {
+        return cmd_status(index, OP_ADD_ADVERTISING, STATUS_NOT_SUPPORTED);
+    }
+    let id = params[0];
+    let flags = u32::from_le_bytes([params[1], params[2], params[3], params[4]]);
+    let duration = u16::from_le_bytes([params[5], params[6]]);
+    let timeout = u16::from_le_bytes([params[7], params[8]]);
+    let adv_len = usize::from(params[9]);
+    let scan_len = usize::from(params[10]);
+    if id == 0
+        || flags & !ADV_SUPPORTED_FLAGS != 0
+        || params.len() < 11 + adv_len + scan_len
+        || adv_len > usize::from(adv_data_max_len(index, flags, true))
+        || scan_len > usize::from(adv_data_max_len(index, flags, false))
+    {
+        return cmd_status(index, OP_ADD_ADVERTISING, STATUS_INVALID_PARAMS);
+    }
+    // Duration/timeout are honoured by tick_advertising expiry
+    // (#4064); capacity is the shared registry's MAX_INSTANCES,
+    // beyond which ADD is BUSY as in the kernel.
+    let previous = ADV_INSTANCE.lock().get(&index).cloned().unwrap_or_default();
+    let is_new = !previous.iter().any(|i| i.id == id);
+    if is_new && previous.len() >= crate::adv_instances::MAX_INSTANCES {
+        return cmd_status(index, OP_ADD_ADVERTISING, STATUS_BUSY);
+    }
+    let inst = AdvInstance {
+        id,
+        flags,
+        adv_data: params[11..11 + adv_len].to_vec(),
+        scan_rsp: params[11 + adv_len..11 + adv_len + scan_len].to_vec(),
+        duration_s: duration,
+        timeout_s: timeout,
+        elapsed_s: 0,
+    };
+    {
+        let mut table = ADV_INSTANCE.lock();
+        let list = table.entry(index).or_default();
+        match list.iter_mut().find(|i| i.id == id) {
+            Some(slot) => *slot = inst,
+            None => list.push(inst),
+        }
+    }
+    if !adv_record_only(index, settings) {
+        if let Err(status) = apply_advertising_with(index, settings) {
+            let mut table = ADV_INSTANCE.lock();
+            if previous.is_empty() {
+                table.remove(&index);
+            } else {
+                table.insert(index, previous.clone());
+            }
+            return cmd_status(index, OP_ADD_ADVERTISING, status);
+        }
+    }
+    refresh_advertising_bit(index);
+    if is_new {
+        narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_ADVERTISING_ADDED, index, &[id]));
+    }
+    cmd_complete(index, OP_ADD_ADVERTISING, STATUS_SUCCESS, &[id])
+}
+
+/// REMOVE_ADVERTISING (0x003f): `instance (1)` in and out.
+/// Instance 0 removes every instance (the one there is); an
+/// unknown instance is INVALID_PARAMS. Removal is accepted with
+/// LE off (cleanup). Live removal re-applies whatever remains —
+/// the global mode, or advertising disable — rolling the record
+/// back on HCI failure.
+fn remove_advertising(index: u16, params: &[u8]) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_REMOVE_ADVERTISING, STATUS_INVALID_INDEX);
+    }
+    if params.is_empty() {
+        return cmd_status(index, OP_REMOVE_ADVERTISING, STATUS_INVALID_PARAMS);
+    }
+    let id = params[0];
+    let previous = ADV_INSTANCE.lock().get(&index).cloned().unwrap_or_default();
+    if previous.is_empty() {
+        // Removing all when there are none is success (kernel
+        // clear-all); naming a specific absent instance is not.
+        return if id == 0 {
+            cmd_complete(index, OP_REMOVE_ADVERTISING, STATUS_SUCCESS, &[id])
+        } else {
+            cmd_status(index, OP_REMOVE_ADVERTISING, STATUS_INVALID_PARAMS)
+        };
+    }
+    if id != 0 && !previous.iter().any(|i| i.id == id) {
+        return cmd_status(index, OP_REMOVE_ADVERTISING, STATUS_INVALID_PARAMS);
+    }
+    let removed: Vec<u8> = if id == 0 {
+        previous.iter().map(|i| i.id).collect()
+    } else {
+        alloc::vec![id]
+    };
+    {
+        let mut table = ADV_INSTANCE.lock();
+        if id == 0 {
+            table.remove(&index);
+        } else if let Some(list) = table.get_mut(&index) {
+            list.retain(|i| i.id != id);
+        }
+    }
+    let settings = current_settings(index);
+    if !adv_record_only(index, settings) {
+        if let Err(status) = apply_advertising_with(index, settings) {
+            ADV_INSTANCE.lock().insert(index, previous);
+            return cmd_status(index, OP_REMOVE_ADVERTISING, status);
+        }
+    }
+    refresh_advertising_bit(index);
+    for removed_id in removed {
+        narf_filesystem::bluetooth::publish_mgmt_event(&frame(
+            EV_ADVERTISING_REMOVED,
+            index,
+            &[removed_id],
+        ));
+    }
+    cmd_complete(index, OP_REMOVE_ADVERTISING, STATUS_SUCCESS, &[id])
+}
+
+/// Advance advertising-instance clocks by `seconds` (#4064):
+/// instances whose duration/timeout elapsed are removed, each
+/// publishing ADVERTISING_REMOVED, and the legacy set rotates
+/// to the next recorded instance (or the global mode / disable)
+/// when the carried one expires. The pump owns the cadence;
+/// returns the expired instance IDs.
+pub fn tick_advertising(index: u16, seconds: u32) -> Vec<u8> {
+    let expired: Vec<u8> = {
+        let mut table = ADV_INSTANCE.lock();
+        let Some(list) = table.get_mut(&index) else {
+            return Vec::new();
+        };
+        for inst in list.iter_mut() {
+            inst.elapsed_s = inst.elapsed_s.saturating_add(seconds);
+        }
+        let expired: Vec<u8> = list
+            .iter()
+            .filter(|i| {
+                (i.timeout_s > 0 && i.elapsed_s >= u32::from(i.timeout_s))
+                    || (i.duration_s > 0 && i.elapsed_s >= u32::from(i.duration_s))
+            })
+            .map(|i| i.id)
+            .collect();
+        list.retain(|i| !expired.contains(&i.id));
+        if list.is_empty() {
+            table.remove(&index);
+        }
+        expired
+    };
+    if expired.is_empty() {
+        return expired;
+    }
+    let settings = current_settings(index);
+    if !adv_record_only(index, settings) {
+        let _ = apply_advertising_with(index, settings);
+    }
+    refresh_advertising_bit(index);
+    for id in &expired {
+        narf_filesystem::bluetooth::publish_mgmt_event(&frame(
+            EV_ADVERTISING_REMOVED,
+            index,
+            &[*id],
+        ));
+    }
+    expired
+}
+
+/// GET_CLOCK_INFO (0x0032): `addr (6) + addr_type (1)` in, the
+/// same plus `local_clock (4) + piconet_clock (4) + accuracy
+/// (2)` out. Only the local clock is readable without a BR/EDR
+/// connection handle mapping: a zero/BR-EDR address reads it via
+/// HCI Read Clock (which_clock = local); a peer address is
+/// NOT_CONNECTED rather than a fabricated piconet clock.
+fn get_clock_info(index: u16, params: &[u8]) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_GET_CLOCK_INFO, STATUS_INVALID_INDEX);
+    }
+    if params.len() < 7 {
+        return cmd_status(index, OP_GET_CLOCK_INFO, STATUS_INVALID_PARAMS);
+    }
+    if current_settings(index) & SETTING_BREDR == 0 {
+        return cmd_status(index, OP_GET_CLOCK_INFO, STATUS_NOT_SUPPORTED);
+    }
+    if params[..6].iter().any(|b| *b != 0) {
+        return cmd_status(index, OP_GET_CLOCK_INFO, STATUS_NOT_CONNECTED);
+    }
+    if current_settings(index) & SETTING_POWERED == 0 {
+        return cmd_status(index, OP_GET_CLOCK_INFO, STATUS_NOT_POWERED);
+    }
+    // HCI_Read_Clock (Core §7.5.6): handle (2) + which_clock (1);
+    // return status + handle + clock (4) + accuracy (2).
+    const HCI_READ_CLOCK: u16 = 0x1407;
+    match issue(index, HCI_READ_CLOCK, &[0, 0, 0]) {
+        Ok(ret) if ret.len() >= 9 => {
+            let mut data = Vec::with_capacity(17);
+            data.extend_from_slice(&params[..7]);
+            data.extend_from_slice(&ret[3..7]); // local clock
+            data.extend_from_slice(&0u32.to_le_bytes()); // no piconet
+            data.extend_from_slice(&ret[7..9]); // accuracy
+            cmd_complete(index, OP_GET_CLOCK_INFO, STATUS_SUCCESS, &data)
+        }
+        Ok(_) => cmd_status(index, OP_GET_CLOCK_INFO, STATUS_FAILED),
+        Err(status) => cmd_status(index, OP_GET_CLOCK_INFO, status),
+    }
+}
+
+/// READ_UNCONF_INDEX_LIST (0x0036): controllers awaiting external
+/// configuration. None in tree ever is: every controller comes
+/// up configured, so the list is honestly empty.
+fn read_unconf_index_list(index: u16) -> Vec<u8> {
+    if index != MGMT_INDEX_NONE {
+        return cmd_status(index, OP_READ_UNCONF_INDEX_LIST, STATUS_INVALID_INDEX);
+    }
+    cmd_complete(
+        index,
+        OP_READ_UNCONF_INDEX_LIST,
+        STATUS_SUCCESS,
+        &0u16.to_le_bytes(),
+    )
+}
+
+/// READ_CONFIG_INFO (0x0037): `manufacturer (2) + supported
+/// options (4) + missing options (4)`. No config options are
+/// supported or missing: identity comes from the controller.
+fn read_config_info(index: u16) -> Vec<u8> {
+    let Some(ctrl) = controller::get_live(index as usize) else {
+        return cmd_status(index, OP_READ_CONFIG_INFO, STATUS_INVALID_INDEX);
+    };
+    let mut data = Vec::with_capacity(10);
+    data.extend_from_slice(&ctrl.info().manufacturer.to_le_bytes());
+    data.extend_from_slice(&0u32.to_le_bytes());
+    data.extend_from_slice(&0u32.to_le_bytes());
+    cmd_complete(index, OP_READ_CONFIG_INFO, STATUS_SUCCESS, &data)
+}
+
+/// SET_EXTERNAL_CONFIG (0x0038): `external_config (1)` in, the
+/// recorded toggle out. Only valid while unpowered, as Linux.
+fn set_external_config(index: u16, params: &[u8]) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_SET_EXTERNAL_CONFIG, STATUS_INVALID_INDEX);
+    }
+    if params.is_empty() || params[0] > 1 {
+        return cmd_status(index, OP_SET_EXTERNAL_CONFIG, STATUS_INVALID_PARAMS);
+    }
+    if current_settings(index) & SETTING_POWERED != 0 {
+        return cmd_status(index, OP_SET_EXTERNAL_CONFIG, STATUS_BUSY);
+    }
+    EXTERNAL_CONFIG.lock().insert(index, params[0] != 0);
+    cmd_complete(index, OP_SET_EXTERNAL_CONFIG, STATUS_SUCCESS, &[params[0]])
+}
+
+/// READ_EXT_INDEX_LIST (0x003c): `num_controllers (2)` then per
+/// controller `index (2) + type (1) + bus (1)`. Type 0 is a
+/// primary controller; bus 0 (virtual/unknown) — ControllerInfo
+/// carries no bus fact, so none is invented.
+fn read_ext_index_list(index: u16) -> Vec<u8> {
+    if index != MGMT_INDEX_NONE {
+        return cmd_status(index, OP_READ_EXT_INDEX_LIST, STATUS_INVALID_INDEX);
+    }
+    let live = controller::live_indices();
+    let mut data = Vec::with_capacity(2 + 4 * live.len());
+    data.extend_from_slice(&(live.len() as u16).to_le_bytes());
+    for i in live {
+        data.extend_from_slice(&(i as u16).to_le_bytes());
+        data.push(0); // MGMT_TYPE_PRIMARY
+        data.push(0); // MGMT_BUS_VIRTUAL / unknown
+    }
+    cmd_complete(index, OP_READ_EXT_INDEX_LIST, STATUS_SUCCESS, &data)
+}
+
+/// SET_APPEARANCE (0x0043): `appearance (2, LE)`, no return
+/// parameters. The value is recorded and, while legacy
+/// advertising is live, re-rendered into the scan response at
+/// once; while unpowered, discovering or connected it is recorded
+/// only and lands on the next advertising apply (the same
+/// record-only conditions as SET_ADVERTISING). A failed live
+/// re-render restores the previous value and reports the status.
+fn set_appearance(index: u16, params: &[u8]) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_SET_APPEARANCE, STATUS_INVALID_INDEX);
+    }
+    if params.len() < 2 {
+        return cmd_status(index, OP_SET_APPEARANCE, STATUS_INVALID_PARAMS);
+    }
+    let value = u16::from_le_bytes([params[0], params[1]]);
+    let previous = appearance(index);
+    if value == previous {
+        return cmd_complete(index, OP_SET_APPEARANCE, STATUS_SUCCESS, &[]);
+    }
+    APPEARANCE.lock().insert(index, value);
+    let settings = current_settings(index);
+    let live = settings & SETTING_POWERED != 0
+        && advertising_active(index)
+        && !DISCOVERING.lock().contains_key(&index)
+        && !crate::pump::connections(index as usize)
+            .map(|conns| conns.iter().any(|c| c.le))
+            .unwrap_or(false);
+    if live {
+        if let Err(status) = apply_advertising_with(index, settings) {
+            APPEARANCE.lock().insert(index, previous);
+            return cmd_status(index, OP_SET_APPEARANCE, status);
+        }
+    }
+    cmd_complete(index, OP_SET_APPEARANCE, STATUS_SUCCESS, &[])
+}
+
+/// Supported PHYs for controller `index` as a `MGMT_PHY_*` mask,
+/// derived from the LE feature bitmap read at bring-up (§7.8.3):
+/// LE 1M is mandatory for any LE controller, bit 8 adds LE 2M and
+/// bit 11 adds LE Coded. A controller whose features were never
+/// read (BR/EDR-only, or registered before this read existed)
+/// reports 1M only — never a PHY it did not claim.
+fn supported_phys(index: u16) -> u32 {
+    let mut phys = MGMT_PHY_LE_1M;
+    if let Some(ctrl) = controller(index) {
+        let features = ctrl.info().le_features;
+        if features[1] & 0x01 != 0 {
+            phys |= MGMT_PHY_LE_2M;
+        }
+        if features[1] & 0x08 != 0 {
+            phys |= MGMT_PHY_LE_CODED;
+        }
+    }
+    phys
+}
+
+/// The selected PHYs in force: the recorded SET_PHY_CONFIGURATION
+/// selection intersected with what the controller supports (a
+/// selection recorded against a previous controller at this index
+/// must not claim a PHY the new one lacks), or every supported
+/// PHY when userspace never narrowed it.
+fn selected_phys(index: u16) -> u32 {
+    let supported = supported_phys(index);
+    match SELECTED_PHY.lock().get(&index).copied() {
+        Some(selected) if selected & supported != 0 => selected & supported,
+        _ => supported,
+    }
+}
+
+/// `mgmt_rp_get_phy_configuration`: supported, configurable and
+/// selected PHY masks. Configurable equals supported here: every
+/// supported PHY can be dropped from the selection (Linux reports
+/// the same set unless the controller pins a PHY, which no
+/// in-tree controller does).
+fn phy_configuration_rp(index: u16) -> [u8; 12] {
+    let supported = supported_phys(index);
+    let mut data = [0u8; 12];
+    data[0..4].copy_from_slice(&supported.to_le_bytes());
+    data[4..8].copy_from_slice(&supported.to_le_bytes());
+    data[8..12].copy_from_slice(&selected_phys(index).to_le_bytes());
+    data
+}
+
+/// GET_PHY_CONFIGURATION (0x0044): no parameters; the three PHY
+/// masks out. LE off is NOT_SUPPORTED, as for the advertising
+/// read ops.
+fn get_phy_configuration(index: u16) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_GET_PHY_CONFIGURATION, STATUS_INVALID_INDEX);
+    }
+    if current_settings(index) & SETTING_LE == 0 {
+        return cmd_status(index, OP_GET_PHY_CONFIGURATION, STATUS_NOT_SUPPORTED);
+    }
+    cmd_complete(
+        index,
+        OP_GET_PHY_CONFIGURATION,
+        STATUS_SUCCESS,
+        &phy_configuration_rp(index),
+    )
+}
+
+/// SET_PHY_CONFIGURATION (0x0045): `selected_phys (4, LE)` in, the
+/// PHY-configuration reply out (Linux `mgmt_set_phy` replies with
+/// the same `mgmt_rp_get_phy_configuration`). An empty selection,
+/// unknown bits, or a PHY the controller does not support is
+/// INVALID_PARAMS — silently narrowing would leave userspace
+/// believing a PHY set the controller never accepted (see
+/// [`phy_selection_valid`]). While powered the selection is
+/// programmed at once with HCI_LE_Set_Default_PHY (ALL_PHYS = 0,
+/// the mask for both TX and RX; per-connection LE_Set_PHY for
+/// live links is the pump's follow-up) and recorded only on
+/// success; while unpowered it is recorded and re-programmed on
+/// power-on, like every other recorded setting.
+fn set_phy_configuration(index: u16, params: &[u8]) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_SET_PHY_CONFIGURATION, STATUS_INVALID_INDEX);
+    }
+    if params.len() < 4 {
+        return cmd_status(index, OP_SET_PHY_CONFIGURATION, STATUS_INVALID_PARAMS);
+    }
+    if current_settings(index) & SETTING_LE == 0 {
+        return cmd_status(index, OP_SET_PHY_CONFIGURATION, STATUS_NOT_SUPPORTED);
+    }
+    let selected = u32::from_le_bytes([params[0], params[1], params[2], params[3]]);
+    if !phy_selection_valid(selected, supported_phys(index)) {
+        return cmd_status(index, OP_SET_PHY_CONFIGURATION, STATUS_INVALID_PARAMS);
+    }
+    if current_settings(index) & SETTING_POWERED != 0 {
+        if let Err(status) = issue(
+            index,
+            op::HCI_LE_SET_DEFAULT_PHY,
+            &[0, selected as u8, selected as u8],
+        ) {
+            return cmd_status(index, OP_SET_PHY_CONFIGURATION, status);
+        }
+    }
+    SELECTED_PHY.lock().insert(index, selected);
+    cmd_complete(
+        index,
+        OP_SET_PHY_CONFIGURATION,
+        STATUS_SUCCESS,
+        &phy_configuration_rp(index),
+    )
+}
+
 /// SET_BREDR (0x002a): `val` 0x00/0x01 (mgmt(7)). LE off →
 /// REJECTED; other values → INVALID_PARAMS. Disabling while
 /// powered is REJECTED; re-enabling while powered is REJECTED
@@ -2261,7 +3120,7 @@ fn set_bredr(index: u16, params: &[u8]) -> Vec<u8> {
         &[u8::from(new & SETTING_FAST_CONNECTABLE != 0)],
     )
     .map(|_| ());
-    if result.is_ok() && advertising_mode(index) != 0 && !DISCOVERING.lock().contains_key(&index) {
+    if result.is_ok() && advertising_active(index) && !DISCOVERING.lock().contains_key(&index) {
         result = apply_advertising_with(index, new);
     }
     if let Err(status) = result {
@@ -2590,6 +3449,24 @@ pub fn discovery_active(index: usize) -> Option<u8> {
     DISCOVERING.lock().get(&(index as u16)).copied()
 }
 
+/// Whether an EIR/AD payload carries a Flags record (type 0x01)
+/// with LE Limited Discoverable set — the limited-discovery
+/// filter. Malformed/truncated records end the walk (no match).
+fn eir_has_limited_discoverable(eir: &[u8]) -> bool {
+    let mut rest = eir;
+    while rest.len() >= 2 {
+        let len = usize::from(rest[0]);
+        if len == 0 || rest.len() < 1 + len {
+            return false;
+        }
+        if rest[1] == 0x01 && len >= 2 {
+            return rest[2] & crate::gap::FLAGS_LE_LIMITED_DISCOVERABLE != 0;
+        }
+        rest = &rest[1 + len..];
+    }
+    false
+}
+
 /// Publish a `MGMT_EV_DEVICE_FOUND` for one LE advertising report,
 /// when (and only when) an mgmt discovery is active on this
 /// controller. `address_type` / `event_type` are the HCI LE report
@@ -2604,6 +3481,10 @@ pub fn publish_device_found(
     eir: &[u8],
 ) {
     if DISCOVERING.lock().get(&(index as u16)).is_none() {
+        return;
+    }
+    if LIMITED_DISCOVERY.lock().contains_key(&(index as u16)) && !eir_has_limited_discoverable(eir)
+    {
         return;
     }
     // HCI LE report address type (0 public / 1 random) → mgmt.
@@ -2826,6 +3707,73 @@ pub fn passkey_notify(index: usize, peer: [u8; 7], passkey: u32) {
     narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_PASSKEY_NOTIFY, index as u16, &data));
 }
 
+/// SET_DEVICE_ID (0x0028): `source, vendor, product, version`
+/// (2 bytes LE each). Source 0 disables, 1 = Bluetooth SIG,
+/// 2 = USB-IF; anything else is INVALID_PARAMS (mgmt(7)).
+/// No return parameters. Stored for the EIR writer (see
+/// [`DEVICE_ID`]); usable while unpowered.
+fn set_device_id(index: u16, params: &[u8]) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_SET_DEVICE_ID, STATUS_INVALID_INDEX);
+    }
+    if params.len() < 8 {
+        return cmd_status(index, OP_SET_DEVICE_ID, STATUS_INVALID_PARAMS);
+    }
+    let mut id = [0u16; 4];
+    for (i, v) in id.iter_mut().enumerate() {
+        *v = u16::from_le_bytes([params[2 * i], params[2 * i + 1]]);
+    }
+    if id[0] > 2 {
+        return cmd_status(index, OP_SET_DEVICE_ID, STATUS_INVALID_PARAMS);
+    }
+    if id[0] == 0 {
+        DEVICE_ID.lock().remove(&index);
+    } else {
+        DEVICE_ID.lock().insert(index, id);
+    }
+    cmd_complete(index, OP_SET_DEVICE_ID, STATUS_SUCCESS, &[])
+}
+
+/// GET_CONN_INFO (0x0031): `mgmt_addr_info` in, the same plus
+/// `rssi, tx_power, max_tx_power` (i8 each) out. NARF does not
+/// issue HCI Read RSSI / Read Transmit Power yet, so all three
+/// report 127 — the mgmt(7) value for unknown — rather than a
+/// fabricated measurement. A peer with no live link is
+/// NOT_CONNECTED (reply still echoes the address, per mgmt(7)).
+fn get_conn_info(index: u16, params: &[u8]) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_GET_CONN_INFO, STATUS_INVALID_INDEX);
+    }
+    if params.len() < 7 || params[6] > ADDR_LE_RANDOM {
+        return cmd_status(index, OP_GET_CONN_INFO, STATUS_INVALID_PARAMS);
+    }
+    if current_settings(index) & SETTING_POWERED == 0 {
+        return cmd_status(index, OP_GET_CONN_INFO, STATUS_NOT_POWERED);
+    }
+    let mut reply = Vec::with_capacity(10);
+    reply.extend_from_slice(&params[..7]);
+    reply.extend_from_slice(&[127, 127, 127]);
+    let connected = crate::pump::connections(index as usize).is_some_and(|conns| {
+        conns.iter().any(|c| {
+            let ty = if c.le {
+                if c.peer_addr[0] == 0 {
+                    ADDR_LE_PUBLIC
+                } else {
+                    ADDR_LE_RANDOM
+                }
+            } else {
+                ADDR_BREDR
+            };
+            ty == params[6] && c.peer_addr[1..7] == params[..6]
+        })
+    });
+    if connected {
+        cmd_complete(index, OP_GET_CONN_INFO, STATUS_SUCCESS, &reply)
+    } else {
+        cmd_complete(index, OP_GET_CONN_INFO, STATUS_NOT_CONNECTED, &reply)
+    }
+}
+
 /// BLOCK_DEVICE (0x0026) / UNBLOCK_DEVICE (0x0027): params are
 /// one `mgmt_addr_info` (bdaddr 6 + address type 1); the reply
 /// echoes it (`mgmt_rp_block_device`). An all-zero address or an
@@ -2852,6 +3800,30 @@ fn block_device(index: u16, opcode: u16, params: &[u8], block: bool) -> Vec<u8> 
             blocked.entry(index).or_default().insert(peer);
         } else if let Some(set) = blocked.get_mut(&index) {
             set.remove(&peer);
+        }
+    }
+    if block {
+        // Linux mgmt_block_device drops any live link to the peer
+        // it just blocked; a blocked peer must not stay connected
+        // merely because it connected first. Best-effort: the
+        // block itself already succeeded.
+        if let Some(conns) = crate::pump::connections(index as usize) {
+            for c in conns {
+                let mut key = [0u8; 7];
+                key[0] = if c.le {
+                    if c.peer_addr[0] == 0 {
+                        ADDR_LE_PUBLIC
+                    } else {
+                        ADDR_LE_RANDOM
+                    }
+                } else {
+                    ADDR_BREDR
+                };
+                key[1..7].copy_from_slice(&c.peer_addr[1..7]);
+                if key == peer {
+                    let _ = crate::pump::disconnect(index as usize, c.handle);
+                }
+            }
         }
     }
     cmd_complete(index, opcode, STATUS_SUCCESS, &params[..7])
@@ -3021,11 +3993,182 @@ fn load_conn_param(index: u16, params: &[u8]) -> Vec<u8> {
     cmd_complete(index, OP_LOAD_CONN_PARAM, STATUS_SUCCESS, &[])
 }
 
+/// Publish controller `index`'s Bluetooth activity to the
+/// Wi-Fi/BT coexistence contract (#4065): the contract existed
+/// with no publisher, so `coex::decision_for` always saw an idle
+/// radio. Derived from live state after every mgmt command —
+/// pump connections (BR/EDR = ACL, LE = LE_CONNECTED),
+/// advertising, discovery, and a central connect in flight.
+/// Unpowered controllers publish empty: a recorded advertisement
+/// is not on the air. SCO/eSCO voice is not published yet: the
+/// pump exposes no synchronous-link accessor, so `SCO` stays a
+/// named remainder rather than a guessed bit.
+pub(crate) fn publish_coex_activity(index: u16) {
+    use crate::coex::BtActivity;
+    let settings = current_settings(index);
+    if settings & SETTING_POWERED == 0 {
+        crate::coex::clear_bt_activity(index as usize);
+        return;
+    }
+    let mut activity = BtActivity::empty();
+    if let Some(conns) = crate::pump::connections(index as usize) {
+        for conn in &conns {
+            activity = activity
+                | if conn.le {
+                    BtActivity::LE_CONNECTED
+                } else {
+                    BtActivity::ACL
+                };
+        }
+    }
+    if advertising_active(index) {
+        activity = activity | BtActivity::LE_ADVERTISING;
+    }
+    if DISCOVERING.lock().contains_key(&index) {
+        activity = activity | BtActivity::SCANNING;
+    }
+    if matches!(
+        crate::pump::central_phase(index as usize),
+        Some(crate::gap::CentralPhase::Connecting)
+    ) {
+        activity = activity | BtActivity::CONNECTING;
+    }
+    crate::coex::publish_bt_activity(index as usize, activity);
+}
+
+/// Every command [`handle_from`] answers, as READ_COMMANDS lists them.
+const COMMANDS: &[u16] = &[
+    OP_READ_VERSION,
+    OP_READ_COMMANDS,
+    OP_READ_INDEX_LIST,
+    OP_READ_INFO,
+    OP_SET_POWERED,
+    OP_SET_DISCOVERABLE,
+    OP_SET_CONNECTABLE,
+    OP_SET_FAST_CONNECTABLE,
+    OP_SET_BONDABLE,
+    OP_SET_LINK_SECURITY,
+    OP_SET_SSP,
+    OP_SET_LE,
+    OP_SET_DEV_CLASS,
+    OP_SET_LOCAL_NAME,
+    OP_LOAD_LINK_KEYS,
+    OP_LOAD_LONG_TERM_KEYS,
+    OP_DISCONNECT,
+    OP_GET_CONNECTIONS,
+    OP_PIN_CODE_REPLY,
+    OP_PIN_CODE_NEG_REPLY,
+    OP_SET_IO_CAPABILITY,
+    OP_PAIR_DEVICE,
+    OP_CANCEL_PAIR_DEVICE,
+    OP_UNPAIR_DEVICE,
+    OP_USER_CONFIRM_REPLY,
+    OP_USER_CONFIRM_NEG_REPLY,
+    OP_USER_PASSKEY_REPLY,
+    OP_USER_PASSKEY_NEG_REPLY,
+    OP_READ_LOCAL_OOB_DATA,
+    OP_ADD_REMOTE_OOB_DATA,
+    OP_REMOVE_REMOTE_OOB_DATA,
+    OP_START_DISCOVERY,
+    OP_START_LIMITED_DISCOVERY,
+    OP_READ_EXT_INFO,
+    OP_STOP_DISCOVERY,
+    OP_BLOCK_DEVICE,
+    OP_UNBLOCK_DEVICE,
+    OP_SET_DEVICE_ID,
+    OP_SET_ADVERTISING,
+    OP_SET_BREDR,
+    OP_SET_STATIC_ADDRESS,
+    OP_SET_SCAN_PARAMS,
+    OP_SET_SECURE_CONN,
+    OP_SET_PRIVACY,
+    OP_LOAD_IRKS,
+    OP_ADD_DEVICE,
+    OP_REMOVE_DEVICE,
+    OP_GET_CONN_INFO,
+    OP_LOAD_CONN_PARAM,
+    OP_READ_ADV_FEATURES,
+    OP_ADD_ADVERTISING,
+    OP_REMOVE_ADVERTISING,
+    OP_GET_ADV_SIZE_INFO,
+    OP_SET_APPEARANCE,
+    OP_GET_PHY_CONFIGURATION,
+    OP_SET_PHY_CONFIGURATION,
+    OP_SET_WIDEBAND_SPEECH,
+    OP_GET_CLOCK_INFO,
+    OP_READ_UNCONF_INDEX_LIST,
+    OP_READ_CONFIG_INFO,
+    OP_SET_EXTERNAL_CONFIG,
+    OP_SET_PUBLIC_ADDRESS,
+    OP_START_SERVICE_DISCOVERY,
+    OP_READ_LOCAL_OOB_EXT_DATA,
+    OP_READ_EXT_INDEX_LIST,
+];
+/// The commands an untrusted socket may send: those whose handler Linux marks
+/// `HCI_MGMT_UNTRUSTED`. They only read adapter information.
+const UNTRUSTED_COMMANDS: &[u16] = &[
+    OP_READ_VERSION,
+    OP_READ_COMMANDS,
+    OP_READ_INDEX_LIST,
+    OP_READ_INFO,
+    OP_READ_UNCONF_INDEX_LIST,
+    OP_READ_CONFIG_INFO,
+    OP_READ_EXT_INDEX_LIST,
+    OP_READ_EXT_INFO,
+];
+/// Every event READ_COMMANDS lists.
+const EVENTS: &[u16] = &[
+    EV_CMD_COMPLETE,
+    EV_CMD_STATUS,
+    EV_INDEX_ADDED,
+    EV_INDEX_REMOVED,
+    EV_NEW_SETTINGS,
+    EV_CLASS_OF_DEV_CHANGED,
+    EV_LOCAL_NAME_CHANGED,
+    EV_NEW_LINK_KEY,
+    EV_PIN_CODE_REQUEST,
+    EV_USER_CONFIRM_REQUEST,
+    EV_USER_PASSKEY_REQUEST,
+    EV_AUTH_FAILED,
+    EV_DEVICE_FOUND,
+    EV_DISCOVERING,
+    EV_DEVICE_UNPAIRED,
+    EV_PASSKEY_NOTIFY,
+    EV_DEVICE_ADDED,
+    EV_DEVICE_REMOVED,
+    EV_ADVERTISING_ADDED,
+    EV_ADVERTISING_REMOVED,
+];
+
+/// [`handle_from`] for a trusted socket.
+pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
+    handle_from(command, true)
+}
+
 /// Handle one mgmt command frame (as received on an `HCI_CHANNEL_CONTROL`
 /// socket) and return the reply frame(s) to queue back to userspace. A
 /// malformed (too-short) frame yields no reply — the socket layer rejects
 /// that with -EINVAL before calling here.
-pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
+///
+/// `trusted` is `HCI_SOCK_TRUSTED`, set on a socket bound with
+/// `CAP_NET_ADMIN`. As in `hci_mgmt_cmd`, any other socket gets
+/// PERMISSION_DENIED for a command outside [`UNTRUSTED_COMMANDS`], before its
+/// index or parameters are looked at.
+pub fn handle_from(command: &[u8], trusted: bool) -> Vec<Vec<u8>> {
+    let reply = handle_inner(command, trusted);
+    // Every command can move the coex inputs (power, advertising,
+    // discovery, connections); republish from live state so wifi
+    // never arbitrates against a stale snapshot (#4065).
+    if command.len() >= MGMT_HDR_SIZE {
+        let index = u16::from_le_bytes([command[2], command[3]]);
+        if index != MGMT_INDEX_NONE && (index as usize) < crate::coex::MAX_CONTROLLERS {
+            publish_coex_activity(index);
+        }
+    }
+    reply
+}
+
+fn handle_inner(command: &[u8], trusted: bool) -> Vec<Vec<u8>> {
     if command.len() < MGMT_HDR_SIZE {
         return Vec::new();
     }
@@ -3036,6 +4179,15 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
         return alloc::vec![cmd_status(index, opcode, STATUS_INVALID_PARAMS)];
     }
     let params = &command[MGMT_HDR_SIZE..MGMT_HDR_SIZE + len];
+
+    if !trusted && !UNTRUSTED_COMMANDS.contains(&opcode) {
+        let status = if COMMANDS.contains(&opcode) {
+            STATUS_PERMISSION_DENIED
+        } else {
+            STATUS_UNKNOWN_COMMAND
+        };
+        return alloc::vec![cmd_status(index, opcode, status)];
+    }
 
     match opcode {
         OP_READ_VERSION => {
@@ -3051,73 +4203,16 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
             if index != MGMT_INDEX_NONE {
                 return alloc::vec![cmd_status(index, opcode, STATUS_INVALID_INDEX)];
             }
-            let ops = [
-                OP_READ_VERSION,
-                OP_READ_COMMANDS,
-                OP_READ_INDEX_LIST,
-                OP_READ_INFO,
-                OP_SET_POWERED,
-                OP_SET_DISCOVERABLE,
-                OP_SET_CONNECTABLE,
-                OP_SET_FAST_CONNECTABLE,
-                OP_SET_BONDABLE,
-                OP_SET_LINK_SECURITY,
-                OP_SET_SSP,
-                OP_SET_LE,
-                OP_SET_DEV_CLASS,
-                OP_SET_LOCAL_NAME,
-                OP_LOAD_LINK_KEYS,
-                OP_LOAD_LONG_TERM_KEYS,
-                OP_DISCONNECT,
-                OP_GET_CONNECTIONS,
-                OP_PIN_CODE_REPLY,
-                OP_PIN_CODE_NEG_REPLY,
-                OP_SET_IO_CAPABILITY,
-                OP_PAIR_DEVICE,
-                OP_CANCEL_PAIR_DEVICE,
-                OP_UNPAIR_DEVICE,
-                OP_USER_CONFIRM_REPLY,
-                OP_USER_CONFIRM_NEG_REPLY,
-                OP_USER_PASSKEY_REPLY,
-                OP_USER_PASSKEY_NEG_REPLY,
-                OP_READ_LOCAL_OOB_DATA,
-                OP_ADD_REMOTE_OOB_DATA,
-                OP_REMOVE_REMOTE_OOB_DATA,
-                OP_START_DISCOVERY,
-                OP_STOP_DISCOVERY,
-                OP_BLOCK_DEVICE,
-                OP_UNBLOCK_DEVICE,
-                OP_SET_ADVERTISING,
-                OP_SET_BREDR,
-                OP_SET_STATIC_ADDRESS,
-                OP_SET_SCAN_PARAMS,
-                OP_SET_SECURE_CONN,
-                OP_SET_PRIVACY,
-                OP_LOAD_IRKS,
-                OP_ADD_DEVICE,
-                OP_REMOVE_DEVICE,
-                OP_LOAD_CONN_PARAM,
-            ];
-            let events = [
-                EV_CMD_COMPLETE,
-                EV_CMD_STATUS,
-                EV_INDEX_ADDED,
-                EV_INDEX_REMOVED,
-                EV_NEW_SETTINGS,
-                EV_CLASS_OF_DEV_CHANGED,
-                EV_LOCAL_NAME_CHANGED,
-                EV_NEW_LINK_KEY,
-                EV_PIN_CODE_REQUEST,
-                EV_USER_CONFIRM_REQUEST,
-                EV_USER_PASSKEY_REQUEST,
-                EV_AUTH_FAILED,
-                EV_DEVICE_FOUND,
-                EV_DISCOVERING,
-                EV_DEVICE_UNPAIRED,
-                EV_PASSKEY_NOTIFY,
-                EV_DEVICE_ADDED,
-                EV_DEVICE_REMOVED,
-            ];
+            let ops: Vec<u16> = COMMANDS
+                .iter()
+                .copied()
+                .filter(|op| trusted || UNTRUSTED_COMMANDS.contains(op))
+                .collect();
+            let events: Vec<u16> = EVENTS
+                .iter()
+                .copied()
+                .filter(|ev| trusted || narf_filesystem::bluetooth::mgmt_event_untrusted(*ev))
+                .collect();
             let mut data = Vec::new();
             data.extend_from_slice(&(ops.len() as u16).to_le_bytes());
             data.extend_from_slice(&(events.len() as u16).to_le_bytes());
@@ -3145,7 +4240,14 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
         }
         OP_READ_INFO => match controller::get_live(index as usize) {
             Some(c) => {
-                let data = read_info_rp(&c.info(), current_settings(index));
+                let data = read_info_rp(index, &c.info(), current_settings(index));
+                alloc::vec![cmd_complete(index, opcode, STATUS_SUCCESS, &data)]
+            }
+            None => alloc::vec![cmd_status(index, opcode, STATUS_INVALID_INDEX)],
+        },
+        OP_READ_EXT_INFO => match controller::get_live(index as usize) {
+            Some(c) => {
+                let data = read_ext_info_rp(index, &c.info(), current_settings(index));
                 alloc::vec![cmd_complete(index, opcode, STATUS_SUCCESS, &data)]
             }
             None => alloc::vec![cmd_status(index, opcode, STATUS_INVALID_INDEX)],
@@ -3207,9 +4309,51 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
         OP_LOAD_LONG_TERM_KEYS => alloc::vec![load_long_term_keys(index, params)],
         OP_LOAD_IRKS => alloc::vec![load_irks(index, params)],
         OP_SET_SCAN_PARAMS => alloc::vec![set_scan_params(index, params)],
-        OP_START_DISCOVERY => alloc::vec![start_discovery(index, params)],
+        OP_START_DISCOVERY => {
+            alloc::vec![start_discovery(index, params, OP_START_DISCOVERY, false)]
+        }
+        OP_START_LIMITED_DISCOVERY => alloc::vec![start_discovery(
+            index,
+            params,
+            OP_START_LIMITED_DISCOVERY,
+            true,
+        )],
         OP_STOP_DISCOVERY => alloc::vec![stop_discovery(index, params)],
         OP_BLOCK_DEVICE => alloc::vec![block_device(index, opcode, params, true)],
+        OP_SET_DEVICE_ID => alloc::vec![set_device_id(index, params)],
+        OP_GET_CONN_INFO => alloc::vec![get_conn_info(index, params)],
+        OP_SET_WIDEBAND_SPEECH => {
+            // Host policy only (no HCI command): recorded in the
+            // settings bitmap; the SCO path gates transparent
+            // (mSBC) voice settings on it. BR/EDR off -> the
+            // setting is meaningless, NOT_SUPPORTED as Linux.
+            if current_settings(index) & SETTING_BREDR == 0
+                && params.first().is_some_and(|v| *v != 0)
+            {
+                alloc::vec![cmd_status(index, opcode, STATUS_NOT_SUPPORTED)]
+            } else {
+                alloc::vec![set_mode(index, opcode, params, SETTING_WIDEBAND_SPEECH, 1)]
+            }
+        }
+        OP_READ_ADV_FEATURES => alloc::vec![read_adv_features(index)],
+        OP_ADD_ADVERTISING => alloc::vec![add_advertising(index, params)],
+        OP_REMOVE_ADVERTISING => alloc::vec![remove_advertising(index, params)],
+        OP_GET_ADV_SIZE_INFO => alloc::vec![get_adv_size_info(index, params)],
+        OP_SET_APPEARANCE => alloc::vec![set_appearance(index, params)],
+        OP_GET_CLOCK_INFO => alloc::vec![get_clock_info(index, params)],
+        OP_READ_UNCONF_INDEX_LIST => alloc::vec![read_unconf_index_list(index)],
+        OP_READ_CONFIG_INFO => alloc::vec![read_config_info(index)],
+        OP_SET_EXTERNAL_CONFIG => alloc::vec![set_external_config(index, params)],
+        OP_READ_EXT_INDEX_LIST => alloc::vec![read_ext_index_list(index)],
+        // No public-address programming, service-discovery UUID
+        // filter, or extended OOB data in tree: refuse by name
+        // (NOT_SUPPORTED) instead of UNKNOWN_COMMAND so userspace
+        // can tell the op exists but the controller cannot.
+        OP_SET_PUBLIC_ADDRESS | OP_START_SERVICE_DISCOVERY | OP_READ_LOCAL_OOB_EXT_DATA => {
+            alloc::vec![cmd_status(index, opcode, STATUS_NOT_SUPPORTED)]
+        }
+        OP_GET_PHY_CONFIGURATION => alloc::vec![get_phy_configuration(index)],
+        OP_SET_PHY_CONFIGURATION => alloc::vec![set_phy_configuration(index, params)],
         OP_ADD_DEVICE => alloc::vec![add_device(index, params)],
         OP_REMOVE_DEVICE => alloc::vec![remove_device(index, params)],
         OP_LOAD_CONN_PARAM => alloc::vec![load_conn_param(index, params)],
@@ -3271,8 +4415,13 @@ pub fn set_powered(index: u16, on: bool) -> bool {
 /// of inheriting the detached controller's POWERED / discoverable
 /// state. Called by [`controller::unregister_controller`].
 pub fn forget_settings(index: u16) {
+    crate::coex::clear_bt_activity(index as usize);
     SETTINGS.lock().remove(&index);
     ADVERTISING.lock().remove(&index);
+    APPEARANCE.lock().remove(&index);
+    SELECTED_PHY.lock().remove(&index);
+    DEVICE_ID.lock().remove(&index);
+    BLOCKED.lock().remove(&index);
     STATIC_ADDR.lock().remove(&index);
     PRIVACY.lock().remove(&index);
     IRKS.lock().remove(&index);
@@ -3571,6 +4720,98 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_block_unblock_device);
+
+    fn smoke_mgmt_device_id_wideband_conn_info() -> TestResult {
+        let (_lt, index) = setup_controller(controller::ControllerInfo::default());
+        // SET_DEVICE_ID: SIG source stored, bad source/short refused.
+        let id = [1u8, 0, 0x4C, 0, 0x02, 0, 0x01, 0];
+        let r = handle(&mgmt_cmd(OP_SET_DEVICE_ID, index, &id));
+        if !is_cmd_complete(&r, OP_SET_DEVICE_ID, STATUS_SUCCESS)
+            || DEVICE_ID.lock().get(&index) != Some(&[1, 0x004C, 2, 1])
+        {
+            return TestResult::Fail("SET_DEVICE_ID not stored");
+        }
+        let bad = handle(&mgmt_cmd(
+            OP_SET_DEVICE_ID,
+            index,
+            &[3, 0, 0, 0, 0, 0, 0, 0],
+        ));
+        let short = handle(&mgmt_cmd(OP_SET_DEVICE_ID, index, &[1, 0]));
+        if !is_cmd_status(&bad, OP_SET_DEVICE_ID, STATUS_INVALID_PARAMS)
+            || !is_cmd_status(&short, OP_SET_DEVICE_ID, STATUS_INVALID_PARAMS)
+        {
+            return TestResult::Fail("SET_DEVICE_ID validation wrong");
+        }
+        // Source 0 disables.
+        let r = handle(&mgmt_cmd(OP_SET_DEVICE_ID, index, &[0; 8]));
+        if !is_cmd_complete(&r, OP_SET_DEVICE_ID, STATUS_SUCCESS)
+            || DEVICE_ID.lock().contains_key(&index)
+        {
+            return TestResult::Fail("SET_DEVICE_ID source 0 must clear");
+        }
+        // SET_WIDEBAND_SPEECH toggles bit 17 (unpowered: recorded).
+        let r = handle(&mgmt_cmd(OP_SET_WIDEBAND_SPEECH, index, &[1]));
+        if !is_cmd_complete(&r, OP_SET_WIDEBAND_SPEECH, STATUS_SUCCESS) || !wideband_speech(index) {
+            return TestResult::Fail("SET_WIDEBAND_SPEECH(1) not recorded");
+        }
+        let r = handle(&mgmt_cmd(OP_SET_WIDEBAND_SPEECH, index, &[2]));
+        if !is_cmd_status(&r, OP_SET_WIDEBAND_SPEECH, STATUS_INVALID_PARAMS) {
+            return TestResult::Fail("SET_WIDEBAND_SPEECH(2) must be INVALID_PARAMS");
+        }
+        let r = handle(&mgmt_cmd(OP_SET_WIDEBAND_SPEECH, index, &[0]));
+        if !is_cmd_complete(&r, OP_SET_WIDEBAND_SPEECH, STATUS_SUCCESS) || wideband_speech(index) {
+            return TestResult::Fail("SET_WIDEBAND_SPEECH(0) not recorded");
+        }
+        // GET_CONN_INFO unpowered -> NOT_POWERED; bad type refused.
+        let addr = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, ADDR_LE_PUBLIC];
+        let r = handle(&mgmt_cmd(OP_GET_CONN_INFO, index, &addr));
+        if !is_cmd_status(&r, OP_GET_CONN_INFO, STATUS_NOT_POWERED) {
+            return TestResult::Fail("GET_CONN_INFO unpowered must be NOT_POWERED");
+        }
+        let bad = handle(&mgmt_cmd(
+            OP_GET_CONN_INFO,
+            index,
+            &[1, 2, 3, 4, 5, 6, 0x03],
+        ));
+        if !is_cmd_status(&bad, OP_GET_CONN_INFO, STATUS_INVALID_PARAMS) {
+            return TestResult::Fail("GET_CONN_INFO bad type must be INVALID_PARAMS");
+        }
+        cleanup_mgmt();
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_device_id_wideband_conn_info);
+
+    fn smoke_mgmt_blocked_pair_refused() -> TestResult {
+        let (lt, index) = setup_controller(controller::ControllerInfo::default());
+        if !power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false) {
+            return TestResult::Fail("power_on failed");
+        }
+        let addr = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, ADDR_LE_PUBLIC];
+        let r = handle(&mgmt_cmd(OP_BLOCK_DEVICE, index, &addr));
+        if !is_cmd_complete(&r, OP_BLOCK_DEVICE, STATUS_SUCCESS) {
+            return TestResult::Fail("BLOCK_DEVICE failed");
+        }
+        // PAIR_DEVICE to the blocked peer: REJECTED, not NOT_CONNECTED.
+        let mut pair = alloc::vec::Vec::new();
+        pair.extend_from_slice(&addr[..6]);
+        pair.push(ADDR_LE_PUBLIC);
+        pair.push(0x03); // NoInputNoOutput
+        let r = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &pair));
+        if !is_cmd_status(&r, OP_PAIR_DEVICE, STATUS_REJECTED) {
+            return TestResult::Fail("PAIR_DEVICE to blocked peer must be REJECTED");
+        }
+        // GET_CONN_INFO powered, no link: NOT_CONNECTED + echo + 127s.
+        let r = handle(&mgmt_cmd(OP_GET_CONN_INFO, index, &addr));
+        if !is_cmd_complete(&r, OP_GET_CONN_INFO, STATUS_NOT_CONNECTED)
+            || r[0][9..16] != addr[..]
+            || r[0][16..19] != [127, 127, 127]
+        {
+            return TestResult::Fail("GET_CONN_INFO not-connected reply wrong");
+        }
+        cleanup_mgmt();
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_blocked_pair_refused);
 
     fn smoke_mgmt_set_powered_toggles_settings() -> TestResult {
         use crate::transport::LoopbackTransport;
@@ -3893,6 +5134,25 @@ mod tests {
             && f[26..29] == [0x04, 0x0C, 0x02][..]
             && f[29..38] == b"narf-mgmt"[..]
             && f[278..282] == b"narf"[..];
+        // READ_EXT_INFO (0x0042, #4064): addr_info (bdaddr + type)
+        // then the READ_INFO tail shifted by one byte.
+        let rx = handle(&mgmt_cmd(OP_READ_EXT_INFO, index, &[]));
+        let x = &rx[0];
+        let ext_ok = is_cmd_complete(&rx, OP_READ_EXT_INFO, STATUS_SUCCESS)
+            && x[9..15] == [0x11, 0x22, 0x33, 0x44, 0x55, 0x66][..]
+            && x[15] == ADDR_BREDR
+            && x[27..30] == [0x04, 0x0C, 0x02][..]
+            && x[30..39] == b"narf-mgmt"[..]
+            && x[279..283] == b"narf"[..];
+        if !ext_ok {
+            cleanup_mgmt();
+            return TestResult::Fail("READ_EXT_INFO did not report addr_info + identity");
+        }
+        let bad = handle(&mgmt_cmd(OP_READ_EXT_INFO, 0x00ff, &[]));
+        if !is_cmd_status(&bad, OP_READ_EXT_INFO, STATUS_INVALID_INDEX) {
+            cleanup_mgmt();
+            return TestResult::Fail("READ_EXT_INFO bad index was not INVALID_INDEX");
+        }
         let (_lt2, index2) = setup_controller(controller::ControllerInfo::default());
         let r2 = handle(&mgmt_cmd(OP_READ_INFO, index2, &[]));
         let g = &r2[0];
@@ -4281,6 +5541,53 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_discovery_start_stop);
+
+    /// #4064: START_LIMITED_DISCOVERY (0x0041) runs the same LE
+    /// scan, but DEVICE_FOUND only for limited-discoverable
+    /// reports; STOP_DISCOVERY ends it and clears the filter.
+    fn smoke_mgmt_limited_discovery_filters_found() -> TestResult {
+        let (lt, index) = setup_controller(controller::ControllerInfo::default());
+        let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
+        let powered = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
+        let start = handle(&mgmt_cmd(OP_START_LIMITED_DISCOVERY, index, &[0x02]));
+        let start_ok = is_cmd_complete(&start, OP_START_LIMITED_DISCOVERY, STATUS_SUCCESS)
+            && start[0][9] == 0x02;
+        lt.enqueue_event(cc(op::HCI_LE_SET_SCAN_PARAMETERS, 0, &[]));
+        let _ = crate::pump::pump_once(index as usize);
+        let peer = [0x66, 0x55, 0x44, 0x33, 0x22, 0x11];
+        CAPTURED.lock().clear();
+        // General-discoverable Flags (0x06): filtered out.
+        lt.enqueue_event(le_advertising_report_event(peer, &[0x02, 0x01, 0x06], -50));
+        let _ = crate::pump::pump_once(index as usize);
+        let general_dropped = !CAPTURED
+            .lock()
+            .iter()
+            .any(|e| e.len() >= 2 && u16::from_le_bytes([e[0], e[1]]) == EV_DEVICE_FOUND);
+        // Limited-discoverable Flags (0x05): published.
+        lt.enqueue_event(le_advertising_report_event(peer, &[0x02, 0x01, 0x05], -50));
+        let _ = crate::pump::pump_once(index as usize);
+        let limited_found = CAPTURED
+            .lock()
+            .iter()
+            .any(|e| e.len() >= 2 && u16::from_le_bytes([e[0], e[1]]) == EV_DEVICE_FOUND);
+        let stop = handle(&mgmt_cmd(OP_STOP_DISCOVERY, index, &[0x02]));
+        let stop_ok = is_cmd_complete(&stop, OP_STOP_DISCOVERY, STATUS_SUCCESS);
+        if let Some(prev) = previous {
+            narf_filesystem::bluetooth::install_mgmt_event_sink(prev);
+        }
+        cleanup_mgmt();
+        if !powered || !start_ok {
+            return TestResult::Fail("START_LIMITED_DISCOVERY did not start");
+        }
+        if !general_dropped || !limited_found {
+            return TestResult::Fail("limited discovery DEVICE_FOUND filter wrong");
+        }
+        if !stop_ok {
+            return TestResult::Fail("STOP_DISCOVERY after limited start failed");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_limited_discovery_filters_found);
 
     /// LE (Enhanced-less) Connection Complete with an explicit
     /// status (§7.7.65.1): status 0x02 is what a cancelled create
@@ -5442,6 +6749,470 @@ mod tests {
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_set_advertising_issues_hci);
 
+    /// #4064 slice 1: READ_ADV_FEATURES / GET_ADV_SIZE_INFO report
+    /// the honest legacy caps (31-byte payloads, supported managed
+    /// flags, zero instances) with `tlv_data_max_len` math, and
+    /// SET_APPEARANCE is carried in the legacy scan response —
+    /// recorded while unpowered, re-rendered live while
+    /// advertising.
+    fn smoke_mgmt_adv_features_and_appearance() -> TestResult {
+        let mut name = [0u8; 248];
+        name[..9].copy_from_slice(b"narf-mgmt");
+        let info = controller::ControllerInfo {
+            local_name: name,
+            ..controller::ControllerInfo::default()
+        };
+        let (lt, index) = setup_controller(info);
+        // LE off: both read ops are NOT_SUPPORTED.
+        let _ = handle(&mgmt_cmd(OP_SET_LE, index, &[0]));
+        let r = handle(&mgmt_cmd(OP_READ_ADV_FEATURES, index, &[]));
+        let le_off = is_cmd_status(&r, OP_READ_ADV_FEATURES, STATUS_NOT_SUPPORTED);
+        let mut size_params = alloc::vec![1u8];
+        size_params.extend_from_slice(&0u32.to_le_bytes());
+        let r = handle(&mgmt_cmd(OP_GET_ADV_SIZE_INFO, index, &size_params));
+        let le_off = le_off && is_cmd_status(&r, OP_GET_ADV_SIZE_INFO, STATUS_NOT_SUPPORTED);
+        let _ = handle(&mgmt_cmd(OP_SET_LE, index, &[1]));
+        // READ_ADV_FEATURES: flags, 31/31, registry capacity, none live.
+        let r = handle(&mgmt_cmd(OP_READ_ADV_FEATURES, index, &[]));
+        let features = is_cmd_complete(&r, OP_READ_ADV_FEATURES, STATUS_SUCCESS)
+            && u32::from_le_bytes([r[0][9], r[0][10], r[0][11], r[0][12]]) == ADV_SUPPORTED_FLAGS
+            && r[0][13] == 31
+            && r[0][14] == 31
+            && r[0][15] == crate::adv_instances::MAX_INSTANCES as u8
+            && r[0][16] == 0
+            && r[0].len() == 17;
+        let bad = handle(&mgmt_cmd(OP_READ_ADV_FEATURES, 0x00ff, &[]));
+        let bad_index = is_cmd_status(&bad, OP_READ_ADV_FEATURES, STATUS_INVALID_INDEX);
+        // GET_ADV_SIZE_INFO: no flags → 31/31; every supported flag
+        // → adv 31-3 (Flags record), scan 31-11 (name record for
+        // "narf-mgmt") -4 (Appearance); TX power reserves 3 more.
+        let size_info = |flags: u32| {
+            let mut params = alloc::vec![1u8];
+            params.extend_from_slice(&flags.to_le_bytes());
+            let r = handle(&mgmt_cmd(OP_GET_ADV_SIZE_INFO, index, &params));
+            is_cmd_complete(&r, OP_GET_ADV_SIZE_INFO, STATUS_SUCCESS)
+                .then(|| (r[0][9], r[0][14], r[0][15]))
+        };
+        let sizes = size_info(0) == Some((1, 31, 31))
+            && size_info(ADV_SUPPORTED_FLAGS) == Some((1, 28, 16))
+            && size_info(ADV_FLAG_MANAGED_FLAGS | ADV_FLAG_TX_POWER) == Some((1, 25, 31));
+        let short = handle(&mgmt_cmd(OP_GET_ADV_SIZE_INFO, index, &[1, 0]));
+        let short_ok = is_cmd_status(&short, OP_GET_ADV_SIZE_INFO, STATUS_INVALID_PARAMS);
+        // SET_APPEARANCE while unpowered records with no HCI; a
+        // short parameter is INVALID_PARAMS.
+        let sent_before = lt.sent_commands().len();
+        let r = handle(&mgmt_cmd(
+            OP_SET_APPEARANCE,
+            index,
+            &0x03c1u16.to_le_bytes(),
+        ));
+        let recorded = is_cmd_complete(&r, OP_SET_APPEARANCE, STATUS_SUCCESS)
+            && lt.sent_commands().len() == sent_before
+            && appearance(index) == 0x03c1;
+        let short = handle(&mgmt_cmd(OP_SET_APPEARANCE, index, &[0x01]));
+        let short_ok = short_ok && is_cmd_status(&short, OP_SET_APPEARANCE, STATUS_INVALID_PARAMS);
+        // Power-on with recorded advertising: the scan response
+        // carries the Appearance record (keyboard, 0x03c1).
+        let _ = handle(&mgmt_cmd(OP_SET_ADVERTISING, index, &[0x02]));
+        enqueue_power_on_ccs(&lt, &name, &[0u8; 3], false, false);
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_PARAMETERS, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_DATA, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_SCAN_RESPONSE_DATA, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_ENABLE, 0, &[]));
+        let r = handle(&mgmt_cmd(OP_SET_POWERED, index, &[1]));
+        let powered = is_cmd_complete(&r, OP_SET_POWERED, STATUS_SUCCESS);
+        let mut scan_params = [0u8; 32];
+        scan_params[0] = 4;
+        scan_params[1..5].copy_from_slice(&[0x03, 0x19, 0xc1, 0x03]);
+        let applied = lt
+            .sent_commands()
+            .iter()
+            .any(|c| c.opcode == op::HCI_LE_SET_SCAN_RESPONSE_DATA && c.params == scan_params);
+        // Live change re-renders the scan response at once.
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_PARAMETERS, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_DATA, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_SCAN_RESPONSE_DATA, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_ENABLE, 0, &[]));
+        let r = handle(&mgmt_cmd(
+            OP_SET_APPEARANCE,
+            index,
+            &0x0080u16.to_le_bytes(),
+        ));
+        scan_params[3..5].copy_from_slice(&[0x80, 0x00]);
+        let live = is_cmd_complete(&r, OP_SET_APPEARANCE, STATUS_SUCCESS)
+            && lt
+                .sent_commands()
+                .last()
+                .is_some_and(|c| c.opcode == op::HCI_LE_SET_ADVERTISING_ENABLE)
+            && lt
+                .sent_commands()
+                .iter()
+                .any(|c| c.opcode == op::HCI_LE_SET_SCAN_RESPONSE_DATA && c.params == scan_params);
+        // READ_COMMANDS advertises the three new ops.
+        let r = handle(&mgmt_cmd(OP_READ_COMMANDS, MGMT_INDEX_NONE, &[]));
+        let listed = [
+            OP_READ_ADV_FEATURES,
+            OP_GET_ADV_SIZE_INFO,
+            OP_SET_APPEARANCE,
+        ]
+        .iter()
+        .all(|op| {
+            r[0][13..]
+                .windows(2)
+                .any(|w| u16::from_le_bytes([w[0], w[1]]) == *op)
+        });
+        cleanup_mgmt();
+        if !le_off {
+            return TestResult::Fail("adv read ops with LE off not NOT_SUPPORTED");
+        }
+        if !features || !bad_index {
+            return TestResult::Fail("READ_ADV_FEATURES reply shape mismatch");
+        }
+        if !sizes || !short_ok {
+            return TestResult::Fail("GET_ADV_SIZE_INFO math mismatch");
+        }
+        if !recorded {
+            return TestResult::Fail("unpowered SET_APPEARANCE not recorded silently");
+        }
+        if !powered || !applied {
+            return TestResult::Fail("appearance not in power-on scan response");
+        }
+        if !live {
+            return TestResult::Fail("live SET_APPEARANCE did not re-render scan response");
+        }
+        if !listed {
+            return TestResult::Fail("READ_COMMANDS does not list the adv ops");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_adv_features_and_appearance);
+
+    /// #4065: mgmt publishes BT activity to the coex contract —
+    /// empty while unpowered (a recorded advertisement is not on
+    /// the air), LE_ADVERTISING once powered with advertising on,
+    /// and empty again after power-off, so wifi arbitration sees
+    /// the live radio instead of a permanently idle snapshot.
+    fn smoke_mgmt_coex_publish() -> TestResult {
+        use crate::coex::{bt_activity, BtActivity};
+        let (lt, index) = setup_controller(controller::ControllerInfo::default());
+        let _ = handle(&mgmt_cmd(OP_SET_ADVERTISING, index, &[0x02]));
+        let unpowered = bt_activity(index as usize).is_empty();
+        enqueue_power_on_ccs(&lt, &[0u8; 248], &[0u8; 3], false, false);
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_PARAMETERS, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_DATA, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_SCAN_RESPONSE_DATA, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_ENABLE, 0, &[]));
+        let r = handle(&mgmt_cmd(OP_SET_POWERED, index, &[1]));
+        let advertising = is_cmd_complete(&r, OP_SET_POWERED, STATUS_SUCCESS)
+            && bt_activity(index as usize).contains(BtActivity::LE_ADVERTISING);
+        // Wifi on the shared band + a scan request defers to the
+        // advertising radio; 5 GHz wifi proceeds.
+        crate::coex::publish_wifi_activity(crate::coex::WifiActivity {
+            channel_mhz: 2437,
+            scanning: true,
+            latency_tx: false,
+        });
+        let defer =
+            crate::coex::decision_for(index as usize) == crate::coex::CoexDecision::DeferScan;
+        lt.enqueue_event(cc(op::HCI_WRITE_SCAN_ENABLE, 0, &[]));
+        let r = handle(&mgmt_cmd(OP_SET_POWERED, index, &[0]));
+        let off = is_cmd_complete(&r, OP_SET_POWERED, STATUS_SUCCESS)
+            && bt_activity(index as usize).is_empty();
+        cleanup_mgmt();
+        if !unpowered {
+            return TestResult::Fail("unpowered controller published coex activity");
+        }
+        if !advertising {
+            return TestResult::Fail("powered advertising not published to coex");
+        }
+        if !defer {
+            return TestResult::Fail("coex decision did not defer wifi scan");
+        }
+        if !off {
+            return TestResult::Fail("power-off did not clear coex activity");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_coex_publish);
+
+    /// #4064 PHY slice: GET_PHY_CONFIGURATION derives supported
+    /// PHYs from the LE feature bitmap (2M + Coded here), the
+    /// default selection is every supported PHY, SET records
+    /// while unpowered (no HCI), rejects empty/unknown/unsupported
+    /// selections, and programs HCI_LE_Set_Default_PHY live once
+    /// powered — including the recorded selection on power-on.
+    fn smoke_mgmt_phy_configuration() -> TestResult {
+        let info = controller::ControllerInfo {
+            le_features: [0, 0x09, 0, 0, 0, 0, 0, 0],
+            ..controller::ControllerInfo::default()
+        };
+        let (lt, index) = setup_controller(info);
+        let all = MGMT_PHY_LE_1M | MGMT_PHY_LE_2M | MGMT_PHY_LE_CODED;
+        let masks = |r: &Vec<Vec<u8>>| {
+            (
+                u32::from_le_bytes([r[0][9], r[0][10], r[0][11], r[0][12]]),
+                u32::from_le_bytes([r[0][13], r[0][14], r[0][15], r[0][16]]),
+                u32::from_le_bytes([r[0][17], r[0][18], r[0][19], r[0][20]]),
+            )
+        };
+        let r = handle(&mgmt_cmd(OP_GET_PHY_CONFIGURATION, index, &[]));
+        let initial = is_cmd_complete(&r, OP_GET_PHY_CONFIGURATION, STATUS_SUCCESS)
+            && r[0].len() == 21
+            && masks(&r) == (all, all, all);
+        let bad = handle(&mgmt_cmd(OP_GET_PHY_CONFIGURATION, 0x00ff, &[]));
+        let bad_index = is_cmd_status(&bad, OP_GET_PHY_CONFIGURATION, STATUS_INVALID_INDEX);
+        // Invalid selections: empty, unknown bit, short params.
+        let empty = handle(&mgmt_cmd(
+            OP_SET_PHY_CONFIGURATION,
+            index,
+            &0u32.to_le_bytes(),
+        ));
+        let unknown = handle(&mgmt_cmd(
+            OP_SET_PHY_CONFIGURATION,
+            index,
+            &(1u32 << 9).to_le_bytes(),
+        ));
+        let short = handle(&mgmt_cmd(OP_SET_PHY_CONFIGURATION, index, &[1, 0]));
+        let invalid = is_cmd_status(&empty, OP_SET_PHY_CONFIGURATION, STATUS_INVALID_PARAMS)
+            && is_cmd_status(&unknown, OP_SET_PHY_CONFIGURATION, STATUS_INVALID_PARAMS)
+            && is_cmd_status(&short, OP_SET_PHY_CONFIGURATION, STATUS_INVALID_PARAMS);
+        // Record 1M|2M while unpowered: no HCI, reply shows it.
+        let sent_before = lt.sent_commands().len();
+        let want = MGMT_PHY_LE_1M | MGMT_PHY_LE_2M;
+        let r = handle(&mgmt_cmd(
+            OP_SET_PHY_CONFIGURATION,
+            index,
+            &want.to_le_bytes(),
+        ));
+        let recorded = is_cmd_complete(&r, OP_SET_PHY_CONFIGURATION, STATUS_SUCCESS)
+            && masks(&r) == (all, all, want)
+            && lt.sent_commands().len() == sent_before;
+        // Power-on re-programs the recorded selection.
+        enqueue_power_on_ccs(&lt, &[0u8; 248], &[0u8; 3], false, false);
+        lt.enqueue_event(cc(op::HCI_LE_SET_DEFAULT_PHY, 0, &[]));
+        let r = handle(&mgmt_cmd(OP_SET_POWERED, index, &[1]));
+        let powered = is_cmd_complete(&r, OP_SET_POWERED, STATUS_SUCCESS)
+            && lt.sent_commands().iter().any(|c| {
+                c.opcode == op::HCI_LE_SET_DEFAULT_PHY
+                    && c.params.as_slice() == [0, want as u8, want as u8]
+            });
+        // Live SET to 1M only programs the controller at once.
+        lt.enqueue_event(cc(op::HCI_LE_SET_DEFAULT_PHY, 0, &[]));
+        let r = handle(&mgmt_cmd(
+            OP_SET_PHY_CONFIGURATION,
+            index,
+            &MGMT_PHY_LE_1M.to_le_bytes(),
+        ));
+        let live = is_cmd_complete(&r, OP_SET_PHY_CONFIGURATION, STATUS_SUCCESS)
+            && masks(&r) == (all, all, MGMT_PHY_LE_1M)
+            && lt.sent_commands().last().is_some_and(|c| {
+                c.opcode == op::HCI_LE_SET_DEFAULT_PHY && c.params.as_slice() == [0, 1, 1]
+            });
+        // LE off: both ops NOT_SUPPORTED.
+        lt.enqueue_event(cc(op::HCI_WRITE_LE_HOST_SUPPORT, 0, &[]));
+        let _ = handle(&mgmt_cmd(OP_SET_LE, index, &[0]));
+        let r = handle(&mgmt_cmd(OP_GET_PHY_CONFIGURATION, index, &[]));
+        let le_off = is_cmd_status(&r, OP_GET_PHY_CONFIGURATION, STATUS_NOT_SUPPORTED);
+        // READ_COMMANDS advertises both ops.
+        let r = handle(&mgmt_cmd(OP_READ_COMMANDS, MGMT_INDEX_NONE, &[]));
+        let listed = [OP_GET_PHY_CONFIGURATION, OP_SET_PHY_CONFIGURATION]
+            .iter()
+            .all(|op| {
+                r[0][13..]
+                    .windows(2)
+                    .any(|w| u16::from_le_bytes([w[0], w[1]]) == *op)
+            });
+        cleanup_mgmt();
+        if !initial || !bad_index {
+            return TestResult::Fail("GET_PHY_CONFIGURATION reply shape mismatch");
+        }
+        if !invalid {
+            return TestResult::Fail("invalid PHY selection not INVALID_PARAMS");
+        }
+        if !recorded {
+            return TestResult::Fail("unpowered SET_PHY not recorded silently");
+        }
+        if !powered {
+            return TestResult::Fail("power-on did not re-program recorded PHY selection");
+        }
+        if !live {
+            return TestResult::Fail("live SET_PHY did not program LE Set Default PHY");
+        }
+        if !le_off || !listed {
+            return TestResult::Fail("PHY ops LE-off / READ_COMMANDS listing wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_phy_configuration);
+
+    /// #4064 slice 2: ADD/REMOVE_ADVERTISING over the legacy set —
+    /// recorded while unpowered, carried at power-on ahead of the
+    /// global mode, updated in place, a second instance BUSY,
+    /// removal re-applying the global data, clear-all and unknown
+    /// instance semantics, READ_ADV_FEATURES listing the live ID.
+    fn smoke_mgmt_add_remove_advertising() -> TestResult {
+        let mut name = [0u8; 248];
+        name[..9].copy_from_slice(b"narf-mgmt");
+        let info = controller::ControllerInfo {
+            local_name: name,
+            ..controller::ControllerInfo::default()
+        };
+        let (lt, index) = setup_controller(info);
+        let add = |id: u8, flags: u32, adv: &[u8], scan: &[u8]| {
+            let mut params = alloc::vec![id];
+            params.extend_from_slice(&flags.to_le_bytes());
+            params.extend_from_slice(&0u16.to_le_bytes()); // duration
+            params.extend_from_slice(&0u16.to_le_bytes()); // timeout
+            params.push(adv.len() as u8);
+            params.push(scan.len() as u8);
+            params.extend_from_slice(adv);
+            params.extend_from_slice(scan);
+            handle(&mgmt_cmd(OP_ADD_ADVERTISING, index, &params))
+        };
+        // Instance 0, unsupported flags, oversized payload and a
+        // nonzero duration are refused before anything records.
+        let bad = is_cmd_status(
+            &add(0, 0, &[], &[]),
+            OP_ADD_ADVERTISING,
+            STATUS_INVALID_PARAMS,
+        ) && is_cmd_status(
+            &add(1, ADV_FLAG_TX_POWER, &[], &[]),
+            OP_ADD_ADVERTISING,
+            STATUS_INVALID_PARAMS,
+        ) && is_cmd_status(
+            &add(1, 0, &[0u8; 32], &[]),
+            OP_ADD_ADVERTISING,
+            STATUS_INVALID_PARAMS,
+        );
+        let mut timed = alloc::vec![1u8];
+        timed.extend_from_slice(&0u32.to_le_bytes());
+        timed.extend_from_slice(&5u16.to_le_bytes());
+        // Timeout 0, no advertising data, no scan response: the
+        // 11-byte `mgmt_cp_add_advertising` header.
+        timed.extend_from_slice(&[0, 0, 0, 0]);
+        // A nonzero duration records and expires on tick (#4064).
+        let timed_ok = is_cmd_complete(
+            &handle(&mgmt_cmd(OP_ADD_ADVERTISING, index, &timed)),
+            OP_ADD_ADVERTISING,
+            STATUS_SUCCESS,
+        ) && tick_advertising(index, 5) == alloc::vec![1]
+            && adv_instance(index).is_none();
+        // Record instance 1 while unpowered: no HCI, features list it.
+        let sent_before = lt.sent_commands().len();
+        let user_adv = [0x02, 0x01, 0x06];
+        let r = add(
+            1,
+            ADV_FLAG_CONNECTABLE | ADV_FLAG_MANAGED_FLAGS | ADV_FLAG_LOCAL_NAME,
+            &user_adv,
+            &[],
+        );
+        let recorded = is_cmd_complete(&r, OP_ADD_ADVERTISING, STATUS_SUCCESS)
+            && r[0][9] == 1
+            && lt.sent_commands().len() == sent_before
+            && adv_instance(index).is_some_and(|i| i.id == 1);
+        let r = handle(&mgmt_cmd(OP_READ_ADV_FEATURES, index, &[]));
+        let listed = is_cmd_complete(&r, OP_READ_ADV_FEATURES, STATUS_SUCCESS)
+            && r[0][15] == crate::adv_instances::MAX_INSTANCES as u8
+            && r[0][16] == 1
+            && r[0][17] == 1
+            && r[0].len() == 18;
+        // A second instance records behind the first (legacy set
+        // carries instance 1; rotation on removal/expiry), then
+        // is removed again while unpowered.
+        let busy = is_cmd_complete(&add(2, 0, &[], &[]), OP_ADD_ADVERTISING, STATUS_SUCCESS)
+            && adv_instance_ids(index) == alloc::vec![1, 2]
+            && is_cmd_complete(
+                &handle(&mgmt_cmd(OP_REMOVE_ADVERTISING, index, &[2])),
+                OP_REMOVE_ADVERTISING,
+                STATUS_SUCCESS,
+            )
+            && adv_instance_ids(index) == alloc::vec![1];
+        // Power-on carries the instance: Flags record + user data
+        // in advertising data, Local Name in the scan response,
+        // connectable type.
+        enqueue_power_on_ccs(&lt, &name, &[0u8; 3], false, false);
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_PARAMETERS, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_DATA, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_SCAN_RESPONSE_DATA, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_ENABLE, 0, &[]));
+        let r = handle(&mgmt_cmd(OP_SET_POWERED, index, &[1]));
+        let powered = is_cmd_complete(&r, OP_SET_POWERED, STATUS_SUCCESS);
+        let mut adv_params = [0u8; 32];
+        adv_params[0] = 6;
+        // Flags (BR/EDR not supported: BREDR on by default, so 0)
+        // record, then the user bytes verbatim.
+        adv_params[1..7].copy_from_slice(&[0x02, 0x01, 0x00, 0x02, 0x01, 0x06]);
+        let carried =
+            lt.sent_commands()
+                .iter()
+                .any(|c| c.opcode == op::HCI_LE_SET_ADVERTISING_DATA && c.params == adv_params)
+                && lt.sent_commands().iter().any(|c| {
+                    c.opcode == op::HCI_LE_SET_ADVERTISING_PARAMETERS && c.params[4] == 0x00
+                });
+        // Live update of the same instance re-applies at once.
+        for op_code in [
+            op::HCI_LE_SET_ADVERTISING_PARAMETERS,
+            op::HCI_LE_SET_ADVERTISING_DATA,
+            op::HCI_LE_SET_SCAN_RESPONSE_DATA,
+            op::HCI_LE_SET_ADVERTISING_ENABLE,
+        ] {
+            lt.enqueue_event(cc(op_code, 0, &[]));
+        }
+        let r = add(
+            1,
+            ADV_FLAG_CONNECTABLE | ADV_FLAG_MANAGED_FLAGS,
+            &[0x02, 0xff, 0x2a],
+            &[],
+        );
+        adv_params[0] = 6;
+        adv_params[1..7].copy_from_slice(&[0x02, 0x01, 0x00, 0x02, 0xff, 0x2a]);
+        let updated = is_cmd_complete(&r, OP_ADD_ADVERTISING, STATUS_SUCCESS)
+            && lt
+                .sent_commands()
+                .iter()
+                .any(|c| c.opcode == op::HCI_LE_SET_ADVERTISING_DATA && c.params == adv_params);
+        // Removing an unknown instance is INVALID_PARAMS; removing
+        // the live one disables advertising (global mode is off).
+        let unknown = is_cmd_status(
+            &handle(&mgmt_cmd(OP_REMOVE_ADVERTISING, index, &[7])),
+            OP_REMOVE_ADVERTISING,
+            STATUS_INVALID_PARAMS,
+        );
+        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_ENABLE, 0, &[]));
+        let r = handle(&mgmt_cmd(OP_REMOVE_ADVERTISING, index, &[1]));
+        let removed = is_cmd_complete(&r, OP_REMOVE_ADVERTISING, STATUS_SUCCESS)
+            && r[0][9] == 1
+            && adv_instance(index).is_none()
+            && lt
+                .sent_commands()
+                .last()
+                .is_some_and(|c| c.opcode == op::HCI_LE_SET_ADVERTISING_ENABLE && c.params == [0]);
+        // Clear-all with none live still succeeds.
+        let clear_all = is_cmd_complete(
+            &handle(&mgmt_cmd(OP_REMOVE_ADVERTISING, index, &[0])),
+            OP_REMOVE_ADVERTISING,
+            STATUS_SUCCESS,
+        );
+        cleanup_mgmt();
+        if !bad || !timed_ok {
+            return TestResult::Fail("ADD_ADVERTISING validation mismatch");
+        }
+        if !recorded || !listed || !busy {
+            return TestResult::Fail("instance record/features/multi-instance mismatch");
+        }
+        if !powered || !carried {
+            return TestResult::Fail("instance not carried at power-on");
+        }
+        if !updated {
+            return TestResult::Fail("live instance update not applied");
+        }
+        if !unknown || !removed || !clear_all {
+            return TestResult::Fail("REMOVE_ADVERTISING semantics mismatch");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_add_remove_advertising);
+
     /// #815 (remainder tranche): SET_STATIC_ADDRESS validates the
     /// static-random shape and is rejected while powered;
     /// SET_PRIVACY records mode + local IRK and is rejected while
@@ -6444,4 +8215,93 @@ mod tests {
         "bluetooth/mgmt",
         smoke_mgmt_bredr_connection_request_refusals
     );
+
+    /// `hci_mgmt_cmd` for a socket without `HCI_SOCK_TRUSTED`: the read-only
+    /// commands are answered, every other known one is PERMISSION_DENIED and
+    /// an unknown one UNKNOWN_COMMAND, before parameters and index are looked
+    /// at. READ_COMMANDS lists what the socket may use.
+    fn smoke_mgmt_untrusted_socket_only_reads() -> TestResult {
+        // Index of no controller: nothing here reaches one.
+        const NO_CONTROLLER: u16 = 0xfffe;
+        let status_of = |opcode: u16, index: u16| {
+            let replies = handle_from(&mgmt_cmd(opcode, index, &[]), false);
+            match replies.as_slice() {
+                [reply] if reply.len() >= 9 && reply[6..8] == opcode.to_le_bytes() => {
+                    Some(reply[8])
+                }
+                _ => None,
+            }
+        };
+        for &opcode in COMMANDS {
+            let denied = status_of(opcode, NO_CONTROLLER) == Some(STATUS_PERMISSION_DENIED);
+            if denied == UNTRUSTED_COMMANDS.contains(&opcode) {
+                return TestResult::Fail("an untrusted socket must be denied all but the reads");
+            }
+        }
+        // 0x0010 (ADD_UUID) is not implemented.
+        if status_of(0x0010, NO_CONTROLLER) != Some(STATUS_UNKNOWN_COMMAND) {
+            return TestResult::Fail("an unknown command must stay UNKNOWN_COMMAND");
+        }
+        for opcode in [OP_READ_VERSION, OP_READ_COMMANDS, OP_READ_INDEX_LIST] {
+            if status_of(opcode, MGMT_INDEX_NONE) != Some(STATUS_SUCCESS) {
+                return TestResult::Fail("an untrusted socket must be able to read");
+            }
+        }
+        // A trusted socket gets as far as the parameters.
+        let trusted = handle_from(&mgmt_cmd(OP_SET_POWERED, NO_CONTROLLER, &[]), true);
+        if trusted
+            != [cmd_status(
+                NO_CONTROLLER,
+                OP_SET_POWERED,
+                STATUS_INVALID_PARAMS,
+            )]
+        {
+            return TestResult::Fail("a trusted socket must reach the command");
+        }
+        let list = handle_from(&mgmt_cmd(OP_READ_COMMANDS, MGMT_INDEX_NONE, &[]), false);
+        let body = &list[0][9..];
+        let word = |i: usize| u16::from_le_bytes([body[2 * i], body[2 * i + 1]]);
+        let (commands, events) = (usize::from(word(0)), usize::from(word(1)));
+        let events = 2 + commands..2 + commands + events;
+        if commands != UNTRUSTED_COMMANDS.len()
+            || events.clone().any(|i| word(i) == EV_NEW_LINK_KEY)
+            || !events.clone().any(|i| word(i) == EV_INDEX_ADDED)
+        {
+            return TestResult::Fail("READ_COMMANDS must list what the socket may use");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_untrusted_socket_only_reads);
+}
+
+/// mgmt SET_PHY selection validation (#4064 remainder; the
+/// advertising-instance and appearance halves are already in
+/// tree): Linux `mgmt_set_phy` takes a selected-PHYs bitmask
+/// (bit 0 = LE 1M, bit 1 = LE 2M, bit 2 = LE Coded) and
+/// refuses an empty selection, unknown bits, or a PHY the
+/// controller does not support — silently narrowing the
+/// selection would advertise a PHY set userspace did not ask
+/// for. The GET/SET_PHY_CONFIGURATION handlers above consume it.
+pub const MGMT_PHY_LE_1M: u32 = 1 << 0;
+pub const MGMT_PHY_LE_2M: u32 = 1 << 1;
+pub const MGMT_PHY_LE_CODED: u32 = 1 << 2;
+pub const MGMT_PHY_KNOWN: u32 = MGMT_PHY_LE_1M | MGMT_PHY_LE_2M | MGMT_PHY_LE_CODED;
+
+pub fn phy_selection_valid(selected: u32, supported: u32) -> bool {
+    selected != 0 && selected & !MGMT_PHY_KNOWN == 0 && selected & !supported == 0
+}
+
+#[cfg(test)]
+mod w2l5_set_phy_tests {
+    use super::{phy_selection_valid, MGMT_PHY_LE_1M, MGMT_PHY_LE_2M, MGMT_PHY_LE_CODED};
+
+    #[test]
+    fn phy_selection_validation() {
+        let supported = MGMT_PHY_LE_1M | MGMT_PHY_LE_2M;
+        assert!(phy_selection_valid(MGMT_PHY_LE_1M, supported));
+        assert!(phy_selection_valid(supported, supported));
+        assert!(!phy_selection_valid(0, supported));
+        assert!(!phy_selection_valid(MGMT_PHY_LE_CODED, supported));
+        assert!(!phy_selection_valid(1 << 9, u32::MAX));
+    }
 }

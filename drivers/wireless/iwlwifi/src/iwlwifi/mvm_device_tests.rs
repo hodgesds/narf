@@ -47,6 +47,7 @@ fn domain() -> RegulatoryDomain {
             max_bandwidth_mhz: 20,
             max_power_dbm: 10,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }
@@ -719,7 +720,9 @@ impl Actor {
                         expected[28] = tid as u8;
                         expected[30..32].copy_from_slice(&ssn.to_le_bytes());
                         expected[44..46].copy_from_slice(&window.to_le_bytes());
-                        if b != expected || ssn >= 4096 || !(1..=32).contains(&window) {
+                        // The recipient tests negotiate HT: mac80211 admits up to
+                        // IEEE80211_MAX_AMPDU_BUF_HT (64) and mvm passes it on.
+                        if b != expected || ssn >= 4096 || !(1..=64).contains(&window) {
                             return Err("native ADD_STA48 BA field/mask");
                         }
                         let id = tid as u8 + 1;

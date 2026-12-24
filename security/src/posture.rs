@@ -16,15 +16,17 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-/// KPTI posture on this CPU.
+/// Whether the kernel's page tables leave it open to Meltdown on this CPU.
+/// NARF does not implement page-table isolation.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum Posture {
-    /// Single page table — Renoir/Phoenix, anything Meltdown-immune.
+    /// Single page table on a Meltdown-immune CPU: Renoir/Phoenix, recent
+    /// Intel.
     #[default]
     Native,
-    /// Dual page tables (page-table-isolation), required on
-    /// Meltdown-vulnerable Intel.
-    Isolate,
+    /// Single page table on a CPU with the flaw: the kernel is not
+    /// protected.
+    Vulnerable,
 }
 
 impl Posture {
@@ -32,7 +34,7 @@ impl Posture {
     #[inline]
     pub fn from_byte(b: u8) -> Self {
         match b {
-            1 => Posture::Isolate,
+            1 => Posture::Vulnerable,
             _ => Posture::Native,
         }
     }
@@ -40,7 +42,7 @@ impl Posture {
     pub fn as_byte(self) -> u8 {
         match self {
             Posture::Native => 0,
-            Posture::Isolate => 1,
+            Posture::Vulnerable => 1,
         }
     }
 }
@@ -82,8 +84,8 @@ impl PostureReport {
     }
 
     /// Quick check: are the always-on floors live? SMEP + SMAP + W^X
-    /// + canary + KASLR. KPTI is *not* in the floor because on
-    ///   Meltdown-immune parts the right answer is Native (don't pay).
+    /// + canary + KASLR. KPTI is *not* in the floor: NARF does not
+    ///   implement it, and [`PostureReport::kpti`] says where that matters.
     pub fn floors_live(&self) -> bool {
         self.smep.load(Ordering::Acquire)
             && self.smap.load(Ordering::Acquire)

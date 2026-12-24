@@ -71,8 +71,9 @@ use crate::pkt_tcp::{ipv4_pseudo_checksum, TcpHeader, FLAG_ACK, FLAG_FIN, FLAG_S
 use crate::route;
 use crate::tcp::congestion::{CcState, CongestionControl, Cubic, LossEvent, Reno};
 use crate::tcp::core::{
-    self, __with_tcb, __with_tcb_mut, accept, close, handle_segment, listen, lookup_tcb, send,
-    shutdown, tick_retransmit, KEEPALIVE_IDLE_NS, PERSIST_INITIAL_NS, PERSIST_MAX_NS,
+    self, __with_tcb, __with_tcb_mut, accept, close, connect_start_in, handle_segment, listen,
+    lookup_tcb, send, send_errno, shutdown, tick_retransmit, ConnectOptions, KEEPALIVE_IDLE_NS,
+    PERSIST_INITIAL_NS, PERSIST_MAX_NS,
 };
 use crate::tcp::retransmit::{RttEstimator, MAX_RETRANSMITS, RTO_MAX_NS, RTO_MIN_NS};
 use crate::tcp::sack::{SackBlock, SackBook, SenderScoreboard};
@@ -1210,6 +1211,179 @@ fn smoke_keepalive_after_two_hour_idle() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tcp/timer", smoke_keepalive_after_two_hour_idle);
+
+// Smoke 17b — Keepalive also probes CLOSE-WAIT (#4083 item 3): Linux
+// `tcp_keepalive_timer` does not stop at the peer's FIN.
+fn smoke_keepalive_close_wait() -> TestResult {
+    const IFACE: &str = "tcp-timer-s17b";
+    const LOCAL_IP: [u8; 4] = [10, 0, 56, 2];
+    const GW: [u8; 4] = [10, 0, 56, 2];
+    timer_full_reset(IFACE, LOCAL_IP, GW);
+    let (listen_id, child_id, _) =
+        match establish_server_side(LOCAL_IP, 56_002, 56_101, 0x1601_0000) {
+            Ok(t) => t,
+            Err(e) => return TestResult::Fail(e),
+        };
+    let now_cyc = narf_scheduler::narf_time::now_cycles();
+    let idle_cycles = narf_scheduler::narf_time::ns_to_cycles(KEEPALIVE_IDLE_NS);
+    __with_tcb_mut(child_id, |t| {
+        t.state = TcpState::CloseWait;
+        t.keepalive_enabled = true;
+        t.keepalive_idle_ns = KEEPALIVE_IDLE_NS;
+        t.keepalive_intvl_ns = 75_000_000_000;
+        t.keepalive_cnt = 9;
+        t.keepalive_probes_sent = 0;
+        t.last_progress_cycles = now_cyc.wrapping_sub(idle_cycles.saturating_add(1));
+    });
+    let _ = timer_drain_captured();
+    if let Some(arc) = lookup_tcb(child_id) {
+        tick_retransmit(&arc);
+    }
+    if timer_drain_captured().is_empty() {
+        return TestResult::Fail("no keepalive probe in CLOSE-WAIT");
+    }
+    if __with_tcb(child_id, |t| t.keepalive_probes_sent).unwrap_or(0) == 0 {
+        return TestResult::Fail("keepalive_probes_sent not incremented in CLOSE-WAIT");
+    }
+    let _ = close(child_id);
+    let _ = close(listen_id);
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/timer", smoke_keepalive_close_wait);
+
+// Smoke 17c — TCP_USER_TIMEOUT aborts unacked data (#4083 item 1):
+// stored-only before; now the retransmit timer bounds it.
+fn smoke_tcp_user_timeout_aborts_unacked() -> TestResult {
+    const IFACE: &str = "tcp-timer-s17c";
+    const LOCAL_IP: [u8; 4] = [10, 0, 56, 3];
+    const GW: [u8; 4] = [10, 0, 56, 3];
+    timer_full_reset(IFACE, LOCAL_IP, GW);
+    let (listen_id, child_id, _) =
+        match establish_server_side(LOCAL_IP, 56_003, 56_102, 0x1602_0000) {
+            Ok(t) => t,
+            Err(e) => return TestResult::Fail(e),
+        };
+    if send(child_id, &[0xABu8; 10]).is_err() {
+        return TestResult::Fail("send failed");
+    }
+    if __with_tcb(child_id, |t| t.retx_queue.is_empty()).unwrap_or(true) {
+        return TestResult::Fail("no unacked segment queued");
+    }
+    // 1 s user timeout; last ACK progress and the oldest unacked
+    // segment are both 2 s old, so the next tick must abort rather
+    // than retransmit.
+    let now_cyc = narf_scheduler::narf_time::now_cycles();
+    let two_sec = narf_scheduler::narf_time::ns_to_cycles(2_000_000_000);
+    __with_tcb_mut(child_id, |t| {
+        t.user_timeout_ns = 1_000_000_000;
+        t.last_progress_cycles = now_cyc.wrapping_sub(two_sec);
+        if let Some(seg) = t.retx_queue.front_mut() {
+            seg.sent_at_cycles = now_cyc.wrapping_sub(two_sec);
+        }
+        // Keep the RTO itself from firing first in this tick.
+        t.retx_deadline_cycles = now_cyc.saturating_add(two_sec);
+    });
+    if let Some(arc) = lookup_tcb(child_id) {
+        tick_retransmit(&arc);
+    }
+    if lookup_tcb(child_id).is_some() {
+        return TestResult::Fail("TCP_USER_TIMEOUT did not abort the connection");
+    }
+    let _ = close(listen_id);
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/timer", smoke_tcp_user_timeout_aborts_unacked);
+
+// Smoke 17e — TCP_LINGER2 bounds orphan FIN-WAIT-2 (#4083 item 2):
+// the option was stored in userspace only and the TCB always used
+// the fixed 60 s FIN_TIMEOUT. -1 disables, positive clamps to 120.
+fn smoke_tcp_linger2_fin_wait2_timeout() -> TestResult {
+    use crate::tcp_stack::{fin_wait2_timeout_ns, getsockopt_int, setsockopt_int, TCP_LINGER2};
+    if fin_wait2_timeout_ns(60) != Some(60_000_000_000)
+        || fin_wait2_timeout_ns(5) != Some(5_000_000_000)
+        || fin_wait2_timeout_ns(-1).is_some()
+    {
+        return TestResult::Fail("fin_wait2_timeout_ns mapping wrong");
+    }
+    const IFACE: &str = "tcp-timer-s17e";
+    const LOCAL_IP: [u8; 4] = [10, 0, 56, 5];
+    timer_full_reset(IFACE, LOCAL_IP, LOCAL_IP);
+    let (listen_id, child_id, _) =
+        match establish_server_side(LOCAL_IP, 56_005, 56_104, 0x1604_0000) {
+            Ok(t) => t,
+            Err(e) => return TestResult::Fail(e),
+        };
+    if getsockopt_int(child_id, TCP_LINGER2) != Ok(60) {
+        return TestResult::Fail("TCP_LINGER2 default is not 60");
+    }
+    if setsockopt_int(child_id, TCP_LINGER2, 999).is_err()
+        || getsockopt_int(child_id, TCP_LINGER2) != Ok(120)
+    {
+        return TestResult::Fail("TCP_LINGER2 did not clamp to 120");
+    }
+    if setsockopt_int(child_id, TCP_LINGER2, -7).is_err()
+        || getsockopt_int(child_id, TCP_LINGER2) != Ok(-1)
+        || __with_tcb(child_id, |t| t.linger2_secs).unwrap_or(0) != -1
+    {
+        return TestResult::Fail("TCP_LINGER2 negative did not disable");
+    }
+    let _ = close(child_id);
+    let _ = close(listen_id);
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/timer", smoke_tcp_linger2_fin_wait2_timeout);
+
+// Smoke 17d — shutdown(SHUT_WR) in SYN-SENT is recorded (#4083
+// item 5): Linux `inet_shutdown` sets SEND_SHUTDOWN first, so
+// establishment queues the FIN and sends answer EPIPE.
+fn smoke_shutdown_syn_sent_queues_fin() -> TestResult {
+    const IFACE: &str = "tcp-timer-s17d";
+    const LOCAL_IP: [u8; 4] = [10, 0, 56, 4];
+    const GW: [u8; 4] = [10, 0, 56, 4];
+    const PEER_IP: [u8; 4] = [10, 0, 56, 2];
+    timer_full_reset(IFACE, LOCAL_IP, GW);
+    let id = match connect_start_in(0, PEER_IP, 56_200, ConnectOptions::default()) {
+        Ok(id) => id,
+        Err(_) => return TestResult::Fail("connect_start failed"),
+    };
+    if __with_tcb(id, |t| t.state).unwrap_or(TcpState::Closed) != TcpState::SynSent {
+        return TestResult::Fail("not in SYN-SENT after connect_start");
+    }
+    if shutdown(id, Shutdown::Write).is_err() {
+        return TestResult::Fail("shutdown in SYN-SENT failed");
+    }
+    if send_errno(id, b"x") != Err(narf_lib::errno::EPIPE as i32) {
+        return TestResult::Fail("send after SYN-SENT shutdown is not EPIPE");
+    }
+    let (local_port, iss) = __with_tcb(id, |t| (t.local_port, t.iss)).unwrap_or((0, 0));
+    let _ = timer_drain_captured();
+    let synack = build_tcp_seg(TcpSegSpec {
+        src_ip: PEER_IP,
+        dst_ip: LOCAL_IP,
+        src_port: 56_200,
+        dst_port: local_port,
+        seq: 0x1700_0000,
+        ack: iss.wrapping_add(1),
+        flags: FLAG_SYN | FLAG_ACK,
+        window: 65535,
+        payload: &[],
+    });
+    handle_segment(PEER_IP, LOCAL_IP, &synack[ETH_HDR_LEN + IPV4_HDR_LEN..]);
+    if __with_tcb(id, |t| (t.state, t.fin_sent)).unwrap_or((TcpState::Closed, false))
+        != (TcpState::FinWait1, true)
+    {
+        return TestResult::Fail("recorded shutdown did not queue FIN at establishment");
+    }
+    if !timer_drain_captured()
+        .iter()
+        .any(|f| frame_flags(f) & FLAG_FIN != 0)
+    {
+        return TestResult::Fail("no FIN on the wire after establishment");
+    }
+    let _ = close(id);
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/timer", smoke_shutdown_syn_sent_queues_fin);
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Smoke 18 — TIME-WAIT 2*MSL expiry removes TCB

@@ -81,6 +81,13 @@ pub(super) fn trace_fork_affinity(parent: u64, allowed: narf_scheduler::CpuSet, 
     }
 }
 
+/// The parent's user FP/SIMD image from its trap frame, where the frame
+/// holds one (AArch64), for the fork/clone child to start with.
+pub(crate) fn parent_user_fp(ctx: &dyn TrapContext) -> Option<crate::syscall::UserFpBytes> {
+    let mut fp: crate::syscall::UserFpBytes = [0; 528];
+    ctx.user_fp_state(&mut fp).then_some(fp)
+}
+
 pub(crate) fn sys_fork(ctx: &mut dyn TrapContext) {
     do_fork(ctx, false);
 }
@@ -185,6 +192,22 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     let child_as = alloc::sync::Arc::new(child_as);
     narf_memory::ksm::fork(&parent_as, &child_as);
     narf_memory::as_origin::note_arc(&child_as);
+    // `timens_on_fork`: the child goes into the time namespace its parent has
+    // for its children, and its copy of the memory gets that one's clock page.
+    // A vfork child would share the memory, so it stays where its parent is.
+    #[cfg(feature = "container")]
+    let child_time_ns = {
+        const CLONE_VM: u64 = 0x0000_0100;
+        let flags = if vfork { CLONE_VM } else { 0 };
+        let parent = current_task_id();
+        match crate::time_ns::prepare_child(parent, flags, None, 0, &child_as) {
+            Ok(slots) => slots,
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        }
+    };
 
     // Snapshot the parent's trap frame BEFORE we set the parent's
     // own return value below. The snapshot captures the syscall-
@@ -361,6 +384,7 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
         Some(state) => crate::user_task::prepare_user_process_resume(
             proc,
             state,
+            parent_user_fp(ctx),
             child_spec,
         ),
         // Fallback if save_user_state didn't fire (test contexts
@@ -379,7 +403,9 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     // Record the explicit ProcessId ↔ TaskId binding.  Must happen
     // before any code that crosses the ID-space boundary.
     register_pid_task_mapping(child_pid.raw(), child_tid.raw());
+    crate::keyring::settle(parent_pid);
     cred_fork(parent_pid, child_tid.raw());
+    crate::keyring::fork(child_tid.raw(), false);
     // comm, exe, image mappings, argv, environ and auxv: the same identity
     // the clone path inherits. A fork(2) child (musl issues SYS_fork) used to
     // read an empty /proc/self/{comm,exe,cmdline,environ,auxv}.
@@ -421,6 +447,9 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
         let parent_task = current_task_id();
         // UTS / NET / IPC namespaces share the parent's Arc.
         crate::namespaces::inherit_into_child(parent_task, child_tid.raw());
+        if let Some(slots) = child_time_ns {
+            crate::time_ns::install(child_tid.raw(), slots);
+        }
     }
     // A forked child joins its parent's cgroup. cgroup membership is keyed by
     // ProcessId (per-process in v2), so the parent must be looked up by its
@@ -439,9 +468,12 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
             child_pid.raw(),
         );
     }
-    // Inherit the parent's cgroup-namespace root (if any).
+    // Inherit the parent's cgroup namespace, kept by ProcessId as well.
     #[cfg(all(feature = "cgroup", feature = "container"))]
-    narf_filesystem::cgroupfs::fork_inherit_ns(parent_pid, child_pid.raw());
+    narf_filesystem::cgroupfs::fork_inherit_ns(
+        task_to_pid_raw(parent_pid).unwrap_or(parent_pid),
+        child_pid.raw(),
+    );
     crate::perf_event::on_fork(
         task_to_pid_raw(parent_pid).unwrap_or(parent_pid),
         child_pid.raw(),
@@ -480,6 +512,9 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     if pid_plan.is_closed() {
         raise_group_signal(child_tid.raw(), 9, GroupSigInfo::Kernel);
     }
+    // A child forked into a frozen cgroup starts frozen.
+    #[cfg(feature = "cgroup")]
+    cgroup_post_fork(child_tid.raw(), child_pid.raw(), child_pid.raw());
     // All child-visible state is now installed, so it is safe for the child
     // to execute on another CPU.
     pending_child.spawn();

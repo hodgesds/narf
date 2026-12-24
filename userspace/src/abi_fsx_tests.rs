@@ -1910,11 +1910,150 @@ fn smoke_abi_fsx_exec_file_capabilities() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx_exec_file_capabilities);
 
+/// File capabilities side-tabled while the path had no xattr store
+/// survive the path gaining one (overlay copy-up onto a store-backed
+/// upper): the upper's store answers ENODATA, and both `getxattr` and
+/// the exec grant must fall back to the side table instead of reporting
+/// no caps. The seeded value is a HIGH-word capability (`CAP_SYSLOG`,
+/// bit 34) — the low-word `CAP_NET_RAW` case above never exercised the
+/// second permitted word. Removing the attribute then removes the side
+/// entry (no resurrection), and a later real-store set clears a stale
+/// side entry rather than leaving it to resurface.
+fn smoke_abi_fsx_exec_file_caps_side_table_fallback() -> TestResult {
+    const CALLER: u32 = 1711;
+    const CAP_SYSLOG: u64 = 1 << 34;
+    with_memfs(
+        "/abi-fcaps-side",
+        "abi-fcaps-side",
+        &[("prog", b"\x7fELF")],
+        || {
+            let task = crate::handlers::current_task_id();
+            let path = "/abi-fcaps-side/prog";
+            let cpath = b"/abi-fcaps-side/prog\0";
+            let name = b"security.capability\0";
+            // VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE, permitted high
+            // word = CAP_SYSLOG (bit 34 - 32 = 2 of the second word).
+            let mut value = [0u8; 20];
+            value[0..4].copy_from_slice(&0x0200_0001u32.to_le_bytes());
+            value[12..16].copy_from_slice(&((CAP_SYSLOG >> 32) as u32).to_le_bytes());
+            match stage_root_owned(cpath, 0o755) {
+                Ok(()) => {}
+                Err(e) => return Err(e),
+            }
+            // The MemFs file has a real xattr store holding nothing: this
+            // is the post-copy-up state, the value only in the side table.
+            crate::handlers::__test_xattr_side_seed(path, "security.capability", &value);
+            // getxattr falls back instead of answering ENODATA.
+            let mut buf = [0u8; 20];
+            let got = call(
+                Syscall::Getxattr.raw(),
+                SyscallArgs {
+                    arg0: cpath.as_ptr() as u64,
+                    arg1: name.as_ptr() as u64,
+                    arg2: buf.as_mut_ptr() as u64,
+                    arg3: buf.len() as u64,
+                    ..Default::default()
+                },
+            );
+            if got != Some(value.len() as i64) || buf != value {
+                return Err("getxattr did not fall back to the side-tabled capability");
+            }
+            // The exec grant falls back too, high word intact.
+            match drop_to(CALLER, CALLER) {
+                Ok(()) => {}
+                Err(e) => return Err(e),
+            }
+            let secure = crate::handlers::__test_exec_credentials_result(task, path);
+            let permitted = crate::handlers::__test_caps_permitted(task);
+            creds_reset();
+            match secure {
+                Ok(true) => {}
+                Ok(false) => return Err("an exec gaining side-tabled caps was not AT_SECURE"),
+                Err(_) => return Err("an exec with side-tabled file caps failed"),
+            }
+            if permitted != CAP_SYSLOG {
+                return Err("the exec did not grant the side-tabled high-word capability");
+            }
+            // removexattr: the real store answers ENODATA, so the remove
+            // must land on the side entry — and afterwards the value is
+            // gone, not resurrected by the fallback.
+            let removed = call(
+                Syscall::Removexattr.raw(),
+                a1(cpath.as_ptr() as u64, name.as_ptr() as u64),
+            );
+            if removed != Some(0) {
+                return Err("removing a side-tabled capability failed");
+            }
+            let got = call(
+                Syscall::Getxattr.raw(),
+                SyscallArgs {
+                    arg0: cpath.as_ptr() as u64,
+                    arg1: name.as_ptr() as u64,
+                    arg2: buf.as_mut_ptr() as u64,
+                    arg3: buf.len() as u64,
+                    ..Default::default()
+                },
+            );
+            if got != Some(ENODATA) {
+                return Err("a removed side-tabled capability resurrected on getxattr");
+            }
+            // A real-store set clears a stale side entry: seed the side
+            // table again, set a (zero) value into the real store, remove
+            // it, and the side value must not come back.
+            crate::handlers::__test_xattr_side_seed(path, "security.capability", &value);
+            let mut zero = [0u8; 20];
+            zero[0..4].copy_from_slice(&0x0200_0001u32.to_le_bytes());
+            let set = call(
+                Syscall::Setxattr.raw(),
+                SyscallArgs {
+                    arg0: cpath.as_ptr() as u64,
+                    arg1: name.as_ptr() as u64,
+                    arg2: zero.as_ptr() as u64,
+                    arg3: zero.len() as u64,
+                    arg4: 0,
+                    ..Default::default()
+                },
+            );
+            if set != Some(0) {
+                return Err("setting security.capability in the real store failed");
+            }
+            let removed = call(
+                Syscall::Removexattr.raw(),
+                a1(cpath.as_ptr() as u64, name.as_ptr() as u64),
+            );
+            if removed != Some(0) {
+                return Err("removing the real-store capability failed");
+            }
+            let got = call(
+                Syscall::Getxattr.raw(),
+                SyscallArgs {
+                    arg0: cpath.as_ptr() as u64,
+                    arg1: name.as_ptr() as u64,
+                    arg2: buf.as_mut_ptr() as u64,
+                    arg3: buf.len() as u64,
+                    ..Default::default()
+                },
+            );
+            if got != Some(ENODATA) {
+                return Err("a stale side entry resurfaced after a real-store set/remove");
+            }
+            Ok(())
+        },
+    )
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fsx_exec_file_caps_side_table_fallback
+);
+
 /// A traced task gains nothing from a set-user-ID binary unless its tracer
-/// holds CAP_SYS_PTRACE (`cap_bprm_creds_from_file`'s
+/// held CAP_SYS_PTRACE (`cap_bprm_creds_from_file`'s
 /// `!ptracer_capable(current, new->user_ns)` downgrade: without CAP_SETUID
 /// the euid falls back to the real uid). Otherwise an unprivileged
 /// debugger would own a root process the moment it exec'd `su`.
+///
+/// That is asked of `ptracer_cred`, the credential from when the tracer
+/// attached, whatever it has become since.
 ///
 /// The downgraded exec is still `secureexec`: `id_changed` is computed
 /// before the downgrade and never recomputed.
@@ -1926,16 +2065,30 @@ fn smoke_abi_fsx_setuid_exec_under_unprivileged_tracer() -> TestResult {
         let task = crate::handlers::current_task_id();
         let path = "/abi-traced/prog";
         let cpath = b"/abi-traced/prog\0";
-        for (tracer_caps, want_euid, msg) in [
+        for (at_attach, at_exec, want_euid, msg) in [
             (
+                0u64,
                 0u64,
                 CALLER,
                 "a tracer without CAP_SYS_PTRACE let a set-user-ID exec raise euid",
             ),
             (
-                !0u64,
+                !0,
+                !0,
                 OWNER,
                 "a CAP_SYS_PTRACE tracer suppressed a set-user-ID transition",
+            ),
+            (
+                0,
+                !0,
+                CALLER,
+                "a tracer that got CAP_SYS_PTRACE after it attached let a set-user-ID exec raise euid",
+            ),
+            (
+                !0,
+                0,
+                OWNER,
+                "a tracer that attached with CAP_SYS_PTRACE suppressed a set-user-ID transition",
             ),
         ] {
             creds_reset();
@@ -1949,8 +2102,9 @@ fn smoke_abi_fsx_setuid_exec_under_unprivileged_tracer() -> TestResult {
                 return Err("staging the set-user-ID binary failed");
             }
             drop_to(CALLER, CALLER)?;
-            crate::handlers::__test_set_caps(TRACER, tracer_caps, tracer_caps);
+            crate::handlers::__test_set_caps(TRACER, at_attach, at_attach);
             crate::ptrace::__test_set_tracer(task, Some(TRACER));
+            crate::handlers::__test_set_caps(TRACER, at_exec, at_exec);
             let secure = crate::handlers::__test_exec_credentials(task, path);
             crate::ptrace::__test_set_tracer(task, None);
             let (_, euid, _) = current_resuid()?;
@@ -2164,6 +2318,76 @@ fn smoke_abi_fsx_mknod_device_requires_cap_mknod() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx_mknod_device_requires_cap_mknod);
 
+/// `filename_create`: a name that exists is -EEXIST to mknod, whatever is
+/// there and whoever asks — an empty regular file too, which stays as it is.
+/// A new name goes on working.
+fn smoke_abi_fsx_mknod_never_replaces_a_name() -> TestResult {
+    const S_IFMT: u32 = 0o170000;
+    const S_IFREG: u32 = 0o100000;
+    const S_IFIFO: u64 = 0o010000;
+    const S_IFCHR: u64 = 0o020000;
+    const S_IFBLK: u64 = 0o060000;
+    with_memfs(
+        "/abi-mknod-excl",
+        "abi-mknod-excl",
+        &[("empty", b"")],
+        || {
+            let dir = b"/abi-mknod-excl\0";
+            let empty = b"/abi-mknod-excl/empty\0";
+            let fifo = b"/abi-mknod-excl/fifo\0";
+            let mknod = |path: &[u8], mode: u64, dev: u64| {
+                call(
+                    Syscall::Mknodat.raw(),
+                    a3(AT_FDCWD, path.as_ptr() as u64, mode | 0o600, dev),
+                )
+            };
+            let inode = |path: &[u8]| -> Option<(u64, u32)> {
+                let mut sb = [0u8; 144];
+                if call_stat(path.as_ptr() as u64, sb.as_mut_ptr() as u64) != Some(0) {
+                    return None;
+                }
+                // `st_ino` is at offset 8 on both architectures.
+                let ino = u64::from_ne_bytes(sb[8..16].try_into().ok()?);
+                Some((ino, stat_mode(&sb)))
+            };
+            if call_chmod(dir.as_ptr() as u64, 0o1777) != Some(0) {
+                return Err("chmod 01777 of the test directory failed");
+            }
+            let before = inode(empty).ok_or("stat of the seeded file failed")?;
+            if before.1 & S_IFMT != S_IFREG {
+                return Err("the seeded file is not a regular file");
+            }
+            for (mode, dev) in [(S_IFIFO, 0), (S_IFCHR, 0x0103), (S_IFBLK, 0x0700)] {
+                if mknod(empty, mode, dev) != Some(EEXIST) {
+                    return Err("mknod on an empty file must be -EEXIST");
+                }
+            }
+            if call(Syscall::Setresuid.raw(), a2(1000, 1000, 1000)) != Some(0) {
+                crate::handlers::__test_uidgid_reset();
+                return Err("setresuid(1000) setup failed");
+            }
+            let over = mknod(empty, S_IFIFO, 0);
+            let made = mknod(fifo, S_IFIFO, 0);
+            let again = mknod(fifo, S_IFIFO, 0);
+            crate::handlers::__test_uidgid_reset();
+            if over != Some(EEXIST) {
+                return Err("mkfifo on another user's empty file must be -EEXIST");
+            }
+            if inode(empty) != Some(before) {
+                return Err("a refused mknod changed what was there");
+            }
+            if made != Some(0) {
+                return Err("mkfifo of a new name failed");
+            }
+            if again != Some(EEXIST) {
+                return Err("mkfifo on an existing FIFO must be -EEXIST");
+            }
+            Ok(())
+        },
+    )
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_mknod_never_replaces_a_name);
+
 /// A setgid directory cannot be used to manufacture a set-group-ID binary.
 ///
 /// `vfs_prepare_mode` -> `fs/inode.c::mode_strip_sgid`:
@@ -2269,6 +2493,85 @@ kernel_test_in!(
     "syscall_abi",
     smoke_abi_fsx_setgid_dir_cannot_manufacture_setgid_binary
 );
+
+/// `setattr_prepare`: "Also check the setgid bit!"
+///
+/// ```text
+/// if (!in_group_or_capable(idmap, inode, vfsgid))
+///         attr->ia_mode &= ~S_ISGID;
+/// ```
+///
+/// An owner outside the file's group gets every bit it asks for but that one,
+/// by path, by descriptor and on a directory, and the chmod succeeds. A member
+/// of the group, and a holder of CAP_FSETID, get it too.
+fn smoke_abi_fsx_chmod_setgid_needs_the_group() -> TestResult {
+    const GROUP: u64 = 7700;
+    with_memfs(
+        "/abi-chmod-sgid",
+        "abi-chmod-sgid",
+        &[("other", b"x"), ("own", b"x")],
+        || {
+            let other = b"/abi-chmod-sgid/other\0";
+            let own = b"/abi-chmod-sgid/own\0";
+            let dir = b"/abi-chmod-sgid/dir\0";
+            let mode_of = |path: &[u8]| -> Option<u32> {
+                let mut sb = [0u8; 144];
+                if call_stat(path.as_ptr() as u64, sb.as_mut_ptr() as u64) != Some(0) {
+                    return None;
+                }
+                Some(stat_mode(&sb) & 0o7777)
+            };
+            if call_mkdir(dir.as_ptr() as u64, 0o755) != Some(0) {
+                return Err("mkdir failed");
+            }
+            // The caller below keeps group 0, so it is in the group of `own`
+            // alone.
+            for (path, gid) in [(&other[..], GROUP), (&dir[..], GROUP), (&own[..], 0)] {
+                if call_chown(path.as_ptr() as u64, 1000, gid) != Some(0) {
+                    return Err("chown setup failed");
+                }
+            }
+            if call(Syscall::Setresuid.raw(), a2(1000, 1000, 1000)) != Some(0) {
+                crate::handlers::__test_uidgid_reset();
+                return Err("setresuid(1000) setup failed");
+            }
+            let by_path = call_chmod(other.as_ptr() as u64, 0o2755);
+            let path_mode = mode_of(other);
+            let by_fd = open_memfs_fd(other).map(|fd| {
+                let ret = call(Syscall::Fchmod.raw(), a1(u64::from(fd), 0o6711));
+                let _ = call(Syscall::Close.raw(), a0(u64::from(fd)));
+                ret
+            });
+            let fd_mode = mode_of(other);
+            let on_dir = call_chmod(dir.as_ptr() as u64, 0o3770);
+            let dir_mode = mode_of(dir);
+            let member = call_chmod(own.as_ptr() as u64, 0o2755);
+            let member_mode = mode_of(own);
+            crate::handlers::__test_uidgid_reset();
+            crate::handlers::__test_caps_reset();
+
+            if by_path != Some(0) || by_fd != Ok(Some(0)) || on_dir != Some(0) {
+                return Err("a chmod by the owner must succeed whatever it asks for");
+            }
+            if path_mode != Some(0o755) || dir_mode != Some(0o1770) {
+                return Err("chmod gave the setgid bit to an owner outside the group");
+            }
+            if fd_mode != Some(0o4711) {
+                return Err("fchmod gave the setgid bit to an owner outside the group");
+            }
+            if member != Some(0) || member_mode != Some(0o2755) {
+                return Err("chmod kept the setgid bit from a member of the group");
+            }
+            if call_chmod(other.as_ptr() as u64, 0o2755) != Some(0)
+                || mode_of(other) != Some(0o2755)
+            {
+                return Err("chmod kept the setgid bit from a CAP_FSETID holder");
+            }
+            Ok(())
+        },
+    )
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_chmod_setgid_needs_the_group);
 
 /// `chattr +i` — an immutable file refuses every change, including by
 /// root.
@@ -3252,7 +3555,7 @@ fn smoke_abi_fsx_mount_accepted_flags_pos() -> TestResult {
             return Err("mount with the accepted MNT_* option bits must return 0");
         }
         // Propagation-only: source, fstype and data are ignored and nothing
-        // is mounted. NARF models every mount as private, so this is 0.
+        // is mounted. The mount made above is private, and stays so.
         let prop = SyscallArgs {
             arg0: 0,
             arg1: c"/abi-mnt-flags".as_ptr() as u64,
@@ -3471,6 +3774,677 @@ kernel_test_in!(
     "syscall_abi",
     smoke_abi_fsx_mount_fuse_publishes_without_init_reply
 );
+
+/// Mount a fresh `/dev/fuse` connection at `target` (NUL-terminated) with
+/// `options` after `fd=`. Nobody answers its requests.
+fn mount_fuse(target: &[u8], options: &str) -> Option<i64> {
+    let dev = narf_filesystem::fuse_conn::DevFuse::open_new();
+    mount_fuse_on(dev, target, options)
+}
+
+/// [`mount_fuse`] on the connection of `dev`.
+fn mount_fuse_on(
+    dev: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    target: &[u8],
+    options: &str,
+) -> Option<i64> {
+    let fd = crate::fd::install(
+        FAKE_TASK,
+        crate::fd::FdEntry {
+            ops: dev,
+            offset: 0,
+            flags: 0,
+            status_flags: 0,
+        },
+    )?;
+    let data = alloc::format!("fd={fd}{options}\0");
+    call(
+        Syscall::Mount.raw(),
+        SyscallArgs {
+            arg0: c"/dev/fuse".as_ptr() as u64,
+            arg1: target.as_ptr() as u64,
+            arg2: c"fuse".as_ptr() as u64,
+            arg3: 0,
+            arg4: data.as_ptr() as u64,
+            ..Default::default()
+        },
+    )
+}
+
+/// `fuse_fill_super` needs all of `fd`, `rootmode`, `user_id` and `group_id`,
+/// and `fuse_parse_param` a value that parses.
+fn smoke_abi_fsx_mount_fuse_mandatory_options() -> TestResult {
+    with_setup(|| {
+        for options in [
+            "",
+            ",user_id=0,group_id=0",
+            ",rootmode=40000,group_id=0",
+            ",rootmode=40000,user_id=0",
+            ",rootmode=40000,user_id=me,group_id=0",
+            ",rootmode=49000,user_id=0,group_id=0",
+            ",rootmode=40000,user_id=0,group_id=0,allow_other=1",
+        ] {
+            if mount_fuse(b"/abi-fuse-options\0", options) != Some(EINVAL) {
+                return Err("a fuse mount with an option missing or malformed is not EINVAL");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_mount_fuse_mandatory_options);
+
+/// stat(2) and an `O_RDONLY` open of the directory `path`.
+fn fuse_root_calls(path: &[u8]) -> [Option<i64>; 2] {
+    let mut sb = [0u8; 256];
+    let stat = call_stat(path.as_ptr() as u64, sb.as_mut_ptr() as u64);
+    let open = call_open(path.as_ptr() as u64, 0).map(|fd| {
+        if fd >= 0 {
+            let _ = call(Syscall::Close.raw(), a0(fd as u64));
+        }
+        fd.min(0)
+    });
+    [stat, open]
+}
+
+/// `fuse_allow_current_process`: without `allow_other` nobody but the mounting
+/// user gets into the filesystem, and root is no exception. The daemon behind
+/// the mount answers nothing, so a refused call that asked it would hang.
+fn smoke_abi_fsx_fuse_without_allow_other_is_the_mounters() -> TestResult {
+    const O_CREAT_WRONLY: u64 = 0o101;
+    const O_PATH: u64 = 0o10_000_000;
+    let refused_everywhere = |root: &[u8], child: &[u8]| -> Result<(), &'static str> {
+        if fuse_root_calls(root) != [Some(EACCES); 2] {
+            return Err("stat or open of the mount's root by a stranger is not EACCES");
+        }
+        let (root, child) = (root.as_ptr() as u64, child.as_ptr() as u64);
+        let mut sb = [0u8; 256];
+        for (result, why) in [
+            (
+                call_stat(child, sb.as_mut_ptr() as u64),
+                "stat of a name in the mount by a stranger is not EACCES",
+            ),
+            (
+                call_open(child, 0),
+                "open of a name in the mount by a stranger is not EACCES",
+            ),
+            (
+                call_open(child, O_CREAT_WRONLY),
+                "creating a file in the mount by a stranger is not EACCES",
+            ),
+            (
+                call_access(root, 0),
+                "access(F_OK) on the mount's root by a stranger is not EACCES",
+            ),
+            (
+                call_chmod(root, 0o777),
+                "chmod of the mount's root by a stranger is not EACCES",
+            ),
+            (
+                call_mkdir(child, 0o755),
+                "mkdir in the mount by a stranger is not EACCES",
+            ),
+            (
+                call_unlink(child),
+                "unlink in the mount by a stranger is not EACCES",
+            ),
+            (
+                call(Syscall::Chdir.raw(), a0(root)),
+                "chdir into the mount by a stranger is not EACCES",
+            ),
+        ] {
+            if result != Some(EACCES) {
+                return Err(why);
+            }
+        }
+        Ok(())
+    };
+    with_setup(|| {
+        let root = b"/abi-fuse-owner\0";
+        let child = b"/abi-fuse-owner/file\0";
+        if mount_fuse(root, ",rootmode=40000,user_id=1000,group_id=1000") != Some(0) {
+            return Err("could not mount the fuse filesystem");
+        }
+        let outcome = (|| {
+            // Root, with every capability.
+            refused_everywhere(root, child)?;
+
+            // `fuse_statfs` succeeds, with nothing but the magic number.
+            let mut statfs = [0u64; 32];
+            let args = a1(root.as_ptr() as u64, statfs.as_mut_ptr() as u64);
+            if call(Syscall::Statfs.raw(), args) != Some(0) || statfs[0] != 0x6573_5546 {
+                return Err("statfs by a stranger does not give FUSE_SUPER_MAGIC");
+            }
+
+            // An `O_PATH` open asks no permission of the inode, but
+            // `fuse_getattr` does.
+            let fd = match call_open(root.as_ptr() as u64, O_PATH) {
+                Some(fd) if fd >= 0 => fd as u64,
+                _ => return Err("an O_PATH open of the mount's root failed"),
+            };
+            let mut sb = [0u8; 256];
+            let fstat = call(Syscall::Fstat.raw(), a1(fd, sb.as_mut_ptr() as u64));
+            let _ = call(Syscall::Close.raw(), a0(fd));
+            if fstat != Some(EACCES) {
+                return Err("fstat of the mount's root by a stranger is not EACCES");
+            }
+
+            // Another user, and one with the mounter's effective ids alone.
+            crate::handlers::__test_set_all_ids(FAKE_TASK, 2000, 2000);
+            refused_everywhere(root, child)?;
+            crate::handlers::__test_uidgid_reset();
+            crate::handlers::__test_set_fsids(FAKE_TASK, 1000, 1000);
+            refused_everywhere(root, child)?;
+
+            crate::handlers::__test_set_all_ids(FAKE_TASK, 1000, 1000);
+            if fuse_root_calls(root) != [Some(0); 2] {
+                return Err("the mounting user cannot use the mount");
+            }
+            Ok(())
+        })();
+        crate::handlers::__test_uidgid_reset();
+        let umount = call(Syscall::Umount2.raw(), a1(root.as_ptr() as u64, 0));
+        outcome?;
+        if umount != Some(0) {
+            return Err("root could not unmount another user's fuse filesystem");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fsx_fuse_without_allow_other_is_the_mounters
+);
+
+/// Look `name` up in `dir` of the filesystem behind `conn`, whose server says
+/// that it is a regular file of uid 1000 with the mode `perms`.
+fn fuse_lookup(
+    conn: &narf_filesystem::fuse_conn::FuseConnection,
+    dir: &dyn narf_filesystem::DirOps,
+    name: &str,
+    perms: u32,
+) -> Option<alloc::sync::Arc<dyn narf_filesystem::FileOps>> {
+    use core::task::{Context, Poll, Waker};
+    use narf_filesystem::fuse::{
+        pod_as_bytes, pod_from_bytes, FuseAttr, FuseEntryOut, FuseInHeader, FuseOutHeader, S_IFREG,
+    };
+
+    const FUSE_LOOKUP: u32 = 1;
+    let mut lookup = dir.lookup_async(name);
+    let mut cx = Context::from_waker(Waker::noop());
+    if core::future::Future::poll(lookup.as_mut(), &mut cx).is_ready() {
+        return None;
+    }
+    let unique = loop {
+        let header: FuseInHeader = pod_from_bytes(&conn.dequeue_request()?)?;
+        if header.opcode == FUSE_LOOKUP {
+            break header.unique;
+        }
+    };
+    let entry = pod_as_bytes(&FuseEntryOut {
+        nodeid: 2,
+        attr: FuseAttr {
+            ino: 2,
+            mode: S_IFREG | perms,
+            nlink: 1,
+            uid: 1000,
+            gid: 1000,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut reply = pod_as_bytes(&FuseOutHeader {
+        len: (core::mem::size_of::<FuseOutHeader>() + entry.len()) as u32,
+        error: 0,
+        unique,
+    });
+    reply.extend_from_slice(&entry);
+    conn.complete_reply(&reply).ok()?;
+    match core::future::Future::poll(lookup.as_mut(), &mut cx) {
+        Poll::Ready(file) => file.ok(),
+        Poll::Pending => None,
+    }
+}
+
+/// Without `default_permissions` the server decides what the mounting user may
+/// do (`fuse_permission`), whatever the mode. A refused caller gets nothing
+/// from an inherited descriptor either.
+fn smoke_abi_fsx_fuse_server_decides_for_the_mounter() -> TestResult {
+    use narf_filesystem::fuse::{pod_from_bytes, FuseInHeader};
+    use narf_filesystem::fuse_conn::{DevFuse, FuseConnection};
+
+    const FUSE_INIT: u32 = 26;
+    const O_PATH: u64 = 0o10_000_000;
+    const AT_FDCWD: u64 = -100i64 as u64;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    const STATX_ALL: u32 = 0xfff;
+    const STATX_MODE: u64 = 2;
+    const FS_IOC_GETFLAGS: u64 = 0x8008_6601;
+    const FS_IOC_SETFLAGS: u64 = 0x4008_6602;
+
+    // Root, with a descriptor that the mounting user opened.
+    fn refused_by_descriptor(root: &[u8], fd: u64) -> Result<(), &'static str> {
+        let name = c"user.narf".as_ptr() as u64;
+        let value = [1u8; 1];
+        let mut flags = [0u8; 4];
+        let flags = flags.as_mut_ptr() as u64;
+        let mut stx = [0u8; 256];
+        let empty = c"".as_ptr() as u64;
+        for (result, why) in [
+            (
+                call(
+                    Syscall::Fsetxattr.raw(),
+                    a4(fd, name, value.as_ptr() as u64, 1, 0),
+                ),
+                "fsetxattr by a stranger is not EACCES",
+            ),
+            (
+                call(Syscall::Fgetxattr.raw(), a3(fd, name, 0, 0)),
+                "fgetxattr by a stranger is not EACCES",
+            ),
+            (
+                call(Syscall::Fremovexattr.raw(), a1(fd, name)),
+                "fremovexattr by a stranger is not EACCES",
+            ),
+            (
+                call(Syscall::Flistxattr.raw(), a2(fd, 0, 0)),
+                "flistxattr by a stranger is not EACCES",
+            ),
+            (
+                call(Syscall::Ioctl.raw(), a2(fd, FS_IOC_GETFLAGS, flags)),
+                "FS_IOC_GETFLAGS by a stranger is not EACCES",
+            ),
+            (
+                call(Syscall::Ioctl.raw(), a2(fd, FS_IOC_SETFLAGS, flags)),
+                "FS_IOC_SETFLAGS by a stranger is not EACCES",
+            ),
+            (
+                call(
+                    Syscall::Statx.raw(),
+                    a4(
+                        fd,
+                        empty,
+                        AT_EMPTY_PATH,
+                        STATX_MODE,
+                        stx.as_mut_ptr() as u64,
+                    ),
+                ),
+                "statx for the mode by a stranger is not EACCES",
+            ),
+        ] {
+            if result != Some(EACCES) {
+                return Err(why);
+            }
+        }
+        // `fuse_getattr` lets a statx that asks for nothing through.
+        for (dirfd, path, flags) in [
+            (fd, empty, AT_EMPTY_PATH),
+            (AT_FDCWD, root.as_ptr() as u64, 0),
+        ] {
+            stx.fill(0xff);
+            let args = a4(dirfd, path, flags, 0, stx.as_mut_ptr() as u64);
+            if call(Syscall::Statx.raw(), args) != Some(0) {
+                return Err("statx with an empty mask by a stranger failed");
+            }
+            let mask = u32::from_ne_bytes([stx[0], stx[1], stx[2], stx[3]]);
+            // `stx_mode` and `stx_ino`.
+            if mask & STATX_ALL != 0 || stx[28..30] != [0; 2] || stx[32..40] != [0; 8] {
+                return Err("statx with an empty mask told a stranger about the inode");
+            }
+        }
+        // `nd_jump_link` and an `O_PATH` open ask no permission.
+        let link = alloc::format!("/proc/self/fd/{fd}\0");
+        match call_open(link.as_ptr() as u64, O_PATH) {
+            Some(again) if again >= 0 => {
+                let _ = call(Syscall::Close.raw(), a0(again as u64));
+            }
+            _ => return Err("an O_PATH open of an inherited descriptor's link failed"),
+        }
+        if call_open(link.as_ptr() as u64, 0) != Some(EACCES) {
+            return Err("reopening an inherited descriptor by a stranger is not EACCES");
+        }
+        let bound = crate::handlers::create_unix_socket_node("/abi-fuse-mine/sock", true);
+        if bound.err() != Some(-EACCES) {
+            return Err("binding a socket in the mount by a stranger is not EACCES");
+        }
+        Ok(())
+    }
+
+    fn run(root: &[u8], conn: &FuseConnection) -> Result<(), &'static str> {
+        let (shown, dir) =
+            crate::handlers::current_resolve_absolute("/abi-fuse-mine", |fs, root, _| {
+                (fs.show_options(), root.directory())
+            })
+            .ok_or("the fuse filesystem is not mounted")?;
+        let dir = dir.ok_or("the fuse filesystem has no root directory")?;
+        if shown != ",user_id=1000,group_id=1000,max_read=131072" {
+            return Err("the mount options are not fuse_show_options'");
+        }
+
+        let ops = fuse_lookup(conn, &*dir, "file", 0o644).ok_or("could not look a file up")?;
+        let fd = crate::fd::install(
+            FAKE_TASK,
+            crate::fd::FdEntry {
+                ops,
+                offset: 0,
+                flags: 0,
+                status_flags: 0,
+            },
+        )
+        .ok_or("could not install the file")?;
+        crate::mqueue::register_fd_path(FAKE_TASK, fd, "/abi-fuse-mine/file", None);
+        refused_by_descriptor(root, u64::from(fd))?;
+        while let Some(request) = conn.dequeue_request() {
+            let header: FuseInHeader =
+                pod_from_bytes(&request).ok_or("the server got a malformed request")?;
+            // The mount's own FUSE_INIT is sent in the background.
+            if header.opcode != FUSE_INIT {
+                return Err("a refused call reached the server");
+            }
+        }
+
+        // The mounting user, without a capability. The root is root's, with
+        // mode 0755, as far as the VFS knows.
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        crate::handlers::__test_set_all_ids(FAKE_TASK, 1000, 1000);
+        if crate::handlers::may_create_in(&*dir, FAKE_TASK).is_err()
+            || crate::handlers::may_delete_in(&*dir, 2000, 2000, FAKE_TASK).is_err()
+        {
+            return Err("the mounting user may not change the mount's root");
+        }
+        // With the server gone, a call that gets as far as asking it is
+        // ENOTCONN.
+        conn.disconnect();
+        let child = c"/abi-fuse-mine/new".as_ptr() as u64;
+        let root = root.as_ptr() as u64;
+        for (result, why) in [
+            (
+                call_mkdir(child, 0o755),
+                "mkdir by the mounting user did not get to the server",
+            ),
+            (
+                call_access(root, 2),
+                "access(W_OK) by the mounting user did not get to the server",
+            ),
+            (
+                call(Syscall::Chdir.raw(), a0(root)),
+                "chdir by the mounting user did not get to the server",
+            ),
+            (
+                call_chmod(root, 0o700),
+                "chmod by the mounting user did not get to the server",
+            ),
+        ] {
+            if result != Some(ENOTCONN) {
+                return Err(why);
+            }
+        }
+        crate::handlers::__test_uidgid_reset();
+        if call_mkdir(child, 0o755) != Some(EACCES) {
+            return Err("mkdir by a stranger is not EACCES once the server is gone");
+        }
+        Ok(())
+    }
+
+    with_setup(|| {
+        let root = b"/abi-fuse-mine\0";
+        let dev = DevFuse::open_new();
+        let conn = DevFuse::connection_of(&dev).ok_or("/dev/fuse has no connection")?;
+        let options = ",rootmode=40000,user_id=1000,group_id=1000,max_read=131072";
+        if mount_fuse_on(dev, root, options) != Some(0) {
+            return Err("could not mount the fuse filesystem");
+        }
+        let outcome = run(root, &conn);
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_set_caps(FAKE_TASK, u64::MAX, u64::MAX);
+        let _ = call(Syscall::Umount2.raw(), a1(root.as_ptr() as u64, 0));
+        outcome
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fsx_fuse_server_decides_for_the_mounter
+);
+
+/// `allow_other` opens the mount to everybody in the mounter's user namespace.
+fn smoke_abi_fsx_fuse_allow_other_admits_everybody() -> TestResult {
+    with_setup(|| {
+        let root = b"/abi-fuse-other\0";
+        let options = ",rootmode=40000,user_id=1000,group_id=1000,allow_other";
+        if mount_fuse(root, options) != Some(0) {
+            return Err("could not mount the fuse filesystem with allow_other");
+        }
+        let mut outcome = Ok(());
+        for id in [0, 1000, 2000] {
+            crate::handlers::__test_set_all_ids(FAKE_TASK, id, id);
+            if fuse_root_calls(root) != [Some(0); 2] {
+                outcome = Err("a mount with allow_other refused somebody");
+            }
+        }
+        crate::handlers::__test_uidgid_reset();
+        let _ = call(Syscall::Umount2.raw(), a1(root.as_ptr() as u64, 0));
+        outcome
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fsx_fuse_allow_other_admits_everybody
+);
+
+/// Whoever `allow_other` admits, a file of the mount is opened as its mode
+/// allows, and access(2) says the same.
+fn smoke_abi_fsx_fuse_files_go_by_their_mode() -> TestResult {
+    use crate::handlers::may_open_inode;
+    use narf_filesystem::fuse::{pod_from_bytes, FuseInHeader};
+    use narf_filesystem::fuse_conn::{DevFuse, FuseConnection};
+
+    const FUSE_INIT: u32 = 26;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    const W_OK: u64 = 2;
+
+    fn run(conn: &FuseConnection) -> Result<(), &'static str> {
+        let dir = crate::handlers::current_resolve_absolute("/abi-fuse-files", |_, root, _| {
+            root.directory()
+        })
+        .flatten()
+        .ok_or("the fuse filesystem has no root directory")?;
+        let shared = fuse_lookup(conn, &*dir, "shared", 0o644).ok_or("could not look a file up")?;
+        let private =
+            fuse_lookup(conn, &*dir, "private", 0o600).ok_or("could not look a file up")?;
+
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        crate::handlers::__test_set_all_ids(FAKE_TASK, 2000, 2000);
+        if may_open_inode(FAKE_TASK, &*shared, true, false).is_err() {
+            return Err("another user may not read a file with mode 0644");
+        }
+        if may_open_inode(FAKE_TASK, &*shared, false, true) != Err(-EACCES) {
+            return Err("another user may write to a file with mode 0644");
+        }
+        if may_open_inode(FAKE_TASK, &*private, true, false) != Err(-EACCES) {
+            return Err("another user may read a file with mode 0600");
+        }
+        let fd = crate::fd::install(
+            FAKE_TASK,
+            crate::fd::FdEntry {
+                ops: alloc::sync::Arc::clone(&shared),
+                offset: 0,
+                flags: 0,
+                status_flags: 0,
+            },
+        )
+        .ok_or("could not install the file")?;
+        let empty = c"".as_ptr() as u64;
+        let args = a3(u64::from(fd), empty, W_OK, AT_EMPTY_PATH);
+        if call(Syscall::Faccessat2.raw(), args) != Some(EACCES) {
+            return Err("access(W_OK) by another user is not EACCES for a file with mode 0644");
+        }
+        while let Some(request) = conn.dequeue_request() {
+            let header: FuseInHeader =
+                pod_from_bytes(&request).ok_or("the server got a malformed request")?;
+            // The mount's own FUSE_INIT is sent in the background.
+            if header.opcode != FUSE_INIT {
+                return Err("the server was asked about what the mode forbids");
+            }
+        }
+
+        crate::handlers::__test_set_all_ids(FAKE_TASK, 1000, 1000);
+        if may_open_inode(FAKE_TASK, &*private, true, true).is_err() {
+            return Err("the owner may not open a file with mode 0600");
+        }
+        Ok(())
+    }
+
+    with_setup(|| {
+        let root = b"/abi-fuse-files\0";
+        let dev = DevFuse::open_new();
+        let conn = DevFuse::connection_of(&dev).ok_or("/dev/fuse has no connection")?;
+        let options = ",rootmode=40000,user_id=1000,group_id=1000,allow_other";
+        if mount_fuse_on(dev, root, options) != Some(0) {
+            return Err("could not mount the fuse filesystem");
+        }
+        let outcome = run(&conn);
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_set_caps(FAKE_TASK, u64::MAX, u64::MAX);
+        let _ = call(Syscall::Umount2.raw(), a1(root.as_ptr() as u64, 0));
+        outcome
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_fuse_files_go_by_their_mode);
+
+/// With `default_permissions` the VFS needs the server's word on the owner and
+/// the mode of the root. A server that is gone is ENOTCONN, and no refusal.
+fn smoke_abi_fsx_fuse_default_permissions_without_a_server() -> TestResult {
+    use narf_filesystem::fuse_conn::DevFuse;
+
+    with_setup(|| {
+        let root = b"/abi-fuse-gone\0";
+        let dev = DevFuse::open_new();
+        let conn = DevFuse::connection_of(&dev).ok_or("/dev/fuse has no connection")?;
+        let options = ",rootmode=40000,user_id=0,group_id=0,default_permissions";
+        if mount_fuse_on(dev, root, options) != Some(0) {
+            return Err("could not mount the fuse filesystem");
+        }
+        conn.disconnect();
+        let outcome = (|| {
+            if fuse_root_calls(root) != [Some(ENOTCONN); 2] {
+                return Err("stat or open of the root without a server is not ENOTCONN");
+            }
+            let child = c"/abi-fuse-gone/new".as_ptr() as u64;
+            let root = root.as_ptr() as u64;
+            for (result, why) in [
+                (
+                    call_mkdir(child, 0o755),
+                    "mkdir without a server is not ENOTCONN",
+                ),
+                (
+                    call_access(root, 2),
+                    "access(W_OK) without a server is not ENOTCONN",
+                ),
+                (
+                    call(Syscall::Chdir.raw(), a0(root)),
+                    "chdir without a server is not ENOTCONN",
+                ),
+                (
+                    call_chmod(root, 0o700),
+                    "chmod without a server is not ENOTCONN",
+                ),
+            ] {
+                if result != Some(ENOTCONN) {
+                    return Err(why);
+                }
+            }
+            Ok(())
+        })();
+        let _ = call(Syscall::Umount2.raw(), a1(root.as_ptr() as u64, 0));
+        outcome
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fsx_fuse_default_permissions_without_a_server
+);
+
+/// `fuse_backing_open` and `fuse_backing_close`: only CAP_SYS_ADMIN may use
+/// them, on a connection with passthrough, and only an open regular file on a
+/// filesystem that is not stacked too deep can be a backing.
+fn smoke_abi_fsx_fuse_backing_checks() -> TestResult {
+    use narf_filesystem::fuse_conn::DevFuse;
+    let result = with_memfs("/abi-fbk", "fbk", &[("f", b"data")], || {
+        let dev = DevFuse::open_new();
+        let conn = DevFuse::connection_of(&dev).ok_or("no FUSE connection")?;
+        let task = crate::handlers::current_task_id();
+        let entry = crate::fd::FdEntry {
+            ops: dev,
+            offset: 0,
+            flags: 0,
+            status_flags: crate::fd::O_RDWR,
+        };
+        let fuse = crate::fd::install(task, entry).ok_or("could not install a /dev/fuse fd")?;
+        let open = |path: &core::ffi::CStr, flags: u32| match call_open(
+            path.as_ptr() as u64,
+            u64::from(flags),
+        ) {
+            Some(fd) if fd >= 0 => Ok(fd as i32),
+            _ => Err("open failed"),
+        };
+        let register = |fd: i32, flags: u32| {
+            let mut map = [0u8; 16];
+            map[..4].copy_from_slice(&fd.to_ne_bytes());
+            map[4..8].copy_from_slice(&flags.to_ne_bytes());
+            let command = u64::from(DevFuse::DEV_IOC_BACKING_OPEN);
+            call(
+                Syscall::Ioctl.raw(),
+                a2(u64::from(fuse), command, map.as_ptr() as u64),
+            )
+        };
+        let unregister = |id: i64| {
+            let id = id as i32;
+            let command = u64::from(DevFuse::DEV_IOC_BACKING_CLOSE);
+            call(
+                Syscall::Ioctl.raw(),
+                a2(u64::from(fuse), command, &id as *const i32 as u64),
+            )
+        };
+
+        let file = open(c"/abi-fbk/f", 0)?;
+        let path_only = open(c"/abi-fbk/f", crate::fd::O_PATH)?;
+        let directory = open(c"/abi-fbk", 0)?;
+        if register(file, 0) != Some(EPERM) || unregister(1) != Some(EPERM) {
+            return Err("a connection without passthrough must answer EPERM");
+        }
+        conn.__test_negotiate_passthrough(1);
+        for (fd, flags, expected) in [
+            (file, 1, EINVAL),
+            (-1, 0, EBADF),
+            (path_only, 0, EBADF),
+            (directory, 0, EISDIR),
+            (fuse as i32, 0, EINVAL),
+        ] {
+            if register(fd, flags) != Some(expected) {
+                return Err("FUSE_DEV_IOC_BACKING_OPEN took what it must refuse");
+            }
+        }
+        let id = match register(file, 0) {
+            Some(id) if id > 0 => id,
+            _ => return Err("an open regular file could not be registered"),
+        };
+        if unregister(0) != Some(EINVAL) || unregister(id + 1) != Some(ENOENT) {
+            return Err("closing an id that is not registered has the wrong errno");
+        }
+        crate::handlers::__test_set_caps(task, 0, 0);
+        crate::handlers::__test_set_fsids(task, 961, 961);
+        if register(file, 0) != Some(EPERM) || unregister(id) != Some(EPERM) {
+            return Err("backing files need CAP_SYS_ADMIN");
+        }
+        crate::handlers::__test_set_caps(task, u64::MAX, u64::MAX);
+        if unregister(id) != Some(0) {
+            return Err("the registered backing could not be closed");
+        }
+        Ok(())
+    });
+    crate::handlers::__test_uidgid_reset();
+    result
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_fuse_backing_checks);
 
 // ── umount2 ───────────────────────────────────────────────────────────
 //
@@ -3806,6 +4780,70 @@ fn smoke_abi_fsx_pivot_root_same_root_busy_neg() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx_pivot_root_same_root_busy_neg);
 
+// `path_pivot_root`'s topology arms: a new_root that is not a mountpoint
+// and a put_old that is not at or underneath new_root are both -EINVAL.
+// Both used to succeed, installing a root the runtime had not assembled
+// (or parking the old root where the post-pivot detach cannot reach it).
+fn smoke_abi_fsx_pivot_root_topology_einval_neg() -> TestResult {
+    with_setup(|| {
+        const CLONE_NEWNS: u64 = 0x0002_0000;
+        crate::handlers::__test_root_dir_reset();
+        if call(Syscall::Unshare.raw(), a0(CLONE_NEWNS)) != Some(0) {
+            return Err("unshare(CLONE_NEWNS) failed");
+        }
+        let mkdir = |path: &'static [u8]| {
+            call(
+                Syscall::Mkdirat.raw(),
+                a3(AT_FDCWD, path.as_ptr() as u64, 0o755, 0),
+            ) == Some(0)
+        };
+        // A plain directory as new_root (put_old inside it, so only the
+        // mountpoint arm can refuse).
+        if !mkdir(b"/abi-pvr-plain\0") || !mkdir(b"/abi-pvr-plain/old\0") {
+            return Err("setup mkdir of the plain new root failed");
+        }
+        let plain = call(
+            Syscall::PivotRoot.raw(),
+            a2(
+                c"/abi-pvr-plain".as_ptr() as u64,
+                c"/abi-pvr-plain/old".as_ptr() as u64,
+                0,
+            ),
+        );
+        if plain != Some(EINVAL) {
+            return Err("pivot_root into a non-mountpoint must return -EINVAL");
+        }
+        // A real mount as new_root, but put_old outside it.
+        let margs = SyscallArgs {
+            arg0: c"none".as_ptr() as u64,
+            arg1: c"/abi-pvr-topo".as_ptr() as u64,
+            arg2: c"tmpfs".as_ptr() as u64,
+            ..Default::default()
+        };
+        if call(Syscall::Mount.raw(), margs) != Some(0) || !mkdir(b"/abi-pvr-outside\0") {
+            return Err("setup mount/mkdir for the put_old arm failed");
+        }
+        let outside = call(
+            Syscall::PivotRoot.raw(),
+            a2(
+                c"/abi-pvr-topo".as_ptr() as u64,
+                c"/abi-pvr-outside".as_ptr() as u64,
+                0,
+            ),
+        );
+        let root_unchanged = crate::handlers::root_dir_of(FAKE_TASK).is_none_or(|root| root == "/");
+        crate::handlers::__test_root_dir_reset();
+        if outside != Some(EINVAL) {
+            return Err("pivot_root with put_old outside new_root must return -EINVAL");
+        }
+        if !root_unchanged {
+            return Err("a refused pivot_root installed the new root anyway");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_pivot_root_topology_einval_neg);
+
 // Positive pin: the container idiom must keep working. A real directory
 // mount as new_root, with put_old inside it, still returns 0 — so the errno
 // arms above cannot be tightened into rejecting a legitimate pivot.
@@ -4017,9 +5055,27 @@ fn smoke_abi_fsx_fs_path_dual_write() -> TestResult {
         {
             return Err("the subdir pin does not render as /sub from the mount root");
         }
-        // The strings are untouched by the dual-write: still authoritative.
+        // The strings are untouched by the dual-write.
         if crate::handlers::cwd_of(FAKE_TASK) != "/abi-pin/sub" {
             return Err("the dual-write changed the string cwd");
+        }
+        // /proc/<pid>/cwd renders from the pwd pin (Refs #3177):
+        // renaming the cwd moves the link target while the string
+        // still spells the old name.
+        if call(
+            Syscall::Renameat.raw(),
+            a3(
+                AT_FDCWD,
+                c"/abi-pin/sub".as_ptr() as u64,
+                AT_FDCWD,
+                c"/abi-pin/renamed".as_ptr() as u64,
+            ),
+        ) != Some(0)
+        {
+            return Err("renaming the cwd failed");
+        }
+        if crate::handlers::proc_cwd_path(FAKE_TASK).as_deref() != Some("/abi-pin/renamed") {
+            return Err("/proc cwd did not follow the renamed pwd pin");
         }
         // chroot onto the mount root: the root pin names the same mount
         // root dentry the first chdir pinned.
@@ -4039,6 +5095,14 @@ fn smoke_abi_fsx_fs_path_dual_write() -> TestResult {
         }
         if crate::handlers::root_dir_of(FAKE_TASK).as_deref() != Some("/abi-pin") {
             return Err("the dual-write changed the string root");
+        }
+        // In the reader's (here the same task's) root frame, the
+        // root pin renders as `/` and the cwd pin below it.
+        if crate::handlers::proc_root_path(FAKE_TASK).as_deref() != Some("/") {
+            return Err("/proc root did not render the root pin as /");
+        }
+        if crate::handlers::proc_cwd_path(FAKE_TASK).as_deref() != Some("/renamed") {
+            return Err("/proc cwd did not render the pwd pin in the root frame");
         }
         // An fs_struct copy carries both pins: the child names the same
         // directory objects, then drops them on exit.

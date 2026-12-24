@@ -165,3 +165,131 @@ mod tests {
         smoke_enic_probe_refuses_and_falls_through
     );
 }
+
+/// enic packet-filter decision: directed unicast plus multicast entries
+/// must fit the filter table, promiscuous mode wins over all-multicast, and
+/// all-multicast wins over directed filtering, matching the order the
+/// bring-up planner programs PACKET_FILTER.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnicPacketFilterInput {
+    /// promiscuous.
+    pub promiscuous: bool,
+    /// all multicast.
+    pub all_multicast: bool,
+    /// unicast entries.
+    pub unicast_entries: u32,
+    /// multicast entries.
+    pub multicast_entries: u32,
+    /// filter capacity.
+    pub filter_capacity: u32,
+}
+
+/// Outcome of the packet-filter programming decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnicPacketFilterDecision {
+    /// EnablePromiscuous.
+    EnablePromiscuous,
+    /// EnableAllMulticast.
+    EnableAllMulticast,
+    /// EnableDirected.
+    EnableDirected,
+    /// RefuseCapacity.
+    RefuseCapacity,
+}
+
+/// Decide the enic packet filter outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_enic_packet_filter(input: EnicPacketFilterInput) -> EnicPacketFilterDecision {
+    if input
+        .unicast_entries
+        .saturating_add(input.multicast_entries)
+        > input.filter_capacity
+    {
+        return EnicPacketFilterDecision::RefuseCapacity;
+    }
+    if input.promiscuous {
+        return EnicPacketFilterDecision::EnablePromiscuous;
+    }
+    if input.all_multicast {
+        return EnicPacketFilterDecision::EnableAllMulticast;
+    }
+    EnicPacketFilterDecision::EnableDirected
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn enic_packet_filter_decision_code(decision: EnicPacketFilterDecision) -> u32 {
+    match decision {
+        EnicPacketFilterDecision::EnablePromiscuous => 0,
+        EnicPacketFilterDecision::EnableAllMulticast => 1,
+        EnicPacketFilterDecision::EnableDirected => 2,
+        EnicPacketFilterDecision::RefuseCapacity => 3,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn enic_packet_filter_is_refusal(decision: EnicPacketFilterDecision) -> bool {
+    matches!(decision, EnicPacketFilterDecision::RefuseCapacity)
+}
+
+#[cfg(feature = "kernel-test")]
+mod enic_packet_filter_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_enic_packet_filter_wave3700() -> TestResult {
+        if decide_enic_packet_filter(EnicPacketFilterInput {
+            promiscuous: true,
+            all_multicast: true,
+            unicast_entries: 10,
+            multicast_entries: 10,
+            filter_capacity: 16,
+        }) != EnicPacketFilterDecision::RefuseCapacity
+        {
+            return TestResult::Fail("enic-packet-filter decision wrong");
+        }
+        if decide_enic_packet_filter(EnicPacketFilterInput {
+            promiscuous: true,
+            all_multicast: true,
+            unicast_entries: 1,
+            multicast_entries: 1,
+            filter_capacity: 16,
+        }) != EnicPacketFilterDecision::EnablePromiscuous
+        {
+            return TestResult::Fail("enic-packet-filter decision wrong");
+        }
+        if decide_enic_packet_filter(EnicPacketFilterInput {
+            promiscuous: false,
+            all_multicast: true,
+            unicast_entries: 1,
+            multicast_entries: 1,
+            filter_capacity: 16,
+        }) != EnicPacketFilterDecision::EnableAllMulticast
+        {
+            return TestResult::Fail("enic-packet-filter decision wrong");
+        }
+        if decide_enic_packet_filter(EnicPacketFilterInput {
+            promiscuous: false,
+            all_multicast: false,
+            unicast_entries: 1,
+            multicast_entries: 2,
+            filter_capacity: 16,
+        }) != EnicPacketFilterDecision::EnableDirected
+        {
+            return TestResult::Fail("enic-packet-filter decision wrong");
+        }
+        if enic_packet_filter_decision_code(EnicPacketFilterDecision::EnablePromiscuous) != 0 {
+            return TestResult::Fail("enic-packet-filter decision code wrong");
+        }
+        if !enic_packet_filter_is_refusal(EnicPacketFilterDecision::RefuseCapacity) {
+            return TestResult::Fail("enic-packet-filter refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/enic/src", smoke_enic_packet_filter_wave3700);
+}

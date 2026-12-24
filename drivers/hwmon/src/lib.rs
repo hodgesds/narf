@@ -28,9 +28,11 @@ extern crate alloc;
 
 pub mod applesmc;
 pub mod bcm_thermal;
+pub mod bme280_tmp102;
 pub mod cooling;
 pub mod coretemp;
 pub mod dell_smm;
+pub mod ina219;
 pub mod ina226;
 pub mod it87;
 pub mod jc42;
@@ -40,14 +42,19 @@ pub mod nct6775;
 pub mod notify;
 pub mod power_providers;
 pub mod registry;
+pub mod sht3x;
 pub mod spd5118;
 pub mod sysfs_bridge;
 pub mod thermal_of;
+pub mod vendor_laptop;
 
 mod tests;
 
 #[cfg(feature = "kernel-test")]
 mod spd5118_tests;
+
+#[cfg(feature = "kernel-test")]
+mod i2c_sensors_tests;
 
 /// Shared hwmon device trait. Every hardware-monitoring driver exposes
 /// temperatures, fan speeds, and voltages through this interface.
@@ -67,6 +74,29 @@ pub trait HwmonDevice: core::fmt::Debug {
 
     /// Read a voltage input by label. Returns millivolts, or `None`.
     fn read_voltage(&self, label: &str) -> Option<i32>;
+
+    /// Read a current input by label. Returns milliamps (Linux
+    /// `curr<n>_input`), or `None` if the label is unknown, the
+    /// channel is uncalibrated, or the read fails. Default: none.
+    fn read_current(&self, _label: &str) -> Option<i32> {
+        None
+    }
+
+    /// Read a power input by label. Returns microwatts (Linux
+    /// `power<n>_input`), or `None` as [`HwmonDevice::read_current`].
+    /// Default: none.
+    fn read_power(&self, _label: &str) -> Option<i64> {
+        None
+    }
+
+    /// Read a humidity input by label. Returns milli-percent RH
+    /// (Linux `humidity<n>_input`: 45.5 %RH is 45500), or `None` as
+    /// [`HwmonDevice::read_current`]. Default: none. This is the
+    /// channel sht3x/bme280-class parts publish beside temperature
+    /// (#4113); the label convention is `humidity<n>`.
+    fn read_humidity(&self, _label: &str) -> Option<i32> {
+        None
+    }
 
     /// Set a fan PWM output level (0–255). Returns `false` if the label
     /// is not a controllable fan or the chip does not support fan control.
@@ -111,6 +141,37 @@ pub trait HwmonDevice: core::fmt::Debug {
     /// `HWMON_T_LABEL` in the channel's config). Default: yes.
     fn temp_label_visible(&self, _label: &str) -> bool {
         true
+    }
+
+    /// Whether, and how, the chip publishes `update_interval` —
+    /// Linux's `HWMON_C_UPDATE_INTERVAL` in the chip channel's
+    /// config, with `is_visible` deciding 0444 vs 0644. `None`
+    /// means the attribute does not exist: the sysfs ABI makes
+    /// every entry except `name` optional, created only if the
+    /// chip has the feature, so a device with no variable update
+    /// rate publishes nothing rather than a nominal interval.
+    /// Default: none.
+    fn update_interval_mode(&self) -> Option<AttrMode> {
+        None
+    }
+
+    /// Read `update_interval`: the interval in milliseconds at
+    /// which the chip updates readings (0 where the driver uses
+    /// it for single-shot, as Linux `sht3x.c` does). Only called
+    /// when [`HwmonDevice::update_interval_mode`] returns `Some`;
+    /// `None` when the read fails. Default: none.
+    fn read_update_interval_ms(&self) -> Option<u32> {
+        None
+    }
+
+    /// Write `update_interval` (Linux `hwmon_ops.write` on the
+    /// chip channel); the value is what `kstrtol` parsed. Only
+    /// called for [`AttrMode::ReadWrite`]. The driver programs
+    /// the closest interval the hardware supports, as Linux
+    /// drivers do, and a following read reports what was
+    /// actually programmed. Default: refused.
+    fn write_update_interval_ms(&self, _value: i64) -> Result<(), HwmonError> {
+        Err(HwmonError::InvalidValue)
     }
 
     /// Read back the current PWM duty (0–255) of a fan channel, by the
@@ -163,6 +224,9 @@ pub enum TempAttr {
     Min,
     /// `temp<n>_max`: high limit, millidegrees.
     Max,
+    /// `temp<n>_max_hyst`: high-limit hysteresis, millidegrees
+    /// (the LM75 family's Tos/Thyst pair).
+    MaxHyst,
     /// `temp<n>_crit`: high critical limit, millidegrees.
     Crit,
     /// `temp<n>_lcrit_alarm`.
@@ -177,11 +241,12 @@ pub enum TempAttr {
 
 impl TempAttr {
     /// Every attribute, in Linux's `hwmon_temp_attr_templates` order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Enable,
         Self::Lcrit,
         Self::Min,
         Self::Max,
+        Self::MaxHyst,
         Self::Crit,
         Self::LcritAlarm,
         Self::MinAlarm,
@@ -196,6 +261,7 @@ impl TempAttr {
             Self::Lcrit => "lcrit",
             Self::Min => "min",
             Self::Max => "max",
+            Self::MaxHyst => "max_hyst",
             Self::Crit => "crit",
             Self::LcritAlarm => "lcrit_alarm",
             Self::MinAlarm => "min_alarm",
@@ -268,6 +334,26 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "hwmon-spd5118", || {
         spd5118::register_initcalls();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Subsys, "hwmon-lm75", || {
+        lm75::register_initcalls();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Subsys, "hwmon-ina226", || {
+        ina226::register_initcalls();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Subsys, "hwmon-ina219", || {
+        ina219::register_initcalls();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Subsys, "hwmon-sht3x", || {
+        sht3x::register_initcalls();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Subsys, "hwmon-vendor-laptop", || {
+        vendor_laptop::register_vendor_laptop_hwmon();
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "hwmon-bcm-thermal", || {

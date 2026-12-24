@@ -311,19 +311,28 @@ impl BootAcl {
 // route strings are meaningful only within their domain, and a
 // route names a position in the tree, not a device identity — so
 // authorization must not survive the device leaving that position.
-// Three invalidation paths keep it honest: `prune_absent` on every
-// reconcile pass drops entries for routers no longer present,
-// `forget_subtree` on an unplug event drops the detached subtree
-// before a replacement at the same route is scanned, and
-// `forget_domain` on CM exit drops the whole domain. (Once DROM /
-// unique_id identity lands, entries can key on the device instead;
-// the invalidation paths stay correct either way.)
+// These invalidation paths keep it honest: `topology::confirm_routers`
+// compares every scanned device's UID with the one recorded at its
+// route and calls `forget_subtree` for one that changed, as an unplug
+// event does for the detached subtree, before the replacement is
+// scanned; it and every reconcile pass call `prune_absent` to drop
+// entries no confirmed router backs; `hold_unproven` withdraws an
+// approval that a sleep left unproven; and `forget_domain` on CM exit
+// drops the whole domain.
+
+/// Software-CM `boot_acl` slot count. Linux renders the full
+/// list with unused slots empty so userspace can tell how many
+/// entries the controller supports; for the software CM the
+/// capacity is policy, not a hardware register, and is fixed
+/// here so the sysfs rendering is stable across writes.
+pub const BOOT_ACL_CAPACITY: usize = 16;
 
 #[derive(Debug)]
 struct DomainSecurity {
     domain: u32,
     level: SecurityLevel,
     devices: Vec<(u64, DeviceAuth)>,
+    boot_acl: BootAcl,
 }
 
 static DOMAINS: IrqSafeSpinLock<Vec<DomainSecurity>> = IrqSafeSpinLock::new(Vec::new());
@@ -336,6 +345,7 @@ fn domain_mut(domains: &mut Vec<DomainSecurity>, domain: u32) -> &mut DomainSecu
                 domain,
                 level: SOFTWARE_CM_LEVEL,
                 devices: Vec::new(),
+                boot_acl: BootAcl::empty(BOOT_ACL_CAPACITY),
             });
             domains.len() - 1
         }
@@ -418,6 +428,68 @@ pub fn deauthorize_device(domain: u32, route: u64) {
     }
 }
 
+/// The domain's live `boot_acl` — what `domainX/boot_acl`
+/// renders (full list, unused slots empty).
+pub fn boot_acl(domain: u32) -> BootAcl {
+    DOMAINS
+        .lock()
+        .iter()
+        .find(|d| d.domain == domain)
+        .map_or_else(|| BootAcl::empty(BOOT_ACL_CAPACITY), |d| d.boot_acl.clone())
+}
+
+/// Replace the domain's `boot_acl` from a sysfs write. Full-list
+/// semantics: a short/long list is refused and the previous ACL
+/// is kept, exactly as [`BootAcl::parse`] specifies.
+pub fn write_boot_acl(domain: u32, text: &str) -> bool {
+    let Some(acl) = BootAcl::parse(text, BOOT_ACL_CAPACITY) else {
+        return false;
+    };
+    domain_mut(&mut DOMAINS.lock(), domain).boot_acl = acl;
+    true
+}
+
+/// Apply the boot ACL to a router whose DROM `unique_id` is
+/// known: a listed device is authorized automatically and its
+/// `boot` attribute reads 1, as Linux pre-boot ACL devices do.
+/// Refused (state unchanged) when the level never admits PCIe
+/// or the id is not listed; an empty id never matches.
+pub fn apply_boot_acl(domain: u32, route: u64, unique_id: &str) -> bool {
+    let mut domains = DOMAINS.lock();
+    let state = domain_mut(&mut domains, domain);
+    if !state.level.pcie_ever() || !state.boot_acl.contains(unique_id) {
+        return false;
+    }
+    let auth = match state.devices.iter_mut().find(|(r, _)| *r == route) {
+        Some((_, auth)) => auth,
+        None => {
+            state.devices.push((route, DeviceAuth::default()));
+            &mut state.devices.last_mut().unwrap().1
+        }
+    };
+    auth.authorized = true;
+    auth.boot = true;
+    true
+}
+
+/// Stage (or clear, with an empty write) the secure-connect
+/// `key` for the router at `route` — the sysfs `key` write.
+/// The key is never read back; `authorized=1/2` with a staged
+/// key still refuses in sysfs until the challenge protocol
+/// lands, so staging alone never authorizes anything.
+pub fn stage_key(domain: u32, route: u64, text: &str) -> Result<(), AuthorizeError> {
+    let mut domains = DOMAINS.lock();
+    let state = domain_mut(&mut domains, domain);
+    let auth = match state.devices.iter_mut().find(|(r, _)| *r == route) {
+        Some((_, auth)) => auth,
+        None => {
+            state.devices.push((route, DeviceAuth::default()));
+            &mut state.devices.last_mut().unwrap().1
+        }
+    };
+    auth.write_key(text)
+}
+
 /// Whether the CM may program a tunnel of `protocol` to the
 /// device router at `route` in `domain` right now: the domain
 /// level's admission rule ([`SecurityLevel::admits`]) against
@@ -464,6 +536,24 @@ pub(crate) fn forget_subtree(domain: u32, root: u64) {
         state
             .devices
             .retain(|(route, _)| depth != 0 && route & ((1u64 << (depth * 8)) - 1) != root);
+    }
+}
+
+/// Under `secure`, withdraw the approval of every device with a key
+/// after a sleep. There a UID is not enough: the device must answer a
+/// challenge before it is approved again, and this CM cannot send one
+/// yet (see [`authorize_device`]). The key is kept, so it must be cleared
+/// before a plain approval works. The other levels go by the UID alone,
+/// as Linux's software CM does.
+pub(crate) fn hold_unproven(domain: u32) {
+    if let Some(state) = DOMAINS
+        .lock()
+        .iter_mut()
+        .find(|d| d.domain == domain && d.level == SecurityLevel::Secure)
+    {
+        for (_, auth) in state.devices.iter_mut() {
+            auth.authorized &= auth.key.is_none();
+        }
     }
 }
 
@@ -632,6 +722,44 @@ mod tests {
         tb_boot_acl_full_list_semantics
     );
 
+    /// After a sleep, `secure` holds a device whose approval rests on
+    /// a key until it is approved again; a device without a key, and
+    /// the `user` level, go by the UID and keep theirs.
+    fn tb_key_approval_is_held_after_sleep() -> TestResult {
+        let domain = 0x5ec1;
+        forget_domain(domain);
+        let key = "5a".repeat(32);
+        let mut held = [false; 2];
+        for (level, held) in [SecurityLevel::Secure, SecurityLevel::User]
+            .into_iter()
+            .zip(&mut held)
+        {
+            set_security_level(domain, level);
+            if !authorize_device(domain, 1)
+                || !authorize_device(domain, 2)
+                || stage_key(domain, 1, &key).is_err()
+            {
+                forget_domain(domain);
+                return TestResult::Fail("tb: authorize or key staging refused");
+            }
+            hold_unproven(domain);
+            *held = !admits_tunnel(domain, Protocol::Pcie, 1);
+            if !admits_tunnel(domain, Protocol::Pcie, 2) || device_auth(domain, 1).key.is_none() {
+                forget_domain(domain);
+                return TestResult::Fail("tb: keyless approval or the key itself was dropped");
+            }
+            forget_domain(domain);
+        }
+        if held != [true, false] {
+            return TestResult::Fail("tb: key approval not held exactly under secure");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/security",
+        tb_key_approval_is_held_after_sleep
+    );
+
     fn tb_authorization_enforcement_state() -> TestResult {
         // The live registry reconcile enforces: a fresh domain is
         // at the software-CM default (user), so PCIe is held until
@@ -706,4 +834,197 @@ mod tests {
         "drivers/thunderbolt/security",
         tb_authorization_enforcement_state
     );
+
+    fn tb_live_boot_acl_and_key_staging() -> TestResult {
+        __reset_security_for_test();
+        let domain = 0x5ec1;
+        // Fresh domain renders the full empty list.
+        if boot_acl(domain).capacity() != BOOT_ACL_CAPACITY || boot_acl(domain).contains("uuid-a") {
+            return TestResult::Fail("tb: fresh boot_acl not empty full list");
+        }
+        // Partial write refused, previous ACL kept.
+        if write_boot_acl(domain, "uuid-a") || boot_acl(domain).contains("uuid-a") {
+            return TestResult::Fail("tb: partial boot_acl write accepted live");
+        }
+        let mut full = String::from("uuid-a");
+        for _ in 1..BOOT_ACL_CAPACITY {
+            full.push(',');
+        }
+        if !write_boot_acl(domain, &full) || !boot_acl(domain).contains("uuid-a") {
+            return TestResult::Fail("tb: full boot_acl write refused live");
+        }
+        // Listed device auto-authorizes with boot=1; unlisted and
+        // empty ids do not.
+        if !apply_boot_acl(domain, 1, "uuid-a")
+            || !device_auth(domain, 1).authorized
+            || !device_auth(domain, 1).boot
+            || apply_boot_acl(domain, 2, "uuid-b")
+            || apply_boot_acl(domain, 3, "")
+            || device_auth(domain, 2).authorized
+        {
+            return TestResult::Fail("tb: boot_acl application wrong");
+        }
+        // Key staging never authorizes by itself; clearing works.
+        let key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        if stage_key(domain, 2, key_hex).is_err()
+            || device_auth(domain, 2).authorized
+            || device_auth(domain, 2).key.is_none()
+            || stage_key(domain, 2, "abcd").is_ok()
+            || stage_key(domain, 2, "").is_err()
+            || device_auth(domain, 2).key.is_some()
+        {
+            return TestResult::Fail("tb: live key staging wrong");
+        }
+        forget_domain(domain);
+        __reset_security_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/security",
+        tb_live_boot_acl_and_key_staging
+    );
+}
+
+// ── Secure-connect challenge (#3749 remainder) ──────────────
+//
+// Linux `tb_switch_challenge` (drivers/thunderbolt/switch.c):
+// the host sends a 32-byte challenge, the device answers
+// with HMAC-SHA256 over it keyed by the stored device key;
+// a matching answer authorizes, anything else refuses and
+// the staged key is kept for a later attempt. The MAC
+// itself is the crypto layer's; this state machine owns
+// nonce freshness, attempt bounding and the authorize
+// decision so a replayed answer can never authorize.
+
+/// Challenge length (Linux `TB_CHALLENGE_SIZE`).
+pub const CHALLENGE_SIZE: usize = 32;
+/// Failed attempts before the staged key must be re-staged.
+pub const MAX_CHALLENGE_ATTEMPTS: u8 = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChallengeState {
+    Idle,
+    /// Challenge issued, awaiting the device answer.
+    Issued {
+        nonce: [u8; CHALLENGE_SIZE],
+        attempts: u8,
+    },
+    /// Answer verified: authorized.
+    Authorized,
+    /// Attempts exhausted: refuse until re-staged.
+    LockedOut,
+}
+
+#[derive(Clone, Debug)]
+pub struct SecureConnect {
+    state: ChallengeState,
+}
+
+impl Default for SecureConnect {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SecureConnect {
+    pub const fn new() -> Self {
+        Self {
+            state: ChallengeState::Idle,
+        }
+    }
+
+    pub fn state(&self) -> &ChallengeState {
+        &self.state
+    }
+
+    /// Issue a fresh challenge. Refused from `LockedOut`
+    /// (re-stage the key first) and while one is outstanding
+    /// with attempts left is a re-issue with a new nonce,
+    /// invalidating any captured answer to the old one.
+    pub fn issue(&mut self, nonce: [u8; CHALLENGE_SIZE]) -> bool {
+        match self.state {
+            ChallengeState::LockedOut | ChallengeState::Authorized => false,
+            ChallengeState::Idle => {
+                self.state = ChallengeState::Issued { nonce, attempts: 0 };
+                true
+            }
+            ChallengeState::Issued { attempts, .. } => {
+                self.state = ChallengeState::Issued { nonce, attempts };
+                true
+            }
+        }
+    }
+
+    /// Verify the device answer. `expected` is the MAC the
+    /// crypto layer computed over the outstanding nonce with
+    /// the staged key; comparison is constant-time over the
+    /// 32 bytes. Returns true exactly on authorization.
+    pub fn verify(
+        &mut self,
+        answer: &[u8; CHALLENGE_SIZE],
+        expected: &[u8; CHALLENGE_SIZE],
+    ) -> bool {
+        let ChallengeState::Issued { attempts, .. } = self.state else {
+            return false;
+        };
+        let mut diff = 0u8;
+        for i in 0..CHALLENGE_SIZE {
+            diff |= answer[i] ^ expected[i];
+        }
+        if diff == 0 {
+            self.state = ChallengeState::Authorized;
+            return true;
+        }
+        let attempts = attempts + 1;
+        self.state = if attempts >= MAX_CHALLENGE_ATTEMPTS {
+            ChallengeState::LockedOut
+        } else {
+            ChallengeState::Issued {
+                nonce: [0; CHALLENGE_SIZE],
+                attempts,
+            }
+        };
+        false
+    }
+
+    /// Key re-staged / device left: back to idle.
+    pub fn reset(&mut self) {
+        self.state = ChallengeState::Idle;
+    }
+}
+
+/// `tb_nvm` write admission (#3749 sysfs remainder): an NVM
+/// image write is accepted only whole, sector-aligned, and
+/// not while an authentication is in flight.
+pub fn nvm_write_ok(len: usize, sector_size: usize, authenticating: bool) -> bool {
+    !authenticating && sector_size > 0 && len > 0 && len % sector_size == 0
+}
+
+#[cfg(test)]
+mod challenge_tests {
+    use super::*;
+
+    #[test]
+    fn challenge_lifecycle() {
+        let mut sc = SecureConnect::new();
+        assert!(!sc.verify(&[0; 32], &[0; 32]));
+        assert!(sc.issue([7; 32]));
+        assert!(!sc.verify(&[1; 32], &[2; 32]));
+        // Re-issue invalidates the old nonce, keeps attempts.
+        assert!(sc.issue([8; 32]));
+        assert!(sc.verify(&[2; 32], &[2; 32]));
+        assert_eq!(sc.state(), &ChallengeState::Authorized);
+        assert!(!sc.issue([9; 32]));
+        sc.reset();
+        assert!(sc.issue([1; 32]));
+        for _ in 0..MAX_CHALLENGE_ATTEMPTS {
+            assert!(!sc.verify(&[0; 32], &[1; 32]));
+            let _ = sc.issue([3; 32]);
+        }
+        assert_eq!(sc.state(), &ChallengeState::LockedOut);
+        assert!(!sc.issue([4; 32]));
+        assert!(nvm_write_ok(4096, 512, false));
+        assert!(!nvm_write_ok(4000, 512, false));
+        assert!(!nvm_write_ok(4096, 512, true));
+    }
 }

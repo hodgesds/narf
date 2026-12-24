@@ -274,7 +274,9 @@ linearises these through `BpfMap::begin_sys_write` / `SysWrite`, so freeze
 cannot return while an earlier userspace write can still commit. Ring buffers
 return `EOPNOTSUPP`: their writable consumer-page `mmap` is not yet represented
 in that writer accounting, so reporting success would leave a userspace alias
-that can still mutate the ring.
+that can still mutate the ring. That page is the only one of a ring buffer a
+mapping can write (`ringbuf_map_mmap_kern`): a writable `mmap` of any other
+range is `EPERM`, and a mapping made without `PROT_WRITE` never gains it.
 
 `BPF_PROG_BIND_MAP` adds an object-wide, post-load lifetime reference from a
 program to a map. It never extends the verifier-visible or executable map set:
@@ -712,6 +714,73 @@ returns the low 32 bits of R0 (0 on a trap); raw-context execution refuses
 such a program. The attach surface (`BPF_PROG_ATTACH(BPF_CGROUP_DEVICE)`)
 and enforcement on device open and mknod live in the userspace crate.
 
+### 3.21 Sockmap, sockhash and the SK_MSG / SK_SKB programs
+
+`MapKind::SockMap` (`BPF_MAP_TYPE_SOCKMAP`, 15) and `MapKind::SockHash`
+(`BPF_MAP_TYPE_SOCKHASH`, 18) hold TCP sockets; `crate::sockmap::SockMap`
+is the storage (`BpfMap::sockmap()`). Shape rules are Linux's: a sockmap
+key is 4 bytes, a sockhash key 1..=512 bytes (`E2BIG` past it), the value
+4 or 8 bytes (the fd width), `max_entries > 0`; only the access map flags
+are taken. What a map holds is the socket's `narf_net::skmsg::Psock`
+(net §3), one per socket however many maps hold it. A syscall update names
+the socket by fd and goes through `SockMap::precheck` and
+`SockMap::update`, which the `bpf(2)` handler calls after it resolved the
+socket; `BpfMapOps::update` itself is `Unsupported`, as raw bytes cannot
+name a socket. Lookup returns the socket's `SO_COOKIE` (`ENOSPC` for a
+4-byte value), delete and `get_next_key` follow `sock_map_*` /
+`sock_hash_*`. A program cannot look up or update a sockmap
+(`lookup_local` / `update_local` are `Unsupported`: NARF has no socket
+pointer type and no `BPF_PROG_TYPE_SOCK_OPS`).
+
+Each map has four program slots (`sockmap::Which`): `BPF_SK_MSG_VERDICT`
+(7), `BPF_SK_SKB_STREAM_PARSER` (4), `BPF_SK_SKB_STREAM_VERDICT` (5) and
+`BPF_SK_SKB_VERDICT` (38). `SockMap::prog_attach` / `prog_detach` /
+`prog_query` and `sockmap::SockmapLink` (a `BPF_LINK_TYPE_SOCKMAP` link,
+14, behind `SockmapLinkFile`) implement `sock_map_prog_update` with
+Linux's errnos: the two receive verdicts exclude each other (`EBUSY`), a
+slot held by a link refuses prog attach and detach (`EBUSY`), a stream
+parser that changes its packet is `EINVAL`, a detach of a program that is
+not the attached one is `ENOENT`. A socket takes the map's programs when
+it is added; programs attached later apply to sockets added after them.
+`BpfMap::uref_get` / `uref_put` count user references (map file
+descriptions, which bpffs pins share, and sockmap links); the last one
+dropping releases a sockmap's programs (`sock_map_release_progs`), which
+breaks the reference cycle of a program that redirects through the map it
+is attached to.
+
+`BPF_PROG_TYPE_SK_MSG` (16) and `BPF_PROG_TYPE_SK_SKB` (14) load atomic
+and fully verified, only for a task with CAP_NET_ADMIN or CAP_SYS_ADMIN on
+top of the `bpf(2)` gate (Linux's `is_net_admin_prog_type`; `-EPERM`
+otherwise), and may not call the XDP packet or metadata kfuncs
+(`LoadError::SockmapContext`). Their contexts are `sockmap::SK_MSG_CTX`
+(`struct sk_msg_md` byte for byte up to `size`; the scalar fields are
+`PACKED_CTX` `Scalar { bits: 32 }` words, which admit only an aligned
+4-byte load, as `sk_msg_is_valid_access`) and `sockmap::SK_SKB_CTX`
+(NARF's `__sk_buff`: data, data_end, len, family, the IPv4 addresses, the
+ports and the IPv6 addresses, narrow loads admitted). Both contexts are
+read-only; the packet behind `data` is writable within `data_end`. The
+interpreter carries up to `interp::MAX_HOOK_CTX_WORDS` context words
+(`Vm::with_hook_ctx`); the JIT reads the wider context through R1 as any
+other.
+
+Helpers, each callable only from its program type
+(`LoadError::SockmapHelper` otherwise): `bpf_msg_apply_bytes`,
+`bpf_msg_cork_bytes`, `bpf_msg_redirect_map(msg, map, key: u32, flags)`,
+`bpf_msg_redirect_hash(msg, map, key, key_len, flags)`,
+`bpf_msg_pull_data`, `bpf_msg_push_data`, `bpf_msg_pop_data` for SK_MSG;
+`bpf_sk_redirect_map`, `bpf_sk_redirect_hash` and `bpf_skb_pull_data` for
+SK_SKB. A redirect returns `SK_PASS` once recorded and `SK_DROP` for a flag
+other than `BPF_F_INGRESS`, a miss, or a listening socket. The redirect,
+apply and cork helpers record into a per-CPU run slot that the run
+wrapper owns with IRQs masked, so the JIT lowers them; the pull / push /
+pop helpers move the message window and size in the context and the
+message buffer, so they are interpreter intrinsics and the JIT refuses a
+program that calls one. Push writes zeroes (Linux leaves the bytes
+uninitialised) into room reserved behind each message
+(`skmsg::SK_MSG_PUSH_ROOM`, `ENOMEM` past it). `BpfProg` implements
+`narf_net::skmsg::PsockProg`; `BpfProg::run_hook` is the run path, and
+raw-context execution and `BPF_PROG_TEST_RUN` refuse both program types.
+
 ## 4. Invariants
 
 Numbered for cross-reference from PR safety arguments. **This subsystem touches
@@ -818,8 +887,9 @@ a caller-supplied raw context, and direct `Object` loads stay opaque.
 
 **4.13 — Dynamic packet reads need both relational proof and a live runtime
 region.** A same-key `data`/`data_end` comparison may certify only the prefix
-its constant offset proves, and no other pointer comparison changes memory
-access rights. `run_xdp` is the sole constructor of the real-address context;
+its constant offset proves, for offsets up to `0xffff` (Linux's
+`MAX_PACKET_OFF`), and no other pointer comparison changes memory access
+rights. `run_xdp` is the sole constructor of the real-address context;
 its callers may supply only a Rust slice, and raw execution cannot forge the
 context. The interpreter checks the borrowed slice again, while native code is
 admitted only at a verifier-certified access site. The borrow ends synchronously
@@ -832,6 +902,15 @@ caller frames are bounded by `MAX_CALL_DEPTH`, retain only BPF R6-R10 plus the
 return id, and are validated against the invocation's owned stack before Rust
 polls a suspending kfunc. Malformed depth, frame-pointer progression, resume id,
 or return id stops the invocation; it cannot select an indirect branch target.
+
+**4.15 — Pointer arithmetic never yields a known number.** Subtracting two
+pointers outside an arena gives an unknown scalar, whatever they point at, as
+`adjust_reg_min_max_vals()` does; only a comparison bounds it. A pointer that
+may be null cannot be shifted before it is tested (`VerifyError::PossiblyNull`),
+and a test against zero decides a shifted pointer only while its offset is
+within `±(1 << 29)` (Linux's `BPF_MAX_VAR_OFF`) of a kernel address. A packet
+pointer's base is only known not to be zero, so for one the offset must also
+not be negative.
 
 ## 5. Architecture notes
 

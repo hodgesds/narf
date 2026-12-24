@@ -336,12 +336,16 @@ pub struct Limits {
     /// maximum is never raised above the table limit.
     pub ppt_min_w: u32,
     pub ppt_max_w: u32,
-    /// Whether GFXCLK/UCLK use fine-grained DPM (`DpmDescriptor`
-    /// `SnapToDiscrete == 0`): a fine-grained clock's DPM table holds only
-    /// its range, so its `pp_dpm_*` file prints min, max and the current
-    /// clock instead of a level list.
+    /// Whether GFXCLK/UCLK/SOCCLK/FCLK use fine-grained DPM
+    /// (`DpmDescriptor` `SnapToDiscrete == 0`,
+    /// `sienna_cichlid_is_support_fine_grained_dpm`): a fine-grained
+    /// clock's DPM table holds only its range, so its `pp_dpm_*` file
+    /// prints min, max and the current clock instead of a level list, and
+    /// a `pp_dpm_*` write clamps its levels to 1.
     pub gfx_fine_grained: bool,
     pub uclk_fine_grained: bool,
+    pub socclk_fine_grained: bool,
+    pub fclk_fine_grained: bool,
     /// Powerplay `thermal_controller_type`; zero skips the THM/MP1 alert
     /// enable, as `smu_v11_0_enable_thermal_alert`.
     pub thermal_controller: u8,
@@ -349,6 +353,17 @@ pub struct Limits {
     pub dc_by_gpio: bool,
 }
 impl Limits {
+    /// Whether the `PPCLK_e` domain `ppclk` is fine-grained; a domain
+    /// without a `pp_dpm_*` write is reported discrete.
+    pub fn fine_grained(&self, ppclk: u32) -> bool {
+        match ppclk as usize {
+            PPCLK_GFXCLK => self.gfx_fine_grained,
+            PPCLK_SOCCLK => self.socclk_fine_grained,
+            PPCLK_UCLK => self.uclk_fine_grained,
+            PPCLK_FCLK => self.fclk_fine_grained,
+            _ => false,
+        }
+    }
     /// `table` is the uploaded `PPTable_t`; `software_shutdown_c`,
     /// `thermal_controller` and `platform_caps` come from the powerplay
     /// header; `od_min_percent` is the overdrive minimum power percentage
@@ -394,6 +409,8 @@ impl Limits {
             ppt_max_w,
             gfx_fine_grained: fine_grained(PPCLK_GFXCLK),
             uclk_fine_grained: fine_grained(PPCLK_UCLK),
+            socclk_fine_grained: fine_grained(PPCLK_SOCCLK),
+            fclk_fine_grained: fine_grained(PPCLK_FCLK),
             thermal_controller,
             dc_by_gpio: platform_caps & PLATFORM_CAP_HARDWAREDC != 0,
         })

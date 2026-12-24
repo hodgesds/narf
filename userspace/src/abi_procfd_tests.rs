@@ -485,6 +485,347 @@ kernel_test_in!(
     smoke_abi_procfd_thread_open_is_named_for_the_process
 );
 
+/// A link to a directory leads on into it, in whichever procfs it is found and
+/// under whichever of the caller's names, and never by the text it reads: a file
+/// that was unlinked is still behind its link.
+fn smoke_abi_procfd_link_is_followed_to_the_open_file() -> TestResult {
+    use narf_filesystem::{bootstrap_mount_authority, registry};
+    with_fs(|| {
+        let dir = open("/pf/d", O_RDONLY | O_DIRECTORY, "open(dir) failed")?;
+        let file = open("/pf/f", O_RDONLY, "open failed")?;
+        let inode = st_ino(file)?;
+        let link = alloc::format!("/proc/self/fd/{file}");
+        let ready = symlink(&link, "/pf/ln") && unlink("/pf/f") && create("/pf/f (deleted)");
+        let auth = bootstrap_mount_authority();
+        let Ok(proc) = registry().mount(&auth, "/pf-proc", narf_filesystem::procfs::ProcFs) else {
+            close(file);
+            close(dir);
+            return Err("fixture: could not mount a second procfs");
+        };
+        let mut below = [Ok(0); 3];
+        for (below, who) in
+            (below.iter_mut()).zip(["/proc/self", "/proc/thread-self", "/pf-proc/self"])
+        {
+            *below = open(
+                &alloc::format!("{who}/fd/{dir}/f"),
+                O_RDONLY,
+                "a file below an open directory could not be reached through its link",
+            );
+        }
+        let gone = open(
+            "/pf/ln",
+            O_RDONLY,
+            "an unlinked file could not be opened through a symlink to its link",
+        );
+        // A procfs is one wherever it is mounted.
+        let elsewhere = alloc::format!("/pf-proc/self/fd/{file}\0");
+        let mut described = [0u8; 256];
+        let (at, stat) = (elsewhere.as_ptr() as u64, described.as_mut_ptr() as u64);
+        let described_ok = call(Syscall::Newfstatat.raw(), a3(AT_FDCWD, at, stat, 0)) == Some(0);
+        let described = u64::from_ne_bytes(described[8..16].try_into().unwrap());
+        let there = open(
+            elsewhere.trim_end_matches('\0'),
+            O_RDONLY,
+            "an unlinked file could not be opened through the link in another procfs",
+        );
+        let slashed = call(
+            Syscall::Openat.raw(),
+            a3(
+                AT_FDCWD,
+                alloc::format!("{link}/\0").as_ptr() as u64,
+                O_RDONLY,
+                0,
+            ),
+        );
+        let listed = call(
+            Syscall::Openat.raw(),
+            a3(
+                AT_FDCWD,
+                alloc::format!("/proc/self/fd/{dir}\0").as_ptr() as u64,
+                O_RDONLY | O_CREAT,
+                0o644,
+            ),
+        );
+        let link = alloc::format!("{link}\0");
+        let changed = call(
+            Syscall::Fchmodat.raw(),
+            a2(AT_FDCWD, link.as_ptr() as u64, 0o600),
+        );
+        // Nothing is stored under the name of the link instead.
+        let (name, value) = (c"security.k".as_ptr() as u64, c"v".as_ptr() as u64);
+        let stored = call(
+            Syscall::Setxattr.raw(),
+            a4(link.as_ptr() as u64, name, value, 1, 0),
+        );
+        let names = below.map(|fd| fd.and_then(link_of));
+        let reopened = gone.and_then(st_ino);
+        let there_ino = there.and_then(st_ino);
+        for fd in (below.into_iter())
+            .chain([Ok(file), Ok(dir), gone, there])
+            .flatten()
+        {
+            close(fd);
+        }
+        let _ = registry().unmount(&proc, "/pf-proc");
+        if !ready {
+            return Err("fixture: could not unlink the file");
+        }
+        for name in names {
+            if name? != "/pf/d/f" {
+                return Err("the link of a directory did not lead into it");
+            }
+        }
+        if reopened? != inode {
+            return Err("a symlink to a descriptor's link led to the name of the file");
+        }
+        if there_ino? != inode || !described_ok || described != inode {
+            return Err("the link in another procfs did not lead to the unlinked file");
+        }
+        if slashed != Some(ENOTDIR) {
+            return Err("the link of a file was one of a directory with a slash after it");
+        }
+        if listed != Some(EISDIR) {
+            return Err("O_CREAT opened a directory through its link");
+        }
+        if changed != Some(0) {
+            return Err("chmod did not reach an unlinked file through its link");
+        }
+        if stored != Some(ENOENT) {
+            return Err("setxattr took the link of an unlinked file for a file");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_link_is_followed_to_the_open_file
+);
+
+/// `MAXSYMLINKS` holds for a link that leads back to itself by way of a
+/// descriptor, and a directory that was removed is no root.
+fn smoke_abi_procfd_link_loops_and_removed_directories() -> TestResult {
+    with_fs(|| {
+        let dir = open("/pf/d", O_RDONLY | O_DIRECTORY, "open(dir) failed")?;
+        let ready =
+            symlink(&alloc::format!("/proc/self/fd/{dir}/loop"), "/pf/d/loop") && mkdir("/pf/gone");
+        let looped = call(
+            Syscall::Openat.raw(),
+            a3(AT_FDCWD, c"/pf/d/loop".as_ptr() as u64, O_RDONLY, 0),
+        );
+        let gone = open("/pf/gone", O_RDONLY | O_DIRECTORY, "open(dir) failed");
+        let removed = call_rmdir(c"/pf/gone".as_ptr() as u64) == Some(0);
+        let root = gone.map(|gone| {
+            let link = alloc::format!("/proc/self/fd/{gone}\0");
+            call(Syscall::Chroot.raw(), a0(link.as_ptr() as u64))
+        });
+        // A descriptor that is open on its own link: following that lands on a
+        // symlink, which no open but an O_PATH one takes.
+        let file = open("/pf/f", O_RDONLY, "open failed");
+        let itself = file.and_then(|file| {
+            let link = alloc::format!("/proc/self/fd/{file}");
+            let on_link = open(&link, O_PATH | O_NOFOLLOW, "O_PATH open of a link failed")?;
+            let moved = call(Syscall::Dup3.raw(), a2(on_link, file, 0));
+            close(on_link);
+            if moved != Some(file as i64) {
+                return Err("fixture: dup3 failed");
+            }
+            let path = alloc::format!("{link}\0");
+            let opened = call(
+                Syscall::Openat.raw(),
+                a3(AT_FDCWD, path.as_ptr() as u64, O_RDONLY, 0),
+            );
+            let held = open(&link, O_PATH, "O_PATH did not open the link it landed on")?;
+            close(held);
+            Ok(opened)
+        });
+        // So does one that is open on another symlink.
+        let onward = open("/pf/l", O_PATH | O_NOFOLLOW, "O_PATH open of a link failed");
+        let followed = onward.map(|fd| {
+            let link = alloc::format!("/proc/self/fd/{fd}\0");
+            call(
+                Syscall::Openat.raw(),
+                a3(AT_FDCWD, link.as_ptr() as u64, O_RDONLY, 0),
+            )
+        });
+        for fd in [Ok(dir), gone, file, onward].into_iter().flatten() {
+            close(fd);
+        }
+        if !ready || !removed {
+            return Err("fixture: could not make the link and the directory");
+        }
+        if itself? != Some(ELOOP) {
+            return Err("a descriptor's link that leads to itself was not -ELOOP");
+        }
+        if followed? != Some(ELOOP) {
+            return Err("a descriptor's link was followed on from the symlink it led to");
+        }
+        if looped != Some(ELOOP) {
+            return Err("a loop through a descriptor's link was not -ELOOP");
+        }
+        if root? != Some(ENOENT) {
+            return Err("chroot took the link of a removed directory for a root");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_link_loops_and_removed_directories
+);
+
+/// `nd_jump_link`: a `/proc/<pid>` link that is followed on the way ends an
+/// `openat2` walk that was to stay somewhere or to follow none, `cwd` like
+/// `fd/N`. What lies in procfs itself is within bounds.
+fn smoke_abi_procfd_links_end_a_scoped_walk() -> TestResult {
+    const RESOLVE_NO_XDEV: u64 = 0x01;
+    const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+    const RESOLVE_BENEATH: u64 = 0x08;
+    const RESOLVE_IN_ROOT: u64 = 0x10;
+    with_fs(|| {
+        let dir = open("/pf/d", O_RDONLY | O_DIRECTORY, "open(dir) failed")?;
+        let proc = open("/proc", O_RDONLY | O_DIRECTORY, "open(/proc) failed")?;
+        let openat2 = |path: &str, resolve: u64| {
+            let path = alloc::format!("{path}\0");
+            let how = [O_RDONLY, 0, resolve];
+            let opened = call(
+                Syscall::Openat2.raw(),
+                a3(proc, path.as_ptr() as u64, how.as_ptr() as u64, 24),
+            );
+            if let Some(fd @ 0..) = opened {
+                close(fd as u64);
+            }
+            opened
+        };
+        let mut wrong = None;
+        for (resolve, refusal) in [
+            (RESOLVE_NO_XDEV, EXDEV),
+            (RESOLVE_NO_MAGICLINKS, ELOOP),
+            (RESOLVE_BENEATH, EXDEV),
+            (RESOLVE_IN_ROOT, EXDEV),
+        ] {
+            for link in [
+                alloc::format!("self/fd/{dir}/f"),
+                alloc::format!("thread-self/fd/{dir}"),
+                String::from("self/cwd/pf/d/f"),
+                String::from("self/root/pf/d/f"),
+            ] {
+                if openat2(&link, resolve) != Some(refusal) {
+                    wrong = Some("a scoped openat2 followed a /proc link");
+                }
+            }
+            // A `..` does not undo it. RESOLVE_IN_ROOT folds one by its spelling.
+            if resolve != RESOLVE_IN_ROOT
+                && openat2("self/cwd/../version", resolve) != Some(refusal)
+            {
+                wrong = Some("a scoped openat2 went over a /proc link and back");
+            }
+            if openat2("version", resolve).is_none_or(|fd| fd < 0)
+                || openat2("self/fd", resolve).is_none_or(|fd| fd < 0)
+            {
+                wrong = Some("a scoped openat2 did not open what procfs has");
+            }
+        }
+        close(proc);
+        close(dir);
+        wrong.map_or(Ok(()), Err)
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_links_end_a_scoped_walk
+);
+
+/// An open that comes back to a `/proc/<pid>` link by way of what has the name
+/// of the program by now, or of the file of a descriptor, ends.
+fn smoke_abi_procfd_open_through_reused_names_ends() -> TestResult {
+    use narf_filesystem::procfs;
+    with_fs(|| {
+        let _before = procfs::__TestTaskHooks::save();
+        procfs::install_proc_path_hooks(
+            crate::handlers::proc_exe_path,
+            crate::handlers::proc_cwd_path,
+            crate::handlers::proc_root_path,
+        );
+        crate::handlers::set_proc_exe(FAKE_TASK, "/pf/x");
+        let link = open(
+            "/proc/self/exe",
+            O_PATH | O_NOFOLLOW,
+            "O_PATH open of the exe link failed",
+        );
+        let opened = link.and_then(|link| {
+            if !symlink(&alloc::format!("/proc/self/fd/{link}"), "/pf/x") {
+                return Err("fixture: could not make a symlink");
+            }
+            let open = |path: &core::ffi::CStr| {
+                call(
+                    Syscall::Openat.raw(),
+                    a3(AT_FDCWD, path.as_ptr() as u64, O_RDONLY, 0),
+                )
+            };
+            Ok([open(c"/proc/self/exe"), open(c"/pf/x")])
+        });
+        crate::handlers::set_proc_exe(FAKE_TASK, "/");
+        if let Ok(link) = link {
+            close(link);
+        }
+        if opened? != [Some(ELOOP); 2] {
+            return Err("an open went on from the link that a descriptor is open on");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_open_through_reused_names_ends
+);
+
+/// `RESOLVE_*` holds for a walk that creates a file as well.
+fn smoke_abi_procfd_scoped_create_stays_in_bounds() -> TestResult {
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    const RESOLVE_BENEATH: u64 = 0x08;
+    with_fs(|| {
+        if !symlink("/pf", "/pf/d/out") {
+            return Err("fixture: could not make a symlink");
+        }
+        let dir = open("/pf/d", O_RDONLY | O_DIRECTORY, "open(dir) failed")?;
+        let create = |path: &str, resolve: u64| {
+            let path = alloc::format!("{path}\0");
+            let how = [O_CREAT | O_WRONLY, 0o644, resolve];
+            let opened = call(
+                Syscall::Openat2.raw(),
+                a3(dir, path.as_ptr() as u64, how.as_ptr() as u64, 24),
+            );
+            if let Some(fd @ 0..) = opened {
+                close(fd as u64);
+            }
+            opened
+        };
+        let results = [
+            (create("out/new", RESOLVE_BENEATH), EXDEV),
+            (create("out/f", RESOLVE_BENEATH), EXDEV),
+            (create("out/new", RESOLVE_NO_SYMLINKS), ELOOP),
+        ];
+        let within = create("new", RESOLVE_BENEATH);
+        let again = create("new", RESOLVE_BENEATH);
+        close(dir);
+        if results.iter().any(|&(got, want)| got != Some(want)) {
+            return Err("a scoped openat2 with O_CREAT followed a symlink out");
+        }
+        if let Ok(fd) = open("/pf/new", O_RDONLY, "none") {
+            close(fd);
+            return Err("a scoped openat2 created a file out of bounds");
+        }
+        if [within, again].iter().any(|fd| fd.is_none_or(|fd| fd < 0)) || !unlink("/pf/d/new") {
+            return Err("a scoped openat2 did not create a file within bounds");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_scoped_create_stays_in_bounds
+);
+
 /// `tid_base_stuff` has `fd` too: `/proc/thread-self/fd/N` is the link
 /// `/proc/self/fd/N` is, to read and to reopen through.
 fn smoke_abi_procfd_thread_self_fd_is_the_same_link() -> TestResult {
@@ -576,6 +917,288 @@ fn smoke_abi_procfd_pidfd_getfd_is_the_same_open_file() -> TestResult {
 kernel_test_in!(
     "syscall_abi/procfd",
     smoke_abi_procfd_pidfd_getfd_is_the_same_open_file
+);
+
+/// `linkat(AT_SYMLINK_FOLLOW)` of `/proc/<pid>/fd/N` links that process's
+/// file, not the caller's descriptor N, and following the link needs
+/// `ptrace_may_access` as opening through it does. Without the flag the
+/// source is the link itself, which no other filesystem can take.
+fn smoke_abi_procfd_linkat_takes_the_other_process_file() -> TestResult {
+    const AT_SYMLINK_FOLLOW: u64 = 0x400;
+    const ENOENT_OR_EXDEV: [Option<i64>; 2] = [Some(EXDEV), Some(ENOENT)];
+    with_fs(|| {
+        let fd = open("/pf/f", O_RDONLY, "open failed")?;
+        let inner = open("/pf/d/f", O_RDONLY, "open(d/f) failed")?;
+        let wanted = st_ino(inner);
+        fork_process(OTHER);
+        set_task(OTHER);
+        let replaced = call(Syscall::Dup3.raw(), a2(inner, fd, 0));
+        set_task(FAKE_TASK);
+        let link = |pid: &str, new: &[u8], flags: u64| {
+            let old = alloc::format!("/proc/{pid}/fd/{fd}\0");
+            call(
+                Syscall::Linkat.raw(),
+                a4(
+                    AT_FDCWD,
+                    old.as_ptr() as u64,
+                    AT_FDCWD,
+                    new.as_ptr() as u64,
+                    flags,
+                ),
+            )
+        };
+        let other = alloc::format!("{OTHER}");
+        let linked = link(&other, b"/pf/new\0", AT_SYMLINK_FOLLOW);
+        let unfollowed = link("self", b"/pf/unfollowed\0", 0);
+        crate::handlers::__test_set_fsids(FAKE_TASK, 957, 957);
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        let refused = link(&other, b"/pf/refused\0", AT_SYMLINK_FOLLOW);
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_caps_reset();
+        reap_process(OTHER);
+        let new = open("/pf/new", O_RDONLY, "the link was not made");
+        let got = new.and_then(st_ino);
+        for fd in [Ok(fd), Ok(inner), new].into_iter().flatten() {
+            close(fd);
+        }
+        if replaced != Some(fd as i64) {
+            return Err("fixture: dup3 in the child failed");
+        }
+        if linked != Some(0) || got? != wanted? {
+            return Err("linkat of /proc/<pid>/fd/N did not link that process's file");
+        }
+        if !ENOENT_OR_EXDEV.contains(&unfollowed) {
+            return Err("linkat of /proc/self/fd/N without AT_SYMLINK_FOLLOW linked the file");
+        }
+        if refused != Some(EACCES) {
+            return Err("linkat followed another user's /proc/<pid>/fd link");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_linkat_takes_the_other_process_file
+);
+
+/// Opening `/proc/self/fd/N` of an unlinked file is an open of that inode, so
+/// `may_open` checks its mode: a descriptor for reading does not turn into one
+/// for writing.
+fn smoke_abi_procfd_reopen_of_unlinked_file_checks_its_mode() -> TestResult {
+    const O_TRUNC: u64 = 0o1000;
+    with_fs(|| {
+        let mode = b"/pf/f\0";
+        if call(
+            Syscall::Fchmodat.raw(),
+            a2(AT_FDCWD, mode.as_ptr() as u64, 0o644),
+        ) != Some(0)
+        {
+            return Err("fixture: chmod failed");
+        }
+        let fd = open("/pf/f", O_RDONLY, "open failed")?;
+        if !unlink("/pf/f") {
+            return Err("fixture: unlink failed");
+        }
+        let link = alloc::format!("/proc/self/fd/{fd}\0");
+        let reopen = |flags: u64| {
+            let got = call(
+                Syscall::Openat.raw(),
+                a3(AT_FDCWD, link.as_ptr() as u64, flags, 0),
+            );
+            if let Some(new) = got.filter(|&new| new >= 0) {
+                close(new as u64);
+                return Some(0);
+            }
+            got
+        };
+        let as_owner = reopen(O_RDWR);
+        crate::handlers::__test_set_fsids(FAKE_TASK, 957, 957);
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        let read = reopen(O_RDONLY);
+        let path_only = reopen(O_PATH);
+        let write = [reopen(O_WRONLY), reopen(O_RDWR), reopen(O_RDONLY | O_TRUNC)];
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_caps_reset();
+        close(fd);
+        if as_owner != Some(0) {
+            return Err("the owner could not reopen an unlinked file for writing");
+        }
+        if read != Some(0) || path_only != Some(0) {
+            return Err("an unlinked file with mode 0644 could not be reopened for reading");
+        }
+        if write != [Some(EACCES); 3] {
+            return Err("an unlinked file was reopened for writing against its mode");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_reopen_of_unlinked_file_checks_its_mode
+);
+
+/// `nd_jump_link`: following `/proc/self/fd/N` lands on the open file, so the
+/// directories above it are not searched, and `proc_fd_permission` lets a
+/// process search its own `fd` directory whoever that belongs to.
+fn smoke_abi_procfd_link_does_not_walk_to_the_file() -> TestResult {
+    with_fs(|| {
+        let private = b"/pf/p\0";
+        if call_mkdir(private.as_ptr() as u64, 0o700) != Some(0)
+            || !mkdir("/pf/p/d")
+            || !create("/pf/p/d/f")
+        {
+            return Err("fixture: could not make the private directory");
+        }
+        let file = open("/pf/p/d/f", O_RDONLY, "open failed")?;
+        let dir = open("/pf/p/d", O_RDONLY | O_DIRECTORY, "open(dir) failed")?;
+        crate::handlers::__test_set_fsids(FAKE_TASK, 957, 957);
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        crate::proc_task::set_dumpable_of_image(FAKE_TASK, false);
+        let by_name = open("/pf/p/d/f", O_RDONLY, "refused");
+        let reopened = open(
+            &alloc::format!("/proc/self/fd/{file}"),
+            O_RDONLY,
+            "a file behind a private directory could not be reopened",
+        );
+        let below = open(
+            &alloc::format!("/proc/self/fd/{dir}/f"),
+            O_RDONLY,
+            "a file below an open directory could not be reached through its link",
+        );
+        crate::proc_task::set_dumpable_of_image(FAKE_TASK, true);
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_caps_reset();
+        for fd in [Ok(file), Ok(dir), by_name, reopened, below]
+            .into_iter()
+            .flatten()
+        {
+            close(fd);
+        }
+        if by_name.is_ok() {
+            return Err("a file in another user's 0700 directory was opened by name");
+        }
+        reopened.and(below).map(|_| ())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_link_does_not_walk_to_the_file
+);
+
+/// `proc_pid_get_link` asks `ptrace_may_access` wherever a walk meets the
+/// link, so another process's descriptor is not reached through a symlink to
+/// it either.
+fn smoke_abi_procfd_symlink_to_a_link_needs_ptrace_access() -> TestResult {
+    const DAC_READ_SEARCH: u64 = 1 << 2;
+    with_fs(|| {
+        let fd = open("/pf/f", O_RDONLY, "open failed")?;
+        fork_process(OTHER);
+        let linked = symlink(&alloc::format!("/proc/{OTHER}/fd/{fd}"), "/pf/ln");
+        let allowed = open("/pf/ln", O_RDONLY, "root could not open through the link");
+        crate::handlers::__test_set_fsids(FAKE_TASK, 957, 957);
+        crate::handlers::__test_set_caps(FAKE_TASK, DAC_READ_SEARCH, DAC_READ_SEARCH);
+        let refused = open("/pf/ln", O_RDONLY, "refused");
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_caps_reset();
+        for fd in [Ok(fd), allowed, refused].into_iter().flatten() {
+            close(fd);
+        }
+        reap_process(OTHER);
+        if !linked {
+            return Err("fixture: symlink failed");
+        }
+        allowed?;
+        if refused.is_ok() {
+            return Err("a symlink reached another process's descriptor without ptrace access");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_symlink_to_a_link_needs_ptrace_access
+);
+
+/// `proc_pid_get_link` asks for ptrace access whatever the system call that
+/// follows the link does with the file, so a caller without it can neither
+/// change nor look at another process's file through its descriptors.
+fn smoke_abi_procfd_changes_through_a_link_need_ptrace_access() -> TestResult {
+    const R_OK: u64 = 4;
+    const AT_EACCESS: u64 = 0x200;
+    with_fs(|| {
+        // The caller owns the file, so nothing but the link is in the way.
+        let path = c"/pf/f".as_ptr() as u64;
+        let owned = call(Syscall::Fchownat.raw(), a4(AT_FDCWD, path, 957, 957, 0)) == Some(0);
+        let fd = open("/pf/f", O_RDONLY, "open failed")?;
+        fork_process(OTHER);
+        let link = alloc::format!("/proc/{OTHER}/fd/{fd}");
+        let linked = symlink(&link, "/pf/ln");
+        let link = alloc::format!("{link}\0");
+        let link = link.as_ptr() as u64;
+        let mut sb = [0u8; 256];
+        let sb = sb.as_mut_ptr() as u64;
+        let all = |link: u64| {
+            [
+                call(Syscall::Fchmodat.raw(), a2(AT_FDCWD, link, 0o600)),
+                call(Syscall::Fchownat.raw(), a4(AT_FDCWD, link, 957, 957, 0)),
+                call(Syscall::Newfstatat.raw(), a3(AT_FDCWD, link, sb, 0)),
+                call(
+                    Syscall::Faccessat2.raw(),
+                    a3(AT_FDCWD, link, R_OK, AT_EACCESS),
+                ),
+                call(Syscall::Statx.raw(), a4(AT_FDCWD, link, 0, 0x7ff, sb)),
+            ]
+        };
+        let through = c"/pf/ln".as_ptr() as u64;
+        // The fs ids alone change, and with them the effective capabilities.
+        let _ = call(Syscall::Setfsgid.raw(), a0(957));
+        let _ = call(Syscall::Setfsuid.raw(), a0(957));
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, crate::handlers::CAP_FULL_SET);
+        let by_name = call(Syscall::Fchmodat.raw(), a2(AT_FDCWD, path, 0o640));
+        let refused = [all(link), all(through)];
+        // `do_mount` looks its target up before it asks who may mount.
+        let mount = call(
+            Syscall::Mount.raw(),
+            a4(
+                c"tmpfs".as_ptr() as u64,
+                link,
+                c"tmpfs".as_ptr() as u64,
+                0,
+                0,
+            ),
+        );
+        // The real ids are root's still, and `access(2)` goes by them and by
+        // the permitted capabilities, at the end of a symlink as well.
+        let access = |link: u64| call(Syscall::Faccessat.raw(), a2(AT_FDCWD, link, R_OK));
+        let real = [access(link), access(through)];
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_caps_reset();
+        let allowed = all(link);
+        // The other way round: another user's program that root owns.
+        let _ = call(Syscall::Setreuid.raw(), a1(957, u64::from(u32::MAX)));
+        let unreal = [access(link), access(through)];
+        crate::handlers::__test_uidgid_reset();
+        crate::handlers::__test_caps_reset();
+        reap_process(OTHER);
+        close(fd);
+        if !owned || !linked || by_name != Some(0) {
+            return Err("fixture: the caller does not own the file");
+        }
+        if refused != [[Some(EACCES); 5]; 2] || mount != Some(EACCES) {
+            return Err("another user's /proc/<pid>/fd link was followed without ptrace access");
+        }
+        if allowed != [Some(0); 5] {
+            return Err("root could not follow another process's /proc/<pid>/fd link");
+        }
+        if real != [Some(0); 2] || unreal != [Some(EACCES); 2] {
+            return Err("access(2) did not follow the link by the caller's real ids");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_changes_through_a_link_need_ptrace_access
 );
 
 // ─────────────────────── the name follows the file ───────────────────────
@@ -693,6 +1316,131 @@ fn smoke_abi_procfd_unlink_reads_deleted() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/procfd", smoke_abi_procfd_unlink_reads_deleted);
+
+/// One path is two places once a mount namespace has a mount of its own there:
+/// what is renamed or removed on it says nothing about a file that was opened
+/// on the other mount. A mount that both namespaces have is one place.
+fn smoke_abi_procfd_name_is_of_the_mount_it_was_opened_on() -> TestResult {
+    const CLONE_NEWNS: u64 = 0x0002_0000;
+    with_fs(|| {
+        let file = open("/pf/f", O_RDONLY, "open failed")?;
+        let inner = open("/pf/d/f", O_RDONLY, "open(d/f) failed")?;
+        let dir = open("/pf/d", O_RDONLY | O_DIRECTORY, "open(dir) failed")?;
+        let r = (|| {
+            if call(Syscall::Unshare.raw(), a0(CLONE_NEWNS)) != Some(0) {
+                return Err("fixture: unshare(CLONE_NEWNS) failed");
+            }
+            if !rename("/pf/f", "/pf/g") {
+                return Err("fixture: rename on the shared mount failed");
+            }
+            expect(
+                file,
+                "/pf/g",
+                "a rename in a copied namespace is not followed by the file",
+            )?;
+            let mounted = call(
+                Syscall::Mount.raw(),
+                a4(
+                    c"tmpfs".as_ptr() as u64,
+                    c"/pf".as_ptr() as u64,
+                    c"tmpfs".as_ptr() as u64,
+                    0,
+                    0,
+                ),
+            );
+            if mounted != Some(0) {
+                return Err("fixture: could not mount over /pf");
+            }
+            if !create("/pf/g") || !mkdir("/pf/d") || !create("/pf/d/f") {
+                return Err("fixture: could not fill the second tmpfs");
+            }
+            let own = open("/pf/g", O_RDONLY, "open on the second tmpfs failed")?;
+            let done = rename("/pf/d", "/pf/e") && unlink("/pf/e/f") && unlink("/pf/g");
+            let gone = expect(
+                own,
+                "/pf/g (deleted)",
+                "a file removed on its own mount does not read (deleted)",
+            );
+            close(own);
+            if !done {
+                return Err("fixture: changes on the second tmpfs failed");
+            }
+            gone?;
+            expect(
+                file,
+                "/pf/g",
+                "unlink on another mount renamed a file opened on this one",
+            )?;
+            expect(
+                dir,
+                "/pf/d",
+                "rename on another mount renamed a directory opened on this one",
+            )?;
+            expect(
+                inner,
+                "/pf/d/f",
+                "rename on another mount renamed a file below that directory",
+            )
+        })();
+        crate::handlers::clear_current_mount_namespace_for_test();
+        for fd in [file, inner, dir] {
+            close(fd);
+        }
+        r
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_name_is_of_the_mount_it_was_opened_on
+);
+
+/// A directory bound over itself, as service sandboxes do for the paths they
+/// may write, is the same directory: a name changed on either mount changes
+/// for a file opened on the other.
+fn smoke_abi_procfd_name_is_followed_across_a_self_bind() -> TestResult {
+    const CLONE_NEWNS: u64 = 0x0002_0000;
+    const MS_BIND: u64 = 1 << 12;
+    with_fs(|| {
+        let before = open("/pf/d/f", O_RDONLY, "open(d/f) failed")?;
+        let r = (|| {
+            if call(Syscall::Unshare.raw(), a0(CLONE_NEWNS)) != Some(0) {
+                return Err("fixture: unshare(CLONE_NEWNS) failed");
+            }
+            let path = c"/pf/d".as_ptr() as u64;
+            if call(Syscall::Mount.raw(), a4(path, path, 0, MS_BIND, 0)) != Some(0) {
+                return Err("fixture: could not bind the directory over itself");
+            }
+            if !rename("/pf/d/f", "/pf/d/g") {
+                return Err("fixture: rename on the bind mount failed");
+            }
+            expect(
+                before,
+                "/pf/d/g",
+                "a rename on the bind mount is not followed by a file below it",
+            )?;
+            let on_bind = open("/pf/d/g", O_RDONLY, "open on the bind mount failed")?;
+            crate::handlers::clear_current_mount_namespace_for_test();
+            let done = unlink("/pf/d/g");
+            let gone = expect(
+                on_bind,
+                "/pf/d/g (deleted)",
+                "an unlink below the bind mount is not seen by a file on it",
+            );
+            close(on_bind);
+            if !done {
+                return Err("fixture: unlink failed");
+            }
+            gone
+        })();
+        crate::handlers::clear_current_mount_namespace_for_test();
+        close(before);
+        r
+    })
+}
+kernel_test_in!(
+    "syscall_abi/procfd",
+    smoke_abi_procfd_name_is_followed_across_a_self_bind
+);
 
 // ─────────────────────── files with no path ───────────────────────
 

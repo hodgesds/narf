@@ -185,3 +185,297 @@ mod tests {
         assert_eq!(sd_base(4), 0x100);
     }
 }
+
+/// Module-card registration gate (#3963): a `.ko` body may call
+/// `narf_snd_card_register` only when it answers every `SND_OP_*`
+/// its card advertises — no dead cards. Op numbers are
+/// `modules/src/kabi_sound_abi.rs` (OPEN=1 .. CONTROL_TLV=17);
+/// the mask bit for op `n` is `1 << n`. Playback-only HDA needs
+/// the stream set plus WRITE and controls; capture adds READ.
+pub const SND_OP_OPEN: u32 = 1;
+pub const SND_OP_CLOSE: u32 = 2;
+pub const SND_OP_CONFIGURE: u32 = 3;
+pub const SND_OP_PREPARE: u32 = 4;
+pub const SND_OP_START: u32 = 5;
+pub const SND_OP_STOP: u32 = 6;
+pub const SND_OP_DRAIN: u32 = 7;
+pub const SND_OP_POINTER: u32 = 11;
+pub const SND_OP_WRITE: u32 = 12;
+pub const SND_OP_READ: u32 = 13;
+pub const SND_OP_GET_CONTROL: u32 = 15;
+pub const SND_OP_SET_CONTROL: u32 = 16;
+
+const fn op_bit(op: u32) -> u32 {
+    1u32 << op
+}
+
+/// Ops a playback card must answer before registering.
+pub const REQUIRED_PLAYBACK_OPS: u32 = op_bit(SND_OP_OPEN)
+    | op_bit(SND_OP_CLOSE)
+    | op_bit(SND_OP_CONFIGURE)
+    | op_bit(SND_OP_PREPARE)
+    | op_bit(SND_OP_START)
+    | op_bit(SND_OP_STOP)
+    | op_bit(SND_OP_DRAIN)
+    | op_bit(SND_OP_POINTER)
+    | op_bit(SND_OP_WRITE)
+    | op_bit(SND_OP_GET_CONTROL)
+    | op_bit(SND_OP_SET_CONTROL);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardRegisterVerdict {
+    Admit,
+    /// Missing required ops, as an op mask.
+    RefuseMissingOps(u32),
+    /// Zero-copy/mmap advertised without the datapath ABI stage
+    /// that can honour it (#3963 slice 4: never fake mmap with a
+    /// bounce buffer).
+    RefuseFakeMmap,
+}
+
+pub const fn card_register_verdict(
+    answered_ops: u32,
+    capture: bool,
+    advertises_mmap: bool,
+    zero_copy_datapath: bool,
+) -> CardRegisterVerdict {
+    if advertises_mmap && !zero_copy_datapath {
+        return CardRegisterVerdict::RefuseFakeMmap;
+    }
+    let mut required = REQUIRED_PLAYBACK_OPS;
+    if capture {
+        required |= op_bit(SND_OP_READ);
+    }
+    let missing = required & !answered_ops;
+    if missing != 0 {
+        return CardRegisterVerdict::RefuseMissingOps(missing);
+    }
+    CardRegisterVerdict::Admit
+}
+
+#[cfg(test)]
+mod lane8_card_gate_tests {
+    use super::*;
+    #[test]
+    fn no_dead_cards() {
+        assert_eq!(
+            card_register_verdict(REQUIRED_PLAYBACK_OPS, false, false, false),
+            CardRegisterVerdict::Admit
+        );
+        // Capture without READ is a dead capture PCM.
+        assert!(matches!(
+            card_register_verdict(REQUIRED_PLAYBACK_OPS, true, false, false),
+            CardRegisterVerdict::RefuseMissingOps(_)
+        ));
+        assert_eq!(
+            card_register_verdict(REQUIRED_PLAYBACK_OPS, false, true, false),
+            CardRegisterVerdict::RefuseFakeMmap
+        );
+        assert_eq!(
+            card_register_verdict(0, false, false, false),
+            CardRegisterVerdict::RefuseMissingOps(REQUIRED_PLAYBACK_OPS)
+        );
+    }
+}
+
+/// Analog PCM admission beyond the stereo 48 kHz floor (census gap 3): the
+/// converter must advertise the rate, channel count is 1..=8, sample width
+/// is one of the HDA widths, and the rate must be a standard audio rate the
+/// SDnFMT encoding can express.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HdaAnalogRateInput {
+    /// rate hz.
+    pub rate_hz: u32,
+    /// channels.
+    pub channels: u32,
+    /// bits.
+    pub bits: u32,
+    /// converter supports.
+    pub converter_supports: bool,
+}
+
+/// Outcome of the analog PCM rate/channel admission core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HdaAnalogRateDecision {
+    /// Accept.
+    Accept,
+    /// RefuseRate.
+    RefuseRate,
+    /// RefuseChannels.
+    RefuseChannels,
+    /// RefuseBits.
+    RefuseBits,
+}
+
+/// Decide the hda analog rate outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_hda_analog_rate(input: HdaAnalogRateInput) -> HdaAnalogRateDecision {
+    if !input.converter_supports {
+        return HdaAnalogRateDecision::RefuseRate;
+    }
+    if input.channels == 0 || input.channels > 8 {
+        return HdaAnalogRateDecision::RefuseChannels;
+    }
+    if !(input.bits == 16 || input.bits == 20 || input.bits == 24 || input.bits == 32) {
+        return HdaAnalogRateDecision::RefuseBits;
+    }
+    if !(input.rate_hz == 8000
+        || input.rate_hz == 16000
+        || input.rate_hz == 32000
+        || input.rate_hz == 44100
+        || input.rate_hz == 48000
+        || input.rate_hz == 88200
+        || input.rate_hz == 96000
+        || input.rate_hz == 176400
+        || input.rate_hz == 192000)
+    {
+        return HdaAnalogRateDecision::RefuseRate;
+    }
+    HdaAnalogRateDecision::Accept
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn hda_analog_rate_decision_code(decision: HdaAnalogRateDecision) -> u32 {
+    match decision {
+        HdaAnalogRateDecision::Accept => 0,
+        HdaAnalogRateDecision::RefuseRate => 1,
+        HdaAnalogRateDecision::RefuseChannels => 2,
+        HdaAnalogRateDecision::RefuseBits => 3,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn hda_analog_rate_is_refusal(decision: HdaAnalogRateDecision) -> bool {
+    matches!(
+        decision,
+        HdaAnalogRateDecision::RefuseRate
+            | HdaAnalogRateDecision::RefuseChannels
+            | HdaAnalogRateDecision::RefuseBits
+    )
+}
+
+#[cfg(test)]
+mod hda_analog_rate_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn hda_analog_rate_decision_table() {
+        assert_eq!(
+            decide_hda_analog_rate(HdaAnalogRateInput {
+                rate_hz: 48000,
+                channels: 2,
+                bits: 16,
+                converter_supports: false
+            }),
+            HdaAnalogRateDecision::RefuseRate
+        );
+        assert_eq!(
+            decide_hda_analog_rate(HdaAnalogRateInput {
+                rate_hz: 48000,
+                channels: 9,
+                bits: 16,
+                converter_supports: true
+            }),
+            HdaAnalogRateDecision::RefuseChannels
+        );
+        assert_eq!(
+            decide_hda_analog_rate(HdaAnalogRateInput {
+                rate_hz: 48000,
+                channels: 2,
+                bits: 12,
+                converter_supports: true
+            }),
+            HdaAnalogRateDecision::RefuseBits
+        );
+        assert_eq!(
+            decide_hda_analog_rate(HdaAnalogRateInput {
+                rate_hz: 12345,
+                channels: 2,
+                bits: 16,
+                converter_supports: true
+            }),
+            HdaAnalogRateDecision::RefuseRate
+        );
+        assert_eq!(
+            decide_hda_analog_rate(HdaAnalogRateInput {
+                rate_hz: 96000,
+                channels: 2,
+                bits: 24,
+                converter_supports: true
+            }),
+            HdaAnalogRateDecision::Accept
+        );
+        assert_eq!(
+            hda_analog_rate_decision_code(HdaAnalogRateDecision::Accept),
+            0
+        );
+        assert!(hda_analog_rate_is_refusal(
+            HdaAnalogRateDecision::RefuseRate
+        ));
+    }
+}
+
+/// HDA `.ko` body probe sequence (#3963 slice 1): the order
+/// the module body runs behind the PCM+mixer KABI and the
+/// rollback on failure. The card registers only after the
+/// codec walk answers every advertised `SND_OP_*`
+/// (`card_register_verdict`); a failure before registration
+/// publishes nothing, and unregister precedes CORB/RIRB stop
+/// on remove. Zero-copy mmap stays refused by that verdict
+/// until the datapath stage exists -- no bounce-buffer fake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HdaBodyStep {
+    ControllerReset,
+    CorbRirbStart,
+    CodecWalk,
+    CardRegister,
+}
+
+pub const HDA_BODY_PROBE: [HdaBodyStep; 4] = [
+    HdaBodyStep::ControllerReset,
+    HdaBodyStep::CorbRirbStart,
+    HdaBodyStep::CodecWalk,
+    HdaBodyStep::CardRegister,
+];
+
+/// Whether the body may register: every required op answered
+/// for the directions the card advertises.
+pub const fn hda_body_may_register(
+    answered_ops: u32,
+    capture: bool,
+    mmap_advertised: bool,
+    zero_copy_datapath: bool,
+) -> bool {
+    matches!(
+        card_register_verdict(answered_ops, capture, mmap_advertised, zero_copy_datapath),
+        CardRegisterVerdict::Admit
+    )
+}
+
+#[cfg(test)]
+mod hda_body_tests {
+    use super::*;
+    #[test]
+    fn register_only_with_full_ops() {
+        assert!(hda_body_may_register(
+            REQUIRED_PLAYBACK_OPS,
+            false,
+            false,
+            false
+        ));
+        assert!(!hda_body_may_register(0, false, false, false));
+        assert!(!hda_body_may_register(
+            REQUIRED_PLAYBACK_OPS,
+            false,
+            true,
+            false
+        ));
+        assert_eq!(HDA_BODY_PROBE[3], HdaBodyStep::CardRegister);
+    }
+}

@@ -1665,7 +1665,7 @@ kernel_test_in!(
 );
 
 /// Review item 1, the out-of-lock case: an unmapped dirty page; a write
-/// that does not take the file lock (AIO, a splice sink) samples its stamp;
+/// that does not take the file lock (a splice sink) samples its stamp;
 /// a batch that copied the page before that write puts the older bytes on
 /// the file after it. Completing, the batch must not settle the page — on a
 /// filesystem without a cache generation that freed it, on one with a

@@ -15,12 +15,21 @@
  *   2. Multiboot2 (`.multiboot2_header` in the first 32 KiB of the
  *      file) — Limine, GRUB, and any other multiboot2-aware loader.
  *      Loader sets EAX = 0x36d76289 and EBX = phys(mbi struct).
- *   3. bzImage / kexec (#4008) — purgatory enters `bzimage_entry64`
- *      (image offset 0x200, the protocol's 64-bit entry) in long mode
- *      with RSI = phys(`boot_params`). The shim drops back to 32-bit
- *      protected mode with paging off and enters `_start` with
- *      EAX = 0x4e425a49 (`bzimage::BOOT_MAGIC`), EBX = phys(boot_params),
- *      so slide / relocation / paging bring-up is shared, not forked.
+ *   3. bzImage / kexec (#4008) — two entries, one handoff:
+ *      `bzimage_entry64` (image offset 0x200, the protocol's 64-bit
+ *      entry) is entered in long mode with RSI = phys(`boot_params`)
+ *      and drops back to 32-bit protected mode with paging off;
+ *      `bzimage_entry32` (image offset 0, the protocol's 32-bit
+ *      entry) is entered in 32-bit protected mode, paging off, flat
+ *      segments, with ESI = phys(`boot_params`). The 32-bit entry is
+ *      the one kexec-tools' userspace bzImage loader uses when the
+ *      image does not claim `XLF_CAN_BE_LOADED_ABOVE_4G` (the
+ *      bzImage64 loaders, userspace and `kexec_file_load` alike,
+ *      probe-reject such an image), so without it the payload base
+ *      was padding a loader would jump into (#4158). Both enter
+ *      `_start` with EAX = 0x4e425a49 (`bzimage::BOOT_MAGIC`),
+ *      EBX = phys(boot_params), so slide / relocation / paging
+ *      bring-up is shared, not forked.
  *
  * The code in `_start` doesn't need to know which protocol it was
  * launched under: it just stashes EAX + EBX in (RDI, RSI) for
@@ -114,6 +123,23 @@ _start:
     sub ebp, offset .Lwhere
     test ebp, 0x1FFFFF
     jnz .Lplaced_bad
+
+    /* Paint the stack + guard below it (#4036, the aarch64
+     * boot_stack shape): overflow past stack_bottom changes
+     * guard words instead of silently corrupting the reloc_*
+     * scratch / page tables below. eax/ebx/ebp preserved. */
+    mov ecx, offset stack_guard_bottom
+    add ecx, ebp
+    mov edx, offset stack_top
+    add edx, ebp
+    mov esi, 0x4b535441
+.Lpaint_boot_stack:
+    cmp ecx, edx
+    jae .Lpainted_boot_stack
+    mov [ecx], esi
+    add ecx, 4
+    jmp .Lpaint_boot_stack
+.Lpainted_boot_stack:
 
     /* Stack: 64 KiB in .boot.data, in the running image. */
     mov esp, offset stack_top
@@ -1014,9 +1040,44 @@ reloc_avoid:    .fill 32, 8, 0                  /* 32 x (base, length) */
  * 16 rather than 8 because that is what the SysV ABI wants at a function
  * boundary, so the fix does not depend on the guard's threshold. */
 .align 16
+/* Painted guard below the boot stack (#4036): checked after
+ * init by x86_64::boot_stack::usage, mirroring aarch64. */
+.global stack_guard_bottom
+stack_guard_bottom:
+    .skip 4096 * 4
+.global stack_bottom
 stack_bottom:
     .skip 4096 * 16
+.global stack_top
 stack_top:
+
+/* ─── bzImage 32-bit entry (kexec, #4008/#4158) ───────────────────── */
+/*
+ * The Linux x86 boot protocol's 32-bit entry: the loader has loaded
+ * the protected-mode payload at `code32_start` and jumps to its base
+ * in 32-bit protected mode, paging off, CS/DS/ES/SS flat 4 GiB,
+ * interrupts off, ESI = physical address of `boot_params`, ESP a
+ * usable stack. That is exactly `_start`'s native state except the
+ * handoff registers, so this stub only moves ESI to EBX, loads the
+ * boot magic, and jumps relative to `_start` (the physical delta
+ * cancels in a relative jump; `_start` re-derives and validates it:
+ * 2 MiB grid, not below the link base, stopping visibly otherwise).
+ * No stack is touched and no absolute address is referenced.
+ *
+ * The linker script pins this section at image offset 0, inside what
+ * used to be 512 bytes of padding before the 64-bit shim at 0x200;
+ * the ASSERTs there pin both offsets.
+ */
+.section .boot.bzimage32, "ax"
+.code32
+.global bzimage_entry32
+.type bzimage_entry32, @function
+bzimage_entry32:
+    cli
+    cld
+    mov ebx, esi                        /* boot_params, for _start's EBX */
+    mov eax, 0x4e425a49                 /* bzimage::BOOT_MAGIC */
+    jmp _start
 
 /* ─── bzImage 64-bit entry shim (kexec, #4008) ────────────────────── */
 /*
@@ -1038,9 +1099,11 @@ stack_top:
  * turn paging off, and enter `_start` with the handoff in EAX/EBX
  * exactly as multiboot2 leaves it. Everything after that — including
  * the placement rules (`_start` runs the image at its link address
- * or a 2 MiB multiple above it, which is why the setup header
- * honestly says `relocatable_kernel = 0` and `pref_address` is the
- * link base) — is the existing, exercised path.
+ * or a 2 MiB multiple above it, below 4 GiB; the setup header says
+ * `relocatable_kernel = 1` with `pref_address` at the link base so
+ * loaders place it on that grid at or above the base — see the
+ * honesty contract in `boot/protocol/src/bzimage.rs`) — is the
+ * existing, exercised path.
  *
  * Constraints honored here:
  *   - No stack is assumed: purgatory's is not part of the protocol

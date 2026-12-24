@@ -101,6 +101,8 @@ pub fn add_device(mtd: &Arc<MtdInfo>) -> Result<i32, MtdError> {
     // device_register() and the mtdNro device_create(): the sysfs
     // nodes, and on first use /dev/mtd* and /proc/mtd.
     crate::class::device_added(mtd);
+    // mtd_nvmem_add(): the device as an NVMEM provider.
+    crate::nvmem::mtd_nvmem_add(mtd);
     let users = USERS.lock().clone();
     for u in &users {
         (u.add)(mtd);
@@ -126,6 +128,9 @@ pub fn del_device(mtd: &Arc<MtdInfo>) -> Result<(), MtdError> {
     for u in &users {
         (u.remove)(mtd);
     }
+    // mtd_device_release()'s nvmem_unregister(mtd->nvmem), before the
+    // class device goes.
+    crate::nvmem::mtd_nvmem_remove(mtd);
     crate::class::device_removed(mtd);
     let mut t = TABLE.lock();
     if let Some(slot) = t.get_mut(index as usize) {
@@ -194,14 +199,23 @@ pub fn unregister_user(name: &str) {
     }
 }
 
-/// Registry contents saved by [`__snapshot_for_test`].
-pub type Snapshot = (Vec<Option<Arc<MtdInfo>>>, Vec<MtdUser>);
+/// Registry contents saved by [`__snapshot_for_test`], with the
+/// NVMEM providers.
+pub type Snapshot = (
+    Vec<Option<Arc<MtdInfo>>>,
+    Vec<MtdUser>,
+    crate::nvmem::Snapshot,
+);
 
 /// Test-only: snapshot of the table, for tests that must leave the
 /// boot-time devices in place.
 #[doc(hidden)]
 pub fn __snapshot_for_test() -> Snapshot {
-    (TABLE.lock().clone(), USERS.lock().clone())
+    (
+        TABLE.lock().clone(),
+        USERS.lock().clone(),
+        crate::nvmem::__snapshot_for_test(),
+    )
 }
 
 /// Test-only: put back a [`__snapshot_for_test`] snapshot. Indices of
@@ -209,7 +223,8 @@ pub fn __snapshot_for_test() -> Snapshot {
 #[doc(hidden)]
 pub fn __restore_for_test(snapshot: Snapshot) {
     crate::class::set_publishing(true);
-    let (table, users) = snapshot;
+    let (table, users, providers) = snapshot;
+    crate::nvmem::__restore_for_test(providers);
     {
         let t = TABLE.lock();
         for d in t.iter().flatten() {
@@ -232,7 +247,7 @@ pub fn __restore_for_test(snapshot: Snapshot) {
 /// devices go back to `-1`).
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    __restore_for_test((Vec::new(), Vec::new()));
+    __restore_for_test((Vec::new(), Vec::new(), Vec::new()));
     // Devices the smokes register get no sysfs nodes: the boot
     // devices' nodes stay as they are until the snapshot is back.
     crate::class::set_publishing(false);

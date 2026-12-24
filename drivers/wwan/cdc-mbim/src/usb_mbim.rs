@@ -528,7 +528,7 @@ pub fn attached_mbim_count() -> usize {
 /// bring-up. Returns `Ok` on claim, mirroring the rtl8xxxu pattern.
 pub fn probe(device: Arc<USBDevice>, _hub_port: Option<(u8, u8)>) -> Result<(), UsbProbeError> {
     {
-        let key = (device.controller().id(), device.slot_id());
+        let key = (device.controller_id(), device.slot_id());
         let mut claimed = MBIM_CLAIMED_SLOTS.lock();
         if claimed.contains(&key) {
             return Ok(());
@@ -550,7 +550,7 @@ pub fn probe(device: Arc<USBDevice>, _hub_port: Option<(u8, u8)>) -> Result<(), 
                 device.slot_id(),
                 e
             );
-            let key = (device.controller().id(), device.slot_id());
+            let key = (device.controller_id(), device.slot_id());
             let mut claimed = MBIM_CLAIMED_SLOTS.lock();
             claimed.retain(|s| *s != key);
         }
@@ -716,7 +716,7 @@ async fn bring_up(device: Arc<USBDevice>) -> Result<(), WwanError> {
         max_control_message: function.descriptor.max_control_message,
     }));
     let record = Arc::new(UsbMbimDevice {
-        controller: device.controller().id(),
+        controller: device.controller_id(),
         slot_id: device.slot_id(),
         transport: transport.clone(),
         modem: IrqSafeSpinLock::new(Some(modem)),

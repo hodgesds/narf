@@ -33,6 +33,9 @@ pub struct FsConfig {
     pub tag: [u8; FS_TAG_LEN],
     pub tag_len: usize,
     pub num_request_queues: u32,
+    /// `notify_buf_size` (le32 @40), valid only under
+    /// VIRTIO_FS_F_NOTIFICATION; 0 when absent/short.
+    pub notify_buf_size: u32,
 }
 
 impl FsConfig {
@@ -58,9 +61,20 @@ pub fn decode_device_config(bytes: &[u8]) -> Option<FsConfig> {
         bytes[FS_TAG_LEN + 2],
         bytes[FS_TAG_LEN + 3],
     ]);
+    let notify_buf_size = if bytes.len() >= FS_CONFIG_LEN + 4 {
+        u32::from_le_bytes([
+            bytes[FS_CONFIG_LEN],
+            bytes[FS_CONFIG_LEN + 1],
+            bytes[FS_CONFIG_LEN + 2],
+            bytes[FS_CONFIG_LEN + 3],
+        ])
+    } else {
+        0
+    };
     Some(FsConfig {
         tag,
         tag_len,
         num_request_queues: nrq,
+        notify_buf_size,
     })
 }

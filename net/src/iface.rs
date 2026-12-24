@@ -1318,12 +1318,34 @@ pub fn register(name: &str, mac: [u8; 6], send: SendFn) -> String {
     register_infallible(register_inner(name, mac, send, None, None, 0))
 }
 
+/// -ENFILE for a `%d` pattern whose next name does not fit in `IFNAMSIZ`
+/// (`__dev_alloc_name`). User space makes its devices under the RTNL, so the
+/// registration that follows gets this very name. Not part of
+/// [`register_inner`], which is on the kernel's deepest call path.
+#[inline(never)]
+fn check_pattern_fits(pattern: &str, mac: [u8; 6]) -> Result<(), i32> {
+    const ENFILE: i32 = 23;
+    const IFNAMSIZ: usize = 16;
+    if !pattern.contains("%d") {
+        return Ok(());
+    }
+    let g = IFACES.lock();
+    let reserved = RESERVED.lock();
+    let name = alloc_name(g.as_deref().unwrap_or(&[]), &reserved, pattern, Some(mac));
+    if name.len() >= IFNAMSIZ {
+        return Err(ENFILE);
+    }
+    Ok(())
+}
+
 /// [`register`] with Linux `register_netdevice`'s result: `ifindex` 0 takes
 /// the next free index, another one that index (`dev_index_reserve`:
 /// -EBUSY when a device has it, -EINVAL above `INT_MAX`); a
 /// `NETDEV_REGISTER` notifier's errno unregisters the new device again
-/// (`unregister_netdevice_queue`) and is returned.
+/// (`unregister_netdevice_queue`) and is returned. A `%d` pattern with no
+/// unit number left that fits in `IFNAMSIZ` is -ENFILE (`__dev_alloc_name`).
 pub fn try_register(name: &str, mac: [u8; 6], send: SendFn, ifindex: u32) -> Result<String, i32> {
+    check_pattern_fits(name, mac)?;
     register_inner(name, mac, send, None, None, ifindex).map_err(|(_, e)| e)
 }
 
@@ -1386,6 +1408,7 @@ pub fn try_register_with_context(
     send: SendCtxFn,
     ifindex: u32,
 ) -> Result<String, i32> {
+    check_pattern_fits(name, mac)?;
     register_inner(
         name,
         mac,
@@ -1679,6 +1702,24 @@ fn register_inner(
     Ok(name)
 }
 
+/// What was configured on the device `name`, which is gone: its place in a
+/// bridge (`br_device_event` NETDEV_UNREGISTER), and its addresses, routes and
+/// neighbours (`inetdev_destroy`, `addrconf_ifdown`). Not part of
+/// [`unregister`], which is on the kernel's deepest call path.
+#[inline(never)]
+fn forget_configuration(name: &str) {
+    if let Some(bridge) = crate::bridge::bridge_of_port(name) {
+        let _ = crate::bridge::remove_port(&bridge, name);
+    }
+    crate::ipv4::remove_interface_binding(name);
+    crate::ifaddr::remove_interface(name);
+    crate::route::remove_interface(name);
+    crate::ipv6::addrs::remove_interface(name);
+    crate::ipv6::route::remove_interface(name);
+    crate::ipv6::ndp::remove_interface(name);
+    crate::ipv6_stack::remove_interface(name);
+}
+
 /// Remove a registered interface by name. Any snapshots copied before this
 /// call retain only the permanent in-tree dispatch trampoline; their cookie
 /// resolves fail-closed once the owning device context is removed.
@@ -1713,9 +1754,10 @@ pub fn unregister(name: &str) -> bool {
         // state of the device's RX queues goes with it.
         if let Some(old) = old.as_ref() {
             crate::rps::remove_device(old.ifindex);
+            crate::xps::netdev_xps_release(old.ifindex);
             crate::macsec::netdev_unregister(old);
         }
-        crate::ipv4::remove_interface_binding(name);
+        forget_configuration(name);
         crate::udp_sock::remove_interface(name);
         crate::arp_cache::remove_interface(name);
         crate::tcp_stack::neigh_del_timers_on(name);
@@ -1987,6 +2029,13 @@ pub fn dev_sw_netstats_tx_add(name: &str, packets: u64, len: usize) {
     });
 }
 
+/// `DEV_STATS_ADD(dev, tx_errors, n)`.
+pub fn note_tx_errors(name: &str, n: u64) {
+    with_stats_mut(name, |stats| {
+        stats.tx_errs = stats.tx_errs.saturating_add(n);
+    });
+}
+
 /// `DEV_STATS_ADD(dev, tx_dropped, n)`.
 pub fn note_tx_dropped(name: &str, n: u64) {
     with_stats_mut(name, |stats| {
@@ -1998,6 +2047,27 @@ pub fn note_tx_dropped(name: &str, n: u64) {
 pub fn note_rx_errors(name: &str, n: u64) {
     with_stats_mut(name, |stats| {
         stats.rx_errs = stats.rx_errs.saturating_add(n);
+    });
+}
+
+/// `DEV_STATS_ADD(dev, tx_carrier_errors, n)`.
+pub fn note_tx_carrier_errors(name: &str, n: u64) {
+    with_stats_mut(name, |stats| {
+        stats.tx_carrier = stats.tx_carrier.saturating_add(n);
+    });
+}
+
+/// `DEV_STATS_ADD(dev, collisions, n)`.
+pub fn note_collisions(name: &str, n: u64) {
+    with_stats_mut(name, |stats| {
+        stats.tx_colls = stats.tx_colls.saturating_add(n);
+    });
+}
+
+/// `DEV_STATS_ADD(dev, tx_aborted_errors, n)`.
+pub fn note_tx_aborted_errors(name: &str, n: u64) {
+    with_stats_mut(name, |stats| {
+        stats.tx_aborted_errors = stats.tx_aborted_errors.saturating_add(n);
     });
 }
 
@@ -2125,6 +2195,24 @@ fn send_dispatch(entry: &NetIfaceEntry) -> SendDispatch {
     }
 }
 
+/// Install an owned-frame send hook with a device cookie, without
+/// zero-copy pools: the hook receives the owned [`crate::Frame`]
+/// (and with it `tx_timing()`'s hardware-timestamp cookie), which
+/// the slice hooks cannot carry. Drivers whose TX path copies from
+/// the frame payload use this so timed frames are not refused at
+/// `xmit_owned`. Re-registration clears it.
+pub fn set_owned_send_context(name: &str, cookie: u64, send: SendFrameCtxFn) -> bool {
+    let mut g = IFACES.lock();
+    let Some(e) = g
+        .as_mut()
+        .and_then(|v| v.iter_mut().find(|e| e.name == name))
+    else {
+        return false;
+    };
+    e.send_frame_context = Some((cookie, send));
+    true
+}
+
 /// Install a send hook that receives the skb fields ([`SendInfoCtxFn`])
 /// on the registered interface `name`; from then on every lent frame
 /// reaches it with the sender's `skb->priority` and recorded RX queue.
@@ -2162,6 +2250,34 @@ pub fn send_on(iface_name: &str, frame: &[u8]) -> Result<(), ()> {
     };
     let result = send.call(frame, crate::TxMeta::plain());
     record_tx_result(&name, frame.len(), result.is_ok());
+    result
+}
+
+/// [`send_on`] for the device named `iface_name` in `net_ns_id`; `Err` when
+/// that namespace has no such device.
+pub fn send_on_in(net_ns_id: u64, iface_name: &str, frame: &[u8]) -> Result<(), ()> {
+    if net_ns_id != 0 && iface_name == "lo" {
+        let lo = namespace_loopback_snapshot(net_ns_id).ok_or(())?;
+        return if lo.link_up {
+            lo.xmit_direct(frame)
+        } else {
+            Err(())
+        };
+    }
+    let send = {
+        let g = IFACES.lock();
+        let v = g.as_ref().ok_or(())?;
+        let e = v
+            .iter()
+            .find(|e| e.net_ns_id == net_ns_id && e.name == iface_name)
+            .ok_or(())?;
+        if e.link_layer != LinkLayer::Ethernet {
+            return Err(());
+        }
+        send_dispatch(e)
+    };
+    let result = send.call(frame, crate::TxMeta::plain());
+    record_tx_result(iface_name, frame.len(), result.is_ok());
     result
 }
 
@@ -2671,13 +2787,26 @@ impl Ipv4Egress {
 /// Keep the output device and next hop from one FIB lookup. If no Ethernet
 /// route exists, preserve the direct-send fallback through the primary NIC.
 pub(crate) fn ethernet_route_in(net_ns_id: u64, dst: [u8; 4], oif: u32) -> Option<Ipv4Egress> {
+    ethernet_route_marked_in(net_ns_id, dst, oif, 0)
+}
+
+/// [`ethernet_route_in`] with `flowi4_mark` (SO_MARK fwmark policy
+/// routing, #4093).
+pub(crate) fn ethernet_route_marked_in(
+    net_ns_id: u64,
+    dst: [u8; 4],
+    oif: u32,
+    mark: u32,
+) -> Option<Ipv4Egress> {
     if oif != 0 {
         let dev = by_index_in(net_ns_id, oif)?;
         let route =
             crate::route::route_lookup_oif_in(net_ns_id, crate::ipv4::Ipv4Addr(dst), &dev.name);
         return Some(Ipv4Egress::from_route(dev, route));
     }
-    if let Some(route) = crate::route::route_lookup_in(net_ns_id, crate::ipv4::Ipv4Addr(dst)) {
+    if let Some(route) =
+        crate::route::route_lookup_marked_in(net_ns_id, crate::ipv4::Ipv4Addr(dst), mark)
+    {
         if let Some(dev) = lookup_in(net_ns_id, &route.iface) {
             if dev.link_layer == LinkLayer::Ethernet {
                 return Some(Ipv4Egress::from_route(dev, route));
@@ -2824,7 +2953,8 @@ impl NetIfaceSnapshot {
         meta: crate::TxMeta,
         info: TxSkbInfo,
     ) -> Result<(), crate::txq::TxRefusal> {
-        if self.link_layer != LinkLayer::Ethernet {
+        // IPsec-offload frames go through `xmit_lent`'s validation only.
+        if self.link_layer != LinkLayer::Ethernet || meta.xfrm.is_some() {
             return Err(crate::txq::TxRefusal::Dropped);
         }
         // With `fq` grafted, a data segment goes through the qdisc
@@ -2884,7 +3014,8 @@ impl NetIfaceSnapshot {
         charge: Option<crate::txq::TxCharge>,
         info: TxSkbInfo,
     ) -> Result<(), crate::txq::TxRefusal> {
-        if self.link_layer != LinkLayer::Ethernet {
+        // IPsec-offload frames go through `xmit_lent`'s validation only.
+        if self.link_layer != LinkLayer::Ethernet || meta.xfrm.is_some() {
             return Err(crate::txq::TxRefusal::Dropped);
         }
         if let Some(txq) = self.fq_pacing_queue(driver, q) {
@@ -2989,7 +3120,12 @@ impl NetIfaceSnapshot {
         let selected = match self.tx_backpressure.as_ref() {
             Some(driver) => {
                 let probe = crate::rss::flow_probe_ipv4(src, dst, proto, src_port, dst_port);
-                pools.acquire_pool_on(usize::from(driver.tx_select_queue_skb(&probe, info)))?
+                pools.acquire_pool_on(usize::from(crate::xps::netdev_pick_tx(
+                    self.ifindex,
+                    driver.as_ref(),
+                    &probe,
+                    info,
+                )))?
             }
             None => pools.acquire_ipv4_flow(src, dst, src_port, dst_port)?,
         };
@@ -3017,7 +3153,12 @@ impl NetIfaceSnapshot {
                     src_port,
                     dst_port,
                 );
-                pools.acquire_pool_on(usize::from(driver.tx_select_queue_skb(&probe, info)))?
+                pools.acquire_pool_on(usize::from(crate::xps::netdev_pick_tx(
+                    self.ifindex,
+                    driver.as_ref(),
+                    &probe,
+                    info,
+                )))?
             }
             None => pools.acquire_pool()?,
         };
@@ -3129,6 +3270,11 @@ impl NetIfaceSnapshot {
         origin: TxOrigin<'_>,
         bypass: bool,
     ) -> Result<(), ()> {
+        if meta.xfrm.is_some() {
+            // `validate_xmit_xfrm` before the frame is handed over.
+            let protocol = crate::raw_sock::tx_protocol(frame.payload());
+            return self.xmit_lent(frame.payload(), meta, info, protocol, origin);
+        }
         if self.link_layer == LinkLayer::Ieee80211Radiotap
             && frame.tx_timing() == crate::TxTiming::default()
         {
@@ -3202,13 +3348,17 @@ impl NetIfaceSnapshot {
         }
     }
 
-    /// `dev->type`: `ARPHRD_LOOPBACK` for `lo`, `ARPHRD_ETHER` otherwise.
+    /// `dev->type`: `ARPHRD_LOOPBACK` for `lo`, `ARPHRD_CAN` for a
+    /// CAN netdev, radiotap for a monitor interface, else
+    /// `ARPHRD_ETHER`.
     #[must_use]
     pub fn hatype(&self) -> u16 {
         if self.ifindex == 1 || self.name == "lo" {
             crate::raw_sock::ARPHRD_LOOPBACK
         } else if self.link_layer == LinkLayer::Ieee80211Radiotap {
             crate::raw_sock::ARPHRD_IEEE80211_RADIOTAP
+        } else if self.link_layer == LinkLayer::Can {
+            crate::raw_sock::ARPHRD_CAN
         } else {
             crate::raw_sock::ARPHRD_ETHER
         }
@@ -3293,6 +3443,26 @@ impl NetIfaceSnapshot {
         protocol: u16,
         origin: TxOrigin<'_>,
     ) -> Result<(), ()> {
+        // `validate_xmit_xfrm`: an IPsec-offload frame goes to the device
+        // its SA is bound to as it is (taps there see the clear payload,
+        // as on Linux); anywhere else it is encrypted in software or
+        // dropped here, before a tap or the driver sees it.
+        let encrypted;
+        let (frame, meta) = match &meta.xfrm {
+            None => (frame, meta),
+            Some(xo) => match crate::xfrm::device::validate_xmit(self, frame, xo) {
+                crate::xfrm::device::Validated::Hw => (frame, meta),
+                crate::xfrm::device::Validated::Sw(f) => {
+                    encrypted = f;
+                    let meta = crate::TxMeta { xfrm: None, ..meta };
+                    (&encrypted[..], meta)
+                }
+                crate::xfrm::device::Validated::Drop => {
+                    note_tx_dropped(&self.name, 1);
+                    return Err(());
+                }
+            },
+        };
         if self.link_layer == LinkLayer::Ieee80211Radiotap {
             return monitor::xmit(self, frame, protocol, origin.get(), true);
         }
@@ -3389,7 +3559,7 @@ impl NetIfaceSnapshot {
         protocol: u16,
         origin: TxOrigin<'_>,
     ) -> Result<(), ()> {
-        let q = driver.tx_select_queue_skb(skb.bytes(), info);
+        let q = crate::xps::netdev_pick_tx(self.ifindex, driver.as_ref(), skb.bytes(), info);
         let Some(txq) = driver.tx_queue(q) else {
             // No such queue: the hooks pick their own.
             return self.hook_xmit(skb, meta, protocol, origin.get());
@@ -3424,7 +3594,13 @@ impl NetIfaceSnapshot {
         // `TCQ_F_NOLOCK` (`nolock_qdisc_is_empty`); `pfifo` bypasses on an
         // empty queue when its limit is at least one (`__fifo_init`).
         let can_bypass = match kind {
-            crate::txq::QdiscKind::Pfifo => txq.qdisc_limit() >= 1 && txq.qdisc_len() == 0,
+            crate::txq::QdiscKind::Pfifo | crate::txq::QdiscKind::PfifoHeadDrop => {
+                txq.qdisc_limit() >= 1 && txq.qdisc_len() == 0
+            }
+            // `bfifo` gets no `TCQ_F_CAN_BYPASS` (`__fifo_init` sets it
+            // only for the packet-limited kinds): a bypassed frame would
+            // escape the byte limit.
+            crate::txq::QdiscKind::Bfifo => false,
             // `fq_codel` has no `TCQ_F_CAN_BYPASS`: every frame is
             // classified into a flow and timestamped at enqueue.
             // `fq` likewise: a bypassed frame would escape its EDT.
@@ -3607,7 +3783,7 @@ impl NetIfaceSnapshot {
         info: TxSkbInfo,
     ) -> Result<(), ()> {
         let len = skb.bytes().len();
-        let q = driver.tx_select_queue_skb(skb.bytes(), info);
+        let q = crate::xps::netdev_pick_tx(self.ifindex, driver.as_ref(), skb.bytes(), info);
         let result = match driver.tx_queue(q) {
             Some(txq) if txq.is_stopped() => {
                 if let TxSkb::Owned(frame) = skb {
@@ -3792,12 +3968,13 @@ impl NetIfaceSnapshot {
     pub(crate) fn tx_buf(&self, len: usize, probe: &[u8], info: TxSkbInfo) -> TxBuf {
         if self.zero_copy_tx() {
             if let Some(pools) = self.tx_pools.as_ref() {
-                let selected = match self.tx_backpressure.as_ref() {
-                    Some(driver) => {
-                        pools.acquire_pool_on(usize::from(driver.tx_select_queue_skb(probe, info)))
-                    }
-                    None => pools.acquire_pool(),
-                };
+                let selected =
+                    match self.tx_backpressure.as_ref() {
+                        Some(driver) => pools.acquire_pool_on(usize::from(
+                            crate::xps::netdev_pick_tx(self.ifindex, driver.as_ref(), probe, info),
+                        )),
+                        None => pools.acquire_pool(),
+                    };
                 if let Some(mut f) = selected.and_then(|sel| self.tx_acquire_from_pool(len, sel)) {
                     f.payload_mut().fill(0);
                     return TxBuf::Pool(f);

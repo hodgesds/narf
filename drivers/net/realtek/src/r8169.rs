@@ -507,9 +507,17 @@ pub struct RtlNic {
     counters_inited: AtomicBool,
     /// `netdev_warn_once` latch for "ASPM disabled on Tx timeout".
     aspm_off_logged: AtomicBool,
-    /// Pause / Asym_Pause still advertised: `rtl_jumbo_config` drops
-    /// them for good once the MTU goes jumbo.
-    pause_adv: AtomicBool,
+    /// Configured pause (`rtl8169_get/set_pauseparam`): autoneg
+    /// plus the rx/tx advertisement. Default is the long-standing
+    /// Pause | Asym_Pause advertisement (`phy_support_asym_pause`).
+    pause: IrqSafeSpinLock<narf_net::nic::Pause>,
+    /// Pause advertisement withdrawn for jumbo (`rtl_jumbo_config`
+    /// drops Pause / Asym_Pause for good once the MTU goes jumbo,
+    /// "Chip doesn't support pause in jumbo mode"). While set the
+    /// effective advertisement is no pause whatever `pause` holds;
+    /// a later `set_pauseparam` stores but does not re-advertise,
+    /// matching Linux never re-adding it on the jumbo path.
+    pause_withdrawn: AtomicBool,
     /// The pump channel halves, handed to the pumps when open completes.
     pump_halves: IrqSafeSpinLock<Option<PumpHalves>>,
     /// Weak self-reference, so `&self` callbacks (the TX watchdog) can
@@ -700,7 +708,12 @@ impl RtlNic {
             up: AtomicBool::new(false),
             counters_inited: AtomicBool::new(false),
             aspm_off_logged: AtomicBool::new(false),
-            pause_adv: AtomicBool::new(true),
+            pause: IrqSafeSpinLock::new(narf_net::nic::Pause {
+                autoneg: true,
+                rx: true,
+                tx: true,
+            }),
+            pause_withdrawn: AtomicBool::new(false),
             pump_halves: IrqSafeSpinLock::new(Some((rx_prod, tx_cons))),
             self_ref: IrqSafeSpinLock::new(None),
             mac_version,
@@ -865,6 +878,38 @@ impl RtlNic {
         Ok(())
     }
 
+    /// The pause actually advertised: the configured policy, or
+    /// no pause once jumbo withdrew it.
+    fn effective_pause(&self) -> narf_net::nic::Pause {
+        let pause = *self.pause.lock();
+        if self.pause_withdrawn.load(Ordering::Acquire) {
+            narf_net::nic::Pause {
+                autoneg: pause.autoneg,
+                rx: false,
+                tx: false,
+            }
+        } else {
+            pause
+        }
+    }
+
+    /// `rtl8169_set_pauseparam`: store the policy and restart
+    /// autoneg with the new advertisement when the PHY window is
+    /// reachable (`config_aneg` gates VER_40+; pre-VER_40 keeps
+    /// the firmware advertisement, the existing LINUX-GAP there).
+    /// Forced (non-autoneg) pause has no phylib path on this
+    /// driver: autoneg off is accepted only to disable pause.
+    fn set_pause(&self, pause: narf_net::nic::Pause) -> Result<(), i32> {
+        if !pause.autoneg && (pause.rx || pause.tx) {
+            return Err(22);
+        }
+        *self.pause.lock() = pause;
+        if self.is_up() {
+            self.config_aneg();
+        }
+        Ok(())
+    }
+
     /// `phy_start_aneg` for this chip's PHY (VER_40+, OCP window):
     /// EEE per `rtl_supports_eee`, pause unless withdrawn for jumbo.
     /// LINUX-GAP: pre-VER_40 PHYs (PHYAR / 8168dp windows) keep the
@@ -874,7 +919,7 @@ impl RtlNic {
             return;
         }
         let eee = crate::features::eee_supported(self.ver());
-        let pause = self.pause_adv.load(Ordering::Acquire);
+        let pause = self.effective_pause();
         let mut regs = crate::features::MmioRegs(&self.mmio);
         // SAFETY: this controller owns BAR2; PHY access is serialised
         // by its callers (open, MTU change, resume).
@@ -1498,7 +1543,7 @@ impl RtlNic {
         // "Chip doesn't support pause in jumbo mode": withdraw Pause /
         // Asym_Pause and restart autoneg (rtl_jumbo_config,
         // r8169_main.c:2652-2661). Linux never re-adds them.
-        if program.jumbo && self.pause_adv.swap(false, Ordering::AcqRel) {
+        if program.jumbo && !self.pause_withdrawn.swap(true, Ordering::AcqRel) {
             self.config_aneg();
         }
     }
@@ -2701,14 +2746,53 @@ fn wol_opts_from_ethtool(wolopts: u32) -> Option<crate::features::WolOpts> {
     Some(crate::features::WolOpts(wolopts as u8))
 }
 
+/// Ethtool statistics rows for r8169: the hardware tally dump
+/// (Linux `rtl8169_get_ethtool_stats` over `rtl8169_update_counters`)
+/// plus the software RX error counters `rtl_rx` maintains. A missing
+/// tally (receiver disabled / chip in PCI power-save, where Linux
+/// skips the dump) reports the tally rows as zero rather than
+/// fabricating or failing the whole surface; the software rows are
+/// always live.
+fn r8169_statistics(
+    tally: Option<crate::rtl8168::mac::Tally>,
+    rx_sw: (u64, u64, u64, u64),
+) -> alloc::vec::Vec<narf_net::nic::Statistic> {
+    let t = tally.unwrap_or_default();
+    let (rx_errors, rx_length_errors, rx_crc_errors, rx_dropped) = rx_sw;
+    [
+        ("tx_packets", t.tx_packets),
+        ("rx_packets", t.rx_packets),
+        ("tx_errors", t.tx_errors),
+        ("rx_errors", u64::from(t.rx_errors) + rx_errors),
+        ("rx_missed", u64::from(t.rx_missed)),
+        ("align_errors", u64::from(t.align_errors)),
+        ("tx_one_collision", u64::from(t.tx_one_collision)),
+        ("tx_multi_collision", u64::from(t.tx_multi_collision)),
+        ("rx_unicast", t.rx_unicast),
+        ("rx_broadcast", t.rx_broadcast),
+        ("rx_multicast", u64::from(t.rx_multicast)),
+        ("tx_aborted", u64::from(t.tx_aborted)),
+        ("tx_underrun", u64::from(t.tx_underrun)),
+        ("rx_length_errors", rx_length_errors),
+        ("rx_crc_errors", rx_crc_errors),
+        ("rx_dropped", rx_dropped),
+    ]
+    .into_iter()
+    .map(|(name, value)| narf_net::nic::Statistic {
+        name: alloc::string::String::from(name),
+        value,
+    })
+    .collect()
+}
+
 /// Ethtool control surface (tracker #3751 remainder 1): r8169 had
 /// no `NicControl` at all, so GWOL/SWOL answered -EOPNOTSUPP even
 /// though the WoL programming (`set_wol_opts`/`wol_opts`, Linux
 /// `__rtl8169_set_wol`/`rtl8169_get_wol`) exists. This wires WoL
 /// honestly: `supported` is `WolOpts::ANY` (WAKE_PHY/UCAST/MCAST/
 /// BCAST/MAGIC, the set Linux reports), `wolopts` is the last
-/// programmed set. Everything else keeps the trait defaults
-/// (-EOPNOTSUPP): settings/stats surfaces are follow-ons, EEE
+/// programmed set. Statistics are wired from the tally dump;
+/// settings keep the trait default (-EOPNOTSUPP), EEE
 /// status/supported modes are wired below, and
 /// runtime PM stays gated on Daniel's r8169 runtime-PM call.
 impl narf_net::nic::NicControl for RtlMtuControl {
@@ -2741,6 +2825,20 @@ impl narf_net::nic::NicControl for RtlMtuControl {
             wolopts: u32::from(self.controller.wol_opts().0),
             sopass: [0; 6],
         })
+    }
+    /// Linux `rtl8169_get_pauseparam`: the effective (post-jumbo
+    /// withdrawal) advertisement.
+    fn pause_status(&self) -> Result<narf_net::nic::Pause, i32> {
+        Ok(self.controller.effective_pause())
+    }
+    fn set_pauseparam(&self, pause: narf_net::nic::Pause) -> Result<(), i32> {
+        self.controller.set_pause(pause)
+    }
+    fn statistics(&self) -> Result<alloc::vec::Vec<narf_net::nic::Statistic>, i32> {
+        Ok(r8169_statistics(
+            self.controller.tally(),
+            self.controller.rx_error_counters(),
+        ))
     }
     fn set_wol(&self, wol: narf_net::nic::WolInfo) -> Result<(), i32> {
         let opts = wol_opts_from_ethtool(wol.wolopts).ok_or(22)?;
@@ -2939,6 +3037,47 @@ mod tests {
     }
     kernel_test_in!("drivers/net/r8169", smoke_r8169_ethtool_eee_modes);
 
+    fn smoke_r8169_ethtool_statistics() -> TestResult {
+        use super::r8169_statistics;
+        let tally = crate::rtl8168::mac::Tally {
+            tx_packets: 11,
+            rx_packets: 13,
+            tx_errors: 2,
+            rx_errors: 3,
+            rx_missed: 4,
+            align_errors: 5,
+            tx_one_collision: 6,
+            tx_multi_collision: 7,
+            rx_unicast: 8,
+            rx_broadcast: 9,
+            rx_multicast: 10,
+            tx_aborted: 1,
+            tx_underrun: 2,
+        };
+        let rows = r8169_statistics(Some(tally), (100, 101, 102, 103));
+        let get = |name: &str| rows.iter().find(|r| r.name == name).map(|r| r.value);
+        if rows.len() != 16
+            || get("tx_packets") != Some(11)
+            || get("rx_packets") != Some(13)
+            || get("rx_errors") != Some(103)
+            || get("rx_missed") != Some(4)
+            || get("rx_length_errors") != Some(101)
+            || get("rx_crc_errors") != Some(102)
+            || get("rx_dropped") != Some(103)
+        {
+            return TestResult::Fail("r8169 ethtool statistics rows wrong");
+        }
+        // No tally dump (receiver disabled): tally rows zero,
+        // software rows still live.
+        let rows = r8169_statistics(None, (1, 2, 3, 4));
+        let get = |name: &str| rows.iter().find(|r| r.name == name).map(|r| r.value);
+        if get("tx_packets") != Some(0) || get("rx_errors") != Some(1) {
+            return TestResult::Fail("r8169 statistics without tally wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_ethtool_statistics);
+
     fn smoke_r8169_tx_stall_detection() -> TestResult {
         let timeout = narf_time::ns_to_cycles(TX_TIMEOUT_NS);
         let mut posted = [0u64; RING_LEN];
@@ -3095,7 +3234,12 @@ mod tests {
                 up: AtomicBool::new(true),
                 counters_inited: AtomicBool::new(false),
                 aspm_off_logged: AtomicBool::new(false),
-                pause_adv: AtomicBool::new(true),
+                pause: IrqSafeSpinLock::new(narf_net::nic::Pause {
+                    autoneg: true,
+                    rx: true,
+                    tx: true,
+                }),
+                pause_withdrawn: AtomicBool::new(false),
                 pump_halves: IrqSafeSpinLock::new(None),
                 self_ref: IrqSafeSpinLock::new(None),
                 mac_version: Some(17),

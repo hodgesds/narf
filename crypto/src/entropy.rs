@@ -179,7 +179,7 @@ const STARTUP_BYTES: usize = 1024;
 /// a failing *source* (stuck-at, degrading, or starved output), not to
 /// audit the ChaCha20 expansion seeded from it.
 #[derive(Debug)]
-struct HealthTests {
+pub(crate) struct HealthTests {
     failed: bool,
     run_value: u8,
     run_len: u32,
@@ -189,7 +189,7 @@ struct HealthTests {
 }
 
 impl HealthTests {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             failed: false,
             run_value: 0,
@@ -239,7 +239,7 @@ impl HealthTests {
         Ok(())
     }
 
-    fn feed_all(&mut self, bytes: &[u8]) -> Result<(), CryptoError> {
+    pub(crate) fn feed_all(&mut self, bytes: &[u8]) -> Result<(), CryptoError> {
         for byte in bytes {
             self.feed(*byte)?;
         }

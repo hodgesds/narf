@@ -264,3 +264,88 @@ pub fn execution_ready() -> bool {
 #[cfg(feature = "kernel-test")]
 #[path = "amdgpu_navi31_runtime_pm_tests.rs"]
 mod tests;
+
+/// Execution-owner admission (#3530 remainders 2,3,5): runtime PM
+/// may be registered only when the SMU13 BACO enter/exit messages
+/// are grounded (constants not in tree — never invented), the
+/// ColdBoot resume post rebuilds PSP/SMU firmware, VRAM
+/// evict/restore is wired, and wakeup-source accounting is
+/// exposed. `execution_ready()` stays false until a caller can
+/// supply all four; this verdict names what is missing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Navi31ExecutionFacts {
+    pub smu13_baco_grounded: bool,
+    pub coldboot_resume_post: bool,
+    pub vram_evict_restore: bool,
+    pub wakeup_sysfs: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Navi31ExecutionVerdict {
+    Ready,
+    NotReady(Navi31ExecutionFacts),
+}
+
+pub const fn navi31_execution_verdict(f: Navi31ExecutionFacts) -> Navi31ExecutionVerdict {
+    if f.smu13_baco_grounded && f.coldboot_resume_post && f.vram_evict_restore && f.wakeup_sysfs {
+        Navi31ExecutionVerdict::Ready
+    } else {
+        Navi31ExecutionVerdict::NotReady(Navi31ExecutionFacts {
+            smu13_baco_grounded: !f.smu13_baco_grounded,
+            coldboot_resume_post: !f.coldboot_resume_post,
+            vram_evict_restore: !f.vram_evict_restore,
+            wakeup_sysfs: !f.wakeup_sysfs,
+        })
+    }
+}
+
+/// SMU13 BACO/BAMACO message ids (#3530 remainder 3), grounded
+/// in Linux `drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/
+/// smu_v13_0_0_ppsmc.h`: `PPSMC_MSG_EnterBaco 0x15`,
+/// `PPSMC_MSG_ExitBaco 0x16`, both mapped with parameter 0 in
+/// `smu_v13_0_0_message_map`. These are the only BACO constants
+/// this owner uses; no other SMU13 message id is guessed here.
+pub const PPSMC_MSG_ENTER_BACO: u32 = 0x15;
+pub const PPSMC_MSG_EXIT_BACO: u32 = 0x16;
+
+/// The SMU message for one low-power transition, or `None` for
+/// a mode with no BACO entry (registration must not happen).
+pub const fn baco_message(mode: Mode, enter: bool) -> Option<u32> {
+    match mode {
+        Mode::None => None,
+        Mode::Baco | Mode::Bamaco => Some(if enter {
+            PPSMC_MSG_ENTER_BACO
+        } else {
+            PPSMC_MSG_EXIT_BACO
+        }),
+    }
+}
+
+/// Ordered runtime-suspend execution plan: quiesce, evict,
+/// suspend IPs, then EnterBaco last. A failure at any step
+/// rolls back through `rollback` and never sends EnterBaco.
+pub const fn suspend_plan(mode: Mode) -> Option<[SuspendStep; 4]> {
+    match mode {
+        Mode::None => None,
+        Mode::Baco | Mode::Bamaco => Some([
+            SuspendStep::QuiesceClients,
+            SuspendStep::EvictVram,
+            SuspendStep::SuspendIps,
+            SuspendStep::EnterLowPower,
+        ]),
+    }
+}
+
+#[cfg(test)]
+mod baco_message_tests {
+    use super::*;
+    #[test]
+    fn baco_ids_and_plan_order() {
+        assert_eq!(baco_message(Mode::Baco, true), Some(0x15));
+        assert_eq!(baco_message(Mode::Bamaco, false), Some(0x16));
+        assert_eq!(baco_message(Mode::None, true), None);
+        let plan = suspend_plan(Mode::Baco).unwrap();
+        assert_eq!(plan[3], SuspendStep::EnterLowPower);
+        assert!(suspend_plan(Mode::None).is_none());
+    }
+}

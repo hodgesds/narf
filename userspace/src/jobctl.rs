@@ -52,8 +52,16 @@ pub(crate) const TRAP_NOTIFY: u32 = 1 << 20;
 pub(crate) const TRAPPING: u32 = 1 << 21;
 /// PTRACE_LISTEN: the trap goes on, but the tracer is done with it.
 pub(crate) const LISTENING: u32 = 1 << 22;
+/// `JOBCTL_TRAP_FREEZE`: the thread's cgroup is frozen, so it goes to sleep
+/// in the cgroup freezer at its next return to user mode.
+pub(crate) const TRAP_FREEZE: u32 = 1 << 23;
 /// A ptrace request is looking at the thread, so not even SIGKILL wakes it.
 pub(crate) const FROZEN: u32 = 1 << 24;
+/// The thread sleeps in the cgroup freezer (`do_freezer_trap`, which Linux
+/// does in `TASK_INTERRUPTIBLE`). The sleep lasts while this is set: a thaw,
+/// a fatal signal or a stop or trap that becomes pending clears it. Any other
+/// signal stays pending and does not end the sleep.
+pub(crate) const CGROUP_FROZEN: u32 = 1 << 25;
 /// The thread sleeps in the stop of its process.
 pub(crate) const STOPPED: u32 = 1 << 26;
 /// The thread sleeps in a trap.
@@ -126,10 +134,39 @@ pub(crate) fn flags(task: u64) -> u32 {
     with_task_ref(task, |t| t.jobctl.load(Ordering::Acquire)).unwrap_or(0)
 }
 
-/// Has `task` anything to do about a stop before it can go on?
+/// Has `task` anything to do about a stop, a trap or a cgroup freeze before
+/// it can go on? `recalc_sigpending` counts `JOBCTL_TRAP_FREEZE` too, so a
+/// freeze interrupts a sleeping system call, which restarts once it is over.
 #[inline]
 pub(crate) fn pending(task: u64) -> bool {
-    flags(task) & PENDING_MASK != 0
+    flags(task) & (PENDING_MASK | TRAP_FREEZE) != 0
+}
+
+/// With the word `flags`, does a thread have to sleep in the cgroup freezer? `do_freezer_trap`
+/// sleeps only while the freeze is the one thing to do: a stop or a trap
+/// that is pending comes first.
+#[inline]
+pub(crate) const fn freezer_trap(flags: u32) -> bool {
+    flags & (PENDING_MASK | TRAP_FREEZE) == TRAP_FREEZE
+}
+
+/// Is `task` parked: in a stop, in a trap, or in the cgroup freezer? The
+/// executor keeps such a task off the CPU. A frozen task is not
+/// "stopped" (`/proc` shows it 'S', and its parent hears nothing), so
+/// this is not [`crate::handlers::is_task_stopped`].
+#[inline]
+pub(crate) fn parked(task: u64) -> bool {
+    holds(task, STOPPED | TRACED | CGROUP_FROZEN)
+}
+
+/// Does one of `mask` ([`STOPPED`], [`TRACED`], [`CGROUP_FROZEN`]) keep
+/// `task` asleep? A fatal signal ends a sleep in the cgroup freezer even
+/// before [`killed`] has cleared it: the freezer sleep is interruptible and
+/// any fatal signal wakes it, not only SIGKILL.
+#[inline]
+pub(crate) fn holds(task: u64, mask: u32) -> bool {
+    let word = flags(task) & mask;
+    word & !CGROUP_FROZEN != 0 || (word & CGROUP_FROZEN != 0 && !task_fatal_signal_pending(task))
 }
 
 fn with_group<R>(task: u64, f: impl FnOnce(&Task, &mut GroupStop, &mut Wakes) -> R) -> Option<R> {
@@ -189,7 +226,10 @@ impl Task {
         } else {
             0
         };
-        self.update_jobctl(replaced, mask);
+        // A stop or trap comes before the cgroup freezer: a thread that sleeps
+        // there wakes to take it (`signal_wake_up` ends
+        // `do_freezer_trap`'s sleep), and goes back once it is over.
+        self.update_jobctl(replaced | CGROUP_FROZEN, mask);
         // It is done at the next return to user mode.
         self.uctx.sigpending.store(true, Ordering::Release);
         true
@@ -427,7 +467,57 @@ pub(crate) fn killed(task: u64) {
             t.update_jobctl(STOPPED | TRACED, 0);
             wakes.threads.push(task);
         }
+        // A fatal signal ends the sleep in the cgroup freezer: `get_signal`
+        // takes it before `do_freezer_trap`.
+        if t.has_jobctl(CGROUP_FROZEN) {
+            t.update_jobctl(CGROUP_FROZEN, 0);
+            wakes.threads.push(task);
+        }
     });
+}
+
+/// `cgroup_freeze_task`: the cgroup of the thread `task` was frozen or
+/// thawed, or the thread moved into or out of a frozen one. Only this thread
+/// changes: the others of its process may sit in other cgroups of a threaded
+/// subtree. A frozen thread sleeps in the freezer at its next return to user
+/// mode, with its signals pending; SIGKILL still ends it.
+#[cfg(feature = "cgroup")]
+pub(crate) fn set_cgroup_freeze(task: u64, freeze: bool) {
+    with_group(task, |t, _, wakes| {
+        if freeze {
+            if t.has_jobctl(EXITING) || t.has_jobctl(TRAP_FREEZE) {
+                return;
+            }
+            t.update_jobctl(0, TRAP_FREEZE);
+        } else {
+            if !t.has_jobctl(TRAP_FREEZE | CGROUP_FROZEN) {
+                return;
+            }
+            t.update_jobctl(TRAP_FREEZE | CGROUP_FROZEN, 0);
+        }
+        // `signal_wake_up`: a frozen thread looks at its signals again, and a
+        // thawed one delivers what came while it slept.
+        t.uctx.sigpending.store(true, Ordering::Release);
+        wakes.threads.push(task);
+    });
+}
+
+/// The running thread `task` goes to sleep in the cgroup freezer, if that is
+/// still the one thing for it to do. False if it is not.
+pub(crate) fn enter_freezer(task: u64) -> bool {
+    with_group(task, |t, _, _| {
+        if task_fatal_signal_pending(task) || !freezer_trap(t.jobctl.load(Ordering::Acquire)) {
+            return false;
+        }
+        t.update_jobctl(0, CGROUP_FROZEN);
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// The running thread `task` left the cgroup freezer.
+pub(crate) fn leave_freezer(task: u64) {
+    with_group(task, |t, _, _| t.update_jobctl(CGROUP_FROZEN, 0));
 }
 
 /// The process of `task` exits (`signal->flags = SIGNAL_GROUP_EXIT`): it is not

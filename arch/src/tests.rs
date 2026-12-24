@@ -571,7 +571,9 @@ fn smoke_mitigations_cmdline() -> TestResult {
     let vectors = |m: Mitigations| {
         [UserKernel, UserUser, GuestHost, GuestGuest].map(|v| m.attack_vector_mitigated(v))
     };
-    let both = [true, true, false, false];
+    // The guest vectors are mitigated by default where NARF runs guests.
+    let guests = cfg!(target_arch = "x86_64");
+    let both = [true, true, guests, guests];
     let default = Mitigations::DEFAULT;
     if default.global() != CpuMitigations::Auto
         || vectors(default) != both
@@ -621,7 +623,7 @@ fn smoke_mitigations_cmdline() -> TestResult {
             true,
             Ok(()),
             CpuMitigations::Auto,
-            [true, false, false, false],
+            [true, false, guests, guests],
             SmtMitigations::Auto,
         ),
         (
@@ -629,7 +631,7 @@ fn smoke_mitigations_cmdline() -> TestResult {
             true,
             Ok(()),
             CpuMitigations::Auto,
-            [false, true, false, false],
+            [false, true, guests, guests],
             SmtMitigations::Off,
         ),
         (
@@ -637,7 +639,7 @@ fn smoke_mitigations_cmdline() -> TestResult {
             true,
             Ok(()),
             CpuMitigations::AutoNosmt,
-            [true, false, false, false],
+            [true, false, guests, guests],
             SmtMitigations::On,
         ),
         (
@@ -653,7 +655,7 @@ fn smoke_mitigations_cmdline() -> TestResult {
             true,
             Ok(()),
             CpuMitigations::Auto,
-            both,
+            [true, true, false, false],
             SmtMitigations::Auto,
         ),
         // Without attack-vector controls the list is unsupported; the
@@ -698,7 +700,7 @@ fn smoke_mitigations_cmdline() -> TestResult {
             true,
             Err(Unsupported::Option("bogus")),
             CpuMitigations::Auto,
-            [true, false, false, false],
+            [true, false, guests, guests],
             SmtMitigations::Auto,
         ),
         (
@@ -755,7 +757,7 @@ fn smoke_mitigations_cmdline() -> TestResult {
         count += 1;
     });
     if parsed.global() != CpuMitigations::Auto
-        || vectors(parsed) != [true, false, false, false]
+        || vectors(parsed) != [true, false, guests, guests]
         || parsed.smt() != SmtMitigations::On
         || count != 2
         || reported
@@ -802,7 +804,12 @@ fn smoke_mitigations_cmdline() -> TestResult {
     let _ = off.apply("off", true);
     if !renders(
         &Mitigations::DEFAULT,
-        "Enabled attack vectors: user_kernel, user_user, SMT mitigations: auto",
+        if guests {
+            "Enabled attack vectors: user_kernel, user_user, guest_host, guest_guest, \
+             SMT mitigations: auto"
+        } else {
+            "Enabled attack vectors: user_kernel, user_user, SMT mitigations: auto"
+        },
     ) || !renders(&off, "Enabled attack vectors: SMT mitigations: off")
     {
         return TestResult::Fail("the attack vector line differs from Linux");
@@ -844,8 +851,9 @@ fn smoke_mitigations_cmdline() -> TestResult {
 kernel_test_in!("arch/speculation", smoke_mitigations_cmdline);
 
 /// What `mitigations=` does to the mitigations NARF has on x86_64: the
-/// kernel's Spectre v2 mitigation follows the user-to-kernel vector, STIBP
-/// the user-to-user vector and the cross-thread setting, and Speculative
+/// kernel's Spectre v2 mitigation follows the user-to-kernel and
+/// guest-to-host vectors, STIBP the user-to-user and guest-to-guest ones
+/// and the cross-thread setting, and Speculative
 /// Store Bypass's `auto` the user-to-user vector (Linux
 /// `should_mitigate_vuln` and the three `*_select_mitigation`). The CPU's
 /// baseline then sets exactly what was selected.
@@ -865,8 +873,20 @@ fn smoke_mitigations_select_x86_baseline() -> TestResult {
         ("auto", true, true, SsbMode::Prctl),
         ("auto,nosmt", true, true, SsbMode::Prctl),
         ("off", false, false, SsbMode::None),
-        ("auto,no_user_kernel", false, true, SsbMode::Prctl),
-        ("auto,no_user_user", true, false, SsbMode::None),
+        ("auto,no_user_kernel", true, true, SsbMode::Prctl),
+        (
+            "auto,no_user_kernel,no_guest_host",
+            false,
+            true,
+            SsbMode::Prctl,
+        ),
+        ("auto,no_user_user", true, true, SsbMode::None),
+        (
+            "auto,no_user_user,no_guest_guest",
+            true,
+            false,
+            SsbMode::None,
+        ),
         ("auto,no_cross_thread", true, false, SsbMode::Prctl),
         (
             "auto,no_guest_host,no_guest_guest",
@@ -923,14 +943,14 @@ fn smoke_mitigations_select_x86_baseline() -> TestResult {
             0,
             SPEC_CTRL_SSBD,
         ),
-        // mitigations=auto,no_user_kernel.
+        // mitigations=auto,no_user_kernel,no_guest_host.
         (
             baseline(false, true, false),
             SPEC_CTRL_STIBP as u8,
             0,
             SPEC_CTRL_STIBP,
         ),
-        // mitigations=auto,no_user_user.
+        // mitigations=auto,no_user_user,no_guest_guest.
         (
             baseline(true, false, false),
             VERIFIED_AUTO_IBRS,
@@ -991,6 +1011,209 @@ fn smoke_mitigations_select_x86_baseline() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("arch/speculation", smoke_mitigations_select_x86_baseline);
+
+/// Each CPU gets the guest entry and exit barriers its CPUID and
+/// `IA32_ARCH_CAPABILITIES` say it needs, less what `mitigations=` turns
+/// off.
+#[cfg(target_arch = "x86_64")]
+fn smoke_guest_barriers_follow_cpu_and_selection() -> TestResult {
+    use crate::mitigations::Mitigations;
+    use crate::x86_64::guest_spec::{Barriers, ENTER_CLEAR_BUFFERS, ENTER_FILL_RSB};
+    use crate::x86_64::ident::Vendor;
+    use crate::x86_64::spec_ctrl::{
+        SpecCtrlFeatures, ARCH_CAP_IBRS_ALL, ARCH_CAP_MDS_NO, ARCH_CAP_RDCL_NO,
+        ARCH_CAP_RFDS_CLEAR, ARCH_CAP_RFDS_NO, ARCH_CAP_SKIP_VMENTRY_L1DFLUSH, ARCH_CAP_TAA_NO,
+    };
+
+    const IBPB: u8 = Barriers::IBPB;
+    const RSB: u8 = Barriers::FILL_RSB;
+    const IBRS: u8 = Barriers::REWRITE_IBRS;
+    const BUFFERS: u8 = Barriers::CLEAR_BUFFERS;
+    const L1D: u8 = Barriers::FLUSH_L1D;
+    const RTM: u32 = 1 << 11;
+    // Leaf 7 EDX with IBRS and IBPB, STIBP and L1D_FLUSH, and with MD_CLEAR.
+    const SPEC: u32 = 1 << 26 | 1 << 27 | 1 << 28;
+    const MD_CLEAR: u32 = SPEC | 1 << 10;
+    const IMMUNE: u64 = ARCH_CAP_RDCL_NO | ARCH_CAP_IBRS_ALL | ARCH_CAP_MDS_NO;
+
+    // (leaf 7 EBX, leaf 7 EDX, arch capabilities, barriers) on Intel
+    for (ebx, edx, caps, want) in [
+        // Before the immunities were enumerated: everything.
+        (0, MD_CLEAR, 0, IBPB | RSB | IBRS | BUFFERS | L1D),
+        // No microcode with MD_CLEAR: VERW would clear nothing.
+        (0, SPEC, 0, IBPB | RSB | IBRS | L1D),
+        // Immune to all but Spectre v2, with enhanced IBRS.
+        (0, MD_CLEAR, IMMUNE | ARCH_CAP_TAA_NO, IBPB | RSB),
+        // TSX Asynchronous Abort needs TSX.
+        (0, MD_CLEAR, IMMUNE, IBPB | RSB),
+        (RTM, MD_CLEAR, IMMUNE, IBPB | RSB | BUFFERS),
+        (RTM, MD_CLEAR, IMMUNE | ARCH_CAP_TAA_NO, IBPB | RSB),
+        // Register File Data Sampling has its own VERW enumeration.
+        (0, SPEC, IMMUNE | ARCH_CAP_RFDS_CLEAR, IBPB | RSB | BUFFERS),
+        (
+            0,
+            SPEC,
+            IMMUNE | ARCH_CAP_RFDS_CLEAR | ARCH_CAP_RFDS_NO,
+            IBPB | RSB,
+        ),
+        // An outer hypervisor that flushes for its guests' guests.
+        (
+            0,
+            MD_CLEAR,
+            ARCH_CAP_SKIP_VMENTRY_L1DFLUSH,
+            IBPB | RSB | IBRS | BUFFERS,
+        ),
+    ] {
+        let features = SpecCtrlFeatures::from_leaves(edx, 0, 0);
+        if Barriers::needed(Vendor::Intel, true, features, ebx, edx, caps).bits() != want {
+            return TestResult::Fail("an Intel CPU got the wrong guest barriers");
+        }
+    }
+    // AMD: no buffer or L1D clear. A Zen 4's IBRS bits are in its own leaf.
+    let ryzen = SpecCtrlFeatures::from_leaves(0x1000_0010, 0x791e_f257, 0x0006_2fcf);
+    if Barriers::needed(Vendor::Amd, true, ryzen, 0, 0x1000_0010, 0).bits() != IBPB | RSB | IBRS {
+        return TestResult::Fail("an AMD CPU got the wrong guest barriers");
+    }
+    // A CPU with none of the flaws and none of the controls.
+    let bare = SpecCtrlFeatures::default();
+    if Barriers::needed(Vendor::Intel, false, bare, 0, 0, !ARCH_CAP_RFDS_CLEAR).bits() != 0 {
+        return TestResult::Fail("a CPU without the flaws got guest barriers");
+    }
+
+    let features = SpecCtrlFeatures::from_leaves(MD_CLEAR, 0, 0);
+    let all = Barriers::needed(Vendor::Intel, true, features, 0, MD_CLEAR, 0);
+    for (arg, want) in [
+        ("auto", IBPB | RSB | IBRS | BUFFERS | L1D),
+        // The rewrite follows the baseline, which is clear under `off`.
+        ("off", IBRS),
+        ("auto,no_guest_host", IBPB | RSB | IBRS | BUFFERS | L1D),
+        (
+            "auto,no_guest_host,no_guest_guest",
+            IBPB | RSB | IBRS | BUFFERS,
+        ),
+        (
+            "auto,no_user_kernel,no_guest_host",
+            IBPB | IBRS | BUFFERS | L1D,
+        ),
+        (
+            "auto,no_user_user,no_guest_guest",
+            RSB | IBRS | BUFFERS | L1D,
+        ),
+        (
+            "auto,no_user_kernel,no_user_user",
+            IBPB | RSB | IBRS | BUFFERS | L1D,
+        ),
+    ] {
+        let mut m = Mitigations::DEFAULT;
+        if m.apply(arg, true).is_err() || all.selected(m).bits() != want {
+            return TestResult::Fail("mitigations= selected the wrong guest barriers");
+        }
+    }
+    if all.asm_flags() != ENTER_CLEAR_BUFFERS | ENTER_FILL_RSB
+        || Barriers::needed(Vendor::Intel, false, bare, 0, 0, !ARCH_CAP_RFDS_CLEAR).asm_flags() != 0
+    {
+        return TestResult::Fail("the entry assembly was given the wrong flags");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "arch/speculation",
+    smoke_guest_barriers_follow_cpu_and_selection
+);
+
+/// Entering another vCPU than last time is a switch and entering the same
+/// one again is not; a new vCPU is never mistaken for an earlier one.
+#[cfg(target_arch = "x86_64")]
+fn smoke_guest_vcpu_switch_detected() -> TestResult {
+    use crate::x86_64::guest_spec::{LastVcpu, VcpuTag};
+    let (first, second) = (VcpuTag::allocate(), VcpuTag::allocate());
+    if first == second {
+        return TestResult::Fail("two vCPUs share a tag");
+    }
+    let last = LastVcpu::new();
+    for (vcpu, switched) in [
+        (first, true),
+        (first, false),
+        (second, true),
+        (first, true),
+        (first, false),
+        (VcpuTag::allocate(), true),
+    ] {
+        if last.switch_to(vcpu) != switched {
+            return TestResult::Fail("a vCPU switch was missed or invented");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_guest_vcpu_switch_detected);
+
+/// The barriers this CPU uses around a guest run on it and leave the host
+/// as it was: `SPEC_CTRL` unchanged, the stack balanced, and the `VERW`
+/// operand a writable selector.
+#[cfg(target_arch = "x86_64")]
+fn smoke_guest_barriers_leave_host_unchanged() -> TestResult {
+    use crate::x86_64::guest_spec::{fill_return_stack, GuestEntry, VcpuTag, VERW_SELECTOR};
+    use crate::x86_64::spec_ctrl;
+
+    let vcpu = VcpuTag::allocate();
+    let interrupts = crate::interrupts_enabled();
+    // SAFETY: CPL 0; masked only for the bounded sequence below.
+    unsafe { crate::disable_interrupts() };
+    // SAFETY: CPL 0.
+    let before = unsafe { spec_ctrl::read() };
+    for _ in 0..2 {
+        // SAFETY: CPL 0 with interrupts masked, so this stays on one CPU,
+        // and the host's TSC_AUX is loaded.
+        let entry = unsafe { GuestEntry::begin(vcpu) };
+        // SAFETY: as above.
+        unsafe { entry.flush_l1d() };
+        // SAFETY: as above.
+        unsafe { entry.finish() };
+    }
+    // SAFETY: CPL 0.
+    let after = unsafe { spec_ctrl::read() };
+    let sp_before: u64;
+    let sp_after: u64;
+    let writable: u8;
+    // SAFETY: the fill balances its own calls; VERW only reads the static
+    // and sets ZF.
+    unsafe {
+        core::arch::asm!(
+            "mov {before}, rsp",
+            fill_return_stack!("rcx"),
+            "lfence",
+            "mov {after}, rsp",
+            "verw word ptr [rip + {selector}]",
+            "setz {writable}",
+            before = out(reg) sp_before,
+            after = out(reg) sp_after,
+            writable = out(reg_byte) writable,
+            selector = sym VERW_SELECTOR,
+            out("rcx") _,
+        );
+    }
+    if interrupts {
+        // SAFETY: they were enabled on entry.
+        unsafe { crate::enable_interrupts() };
+    }
+    if before != after {
+        return TestResult::Fail("the guest barriers changed the host's SPEC_CTRL");
+    }
+    if sp_before != sp_after {
+        return TestResult::Fail("the return stack fill left the stack unbalanced");
+    }
+    if writable != 1 {
+        return TestResult::Fail("the VERW operand is not a writable data selector");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "arch/speculation",
+    smoke_guest_barriers_leave_host_unchanged
+);
 
 /// The running system's baseline is the one selected at boot from the
 /// recorded `mitigations=`: no deselected control is set on this CPU, and
@@ -3505,6 +3728,28 @@ fn smoke_smp_aps_from_madt() -> TestResult {
 kernel_test_in!("arch/smp", smoke_smp_aps_from_madt);
 
 #[cfg(target_arch = "x86_64")]
+fn smoke_smp_current_apic_id_selection() -> TestResult {
+    use crate::x86_64::smp;
+    // Leaf 0xB present: full x2APIC id from EDX wins over leaf 1.
+    if smp::apic_id_from_cpuid(0xB, 0x0700_0000, 0x123) != 0x123 {
+        return TestResult::Fail("leaf 0xB APIC id not selected");
+    }
+    // No leaf 0xB: initial APIC id is leaf 1 EBX[31:24].
+    if smp::apic_id_from_cpuid(0xA, 0x0700_0000, 0x123) != 7 {
+        return TestResult::Fail("leaf 1 initial APIC id not selected");
+    }
+    // The running CPU's id is readable and is not the broadcast marker
+    // AP bringup uses for "no CPU" (#4008 slice 3: after kexec this
+    // need not be MADT CPU 0, and it must be excluded from INIT-SIPI).
+    if smp::current_apic_id() == u32::MAX {
+        return TestResult::Fail("current APIC id is the broadcast marker");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/smp", smoke_smp_current_apic_id_selection);
+
+#[cfg(target_arch = "x86_64")]
 fn smoke_hfi_caps() -> TestResult {
     use crate::x86_64::hfi;
     let c = hfi::caps();
@@ -5458,19 +5703,19 @@ kernel_test_in!("arch/rar", smoke_rar_supported_path);
 #[cfg(target_arch = "aarch64")]
 fn smoke_smmuv3_caps_decode() -> TestResult {
     use crate::aarch64::smmuv3;
-    // S1P + S2P, TTF = 0b11 (4K + 16K + 64K), QUEUE share = 0b11
-    let idr0 = 0b11u32 | (0b11 << 10) | (0b11 << 12);
-    let idr1 = 0x10u32; // SIDSIZE = 16
-    let idr5 = 0x5u32; // OAS class = 5
+    // S1P + S2P, TTF = 0b10 (AArch64), COHACC.
+    let idr0 = 0b11u32 | (0b10 << 2) | (1 << 4);
+    let idr1 = 0x10u32 | (10 << 21); // SIDSIZE = 16, CMDQS = 10
+    let idr5 = 0x5u32 | (1 << 4) | (1 << 6); // OAS 48-bit, 4K + 64K granules
     let c = smmuv3::decode_caps(idr0, idr1, idr5);
-    if !c.s1p || !c.s2p {
-        return TestResult::Fail("S1P/S2P decode mismatch");
+    if !c.s1p || !c.s2p || !c.ttf_aarch64 || !c.cohacc {
+        return TestResult::Fail("IDR0 decode mismatch");
     }
-    if !c.ttf16 || !c.ttf64 {
-        return TestResult::Fail("TTF granule decode mismatch");
+    if !c.gran4k || c.gran16k || !c.gran64k {
+        return TestResult::Fail("IDR5 granule decode mismatch");
     }
-    if c.sid_width != 0x10 || c.oas != 5 || c.queue_base_share != 0b11 {
-        return TestResult::Fail("idr1/5/queue-share decode mismatch");
+    if c.sid_width != 0x10 || c.oas != 5 || c.cmdq_log2 != 10 {
+        return TestResult::Fail("idr1/5 decode mismatch");
     }
     TestResult::Pass
 }
@@ -7671,7 +7916,8 @@ fn smoke_smap_caps_and_bracket() -> TestResult {
 kernel_test_in!("arch/smap", smoke_smap_caps_and_bracket);
 
 #[cfg(target_arch = "x86_64")]
-fn smoke_kpti_detect_immune_or_isolate() -> TestResult {
+fn smoke_kpti_detect_immune_or_vulnerable() -> TestResult {
+    use crate::x86_64::cpu_bugs::{CpuBug, CpuFacts};
     use crate::x86_64::ident::{self, Vendor};
     use crate::x86_64::kpti::{self, Posture};
     let p = kpti::detect();
@@ -7679,11 +7925,284 @@ fn smoke_kpti_detect_immune_or_isolate() -> TestResult {
     if matches!(id.vendor, Vendor::Amd | Vendor::Hygon) && p != Posture::Native {
         return TestResult::Fail("AMD/Hygon reported as needing KPTI — should be immune");
     }
-    let _ = matches!(p, Posture::Native | Posture::Isolate);
+    if (p == Posture::Vulnerable) != CpuFacts::read().bugs().has(CpuBug::Meltdown) {
+        return TestResult::Fail("the KPTI posture disagrees with the CPU's flaws");
+    }
     TestResult::Pass
 }
 #[cfg(target_arch = "x86_64")]
-kernel_test_in!("arch/kpti", smoke_kpti_detect_immune_or_isolate);
+kernel_test_in!("arch/kpti", smoke_kpti_detect_immune_or_vulnerable);
+
+/// A family 6 Intel CPU at `model` with no immunity enumerated, on bare
+/// metal, with AVX and a random-number instruction and without TSX.
+#[cfg(target_arch = "x86_64")]
+fn intel_facts(model: u16, stepping: u8) -> crate::x86_64::cpu_bugs::CpuFacts {
+    crate::x86_64::cpu_bugs::CpuFacts {
+        vendor: crate::x86_64::ident::Vendor::Intel,
+        family: 6,
+        model,
+        stepping,
+        hypervisor: false,
+        vmx: true,
+        avx: true,
+        rtm: false,
+        rng: true,
+        atom: false,
+        srbds_ctrl: false,
+        bhi_ctrl: false,
+        arch_caps: Some(0),
+        mcu_opt_ctrl: None,
+        auto_ibrs: false,
+        amd_ibpb: false,
+        amd_ibpb_ret: false,
+        amd_ssb_no: false,
+        btc_no: false,
+        srso_no: false,
+        tsa_no: false,
+    }
+}
+
+/// A CPU's flaws are Linux's `cpu_set_bug_bits`: each row is the `bugs` line
+/// Linux 7.1 prints for a CPU with those facts.
+#[cfg(target_arch = "x86_64")]
+fn smoke_cpu_bugs_match_linux() -> TestResult {
+    use crate::x86_64::cpu_bugs::{
+        CpuFacts, ARCH_CAP_IBRS_ALL, ARCH_CAP_MDS_NO, ARCH_CAP_PSCHANGE_MC_NO, ARCH_CAP_RDCL_NO,
+        ARCH_CAP_TAA_NO,
+    };
+    use crate::x86_64::ident::Vendor;
+    let zen4 = CpuFacts {
+        vendor: Vendor::Amd,
+        family: 0x19,
+        auto_ibrs: true,
+        amd_ibpb: true,
+        amd_ibpb_ret: true,
+        btc_no: true,
+        ..intel_facts(0x61, 2)
+    };
+    let rows: [(CpuFacts, &[&str]); 7] = [
+        // Broadwell-X: every flaw that Intel CPUs before 2018 share.
+        (
+            CpuFacts {
+                rtm: true,
+                ..intel_facts(0x4F, 1)
+            },
+            &[
+                "cpu_meltdown",
+                "spectre_v1",
+                "spectre_v2",
+                "spec_store_bypass",
+                "l1tf",
+                "mds",
+                "swapgs",
+                "taa",
+                "itlb_multihit",
+                "mmio_stale_data",
+                "spectre_v2_user",
+                "vmscape",
+            ],
+        ),
+        // Coffee Lake with TSX off.
+        (
+            intel_facts(0x9E, 0xa),
+            &[
+                "cpu_meltdown",
+                "spectre_v1",
+                "spectre_v2",
+                "spec_store_bypass",
+                "l1tf",
+                "mds",
+                "swapgs",
+                "itlb_multihit",
+                "srbds",
+                "mmio_stale_data",
+                "retbleed",
+                "gds",
+                "spectre_v2_user",
+                "vmscape",
+            ],
+        ),
+        // Ice Lake-X, which has none of the 2018 flaws.
+        (
+            CpuFacts {
+                arch_caps: Some(
+                    ARCH_CAP_RDCL_NO
+                        | ARCH_CAP_IBRS_ALL
+                        | ARCH_CAP_MDS_NO
+                        | ARCH_CAP_PSCHANGE_MC_NO
+                        | ARCH_CAP_TAA_NO,
+                ),
+                ..intel_facts(0x6A, 6)
+            },
+            &[
+                "spectre_v1",
+                "spectre_v2",
+                "spec_store_bypass",
+                "swapgs",
+                "mmio_stale_data",
+                "eibrs_pbrsb",
+                "gds",
+                "bhi",
+                "spectre_v2_user",
+                "its",
+                "its_native_only",
+            ],
+        ),
+        // Goldmont Plus: Meltdown without L1TF or MDS.
+        (
+            CpuFacts {
+                avx: false,
+                ..intel_facts(0x7A, 1)
+            },
+            &[
+                "cpu_meltdown",
+                "spectre_v1",
+                "spectre_v2",
+                "spec_store_bypass",
+                "rfds",
+                "spectre_v2_user",
+            ],
+        ),
+        // Bonnell, which does not speculate.
+        (intel_facts(0x1C, 2), &[]),
+        // Zen 4, and Zen 4 with the immunity bits of later microcode.
+        (
+            zen4,
+            &[
+                "spectre_v1",
+                "spectre_v2",
+                "spec_store_bypass",
+                "srso",
+                "spectre_v2_user",
+                "tsa",
+                "vmscape",
+            ],
+        ),
+        (
+            CpuFacts {
+                hypervisor: true,
+                amd_ssb_no: true,
+                srso_no: true,
+                tsa_no: true,
+                ..zen4
+            },
+            &["spectre_v1", "spectre_v2", "spectre_v2_user"],
+        ),
+    ];
+    for (facts, want) in rows {
+        if !facts.bugs().names().eq(want.iter().copied()) {
+            return TestResult::Fail("a CPU's flaws are not the ones Linux lists for it");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/cpu-bugs", smoke_cpu_bugs_match_linux);
+
+/// A flaw nothing mitigates reads `Vulnerable`; a mitigation is reported
+/// only where the hardware or its microcode is seen to provide it.
+#[cfg(target_arch = "x86_64")]
+fn smoke_cpu_bug_status_claims_only_what_is_there() -> TestResult {
+    use crate::x86_64::cpu_bugs::{
+        CpuBug, CpuFacts, ARCH_CAP_GDS_CTRL, ARCH_CAP_IBRS_ALL, ARCH_CAP_TSX_CTRL_MSR,
+    };
+    let old = CpuFacts {
+        rtm: true,
+        ..intel_facts(0x5E, 3)
+    };
+    for bug in [
+        CpuBug::Meltdown,
+        CpuBug::SpectreV1,
+        CpuBug::L1tf,
+        CpuBug::Mds,
+        CpuBug::Taa,
+        CpuBug::MmioStaleData,
+        CpuBug::Retbleed,
+        CpuBug::Srso,
+        CpuBug::Rfds,
+        CpuBug::Its,
+        CpuBug::Tsa,
+        CpuBug::Vmscape,
+    ] {
+        // Legacy IBRS set once does not protect the kernel.
+        if old.mitigation(bug, false) != "Vulnerable" || old.mitigation(bug, true) != "Vulnerable" {
+            return TestResult::Fail("an unmitigated flaw does not read Vulnerable");
+        }
+    }
+    let microcode = |ctrl: Option<u64>| CpuFacts {
+        srbds_ctrl: true,
+        arch_caps: Some(ARCH_CAP_GDS_CTRL),
+        mcu_opt_ctrl: ctrl,
+        ..old
+    };
+    let guest = CpuFacts {
+        hypervisor: true,
+        ..old
+    };
+    let eibrs = CpuFacts {
+        arch_caps: Some(ARCH_CAP_IBRS_ALL),
+        ..old
+    };
+    let tsx_off = CpuFacts {
+        rtm: false,
+        arch_caps: Some(ARCH_CAP_TSX_CTRL_MSR),
+        ..old
+    };
+    for (facts, bug, ibrs, want) in [
+        (old, CpuBug::Srbds, false, "Vulnerable: No microcode"),
+        (old, CpuBug::Gds, false, "Vulnerable: No microcode"),
+        (
+            microcode(Some(0)),
+            CpuBug::Srbds,
+            false,
+            "Mitigation: Microcode",
+        ),
+        (
+            microcode(Some(0)),
+            CpuBug::Gds,
+            false,
+            "Mitigation: Microcode",
+        ),
+        (
+            microcode(Some(1 << 5)),
+            CpuBug::Gds,
+            false,
+            "Mitigation: Microcode (locked)",
+        ),
+        // Switched off, and unreadable.
+        (microcode(Some(1)), CpuBug::Srbds, false, "Vulnerable"),
+        (microcode(Some(1 << 4)), CpuBug::Gds, false, "Vulnerable"),
+        (microcode(None), CpuBug::Srbds, false, "Vulnerable"),
+        (
+            guest,
+            CpuBug::Gds,
+            false,
+            "Unknown: Dependent on hypervisor status",
+        ),
+        (eibrs, CpuBug::Retbleed, true, "Mitigation: Enhanced IBRS"),
+        (eibrs, CpuBug::Retbleed, false, "Vulnerable"),
+        (tsx_off, CpuBug::Taa, false, "Mitigation: TSX disabled"),
+        (old, CpuBug::ItlbMultihit, false, "Processor vulnerable"),
+    ] {
+        if facts.mitigation(bug, ibrs) != want {
+            return TestResult::Fail("a flaw's status does not follow what the CPU enumerates");
+        }
+    }
+    // The boot log names what is open, and nothing the CPU does not have.
+    if !old
+        .boot_report(false)
+        .any(|line| line == ("Meltdown", "Vulnerable"))
+        || old.boot_report(false).any(|(prefix, _)| prefix == "ITS")
+    {
+        return TestResult::Fail("the boot log does not name the CPU's flaws");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "arch/cpu-bugs",
+    smoke_cpu_bug_status_claims_only_what_is_there
+);
 
 #[cfg(target_arch = "x86_64")]
 fn smoke_cet_caps_probe_consistent() -> TestResult {
@@ -8317,3 +8836,21 @@ fn smoke_memops_dispatch_and_correctness() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("arch/memops", smoke_memops_dispatch_and_correctness);
+
+#[cfg(target_arch = "x86_64")]
+fn smoke_memcpy_simd_level_selection() -> TestResult {
+    // Issue #3110: scalar below threshold, widest available above.
+    use crate::x86_64::kernel_fpu::{memcpy_simd_level, SimdLevel, MEMCPY_SIMD_MIN_LEN};
+    if memcpy_simd_level(MEMCPY_SIMD_MIN_LEN - 1, true, true).is_some() {
+        return TestResult::Fail("small copy must stay scalar");
+    }
+    if memcpy_simd_level(MEMCPY_SIMD_MIN_LEN, true, true) != Some(SimdLevel::Avx512)
+        || memcpy_simd_level(4096, false, true) != Some(SimdLevel::Avx)
+        || memcpy_simd_level(4096, false, false) != Some(SimdLevel::Sse)
+    {
+        return TestResult::Fail("widest available level must win");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/kernel_fpu", smoke_memcpy_simd_level_selection);

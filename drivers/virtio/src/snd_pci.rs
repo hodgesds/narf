@@ -31,22 +31,21 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::pci::{
-    discover, map_cap, VirtioCaps, VirtioPciError, VirtioRegion, CC_DEVICE_FEATURE,
-    CC_DEVICE_FEATURE_SELECT, CC_DEVICE_STATUS, CC_DRIVER_FEATURE, CC_DRIVER_FEATURE_SELECT,
-    CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE, CC_QUEUE_NOTIFY_OFF,
-    CC_QUEUE_SELECT, CC_QUEUE_SIZE,
+    discover, enable_msix_queue, map_cap, VirtioCaps, VirtioPciError, VirtioRegion,
+    CC_DEVICE_STATUS, CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE,
+    CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
 use crate::req_gate::ReqGate;
 
 mod sound_card;
 use crate::{
-    VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
+    VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
 };
 /// Re-exported for the kernel tests: the mute-report helper lives
@@ -378,6 +377,9 @@ pub(crate) fn parse_ctl_info_record(record: &[u8]) -> Option<CtlInfo> {
 
 #[derive(Debug)]
 pub struct VirtioSoundPci {
+    /// Per-device DMA scope; `sound_card` allocates its PCM
+    /// payload/meta buffers through it.
+    pub(super) dma: DmaDevice,
     /// Common configuration window retained so teardown can reset the
     /// transport before any queue-backed DMA memory is released.
     common: VirtioRegion,
@@ -453,6 +455,8 @@ pub struct VirtioSoundPci {
     /// CONTROLLER hold did) starved timers/RCU on every submit.
     req_gate: AtomicBool,
     pub cfg: VirtioSndConfig,
+    pub irq_vector: Option<u8>,
+    msix: Option<narf_bus::MsixTable>,
     pub ready: bool,
 }
 
@@ -478,80 +482,44 @@ impl VirtioSoundPci {
         )
     }
 
+    /// Bind the event queue (1) to MSI-X (#4106); jack/stream
+    /// events are the asynchronous surface.
+    ///
+    /// # Safety
+    /// Caller owns the device exclusively.
+    pub unsafe fn enable_msix(
+        &mut self,
+        cap: &Cap<BusDeviceCap, Write>,
+        device: &BusDevice,
+    ) -> Result<u8, VirtioPciError> {
+        // SAFETY: caller-asserted.
+        let (v, table) = unsafe { enable_msix_queue(&self.common, cap, device, 1)? };
+        self.irq_vector = Some(v);
+        self.msix = Some(table);
+        Ok(v)
+    }
+
     /// # Safety
     /// Caller owns the device exclusively.
     pub unsafe fn bring_up(
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Self, VirtioPciError> {
+        let dma = crate::pci::configure_dma(device)?;
         // SAFETY: bounded walk.
         let caps: VirtioCaps = unsafe { discover(device) }?;
         // SAFETY: caller-owned.
         let common = unsafe { map_cap(device, &caps.common) }?;
 
-        // Reset + ACK + DRIVER. The specification requires observing zero
-        // before reinitializing; in particular, that observation guarantees
-        // that the device has stopped using queue memory from a prior driver.
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            common.write8(CC_DEVICE_STATUS, 0);
-        }
-        let reset = narf_scheduler::responsive_spin_until(
-            || {
-                // SAFETY: caller-owned, live common-cfg mapping.
-                unsafe { common.read8(CC_DEVICE_STATUS) == 0 }
-            },
-            narf_time::Deadline::after_ms(1_000),
-        );
-        if !reset {
-            return Err(VirtioPciError::CompletionTimeout);
-        }
-        // SAFETY: reset completion was observed above; status negotiation may
-        // now begin on the same caller-owned common-cfg mapping.
-        unsafe {
-            common.write8(CC_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE as u8);
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER) as u8,
-            );
-        }
-
-        // Feature negotiation: VERSION_1, plus VIRTIO_SND_F_CTLS when
-        // the device offers it. The low word is otherwise written as
-        // zero: no other low-word feature is used, and a feature must
-        // never be negotiated that the device did not offer.
-        // SAFETY: same.
-        let feats_lo = unsafe {
-            common.write32(CC_DEVICE_FEATURE_SELECT, 0);
-            common.read32(CC_DEVICE_FEATURE)
-        };
-        // SAFETY: same.
-        let feats_hi = unsafe {
-            common.write32(CC_DEVICE_FEATURE_SELECT, 1);
-            common.read32(CC_DEVICE_FEATURE)
-        };
-        let feats = (feats_hi as u64) << 32 | feats_lo as u64;
-        if feats & (1u64 << VIRTIO_F_VERSION_1) == 0 {
-            return Err(VirtioPciError::DeviceRejectedFeatures);
-        }
-        let ctls = feats & (1u64 << VIRTIO_SND_F_CTLS) != 0;
-        // SAFETY: same.
-        unsafe {
-            common.write32(CC_DRIVER_FEATURE_SELECT, 0);
-            common.write32(CC_DRIVER_FEATURE, u32::from(ctls));
-            common.write32(CC_DRIVER_FEATURE_SELECT, 1);
-            common.write32(CC_DRIVER_FEATURE, 1u32 << (VIRTIO_F_VERSION_1 - 32));
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK)
-                    as u8,
-            );
-        }
-        // SAFETY: same.
-        let post = unsafe { common.read8(CC_DEVICE_STATUS) };
-        if post & VIRTIO_STATUS_FEATURES_OK as u8 == 0 {
-            return Err(VirtioPciError::DeviceRejectedFeatures);
-        }
+        // Shared transport bring-up (#4102): reset+wait (the device
+        // must be observed stopped before queue memory is reused),
+        // ACK/DRIVER, VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when
+        // offered, plus VIRTIO_SND_F_CTLS; FEATURES_OK verified,
+        // FAILED on rejection.
+        // SAFETY: caller-owned device.
+        let negotiated = unsafe { crate::pci::bring_up(&common, 1u64 << VIRTIO_SND_F_CTLS) }?;
+        let ctls = negotiated & (1u64 << VIRTIO_SND_F_CTLS) != 0;
+        let event_idx = negotiated & (1u64 << crate::pci::VIRTIO_RING_F_EVENT_IDX) != 0;
 
         // Read device-cfg topology. The device cap's BAR is the
         // start of the device-cfg window; layout is
@@ -610,7 +578,7 @@ impl VirtioSoundPci {
                 _ => 4,
             }
             .min(qmax);
-            let buf = alloc_coherent(4096, DomainId::DRIVER_0)
+            let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
             let layout = VirtqueueLayout::new(qsize, buf.dma_addr().raw())
                 .ok_or(VirtioPciError::QueueTooSmall)?;
@@ -636,17 +604,17 @@ impl VirtioSoundPci {
         // Scratch DMA buffers for ctrl + tx round-trips. Allocated
         // once at probe so submissions don't allocate on the hot
         // path.
-        let ctrl_scratch =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
-        let tx_scratch =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let ctrl_scratch = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
+        let tx_scratch = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
         // Event-queue slot memory (4 × 8-byte device-writable slots)
         // and the CTL_WRITE scratch (520-byte request + 4-byte status
         // at +1024). Both allocated once at probe.
-        let event_slot_buf =
-            alloc_coherent(128, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
-        let ctl_write_buf =
-            alloc_coherent(2048, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let event_slot_buf = narf_io::dma_alloc_coherent(&dma, 128, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
+        let ctl_write_buf = narf_io::dma_alloc_coherent(&dma, 2048, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
 
         // DRIVER_OK.
         // SAFETY: same.
@@ -663,13 +631,17 @@ impl VirtioSoundPci {
         // SAFETY: Virtqueue::new wipes the layout regions; the
         // backing pages may be recycled (alloc_frame doesn't zero).
         // SAFETY: Valid MMIO bounds or trusted driver environment
-        let control_q = unsafe { Virtqueue::new(ctrl_layout) };
+        let mut control_q = unsafe { Virtqueue::new(ctrl_layout) };
         // SAFETY: same.
         let mut event_q = unsafe { Virtqueue::new(event_layout) };
         // SAFETY: same.
-        let tx_q = unsafe { Virtqueue::new(tx_layout) };
+        let mut tx_q = unsafe { Virtqueue::new(tx_layout) };
         // SAFETY: same.
-        let rx_q = unsafe { Virtqueue::new(rx_layout) };
+        let mut rx_q = unsafe { Virtqueue::new(rx_layout) };
+        control_q.set_event_idx(event_idx);
+        event_q.set_event_idx(event_idx);
+        tx_q.set_event_idx(event_idx);
+        rx_q.set_event_idx(event_idx);
         // Populate the event queue (spec initialization step 6):
         // one 8-byte device-writable buffer per entry, then a kick so
         // the device knows buffers are available. A slot that fails
@@ -695,6 +667,7 @@ impl VirtioSoundPci {
             notify.write16(notify_off_multiplier as u64 * queue_notify_off[1] as u64, 1);
         }
         Ok(Self {
+            dma,
             common,
             control_q: IrqSafeSpinLock::new(Some(control_q)),
             event_q: IrqSafeSpinLock::new(Some(event_q)),
@@ -726,6 +699,8 @@ impl VirtioSoundPci {
             jack_connected: IrqSafeSpinLock::new(Vec::new()),
             req_gate: AtomicBool::new(false),
             cfg,
+            irq_vector: None,
+            msix: None,
             ready: true,
         })
     }

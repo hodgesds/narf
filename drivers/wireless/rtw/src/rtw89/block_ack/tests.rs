@@ -66,8 +66,10 @@ fn smoke_rtw89_block_ack_addba_delba_bar_codecs() -> TestResult {
     {
         return TestResult::Fail("DELBA decode differs");
     }
-    // Admission: immediate+buf<=64 ok (A-MSDU refused in reply), delayed or
-    // oversize -> 38, non-HT -> 37, buf0 -> 64.
+    // Admission: immediate+buf<=64 ok (A-MSDU offered in reply), delayed
+    // -> 38, oversize clamped to 64 with SUCCESS (Linux agg-rx.c clamp
+    // to max_rx_aggregation_subframes, issue #2947 D5), non-HT -> 37,
+    // buf0 -> 64.
     if decide(&request, true) != (STATUS_SUCCESS, 32)
         || decide(
             &Request {
@@ -83,8 +85,14 @@ fn smoke_rtw89_block_ack_addba_delba_bar_codecs() -> TestResult {
                 ..request
             },
             true,
-        )
-        .0 != STATUS_INVALID_QOS_PARAM
+        ) != (STATUS_SUCCESS, 64)
+        || decide(
+            &Request {
+                buf_size: 256,
+                ..request
+            },
+            true,
+        ) != (STATUS_SUCCESS, 64)
         || decide(&request, false).0 != STATUS_REQUEST_DECLINED
         || decide(
             &Request {
@@ -100,7 +108,7 @@ fn smoke_rtw89_block_ack_addba_delba_bar_codecs() -> TestResult {
     if response[..4] != [0xd0, 0, 0, 0]
         || response[4..10] != PEER
         || response[10..16] != OWN
-        || response[24..] != [3, 1, 9, 0, 0, 0x16, 0x08, 0xf4, 0x01]
+        || response[24..] != [3, 1, 9, 0, 0, 0x17, 0x08, 0xf4, 0x01]
     {
         return TestResult::Fail("ADDBA response encoding differs");
     }

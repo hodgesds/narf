@@ -139,6 +139,11 @@ fn script_successful_bringup(fake: &ScriptedTransport) {
     name_ret[1..10].copy_from_slice(b"narf-pump");
     fake.enqueue_event(cc(op::HCI_READ_LOCAL_NAME, &name_ret));
     fake.enqueue_event(cc(op::HCI_READ_CLASS_OF_DEVICE, &[0, 0x04, 0x0C, 0x02]));
+    // LE features (§7.8.3), the last bring-up read: all zero.
+    fake.enqueue_event(cc(
+        op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
+        &[0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ));
 }
 
 fn le_connection_complete(handle: u16, peer: [u8; 6]) -> Event {

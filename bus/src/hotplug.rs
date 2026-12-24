@@ -9,8 +9,10 @@
 //! (Attention Button / Presence Detect Changed interrupts on PCIe
 //! downstream bridges, ACPI `Notify(0|1)` from firmware) arrive with
 //! the Stage-4 `interrupts/` routing work; until then the canonical
-//! dispatch path is the manual `dispatch_event` hook, which is how the
-//! Stage-3 tests drive the subsystem.
+//! dispatch path is `hotplug_isr` (wired by `pcie_port`, #1847),
+//! which routes presence-detect transitions through `SlotPolicy`
+//! power control into `dispatch_event`; tests also drive
+//! `dispatch_event` directly.
 //!
 //! Cap-gating: `register_listener` requires a live
 //! `Cap<BusRegistryCap, Grant>`. Dispatch is not cap-gated — the
@@ -155,13 +157,22 @@ impl HotplugListener for DefaultDispatcher {
     fn on_event(&self, ev: HotplugEvent) {
         match ev {
             HotplugEvent::Attach { .. } => {
-                // Try to bind the new device. probe_all_pci is
-                // cap-gated, but the dispatcher uses the bootstrap
-                // authority — same trust boundary as the original
-                // boot-time probe.
+                // Enumerate first (#1847): a newly inserted
+                // function is not in the registry, so re-probing
+                // the stale registry alone never binds it. Rescan
+                // the host windows (Linux `pci_rescan_bus` on
+                // pciehp insert), which registers and probes the
+                // new functions, then probe_all for anything the
+                // rescan registered without binding. The
+                // dispatcher uses the bootstrap authority — same
+                // trust boundary as the original boot-time probe.
                 // device_initial_probe: not while drivers_autoprobe is off.
                 if crate::pci_driver_core::drivers_autoprobe() {
                     let auth = crate::registry::bootstrap_registry_authority();
+                    if let Ok(added) = crate::pci_remove::rescan_all(&auth) {
+                        HOTPLUG_RESCAN_ADDED_COUNT
+                            .fetch_add(added as u64, core::sync::atomic::Ordering::Relaxed);
+                    }
                     let _ = crate::driver_match::probe_all(&auth);
                 }
             }
@@ -501,6 +512,13 @@ pub fn hotplug_isr() {
             crate::BusKind::Pcie { cfg_phys, .. } => cfg_phys.raw(),
             _ => continue,
         };
+        // `_OSC`: slots under a root whose firmware kept native
+        // hot-plug are firmware's to service (Linux registers pciehp
+        // only with `native_pcie_hotplug`).
+        let native = crate::pci_osc::native_control(d.addr);
+        if native & crate::pci_osc::control::NATIVE_HOTPLUG == 0 {
+            continue;
+        }
         // SAFETY: cfg_phys from ECAM enumeration; cap walker
         // bounded.
         // SAFETY: Valid memory or trusted environment
@@ -515,18 +533,78 @@ pub fn hotplug_isr() {
         }
         // SAFETY: same.
         let sts = unsafe { read_and_clear_slot_status(cfg_phys, pcie_off) };
+        // Attention / MRL / power-fault (#1847): counted, and a
+        // power fault cuts slot power when a controller is
+        // present — leaving a faulted slot powered is the unsafe
+        // default. Button/MRL policy (operator-requested removal)
+        // has no consumer yet; the counts are the record until
+        // one lands, and enabling the sources means the events
+        // are no longer silently eaten.
+        if sts & slot_bits::ATTENTION_BUTTON_PRESSED != 0 {
+            HOTPLUG_ATTENTION_COUNT.fetch_add(1, Ordering::Relaxed);
+            // Attention-button consumer (#1847): the press is the
+            // operator's power toggle. Read Slot Control for the
+            // current power state and route through SlotPolicy
+            // like the presence path.
+            let caps = SlotCaps::decode(scap);
+            // SAFETY: cfg_phys/pcie_off validated above; ECAM window
+            // resolution as in read_and_clear_slot_status.
+            let slot_control = unsafe {
+                let cfg_va = crate::ecam::va_for(PhysAddr::new(cfg_phys)).unwrap_or(cfg_phys);
+                core::ptr::read_volatile(
+                    (cfg_va + pcie_off as u64 + pcie_cap::SLOT_CONTROL as u64) as *const u16,
+                )
+            };
+            let policy = SlotPolicy::from_caps(cfg_phys, pcie_off, &caps);
+            // SAFETY: as above.
+            unsafe {
+                match attention_button_action(sts, &caps, slot_control) {
+                    AttentionAction::Insert => policy.on_insert(d.addr, d.id),
+                    AttentionAction::Remove => policy.on_remove(d.addr),
+                    AttentionAction::None => {}
+                }
+            }
+        }
+        if sts & slot_bits::MRL_SENSOR_CHANGED != 0 {
+            HOTPLUG_MRL_COUNT.fetch_add(1, Ordering::Relaxed);
+            // MRL-open consumer (#1847): the retention latch is
+            // open, so the card is being extracted — dispatch
+            // Detach and cut slot power (Linux pciehp powers the
+            // slot off on MRL open) instead of leaving a powered
+            // slot under an open latch. Skipped when presence
+            // also changed in this event: the presence path below
+            // owns that transition and a second Detach would
+            // double-report the removal.
+            if mrl_open_removal(sts) {
+                let policy = SlotPolicy::from_caps(cfg_phys, pcie_off, &SlotCaps::decode(scap));
+                // SAFETY: cfg_phys/pcie_off validated above.
+                unsafe { policy.on_remove(d.addr) };
+            }
+        }
+        if sts & slot_bits::POWER_FAULT_DETECTED != 0 {
+            HOTPLUG_POWER_FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
+            if SlotCaps::decode(scap).power_ctrl {
+                // SAFETY: cfg_phys/pcie_off validated above.
+                unsafe { slot_power_off(cfg_phys, pcie_off) };
+            }
+        }
         if sts & slot_bits::PRESENCE_DETECT_CHANGED != 0 {
             HOTPLUG_EVENT_COUNT.fetch_add(1, Ordering::Relaxed);
             // SAFETY: same.
             // Through the mapped ECAM window; the raw address faults.
             let pd_state = unsafe { slot_presence_detected(cfg_phys, pcie_off) };
-            if pd_state {
-                dispatch_event(HotplugEvent::Attach {
-                    addr: d.addr,
-                    device_id: d.id,
-                });
-            } else {
-                dispatch_event(HotplugEvent::Detach { addr: d.addr });
+            // Route through SlotPolicy (#1847): insert powers the
+            // slot on before Attach dispatch, remove dispatches
+            // Detach before power-off, when a power controller is
+            // present. Slots without one keep the bare dispatch.
+            let policy = SlotPolicy::from_caps(cfg_phys, pcie_off, &SlotCaps::decode(scap));
+            // SAFETY: cfg_phys/pcie_off validated above; ECAM window.
+            unsafe {
+                if pd_state {
+                    policy.on_insert(d.addr, d.id);
+                } else {
+                    policy.on_remove(d.addr);
+                }
             }
         }
     }
@@ -536,6 +614,148 @@ pub fn hotplug_isr() {
 /// it observes a presence-detect change. Diagnostic.
 pub static HOTPLUG_EVENT_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+/// Functions registered by the Attach-path bus rescan (#1847).
+pub static HOTPLUG_RESCAN_ADDED_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+/// Occupied slots powered on by the boot slot scan (#1847).
+pub static HOTPLUG_BOOT_POWERED_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Boot slot-scan decision (#1847): an occupied slot whose power
+/// controller firmware left off must be powered and attached at
+/// probe — Linux `pciehp` powers occupied slots during
+/// `pciehp_probe`. An occupied powered slot was already
+/// enumerated at boot; an empty slot stays off. Pure over the
+/// Slot Status / Slot Control snapshots + decoded caps.
+pub const fn boot_slot_needs_power(sts: u16, slot_control: u16, caps: &SlotCaps) -> bool {
+    caps.power_ctrl
+        && sts & SLOT_STATUS_PRESENCE_DETECT_STATE != 0
+        && slot_control & slot_ctrl::POWER_CONTROLLER_OFF != 0
+}
+
+/// Boot slot scan for one hot-plug port (#1847): if the slot is
+/// occupied but firmware left it unpowered, power it and run
+/// the insert policy (Attach dispatch rescans + binds). Returns
+/// whether it powered the slot. Called from `pcieport` probe
+/// after the slot interrupt is armed, so the presence transition
+/// the power-on causes is also observed.
+///
+/// # Safety
+/// Caller-asserted live config space + valid PCIe cap offset.
+pub unsafe fn boot_scan_slot(
+    cfg_phys: u64,
+    pcie_off: u8,
+    caps: &SlotCaps,
+    addr: crate::addr::BusAddr,
+    device_id: crate::device::DeviceId,
+) -> bool {
+    // SAFETY: caller assertion; mapped ECAM window resolution as
+    // in read_and_clear_slot_status.
+    let (sts, slot_control) = unsafe {
+        let cfg_va = crate::ecam::va_for(PhysAddr::new(cfg_phys)).unwrap_or(cfg_phys);
+        (
+            core::ptr::read_volatile(
+                (cfg_va + pcie_off as u64 + pcie_cap::SLOT_STATUS as u64) as *const u16,
+            ),
+            core::ptr::read_volatile(
+                (cfg_va + pcie_off as u64 + pcie_cap::SLOT_CONTROL as u64) as *const u16,
+            ),
+        )
+    };
+    if !boot_slot_needs_power(sts, slot_control, caps) {
+        return false;
+    }
+    HOTPLUG_BOOT_POWERED_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let policy = SlotPolicy::from_caps(cfg_phys, pcie_off, caps);
+    // SAFETY: caller assertion.
+    unsafe { policy.on_insert(addr, device_id) };
+    true
+}
+/// Attention-button presses observed by `hotplug_isr` (#1847).
+pub static HOTPLUG_ATTENTION_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+/// MRL sensor changes observed by `hotplug_isr` (#1847).
+pub static HOTPLUG_MRL_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Power faults observed by `hotplug_isr` (#1847). A fault cuts
+/// slot power when a power controller is present (Linux
+/// `pciehp` power-fault handling); the count is the record.
+pub static HOTPLUG_POWER_FAULT_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Whether a Slot Status snapshot demands the MRL-open removal
+/// path (#1847): MRL changed, the latch state reads open
+/// (`SLOT_STATUS_MRL_SENSOR_STATE`, PCIe §7.5.3.11: 1 = open),
+/// and presence did not change in the same event (that path
+/// owns the transition). Pure decision, fixture-tested.
+pub const fn mrl_open_removal(sts: u16) -> bool {
+    sts & slot_bits::MRL_SENSOR_CHANGED != 0
+        && sts & SLOT_STATUS_MRL_SENSOR_STATE != 0
+        && sts & slot_bits::PRESENCE_DETECT_CHANGED == 0
+}
+
+/// What an attention-button press asks for (#1847): Linux
+/// `pciehp` treats the button as the operator's power toggle —
+/// press on a powered, occupied slot requests removal, press on
+/// an unpowered, occupied slot requests insertion.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AttentionAction {
+    /// No action: no press, empty slot, no power controller to
+    /// toggle, or presence changed in the same event (that path
+    /// owns the transition).
+    None,
+    /// Power the occupied slot on and dispatch Attach.
+    Insert,
+    /// Dispatch Detach and cut slot power.
+    Remove,
+}
+
+/// Pure attention-button decision over one Slot Status snapshot,
+/// the slot caps, and the current Slot Control word (power state
+/// is `POWER_CONTROLLER_OFF`, bit 10: set = off). The 5 s
+/// cancel window Linux gives a removal press needs a timer the
+/// ISR does not have; the press is acted on immediately and
+/// that narrowing is recorded here rather than hidden.
+pub const fn attention_button_action(
+    sts: u16,
+    caps: &SlotCaps,
+    slot_control: u16,
+) -> AttentionAction {
+    if sts & slot_bits::ATTENTION_BUTTON_PRESSED == 0
+        || sts & slot_bits::PRESENCE_DETECT_CHANGED != 0
+        || sts & SLOT_STATUS_PRESENCE_DETECT_STATE == 0
+        || !caps.attn_button
+        || !caps.power_ctrl
+    {
+        return AttentionAction::None;
+    }
+    if slot_control & slot_ctrl::POWER_CONTROLLER_OFF != 0 {
+        AttentionAction::Insert
+    } else {
+        AttentionAction::Remove
+    }
+}
+
+/// Slot Control interrupt enables for a slot with `caps` (#1847):
+/// the master hot-plug interrupt enable plus every per-event
+/// enable whose source the slot actually has — presence-detect
+/// always, attention-button only with a button, MRL only with a
+/// sensor, power-fault only with a power controller (a fault on
+/// a slot software cannot power off has no action to take).
+/// Linux `pciehp` enables the same set from the same caps
+/// (`pciehp_enable_interrupt`).
+pub const fn slot_control_enable(caps: &SlotCaps) -> u16 {
+    let mut bits = slot_bits::HOT_PLUG_INTERRUPT_ENABLE | slot_bits::PRESENCE_DETECT_CHANGED;
+    if caps.attn_button {
+        bits |= slot_bits::ATTENTION_BUTTON_PRESSED;
+    }
+    if caps.mrl_sensor {
+        bits |= slot_bits::MRL_SENSOR_CHANGED;
+    }
+    if caps.power_ctrl {
+        bits |= slot_bits::POWER_FAULT_DETECTED;
+    }
+    bits
+}
 
 // ── Power control ──────────────────────────────────────────────────
 //
@@ -683,4 +903,110 @@ impl SlotPolicy {
             unsafe { slot_power_off(self.cfg_phys, self.pcie_cap_off) };
         }
     }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod slot_enable_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_slot_control_enable() -> TestResult {
+        let bare = SlotCaps::decode(slot_cap::HOT_PLUG_CAPABLE);
+        if slot_control_enable(&bare)
+            != slot_bits::HOT_PLUG_INTERRUPT_ENABLE | slot_bits::PRESENCE_DETECT_CHANGED
+        {
+            return TestResult::Fail("bare slot must enable presence-detect only");
+        }
+        let full = SlotCaps::decode(
+            slot_cap::HOT_PLUG_CAPABLE
+                | slot_cap::ATTENTION_BUTTON
+                | slot_cap::MRL_SENSOR
+                | slot_cap::POWER_CONTROLLER,
+        );
+        let want = slot_bits::HOT_PLUG_INTERRUPT_ENABLE
+            | slot_bits::PRESENCE_DETECT_CHANGED
+            | slot_bits::ATTENTION_BUTTON_PRESSED
+            | slot_bits::MRL_SENSOR_CHANGED
+            | slot_bits::POWER_FAULT_DETECTED;
+        if slot_control_enable(&full) != want {
+            return TestResult::Fail("full slot must enable every sourced event");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/hotplug", smoke_slot_control_enable);
+
+    fn smoke_mrl_open_removal() -> TestResult {
+        let open = slot_bits::MRL_SENSOR_CHANGED | SLOT_STATUS_MRL_SENSOR_STATE;
+        if !mrl_open_removal(open) {
+            return TestResult::Fail("MRL open must demand removal");
+        }
+        // Latch closed again: no removal.
+        if mrl_open_removal(slot_bits::MRL_SENSOR_CHANGED) {
+            return TestResult::Fail("MRL close must not remove");
+        }
+        // Presence changed in the same event: presence path owns it.
+        if mrl_open_removal(open | slot_bits::PRESENCE_DETECT_CHANGED) {
+            return TestResult::Fail("presence change must own the transition");
+        }
+        // State bit alone (no change event) is not an extraction.
+        if mrl_open_removal(SLOT_STATUS_MRL_SENSOR_STATE) {
+            return TestResult::Fail("MRL state without change must not remove");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/hotplug", smoke_mrl_open_removal);
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod attention_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_attention_button_action() -> TestResult {
+        let caps = SlotCaps::decode(
+            slot_cap::HOT_PLUG_CAPABLE | slot_cap::ATTENTION_BUTTON | slot_cap::POWER_CONTROLLER,
+        );
+        let occupied = slot_bits::ATTENTION_BUTTON_PRESSED | SLOT_STATUS_PRESENCE_DETECT_STATE;
+        // Powered occupied slot: press requests removal.
+        if attention_button_action(occupied, &caps, 0) != AttentionAction::Remove {
+            return TestResult::Fail("press on powered slot must remove");
+        }
+        // Unpowered occupied slot: press requests insertion.
+        if attention_button_action(occupied, &caps, slot_ctrl::POWER_CONTROLLER_OFF)
+            != AttentionAction::Insert
+        {
+            return TestResult::Fail("press on unpowered slot must insert");
+        }
+        // Empty slot, presence transition, and no-controller slots
+        // never toggle.
+        if attention_button_action(slot_bits::ATTENTION_BUTTON_PRESSED, &caps, 0)
+            != AttentionAction::None
+            || attention_button_action(occupied | slot_bits::PRESENCE_DETECT_CHANGED, &caps, 0)
+                != AttentionAction::None
+        {
+            return TestResult::Fail("empty/transitioning slot must not toggle");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/hotplug", smoke_attention_button_action);
+
+    fn smoke_boot_slot_needs_power() -> TestResult {
+        let caps = SlotCaps::decode(slot_cap::HOT_PLUG_CAPABLE | slot_cap::POWER_CONTROLLER);
+        let occupied = SLOT_STATUS_PRESENCE_DETECT_STATE;
+        if !boot_slot_needs_power(occupied, slot_ctrl::POWER_CONTROLLER_OFF, &caps) {
+            return TestResult::Fail("occupied unpowered slot must power at boot scan");
+        }
+        // Already powered, empty, and no-controller slots: no-op.
+        let no_ctrl = SlotCaps::decode(slot_cap::HOT_PLUG_CAPABLE);
+        if boot_slot_needs_power(occupied, 0, &caps)
+            || boot_slot_needs_power(0, slot_ctrl::POWER_CONTROLLER_OFF, &caps)
+            || boot_slot_needs_power(occupied, slot_ctrl::POWER_CONTROLLER_OFF, &no_ctrl)
+        {
+            return TestResult::Fail("boot scan must only power occupied controlled slots");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/hotplug", smoke_boot_slot_needs_power);
 }

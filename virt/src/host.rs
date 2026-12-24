@@ -42,8 +42,10 @@ use alloc::vec::Vec;
 
 use crate::abi::*;
 use crate::clock::VmClock;
-use crate::irq::{validate_vector, IrqState, PendingIrq, RoutingEntry};
+use crate::irq::{validate_vector, IrqState, MsiDelivery, MsiDest, PendingIrq, RoutingEntry};
 use crate::memslot::{Memslot, MemslotRegistry, NoPinValidator, PinValidator, MAX_MEMSLOTS};
+#[cfg(target_arch = "x86_64")]
+use crate::vcpu::supported_cpuid_entries;
 use crate::vcpu::{
     filter_cpuid, ExitReason, NoBackend, Regs, Sregs, Vcpu, VcpuBackend, MAX_CPUID_ENTRIES,
     VCPU_MMAP_SIZE,
@@ -53,6 +55,14 @@ use crate::vcpu::{
 /// `KVM_CAP_MAX_VCPUS`. Honest and bounded; SMP bring-up does
 /// not need more, and the limit can rise without ABI breakage.
 pub const MAX_VCPUS: u32 = 128;
+
+/// PV hypercalls serviced in-kernel per `KVM_RUN` before the
+/// exit is handed to the VMM anyway (#4171): bounds a guest
+/// hypercall loop inside one ioctl. Linux re-enters without
+/// bound but is preemptible by signals/`immediate_exit`; the
+/// bound here is the same fairness guarantee for the VMM
+/// thread, at a count no real IPI/kick burst approaches.
+pub const MAX_PV_HYPERCALLS_PER_RUN: usize = 1024;
 
 /// Capability token for opening `/dev/kvm`. Minted by the
 /// security layer for processes granted VM-host authority;
@@ -137,6 +147,16 @@ impl Vm {
 
     pub fn vcpu_mut(&mut self, id: u32) -> Option<&mut Vcpu> {
         self.vcpus.iter_mut().find(|v| v.id == id)
+    }
+
+    /// Supply the platform TSC frequency (kHz; 0 =
+    /// unknown). This is what lets pvclock production and
+    /// `KVM_GET_CLOCK`'s host_tsc field run off the
+    /// platform value instead of the backend's calibrated
+    /// fallback; the bridge sets it at VM creation from
+    /// the arch TSC calibration when one exists.
+    pub fn set_host_tsc_khz(&mut self, khz: u32) {
+        self.host_tsc_khz = khz;
     }
 
     /// Copy a vCPU's `kvm_run` area out to `dst` (truncated to
@@ -251,6 +271,21 @@ impl Vm {
                 // VMM never calls this.
                 Err(Errno::Enosys)
             }
+            KVM_GET_IRQCHIP | KVM_SET_IRQCHIP | KVM_GET_PIT | KVM_SET_PIT | KVM_GET_PIT2
+            | KVM_SET_PIT2 | KVM_REINJECT_CONTROL => {
+                // State of an in-kernel irqchip/PIT that does
+                // not exist: ENXIO, as Linux answers when no
+                // irqchip was created — not a zeroed state
+                // image a VMM could mistake for a real chip,
+                // and not the unknown-ioctl EINVAL.
+                Err(Errno::Enxio)
+            }
+            KVM_CREATE_PIT | KVM_CREATE_PIT2 => {
+                // Same honesty as CREATE_IRQCHIP: the PIT is
+                // the VMM's to emulate in this model, and
+                // KVM_CAP_PIT answers 0.
+                Err(Errno::Enosys)
+            }
             KVM_IRQ_LINE => {
                 let buf = buf.ok_or(Errno::Efault)?;
                 if buf.len() < 8 {
@@ -260,8 +295,12 @@ impl Vm {
                     irq: get_u32(buf, 0),
                     level: get_u32(buf, 4),
                 };
-                if let Some(irq) = self.irq.set_gsi_level(level.irq, level.level != 0) {
-                    queue_on_first_vcpu(self, irq);
+                // Userspace irqchip: only an MSI route can
+                // deliver, to the vCPU its address word
+                // names. Unrouted/irqchip GSIs are ENXIO
+                // (set_gsi_level), never recorded success.
+                if let Some(delivery) = self.irq.set_gsi_level(level.irq, level.level != 0)? {
+                    queue_msi(self, delivery)?;
                 }
                 Ok(0)
             }
@@ -338,8 +377,9 @@ impl Vm {
                     devid: get_u32(buf, 16),
                     pad: [0; 12],
                 };
-                let irq = self.irq.signal_msi(&msi);
-                queue_on_first_vcpu(self, irq);
+                if let Some(delivery) = self.irq.signal_msi(&msi)? {
+                    queue_msi(self, delivery)?;
+                }
                 Ok(0)
             }
             KVM_SET_CLOCK => {
@@ -364,7 +404,13 @@ impl Vm {
                 };
                 self.clock
                     .set_clock_at(clock, host_tsc, (now_ns != 0).then_some(now_ns));
+                self.clock.host_tsc_valid = flags & KVM_CLOCK_HOST_TSC != 0;
                 self.clock.tsc_stable = flags & KVM_CLOCK_TSC_STABLE != 0;
+                // realtime (offset 16) anchors the pvclock
+                // wall-clock page when the VMM supplies it.
+                if flags & KVM_CLOCK_REALTIME != 0 {
+                    self.clock.set_realtime(get_u64(buf, 16));
+                }
                 Ok(0)
             }
             KVM_GET_CLOCK => {
@@ -379,17 +425,31 @@ impl Vm {
                 // nobody anchored (fixture-created, no time
                 // supplied at creation) anchors at its first
                 // timed observation, so later reads still
-                // advance. realtime/host_tsc stay zero and
-                // their flags clear: KVM_CAP_CLOCKSOURCE2 is
-                // not advertised, so claiming them would be
-                // fabrication.
+                // advance. realtime/host_tsc are reported
+                // only when the VMM anchored them at SET
+                // (KVM_CLOCK_REALTIME / KVM_CLOCK_HOST_TSC)
+                // — and host_tsc only when the platform
+                // supplied a TSC frequency to advance the
+                // anchor with; otherwise the fields stay
+                // zero with their flags clear, never a
+                // fabricated epoch or tick count.
                 if now_ns != 0 {
                     self.clock.anchor(now_ns);
                 }
                 put_u64(buf, 0, self.clock.clock_at_ns(now_ns));
+                let mut flags = 0;
                 if self.clock.tsc_stable {
-                    put_u32(buf, 8, KVM_CLOCK_TSC_STABLE);
+                    flags |= KVM_CLOCK_TSC_STABLE;
                 }
+                if let Some(realtime) = self.clock.realtime_at_ns(now_ns) {
+                    put_u64(buf, 16, realtime);
+                    flags |= KVM_CLOCK_REALTIME;
+                }
+                if let Some(host_tsc) = self.clock.host_tsc_at_ns(now_ns, self.host_tsc_khz) {
+                    put_u64(buf, 24, host_tsc);
+                    flags |= KVM_CLOCK_HOST_TSC;
+                }
+                put_u32(buf, 8, flags);
                 Ok(0)
             }
             KVM_SET_TSC_KHZ | KVM_GET_TSC_KHZ => {
@@ -419,6 +479,125 @@ impl Vm {
 }
 
 impl Vm {
+    /// One `KVM_RUN`: enter the guest, servicing the PV
+    /// hypercalls this host claims (`KVM_HC_SEND_IPI` /
+    /// `KVM_HC_KICK_CPU`, #4171) in-kernel and re-entering,
+    /// exactly as Linux never exits to the VMM for them. Any
+    /// other exit — including a hypercall number we do not
+    /// claim — returns to the VMM with the exit image
+    /// marshalled as before. The re-entry loop is bounded: a
+    /// guest hypercalling in a tight loop gets its return
+    /// value written and the exit handed to the VMM after
+    /// [`MAX_PV_HYPERCALLS_PER_RUN`] services, so one vCPU
+    /// cannot starve the VMM thread inside a single ioctl
+    /// (the backend consumes `hypercall.ret` on the VMM's
+    /// next `KVM_RUN`, the same completion path as a
+    /// VMM-serviced hypercall). `immediate_exit` is re-checked
+    /// by `run_once` on every iteration.
+    fn run_vcpu(
+        &mut self,
+        vcpu_id: u32,
+        backend: &mut dyn VcpuBackend,
+        now_ns: u64,
+    ) -> KvmResult<i64> {
+        // kvm_run hypercall union offsets (union at 32:
+        // nr 0, args 8, ret 56 — see vcpu::marshal_exit).
+        const HC_NR: usize = 32;
+        const HC_ARGS: usize = 40;
+        const HC_RET: usize = 88;
+        let mut serviced = 0usize;
+        loop {
+            let reason = {
+                let Vm {
+                    memslots, vcpus, ..
+                } = self;
+                let vcpu = vcpus
+                    .iter_mut()
+                    .find(|v| v.id == vcpu_id)
+                    .ok_or(Errno::Einval)?;
+                vcpu.run_once(backend, memslots, now_ns)?
+            };
+            if reason != ExitReason::Hypercall {
+                return Ok(0);
+            }
+            let (nr, args) = {
+                let vcpu = self.vcpu_mut(vcpu_id).ok_or(Errno::Einval)?;
+                let mut args = [0u64; 4];
+                for (i, arg) in args.iter_mut().enumerate() {
+                    *arg = get_u64(&vcpu.run_area, HC_ARGS + i * 8);
+                }
+                (get_u64(&vcpu.run_area, HC_NR), args)
+            };
+            let Some(ret) = self.service_pv_hypercall(nr, args) else {
+                // Unclaimed hypercall number: the VMM's, as
+                // before this slice.
+                return Ok(0);
+            };
+            let vcpu = self.vcpu_mut(vcpu_id).ok_or(Errno::Einval)?;
+            put_u64(&mut vcpu.run_area, HC_RET, ret as u64);
+            serviced += 1;
+            if serviced >= MAX_PV_HYPERCALLS_PER_RUN {
+                return Ok(0);
+            }
+        }
+    }
+
+    /// Service one claimed PV hypercall, returning the guest
+    /// return value (negative = -errno), or `None` for a
+    /// number this host does not claim. Targets are named by
+    /// APIC id, resolved against vCPU id — the convention a
+    /// VMM creates vCPUs under (QEMU: vCPU id == APIC id for
+    /// the dense topologies this host advertises); a bit
+    /// naming no vCPU is skipped, never delivered to vCPU 0.
+    fn service_pv_hypercall(&mut self, nr: u64, args: [u64; 4]) -> Option<i64> {
+        match nr {
+            KVM_HC_SEND_IPI => {
+                // args: bitmap low, bitmap high, min APIC id,
+                // ICR low word. Only a fixed-delivery vector
+                // ICR is honoured — the shape Linux guests
+                // send (`__send_ipi_mask`); any other ICR bit
+                // (delivery mode, shorthand, level, …) is
+                // -EINVAL, not a silently different IPI.
+                let icr = args[3];
+                if icr & !0xff != 0 || args[2] > u64::from(u32::MAX) {
+                    return Some(-i64::from(Errno::Einval.code()));
+                }
+                let vector = icr as u8;
+                let min = args[2] as u32;
+                let bitmap = u128::from(args[0]) | (u128::from(args[1]) << 64);
+                let mut delivered = 0i64;
+                for bit in 0..128u32 {
+                    if bitmap & (1u128 << bit) == 0 {
+                        continue;
+                    }
+                    let Some(target) = min.checked_add(bit) else {
+                        continue;
+                    };
+                    if let Some(vcpu) = self.vcpus.iter_mut().find(|v| v.id == target) {
+                        vcpu.inject(PendingIrq::Vector(vector));
+                        delivered += 1;
+                    }
+                }
+                Some(delivered)
+            }
+            KVM_HC_KICK_CPU => {
+                // PV_UNHALT: wake the named vCPU if it is
+                // halted. State only, like `inject` — waking
+                // a bridge thread parked on the wait queue is
+                // the chardev wiring remainder (#4171).
+                let target = args[0];
+                let Some(vcpu) = self.vcpus.iter_mut().find(|v| u64::from(v.id) == target) else {
+                    return Some(-i64::from(Errno::Einval.code()));
+                };
+                if vcpu.thread_state == crate::vcpu::VcpuThreadState::BlockedHlt {
+                    vcpu.thread_state = crate::vcpu::VcpuThreadState::Runnable;
+                }
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+
     /// Dispatch one vCPU-fd ioctl on this VM alone, under the
     /// VM's own lock in the bridge. `KVM_RUN` therefore holds
     /// only this VM's lock: other VMs' vCPUs and ioctls
@@ -438,24 +617,26 @@ impl Vm {
         backend: &mut dyn VcpuBackend,
         now_ns: u64,
     ) -> KvmResult<i64> {
-        // Split borrow: KVM_RUN hands the backend the VM's
-        // memslot registry alongside the vCPU.
-        let Vm {
-            memslots, vcpus, ..
-        } = self;
+        // PV production anchor for this run (#4155).
+        if cmd == KVM_RUN {
+            backend.set_run_clock(self.clock, now_ns, self.host_tsc_khz);
+            // Linux ignores the argument (it is not a pointer
+            // or a flags word); do not EINVAL it.
+            return self.run_vcpu(vcpu_id, backend, now_ns);
+        }
+        // Split borrow: `clock` stays bound for the
+        // MP_STATE resume path below (guest-stopped marking);
+        // `memslots` is only needed by `run_vcpu` above.
+        let Vm { vcpus, clock, .. } = self;
         let vcpu = vcpus
             .iter_mut()
             .find(|v| v.id == vcpu_id)
             .ok_or(Errno::Einval)?;
         match cmd {
-            KVM_RUN => {
-                // Linux ignores the argument (it is not a
-                // pointer or a flags word); do not EINVAL it.
-                match vcpu.run_once(backend, memslots, now_ns) {
-                    Ok(_) => Ok(0),
-                    Err(e) => Err(e),
-                }
-            }
+            // Handled above, before the split borrow: the PV
+            // hypercall service needs every vCPU, not just the
+            // running one.
+            KVM_RUN => unreachable!("KVM_RUN returns via run_vcpu"),
             KVM_GET_REGS => {
                 let buf = buf.ok_or(Errno::Efault)?;
                 if buf.len() < KVM_REGS_SIZE {
@@ -584,6 +765,13 @@ impl Vm {
                 let buf = buf.ok_or(Errno::Efault)?;
                 write_cpuid_entries(buf, &vcpu.cpuid)
             }
+            KVM_GET_LAPIC | KVM_SET_LAPIC => {
+                // No in-kernel LAPIC exists to read or write;
+                // the VMM owns LAPIC state in the userspace
+                // irqchip model. ENXIO, as Linux without an
+                // irqchip — never a fabricated register image.
+                Err(Errno::Enxio)
+            }
             KVM_INTERRUPT => {
                 let buf = buf.ok_or(Errno::Efault)?;
                 if buf.len() < 4 {
@@ -604,6 +792,7 @@ impl Vm {
                 }
                 let state = match vcpu.thread_state {
                     crate::vcpu::VcpuThreadState::BlockedHlt => KVM_MP_STATE_HALTED,
+                    crate::vcpu::VcpuThreadState::Stopped => KVM_MP_STATE_STOPPED,
                     _ => KVM_MP_STATE_RUNNABLE,
                 };
                 put_u32(buf, 0, state);
@@ -616,7 +805,18 @@ impl Vm {
                 }
                 match get_u32(buf, 0) {
                     KVM_MP_STATE_RUNNABLE => {
-                        if vcpu.thread_state == crate::vcpu::VcpuThreadState::BlockedHlt {
+                        if vcpu.thread_state == crate::vcpu::VcpuThreadState::Stopped {
+                            // Resume from suspend: pvclock
+                            // production must warn the guest
+                            // (PVCLOCK_GUEST_STOPPED) until
+                            // the VMM re-anchors the clock.
+                            clock.mark_guest_stopped();
+                        }
+                        if matches!(
+                            vcpu.thread_state,
+                            crate::vcpu::VcpuThreadState::BlockedHlt
+                                | crate::vcpu::VcpuThreadState::Stopped
+                        ) {
                             vcpu.thread_state = crate::vcpu::VcpuThreadState::Runnable;
                         }
                         Ok(0)
@@ -625,8 +825,12 @@ impl Vm {
                         vcpu.thread_state = crate::vcpu::VcpuThreadState::BlockedHlt;
                         Ok(0)
                     }
-                    // INIT/SIPI/STOPPED need the LAPIC/reset
-                    // model; refuse rather than fake the state.
+                    KVM_MP_STATE_STOPPED => {
+                        vcpu.thread_state = crate::vcpu::VcpuThreadState::Stopped;
+                        Ok(0)
+                    }
+                    // INIT/SIPI need the LAPIC/reset model;
+                    // refuse rather than fake the state.
                     _ => Err(Errno::Einval),
                 }
             }
@@ -653,11 +857,25 @@ impl Vm {
 pub struct KvmHost {
     vms: Vec<Vm>,
     next_vm_id: u32,
+    /// Platform TSC frequency (kHz; 0 = unknown) handed to
+    /// every VM at creation; see [`Vm::set_host_tsc_khz`].
+    host_tsc_khz: u32,
 }
 
 impl KvmHost {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Supply the platform TSC frequency: existing VMs
+    /// adopt it and VMs created later inherit it, so the
+    /// value does not depend on whether calibration
+    /// finished before the first `KVM_CREATE_VM`.
+    pub fn set_host_tsc_khz(&mut self, khz: u32) {
+        self.host_tsc_khz = khz;
+        for vm in self.vms.iter_mut() {
+            vm.set_host_tsc_khz(khz);
+        }
     }
 
     pub fn vm_mut(&mut self, id: u32) -> Option<&mut Vm> {
@@ -733,15 +951,20 @@ impl KvmHost {
             KVM_CAP_NR_VCPUS => MAX_VCPUS as i64,
             KVM_CAP_MAX_VCPUS => MAX_VCPUS as i64,
             KVM_CAP_NR_MEMSLOTS => MAX_MEMSLOTS as i64,
-            // Not implemented yet, however close the foundations
+            // Not advertised, however close the foundations
             // are: in-kernel irqchip/PIT, irqfd/ioeventfd eventfd
-            // wiring, GSI routing delivery, coalesced MMIO, TSC
-            // scaling applied by a backend, HLT exit delivery
-            // (needs the execution loop), signal-MSI delivery.
+            // wiring, coalesced MMIO, TSC scaling applied by a
+            // backend, HLT exit delivery (needs the execution
+            // loop). GSI routing / SIGNAL_MSI deliver decoded
+            // fixed/NMI MSIs to the addressed vCPU, but irqchip
+            // routes and the other delivery modes are refused,
+            // so the routing/signal-MSI caps stay 0 until the
+            // full Linux surface delivers.
             // XSAVE/XCRS ioctls round-trip stored state
             // that the SVM backend now applies on guest
             // entry (guest XSAVE area sync), and DEBUGREGS
-            // still round-trips stored-only; XSAVE2's
+            // applies DR6/DR7 through the VMCB save area
+            // while DR0..DR3 stay stored-only; XSAVE2's
             // extra[] tail is not stored at all. The caps
             // still answer 0: this answer is stateless and
             // cannot know whether the host has a usable
@@ -773,7 +996,9 @@ impl KvmHost {
     fn create_vm(&mut self) -> u32 {
         let id = self.next_vm_id;
         self.next_vm_id += 1;
-        self.vms.push(Vm::new(id));
+        let mut vm = Vm::new(id);
+        vm.set_host_tsc_khz(self.host_tsc_khz);
+        self.vms.push(vm);
         id
     }
 
@@ -852,8 +1077,17 @@ impl KvmHost {
                 Some(buf) => write_msr_list(buf),
                 None => Err(Errno::Efault),
             },
-            KVM_GET_SUPPORTED_CPUID | KVM_GET_EMULATED_CPUID => match buf {
+            KVM_GET_SUPPORTED_CPUID => match buf {
                 Some(buf) => write_supported_cpuid(buf),
+                None => Err(Errno::Efault),
+            },
+            // Linux lists the leaves KVM emulates in software
+            // (for nested guests). Nothing is emulated here —
+            // nested is off and every answered leaf is the
+            // dispatch policy — so the honest list is empty,
+            // not a copy of the supported template.
+            KVM_GET_EMULATED_CPUID => match buf {
+                Some(buf) => write_cpuid_entries(buf, &[]),
                 None => Err(Errno::Efault),
             },
             // Known VM/vCPU ioctls on the system fd: wrong kind.
@@ -915,12 +1149,26 @@ impl KvmHost {
         vm.dispatch_vcpu(vcpu_id, cmd, arg, buf, backend, now_ns)
     }
 }
-fn queue_on_first_vcpu(vm: &mut Vm, irq: PendingIrq) {
-    // MSI destination decoding needs the LAPIC model (P3b).
-    // Until then the message is queued on the first vCPU so it
-    // is recorded and wakes a halted vCPU, not dropped.
-    if let Some(vcpu) = vm.vcpus.first_mut() {
-        vcpu.inject(irq);
+/// Queue a decoded MSI on the vCPU(s) it addresses. A
+/// destination naming no existing vCPU is `ENXIO` — the
+/// message is refused, not dropped under a success return
+/// and never delivered to vCPU 0 by default.
+fn queue_msi(vm: &mut Vm, delivery: MsiDelivery) -> KvmResult<()> {
+    match delivery.dest {
+        MsiDest::Vcpu(id) => {
+            let vcpu = vm.vcpu_mut(id).ok_or(Errno::Enxio)?;
+            vcpu.inject(delivery.irq);
+            Ok(())
+        }
+        MsiDest::Broadcast => {
+            if vm.vcpus.is_empty() {
+                return Err(Errno::Enxio);
+            }
+            for vcpu in vm.vcpus.iter_mut() {
+                vcpu.inject(delivery.irq);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -946,13 +1194,26 @@ fn write_msr_list(buf: &mut [u8]) -> KvmResult<i64> {
 }
 
 /// `kvm_cpuid2` header (nent, padding) + 40-byte entries.
-/// Supported-CPUID template: only the hypervisor leaves are
-/// claimed until a backend supplies host CPUID filtering. A
-/// VMM that needs more must install its own table with
-/// SET_CPUID2 (which is filtered, not trusted).
+/// Supported-CPUID template: the dispatch-policy leaves with
+/// feature bits masked from this host's CPUID
+/// ([`supported_cpuid_entries`]), so a VMM can install the
+/// template verbatim with SET_CPUID2 and the guest sees
+/// exactly what dispatch answers. Off x86_64 there is no
+/// backend (aarch64 EL2 absent), so only the hypervisor
+/// leaves are claimed there.
 fn write_supported_cpuid(buf: &mut [u8]) -> KvmResult<i64> {
-    let mut entries = Vec::new();
-    filter_cpuid(&mut entries);
+    #[cfg(target_arch = "x86_64")]
+    let entries = supported_cpuid_entries(&|leaf, subleaf| {
+        // SAFETY: CPUID is unprivileged and defined for
+        // every leaf (unknown leaves return zeros/max).
+        unsafe { narf_arch::x86_64::cpuid::cpuid(leaf, subleaf) }
+    });
+    #[cfg(not(target_arch = "x86_64"))]
+    let entries = {
+        let mut entries = Vec::new();
+        filter_cpuid(&mut entries);
+        entries
+    };
     write_cpuid_entries(buf, &entries)
 }
 
@@ -1205,6 +1466,28 @@ mod tests {
             host.dispatch(Fd::Vm(vm), KVM_CREATE_IRQCHIP, 0, None),
             Err(Errno::Enosys)
         );
+        // In-kernel irqchip/PIT/LAPIC state ioctls: ENXIO (no
+        // such chip), PIT creation ENOSYS like CREATE_IRQCHIP.
+        for cmd in [
+            KVM_GET_IRQCHIP,
+            KVM_SET_IRQCHIP,
+            KVM_GET_PIT,
+            KVM_SET_PIT,
+            KVM_GET_PIT2,
+            KVM_SET_PIT2,
+            KVM_REINJECT_CONTROL,
+        ] {
+            assert_eq!(host.dispatch(Fd::Vm(vm), cmd, 0, None), Err(Errno::Enxio));
+        }
+        for cmd in [KVM_CREATE_PIT, KVM_CREATE_PIT2] {
+            assert_eq!(host.dispatch(Fd::Vm(vm), cmd, 0, None), Err(Errno::Enosys));
+        }
+        for cmd in [KVM_GET_LAPIC, KVM_SET_LAPIC] {
+            assert_eq!(
+                host.dispatch(Fd::Vcpu { vm, vcpu }, cmd, 0, None),
+                Err(Errno::Enxio)
+            );
+        }
         // IRQFD/IOEVENTFD assign: caps answer 0 and no
         // eventfd wiring exists, so an assign is honest
         // ENOSYS — never a recorded binding that cannot
@@ -1245,6 +1528,82 @@ mod tests {
         assert_eq!(
             host.dispatch(Fd::Vm(vm), KVM_IOEVENTFD, 0, Some(&mut ioeventfd)),
             Err(Errno::Einval)
+        );
+    }
+
+    #[test]
+    fn userspace_irqchip_msi_delivery() {
+        let (mut host, vm, _vcpu) = host_with_vm_vcpu();
+        // Second vCPU so destination decoding is observable.
+        assert_eq!(host.dispatch(Fd::Vm(vm), KVM_CREATE_VCPU, 1, None), Ok(1));
+        let pending = |host: &mut KvmHost, id: u32| {
+            host.vm_mut(vm)
+                .unwrap()
+                .vcpus
+                .iter()
+                .find(|v| v.id == id)
+                .unwrap()
+                .pending
+                .clone()
+        };
+        // SIGNAL_MSI addressed to vCPU 1 queues there only.
+        let mut msi = [0u8; 32];
+        put_u32(&mut msi, 0, 0xfee0_1000);
+        put_u32(&mut msi, 8, 0x41);
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_SIGNAL_MSI, 0, Some(&mut msi)),
+            Ok(0)
+        );
+        assert!(pending(&mut host, 0).is_empty());
+        assert_eq!(pending(&mut host, 1), alloc::vec![PendingIrq::Vector(0x41)]);
+        // Destination naming no vCPU: ENXIO, nothing queued.
+        put_u32(&mut msi, 0, 0xfee0_7000);
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_SIGNAL_MSI, 0, Some(&mut msi)),
+            Err(Errno::Enxio)
+        );
+        // Broadcast reaches both.
+        put_u32(&mut msi, 0, 0xfee0_ff00);
+        put_u32(&mut msi, 8, 0x42);
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_SIGNAL_MSI, 0, Some(&mut msi)),
+            Ok(0)
+        );
+        assert_eq!(pending(&mut host, 0), alloc::vec![PendingIrq::Vector(0x42)]);
+        assert_eq!(pending(&mut host, 1).len(), 2);
+        // IRQ_LINE on an unrouted GSI: ENXIO, not fake success.
+        let mut line = [0u8; 8];
+        put_u32(&mut line, 0, 24);
+        put_u32(&mut line, 4, 1);
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_IRQ_LINE, 0, Some(&mut line)),
+            Err(Errno::Enxio)
+        );
+        // MSI route for GSI 24 -> vCPU 0, then IRQ_LINE delivers.
+        let mut routing = [0u8; 8 + 48];
+        put_u32(&mut routing, 0, 1);
+        put_u32(&mut routing, 8, 24); // gsi
+        put_u32(&mut routing, 12, KVM_IRQ_ROUTING_MSI);
+        put_u32(&mut routing, 24, 0xfee0_0000); // address_lo
+        put_u32(&mut routing, 32, 0x43); // data
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_SET_GSI_ROUTING, 0, Some(&mut routing)),
+            Ok(0)
+        );
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_IRQ_LINE, 0, Some(&mut line)),
+            Ok(0)
+        );
+        assert_eq!(pending(&mut host, 0).len(), 2);
+        // Irqchip-pin route: ENXIO at install, old table kept.
+        put_u32(&mut routing, 12, KVM_IRQ_ROUTING_IRQCHIP);
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_SET_GSI_ROUTING, 0, Some(&mut routing)),
+            Err(Errno::Enxio)
+        );
+        assert_eq!(
+            host.dispatch(Fd::Vm(vm), KVM_IRQ_LINE, 0, Some(&mut line)),
+            Ok(0)
         );
     }
 
@@ -1372,6 +1731,17 @@ mod tests {
         let fd = Fd::Vcpu { vm, vcpu };
 
         // Fresh vCPU: architectural reset images.
+        let mut regs = alloc::vec![0u8; KVM_REGS_SIZE];
+        host.dispatch(fd, KVM_GET_REGS, 0, Some(&mut regs)).unwrap();
+        assert_eq!(get_u64(&regs, 16 * 8), 0xfff0); // rip
+        assert_eq!(get_u64(&regs, 17 * 8), 0x2); // rflags
+        let mut sregs = alloc::vec![0u8; KVM_SREGS_SIZE];
+        host.dispatch(fd, KVM_GET_SREGS, 0, Some(&mut sregs))
+            .unwrap();
+        assert_eq!(get_u64(&sregs, 0), 0xffff_0000); // cs base
+        assert_eq!(u16::from_le_bytes([sregs[12], sregs[13]]), 0xf000);
+        assert_eq!(get_u64(&sregs, 224), 0x6000_0010); // cr0
+        assert_eq!(get_u64(&sregs, 272), 0xfee0_0900); // apic_base, BSP
         let mut fpu = alloc::vec![0u8; KVM_FPU_SIZE];
         host.dispatch(fd, KVM_GET_FPU, 0, Some(&mut fpu)).unwrap();
         assert_eq!(u16::from_le_bytes([fpu[128], fpu[129]]), 0x037f); // fcw
@@ -1535,10 +1905,26 @@ mod tests {
         host.dispatch(Fd::System, KVM_GET_MSR_INDEX_LIST, 0, Some(&mut buf))
             .unwrap();
         assert_eq!(get_u32(&buf, 0) as usize, crate::vcpu::MSR_ALLOWLIST.len());
-        let mut cpuid = [0u8; 8 + 4 * 40];
+        let mut cpuid = [0u8; 8 + 16 * 40];
         host.dispatch(Fd::System, KVM_GET_SUPPORTED_CPUID, 0, Some(&mut cpuid))
             .unwrap();
-        assert_eq!(get_u32(&cpuid, 0), 2); // hypervisor leaves only
+        if cfg!(target_arch = "x86_64") {
+            // Dispatch-policy leaves + hypervisor leaves.
+            assert_eq!(get_u32(&cpuid, 0), 8);
+            assert_eq!(get_u32(&cpuid, 8), 0); // leaf 0 first
+            assert_eq!(get_u32(&cpuid, 8 + 40), 1); // then leaf 1
+                                                    // Leaf 1 ECX (entry offset 20): VMX hidden,
+                                                    // hypervisor bit set, whatever the host has.
+            let ecx = get_u32(&cpuid, 8 + 40 + 20);
+            assert_eq!(ecx & (1 << 5), 0);
+            assert_ne!(ecx & (1 << 31), 0);
+        } else {
+            assert_eq!(get_u32(&cpuid, 0), 2); // hypervisor leaves only
+        }
+        // Nothing is software-emulated for nested guests.
+        host.dispatch(Fd::System, KVM_GET_EMULATED_CPUID, 0, Some(&mut cpuid))
+            .unwrap();
+        assert_eq!(get_u32(&cpuid, 0), 0);
     }
 
     #[test]
@@ -1587,7 +1973,79 @@ mod tests {
             )
             .unwrap();
         assert_eq!(get_u64(&out, 0), 9_500_000);
+        // host_tsc was anchored but the platform frequency
+        // is unknown, so the field stays unclaimed.
         assert_eq!(get_u32(&out, 8), 0);
+        assert_eq!(get_u64(&out, 24), 0);
+        // With a platform frequency and a realtime anchor,
+        // GET_CLOCK reports both fields advanced by the
+        // elapsed 2.5ms (7.5M ticks at 3 GHz).
+        host.set_host_tsc_khz(3_000_000);
+        let mut full = [0u8; 48];
+        put_u64(&mut full, 0, 7_000_000);
+        put_u32(
+            &mut full,
+            8,
+            KVM_CLOCK_TSC_STABLE | KVM_CLOCK_REALTIME | KVM_CLOCK_HOST_TSC,
+        );
+        put_u64(&mut full, 16, 1_700_000_000_007_000_000);
+        put_u64(&mut full, 24, 9_000_000_000);
+        host.vm_mut(vm)
+            .unwrap()
+            .dispatch_at(
+                KVM_SET_CLOCK,
+                0,
+                Some(&mut full),
+                &NoPinValidator,
+                10_000_000,
+            )
+            .unwrap();
+        let mut out = [0u8; 48];
+        host.vm_mut(vm)
+            .unwrap()
+            .dispatch_at(
+                KVM_GET_CLOCK,
+                0,
+                Some(&mut out),
+                &NoPinValidator,
+                12_500_000,
+            )
+            .unwrap();
+        assert_eq!(get_u64(&out, 0), 9_500_000);
+        assert_eq!(
+            get_u32(&out, 8),
+            KVM_CLOCK_TSC_STABLE | KVM_CLOCK_REALTIME | KVM_CLOCK_HOST_TSC
+        );
+        assert_eq!(get_u64(&out, 16), 1_700_000_000_009_500_000);
+        assert_eq!(get_u64(&out, 24), 9_007_500_000);
+        // A later SET without the anchor flags clears both
+        // claims again — no stale realtime/host_tsc.
+        let mut bare = [0u8; 48];
+        put_u64(&mut bare, 0, 0);
+        host.vm_mut(vm)
+            .unwrap()
+            .dispatch_at(
+                KVM_SET_CLOCK,
+                0,
+                Some(&mut bare),
+                &NoPinValidator,
+                20_000_000,
+            )
+            .unwrap();
+        let mut out = [0u8; 48];
+        host.vm_mut(vm)
+            .unwrap()
+            .dispatch_at(
+                KVM_GET_CLOCK,
+                0,
+                Some(&mut out),
+                &NoPinValidator,
+                21_000_000,
+            )
+            .unwrap();
+        assert_eq!(get_u32(&out, 8), 0);
+        assert_eq!(get_u64(&out, 16), 0);
+        assert_eq!(get_u64(&out, 24), 0);
         let fd = Fd::Vcpu { vm, vcpu };
         let mut mp = [0u8; 4];
         put_u32(&mut mp, 0, KVM_MP_STATE_HALTED);
@@ -1602,6 +2060,28 @@ mod tests {
             host.dispatch(fd, KVM_SET_MP_STATE, 0, Some(&mut mp)),
             Err(Errno::Einval)
         );
+        // STOPPED (suspend) round-trips, and resuming marks
+        // the VM clock guest-stopped so pvclock production
+        // carries PVCLOCK_GUEST_STOPPED until SET_CLOCK.
+        assert!(!host.vm_mut(vm).unwrap().clock.guest_stopped);
+        put_u32(&mut mp, 0, KVM_MP_STATE_STOPPED);
+        host.dispatch(fd, KVM_SET_MP_STATE, 0, Some(&mut mp))
+            .unwrap();
+        host.dispatch(fd, KVM_GET_MP_STATE, 0, Some(&mut mp_out))
+            .unwrap();
+        assert_eq!(get_u32(&mp_out, 0), KVM_MP_STATE_STOPPED);
+        put_u32(&mut mp, 0, KVM_MP_STATE_RUNNABLE);
+        host.dispatch(fd, KVM_SET_MP_STATE, 0, Some(&mut mp))
+            .unwrap();
+        host.dispatch(fd, KVM_GET_MP_STATE, 0, Some(&mut mp_out))
+            .unwrap();
+        assert_eq!(get_u32(&mp_out, 0), KVM_MP_STATE_RUNNABLE);
+        assert!(host.vm_mut(vm).unwrap().clock.guest_stopped);
+        // SET_CLOCK re-anchor clears the stopped warning.
+        let mut bare = [0u8; 48];
+        host.dispatch(Fd::Vm(vm), KVM_SET_CLOCK, 0, Some(&mut bare))
+            .unwrap();
+        assert!(!host.vm_mut(vm).unwrap().clock.guest_stopped);
     }
 
     #[test]
@@ -1635,5 +2115,488 @@ mod tests {
             KvmHost::dispatch_system_query(KVM_RUN, 0, None),
             Some(Err(Errno::Einval))
         );
+    }
+
+    /// Backend replaying a scripted exit sequence, recording
+    /// the `hypercall.ret` word visible at each entry.
+    struct ScriptBackend {
+        exits: alloc::vec::Vec<crate::vcpu::Exit>,
+        rets_seen: alloc::vec::Vec<u64>,
+    }
+
+    impl VcpuBackend for ScriptBackend {
+        fn run(
+            &mut self,
+            vcpu: &mut Vcpu,
+            _memslots: &MemslotRegistry,
+        ) -> KvmResult<crate::vcpu::Exit> {
+            self.rets_seen.push(get_u64(&vcpu.run_area, 88));
+            Ok(self.exits.remove(0))
+        }
+    }
+
+    fn hypercall_exit(nr: u64, args: [u64; 4]) -> crate::vcpu::Exit {
+        crate::vcpu::Exit::Hypercall {
+            nr,
+            args: [args[0], args[1], args[2], args[3], 0, 0],
+            longmode: true,
+        }
+    }
+
+    #[test]
+    fn pv_send_ipi_and_kick_cpu_serviced_in_kernel() {
+        let mut vm = Vm::new(0);
+        for id in 0..3u32 {
+            assert_eq!(
+                vm.dispatch(KVM_CREATE_VCPU, u64::from(id), None, &NoPinValidator),
+                Ok(i64::from(id))
+            );
+        }
+        vm.vcpus[2].thread_state = crate::vcpu::VcpuThreadState::BlockedHlt;
+        let mut backend = ScriptBackend {
+            exits: alloc::vec![
+                // SEND_IPI: bitmap bits 1,2 from min 0, vector
+                // 0x41 — vCPUs 1 and 2, not the sender.
+                hypercall_exit(KVM_HC_SEND_IPI, [0b110, 0, 0, 0x41]),
+                // KICK_CPU vCPU 2 (halted), then an ICR with a
+                // delivery-mode bit: -EINVAL, nothing injected.
+                hypercall_exit(KVM_HC_KICK_CPU, [2, 0, 0, 0]),
+                hypercall_exit(KVM_HC_SEND_IPI, [0b010, 0, 0, 0x41 | (1 << 8)]),
+                crate::vcpu::Exit::Hlt,
+            ],
+            rets_seen: alloc::vec::Vec::new(),
+        };
+        assert_eq!(
+            vm.dispatch_vcpu(0, KVM_RUN, 0, None, &mut backend, 0),
+            Ok(0)
+        );
+        // One KVM_RUN consumed all three hypercalls plus the
+        // HLT; each re-entry saw the previous return value.
+        assert_eq!(backend.rets_seen, alloc::vec![0, 2, 0, (-22i64) as u64]);
+        assert!(vm.vcpus[0].pending.is_empty());
+        assert_eq!(vm.vcpus[1].pending, alloc::vec![PendingIrq::Vector(0x41)]);
+        assert_eq!(vm.vcpus[2].pending, alloc::vec![PendingIrq::Vector(0x41)]);
+        // KICK woke the halted vCPU; the later HLT exit was
+        // the sender's, not vCPU 2's.
+        assert_eq!(
+            vm.vcpus[2].thread_state,
+            crate::vcpu::VcpuThreadState::Runnable
+        );
+    }
+
+    #[test]
+    fn unclaimed_hypercall_still_exits_to_vmm() {
+        let mut vm = Vm::new(0);
+        assert_eq!(
+            vm.dispatch(KVM_CREATE_VCPU, 0, None, &NoPinValidator),
+            Ok(0)
+        );
+        let mut backend = ScriptBackend {
+            exits: alloc::vec![hypercall_exit(999, [1, 2, 3, 4])],
+            rets_seen: alloc::vec::Vec::new(),
+        };
+        assert_eq!(
+            vm.dispatch_vcpu(0, KVM_RUN, 0, None, &mut backend, 0),
+            Ok(0)
+        );
+        // Exactly one entry; the exit image names the
+        // hypercall for the VMM to service.
+        assert_eq!(backend.rets_seen.len(), 1);
+        assert_eq!(get_u32(&vm.vcpus[0].run_area, 8), 3); // KVM_EXIT_HYPERCALL
+        assert_eq!(get_u64(&vm.vcpus[0].run_area, 32), 999);
+    }
+}
+
+/// KVM GET/SET_MSRS allowlist decision (#3436; Linux
+/// `kvm_get_msr` / msr-based feature reporting, arch/x86/kvm/x86.c):
+/// a VMM may save/restore only MSRs on the allowlist; unknown MSRs
+/// fail the whole ioctl with the index of the first bad entry
+/// (nmsrs returns entries processed). Reserved-bit validation per
+/// MSR keeps a crafted restore from programming impossible state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvmMsrRule {
+    pub index: u32,
+    /// Bits that must be zero on SET.
+    pub reserved_mask: u64,
+    /// Read-only MSRs refuse SET.
+    pub read_only: bool,
+}
+
+pub const MSR_IA32_TSC: u32 = 0x10;
+pub const MSR_IA32_APICBASE: u32 = 0x1B;
+pub const MSR_IA32_FEATURE_CONTROL: u32 = 0x3A;
+pub const MSR_IA32_SPEC_CTRL: u32 = 0x48;
+pub const MSR_IA32_PRED_CMD: u32 = 0x49;
+pub const MSR_IA32_TSC_AUX: u32 = 0xC000_0103;
+pub const MSR_EFER: u32 = 0xC000_0080;
+pub const MSR_STAR: u32 = 0xC000_0081;
+pub const MSR_LSTAR: u32 = 0xC000_0082;
+pub const MSR_CSTAR: u32 = 0xC000_0083;
+pub const MSR_SYSCALL_MASK: u32 = 0xC000_0084;
+pub const MSR_FS_BASE: u32 = 0xC000_0100;
+pub const MSR_GS_BASE: u32 = 0xC000_0101;
+pub const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
+pub const MSR_IA32_SYSENTER_CS: u32 = 0x174;
+pub const MSR_IA32_SYSENTER_ESP: u32 = 0x175;
+pub const MSR_IA32_SYSENTER_EIP: u32 = 0x176;
+pub const MSR_KVM_WALL_CLOCK_NEW: u32 = 0x4B56_4D00;
+pub const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4B56_4D01;
+pub const MSR_KVM_ASYNC_PF_EN: u32 = 0x4B56_4D02;
+pub const MSR_KVM_STEAL_TIME: u32 = 0x4B56_4D03;
+pub const MSR_KVM_PV_EOI_EN: u32 = 0x4B56_4D04;
+pub const MSR_KVM_POLL_CONTROL: u32 = 0x4B56_4D05;
+
+pub const KVM_MSR_ALLOWLIST: &[KvmMsrRule] = &[
+    KvmMsrRule {
+        index: MSR_IA32_TSC,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_IA32_APICBASE,
+        reserved_mask: !0xFFFF_F000,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_IA32_FEATURE_CONTROL,
+        reserved_mask: !0xFF,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_IA32_SPEC_CTRL,
+        reserved_mask: !0x3,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_IA32_PRED_CMD,
+        reserved_mask: !0x1,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_IA32_TSC_AUX,
+        reserved_mask: !0xFFFF_FFFF,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_EFER,
+        reserved_mask: !0xD01,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_STAR,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_LSTAR,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_CSTAR,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_SYSCALL_MASK,
+        reserved_mask: !0xFFFF_FFFF,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_FS_BASE,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_GS_BASE,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_KERNEL_GS_BASE,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_IA32_SYSENTER_CS,
+        reserved_mask: !0xFFFF,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_IA32_SYSENTER_ESP,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_IA32_SYSENTER_EIP,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_KVM_WALL_CLOCK_NEW,
+        reserved_mask: !0xFFFF_FFFF,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_KVM_SYSTEM_TIME_NEW,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_KVM_STEAL_TIME,
+        reserved_mask: 0,
+        read_only: false,
+    },
+    KvmMsrRule {
+        index: MSR_KVM_POLL_CONTROL,
+        reserved_mask: !0x1,
+        read_only: false,
+    },
+];
+
+pub fn kvm_msr_rule(index: u32) -> Option<&'static KvmMsrRule> {
+    KVM_MSR_ALLOWLIST.iter().find(|rule| rule.index == index)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvmMsrVerdict {
+    Admit,
+    RefuseUnknownMsr,
+    RefuseReadOnly,
+    RefuseReservedBits(u64),
+}
+
+pub fn kvm_msr_set_verdict(index: u32, value: u64) -> KvmMsrVerdict {
+    match kvm_msr_rule(index) {
+        None => KvmMsrVerdict::RefuseUnknownMsr,
+        Some(rule) => {
+            if rule.read_only {
+                KvmMsrVerdict::RefuseReadOnly
+            } else if value & rule.reserved_mask != 0 {
+                KvmMsrVerdict::RefuseReservedBits(value & rule.reserved_mask)
+            } else {
+                KvmMsrVerdict::Admit
+            }
+        }
+    }
+}
+
+pub fn kvm_msr_get_verdict(index: u32) -> KvmMsrVerdict {
+    if kvm_msr_rule(index).is_some() {
+        KvmMsrVerdict::Admit
+    } else {
+        KvmMsrVerdict::RefuseUnknownMsr
+    }
+}
+
+/// Batch semantics: entries are processed in order; the return
+/// value is the count processed before the first failure, so a VMM
+/// can tell exactly which entry was refused.
+pub fn kvm_msrs_batch_processed(entries: &[(u32, u64)]) -> usize {
+    let mut processed = 0;
+    for (index, value) in entries {
+        if kvm_msr_set_verdict(*index, *value) != KvmMsrVerdict::Admit {
+            break;
+        }
+        processed += 1;
+    }
+    processed
+}
+
+/// Canonical-address check for base MSRs (FS/GS/LSTAR): a
+/// non-canonical value #GPs on WRMSR in the guest and must be
+/// refused on restore.
+pub const fn msr_value_canonical(value: u64, linear_bits: u32) -> bool {
+    let shift = 64 - linear_bits;
+    let sign_extended = ((value << shift) as i64) >> shift;
+    sign_extended as u64 == value
+}
+
+#[cfg(test)]
+mod wave3_kvm_msr_allowlist_tests {
+    use super::*;
+
+    #[test]
+    fn allowlist_and_reserved_bits() {
+        assert_eq!(
+            kvm_msr_set_verdict(MSR_IA32_TSC, 12345),
+            KvmMsrVerdict::Admit
+        );
+        assert_eq!(
+            kvm_msr_set_verdict(MSR_IA32_SPEC_CTRL, 0x4),
+            KvmMsrVerdict::RefuseReservedBits(0x4)
+        );
+        assert_eq!(
+            kvm_msr_set_verdict(0xDEAD, 0),
+            KvmMsrVerdict::RefuseUnknownMsr
+        );
+        assert_eq!(kvm_msr_get_verdict(MSR_EFER), KvmMsrVerdict::Admit);
+    }
+
+    #[test]
+    fn batch_stops_at_first_failure() {
+        let entries = [(MSR_IA32_TSC, 1), (0xDEAD, 2), (MSR_EFER, 0x500)];
+        assert_eq!(kvm_msrs_batch_processed(&entries), 1);
+        let entries = [(MSR_IA32_TSC, 1), (MSR_EFER, 0x500)];
+        assert_eq!(kvm_msrs_batch_processed(&entries), 2);
+    }
+
+    #[test]
+    fn canonical_check() {
+        assert!(msr_value_canonical(0xFFFF_8000_0000_0000, 48));
+        assert!(msr_value_canonical(0x0000_7FFF_FFFF_FFFF, 48));
+        assert!(!msr_value_canonical(0x0000_8000_0000_0000, 48));
+    }
+}
+
+/// In-kernel irqchip creation admission (#3436 P3b): `KVM_CREATE_IRQCHIP`
+/// may succeed only when LAPIC, IOAPIC and PIC delivery are all wired
+/// into the run loop; the register models in `irqchip.rs` alone do not
+/// deliver. Until then the honest answer stays ENOSYS and
+/// `KVM_CAP_IRQCHIP` stays 0 — this verdict is the single gate both
+/// the cap report and the ioctl consult, so they cannot diverge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IrqchipWiring {
+    pub lapic_delivery: bool,
+    pub ioapic_delivery: bool,
+    pub pic_delivery: bool,
+    pub pit_delivery: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IrqchipVerdict {
+    Admit,
+    RefuseUnwired {
+        lapic: bool,
+        ioapic: bool,
+        pic: bool,
+    },
+}
+
+pub const fn irqchip_create_verdict(w: IrqchipWiring) -> IrqchipVerdict {
+    if w.lapic_delivery && w.ioapic_delivery && w.pic_delivery {
+        IrqchipVerdict::Admit
+    } else {
+        IrqchipVerdict::RefuseUnwired {
+            lapic: !w.lapic_delivery,
+            ioapic: !w.ioapic_delivery,
+            pic: !w.pic_delivery,
+        }
+    }
+}
+
+/// `KVM_CAP_IRQCHIP` / `KVM_CAP_PIT` values from the same wiring:
+/// PIT cap additionally needs PIT delivery, not just the irqchip.
+pub const fn irqchip_cap_value(w: IrqchipWiring) -> u32 {
+    matches!(irqchip_create_verdict(w), IrqchipVerdict::Admit) as u32
+}
+pub const fn pit_cap_value(w: IrqchipWiring) -> u32 {
+    (irqchip_cap_value(w) == 1 && w.pit_delivery) as u32
+}
+
+/// Migration completeness decision (#3436 P5): a VM state snapshot is
+/// migration-complete only when every named state class is captured;
+/// a partial snapshot must be refused by name, never restored as if
+/// whole. Classes mirror the Linux save/restore surface this crate
+/// models (regs/sregs/MSRs/CPUID/clock/irqchip/memslot dirty log).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MigrationState {
+    pub regs: bool,
+    pub sregs: bool,
+    pub msrs: bool,
+    pub cpuid: bool,
+    pub clock: bool,
+    pub irqchip: bool,
+    pub dirty_log: bool,
+    pub vcpus_stopped: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationVerdict {
+    Complete,
+    RefuseRunning,
+    RefuseIncomplete(MigrationState),
+}
+
+pub const fn migration_verdict(s: MigrationState) -> MigrationVerdict {
+    if !s.vcpus_stopped {
+        return MigrationVerdict::RefuseRunning;
+    }
+    let missing = MigrationState {
+        regs: !s.regs,
+        sregs: !s.sregs,
+        msrs: !s.msrs,
+        cpuid: !s.cpuid,
+        clock: !s.clock,
+        irqchip: !s.irqchip,
+        dirty_log: !s.dirty_log,
+        vcpus_stopped: false,
+    };
+    if missing.regs
+        || missing.sregs
+        || missing.msrs
+        || missing.cpuid
+        || missing.clock
+        || missing.irqchip
+        || missing.dirty_log
+    {
+        MigrationVerdict::RefuseIncomplete(missing)
+    } else {
+        MigrationVerdict::Complete
+    }
+}
+
+#[cfg(test)]
+mod lane8_host_tests {
+    use super::*;
+    #[test]
+    fn irqchip_gate_and_caps_agree() {
+        let none = IrqchipWiring::default();
+        assert!(matches!(
+            irqchip_create_verdict(none),
+            IrqchipVerdict::RefuseUnwired { .. }
+        ));
+        assert_eq!(irqchip_cap_value(none), 0);
+        assert_eq!(pit_cap_value(none), 0);
+        let full = IrqchipWiring {
+            lapic_delivery: true,
+            ioapic_delivery: true,
+            pic_delivery: true,
+            pit_delivery: false,
+        };
+        assert_eq!(irqchip_create_verdict(full), IrqchipVerdict::Admit);
+        assert_eq!(irqchip_cap_value(full), 1);
+        assert_eq!(pit_cap_value(full), 0);
+    }
+    #[test]
+    fn migration_completeness() {
+        let full = MigrationState {
+            regs: true,
+            sregs: true,
+            msrs: true,
+            cpuid: true,
+            clock: true,
+            irqchip: true,
+            dirty_log: true,
+            vcpus_stopped: true,
+        };
+        assert_eq!(migration_verdict(full), MigrationVerdict::Complete);
+        assert_eq!(
+            migration_verdict(MigrationState {
+                vcpus_stopped: false,
+                ..full
+            }),
+            MigrationVerdict::RefuseRunning
+        );
+        match migration_verdict(MigrationState {
+            clock: false,
+            dirty_log: false,
+            ..full
+        }) {
+            MigrationVerdict::RefuseIncomplete(m) => {
+                assert!(m.clock && m.dirty_log && !m.regs);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

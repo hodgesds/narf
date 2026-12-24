@@ -1178,6 +1178,194 @@ fn smoke_cap_typed_export_blocks_missing_cap() -> TestResult {
 }
 kernel_test_in!("modules/symbols", smoke_cap_typed_export_blocks_missing_cap);
 
+/// #4018 item 5: the manifest *right* is enforced, not just the kind.
+/// `BlockDevice:Read` must not resolve a write export; `Write` resolves
+/// both write and read exports (Read \u{2282} Write in the lattice).
+fn smoke_cap_right_is_enforced() -> TestResult {
+    crate::symbols::__reset_for_test();
+    crate::symbols::export_with_cap_right(
+        "block_write_right",
+        0x1234usize,
+        0x9999,
+        CapKind::BlockDevice,
+        0b0_0010, // Write
+    );
+    crate::symbols::export_with_cap_right(
+        "block_read_right",
+        0x5678usize,
+        0x8888,
+        CapKind::BlockDevice,
+        0b0_0001, // Read
+    );
+    let manifest = |right: u32| Manifest {
+        required_caps: alloc::vec![crate::manifest::RequiredCap {
+            kind: CapKind::BlockDevice,
+            right,
+        }],
+        ..Default::default()
+    };
+    if crate::symbols::resolve("block_write_right", None, &manifest(0b0_0001)).is_ok() {
+        return TestResult::Fail("Read manifest resolved a Write export");
+    }
+    if crate::symbols::resolve("block_write_right", None, &manifest(0b0_0010)).is_err() {
+        return TestResult::Fail("Write manifest did not resolve a Write export");
+    }
+    if crate::symbols::resolve("block_read_right", None, &manifest(0b0_0010)).is_err() {
+        return TestResult::Fail("Write manifest did not resolve a Read export");
+    }
+    if crate::symbols::resolve("block_read_right", None, &manifest(0b0_0001)).is_err() {
+        return TestResult::Fail("Read manifest did not resolve a Read export");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/symbols", smoke_cap_right_is_enforced);
+
+/// #4018 item 7: a module-owned registration may not shadow an existing
+/// kernel (or other-module) export; same-owner re-registration is fine.
+fn smoke_export_shadowing_refused() -> TestResult {
+    crate::symbols::__reset_for_test();
+    let kernel_name = crate::kabi::NAMES[0];
+    let before = crate::symbols::resolve(kernel_name, None, &Manifest::default());
+    let module = crate::symbols::alloc_module_id();
+    let shadowed = crate::symbols::register_export_owned_by(
+        module,
+        crate::symbols::KernelExport {
+            name: kernel_name,
+            addr: 0xDEAD,
+            crc: 0,
+            required_cap: None,
+            owner: module,
+        },
+    );
+    if shadowed {
+        return TestResult::Fail("module shadowed a kernel export");
+    }
+    let after = crate::symbols::resolve(kernel_name, None, &Manifest::default());
+    match (before, after) {
+        (Ok(a), Ok(b)) if a.addr == b.addr && b.owner == crate::symbols::KERNEL_MODULE_ID => {}
+        _ => return TestResult::Fail("kernel export changed under a shadow attempt"),
+    }
+    // Same owner replacing its own entry still works.
+    let own = crate::symbols::KernelExport {
+        name: "narf_smoke_shadow_own",
+        addr: 0x1000,
+        crc: 1,
+        required_cap: None,
+        owner: module,
+    };
+    if !crate::symbols::register_export_owned_by(module, own)
+        || !crate::symbols::register_export_owned_by(
+            module,
+            crate::symbols::KernelExport {
+                addr: 0x2000,
+                ..own
+            },
+        )
+    {
+        return TestResult::Fail("same-owner re-registration refused");
+    }
+    crate::symbols::unregister_exports_of(module);
+    TestResult::Pass
+}
+kernel_test_in!("modules/symbols", smoke_export_shadowing_refused);
+
+/// #4018 ambient census: every KABI export either resolves only with a
+/// manifest cap or is on the reviewed AMBIENT_EXPORTS allowlist. A new
+/// ungated export fails here until it is gated or allowlisted.
+fn smoke_kabi_ambient_exports_are_pinned() -> TestResult {
+    crate::symbols::__reset_for_test();
+    let empty = Manifest::default();
+    for name in crate::kabi::NAMES {
+        let ambient = crate::kabi::AMBIENT_EXPORTS.contains(name);
+        match crate::symbols::resolve(name, None, &empty) {
+            Ok(_) if !ambient => {
+                return TestResult::Fail("ungated KABI export not on the ambient allowlist");
+            }
+            Err(crate::symbols::ResolveError::CapMissing(_)) if ambient => {
+                return TestResult::Fail("allowlisted ambient export is cap-gated");
+            }
+            _ => {}
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_ambient_exports_are_pinned);
+
+/// #4018 items 6-7 pin: driver-registration exports are cap-gated
+/// (an empty manifest must not resolve them), and there is no
+/// module-export KABI — a `.ko` cannot register its own exports,
+/// so `register_export*` stays an in-kernel-only path and the
+/// shadowing refusal in `smoke_export_shadowing_refused` is the
+/// whole module-to-module story (DESIGN.md §2 census closure).
+fn smoke_kabi_registration_exports_are_gated() -> TestResult {
+    crate::symbols::__reset_for_test();
+    let empty = Manifest::default();
+    for name in [
+        "narf_register_pci_driver",
+        "narf_register_pci_class_driver",
+        "narf_register_usb_driver",
+        "narf_register_sdio_driver",
+        "narf_register_dt_driver",
+    ] {
+        match crate::symbols::resolve(name, None, &empty) {
+            Err(crate::symbols::ResolveError::CapMissing(_)) => {}
+            _ => return TestResult::Fail("registration export resolved without a cap"),
+        }
+    }
+    for name in crate::kabi::NAMES {
+        if *name == "narf_register_export" || *name == "narf_export" {
+            return TestResult::Fail("module-export KABI exists; DESIGN.md census is stale");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_registration_exports_are_gated);
+
+/// #4165 slice 1: `narf_kmalloc` has no shared-heap fallback. Called
+/// in FRAME context (this smoke's context) it returns null and counts
+/// a `frame-context` refusal instead of handing back shared memory;
+/// `narf_kfree` of a pointer the domain heap does not own is refused
+/// by name and freed nowhere. Before this slice both silently used
+/// the ordinary kernel heap.
+fn smoke_kabi_kmalloc_refuses_without_fallback() -> TestResult {
+    use narf_lib::assert::current_domain;
+    use narf_lib::id::DomainId;
+    use narf_memory::domain_heap::{refusal_count, AllocRefusal};
+
+    if current_domain() != DomainId::FRAME {
+        return TestResult::Skip("smoke is not running in FRAME context");
+    }
+    let before = refusal_count(AllocRefusal::FrameContext);
+    // SAFETY: the export's blanket contract; invalid/FRAME requests
+    // return null rather than allocating.
+    let p = unsafe { crate::kabi::narf_kmalloc(64, 8) };
+    if !p.is_null() {
+        return TestResult::Fail("FRAME-context narf_kmalloc returned a pointer");
+    }
+    if refusal_count(AllocRefusal::FrameContext) != before + 1 {
+        return TestResult::Fail("FRAME-context refusal was not counted by name");
+    }
+
+    // A stack address is foreign to the domain heap: refused, counted,
+    // and — the assertion that matters — not forwarded to any
+    // allocator's dealloc, which would corrupt it.
+    let mut foreign = 0u64;
+    let foreign_before = refusal_count(AllocRefusal::ForeignPointer);
+    // SAFETY: deliberately foreign pointer; the export must refuse it
+    // without dereferencing or freeing it.
+    unsafe {
+        crate::kabi::narf_kfree(core::ptr::addr_of_mut!(foreign) as *mut u8, 8, 8);
+    }
+    if refusal_count(AllocRefusal::ForeignPointer) != foreign_before + 1 {
+        return TestResult::Fail("foreign-pointer free was not refused by name");
+    }
+    if foreign != 0 {
+        return TestResult::Fail("foreign-pointer free touched the memory");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_kmalloc_refuses_without_fallback);
+
 fn smoke_domain_placement_resolves_text_domain() -> TestResult {
     crate::domain::__reset_for_test();
     crate::domain::install_standard_domains();
@@ -1191,6 +1379,37 @@ fn smoke_domain_placement_resolves_text_domain() -> TestResult {
 kernel_test_in!(
     "modules/domain",
     smoke_domain_placement_resolves_text_domain
+);
+
+fn smoke_frame_confinement_reclaims_scratch_key() -> TestResult {
+    // #4011 S5 slice 1: gate off keeps today's SCRATCH fallback;
+    // gate on refuses undeclared, explicit-scratch, and aliased
+    // key-15 placements, while a declared domain still resolves.
+    crate::domain::__reset_for_test();
+    crate::domain::install_standard_domains();
+    crate::domain::register_domain("tcb_alias", narf_lib::id::DomainId::FRAME_TCB);
+    use crate::domain::DomainError;
+    if crate::domain::resolve_module_gated("", false) != Ok(narf_lib::id::DomainId::SCRATCH) {
+        return TestResult::Fail("gate off: undeclared should fall back to SCRATCH");
+    }
+    if crate::domain::resolve_module_gated("", true) != Err(DomainError::ScratchReclaimed) {
+        return TestResult::Fail("gate on: undeclared module must be refused");
+    }
+    if crate::domain::resolve_module_gated("scratch", true) != Err(DomainError::ScratchReclaimed) {
+        return TestResult::Fail("gate on: explicit scratch must be refused");
+    }
+    if crate::domain::resolve_module_gated("tcb_alias", true) != Err(DomainError::ScratchReclaimed)
+    {
+        return TestResult::Fail("gate on: key-15 alias must be refused");
+    }
+    if crate::domain::resolve_module_gated("net", true) != Ok(narf_lib::id::DomainId::DRIVER_0) {
+        return TestResult::Fail("gate on: declared domain must still resolve");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "modules/domain",
+    smoke_frame_confinement_reclaims_scratch_key
 );
 
 fn smoke_lifecycle_loading_to_live() -> TestResult {
@@ -1509,7 +1728,9 @@ fn smoke_ed25519_module_signature_and_tamper() -> TestResult {
 
     crate::sign::__reset_for_test();
     crate::sign::install_build_trusted_signers();
-    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::Ed25519Verifier));
+    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::SignatureVerifier::new(
+        crate::sign::SignaturePolicy::Any,
+    )));
     let mut image = b"abc".to_vec();
     image.extend_from_slice(&SIGNATURE);
     image.extend_from_slice(&FINGERPRINT);
@@ -1570,7 +1791,9 @@ fn smoke_signed_compressed_envelope_authenticates_exact_bytes() -> TestResult {
     crate::sign::__reset_for_test();
     crate::sign::install_build_trusted_signers();
     crate::sign::register_trusted_signer(FINGERPRINT, PUBLIC);
-    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::Ed25519Verifier));
+    crate::sign::install_verifier(alloc::boxed::Box::new(crate::sign::SignatureVerifier::new(
+        crate::sign::SignaturePolicy::Any,
+    )));
     if crate::sign::verify(&image) != crate::sign::VerifyDecision::Allow {
         return TestResult::Fail("signed compressed envelope was rejected");
     }
@@ -1678,6 +1901,7 @@ fn arc_test_module(name: &str, abi: u32) -> Arc<crate::loader::Module> {
         // consumer treats `None` as "already released".
         image: narf_lib::sync::IrqSafeSpinLock::new(None),
         placements: Vec::new(),
+        kallsyms: Vec::new(),
         init_addr: noop_init as usize,
         exit_addr: Some(noop_exit as usize),
         params: Vec::new(),
@@ -1704,6 +1928,7 @@ fn arc_test_module_with_params(
         image_size: m.image_size,
         image: narf_lib::sync::IrqSafeSpinLock::new(None),
         placements: Vec::new(),
+        kallsyms: Vec::new(),
         init_addr: m.init_addr,
         exit_addr: m.exit_addr,
         params: slots,
@@ -1892,8 +2117,15 @@ fn smoke_load_records_dependency_on_provider() -> TestResult {
     crate::domain::install_standard_domains();
     let abi = crate::symbols::kernel_abi();
 
-    // Stand in for a symbol another module exported during its init.
-    let provider = crate::symbols::alloc_module_id();
+    // Stand in for a symbol another module exported during its init. The
+    // relocator pins the provider when it resolves the symbol, and a pin
+    // needs a live module in the registry, so register one.
+    let provider_module = arc_test_module("provider", abi);
+    *provider_module.state.lock() = ModuleState::Live;
+    let provider = provider_module.id;
+    if !crate::registry::insert_unique(provider_module.clone()) {
+        return TestResult::Fail("could not register the providing module");
+    }
     crate::symbols::register_export_owned_by(
         provider,
         crate::symbols::KernelExport {
@@ -1921,13 +2153,19 @@ fn smoke_load_records_dependency_on_provider() -> TestResult {
             // SAFETY: the module never entered the registry and its init
             // never ran, so nothing references its image.
             unsafe { crate::loader::release_image(&m) };
+            // Drop the pin the load took on the provider.
+            provider_module.refcount.put();
+            crate::registry::__reset_for_test();
             if recorded {
                 TestResult::Pass
             } else {
                 TestResult::Fail("load did not record a dependency on the providing module")
             }
         }
-        Err(_) => TestResult::Fail("load_image rejected a reference to a module-owned export"),
+        Err(_) => {
+            crate::registry::__reset_for_test();
+            TestResult::Fail("load_image rejected a reference to a module-owned export")
+        }
     }
 }
 kernel_test_in!("modules/deps", smoke_load_records_dependency_on_provider);
@@ -1980,6 +2218,85 @@ kernel_test_in!(
     "modules/deps",
     smoke_kernel_owned_symbols_create_no_dependency
 );
+
+/// #4018 item 3: a relocation against an imported export with a
+/// non-canonical addend (`export + 0x1000`) must not load — the addend
+/// would move the address off the symbol the cap/CRC gate authorised.
+fn smoke_imported_addend_escape_rejected() -> TestResult {
+    crate::registry::__reset_for_test();
+    crate::symbols::__reset_for_test();
+    crate::domain::__reset_for_test();
+    crate::domain::install_standard_domains();
+    let abi = crate::symbols::kernel_abi();
+    let name = crate::kabi::NAMES[0];
+    let crc = match crate::symbols::resolve(name, None, &Manifest::default()) {
+        Ok(r) => r.crc,
+        Err(_) => return TestResult::Fail("could not read the kernel export CRC"),
+    };
+    let bytes = ElfBuilder::new_native()
+        .modinfo(&modinfo_text("addend-escape", abi))
+        .text(&[0u8; 16])
+        .local_sym("narf_module_init", 0, (1 << 4) | 2, 5)
+        .undef_sym(name, 1u8 << 4)
+        .version_entry(name, crc)
+        .add_rela(5, 8, 2, ABS64_RELOC, 0x1000)
+        .build();
+    match crate::loader::load_image(&bytes) {
+        Err(crate::loader::LoadError::Relocator(crate::relocator::RelocatorError::BadAddend(
+            symbol,
+        ))) if symbol == name => TestResult::Pass,
+        Ok(m) => {
+            // SAFETY: never registered or initialised.
+            unsafe { crate::loader::release_image(&m) };
+            TestResult::Fail("addend escape loaded")
+        }
+        Err(_) => TestResult::Fail("addend escape rejected for the wrong reason"),
+    }
+}
+kernel_test_in!("modules/deps", smoke_imported_addend_escape_rejected);
+
+/// A module-local x86_64 PC32 reference whose instruction ends in a
+/// 32-bit immediate (`movq $-1, sym(%rip)`) carries addend -8 against a
+/// symbol at section offset 0; rustc emits it for a store of a constant
+/// to a static. The local addend gate must load it, and must still
+/// refuse an addend that reaches before the section.
+#[cfg(target_arch = "x86_64")]
+fn smoke_local_pc32_immediate_addend_loads() -> TestResult {
+    use crate::elf::reloc::R_X86_64_PC32;
+    let image = |addend: i64| {
+        ElfBuilder::new_native()
+            .modinfo(&modinfo_text("pc32-imm", crate::symbols::kernel_abi()))
+            .text(&[0u8; 16])
+            .local_sym("narf_module_init", 0, (1 << 4) | 2, 5)
+            .local_sym("state", 0, (1 << 4) | 1, 5)
+            .add_rela(5, 8, 2, R_X86_64_PC32, addend)
+            .build()
+    };
+    crate::registry::__reset_for_test();
+    crate::symbols::__reset_for_test();
+    crate::domain::__reset_for_test();
+    crate::domain::install_standard_domains();
+    match crate::loader::load_image(&image(-8)) {
+        Ok(m) => {
+            // SAFETY: never registered or initialised.
+            unsafe { crate::loader::release_image(&m) };
+        }
+        Err(_) => return TestResult::Fail("PC32 with an imm32 after the field (-8) refused"),
+    }
+    match crate::loader::load_image(&image(-9)) {
+        Err(crate::loader::LoadError::Relocator(crate::relocator::RelocatorError::BadAddend(
+            _,
+        ))) => TestResult::Pass,
+        Ok(m) => {
+            // SAFETY: never registered or initialised.
+            unsafe { crate::loader::release_image(&m) };
+            TestResult::Fail("PC32 reaching before its section (-9) loaded")
+        }
+        Err(_) => TestResult::Fail("PC32 at -9 refused for the wrong reason"),
+    }
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("modules/deps", smoke_local_pc32_immediate_addend_loads);
 
 /// `insert_unique` must be the only way in, and must refuse a duplicate name.
 fn smoke_registry_insert_unique_refuses_duplicate() -> TestResult {
@@ -2136,6 +2453,114 @@ kernel_test_in!(
     "modules/domain",
     smoke_domain_scope_tracks_the_current_domain
 );
+
+/// #4011 S2: a domain-enforcement fault inside armed module code is
+/// contained by the entry trampoline instead of panicking, and the
+/// classifier refuses everything that is not an enforcement refusal.
+///
+/// The fault is real: loading the base of DRIVER_0's private slot
+/// (PML4 265) from inside a SCRATCH scope is not-present in every
+/// table this runner has — under PCID because only DRIVER_0's clone
+/// carries the slot, unenforced because nothing maps it — so the
+/// trap handler, classifier, entry scan and trampoline resume all
+/// execute. The armed image range is the page holding the faulting
+/// function, standing in for a module image.
+#[cfg(target_arch = "x86_64")]
+fn smoke_domain_fault_contained_by_trampoline() -> TestResult {
+    use narf_arch::x86_64::domain_fault::{
+        classify, contained_count, run_guarded, DomainFaultKind,
+    };
+    use narf_lib::id::DomainId;
+
+    // Classifier: only enforcement refusals qualify.
+    let private_base = 0xFFFF_0000_0000_0000u64 | ((256 + 9) << 39);
+    let cases = [
+        // PF_PK present supervisor: contained.
+        (
+            (1 << 5) | 1,
+            0xFFFF_8000_0000_0000,
+            15,
+            Some(DomainFaultKind::ProtectionKey),
+        ),
+        // PF_PK from user: signal surface, not containment.
+        ((1 << 5) | 1 | (1 << 2), 0x1000, 15, None),
+        // Other domain's private slot, not-present: contained.
+        (0, private_base, 15, Some(DomainFaultKind::PrivateSlot)),
+        // Own private slot: a bug in the owner, not a fence refusal.
+        (0, private_base, 9, None),
+        // Confined BPF slot from a driver domain: contained; from BPF: no.
+        (
+            0,
+            0xFFFF_0000_0000_0000 | (273 << 39),
+            15,
+            Some(DomainFaultKind::ConfinedSlot),
+        ),
+        (0, 0xFFFF_0000_0000_0000 | (273 << 39), 14, None),
+        // FRAME faults are kernel bugs, never containment.
+        (0, private_base, 0, None),
+        // Ordinary not-present kernel address: panic surface.
+        (0, 0xFFFF_8000_0000_1000, 15, None),
+        // Present-page violation without PF_PK (read-only text): no.
+        (1 | (1 << 1), 0xFFFF_8000_0000_1000, 15, None),
+    ];
+    for (ec, addr, domain, want) in cases {
+        if classify(ec, addr, domain) != want {
+            return TestResult::Fail("domain fault classifier verdict drifted");
+        }
+    }
+
+    #[inline(never)]
+    extern "C" fn load_foreign_private_slot() -> u8 {
+        // SAFETY: deliberately faulting load; the trampoline below is
+        // armed for exactly this address and range.
+        unsafe { core::ptr::read_volatile(private_base_addr() as *const u8) }
+    }
+    #[inline(never)]
+    fn private_base_addr() -> u64 {
+        0xFFFF_0000_0000_0000u64 | ((256 + 9) << 39)
+    }
+
+    let owner = narf_scheduler::current_task_id().raw();
+    let rip = load_foreign_private_slot as usize as u64;
+    let (lo, hi) = (rip & !0xFFF, (rip & !0xFFF) + 0x1000);
+
+    // Normal return passes through untouched.
+    match run_guarded(owner, DomainId::SCRATCH.raw(), lo, hi, || 7u8) {
+        Ok(7) => {}
+        _ => return TestResult::Fail("guarded call did not return its value"),
+    }
+
+    let before = contained_count();
+    let scope = crate::domain::enter(DomainId::SCRATCH);
+    let outcome = run_guarded(owner, DomainId::SCRATCH.raw(), lo, hi, || {
+        load_foreign_private_slot()
+    });
+    crate::domain::exit(scope);
+    match outcome {
+        Err(fault)
+            if fault.kind == DomainFaultKind::PrivateSlot
+                && fault.addr == private_base
+                && fault.domain == DomainId::SCRATCH.raw() => {}
+        Err(_) => return TestResult::Fail("contained fault misclassified"),
+        Ok(_) => return TestResult::Fail("foreign private-slot load did not fault"),
+    }
+    if contained_count() != before + 1 {
+        return TestResult::Fail("contained fault was not counted");
+    }
+
+    // Quarantine is one-way from Live and refuses re-entry by state.
+    let module = arc_test_module("fault_quarantine", 0x1225);
+    *module.state.lock() = crate::lifecycle::ModuleState::Live;
+    if !crate::fault_guard::quarantine(&module)
+        || *module.state.lock() != crate::lifecycle::ModuleState::Quarantined
+        || crate::fault_guard::quarantine(&module)
+    {
+        return TestResult::Fail("quarantine transition is not one-way from Live");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("modules/domain", smoke_domain_fault_contained_by_trampoline);
 
 /// Measurement for `domain-stacks.md`: what scrubbing the kernel stack on
 /// domain-scope exit would cost.
@@ -2390,3 +2815,6 @@ kernel_test_in!(
     "modules/params",
     smoke_param_overrides_follow_cmdline_then_load_string
 );
+
+#[path = "tests_sign_pq.rs"]
+mod sign_pq;

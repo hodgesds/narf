@@ -177,6 +177,26 @@ pub fn install_proc_modules() {
     use crate::registry;
     let f = Arc::new(ProcModulesFile::new(registry::snapshot));
     narf_filesystem::procfs::register_proc("modules", f);
+    // /proc/kallsyms module phase (#4161): the loader retained
+    // each module's defined symtab; publish it under the same
+    // show_value policy the kallsyms file applies.
+    narf_filesystem::procfs::kallsyms::register_module_kallsym_provider(Some(module_kallsyms));
+}
+
+/// Every loaded module's retained symbols, for `/proc/kallsyms`.
+pub fn module_kallsyms() -> Vec<narf_filesystem::procfs::kallsyms::ModuleKallsym> {
+    let mut out = Vec::new();
+    for module in crate::registry::snapshot() {
+        for sym in &module.kallsyms {
+            out.push(narf_filesystem::procfs::kallsyms::ModuleKallsym {
+                addr: sym.addr,
+                kind: sym.kind,
+                name: sym.name.clone(),
+                module: String::from(module.name()),
+            });
+        }
+    }
+    out
 }
 
 /// Utility: surface a tainted-flag string (placeholder — NARF

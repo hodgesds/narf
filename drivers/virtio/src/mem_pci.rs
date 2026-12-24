@@ -17,23 +17,17 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{MemoryHotplugError, PhysAddr};
 
 use crate::pci::{
-    discover, map_cap, VirtioCaps, VirtioPciError, VirtioRegion, CC_CONFIG_GENERATION,
-    CC_DEVICE_FEATURE, CC_DEVICE_FEATURE_SELECT, CC_DEVICE_STATUS, CC_DRIVER_FEATURE,
-    CC_DRIVER_FEATURE_SELECT, CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE,
-    CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
+    bring_up, discover, driver_ok, enable_msix_queue, map_cap, queue_max, setup_queue, VirtioCaps,
+    VirtioPciError, VirtioRegion, CC_CONFIG_GENERATION, VIRTIO_RING_F_EVENT_IDX,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
 use crate::req_gate::ReqGate;
-use crate::{
-    VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
-    VIRTIO_STATUS_FEATURES_OK,
-};
 
 pub const VIRTIO_MEM_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_MEM_PCI_DEVICE: u16 = 0x1058;
@@ -103,6 +97,8 @@ pub struct VirtioMemPci {
     /// scratch) WITHOUT masking interrupts while waiting — see
     /// [`crate::req_gate`].
     req_gate: AtomicBool,
+    pub irq_vector: Option<u8>,
+    msix: Option<narf_bus::MsixTable>,
     pub ready: bool,
 }
 
@@ -123,6 +119,14 @@ impl VirtioMemPci {
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Self, VirtioMemError> {
+        // Per-device DMA scoping (Linux `dma_configure` at probe): in
+        // per-domain IOMMU mode this attaches the function to its
+        // default domain, so every buffer below carries an IOVA and an
+        // unattached device stays blocked. Virtio descriptors carry
+        // 64-bit addresses, so widen the PCI default 32-bit masks —
+        // exactly the addresses the unscoped allocator could return.
+        let mut dma = narf_bus::dma::configure(device).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let _ = dma.dma_set_mask_and_coherent(u64::MAX);
         // SAFETY: bounded capability walk of the caller-owned function.
         let caps: VirtioCaps = unsafe { discover(device) }?;
         // SAFETY: caller owns all mapped BAR windows.
@@ -139,56 +143,22 @@ impl VirtioMemPci {
             return Err(VirtioMemError::InvalidConfig);
         }
 
-        // SAFETY: common config offsets are fixed by VirtIO 1.2.
-        unsafe {
-            common.write8(CC_DEVICE_STATUS, 0);
-            common.write8(CC_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE as u8);
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER) as u8,
-            );
-        }
-        // SAFETY: fixed common-config fields.
-        let features = unsafe {
-            common.write32(CC_DEVICE_FEATURE_SELECT, 0);
-            let low = common.read32(CC_DEVICE_FEATURE) as u64;
-            common.write32(CC_DEVICE_FEATURE_SELECT, 1);
-            low | ((common.read32(CC_DEVICE_FEATURE) as u64) << 32)
-        };
-        if features & (1u64 << VIRTIO_F_VERSION_1) == 0 {
-            return Err(VirtioMemError::Transport(
-                VirtioPciError::DeviceRejectedFeatures,
-            ));
-        }
-        // SAFETY: accept the two virtio-mem semantics we implement plus the
-        // mandatory modern-transport bit. QEMU requires acknowledgement of
-        // UNPLUGGED_INACCESSIBLE when that backend mode is enabled.
-        unsafe {
-            common.write32(CC_DRIVER_FEATURE_SELECT, 0);
-            common.write32(
-                CC_DRIVER_FEATURE,
-                (features & (VIRTIO_MEM_F_ACPI_PXM | VIRTIO_MEM_F_UNPLUGGED_INACCESSIBLE)) as u32,
-            );
-            common.write32(CC_DRIVER_FEATURE_SELECT, 1);
-            common.write32(CC_DRIVER_FEATURE, 1u32 << (VIRTIO_F_VERSION_1 - 32));
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK)
-                    as u8,
-            );
-        }
-        // SAFETY: fixed common status byte.
-        if unsafe { common.read8(CC_DEVICE_STATUS) } & VIRTIO_STATUS_FEATURES_OK as u8 == 0 {
-            return Err(VirtioMemError::Transport(
-                VirtioPciError::DeviceRejectedFeatures,
-            ));
-        }
+        // Shared transport bring-up (#4102): reset+wait, ACK/DRIVER,
+        // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered,
+        // FEATURES_OK verified, FAILED on rejection. The class
+        // want-mask is the two virtio-mem semantics we implement;
+        // QEMU requires acknowledgement of UNPLUGGED_INACCESSIBLE
+        // when that backend mode is enabled.
+        // SAFETY: caller-owned device.
+        let negotiated = unsafe {
+            bring_up(
+                &common,
+                VIRTIO_MEM_F_ACPI_PXM | VIRTIO_MEM_F_UNPLUGGED_INACCESSIBLE,
+            )
+        }?;
 
         // SAFETY: queue 0 is mandatory for virtio-mem.
-        let qmax = unsafe {
-            common.write16(CC_QUEUE_SELECT, 0);
-            common.read16(CC_QUEUE_SIZE)
-        };
+        let qmax = unsafe { queue_max(&common, 0) };
         if qmax < 2 {
             return Err(VirtioMemError::Transport(VirtioPciError::QueueTooSmall));
         }
@@ -199,39 +169,23 @@ impl VirtioMemPci {
         while !qsize.is_power_of_two() {
             qsize -= 1;
         }
-        let queue_dma =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let queue_dma = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
         let layout = VirtqueueLayout::new(qsize.max(2), queue_dma.dma_addr().raw())
             .ok_or(VirtioPciError::QueueTooSmall)?;
-        // SAFETY: fixed queue fields for selected queue 0.
-        unsafe {
-            common.write16(CC_QUEUE_SIZE, qsize.max(2));
-            common.write64_split(CC_QUEUE_DESC, layout.desc_table);
-            common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring);
-            common.write64_split(CC_QUEUE_DEVICE, layout.used_ring);
-            common.write16(crate::pci::CC_QUEUE_MSIX_VECTOR, 0xFFFF);
-        }
-        // SAFETY: queue 0 remains selected.
-        let queue_notify_off = unsafe { common.read16(CC_QUEUE_NOTIFY_OFF) };
-        // SAFETY: queue layout is fully published.
-        unsafe { common.write16(CC_QUEUE_ENABLE, 1) };
-        let request_dma =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        // VIRTIO_MSI_NO_VECTOR: polled completion, as before.
+        // SAFETY: caller-owned device; layout is coherent DMA.
+        let queue_notify_off = unsafe { setup_queue(&common, 0, &layout, 0xFFFF) }?;
+        let request_dma = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
 
         let config = Self::read_config_stable(&common, &device_cfg)?;
         Self::validate_config(config)?;
         // SAFETY: device accepted features and queue 0 is ready.
-        unsafe {
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE
-                    | VIRTIO_STATUS_DRIVER
-                    | VIRTIO_STATUS_FEATURES_OK
-                    | VIRTIO_STATUS_DRIVER_OK) as u8,
-            );
-        }
+        unsafe { driver_ok(&common) };
         // SAFETY: coherent queue page is exclusively owned and initialized.
-        let queue = unsafe { Virtqueue::new(layout) };
+        let mut queue = unsafe { Virtqueue::new(layout) };
+        queue.set_event_idx(negotiated & (1u64 << VIRTIO_RING_F_EVENT_IDX) != 0);
         Ok(Self {
             common,
             device_cfg,
@@ -244,8 +198,26 @@ impl VirtioMemPci {
             online_blocks: IrqSafeSpinLock::new(Vec::new()),
             config: IrqSafeSpinLock::new(config),
             req_gate: AtomicBool::new(false),
+            irq_vector: None,
+            msix: None,
             ready: true,
         })
+    }
+
+    /// Bind queue 0 to MSI-X (#4106).
+    ///
+    /// # Safety
+    /// Caller owns the PCI function exclusively.
+    pub unsafe fn enable_msix(
+        &mut self,
+        cap: &Cap<BusDeviceCap, Write>,
+        device: &BusDevice,
+    ) -> Result<u8, VirtioPciError> {
+        // SAFETY: caller-asserted.
+        let (v, table) = unsafe { enable_msix_queue(&self.common, cap, device, 0)? };
+        self.irq_vector = Some(v);
+        self.msix = Some(table);
+        Ok(v)
     }
 
     fn read64(region: &VirtioRegion, offset: u64) -> u64 {

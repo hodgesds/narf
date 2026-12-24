@@ -757,6 +757,7 @@ pub async fn wait_in<T>(
     mut check: impl FnMut() -> Option<T>,
 ) -> Result<T, WaitError> {
     let id = table.lock().id();
+    let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(10_000);
     let mut woke = Woke::First;
     loop {
         let seen = {
@@ -781,7 +782,7 @@ pub async fn wait_in<T>(
             if let Some(fault) = slot.fault {
                 return Err(WaitError::Faulted(fault));
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 slot.stats.timeouts = slot.stats.timeouts.saturating_add(1);
                 return Err(WaitError::Timeout);
             }

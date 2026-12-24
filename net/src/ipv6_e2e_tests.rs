@@ -37,6 +37,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -49,7 +50,7 @@ use crate::pkt_dhcpv6::{MT_INFORMATION_REQUEST, MT_SOLICIT};
 use crate::pkt_ipv6::{
     pseudo_checksum, router_advertisement, Ipv6Header, ICMPV6_NEIGHBOR_SOLICITATION,
     ICMPV6_ROUTER_SOLICITATION, IPV6_HDR_LEN, NA_FLAG_OVERRIDE, NA_FLAG_SOLICITED,
-    NEXT_HEADER_FRAGMENT, NEXT_HEADER_ICMPV6, NEXT_HEADER_UDP, RA_FLAG_MANAGED,
+    NEXT_HEADER_FRAGMENT, NEXT_HEADER_ICMPV6, NEXT_HEADER_TCP, NEXT_HEADER_UDP, RA_FLAG_MANAGED,
     RA_FLAG_OTHER_CONFIG,
 };
 use crate::resolv_conf;
@@ -2806,6 +2807,235 @@ kernel_test_in!(
     smoke_v6_dispatch_l3_drops_foreign_unicast_echo
 );
 
+// ── `::1` belongs to `lo` (`ip6_rcv_core`) ────────────────────────────
+
+static UDP6_DELIVERED: AtomicU32 = AtomicU32::new(0);
+
+/// A `UserDeliverHook` that counts the datagrams it takes.
+#[allow(clippy::too_many_arguments)]
+fn count_udp6(
+    _net_ns_id: u64,
+    _src_ip: &[u8],
+    _src_port: u16,
+    _dst_ip: &[u8],
+    _dst_port: u16,
+    _payload: &[u8],
+    _in_ifindex: u32,
+    _meta: crate::udp_sock::RxIpMeta,
+) -> bool {
+    UDP6_DELIVERED.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// The port of the IPv6 TCP listeners below.
+const TCP6_PORT: u16 = 31_030;
+
+/// An IPv6 packet (no Ethernet) carrying one TCP segment to [`TCP6_PORT`].
+fn tcp6_packet(
+    src: [u8; 16],
+    dst: [u8; 16],
+    src_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+) -> Vec<u8> {
+    let mut seg = crate::pkt_tcp::TcpHeader {
+        src_port,
+        dst_port: TCP6_PORT,
+        sequence: seq,
+        acknowledgement: ack,
+        header_len: 20,
+        flags,
+        window: 65535,
+        ..Default::default()
+    }
+    .encode();
+    let sum = pseudo_checksum(src, dst, NEXT_HEADER_TCP, &seg);
+    seg[16..18].copy_from_slice(&sum.to_be_bytes());
+    let ip = Ipv6Header {
+        version: 6,
+        payload_length: seg.len() as u16,
+        next_header: NEXT_HEADER_TCP,
+        hop_limit: 64,
+        src_ip: src,
+        dst_ip: dst,
+        ..Default::default()
+    };
+    let mut packet = ip.encode().to_vec();
+    packet.extend_from_slice(&seg);
+    packet
+}
+
+/// A connected /64 on `iface`.
+fn add_onlink_route(iface: &str, prefix: [u8; 16]) {
+    use crate::ipv6::route;
+    route::add(route::Route {
+        prefix,
+        prefix_len: 64,
+        gateway: None,
+        iface: String::from(iface),
+        metric: 0,
+        valid_deadline_ns: 0,
+        protocol: route::RTPROT_KERNEL,
+        pref: route::PREF_MEDIUM,
+    });
+}
+
+/// UDP, TCP and ICMPv6 packets with `::1` as source or destination, or with
+/// a v4-mapped source, are dropped on an ordinary device; `::1` traffic on
+/// `lo` and ordinary traffic on the device are delivered.
+fn smoke_v6_loopback_addresses_only_on_lo() -> TestResult {
+    use crate::pkt_tcp::FLAG_SYN;
+    const IFACE: &str = "v6e2e-lo1";
+    const MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x42];
+    const PEER_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x99];
+    const PREFIX: [u8; 16] = [
+        0x20, 0x01, 0x0d, 0xb8, 0, 0x78, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    const PEER_IP: [u8; 16] = [
+        0x20, 0x01, 0x0d, 0xb8, 0, 0x78, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99,
+    ];
+    const MAPPED: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
+
+    reset_v6(IFACE, MAC);
+    crate::tcp::core::__reset_for_test();
+    let ll = addrs::link_local_from_mac(MAC);
+    slaac::link_local(IFACE, MAC, 0);
+    slaac::dad_passed(IFACE, &ll);
+    add_onlink_route(IFACE, PREFIX);
+    seed_peer(IFACE, PEER_IP, PEER_MAC);
+    let Ok(listener) = crate::tcp::core::listen6_in(0, [0; 16], TCP6_PORT, 8) else {
+        return TestResult::Fail("setup: listen failed");
+    };
+    crate::udp_sock::install_user_deliver_hook(count_udp6);
+    UDP6_DELIVERED.store(0, Ordering::Relaxed);
+    let udp = |iface: &str, src, dst| {
+        if let Some(mut frame) = build_udp6_frame(PEER_MAC, MAC, src, dst, 0x1234, 0x5678, b"lo") {
+            crate::tcp_stack::rx_handler(iface, &mut frame);
+        }
+        UDP6_DELIVERED.swap(0, Ordering::Relaxed)
+    };
+
+    let half_open = || crate::tcp::core::__with_tcb(listener, |t| t.syn_queue_len);
+
+    let result = (|| {
+        for (src, dst) in [
+            (PEER_IP, addrs::LOOPBACK),
+            (addrs::LOOPBACK, ll),
+            (addrs::LOOPBACK, addrs::LOOPBACK),
+            (MAPPED, ll),
+        ] {
+            if udp(IFACE, src, dst) != 0 {
+                return TestResult::Fail("UDP with a loopback address was delivered from a device");
+            }
+            ipv6_stack::rx_frame(IFACE, &tcp6_packet(src, dst, 51_300, 1, 0, FLAG_SYN));
+        }
+        if half_open() != Some(0) {
+            return TestResult::Fail("a SYN with a loopback address opened from a device");
+        }
+        let echo = crate::ipv6::icmp6_sock::build_echo_request(0xBEEF, 8, b"lo");
+        let mut frame = build_icmpv6_frame(PEER_MAC, MAC, PEER_IP, addrs::LOOPBACK, &echo);
+        crate::tcp_stack::rx_handler(IFACE, &mut frame);
+        if !drain_v6().is_empty() {
+            return TestResult::Fail("a packet with a loopback address was answered on a device");
+        }
+        ipv6_stack::rx_frame(IFACE, &tcp6_packet(PEER_IP, ll, 51_300, 1, 0, FLAG_SYN));
+        if udp(IFACE, PEER_IP, ll) != 1 || half_open() != Some(1) {
+            return TestResult::Fail("an ordinary packet on the device was not delivered");
+        }
+        if udp("lo", addrs::LOOPBACK, addrs::LOOPBACK) != 1 || udp("lo", ll, ll) != 1 {
+            return TestResult::Fail("a datagram the host sent itself on lo was dropped");
+        }
+        TestResult::Pass
+    })();
+    crate::udp_sock::__reset_user_deliver_hook_for_test();
+    crate::tcp::core::remove_tcb(listener);
+    crate::ipv6::route::remove(&PREFIX, 64, IFACE);
+    ndp::neigh_remove(IFACE, &PEER_IP);
+    addrs::remove(IFACE, &ll);
+    iface::unregister(IFACE);
+    let _ = drain_v6();
+    result
+}
+kernel_test_in!("net/ipv6_e2e", smoke_v6_loopback_addresses_only_on_lo);
+
+/// `tcp_check_req` for an IPv6 listener: only the acknowledgement of our
+/// initial sequence number plus one completes the handshake.
+fn smoke_v6_half_open_child_takes_only_the_exact_ack() -> TestResult {
+    use crate::pkt_tcp::{FLAG_ACK, FLAG_RST, FLAG_SYN};
+    const IFACE: &str = "v6e2e-ack";
+    const MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x42];
+    const PEER_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x99];
+    const PREFIX: [u8; 16] = [
+        0x20, 0x01, 0x0d, 0xb8, 0, 0x79, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    const TCP_OFF: usize = ETH_HDR_LEN + IPV6_HDR_LEN;
+    let mut local = PREFIX;
+    local[15] = 1;
+    let mut peer = PREFIX;
+    peer[15] = 2;
+
+    reset_v6(IFACE, MAC);
+    crate::tcp::core::__reset_for_test();
+    add_onlink_route(IFACE, PREFIX);
+    seed_peer(IFACE, peer, PEER_MAC);
+    let Ok(listener) = crate::tcp::core::listen6_in(0, local, TCP6_PORT, 4) else {
+        return TestResult::Fail("setup: listen failed");
+    };
+    // Inject one segment; the `(flags, sequence)` of each one sent back.
+    let exchange = |seq, ack, flags| -> Vec<(u8, u32)> {
+        let packet = tcp6_packet(peer, local, 51_301, seq, ack, flags);
+        ipv6_stack::rx_frame(IFACE, &packet);
+        drain_v6()
+            .iter()
+            .filter(|f| f.len() >= TCP_OFF + 20 && f[ETH_HDR_LEN + 6] == NEXT_HEADER_TCP)
+            .map(|f| {
+                let seq = [
+                    f[TCP_OFF + 4],
+                    f[TCP_OFF + 5],
+                    f[TCP_OFF + 6],
+                    f[TCP_OFF + 7],
+                ];
+                (f[TCP_OFF + 13], u32::from_be_bytes(seq))
+            })
+            .collect()
+    };
+
+    let result = (|| {
+        let replies = exchange(100, 0, FLAG_SYN);
+        let [(flags, iss)] = replies[..] else {
+            return TestResult::Fail("setup: expected one SYN-ACK");
+        };
+        if flags != FLAG_SYN | FLAG_ACK {
+            return TestResult::Fail("setup: the SYN was not answered with a SYN-ACK");
+        }
+        for off in [0, 2, 0x4000_0000, 0xffff_ffff] {
+            let ack = iss.wrapping_add(off);
+            if exchange(101, ack, FLAG_ACK) != [(FLAG_RST, ack)] {
+                return TestResult::Fail("a wrong acknowledgement was not answered with its reset");
+            }
+            if crate::tcp::core::listen_has_pending(listener) {
+                return TestResult::Fail("a wrong acknowledgement completed the handshake");
+            }
+        }
+        let _ = exchange(101, iss.wrapping_add(1), FLAG_ACK);
+        if !crate::tcp::core::listen_has_pending(listener) {
+            return TestResult::Fail("the exact acknowledgement did not complete the handshake");
+        }
+        TestResult::Pass
+    })();
+    crate::tcp::core::remove_tcb(listener);
+    crate::ipv6::route::remove(&PREFIX, 64, IFACE);
+    ndp::neigh_remove(IFACE, &peer);
+    iface::unregister(IFACE);
+    let _ = drain_v6();
+    result
+}
+kernel_test_in!(
+    "net/ipv6_e2e",
+    smoke_v6_half_open_child_takes_only_the_exact_ack
+);
+
 // ── Smoke 30: dispatch_l3 delivers multicast NS to the stack ──────────
 //
 // Same shape as smoke 21, but the NS arrives as a full Ethernet frame
@@ -3034,3 +3264,46 @@ kernel_test_in!(
     "net/ipv6-accept-ra",
     smoke_v6_accept_ra_and_autoconf_gate_ra_processing
 );
+
+fn smoke_v6_mc_hw_addr_registration() -> TestResult {
+    let name = iface::register("v6mc%d", [2, 0, 0, 0, 0x6d, 1], v6_capture);
+    let Some(index) = iface::ifindex_of(&name) else {
+        return TestResult::Fail("fixture iface has no ifindex");
+    };
+    let mk = |addr: [u8; 16]| addrs::Ipv6IfAddr {
+        iface: name.clone(),
+        addr,
+        prefix_len: 64,
+        state: addrs::AddrState::Preferred,
+        scope: addrs::scope_of(&addr),
+        preferred_deadline_ns: u64::MAX,
+        valid_deadline_ns: u64::MAX,
+        temporary: false,
+    };
+    let a = addrs::link_local_from_mac([2, 0, 0, 0, 0x6d, 1]);
+    let mut b = a;
+    b[8] ^= 0xff; // same low 24 bits: shares solicited-node group
+    addrs::add(mk(a));
+    addrs::add(mk(a)); // lifetime refresh must not double-count
+    addrs::add(mk(b));
+    let listed = iface::dev_hw_addrs(0, index);
+    let count = |mac: [u8; 6]| {
+        listed
+            .iter()
+            .find(|h| h.addr == mac && !h.unicast)
+            .map(|h| h.refcount)
+    };
+    let snm = addrs::multicast_mac(&addrs::solicited_node_multicast(&a));
+    if count([0x33, 0x33, 0, 0, 0, 1]) != Some(2) || count(snm) != Some(2) {
+        return TestResult::Fail("all-nodes/solicited-node groups not registered refcounted");
+    }
+    if !addrs::remove(&name, &a) || !addrs::remove(&name, &b) {
+        return TestResult::Fail("address remove failed");
+    }
+    if !iface::dev_hw_addrs(0, index).is_empty() {
+        return TestResult::Fail("multicast groups leaked after remove");
+    }
+    iface::unregister(&name);
+    TestResult::Pass
+}
+kernel_test_in!("net/ipv6_e2e", smoke_v6_mc_hw_addr_registration);

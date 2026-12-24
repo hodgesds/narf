@@ -63,6 +63,11 @@ async-trait        = "0.1"
 default = ["amdgpu", "intel"]
 amdgpu = ["dep:hashbrown", "dep:rustc-hash"]
 intel = []
+# [drivers.gpu] "n" suppression (#3976): the vendor code stays
+# compiled (the facade is always linked) but its built-in PCI
+# initcalls are not registered, so nothing claims the ids.
+amdgpu-module-only = []
+intel-module-only = []
 # Tests cover the DRM sysfs class bridge, so the
 # kernel-test build must compile those paths.
 kernel-test = ["narf-bus/kernel-test"]

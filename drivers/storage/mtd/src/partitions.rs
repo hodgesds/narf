@@ -359,6 +359,22 @@ pub fn device_parse_register(
     data: &ParserData<'_>,
     fallback: &[MtdPartition],
 ) -> Result<Vec<Arc<MtdInfo>>, MtdError> {
+    // mtd_otp_nvmem_add() comes first, on the master.
+    crate::nvmem::mtd_otp_nvmem_add(master)?;
+    let r = parse_and_add(master, types, data, fallback);
+    if r.is_err() {
+        crate::nvmem::mtd_otp_nvmem_remove(master);
+    }
+    r
+}
+
+/// The partition and device half of [`device_parse_register`].
+fn parse_and_add(
+    master: &Arc<MtdInfo>,
+    types: Option<&[&str]>,
+    data: &ParserData<'_>,
+    fallback: &[MtdPartition],
+) -> Result<Vec<Arc<MtdInfo>>, MtdError> {
     let types = types.unwrap_or(DEFAULT_PART_TYPES);
     let parsed = match parse_partitions(master, types, data) {
         Ok(p) => p,
@@ -390,6 +406,7 @@ pub fn device_parse_register(
 /// `mtd_device_unregister()`: remove `master`'s partitions, then the
 /// master itself if it was registered.
 pub fn device_unregister(master: &Arc<MtdInfo>) -> Result<(), MtdError> {
+    crate::nvmem::mtd_otp_nvmem_remove(master);
     del_partitions(master);
     if master.index() >= 0 {
         registry::del_device(master)?;

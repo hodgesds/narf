@@ -185,6 +185,28 @@ fn smoke_mlx5_cqe_nop_opcode_be_encoded() -> TestResult {
 }
 kernel_test_in!("drivers/net/mlx5", smoke_mlx5_cqe_nop_opcode_be_encoded);
 
+/// `QUERY_HCA_CAP`'s op_mod (group << 1 | current) lands in the
+/// `op_mod` field at +0x16 (`mlx5_ifc` input header: opcode, uid,
+/// reserved, op_mod), with `uid` at +0x12 left zero.
+fn smoke_mlx5_cqe_op_mod_offset() -> TestResult {
+    use super::cmd::{CQE_OFF_OP_MOD, CQE_OFF_UID};
+    let op_mod: u16 = (0x1 << 1) | 1;
+    let Ok(cqe) = build_cqe_inline(CmdOp::QueryHcaCap, u32::from(op_mod), &[], 1) else {
+        return TestResult::Fail("build_cqe_inline rejected QUERY_HCA_CAP");
+    };
+    if (CQE_OFF_UID, CQE_OFF_OP_MOD) != (0x12, 0x16) {
+        return TestResult::Fail("uid / op_mod offsets");
+    }
+    if cqe[CQE_OFF_UID..CQE_OFF_UID + 2] != [0, 0] {
+        return TestResult::Fail("op_mod leaked into uid");
+    }
+    if cqe[CQE_OFF_OP_MOD..CQE_OFF_OP_MOD + 2] != op_mod.to_be_bytes() {
+        return TestResult::Fail("op_mod not at +0x16");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/mlx5", smoke_mlx5_cqe_op_mod_offset);
+
 fn smoke_mlx5_cqe_signature_xor() -> TestResult {
     let cqe = build_cqe_inline(CmdOp::Nop, 0, &[1, 2, 3, 4], 0xAA).unwrap();
     let sig = cqe[CQE_OFF_SIGNATURE];
@@ -1393,6 +1415,16 @@ fn smoke_mlx5_wqe_ctrl_segment_round_trip() -> TestResult {
     }
     if ctrl_ds(&seg) != 3 {
         return TestResult::Fail("ds count not BE-encoded at bits[7:0] of dword 1");
+    }
+    // fm_ce_se: AlwaysCqe is Linux MLX5_WQE_CTRL_CQ_UPDATE (2 << 2), with
+    // no fence mode (bits 7:5) and no solicited event (bit 1).
+    if seg[0x0B] != 0x08 {
+        return TestResult::Fail("AlwaysCqe is not ce = 10b in bits 3:2 of fm_ce_se");
+    }
+    let quiet = build_ctrl_segment(SendOpcode::Send, 1, 0, 1, CqeRequest::NoCqe, 0);
+    let first = build_ctrl_segment(SendOpcode::Send, 1, 0, 1, CqeRequest::SolicitedOnly, 0);
+    if quiet[0x0B] != 0 || first[0x0B] != 0x04 {
+        return TestResult::Fail("ce values outside bits 3:2 of fm_ce_se");
     }
     TestResult::Pass
 }

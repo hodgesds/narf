@@ -671,16 +671,24 @@ fn dispatch_irq(vector: u8) {
     narf_lib::context::exit_irq();
 }
 
-/// Instruction pointer interrupted by the IRQ currently dispatched on this
-/// CPU, or zero outside a contextual dispatch.
+/// Instruction pointer interrupted by the NMI, or else the IRQ, currently
+/// dispatched on this CPU, or zero outside a contextual dispatch.
 #[inline]
 pub fn interrupted_ip() -> u64 {
-    INTERRUPTED_IP[current_cpu_index()].load(Ordering::Acquire)
+    let cpu = current_cpu_index();
+    if in_nmi_on(cpu) {
+        return NMI_STATE[cpu].ip.load(Ordering::Acquire);
+    }
+    INTERRUPTED_IP[cpu].load(Ordering::Acquire)
 }
 
-/// Complete user register state for the IRQ currently dispatched on this CPU.
+/// Complete user register state for the NMI, or else the IRQ, currently
+/// dispatched on this CPU.
 pub fn interrupted_user_state() -> Option<InterruptedUserState> {
     let cpu = current_cpu_index();
+    if in_nmi_on(cpu) {
+        return NMI_STATE[cpu].user_state();
+    }
     if !INTERRUPTED_USER_VALID[cpu].load(Ordering::Acquire) {
         return None;
     }
@@ -695,6 +703,90 @@ pub fn interrupted_user_state() -> Option<InterruptedUserState> {
         sp: INTERRUPTED_USER_SP[cpu].load(Ordering::Relaxed),
         regs,
     })
+}
+
+/// The context an NMI interrupted, kept apart from the IRQ snapshot.
+///
+/// [`with_interrupted_state`] saves, replaces and restores the IRQ snapshot
+/// with IRQs masked, which an NMI does not respect: one landing mid-publish
+/// would save a half-written snapshot and restore it over the finished one.
+/// An NMI therefore publishes here, and the readers prefer these slots while
+/// `depth` is non-zero. NMIs do not nest, so one set per CPU suffices; the
+/// depth counter only keeps a stray nested delivery from clearing the outer
+/// one's flag early.
+struct NmiState {
+    depth: AtomicU32,
+    ip: AtomicU64,
+    user_valid: AtomicBool,
+    user_abi: AtomicU64,
+    user_sp: AtomicU64,
+    user_regs: [AtomicU64; 34],
+}
+
+impl NmiState {
+    const NEW: Self = Self {
+        depth: AtomicU32::new(0),
+        ip: AtomicU64::new(0),
+        user_valid: AtomicBool::new(false),
+        user_abi: AtomicU64::new(0),
+        user_sp: AtomicU64::new(0),
+        user_regs: [const { AtomicU64::new(0) }; 34],
+    };
+
+    fn user_state(&self) -> Option<InterruptedUserState> {
+        if !self.user_valid.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut regs = [0; 34];
+        for (dst, source) in regs.iter_mut().zip(self.user_regs.iter()) {
+            *dst = source.load(Ordering::Relaxed);
+        }
+        Some(InterruptedUserState {
+            user: true,
+            abi: self.user_abi.load(Ordering::Relaxed),
+            ip: self.ip.load(Ordering::Relaxed),
+            sp: self.user_sp.load(Ordering::Relaxed),
+            regs,
+        })
+    }
+}
+
+static NMI_STATE: [NmiState; PERCPU_FIRES_MAX] = [const { NmiState::NEW }; PERCPU_FIRES_MAX];
+
+#[inline]
+fn in_nmi_on(cpu: usize) -> bool {
+    NMI_STATE[cpu].depth.load(Ordering::Acquire) != 0
+}
+
+/// Whether this CPU is running an NMI handler dispatched through
+/// [`on_nmi_with_state`]. Code shared with IRQ context uses it to avoid what
+/// an NMI must not do: spin on a lock the interrupted code may hold, or wake.
+#[inline]
+pub fn in_nmi() -> bool {
+    in_nmi_on(current_cpu_index())
+}
+
+/// [`on_nmi`] with the interrupted context published to the handlers, so a
+/// PMI delivered as an NMI samples where it landed ([`interrupted_ip`],
+/// [`interrupted_user_state`]).
+pub fn on_nmi_with_state(interrupted_ip: u64, state: Option<&InterruptedUserState>) {
+    let cpu = current_cpu_index();
+    let nmi = &NMI_STATE[cpu];
+    let outer = nmi.depth.fetch_add(1, Ordering::AcqRel) != 0;
+    if !outer {
+        nmi.user_valid.store(false, Ordering::Release);
+        nmi.ip.store(interrupted_ip, Ordering::Release);
+        if let Some(state) = state.filter(|state| state.user) {
+            nmi.user_abi.store(state.abi, Ordering::Relaxed);
+            nmi.user_sp.store(state.sp, Ordering::Relaxed);
+            for (dst, value) in nmi.user_regs.iter().zip(state.regs) {
+                dst.store(value, Ordering::Relaxed);
+            }
+            nmi.user_valid.store(true, Ordering::Release);
+        }
+    }
+    on_nmi();
+    nmi.depth.fetch_sub(1, Ordering::AcqRel);
 }
 
 #[inline]

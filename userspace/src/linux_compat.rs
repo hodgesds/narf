@@ -245,6 +245,8 @@ impl FileOps for SignalFdFile {
 pub const MFD_CLOEXEC: u32 = 0x0001;
 /// `MFD_ALLOW_SEALING` — sealing operations are permitted via fcntl.
 pub const MFD_ALLOW_SEALING: u32 = 0x0002;
+/// `MFD_NOEXEC_SEAL` — the file is made without its execute bits.
+pub const MFD_NOEXEC_SEAL: u32 = 0x0008;
 
 /// `F_SEAL_SEAL` — no more seals can be added.
 pub const F_SEAL_SEAL: u32 = 0x0001;
@@ -344,6 +346,8 @@ pub struct MemFdFile {
     /// Dentry name on the internal mount: `memfd:<name>` (`mm/memfd.c::
     /// memfd_alloc_file`) or `secretmem` (`mm/secretmem.c`).
     name: alloc::string::String,
+    /// Its permission bits, which decide whether it may be executed.
+    perms: u16,
 }
 
 impl core::fmt::Debug for MemFdFile {
@@ -361,9 +365,14 @@ impl MemFdFile {
     /// memfd_alloc_file` -> `shmem_file_setup`).
     // LINUX-GAP: MFD_HUGETLB memfds live on the internal hugetlbfs mount
     // (`hugetlb_file_setup`), a different st_dev; NARF puts them on shm_mnt.
+    ///
+    /// `shmem_file_setup` gives it S_IRWXUGO, and MFD_NOEXEC_SEAL takes the
+    /// execute bits away.
     pub fn new(flags: u32, name: &str) -> Arc<Self> {
+        let noexec = flags & MFD_NOEXEC_SEAL != 0;
         Self::with_inode(
             flags,
+            if noexec { 0o666 } else { 0o777 },
             narf_filesystem::inode_id::shmem_kernel_inode(),
             alloc::format!("memfd:{name}"),
         )
@@ -374,6 +383,7 @@ impl MemFdFile {
     pub fn new_secret() -> Arc<Self> {
         Self::with_inode(
             0,
+            Mode::FILE_RW.perms,
             narf_filesystem::inode_id::PseudoFs::SecretMem.new_inode(),
             "secretmem".into(),
         )
@@ -381,6 +391,7 @@ impl MemFdFile {
 
     fn with_inode(
         flags: u32,
+        perms: u16,
         inode: narf_filesystem::inode_id::InodeId,
         name: alloc::string::String,
     ) -> Arc<Self> {
@@ -397,6 +408,7 @@ impl MemFdFile {
             allow_sealing: allow,
             inode,
             name,
+            perms,
         })
     }
 
@@ -424,11 +436,9 @@ impl MemFdFile {
             return Err(SealError::Invalid);
         }
         // LINUX-GAP: `F_SEAL_EXEC` on a file with exec bits also implies
-        // SHRINK|GROW|WRITE|FUTURE_WRITE, but a NARF memfd's mode never
-        // carries exec bits (`stat` reports `Mode::FILE_RW`), so the
-        // implication cannot apply yet. Linux's `F_SEAL_WRITE` additionally
-        // fails with EBUSY while writable shared mappings exist; NARF does
-        // not track them per memfd.
+        // SHRINK|GROW|WRITE|FUTURE_WRITE; here it stands for itself alone.
+        // Linux's `F_SEAL_WRITE` additionally fails with EBUSY while writable
+        // shared mappings exist; NARF does not track them per memfd.
         //
         // A CAS loop rather than load-then-store, so two concurrent sealers
         // cannot drop each other's bits or slip past a racing F_SEAL_SEAL
@@ -550,7 +560,10 @@ impl FileOps for MemFdFile {
         Stat {
             size: g.len as u64,
             blocks: (g.len as u64).div_ceil(512),
-            mode: Mode::FILE_RW,
+            mode: Mode {
+                file_type: FileType::File,
+                perms: self.perms,
+            },
             mtime_cycles: 0,
         }
     }
@@ -593,10 +606,6 @@ impl FileOps for MemFdFile {
     /// file-mode checks: under either write seal a new `MAP_SHARED` mapping
     /// with `PROT_WRITE` is EPERM. Private mappings are copy-on-write, so
     /// their writability is irrelevant to the seal.
-    ///
-    /// LINUX-GAP: Linux also clears `VM_MAYWRITE` on a read-only shared
-    /// mapping created under the seal, so a later `mprotect(PROT_WRITE)` is
-    /// EACCES. NARF has no per-mapping may-write bit to record that in.
     fn validate_mmap(
         &self,
         _offset: u64,
@@ -612,6 +621,19 @@ impl FileOps for MemFdFile {
             return Err(FsError::OperationNotPermitted);
         }
         Ok(prot)
+    }
+
+    /// The read-only shared mapping that a write seal still allows loses
+    /// `VM_MAYWRITE` (`check_write_seal` again), so a later
+    /// `mprotect(PROT_WRITE)` is EACCES.
+    fn mmap_shared_max_prot(&self, _offset: u64, _prot: u32) -> u32 {
+        const PROT_READ: u32 = 0x1;
+        const PROT_EXEC: u32 = 0x4;
+        if self.seals() & F_SEAL_ANY_WRITE != 0 {
+            PROT_READ | PROT_EXEC
+        } else {
+            7
+        }
     }
 
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<alloc::vec::Vec<u64>, FsError> {

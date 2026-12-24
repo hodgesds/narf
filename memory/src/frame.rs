@@ -567,10 +567,15 @@ pub fn double_frees_refused() -> u64 {
     DOUBLE_FREES_REFUSED.load(Ordering::Relaxed)
 }
 
+/// Bytes in a [`ReportBuf`]. A failed allocation reports from the end of the
+/// kernel's deepest call path (`build/frame-worst-path.txt`), so this counts
+/// in full towards it.
+const REPORT_BYTES: usize = 1472;
+
 /// Fixed-size text sink: the failure report below runs when memory is
 /// exhausted, so it must not allocate.
 struct ReportBuf {
-    bytes: [u8; 1536],
+    bytes: [u8; REPORT_BYTES],
     len: usize,
 }
 
@@ -672,7 +677,7 @@ pub(crate) fn report_allocation_failure(size: usize, align: usize) {
         return;
     }
     let mut buf = ReportBuf {
-        bytes: [0; 1536],
+        bytes: [0; REPORT_BYTES],
         len: 0,
     };
     let _ = fmt::Write::write_fmt(
@@ -722,7 +727,7 @@ fn note_refused_free(frame: u64, order: u8, refusal: buddy::FreeRefusal) {
         return;
     }
     let mut buf = ReportBuf {
-        bytes: [0; 1536],
+        bytes: [0; REPORT_BYTES],
         len: 0,
     };
     let held = match refusal {
@@ -2118,6 +2123,16 @@ pub fn online_node_mask() -> u64 {
     ONLINE_NODE_MASK.load(Ordering::Acquire)
 }
 
+/// `node` if it is online, and so has a kswapd, or else the first node that is.
+/// The CPUs of a node without memory have their reclaim done there.
+pub(crate) fn reclaim_node(node: usize) -> usize {
+    match online_node_mask() {
+        0 => 0,
+        mask if node < MAX_NUMA_NODES && mask & (1 << node) != 0 => node,
+        mask => mask.trailing_zeros() as usize,
+    }
+}
+
 pub fn online_node_count() -> u32 {
     let mask = online_node_mask();
     if mask == 0 {
@@ -2125,6 +2140,24 @@ pub fn online_node_count() -> u32 {
     } else {
         64 - mask.leading_zeros()
     }
+}
+
+/// Node ids present in an online mask, ascending, capped at
+/// `MAX_NUMA_NODES`. Sparse proximity domains (e.g. nodes 0 and 16
+/// after dense remapping gaps, or a mask with holes) yield only the
+/// present ids — iterating `0..online_node_count()` instead spawns
+/// phantom per-node workers for empty nodes (#3822 remainder). An
+/// empty mask yields node 0, matching `online_node_count`'s floor.
+pub fn online_nodes_from_mask(mask: u64) -> Vec<usize> {
+    let mask = if mask == 0 { 1 } else { mask };
+    (0..MAX_NUMA_NODES)
+        .filter(|node| mask & (1u64 << node) != 0)
+        .collect()
+}
+
+/// Currently-online node ids; see [`online_nodes_from_mask`].
+pub fn online_nodes() -> Vec<usize> {
+    online_nodes_from_mask(online_node_mask())
 }
 
 /// Allocate one 4 KiB frame. NUMA-aware: prefers the current CPU's
@@ -2163,6 +2196,10 @@ pub enum AllocContext {
     /// fail the fault. Not a general escape hatch — ordinary demand/mmap/brk
     /// faults stay `User` so userspace still cannot drain the reserve.
     UserReserve,
+    /// Like `User`, for a page whose memory-cgroup charge the caller makes
+    /// itself: one read back from swap belongs to the cgroup it was swapped out
+    /// of, not to the current task's.
+    UserUncharged,
 }
 
 impl AllocContext {
@@ -2175,7 +2212,9 @@ impl AllocContext {
     pub fn migrate_type(self) -> buddy::MigrateType {
         match self {
             AllocContext::Kernel => buddy::MigrateType::Unmovable,
-            AllocContext::User | AllocContext::UserReserve => buddy::MigrateType::Movable,
+            AllocContext::User | AllocContext::UserReserve | AllocContext::UserUncharged => {
+                buddy::MigrateType::Movable
+            }
         }
     }
 }
@@ -2217,7 +2256,7 @@ fn reserve_permits_zoned(
     if crate::reclaim::under_low_watermark_node_zone(node, zone) {
         crate::reclaim::wake_kswapd(node);
     }
-    if ctx == AllocContext::User {
+    if matches!(ctx, AllocContext::User | AllocContext::UserUncharged) {
         if !crate::reclaim::zone_user_alloc_would_breach_reserve(zone) {
             return Ok(());
         }
@@ -2333,10 +2372,10 @@ struct UserCharge(u32);
 /// for `__GFP_ACCOUNT` allocations, and nothing here asks for that — so no
 /// kernel allocation, the heap's included, can be refused by a cgroup.
 ///
-/// A refused user charge queues an OOM kill inside the cgroup that hit its
-/// `memory.max` (run by the OOM reaper, with no lock held) and returns
-/// `ReservePressure`, so a faulting task waits for a reclaim cycle and
-/// retries instead of taking SIGSEGV. A copy-on-write break (`UserReserve`)
+/// A refused user charge asks kswapd to reclaim from the cgroup that hit its
+/// `memory.max` ([`crate::memcg`]), which ends in an OOM kill inside that
+/// cgroup when nothing can be reclaimed, and returns `ReservePressure`, so a
+/// faulting task waits for that and retries instead of taking SIGSEGV. A copy-on-write break (`UserReserve`)
 /// is force-charged past the limit, as Linux does for allocations that must
 /// not fail.
 #[cfg(feature = "cgroup")]
@@ -2345,19 +2384,56 @@ fn charge_user_alloc(
     node: usize,
     bytes: u64,
 ) -> Result<UserCharge, FrameAllocError> {
-    if ctx == AllocContext::Kernel {
+    if matches!(ctx, AllocContext::Kernel | AllocContext::UserUncharged) {
         return Ok(UserCharge(0));
     }
     let force = ctx == AllocContext::UserReserve;
     match crate::cgroup_charge::charge_current(bytes, force) {
         Ok((id, _)) => Ok(UserCharge(id)),
-        Err((id, pid)) => {
-            crate::cgroup_charge::request_memcg_oom(id, pid);
-            let node = node.min(MAX_NUMA_NODES - 1);
-            Err(crate::reclaim::request_reclaim_ticket(node, 1, false)
-                .map_or(FrameAllocError::Exhausted, FrameAllocError::ReservePressure))
-        }
+        Err((id, pid)) => Err(memcg_limit_hit(node, id, pid, bytes)),
     }
+}
+
+/// `memory.max` of cgroup `id` refused `bytes` to `pid`: have memory reclaimed
+/// there. The error to return carries the ticket of that.
+#[cfg(feature = "cgroup")]
+fn memcg_limit_hit(node: usize, id: u32, pid: u64, bytes: u64) -> FrameAllocError {
+    crate::memcg::request_limit_reclaim(node, id, pid, bytes.div_ceil(PAGE_SIZE))
+        .map_or(FrameAllocError::Exhausted, FrameAllocError::ReservePressure)
+}
+
+/// Allocate a page for contents read back from swap. It is charged to memory
+/// cgroup `id`, which it was charged to when it was swapped out (Linux
+/// `mem_cgroup_swapin_charge_folio`), and to the current task's only when `id`
+/// is 0 or offline.
+///
+/// A page that is only read ahead (`needed` clear) does not have its cgroup
+/// reclaimed when that is at its `memory.max`.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn alloc_swapped_in(id: u32, needed: bool) -> Result<PhysFrame, FrameAllocError> {
+    let node = current_cpu_node();
+    #[cfg(feature = "cgroup")]
+    let charge = {
+        let pid = crate::cgroup_charge::current_charge_pid().unwrap_or(0);
+        let charged = match crate::cgroup_charge::charge_memcg(id, PAGE_SIZE) {
+            Ok(0) => crate::cgroup_charge::charge_current(PAGE_SIZE, false),
+            Ok(id) => Ok((id, pid)),
+            Err(id) => Err((id, pid)),
+        };
+        match charged {
+            Ok((id, _)) => UserCharge(id),
+            Err((id, pid)) if needed => return Err(memcg_limit_hit(node, id, pid, PAGE_SIZE)),
+            Err(_) => return Err(FrameAllocError::Exhausted),
+        }
+    };
+    #[cfg(not(feature = "cgroup"))]
+    let charge = {
+        let _ = (id, needed);
+        UserCharge(0)
+    };
+    let frame = crate::mempolicy::alloc_frame_policied_uncharged(node);
+    commit_user_charge(charge, &frame, PAGE_SIZE);
+    frame
 }
 
 #[cfg(not(feature = "cgroup"))]
@@ -2397,6 +2473,9 @@ fn commit_user_charge(charge: UserCharge, result: &Result<PhysFrame, FrameAllocE
 /// free (`free_frame` / `free_pages`) uncharges the same cgroup. A task with
 /// no memory cgroup, and kernel threads, charge nothing. No-op without the
 /// `cgroup` feature.
+///
+/// A cgroup at its limit first gives up clean page cache of its own, if it has
+/// any; that needs no waiting.
 pub fn charge_frame_to_current(frame: PhysFrame, order: u8) -> Result<(), FrameAllocError> {
     charge_frame_to_current_as(frame, order, false)
 }
@@ -2416,13 +2495,23 @@ fn charge_frame_to_current_as(
     {
         use crate::cgroup_charge::MemcgPageKind;
         let bytes = PAGE_SIZE << order;
-        let charge = charge_user_alloc(AllocContext::User, current_cpu_node(), bytes)?;
         let kind = if shmem {
             MemcgPageKind::Shmem
         } else {
             MemcgPageKind::File
         };
-        record_frame_charge(frame.start_address(), charge.0, kind, bytes);
+        let mut charged = crate::cgroup_charge::charge_current(bytes, false);
+        // Not for tmpfs, whose callers hold the file's lock: a fault there waits
+        // for reclaim instead.
+        if let (Err((id, _)), MemcgPageKind::File) = (charged, kind) {
+            if crate::memcg::reclaim_file_at_limit(id, 1 << order) != 0 {
+                charged = crate::cgroup_charge::charge_current(bytes, false);
+            }
+        }
+        match charged {
+            Ok((id, _)) => record_frame_charge(frame.start_address(), id, kind, bytes),
+            Err((id, pid)) => return Err(memcg_limit_hit(current_cpu_node(), id, pid, bytes)),
+        }
     }
     #[cfg(not(feature = "cgroup"))]
     let _ = (frame, order, shmem);
@@ -4276,6 +4365,7 @@ pub(crate) unsafe fn free_unique_frame_batch(frames: &[PhysFrame]) {
 /// [`free_unique_frame_batch`]. Address-space teardown uses this for private
 /// regions that have never acquired the `COW` provenance bit, so consulting
 /// and sorting through the COW registry cannot change the ownership verdict.
+/// Returns how many frames reached a cache or a zone.
 ///
 /// # Safety
 /// Every non-zero, non-reserved input frame must be exclusively owned by the
@@ -4288,13 +4378,14 @@ pub(crate) unsafe fn free_unique_frame_batch(frames: &[PhysFrame]) {
 // the attribute touched.
 #[cfg_attr(not(feature = "kernel-test"), allow(dead_code))]
 #[cfg_attr(feature = "frame-alloc-audit", track_caller)]
-pub(crate) unsafe fn free_unique_phys_batch(phys_list: &[PhysAddr]) {
+pub(crate) unsafe fn free_unique_phys_batch(phys_list: &[PhysAddr]) -> usize {
     #[cfg(feature = "frame-alloc-audit")]
     crate::buddy::audit_note_free_caller(core::panic::Location::caller());
-    if current_alloc().is_some() {
-        // SAFETY: forwarded from this function's caller contract.
-        unsafe { buddy_free_unique_phys_batch(phys_list) };
+    if current_alloc().is_none() {
+        return 0;
     }
+    // SAFETY: forwarded from this function's caller contract.
+    unsafe { buddy_free_unique_phys_batch(phys_list) }
 }
 
 /// Buddy-backed implementation of `free_frame`.
@@ -4553,10 +4644,12 @@ fn buddy_free_frame_batch(frames: &[PhysFrame]) -> usize {
 /// wrapper). Shares the allocation-free window machinery so an address-space
 /// teardown can hand its backing list straight in without first collecting a
 /// region-sized `Vec<PhysFrame>` — that intermediate allocation is exactly
-/// what failed under memory pressure.
-pub(crate) fn buddy_free_phys_batch(phys_list: &[PhysAddr]) {
+/// what failed under memory pressure. Returns what
+/// [`buddy_free_frame_batch`] does.
+pub(crate) fn buddy_free_phys_batch(phys_list: &[PhysAddr]) -> usize {
     let mut valid = [PhysAddr::new(0); FREE_BATCH_WINDOW];
     let mut valid_len = 0usize;
+    let mut freed = 0usize;
     for &phys in phys_list {
         if phys.raw() < LOW_RESERVED_BYTES {
             continue;
@@ -4564,23 +4657,26 @@ pub(crate) fn buddy_free_phys_batch(phys_list: &[PhysAddr]) {
         valid[valid_len] = phys;
         valid_len += 1;
         if valid_len == FREE_BATCH_WINDOW {
-            free_final_owner_window(&valid[..valid_len]);
+            freed += free_final_owner_window(&valid[..valid_len]);
             valid_len = 0;
         }
     }
     if valid_len != 0 {
-        free_final_owner_window(&valid[..valid_len]);
+        freed += free_final_owner_window(&valid[..valid_len]);
     }
+    freed
 }
 
-/// Batch unique physical frames without consulting the COW registry.
+/// Batch unique physical frames without consulting the COW registry. Returns
+/// what [`buddy_free_frame_batch`] does.
 ///
 /// # Safety
 /// Forwarded from [`free_unique_phys_batch`].
 #[cfg_attr(not(feature = "kernel-test"), allow(dead_code))]
-unsafe fn buddy_free_unique_phys_batch(phys_list: &[PhysAddr]) {
+unsafe fn buddy_free_unique_phys_batch(phys_list: &[PhysAddr]) -> usize {
     let mut valid = [PhysAddr::new(0); FREE_BATCH_WINDOW];
     let mut valid_len = 0usize;
+    let mut freed = 0usize;
     for &phys in phys_list {
         if phys.raw() < LOW_RESERVED_BYTES {
             continue;
@@ -4588,13 +4684,14 @@ unsafe fn buddy_free_unique_phys_batch(phys_list: &[PhysAddr]) {
         valid[valid_len] = phys;
         valid_len += 1;
         if valid_len == FREE_BATCH_WINDOW {
-            free_released_window(&valid);
+            freed += free_released_window(&valid);
             valid_len = 0;
         }
     }
     if valid_len != 0 {
-        free_released_window(&valid[..valid_len]);
+        freed += free_released_window(&valid[..valid_len]);
     }
+    freed
 }
 
 /// Optionally overwrite a frame's bytes as it returns to the buddy
@@ -5313,14 +5410,15 @@ pub mod cow {
     #[repr(align(64))]
     struct FlatCowSlot {
         state: AtomicU64,
-        // Lifetime holds such as vmsplice do not write-protect the original
-        // mapping. Fork must distinguish them from existing COW mappings.
+        // Holds for a device or a guest (`FOLL_PIN`). Fork copies such a page
+        // for the child, so it must tell them from other owners.
         pins: AtomicU32,
         // Physical provenance is independent of COW/pin ownership and survives
         // reuse. Zero means unknown; registered RAM stores node + 1. This fits
         // in the existing padding, keeping the 64-byte descriptor unchanged.
         // The top bit is the frame's page-table mark (`PAGE_TABLE_BIT`, Linux
-        // `PG_table`); the node lives in the bits below it.
+        // `PG_table`); the node lives in the low byte (`NODE_MASK`); the bits
+        // between count the holds without a pin (`GET_MASK`, `FOLL_GET`).
         node_plus_one: AtomicU32,
         // Independent slab bookkeeping. Zeroed before publication, protected
         // exclusively by the owning slab size-class lock, never by COW locks.
@@ -5451,8 +5549,34 @@ pub mod cow {
     const FLAT_COUNT_MASK: u64 = 0xFFFF_FFFF;
 
     type PinMap = alloc::collections::BTreeMap<u64, u32>;
-    static SPILL_PINS: [IrqSafeSpinLock<Option<PinMap>>; REFCOUNT_SHARDS] =
-        [const { IrqSafeSpinLock::new(None) }; REFCOUNT_SHARDS];
+    type SpillPins = [IrqSafeSpinLock<Option<PinMap>>; REFCOUNT_SHARDS];
+    static SPILL_PINS: SpillPins = [const { IrqSafeSpinLock::new(None) }; REFCOUNT_SHARDS];
+    static SPILL_GETS: SpillPins = [const { IrqSafeSpinLock::new(None) }; REFCOUNT_SHARDS];
+
+    fn spill_add(table: &SpillPins, key: u64) {
+        let mut guard = table[ref_shard(key)].lock();
+        *guard
+            .get_or_insert_with(PinMap::new)
+            .entry(key)
+            .or_default() += 1;
+    }
+
+    fn spill_sub(table: &SpillPins, key: u64) {
+        let mut guard = table[ref_shard(key)].lock();
+        let map = guard.as_mut().expect("registered user-page pin");
+        let count = map.get_mut(&key).expect("registered user-page pin");
+        *count -= 1;
+        if *count == 0 {
+            map.remove(&key);
+        }
+    }
+
+    fn spill_has(table: &SpillPins, key: u64) -> bool {
+        table[ref_shard(key)]
+            .lock()
+            .as_ref()
+            .is_some_and(|map| map.contains_key(&key))
+    }
 
     #[inline]
     fn flat_entry(key: u64) -> Option<&'static FlatCowSlot> {
@@ -5482,13 +5606,19 @@ pub mod cow {
     /// topology locks, or heap allocation occur on this path.
     #[inline]
     pub(super) fn cached_node_for_phys(key: u64) -> Option<usize> {
-        (flat_entry(key)?.node_plus_one.load(Ordering::Relaxed) & !PAGE_TABLE_BIT)
+        (flat_entry(key)?.node_plus_one.load(Ordering::Relaxed) & NODE_MASK)
             .checked_sub(1)
             .map(|node| node as usize)
     }
 
     /// Page-table mark in `FlatCowSlot::node_plus_one` (Linux `PG_table`).
     const PAGE_TABLE_BIT: u32 = 1 << 31;
+    /// The node plus one in `FlatCowSlot::node_plus_one`.
+    const NODE_MASK: u32 = 0xFF;
+    const _: () = assert!(super::MAX_NUMA_NODES < NODE_MASK as usize);
+    /// One hold without a pin in `FlatCowSlot::node_plus_one`, and all of them.
+    const GET_UNIT: u32 = NODE_MASK + 1;
+    const GET_MASK: u32 = !(PAGE_TABLE_BIT | NODE_MASK);
 
     /// Mark or unmark `key` as a page-table frame in its flat slot, in O(1).
     /// `false` when the frame has no flat slot (hot-plugged RAM, or before
@@ -5520,18 +5650,15 @@ pub mod cow {
         flat_entry(key).map(|slot| slot.node_plus_one.load(Ordering::Acquire) & PAGE_TABLE_BIT != 0)
     }
 
-    /// Retain RAM independently of its mappings. The caller holds the mapping
-    /// lock so fork cannot observe the count increment before pin publication.
+    /// Retain RAM independently of its mappings (`FOLL_PIN`). The caller holds
+    /// the mapping lock so fork cannot observe the count increment before pin
+    /// publication.
     pub(crate) fn pin_ref(phys: PhysAddr) {
         inc_ref(phys);
         if let Some(pins) = flat_pins(phys.raw()) {
             pins.fetch_add(1, Ordering::Release);
         } else {
-            let mut guard = SPILL_PINS[ref_shard(phys.raw())].lock();
-            *guard
-                .get_or_insert_with(PinMap::new)
-                .entry(phys.raw())
-                .or_default() += 1;
+            spill_add(&SPILL_PINS, phys.raw());
         }
     }
 
@@ -5544,23 +5671,65 @@ pub mod cow {
             let previous = pins.fetch_sub(1, Ordering::AcqRel);
             assert_ne!(previous, 0, "unbalanced user-page pin");
         } else {
-            let mut guard = SPILL_PINS[ref_shard(phys.raw())].lock();
-            let map = guard.as_mut().expect("registered user-page pin");
-            let count = map.get_mut(&phys.raw()).expect("registered user-page pin");
-            *count -= 1;
-            if *count == 0 {
-                map.remove(&phys.raw());
-            }
+            spill_sub(&SPILL_PINS, phys.raw());
         }
     }
 
+    /// [`pin_ref`] for a holder that only reads and does not need the page to
+    /// stay the mapping's (`FOLL_GET`, a pipe buffer): fork shares the page
+    /// like any other. `false`, and nothing held, when the count is full, as
+    /// `try_get_folio` fails.
+    pub(crate) fn get_ref(phys: PhysAddr) -> bool {
+        if let Some(slot) = flat_entry(phys.raw()) {
+            let counted =
+                slot.node_plus_one
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+                        if word & GET_MASK == GET_MASK {
+                            None
+                        } else {
+                            Some(word + GET_UNIT)
+                        }
+                    });
+            if counted.is_err() {
+                return false;
+            }
+        } else {
+            spill_add(&SPILL_GETS, phys.raw());
+        }
+        inc_ref(phys);
+        true
+    }
+
+    /// Undo [`get_ref`], in the order of [`unpin_ref`].
+    pub(crate) fn put_ref(phys: PhysAddr) {
+        super::free_frame(super::PhysFrame::new(phys));
+        if let Some(slot) = flat_entry(phys.raw()) {
+            let previous = slot.node_plus_one.fetch_sub(GET_UNIT, Ordering::AcqRel);
+            assert_ne!(previous & GET_MASK, 0, "unbalanced user-page hold");
+        } else {
+            spill_sub(&SPILL_GETS, phys.raw());
+        }
+    }
+
+    /// Whether anyone holds the frame beside its mappings, with [`pin_ref`] or
+    /// [`get_ref`]. Reclaim and migration leave such a frame where it is.
     pub(crate) fn is_pinned(phys: PhysAddr) -> bool {
+        is_dma_pinned(phys) || is_got(phys)
+    }
+
+    /// Whether [`pin_ref`] holds the frame (`folio_maybe_dma_pinned`).
+    pub(crate) fn is_dma_pinned(phys: PhysAddr) -> bool {
         match flat_pins(phys.raw()) {
             Some(pins) => pins.load(Ordering::Acquire) != 0,
-            None => SPILL_PINS[ref_shard(phys.raw())]
-                .lock()
-                .as_ref()
-                .is_some_and(|map| map.contains_key(&phys.raw())),
+            None => spill_has(&SPILL_PINS, phys.raw()),
+        }
+    }
+
+    /// Whether [`get_ref`] holds the frame.
+    pub(crate) fn is_got(phys: PhysAddr) -> bool {
+        match flat_entry(phys.raw()) {
+            Some(slot) => slot.node_plus_one.load(Ordering::Acquire) & GET_MASK != 0,
+            None => spill_has(&SPILL_GETS, phys.raw()),
         }
     }
 
@@ -7679,6 +7848,26 @@ fn smoke_order1_frame_cache_spill_and_drain() -> narf_kernel_test::TestResult {
 #[cfg(feature = "kernel-test")]
 narf_kernel_test::kernel_test_in!("memory/frame", smoke_order1_frame_cache_spill_and_drain);
 
+/// Sparse online masks yield only present node ids (no phantom
+/// workers for holes); an empty mask floors to node 0 (#3822).
+#[cfg(feature = "kernel-test")]
+fn smoke_online_nodes_from_mask_skips_holes() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    if online_nodes_from_mask(0) != [0] {
+        return TestResult::Fail("empty online mask does not floor to node 0");
+    }
+    if online_nodes_from_mask(0b101) != [0, 2] {
+        return TestResult::Fail("sparse online mask includes a hole node");
+    }
+    if online_nodes_from_mask(1u64 << 15) != [15] {
+        return TestResult::Fail("high sparse node id missing from online list");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("memory/frame", smoke_online_nodes_from_mask_skips_holes);
+
 /// A higher-order allocation made inside `with_node_cache_bypassed` on a node
 /// whose zone has no block of that order must return — from another node or
 /// as `Exhausted` — instead of re-taking the node's drain lock its caller
@@ -7796,14 +7985,18 @@ narf_kernel_test::kernel_test_in!(
     smoke_order0_frame_cache_batch_free_is_bounded
 );
 
-/// A teardown larger than one `FREE_BATCH_WINDOW` must free every frame with
-/// no allocation proportional to the batch size (the region-sized `Vec` that
-/// used to sit on this path panicked the kernel under memory pressure). This
-/// exercises the multi-window `free_phys_batch` entry across the window
-/// boundary and asserts free-page accounting is fully restored and the frames
-/// are reusable — a leak or a stranded window would fail both.
+/// Allocate one window of frames and a bit and give them back through `free`.
+/// It must return every frame, and leave the node as many free pages as it
+/// found.
+///
+/// The node's count also moves with whatever else allocates: the other CPUs
+/// are live while kernel tests run, as in
+/// [`smoke_order0_frame_cache_batch_free_is_bounded`]. So a changed count is
+/// measured again; a frame that `free` loses changes it every time.
 #[cfg(feature = "kernel-test")]
-fn smoke_free_phys_batch_spans_windows_without_leak() -> narf_kernel_test::TestResult {
+fn windowed_free_restores_accounting(
+    free: impl Fn(&[PhysAddr]) -> usize,
+) -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
 
     if !ALLOC.initialised.load(Ordering::Acquire) {
@@ -7816,37 +8009,57 @@ fn smoke_free_phys_batch_spans_windows_without_leak() -> narf_kernel_test::TestR
     };
 
     const FRAMES: usize = FREE_BATCH_WINDOW + 8;
-    let free_before = node_free(node);
-    let mut phys = Vec::with_capacity(FRAMES);
-    for _ in 0..FRAMES {
-        match alloc_pages_on(node, 0) {
-            Ok(frame) => {
-                if ALLOC.numa_aware.load(Ordering::Acquire)
-                    && phys_to_node(frame.start_address().raw()) != node
-                {
-                    phys.push(frame.start_address());
-                    free_phys_batch(&phys);
-                    return TestResult::Skip("allocation fell back to another NUMA node");
-                }
-                phys.push(frame.start_address());
-            }
-            Err(_) => {
-                free_phys_batch(&phys);
+    // The list comes out of the pool this measures: it may take a fresh slab
+    // page, so allocate it before the first count.
+    let mut phys: Vec<PhysAddr> = Vec::with_capacity(FRAMES);
+    for _ in 0..16 {
+        phys.clear();
+        let free_before = node_free(node);
+        for _ in 0..FRAMES {
+            let Ok(frame) = alloc_pages_on(node, 0) else {
+                free(&phys);
                 return TestResult::Skip("not enough order-0 frames for windowed free smoke");
+            };
+            let address = frame.start_address();
+            if ALLOC.numa_aware.load(Ordering::Acquire) && phys_to_node(address.raw()) != node {
+                phys.push(address);
+                free(&phys);
+                return TestResult::Skip("allocation fell back to another NUMA node");
             }
+            if cow::count(address) != 0 {
+                free(&phys);
+                free_pages(frame, 0);
+                return TestResult::Fail("fresh unique frame had COW ownership");
+            }
+            phys.push(address);
+        }
+        if free(&phys) != FRAMES {
+            return TestResult::Fail("windowed batch free did not return every frame");
+        }
+        if node_free(node) == free_before {
+            // A stranded window would leak frames; confirm the pool handed
+            // them back.
+            return match alloc_pages_on(node, 0) {
+                Ok(frame) => {
+                    free_pages(frame, 0);
+                    TestResult::Pass
+                }
+                Err(_) => TestResult::Fail("frames not reusable after windowed free"),
+            };
         }
     }
+    TestResult::Fail("windowed batch free changed free-page accounting")
+}
 
-    free_phys_batch(&phys);
-    if node_free(node) != free_before {
-        return TestResult::Fail("windowed free_phys_batch changed free-page accounting");
-    }
-    // A stranded window would leak frames; confirm the pool handed them back.
-    match alloc_pages_on(node, 0) {
-        Ok(frame) => free_pages(frame, 0),
-        Err(_) => return TestResult::Fail("frames not reusable after windowed free"),
-    }
-    TestResult::Pass
+/// A teardown larger than one `FREE_BATCH_WINDOW` must free every frame with
+/// no allocation proportional to the batch size (the region-sized `Vec` that
+/// used to sit on this path panicked the kernel under memory pressure). This
+/// exercises the multi-window path of `free_phys_batch` across the window
+/// boundary and asserts free-page accounting is fully restored and the frames
+/// are reusable — a leak or a stranded window would fail both.
+#[cfg(feature = "kernel-test")]
+fn smoke_free_phys_batch_spans_windows_without_leak() -> narf_kernel_test::TestResult {
+    windowed_free_restores_accounting(buddy_free_phys_batch)
 }
 #[cfg(feature = "kernel-test")]
 narf_kernel_test::kernel_test_in!(
@@ -7859,57 +8072,11 @@ narf_kernel_test::kernel_test_in!(
 /// behavior. Cross a window boundary so a dropped tail cannot hide.
 #[cfg(feature = "kernel-test")]
 fn smoke_free_unique_phys_batch_spans_windows_without_leak() -> narf_kernel_test::TestResult {
-    use narf_kernel_test::TestResult;
-
-    if !ALLOC.initialised.load(Ordering::Acquire) {
-        return TestResult::Skip("allocator not initialised");
-    }
-    let node = if ALLOC.numa_aware.load(Ordering::Acquire) {
-        current_cpu_node().min(MAX_NUMA_NODES - 1)
-    } else {
-        0
-    };
-
-    const FRAMES: usize = FREE_BATCH_WINDOW + 8;
-    let free_before = node_free(node);
-    let mut phys = Vec::with_capacity(FRAMES);
-    for _ in 0..FRAMES {
-        match alloc_pages_on(node, 0) {
-            Ok(frame) => {
-                let address = frame.start_address();
-                if ALLOC.numa_aware.load(Ordering::Acquire) && phys_to_node(address.raw()) != node {
-                    phys.push(address);
-                    // SAFETY: every collected frame is a fresh, unique
-                    // allocation with no COW or page-table owner.
-                    unsafe { free_unique_phys_batch(&phys) };
-                    return TestResult::Skip("allocation fell back to another NUMA node");
-                }
-                if cow::count(address) != 0 {
-                    free_phys_batch(&phys);
-                    free_pages(frame, 0);
-                    return TestResult::Fail("fresh unique frame had COW ownership");
-                }
-                phys.push(address);
-            }
-            Err(_) => {
-                // SAFETY: every collected frame is a fresh, unique allocation.
-                unsafe { free_unique_phys_batch(&phys) };
-                return TestResult::Skip("not enough order-0 frames for unique free smoke");
-            }
-        }
-    }
-
-    // SAFETY: no frame was aliased, registered in a page table, or retained
-    // in the COW registry after allocation above.
-    unsafe { free_unique_phys_batch(&phys) };
-    if node_free(node) != free_before {
-        return TestResult::Fail("windowed unique free changed free-page accounting");
-    }
-    match alloc_pages_on(node, 0) {
-        Ok(frame) => free_pages(frame, 0),
-        Err(_) => return TestResult::Fail("frames not reusable after windowed unique free"),
-    }
-    TestResult::Pass
+    windowed_free_restores_accounting(|phys| {
+        // SAFETY: every frame is a fresh, unique allocation of the helper's,
+        // with no alias, COW reference or page-table owner.
+        unsafe { free_unique_phys_batch(phys) }
+    })
 }
 #[cfg(feature = "kernel-test")]
 narf_kernel_test::kernel_test_in!(
@@ -8993,7 +9160,6 @@ pub fn is_system_ram(phys: PhysAddr) -> bool {
 /// Whether any known System RAM intersects `[start, start + len)`.
 /// Large ioremap leaves use this conservative range test so a 2 MiB leaf
 /// never changes the cache type of even one RAM page within the leaf.
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn system_ram_intersects(start: u64, len: u64) -> bool {
     let Some(end) = start.checked_add(len) else {
         return true;

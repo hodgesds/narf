@@ -41,7 +41,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_block::{registry::BlockDeviceSync, BlockError};
+use narf_block::{partition, registry::BlockDeviceSync, BlockError};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
@@ -110,6 +110,11 @@ fn block_attr_set_perms(name: &str, perms: u16) {
     entry.perms = perms & 0o7777;
 }
 
+/// The node `name` is gone: one that comes later starts anew.
+pub(crate) fn forget_block_attrs(name: &str) {
+    BLOCK_NODE_ATTRS.lock().remove(name);
+}
+
 /// Drop all persisted block-node attributes (test isolation).
 #[doc(hidden)]
 pub fn __reset_block_attrs_for_test() {
@@ -136,7 +141,7 @@ pub struct BlockFile {
     /// Low-9-bit POSIX permission word.  Default: 0o660 (root:disk).
     pub perms: u16,
     /// Linux device number (`st_rdev`). Registry-backed disks use block
-    /// extended major 259 and a stable enumeration minor.
+    /// extended major 259 and the minor they were registered with.
     pub rdev: u64,
     /// Block-registry name (e.g. `"sata0"`, `"vblk0p2"`), the key under which
     /// chown/chmod persist in `BLOCK_NODE_ATTRS`. `None` for directly-
@@ -156,6 +161,60 @@ impl core::fmt::Debug for BlockFile {
     }
 }
 
+/// The ioctl caller's memory, for the blk-crypto ioctls.
+struct CryptoUser<'a>(&'a dyn IoctlContext);
+
+impl narf_block::blk_crypto::ioctl::UserMemory for CryptoUser<'_> {
+    fn read(
+        &self,
+        address: u64,
+        destination: &mut [u8],
+    ) -> Result<(), narf_block::blk_crypto::BlkCryptoError> {
+        self.0
+            .read(address, destination)
+            .map_err(|_| narf_block::blk_crypto::BlkCryptoError::Fault)
+    }
+    fn write(
+        &self,
+        address: u64,
+        source: &[u8],
+    ) -> Result<(), narf_block::blk_crypto::BlkCryptoError> {
+        self.0
+            .write(address, source)
+            .map_err(|_| narf_block::blk_crypto::BlkCryptoError::Fault)
+    }
+}
+
+/// A blk-crypto error as the ioctl returns it: an [`FsError`] where one
+/// maps to the errno, else the raw negative errno in the `Ok` value.
+fn blk_crypto_errno(error: narf_block::blk_crypto::BlkCryptoError) -> Result<u64, FsError> {
+    use narf_block::blk_crypto::BlkCryptoError as E;
+    Err(match error {
+        E::InvalidArgument => FsError::InvalidData,
+        E::NotSupported => FsError::OperationNotSupported,
+        E::Busy => FsError::Busy,
+        E::Overflow => FsError::Overflow,
+        E::Fault => FsError::BadAddress,
+        E::BadMessage => FsError::BadChecksum,
+        E::Io => FsError::Io(BlockError::IOError),
+        E::NoPackage => return Ok((-i64::from(error.errno())) as u64),
+    })
+}
+
+/// `BLKRRPART`, `_IO(0x12, 95)`.
+pub(crate) const BLKRRPART: u32 = 0x125f;
+/// `BLKPG`, `_IO(0x12, 105)`.
+const BLKPG: u32 = 0x1269;
+
+fn map_partition(error: partition::PartitionError) -> FsError {
+    match error {
+        partition::PartitionError::NoDevice => FsError::NoDeviceAddress,
+        partition::PartitionError::Invalid => FsError::InvalidData,
+        partition::PartitionError::Busy => FsError::Busy,
+        partition::PartitionError::Protected => FsError::OperationNotPermitted,
+    }
+}
+
 impl BlockFile {
     /// Construct from a registered block device.
     pub fn from_dev(dev: Arc<dyn BlockDeviceSync>) -> Self {
@@ -172,10 +231,26 @@ impl BlockFile {
         }
     }
 
+    /// Logical block size. A registered device is asked each time: a mapped
+    /// device takes on its table's block size and length while it is open.
+    #[inline]
+    fn logical_block_size(&self) -> u32 {
+        if self.name.is_some() {
+            self.dev.lba_size()
+        } else {
+            self.block_size
+        }
+    }
+
     /// Total byte capacity.
     #[inline]
     fn byte_capacity(&self) -> u64 {
-        self.lba_count.saturating_mul(self.block_size as u64)
+        let blocks = if self.name.is_some() {
+            self.dev.capacity()
+        } else {
+            self.lba_count
+        };
+        blocks.saturating_mul(u64::from(self.logical_block_size()))
     }
 
     /// Handle the standard block-device size/geometry ioctls that
@@ -194,6 +269,10 @@ impl BlockFile {
         const BLKBSZGET: u32 = 0x8008_1270; // encoded size_t, but returns int soft block size
         const BLKGETSIZE64: u32 = 0x8008_1272; // _IOR(0x12,114,size_t) -> u64 byte capacity
         const BLKPBSZGET: u32 = 0x127B; // _IO(0x12,123) -> int, physical block size
+        const BLKDISCARD: u32 = 0x1277; // _IO(0x12,119), arg -> u64 range[2]
+        const BLKSECDISCARD: u32 = 0x127D; // _IO(0x12,125), arg -> u64 range[2]
+        const BLKZEROOUT: u32 = 0x127F; // _IO(0x12,127), arg -> u64 range[2]
+        const HDIO_GETGEO: u32 = 0x0301; // include/uapi/linux/hdreg.h, struct hd_geometry
 
         let capacity = self.byte_capacity();
         match cmd {
@@ -214,21 +293,82 @@ impl BlockFile {
             }
             BLKSSZGET => {
                 // Logical sector size, written as a C `int` (4 bytes).
-                ctx.write(arg, &self.block_size.to_le_bytes())?;
+                ctx.write(arg, &self.logical_block_size().to_le_bytes())?;
                 Ok(0)
             }
             BLKPBSZGET => {
                 // Physical block size. We don't track a separate physical
                 // size, so report the logical size (correct for 512n/4Kn;
                 // conservative for 512e).
-                ctx.write(arg, &self.block_size.to_le_bytes())?;
+                ctx.write(arg, &self.logical_block_size().to_le_bytes())?;
                 Ok(0)
             }
             BLKBSZGET => {
                 // Linux's historical command encodes sizeof(size_t), but
                 // blkdev_ioctl uses put_int. Writing eight bytes corrupts
                 // callers such as libblkid that pass a four-byte int.
-                ctx.write(arg, &self.block_size.to_le_bytes())?;
+                ctx.write(arg, &self.logical_block_size().to_le_bytes())?;
+                Ok(0)
+            }
+            BLKDISCARD | BLKSECDISCARD | BLKZEROOUT => {
+                // The argument points at a `u64 range[2]`: byte
+                // offset and byte length (Linux `blkdev_ioctl`'s
+                // discard/zeroout arms).
+                let mut raw = [0u8; 16];
+                ctx.read(arg, &mut raw)?;
+                let start = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                let len = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+                let bs = u64::from(self.logical_block_size().max(1));
+                if start % bs != 0
+                    || len % bs != 0
+                    || start.checked_add(len).is_none_or(|end| end > capacity)
+                {
+                    return Err(FsError::InvalidData);
+                }
+                // An active swap area holds its device exclusively. Linux only
+                // fails to claim it here and goes on (`truncate_bdev_range`),
+                // which would destroy what is swapped out.
+                if crate::swapfile::is_active(self) {
+                    return Err(FsError::Busy);
+                }
+                if cmd == BLKZEROOUT {
+                    // Write zeroes over the range in bounded chunks.
+                    let zeroes = alloc::vec![0u8; 64 * 1024];
+                    let mut done = 0u64;
+                    while done < len {
+                        let take = (len - done).min(zeroes.len() as u64) as usize;
+                        self.write_sync(start + done, &zeroes[..take])?;
+                        done += take as u64;
+                    }
+                    return Ok(0);
+                }
+                if cmd == BLKSECDISCARD {
+                    // No device here guarantees secure erase;
+                    // refusing beats claiming it happened.
+                    return Err(FsError::OperationNotSupported);
+                }
+                if !self.dev.supports_trim() {
+                    return Err(FsError::OperationNotSupported);
+                }
+                self.dev
+                    .trim(self.start_lba + start / bs, len / bs)
+                    .map_err(Self::map_io)?;
+                Ok(0)
+            }
+            BLKRRPART | BLKPG => self.partition_ioctl(cmd, arg, ctx),
+            HDIO_GETGEO => {
+                // `dm_blk_getgeo`; no other device here reports a geometry.
+                let geometry = self
+                    .name
+                    .as_deref()
+                    .and_then(crate::device_mapper::geometry)
+                    .ok_or(FsError::NotATty)?;
+                let mut raw = [0u8; 16];
+                raw[0] = geometry.heads;
+                raw[1] = geometry.sectors;
+                raw[2..4].copy_from_slice(&geometry.cylinders.to_le_bytes());
+                raw[8..].copy_from_slice(&geometry.start.to_le_bytes());
+                ctx.write(arg, &raw)?;
                 Ok(0)
             }
             BLKFLSBUF => {
@@ -236,8 +376,101 @@ impl BlockFile {
                 // synchronous straight to the driver. Succeed as a no-op.
                 Ok(0)
             }
-            _ => Err(FsError::Unsupported),
+            _ => {
+                // `BLKCRYPTO{IMPORT,GENERATE,PREPARE}KEY` (blk_crypto_ioctl);
+                // a partition reaches its disk's profile.
+                let profile = self.dev.crypto_profile();
+                let user = CryptoUser(ctx);
+                match narf_block::blk_crypto::ioctl::ioctl(profile.as_deref(), cmd, arg, &user) {
+                    Some(result) => result.map(|()| 0).or_else(blk_crypto_errno),
+                    None => Err(FsError::Unsupported),
+                }
+            }
         }
+    }
+
+    /// `BLKRRPART` and `BLKPG` (`blkpg_do_ioctl`, `disk_scan_partitions`):
+    /// read the disk's partition table again, or add, remove or resize one
+    /// partition without looking at the table.
+    fn partition_ioctl(&self, cmd: u32, arg: u64, ctx: &dyn IoctlContext) -> Result<u64, FsError> {
+        const CAP_SYS_ADMIN: u32 = 21;
+        // `struct blkpg_ioctl_arg`: op, flags, datalen, data.
+        const ARG_DATA: usize = 16;
+        const ADD: u32 = 1;
+        const DELETE: u32 = 2;
+        const RESIZE: u32 = 3;
+
+        let disk = self.name.as_deref().ok_or(FsError::NotATty)?;
+        let mut request = [0u8; ARG_DATA + 8];
+        if cmd == BLKPG {
+            ctx.read(arg, &mut request)?;
+        }
+        if !crate::caller_capable(CAP_SYS_ADMIN) {
+            return Err(FsError::PermissionDenied);
+        }
+        // `struct blkpg_partition`: start, length, number and two unused
+        // names, padded to 152 bytes.
+        let mut partition = [0u8; 152];
+        if cmd == BLKPG {
+            let data = u64::from_le_bytes(request[ARG_DATA..].try_into().unwrap());
+            ctx.read(data, &mut partition)?;
+        }
+        let registered = narf_block::block_devices()
+            .into_iter()
+            .find(|entry| entry.name == disk)
+            // Another disk may have the name by now.
+            .filter(|entry| Arc::ptr_eq(&entry.dev, &self.dev))
+            .ok_or(FsError::NoDeviceAddress)?;
+        if registered.partno.is_some() {
+            return Err(FsError::InvalidData);
+        }
+        // `GENHD_FL_NO_PART`: a mapped device has no partitions of its own, and
+        // neither has a zram disk.
+        let takes_partitions = crate::device_mapper::device_number(disk).is_none()
+            && crate::devfs_zram::device_number(disk).is_none();
+        let nodes = crate::sysfs::partition_nodes(disk);
+        if cmd == BLKRRPART {
+            if !takes_partitions {
+                return Err(FsError::InvalidData);
+            }
+            let (change, error) = partition::rescan(&registered).map_err(map_partition)?;
+            crate::sysfs::partitions_changed(disk, &nodes, &change);
+            return error.map_or(Ok(0), |_| Err(FsError::Io(BlockError::IOError)));
+        }
+
+        let field = |at: usize| i64::from_le_bytes(partition[at..at + 8].try_into().unwrap());
+        let number = i32::from_le_bytes(partition[16..20].try_into().unwrap());
+        let number = u32::try_from(number)
+            .ok()
+            .filter(|n| *n != 0)
+            .ok_or(FsError::InvalidData)?;
+        let op = u32::from_le_bytes(request[..4].try_into().unwrap());
+        if op == DELETE {
+            let change = partition::delete_partition(&registered, number).map_err(map_partition)?;
+            crate::sysfs::partitions_changed(disk, &nodes, &change);
+            return Ok(0);
+        }
+        let (start, length) = (field(0), field(8));
+        if start < 0 || length <= 0 || start.checked_add(length).is_none() {
+            return Err(FsError::InvalidData);
+        }
+        let (start, length) = (start as u64, length as u64);
+        let block = u64::from(self.logical_block_size().max(1));
+        if start % block != 0 || length % block != 0 {
+            return Err(FsError::InvalidData);
+        }
+        let (start, blocks) = (start / block, length / block);
+        match op {
+            ADD if takes_partitions => {
+                let change = partition::add_partition(&registered, number, start, blocks)
+                    .map_err(map_partition)?;
+                crate::sysfs::partitions_changed(disk, &nodes, &change);
+            }
+            RESIZE => partition::resize_partition(&registered, number, start, blocks)
+                .map_err(map_partition)?,
+            _ => return Err(FsError::InvalidData),
+        }
+        Ok(0)
     }
 
     /// Map `BlockIoError` → `FsError`.
@@ -271,7 +504,7 @@ impl BlockFile {
     /// returns the short count read so far (Linux `blkdev_read_iter`); a
     /// failure on the first chunk is the error.
     fn read_sync(&self, offset: u64, dst: &mut [u8]) -> Result<usize, FsError> {
-        let bs = self.block_size as u64;
+        let bs = self.logical_block_size() as u64;
         let capacity = self.byte_capacity();
 
         if offset >= capacity {
@@ -284,7 +517,7 @@ impl BlockFile {
         if len == 0 {
             return Ok(0);
         }
-        let max_lbas = Self::max_chunk_lbas(self.block_size);
+        let max_lbas = Self::max_chunk_lbas(self.logical_block_size());
         let mut done = 0usize;
         while done < len {
             let pos = offset + done as u64;
@@ -326,7 +559,11 @@ impl BlockFile {
         if src.is_empty() {
             return Ok(0);
         }
-        let bs = self.block_size as u64;
+        // For whoever comes past the VFS's own check (`blkdev_write_iter`).
+        if crate::swapfile::is_active(self) {
+            return Err(FsError::Busy);
+        }
+        let bs = self.logical_block_size() as u64;
         let capacity = self.byte_capacity();
 
         if offset >= capacity {
@@ -335,7 +572,7 @@ impl BlockFile {
         // Clamp write length to device capacity.
         let avail = (capacity - offset) as usize;
         let len = src.len().min(avail);
-        let max_lbas = Self::max_chunk_lbas(self.block_size);
+        let max_lbas = Self::max_chunk_lbas(self.logical_block_size());
         let mut done = 0usize;
         while done < len {
             let pos = offset + done as u64;
@@ -387,7 +624,7 @@ impl FileOps for BlockFile {
 
     fn stat(&self) -> Stat {
         let size = self.byte_capacity();
-        let bs = self.block_size as u64;
+        let bs = self.logical_block_size() as u64;
         let blocks = size.div_ceil(bs);
         // A persisted chmod (udev coldplug) overrides the default 0o660.
         let perms = self
@@ -447,6 +684,11 @@ impl FileOps for BlockFile {
         self.rdev
     }
 
+    fn swap_device(&self) -> Option<Arc<dyn BlockDeviceSync>> {
+        // A node may show a window of its device only.
+        (self.start_lba == 0 && self.lba_count == self.dev.capacity()).then(|| self.dev.clone())
+    }
+
     fn ino(&self) -> u64 {
         0xd002_0000_0000_0000 | self.rdev.wrapping_add(1)
     }
@@ -464,12 +706,37 @@ impl FileOps for BlockFile {
         arg: u64,
         context: &'a dyn IoctlContext,
     ) -> FsFuture<'a, u64> {
+        // NVMe namespace ioctls ('N' magic, Linux `nvme_ns_ioctl`)
+        // on the whole-namespace block fd; partitions have no
+        // handler registered and fall through to Unsupported.
+        if (cmd >> 8) & 0xff == 0x4e {
+            if let Some(name) = self.name.as_deref() {
+                if let Some(fut) = crate::devfs::nvme_ns_ioctl(name, cmd, arg, context) {
+                    return fut;
+                }
+            }
+        }
+        if let Some(name) = self.name.as_deref() {
+            if let Some(answer) = crate::scsi_ioctl::block_ioctl(name, cmd, arg, context) {
+                let result = Ok(crate::scsi_generic::errno_answer(answer));
+                return Box::pin(async move { result });
+            }
+        }
         let result = self.blk_ioctl(cmd, arg, context);
         Box::pin(async move { result })
     }
 }
 
 // ── lookup helper ─────────────────────────────────────────────────────
+
+/// `(major, minor)` of the registered block device `name`, whose registry minor
+/// is `minor`. Every place that shows a device number asks here.
+pub(crate) fn device_number(name: &str, minor: u32) -> (u32, u32) {
+    crate::device_mapper::device_number(name)
+        .or_else(|| crate::devfs_loop::device_number(name))
+        .or_else(|| crate::devfs_zram::device_number(name))
+        .unwrap_or((BLOCK_EXT_MAJOR, minor))
+}
 
 /// Attempt to resolve `name` as a registered block device, returning
 /// a `BlockFile` if found.
@@ -478,8 +745,7 @@ impl FileOps for BlockFile {
 pub fn lookup_block_file(name: &str) -> Option<Arc<dyn FileOps>> {
     narf_block::find_block_device_indexed(name).map(|(minor, dev)| {
         let mut file = BlockFile::from_dev(dev);
-        let (major, minor) =
-            crate::device_mapper::device_number(name).unwrap_or((BLOCK_EXT_MAJOR, minor as u32));
+        let (major, minor) = device_number(name, minor);
         file.rdev = crate::devfs::linux_makedev(major, minor);
         // Carry the registry name so chown/chmod persist across lookups.
         file.name = Some(String::from(name));
@@ -651,7 +917,7 @@ impl DirOps for DevDiskByLabel {
         if let Some(file) = crate::devfs::dynamic_lookup_file(&BY_LABEL_LINKS, name) {
             return Some(file);
         }
-        narf_block::block_devices()
+        crate::root_mount::built_in_first()
             .into_iter()
             .find(|r| {
                 r.partition
@@ -744,7 +1010,7 @@ impl DirOps for DevDiskByUuid {
         if let Some(file) = crate::devfs::dynamic_lookup_file(&BY_UUID_LINKS, name) {
             return Some(file);
         }
-        narf_block::block_devices()
+        crate::root_mount::built_in_first()
             .into_iter()
             .find(|r| {
                 r.partition
@@ -833,7 +1099,7 @@ impl DirOps for DevDiskByPartUuid {
         if let Some(file) = crate::devfs::dynamic_lookup_file(&BY_PARTUUID_LINKS, name) {
             return Some(file);
         }
-        narf_block::block_devices()
+        crate::root_mount::built_in_first()
             .into_iter()
             .find(|r| {
                 r.partition
@@ -1170,3 +1436,117 @@ fn smoke_block_ioctl_sizes() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/devfs", smoke_block_ioctl_sizes);
+
+/// A disk in front of the blk-crypto model engine (block/src/blk_crypto/model.rs).
+#[derive(Debug)]
+struct WrappedKeyBlk(Arc<narf_block::blk_crypto::CryptoProfile>);
+
+impl BlockDeviceSync for WrappedKeyBlk {
+    fn lba_size(&self) -> u32 {
+        512
+    }
+    fn capacity(&self) -> u64 {
+        64
+    }
+    fn read(
+        &self,
+        _lba: u64,
+        _n: u16,
+        _out: &mut [u8],
+    ) -> Result<(), narf_block::registry::BlockIoError> {
+        Ok(())
+    }
+    fn write(
+        &self,
+        _lba: u64,
+        _n: u16,
+        _data: &[u8],
+    ) -> Result<(), narf_block::registry::BlockIoError> {
+        Ok(())
+    }
+    fn crypto_profile(&self) -> Option<Arc<narf_block::blk_crypto::CryptoProfile>> {
+        Some(self.0.clone())
+    }
+}
+
+/// "User" memory: a byte window at [`USER_BASE`].
+struct UserMem(IrqSafeSpinLock<Vec<u8>>);
+const USER_BASE: u64 = 0x4000;
+
+impl IoctlContext for UserMem {
+    fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        let off = address.checked_sub(USER_BASE).ok_or(FsError::BadAddress)? as usize;
+        let m = self.0.lock();
+        let src = m
+            .get(off..off + destination.len())
+            .ok_or(FsError::BadAddress)?;
+        destination.copy_from_slice(src);
+        Ok(())
+    }
+    fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        let off = address.checked_sub(USER_BASE).ok_or(FsError::BadAddress)? as usize;
+        let mut m = self.0.lock();
+        let dst = m
+            .get_mut(off..off + source.len())
+            .ok_or(FsError::BadAddress)?;
+        dst.copy_from_slice(source);
+        Ok(())
+    }
+    fn nonblocking(&self) -> bool {
+        false
+    }
+}
+
+/// `BLKCRYPTOIMPORTKEY` / `BLKCRYPTOPREPAREKEY` on a block device file
+/// (block/ioctl.c → blk_crypto_ioctl): a disk with a wrapped-key profile
+/// wraps and prepares keys, a disk without one is `EOPNOTSUPP`, and a bad
+/// user pointer is `EFAULT`.
+fn smoke_block_ioctl_blk_crypto_keys() -> TestResult {
+    use narf_block::blk_crypto::ioctl::{BLKCRYPTOIMPORTKEY, BLKCRYPTOPREPAREKEY};
+    use narf_block::blk_crypto::model::{ModelCaps, ModelEngine};
+    let caps = ModelCaps::default();
+    let Ok(engine) = ModelEngine::new(caps.num_slots) else {
+        return TestResult::Fail("model engine");
+    };
+    let profile = narf_block::blk_crypto::CryptoProfile::new(engine, caps.num_slots, caps.caps);
+    let file = BlockFile::from_dev(Arc::new(WrappedKeyBlk(profile)));
+    let mem = UserMem(IrqSafeSpinLock::new(alloc::vec![0; 1024]));
+    let set = |words: &[u64]| {
+        let mut m = mem.0.lock();
+        m[..64].fill(0);
+        for (i, w) in words.iter().enumerate() {
+            m[i * 8..i * 8 + 8].copy_from_slice(&w.to_ne_bytes());
+        }
+    };
+    let word = |i: usize| {
+        let m = mem.0.lock();
+        u64::from_ne_bytes(m[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]))
+    };
+    mem.0.lock()[256..288].copy_from_slice(&[0x42; 32]);
+    set(&[USER_BASE + 256, 32, USER_BASE + 512, 128]);
+    if poll_ready(file.ioctl_user(BLKCRYPTOIMPORTKEY, USER_BASE, &mem)) != Some(Ok(0)) {
+        return TestResult::Fail("BLKCRYPTOIMPORTKEY failed");
+    }
+    let lt_len = word(3);
+    set(&[USER_BASE + 512, lt_len, USER_BASE + 768, 128]);
+    if poll_ready(file.ioctl_user(BLKCRYPTOPREPAREKEY, USER_BASE, &mem)) != Some(Ok(0))
+        || word(3) == 0
+    {
+        return TestResult::Fail("BLKCRYPTOPREPAREKEY failed");
+    }
+    set(&[USER_BASE + 512, lt_len, 0x10, 128]);
+    if poll_ready(file.ioctl_user(BLKCRYPTOPREPAREKEY, USER_BASE, &mem))
+        != Some(Err(FsError::BadAddress))
+    {
+        return TestResult::Fail("a bad output pointer was not EFAULT");
+    }
+    let plain = BlockFile::from_dev(Arc::new(MockBlk));
+    set(&[USER_BASE + 256, 32, USER_BASE + 512, 128]);
+    if poll_ready(plain.ioctl_user(BLKCRYPTOIMPORTKEY, USER_BASE, &mem))
+        != Some(Err(FsError::OperationNotSupported))
+    {
+        return TestResult::Fail("a disk without a profile was not EOPNOTSUPP");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/devfs", smoke_block_ioctl_blk_crypto_keys);

@@ -19,8 +19,14 @@ impl DrmFence for Completion {
     fn wait(&self, timeout_ms: u64) -> bool {
         let deadline =
             narf_time::monotonic_ns().saturating_add(timeout_ms.saturating_mul(1_000_000));
+        // Iteration ceiling (#963): synchronous wait sleeping
+        // 100 us per iteration; only fires if the clock does
+        // not advance as modelled.
+        let ceiling = crate::fixture_deadline::ceiling_for_ms(timeout_ms, 100);
+        let mut iterations = 0u64;
         while !self.is_signalled() {
-            if narf_time::monotonic_ns() >= deadline {
+            iterations += 1;
+            if iterations >= ceiling || narf_time::monotonic_ns() >= deadline {
                 return false;
             }
             narf_scheduler::block_on_spin(narf_time::SleepUntil::new(
@@ -232,14 +238,19 @@ impl Engine {
 #[derive(Debug)]
 struct Clearer(Arc<Engine>);
 impl crate::amdgpu_gem::VramClear for Clearer {
-    fn clear(&self, address: u64, bytes: u64) -> Result<Arc<dyn DrmFence>, FsError> {
+    fn clear(
+        &self,
+        address: u64,
+        bytes: u64,
+        held: Arc<dyn Send + Sync>,
+    ) -> Result<Arc<dyn DrmFence>, FsError> {
         self.0.enqueue(
             KernelOp::Fill {
                 dst: address,
                 bytes,
                 value: 0,
             },
-            None,
+            Some(held),
             None,
         )
     }

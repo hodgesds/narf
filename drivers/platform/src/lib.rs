@@ -92,6 +92,7 @@ pub mod ec_hotkeys;
 #[cfg(target_arch = "x86_64")]
 pub mod edac;
 pub mod fan;
+pub mod gpio_dt;
 /// Alder Lake GNA / Shared SRAM / eSPI — identified, bind refused
 /// until a real driver exists (#3828 census slice A).
 #[cfg(target_arch = "x86_64")]
@@ -137,6 +138,8 @@ pub mod mei_hdcp;
 #[cfg(target_arch = "x86_64")]
 #[doc(hidden)]
 pub mod mei_model;
+/// PCC channels and the PCC OpRegion handler.
+pub mod pcc;
 /// Power-service composition: wires lid/button events, snapshot
 /// providers, and the action executor into `narf_power::service`.
 #[cfg(target_arch = "x86_64")]
@@ -144,6 +147,17 @@ pub mod power_service;
 /// Intel DTT — Dynamic Tuning Technology processor thermal device.
 #[cfg(target_arch = "x86_64")]
 pub mod proc_thermal;
+/// QEMU's pvpanic device: the kernel's last word to the hypervisor.
+pub mod pvpanic;
+/// Regulator framework (#1053): the top-level `narf-regulator`
+/// crate, sibling to `narf-clk`, re-exported here where the
+/// framework core first landed.
+pub use narf_regulator as regulator;
+/// I2C adapter for the regulator framework's PMIC `RegBus` seam.
+pub mod regulator_i2c;
+pub mod regulator_pmic;
+pub mod regulator_sequence;
+pub mod regulator_supply;
 /// The PC CMOS RTC's alarm, `rtc0`'s hardware (rtc-cmos).
 #[cfg(target_arch = "x86_64")]
 pub mod rtc_cmos;
@@ -155,6 +169,12 @@ pub mod rtc_pl031;
 /// service it feeds is x86_64-gated too.
 #[cfg(target_arch = "x86_64")]
 pub mod sbs;
+/// SCMI mailbox transport + clock/voltage providers
+/// (`arm,scmi`, #1051): SMT shared-memory channel execution,
+/// DT discovery, and providers registered into the clock
+/// and regulator frameworks, gated on base-protocol
+/// discovery.
+pub mod scmi;
 pub mod smbus;
 pub mod thermal;
 pub mod thermal_pm;
@@ -162,6 +182,9 @@ pub mod tpm;
 /// Attestation composition (#945): AK provisioning + guarded
 /// quote production over the registered TPM device.
 pub mod tpm_attestation;
+pub mod tpm_slot_conversation;
+pub mod vendor_hwmon;
+pub mod watchdog_dt;
 /// Vendor WMI hotkey dispatch — Dell, HP, and Lenovo laptop Fn-key
 /// events delivered through ACPI WMI event GUIDs.
 /// Must init after `narf-aml` WMI GUID enumeration (Stage::Subsys,
@@ -275,6 +298,7 @@ pub fn register_initcalls() {
         tpm::try_init_default();
         InitResult::Ok
     });
+    pvpanic::register_initcalls();
     // `pmc_core_probe` (Intel TGL/ADL/RPL): PWRMBASE and `pmc_core/`.
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Device, "intel-pmc-core", || {
@@ -354,6 +378,12 @@ pub fn register_initcalls() {
     // bcm2835-mbox: claim the VideoCore mailbox node on DT
     // boards (Pi 4); binds nothing where the node is absent.
     bcm2835_mbox::register_dt_driver();
+    // arm-scmi: claim the SCMI firmware node on DT boards;
+    // binds nothing where absent, and defers until a mailbox
+    // controller registers its doorbell. Registered here so
+    // its clock/regulator providers exist before consumers
+    // resolve them in the Stage::Device walk.
+    scmi::register_dt_driver();
     // bcm2835-cprman: claim the CPRMAN clock controller node
     // on DT boards (Pi 4); binds nothing where absent. The
     // node sits ahead of its consumers in the tree, so the
@@ -365,6 +395,7 @@ pub fn register_initcalls() {
     // node sits ahead of its consumers (mini-UART,
     // SPI1/SPI2) in the tree, so their clock resolutions
     // find the provider registered.
+    #[cfg(not(feature = "bcm2835-aux-clk-module-only"))]
     bcm2835_aux_clk::register_dt_driver();
     // bcm2835-dma: claim the DMA engine node on DT boards
     // (Pi 4); binds nothing where absent. Consumers claim
@@ -374,7 +405,9 @@ pub fn register_initcalls() {
     // nodes on DT boards (Pi 4); bind nothing where absent
     // or disabled. Their clocks resolve through the CPRMAN
     // provider registered above.
+    #[cfg(not(feature = "bcm2835-i2s-module-only"))]
     bcm2835_i2s::register_dt_driver();
+    #[cfg(not(feature = "bcm2835-pwm-module-only"))]
     bcm2835_pwm::register_dt_driver();
     narf_init::register(Stage::Subsys, "acpi-battery", || {
         battery::init();
@@ -432,7 +465,7 @@ pub fn register_initcalls() {
     // KEY_POWER / KEY_SLEEP into the input core, additive to the
     // acpi-lid / acpi-buttons power-service wiring above. Lazy: a
     // machine with none of PNP0C0D/C/E subscribes to nothing.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(feature = "acpi-input-module-only")))]
     narf_init::register(Stage::Subsys, "acpi-input", || {
         narf_drivers_platform_acpi_input::builtin::register();
         InitResult::Ok
@@ -492,6 +525,10 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "amd-asf", || {
         amd_asf::init();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Subsys, "acpi-pcc", || {
+        pcc::init();
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "ipmi", || {

@@ -1479,10 +1479,11 @@ kernel_test_in!("abi", smoke_abi_request_inflight_cancel_miss_returns_false);
 // Fixtures are built from the specification, not the implementation:
 // presented slots carry the task-local position in `index` with the
 // cap's own generation/rights/type_tag (capabilities/ §8 step 2);
-// the bootstrap installs land at deterministic positions 0, 1
-// because the test body installs them in that order before any
-// task runs. No fixture reads a value back out of the table it is
-// testing and feeds it in as the expectation.
+// spawn populates the six-cap bootstrap set at slots 0..6, so
+// the test body's installs land at deterministic positions 6, 7
+// because it installs them in that order before any task runs.
+// No fixture reads a value back out of the table it is testing
+// and feeds it in as the expectation.
 
 #[cfg(feature = "native-ring")]
 fn smoke_abi_dispatch_validates_caps_against_owner_table() -> TestResult {
@@ -1505,17 +1506,18 @@ fn smoke_abi_dispatch_validates_caps_against_owner_table() -> TestResult {
     let (mut sq_tx, sq_rx) = submission_channel::<4>();
     let (cq_tx, mut cq_rx) = completion_channel::<4>();
 
-    // Bootstrap the caps in the test body: positions are
-    // deterministic (grant -> 0, read -> 1) because installs happen
-    // in this order before any task runs.
+    // Bootstrap the caps in the test body: spawn already populated
+    // slots 0..6, so positions are deterministic (grant -> 6,
+    // read -> 7) because installs happen in this order before any
+    // task runs.
     let grant: Cap<TestObj, Grant> = Cap::bootstrap();
     let read: Cap<TestObj, Read> = grant.derive().unwrap();
     let g = grant.slot();
     let r = read.slot();
-    let grant_presented = CapSlot::new(g.generation, 0, g.rights, g.type_tag);
-    let read_presented = CapSlot::new(r.generation, 1, r.rights, r.type_tag);
-    let forged = CapSlot::new(g.generation, 0, g.rights, CapKind::Domain as u32);
-    let empty_pos = CapSlot::new(g.generation, 5, g.rights, g.type_tag);
+    let grant_presented = CapSlot::new(g.generation, 6, g.rights, g.type_tag);
+    let read_presented = CapSlot::new(r.generation, 7, r.rights, r.type_tag);
+    let forged = CapSlot::new(g.generation, 6, g.rights, CapKind::Domain as u32);
+    let empty_pos = CapSlot::new(g.generation, 9, g.rights, g.type_tag);
 
     let owner = spawn_owner(async move {
         // 1. Own valid cap.
@@ -1553,7 +1555,7 @@ fn smoke_abi_dispatch_validates_caps_against_owner_table() -> TestResult {
             OUTCOME.store(5, Ordering::Relaxed);
             return;
         }
-        // 5. A second, different cap from the same table (read at 1).
+        // 5. A second, different cap from the same table (read at 7).
         let mut s5 = Submission::noop(Tag::new(0xC005));
         s5.caps[0] = read_presented;
         sq_tx.send(s5).await.unwrap();
@@ -1619,7 +1621,7 @@ fn smoke_abi_dispatch_cross_task_caps_fail() -> TestResult {
     let grant_a: Cap<TestObj, Grant> = Cap::bootstrap();
     let read_a: Cap<TestObj, Read> = grant_a.derive().unwrap();
     let ga = grant_a.slot();
-    let a_presented = CapSlot::new(ga.generation, 0, ga.rights, ga.type_tag);
+    let a_presented = CapSlot::new(ga.generation, 6, ga.rights, ga.type_tag);
     let cap_b: Cap<OtherObj, Read> = Cap::bootstrap();
 
     // A's ring: control — A presents its own cap, expects Ok.
@@ -1645,8 +1647,9 @@ fn smoke_abi_dispatch_cross_task_caps_fail() -> TestResult {
         d.run().await;
     });
 
-    // B's ring: B presents A's bytes (position 0 in B's table holds
-    // B's Domain cap) -> Forbidden; then an empty position -> Revoked.
+    // B's ring: B presents A's bytes (position 6 in B's table holds
+    // B's Domain cap, after B's bootstrap slots 0..6) -> Forbidden;
+    // then an empty position -> Revoked.
     let (mut sq_b, sq_rx_b) = submission_channel::<4>();
     let (cq_b, mut cq_rx_b) = completion_channel::<4>();
     let id_b = spawn_owner(async move {
@@ -1659,7 +1662,7 @@ fn smoke_abi_dispatch_cross_task_caps_fail() -> TestResult {
             return;
         }
         let mut s2 = Submission::noop(Tag::new(0xB002));
-        s2.caps[0] = CapSlot::new(ga.generation, 7, ga.rights, ga.type_tag);
+        s2.caps[0] = CapSlot::new(ga.generation, 9, ga.rights, ga.type_tag);
         sq_b.send(s2).await.unwrap();
         let c2 = cq_rx_b.recv().await.unwrap();
         if c2.status != NarfStatus::CapRevoked {
@@ -1768,8 +1771,8 @@ fn smoke_abi_cap_transfer_end_to_end() -> TestResult {
     let read: Cap<TestObj, Read> = grant.derive().unwrap();
     let g = grant.slot();
     let r = read.slot();
-    let grant_presented = CapSlot::new(g.generation, 0, g.rights, g.type_tag);
-    let read_presented = CapSlot::new(r.generation, 1, r.rights, r.type_tag);
+    let grant_presented = CapSlot::new(g.generation, 6, g.rights, g.type_tag);
+    let read_presented = CapSlot::new(r.generation, 7, r.rights, r.type_tag);
 
     // Receiver first: A needs B's id for the transfer.
     let (mut sq_b, sq_rx_b) = submission_channel::<4>();

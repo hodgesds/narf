@@ -1,0 +1,37 @@
+# leds-pwm — PWM LED driver, loadable module only.
+#
+# Linux `drivers/leds/leds-pwm.c`: dimmable LEDs on PWM channels, from
+# the kernel's firmware LED table (`pwm-leds` Devicetree nodes).
+#
+#   * `builtin` (default): the descriptor parser and level maths + their
+#     smokes. Nothing is registered.
+#   * `module`: built to a relocatable `.ko` via
+#     `cargo narf build build-module --package narf-drivers-leds-pwm \
+#        --no-default-features --features module`. The only undefined
+#     symbols in the `.ko` are the C-ABI KSYMTAB exports.
+
+[package]
+name         = "narf-drivers-leds-pwm"
+description  = "PWM LED driver (leds-pwm) — loadable module only."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_leds_pwm"
+path = "src/lib.rs"
+
+[features]
+default = ["builtin"]
+builtin = ["dep:narf-kernel-test"]
+module = []
+kernel-test = ["dep:narf-kernel-test"]
+
+[dependencies]
+narf-driver-macros = { path = "../../../driver-macros" }
+narf-kernel-test = { path = "../../../verification/kernel-test", optional = true }
+
+[lints]
+workspace = true

@@ -175,6 +175,12 @@ fn smoke_controller_bringup_drives_mandatory_sequence() -> TestResult {
         0x00,
         &[0x04, 0x0C, 0x02],
     ));
+    // LE features (§7.8.3), the last bring-up read.
+    lt.enqueue_event(make_command_complete(
+        op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
+        0x00,
+        &[0; 8],
+    ));
 
     let controller = Controller::new(lt.clone());
     let cap = bootstrap_bluetooth_authority();
@@ -219,6 +225,7 @@ fn smoke_controller_bringup_drives_mandatory_sequence() -> TestResult {
         op::HCI_SET_EVENT_MASK,
         op::HCI_READ_LOCAL_NAME,
         op::HCI_READ_CLASS_OF_DEVICE,
+        op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
     ];
     if sent.len() != want.len() {
         return TestResult::Fail("wrong number of commands emitted");
@@ -4677,6 +4684,44 @@ fn smoke_btusb_quirks_identification() -> TestResult {
             return TestResult::Fail("Realtek OEM ID not routed to Realtek");
         }
     }
+    // Every Linux BTUSB_INTEL_COMBINED part the loader serves.
+    for product in [
+        0x0025, 0x0035, 0x0037, 0x0038, 0x0039, 0x0a2b, 0x0aaa, 0x07dc, 0x0a2a, 0x0aa7,
+    ] {
+        if identify(0x8087, product) != Some(Quirk::Intel) {
+            return TestResult::Fail("Intel combined part not matched");
+        }
+    }
+    // MediaTek: the OEM rows, and every MediaTek Bluetooth-class
+    // interface, except the MT76x0E row Linux runs as plain HCI.
+    for (vendor, product) in [
+        (0x13d3, 0x3633),
+        (0x0489, 0xe14e),
+        (0x13d3, 0x3627),
+        (0x2c7c, 0x7009),
+    ] {
+        if identify(vendor, product) != Some(Quirk::MediaTek) {
+            return TestResult::Fail("MediaTek OEM ID not routed to MediaTek");
+        }
+    }
+    if identify(0x0e8d, 0x7999) != Some(Quirk::MediaTek) {
+        return TestResult::Fail("vendor-wide MediaTek match missing");
+    }
+    if identify(0x0e8d, 0x763f).is_some() {
+        return TestResult::Fail("MT76x0E routed to the MediaTek loader");
+    }
+    // Apple: vendor-class Broadcom interfaces bind and run plain HCI.
+    {
+        use crate::btusb_quirks::{accepts_vendor_class, identify_interface};
+        if !accepts_vendor_class(0x05ac, 0x828d) || !accepts_vendor_class(0x05ac, 0x8213) {
+            return TestResult::Fail("Apple vendor-class interface not accepted");
+        }
+        if identify_interface(0x05ac, 0x828d, 0xFF).is_some()
+            || identify_interface(0x05ac, 0x8213, 0xE0).is_some()
+        {
+            return TestResult::Fail("Apple part routed to a firmware loader");
+        }
+    }
     // Unknown VID/PID should miss.
     if identify(0x1234, 0x5678).is_some() {
         return TestResult::Fail("unknown VID/PID spuriously matched");
@@ -5619,6 +5664,12 @@ fn seed_bringup_sequence(lt: &LoopbackTransport, bd_addr: [u8; 6]) {
         op::HCI_READ_CLASS_OF_DEVICE,
         0x00,
         &[0x04, 0x0C, 0x02],
+    ));
+    // LE features (§7.8.3), the last bring-up read.
+    lt.enqueue_event(make_command_complete(
+        op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
+        0x00,
+        &[0; 8],
     ));
 }
 

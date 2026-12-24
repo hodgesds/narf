@@ -20,12 +20,14 @@ use super::{user_leaf_flags, user_page_writable, AddressSpace, AddressSpaceError
 use crate::mmu_notifier::MmuNotifierEvent;
 use crate::{PhysAddr, VirtAddr};
 
-/// Linux `ksm_compatible`: shared, SysV and device-typed (non write-back)
-/// mappings ignore `MADV_MERGEABLE`.
+/// Linux `ksm_compatible`: shared, SysV, special (`VM_SPECIAL`: here
+/// `LOCK_EXEMPT`) and device-typed (non write-back) mappings ignore
+/// `MADV_MERGEABLE`.
 pub(crate) fn ksm_compatible(perms: RegionPerms) -> bool {
     !perms.contains(RegionPerms::SHARED)
         && !perms.contains(RegionPerms::SYSV_SHM)
         && !perms.contains(RegionPerms::EXTERNAL_REFS)
+        && !perms.contains(RegionPerms::LOCK_EXEMPT)
         && perms.memory_type() == crate::memtype::MemoryType::WriteBack
 }
 

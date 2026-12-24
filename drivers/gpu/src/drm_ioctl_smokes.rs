@@ -2699,7 +2699,7 @@ fn smoke_drm_create_dumb_basic() -> TestResult {
             TestResult::Fail("CREATE_DUMB returned Unsupported — cmd not routed")
         }
         Err(narf_filesystem::FsError::PermissionDenied) => {
-            TestResult::Fail("CREATE_DUMB rejected — should be RENDER_ALLOW or master")
+            TestResult::Fail("CREATE_DUMB rejected on a primary open")
         }
         Err(_) => TestResult::Pass, // any other error = routed + failed for non-dispatch reason
     }
@@ -2732,6 +2732,7 @@ fn smoke_drm_map_dumb_resolves_to_phys() -> TestResult {
             refcount: 1,
             dma_buf: Default::default(),
         });
+        card.grant_dumb_handle(SMOKE_MASTER_ID, handle);
         crate::drm_registry::register_drm_card_with_state(
             Arc::new(crate::drm_devfs_bridge::BochsCard::new(name)),
             card,
@@ -2757,7 +2758,8 @@ fn smoke_drm_map_dumb_resolves_to_phys() -> TestResult {
         return TestResult::Fail("MAP_DUMB returned zero offset");
     }
     // Verify dispatch_mmap resolves the offset back to the fake phys.
-    let frames = crate::drm_ioctl_bridge::dispatch_mmap(idx, req.offset, 4096);
+    let frames = crate::drm_ioctl_bridge::dispatch_mmap(idx, SMOKE_MASTER_ID, req.offset, 4096);
+    forget_made_up_dumb(idx, req.handle);
     match frames {
         Ok(v) if !v.is_empty() && v[0] == 0xDEAD_0000 => TestResult::Pass,
         Ok(v) => {
@@ -2771,7 +2773,7 @@ kernel_test_in!("drivers/gpu/drm_ioctl", smoke_drm_map_dumb_resolves_to_phys);
 
 // ── 15b. PRIME_HANDLE_TO_FD export aliases the dumb buffer frames ──────
 //
-// prime_export_fileops must find the GEM handle's dumb backing and return
+// prime_export_dumb must find the open's GEM handle's dumb backing and return
 // a FileOps whose mmap_frames aliases the SAME contiguous frames — that's
 // what lets Mesa GBM's gbm_bo_get_fd hand kwin a CPU-mmap-able QPainter
 // swapchain buffer. Regression: PRIME_HANDLE_TO_FD used to ENOTTY, so
@@ -2794,6 +2796,7 @@ fn smoke_drm_prime_export_aliases_dumb_frames() -> TestResult {
             refcount: 1,
             dma_buf: Default::default(),
         });
+        card.grant_dumb_handle(SMOKE_MASTER_ID, handle);
         crate::drm_registry::register_drm_card_with_state(
             Arc::new(crate::drm_devfs_bridge::BochsCard::new(name)),
             card,
@@ -2801,12 +2804,12 @@ fn smoke_drm_prime_export_aliases_dumb_frames() -> TestResult {
     };
 
     // Unknown handle → None (the ioctl maps this to ENOENT).
-    if crate::drm_devfs_bridge::prime_export_fileops(idx, 999).is_some() {
+    if crate::drm_devfs_bridge::prime_export_dumb(idx, SMOKE_MASTER_ID, 999).is_some() {
         return TestResult::Fail("PRIME export returned a file for a bogus handle");
     }
 
     // First GemTable::alloc yields handle 1.
-    let dmabuf = match crate::drm_devfs_bridge::prime_export_fileops(idx, 1) {
+    let dmabuf = match crate::drm_devfs_bridge::prime_export_dumb(idx, SMOKE_MASTER_ID, 1) {
         Some(f) => f,
         None => return TestResult::Fail("PRIME export returned None for a live handle"),
     };
@@ -2815,6 +2818,25 @@ fn smoke_drm_prime_export_aliases_dumb_frames() -> TestResult {
         Ok(v) if v == alloc::vec![0xCAFE_0000u64, 0xCAFE_0000u64 + 4096] => {}
         Ok(_) => return TestResult::Fail("PRIME dma-buf mmap_frames returned wrong frames"),
         Err(_) => return TestResult::Fail("PRIME dma-buf mmap_frames errored"),
+    }
+    // So must the last page alone; a range that does not lie wholly inside
+    // the buffer, computed without wrapping, maps nothing.
+    if dmabuf.mmap_frames(4096, 4096) != Ok(alloc::vec![0xCAFE_0000u64 + 4096]) {
+        return TestResult::Fail("PRIME dma-buf mmap_frames of the second page");
+    }
+    const LAST_PAGE: u64 = u64::MAX & !0xfff;
+    for (offset, len) in [
+        (4096, 2 * 4096),
+        (2 * 4096, 4096),
+        (100, 4096),
+        (LAST_PAGE, 4096),
+        (LAST_PAGE, 2 * 4096),
+        (LAST_PAGE - 4096, 2 * 4096),
+        (1 << 63, 4096),
+    ] {
+        if dmabuf.mmap_frames(offset, len) != Err(FsError::InvalidData) {
+            return TestResult::Fail("PRIME dma-buf mapped a range outside its buffer");
+        }
     }
     // PRIME export owns one backing reference while the fd is live.
     let refs_while_exported = {
@@ -2840,6 +2862,7 @@ fn smoke_drm_prime_export_aliases_dumb_frames() -> TestResult {
     if refs_after_close != Some(1) {
         return TestResult::Fail("closing PRIME dma-buf did not release its backing reference");
     }
+    forget_made_up_dumb(idx, 1);
     TestResult::Pass
 }
 kernel_test_in!(
@@ -2879,56 +2902,353 @@ kernel_test_in!(
 // ── 15bb. A primary-node mmap pins its dumb backing ──────────────────
 
 fn smoke_drm_primary_mmap_pins_dumb_backing() -> TestResult {
-    use crate::drm::card::DumbBacking;
+    let idx = register_test_card_unmastered();
+    let result = (|| {
+        let (Some(file), Some(other)) = (
+            crate::drm_devfs_bridge::DriCardFile::new(idx),
+            crate::drm_devfs_bridge::DriCardFile::new(idx),
+        ) else {
+            return TestResult::Fail("failed to open registered DRM card");
+        };
+        let Ok(handle) = create_dumb_page(&file) else {
+            return TestResult::Fail("CREATE_DUMB");
+        };
+        let Ok(offset) = map_dumb(&file, handle) else {
+            return TestResult::Fail("MAP_DUMB");
+        };
+        let Some(lifetime) = file.mmap_lifetime(offset, 4096) else {
+            return TestResult::Fail("primary mmap did not acquire a backing lease");
+        };
+        if dumb_refs(idx, handle) != Some(2) {
+            return TestResult::Fail("primary mmap lease did not retain its dumb backing");
+        }
+        drop(lifetime);
+        if dumb_refs(idx, handle) != Some(1) {
+            return TestResult::Fail("primary mmap lease did not release its backing reference");
+        }
+        // What mmap(2) asks for: the frames come with the reference that
+        // keeps them, past the close of the handle.
+        let Ok(backing) = file.mmap_backing(offset, 4096) else {
+            return TestResult::Fail("primary mmap backing");
+        };
+        if backing.lifetime.is_none()
+            || file.mmap_frames(offset, 4096).as_ref() != Ok(&backing.frames)
+            || dumb_refs(idx, handle) != Some(2)
+        {
+            return TestResult::Fail("primary mmap backing without its reference");
+        }
+        if other.mmap_backing(offset, 4096).err() != Some(FsError::PermissionDenied)
+            || file.mmap_backing(offset, 2 * 4096).err() != Some(FsError::InvalidData)
+            || dumb_refs(idx, handle) != Some(2)
+        {
+            return TestResult::Fail("a refused primary mmap");
+        }
+        if close_dumb(&file, handle, false) != Ok(0) || dumb_refs(idx, handle) != Some(1) {
+            return TestResult::Fail("the mapping did not outlive the handle");
+        }
+        drop(backing);
+        if dumb_refs(idx, handle).is_some() {
+            return TestResult::Fail("the unmapped buffer was not freed");
+        }
+        TestResult::Pass
+    })();
+    crate::drm_registry::unplug(idx);
+    result
+}
+kernel_test_in!(
+    "drivers/gpu/drm_ioctl",
+    smoke_drm_primary_mmap_pins_dumb_backing
+);
 
-    let idx = {
-        let name = format!("card{}", crate::drm_registry::count());
-        let mut card = make_test_card();
-        let handle = card.gem.alloc(0xFACE_0000, 4096).unwrap();
-        card.dumb_backings.push(DumbBacking {
-            gem_handle: handle,
-            phys: 0xFACE_0000,
-            byte_len: 4096,
-            order: 0,
-            mmap_offset: (handle as u64) << 12,
-            refcount: 1,
-            dma_buf: Default::default(),
-        });
-        crate::drm_registry::register_drm_card_with_state(
-            Arc::new(crate::drm_devfs_bridge::BochsCard::new(name)),
-            card,
-        )
+/// CREATE_DUMB of one 64x16 XRGB8888 buffer (one page) on `file`: its handle.
+fn create_dumb_page(file: &crate::drm_devfs_bridge::DriCardFile) -> Result<u32, FsError> {
+    let mut req = crate::drm_uapi::DrmModeCreateDumbUapi {
+        width: 64,
+        height: 16,
+        bpp: 32,
+        ..Default::default()
     };
-    let file = match crate::drm_devfs_bridge::DriCardFile::new(idx) {
-        Some(file) => file,
-        None => return TestResult::Fail("failed to open registered DRM card"),
+    file.ioctl(
+        crate::drm_uapi::DRM_IOCTL_MODE_CREATE_DUMB,
+        &mut req as *mut _ as usize,
+    )
+    .map(|_| req.handle)
+}
+
+/// MAP_DUMB of `handle` on `file`: the mmap offset.
+fn map_dumb(file: &crate::drm_devfs_bridge::DriCardFile, handle: u32) -> Result<u64, FsError> {
+    let mut req = crate::drm_uapi::DrmModeMapDumbUapi {
+        handle,
+        ..Default::default()
     };
-    let lifetime = match file.mmap_lifetime(4096, 4096) {
-        Some(lifetime) => lifetime,
-        None => return TestResult::Fail("primary mmap did not acquire a backing lease"),
+    file.ioctl(
+        crate::drm_uapi::DRM_IOCTL_MODE_MAP_DUMB,
+        &mut req as *mut _ as usize,
+    )
+    .map(|_| req.offset)
+}
+
+/// DESTROY_DUMB (`destroy`) or GEM_CLOSE of `handle` on `file`.
+fn close_dumb(
+    file: &crate::drm_devfs_bridge::DriCardFile,
+    handle: u32,
+    destroy: bool,
+) -> Result<u64, FsError> {
+    let mut req = [handle, 0u32];
+    let cmd = if destroy {
+        crate::drm_uapi::DRM_IOCTL_MODE_DESTROY_DUMB
+    } else {
+        DRM_IOCTL_GEM_CLOSE
     };
-    let refs_while_mapped = {
-        let ms = crate::drm_registry::mode_state(idx).unwrap();
-        let card = ms.lock();
-        card.dumb_backing(1).map(|b| b.refcount)
-    };
-    if refs_while_mapped != Some(2) {
-        return TestResult::Fail("primary mmap lease did not retain its dumb backing");
+    file.ioctl(cmd, req.as_mut_ptr() as usize)
+}
+
+/// ADDFB2 of a dumb buffer from [`create_dumb_page`] on `file`.
+fn addfb_dumb_page(
+    file: &crate::drm_devfs_bridge::DriCardFile,
+    handle: u32,
+) -> Result<u64, FsError> {
+    let mut arg = [0u8; 104];
+    arg[4..8].copy_from_slice(&64u32.to_le_bytes());
+    arg[8..12].copy_from_slice(&16u32.to_le_bytes());
+    arg[12..16].copy_from_slice(&0x3432_5258u32.to_le_bytes());
+    arg[20..24].copy_from_slice(&handle.to_le_bytes());
+    arg[36..40].copy_from_slice(&256u32.to_le_bytes());
+    file.ioctl(
+        crate::drm_uapi::DRM_IOCTL_MODE_ADDFB2,
+        arg.as_mut_ptr() as usize,
+    )
+}
+
+/// Take a made-up dumb buffer off card `idx` again, after the last other
+/// reference went: its pages were never allocated, so nothing may free them.
+fn forget_made_up_dumb(idx: u32, handle: u32) {
+    if let Some(ms) = crate::drm_registry::mode_state(idx) {
+        let _ = ms.lock().close_dumb_handle(SMOKE_MASTER_ID, handle);
     }
-    drop(lifetime);
-    let refs_after_unmap = {
-        let ms = crate::drm_registry::mode_state(idx).unwrap();
-        let card = ms.lock();
-        card.dumb_backing(1).map(|b| b.refcount)
+}
+
+/// The references on card `idx`'s dumb buffer `handle`; `None` once it is
+/// gone.
+fn dumb_refs(idx: u32, handle: u32) -> Option<u32> {
+    crate::drm_registry::mode_state(idx)
+        .and_then(|ms| ms.lock().dumb_backing(handle).map(|b| b.refcount))
+}
+
+/// A dumb buffer handle names its buffer only in the open that got it from
+/// CREATE_DUMB or a PRIME import (`drm_file::object_idr`), and each close
+/// drops that handle's own reference once: a second one is EINVAL and leaves
+/// an export's, another open's or a framebuffer's reference alone.
+fn smoke_drm_dumb_handles_belong_to_their_open() -> TestResult {
+    let idx = register_test_card_unmastered();
+    let result = (|| {
+        let (Some(a), Some(b)) = (
+            crate::drm_devfs_bridge::DriCardFile::new(idx),
+            crate::drm_devfs_bridge::DriCardFile::new(idx),
+        ) else {
+            return TestResult::Fail("card did not open twice");
+        };
+        let Ok(handle) = create_dumb_page(&a) else {
+            return TestResult::Fail("CREATE_DUMB");
+        };
+        let Ok(offset) = map_dumb(&a, handle) else {
+            return TestResult::Fail("MAP_DUMB in the creating open");
+        };
+        let Ok(frames) = a.mmap_frames(offset, 4096) else {
+            return TestResult::Fail("mmap in the creating open");
+        };
+        // The other open does not hold the handle: no call of it reaches the
+        // buffer, and none drops a reference.
+        if map_dumb(&b, handle) != Err(FsError::NotFound)
+            || b.mmap_frames(offset, 4096) != Err(FsError::PermissionDenied)
+            || b.mmap_lifetime(offset, 4096).is_some()
+            || addfb_dumb_page(&b, handle) != Err(FsError::NotFound)
+            || b.drm_prime_export_file(handle).err() != Some(FsError::NotFound)
+            || close_dumb(&b, handle, true) != Err(FsError::InvalidData)
+            || close_dumb(&b, handle, false) != Err(FsError::InvalidData)
+            || dumb_refs(idx, handle) != Some(1)
+        {
+            return TestResult::Fail("another open reached a buffer it holds no handle to");
+        }
+        // Shared by dma-buf, the importer gets a handle of its own; importing
+        // again gives the same one.
+        let Ok(dmabuf) = a.drm_prime_export_file(handle) else {
+            return TestResult::Fail("PRIME export");
+        };
+        if b.drm_prime_import_file(&dmabuf) != Ok(handle)
+            || b.drm_prime_import_file(&dmabuf) != Ok(handle)
+            || dumb_refs(idx, handle) != Some(3)
+            || map_dumb(&b, handle) != Ok(offset)
+            || b.mmap_frames(offset, 4096).as_ref() != Ok(&frames)
+            || addfb_dumb_page(&b, handle) != Ok(0)
+            || dumb_refs(idx, handle) != Some(4)
+        {
+            return TestResult::Fail("an imported buffer did not work in the importing open");
+        }
+        // The importer closes its handle, as a compositor does right after
+        // ADDFB2; closing it again drops nothing.
+        if close_dumb(&b, handle, false) != Ok(0)
+            || close_dumb(&b, handle, false) != Err(FsError::InvalidData)
+            || close_dumb(&b, handle, true) != Err(FsError::InvalidData)
+            || dumb_refs(idx, handle) != Some(3)
+            || map_dumb(&a, handle) != Ok(offset)
+        {
+            return TestResult::Fail("closing the imported handle touched other references");
+        }
+        // The creator closes its own twice: the export and the framebuffer
+        // still have the pages.
+        if close_dumb(&a, handle, true) != Ok(0)
+            || close_dumb(&a, handle, true) != Err(FsError::InvalidData)
+            || close_dumb(&a, handle, false) != Err(FsError::InvalidData)
+            || dumb_refs(idx, handle) != Some(2)
+            || dmabuf.mmap_frames(0, 4096).as_ref() != Ok(&frames)
+        {
+            return TestResult::Fail("a second close dropped a reference that is not the handle's");
+        }
+        // The importer's framebuffer goes with its open, the export's
+        // reference with its file, and the pages with the last of them.
+        drop(b);
+        if dumb_refs(idx, handle) != Some(1) {
+            return TestResult::Fail("the closed open's framebuffer kept its reference");
+        }
+        drop(dmabuf);
+        if dumb_refs(idx, handle).is_some() {
+            return TestResult::Fail("the buffer outlived its last reference");
+        }
+        // An open that closes without destroying its buffers gives them back.
+        let (Ok(plain), Ok(framed)) = (create_dumb_page(&a), create_dumb_page(&a)) else {
+            return TestResult::Fail("CREATE_DUMB after a buffer went");
+        };
+        if addfb_dumb_page(&a, framed) != Ok(0) {
+            return TestResult::Fail("ADDFB2 in the creating open");
+        }
+        drop(a);
+        if dumb_refs(idx, plain).is_some() || dumb_refs(idx, framed).is_some() {
+            return TestResult::Fail("a closed open left its dumb buffers behind");
+        }
+        TestResult::Pass
+    })();
+    crate::drm_registry::unplug(idx);
+    result
+}
+kernel_test_in!(
+    "drivers/gpu/drm_ioctl",
+    smoke_drm_dumb_handles_belong_to_their_open
+);
+
+/// CREATE_DUMB, MAP_DUMB and DESTROY_DUMB are not DRM_RENDER_ALLOW: a render
+/// node answers EACCES for each, and makes and drops nothing. A size that 32
+/// bits do not hold is EINVAL on a primary node.
+fn smoke_drm_dumb_ioctls_need_a_primary_node() -> TestResult {
+    use crate::drm_uapi::{
+        DrmModeCreateDumbUapi, DRM_IOCTL_MODE_CREATE_DUMB, DRM_IOCTL_MODE_DESTROY_DUMB,
+        DRM_IOCTL_MODE_MAP_DUMB,
     };
-    if refs_after_unmap != Some(1) {
-        return TestResult::Fail("primary mmap lease did not release its backing reference");
+    let idx = register_test_card();
+    let create = |width: u32, height: u32, render: bool| {
+        let mut req = DrmModeCreateDumbUapi {
+            width,
+            height,
+            bpp: 32,
+            ..Default::default()
+        };
+        let made = dispatch_card(
+            idx,
+            DRM_IOCTL_MODE_CREATE_DUMB,
+            &mut req as *mut _ as usize,
+            render,
+        );
+        (made, req.handle)
+    };
+    let result = (|| {
+        let (made, handle) = create(64, 16, false);
+        if made != Ok(0) || dumb_refs(idx, handle) != Some(1) {
+            return TestResult::Fail("CREATE_DUMB on the primary node");
+        }
+        let mut arg = [0u32; 4];
+        arg[0] = handle;
+        if create(64, 16, true).0 != Err(FsError::PermissionDenied) {
+            return TestResult::Fail("CREATE_DUMB on a render node is not EACCES");
+        }
+        for cmd in [DRM_IOCTL_MODE_MAP_DUMB, DRM_IOCTL_MODE_DESTROY_DUMB] {
+            if dispatch_card(idx, cmd, arg.as_mut_ptr() as usize, true)
+                != Err(FsError::PermissionDenied)
+            {
+                return TestResult::Fail("MAP_DUMB or DESTROY_DUMB on a render node is not EACCES");
+            }
+        }
+        if create(1 << 30, 16, false).0 != Err(FsError::InvalidData)
+            || create(1 << 16, 1 << 16, false).0 != Err(FsError::InvalidData)
+        {
+            return TestResult::Fail("a dumb buffer size past 32 bits is not EINVAL");
+        }
+        if crate::drm_registry::mode_state(idx).is_none_or(|ms| ms.lock().dumb_backings.len() != 1)
+            || dumb_refs(idx, handle) != Some(1)
+        {
+            return TestResult::Fail("a refused call changed the card's buffers");
+        }
+        if dispatch_card(
+            idx,
+            DRM_IOCTL_MODE_DESTROY_DUMB,
+            arg.as_mut_ptr() as usize,
+            false,
+        ) != Ok(0)
+            || dumb_refs(idx, handle).is_some()
+        {
+            return TestResult::Fail("DESTROY_DUMB on the primary node");
+        }
+        TestResult::Pass
+    })();
+    crate::drm_registry::unplug(idx);
+    result
+}
+kernel_test_in!(
+    "drivers/gpu/drm_ioctl",
+    smoke_drm_dumb_ioctls_need_a_primary_node
+);
+
+/// GEM_CLOSE of a virtio-gpu handle its open has already closed is EINVAL
+/// and leaves the framebuffer's reference to the resource alone.
+fn smoke_drm_second_gem_close_keeps_a_framebuffers_resource() -> TestResult {
+    let idx = register_test_card();
+    let Some(ms) = crate::drm_registry::mode_state(idx) else {
+        return TestResult::Fail("no mode state");
+    };
+    let resource = crate::drm_ioctl_bridge::test_virtgpu_resource(0x46, 4 * 4096);
+    let fb = {
+        let mut card = ms.lock();
+        if card.register_virtgpu_import(7, resource).is_err() {
+            return TestResult::Fail("failed to register the VirtGPU import");
+        }
+        let Ok(fb) = card.addfb2(64, 64, 0x3432_5258, 256, 7) else {
+            return TestResult::Fail("ADDFB2 of the VirtGPU import");
+        };
+        // The driver's own GEM_CLOSE: the handle's reference goes.
+        card.remove_virtgpu_import(7);
+        fb
+    };
+    let mut close = [7u32, 0];
+    let again = dispatch_card(
+        idx,
+        DRM_IOCTL_GEM_CLOSE,
+        close.as_mut_ptr() as usize,
+        /*render*/ false,
+    );
+    let kept = ms.lock().virtgpu_import(7).is_some();
+    let removed = ms.lock().rmfb(fb).is_ok();
+    let gone = ms.lock().virtgpu_import(7).is_none();
+    crate::drm_registry::unplug(idx);
+    if again != Err(FsError::InvalidData) || !kept {
+        return TestResult::Fail("a second GEM_CLOSE dropped the framebuffer's reference");
+    }
+    if !removed || !gone {
+        return TestResult::Fail("RMFB did not release the resource");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/drm_ioctl",
-    smoke_drm_primary_mmap_pins_dumb_backing
+    smoke_drm_second_gem_close_keeps_a_framebuffers_resource
 );
 
 // ── 15c. Dumb backing is refcounted: survives GEM_CLOSE while fb-held ──
@@ -3501,18 +3821,22 @@ fn smoke_drm_prime_dumb_exports_share_dma_resv() -> TestResult {
             refcount: 1,
             dma_buf: Default::default(),
         });
+        card.grant_dumb_handle(SMOKE_MASTER_ID, handle);
         crate::drm_registry::register_drm_card_with_state(
             Arc::new(crate::drm_devfs_bridge::BochsCard::new(name)),
             card,
         )
     };
     let (Some(first), Some(second)) = (
-        crate::drm_devfs_bridge::prime_export_fileops(idx, 1),
-        crate::drm_devfs_bridge::prime_export_fileops(idx, 1),
+        crate::drm_devfs_bridge::prime_export_dumb(idx, SMOKE_MASTER_ID, 1),
+        crate::drm_devfs_bridge::prime_export_dumb(idx, SMOKE_MASTER_ID, 1),
     ) else {
         return TestResult::Fail("PRIME export of a live dumb handle failed");
     };
-    match check_shared_reservation(&first, &second) {
+    let checked = check_shared_reservation(&first, &second);
+    drop((first, second));
+    forget_made_up_dumb(idx, 1);
+    match checked {
         Ok(()) => TestResult::Pass,
         Err(message) => TestResult::Fail(message),
     }

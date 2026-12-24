@@ -6557,6 +6557,8 @@ fn walk_rtl_endpoints(
                             EndpointKind::BulkOut
                         },
                         interval: 0,
+
+                        companion: None,
                     };
                     if is_in {
                         bulk_in = Some(ep);
@@ -6572,6 +6574,8 @@ fn walk_rtl_endpoints(
                         max_packet,
                         kind: EndpointKind::InterruptIn,
                         interval: cfg[i + 6],
+
+                        companion: None,
                     });
                 }
                 _ => {}
@@ -7127,7 +7131,7 @@ async fn bind(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<usiz
             mtu: 1500,
             pending_rms: None,
             detached: false,
-            controller: device.controller().id(),
+            controller: device.controller_id(),
             hub_port,
             speed: device.speed(),
             suspended: false,
@@ -7319,7 +7323,7 @@ async fn rx_pump(device: Arc<USBDevice>, idx: usize) {
                     if delivered > 0 {
                         if let Some((hub_slot, port)) = hub_port {
                             crate::attach::mark_port_activity(
-                                device.controller().id(),
+                                device.controller_id(),
                                 hub_slot,
                                 port,
                             );

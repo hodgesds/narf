@@ -45,11 +45,17 @@ pub(crate) fn sys_symlink(ctx: &mut dyn TrapContext) {
     // Resolve the link location against the cwd (the symlink *target*
     // stays verbatim — symlink targets may legitimately be relative).
     let last = LastComponent::of(&link_path);
-    let link_path = resolve_from_pin(current_task_id(), &link_path);
+    let link_path = match walk_path(current_task_id(), &link_path, WalkStart::default()) {
+        Ok(path) => path,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
     symlink_absolute(ctx, &target_str, &link_path, last);
 }
 
-/// Create a symlink whose LINK PATH is already absolute.
+/// Create a symlink whose LINK PATH is already absolute, by [`walk_path`].
 ///
 /// Split out so `sys_symlinkat` can join its relative linkpath against
 /// `newdirfd` and share this body. The target string stays verbatim —
@@ -79,6 +85,12 @@ pub(crate) fn symlink_absolute(
     let task = current_task_id();
     let mut refused = None;
     let outcome = current_resolve_parent_absolute(link_path, |_fs, parent, leaf| {
+        // `security_path_symlink`.
+        let kind = narf_filesystem::FileType::Symlink;
+        if let Err(errno) = crate::landlock::path_make(task, link_path, &*parent, kind) {
+            refused = Some(-errno);
+            return None;
+        }
         if let Err(errno) = may_create_in(&*parent, task) {
             refused = Some(errno);
             return None;
@@ -141,6 +153,13 @@ pub(crate) fn symlink_absolute(
         Some(Some(Err(narf_filesystem::FsError::Io(_)))) => ctx.set_return(errno_ret(EIO)),
         Some(Some(Err(narf_filesystem::FsError::PermissionDenied))) => {
             ctx.set_return(errno_ret(EACCES))
+        }
+        // The other answers of `may_create`.
+        Some(Some(Err(narf_filesystem::FsError::OperationNotPermitted))) => {
+            ctx.set_return(errno_ret(EPERM))
+        }
+        Some(Some(Err(narf_filesystem::FsError::Overflow))) => {
+            ctx.set_return(errno_ret(EOVERFLOW))
         }
         Some(Some(Err(narf_filesystem::FsError::Unsupported))) => {
             ctx.set_return(errno_ret(EPERM)) // `if (!dir->i_op->symlink)`

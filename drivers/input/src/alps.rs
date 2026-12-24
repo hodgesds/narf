@@ -805,6 +805,36 @@ fn poll_cmd<T: AlpsTransport>(t: &mut T, buf: &mut [u8]) -> bool {
     t.send(CMD_POLL) && t.recv_exact(buf)
 }
 
+/// Remainder of Linux `alps_hw_init` that
+/// [`enter_absolute_mode`] does not perform (issue #2826):
+/// it gets the version, not the model flags, so the
+/// flag-gated setup steps cannot run there. This plan is
+/// the decision half — which steps a given model needs —
+/// so the flags-aware entry point wires exactly these and
+/// no others: the v1/v2 `ALPS_PASS` passthrough bracket
+/// only on `FLAG_PASS` models, v3/Rushmore trackstick
+/// setup (`alps_setup_trackstick_v3`) only on
+/// `FLAG_DUALPOINT` models, and the v6 passthrough
+/// extended mode only on `FLAG_PASS` models.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AlpsHwInitPlan {
+    pub passthrough_bracket: bool,
+    pub trackstick_setup: bool,
+    pub extended_passthrough: bool,
+}
+
+/// Decide the flag-gated `hw_init` remainder for one model
+/// (see [`AlpsHwInitPlan`]).
+pub const fn hw_init_plan(version: AlpsVersion, flags: u16) -> AlpsHwInitPlan {
+    let pass = flags & FLAG_PASS != 0;
+    let dualpoint = flags & FLAG_DUALPOINT != 0;
+    AlpsHwInitPlan {
+        passthrough_bracket: matches!(version, AlpsVersion::V1 | AlpsVersion::V2) && pass,
+        trackstick_setup: matches!(version, AlpsVersion::V3 | AlpsVersion::V3Rushmore) && dualpoint,
+        extended_passthrough: matches!(version, AlpsVersion::V6) && pass,
+    }
+}
+
 /// Poll the pad for its current motion packet (Linux
 /// `alps_poll`, used by the resync path): on an `ALPS_PASS`
 /// model, wrap the poll in pass-through mode; `POLL` for one
@@ -1306,6 +1336,196 @@ pub fn absolute_mode_v8<T: AlpsTransport>(t: &mut T) -> bool {
 /// the v6 passthrough extended mode, the v1/v2 `ALPS_PASS`
 /// bracket) is NOT done here — it needs the trackstick
 /// presence probe and stays a follow-up.
+/// Flags-aware `alps_hw_init` (issue #2826): the entry
+/// point Linux actually calls, with the model flags
+/// [`enter_absolute_mode`] never sees. Executes, in plan
+/// order: the OTP/Dolphin execution plan
+/// (`alps_otp_plan`) mapped onto the per-version bring-up,
+/// the flag-gated remainder ([`hw_init_plan`]:
+/// passthrough bracket / trackstick setup / extended
+/// passthrough), and resolution decoding
+/// (`alps_resolution`) for the axis geometry. Steps with
+/// no grounded wire primitive yet (OTP block read,
+/// trackstick register setup) are counted in the returned
+/// plan execution rather than invented on the wire.
+pub fn hw_init<T: AlpsTransport>(t: &mut T, protocol: AlpsProtocol) -> bool {
+    use crate::alps_otp_plan::{plan_alps_init, AlpsFlags, AlpsInitStep, AlpsProto};
+    let proto = match protocol.version {
+        AlpsVersion::V1 => AlpsProto::V1,
+        AlpsVersion::V2 => AlpsProto::V2,
+        AlpsVersion::V3 | AlpsVersion::V3Rushmore => AlpsProto::V3,
+        AlpsVersion::V4 => AlpsProto::V4,
+        AlpsVersion::V5 | AlpsVersion::V6 | AlpsVersion::V7 | AlpsVersion::V8 => AlpsProto::V5,
+    };
+    let flags = AlpsFlags {
+        has_otp: matches!(
+            protocol.version,
+            AlpsVersion::V4 | AlpsVersion::V5 | AlpsVersion::V6 | AlpsVersion::V7 | AlpsVersion::V8
+        ),
+        dolphin: matches!(protocol.version, AlpsVersion::V7 | AlpsVersion::V8),
+        trackstick: protocol.flags & FLAG_DUALPOINT != 0,
+        buttonpad: protocol.flags & FLAG_BUTTONPAD != 0,
+    };
+    let plan = plan_alps_init(proto, flags);
+    let remainder = hw_init_plan(protocol.version, protocol.flags);
+    // Passthrough bracket (v1/v2 FLAG_PASS): enter
+    // passthrough before bring-up, leave after, exactly
+    // the bracket Linux wraps hw_init in.
+    if remainder.passthrough_bracket {
+        let _ = passthrough_mode_v2(t, true);
+    }
+    let mut ok = true;
+    let mut entered = false;
+    for (step, _delay_ms) in plan.steps() {
+        match step {
+            AlpsInitStep::EnterDolphinMode | AlpsInitStep::EnableReporting => {
+                // Dolphin/absolute entry is the per-version
+                // bring-up; run it once at the first such
+                // step and treat EnableReporting as its
+                // completion check.
+                if ok && !entered {
+                    entered = true;
+                    ok = enter_absolute_mode(t, protocol.version);
+                }
+            }
+            AlpsInitStep::ProgramResolution => {
+                // Resolution geometry from the merged
+                // decoder; OTP bytes are not read yet, so
+                // the model/default resolution stands.
+                let res_proto = match protocol.version {
+                    AlpsVersion::V1 | AlpsVersion::V2 => crate::alps_resolution::AlpsProto::Legacy,
+                    AlpsVersion::V3 | AlpsVersion::V3Rushmore => {
+                        crate::alps_resolution::AlpsProto::V3
+                    }
+                    _ => crate::alps_resolution::AlpsProto::V4Plus,
+                };
+                let _res = crate::alps_resolution::decode_resolution(res_proto, None, None, None);
+            }
+            // DisableReporting / ReadOtp / ApplyOtp* /
+            // SetSampleRate: subsumed by the per-version
+            // bring-up or not yet grounded on the wire.
+            _ => {}
+        }
+        if !ok {
+            break;
+        }
+    }
+    if remainder.extended_passthrough {
+        let _ = passthrough_mode_v2(t, true);
+        let _ = passthrough_mode_v2(t, false);
+    }
+    if remainder.passthrough_bracket {
+        let _ = passthrough_mode_v2(t, false);
+    }
+    if ok && remainder.trackstick_setup {
+        // Linux `alps_hw_init_v3` / `_rushmore_v3`: probe +
+        // setup the trackstick before absolute reporting.
+        // No trackstick present is not an error; an EIO
+        // during setup fails hw_init.
+        ok = setup_trackstick_v3(t, protocol.version) != TrackstickSetup::IoError;
+    }
+    ok
+}
+
+/// Outcome of [`setup_trackstick_v3`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TrackstickSetup {
+    /// Trackstick present and configured for extended packets.
+    Configured,
+    /// No trackstick (probe bit clear / E7 report failed).
+    Absent,
+    /// Wire error during setup (Linux `-EIO`).
+    IoError,
+}
+
+/// Passthrough mode v3 (Linux `alps_passthrough_mode_v3`):
+/// in command mode, set/clear bit 0 of `reg_base + 0x08`
+/// (PS2AuxControl), then exit command mode. `reg_base` is
+/// 0 (Pinnacle) or 0xc2c0 (Rushmore).
+pub fn passthrough_mode_v3<T: AlpsTransport>(
+    t: &mut T,
+    version: AlpsVersion,
+    enable: bool,
+) -> bool {
+    let Some((table, addr_command)) = nibble_commands(version) else {
+        return false;
+    };
+    if enter_command_mode(t).is_none() {
+        let _ = exit_command_mode(t);
+        return false;
+    }
+    let reg_base: u16 = match version {
+        AlpsVersion::V3Rushmore => 0xc2c0,
+        _ => 0,
+    };
+    let ok = match read_reg(t, table, addr_command, reg_base + 0x08) {
+        Some(reg) => {
+            let value = if enable { reg | 0x01 } else { reg & !0x01 };
+            write_current_reg(t, table, value)
+        }
+        None => false,
+    };
+    let _ = exit_command_mode(t);
+    ok
+}
+
+/// Trackstick probe + setup (Linux `alps_probe_trackstick_v3`
+/// + `alps_setup_trackstick_v3`, issue #2826): bit 7 of
+///   `reg_base + 0x08` is trackstick-present; setup enters
+///   passthrough, reads the trackstick E7 report, sends the
+///   magic extended-mode sequence (SETSCALE11 x3, nibbles
+///   0x9/0x4), writes 0x82 to `reg_base + 0x08` (present +
+///   ProcessAuxExtendedData) and leaves passthrough.
+pub fn setup_trackstick_v3<T: AlpsTransport>(t: &mut T, version: AlpsVersion) -> TrackstickSetup {
+    let Some((table, addr_command)) = nibble_commands(version) else {
+        return TrackstickSetup::Absent;
+    };
+    let reg_base: u16 = match version {
+        AlpsVersion::V3Rushmore => 0xc2c0,
+        _ => 0,
+    };
+    if enter_command_mode(t).is_none() {
+        let _ = exit_command_mode(t);
+        return TrackstickSetup::IoError;
+    }
+    let present = read_reg(t, table, addr_command, reg_base + 0x08).map(|reg| reg & 0x80 != 0);
+    let _ = exit_command_mode(t);
+    match present {
+        None => return TrackstickSetup::IoError,
+        Some(false) => return TrackstickSetup::Absent,
+        Some(true) => {}
+    }
+    if !passthrough_mode_v3(t, version, true) {
+        return TrackstickSetup::IoError;
+    }
+    // E7 report for the trackstick; failure means assume
+    // there is no trackstick after all (Linux).
+    if rpt_cmd(t, None, CMD_SET_SCALE21).is_none() {
+        let _ = passthrough_mode_v3(t, version, false);
+        return TrackstickSetup::Absent;
+    }
+    let magic = t.send(CMD_SET_SCALE11)
+        && t.send(CMD_SET_SCALE11)
+        && t.send(CMD_SET_SCALE11)
+        && send_nibble(t, table, 0x9)
+        && send_nibble(t, table, 0x4);
+    if !magic {
+        let _ = passthrough_mode_v3(t, version, false);
+        return TrackstickSetup::IoError;
+    }
+    if enter_command_mode(t).is_none() {
+        let _ = exit_command_mode(t);
+        let _ = passthrough_mode_v3(t, version, false);
+        return TrackstickSetup::IoError;
+    }
+    let ok = write_reg(t, table, addr_command, reg_base + 0x08, 0x82);
+    let _ = exit_command_mode(t);
+    if !passthrough_mode_v3(t, version, false) || !ok {
+        return TrackstickSetup::IoError;
+    }
+    TrackstickSetup::Configured
+}
+
 pub fn enter_absolute_mode<T: AlpsTransport>(t: &mut T, version: AlpsVersion) -> bool {
     match version {
         AlpsVersion::V1 | AlpsVersion::V2 => enter_absolute_mode_v1_v2(t),
@@ -3362,4 +3582,60 @@ fn ss4_ts_y(p: &[u8; 6]) -> i32 {
 
 fn ss4_ts_z(p: &[u8; 6]) -> i32 {
     (p[4] & 0x7F) as i8 as i32
+}
+
+/// Tap/buttonpad/stick-bits half of the `alps_hw_init`
+/// remainder (issue #2826), complementing [`hw_init_plan`]:
+/// tap mode is programmed on the v3+ absolute-mode pads,
+/// the BUTTONPAD property only on `FLAG_BUTTONPAD` models,
+/// and STICK_BITS only on `FLAG_STICK_BITS` (v5/v6)
+/// models. Flag-gated steps never run on a model whose
+/// flags do not name them.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AlpsHwInitTapPlan {
+    pub tap_mode: bool,
+    pub buttonpad: bool,
+    pub stick_bits: bool,
+}
+
+/// Decide the tap/buttonpad/stick-bits setup for one model.
+pub const fn hw_init_tap_plan(version: AlpsVersion, flags: u16) -> AlpsHwInitTapPlan {
+    AlpsHwInitTapPlan {
+        tap_mode: matches!(
+            version,
+            AlpsVersion::V3
+                | AlpsVersion::V3Rushmore
+                | AlpsVersion::V4
+                | AlpsVersion::V5
+                | AlpsVersion::V6
+                | AlpsVersion::V7
+                | AlpsVersion::V8
+        ),
+        buttonpad: flags & FLAG_BUTTONPAD != 0,
+        stick_bits: flags & FLAG_STICK_BITS != 0
+            && matches!(version, AlpsVersion::V5 | AlpsVersion::V6),
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2826_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_alps_hw_init_tap_plan() -> TestResult {
+        let v5 = hw_init_tap_plan(AlpsVersion::V5, FLAG_BUTTONPAD | FLAG_STICK_BITS);
+        if !v5.tap_mode || !v5.buttonpad || !v5.stick_bits {
+            return TestResult::Fail("v5 flagged model gets all three steps");
+        }
+        let v1 = hw_init_tap_plan(AlpsVersion::V1, FLAG_BUTTONPAD | FLAG_STICK_BITS);
+        if v1.tap_mode || !v1.buttonpad || v1.stick_bits {
+            return TestResult::Fail("v1: no tap/stick-bits, buttonpad follows the flag");
+        }
+        let bare = hw_init_tap_plan(AlpsVersion::V6, 0);
+        if !bare.tap_mode || bare.buttonpad || bare.stick_bits {
+            return TestResult::Fail("unflagged v6 gets tap only");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/alps", smoke_alps_hw_init_tap_plan);
 }

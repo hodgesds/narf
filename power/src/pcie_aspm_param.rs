@@ -4,12 +4,11 @@
 
 //! `/sys/module/pcie_aspm/parameters/policy` (drivers/pci/pcie/aspm.c).
 //!
-//! NARF leaves each link's ASPM as firmware configured it; only drivers
-//! that need a link out of L0s/L1 touch their own function's field
-//! (`narf_bus::module_pcie_aspm`). That is Linux's `default` policy with
-//! the OS not in control of ASPM (`aspm_disabled`), so the file reads as
-//! `pcie_aspm_get_policy` prints it and every write fails with EPERM, as
-//! `pcie_aspm_set_policy` does then.
+//! The platform ASPM policy (#1849): `default` at boot leaves each
+//! link's ASPM as firmware configured it; writing another policy
+//! selects it in the bus layer and re-applies it to every
+//! enumerated link, as `pcie_aspm_set_policy` does. The file reads
+//! as `pcie_aspm_get_policy` prints it, current policy bracketed.
 
 use alloc::string::String;
 
@@ -17,15 +16,14 @@ use narf_filesystem::FsError;
 
 /// `policy_str`, in `aspm_policy` order.
 const POLICIES: [&str; 4] = ["default", "performance", "powersave", "powersupersave"];
-/// `aspm_policy`: `POLICY_DEFAULT`.
-const POLICY: usize = 0;
 
 /// `pcie_aspm_get_policy`: every policy, the current one bracketed, each
 /// followed by a space, then a newline.
 pub fn policy_text() -> String {
     let mut out = String::new();
-    for (i, p) in POLICIES.iter().enumerate() {
-        if i == POLICY {
+    let current = narf_bus::pci_express::aspm_policy().name();
+    for p in POLICIES.iter() {
+        if *p == current {
             out.push('[');
             out.push_str(p);
             out.push_str("] ");
@@ -40,10 +38,23 @@ pub fn policy_text() -> String {
 
 /// Publish the parameter (`module_param_call(policy, ..., 0644)`).
 pub fn install() {
-    narf_filesystem::sysfs::add_builtin_param_rw("pcie_aspm", "policy", 0o644, policy_text, |_| {
-        // pcie_aspm_set_policy with aspm_disabled.
-        Err(FsError::OperationNotPermitted)
-    });
+    narf_filesystem::sysfs::add_builtin_param_rw(
+        "pcie_aspm",
+        "policy",
+        0o644,
+        policy_text,
+        |bytes| {
+            // `pcie_aspm_set_policy`: parse the name, select it,
+            // re-apply to every link. Unknown names are EINVAL,
+            // as in Linux.
+            let text = core::str::from_utf8(bytes).map_err(|_| FsError::InvalidData)?;
+            let policy =
+                narf_bus::pci_express::AspmPolicy::parse(text).ok_or(FsError::InvalidData)?;
+            narf_bus::pci_express::set_aspm_policy(policy);
+            narf_bus::pci_express::reapply_aspm_policy_all();
+            Ok(())
+        },
+    );
 }
 
 #[cfg(feature = "kernel-test")]
@@ -63,12 +74,19 @@ mod tests {
         {
             return TestResult::Fail("policy differs from pcie_aspm_get_policy");
         }
-        for w in ["powersave", "default", "bogus"] {
-            if p.attr_store("policy", w.as_bytes())
-                != Some(Err(narf_filesystem::FsError::OperationNotPermitted))
-            {
-                return TestResult::Fail("policy writes must be EPERM without ASPM control");
-            }
+        // A policy write selects it and the read side brackets
+        // it; an unknown name is EINVAL and changes nothing.
+        // Restore `default` afterwards: other fixtures share the
+        // platform policy static.
+        if p.attr_store("policy", b"powersave") != Some(Ok(()))
+            || p.attr_show("policy").as_deref()
+                != Some("default performance [powersave] powersupersave \n")
+            || p.attr_store("policy", b"bogus") != Some(Err(narf_filesystem::FsError::InvalidData))
+            || p.attr_store("policy", b"default") != Some(Ok(()))
+            || p.attr_show("policy").as_deref()
+                != Some("[default] performance powersave powersupersave \n")
+        {
+            return TestResult::Fail("policy write must select and bracket the policy");
         }
         TestResult::Pass
     }

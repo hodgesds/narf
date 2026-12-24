@@ -1145,6 +1145,54 @@ kernel_test_in!(
     smoke_ath11k_dp_rx_replenish_cookies
 );
 
+/// A refill that short-posts on an allocation failure arms a retry
+/// deadline (mirroring the CE replenish retry); servicing it tops the
+/// ring back to full even where the `req_entries = 0` top-up would
+/// not fire (<= 3/4 free). The allocation-failure branch itself has
+/// no injection seam in this rig, so the arm is driven directly.
+fn smoke_ath11k_dp_rx_refill_retry() -> TestResult {
+    let mut r = rig(SMALL);
+    let mut refill = lmac(&r.msgs[0]);
+    check!(refill.pending(&r.io) == 15, "15 of 16 entries posted");
+    check!(r.dp.refill_retry_at().is_none(), "no retry armed at setup");
+    // Firmware takes 4: 4/15 free, below the req=0 top-up threshold.
+    for _ in 0..4 {
+        fw_take(&r.io, &mut refill);
+    }
+    r.dp.now_ms = 1_000;
+    r.dp.note_refill_shortfall();
+    check!(
+        r.dp.refill_retry_at() == Some(1_000 + ATH11K_DP_RX_REFILL_RETRY_MS),
+        "short-post arms the retry deadline"
+    );
+    // A later short-post does not push the deadline out.
+    r.dp.now_ms = 1_020;
+    r.dp.note_refill_shortfall();
+    check!(
+        r.dp.refill_retry_at() == Some(1_000 + ATH11K_DP_RX_REFILL_RETRY_MS),
+        "earliest deadline wins"
+    );
+    // Not yet due: nothing posted.
+    r.dp.service_refill_retry(&mut r.hal, &r.io, 1_049);
+    check!(refill.pending(&r.io) == 11, "retry waits for its deadline");
+    // Due: ring topped back to full, deadline cleared, counted.
+    r.dp.now_ms = 1_050;
+    r.dp.service_refill_retry(&mut r.hal, &r.io, 1_050);
+    check!(refill.pending(&r.io) == 15, "retry refills the ring");
+    check!(r.dp.refill_retry_at().is_none(), "deadline cleared");
+    check!(r.dp.stats.rx_refill_retries == 1, "retry counted");
+    // WoW stop cancels an armed retry (firmware owns the radio).
+    r.dp.note_refill_shortfall();
+    check!(r.dp.refill_retry_at().is_some(), "retry re-armed");
+    r.dp.stop_shadow_timers();
+    check!(
+        r.dp.refill_retry_at().is_none(),
+        "WoW stop cancels the retry"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_dp_rx_refill_retry);
+
 fn smoke_ath11k_dp_rx_reap_nwifi_and_eth() -> TestResult {
     let mut r = rig(SMALL);
     let mut refill = lmac(&r.msgs[0]);
@@ -2837,9 +2885,20 @@ fn smoke_ath11k_dp_service_srng_groups() -> TestResult {
     s[0] = 0x138 << 1;
     s[1] = 9;
     check!(st.produce(&r.io, &s), "status");
+    // Whole-pass TX cap spent (#3663): group 0 defers its TX
+    // reclaim and reports capped so the runtime reschedules it,
+    // instead of the per-group floor reclaiming unboundedly
+    // across groups in one executor turn.
+    let o0_deferred = r.dp.service_srng_bounded(&mut r.hal, &r.io, 0, 64, 0);
+    check!(
+        o0_deferred.tx_done.is_empty()
+            && o0_deferred.tx_capped
+            && o0_deferred.reo_status.len() == 1,
+        "tx cap 0 defers group TX reclaim, RX parts still run"
+    );
     let o0 = r.dp.service_srng(&mut r.hal, &r.io, 0, 64);
     check!(
-        o0.tx_done.len() == 1 && o0.reo_status.len() == 1 && o0.reo_status[0].cmd_num == 9,
+        o0.tx_done.len() == 1 && o0_deferred.reo_status[0].cmd_num == 9,
         "group 0 services TX completion and REO status"
     );
     // Group 1 = RXDMA err of mac 1 (rxdma2host[1] = 2); group 11 out of range.
@@ -4148,7 +4207,7 @@ fn smoke_ath11k_qca6390_rx_wbm_err_null_q_desc() -> TestResult {
 
     let (n, rx) = r.dp.rx_process_wbm_err(&mut r.hal, &r.io, 64);
     let s = &r.dp.stats;
-    check!(n == 5, "five buffers reaped (the bad-rbm one is not)");
+    check!(n == 6, "five buffers reaped + bad-rbm entry charged");
     check!(rx.len() == 1, "one MSDU delivered");
     check!(
         rx[0].frame == eth_frame(0x0800, &[9; 12]) && rx[0].from_err_path && rx[0].tid == 6,
@@ -4378,8 +4437,8 @@ fn smoke_ath11k_dp_service_multi_pdev() -> TestResult {
     check!(err.produce(&io, &e), "rxdma err entry");
     let n = dp.process_rxdma_err_for(&mut hal, &io, 1, 0, 64);
     check!(
-        n == 2,
-        "Linux returns processed + 1 (quota-- post-decrement)"
+        n == 1,
+        "one entry consumed; Linux's quota-- phantom +1 is not reproduced"
     );
     check!(dp.stats.rxdma_error[3] == 1, "rxdma_error[DECRYPT]");
     check!(ids(&dp, 1).len() == 15, "pdev 1 buffer freed and reposted");

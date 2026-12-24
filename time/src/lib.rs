@@ -18,15 +18,21 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
 
+extern crate alloc;
+
 pub mod alarmtimer;
 pub mod clockevent;
 pub mod clocksource;
 pub mod hctosys;
 pub mod hpet;
 pub mod hrtimer;
+pub mod idle_residency;
+pub mod idle_wake_account;
+pub mod nohz_housekeeping;
 pub mod ntp;
 pub mod phc;
 pub mod rtc;
+pub mod rtc_registry;
 pub mod steer;
 pub mod timer;
 pub mod timer_migration;
@@ -211,9 +217,8 @@ pub fn user_counter_epoch() -> u64 {
     #[cfg(target_arch = "aarch64")]
     {
         // The kernel reads the physical counter and user space the virtual
-        // one; they differ by CNTVOFF_EL2, which EL1 cannot read. Take the
-        // virtual counter between two equal physical reads.
-        loop {
+        // one; they differ by CNTVOFF_EL2, which EL1 cannot read.
+        let reads = core::iter::repeat_with(|| {
             let (before, virt, after): (u64, u64, u64);
             // SAFETY: MRS of CNTPCT_EL0 and CNTVCT_EL0 is always legal at
             // EL1; ISB orders each read after the one before it.
@@ -231,13 +236,59 @@ pub fn user_counter_epoch() -> u64 {
                     options(nomem, nostack, preserves_flags),
                 );
             }
-            if before == after {
-                return suspended.wrapping_add(virt.wrapping_sub(before));
+            CounterReads {
+                before,
+                virt,
+                after,
             }
-        }
+        });
+        suspended.wrapping_add(virtual_counter_offset(reads.take(COUNTER_READS)))
     }
     #[cfg(not(target_arch = "aarch64"))]
     suspended
+}
+
+/// The virtual counter read between two reads of the physical one.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) struct CounterReads {
+    pub(crate) before: u64,
+    pub(crate) virt: u64,
+    pub(crate) after: u64,
+}
+
+/// How often [`user_counter_epoch`] reads the counters for one answer.
+#[cfg(target_arch = "aarch64")]
+const COUNTER_READS: usize = 4;
+
+/// The virtual counter less the physical one, from the closest of `reads`.
+///
+/// The two physical reads are equal only while the counter ticks more slowly
+/// than the CPU reads it. At 1 GHz, which Armv8.6 requires, they may never be,
+/// so this does not wait for that. The offset is then known to the distance
+/// between them, a few tens of ticks. When that leaves room for no offset at
+/// all the answer is none, so that the usual machine, which has none, gets the
+/// same answer every time; otherwise it is the middle.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) fn virtual_counter_offset(reads: impl IntoIterator<Item = CounterReads>) -> u64 {
+    let distance = |r: &CounterReads| r.after.wrapping_sub(r.before);
+    let mut closest: Option<CounterReads> = None;
+    for read in reads {
+        if closest.is_none_or(|c| distance(&read) < distance(&c)) {
+            closest = Some(read);
+        }
+        if distance(&read) == 0 {
+            break;
+        }
+    }
+    let Some(read) = closest else {
+        return 0;
+    };
+    if read.virt.wrapping_sub(read.before) <= distance(&read) {
+        return 0;
+    }
+    read.virt
+        .wrapping_sub(read.before.wrapping_add(distance(&read) / 2))
 }
 
 /// The monotonic-cycles value `c` in raw counter cycles, for programming a

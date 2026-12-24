@@ -18,13 +18,15 @@
 //! - `ext4_ext_map_blocks` — allocate for a hole; convert an unwritten
 //!   extent when written (`ext4_ext_handle_unwritten_extents` ->
 //!   `ext4_split_convert_extents`), which splits it into up to three.
-//! - `ext4_ext_try_to_merge` / `ext4_can_extents_be_merged` — a new block
-//!   physically and logically adjacent to the previous extent extends it
-//!   (initialized extents only, up to `EXT_INIT_MAX_LEN`).
+//! - `ext4_ext_try_to_merge` / `ext4_can_extents_be_merged` — a block that
+//!   is new or just became written joins the extents next to it that map
+//!   the same run of blocks in the same state (up to `EXT_INIT_MAX_LEN`).
 //! - `ext4_ext_grow_indepth` — a full in-inode root moves into a new leaf
 //!   block and becomes a one-entry index.
 //! - `ext4_ext_split` / `ext4_ext_create_new_leaf` — a full leaf below the
 //!   root gets a sibling, indexed from the parent.
+//! - `EXT4_GET_BLOCKS_METADATA_NOFAIL` — a change to blocks a file already
+//!   has takes its tree blocks from the reserve (`s_resv_clusters`).
 //! - `ext4_ext_remove_space` — truncate-to-zero frees every extent and
 //!   every index/leaf block, and leaves an empty depth-0 root.
 //! - `ext4_ext_correct_indexes` — an index key follows its child's first
@@ -49,7 +51,7 @@ use super::super::extent::{
 use super::super::inode::Inode;
 use super::free_list::FreeList;
 use super::sb_state::ErrorSite;
-use super::{metadata_csum, Ext2Volume};
+use super::{metadata_csum, Ext2Volume, Reserve};
 
 /// `EXT_INIT_MAX_LEN`.
 const EXT_INIT_MAX_LEN: u16 = 32768;
@@ -142,6 +144,62 @@ fn decode_indexes(node: &[u8], hdr: &ExtentHeader) -> Result<Vec<ExtentIndex>, F
     (0..n)
         .map(|i| ExtentIndex::parse(&node[12 + i * 12..24 + i * 12]).ok_or_else(corrupt))
         .collect()
+}
+
+/// `ext4_ext_try_to_merge`: join entry `i` with the ones after it, then with
+/// the one before it, where both map one run of blocks in one state
+/// (`ext4_can_extents_be_merged`).
+fn merge_at(entries: &mut Vec<ExtentLeaf>, i: usize) {
+    let join = |entries: &mut Vec<ExtentLeaf>, i: usize| {
+        let (Some(&a), Some(&b)) = (entries.get(i), entries.get(i + 1)) else {
+            return false;
+        };
+        let max = if a.is_uninitialized {
+            EXT_UNWRITTEN_MAX_LEN
+        } else {
+            EXT_INIT_MAX_LEN
+        };
+        let len = u32::from(a.len) + u32::from(b.len);
+        let joins = a.is_uninitialized == b.is_uninitialized
+            && u64::from(a.logical) + u64::from(a.len) == u64::from(b.logical)
+            && a.physical + u64::from(a.len) == b.physical
+            && len <= u32::from(max);
+        if joins {
+            entries[i].len = len as u16;
+            entries.remove(i + 1);
+        }
+        joins
+    };
+    while join(entries, i) {}
+    if let Some(before) = i.checked_sub(1) {
+        join(entries, before);
+    }
+}
+
+/// One past the last logical block an extent can map.
+const LOGICAL_END: u64 = 1 << 32;
+
+/// The children of an index node (none for a leaf) whose range reaches past
+/// logical block `from`, each with the end of its range and its depth.
+/// `node_end` is the end of the node's own range.
+fn children_past(
+    node: &[u8],
+    hdr: &ExtentHeader,
+    from: u32,
+    node_end: u64,
+) -> Result<Vec<(ExtentIndex, u64, u16)>, FsError> {
+    if hdr.is_leaf() {
+        return Ok(Vec::new());
+    }
+    let indexes = decode_indexes(node, hdr)?;
+    let ends = indexes.iter().skip(1).map(|next| u64::from(next.logical));
+    Ok(indexes
+        .iter()
+        .copied()
+        .zip(ends.chain([node_end]))
+        .filter(|(_, end)| *end > u64::from(from))
+        .map(|(idx, end)| (idx, end, hdr.depth - 1))
+        .collect())
 }
 
 /// A node's `eh_max`: its capacity.
@@ -261,14 +319,16 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             inode.generation,
             bytes,
         );
-        self.write_block(block, bytes).await
+        self.write_block(block, bytes).await?;
+        self.note_block_map(inode_no);
+        Ok(())
     }
 
     /// Allocate a block at or after `goal` in `goal`'s group, falling back
     /// to the first free block anywhere (`ext4_ext_find_goal` + allocator).
-    pub(super) async fn alloc_block_near(&self, goal: u64) -> Result<u64, FsError> {
+    async fn alloc_block_near(&self, goal: u64, reserve: Reserve) -> Result<u64, FsError> {
         let _allocation = self.allocation_lock.lock().await;
-        self.alloc_block_locked(Some(goal)).await
+        self.alloc_block_locked(Some(goal), reserve).await
     }
 
     /// File data: zeros for a new or unwritten block, straight to the
@@ -377,6 +437,74 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok(path)
     }
 
+    /// Read the child node `idx` of a node at depth `depth + 1` and check
+    /// it as [`Self::extent_path`] checks each node it descends to
+    /// (`read_extent_tree_block`), before its entries are freed or moved.
+    /// `end` is where the child's range ends: the key after `idx`, or its
+    /// parent's own end. A walk of the whole tree visits no block twice: the
+    /// depth falls by one per level, and siblings hold disjoint ranges.
+    async fn extent_child(
+        &self,
+        inode_no: u32,
+        inode: &Inode,
+        idx: &ExtentIndex,
+        end: u64,
+        depth: u16,
+    ) -> Result<(Vec<u8>, ExtentHeader), FsError> {
+        let mut child = vec![0u8; self.block_size()];
+        self.read_block(idx.leaf, &mut child).await?;
+        let checked = self
+            .check_extent_node(inode_no, inode, &child, depth, Some(idx.logical))
+            .and_then(|hdr| {
+                let last = match hdr.entries {
+                    0 => return Ok(hdr),
+                    n => &child[usize::from(n) * 12..][..12],
+                };
+                let stop = if hdr.is_leaf() {
+                    ExtentLeaf::parse(last).map(|e| u64::from(e.logical) + u64::from(e.len))
+                } else {
+                    ExtentIndex::parse(last).map(|i| u64::from(i.logical) + 1)
+                };
+                stop.filter(|&stop| stop <= end).ok_or_else(corrupt)?;
+                Ok(hdr)
+            });
+        let hdr = self.record_bad_node(inode_no, idx.leaf, checked).await?;
+        Ok((child, hdr))
+    }
+
+    /// Check the root node as [`Self::extent_child`] checks the others.
+    async fn extent_root(
+        &self,
+        inode_no: u32,
+        inode: &Inode,
+    ) -> Result<(Vec<u8>, ExtentHeader), FsError> {
+        let root = root_bytes(inode);
+        let checked = ExtentHeader::parse(&root)
+            .ok_or(FsError::Corrupted)
+            .and_then(|hdr| self.check_extent_node(inode_no, inode, &root, hdr.depth, None));
+        let hdr = self.record_bad_node(inode_no, 0, checked).await?;
+        Ok((root, hdr))
+    }
+
+    /// `ext4_error_inode_err` for a node [`Self::check_extent_node`] refused.
+    async fn record_bad_node<T>(
+        &self,
+        inode_no: u32,
+        block: u64,
+        checked: Result<T, FsError>,
+    ) -> Result<T, FsError> {
+        if let Err(error) = &checked {
+            self.fs_error(ErrorSite {
+                func: "__ext4_ext_check",
+                ino: inode_no,
+                block,
+                errno: fs_errno(error),
+            })
+            .await;
+        }
+        checked
+    }
+
     /// Free blocks nothing on disk refers to yet (the rollback before a
     /// commit write). A failure leaves the block allocated: a leak e2fsck
     /// reclaims, never a double use.
@@ -456,6 +584,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let spb = (self.block_size() / 512) as u32;
         let fresh_count = u32::from(fresh.is_some());
         let fresh_blocks: Vec<u64> = fresh.into_iter().collect();
+        // `EXT4_GET_BLOCKS_METADATA_NOFAIL`: a change to blocks the file
+        // already has must not fail for want of a tree block.
+        let reserve = match fresh {
+            Some(_) => Reserve::Keep,
+            None => Reserve::Use,
+        };
         let mut saved = *inode;
         let leaf_i = path.len() - 1;
         let leaf_max = node_max(&path[leaf_i].bytes);
@@ -501,7 +635,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             } else {
                 path[1].block.saturating_sub(1)
             };
-            let grown = match self.alloc_block_near(goal).await {
+            let grown = match self.alloc_block_near(goal, reserve).await {
                 Ok(block) => block,
                 Err(error) => {
                     self.discard_blocks(&fresh_blocks).await;
@@ -569,14 +703,27 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let bs = self.block_size();
         let block_max = self.extent_block_max();
 
-        // `ext4_ext_split`: the entries past the leaf's capacity move to a
-        // new leaf; every full index level between it and `at` gets a new
-        // node holding the new child and the entries right of the path.
-        let (keep, moved) = entries.split_at(usize::from(leaf_max));
+        // `ext4_ext_split`: entries move to a new leaf; every full index
+        // level between it and `at` gets a new node holding the new child
+        // and the entries right of the path. A file growing at its end
+        // leaves the old leaf full. Anywhere else the leaf is halved, so
+        // that the next change near by finds room in either.
+        let old_end = ExtentHeader::parse(&path[leaf_i].bytes)
+            .ok_or(FsError::Corrupted)
+            .and_then(|hdr| decode_leaves(&path[leaf_i].bytes, &hdr))?
+            .last()
+            .map_or(0, |e| u64::from(e.logical) + u64::from(e.len));
+        let full = usize::from(leaf_max);
+        let keep = if u64::from(entries[full].logical) >= old_end {
+            full
+        } else {
+            entries.len() / 2
+        };
+        let (keep, moved) = entries.split_at(keep);
         let border = moved[0].logical;
         let mut blocks = Vec::with_capacity(leaf_i - at);
         for _ in at..leaf_i {
-            match self.alloc_block_near(moved[0].physical).await {
+            match self.alloc_block_near(moved[0].physical, reserve).await {
                 Ok(block) => blocks.push(block),
                 Err(error) => {
                     self.discard_blocks(&blocks).await;
@@ -639,6 +786,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             if at == 0 {
                 self.write_inode(inode_no, inode).await?;
             }
+            self.note_extents_move(inode_no);
             for node in &mut path[at + 1..=leaf_i] {
                 self.write_path_node(inode_no, inode, node).await?;
             }
@@ -699,7 +847,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                     physical: phys + 1,
                 });
             }
+            let written = i + usize::from(logical > e.logical);
             entries.splice(i..=i, repl);
+            merge_at(&mut entries, written);
             // Its old contents are "unwritten": what a partial write does
             // not cover must read back as zeros.
             self.zero_block(phys).await?;
@@ -711,33 +861,22 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let goal = prev.map_or(0, |p| {
             entries[p].physical + (logical - entries[p].logical) as u64
         });
-        let block = self.alloc_block_near(goal).await?;
+        let block = self.alloc_block_near(goal, Reserve::Keep).await?;
         if let Err(error) = self.zero_block(block).await {
             self.discard_blocks(&[block]).await;
             return Err(error);
         }
-        let merges = prev.is_some_and(|p| {
-            let e = &entries[p];
-            !e.is_uninitialized
-                && e.logical + e.len as u32 == logical
-                && e.physical + e.len as u64 == block
-                && e.len < EXT_INIT_MAX_LEN
-        });
-        match prev {
-            Some(p) if merges => entries[p].len += 1,
-            _ => {
-                let at = prev.map_or(0, |p| p + 1);
-                entries.insert(
-                    at,
-                    ExtentLeaf {
-                        logical,
-                        len: 1,
-                        is_uninitialized: false,
-                        physical: block,
-                    },
-                );
-            }
-        }
+        let at = prev.map_or(0, |p| p + 1);
+        entries.insert(
+            at,
+            ExtentLeaf {
+                logical,
+                len: 1,
+                is_uninitialized: false,
+                physical: block,
+            },
+        );
+        merge_at(&mut entries, at);
         self.store_leaf(inode_no, inode, path, entries, Some(block))
             .await?;
         Ok(block)
@@ -785,29 +924,18 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let goal = prev.map_or(0, |p| {
             entries[p].physical + (logical - entries[p].logical) as u64
         });
-        let block = self.alloc_block_near(goal).await?;
-        let merges = prev.is_some_and(|p| {
-            let e = &entries[p];
-            e.is_uninitialized
-                && e.logical + e.len as u32 == logical
-                && e.physical + e.len as u64 == block
-                && e.len < EXT_UNWRITTEN_MAX_LEN
-        });
-        match prev {
-            Some(p) if merges => entries[p].len += 1,
-            _ => {
-                let at = prev.map_or(0, |p| p + 1);
-                entries.insert(
-                    at,
-                    ExtentLeaf {
-                        logical,
-                        len: 1,
-                        is_uninitialized: true,
-                        physical: block,
-                    },
-                );
-            }
-        }
+        let block = self.alloc_block_near(goal, Reserve::Keep).await?;
+        let at = prev.map_or(0, |p| p + 1);
+        entries.insert(
+            at,
+            ExtentLeaf {
+                logical,
+                len: 1,
+                is_uninitialized: true,
+                physical: block,
+            },
+        );
+        merge_at(&mut entries, at);
         self.store_leaf(inode_no, inode, path, entries, Some(block))
             .await?;
         Ok(true)
@@ -967,8 +1095,31 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         from: u32,
         delta: i64,
     ) -> Result<(), FsError> {
-        let mut root = root_bytes(inode);
-        self.extent_shift_node(inode_no, *inode, &mut root, from, delta, 0)
+        let (mut root, hdr) = self.extent_root(inode_no, inode).await?;
+        // Every node that will move is checked before the first is written:
+        // a refusal half-way would leave keys that no longer match.
+        // So is that the last extent still ends inside the 32-bit logical
+        // space (`EXT_MAX_BLOCKS`), which blocks allocated past EOF can
+        // leave no room for.
+        let fits = |node: &[u8], hdr: &ExtentHeader| -> Result<bool, FsError> {
+            if !hdr.is_leaf() {
+                return Ok(true);
+            }
+            let last = decode_leaves(node, hdr)?.pop();
+            let end = last.map_or(0, |e| i64::from(e.logical) + i64::from(e.len));
+            Ok(end + delta <= i64::from(u32::MAX))
+        };
+        let mut fit = fits(&root, &hdr)?;
+        let mut stack = children_past(&root, &hdr, from, LOGICAL_END)?;
+        while let Some((idx, end, depth)) = stack.pop() {
+            let (node, hdr) = self.extent_child(inode_no, inode, &idx, end, depth).await?;
+            fit &= fits(&node, &hdr)?;
+            stack.extend(children_past(&node, &hdr, from, end)?);
+        }
+        if !fit {
+            return Err(FsError::InvalidData);
+        }
+        self.extent_shift_node(inode_no, *inode, (&mut root, hdr), from, delta, LOGICAL_END)
             .await?;
         store_root(inode, &root);
         Ok(())
@@ -978,19 +1129,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         &'a self,
         inode_no: u32,
         inode: Inode,
-        node: &'a mut [u8],
+        (node, hdr): (&'a mut [u8], ExtentHeader),
         from: u32,
         delta: i64,
-        level: usize,
+        end: u64,
     ) -> super::TreeFuture<'a, ()> {
         alloc::boxed::Box::pin(async move {
-            if level > 8 {
-                return Err(corrupt());
-            }
             let moved = |logical: u32| -> Result<u32, FsError> {
                 u32::try_from(i64::from(logical) + delta).map_err(|_| corrupt())
             };
-            let hdr = ExtentHeader::parse(node).ok_or_else(corrupt)?;
             if hdr.is_leaf() {
                 let mut entries = decode_leaves(node, &hdr)?;
                 for e in entries.iter_mut().filter(|e| e.logical >= from) {
@@ -1005,14 +1152,20 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             for k in 0..indexes.len() {
                 // A child may hold extents at `from` or beyond only if the
                 // next key (its range's end) lies past `from`.
-                let hi = indexes
-                    .get(k + 1)
-                    .map_or(u64::MAX, |n| u64::from(n.logical));
+                let hi = indexes.get(k + 1).map_or(end, |n| u64::from(n.logical));
                 if hi > u64::from(from) {
-                    let mut child = vec![0u8; self.block_size()];
-                    self.read_block(indexes[k].leaf, &mut child).await?;
-                    self.extent_shift_node(inode_no, inode, &mut child, from, delta, level + 1)
+                    let (mut child, child_hdr) = self
+                        .extent_child(inode_no, &inode, &indexes[k], hi, hdr.depth - 1)
                         .await?;
+                    self.extent_shift_node(
+                        inode_no,
+                        inode,
+                        (&mut child, child_hdr),
+                        from,
+                        delta,
+                        hi,
+                    )
+                    .await?;
                     self.write_extent_node(inode_no, &inode, indexes[k].leaf, &mut child)
                         .await?;
                 }
@@ -1027,22 +1180,39 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         })
     }
 
-    /// `ext4_ext_remove_space(inode, 0, EXT_MAX_BLOCKS - 1)`: free every
-    /// extent and every tree block, leave an empty depth-0 root. Returns the
-    /// number of 512-byte sectors released.
-    pub(super) async fn extent_free_all(
+    /// The last extent that starts below logical `stop`: its first block and
+    /// the block after its last, which can lie past `stop`. `None` when there
+    /// is none. A leaf that holds no extent there although its key is below
+    /// `stop` counts as one block at that key, so a caller going backwards
+    /// passes it, and removes it if it is empty.
+    pub(super) async fn extent_before(
         &self,
-        inode: &mut Inode,
-        deferred: &mut FreeList,
-    ) -> Result<u32, FsError> {
-        let freed = self
-            .extent_free_subtree(0, root_bytes(inode), deferred)
-            .await?;
-        let mut root = root_bytes(inode);
-        root.iter_mut().for_each(|b| *b = 0);
-        write_header(&mut root, 0, ROOT_MAX, 0);
-        store_root(inode, &root);
-        Ok(freed)
+        inode_no: u32,
+        inode: &Inode,
+        stop: u64,
+    ) -> Result<Option<(u64, u64)>, FsError> {
+        let Some(at) = stop.checked_sub(1) else {
+            return Ok(None);
+        };
+        // Nothing is mapped at or past 2^32.
+        let at = u32::try_from(at).unwrap_or(u32::MAX);
+        let path = self.extent_path(inode_no, inode, at).await?;
+        let leaf = &path.last().ok_or_else(corrupt)?.bytes;
+        let hdr = ExtentHeader::parse(leaf).ok_or_else(corrupt)?;
+        let entries = decode_leaves(leaf, &hdr)?;
+        if let Some(e) = entries.iter().rfind(|e| e.logical <= at) {
+            let head = u64::from(e.logical);
+            return Ok(Some((head, head + u64::from(e.len))));
+        }
+        let Some(above) = path.len().checked_sub(2).map(|k| &path[k].bytes) else {
+            return Ok(None);
+        };
+        let hdr = ExtentHeader::parse(above).ok_or_else(corrupt)?;
+        let slot = path[path.len() - 1].slot_in_parent;
+        let key = decode_indexes(above, &hdr)?.get(slot).map(|i| i.logical);
+        Ok(key
+            .filter(|&key| key <= at)
+            .map(|key| (u64::from(key), u64::from(key) + 1)))
     }
 
     /// `ext4_ext_remove_space(inode, first, end - 1)`: free every block
@@ -1071,9 +1241,16 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let mut freed = self
             .extent_split_around(inode_no, inode, first, end, deferred)
             .await?;
-        let mut root = root_bytes(inode);
+        let (mut root, hdr) = self.extent_root(inode_no, inode).await?;
         let (entries, sub, _) = self
-            .extent_trim_node(inode_no, *inode, &mut root, (first, end), 0, deferred)
+            .extent_trim_node(
+                inode_no,
+                *inode,
+                (&mut root, hdr),
+                (first, end),
+                LOGICAL_END,
+                deferred,
+            )
             .await?;
         freed = freed.saturating_add(sub);
         if entries == 0 {
@@ -1130,7 +1307,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok(u32::from(skip - head).saturating_mul(spb))
     }
 
-    /// Trim one node (`node`, already read) of the logical blocks in
+    /// Trim one node (`node`, already read and checked) of the logical blocks in
     /// `first..end`, writing back every child it keeps. Returns the node's
     /// remaining entry count, the sectors freed beneath it, and the first
     /// logical block it still maps (for the parent's index key). The node
@@ -1140,19 +1317,13 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         &'a self,
         inode_no: u32,
         inode: Inode,
-        node: &'a mut [u8],
+        (node, hdr): (&'a mut [u8], ExtentHeader),
         (first, end): (u32, u64),
-        level: usize,
+        node_end: u64,
         deferred: &'a mut FreeList,
     ) -> super::TreeFuture<'a, (usize, u32, Option<u32>)> {
         alloc::boxed::Box::pin(async move {
-            // The tree's depth is bounded by `eh_depth` (at most 5); refuse a
-            // loop rather than recurse without end on a corrupt tree.
-            if level > 8 {
-                return Err(corrupt());
-            }
             let spb = (self.block_size() / 512) as u32;
-            let hdr = ExtentHeader::parse(node).ok_or_else(corrupt)?;
             let first64 = u64::from(first);
             let mut freed = 0u32;
             if hdr.is_leaf() {
@@ -1194,32 +1365,38 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             let mut kept = Vec::new();
             for (k, mut idx) in indexes.iter().copied().enumerate() {
                 // The child maps [idx.logical, next key); the last child
-                // runs to the end of the logical space.
+                // runs to the end of its parent's range.
                 let lo = u64::from(idx.logical);
                 let hi = indexes
                     .get(k + 1)
-                    .map_or(u64::MAX, |n| u64::from(n.logical));
+                    .map_or(node_end, |n| u64::from(n.logical));
                 if hi <= first64 || lo >= end {
                     kept.push(idx);
                     continue;
                 }
-                let mut child = vec![0u8; self.block_size()];
-                self.read_block(idx.leaf, &mut child).await?;
                 if lo >= first64 && hi <= end {
                     // The whole subtree lies inside the range.
                     freed = freed.saturating_add(
-                        self.extent_free_subtree(idx.leaf, child, &mut *deferred)
-                            .await?,
+                        self.extent_free_subtree(
+                            inode_no,
+                            &inode,
+                            (idx, hi, hdr.depth - 1),
+                            &mut *deferred,
+                        )
+                        .await?,
                     );
                     continue;
                 }
+                let (mut child, child_hdr) = self
+                    .extent_child(inode_no, &inode, &idx, hi, hdr.depth - 1)
+                    .await?;
                 let (left, sub, head) = self
                     .extent_trim_node(
                         inode_no,
                         inode,
-                        &mut child,
+                        (&mut child, child_hdr),
                         (first, end),
-                        level + 1,
+                        hi,
                         &mut *deferred,
                     )
                     .await?;
@@ -1246,40 +1423,214 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         })
     }
 
-    /// Free the subtree rooted at `block` (`0` = the in-inode root, which is
-    /// not itself freed), every extent's blocks and every tree block in it.
-    /// Returns the number of 512-byte sectors released.
+    /// Free the subtree that an index entry names, given with the end of
+    /// its range and its node's depth: every extent's blocks and every tree
+    /// block in it. Returns the number of 512-byte sectors released.
     async fn extent_free_subtree(
         &self,
-        block: u64,
-        node: Vec<u8>,
+        inode_no: u32,
+        inode: &Inode,
+        subtree: (ExtentIndex, u64, u16),
         deferred: &mut FreeList,
     ) -> Result<u32, FsError> {
         let spb = (self.block_size() / 512) as u32;
         let mut freed = 0u32;
-        // Depth-first over (block, bytes) nodes.
-        let mut stack: Vec<(u64, Vec<u8>)> = vec![(block, node)];
-        let mut budget = 1usize << 20;
-        while let Some((block, node)) = stack.pop() {
-            budget = budget.checked_sub(1).ok_or_else(corrupt)?;
-            let hdr = ExtentHeader::parse(&node).ok_or_else(corrupt)?;
+        // Depth-first over index entries, each node read as it is reached.
+        let mut stack = vec![subtree];
+        while let Some((idx, end, depth)) = stack.pop() {
+            let (node, hdr) = self.extent_child(inode_no, inode, &idx, end, depth).await?;
             if hdr.is_leaf() {
                 for e in decode_leaves(&node, &hdr)? {
                     deferred.push_run(e.physical, u64::from(e.len));
                     freed = freed.saturating_add(u32::from(e.len).saturating_mul(spb));
                 }
             } else {
-                for idx in decode_indexes(&node, &hdr)? {
-                    let mut child = vec![0u8; self.block_size()];
-                    self.read_block(idx.leaf, &mut child).await?;
-                    stack.push((idx.leaf, child));
-                }
+                stack.extend(children_past(&node, &hdr, 0, end)?);
             }
-            if block != 0 {
-                deferred.push(block);
-                freed = freed.saturating_add(spb);
-            }
+            deferred.push(idx.leaf);
+            freed = freed.saturating_add(spb);
         }
         Ok(freed)
+    }
+}
+
+/// ext2/ext4 writeback batch planner (#3276; Linux
+/// `ext4_writepages` / mpage allocation clustering): allocating
+/// folios (delayed allocation) need the inode lock and journal
+/// credits; non-allocating folios (already mapped) can write under
+/// no inode lock. Mixing them in one batch under the lock is the
+/// concurrency defect; the planner splits a folio run into
+/// allocating and non-allocating batches with credit estimates.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WritebackFolio {
+    pub index: u64,
+    /// Delayed allocation: no block mapped yet.
+    pub allocating: bool,
+    pub dirty: bool,
+    pub writeback: bool,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WritebackBatchKind {
+    Allocating,
+    NonAllocating,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WritebackBatch {
+    pub kind: WritebackBatchKind,
+    pub first_index: u64,
+    pub folio_count: u32,
+    /// Journal credits the batch needs (allocating only).
+    pub credits: u64,
+    /// Whether the inode lock must be held for this batch.
+    pub needs_inode_lock: bool,
+}
+
+/// Credits per allocating folio: bitmap + group descriptor +
+/// extent/inode block, matching the orphan-split accounting shape.
+#[cfg(test)]
+pub const WRITEBACK_CREDITS_PER_ALLOC_FOLIO: u64 = 3;
+
+/// Plan the first batch from a folio slice (sorted by index):
+/// consecutive dirty, not-under-writeback folios of the same
+/// allocating class, capped by `max_batch`. Clean or in-flight
+/// folios break the batch.
+#[cfg(test)]
+pub fn writeback_plan_batch(folios: &[WritebackFolio], max_batch: u32) -> Option<WritebackBatch> {
+    let first = folios.iter().find(|f| f.dirty && !f.writeback)?;
+    let kind = if first.allocating {
+        WritebackBatchKind::Allocating
+    } else {
+        WritebackBatchKind::NonAllocating
+    };
+    let mut count = 0u32;
+    let mut expected = first.index;
+    for folio in folios.iter().skip_while(|f| f.index != first.index) {
+        if !folio.dirty || folio.writeback || folio.index != expected {
+            break;
+        }
+        let folio_kind = if folio.allocating {
+            WritebackBatchKind::Allocating
+        } else {
+            WritebackBatchKind::NonAllocating
+        };
+        if folio_kind != kind || count >= max_batch.max(1) {
+            break;
+        }
+        count += 1;
+        expected += 1;
+    }
+    Some(WritebackBatch {
+        kind,
+        first_index: first.index,
+        folio_count: count,
+        credits: if kind == WritebackBatchKind::Allocating {
+            u64::from(count) * WRITEBACK_CREDITS_PER_ALLOC_FOLIO
+        } else {
+            0
+        },
+        needs_inode_lock: kind == WritebackBatchKind::Allocating,
+    })
+}
+
+/// Whole-run batch count, for the caller to decide whether the
+/// inode lock is needed at all for this writeback pass.
+#[cfg(test)]
+pub fn writeback_batch_count(folios: &[WritebackFolio], max_batch: u32) -> u32 {
+    let mut remaining: &[WritebackFolio] = folios;
+    let mut batches = 0;
+    while let Some(batch) = writeback_plan_batch(remaining, max_batch) {
+        batches += 1;
+        let end = batch.first_index + u64::from(batch.folio_count);
+        let advance = remaining
+            .iter()
+            .position(|f| f.index >= end)
+            .unwrap_or(remaining.len());
+        remaining = &remaining[advance..];
+        if remaining.is_empty() {
+            break;
+        }
+    }
+    batches
+}
+
+/// Whether any folio in the run needs allocation (and therefore
+/// the inode lock + journal transaction) this pass.
+#[cfg(test)]
+pub fn writeback_needs_allocation(folios: &[WritebackFolio]) -> bool {
+    folios
+        .iter()
+        .any(|f| f.dirty && !f.writeback && f.allocating)
+}
+
+/// Cluster size decision: allocation clustering groups folios into
+/// one extent allocation; the cluster is bounded by the extent
+/// tree's contiguous run and the journal credit budget.
+#[cfg(test)]
+pub fn writeback_cluster_folios(contiguous_folios: u32, credit_budget: u64) -> u32 {
+    let by_credits = (credit_budget / WRITEBACK_CREDITS_PER_ALLOC_FOLIO) as u32;
+    contiguous_folios.min(by_credits.max(1))
+}
+
+#[cfg(test)]
+mod wave3_ext2_writeback_batch_tests {
+    use super::*;
+
+    fn folio(index: u64, allocating: bool) -> WritebackFolio {
+        WritebackFolio {
+            index,
+            allocating,
+            dirty: true,
+            writeback: false,
+        }
+    }
+
+    #[test]
+    fn batches_split_on_allocating_class() {
+        let folios = [
+            folio(0, false),
+            folio(1, false),
+            folio(2, true),
+            folio(3, true),
+        ];
+        let batch = writeback_plan_batch(&folios, 16).unwrap();
+        assert_eq!(batch.kind, WritebackBatchKind::NonAllocating);
+        assert_eq!(batch.folio_count, 2);
+        assert!(!batch.needs_inode_lock);
+        assert_eq!(writeback_batch_count(&folios, 16), 2);
+        assert!(writeback_needs_allocation(&folios));
+    }
+
+    #[test]
+    fn allocating_batch_credits_and_lock() {
+        let folios = [folio(5, true), folio(6, true), folio(7, true)];
+        let batch = writeback_plan_batch(&folios, 16).unwrap();
+        assert_eq!(batch.credits, 9);
+        assert!(batch.needs_inode_lock);
+        assert_eq!(batch.first_index, 5);
+    }
+
+    #[test]
+    fn clean_and_inflight_break_batches() {
+        let mut folios = [folio(0, false), folio(1, false), folio(2, false)];
+        folios[1].writeback = true;
+        let batch = writeback_plan_batch(&folios, 16).unwrap();
+        assert_eq!(batch.folio_count, 1);
+        let clean = [WritebackFolio {
+            dirty: false,
+            ..folio(0, false)
+        }];
+        assert_eq!(writeback_plan_batch(&clean, 16), None);
+    }
+
+    #[test]
+    fn cluster_bounded_by_credits() {
+        assert_eq!(writeback_cluster_folios(100, 30), 10);
+        assert_eq!(writeback_cluster_folios(5, 300), 5);
+        assert_eq!(writeback_cluster_folios(5, 0), 1);
     }
 }

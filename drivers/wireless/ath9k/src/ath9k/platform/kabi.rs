@@ -123,7 +123,7 @@ pub fn install_entropy() {
 /// calibration, channel and transmit-power admission reads a current
 /// snapshot, and admission closes when the host has no domain.
 ///
-/// The export returns one NRGD v1 record (decoded by
+/// The export returns one NRGD record (decoded by
 /// `narf_wireless::reg::parse_domain_record`) and always bootstraps the staged signed policy when no domain is
 /// installed, so `snapshot` and `ensure_domain` read the same thing here
 /// (built in, only `ensure_domain` bootstraps). There is no revision: every
@@ -136,8 +136,8 @@ pub mod regdb {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct NoDomain;
 
-    /// NRGD v1: a 12-byte header and at most 64 rules of 16 bytes.
-    const MAX_RECORD: usize = 12 + 64 * 16;
+    /// NRGD: a 12-byte header and at most 64 rules of 16 (v1) or 20 (v2) bytes.
+    const MAX_RECORD: usize = 12 + 64 * 20;
 
     /// The last record and its parse.
     static CACHE: SpinLock<Option<(Vec<u8>, Arc<RegulatoryDomain>)>> = SpinLock::new(None);

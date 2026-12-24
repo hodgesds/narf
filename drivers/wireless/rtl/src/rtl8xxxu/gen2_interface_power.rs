@@ -214,9 +214,12 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static> Device<C, B> {
         };
         if spawn {
             let device = self.clone();
-            crate::platform::scheduler::spawn(async move {
+            // Boxed: constructing the run_admin future by value in
+            // this sync callback was a 60 KiB stack frame
+            // (frame-budget gate, ci 50418063293).
+            crate::platform::scheduler::spawn(alloc::boxed::Box::pin(async move {
                 device.run_admin().await;
-            });
+            }));
         }
     }
     /// `rtl.ko`: the `IFF_UP` a module never receives (the netif bridge owns
@@ -333,9 +336,12 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static> Device<C, B> {
         }
         if spawn {
             let device = self.clone();
-            crate::platform::scheduler::spawn(async move {
+            // Boxed: constructing the run_admin future by value in
+            // this sync callback was a 60 KiB stack frame
+            // (frame-budget gate, ci 50418063293).
+            crate::platform::scheduler::spawn(alloc::boxed::Box::pin(async move {
                 device.run_admin().await;
-            });
+            }));
         }
         result.map_err(|_| WirelessError::HardwareError)
     }
@@ -351,15 +357,18 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static> Device<C, B> {
             };
             let mut state = self.state.lock().await;
             state.clear_transmit();
+            // Heap-built sub-futures, as in interface_power::run_admin:
+            // by-value park/wake state machines inflate this frame, and
+            // a direct `Box::pin(..)` still reserves the child slot.
             let result = if event.up() && event.current() {
                 // Every real UP follows initial DOWN or a real DOWN; a
                 // coalesced reversal still retires the old association.
-                match state.park().await {
-                    Ok(()) => state.wake().await,
+                match crate::future_heap::build(|| state.park()).await {
+                    Ok(()) => crate::future_heap::build(|| state.wake()).await,
                     Err(error) => Err(error),
                 }
             } else {
-                state.park().await
+                crate::future_heap::build(|| state.park()).await
             };
             if result.is_err() {
                 state.slot = Slot::Failed;
@@ -385,7 +394,7 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static> Device<C, B> {
             if event.up() && !current && same {
                 // Registration loss during a wake cannot publish to a
                 // successor; finish this device's park and close it.
-                let _ = state.park().await;
+                let _ = crate::future_heap::build(|| state.park()).await;
                 drop(state);
                 self.close();
                 self.admin.lock().running = false;

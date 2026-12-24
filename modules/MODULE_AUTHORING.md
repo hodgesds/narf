@@ -56,11 +56,19 @@ architecture-comparison overview, see the workspace-root
 > before loading it on a kernel with per-symbol CRC enforcement on the
 > load path.
 >
-> Production kernels require an Ed25519 signature. Configure their trusted
-> raw public keys with the absolute build-time path
-> `NARF_MODULE_TRUSTED_KEYS`, one 64-hex-digit key per line. Have the release
-> signer sign the exact final raw or compressed module bytes. For a compressed
-> production module, build the envelope first and attach the signature second:
+> Production kernels require a module signature from a trusted signer:
+> Ed25519, ML-DSA-65 (FIPS 204, post-quantum), or both. Configure the
+> trusted raw public keys with absolute build-time paths, one key per line
+> in hex: `NARF_MODULE_TRUSTED_KEYS` for Ed25519 (64 hex digits) and
+> `NARF_MODULE_TRUSTED_MLDSA_KEYS` for ML-DSA-65 (3904 hex digits, the
+> 1952-byte encoded key). `NARF_MODULE_SIGNATURE_POLICY` picks what the
+> kernel requires: `any` (default; either kind or both), `pq` (an
+> ML-DSA-65 signature, alone or with Ed25519) or `dual` (both). Every
+> signature a module carries must verify, whatever the policy.
+>
+> Have the release signer sign the exact final raw or compressed module
+> bytes. For a compressed production module, build the envelope first and
+> attach the signature second:
 >
 > ```sh
 > cargo narf build build-module --package <your-crate> --arch x86_64 \
@@ -70,12 +78,31 @@ architecture-comparison overview, see the workspace-root
 >   --signature module.sig --public-key module.pub
 > ```
 >
-> cargo narf verifies the detached signature before writing the fixed `NRFM`
-> trailer. The signature covers the compressed `NRFCMOD` header and LZ4 bytes,
-> so production kernels authenticate before allocating the bounded (32 MiB
-> maximum) output buffer or running the decompressor. Unsigned modules are
-> accepted only by kernels built with the explicit developer/CI
-> `module-allow-unsigned` feature.
+> The ML-DSA-65 signature is pure ML-DSA over the module bytes themselves
+> (as Linux signs modules with ML-DSA), with the FIPS 204 context string
+> `narf-module-v2`, so a module signature is valid for nothing else the
+> key signs. With OpenSSL 3.5 or later:
+>
+> ```sh
+> openssl pkeyutl -sign -rawin -inkey mldsa65.pem -in module.ko.lz4 \
+>   -pkeyopt context-string:narf-module-v2 -out module.mldsa
+> openssl pkey -in mldsa65.pem -pubout -outform DER -out mldsa65.pub.der
+> # ML-DSA-65 only; add --signature/--public-key as well for a dual signature.
+> cargo narf build attach-module-signature --module module.ko.lz4 \
+>   --mldsa-signature module.mldsa --mldsa-public-key mldsa65.pub.der
+> ```
+>
+> `--mldsa-public-key` takes the raw 1952-byte key or the DER
+> SubjectPublicKeyInfo above. `build-module` accepts the same four signing
+> options. cargo narf verifies every detached signature before writing the
+> `NRFM` trailer: the fixed 104-byte version 1 trailer for Ed25519 alone
+> (unchanged, so existing signed modules keep loading), a version 2
+> trailer otherwise (layout in `modules/src/sign.rs`). The signature covers
+> the compressed `NRFCMOD` header and LZ4 bytes, so production kernels
+> authenticate before allocating the bounded (32 MiB maximum) output buffer
+> or running the decompressor. Unsigned modules are accepted only by
+> kernels built with the explicit developer/CI `module-allow-unsigned`
+> feature.
 >
 > Out-of-line `core`, `alloc` and `compiler_builtins` code, and code
 > from kernel-free dependency crates, is linked into the `.ko` from the
@@ -301,6 +328,7 @@ So the surface is small and grows deliberately. Today:
 | `narf_netif_monitor_begin` | `(u64, u32, *mut u64) -> i32` | begin AF_PACKET monitor publication on this module's own device/interface; returns an opaque token; requires `NetIface` |
 | `narf_netif_monitor_frame` | `(u64, u64, *const u8, usize) -> i32` | publish one radiotap+MPDU buffer only to AF_PACKET, under a monitor token; requires `NetIface` |
 | `narf_netif_monitor_end` | `(u64, u64) -> i32` | end the capture a monitor token issued and drop its handle; requires `NetIface` |
+| `narf_netif_monitor_enable_tx` | `(u64, u64, usize) -> i32` | register the module radiotap injection callback `extern "C" fn(dev, frame, len) -> i32` for a monitor token capture generation; retired with the generation; requires `NetIface` |
 | `narf_wireless_open` | `(u64, u32, u32, *mut u64) -> i32` | open a versioned permanent wireless host on this module's existing probe device; requires `NetIface` |
 | `narf_wireless_open_with_event` | `(u64, u32, u32, usize, *mut u64) -> i32` | open a versioned permanent wireless host with a per-session event callback for native-to-module control-plane events; requires `NetIface` |
 | `narf_wireless_submit` | `(u64, u64, u32, *const u8, usize, *mut u64) -> i32` | copy one bounded family-protocol request into retained host work; only poll's terminal result completes it; requires `NetIface` |
@@ -347,10 +375,13 @@ So the surface is small and grows deliberately. Today:
 | `narf_usb_serial_tx` | `(u64, u32, *mut u8, usize, *mut usize) -> i32` | take bytes writers queued on the node |
 | `narf_usb_serial_rx` | `(u64, u32, *const u8, usize) -> i32` | deliver received bytes to readers; returns bytes accepted |
 | `narf_usb_set_interface` | `(u64, u8, u8, usize, u64, *mut u64) -> i32` | select an alternate setting: reconfigure its endpoints (isochronous IN included) and send `SET_INTERFACE`; `-16` while a transfer is pending on the old endpoints; returns a request id |
-| `narf_usb_video_register` | `(u64, u8, usize, u64, *mut u32) -> i32` | publish `/dev/video<N>` for a VideoStreaming interface; formats come from its descriptors; the event callback runs on each STREAMON / STREAMOFF |
+| `narf_usb_video_register` | `(u64, u8, usize, u64, *mut u32) -> i32` | publish `/dev/video<N>` for a VideoStreaming interface; formats and controls come from its descriptors; the event callback runs on each STREAMON / STREAMOFF and each relayed control request |
 | `narf_usb_video_request` | `(u64, u32, *mut u32) -> i32` | the waiting request as five `u32`s `[seq, op (1 start, 2 stop), fourcc, width, height]`; `-11` when none waits |
 | `narf_usb_video_done` | `(u64, u32, u32, i32) -> i32` | answer request `seq` with 0 or a negative errno (which fails the ioctl) |
 | `narf_usb_video_frame` | `(u64, u32, *const u8, usize) -> i32` | deliver one whole frame (at most 32 MiB) to the node's readers |
+| `narf_usb_video_interval` | `(u64, u32, *mut u32) -> i32` | the frame interval (100 ns units) the latest start request asks for: the `VIDIOC_S_PARM` choice snapped to the frame size, 30 fps by default |
+| `narf_usb_video_ctrl_request` | `(u64, u32, *mut u32) -> i32` | the waiting control request as six `u32`s `[seq, bRequest, selector, unit, length, SET_CUR data]`, for the camera's VideoControl interface; `-11` when none waits |
+| `narf_usb_video_ctrl_done` | `(u64, u32, u32, i32, *const u8, usize) -> i32` | answer control request `seq` with 0 and the bytes a GET read (at most 8), or a negative errno |
 | `narf_blk_register` | `(u64, *const u8, usize, *const u64, usize, u64) -> i32` | publish a disk: name, geometry `[block size, capacity, max blocks, flags]`, request callback, cookie |
 | `narf_blk_copy_in` | `(u64, u64, u64, u64, usize, usize) -> i32` | inside a write request: copy request bytes into one of the module's DMA buffers |
 | `narf_blk_copy_out` | `(u64, u64, u64, u64, usize, usize) -> i32` | inside a read request: copy DMA buffer bytes into the request |
@@ -379,12 +410,19 @@ So the surface is small and grows deliberately. Today:
 | `narf_acpi_register_notify_handler` | `(*const u8, usize, usize, u64) -> i32` | subscribe a handler to ACPI notify events on a path; `-ENODEV` unknown path, `-EEXIST` duplicate; requires `PlatformDriver` |
 | `narf_acpi_unregister_notify_handler` | `(*const u8, usize, usize) -> i32` | remove a notify subscription; `-ENODEV` when absent; requires `PlatformDriver` |
 | `narf_led_register` | `(*const u8, usize, u32, usize, usize, usize, u64, *const u8, usize) -> i32` | publish an LED with set/get/trigger callbacks and an optional default trigger; requires `PlatformDriver` |
-| `narf_led_unregister` | `(*const u8, usize) -> i32` | remove an LED (driven off first); `-ENODEV` when absent; requires `PlatformDriver` |
+| `narf_led_unregister` | `(*const u8, usize) -> i32` | remove an LED, single-color or multicolor (driven off first); `-ENODEV` when absent; requires `PlatformDriver` |
+| `narf_led_register_multicolor` | `(*const u8, usize, *const u32, usize, u32, usize, u64, *const u8, usize) -> i32` | publish a multicolor LED: name, `LED_COLOR_ID_*` channel table, max brightness, `set_channels(cookie, levels, n)`, cookie, optional default trigger; sysfs gains `multi_index` / `multi_intensity`; requires `PlatformDriver` |
 | `narf_led_register_trigger` | `(*const u8, usize, usize, u64) -> i32` | publish a trigger: `compute(cookie, value, max) -> level`; requires `PlatformDriver` |
 | `narf_led_unregister_trigger` | `(*const u8, usize) -> i32` | remove a trigger; `-EBUSY` while LEDs use it; requires `PlatformDriver` |
 | `narf_led_register_trigger_attrs` | `(*const u8, usize, *const u8, usize, usize, usize, u64) -> i32` | publish a trigger with per-LED sysfs attributes (NUL/newline-separated names): `compute(cookie, led, max, elapsed_ms) -> level`, optional `validate(cookie, attr, attr_len, value, value_len) -> errno`; requires `PlatformDriver` |
 | `narf_led_trigger_param` | `(u64, *const u8, usize, *mut u8, usize, *mut usize) -> i32` | copy a LED's value of one of the trigger's attributes (from inside `compute`); `-ENOENT` unset, `-105` with the needed length; no cap |
 | `narf_led_audio_mic_muted` | `() -> u8` | current audio mic-mute state (0/1) from the LED core; no cap |
+| `narf_led_fw_count` | `(u32) -> i32` | number of firmware LEDs of a kind (`0` GPIO, `1` PWM) in the kernel's table; requires `PlatformDriver:Read` |
+| `narf_led_fw_describe` | `(u32, u32, *mut u8, usize, *mut usize) -> i32` | copy one firmware LED's `key=value` descriptor; `-ENOENT` no entry, `-105` with the needed length; requires `PlatformDriver:Read` |
+| `narf_led_fw_claim` | `(u32, u32) -> i32` | claim a firmware LED for this module; `-EBUSY` held elsewhere, `-EPROBE_DEFER` controller not registered yet; requires `PlatformDriver` |
+| `narf_led_fw_release` | `(u32, u32) -> i32` | release a claim this module holds (unload releases them all); requires `PlatformDriver` |
+| `narf_led_fw_drive` | `(u32, u32, u64) -> i32` | drive a claimed firmware LED: raw GPIO level, or PWM duty in ns; `-EPERM` when not claimed; requires `PlatformDriver` |
+| `narf_led_activity` | `(u32, u32) -> u64` | one system activity counter for a trigger: `0` possible CPUs, `1` CPU online, `2` CPU idle ns, `3` monotonic ns, `4` input-event counter, `5` backlight (`0` off, `1` lit, `2` no panel); unknown source reads `u64::MAX`; requires `PlatformDriver:Read` |
 
 The `more` TX metadata bit is an optional batching hint. PCI and USB
 plain-frame callbacks may enqueue or ring each frame immediately; a burst
@@ -455,6 +493,30 @@ stores the written values per LED, and the trigger's `compute` reads
 them back with `narf_led_trigger_param` using the LED id it was
 called with. A store restarts the trigger's phase on that LED, and an
 optional `validate` callback can refuse a value with `-EINVAL`.
+A LED with several colored channels (an RGB status LED, a
+white-plus-amber charge LED) registers with
+`narf_led_register_multicolor` instead of `narf_led_register`: it
+lists its channel colors as Linux `LED_COLOR_ID_*` values, and the
+LED class keeps brightness, the per-channel `multi_intensity` values
+and the trigger. The module gets one `set_channels` call with every
+channel's level already scaled (`brightness * intensity /
+max_brightness`), so a trigger blinks the LED in the color userspace
+chose. `narf_led_unregister` removes it like any module LED.
+GPIO and PWM LEDs that the firmware describes (`gpio-leds` and
+`pwm-leds` Devicetree nodes) are driven by the module-only
+`drivers/leds/gpio_leds` (`leds-gpio`) and `drivers/leds/pwm_leds`
+(`leds-pwm`). The kernel decodes the nodes into a table; the module
+reads each entry's descriptor with `narf_led_fw_describe` (name,
+default state and trigger, `active-low`, scale and PWM period), claims
+it with `narf_led_fw_claim`, registers the LED with `narf_led_register`
+and drives the line or channel it claimed with `narf_led_fw_drive`. A
+module never gets a controller handle and can drive only what it
+claimed.
+Triggers that follow system state rather than a pattern (Linux's
+`activity`, `cpu`, `input-events` and `backlight`) sample it with
+`narf_led_activity` from `compute` and keep their own last sample in
+module statics; `drivers/leds/cpu` is the example, registering `cpu`
+and one `cpuN` trigger per CPU from one module with the CPU as cookie.
 `drivers/platform/system76_kbd` is the module-only ACPI LED example: it
 publishes `system76_acpi::kbd_backlight` and handles the firmware's
 keyboard hotkeys through the notify export, with no built-in LED.
@@ -1012,7 +1074,7 @@ contexts, disks and interfaces before unmapping the image.
 | Cap requirements | `EXPORT_SYMBOL_GPL` ± LSM hooks | Per-symbol `required_cap` + manifest declare |
 | Isolation | None (driver in TCB) | PKS/MTE per-domain |
 | ABI versioning | per-symbol CRC + `vermagic` | per-symbol CRC + per-kernel `kernel_abi` hash |
-| Signature | Linux-signing-keys / PKCS#7 | `sign::Ed25519Verifier` (Ed25519-over-BLAKE3, fail-closed: unsigned / untrusted-signer / invalid-signature images rejected; unsigned loads only under the developer/CI-only `module-allow-unsigned` feature) |
+| Signature | Linux-signing-keys / PKCS#7 (RSA, ECDSA, ML-DSA) | `sign::SignatureVerifier` (Ed25519-over-BLAKE3, ML-DSA-65, or both; `NARF_MODULE_SIGNATURE_POLICY` any / pq / dual; fail-closed: unsigned / untrusted-signer / invalid-signature images rejected; unsigned loads only under the developer/CI-only `module-allow-unsigned` feature) |
 | Parameters | `module_param!` macro | `.narf_kparams` section + `params::find` |
 
 ## Diagnostics

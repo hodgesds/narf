@@ -252,8 +252,8 @@ pub(in crate::iwlwifi) struct Prepared {
 
 /// Host power for the primary channel, or for a wide span: the lower of
 /// every 20MHz subchannel and of the rules covering the whole interval,
-/// each of which must permit the span's bandwidth and initiation (the
-/// conservative single-rule form of cfg80211 `reg_does_bw_fit`).
+/// each of which must permit initiation, with bandwidth judged by
+/// the shared AUTO_BW span test (cfg80211 `reg_does_bw_fit`, #4073).
 pub(super) fn span_power(domain: &RegulatoryDomain, channel: u8, span: Option<Span>) -> Option<i8> {
     use super::super::connection::host_channel_power;
     let mut power = host_channel_power(domain, channel, true)?;
@@ -270,21 +270,23 @@ pub(super) fn span_power(domain: &RegulatoryDomain, channel: u8, span: Option<Sp
     let base = if channel <= 14 { 2407 } else { 5000 };
     let center = base + 5 * u32::from(span.center);
     let (low, high) = (center - span.mhz() / 2, center + span.mhz() / 2);
-    let mut covering = false;
+    // AUTO_BW span admission (#4073): shared span test instead of the
+    // single-rule fit; NO_IR remains judged per overlapping rule.
+    if !domain.allows_bandwidth(low, high, span.mhz()) {
+        return None;
+    }
     for rule in &domain.rules {
         if rule.freq_end_mhz <= low || rule.freq_start_mhz >= high {
             continue;
         }
         if rule.freq_end_mhz <= rule.freq_start_mhz
-            || rule.max_bandwidth_mhz < span.mhz()
             || rule.flags.contains(narf_wireless::reg::RegFlags::NO_IR)
         {
             return None;
         }
-        covering |= rule.freq_start_mhz <= low && rule.freq_end_mhz >= high;
         power = power.min(rule.max_power_dbm);
     }
-    covering.then_some(power)
+    Some(power)
 }
 
 impl Prepared {

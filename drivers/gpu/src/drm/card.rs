@@ -441,8 +441,9 @@ pub struct DumbBacking {
     pub mmap_offset: u64,
     /// Reference count — Linux GEM objects are refcounted so a buffer
     /// survives handle close while a framebuffer (ADDFB2) still points at
-    /// it. Starts at 1 (the GEM handle); ADDFB2 increments, GEM_CLOSE /
-    /// DESTROY_DUMB and RMFB decrement; the frames are freed only when it
+    /// it. Starts at 1 (the creator's GEM handle). Each open's handle
+    /// ([`Card::open_dumb_handle`]), framebuffer, dma-buf file and mapping
+    /// holds one and drops only its own; the frames are freed only when it
     /// reaches 0. Without this a compositor that closes its GEM handle
     /// right after ADDFB2 (kwin via Mesa GBM) loses its scanout buffer
     /// mid-flight and SETCRTC finds no source to blit.
@@ -1446,6 +1447,12 @@ pub struct Card {
     /// Dumb-buffer physical backings. Kept alive here so the memory
     /// is freed when the GEM handle is destroyed (DESTROY_DUMB / GEM_CLOSE).
     pub dumb_backings: Vec<DumbBacking>,
+    /// The dumb buffers' part of each open's handle table
+    /// (`drm_file::object_idr`): `(open, gem_handle)` while that open holds
+    /// the handle. A buffer has one number on the card, which names it only
+    /// in the opens listed here. Each entry owns one reference of its
+    /// [`DumbBacking`].
+    dumb_handles: Vec<(u64, u32)>,
     /// VirGL resources imported from a render-node dma-buf for KMS scanout.
     pub(crate) virtgpu_imports: Vec<VirtGpuImport>,
     /// KMS property blobs created through MODE_CREATEPROPBLOB.
@@ -1490,8 +1497,9 @@ pub struct Card {
     /// SET_VERSION 1.1+ (drm_set_busid). GET_UNIQUE answers an empty name
     /// until then, which libdrm's drmOpenByName depends on.
     pub(crate) unique_masters: Vec<u64>,
-    /// Dumb-buffer backings [`Card::release_file_framebuffers`] removed,
-    /// for the caller to free once the card lock is dropped.
+    /// Dumb-buffer backings [`Card::release_file_framebuffers`] and
+    /// [`Card::release_file_dumb_handles`] removed, for the caller to free
+    /// once the card lock is dropped.
     released_backing: Vec<(u64, u8)>,
     /// Issued DRM magic tokens: `(magic, open_id, authenticated)`. One magic
     /// per open, allocated on its first `GET_MAGIC` and kept for the life of
@@ -1807,6 +1815,7 @@ impl Card {
             intel_restore_pending: false,
             gem: GemTable::new(),
             dumb_backings: Vec::new(),
+            dumb_handles: Vec::new(),
             virtgpu_imports: Vec::new(),
             property_blobs: Vec::new(),
             committed_modes: Vec::new(),
@@ -2745,6 +2754,56 @@ impl Card {
             .find(|b| b.mmap_offset == mmap_offset)
     }
 
+    /// Whether open `open` holds the dumb buffer handle `gem_handle`.
+    pub fn holds_dumb_handle(&self, open: u64, gem_handle: u32) -> bool {
+        self.dumb_handles.contains(&(open, gem_handle))
+    }
+
+    /// Give a dumb buffer just made by [`Self::register_dumb_backing`] to
+    /// `open`: the reference it was made with becomes that open's handle
+    /// (`drm_gem_handle_create` in `drm_mode_create_dumb`).
+    pub fn grant_dumb_handle(&mut self, open: u64, gem_handle: u32) {
+        self.dumb_handles.push((open, gem_handle));
+    }
+
+    /// Open `open`'s handle for the dumb buffer `gem_handle`: the one it has,
+    /// or a new one with a reference of its own (`drm_gem_prime_fd_to_handle`
+    /// gives a file one handle per buffer). False when no such buffer lives.
+    pub fn open_dumb_handle(&mut self, open: u64, gem_handle: u32) -> bool {
+        if self.holds_dumb_handle(open, gem_handle) {
+            return true;
+        }
+        let held = self.retain_dumb_backing(gem_handle).is_some();
+        if held {
+            self.dumb_handles.push((open, gem_handle));
+        }
+        held
+    }
+
+    /// `drm_gem_handle_delete`: close `open`'s handle `gem_handle` and drop
+    /// the reference it held. `None` when the open holds no such handle, a
+    /// second close included; nothing is dropped then. Otherwise what
+    /// [`Self::remove_dumb_backing`] returns.
+    pub fn close_dumb_handle(&mut self, open: u64, gem_handle: u32) -> Option<Option<(u64, u8)>> {
+        let pos = self
+            .dumb_handles
+            .iter()
+            .position(|&held| held == (open, gem_handle))?;
+        self.dumb_handles.swap_remove(pos);
+        Some(self.remove_dumb_backing(gem_handle))
+    }
+
+    /// `drm_gem_release` for open `open`: close every dumb buffer handle it
+    /// still holds. A backing that goes with one waits in
+    /// [`Card::take_released_backing`].
+    pub fn release_file_dumb_handles(&mut self, open: u64) {
+        while let Some(&(_, gem_handle)) = self.dumb_handles.iter().find(|held| held.0 == open) {
+            if let Some(Some(backing)) = self.close_dumb_handle(open, gem_handle) {
+                self.released_backing.push(backing);
+            }
+        }
+    }
+
     /// Retain the dumb backing named by `gem_handle` and return the physical
     /// snapshot needed to build a dma-buf file. The reference must later be
     /// balanced with [`Self::remove_dumb_backing`].
@@ -2760,23 +2819,31 @@ impl Card {
         Some((backing.phys, backing.byte_len, Arc::clone(&backing.dma_buf)))
     }
 
-    /// Retain the dumb backing selected by a `MAP_DUMB` offset. This is the
-    /// atomic lookup-plus-pin used before exposing its raw physical frames to
-    /// `mmap(2)`, so a concurrent `GEM_CLOSE` cannot recycle them between the
-    /// lookup and mapping publication.
-    pub fn retain_dumb_backing_by_offset(&mut self, mmap_offset: u64, len: usize) -> Option<u32> {
+    /// Retain the dumb backing selected by a `MAP_DUMB` offset that `open`
+    /// may map: it holds the buffer's handle (`drm_vma_node_is_allowed`).
+    /// This is the atomic lookup-plus-pin used before exposing its raw
+    /// physical frames to `mmap(2)`, so a concurrent `GEM_CLOSE` cannot
+    /// recycle them between the lookup and mapping publication.
+    pub fn retain_dumb_backing_by_offset(
+        &mut self,
+        open: u64,
+        mmap_offset: u64,
+        len: usize,
+    ) -> Option<u32> {
         let backing = self
             .dumb_backings
             .iter_mut()
             .find(|b| b.mmap_offset == mmap_offset)?;
-        if len > backing.byte_len {
+        if len > backing.byte_len || !self.dumb_handles.contains(&(open, backing.gem_handle)) {
             return None;
         }
         backing.refcount = backing.refcount.checked_add(1)?;
         Some(backing.gem_handle)
     }
 
-    /// Register a new dumb backing. Returns the gem handle.
+    /// Register a new dumb backing. Returns the gem handle, whose one
+    /// reference is the caller's: CREATE_DUMB gives it to the calling open
+    /// ([`Self::grant_dumb_handle`]).
     ///
     /// A card-table dumb buffer reaches a presenter as a bare physical
     /// address ([`PlaneFrame::phys`], no `bo`). Nothing keeps that address
@@ -2817,13 +2884,14 @@ impl Card {
         Ok(handle)
     }
 
-    /// Drop one reference on the dumb backing named by `gem_handle`
-    /// (GEM_CLOSE / DESTROY_DUMB / RMFB). Returns `Some((phys, order))`
-    /// for the caller to buddy-free ONLY when the last reference is
-    /// dropped; `None` while other references (a live framebuffer, another
-    /// handle) keep the buffer alive. The GEM handle stays allocated until
-    /// the buffer is truly freed so its number can't be reused for a
-    /// different backing while lookups still key on it.
+    /// Drop one reference the caller owns on the dumb backing named by
+    /// `gem_handle` (a handle's, through [`Self::close_dumb_handle`], a
+    /// framebuffer's, an export's or a mapping's). Returns
+    /// `Some((phys, order))` for the caller to buddy-free ONLY when the last
+    /// reference is dropped; `None` while other references (a live
+    /// framebuffer, another handle) keep the buffer alive. The GEM handle
+    /// stays allocated until the buffer is truly freed so its number can't be
+    /// reused for a different backing while lookups still key on it.
     pub fn remove_dumb_backing(&mut self, gem_handle: u32) -> Option<(u64, u8)> {
         let pos = self
             .dumb_backings
@@ -3457,7 +3525,8 @@ impl Card {
         }
         ids.len()
     }
-    /// The `(phys, order)` backings released framebuffers left to free.
+    /// The `(phys, order)` backings released framebuffers and dumb buffer
+    /// handles left to free.
     pub fn take_released_backing(&mut self) -> Vec<(u64, u8)> {
         core::mem::take(&mut self.released_backing)
     }
@@ -4183,9 +4252,26 @@ pub mod tests {
 
     const POLLER: u64 = 0xE7E7_0001;
 
+    /// Run `attempt` until it gives a verdict. Its event is a few
+    /// milliseconds ahead on the real clock, and a host that does not run
+    /// this CPU for that long makes it due, rightly, before the poller
+    /// arms. That says nothing about the wait, so `None` starts it over.
+    fn until_armed_in_time(attempt: fn() -> Option<TestResult>) -> TestResult {
+        for _ in 0..64 {
+            if let Some(result) = attempt() {
+                return result;
+            }
+        }
+        TestResult::Fail("the event was due before every attempt to arm")
+    }
+
     /// A simulated vblank's flip event (vkms: `vkms_vblank_simulate`, an
     /// hrtimer) wakes its poller when the vblank comes, and not before.
     fn event_wait_wakes_a_poller_at_the_simulated_vblank() -> TestResult {
+        until_armed_in_time(simulated_vblank_wake)
+    }
+
+    fn simulated_vblank_wake() -> Option<TestResult> {
         let wait = DrmEventWait::new();
         let mut queue = DrmEventQueue::with_wait(wait.clone());
         let at = narf_time::wall::monotonic_ns() + 2_000_000;
@@ -4195,7 +4281,7 @@ pub mod tests {
             bytes: [0; 32],
         });
         if queued.is_err() {
-            return TestResult::Fail("simulated-vblank event not queued");
+            return Some(TestResult::Fail("simulated-vblank event not queued"));
         }
         let (count, waker) = counting_waker();
         let level = || queue.poll(narf_time::wall::monotonic_ns()).0;
@@ -4205,18 +4291,21 @@ pub mod tests {
             .is_ready()
         {
             wait.queue().disarm(POLLER);
-            return TestResult::Fail("event readable before its vblank");
+            if narf_time::wall::monotonic_ns() >= at {
+                return None;
+            }
+            return Some(TestResult::Fail("event readable before its vblank"));
         }
         let woke = run_timers_until(|| count.0.load(Ordering::SeqCst) != 0, 1_000_000_000);
         let now = narf_time::wall::monotonic_ns();
         wait.queue().disarm(POLLER);
         if !woke {
-            return TestResult::Fail("no wake at the simulated vblank");
+            return Some(TestResult::Fail("no wake at the simulated vblank"));
         }
         if now < at || queue.poll(now).0 != EVENT_READY {
-            return TestResult::Fail("woken before the event was readable");
+            return Some(TestResult::Fail("woken before the event was readable"));
         }
-        TestResult::Pass
+        Some(TestResult::Pass)
     }
     kernel_test_in!(
         "drivers/gpu/drm/event_wait",
@@ -4245,10 +4334,15 @@ pub mod tests {
     /// vblank count it waits for begins (`drm_handle_vblank` →
     /// `drm_handle_vblank_events`), with the event readable at that wake.
     fn event_wait_wakes_a_poller_at_the_vblank_count() -> TestResult {
+        until_armed_in_time(vblank_count_wake)
+    }
+
+    fn vblank_count_wake() -> Option<TestResult> {
         VBLANK_BASE_NS.store(narf_time::wall::monotonic_ns(), Ordering::Release);
         let Some(clock) = extrapolated_vblank(0) else {
-            return TestResult::Fail("fixture vblank clock stopped");
+            return Some(TestResult::Fail("fixture vblank clock stopped"));
         };
+        let target = clock.count + 3;
         let wait = DrmEventWait::new();
         let mut queue = DrmEventQueue::with_wait(wait.clone());
         let queued = queue.push(QueuedEvent {
@@ -4256,13 +4350,13 @@ pub mod tests {
             wait: Wait::Vblank {
                 source: extrapolated_vblank,
                 crtc_id: 7,
-                target: clock.count + 3,
+                target,
                 sequence: false,
             },
             bytes: [0; 32],
         });
         if queued.is_err() {
-            return TestResult::Fail("vblank event not queued");
+            return Some(TestResult::Fail("vblank event not queued"));
         }
         let (count, waker) = counting_waker();
         let level = || queue.poll(narf_time::wall::monotonic_ns()).0;
@@ -4272,18 +4366,21 @@ pub mod tests {
             .is_ready()
         {
             wait.queue().disarm(POLLER);
-            return TestResult::Fail("event readable before its vblank count");
+            if extrapolated_vblank(0).is_some_and(|t| t.count >= target) {
+                return None;
+            }
+            return Some(TestResult::Fail("event readable before its vblank count"));
         }
         let woke = run_timers_until(|| count.0.load(Ordering::SeqCst) != 0, 1_000_000_000);
         let now = narf_time::wall::monotonic_ns();
         wait.queue().disarm(POLLER);
         if !woke {
-            return TestResult::Fail("no wake at the vblank count");
+            return Some(TestResult::Fail("no wake at the vblank count"));
         }
         if queue.poll(now).0 != EVENT_READY {
-            return TestResult::Fail("woken before the vblank count began");
+            return Some(TestResult::Fail("woken before the vblank count began"));
         }
-        TestResult::Pass
+        Some(TestResult::Pass)
     }
     kernel_test_in!(
         "drivers/gpu/drm/event_wait",

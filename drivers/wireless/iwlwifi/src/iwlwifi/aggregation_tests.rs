@@ -299,8 +299,9 @@ fn smoke_block_ack_he_eht_window_admission_and_extension() -> TestResult {
         }
     }
     // Wire: an EHT request for 1024 is low bits 0 + extension bit 1;
-    // an HE response for 256 carries the extension element, and a
-    // request octet without No-Fragmentation masks it out.
+    // an HE response for 256 carries the extension element. A non-zero
+    // request octet without No-Fragmentation masks it out; a zero one
+    // does not (`ieee80211_add_addbaext` skips the mask).
     let mut eht = alloc::vec![3, 0, 9, 0, 0, 100, 0, 0x30, 0x12];
     put16(&mut eht, 3, (4 << 2) | 2);
     eht.extend_from_slice(&[159, 1, 1 | 1 << 5]);
@@ -332,6 +333,8 @@ fn smoke_block_ack_he_eht_window_admission_and_extension() -> TestResult {
     if add_response(9, 4, 1024, 100, 0, Some(1 | 1 << 5))
         != [3, 1, 9, 0, 0, 0x12, 0, 100, 0, 159, 1, 1 | 1 << 5]
         || add_response(9, 4, 256, 100, 0, Some(0))
+            != [3, 1, 9, 0, 0, 0x12, 0x40, 100, 0, 159, 1, 1]
+        || add_response(9, 4, 256, 100, 0, Some(1 << 1))
             != [3, 1, 9, 0, 0, 0x12, 0x40, 100, 0, 159, 1, 0]
         || add_response(9, 4, 256, 100, 0, Some(1))
             != [3, 1, 9, 0, 0, 0x12, 0x40, 100, 0, 159, 1, 1]

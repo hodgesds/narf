@@ -395,6 +395,158 @@ kernel_test_in!(
     smoke_cov_ipv4_options_and_padding_delimit_payload
 );
 
+// ── Loopback addresses belong to `lo` (`ip_route_input_slow`) ──
+
+const LO_LOCAL: [u8; 4] = [10, 0, 79, 15];
+const LO_PEER: [u8; 4] = [10, 0, 79, 2];
+const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
+
+/// Receive `packet` on the device named `iface`.
+fn receive_on(iface: &str, packet: &[u8]) {
+    crate::tcp_stack::rx_handler(iface, &mut eth_wrap(packet));
+}
+
+fn udp_packet(src: [u8; 4], dst: [u8; 4], dport: u16) -> Vec<u8> {
+    let udp = udp_datagram(src, dst, 30_200, dport, b"lo");
+    ipv4_packet(src, dst, IP_PROTO_UDP, 64, 0, &[], &udp)
+}
+
+/// How many datagrams `sock` has queued; empties the queue.
+fn udp_queued(sock: &alloc::sync::Arc<crate::udp_sock::UdpSocket>) -> usize {
+    let mut buf = [0u8; 8];
+    let mut n = 0;
+    while crate::udp_sock::udp_recv(sock, &mut buf).is_ok() {
+        n += 1;
+    }
+    n
+}
+
+// UDP, TCP and ICMP packets with a 127.0.0.0/8 source or destination are
+// dropped on an ordinary device; the same packets on `lo`, and ordinary
+// packets on the device, are delivered.
+fn smoke_cov_ipv4_loopback_addresses_only_on_lo() -> TestResult {
+    use crate::udp_sock::{udp_bind, udp_close, SocketAddrV4};
+    const IFACE: &str = "cov-lo1";
+    const UDP_PORT: u16 = 30_210;
+    const TCP_PORT: u16 = 31_020;
+    cov_reset_iface(IFACE, LO_LOCAL, LO_PEER);
+    let Ok(sock) = udp_bind(SocketAddrV4::new([0; 4], UDP_PORT), Default::default()) else {
+        return TestResult::Fail("setup: UDP bind failed");
+    };
+    let Ok(listener) = crate::tcp::core::listen([0; 4], TCP_PORT, 8) else {
+        udp_close(&sock);
+        return TestResult::Fail("setup: listen failed");
+    };
+    let half_open = || crate::tcp::core::__with_tcb(listener, |t| t.syn_queue_len);
+    let syn = |src: [u8; 4], dst: [u8; 4], sport: u16| {
+        let seg = tcp_segment(
+            src,
+            dst,
+            sport,
+            TCP_PORT,
+            0x2000_0000,
+            0,
+            crate::pkt_tcp::FLAG_SYN,
+            &[],
+        );
+        ipv4_packet(src, dst, IP_PROTO_TCP, 64, 0, &[], &seg)
+    };
+    let mut echo = [8u8, 0, 0, 0, 0x4c, 0x4f, 0, 1];
+    let sum = ip_checksum(&echo);
+    echo[2..4].copy_from_slice(&sum.to_be_bytes());
+    let echo_to = |dst| ipv4_packet(LO_PEER, dst, IP_PROTO_ICMP, 64, 0, &[], &echo);
+    let echo_replies = || {
+        cov_drain_ipv4()
+            .iter()
+            .filter(|p| icmp_type_of(p) == Some(0))
+            .count()
+    };
+
+    let result = (|| {
+        for (src, dst) in [
+            (LO_PEER, LOOPBACK),
+            (LO_PEER, [127, 9, 8, 7]),
+            (LOOPBACK, LO_LOCAL),
+            (LOOPBACK, LOOPBACK),
+            (LOOPBACK, [255; 4]),
+        ] {
+            receive_on(IFACE, &udp_packet(src, dst, UDP_PORT));
+            receive_on(IFACE, &syn(src, dst, 51_200));
+            // A frame that names no device did not arrive on `lo` either.
+            receive_on("", &udp_packet(src, dst, UDP_PORT));
+        }
+        if udp_queued(&sock) != 0 {
+            return TestResult::Fail("UDP with a loopback address was delivered from a device");
+        }
+        if half_open() != Some(0) {
+            return TestResult::Fail("a SYN with a loopback address opened from a device");
+        }
+        receive_on(IFACE, &echo_to(LOOPBACK));
+        if echo_replies() != 0 {
+            return TestResult::Fail("an echo request to 127.0.0.1 from a device was answered");
+        }
+
+        receive_on(IFACE, &udp_packet(LO_PEER, LO_LOCAL, UDP_PORT));
+        receive_on(IFACE, &syn(LO_PEER, LO_LOCAL, 51_201));
+        if udp_queued(&sock) != 1 || half_open() != Some(1) {
+            return TestResult::Fail("an ordinary packet on the device was not delivered");
+        }
+        receive_on(IFACE, &echo_to(LO_LOCAL));
+        if echo_replies() != 1 {
+            return TestResult::Fail("an ordinary echo request was not answered");
+        }
+        for (src, dst) in [
+            (LOOPBACK, LOOPBACK),
+            (LOOPBACK, [127, 9, 8, 7]),
+            (LOOPBACK, LO_LOCAL),
+            (LO_LOCAL, LOOPBACK),
+        ] {
+            receive_on("lo", &udp_packet(src, dst, UDP_PORT));
+            if udp_queued(&sock) != 1 {
+                return TestResult::Fail("a datagram the host sent itself on lo was dropped");
+            }
+        }
+        TestResult::Pass
+    })();
+    udp_close(&sock);
+    crate::tcp::core::remove_tcb(listener);
+    crate::iface::unregister(IFACE);
+    cov_drain();
+    result
+}
+kernel_test_in!(
+    "net/coverage/ipv4",
+    smoke_cov_ipv4_loopback_addresses_only_on_lo
+);
+
+// Another namespace's own `lo` carries its loopback traffic.
+fn smoke_cov_ipv4_loopback_on_namespace_lo() -> TestResult {
+    use crate::udp_sock::{udp_bind_in, udp_close, SocketAddrV4};
+    const NS: u64 = 0x6c6f_0079;
+    const PORT: u16 = 30_211;
+    crate::create_network_namespace(NS);
+    crate::iface::change_namespace_loopback(NS, crate::iface::LoopbackChange::Link(true));
+    let queued = match (
+        udp_bind_in(NS, SocketAddrV4::new(LOOPBACK, PORT), Default::default()),
+        crate::iface::lookup_in(NS, "lo"),
+    ) {
+        (Ok(sock), Some(lo)) => {
+            let _ = lo.xmit(&eth_wrap(&udp_packet(LOOPBACK, LOOPBACK, PORT)));
+            let n = udp_queued(&sock);
+            udp_close(&sock);
+            Some(n)
+        }
+        _ => None,
+    };
+    crate::release_network_namespace(NS);
+    match queued {
+        Some(1) => TestResult::Pass,
+        Some(_) => TestResult::Fail("127.0.0.1 traffic on a namespace's own lo was dropped"),
+        None => TestResult::Fail("setup: no lo or no socket in the namespace"),
+    }
+}
+kernel_test_in!("net/coverage/ipv4", smoke_cov_ipv4_loopback_on_namespace_lo);
+
 // ═══════════════════════════════════════════════════════════════════════════
 // ICMPv4
 // ═══════════════════════════════════════════════════════════════════════════
@@ -488,6 +640,29 @@ fn icmp_type_of(pkt: &[u8]) -> Option<u8> {
     let ihl = ((pkt[0] & 0x0F) as usize) * 4;
     (pkt[9] == IP_PROTO_ICMP && pkt.len() > ihl).then(|| pkt[ihl])
 }
+
+// A router does not forward a packet with a loopback source.
+fn smoke_cov_fwd_loopback_source_dropped() -> TestResult {
+    fwd_setup();
+    let packet = |src| {
+        let udp = udp_datagram(src, FWD_DST, 30_003, 30_004, b"transit");
+        ipv4_packet(src, FWD_DST, IP_PROTO_UDP, 64, 0, &[], &udp)
+    };
+    let ordinary = fwd_inject(&packet(FWD_SRC));
+    let loopback = fwd_inject(&packet(LOOPBACK));
+    fwd_teardown();
+    if ordinary.len() != 1 {
+        return TestResult::Fail("control: an ordinary packet was not forwarded");
+    }
+    if !loopback.is_empty() {
+        return TestResult::Fail("a packet with a loopback source was forwarded");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/coverage/ip_forward",
+    smoke_cov_fwd_loopback_source_dropped
+);
 
 // RFC 1812 §5.2.2: a router validates the header checksum. The forward path
 // recomputes the checksum on the way out, so skipping the check would
@@ -2050,6 +2225,318 @@ kernel_test_in!(
     smoke_cov_tcp_listener_ignores_non_syn_and_bad_ack
 );
 
+// ── Passive-open queue bounds and child ownership (#4081) ──
+
+fn seg_dst_port(seg: &[u8]) -> u16 {
+    u16::from_be_bytes([seg[2], seg[3]])
+}
+
+/// Inject a SYN; return the SYN+ACK's sequence number, if one was sent.
+fn tcp_syn(listen_port: u16, client_port: u16, client_iss: u32) -> Option<u32> {
+    use crate::pkt_tcp::{FLAG_ACK, FLAG_SYN};
+    tcp_inject(client_port, listen_port, client_iss, 0, FLAG_SYN, &[]);
+    tcp_drain()
+        .into_iter()
+        .find(|s| {
+            seg_dst_port(s) == client_port
+                && seg_flags(s) & (FLAG_SYN | FLAG_ACK) == (FLAG_SYN | FLAG_ACK)
+        })
+        .map(|s| seg_seq(&s))
+}
+
+/// Drive a passive open to ESTABLISHED without accepting it.
+fn tcp_handshake(listen_port: u16, client_port: u16, client_iss: u32) -> Option<u32> {
+    use crate::pkt_tcp::FLAG_ACK;
+    let server_iss = tcp_syn(listen_port, client_port, client_iss)?;
+    tcp_inject(
+        client_port,
+        listen_port,
+        client_iss.wrapping_add(1),
+        server_iss.wrapping_add(1),
+        FLAG_ACK,
+        &[],
+    );
+    Some(server_iss)
+}
+
+fn tcp_rst_sent_to(client_port: u16) -> bool {
+    use crate::pkt_tcp::FLAG_RST;
+    tcp_drain()
+        .iter()
+        .any(|s| seg_dst_port(s) == client_port && seg_flags(s) & FLAG_RST != 0)
+}
+
+fn tcp_tcb_exists(local_port: u16, remote_port: u16) -> bool {
+    crate::tcp::core::snapshot()
+        .iter()
+        .any(|t| t.local_port == local_port && t.remote_port == remote_port)
+}
+
+// SYN-RECEIVED children are bounded per listener by
+// `tcp_max_syn_backlog`: a SYN past the bound is dropped (no SYN+ACK,
+// no child TCB), and completing a handshake frees its slot.
+fn smoke_cov_tcp_syn_backlog_bound() -> TestResult {
+    use crate::pkt_tcp::FLAG_ACK;
+    tcp_setup();
+    narf_lib::sysctl::ipv4::TCP_MAX_SYN_BACKLOG.store(2, Ordering::Relaxed);
+    let listen_id = match crate::tcp::core::listen(TCP_LOCAL, 31010, 4) {
+        Ok(id) => id,
+        Err(_) => return TestResult::Fail("listen failed"),
+    };
+    let a_iss = tcp_syn(31010, 51101, 0x1000_0000);
+    let b_iss = tcp_syn(31010, 51102, 0x1100_0000);
+    // Third half-open child exceeds the bound of two.
+    let c_dropped = tcp_syn(31010, 51103, 0x1200_0000).is_none() && !tcp_tcb_exists(31010, 51103);
+    let charged = crate::tcp::core::__with_tcb(listen_id, |t| t.syn_queue_len);
+    // Completing A's handshake releases its SYN-queue slot...
+    if let Some(siss) = a_iss {
+        tcp_inject(
+            51101,
+            31010,
+            0x1000_0001,
+            siss.wrapping_add(1),
+            FLAG_ACK,
+            &[],
+        );
+        let _ = tcp_drain();
+    }
+    // ...so C's retransmitted SYN is now admitted.
+    let c_admitted = tcp_syn(31010, 51103, 0x1200_0000).is_some();
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    if a_iss.is_none() || b_iss.is_none() {
+        return TestResult::Fail("setup: SYN within the bound got no SYN+ACK");
+    }
+    if !c_dropped {
+        return TestResult::Fail("SYN past tcp_max_syn_backlog was admitted");
+    }
+    if charged != Some(2) {
+        return TestResult::Fail("listener syn_queue_len did not charge both children");
+    }
+    if !c_admitted {
+        return TestResult::Fail("completed handshake did not free a SYN-queue slot");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/coverage/tcp_state", smoke_cov_tcp_syn_backlog_bound);
+
+// An established child that finds the accept queue full is reset and
+// reaped, not left ownerless; the queued child still accepts.
+fn smoke_cov_tcp_accept_overflow_resets_child() -> TestResult {
+    tcp_setup();
+    let listen_id = match crate::tcp::core::listen(TCP_LOCAL, 31011, 1) {
+        Ok(id) => id,
+        Err(_) => return TestResult::Fail("listen failed"),
+    };
+    if tcp_handshake(31011, 51111, 0x1300_0000).is_none() {
+        return TestResult::Fail("setup: first handshake failed");
+    }
+    let _ = tcp_drain();
+    if tcp_handshake(31011, 51112, 0x1400_0000).is_none() {
+        return TestResult::Fail("setup: overflow handshake got no SYN+ACK");
+    }
+    if !tcp_rst_sent_to(51112) {
+        return TestResult::Fail("accept-queue overflow child was not reset");
+    }
+    if tcp_tcb_exists(31011, 51112) {
+        return TestResult::Fail("accept-queue overflow child TCB leaked");
+    }
+    let accepted = crate::tcp::core::accept(listen_id);
+    let accepted_port = match accepted {
+        Ok(Some(id)) => crate::tcp::core::__with_tcb(id, |t| t.remote_port),
+        _ => None,
+    };
+    if accepted_port != Some(51111) {
+        return TestResult::Fail("queued child did not accept after overflow");
+    }
+    if crate::tcp::core::accept(listen_id) != Ok(None) {
+        return TestResult::Fail("overflow child was still accept-queued");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/coverage/tcp_state",
+    smoke_cov_tcp_accept_overflow_resets_child
+);
+
+// A queued child that dies (peer RST) is pruned: accept returns the
+// next live child, and poll readiness does not stick on the corpse.
+fn smoke_cov_tcp_dead_accept_id_pruned() -> TestResult {
+    use crate::pkt_tcp::FLAG_RST;
+    tcp_setup();
+    let listen_id = match crate::tcp::core::listen(TCP_LOCAL, 31012, 4) {
+        Ok(id) => id,
+        Err(_) => return TestResult::Fail("listen failed"),
+    };
+    if tcp_handshake(31012, 51121, 0x1500_0000).is_none()
+        || tcp_handshake(31012, 51122, 0x1600_0000).is_none()
+    {
+        return TestResult::Fail("setup: handshake failed");
+    }
+    let _ = tcp_drain();
+    // Peer A resets its queued connection at exactly RCV.NXT.
+    tcp_inject(51121, 31012, 0x1500_0001, 0, FLAG_RST, &[]);
+    let _ = tcp_drain();
+    if !crate::tcp::core::listen_has_pending(listen_id) {
+        return TestResult::Fail("live queued child lost behind dead id");
+    }
+    let accepted_port = match crate::tcp::core::accept(listen_id) {
+        Ok(Some(id)) => crate::tcp::core::__with_tcb(id, |t| t.remote_port),
+        _ => None,
+    };
+    if accepted_port != Some(51122) {
+        return TestResult::Fail("accept returned the dead child instead of the live one");
+    }
+    // Dead-only queue: neither readiness nor accept may report it.
+    if tcp_handshake(31012, 51123, 0x1700_0000).is_none() {
+        return TestResult::Fail("setup: third handshake failed");
+    }
+    let _ = tcp_drain();
+    tcp_inject(51123, 31012, 0x1700_0001, 0, FLAG_RST, &[]);
+    let _ = tcp_drain();
+    if crate::tcp::core::listen_has_pending(listen_id) {
+        return TestResult::Fail("listen_has_pending stuck true on a dead child");
+    }
+    if crate::tcp::core::accept(listen_id) != Ok(None) {
+        return TestResult::Fail("accept returned a dead child id");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/coverage/tcp_state",
+    smoke_cov_tcp_dead_accept_id_pruned
+);
+
+// TCP_DEFER_ACCEPT completion into a full accept queue resets and
+// reaps the deferred child, same as plain overflow.
+fn smoke_cov_tcp_deferred_accept_overflow_resets_child() -> TestResult {
+    use crate::pkt_tcp::FLAG_ACK;
+    tcp_setup();
+    let listen_id = match crate::tcp::core::listen(TCP_LOCAL, 31014, 1) {
+        Ok(id) => id,
+        Err(_) => return TestResult::Fail("listen failed"),
+    };
+    if crate::tcp::core::setsockopt_int(listen_id, crate::tcp::core::TCP_DEFER_ACCEPT, 60).is_err()
+    {
+        return TestResult::Fail("setup: TCP_DEFER_ACCEPT failed");
+    }
+    // A completes ACK-only (deferred), then data queues it (backlog 1).
+    let Some(a_siss) = tcp_handshake(31014, 51141, 0x1800_0000) else {
+        return TestResult::Fail("setup: first handshake failed");
+    };
+    let _ = tcp_drain();
+    if crate::tcp::core::listen_has_pending(listen_id) {
+        return TestResult::Fail("setup: ACK-only child was not deferred");
+    }
+    tcp_inject(
+        51141,
+        31014,
+        0x1800_0001,
+        a_siss.wrapping_add(1),
+        FLAG_ACK,
+        b"hi",
+    );
+    let _ = tcp_drain();
+    if !crate::tcp::core::listen_has_pending(listen_id) {
+        return TestResult::Fail("setup: data did not complete deferred accept");
+    }
+    // B is deferred too; its data completes into the full queue.
+    let Some(b_siss) = tcp_handshake(31014, 51142, 0x1900_0000) else {
+        return TestResult::Fail("setup: second handshake failed");
+    };
+    let _ = tcp_drain();
+    tcp_inject(
+        51142,
+        31014,
+        0x1900_0001,
+        b_siss.wrapping_add(1),
+        FLAG_ACK,
+        b"hi",
+    );
+    if !tcp_rst_sent_to(51142) {
+        return TestResult::Fail("deferred-accept overflow child was not reset");
+    }
+    if tcp_tcb_exists(31014, 51142) {
+        return TestResult::Fail("deferred-accept overflow child TCB leaked");
+    }
+    let accepted_port = match crate::tcp::core::accept(listen_id) {
+        Ok(Some(id)) => crate::tcp::core::__with_tcb(id, |t| t.remote_port),
+        _ => None,
+    };
+    if accepted_port != Some(51141) {
+        return TestResult::Fail("queued deferred child did not accept");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/coverage/tcp_state",
+    smoke_cov_tcp_deferred_accept_overflow_resets_child
+);
+
+// Removing a listener (close/shutdown/disconnect all funnel here)
+// resets and reaps its accept-queued, deferred, and SYN-RECEIVED
+// children; an already-accepted connection is untouched.
+fn smoke_cov_tcp_listener_close_purges_children() -> TestResult {
+    tcp_setup();
+    let listen_id = match crate::tcp::core::listen(TCP_LOCAL, 31013, 4) {
+        Ok(id) => id,
+        Err(_) => return TestResult::Fail("listen failed"),
+    };
+    // F is accepted before the close and must survive it.
+    if tcp_handshake(31013, 51131, 0x1a00_0000).is_none() {
+        return TestResult::Fail("setup: accepted-child handshake failed");
+    }
+    let _ = tcp_drain();
+    let accepted = match crate::tcp::core::accept(listen_id) {
+        Ok(Some(id)) => id,
+        _ => return TestResult::Fail("setup: accept failed"),
+    };
+    // A sits in the accept queue.
+    if tcp_handshake(31013, 51132, 0x1b00_0000).is_none() {
+        return TestResult::Fail("setup: queued-child handshake failed");
+    }
+    let _ = tcp_drain();
+    // D is deferred-accept (ACK-only under TCP_DEFER_ACCEPT).
+    if crate::tcp::core::setsockopt_int(listen_id, crate::tcp::core::TCP_DEFER_ACCEPT, 60).is_err()
+        || tcp_handshake(31013, 51134, 0x1d00_0000).is_none()
+    {
+        return TestResult::Fail("setup: deferred-child handshake failed");
+    }
+    let _ = tcp_drain();
+    // B is still SYN-RECEIVED.
+    if tcp_syn(31013, 51133, 0x1c00_0000).is_none() {
+        return TestResult::Fail("setup: half-open child got no SYN+ACK");
+    }
+
+    crate::tcp::core::remove_tcb(listen_id);
+    let out = tcp_drain();
+    use crate::pkt_tcp::FLAG_RST;
+    let rst_to = |port: u16| {
+        out.iter()
+            .any(|s| seg_dst_port(s) == port && seg_flags(s) & FLAG_RST != 0)
+    };
+    if !rst_to(51132) || !rst_to(51133) || !rst_to(51134) {
+        return TestResult::Fail("listener close did not reset every unaccepted child");
+    }
+    if rst_to(51131) {
+        return TestResult::Fail("listener close reset an accepted connection");
+    }
+    if tcp_tcb_exists(31013, 51132) || tcp_tcb_exists(31013, 51133) || tcp_tcb_exists(31013, 51134)
+    {
+        return TestResult::Fail("listener close leaked an unaccepted child TCB");
+    }
+    if crate::tcp::core::__with_tcb(accepted, |t| t.remote_port) != Some(51131) {
+        return TestResult::Fail("accepted connection did not survive listener close");
+    }
+    if crate::tcp::core::accept(listen_id).is_ok() {
+        return TestResult::Fail("accept succeeded on a removed listener");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/coverage/tcp_state",
+    smoke_cov_tcp_listener_close_purges_children
+);
+
 // Out-of-order data is held and delivered in order once the hole fills,
 // through the full segment path (not just the reassembly buffer).
 fn smoke_cov_tcp_out_of_order_delivered_in_order() -> TestResult {
@@ -2452,9 +2939,114 @@ fn smoke_cov_ws_rejects_truncated_lengths() -> TestResult {
     if Frame::decode(&[0x81, 5, b'h', b'i']) != Err(WsError::Short) {
         return TestResult::Fail("WebSocket payload shorter than its length accepted");
     }
+    // A declared length just under 2^63: header + length overflows usize
+    // arithmetic on the way to the payload slice. It is a short frame,
+    // not a panic on a peer-controlled header.
+    let huge = [0x82u8, 127, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    if Frame::decode(&huge) != Err(WsError::Short) {
+        return TestResult::Fail("WebSocket near-2^63 length was not Short");
+    }
     TestResult::Pass
 }
 kernel_test_in!("net/coverage/ws", smoke_cov_ws_rejects_truncated_lengths);
+
+fn smoke_cov_ws_rejects_rfc6455_validation_violations() -> TestResult {
+    use crate::ws::{close_frame, Frame, WsError, OP_CLOSE, OP_PING, OP_PONG, OP_TEXT};
+    // §5.5: fragmented control frames (FIN = 0 on Close/Ping/Pong).
+    for opcode in [OP_CLOSE, OP_PING, OP_PONG] {
+        if Frame::decode(&[opcode, 0]) != Err(WsError::FragmentedControlFrame) {
+            return TestResult::Fail("fragmented WebSocket control frame accepted");
+        }
+    }
+    // §5.2: reserved opcodes, both ranges.
+    for opcode in [0x3u8, 0x7, 0xB, 0xF] {
+        if Frame::decode(&[0x80 | opcode, 0]) != Err(WsError::ReservedOpcode) {
+            return TestResult::Fail("reserved WebSocket opcode accepted");
+        }
+    }
+    // §5.2: RSV1/RSV2/RSV3 with no extension negotiated.
+    for rsv in [0x40u8, 0x20, 0x10] {
+        if Frame::decode(&[0x80 | rsv | OP_TEXT, 0]) != Err(WsError::ReservedBits) {
+            return TestResult::Fail("WebSocket RSV bit accepted");
+        }
+    }
+    // §5.2: non-minimal lengths — 5 in the 16-bit and 64-bit forms.
+    if Frame::decode(&[0x81, 126, 0, 5, b'h', b'e', b'l', b'l', b'o'])
+        != Err(WsError::NonMinimalLength)
+    {
+        return TestResult::Fail("WebSocket 16-bit non-minimal length accepted");
+    }
+    if Frame::decode(&[
+        0x81, 127, 0, 0, 0, 0, 0, 0, 0, 5, b'h', b'e', b'l', b'l', b'o',
+    ]) != Err(WsError::NonMinimalLength)
+    {
+        return TestResult::Fail("WebSocket 64-bit non-minimal length accepted");
+    }
+    // §5.5.1: Close payload of exactly 1 byte.
+    if Frame::decode(&[0x88, 1, 0x03]) != Err(WsError::InvalidClosePayload) {
+        return TestResult::Fail("1-byte WebSocket Close payload accepted");
+    }
+    // §7.4.1: reserved / local-use-only status codes on the wire.
+    for status in [1004u16, 1005, 1006, 1015] {
+        let b = status.to_be_bytes();
+        if Frame::decode(&[0x88, 2, b[0], b[1]]) != Err(WsError::ReservedStatusCode) {
+            return TestResult::Fail("reserved WebSocket Close status accepted");
+        }
+    }
+    // Valid Close frames still decode: empty body and status 1000.
+    if Frame::decode(&[0x88, 0]).is_err() {
+        return TestResult::Fail("empty WebSocket Close rejected");
+    }
+    if Frame::decode(&[0x88, 2, 0x03, 0xE8]).is_err() {
+        return TestResult::Fail("WebSocket Close status 1000 rejected");
+    }
+    // Encode refuses the same violations from a hand-built Frame.
+    let base = Frame {
+        fin: true,
+        rsv1: false,
+        rsv2: false,
+        rsv3: false,
+        opcode: OP_PING,
+        mask: None,
+        payload: Vec::new(),
+    };
+    let mut fragmented = base.clone();
+    fragmented.fin = false;
+    if fragmented.encode() != Err(WsError::FragmentedControlFrame) {
+        return TestResult::Fail("encode emitted fragmented control frame");
+    }
+    for opcode in [0x3u8, 0xB, 0x10] {
+        let mut reserved = base.clone();
+        reserved.opcode = opcode;
+        if reserved.encode() != Err(WsError::ReservedOpcode) {
+            return TestResult::Fail("encode emitted reserved opcode");
+        }
+    }
+    let mut rsv = base.clone();
+    rsv.opcode = OP_TEXT;
+    rsv.rsv1 = true;
+    if rsv.encode() != Err(WsError::ReservedBits) {
+        return TestResult::Fail("encode emitted RSV bit");
+    }
+    let mut oversized = base;
+    oversized.payload = alloc::vec![0u8; 126];
+    if oversized.encode() != Err(WsError::ControlFrameTooLong) {
+        return TestResult::Fail("encode emitted oversized control frame");
+    }
+    let mut one_byte_close = close_frame(1000, "");
+    one_byte_close.payload.truncate(1);
+    if one_byte_close.encode() != Err(WsError::InvalidClosePayload) {
+        return TestResult::Fail("encode emitted 1-byte Close payload");
+    }
+    if close_frame(1005, "").encode() != Err(WsError::ReservedStatusCode) {
+        return TestResult::Fail("encode emitted reserved Close status");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/coverage/ws",
+    smoke_cov_ws_rejects_rfc6455_validation_violations
+);
 
 fn smoke_cov_tls_rejects_truncated() -> TestResult {
     use crate::tls::{Alert, HandshakeMessage, Record, TlsError};

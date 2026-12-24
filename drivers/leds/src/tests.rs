@@ -864,3 +864,61 @@ fn smoke_module_trigger_attr_values() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/leds", smoke_module_trigger_attr_values);
+
+// ── Multicolor: color math and parsing ────────────────────────────
+
+fn smoke_multicolor_components_scale_by_brightness() -> TestResult {
+    use crate::multicolor::color_components;
+    // Linux leds-class-multicolor.rst example: max 255, intensity
+    // 138 43 226, brightness 128 → 69 21 113.
+    let cases: [(u32, &[u32], u32, &[u32]); 5] = [
+        (128, &[138, 43, 226], 255, &[69, 21, 113]),
+        (0, &[255, 255], 255, &[0, 0]),
+        (255, &[10, 200], 255, &[10, 200]),
+        // Out-of-range inputs clamp rather than overflow.
+        (999, &[999], 100, &[100]),
+        (5, &[5], 0, &[0]),
+    ];
+    for (b, intensity, max, want) in cases {
+        if color_components(b, intensity, max) != want {
+            return TestResult::Fail("multicolor component scaling is wrong");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/leds",
+    smoke_multicolor_components_scale_by_brightness
+);
+
+fn smoke_multicolor_intensity_parse() -> TestResult {
+    use crate::multicolor::parse_intensity;
+    let ok = parse_intensity("1 2 3", 3, 255).as_deref() == Some(&[1, 2, 3][..])
+        && parse_intensity(" 300\t4 5\n", 3, 255).as_deref() == Some(&[255, 4, 5][..])
+        && parse_intensity("1 2", 3, 255).is_none()
+        && parse_intensity("1 2 3 4", 3, 255).is_none()
+        && parse_intensity("1 x 3", 3, 255).is_none()
+        && parse_intensity("-1 2 3", 3, 255).is_none();
+    if !ok {
+        return TestResult::Fail("multi_intensity parsing is wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/leds", smoke_multicolor_intensity_parse);
+
+fn smoke_multicolor_color_ids_match_linux() -> TestResult {
+    use crate::multicolor::{validate_channels, LedColor, McError, MAX_CHANNELS};
+    let ok = LedColor::from_id(1) == Some(LedColor::Red)
+        && LedColor::from_id(9) == Some(LedColor::Rgb)
+        && LedColor::from_id(14).map(LedColor::name) == Some("lime")
+        && LedColor::from_id(15).is_none()
+        && validate_channels(&[LedColor::Red, LedColor::Green]).is_ok()
+        && validate_channels(&[]) == Err(McError::BadChannels)
+        && validate_channels(&[LedColor::Red, LedColor::Rgb]) == Err(McError::BadChannels)
+        && validate_channels(&[LedColor::Red; MAX_CHANNELS + 1]) == Err(McError::BadChannels);
+    if !ok {
+        return TestResult::Fail("LED color ids or channel validation differ from Linux");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/leds", smoke_multicolor_color_ids_match_linux);

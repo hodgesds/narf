@@ -47,7 +47,7 @@ fn jpeg5_dpg_uses_jpeg_internal_sram_addresses_and_keeps_copy_slots() -> TestRes
         sram.images,
         vec![(
             true,
-            vec![0x4161, 0x83, 0x4160, 0, 0x404a, 0x545, 0x4141, 0x100, 0x29, 0]
+            vec![0x4161, 0x82, 0x4160, 0, 0x404a, 0x545, 0x4141, 0x100, 0x29, 0]
         )]
     );
     assert_eq!(e.state, State::Clients);

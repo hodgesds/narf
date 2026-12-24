@@ -81,6 +81,11 @@ impl EventFd {
 }
 
 impl FileOps for EventFd {
+    /// Lets `eventfd_ctx_fdget` callers tell an eventfd from any other file.
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
     fn signal_eventfd(&self) -> bool {
         // Linux fs/eventfd.c eventfd_signal_mask permits ULLONG_MAX.
         // A saturated kernel signal is still a readable/error wake.
@@ -396,6 +401,7 @@ fn timerfd_clock_was_set() {
         if s.moffs != moffs {
             s.moffs = None;
             s.expirations = s.expirations.saturating_add(1);
+            // "wake_up_locked_poll(&ctx->wqh, EPOLLIN);"
             tfd.readiness.set_event(POLL_IN, 0, POLL_IN);
         }
     }
@@ -488,7 +494,7 @@ fn timerfd_tmrproc(
 }
 
 /// `include/uapi/linux/timerfd.h`.
-const TFD_TIMER_ABSTIME: u32 = 1 << 0;
+pub(crate) const TFD_TIMER_ABSTIME: u32 = 1 << 0;
 const TFD_TIMER_CANCEL_ON_SET: u32 = 1 << 1;
 /// What `timerfd_settime` takes (`fs/timerfd.c`).
 pub(crate) const TFD_SETTIME_FLAGS: u32 = TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET;
@@ -532,6 +538,12 @@ impl TimerFd {
     /// `isalarm`.
     pub(crate) fn is_alarm(&self) -> bool {
         self.timer.is_alarm()
+    }
+
+    /// `timens_ktime_to_host`: the time `value` on the fd's clock that the
+    /// current task gave, as the kernel's clock has it.
+    pub(crate) fn time_to_host(&self, value: u64) -> u64 {
+        crate::time_ns::ktime_to_host(crate::posix_timer::clock_base_of(self.clockid), value)
     }
 
     /// Current time of the timer's clock.
@@ -774,6 +786,9 @@ impl FileOps for TimerFd {
 
     fn poll_readiness(&self) -> u32 {
         self.tick();
+        // `timerfd_poll`: "if (ctx->ticks) events |= EPOLLIN;" and nothing
+        // else. A cancellation counts as a tick, and the read that EPOLLIN
+        // asks for says ECANCELED.
         if self.state.lock().expirations > 0 {
             POLL_IN
         } else {
@@ -1282,6 +1297,35 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace/io_mux", smoke_timerfd_poll_deadline_never_past);
+
+    // `timerfd_poll`: an unreported CLOCK_REALTIME cancellation is EPOLLIN
+    // and not EPOLLERR, and polling must not consume it: the read still
+    // reports ECANCELED, after which the fd is not readable.
+    fn smoke_timerfd_canceled_polls_readable() -> TestResult {
+        use narf_scheduler::narf_time::hrtimer::ClockId;
+        let tfd = TimerFd::new(ClockId::Realtime);
+        {
+            let mut s = tfd.state.lock();
+            s.might_cancel = true;
+            s.moffs = None;
+            s.expirations = 1;
+        }
+        if tfd.poll_readiness() != POLL_IN {
+            return TestResult::Fail("a canceled timerfd must poll EPOLLIN alone");
+        }
+        if tfd.poll_readiness() != POLL_IN {
+            return TestResult::Fail("polling consumed the timerfd cancellation");
+        }
+        let mut buf = [0u8; 8];
+        if tfd.read_now(&mut buf) != Err(FsError::Canceled) {
+            return TestResult::Fail("canceled timerfd read was not ECANCELED");
+        }
+        if tfd.poll_readiness() != 0 {
+            return TestResult::Fail("reported cancellation stayed readable");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/io_mux", smoke_timerfd_canceled_polls_readable);
 
     /// `/proc/<pid>/fdinfo/<fd>` carries each event fd's own state, as
     /// Linux's `show_fdinfo` hooks print it: a hung eventfd consumer's

@@ -487,6 +487,97 @@ fn smoke_acpi_pcct_synthetic_decode() -> TestResult {
 }
 kernel_test_in!("acpi/pcct", smoke_acpi_pcct_synthetic_decode);
 
+/// Subspace IDs follow table position, and an extended (type 3) entry
+/// decodes every register the PCC OpRegion driver uses.
+fn smoke_acpi_pcct_extended_subspace_decode() -> TestResult {
+    use alloc::vec::Vec;
+    fn gas(buf: &mut Vec<u8>, space: u8, width: u8, addr: u64) {
+        buf.extend_from_slice(&[space, width, 0, 3]);
+        buf.extend_from_slice(&addr.to_le_bytes());
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(b"PCCT");
+    buf.extend_from_slice(&[0u8; 32]);
+    buf.extend_from_slice(&[0u8; 12]);
+    // Subspace 0: a generic entry with only a base and length.
+    let start = buf.len();
+    buf.extend_from_slice(&[0, 62]);
+    buf.extend_from_slice(&[0u8; 6]);
+    buf.extend_from_slice(&0x1000u64.to_le_bytes());
+    buf.extend_from_slice(&0x100u64.to_le_bytes());
+    buf.resize(start + 62, 0);
+    // Subspace 1: initiator (type 3), laid out as Linux
+    // `struct acpi_pcct_ext_pcc_master`.
+    let start = buf.len();
+    buf.extend_from_slice(&[3, 164]);
+    buf.extend_from_slice(&41u32.to_le_bytes()); // platform interrupt
+    buf.extend_from_slice(&[0, 0]); // flags, reserved
+    buf.extend_from_slice(&0xFE00_0000u64.to_le_bytes()); // base
+    buf.extend_from_slice(&0x200u32.to_le_bytes()); // length
+    gas(&mut buf, 0, 32, 0xFE10_0000); // doorbell
+    buf.extend_from_slice(&0xFFFF_0000u64.to_le_bytes());
+    buf.extend_from_slice(&1u64.to_le_bytes());
+    buf.extend_from_slice(&20u32.to_le_bytes()); // latency
+    buf.extend_from_slice(&0u32.to_le_bytes()); // max access rate
+    buf.extend_from_slice(&7u32.to_le_bytes()); // min turnaround
+    gas(&mut buf, 0, 32, 0xFE10_0010); // platform ack
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    buf.extend_from_slice(&2u64.to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes()); // reserved
+    gas(&mut buf, 0, 32, 0xFE10_0020); // command complete check
+    buf.extend_from_slice(&1u64.to_le_bytes());
+    gas(&mut buf, 0, 32, 0xFE10_0030); // command complete update
+    buf.extend_from_slice(&(!1u64).to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    gas(&mut buf, 0, 32, 0xFE10_0040); // error status
+    buf.extend_from_slice(&4u64.to_le_bytes());
+    if buf.len() - start != 164 {
+        return TestResult::Fail("fixture entry is not 164 bytes");
+    }
+
+    crate::__test_parse_pcct_body(&buf);
+    let generic = crate::pcc_subspace(0);
+    let ext = crate::pcc_subspace(1);
+    let missing = crate::pcc_subspace(2);
+    crate::__test_parse_pcct_body(&[]);
+    let Some(generic) = generic else {
+        return TestResult::Fail("subspace 0 missing");
+    };
+    let Some(s) = ext else {
+        return TestResult::Fail("subspace 1 missing");
+    };
+    if generic.kind != 0 || generic.shmem_base != 0x1000 || generic.cmd_complete.gas.is_present() {
+        return TestResult::Fail("generic subspace decode mismatch");
+    }
+    if missing.is_some() {
+        return TestResult::Fail("subspace 2 should not exist");
+    }
+    let ok = s.kind == 3
+        && s.platform_interrupt == 41
+        && s.shmem_base == 0xFE00_0000
+        && s.shmem_length == 0x200
+        && s.doorbell.gas.address == 0xFE10_0000
+        && s.doorbell.gas.bit_width == 32
+        && s.doorbell.preserve == 0xFFFF_0000
+        && s.doorbell.set == 1
+        && s.latency_us == 20
+        && s.min_turnaround_us == 7
+        && s.platform_ack.gas.address == 0xFE10_0010
+        && s.platform_ack.set == 2
+        && s.cmd_complete.gas.address == 0xFE10_0020
+        && s.cmd_complete.status == 1
+        && s.cmd_update.gas.address == 0xFE10_0030
+        && s.cmd_update.preserve == !1
+        && s.error_status.gas.address == 0xFE10_0040
+        && s.error_status.status == 4
+        && s.error_status.preserve == !4;
+    if !ok {
+        return TestResult::Fail("extended subspace decode mismatch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("acpi/pcct", smoke_acpi_pcct_extended_subspace_decode);
+
 fn smoke_acpi_slit_synthetic_decode() -> TestResult {
     use alloc::vec::Vec;
     let mut buf: Vec<u8> = Vec::new();
@@ -1318,16 +1409,22 @@ fn smoke_acpi_nhlt_synthetic_decode() -> TestResult {
     //           vendorId (2) + deviceId (2) + revisionId (2) +
     //           subsystemId (4) + deviceType (1) + direction (1) +
     //           virtualBusId (1) = 19 bytes minimum.
-    buf.extend_from_slice(&19u32.to_le_bytes());
+    // 19-byte header + specific config (size word + 4 caps bytes:
+    // virtual_slot, config_type=mic-array, geometry=vendor, nb_mics)
+    // + formats_count.
+    buf.extend_from_slice(&28u32.to_le_bytes());
     buf.push(2); // link_type = PDM
     buf.push(5); // instance_id
     buf.extend_from_slice(&0x8086u16.to_le_bytes()); // vendor
     buf.extend_from_slice(&0x1234u16.to_le_bytes()); // device
-    buf.extend_from_slice(&0u16.to_le_bytes()); // revision
-    buf.extend_from_slice(&0u32.to_le_bytes()); // subsystem
-    buf.push(0); // device type
+    buf.extend_from_slice(&0x0002u16.to_le_bytes()); // revision
+    buf.extend_from_slice(&0x17aa_22d5u32.to_le_bytes()); // subsystem
+    buf.push(1); // device type = DMIC
     buf.push(1); // direction = capture
-    buf.push(0); // virtual bus id
+    buf.push(3); // virtual bus id
+    buf.extend_from_slice(&4u32.to_le_bytes()); // specific_config_size
+    buf.extend_from_slice(&[0, 1, 0x0f, 4]); // caps: vendor geometry, 4 mics
+    buf.push(2); // format_count
 
     let n = crate::__test_parse_nhlt_body(&buf);
     if n != 1 {
@@ -1340,7 +1437,15 @@ fn smoke_acpi_nhlt_synthetic_decode() -> TestResult {
         || eps[0].instance_id != 5
         || eps[0].vendor_id != 0x8086
         || eps[0].device_id != 0x1234
+        || eps[0].revision_id != 0x0002
+        || eps[0].subsystem_id != 0x17aa_22d5
+        || eps[0].device_type != 1
         || eps[0].direction != 1
+        || eps[0].virtual_bus_id != 3
+        || eps[0].specific_config_size != 4
+        || eps[0].dmic_geometry != 0x0f
+        || eps[0].dmic_nb_mics != 4
+        || eps[0].format_count != 2
     {
         return TestResult::Fail("NHLT endpoint decode mismatch");
     }
@@ -2238,8 +2343,13 @@ fn smoke_acpi_srat_synthetic_memory_entry() -> TestResult {
     if n != 1 {
         return TestResult::Fail("expected 1 entry");
     }
-    if crate::memory_node(0x1_0000_1000) != Some(1) {
-        return TestResult::Fail("addr inside range should map to node 1");
+    // The first proximity domain seen is dense node 0, whatever its
+    // number (Linux `acpi_map_pxm_to_node`).
+    if crate::memory_node(0x1_0000_1000) != Some(0) {
+        return TestResult::Fail("addr inside range should map to dense node 0");
+    }
+    if crate::node_for_pxm(1) != Some(0) || crate::pxm_for_node(0) != Some(1) {
+        return TestResult::Fail("dense node 0 should be proximity domain 1");
     }
     if crate::memory_node(0).is_some() {
         return TestResult::Fail("addr outside range should be None");
@@ -3600,3 +3710,43 @@ fn smoke_battery_technology_canonical_names() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("acpi/battery", smoke_battery_technology_canonical_names);
+
+/// Kexec AP logical-id remap (#4158 slice 1): the running boot CPU
+/// is logical 0 wherever it sits in the MADT, MADT entry 0 still
+/// gets a dense logical id as an AP, duplicates collapse, and an
+/// unlisted boot CPU leaves the ascending firmware order alone.
+fn smoke_logical_apic_order_kexec_remap() -> TestResult {
+    // Firmware boot: boot CPU is the lowest APIC ID, identity map.
+    let mut ids = [0, 2, 4, 1, 3];
+    if crate::logical_apic_order(&mut ids, Some(0)) != 5 || ids != [0, 1, 2, 3, 4] {
+        return TestResult::Fail("firmware-boot order is not ascending identity");
+    }
+    // Kexec: purgatory ran on APIC 4. It becomes logical 0 and
+    // MADT entry 0 (APIC 0) joins as logical 1, not left offline.
+    let mut ids = [0, 2, 4, 1, 3];
+    if crate::logical_apic_order(&mut ids, Some(4)) != 5 || ids != [4, 0, 1, 2, 3] {
+        return TestResult::Fail("kexec boot CPU not remapped to logical 0");
+    }
+    // APIC-ID holes stay dense.
+    let mut ids = [0, 1, 2, 4, 5, 6];
+    if crate::logical_apic_order(&mut ids, Some(6)) != 6 || ids != [6, 0, 1, 2, 4, 5] {
+        return TestResult::Fail("holed topology not dense after remap");
+    }
+    // Duplicates and the empty marker collapse to one logical CPU.
+    let mut ids = [2, 2, u32::MAX, 0, 2];
+    if crate::logical_apic_order(&mut ids, Some(2)) != 2 || ids[..2] != [2, 0] {
+        return TestResult::Fail("duplicate APIC IDs not collapsed");
+    }
+    // Boot CPU absent from the MADT: ascending order, no invention.
+    let mut ids = [4, 0, 2];
+    if crate::logical_apic_order(&mut ids, Some(9)) != 3 || ids != [0, 2, 4] {
+        return TestResult::Fail("unlisted boot CPU disturbed the order");
+    }
+    // No boot CPU known (aarch64 path): ascending order.
+    let mut ids = [4, 0, 2];
+    if crate::logical_apic_order(&mut ids, None) != 3 || ids != [0, 2, 4] {
+        return TestResult::Fail("unknown boot CPU disturbed the order");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("acpi/madt", smoke_logical_apic_order_kexec_remap);

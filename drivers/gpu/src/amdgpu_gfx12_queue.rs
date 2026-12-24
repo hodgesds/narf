@@ -652,6 +652,8 @@ impl<I: Io> Engine<I> {
             })?;
             self.state = State::Submitted(pipe as u8);
             let deadline = narf_time::Deadline::after_us(2_100_000);
+            let mut poll_cap =
+                crate::fixture_poll_budget::FixturePollCap::for_deadline_us(2_100_000);
             loop {
                 let done = self.access(|io| {
                     flush(io, l)?;
@@ -675,7 +677,7 @@ impl<I: Io> Engine<I> {
                 if done {
                     break;
                 }
-                if deadline.expired() {
+                if poll_cap.tripped() || deadline.expired() {
                     return Err(Error::Timeout);
                 }
                 self.io.delay().await;
@@ -759,6 +761,8 @@ impl<I: Io> Engine<I> {
                 Ok(())
             })?;
             let deadline = narf_time::Deadline::after_us(2_100_000);
+            let mut poll_cap =
+                crate::fixture_poll_budget::FixturePollCap::for_deadline_us(2_100_000);
             loop {
                 let memory_done = self.access(|io| {
                     flush(io, l)?;
@@ -773,7 +777,7 @@ impl<I: Io> Engine<I> {
                 if memory_done && event_done {
                     break;
                 }
-                if deadline.expired() {
+                if poll_cap.tripped() || deadline.expired() {
                     return Err(Error::Timeout);
                 }
                 self.io.delay().await;
@@ -1049,6 +1053,8 @@ impl<I: Io> Engine<I> {
             })?;
             proof.fences[pipe] = seq;
             let deadline = narf_time::Deadline::after_us(2_100_000);
+            let mut poll_cap =
+                crate::fixture_poll_budget::FixturePollCap::for_deadline_us(2_100_000);
             let tail = self.job_wptr[pipe];
             loop {
                 let done = self.access(|io| {
@@ -1082,7 +1088,7 @@ impl<I: Io> Engine<I> {
                 if done && event {
                     break;
                 }
-                if deadline.expired() {
+                if poll_cap.tripped() || deadline.expired() {
                     return Err(Error::Timeout);
                 }
                 self.io.delay().await;
@@ -1120,11 +1126,13 @@ impl<I: Io> Engine<I> {
                     Ok(())
                 })?;
                 let deadline = narf_time::Deadline::after_us(100_000);
+                let mut poll_cap =
+                    crate::fixture_poll_budget::FixturePollCap::for_deadline_us(100_000);
                 loop {
                     if self.access(|io| checked(io.read(l.hyp + RLC_SAFE_MODE * 4)))? & 1 == 0 {
                         break;
                     }
-                    if deadline.expired() {
+                    if poll_cap.tripped() || deadline.expired() {
                         return Err(Error::Timeout);
                     }
                     self.io.delay().await;
@@ -1153,6 +1161,7 @@ impl<I: Io> Engine<I> {
             })
         })?;
         let deadline = narf_time::Deadline::after_us(100_000);
+        let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_us(100_000);
         loop {
             let active = self.access(|io| {
                 selected(io, l, |io| {
@@ -1162,7 +1171,7 @@ impl<I: Io> Engine<I> {
             if !active {
                 return Ok(());
             }
-            if deadline.expired() {
+            if poll_cap.tripped() || deadline.expired() {
                 return self.reset_compute_pipe();
             }
             self.io.delay().await;

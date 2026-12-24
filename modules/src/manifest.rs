@@ -183,10 +183,16 @@ impl Manifest {
         Ok(())
     }
 
-    /// True iff the manifest declares the given required cap.
+    /// True iff the manifest declares the given required cap: the union
+    /// of declared rights for `kind` must satisfy `right` under the
+    /// capabilities subset lattice (`Read` ⊂ `Write`/`Invoke`/`Grant`;
+    /// see `crate::symbols::right_satisfies`).
     pub fn has_required_cap(&self, kind: CapKind, right: u32) -> bool {
-        self.required_caps
+        let held = self
+            .required_caps
             .iter()
-            .any(|c| c.kind == kind && (c.right & right) == right)
+            .filter(|c| c.kind == kind)
+            .fold(0u32, |acc, c| acc | c.right);
+        crate::symbols::right_satisfies(held, right)
     }
 }

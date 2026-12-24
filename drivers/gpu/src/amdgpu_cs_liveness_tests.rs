@@ -245,6 +245,136 @@ kernel_test_in!(
     cs_admission_rechecks_kernel_fences_after_releasing_placement
 );
 
+/// A clear given up after its buffer was mapped ends the wait of the space's
+/// jobs with ENODEV, and every later one until the buffer is unmapped. A new
+/// GEM_VA MAP of the buffer is ENODEV too. Buffers whose clear landed are not
+/// affected.
+fn cs_refuses_a_space_that_maps_an_abandoned_clear() -> TestResult {
+    use crate::amdgpu_gem::{GemState, VramHeap};
+    use core::task::{Context, Waker};
+
+    /// 0 while pending, 1 once done, 2 once given up.
+    #[derive(Debug)]
+    struct Fence(AtomicU8);
+    impl narf_filesystem::DrmFence for Fence {
+        fn is_signalled(&self) -> bool {
+            self.0.load(Ordering::Acquire) != 0
+        }
+        fn status(&self) -> i32 {
+            match self.0.load(Ordering::Acquire) {
+                2 => -19,
+                state => i32::from(state),
+            }
+        }
+        fn wait(&self, _: u64) -> bool {
+            self.is_signalled()
+        }
+    }
+    #[derive(Debug)]
+    struct Clearer(IrqSafeSpinLock<Vec<Arc<Fence>>>);
+    impl crate::amdgpu_gem::VramClear for Clearer {
+        fn clear(
+            &self,
+            _: u64,
+            _: u64,
+            _: Arc<dyn Send + Sync>,
+        ) -> Result<Arc<dyn narf_filesystem::DrmFence>, FsError> {
+            let fence = Arc::new(Fence(AtomicU8::new(0)));
+            self.0.lock().push(fence.clone());
+            Ok(fence)
+        }
+    }
+    const CARD: u32 = 0xfeed_0419;
+    struct Registered;
+    impl Drop for Registered {
+        fn drop(&mut self) {
+            crate::amdgpu_gem::unregister_vram_heap(CARD);
+            crate::amdgpu_gem::register_vram_clearer(CARD, None);
+        }
+    }
+    let mut memory = alloc::vec![0u8; 65536];
+    let map = narf_bus::MmioRegion {
+        phys: narf_memory::PhysAddr::new(0xbc00_0000),
+        virt: memory.as_mut_ptr() as u64,
+        len: memory.len() as u64,
+        kind: narf_bus::BarKind::Mmio64 { prefetchable: true },
+    };
+    // SAFETY: every placement and pool lease drops before this private RAM.
+    let pool = unsafe { crate::amdgpu_vram::Pool::from_owned_range(map, 0xc_0000_0000) }.unwrap();
+    let clearer = Arc::new(Clearer(IrqSafeSpinLock::new(Vec::new())));
+    let _registered = Registered;
+    crate::amdgpu_gem::register_vram_heap(
+        CARD,
+        VramHeap {
+            pool,
+            fb_base: 0xc_0000_0000,
+            fb_offset: 0xc_0000_0000,
+            unmapped: None,
+        },
+    );
+    crate::amdgpu_gem::register_vram_clearer(CARD, Some(clearer.clone()));
+    let gem = GemState::for_card(CARD);
+    let vm = VmState::new();
+    let create = || {
+        let mut args = [4096u64, 0, u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM), 0];
+        let cmd = 0xc000_0000 | (0x64 << 8) | (0x40 + uapi::DRM_AMDGPU_GEM_CREATE);
+        crate::amdgpu_gem::dispatch(cmd, args.as_mut_ptr() as usize, &gem).unwrap();
+        args[0] as u32
+    };
+    let gem_va = |op: u32, handle: u32, va: u64| {
+        let mut req = [0u8; 40];
+        req[..4].copy_from_slice(&handle.to_le_bytes());
+        req[8..12].copy_from_slice(&op.to_le_bytes());
+        req[12..16].copy_from_slice(&uapi::AMDGPU_VM_PAGE_READABLE.to_le_bytes());
+        req[16..24].copy_from_slice(&va.to_le_bytes());
+        req[32..40].copy_from_slice(&4096u64.to_le_bytes());
+        amdgpu_vm::dispatch(
+            drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_VA,
+            req.as_ptr() as usize,
+            &vm,
+            &gem,
+            None,
+        )
+    };
+    let refused = || {
+        narf_scheduler::block_on_spin(admit_submission(CARD, &vm, &[], narf_time::monotonic_ns()))
+            .err()
+    };
+    const VA: u64 = 0x2_0000_0000;
+    let (given_up, cleared) = (create(), create());
+    let fences = clearer.0.lock().clone();
+    assert_eq!(fences.len(), 2);
+    fences[1].0.store(1, Ordering::Release);
+    assert!(gem_va(uapi::AMDGPU_VA_OP_MAP, given_up, VA).is_ok());
+    assert!(gem_va(uapi::AMDGPU_VA_OP_MAP, cleared, VA + 0x1_0000).is_ok());
+    {
+        let mut admission =
+            core::pin::pin!(admit_submission(CARD, &vm, &[], narf_time::monotonic_ns()));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(admission.as_mut().poll(&mut cx).is_pending());
+        fences[0].0.store(2, Ordering::Release);
+        assert_eq!(
+            narf_scheduler::block_on_spin(admission).err(),
+            Some(FsError::NoDevice)
+        );
+    }
+    assert_eq!(refused(), Some(FsError::NoDevice));
+    assert_eq!(
+        gem_va(uapi::AMDGPU_VA_OP_MAP, given_up, VA + 0x2_0000),
+        Err(FsError::NoDevice)
+    );
+    assert_eq!(vm.mapping_count(), 2);
+    assert!(gem_va(uapi::AMDGPU_VA_OP_UNMAP, 0, VA).is_ok());
+    assert_eq!(refused(), None);
+    assert!(gem_va(uapi::AMDGPU_VA_OP_MAP, cleared, VA + 0x2_0000).is_ok());
+    assert_eq!(refused(), None);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/fence-wait",
+    cs_refuses_a_space_that_maps_an_abandoned_clear
+);
+
 /// A job fence exported to a sync_file reports the engine's signal time as
 /// its `dma_fence.timestamp` (`DrmFence::timestamp_ns`), which
 /// `SYNC_IOC_FILE_INFO` hands to clients, not the instant a client happened

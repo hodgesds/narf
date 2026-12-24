@@ -49,6 +49,10 @@ narf-kernel-test     = { path = "../../verification/kernel-test" }
 narf-firmware-smbios = { path = "../../firmware/smbios" }
 narf-firmware-fdt    = { path = "../../firmware/fdt" }
 narf-clk             = { path = "../../clk" }
+narf-regulator       = { path = "../../regulator" }
+# SCMI wire codecs + protocol client (drivers/platform/src/scmi.rs).
+narf-firmware        = { path = "../../firmware" }
+narf-drivers-i2c     = { path = "../i2c" }
 # Used only by the TPM device model (tpm_fixture): the model's AK
 # derivation and Quote signing need real P-256 math, and a third
 # hand-copied ECC implementation in fixture code is exactly the
@@ -68,24 +72,39 @@ zeroize           = { version = "1", default-features = false, features = ["allo
 # `narf-aml/kernel-test` (backlight idiom). The ThinkPad LED fixture
 # smokes moved with the driver to `drivers/platform/thinkpad_led`.
 kernel-test = ["narf-power/wake-test", "narf-aml/kernel-test"]
+# Leave the ACPI lid/buttons input leaf to the loadable
+# `acpi-input` module (`narf-drivers-platform-acpi-input`,
+# `--features module`): the facade skips the builtin `acpi-input`
+# initcall, so the module owns the PNP0C0D/C/E notifies and each
+# event reports once. Selected by `[drivers.platform]
+# acpi_input = "m"` / `"n"`; never a default. The acpi-lid /
+# acpi-buttons power-service wiring stays builtin either way.
+acpi-input-module-only = []
 # Leave Samsung hotkeys to the loadable `samsung-hotkey` module
 # (`narf-drivers-platform-samsung-hotkey`, `--features module`): the
 # facade registry dispatch skips the builtin subscription, so the
-# module owns the ACPI notifies and each hotkey reports once. The
-# `[drivers.platform]` table landed in #3965; the `"m"` row that
-# sets this is the follow-up slice (tracker #3944), so the feature
-# is off in every normal build until then.
+# module owns the ACPI notifies and each hotkey reports once.
+# Selected by `[drivers.platform] samsung_hotkey = "m"` / `"n"`;
+# never a default.
 samsung-hotkey-module-only = []
 # Leave ThinkPad HKEY hotkeys to the loadable `thinkpad-hkey` module
 # (`narf-drivers-platform-thinkpad-hkey`, `--features module`): same
 # suppression contract as `samsung-hotkey-module-only` above; the
-# fan/battery surface stays builtin either way.
+# fan/battery surface stays builtin either way. Selected by
+# `[drivers.platform] thinkpad_hkey = "m"` / `"n"`; never a default.
 thinkpad-hkey-module-only = []
 # Suppress the built-in ThinkPad LED initcall so an early-loaded
 # thinkpad-led.ko owns the LEDs (the ath11k-module-only precedent).
 # Selected by `[drivers.platform] thinkpad_led = "m"` / `"n"` in
 # build/cargo-narf's config translator; never a default.
 thinkpad-led-module-only = []
+# Config `"m"`/`"n"` suppression for the bcm2835 leaf drivers
+# (tracker #3944, Lane 8): the built-in DT registration is skipped
+# so the loadable leaf crate (or nothing) owns the node. The code
+# still compiles in; only registration is gated.
+bcm2835-aux-clk-module-only = []
+bcm2835-pwm-module-only = []
+bcm2835-i2s-module-only = []
 
 [lints]
 workspace = true

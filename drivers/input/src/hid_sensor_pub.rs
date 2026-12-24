@@ -35,8 +35,10 @@
 //! per-channel `<channel>_raw` / `<channel>_scale` attributes, where
 //! `SI value = raw × scale`. NARF's sysfs exposes classes under
 //! `/sys/class/<class>/` (see the hwmon and backlight bridges), so the
-//! devices live at `/sys/class/iio/iio:device<N>/` rather than Linux's
-//! `/sys/bus/iio/devices/`; the device names, attribute names, and
+//! devices live at `/sys/class/iio/iio:device<N>/`, with a symlink at
+//! Linux's `/sys/bus/iio/devices/iio:device<N>` so iio-sensor-proxy
+//! style consumers find them at the ABI path; the device names,
+//! attribute names, and
 //! scale semantics are the IIO ABI's
 //! (`Documentation/ABI/testing/sysfs-bus-iio`). The class directory is
 //! created lazily at the first registration: a machine with no sensor
@@ -63,11 +65,24 @@
 //! and `*_scale` attributes immediately (they exist from probe, as in
 //! IIO), while its `*_raw` attributes read as the empty string until
 //! the first reading lands — there is no fabricated zero sample.
+//! Per-channel `*_input` attributes carry the processed SI value
+//! (`(raw + offset) * scale`, offset 0) for consumers that do not
+//! apply scale themselves; they follow the same empty-until-first-
+//! reading rule.
 //!
-//! Deliberately not exposed: `sampling_frequency` (the report
-//! interval stays on the transports' existing feature-report path in
-//! `hid_sensor`), IIO buffered capture / triggers (no consumer yet),
-//! and the proximity `present` flag (IIO proximity channels carry
+//! `sampling_frequency` (Hz) is writable on transports that can
+//! programme the report interval (SFH, ISH): the store queues a
+//! pending interval the producer pump drains into its existing
+//! feature-report path (`take_pending_interval`); stores on other
+//! transports refuse rather than claim an unprogrammed rate, and
+//! the show side is empty until userspace sets a rate.
+//!
+//! Buffered capture: `scan_elements/in_<chan>_en` + `_index`/`_type`,
+//! `buffer/enable`, `buffer/length` and `trigger/current_trigger`
+//! are published per device (#4114), backed by the generic IIO
+//! core registry (`crate::iio_core`); enabling requires a trigger
+//! and a non-empty scan mask, as Linux requires. The proximity
+//! `present` flag stays unpublished (IIO proximity channels carry
 //! distance only).
 //!
 //! ## Consumption split
@@ -100,7 +115,12 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
-use narf_filesystem::sysfs::{class_device_register, class_register, kobject_add_attr};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use narf_filesystem::sysfs::{
+    class_device_register, class_register, get_or_create_child, get_root, kobject_add_attr,
+    kobject_add_writable_attr,
+};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::hid_sensor::{self, HidSensorKind, SensorEvent};
@@ -159,6 +179,19 @@ pub struct PublishedSensor {
     device_key: u32,
     kind: HidSensorKind,
     latest: IrqSafeSpinLock<Option<SensorEvent>>,
+    /// Whether the producing transport can programme the report
+    /// interval (SFH `set_period`, ISH `set_report_interval`).
+    /// Set at registration; a lazy `publish` registration starts
+    /// incapable and a later capable registration upgrades it.
+    /// `sampling_frequency` stores refuse while this is false, so a
+    /// write never claims a rate the hardware was not told about.
+    interval_capable: AtomicBool,
+    /// Last interval (ms) userspace requested via
+    /// `sampling_frequency`, once any. `None` shows empty: the
+    /// transport default is not fabricated here.
+    interval_ms: IrqSafeSpinLock<Option<u32>>,
+    /// Requested interval not yet drained by the producer pump.
+    pending_interval_ms: IrqSafeSpinLock<Option<u32>>,
 }
 
 impl fmt::Debug for PublishedSensor {
@@ -191,6 +224,78 @@ impl PublishedSensor {
     fn store(&self, ev: SensorEvent) {
         *self.latest.lock() = Some(ev);
     }
+
+    /// Last requested report interval in ms, if userspace set one.
+    pub fn interval_ms(&self) -> Option<u32> {
+        *self.interval_ms.lock()
+    }
+
+    fn request_interval(&self, interval_ms: u32) -> Result<(), narf_filesystem::FsError> {
+        if !self.interval_capable.load(Ordering::Acquire) {
+            return Err(narf_filesystem::FsError::OperationNotSupported);
+        }
+        *self.interval_ms.lock() = Some(interval_ms);
+        *self.pending_interval_ms.lock() = Some(interval_ms);
+        Ok(())
+    }
+
+    fn take_pending_interval(&self) -> Option<u32> {
+        self.pending_interval_ms.lock().take()
+    }
+}
+
+/// Parse an IIO `sampling_frequency` store: decimal Hz (`"10"`,
+/// `"10.5"`, optional trailing newline) to a report interval in
+/// ms, rounded to nearest. Rejects zero, non-numeric input, and
+/// rates whose interval falls outside 1 ms..=60 s.
+pub fn parse_sampling_frequency_hz(data: &[u8]) -> Option<u32> {
+    let text = core::str::from_utf8(data).ok()?.trim();
+    let (int_part, frac_part) = match text.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (text, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        || frac_part.len() > 6
+    {
+        return None;
+    }
+    let int_hz: u64 = if int_part.is_empty() {
+        0
+    } else {
+        int_part.parse().ok()?
+    };
+    let mut frac_micro: u64 = if frac_part.is_empty() {
+        0
+    } else {
+        frac_part.parse().ok()?
+    };
+    for _ in frac_part.len()..6 {
+        frac_micro *= 10;
+    }
+    // Micro-Hz; interval_ms = 1e9 / micro_hz, rounded.
+    let micro_hz = int_hz.checked_mul(1_000_000)?.checked_add(frac_micro)?;
+    if micro_hz == 0 {
+        return None;
+    }
+    let interval_ms = (1_000_000_000u64 + micro_hz / 2) / micro_hz;
+    if !(1..=60_000).contains(&interval_ms) {
+        return None;
+    }
+    Some(interval_ms as u32)
+}
+
+/// Format a report interval as IIO `sampling_frequency` Hz with
+/// six fractional digits (`80 ms` → `"12.500000"`).
+pub fn format_sampling_frequency_hz(interval_ms: u32) -> String {
+    if interval_ms == 0 {
+        return String::new();
+    }
+    let micro_hz = 1_000_000_000u64 / interval_ms as u64;
+    format!("{}.{:06}\n", micro_hz / 1_000_000, micro_hz % 1_000_000)
 }
 
 /// All published sensors, in registration order.
@@ -240,8 +345,73 @@ fn iio_scale(kind: HidSensorKind) -> &'static str {
     }
 }
 
+/// The per-channel `*_sampling_frequency` attribute name for a
+/// kind (Linux `hid-sensor-hub` publishes the rate per channel
+/// type, e.g. `in_accel_sampling_frequency`; iio-sensor-proxy
+/// reads either shape).
+fn iio_sampling_frequency_attr(kind: HidSensorKind) -> &'static str {
+    match kind {
+        HidSensorKind::Accelerometer3D => "in_accel_sampling_frequency",
+        HidSensorKind::Gyrometer3D => "in_anglvel_sampling_frequency",
+        HidSensorKind::Magnetometer3D => "in_magn_sampling_frequency",
+        HidSensorKind::AmbientLight => "in_illuminance_sampling_frequency",
+        HidSensorKind::Proximity => "in_proximity_sampling_frequency",
+        HidSensorKind::Inclinometer => "in_incli_sampling_frequency",
+    }
+}
+
+/// The per-channel `*_offset` attribute name for a kind. Raw
+/// values are signed and already zero-centred, so the offset is
+/// an honest 0 (Linux IIO: `SI = (raw + offset) * scale`).
+fn iio_offset_attr(kind: HidSensorKind) -> &'static str {
+    match kind {
+        HidSensorKind::Accelerometer3D => "in_accel_offset",
+        HidSensorKind::Gyrometer3D => "in_anglvel_offset",
+        HidSensorKind::Magnetometer3D => "in_magn_offset",
+        HidSensorKind::AmbientLight => "in_illuminance_offset",
+        HidSensorKind::Proximity => "in_proximity_offset",
+        HidSensorKind::Inclinometer => "in_incli_offset",
+    }
+}
+
 /// The `*_raw` attribute names for a kind, in channel order
 /// ([x, y, z] for 3-axis kinds, [value] for scalar kinds).
+/// `scan_elements` attribute names per channel, in
+/// [`iio_channel_attrs`] order: (`*_en`, `*_index`, `*_type`).
+/// Static because sysfs attribute names are `&'static str`.
+fn iio_scan_attrs(kind: HidSensorKind) -> &'static [(&'static str, &'static str, &'static str)] {
+    match kind {
+        HidSensorKind::Accelerometer3D => &[
+            ("in_accel_x_en", "in_accel_x_index", "in_accel_x_type"),
+            ("in_accel_y_en", "in_accel_y_index", "in_accel_y_type"),
+            ("in_accel_z_en", "in_accel_z_index", "in_accel_z_type"),
+        ],
+        HidSensorKind::Gyrometer3D => &[
+            ("in_anglvel_x_en", "in_anglvel_x_index", "in_anglvel_x_type"),
+            ("in_anglvel_y_en", "in_anglvel_y_index", "in_anglvel_y_type"),
+            ("in_anglvel_z_en", "in_anglvel_z_index", "in_anglvel_z_type"),
+        ],
+        HidSensorKind::Magnetometer3D => &[
+            ("in_magn_x_en", "in_magn_x_index", "in_magn_x_type"),
+            ("in_magn_y_en", "in_magn_y_index", "in_magn_y_type"),
+            ("in_magn_z_en", "in_magn_z_index", "in_magn_z_type"),
+        ],
+        HidSensorKind::AmbientLight => &[(
+            "in_illuminance_en",
+            "in_illuminance_index",
+            "in_illuminance_type",
+        )],
+        HidSensorKind::Proximity => {
+            &[("in_proximity_en", "in_proximity_index", "in_proximity_type")]
+        }
+        HidSensorKind::Inclinometer => &[
+            ("in_incli_x_en", "in_incli_x_index", "in_incli_x_type"),
+            ("in_incli_y_en", "in_incli_y_index", "in_incli_y_type"),
+            ("in_incli_z_en", "in_incli_z_index", "in_incli_z_type"),
+        ],
+    }
+}
+
 fn iio_channel_attrs(kind: HidSensorKind) -> &'static [&'static str] {
     match kind {
         HidSensorKind::Accelerometer3D => &["in_accel_x_raw", "in_accel_y_raw", "in_accel_z_raw"],
@@ -251,6 +421,62 @@ fn iio_channel_attrs(kind: HidSensorKind) -> &'static [&'static str] {
         HidSensorKind::Proximity => &["in_proximity_raw"],
         HidSensorKind::Inclinometer => &["in_incli_x_raw", "in_incli_y_raw", "in_incli_z_raw"],
     }
+}
+
+/// The `*_input` (processed SI) attribute names for a kind, in
+/// the same channel order as [`iio_channel_attrs`].
+fn iio_input_attrs(kind: HidSensorKind) -> &'static [&'static str] {
+    match kind {
+        HidSensorKind::Accelerometer3D => {
+            &["in_accel_x_input", "in_accel_y_input", "in_accel_z_input"]
+        }
+        HidSensorKind::Gyrometer3D => &[
+            "in_anglvel_x_input",
+            "in_anglvel_y_input",
+            "in_anglvel_z_input",
+        ],
+        HidSensorKind::Magnetometer3D => &["in_magn_x_input", "in_magn_y_input", "in_magn_z_input"],
+        HidSensorKind::AmbientLight => &["in_illuminance_input"],
+        HidSensorKind::Proximity => &["in_proximity_input"],
+        HidSensorKind::Inclinometer => {
+            &["in_incli_x_input", "in_incli_y_input", "in_incli_z_input"]
+        }
+    }
+}
+
+/// Format the processed SI value `raw * scale` (offset is 0) as
+/// a fixed-point decimal string, exact integer arithmetic only
+/// (no float in kernel). The scale rational matches
+/// [`iio_scale`]; decimals keep every exact digit for the
+/// rational scales and 12 places (rounded) for gyro.
+fn format_processed(kind: HidSensorKind, raw: i32) -> String {
+    let (num, den, decimals): (i128, i128, u32) = match kind {
+        HidSensorKind::Accelerometer3D => (980_665, 100_000_000, 8),
+        HidSensorKind::Gyrometer3D => (17_453_292_519_943_295, 1_000_000_000_000_000_000_000, 12),
+        HidSensorKind::Magnetometer3D => (1, 100, 2),
+        HidSensorKind::AmbientLight => (1, 1, 0),
+        HidSensorKind::Proximity => (1, 1_000, 3),
+        HidSensorKind::Inclinometer => (1, 1_000, 3),
+    };
+    let factor = 10i128.pow(decimals);
+    // Round half away from zero at the last printed digit.
+    let scaled_num = raw as i128 * num * factor;
+    let scaled = if scaled_num >= 0 {
+        (scaled_num + den / 2) / den
+    } else {
+        (scaled_num - den / 2) / den
+    };
+    if decimals == 0 {
+        return format!("{scaled}\n");
+    }
+    let sign = if scaled < 0 { "-" } else { "" };
+    let mag = scaled.unsigned_abs();
+    format!(
+        "{sign}{}.{:0width$}\n",
+        mag / factor as u128,
+        mag % factor as u128,
+        width = decimals as usize
+    )
 }
 
 /// Extract the channel values of an event as `[x, y, z]` (scalar
@@ -338,6 +564,153 @@ fn populate_sysfs(sensor: &Arc<PublishedSensor>) {
             None => String::new(),
         });
     }
+    for (axis, attr) in iio_input_attrs(sensor.kind).iter().enumerate() {
+        let s = sensor.clone();
+        let kind = sensor.kind;
+        kobject_add_attr(&kobj, attr, move || match s.latest() {
+            Some(ev) => match event_channels(&ev)[axis] {
+                Some(v) => format_processed(kind, v),
+                None => String::new(),
+            },
+            None => String::new(),
+        });
+    }
+
+    // `sampling_frequency` (IIO ABI, Hz): show the last requested
+    // rate (empty until userspace sets one — no fabricated
+    // default), store parses Hz to a report interval and queues it
+    // for the producer pump to programme through its existing
+    // feature-report path. Stores refuse on transports that cannot
+    // programme the interval.
+    // Both the device-level `sampling_frequency` and the
+    // per-channel `in_<chan>_sampling_frequency` (Linux
+    // hid-sensor-hub shape) drive the same requested interval.
+    for attr in [
+        "sampling_frequency",
+        iio_sampling_frequency_attr(sensor.kind),
+    ] {
+        let show_sensor = sensor.clone();
+        let store_sensor = sensor.clone();
+        kobject_add_writable_attr(
+            &kobj,
+            attr,
+            move || match show_sensor.interval_ms() {
+                Some(ms) => format_sampling_frequency_hz(ms),
+                None => String::new(),
+            },
+            move |data| {
+                let interval_ms = parse_sampling_frequency_hz(data)
+                    .ok_or(narf_filesystem::FsError::InvalidData)?;
+                store_sensor.request_interval(interval_ms)
+            },
+        );
+    }
+    kobject_add_attr(&kobj, iio_offset_attr(sensor.kind), || String::from("0\n"));
+
+    // Buffered capture projection (#4114): scan_elements + buffer
+    // + trigger attrs over the generic IIO core state for this
+    // device. State lives in a per-device core registry entry
+    // created here; stores go through its rules (no mask/trigger
+    // change while enabled, enable needs trigger + mask).
+    {
+        let core = alloc::sync::Arc::new(narf_lib::sync::IrqSafeSpinLock::new(
+            crate::iio_core::IioDevice::for_kind(sensor.kind),
+        ));
+        let scan = get_or_create_child(&kobj, "scan_elements");
+        for (index, (en, idx_attr, type_attr)) in iio_scan_attrs(sensor.kind).iter().enumerate() {
+            let show_core = core.clone();
+            let store_core = core.clone();
+            kobject_add_writable_attr(
+                &scan,
+                en,
+                move || {
+                    let dev = show_core.lock();
+                    format!("{}\n", u8::from(dev.scan_enabled(index as u32)))
+                },
+                move |data| {
+                    let on = match core::str::from_utf8(data).map(str::trim) {
+                        Ok("1") => true,
+                        Ok("0") => false,
+                        _ => return Err(narf_filesystem::FsError::InvalidData),
+                    };
+                    store_core
+                        .lock()
+                        .set_scan_enabled(index as u32, on)
+                        .map_err(|_| narf_filesystem::FsError::InvalidData)
+                },
+            );
+            kobject_add_attr(&scan, idx_attr, move || format!("{index}\n"));
+            kobject_add_attr(&scan, type_attr, || String::from("le:s32/32>>0\n"));
+        }
+        let buffer = get_or_create_child(&kobj, "buffer");
+        {
+            let show_core = core.clone();
+            let store_core = core.clone();
+            kobject_add_writable_attr(
+                &buffer,
+                "enable",
+                move || format!("{}\n", u8::from(show_core.lock().buffer_enabled())),
+                move |data| {
+                    let on = match core::str::from_utf8(data).map(str::trim) {
+                        Ok("1") => true,
+                        Ok("0") => false,
+                        _ => return Err(narf_filesystem::FsError::InvalidData),
+                    };
+                    store_core
+                        .lock()
+                        .set_buffer_enabled(on)
+                        .map_err(|_| narf_filesystem::FsError::InvalidData)
+                },
+            );
+            let len_core = core.clone();
+            let len_store_core = core.clone();
+            kobject_add_writable_attr(
+                &buffer,
+                "length",
+                move || format!("{}\n", len_core.lock().buffer_length()),
+                move |data| {
+                    let n: usize = core::str::from_utf8(data)
+                        .map(str::trim)
+                        .ok()
+                        .and_then(|t| t.parse().ok())
+                        .ok_or(narf_filesystem::FsError::InvalidData)?;
+                    len_store_core
+                        .lock()
+                        .set_buffer_length(n)
+                        .map_err(|_| narf_filesystem::FsError::InvalidData)
+                },
+            );
+        }
+        let trigger = get_or_create_child(&kobj, "trigger");
+        let show_core = core.clone();
+        let store_core = core.clone();
+        kobject_add_writable_attr(
+            &trigger,
+            "current_trigger",
+            move || match show_core.lock().trigger() {
+                Some(name) => format!("{name}\n"),
+                None => String::new(),
+            },
+            move |data| {
+                let name = core::str::from_utf8(data)
+                    .map(str::trim)
+                    .map_err(|_| narf_filesystem::FsError::InvalidData)?;
+                store_core
+                    .lock()
+                    .set_trigger(if name.is_empty() { None } else { Some(name) })
+                    .map_err(|_| narf_filesystem::FsError::InvalidData)
+            },
+        );
+    }
+
+    // Linux path: /sys/bus/iio/devices/iio:device<N> is where
+    // iio-sensor-proxy-style consumers look. The device itself
+    // lives under /sys/class/iio (NARF class layout); publish the
+    // bus symlink Linux's bus_add_device would create.
+    let root = get_root();
+    let bus_iio = get_or_create_child(&get_or_create_child(&root, "bus"), "iio");
+    let devices = get_or_create_child(&bus_iio, "devices");
+    devices.add_symlink(node_name.clone(), format!("../../../class/iio/{node_name}"));
 }
 
 /// Find a registered sensor by identity, if any.
@@ -359,8 +732,12 @@ fn lookup_or_register(
     source: SensorSource,
     device_key: u32,
     kind: HidSensorKind,
+    interval_capable: bool,
 ) -> Arc<PublishedSensor> {
     if let Some(existing) = lookup(source, device_key, kind) {
+        if interval_capable {
+            existing.interval_capable.store(true, Ordering::Release);
+        }
         return existing;
     }
     let mut reg = REGISTRY.lock();
@@ -370,6 +747,9 @@ fn lookup_or_register(
         .iter()
         .find(|s| s.source == source && s.device_key == device_key && s.kind == kind)
     {
+        if interval_capable {
+            existing.interval_capable.store(true, Ordering::Release);
+        }
         return existing.clone();
     }
     let sensor = Arc::new(PublishedSensor {
@@ -378,6 +758,9 @@ fn lookup_or_register(
         device_key,
         kind,
         latest: IrqSafeSpinLock::new(None),
+        interval_capable: AtomicBool::new(interval_capable),
+        interval_ms: IrqSafeSpinLock::new(None),
+        pending_interval_ms: IrqSafeSpinLock::new(None),
     });
     populate_sysfs(&sensor);
     reg.push(sensor.clone());
@@ -390,7 +773,31 @@ fn lookup_or_register(
 /// transport (hub session rebuild, rediscovery) returns the existing
 /// id and keeps the existing sysfs device and latest reading.
 pub fn register_sensor(source: SensorSource, device_key: u32, kind: HidSensorKind) -> SensorId {
-    lookup_or_register(source, device_key, kind).id
+    lookup_or_register(source, device_key, kind, false).id
+}
+
+/// [`register_sensor`] for a transport that can programme the
+/// report interval and drains [`take_pending_interval`] from its
+/// pump (SFH `set_period`, ISH `set_report_interval`): enables
+/// `sampling_frequency` stores for this sensor.
+pub fn register_sensor_interval_capable(
+    source: SensorSource,
+    device_key: u32,
+    kind: HidSensorKind,
+) -> SensorId {
+    lookup_or_register(source, device_key, kind, true).id
+}
+
+/// Drain a pending `sampling_frequency` request for one sensor:
+/// the producer pump calls this each iteration and programmes the
+/// returned interval (ms) through its feature-report path. `None`
+/// when userspace has not written since the last drain.
+pub fn take_pending_interval(
+    source: SensorSource,
+    device_key: u32,
+    kind: HidSensorKind,
+) -> Option<u32> {
+    lookup(source, device_key, kind).and_then(|s| s.take_pending_interval())
 }
 
 /// Publish one decoded, unit-rescaled reading.
@@ -412,7 +819,7 @@ pub fn publish(
     kind: HidSensorKind,
     ev: SensorEvent,
 ) -> bool {
-    let sensor = lookup_or_register(source, device_key, kind);
+    let sensor = lookup_or_register(source, device_key, kind, false);
     if kind_of(&ev) == Some(kind) {
         sensor.store(ev);
     }
@@ -503,6 +910,9 @@ pub mod tests {
                     ("in_accel_x_raw", "123\n"),
                     ("in_accel_y_raw", "-456\n"),
                     ("in_accel_z_raw", "1000\n"),
+                    ("in_accel_x_input", "1.20621795\n"),
+                    ("in_accel_y_input", "-4.47183240\n"),
+                    ("in_accel_z_input", "9.80665000\n"),
                 ],
             ),
             (
@@ -519,6 +929,9 @@ pub mod tests {
                     ("in_anglvel_x_raw", "1000\n"),
                     ("in_anglvel_y_raw", "-2000\n"),
                     ("in_anglvel_z_raw", "45000\n"),
+                    ("in_anglvel_x_input", "0.017453292520\n"),
+                    ("in_anglvel_y_input", "-0.034906585040\n"),
+                    ("in_anglvel_z_input", "0.785398163397\n"),
                 ],
             ),
             (
@@ -535,6 +948,9 @@ pub mod tests {
                     ("in_magn_x_raw", "100\n"),
                     ("in_magn_y_raw", "-200\n"),
                     ("in_magn_z_raw", "300\n"),
+                    ("in_magn_x_input", "1.00\n"),
+                    ("in_magn_y_input", "-2.00\n"),
+                    ("in_magn_z_input", "3.00\n"),
                 ],
             ),
             (
@@ -545,7 +961,10 @@ pub mod tests {
                 },
                 "als",
                 "1",
-                &[("in_illuminance_raw", "250\n")],
+                &[
+                    ("in_illuminance_raw", "250\n"),
+                    ("in_illuminance_input", "250\n"),
+                ],
             ),
             (
                 HidSensorKind::Proximity,
@@ -556,7 +975,10 @@ pub mod tests {
                 },
                 "prox",
                 "0.001",
-                &[("in_proximity_raw", "42\n")],
+                &[
+                    ("in_proximity_raw", "42\n"),
+                    ("in_proximity_input", "0.042\n"),
+                ],
             ),
             (
                 HidSensorKind::Inclinometer,
@@ -572,6 +994,9 @@ pub mod tests {
                     ("in_incli_x_raw", "1000\n"),
                     ("in_incli_y_raw", "-2000\n"),
                     ("in_incli_z_raw", "3000\n"),
+                    ("in_incli_x_input", "1.000\n"),
+                    ("in_incli_y_input", "-2.000\n"),
+                    ("in_incli_z_input", "3.000\n"),
                 ],
             ),
         ];
@@ -745,4 +1170,78 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input", smoke_sensor_pub_absence_cases);
+
+    fn smoke_sensor_pub_sampling_frequency() -> TestResult {
+        reset_all();
+        // Pure parse/format round-trips and refusals.
+        if parse_sampling_frequency_hz(b"10\n") != Some(100)
+            || parse_sampling_frequency_hz(b"12.5") != Some(80)
+            || parse_sampling_frequency_hz(b"0").is_some()
+            || parse_sampling_frequency_hz(b"abc").is_some()
+            || parse_sampling_frequency_hz(b"10000").is_some()
+            || parse_sampling_frequency_hz(b"").is_some()
+        {
+            return TestResult::Fail("sampling_frequency parse wrong");
+        }
+        if format_sampling_frequency_hz(80) != "12.500000\n"
+            || format_sampling_frequency_hz(100) != "10.000000\n"
+        {
+            return TestResult::Fail("sampling_frequency format wrong");
+        }
+        // Capable sensor: store queues a pending interval the pump
+        // drains exactly once; show reports the requested rate.
+        let id = register_sensor_interval_capable(
+            SensorSource::AmdSfh,
+            3,
+            HidSensorKind::Accelerometer3D,
+        );
+        if show(id, "sampling_frequency").as_deref() != Some("") {
+            return TestResult::Fail("sampling_frequency fabricated a default");
+        }
+        let kobj = match device_kobj(id) {
+            Some(k) => k,
+            None => return TestResult::Fail("sensor sysfs device missing"),
+        };
+        match kobj.attr_store("sampling_frequency", b"12.5\n") {
+            Some(Ok(())) => {}
+            _ => return TestResult::Fail("capable sampling_frequency store refused"),
+        }
+        if show(id, "sampling_frequency").as_deref() != Some("12.500000\n") {
+            return TestResult::Fail("sampling_frequency show wrong after store");
+        }
+        if take_pending_interval(SensorSource::AmdSfh, 3, HidSensorKind::Accelerometer3D)
+            != Some(80)
+            || take_pending_interval(SensorSource::AmdSfh, 3, HidSensorKind::Accelerometer3D)
+                .is_some()
+        {
+            return TestResult::Fail("pending interval drain wrong");
+        }
+        // Bus path symlink points at the class device.
+        let root = get_root();
+        let link = get_or_create_child(&get_or_create_child(&root, "bus"), "iio");
+        let devices = get_or_create_child(&link, "devices");
+        let want = alloc::format!("../../../class/iio/iio:device{}", id.0);
+        if devices
+            .get_symlink(&alloc::format!("iio:device{}", id.0))
+            .as_deref()
+            != Some(want.as_str())
+        {
+            return TestResult::Fail("/sys/bus/iio/devices symlink wrong");
+        }
+        // Incapable transport: store refuses, nothing is queued.
+        let id2 = register_sensor(SensorSource::I2cHid, 4, HidSensorKind::AmbientLight);
+        let kobj2 = match device_kobj(id2) {
+            Some(k) => k,
+            None => return TestResult::Fail("incapable sensor sysfs device missing"),
+        };
+        match kobj2.attr_store("sampling_frequency", b"10\n") {
+            Some(Err(_)) => {}
+            _ => return TestResult::Fail("incapable sampling_frequency store accepted"),
+        }
+        if take_pending_interval(SensorSource::I2cHid, 4, HidSensorKind::AmbientLight).is_some() {
+            return TestResult::Fail("incapable store queued an interval");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input", smoke_sensor_pub_sampling_frequency);
 }

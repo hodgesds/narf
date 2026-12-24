@@ -13,8 +13,17 @@
 //! [`module_dt_probe_trampoline`]; it resolves the owning module from the
 //! matched node's `compatible` at `path` and dispatches through the module
 //! probe call gate, exactly as the PCI `module_probe_trampoline` resolves by
-//! `(vendor, device)`. Registration-only: no DT datapath export accepts the
-//! token yet, so a module probe matches a node but returns `-ENOSYS`.
+//! `(vendor, device)`.
+//!
+//! The probe receives a real datapath token: the trampoline installs a
+//! device context (see `driver_match::install_dt_device_ctx`) with the
+//! node's first `reg` window ioremapped as BAR handle 1, so the module
+//! drives the device through the same `narf_mmio_*` / `narf_dma_*` /
+//! `narf_netif_*` / `narf_spawn_*_poller` exports a PCI module uses, and
+//! reads its node through `narf_dt_property` /
+//! `narf_dt_phandle_property` / `narf_dt_phandle`. A node with no
+//! translatable `reg` is declined before the module is called: there is
+//! no registration-only token any more.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -51,8 +60,8 @@ fn path_string(path: &narf_firmware_fdt::Path<'_>) -> String {
 
 /// Resolve the module that owns the node at `path`: read its `compatible` and
 /// find the thunk whose claimed string is among them.
-fn resolve(blob: &'static [u8], path: &str) -> Option<(u64, ModuleProbeFn)> {
-    let mut found: Option<(u64, ModuleProbeFn)> = None;
+fn resolve(blob: &'static [u8], path: &str) -> Option<(u64, ModuleProbeFn, &'static str)> {
+    let mut found: Option<(u64, ModuleProbeFn, &'static str)> = None;
     narf_firmware_fdt::walk_with_cells(blob, |p, props, _| {
         if found.is_some() || path_string(p) != path {
             return;
@@ -64,7 +73,7 @@ fn resolve(blob: &'static [u8], path: &str) -> Option<(u64, ModuleProbeFn)> {
         narf_firmware_fdt::for_each_compatible_string(value, |c| {
             if found.is_none() {
                 if let Some(t) = thunks.iter().find(|t| t.compatible == c) {
-                    found = Some((t.owner, t.probe));
+                    found = Some((t.owner, t.probe, t.compatible));
                 }
             }
         });
@@ -72,20 +81,52 @@ fn resolve(blob: &'static [u8], path: &str) -> Option<(u64, ModuleProbeFn)> {
     found
 }
 
-/// The shared `DtProbeFn` for every module match: resolve the owner from the
-/// node and dispatch its thunk. `0` => bound; `-19` => declined (retry a
-/// later walk); anything else (e.g. the registration-only `-ENOSYS`) is a
-/// generic probe failure that leaves the node unbound.
+/// The shared `DtProbeFn` for every module match: resolve the owner from
+/// the node, install its datapath context, and dispatch its thunk with
+/// the context token. `0` => bound (context persists; the module owns
+/// the device); `-19` => declined (context torn down, retry a later
+/// walk); anything else is a generic probe failure that leaves the
+/// node unbound and the context torn down.
 fn module_dt_probe_trampoline(blob: &'static [u8], path: &str) -> Result<(), ProbeError> {
-    let Some((owner, probe)) = resolve(blob, path) else {
+    let Some((owner, probe, compatible)) = resolve(blob, path) else {
         return Err(ProbeError::NotForThisDriver);
     };
-    // No DT datapath export accepts the token yet; 0 is the opaque
-    // registration-only placeholder.
-    match call_module_probe(owner, probe, 0, 0) {
+    let Some((reg_phys, reg_len)) = narf_firmware_fdt::node_reg(blob, path, 0) else {
+        return Err(ProbeError::BadDevice);
+    };
+    let phandle = crate::driver_match::dt_node_property(blob, path, "phandle")
+        .or_else(|| crate::driver_match::dt_node_property(blob, path, "linux,phandle"))
+        .and_then(|v| {
+            Some(u32::from_be_bytes([
+                *v.first()?,
+                *v.get(1)?,
+                *v.get(2)?,
+                *v.get(3)?,
+            ]))
+        })
+        .unwrap_or(0);
+    let info = crate::driver_match::DtCtxInfo {
+        blob,
+        path: String::from(path),
+        compatible,
+        phandle,
+        reg_phys,
+        reg_len,
+        reg_virt: 0,
+    };
+    let Some(token) = crate::driver_match::install_dt_device_ctx(owner, info) else {
+        return Err(ProbeError::BadDevice);
+    };
+    match call_module_probe(owner, probe, token, 0) {
         0 => Ok(()),
-        -19 => Err(ProbeError::NotForThisDriver),
-        _ => Err(ProbeError::Other("module DT probe failed")),
+        error => {
+            crate::driver_match::remove_dt_device_ctx(token);
+            if error == -19 {
+                Err(ProbeError::NotForThisDriver)
+            } else {
+                Err(ProbeError::Other("module DT probe failed"))
+            }
+        }
     }
 }
 
@@ -137,6 +178,12 @@ pub unsafe fn register_module_dt_driver(
         compatible: compat,
         probe: module_dt_probe_trampoline,
     });
+    // A module loaded after the Stage::Device walk (manual load, late
+    // autoload) must still bind its node: re-walk the boot tree, as
+    // Linux `driver_register` probes existing devices synchronously.
+    // The walk is restricted to this compatible and idempotent —
+    // bound nodes are never re-probed.
+    crate::dt_match::probe_all_for(compatible);
     0
 }
 
@@ -156,6 +203,10 @@ pub fn unregister_module_dt_drivers(owner: u64) {
     for name in names {
         dt_match::unregister(name);
     }
+    // Datapath contexts go with the matches: netif/poller/DMA state
+    // must not outlive the module text (the caller ran the exit hook
+    // first, so hardware is already quiesced).
+    crate::driver_match::remove_module_dt_contexts(owner);
 }
 
 #[doc(hidden)]

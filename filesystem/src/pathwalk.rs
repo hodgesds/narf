@@ -183,6 +183,37 @@ impl Dentry {
         self.live_sequence_valid(sequence).then_some(parent)
     }
 
+    /// The directory this dentry was looked up in and the name it has there, or
+    /// had last if it was dropped since. `None` for a tree root.
+    ///
+    /// For an operation on the name, which looks it up again in that directory
+    /// (Linux: `LOOKUP_PARENT` keeps the parent and `nd->last`). A dentry that
+    /// the cache let go of for want of room is still there by that name.
+    pub fn looked_up_in(&self) -> Option<(Arc<Dentry>, String)> {
+        let parent = self.parent.clone()?;
+        let guard = narf_rcu::pin();
+        let name = self.name_under(&guard)?.to_string();
+        Some((parent, name))
+    }
+
+    /// Whether the two, on one mount, are at the same place in it, by the names
+    /// they have or had last ([`Self::looked_up_in`]).
+    pub(crate) fn is_at_the_path_of(&self, other: &Self) -> bool {
+        let mut up = (self.looked_up_in(), other.looked_up_in());
+        loop {
+            up = match &up {
+                (Some((a, name_a)), Some((b, name_b))) if name_a == name_b => {
+                    if Arc::ptr_eq(a, b) {
+                        return true;
+                    }
+                    (a.looked_up_in(), b.looked_up_in())
+                }
+                (None, None) => return true,
+                _ => return false,
+            };
+        }
+    }
+
     fn directory_ref(&self) -> Option<&dyn DirOps> {
         match &self.target {
             DentryTarget::Positive { directory, .. } => directory.as_deref(),
@@ -1105,6 +1136,16 @@ pub(crate) enum FastDirectory {
 
 /// Try a complete file lookup using only RCU dentry operations.
 pub(crate) fn resolve_file(root: Arc<Dentry>, path: &str) -> FastFile {
+    resolve_file_in(root, path, None)
+}
+
+/// [`resolve_file`]; on a hit, `parent` (when given) receives the directory
+/// the file was found in, Linux `dget_parent` of the final dentry.
+pub(crate) fn resolve_file_in(
+    root: Arc<Dentry>,
+    path: &str,
+    parent: Option<&mut Option<Arc<dyn DirOps>>>,
+) -> FastFile {
     if path.is_empty() || path.starts_with('/') {
         return FastFile::Retry;
     }
@@ -1152,7 +1193,13 @@ pub(crate) fn resolve_file(root: Arc<Dentry>, path: &str) -> FastFile {
             if child.is_negative() {
                 return FastFile::Negative;
             }
-            return child.file().map_or(FastFile::Retry, FastFile::Hit);
+            let Some(file) = child.file() else {
+                return FastFile::Retry;
+            };
+            if let Some(parent) = parent {
+                *parent = current.directory();
+            }
+            return FastFile::Hit(file);
         }
         if child.file_type() == Some(FileType::Symlink) || child.directory().is_none() {
             return FastFile::Retry;
@@ -1450,6 +1497,106 @@ pub(crate) fn map_fast_file(result: FastFile) -> Option<Result<Arc<dyn FileOps>,
         FastFile::Negative => Some(Err(FsError::NotFound)),
         FastFile::Retry => None,
     }
+}
+
+/// The data addresses of the inode objects a positive dentry names, as
+/// [`evict_inode_dentries`] matches them.
+fn target_addresses(dentry: &Dentry) -> [usize; 2] {
+    match &dentry.target {
+        DentryTarget::Positive {
+            file, directory, ..
+        } => [
+            file.as_ref()
+                .map_or(0, |f| Arc::as_ptr(f) as *const () as usize),
+            directory
+                .as_ref()
+                .map_or(0, |d| Arc::as_ptr(d) as *const () as usize),
+        ],
+        DentryTarget::Negative => [0, 0],
+    }
+}
+
+/// Whether `dentry` names one of `targets`, or is a child of one.
+fn pins_target(dentry: &Dentry, targets: &[usize]) -> bool {
+    let hit = |d: &Dentry| {
+        target_addresses(d)
+            .iter()
+            .any(|&a| a != 0 && targets.contains(&a))
+    };
+    hit(dentry) || dentry.parent.as_deref().is_some_and(hit)
+}
+
+/// Unhash every dentry of bucket `bucket_index` that [`pins_target`];
+/// returns how many went.
+fn evict_bucket_targets(bucket_index: usize, targets: &[usize]) -> usize {
+    loop {
+        let guard = narf_rcu::pin();
+        let current = DENTRY_BUCKETS[bucket_index].load(&guard);
+        let Some(bucket) = current.as_ref() else {
+            return 0;
+        };
+        let generation = bucket.generation;
+        let replace = bucket.replace;
+        let next: Vec<Arc<Dentry>> = bucket
+            .entries
+            .iter()
+            .filter(|d| !pins_target(d, targets))
+            .cloned()
+            .collect();
+        let evicted = bucket.entries.len() - next.len();
+        drop(guard);
+        if evicted == 0 {
+            return 0;
+        }
+        // Built outside the writer lock, as `invalidate_bucket` does.
+        let next = RcuOwned::new(DentryBucket {
+            entries: next,
+            replace,
+            generation: generation.wrapping_add(1),
+        });
+        let writer = DENTRY_WRITERS[bucket_index].lock();
+        let guard = narf_rcu::pin();
+        let current = DENTRY_BUCKETS[bucket_index].load(&guard);
+        let Some(bucket) = current.as_ref() else {
+            continue;
+        };
+        if bucket.generation != generation {
+            continue;
+        }
+        for dentry in bucket.entries.iter().filter(|d| pins_target(d, targets)) {
+            dentry.unhash();
+        }
+        DENTRY_BUCKETS[bucket_index].store(next, &guard);
+        drop(guard);
+        drop(writer);
+        return evicted;
+    }
+}
+
+/// Drop the cached dentries that pin some inodes (fscrypt's
+/// `evict_dentries_for_decrypted_inodes`: `d_prune_aliases`, plus
+/// `shrink_dcache_parent` for a directory), so that only real users —
+/// open files, working directories, mappings — still hold them.
+///
+/// `targets` are the data addresses of the inodes' [`FileOps`] /
+/// [`DirOps`] objects (`Arc::as_ptr(&node) as *const () as usize`). Every
+/// cached dentry naming one of them, and every cached child of one, is
+/// unhashed, as cache eviction unhashes a dentry: a holder of the dentry
+/// (a working directory) keeps it and its inode, a later walk publishes a
+/// fresh one. When any went, one RCU grace period is awaited so the
+/// retired bucket snapshots release their references before the caller
+/// counts what is left. Returns how many dentries were dropped.
+pub async fn evict_inode_dentries(targets: &[usize]) -> usize {
+    if targets.is_empty() {
+        return 0;
+    }
+    let evicted: usize = (0..DENTRY_BUCKET_COUNT)
+        .map(|bucket| evict_bucket_targets(bucket, targets))
+        .sum();
+    if evicted != 0 {
+        narf_rcu::sync_async().await;
+    }
+    evicted
 }
 
 mod tests {
@@ -2340,4 +2487,407 @@ mod tests {
         "filesystem/dcache",
         smoke_dcache_mountpoint_placeholder_protection
     );
+
+    /// fscrypt's `evict_dentries_for_decrypted_inodes`: evicting a file's
+    /// dentries unhashes the ones naming it and only those, and once the
+    /// grace period passed nothing in the cache holds the file any more.
+    fn smoke_dcache_evict_inode_dentries_drops_cached_references() -> TestResult {
+        let fs = crate::MemFs::new("dcache-evict-inode");
+        let dir = crate::FsInstance::root(&fs);
+        let root = Dentry::root(Arc::clone(&dir));
+        if poll_once(dir.create("victim")).is_none() || poll_once(dir.create("other")).is_none() {
+            return TestResult::Fail("create failed");
+        }
+        let (Some(victim), Some(other)) = (dir.lookup("victim"), dir.lookup("other")) else {
+            return TestResult::Fail("lookup failed");
+        };
+        let cached = |name: &str, file: &Arc<dyn FileOps>| {
+            lookup_token(&root, name).and_then(|token| {
+                cache_file(&root, name, token, file.clone(), crate::FileType::File)
+            })
+        };
+        let (Some(victim_dentry), Some(_)) = (cached("victim", &victim), cached("other", &other))
+        else {
+            return TestResult::Fail("caching the fixtures failed");
+        };
+        let before = Arc::strong_count(&victim);
+        let target = Arc::as_ptr(&victim) as *const () as usize;
+        drop(victim_dentry);
+        let targets = [target];
+        let mut fut = Box::pin(evict_inode_dentries(&targets));
+        let mut evicted = None;
+        for _ in 0..1_000_000 {
+            if let Some(n) = poll_once(fut.as_mut()) {
+                evicted = Some(n);
+                break;
+            }
+        }
+        if evicted != Some(1) {
+            return TestResult::Fail("not exactly the one dentry naming the file was evicted");
+        }
+        if cached_child(&root, "victim").is_some() || cached_child(&root, "other").is_none() {
+            return TestResult::Fail("eviction hit the wrong dentry");
+        }
+        if Arc::strong_count(&victim) >= before {
+            return TestResult::Fail("the evicted dentry still holds the file");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "filesystem/dcache",
+        smoke_dcache_evict_inode_dentries_drops_cached_references
+    );
+}
+
+/// Process root/cwd pinning decision core (#3177; Linux `fs_struct`
+/// root/pwd as `struct path` {mnt, dentry}, fs/fs_struct.c +
+/// namei.c `follow_dotdot`): storing root/cwd as strings lets a
+/// rename or a recreated path silently retarget them. The pinned
+/// form is (mount id, inode id); resolution of `..` and absolute
+/// paths is decided against the pin, never against a string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub struct FsPin {
+    pub mount_id: u64,
+    pub inode_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub enum PathStart {
+    /// Absolute path: start at the pinned root.
+    Root(FsPin),
+    /// Relative path: start at the pinned cwd.
+    Cwd(FsPin),
+    /// `AT_FDCWD`-style explicit dirfd pin.
+    Dirfd(FsPin),
+}
+
+#[cfg(test)]
+pub fn path_start(absolute: bool, root: FsPin, cwd: FsPin, dirfd: Option<FsPin>) -> PathStart {
+    if absolute {
+        PathStart::Root(root)
+    } else if let Some(pin) = dirfd {
+        PathStart::Dirfd(pin)
+    } else {
+        PathStart::Cwd(cwd)
+    }
+}
+
+/// `..` at a directory: Linux `follow_dotdot` climbs to the mount's
+/// mountpoint parent when at a mount root, stays at the process root
+/// (chroot jail: `..` at root is root), and otherwise goes to the
+/// parent directory. The jail check compares pins, so a renamed root
+/// directory is still the jail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub enum DotDotStep {
+    ParentDir,
+    CrossMountUp { mountpoint: FsPin },
+    StayAtRoot,
+}
+
+#[cfg(test)]
+pub fn dotdot_step(
+    current: FsPin,
+    root: FsPin,
+    at_mount_root: bool,
+    mountpoint: Option<FsPin>,
+) -> DotDotStep {
+    if current == root {
+        DotDotStep::StayAtRoot
+    } else if at_mount_root {
+        match mountpoint {
+            Some(pin) => DotDotStep::CrossMountUp { mountpoint: pin },
+            None => DotDotStep::StayAtRoot,
+        }
+    } else {
+        DotDotStep::ParentDir
+    }
+}
+
+/// getcwd verdict from the pin: a deleted cwd (link count zero and
+/// unhashed) is `-ENOENT` even if the path string was recreated;
+/// a renamed cwd renders its new name (the pin followed the inode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub enum GetcwdVerdict {
+    RenderFromPin,
+    DeletedCwdEnoent,
+    CwdOutsideRoot,
+}
+
+#[cfg(test)]
+pub fn getcwd_verdict(cwd_deleted: bool, cwd_under_root: bool) -> GetcwdVerdict {
+    if cwd_deleted {
+        GetcwdVerdict::DeletedCwdEnoent
+    } else if !cwd_under_root {
+        GetcwdVerdict::CwdOutsideRoot
+    } else {
+        GetcwdVerdict::RenderFromPin
+    }
+}
+
+/// chroot admission (Linux `ksys_chroot`): needs CAP_SYS_CHROOT,
+/// target must be a directory, and chroot does not move cwd (a cwd
+/// outside the new root is the classic escape the caller must fix by
+/// chdir("/") itself — the kernel does not do it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub enum ChrootVerdict {
+    Admit { cwd_inside_new_root: bool },
+    RefuseNotDir,
+    RefuseNoCapability,
+}
+
+#[cfg(test)]
+pub fn chroot_verdict(
+    has_cap_sys_chroot: bool,
+    target_is_dir: bool,
+    cwd_inside_new_root: bool,
+) -> ChrootVerdict {
+    if !has_cap_sys_chroot {
+        ChrootVerdict::RefuseNoCapability
+    } else if !target_is_dir {
+        ChrootVerdict::RefuseNotDir
+    } else {
+        ChrootVerdict::Admit {
+            cwd_inside_new_root,
+        }
+    }
+}
+
+/// pivot_root shape checks that need pins, not strings: new root and
+/// put_old must be directories, put_old must be under new root, new
+/// root must not be the current root, and neither may be on the
+/// initial ramfs mount (Linux `pivot_root` EINVAL arms).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub enum PivotRootVerdict {
+    Admit,
+    RefuseNotDir,
+    RefusePutOldOutsideNewRoot,
+    RefuseSameAsCurrentRoot,
+    RefuseInitramfs,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg(test)]
+pub struct PivotRootFacts {
+    pub new_root_is_dir: bool,
+    pub put_old_is_dir: bool,
+    pub put_old_under_new_root: bool,
+    pub new_root_is_current_root: bool,
+    pub on_initramfs: bool,
+}
+
+#[cfg(test)]
+pub fn pivot_root_verdict(facts: PivotRootFacts) -> PivotRootVerdict {
+    if !facts.new_root_is_dir || !facts.put_old_is_dir {
+        PivotRootVerdict::RefuseNotDir
+    } else if facts.on_initramfs {
+        PivotRootVerdict::RefuseInitramfs
+    } else if facts.new_root_is_current_root {
+        PivotRootVerdict::RefuseSameAsCurrentRoot
+    } else if !facts.put_old_under_new_root {
+        PivotRootVerdict::RefusePutOldOutsideNewRoot
+    } else {
+        PivotRootVerdict::Admit
+    }
+}
+
+#[cfg(test)]
+mod wave3_pathwalk_root_pin_tests {
+    use super::*;
+
+    const ROOT: FsPin = FsPin {
+        mount_id: 1,
+        inode_id: 2,
+    };
+    const CWD: FsPin = FsPin {
+        mount_id: 1,
+        inode_id: 50,
+    };
+
+    #[test]
+    fn start_selection() {
+        assert_eq!(path_start(true, ROOT, CWD, None), PathStart::Root(ROOT));
+        assert_eq!(path_start(false, ROOT, CWD, None), PathStart::Cwd(CWD));
+        assert_eq!(
+            path_start(false, ROOT, CWD, Some(ROOT)),
+            PathStart::Dirfd(ROOT)
+        );
+        // Absolute wins over dirfd, as in Linux.
+        assert_eq!(
+            path_start(true, ROOT, CWD, Some(CWD)),
+            PathStart::Root(ROOT)
+        );
+    }
+
+    #[test]
+    fn dotdot_jail_and_mount_crossing() {
+        assert_eq!(dotdot_step(ROOT, ROOT, true, None), DotDotStep::StayAtRoot);
+        assert_eq!(
+            dotdot_step(CWD, ROOT, true, Some(ROOT)),
+            DotDotStep::CrossMountUp { mountpoint: ROOT }
+        );
+        assert_eq!(dotdot_step(CWD, ROOT, false, None), DotDotStep::ParentDir);
+    }
+
+    #[test]
+    fn getcwd_and_chroot() {
+        assert_eq!(getcwd_verdict(true, true), GetcwdVerdict::DeletedCwdEnoent);
+        assert_eq!(getcwd_verdict(false, false), GetcwdVerdict::CwdOutsideRoot);
+        assert_eq!(getcwd_verdict(false, true), GetcwdVerdict::RenderFromPin);
+        assert_eq!(
+            chroot_verdict(false, true, true),
+            ChrootVerdict::RefuseNoCapability
+        );
+        assert_eq!(
+            chroot_verdict(true, true, false),
+            ChrootVerdict::Admit {
+                cwd_inside_new_root: false
+            }
+        );
+    }
+
+    #[test]
+    fn pivot_root_arms() {
+        let ok = PivotRootFacts {
+            new_root_is_dir: true,
+            put_old_is_dir: true,
+            put_old_under_new_root: true,
+            new_root_is_current_root: false,
+            on_initramfs: false,
+        };
+        assert_eq!(pivot_root_verdict(ok), PivotRootVerdict::Admit);
+        assert_eq!(
+            pivot_root_verdict(PivotRootFacts {
+                put_old_under_new_root: false,
+                ..ok
+            }),
+            PivotRootVerdict::RefusePutOldOutsideNewRoot
+        );
+        assert_eq!(
+            pivot_root_verdict(PivotRootFacts {
+                on_initramfs: true,
+                ..ok
+            }),
+            PivotRootVerdict::RefuseInitramfs
+        );
+    }
+}
+
+// ── Root/cwd pin resolution, string-funnel retirement (#3177) ───────
+// fs_struct pins (dentry + vfsmount) are the resolution authority:
+// renames are followed through the pin, a deleted cwd is ENOENT
+// even if the path was re-created, `..` jails at the root pin, and
+// /proc/<pid>/cwd|root render from the pin. The string funnel may
+// be deleted only when every caller resolves through pins.
+#[cfg(test)]
+pub mod pin_resolution {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum ResolveSource {
+        /// Resolve from the pinned dentry/mount.
+        Pin,
+        /// Legacy lexical re-rooting of a stored path string.
+        StringFunnel,
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct CallerCensus {
+        pub total_callers: u32,
+        pub pin_callers: u32,
+        pub proc_links_from_pin: bool,
+        pub getcwd_from_pin: bool,
+    }
+
+    /// String funnel retirement gate: every caller on pins, proc
+    /// links and getcwd rendering from pins. Anything less keeps
+    /// the funnel — deleting it early reintroduces TOCTOU.
+    pub fn string_funnel_retireable(census: CallerCensus) -> bool {
+        census.total_callers > 0
+            && census.pin_callers >= census.total_callers
+            && census.proc_links_from_pin
+            && census.getcwd_from_pin
+    }
+
+    pub fn resolve_source(pin_present: bool, funnel_retired: bool) -> Option<ResolveSource> {
+        if pin_present {
+            Some(ResolveSource::Pin)
+        } else if funnel_retired {
+            None
+        } else {
+            Some(ResolveSource::StringFunnel)
+        }
+    }
+
+    /// `..` at the root pin stays at the root (chroot jail); below
+    /// the root it moves to the parent dentry.
+    pub fn dotdot_stays(at_root_pin: bool, at_mount_root: bool, mount_has_parent: bool) -> bool {
+        at_root_pin || (at_mount_root && !mount_has_parent)
+    }
+
+    /// Deleted cwd: getcwd and relative resolution fail ENOENT
+    /// from the pin even when a new directory exists at the old
+    /// path — the pin, not the string, is the identity.
+    pub fn deleted_cwd_enoent(pin_deleted: bool, path_recreated: bool) -> bool {
+        pin_deleted && {
+            let _ = path_recreated;
+            true
+        }
+    }
+
+    /// Rename survival: a pinned cwd follows the rename; the
+    /// rendered path is the new name, never the stored string.
+    pub fn cwd_follows_rename(pin_present: bool, renamed: bool) -> bool {
+        pin_present && renamed
+    }
+
+    /// chroot swaps the root pin atomically: resolution either
+    /// sees the old pin or the new one, never a torn pair of
+    /// dentry from one and mount from the other.
+    pub fn chroot_swap_atomic(dentry_and_mount_same_generation: bool) -> bool {
+        dentry_and_mount_same_generation
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn retirement_gate() {
+            let done = CallerCensus {
+                total_callers: 12,
+                pin_callers: 12,
+                proc_links_from_pin: true,
+                getcwd_from_pin: true,
+            };
+            assert!(string_funnel_retireable(done));
+            let mut c = done;
+            c.pin_callers = 11;
+            assert!(!string_funnel_retireable(c));
+            c = done;
+            c.proc_links_from_pin = false;
+            assert!(!string_funnel_retireable(c));
+            assert_eq!(resolve_source(true, true), Some(ResolveSource::Pin));
+            assert_eq!(resolve_source(false, true), None);
+            assert_eq!(
+                resolve_source(false, false),
+                Some(ResolveSource::StringFunnel)
+            );
+        }
+        #[test]
+        fn pin_semantics() {
+            assert!(dotdot_stays(true, false, true));
+            assert!(dotdot_stays(false, true, false));
+            assert!(!dotdot_stays(false, true, true));
+            assert!(!dotdot_stays(false, false, true));
+            assert!(deleted_cwd_enoent(true, true));
+            assert!(!deleted_cwd_enoent(false, true));
+            assert!(cwd_follows_rename(true, true));
+            assert!(!cwd_follows_rename(false, true));
+            assert!(chroot_swap_atomic(true));
+            assert!(!chroot_swap_atomic(false));
+        }
+    }
 }

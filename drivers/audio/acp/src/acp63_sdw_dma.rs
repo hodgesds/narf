@@ -257,6 +257,37 @@ const SDW_FIFO_SIZE: u32 = 0x100;
 pub(crate) const SDW_PTE_TABLE_END: u64 =
     SCRATCH + SDW_PTE_TABLE + (SDW0_STREAMS as u64 - 1) * SDW_PTE_STRIDE + 64 * 8;
 
+/// SDW0 stream-id validation (#1707): Linux stream ids 0..=5
+/// split TX0/TX1/TX2 (0/1/2, playback) and RX0/RX1/RX2 (3/4/5,
+/// capture). A playback lease on an RX id (or vice versa)
+/// programs the wrong direction's register block — samples move
+/// the wrong way through a channel the port never enabled — so
+/// the pairing is decided here, once, instead of by convention
+/// at each construction site.
+pub(crate) const fn validate_stream_id(stream: u8, direction: Direction) -> bool {
+    match direction {
+        Direction::Playback => stream < 3,
+        Direction::Capture => stream >= 3 && (stream as usize) < SDW0_STREAMS,
+    }
+}
+
+/// The stream id for one direction of channel pair `pair`
+/// (0..=2), or `None` for a pair SDW0 does not have.
+pub(crate) const fn stream_id_for(direction: Direction, pair: u8) -> Option<u8> {
+    if pair >= 3 {
+        return None;
+    }
+    let stream = match direction {
+        Direction::Playback => pair,
+        Direction::Capture => pair + 3,
+    };
+    if validate_stream_id(stream, direction) {
+        Some(stream)
+    } else {
+        None
+    }
+}
+
 /// ACP SDW DMA engine: one ring, one stream channel, PDM-mirrored
 /// lifecycle. `R` is the register block; production uses
 /// [`AcpDmaRegs`], fixtures use the kernel-test fake. `stream` is
@@ -279,7 +310,13 @@ fn wait(predicate: impl FnMut() -> bool) -> bool {
 
 impl<R: DmaRegs> SdwDma<R> {
     pub fn new(regs: R, stream: u8, claims: Arc<IrqSafeSpinLock<[bool; SDW0_STREAMS]>>) -> Self {
-        debug_assert!((stream as usize) < SDW0_STREAMS);
+        // Release-build check too (#1707): an out-of-range id
+        // indexes the register table and claim set directly, and
+        // a wrong-but-in-range id programs another channel.
+        assert!(
+            (stream as usize) < SDW0_STREAMS,
+            "SDW0 stream id out of range"
+        );
         Self {
             regs,
             stream,
@@ -544,11 +581,17 @@ pub struct AcpSdwDmaFactory {
 
 impl AcpSdwDmaFactory {
     pub fn new(mmio: MmioRegion, pair: u8) -> Self {
-        debug_assert!(pair < 3, "SDW0 has three TX/RX channel pairs");
+        // Validated pairing (#1707): pair >= 3 would put capture
+        // on a nonexistent RX id; fail at bind, not at first
+        // capture start.
+        let tx =
+            stream_id_for(Direction::Playback, pair).expect("SDW0 has three TX/RX channel pairs");
+        let rx =
+            stream_id_for(Direction::Capture, pair).expect("SDW0 has three TX/RX channel pairs");
         Self {
             mmio,
-            tx: pair,
-            rx: pair + 3,
+            tx,
+            rx,
             claims: Arc::new(IrqSafeSpinLock::new([false; SDW0_STREAMS])),
         }
     }
@@ -1091,4 +1134,26 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("audio/acp63-sdw-dma", configure_rejects_bad_geometry);
+
+    fn smoke_sdw_stream_id_validation() -> TestResult {
+        // TX ids 0..=2 playback, RX ids 3..=5 capture; crossed
+        // pairings and out-of-range ids refuse.
+        for pair in 0..3u8 {
+            if stream_id_for(Direction::Playback, pair) != Some(pair)
+                || stream_id_for(Direction::Capture, pair) != Some(pair + 3)
+            {
+                return TestResult::Fail("pair stream ids drift");
+            }
+        }
+        if stream_id_for(Direction::Playback, 3).is_some()
+            || stream_id_for(Direction::Capture, 3).is_some()
+            || validate_stream_id(3, Direction::Playback)
+            || validate_stream_id(2, Direction::Capture)
+            || validate_stream_id(6, Direction::Capture)
+        {
+            return TestResult::Fail("crossed/out-of-range stream id must refuse");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("audio/acp63-sdw-dma", smoke_sdw_stream_id_validation);
 }

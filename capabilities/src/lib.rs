@@ -744,6 +744,23 @@ impl CapTable {
         self.slots.len()
     }
 
+    /// Bootstrap census (#2543): how many reserved-region slots
+    /// task creation has populated. Read-only; the install cursor
+    /// is monotonic and slots are never freed, so this is also
+    /// the total ever installed. Lets a caller (or a fixture)
+    /// distinguish "bootstrap set installed" from the current
+    /// production state — tables created empty, nothing
+    /// populated — without probing slot 0 and guessing whether
+    /// `Revoked` means sentinel or revoked bootstrap cap.
+    pub fn bootstrap_count(&self) -> usize {
+        self.next_bootstrap
+    }
+
+    /// Whether any bootstrap cap has been installed (#2543).
+    pub fn bootstrap_populated(&self) -> bool {
+        self.next_bootstrap > 0
+    }
+
     /// Install a bootstrap cap into the reserved region (task
     /// creation path, spec §2: the creator supplies the initial cap
     /// set). Returns the task-local slot number. The cap must be
@@ -1029,6 +1046,7 @@ pub enum CapKind {
     I3cBus = 0x00D0,
     Pwm = 0x00D1,
     Clock = 0x00D2,
+    Regulator = 0x00D3,
 
     // Firmware
     Firmware = 0x00E0,
@@ -1178,6 +1196,7 @@ const KIND_NAMES: &[(&str, CapKind)] = &[
     ("I3cBus", CapKind::I3cBus),
     ("Pwm", CapKind::Pwm),
     ("Clock", CapKind::Clock),
+    ("Regulator", CapKind::Regulator),
     ("Firmware", CapKind::Firmware),
     ("FirmwareRegistry", CapKind::FirmwareRegistry),
     ("Bluetooth", CapKind::Bluetooth),
@@ -1223,4 +1242,53 @@ pub enum CapError {
     /// objects. A Grant cap for object A never authorises handing out
     /// caps for object B.
     ObjectMismatch,
+}
+
+// ── Bootstrap migration gate (#1538) ─────────────────────────────
+
+/// Census of `Cap::bootstrap()` call sites by kind, the numbers
+/// the migration drives to zero before the ungated path can be
+/// removed. Plain and typed/turbofish forms are both ungated;
+/// only creator-gated `bootstrap_with` sites are migrated.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BootstrapCensus {
+    pub ungated_plain: usize,
+    pub ungated_typed: usize,
+    pub creator_gated: usize,
+}
+
+impl BootstrapCensus {
+    pub fn ungated_total(self) -> usize {
+        self.ungated_plain + self.ungated_typed
+    }
+
+    /// The ungated `bootstrap()` may be removed only when no
+    /// ungated site remains and at least one gated site proves
+    /// the replacement path is actually in use.
+    pub fn removal_ready(self) -> bool {
+        self.ungated_total() == 0 && self.creator_gated > 0
+    }
+}
+
+#[cfg(test)]
+mod bootstrap_migration_gate_tests {
+    use super::*;
+
+    #[test]
+    fn removal_gate() {
+        let mid = BootstrapCensus {
+            ungated_plain: 10,
+            ungated_typed: 2,
+            creator_gated: 100,
+        };
+        assert_eq!(mid.ungated_total(), 12);
+        assert!(!mid.removal_ready());
+        let done = BootstrapCensus {
+            ungated_plain: 0,
+            ungated_typed: 0,
+            creator_gated: 112,
+        };
+        assert!(done.removal_ready());
+        assert!(!BootstrapCensus::default().removal_ready());
+    }
 }

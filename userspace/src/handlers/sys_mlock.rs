@@ -18,6 +18,7 @@ pub(super) fn mlock_errno(error: narf_memory::AddressSpaceError) -> i64 {
         narf_memory::AddressSpaceError::Bus
         | narf_memory::AddressSpaceError::GuardPage
         | narf_memory::AddressSpaceError::Unmapped
+        | narf_memory::AddressSpaceError::AccessDenied
         | narf_memory::AddressSpaceError::LockLimit
         | narf_memory::AddressSpaceError::MappingLimit
         | narf_memory::AddressSpaceError::StackLimit => ENOMEM,
@@ -30,7 +31,8 @@ pub(super) fn mlock_errno(error: narf_memory::AddressSpaceError) -> i64 {
         | narf_memory::AddressSpaceError::InvalidNode
         | narf_memory::AddressSpaceError::Pinned
         | narf_memory::AddressSpaceError::SharedMapping
-        | narf_memory::AddressSpaceError::NoDemotionTarget => EAGAIN,
+        | narf_memory::AddressSpaceError::NoDemotionTarget
+        | narf_memory::AddressSpaceError::InSwap => EAGAIN,
     }
 }
 

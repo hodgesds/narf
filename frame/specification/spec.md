@@ -43,7 +43,8 @@ pub fn report(how: &str, hit: GuardHit, fault: u64, pc: u64, sp: u64, fp: u64)
 // x86_64
 pub fn gdt::df_ist_top() -> u64;              // this CPU's #DF IST stack top
 // aarch64
-pub fn aarch64::trap::init_overflow_stack();  // per CPU, sets TPIDR_EL1
+pub fn aarch64::trap::init_percpu_stacks();  // per CPU, sets TPIDR_EL1
+pub fn aarch64::trap::irq_stack_report() -> Option<IrqStackReport>;
 extern "C" fn rust_aarch64_bad_stack(frame: &mut TrapFrame, old_sp: u64);
 ```
 
@@ -131,8 +132,12 @@ uses guarded user copies before publishing the handler's PC/SP/LR. `rt_sigreturn
 snapshots the user frame once and validates user addresses, alignment, context
 records and EL0-only PSTATE before restoring GPR/FP state. It never restores
 kernel domain-control state from user memory. The existing NARF non-restorer
-signal entry remains separate. A syscall already rewound for a blocking park
-uses restart-pending signal delivery; completed syscalls are not restarted.
+signal entry remains separate. On both architectures a signal frame is written
+and read back with a check of the whole range, by `narf_userspace::signal_frame`
+or by the restorer-based aarch64 code itself: one that is not in user memory is
+refused, and the task takes a forced SIGSEGV. A syscall already rewound for a
+blocking park uses restart-pending signal delivery; completed syscalls are not
+restarted.
 Both architectures' frame writers obtain the pre-handler signal mask from
 `narf_userspace::signal_mask_for_delivery` and publish it in `uc_sigmask`.
 The userspace sigreturn layer imports the user-edited mask with guarded access
@@ -141,8 +146,7 @@ from that mask or any user signal frame.
 
 The bare `zram` kernel-command-line flag explicitly installs memory's built-in
 compressed-RAM swap backend during userspace bootstrap. Without it, NARF boots
-with no swap area, matching Linux until a future `swapon(2)` path configures
-one.
+with no swap area, as Linux does, until `swapon(2)` configures one.
 
 Cache-attribute setup is per CPU and part of bring-up. On x86_64 the BSP
 calls `narf_arch::x86_64::pat::bp_init()` after the IDT is live and before any
@@ -324,8 +328,17 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
 - There is exactly one `CpuLocal` per CPU, pinned to its per-CPU page.
 - Hard-IRQ handling never allocates. The completed own-stack user-return loop
   may grow a ready queue after IRQ accounting ends and interrupts are enabled.
-- IST exceptions (NMI, double fault, machine check, and SEV-ES #VC) never enter
-  the scheduling return loop; their exception stacks cannot be suspended.
+- IST exceptions (NMI, double fault, machine check, SEV-ES #VC, and a #DB taken
+  at CPL0) never enter the scheduling return loop; their exception stacks cannot
+  be suspended. A #DB from CPL3 leaves the #DB IST stack for the task's kernel
+  stack in `debug_trap`, before anything that can sleep, and is then an ordinary
+  user trap (Linux `sync_regs`).
+- x86_64 NMI, #MC and a CPL0 #DB take the kernel GS base from the CPU's id, not
+  from the interrupted CS (`paranoid_trap`), and put the interrupted base back
+  on return. A CPL0 #DB is never fatal (Linux `exc_debug_kernel`): DR6 is read
+  and reset, hits of the task's breakpoints are recorded in its virtual DR6, and
+  the interrupted instruction resumes. DR7 is clear for its duration, so no #DB
+  nests on the #DB stack.
 - Anonymous user demand faults that hit the protected memory reserve may yield
   only after memory has retired the page claim, released address-space and
   allocator locks, and frame has cleared the active per-CPU mempolicy slot.
@@ -417,8 +430,8 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   branch on a boot-time static. The GICv2 `GICC` window is a TTBR1
   Device-nGnRE mapping (untagged, shared by every address space), so it is
   reachable from Frame state whichever task was interrupted.
-- **NMI / double-fault / machine-check paths have their own IST-backed
-  trap frames** and perform the same save/restore independently. They
+- **NMI / double-fault / machine-check / kernel #DB paths have their own
+  IST-backed trap frames** and perform the same save/restore independently. They
   must not assume GS / TPIDR_EL1 is valid.
 - **x86_64 `#MC` (vector 18) is dispatched before every recovery path**
   (`narf_arch::x86_64::mce_exc::do_machine_check`, Linux
@@ -435,9 +448,10 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   vector first runs `KSTACK_CHECK` — for an SP in `KSTACK_L0_SLOT`, bit
   `KSTACK_SHIFT` of `SP - 816` set means the frame push would land below the
   stack's base — and branches, storing nothing, to `__narf_kstack_overflow`,
-  which moves to this CPU's overflow stack (`TPIDR_EL1`, a guarded 16 KiB
-  `KernelStack` set by `init_overflow_stack` before the CPU runs anything on a
-  guarded stack) and calls `rust_aarch64_bad_stack`; an EL1 data abort on
+  which moves to this CPU's overflow stack (top in the `TPIDR_EL1` per-CPU
+  block, a guarded 16 KiB `KernelStack` set by `init_percpu_stacks` before
+  the CPU runs anything on a guarded stack) and calls
+  `rust_aarch64_bad_stack`; an EL1 data abort on
   guard VA with SP still inside the stack is reported from the sync dispatch.
   `TPIDRRO_EL0` is entry scratch for that check and is zero whenever EL0 runs.
   The report (`kstack_overflow::report`) prints CPU, task, stack bounds, guard
@@ -453,6 +467,10 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
 ### x86_64
 - GDT per CPU in Linux's 64-bit layout (§3.1): kernel code and data, 32-bit
   user code, user data, 64-bit user code, the TSS and three TLS slots.
+- The TSS is 104 bytes, its limit 103, and its I/O permission bitmap offset
+  104 on every CPU: past the limit (Linux `IO_BITMAP_OFFSET_INVALID`), so
+  `in` and `out` at CPL3 raise #GP for every port. There is no `ioperm` or
+  `iopl`.
 - IDT: 256 entries, trap gates for exceptions, interrupt gates for IRQs.
 - Uses `swapgs` + per-CPU `KERNEL_GS_BASE` for `CpuLocal` pointer.
 - **TSS IST slot assignments** (fixed, not negotiable):
@@ -460,7 +478,8 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   - IST2 — `#DF` (double fault).
   - IST3 — `#MC` (machine check).
   - IST4 — `#VC` (VMM communication, SEV-ES targets).
-  - IST5..7 — reserved.
+  - IST5 — `#DB` (debug exception).
+  - IST6..7 — reserved.
   Each IST slot has its own 16 KiB stack per CPU, allocated by
   `memory/` at AP bring-up time.
 - The trap-frame prefix carries a saved state plus a discriminator: inactive,
@@ -487,10 +506,19 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
 
 ### aarch64
 - EL1 vector table aligned to 2 KiB; four groups of four vectors.
-- `TPIDR_EL1` holds this CPU's kernel-stack overflow-stack top (written by
-  `init_overflow_stack`; read by `vec.S` before it may store). The CPU id
-  comes from MPIDR (`narf_arch::aarch64::cpu::current_cpu`), not from a
-  `CpuLocal` pointer in `TPIDR_EL1`.
+- `TPIDR_EL1` points at this CPU's entry-stack block (overflow-stack top,
+  IRQ-stack bounds and nesting accounting; written by `init_percpu_stacks`,
+  zeroed by `init_traps`/AP install so zero means not-yet-installed, read
+  by `vec.S` before it may store). The CPU id comes from MPIDR
+  (`narf_arch::aarch64::cpu::current_cpu`), not from a `CpuLocal` pointer
+  in `TPIDR_EL1`.
+- IRQ dispatch runs on a dedicated per-CPU guarded 16 KiB IRQ stack
+  (Linux arm64 `IRQ_STACK_SIZE`, x86_64 hardirq parity): the
+  `run_aarch64_irq_dispatch_on_stack` shim switches SP for the ack +
+  handler + EOI body only, accounts nesting (already-on-IRQ-stack runs
+  in place), and the preempt/signal tail stays on the interrupted stack.
+  Sync exceptions never switch. `irq_stack_report` gives depth, entries
+  and the paint-scan high-water mark.
 - SP_EL0 for user, SP_EL1 for kernel; SPSel=1 on entry.
 - CPU-time boundary (`scheduler/` §3.4.1): `__narf_vec_sync_el0` calls
   `narf_cputime_user_exit` before its dispatcher and
@@ -533,7 +561,7 @@ once `memory/` has domains).
 **Decision (was open):** **serialise** nested exceptions
 explicitly via IST stacks (x86_64) and SP banking (aarch64).
 
-The kernel has IST entries for NMI, #DF, #MC, #VC (per §5);
+The kernel has IST entries for NMI, #DF, #MC, #VC, #DB (per §5);
 each gets its own 16 KiB stack. A nested exception arriving
 mid-handler does not push onto the interrupted handler's
 stack — it switches to the IST-assigned stack, preventing

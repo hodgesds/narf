@@ -538,6 +538,14 @@ impl narf_filesystem::FileOps for ArenaFile {
         narf_filesystem::inode_id::anon_inode().attrs()
     }
 
+    /// `bpf_map_mmap`, as for every other map: one not mapped writable stays
+    /// so, and none is ever executable.
+    fn mmap_shared_max_prot(&self, _offset: u64, prot: u32) -> u32 {
+        const PROT_READ: u32 = 0x1;
+        const PROT_WRITE: u32 = 0x2;
+        PROT_READ | (prot & PROT_WRITE)
+    }
+
     fn read<'a>(
         &'a self,
         _offset: u64,

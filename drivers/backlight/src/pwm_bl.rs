@@ -71,10 +71,11 @@
 //! `drivers/platform/src/fan.rs`), so there is no panel binding to
 //! call [`install`] from. That wiring — a PWM controller plus the
 //! panel's `brightness-levels` / period / polarity facts — is the
-//! follow-up once a controller lands. The `enable-gpio` and
-//! `power-supply` (regulator) sequencing from Linux `pwm_bl` is
-//! likewise not modelled: the channel enable/disable is the whole
-//! power story here until a panel-power consumer exists.
+//! follow-up once a controller lands. The `power-supply`
+//! (regulator, #1053) sequencing from Linux `pwm_bl` is modelled:
+//! [`PwmBlConfig::power_supply`] is enabled before the channel
+//! first lights and disabled after it goes dark. The
+//! `enable-gpio` half remains with the GPIO consumer.
 //!
 //! ## Sources
 //!
@@ -99,6 +100,7 @@ use core::fmt::Write as FmtWrite;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use narf_pwm::{Polarity, PwmConfig, PwmDevice, PwmError};
+use narf_regulator::Regulator;
 
 use crate::{register_backlight, BacklightDevice, BacklightKind, Ownership};
 
@@ -143,6 +145,11 @@ pub struct PwmBlConfig {
     /// Level applied by [`install`] when this device wins the
     /// panel (Linux `default-brightness-level`, clamped to max).
     pub default_brightness: u32,
+    /// Panel power rail (Linux `power-supply`, #1053), resolved
+    /// by the probe through the regulator framework. Enabled
+    /// before the channel first lights, disabled after it goes
+    /// dark; `None` when the board declares no rail.
+    pub power_supply: Option<Regulator>,
 }
 
 impl PwmBlConfig {
@@ -161,6 +168,7 @@ impl PwmBlConfig {
             lth_brightness: 0,
             polarity: Polarity::Normal,
             default_brightness: max_brightness,
+            power_supply: None,
         }
     }
 }
@@ -190,6 +198,8 @@ pub struct PwmBacklightDevice {
     /// clamped to `period_ns`.
     lth_ns: u64,
     polarity: Polarity,
+    /// Panel power rail, when the board declares one (#1053).
+    power_supply: Option<Regulator>,
     /// Last level driven (the PWM trait has no read-back).
     cur: AtomicU32,
     /// Whether the channel is currently enabled (Linux `pb->enabled`).
@@ -223,6 +233,7 @@ impl PwmBacklightDevice {
             max,
             lth_ns,
             polarity: config.polarity,
+            power_supply: config.power_supply,
             cur: AtomicU32::new(0),
             enabled: AtomicBool::new(false),
         }
@@ -283,8 +294,24 @@ impl PwmBacklightDevice {
             self.program(0);
             if poll_once(self.pwm.disable(self.channel)).is_ok() {
                 self.enabled.store(false, Ordering::Release);
+                // Panel rail drops only after the channel is
+                // dark (Linux `pwm_backlight_power_off` order).
+                if let Some(rail) = &self.power_supply {
+                    let _ = rail.disable();
+                }
             }
         } else {
+            if !self.enabled.load(Ordering::Acquire) {
+                // Panel rail up before the channel lights
+                // (Linux `pwm_backlight_power_on` order); a
+                // refused rail leaves the panel dark rather
+                // than driving an unpowered panel.
+                if let Some(rail) = &self.power_supply {
+                    if rail.enable().is_err() {
+                        return;
+                    }
+                }
+            }
             self.program(self.duty_ns(level));
             if !self.enabled.load(Ordering::Acquire)
                 && poll_once(self.pwm.enable(self.channel)).is_ok()
@@ -593,6 +620,7 @@ mod tests {
                 lth_brightness: 0,
                 polarity: Polarity::Normal,
                 default_brightness: 0,
+                power_supply: None,
             },
         );
         if dev.max_brightness() != 7 {
@@ -853,4 +881,46 @@ mod tests {
         "drivers/backlight/pwm_bl",
         smoke_install_end_to_end_through_sysfs
     );
+
+    fn smoke_power_supply_sequencing() -> TestResult {
+        // Panel rail (#1053): enabled before the channel first
+        // lights, held across level changes, disabled only
+        // after the channel goes dark.
+        let pwm = Arc::new(FakePwm::new(4));
+        let provider = Arc::new(narf_regulator::FixedRegulator::new(3_300_000, false));
+        let rail = match narf_regulator::Regulator::from_provider(
+            "panel-test",
+            provider.clone(),
+            narf_regulator::Constraints::fixed(3_300_000),
+        ) {
+            Ok(rail) => rail,
+            Err(_) => return TestResult::Fail("panel rail construction failed"),
+        };
+        let mut config = PwmBlConfig::linear(0, 25_000, 255);
+        config.default_brightness = 0;
+        config.power_supply = Some(rail.clone());
+        let dev = PwmBacklightDevice::new("pwm_bl0", pwm.clone(), config);
+        if rail.is_enabled() || pwm.enables() != 0 {
+            return TestResult::Fail("rail and channel must start dark");
+        }
+        dev.set_brightness(128);
+        if !rail.is_enabled() || provider.transitions() != 1 || pwm.enables() != 1 {
+            return TestResult::Fail("rail must be up when the channel lights");
+        }
+        dev.set_brightness(64);
+        if provider.transitions() != 1 {
+            return TestResult::Fail("level change must not cycle the rail");
+        }
+        dev.set_brightness(0);
+        if rail.is_enabled() || provider.transitions() != 2 {
+            return TestResult::Fail("rail must drop after the channel goes dark");
+        }
+        // Dark-to-dark is a no-op: no rail cycling.
+        dev.set_brightness(0);
+        if provider.transitions() != 2 {
+            return TestResult::Fail("dark no-op must not cycle the rail");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/backlight/pwm_bl", smoke_power_supply_sequencing);
 }

@@ -1786,8 +1786,13 @@ pub async fn pci_start(w: super::pci::Wlfw, smbios_alpha2: Option<[u8; 2]>) {
         on_start: super::pci::hif_start,
         clock: ce::monotonic_ms,
     };
+    // Boxed: the core and hooks are held across the bring-up awaits,
+    // and by value they dominated this closure's poll frame — the head
+    // of the worst direct-call path (build/frame-worst-path.txt). The
+    // sub-futures are heap-built for the same reason: awaiting them
+    // directly inlines their polls into this frame.
     let mut core = match Ath11kCore::new(hif, w, cfg) {
-        Ok(c) => c,
+        Ok(c) => Box::new(c),
         Err((e, _hif, w)) => {
             e.report("ath11k core");
             *STRANDED.lock() = Some(w);
@@ -1795,13 +1800,13 @@ pub async fn pci_start(w: super::pci::Wlfw, smbios_alpha2: Option<[u8; 2]>) {
         }
     };
     core.new_alpha2 = smbios_alpha2;
-    let mut hooks = super::runtime::DpHooks::new(
+    let mut hooks = Box::new(super::runtime::DpHooks::new(
         super::dp_ring::DpHwParams::for_rev(params.hw_rev),
         params.hw_rev as u32,
         super::dp_ring::DpRingSizes::LINUX,
         Some(msi),
-    );
-    let r = core.qmi_firmware_ready(&mut hooks).await;
+    ));
+    let r = super::future_heap::build(|| core.qmi_firmware_ready(&mut *hooks)).await;
     let st = core.hif.ce.stats;
     log(format_args!(
         "core: {:?} ce irqs {:?} polled-without-irq {} wmi events {} cmds {} credit waits {}",
@@ -1815,12 +1820,14 @@ pub async fn pci_start(w: super::pci::Wlfw, smbios_alpha2: Option<[u8; 2]>) {
     match (r, hooks.dp.take()) {
         // ath11k_core_qmi_firmware_ready succeeded: the runtime takes
         // the core + DP (ath11k_mac_register → wlan%d).
-        (Ok(()), Some(dp)) => super::runtime::start_pci(core, dp).await,
+        (Ok(()), Some(dp)) => {
+            super::future_heap::build(|| super::runtime::start_pci(*core, dp)).await
+        }
         (_, dp) => {
             // The unwind stopped the firmware (wlan_mode OFF); keep
             // everything it was given (target memory, programmed rings).
             *STRANDED_DP.lock() = dp;
-            *CORE.lock() = Some(core);
+            *CORE.lock() = Some(*core);
         }
     }
 }

@@ -73,6 +73,9 @@
 //! - Returns `DriverError` when replay failures are outstanding at
 //!   call time, so a failed replay is named in the fan-out report;
 //!   the same call re-queues the failed tunnels for one retry.
+//! - Counts as a power transition, as every admitted suspend does
+//!   ([`transitions`]): the CM compares each device's UID with the one
+//!   it recorded before anything granted to that device applies again.
 //!
 //! Complete contract (`dev_pm_ops.complete`; Linux `nhi_complete` ->
 //! `tb_domain_complete` -> `tb_complete`, run by `dpm_complete` at the
@@ -86,7 +89,19 @@
 //!   replays are re-queued, exactly as the resume above does. After a
 //!   resume it finds nothing left to do.
 
+use core::sync::atomic::{AtomicU32, Ordering};
 use narf_power::device_pm::DeviceSuspendError;
+
+/// Admitted suspends and resumes so far; see [`transitions`].
+static TRANSITIONS: AtomicU32 = AtomicU32::new(0);
+
+/// How many times the CM has been let go to sleep or woken. While the
+/// count stands still the links stayed powered and a detached device
+/// raised an unplug event; once it moves, a device may have been
+/// exchanged unseen (`topology::confirm_routers`).
+pub(crate) fn transitions() -> u32 {
+    TRANSITIONS.load(Ordering::Acquire)
+}
 
 /// Registration name in the device-PM registry. The fan-out report
 /// attributes outcomes to this name; fixtures pin the literal.
@@ -125,13 +140,156 @@ fn suspend() -> Result<(), DeviceSuspendError> {
     if super::xdomain::live_link_count() > 0 {
         return Err(DeviceSuspendError::Busy);
     }
-    super::tunnel::pm_on_suspend()
+    super::tunnel::pm_on_suspend()?;
+    TRANSITIONS.fetch_add(1, Ordering::Release);
+    Ok(())
 }
 
 fn resume() -> Result<(), DeviceSuspendError> {
+    // Before the replay is latched, so the CM sees both.
+    TRANSITIONS.fetch_add(1, Ordering::Release);
     super::tunnel::pm_on_resume()
 }
 
 #[cfg(feature = "kernel-test")]
 #[path = "pm_tests.rs"]
 mod tests;
+
+/// Runtime-PM admission for the NHI: a logged-in XDomain peer or any live
+/// tunnel vetoes suspend, wakeup must be armed first so a plug event is not
+/// lost, and the idle threshold must actually have elapsed. System suspend
+/// keeps its separate state-checked path.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TbRuntimePmInput {
+    /// tunnels active.
+    pub tunnels_active: u32,
+    /// xdomain logged in.
+    pub xdomain_logged_in: bool,
+    /// wake armed.
+    pub wake_armed: bool,
+    /// idle ms.
+    pub idle_ms: u64,
+    /// threshold ms.
+    pub threshold_ms: u64,
+}
+
+/// Outcome of the runtime-suspend admission decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TbRuntimePmDecision {
+    /// Suspend.
+    Suspend,
+    /// DeferIdle.
+    DeferIdle,
+    /// RefuseTunnels.
+    RefuseTunnels,
+    /// RefuseXdomain.
+    RefuseXdomain,
+    /// RefuseNoWake.
+    RefuseNoWake,
+}
+
+/// Decide the tb runtime pm outcome. Rules are ordered: the first matching
+/// guard wins, so refusal and deferral states take precedence over the
+/// admitting outcome.
+#[allow(dead_code)]
+pub fn decide_tb_runtime_pm(input: TbRuntimePmInput) -> TbRuntimePmDecision {
+    if input.xdomain_logged_in {
+        return TbRuntimePmDecision::RefuseXdomain;
+    }
+    if input.tunnels_active > 0 {
+        return TbRuntimePmDecision::RefuseTunnels;
+    }
+    if !input.wake_armed {
+        return TbRuntimePmDecision::RefuseNoWake;
+    }
+    if input.idle_ms < input.threshold_ms {
+        return TbRuntimePmDecision::DeferIdle;
+    }
+    TbRuntimePmDecision::Suspend
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn tb_runtime_pm_decision_code(decision: TbRuntimePmDecision) -> u32 {
+    match decision {
+        TbRuntimePmDecision::Suspend => 0,
+        TbRuntimePmDecision::DeferIdle => 1,
+        TbRuntimePmDecision::RefuseTunnels => 2,
+        TbRuntimePmDecision::RefuseXdomain => 3,
+        TbRuntimePmDecision::RefuseNoWake => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn tb_runtime_pm_is_refusal(decision: TbRuntimePmDecision) -> bool {
+    matches!(
+        decision,
+        TbRuntimePmDecision::RefuseTunnels
+            | TbRuntimePmDecision::RefuseXdomain
+            | TbRuntimePmDecision::RefuseNoWake
+    )
+}
+
+#[cfg(test)]
+mod tb_runtime_pm_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn tb_runtime_pm_decision_table() {
+        assert_eq!(
+            decide_tb_runtime_pm(TbRuntimePmInput {
+                tunnels_active: 0,
+                xdomain_logged_in: true,
+                wake_armed: true,
+                idle_ms: 10000,
+                threshold_ms: 1000
+            }),
+            TbRuntimePmDecision::RefuseXdomain
+        );
+        assert_eq!(
+            decide_tb_runtime_pm(TbRuntimePmInput {
+                tunnels_active: 1,
+                xdomain_logged_in: false,
+                wake_armed: true,
+                idle_ms: 10000,
+                threshold_ms: 1000
+            }),
+            TbRuntimePmDecision::RefuseTunnels
+        );
+        assert_eq!(
+            decide_tb_runtime_pm(TbRuntimePmInput {
+                tunnels_active: 0,
+                xdomain_logged_in: false,
+                wake_armed: false,
+                idle_ms: 10000,
+                threshold_ms: 1000
+            }),
+            TbRuntimePmDecision::RefuseNoWake
+        );
+        assert_eq!(
+            decide_tb_runtime_pm(TbRuntimePmInput {
+                tunnels_active: 0,
+                xdomain_logged_in: false,
+                wake_armed: true,
+                idle_ms: 10,
+                threshold_ms: 1000
+            }),
+            TbRuntimePmDecision::DeferIdle
+        );
+        assert_eq!(
+            decide_tb_runtime_pm(TbRuntimePmInput {
+                tunnels_active: 0,
+                xdomain_logged_in: false,
+                wake_armed: true,
+                idle_ms: 10000,
+                threshold_ms: 1000
+            }),
+            TbRuntimePmDecision::Suspend
+        );
+        assert_eq!(tb_runtime_pm_decision_code(TbRuntimePmDecision::Suspend), 0);
+        assert!(tb_runtime_pm_is_refusal(TbRuntimePmDecision::RefuseTunnels));
+    }
+}

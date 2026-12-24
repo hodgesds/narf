@@ -42,7 +42,9 @@
 //! | `tcp_timestamps`               | ditto                                  |
 //! | `tcp_sack`                     | ditto                                  |
 //! | `net/core/somaxconn`           | `net::tcp::core::listen_in`            |
+//! | `tcp_max_syn_backlog`          | `net::tcp::core` passive open          |
 //! | `net/core/default_qdisc`       | `net::txq` attach-default graft        |
+//! | `net/core/optmem_max`          | `AF_ALG` key and control copies        |
 //!
 //! Accept-and-store — the value is kept and returned, and nothing reads it.
 //! Named individually because each one previously carried, or still carries,
@@ -53,8 +55,9 @@
 //! - `ip_local_port_range` / `ephemeral_port_range()` — no caller outside
 //!   tests. `tcp::core::fresh_local_port` is a bare incrementing counter and
 //!   `udp_sock` has its own `UDP_EPHEMERAL_MIN/MAX` constants.
-//! - `ipv6/conf/all/forwarding` / `ipv6_forwarding()` — no caller outside
-//!   tests.
+//! - `ipv6/conf/all/forwarding` / `ipv6_forwarding()` — stored in
+//!   `narf_lib::sysctl::ipv6` with the per-device keys (#2034); the
+//!   forwarding datapath that reads it is the remaining lane.
 //! - everything else registered below.
 //!
 //! ## Write validation
@@ -91,12 +94,16 @@ static RMEM_DEFAULT: AtomicU32 = AtomicU32::new(212992);
 static RMEM_MAX: AtomicU32 = AtomicU32::new(212992);
 static WMEM_DEFAULT: AtomicU32 = AtomicU32::new(212992);
 static WMEM_MAX: AtomicU32 = AtomicU32::new(212992);
+/// `net.core.optmem_max`: the per-socket budget for option and ancillary
+/// memory (`sock_kmalloc`), 128 KiB by default as in Linux
+/// (`net/core/net_namespace.c`). Read through [`optmem_max`].
+static OPTMEM_MAX: AtomicU32 = AtomicU32::new(128 * 1024);
 static BPF_JIT_ENABLE: AtomicU32 = AtomicU32::new(0);
 static BPF_JIT_KALLSYMS: AtomicU32 = AtomicU32::new(0);
 // `net/core/default_qdisc` lives in `narf_lib::sysctl::core`: procfs
 // writes the name, `net/src/txq.rs` grafts it on default queues at
 // activation. Only implemented qdiscs (`pfifo_fast`, `pfifo`,
-// `fq_codel`, `fq`) are accepted; anything else (`cake`, ...) is
+// `pfifo_head_drop`, `bfifo`, `fq_codel`, `fq`) are accepted; anything else (`cake`, ...) is
 // rejected rather than stored-and-ignored, mirroring Linux's
 // `proc_do_default_qdisc` (`net/core/sysctl_net_core.c`), which only
 // accepts a registered qdisc name.
@@ -112,7 +119,9 @@ static TCP_KEEPALIVE_TIME: AtomicU32 = AtomicU32::new(7200);
 static TCP_KEEPALIVE_INTVL: AtomicU32 = AtomicU32::new(75);
 static TCP_KEEPALIVE_PROBES: AtomicU32 = AtomicU32::new(9);
 static TCP_FIN_TIMEOUT: AtomicU32 = AtomicU32::new(60);
-static TCP_MAX_SYN_BACKLOG: AtomicU32 = AtomicU32::new(256);
+// Consulted by the passive open in `narf-net` (per-listener SYN-RECEIVED
+// bound), so it lives in `narf_lib::sysctl` like the knobs above.
+pub use narf_lib::sysctl::ipv4::TCP_MAX_SYN_BACKLOG;
 static TCP_SYNACK_RETRIES: AtomicU32 = AtomicU32::new(5);
 static TCP_SYN_RETRIES: AtomicU32 = AtomicU32::new(6);
 // Consulted by the TCP option layer in `narf-net`, so these live in
@@ -165,7 +174,6 @@ static TCP_ALLOWED_CONG: IrqSafeSpinLock<[u8; 32]> =
 
 // ── net.ipv6 atomics ────────────────────────────────────────────────────
 
-pub static IPV6_FORWARDING: AtomicU32 = AtomicU32::new(0);
 static IPV6_BINDV6ONLY: AtomicU32 = AtomicU32::new(0);
 // `conf.{all,default,<dev>}.{accept_ra, autoconf, use_tempaddr,
 // disable_ipv6, addr_gen_mode, hop_limit, mtu}` live in
@@ -294,6 +302,13 @@ fn write_bool_atomic(a: &'static AtomicU32, s: &str) -> Result<(), FsError> {
 
 // ── Public accessors (consulted by net stack) ────────────────────────────
 
+/// `net.core.optmem_max` in bytes: the largest option buffer a socket may
+/// allocate (`sock_kmalloc`'s `optmem` bound).
+#[inline]
+pub fn optmem_max() -> usize {
+    OPTMEM_MAX.load(Ordering::Relaxed) as usize
+}
+
 /// True iff IP forwarding is globally enabled.
 #[inline]
 pub fn ip_forward() -> bool {
@@ -303,7 +318,7 @@ pub fn ip_forward() -> bool {
 /// True iff IPv6 forwarding is globally enabled.
 #[inline]
 pub fn ipv6_forwarding() -> bool {
-    IPV6_FORWARDING.load(Ordering::Relaxed) != 0
+    narf_lib::sysctl::ipv6::all_forwarding()
 }
 
 /// Current default congestion control algorithm name.
@@ -366,6 +381,12 @@ pub fn register_all() {
         path: "net/core/wmem_max",
         read: || read_atomic(&WMEM_MAX),
         write: Some(|s| write_atomic(&WMEM_MAX, s)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "net/core/optmem_max",
+        read: || read_atomic(&OPTMEM_MAX),
+        write: Some(|s| write_uint_atomic(&OPTMEM_MAX, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -708,12 +729,6 @@ pub fn register_all() {
 
     // ── net.ipv6 (conf/all/* + global) ──────────────────────────────────
 
-    register_sysctl(SysctlEntry {
-        path: "net/ipv6/conf/all/forwarding",
-        read: || read_atomic(&IPV6_FORWARDING),
-        write: Some(|s| write_bool_atomic(&IPV6_FORWARDING, s)),
-        perms: 0o644,
-    });
     // conf/all/* and conf/default/*: one entry per key and table.
     macro_rules! ipv6_conf {
         ($all:literal, $default:literal, $key:expr) => {
@@ -772,6 +787,11 @@ pub fn register_all() {
         "net/ipv6/conf/all/mtu",
         "net/ipv6/conf/default/mtu",
         V6::Mtu
+    );
+    ipv6_conf!(
+        "net/ipv6/conf/all/forwarding",
+        "net/ipv6/conf/default/forwarding",
+        V6::Forwarding
     );
     register_sysctl(SysctlEntry {
         path: "net/ipv6/bindv6only",
@@ -1085,7 +1105,7 @@ kernel_test_in!("filesystem/procfs/sys_net", smoke_icmp_echo_ignore_all_0_1);
 
 fn smoke_ipv6_conf_all_forwarding_0_1() -> TestResult {
     register_all();
-    IPV6_FORWARDING.store(0, Ordering::Relaxed);
+    narf_lib::sysctl::ipv6::__reset_for_test();
     let snap = lookup_registry(&["sys", "net", "ipv6", "conf", "all", "forwarding"]);
     let ok = match snap {
         Some(ProcNodeSnapshot::File(f)) => {
@@ -1101,7 +1121,7 @@ fn smoke_ipv6_conf_all_forwarding_0_1() -> TestResult {
         }
         _ => return TestResult::Fail("ipv6/conf/all/forwarding not found"),
     };
-    IPV6_FORWARDING.store(0, Ordering::Relaxed);
+    narf_lib::sysctl::ipv6::__reset_for_test();
     if ok {
         TestResult::Pass
     } else {

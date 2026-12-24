@@ -503,3 +503,91 @@ kernel_test_in!(
     "drivers/fs/btrfs/commit",
     smoke_btrfs_failed_flush_aborts_and_fails_the_sync
 );
+
+/// Every caller waiting for one failed write-out is told: the first to wait
+/// takes the failure with it, and the next finds nothing pending and a device
+/// that flushes. An `fsync` that returned success there would report lost
+/// data as durable (Linux: every waiter sees `cur_trans->aborted`).
+fn failed_write_out_fails_every_waiter() -> Result<(), &'static str> {
+    use narf_filesystem::FsInstance;
+    let device = writable_sparse(FIXTURE_FST_SPARSE);
+    let vol = mount_writable(device).map_err(|_| "fixture did not mount")?;
+    let root = vol.root();
+    if !matches!(poll_once(root.create("doomed")), Some(Ok(_))) {
+        return Err("create failed");
+    }
+    let target = vol.superblock().generation + 1;
+    let hold = HoldWriteOut::new();
+    let mut commit = alloc::boxed::Box::pin(crate::write::flush_batch(&vol));
+    if poll_n(commit.as_mut(), 64).is_some() || !HoldWriteOut::held() {
+        return Err("the commit did not reach its write-out");
+    }
+    if !matches!(poll_once(root.create("later")), Some(Ok(_))) {
+        return Err("an operation beside the held write-out failed");
+    }
+    let mut waiter = vol.commit_through(target);
+    if poll_n(waiter.as_mut(), 64).is_some() {
+        return Err("a waiter returned with the write-out held");
+    }
+    vol.arm_crash_before_super();
+    drop(hold);
+    if !matches!(poll_n(commit.as_mut(), 1 << 22), Some(Err(_))) {
+        return Err("the failing write-out did not fail its own commit");
+    }
+    match poll_n(waiter.as_mut(), 1 << 22) {
+        Some(Err(_)) => Ok(()),
+        Some(Ok(())) => Err("a waiter on a failed write-out was told its data is durable"),
+        None => Err("a waiter on a failed write-out never returned"),
+    }
+}
+
+fn smoke_btrfs_failed_write_out_fails_every_waiter() -> TestResult {
+    match failed_write_out_fails_every_waiter() {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/commit",
+    smoke_btrfs_failed_write_out_fails_every_waiter
+);
+
+/// A `remount,ro` given up while it waits for a running operation — its task
+/// killed — leaves the filesystem as it was: writable, and taking writes. (It
+/// used to stay frozen, refusing every write until the next remount.)
+fn abandoned_remount_thaws() -> Result<(), &'static str> {
+    use narf_filesystem::FsInstance;
+    let vol =
+        mount_writable(writable_sparse(FIXTURE_FST_SPARSE)).map_err(|_| "fixture did not mount")?;
+    let running = match poll_once(vol.begin_data_op()) {
+        Some(Ok(op)) => op,
+        _ => return Err("joining the transaction failed"),
+    };
+    let mut remount = alloc::boxed::Box::pin(vol.remount_read_only());
+    if poll_n(remount.as_mut(), 64).is_some() {
+        return Err("the remount did not wait for the running operation");
+    }
+    if vol.admits_writes() {
+        return Err("the remount does not hold new operations off");
+    }
+    drop(remount);
+    drop(running);
+    if !matches!(poll_once(vol.root().create("after")), Some(Ok(_))) {
+        return Err("an abandoned remount,ro left the filesystem refusing writes");
+    }
+    if !matches!(poll_once(vol.remount_read_only()), Some(Ok(()))) || vol.admits_writes() {
+        return Err("remount,ro after an abandoned one failed");
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_abandoned_remount_thaws() -> TestResult {
+    match abandoned_remount_thaws() {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/commit",
+    smoke_btrfs_abandoned_remount_thaws
+);

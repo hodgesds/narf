@@ -577,6 +577,11 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
         // `CONFIG_CGROUP_BPF` does.
         #[cfg(feature = "cgroup")]
         BPF_PROG_TYPE_CGROUP_DEVICE => Context::Atomic,
+        // Sockmap verdicts and parsers (`narf_bpf::sockmap`): attached to a
+        // sockmap / sockhash and run on its sockets' data.
+        narf_bpf::sockmap::BPF_PROG_TYPE_SK_SKB | narf_bpf::sockmap::BPF_PROG_TYPE_SK_MSG => {
+            Context::Atomic
+        }
         BPF_PROG_TYPE_SYSCALL => Context::Sleepable,
         // LINUX-GAP: the other cgroup hooks (CGROUP_SKB, CGROUP_SOCK, ...),
         // LSM, struct_ops, and the rest arrive with their attach surfaces in
@@ -594,6 +599,19 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
 
     if insn_cnt == 0 || insn_cnt > narf_bpf::prog::MAX_INSNS {
         return -EINVAL;
+    }
+    // Linux's `is_net_admin_prog_type()` gate in `bpf_prog_load()`
+    // (kernel/bpf/syscall.c): a program that runs on other sockets' data
+    // also needs CAP_NET_ADMIN (or CAP_SYS_ADMIN, `bpf_token_capable()`),
+    // on top of the CAP_BPF the syscall gate checked. Applied to the
+    // sockmap types; XDP and CGROUP_DEVICE are on Linux's list too but
+    // predate this check here.
+    if matches!(
+        prog_type,
+        narf_bpf::sockmap::BPF_PROG_TYPE_SK_SKB | narf_bpf::sockmap::BPF_PROG_TYPE_SK_MSG
+    ) && !(capable(CAP_NET_ADMIN) || capable(CAP_SYS_ADMIN))
+    {
+        return -EPERM;
     }
     let byte_len = insn_cnt * core::mem::size_of::<narf_bpf_isa::Insn>();
     // SAFETY: `copy_from_user_vec` validates the range and the length bound
@@ -728,6 +746,15 @@ fn prog_test_run(attr_uptr: u64, size: usize) -> i64 {
     }
     if prog.linux_prog_type() == Some(BPF_PROG_TYPE_SOCKET_FILTER) {
         return prog_test_run_skb(&prog, attr_uptr, size, &attr);
+    }
+    // `sk_msg_prog_ops` has no `test_run`. LINUX-GAP: Linux runs an SK_SKB
+    // program through `bpf_prog_test_run_skb`; NARF builds its context only
+    // from a socket in a sockmap.
+    if matches!(
+        prog.linux_prog_type(),
+        Some(narf_bpf::sockmap::BPF_PROG_TYPE_SK_SKB | narf_bpf::sockmap::BPF_PROG_TYPE_SK_MSG)
+    ) {
+        return -ENOTSUP;
     }
 
     // The context tuple. Linux's `ctx_in` is a program-type-specific struct;
@@ -1113,6 +1140,11 @@ fn map_create(attr_uptr: u64, size: usize) -> i64 {
         // returns for a flag a map type does not support.
         return -EINVAL;
     }
+    // SOCK_CREATE_FLAG_MASK: a sockmap or sockhash takes only the access
+    // flags (and `BPF_F_NUMA_NODE`, which NARF does not take for any map).
+    if kind.is_sockmap() && map_flags & !(BPF_F_RDONLY | BPF_F_WRONLY) != 0 {
+        return -EINVAL;
+    }
     let access = match map_access_from_flags(map_flags) {
         Ok(a) => a,
         Err(e) => return e,
@@ -1320,6 +1352,10 @@ fn map_lookup_elem(attr_uptr: u64, size: usize) -> i64 {
     if a.map.attr().kind == MapKind::XskMap {
         return -ENOTSUP;
     }
+    // sock_map_lookup_sys: the value is the socket's 8-byte cookie.
+    if a.map.attr().kind.is_sockmap() && a.map.attr().value_size != 8 {
+        return -ENOSPC;
+    }
     // The syscall view: for a per-CPU kind this is every CPU's slot, so the
     // caller's buffer is `cpus * round_up(value_size, 8)` bytes. Linux requires
     // exactly the same and the man page says so; getting it wrong here would
@@ -1394,6 +1430,52 @@ fn xsk_map_update(a: &ElemArgs, value: &[u8]) -> i64 {
     }
 }
 
+/// `sock_map_update_elem_sys`: the value is a socket fd (4 or 8 bytes,
+/// `-EINVAL` past `S32_MAX`), `-EBADF` / `-ENOTSOCK` for an fd that names no
+/// socket, then the socket's psock (`-EOPNOTSUPP` for one that is not an
+/// ESTABLISHED or LISTENing TCP socket, `-EINVAL` with an upper-layer
+/// protocol) and the slot rules of `narf_bpf::sockmap::SockMap::update`.
+fn sock_map_update(a: &ElemArgs, value: &[u8]) -> i64 {
+    // A frozen map refuses syscall writes; hold the write open across the
+    // update as every other map kind does.
+    let _write = match a.map.begin_sys_write() {
+        Ok(w) => w,
+        Err(e) => return -(i64::from(e.errno())),
+    };
+    let Some(sm) = a.map.sockmap() else {
+        return -EINVAL;
+    };
+    let ufd = match *value {
+        [b0, b1, b2, b3, b4, b5, b6, b7] => u64::from_ne_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+        [b0, b1, b2, b3] => u64::from(u32::from_ne_bytes([b0, b1, b2, b3])),
+        _ => return -EINVAL,
+    };
+    if ufd > i32::MAX as u64 {
+        return -EINVAL;
+    }
+    let sock = match super::current_socket_result(ufd as u32) {
+        Ok(s) => s,
+        Err(e) => return -e,
+    };
+    // sock_map_update_common's own checks come after the socket's state
+    // and before its psock is made.
+    let precheck = || sm.precheck(&a.key, a.flags);
+    let psock = match sock.psock_for_map(precheck) {
+        Ok(p) => p,
+        Err(e) => return -i64::from(e),
+    };
+    match sm.update(&a.key, &psock, a.flags) {
+        Ok(()) => 0,
+        Err(e) => {
+            // sk_psock_put: a psock no map took goes away with the attempt.
+            if psock.link_count() == 0 {
+                narf_net::skmsg::release(&psock);
+            }
+            -i64::from(e)
+        }
+    }
+}
+
 fn map_update_elem(attr_uptr: u64, size: usize) -> i64 {
     let a = match elem_args(attr_uptr, size, true, false, true) {
         Ok(a) => a,
@@ -1406,6 +1488,9 @@ fn map_update_elem(attr_uptr: u64, size: usize) -> i64 {
     };
     if a.map.attr().kind == MapKind::XskMap {
         return xsk_map_update(&a, &value);
+    }
+    if a.map.attr().kind.is_sockmap() {
+        return sock_map_update(&a, &value);
     }
     let write = match a.map.begin_sys_write() {
         Ok(w) => w,

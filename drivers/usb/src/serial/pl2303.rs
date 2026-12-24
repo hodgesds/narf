@@ -73,11 +73,12 @@ use super::{DataBits, FlowControl, ModemStatus, Parity, StopBits, UsbSerial};
 // `--features module`) uses the same values; re-exported here so existing
 // paths keep resolving.
 pub use narf_drivers_usb_pl2303::codec::{
-    encode_baud_direct, encode_baud_divisor, encode_control_lines, setup_get_line_coding,
-    setup_set_line_coding, setup_vendor_read, setup_vendor_write, CONTROL_DTR, CONTROL_RTS,
-    GET_LINE_REQUEST, GET_LINE_REQUEST_TYPE, INIT_REG, SET_CONTROL_REQUEST,
-    SET_CONTROL_REQUEST_TYPE, SET_LINE_REQUEST, SET_LINE_REQUEST_TYPE, VENDOR_READ_REQUEST,
-    VENDOR_READ_REQUEST_TYPE, VENDOR_WRITE_REQUEST, VENDOR_WRITE_REQUEST_TYPE,
+    encode_baud_direct, encode_baud_divisor, encode_control_lines, flow_control_index,
+    setup_get_line_coding, setup_set_line_coding, setup_vendor_read, setup_vendor_write, BREAK_OFF,
+    BREAK_ON, BREAK_REQUEST, BREAK_REQUEST_TYPE, CONTROL_DTR, CONTROL_RTS, FLOW_NONE, FLOW_RTS_CTS,
+    FLOW_RTS_CTS_LEGACY, FLOW_XON_XOFF, GET_LINE_REQUEST, GET_LINE_REQUEST_TYPE, INIT_REG,
+    SET_CONTROL_REQUEST, SET_CONTROL_REQUEST_TYPE, SET_LINE_REQUEST, SET_LINE_REQUEST_TYPE,
+    VENDOR_READ_REQUEST, VENDOR_READ_REQUEST_TYPE, VENDOR_WRITE_REQUEST, VENDOR_WRITE_REQUEST_TYPE,
 };
 
 // ── Line-coding payload builders ──────────────────────────────────
@@ -162,6 +163,10 @@ pub struct Pl2303State {
     pub dtr: bool,
     /// RTS state.
     pub rts: bool,
+    /// Flow-control selection last recorded for this port. The
+    /// wire programming itself is the port layer's configure plan
+    /// (vendor-write flow selection).
+    pub flow: FlowControl,
 }
 
 impl Pl2303State {
@@ -173,6 +178,7 @@ impl Pl2303State {
             modem: ModemStatus::default(),
             dtr: false,
             rts: false,
+            flow: FlowControl::None,
         }
     }
 }
@@ -208,10 +214,11 @@ impl UsbSerial for Pl2303State {
         Ok(())
     }
 
-    fn set_flow(&mut self, _flow: FlowControl) -> Result<(), Pl2303Error> {
-        // PL2303 flow control is managed via internal register writes
-        // (reg 0x0a for HXN, or via SET_CONTROL_LINE_STATE for older
-        // models).  Codec deferred; physical transfer layer handles it.
+    fn set_flow(&mut self, flow: FlowControl) -> Result<(), Pl2303Error> {
+        // Record the selection; the bound-port layer programs it
+        // on the wire through the vendor-write flow selection in
+        // its configure plan.
+        self.flow = flow;
         Ok(())
     }
 

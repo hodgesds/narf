@@ -42,6 +42,7 @@ narf_driver! {
         author: "narf",
         description: "Chelsio T4/T5/T6 NIC",
         target_domain: "net",
+        required_caps: "BusDevice:Write",
     },
     register: do_register => i32,
 }

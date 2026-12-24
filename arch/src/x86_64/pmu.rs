@@ -1849,6 +1849,21 @@ pub unsafe fn handle_sampling_overflow() -> u8 {
     (unsafe { handle_sampling_overflow_slots() } & 0xff) as u8
 }
 
+/// [`handle_sampling_overflow_slots`] for a PMI delivered as an NMI.
+///
+/// Its MSR writes go through the per-CPU exception probe, and an NMI can land
+/// while the interrupted code holds that probe armed (a guarded user copy
+/// masks IRQs, not NMIs). Overwriting the armed recovery would leave the
+/// interrupted copy's next fault unrecoverable, so the probe cell is saved
+/// and restored around the handler.
+///
+/// # Safety
+/// CPL=0, called from the current CPU's NMI handler for its LVT-PC.
+pub unsafe fn handle_sampling_overflow_slots_nmi() -> u32 {
+    // SAFETY: forwarded caller contract; the probe cell is restored.
+    super::probe::nested_register_access(|| unsafe { handle_sampling_overflow_slots() })
+}
+
 /// Acknowledge and re-arm counters that caused the current PMI, returning a
 /// bitmask of sampling slots ([`PmuCounter::sample_slot`]: GP counters in
 /// bits 0-7, fixed counter N in bit `FIXED_SAMPLE_SLOT_BASE + N`).

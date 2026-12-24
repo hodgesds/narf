@@ -69,6 +69,34 @@ pub fn spins_with_user_task() -> u64 {
     SPINS_WITH_USER_TASK.load(Ordering::Relaxed)
 }
 
+/// Whether [`wait_sync`] here can drive a future to completion by
+/// sleeping — parked on a stackful task, or the spin bridge where no
+/// task is current (early boot, shutdown, a kernel test) — rather than
+/// in a context that must not wait at all: an interrupt or trap handler,
+/// a plain kernel task's poll (where the wait is a reported
+/// `might_sleep` violation, and a panic in kernel-test builds), or a
+/// user task with no stackful continuation to park.
+///
+/// A synchronous caller that may not start work it cannot finish — a
+/// destructor whose future would commit filesystem metadata, say —
+/// asks this first and does not start the future when it is false,
+/// leaving the on-disk state saying so instead of abandoning the work
+/// half done. The caller must still not hold an IRQ-disabling lock, as
+/// for [`wait_sync`] itself: the completion interrupt it waits for may
+/// target this CPU.
+pub fn wait_sync_can_complete() -> bool {
+    if narf_lib::context::in_irq() || narf_lib::context::in_trap_handler() {
+        return false;
+    }
+    if narf_scheduler::stackful::current_stackful_waker().is_some() {
+        return true;
+    }
+    if hooks().is_some_and(|h| (h.in_user_task)()) {
+        return false;
+    }
+    !in_plain_task_poll()
+}
+
 /// Wait for `future` from a synchronous filesystem entry point: parked on
 /// a user task, spinning only where there is no task to park.
 #[track_caller]

@@ -51,8 +51,12 @@ pub(crate) use rtw88::platform::watchdog_work;
 /// `.ko`.
 pub mod rtw88;
 
+pub mod rtw88_monitor_iftype;
+pub mod rtw88_monitor_radiotap;
+pub mod rtw88_rx_status;
 #[cfg(feature = "builtin")]
 pub mod rtw89;
+pub mod rtw89_rx_dma_recalc;
 
 #[cfg(feature = "module")]
 mod module_probe;
@@ -65,7 +69,7 @@ narf_driver! {
         author: "narf",
         description: "Realtek RTW88/RTW89 PCIe Wi-Fi + RTL8821CU/8822BU USB",
         target_domain: "net",
-        required_caps: "BusDevice:Write,NetIface:Write,Firmware:Read",
+        required_caps: "BusDevice:Write,NetIface:Write,Firmware:Read,Rng:Read",
     },
     register: do_register,
 }

@@ -277,6 +277,7 @@ fn smoke_ath10k_80p80_second_span_and_chip_limits_fall_back_real_primary80() -> 
                         max_bandwidth_mhz: 80,
                         max_power_dbm: 27,
                         flags: narf_wireless::reg::RegFlags::NO_IR,
+                                            dfs_cac_ms: 0,
                     });
             }
             expected(&h, false, source, hardware);

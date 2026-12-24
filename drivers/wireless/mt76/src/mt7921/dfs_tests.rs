@@ -17,6 +17,7 @@ fn us_domain() -> RegulatoryDomain {
         max_bandwidth_mhz: bandwidth,
         max_power_dbm: power,
         flags,
+        dfs_cac_ms: 0,
     };
     RegulatoryDomain {
         country_code: *b"US",
@@ -170,6 +171,7 @@ fn us_2ghz_policy() -> Arc<CurrentPolicy> {
             max_bandwidth_mhz: 20,
             max_power_dbm: 17,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     });
     policy
@@ -466,6 +468,7 @@ fn vht_policy(wide: u32, upper: u32) -> Arc<CurrentPolicy> {
         max_bandwidth_mhz: bandwidth,
         max_power_dbm: 17,
         flags: RegFlags::empty(),
+        dfs_cac_ms: 0,
     };
     policy.database.install(RegulatoryDomain {
         country_code: *b"US",

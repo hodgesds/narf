@@ -31,6 +31,10 @@ narf-acpi = { path = "../acpi" }
 
 [features]
 kernel-test = []
+# `bar::__test_ram_bars`: `map_bar` maps RAM a test names as a BAR. Apart from
+# `kernel-test`, which narf-verification needs in every image that has it
+# (narf-power/wake-test); only narf-drivers-storage's `kernel-test` enables this.
+test-ram-bars = []
 
 [lints]
 workspace = true

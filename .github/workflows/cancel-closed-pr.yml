@@ -1,0 +1,29 @@
+name: cancel-closed-pr
+
+# Nothing stopped a PR's checks when the PR was merged or closed: on
+# 2026-12-22 merged PRs still had 66 of the 112 queued jobs.
+# A job that enters a concurrency group cancels what runs in it, so each
+# job here takes the group of one PR workflow. `main` runs the whole suite
+# on what was merged.
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  cancel:
+    name: cancel ${{ matrix.workflow }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    strategy:
+      matrix:
+        include:
+          # The group names in ci.yml and kexec-guest.yml.
+          - { workflow: ci, group: ci-ci }
+          - { workflow: kexec-guest, group: kexec-guest }
+    concurrency:
+      group: ${{ matrix.group }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - run: echo "cancelled the ${{ matrix.workflow }} checks of a closed PR"

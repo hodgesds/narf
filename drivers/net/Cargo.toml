@@ -31,6 +31,7 @@ narf-drivers-net-aqc1xx    = { path = "aqc1xx", optional = true }
 narf-drivers-net-atheros   = { path = "atheros", optional = true }
 narf-drivers-net-bnxt      = { path = "bnxt", optional = true }
 narf-drivers-net-cxgb4     = { path = "cxgb4", optional = true }
+narf-drivers-net-e100      = { path = "e100", optional = true }
 narf-drivers-net-e1000     = { path = "e1000", optional = true }
 narf-drivers-net-enic      = { path = "enic", optional = true }
 narf-drivers-net-forcedeth = { path = "forcedeth", optional = true }
@@ -49,6 +50,8 @@ narf-init         = { path = "../../init" }
 narf-kernel-test  = { path = "../../verification/kernel-test" }
 narf-driver-runtime = { path = "../runtime", default-features = false, features = ["kernel"] }
 narf-firmware    = { path = "../../firmware" }
+narf-firmware-fdt = { path = "../../firmware/fdt" }
+narf-clk         = { path = "../../clk" }
 narf-scheduler   = { path = "../../scheduler" }
 narf-time        = { path = "../../time" }
 
@@ -62,6 +65,7 @@ default = [
     "atheros",
     "bnxt",
     "cxgb4",
+    "e100",
     "e1000",
     "enic",
     "forcedeth",
@@ -77,10 +81,13 @@ default = [
     "tg3",
     "vmxnet3",
 ]
+# The smokes of the drivers that gate theirs; the others always link them.
+kernel-test = ["narf-drivers-net-e100?/kernel-test"]
 aqc1xx = ["dep:narf-drivers-net-aqc1xx"]
 atheros = ["dep:narf-drivers-net-atheros"]
 bnxt = ["dep:narf-drivers-net-bnxt"]
 cxgb4 = ["dep:narf-drivers-net-cxgb4"]
+e100 = ["dep:narf-drivers-net-e100"]
 e1000 = ["dep:narf-drivers-net-e1000"]
 # Keep the e1000 implementation linked but leave its PCI ids unclaimed so an
 # early-loaded e1000.ko can be the device's sole owner.
@@ -124,6 +131,10 @@ qemu-static-ipv4 = []
 enic = ["dep:narf-drivers-net-enic"]
 forcedeth = ["dep:narf-drivers-net-forcedeth"]
 genet = ["dep:narf-drivers-net-genet"]
+# Keep the genet implementation linked but leave its DT node
+# unclaimed so an early-loaded genet.ko can be sole owner
+# (tracker #3944, Lane 8; the e1000-module-only pattern).
+genet-module-only = ["genet"]
 i40e = ["dep:narf-drivers-net-i40e"]
 igb = ["dep:narf-drivers-net-igb"]
 igc = ["dep:narf-drivers-net-igc"]

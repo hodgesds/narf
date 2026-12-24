@@ -30,7 +30,7 @@ pub struct LiveTopology;
 fn pcie(device: &BusDevice) -> Option<crate::PcieAddr> {
     match device.kind {
         BusKind::Pcie { addr, .. } => Some(addr),
-        BusKind::VirtioMmio { .. } => None,
+        _ => None,
     }
 }
 

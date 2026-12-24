@@ -342,3 +342,146 @@ pub(crate) fn retire_owner(owner: u64) {
         (host.retire_owner)(owner);
     }
 }
+
+/// GPU module scanout publish gate over the DRM HostServices seam: a stale
+/// generation or retiring module never publishes, an unbound module is
+/// refused, a geometry-only descriptor publishes without console takeover,
+/// and a mapped framebuffer with console ownership requires the handoff
+/// first.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuModulePublishInput {
+    /// generation current.
+    pub generation_current: bool,
+    /// retiring.
+    pub retiring: bool,
+    /// bound.
+    pub bound: bool,
+    /// fb mapped.
+    pub fb_mapped: bool,
+    /// console owned.
+    pub console_owned: bool,
+}
+
+/// Outcome of the module scanout publish gate core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuModulePublishDecision {
+    /// PublishScanout.
+    PublishScanout,
+    /// GeometryOnly.
+    GeometryOnly,
+    /// RequireHandoff.
+    RequireHandoff,
+    /// RefuseStale.
+    RefuseStale,
+    /// RefuseUnbound.
+    RefuseUnbound,
+}
+
+/// Decide the gpu module publish outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_gpu_module_publish(input: GpuModulePublishInput) -> GpuModulePublishDecision {
+    if !input.generation_current || input.retiring {
+        return GpuModulePublishDecision::RefuseStale;
+    }
+    if !input.bound {
+        return GpuModulePublishDecision::RefuseUnbound;
+    }
+    if !input.fb_mapped {
+        return GpuModulePublishDecision::GeometryOnly;
+    }
+    if input.console_owned {
+        return GpuModulePublishDecision::RequireHandoff;
+    }
+    GpuModulePublishDecision::PublishScanout
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn gpu_module_publish_decision_code(decision: GpuModulePublishDecision) -> u32 {
+    match decision {
+        GpuModulePublishDecision::PublishScanout => 0,
+        GpuModulePublishDecision::GeometryOnly => 1,
+        GpuModulePublishDecision::RequireHandoff => 2,
+        GpuModulePublishDecision::RefuseStale => 3,
+        GpuModulePublishDecision::RefuseUnbound => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn gpu_module_publish_is_refusal(decision: GpuModulePublishDecision) -> bool {
+    matches!(
+        decision,
+        GpuModulePublishDecision::RefuseStale | GpuModulePublishDecision::RefuseUnbound
+    )
+}
+
+#[cfg(test)]
+mod gpu_module_publish_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn gpu_module_publish_decision_table() {
+        assert_eq!(
+            decide_gpu_module_publish(GpuModulePublishInput {
+                generation_current: false,
+                retiring: false,
+                bound: true,
+                fb_mapped: true,
+                console_owned: false
+            }),
+            GpuModulePublishDecision::RefuseStale
+        );
+        assert_eq!(
+            decide_gpu_module_publish(GpuModulePublishInput {
+                generation_current: true,
+                retiring: false,
+                bound: false,
+                fb_mapped: true,
+                console_owned: false
+            }),
+            GpuModulePublishDecision::RefuseUnbound
+        );
+        assert_eq!(
+            decide_gpu_module_publish(GpuModulePublishInput {
+                generation_current: true,
+                retiring: false,
+                bound: true,
+                fb_mapped: false,
+                console_owned: false
+            }),
+            GpuModulePublishDecision::GeometryOnly
+        );
+        assert_eq!(
+            decide_gpu_module_publish(GpuModulePublishInput {
+                generation_current: true,
+                retiring: false,
+                bound: true,
+                fb_mapped: true,
+                console_owned: true
+            }),
+            GpuModulePublishDecision::RequireHandoff
+        );
+        assert_eq!(
+            decide_gpu_module_publish(GpuModulePublishInput {
+                generation_current: true,
+                retiring: false,
+                bound: true,
+                fb_mapped: true,
+                console_owned: false
+            }),
+            GpuModulePublishDecision::PublishScanout
+        );
+        assert_eq!(
+            gpu_module_publish_decision_code(GpuModulePublishDecision::PublishScanout),
+            0
+        );
+        assert!(gpu_module_publish_is_refusal(
+            GpuModulePublishDecision::RefuseStale
+        ));
+    }
+}

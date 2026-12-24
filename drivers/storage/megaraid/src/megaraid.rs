@@ -80,3 +80,146 @@ mod tests {
         smoke_megaraid_probe_declines_without_binding
     );
 }
+
+/// MFI DCMD admission core for the RAID remainder: firmware must be ready,
+/// the command queue must have a free slot, a zero opcode is refused, and a
+/// controller with no logical drives reports that state instead of issuing
+/// enumeration commands into the void.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MegaraidDcmdGateInput {
+    /// fw ready.
+    pub fw_ready: bool,
+    /// opcode.
+    pub opcode: u32,
+    /// queue depth.
+    pub queue_depth: u32,
+    /// outstanding.
+    pub outstanding: u32,
+    /// logical drives.
+    pub logical_drives: u32,
+}
+
+/// Outcome of the DCMD issue admission decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MegaraidDcmdGateDecision {
+    /// IssueDcmd.
+    IssueDcmd,
+    /// DeferFirmware.
+    DeferFirmware,
+    /// DeferQueue.
+    DeferQueue,
+    /// NoLogicalDrives.
+    NoLogicalDrives,
+    /// RefuseOpcode.
+    RefuseOpcode,
+}
+
+/// Decide the megaraid dcmd gate outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_megaraid_dcmd_gate(input: MegaraidDcmdGateInput) -> MegaraidDcmdGateDecision {
+    if !input.fw_ready {
+        return MegaraidDcmdGateDecision::DeferFirmware;
+    }
+    if input.opcode == 0 {
+        return MegaraidDcmdGateDecision::RefuseOpcode;
+    }
+    if input.outstanding >= input.queue_depth {
+        return MegaraidDcmdGateDecision::DeferQueue;
+    }
+    if input.logical_drives == 0 {
+        return MegaraidDcmdGateDecision::NoLogicalDrives;
+    }
+    MegaraidDcmdGateDecision::IssueDcmd
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn megaraid_dcmd_gate_decision_code(decision: MegaraidDcmdGateDecision) -> u32 {
+    match decision {
+        MegaraidDcmdGateDecision::IssueDcmd => 0,
+        MegaraidDcmdGateDecision::DeferFirmware => 1,
+        MegaraidDcmdGateDecision::DeferQueue => 2,
+        MegaraidDcmdGateDecision::NoLogicalDrives => 3,
+        MegaraidDcmdGateDecision::RefuseOpcode => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn megaraid_dcmd_gate_is_refusal(decision: MegaraidDcmdGateDecision) -> bool {
+    matches!(decision, MegaraidDcmdGateDecision::RefuseOpcode)
+}
+
+#[cfg(feature = "kernel-test")]
+mod megaraid_dcmd_gate_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_megaraid_dcmd_gate_wave3700() -> TestResult {
+        if decide_megaraid_dcmd_gate(MegaraidDcmdGateInput {
+            fw_ready: false,
+            opcode: 1,
+            queue_depth: 16,
+            outstanding: 0,
+            logical_drives: 1,
+        }) != MegaraidDcmdGateDecision::DeferFirmware
+        {
+            return TestResult::Fail("megaraid-dcmd-gate decision wrong");
+        }
+        if decide_megaraid_dcmd_gate(MegaraidDcmdGateInput {
+            fw_ready: true,
+            opcode: 0,
+            queue_depth: 16,
+            outstanding: 0,
+            logical_drives: 1,
+        }) != MegaraidDcmdGateDecision::RefuseOpcode
+        {
+            return TestResult::Fail("megaraid-dcmd-gate decision wrong");
+        }
+        if decide_megaraid_dcmd_gate(MegaraidDcmdGateInput {
+            fw_ready: true,
+            opcode: 1,
+            queue_depth: 16,
+            outstanding: 16,
+            logical_drives: 1,
+        }) != MegaraidDcmdGateDecision::DeferQueue
+        {
+            return TestResult::Fail("megaraid-dcmd-gate decision wrong");
+        }
+        if decide_megaraid_dcmd_gate(MegaraidDcmdGateInput {
+            fw_ready: true,
+            opcode: 1,
+            queue_depth: 16,
+            outstanding: 0,
+            logical_drives: 0,
+        }) != MegaraidDcmdGateDecision::NoLogicalDrives
+        {
+            return TestResult::Fail("megaraid-dcmd-gate decision wrong");
+        }
+        if decide_megaraid_dcmd_gate(MegaraidDcmdGateInput {
+            fw_ready: true,
+            opcode: 1,
+            queue_depth: 16,
+            outstanding: 0,
+            logical_drives: 2,
+        }) != MegaraidDcmdGateDecision::IssueDcmd
+        {
+            return TestResult::Fail("megaraid-dcmd-gate decision wrong");
+        }
+        if megaraid_dcmd_gate_decision_code(MegaraidDcmdGateDecision::IssueDcmd) != 0 {
+            return TestResult::Fail("megaraid-dcmd-gate decision code wrong");
+        }
+        if !megaraid_dcmd_gate_is_refusal(MegaraidDcmdGateDecision::RefuseOpcode) {
+            return TestResult::Fail("megaraid-dcmd-gate refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/storage/megaraid/src",
+        smoke_megaraid_dcmd_gate_wave3700
+    );
+}

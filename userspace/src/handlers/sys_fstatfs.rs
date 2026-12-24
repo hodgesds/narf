@@ -36,7 +36,12 @@ pub(crate) fn sys_fstatfs(ctx: &mut dyn TrapContext) {
     let path = fd_path_for_task(task, fd)
         .filter(|p| p.starts_with('/'))
         .unwrap_or_else(|| alloc::string::String::from("/"));
-    match fill_statfs_for_path(&path, buf_ptr, false) {
+    // fds deliberately retain a chroot-relative path so /proc/self/fd can
+    // expose a reopenable link. Re-root it before finding the backing mount,
+    // otherwise a chrooted PID 1's /run resolves against NARF's host root
+    // rather than /mnt/run.
+    let path = resolve_from_pin(task, &path);
+    match fill_statfs_for_path(&path, buf_ptr) {
         Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
         Err(errno) => ctx.set_return(errno_ret(errno)),
     }

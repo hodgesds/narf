@@ -202,3 +202,40 @@ fn smoke_rng200_restart_on_fail() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/crypto/rng200", smoke_rng200_restart_on_fail);
+
+fn smoke_rng200_hwrng_source() -> TestResult {
+    use narf_crypto::hwrng::HwRng;
+    // The core's init/cleanup hooks drive RBGEN.
+    let dev = Rng200::new(Model::new(&[0x0403_0201, 0x0807_0605]));
+    if HwRng::init(&dev).is_err() || dev.io.state.lock().ctrl & 0x1fff != 1 {
+        return TestResult::Fail("hwrng init did not enable RBGEN");
+    }
+    // A non-waiting read returns what the FIFO holds now.
+    let mut out = [0u8; 12];
+    if HwRng::read(&dev, &mut out, false) != Ok(8) || out[..8] != [1, 2, 3, 4, 5, 6, 7, 8] {
+        return TestResult::Fail("non-waiting read did not drain the fifo");
+    }
+    if HwRng::read(&dev, &mut out, false) != Ok(0) {
+        return TestResult::Fail("empty fifo produced bytes");
+    }
+    // A waiting read on a block whose fail re-arms after the restart
+    // returns at once with nothing instead of waiting or looping.
+    {
+        let mut s = dev.io.state.lock();
+        s.fifo.extend([9, 10]);
+        s.int_status = 1 << 31;
+        s.refail = true;
+    }
+    if HwRng::read(&dev, &mut out, true) != Ok(0) {
+        return TestResult::Fail("failed block produced bytes");
+    }
+    HwRng::cleanup(&dev);
+    if dev.io.state.lock().ctrl & 0x1fff != 0 {
+        return TestResult::Fail("hwrng cleanup did not disable RBGEN");
+    }
+    if super::HWRNG_NAME != "iproc-rng200" {
+        return TestResult::Fail("hwrng name differs from Linux");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/crypto/rng200", smoke_rng200_hwrng_source);

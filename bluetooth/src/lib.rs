@@ -45,6 +45,7 @@
 
 extern crate alloc;
 
+pub mod adv_instances;
 pub mod att;
 pub mod autoconnect;
 pub mod avdtp;
@@ -55,7 +56,11 @@ pub mod btusb_quirks;
 pub mod classic;
 pub mod classic_security;
 pub mod cmd_queue;
+pub mod coex;
+pub mod coex_pta;
+pub mod coex_publish;
 pub mod controller;
+pub mod datapath_admission;
 pub mod ertm;
 pub mod event;
 pub mod gap;
@@ -72,9 +77,13 @@ pub mod hfp;
 pub mod hid_profile;
 pub mod hogp;
 pub mod hogp_client;
+pub mod iso;
+pub mod iso_conn;
+pub mod iso_socket;
 pub mod l2cap;
 pub mod l2cap_server;
 pub mod mesh;
+pub mod mesh_provisioning;
 pub mod mgmt;
 pub mod opcode;
 /// Per-controller power-management state: park causes (mgmt
@@ -88,6 +97,8 @@ pub mod rfcomm_session;
 pub mod rfkill;
 pub mod sdp;
 pub mod sdp_server;
+/// Bluetooth controllers the firmware puts behind a UART.
+pub mod serdev_driver;
 pub mod services;
 pub mod smp;
 pub mod transport;
@@ -176,6 +187,35 @@ pub fn register_initcalls() {
         },
         6000,
     );
+    // Stage: opt-in H4 boot bind (`bt-h4=<uart-name>`, #1556),
+    // mirroring bt-h5 above. Without the key only a UART the firmware
+    // puts a Bluetooth chip behind binds, never a guessed one, and
+    // COM1 is refused inside bind_uart. Runs before bluetooth-bringup so
+    // the transport is registered when bring-up runs.
+    narf_init::register(Stage::Late, "bluetooth-h4-boot", || {
+        use core::fmt::Write as _;
+        let Some(name) = h4_transport::boot_bind_name(narf_boot::args()) else {
+            // No operator opt-in: the serdev drivers bind what the
+            // Devicetree or ACPI puts behind a UART (#1556).
+            return if serdev_driver::register() > 0 {
+                InitResult::Ok
+            } else {
+                InitResult::NotPresent
+            };
+        };
+        match h4_transport::bind_uart(name, h4_transport::DEFAULT_H4_BAUD) {
+            Ok(_) => InitResult::Ok,
+            Err(e) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  bluetooth: bt-h4={} did not bind ({:?})",
+                    name,
+                    e
+                );
+                InitResult::NotPresent
+            }
+        }
+    });
     narf_init::register(Stage::Late, "bluetooth-stage0", || {
         // Stage 0: no work beyond registering the subsystem. A real
         // controller probed by the USB supervisor will print its own
@@ -218,7 +258,7 @@ pub fn register_initcalls() {
     // sockets reach the native controller registry. Linux ref:
     // net/bluetooth/mgmt.c.
     narf_init::register(Stage::Late, "bluetooth-mgmt", || {
-        narf_filesystem::bluetooth::install_mgmt_handler(crate::mgmt::handle);
+        narf_filesystem::bluetooth::install_mgmt_handler(crate::mgmt::handle_from);
         narf_filesystem::bluetooth::install_hci_handlers(
             crate::hci_sock::send,
             crate::hci_sock::drain_event,

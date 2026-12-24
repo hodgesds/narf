@@ -19,6 +19,7 @@ fn smoke_iwl_mvm_ibss_power_role() -> TestResult {
         max_bandwidth_mhz: 40,
         max_power_dbm: power,
         flags,
+        dfs_cac_ms: 0,
     };
     let domain = |rules| RegulatoryDomain {
         country_code: *b"US",

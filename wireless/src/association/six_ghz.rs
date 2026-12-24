@@ -611,7 +611,11 @@ pub fn plan(ies: &[u8], primary: u8, local: &SixGhzLocal) -> Result<SixGhzPlan, 
     let power_type = bss.power_type.ok_or(Error::UnsupportedRates)?;
     let ap_phy0 = bss.he_capability.phy_capability()[0];
     let (mut eht_cap, mut eht_op) = (None, None);
+    let mut ext_twt_responder = false;
     super::ies(ies, |id, body| {
+        if id == he::EXTENDED_CAPABILITIES {
+            ext_twt_responder = he::ext_cap_twt_responder(body);
+        }
         if id == 255 {
             match body.split_first() {
                 Some((&eht::EXT_EHT_CAPABILITIES, b)) => {
@@ -661,6 +665,7 @@ pub fn plan(ies: &[u8], primary: u8, local: &SixGhzLocal) -> Result<SixGhzPlan, 
             && local
                 .max_width
                 .is_none_or(|width| width >= SixGhzWidth::OneSixty),
+        ext_twt_responder,
     )
     .ok_or(Error::UnsupportedRates)?;
     let he_operating = if he.discontiguous() {

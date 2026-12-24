@@ -136,3 +136,60 @@ fn first_string(value: &[u8]) -> Option<&str> {
 
 #[path = "cpus_tests.rs"]
 mod tests;
+
+// ── MPIDR affinity decode (#1048) ────────────────────────────────
+
+/// Affinity levels of an MPIDR/`reg` value: Aff0 (core), Aff1
+/// (cluster), Aff2, Aff3 — the topology grouping DT enumeration
+/// needs to place CPUs, decoded under the same mask node
+/// matching uses so non-affinity MPIDR bits never leak in.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MpidrAffinity {
+    pub aff0: u8,
+    pub aff1: u8,
+    pub aff2: u8,
+    pub aff3: u8,
+}
+
+pub fn mpidr_affinity(mpidr: u64) -> MpidrAffinity {
+    let masked = mpidr & MPIDR_HWID_MASK;
+    MpidrAffinity {
+        aff0: masked as u8,
+        aff1: (masked >> 8) as u8,
+        aff2: (masked >> 16) as u8,
+        aff3: (masked >> 32) as u8,
+    }
+}
+
+impl MpidrAffinity {
+    /// Same cluster (Aff3..Aff1 equal): the grouping scheduler
+    /// topology and power-domain placement key on.
+    pub fn same_cluster(self, other: Self) -> bool {
+        self.aff1 == other.aff1 && self.aff2 == other.aff2 && self.aff3 == other.aff3
+    }
+}
+
+#[cfg(test)]
+mod mpidr_affinity_tests {
+    use super::*;
+
+    #[test]
+    fn affinity_levels_and_cluster() {
+        // Aff3=1, Aff2=2, Aff1=3, Aff0=4 plus a non-affinity bit.
+        let mpidr = (1u64 << 32) | (2 << 16) | (3 << 8) | 4 | (1 << 30);
+        let aff = mpidr_affinity(mpidr);
+        assert_eq!(
+            aff,
+            MpidrAffinity {
+                aff0: 4,
+                aff1: 3,
+                aff2: 2,
+                aff3: 1
+            }
+        );
+        let sibling = mpidr_affinity(mpidr + 1);
+        assert!(aff.same_cluster(sibling));
+        let other_cluster = mpidr_affinity(mpidr + (1 << 8));
+        assert!(!aff.same_cluster(other_cluster));
+    }
+}

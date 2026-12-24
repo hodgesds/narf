@@ -35,6 +35,8 @@ extern crate alloc;
 
 #[cfg(feature = "user-mode-e2e")]
 mod cputime_user;
+#[cfg(all(target_arch = "x86_64", feature = "user-mode-e2e"))]
+mod debug_user;
 #[cfg(feature = "user-mode-e2e")]
 mod freezer_user;
 #[cfg(all(target_arch = "x86_64", feature = "user-mode-e2e"))]
@@ -44,11 +46,15 @@ mod live_irq;
 #[cfg(feature = "user-mode-e2e")]
 mod pipe_abi;
 #[cfg(all(target_arch = "x86_64", feature = "user-mode-e2e"))]
+mod port_user;
+pub mod stress_coverage;
+#[cfg(all(target_arch = "x86_64", feature = "user-mode-e2e"))]
 mod threads_user;
 #[cfg(target_arch = "x86_64")]
 mod timer_strand;
 
 mod frame_canary;
+pub mod stress_sweep;
 
 // Force-link crates that contribute tests via the `narf.tests` link
 // section but whose public surface is not otherwise referenced from
@@ -111,8 +117,13 @@ static __FORCE_LINK_BPF_IDLE: fn() = narf_bpf_idle::register_initcalls;
 static __FORCE_LINK_BPF_LEDS: fn() = narf_bpf_leds::register_initcalls;
 
 // The LED trigger modules (`ledtrig-pattern`, `ledtrig-transient`,
-// `ledtrig-narf`) register nothing when built in; anchor them so their
-// pattern-maths smokes survive the link.
+// `ledtrig-narf`, `ledtrig-activity`, `ledtrig-cpu`,
+// `ledtrig-input-events`, `ledtrig-backlight`) register nothing when
+// built in; anchor them so their maths smokes survive the link.
+extern crate narf_drivers_leds_activity;
+extern crate narf_drivers_leds_backlight;
+extern crate narf_drivers_leds_cpu;
+extern crate narf_drivers_leds_input_events;
 extern crate narf_drivers_leds_narf_patterns;
 extern crate narf_drivers_leds_pattern;
 extern crate narf_drivers_leds_transient;
@@ -122,6 +133,24 @@ static __FORCE_LINK_LEDTRIG_PATTERN: fn() -> usize = narf_drivers_leds_pattern::
 static __FORCE_LINK_LEDTRIG_TRANSIENT: fn() -> usize = narf_drivers_leds_transient::smoke_anchor;
 #[used]
 static __FORCE_LINK_LEDTRIG_NARF: fn() -> usize = narf_drivers_leds_narf_patterns::smoke_anchor;
+#[used]
+static __FORCE_LINK_LEDTRIG_ACTIVITY: fn() -> usize = narf_drivers_leds_activity::smoke_anchor;
+#[used]
+static __FORCE_LINK_LEDTRIG_CPU: fn() -> usize = narf_drivers_leds_cpu::smoke_anchor;
+#[used]
+static __FORCE_LINK_LEDTRIG_INPUT_EVENTS: fn() -> usize =
+    narf_drivers_leds_input_events::smoke_anchor;
+#[used]
+static __FORCE_LINK_LEDTRIG_BACKLIGHT: fn() -> usize = narf_drivers_leds_backlight::smoke_anchor;
+
+// The loadable LED drivers (`leds-gpio`, `leds-pwm`) register nothing
+// when built in either; anchor their descriptor and maths smokes.
+extern crate narf_drivers_leds_gpio;
+extern crate narf_drivers_leds_pwm;
+#[used]
+static __FORCE_LINK_LEDS_GPIO: fn() -> usize = narf_drivers_leds_gpio::smoke_anchor;
+#[used]
+static __FORCE_LINK_LEDS_PWM: fn() -> usize = narf_drivers_leds_pwm::smoke_anchor;
 
 use core::fmt::Write;
 

@@ -16,10 +16,11 @@
 //! `/dev/full` to simulate a disk-full condition without actually filling a
 //! disk.
 //!
+//! Loop devices (`/dev/loop-control`, `/dev/loop<N>`) live in
+//! `devfs_loop`.
+//!
 //! ## Deferred
 //!
-//! - `/dev/loop0..7` — file-backed loopback block devices.  These require
-//!   the `block/` loopback driver which is not yet implemented.
 //! - `/dev/fuse` — userspace filesystem channel.  Requires the FUSE transport
 //!   layer (`filesystem/src/fuse.rs` carries the protocol types but the
 //!   channel device node is deferred until a full FUSE daemon is available).
@@ -241,6 +242,491 @@ impl FileOps for DevBtrfsControl {
                     btrfs_devices_ready(path)?;
                     Ok(0)
                 }
+            }
+        })
+    }
+}
+
+// ── /dev/net/tun ─────────────────────────────────────────────────────
+//
+// Linux `drivers/net/tun.c`: open `/dev/net/tun` (misc 10:200),
+// `ioctl(TUNSETIFF, &ifr)` attaches/creates the tun/tap device,
+// then read/write move packets. The device state lives in
+// `narf-net`; frame installs hooks so filesystem keeps no net
+// dependency (same split as bonding_masters).
+
+/// `tun_set_owner_group(id, owner, group)` hook signature.
+pub type SetOwnerGroupFn = fn(u64, Option<u32>, Option<u32>) -> Result<(), i32>;
+
+/// The caller of a `TUNSETIFF`, whose rights the tun device core checks.
+pub struct TunIffCaller<'a> {
+    /// Network namespace the file was opened in.
+    pub net_ns_id: u64,
+    /// `ns_capable(net->user_ns, CAP_NET_ADMIN)` for that namespace.
+    pub net_admin: bool,
+    /// `cred->euid`.
+    pub euid: u32,
+    /// `in_egroup_p`.
+    pub in_egroup: &'a dyn Fn(u32) -> bool,
+}
+
+impl core::fmt::Debug for TunIffCaller<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TunIffCaller")
+            .field("net_ns_id", &self.net_ns_id)
+            .field("net_admin", &self.net_admin)
+            .field("euid", &self.euid)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `tun_set_iff(name, flags, caller)` hook signature: the id the file is
+/// attached to the device by, and the device's name.
+pub type TunSetIffFn =
+    fn(&str, u16, &TunIffCaller<'_>) -> Result<(u64, alloc::string::String), i32>;
+
+/// Hooks frame installs for `/dev/net/tun`. All but `set_iff` take the id
+/// `set_iff` returned.
+#[derive(Clone, Copy, Debug)]
+pub struct TunHooks {
+    /// Create or attach to a device.
+    pub set_iff: TunSetIffFn,
+    /// The attached file is closed.
+    pub detach: fn(u64),
+    /// `tun_read(id, buf) -> bytes or errno` (EAGAIN when empty).
+    pub read: fn(u64, &mut [u8]) -> Result<usize, i32>,
+    /// `tun_write(id, packet) -> bytes or errno`.
+    pub write: fn(u64, &[u8]) -> Result<usize, i32>,
+    /// `tun_set_persist(id, on)`.
+    pub set_persist: fn(u64, bool) -> Result<(), i32>,
+    /// `tun_set_owner_group(id, owner, group)`.
+    pub set_owner_group: SetOwnerGroupFn,
+    /// Readable check for poll.
+    pub readable: fn(u64) -> bool,
+}
+
+static TUN_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<TunHooks>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Install the tun hooks (frame, at boot).
+pub fn install_tun_hooks(hooks: TunHooks) {
+    *TUN_HOOKS.lock() = Some(hooks);
+}
+
+/// The hooks, copied out so none runs with their lock held.
+fn tun_hooks() -> Result<TunHooks, FsError> {
+    let hooks = *TUN_HOOKS.lock();
+    hooks.ok_or(FsError::NoDevice)
+}
+
+fn errno_to_fs(errno: i32) -> FsError {
+    match errno {
+        1 => FsError::OperationNotPermitted,
+        7 => FsError::ArgumentListTooLong,
+        11 => FsError::WouldBlock,
+        19 => FsError::NoDevice,
+        17 => FsError::AlreadyExists,
+        16 => FsError::Busy,
+        95 => FsError::Unsupported,
+        90 => FsError::FileTooLarge,
+        _ => FsError::InvalidData,
+    }
+}
+
+/// `/dev/net` directory (`tun` node inside).
+#[derive(Debug)]
+pub struct DevNetDir;
+
+impl crate::DirOps for DevNetDir {
+    fn lookup(&self, name: &str) -> Option<alloc::sync::Arc<dyn FileOps>> {
+        (name == "tun")
+            .then(|| alloc::sync::Arc::new(DevTun::new(None)) as alloc::sync::Arc<dyn FileOps>)
+    }
+    fn iter<'a>(&'a self) -> alloc::boxed::Box<dyn Iterator<Item = crate::DirEntry> + 'a> {
+        alloc::boxed::Box::new(core::iter::once(crate::DirEntry {
+            name: alloc::borrow::Cow::Borrowed("tun"),
+            file_type: FileType::Special,
+        }))
+    }
+}
+
+/// The `/dev/net/tun` node, and what each open of it makes (`struct
+/// tun_file`).
+pub struct DevTun {
+    /// The network namespace of the task that opened the file
+    /// (`sock_net(&tfile->sk)`), which its devices belong to. The file keeps
+    /// it. `None` for the node, which no one has opened.
+    net: Option<alloc::sync::Arc<dyn crate::NetNs>>,
+    /// The device `TUNSETIFF` attached the file to: its id and name.
+    attached: narf_lib::sync::IrqSafeSpinLock<Option<(u64, alloc::string::String)>>,
+}
+
+impl DevTun {
+    fn new(net: Option<alloc::sync::Arc<dyn crate::NetNs>>) -> Self {
+        Self {
+            net,
+            attached: narf_lib::sync::IrqSafeSpinLock::new(None),
+        }
+    }
+
+    /// The id of the attached device; -EBADFD without one.
+    fn device(&self) -> Result<u64, FsError> {
+        self.attached
+            .lock()
+            .as_ref()
+            .map(|(id, _)| *id)
+            .ok_or(FsError::BadFileState)
+    }
+
+    /// `TUNSETIFF`, with the ifreq it reports back.
+    fn set_iff(
+        &self,
+        ifr: &mut [u8; 40],
+        context: &dyn crate::IoctlContext,
+    ) -> Result<(), FsError> {
+        const CAP_NET_ADMIN: u32 = 12;
+        if self.attached.lock().is_some() {
+            return Err(FsError::AlreadyExists);
+        }
+        let net = self.net.as_ref().ok_or(FsError::NoDevice)?;
+        // `ifr.ifr_name[IFNAMSIZ-1] = '\0'`.
+        let len = ifr[..15].iter().position(|b| *b == 0).unwrap_or(15);
+        let flags = u16::from_ne_bytes([ifr[16], ifr[17]]);
+        let hooks = tun_hooks()?;
+        let (id, name) = {
+            let template = core::str::from_utf8(&ifr[..len]).map_err(|_| FsError::InvalidData)?;
+            let caller = TunIffCaller {
+                net_ns_id: net.id(),
+                net_admin: net.capable(CAP_NET_ADMIN),
+                euid: context.euid().ok_or(FsError::OperationNotPermitted)?,
+                in_egroup: &|gid| context.in_egroup(gid),
+            };
+            (hooks.set_iff)(template, flags, &caller).map_err(errno_to_fs)?
+        };
+        put_ifr_name(ifr, &name);
+        let taken = {
+            let mut attached = self.attached.lock();
+            let taken = attached.is_some();
+            if !taken {
+                *attached = Some((id, name));
+            }
+            taken
+        };
+        if taken {
+            // Another thread's TUNSETIFF on this file came first.
+            (hooks.detach)(id);
+            return Err(FsError::AlreadyExists);
+        }
+        Ok(())
+    }
+}
+
+/// `strcpy(ifr->ifr_name, tun->dev->name)`, NUL-padded to `IFNAMSIZ`.
+fn put_ifr_name(ifr: &mut [u8; 40], name: &str) {
+    let len = name.len().min(15);
+    ifr[..16].fill(0);
+    ifr[..len].copy_from_slice(&name.as_bytes()[..len]);
+}
+
+impl Drop for DevTun {
+    /// `tun_chr_close`.
+    fn drop(&mut self) {
+        let attached = self.attached.lock().take();
+        if let (Some((id, _)), Ok(hooks)) = (attached, tun_hooks()) {
+            (hooks.detach)(id);
+        }
+    }
+}
+
+impl core::fmt::Debug for DevTun {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DevTun").finish_non_exhaustive()
+    }
+}
+
+const TUNSETIFF: u32 = 0x4004_54ca;
+const TUNSETPERSIST: u32 = 0x4004_54cb;
+const TUNSETOWNER: u32 = 0x4004_54cc;
+const TUNSETGROUP: u32 = 0x4004_54ce;
+const TUNGETIFF: u32 = 0x8004_54d2;
+
+impl FileOps for DevTun {
+    fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move {
+            let id = self.device()?;
+            (tun_hooks()?.read)(id, buf).map_err(errno_to_fs)
+        })
+    }
+
+    fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move {
+            let id = self.device()?;
+            (tun_hooks()?.write)(id, buf).map_err(errno_to_fs)
+        })
+    }
+
+    /// `tun_chr_open`: a file of its own, in the opener's network namespace.
+    fn open_with(
+        &self,
+        _flags: u32,
+        context: &dyn crate::IoctlContext,
+    ) -> Result<Option<alloc::sync::Arc<dyn FileOps>>, FsError> {
+        Ok(Some(alloc::sync::Arc::new(DevTun::new(context.net_ns()))))
+    }
+
+    fn stat(&self) -> Stat {
+        Stat {
+            size: 0,
+            blocks: 0,
+            mode: Mode {
+                file_type: FileType::Special,
+                perms: 0o666,
+            },
+            mtime_cycles: 0,
+        }
+    }
+
+    fn rdev(&self) -> u64 {
+        crate::devfs::linux_makedev(10, 200)
+    }
+
+    fn ino(&self) -> u64 {
+        0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
+    }
+
+    fn poll_readiness(&self) -> u32 {
+        // POLLIN when a packet is queued, POLLOUT always.
+        let readable = match (self.device(), tun_hooks()) {
+            (Ok(id), Ok(hooks)) => (hooks.readable)(id),
+            _ => false,
+        };
+        if readable {
+            0x1 | 0x4
+        } else {
+            0x4
+        }
+    }
+
+    fn ioctl_user<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        context: &'a dyn crate::IoctlContext,
+    ) -> FsFuture<'a, u64> {
+        Box::pin(async move {
+            match cmd {
+                TUNSETIFF | TUNGETIFF => {
+                    // struct ifreq: char name[16]; short flags; ...
+                    let mut ifr = [0u8; 40];
+                    context.read(arg, &mut ifr)?;
+                    if cmd == TUNGETIFF {
+                        let attached = self.attached.lock().clone();
+                        let (_, name) = attached.ok_or(FsError::BadFileState)?;
+                        put_ifr_name(&mut ifr, &name);
+                    } else {
+                        self.set_iff(&mut ifr, context)?;
+                    }
+                    context.write(arg, &ifr)?;
+                    Ok(0)
+                }
+                TUNSETPERSIST | TUNSETOWNER | TUNSETGROUP => {
+                    // An attached file is all Linux asks for here: attaching
+                    // is what `tun_not_capable` guards.
+                    let id = self.device()?;
+                    let hooks = tun_hooks()?;
+                    match cmd {
+                        TUNSETPERSIST => (hooks.set_persist)(id, arg != 0),
+                        TUNSETOWNER => {
+                            let uid = context.make_kuid(arg as u32);
+                            (hooks.set_owner_group)(
+                                id,
+                                Some(uid.ok_or(FsError::InvalidData)?),
+                                None,
+                            )
+                        }
+                        _ => {
+                            let gid = context.make_kgid(arg as u32);
+                            (hooks.set_owner_group)(
+                                id,
+                                None,
+                                Some(gid.ok_or(FsError::InvalidData)?),
+                            )
+                        }
+                    }
+                    .map_err(errno_to_fs)?;
+                    Ok(0)
+                }
+                _ => Err(FsError::Unsupported),
+            }
+        })
+    }
+}
+
+// ── /dev/vhost-net, /dev/vhost-vsock, /dev/vhost-scsi ───────────────
+//
+// Linux `drivers/vhost/`: open creates a per-open vhost device,
+// ioctls (VHOST_SET_OWNER, SET_MEM_TABLE, SET_VRING_*) configure
+// it. State lives in `narf-drivers-virtio`; frame installs hooks.
+
+/// Hooks frame installs for the vhost chardevs. `kind`: 0=net,
+/// 1=vsock, 2=scsi. `open` returns an opaque handle; `ioctl`
+/// receives the raw argument word plus, for SET_MEM_TABLE, the
+/// region bytes read from userspace.
+#[derive(Debug)]
+pub struct VhostHooks {
+    pub open: fn(u32) -> u64,
+    pub close: fn(u64),
+    pub ioctl: fn(u64, u32, u64, &[u8]) -> Result<u64, i32>,
+}
+
+static VHOST_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<VhostHooks>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Install the vhost hooks (frame, at boot).
+pub fn install_vhost_hooks(hooks: VhostHooks) {
+    *VHOST_HOOKS.lock() = Some(hooks);
+}
+
+/// One open `/dev/vhost-*` file.
+pub struct DevVhost {
+    kind: u32,
+    handle: narf_lib::sync::IrqSafeSpinLock<Option<u64>>,
+}
+
+impl DevVhost {
+    pub fn new(kind: u32) -> Self {
+        Self {
+            kind,
+            handle: narf_lib::sync::IrqSafeSpinLock::new(None),
+        }
+    }
+
+    fn ensure_open(&self) -> Result<u64, FsError> {
+        let mut guard = self.handle.lock();
+        if let Some(handle) = *guard {
+            return Ok(handle);
+        }
+        let hooks = VHOST_HOOKS.lock();
+        let hooks = hooks.as_ref().ok_or(FsError::NoDevice)?;
+        let handle = (hooks.open)(self.kind);
+        *guard = Some(handle);
+        Ok(handle)
+    }
+}
+
+impl core::fmt::Debug for DevVhost {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DevVhost")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for DevVhost {
+    fn drop(&mut self) {
+        if let Some(handle) = *self.handle.lock() {
+            if let Some(hooks) = VHOST_HOOKS.lock().as_ref() {
+                (hooks.close)(handle);
+            }
+        }
+    }
+}
+
+const VHOST_SET_MEM_TABLE: u32 = 0x4008_af05;
+
+impl FileOps for DevVhost {
+    fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move { Err(FsError::Unsupported) })
+    }
+
+    fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move { Err(FsError::Unsupported) })
+    }
+
+    fn stat(&self) -> Stat {
+        Stat {
+            size: 0,
+            blocks: 0,
+            mode: Mode {
+                file_type: FileType::Special,
+                perms: 0o600,
+            },
+            mtime_cycles: 0,
+        }
+    }
+
+    fn rdev(&self) -> u64 {
+        // misc minors: vhost-net 238, vhost-vsock 241, vhost-scsi 242.
+        let minor = match self.kind {
+            1 => 241,
+            2 => 242,
+            _ => 238,
+        };
+        crate::devfs::linux_makedev(10, minor)
+    }
+
+    fn ino(&self) -> u64 {
+        0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
+    }
+
+    fn ioctl_user<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        context: &'a dyn crate::IoctlContext,
+    ) -> FsFuture<'a, u64> {
+        Box::pin(async move {
+            let handle = self.ensure_open()?;
+            // For pointer-argument ioctls, fetch the fixed-size
+            // struct (or the mem table header + regions) and pass
+            // the bytes through; scalar ioctls pass arg directly.
+            let mut bytes = alloc::vec![0u8; 64];
+            let payload: &[u8] = if cmd == VHOST_SET_MEM_TABLE {
+                let mut header = [0u8; 8];
+                context.read(arg, &mut header)?;
+                let nregions = u32::from_ne_bytes(header[..4].try_into().unwrap()) as usize;
+                if nregions > 509 {
+                    return Err(FsError::InvalidData);
+                }
+                bytes.resize(8 + nregions * 32, 0);
+                context.read(arg, &mut bytes)?;
+                &bytes
+            } else if cmd & 0xc000_0000 != 0 {
+                // _IOR/_IOW with size in bits 16..30.
+                let size = ((cmd >> 16) & 0x3fff) as usize;
+                if size > 0 && size <= 64 {
+                    context.read(arg, &mut bytes[..size])?;
+                    &bytes[..size]
+                } else {
+                    &[]
+                }
+            } else {
+                &[]
+            };
+            let result = {
+                let hooks = VHOST_HOOKS.lock();
+                let hooks = hooks.as_ref().ok_or(FsError::NoDevice)?;
+                (hooks.ioctl)(handle, cmd, arg, payload)
+            };
+            match result {
+                Ok(value) => {
+                    // _IOR: write the result struct back when the
+                    // payload buffer was used for output.
+                    if cmd & 0x8000_0000 != 0 && !payload.is_empty() {
+                        let mut out = payload.to_vec();
+                        if out.len() >= 8 {
+                            out[..8].copy_from_slice(&value.to_ne_bytes());
+                        }
+                        context.write(arg, &out)?;
+                    }
+                    Ok(0)
+                }
+                Err(errno) => Err(match errno {
+                    16 => FsError::Busy,
+                    19 => FsError::NoDevice,
+                    95 => FsError::Unsupported,
+                    _ => FsError::InvalidData,
+                }),
             }
         })
     }

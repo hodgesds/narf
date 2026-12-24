@@ -35,6 +35,11 @@ pub(super) async fn readback(
     Ok(())
 }
 
+/// mac80211 `HT_RX_REORDER_BUF_TIMEOUT` (HZ / 10), the reorder release
+/// timer; the ADDBA session timer is the request's TU timeout enforced
+/// in `expire` (audit #2947 P2).
+const REORDER_TIMEOUT_NS: u64 = 100_000_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Request {
     tid: u8,
@@ -60,16 +65,20 @@ pub(super) fn request(b: &[u8], own: [u8; 6], ap: [u8; 6]) -> Option<Request> {
     let seq = u16::from_le_bytes([b[31], b[32]]);
     let tid = ((p >> 2) & 15) as u8;
     let w = p >> 6;
-    // rtw88's maintained RX ABI does not label aggregate membership. Require
-    // the peer's A-MSDU permission, so a whole original is legal either as a
-    // standalone MPDU or within its BA aggregate. Otherwise retain decline.
-    if p & 3 != 3 || tid >= 8 || w > 64 || seq & 15 != 0 {
+    // The A-MSDU bit is not an admission condition (Linux mac80211
+    // agg-rx.c __ieee80211_start_rx_ba_session): an AP requesting BA
+    // without A-MSDU still gets a session, and the response carries
+    // our A-MSDU capability (audit #2947 rtw88 D3). Only the delayed
+    // policy is refused (no IEEE80211_HT_CAP_DELAY_BA). An oversize
+    // window is clamped to the HT maximum 64
+    // (IEEE80211_MAX_AMPDU_BUF_HT), not declined (P1).
+    if p & 2 == 0 || tid >= 8 || seq & 15 != 0 {
         return None;
     }
     Some(Request {
         tid,
         dialog: b[26],
-        window: if w == 0 { 64 } else { w as u8 },
+        window: if w == 0 { 64 } else { w.min(64) as u8 },
         timeout: u16::from_le_bytes([b[29], b[30]]),
         ssn: seq >> 4,
     })
@@ -195,7 +204,7 @@ impl Table {
         }
         let duplicate = prior.is_some_and(|s| s.request == r);
         let mut reorder =
-            Reorder::new(u16::from(r.window), 100_000_000).map_err(|_| Error::State)?;
+            Reorder::new(u16::from(r.window), REORDER_TIMEOUT_NS).map_err(|_| Error::State)?;
         let mut prefix = VecDeque::new();
         prefix
             .try_reserve(usize::from(r.window))
@@ -432,15 +441,19 @@ fn smoke_rtw88_rx_ba_literal_request_bar_delba_bounds() -> narf_kernel_test::Tes
     if request(&req, own, ap).is_none_or(|r| r.window != 64) {
         return TestResult::Fail("ADDBA default zero window");
     }
-    for (at, value) in [
-        (1, 4),
-        (10, 4),
-        (22, 1),
-        (25, 1),
-        (27, 1),
-        (28, 17),
-        (31, 1),
-    ] {
+    // No A-MSDU bit (capab 0x02: immediate only) is admitted (D3), and
+    // an oversize window clamps to 64 instead of declining (P1).
+    req[27] = 2;
+    if request(&req, own, ap).is_none_or(|r| r.window != 64) {
+        return TestResult::Fail("ADDBA without A-MSDU declined");
+    }
+    req[27] = 3;
+    req[28] = 17;
+    if request(&req, own, ap).is_none_or(|r| r.window != 64) {
+        return TestResult::Fail("oversize ADDBA window not clamped");
+    }
+    req[28] = 0;
+    for (at, value) in [(1, 4), (10, 4), (22, 1), (25, 1), (27, 1), (31, 1)] {
         let mut bad = req.clone();
         bad[at] = value;
         if request(&bad, own, ap).is_some() {

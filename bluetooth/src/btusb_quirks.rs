@@ -53,7 +53,8 @@ pub enum Quirk {
     QualcommRome,
     /// Qualcomm WCN6855 and WCN785x USB DFU.
     QualcommWcn6855,
-    /// MediaTek MT7921 / MT7922 — WMT command 0xFC6F.
+    /// MediaTek MT7663 / MT7668 and MT7921 / MT7922 / MT7925 — WMT
+    /// command 0xFC6F.
     MediaTek,
     /// Broadcom patchram (BCM20702, BCM43142, BCM4335, …) — `.hcd`
     /// patch RAM upload.
@@ -114,6 +115,22 @@ pub const QUIRK_TABLE: &[QuirkMatch] = &[
         product: 0x0036,
         quirk: Quirk::Intel,
     }, // BE200
+    // The rest of Linux v6.18 `quirks_table[]`'s BTUSB_INTEL_COMBINED
+    // rows: the TLV parts (0x0025 ThP, 0x0035, 0x0037–0x0039), the
+    // legacy bootloader parts 0x0a2b (SfP / WsP) and 0x0aaa (JfP),
+    // and the legacy ROM parts 0x07dc / 0x0a2a / 0x0aa7 patched from
+    // `.bseq` files. The loader tells the families apart by the Read
+    // Version reply, as Linux does, not by PID.
+    usb_id(0x8087, 0x0025, Quirk::Intel),
+    usb_id(0x8087, 0x0035, Quirk::Intel),
+    usb_id(0x8087, 0x0037, Quirk::Intel),
+    usb_id(0x8087, 0x0038, Quirk::Intel),
+    usb_id(0x8087, 0x0039, Quirk::Intel),
+    usb_id(0x8087, 0x0a2b, Quirk::Intel),
+    usb_id(0x8087, 0x0aaa, Quirk::Intel),
+    usb_id(0x8087, 0x07dc, Quirk::Intel),
+    usb_id(0x8087, 0x0a2a, Quirk::Intel),
+    usb_id(0x8087, 0x0aa7, Quirk::Intel),
     // Realtek RTL8761/RTL8821/RTL8852.
     QuirkMatch {
         vendor: 0x0bda,
@@ -298,6 +315,17 @@ pub const QUIRK_TABLE: &[QuirkMatch] = &[
     usb_id(0x0e8d, 0x0608, Quirk::MediaTek),
     usb_id(0x13d3, 0x3564, Quirk::MediaTek),
     usb_id(0x13d3, 0x3567, Quirk::MediaTek),
+    // Linux v6.18 MT7615E / MT7663 / MT7668 rows (BTUSB_MEDIATEK),
+    // loaded from the legacy mt7663pr2h.bin / mt7668pr2h.bin patches.
+    usb_id(0x13d3, 0x3560, Quirk::MediaTek),
+    usb_id(0x043e, 0x310c, Quirk::MediaTek),
+    usb_id(0x04ca, 0x3801, Quirk::MediaTek),
+    usb_id(0x043e, 0x3109, Quirk::MediaTek),
+    // Linux v6.18 MT7922A / MT7925 OEM rows (BTUSB_MEDIATEK).
+    usb_id(0x13d3, 0x3633, Quirk::MediaTek),
+    usb_id(0x0489, 0xe14e, Quirk::MediaTek),
+    usb_id(0x13d3, 0x3627, Quirk::MediaTek),
+    usb_id(0x2c7c, 0x7009, Quirk::MediaTek),
     usb_id(0x13d3, 0x3576, Quirk::MediaTek),
     usb_id(0x13d3, 0x3578, Quirk::MediaTek),
     usb_id(0x13d3, 0x3583, Quirk::MediaTek),
@@ -420,20 +448,45 @@ pub const BCM_PATCHRAM_VENDORS: &[u16] = &[
 
 /// Devices Linux binds by `USB_DEVICE()` whatever their interface
 /// class, with the family it gives them: BCM20702B0 (Dynex/Insignia)
-/// is patched, and the Broadcom SoftSailing part that reports a
-/// vendor-specific class runs as plain HCI.
+/// is patched; the Broadcom SoftSailing part that reports a
+/// vendor-specific class, the MediaTek MT76x0E and the Apple
+/// MacBook / iMac / Mac mini Broadcom parts run as plain HCI. Linux
+/// lists these rows ahead of its vendor-wide rows, so they win over
+/// [`MEDIATEK_VENDOR`] and [`APPLE_VENDOR`].
 pub const VENDOR_CLASS_DEVICES: &[(u16, u16, Option<Quirk>)] = &[
     (0x19ff, 0x0239, Some(Quirk::Broadcom)),
     (0x0a5c, 0x21e1, None),
+    (0x0e8d, 0x763f, None),
+    (0x05ac, 0x8213, None),
+    (0x05ac, 0x8215, None),
+    (0x05ac, 0x8218, None),
+    (0x05ac, 0x821b, None),
+    (0x05ac, 0x821f, None),
+    (0x05ac, 0x821a, None),
+    (0x05ac, 0x8281, None),
 ];
+
+/// Apple. Linux `btusb_table[]` binds every Apple vendor-class
+/// (0xFF / 0x01 / 0x01) interface as `BTUSB_BCM_APPLE`: a Broadcom
+/// controller whose firmware is already final, so
+/// `btbcm_setup_apple` only resets it and reads informational
+/// version reports. narf runs these as plain HCI.
+pub const APPLE_VENDOR: u16 = 0x05ac;
+
+/// MediaTek. Linux `btusb_table[]`
+/// `USB_VENDOR_AND_INTERFACE_INFO(0x0e8d, 0xe0, 0x01, 0x01)` sends
+/// every MediaTek Bluetooth-class interface to the MediaTek loader,
+/// which identifies the chip from its own register.
+pub const MEDIATEK_VENDOR: u16 = 0x0e8d;
 
 /// Whether btusb takes a vendor-class (0xFF / 0x01 / 0x01)
 /// interface of this device as its HCI interface, as Linux's
-/// `btusb_table` does for [`BCM_PATCHRAM_VENDORS`] and
-/// [`VENDOR_CLASS_DEVICES`]. Every other device must use the
+/// `btusb_table` does for [`BCM_PATCHRAM_VENDORS`], [`APPLE_VENDOR`]
+/// and [`VENDOR_CLASS_DEVICES`]. Every other device must use the
 /// Bluetooth class 0xE0 / 0x01 / 0x01.
 pub fn accepts_vendor_class(vendor: u16, product: u16) -> bool {
     BCM_PATCHRAM_VENDORS.contains(&vendor)
+        || vendor == APPLE_VENDOR
         || VENDOR_CLASS_DEVICES
             .iter()
             .any(|(v, p, _)| *v == vendor && *p == product)
@@ -442,8 +495,8 @@ pub fn accepts_vendor_class(vendor: u16, product: u16) -> bool {
 /// Match a device by its IDs and the class of the HCI interface
 /// btusb bound. A vendor-class interface is Broadcom patchram unless
 /// [`VENDOR_CLASS_DEVICES`] says otherwise (Linux checks the
-/// `USB_DEVICE()` rows before the vendor rows); a Bluetooth-class
-/// interface goes through [`identify`].
+/// `USB_DEVICE()` rows before the vendor rows), and an Apple one is
+/// plain HCI; a Bluetooth-class interface goes through [`identify`].
 pub fn identify_interface(vendor: u16, product: u16, interface_class: u8) -> Option<Quirk> {
     if let Some((_, _, quirk)) = VENDOR_CLASS_DEVICES
         .iter()
@@ -549,7 +602,9 @@ pub const REALTEK_VENDOR: u16 = 0x0bda;
 /// Match the VID:PID of a Bluetooth interface (class 0xE0 / 0x01 /
 /// 0x01, the only interfaces btusb binds) against the quirk table,
 /// then the Linux Realtek rows: the explicit [`REALTEK_USB_IDS`] and
-/// the vendor-wide [`REALTEK_VENDOR`] match.
+/// the vendor-wide [`REALTEK_VENDOR`] match, then the vendor-wide
+/// [`MEDIATEK_VENDOR`] match (except the MT76x0E row Linux lists
+/// first with no quirk).
 #[inline]
 pub fn identify(vendor: u16, product: u16) -> Option<Quirk> {
     if let Some(q) = QUIRK_TABLE
@@ -560,6 +615,13 @@ pub fn identify(vendor: u16, product: u16) -> Option<Quirk> {
     }
     if vendor == REALTEK_VENDOR || REALTEK_USB_IDS.contains(&(vendor, product)) {
         return Some(Quirk::Realtek);
+    }
+    if vendor == MEDIATEK_VENDOR
+        && !VENDOR_CLASS_DEVICES
+            .iter()
+            .any(|(v, p, _)| *v == vendor && *p == product)
+    {
+        return Some(Quirk::MediaTek);
     }
     None
 }
@@ -634,9 +696,12 @@ pub fn firmware_paths(quirk: Quirk) -> Vec<(&'static str, Option<&'static str>)>
             out.push(("rampatch_usb_00190200.bin", Some("nvm_usb_00190200.bin")));
         }
         Quirk::MediaTek => {
-            // BT_RAM_CODE_MT*.bin per btmtk WMT load.
+            // BT_RAM_CODE_MT*.bin per btmtk WMT load, then the
+            // MT7663 / MT7668 legacy patches (`FIRMWARE_MT7663/8`).
             out.push(("BT_RAM_CODE_MT7961_1_2_hdr.bin", None));
             out.push(("BT_RAM_CODE_MT7922_1_1_hdr.bin", None));
+            out.push(("mt7663pr2h.bin", None));
+            out.push(("mt7668pr2h.bin", None));
         }
         Quirk::Broadcom => {
             // `.hcd` patches are named at runtime from the chip and

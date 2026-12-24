@@ -380,32 +380,30 @@ fn smoke_genet_intrl2_mask_and_isr() -> TestResult {
 kernel_test_in!("drivers/net/genet", smoke_genet_intrl2_mask_and_isr);
 
 fn smoke_genet_tx_csum_info() -> TestResult {
-    use narf_net::L4CsumKind;
     // IPv4/TCP, IHL 5: L4 at 14+20=34, checksum field at 34+16=50.
     let mut frame = [0u8; 60];
     frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
     frame[14] = 0x45;
     frame[14 + 9] = 6;
     let want = STATUS_TX_CSUM_LV | (34 << STATUS_TX_CSUM_START_SHIFT) | 50;
-    if tx_csum_info(&frame, L4CsumKind::Tcp) != Some(want) {
+    if tx_csum_info(&frame, CsumKind::Tcp) != Some(want) {
         return TestResult::Fail("IPv4/TCP tx_csum_info encoding wrong");
     }
     // IPv4/UDP: field at 34+6=40, UDP protocol flag set.
     frame[14 + 9] = 17;
     let want = STATUS_TX_CSUM_LV | STATUS_TX_CSUM_PROTO_UDP | (34 << 16) | 40;
-    if tx_csum_info(&frame, L4CsumKind::Udp) != Some(want) {
+    if tx_csum_info(&frame, CsumKind::Udp) != Some(want) {
         return TestResult::Fail("IPv4/UDP tx_csum_info encoding wrong");
     }
-    // Protocol/kind mismatch and SCTP never offload.
-    if tx_csum_info(&frame, L4CsumKind::Tcp).is_some()
-        || tx_csum_info(&frame, L4CsumKind::Sctp).is_some()
-    {
+    // Protocol/kind mismatch never offloads (SCTP is refused at
+    // the call site, which maps only Tcp/Udp into `CsumKind`).
+    if tx_csum_info(&frame, CsumKind::Tcp).is_some() {
         return TestResult::Fail("mismatched checksum kind accepted");
     }
     // A fragment (MF set) is refused even with the right proto.
     frame[14 + 9] = 6;
     frame[14 + 6] = 0x20;
-    if tx_csum_info(&frame, L4CsumKind::Tcp).is_some() {
+    if tx_csum_info(&frame, CsumKind::Tcp).is_some() {
         return TestResult::Fail("fragmented IPv4 checksum offload accepted");
     }
     frame[14 + 6] = 0;
@@ -416,7 +414,7 @@ fn smoke_genet_tx_csum_info() -> TestResult {
     tagged[18] = 0x45;
     tagged[18 + 9] = 6;
     let want = STATUS_TX_CSUM_LV | (38 << 16) | 54;
-    if tx_csum_info(&tagged, L4CsumKind::Tcp) != Some(want) {
+    if tx_csum_info(&tagged, CsumKind::Tcp) != Some(want) {
         return TestResult::Fail("VLAN-tagged tx_csum_info encoding wrong");
     }
     // IPv6/TCP: L4 at 14+40=54, field at 70.
@@ -424,12 +422,12 @@ fn smoke_genet_tx_csum_info() -> TestResult {
     frame6[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
     frame6[14 + 6] = 6;
     let want = STATUS_TX_CSUM_LV | (54 << 16) | 70;
-    if tx_csum_info(&frame6, L4CsumKind::Tcp) != Some(want) {
+    if tx_csum_info(&frame6, CsumKind::Tcp) != Some(want) {
         return TestResult::Fail("IPv6/TCP tx_csum_info encoding wrong");
     }
     // Truncated (checksum field past the frame) and non-IP refuse.
-    if tx_csum_info(&frame6[..60], L4CsumKind::Tcp).is_some()
-        || tx_csum_info(&[0u8; 60], L4CsumKind::Tcp).is_some()
+    if tx_csum_info(&frame6[..60], CsumKind::Tcp).is_some()
+        || tx_csum_info(&[0u8; 60], CsumKind::Tcp).is_some()
     {
         return TestResult::Fail("truncated/non-IP checksum offload accepted");
     }

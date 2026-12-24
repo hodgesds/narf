@@ -13,6 +13,7 @@ fn rule(flags: RegFlags) -> RegRule {
         max_bandwidth_mhz: 80,
         max_power_dbm: 23,
         flags,
+        dfs_cac_ms: 0,
     }
 }
 fn ac(aifsn: u8, ecw_min: u8, ecw_max: u8, txop: u16) -> crate::wmm::Ac {

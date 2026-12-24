@@ -265,17 +265,23 @@ const OFF_NUM_DEVICES: usize = 136;
 const OFF_SECTORSIZE: usize = 144;
 const OFF_NODESIZE: usize = 148;
 pub(crate) const OFF_SYS_CHUNK_ARRAY_SIZE: usize = 160;
+const OFF_CHUNK_ROOT_GENERATION: usize = 164;
 const OFF_COMPAT_RO_FLAGS: usize = 180;
 pub(crate) const OFF_INCOMPAT_FLAGS: usize = 188;
 const OFF_CSUM_TYPE: usize = 196;
 pub(crate) const OFF_ROOT_LEVEL: usize = 198;
 pub(crate) const OFF_CHUNK_ROOT_LEVEL: usize = 199;
+/// `label[BTRFS_LABEL_SIZE]`, NUL-terminated.
+pub(crate) const OFF_LABEL: usize = 299;
+pub(crate) const LABEL_SIZE: usize = 256;
+/// `metadata_uuid`, meaningful with `INCOMPAT_METADATA_UUID`.
+pub(crate) const OFF_METADATA_UUID: usize = 571;
 const OFF_FSID: usize = 32;
 /// Embedded member-specific `struct btrfs_dev_item` in each superblock.
 pub const SUPERBLOCK_DEV_ITEM_OFFSET: usize = 201;
 pub const SUPERBLOCK_DEV_ITEM_SIZE: usize = 98;
 const OFF_DEV_ITEM: usize = SUPERBLOCK_DEV_ITEM_OFFSET;
-const DEV_ITEM_UUID: usize = 66;
+pub(crate) const DEV_ITEM_UUID: usize = 66;
 const DEV_ITEM_FSID: usize = 82;
 
 // Read-only-compatible features (`btrfs_check_features`): a bit outside
@@ -337,6 +343,8 @@ pub struct Superblock {
     pub root: u64,
     /// Logical address of the chunk-tree root node.
     pub chunk_root: u64,
+    /// Transaction that last wrote the chunk-tree root node.
+    pub chunk_root_generation: u64,
     /// Logical address of the log-root tree, or 0 when no fsync log is pending.
     /// A non-zero value means the volume was left with an unreplayed tree-log.
     pub log_root: u64,
@@ -458,6 +466,7 @@ impl Superblock {
             generation: le64(buf, OFF_GENERATION)?,
             root: le64(buf, OFF_ROOT)?,
             chunk_root: le64(buf, OFF_CHUNK_ROOT)?,
+            chunk_root_generation: le64(buf, OFF_CHUNK_ROOT_GENERATION)?,
             log_root: le64(buf, OFF_LOG_ROOT)?,
             log_root_level: *buf.get(OFF_LOG_ROOT_LEVEL).ok_or(FsError::InvalidData)?,
             total_bytes: le64(buf, OFF_TOTAL_BYTES)?,

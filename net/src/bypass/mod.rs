@@ -95,7 +95,6 @@
 //!   `narf_io::alloc_coherent` is the substitute pinned-DMA path.
 //! - sk_msg / SKMSG redirection — Linux's socket-layer redirect
 //!   without going through the NIC.
-//! - XSK in a namespace — NARF doesn't have netns.
 //!
 //! # Linux references
 //!

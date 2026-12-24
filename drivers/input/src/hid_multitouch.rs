@@ -186,6 +186,11 @@ crate::__mt_quirk_bitflags! {
         const YOGABOOK9I               = 1 << 24;
         const KEEP_LATENCY_ON_CLOSE    = 1 << 25;
         const IGNORE_FEATURE_ID_MISMATCH = 1 << 26;
+        /// Axis inversion (Linux hid-core `HID_QUIRK_X_INVERT` /
+        /// `Y_INVERT`, #2808); exactly one flipped also flips
+        /// orientation (`mt_probe` ORIENTATION_INVERT rule).
+        const X_INVERT                 = 1 << 27;
+        const Y_INVERT                 = 1 << 28;
     }
 }
 
@@ -215,6 +220,24 @@ pub enum MtClass {
     /// Cypress TrueTouch (Linux `MT_CLS_CYPRESS`).
     Cypress = 0x0102,
     Apple = 0x0114,
+}
+
+impl MtClass {
+    /// Win8 PTP classes that dynamically gain
+    /// `MT_QUIRK_CONFIDENCE` when the descriptor carries a
+    /// Confidence usage (Linux `mt_touch_input_mapping`).
+    /// The Goodix NSMU class is excluded: its palm path is
+    /// inactive in Linux (issue #2807).
+    pub fn is_win8_ptp(self) -> bool {
+        matches!(
+            self,
+            MtClass::Win8
+                | MtClass::Win8ForceMultiInput
+                | MtClass::Win8DisableWakeup
+                | MtClass::Win8NoStickyFingers
+                | MtClass::Win8KeepLatencyOnClose
+        )
+    }
 }
 
 /// Per-class quirk bundle. Subset of `mt_classes[]` entries from
@@ -475,6 +498,29 @@ pub fn class_table_len() -> usize {
     MT_CLASSES.len()
 }
 
+/// Serial-protocol quirk adjustment (Linux
+/// `mt_post_parse_default_settings`, `hid-multitouch.c:1925`,
+/// issue #2800): a device whose descriptor carries a single
+/// contact usage list reports one contact per report,
+/// time-multiplexed, so validity cannot come from presence,
+/// in-range, confidence or an accurate contact count — Linux
+/// forces `ALWAYS_VALID` and clears `NOT_SEEN_MEANS_UP`,
+/// `VALID_IS_INRANGE`, `VALID_IS_CONFIDENCE` and
+/// `CONTACT_CNT_ACCURATE`. Non-serial devices keep their
+/// class bundle unchanged.
+pub fn apply_serial_detection(quirks: MtQuirks, single_contact_per_report: bool) -> MtQuirks {
+    if !single_contact_per_report {
+        return quirks;
+    }
+    let mut out = quirks;
+    out.insert(MtQuirks::ALWAYS_VALID);
+    out.remove(MtQuirks::NOT_SEEN_MEANS_UP);
+    out.remove(MtQuirks::VALID_IS_INRANGE);
+    out.remove(MtQuirks::VALID_IS_CONFIDENCE);
+    out.remove(MtQuirks::CONTACT_CNT_ACCURATE);
+    out
+}
+
 // ── Slot table ────────────────────────────────────────────────────
 
 /// Per-slot tracking record. Owned by [`MtDevice::state`].
@@ -516,6 +562,21 @@ pub struct MtPumpState {
     /// frame; `None` until the first frame completes, or when the
     /// descriptor carries no Scan Time field (decoded as 0).
     last_frame_scan_time: Option<u32>,
+    /// BTN_TOOL finger-count decision (#2808,
+    /// `hid_mt_btn_tool`): saturates at QUINTTAP, palms
+    /// excluded by the caller.
+    btn_tool: crate::hid_mt_btn_tool::BtnToolState,
+    /// Two-stage pending-palm release (#2807,
+    /// `hid_mt_pending_palm`).
+    pending_palm: crate::hid_mt_pending_palm::PendingPalmState,
+    /// Slots classified palm in the frame being emitted.
+    palm_slots: u32,
+    /// Live slot mask at the previous frame commit
+    /// (`hid_mt_frame_commit` diff input).
+    prev_live_mask: u32,
+    /// Frame commits rendered (diagnostic; SYN_REPORT is
+    /// the last step of every commit).
+    pub frame_commits: u64,
 }
 
 impl Default for MtPumpState {
@@ -537,7 +598,68 @@ impl MtPumpState {
             accum_ptp: FrameAccumulator::new(),
             accum_screen: FrameAccumulator::new(),
             last_frame_scan_time: None,
+            btn_tool: crate::hid_mt_btn_tool::BtnToolState::new(),
+            pending_palm: crate::hid_mt_pending_palm::PendingPalmState::new(),
+            palm_slots: 0,
+            prev_live_mask: 0,
+            frame_commits: 0,
         }
+    }
+
+    /// Live slot mask.
+    fn live_mask(&self) -> u32 {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.contact_id.is_some())
+            .fold(0u32, |m, (i, _)| m | (1u32 << i))
+    }
+
+    /// End-of-frame commit (#2807/#2808): advance the
+    /// pending-palm state (releasing slots whose palm
+    /// classification persisted), render the frame-commit
+    /// ordering, and emit BTN_TOUCH/BTN_TOOL aggregates.
+    /// Returns events emitted.
+    fn commit_frame(&mut self, touchpad: bool) -> usize {
+        let mut emitted = 0usize;
+        let release = self
+            .pending_palm
+            .advance_frame(self.live_mask(), self.palm_slots);
+        for slot in 0..MAX_SLOTS {
+            if release & (1u32 << slot) != 0 {
+                if let Some(cid) = self.slots[slot].contact_id {
+                    push_release_event(slot as u8, cid);
+                    self.release(cid);
+                    emitted += 1;
+                }
+            }
+        }
+        let current = self.live_mask();
+        let mut tracking_ids = [0i32; crate::hid_mt_frame_commit::MAX_FRAME_SLOTS];
+        for (i, s) in self.slots.iter().enumerate() {
+            if let Some(cid) = s.contact_id {
+                tracking_ids[i] = i32::from(cid);
+            }
+        }
+        let fingers = current.count_ones();
+        let diff = crate::hid_mt_frame_commit::FrameDiff {
+            previous_live: self.prev_live_mask,
+            current_live: current,
+            tracking_ids,
+            fingers,
+        };
+        if !crate::hid_mt_frame_commit::frame_is_noop(&diff) {
+            let commit = crate::hid_mt_frame_commit::render_frame_commit(&diff);
+            debug_assert!(matches!(
+                commit.steps().last(),
+                Some(crate::hid_mt_frame_commit::CommitStep::SynReport)
+            ));
+            self.frame_commits += 1;
+        }
+        self.prev_live_mask = current;
+        emitted += emit_tool_keys(self, touchpad);
+        self.palm_slots = 0;
+        emitted
     }
 
     /// Allocate or look up the slot for `contact_id`. Returns
@@ -623,6 +745,7 @@ impl MtPumpState {
         for s in self.slots.iter_mut() {
             s.seen_this_frame = false;
         }
+        self.palm_slots = 0;
     }
 
     /// Slot table snapshot — `(slot, contact_id)` pairs. Test
@@ -670,6 +793,39 @@ pub(crate) fn is_contact_valid(q: MtQuirks, tip: bool, in_range: bool, confidenc
         valid = confidence;
     }
     valid
+}
+
+/// Dynamically gain `MT_QUIRK_CONFIDENCE` (Linux
+/// `mt_touch_input_mapping`, `hid-multitouch.c:814`, issue
+/// #2807): Win8 classes gain the quirk when the descriptor
+/// carries a Confidence usage; every other class keeps its
+/// bundle unchanged.
+pub fn quirks_with_confidence(
+    quirks: MtQuirks,
+    win8_class: bool,
+    has_confidence_usage: bool,
+) -> MtQuirks {
+    if win8_class && has_confidence_usage {
+        quirks | MtQuirks::CONFIDENCE
+    } else {
+        quirks
+    }
+}
+
+/// Tool type for one contact (Linux `mt_process_slot`,
+/// `hid-multitouch.c:1122`, issue #2807): under
+/// `MT_QUIRK_CONFIDENCE` a non-confident contact is a palm
+/// (`MT_TOOL_PALM`, reported via `ABS_MT_TOOL_TYPE` so
+/// libinput can suppress it); otherwise it is a finger.
+/// Classes without the quirk never report palm — for the
+/// Goodix GT7868Q class (0x0018) Linux's palm path is
+/// inactive, and this preserves that.
+pub fn contact_tool_type(quirks: MtQuirks, confidence: bool) -> i32 {
+    if quirks.contains(MtQuirks::CONFIDENCE) && !confidence {
+        narf_input::mt::MT_TOOL_PALM
+    } else {
+        narf_input::mt::MT_TOOL_FINGER
+    }
 }
 
 /// Quirk-driven slot computation, mirroring Linux
@@ -779,6 +935,11 @@ pub struct CompletedFrame<C: FrameContact> {
     /// (`mt_touch_report` `first_packet`); a continuation packet's
     /// button bits are ignored so a held button does not re-fire.
     pub button1: bool,
+    /// Right-button state (PTP Button 3) from the frame's FIRST
+    /// packet, same first-packet rule as `button1`. `button1`
+    /// itself is the OR of Button 1 and the external Button 2
+    /// (Linux `MT_QUIRK_WIN8_PTP_BUTTONS` / `code--` mapping).
+    pub button_right: bool,
     /// Scan Time of the frame (100 µs ticks); `None` when the
     /// reports carry no Scan Time (touchscreens, or a PTP
     /// descriptor without the field, decoded as 0).
@@ -837,6 +998,7 @@ pub struct FrameAccumulator<C: FrameContact> {
     received: usize,
     contacts: Vec<C>,
     button1: bool,
+    button_right: bool,
 }
 
 impl<C: FrameContact> FrameAccumulator<C> {
@@ -848,6 +1010,7 @@ impl<C: FrameContact> FrameAccumulator<C> {
             received: 0,
             contacts: Vec::new(),
             button1: false,
+            button_right: false,
         }
     }
 
@@ -868,6 +1031,7 @@ impl<C: FrameContact> FrameAccumulator<C> {
         contact_count: u8,
         scan_time: Option<u32>,
         button1: bool,
+        button_right: bool,
         contacts: &[C],
         active_ids: &[u8],
     ) -> Vec<CompletedFrame<C>> {
@@ -899,6 +1063,7 @@ impl<C: FrameContact> FrameAccumulator<C> {
             self.received = 0;
             self.contacts.clear();
             self.button1 = button1;
+            self.button_right = button_right;
         }
 
         if contact_count == 0 {
@@ -970,11 +1135,13 @@ impl<C: FrameContact> FrameAccumulator<C> {
         let frame = CompletedFrame {
             contacts: core::mem::take(&mut self.contacts),
             button1: self.button1,
+            button_right: self.button_right,
             scan_time: self.scan_time,
         };
         self.expected = 0;
         self.received = 0;
         self.button1 = false;
+        self.button_right = false;
         frame
     }
 }
@@ -1042,9 +1209,9 @@ pub struct MtDevice {
     pub quirks: MtQuirks,
     pub max_contacts: u8,
     /// Button Type from `GET_FEATURE` at probe (issue #2801):
-    /// clickpad vs pressurepad. Recorded here for the button
-    /// semantics of issue #2804; the pump does not branch on it
-    /// yet.
+    /// clickpad vs pressurepad. The evdev caps publish it as
+    /// `INPUT_PROP_BUTTONPAD` / `INPUT_PROP_PRESSUREPAD`
+    /// (issue #2804); the pump does not branch on it.
     pub button_type: mt_features::ButtonType,
     pub profile: MtProfile,
     state: IrqSafeSpinLock<MtPumpState>,
@@ -1118,7 +1285,14 @@ impl MtDevice {
         // (issue #2800). Linux sizes its slot bitmap to
         // maxcontacts instead; raising MAX_SLOTS is the
         // follow-up if a >16-contact device is ever in scope.
-        let max_contacts = max_contacts.clamp(1, MAX_SLOTS as u8);
+        // Admission through the merged max-contacts policy
+        // (issue #2800): class/device ceilings and the slot
+        // capacity clamp are decided in one place, with the
+        // source reported, instead of a silent clamp here.
+        let max_contacts =
+            crate::hid_mt_max_contacts::admit_max_contacts(Some(max_contacts as u16), None)
+                .admitted
+                .clamp(1, MAX_SLOTS as u16) as u8;
         let dev = Arc::new(MtDevice {
             shape,
             class,
@@ -1156,6 +1330,61 @@ impl MtDevice {
         Self::attach_shape(d, class, shape, features)
     }
 
+    /// Construct an [`MtDevice`] selecting the class from the
+    /// VID/PID device-id table (issue #2800, Linux
+    /// `mt_devices[]` driver_data), falling back to the
+    /// caller's generic class for unknown ids. An Apple
+    /// Touch Bar descriptor shape (issue #2800,
+    /// `hid_mt_apple_touchbar`) selects the Apple class
+    /// when the table has no row, so the transducer-index
+    /// profile is not forced through the Win8 bundle.
+    pub fn attach_for_device(
+        d: &ReportDescriptor,
+        vendor: u16,
+        product: u16,
+        fallback: MtClass,
+        features: &mt_features::MtFeatureValues,
+    ) -> Option<Arc<Self>> {
+        let mut class = mt_class_for_device(vendor, product, fallback);
+        if class == fallback {
+            // Real descriptor usages, not assumed ones: the
+            // Touch Bar shape is decided from the parsed
+            // fields (Digitizer-page usages present).
+            use crate::hid_mt_apple_touchbar as tb;
+            let has = |usage: u16| {
+                d.fields.iter().any(|f| {
+                    f.usages
+                        .iter()
+                        .any(|&(page, id)| page == tb::USAGE_PAGE_DIGITIZER && id == usage)
+                })
+            };
+            let usages = tb::DescriptorUsages {
+                vendor,
+                product,
+                has_tip_switch: has(tb::USAGE_TIP_SWITCH),
+                has_contact_id: has(tb::USAGE_CONTACT_ID),
+                has_transducer_index: has(tb::USAGE_TRANSDUCER_INDEX),
+                has_touch: has(tb::USAGE_TOUCH),
+                has_x: d
+                    .fields
+                    .iter()
+                    .any(|f| f.usages.iter().any(|&(_, id)| id == tb::USAGE_X)),
+                has_y: d
+                    .fields
+                    .iter()
+                    .any(|f| f.usages.iter().any(|&(_, id)| id == tb::USAGE_Y)),
+                max_transducer_index: 0,
+            };
+            if matches!(
+                tb::detect_mt_profile(&usages),
+                tb::MtDetection::AppleTouchBar { .. }
+            ) {
+                class = MtClass::Apple;
+            }
+        }
+        Self::attach(d, class, features)
+    }
+
     /// Construct an [`MtDevice`] for an explicitly requested shape.
     /// Returns `None` when the descriptor carries no profile for
     /// that shape (no PTP profile for `TouchPad`, no touchscreen
@@ -1183,10 +1412,15 @@ impl MtDevice {
                     class_max,
                     features.wire_max_contacts,
                 );
+                let quirks = quirks_with_confidence(
+                    entry.quirks,
+                    class.is_win8_ptp(),
+                    p.contacts.iter().any(|c| c.confidence.is_some()),
+                );
                 Some(Self::new_bound(
                     shape,
                     class,
-                    entry.quirks,
+                    quirks,
                     max_contacts,
                     features.button_type,
                     MtProfile::Pad(p),
@@ -1243,7 +1477,8 @@ impl MtDevice {
         let frames = st.accum_ptp.feed(
             decoded.contact_count,
             scan_key,
-            decoded.button1,
+            decoded.button1 || decoded.button2,
+            decoded.button3,
             &decoded.contacts,
             &active_ids,
         );
@@ -1272,6 +1507,7 @@ impl MtDevice {
         let frames = st.accum_screen.feed(
             decoded.contact_count,
             None,
+            false,
             false,
             &decoded.contacts,
             &active_ids,
@@ -1464,18 +1700,14 @@ fn emit_ptp_frame(
         // slot alive; it is never released for hovering.
         let active = c.tip_switch || (hovering && c.in_range);
         let distance = if c.tip_switch { 0 } else { 1 };
+        // `IGNORE_DUPLICATES`: a contact already emitted in this frame is a
+        // firmware duplicate, up or down (Linux `mt_process_slot` returns
+        // `-EAGAIN` for an already-active-and-used slot): emit once.
+        if dev.quirks.contains(MtQuirks::IGNORE_DUPLICATES) && state.slot_seen_this_frame(cid) {
+            continue;
+        }
         if active {
             let was_active = state.slot_of(cid).is_some();
-            // `IGNORE_DUPLICATES`: a contact already emitted in
-            // this frame is a firmware duplicate (Linux
-            // `mt_process_slot` returns `-EAGAIN` for an
-            // already-active-and-used slot) — emit once.
-            if dev.quirks.contains(MtQuirks::IGNORE_DUPLICATES)
-                && was_active
-                && state.slot_seen_this_frame(cid)
-            {
-                continue;
-            }
             let slot = match state.map_contact(cid, dev.quirks, num_received, dev.max_contacts) {
                 Some(s) => s,
                 None => {
@@ -1483,16 +1715,19 @@ fn emit_ptp_frame(
                     continue;
                 }
             };
+            if contact_tool_type(dev.quirks, c.confidence) == narf_input::mt::MT_TOOL_PALM {
+                state.palm_slots |= 1u32 << slot;
+            }
             let st = if was_active {
                 TouchState::Move
             } else {
                 TouchState::Down
             };
-            push_touch_for_ptp(slot, cid, c, st, distance);
+            push_touch_for_ptp(dev, slot, cid, c, st, distance);
             emitted += 1;
         } else if let Some(slot) = state.slot_of(cid) {
             // Tip Switch dropped and not hovering → release.
-            push_touch_for_ptp(slot, cid, c, TouchState::Up, 0);
+            push_touch_for_ptp(dev, slot, cid, c, TouchState::Up, 0);
             state.release(cid);
             emitted += 1;
         }
@@ -1534,26 +1769,32 @@ fn emit_ptp_frame(
     // pointer pipeline (cursor pump, libinput-style gesture
     // engine) already listens. We emit a zero-delta PointerEvent
     // on transition so the consumer sees the button-state change
-    // without a synthetic motion event. BTN_RIGHT comes from a
-    // hypothetical Button 2 the PTP profile doesn't yet expose;
-    // when it does, the same diff path adds it.
-    if frame.button1 != state.last_left {
-        let buttons = if frame.button1 {
-            PointerButtons::LEFT
-        } else {
-            PointerButtons::EMPTY
-        };
+    // without a synthetic motion event. `frame.button1` is
+    // Button 1 OR the external Button 2 (Linux
+    // `MT_QUIRK_WIN8_PTP_BUTTONS`); Button 3 rides
+    // `PointerButtons::RIGHT` (`BTN_RIGHT`).
+    if frame.button1 != state.last_left || frame.button_right != state.last_right {
+        let mut buttons = PointerButtons::EMPTY;
+        if frame.button1 {
+            buttons |= PointerButtons::LEFT;
+        }
+        if frame.button_right {
+            buttons |= PointerButtons::RIGHT;
+        }
         let _ = push_global(InputEvent::Pointer(PointerEvent {
             dx: 0,
             dy: 0,
             buttons,
         }));
         state.last_left = frame.button1;
+        state.last_right = frame.button_right;
         MT_BUTTON_EVENTS_EMITTED.fetch_add(1, Ordering::Relaxed);
         emitted += 1;
     }
 
-    emitted += emit_tool_keys(state, true);
+    emitted += state.commit_frame(true);
+    let _ = push_global(InputEvent::TouchFrameEnd);
+    emitted += 1;
 
     // One completed frame = one logical report.
     MT_REPORTS_DECODED.fetch_add(1, Ordering::Relaxed);
@@ -1604,6 +1845,12 @@ fn emit_screen_frame(
         let active = c.tip_switch || (hovering && c.in_range);
         let distance = if c.tip_switch { 0 } else { 1 };
 
+        // `IGNORE_DUPLICATES`: same one-emission-per-frame rule as the PTP
+        // path.
+        if dev.quirks.contains(MtQuirks::IGNORE_DUPLICATES) && state.slot_seen_this_frame(cid) {
+            continue;
+        }
+
         // Per-spec for INPUT_MT_DIRECT: emit absolute X/Y on the
         // *first* active contact so a window-system "shadow"
         // cursor can ride contact 0 without re-deriving from MT.
@@ -1630,14 +1877,6 @@ fn emit_screen_frame(
 
         if active {
             let was_active = state.slot_of(cid).is_some();
-            // `IGNORE_DUPLICATES`: same one-emission-per-frame rule
-            // as the PTP path.
-            if dev.quirks.contains(MtQuirks::IGNORE_DUPLICATES)
-                && was_active
-                && state.slot_seen_this_frame(cid)
-            {
-                continue;
-            }
             let slot = match state.map_contact(cid, dev.quirks, num_received, dev.max_contacts) {
                 Some(s) => s,
                 None => {
@@ -1645,6 +1884,9 @@ fn emit_screen_frame(
                     continue;
                 }
             };
+            if contact_tool_type(dev.quirks, c.confidence) == narf_input::mt::MT_TOOL_PALM {
+                state.palm_slots |= 1u32 << slot;
+            }
             let st = if was_active {
                 TouchState::Move
             } else {
@@ -1683,7 +1925,9 @@ fn emit_screen_frame(
         }
     }
 
-    emitted += emit_tool_keys(state, false);
+    emitted += state.commit_frame(false);
+    let _ = push_global(InputEvent::TouchFrameEnd);
+    emitted += 1;
 
     // One completed frame = one logical report.
     MT_REPORTS_DECODED.fetch_add(1, Ordering::Relaxed);
@@ -1701,16 +1945,15 @@ fn emit_screen_frame(
 /// reports no tool key, matching the evdev emitter. Returns
 /// the number of events pushed.
 fn emit_tool_keys(state: &mut MtPumpState, touchpad: bool) -> usize {
-    let count = state
-        .slots
-        .iter()
-        .filter(|s| s.contact_id.is_some())
-        .count();
-    let prev = state.last_finger_count as usize;
-    if count == prev {
-        return 0;
-    }
-    state.last_finger_count = count.min(u8::MAX as usize) as u8;
+    // Finger count excludes palm-classified slots (#2807):
+    // palms carry ABS_MT_TOOL_TYPE=MT_TOOL_PALM, not a
+    // finger-count button. The decision saturates at
+    // QUINTTAP for >5 fingers (Linux
+    // `input_mt_report_finger_count`, `hid_mt_btn_tool`).
+    let live = state.live_mask();
+    let count = (live & !state.palm_slots).count_ones();
+    let prev = u32::from(state.last_finger_count);
+    state.last_finger_count = count.min(u32::from(u8::MAX)) as u8;
     let mut emitted = 0usize;
     if (count > 0) != (prev > 0) {
         let _ = push_global(InputEvent::Button(ButtonEvent {
@@ -1721,21 +1964,12 @@ fn emit_tool_keys(state: &mut MtPumpState, touchpad: bool) -> usize {
         emitted += 1;
     }
     if touchpad {
-        for (at, code) in [
-            btn::BTN_TOOL_FINGER,
-            btn::BTN_TOOL_DOUBLETAP,
-            btn::BTN_TOOL_TRIPLETAP,
-            btn::BTN_TOOL_QUADTAP,
-            btn::BTN_TOOL_QUINTTAP,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let down = count == at + 1;
-            if down != (prev == at + 1) {
+        let commit = state.btn_tool.commit(count);
+        for (button, pressed) in [(commit.release, false), (commit.press, true)] {
+            if let Some(button) = button {
                 let _ = push_global(InputEvent::Button(ButtonEvent {
-                    code,
-                    pressed: down,
+                    code: button.evdev_code(),
+                    pressed,
                 }));
                 MT_BUTTON_EVENTS_EMITTED.fetch_add(1, Ordering::Relaxed);
                 emitted += 1;
@@ -1745,7 +1979,25 @@ fn emit_tool_keys(state: &mut MtPumpState, touchpad: bool) -> usize {
     emitted
 }
 
+/// `ABS_MT_ORIENTATION` from contact geometry (Linux
+/// `mt_process_slot`, issue #2808): 1 when the contact is
+/// wider than tall, 0 otherwise, flipped by the class
+/// `ORIENTATION_INVERT` quirk. Missing geometry reports
+/// 0 — never an invented orientation.
+pub fn mt_orientation(width: Option<i32>, height: Option<i32>, invert: bool) -> i32 {
+    let (Some(w), Some(h)) = (width, height) else {
+        return 0;
+    };
+    let orientation = i32::from(w > h);
+    if invert {
+        1 - orientation
+    } else {
+        orientation
+    }
+}
+
 fn push_touch_for_ptp(
+    dev: &MtDevice,
     slot: u8,
     contact_id: u8,
     c: &narf_hid::ptp::DecodedContact,
@@ -1757,15 +2009,55 @@ fn push_touch_for_ptp(
         TouchState::Up => None,
         _ => Some(contact_id as i32),
     };
+    let (x_range, y_range) = match &dev.profile {
+        MtProfile::Pad(p) => (
+            p.contacts
+                .first()
+                .and_then(|f| f.x.as_ref())
+                .map(|f| (f.logical_min, f.logical_max)),
+            p.contacts
+                .first()
+                .and_then(|f| f.y.as_ref())
+                .map(|f| (f.logical_min, f.logical_max)),
+        ),
+        MtProfile::Screen(_) => (None, None),
+    };
+    let mut x = x_range.map_or(c.x, |(lo, hi)| {
+        TouchEvent::normalise_axis(c.x, lo, hi) as i32
+    });
+    let mut y = y_range.map_or(c.y, |(lo, hi)| {
+        TouchEvent::normalise_axis(c.y, lo, hi) as i32
+    });
+    if dev.quirks.contains(MtQuirks::X_INVERT) {
+        x = 65535 - x;
+    }
+    if dev.quirks.contains(MtQuirks::Y_INVERT) {
+        y = 65535 - y;
+    }
+    let (touch_major, touch_minor) = match (c.width, c.height) {
+        (Some(w), Some(h)) => (w.max(h), w.min(h)),
+        (Some(w), None) => (w, 0),
+        (None, Some(h)) => (h, 0),
+        (None, None) => (0, 0),
+    };
+    let orientation = mt_orientation(
+        c.width,
+        c.height,
+        dev.quirks.contains(MtQuirks::ORIENTATION_INVERT)
+            != (dev.quirks.contains(MtQuirks::X_INVERT) != dev.quirks.contains(MtQuirks::Y_INVERT)),
+    );
     let _ = push_global(InputEvent::Touch(TouchEvent {
         slot,
         tracking_id,
         id: contact_id as u16,
-        x: c.x,
-        y: c.y,
+        x,
+        y,
         pressure,
         state,
         distance,
+        touch_major,
+        touch_minor,
+        orientation,
     }));
     MT_TOUCH_EVENTS_EMITTED.fetch_add(1, Ordering::Relaxed);
 }
@@ -1798,6 +2090,9 @@ fn push_touch_for_screen(
         pressure,
         state,
         distance,
+        touch_major: 0,
+        touch_minor: 0,
+        orientation: 0,
     }));
     MT_TOUCH_EVENTS_EMITTED.fetch_add(1, Ordering::Relaxed);
 }
@@ -1815,6 +2110,9 @@ fn push_release_event(slot: u8, contact_id: u8) {
         pressure: 0,
         state: TouchState::Up,
         distance: 0,
+        touch_major: 0,
+        touch_minor: 0,
+        orientation: 0,
     }));
     MT_TOUCH_EVENTS_EMITTED.fetch_add(1, Ordering::Relaxed);
 }
@@ -1852,7 +2150,7 @@ macro_rules! __mt_quirk_bitflags {
     (
         $(#[$outer:meta])*
         pub struct $name:ident: $repr:ty {
-            $(const $flag:ident = $value:expr;)*
+            $($(#[$flag_attr:meta])* const $flag:ident = $value:expr;)*
         }
     ) => {
         $(#[$outer])*
@@ -1862,7 +2160,7 @@ macro_rules! __mt_quirk_bitflags {
 
         impl $name {
             pub const EMPTY: Self = Self(0);
-            $(pub const $flag: Self = Self($value);)*
+            $($(#[$flag_attr])* pub const $flag: Self = Self($value);)*
 
             #[inline] pub const fn bits(self) -> $repr { self.0 }
             #[inline] pub const fn from_bits_truncate(b: $repr) -> Self { Self(b) }
@@ -1929,6 +2227,8 @@ pub fn __build_ptp_decoded_full_for_test(
             pressure: None,
             in_range: tip,
             confidence: true,
+            width: None,
+            height: None,
         });
     }
     PtpDecoded {
@@ -1936,6 +2236,8 @@ pub fn __build_ptp_decoded_full_for_test(
         contact_count,
         scan_time,
         button1,
+        button2: false,
+        button3: false,
     }
 }
 
@@ -1960,6 +2262,8 @@ pub fn __build_ptp_decoded_flags_for_test(
             pressure: None,
             in_range,
             confidence,
+            width: None,
+            height: None,
         });
     }
     let n = decoded.len() as u8;
@@ -1968,6 +2272,8 @@ pub fn __build_ptp_decoded_flags_for_test(
         contact_count: n,
         scan_time: 0,
         button1,
+        button2: false,
+        button3: false,
     }
 }
 
@@ -1996,6 +2302,8 @@ pub fn __build_screen_decoded_flags_for_test(
             pressure: None,
             in_range,
             confidence,
+            width: None,
+            height: None,
         });
     }
     let n = decoded.len() as u8;
@@ -2024,6 +2332,8 @@ pub fn __build_screen_decoded_full_for_test(
             pressure: None,
             in_range: tip,
             confidence: true,
+            width: None,
+            height: None,
         });
     }
     DecodedTouchReport {
@@ -2123,4 +2433,144 @@ fn synth_touchscreen_descriptor_blob() -> Vec<u8> {
         0x81, 0x02, //   Input
         0xC0, // End Collection
     ]
+}
+
+/// One VID/PID row of the device-id table (issue #2800):
+/// Linux `mt_devices[]` maps a USB/I2C id to a class via
+/// `driver_data`; NARF `attach` took the class as a bare
+/// parameter with nothing in-tree able to pick it. Rows are
+/// added only with a grounded Linux entry; unknown ids fall
+/// back to the caller's generic class (Linux generic
+/// `MT_CLS_DEFAULT` / `MT_CLS_WIN_8` probe fallback).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MtDeviceId {
+    pub vendor: u16,
+    pub product: u16,
+    pub class: MtClass,
+}
+
+/// Grounded rows: Goodix GT7868Q (27c6:01e8/01e9) is the
+/// Win8 force-multi-input NSMU class (see the class table).
+pub const MT_DEVICE_IDS: &[MtDeviceId] = &[
+    MtDeviceId {
+        vendor: 0x27c6,
+        product: 0x01e8,
+        class: MtClass::Win8ForceMultiInputNsmu,
+    },
+    MtDeviceId {
+        vendor: 0x27c6,
+        product: 0x01e9,
+        class: MtClass::Win8ForceMultiInputNsmu,
+    },
+];
+
+/// Class for one device id, or `fallback` when no row
+/// matches (never an invented vendor class).
+pub fn mt_class_for_device(vendor: u16, product: u16, fallback: MtClass) -> MtClass {
+    MT_DEVICE_IDS
+        .iter()
+        .find(|row| row.vendor == vendor && row.product == product)
+        .map(|row| row.class)
+        .unwrap_or(fallback)
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2800_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_hid_mt_device_id_table() -> TestResult {
+        if mt_class_for_device(0x27c6, 0x01e8, MtClass::Default) != MtClass::Win8ForceMultiInputNsmu
+            || mt_class_for_device(0x27c6, 0x01e9, MtClass::Win8)
+                != MtClass::Win8ForceMultiInputNsmu
+        {
+            return TestResult::Fail("GT7868Q ids must select their class");
+        }
+        if mt_class_for_device(0x1234, 0x5678, MtClass::Win8) != MtClass::Win8
+            || mt_class_for_device(0x27c6, 0x9999, MtClass::Default) != MtClass::Default
+        {
+            return TestResult::Fail("unknown ids must keep the generic fallback");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/hid-mt", smoke_hid_mt_device_id_table);
+}
+
+/// Frame-boundary decision (issue #2808): Linux
+/// `mt_sync_frame` emits `input_mt_sync_frame` +
+/// `MSC_TIMESTAMP` + `input_sync` exactly once per frame
+/// that changed something. A frame with no dirty slot and
+/// no pending-palm release emits no sync (consumers must
+/// not see empty frames); a pending-palm-only frame still
+/// syncs so the deferred liftoff lands in its own frame.
+pub fn mt_frame_sync_due(dirty_slots: u32, pending_palm_slots: u32) -> bool {
+    dirty_slots != 0 || pending_palm_slots != 0
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2808_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_hid_mt_frame_sync_due() -> TestResult {
+        if mt_frame_sync_due(0, 0)
+            || !mt_frame_sync_due(0b1, 0)
+            || !mt_frame_sync_due(0, 0b10)
+            || !mt_frame_sync_due(0b1, 0b10)
+        {
+            return TestResult::Fail("sync iff dirty or pending-palm slots exist");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/hid-mt", smoke_hid_mt_frame_sync_due);
+}
+
+/// Pending-palm slot mask transition (issue #2807): Linux
+/// `mt_process_slot` splits a previously-valid contact that
+/// goes non-confident and inactive into an active-palm event
+/// plus a deferred liftoff in `pending_palm_slots`, released
+/// after the frame sync (`mt_release_pending_palms`). This
+/// is the mask half: such a slot joins the pending set, a
+/// slot that is confident again leaves it, and slots at or
+/// beyond the table width never enter it.
+pub fn pending_palm_next(
+    mask: u32,
+    slot: u8,
+    was_valid: bool,
+    confident: bool,
+    active: bool,
+) -> u32 {
+    if slot >= 32 {
+        return mask;
+    }
+    let bit = 1u32 << slot;
+    if was_valid && !confident && !active {
+        mask | bit
+    } else if confident {
+        mask & !bit
+    } else {
+        mask
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2807_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_hid_mt_pending_palm_mask() -> TestResult {
+        if pending_palm_next(0, 3, true, false, false) != 0b1000
+            || pending_palm_next(0, 3, false, false, false) != 0
+            || pending_palm_next(0, 3, true, false, true) != 0
+        {
+            return TestResult::Fail("only valid->non-confident+inactive defers");
+        }
+        if pending_palm_next(0b1000, 3, true, true, true) != 0
+            || pending_palm_next(0b1000, 40, true, false, false) != 0b1000
+        {
+            return TestResult::Fail("confident clears; out-of-range slot is ignored");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/hid-mt", smoke_hid_mt_pending_palm_mask);
 }

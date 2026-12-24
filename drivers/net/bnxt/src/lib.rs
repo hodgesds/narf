@@ -43,6 +43,7 @@ narf_driver! {
         author: "narf",
         description: "Broadcom NetXtreme-C/E NIC",
         target_domain: "net",
+        required_caps: "BusDevice:Write",
     },
     register: do_register => i32,
 }

@@ -51,6 +51,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -62,7 +63,10 @@ use narf_time::hrtimer::{self, ClockId, HrTimer, HrtimerMode, HrtimerRestart};
 
 use crate::devfs_rtc::{rtc_time_from_unix, RtcTime, RTC_TIME_LEN};
 pub use crate::devfs_rtc::{RTC_RD_TIME, RTC_SET_TIME, RTC_UIE_OFF, RTC_UIE_ON};
-use crate::sysfs::{kobject_add_writable_attr, kobject_remove_attr, Kobject};
+use crate::sysfs::{
+    class_device_register, class_device_unregister, class_register, kobject_add_attr,
+    kobject_add_writable_attr, kobject_remove_attr, Kobject,
+};
 use crate::{FileOps, FsError, FsFuture, IoctlContext, Stat, POLL_IN, POLL_RDNORM};
 
 // ── uapi/linux/rtc.h ───────────────────────────────────────────────────
@@ -588,6 +592,190 @@ pub fn unregister_hardware() {
     }
 }
 
+// ── Secondary RTCs (rtc1, rtc2, …) ─────────────────────────────────
+//
+// #4115 slice 2a: a second RTC (a Pi HAT DS1307-family chip over
+// I2C is the forcing case) has somewhere to register. rtc0 stays
+// the wall-clock/hctosys RTC exactly as before; secondary devices
+// allocate the lowest free id from 1 (Linux rtc_device_register
+// ida allocation, reused after unregister), and their time is
+// reachable by id and published at /sys/class/rtc/rtc<N> (slice
+// 2b). The /dev/rtc<N> node and the I2C-client bind are the next
+// slices; a registered secondary is never silently folded into
+// rtc0, and hctosys stays rtc0's alone.
+
+/// Registered secondary RTCs by allocated id (>= 1).
+static SECONDARY: IrqSafeSpinLock<Vec<(u32, Arc<dyn RtcHardware>)>> =
+    IrqSafeSpinLock::new(Vec::new());
+
+/// The class name of RTC `id` (rtc0, rtc1, …). Pure.
+pub fn rtc_name(id: u32) -> String {
+    format!("rtc{id}")
+}
+
+/// Register a secondary RTC, allocating the lowest free id
+/// from 1. Returns the id.
+pub fn register_secondary_hardware(hw: Arc<dyn RtcHardware>) -> u32 {
+    let id = {
+        let mut secondary = SECONDARY.lock();
+        let mut id = 1u32;
+        while secondary.iter().any(|(existing, _)| *existing == id) {
+            id += 1;
+        }
+        secondary.push((id, Arc::clone(&hw)));
+        secondary.sort_by_key(|(existing, _)| *existing);
+        id
+    };
+    publish_secondary_sysfs(id, &hw);
+    id
+}
+
+/// Publish `/sys/class/rtc/rtc<id>` for a secondary RTC: `name`
+/// (`<driver> <device>`), `dev` (254:<id>, Linux RTC major with
+/// the class id as minor), `hctosys` (always 0 — only rtc0 sets
+/// the system clock) and `since_epoch` from the hardware clock
+/// (empty when the driver has no read_time op, never rtc0's time
+/// by fallback).
+fn publish_secondary_sysfs(id: u32, hw: &Arc<dyn RtcHardware>) {
+    let class = class_register("rtc");
+    let node = class_device_register(class, &rtc_name(id));
+    let name = format!("{} {}\n", hw.driver_name(), hw.device_name());
+    kobject_add_attr(&node, "name", move || name.clone());
+    let dev = format!("254:{id}\n");
+    kobject_add_attr(&node, "dev", move || dev.clone());
+    kobject_add_attr(&node, "hctosys", || String::from("0\n"));
+    let hw = Arc::clone(hw);
+    kobject_add_attr(&node, "since_epoch", move || match hw.read_time() {
+        Ok(at) => format!("{at}\n"),
+        Err(_) => String::new(),
+    });
+    node.add_symlink("subsystem", "../../class/rtc");
+}
+
+/// Unregister secondary RTC `id` (driver remove); its id is
+/// reused by the next registration. `false` if no such id.
+pub fn unregister_secondary_hardware(id: u32) -> bool {
+    let removed = {
+        let mut secondary = SECONDARY.lock();
+        let before = secondary.len();
+        secondary.retain(|(existing, _)| *existing != id);
+        secondary.len() != before
+    };
+    if removed {
+        let class = class_register("rtc");
+        class_device_unregister(&class, &rtc_name(id));
+    }
+    removed
+}
+
+/// I2C RTC chip kinds that bind as secondary RTCs (#4115),
+/// with their Linux I2C addresses: ds1307 family and pcf8523
+/// at 0x68, rv8803 at 0x32. The bind is by firmware/client kind
+/// name (as hwmon lm75/ina226 bind), never by blind probing —
+/// 0x68 is shared, so address alone cannot pick the codec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum I2cRtcKind {
+    Ds1307,
+    Ds1337,
+    Ds3231,
+    Pcf8523,
+    Rv8803,
+}
+
+impl I2cRtcKind {
+    /// Client kind name (`new_device` / firmware compatible).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ds1307 => "ds1307",
+            Self::Ds1337 => "ds1337",
+            Self::Ds3231 => "ds3231",
+            Self::Pcf8523 => "pcf8523",
+            Self::Rv8803 => "rv8803",
+        }
+    }
+
+    /// I2C address.
+    pub const fn i2c_addr(self) -> u8 {
+        match self {
+            Self::Rv8803 => 0x32,
+            _ => 0x68,
+        }
+    }
+
+    /// Resolve a client kind name to a chip kind.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            Self::Ds1307,
+            Self::Ds1337,
+            Self::Ds3231,
+            Self::Pcf8523,
+            Self::Rv8803,
+        ]
+        .into_iter()
+        .find(|k| k.name() == name)
+    }
+}
+
+/// Bind an I2C RTC client by kind name: registers `hw` as a
+/// secondary RTC (`rtc1+`, `/sys/class/rtc/rtc<N>` and
+/// `/dev/rtc<N>` published by the registry) and returns its id.
+/// Unknown kinds refuse rather than guessing a codec.
+pub fn bind_i2c_rtc(kind_name: &str, hw: Arc<dyn RtcHardware>) -> Option<u32> {
+    I2cRtcKind::from_name(kind_name)?;
+    Some(register_secondary_hardware(hw))
+}
+
+/// Ids of the registered secondary RTCs, ascending.
+pub fn secondary_rtc_ids() -> Vec<u32> {
+    SECONDARY.lock().iter().map(|(id, _)| *id).collect()
+}
+
+fn secondary_hardware(id: u32) -> Option<Arc<dyn RtcHardware>> {
+    SECONDARY
+        .lock()
+        .iter()
+        .find(|(existing, _)| *existing == id)
+        .map(|(_, hw)| Arc::clone(hw))
+}
+
+/// rtc_read_time for secondary RTC `id`; EINVAL for an
+/// unregistered id (never rtc0's time by fallback).
+pub fn read_secondary_time(id: u32) -> Result<i64, i32> {
+    secondary_hardware(id).ok_or(EINVAL)?.read_time()
+}
+
+/// rtc_set_time for secondary RTC `id`; EINVAL for an
+/// unregistered id. Does not step the system clock.
+pub fn set_secondary_time(id: u32, at: i64) -> Result<(), i32> {
+    secondary_hardware(id).ok_or(EINVAL)?.set_time(at)
+}
+
+/// `rtc_dev_ioctl` for secondary RTC `id` (#4115): RD/SET_TIME
+/// against that hardware only — never rtc0 by fallback — other
+/// commands ENOTTY until per-device alarm/IRQ state exists.
+pub fn secondary_ioctl(id: u32, cmd: u32, arg: u64, ctx: &dyn IoctlContext) -> Result<u64, i32> {
+    match cmd {
+        RTC_RD_TIME => {
+            let at = read_secondary_time(id)?;
+            ctx.write(arg, &tm_to_bytes(&rtc_time_from_unix(at)))
+                .map_err(|_| EFAULT)?;
+            Ok(0)
+        }
+        RTC_SET_TIME => {
+            if !ctx.capable(CAP_SYS_TIME) {
+                return Err(EACCES);
+            }
+            let mut b = [0u8; RTC_TIME_LEN];
+            ctx.read(arg, &mut b).map_err(|_| EFAULT)?;
+            let tm = tm_from_bytes(&b);
+            valid_tm(&tm)?;
+            set_secondary_time(id, tm_to_time64(&tm))?;
+            Ok(0)
+        }
+        _ => Err(ENOTTY),
+    }
+}
+
 /// Whether an alarm-capable RTC is registered (`RTC_FEATURE_ALARM`).
 pub fn has_alarm() -> bool {
     CORE.lock().hw.is_some()
@@ -1079,6 +1267,16 @@ impl FileOps for RtcFile {
 /// file): the same handler.
 pub fn node_ioctl<'a>(cmd: u32, arg: u64, ctx: &'a dyn IoctlContext) -> FsFuture<'a, u64> {
     Box::pin(async move { Ok(ioctl(cmd, arg, ctx).unwrap_or_else(neg)) })
+}
+
+/// [`secondary_ioctl`] for the `/dev/rtc<N>` node (#4115).
+pub fn secondary_node_ioctl<'a>(
+    id: u32,
+    cmd: u32,
+    arg: u64,
+    ctx: &'a dyn IoctlContext,
+) -> FsFuture<'a, u64> {
+    Box::pin(async move { Ok(secondary_ioctl(id, cmd, arg, ctx).unwrap_or_else(neg)) })
 }
 
 // ── sysfs (drivers/rtc/sysfs.c) ────────────────────────────────────────

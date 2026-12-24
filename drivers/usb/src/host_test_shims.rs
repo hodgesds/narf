@@ -77,6 +77,17 @@ static __narf_probes_start: u8 = 0;
 #[no_mangle]
 static __narf_probes_end: u8 = 0;
 
+/// Bounds of the kallsyms table and the kernel text base, as the
+/// linker script emits them. Equal/zeroed: `observability`'s
+/// symbol lookup sees an empty table on host and never runs
+/// under the USB test harness.
+#[no_mangle]
+static __kallsyms_start: u8 = 0;
+#[no_mangle]
+static __kallsyms_end: u8 = 0;
+#[no_mangle]
+static _text: u8 = 0;
+
 /// NUMA node of a physical address. No SRAT on host → node 0, as
 /// `frame` reports for an address outside every SRAT range.
 #[no_mangle]

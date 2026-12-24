@@ -170,6 +170,7 @@ fn domain_2g(country: &[u8; 2], power: i8) -> narf_wireless::reg::RegulatoryDoma
             max_bandwidth_mhz: 20,
             max_power_dbm: power,
             flags: narf_wireless::reg::RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }

@@ -1,0 +1,37 @@
+# leds-gpio — GPIO LED driver, loadable module only.
+#
+# Linux `drivers/leds/leds-gpio.c`: LEDs on GPIO lines, from the
+# kernel's firmware LED table (`gpio-leds` Devicetree nodes).
+#
+#   * `builtin` (default): the descriptor parser and level maths + their
+#     smokes. Nothing is registered.
+#   * `module`: built to a relocatable `.ko` via
+#     `cargo narf build build-module --package narf-drivers-leds-gpio \
+#        --no-default-features --features module`. The only undefined
+#     symbols in the `.ko` are the C-ABI KSYMTAB exports.
+
+[package]
+name         = "narf-drivers-leds-gpio"
+description  = "GPIO LED driver (leds-gpio) — loadable module only."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_leds_gpio"
+path = "src/lib.rs"
+
+[features]
+default = ["builtin"]
+builtin = ["dep:narf-kernel-test"]
+module = []
+kernel-test = ["dep:narf-kernel-test"]
+
+[dependencies]
+narf-driver-macros = { path = "../../../driver-macros" }
+narf-kernel-test = { path = "../../../verification/kernel-test", optional = true }
+
+[lints]
+workspace = true

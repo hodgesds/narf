@@ -21,6 +21,7 @@
 extern crate alloc;
 
 pub mod affinity;
+pub mod bcm2835_aux_intc;
 pub mod bcm2835_intc;
 pub mod dispatch;
 pub mod gic_dt;
@@ -50,13 +51,13 @@ mod tests;
 mod timer_rate_tests;
 
 pub use dispatch::{
-    add_nmi_handler, disable_irq, enable_irq, fire_count, fire_count_on_cpu,
+    add_nmi_handler, disable_irq, enable_irq, fire_count, fire_count_on_cpu, in_nmi,
     install as install_handler, install_handler_named, installed_handler_names, interrupted_ip,
     interrupted_user_state, is_masked, nmi_fire_count, nmi_spurious_count, on_irq,
-    on_irq_with_context, on_irq_with_user_state, on_nmi, remove_handler, remove_nmi_handler,
-    snapshot_counters, spurious_count, synchronize_irq, wakes_invoked, with_interrupted_state,
-    HandlerEntry, InterruptedUserState, IrqCounterSnapshot, IrqStatus, NmiHandler, NmiHandlerId,
-    SyncHandler, NUM_VECTORS, PERCPU_FIRES_MAX,
+    on_irq_with_context, on_irq_with_user_state, on_nmi, on_nmi_with_state, remove_handler,
+    remove_nmi_handler, snapshot_counters, spurious_count, synchronize_irq, wakes_invoked,
+    with_interrupted_state, HandlerEntry, InterruptedUserState, IrqCounterSnapshot, IrqStatus,
+    NmiHandler, NmiHandlerId, SyncHandler, NUM_VECTORS, PERCPU_FIRES_MAX,
 };
 pub use wait::{wait_for_irq, wait_for_irq_until, WaitForIrq};
 
@@ -221,6 +222,28 @@ pub fn install_resched_ipi() {
 fn resched_ipi() {
     narf_time::hrtimer::retrigger_next_event();
     rcu_expedite_ipi();
+}
+
+/// Interrupt this CPU as soon as it has interrupts enabled: the reschedule IPI,
+/// sent to itself and pending on return. A task that is about to enter user mode
+/// with interrupts disabled is back in the kernel before its first instruction
+/// there, on the interrupt's ordinary way out to user mode.
+///
+/// Call it with interrupts disabled. Returns whether the interrupt is pending.
+#[cfg(target_arch = "x86_64")]
+pub fn interrupt_self() -> bool {
+    x86_64::apic::raise_on_self(VECTOR_RESCHED)
+}
+
+/// Interrupt this CPU as soon as it has interrupts enabled: the reschedule SGI,
+/// sent to itself and pending on return. A task that is about to enter user mode
+/// with interrupts disabled is back in the kernel before its first instruction
+/// there, on the interrupt's ordinary way out to user mode.
+///
+/// Call it with interrupts disabled. Returns whether the interrupt is pending.
+#[cfg(target_arch = "aarch64")]
+pub fn interrupt_self() -> bool {
+    aarch64::sgi::raise_resched_on_self()
 }
 
 /// The expedite kick (`sync_rcu_exp_select_cpus`' IPIs): the reschedule

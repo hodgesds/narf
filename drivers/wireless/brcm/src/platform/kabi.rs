@@ -489,7 +489,7 @@ pub mod firmware {
 /// (`wireless-regulatory.bin`) when one is staged, else world `00` from the
 /// Linux database authenticated at image build, with the user's and the
 /// Country IE's changes on top. The module reads that same installed domain
-/// through `narf_wireless_regdomain` (one NRGD v1 record, decoded by
+/// through `narf_wireless_regdomain` (one NRGD record, decoded by
 /// `narf_wireless::reg::parse_domain_record`, which accepts world `00`),
 /// again on every read, as built in each check reads the live database. An
 /// unchanged record keeps the previous snapshot's `Arc`, so the station's
@@ -503,9 +503,9 @@ pub mod reg {
     use alloc::sync::Arc;
     use narf_wireless::reg::RegulatoryDomain;
 
-    /// Largest NRGD v1 record: 12-byte header, at most 64 16-byte rules
+    /// Largest NRGD record: 12-byte header, at most 64 20-byte (v2) rules
     /// (the export refuses a larger domain).
-    const MAX_RECORD: usize = 12 + 64 * 16;
+    const MAX_RECORD: usize = 12 + 64 * 20;
 
     /// The last record and its decoded domain.
     static CACHE: IrqSafeSpinLock<Option<(Vec<u8>, Arc<RegulatoryDomain>)>> =

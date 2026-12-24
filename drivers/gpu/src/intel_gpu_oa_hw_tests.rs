@@ -96,7 +96,7 @@ fn smoke_oa_hardware_bmg_reservation_ring_job_read_and_reset_retirement() -> Tes
     let fence = gt.submit_oa_job(701, &session, &jobs[0]).unwrap();
     for now in 702..900 {
         assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
-        if fence.result().is_some() {
+        if fence.result().is_some() && gt.contexts_retired() {
             break;
         }
         service_contexts(&io, &mut registered, true);
@@ -252,7 +252,7 @@ fn smoke_oa_per_context_job_executes_on_bound_queue_and_saves_state() -> TestRes
     let fence = gt.submit_oa_job(701, &session, &jobs[0]).unwrap();
     for now in 702..900 {
         assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
-        if fence.result().is_some() {
+        if fence.result().is_some() && gt.contexts_retired() {
             break;
         }
         service_contexts(&io, &mut registered, true);
@@ -277,8 +277,10 @@ fn smoke_oa_per_context_job_executes_on_bound_queue_and_saves_state() -> TestRes
     );
     // ...and, unlike the kernel-ring path, reached the bound queue's saved
     // state: RING_CONTEXT_CONTROL is the image's first group value slot
-    // (saved word 3). The fence only signals after capture, so this also
-    // proves the job retired on the bound context, not a fresh kernel one.
+    // (saved word 3). The fence signals at the breadcrumb (Linux
+    // xe_hw_fence_signaled); the loop above also waited for retirement, whose
+    // capture writes the saved image, so this proves the job retired on the
+    // bound context, not a fresh kernel one.
     assert_eq!(
         session.queue_binding().unwrap().context.saved_word(3),
         Some(0x0100_0100)
@@ -307,7 +309,7 @@ fn smoke_oa_per_context_job_executes_on_bound_queue_and_saves_state() -> TestRes
     let fence = gt.submit_oa_job(921, &session, &jobs[0]).unwrap();
     for now in 922..1000 {
         assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
-        if fence.result().is_some() {
+        if fence.result().is_some() && gt.contexts_retired() {
             break;
         }
         service_contexts(&io, &mut registered, true);

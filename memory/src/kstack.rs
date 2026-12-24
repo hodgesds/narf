@@ -49,10 +49,22 @@
 //! Leaves are non-global and non-executable with the same flags as `valloc`
 //! (protection key 0 on x86_64, identical to the direct-map heap pages the
 //! stacks used to be): mapping a stack here changes no domain's rights.
+//!
+//! Domain stacks (#4165): [`KernelStack::alloc_in_domain`] keys the leaf
+//! pages to a non-FRAME domain instead, so a task running inside that
+//! domain's scope keeps a usable stack once the FRAME key is closed
+//! there — the stack is one of the named prerequisites for closing it.
+//! This slice is the mechanism only: nothing is wired into the scheduler
+//! yet, FRAME is not closed anywhere, and the trap-entry rights switch
+//! (hardware pushes the trap frame before software can widen PKRS, so a
+//! domain-keyed stack needs a FRAME trap stack or an entry switch) is
+//! the rollout remainder. Until that lands a domain stack may only be
+//! dereferenced inside its domain's scope (or a FRAME-open scope).
 
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
+use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{PhysAddr, PhysFrame, VirtAddr};
@@ -86,6 +98,12 @@ static AREA_FROZEN: AtomicBool = AtomicBool::new(false);
 /// Mapped pages of each slot's stack, 0 = free. Written under `MAP` (alloc)
 /// or by the owner (free); read lock-free by the fault path.
 static PAGES: [AtomicU8; SLOTS] = [const { AtomicU8::new(0) }; SLOTS];
+
+/// Owning domain of each slot's stack, raw `DomainId`; `0xFF` = free
+/// slot or an ordinary FRAME stack. Written under `MAP` (alloc) or by
+/// the owner (free); read lock-free by the fault path so a protection
+/// fault on a stack can be attributed to its domain.
+static DOMAIN: [AtomicU8; SLOTS] = [const { AtomicU8::new(0xFF) }; SLOTS];
 
 /// Allocation bitmap (bit set = slot in use) plus a rotating search hint.
 struct SlotMap {
@@ -210,6 +228,27 @@ pub fn stack_containing(addr: u64) -> Option<(u64, u64)> {
     (pages != 0 && addr < lo + pages * 4096).then_some((lo, lo + pages * 4096))
 }
 
+/// Owning domain of the live stack containing `addr`, if it is a
+/// domain stack. Lock-free and allocation-free, like [`guard_hit`]:
+/// the fault path uses it to attribute a protection fault on a stack
+/// to the domain whose key closed over it.
+pub fn stack_domain(addr: u64) -> Option<DomainId> {
+    if !area_contains(addr) {
+        return None;
+    }
+    let base = area_base();
+    let slot = ((addr - base) / KSTACK_SLOT_BYTES) as usize;
+    let pages = PAGES[slot].load(Ordering::Acquire) as u64;
+    let lo = base + slot as u64 * KSTACK_SLOT_BYTES;
+    if pages == 0 || addr >= lo + pages * 4096 {
+        return None;
+    }
+    match DOMAIN[slot].load(Ordering::Acquire) {
+        0xFF => None,
+        raw => Some(DomainId::new(raw)),
+    }
+}
+
 /// Bytes of frames mapped as kernel stacks, live and cached (Linux
 /// `NR_KERNEL_STACK_KB` counts the same pages).
 static MAPPED_BYTES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -230,16 +269,22 @@ pub fn live_stacks() -> usize {
 }
 
 /// Leaf flags: identical to `vmalloc::valloc`'s (writable, never executable,
-/// non-global because the leaf is unmapped at runtime, protection key 0).
+/// non-global because the leaf is unmapped at runtime), keyed to `domain`
+/// when one is given (protection key 0 — FRAME — otherwise).
 #[inline]
-fn leaf_flags() -> crate::paging::PtFlags {
+fn leaf_flags_for(domain: Option<DomainId>) -> crate::paging::PtFlags {
     use crate::paging::PtFlags;
     #[cfg(target_arch = "x86_64")]
     {
-        PtFlags::PRESENT | PtFlags::WRITABLE | PtFlags::NO_EXEC
+        let key = domain.map_or(0, |d| d.raw());
+        PtFlags::PRESENT | PtFlags::WRITABLE | PtFlags::NO_EXEC | PtFlags::pk(key)
     }
     #[cfg(target_arch = "aarch64")]
     {
+        // Domain stacks refuse on aarch64 before reaching here: an
+        // MTE-tagged stack needs the tag carried in SP across the
+        // context switch, which does not exist yet.
+        let _ = domain;
         PtFlags::AP_RW_EL1 | PtFlags::ATTR_NORMAL | PtFlags::UXN | PtFlags::PXN
     }
 }
@@ -253,6 +298,8 @@ fn leaf_flags() -> crate::paging::PtFlags {
 pub struct KernelStack {
     base: NonNull<u8>,
     len: usize,
+    /// Owning domain for a domain stack; `None` = ordinary FRAME stack.
+    domain: Option<DomainId>,
 }
 
 // SAFETY: a `KernelStack` uniquely owns its mapping; the handle is a pointer
@@ -263,7 +310,13 @@ unsafe impl Sync for KernelStack {}
 
 impl core::fmt::Debug for KernelStack {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "KernelStack[{:#x}+{:#x}]", self.base(), self.len)
+        write!(
+            f,
+            "KernelStack[{:#x}+{:#x} domain={:?}]",
+            self.base(),
+            self.len,
+            self.domain
+        )
     }
 }
 
@@ -284,6 +337,13 @@ pub enum KstackError {
     NoSlot,
     /// The frame allocator or a page-table allocation failed.
     NoMemory,
+    /// Domain outside the 16-key hardware budget, or key 15, which
+    /// `FRAME_TCB`/`SCRATCH` still alias — nothing may be keyed 15
+    /// until that reclaim lands.
+    BadDomain,
+    /// This architecture cannot key a stack to a domain yet
+    /// (aarch64: MTE-tagged SP across the context switch).
+    DomainUnsupported,
 }
 
 impl KernelStack {
@@ -292,11 +352,42 @@ impl KernelStack {
         Self {
             base: NonNull::dangling(),
             len: 0,
+            domain: None,
         }
     }
 
     /// Allocate a zeroed `len`-byte stack (`0 < len ≤ KSTACK_MAX_BYTES`).
     pub fn alloc(len: usize) -> Result<Self, KstackError> {
+        Self::alloc_inner(len, None)
+    }
+
+    /// Allocate a zeroed `len`-byte stack keyed to `domain` (#4165):
+    /// the leaf pages carry the domain's protection key, so the stack
+    /// stays reachable inside the domain's scope once the FRAME key
+    /// is closed there, and unreachable from other domains' scopes.
+    ///
+    /// `DomainId::FRAME` is an ordinary stack. The caller may only
+    /// dereference the stack inside `domain`'s scope (or a FRAME-open
+    /// scope) — outside it, the key is denied and the access faults.
+    /// Not yet wired into the scheduler; see the module header for
+    /// the trap-entry remainder.
+    pub fn alloc_in_domain(len: usize, domain: DomainId) -> Result<Self, KstackError> {
+        if domain == DomainId::FRAME {
+            return Self::alloc_inner(len, None);
+        }
+        if domain.raw() >= 15 {
+            return Err(KstackError::BadDomain);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = len;
+            Err(KstackError::DomainUnsupported)
+        }
+        #[cfg(target_arch = "x86_64")]
+        Self::alloc_inner(len, Some(domain))
+    }
+
+    fn alloc_inner(len: usize, domain: Option<DomainId>) -> Result<Self, KstackError> {
         if len == 0 || len > KSTACK_MAX_BYTES {
             return Err(KstackError::BadLen);
         }
@@ -322,7 +413,7 @@ impl KernelStack {
             let va = VirtAddr::new(base + i as u64 * 4096);
             // SAFETY: `va` is in the reserved kernel-stack slot, in a slot this
             // call owns and whose pages are unmapped; `phys` is ours.
-            if unsafe { crate::paging::map_4kb(root, va, phys, leaf_flags()) }.is_err() {
+            if unsafe { crate::paging::map_4kb(root, va, phys, leaf_flags_for(domain)) }.is_err() {
                 crate::frame::free_frame(frame);
                 // SAFETY: the first `i` pages were mapped above.
                 unsafe { unmap_pages(root, base, i) };
@@ -332,12 +423,14 @@ impl KernelStack {
         }
         // Publish the extent only once every page is mapped: the fault path
         // never reports a half-built stack.
+        DOMAIN[slot].store(domain.map_or(0xFF, |d| d.raw()), Ordering::Release);
         PAGES[slot].store(pages as u8, Ordering::Release);
         MAPPED_BYTES.fetch_add(pages * 4096, Ordering::Relaxed);
         Ok(Self {
             // SAFETY: area addresses are non-null kernel VA.
             base: unsafe { NonNull::new_unchecked(base as *mut u8) },
             len,
+            domain,
         })
     }
 
@@ -361,6 +454,11 @@ impl KernelStack {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+    /// Owning domain of a domain stack; `None` for a FRAME stack.
+    #[inline]
+    pub fn domain(&self) -> Option<DomainId> {
+        self.domain
+    }
 }
 
 impl core::ops::Deref for KernelStack {
@@ -368,6 +466,9 @@ impl core::ops::Deref for KernelStack {
     fn deref(&self) -> &[u8] {
         // SAFETY: `len` bytes from `base` are mapped and owned by `self`
         // (dangling + 0 for the placeholder, which is a valid empty slice).
+        // For a domain stack the caller must be inside the domain's
+        // scope (see `alloc_in_domain`); the mapping itself is sound
+        // either way, an out-of-scope access faults on the key.
         unsafe { core::slice::from_raw_parts(self.base.as_ptr(), self.len) }
     }
 }
@@ -387,6 +488,7 @@ impl Drop for KernelStack {
         let base = self.base();
         let slot = ((base - area_base()) / KSTACK_SLOT_BYTES) as usize;
         PAGES[slot].store(0, Ordering::Release);
+        DOMAIN[slot].store(0xFF, Ordering::Release);
         MAPPED_BYTES.fetch_sub(self.len.div_ceil(4096) * 4096, Ordering::Relaxed);
         if let Some(root) = crate::bpf_text::kernel_root_for_mapping() {
             // SAFETY: `alloc` mapped exactly these pages; the owner is being
@@ -504,3 +606,78 @@ fn smoke_kstack_churn_reclaims() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("memory/kstack", smoke_kstack_churn_reclaims);
+
+/// A domain stack is keyed to its domain, registered for fault
+/// attribution, writable inside the domain's scope, and freed
+/// cleanly; key 15 and out-of-budget domains refuse. On aarch64 the
+/// allocation refuses by name until MTE-tagged SP switching exists.
+fn smoke_kstack_domain_keyed() -> TestResult {
+    if KernelStack::alloc_in_domain(4096, DomainId::SCRATCH).is_ok()
+        || KernelStack::alloc_in_domain(4096, DomainId::new(16)).is_ok()
+    {
+        return TestResult::Fail("key-15 / out-of-budget domain accepted");
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        if !matches!(
+            KernelStack::alloc_in_domain(4096, DomainId::DRIVER_1),
+            Err(KstackError::DomainUnsupported)
+        ) {
+            return TestResult::Fail("aarch64 domain stack not refused by name");
+        }
+        TestResult::Pass
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use narf_arch::DomainPrimitive;
+        let mut s = match KernelStack::alloc_in_domain(32 * 1024, DomainId::DRIVER_1) {
+            Ok(s) => s,
+            Err(_) => return TestResult::Fail("domain stack alloc"),
+        };
+        if s.domain() != Some(DomainId::DRIVER_1)
+            || stack_domain(s.base() + 64) != Some(DomainId::DRIVER_1)
+            || stack_domain(s.top() - 8) != Some(DomainId::DRIVER_1)
+        {
+            return TestResult::Fail("domain stack not registered to its domain");
+        }
+        // The leaf itself carries the domain's protection key.
+        let Some(root) = crate::bpf_text::kernel_root_for_mapping() else {
+            return TestResult::Fail("no kernel root");
+        };
+        // SAFETY: read-only walk of the live kernel root.
+        let leaf = unsafe { crate::paging::leaf_flags_at(root, VirtAddr::new(s.base())) };
+        match leaf {
+            Some((flags, _)) if flags.pk_of() == DomainId::DRIVER_1.raw() => {}
+            _ => return TestResult::Fail("domain stack leaf not keyed to its domain"),
+        }
+        // Writable inside the domain's own scope. (With PKS inactive
+        // PKRS is all-allow and this is a plain write; the key check
+        // above is what pins the mechanism either way.)
+        // SAFETY: matched enter/exit; no frame-stack access is denied
+        // by entering DRIVER_1 (FRAME stays open in a domain scope).
+        let saved = unsafe {
+            narf_arch::x86_64::Pks::enter_domain(DomainId::FRAME.raw(), DomainId::DRIVER_1.raw())
+        };
+        s[0] = 0x5A;
+        let last = s.len() - 1;
+        s[last] = 0xA5;
+        let ok = s[0] == 0x5A && s[last] == 0xA5;
+        // SAFETY: matched with the enter above.
+        unsafe { narf_arch::x86_64::Pks::exit_domain(saved) };
+        if !ok {
+            return TestResult::Fail("domain stack not writable in its scope");
+        }
+        let base = s.base();
+        drop(s);
+        if stack_domain(base + 64).is_some() || mapped(base) {
+            return TestResult::Fail("freed domain stack still registered / mapped");
+        }
+        // FRAME is an ordinary stack, not a domain stack.
+        match KernelStack::alloc_in_domain(4096, DomainId::FRAME) {
+            Ok(s) if s.domain().is_none() && stack_domain(s.base()).is_none() => {}
+            _ => return TestResult::Fail("FRAME domain stack is not ordinary"),
+        }
+        TestResult::Pass
+    }
+}
+kernel_test_in!("memory/kstack", smoke_kstack_domain_keyed);

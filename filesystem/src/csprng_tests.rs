@@ -26,13 +26,14 @@
 //!   counted, with the retry deferred — never silently, never from
 //!   the other class's draw.
 //! - There is no scripted draw that models a cycle counter: the
-//!   ladder's third rung is a registered virtio-rng device, not a
-//!   timing source, so no fixture (and no machine) can make timing
-//!   output reach a cryptographic consumer.
-//! - The virtio rung seeds only when no architectural source exists
+//!   ladder's third rung is the credited hardware RNG input (a
+//!   virtio-rng device in the fixtures below), not a timing source,
+//!   so no fixture (and no machine) can make timing output reach a
+//!   cryptographic consumer.
+//! - The hwrng rung seeds only when no architectural source exists
 //!   at all, is never consulted around a refusing higher rung, is
-//!   labelled `SeedClass::VirtioRng` (never architectural), and a
-//!   virtio-seeded pool reseeds from the virtio draw only.
+//!   labelled `SeedClass::HwRng` (never architectural), and an
+//!   hwrng-seeded pool reseeds from the hwrng draw only.
 
 use core::cell::Cell;
 
@@ -67,13 +68,6 @@ fn counting_draw<'a>(
     }
 }
 
-/// Stand-in for a probed virtio-rng device's registered draw, for
-/// the registration-visibility smoke: a plain fn item, as the
-/// production adapter is.
-fn fake_virtio_fill(buf: &mut [u8; 32]) -> Result<(), CsprngError> {
-    healthy_draw(0x5A)(buf)
-}
-
 fn non_constant(buf: &[u8]) -> bool {
     buf.iter().any(|&b| b != buf[0])
 }
@@ -103,10 +97,10 @@ fn csprng_floor_no_source_refuses() -> TestResult {
         SeedDraws {
             seed_grade_present: false,
             conditioned_present: false,
-            virtio_present: false,
+            hwrng_present: false,
             key_material: &mut km,
             conditioned: &mut cd,
-            virtio: &mut vt,
+            hwrng: &mut vt,
         },
         &mut buf,
     ) {
@@ -147,10 +141,10 @@ fn csprng_floor_seed_grade_preferred() -> TestResult {
         SeedDraws {
             seed_grade_present: true,
             conditioned_present: true,
-            virtio_present: true,
+            hwrng_present: true,
             key_material: &mut km,
             conditioned: &mut cd,
-            virtio: &mut vt,
+            hwrng: &mut vt,
         },
         &mut a,
     )
@@ -163,10 +157,10 @@ fn csprng_floor_seed_grade_preferred() -> TestResult {
         SeedDraws {
             seed_grade_present: true,
             conditioned_present: true,
-            virtio_present: true,
+            hwrng_present: true,
             key_material: &mut km,
             conditioned: &mut cd,
-            virtio: &mut vt,
+            hwrng: &mut vt,
         },
         &mut b,
     )
@@ -217,10 +211,10 @@ fn csprng_floor_latched_seed_grade_never_bypassed() -> TestResult {
         SeedDraws {
             seed_grade_present: true,
             conditioned_present: true,
-            virtio_present: true,
+            hwrng_present: true,
             key_material: &mut km,
             conditioned: &mut cd,
-            virtio: &mut vt,
+            hwrng: &mut vt,
         },
         &mut buf,
     ) {
@@ -264,10 +258,10 @@ fn csprng_floor_conditioned_only_without_seed_grade() -> TestResult {
         SeedDraws {
             seed_grade_present: false,
             conditioned_present: true,
-            virtio_present: true,
+            hwrng_present: true,
             key_material: &mut km,
             conditioned: &mut cd,
-            virtio: &mut vt,
+            hwrng: &mut vt,
         },
         &mut buf,
     )
@@ -309,10 +303,10 @@ fn csprng_floor_reseed_preserves_class_and_tolerates_failure() -> TestResult {
             SeedDraws {
                 seed_grade_present: true,
                 conditioned_present: true,
-                virtio_present: false,
+                hwrng_present: false,
                 key_material: &mut km,
                 conditioned: &mut cd,
-                virtio: &mut vt,
+                hwrng: &mut vt,
             },
             &mut buf,
         )
@@ -346,10 +340,10 @@ fn csprng_floor_reseed_preserves_class_and_tolerates_failure() -> TestResult {
         SeedDraws {
             seed_grade_present: true,
             conditioned_present: true,
-            virtio_present: false,
+            hwrng_present: false,
             key_material: &mut km_fail,
             conditioned: &mut cd,
-            virtio: &mut vt,
+            hwrng: &mut vt,
         },
         &mut buf,
     )
@@ -376,10 +370,10 @@ fn csprng_floor_reseed_preserves_class_and_tolerates_failure() -> TestResult {
         SeedDraws {
             seed_grade_present: true,
             conditioned_present: true,
-            virtio_present: false,
+            hwrng_present: false,
             key_material: &mut km_fail,
             conditioned: &mut cd,
-            virtio: &mut vt,
+            hwrng: &mut vt,
         },
         &mut buf,
     )
@@ -399,10 +393,10 @@ fn csprng_floor_reseed_preserves_class_and_tolerates_failure() -> TestResult {
         SeedDraws {
             seed_grade_present: true,
             conditioned_present: true,
-            virtio_present: false,
+            hwrng_present: false,
             key_material: &mut km_ok,
             conditioned: &mut cd,
-            virtio: &mut vt,
+            hwrng: &mut vt,
         },
         &mut buf,
     )
@@ -441,10 +435,10 @@ fn csprng_floor_conditioned_reseed_stays_conditioned() -> TestResult {
         SeedDraws {
             seed_grade_present: false,
             conditioned_present: true,
-            virtio_present: false,
+            hwrng_present: false,
             key_material: &mut km,
             conditioned: &mut cd,
-            virtio: &mut vt,
+            hwrng: &mut vt,
         },
         &mut buf,
     )
@@ -458,10 +452,10 @@ fn csprng_floor_conditioned_reseed_stays_conditioned() -> TestResult {
         SeedDraws {
             seed_grade_present: false,
             conditioned_present: true,
-            virtio_present: false,
+            hwrng_present: false,
             key_material: &mut km,
             conditioned: &mut cd,
-            virtio: &mut vt,
+            hwrng: &mut vt,
         },
         &mut buf,
     )
@@ -482,12 +476,12 @@ kernel_test_in!(
     csprng_floor_conditioned_reseed_stays_conditioned
 );
 
-// ── VirtioRng rung: seeds only without an architectural source ───────────────
+// ── HwRng rung: seeds only without an architectural source ───────────────────
 
 fn csprng_floor_virtio_seeds_when_no_arch_source() -> TestResult {
     // The RNG-less shape with a virtio-rng device: no seed-grade
     // source, no conditioned source, virtio present. The pool seeds
-    // at the labelled VirtioRng class — served, but never
+    // at the labelled HwRng class — served, but never
     // architectural.
     let vt_calls = Cell::new(0usize);
     let mut km = refusing_draw;
@@ -500,10 +494,10 @@ fn csprng_floor_virtio_seeds_when_no_arch_source() -> TestResult {
         SeedDraws {
             seed_grade_present: false,
             conditioned_present: false,
-            virtio_present: true,
+            hwrng_present: true,
             key_material: &mut km,
             conditioned: &mut cd,
-            virtio: &mut vt,
+            hwrng: &mut vt,
         },
         &mut buf,
     )
@@ -511,8 +505,8 @@ fn csprng_floor_virtio_seeds_when_no_arch_source() -> TestResult {
     {
         return TestResult::Fail("virtio-class fill refused");
     }
-    if state.class != Some(SeedClass::VirtioRng) {
-        return TestResult::Fail("virtio-seeded pool is not labelled VirtioRng");
+    if state.class != Some(SeedClass::HwRng) {
+        return TestResult::Fail("hwrng-seeded pool is not labelled HwRng");
     }
     if vt_calls.get() != 1 {
         return TestResult::Fail("virtio draw was not attempted exactly once for the seed");
@@ -544,10 +538,10 @@ fn csprng_floor_virtio_not_consulted_when_conditioned_refuses() -> TestResult {
         SeedDraws {
             seed_grade_present: false,
             conditioned_present: true,
-            virtio_present: true,
+            hwrng_present: true,
             key_material: &mut km,
             conditioned: &mut cd,
-            virtio: &mut vt,
+            hwrng: &mut vt,
         },
         &mut buf,
     ) {
@@ -568,7 +562,7 @@ kernel_test_in!(
 );
 
 fn csprng_floor_virtio_reseed_stays_virtio() -> TestResult {
-    // A VirtioRng pool reseeds from the virtio draw only: neither
+    // An HwRng pool reseeds from the hwrng draw only: neither
     // architectural draw is attempted for it (there is no
     // architectural source on the machine that produced it).
     let vt_calls = Cell::new(0usize);
@@ -590,10 +584,10 @@ fn csprng_floor_virtio_reseed_stays_virtio() -> TestResult {
         SeedDraws {
             seed_grade_present: false,
             conditioned_present: false,
-            virtio_present: true,
+            hwrng_present: true,
             key_material: &mut km,
             conditioned: &mut cd,
-            virtio: &mut vt,
+            hwrng: &mut vt,
         },
         &mut buf,
     )
@@ -607,10 +601,10 @@ fn csprng_floor_virtio_reseed_stays_virtio() -> TestResult {
         SeedDraws {
             seed_grade_present: false,
             conditioned_present: false,
-            virtio_present: true,
+            hwrng_present: true,
             key_material: &mut km,
             conditioned: &mut cd,
-            virtio: &mut vt,
+            hwrng: &mut vt,
         },
         &mut buf,
     )
@@ -618,7 +612,7 @@ fn csprng_floor_virtio_reseed_stays_virtio() -> TestResult {
     {
         return TestResult::Fail("virtio reseed refused");
     }
-    if state.class != Some(SeedClass::VirtioRng) {
+    if state.class != Some(SeedClass::HwRng) {
         return TestResult::Fail("virtio pool changed class on reseed");
     }
     if vt_calls.get() != 2 {
@@ -644,10 +638,10 @@ fn csprng_floor_virtio_refusal_when_device_fails() -> TestResult {
         SeedDraws {
             seed_grade_present: false,
             conditioned_present: false,
-            virtio_present: true,
+            hwrng_present: true,
             key_material: &mut km,
             conditioned: &mut cd,
-            virtio: &mut vt,
+            hwrng: &mut vt,
         },
         &mut buf,
     ) {
@@ -664,32 +658,20 @@ kernel_test_in!(
     csprng_floor_virtio_refusal_when_device_fails
 );
 
-fn csprng_floor_virtio_registration_visible() -> TestResult {
-    // The global registration slot itself: install a fake draw,
-    // observe presence, clear it, observe absence — restoring the
-    // slot to exactly the state this smoke found it in. If a real
-    // device already registered (or an earlier smoke left one),
-    // first-wins registration means this smoke cannot install its
-    // fake without clobbering it, so it skips: the ladder fixtures
-    // above still prove the class logic, and the probe smoke proves
-    // the device path.
-    if virtio_rng_source_present() {
-        return TestResult::Skip("virtio source already registered");
+fn csprng_hwrng_sink_installed_and_ready() -> TestResult {
+    // init_csprng installs the hardware RNG input as the hwrng core's
+    // sink; on a seeded pool a feed reports ready, so the feeder
+    // throttles to the reseed interval instead of feeding again.
+    init_csprng();
+    if !is_seeded() {
+        return TestResult::Skip("pool unseeded on this machine");
     }
-    __test_set_virtio_rng_source(Some(fake_virtio_fill));
-    if !virtio_rng_source_present() {
-        return TestResult::Fail("fake virtio source not visible after install");
-    }
-    __test_set_virtio_rng_source(None);
-    if virtio_rng_source_present() {
-        return TestResult::Fail("virtio source still visible after clear");
+    if !add_hwgenerator_randomness(&[0x42; 16], 0) {
+        return TestResult::Fail("a seeded pool must report ready to the feeder");
     }
     TestResult::Pass
 }
-kernel_test_in!(
-    "filesystem/csprng",
-    csprng_floor_virtio_registration_visible
-);
+kernel_test_in!("filesystem/csprng", csprng_hwrng_sink_installed_and_ready);
 
 // ── Native contract: the real surface on the executing machine ───────────────
 

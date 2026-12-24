@@ -64,6 +64,8 @@ fn engine(replies: &[Option<(u32, u32)>]) -> Engine<Fake> {
         mp1_base: MP1_BASE,
         hung: false,
         versions: None,
+        driver_table: None,
+        gate: crate::amdgpu_vcn_apu_power::PowerGate::new(true),
     }
 }
 fn run<T>(future: impl Future<Output = T>) -> T {
@@ -340,7 +342,7 @@ kernel_test_in!(
 );
 
 /// The constructor admits only Phoenix (HawkPoint1 / Phoenix1 / Phoenix2)
-/// with MP1 13.0.4 or 13.0.11 at BASE_IDX 1. Strix shares
+/// with MP1 13.0.4 at BASE_IDX 1 or 13.0.11 at BASE_IDX 0. Strix shares
 /// `Family::Phoenix` but is RDNA3.5 and must not take this mailbox.
 fn smu_phoenix_resolves_only_the_audited_layout() -> TestResult {
     use crate::amdgpu_discovery as d;
@@ -366,11 +368,13 @@ fn smu_phoenix_resolves_only_the_audited_layout() -> TestResult {
     if resolve(&gpu()) != Ok(0x2000 * 4) {
         return TestResult::Fail("Phoenix SMU layout refused");
     }
+    // 13.0.11 uses the generic smu_v13_0_init_msg_ctl: window 0.
     let mut mp1_11 = gpu();
     mp1_11.ip_blocks[0].minor = 0;
     mp1_11.ip_blocks[0].revision = 11;
-    if resolve(&mp1_11) != Ok(0x2000 * 4) {
-        return TestResult::Fail("MP1 13.0.11 not admitted");
+    mp1_11.ip_blocks[0].base_addrs[0] = 0x1000;
+    if resolve(&mp1_11) != Ok(0x1000 * 4) {
+        return TestResult::Fail("MP1 13.0.11 not on window 0");
     }
     let mut strix = gpu();
     strix.chip = crate::amdgpu::__test_chip_info_for_pci_id(
@@ -441,4 +445,127 @@ fn smu_phoenix_imu_enable_matches_linux() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/smu-phoenix",
     smu_phoenix_imu_enable_matches_linux
+);
+
+/// `smu_v13_0_set_driver_table_location` then `smu_cmn_update_table`:
+/// `SetDriverDramAddrHigh` (0x0D) and `Low` (0x0E) carry the halves, the
+/// address is held only after both are accepted, and the metrics transfer
+/// is `TransferTableSmu2Dram` (0x0F) with `TABLE_SMU_METRICS` (7).
+fn smu_phoenix_driver_table_and_metrics_transfer() -> TestResult {
+    let addr = 0x0000_00ab_cdef_1000u64;
+    let mut e = engine(&[
+        Some((RESP_OK, DRIVER_IF_VERSION)),
+        Some((RESP_OK, 0x0050_4800)),
+        Some((RESP_OK, 0)),
+        Some((RESP_FAILED, 0)),
+        Some((RESP_OK, 0)),
+        Some((RESP_OK, 0)),
+        Some((RESP_OK, 0)),
+    ]);
+    if run(e.set_driver_table(addr)) != Err(Error::NotStarted) || run(e.start()).is_err() {
+        return TestResult::Fail("start ordering");
+    }
+    // Low half refused: nothing is held.
+    if run(e.set_driver_table(addr)) != Err(Error::Rejected(RESP_FAILED))
+        || e.driver_table.is_some()
+    {
+        return TestResult::Fail("a half-published address was held");
+    }
+    let base = e.io.log.len();
+    if run(e.set_driver_table(addr)).is_err() || e.driver_table != Some(addr) {
+        return TestResult::Fail("driver table not held");
+    }
+    if run(e.transfer_metrics()).is_err() {
+        return TestResult::Fail("metrics transfer");
+    }
+    let log = &e.io.log[base..];
+    if log
+        != [
+            (RESP, 0),
+            (ARG, 0xab),
+            (MSG, v13::V13_MSG_SET_DRAM_ADDR_HI),
+            (RESP, 0),
+            (ARG, 0xcdef_1000),
+            (MSG, v13::V13_MSG_SET_DRAM_ADDR_LO),
+            (RESP, 0),
+            (ARG, crate::amdgpu_smu_apu_telemetry::APU_METRICS_TABLE),
+            (MSG, v13::V13_MSG_XFER_SMU2DRAM),
+        ]
+        || (
+            v13::V13_MSG_SET_DRAM_ADDR_HI,
+            v13::V13_MSG_SET_DRAM_ADDR_LO,
+            v13::V13_MSG_XFER_SMU2DRAM,
+        ) != (0x0d, 0x0e, 0x0f)
+    {
+        return TestResult::Fail("driver table / transfer messages");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-phoenix",
+    smu_phoenix_driver_table_and_metrics_transfer
+);
+
+/// `smu_dpm_set_vcn_enable` / `smu_dpm_set_jpeg_enable` on MP1 13.0.4:
+/// with the blocks valid a power-up sends once and a repeat sends nothing;
+/// a refusal leaves the block gated. Phoenix's own `Smu` has no VCN/JPEG
+/// engine owner (`is_vcn_enabled` false), so `smu_hw_init`'s power-up
+/// sends nothing there.
+fn smu_phoenix_vcn_jpeg_power_follows_smu_power_gate() -> TestResult {
+    let mut e = engine(&[
+        Some((RESP_OK, DRIVER_IF_VERSION)),
+        Some((RESP_OK, 0x0050_4800)),
+        Some((RESP_FAILED, 0)),
+        Some((RESP_OK, 0)),
+        Some((RESP_OK, 0)),
+        Some((RESP_OK, 0)),
+    ]);
+    if run(e.start()).is_err() {
+        return TestResult::Fail("start failed");
+    }
+    let base = e.io.log.len();
+    if run(e.dpm_set_vcn_enable(true)) != Err(Error::Rejected(RESP_FAILED)) || !e.gate.vcn_gated(0)
+    {
+        return TestResult::Fail("a refused PowerUpVcn changed the state");
+    }
+    if run(e.dpm_set_vcn_enable(true)).is_err()
+        || run(e.dpm_set_vcn_enable(true)).is_err()
+        || run(e.dpm_set_jpeg_enable(true)).is_err()
+        || run(e.dpm_set_jpeg_enable(true)).is_err()
+        || run(e.dpm_set_vcn_enable(false)).is_err()
+    {
+        return TestResult::Fail("dpm enable");
+    }
+    let sent: Vec<u32> = e.io.log[base..]
+        .iter()
+        .filter(|(at, _)| *at == MSG)
+        .map(|&(_, id)| id)
+        .collect();
+    if sent
+        != [
+            v13::V13_MSG_POWER_UP_VCN,
+            v13::V13_MSG_POWER_UP_VCN,
+            v13::V13_MSG_POWER_UP_JPEG,
+            v13::V13_MSG_POWER_DOWN_VCN,
+        ]
+        || !e.gate.vcn_gated(0)
+        || e.gate.jpeg_gated()
+    {
+        return TestResult::Fail("messages sent without a state change");
+    }
+    let mut skipped = engine(&[Some((RESP_OK, DRIVER_IF_VERSION)), Some((RESP_OK, 0))]);
+    skipped.gate = crate::amdgpu_vcn_apu_power::PowerGate::new(false);
+    let _ = run(skipped.start());
+    let before = skipped.io.log.len();
+    if run(skipped.dpm_set_vcn_enable(true)).is_err()
+        || run(skipped.dpm_set_jpeg_enable(true)).is_err()
+        || skipped.io.log.len() != before
+    {
+        return TestResult::Fail("a block without an owner was powered up");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-phoenix",
+    smu_phoenix_vcn_jpeg_power_follows_smu_power_gate
 );

@@ -141,16 +141,14 @@ use narf_input_driver::{
     hid_elan::{
         self as elan, ElanBus, ElanDeviceParams, ElanFinger, ElanHidIo, ElanQuirks, ElanReport,
     },
-    hid_rmi::{
-        self as rmi, clickpad_btn_left, AttnReport, DeviceQuirks, HidIo, HidRmiTransport,
-        PhysButtonMap,
-    },
+    hid_rmi::{self as rmi, AttnReport, DeviceQuirks, HidIo, HidRmiTransport, PhysButtonMap},
     rmi4_core::{
-        decode_f11_sensor, decode_f12_data1, decode_f12_sensor, decode_f30_buttons, find_function,
-        flip_y_axis, read_f01_product_info, scan_pdt, F01ProductInfo, F11SensorInfo, F12SensorInfo,
-        F30Query, Rmi4Transport, TransportError, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD,
-        F12_2D_TOUCHPAD_NEXT, F12_OBJECT_SIZE, F30_GPIO_LED, RMI4_FALLBACK_F11_MAX,
-        RMI4_FALLBACK_F12_MAX, RMI4_FALLBACK_MAX_COUNT,
+        decode_f11_sensor, decode_f12_data1, decode_f12_sensor, decode_f30_buttons,
+        f30_build_key_map, f30_control_offsets, find_function, flip_y_axis, read_f01_product_info,
+        scan_pdt, F01ProductInfo, F11SensorInfo, F12SensorInfo, F30ButtonMap, F30Query,
+        Rmi4Transport, TransportError, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT,
+        F12_OBJECT_SIZE, F30_GPIO_LED, RMI4_FALLBACK_F11_MAX, RMI4_FALLBACK_F12_MAX,
+        RMI4_FALLBACK_MAX_COUNT,
     },
 };
 use narf_lib::sync::IrqSafeSpinLock;
@@ -410,6 +408,8 @@ pub fn find_rmi_elan_interface(cfg: &[u8], prefer_interface: Option<u8>) -> Opti
                             max_packet: mps,
                             kind: EndpointKind::InterruptIn,
                             interval: cfg[i + 6],
+
+                            companion: None,
                         });
                     } else if ep_addr & 0x80 == 0 && out_ep.is_none() {
                         out_ep = Some(EndpointConfig {
@@ -417,6 +417,8 @@ pub fn find_rmi_elan_interface(cfg: &[u8], prefer_interface: Option<u8>) -> Opti
                             max_packet: mps,
                             kind: EndpointKind::InterruptOut,
                             interval: cfg[i + 6],
+
+                            companion: None,
                         });
                     }
                 }
@@ -786,6 +788,16 @@ pub struct RmiProbe {
     /// `rmi_driver.c:1221`).
     pub pdt_properties: u8,
     pub f30_gpio_count: u8,
+    /// Per-GPIO F$30 key map (Linux `rmi_f30_map_gpios`,
+    /// tracker #3723): valid button lines in BTN_LEFT /
+    /// BTN_RIGHT / BTN_MIDDLE / … order. Empty when F$30 is
+    /// absent/disabled or the ctrl2/ctrl3 read failed — the
+    /// pump then emits no F$30 buttons rather than guessing
+    /// from the raw bitmap (the old bit-0 `clickpad_btn_left`
+    /// collapse, wrong for multi-button parts and for parts
+    /// whose bit 0 is not a button). Mirrors
+    /// `rmi4_core::Rmi4DeviceProbe::f30_buttons`.
+    pub f30_buttons: F30ButtonMap,
     /// Linux `gpio_data.disable` (issue #2781): set for a
     /// `HAS_PHYS_BUTTONS` device (`hid-rmi.c:760`). F$30 is then
     /// not probed (`f30_gpio_count` 0) and its data register is
@@ -858,11 +870,24 @@ impl RmiProbe {
         } else {
             0
         };
+        let mut f30_buttons = F30ButtonMap::default();
         if let Some(f30e) = f30.as_ref().filter(|_| !f30_gpio_disabled) {
             let mut qbuf = [0u8; 2];
             if transport.read_block(f30e.query_addr(), &mut qbuf).is_ok() {
                 if let Ok(q) = F30Query::decode(&qbuf) {
                     f30_gpio_count = q.gpio_led_count;
+                    if q.has_gpio() && q.register_count() > 0 {
+                        let (off2, off3) = f30_control_offsets(&q);
+                        let reg_count = q.register_count();
+                        let mut ctrl2 = alloc::vec![0u8; reg_count];
+                        let mut ctrl3 = alloc::vec![0u8; reg_count];
+                        let ctrl_base = f30e.control_base as u16;
+                        if transport.read_block(ctrl_base + off2, &mut ctrl2).is_ok()
+                            && transport.read_block(ctrl_base + off3, &mut ctrl3).is_ok()
+                        {
+                            f30_buttons = f30_build_key_map(&q, &ctrl2, &ctrl3);
+                        }
+                    }
                 }
             }
         }
@@ -903,6 +928,7 @@ impl RmiProbe {
             bootloader_mode: scan.bootloader_mode,
             pdt_properties: scan.pdt_properties,
             f30_gpio_count,
+            f30_buttons,
             f30_gpio_disabled,
             f12_sensor,
             f11_sensor,
@@ -964,11 +990,12 @@ impl RmiProbe {
 }
 
 /// Read the F$30 button bitmap when its interrupt source fired.
-/// Returns `Some(btn_left)` on a clean read, `None` when F$30 is
-/// absent, silent, or the register read fails (the caller keeps
-/// the previous button state). One bit per GPIO, active-low —
-/// `decode_f30_buttons` inverts to "true = pressed" and the
-/// clickpad collapses bit 0 into BTN_LEFT. Always `None` when
+/// Returns `Some((left, right, middle))` on a clean read, `None`
+/// when F$30 is absent, silent, or the register read fails (the
+/// caller keeps the previous button state). One bit per GPIO,
+/// active-low — `decode_f30_buttons` inverts to "true = pressed"
+/// and the probe's key map routes each valid line to its button
+/// (Linux `rmi_f30_attention`; tracker #3723). Always `None` when
 /// F$30 is disabled (`HAS_PHYS_BUTTONS`, issue #2781): the
 /// buttons then come from the HID layer, and reading F$30 here
 /// would add a second BTN_LEFT source.
@@ -976,7 +1003,7 @@ fn read_rmi_buttons(
     transport: &mut dyn Rmi4Transport,
     probe: &RmiProbe,
     sources: u8,
-) -> Option<bool> {
+) -> Option<((bool, bool, bool), [bool; 3])> {
     if probe.f30_gpio_disabled {
         return None;
     }
@@ -990,7 +1017,10 @@ fn read_rmi_buttons(
         return None;
     }
     match decode_f30_buttons(&buf, probe.f30_gpio_count) {
-        Ok(bitmap) => Some(clickpad_btn_left(bitmap)),
+        Ok(bitmap) => Some((
+            probe.f30_buttons.buttons(bitmap),
+            probe.f30_buttons.extra_buttons(bitmap),
+        )),
         Err(_) => None,
     }
 }
@@ -1048,6 +1078,9 @@ pub struct PumpState {
     evdev: MtEvdevState,
     /// (left, right, middle) button state of the last frame.
     last_buttons: (bool, bool, bool),
+    /// F$30 extra buttons staged for the next frame.
+    pending_extra: Option<[bool; 3]>,
+    last_extra: [bool; 3],
     /// Stashed Elan 0x82 first-finger half, completed by each
     /// 0x83 second-finger half until the next 0x82 overwrites it
     /// (Linux `prev_report`, never cleared — issue #2797).
@@ -1073,6 +1106,8 @@ impl PumpState {
             next_trkid: 0,
             evdev: MtEvdevState::new(slots),
             last_buttons: (false, false, false),
+            pending_extra: None,
+            last_extra: [false; 3],
             elan_prev_first: None,
         }
     }
@@ -1090,6 +1125,11 @@ impl PumpState {
     #[doc(hidden)]
     pub fn __set_next_trkid_for_test(&mut self, id: i32) {
         self.next_trkid = id & TRKID_MAX;
+    }
+
+    /// Stage F$30 extra buttons for the next emitted frame.
+    pub fn set_extra_buttons(&mut self, extra: [bool; 3]) {
+        self.pending_extra = Some(extra);
     }
 
     /// Number of slots this pump tracks.
@@ -1113,9 +1153,23 @@ impl PumpState {
         y_range: (i32, i32),
         node: &DeviceNode,
     ) -> usize {
-        // Left-only sources (Elan, the F$30 clickpad collapse)
-        // leave right / middle as they were.
+        // Left-only sources (Elan) leave right / middle as
+        // they were.
         let buttons = btn_left.map(|left| (left, self.last_buttons.1, self.last_buttons.2));
+        self.emit_frame(contacts, buttons, x_range, y_range, node)
+    }
+
+    /// Emit one contact frame with a full (left, right, middle)
+    /// button state — the F$30 key-map path (tracker #3723).
+    /// `None` holds the previous button state.
+    pub fn emit_contacts_buttons(
+        &mut self,
+        contacts: &[PumpContact],
+        buttons: Option<(bool, bool, bool)>,
+        x_range: (i32, i32),
+        y_range: (i32, i32),
+        node: &DeviceNode,
+    ) -> usize {
         self.emit_frame(contacts, buttons, x_range, y_range, node)
     }
 
@@ -1126,6 +1180,22 @@ impl PumpState {
     /// Returns the number of `TouchEvent`s pushed (always 0).
     pub fn emit_buttons(&mut self, buttons: (bool, bool, bool), node: &DeviceNode) -> usize {
         self.emit_frame(&[], Some(buttons), (0, 0), (0, 0), node)
+    }
+
+    /// Release every tracked contact and button (Linux
+    /// `mt_release_contacts` shape): the device stopped sending
+    /// ATTN reports (mouse-mode fallback, issue #2795), so no
+    /// finger may stay down in userspace. Returns the number of
+    /// release events pushed.
+    pub fn release_all(
+        &mut self,
+        x_range: (i32, i32),
+        y_range: (i32, i32),
+        node: &DeviceNode,
+    ) -> usize {
+        let absent: Vec<PumpContact> = alloc::vec![PumpContact::absent(); self.slots.len()];
+        self.set_extra_buttons([false; 3]);
+        self.emit_frame(&absent, Some((false, false, false)), x_range, y_range, node)
     }
 
     /// One frame: contacts plus the (left, right, middle) button
@@ -1166,6 +1236,9 @@ impl PumpState {
                     pressure: c.pressure,
                     state,
                     distance: 0,
+                    touch_major: 0,
+                    touch_minor: 0,
+                    orientation: 0,
                 }));
                 updates.push(MtContactUpdate {
                     slot: i,
@@ -1175,6 +1248,7 @@ impl PumpState {
                     y: c.y,
                     pressure: Some(c.pressure),
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: Some(MT_TOOL_FINGER),
                 });
@@ -1197,6 +1271,9 @@ impl PumpState {
                     pressure: 0,
                     state: TouchState::Up,
                     distance: 0,
+                    touch_major: 0,
+                    touch_minor: 0,
+                    orientation: 0,
                 }));
                 updates.push(MtContactUpdate {
                     slot: i,
@@ -1206,6 +1283,7 @@ impl PumpState {
                     y: ly,
                     pressure: None,
                     touch_major: None,
+                    touch_minor: None,
                     distance: None,
                     tool_type: None,
                 });
@@ -1219,8 +1297,21 @@ impl PumpState {
         // node carry no relative-pointer feed for these absolute
         // sensors (Linux parity, issue #2771).
         let btn = buttons.unwrap_or(self.last_buttons);
-        self.evdev
-            .dispatch_frame(node, &updates, btn.0, btn.1, btn.2);
+        let extra = self.pending_extra.take();
+        self.evdev.dispatch_frame_with_tail(
+            node,
+            &updates,
+            btn.0,
+            btn.1,
+            btn.2,
+            extra.map(|extra_buttons| narf_input::evdev::MtFrameTail {
+                extra_buttons: Some(extra_buttons),
+                ..Default::default()
+            }),
+        );
+        if let Some(extra) = extra {
+            self.last_extra = extra;
+        }
         self.last_buttons = btn;
         pushed
     }
@@ -1344,10 +1435,17 @@ fn pump_rmi_report(
     } else {
         (0, 0x0FFF)
     };
-    binding
-        .pump
-        .lock()
-        .emit_contacts(&contacts, btn, ranges, ranges, &binding.evdev_node)
+    let mut pump = binding.pump.lock();
+    if let Some((_, extra)) = btn {
+        pump.set_extra_buttons(extra);
+    }
+    pump.emit_contacts_buttons(
+        &contacts,
+        btn.map(|(buttons, _)| buttons),
+        ranges,
+        ranges,
+        &binding.evdev_node,
+    )
 }
 
 // ── Elan USB pump ────────────────────────────────────────────────────
@@ -1518,9 +1616,11 @@ pub enum RmiElanKind {
     /// Synaptics RMI4-over-HID: probed PDT + the transport the
     /// pump re-reads registers through (multi-source ATTN, F$30
     /// buttons). The transport is boxed behind the trait so the
-    /// binding type stays concrete across backends.
+    /// binding type stays concrete across backends. The probe is
+    /// boxed too: inline it made this variant far larger than
+    /// `Elan` (`clippy::large_enum_variant`).
     Rmi {
-        probe: RmiProbe,
+        probe: Box<RmiProbe>,
         transport: IrqSafeSpinLock<Box<dyn Rmi4Transport + Send + Sync>>,
         /// HID-layer physical buttons (`HAS_PHYS_BUTTONS`, issue
         /// #2781): `Some` only for a quirked device whose
@@ -1579,6 +1679,14 @@ pub struct RmiElanBinding {
     pub hub_port: Option<(u8, u8)>,
     pub kind: RmiElanKind,
     pub pump: IrqSafeSpinLock<PumpState>,
+    /// Mouse-mode recovery gate (issue #2795,
+    /// `usb_rmi_dispatch`): rate-limits ATTN-mode restores
+    /// so a device streaming mouse reports cannot storm.
+    pub mouse_gate: IrqSafeSpinLock<narf_input_driver::usb_rmi_dispatch::MouseRecoveryGate>,
+    /// Pump-error recovery ladder (issue #2795,
+    /// `usb_rmi_pump_recovery`): re-arm/reset/unregister
+    /// budget across consecutive poll failures.
+    pub pump_recovery: IrqSafeSpinLock<narf_input_driver::usb_rmi_pump_recovery::PumpRecovery>,
     /// Mute-LED drive state (Elan `HAS_LED` bindings only; the
     /// state machine answers `NotPresent` on any other binding).
     /// The led-class drive hook installed at bind time sends
@@ -1678,10 +1786,14 @@ fn add_touchpad_tools(caps: &mut DeviceCaps, max_slots: usize) {
 
 /// Caps for an RMI4 touchpad: slot-protocol-B axes over the full
 /// sensor range, `ABS_MT_TOOL_TYPE` (`MT_TOOL_FINGER` per active
-/// slot), finger-count `BTN_TOOL_*` keys, clickpad button,
-/// `INPUT_PROP_POINTER | INPUT_PROP_BUTTONPAD` (the same property
-/// bits the I2C-HID PTP caps carry — libinput classifies BUTTONPAD
-/// devices as touchpads). `slots` is the probe's advertised object
+/// slot), finger-count `BTN_TOOL_*` keys, and the F$30 buttons
+/// the probe's key map mapped (`f30_buttons`, tracker #3723):
+/// BTN_LEFT / BTN_RIGHT / BTN_MIDDLE for the first three mapped
+/// lines and `INPUT_PROP_BUTTONPAD` exactly when one button was
+/// mapped (Linux `rmi_f30_map_gpios`, `rmi_f30.c:266-267` — the
+/// same rule `i2c_hid_touch::build_rmi_caps` applies; buttons
+/// past the third are mapped but not advertised until the pump
+/// emits them). `slots` is the probe's advertised object
 /// count ([`RmiProbe::sensor_slots`], issue #2787) — the caps must
 /// offer one slot per object the pump can track. `phys` covers a
 /// device that may carry HID-layer physical
@@ -1691,7 +1803,11 @@ fn add_touchpad_tools(caps: &mut DeviceCaps, max_slots: usize) {
 /// F$30 is disabled, and BUTTONPAD comes only from F$30 in Linux
 /// (`rmi_f30_map_gpios`), while the HID buttons are mapped by
 /// hid-input (`hid-rmi.c` `rmi_input_mapping`).
-fn rmi_caps_with(slots: usize, phys: Option<&PhysButtonMap>) -> DeviceCaps {
+fn rmi_caps_with(
+    slots: usize,
+    phys: Option<&PhysButtonMap>,
+    f30_buttons: &F30ButtonMap,
+) -> DeviceCaps {
     let mut caps = DeviceCaps::new();
     add_mt_axes(&mut caps, slots, axis(0, 0xFFFF), axis(0, 0xFFFF));
     add_touchpad_tools(&mut caps, slots);
@@ -1717,8 +1833,24 @@ fn rmi_caps_with(slots: usize, phys: Option<&PhysButtonMap>) -> DeviceCaps {
             }
         }
         None => {
-            caps.add_key(evkey::BTN_LEFT);
-            caps.add_prop(prop::BUTTONPAD);
+            let n_buttons = f30_buttons.button_count();
+            if n_buttons >= 1 {
+                caps.add_key(evkey::BTN_LEFT);
+            }
+            if n_buttons >= 2 {
+                caps.add_key(evkey::BTN_RIGHT);
+            }
+            if n_buttons >= 3 {
+                caps.add_key(evkey::BTN_MIDDLE);
+            }
+            for code in [evkey::BTN_SIDE, evkey::BTN_EXTRA, evkey::BTN_FORWARD] {
+                if f30_buttons.has_key(code) {
+                    caps.add_key(code);
+                }
+            }
+            if n_buttons == 1 {
+                caps.add_prop(prop::BUTTONPAD);
+            }
         }
     }
     caps
@@ -2050,7 +2182,11 @@ async fn probe_and_register(
             // disabled; the buttons are the descriptor's Mouse /
             // Pointer usages, reported on the same node.
             let phys_buttons = PhysButtonMap::for_quirks(quirks, parsed);
-            let mut caps = rmi_caps_with(probe.sensor_slots(), phys_buttons.as_ref());
+            let mut caps = rmi_caps_with(
+                probe.sensor_slots(),
+                phys_buttons.as_ref(),
+                &probe.f30_buttons,
+            );
             if let Some(id) = resolve_usb_identity(
                 xhci_dev,
                 slot_id,
@@ -2072,11 +2208,19 @@ async fn probe_and_register(
                 interface_num,
                 hub_port: topo.hub_port,
                 kind: RmiElanKind::Rmi {
-                    probe,
+                    probe: Box::new(probe),
                     transport: IrqSafeSpinLock::new(Box::new(transport)),
                     phys_buttons,
                 },
                 pump: IrqSafeSpinLock::new(PumpState::new_with_slots(pump_slots)),
+                mouse_gate: IrqSafeSpinLock::new(
+                    narf_input_driver::usb_rmi_dispatch::MouseRecoveryGate::new(),
+                ),
+                pump_recovery: IrqSafeSpinLock::new(
+                    narf_input_driver::usb_rmi_pump_recovery::PumpRecovery::new(
+                        narf_input_driver::usb_rmi_pump_recovery::RecoveryBudget::DEFAULT,
+                    ),
+                ),
                 mute_led: IrqSafeSpinLock::new(elan::ElanMuteLed::new(false)),
                 x_range: (0, 0xFFFF),
                 y_range: (0, 0xFFFF),
@@ -2138,6 +2282,14 @@ async fn probe_and_register(
                     quirks,
                 },
                 pump: IrqSafeSpinLock::new(PumpState::new()),
+                mouse_gate: IrqSafeSpinLock::new(
+                    narf_input_driver::usb_rmi_dispatch::MouseRecoveryGate::new(),
+                ),
+                pump_recovery: IrqSafeSpinLock::new(
+                    narf_input_driver::usb_rmi_pump_recovery::PumpRecovery::new(
+                        narf_input_driver::usb_rmi_pump_recovery::RecoveryBudget::DEFAULT,
+                    ),
+                ),
                 mute_led: IrqSafeSpinLock::new(elan::ElanMuteLed::new(has_led)),
                 x_range: (0, params.max_x as i32),
                 y_range: (0, params.max_y as i32),
@@ -2191,14 +2343,55 @@ fn pump_report(binding: &RmiElanBinding, report: &[u8]) -> usize {
             // Physical-button report of a `HAS_PHYS_BUTTONS`
             // device (issue #2781, Linux `rmi_event`,
             // `hid-rmi.c:419`): its Button usages reach the RMI
-            // node. Any other report is an ATTN candidate.
+            // node. When the report also carries non-button
+            // usages (`needs_reset`), Linux schedules the
+            // ATTN-mode reset — the device fell back to mouse
+            // emulation. The I2C pump already honours this; the
+            // USB pump dropped it (issue #2795).
             if let Some(rep) = phys_buttons.as_ref().and_then(|p| p.decode(report)) {
-                return binding
+                let pushed = binding
                     .pump
                     .lock()
                     .emit_buttons(rep.buttons, &binding.evdev_node);
+                if rep.needs_reset {
+                    let _ = transport.lock().set_attn_mode();
+                }
+                return pushed;
             }
-            pump_rmi_report(binding, probe, transport, report)
+            // Report-ID dispatch (issue #2795, Linux
+            // `rmi_raw_event`, `hid-rmi.c:395-417`): read-data
+            // responses belong to a pending register read, which
+            // consumes them inside the transport — a stray one
+            // reaching the pump is dropped, never decoded as
+            // ATTN. A mouse-mode report (0x01) means the device
+            // fell out of RMI mode: re-enter ATTN mode and
+            // release tracked contacts, mirroring the I2C pump's
+            // mouse-report re-arm (#2792). Anything that is not
+            // ATTN is consumed and dropped.
+            // Dispatch through the merged report-ID decision
+            // (issue #2795): stray read-data, unknown ids and
+            // rate-limited mouse reports are consumed without
+            // touching a decoder; only a scheduled restore
+            // re-enters ATTN mode.
+            use narf_input_driver::usb_rmi_dispatch::{dispatch_report, DispatchAction};
+            let now_ms = narf_time::monotonic_ns() / 1_000_000;
+            match dispatch_report(report, false, &mut binding.mouse_gate.lock(), now_ms) {
+                DispatchAction::Attn => pump_rmi_report(binding, probe, transport, report),
+                DispatchAction::ScheduleAttnRestore => {
+                    let _ = transport.lock().set_attn_mode();
+                    binding.mouse_gate.lock().restore_finished();
+                    binding.pump.lock().release_all(
+                        binding.x_range,
+                        binding.y_range,
+                        &binding.evdev_node,
+                    )
+                }
+                DispatchAction::ConsumeMouseReport
+                | DispatchAction::DropStrayReadData
+                | DispatchAction::CompleteRead
+                | DispatchAction::ConsumeUnknown { .. }
+                | DispatchAction::DropEmpty => 0,
+            }
         }
         RmiElanKind::Elan { params, .. } => pump_elan_report(binding, params.max_y, report),
     }
@@ -2220,10 +2413,75 @@ pub fn pump_all(xhci_dev: &Xhci) -> usize {
             match xhci_dev.poll_interrupt_in(binding.slot_id, binding.in_dci, &mut buf) {
                 Ok(Some(n)) => {
                     reports += 1;
+                    binding.pump_recovery.lock().on_success();
                     total += pump_report(binding, &buf[..n.min(RMI_ELAN_IN_BUF_BYTES)]);
                 }
                 Ok(None) => break,
-                Err(_) => break,
+                Err(e) => {
+                    // Pump errors were swallowed silently: a
+                    // persistent poll failure ended the pump with
+                    // contacts possibly held down and no trace
+                    // (issue #2795). `poll_interrupt_in` already
+                    // re-arms on a transfer-error completion; for
+                    // the other error shapes (DMA buffer gone,
+                    // re-arm itself failing) re-arm explicitly so
+                    // the endpoint is never left unarmed, release
+                    // tracked contacts so no finger stays down in
+                    // userspace, and log rate-limited (first, then
+                    // every 64th) so a wedged endpoint is visible
+                    // without flooding the console. The binding
+                    // stays registered: a transient error must not
+                    // unbind the touchpad (Linux usbhid resubmits
+                    // the URB the same way); controller-recovery
+                    // re-probe is the #2795 remainder.
+                    use core::fmt::Write as _;
+                    use core::sync::atomic::{AtomicU32, Ordering};
+                    static PUMP_ERRORS: AtomicU32 = AtomicU32::new(0);
+                    let count = PUMP_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count == 1 || count % 64 == 0 {
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "  usb-hid: rmi-elan slot={} pump poll error ({:?}, #{count}); re-arming endpoint, contacts released",
+                            binding.slot_id, e
+                        );
+                    }
+                    total += binding.pump.lock().release_all(
+                        binding.x_range,
+                        binding.y_range,
+                        &binding.evdev_node,
+                    );
+                    // Recovery ladder (issue #2795): re-arm
+                    // transient errors, reset the device
+                    // (ATTN mode re-established) at the
+                    // budget, and unregister — releasing
+                    // first, above — when the budget is
+                    // spent, instead of re-arming forever.
+                    use narf_input_driver::usb_rmi_pump_recovery::{PumpError, RecoveryAction};
+                    let action = binding.pump_recovery.lock().on_error(PumpError::Timeout);
+                    match action {
+                        RecoveryAction::Rearm { .. } | RecoveryAction::ClearHaltAndRearm { .. } => {
+                            let _ = xhci_dev.arm_interrupt_in(
+                                binding.slot_id,
+                                binding.in_dci,
+                                RMI_ELAN_IN_BUF_BYTES as u32,
+                            );
+                        }
+                        RecoveryAction::ResetDevice => {
+                            if let RmiElanKind::Rmi { transport, .. } = &binding.kind {
+                                let _ = transport.lock().set_attn_mode();
+                            }
+                            let _ = xhci_dev.arm_interrupt_in(
+                                binding.slot_id,
+                                binding.in_dci,
+                                RMI_ELAN_IN_BUF_BYTES as u32,
+                            );
+                        }
+                        RecoveryAction::Unregister { .. } => {
+                            unregister_rmi_elan_evdev(xhci_dev.id(), binding.slot_id);
+                        }
+                    }
+                    break;
+                }
             }
         }
         // Completed interrupt-IN transfers are activity on the
@@ -2258,17 +2516,54 @@ pub fn unregister_rmi_elan_evdev(controller: u8, slot_id: u8) {
     }
 }
 
+/// What controller recovery does to one RMI/Elan binding
+/// (issue #2795): Linux `rmi_post_resume` re-establishes
+/// ATTN mode and resumes the same transport, where NARF
+/// dropped every binding on an epoch change with no
+/// re-probe path.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RecoveryRebindAction {
+    /// No epoch change: the binding is untouched.
+    Keep,
+    /// Epoch changed under a live binding: release held
+    /// contacts, re-establish ATTN mode, re-register.
+    ReleaseAndReprobe,
+    /// Epoch changed with nothing bound: nothing to do.
+    Noop,
+}
+
+/// Decide the recovery action for one binding.
+pub fn recovery_rebind_action(epoch_changed: bool, binding_present: bool) -> RecoveryRebindAction {
+    match (epoch_changed, binding_present) {
+        (false, _) => RecoveryRebindAction::Keep,
+        (true, true) => RecoveryRebindAction::ReleaseAndReprobe,
+        (true, false) => RecoveryRebindAction::Noop,
+    }
+}
+
 /// Unregister every RMI/Elan touchpad bound on `controller`.
 /// Called on a controller recovery epoch change.
+///
+/// Held contacts are released through the evdev node BEFORE the
+/// binding is dropped (#2795, the ReleaseAndReprobe arm's first
+/// half): recovery used to drop bindings with fingers possibly
+/// down, and since the node is unregistered in the same breath
+/// userspace never saw the releases — a stuck contact survived
+/// the recovery that was supposed to clear it. Same release the
+/// pump-error and mouse-mode paths already perform.
 pub fn unregister_all_rmi_elan(controller: u8) {
-    let slots: Vec<u8> = RMI_ELAN_DEVICES
-        .of(controller)
-        .lock()
-        .iter()
-        .map(|b| b.slot_id)
-        .collect();
-    for slot in slots {
-        unregister_rmi_elan_evdev(controller, slot);
+    let bindings: Vec<Arc<RmiElanBinding>> = {
+        let g = RMI_ELAN_DEVICES.of(controller).lock();
+        g.clone()
+    };
+    for binding in &bindings {
+        if recovery_rebind_action(true, true) == RecoveryRebindAction::ReleaseAndReprobe {
+            binding
+                .pump
+                .lock()
+                .release_all(binding.x_range, binding.y_range, &binding.evdev_node);
+        }
+        unregister_rmi_elan_evdev(controller, binding.slot_id);
     }
 }
 
@@ -2617,7 +2912,7 @@ pub(crate) mod tests {
         // Caps and pump sized to the advertised object count
         // (issue #2787), mirroring the production bind path.
         let pump_slots = probe.sensor_slots();
-        let caps = rmi_caps_with(pump_slots, phys_buttons.as_ref());
+        let caps = rmi_caps_with(pump_slots, phys_buttons.as_ref(), &probe.f30_buttons);
         let (evdev_id, evdev_node) = ROUTER.register_device(caps);
         Arc::new(RmiElanBinding {
             slot_id: 7,
@@ -2625,11 +2920,19 @@ pub(crate) mod tests {
             interface_num: 0,
             hub_port: None,
             kind: RmiElanKind::Rmi {
-                probe,
+                probe: Box::new(probe),
                 transport: IrqSafeSpinLock::new(Box::new(transport)),
                 phys_buttons,
             },
             pump: IrqSafeSpinLock::new(PumpState::new_with_slots(pump_slots)),
+            mouse_gate: IrqSafeSpinLock::new(
+                narf_input_driver::usb_rmi_dispatch::MouseRecoveryGate::new(),
+            ),
+            pump_recovery: IrqSafeSpinLock::new(
+                narf_input_driver::usb_rmi_pump_recovery::PumpRecovery::new(
+                    narf_input_driver::usb_rmi_pump_recovery::RecoveryBudget::DEFAULT,
+                ),
+            ),
             mute_led: IrqSafeSpinLock::new(elan::ElanMuteLed::new(false)),
             x_range: (0, 0xFFFF),
             y_range: (0, 0xFFFF),
@@ -2667,6 +2970,14 @@ pub(crate) mod tests {
                 quirks,
             },
             pump: IrqSafeSpinLock::new(PumpState::new()),
+            mouse_gate: IrqSafeSpinLock::new(
+                narf_input_driver::usb_rmi_dispatch::MouseRecoveryGate::new(),
+            ),
+            pump_recovery: IrqSafeSpinLock::new(
+                narf_input_driver::usb_rmi_pump_recovery::PumpRecovery::new(
+                    narf_input_driver::usb_rmi_pump_recovery::RecoveryBudget::DEFAULT,
+                ),
+            ),
             mute_led: IrqSafeSpinLock::new(elan::ElanMuteLed::new(has_led)),
             x_range: (0, params.max_x as i32),
             y_range: (0, params.max_y as i32),
@@ -3162,12 +3473,16 @@ pub(crate) mod tests {
             max_packet: 64,
             kind: EndpointKind::InterruptIn,
             interval: 10,
+
+            companion: None,
         };
         let out_ep = EndpointConfig {
             ep_addr: 0x02,
             max_packet: 64,
             kind: EndpointKind::InterruptOut,
             interval: 10,
+
+            companion: None,
         };
         if output_report_size(&parsed, Some(&out_ep), &in_ep) != 20 {
             return TestResult::Fail("Output-item size must be 19 body + 1 ID byte");
@@ -3567,6 +3882,74 @@ pub(crate) mod tests {
     kernel_test_in!(
         "drivers/usb/hid/rmi-elan",
         smoke_rmi_phys_buttons_quirk_skips_f30
+    );
+
+    fn smoke_rmi_usb_pump_mouse_mode_rearm_releases() -> TestResult {
+        // Issue #2795: a mouse-mode report (0x01) on an RMI-bound
+        // USB device re-arms ATTN mode and releases tracked
+        // contacts; a stray read-data report (0x0B) is dropped
+        // without touching contact state.
+        let fake = FakeUsbHidIo::new(rmi_page_image());
+        let mut transport = HidRmiTransport::new(fake, 19, DeviceQuirks::empty());
+        if transport.set_mode(rmi::RMI_MODE_ATTN_REPORTS).is_err() {
+            return TestResult::Fail("set_mode failed over fake HID");
+        }
+        let probe = match RmiProbe::probe(&mut transport) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("RMI probe failed over fake HID"),
+        };
+        let binding = rmi_binding_for_test(probe, transport);
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+        // One finger down via ATTN.
+        let attn: Vec<u8> = alloc::vec![
+            rmi::RMI_ATTN_REPORT_ID,
+            0x06,
+            0x01, // object type: FINGER
+            0x00,
+            0x01, // X = 0x0100
+            0x00,
+            0x02, // Y = 0x0200
+            0x40, // Z
+            0x05, // Wx
+            0x06, // Wy
+        ];
+        if pump_report(&binding, &attn) < 1 {
+            ROUTER.unregister_device(binding.evdev_id);
+            return TestResult::Fail("ATTN pump pushed 0 events");
+        }
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Down => {}
+            _ => {
+                ROUTER.unregister_device(binding.evdev_id);
+                return TestResult::Fail("expected Down after ATTN");
+            }
+        }
+        // Stray read-data: dropped, contact stays down (no event).
+        if pump_report(&binding, &[rmi::RMI_READ_DATA_REPORT_ID, 0x00]) != 0
+            || pop_touch().is_some()
+        {
+            ROUTER.unregister_device(binding.evdev_id);
+            return TestResult::Fail("stray read-data must be dropped silently");
+        }
+        // Mouse-mode report: re-arm + release the held finger.
+        if pump_report(&binding, &[rmi::RMI_MOUSE_REPORT_ID, 0x00, 0x05, 0x00]) < 1 {
+            ROUTER.unregister_device(binding.evdev_id);
+            return TestResult::Fail("mouse-mode report must release contacts");
+        }
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Up => {}
+            _ => {
+                ROUTER.unregister_device(binding.evdev_id);
+                return TestResult::Fail("expected Up after mouse-mode re-arm");
+            }
+        }
+        ROUTER.unregister_device(binding.evdev_id);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_rmi_usb_pump_mouse_mode_rearm_releases
     );
 
     fn smoke_rmi_attn_pump_flips_y() -> TestResult {
@@ -4495,7 +4878,11 @@ pub(crate) mod tests {
         // A 2-slot RMI device declares FINGER + DOUBLETAP only
         // (Linux gates TRIPLETAP/QUADTAP/QUINTTAP on the slot
         // count); a 5-slot device declares all five.
-        let two = rmi_caps_with(2, None);
+        let clickpad = F30ButtonMap {
+            map: [evkey::BTN_LEFT, 0, 0, 0, 0, 0],
+            count: 1,
+        };
+        let two = rmi_caps_with(2, None, &clickpad);
         if !two.has(EventType::Key, btn::BTN_TOOL_FINGER)
             || !two.has(EventType::Key, btn::BTN_TOOL_DOUBLETAP)
             || two.has(EventType::Key, btn::BTN_TOOL_TRIPLETAP)
@@ -4505,7 +4892,7 @@ pub(crate) mod tests {
         if two.abs_info(abs::ABS_MT_TOOL_TYPE).map(|a| a.max) != Some(mt::MT_TOOL_MAX) {
             return TestResult::Fail("rmi caps must declare ABS_MT_TOOL_TYPE 0..=MT_TOOL_MAX");
         }
-        let five = rmi_caps_with(5, None);
+        let five = rmi_caps_with(5, None, &clickpad);
         for code in [
             btn::BTN_TOOL_TRIPLETAP,
             btn::BTN_TOOL_QUADTAP,
@@ -4520,6 +4907,50 @@ pub(crate) mod tests {
     kernel_test_in!(
         "drivers/usb/hid/rmi-elan",
         smoke_elan_rmi_caps_declare_tool_type_and_finger_count_keys
+    );
+
+    /// Tracker #3723: USB RMI caps follow the F$30 key map —
+    /// no mapped button advertises nothing (no invented
+    /// clickpad), one button is a BUTTONPAD clickpad, two /
+    /// three buttons advertise BTN_RIGHT / BTN_MIDDLE with no
+    /// BUTTONPAD (Linux `rmi_f30_map_gpios`).
+    fn smoke_usb_rmi_caps_follow_f30_key_map() -> TestResult {
+        use narf_input::evdev::EventType;
+        let map = |codes: &[u16]| {
+            let mut m = F30ButtonMap::default();
+            for (i, c) in codes.iter().enumerate() {
+                m.map[i] = *c;
+            }
+            m.count = codes.len() as u8;
+            m
+        };
+        let none = rmi_caps_with(5, None, &map(&[]));
+        if none.has(EventType::Key, evkey::BTN_LEFT) || none.has_prop(prop::BUTTONPAD) {
+            return TestResult::Fail("no F$30 button must advertise no button/BUTTONPAD");
+        }
+        let one = rmi_caps_with(5, None, &map(&[evkey::BTN_LEFT]));
+        if !one.has(EventType::Key, evkey::BTN_LEFT)
+            || one.has(EventType::Key, evkey::BTN_RIGHT)
+            || !one.has_prop(prop::BUTTONPAD)
+        {
+            return TestResult::Fail("one F$30 button must be BTN_LEFT + BUTTONPAD only");
+        }
+        let three = rmi_caps_with(
+            5,
+            None,
+            &map(&[evkey::BTN_LEFT, evkey::BTN_RIGHT, evkey::BTN_MIDDLE]),
+        );
+        if !three.has(EventType::Key, evkey::BTN_RIGHT)
+            || !three.has(EventType::Key, evkey::BTN_MIDDLE)
+            || three.has_prop(prop::BUTTONPAD)
+        {
+            return TestResult::Fail("three F$30 buttons must advertise L/R/M, no BUTTONPAD");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_usb_rmi_caps_follow_f30_key_map
     );
 
     /// Issue #2849: the USB pump issues monotonic tracking ids
@@ -4794,5 +5225,25 @@ pub(crate) mod tests {
     kernel_test_in!(
         "drivers/usb/hid/rmi-elan",
         smoke_elan_mute_led_userspace_path
+    );
+
+    fn smoke_usb_rmi_recovery_rebind_action() -> TestResult {
+        // Issue #2795: recovery rebind decision arms.
+        if recovery_rebind_action(false, true) != RecoveryRebindAction::Keep
+            || recovery_rebind_action(false, false) != RecoveryRebindAction::Keep
+        {
+            return TestResult::Fail("no epoch change must keep bindings");
+        }
+        if recovery_rebind_action(true, true) != RecoveryRebindAction::ReleaseAndReprobe {
+            return TestResult::Fail("epoch change + binding must re-probe");
+        }
+        if recovery_rebind_action(true, false) != RecoveryRebindAction::Noop {
+            return TestResult::Fail("epoch change, nothing bound, must noop");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_usb_rmi_recovery_rebind_action
     );
 }

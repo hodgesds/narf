@@ -47,29 +47,36 @@ pub(crate) fn sys_pread64(ctx: &mut dyn TrapContext) {
             return;
         }
     }
+    match read_at(&endpoint, ptr, requested, offset) {
+        Ok(read) => ctx.set_return(SyscallReturn::ok(read as u64)),
+        Err(errno) => ctx.set_return(errno_ret(errno)),
+    }
+}
+
+/// `vfs_read(file, buf, count, &pos)` with a position of the caller's own:
+/// everything after `ksys_pread64`'s FMODE_PREAD test. An `io_submit(2)`
+/// PREAD is the same transfer, so it runs here too. The result is the bytes
+/// read or a positive errno.
+pub(super) fn read_at(
+    endpoint: &super::CopyFdEndpoint,
+    ptr: u64,
+    requested: usize,
+    offset: u64,
+) -> Result<usize, i64> {
     if !endpoint.readable() {
-        ctx.set_return(errno_ret(EBADF));
-        return;
+        return Err(EBADF);
     }
-    if let Err(errno) = validate_rw_user_range(ptr, requested) {
-        ctx.set_return(errno_ret(errno as i64));
-        return;
-    }
+    validate_rw_user_range(ptr, requested).map_err(|errno| errno as i64)?;
     // vfs_read: rw_verify_area (offset + count past LLONG_MAX -> -EINVAL,
     // on the uncapped count), then `f_op->read`, which is -EISDIR for a
     // directory even when count == 0.
-    if let Err(errno) = rw_verify_area_file(endpoint.ops.as_ref(), offset, requested) {
-        ctx.set_return(errno_ret(errno));
-        return;
-    }
+    rw_verify_area_file(endpoint.ops.as_ref(), offset, requested)?;
     if endpoint.ops.as_dir().is_some() {
-        ctx.set_return(errno_ret(EISDIR));
-        return;
+        return Err(EISDIR);
     }
     let count = core::cmp::min(requested, LINUX_MAX_RW_COUNT);
     if count == 0 {
-        ctx.set_return(SyscallReturn::ok(0));
-        return;
+        return Ok(0);
     }
 
     // Stage the transfer in bounded chunks, exactly as `sys_read` does.
@@ -95,10 +102,7 @@ pub(crate) fn sys_pread64(ctx: &mut dyn TrapContext) {
             endpoint.read_options(),
         ) {
             Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
-            Err(crate::killable_wait::Killed) => {
-                ctx.set_return(errno_ret(EINTR));
-                return;
-            }
+            Err(crate::killable_wait::Killed) => return Err(EINTR),
         };
         let read = match outcome {
             Ok(0) => break,
@@ -108,20 +112,17 @@ pub(crate) fn sys_pread64(ctx: &mut dyn TrapContext) {
             // iov length.
             Ok(_) => {
                 if total == 0 {
-                    ctx.set_return(errno_ret(EINVAL));
-                    return;
+                    return Err(EINVAL);
                 }
                 break;
             }
             Err(narf_filesystem::FsError::WouldBlock) if total == 0 => {
-                ctx.set_return(errno_ret(EAGAIN));
-                return;
+                return Err(EAGAIN);
             }
             Err(narf_filesystem::FsError::WouldBlock) => break,
             Err(error) => {
                 if total == 0 {
-                    ctx.set_return(errno_ret(copy_fs_errno(error)));
-                    return;
+                    return Err(copy_fs_errno(error));
                 }
                 break;
             }
@@ -130,8 +131,7 @@ pub(crate) fn sys_pread64(ctx: &mut dyn TrapContext) {
         // guarded copy still catches a protection change racing it.
         if let Err(errno) = unsafe { copy_to_user(ptr + total as u64, &staging[..read]) } {
             if total == 0 {
-                ctx.set_return(errno_ret(errno as i64));
-                return;
+                return Err(errno as i64);
             }
             break;
         }
@@ -147,6 +147,6 @@ pub(crate) fn sys_pread64(ctx: &mut dyn TrapContext) {
     // same read(2)-path readahead state machine (#743); a `pread` at
     // an unexpected offset resets the pattern exactly as a
     // non-sequential `read` does.
-    handler_sys_read::note_read_for_readahead(&endpoint, read_start, total);
-    ctx.set_return(SyscallReturn::ok(total as u64));
+    handler_sys_read::note_read_for_readahead(endpoint, read_start, total);
+    Ok(total)
 }

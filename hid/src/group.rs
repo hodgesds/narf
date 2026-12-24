@@ -158,22 +158,18 @@ pub fn scan_group(d: &ReportDescriptor, vendor: u16, _product: u16) -> HidGroup 
                 if f.flags.contains(FieldFlags::CONSTANT) {
                     continue;
                 }
-                if f.usages
-                    .iter()
-                    .any(|&(p, u)| p == digitizer::PAGE && u == digitizer::CONTACT_ID)
-                {
+                if f.as_linux.usage_ranges.iter().any(|&(p, first, last)| {
+                    p == digitizer::PAGE && (first..=last).contains(&digitizer::CONTACT_ID)
+                }) {
                     group = HidGroup::Multitouch;
                 }
             }
             FieldKind::Feature => {
-                for &(p, u) in &f.usages {
-                    if (p, u) == WIN8_FEATURE_USAGE_C5
-                        && f.report_count == 256
-                        && f.report_size == 8
-                    {
-                        mt_win8 = true;
-                    }
-                    if (p, u) == WIN8_FEATURE_USAGE_C6 && f.report_count == 1 && f.report_size == 8
+                for &(p, first, last) in &f.as_linux.usage_ranges {
+                    let has = |(page, u): (u16, u16)| p == page && (first..=last).contains(&u);
+                    if f.report_size == 8
+                        && ((has(WIN8_FEATURE_USAGE_C5) && f.report_count == 256)
+                            || (has(WIN8_FEATURE_USAGE_C6) && f.report_count == 1))
                     {
                         mt_win8 = true;
                     }

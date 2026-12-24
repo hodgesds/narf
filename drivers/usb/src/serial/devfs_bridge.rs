@@ -579,8 +579,8 @@ fn decode_settings(
     // line-discipline functions in Linux; this raw pipe has no
     // ldisc, so those bits round-trip in the image untouched
     // but never reach the device — decoding them into a device
-    // flow mode would make CP210x/PL2303/CH341 refuse every
-    // vanilla tcsetattr (the cooked default image sets IXON).
+    // flow mode would fight the cooked default image, which
+    // sets IXON even when no device flow control is wanted.
     let flow = if cflag & CRTSCTS != 0 {
         FlowControl::RtsCts
     } else {
@@ -1580,10 +1580,11 @@ pub mod tests {
         smoke_ttyusb_unsupported_ioctl_and_bad_pointer
     );
 
-    /// TCSETS asking CP210x for hardware flow control refuses
-    /// typed (its SET_FLOW is unmodelled) and commits nothing —
-    /// the same refusal, bound or not, never a silent no-op.
-    fn smoke_ttyusb_tcsets_flow_refused_cp210x() -> TestResult {
+    /// TCSETS asking CP210x for hardware flow control succeeds:
+    /// CRTSCTS decodes to FlowControl::RtsCts, the family's
+    /// configure plan validates it (GET_FLOW/SET_FLOW on a bound
+    /// device), and the selection commits.
+    fn smoke_ttyusb_tcsets_flow_cp210x() -> TestResult {
         __reset_for_test();
         register_tty_usb(ChipFamily::Cp210x);
         let fd = match open_ttyusb0() {
@@ -1593,19 +1594,18 @@ pub mod tests {
         let ctx = FakeUser::new();
         // Default image + CRTSCTS.
         ctx.store(0, &image_with_cflag(0x1002 | 0x30 | 0x80 | 0x8000_0000));
-        match ioctl(&fd, TCSETS, 0, &ctx) {
-            Err(FsError::Unsupported) => {}
-            _ => return TestResult::Fail("CP210x CRTSCTS must refuse with Unsupported"),
+        if ioctl(&fd, TCSETS, 0, &ctx) != Ok(0) {
+            return TestResult::Fail("CP210x CRTSCTS TCSETS must succeed");
         }
         let s = get_port(0).unwrap().lock().settings;
-        if s != LineSettings::default() {
-            return TestResult::Fail("a refused TCSETS must not commit any settings");
+        if s.flow != FlowControl::RtsCts {
+            return TestResult::Fail("CP210x CRTSCTS must commit RtsCts flow");
         }
         TestResult::Pass
     }
     kernel_test_in!(
         "drivers/usb/serial/devfs_bridge",
-        smoke_ttyusb_tcsets_flow_refused_cp210x
+        smoke_ttyusb_tcsets_flow_cp210x
     );
 
     /// FIONREAD counts the RX ring; TCFLSH flushes per its

@@ -583,7 +583,9 @@ fn smoke_nvme_suspend_identity_match() -> TestResult {
         rtd3e: 0,
         vwc: 1,
         oncs: 0,
+        lpa: 0,
         aerl: 3,
+        cntrltype: 1,
         subnqn: [0; 256],
     };
     let ns = super::ns::NamespaceInfo {
@@ -676,6 +678,55 @@ fn smoke_nvme_io_passthrough_refused() -> TestResult {
 }
 kernel_test_in!("drivers/nvme/flush", smoke_nvme_io_passthrough_refused);
 
+/// `NVME_IOCTL_RESET` / `NVME_IOCTL_RESCAN` (#3752) are routed to
+/// the reset/rescan paths — on a nonexistent instance they fail
+/// with an I/O error, not EOPNOTSUPP — while
+/// `NVME_IOCTL_SUBSYS_RESET` stays refused (PCIe has no fabrics
+/// subsystem). Numbers pinned to `uapi/linux/nvme_ioctl.h`.
+fn smoke_nvme_reset_rescan_ioctls() -> TestResult {
+    use narf_filesystem::{FileOps, FsError, IoctlContext};
+    struct NullCtx;
+    impl IoctlContext for NullCtx {
+        fn read(&self, _address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+            destination.fill(0);
+            Ok(())
+        }
+        fn write(&self, _address: u64, _source: &[u8]) -> Result<(), FsError> {
+            Ok(())
+        }
+        fn nonblocking(&self) -> bool {
+            false
+        }
+        fn capable(&self, _cap: u32) -> bool {
+            true
+        }
+    }
+    if super::chardev::NVME_IOCTL_RESET != 0x0000_4E44
+        || super::chardev::NVME_IOCTL_SUBSYS_RESET != 0x0000_4E45
+        || super::chardev::NVME_IOCTL_RESCAN != 0x0000_4E46
+    {
+        return TestResult::Fail("reset/rescan ioctl numbers differ from nvme_ioctl.h");
+    }
+    // Instance 250 is never installed in the harness, so the
+    // routed paths fail without touching real hardware.
+    let dev = super::chardev::NvmeCharDev::new(250);
+    for cmd in [
+        super::chardev::NVME_IOCTL_RESET,
+        super::chardev::NVME_IOCTL_RESCAN,
+    ] {
+        let mut fut = dev.ioctl_user(cmd, 0, &NullCtx);
+        if !matches!(poll_ready(fut.as_mut()), Some(Err(FsError::Io(_)))) {
+            return TestResult::Fail("RESET/RESCAN must route, not refuse as unsupported");
+        }
+    }
+    let mut fut = dev.ioctl_user(super::chardev::NVME_IOCTL_SUBSYS_RESET, 0, &NullCtx);
+    if !matches!(poll_ready(fut.as_mut()), Some(Err(FsError::Unsupported))) {
+        return TestResult::Fail("SUBSYS_RESET must stay refused on PCIe");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/nvme/flush", smoke_nvme_reset_rescan_ioctls);
+
 fn poll_ready<F: core::future::Future + ?Sized>(
     mut fut: core::pin::Pin<&mut F>,
 ) -> Option<F::Output> {
@@ -698,3 +749,350 @@ fn poll_ready<F: core::future::Future + ?Sized>(
     }
     None
 }
+
+/// Namespace handle: `NVME_IOCTL_ID` returns the nsid, SUBMIT_IO /
+/// IO_CMD numbers pinned to `nvme_ioctl.h`, and IO_CMD on a nonexistent
+/// instance routes to the I/O-queue path (NoDevice), not Unsupported.
+fn smoke_nvme_ns_handle_ioctls() -> TestResult {
+    use narf_filesystem::FsError;
+    if super::chardev::NVME_IOCTL_SUBMIT_IO != 0x4030_4E42
+        || super::chardev::NVME_IOCTL_ID != 0x0000_4E40
+    {
+        return TestResult::Fail("ns ioctl numbers differ from nvme_ioctl.h");
+    }
+    let dev = super::chardev::NvmeNsCharDev::new(250, 7);
+    // A Flush of namespace 7.
+    let caller = Caller::passthru(0x00, 0, 0).admin();
+    if !matches!(
+        caller.call(&dev, super::chardev::NVME_IOCTL_ID),
+        Some(Ok(7))
+    ) {
+        return TestResult::Fail("NVME_IOCTL_ID must return the nsid");
+    }
+    if !matches!(
+        caller.call(&dev, super::chardev::NVME_IOCTL_IO_CMD),
+        Some(Err(FsError::NoDevice))
+    ) {
+        return TestResult::Fail("IO_CMD must route to I/O queue path");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/nvme/flush", smoke_nvme_ns_handle_ioctls);
+
+/// A caller of the passthrough ioctls: the command it passes, how its
+/// descriptor is open, and whether it has `CAP_SYS_ADMIN`.
+struct Caller {
+    command: [u8; 80],
+    writable: bool,
+    admin: bool,
+}
+
+impl Caller {
+    /// `struct nvme_passthru_cmd` / `nvme_passthru_cmd64` with a buffer of
+    /// `data_len` bytes, or none for 0.
+    fn passthru(opcode: u8, cdw10: u32, data_len: u32) -> Self {
+        let mut command = [0u8; 80];
+        command[0] = opcode;
+        command[4..8].copy_from_slice(&7u32.to_le_bytes());
+        if data_len != 0 {
+            command[24..32].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        }
+        command[36..40].copy_from_slice(&data_len.to_le_bytes());
+        command[40..44].copy_from_slice(&cdw10.to_le_bytes());
+        Self {
+            command,
+            writable: false,
+            admin: false,
+        }
+    }
+
+    /// `struct nvme_user_io` for one block.
+    fn user_io(opcode: u8) -> Self {
+        let mut command = [0u8; 80];
+        command[0] = opcode;
+        command[16..24].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        Self {
+            command,
+            writable: false,
+            admin: false,
+        }
+    }
+
+    fn writable(mut self) -> Self {
+        self.writable = true;
+        self
+    }
+
+    fn admin(mut self) -> Self {
+        self.admin = true;
+        self
+    }
+
+    fn call(
+        &self,
+        node: &dyn narf_filesystem::FileOps,
+        cmd: u32,
+    ) -> Option<Result<u64, narf_filesystem::FsError>> {
+        let mut fut = node.ioctl_user(cmd, 0x1000, self);
+        poll_ready(fut.as_mut())
+    }
+}
+
+impl narf_filesystem::IoctlContext for Caller {
+    fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), narf_filesystem::FsError> {
+        destination.fill(0);
+        if address == 0x1000 {
+            let len = destination.len().min(self.command.len());
+            destination[..len].copy_from_slice(&self.command[..len]);
+        }
+        Ok(())
+    }
+    fn write(&self, _address: u64, _source: &[u8]) -> Result<(), narf_filesystem::FsError> {
+        Ok(())
+    }
+    fn nonblocking(&self) -> bool {
+        false
+    }
+    fn writable(&self) -> bool {
+        self.writable
+    }
+    fn capable(&self, cap: u32) -> bool {
+        // CAP_SYS_ADMIN.
+        cap == 21 && self.admin
+    }
+}
+
+/// I/O passthrough on a namespace handle: a command the controller does not
+/// list as supported needs `CAP_SYS_ADMIN` however the descriptor is open,
+/// SUBMIT_IO included. With the capability a read-only descriptor will do,
+/// which is how nvme-cli opens it. Instance 250 is never installed, so it
+/// lists nothing, and a command that is let through ends in NoDevice.
+fn smoke_nvme_ns_passthrough_needs_privilege() -> TestResult {
+    use super::chardev::{NVME_IOCTL_IO64_CMD, NVME_IOCTL_IO_CMD, NVME_IOCTL_SUBMIT_IO};
+    use narf_filesystem::FsError;
+    let node = super::chardev::NvmeNsCharDev::new(250, 7);
+    for cmd in [NVME_IOCTL_IO_CMD, NVME_IOCTL_IO64_CMD] {
+        // Write, Read, Dataset Management, a vendor's.
+        for opcode in [0x01, 0x02, 0x09, 0x80] {
+            let caller = Caller::passthru(opcode, 0, 512);
+            if !matches!(
+                caller.call(&node, cmd),
+                Some(Err(FsError::PermissionDenied))
+            ) {
+                return TestResult::Fail("I/O passthrough went ahead without the capability");
+            }
+            let caller = caller.writable();
+            if !matches!(
+                caller.call(&node, cmd),
+                Some(Err(FsError::PermissionDenied))
+            ) {
+                return TestResult::Fail("a writable descriptor opened an unlisted command");
+            }
+            let caller = Caller::passthru(opcode, 0, 512).admin();
+            if !matches!(caller.call(&node, cmd), Some(Err(FsError::NoDevice))) {
+                return TestResult::Fail("CAP_SYS_ADMIN must open every I/O command");
+            }
+        }
+    }
+    let io = |caller: Caller| caller.call(&node, NVME_IOCTL_SUBMIT_IO);
+    // Write, Read, Compare.
+    for opcode in [0x01, 0x02, 0x05] {
+        for caller in [Caller::user_io(opcode), Caller::user_io(opcode).writable()] {
+            if !matches!(io(caller), Some(Err(FsError::PermissionDenied))) {
+                return TestResult::Fail("SUBMIT_IO must follow the same rule as IO_CMD");
+            }
+        }
+        if !matches!(
+            io(Caller::user_io(opcode).admin()),
+            Some(Err(FsError::NoDevice))
+        ) {
+            return TestResult::Fail("CAP_SYS_ADMIN must open SUBMIT_IO");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/nvme/flush",
+    smoke_nvme_ns_passthrough_needs_privilege
+);
+
+/// Command flags, and on a namespace handle another namespace's id, are
+/// invalid whoever asks, and before privilege is looked at.
+fn smoke_nvme_passthrough_validates_command() -> TestResult {
+    use super::chardev::{
+        NVME_IOCTL_ADMIN64_CMD, NVME_IOCTL_ADMIN_CMD, NVME_IOCTL_IO64_CMD, NVME_IOCTL_IO_CMD,
+        NVME_IOCTL_SUBMIT_IO,
+    };
+    use narf_filesystem::FsError;
+    let ns = super::chardev::NvmeNsCharDev::new(250, 7);
+    let ctrl = super::chardev::NvmeCharDev::new(250);
+    let with = |mut caller: Caller, at: usize, byte: u8| {
+        caller.command[at] = byte;
+        caller
+    };
+    let invalid = |caller: Caller, node: &dyn narf_filesystem::FileOps, cmd: u32| {
+        matches!(caller.call(node, cmd), Some(Err(FsError::InvalidData)))
+            && matches!(
+                caller.admin().call(node, cmd),
+                Some(Err(FsError::InvalidData))
+            )
+    };
+    for cmd in [NVME_IOCTL_IO_CMD, NVME_IOCTL_IO64_CMD] {
+        if !invalid(with(Caller::passthru(0x02, 0, 512), 1, 0x40), &ns, cmd) {
+            return TestResult::Fail("I/O passthrough took command flags");
+        }
+        for nsid in [0, 8] {
+            if !invalid(with(Caller::passthru(0x02, 0, 512), 4, nsid), &ns, cmd) {
+                return TestResult::Fail("a namespace handle took another namespace's id");
+            }
+        }
+    }
+    for cmd in [NVME_IOCTL_ADMIN_CMD, NVME_IOCTL_ADMIN64_CMD] {
+        if !invalid(with(Caller::passthru(0x02, 0, 512), 1, 0x40), &ctrl, cmd) {
+            return TestResult::Fail("admin passthrough took command flags");
+        }
+    }
+    if !invalid(
+        with(Caller::user_io(0x02), 1, 0x40),
+        &ns,
+        NVME_IOCTL_SUBMIT_IO,
+    ) {
+        return TestResult::Fail("SUBMIT_IO took command flags");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/nvme/flush",
+    smoke_nvme_passthrough_validates_command
+);
+
+/// The controller handle: without `CAP_SYS_ADMIN` only the Identify pages
+/// that describe a namespace or the controller, into a whole page, and
+/// neither reset nor rescan. With it, every admin command but a Set Features
+/// of what the driver manages itself.
+fn smoke_nvme_ctrl_passthrough_needs_privilege() -> TestResult {
+    use super::chardev::{
+        NVME_IOCTL_ADMIN64_CMD, NVME_IOCTL_ADMIN_CMD, NVME_IOCTL_RESCAN, NVME_IOCTL_RESET,
+        NVME_IOCTL_SUBSYS_RESET,
+    };
+    use narf_filesystem::FsError;
+    let node = super::chardev::NvmeCharDev::new(250);
+    for cmd in [NVME_IOCTL_ADMIN_CMD, NVME_IOCTL_ADMIN64_CMD] {
+        // Get Log Page, Format NVM, a vendor's, Identify: active namespaces.
+        for (opcode, cdw10) in [(0x02, 0x02), (0x80, 0), (0xc0, 0), (0x06, 0x02)] {
+            let caller = Caller::passthru(opcode, cdw10, 4096).writable();
+            if !matches!(
+                caller.call(&node, cmd),
+                Some(Err(FsError::PermissionDenied))
+            ) {
+                return TestResult::Fail("admin passthrough went ahead without the capability");
+            }
+            if !matches!(
+                caller.admin().call(&node, cmd),
+                Some(Err(FsError::NoDevice))
+            ) {
+                return TestResult::Fail("CAP_SYS_ADMIN must open every admin command");
+            }
+        }
+        for cns in [0x00, 0x01, 0x05, 0x06, 0x08] {
+            if !matches!(
+                Caller::passthru(0x06, cns, 4096).call(&node, cmd),
+                Some(Err(FsError::NoDevice))
+            ) {
+                return TestResult::Fail("Identify needs no capability");
+            }
+            for short in [0, 512] {
+                if !matches!(
+                    Caller::passthru(0x06, cns, short).call(&node, cmd),
+                    Some(Err(FsError::InvalidData))
+                ) {
+                    return TestResult::Fail("Identify fills a whole page");
+                }
+            }
+        }
+        // Whatever the bits around the feature id (Save, reserved).
+        for cdw10 in [0x07, 0x0c, 0x0d, 0x0f, 0x16, 0x8000_0007] {
+            if !matches!(
+                Caller::passthru(0x09, cdw10, 0).admin().call(&node, cmd),
+                Some(Err(FsError::PermissionDenied))
+            ) {
+                return TestResult::Fail("a feature the driver manages was set");
+            }
+        }
+        // Temperature Threshold; Get Features: Number of Queues.
+        for (opcode, cdw10) in [(0x09, 0x04), (0x0a, 0x07)] {
+            if !matches!(
+                Caller::passthru(opcode, cdw10, 0).admin().call(&node, cmd),
+                Some(Err(FsError::NoDevice))
+            ) {
+                return TestResult::Fail("other features need only the capability");
+            }
+        }
+    }
+    for cmd in [NVME_IOCTL_RESET, NVME_IOCTL_RESCAN, NVME_IOCTL_SUBSYS_RESET] {
+        if !matches!(
+            Caller::passthru(0, 0, 0).writable().call(&node, cmd),
+            Some(Err(FsError::PermissionDenied))
+        ) {
+            return TestResult::Fail("reset and rescan need CAP_SYS_ADMIN");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/nvme/flush",
+    smoke_nvme_ctrl_passthrough_needs_privilege
+);
+
+/// Which I/O commands are open without `CAP_SYS_ADMIN`, by the controller's
+/// effects log and the descriptor, and how long their data are.
+fn smoke_nvme_unprivileged_io_rules() -> TestResult {
+    use super::chardev::{
+        io_cmd_unprivileged as open, io_transfer_len as len, EFFECTS_CSUPP, EFFECTS_LBCC,
+    };
+    const CHANGES: u32 = EFFECTS_CSUPP | EFFECTS_LBCC;
+    // Read and Verify, by any descriptor; Compare and Write by a writable one.
+    if !open(0x02, EFFECTS_CSUPP, false) || !open(0x0c, EFFECTS_CSUPP, false) {
+        return TestResult::Fail("a supported read command must be allowed");
+    }
+    for (opcode, effects) in [
+        (0x01, CHANGES),
+        (0x04, CHANGES),
+        (0x05, EFFECTS_CSUPP),
+        (0x08, CHANGES),
+        (0x09, CHANGES),
+        // Blocks change though the log does not say so.
+        (0x01, EFFECTS_CSUPP),
+    ] {
+        if open(opcode, effects, false) || !open(opcode, effects, true) {
+            return TestResult::Fail("a write command follows the descriptor's access mode");
+        }
+    }
+    // Not listed; another effect (namespace capability change); fabrics and
+    // vendor commands.
+    if open(0x02, 0, true)
+        || open(0x02, EFFECTS_CSUPP | 1 << 2, true)
+        || open(0x7f, EFFECTS_CSUPP, true)
+        || open(0x80, EFFECTS_CSUPP, true)
+    {
+        return TestResult::Fail("a command of unknown effect must need the capability");
+    }
+    // Scope bits and the UUID index say nothing against a command.
+    if !open(0x02, EFFECTS_CSUPP | 1 << 19 | 1 << 20, false) {
+        return TestResult::Fail("scope and UUID bits must not matter");
+    }
+    // CDW12's upper half is not part of the block count.
+    if len(0x02, 0, 0xffff_0007, 512) != Some(4096)
+        || len(0x01, 0, 0xffff, 4096) != Some(1 << 28)
+        || len(0x05, 0, 0, 512) != Some(512)
+        || len(0x00, 0, 5, 512) != Some(0)
+        || len(0x08, 0, 5, 512) != Some(0)
+        || len(0x09, 0xff, 0, 512) != Some(4096)
+        || len(0x0e, u32::MAX, 0, 512) != Some(1 << 34)
+        || len(0x19, 0, 0, 512).is_some()
+    {
+        return TestResult::Fail("transfer length wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/nvme/flush", smoke_nvme_unprivileged_io_rules);

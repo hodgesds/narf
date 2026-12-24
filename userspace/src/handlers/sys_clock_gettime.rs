@@ -28,6 +28,8 @@ fn put_user_timespec(time32: bool, buf: u64, sec: i64, nsec: i64) -> Result<(), 
 }
 
 pub(crate) fn sys_clock_gettime(ctx: &mut dyn TrapContext) {
+    use crate::time_ns::{shifted, timespec_of};
+    use narf_scheduler::narf_time::hrtimer::ClockId;
     let args = *ctx.args();
     let id = args.arg0;
     let buf = args.arg1;
@@ -69,20 +71,22 @@ pub(crate) fn sys_clock_gettime(ctx: &mut dyn TrapContext) {
             let tai = narf_scheduler::narf_time::hrtimer::tai_offset_secs();
             (w.secs.saturating_add(i64::from(tai)), w.nanos as i64)
         }
-        // `tk->tkr_mono`: the NTP-steered clock.
+        // `tk->tkr_mono`: the NTP-steered clock. This one and the two below
+        // are those of the caller's time namespace (`timens_add_monotonic`,
+        // `timens_add_boottime`).
         CLOCK_MONOTONIC | CLOCK_MONOTONIC_COARSE => {
             let ns: u64 = narf_scheduler::narf_time::monotonic_ns();
-            ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64)
+            timespec_of(shifted(ClockId::Monotonic, ns))
         }
         // `tk->tkr_raw`: the counter at its own rate, never steered.
         CLOCK_MONOTONIC_RAW => {
             let ns: u64 = narf_scheduler::narf_time::local_clock();
-            ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64)
+            timespec_of(shifted(ClockId::Monotonic, ns))
         }
         // CLOCK_BOOTTIME counts time spent suspended (`offs_boot`).
         CLOCK_BOOTTIME => {
             let ns: u64 = narf_scheduler::narf_time::boottime_ns();
-            ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64)
+            timespec_of(shifted(ClockId::Boottime, ns))
         }
         CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
             // `posix_cpu_clock_get` on CPUCLOCK_SCHED: the thread's, or the

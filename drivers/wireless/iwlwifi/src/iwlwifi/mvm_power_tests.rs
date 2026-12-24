@@ -107,6 +107,7 @@ fn domain() -> RegulatoryDomain {
             max_bandwidth_mhz: 20,
             max_power_dbm: 10,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     }
 }
@@ -919,6 +920,7 @@ fn smoke_iwl_mvm_power_linux_source_follows_iwl_mvm_set_tx_power() -> TestResult
                 max_bandwidth_mhz: 20,
                 max_power_dbm: dbm,
                 flags,
+                dfs_cac_ms: 0,
             }],
         };
         let mut low = prepare_for(TxPowerSource::Linux, [2; 6], 1, Emission::Legacy)?;

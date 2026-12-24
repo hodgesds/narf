@@ -35,9 +35,11 @@
 //! per-pin `enable_irq_wake` ends up arming on the parent.
 //!
 //! Limits: controllers are matched to `_AEI` by ACPI device path, which
-//! the AMD FCH driver uses as its name. Intel PCH communities register as
-//! `<path>.C<n>` with no ACPI-pin-to-community translation yet, so an
-//! Intel `_AEI` is logged and skipped. Linux's DMI ignore lists
+//! the AMD FCH driver and the table-driven Intel driver
+//! ([`crate::intel_pinctrl`], Sunrisepoint through Meteor Lake) use as
+//! their name, with pins in the ACPI GPIO number space. Intel SoCs
+//! without a table still register per community as `<path>.C<n>`, so
+//! their `_AEI` is logged and skipped. Linux's DMI ignore lists
 //! (`gpiolib-acpi-quirks.c`) are not carried.
 
 extern crate alloc;
@@ -413,7 +415,7 @@ pub fn install_all() -> usize {
         total += install_for_controller(&ctrl);
     }
     // A device with _AEI but no controller driver registered under its
-    // path (Intel PCH communities, unsupported controllers): say so.
+    // path (untabled Intel SoCs, unsupported controllers): say so.
     for path in narf_aml::list_all_device_paths() {
         if matched.contains(&path) {
             continue;

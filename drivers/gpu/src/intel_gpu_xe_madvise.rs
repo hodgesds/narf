@@ -430,3 +430,128 @@ pub(crate) fn apply(vm: &Vm, state: &mut State, advice: &Madvise) -> Result<bool
     }
     Ok(retained)
 }
+
+/// Global-reclaim + advertisement decision (#3510 remainder): the
+/// same-open shrinker is merged; `HAS_PURGING_SUPPORT` may be
+/// advertised only when the xe path shrinks under global reclaim
+/// (not just same-open pressure) and VRAM/WC purge is either
+/// implemented or excluded from the advertised surface. Until
+/// then the flag stays clear and retained reporting stays truthful.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PurgingSupport {
+    pub same_open_shrinker: bool,
+    pub global_reclaim_hook: bool,
+    pub vram_wc_purge: bool,
+}
+
+#[cfg(test)]
+pub(crate) const fn has_purging_support(s: PurgingSupport) -> bool {
+    s.same_open_shrinker && s.global_reclaim_hook && s.vram_wc_purge
+}
+
+/// Whether a DONTNEED object is shrinker-eligible under global
+/// reclaim: same eligibility as the same-open shrinker (unbound,
+/// unpinned, sole owner, no CPU alias/import/userptr/VRAM/WC).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PurgeEligibility {
+    pub dontneed: bool,
+    pub bound: bool,
+    pub pinned: bool,
+    pub sole_owner: bool,
+    pub cpu_alias_or_import: bool,
+    pub userptr: bool,
+    pub vram_or_wc: bool,
+}
+
+#[cfg(test)]
+pub(crate) const fn purge_eligible(e: PurgeEligibility) -> bool {
+    e.dontneed
+        && !e.bound
+        && !e.pinned
+        && e.sole_owner
+        && !e.cpu_alias_or_import
+        && !e.userptr
+        && !e.vram_or_wc
+}
+
+/// Global-reclaim purge planner (#3510 remainder): under memory
+/// pressure the shrinker walks DONTNEED objects and purges
+/// eligible backing store until the target is met. Selection is
+/// largest-first (fewest objects disturbed), ineligible objects
+/// are never selected however large, and the plan stops as
+/// soon as the target is covered -- purging more than asked
+/// would destroy retained state for nothing. The caller frees
+/// exactly the planned indices and reports retained=0 for them
+/// on a later WILLNEED.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PurgeCandidate {
+    pub bytes: u64,
+    pub eligibility: PurgeEligibility,
+}
+
+/// Plan indices into `candidates` (at most `out.len()`), returns
+/// (count, bytes covered). Allocation-free.
+#[cfg(test)]
+pub(crate) fn purge_plan(
+    candidates: &[PurgeCandidate],
+    target_bytes: u64,
+    out: &mut [usize],
+) -> (usize, u64) {
+    let mut count = 0usize;
+    let mut covered = 0u64;
+    // Repeated largest-eligible selection; candidate sets are
+    // per-open object lists, and `out` bounds the work.
+    while covered < target_bytes && count < out.len() {
+        let mut best: Option<usize> = None;
+        for (i, c) in candidates.iter().enumerate() {
+            if !purge_eligible(c.eligibility) || c.bytes == 0 {
+                continue;
+            }
+            if out[..count].contains(&i) {
+                continue;
+            }
+            if best.is_none_or(|b| c.bytes > candidates[b].bytes) {
+                best = Some(i);
+            }
+        }
+        let Some(i) = best else { break };
+        out[count] = i;
+        count += 1;
+        covered = covered.saturating_add(candidates[i].bytes);
+    }
+    (count, covered)
+}
+
+#[cfg(test)]
+mod purge_plan_tests {
+    use super::*;
+    fn cand(bytes: u64, eligible: bool) -> PurgeCandidate {
+        PurgeCandidate {
+            bytes,
+            eligibility: PurgeEligibility {
+                dontneed: eligible,
+                sole_owner: true,
+                ..PurgeEligibility::default()
+            },
+        }
+    }
+    #[test]
+    fn largest_eligible_first_and_stops_at_target() {
+        let cs = [
+            cand(10, true),
+            cand(100, false),
+            cand(50, true),
+            cand(30, true),
+        ];
+        let mut out = [0usize; 4];
+        let (n, bytes) = purge_plan(&cs, 60, &mut out);
+        assert_eq!(&out[..n], &[2, 3]);
+        assert_eq!(bytes, 80);
+        let (n, bytes) = purge_plan(&cs, 10_000, &mut out);
+        assert_eq!(n, 3);
+        assert_eq!(bytes, 90);
+    }
+}

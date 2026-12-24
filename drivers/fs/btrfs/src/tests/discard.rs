@@ -509,3 +509,116 @@ kernel_test_in!(
     "drivers/fs/btrfs/discard",
     smoke_btrfs_out_of_space_takes_back_waiting_ranges
 );
+
+/// A commit that fails before it publishes freed nothing, whatever it was
+/// about to free. The delete of a subvolume that fails leaves the subvolume
+/// in place, and the next commit, which takes the same generation, must not
+/// TRIM its blocks: they used to stay pinned by the failed commit, and that
+/// superblock released them to the discard queue.
+fn a_failed_commit_leaves_nothing_to_trim() -> Result<(), &'static str> {
+    let _trim = TrimGuard::arm();
+    let device = writable_sparse(FIXTURE_FST_SPARSE);
+    let vol = mount(&device)?;
+    apply_mount_default(&vol);
+    let root = vol.root();
+    let id = poll_once(crate::write::create_subvolume(
+        &vol,
+        root.ino(),
+        "kept",
+        false,
+    ))
+    .and_then(|r| r.ok())
+    .ok_or("subvolume creation failed")?;
+    let model = pattern(9000, 36);
+    // The file's data extent and the subvolume's root block, by physical
+    // address. The handles are gone before the delete, which refuses a
+    // subvolume something is mounted at.
+    let in_use = {
+        let child = poll_once(root.lookup_dir_async("kept"))
+            .and_then(|r| r.ok())
+            .ok_or("the subvolume was not found")?;
+        let file = create(&child, "data.bin")?;
+        put(&file, &model)?;
+        sync(&vol)?;
+        let view = BtrfsVolume::view_for_tree(vol.core(), id);
+        let data = file_data_extent(&view, file.ino()).ok_or("the file has no data extent")?;
+        let node = (view.fs_tree_root().0, vol.nodesize() as u64);
+        let mut ranges = Vec::new();
+        for (logical, len) in [data, node] {
+            let physical = vol
+                .map_logical_stripes(logical)
+                .map_err(|_| "an extent did not map")?
+                .into_iter()
+                .next()
+                .ok_or("an extent mapped nowhere")?
+                .physical;
+            ranges.push((physical / 512, len / 512));
+        }
+        ranges
+    };
+    let drain = || match poll_once(vol.core().drain_discards()) {
+        Some(()) => Ok(()),
+        None => Err("the drain pass did not finish"),
+    };
+    let delete = || {
+        poll_once(crate::write::destroy_subvolume(
+            &vol,
+            root.ino(),
+            Some("kept"),
+            None,
+        ))
+    };
+    drain()?;
+    RECORDED_TRIMS.lock().clear();
+    if !vol.pinned_extents().is_empty() {
+        return Err("extents stayed pinned after a sync");
+    }
+    let generation = vol.superblock().generation;
+
+    vol.arm_fail_before_publish();
+    if !matches!(delete(), Some(Err(FsError::Io(_)))) {
+        return Err("the delete did not fail with the commit's error");
+    }
+    if vol.transaction_aborted() || vol.superblock().generation != generation {
+        return Err("the failed commit aborted or published: this test needs neither");
+    }
+    let left_pinned = !vol.pinned_extents().is_empty();
+
+    // The next commit takes the failed one's generation number.
+    put(&create(&root, "other.bin")?, &pattern(9000, 37))?;
+    sync(&vol)?;
+    if vol.superblock().generation == generation {
+        return Err("nothing was committed after the failed delete");
+    }
+    drain()?;
+    let recorded = recorded_trims();
+    if in_use.iter().any(|&(lba, n)| covers(&recorded, lba, n)) {
+        return Err("a failed subvolume delete had the subvolume's blocks TRIMmed");
+    }
+    if left_pinned {
+        return Err("a commit that failed before publishing left its frees pinned");
+    }
+
+    // The same delete, not failed, does TRIM them: the check above can fail.
+    if !matches!(delete(), Some(Ok(()))) {
+        return Err("the subvolume could not be deleted after the failed try");
+    }
+    sync(&vol)?;
+    drain()?;
+    let recorded = recorded_trims();
+    if !in_use.iter().all(|&(lba, n)| covers(&recorded, lba, n)) {
+        return Err("deleting the subvolume did not TRIM its blocks");
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_a_failed_commit_leaves_nothing_to_trim() -> TestResult {
+    match a_failed_commit_leaves_nothing_to_trim() {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/discard",
+    smoke_btrfs_a_failed_commit_leaves_nothing_to_trim
+);

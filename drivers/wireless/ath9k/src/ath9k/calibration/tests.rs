@@ -398,6 +398,7 @@ fn smoke_ath9k_calibration_policy_span_limits_and_current_cap() -> TestResult {
             max_bandwidth_mhz: 20,
             max_power_dbm: 17,
             flags: RegFlags::empty(),
+            dfs_cac_ms: 0,
         }],
     };
     if Permission::from_domain(&domain)
@@ -415,6 +416,7 @@ fn smoke_ath9k_calibration_policy_span_limits_and_current_cap() -> TestResult {
         max_bandwidth_mhz: 20,
         max_power_dbm: 4,
         flags: RegFlags::empty(),
+        dfs_cac_ms: 0,
     });
     if Permission::from_domain(&domain).map(|p| p.ceiling) != Ok(8) {
         return TestResult::Fail("overlapping stricter policy was ignored");

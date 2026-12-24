@@ -108,6 +108,12 @@ pub fn neigh_lookup(iface: &str, ip: &[u8; 16]) -> Option<[u8; 6]> {
 }
 
 pub fn neigh_lookup_in(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> Option<[u8; 6]> {
+    // `IFF_NOARP` (`ndisc_constructor`: NUD_NOARP).
+    if let Some(ha) =
+        crate::wireguard::device::noarp_ha(iface).or_else(|| crate::xfrm::dev::noarp_ha(iface))
+    {
+        return Some(ha);
+    }
     let g = NEIGH.lock();
     g.iter()
         .find(|e| e.net_ns_id == net_ns_id && e.neigh.iface == iface && &e.neigh.ip == ip)
@@ -639,4 +645,10 @@ pub fn __reset_for_test() {
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     NEIGH.lock().retain(|entry| entry.net_ns_id != net_ns_id);
     ROUTERS.lock().retain(|entry| entry.net_ns_id != net_ns_id);
+}
+
+/// Forget the neighbours and routers of an interface that is unregistered.
+pub(crate) fn remove_interface(iface: &str) {
+    NEIGH.lock().retain(|entry| entry.neigh.iface != iface);
+    ROUTERS.lock().retain(|entry| entry.router.iface != iface);
 }

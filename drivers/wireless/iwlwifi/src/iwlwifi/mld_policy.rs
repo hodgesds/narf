@@ -813,7 +813,8 @@ mod tests {
                 freq_end_mhz: 5250,
                 max_bandwidth_mhz: 80,
                 max_power_dbm: 17,
-                flags: RegFlags::empty()
+                flags: RegFlags::empty(),
+                dfs_cac_ms: 0,
             }],
         }
     }
@@ -921,6 +922,7 @@ mod tests {
                 max_bandwidth_mhz: 80,
                 max_power_dbm: 17,
                 flags: RegFlags::NO_IR,
+                dfs_cac_ms: 0,
             });
             db.install(change);
             if fence.check().is_ok() {

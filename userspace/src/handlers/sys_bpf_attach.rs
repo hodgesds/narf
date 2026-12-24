@@ -67,6 +67,11 @@ use narf_bpf::prog::{BpfAttach, BpfProg, ProgFile};
 use narf_capabilities::{Cap, Grant};
 use narf_tracing::dispatch::ProbeHandlerInstall;
 
+/// The sockmap attach types (`narf_bpf::sockmap`), routed there before the
+/// hook table below.
+#[path = "sys_bpf_sockmap.rs"]
+mod sockmap_attach;
+
 /// `union bpf_attr`, zero-extended. Same rule and same bound as `sys_bpf.rs`:
 /// Linux accepts any size and zero-extends
 /// (`kernel/bpf/syscall.c::bpf_check_uarg_tail_zero`) so that an older binary
@@ -347,6 +352,9 @@ pub(crate) fn bpf_prog_attach(attr_uptr: u64, size: usize) -> i64 {
     if size < PA_ATTACH_FLAGS + 4 {
         return -EINVAL;
     }
+    if let Some(which) = narf_bpf::sockmap::Which::from_attach_type(u32_at(&attr, PA_ATTACH_TYPE)) {
+        return sockmap_attach::prog_attach(&attr, which);
+    }
     #[cfg(feature = "cgroup")]
     if u32_at(&attr, PA_ATTACH_TYPE) == crate::cgroup_bpf::BPF_CGROUP_DEVICE {
         return cgroup_device_attach(&attr);
@@ -384,6 +392,9 @@ pub(crate) fn bpf_prog_detach(attr_uptr: u64, size: usize) -> i64 {
     if size < PA_ATTACH_TYPE + 4 {
         return -EINVAL;
     }
+    if let Some(which) = narf_bpf::sockmap::Which::from_attach_type(u32_at(&attr, PA_ATTACH_TYPE)) {
+        return sockmap_attach::prog_detach(&attr, which);
+    }
     #[cfg(feature = "cgroup")]
     if u32_at(&attr, PA_ATTACH_TYPE) == crate::cgroup_bpf::BPF_CGROUP_DEVICE {
         return cgroup_device_detach(&attr);
@@ -405,12 +416,12 @@ pub(crate) fn bpf_prog_detach(attr_uptr: u64, size: usize) -> i64 {
 // ── BPF_CGROUP_DEVICE (cgroup v2 device controller) ─────────────────
 
 /// `cgroup_get_from_fd`: the cgroup v2 directory `fd` names, `EBADF` for an
-/// fd that is not one. Resolved by path, as `CLONE_INTO_CGROUP` does.
+/// fd that is not one or whose cgroup is gone.
 #[cfg(feature = "cgroup")]
 pub(crate) fn cgroup_from_fd(fd: u32) -> Result<Arc<narf_filesystem::cgroupfs::Cgroup>, i64> {
-    let full = crate::mqueue::fd_path(current_task_id(), fd).ok_or(-EBADF)?;
-    let rel = cgroup_rel_path(&full).ok_or(-EBADF)?;
-    narf_filesystem::cgroupfs::cgroup_by_path(&rel).ok_or(-EBADF)
+    cgroup_of_fd(current_task_id(), fd)
+        .filter(|cgroup| cgroup.is_online())
+        .ok_or(-EBADF)
 }
 
 /// `bpf_prog_get_type(fd, BPF_PROG_TYPE_CGROUP_DEVICE)`.
@@ -554,6 +565,9 @@ pub(crate) fn bpf_link_create(attr_uptr: u64, size: usize) -> i64 {
     };
     if size < LC_FLAGS + 4 {
         return -EINVAL;
+    }
+    if let Some(which) = narf_bpf::sockmap::Which::from_attach_type(u32_at(&attr, LC_ATTACH_TYPE)) {
+        return sockmap_attach::link_create(&attr, which);
     }
     // `link_create.flags`: for an XDP link they are the link's `XDP_FLAGS_*`
     // (`bpf_xdp_link_attach`: `link->flags`), which `dev_xdp_attach`
@@ -755,6 +769,9 @@ pub(crate) fn bpf_link_update(attr_uptr: u64, size: usize) -> i64 {
     if flags & !BPF_F_REPLACE != 0 {
         return -EINVAL;
     }
+    if let Some(l) = sockmap_attach::sockmap_link_from_fd(u32_at(&attr, LU_LINK_FD)) {
+        return sockmap_attach::link_update(&l, &attr, flags);
+    }
     let bpf_link = match link_from_fd(u32_at(&attr, LU_LINK_FD)) {
         Ok(l) => l,
         Err(e) => return e,
@@ -787,6 +804,9 @@ pub(crate) fn bpf_link_detach(attr_uptr: u64, size: usize) -> i64 {
     };
     if size < LD_LINK_FD + 4 {
         return -EINVAL;
+    }
+    if let Some(l) = sockmap_attach::sockmap_link_from_fd(u32_at(&attr, LD_LINK_FD)) {
+        return sockmap_attach::link_detach(&l);
     }
     let bpf_link = match link_from_fd(u32_at(&attr, LD_LINK_FD)) {
         Ok(l) => l,
@@ -833,6 +853,9 @@ pub(crate) fn bpf_prog_query(attr_uptr: u64, size: usize) -> i64 {
     #[cfg(feature = "cgroup")]
     if u32_at(&attr, Q_ATTACH_TYPE) == crate::cgroup_bpf::BPF_CGROUP_DEVICE {
         return cgroup_device_query(attr_uptr, size, &attr);
+    }
+    if let Some(which) = narf_bpf::sockmap::Which::from_attach_type(u32_at(&attr, Q_ATTACH_TYPE)) {
+        return sockmap_attach::prog_query(attr_uptr, &attr, which);
     }
     // `query_flags` selects effective vs. attached programs on a cgroup; NARF
     // has neither notion, so any bit is nonsense here rather than ignorable.

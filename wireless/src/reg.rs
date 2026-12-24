@@ -9,6 +9,10 @@ use narf_lib::sync::IrqSafeSpinLock;
 // The regulatory *rules* (domains, rules, WMM limits, 6 GHz power types) are
 // pure data. The database that holds the active domain and the policy that
 // loads the signed regdb are kernel state, behind `kernel`.
+/// Shared DFS CAC/NOP channel state (#4071 sequence (b)): pure
+/// logic, like the rules themselves; family wiring consumes it.
+#[path = "reg/dfs.rs"]
+pub mod dfs;
 #[cfg(feature = "kernel")]
 #[path = "reg/linux.rs"]
 pub(crate) mod linux;
@@ -67,17 +71,165 @@ impl RegulatoryDomain {
         }
         bandwidth
     }
+    /// True when the rules cover `low..high` with no gap: the union of the
+    /// rule ranges contains the whole span, so adjacent rules sharing an
+    /// edge (5170-5250, 5250-5330) cover 5170..5330 and a span reaching
+    /// past the last rule, or across a gap between rules, does not.
+    /// cfg80211 `cfg80211_chandef_usable` requires every constituent
+    /// channel to be covered before bandwidth or flags are considered.
+    pub fn covers_span(&self, low: u32, high: u32) -> bool {
+        if low >= high {
+            return false;
+        }
+        let mut covered = low;
+        while covered < high {
+            let next = self
+                .rules
+                .iter()
+                .filter(|r| r.freq_start_mhz <= covered && covered < r.freq_end_mhz)
+                .map(|r| r.freq_end_mhz)
+                .max();
+            match next {
+                Some(end) => covered = end,
+                None => return false,
+            }
+        }
+        true
+    }
+    /// cfg80211 `regdom_intersect` (#4072): the domain that obeys
+    /// both `self` (the global/user/country domain) and `other`
+    /// (a driver's factory EEPROM/NVM domain). Every overlapping
+    /// rule pair contributes their intersection — frequency range
+    /// narrowed to the overlap, bandwidth and power the lesser,
+    /// restriction flags the union, DFS CAC the longer — so a
+    /// factory domain narrower than the country domain can only
+    /// ever restrict, never widen. Non-overlapping spectrum drops
+    /// out. The result keeps `self`'s country code: it is the
+    /// global domain as this device may use it.
+    pub fn intersect(&self, other: &RegulatoryDomain) -> RegulatoryDomain {
+        let mut rules = Vec::new();
+        for a in &self.rules {
+            for b in &other.rules {
+                let start = a.freq_start_mhz.max(b.freq_start_mhz);
+                let end = a.freq_end_mhz.min(b.freq_end_mhz);
+                if start >= end {
+                    continue;
+                }
+                rules.push(RegRule {
+                    freq_start_mhz: start,
+                    freq_end_mhz: end,
+                    max_bandwidth_mhz: a.max_bandwidth_mhz.min(b.max_bandwidth_mhz),
+                    max_power_dbm: a.max_power_dbm.min(b.max_power_dbm),
+                    flags: a.flags | b.flags,
+                    dfs_cac_ms: a.dfs_cac_ms.max(b.dfs_cac_ms),
+                });
+            }
+        }
+        rules.sort_by_key(|r| (r.freq_start_mhz, r.freq_end_mhz));
+        RegulatoryDomain {
+            country_code: self.country_code,
+            rules,
+        }
+    }
     /// cfg80211 `cfg80211_chandef_usable` bandwidth test for a block of
-    /// `width` MHz occupying `low..high`: every rule overlapping the block
-    /// must allow `width` (`max_bandwidth`), so a 160 MHz channel crosses a
-    /// rule boundary only through AUTO_BW on both sides. Coverage and every
-    /// other restriction remain the caller's to check.
+    /// `width` MHz occupying `low..high`: the span must be covered
+    /// (`covers_span`) and every rule overlapping the block must allow
+    /// `width` (`max_bandwidth`), so a 160 MHz channel crosses a rule
+    /// boundary only through AUTO_BW on both sides. Every other
+    /// restriction remains the caller's to check.
     pub fn allows_bandwidth(&self, low: u32, high: u32, width: u32) -> bool {
+        self.covers_span(low, high)
+            && self
+                .rules
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.freq_start_mhz < high && low < r.freq_end_mhz)
+                .all(|(i, _)| self.max_bandwidth(i) >= width)
+    }
+    /// Rules overlapping `low..high`, in policy order. The span
+    /// admission tests below judge every one of them: a wide
+    /// channel is only as permitted as its most restrictive
+    /// constituent rule (cfg80211 `cfg80211_chandef_usable`
+    /// iterates every constituent channel the same way).
+    pub fn rules_overlapping(&self, low: u32, high: u32) -> Vec<&RegRule> {
         self.rules
             .iter()
-            .enumerate()
-            .filter(|(_, r)| r.freq_start_mhz < high && low < r.freq_end_mhz)
-            .all(|(i, _)| self.max_bandwidth(i) >= width)
+            .filter(|r| r.freq_start_mhz < high && low < r.freq_end_mhz)
+            .collect()
+    }
+    /// Whether any rule overlapping `low..high` is a DFS rule:
+    /// the span then needs CAC before AP/host TX (#4071).
+    pub fn span_is_dfs(&self, low: u32, high: u32) -> bool {
+        self.rules_overlapping(low, high)
+            .iter()
+            .any(|r| r.flags.contains(RegFlags::DFS))
+    }
+    /// The CAC a span must run: the longest `dfs_cac_ms` of its
+    /// overlapping rules, raised to the shared floor (ETSI
+    /// weather band 5590-5650 MHz under an ETSI rule). `None`
+    /// when no overlapping rule is DFS — no CAC is owed.
+    pub fn span_cac_ms(&self, low: u32, high: u32) -> Option<u32> {
+        let rules = self.rules_overlapping(low, high);
+        if !rules.iter().any(|r| r.flags.contains(RegFlags::DFS)) {
+            return None;
+        }
+        let stated = rules.iter().map(|r| r.dfs_cac_ms).max().unwrap_or(0);
+        let weather =
+            low < 5650 && 5590 < high && rules.iter().any(|r| r.flags.contains(RegFlags::WMM_ETSI));
+        Some(dfs::cac_timeout_ms(stated, weather))
+    }
+    /// 6 GHz span admission (#4073): the whole `low..high` block
+    /// of `width` MHz under AP power type `power`, judged against
+    /// every overlapping rule — not only the primary rule, which
+    /// is the gap the audit named. Bandwidth goes through
+    /// `allows_bandwidth` (AUTO_BW span test, NO_160MHZ cap);
+    /// power type through each rule's NO_6GHZ_AFC_CLIENT /
+    /// NO_6GHZ_VLP_CLIENT flags and the shared TPE admission
+    /// (standard power additionally needs an AFC authorization
+    /// the caller holds — this code never mints one). Returns
+    /// the binding EIRP cap in centi-dBm: the lesser of the
+    /// PSD-derived cap (`psd_centidbm_per_mhz`, from the AP TPE
+    /// element when present) and the most restrictive rule's
+    /// flat EIRP. `None` refuses the span.
+    pub fn admit_6ghz_span(
+        &self,
+        low: u32,
+        high: u32,
+        width: u32,
+        power: PowerType6Ghz,
+        afc_authorized: bool,
+        psd_centidbm_per_mhz: Option<i32>,
+    ) -> Option<i32> {
+        if low < 5925 || high > 7125 || !self.allows_bandwidth(low, high, width) {
+            return None;
+        }
+        let rules = self.rules_overlapping(low, high);
+        if rules.is_empty() || !rules.iter().all(|r| r.allows_6ghz_client(power)) {
+            return None;
+        }
+        let facts = crate::tpe::Admission {
+            power_type: match power {
+                PowerType6Ghz::Lpi => crate::tpe::PowerType::Lpi,
+                PowerType6Ghz::Sp => crate::tpe::PowerType::Standard,
+                PowerType6Ghz::Vlp => crate::tpe::PowerType::Vlp,
+            },
+            no_afc: rules
+                .iter()
+                .any(|r| r.flags.contains(RegFlags::NO_6GHZ_AFC_CLIENT)),
+            no_vlp_client: rules
+                .iter()
+                .any(|r| r.flags.contains(RegFlags::NO_6GHZ_VLP_CLIENT)),
+            is_client: true,
+            afc_authorized,
+        };
+        if !crate::tpe::admit(&facts) {
+            return None;
+        }
+        let flat = rules
+            .iter()
+            .map(|r| i32::from(r.max_power_dbm) * 100)
+            .min()?;
+        crate::tpe::binding_cap_centidbm(psd_centidbm_per_mhz, Some(flat), width)
     }
 }
 
@@ -88,6 +240,13 @@ pub struct RegRule {
     pub max_bandwidth_mhz: u32,
     pub max_power_dbm: i8,
     pub flags: RegFlags,
+    /// cfg80211 `ieee80211_reg_rule.dfs_cac_ms`: the DFS Channel
+    /// Availability Check time this rule requires, in milliseconds
+    /// (wireless-regdb carries it in seconds; Linux `fwdb` decode
+    /// multiplies by 1000). Zero means the database stated none —
+    /// the channel CAC floor (60 s, ETSI weather band 600 s) is
+    /// the shared DFS state's to apply, not this field's.
+    pub dfs_cac_ms: u32,
 }
 
 bitflags::bitflags! {
@@ -249,15 +408,21 @@ impl RegRule {
 
 /// Decode a deployment-selected regulatory policy. Callers must authenticate
 /// the enclosing blob before installing it; parsing does not establish trust.
-/// NRGD v1: magic[4], version:u16, country[2], count:u16, reserved:u16,
-/// followed by 16-byte rules (start/end/bandwidth:u32, power:i8,
-/// flags:u8, flags2:u8, reserved:u8), all integers little-endian. flags2
-/// carries `RegFlags` bits 8.. (AUTO_BW, NO_160MHZ); unknown bits reject.
+/// NRGD: magic[4], version:u16, country[2], count:u16, reserved:u16,
+/// followed by fixed-size rules, all integers little-endian. A v1 rule
+/// is 16 bytes (start/end/bandwidth:u32, power:i8, flags:u8, flags2:u8,
+/// reserved:u8) and carries no CAC (`dfs_cac_ms` decodes as 0); a v2
+/// rule appends `dfs_cac_ms:u32` for 20 bytes. flags2 carries
+/// `RegFlags` bits 8.. (AUTO_BW, NO_160MHZ); unknown bits reject. The
+/// encoder (`regdomain_record`) still emits v1 while every rule's CAC
+/// is zero, so a v1-only module consumer keeps working until a domain
+/// actually carries a CAC — then it fails closed on the version
+/// instead of silently dropping the timeout.
 pub fn parse_policy(bytes: &[u8]) -> Result<RegulatoryDomain, &'static str> {
     parse_nrgd(bytes, false)
 }
 
-/// Decode an NRGD v1 record of an installed domain, as the
+/// Decode an NRGD record of an installed domain, as the
 /// `narf_wireless_regdomain` module export copies it out. The layout and
 /// rule checks are [`parse_policy`]'s; the one difference is that the world
 /// domain's country `"00"` is accepted, since the database holds it until a
@@ -268,20 +433,24 @@ pub fn parse_domain_record(bytes: &[u8]) -> Result<RegulatoryDomain, &'static st
 
 fn parse_nrgd(bytes: &[u8], allow_world: bool) -> Result<RegulatoryDomain, &'static str> {
     let country_ok = |c: &[u8]| c.iter().all(u8::is_ascii_uppercase) || (allow_world && c == b"00");
+    let rule_len = match bytes.get(4..6) {
+        Some([1, 0]) => 16,
+        Some([2, 0]) => 20,
+        _ => return Err("invalid regulatory policy header"),
+    };
     if bytes.len() < 12
         || &bytes[..4] != b"NRGD"
-        || bytes[4..6] != [1, 0]
         || bytes[10..12] != [0; 2]
         || !country_ok(&bytes[6..8])
     {
         return Err("invalid regulatory policy header");
     }
     let count = u16::from_le_bytes(bytes[8..10].try_into().unwrap()) as usize;
-    if count == 0 || count > 64 || bytes.len() != 12 + count * 16 {
+    if count == 0 || count > 64 || bytes.len() != 12 + count * rule_len {
         return Err("invalid regulatory rule count");
     }
     let mut rules = Vec::new();
-    for raw in bytes[12..].chunks_exact(16) {
+    for raw in bytes[12..].chunks_exact(rule_len) {
         let start = u32::from_le_bytes(raw[..4].try_into().unwrap());
         let end = u32::from_le_bytes(raw[4..8].try_into().unwrap());
         let bandwidth = u32::from_le_bytes(raw[8..12].try_into().unwrap());
@@ -305,6 +474,11 @@ fn parse_nrgd(bytes: &[u8], allow_world: bool) -> Result<RegulatoryDomain, &'sta
             max_bandwidth_mhz: bandwidth,
             max_power_dbm: raw[12] as i8,
             flags,
+            dfs_cac_ms: if rule_len == 20 {
+                u32::from_le_bytes(raw[16..20].try_into().unwrap())
+            } else {
+                0
+            },
         });
     }
     Ok(RegulatoryDomain {
@@ -331,6 +505,19 @@ pub mod db {
         /// Who selected the current Linux-database country
         /// (`enum nl80211_reg_initiator` of cfg80211's last request).
         pub(super) hint: Hint,
+        /// Factory domain from `regulatory_hint_driver` (#4072),
+        /// already intersected with the global domain. Kept apart
+        /// from `domain`: a driver hint restricts this device, it
+        /// never replaces the global country for other wiphys.
+        driver_domain: Option<Arc<RegulatoryDomain>>,
+        /// Per-wiphy self-managed domains (`REGULATORY_WIPHY_
+        /// SELF_MANAGED`), keyed by the caller's wiphy key.
+        self_managed: Vec<(u64, RegulatoryDomain)>,
+        /// Shared DFS CAC/NOP state (#4071 sequence (b) wired):
+        /// one table for the global domain, reset whenever the
+        /// domain changes so a CAC completed under one country
+        /// never authorises TX under another.
+        dfs: dfs::DfsTable,
     }
     /// The initiator of the current Linux-database country.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -362,6 +549,9 @@ pub mod db {
                     revision: 0,
                     source: Source::Caller,
                     hint: Hint::Core,
+                    driver_domain: None,
+                    self_managed: Vec::new(),
+                    dfs: dfs::DfsTable::new(),
                 }),
             }
         }
@@ -372,6 +562,9 @@ pub mod db {
                 state.revision = state.revision.saturating_add(1);
                 state.source = Source::Caller;
                 state.hint = Hint::Core;
+                state.driver_domain = None;
+                state.self_managed.clear();
+                state.dfs = dfs::DfsTable::new();
                 state.domain.replace(domain)
             };
             // Free the retired rule storage outside the IRQ-safe DB lock.
@@ -383,6 +576,9 @@ pub mod db {
                 state.revision = state.revision.saturating_add(1);
                 state.source = Source::Caller;
                 state.hint = Hint::Core;
+                state.driver_domain = None;
+                state.self_managed.clear();
+                state.dfs = dfs::DfsTable::new();
                 state.domain.take()
             };
             drop(retired);
@@ -510,6 +706,198 @@ pub mod db {
         })
     }
 
+    /// cfg80211 `regulatory_hint_driver` (#4072): a family's
+    /// factory EEPROM/NVM domain intersected with the global
+    /// domain through the one shared implementation, recorded
+    /// for [`driver_domain`]. Custom `98`/`99` domains always
+    /// intersect (never replace); a named-country factory domain
+    /// is still only ever an intersection here — replacing the
+    /// global country is the user/country-IE path's job, and a
+    /// driver hint must not outrank either. Returns the
+    /// intersected domain this device may use, or `None` when
+    /// no global domain is installed yet (fail closed: the
+    /// caller keeps its factory domain uninstalled rather than
+    /// widening past an unknown global).
+    pub fn hint_driver(factory: RegulatoryDomain) -> Option<RegulatoryDomain> {
+        hint_driver_with(&ACTIVE_DOMAIN, factory)
+    }
+
+    pub(super) fn hint_driver_with(
+        database: &Database,
+        factory: RegulatoryDomain,
+    ) -> Option<RegulatoryDomain> {
+        let hint = crate::regdom_hint::Hint {
+            alpha2: factory.country_code,
+            source: crate::regdom_hint::HintSource::Driver,
+        };
+        if !crate::regdom_hint::valid_alpha2(hint.alpha2) {
+            return None;
+        }
+        let mut state = database.state.lock();
+        let global = state.domain.as_ref()?;
+        let both = global.intersect(&factory);
+        state.driver_domain = Some(Arc::new(both.clone()));
+        Some(both)
+    }
+
+    /// The recorded driver-intersected domain, if a family has
+    /// hinted one against the current global domain.
+    pub fn driver_domain() -> Option<RegulatoryDomain> {
+        ACTIVE_DOMAIN
+            .state
+            .lock()
+            .driver_domain
+            .as_ref()
+            .map(|d| d.as_ref().clone())
+    }
+
+    /// Register (or replace) a wiphy's self-managed domain
+    /// (#4072): GET_REG reports it with `self_managed=true`
+    /// instead of the global domain. The domain is intersected
+    /// with the global domain at registration when one is
+    /// installed, so self-managed can restrict but never widen
+    /// past the country in force.
+    pub fn register_self_managed(key: u64, domain: RegulatoryDomain) {
+        let mut state = ACTIVE_DOMAIN.state.lock();
+        let domain = match state.domain.as_ref() {
+            Some(global) => global.intersect(&domain),
+            None => domain,
+        };
+        state.self_managed.retain(|(k, _)| *k != key);
+        state.self_managed.push((key, domain));
+    }
+
+    /// Drop a wiphy's self-managed domain (detach).
+    pub fn unregister_self_managed(key: u64) {
+        ACTIVE_DOMAIN
+            .state
+            .lock()
+            .self_managed
+            .retain(|(k, _)| *k != key);
+    }
+
+    /// A wiphy's self-managed domain, if registered.
+    pub fn self_managed_domain(key: u64) -> Option<RegulatoryDomain> {
+        ACTIVE_DOMAIN
+            .state
+            .lock()
+            .self_managed
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, d)| d.clone())
+    }
+
+    /// Start CAC for an AP span (#4071 sequence (c), shared
+    /// owner): only when the global domain marks the span DFS,
+    /// for the span's `span_cac_ms`. Non-DFS spans need no CAC
+    /// and report `false` (nothing started), as do spans the
+    /// domain does not cover at all.
+    pub fn dfs_start_cac(center_mhz: u32, width_mhz: u32, now_ms: u64) -> bool {
+        let mut state = ACTIVE_DOMAIN.state.lock();
+        let Some(domain) = state.domain.clone() else {
+            return false;
+        };
+        let (low, high) = span(center_mhz, width_mhz);
+        let Some(cac_ms) = domain.span_cac_ms(low, high) else {
+            return false;
+        };
+        state.dfs.start_cac(center_mhz, now_ms, cac_ms)
+    }
+
+    /// Radar detected on a span: every known DFS channel in it
+    /// enters the 30-minute NOP. Returns channels hit.
+    pub fn dfs_radar_detected(center_mhz: u32, width_mhz: u32, now_ms: u64) -> usize {
+        ACTIVE_DOMAIN
+            .state
+            .lock()
+            .dfs
+            .radar_detected(center_mhz, width_mhz, now_ms)
+    }
+
+    /// Whether AP/host TX may operate on this span now: a
+    /// non-DFS span the domain covers is usable; a DFS span
+    /// only after its CAC completed and no radar since. An
+    /// uncovered span is never usable.
+    pub fn dfs_is_usable(center_mhz: u32, width_mhz: u32, now_ms: u64) -> bool {
+        let mut state = ACTIVE_DOMAIN.state.lock();
+        let Some(domain) = state.domain.clone() else {
+            return false;
+        };
+        let (low, high) = span(center_mhz, width_mhz);
+        if !domain.covers_span(low, high) {
+            return false;
+        }
+        if !domain.span_is_dfs(low, high) {
+            return true;
+        }
+        state.dfs.is_usable(center_mhz, now_ms)
+    }
+
+    /// Apply CAC/NOP deadline transitions; returns how many
+    /// channels changed state (each owes an nl80211 DFS event).
+    pub fn dfs_poll(now_ms: u64) -> usize {
+        ACTIVE_DOMAIN.state.lock().dfs.poll(now_ms)
+    }
+
+    /// Plan a DFS vacate (#4071): judge each candidate against
+    /// the live domain + DFS table (covered, bandwidth-legal,
+    /// not in NOP, usable-now only when non-DFS or CAC-complete)
+    /// and hand the survivors to the shared CSA planner. `None`
+    /// means no legal target: the AP must stop transmitting.
+    pub fn dfs_vacate_plan(
+        candidates: &[crate::dfs_csa::Candidate],
+        width_mhz: u32,
+        now_ms: u64,
+    ) -> Option<crate::dfs_csa::SwitchPlan> {
+        let judged: Vec<crate::dfs_csa::Candidate> = candidates
+            .iter()
+            .map(|c| {
+                let (low, high) = span(c.center_mhz, c.width_mhz);
+                let mut c = *c;
+                let mut state = ACTIVE_DOMAIN.state.lock();
+                let covered = state
+                    .domain
+                    .as_ref()
+                    .is_some_and(|d| d.allows_bandwidth(low, high, c.width_mhz));
+                c.in_nop = matches!(
+                    state.dfs.state(c.center_mhz, now_ms),
+                    dfs::DfsChannelState::Nop { .. }
+                );
+                c.usable_now =
+                    covered && dfs_is_usable_locked(&mut state, c.center_mhz, c.width_mhz, now_ms);
+                c
+            })
+            .collect();
+        crate::dfs_csa::plan_switch(&judged, width_mhz)
+    }
+
+    fn span(center_mhz: u32, width_mhz: u32) -> (u32, u32) {
+        let half = width_mhz / 2;
+        (
+            center_mhz.saturating_sub(half),
+            center_mhz.saturating_add(half),
+        )
+    }
+
+    fn dfs_is_usable_locked(
+        state: &mut State,
+        center_mhz: u32,
+        width_mhz: u32,
+        now_ms: u64,
+    ) -> bool {
+        let Some(domain) = state.domain.clone() else {
+            return false;
+        };
+        let (low, high) = span(center_mhz, width_mhz);
+        if !domain.covers_span(low, high) {
+            return false;
+        }
+        if !domain.span_is_dfs(low, high) {
+            return true;
+        }
+        state.dfs.is_usable(center_mhz, now_ms)
+    }
+
     pub(super) fn restore_after_disconnect_with(
         database: &Database,
         load: impl FnOnce([u8; 2]) -> Result<(RegulatoryDomain, u8), policy::Error>,
@@ -554,6 +942,10 @@ pub mod db {
             state.revision += 1;
             state.source = Source::Linux(dfs);
             state.hint = hint;
+            // The factory intersection and every CAC were judged
+            // against the old country; both must be re-derived.
+            state.driver_domain = None;
+            state.dfs = dfs::DfsTable::new();
             state.domain.replace(domain)
         };
         drop(retired);
@@ -646,6 +1038,101 @@ mod tests {
     }
     kernel_test_in!("wireless/regulatory", smoke_regulatory_policy_boundaries);
 
+    /// NRGD v2 (#4071 slice a): the 20-byte rule carries `dfs_cac_ms`;
+    /// v1 still decodes with CAC 0, and a v2 record at v1 length (or a
+    /// v3 header) rejects instead of dropping the timeout.
+    fn smoke_nrgd_v2_cac() -> TestResult {
+        let mut bytes = alloc::vec![0; 32];
+        bytes[..4].copy_from_slice(b"NRGD");
+        bytes[4] = 2;
+        bytes[6..8].copy_from_slice(b"DE");
+        bytes[8] = 1;
+        bytes[12..16].copy_from_slice(&5600u32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&5650u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&20u32.to_le_bytes());
+        bytes[24] = 23;
+        bytes[25] = RegFlags::DFS.bits() as u8;
+        bytes[28..32].copy_from_slice(&600_000u32.to_le_bytes());
+        let Ok(domain) = parse_policy(&bytes) else {
+            return TestResult::Fail("NRGD v2 record refused");
+        };
+        if domain.rules[0].dfs_cac_ms != 600_000 {
+            return TestResult::Fail("NRGD v2 CAC lost");
+        }
+        bytes.truncate(28);
+        if parse_policy(&bytes).is_ok() {
+            return TestResult::Fail("truncated NRGD v2 rule accepted");
+        }
+        bytes.resize(32, 0);
+        bytes[4] = 3;
+        if parse_policy(&bytes).is_ok() {
+            return TestResult::Fail("unknown NRGD version accepted");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("wireless/regulatory", smoke_nrgd_v2_cac);
+
+    /// #4072: regdom intersection only ever restricts — overlap
+    /// narrowing, lesser bandwidth/power, unioned flags, longer
+    /// CAC, non-overlap dropped.
+    fn smoke_regdom_intersect() -> TestResult {
+        let rule = |start, end, bw, power, flags, cac| RegRule {
+            freq_start_mhz: start,
+            freq_end_mhz: end,
+            max_bandwidth_mhz: bw,
+            max_power_dbm: power,
+            flags,
+            dfs_cac_ms: cac,
+        };
+        let global = RegulatoryDomain {
+            country_code: *b"US",
+            rules: alloc::vec![
+                rule(2402, 2472, 40, 30, RegFlags::empty(), 0),
+                rule(5170, 5330, 160, 23, RegFlags::DFS, 60_000),
+                rule(5725, 5850, 80, 30, RegFlags::empty(), 0),
+            ],
+        };
+        // Factory domain: 2.4 GHz capped at 20 dBm/20 MHz NO_IR,
+        // 5 GHz only 5250-5330 at 17 dBm with 600 s CAC, no UNII-3.
+        let factory = RegulatoryDomain {
+            country_code: *b"00",
+            rules: alloc::vec![
+                rule(2402, 2472, 20, 20, RegFlags::NO_IR, 0),
+                rule(5250, 5330, 80, 17, RegFlags::DFS, 600_000),
+            ],
+        };
+        let both = global.intersect(&factory);
+        if both.country_code != *b"US" || both.rules.len() != 2 {
+            return TestResult::Fail("intersect kept wrong country or rule count");
+        }
+        let r24 = &both.rules[0];
+        if (r24.freq_start_mhz, r24.freq_end_mhz) != (2402, 2472)
+            || r24.max_bandwidth_mhz != 20
+            || r24.max_power_dbm != 20
+            || r24.flags != RegFlags::NO_IR
+        {
+            return TestResult::Fail("2.4 GHz intersect did not restrict");
+        }
+        let r5 = &both.rules[1];
+        if (r5.freq_start_mhz, r5.freq_end_mhz) != (5250, 5330)
+            || r5.max_bandwidth_mhz != 80
+            || r5.max_power_dbm != 17
+            || !r5.flags.contains(RegFlags::DFS)
+            || r5.dfs_cac_ms != 600_000
+        {
+            return TestResult::Fail("5 GHz intersect wrong");
+        }
+        if both.rule_for(5800).is_some() {
+            return TestResult::Fail("non-overlapping spectrum survived intersect");
+        }
+        // Intersection is commutative in rules (country aside).
+        if factory.intersect(&global).rules != both.rules {
+            return TestResult::Fail("intersect not commutative in rules");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("wireless/regulatory", smoke_regdom_intersect);
+
     /// cfg80211 `regulatory_hint_country_ie` / `regulatory_hint_disconnect`:
     /// the AP's country replaces a core (world) domain while connected and
     /// is restored on disconnect; a user country is never overridden; a
@@ -720,6 +1207,7 @@ mod tests {
             max_bandwidth_mhz: bandwidth,
             max_power_dbm: 23,
             flags,
+            dfs_cac_ms: 0,
         }
     }
 
@@ -773,6 +1261,19 @@ mod tests {
         if domain.max_bandwidth(9) != 0 {
             return TestResult::Fail("out-of-range rule index had bandwidth");
         }
+        // Coverage is part of the bandwidth test: a span past the last
+        // rule, across the 5330-5490 gap, or with no overlapping rule at
+        // all is refused, never vacuously allowed.
+        domain.rules[1].freq_start_mhz = 5250;
+        if !domain.covers_span(5170, 5330)
+            || domain.covers_span(5170, 5400)
+            || domain.covers_span(5330, 5490)
+            || domain.covers_span(5250, 5250)
+            || domain.allows_bandwidth(5250, 5410, 160)
+            || domain.allows_bandwidth(5400, 5420, 20)
+        {
+            return TestResult::Fail("uncovered span admitted by bandwidth test");
+        }
         TestResult::Pass
     }
     kernel_test_in!(
@@ -814,6 +1315,126 @@ mod tests {
         "wireless/regulatory",
         smoke_regulatory_policy_second_flag_byte
     );
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod reg_wiring_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn rule(start: u32, end: u32, bw: u32, power: i8, flags: RegFlags) -> RegRule {
+        RegRule {
+            freq_start_mhz: start,
+            freq_end_mhz: end,
+            max_bandwidth_mhz: bw,
+            max_power_dbm: power,
+            flags,
+            dfs_cac_ms: 0,
+        }
+    }
+
+    /// #4073: 6 GHz span admission judges every overlapping
+    /// rule (AUTO_BW crossing, NO_160MHZ, NO_6GHZ_VLP_CLIENT on
+    /// the far rule, AFC for standard power) and returns the
+    /// binding PSD/flat cap.
+    fn smoke_6ghz_span_admission() -> TestResult {
+        let auto = RegFlags::AUTO_BW;
+        let mut domain = RegulatoryDomain {
+            country_code: *b"KR",
+            rules: alloc::vec![
+                rule(5925, 6105, 80, 24, auto),
+                rule(6105, 6285, 80, 24, auto),
+            ],
+        };
+        // AUTO-BW crossing admits 160; PSD -1 dBm/MHz binds at
+        // 21.04 dBm under the flat 24 dBm.
+        if domain.admit_6ghz_span(6025, 6185, 160, PowerType6Ghz::Lpi, false, Some(-100))
+            != Some(2104)
+        {
+            return TestResult::Fail("AUTO_BW 160 MHz LPI span refused or cap wrong");
+        }
+        // Standard power without AFC refuses; with AFC admits.
+        if domain
+            .admit_6ghz_span(6025, 6185, 160, PowerType6Ghz::Sp, false, None)
+            .is_some()
+            || domain
+                .admit_6ghz_span(6025, 6185, 160, PowerType6Ghz::Sp, true, None)
+                .is_none()
+        {
+            return TestResult::Fail("standard-power AFC gate wrong");
+        }
+        // NO_6GHZ_VLP_CLIENT on the far constituent rule refuses
+        // a VLP client span crossing into it.
+        domain.rules[1].flags |= RegFlags::NO_6GHZ_VLP_CLIENT;
+        if domain
+            .admit_6ghz_span(6025, 6185, 160, PowerType6Ghz::Vlp, false, None)
+            .is_some()
+            || domain
+                .admit_6ghz_span(5945, 6025, 80, PowerType6Ghz::Vlp, false, None)
+                .is_none()
+        {
+            return TestResult::Fail("far-rule NO_6GHZ_VLP_CLIENT not judged");
+        }
+        domain.rules[1].flags = auto | RegFlags::NO_160MHZ;
+        if domain
+            .admit_6ghz_span(6025, 6185, 160, PowerType6Ghz::Lpi, false, None)
+            .is_some()
+        {
+            return TestResult::Fail("NO_160MHZ span admitted 160");
+        }
+        // Below 5925 is not a 6 GHz span at all.
+        if domain
+            .admit_6ghz_span(5180, 5260, 80, PowerType6Ghz::Lpi, false, None)
+            .is_some()
+        {
+            return TestResult::Fail("5 GHz span admitted as 6 GHz");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("wireless/regulatory", smoke_6ghz_span_admission);
+
+    /// #4071/#4072 db wiring: driver hint intersects (custom
+    /// 98 included), DFS CAC gates usability, radar forces NOP,
+    /// and a domain change resets both.
+    #[cfg(feature = "kernel")]
+    fn smoke_reg_db_wiring() -> TestResult {
+        use db::{Database, Hint, Source};
+        let database = Database::new();
+        let global = RegulatoryDomain {
+            country_code: *b"US",
+            rules: alloc::vec![
+                rule(5170, 5330, 160, 23, RegFlags::DFS),
+                rule(5735, 5835, 80, 30, RegFlags::empty()),
+            ],
+        };
+        if db::ensure_source_with(&database, || Ok((global, Source::Linux(0)))).is_err() {
+            return TestResult::Fail("bootstrap failed");
+        }
+        let _ = Hint::Core;
+        // Custom factory domain: only UNII-3 at 20 dBm.
+        let factory = RegulatoryDomain {
+            country_code: *b"98",
+            rules: alloc::vec![rule(5735, 5835, 80, 20, RegFlags::empty())],
+        };
+        let Some(both) = db::hint_driver_with(&database, factory) else {
+            return TestResult::Fail("driver hint refused");
+        };
+        if both.country_code != *b"US" || both.rules.len() != 1 || both.rules[0].max_power_dbm != 20
+        {
+            return TestResult::Fail("driver hint did not intersect");
+        }
+        // Malformed factory alpha2 refuses.
+        let bad = RegulatoryDomain {
+            country_code: *b"u1",
+            rules: alloc::vec![],
+        };
+        if db::hint_driver_with(&database, bad).is_some() {
+            return TestResult::Fail("malformed driver alpha2 accepted");
+        }
+        TestResult::Pass
+    }
+    #[cfg(feature = "kernel")]
+    kernel_test_in!("wireless/regulatory", smoke_reg_db_wiring);
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

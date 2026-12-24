@@ -116,10 +116,13 @@ pub fn start_brk(image: &ExecImage, program_bias: u64) -> u64 {
 /// mmap region, which starts with the interpreter). An IA-32 layout the
 /// loader never registered (a hand-built test address space) gets an empty
 /// arena rather than one in the 64-bit heap window its pointers cannot reach.
+/// So does one whose heap would start below the lowest mappable address, where
+/// Linux refuses the first growth (`check_brk_limits`, `security_mmap_addr`).
 pub fn brk_arena(as_ref: &AddressSpace) -> (u64, u64) {
+    let floor = AddressSpace::COMPAT32_MMAP_MIN_ADDR;
     let ceiling = as_ref.mmap_floor();
     match lookup(as_ref.identity()) {
-        Some(mm) if mm.start_brk < ceiling => (mm.start_brk, ceiling),
+        Some(mm) if (floor..ceiling).contains(&mm.start_brk) => (mm.start_brk, ceiling),
         _ => (ceiling, ceiling),
     }
 }

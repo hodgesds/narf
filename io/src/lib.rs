@@ -15,12 +15,19 @@
 
 extern crate alloc;
 
+pub mod acs_grouping;
 pub mod amd_vi;
 mod amd_vi_tests;
 pub mod coherent_pool;
 mod coherent_pool_tests;
+pub mod dma_device_scope;
+pub mod dma_streaming;
 pub mod iommu;
+pub mod iommu_default_policy;
+pub mod iommu_domain_state;
 mod iommu_e2e_tests;
+pub mod iommu_flip_readiness;
+pub mod iommu_group_domain;
 #[doc(hidden)]
 pub mod iommu_model;
 mod iommu_perdomain_tests;
@@ -32,6 +39,8 @@ pub mod p2pdma;
 pub mod pci_cfg;
 pub mod pool;
 pub mod sg;
+pub mod smmuv3;
+pub mod smmuv3_event;
 mod tests;
 
 use core::fmt;
@@ -39,7 +48,8 @@ use core::fmt;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 pub use coherent_pool::{
-    alloc_coherent_for, dma_alloc_coherent, dma_bit_mask, CoherentPool, DmaCoherence, DmaDevice,
+    alloc_coherent_for, alloc_coherent_for_unzeroed, dma_alloc_coherent,
+    dma_alloc_coherent_unzeroed, dma_bit_mask, CoherentPool, DmaCoherence, DmaDevice,
 };
 use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_capabilities::{Cap, CapError, CapKind, CapOp, CapType};

@@ -106,6 +106,38 @@ fn send_resched(cpu: u32) {
     }
 }
 
+/// Send [`SGI_RESCHED`] to this CPU and wait until an IRQ is pending here, so
+/// that the next instruction with IRQs unmasked is preceded by it. The write
+/// that sends the SGI does not promise that by itself.
+///
+/// Call it with IRQs masked, or the interrupt is taken in here. Returns false
+/// if none showed up as pending.
+pub fn raise_resched_on_self() -> bool {
+    /// `ISR_EL1.I`: an IRQ is pending, whatever `PSTATE` masks.
+    const ISR_I: u64 = 1 << 7;
+    /// The SGI is local and takes well under a microsecond.
+    const SPINS: u32 = 10_000;
+    send_resched(narf_lib::percpu::current_cpu() as u32);
+    for _ in 0..SPINS {
+        let isr: u64;
+        // SAFETY: reading ISR_EL1 at EL1 has no side effects, and an ISB only
+        // synchronises this CPU.
+        unsafe {
+            core::arch::asm!(
+                "isb",
+                "mrs {isr}, isr_el1",
+                isr = out(reg) isr,
+                options(nostack, preserves_flags)
+            );
+        }
+        if isr & ISR_I != 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
 /// Default PANIC_HALT handler — masks IRQs + spins in WFI. Used
 /// when one CPU panics and broadcasts to the others before
 /// printing the trap frame so the serial port isn't raced.

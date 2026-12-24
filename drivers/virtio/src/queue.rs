@@ -658,3 +658,87 @@ impl Virtqueue {
         used_idx != self.last_used_idx
     }
 }
+
+/// Whether a descriptor chain should go through an indirect
+/// table (`VIRTIO_RING_F_INDIRECT_DESC`): only when the feature
+/// was negotiated, the chain does not fit the free descriptors
+/// directly, and it fits one indirect table. Linux
+/// `virtqueue_add` makes the same three checks before falling
+/// back to direct descriptors (or -ENOSPC when neither fits).
+pub fn indirect_worthwhile(
+    indirect_negotiated: bool,
+    chain_len: usize,
+    free_descs: usize,
+    indirect_table_capacity: usize,
+) -> bool {
+    indirect_negotiated
+        && chain_len > free_descs
+        && free_descs >= 1
+        && chain_len <= indirect_table_capacity
+}
+
+/// Free descriptors a chain consumes: itself directly, or the
+/// single indirect-table descriptor when indirect is used.
+pub fn chain_desc_cost(chain_len: usize, use_indirect: bool) -> usize {
+    if use_indirect {
+        1
+    } else {
+        chain_len
+    }
+}
+
+#[cfg(test)]
+mod lanef_virtio_indirect_tests {
+    use super::*;
+
+    #[test]
+    fn indirect_only_when_needed_and_possible() {
+        assert!(indirect_worthwhile(true, 8, 4, 16));
+        assert!(!indirect_worthwhile(false, 8, 4, 16));
+        assert!(!indirect_worthwhile(true, 4, 4, 16));
+        assert!(!indirect_worthwhile(true, 32, 4, 16));
+        assert!(!indirect_worthwhile(true, 8, 0, 16));
+        assert_eq!(chain_desc_cost(8, true), 1);
+        assert_eq!(chain_desc_cost(8, false), 8);
+    }
+}
+
+/// `VIRTIO_RING_F_EVENT_IDX` notification decision (#4102),
+/// pure for the queue notify path: with EVENT_IDX negotiated
+/// the device asks to be notified only when the avail index
+/// reaches `avail_event`; the driver must notify when the
+/// new avail index crosses that event index in wrapping
+/// u16 arithmetic (the `vring_need_event` test from Linux
+/// `include/linux/virtio_ring.h`). Without EVENT_IDX, the
+/// `NO_NOTIFY` flag alone decides.
+pub fn event_idx_need_notify(
+    event_idx_negotiated: bool,
+    no_notify_flag: bool,
+    avail_event: u16,
+    old_avail_idx: u16,
+    new_avail_idx: u16,
+) -> bool {
+    if !event_idx_negotiated {
+        return !no_notify_flag;
+    }
+    new_avail_idx.wrapping_sub(avail_event).wrapping_sub(1)
+        < new_avail_idx.wrapping_sub(old_avail_idx)
+}
+
+#[cfg(test)]
+mod w2l5_event_idx_tests {
+    use super::event_idx_need_notify;
+
+    #[test]
+    fn event_idx_crossing() {
+        // No EVENT_IDX: flag decides.
+        assert!(event_idx_need_notify(false, false, 0, 0, 1));
+        assert!(!event_idx_need_notify(false, true, 0, 0, 1));
+        // Event at 5: crossing it notifies, stopping short does not.
+        assert!(event_idx_need_notify(true, false, 5, 4, 6));
+        assert!(!event_idx_need_notify(true, false, 5, 0, 4));
+        // Wrapping indices still cross correctly.
+        assert!(event_idx_need_notify(true, false, 0, 0xffff, 1));
+        assert!(!event_idx_need_notify(true, false, 10, 0xffff, 2));
+    }
+}

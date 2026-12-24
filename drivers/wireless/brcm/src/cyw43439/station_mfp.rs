@@ -107,7 +107,11 @@ impl Profile {
         let ap = rsn(ap)?;
         let sme = rsn(sme)?;
         let Some(akm) = akm else {
-            return if ap.is_none() && sme.is_none() {
+            // Open, or the WPS enrollee's unprotected external
+            // association: no RSNE of ours, whatever the registrar
+            // BSS advertises. A request RSNE without an AKM is a
+            // contradiction and stays refused.
+            return if sme.is_none() {
                 Ok(Self {
                     mode: 0,
                     ap_mfp: 0,

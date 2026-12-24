@@ -176,6 +176,38 @@ pub const C_PORT_ENABLE: u16 = 17;
 pub const C_PORT_SUSPEND: u16 = 18;
 pub const C_PORT_OVER_CURRENT: u16 = 19;
 pub const C_PORT_RESET: u16 = 20;
+/// PORT_TEST (USB 2.0 Table 11-17): put a downstream port into
+/// a compliance test mode; wIndex carries the port in the low
+/// byte and the test selector in the high byte.
+pub const PORT_TEST: u16 = 21;
+
+/// Compliance test selector for [`PORT_TEST`] (USB 2.0
+/// §11.24.2.13 Table 11-24; Linux `include/linux/usb/ch11.h`
+/// `USB_TEST_*`). Test equipment only: entering a mode takes
+/// the port out of normal operation until a hub reset.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum PortTestMode {
+    /// Test_J: downstream J state.
+    J = 1,
+    /// Test_K: downstream K state.
+    K = 2,
+    /// Test_SE0_NAK: SE0, NAKs IN tokens.
+    Se0Nak = 3,
+    /// Test_Packet: repeated test packet.
+    Packet = 4,
+    /// Test_Force_Enable: enable upstream-facing port.
+    ForceEnable = 5,
+}
+
+/// wIndex for SET_FEATURE(PORT_TEST): selector in bits 15:8,
+/// port in bits 7:0. Port 0 is not a downstream port.
+pub fn port_test_index(port: u8, mode: PortTestMode) -> Option<u16> {
+    if port == 0 {
+        return None;
+    }
+    Some(((mode as u16) << 8) | u16::from(port))
+}
 
 // Transaction Translator requests (USB 2.0 §11.24.2.2-11.24.2.4,
 // Linux `include/linux/usb/ch11.h` HUB_*_TT). Split-transaction
@@ -438,6 +470,8 @@ pub fn status_endpoint(config: &[u8], iface: u8, alt: u8) -> Option<EndpointConf
                     max_packet: u16::from_le_bytes([d[4], d[5]]),
                     kind: EndpointKind::InterruptIn,
                     interval: d[6],
+
+                    companion: None,
                 });
             }
             _ => {}
@@ -722,6 +756,84 @@ impl UsbHub {
         matches!(self.speed, PortSpeed::High) && self.interface_protocol == HUB_PROTOCOL_MULTI_TT
     }
 
+    /// The TT port naming the translator serving downstream `port`:
+    /// the port itself on a multiple-TT hub, 1 on a single-TT hub
+    /// (USB 2.0 §11.24.2.2, Linux `hub_clear_tt_buffer`).
+    pub const fn tt_port(&self, port: u8) -> u16 {
+        if self.is_multi_tt() {
+            port as u16
+        } else {
+            1
+        }
+    }
+
+    /// CLEAR_TT_BUFFER for one split-transaction endpoint of the
+    /// device at `device_address` behind downstream `port`
+    /// (Linux `usb_clear_tt_buffer`): a split error leaves the TT
+    /// holding a stale buffer that wedges later splits to the same
+    /// endpoint until cleared. `Err(BadDescriptor)` when the
+    /// request cannot be encoded (unaddressed device, endpoint
+    /// overflow, port 0 on a multi-TT hub).
+    pub async fn clear_tt_buffer(
+        &self,
+        xhci_dev: &Xhci,
+        port: u8,
+        device_address: u8,
+        endpoint: u8,
+        ep_type: TtEndpointType,
+        direction_in: bool,
+    ) -> Result<(), HubError> {
+        let req = clear_tt_buffer_request(
+            device_address,
+            endpoint,
+            ep_type,
+            direction_in,
+            self.tt_port(port),
+        )
+        .ok_or(HubError::BadDescriptor)?;
+        let _ = xhci_dev
+            .control_out(self.slot_id, req.kind, req.code, req.value, req.index, &[])
+            .await?;
+        Ok(())
+    }
+
+    /// RESET_TT for the translator serving downstream `port`
+    /// (USB 2.0 §11.24.2.3): the heavier recovery when clearing
+    /// one buffer is not enough.
+    pub async fn reset_tt(&self, xhci_dev: &Xhci, port: u8) -> Result<(), HubError> {
+        self.tt_port_out(xhci_dev, REQ_RESET_TT, port).await
+    }
+
+    /// STOP_TT for the translator serving downstream `port`
+    /// (USB 2.0 §11.24.2.3).
+    pub async fn stop_tt(&self, xhci_dev: &Xhci, port: u8) -> Result<(), HubError> {
+        self.tt_port_out(xhci_dev, REQ_STOP_TT, port).await
+    }
+
+    async fn tt_port_out(&self, xhci_dev: &Xhci, code: u8, port: u8) -> Result<(), HubError> {
+        let req = tt_port_request(code, self.tt_port(port)).ok_or(HubError::BadDescriptor)?;
+        let _ = xhci_dev
+            .control_out(self.slot_id, req.kind, req.code, req.value, req.index, &[])
+            .await?;
+        Ok(())
+    }
+
+    /// GET_TT_STATE for the translator serving downstream `port`
+    /// (USB 2.0 §11.24.2.4): reads the TT state block into
+    /// `buf`, returning the byte count the hub answered with.
+    pub async fn get_tt_state(
+        &self,
+        xhci_dev: &Xhci,
+        port: u8,
+        buf: &mut [u8],
+    ) -> Result<usize, HubError> {
+        let req =
+            tt_port_request(REQ_GET_TT_STATE, self.tt_port(port)).ok_or(HubError::BadDescriptor)?;
+        Ok(xhci_dev
+            .control_in(self.slot_id, req.kind, req.code, req.value, req.index, buf)
+            .await?)
+    }
+
     /// Build the xHCI route metadata for a child on this hub. Low- and
     /// full-speed children need the parent slot/port and the hub's MTT;
     /// high-speed and faster children use only the route string.
@@ -889,6 +1001,31 @@ impl UsbHub {
         Ok(())
     }
 
+    /// Put a downstream port into a compliance test mode
+    /// (SET_FEATURE(PORT_TEST), selector in wIndex's high
+    /// byte). Test equipment only — the port leaves normal
+    /// operation until the hub is reset; no caller in the
+    /// enumeration path uses this.
+    pub async fn port_test(
+        &self,
+        xhci_dev: &Xhci,
+        port: u8,
+        mode: PortTestMode,
+    ) -> Result<(), HubError> {
+        let index = port_test_index(port, mode).ok_or(HubError::BadDescriptor)?;
+        let _ = xhci_dev
+            .control_out(
+                self.slot_id,
+                RT_HOST_TO_DEV_CLASS_OTHER,
+                REQ_SET_FEATURE,
+                PORT_TEST,
+                index,
+                &[],
+            )
+            .await?;
+        Ok(())
+    }
+
     /// True iff the downstream port is currently in Suspend state.
     /// Reads PORT_STATUS and inspects `PSTAT_SUSPEND`.
     pub async fn port_is_suspended(&self, xhci_dev: &Xhci, port: u8) -> Result<bool, HubError> {
@@ -1035,5 +1172,126 @@ impl UsbHub {
         } else {
             Ok((PortSpeed::Full, (1, 1)))
         }
+    }
+}
+
+/// Hub transaction-translator recovery for split-transaction errors (census
+/// gap 5): no TT or no error is a no-op, the first failures clear the TT
+/// buffer while the port stays enabled, a disabled port resets the TT, and
+/// exhausting retries escalates to a port reset instead of looping forever.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HubTtRecoveryInput {
+    /// tt present.
+    pub tt_present: bool,
+    /// split error.
+    pub split_error: bool,
+    /// port enabled.
+    pub port_enabled: bool,
+    /// retries.
+    pub retries: u32,
+    /// max retries.
+    pub max_retries: u32,
+}
+
+/// Outcome of the TT error-recovery decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HubTtRecoveryDecision {
+    /// ClearTtBuffer.
+    ClearTtBuffer,
+    /// ResetTt.
+    ResetTt,
+    /// ResetPort.
+    ResetPort,
+    /// NoAction.
+    NoAction,
+}
+
+/// Decide the hub tt recovery outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_hub_tt_recovery(input: HubTtRecoveryInput) -> HubTtRecoveryDecision {
+    if !input.tt_present || !input.split_error {
+        return HubTtRecoveryDecision::NoAction;
+    }
+    if input.retries >= input.max_retries {
+        return HubTtRecoveryDecision::ResetPort;
+    }
+    if !input.port_enabled {
+        return HubTtRecoveryDecision::ResetTt;
+    }
+    HubTtRecoveryDecision::ClearTtBuffer
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn hub_tt_recovery_decision_code(decision: HubTtRecoveryDecision) -> u32 {
+    match decision {
+        HubTtRecoveryDecision::ClearTtBuffer => 0,
+        HubTtRecoveryDecision::ResetTt => 1,
+        HubTtRecoveryDecision::ResetPort => 2,
+        HubTtRecoveryDecision::NoAction => 3,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn hub_tt_recovery_is_refusal(decision: HubTtRecoveryDecision) -> bool {
+    let _ = decision;
+    false
+}
+
+#[cfg(test)]
+mod hub_tt_recovery_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn hub_tt_recovery_decision_table() {
+        assert_eq!(
+            decide_hub_tt_recovery(HubTtRecoveryInput {
+                tt_present: false,
+                split_error: true,
+                port_enabled: true,
+                retries: 0,
+                max_retries: 3
+            }),
+            HubTtRecoveryDecision::NoAction
+        );
+        assert_eq!(
+            decide_hub_tt_recovery(HubTtRecoveryInput {
+                tt_present: true,
+                split_error: true,
+                port_enabled: true,
+                retries: 3,
+                max_retries: 3
+            }),
+            HubTtRecoveryDecision::ResetPort
+        );
+        assert_eq!(
+            decide_hub_tt_recovery(HubTtRecoveryInput {
+                tt_present: true,
+                split_error: true,
+                port_enabled: false,
+                retries: 0,
+                max_retries: 3
+            }),
+            HubTtRecoveryDecision::ResetTt
+        );
+        assert_eq!(
+            decide_hub_tt_recovery(HubTtRecoveryInput {
+                tt_present: true,
+                split_error: true,
+                port_enabled: true,
+                retries: 1,
+                max_retries: 3
+            }),
+            HubTtRecoveryDecision::ClearTtBuffer
+        );
+        assert_eq!(
+            hub_tt_recovery_decision_code(HubTtRecoveryDecision::ClearTtBuffer),
+            0
+        );
     }
 }

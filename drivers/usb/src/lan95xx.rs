@@ -791,6 +791,8 @@ pub fn find_smsc_endpoints(cfg: &[u8]) -> Option<(EndpointConfig, EndpointConfig
                         EndpointKind::BulkOut
                     },
                     interval: 0,
+
+                    companion: None,
                 };
                 if is_in {
                     bulk_in = Some(ep);
@@ -834,6 +836,8 @@ pub fn find_smsc_interrupt_endpoint(cfg: &[u8]) -> Option<EndpointConfig> {
                     max_packet,
                     kind: EndpointKind::InterruptIn,
                     interval: cfg[i + 6],
+
+                    companion: None,
                 });
             }
         }
@@ -1377,7 +1381,7 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
         let idx = g.len();
         g.push(Lan95xxDevice {
             slot_id: device.slot_id(),
-            controller: device.controller().id(),
+            controller: device.controller_id(),
             chip,
             mac,
             bulk_in_dci,

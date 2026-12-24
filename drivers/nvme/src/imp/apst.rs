@@ -5,9 +5,10 @@
 //! Autonomous Power State Transition (APST) model — the host-side
 //! logic of Linux `drivers/nvme/host/core.c:nvme_configure_apst`,
 //! kept free of hardware access so the table build is
-//! fixture-testable. Wiring (Set Features at bring-up, runtime PM,
-//! `ps_max_latency_us` sysfs, the `NVME_QUIRK_NO_APST` table) is the
-//! remainder tracked in #3752; this module is the model it will call.
+//! fixture-testable. Wiring lives in `Controller::configure_apst`
+//! (Set Features at bring-up and on `ps_max_latency_us` sysfs
+//! writes); runtime PM and the board-conditional
+//! `NVME_QUIRK_NO_APST` table remain the #3752 remainder.
 //!
 //! Linux heuristic (core.c comment): willing to spend at most 2% of
 //! the time transitioning, so from any state enter the next deeper

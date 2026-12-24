@@ -438,6 +438,15 @@ fn smoke_acpi_pnp0501_enumerates_fake_uarts() -> TestResult {
     // SAFETY: serialized namespace scope; restores the boot namespace
     // on drop. Same pattern as power/wireless namespace fixtures.
     let _namespace = unsafe { narf_aml::__test_namespace_scope() };
+    // The fake UARTs become serdev controllers too; forget them after.
+    let serdev = crate::serdev::__take_for_test();
+    let result = enumerate_fake_uarts();
+    crate::serdev::__restore_for_test(serdev);
+    result
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "kernel-test"))]
+fn enumerate_fake_uarts() -> TestResult {
     let before = crate::registry::count();
     crate::probe::enumerate_acpi_uarts();
     if crate::registry::count() != before {

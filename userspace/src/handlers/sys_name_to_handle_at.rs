@@ -182,14 +182,23 @@ pub(crate) fn sys_name_to_handle_at(ctx: &mut dyn TrapContext) {
     // 243/EXIT_CREDENTIALS).
     let task = current_task_id();
     let dirfd_i = a.arg0 as i64;
-    let raw = match resolve_at_path(task, dirfd_i, &raw) {
-        Ok(p) => p,
+    // `lookup_flags = (flag & AT_SYMLINK_FOLLOW) ? LOOKUP_FOLLOW : 0;` — a
+    // final symlink is encoded as itself unless the caller asks otherwise.
+    let follow = flags & AT_SYMLINK_FOLLOW != 0;
+    let walked = walk_path_at(task, dirfd_i, &raw).and_then(|path| {
+        if follow {
+            path.follow_for_stat()
+        } else {
+            Ok(path)
+        }
+    });
+    let path = match walked {
+        Ok(path) => path,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
         }
     };
-    let path = resolve_from_pin(task, &raw);
     let mount_id = current_mount_id_at(&path).unwrap_or(0) as i32;
     // Dir-aware resolution (files, directories, mount roots and mount
     // ancestors alike), carrying the object's stable inode. A dir-only
@@ -197,11 +206,9 @@ pub(crate) fn sys_name_to_handle_at(ctx: &mut dyn TrapContext) {
     // `lookup_dir` targets — has no FileOps shape, so a file-shape
     // resolve alone reports ENOENT for exactly the paths systemd's
     // cg_path_get_cgroupid asks about (/sys/fs/cgroup/.../<svc>.service).
-    // `lookup_flags = (flag & AT_SYMLINK_FOLLOW) ? LOOKUP_FOLLOW : 0;` — a
-    // final symlink is encoded as itself unless the caller asks otherwise.
     // A failed walk reports why (ENOTDIR for a file prefix, ELOOP, EACCES),
     // as `user_path_at` does, rather than a flat ENOENT.
-    let path_ino = match stat_ino_path_dir_aware_ext(&path, flags & AT_SYMLINK_FOLLOW != 0) {
+    let path_ino = match stat_ino_path_dir_aware_ext(&path, path.follows(follow)) {
         Ok((_, ino, ..)) => ino,
         Err(error) => {
             ctx.set_return(SyscallReturn::ok(

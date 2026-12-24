@@ -66,6 +66,35 @@ fn smoke_irq_dispatch_fire_count() -> TestResult {
 }
 kernel_test_in!("interrupts", smoke_irq_dispatch_fire_count);
 
+/// An interrupt that a CPU sends itself with interrupts disabled is pending
+/// when the send returns, and is not taken before they are enabled.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_interrupt_self_is_pending_on_return() -> TestResult {
+    let (pending, taken) = narf_lib::sync::without_interrupts(|| {
+        // Of this CPU alone: another one can get the same interrupt meanwhile.
+        let cpu = narf_lib::percpu::current_cpu();
+        #[cfg(target_arch = "x86_64")]
+        let count = || crate::fire_count_on_cpu(crate::VECTOR_RESCHED, cpu);
+        #[cfg(target_arch = "aarch64")]
+        let count = || {
+            use crate::aarch64::sgi::{rx_count, SGI_RESCHED};
+            rx_count(cpu as u32, SGI_RESCHED)
+        };
+        let before = count();
+        let pending = crate::interrupt_self();
+        (pending, count() != before)
+    });
+    if !pending {
+        return TestResult::Fail("an interrupt sent to this CPU is not pending");
+    }
+    if taken {
+        return TestResult::Fail("the interrupt was taken with interrupts disabled");
+    }
+    TestResult::Pass
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!("interrupts", smoke_interrupt_self_is_pending_on_return);
+
 fn smoke_vector_alloc_unique() -> TestResult {
     use crate::vector::{alloc, free, is_allocated};
     let v0 = match alloc() {
@@ -308,6 +337,49 @@ kernel_test_in!(
     "interrupts/ipi",
     smoke_tlb_shootdown_target_mask_excludes_unselected_peer
 );
+
+/// `flush_tlb_info` has explicit bounds and no special address: a range that
+/// starts at address 0 reaches the selected peer like any other, tagged and
+/// untagged, on its own and through the memory bridge. Only a range of no
+/// pages is nothing to send.
+#[cfg(target_arch = "x86_64")]
+fn smoke_tlb_shootdown_range_at_address_zero() -> TestResult {
+    use crate::x86_64::ipi;
+    use narf_memory::tlb_shootdown::ShootdownRequest;
+
+    if narf_lib::smp::cpu_count() <= 1 {
+        return TestResult::Skip("UP boot — no peer CPUs");
+    }
+    let self_cpu = narf_lib::percpu::current_cpu();
+    let target = usize::from(self_cpu == 0);
+    if !narf_lib::smp::online_bitmap().contains(target) {
+        return TestResult::Skip("peer CPU is offline");
+    }
+    let mask = narf_lib::cpumask::CpuMask::single(target);
+    let received = || ipi::ever_received(target as u32);
+
+    for tag in [5, 0] {
+        let before = received();
+        // SAFETY: x2APIC is active and the shootdown vector is installed.
+        unsafe { ipi::shoot_range_mask(0, 1, tag, &mask) };
+        if received() == before {
+            return TestResult::Fail("a flush of the page at address 0 was not sent");
+        }
+    }
+    for request in [
+        ShootdownRequest::for_va(5, 0),
+        ShootdownRequest::for_range(5, 0, 512),
+    ] {
+        let before = received();
+        crate::ipi_fanout_bridge(request, &mask);
+        if received() == before {
+            return TestResult::Fail("the bridge dropped a range that starts at address 0");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("interrupts/ipi", smoke_tlb_shootdown_range_at_address_zero);
 
 /// Regression guard for the per-CPU-AP-trap-stack invariant (commit
 /// c97bf5b4 / e368ef22). When the APs shared the BSP's single TSS/`rsp0`

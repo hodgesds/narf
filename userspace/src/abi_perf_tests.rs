@@ -675,7 +675,7 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         if exec_before[0] != 0 || exec_before[1] != 0 {
             return Err("enable_on_exec event started before exec");
         }
-        crate::perf_event::on_exec(crate::handlers::current_task_id(), &[], "/test");
+        crate::perf_event::on_exec(crate::handlers::current_task_id(), &[], &[], "/test");
         let mut exec_after = [0u64; 4];
         let _ = call(
             Syscall::Read.raw(),
@@ -873,7 +873,7 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
                 | (1 << 2) // TIME
                 | (1 << 3) // ADDR (not available for cycles/dummy)
                 | (1 << 4) // READ
-                | (1 << 5) // CALLCHAIN (exact leaf IP)
+                | (1 << 5) // CALLCHAIN (context marker and leaf IP)
                 | (1 << 6) // ID
                 | (1 << 7) // CPU
                 | (1 << 8) // PERIOD
@@ -977,8 +977,8 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         }
         // The sample lost while paused is reported first: a 56-byte
         // PERF_RECORD_LOST (with its sample_id_all trailer), then the
-        // 104-byte sample.
-        if data_head != 56 + 104 {
+        // 112-byte sample.
+        if data_head != 56 + 112 {
             return Err("perf LOST and sample records have the wrong wire size");
         }
         // SAFETY: both records start at the beginning of data page 0.
@@ -996,8 +996,10 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         {
             return Err("a sample lost to a paused ring was not reported as Linux does");
         }
+        // The callchain is PERF_CONTEXT_KERNEL and the address; CODE_PAGE_SIZE
+        // follows it.
         if u32::from_ne_bytes(record[0..4].try_into().unwrap()) != 9
-            || u16::from_ne_bytes(record[6..8].try_into().unwrap()) != 104
+            || u16::from_ne_bytes(record[6..8].try_into().unwrap()) != 112
             || u64::from_ne_bytes(record[8..16].try_into().unwrap()) != 0x1234_5678
             || u64::from_ne_bytes(record[32..40].try_into().unwrap()) != 0 // ADDR
             || u64::from_ne_bytes(record[40..48].try_into().unwrap()) == 0 // ID
@@ -1006,9 +1008,10 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             || u64::from_ne_bytes(record[56..64].try_into().unwrap()) != 0 // PERIOD
             || u64::from_ne_bytes(record[64..72].try_into().unwrap()) != 0 // READ value
             || u64::from_ne_bytes(record[72..80].try_into().unwrap()) != 1 // READ lost
-            || u64::from_ne_bytes(record[80..88].try_into().unwrap()) != 1 // CALLCHAIN nr
-            || u64::from_ne_bytes(record[88..96].try_into().unwrap()) != 0x1234_5678
-            || u64::from_ne_bytes(record[96..104].try_into().unwrap()) != 0
+            || u64::from_ne_bytes(record[80..88].try_into().unwrap()) != 2 // CALLCHAIN nr
+            || u64::from_ne_bytes(record[88..96].try_into().unwrap()) != -128i64 as u64
+            || u64::from_ne_bytes(record[96..104].try_into().unwrap()) != 0x1234_5678
+            || u64::from_ne_bytes(record[104..112].try_into().unwrap()) != 0
         {
             return Err("PERF_RECORD_SAMPLE wire layout is invalid");
         }
@@ -1040,7 +1043,7 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             return Err("redirecting perf output failed");
         }
         crate::perf_event::sample_from_irq_for_test(sample_parent, 0x8765_4321);
-        // Both the target event and redirected event commit a 104-byte sample
+        // Both the target event and redirected event commit a 112-byte sample
         // to the target ring; the redirected event has no mmap of its own.
         // SAFETY: sample_ops owns the mapped metadata frame.
         let redirected_head = unsafe {
@@ -1048,7 +1051,7 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
                 narf_memory::PhysAddr::new(sample_frames[0] + 1024).kernel_ptr::<u64>(),
             )
         };
-        if redirected_head != data_head + 208 {
+        if redirected_head != data_head + 224 {
             return Err("PERF_EVENT_IOC_SET_OUTPUT did not share the target ring");
         }
         if call(
@@ -1098,7 +1101,7 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
                 narf_memory::PhysAddr::new(sample_frames[0] + 1024).kernel_ptr::<u64>(),
             )
         };
-        if recovered_head != full_head + 160 {
+        if recovered_head != full_head + 168 {
             return Err("PERF_RECORD_LOST and following sample have wrong combined size");
         }
         let ring_byte = |absolute: u64| {
@@ -1540,8 +1543,14 @@ fn smoke_abi_perf_event_open_error_order() -> TestResult {
             sample_type: PERF_SAMPLE_CGROUP,
             ..attr
         };
-        if open(&cgroup_sample, 0, -1, -1, 0) != Some(EINVAL) {
-            return Err("PERF_SAMPLE_CGROUP without a perf cgroup was not EINVAL");
+        // "#ifndef CONFIG_CGROUP_PERF": with perf cgroups it is a sample field
+        // like any other.
+        match open(&cgroup_sample, 0, -1, -1, 0) {
+            Some(fd) if cfg!(feature = "cgroup") && fd >= 0 => {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            Some(EINVAL) if !cfg!(feature = "cgroup") => {}
+            _ => return Err("PERF_SAMPLE_CGROUP did not follow whether there are perf cgroups"),
         }
         let thread_only = PerfEventAttr {
             flags: PERF_ATTR_FLAG_INHERIT_THREAD,
@@ -2000,7 +2009,7 @@ fn perf_exclusive_gate_follows_group_lifetime() -> TestResult {
         if count() != baseline + 2 {
             return Err("exclusive group leaders were not both counted");
         }
-        crate::perf_event::on_exec(FAKE_TASK, &[], "/test");
+        crate::perf_event::on_exec(FAKE_TASK, &[], &[], "/test");
         if count() != baseline + 1 {
             return Err("exec did not unpublish exactly one exclusive leader");
         }
@@ -2221,6 +2230,97 @@ fn smoke_abi_perf_inherited_software_clock_survives_thread_exit() -> TestResult 
 kernel_test_in!(
     "syscall_abi/perf",
     smoke_abi_perf_inherited_software_clock_survives_thread_exit
+);
+
+/// `begin_new_exec` calls `perf_event_exit_task` for a program that is not
+/// dumpable: an event keeps the count it has and sees nothing of the task from
+/// then on, whether it was opened on the task or inherited by it. An exec of any
+/// other program changes nothing.
+#[cfg(feature = "kernel-test")]
+fn smoke_abi_perf_events_end_at_an_exec_that_is_not_dumpable() -> TestResult {
+    const CHILD: u64 = 0x5045_5246_4360;
+    use crate::handlers::__test_account_cpu_ns;
+    use crate::perf_event::{event_tracks_task_for_test, on_exec, on_fork};
+    use crate::proc_task::set_dumpable_of_image;
+    let marks = |task| crate::perf_event::__test_perf_switch_gates(task).2;
+    with_setup(|| {
+        crate::task::release_task(CHILD);
+        let _child = crate::task::Task::new_registered(CHILD, CHILD);
+        let marked = [marks(FAKE_TASK), marks(CHILD)];
+        let attr = PerfEventAttr {
+            type_: PERF_TYPE_SOFTWARE,
+            size: core::mem::size_of::<PerfEventAttr>() as u32,
+            config: PERF_COUNT_SW_TASK_CLOCK,
+            flags: PERF_ATTR_FLAG_INHERIT,
+            ..PerfEventAttr::default()
+        };
+        let fd = call(
+            Syscall::PerfEventOpen.raw(),
+            a3(&attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
+        );
+        let fd = match fd {
+            Some(fd) if fd >= 0 => fd as u32,
+            _ => return Err("task-clock event open failed"),
+        };
+        let count = || {
+            let mut raw = [0u8; 8];
+            let read = call(
+                Syscall::Read.raw(),
+                a2(fd.into(), raw.as_mut_ptr() as u64, 8),
+            );
+            (read == Some(8)).then(|| u64::from_ne_bytes(raw))
+        };
+        // Whether the count of the event goes up with the time of `task`.
+        let counts = |task| {
+            let before = count();
+            __test_account_cpu_ns(task, 1_000_000) && count() != before
+        };
+        let follows = |task| event_tracks_task_for_test(fd, task);
+        let result = (|| {
+            on_fork(FAKE_TASK, CHILD, FAKE_TASK, CHILD);
+            on_exec(FAKE_TASK, &[], &[], "/test");
+            on_exec(CHILD, &[], &[], "/test");
+            if ![FAKE_TASK, CHILD]
+                .into_iter()
+                .all(|task| follows(task) && counts(task))
+            {
+                return Err("an ordinary exec ended the event");
+            }
+            set_dumpable_of_image(CHILD, false);
+            let before = count();
+            on_exec(CHILD, &[], &[], "/test");
+            if count() != before || follows(CHILD) || counts(CHILD) {
+                return Err("an inherited event followed its task into a private program");
+            }
+            if !follows(FAKE_TASK) || !counts(FAKE_TASK) {
+                return Err("an exec of the child ended the event of its parent");
+            }
+            set_dumpable_of_image(FAKE_TASK, false);
+            let before = count();
+            on_exec(FAKE_TASK, &[], &[], "/test");
+            if before.is_none() || count() != before || follows(FAKE_TASK) || counts(FAKE_TASK) {
+                return Err("an event followed its task into a private program");
+            }
+            if [marks(FAKE_TASK), marks(CHILD)] != marked {
+                return Err("an event that ended left its task marked");
+            }
+            Ok(())
+        })();
+        set_dumpable_of_image(FAKE_TASK, true);
+        let _ = call(Syscall::Close.raw(), a0(fd.into()));
+        crate::handlers::__test_reset_cpu_times_for(FAKE_TASK);
+        crate::task::release_task(CHILD);
+        result?;
+        if [marks(FAKE_TASK), marks(CHILD)] != marked {
+            return Err("closing an event that had ended unmarked a task again");
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_abi_perf_events_end_at_an_exec_that_is_not_dumpable
 );
 
 #[cfg(target_arch = "aarch64")]
@@ -2584,3 +2684,83 @@ kernel_test_in!(
     "syscall_abi/perf",
     smoke_abi_perf_pmuv3_frequency_adaptation_gate
 );
+
+/// `perf_check_permission`: paranoid gates kernel/CPU-wide/raw events and
+/// a named task needs ptrace access. The sysctl used to be stored but
+/// never consulted by `perf_event_open`, so an unprivileged task could
+/// open a system-wide kernel profile at the default level 2.
+fn smoke_abi_perf_paranoid_permission() -> TestResult {
+    with_setup(|| {
+        use narf_filesystem::procfs::sys_kernel::{perf_event_paranoid, set_perf_event_paranoid};
+        let saved_paranoid = perf_event_paranoid();
+        let open = |attr: &PerfEventAttr, pid: i32, cpu: i32| {
+            call(
+                Syscall::PerfEventOpen.raw(),
+                a3(
+                    attr as *const _ as u64,
+                    pid as u64,
+                    cpu as u64,
+                    -1i32 as u64,
+                ),
+            )
+        };
+        let dummy = |flags: u64, sample_type: u64| PerfEventAttr {
+            type_: PERF_TYPE_SOFTWARE,
+            size: core::mem::size_of::<PerfEventAttr>() as u32,
+            config: PERF_COUNT_SW_DUMMY,
+            flags,
+            sample_type,
+            ..PerfEventAttr::default()
+        };
+        // Unprivileged: ordinary uid, no CAP_PERFMON/CAP_SYS_ADMIN/
+        // CAP_SYS_PTRACE (the harness otherwise holds every capability).
+        let caps = u64::MAX & !((1u64 << 38) | (1u64 << 21) | (1u64 << 19));
+        crate::handlers::__test_set_caps(FAKE_TASK, caps, caps);
+        crate::handlers::__test_set_fsids(FAKE_TASK, 1000, 1000);
+        let _ = set_perf_event_paranoid(2);
+
+        // Level 2: kernel-inclusive task event refused, user-only admitted.
+        if open(&dummy(0, 0), 0, -1) != Some(EACCES) {
+            return Err("paranoid 2 admitted a kernel-inclusive event unprivileged");
+        }
+        match open(&dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, 0), 0, -1) {
+            Some(fd) if fd >= 0 => {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            _ => return Err("paranoid 2 refused a user-only task event"),
+        }
+        // Level 2 (and 1): CPU-wide refused even user-only.
+        if open(&dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, 0), -1, 0) != Some(EACCES) {
+            return Err("paranoid 2 admitted a CPU-wide event unprivileged");
+        }
+        // Raw samples refused at every level above -1.
+        if open(&dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, 1 << 10), 0, -1) != Some(EACCES) {
+            return Err("paranoid 2 admitted PERF_SAMPLE_RAW unprivileged");
+        }
+        // Level 0: CPU-wide and kernel admitted, raw still refused.
+        let _ = set_perf_event_paranoid(0);
+        match open(&dummy(0, 0), -1, 0) {
+            Some(fd) if fd >= 0 => {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            _ => return Err("paranoid 0 refused a CPU-wide kernel event"),
+        }
+        if open(&dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, 1 << 10), 0, -1) != Some(EACCES) {
+            return Err("paranoid 0 admitted PERF_SAMPLE_RAW unprivileged");
+        }
+        // CAP_PERFMON alone bypasses level 2, at an ordinary uid.
+        let _ = set_perf_event_paranoid(2);
+        crate::handlers::__test_set_caps(FAKE_TASK, 1u64 << 38, 1u64 << 38);
+        match open(&dummy(0, 0), -1, 0) {
+            Some(fd) if fd >= 0 => {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            _ => return Err("CAP_PERFMON did not bypass paranoid 2"),
+        }
+        crate::handlers::__test_set_caps(FAKE_TASK, u64::MAX, u64::MAX);
+        crate::handlers::__test_set_fsids(FAKE_TASK, 0, 0);
+        let _ = set_perf_event_paranoid(saved_paranoid);
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_paranoid_permission);

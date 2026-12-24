@@ -222,9 +222,12 @@ pub const HDA_INTEL_ICE_LAKE_LP_DEVICE: u16 = 0x34C8;
 /// Jasper Lake HD Audio (`PCI_DEVICE_ID_INTEL_HDA_JSL`).
 pub const HDA_INTEL_JASPER_LAKE_DEVICE: u16 = 0x4DC8;
 
-/// Comet Lake HD Audio — variant A.
+/// Kabylake HD Audio (`PCI_DEVICE_ID_INTEL_HDA_KBL`). The
+/// constant name predates the correction; the id is KBL, not
+/// Comet Lake (CML is 02c8/06c8/a3f0 above).
 pub const HDA_INTEL_COMET_LAKE_DEVICE: u16 = 0xA171;
-/// Comet Lake HD Audio — variant B.
+/// Tiger Lake-H HD Audio (`PCI_DEVICE_ID_INTEL_HDA_TGL_H`), a
+/// SOF platform (`crate::sof`), not Comet Lake.
 pub const HDA_INTEL_COMET_LAKE_DEVICE_B: u16 = 0x43C8;
 
 /// Tiger Lake PCH-LP HD Audio — variant A.
@@ -238,6 +241,18 @@ pub const HDA_INTEL_ALDER_LAKE_DEVICE: u16 = 0x7AD0;
 pub const HDA_INTEL_ALDER_LAKE_DEVICE_B: u16 = 0x51C8;
 /// Alder Lake-P / Alder Lake-S HD Audio — variant C.
 pub const HDA_INTEL_ALDER_LAKE_DEVICE_C: u16 = 0x51CD;
+
+/// Elkhart Lake HD Audio variants (`PCI_DEVICE_ID_INTEL_HDA_EHL`).
+pub const HDA_INTEL_ELKHART_LAKE_DEVICE: u16 = 0x4B55;
+pub const HDA_INTEL_ELKHART_LAKE_DEVICE_B: u16 = 0x4B58;
+/// Alder Lake-M/N and Alder Lake-PS HD Audio variants.
+pub const HDA_INTEL_ALDER_LAKE_DEVICE_D: u16 = 0x51C9;
+pub const HDA_INTEL_ALDER_LAKE_DEVICE_E: u16 = 0x51CC;
+pub const HDA_INTEL_ALDER_LAKE_PS_DEVICE: u16 = 0x54C8;
+/// Raptor Lake-P and Raptor Lake-S HD Audio.
+pub const HDA_INTEL_RAPTOR_LAKE_DEVICE: u16 = 0x51CA;
+pub const HDA_INTEL_RAPTOR_LAKE_DEVICE_B: u16 = 0x51CB;
+pub const HDA_INTEL_RAPTOR_LAKE_S_DEVICE: u16 = 0x7A50;
 
 /// Meteor Lake HD Audio.
 pub const HDA_INTEL_METEOR_LAKE_DEVICE: u16 = 0x7E28;
@@ -435,6 +450,46 @@ pub const HDA_PCI_IDS: &[(&str, u16, u16)] = &[
         "hda-intel-alder-lake-c",
         HDA_INTEL_ICH9_VENDOR,
         HDA_INTEL_ALDER_LAKE_DEVICE_C,
+    ),
+    (
+        "hda-intel-elkhart-lake",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_ELKHART_LAKE_DEVICE,
+    ),
+    (
+        "hda-intel-elkhart-lake-b",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_ELKHART_LAKE_DEVICE_B,
+    ),
+    (
+        "hda-intel-alder-lake-d",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_ALDER_LAKE_DEVICE_D,
+    ),
+    (
+        "hda-intel-alder-lake-e",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_ALDER_LAKE_DEVICE_E,
+    ),
+    (
+        "hda-intel-alder-lake-ps",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_ALDER_LAKE_PS_DEVICE,
+    ),
+    (
+        "hda-intel-raptor-lake",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_RAPTOR_LAKE_DEVICE,
+    ),
+    (
+        "hda-intel-raptor-lake-b",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_RAPTOR_LAKE_DEVICE_B,
+    ),
+    (
+        "hda-intel-raptor-lake-s",
+        HDA_INTEL_ICH9_VENDOR,
+        HDA_INTEL_RAPTOR_LAKE_S_DEVICE,
     ),
     (
         "hda-intel-meteor-lake",

@@ -26,6 +26,7 @@
 //! (they're statically declared by trusted in-tree drivers); they
 //! receive a `Cap<BusDeviceCap, Write>` minted on their behalf.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 #[path = "module_tx.rs"]
 mod module_tx;
@@ -1223,6 +1224,28 @@ struct DeviceCtx {
     /// Command-register bits enabled through this context. Teardown clears
     /// them before dropping the device capability.
     enabled_bits: u16,
+    /// Devicetree node identity for a DT platform context (`module_dt`);
+    /// `None` for PCI/USB-shaped contexts. The node's first `reg` window
+    /// is pre-mapped as BAR handle 1, so every MMIO/DMA/netif/poller
+    /// export works on a DT token exactly as on a PCI token.
+    dt: Option<DtCtxInfo>,
+}
+
+/// What a module DT context remembers about its node: enough to answer
+/// `narf_dt_property` / `narf_dt_phandle_property` / `narf_dt_phandle`
+/// without handing the module the blob. The blob is `'static` by the
+/// DT probe contract (boot DTB in reserved RAM, or a leaked fixture).
+#[derive(Clone, Debug)]
+pub struct DtCtxInfo {
+    pub blob: &'static [u8],
+    pub path: String,
+    pub compatible: &'static str,
+    pub phandle: u32,
+    pub reg_phys: u64,
+    pub reg_len: u64,
+    /// Kernel VA of the ioremapped `reg` window (BAR handle 1's
+    /// mapping); filled by `install_dt_device_ctx`, 0 before.
+    pub reg_virt: u64,
 }
 
 #[derive(Copy, Clone)]
@@ -1345,7 +1368,174 @@ fn install_device_ctx(owner: u64, token: u64, device: BusDevice, cap: Cap<BusDev
         net_tx_failures: 0,
         net_rx_frames: 0,
         enabled_bits: 0,
+        dt: None,
     });
+}
+
+/// Install the datapath context for a module DT probe: mint the device
+/// cap, ioremap the node's first `reg` window as BAR handle 1, and
+/// return the opaque token the probe receives (the translated `reg`
+/// base, the `BusAddr::Mmio` token encoding). `None` when the node has
+/// no translatable `reg`, the window is empty/oversized, or the
+/// ioremap fails — the caller declines the node rather than handing
+/// the module a token no export accepts.
+///
+/// The cap mint is the DT analogue of `claim_device_cap`'s: the claim
+/// is the DT-match registry's exclusive binding of this node to this
+/// compatible (a node binds at most once), checked by the caller
+/// before this runs. No registry entry exists for a DT node, so there
+/// is no `claim_device` step to consult.
+pub fn install_dt_device_ctx(owner: u64, info: DtCtxInfo) -> Option<u64> {
+    if info.reg_len == 0 || info.reg_len > 16 * 1024 * 1024 {
+        return None;
+    }
+    // SAFETY: the DT node is this driver's exclusive claim (the bus
+    // DT-match registry binds a node at most once) and `reg` is the
+    // firmware-described register window, translated by the caller.
+    let region = unsafe {
+        narf_memory::ioremap::ioremap(
+            info.reg_phys,
+            info.reg_len,
+            narf_memory::ioremap::MmioAttrs::Device,
+        )
+    }
+    .ok()?;
+    let token = info.reg_phys;
+    let device = BusDevice {
+        addr: BusAddr::Mmio(narf_memory::PhysAddr::new(info.reg_phys)),
+        id: crate::device::DeviceId {
+            vendor: 0,
+            device: 0,
+            class: 0,
+            subsystem_vendor: 0,
+            subsystem_id: 0,
+        },
+        kind: BusKind::DtPlatform {
+            base: narf_memory::PhysAddr::new(info.reg_phys),
+            len: info.reg_len,
+        },
+    };
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    install_device_ctx(owner, token, device, cap);
+    let mut g = DEVICE_CTXS.lock();
+    let ctx = g
+        .iter_mut()
+        .find(|c| c.owner == owner && c.token == token)?;
+    ctx.bars.push(crate::bar::MmioRegion {
+        phys: narf_memory::PhysAddr::new(info.reg_phys),
+        virt: region.va(),
+        len: info.reg_len,
+        kind: crate::bar::BarKind::Mmio64 {
+            prefetchable: false,
+        },
+    });
+    let mut info = info;
+    info.reg_virt = region.va();
+    ctx.dt = Some(info);
+    Some(token)
+}
+
+/// The DT identity of a module-owned context, if it is a DT context.
+pub fn module_dt_info(owner: u64, token: u64) -> Option<DtCtxInfo> {
+    let g = DEVICE_CTXS.lock();
+    let ctx = g.iter().find(|c| c.owner == owner && c.token == token)?;
+    if ctx.cap.invoke(DeviceOp(|| ())).is_err() {
+        return None;
+    }
+    ctx.dt.clone()
+}
+
+/// Raw bytes of property `name` on the context's DT node (Linux
+/// `of_get_property`). `None` for a non-DT/foreign context or an
+/// absent property.
+pub fn module_dt_property(owner: u64, token: u64, name: &str) -> Option<Vec<u8>> {
+    let info = module_dt_info(owner, token)?;
+    dt_node_property(info.blob, &info.path, name)
+}
+
+/// Raw bytes of property `name` on the node at `path` in `blob`.
+pub fn dt_node_property(blob: &[u8], path: &str, name: &str) -> Option<Vec<u8>> {
+    let mut out = None;
+    narf_firmware_fdt::walk_with_cells(blob, |p, props, _| {
+        if out.is_some() {
+            return;
+        }
+        let mut full = String::new();
+        for i in 0..p.depth() as usize {
+            full.push('/');
+            full.push_str(p.segment(i).unwrap_or(""));
+        }
+        if full != path {
+            return;
+        }
+        for (n, v) in props {
+            if n == name {
+                out = Some(Vec::from(v));
+            }
+        }
+    });
+    out
+}
+
+/// Raw bytes of property `name` on the node the context's
+/// `handle_name` property references by phandle (its first cell) —
+/// e.g. `phy-handle` → the PHY node's `reg`, `clocks` → the clock
+/// provider's `#clock-cells`. The module can only reach nodes its
+/// own node references, never an arbitrary phandle.
+pub fn module_dt_phandle_property(
+    owner: u64,
+    token: u64,
+    handle_name: &str,
+    name: &str,
+) -> Option<Vec<u8>> {
+    let info = module_dt_info(owner, token)?;
+    let handle = dt_node_property(info.blob, &info.path, handle_name)?;
+    let phandle = u32::from_be_bytes([
+        *handle.first()?,
+        *handle.get(1)?,
+        *handle.get(2)?,
+        *handle.get(3)?,
+    ]);
+    if phandle == 0 {
+        return None;
+    }
+    let mut out = None;
+    narf_firmware_fdt::for_phandle(info.blob, phandle, |_, props, _| {
+        for (n, v) in props {
+            if n == name {
+                out = Some(Vec::from(v));
+            }
+        }
+    });
+    out
+}
+
+/// Tear down every DT context owned by one module (unload backstop;
+/// the PCI unregister path tears down all of an owner's contexts,
+/// this one only the DT ones so a module holding both kinds loses
+/// each through its own registry).
+pub fn remove_module_dt_contexts(owner: u64) {
+    let contexts = {
+        let mut all = DEVICE_CTXS.lock();
+        let mut owned = Vec::new();
+        let mut idx = 0;
+        while idx < all.len() {
+            if all[idx].owner == owner && all[idx].dt.is_some() {
+                owned.push(all.remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+        owned
+    };
+    for ctx in contexts {
+        teardown_device_ctx(ctx);
+    }
+}
+
+/// Remove one DT context by token (a declined module probe).
+pub fn remove_dt_device_ctx(token: u64) {
+    remove_device_ctx(token);
 }
 
 fn remove_device_ctx(token: u64) {
@@ -3528,6 +3718,11 @@ pub fn module_netif_set_link_layer(owner: u64, token: u64, ifindex: u32, layer: 
 struct MonitorToken {
     handle: u64,
     owner: u64,
+    /// The module probe device token the capture was begun against.
+    dev: u64,
+    /// The module monitor injection callback, once registered for this
+    /// capture generation (`module_netif_monitor_enable_tx`).
+    tx: Option<ModuleTxCtxFn>,
     token: narf_net::iface::MonitorRxToken,
 }
 
@@ -3578,6 +3773,8 @@ pub fn module_netif_monitor_begin(owner: u64, token: u64, ifindex: u32) -> Resul
     MONITOR_TOKENS.lock().push(MonitorToken {
         handle,
         owner,
+        dev: token,
+        tx: None,
         token: rx_token,
     });
     Ok(handle)
@@ -3636,6 +3833,88 @@ pub fn module_netif_monitor_end(owner: u64, dev: u64, token: u64) -> i32 {
     };
     let _ = narf_net::iface::end_monitor_rx(rx_token);
     0
+}
+
+/// The `narf_net` injection hook for a module monitor capture: the cookie
+/// is the capture handle, so a retired generation hook finds no token
+/// (or a token with no callback) and drops the frame, exactly as the
+/// built-in hook drops a stale cookie. The frame reaches module text only
+/// through the transmit call gate, which pins the live module and enters
+/// its effective domain; no lock is held across that call.
+fn module_monitor_tx_trampoline(cookie: u64, frame: &[u8]) -> Result<(), ()> {
+    let (owner, dev, callback) = {
+        let g = MONITOR_TOKENS.lock();
+        match g.iter().find(|t| t.handle == cookie) {
+            Some(entry) => (entry.owner, entry.dev, entry.tx.ok_or(())?),
+            None => return Err(()),
+        }
+    };
+    if !DEVICE_CTXS
+        .lock()
+        .iter()
+        .any(|ctx| ctx.owner == owner && ctx.token == dev)
+    {
+        return Err(());
+    }
+    let rc = call_module_tx(
+        owner,
+        ModuleTxCallback::WithDevice(callback),
+        dev,
+        frame,
+        narf_net::TxMeta::plain(),
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+/// Register the module monitor injection callback for the capture
+/// generation `token` names: radiotap transmits on the monitor netdev
+/// (`ieee80211_monitor_start_xmit`) reach `callback(dev, frame, len)`
+/// through the transmit call gate for exactly that generation - DOWN,
+/// mode, namespace, rebind or `module_netif_monitor_end` retire it with
+/// the capture, and a fresh capture starts with no hook. This is the
+/// module counterpart of the built-in `narf_net::iface::enable_monitor_tx`.
+/// `-19` when the device, handle or owner is unknown or the handle was
+/// begun against another device; `-16` when the generation is no longer
+/// current (not admin-UP radiotap with carrier).
+pub fn module_netif_monitor_enable_tx(
+    owner: u64,
+    dev: u64,
+    token: u64,
+    callback: ModuleTxCtxFn,
+) -> i32 {
+    if !DEVICE_CTXS
+        .lock()
+        .iter()
+        .any(|ctx| ctx.owner == owner && ctx.token == dev)
+    {
+        return -19;
+    }
+    let rx_token = {
+        let mut g = MONITOR_TOKENS.lock();
+        match g
+            .iter_mut()
+            .find(|t| t.handle == token && t.owner == owner && t.dev == dev)
+        {
+            Some(entry) => {
+                entry.tx = Some(callback);
+                entry.token
+            }
+            None => return -19,
+        }
+    };
+    if narf_net::iface::enable_monitor_tx(rx_token, token, module_monitor_tx_trampoline) {
+        0
+    } else {
+        let mut g = MONITOR_TOKENS.lock();
+        if let Some(entry) = g.iter_mut().find(|t| t.handle == token && t.owner == owner) {
+            entry.tx = None;
+        }
+        -16
+    }
 }
 
 fn module_probe_trampoline(
@@ -4342,6 +4621,56 @@ fn smoke_module_netif_monitor_token_generation_fence() -> narf_kernel_test::Test
         cleanup(&name);
         return TestResult::Fail("monitor publication or foreign/stale handle checks");
     }
+    // Injection: no hook drops radiotap transmits; registering the
+    // module callback for this generation delivers them through the tx
+    // call gate, and a foreign owner/device cannot register.
+    {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static INJECTED: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn inject_cb(dev: u64, frame: *const u8, len: usize) -> i32 {
+            if dev != 0x1_2261 || frame.is_null() || len != 42 {
+                return -22;
+            }
+            INJECTED.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        fn gate(
+            owner: u64,
+            callback: ModuleTxCallback,
+            dev: u64,
+            frame: &[u8],
+            _: narf_net::TxMeta,
+        ) -> i32 {
+            if owner != 0x1_2260 {
+                return -19;
+            }
+            match callback {
+                ModuleTxCallback::WithDevice(f) => f(dev, frame.as_ptr(), frame.len()),
+                _ => -22,
+            }
+        }
+        let Some(dev) = narf_net::iface::lookup(&name) else {
+            cleanup(&name);
+            return TestResult::Fail("monitor injection snapshot");
+        };
+        if dev.xmit(&frame).is_ok()
+            || module_netif_monitor_enable_tx(owner + 1, token, handle, inject_cb) != -19
+            || module_netif_monitor_enable_tx(owner, token + 1, handle, inject_cb) != -19
+            || module_netif_monitor_enable_tx(owner, token, handle + 1000, inject_cb) != -19
+            || module_netif_monitor_enable_tx(owner, token, handle, inject_cb) != 0
+        {
+            cleanup(&name);
+            return TestResult::Fail("monitor injection registration checks");
+        }
+        let saved_gate = MODULE_TX_CALL_GATE.swap(gate as usize, Ordering::AcqRel);
+        INJECTED.store(0, Ordering::Relaxed);
+        let delivered = dev.xmit(&frame).is_ok() && INJECTED.load(Ordering::Relaxed) == 1;
+        MODULE_TX_CALL_GATE.store(saved_gate, Ordering::Release);
+        if !delivered {
+            cleanup(&name);
+            return TestResult::Fail("monitor injection did not reach the module callback");
+        }
+    }
     // Rebind: DOWN, back to Ethernet — the generation bump retires the token.
     narf_net::iface::set_link_state(&name, false);
     if module_netif_set_link_layer(owner, token, ifindex, MODULE_NETIF_LINK_ETHERNET) != 0
@@ -4395,3 +4724,156 @@ fn smoke_module_netif_monitor_token_generation_fence() -> narf_kernel_test::Test
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("bus", smoke_module_netif_monitor_token_generation_fence);
+
+/// Autoload matching for modalias-driven module loading: a device already
+/// bound to a built-in driver never autoloads, an exact id match beats a
+/// class match, a class match only autoloads when a module is actually
+/// available, and no modalias means no match at all.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleAutoloadMatchInput {
+    /// modalias present.
+    pub modalias_present: bool,
+    /// exact id match.
+    pub exact_id_match: bool,
+    /// class match.
+    pub class_match: bool,
+    /// builtin bound.
+    pub builtin_bound: bool,
+    /// module available.
+    pub module_available: bool,
+}
+
+/// Outcome of the module autoload match decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleAutoloadMatchDecision {
+    /// AutoloadExact.
+    AutoloadExact,
+    /// AutoloadClass.
+    AutoloadClass,
+    /// SkipBuiltin.
+    SkipBuiltin,
+    /// NoModule.
+    NoModule,
+    /// NoMatch.
+    NoMatch,
+}
+
+/// Decide the module autoload match outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_module_autoload_match(
+    input: ModuleAutoloadMatchInput,
+) -> ModuleAutoloadMatchDecision {
+    if input.builtin_bound {
+        return ModuleAutoloadMatchDecision::SkipBuiltin;
+    }
+    if !input.modalias_present {
+        return ModuleAutoloadMatchDecision::NoMatch;
+    }
+    if input.exact_id_match && input.module_available {
+        return ModuleAutoloadMatchDecision::AutoloadExact;
+    }
+    if input.class_match && input.module_available {
+        return ModuleAutoloadMatchDecision::AutoloadClass;
+    }
+    if input.exact_id_match || input.class_match {
+        return ModuleAutoloadMatchDecision::NoModule;
+    }
+    ModuleAutoloadMatchDecision::NoMatch
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn module_autoload_match_decision_code(decision: ModuleAutoloadMatchDecision) -> u32 {
+    match decision {
+        ModuleAutoloadMatchDecision::AutoloadExact => 0,
+        ModuleAutoloadMatchDecision::AutoloadClass => 1,
+        ModuleAutoloadMatchDecision::SkipBuiltin => 2,
+        ModuleAutoloadMatchDecision::NoModule => 3,
+        ModuleAutoloadMatchDecision::NoMatch => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn module_autoload_match_is_refusal(decision: ModuleAutoloadMatchDecision) -> bool {
+    let _ = decision;
+    false
+}
+
+#[cfg(feature = "kernel-test")]
+mod module_autoload_match_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_module_autoload_match_wave3700() -> TestResult {
+        if decide_module_autoload_match(ModuleAutoloadMatchInput {
+            modalias_present: true,
+            exact_id_match: true,
+            class_match: true,
+            builtin_bound: true,
+            module_available: true,
+        }) != ModuleAutoloadMatchDecision::SkipBuiltin
+        {
+            return TestResult::Fail("module-autoload-match decision wrong");
+        }
+        if decide_module_autoload_match(ModuleAutoloadMatchInput {
+            modalias_present: false,
+            exact_id_match: true,
+            class_match: false,
+            builtin_bound: false,
+            module_available: true,
+        }) != ModuleAutoloadMatchDecision::NoMatch
+        {
+            return TestResult::Fail("module-autoload-match decision wrong");
+        }
+        if decide_module_autoload_match(ModuleAutoloadMatchInput {
+            modalias_present: true,
+            exact_id_match: true,
+            class_match: true,
+            builtin_bound: false,
+            module_available: true,
+        }) != ModuleAutoloadMatchDecision::AutoloadExact
+        {
+            return TestResult::Fail("module-autoload-match decision wrong");
+        }
+        if decide_module_autoload_match(ModuleAutoloadMatchInput {
+            modalias_present: true,
+            exact_id_match: false,
+            class_match: true,
+            builtin_bound: false,
+            module_available: true,
+        }) != ModuleAutoloadMatchDecision::AutoloadClass
+        {
+            return TestResult::Fail("module-autoload-match decision wrong");
+        }
+        if decide_module_autoload_match(ModuleAutoloadMatchInput {
+            modalias_present: true,
+            exact_id_match: true,
+            class_match: false,
+            builtin_bound: false,
+            module_available: false,
+        }) != ModuleAutoloadMatchDecision::NoModule
+        {
+            return TestResult::Fail("module-autoload-match decision wrong");
+        }
+        if decide_module_autoload_match(ModuleAutoloadMatchInput {
+            modalias_present: true,
+            exact_id_match: false,
+            class_match: false,
+            builtin_bound: false,
+            module_available: true,
+        }) != ModuleAutoloadMatchDecision::NoMatch
+        {
+            return TestResult::Fail("module-autoload-match decision wrong");
+        }
+        if module_autoload_match_decision_code(ModuleAutoloadMatchDecision::AutoloadExact) != 0 {
+            return TestResult::Fail("module-autoload-match decision code wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/src", smoke_module_autoload_match_wave3700);
+}

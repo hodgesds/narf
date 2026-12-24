@@ -219,6 +219,113 @@ pub fn note() -> Option<Note> {
     HANDOFF.lock().1
 }
 
+/// Where the measurements already in the TPM PCRs came from
+/// (#4269 TPM PCR honesty). PCRs are never reset by a kexec:
+/// they contain firmware extends and, after a Linux kexec,
+/// the previous kernel's extends too. The event log explains
+/// them only when the log actually carried over; publishing
+/// PCRs without that provenance — or sealing to them as if
+/// this kernel measured everything in them — is the dishonest
+/// state this record exists to prevent.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PcrProvenance {
+    /// Ordinary firmware boot: PCRs hold firmware (and stub)
+    /// measurements, explained by the kept event log when one
+    /// was recorded.
+    Firmware { log_kept: bool },
+    /// Kexec handoff: PCRs additionally hold the previous
+    /// kernel's measurements. `log_carried` says whether the
+    /// firmware+previous-kernel event log was recorded from
+    /// the carried config tables; without it the PCR contents
+    /// are unexplained and must be reported as such.
+    PreviousKernel { log_carried: bool },
+    /// No TPM event log and no kexec record: provenance is
+    /// unknown, never assumed firmware-clean.
+    Unknown,
+}
+
+/// What measured-boot sealing may do under a provenance.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SealingPolicy {
+    /// Seal to PCRs this boot's log explains.
+    Allowed,
+    /// Refuse by name: PCRs contain measurements no recorded
+    /// log explains (previous kernel without carried log, or
+    /// unknown provenance). Sealing would bind secrets to a
+    /// state nobody can audit or reproduce.
+    RefuseUnexplainedPcrs,
+}
+
+impl PcrProvenance {
+    /// Derive provenance from the handoff records: a recorded
+    /// kexec firmware carryover means a previous kernel ran;
+    /// a kept log on an ordinary boot means firmware
+    /// measurements with their explanation.
+    pub fn derive(kexec_carryover: bool, log_kept: bool) -> Self {
+        if kexec_carryover {
+            PcrProvenance::PreviousKernel {
+                log_carried: log_kept,
+            }
+        } else if log_kept {
+            PcrProvenance::Firmware { log_kept: true }
+        } else {
+            PcrProvenance::Unknown
+        }
+    }
+
+    /// Whether a recorded event log explains the PCRs.
+    pub const fn log_explains_pcrs(&self) -> bool {
+        matches!(
+            self,
+            PcrProvenance::Firmware { log_kept: true }
+                | PcrProvenance::PreviousKernel { log_carried: true }
+        )
+    }
+
+    /// Sealing decision under this provenance. Firmware boot
+    /// with its log may seal; a previous kernel's PCRs may
+    /// seal only when the carried log explains them (the
+    /// policy records the previous kernel in the audit trail
+    /// either way — this decides refusal, not silence).
+    pub const fn sealing(&self) -> SealingPolicy {
+        if self.log_explains_pcrs() {
+            SealingPolicy::Allowed
+        } else {
+            SealingPolicy::RefuseUnexplainedPcrs
+        }
+    }
+
+    /// One-line audit description for the boot log / sysfs:
+    /// names the previous kernel when there was one, never
+    /// claims a PCR reset that did not happen.
+    pub const fn describe(&self) -> &'static str {
+        match self {
+            PcrProvenance::Firmware { log_kept: true } => {
+                "pcrs: firmware measurements, event log kept"
+            }
+            PcrProvenance::Firmware { log_kept: false } => {
+                "pcrs: firmware measurements, no event log kept"
+            }
+            PcrProvenance::PreviousKernel { log_carried: true } => {
+                "pcrs: firmware + previous-kernel measurements (kexec, no reset), carried event log explains them"
+            }
+            PcrProvenance::PreviousKernel { log_carried: false } => {
+                "pcrs: firmware + previous-kernel measurements (kexec, no reset), no carried event log — unexplained"
+            }
+            PcrProvenance::Unknown => "pcrs: provenance unknown, no event log recorded",
+        }
+    }
+}
+
+/// Provenance for this boot, from the recorded handoff state:
+/// kexec carryover presence plus whether a log was kept.
+pub fn pcr_provenance() -> PcrProvenance {
+    PcrProvenance::derive(
+        crate::firmware::kexec_firmware().is_some(),
+        handoff().is_some(),
+    )
+}
+
 // ── Smoke tests ───────────────────────────────────────────────────────
 
 /// A fixed-capacity byte builder (the boot crate has no allocator).
@@ -463,7 +570,42 @@ fn smoke_boot_tpm_eventlog_kept_before_svam() -> narf_kernel_test::TestResult {
     }
     TestResult::Pass
 }
+fn smoke_boot_tpm_pcr_provenance_honesty() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    // Firmware boot with log: explained, sealing allowed.
+    let fw = PcrProvenance::derive(false, true);
+    if fw != (PcrProvenance::Firmware { log_kept: true }) || fw.sealing() != SealingPolicy::Allowed
+    {
+        return TestResult::Fail("firmware provenance with log must seal");
+    }
+    // Kexec with carried log: explained, previous kernel named.
+    let kx = PcrProvenance::derive(true, true);
+    if !kx.log_explains_pcrs() || kx.sealing() != SealingPolicy::Allowed {
+        return TestResult::Fail("kexec with carried log must be explained");
+    }
+    // Kexec without carried log: unexplained, sealing refused,
+    // and the description never claims a reset.
+    let bare = PcrProvenance::derive(true, false);
+    if bare.sealing() != SealingPolicy::RefuseUnexplainedPcrs
+        || !bare.describe().contains("no reset")
+    {
+        return TestResult::Fail("kexec without log must refuse sealing");
+    }
+    // No log, no kexec record: unknown, refused — never
+    // assumed firmware-clean.
+    let unknown = PcrProvenance::derive(false, false);
+    if unknown != PcrProvenance::Unknown
+        || unknown.sealing() != SealingPolicy::RefuseUnexplainedPcrs
+    {
+        return TestResult::Fail("unknown provenance must refuse sealing");
+    }
+    TestResult::Pass
+}
 narf_kernel_test::kernel_test_in!(
     "boot/tpm_eventlog",
     smoke_boot_tpm_eventlog_kept_before_svam
+);
+narf_kernel_test::kernel_test_in!(
+    "boot/tpm_pcr_provenance",
+    smoke_boot_tpm_pcr_provenance_honesty
 );

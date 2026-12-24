@@ -60,7 +60,20 @@ static PANIC_ON_OOPS: AtomicU32 = AtomicU32::new(0);
 // the RT pool and DL admission; procfs only presents them. Storing a
 // second copy here would let a write read back correctly while
 // changing nothing.
-static PERF_EVENT_PARANOID: AtomicI32 = AtomicI32::new(2);
+/// Boot value of `kernel.perf_event_paranoid`: 1, the level at which an
+/// unprivileged task may profile itself including kernel samples
+/// (`perf_check_permission` refuses kernel-inclusive events above 1 and
+/// CPU-wide events above 0), and the level `kallsyms_show_value` trusts
+/// with kernel addresses when `kptr_restrict` is 0. Linux compiles in 2
+/// and distributions raise it further (systemd's `50-default.conf` sets
+/// 3); at either value `perf record -p PID` as an ordinary user cannot
+/// take kernel samples and warns that the kernel address maps are
+/// restricted and the reference relocation symbol could not be
+/// recorded. NARF is a developer kernel with no sysctl.d pass, so it
+/// boots at the perf-usable level; an administrator who wants the
+/// distribution posture writes 2 or 3 (and `kernel.kptr_restrict=1`).
+pub const PERF_EVENT_PARANOID_DEFAULT: i32 = 1;
+static PERF_EVENT_PARANOID: AtomicI32 = AtomicI32::new(PERF_EVENT_PARANOID_DEFAULT);
 /// `kernel.perf_event_mlock_kb` (`kernel/events/core.c::sysctl_perf_event_mlock`).
 static PERF_EVENT_MLOCK_KB: AtomicI32 = AtomicI32::new(PERF_EVENT_MLOCK_KB_DEFAULT);
 
@@ -600,22 +613,25 @@ fn read_dmesg_restrict() -> String {
 /// * `1` — only to `CAP_SYSLOG` holders;
 /// * `2` — to nobody: every address reads as zero.
 ///
-/// The default is 1: the value a Linux distribution boots with
-/// (systemd's `50-default.conf` sets `kernel.kptr_restrict=1` over the
-/// kernel's compiled-in 0), and NARF has no sysctl.d pass to apply it
-/// later. Root — a `CAP_SYSLOG` holder — sees real addresses, so
-/// `perf record -a` as root finds `_stext` in `/proc/kallsyms` and
-/// records its kernel reference relocation symbol instead of warning
-/// that the maps are restricted; an unprivileged reader still sees
-/// zeros, whatever `perf_event_paranoid` is. Booting at 2 (the previous
-/// default) hid addresses from root too, which no Linux configuration
-/// does by default and which breaks perf's kernel symbolisation
-/// outright; 2 remains available as an administrator's explicit
-/// `sysctl kernel.kptr_restrict=2`.
+/// The default is 0: Linux's compiled-in value (`lib/vsprintf.c`),
+/// paired with `perf_event_paranoid` booting at 1. That is the
+/// combination under which an unprivileged `perf record -p PID` finds
+/// `_stext` in `/proc/kallsyms`, records its kernel reference
+/// relocation symbol, and symbolises kernel samples, instead of
+/// warning that `/proc/{kallsyms,modules}` are restricted. Linux
+/// distributions raise both knobs from sysctl.d (systemd's
+/// `50-default.conf` sets `kernel.kptr_restrict=1` and
+/// `kernel.perf_event_paranoid=3`) and rely on file capabilities on
+/// the perf binary to give it back; NARF has no sysctl.d pass, so
+/// booting at the distribution values (the previous 1/2) left an
+/// ordinary user's perf with zeroed addresses and no kernel samples.
+/// The distribution posture remains one write away for an
+/// administrator: `sysctl kernel.kptr_restrict=1
+/// kernel.perf_event_paranoid=3`; 2 (hidden from everyone) likewise.
 pub(crate) static KPTR_RESTRICT: AtomicU32 = AtomicU32::new(KPTR_RESTRICT_DEFAULT);
 
 /// Boot value of [`KPTR_RESTRICT`].
-pub(crate) const KPTR_RESTRICT_DEFAULT: u32 = 1;
+pub(crate) const KPTR_RESTRICT_DEFAULT: u32 = 0;
 
 /// `CAP_SYS_ADMIN` (`include/uapi/linux/capability.h`).
 const CAP_SYS_ADMIN: u32 = 21;
@@ -1312,22 +1328,27 @@ kernel_test_in!(
     smoke_kernel_random_uuid_format
 );
 
-/// kptr_restrict boots at "1" — the distribution default, under which a
-/// `CAP_SYSLOG` holder (root, so `perf record -a`) sees kernel addresses
-/// and everyone else sees zeros — and the file reports the live value.
-fn smoke_kernel_kptr_restrict_default_is_one() -> TestResult {
+/// The perf-usable boot posture: kptr_restrict boots at "0" (Linux's
+/// compiled-in value) and perf_event_paranoid at 1, the pair under
+/// which an unprivileged `perf record -p PID` sees real `_stext` in
+/// `/proc/kallsyms` and records its kernel reference relocation
+/// symbol. The files report the live values.
+fn smoke_kernel_kptr_restrict_default_is_zero() -> TestResult {
     register_all();
-    if KPTR_RESTRICT_DEFAULT != 1 || kptr_restrict() != KPTR_RESTRICT_DEFAULT {
-        return TestResult::Fail("kptr_restrict did not boot at 1");
+    if KPTR_RESTRICT_DEFAULT != 0 || kptr_restrict() != KPTR_RESTRICT_DEFAULT {
+        return TestResult::Fail("kptr_restrict did not boot at 0");
+    }
+    if PERF_EVENT_PARANOID_DEFAULT != 1 {
+        return TestResult::Fail("perf_event_paranoid does not boot at 1");
     }
     match read_sys("kernel/kptr_restrict") {
-        Some(s) if s == "1\n" => TestResult::Pass,
-        _ => TestResult::Fail("kptr_restrict file does not read 1"),
+        Some(s) if s == "0\n" => TestResult::Pass,
+        _ => TestResult::Fail("kptr_restrict file does not read 0"),
     }
 }
 kernel_test_in!(
     "filesystem/procfs/sys_kernel",
-    smoke_kernel_kptr_restrict_default_is_one
+    smoke_kernel_kptr_restrict_default_is_zero
 );
 
 /// kptr_restrict is a real sysctl: 0644, CAP_SYS_ADMIN writes 0..=2 and the
@@ -1453,7 +1474,7 @@ fn smoke_kernel_perf_event_paranoid_validation() -> TestResult {
     let ok_3 = f.write(b"3\n").is_ok();
     let bad_4 = matches!(f.write(b"4\n"), Err(FsError::InvalidData));
     // Restore.
-    PERF_EVENT_PARANOID.store(2, Ordering::Relaxed);
+    PERF_EVENT_PARANOID.store(PERF_EVENT_PARANOID_DEFAULT, Ordering::Relaxed);
     if ok_minus1 && ok_0 && ok_2 && ok_3 && bad_4 {
         TestResult::Pass
     } else {

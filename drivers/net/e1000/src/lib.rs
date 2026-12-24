@@ -44,6 +44,7 @@ pub(crate) const BUILTIN_DOMAIN: narf_lib::id::DomainId = narf_lib::id::DomainId
 /// through kernel crates that a `.ko` cannot link.
 #[cfg(feature = "builtin")]
 pub mod e1000;
+pub mod e1000_ptp;
 
 /// Pure jumbo-frame MTU policy for the e1000/e1000e family (issue #802).
 /// No MMIO, no allocation; the live wiring is in [`e1000`].

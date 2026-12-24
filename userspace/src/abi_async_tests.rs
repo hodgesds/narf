@@ -648,7 +648,8 @@ kernel_test_in!("syscall_abi/async", smoke_abi_async_epoll_ctl_neg);
 //
 // With no live user task (the harness has none), epoll_wait can't park —
 // it does one non-blocking readiness pass. An empty instance → 0.
-// Null events ptr OR maxevents==0 → the -1 sentinel.
+// maxevents==0 is -EINVAL. A null events ptr is -EFAULT only once there is
+// an event to copy out; with none ready it is 0 like any other buffer.
 // ════════════════════════════════════════════════════════════════════
 
 fn smoke_abi_async_epoll_wait_pos() -> TestResult {
@@ -674,13 +675,29 @@ fn smoke_abi_async_epoll_wait_neg() -> TestResult {
             Some(fd) if fd >= 0 => fd as u64,
             _ => return Err("epoll_create1 failed"),
         };
-        // Null events pointer → fail.
-        // `do_epoll_wait` checks the events buffer with `access_ok` before
-        // it waits, so a NULL buffer with maxevents > 0 is -EFAULT.
+        // `ep_check_params` looks at the events buffer with `access_ok`,
+        // which only asks whether the range is in user space: address 0 is.
+        // So a NULL buffer is no error while there is nothing to write,
         let args = a3(epfd, 0, 1, 0);
+        if call(Syscall::EpollWait.raw(), args) != Some(0) {
+            return Err("epoll_wait(NULL events) with nothing ready must be 0");
+        }
+        // and -EFAULT from the copy in `ep_send_events` once there is.
+        let ready = call(Syscall::Eventfd.raw(), a1(1, 0))
+            .filter(|fd| *fd >= 0)
+            .ok_or("eventfd failed")? as u64;
+        let mut ev = [0u8; 16];
+        ev[0..4].copy_from_slice(&EPOLLIN_EV.to_ne_bytes());
+        if call(
+            Syscall::EpollCtl.raw(),
+            a3(epfd, EPOLL_CTL_ADD, ready, ev.as_ptr() as u64),
+        ) != Some(0)
+        {
+            return Err("epoll_ctl(ADD eventfd) failed");
+        }
         match call(Syscall::EpollWait.raw(), args) {
             Some(v) if v == EFAULT => Ok(()),
-            _ => Err("epoll_wait(NULL events) must be -EFAULT"),
+            _ => Err("epoll_wait(NULL events) with an event ready must be -EFAULT"),
         }
     })
 }
@@ -1016,6 +1033,7 @@ kernel_test_in!(
 
 const FUTEX_WAIT: u64 = 0;
 const FUTEX_WAKE: u64 = 1;
+const FUTEX_REQUEUE: u64 = 3;
 const FUTEX_CMP_REQUEUE: u64 = 4;
 const FUTEX_WAIT_BITSET: u64 = 9;
 const FUTEX_WAKE_BITSET: u64 = 10;
@@ -1343,10 +1361,10 @@ kernel_test_in!("syscall_abi/async", smoke_abi_async_futex_wake_pos);
 
 fn smoke_abi_async_futex_wake_null() -> TestResult {
     with_setup(|| {
-        // `futex_wake` resolves the key BEFORE the zero-count shortcut, so
-        // a null address is -EFAULT. This asserted 0 on the grounds that "a
-        // valid-but-empty key wakes nobody" — but Linux never reaches a key
-        // for a null address; get_futex_key's access_ok fails first.
+        // Without FUTEX2_PRIVATE `get_futex_key` looks up the page
+        // (`get_user_pages_fast`), and nothing is mapped at address 0.
+        // That takes a process with an address space, as every caller is.
+        install_test_address_space()?;
         let args = a3(0, FUTEX_BITSET_MATCH_ANY, 5, FUTEX2_SIZE_U32);
         match call(Syscall::FutexWake.raw(), args) {
             Some(-14) => Ok(()),
@@ -2916,25 +2934,269 @@ kernel_test_in!(
     smoke_abi_async_fanotify_read_efault_does_not_publish_fd
 );
 
+const FAN_OPEN: u64 = 0x20;
+const FAN_REPORT_FID: u64 = 0x200;
+
+fn fan_group(flags: u64) -> Result<u64, &'static str> {
+    match call(Syscall::FanotifyInit.raw(), a1(flags, 0)) {
+        Some(fd) if fd >= 0 => Ok(fd as u64),
+        _ => Err("fanotify_init failed"),
+    }
+}
+
+/// `fanotify_mark(group, FAN_MARK_ADD, FAN_OPEN, dirfd, path)`; no path marks
+/// what `dirfd` refers to.
+fn fan_mark_open(group: u64, dirfd: u64, path: Option<&[u8]>) -> Option<i64> {
+    call(
+        Syscall::FanotifyMark.raw(),
+        SyscallArgs {
+            arg0: group,
+            arg1: FAN_MARK_ADD,
+            arg2: FAN_OPEN,
+            arg3: dirfd,
+            arg4: path.map_or(0, |path| path.as_ptr() as u64),
+            arg5: 0,
+        },
+    )
+}
+
+/// Read one FAN_OPEN event of `group`; its descriptor.
+fn fan_event_fd(group: u64) -> Result<i32, &'static str> {
+    let mut event = [0u8; 24];
+    if call(
+        Syscall::Read.raw(),
+        a2(group, event.as_mut_ptr() as u64, event.len() as u64),
+    ) != Some(24)
+    {
+        return Err("a queued fanotify event was not read");
+    }
+    if u64::from_ne_bytes(event[8..16].try_into().unwrap()) != FAN_OPEN {
+        return Err("the event is not the one the mark asked for");
+    }
+    Ok(i32::from_ne_bytes(event[16..20].try_into().unwrap()))
+}
+
+fn open_path(path: &[u8], flags: u32) -> Result<u64, &'static str> {
+    match call_open(path.as_ptr() as u64, u64::from(flags)) {
+        Some(fd) if fd >= 0 => Ok(fd as u64),
+        _ => Err("open failed"),
+    }
+}
+
+/// Become an ordinary user, until `__test_uidgid_reset`.
+fn drop_to_user(uid: u32) {
+    let task = crate::handlers::current_task_id();
+    crate::handlers::__test_set_fsids(task, uid, uid);
+    crate::handlers::__test_set_caps(task, 0, 0);
+}
+
+/// An event's descriptor is of the object that was marked, whatever its path
+/// leads to by the time the event is read.
+fn smoke_abi_async_fanotify_descriptor_is_the_marked_object() -> TestResult {
+    with_memfs("/fano", "fano", &[("f", b"mark"), ("g", b"else")], || {
+        let path = b"/fano/f\0";
+        let group = fan_group(0)?;
+        if fan_mark_open(group, AT_FDCWD, Some(path)) != Some(0) {
+            return Err("fanotify_mark failed");
+        }
+        let _opened = open_path(path, 0)?;
+        if call_unlink(path.as_ptr() as u64) != Some(0)
+            || call_symlink(c"/fano/g".as_ptr() as u64, path.as_ptr() as u64) != Some(0)
+        {
+            return Err("could not put a link in the marked file's place");
+        }
+        let fd = fan_event_fd(group)?;
+        if fd < 0 {
+            return Err("a privileged group's event must carry a descriptor");
+        }
+        let mut buf = [0u8; 8];
+        let read = call(
+            Syscall::Read.raw(),
+            a2(fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64),
+        );
+        if read != Some(4) || &buf[..4] != b"mark" {
+            return Err("the event's descriptor is not of the marked file");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/async",
+    smoke_abi_async_fanotify_descriptor_is_the_marked_object
+);
+
+/// A group that reports file ids gets no descriptors (`FAN_NOFD`), and an
+/// unprivileged caller can make no other group.
+fn smoke_abi_async_fanotify_fid_group_gets_no_descriptor() -> TestResult {
+    let result = with_memfs("/fanu", "fanu", &[("f", b"x")], || {
+        let path = b"/fanu/f\0";
+        let privileged = fan_group(FAN_REPORT_FID)?;
+        drop_to_user(958);
+        if call(Syscall::FanotifyInit.raw(), a1(0, 0)) != Some(EPERM) {
+            return Err("an unprivileged group without file ids must be EPERM");
+        }
+        let unprivileged = fan_group(FAN_REPORT_FID)?;
+        for group in [privileged, unprivileged] {
+            if fan_mark_open(group, AT_FDCWD, Some(path)) != Some(0) {
+                return Err("marking a readable file failed");
+            }
+        }
+        let _opened = open_path(path, 0)?;
+        for group in [privileged, unprivileged] {
+            if fan_event_fd(group)? != -1 {
+                return Err("an event of a file-id group must say FAN_NOFD");
+            }
+        }
+        Ok(())
+    });
+    crate::handlers::__test_uidgid_reset();
+    result
+}
+kernel_test_in!(
+    "syscall_abi/async",
+    smoke_abi_async_fanotify_fid_group_gets_no_descriptor
+);
+
+/// `fanotify_find_path`: a mark needs read permission on the object also when
+/// a descriptor names it, and an `O_PATH` descriptor names none.
+fn smoke_abi_async_fanotify_mark_by_descriptor_asks_for_read() -> TestResult {
+    let result = with_memfs("/fanp", "fanp", &[("f", b"x"), ("g", b"x")], || {
+        if call_chmod(c"/fanp/f".as_ptr() as u64, 0o600) != Some(0) {
+            return Err("chmod setup failed");
+        }
+        let private = open_path(b"/fanp/f\0", 0)?;
+        let public = open_path(b"/fanp/g\0", 0)?;
+        let path_only = open_path(b"/fanp/g\0", crate::fd::O_PATH)?;
+        drop_to_user(959);
+        let group = fan_group(FAN_REPORT_FID)?;
+        for (dirfd, expected) in [(private, EACCES), (path_only, EBADF), (public, 0)] {
+            if fan_mark_open(group, dirfd, None) != Some(expected) {
+                return Err("a mark by descriptor answered with the wrong errno");
+            }
+        }
+        Ok(())
+    });
+    crate::handlers::__test_uidgid_reset();
+    result
+}
+kernel_test_in!(
+    "syscall_abi/async",
+    smoke_abi_async_fanotify_mark_by_descriptor_asks_for_read
+);
+
+/// `may_open` is asked again when a file that no path leads to is opened
+/// through its descriptor: here one that a fanotify event handed out. A memfd
+/// is in no directory and stays open to whoever holds it.
+fn smoke_abi_async_unnamed_file_reopen_asks_the_inode() -> TestResult {
+    let result = with_memfs("/fanr", "fanr", &[("f", b"x")], || {
+        let reopen = |fd: u64, flags: u32| {
+            let link = alloc::format!("/proc/self/fd/{fd}\0");
+            call_open(link.as_ptr() as u64, u64::from(flags))
+        };
+        let path = b"/fanr/f\0";
+        let group = fan_group(0)?;
+        if call_chmod(path.as_ptr() as u64, 0o644) != Some(0)
+            || fan_mark_open(group, AT_FDCWD, Some(path)) != Some(0)
+        {
+            return Err("fanotify_mark failed");
+        }
+        let _opened = open_path(path, 0)?;
+        let fd = match fan_event_fd(group)? {
+            fd if fd >= 0 => fd as u64,
+            _ => return Err("a privileged group's event must carry a descriptor"),
+        };
+        if !matches!(reopen(fd, crate::fd::O_RDWR), Some(new) if new >= 0) {
+            return Err("a privileged reopen for writing failed");
+        }
+        drop_to_user(960);
+        if !matches!(reopen(fd, 0), Some(new) if new >= 0) {
+            return Err("a readable file could not be reopened for reading");
+        }
+        for flags in [crate::fd::O_RDWR, crate::fd::O_WRONLY] {
+            if reopen(fd, flags) != Some(EACCES) {
+                return Err("reopening for writing must ask for write permission");
+            }
+        }
+        let memfd = match call(Syscall::MemfdCreate.raw(), a1(c"m".as_ptr() as u64, 0)) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("memfd_create failed"),
+        };
+        if !matches!(reopen(memfd, crate::fd::O_RDWR), Some(new) if new >= 0) {
+            return Err("a memfd could not be reopened by its holder");
+        }
+        Ok(())
+    });
+    crate::handlers::__test_uidgid_reset();
+    result
+}
+kernel_test_in!(
+    "syscall_abi/async",
+    smoke_abi_async_unnamed_file_reopen_asks_the_inode
+);
+
+/// So it is when `.` below the descriptor of a detached mount opens its root
+/// for reading. `O_PATH` opens nothing and asks nothing.
+fn smoke_abi_async_detached_mount_reopen_asks_the_inode() -> TestResult {
+    const OPEN_TREE_CLONE: u64 = 1;
+    const O_DIRECTORY: u64 = 0o200_000;
+    let result = with_memfs("/fand", "fand", &[("f", b"x")], || {
+        let path = c"/fand/d".as_ptr() as u64;
+        if call_mkdir(path, 0o700) != Some(0) {
+            return Err("mkdir setup failed");
+        }
+        let tree = match call(Syscall::OpenTree.raw(), a2(AT_FDCWD, path, OPEN_TREE_CLONE)) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("open_tree(OPEN_TREE_CLONE) failed"),
+        };
+        let reopen = |flags: u64| {
+            let dot = c".".as_ptr() as u64;
+            call(Syscall::Openat.raw(), a3(tree, dot, O_DIRECTORY | flags, 0))
+        };
+        if !matches!(reopen(0), Some(fd) if fd >= 0) {
+            return Err("the owner could not reopen a detached directory");
+        }
+        drop_to_user(961);
+        if reopen(0) != Some(EACCES) {
+            return Err("reopening a detached directory must ask for read permission");
+        }
+        if !matches!(reopen(u64::from(crate::fd::O_PATH)), Some(fd) if fd >= 0) {
+            return Err("an O_PATH reopen of a detached directory failed");
+        }
+        Ok(())
+    });
+    crate::handlers::__test_uidgid_reset();
+    result
+}
+kernel_test_in!(
+    "syscall_abi/async",
+    smoke_abi_async_detached_mount_reopen_asks_the_inode
+);
+
 // ─────────────────────────────────────────────────────────────────────
-// CLASS TEST: no futex entry point may accept a null user word
+// CLASS TEST: every futex entry point treats a null user word alike
 //
-// `get_futex_key` resolves every futex address through `access_ok` before
-// the operation runs, so a null word is -EFAULT on EVERY op — there is no
-// "empty wait queue" or "spurious wake" shortcut anywhere in Linux.
+// `get_futex_key` resolves every futex address before the operation runs.
+// `access_ok` lets a null address through, because it is in user space. A
+// shared op then looks up the page there and fails with -EFAULT. A private op
+// keys on the address alone, so it only fails once it reads the word: a wait
+// and a compare do. A wake and a plain requeue (`cmpval` NULL) do not: they
+// find nobody and return 0.
 //
-// NARF had that shortcut in THREE places (the classic FUTEX_WAIT arm, the
-// shared `futex_block` the FUTEX2 path uses, and `futex_wake`'s
-// zero-count arm), each added separately and each justified by its own
-// comment. Fixing one left the others, because nothing tied them together.
+// NARF had its own shortcut for a null word in THREE places (the classic
+// FUTEX_WAIT arm, the shared `futex_block` the FUTEX2 path uses, and
+// `futex_wake`'s zero-count arm), each added separately and each justified by
+// its own comment. Fixing one left the others, because nothing tied them
+// together.
 //
 // This test is that tie. It enumerates every futex entry point rather than
 // spot-checking one, so a new op — or a new shortcut added to an existing
 // one — fails here rather than shipping a fourth copy of the same bug.
 // ─────────────────────────────────────────────────────────────────────
 
-fn smoke_abi_async_futex_null_word_is_always_efault() -> TestResult {
+fn smoke_abi_async_futex_null_word() -> TestResult {
     with_setup(|| {
+        // A shared op looks the page up in the caller's address space.
+        install_test_address_space()?;
         // `futex(uaddr, op, ...)` — every op that takes a user word, with
         // and without the PRIVATE bit, since the private path is a separate
         // branch in the handler.
@@ -2947,6 +3209,7 @@ fn smoke_abi_async_futex_null_word_is_always_efault() -> TestResult {
         for base in [
             FUTEX_WAIT,
             FUTEX_WAKE,
+            FUTEX_REQUEUE,
             FUTEX_CMP_REQUEUE,
             FUTEX_WAIT_BITSET,
             FUTEX_WAKE_BITSET,
@@ -2960,9 +3223,17 @@ fn smoke_abi_async_futex_null_word_is_always_efault() -> TestResult {
                     arg4: 0,
                     arg5: FUTEX_BITSET_MATCH_ANY,
                 };
+                // `futex_wake` never reads the word, and `futex_requeue`
+                // does only to compare it.
+                let unread = op & FUTEX_PRIVATE != 0
+                    && matches!(base, FUTEX_WAKE | FUTEX_WAKE_BITSET | FUTEX_REQUEUE);
+                let want = if unread { 0 } else { EFAULT };
                 match call(Syscall::Futex.raw(), args) {
-                    Some(v) if v == EFAULT => {}
+                    Some(v) if v == want => {}
                     Some(0) => return Err("a futex op accepted a null word and reported success"),
+                    _ if unread => return Err(
+                        "a private wake or requeue on a null word must find nobody and return 0",
+                    ),
                     _ => return Err("a futex op on a null word did not report -EFAULT"),
                 }
             }
@@ -2999,6 +3270,19 @@ fn smoke_abi_async_futex_null_word_is_always_efault() -> TestResult {
             Some(v) if v == EFAULT => {}
             _ => return Err("futex_wake(NULL) must be -EFAULT"),
         }
+        // Private, it keys on the address alone, as the classic op does.
+        if call(
+            Syscall::FutexWake.raw(),
+            a3(
+                0,
+                FUTEX_BITSET_MATCH_ANY,
+                1,
+                FUTEX2_SIZE_U32 | FUTEX_PRIVATE,
+            ),
+        ) != Some(0)
+        {
+            return Err("a private futex_wake(NULL) must wake nobody and return 0");
+        }
 
         // And a zero count must NOT excuse the null address: Linux resolves
         // the key first and only then honours the FLAGS_STRICT shortcut, so
@@ -3014,10 +3298,7 @@ fn smoke_abi_async_futex_null_word_is_always_efault() -> TestResult {
         }
     })
 }
-kernel_test_in!(
-    "syscall_abi/async",
-    smoke_abi_async_futex_null_word_is_always_efault
-);
+kernel_test_in!("syscall_abi/async", smoke_abi_async_futex_null_word);
 
 fn smoke_abi_async_futex_valid_word_still_works() -> TestResult {
     with_setup(|| {

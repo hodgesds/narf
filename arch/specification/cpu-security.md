@@ -30,7 +30,8 @@ On x86 without Automatic/enhanced IBRS, vendor guidance requires rewriting
 IBRS after a less-privileged→more-privileged predictor transition; NARF does
 not yet have that entry-stub hook or a retpoline build. IBPB between mutually
 untrusted same-privilege tasks, RSB filling/PBRSB, BHI, Spectre-v1 gadget
-hardening, MDS/TAA buffer clearing, and L1TF policy remain separate work. The
+hardening, MDS/TAA buffer clearing, and L1TF policy remain separate work
+outside what "Guest entry and exit" below describes. The
 status surface must not report those protections based on this baseline alone.
 
 The transition masks ordinary IRQs and restores the entry mask exactly. This
@@ -54,12 +55,13 @@ NARF reads Linux's global switch as Linux does (`kernel/cpu.c`,
 
 | `mitigations=` | global option | attack vectors mitigated | SMT mitigations |
 |---|---|---|---|
-| absent, or `auto` | `Auto` | user-to-kernel, user-to-user | `auto` |
+| absent, or `auto` | `Auto` | user-to-kernel, user-to-user; on x86_64 also guest-to-host, guest-to-guest | `auto` |
 | `auto,nosmt` | `AutoNosmt` | as `auto` | `on` |
 | `off` | `Off` | none | `off` |
 
-The two guest vectors start unmitigated: Linux mitigates them only when it is
-built with KVM, and NARF hosts no guests. On x86_64 (Linux
+The two guest vectors start mitigated on x86_64, where NARF runs guests, and
+unmitigated on aarch64, where it does not: Linux mitigates them when it is
+built with KVM. On x86_64 (Linux
 `CONFIG_ARCH_HAS_CPU_ATTACK_VECTORS`) a list of vectors to leave unmitigated
 may follow the global option: `no_user_kernel`, `no_user_user`,
 `no_guest_host`, `no_guest_guest`, and `no_cross_thread`, which turns the SMT
@@ -81,6 +83,10 @@ nothing changes it afterwards. What follows it on x86_64 (Linux
 | kernel Spectre v2 (Automatic IBRS, else IBRS) | user-to-kernel or guest-to-host is mitigated | `EFER.AIBRSE` and `SPEC_CTRL.IBRS` are cleared; `spectre_v2` reads `Vulnerable; IBPB: disabled; STIBP: ...` |
 | STIBP | user-to-user or guest-to-guest is mitigated, and SMT mitigations are not `off` | `SPEC_CTRL.STIBP` is cleared; `spectre_v2` reads `STIBP: disabled` |
 | Speculative Store Bypass, `auto` | user-to-user is mitigated | mode `None`, `Vulnerable` |
+| IBPB between vCPUs | user-to-user or guest-to-guest is mitigated | not issued |
+| return stack fill on guest exit | user-to-kernel or guest-to-host is mitigated | not done |
+| buffer clear on guest entry | any vector is mitigated | not done |
+| L1D flush on guest entry | guest-to-host or guest-to-guest is mitigated | not done |
 
 So `mitigations=off` leaves the kernel mitigation, STIBP and the per-task
 SSBD control all off, and `prctl(PR_SET_SPECULATION_CTRL)` then answers as
@@ -97,13 +103,35 @@ still owned: the transition clears a value firmware left set. A CPU that
 refuses to drop Automatic IBRS keeps it and reports it.
 
 `auto,nosmt` is recorded and changes nothing else: on Linux it disables SMT
-for MDS, TAA, MMIO Stale Data, L1TF and Retbleed, none of which NARF
-mitigates.
+for MDS, TAA, MMIO Stale Data, L1TF and Retbleed, and NARF does not disable
+SMT.
 
 aarch64 parses and records the parameter. NARF's one arm64 mitigation there,
 PSTATE.SSBS for Spectre v4, stays on under `mitigations=off` (Linux turns it
 off, `spectre_v4_mitigations_off`): NARF has no arm64 mode that runs tasks
 with speculative store bypass allowed. The boot log says so.
+
+### Guest entry and exit (x86_64)
+
+`x86_64::guest_spec` holds the barriers around `VMRUN`, `VMLAUNCH` and
+`VMRESUME`. Each CPU's needs are probed once from its vendor, CPUID and
+`IA32_ARCH_CAPABILITIES`; `mitigations=` then selects from them as in the
+table above.
+
+| barrier | needed by | Linux |
+|---|---|---|
+| IBPB before a CPU enters another vCPU than last time | Spectre v2, and IBPB enumerated | `switch_vcpu_ibpb` |
+| `IA32_FLUSH_CMD` L1D flush before every entry | Intel without `RDCL_NO` and `SKIP_VMENTRY_L1DFLUSH`, and `L1D_FLUSH` enumerated | `kvm-intel.vmentry_l1d_flush=always` (Linux's default is `cond`) |
+| `VERW` after the last host access before entry | Intel with `MD_CLEAR` and without `MDS_NO`, or with RTM and without `TAA_NO`; Intel with `RFDS_CLEAR` and without `RFDS_NO` | `CLEAR_CPU_BUFFERS` |
+| 32-entry return stack fill after every exit | Spectre v2 | `FILL_RETURN_BUFFER`; Linux fills only without enhanced IBRS and retires one call where that has PBRSB, which the fill covers |
+| `SPEC_CTRL` written again after every exit | a legacy IBRS baseline, no `IBRS_ALL` | `vmx_spec_ctrl_restore_host` |
+
+General-purpose registers are zeroed after an exit once the guest's values
+are stored. The guest runs with the host's `SPEC_CTRL`; a VMX guest cannot
+access the MSR, and an SVM guest only under `V_SPEC_CTRL`, where the CPU
+applies both values and restores the host's.
+
+The `vulnerabilities` files do not claim these barriers.
 
 ### Speculative Store Bypass (x86_64)
 
@@ -197,6 +225,83 @@ of the running task's setting and writes the form's register (baseline, with
 or without SSBD; on a Zen `LS_CFG` core, through the core's count) only when
 they differ. A re-applied policy restores the running task's bit before it
 returns. An unarmed CPU records requests and writes nothing.
+
+### CPU flaws (x86_64)
+
+`x86_64::cpu_bugs::CpuFacts::read()` samples what decides a CPU's flaws
+(model, `IA32_ARCH_CAPABILITIES`, the AMD immunity bits), on that CPU.
+`CpuFacts::bugs()` is Linux's `cpu_set_bug_bits` with its model tables: a
+flaw of a whole class of CPUs is assumed unless the model or an immunity bit
+rules it out, one of single models only where the model is listed.
+`CpuBugs::names()` is the `bugs` line of `/proc/cpuinfo`. Not modelled:
+`old_microcode`, which needs Linux's list of microcode revisions, and errata
+that are not speculation flaws (`sysret_ss_attrs`, `null_seg` and others).
+
+`CpuFacts::mitigation(bug, ibrs)` is the status of a flaw the CPU has, in the
+words of Linux's `bugs.c`. NARF's own mitigations are those of Spectre v2 and
+Speculative Store Bypass, above. The others are `Vulnerable`, except where
+the hardware or its microcode is seen to help without the kernel:
+
+| flaw | not `Vulnerable` when | reads |
+|---|---|---|
+| `tsx_async_abort` | TSX is not enumerated | `Mitigation: TSX disabled` |
+| `srbds` | `MDS_NO`, no TSX and no MMIO Stale Data | `Mitigation: TSX disabled` |
+| `srbds`, `gather_data_sampling` | `IA32_MCU_OPT_CTRL` shows the microcode mitigation on | `Mitigation: Microcode`, with ` (locked)` where it is |
+| `srbds`, `gather_data_sampling` | under a hypervisor | `Unknown: Dependent on hypervisor status` |
+| `retbleed` | Intel, enhanced IBRS enumerated and IBRS verified set | `Mitigation: Enhanced IBRS` |
+| `itlb_multihit` | the CPU has no VMX | `KVM: Mitigation: VMX unsupported` |
+
+Without the microcode for them, `srbds` and `gather_data_sampling` read
+`Vulnerable: No microcode`; `itlb_multihit` reads `Processor vulnerable`;
+`mds` carries Linux's SMT suffix. An Intel CPU whose IBRS is the legacy
+control (`CpuFacts::legacy_ibrs`) is `Vulnerable` to Spectre v2 whatever
+`SPEC_CTRL` holds, because that control protects the kernel only when every
+kernel entry writes it. The boot CPU logs one line for each of its flaws
+that Linux logs, under Linux's prefix, e.g. `MDS: Vulnerable`, after its
+policy is applied, and `Meltdown: Vulnerable`, for which Linux has no such
+line.
+
+`kpti::detect()` reports the Meltdown part alone: `Posture::Native` on a CPU
+without the flaw, `Posture::Vulnerable` on one with it. The boot log's
+`KPTI=` and `narf_security::posture::REPORT` carry it.
+
+### Page-table isolation (x86_64, not implemented)
+
+Meltdown is closed only by running user mode on a page table without the
+kernel's mappings. That is a change to every entry path and to the address
+space, not a switch. It needs:
+
+- **Two roots per address space.** `new_user_pml4` allocates one PML4 whose
+  upper half is the kernel's. Isolation needs a second one that shares the
+  user half and holds only the entry area. Linux allocates the pair as 8 KiB
+  so that one bit of CR3 selects the half; every store to a user PML4 slot is
+  made in both, and the kernel's copy is no-execute.
+- **An entry area.** What the CPU reads before the switch must be mapped in
+  the user root on every CPU: the IDT, that CPU's GDT, TSS and IST stacks,
+  the entry and exit text, the scratch the `syscall` entry uses, and a small
+  trampoline stack. `TSS.rsp0` and `gs:[8]` name the task's kernel stack
+  today; they would name the trampoline, and entry would copy the frame to
+  the task's stack after the switch. Nothing secret may live in the area.
+- **A CR3 write on every way in and out.** `syscall`, the compat entries,
+  `int 0x80`, interrupts and exceptions switch when they come from user mode,
+  and the exits switch back last. NMI, #MC and #DB can arrive between the
+  two, with either root live: they must save the CR3 they found and put it
+  back, as they do for the GS base. `trap_entry.S` and `syscall.rs`
+  already save and restore CR3 for the PCID domain enforcer, and the two
+  uses have to be ordered.
+- **TLB rules for two contexts.** With PCID each address space needs a user
+  and a kernel tag (`allocate_process_context` hands out one), a flush has to
+  reach both, and the one for the inactive tag is deferred to the return to
+  user mode. Without PCID every crossing flushes. No kernel mapping may be
+  global, except the entry area.
+- **Selection and proof.** The boot CPU selects it from
+  `CpuBug::Meltdown`, `mitigations=` and `pti=`/`nopti` before the first user
+  address space exists; an unaffected CPU keeps the single root. `meltdown`
+  then reads `Mitigation: PTI`. A test must walk the user root and find
+  nothing of the kernel but the entry area.
+
+The buffer-sampling flaws are separate from it: they need `VERW` on every
+return to user mode and before idle, on the same exits.
 
 ### System sleep (x86_64)
 
@@ -499,6 +604,8 @@ crypto consumer needs them.
 | `lam_supported_path_x86_64`   | `supported()` non-panicking      |
 | `uintr_supported_path_x86_64` | `supported()` non-panicking      |
 | `keylocker_caps_x86_64`       | shape coherent                   |
+| `cpu_bugs_match_linux`        | flaws per model as Linux lists   |
+| `cpu_bug_status_claims_only_what_is_there` | `Vulnerable` unless hardware helps |
 
 ## 8. Out of scope (v0.1)
 

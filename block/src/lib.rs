@@ -5,19 +5,15 @@
 //! narf-block — block device abstraction.
 //!
 //! Spec: `block/specification/spec.md`. Stage-3 subset: core `BlockDevice`
-//! trait, request/completion types, and the I/O scheduler skeleton.
+//! trait and request/completion types.
 //!
 //! # Purpose
 //!
 //! This crate defines the generic interface every block device (real or
-//! virtual) implements, the I/O scheduler that orders requests across
-//! consumers, and the types used for dispatch and completion.
-//!
-//! Stage-3 also lands a single-queue deadline I/O scheduler in
-//! `deadline::DeadlineScheduler` — two FIFO lanes (read / write)
-//! with write-starvation prevention and per-request deadline
-//! promotion. Request merging, multi-queue dispatch, and
-//! device-queue-depth back-pressure remain Stage-4 work.
+//! virtual) implements, the software stage between its consumers and its
+//! driver's queues ([`dispatch`]: splitting, merging, tags) with the I/O
+//! scheduler ([`mq_deadline`]), and the types used for dispatch and
+//! completion.
 //!
 //! Non-goals for Stage 3:
 //! - Multi-queue dispatch (Stage 4).
@@ -31,41 +27,40 @@
 
 extern crate alloc;
 
+pub mod blk_crypto;
 #[cfg(feature = "cgroup")]
 pub mod cgroup;
-pub mod deadline;
 pub mod disk_policy;
 pub mod dispatch;
+pub mod dm;
+pub mod dm_crypt;
+mod dm_crypt_iv;
 pub mod encrypted;
+pub mod factor_policy;
 pub mod fs_detect;
-pub mod io_scheduler;
 pub mod knobs;
 pub mod luks1;
 pub mod luks2;
-pub mod mq;
-pub mod noop;
+pub mod mq_deadline;
 pub mod opal;
 pub mod partition;
 pub mod queue;
 pub mod ram;
 pub mod registry;
 pub mod scsi;
+pub mod scsi_device;
+pub mod sealed_blob;
 pub mod sg;
 pub mod stats;
 pub mod topology;
+pub mod volume_key_slot;
 
 mod e2e_tests;
 mod knobs_tests;
+mod scsi_device_tests;
 mod tests;
 
-pub use deadline::{DeadlineScheduler, Lane, STARVE_BOUND};
-pub use io_scheduler::{
-    bootstrap_io_scheduler_authority, current_io_scheduler_name, enqueue_on, install_io_scheduler,
-    pick_next_on, reserve_io_scheduler_slot, BlockDeviceId, IoSched, IoSchedError, IoScheduler,
-};
 pub use knobs::QueueKnobs;
-pub use mq::{MqDeadlineScheduler, MAX_LANES};
-pub use noop::NoopScheduler;
 pub use queue::{BlockQueue, BoxedCancel, BoxedCompletion, BoxedResult, OffsetQueue, QueueLimits};
 pub use sg::{split_to_limits, SgRequest, SplitCompletion};
 pub use topology::BlockTopology;
@@ -137,6 +132,39 @@ pub trait BlockDevice: Send + Sync {
             tag: 0,
             user_tag,
             result: Err(BlockError::InvalidRange),
+        })
+    }
+
+    /// The device's inline encryption capabilities and keyslots (Linux
+    /// `q->crypto_profile`); `None` (the default) for a device without
+    /// inline encryption, whose encrypted I/O [`blk_crypto::submit`] runs
+    /// through the software fallback.
+    fn crypto_profile(&self) -> Option<alloc::sync::Arc<blk_crypto::CryptoProfile>> {
+        None
+    }
+
+    /// The registered device underneath, with the same block numbers, for a
+    /// user that goes on without the filesystem (swap files). `None` (the
+    /// default) for a device that is not backed by one.
+    fn sync_device(&self) -> Option<alloc::sync::Arc<dyn BlockDeviceSync>> {
+        None
+    }
+
+    /// Submit `req` for the device to en/decrypt inline: a write's payload
+    /// is plaintext the device encrypts on its way to the medium, a read's
+    /// is filled with plaintext. [`blk_crypto::submit`] calls it only for
+    /// a key configuration [`Self::crypto_profile`] supports natively,
+    /// with the keyslot it programmed. The default refuses.
+    fn submit_inline(
+        &self,
+        req: BlockRequest,
+        crypt: blk_crypto::InlineCrypt,
+    ) -> impl Future<Output = BlockCompletion> + Send {
+        let _ = crypt;
+        core::future::ready(BlockCompletion {
+            tag: 0,
+            user_tag: req.user_tag,
+            result: Err(BlockError::IOError),
         })
     }
 }

@@ -84,6 +84,9 @@ pub(crate) struct ProcMemNode {
 }
 
 impl FileOps for ProcMemNode {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.pid, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -125,6 +128,9 @@ struct ProcMemFile {
 }
 
 impl FileOps for ProcMemFile {
+    fn inode_key(&self) -> crate::InodeKey {
+        super::process_inode_key(self.pid, self.ino)
+    }
     fn ino(&self) -> u64 {
         self.ino
     }

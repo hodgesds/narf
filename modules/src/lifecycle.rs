@@ -12,9 +12,16 @@
 //!
 //! ```text
 //!  Loading ──init Ok──▶ Live ──rmmod──▶ Going ──exit────▶ Dead
-//!     │                                                    ▲
-//!     └──init Err──────────────────────────────────────────┘
+//!     │                   │                                ▲
+//!     └──init Err─────────┴── domain fault ──▶ Quarantined ┘
 //! ```
+//!
+//! `Quarantined` is terminal until reboot: a contained
+//! domain-enforcement fault (#4011 S2) abandoned the module's frames,
+//! so its exit handler must never run and its image must never be
+//! unmapped while registrations may still point into it. The call
+//! gate and the provider pin both admit only `Live`, so a quarantined
+//! module is unreachable; what it held is leaked, deliberately.
 
 /// Fixed ABI for `narf_module_init`. Returns 0 on success, negative
 /// error code on failure.
@@ -37,6 +44,9 @@ pub enum ModuleState {
     Going,
     /// `exit` returned. Memory pending free; refcount is 0.
     Dead,
+    /// A contained domain-enforcement fault abandoned this module's
+    /// frames. Never entered again, never unmapped; see module docs.
+    Quarantined,
 }
 
 impl ModuleState {
@@ -46,6 +56,7 @@ impl ModuleState {
             ModuleState::Live => "Live",
             ModuleState::Going => "Going",
             ModuleState::Dead => "Dead",
+            ModuleState::Quarantined => "Quarantined",
         }
     }
 }
@@ -61,4 +72,8 @@ pub enum LifecycleError {
     /// Transition request didn't match current state (e.g. tried to
     /// re-init a Live module).
     BadState { from: ModuleState, to: ModuleState },
+    /// A contained domain-enforcement fault (#4011 S2) abandoned the
+    /// entry point's frames; the module is `Quarantined`. Carries the
+    /// faulting address for the log line.
+    Faulted { addr: u64 },
 }

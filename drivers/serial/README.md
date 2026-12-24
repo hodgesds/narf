@@ -22,6 +22,10 @@ console port (RX + receive-timeout into the console byte ring;
 non-console ports stay masked and polled, TX is polled). A small registry tracks discovered
 ports.
 
+A chip wired to a UART, such as a Bluetooth controller, is described by
+the Devicetree or the ACPI tables. `src/serdev.rs` creates a device for
+it, binds the matching driver, and keeps the port from becoming a tty.
+
 Each enumeration path registers an init call at Stage `Subsys` so the
 driver framework and bus/ACPI layers can wire ports up during startup.
 The crate depends on arch, bus, capabilities, the driver framework,

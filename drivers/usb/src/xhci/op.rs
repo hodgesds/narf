@@ -233,3 +233,66 @@ pub fn port_reset_complete(portsc: u32, kind: PortResetKind) -> bool {
         PortResetKind::Warm => portsc & PORTSC_WPR == 0 && portsc & PORTSC_WRC != 0,
     }
 }
+
+/// PORTSC value that suspends a root port (Linux
+/// `xhci_set_link_state` to `XDEV_U3` from
+/// `xhci_set_port_feature(PORT_SUSPEND)`): neutral writeback,
+/// PLS=U3 with LWS strobe, and the wake enables armed
+/// (WCE/WDE/WOE) so connect/disconnect/over-current on the
+/// suspended port raises a Port Status Change Event — the
+/// remote-wake half #3747 lacked. `None` when the port has no
+/// enabled device or is not in U0/U1/U2 (suspending RxDetect/
+/// Inactive/Compliance would strand the link).
+pub fn port_suspend_write_value(orig: u32) -> Option<u32> {
+    if orig & PORTSC_CCS == 0 || orig & PORTSC_PED == 0 {
+        return None;
+    }
+    if !matches!(
+        PortLinkState::from_portsc(orig),
+        Some(PortLinkState::U0 | PortLinkState::U1 | PortLinkState::U2)
+    ) {
+        return None;
+    }
+    let neutral = PortStatus::clear_changes_value(orig, PORTSC_PLC) & !PORTSC_PLS_MASK;
+    Some(
+        neutral
+            | PORTSC_PP
+            | ((PortLinkState::U3Suspended as u32) << PORTSC_PLS_SHIFT)
+            | PORTSC_LWS
+            | PORTSC_WCE
+            | PORTSC_WDE
+            | PORTSC_WOE,
+    )
+}
+
+/// PORTSC value that resumes a suspended root port. USB3
+/// links go straight to U0 (Linux `xhci_set_link_state`
+/// `XDEV_U0`); USB2 ports first take PLS=Resume (15) so the
+/// device sees resume signalling, then U0 after the resume
+/// interval — `resume_signalling` selects that first write.
+/// Wake enables stay armed. `None` when not in U3.
+pub fn port_resume_write_value(orig: u32, usb3: bool, resume_signalling: bool) -> Option<u32> {
+    if PortLinkState::from_portsc(orig) != Some(PortLinkState::U3Suspended) {
+        return None;
+    }
+    let target = if !usb3 && resume_signalling {
+        PortLinkState::Resume
+    } else {
+        PortLinkState::U0
+    };
+    let neutral = PortStatus::clear_changes_value(orig, PORTSC_PLC) & !PORTSC_PLS_MASK;
+    Some(
+        neutral
+            | PORTSC_PP
+            | ((target as u32) << PORTSC_PLS_SHIFT)
+            | PORTSC_LWS
+            | PORTSC_WCE
+            | PORTSC_WDE
+            | PORTSC_WOE,
+    )
+}
+
+/// Whether `portsc` shows a suspended root port (PLS=U3).
+pub fn port_is_suspended(portsc: u32) -> bool {
+    PortLinkState::from_portsc(portsc) == Some(PortLinkState::U3Suspended)
+}

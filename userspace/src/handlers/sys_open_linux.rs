@@ -27,5 +27,5 @@ pub(crate) fn sys_open_linux(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    open_impl(ctx, path_str, flags, 0, 0, mode);
+    open_impl(ctx, path_str, WalkStart::default(), flags, 0, 0, mode);
 }

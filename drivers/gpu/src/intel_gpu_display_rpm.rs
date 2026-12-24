@@ -557,3 +557,121 @@ impl HpdPoll {
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "intel_gpu_display_rpm_tests.rs"]
 mod tests;
+
+/// Remaining PM/sleep admission matrix (#3532 remainders 1,4,5,6):
+/// each unadmitted route is refused by name with the proof it
+/// needs, instead of a generic unsupported. Nothing here admits a
+/// new route; it is the single decision the profile/park paths
+/// consult so a route cannot be half-admitted by one caller.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PmRoute {
+    LnlPtlRuntime,
+    Gen12PipeDark,
+    Gen9Gen11LegacyRuntime,
+    Dc3co,
+    FanPwm,
+    Gen9SuspendDefaultOn,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PmRouteVerdict {
+    Admit,
+    /// Needs parked-epoch resume proof per display route.
+    RefuseNeedsResumeProof,
+    /// Needs a Gen12 crtc-off owner reporting pipe-dark.
+    RefuseNeedsCrtcOffOwner,
+    /// Execlists owner is D0-only.
+    RefuseExeclistsD0Only,
+    /// No DC3CO trigger owner.
+    RefuseNoTriggerOwner,
+    /// Upstream fan-PWM ABI / BMG PCODE tables unsettled.
+    RefuseAbiUnsettled,
+    /// Daniel decision + silicon (S3_VALIDATED gate).
+    RefuseNeedsSiliconDecision,
+}
+
+#[cfg(test)]
+pub(crate) const fn pm_route_verdict(route: PmRoute, proof_present: bool) -> PmRouteVerdict {
+    if proof_present {
+        return PmRouteVerdict::Admit;
+    }
+    match route {
+        PmRoute::LnlPtlRuntime => PmRouteVerdict::RefuseNeedsResumeProof,
+        PmRoute::Gen12PipeDark => PmRouteVerdict::RefuseNeedsCrtcOffOwner,
+        PmRoute::Gen9Gen11LegacyRuntime => PmRouteVerdict::RefuseExeclistsD0Only,
+        PmRoute::Dc3co => PmRouteVerdict::RefuseNoTriggerOwner,
+        PmRoute::FanPwm => PmRouteVerdict::RefuseAbiUnsettled,
+        PmRoute::Gen9SuspendDefaultOn => PmRouteVerdict::RefuseNeedsSiliconDecision,
+    }
+}
+
+/// PM route admission facts (#3532): each route admits only on
+/// its own named proof/owner/decision, never on a generic flag.
+/// `pm_route_verdict(route, proof)` remains the single-route
+/// decision; this is the whole-matrix form the profile/park
+/// paths consult so one route's proof cannot admit another.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PmRouteFacts {
+    pub lnl_ptl_resume_proof: bool,
+    pub gen12_crtc_off_owner: bool,
+    pub execlists_runtime_pm: bool,
+    pub dc3co_trigger_owner: bool,
+    pub fan_pwm_abi_settled: bool,
+    pub gen9_suspend_silicon_decision: bool,
+}
+
+#[cfg(test)]
+pub(crate) const fn pm_route_admission(route: PmRoute, f: PmRouteFacts) -> PmRouteVerdict {
+    let proof = match route {
+        PmRoute::LnlPtlRuntime => f.lnl_ptl_resume_proof,
+        PmRoute::Gen12PipeDark => f.gen12_crtc_off_owner,
+        PmRoute::Gen9Gen11LegacyRuntime => f.execlists_runtime_pm,
+        PmRoute::Dc3co => f.dc3co_trigger_owner,
+        PmRoute::FanPwm => f.fan_pwm_abi_settled,
+        PmRoute::Gen9SuspendDefaultOn => f.gen9_suspend_silicon_decision,
+    };
+    pm_route_verdict(route, proof)
+}
+
+/// Routes admitted by `f`, as a bitmask in `PmRoute` order.
+#[cfg(test)]
+pub(crate) const fn pm_routes_admitted(f: PmRouteFacts) -> u32 {
+    let routes = [
+        PmRoute::LnlPtlRuntime,
+        PmRoute::Gen12PipeDark,
+        PmRoute::Gen9Gen11LegacyRuntime,
+        PmRoute::Dc3co,
+        PmRoute::FanPwm,
+        PmRoute::Gen9SuspendDefaultOn,
+    ];
+    let mut mask = 0u32;
+    let mut i = 0;
+    while i < routes.len() {
+        if matches!(pm_route_admission(routes[i], f), PmRouteVerdict::Admit) {
+            mask |= 1 << i;
+        }
+        i += 1;
+    }
+    mask
+}
+
+#[cfg(test)]
+mod pm_route_matrix_tests {
+    use super::*;
+    #[test]
+    fn proof_does_not_cross_routes() {
+        let f = PmRouteFacts {
+            gen12_crtc_off_owner: true,
+            ..PmRouteFacts::default()
+        };
+        assert_eq!(pm_routes_admitted(f), 1 << 1);
+        assert_eq!(
+            pm_route_admission(PmRoute::FanPwm, f),
+            PmRouteVerdict::RefuseAbiUnsettled
+        );
+        assert_eq!(pm_routes_admitted(PmRouteFacts::default()), 0);
+    }
+}

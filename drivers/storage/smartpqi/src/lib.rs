@@ -23,6 +23,7 @@ narf_driver! {
         author: "narf",
         description: "Microsemi smartpqi controller",
         target_domain: "block",
+        required_caps: "BusDevice:Write",
     },
     register: do_register,
 }

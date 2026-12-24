@@ -202,3 +202,44 @@ pub unsafe fn exit_domain(saved: SavedPkrs) {
         restore(saved);
     }
 }
+
+/// PKRS value that allows only `domain` and denies every other key,
+/// FRAME (0) included. Pure, so the encoding is host-testable
+/// without touching the MSR.
+#[inline]
+pub const fn pkrs_for_only(domain: u8) -> u64 {
+    0xFFFF_FFFFu64 & !(0b11u64 << (2 * domain as u32))
+}
+
+/// Enter a FRAME-closed domain scope (#4165 slice 4): save PKRS,
+/// then allow only `domain`. Unlike [`enter_domain`], FRAME key 0
+/// is denied, so ordinary kernel memory (stack, globals, shared
+/// heap — all key 0) faults inside the scope.
+///
+/// This is the mechanism, not a policy: callers must gate on
+/// `narf_lib::boundary::FrameCloseGate` (per-domain slab + stack,
+/// TCB tagging, trap-entry switch, fault containment, enumerated
+/// ABI crossings, boundary types). Entering this scope with a
+/// FRAME stack faults on the first push, and no fault or interrupt
+/// can be delivered inside it: the IDT, GDT, TSS and trap stacks are
+/// FRAME memory too, so the CPU triple faults. The deliberate-fault
+/// fixture in the NVMe pilot shows this PKRS value going live and the
+/// recovery shape (restore PKRS from a register, never from the stack).
+///
+/// # Safety
+/// CR4.PKS must be enabled and `domain` in 0..=15. The caller must
+/// not touch FRAME-keyed memory (including its own stack) between
+/// this call and the matching [`exit_domain`], and must keep
+/// interrupts masked for as long. Masking does not hold off an NMI or
+/// a machine check.
+#[inline]
+pub unsafe fn enter_domain_only(domain: u8) -> SavedPkrs {
+    debug_assert!(domain < 16);
+    // SAFETY: CR4.PKS is on (caller contract).
+    let saved = unsafe { rdmsr(IA32_PKRS) };
+    // SAFETY: see save.
+    unsafe {
+        wrmsr(IA32_PKRS, pkrs_for_only(domain));
+    }
+    SavedPkrs(saved)
+}

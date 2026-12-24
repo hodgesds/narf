@@ -14,9 +14,13 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc7/drivers/mtd/nand/core.c
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc7/drivers/mtd/nand/bbt.c
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc7/include/linux/mtd/nand.h
+// - drivers/mtd/nand/spi/otp.c (GPL-2.0)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc7/drivers/mtd/nand/spi/otp.c
+//   Original author: Martin Kurbanov
 // - drivers/mtd/nand/spi/winbond.c, macronix.c, gigadevice.c,
 //   micron.c, toshiba.c (GPL-2.0)
-//   (part tables, OOB layouts, ECC status decoding, init hooks)
+//   (part tables, OOB layouts, ECC status decoding, init hooks, the
+//   MT29F2G01ABAGD OTP operations)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc7/drivers/mtd/nand/spi/winbond.c
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc7/drivers/mtd/nand/spi/macronix.c
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc7/drivers/mtd/nand/spi/gigadevice.c
@@ -50,9 +54,15 @@
 //! `nanddev_bbt`, multi-plane column bits and multi-die target
 //! selection are as in Linux.
 //!
+//! Parts with OTP pages (Micron MT29F2G01ABAGD) expose them through
+//! the MTD OTP hooks as `otp.c` does: the factory and user areas are
+//! runs of whole pages with their OOB, read and programmed raw with
+//! the configuration register's OTP bit set, and the user area is
+//! locked by a `PROGRAM EXECUTE` in the vendor's lock state.
+//!
 //! Only the single-line (1-1-1) protocol is used, like the rest of
-//! [`crate::spi_mem`]. Continuous reads, read retry, the randomizer
-//! and OTP areas are optional in Linux and not modelled; parts that
+//! [`crate::spi_mem`]. Continuous reads, read retry and the randomizer
+//! are optional in Linux and not modelled; parts that
 //! need a vendor `configure_chip` hook or octal I/O (Winbond W25N0xJW
 //! and W35N) are left out of the tables.
 
@@ -65,8 +75,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::spi_mem::{SpiMem, SpiMemOp};
 use crate::{
-    EccReport, MtdError, MtdGeometry, MtdInfo, MtdOps, MtdType, OobMode, OobReadOps, OobWriteOps,
-    MTD_CAP_NANDFLASH,
+    otp_op, EccReport, MtdError, MtdGeometry, MtdInfo, MtdOps, MtdType, OobMode, OobReadOps,
+    OobWriteOps, OtpInfo, MTD_CAP_NANDFLASH, OTP_INFO_SIZE,
 };
 
 /// SPI NAND opcodes (`SPINAND_*_OP` in `spinand.h`).
@@ -136,6 +146,11 @@ const STATUS_ECC_VENDOR: u8 = 0x30;
 
 /// `WINBOND_CFG_BUF_READ`.
 const WINBOND_CFG_BUF_READ: u8 = 1 << 3;
+/// `MICRON_MT29F2G01ABAGD_CFG_OTP_STATE`.
+pub const MICRON_MT29F2G01ABAGD_CFG_OTP_STATE: u8 = 1 << 7;
+/// `MICRON_MT29F2G01ABAGD_CFG_OTP_LOCK`.
+pub const MICRON_MT29F2G01ABAGD_CFG_OTP_LOCK: u8 =
+    CFG_OTP_ENABLE | MICRON_MT29F2G01ABAGD_CFG_OTP_STATE;
 /// `MICRON_CFG_CR`: continuous read.
 const MICRON_CFG_CR: u8 = 1 << 0;
 /// `MICRON_DIE_SELECT_REG`.
@@ -414,6 +429,50 @@ pub enum SelectTarget {
     Micron,
 }
 
+/// `struct spinand_otp_layout`: `npages` OTP pages from
+/// `start_page`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct OtpLayout {
+    /// Number of pages.
+    pub npages: u32,
+    /// First page.
+    pub start_page: u32,
+}
+
+/// The vendor's `spinand_user_otp_ops` / `spinand_fact_otp_ops`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OtpOps {
+    /// No OTP operations.
+    None,
+    /// `mt29f2g01abagd_{user,fact}_otp_ops`: one region per area,
+    /// locked through `CFG_OTP_STATE`, all-zero lock check.
+    Mt29f2g01abagd,
+}
+
+/// `user_otp` and `fact_otp` of a part.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SpinandOtp {
+    /// `SPINAND_USER_OTP_INFO()` layout.
+    pub user: OtpLayout,
+    /// `SPINAND_FACT_OTP_INFO()` layout.
+    pub fact: OtpLayout,
+    /// Their operations.
+    pub ops: OtpOps,
+}
+
+/// A part with no OTP areas.
+pub const NO_OTP: SpinandOtp = SpinandOtp {
+    user: OtpLayout {
+        npages: 0,
+        start_page: 0,
+    },
+    fact: OtpLayout {
+        npages: 0,
+        start_page: 0,
+    },
+    ops: OtpOps::None,
+};
+
 /// One `struct spinand_info` entry.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SpinandInfo {
@@ -438,6 +497,8 @@ pub struct SpinandInfo {
     /// Column address bytes of the single-line fast cache read (2, or
     /// 3 for the `_3A` variants GigaDevice's "F" parts use).
     pub read_addr_nbytes: u8,
+    /// OTP areas.
+    pub otp: SpinandOtp,
 }
 
 /// `SPINAND_INFO()` with one target, two-byte cache-read columns.
@@ -466,6 +527,7 @@ const fn info(
         flags,
         select_target: SelectTarget::None,
         read_addr_nbytes: 2,
+        otp: NO_OTP,
     }
 }
 
@@ -577,10 +639,29 @@ const fn micron_2die(i: SpinandInfo) -> SpinandInfo {
     }
 }
 
+/// MT29F2G01ABAGD: `SPINAND_USER_OTP_INFO(12, 2, ...)` and
+/// `SPINAND_FACT_OTP_INFO(2, 0, ...)`.
+const fn micron_otp(i: SpinandInfo) -> SpinandInfo {
+    SpinandInfo {
+        otp: SpinandOtp {
+            user: OtpLayout {
+                npages: 12,
+                start_page: 2,
+            },
+            fact: OtpLayout {
+                npages: 2,
+                start_page: 0,
+            },
+            ops: OtpOps::Mt29f2g01abagd,
+        },
+        ..i
+    }
+}
+
 /// `micron_spinand_table`.
 #[rustfmt::skip]
 pub static MICRON: &[SpinandInfo] = &[
-    info("MT29F2G01ABAGD", OpcodeDummy, &[0x24], mo(1, 2048, 128, 64, 2048, 40, 2, 1, 1), 8, L::Micron8, S::Micron8, 0),
+    micron_otp(info("MT29F2G01ABAGD", OpcodeDummy, &[0x24], mo(1, 2048, 128, 64, 2048, 40, 2, 1, 1), 8, L::Micron8, S::Micron8, 0)),
     info("MT29F2G01ABBGD", OpcodeDummy, &[0x25], mo(1, 2048, 128, 64, 2048, 40, 2, 1, 1), 8, L::Micron8, S::Micron8, 0),
     info("MT29F1G01ABAFD", OpcodeDummy, &[0x14], mo(1, 2048, 128, 64, 1024, 20, 1, 1, 1), 8, L::Micron8, S::Micron8, 0),
     info("MT29F1G01ABAFD", OpcodeDummy, &[0x15], mo(1, 2048, 128, 64, 1024, 20, 1, 1, 1), 8, L::Micron8, S::Micron8, 0),
@@ -1166,6 +1247,194 @@ impl SpiNand {
         Ok(())
     }
 
+    // ── OTP: drivers/mtd/nand/spi/otp.c ─────────────────────────────
+
+    /// `spinand_otp_page_size()`: a page and its OOB.
+    pub fn otp_page_size(&self) -> usize {
+        (self.memorg().pagesize + self.memorg().oobsize) as usize
+    }
+
+    /// `spinand_otp_size()`.
+    fn otp_size(&self, layout: OtpLayout) -> u64 {
+        layout.npages as u64 * self.otp_page_size() as u64
+    }
+
+    /// `spinand_user_otp_size()`.
+    pub fn user_otp_size(&self) -> u64 {
+        self.otp_size(self.info.otp.user)
+    }
+
+    /// `spinand_fact_otp_size()`.
+    pub fn fact_otp_size(&self) -> u64 {
+        self.otp_size(self.info.otp.fact)
+    }
+
+    /// `spinand_otp_check_bounds()`: the whole range must be inside
+    /// the area (no clipping, unlike SPI NOR).
+    fn otp_check_bounds(&self, ofs: u64, len: usize, layout: OtpLayout) -> Result<(), MtdError> {
+        match ofs.checked_add(len as u64) {
+            Some(end) if end <= self.otp_size(layout) => Ok(()),
+            _ => Err(MtdError::Invalid),
+        }
+    }
+
+    /// The OTP page `page` of the area, as `spinand_otp_rw()` builds
+    /// `req.pos`: target 0, block 0.
+    fn otp_pos(page: u64, layout: OtpLayout) -> NandPos {
+        NandPos {
+            page: (page + layout.start_page as u64) as u32,
+            ..NandPos::default()
+        }
+    }
+
+    /// `spinand_otp_rw()`'s frame: OTP mode on around `f`, and off
+    /// again even when `f` failed.
+    fn with_otp_mode<T>(
+        &self,
+        st: &mut ChipState,
+        f: impl FnOnce(&Self, &mut ChipState) -> Result<T, MtdError>,
+    ) -> Result<T, MtdError> {
+        st.select_target(self.info, 0)?;
+        st.upd_cfg(CFG_OTP_ENABLE, CFG_OTP_ENABLE)?;
+        let res = f(self, st);
+        if st.upd_cfg(CFG_OTP_ENABLE, 0).is_err() {
+            narf_console::klog!("spi-nand: Can not disable OTP mode");
+            return Err(MtdError::Io);
+        }
+        res
+    }
+
+    /// `spinand_otp_rw()` for a read: raw page reads from the area's
+    /// first page on.
+    fn otp_read(
+        &self,
+        st: &mut ChipState,
+        ofs: u64,
+        buf: &mut [u8],
+        layout: OtpLayout,
+    ) -> Result<usize, MtdError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.otp_check_bounds(ofs, buf.len(), layout)?;
+        let ops = self.otp_page_size();
+        self.with_otp_mode(st, |this, st| {
+            let mut page = ofs / ops as u64;
+            let mut dataoffs = (ofs % ops as u64) as usize;
+            let mut done = 0;
+            while done < buf.len() {
+                let n = (ops - dataoffs).min(buf.len() - done);
+                this.read_page(st, Self::otp_pos(page, layout), true, true)?;
+                buf[done..done + n].copy_from_slice(&st.buf[dataoffs..dataoffs + n]);
+                done += n;
+                dataoffs = 0;
+                page += 1;
+            }
+            Ok(done)
+        })
+    }
+
+    /// `spinand_otp_rw()` for a write: raw page programs, the rest of
+    /// each page and its OOB left at `0xff`.
+    fn otp_write(
+        &self,
+        st: &mut ChipState,
+        ofs: u64,
+        buf: &[u8],
+        layout: OtpLayout,
+    ) -> Result<usize, MtdError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.otp_check_bounds(ofs, buf.len(), layout)?;
+        let ops = self.otp_page_size();
+        self.with_otp_mode(st, |this, st| {
+            let mut page = ofs / ops as u64;
+            let mut dataoffs = (ofs % ops as u64) as usize;
+            let mut done = 0;
+            while done < buf.len() {
+                let n = (ops - dataoffs).min(buf.len() - done);
+                st.buf.fill(0xff);
+                st.buf[dataoffs..dataoffs + n].copy_from_slice(&buf[done..done + n]);
+                this.write_page(st, Self::otp_pos(page, layout), true)?;
+                done += n;
+                dataoffs = 0;
+                page += 1;
+            }
+            Ok(done)
+        })
+    }
+
+    /// `mt29f2g01abagd_otp_is_locked()`: in the OTP state the first
+    /// user OTP page reads as all zeros once the area is locked.
+    fn mt29f2g01abagd_otp_is_locked(&self, st: &mut ChipState) -> Result<bool, MtdError> {
+        let mut buf = vec![0u8; self.otp_page_size()];
+        st.select_target(self.info, 0)?;
+        st.upd_cfg(
+            MICRON_MT29F2G01ABAGD_CFG_OTP_LOCK,
+            MICRON_MT29F2G01ABAGD_CFG_OTP_STATE,
+        )?;
+        let res = self.otp_read(st, 0, &mut buf, self.info.otp.user);
+        if st.upd_cfg(MICRON_MT29F2G01ABAGD_CFG_OTP_LOCK, 0).is_err() {
+            narf_console::klog!("spi-nand: Can not disable OTP mode");
+            return Err(MtdError::Io);
+        }
+        res?;
+        Ok(buf.iter().all(|&b| b == 0))
+    }
+
+    /// `mt29f2g01abagd_otp_info()`: one region covering the area.
+    fn mt29f2g01abagd_otp_info(
+        &self,
+        st: &mut ChipState,
+        len: usize,
+        user: bool,
+    ) -> Result<Vec<OtpInfo>, MtdError> {
+        if len < OTP_INFO_SIZE {
+            return Err(MtdError::Invalid);
+        }
+        let locked = self.mt29f2g01abagd_otp_is_locked(st)?;
+        let size = if user {
+            self.user_otp_size()
+        } else {
+            self.fact_otp_size()
+        };
+        Ok(vec![OtpInfo {
+            start: 0,
+            length: size as u32,
+            locked: u32::from(locked),
+        }])
+    }
+
+    /// `mt29f2g01abagd_otp_lock()`: `PROGRAM EXECUTE` at row 0 in the
+    /// OTP lock state. Linux tests the success of each step the wrong
+    /// way round (`if (!ret) return ret;`) and so returns before the
+    /// program; this follows the sequence the code describes.
+    fn mt29f2g01abagd_otp_lock(&self, st: &mut ChipState) -> Result<(), MtdError> {
+        st.select_target(self.info, 0)?;
+        st.upd_cfg(
+            MICRON_MT29F2G01ABAGD_CFG_OTP_LOCK,
+            MICRON_MT29F2G01ABAGD_CFG_OTP_LOCK,
+        )?;
+        let res = (|| {
+            exec(&mut *st.mem, SpiMemOp::cmd(op::WR_EN))?;
+            exec(&mut *st.mem, SpiMemOp::cmd(op::PROG_EXEC).with_addr(3, 0))?;
+            if wait(&mut *st.mem)? & STATUS_PROG_FAILED != 0 {
+                return Err(MtdError::Io);
+            }
+            Ok(())
+        })();
+        if st.upd_cfg(MICRON_MT29F2G01ABAGD_CFG_OTP_LOCK, 0).is_err() {
+            narf_console::klog!("spi-nand: Can not disable OTP mode");
+            return Err(MtdError::Io);
+        }
+        res
+    }
+
+    fn has_otp_ops(&self) -> bool {
+        self.info.otp.ops != OtpOps::None
+    }
+
     /// `mtd_oobavail()`: OOB bytes per page a transfer in `mode` uses.
     fn oob_per_page(&self, mode: OobMode) -> usize {
         if mode == OobMode::Auto {
@@ -1482,6 +1751,76 @@ impl MtdOps for SpiNand {
         let es = self.memorg().eraseblock_size() as u64;
         self.markbad(&mut g, (ofs / es) as usize);
         Ok(())
+    }
+
+    // spinand_set_mtd_otp_ops(): the hooks the vendor's ops provide,
+    // when the part has an OTP area.
+    fn otp_ops(&self) -> u32 {
+        if !self.has_otp_ops() {
+            return 0;
+        }
+        let mut ops = 0;
+        if self.user_otp_size() != 0 {
+            ops |= otp_op::USER_INFO | otp_op::USER_READ | otp_op::USER_WRITE | otp_op::USER_LOCK;
+        }
+        if self.fact_otp_size() != 0 {
+            ops |= otp_op::FACT_INFO | otp_op::FACT_READ;
+        }
+        ops
+    }
+
+    fn get_fact_prot_info(&self, len: usize) -> Result<Vec<OtpInfo>, MtdError> {
+        if !self.has_otp_ops() {
+            return Err(MtdError::NotSupported);
+        }
+        let mut g = self.chip.lock();
+        self.mt29f2g01abagd_otp_info(&mut g, len, false)
+    }
+
+    fn read_fact_prot_reg(&self, from: u64, buf: &mut [u8]) -> Result<usize, MtdError> {
+        if !self.has_otp_ops() {
+            return Err(MtdError::NotSupported);
+        }
+        let mut g = self.chip.lock();
+        self.otp_read(&mut g, from, buf, self.info.otp.fact)
+    }
+
+    fn get_user_prot_info(&self, len: usize) -> Result<Vec<OtpInfo>, MtdError> {
+        if !self.has_otp_ops() {
+            return Err(MtdError::NotSupported);
+        }
+        let mut g = self.chip.lock();
+        self.mt29f2g01abagd_otp_info(&mut g, len, true)
+    }
+
+    fn read_user_prot_reg(&self, from: u64, buf: &mut [u8]) -> Result<usize, MtdError> {
+        if !self.has_otp_ops() {
+            return Err(MtdError::NotSupported);
+        }
+        let mut g = self.chip.lock();
+        self.otp_read(&mut g, from, buf, self.info.otp.user)
+    }
+
+    fn write_user_prot_reg(&self, to: u64, buf: &[u8]) -> Result<usize, MtdError> {
+        if !self.has_otp_ops() {
+            return Err(MtdError::NotSupported);
+        }
+        let mut g = self.chip.lock();
+        self.otp_write(&mut g, to, buf, self.info.otp.user)
+    }
+
+    // spinand_mtd_user_otp_lock()
+    fn lock_user_prot_reg(&self, from: u64, len: u64) -> Result<(), MtdError> {
+        if !self.has_otp_ops() {
+            return Err(MtdError::NotSupported);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let len = usize::try_from(len).map_err(|_| MtdError::Invalid)?;
+        self.otp_check_bounds(from, len, self.info.otp.user)?;
+        let mut g = self.chip.lock();
+        self.mt29f2g01abagd_otp_lock(&mut g)
     }
 }
 

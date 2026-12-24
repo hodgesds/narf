@@ -5,7 +5,8 @@
 //! Task priority + scheduling class.
 //!
 //! Spec: `scheduler/specification/spec.md` §3.3 + §3.4.
-//! The default `ClassScheduler` applies strict inter-class order and uses
+//! `EevdfScheduler` (the default) and `ClassScheduler` apply strict inter-class
+//! order; the first shares each class's time by weight, and the second uses
 //! `Priority` within a class. Alternative policies receive these values as
 //! read-only metadata through the public policy interface.
 

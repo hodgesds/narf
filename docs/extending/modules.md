@@ -120,6 +120,10 @@ cargo narf build attach-module-signature --module module.ko.lz4 \
   --signature module.sig --public-key module.pub
 ```
 
+ML-DSA-65 signatures (alone or with Ed25519) attach with
+`--mldsa-signature`/`--mldsa-public-key`; see the signing section of
+`modules/MODULE_AUTHORING.md`.
+
 The first command can also take `--signature` and `--public-key` together.
 Unsigned modules require the explicit developer/CI
 `module-allow-unsigned` kernel feature.

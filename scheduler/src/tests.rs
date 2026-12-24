@@ -1349,11 +1349,20 @@ fn smoke_scheduler_wake_notification_is_not_preemption() -> TestResult {
     if narf_lib::smp::any_ap_ever_online() {
         return TestResult::Skip("requires exclusive ownership of fake CPU 1");
     }
+    // Isolate from work-stealing: with stealing live, the local
+    // multi-slot backlog kick (and any puller accounting) adds its
+    // own resched traffic for CPU 1, which is not the wake
+    // notification this smoke measures.
+    let prev_steal = crate::STEAL_ENABLED.swap(false, Ordering::AcqRel);
+    let prev_state = crate::policy::cpu_state(CpuId(1));
     crate::__reset_queues_for_test();
     narf_lib::smp::__test_fake_online(1);
     crate::policy::__test_set_cpu_state(CpuId(1), crate::policy::CpuState::Idle);
     let mut valid = true;
     for halted in [true, false] {
+        // Fresh queues per leg, so each leg's queued count is exact.
+        crate::__reset_queues_for_test();
+        crate::policy::__test_set_cpu_state(CpuId(1), crate::policy::CpuState::Idle);
         crate::__test_set_cpu_halted(1, halted);
         crate::__test_clear_need_resched(1);
         crate::WAKE_PENDING[1].store(false, Ordering::SeqCst);
@@ -1370,6 +1379,14 @@ fn smoke_scheduler_wake_notification_is_not_preemption() -> TestResult {
             );
         }
         valid &= crate::wake_notification_pending(1) && !crate::__test_need_resched(1);
+        // Each spawn queued exactly once for CPU 1: staged on its
+        // wake list (the remote-enqueue path), no duplicate
+        // activation and none already folded into READY.
+        valid &= crate::WAKE_INBOX_LEN[1].load(Ordering::Acquire) == 2
+            && crate::READY[1]
+                .lock()
+                .as_ref()
+                .is_some_and(|queue| queue.is_empty());
         // A busy CPU receives one IPI for the batch. A halted CPU may need a
         // fresh kick after a prior interrupt raced the halt commitment.
         if !halted {
@@ -1381,6 +1398,9 @@ fn smoke_scheduler_wake_notification_is_not_preemption() -> TestResult {
     }
     narf_lib::smp::mark_offline(1);
     crate::__test_set_cpu_halted(1, false);
+    crate::__test_clear_need_resched(1);
+    crate::policy::__test_set_cpu_state(CpuId(1), prev_state);
+    crate::STEAL_ENABLED.store(prev_steal, Ordering::Release);
     crate::__reset_queues_for_test();
     if valid {
         TestResult::Pass
@@ -2463,9 +2483,19 @@ fn lazy_root_rounds_fixture(same_process: bool) -> TestResult {
         affinity: Affinity::pinned(CpuId(cpu as u32)),
         ..TaskSpec::unthrottled()
     };
-    let turns = |observer: Option<Arc<(AtomicU64, AtomicU64)>>| {
+    // The tasks hand a turn to each other, and a poll out of turn does not
+    // count. The policy need not alternate two runnable tasks: EEVDF gives the
+    // one with the shorter polls more of them.
+    let turn = Arc::new(AtomicU64::new(0));
+    let turns = |mine: u64, observer: Option<Arc<(AtomicU64, AtomicU64)>>| {
+        let turn = Arc::clone(&turn);
         let mut polls = 0u64;
         core::future::poll_fn(move |cx| {
+            if turn.load(Ordering::Acquire) % 2 != mine {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            turn.fetch_add(1, Ordering::AcqRel);
             polls += 1;
             if let Some(window) = observer.as_ref() {
                 let loads = crate::root_load_count(narf_lib::percpu::current_cpu());
@@ -2484,13 +2514,13 @@ fn lazy_root_rounds_fixture(same_process: bool) -> TestResult {
     };
     spawn_user(
         crate::alloc_task_id(),
-        turns(Some(Arc::clone(&window))),
+        turns(0, Some(Arc::clone(&window))),
         spec,
         Arc::clone(&first),
     );
     spawn_user(
         crate::alloc_task_id(),
-        turns(None),
+        turns(1, None),
         spec,
         Arc::clone(&second),
     );
@@ -3019,20 +3049,15 @@ fn smoke_scheduler_deferred_as_teardown_falls_back_inline_when_node_under_low_wa
     let task = crate::alloc_task_id();
     let before = crate::exit_mmap_stats().0;
 
-    // Save the live watermark band so it can be restored before asserting.
-    let saved_total = narf_memory::frame::stats().total;
-    let saved_min = narf_memory::reclaim::watermark_min();
-    let saved_scale = narf_memory::reclaim::watermark_scale_factor();
+    // Drive the local node under `low` with a raw band just above its
+    // free pages: the public sizing knobs clamp `min` to a ceiling
+    // far below a large guest's free count, so no fake total through
+    // `init_watermarks` can put `low` above free there. The displaced
+    // band is restored exactly before asserting.
+    let saved_lows = narf_memory::reclaim::__test_drive_node_under_low_watermark(node as usize);
     let restore_watermarks = || {
-        narf_memory::reclaim::init_watermarks(saved_total);
-        narf_memory::reclaim::set_min_free_pages(saved_min);
-        narf_memory::reclaim::set_watermark_scale_factor(saved_scale);
+        narf_memory::reclaim::__test_restore_watermark_lows(saved_lows);
     };
-    // Drive every node under `low`: with total 512 the node's share of
-    // `low` is 1.25x its total pages, strictly above its free pages on any
-    // RAM size, on either node — so whichever CPU runs the task, the
-    // fallback predicate fires.
-    narf_memory::reclaim::init_watermarks(512);
     if !narf_memory::reclaim::under_low_watermark_node(node as usize) {
         restore_watermarks();
         return TestResult::Fail("watermark drive did not put the local node under low");
@@ -4500,26 +4525,29 @@ kernel_test_in!(
 fn smoke_pluggable_scheduler_policy() -> TestResult {
     // Wave D: validate the `Scheduler` policy seam.
     //
-    // 1) Default strict-class policy is wired by `init()` — confirmed
-    //    via `current_scheduler_name`.
+    // 1) The boot-default EEVDF policy is wired by `init()` — confirmed
+    //    via `current_scheduler_name` after a queue reset, which
+    //    reinstalls the boot default.
     // 2) Install `PriorityScheduler` under a `Cap<SchedPolicy, Grant>`
     //    minted from `Cap::bootstrap()`; spawn one HIGH and one LOW
     //    priority task and drive one round. With priority enabled,
     //    the HIGH-priority task polls first.
-    // 3) Reinstall `ClassScheduler` so subsequent smokes start clean.
+    // 3) Reinstall `EevdfScheduler` so subsequent smokes start clean.
     use crate::{
-        current_scheduler_name, install_scheduler, spawn_with_spec, ClassScheduler, Priority,
+        current_scheduler_name, install_scheduler, spawn_with_spec, EevdfScheduler, Priority,
         PriorityScheduler, SchedPolicy, TaskSpec,
     };
     use core::sync::atomic::{AtomicUsize, Ordering};
     use narf_capabilities::{Cap, Grant};
 
-    // Default install — `init()` always plants ClassScheduler. Re-run a fresh
-    // `init()` is gated, but the slot is already set from boot, so
-    // the name is observable right here.
+    // Default install — `init()` plants the boot default (EEVDF), and
+    // the queue reset reinstalls it, so the name is observable right
+    // here regardless of what an earlier smoke left installed. The
+    // reset comes first: it would displace the Priority install below.
+    crate::__reset_queues_for_test();
     let default_name = current_scheduler_name();
-    if default_name != Some("class") {
-        return TestResult::Fail("default scheduler is not 'class'");
+    if default_name != Some("eevdf") {
+        return TestResult::Fail("default scheduler is not 'eevdf'");
     }
 
     let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
@@ -4529,7 +4557,7 @@ fn smoke_pluggable_scheduler_policy() -> TestResult {
     if current_scheduler_name() != Some("priority") {
         // Restore default before bailing so we don't leak the
         // wrong-policy install into the next smoke.
-        let _ = install_scheduler(&cap, ClassScheduler);
+        let _ = install_scheduler(&cap, EevdfScheduler);
         return TestResult::Fail("current_scheduler_name did not reflect Priority install");
     }
 
@@ -4543,8 +4571,6 @@ fn smoke_pluggable_scheduler_policy() -> TestResult {
     TICK.store(0, Ordering::Relaxed);
     LOW_FIRST_POLL.store(0, Ordering::Relaxed);
     HIGH_FIRST_POLL.store(0, Ordering::Relaxed);
-
-    crate::__reset_queues_for_test();
 
     let mut low_spec = TaskSpec::unthrottled();
     low_spec.priority = Priority::LOW;
@@ -4574,13 +4600,13 @@ fn smoke_pluggable_scheduler_policy() -> TestResult {
     let high = HIGH_FIRST_POLL.load(Ordering::Relaxed);
     let order_ok = high > 0 && low > 0 && high < low;
 
-    // Always reinstall the default before returning so subsequent
-    // smokes (and the rest of the kernel) see strict class dispatch.
-    if install_scheduler(&cap, ClassScheduler).is_err() {
-        return TestResult::Fail("re-install_scheduler(Class) failed");
+    // Always reinstall the boot default before returning so subsequent
+    // smokes (and the rest of the kernel) see EEVDF dispatch.
+    if install_scheduler(&cap, EevdfScheduler).is_err() {
+        return TestResult::Fail("re-install_scheduler(Eevdf) failed");
     }
-    if current_scheduler_name() != Some("class") {
-        return TestResult::Fail("scheduler did not revert to class");
+    if current_scheduler_name() != Some("eevdf") {
+        return TestResult::Fail("scheduler did not revert to eevdf");
     }
 
     if !order_ok {
@@ -4600,21 +4626,23 @@ kernel_test_in!("scheduler", smoke_pluggable_scheduler_policy);
 fn smoke_install_builtin_policy_by_name() -> TestResult {
     use crate::{current_scheduler_name, install_builtin_policy, SchedulerError};
 
-    if current_scheduler_name() != Some("class") {
-        return TestResult::Fail("default scheduler is not 'class'");
+    // The queue reset reinstalls the boot default (EEVDF).
+    crate::__reset_queues_for_test();
+    if current_scheduler_name() != Some("eevdf") {
+        return TestResult::Fail("default scheduler is not 'eevdf'");
     }
     if install_builtin_policy("bogus") != Err(SchedulerError::UnknownPolicy) {
         return TestResult::Fail("install_builtin_policy accepted an unknown name");
     }
-    if current_scheduler_name() != Some("class") {
+    if current_scheduler_name() != Some("eevdf") {
         return TestResult::Fail("rejected install changed the installed policy");
     }
     if install_builtin_policy("fifo").is_err() || current_scheduler_name() != Some("fifo") {
-        let _ = install_builtin_policy("class");
+        let _ = install_builtin_policy("eevdf");
         return TestResult::Fail("install_builtin_policy(fifo) did not install");
     }
-    if install_builtin_policy("class").is_err() || current_scheduler_name() != Some("class") {
-        return TestResult::Fail("install_builtin_policy did not restore class");
+    if install_builtin_policy("eevdf").is_err() || current_scheduler_name() != Some("eevdf") {
+        return TestResult::Fail("install_builtin_policy did not restore eevdf");
     }
     TestResult::Pass
 }
@@ -5071,7 +5099,7 @@ fn smoke_scheduler_policy_wants_tick_reflects_policy() -> TestResult {
     // Restore the default so later smokes see the expected policy.
     let _ = install_scheduler(&cap, ClassScheduler);
     if !crate::policy_wants_tick() {
-        return TestResult::Fail("default ClassScheduler should want the tick hook");
+        return TestResult::Fail("ClassScheduler should want the tick hook");
     }
     TestResult::Pass
 }
@@ -5302,6 +5330,7 @@ fn smoke_eevdf_wakeup_preempt_rule() -> TestResult {
                 vruntime: start,
                 vdeadline: start.saturating_add(BASE),
                 cgroup: crate::priority::CgroupCpuConfig::default(),
+                boost_level: 0,
             },
         };
         let mut fair = FairWake::new(&ctx);
@@ -5356,6 +5385,11 @@ fn smoke_eevdf_wakeup_preempt_rule() -> TestResult {
     if decide(0, 0, 10 * BASE, &[1]) != WakePreemption::After(BASE) {
         return TestResult::Fail("runner and peer used different sleeper-credit bounds");
     }
+    // A runner that ran alone took the floor along. A waking peer that is ahead
+    // of it does not preempt it for having run that long.
+    if decide(0, 50 * BASE, 50 * BASE, &[70 * BASE]) != WakePreemption::After(70 * BASE + 1) {
+        return TestResult::Fail("time run alone was counted twice against the runner");
+    }
     if decide(u64::MAX - BASE, 0, 0, &[u64::MAX, u64::MAX]) != WakePreemption::After(BASE + 1) {
         return TestResult::Fail("large runtimes overflowed eligibility accounting");
     }
@@ -5392,7 +5426,9 @@ kernel_test_in!("scheduler", smoke_eevdf_wakeup_preempt_rule);
 /// two-entity simulation of the pick rule lands on the weight ratio for
 /// nice 0 vs 19 (~68x) and nice -20 vs 19 (~5917x).
 fn smoke_eevdf_weighted_nice_share_and_lag() -> TestResult {
-    use crate::eevdf::{calc_delta_fair, d_eff, eligible, reweight_vruntime, weight, FairWake};
+    use crate::eevdf::{
+        calc_delta_fair, d_eff, eligible, rebase_vruntime, reweight_vruntime, weight, FairWake,
+    };
     use crate::policy::{
         CpuSchedContext, CurrentTask, QuantumUnit, RunQueue, Scheduler, WakePreemption,
     };
@@ -5427,6 +5463,19 @@ fn smoke_eevdf_weighted_nice_share_and_lag() -> TestResult {
         || reweight_vruntime(floor + BASE, floor, w(0), w(0)) != floor + BASE
     {
         return TestResult::Fail("reweight did not preserve lag");
+    }
+    // A move to another class keeps the lag too, against that class's floor
+    // and within one base slice: neither the runtime of a long realtime run nor
+    // a frozen one means anything there.
+    let rebase = |v: u64| rebase_vruntime(v, floor, 7 * BASE, w(0), w(0));
+    if rebase(floor - BASE / 2) != 7 * BASE - BASE / 2
+        || rebase(floor + BASE / 2) != 7 * BASE + BASE / 2
+        || rebase(0) != 6 * BASE
+        || rebase(floor + 5_000 * BASE) != 8 * BASE
+        || rebase_vruntime(floor - BASE, floor, 1_000 * BASE, w(0), w(19))
+            != 1_000 * BASE - BASE * 1024 / 15
+    {
+        return TestResult::Fail("a class change did not carry a bounded lag over");
     }
     // Share simulation: two entities, each dispatch runs one request
     // slice of real time, picked by the production rule — earliest
@@ -5485,6 +5534,7 @@ fn smoke_eevdf_weighted_nice_share_and_lag() -> TestResult {
                 vruntime: 0,
                 vdeadline: calc_delta_fair(BASE, w(runner_nice)),
                 cgroup: crate::priority::CgroupCpuConfig::default(),
+                boost_level: 0,
             },
         };
         let mut fair = FairWake::new(&ctx);
@@ -5512,7 +5562,7 @@ fn smoke_eevdf_weighted_nice_share_and_lag() -> TestResult {
     let cpu = narf_lib::percpu::current_cpu();
     let low = crate::spawn(async {});
     let high = crate::spawn(async {});
-    let floor = crate::vfloor(cpu);
+    let floor = crate::vfloor(cpu, SchedClass::Default);
     let mut valid = true;
     {
         let mut ready = crate::READY[cpu].lock();
@@ -5907,6 +5957,173 @@ kernel_test_in!(
     smoke_scheduler_eevdf_buddy_respects_class_and_eligibility
 );
 
+/// A task that wakes is placed one base slice behind the CPU's floor, in its
+/// slot and not only in the pick's view of it: once it has used that credit, a
+/// peer at the floor runs next, however long the task slept. One that stayed
+/// runnable keeps the lag it is owed.
+fn smoke_scheduler_wake_places_long_sleeper_near_floor() -> TestResult {
+    use core::sync::atomic::Ordering;
+
+    const FLOOR: u64 = 10_000 * crate::EEVDF_BASE_SLICE;
+    let cpu = narf_lib::percpu::current_cpu();
+    let cpu_id = crate::CpuId(cpu as u32);
+    let spec = || crate::TaskSpec {
+        affinity: crate::Affinity::pinned(cpu_id),
+        ..crate::TaskSpec::unthrottled()
+    };
+    let vruntime_of = |task: crate::TaskId| {
+        crate::READY[cpu]
+            .lock()
+            .as_ref()
+            .and_then(|queue| queue.iter().find(|slot| slot.id == task))
+            .map(|slot| slot.vruntime)
+    };
+    // Admit a task, use a little CPU, and put it back with its wake bit as
+    // given: parked when clear, requeued when set.
+    let settle = |runnable: bool| {
+        crate::__reset_queues_for_test();
+        let task = crate::spawn_with_spec(core::future::pending::<()>(), spec());
+        let mut slot = crate::READY[cpu].lock().as_mut()?.pop_front()?;
+        slot.vruntime = 1;
+        slot.awake.flag.store(runnable, Ordering::SeqCst);
+        let cell = slot.awake.clone();
+        crate::bump_vfloor(cpu, slot.spec.class, FLOOR);
+        // What a higher class used is no part of this.
+        crate::bump_vfloor(cpu, crate::SchedClass::Realtime, 2 * FLOOR);
+        crate::enqueue_on(cpu, slot, crate::policy::TaskEnqueueReason::Requeued);
+        Some((task, cell))
+    };
+
+    let Some((runnable, _)) = settle(true) else {
+        return TestResult::Fail("spawned task missing");
+    };
+    let kept = vruntime_of(runnable) == Some(1);
+
+    let Some((sleeper, cell)) = settle(false) else {
+        return TestResult::Fail("spawned task missing");
+    };
+    let slept = vruntime_of(sleeper).is_none();
+    crate::make_waker(cell).wake_by_ref();
+    crate::drain_wake_list(cpu);
+    let placed = vruntime_of(sleeper) == Some(FLOOR - crate::EEVDF_BASE_SLICE);
+
+    // The task now runs for two base slices beside a peer that was here all
+    // along. It is past the peer, so the peer is next.
+    let peer = crate::spawn_with_spec(core::future::pending::<()>(), spec());
+    let next = {
+        let mut ready = crate::READY[cpu].lock();
+        ready.as_mut().and_then(|queue| {
+            for slot in queue.iter_mut().filter(|slot| slot.id == sleeper) {
+                slot.charge_vruntime(2 * crate::EEVDF_BASE_SLICE);
+            }
+            crate::policy::pick_next_slot(Some(&crate::EevdfScheduler), cpu_id, queue)
+                .map(|(handle, _)| handle.task_id())
+        })
+    };
+    crate::__reset_queues_for_test();
+
+    if !kept {
+        TestResult::Fail("a task that stayed runnable lost the lag it was owed")
+    } else if !slept || !placed {
+        TestResult::Fail("a waking task was not placed one base slice behind the floor")
+    } else if next != Some(peer) {
+        TestResult::Fail("a long sleeper kept winning the pick after using its credit")
+    } else {
+        TestResult::Pass
+    }
+}
+kernel_test_in!(
+    "scheduler/policy",
+    smoke_scheduler_wake_places_long_sleeper_near_floor
+);
+
+/// Of two tasks that wait for their turn, the pick takes the one that has
+/// waited longer, also when both lag the floor by more than a sleeper may. With
+/// a sleeper's bound on both, they tie, and one can wait for seconds.
+fn smoke_eevdf_pick_orders_waiting_tasks_by_lag() -> TestResult {
+    use crate::policy::{RunQueue, Scheduler};
+    let cpu = narf_lib::percpu::current_cpu();
+    let cpu_id = crate::CpuId(cpu as u32);
+    let floor = 1_000 * crate::EEVDF_BASE_SLICE;
+    crate::__reset_queues_for_test();
+    let spawn = || {
+        crate::spawn_with_spec(
+            core::future::pending::<()>(),
+            crate::TaskSpec {
+                affinity: crate::Affinity::pinned(cpu_id),
+                ..crate::TaskSpec::unthrottled()
+            },
+        )
+    };
+    // The one that waited less is first in the queue, which breaks a tie.
+    let less = spawn();
+    let longer = spawn();
+    let picked = {
+        let mut ready = crate::READY[cpu].lock();
+        ready.as_mut().and_then(|queue| {
+            for slot in queue.iter_mut() {
+                let lag = if slot.id == longer { 6 } else { 3 };
+                slot.vruntime = floor - lag * crate::EEVDF_BASE_SLICE;
+                crate::bump_vfloor(cpu, slot.spec.class, floor);
+            }
+            crate::EevdfScheduler.pick_next(cpu_id, &RunQueue::projected(queue))
+        })
+    };
+    crate::__reset_queues_for_test();
+    if picked.is_some_and(|handle| handle.task_id() == longer) && less != longer {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("the pick did not take the task that had waited longest")
+    }
+}
+kernel_test_in!(
+    "scheduler/policy",
+    smoke_eevdf_pick_orders_waiting_tasks_by_lag
+);
+
+/// A task that stayed runnable but could not run, as under `cpu.idle` or an
+/// exhausted `cpu.max`, does not come back owed all of that time: its dispatch
+/// bounds the lag, so a peer that woke in between gets its turns.
+fn smoke_scheduler_dispatch_bounds_lag() -> TestResult {
+    let cpu = narf_lib::percpu::current_cpu();
+    let cpu_id = crate::CpuId(cpu as u32);
+    let floor = 1_000_000 * crate::EEVDF_BASE_SLICE;
+    crate::__reset_queues_for_test();
+    let task = crate::spawn_with_spec(
+        core::future::pending::<()>(),
+        crate::TaskSpec {
+            affinity: crate::Affinity::pinned(cpu_id),
+            ..crate::TaskSpec::unthrottled()
+        },
+    );
+    let slot = crate::READY[cpu]
+        .lock()
+        .as_mut()
+        .and_then(|queue| queue.pop_front());
+    let Some(mut slot) = slot else {
+        return TestResult::Fail("spawned task missing");
+    };
+    let limit = crate::eevdf::lag_limit(0, slot.sched_weight());
+    crate::bump_vfloor(cpu, slot.spec.class, floor);
+    slot.vruntime = 0;
+    slot.settle_for_dispatch(cpu);
+    let bounded = slot.vruntime == floor - limit;
+    slot.vruntime = floor - limit / 2;
+    slot.settle_for_dispatch(cpu);
+    let kept = slot.vruntime == floor - limit / 2;
+    let same = slot.id == task;
+    drop(slot);
+    crate::__reset_queues_for_test();
+    if !same || !bounded {
+        TestResult::Fail("a task held back while runnable was owed all of that time")
+    } else if !kept {
+        TestResult::Fail("a dispatch took ordinary lag from a task")
+    } else {
+        TestResult::Pass
+    }
+}
+kernel_test_in!("scheduler/policy", smoke_scheduler_dispatch_bounds_lag);
+
 /// SCHED_IDLE under EEVDF: a same-class wake is observed (preempts past
 /// the protected slice, deferred inside it), and a long-starved idle
 /// task gets a tiny-share bypass pick over fair work once per bypass
@@ -5946,7 +6163,8 @@ fn smoke_eevdf_idle_tiny_share_and_same_class_wake() -> TestResult {
     // Starved idle (raw lag = one interval) bypasses fair work once.
     let _fair = crate::spawn_with_spec(async {}, spec(SchedClass::Default));
     let idle = crate::spawn_with_spec(async {}, spec(SchedClass::Idle));
-    crate::bump_vfloor(cpu, interval);
+    // Fair service is what the idle class waits out.
+    crate::bump_vfloor(cpu, SchedClass::Default, interval);
     {
         let mut ready = crate::READY[cpu].lock();
         let picked = ready.as_mut().and_then(|queue| {
@@ -5979,6 +6197,7 @@ fn smoke_eevdf_idle_tiny_share_and_same_class_wake() -> TestResult {
                 crate::eevdf::weight(SchedClass::Idle, crate::Priority::NORMAL, 100),
             ),
             cgroup: crate::priority::CgroupCpuConfig::default(),
+            boost_level: 0,
         },
     };
     {
@@ -6049,12 +6268,14 @@ fn smoke_scheduler_mid_round_wake_is_visible_to_policy() -> TestResult {
     }
 
     let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
-    if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
-        return TestResult::Fail("could not install class policy");
-    }
     // Exercise both dispatch loops, including the one used by nested pumps.
+    // The queue reset reinstalls the boot default, so the class policy
+    // this smoke exercises is installed after each reset.
     for stepped in [true, false] {
         crate::__reset_queues_for_test();
+        if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
+            return TestResult::Fail("could not install class policy");
+        }
         let state = Arc::new(State {
             waker: IrqSafeSpinLock::new(None),
             next: AtomicUsize::new(0),
@@ -6514,6 +6735,9 @@ fn smoke_scheduler_local_preempt_wake_keeps_indexed_owner() -> TestResult {
     // owns a real initialized KernelTask continuation.
     cell.direct_eligible.store(true, Ordering::Release);
     let location = cell.parked_location.load(Ordering::Acquire);
+    // It sleeps while others use far more than one base slice.
+    let floor = 10_000 * crate::EEVDF_BASE_SLICE;
+    crate::bump_vfloor(cpu, crate::SchedClass::Default, floor);
     crate::wake_preempt_task(crate::make_waker(cell.clone()), task.raw());
     let hint = crate::take_urgent_wake_cell(cpu);
     let exact = hint
@@ -6525,9 +6749,16 @@ fn smoke_scheduler_local_preempt_wake_keeps_indexed_owner() -> TestResult {
         .as_ref()
         .and_then(|hint| crate::claim_direct_handoff_target(cpu, hint));
     let claimed = claim.as_ref().is_some_and(|target| target.id == task.raw());
+    // The direct run is a dispatch, so the sleep ends here, near the floor. The
+    // target then blocks, which starts the next one.
+    let placed = claim
+        .as_ref()
+        .is_some_and(|target| target.sched.vruntime == floor - crate::EEVDF_BASE_SLICE)
+        && !cell.slept.load(Ordering::Relaxed);
     if let Some(target) = claim {
         crate::release_direct_handoff_target(&target.cell, false);
     }
+    let blocked = cell.slept.load(Ordering::Relaxed);
     // The original activation may still be pending. A second wake must not
     // create another owner, whether the direct path was used or declined.
     crate::wake_preempt_task(crate::make_waker(cell), task.raw());
@@ -6543,6 +6774,8 @@ fn smoke_scheduler_local_preempt_wake_keeps_indexed_owner() -> TestResult {
         TestResult::Fail("local futex wake lost its indexed parked owner")
     } else if !claimed {
         TestResult::Fail("local futex wake could not claim its indexed owner")
+    } else if !placed || !blocked {
+        TestResult::Fail("a direct target was not placed after its sleep")
     } else if !unique {
         TestResult::Fail("local futex wake duplicated activation")
     } else {
@@ -8128,10 +8361,11 @@ kernel_test_in!(
 
 #[cfg(feature = "native-ring")]
 fn smoke_scheduler_task_cap_table_bootstrap_and_lookup() -> TestResult {
-    // Spawn installs an empty table; the creator installs bootstrap
-    // caps (slots 0..16); dispatch-side lookup resolves against the
-    // owning task only. An unknown task, an empty position, and a
-    // task whose slot has dropped all fail closed as Revoked.
+    // Spawn populates the six-cap bootstrap set (slots 0..6); the
+    // creator installs further bootstrap caps (slots 6..16);
+    // dispatch-side lookup resolves against the owning task only.
+    // An unknown task, an empty position, and a task whose slot
+    // has dropped all fail closed as Revoked.
     use narf_capabilities::{Cap, CapError, CapKind, CapSlot, CapType, Grant, Read, Rights};
     struct TestObj;
     impl CapType for TestObj {
@@ -8143,11 +8377,11 @@ fn smoke_scheduler_task_cap_table_bootstrap_and_lookup() -> TestResult {
     let grant: Cap<TestObj, Grant> = Cap::bootstrap();
     let read: Cap<TestObj, Read> = grant.derive().unwrap();
 
-    // Empty table: any presentation fails closed.
+    // First unpopulated bootstrap position: presentation fails closed.
     let g = grant.slot();
-    let probe = CapSlot::new(g.generation, 0, g.rights, g.type_tag);
+    let probe = CapSlot::new(g.generation, 6, g.rights, g.type_tag);
     if crate::lookup_task_cap(id, probe) != Err(CapError::Revoked) {
-        return TestResult::Fail("empty task table resolved a cap");
+        return TestResult::Fail("unpopulated bootstrap position resolved a cap");
     }
     // Unknown task: Revoked, never a panic or a global-table hit.
     if crate::lookup_task_cap(crate::TaskId(u64::MAX), probe) != Err(CapError::Revoked) {
@@ -8155,33 +8389,34 @@ fn smoke_scheduler_task_cap_table_bootstrap_and_lookup() -> TestResult {
     }
     // Install into the bootstrap region, in order.
     match crate::install_task_bootstrap_cap(id, &grant) {
-        Ok(0) => {}
-        _ => return TestResult::Fail("grant bootstrap install did not land at slot 0"),
+        Ok(6) => {}
+        _ => return TestResult::Fail("grant bootstrap install did not land at slot 6"),
     }
     match crate::install_task_bootstrap_cap(id, &read) {
-        Ok(1) => {}
-        _ => return TestResult::Fail("read bootstrap install did not land at slot 1"),
+        Ok(7) => {}
+        _ => return TestResult::Fail("read bootstrap install did not land at slot 7"),
     }
     // Own-table lookup resolves to the stored global object identity.
     let r = read.slot();
-    let presented = CapSlot::new(r.generation, 1, r.rights, r.type_tag);
+    let presented = CapSlot::new(r.generation, 7, r.rights, r.type_tag);
     match crate::lookup_task_cap(id, presented) {
         Ok(entry) if entry.index == r.index && entry.generation == r.generation => {}
         Ok(_) => return TestResult::Fail("lookup resolved the wrong object"),
         Err(_) => return TestResult::Fail("own-table lookup failed"),
     }
     // Wrong type tag against the stored entry: TypeMismatch.
-    let forged = CapSlot::new(r.generation, 1, r.rights, CapKind::Domain as u32);
+    let forged = CapSlot::new(r.generation, 7, r.rights, CapKind::Domain as u32);
     if crate::lookup_task_cap(id, forged) != Err(CapError::TypeMismatch) {
         return TestResult::Fail("type-forged lookup did not report TypeMismatch");
     }
     // Over-claimed rights: RightsTooWeak.
-    let greedy = CapSlot::new(r.generation, 1, r.rights | Grant::BITS, r.type_tag);
+    let greedy = CapSlot::new(r.generation, 7, r.rights | Grant::BITS, r.type_tag);
     if crate::lookup_task_cap(id, greedy) != Err(CapError::RightsTooWeak) {
         return TestResult::Fail("rights-overclaim lookup did not report RightsTooWeak");
     }
-    // The 17th bootstrap install is CapTableFull (16-slot region).
-    for _ in 2..16 {
+    // Fill the rest of the 16-slot bootstrap region; the next
+    // install past slot 15 is CapTableFull.
+    for _ in 8..16 {
         let filler: Cap<TestObj, Read> = Cap::bootstrap();
         if crate::install_task_bootstrap_cap(id, &filler).is_err() {
             return TestResult::Fail("bootstrap fill failed before slot 16");
@@ -8189,7 +8424,7 @@ fn smoke_scheduler_task_cap_table_bootstrap_and_lookup() -> TestResult {
     }
     let extra: Cap<TestObj, Read> = Cap::bootstrap();
     if crate::install_task_bootstrap_cap(id, &extra) != Err(CapError::CapTableFull) {
-        return TestResult::Fail("17th bootstrap install did not report CapTableFull");
+        return TestResult::Fail("bootstrap install past slot 15 did not report CapTableFull");
     }
     // Drain the task: final slot drop unregisters the table, so a
     // later lookup fails closed instead of resolving a dead table.
@@ -8229,8 +8464,8 @@ fn smoke_scheduler_task_cap_transfer_between_tasks() -> TestResult {
     crate::install_task_bootstrap_cap(sender, &read).unwrap();
     let g = grant.slot();
     let r = read.slot();
-    let grant_presented = CapSlot::new(g.generation, 0, g.rights, g.type_tag);
-    let read_presented = CapSlot::new(r.generation, 1, r.rights, r.type_tag);
+    let grant_presented = CapSlot::new(g.generation, 6, g.rights, g.type_tag);
+    let read_presented = CapSlot::new(r.generation, 7, r.rights, r.type_tag);
 
     let at = match crate::transfer_task_cap(sender, receiver, grant_presented, read_presented) {
         Ok(at) => at,
@@ -8353,6 +8588,7 @@ fn smoke_class_wake_preemption_respects_priority_and_protection() -> TestResult 
             vruntime: 0,
             vdeadline: crate::EEVDF_BASE_SLICE,
             cgroup: crate::priority::CgroupCpuConfig::default(),
+            boost_level: 0,
         },
     };
     let mut valid = true;
@@ -8920,6 +9156,32 @@ fn smoke_scheduler_kernel_any_load_balances_initial_placement() -> TestResult {
     static DONE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
     CPU_MASK.store(&crate::CpuMask::EMPTY, Ordering::Release);
     DONE.store(0, Ordering::Release);
+    // Start from the same fresh state the fake-AP branch does: empty
+    // queues (a leftover backlog would skew the least-loaded pick and
+    // could complete the burst on the BSP alone) and schedulable CPU
+    // states for every live CPU (an earlier smoke may have left a
+    // live AP marked Offline/Quiescing, which `target_cpu` rightly
+    // excludes — placement then collapses onto the BSP and no burst
+    // task ever runs on an AP). Prior states are restored after.
+    crate::__reset_queues_for_test();
+    // Only the first few live APs need resetting: placement needs a
+    // handful of schedulable targets, not every CPU on a wide box.
+    let mut prev_states = [(0usize, crate::policy::CpuState::Offline); 8];
+    let mut prev_count = 0usize;
+    for cpu in live_aps.iter().take(7).chain(core::iter::once(me)) {
+        if prev_count < prev_states.len() {
+            prev_states[prev_count] = (cpu, crate::policy::cpu_state(crate::CpuId(cpu as u32)));
+            prev_count += 1;
+        }
+        crate::policy::__test_set_cpu_state(
+            crate::CpuId(cpu as u32),
+            if cpu == me {
+                crate::policy::CpuState::Active
+            } else {
+                crate::policy::CpuState::Idle
+            },
+        );
+    }
     let prev_steal = crate::STEAL_ENABLED.swap(true, Ordering::AcqRel);
     let n = (narf_lib::smp::online_count() as usize).clamp(2, 8);
     for _ in 0..n {
@@ -8940,10 +9202,16 @@ fn smoke_scheduler_kernel_any_load_balances_initial_placement() -> TestResult {
         core::hint::spin_loop();
     }
     crate::STEAL_ENABLED.store(prev_steal, Ordering::Release);
-    if DONE.load(Ordering::Acquire) < n {
+    let done = DONE.load(Ordering::Acquire);
+    let ran_on_ap = CPU_MASK.intersects(&live_aps, Ordering::Acquire);
+    for &(cpu, state) in &prev_states[..prev_count] {
+        crate::policy::__test_set_cpu_state(crate::CpuId(cpu as u32), state);
+    }
+    crate::__reset_queues_for_test();
+    if done < n {
         return TestResult::Fail("kernel_any burst did not complete");
     }
-    if !CPU_MASK.intersects(&live_aps, Ordering::Acquire) {
+    if !ran_on_ap {
         return TestResult::Fail("no task of the kernel_any burst ran on an AP");
     }
     TestResult::Pass
@@ -9009,6 +9277,7 @@ fn smoke_sched_public_freq_hint_reaches_hook() -> TestResult {
             vruntime: 0,
             vdeadline: 0,
             cgroup: crate::priority::CgroupCpuConfig::default(),
+            boost_level: 0,
         },
     };
     SEEN_CPU.store(u64::MAX, Ordering::Release);

@@ -293,7 +293,7 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
     // SAFETY: kernel mode, IRQs masked, global allocator up (heap was
     // promoted to slab before start_aps); runs exactly once per AP.
     //
-    // UNCONDITIONAL: per-CPU GDT/TSS/rsp0 + the four IST stacks, the GS.base
+    // UNCONDITIONAL: per-CPU GDT/TSS/rsp0 + the IST stacks, the GS.base
     // PerCpu pointer, EFER.NXE, and the CR4/SSE/XSAVE parity bits are all
     // hardware per-CPU state required for an AP to take traps/IRQs/IPIs
     // correctly and concurrently with other CPUs — NOT a function of whether
@@ -306,6 +306,7 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
         super::percpu::init_ap(id, rsp0_top, irq_top);
         super::percpu::guard_irq_stack();
         super::gdt::guard_ist_stacks();
+        super::gdt::guard_rsp0_stack();
         super::syscall::enable();
         // EFER.NXE — the BSP sets this in bare_main before userspace;
         // each AP must set it too. Without it, every user data/stack PTE
@@ -498,17 +499,34 @@ pub unsafe fn start_aps() -> u32 {
     // started APIC 6. Without an MADT (count from SRAT/CPUID) the ids are
     // assumed to be the identity, as before.
     let limit = total.min(narf_lib::percpu::MAX_CPUS as u32);
+    // The running CPU is not necessarily MADT CPU 0: firmware boot
+    // makes it so, kexec does not — purgatory enters the new kernel
+    // on whichever CPU Linux shut down last (#4008 slice 3). The
+    // logical-id remap is already applied when the MADT is parsed
+    // (`narf_acpi::logical_apic_order`): logical CPU 0 *is* the
+    // running BSP and every other enabled CPU, MADT CPU 0 included,
+    // takes a dense logical id from 1, so it joins as an AP here.
+    // The exclusion below is therefore only the self-INIT guard:
+    // sending INIT to ourselves resets the boot. It also covers the
+    // no-MADT identity fallback, where the map cannot prove which
+    // slot is us.
+    let running_apic = narf_arch::x86_64::smp::current_apic_id();
+    if narf_acpi::apic_id_of_cpu(0) != Some(running_apic) {
+        let _ = writeln!(
+            Writer,
+            "  smp(x86): logical CPU 0 APIC {:?} is not the running BSP APIC {}; \
+             no remapped MADT map, excluding the BSP from AP bringup by APIC id",
+            narf_acpi::apic_id_of_cpu(0),
+            running_apic
+        );
+    }
     let mut viable_len: usize = 0;
     for logical in 1..limit {
         let apic = narf_acpi::apic_id_of_cpu(logical as usize).unwrap_or(logical);
         // Two CPUs answering to one APIC ID would both find the first's
         // entry in the trampoline and share its stack: start only one.
         // `u32::MAX` is the broadcast ID and the table's empty marker.
-        let boot_apic = narf_acpi::apic_id_of_cpu(0);
-        if apic == u32::MAX
-            || Some(apic) == boot_apic
-            || viable_aps(logical).any(|(_, a)| a == apic)
-        {
+        if apic == u32::MAX || apic == running_apic || viable_aps(logical).any(|(_, a)| a == apic) {
             let _ = writeln!(
                 Writer,
                 "  smp(x86): CPU {} (APIC {}): APIC ID already in use, not started",

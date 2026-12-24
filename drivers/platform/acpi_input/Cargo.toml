@@ -33,11 +33,10 @@
 # allocates at all — statics + stack buffers only).
 #
 # Remainder (tracker #3944): fixed-hardware PWRBTN/SLPBTN bits stay
-# builtin-only (`ec.rs` SCI dispatch has no module export yet), and
-# there is no `[drivers.platform]` config `"m"` row yet — loading
-# the `.ko` while the builtin leaf is also registered would report
-# each event twice, so the config row lands with the shared-file
-# serialization lane, not ahead of it.
+# builtin-only (`ec.rs` SCI dispatch has no module export yet).
+# `[drivers.platform] acpi_input = "m"` stages this `.ko` and
+# suppresses the builtin leaf (`acpi-input-module-only`), so each
+# event reports once.
 
 [package]
 name         = "narf-drivers-platform-acpi-input"

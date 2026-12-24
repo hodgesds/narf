@@ -153,6 +153,11 @@ cargo narf build attach-module-signature --module module.ko.lz4 \
   --signature module.sig --public-key module.pub
 ```
 
+ML-DSA-65 (post-quantum) signatures, alone or alongside Ed25519, use
+`--mldsa-signature`/`--mldsa-public-key` and the
+`NARF_MODULE_TRUSTED_MLDSA_KEYS` trust store; see the signing section of
+[MODULE_AUTHORING.md](./MODULE_AUTHORING.md).
+
 Unsigned modules fail closed unless the developer/CI-only
 `module-allow-unsigned` feature is explicit. For compressed modules the fixed
 `NRFM` trailer authenticates the `NRFCMOD` header and compressed bytes before

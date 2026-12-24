@@ -112,3 +112,131 @@ pub const fn name_for(did: u16) -> &'static str {
         _ => "ath12k",
     }
 }
+
+/// Invariant gate for transcribed ath12k hw_params: ring sizes must be non-
+/// zero powers of two, at least one copy-engine and MAC/PHY pair must
+/// exist, and MAC count may not exceed PHY count. Admission stays park-and-
+/// refuse; this only stops a bad transcription from reaching probe.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ath12kHwParamsInput {
+    /// rx ring size.
+    pub rx_ring_size: u32,
+    /// tx ring size.
+    pub tx_ring_size: u32,
+    /// ce count.
+    pub ce_count: u32,
+    /// mac count.
+    pub mac_count: u32,
+    /// phy count.
+    pub phy_count: u32,
+}
+
+/// Outcome of the hw_params invariant validation core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ath12kHwParamsDecision {
+    /// Accept.
+    Accept,
+    /// RefuseZero.
+    RefuseZero,
+    /// RefuseRingSize.
+    RefuseRingSize,
+    /// RefuseTopology.
+    RefuseTopology,
+}
+
+/// Decide the ath12k hw params outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_ath12k_hw_params(input: Ath12kHwParamsInput) -> Ath12kHwParamsDecision {
+    if input.rx_ring_size == 0 || input.tx_ring_size == 0 || input.ce_count == 0 {
+        return Ath12kHwParamsDecision::RefuseZero;
+    }
+    if !input.rx_ring_size.is_power_of_two() || !input.tx_ring_size.is_power_of_two() {
+        return Ath12kHwParamsDecision::RefuseRingSize;
+    }
+    if input.mac_count == 0 || input.phy_count == 0 || input.mac_count > input.phy_count {
+        return Ath12kHwParamsDecision::RefuseTopology;
+    }
+    Ath12kHwParamsDecision::Accept
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn ath12k_hw_params_decision_code(decision: Ath12kHwParamsDecision) -> u32 {
+    match decision {
+        Ath12kHwParamsDecision::Accept => 0,
+        Ath12kHwParamsDecision::RefuseZero => 1,
+        Ath12kHwParamsDecision::RefuseRingSize => 2,
+        Ath12kHwParamsDecision::RefuseTopology => 3,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn ath12k_hw_params_is_refusal(decision: Ath12kHwParamsDecision) -> bool {
+    matches!(
+        decision,
+        Ath12kHwParamsDecision::RefuseZero
+            | Ath12kHwParamsDecision::RefuseRingSize
+            | Ath12kHwParamsDecision::RefuseTopology
+    )
+}
+
+#[cfg(test)]
+mod ath12k_hw_params_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn ath12k_hw_params_decision_table() {
+        assert_eq!(
+            decide_ath12k_hw_params(Ath12kHwParamsInput {
+                rx_ring_size: 0,
+                tx_ring_size: 512,
+                ce_count: 8,
+                mac_count: 1,
+                phy_count: 1
+            }),
+            Ath12kHwParamsDecision::RefuseZero
+        );
+        assert_eq!(
+            decide_ath12k_hw_params(Ath12kHwParamsInput {
+                rx_ring_size: 1000,
+                tx_ring_size: 512,
+                ce_count: 8,
+                mac_count: 1,
+                phy_count: 1
+            }),
+            Ath12kHwParamsDecision::RefuseRingSize
+        );
+        assert_eq!(
+            decide_ath12k_hw_params(Ath12kHwParamsInput {
+                rx_ring_size: 2048,
+                tx_ring_size: 512,
+                ce_count: 8,
+                mac_count: 3,
+                phy_count: 2
+            }),
+            Ath12kHwParamsDecision::RefuseTopology
+        );
+        assert_eq!(
+            decide_ath12k_hw_params(Ath12kHwParamsInput {
+                rx_ring_size: 2048,
+                tx_ring_size: 512,
+                ce_count: 8,
+                mac_count: 2,
+                phy_count: 2
+            }),
+            Ath12kHwParamsDecision::Accept
+        );
+        assert_eq!(
+            ath12k_hw_params_decision_code(Ath12kHwParamsDecision::Accept),
+            0
+        );
+        assert!(ath12k_hw_params_is_refusal(
+            Ath12kHwParamsDecision::RefuseZero
+        ));
+    }
+}

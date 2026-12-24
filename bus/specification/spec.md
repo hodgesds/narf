@@ -253,10 +253,32 @@ for a function without PM). A missing function or failed state/readback returns
 `PciError::NotReady`. It never enables mastering or memory decode, and is not
 a completion fence for previously published DMA.
 
+`pci::park_inherited_mastering(write_cap, device) -> Result<bool,
+PciError>` clears only `BUS_MASTER` (decode/INTx untouched, readback
+verified, absent function `NotReady` unwritten) and reports whether
+mastering was parked. `pci::park_inherited_interrupts(write_cap,
+device) -> Result<bool, PciError>` is its IRQ twin (#4268): it clears
+MSI Enable and sets MSI-X Function Mask while clearing MSI-X Enable
+(config-space only, readback verified, absent function `NotReady`
+unwritten, no MSI caps `Ok(false)`), so re-enabling mastering for DMA
+cannot re-arm a message the previous owner programmed. First bus
+`init` runs both over every enumerated PCI function before ROM
+sizing/PM init, so a previous kernel's leftover mastering or MSI
+delivery (kexec handoff, #4158) cannot DMA or interrupt into reused
+state ahead of probe; re-`init` never re-parks under live drivers,
+later-discovered functions (VMD/hotplug/SR-IOV/brcmstb) park at
+discovery, and `prepare_memory_probe` parks both again at probe.
+
 `pci::set_command` enables upstream bridge forwarding before granting
 endpoint memory decode or bus mastering. A memory-only probe can read BAR
 registers while the endpoint's bus mastering stays parked. Restoring a
 saved Command follows the same ordering after restoring the BARs.
+Every bus-master grant (`set_command`, bridge forwarding, saved-Command
+restore) is refused with `PciError::StaleTranslation` while identity DMA
+would run under IOMMU translation inherited from the previous kernel
+(#4268, `narf_io::iommu::bus_mastering_refused`); decode/INTx changes
+stay allowed so drivers can identify and reset the function, and
+per-domain mode lifts the refusal by reprogramming the units.
 
 `module_pci_prepare_probe(owner, token)` exposes that initial preparation to
 the caller's fresh module context; existing BAR/DMA/MSI-X/poller/interface
@@ -351,7 +373,8 @@ pub fn register_dt_driver(m: DtMatch);        // replace by name
 pub fn unregister_dt_driver(name: &str);      // also drops its bindings
 pub fn registered_dt_drivers() -> Vec<DtMatch>;
 pub fn probe_dt_blob(blob: &'static [u8]) -> usize;   // nodes bound by this walk
-pub fn probe_all_dt() -> usize;                      // probe_dt_blob(boot_dtb)
+pub fn probe_all_dt() -> usize;                      // probe_dt_blob(boot_dtb) + deferred probes
+pub fn register_deferred_probe(name: &'static str, retry: fn() -> usize);
 pub fn bound_dt_nodes() -> Vec<(String /* path */, &'static str /* driver */)>;
 ```
 
@@ -359,7 +382,12 @@ A walk visits every enabled node (`status` absent / `okay` / `ok`), tries
 the node's `compatible` strings in order (most specific first) against
 every registered table and calls the first hit's probe with the full node
 path. A node binds once (recorded by path); a probe error leaves it unbound
-for a later walk. Walks are idempotent, so each DT driver's
+for a later walk. A bus core whose devices are not platform devices (SPI,
+serdev) registers a retry for its own deferred probes, which every
+`probe_all_dt` runs after the walk, also with no Devicetree; its devices
+each hold a `probe_slot::ProbeSlot`, which loses no driver or provider that
+registers during a probe (`attach`, `retry`, `trigger`). Walks are
+idempotent, so each DT driver's
 `Stage::Device` initcall may call `probe_all_dt` (the TCB boot path is not
 involved). No `Cap<BusDeviceCap>` is minted: DT nodes are not registry
 `BusDevice`s; the probe reads its resources from the blob.
@@ -437,6 +465,12 @@ Writes one dword with the same offset rules. It exists for state that
 `pci::restore_config` does not cover after a device-level reset: PCIe
 capability control words and extended capabilities such as Resizable
 BAR. Callers write zero into RW1C status halves sharing the dword.
+
+`pci::{read_config8, read_config16, write_config8, write_config16}` take
+the same arguments and do one access of their own width, for registers
+defined as a byte or a word: the neighbours are not rewritten, and a device
+that decodes the width (the i6300ESB watchdog) sees the one it expects.
+`offset` must be aligned to the width.
 
 ```rust
 pub const pci::PM_D3HOT_DELAY_MS: u64 = 10;
@@ -529,6 +563,12 @@ The `kernel-test` graph additionally exports the scoped
 fixture. Both restore their prior test ownership and are absent from the
 production feature graph; neither establishes an actual platform wake route.
 
+The `test-ram-bars` feature exports `bar::__test_ram_bars`, whose guard lets a
+fixture's RAM stand in for the BARs `map_bar` otherwise refuses to map over
+System RAM. It is not part of `kernel-test`: only
+`narf-drivers-storage/kernel-test` enables it, so `map_bar` has no such path
+outside the kernel-test image.
+
 ### 3.5 Hot-plug
 
 ```rust
@@ -556,6 +596,12 @@ one MSI vector per root/downstream port to `pcie_aer::aer_isr`
 + `hotplug::hotplug_isr`, enables AER root-error reporting on
 root ports and Slot Control `HPIE|PDC` on hot-plug-capable
 slots. PME/DPC port services and INTx fallback remain unwired.
+Error recovery is `pcie_recovery::do_recovery` (Linux
+`pcie_do_recovery` voting: `error_detected` → `mmio_enabled` /
+slot-reset → `resume`); `do_recovery_with_flr` backs its reset arm
+with per-function FLR (`pci_express::function_level_reset`, PCIe
+Base §6.6.2), failing the reset honestly when a subtree function
+has no device record, lacks FLR, or times out.
 The VMD LTR final fixup (`device_link::vmd_ltr_quirk_write`,
 Linux `quirk_intel_vmd` LTR half) also runs from
 `pci_fixup_final` before a storage endpoint binds.
@@ -1215,6 +1261,13 @@ MPIDR in `mpidr_aff` packing, `arch_match_cpu_phys_id`), `compact_hwid`
 (`parse_dt_topology`'s `cpu-map` order and validation). `FdtBuilder` writes
 small v17 blobs for fixtures.
 
+`bus::of_bus` is the child walk of a serial or SPI controller:
+`available_children(blob, parent)` returns each enabled direct child
+(`for_each_available_child_of_node`) as an `OfChild` with its `OfNode`
+(blob and full path), `compatible` strings and copied properties
+(`prop`, `flag`, `u32`, `u32s`, `alias`), so the bus core creates devices
+with no walk in progress.
+
 ### 3.20 PCI state behind the sysfs PCI files
 
 ```rust
@@ -1228,6 +1281,16 @@ pub fn pci_events::set_hook(fn(&PciEvent));
 pub fn pci_link::{max_link_speed, current_link_speed}(&BusDevice) -> Option<&'static str>;
 pub fn pci_link::{max_link_width, current_link_width}(&BusDevice) -> Option<u32>;
 pub fn pci_link::bus_speeds(bridge: &BusDevice) -> (u8, u8);
+// pcie_get_speed_cap / pcie_get_width_cap (enum pci_bus_speed, lanes).
+pub fn pci_link::{speed_cap, width_cap}(&BusDevice) -> u8;
+// pcie_bandwidth_available: the limiting link's LNKSTA (speed, width)
+// up to the root; narrowest_link is its fold, speed_mbps PCIE_SPEED2MBS_ENC.
+pub fn pci_link::bandwidth_available(&BusDevice) -> (u8, u8);
+pub fn pci_link::narrowest_link(impl IntoIterator<Item = (u8, u8)>) -> (u8, u8);
+pub const fn pci_link::speed_mbps(speed: u8) -> u32;
+// pci_configure_ltr's ltr_path for firmware-enabled LTR; ltr_chain its fold.
+pub fn pci_link::ltr_path(&BusDevice) -> bool;
+pub fn pci_link::ltr_chain(impl IntoIterator<Item = (bool, bool)>) -> bool;
 // pci_driver_core: device lock, driver_override, dynamic IDs, bind / unbind.
 pub fn pci_driver_core::device_lock(BusAddr) -> Result<DeviceLockGuard, PciOpError>;
 pub fn pci_driver_core::device_trylock(BusAddr) -> Option<DeviceLockGuard>;
@@ -1328,6 +1391,35 @@ Linux. Enumeration and IRQ delivery for the VL805 are generic
 PCI class binding plus the brcmstb internal MSI controller /
 DT `interrupt-map` INTx route; there is no DT/ACPI node, power
 domain, or regulator for the function itself.
+
+### 3.22 Loadable-driver Devicetree datapath (`bus::module_dt`)
+
+```rust
+pub unsafe fn module_dt::register_module_dt_driver(
+    owner: u64, name: &str, compatible: &str, probe: usize) -> i32;
+pub fn module_dt::unregister_module_dt_drivers(owner: u64);
+```
+
+A module DT match binds like a built-in `DtMatch`, but the probe
+receives a real datapath token, not a registration-only stub: the
+trampoline installs a device context (`install_dt_device_ctx`)
+with the node's first translated `reg` window ioremapped as BAR
+handle 1 and the token equal to the translated `reg` base, so the
+module drives the device through the same `narf_mmio_*` /
+`narf_dma_*` / `narf_netif_*` / `narf_spawn_*_poller` KABI exports
+a PCI module uses. Node properties are read through
+`narf_dt_property` / `narf_dt_phandle_property` (only nodes the
+module's own node references by phandle) / `narf_dt_phandle`; the
+module never receives the blob. A node with no translatable `reg`
+(or a window over 16 MiB) is declined before the module is called.
+Registration re-walks the boot tree for that compatible only, so a
+late-loaded module still binds; bound nodes are never re-probed.
+Unregister removes the match and its DT device contexts (netif,
+poller, DMA state) after the module's exit hook has quiesced the
+hardware. Leaf-framework KABI built on this (clock provider/
+consumer, PWM controller, serial publish) lives in
+`modules/src/kabi_dt.rs`; provider/controller identity is always
+the node's own phandle, never module-supplied.
 
 ## 4. Invariants & safety properties
 

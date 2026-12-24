@@ -1173,3 +1173,144 @@ fn directory_file_type(raw: u16) -> Result<FileType, FsError> {
 fn decode_xattr(raw: u32) -> Option<u32> {
     (raw != INVALID_U32).then_some(raw)
 }
+
+/// Squashfs module-mount admission for the phase-2 consumer sequence: the
+/// magic must match, the block size is a power of two in the squashfs 4
+/// KiB..=1 MiB range, the mount is read-only, and a stale registration
+/// generation never mounts over its successor.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SquashfsModuleMountInput {
+    /// magic ok.
+    pub magic_ok: bool,
+    /// block size.
+    pub block_size: u32,
+    /// read only.
+    pub read_only: bool,
+    /// generation current.
+    pub generation_current: bool,
+}
+
+/// Outcome of the module mount admission decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SquashfsModuleMountDecision {
+    /// MountReadOnly.
+    MountReadOnly,
+    /// RefuseMagic.
+    RefuseMagic,
+    /// RefuseBlockSize.
+    RefuseBlockSize,
+    /// RefuseWritable.
+    RefuseWritable,
+    /// RefuseStale.
+    RefuseStale,
+}
+
+/// Decide the squashfs module mount outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_squashfs_module_mount(
+    input: SquashfsModuleMountInput,
+) -> SquashfsModuleMountDecision {
+    if !input.generation_current {
+        return SquashfsModuleMountDecision::RefuseStale;
+    }
+    if !input.magic_ok {
+        return SquashfsModuleMountDecision::RefuseMagic;
+    }
+    if !input.block_size.is_power_of_two() || input.block_size < 4096 || input.block_size > 1048576
+    {
+        return SquashfsModuleMountDecision::RefuseBlockSize;
+    }
+    if !input.read_only {
+        return SquashfsModuleMountDecision::RefuseWritable;
+    }
+    SquashfsModuleMountDecision::MountReadOnly
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn squashfs_module_mount_decision_code(decision: SquashfsModuleMountDecision) -> u32 {
+    match decision {
+        SquashfsModuleMountDecision::MountReadOnly => 0,
+        SquashfsModuleMountDecision::RefuseMagic => 1,
+        SquashfsModuleMountDecision::RefuseBlockSize => 2,
+        SquashfsModuleMountDecision::RefuseWritable => 3,
+        SquashfsModuleMountDecision::RefuseStale => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn squashfs_module_mount_is_refusal(decision: SquashfsModuleMountDecision) -> bool {
+    matches!(
+        decision,
+        SquashfsModuleMountDecision::RefuseMagic
+            | SquashfsModuleMountDecision::RefuseBlockSize
+            | SquashfsModuleMountDecision::RefuseWritable
+            | SquashfsModuleMountDecision::RefuseStale
+    )
+}
+
+#[cfg(test)]
+mod squashfs_module_mount_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn squashfs_module_mount_decision_table() {
+        assert_eq!(
+            decide_squashfs_module_mount(SquashfsModuleMountInput {
+                magic_ok: true,
+                block_size: 131072,
+                read_only: true,
+                generation_current: false
+            }),
+            SquashfsModuleMountDecision::RefuseStale
+        );
+        assert_eq!(
+            decide_squashfs_module_mount(SquashfsModuleMountInput {
+                magic_ok: false,
+                block_size: 131072,
+                read_only: true,
+                generation_current: true
+            }),
+            SquashfsModuleMountDecision::RefuseMagic
+        );
+        assert_eq!(
+            decide_squashfs_module_mount(SquashfsModuleMountInput {
+                magic_ok: true,
+                block_size: 100000,
+                read_only: true,
+                generation_current: true
+            }),
+            SquashfsModuleMountDecision::RefuseBlockSize
+        );
+        assert_eq!(
+            decide_squashfs_module_mount(SquashfsModuleMountInput {
+                magic_ok: true,
+                block_size: 131072,
+                read_only: false,
+                generation_current: true
+            }),
+            SquashfsModuleMountDecision::RefuseWritable
+        );
+        assert_eq!(
+            decide_squashfs_module_mount(SquashfsModuleMountInput {
+                magic_ok: true,
+                block_size: 131072,
+                read_only: true,
+                generation_current: true
+            }),
+            SquashfsModuleMountDecision::MountReadOnly
+        );
+        assert_eq!(
+            squashfs_module_mount_decision_code(SquashfsModuleMountDecision::MountReadOnly),
+            0
+        );
+        assert!(squashfs_module_mount_is_refusal(
+            SquashfsModuleMountDecision::RefuseMagic
+        ));
+    }
+}

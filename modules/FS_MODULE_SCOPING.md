@@ -5,7 +5,27 @@
 # Filesystem modules: phase-2 surface and ext4/btrfs conversion scoping
 
 Issue #2952 (G13), remainder #3978. Census at main `7466b84e`
-(2026-12-15). This document scopes converting the built-in ext4 and
+(2026-12-15); status updated at main `daeba501` (2026-12-20).
+
+## 0. Status at daeba501 + this wave
+
+Landed since the census: phase-2a node table, minix and ext4-ro
+consumers serving paths, iso9660/squashfs module-mount admission
+decisions. This wave adds path-serving `.ko` consumers for
+iso9660 (read-only by design), fat/`vfat` and exfat (labelled
+read-only intermediates, writes `-EROFS` until phase 2b), the
+`[drivers.fs]` config table (`minix`/`iso9660`/`fat`/`exfat`
+`"m"` rows + frame suppression, fat root factory suppressed
+with the type), and CI `build-module` coverage for the three
+new crates. Still owed, in order: phase-2b write/mutation +
+getattr + stable cookies; squashfs (metadata/decompression in
+the `.ko`) and udf (partition mapping) consumers; ext4
+read-write then btrfs ro/rw/multi (ext4 `"m"` config row waits
+on the timing/root call); the end-to-end `.ko` fixture
+(load → mount image → serve paths → unmount → unload `-EBUSY`
+while mounted → reload); mount-time `fs-<name>` autoload (root
+never autoloads); 9p/jffs2/ubifs transport/MTD surfaces;
+root-on-module last with an initramfs story. This document scopes converting the built-in ext4 and
 btrfs drivers to loadable `.ko` modules: what blocks it, what VFS
 surface is still needed, and in what order. It is a scoping record,
 not a claim that either conversion exists. Root filesystems stay

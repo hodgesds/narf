@@ -45,7 +45,9 @@ fn smoke_tb_match_kind_matches_synthetic_tgl() -> TestResult {
     // matcher to a class backstop and silently weakens binding.
     use crate::nhi;
     use narf_bus::driver_match::__reset_for_test;
-    use narf_bus::{registered_pci_drivers, BusAddr, BusDevice, BusKind, DeviceId, PcieAddr};
+    use narf_bus::{
+        registered_pci_drivers, BusAddr, BusDevice, BusKind, DeviceId, MatchKind, PcieAddr,
+    };
     use narf_memory::PhysAddr;
     __reset_for_test();
     nhi::register_pci_driver_thunderbolt();
@@ -64,24 +66,17 @@ fn smoke_tb_match_kind_matches_synthetic_tgl() -> TestResult {
             cfg_phys: PhysAddr::new(0),
         },
     };
+    // The dispatcher binds the most specific entry first.
     let regs = registered_pci_drivers();
-    let mut matched = 0;
-    let mut best_specificity = 0u8;
-    for m in &regs {
-        if m.kind.matches(&synth) {
-            matched += 1;
-            if m.kind.specificity() > best_specificity {
-                best_specificity = m.kind.specificity();
-            }
-        }
+    let best = regs
+        .iter()
+        .filter(|m| m.kind.matches(&synth))
+        .max_by_key(|m| m.kind.specificity());
+    match best.map(|m| m.kind) {
+        Some(MatchKind::VendorDevice { .. }) => TestResult::Pass,
+        Some(_) => TestResult::Fail("thunderbolt: best match must be VendorDevice"),
+        None => TestResult::Fail("thunderbolt: synthetic 9A1B not matched"),
     }
-    if matched == 0 {
-        return TestResult::Fail("thunderbolt: synthetic 9A1B not matched");
-    }
-    if best_specificity != 3 {
-        return TestResult::Fail("thunderbolt: best match must be VendorDevice (specificity 3)");
-    }
-    TestResult::Pass
 }
 kernel_test_in!(
     "drivers/thunderbolt/nhi",

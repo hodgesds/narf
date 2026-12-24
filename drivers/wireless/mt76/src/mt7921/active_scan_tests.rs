@@ -16,6 +16,7 @@ fn policy() -> RegulatoryDomain {
                 max_bandwidth_mhz: 20,
                 max_power_dbm: 17,
                 flags: RegFlags::empty(),
+                dfs_cac_ms: 0,
             },
             RegRule {
                 freq_start_mhz: 5170,
@@ -23,6 +24,7 @@ fn policy() -> RegulatoryDomain {
                 max_bandwidth_mhz: 20,
                 max_power_dbm: 14,
                 flags: RegFlags::empty(),
+                dfs_cac_ms: 0,
             },
         ],
     }
@@ -508,6 +510,7 @@ fn invalid() -> Result<(), &'static str> {
             max_bandwidth_mhz: 20,
             max_power_dbm: 17,
             flags,
+            dfs_cac_ms: 0,
         });
         if run(session.scan_active_with_policy(&[6], &[Vec::new()], || Ok(domain.clone()))).err()
             != Some(Error::Authority)

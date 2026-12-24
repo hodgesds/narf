@@ -67,6 +67,7 @@ fn rule(power: i8) -> narf_wireless::reg::RegRule {
         max_bandwidth_mhz: 20,
         max_power_dbm: power,
         flags: narf_wireless::reg::RegFlags::empty(),
+        dfs_cac_ms: 0,
     }
 }
 fn domain(power: i8) -> narf_wireless::reg::RegulatoryDomain {

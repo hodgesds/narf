@@ -88,6 +88,11 @@ pub(crate) fn sys_fallocate(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
+    // "We cannot allow any fallocate operation on an active swapfile".
+    if let Err(errno) = swapfile_check(endpoint.ops.as_ref()) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     match endpoint.ops.stat().mode.file_type {
         narf_filesystem::FileType::File | narf_filesystem::FileType::Block => {}
         narf_filesystem::FileType::Fifo => {

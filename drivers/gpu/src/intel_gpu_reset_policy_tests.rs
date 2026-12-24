@@ -360,7 +360,7 @@ fn smoke_guc_source_engine_saves_survive_actual_isolated_reset() -> TestResult {
             for now in start + 30..start + 100 {
                 assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
                 service_contexts(&w, &mut registered, false);
-                if fence.result().is_some() {
+                if fence.result().is_some() && registered.is_empty() {
                     break;
                 }
             }
@@ -377,7 +377,9 @@ fn smoke_guc_source_engine_saves_survive_actual_isolated_reset() -> TestResult {
             for now in start + 201..start + 300 {
                 assert_eq!(gt.poll(now), Poll::Ready(Ok(GtState::SchedulingReady)));
                 service_contexts(&w, &mut registered, true);
-                if probe.completion.result().is_some() {
+                // The probe's fence signals at its breadcrumb; its LRC, ring
+                // and tables return to the baseline once its context retires.
+                if probe.completion.result().is_some() && gt.contexts_retired() {
                     break;
                 }
             }

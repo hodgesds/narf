@@ -17,21 +17,22 @@ use alloc::vec::Vec;
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_io::{alloc_coherent, DmaBuffer};
+use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::pci::{
-    discover, enable_msix_queue, map_cap, VirtioCaps, VirtioPciError, VirtioRegion,
-    CC_DEVICE_FEATURE, CC_DEVICE_FEATURE_SELECT, CC_DEVICE_STATUS, CC_DRIVER_FEATURE,
-    CC_DRIVER_FEATURE_SELECT, CC_NUM_QUEUES, CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER,
-    CC_QUEUE_ENABLE, CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
+    bring_up, discover, driver_ok, enable_msix_queue, map_cap, VirtioCaps, VirtioPciError,
+    VirtioRegion, CC_NUM_QUEUES, CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE,
+    CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT, CC_QUEUE_SIZE, VIRTIO_RING_F_EVENT_IDX,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
-use crate::{
-    VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
-    VIRTIO_STATUS_FEATURES_OK,
-};
+
+/// `VIRTIO_VSOCK_F_STREAM` (bit 0): stream socket type support.
+/// Negotiated when offered (#4106); the negotiated state is
+/// recorded on the controller so socket creation can refuse a
+/// stream socket the device never agreed to.
+pub const VIRTIO_VSOCK_F_STREAM: u64 = 0;
 
 /// PCI vendor / device id for virtio-vsock (VirtIO 1.2 §5.10, §4.1.2).
 pub const VIRTIO_VSOCK_PCI_VENDOR: u16 = 0x1AF4;
@@ -208,6 +209,7 @@ impl VsockHdr {
 /// bring-up time so the device can deliver packets without first
 /// waiting on the driver.
 pub struct VirtioVsockPci {
+    dma: DmaDevice,
     pub config: VsockDeviceConfig,
     common: VirtioRegion,
     notify: VirtioRegion,
@@ -223,6 +225,8 @@ pub struct VirtioVsockPci {
     rx_notify_off: u16,
     tx_notify_off: u16,
     pub irq_vector: Option<u8>,
+    /// F_STREAM was negotiated at bring-up.
+    pub stream_negotiated: bool,
     msix: Option<narf_bus::MsixTable>,
     pub ready: bool,
 }
@@ -254,6 +258,7 @@ impl VirtioVsockPci {
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Self, VirtioPciError> {
+        let dma = crate::pci::configure_dma(device)?;
         // SAFETY: bounded cap-list walk.
         let caps: VirtioCaps = unsafe { discover(device) }?;
         let device_cap = caps.device_cfg.ok_or(VirtioPciError::NoCommonCfg)?;
@@ -265,49 +270,12 @@ impl VirtioVsockPci {
         let device_region = unsafe { map_cap(device, &device_cap) }?;
         let notify_off_multiplier = caps.notify.notify_off_multiplier;
 
-        // Reset → ACK → DRIVER.
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            common.write8(CC_DEVICE_STATUS, 0);
-            common.write8(CC_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE as u8);
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER) as u8,
-            );
-        }
-
-        // Feature negotiation: VERSION_1 only.
-        // SAFETY: same.
-        let feats_lo = unsafe {
-            common.write32(CC_DEVICE_FEATURE_SELECT, 0);
-            common.read32(CC_DEVICE_FEATURE)
-        };
-        // SAFETY: same.
-        let feats_hi = unsafe {
-            common.write32(CC_DEVICE_FEATURE_SELECT, 1);
-            common.read32(CC_DEVICE_FEATURE)
-        };
-        let feats = (feats_hi as u64) << 32 | feats_lo as u64;
-        if feats & (1u64 << VIRTIO_F_VERSION_1) == 0 {
-            return Err(VirtioPciError::DeviceRejectedFeatures);
-        }
-        // SAFETY: same.
-        unsafe {
-            common.write32(CC_DRIVER_FEATURE_SELECT, 0);
-            common.write32(CC_DRIVER_FEATURE, 0);
-            common.write32(CC_DRIVER_FEATURE_SELECT, 1);
-            common.write32(CC_DRIVER_FEATURE, 1u32 << (VIRTIO_F_VERSION_1 - 32));
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK)
-                    as u8,
-            );
-        }
-        // SAFETY: same.
-        let post = unsafe { common.read8(CC_DEVICE_STATUS) };
-        if post & VIRTIO_STATUS_FEATURES_OK as u8 == 0 {
-            return Err(VirtioPciError::DeviceRejectedFeatures);
-        }
+        // Shared transport bring-up (#4102): reset+wait, ACK/DRIVER,
+        // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered, plus
+        // F_STREAM (#4106); FEATURES_OK verified, FAILED on rejection.
+        // SAFETY: caller-owned device.
+        let negotiated = unsafe { bring_up(&common, 1u64 << VIRTIO_VSOCK_F_STREAM) }?;
+        let stream_negotiated = negotiated & (1u64 << VIRTIO_VSOCK_F_STREAM) != 0;
 
         // SAFETY: same.
         let n_q = unsafe { common.read16(CC_NUM_QUEUES) };
@@ -320,26 +288,22 @@ impl VirtioVsockPci {
 
         // Queues 0/1/2 = rx/tx/event.
         // SAFETY: identity-mapped MMIO.
-        let (rx_buf, rx_q, rx_notify_off) = unsafe { setup_queue(&common, 0) }?;
+        let (rx_buf, mut rx_q, rx_notify_off) = unsafe { setup_queue(&dma, &common, 0) }?;
         // SAFETY: same.
-        let (tx_buf, tx_q, tx_notify_off) = unsafe { setup_queue(&common, 1) }?;
+        let (tx_buf, mut tx_q, tx_notify_off) = unsafe { setup_queue(&dma, &common, 1) }?;
         // SAFETY: same.
-        let (ev_buf, ev_q, _) = unsafe { setup_queue(&common, 2) }?;
+        let (ev_buf, mut ev_q, _) = unsafe { setup_queue(&dma, &common, 2) }?;
+        let event_idx = negotiated & (1u64 << VIRTIO_RING_F_EVENT_IDX) != 0;
+        rx_q.set_event_idx(event_idx);
+        tx_q.set_event_idx(event_idx);
+        ev_q.set_event_idx(event_idx);
 
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE
-                    | VIRTIO_STATUS_DRIVER
-                    | VIRTIO_STATUS_FEATURES_OK
-                    | VIRTIO_STATUS_DRIVER_OK) as u8,
-            );
-        }
+        // SAFETY: caller-owned device.
+        unsafe { driver_ok(&common) };
 
         // RX pool: pre-post RX_PREPOST × RX_BUF_LEN bytes.
-        let rx_pool =
-            alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let rx_pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
         let rx_pool_phys = rx_pool.dma_addr().raw();
         // SAFETY: page-sized DMA buffer.
         unsafe {
@@ -381,6 +345,7 @@ impl VirtioVsockPci {
         }
 
         Ok(Self {
+            dma,
             config,
             common,
             notify,
@@ -396,6 +361,7 @@ impl VirtioVsockPci {
             rx_notify_off,
             tx_notify_off,
             irq_vector: None,
+            stream_negotiated,
             msix: None,
             ready: true,
         })
@@ -428,8 +394,8 @@ impl VirtioVsockPci {
         }
         hdr.len = payload.len() as u32;
         // Stage the packet in a fresh DMA page.
-        let buf =
-            alloc_coherent(8192, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+        let buf = narf_io::dma_alloc_coherent(&self.dma, 8192, DomainId::DRIVER_0)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
         let phys = buf.dma_addr().raw();
         let hdr_bytes = hdr.encode();
         // SAFETY: page-sized DMA buffer.
@@ -587,6 +553,7 @@ impl VirtioVsockPci {
 }
 
 unsafe fn setup_queue(
+    dma: &DmaDevice,
     common: &VirtioRegion,
     idx: u16,
 ) -> Result<(DmaBuffer, Virtqueue, u16), VirtioPciError> {
@@ -600,7 +567,8 @@ unsafe fn setup_queue(
     }
     let qsize = qsize_max.min(64).next_power_of_two() / 2;
     let qsize = if qsize == 0 { 4 } else { qsize.min(qsize_max) };
-    let buf = alloc_coherent(4096, DomainId::DRIVER_0).map_err(|_| VirtioPciError::BarMapFailed)?;
+    let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_0)
+        .map_err(|_| VirtioPciError::BarMapFailed)?;
     let layout =
         VirtqueueLayout::new(qsize, buf.dma_addr().raw()).ok_or(VirtioPciError::QueueTooSmall)?;
     // SAFETY: identity-mapped MMIO.

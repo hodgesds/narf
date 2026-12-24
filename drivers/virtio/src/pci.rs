@@ -132,6 +132,8 @@ pub enum VirtioPciError {
     NoCommonCfg,
     NoNotifyCfg,
     DeviceRejectedFeatures,
+    /// Reset never completed: `device_status` did not read back 0.
+    ResetTimeout,
     /// A virtio-gpu control command completed but returned an unexpected
     /// protocol response type.  Keeping the raw code makes boot-time
     /// scanout failures actionable without a separate tracing service.
@@ -151,6 +153,22 @@ pub enum VirtioPciError {
     /// A caller-supplied value is outside the protocol range (e.g. a
     /// VLAN VID above the 12-bit maximum). The command was not sent.
     InvalidArgument,
+}
+
+/// Per-device DMA scoping for a virtio-PCI function (Linux
+/// `dma_configure` at probe, `vp_modern_probe`): in per-domain IOMMU
+/// mode this attaches the function to its default domain, so every
+/// buffer the driver allocates carries an IOVA and an unattached
+/// device stays blocked (#4015). Virtio descriptors carry 64-bit
+/// addresses, so widen the PCI default 32-bit masks — exactly the
+/// addresses the unscoped allocator could already return, so
+/// identity-mode behaviour is unchanged. Call before touching the
+/// device: a configure failure (non-PCI / segment != 0 in PerDomain)
+/// must fail probe before any DMA address is handed out.
+pub fn configure_dma(device: &BusDevice) -> Result<narf_io::DmaDevice, VirtioPciError> {
+    let mut dma = narf_bus::dma::configure(device).map_err(|_| VirtioPciError::BarMapFailed)?;
+    let _ = dma.dma_set_mask_and_coherent(u64::MAX);
+    Ok(dma)
 }
 
 /// Walk the standard cap list looking for the four virtio caps and
@@ -475,6 +493,179 @@ pub use narf_drivers_virtio_blk::defs::{
     CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
 
+// ── Shared transport bring-up (VirtIO 1.2 §3.1.1) ──────────────────
+
+/// `VIRTIO_RING_F_EVENT_IDX` (bit 29, transport): fine-grained
+/// notification suppression; a queue whose device negotiated it must
+/// be told via `Virtqueue::set_event_idx`.
+pub const VIRTIO_RING_F_EVENT_IDX: u64 = 29;
+
+/// The want-mask [`bring_up`] negotiates from: the class's own `want`
+/// plus the transport features every class takes when offered —
+/// VERSION_1 (mandatory), ACCESS_PLATFORM (descriptor addresses are
+/// platform/bus addresses, so a device requiring it must be told), and
+/// EVENT_IDX (notification suppression). Pure, for fixture tests.
+pub fn bring_up_want(want: u64) -> u64 {
+    want | (1u64 << crate::VIRTIO_F_VERSION_1)
+        | (1u64 << crate::VIRTIO_F_ACCESS_PLATFORM)
+        | (1u64 << VIRTIO_RING_F_EVENT_IDX)
+}
+
+/// Reset the device, acknowledge it, and negotiate features: the
+/// §3.1.1 sequence every virtio-PCI class used to hand-roll (most
+/// without the reset wait, ACCESS_PLATFORM, or FAILED on rejection).
+/// Returns the negotiated feature bitmap; the caller sets up queues
+/// ([`setup_queue`], `set_event_idx` when EVENT_IDX negotiated) and
+/// finishes with [`driver_ok`]. On rejection the device is left with
+/// FAILED set, as Linux `virtio_dev_probe` leaves it.
+///
+/// # Safety
+/// Caller owns the device's common-cfg region exclusively.
+pub unsafe fn bring_up(common: &VirtioRegion, want: u64) -> Result<u64, VirtioPciError> {
+    // SAFETY: caller-owned common-cfg region.
+    unsafe { bring_up_select(common, |_| want) }
+}
+
+/// [`bring_up`] with the class want-mask chosen from the offered
+/// bitmap, for classes whose optional features are only meaningful
+/// in combination (virtio-gpu blob/context-init require VirGL).
+///
+/// # Safety
+/// Caller owns the device's common-cfg region exclusively.
+pub unsafe fn bring_up_select(
+    common: &VirtioRegion,
+    want: impl FnOnce(u64) -> u64,
+) -> Result<u64, VirtioPciError> {
+    // SAFETY: caller-owned common-cfg region.
+    unsafe {
+        common.write8(CC_DEVICE_STATUS, 0);
+    }
+    // §3.1.1 step 1: wait for the reset to complete before touching
+    // the device again.
+    let reset_done = narf_scheduler::responsive_spin_until(
+        // SAFETY: same region.
+        || unsafe { common.read8(CC_DEVICE_STATUS) } == 0,
+        narf_time::Deadline::after_ms(1_000),
+    );
+    if !reset_done {
+        return Err(VirtioPciError::ResetTimeout);
+    }
+    // SAFETY: same region.
+    let offered = unsafe {
+        common.write8(CC_DEVICE_STATUS, crate::VIRTIO_STATUS_ACKNOWLEDGE as u8);
+        common.write8(
+            CC_DEVICE_STATUS,
+            (crate::VIRTIO_STATUS_ACKNOWLEDGE | crate::VIRTIO_STATUS_DRIVER) as u8,
+        );
+        common.write32(CC_DEVICE_FEATURE_SELECT, 0);
+        let lo = common.read32(CC_DEVICE_FEATURE) as u64;
+        common.write32(CC_DEVICE_FEATURE_SELECT, 1);
+        let hi = common.read32(CC_DEVICE_FEATURE) as u64;
+        lo | (hi << 32)
+    };
+    let Some(negotiated) = crate::negotiate_features(offered, bring_up_want(want(offered))) else {
+        // SAFETY: same region.
+        unsafe { fail(common) };
+        return Err(VirtioPciError::DeviceRejectedFeatures);
+    };
+    // SAFETY: same region.
+    let post = unsafe {
+        common.write32(CC_DRIVER_FEATURE_SELECT, 0);
+        common.write32(CC_DRIVER_FEATURE, negotiated as u32);
+        common.write32(CC_DRIVER_FEATURE_SELECT, 1);
+        common.write32(CC_DRIVER_FEATURE, (negotiated >> 32) as u32);
+        common.write8(
+            CC_DEVICE_STATUS,
+            (crate::VIRTIO_STATUS_ACKNOWLEDGE
+                | crate::VIRTIO_STATUS_DRIVER
+                | crate::VIRTIO_STATUS_FEATURES_OK) as u8,
+        );
+        common.read8(CC_DEVICE_STATUS)
+    };
+    if post & crate::VIRTIO_STATUS_FEATURES_OK as u8 == 0 {
+        // SAFETY: same region.
+        unsafe { fail(common) };
+        return Err(VirtioPciError::DeviceRejectedFeatures);
+    }
+    Ok(negotiated)
+}
+
+/// Set FAILED on a device whose bring-up is being abandoned.
+///
+/// # Safety
+/// Caller owns the device's common-cfg region exclusively.
+pub unsafe fn fail(common: &VirtioRegion) {
+    // SAFETY: caller-owned common-cfg region.
+    unsafe {
+        let status = common.read8(CC_DEVICE_STATUS);
+        common.write8(CC_DEVICE_STATUS, status | crate::VIRTIO_STATUS_FAILED as u8);
+    }
+}
+
+/// Finish bring-up: DRIVER_OK once queues are set up (§3.1.1 step 8).
+///
+/// # Safety
+/// Caller owns the device's common-cfg region exclusively, and
+/// [`bring_up`] succeeded on it.
+pub unsafe fn driver_ok(common: &VirtioRegion) {
+    // SAFETY: caller-owned common-cfg region.
+    unsafe {
+        common.write8(
+            CC_DEVICE_STATUS,
+            (crate::VIRTIO_STATUS_ACKNOWLEDGE
+                | crate::VIRTIO_STATUS_DRIVER
+                | crate::VIRTIO_STATUS_FEATURES_OK
+                | crate::VIRTIO_STATUS_DRIVER_OK) as u8,
+        );
+    }
+}
+
+/// The device's maximum size for queue `q_idx` (`queue_size` after
+/// `queue_select`), 0 when the queue does not exist.
+///
+/// # Safety
+/// Caller owns the device's common-cfg region exclusively.
+pub unsafe fn queue_max(common: &VirtioRegion, q_idx: u16) -> u16 {
+    // SAFETY: caller-owned common-cfg region.
+    unsafe {
+        common.write16(CC_QUEUE_SELECT, q_idx);
+        common.read16(CC_QUEUE_SIZE)
+    }
+}
+
+/// Program queue `q_idx` from `layout` and enable it, binding
+/// `msix_vector` (`0xFFFF` = VIRTIO_MSI_NO_VECTOR, polled/legacy
+/// completion). Returns `queue_notify_off`. The layout capacity must
+/// not exceed [`queue_max`].
+///
+/// # Safety
+/// Caller owns the device's common-cfg region exclusively; the layout
+/// addresses are device-visible DMA.
+pub unsafe fn setup_queue(
+    common: &VirtioRegion,
+    q_idx: u16,
+    layout: &crate::queue::VirtqueueLayout,
+    msix_vector: u16,
+) -> Result<u16, VirtioPciError> {
+    // SAFETY: caller-owned common-cfg region.
+    let qmax = unsafe { queue_max(common, q_idx) };
+    if qmax == 0 || layout.capacity > qmax {
+        return Err(VirtioPciError::QueueTooSmall);
+    }
+    // SAFETY: same region; queue still selected from queue_max.
+    let notify_off = unsafe {
+        common.write16(CC_QUEUE_SIZE, layout.capacity);
+        common.write64_split(CC_QUEUE_DESC, layout.desc_table);
+        common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring);
+        common.write64_split(CC_QUEUE_DEVICE, layout.used_ring);
+        common.write16(CC_QUEUE_MSIX_VECTOR, msix_vector);
+        let notify_off = common.read16(CC_QUEUE_NOTIFY_OFF);
+        common.write16(CC_QUEUE_ENABLE, 1);
+        notify_off
+    };
+    Ok(notify_off)
+}
+
 // ── MSI-X enablement (shared across virtio-PCI drivers) ────────────
 
 /// The affinity Linux gives the per-queue MSI-X vectors of a virtio-PCI
@@ -738,5 +929,101 @@ unsafe fn cfg_read32(cfg: PhysAddr, off: u64) -> u32 {
             Some(p) => core::ptr::read_volatile(p as *const u32),
             None => u32::MAX,
         }
+    }
+}
+
+/// How a virtio PCI device id binds (VirtIO 1.2 \u{00a7}4.1.2):
+/// legacy-only ids `0x1000..=0x103f` speak only the legacy
+/// transport, transitional ids in that range with the modern
+/// caps present may use either, and `0x1040..` are modern-only
+/// (`0x1040 + virtio device type`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VirtioPciIdClass {
+    /// Not a virtio device id.
+    NotVirtio,
+    /// `0x1000..=0x103f`: legacy or transitional.
+    LegacyOrTransitional,
+    /// `0x1040..=0x107f`: modern only.
+    Modern,
+}
+
+/// Classify a PCI device id for transport binding. The caller
+/// still checks for the modern vendor caps before treating a
+/// legacy-range device as transitional; without them it is
+/// legacy-only and the modern bring-up must refuse it.
+pub fn virtio_pci_id_class(device_id: u16) -> VirtioPciIdClass {
+    match device_id {
+        0x1000..=0x103f => VirtioPciIdClass::LegacyOrTransitional,
+        0x1040..=0x107f => VirtioPciIdClass::Modern,
+        _ => VirtioPciIdClass::NotVirtio,
+    }
+}
+
+/// Virtio device type of a modern id (`0x1040 + type`); `None`
+/// outside the modern range, where the type lives in the
+/// subsystem id instead.
+pub fn virtio_modern_device_type(device_id: u16) -> Option<u16> {
+    match virtio_pci_id_class(device_id) {
+        VirtioPciIdClass::Modern => Some(device_id - 0x1040),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod lanef_virtio_transitional_tests {
+    use super::*;
+
+    #[test]
+    fn pci_id_classes() {
+        assert_eq!(
+            virtio_pci_id_class(0x1000),
+            VirtioPciIdClass::LegacyOrTransitional
+        );
+        assert_eq!(
+            virtio_pci_id_class(0x103f),
+            VirtioPciIdClass::LegacyOrTransitional
+        );
+        assert_eq!(virtio_pci_id_class(0x1041), VirtioPciIdClass::Modern);
+        assert_eq!(virtio_pci_id_class(0x0fff), VirtioPciIdClass::NotVirtio);
+        assert_eq!(virtio_modern_device_type(0x1042), Some(2));
+        assert_eq!(virtio_modern_device_type(0x1001), None);
+    }
+}
+
+/// Legacy (transitional) virtio-pci queue addressing
+/// decision (#4104), pure for the legacy transport slice:
+/// the legacy `QUEUE_PFN` register holds the queue ring
+/// physical address shifted right by the page shift the
+/// device reports in `QUEUE_ALIGN`; a ring that is not
+/// aligned to that boundary, or whose PFN overflows the
+/// 32-bit register, cannot be programmed and must refuse
+/// rather than truncate — a truncated PFN points the device
+/// at unrelated memory. Modern-only policy is unchanged:
+/// this only decides what a legacy bind may program.
+pub fn legacy_queue_pfn(ring_phys: u64, queue_align: u32) -> Option<u32> {
+    if queue_align == 0 || !queue_align.is_power_of_two() {
+        return None;
+    }
+    let align = u64::from(queue_align);
+    if ring_phys % align != 0 {
+        return None;
+    }
+    let shift = align.trailing_zeros();
+    let pfn = ring_phys >> shift;
+    u32::try_from(pfn).ok()
+}
+
+#[cfg(test)]
+mod w2l5_legacy_pfn_tests {
+    use super::legacy_queue_pfn;
+
+    #[test]
+    fn legacy_pfn_alignment_and_overflow() {
+        assert_eq!(legacy_queue_pfn(0x10_0000, 4096), Some(0x100));
+        assert_eq!(legacy_queue_pfn(0x10_0800, 4096), None);
+        assert_eq!(legacy_queue_pfn(0x10_0000, 0), None);
+        assert_eq!(legacy_queue_pfn(0x10_0000, 3000), None);
+        assert_eq!(legacy_queue_pfn(1u64 << 44, 4096), None);
+        assert_eq!(legacy_queue_pfn(0, 4096), Some(0));
     }
 }

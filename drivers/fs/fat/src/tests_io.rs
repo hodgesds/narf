@@ -1037,8 +1037,20 @@ fn smoke_fat_io_umount_writes_fsinfo() -> TestResult {
         _ => false,
     };
     let before = fsinfo(&dev);
+    // The write cleared FAT[1]'s clean-shutdown bit on disk
+    // (#3687): a hard poweroff here leaves a dirty volume.
+    let dirty_state = fat_entry(&dev, &g, 0, 1);
     let unmounted = registry.unmount(&handle, at).is_ok();
     let after = fsinfo(&dev);
+    // The unmount sync set it again, on both FAT copies.
+    let clean_state = fat_entry(&dev, &g, 0, 1);
+    let clean_mirror = fat_entry(&dev, &g, 1, 1);
+    if dirty_state & (1 << 27) != 0 {
+        return TestResult::Fail("write did not clear the FAT clean-shutdown bit");
+    }
+    if clean_state & (1 << 27) == 0 || clean_mirror & (1 << 27) == 0 {
+        return TestResult::Fail("unmount sync did not set the FAT clean-shutdown bit");
+    }
     if !written || !unmounted {
         return TestResult::Fail("create, write or unmount failed");
     }

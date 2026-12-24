@@ -172,7 +172,9 @@ fn run(gt: &mut GuCGt<Window, Arena>, w: &Window, fence: &CompletionFence, start
         if enable {
             assert!(!fence.is_submit_ready(), "enqueue fabricated firmware ACK");
         }
-        if fence.result().is_some() {
+        // The fence signals at the breadcrumb; disable, deregistration and
+        // the retire invalidation follow it.
+        if fence.result().is_some() && gt.contexts_retired() {
             break;
         }
     }
@@ -931,7 +933,8 @@ fn smoke_i915_context_freq_hint_obeys_global_slpc_and_mixed_async_reservations()
         );
         service_contexts(&w, &mut registered, true);
         assert_eq!(gt.slpc_status(), Some(state));
-        if fence.result().is_some() {
+        // The fence signals at the breadcrumb; retirement follows it.
+        if fence.result().is_some() && gt.contexts_retired() {
             break;
         }
     }

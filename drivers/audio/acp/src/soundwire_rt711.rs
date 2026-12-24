@@ -40,20 +40,19 @@
 //!   `rt711_interrupt_callback` → `mod_delayed_work(..., 250 ms)`
 //!   → `rt711_jack_detect_handler`); where no interrupt can
 //!   arrive, the consumer polls `jack_detect` directly.
-//!   Button detection (`rt711_button_detect`, IRQ flag
-//!   tables 0x80/0x81) needs an ALSA jack reporting consumer and is
-//!   not implemented.
-//! - DAC DC-offset calibration is implemented as
-//!   [`rt711_calibration`] (FSM control, vendor-calibration NID
-//!   0x58 trigger + poll, depop mode), but it is not part of
-//!   attach-time init: in Linux it runs at the end of `io_init`,
-//!   synchronously on the first init and as deferred work
-//!   (`calibration_work`) otherwise, and NARF has no deferred-work
-//!   queue yet, so no in-tree caller runs it — the ACP binding
-//!   runs it as deferred work once that exists.
-//! - `clock_config` is a pure mapping (`rt711_clock_config`); wiring
-//!   it into stream setup needs the manager's current data rate and
-//!   is a follow-up.
+//!   Headset button detection ([`button_detect`],
+//!   `rt711_button_detect`, IRQ flag tables 0x80/0x81) runs from
+//!   the same deferred handler when a headset is present, with
+//!   the 200 ms button re-check ([`button_check`],
+//!   `rt711_btn_check_handler`); the ACP binding reports both to
+//!   the card's ALSA jack controls.
+//! - DAC DC-offset calibration ([`rt711_calibration`]: FSM
+//!   control, vendor-calibration NID 0x58 trigger + poll, depop
+//!   mode) runs in the ACP binding right after `io_init`, the
+//!   Linux first-init path; there is no resume re-init, so no
+//!   deferred `calibration_work` equivalent is needed.
+//! - `clock_config` (`rt711_clock_config`) is wired into stream
+//!   prepare with the binding-reported manager data rate.
 
 use crate::soundwire::{Bus, SdwError, Transport};
 use narf_time::Deadline;
@@ -112,6 +111,22 @@ const VREFOUT_CTL: u8 = 0x6b;
 const FSM_CTL: u8 = 0x6f;
 /// Vendor index: TX/RX mux control (`RT711_TX_RX_MUX_CTL`).
 const TX_RX_MUX_CTL: u8 = 0x91;
+/// Vendor index: IRQ flag table 1 (`RT711_IRQ_FLAG_TABLE1`), the
+/// first headset-button flag word `rt711_button_detect` reads.
+const IRQ_FLAG_TABLE1: u8 = 0x80;
+/// Vendor index: IRQ flag table 2 (`RT711_IRQ_FLAG_TABLE2`), the
+/// second headset-button flag word.
+const IRQ_FLAG_TABLE2: u8 = 0x81;
+
+/// ALSA jack button bits (Linux `include/sound/jack.h`
+/// `SND_JACK_BTN_0..3`), the mask [`button_detect`] returns and
+/// `snd_soc_jack_report` carries beside the jack type.
+pub const JACK_BTN_0: u32 = 0x4000;
+pub const JACK_BTN_1: u32 = 0x2000;
+pub const JACK_BTN_2: u32 = 0x1000;
+pub const JACK_BTN_3: u32 = 0x0800;
+/// Every button bit [`button_detect`] can report.
+pub const JACK_BTN_MASK: u32 = JACK_BTN_0 | JACK_BTN_1 | JACK_BTN_2 | JACK_BTN_3;
 
 /// HDA data-register bytes of a verb/index response
 /// (`RT711_READ_HDA_3..0`): the codec places the 32-bit response
@@ -598,6 +613,59 @@ pub fn jack_detect<T: Transport>(
     Ok(state.unwrap_or(JackState::Out))
 }
 
+/// Decode the two IRQ flag tables into ALSA jack button bits,
+/// exactly `rt711_button_detect`'s masks and switch tables: table
+/// 1 is masked `0x0381`, table 2 `0xff00`, and only the exact
+/// single-flag values Linux lists map to a button — a combined or
+/// unlisted flag word reports no button from that table.
+pub fn decode_button_flags(table1: u32, table2: u32) -> u32 {
+    let mut btn = 0;
+    match table1 & 0x0381 {
+        0x0200 | 0x0100 | 0x0080 => btn |= JACK_BTN_0,
+        0x0001 => btn |= JACK_BTN_3,
+        _ => {}
+    }
+    match table2 & 0xff00 {
+        0x8000 | 0x4000 | 0x2000 => btn |= JACK_BTN_1,
+        0x1000 | 0x0800 | 0x0400 => btn |= JACK_BTN_2,
+        0x0200 | 0x0100 => btn |= JACK_BTN_3,
+        _ => {}
+    }
+    btn
+}
+
+/// Headset button detection (`rt711_button_detect`): read IRQ
+/// flag tables 0x80/0x81 behind the vendor node and decode them
+/// to a [`JACK_BTN_MASK`] subset. Linux returns the buttons
+/// decoded so far (none) on a read error; here the error
+/// propagates so the consumer reports nothing rather than a
+/// phantom release, matching [`jack_detect`].
+pub fn button_detect<T: Transport>(bus: &Bus<T>, dev: u8) -> Result<u32, SdwError> {
+    let table1 = index_read(bus, dev, VENDOR_REG, IRQ_FLAG_TABLE1)?;
+    let table2 = index_read(bus, dev, VENDOR_REG, IRQ_FLAG_TABLE2)?;
+    Ok(decode_button_flags(table1, table2))
+}
+
+/// The 200 ms button re-check (`rt711_btn_check_handler`'s codec
+/// half): re-run [`button_detect`], then read the combo-jack
+/// comparator — when `COMBO_JACK_AUTO_CTL2`'s high nibble reads
+/// `0xf0` the button is considered released and the result is
+/// forced to no buttons. The caller owns the pin-sense/jack-type
+/// half of the Linux handler (it only re-checks while a headset
+/// is present) and re-arms while buttons remain.
+pub fn button_check<T: Transport>(bus: &Bus<T>, dev: u8) -> Result<u32, SdwError> {
+    let btn = button_detect(bus, dev)?;
+    let auto = index_read(bus, dev, VENDOR_REG, COMBO_JACK_AUTO_CTL2)?;
+    if auto & 0xf0 == 0xf0 {
+        return Ok(0);
+    }
+    Ok(btn)
+}
+
+/// Linux's button re-check deferral (`jack_btn_check_work`,
+/// `msecs_to_jiffies(200)` in both jack handlers).
+pub const BUTTON_CHECK_DEFER_MS: u64 = 200;
+
 /// Deferred jack detection after an SDW impl-def interrupt (Linux
 /// `rt711_interrupt_callback` in `rt711-sdw.c`: `control_port &
 /// 0x4` → `mod_delayed_work(..., &jack_detect_work,
@@ -725,8 +793,9 @@ pub fn clock_value(dr_freq_hz: u32) -> Result<u8, SdwError> {
 }
 
 /// Program the bus-clock select registers for `dr_freq_hz`
-/// (`rt711_clock_config`). Wiring this into stream setup needs the
-/// manager's current data rate, so no in-tree caller uses it yet.
+/// (`rt711_clock_config`). Called from `SdwPcm::prepare` (#1606)
+/// with the binding-reported manager data rate
+/// (`StreamConfig::dr_freq_hz`) before the port prepare.
 pub fn clock_config<T: Transport>(bus: &Bus<T>, dev: u8, dr_freq_hz: u32) -> Result<(), SdwError> {
     let value = clock_value(dr_freq_hz)?;
     bus.write_reg(dev, 0xe0, value)?;
@@ -1615,4 +1684,114 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("audio/soundwire-rt711", clock_config_mapping);
+
+    fn button_detect_decode_and_framing() -> TestResult {
+        // Every row of `rt711_button_detect`'s two switch tables,
+        // plus the masks: bits outside 0x0381 / 0xff00 are dropped,
+        // combined or unlisted flag words report no button.
+        let cases: &[(u32, u32, u32)] = &[
+            (0x0200, 0, JACK_BTN_0),
+            (0x0100, 0, JACK_BTN_0),
+            (0x0080, 0, JACK_BTN_0),
+            (0x0001, 0, JACK_BTN_3),
+            (0, 0x8000, JACK_BTN_1),
+            (0, 0x4000, JACK_BTN_1),
+            (0, 0x2000, JACK_BTN_1),
+            (0, 0x1000, JACK_BTN_2),
+            (0, 0x0800, JACK_BTN_2),
+            (0, 0x0400, JACK_BTN_2),
+            (0, 0x0200, JACK_BTN_3),
+            (0, 0x0100, JACK_BTN_3),
+            (0x0080, 0x8000, JACK_BTN_0 | JACK_BTN_1),
+            (0xffff_ffff, 0xffff_ffff, 0),
+            (0x0300, 0xc000, 0),
+            (0, 0, 0),
+        ];
+        for &(table1, table2, want) in cases {
+            if decode_button_flags(table1, table2) != want {
+                return TestResult::Fail("button flag decode mismatch");
+            }
+        }
+        // Framing: index reads of 0x80 then 0x81 behind NID 0x20.
+        let bus = Bus::new(FakeTransport::new());
+        bus.transport()
+            .index_values
+            .lock()
+            .insert((VENDOR_REG, IRQ_FLAG_TABLE1), 0x0080);
+        bus.transport()
+            .index_values
+            .lock()
+            .insert((VENDOR_REG, IRQ_FLAG_TABLE2), 0x0400);
+        if button_detect(&bus, 1) != Ok(JACK_BTN_0 | JACK_BTN_2) {
+            return TestResult::Fail("button_detect result mismatch");
+        }
+        // Button re-check: combo-jack comparator high nibble 0xf0
+        // forces release even while the flag tables still read a
+        // button; clear of it, the button stands.
+        bus.transport()
+            .index_values
+            .lock()
+            .insert((VENDOR_REG, COMBO_JACK_AUTO_CTL2), 0xf0);
+        if button_check(&bus, 1) != Ok(0) {
+            return TestResult::Fail("button_check comparator must force release");
+        }
+        bus.transport()
+            .index_values
+            .lock()
+            .insert((VENDOR_REG, COMBO_JACK_AUTO_CTL2), 0x00);
+        if button_check(&bus, 1) != Ok(JACK_BTN_0 | JACK_BTN_2) {
+            return TestResult::Fail("button_check result mismatch");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("audio/soundwire-rt711", button_detect_decode_and_framing);
+}
+
+// ── Headset button press classification (#1606) ──────────────────
+
+/// What a headset button press means to the jack consumer that
+/// `rt711_button_detect` feeds: contact bounce is dropped, a
+/// short press is the play/pause key, a long press is the
+/// voice-assistant / next-track key (Linux headset-button
+/// reporting splits on press duration the same way).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ButtonPress {
+    /// Under the debounce floor: not a press.
+    Bounce,
+    Short,
+    Long,
+}
+
+/// Debounce floor and long-press threshold, milliseconds.
+pub const BUTTON_DEBOUNCE_MS: u64 = 50;
+pub const BUTTON_LONG_PRESS_MS: u64 = 500;
+
+pub fn classify_button_press(duration_ms: u64) -> ButtonPress {
+    if duration_ms < BUTTON_DEBOUNCE_MS {
+        ButtonPress::Bounce
+    } else if duration_ms < BUTTON_LONG_PRESS_MS {
+        ButtonPress::Short
+    } else {
+        ButtonPress::Long
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod rt711_button_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    fn smoke_rt711_button_classification() -> TestResult {
+        if classify_button_press(10) != ButtonPress::Bounce
+            || classify_button_press(50) != ButtonPress::Short
+            || classify_button_press(499) != ButtonPress::Short
+            || classify_button_press(500) != ButtonPress::Long
+            || classify_button_press(5_000) != ButtonPress::Long
+        {
+            return TestResult::Fail("rt711 button classification drift");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("audio/soundwire-rt711", smoke_rt711_button_classification);
 }

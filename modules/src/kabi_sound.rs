@@ -43,7 +43,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_drivers_sound::format::{ChannelCount, HwParams, SampleFormat, SampleRate};
-use narf_drivers_sound::hardware::{PcmCapabilities, PcmDevice, PcmHardware};
+use narf_drivers_sound::hardware::{ControlWire, PcmCapabilities, PcmDevice, PcmHardware};
 use narf_drivers_sound::mixer::{ControlId, ControlKind, ControlValue};
 use narf_drivers_sound::{CardInfo, SoundError};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -129,9 +129,10 @@ fn channels_of(count: u32) -> Option<ChannelCount> {
     })
 }
 
-/// Mixer kind by code, in `ControlKind` declaration order (the ABI
-/// file's table). A kind added to the facade without a code here is
-/// simply not registrable from a module yet.
+/// Mixer kind by code (the ABI file's append-only table: existing
+/// codes never move when a kind is added mid-enum). A kind added to
+/// the facade without a code here is simply not registrable from a
+/// module yet.
 fn kind_of(code: u32) -> Option<ControlKind> {
     Some(match code {
         0 => ControlKind::MasterVolume,
@@ -151,6 +152,7 @@ fn kind_of(code: u32) -> Option<ControlKind> {
         14 => ControlKind::Iec958Default,
         15 => ControlKind::Iec958Switch,
         16 => ControlKind::ChannelMap,
+        17 => ControlKind::JackButton,
         _ => return None,
     })
 }
@@ -174,6 +176,7 @@ fn kind_code(kind: ControlKind) -> u32 {
         ControlKind::Iec958Default => 14,
         ControlKind::Iec958Switch => 15,
         ControlKind::ChannelMap => 16,
+        ControlKind::JackButton => 17,
     }
 }
 
@@ -320,6 +323,12 @@ struct ModuleCard {
     capture_default: HwParams,
     noninterleaved: bool,
     controls: Vec<ControlId>,
+    /// Per-PCM-device static halves from the registration's
+    /// trailing section: (capture, device, caps, name).
+    pcm_devices: Vec<(bool, u32, PcmCapabilities, Option<String>)>,
+    /// Per-control ALSA id placements from the registration's
+    /// second trailing section: (control index, wire).
+    control_wires: Vec<(u32, ControlWire)>,
     long_name: Option<String>,
     mixer_name: Option<String>,
     components: Option<String>,
@@ -372,8 +381,42 @@ impl PcmDevice for ModuleCard {
         }
     }
 
+    fn device_capabilities(&self, capture: bool, device: u32) -> PcmCapabilities {
+        self.pcm_devices
+            .iter()
+            .find(|(c, d, _, _)| *c == capture && *d == device)
+            .map_or_else(
+                || self.capabilities(capture),
+                |(_, _, caps, _)| caps.clone(),
+            )
+    }
+
+    fn pcm_devices(&self, capture: bool) -> Option<Vec<u32>> {
+        let devices: Vec<u32> = self
+            .pcm_devices
+            .iter()
+            .filter(|(c, _, _, _)| *c == capture)
+            .map(|(_, d, _, _)| *d)
+            .collect();
+        (!devices.is_empty()).then_some(devices)
+    }
+
+    fn pcm_name(&self, capture: bool, device: u32) -> Option<String> {
+        self.pcm_devices
+            .iter()
+            .find(|(c, d, _, _)| *c == capture && *d == device)
+            .and_then(|(_, _, _, name)| name.clone())
+    }
+
     fn controls(&self) -> Vec<ControlId> {
         self.controls.clone()
+    }
+
+    fn control_wire(&self, id: ControlId) -> Option<ControlWire> {
+        self.control_wires
+            .iter()
+            .find(|(index, _)| *index == id.index)
+            .map(|(_, wire)| wire.clone())
     }
 
     fn long_name(&self) -> Option<String> {
@@ -471,6 +514,8 @@ impl ModuleCard {
                     capture_default: self.capture_default,
                     noninterleaved: self.noninterleaved,
                     controls: Vec::new(),
+                    control_wires: Vec::new(),
+                    pcm_devices: Vec::new(),
                     long_name: None,
                     mixer_name: None,
                     components: None,
@@ -709,6 +754,65 @@ pub(crate) fn card_register(
         }
         controls.push(id);
     }
+    let mut pcm_devices = Vec::new();
+    for device in &info.pcm_devices {
+        if device.capture > 1 {
+            return Err(EINVAL);
+        }
+        let capture = device.capture != 0;
+        // ALSA PCM numbering bounds the facade enforces at
+        // registration (playback < 16, capture < 14).
+        if device.device >= if capture { 14 } else { 16 } {
+            return Err(EINVAL);
+        }
+        if pcm_devices
+            .iter()
+            .any(|(c, d, _, _)| *c == capture && *d == device.device)
+        {
+            return Err(EINVAL);
+        }
+        let name_len = device
+            .name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(device.name.len());
+        let name = core::str::from_utf8(&device.name[..name_len]).map_err(|_| EINVAL)?;
+        pcm_devices.push((
+            capture,
+            device.device,
+            caps_of(&device.caps).ok_or(EINVAL)?,
+            (!name.is_empty()).then(|| String::from(name)),
+        ));
+    }
+    let mut control_wires = Vec::new();
+    for wire in &info.control_wires {
+        // The placement must name a registered control, sit
+        // inside ALSA's device/index space, and be the only
+        // placement for that control.
+        if !controls.iter().any(|c| c.index == wire.control_index)
+            || wire.device >= 16
+            || wire.index >= 16
+            || control_wires
+                .iter()
+                .any(|(index, _)| *index == wire.control_index)
+        {
+            return Err(EINVAL);
+        }
+        let name_len = wire
+            .name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(wire.name.len());
+        let name = core::str::from_utf8(&wire.name[..name_len]).map_err(|_| EINVAL)?;
+        control_wires.push((
+            wire.control_index,
+            ControlWire {
+                device: wire.device,
+                index: wire.index,
+                name: (!name.is_empty()).then(|| String::from(name)),
+            },
+        ));
+    }
     // `dev == 0` is a virtual card with no bus function (Linux's
     // platform device: snd-dummy), owned by the module execution
     // context itself. It needs no device context, and the owner's
@@ -732,6 +836,8 @@ pub(crate) fn card_register(
         capture_default,
         noninterleaved: info.noninterleaved,
         controls,
+        pcm_devices,
+        control_wires,
         long_name: (!info.long_name.is_empty()).then_some(info.long_name),
         mixer_name: (!info.mixer_name.is_empty()).then_some(info.mixer_name),
         components: (!info.components.is_empty()).then_some(info.components),
@@ -986,6 +1092,22 @@ fn smoke_kabi_sound_card_through_channel() -> TestResult {
         capture_default: default,
         noninterleaved: false,
         controls: alloc::vec![snd_abi::CSndControl { index: 0, kind: 0 }],
+        control_wires: alloc::vec![snd_abi::CSndControlWire {
+            control_index: 0,
+            device: 3,
+            index: 1,
+            name: {
+                let mut name = [0u8; 44];
+                name[..18].copy_from_slice(b"HDMI/DP,pcm=3 Jack");
+                name
+            },
+        }],
+        pcm_devices: alloc::vec![snd_abi::CSndPcmDevice {
+            capture: 0,
+            device: 3,
+            caps,
+            name: *b"HDMI 0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+        }],
     };
     let encoded = snd_abi::encode_card(&info);
     let Ok((card, generation)) =
@@ -998,7 +1120,7 @@ fn smoke_kabi_sound_card_through_channel() -> TestResult {
         index: 0,
         kind: ControlKind::MasterVolume,
     };
-    let mut stream = narf_drivers_sound::open_playback(card, 0).ok();
+    let mut stream = narf_drivers_sound::open_playback(card, 3).ok();
     let stream_ok = stream.as_mut().is_some_and(|s| {
         s.hw_params(HwParams {
             format: SampleFormat::S16LE,
@@ -1039,6 +1161,26 @@ fn smoke_kabi_sound_card_through_channel() -> TestResult {
         }),
         stream_ok,
         mixer_ok,
+        // Per-PCM wire: playback numbering is the module's [3],
+        // capture keeps 0..count, device caps resolve.
+        narf_drivers_sound::list_cards()
+            .iter()
+            .find(|c| c.index == card)
+            .is_some_and(|c| {
+                narf_drivers_sound::pcm_devices(c, false) == alloc::vec![3]
+                    && narf_drivers_sound::pcm_devices(c, true) == alloc::vec![0]
+            }),
+        narf_drivers_sound::pcm_device_capabilities(card, 3, false)
+            .is_ok_and(|c| c.formats == alloc::vec![SampleFormat::S16LE]),
+        // Control-wire placement: master sits at device 3,
+        // index 1, under the module's element name.
+        narf_drivers_sound::mixer(card).is_ok_and(|m| {
+            m.control_wire(master).is_some_and(|wire| {
+                wire.device == 3
+                    && wire.index == 1
+                    && wire.name.as_deref() == Some("HDMI/DP,pcm=3 Jack")
+            })
+        }),
         control_changed(
             OWNER,
             TOKEN,
@@ -1062,7 +1204,7 @@ fn smoke_kabi_sound_card_through_channel() -> TestResult {
         stream
             .as_mut()
             .is_some_and(|s| s.write(&[0u8; 4]) == Err(SoundError::BadState)),
-        narf_drivers_sound::open_playback(card, 0).is_err(),
+        narf_drivers_sound::open_playback(card, 3).is_err(),
     ];
     drop(stream);
     // Re-registration of the same function is a new generation;
@@ -1090,7 +1232,7 @@ fn smoke_kabi_sound_card_through_channel() -> TestResult {
     // the owner's unload sweep withdraws it.
     let virtual_ok = match card_register(OWNER, 0, &encoded, abi::CTL_ABI_VERSION, card_ops, 7) {
         Ok((vcard, vgeneration)) => {
-            let answers = narf_drivers_sound::open_playback(vcard, 0).is_ok_and(|mut s| {
+            let answers = narf_drivers_sound::open_playback(vcard, 3).is_ok_and(|mut s| {
                 s.hw_params(HwParams {
                     format: SampleFormat::S16LE,
                     rate: SampleRate::R48000,
@@ -1129,3 +1271,139 @@ fn smoke_kabi_sound_card_through_channel() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/kabi", smoke_kabi_sound_card_through_channel);
+
+/// Module sound-card unregister gate: a stale generation never unregisters
+/// its successor, a retiring card reports that state, open streams defer
+/// unregistration until they close, and a card with no PCM devices was
+/// never a real card to unregister.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SndModuleCardGateInput {
+    /// generation current.
+    pub generation_current: bool,
+    /// retiring.
+    pub retiring: bool,
+    /// pcm devices.
+    pub pcm_devices: u32,
+    /// open streams.
+    pub open_streams: u32,
+}
+
+/// Outcome of the module card unregister gate core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SndModuleCardGateDecision {
+    /// UnregisterReady.
+    UnregisterReady,
+    /// AlreadyRetiring.
+    AlreadyRetiring,
+    /// DeferOpenStreams.
+    DeferOpenStreams,
+    /// RefuseStale.
+    RefuseStale,
+    /// RefuseNoPcm.
+    RefuseNoPcm,
+}
+
+/// Decide the snd module card gate outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_snd_module_card_gate(input: SndModuleCardGateInput) -> SndModuleCardGateDecision {
+    if !input.generation_current {
+        return SndModuleCardGateDecision::RefuseStale;
+    }
+    if input.retiring {
+        return SndModuleCardGateDecision::AlreadyRetiring;
+    }
+    if input.pcm_devices == 0 {
+        return SndModuleCardGateDecision::RefuseNoPcm;
+    }
+    if input.open_streams > 0 {
+        return SndModuleCardGateDecision::DeferOpenStreams;
+    }
+    SndModuleCardGateDecision::UnregisterReady
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn snd_module_card_gate_decision_code(decision: SndModuleCardGateDecision) -> u32 {
+    match decision {
+        SndModuleCardGateDecision::UnregisterReady => 0,
+        SndModuleCardGateDecision::AlreadyRetiring => 1,
+        SndModuleCardGateDecision::DeferOpenStreams => 2,
+        SndModuleCardGateDecision::RefuseStale => 3,
+        SndModuleCardGateDecision::RefuseNoPcm => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn snd_module_card_gate_is_refusal(decision: SndModuleCardGateDecision) -> bool {
+    matches!(
+        decision,
+        SndModuleCardGateDecision::RefuseStale | SndModuleCardGateDecision::RefuseNoPcm
+    )
+}
+
+#[cfg(feature = "kernel-test")]
+mod snd_module_card_gate_wave3700_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_snd_module_card_gate_wave3700() -> TestResult {
+        if decide_snd_module_card_gate(SndModuleCardGateInput {
+            generation_current: false,
+            retiring: false,
+            pcm_devices: 1,
+            open_streams: 0,
+        }) != SndModuleCardGateDecision::RefuseStale
+        {
+            return TestResult::Fail("snd-module-card-gate decision wrong");
+        }
+        if decide_snd_module_card_gate(SndModuleCardGateInput {
+            generation_current: true,
+            retiring: true,
+            pcm_devices: 1,
+            open_streams: 0,
+        }) != SndModuleCardGateDecision::AlreadyRetiring
+        {
+            return TestResult::Fail("snd-module-card-gate decision wrong");
+        }
+        if decide_snd_module_card_gate(SndModuleCardGateInput {
+            generation_current: true,
+            retiring: false,
+            pcm_devices: 0,
+            open_streams: 0,
+        }) != SndModuleCardGateDecision::RefuseNoPcm
+        {
+            return TestResult::Fail("snd-module-card-gate decision wrong");
+        }
+        if decide_snd_module_card_gate(SndModuleCardGateInput {
+            generation_current: true,
+            retiring: false,
+            pcm_devices: 2,
+            open_streams: 1,
+        }) != SndModuleCardGateDecision::DeferOpenStreams
+        {
+            return TestResult::Fail("snd-module-card-gate decision wrong");
+        }
+        if decide_snd_module_card_gate(SndModuleCardGateInput {
+            generation_current: true,
+            retiring: false,
+            pcm_devices: 2,
+            open_streams: 0,
+        }) != SndModuleCardGateDecision::UnregisterReady
+        {
+            return TestResult::Fail("snd-module-card-gate decision wrong");
+        }
+        if snd_module_card_gate_decision_code(SndModuleCardGateDecision::UnregisterReady) != 0 {
+            return TestResult::Fail("snd-module-card-gate decision code wrong");
+        }
+        if !snd_module_card_gate_is_refusal(SndModuleCardGateDecision::RefuseStale) {
+            return TestResult::Fail("snd-module-card-gate refusal class wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("modules/src", smoke_snd_module_card_gate_wave3700);
+}

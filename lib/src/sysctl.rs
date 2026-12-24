@@ -45,6 +45,8 @@ pub mod core {
     pub const DEFAULT_QDISC_PFIFO: u32 = 1;
     pub const DEFAULT_QDISC_FQ_CODEL: u32 = 4;
     pub const DEFAULT_QDISC_FQ: u32 = 5;
+    pub const DEFAULT_QDISC_PFIFO_HEAD_DROP: u32 = 6;
+    pub const DEFAULT_QDISC_BFIFO: u32 = 7;
 
     /// The registered name of the stored default qdisc.
     pub fn default_qdisc_name() -> &'static str {
@@ -52,6 +54,8 @@ pub mod core {
             DEFAULT_QDISC_PFIFO => "pfifo",
             DEFAULT_QDISC_FQ_CODEL => "fq_codel",
             DEFAULT_QDISC_FQ => "fq",
+            DEFAULT_QDISC_PFIFO_HEAD_DROP => "pfifo_head_drop",
+            DEFAULT_QDISC_BFIFO => "bfifo",
             _ => "pfifo_fast",
         }
     }
@@ -66,6 +70,8 @@ pub mod core {
             "pfifo" => DEFAULT_QDISC_PFIFO,
             "fq_codel" => DEFAULT_QDISC_FQ_CODEL,
             "fq" => DEFAULT_QDISC_FQ,
+            "pfifo_head_drop" => DEFAULT_QDISC_PFIFO_HEAD_DROP,
+            "bfifo" => DEFAULT_QDISC_BFIFO,
             _ => return false,
         };
         DEFAULT_QDISC.store(code, Ordering::Relaxed);
@@ -186,6 +192,22 @@ pub mod ipv4 {
     #[inline]
     pub fn clamp_backlog(backlog: usize) -> usize {
         backlog.min(SOMAXCONN.load(Ordering::Relaxed) as usize)
+    }
+
+    /// `net.ipv4.tcp_max_syn_backlog`: the most SYN-RECEIVED (half-open)
+    /// children one listener may hold at once (Linux
+    /// `tcp_synq_overflow` against `sysctl_tcp_max_syn_backlog`). The
+    /// procfs default already advertised 256; that stays the default
+    /// rather than Linux's memory-derived value. Enforced by
+    /// `net::tcp::core`'s passive open, which drops a SYN past the bound
+    /// (no SYN cookies yet — the peer's SYN retransmit is the retry).
+    pub static TCP_MAX_SYN_BACKLOG: AtomicU32 = AtomicU32::new(256);
+
+    /// The per-listener SYN-RECEIVED bound. Floored at 1 so a written 0
+    /// cannot brick every listener on the host.
+    #[inline]
+    pub fn tcp_max_syn_backlog() -> usize {
+        (TCP_MAX_SYN_BACKLOG.load(Ordering::Relaxed) as usize).max(1)
     }
 
     /// `net.ipv4.tcp_window_scaling`. Linux default 1.
@@ -410,6 +432,7 @@ pub mod ipv4 {
         IP_FORWARD_DEFAULT.store(0, Ordering::Relaxed);
         IP_DEFAULT_TTL.store(64, Ordering::Relaxed);
         SOMAXCONN.store(128, Ordering::Relaxed);
+        TCP_MAX_SYN_BACKLOG.store(256, Ordering::Relaxed);
         TCP_WINDOW_SCALING.store(1, Ordering::Relaxed);
         TCP_TIMESTAMPS.store(1, Ordering::Relaxed);
         TCP_SACK.store(1, Ordering::Relaxed);
@@ -451,9 +474,10 @@ pub mod ipv6 {
         AddrGenMode,
         HopLimit,
         Mtu,
+        Forwarding,
     }
 
-    const KEYS: usize = 7;
+    const KEYS: usize = 8;
 
     impl Key {
         /// Every key, in procfs order.
@@ -465,6 +489,7 @@ pub mod ipv6 {
             Key::AddrGenMode,
             Key::HopLimit,
             Key::Mtu,
+            Key::Forwarding,
         ];
 
         /// The file name under `conf/<dev>/`.
@@ -477,18 +502,21 @@ pub mod ipv6 {
                 Key::AddrGenMode => "addr_gen_mode",
                 Key::HopLimit => "hop_limit",
                 Key::Mtu => "mtu",
+                Key::Forwarding => "forwarding",
             }
         }
 
         /// The values a write may set (the key's `proc_handler` bounds):
         /// `addrconf_sysctl_addr_gen_mode` takes 0..=3, `hop_limit` is
         /// `proc_dointvec_minmax` 1..=255, `addrconf_sysctl_mtu` starts at
-        /// IPV6_MIN_MTU, and the rest are `proc_dointvec`.
+        /// IPV6_MIN_MTU, `addrconf_sysctl_forwarding` is minmax 0..=1,
+        /// and the rest are `proc_dointvec`.
         pub fn bounds(self) -> (i32, i32) {
             match self {
                 Key::AddrGenMode => (0, 3),
                 Key::HopLimit => (1, 255),
                 Key::Mtu => (1280, 65535),
+                Key::Forwarding => (0, 1),
                 _ => (i32::MIN, i32::MAX),
             }
         }
@@ -501,7 +529,7 @@ pub mod ipv6 {
         const fn linux_default(self) -> i32 {
             match self {
                 Key::AcceptRa | Key::Autoconf => 1,
-                Key::UseTempaddr | Key::DisableIpv6 | Key::AddrGenMode => 0,
+                Key::UseTempaddr | Key::DisableIpv6 | Key::AddrGenMode | Key::Forwarding => 0,
                 Key::HopLimit => 64,
                 Key::Mtu => 1280,
             }
@@ -517,6 +545,7 @@ pub mod ipv6 {
             AtomicI32::new(Key::AddrGenMode.linux_default()),
             AtomicI32::new(Key::HopLimit.linux_default()),
             AtomicI32::new(Key::Mtu.linux_default()),
+            AtomicI32::new(Key::Forwarding.linux_default()),
         ]
     }
 
@@ -537,10 +566,12 @@ pub mod ipv6 {
     }
 
     /// Write `conf.all.<key>`. `disable_ipv6` reaches every device, as
-    /// `addrconf_disable_ipv6` writes it into each `inet6_dev`.
+    /// `addrconf_disable_ipv6` writes it into each `inet6_dev`;
+    /// `forwarding` likewise (`addrconf_sysctl_forwarding` writes
+    /// every device's `cnf.forwarding` and the default).
     pub fn set_all(key: Key, v: i32) {
         ALL[key.index()].store(v, Ordering::Relaxed);
-        if key == Key::DisableIpv6 {
+        if key == Key::DisableIpv6 || key == Key::Forwarding {
             DEFAULT[key.index()].store(v, Ordering::Relaxed);
             for d in DEV_CONF.lock().iter_mut() {
                 d.values[key.index()] = v;
@@ -608,9 +639,21 @@ pub mod ipv6 {
         DEV_CONF.lock().retain(|d| d.name != iface);
     }
 
+    /// `in6_dev->cnf.forwarding`: whether `iface` forwards IPv6
+    /// transit packets (#2034). The `ip6_forward` decision reads
+    /// this; route lookup + emission are the remaining lane.
+    pub fn device_forwarding(iface: &str) -> bool {
+        device(iface, Key::Forwarding) != 0
+    }
+
+    /// `conf.all.forwarding`: the global forwarding setting.
+    pub fn all_forwarding() -> bool {
+        all(Key::Forwarding) != 0
+    }
+
     /// `ipv6_accept_ra(idev)`: whether `iface` processes router
-    /// advertisements. NARF does not forward IPv6, so forwarding's
-    /// `accept_ra == 2` hybrid mode does not arise.
+    /// advertisements. Forwarding's `accept_ra == 2` hybrid mode
+    /// does not arise until the forwarding datapath lands.
     pub fn accept_ra(iface: &str) -> bool {
         device(iface, Key::AcceptRa) != 0
     }

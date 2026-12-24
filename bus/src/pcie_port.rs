@@ -15,7 +15,7 @@
 //! (root ports `8086:464d`/`51b0`/`51b1`, TB4 root ports
 //! `466e`/`462f`) AER and presence-detect events could not fire.
 //!
-//! This module is that wiring, scoped to the two services whose
+//! This module is that wiring, scoped to the services whose
 //! ISRs exist:
 //!
 //! - one MSI vector per port (Linux may allocate one per service;
@@ -27,14 +27,26 @@
 //!   `enable_root_error_reporting` (Linux `aer_enable_rootport`);
 //! - hot-plug: ports whose Slot Capabilities report
 //!   Hot-Plug Capable, Slot Control `HPIE | PDC` (Linux
-//!   `pciehp` enables presence-detect; attention-button / MRL /
-//!   power-fault enables stay off until `hotplug_isr` grows
-//!   handling for them — enabling a source the ISR only clears
-//!   would silently eat the event).
+//!   `pciehp` enables presence-detect plus, per slot caps,
+//!   attention-button / MRL / power-fault (#1847;
+//!   `hotplug::slot_control_enable`), which `hotplug_isr`
+//!   counts and, for a power fault, answers by cutting slot
+//!   power).
 //!
-//! Not wired, deliberately: PME and DPC port services (no ISR /
-//! recovery owner yet), INTx fallback for ports without MSI
-//! (declined, stays unbound as before), and threaded deferral of
+//! DPC (#1845): root/downstream ports with a DPC extended
+//! capability get `configure_dpc` (Fatal-only trigger, Linux
+//! `dpc_enable` default) and `dpc_isr` service on the shared
+//! vector (the DPC Capability Interrupt Message Number defaults
+//! to vector 0). Recovery routing (#1845): the ISR drives
+//! `do_recovery` over the source function with `reset_link` as
+//! the reset arm, and clears TRIGGERED even when no driver
+//! registered a callback, so a contained link comes back instead
+//! of sitting dead until reboot. Widening the subtree walk past
+//! the named source function is the remainder.
+//!
+//! Not wired, deliberately: PME port service (no platform wake
+//! route yet, #1851), INTx fallback for ports without MSI
+//! (declined when a service needs the vector), and threaded deferral of
 //! the hot-plug dispatch — `hotplug_isr` dispatches inline, as
 //! its existing contract specifies; Linux `pciehp` threads it.
 
@@ -60,11 +72,13 @@ pub struct PortServices {
     pub aer: bool,
     /// Native hot-plug presence-detect interrupt.
     pub hotplug: bool,
+    /// Downstream Port Containment trigger + interrupt (#1845).
+    pub dpc: bool,
 }
 
 impl PortServices {
     pub fn any(self) -> bool {
-        self.aer || self.hotplug
+        self.aer || self.hotplug || self.dpc
     }
 }
 
@@ -78,6 +92,7 @@ pub fn plan_services(
     port_type: u8,
     aer_cap_present: bool,
     slot_capabilities: Option<u32>,
+    dpc_cap_present: bool,
 ) -> PortServices {
     use crate::pci_cfg::port_type;
     let aer = port_type == port_type::ROOT_PORT && aer_cap_present;
@@ -85,12 +100,36 @@ pub fn plan_services(
         && slot_capabilities
             .map(|c| c & crate::hotplug::slot_cap::HOT_PLUG_CAPABLE != 0)
             .unwrap_or(false);
-    PortServices { aer, hotplug }
+    // DPC exists only on root and switch downstream ports
+    // (PCIe Base 6.0 section 7.9.14); Linux `dpc_probe` binds
+    // the same port types.
+    let dpc = matches!(port_type, port_type::ROOT_PORT | port_type::DOWNSTREAM) && dpc_cap_present;
+    PortServices { aer, hotplug, dpc }
 }
 
-/// Slot Control bits this driver sets: master hot-plug interrupt
-/// enable + presence-detect-changed enable (`PCI_EXP_SLTCTL_HPIE |
-/// PCI_EXP_SLTCTL_PDC`, Linux `include/uapi/linux/pci_regs.h`).
+/// Narrow the hardware plan to what firmware granted through the
+/// root's `_OSC` ([`crate::pci_osc`]), as Linux
+/// `get_port_device_capability` does with the host bridge's
+/// `native_*` flags:
+///
+/// - AER needs `native_aer` (the AER control bit);
+/// - hot-plug needs `native_pcie_hotplug` (the native hot-plug bit);
+/// - DPC needs `native_aer` too, on root and downstream ports alike,
+///   unless `pcie_ports=dpc-native` (reported here as the DPC bit).
+pub fn gate_services(planned: PortServices, control: u32) -> PortServices {
+    use crate::pci_osc::control as osc;
+    let aer = planned.aer && control & osc::AER != 0;
+    let hotplug = planned.hotplug && control & osc::NATIVE_HOTPLUG != 0;
+    let dpc = planned.dpc && control & (osc::AER | osc::DPC) != 0;
+    PortServices { aer, hotplug, dpc }
+}
+
+/// Slot Control bits this driver sets for a slot with no
+/// attention button, MRL sensor or power controller: master
+/// hot-plug interrupt enable + presence-detect-changed enable
+/// (`PCI_EXP_SLTCTL_HPIE | PCI_EXP_SLTCTL_PDC`). Slots with
+/// those sources get their enables too, via
+/// `hotplug::slot_control_enable` (#1847).
 pub const SLOT_CONTROL_ENABLE: u16 = crate::hotplug::slot_bits::HOT_PLUG_INTERRUPT_ENABLE
     | crate::hotplug::slot_bits::PRESENCE_DETECT_CHANGED;
 
@@ -100,20 +139,187 @@ pub const SLOT_CONTROL_ENABLE: u16 = crate::hotplug::slot_bits::HOT_PLUG_INTERRU
 #[derive(Copy, Clone, Debug)]
 pub struct WiredPort {
     pub addr: crate::BusAddr,
-    pub vector: u8,
+    /// The port's MSI vector; `None` when firmware kept every service
+    /// (`_OSC`) and the port is bound for link setup only.
+    pub vector: Option<u8>,
     pub services: PortServices,
+    /// ECAM config base + DPC cap offset when the DPC service is
+    /// wired, so `port_isr` can service `dpc_isr` per port.
+    pub dpc: Option<(u64, u16)>,
+    /// ECAM config base + PCIe cap offset + slot caps for
+    /// the resume slot rescan (#1847); `None` without
+    /// hot-plug service.
+    pub slot: Option<(u64, u8, crate::hotplug::SlotCaps)>,
+    /// Device id for the rescan insert policy.
+    pub device_id: crate::device::DeviceId,
 }
 
 static WIRED: IrqSafeSpinLock<Vec<WiredPort>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Ports that lost at least one service because the root's `_OSC`
+/// left it with firmware or `pcie_ports=compat` turned it off.
+pub static PORT_SERVICES_WITHHELD_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 
 /// Ports wired so far (diagnostic / fixture surface).
 pub fn wired_ports() -> Vec<WiredPort> {
     WIRED.lock().clone()
 }
 
+/// DPC recovery outcomes driven from `port_isr` (#1845), by result.
+pub static DPC_RECOVERY_RECOVERED_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+pub static DPC_RECOVERY_NO_DRIVER_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+pub static DPC_RECOVERY_FAILED_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Route one DPC event through `pcie_recovery::do_recovery` with
+/// the link-reset callback at `pcie_dpc::reset_link` (Linux
+/// `dpc_process_error` → `pcie_do_recovery` with `dpc_reset_link`).
+/// The subtree is the source function plus every other
+/// callback-registered function downstream of the port (#1845,
+/// `pcie_recovery::recovery_subtree`), as on the AER path. A
+/// DL-protocol event (`run_recovery == false`)
+/// leaves the link down: the device is gone, not contained.
+fn drive_dpc_recovery(
+    port: &WiredPort,
+    cfg_phys: u64,
+    dpc_off: u16,
+    event: crate::pcie_dpc::DpcEvent,
+) {
+    use crate::pcie_recovery::{
+        do_recovery, PciChannelState, PciErrSeverity, RecoveryOutcome, ResetResult,
+    };
+    use core::sync::atomic::Ordering;
+    if !event.run_recovery {
+        return;
+    }
+    let segment = match port.addr {
+        crate::BusAddr::Pcie(addr) => addr.segment,
+        crate::BusAddr::Mmio(_) => 0,
+    };
+    let devices = crate::devices();
+    let enumerated: Vec<crate::BusAddr> = devices.iter().map(|d| d.addr).collect();
+    let bus_range = devices
+        .iter()
+        .find(|d| d.addr == port.addr)
+        .and_then(|port_dev| {
+            crate::pci_cfg::read8(port_dev, 0x19).and_then(|secondary| {
+                crate::pci_cfg::read8(port_dev, 0x1a)
+                    .filter(|subordinate| secondary != 0 && secondary <= *subordinate)
+                    .map(|subordinate| (secondary, subordinate))
+            })
+        });
+    let subtree = crate::pcie_recovery::recovery_subtree(
+        crate::pcie_aer::source_id_to_addr(segment, event.source_id),
+        segment,
+        bus_range,
+        &enumerated,
+        &crate::pcie_recovery::registered_callback_addrs(),
+    );
+    let mut reset_done = false;
+    let outcome = do_recovery(
+        &subtree,
+        PciErrSeverity::Fatal,
+        PciChannelState::Frozen,
+        &mut || {
+            // SAFETY: cfg_phys/dpc_off captured at probe from the
+            // enumerated ECAM window and the validated cap walk.
+            unsafe {
+                crate::pcie_dpc::reset_link(cfg_phys, dpc_off);
+                // Secondary-bus wait (#1845): resume broadcast
+                // must not replay driver config accesses into a
+                // link still training. Bounded; expiry resumes
+                // anyway.
+                if let Some(off) = crate::hotplug::find_pcie_cap_offset(cfg_phys) {
+                    let downstream_cfg = subtree.first().and_then(|addr| {
+                        devices
+                            .iter()
+                            .find(|d| d.addr == *addr)
+                            .and_then(|d| match d.kind {
+                                crate::BusKind::Pcie { cfg_phys, .. } => Some(cfg_phys.raw()),
+                                _ => None,
+                            })
+                    });
+                    crate::pcie_dpc::wait_secondary_bus(cfg_phys, off, downstream_cfg);
+                }
+            };
+            reset_done = true;
+            ResetResult::Recovered
+        },
+    );
+    // `do_recovery` returns NoDriver before the reset arm when no
+    // driver registered a callback. The link is still contained:
+    // clear TRIGGERED anyway or it stays dead until reboot, which
+    // is the #1845 defect. Linux `dpc_reset_link` runs regardless
+    // of driver participation.
+    if !reset_done {
+        // SAFETY: as above.
+        unsafe { crate::pcie_dpc::reset_link(cfg_phys, dpc_off) };
+    }
+    // Re-arm DPC after recovery (#1845): reset_link clears
+    // TRIGGERED, but the trigger/interrupt enables must be
+    // re-asserted or the next containment is silent —
+    // Linux `dpc_process_error` re-enables via
+    // `dpc_enable` on the way out.
+    // SAFETY: cfg_phys/dpc_off captured at probe.
+    unsafe { crate::pcie_dpc::configure_dpc(cfg_phys, dpc_off) };
+    match outcome {
+        RecoveryOutcome::Recovered => {
+            DPC_RECOVERY_RECOVERED_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        RecoveryOutcome::NoDriver => {
+            DPC_RECOVERY_NO_DRIVER_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        RecoveryOutcome::ResetFailed | RecoveryOutcome::Disconnected => {
+            DPC_RECOVERY_FAILED_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+static HOTPLUG_WORKER_RUNNING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static HOTPLUG_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 fn port_isr(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
     crate::pcie_aer::aer_isr();
-    crate::hotplug::hotplug_isr();
+    // Threaded hot-plug dispatch (#1847, Linux pciehp
+    // threads it): coalesce pending events into one
+    // worker; the ISR only latches.
+    HOTPLUG_PENDING.store(true, core::sync::atomic::Ordering::Release);
+    if !HOTPLUG_WORKER_RUNNING.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        narf_scheduler::spawn(async move {
+            loop {
+                if !HOTPLUG_PENDING.swap(false, core::sync::atomic::Ordering::AcqRel) {
+                    HOTPLUG_WORKER_RUNNING.store(false, core::sync::atomic::Ordering::Release);
+                    // Re-check after clearing running flag.
+                    if HOTPLUG_PENDING.load(core::sync::atomic::Ordering::Acquire)
+                        && !HOTPLUG_WORKER_RUNNING.swap(true, core::sync::atomic::Ordering::AcqRel)
+                    {
+                        continue;
+                    }
+                    break;
+                }
+                crate::hotplug::hotplug_isr();
+            }
+        });
+    }
+    // DPC service (#1845): the shared vector carries every wired
+    // port, so poll each DPC-armed port; `dpc_isr` returns None
+    // (and touches nothing beyond the status read) when its port
+    // did not trigger. Snapshot the wired list first: recovery
+    // callbacks must not run under the WIRED lock.
+    let ports = WIRED.lock().clone();
+    for port in &ports {
+        if let Some((cfg_phys, dpc_off)) = port.dpc {
+            // SAFETY: cfg_phys/dpc_off captured at probe from the
+            // enumerated ECAM window and the validated cap walk.
+            if let Some(event) = unsafe { crate::pcie_dpc::dpc_isr(cfg_phys, dpc_off) } {
+                drive_dpc_recovery(port, cfg_phys, dpc_off, event);
+            }
+        }
+    }
     narf_interrupts::dispatch::IrqStatus::Handled
 }
 
@@ -140,27 +346,45 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
         // SAFETY: cap offset just validated by the walker.
         unsafe { crate::hotplug::read_slot_capabilities(cfg_phys, off) }
     });
-    let services = plan_services(port_type, aer_off.is_some(), slot_caps);
-    if !services.any() {
+    // SAFETY: as above.
+    let dpc_off = unsafe { crate::pcie_dpc::find_dpc_cap_offset(cfg_phys) };
+    let planned = plan_services(port_type, aer_off.is_some(), slot_caps, dpc_off.is_some());
+    if !planned.any() {
         return Err(ProbeError::NotForThisDriver);
     }
-
-    // MSI first: a port without an MSI capability is declined
-    // before any source is enabled (INTx fallback is remainder).
-    let mut msi =
-        crate::msi::enable_msi(&cap, &device, 1).map_err(|_| ProbeError::NotForThisDriver)?;
-    let vector = narf_interrupts::vector::alloc().map_err(|_| ProbeError::NoMemory)?;
-    narf_interrupts::dispatch::install_handler_named(vector, "pcieport", 0, port_isr);
-    // Linux `pcie_port_enable_irq_vec`: `pci_alloc_irq_vectors` with no
-    // affinity, so the interrupt core places the vector.
-    // SAFETY: probe owns this function's config space; handler is
-    // installed before delivery is enabled below.
-    let programmed = unsafe { crate::msi::activate_msi(&mut msi, vector, None) };
-    if programmed.is_err() {
-        let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
-        let _ = narf_interrupts::vector::free(vector);
-        return Err(ProbeError::BadDevice);
+    // `_OSC` (Linux `negotiate_os_control` → `get_port_device_capability`):
+    // only the services the root's firmware handed over. A port whose
+    // firmware kept them all still binds, so the link retrain, ASPM and
+    // LTR setup below keep running as before (Linux does those in the
+    // PCI core, independent of the port services); it just gets no
+    // vector.
+    let services = gate_services(planned, crate::pci_osc::native_control(device.addr));
+    if services != planned {
+        PORT_SERVICES_WITHHELD_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
+
+    // MSI first: a port with services but no MSI capability is
+    // declined before any source is enabled (INTx fallback is
+    // remainder).
+    let wired = if services.any() {
+        let mut msi =
+            crate::msi::enable_msi(&cap, &device, 1).map_err(|_| ProbeError::NotForThisDriver)?;
+        let vector = narf_interrupts::vector::alloc().map_err(|_| ProbeError::NoMemory)?;
+        narf_interrupts::dispatch::install_handler_named(vector, "pcieport", 0, port_isr);
+        // Linux `pcie_port_enable_irq_vec`: `pci_alloc_irq_vectors` with no
+        // affinity, so the interrupt core places the vector.
+        // SAFETY: probe owns this function's config space; handler is
+        // installed before delivery is enabled below.
+        let programmed = unsafe { crate::msi::activate_msi(&mut msi, vector, None) };
+        if programmed.is_err() {
+            let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
+            let _ = narf_interrupts::vector::free(vector);
+            return Err(ProbeError::BadDevice);
+        }
+        Some((msi, vector))
+    } else {
+        None
+    };
 
     // Clear stale latched status, then enable the sources, then
     // MSI delivery last — no event can fire into a half-wired port.
@@ -179,29 +403,186 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
             // SAFETY: PCIe cap offset validated above; ECAM window.
             unsafe {
                 let _ = crate::hotplug::read_and_clear_slot_status(cfg_phys, off);
-                crate::hotplug::enable_slot_irqs(cfg_phys, off, SLOT_CONTROL_ENABLE);
+                let enable = slot_caps
+                    .map(|caps| {
+                        crate::hotplug::slot_control_enable(&crate::hotplug::SlotCaps::decode(caps))
+                    })
+                    .unwrap_or(SLOT_CONTROL_ENABLE);
+                crate::hotplug::enable_slot_irqs(cfg_phys, off, enable);
             }
         }
     }
-    // SAFETY: sources enabled, handler installed, message programmed.
-    if unsafe { crate::msi::enable(&msi) }.is_err() {
-        let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
-        let _ = narf_interrupts::vector::free(vector);
-        return Err(ProbeError::BadDevice);
+    if services.dpc {
+        if let Some(off) = dpc_off {
+            // SAFETY: DPC cap offset validated above; ECAM window.
+            // Fatal-only trigger + interrupt enable (Linux
+            // `dpc_enable`); the Interrupt Message Number field
+            // defaults to vector 0, our shared vector.
+            unsafe { crate::pcie_dpc::configure_dpc(cfg_phys, off) };
+        }
     }
+    // Boot slot scan (#1847): an occupied slot firmware left
+    // unpowered gets power + Attach (rescan binds it) now that
+    // the slot interrupt is armed.
+    if services.hotplug {
+        if let (Some(off), Some(caps)) = (pcie_off, slot_caps) {
+            // SAFETY: PCIe cap offset validated above; ECAM window.
+            unsafe {
+                crate::hotplug::boot_scan_slot(
+                    cfg_phys,
+                    off,
+                    &crate::hotplug::SlotCaps::decode(caps),
+                    device.addr,
+                    device.id,
+                );
+            }
+        }
+    }
+    let vector = match wired {
+        Some((msi, vector)) => {
+            // SAFETY: sources enabled, handler installed, message programmed.
+            if unsafe { crate::msi::enable(&msi) }.is_err() {
+                let _ = narf_interrupts::remove_handler(vector, "pcieport", 0);
+                let _ = narf_interrupts::vector::free(vector);
+                return Err(ProbeError::BadDevice);
+            }
+            Some(vector)
+        }
+        None => None,
+    };
 
+    // Link downgrade detection + one retrain (#1846): record
+    // ports training below capability, then give the link a
+    // single retrain before any downstream driver binds — a
+    // marginal first training often recovers, and a second
+    // failure is a property of the link (`retrain_worthwhile`).
+    if let Some(down) = crate::pci_link::link_downgrade(&device) {
+        if down.any() {
+            crate::pci_link::LINK_DOWNGRADE_COUNT
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if crate::pci_link::retrain_worthwhile(down, 0) {
+                // Steer first (#1846): a speed-downgraded link
+                // whose Target Link Speed firmware left low
+                // retrains to the same downgrade. Program the
+                // maximum supported speed into LNKCTL2 so the
+                // one retrain below trains toward it. Width-only
+                // downgrades have no speed target to steer.
+                if down.speed {
+                    let _ = crate::pci_link::steer_to_max_speed(&device);
+                }
+                if let Some(off) = pcie_off {
+                    crate::pci_link::LINK_RETRAIN_COUNT
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    // ECAM is not identity-mapped; resolve the
+                    // mapped window as aer_isr does.
+                    let cfg_va = crate::ecam::va_for(narf_memory::PhysAddr::new(cfg_phys))
+                        .unwrap_or(cfg_phys);
+                    // SAFETY: cfg_va is the mapped ECAM window for
+                    // this port; `off` from the validated cap walk.
+                    let up = unsafe {
+                        crate::pcie_aer::retrain_link_live(
+                            cfg_va,
+                            u16::from(off),
+                            &mut || core::hint::spin_loop(),
+                            10_000,
+                        )
+                    };
+                    if up && crate::pci_link::link_downgrade(&device).is_some_and(|d| !d.any()) {
+                        crate::pci_link::LINK_RETRAIN_RECOVERED_COUNT
+                            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+    // Platform ASPM policy (#1849): program every link below this
+    // port from the policy in force, before downstream drivers
+    // bind — Linux `pcie_aspm_init_link_state` runs at device
+    // configuration for the same reason. `Default` (the boot
+    // policy) touches nothing. Only functions on the secondary
+    // bus are this port's links; deeper functions belong to the
+    // switch ports above them, whose own probes program them.
+    // Link power (#1848): then offer CLKREQ# + L1 substates to
+    // every link below this port. Both decisions gate on ASPM L1
+    // being programmed, so this touches nothing until the
+    // platform ASPM policy enables L1; the programmers existed
+    // with no probe-time caller, so clock power management and
+    // the L1 substates could never turn on.
+    if let Some((secondary, _)) = crate::pci::bridge_bus_range(&device) {
+        let endpoints: Vec<BusDevice> = crate::pci_cfg::subordinates(&device)
+            .into_iter()
+            .filter(|d| matches!(d.addr, crate::BusAddr::Pcie(a) if a.bus == secondary))
+            .collect();
+        // `_OSC`: a root whose negotiation failed keeps the ASPM
+        // configuration firmware left (Linux `no_aspm`), and LTR needs
+        // the root's LTR grant (Linux `native_ltr`).
+        if crate::pci_osc::aspm_allowed(device.addr) {
+            crate::pci_express::apply_aspm_policy_downstream(&cap, &device, &endpoints);
+            crate::pci_express::apply_link_power_downstream(&cap, &device, &endpoints);
+        }
+        // LTR (#1848): enable the mechanism on downstream
+        // endpoints preserving firmware latency words;
+        // program_ltr had no probe-time caller, so LTR
+        // never turned on.
+        if crate::pci_osc::native_control(device.addr) & crate::pci_osc::control::LTR != 0 {
+            crate::pci_express::enable_ltr_downstream(&cap, &endpoints);
+        }
+    }
     WIRED.lock().push(WiredPort {
         addr: device.addr,
         vector,
         services,
+        dpc: if services.dpc {
+            dpc_off.map(|off| (cfg_phys, off))
+        } else {
+            None
+        },
+        slot: if services.hotplug {
+            match (pcie_off, slot_caps) {
+                (Some(off), Some(caps)) => {
+                    Some((cfg_phys, off, crate::hotplug::SlotCaps::decode(caps)))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        },
+        device_id: device.id,
     });
     Ok(())
+}
+
+/// Resume slot rescan (#1847): re-run the boot slot scan
+/// on every wired hot-plug port — a card inserted while
+/// suspended (or powered off by firmware across S3) is
+/// powered and attached instead of waiting for a presence
+/// transition that already happened. Returns slots
+/// powered. The PM resume hook calls this; it is also
+/// safe to call from a periodic supervisor pass.
+pub fn rescan_wired_slots() -> usize {
+    let ports = WIRED.lock().clone();
+    let mut powered = 0;
+    for port in &ports {
+        if let Some((cfg_phys, off, caps)) = port.slot {
+            // SAFETY: cfg_phys/off/caps captured at probe
+            // from the enumerated ECAM window and cap walk.
+            if unsafe {
+                crate::hotplug::boot_scan_slot(cfg_phys, off, &caps, port.addr, port.device_id)
+            } {
+                powered += 1;
+            }
+        }
+    }
+    powered
 }
 
 /// Register the class match. Exact-match drivers still win by
 /// specificity; this is the `pcieport` backstop for root and
 /// downstream ports nobody else claims.
 pub fn register_pci_driver() {
+    // `pcie_ports=` applies on every platform, not only where ACPI
+    // negotiated `_OSC`.
+    crate::pci_osc::apply_cmdline_override();
     crate::driver_match::register(PciMatch {
         name: "pcieport",
         kind: MatchKind::ClassFull {
@@ -227,12 +608,13 @@ mod tests {
             port_type::ROOT_PORT,
             true,
             Some(crate::hotplug::slot_cap::HOT_PLUG_CAPABLE),
+            true,
         );
-        if !both.aer || !both.hotplug {
-            return TestResult::Fail("root port with AER+HP slot must get both services");
+        if !both.aer || !both.hotplug || !both.dpc {
+            return TestResult::Fail("root port with AER+HP+DPC must get all services");
         }
         // Root port without a slot: AER only.
-        let aer_only = plan_services(port_type::ROOT_PORT, true, None);
+        let aer_only = plan_services(port_type::ROOT_PORT, true, None, false);
         if !aer_only.aer || aer_only.hotplug {
             return TestResult::Fail("slotless root port must get AER only");
         }
@@ -242,9 +624,16 @@ mod tests {
             port_type::DOWNSTREAM,
             true,
             Some(crate::hotplug::slot_cap::HOT_PLUG_CAPABLE),
+            true,
         );
-        if hp_only.aer || !hp_only.hotplug {
-            return TestResult::Fail("downstream port must get hot-plug only");
+        if hp_only.aer || !hp_only.hotplug || !hp_only.dpc {
+            return TestResult::Fail("downstream port must get hot-plug + DPC, never AER");
+        }
+        // DPC alone is a wireable service (root port, no AER cap,
+        // no slot): the port must not decline.
+        let dpc_only = plan_services(port_type::ROOT_PORT, false, None, true);
+        if dpc_only.aer || dpc_only.hotplug || !dpc_only.dpc || !dpc_only.any() {
+            return TestResult::Fail("DPC-only root port must get DPC service");
         }
         // Endpoint / upstream / legacy bridge: nothing, even with
         // caps present — declined, stays unbound as before.
@@ -254,13 +643,18 @@ mod tests {
             port_type::PCI_BRIDGE,
             port_type::RC_END,
         ] {
-            let none = plan_services(ty, true, Some(crate::hotplug::slot_cap::HOT_PLUG_CAPABLE));
+            let none = plan_services(
+                ty,
+                true,
+                Some(crate::hotplug::slot_cap::HOT_PLUG_CAPABLE),
+                true,
+            );
             if none.any() {
                 return TestResult::Fail("non-port type must get no port services");
             }
         }
         // Slot present but not hot-plug capable, no AER cap: none.
-        if plan_services(port_type::ROOT_PORT, false, Some(0)).any() {
+        if plan_services(port_type::ROOT_PORT, false, Some(0), false).any() {
             return TestResult::Fail("root port with no AER and no HP slot must decline");
         }
         // Slot Control enable is exactly HPIE|PDC (bits 5 and 3).
@@ -270,4 +664,56 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/pcie_port", smoke_pcie_port_service_plan);
+
+    fn smoke_pcie_port_osc_gate() -> TestResult {
+        use crate::pci_osc::control as osc;
+        let all = PortServices {
+            aer: true,
+            hotplug: true,
+            dpc: true,
+        };
+        // No negotiation or pcie_ports=native: nothing withheld.
+        if gate_services(all, osc::ALL) != all {
+            return TestResult::Fail("a full grant must keep every service");
+        }
+        // Firmware grants hot-plug, AER and PCIe Capability control
+        // (no DPC bit: NARF doesn't request it).
+        let granted = gate_services(all, osc::NATIVE_HOTPLUG | osc::AER | osc::PCIE_CAPABILITY);
+        if granted != all {
+            return TestResult::Fail("DPC must follow the root's AER grant");
+        }
+        // Firmware keeps AER: DPC goes with it, hot-plug stays.
+        let no_aer = gate_services(all, osc::NATIVE_HOTPLUG | osc::PCIE_CAPABILITY);
+        if no_aer.aer || no_aer.dpc || !no_aer.hotplug {
+            return TestResult::Fail("refused AER must drop AER and DPC, keep hot-plug");
+        }
+        // Firmware keeps hot-plug (QEMU q35 with ACPI PCI hot-plug).
+        let no_hp = gate_services(all, osc::AER | osc::PCIE_CAPABILITY);
+        if !no_hp.aer || no_hp.hotplug || !no_hp.dpc {
+            return TestResult::Fail("refused hot-plug must drop only hot-plug");
+        }
+        // Refusal, error or no _OSC: zero mask, nothing native.
+        if gate_services(all, 0).any() {
+            return TestResult::Fail("a zero grant must withhold every service");
+        }
+        // A downstream switch port has no AER service, but its DPC
+        // still follows the root's AER grant (Linux `native_aer`).
+        let downstream = PortServices {
+            aer: false,
+            hotplug: true,
+            dpc: true,
+        };
+        if !gate_services(downstream, osc::AER).dpc {
+            return TestResult::Fail("downstream DPC must follow the root's AER grant");
+        }
+        if gate_services(downstream, osc::NATIVE_HOTPLUG).dpc {
+            return TestResult::Fail("downstream DPC without AER control must stay off");
+        }
+        // pcie_ports=dpc-native: DPC without AER control.
+        if !gate_services(downstream, osc::DPC).dpc {
+            return TestResult::Fail("dpc-native must allow DPC without AER control");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pcie_port", smoke_pcie_port_osc_gate);
 }

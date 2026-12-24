@@ -47,10 +47,22 @@ fn psci_node(blob: &[u8]) -> Option<Option<Conduit>> {
     found
 }
 
+/// Where the PSCI conduit decision came from.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PsciSource {
+    /// FADT `ARM_BOOT_ARCH` (ACPI-preferred boot, #3222).
+    Acpi,
+    /// DT `/psci` `method`.
+    DeviceTree,
+    /// Neither described it; HVC default probed.
+    Default,
+}
+
 /// Outcome of [`init_from_dtb`], for the boot log.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct PsciBootReport {
     pub conduit: Conduit,
+    pub source: PsciSource,
     pub method_found: bool,
     pub present: bool,
     pub version: (u16, u16),
@@ -84,7 +96,84 @@ pub unsafe fn init_from_dtb(dtb_phys: Option<u64>) -> PsciBootReport {
     };
     PsciBootReport {
         conduit,
+        source: if found.is_some() {
+            PsciSource::DeviceTree
+        } else {
+            PsciSource::Default
+        },
         method_found: found.is_some(),
+        present: negotiated.present,
+        version: negotiated.version,
+        cpu_suspend: negotiated.cpu_suspend,
+        cpu_on: negotiated.cpu_on,
+    }
+}
+
+/// FADT `ARM_BOOT_ARCH` bits (ACPI 6.5 Table 5.9).
+pub const ARM_BOOT_ARCH_PSCI_COMPLIANT: u16 = 1 << 0;
+pub const ARM_BOOT_ARCH_PSCI_USE_HVC: u16 = 1 << 1;
+
+/// Conduit an `ARM_BOOT_ARCH` value describes: `None` when the
+/// PSCI-compliant bit is clear (firmware says no PSCI), else HVC
+/// when the use-HVC bit is set and SMC otherwise — Linux
+/// `acpi_psci_init` exactly.
+pub fn conduit_from_arm_boot_arch(arm_boot_arch: u16) -> Option<Conduit> {
+    if arm_boot_arch & ARM_BOOT_ARCH_PSCI_COMPLIANT == 0 {
+        None
+    } else if arm_boot_arch & ARM_BOOT_ARCH_PSCI_USE_HVC != 0 {
+        Some(Conduit::Hvc)
+    } else {
+        Some(Conduit::Smc)
+    }
+}
+
+/// ACPI-preferred PSCI selection (#3222): when the ACPI boot path
+/// won (`arm_boot_arch` from the parsed FADT), the conduit comes
+/// from `ARM_BOOT_ARCH` and the DT `/psci` node is not consulted —
+/// never a mix. A compliant bit with a conduit that does not
+/// answer PSCI_VERSION gets one SMCCC probe on the other conduit
+/// before PSCI is declared absent (firmware that sets the bits
+/// wrong is observed in the wild; Linux's probe is the version
+/// call itself). No ACPI (`None`) keeps the DT path untouched.
+///
+/// # Safety
+/// As [`init_from_dtb`].
+pub unsafe fn init_acpi_or_dtb(
+    dtb_phys: Option<u64>,
+    arm_boot_arch: Option<u16>,
+) -> PsciBootReport {
+    let Some(arm_boot_arch) = arm_boot_arch else {
+        // SAFETY: caller contract.
+        return unsafe { init_from_dtb(dtb_phys) };
+    };
+    let Some(conduit) = conduit_from_arm_boot_arch(arm_boot_arch) else {
+        psci::set_conduit(Conduit::Hvc);
+        let negotiated = psci::set_absent();
+        return PsciBootReport {
+            conduit: Conduit::Hvc,
+            source: PsciSource::Acpi,
+            method_found: true,
+            present: negotiated.present,
+            version: negotiated.version,
+            cpu_suspend: negotiated.cpu_suspend,
+            cpu_on: negotiated.cpu_on,
+        };
+    };
+    psci::set_conduit(conduit);
+    let mut negotiated: InitReport = psci::init();
+    let mut conduit = conduit;
+    if !negotiated.present {
+        conduit = match conduit {
+            Conduit::Hvc => Conduit::Smc,
+            Conduit::Smc => Conduit::Hvc,
+        };
+        psci::set_conduit(conduit);
+        negotiated = psci::init();
+    }
+    PsciBootReport {
+        conduit,
+        source: PsciSource::Acpi,
+        method_found: true,
         present: negotiated.present,
         version: negotiated.version,
         cpu_suspend: negotiated.cpu_suspend,
@@ -188,6 +277,15 @@ mod tests {
         let no_psci = narf_firmware_fdt::pci::tests::build_tree(&[]);
         if psci_node(&no_psci).is_some() {
             return TestResult::Fail("tree without /psci reported a node");
+        }
+        // FADT ARM_BOOT_ARCH (#3222): compliant+HVC, compliant SMC,
+        // not compliant.
+        if conduit_from_arm_boot_arch(0b11) != Some(Conduit::Hvc)
+            || conduit_from_arm_boot_arch(0b01) != Some(Conduit::Smc)
+            || conduit_from_arm_boot_arch(0b10).is_some()
+            || conduit_from_arm_boot_arch(0).is_some()
+        {
+            return TestResult::Fail("ARM_BOOT_ARCH conduit decode wrong");
         }
         TestResult::Pass
     }

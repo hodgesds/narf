@@ -38,7 +38,10 @@ pub trait PcmDevice: Send + Sync + core::fmt::Debug {
                 | crate::mixer::ControlValue::Integers { len, .. } => len,
                 _ => 0,
             }
-        } else if id.kind.is_boolean() || id.kind.is_iec958() {
+        } else if id.kind.is_boolean()
+            || id.kind.is_iec958()
+            || id.kind == crate::mixer::ControlKind::JackButton
+        {
             1
         } else {
             2
@@ -47,6 +50,8 @@ pub trait PcmDevice: Send + Sync + core::fmt::Debug {
             k if k.is_bytes() || k.is_iec958() => (0, 0),
             // SNDRV_CHMAP_LAST; Linux hdmi_chmap_ctl_info leaves the step 0.
             crate::mixer::ControlKind::ChannelMap => (36, 0),
+            // The SND_JACK_BTN_0..3 mask, all four buttons held.
+            crate::mixer::ControlKind::JackButton => (0x7800, 1),
             k if k.is_boolean() => (1, 1),
             _ => (87, 1),
         };

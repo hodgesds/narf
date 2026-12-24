@@ -142,6 +142,36 @@ also consult upstream Linux GPL sources.
 
 ## 3. Public interface
 
+- Legacy host controllers (EHCI prog-if `0x20`, OHCI `0x10`,
+  UHCI `0x00` under PCI class `0c03`) are live drivers
+  (`legacy` module, #749), not structural stubs: probe claims
+  ownership (EHCI EECP/USBLEGSUP hand-off, OHCI ownership
+  request, UHCI legacy-support release), programs async +
+  periodic schedules (EHCI async ring / periodic frame list
+  with iTD/siTD and split transactions behind a high-speed hub
+  TT; OHCI control/bulk ED lists + HCCA interrupt table; UHCI
+  frame list with isochronous TD chain, interrupt and async
+  skeleton QHs), runs the controller, and a per-controller
+  supervisor enumerates root and hub downstream ports
+  (debounce, reset, address assignment, descriptors,
+  `SET_CONFIGURATION`, endpoint configuration), pumps boot
+  keyboard/mouse reports, and offers other devices to the
+  class-driver registry. EHCI root ports that train
+  full/low-speed are released to a companion OHCI/UHCI via
+  `PORTSC.PortOwner`; with no companion they are logged and
+  left (EHCI has no TT of its own). UHCI is x86_64-only (I/O
+  BAR); other architectures decline its probe.
+  `USBDevice` is the unified class-driver handle across xHCI
+  and legacy controllers: `controller_id()` is in one space
+  (xHCI ids below `xhci::MAX_CONTROLLERS`, legacy ids above
+  it), `controller()` returns the xHCI handle only for xHCI
+  devices, and control/bulk/interrupt/isochronous transfers,
+  endpoint configure/drop, halt recovery and descriptor reads
+  route by backend. Legacy slot ids are USB addresses, one
+  transfer may be outstanding per endpoint (isochronous
+  pipeline depth 1, unlike xHCI), and stale handles fail
+  closed by generation after disconnect.
+
 - Multiple xHCI controllers: every controller that probes is brought up and
   retained as `xhci<N>` (`Xhci::id() == N`, probe order, at most
   `xhci::MAX_CONTROLLERS`); a controller whose bring-up fails logs its error
@@ -942,6 +972,21 @@ also consult upstream Linux GPL sources.
   notification decode) is shared by both builds; termios/modem
   actuation for a module-owned node runs kernel-side through the
   ttyACM bridge transport seam, the byte datapath is the module's.
+- Features `ncm-module-only` / `rndis-module-only`: the attach cascade
+  skips CDC-NCM (02/0D) / RNDIS (all four triples) functions and their
+  class-registry entries are not registered, so they reach loadable
+  `cdc_ncm` / `rndis_host` modules (`narf-drivers-usb-cdc-ncm`,
+  `narf-drivers-usb-rndis`). Their wire codecs (descriptor walk with the
+  built-in acceptance rules, NTB-16 build/parse, RNDIS message
+  encode/decode, PACKET_MSG) live in those crates; the facade takes its
+  request/message constants and station-address helpers from them, so
+  both builds program identical values. Module datapaths are slice-1:
+  NCM is NTB-16/no-CRC/single-datagram TX (built-in negotiates
+  NTB-32/CRC/batching); RNDIS is one PACKET_MSG per TX with a 5 s
+  keepalive poller and no reset recovery (built-in batches TX and
+  recovers via RESET). Both allocate only in probe, stamp completion
+  cookies with a monotonic generation bumped on unload, and publish via
+  `narf_usb_netif_register_with_context`.
 - Disconnect lifecycle: the supervisor polls connection state each cycle.
   A claimed root port (or bound hub downstream port) that leaves the
   connected set is detached via `attach::detach_slot`: class bindings are
@@ -1162,8 +1207,13 @@ also consult upstream Linux GPL sources.
   plus data, raw patch flags 0/1/2 mean undone/progress/done, and events are
   polled through vendor EP0 request IN 1/value48 with the Linux 500us gap for
   empty replies. After download, endpoint reset options and WMT FUNC_CTRL
-  protocol enable must succeed before generic HCI Reset. Transfers retain
-  the original xHCI slot generation. For Realtek-quirk IDs the btrtl
+  protocol enable must succeed before generic HCI Reset. MT7663 (register
+  0x80000008, read first) and MT7668 (chip register) take Linux's legacy
+  path instead: WMT SEMAPHORE, and if unpatched FUNC_CTRL flag 3, the
+  `mt7663pr2h.bin` / `mt7668pr2h.bin` body past its 30-byte header in ≤250-byte chunks
+  flagged 1/2/3, WMT RST flag 4; then FUNC_CTRL flag 4 polled while the
+  function is starting (0x420), enable unless on (0x404), and the 0xFC7A
+  low-power setting. Transfers retain the original xHCI slot generation. For Realtek-quirk IDs the btrtl
   sequence (ROM version over 0xFC6D → security key id over 0xFC61 →
   epatch v1/v2 parse with the patch selected by ROM version + 1 and
   the file's project id verified against the product id's chip
@@ -1697,36 +1747,50 @@ the USB download itself remains a target-silicon gate.
   Recovery (Mass Storage Reset + both pipes cleared) and one
   retry. The BOT exchanges sit behind a `BotTransport` seam so the
   conversation is fixture-testable without an xHCI.
-- **UAS** (`uas`, slice 1 of #833): USB Attached SCSI detection and
-  streams negotiation, fixture-tested against byte-exact
-  configuration blobs. `find_uas_endpoints` walks the blob for the
-  first interface with the UAS triple (class 0x08, subclass 0x06,
-  protocol 0x62) and binds its four bulk pipes — command OUT,
-  status IN, data-in IN, data-out OUT — by Pipe Usage descriptor
-  (`bDescriptorType` 0x24, pipe IDs 1..=4), never by endpoint number
-  or descriptor order (Linux `uas-detect.h`: `uas_is_interface`,
-  `uas_find_uas_alt_setting`, `uas_find_endpoints`); a duplicate
-  pipe ID, a pipe whose direction contradicts the pipe table, or a
-  non-bulk endpoint in the UAS alternate setting is rejected, and
-  the device falls back to BOT. `negotiate_streams` takes the
-  minimum stream capacity over the three streamed pipes (status,
-  data-in, data-out — the command pipe takes no streams, as in
-  Linux `usb_alloc_streams(intf, eps + 1, 3, ...)`) from each
-  endpoint's SuperSpeed companion `bmAttributes` (`2^field`, 0
-  means no streams), clamps it to the host controller's
-  `MaxPSASize` (HCCPARAMS1: the Primary Stream Array holds
-  `2^(MaxPSASize+1)` entries; 0 means no streams) and the 256
-  streams UAS asks for, rounds down to a power of two, and requires
-  at least two (stream 0 is reserved); the result also yields the
-  Endpoint Context `MaxPStreams` value (bits 14:10,
-  `MaxPStreams = log2(count) - 1`). `prefer_uas` is the binding
-  decision — UAS only when detection succeeds *and* streams
-  negotiate — but the attach cascade does not call it yet.
-  Known remainder (slice 2): the Command/Status IU transport,
-  tag↔stream-ID queueing, Stream Context Array allocation in
-  `configure_endpoints`, and the attach-cascade wiring; until then
-  the BOT path above stays the live bind and UAS devices keep
-  working through their BOT alternate setting, without queueing.
+- **UAS** (`uas` + `uas_transport`, #833): USB Attached SCSI with
+  xHCI bulk streams, bound first on SuperSpeed links. Detection
+  (`find_uas_endpoints`) walks the blob for the first interface with
+  the UAS triple (class 0x08, subclass 0x06, protocol 0x62) and
+  binds its four bulk pipes — command OUT, status IN, data-in IN,
+  data-out OUT — by Pipe Usage descriptor (`bDescriptorType` 0x24,
+  pipe IDs 1..=4), never by endpoint number or descriptor order
+  (Linux `uas-detect.h`); duplicate pipe IDs, direction
+  contradictions, and non-bulk endpoints are rejected to BOT.
+  `negotiate_streams` takes the minimum stream capacity over the
+  three streamed pipes (status, data-in, data-out — the command
+  pipe takes no streams, as in Linux `usb_alloc_streams`) from each
+  endpoint's SuperSpeed companion, clamps it to the controller's
+  `MaxPSASize` (HCCPARAMS1; 0 means no streams) and a 32-entry cap,
+  and requires at least 4 array entries (stream 0 is reserved, so
+  usable tags are `1..count`; the highest tag is reserved for task
+  management). Bind configures the pipes with
+  `configure_endpoints_streamed` — Primary Stream Context Array,
+  per-stream transfer rings/DMA pages/owners, `MaxPStreams` + LSA in
+  the Endpoint Context, stream-ID doorbells, exact-TRB completion
+  demux — issues SET_INTERFACE to the UAS alternate setting,
+  discovers LUNs via REPORT LUNS (UAS has no GET MAX LUN), and
+  attaches each LUN over the queued transport. The transport
+  (`uas_transport::uas_exchange`) admits commands against tag depth
+  with per-LUN fair share, posts status + data TDs on the tag's
+  streams before the Command IU, consumes READ/WRITE READY IUs by
+  re-posting the status TD, completes from the Sense IU (sense
+  parsed, descriptor format synthesised to fixed shape), and
+  recovers timeouts/stalls/protocol violations with ABORT TASK,
+  escalating to LOGICAL UNIT RESET drain and then transport
+  teardown. The whole SCSI command set (READ/WRITE 10/16, FUA,
+  SYNCHRONIZE CACHE, INQUIRY, READ CAPACITY, REQUEST SENSE, …)
+  funnels through it, and the block adapter skips the BOT
+  serialising claim for UAS devices so requests queue. Any UAS bind
+  failure before publication drops the pipes, selects the BOT
+  alternate setting, and binds BOT; there is no mid-I/O transport
+  switch. Detach tears the shared transport down before
+  unpublishing. Each LUN, on UAS or BOT, is also a SCSI logical unit
+  (`narf_block::scsi_device`) for `/dev/sg*` and `SG_IO`: a command of
+  the caller's with the caller's timeout, of 4 KiB at most on UAS and
+  120 KiB (1 MiB at SuperSpeed) on BOT, where block I/O waits for its end.
+  Fixture-validated against an independent device-side
+  model of the IU conversation; real-enclosure validation is
+  hardware-gated.
 - **Hub** (`hub`): hub class enumeration, multiple-TT detection from the
   Device Descriptor protocol, TT think-time propagation, and downstream
   route addressing so low/full-speed devices behind high-speed hubs are

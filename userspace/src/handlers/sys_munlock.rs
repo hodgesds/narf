@@ -5,8 +5,8 @@
 #[allow(unused_imports)]
 use super::*;
 
-/// `munlock(addr, len)` — clear LOCKED flag (frames stay backed
-/// since no swap exists yet to reclaim them). arg0 = base, arg1 = len.
+/// `munlock(addr, len)` — clear LOCKED flag (frames stay backed,
+/// and may be swapped out from now on). arg0 = base, arg1 = len.
 ///
 /// `mm/mlock.c::SYSCALL_DEFINE2(munlock)`:
 ///

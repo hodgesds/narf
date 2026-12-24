@@ -70,6 +70,16 @@ pub enum BusKind {
         /// VIRTIO_MMIO device ID (DeviceId register, offset 0x08).
         device_id: u32,
     },
+    /// Devicetree platform device (Linux `platform_device`): the
+    /// node's first `reg` window, already translated to a CPU
+    /// physical address. Minted only for a loadable module's DT
+    /// datapath context (`module_dt`); built-in DT drivers probe
+    /// from the blob directly and never see a `BusDevice`.
+    DtPlatform {
+        base: PhysAddr,
+        /// Size of the first `reg` window.
+        len: u64,
+    },
 }
 
 impl fmt::Debug for BusKind {
@@ -89,6 +99,11 @@ impl fmt::Debug for BusKind {
                 .field("base", base)
                 .field("len", len)
                 .field("device_id", device_id)
+                .finish(),
+            BusKind::DtPlatform { base, len } => f
+                .debug_struct("DtPlatform")
+                .field("base", base)
+                .field("len", len)
                 .finish(),
         }
     }

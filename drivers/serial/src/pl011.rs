@@ -21,17 +21,16 @@
 //!   0x02C: UARTLCR_H — line control (bit 4 FEN, bits 6:5 WLEN = 8 bits)
 //!   0x030: UARTCR   — control (bit 0 UARTEN, bit 8 TXE, bit 9 RXE)
 //!
-//! The handle below only touches DR and FR for byte I/O: the probe /
-//! early console already programmed baud, FIFO and line control, so a
-//! byte port is a pipe over an already-programmed UART — the same
-//! shape as `Uart8250BytePort` over the 8250. No baud divisor is
-//! programmed here, so the unresolved Pi 4 UARTCLK (48 vs 54 MHz)
-//! cannot garble the line from this driver; the clock framework
-//! (#3665) owns that rate.
+//! Byte I/O touches DR and FR. Baud programming
+//! ([`Pl011::program_baud_8n1`]) is explicit and caller-driven: it
+//! needs the registry entry's clock, and refuses an unknown clock
+//! rather than guessing a divisor that would garble the line.
 //!
 //! ## Interrupt-driven RX
 //!
-//! The console PL011 (the one `stdout_pl011` selects) is IRQ-fed,
+//! The console PL011 (the one `stdout_console_node` selects as a
+//! PL011; when `stdout-path` names the mini-UART there is none and
+//! every PL011 here is a non-console port) is IRQ-fed,
 //! mirroring Linux `pl011_startup` / `pl011_int` and NARF's x86 IRQ 4
 //! path: `IFLS` gets the ARM vendor trigger levels, `IMSC` unmasks
 //! RX + receive-timeout, and the handler drains the FIFO into
@@ -63,6 +62,14 @@ use crate::uart_8250::UartBase;
 pub const REG_DR: usize = 0x000;
 /// Flag register — offset +0x018.
 pub const REG_FR: usize = 0x018;
+/// Integer baud divisor — offset +0x024 (PL011 TRM register summary).
+pub const REG_IBRD: usize = 0x024;
+/// Fractional baud divisor — offset +0x028.
+pub const REG_FBRD: usize = 0x028;
+/// Line control — offset +0x02C (FEN bit 4, WLEN bits 6:5).
+pub const REG_LCRH: usize = 0x02C;
+/// Control — offset +0x030 (UARTEN bit 0, TXE bit 8, RXE bit 9).
+pub const REG_CR: usize = 0x030;
 /// Interrupt FIFO level select — offset +0x034 (Linux
 /// `UART011_IFLS` in `linux/amba/serial.h`).
 pub const REG_IFLS: usize = 0x034;
@@ -237,6 +244,46 @@ impl Pl011 {
         }
     }
 
+    /// PL011 baud divisors for `clock_hz` / `baud` (TRM: baud =
+    /// UARTCLK / (16 * (IBRD + FBRD/64))). `None` for a zero clock
+    /// or baud, or a divisor outside IBRD's 1..=65535 range — a
+    /// consumer must refuse rather than program a garbled rate.
+    pub const fn baud_divisors(clock_hz: u32, baud: u32) -> Option<(u32, u32)> {
+        if clock_hz == 0 || baud == 0 {
+            return None;
+        }
+        // Divisor scaled by 64: clock*4/baud, rounded.
+        let scaled = (clock_hz as u64 * 4 + baud as u64 / 2) / baud as u64;
+        let ibrd = scaled / 64;
+        let fbrd = scaled % 64;
+        if ibrd == 0 || ibrd > 0xFFFF {
+            return None;
+        }
+        Some((ibrd as u32, fbrd as u32))
+    }
+
+    /// Program 8N1 at `baud` from `clock_hz`, in Linux
+    /// `pl011_set_termios` order: disable, divisors, LCR_H (FIFO
+    /// on, 8-bit words; the LCR_H write latches the divisors),
+    /// enable TX+RX. `false` (nothing written) when the divisors
+    /// cannot be computed — see [`Self::baud_divisors`].
+    pub fn program_baud_8n1(&self, clock_hz: u32, baud: u32) -> bool {
+        let Some((ibrd, fbrd)) = Self::baud_divisors(clock_hz, baud) else {
+            return false;
+        };
+        // SAFETY: `base` is a live PL011 mapping (see `from_va`).
+        unsafe {
+            narf_arch::mmio::write32(self.base + REG_CR as u64, 0);
+            narf_arch::mmio::write32(self.base + REG_IBRD as u64, ibrd);
+            narf_arch::mmio::write32(self.base + REG_FBRD as u64, fbrd);
+            // FEN (bit 4) | WLEN 8 bits (0b11 << 5).
+            narf_arch::mmio::write32(self.base + REG_LCRH as u64, (1 << 4) | (0b11 << 5));
+            // UARTEN | TXE | RXE.
+            narf_arch::mmio::write32(self.base + REG_CR as u64, 1 | (1 << 8) | (1 << 9));
+        }
+        true
+    }
+
     /// Arm interrupt-driven RX, in Linux's order: trigger levels
     /// (`pl011_startup` writes the vendor IFLS), clear any spurious
     /// RX/RT status, then unmask RX + RT
@@ -326,7 +373,13 @@ fn register_pl011s() {
         // the port keeps the firmware's line settings with no
         // stated rate — never an invented UARTCLK.
         narf_clk::register_dt_fixed_clocks(blob);
-        let console = narf_firmware_fdt::console::stdout_pl011(blob);
+        // Only a PL011 console arms console RX here: when
+        // stdout-path names the mini-UART, the PL011 is some other
+        // consumer's port (Bluetooth H5 on the Pi) and draining it
+        // into the console ring would steal its bytes.
+        let console = narf_firmware_fdt::console::stdout_console_node(blob)
+            .filter(|node| node.kind == narf_firmware_fdt::console::ConsoleKind::Pl011)
+            .map(|node| node.base);
         let blank = narf_firmware_fdt::console::Pl011Node {
             base: 0,
             size: 0,
@@ -344,6 +397,14 @@ fn register_pl011s() {
             if register_pl011(node.base, uartclk_hz(node), baud, PL011_NAMES[index]) {
                 registered += 1;
                 bind_pl011_irq(blob, node.base, Some(node.base) == console);
+            }
+            if Some(node.base) != console {
+                if let Some(path) = pl011_path(blob, node.base) {
+                    crate::serdev::controller_add(
+                        UartBase::Mmio(PhysAddr::new(node.base)),
+                        crate::serdev::ControllerNode::Of(narf_bus::of_bus::OfNode { blob, path }),
+                    );
+                }
             }
         }
     }
@@ -438,16 +499,10 @@ fn pl011_console_irq(cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
     narf_interrupts::dispatch::IrqStatus::Handled
 }
 
-/// Resolve the PL011 at `base` in `blob` through its
-/// interrupt-parent chain and bind its GIC SPI (Linux
-/// `irq_of_parse_and_map` + `request_irq`). `IMSC` is masked
-/// first, so unmasking the GIC line cannot storm before a handler
-/// exists. The console port then arms RX/RT in `IMSC`
-/// ([`Pl011::arm_rx_irq`]); other ports stay masked (see the module
-/// notes). Failure is logged, not fatal: the console keeps its
-/// polled refill path, just without IRQ delivery.
+/// The full path of the enabled PL011 node whose translated `reg` is
+/// `base`.
 #[cfg(target_arch = "aarch64")]
-fn bind_pl011_irq(blob: &[u8], base: u64, is_console: bool) {
+fn pl011_path(blob: &[u8], base: u64) -> Option<alloc::string::String> {
     let mut path = None;
     narf_firmware_fdt::walk_with_translation(blob, |node_path, props, cells, tr| {
         if path.is_some()
@@ -478,7 +533,22 @@ fn bind_pl011_irq(blob: &[u8], base: u64, is_console: bool) {
             path = Some(full);
         }
     });
-    let Some(path) = path else { return };
+    path
+}
+
+/// Resolve the PL011 at `base` in `blob` through its
+/// interrupt-parent chain and bind its GIC SPI (Linux
+/// `irq_of_parse_and_map` + `request_irq`). `IMSC` is masked
+/// first, so unmasking the GIC line cannot storm before a handler
+/// exists. The console port then arms RX/RT in `IMSC`
+/// ([`Pl011::arm_rx_irq`]); other ports stay masked (see the module
+/// notes). Failure is logged, not fatal: the console keeps its
+/// polled refill path, just without IRQ delivery.
+#[cfg(target_arch = "aarch64")]
+fn bind_pl011_irq(blob: &[u8], base: u64, is_console: bool) {
+    let Some(path) = pl011_path(blob, base) else {
+        return;
+    };
     let Some(va) = crate::registry::uarts()
         .into_iter()
         .find(|u| u.base == crate::uart_8250::UartBase::Mmio(PhysAddr::new(base)))
@@ -544,7 +614,7 @@ fn uartclk_hz(node: &narf_firmware_fdt::console::Pl011Node) -> u32 {
 /// Map and register one PL011. `false` when its base is already
 /// registered or the window cannot be mapped.
 #[cfg(target_arch = "aarch64")]
-fn register_pl011(base_raw: u64, clock_hz: u32, baud: u32, name: &'static str) -> bool {
+pub(crate) fn register_pl011(base_raw: u64, clock_hz: u32, baud: u32, name: &'static str) -> bool {
     use crate::registry::UartFamily;
     let base = PhysAddr::new(base_raw);
     if crate::registry::uarts()
@@ -700,6 +770,43 @@ pub mod tests {
     kernel_test_in!(
         "drivers/serial/pl011",
         smoke_pl011_registry_entry_round_trips_kind
+    );
+
+    fn smoke_pl011_baud_divisors_and_program() -> TestResult {
+        // QEMU virt UARTCLK 24 MHz at 115200: divisor 13.0208...
+        if Pl011::baud_divisors(24_000_000, 115_200) != Some((13, 1)) {
+            return TestResult::Fail("PL011 divisors for 24MHz/115200 wrong");
+        }
+        if Pl011::baud_divisors(0, 115_200).is_some()
+            || Pl011::baud_divisors(24_000_000, 0).is_some()
+            || Pl011::baud_divisors(24_000_000, 10_000_000).is_some()
+        {
+            return TestResult::Fail("PL011 divisors must refuse zero/out-of-range");
+        }
+        let regs = make_fake_regs();
+        let base = regs.as_mut_ptr();
+        // SAFETY: live RAM-backed register block, in-bounds cells.
+        unsafe {
+            let uart = Pl011::from_va(base as u64, None);
+            if !uart.program_baud_8n1(24_000_000, 115_200) {
+                return TestResult::Fail("program_baud_8n1 refused a valid rate");
+            }
+            if core::ptr::read_volatile(base.add(REG_IBRD / 4)) != 13
+                || core::ptr::read_volatile(base.add(REG_FBRD / 4)) != 1
+                || core::ptr::read_volatile(base.add(REG_LCRH / 4)) != ((1 << 4) | (0b11 << 5))
+                || core::ptr::read_volatile(base.add(REG_CR / 4)) != (1 | (1 << 8) | (1 << 9))
+            {
+                return TestResult::Fail("program_baud_8n1 register writes wrong");
+            }
+            if uart.program_baud_8n1(0, 115_200) {
+                return TestResult::Fail("program_baud_8n1 must refuse unknown clock");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/serial/pl011",
+        smoke_pl011_baud_divisors_and_program
     );
 
     /// IRQ register offsets and source bits match Linux

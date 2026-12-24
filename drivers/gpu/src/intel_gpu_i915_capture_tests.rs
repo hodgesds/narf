@@ -541,7 +541,9 @@ fn save_complete(gt: &mut GuCGt<Window, Arena>, w: &Window, fence: &CompletionFe
                 saved = true;
             }
         }
-        if fence.result().is_some() {
+        // The fence signals at the breadcrumb; the state save is captured
+        // when the context retires, after deregistration.
+        if fence.result().is_some() && gt.contexts_retired() {
             break;
         }
     }

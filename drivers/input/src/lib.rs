@@ -16,12 +16,29 @@
 extern crate alloc;
 
 pub mod alps;
+pub mod alps_otp_plan;
+pub mod alps_resolution;
 pub mod amd_sfh;
 pub mod goodix;
 pub mod goodix_berlin;
+pub mod goodix_berlin_dt;
+pub mod goodix_berlin_irq;
+pub mod goodix_gt9xx_config;
+pub mod goodix_gt9xx_irq;
+pub mod hid_desc_validate;
 pub mod hid_elan;
+pub mod hid_generic;
 pub mod hid_goodix;
+pub mod hid_mt_apple_touchbar;
+pub mod hid_mt_btn_tool;
+pub mod hid_mt_descriptor_fixup;
 pub mod hid_mt_features;
+pub mod hid_mt_frame_commit;
+pub mod hid_mt_geometry;
+pub mod hid_mt_max_contacts;
+pub mod hid_mt_pending_palm;
+pub mod hid_mt_transport_recovery;
+pub mod hid_mt_usb_suspend;
 pub mod hid_multitouch;
 pub mod hid_rmi;
 pub mod hid_sensor;
@@ -30,6 +47,8 @@ pub mod i2c_hid;
 pub mod i2c_hid_bind;
 pub mod i2c_hid_keyboard;
 pub mod i2c_hid_pm;
+pub mod i2c_hid_pump_fence;
+pub mod i2c_hid_quiesce;
 pub mod i2c_hid_quirks;
 pub mod i2c_hid_touch;
 pub mod i2c_hid_transport;
@@ -37,6 +56,7 @@ pub mod i2c_hid_transport;
 pub mod i8042;
 #[cfg(target_arch = "x86_64")]
 pub mod i8042_mouse;
+pub mod iio_core;
 pub mod intel_ish;
 #[cfg(target_arch = "x86_64")]
 pub mod psmouse;
@@ -44,9 +64,18 @@ pub mod psmouse;
 pub mod psmouse_quirks;
 pub mod rmi4_core;
 pub mod rmi4_platform;
+pub mod rmi_f03_routing;
+pub mod rmi_f11_query;
+pub mod rmi_f12_query;
+pub mod rmi_f1a_keymap;
+pub mod rmi_f21_force;
+pub mod rmi_gpio_data;
+pub mod rmi_resume_plan;
+pub mod rmi_suspend_plan;
 pub mod smbus_rmi;
 pub mod smbus_rmi_attn;
-pub mod wacom;
+pub mod usb_rmi_dispatch;
+pub mod usb_rmi_pump_recovery;
 pub mod wbdi;
 
 /// Stage::Device initcalls for this driver crate.
@@ -107,6 +136,10 @@ pub fn register_initcalls() {
     // hooks honour the 27c6:0d42 resume wakeup delay.
     hid_goodix::register_initcalls();
 
+    // hid-generic — takes the HID devices no driver above serves: those
+    // of `/dev/uhid`.
+    hid_generic::register_initcalls();
+
     // goodix-berlin — banner + GT9916 I2C client probe. The Berlin
     // core + I2C transport (issue #2811) probes `gt9916` clients,
     // runs the full power-on / version / IC-info sequence and
@@ -126,7 +159,7 @@ pub fn register_initcalls() {
     // probes and the transport probe have both run.
     smbus_rmi_attn::register_initcalls();
 
-    wacom::register_usb_driver();
+    // Wacom tablets bind in the USB HID cascade (hid::wacom).
     goodix::register_initcalls();
 
     // Intel ISH sensor-hub transport — registers its PCI

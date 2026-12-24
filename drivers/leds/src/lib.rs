@@ -50,6 +50,7 @@
 extern crate alloc;
 
 pub mod class;
+pub mod fw_leds;
 pub mod leds_gpio;
 pub mod leds_input_caps;
 pub mod leds_input_num;
@@ -73,7 +74,10 @@ pub use leds_input_caps::{
 pub use leds_input_num::LedNumLock;
 pub use leds_input_scroll::LedScrollLock;
 pub use leds_pwm::LedPwm;
-pub use multicolor::{register_rgb_led, rgb_led_devices, RgbLed, SimpleRgbLed};
+pub use multicolor::{
+    lookup_multicolor_led, register_multicolor_led, register_rgb_led, rgb_led_devices, LedColor,
+    McClassDev, McError, MulticolorLed, RgbLed, SimpleMulticolorLed, SimpleRgbLed,
+};
 pub use triggers::{set_led_default_trigger, Trigger};
 pub use worker::{
     submit_command, ACTION_BLINK, ACTION_OFF, ACTION_SET_BRIGHTNESS, ACTION_SET_COLOR,
@@ -101,6 +105,13 @@ pub fn register_initcalls() {
         sysfs_bridge::populate_leds_class();
         InitResult::Ok
     });
+    // Firmware LEDs (`gpio-leds`, `pwm-leds`): claim the compatibles so
+    // the Stage::Device DT walk fills the table the loadable leds-gpio
+    // and leds-pwm drivers read.
+    narf_init::register(Stage::Subsys, "leds/fw-dt", || {
+        fw_leds::register_dt_drivers();
+        InitResult::Ok
+    });
     narf_init::register(Stage::Late, "leds/worker", || {
         worker::start_worker();
         InitResult::Ok
@@ -114,6 +125,7 @@ pub fn __reset_all_for_test() {
     class::__reset_for_test();
     multicolor::__reset_for_test();
     triggers::__reset_for_test();
+    fw_leds::__reset_for_test();
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

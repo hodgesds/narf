@@ -273,6 +273,7 @@ fn smoke_ath9k_ar9280_dual_band_permission_refuses_dfs_and_no_ir() -> TestResult
         max_bandwidth_mhz: 80,
         max_power_dbm: power,
         flags,
+        dfs_cac_ms: 0,
     };
     let mut domain = RegulatoryDomain {
         country_code: *b"US",

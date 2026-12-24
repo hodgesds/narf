@@ -656,6 +656,15 @@ impl Mixer {
         crate::mixer::list_for_controller(self.controller_index)
     }
 
+    /// A control's ALSA id placement (`snd_ctl_elem_id`
+    /// device/index/name), when the backend places it
+    /// elsewhere than device 0, index 0 under its kind's name.
+    pub fn control_wire(&self, id: ControlId) -> Option<hardware::ControlWire> {
+        self.hardware
+            .as_ref()
+            .and_then(|hardware| hardware.control_wire(id))
+    }
+
     /// A TLV-carrying control's current TLV words.
     pub fn control_tlv(&self, id: ControlId) -> Result<Vec<u32>, SoundError> {
         match &self.hardware {

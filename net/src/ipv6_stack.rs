@@ -87,7 +87,8 @@ pub fn skip_extension_headers(initial_nh: u8, payload: &[u8]) -> Option<L4> {
                 nh = next;
                 off += 8;
             }
-            NEXT_HEADER_TCP | NEXT_HEADER_UDP | NEXT_HEADER_ICMPV6 => {
+            // ESP (50) and AH (51) end the chain for the xfrm hook.
+            NEXT_HEADER_TCP | NEXT_HEADER_UDP | NEXT_HEADER_ICMPV6 | 50 | 51 => {
                 return Some(L4 {
                     proto: nh,
                     offset: off,
@@ -595,6 +596,17 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     PMTU.lock().retain(|(ns, _), _| *ns != net_ns_id);
 }
 
+/// Drop the packets that wait for a neighbour on an interface that is
+/// unregistered.
+pub(crate) fn remove_interface(iface_name: &str) {
+    PENDING_UDP6
+        .lock()
+        .retain(|packet| packet.iface != iface_name);
+    PENDING_ICMP6
+        .lock()
+        .retain(|packet| packet.iface != iface_name);
+}
+
 #[doc(hidden)]
 pub fn __pending_udp6_test_insert(net_ns_id: u64, iface: &str, neighbor: [u8; 16]) -> bool {
     queue_udp6(PendingUdp6 {
@@ -921,6 +933,20 @@ fn emit_udp6(
         rx_queue: None,
         edt_ns,
     };
+    if crate::xfrm::active()
+        && crate::xfrm::output::local_out6(
+            iface.net_ns_id,
+            &source,
+            &destination,
+            NEXT_HEADER_UDP,
+            hop_limit,
+            traffic_class,
+            udp,
+            mtu,
+        )
+    {
+        return Ok(());
+    }
     if IPV6_HDR_LEN + udp.len() <= mtu as usize {
         return xmit_ipv6_tstamped(
             iface,
@@ -1169,6 +1195,20 @@ fn emit_icmp6_frame_prio(
     let cks = pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_ICMPV6, &body);
     body[2] = (cks >> 8) as u8;
     body[3] = (cks & 0xFF) as u8;
+    if crate::xfrm::active()
+        && crate::xfrm::output::local_out6(
+            iface.net_ns_id,
+            &src_ip,
+            &dst_ip,
+            NEXT_HEADER_ICMPV6,
+            hop_limit,
+            0,
+            &body,
+            iface.mtu,
+        )
+    {
+        return Ok(());
+    }
     xmit_ipv6(
         iface,
         Ipv6FrameSpec {
@@ -1863,6 +1903,10 @@ fn rx_frame_l2_at_csum(
     if frame_after_eth.len() < IPV6_HDR_LEN + ip.payload_length as usize {
         return false;
     }
+    // `ip6_rcv_core`, before anything looks at the payload.
+    if crate::ip_local::is_loopback_martian6(iface, &ip.src_ip, &ip.dst_ip) {
+        return false;
+    }
     let payload = &frame_after_eth[IPV6_HDR_LEN..IPV6_HDR_LEN + ip.payload_length as usize];
     // Validate the checksum on ICMPv6 / UDP / TCP via the pseudo header.
     let nh = ip.next_header;
@@ -1978,6 +2022,13 @@ fn dispatch_l4(
     err_ctx: Icmp6ErrorCtx<'_>,
 ) -> bool {
     let csum_unnecessary = err_ctx.csum_unnecessary;
+    // IPsec: ESP / AH / ESP-in-UDP, and the inbound policy check.
+    if crate::xfrm::active() {
+        if let Some(done) = crate::xfrm::input::dispatch6(iface, proto, l4.len(), err_ctx.invoking)
+        {
+            return done;
+        }
+    }
     match proto {
         NEXT_HEADER_ICMPV6 => handle_icmp6(iface, src_ip, dst_ip, meta.ttl, l4, csum_unnecessary),
         NEXT_HEADER_UDP => handle_udp6(iface, src_ip, dst_ip, meta, l4, err_ctx),
@@ -2045,6 +2096,10 @@ fn handle_udp6(
             )
         })
         .unwrap_or((0, 0));
+    // `encap_rcv` of a UDP tunnel socket (a `wireguard` device's).
+    if crate::wireguard::device::encap_rcv_v6(net_ns_id, src_ip, dst_ip, datagram, ifindex) {
+        return true;
+    }
     let delivered = crate::udp_sock::user_deliver(
         net_ns_id,
         &src_ip,

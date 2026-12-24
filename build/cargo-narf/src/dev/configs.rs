@@ -29,19 +29,62 @@
 //!   build wiring to build and stage. `"m"` is valid only for keys
 //!   whose driver crate is dual-build with a REAL datapath
 //!   ([`MODULE_CRATES`]); `"m"` on any other key is a hard error
-//!   naming the driver — its module crate is registration-only (or,
-//!   for `genet`, nonexistent) and its probe returns `-ENOSYS`, so no `.ko` could drive the
+//!   naming the driver — its module crate is registration-only and
+//!   its probe returns `-ENOSYS`, so no `.ko` could drive the
 //!   hardware. Never silently `"n"` or `"y"`.
 //!
 //! Key validity is closed per table, grounded in the facades'
-//! manifests at the build's tip: `[drivers.net]` is the 18
+//! manifests at the build's tip: `[drivers.net]` is the 19
 //! per-driver features of `narf-drivers-net`, `[drivers.storage]`
-//! is the 7 per-driver features of `narf-drivers-storage` PLUS the
+//! is the 9 per-driver features of `narf-drivers-storage` PLUS the
 //! special key `nvme`, which maps to the standalone dual-build
-//! crate `drivers/nvme` (not a facade feature). `[drivers.gpu]`
-//! is valid from lane 2 only; wireless/usb/fs/etc. have no valid
-//! keys yet. An unknown table or key is a hard error. Values are
-//! the exact lowercase strings `"y"` / `"n"` / `"m"`.
+//! crate `drivers/nvme` (not a facade feature), `[drivers.accel]`
+//! is `intel_npu`, `[drivers.bluetooth]` is the two standalone
+//! dual-build controller crates `btintel_pcie`
+//! (`drivers/bluetooth/btintel-pcie`, x86_64 only) and `btusb`
+//! (`drivers/bluetooth/btusb`); the `narf-bluetooth` host stack
+//! stays built in either way, and `[drivers.platform]` is the
+//! dual-build platform leaf crates under `drivers/platform/`
+//! (`acpi_input`, `samsung_hotkey`, `system76_kbd`,
+//! `thinkpad_hkey`, `thinkpad_led`), and `[drivers.video]` is
+//! the dual-build UVC leaf `uvcvideo`
+//! (`drivers/video/uvcvideo`; built-in binder in the USB
+//! facade, suppressed via its `uvc-module-only` feature).
+//! `[drivers.gpu]` is `amdgpu`/`intel` (#3976): the facade is
+//! always linked, so `"y"` is today's composition and `"n"`
+//! suppresses that vendor's built-in PCI registration via frame
+//! `*-no-builtin` forwarding; `"m"` is a hard error until the
+//! GPU datapath KABI lands (registration-only `.ko`s).
+//! `[drivers.platform]` / `[drivers.serial]` also carry the
+//! bcm2835 leaf keys (tracker #3944, Lane 8): their facades are
+//! always linked, so `"y"` is the plain built-in registration and
+//! `"n"`/`"m"` emit a frame `*-no-builtin` suppression feature
+//! (the accel `intel-npu-no-builtin` pattern). fs/etc. have no
+//! valid keys yet.
+//! An unknown table or key is a hard error. Values are the exact
+//! lowercase strings `"y"` / `"n"` / `"m"`.
+//!
+//! `[drivers.wireless]` (#3944 lane 4) does not follow the
+//! net/storage shape: the wireless facade has no per-driver
+//! features and frame depends on it unconditionally, so a wireless
+//! key cannot drop code from the kernel. What it selects is id
+//! ownership, through the facade's existing `*-module-only`
+//! features (the `intel_npu` precedent): `"y"` registers the
+//! family built in (no feature emitted — today's composition);
+//! `"m"` emits the family's `*-module-only` feature so the
+//! built-in driver leaves the module-carried ids unclaimed, and
+//! records the family crate in the module set; `"n"` emits the
+//! same unclaim feature without staging a `.ko`. Partial
+//! remainders stay built in under both `"m"` and `"n"`, exactly
+//! as their module-only features already define: ath11k AHB/DT,
+//! brcm CYW43439 SDIO, iwlwifi's built-in-only generations, and
+//! for `rtw` the whole PCIe side (rtw88 PCIe + rtw89) — the
+//! `rtw` `.ko` carries only the RTL8821CU/8822BU USB datapath
+//! today, its PCIe ids are registration-only (`-ENOSYS`), so
+//! `rtw = "m"` is a USB-module selection, never a PCIe one.
+//! `ath12k` has no key: it is an admission-refuse stub and
+//! whether it becomes a real driver is an open scope call
+//! (#3944), so this table does not prejudge it.
 //!
 //! Unspecified key defaults to `"y"`: a config states what it
 //! changes and pins, and can never silently exclude a driver it
@@ -117,13 +160,61 @@ use anyhow::{bail, Context, Result};
 /// no group owns.
 pub const CORE_FEATURES: &[&str] = &["user-task-smp"];
 
-/// Per-driver keys of `[drivers.net]`: the 18 per-driver features
+/// Embedded footprint budgets (issue #1062, audit spec §3): the
+/// ceilings the `embedded` preset is measured against.
+/// `cargo narf ci embedded-budget --image <built-image>`
+/// measures a built image directly and fails over budget; the
+/// numbers and the check live here, next to the preset resolver,
+/// so the measuring command and the census test share one table
+/// instead of restating the audit numbers.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FootprintBudget {
+    /// Compressed kernel image ceiling.
+    pub image_compressed_bytes: u64,
+    /// Uncompressed kernel image ceiling.
+    pub image_uncompressed_bytes: u64,
+    /// Idle RAM ceiling on the audit's 512 MiB board.
+    pub idle_ram_bytes: u64,
+}
+
+impl FootprintBudget {
+    pub const EMBEDDED: FootprintBudget = FootprintBudget {
+        image_compressed_bytes: 8 * 1024 * 1024,
+        image_uncompressed_bytes: 16 * 1024 * 1024,
+        idle_ram_bytes: 64 * 1024 * 1024,
+    };
+
+    /// Names of the budgets a measurement exceeds, in table
+    /// order; empty when the footprint fits. A measurement
+    /// exactly at a ceiling fits (the budgets are `<=`).
+    pub fn violations(
+        self,
+        image_compressed_bytes: u64,
+        image_uncompressed_bytes: u64,
+        idle_ram_bytes: u64,
+    ) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if image_compressed_bytes > self.image_compressed_bytes {
+            out.push("image_compressed");
+        }
+        if image_uncompressed_bytes > self.image_uncompressed_bytes {
+            out.push("image_uncompressed");
+        }
+        if idle_ram_bytes > self.idle_ram_bytes {
+            out.push("idle_ram");
+        }
+        out
+    }
+}
+
+/// Per-driver keys of `[drivers.net]`: the 19 per-driver features
 /// of `narf-drivers-net` (`drivers/net/Cargo.toml`, `default` list).
 pub const NET_KEYS: &[&str] = &[
     "aqc1xx",
     "atheros",
     "bnxt",
     "cxgb4",
+    "e100",
     "e1000",
     "enic",
     "forcedeth",
@@ -140,13 +231,13 @@ pub const NET_KEYS: &[&str] = &[
     "vmxnet3",
 ];
 
-/// Per-driver keys of `[drivers.storage]`: the 7 per-driver
+/// Per-driver keys of `[drivers.storage]`: the 9 per-driver
 /// features of `narf-drivers-storage`
 /// (`drivers/storage/Cargo.toml`, `default` list) PLUS the special
 /// key `nvme`, which maps to the standalone dual-build crate
 /// `drivers/nvme` (not a facade feature).
 pub const STORAGE_KEYS: &[&str] = &[
-    "ahci", "megaraid", "mpt3sas", "rtsx", "sdhci", "smartpqi", "vmd", "nvme",
+    "ahci", "ata_piix", "megaraid", "mpt3sas", "pvscsi", "rtsx", "sdhci", "smartpqi", "vmd", "nvme",
 ];
 
 /// Per-driver keys of `[drivers.platform]`: the dual-build platform
@@ -158,10 +249,173 @@ pub const STORAGE_KEYS: &[&str] = &[
 /// `system76_kbd`'s LED is module-only by design (its built-in half
 /// is the shared definitions; the facade registers no keyboard
 /// LED), so `"y"` and `"n"` both leave the LED unregistered and
-/// only `"m"` stages the `.ko` that publishes it. The ACPI
-/// lid/buttons leaf (`acpi_input`, #3947) gets its key when that
-/// crate lands — a key is never invented ahead of the crate.
-pub const PLATFORM_KEYS: &[&str] = &["system76_kbd", "thinkpad_led"];
+/// only `"m"` stages the `.ko` that publishes it. The input leaves
+/// (`acpi_input` #3947, `samsung_hotkey`/`thinkpad_hkey` #3998)
+/// joined once their real-datapath `.ko`s and facade suppression
+/// features existed — a key is never invented ahead of the crate.
+/// The bcm2835 DT leaf keys (tracker #3944, Lane 8) follow the
+/// lane-H keys: their built-in registration lives in the
+/// always-linked `narf-drivers-platform` facade and is suppressed
+/// individually under `"m"`/`"n"` (see `translate`).
+pub const PLATFORM_KEYS: &[&str] = &[
+    "acpi_input",
+    "samsung_hotkey",
+    "system76_kbd",
+    "thinkpad_hkey",
+    "thinkpad_led",
+    "bcm2835_aux_clk",
+    "bcm2835_i2s",
+    "bcm2835_pwm",
+];
+
+/// Leaf keys of `[drivers.serial]`: the bcm2835 mini-UART, whose
+/// built-in registration lives in `narf-drivers-serial`.
+pub const SERIAL_KEYS: &[&str] = &["bcm2835_aux_uart"];
+
+/// The frame feature that suppresses a platform leaf's built-in
+/// registration, emitted for both `"m"` and `"n"`; `"y"` emits
+/// nothing. `system76_kbd` has none: its LED is module-only by
+/// design, so there is no built-in registration to suppress.
+pub fn platform_module_only_feature(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "acpi_input" => "acpi-input-module-only",
+        "samsung_hotkey" => "samsung-hotkey-module-only",
+        "thinkpad_hkey" => "thinkpad-hkey-module-only",
+        "thinkpad_led" => "thinkpad-led-module-only",
+        _ => return None,
+    })
+}
+
+/// Per-driver keys of `[drivers.wireless]`: the dual-build Wi-Fi
+/// family crates under `drivers/wireless/` whose `.ko` carries a
+/// real datapath for at least the ids its facade `*-module-only`
+/// feature unclaims (see the module docs for the partial
+/// remainders). `ath12k` is deliberately absent (admission-refuse
+/// stub, scope call owed, #3944).
+pub const WIRELESS_KEYS: &[&str] = &[
+    "ath9k", "ath10k", "ath11k", "brcm", "iwlwifi", "mt76", "rtl", "rtw",
+];
+
+/// The `narf-drivers-wireless` facade feature that leaves a
+/// wireless family's module-carried ids unclaimed built in.
+/// Emitted for both `"m"` and `"n"`; `"y"` emits nothing.
+pub fn wireless_module_only_feature(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "ath9k" => "ath9k-module-only",
+        "ath10k" => "ath10k-module-only",
+        "ath11k" => "ath11k-module-only",
+        "brcm" => "brcmfmac-module-only",
+        "iwlwifi" => "iwlwifi-module-only",
+        "mt76" => "mt76-module-only",
+        "rtl" => "rtl-module-only",
+        "rtw" => "rtw88-module-only",
+        _ => return None,
+    })
+}
+
+/// Per-driver keys of `[drivers.bluetooth]`: the two standalone
+/// dual-build controller crates under `drivers/bluetooth/`
+/// (`btintel-pcie`, `btusb`). Neither is a facade feature — frame
+/// links both crates unconditionally and each crate's
+/// `module-only` feature suppresses its built-in registration, so
+/// `"n"`/`"m"` translate to the frame `*-no-builtin` forwarding
+/// features (the `intel_npu` shape), never to a dep removal. The
+/// `narf-bluetooth` host stack is not selectable: it stays built
+/// in for the `.ko` controllers to publish into.
+pub const BLUETOOTH_KEYS: &[&str] = &["btintel_pcie", "btusb"];
+
+/// Per-driver keys of `[drivers.thunderbolt]`: the standalone
+/// dual-build USB4 NHI crate (`drivers/thunderbolt`, #4080
+/// remainder item 5). Frame links it unconditionally; its
+/// `module-only` feature suppresses the built-in NHI/CM
+/// initcalls, so `"n"`/`"m"` translate to the frame
+/// `thunderbolt-nhi-no-builtin` forwarding feature (the
+/// bluetooth shape). The `.ko` datapath is ring-0 control
+/// channel only — topology/tunnel programming stays built-in
+/// only, disclosed in that crate.
+pub const THUNDERBOLT_KEYS: &[&str] = &["nhi"];
+
+/// Per-driver keys of `[drivers.video]`: the dual-build UVC
+/// webcam leaf (`drivers/video/uvcvideo`, #4080 remainder). The
+/// built-in binder lives in the USB facade
+/// (`narf-drivers-usb::uvc`, attach cascade), whose existing
+/// `uvc-module-only` feature already leaves VideoControl
+/// (0e/01) interfaces — and the camera's microphone function —
+/// unclaimed built in, so `"m"`/`"n"` emit that facade feature
+/// directly (the usb shape, no frame forwarding feature). The
+/// `.ko` datapath is real: PROBE/COMMIT negotiation and
+/// streaming over the `narf_usb_*` exports, `/dev/video<N>`
+/// through `narf_video_*`, allocating only when probed.
+pub const VIDEO_KEYS: &[&str] = &["uvcvideo"];
+
+/// Per-driver keys of `[drivers.virtio]`: the dual-build
+/// virtio-blk leaf (`drivers/virtio/blk`, #4080 remainder). The
+/// virtio facade's existing `virtio-blk-module-only` feature
+/// already suppresses the built-in `virtio-blk-pci` initcall, so
+/// `"m"`/`"n"` emit that facade feature directly (the video
+/// shape); the transport/console/net built-ins are not
+/// selectable and stay in for the `.ko` to bind through.
+pub const VIRTIO_KEYS: &[&str] = &["blk"];
+
+/// Per-driver keys of `[drivers.gpu]`: the two vendor feature
+/// sets of the always-linked `narf-drivers-gpu` facade (#3976).
+/// `"y"` registers the vendor built in (today's composition);
+/// `"n"` suppresses its built-in PCI initcalls via the facade's
+/// `*-module-only` features, forwarded by frame. `"m"` is NOT
+/// valid: every GPU `.ko` is registration-only until the
+/// datapath KABI (#1027/#3976) lands, so it stays a hard error
+/// through the [`MODULE_CRATES`] gate, never a silent `"n"`.
+/// aspeed/qxl/vmware/sysfb have no facade feature seam yet and
+/// stay built in either way (named remainder on #3976).
+pub const GPU_KEYS: &[&str] = &["amdgpu", "intel"];
+
+/// Per-driver keys of `[drivers.fs]`: the dual-build filesystem
+/// crates whose `.ko` serves paths over `narf_fs_register2`
+/// (#3978). Frame links each crate unconditionally; its
+/// `module-only` feature suppresses the built-in type
+/// registration (fat's root factory included — root mounts are
+/// never module candidates), so `"n"`/`"m"` translate to the
+/// frame `fs-*-no-builtin` forwarding features (the bluetooth
+/// shape). fat/exfat `.ko`s are read-only intermediates until
+/// the phase-2b mutation table; minix likewise registers
+/// read-only; iso9660 is read-only by design. ext4 has no key:
+/// its `"m"` timing/root call is owed (#3978); squashfs/udf/
+/// btrfs have no path-serving `.ko` yet.
+pub const FS_KEYS: &[&str] = &["minix", "iso9660", "fat", "exfat"];
+
+/// Per-driver keys of `[drivers.usb]`: the dual-build USB leaf
+/// crates under `drivers/usb/` (#4080 remainder item 1). Every
+/// leaf's `.ko` is real and CI build-module covers all eleven;
+/// the facade's `*-module-only` features already suppress each
+/// leaf's built-in claim (attach cascade / class registry), so
+/// `"m"`/`"n"` is id ownership, exactly the wireless shape. The
+/// host/HID/hub core is not selectable: it stays built in for
+/// the `.ko` leaves to bind through.
+pub const USB_KEYS: &[&str] = &[
+    "ax88179", "cdc_acm", "cdc_ecm", "cdc_ncm", "ch341", "cp210x", "ftdi", "pl2303", "r8152",
+    "rndis", "storage",
+];
+
+/// The `narf-drivers-usb` facade feature that leaves a USB leaf's
+/// ids unclaimed built in. Emitted for both `"m"` and `"n"`;
+/// `"y"` emits nothing. Four leaves keep their historical short
+/// feature names (`acm`/`ecm`/`ncm`/`msc`).
+pub fn usb_module_only_feature(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "ax88179" => "ax88179-module-only",
+        "cdc_acm" => "acm-module-only",
+        "cdc_ecm" => "ecm-module-only",
+        "cdc_ncm" => "ncm-module-only",
+        "ch341" => "ch341-module-only",
+        "cp210x" => "cp210x-module-only",
+        "ftdi" => "ftdi-module-only",
+        "pl2303" => "pl2303-module-only",
+        "r8152" => "r8152-module-only",
+        "rndis" => "rndis-module-only",
+        "storage" => "msc-module-only",
+        _ => return None,
+    })
+}
 
 /// Key → module-crate census, grounded at the branch tip
 /// (`71a4d518`, rework lane M1): `(group, key, cargo package)`
@@ -170,7 +424,9 @@ pub const PLATFORM_KEYS: &[&str] = &["system76_kbd", "thinkpad_led"];
 /// brings the device up (BAR/DMA, rings, netif/block publish)
 /// instead of returning `-ENOSYS`.
 ///
-/// Valid `"m"` keys (18 of 26):
+/// Valid `"m"` keys (57 of 69: 15 net + 4 storage + `intel_npu` + 4 fs
+/// + 8 platform + 1 serial + 8 wireless + 2 bluetooth + 11 usb
+/// + 1 thunderbolt + 1 video + 1 virtio):
 /// * net `aqc1xx` — full Linux-ported Atlantic driver over the
 ///   module backend (`aq_pci_probe`, rings, 1 ms poller).
 /// * net `atheros` — atl1c (AR813x/AR815x) bring-up over the KABI
@@ -207,6 +463,8 @@ pub const PLATFORM_KEYS: &[&str] = &["system76_kbd", "thinkpad_led"];
 ///   `network::publish`).
 /// * net `vmxnet3` — VMware paravirtual NIC bring-up (shared area,
 ///   one TX/RX queue pair, MSI-X or polled, `network::publish`).
+/// * net `genet` — BCM2711 GENET v5 over the DT datapath KABI
+///   (polled; INTRL2 masked, no GIC-SPI binding export yet).
 /// * storage `nvme` — polled NVMe host, publishes namespaces.
 /// * storage `ahci` — polled AHCI host (#3944 lane 3): HBA
 ///   bring-up, per-port COMRESET/IDENTIFY, READ/WRITE DMA EXT,
@@ -217,12 +475,63 @@ pub const PLATFORM_KEYS: &[&str] = &["system76_kbd", "thinkpad_led"];
 /// * storage `sdhci` — polled SDHCI host (#3944 lane 3): SD
 ///   identification + CMD17/CMD24 PIO, publishes `sd<N>`; eMMC
 ///   stays built-in only.
+/// * accel `intel_npu` — loadable Intel NPU driver (x86_64).
+/// * bluetooth `btintel_pcie` — Intel PCIe Bluetooth controller
+///   over the PCI, firmware and Bluetooth HCI device ABI (the
+///   release image already autoloads this `.ko`; x86_64 only).
+/// * bluetooth `btusb` — USB Bluetooth HCI controller over the
+///   `narf_usb_*` exports, publishing to the built-in host stack
+///   with `narf_hci_register` (plain-HCI controllers; vendor
+///   firmware setup stays with the built-in driver).
+/// * platform `acpi_input` / `samsung_hotkey` / `system76_kbd` /
+///   `thinkpad_hkey` / `thinkpad_led` — the dual-build platform
+///   leaf crates under `drivers/platform/`; a non-`"y"` selection
+///   suppresses the leaf's built-in registration (initcall or
+///   registry subscription) so the `.ko` never double-reports,
+///   and `system76_kbd`'s LED is module-only by design (only
+///   `"m"` stages the `.ko` that publishes it). The ThinkPad
+///   HKEY `.ko` cannot re-assert the mic-mute LED on 0x60C0 (no
+///   cross-module LED-set export yet) — disclosed in that crate;
+///   the KEY_MICMUTE report itself is unaffected.
+/// * wireless `ath9k`/`ath10k`/`ath11k`/`brcm`/`iwlwifi`/`mt76`/
+///   `rtl` — the same family driver in the `.ko` over the netif
+///   bridge + `WIFI` host (ath11k WCN6855 PCIe, brcmfmac PCIe;
+///   AHB/DT and SDIO remainders stay built in).
+/// * wireless `rtw` — RTL8821CU/8822BU USB datapath only; the
+///   rtw88/rtw89 PCIe ids in the `.ko` are registration-only
+///   (`-ENOSYS`) and PCIe stays built in (partial remainder, the
+///   ixgbe precedent). Promoting this row to a PCIe selection
+///   requires the PCIe datapath in the `.ko` first (#3944).
+/// * platform `bcm2835_aux_clk` / `bcm2835_pwm` / `bcm2835_i2s`
+///   and serial `bcm2835_aux_uart` — Pi leaf drivers over the
+///   DT/clock/PWM/serial KABI (leds pattern; built-ins stay in
+///   their facades, suppressed under `"m"`/`"n"`).
+/// * usb `ax88179`/`cdc_acm`/`cdc_ecm`/`cdc_ncm`/`ch341`/
+///   `cp210x`/`ftdi`/`pl2303`/`r8152`/`rndis`/`storage` — the
+///   dual-build USB leaves over the `narf_register_usb_driver`
+///   match; each `.ko` carries the leaf's real datapath (netif,
+///   tty, or block publish) and allocates only when probed, and
+///   the facade suppression feature leaves its ids unclaimed
+///   built in under `"m"`/`"n"` (#4080).
+/// * thunderbolt `nhi` — USB4 NHI ring-0 control channel over
+///   the PCI/DMA KABI (native CM stand-down rules intact,
+///   polled); topology/tunnels remain built-in only (#4080).
+/// * video `uvcvideo` — UVC webcam over the
+///   `narf_register_usb_driver` match (PROBE/COMMIT, streaming,
+///   `/dev/video<N>` publish); the USB facade's
+///   `uvc-module-only` suppression leaves the whole camera,
+///   microphone included, to the `.ko` under `"m"`/`"n"`
+///   (#4080).
+/// * virtio `blk` — virtio-blk over the PCI/DMA/block KABI; the
+///   facade's `virtio-blk-module-only` suppression leaves the
+///   PCI functions to the `.ko` under `"m"`/`"n"` (#4080).
 ///
-/// NOT valid `"m"` (8 keys): every other net key (`bnxt`, `cxgb4`,
-/// `enic`, `genet`) and the RAID-HBA storage keys (`megaraid`,
-/// `mpt3sas`, `smartpqi`, `vmd` — tracker #3944 remainder).
-/// `genet` has no module build at all
-/// (DT-only, built-in). The rest split two ways, and the split
+/// NOT valid `"m"` (10 keys): every other net key (`bnxt`, `cxgb4`,
+/// `e100`, `enic`) and the RAID-HBA storage keys (`megaraid`, `mpt3sas`,
+/// `smartpqi`, `vmd` — tracker #3944 remainder) plus `ata_piix` and
+/// `pvscsi`, built in only (the SCSI disk layer under them has no
+/// block KABI path yet); `e100` has no module form yet either.
+/// The others split two ways, and the split
 /// decides what conversion means (tracker #3944 lane 2):
 /// * `bnxt`/`cxgb4`/`enic` have NO datapath in either build yet —
 ///   explicit refusal markers whose datapath programmes
@@ -242,10 +551,17 @@ pub const PLATFORM_KEYS: &[&str] = &["system76_kbd", "thinkpad_led"];
 /// same change — never invent a row ahead of the crate.
 pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
     ("accel", "intel_npu", "narf-accel"),
+    (
+        "bluetooth",
+        "btintel_pcie",
+        "narf-drivers-bluetooth-btintel-pcie",
+    ),
+    ("bluetooth", "btusb", "narf-drivers-bluetooth-btusb"),
     ("net", "aqc1xx", "narf-drivers-net-aqc1xx"),
     ("net", "atheros", "narf-drivers-net-atheros"),
     ("net", "e1000", "narf-drivers-net-e1000"),
     ("net", "forcedeth", "narf-drivers-net-forcedeth"),
+    ("net", "genet", "narf-drivers-net-genet"),
     ("net", "i40e", "narf-drivers-net-i40e"),
     ("net", "igb", "narf-drivers-net-igb"),
     ("net", "igc", "narf-drivers-net-igc"),
@@ -260,6 +576,12 @@ pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
     ("storage", "nvme", "narf-drivers-nvme"),
     ("storage", "rtsx", "narf-drivers-storage-rtsx"),
     ("storage", "sdhci", "narf-drivers-storage-sdhci"),
+    ("platform", "acpi_input", "narf-drivers-platform-acpi-input"),
+    (
+        "platform",
+        "samsung_hotkey",
+        "narf-drivers-platform-samsung-hotkey",
+    ),
     (
         "platform",
         "system76_kbd",
@@ -267,9 +589,60 @@ pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
     ),
     (
         "platform",
+        "thinkpad_hkey",
+        "narf-drivers-platform-thinkpad-hkey",
+    ),
+    (
+        "platform",
         "thinkpad_led",
         "narf-drivers-platform-thinkpad-led",
     ),
+    (
+        "platform",
+        "bcm2835_aux_clk",
+        "narf-drivers-platform-bcm2835-aux-clk",
+    ),
+    (
+        "platform",
+        "bcm2835_i2s",
+        "narf-drivers-platform-bcm2835-i2s",
+    ),
+    (
+        "platform",
+        "bcm2835_pwm",
+        "narf-drivers-platform-bcm2835-pwm",
+    ),
+    (
+        "serial",
+        "bcm2835_aux_uart",
+        "narf-drivers-serial-bcm2835-aux-uart",
+    ),
+    ("wireless", "ath9k", "narf-drivers-wireless-ath9k"),
+    ("wireless", "ath10k", "narf-drivers-wireless-ath10k"),
+    ("wireless", "ath11k", "narf-drivers-wireless-ath11k"),
+    ("wireless", "brcm", "narf-drivers-wireless-brcm"),
+    ("wireless", "iwlwifi", "narf-drivers-wireless-iwlwifi"),
+    ("wireless", "mt76", "narf-drivers-wireless-mt76"),
+    ("wireless", "rtl", "narf-drivers-wireless-rtl"),
+    ("wireless", "rtw", "narf-drivers-wireless-rtw"),
+    ("usb", "ax88179", "narf-drivers-usb-ax88179"),
+    ("usb", "cdc_acm", "narf-drivers-usb-cdc-acm"),
+    ("usb", "cdc_ecm", "narf-drivers-usb-cdc-ecm"),
+    ("usb", "cdc_ncm", "narf-drivers-usb-cdc-ncm"),
+    ("usb", "ch341", "narf-drivers-usb-ch341"),
+    ("usb", "cp210x", "narf-drivers-usb-cp210x"),
+    ("usb", "ftdi", "narf-drivers-usb-ftdi"),
+    ("usb", "pl2303", "narf-drivers-usb-pl2303"),
+    ("usb", "r8152", "narf-drivers-usb-r8152"),
+    ("usb", "rndis", "narf-drivers-usb-rndis"),
+    ("usb", "storage", "narf-drivers-usb-storage"),
+    ("thunderbolt", "nhi", "narf-drivers-thunderbolt"),
+    ("video", "uvcvideo", "narf-drivers-video-uvcvideo"),
+    ("virtio", "blk", "narf-drivers-virtio-blk"),
+    ("fs", "minix", "narf-drivers-fs-minix"),
+    ("fs", "iso9660", "narf-drivers-fs-iso9660"),
+    ("fs", "fat", "narf-drivers-fs-fat"),
+    ("fs", "exfat", "narf-drivers-fs-exfat"),
 ];
 
 /// One `"m"` key's module-crate identity: what the build wiring
@@ -341,6 +714,26 @@ pub struct DriverConfig {
     pub accel: BTreeMap<&'static str, Selection>,
     /// `[drivers.platform]`, one entry per key in [`PLATFORM_KEYS`].
     pub platform: BTreeMap<&'static str, Selection>,
+    /// `[drivers.serial]`, one entry per key in [`SERIAL_KEYS`].
+    pub serial: BTreeMap<&'static str, Selection>,
+    /// `[drivers.wireless]`, one entry per key in [`WIRELESS_KEYS`].
+    pub wireless: BTreeMap<&'static str, Selection>,
+    /// `[drivers.bluetooth]`, one entry per key in
+    /// [`BLUETOOTH_KEYS`].
+    pub bluetooth: BTreeMap<&'static str, Selection>,
+    /// `[drivers.usb]`, one entry per key in [`USB_KEYS`].
+    pub usb: BTreeMap<&'static str, Selection>,
+    /// `[drivers.thunderbolt]`, one entry per key in
+    /// [`THUNDERBOLT_KEYS`].
+    pub thunderbolt: BTreeMap<&'static str, Selection>,
+    /// `[drivers.video]`, one entry per key in [`VIDEO_KEYS`].
+    pub video: BTreeMap<&'static str, Selection>,
+    /// `[drivers.virtio]`, one entry per key in [`VIRTIO_KEYS`].
+    pub virtio: BTreeMap<&'static str, Selection>,
+    /// `[drivers.gpu]`, one entry per key in [`GPU_KEYS`].
+    pub gpu: BTreeMap<&'static str, Selection>,
+    /// `[drivers.fs]`, one entry per key in [`FS_KEYS`].
+    pub fs: BTreeMap<&'static str, Selection>,
 }
 
 impl DriverConfig {
@@ -353,6 +746,21 @@ impl DriverConfig {
             storage: STORAGE_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
             accel: BTreeMap::from([("intel_npu", Selection::Yes)]),
             platform: PLATFORM_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
+            serial: SERIAL_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
+            wireless: WIRELESS_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
+            bluetooth: BLUETOOTH_KEYS
+                .iter()
+                .map(|k| (*k, Selection::Yes))
+                .collect(),
+            usb: USB_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
+            thunderbolt: THUNDERBOLT_KEYS
+                .iter()
+                .map(|k| (*k, Selection::Yes))
+                .collect(),
+            video: VIDEO_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
+            virtio: VIRTIO_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
+            gpu: GPU_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
+            fs: FS_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
         }
     }
 }
@@ -449,13 +857,15 @@ pub fn parse(text: &str, file: &Path) -> Result<DriverConfig> {
                 "storage" => (STORAGE_KEYS, &mut config.storage),
                 "accel" => (&["intel_npu"], &mut config.accel),
                 "platform" => (PLATFORM_KEYS, &mut config.platform),
-                "gpu" => {
-                    bail!(
-                        "unknown table in {}: [drivers.gpu] has no selection surface yet — \
-                     the gpu keys (amdgpu, intel) become valid in lane 2",
-                        file.display()
-                    );
-                }
+                "serial" => (SERIAL_KEYS, &mut config.serial),
+                "wireless" => (WIRELESS_KEYS, &mut config.wireless),
+                "bluetooth" => (BLUETOOTH_KEYS, &mut config.bluetooth),
+                "usb" => (USB_KEYS, &mut config.usb),
+                "thunderbolt" => (THUNDERBOLT_KEYS, &mut config.thunderbolt),
+                "video" => (VIDEO_KEYS, &mut config.video),
+                "virtio" => (VIRTIO_KEYS, &mut config.virtio),
+                "gpu" => (GPU_KEYS, &mut config.gpu),
+                "fs" => (FS_KEYS, &mut config.fs),
                 other => {
                     bail!(
                         "unknown table in {}: [drivers.{other}] has no selection surface yet",
@@ -584,6 +994,15 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
         ("storage", &config.storage),
         ("accel", &config.accel),
         ("platform", &config.platform),
+        ("serial", &config.serial),
+        ("wireless", &config.wireless),
+        ("bluetooth", &config.bluetooth),
+        ("usb", &config.usb),
+        ("thunderbolt", &config.thunderbolt),
+        ("video", &config.video),
+        ("virtio", &config.virtio),
+        ("gpu", &config.gpu),
+        ("fs", &config.fs),
     ] {
         for (key, selection) in keys {
             if *selection != Selection::Module {
@@ -595,7 +1014,7 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
             else {
                 bail!(
                     "--config {} selects {key:?} = \"m\" in [drivers.{group}], but no loadable module \
-                     can be built for it (design §5.2/§5.6): its module crate is registration-only — \
+                     can be built for it (design §5.2/§5.6): its module crate is missing or registration-only — \
                      the module probe registers the PCI id and returns `-ENOSYS` (for bnxt/cxgb4/enic \
                      there is no datapath in either build yet, #3948/#3949/#3950; for the rest the built-in \
                      datapath is not yet wired over the KABI). A driver with no real-datapath \
@@ -645,12 +1064,102 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
         features.push("intel-npu-no-builtin".to_string());
     }
     // Platform leaves: the facade is always built in, so `"y"` emits
-    // nothing and a non-`"y"` thinkpad_led suppresses its built-in
-    // initcall (the .ko then owns the LEDs; loading it over a live
-    // built-in registration would double-register). system76_kbd
-    // needs no suppression: its LED is module-only already.
-    if config.platform["thinkpad_led"] != Selection::Yes {
-        features.push("thinkpad-led-module-only".to_string());
+    // nothing and a non-`"y"` leaf suppresses its built-in
+    // registration (the .ko then owns the device; loading it over a
+    // live built-in registration would double-register/report).
+    // system76_kbd needs no suppression: its LED is module-only
+    // already.
+    for (key, selection) in &config.platform {
+        if *selection != Selection::Yes {
+            if let Some(feature) = platform_module_only_feature(key) {
+                features.push(feature.to_string());
+            }
+        }
+    }
+    // bcm2835 leaves: facades are always linked, so non-"y"
+    // suppresses the built-in registration by frame feature.
+    // Only the bcm2835 keys: system76_kbd/thinkpad_led have no
+    // `*-no-builtin` frame feature.
+    for (key, selection) in config
+        .platform
+        .iter()
+        .chain(config.serial.iter())
+        .filter(|(key, _)| key.starts_with("bcm2835_"))
+    {
+        if *selection != Selection::Yes {
+            features.push(format!("{}-no-builtin", key.replace('_', "-")));
+        }
+    }
+    // Wireless: `"y"` is today's composition (no feature); `"m"`
+    // and `"n"` both unclaim the module-carried ids built in via
+    // the facade's `*-module-only` feature — `"m"` additionally
+    // recorded the crate in the module set above. Partial
+    // remainders (ath11k AHB, brcm SDIO, rtw PCIe) stay built in
+    // either way; see the module docs.
+    for (key, selection) in &config.wireless {
+        if *selection != Selection::Yes {
+            let feature = wireless_module_only_feature(key)
+                .expect("every WIRELESS_KEYS key has a module-only feature");
+            features.push(format!("narf-drivers-wireless/{feature}"));
+        }
+    }
+    // Bluetooth controllers are linked unconditionally (like
+    // accel): "n"/"m" suppress the built-in registration through
+    // each crate's `module-only` feature, forwarded by frame's
+    // `*-no-builtin` features. "m" additionally stages the `.ko`
+    // via the module set above; the host stack stays built in.
+    if config.bluetooth["btintel_pcie"] != Selection::Yes {
+        features.push("btintel-pcie-no-builtin".to_string());
+    }
+    if config.bluetooth["btusb"] != Selection::Yes {
+        features.push("btusb-no-builtin".to_string());
+    }
+    // USB leaves: the wireless shape — `"y"` is today's
+    // composition (no feature); `"m"`/`"n"` unclaim the leaf's
+    // ids built in via the facade's `*-module-only` feature,
+    // `"m"` additionally staging the `.ko` via the module set.
+    for (key, selection) in &config.usb {
+        if *selection != Selection::Yes {
+            let feature =
+                usb_module_only_feature(key).expect("every USB_KEYS key has a module-only feature");
+            features.push(format!("narf-drivers-usb/{feature}"));
+        }
+    }
+    // Thunderbolt NHI: linked unconditionally (bluetooth shape);
+    // "n"/"m" suppress the built-in initcalls, "m" also stages
+    // the .ko via the module set above.
+    if config.thunderbolt["nhi"] != Selection::Yes {
+        features.push("thunderbolt-nhi-no-builtin".to_string());
+    }
+    // Video UVC: the usb shape — "m"/"n" unclaim the camera
+    // built in via the USB facade's existing suppression
+    // feature, "m" additionally staging the .ko.
+    if config.video["uvcvideo"] != Selection::Yes {
+        features.push("narf-drivers-usb/uvc-module-only".to_string());
+    }
+    // Virtio-blk: the video shape — "m"/"n" suppress the
+    // built-in PCI initcall via the facade feature, "m" also
+    // staging the .ko.
+    if config.virtio["blk"] != Selection::Yes {
+        features.push("narf-drivers-virtio/virtio-blk-module-only".to_string());
+    }
+    // GPU vendors: facade always linked (bluetooth shape); "n"
+    // suppresses the vendor's built-in PCI registration. "m"
+    // never reaches here — the MODULE_CRATES gate above refuses
+    // it until a GPU .ko carries a real datapath (#3976).
+    if config.gpu["amdgpu"] != Selection::Yes {
+        features.push("amdgpu-no-builtin".to_string());
+    }
+    if config.gpu["intel"] != Selection::Yes {
+        features.push("intel-gpu-no-builtin".to_string());
+    }
+    // Filesystems: linked unconditionally (bluetooth shape);
+    // "n"/"m" suppress the built-in type registration so the
+    // .ko can claim the name, "m" also staging it (#3978).
+    for (key, selection) in &config.fs {
+        if *selection != Selection::Yes {
+            features.push(format!("fs-{key}-no-builtin"));
+        }
     }
     Ok(ResolvedConfig {
         no_default_features: true,
@@ -729,6 +1238,50 @@ mod tests {
     }
 
     #[test]
+    fn bluetooth_config_selects_only_one_driver_form() {
+        // "m": suppression feature + module set entry, per key.
+        // "n": suppression feature only. "y"/unspecified: neither.
+        for (key, feature, package) in [
+            (
+                "btintel_pcie",
+                "btintel-pcie-no-builtin",
+                "narf-drivers-bluetooth-btintel-pcie",
+            ),
+            ("btusb", "btusb-no-builtin", "narf-drivers-bluetooth-btusb"),
+        ] {
+            for (value, module_count) in [("m", 1), ("n", 0)] {
+                let config = resolve_text(&format!("[drivers.bluetooth]\n{key} = \"{value}\"\n"))
+                    .expect("bluetooth selection");
+                assert!(
+                    config.features.iter().any(|f| f == feature),
+                    "{key}={value} suppresses the built-in"
+                );
+                assert_eq!(config.modules.len(), module_count, "{key}={value}");
+                if let Some(module) = config.modules.first() {
+                    assert_eq!(module.group, "bluetooth");
+                    assert_eq!(module.key, key);
+                    assert_eq!(module.package, package);
+                }
+            }
+            let config = resolve_text(&format!("[drivers.bluetooth]\n{key} = \"y\"\n"))
+                .expect("bluetooth y");
+            assert!(!config.features.iter().any(|f| f == feature));
+            assert!(config.modules.is_empty());
+        }
+        // Both "m" at once: stable (alphabetical) module order.
+        let config = resolve_text("[drivers.bluetooth]\nbtusb = \"m\"\nbtintel_pcie = \"m\"\n")
+            .expect("both bluetooth m");
+        assert_eq!(
+            config.modules.iter().map(|m| m.key).collect::<Vec<_>>(),
+            vec!["btintel_pcie", "btusb"]
+        );
+        // Unknown bluetooth key is a hard error naming the table.
+        let err = resolve_text("[drivers.bluetooth]\nhci_uart = \"y\"\n")
+            .expect_err("unknown bluetooth key must fail");
+        assert!(err.to_string().contains("hci_uart"), "{err}");
+    }
+
+    #[test]
     fn mm_kswapd_threads_parses_and_validates() {
         let resolved = resolve_text("[mm]\nkswapd_threads_per_node = 4\n").expect("mm key");
         assert_eq!(resolved.mm_kswapd_threads_per_node, Some(4));
@@ -756,6 +1309,58 @@ mod tests {
         assert_eq!(resolved.features, all_features());
         assert!(resolved.modules.is_empty(), "all has no \"m\" keys");
         assert_eq!(resolved.source, root.join("configs/all.toml"));
+    }
+
+    #[test]
+    fn kexec_demo_preset_is_statically_complete() {
+        // The kexec demo ships one bzImage with no module tree to
+        // autoload from (#4008), so its preset must express every
+        // selection key as "y" — including [drivers.accel], which
+        // `all.toml` leaves to the default. Resolved values cannot
+        // prove that (unspecified keys default to "y"), so the raw
+        // text is checked key by key: a new selection surface
+        // fails here until the preset names it.
+        let root = workspace_root();
+        let resolved = resolve("kexec-demo", &root).expect("configs/kexec-demo.toml resolves");
+        assert_eq!(resolved.features, all_features());
+        assert!(resolved.modules.is_empty(), "kexec-demo stages no modules");
+        assert_eq!(resolved.source, root.join("configs/kexec-demo.toml"));
+        let text = std::fs::read_to_string(&resolved.source).expect("read configs/kexec-demo.toml");
+        let groups: [(&str, &[&str]); 13] = [
+            ("net", NET_KEYS),
+            ("storage", STORAGE_KEYS),
+            ("accel", &["intel_npu"]),
+            ("platform", PLATFORM_KEYS),
+            ("serial", SERIAL_KEYS),
+            ("wireless", WIRELESS_KEYS),
+            ("bluetooth", BLUETOOTH_KEYS),
+            ("usb", USB_KEYS),
+            ("thunderbolt", THUNDERBOLT_KEYS),
+            ("video", VIDEO_KEYS),
+            ("virtio", VIRTIO_KEYS),
+            ("gpu", GPU_KEYS),
+            ("fs", FS_KEYS),
+        ];
+        let mut expressed = 0;
+        for (group, keys) in groups {
+            assert!(
+                text.contains(&format!("[drivers.{group}]")),
+                "kexec-demo is missing [drivers.{group}]"
+            );
+            for key in keys {
+                assert!(
+                    text.contains(&format!("{key} = \"y\"")),
+                    "kexec-demo must express {key:?} = \"y\" in [drivers.{group}]"
+                );
+                expressed += 1;
+            }
+        }
+        // 19 net + 10 storage + 1 accel + 8 platform + 1 serial +
+        // 8 wireless + 2 bluetooth + 11 usb + 1 thunderbolt +
+        // 1 video + 1 virtio + 2 gpu + 4 fs.
+        assert_eq!(expressed, 69);
+        assert!(!text.contains("= \"m\""), "kexec-demo has no \"m\" keys");
+        assert!(!text.contains("= \"n\""), "kexec-demo has no \"n\" keys");
     }
 
     #[test]
@@ -787,9 +1392,239 @@ mod tests {
         let root = workspace_root();
         let resolved = resolve("minimal", &root).expect("configs/minimal.toml resolves");
         assert!(resolved.no_default_features);
-        assert_eq!(resolved.features, vec!["user-task-smp".to_string()]);
+        // Core plus every wireless family's unclaim feature and
+        // both Bluetooth controllers' no-builtin features: the
+        // wireless facade and Bluetooth crates are always compiled
+        // in, so "n" there is id-unclaim / registration
+        // suppression, not code exclusion (module docs).
+        let mut expected = vec!["user-task-smp".to_string()];
+        let mut wireless: Vec<&str> = WIRELESS_KEYS.to_vec();
+        wireless.sort_unstable();
+        expected.extend(wireless.iter().map(|key| {
+            format!(
+                "narf-drivers-wireless/{}",
+                wireless_module_only_feature(key).expect("wireless key feature")
+            )
+        }));
+        expected.push("btintel-pcie-no-builtin".to_string());
+        expected.push("btusb-no-builtin".to_string());
+        let mut usb: Vec<&str> = USB_KEYS.to_vec();
+        usb.sort_unstable();
+        expected.extend(usb.iter().map(|key| {
+            format!(
+                "narf-drivers-usb/{}",
+                usb_module_only_feature(key).expect("usb key feature")
+            )
+        }));
+        expected.push("thunderbolt-nhi-no-builtin".to_string());
+        expected.push("narf-drivers-usb/uvc-module-only".to_string());
+        expected.push("narf-drivers-virtio/virtio-blk-module-only".to_string());
+        expected.push("amdgpu-no-builtin".to_string());
+        expected.push("intel-gpu-no-builtin".to_string());
+        let mut fs: Vec<&str> = FS_KEYS.to_vec();
+        fs.sort_unstable();
+        expected.extend(fs.iter().map(|key| format!("fs-{key}-no-builtin")));
+        assert_eq!(resolved.features, expected);
         assert!(resolved.modules.is_empty(), "minimal has no \"m\" keys");
         assert_eq!(resolved.source, root.join("configs/minimal.toml"));
+    }
+
+    #[test]
+    fn embedded_preset_is_dt_board_only() {
+        // Issue #1062: the embedded profile builds in only the
+        // DT-board drivers with a selection surface (genet MAC,
+        // SDHCI storage); every PCI/desktop family is out.
+        let root = workspace_root();
+        let resolved = resolve("embedded", &root).expect("configs/embedded.toml resolves");
+        assert!(resolved.no_default_features);
+        assert!(resolved.modules.is_empty(), "embedded has no \"m\" keys");
+        assert_eq!(resolved.source, root.join("configs/embedded.toml"));
+        assert!(
+            resolved
+                .features
+                .iter()
+                .any(|feature| feature.contains("genet")),
+            "genet built in: {:?}",
+            resolved.features
+        );
+        assert!(
+            resolved
+                .features
+                .iter()
+                .any(|feature| feature.contains("sdhci")),
+            "sdhci built in: {:?}",
+            resolved.features
+        );
+        for excluded in ["e1000", "nvme", "realtek", "ixgbe"] {
+            assert!(
+                !resolved
+                    .features
+                    .iter()
+                    .any(|feature| feature.contains(excluded)),
+                "{excluded} must be out of embedded: {:?}",
+                resolved.features
+            );
+        }
+        // Exact census (#1062): the preset resolves to precisely
+        // this feature set — core, the two DT-board built-ins
+        // with their group gates, and the unclaim/suppression
+        // features for every family the preset turns out. A new
+        // selection surface defaulting to "y" changes this set
+        // and must be decided into or out of embedded here, not
+        // silently ride along.
+        let mut expected = vec![
+            "user-task-smp".to_string(),
+            "drivers-net".to_string(),
+            "narf-drivers-net/genet".to_string(),
+            "drivers-storage".to_string(),
+            "narf-drivers-storage/sdhci".to_string(),
+            "btintel-pcie-no-builtin".to_string(),
+            "btusb-no-builtin".to_string(),
+            "thunderbolt-nhi-no-builtin".to_string(),
+            "narf-drivers-usb/uvc-module-only".to_string(),
+            "narf-drivers-virtio/virtio-blk-module-only".to_string(),
+            "amdgpu-no-builtin".to_string(),
+            "intel-gpu-no-builtin".to_string(),
+            "fs-minix-no-builtin".to_string(),
+            "fs-iso9660-no-builtin".to_string(),
+            "fs-fat-no-builtin".to_string(),
+            "fs-exfat-no-builtin".to_string(),
+        ];
+        expected.extend(WIRELESS_KEYS.iter().map(|key| {
+            format!(
+                "narf-drivers-wireless/{}",
+                wireless_module_only_feature(key).expect("wireless key feature")
+            )
+        }));
+        expected.extend(USB_KEYS.iter().map(|key| {
+            format!(
+                "narf-drivers-usb/{}",
+                usb_module_only_feature(key).expect("usb key feature")
+            )
+        }));
+        let mut got = resolved.features.clone();
+        got.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(got, expected, "embedded census drifted");
+        // Budget table (#1062): at-ceiling fits, one byte over
+        // names exactly the exceeded budget.
+        let budget = FootprintBudget::EMBEDDED;
+        assert!(budget
+            .violations(
+                budget.image_compressed_bytes,
+                budget.image_uncompressed_bytes,
+                budget.idle_ram_bytes,
+            )
+            .is_empty());
+        assert_eq!(
+            budget.violations(budget.image_compressed_bytes + 1, 0, 0),
+            vec!["image_compressed"]
+        );
+        assert_eq!(
+            budget.violations(
+                0,
+                budget.image_uncompressed_bytes + 1,
+                budget.idle_ram_bytes + 1
+            ),
+            vec!["image_uncompressed", "idle_ram"]
+        );
+    }
+
+    #[test]
+    fn wireless_selection_unclaims_and_stages() {
+        // "m": module set + unclaim feature. "n": unclaim only.
+        // "y" (and unspecified): neither.
+        let resolved = resolve_text("[drivers.wireless]\nath11k = \"m\"\nrtw = \"n\"\n")
+            .expect("wireless m/n resolves");
+        assert_eq!(
+            resolved.modules,
+            vec![ModuleSelection {
+                group: "wireless",
+                key: "ath11k",
+                package: "narf-drivers-wireless-ath11k",
+            }]
+        );
+        for feature in [
+            "narf-drivers-wireless/ath11k-module-only",
+            "narf-drivers-wireless/rtw88-module-only",
+        ] {
+            assert!(
+                resolved.features.contains(&feature.to_string()),
+                "missing {feature}: {:?}",
+                resolved.features
+            );
+        }
+        assert!(
+            !resolved
+                .features
+                .iter()
+                .any(|f| f.contains("mt76-module-only")),
+            "unspecified wireless keys default to \"y\": {:?}",
+            resolved.features
+        );
+        // Every wireless key is a valid "m" (real datapath for the
+        // ids its unclaim feature covers; rtw is USB-only with a
+        // PCIe built-in remainder).
+        for key in WIRELESS_KEYS {
+            let resolved = resolve_text(&format!("[drivers.wireless]\n{key} = \"m\"\n"))
+                .expect("wireless \"m\" resolves");
+            assert_eq!(resolved.modules.len(), 1, "key {key:?}");
+            assert_eq!(resolved.modules[0].group, "wireless");
+        }
+        // ath12k has no key until its scope call lands (#3944):
+        // naming it is an unknown-key hard error, never a silent
+        // admission-refuse selection.
+        let err = load_file(&write_temp(
+            "[drivers.wireless]\nath12k = \"m\"\n",
+            "ath12k-key",
+        ))
+        .expect_err("ath12k must not be a wireless key yet");
+        assert!(
+            err.to_string().contains("ath12k"),
+            "error names the key: {err}"
+        );
+    }
+
+    #[test]
+    fn usb_selection_unclaims_and_stages() {
+        // "m": module set + unclaim feature. "n": unclaim only.
+        // "y" (and unspecified): neither. Every USB key is a valid
+        // "m" (real datapath .ko, CI build-module covered).
+        let resolved = resolve_text("[drivers.usb]\nftdi = \"m\"\nstorage = \"n\"\n")
+            .expect("usb m/n resolves");
+        assert_eq!(
+            resolved.modules,
+            vec![ModuleSelection {
+                group: "usb",
+                key: "ftdi",
+                package: "narf-drivers-usb-ftdi",
+            }]
+        );
+        for feature in [
+            "narf-drivers-usb/ftdi-module-only",
+            "narf-drivers-usb/msc-module-only",
+        ] {
+            assert!(
+                resolved.features.contains(&feature.to_string()),
+                "missing {feature}: {:?}",
+                resolved.features
+            );
+        }
+        assert!(
+            !resolved
+                .features
+                .iter()
+                .any(|f| f.contains("ch341-module-only")),
+            "unspecified usb keys default to \"y\": {:?}",
+            resolved.features
+        );
+        for &key in USB_KEYS {
+            let resolved = resolve_text(&format!("[drivers.usb]\n{key} = \"m\"\n"))
+                .expect("usb \"m\" resolves");
+            assert_eq!(resolved.modules.len(), 1, "key {key:?}");
+            assert_eq!(resolved.modules[0].group, "usb");
+            assert_eq!(resolved.modules[0].key, key);
+        }
     }
 
     #[test]
@@ -816,6 +1651,42 @@ mod tests {
             assert_eq!(
                 storage_keys, expected_keys,
                 "preset {name} is missing storage keys"
+            );
+            let wireless_keys: std::collections::BTreeSet<_> =
+                config.wireless.keys().copied().collect();
+            let expected_wireless: std::collections::BTreeSet<_> =
+                WIRELESS_KEYS.iter().copied().collect();
+            assert_eq!(
+                wireless_keys, expected_wireless,
+                "preset {name} is missing wireless keys"
+            );
+            assert_eq!(
+                config.bluetooth.keys().copied().collect::<Vec<_>>(),
+                BLUETOOTH_KEYS,
+                "preset {name} is missing bluetooth keys"
+            );
+            let usb_keys: std::collections::BTreeSet<_> = config.usb.keys().copied().collect();
+            let expected_usb: std::collections::BTreeSet<_> = USB_KEYS.iter().copied().collect();
+            assert_eq!(usb_keys, expected_usb, "preset {name} is missing usb keys");
+            assert_eq!(
+                config.thunderbolt.keys().copied().collect::<Vec<_>>(),
+                THUNDERBOLT_KEYS,
+                "preset {name} is missing thunderbolt keys"
+            );
+            assert_eq!(
+                config.video.keys().copied().collect::<Vec<_>>(),
+                VIDEO_KEYS,
+                "preset {name} is missing video keys"
+            );
+            assert_eq!(
+                config.virtio.keys().copied().collect::<Vec<_>>(),
+                VIRTIO_KEYS,
+                "preset {name} is missing virtio keys"
+            );
+            assert_eq!(
+                config.gpu.keys().copied().collect::<Vec<_>>(),
+                GPU_KEYS,
+                "preset {name} is missing gpu keys"
             );
         }
         assert!(available_presets(&root).contains(&"all".to_string()));
@@ -908,11 +1779,31 @@ mod tests {
                 }],
                 "key {key:?} must resolve to exactly its own module crate"
             );
-            let builtin = if key == "nvme" {
-                "drivers-nvme".to_string()
-            } else {
-                format!("narf-drivers-{group}/{key}")
+            let builtin = match (group, key) {
+                ("storage", "nvme") => "drivers-nvme".to_string(),
+                ("accel", "intel_npu") => "intel-npu-no-builtin".to_string(),
+                ("bluetooth", "btintel_pcie") => "btintel-pcie-no-builtin".to_string(),
+                ("bluetooth", "btusb") => "btusb-no-builtin".to_string(),
+                ("thunderbolt", "nhi") => "thunderbolt-nhi-no-builtin".to_string(),
+                ("video", "uvcvideo") => "narf-drivers-usb/uvc-module-only".to_string(),
+                ("virtio", "blk") => "narf-drivers-virtio/virtio-blk-module-only".to_string(),
+                ("fs", key) => format!("fs-{key}-no-builtin"),
+                _ => format!("narf-drivers-{group}/{key}"),
             };
+            // Accel/bluetooth/thunderbolt/video/virtio "m" keys DO emit their no-builtin
+            // suppression feature (that is what keeps the linked
+            // built-in from binding); every other "m" key must
+            // emit no built-in feature at all.
+            if matches!(
+                group,
+                "accel" | "bluetooth" | "thunderbolt" | "video" | "virtio" | "fs"
+            ) {
+                assert!(
+                    resolved.features.contains(&builtin),
+                    "valid \"m\" key {key:?} must emit suppression feature {builtin:?}"
+                );
+                continue;
+            }
             assert!(
                 !resolved.features.contains(&builtin),
                 "valid \"m\" key {key:?} must not emit built-in feature {builtin:?}"
@@ -1083,13 +1974,30 @@ mod tests {
     }
 
     #[test]
-    fn gpu_table_errors_in_lane_1() {
-        let err = load_file(&write_temp("[drivers.gpu]\namdgpu = \"y\"\n", "gpu"))
-            .expect_err("[drivers.gpu] must fail in lane 1");
-        assert!(
-            err.to_string().contains("lane 2"),
-            "error says when it lands: {err}"
-        );
+    fn gpu_table_selects_y_n_and_refuses_m() {
+        // #3976: y = today's composition, n = suppression
+        // feature, m = hard error (registration-only .ko).
+        for (key, feature) in [
+            ("amdgpu", "amdgpu-no-builtin"),
+            ("intel", "intel-gpu-no-builtin"),
+        ] {
+            let config =
+                resolve_text(&format!("[drivers.gpu]\n{key} = \"n\"\n")).expect("gpu n resolves");
+            assert!(
+                config.features.iter().any(|f| f == feature),
+                "{key}=n suppresses the built-in"
+            );
+            assert!(config.modules.is_empty());
+            let config =
+                resolve_text(&format!("[drivers.gpu]\n{key} = \"y\"\n")).expect("gpu y resolves");
+            assert!(!config.features.iter().any(|f| f == feature));
+            let err = resolve_text(&format!("[drivers.gpu]\n{key} = \"m\"\n"))
+                .expect_err("gpu m must fail until datapath KABI");
+            assert!(err.to_string().contains(key), "{err}");
+        }
+        let err =
+            resolve_text("[drivers.gpu]\nnvidia = \"y\"\n").expect_err("unknown gpu key must fail");
+        assert!(err.to_string().contains("nvidia"), "{err}");
     }
 
     #[test]
@@ -1166,8 +2074,10 @@ mod tests {
         let storage = std::fs::read_to_string(root.join("drivers/storage/Cargo.toml"))
             .expect("read storage facade manifest");
         for key in STORAGE_KEYS.iter().filter(|k| **k != "nvme") {
+            // Package names are hyphenated.
+            let package = key.replace('_', "-");
             assert!(
-                storage.contains(&format!("{key} = [\"dep:narf-drivers-storage-{key}\"]")),
+                storage.contains(&format!("{key} = [\"dep:narf-drivers-storage-{package}\"]")),
                 "storage key {key:?} has no per-driver feature in drivers/storage/Cargo.toml"
             );
         }
@@ -1177,6 +2087,72 @@ mod tests {
             nvme.contains("default = [\"builtin\"]"),
             "nvme is the dual-build crate"
         );
+        // Wireless keys are grounded in the facade's
+        // `*-module-only` features plus a dual-build family crate
+        // per key (the translator's MODULE_CRATES package).
+        let wireless = std::fs::read_to_string(root.join("drivers/wireless/Cargo.toml"))
+            .expect("read wireless facade manifest");
+        for key in WIRELESS_KEYS {
+            let feature = wireless_module_only_feature(key).expect("wireless key feature");
+            assert!(
+                wireless.contains(&format!("{feature} = []")),
+                "wireless key {key:?} has no {feature} feature in drivers/wireless/Cargo.toml"
+            );
+            let manifest =
+                std::fs::read_to_string(root.join(format!("drivers/wireless/{key}/Cargo.toml")))
+                    .expect("read wireless family manifest");
+            let package = MODULE_CRATES
+                .iter()
+                .find(|(group, k, _)| *group == "wireless" && k == key)
+                .map(|(_, _, package)| *package)
+                .expect("wireless key has a MODULE_CRATES row");
+            assert!(
+                manifest.contains(&format!("name         = \"{package}\""))
+                    || manifest.contains(&format!("name = \"{package}\"")),
+                "wireless key {key:?} manifest does not name package {package:?}"
+            );
+            assert!(
+                manifest.contains("module = ["),
+                "wireless key {key:?} crate has no module feature"
+            );
+        }
+        // Bluetooth keys ground in the standalone dual-build
+        // crates: each declares builtin/module/module-only, and
+        // frame forwards the no-builtin suppression features.
+        for (key, dir, package) in [
+            (
+                "btintel_pcie",
+                "btintel-pcie",
+                "narf-drivers-bluetooth-btintel-pcie",
+            ),
+            ("btusb", "btusb", "narf-drivers-bluetooth-btusb"),
+        ] {
+            assert!(BLUETOOTH_KEYS.contains(&key));
+            let manifest =
+                std::fs::read_to_string(root.join(format!("drivers/bluetooth/{dir}/Cargo.toml")))
+                    .expect("read bluetooth driver manifest");
+            assert!(
+                manifest.contains(&format!("name         = \"{package}\"")),
+                "{key} package name grounds the MODULE_CRATES row"
+            );
+            for feature in ["builtin = [", "module = [", "module-only = []"] {
+                assert!(
+                    manifest.contains(feature),
+                    "{key} declares {feature} (dual-build + suppression)"
+                );
+            }
+        }
+        let frame =
+            std::fs::read_to_string(root.join("frame/Cargo.toml")).expect("read frame/Cargo.toml");
+        for feature in [
+            "btintel-pcie-no-builtin = [\"narf-drivers-bluetooth-btintel-pcie/module-only\"]",
+            "btusb-no-builtin = [\"narf-drivers-bluetooth-btusb/module-only\"]",
+        ] {
+            assert!(
+                frame.contains(feature),
+                "frame forwards {feature} for the bluetooth table"
+            );
+        }
     }
 
     #[test]
@@ -1224,8 +2200,51 @@ mod tests {
         assert!(!resolved
             .features
             .contains(&"thinkpad-led-module-only".to_string()));
+        // The input leaves (#3947/#3998): "m" stages the real .ko
+        // and suppresses the built-in subscription/initcall so each
+        // event reports once; "n" suppresses without staging.
+        for (key, package, feature) in [
+            (
+                "acpi_input",
+                "narf-drivers-platform-acpi-input",
+                "acpi-input-module-only",
+            ),
+            (
+                "samsung_hotkey",
+                "narf-drivers-platform-samsung-hotkey",
+                "samsung-hotkey-module-only",
+            ),
+            (
+                "thinkpad_hkey",
+                "narf-drivers-platform-thinkpad-hkey",
+                "thinkpad-hkey-module-only",
+            ),
+        ] {
+            let resolved = resolve_text(&format!("[drivers.platform]\n{key} = \"m\"\n"))
+                .unwrap_or_else(|e| panic!("{key} \"m\" resolves: {e}"));
+            assert_eq!(
+                resolved.modules,
+                vec![ModuleSelection {
+                    group: "platform",
+                    key,
+                    package,
+                }],
+                "{key} module set"
+            );
+            assert!(
+                resolved.features.contains(&feature.to_string()),
+                "{key} suppression feature"
+            );
+            let resolved = resolve_text(&format!("[drivers.platform]\n{key} = \"n\"\n"))
+                .unwrap_or_else(|e| panic!("{key} \"n\" resolves: {e}"));
+            assert!(resolved.modules.is_empty(), "{key} \"n\" stages nothing");
+            assert!(
+                resolved.features.contains(&feature.to_string()),
+                "{key} \"n\" suppression feature"
+            );
+        }
         // Unknown platform keys are hard errors, like every table.
-        assert!(resolve_text("[drivers.platform]\nacpi_input = \"m\"\n").is_err());
+        assert!(resolve_text("[drivers.platform]\nbogus_leaf = \"m\"\n").is_err());
     }
 
     // ── The release config (`configs/release.toml`, design §5.6.1) ──
@@ -1288,11 +2307,27 @@ mod tests {
     fn module_crate_manifest(group: &str, key: &str) -> String {
         match (group, key) {
             ("accel", "intel_npu") => "accel".to_string(),
+            ("bluetooth", "btintel_pcie") => "drivers/bluetooth/btintel-pcie".to_string(),
+            ("bluetooth", "btusb") => "drivers/bluetooth/btusb".to_string(),
             ("net", key) => format!("drivers/net/{key}"),
             ("storage", "nvme") => "drivers/nvme".to_string(),
             ("storage", key) => format!("drivers/storage/{key}"),
+            ("platform", "acpi_input") => "drivers/platform/acpi_input".to_string(),
+            ("platform", "samsung_hotkey") => "drivers/platform/samsung_hotkey".to_string(),
             ("platform", "system76_kbd") => "drivers/platform/system76_kbd".to_string(),
+            ("platform", "thinkpad_hkey") => "drivers/platform/thinkpad_hkey".to_string(),
             ("platform", "thinkpad_led") => "drivers/platform/thinkpad_led".to_string(),
+            ("platform", key) => format!("drivers/platform/{key}"),
+            ("serial", key) => format!("drivers/serial/{key}"),
+            ("wireless", key) => format!("drivers/wireless/{key}"),
+            ("usb", "cdc_acm") => "drivers/usb/cdc-acm".to_string(),
+            ("usb", "cdc_ecm") => "drivers/usb/cdc-ecm".to_string(),
+            ("usb", "cdc_ncm") => "drivers/usb/cdc-ncm".to_string(),
+            ("usb", key) => format!("drivers/usb/{key}"),
+            ("thunderbolt", "nhi") => "drivers/thunderbolt".to_string(),
+            ("video", "uvcvideo") => "drivers/video/uvcvideo".to_string(),
+            ("virtio", "blk") => "drivers/virtio/blk".to_string(),
+            ("fs", key) => format!("drivers/fs/{key}"),
             (group, key) => panic!("no manifest mapping for {group}/{key}"),
         }
     }
@@ -1347,6 +2382,25 @@ mod tests {
             };
             assert_eq!(*selection, expected, "storage key {key:?} selection");
         }
+        // Wireless stays built in for the release; its .ko set is
+        // staged explicitly by release.yml (keyless list), so a
+        // wireless "m" here would double-stage.
+        for (key, selection) in &config.wireless {
+            assert_eq!(*selection, Selection::Yes, "wireless key {key:?} selection");
+        }
+        // btintel_pcie ships as the autoloaded .ko (was a
+        // packaging composition component + raw module-only
+        // feature before the bluetooth table); btusb stays in.
+        assert_eq!(
+            config.bluetooth["btintel_pcie"],
+            Selection::Module,
+            "release btintel_pcie selection"
+        );
+        assert_eq!(
+            config.bluetooth["btusb"],
+            Selection::Yes,
+            "release btusb selection"
+        );
 
         let resolved = resolve("release", &root).expect("configs/release.toml resolves");
         assert_eq!(resolved.source, path);
@@ -1410,6 +2464,11 @@ mod tests {
                     key: "thinkpad_led",
                     package: "narf-drivers-platform-thinkpad-led",
                 },
+                ModuleSelection {
+                    group: "bluetooth",
+                    key: "btintel_pcie",
+                    package: "narf-drivers-bluetooth-btintel-pcie",
+                },
             ]
         );
         let removed = [
@@ -1424,12 +2483,14 @@ mod tests {
             "narf-drivers-net/vmxnet3",
             "drivers-nvme",
         ];
-        // thinkpad_led = "m" also suppresses the built-in initcall.
         let mut expected: Vec<String> = all_features()
             .into_iter()
             .filter(|f| !removed.contains(&f.as_str()))
             .collect();
+        // thinkpad_led = "m" suppresses its built-in initcall; the
+        // translator appends the suppression feature last.
         expected.push("thinkpad-led-module-only".to_string());
+        expected.push("btintel-pcie-no-builtin".to_string());
         assert_eq!(resolved.features, expected);
     }
 
@@ -1451,7 +2512,6 @@ mod tests {
             [concat!(
                 "modules_load=lib/modules/narf_drivers_net_realtek.ko,",
                 "lib/modules/narf_drivers_net_ixgbe.ko,",
-                "lib/modules/narf_drivers_bluetooth_btintel_pcie.ko,",
                 "lib/modules/narf_drivers_net_aqc1xx.ko,",
                 "lib/modules/narf_drivers_net_e1000.ko,",
                 "lib/modules/narf_drivers_net_forcedeth.ko,",
@@ -1462,7 +2522,8 @@ mod tests {
                 "lib/modules/narf_drivers_net_rtl8139.ko,",
                 "lib/modules/narf_drivers_net_vmxnet3.ko,",
                 "lib/modules/narf_drivers_nvme.ko,",
-                "lib/modules/narf_drivers_platform_thinkpad_led.ko"
+                "lib/modules/narf_drivers_platform_thinkpad_led.ko,",
+                "lib/modules/narf_drivers_bluetooth_btintel_pcie.ko"
             )]
         );
     }
@@ -1509,18 +2570,38 @@ mod tests {
         let root = workspace_root();
         let text = std::fs::read_to_string(root.join(".github/workflows/release.yml"))
             .expect("read .github/workflows/release.yml");
+        // Wireless rows and the usb rows the release lists name
+        // explicitly (ftdi/storage in the EFI list, the
+        // package-only serial leaves in the standalone list) are
+        // the
+        // overlap: valid config "m" keys (#3944 lane 4, #4080)
+        // AND release keyless crates, because
+        // configs/release.toml keeps those keys "y" — the
+        // explicit list is their only release source. The
+        // exclusion assertions below therefore cover the other
+        // rows; if the release preset ever selects one of those
+        // keys "m", it must leave the keyless lists in the same
+        // change (double staging otherwise).
+        let keyless_overlap = |group: &str, key: &str| {
+            group == "wireless"
+                || (group == "usb"
+                    && matches!(key, "ftdi" | "storage" | "ch341" | "cp210x" | "pl2303"))
+        };
         let module_packages: Vec<&str> = MODULE_CRATES
             .iter()
+            .filter(|(group, key, _)| !keyless_overlap(group, key))
             .map(|(_, _, package)| *package)
             .collect();
         let module_manifests: Vec<String> = MODULE_CRATES
             .iter()
+            .filter(|(group, key, _)| !keyless_overlap(group, key))
             .map(|(group, key, _)| module_crate_manifest(group, key))
             .collect();
 
         // Release config and composition supply 14 modules (the
-        // preset's thinkpad_led = "m" joined the config set). The
-        // explicit list supplies the 11 keyless crates.
+        // preset's thinkpad_led = "m" and btintel_pcie = "m" joined
+        // the config set). The explicit list supplies the 11
+        // keyless crates.
         let efi = release_yml_step(&text, "Build native EFI image (x86_64)");
         assert!(
             efi.contains("--config release"),
@@ -1534,7 +2615,6 @@ mod tests {
             "narf-drivers-net/rtl8125-module-only",
             "narf-drivers-net/rtl8127-module-only",
             "narf-drivers-net/ixgbe-module-only",
-            "narf-drivers-bluetooth-btintel-pcie/module-only",
             "narf-drivers-wireless/iwlwifi-module-only",
         ] {
             assert!(efi.contains(feature), "release efi-image needs {feature}");
@@ -1585,6 +2665,8 @@ mod tests {
 
         // The aarch64 image build takes no module composition. Build
         // its supported config modules alongside the package-only set.
+        // btintel_pcie is x86_64-only (PCIe controller), like the
+        // Intel NPU; btusb ships on both arches.
         let aarch64 = release_yml_step(&text, "Build .ko modules (aarch64)");
         assert!(
             !aarch64.contains("--config"),
@@ -1595,7 +2677,9 @@ mod tests {
         expected_aarch64.extend(
             module_packages
                 .into_iter()
-                .filter(|&package| package != "narf-accel")
+                .filter(|&package| {
+                    package != "narf-accel" && package != "narf-drivers-bluetooth-btintel-pcie"
+                })
                 .map(ToString::to_string),
         );
         assert_eq!(
@@ -1635,11 +2719,320 @@ mod tests {
             stage.contains(r#"dest="assets/$stem-$arch.ko""#),
             "staging step must name assets <stem>-<arch>.ko: {stage}"
         );
-        for check in ["x86_64) want=28", "aarch64) want=34", "-eq 62"] {
+        for check in ["x86_64) want=28", "aarch64) want=44", "-eq 72"] {
             assert!(
                 stage.contains(check),
                 "staging step must check {check}: {stage}"
             );
         }
+    }
+}
+
+// ── Footprint enforcement verdict (#1062 remainder) ──────────────
+
+/// A measured embedded footprint, in the budget table's units.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FootprintMeasurement {
+    pub image_compressed_bytes: u64,
+    pub image_uncompressed_bytes: u64,
+    pub idle_ram_bytes: u64,
+}
+
+/// One exceeded budget: name, ceiling, measured value, overage.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FootprintExcess {
+    pub budget: &'static str,
+    pub ceiling_bytes: u64,
+    pub measured_bytes: u64,
+}
+
+impl FootprintExcess {
+    pub fn overage_bytes(&self) -> u64 {
+        self.measured_bytes.saturating_sub(self.ceiling_bytes)
+    }
+}
+
+impl FootprintBudget {
+    /// Enforcement verdict: `Ok(())` when the measurement fits
+    /// every budget (ceilings are `<=`), otherwise every excess
+    /// in table order so one build failure names all of them.
+    pub fn enforce(self, measured: FootprintMeasurement) -> Result<(), Vec<FootprintExcess>> {
+        let rows = [
+            (
+                "image_compressed",
+                self.image_compressed_bytes,
+                measured.image_compressed_bytes,
+            ),
+            (
+                "image_uncompressed",
+                self.image_uncompressed_bytes,
+                measured.image_uncompressed_bytes,
+            ),
+            ("idle_ram", self.idle_ram_bytes, measured.idle_ram_bytes),
+        ];
+        let excess: Vec<FootprintExcess> = rows
+            .into_iter()
+            .filter(|(_, ceiling, value)| value > ceiling)
+            .map(|(budget, ceiling_bytes, measured_bytes)| FootprintExcess {
+                budget,
+                ceiling_bytes,
+                measured_bytes,
+            })
+            .collect();
+        if excess.is_empty() {
+            Ok(())
+        } else {
+            Err(excess)
+        }
+    }
+}
+
+#[cfg(test)]
+mod footprint_enforce_tests {
+    use super::*;
+
+    #[test]
+    fn footprint_enforcement_verdict() {
+        let budget = FootprintBudget::EMBEDDED;
+        let fits = FootprintMeasurement {
+            image_compressed_bytes: budget.image_compressed_bytes,
+            image_uncompressed_bytes: budget.image_uncompressed_bytes,
+            idle_ram_bytes: budget.idle_ram_bytes,
+        };
+        assert_eq!(budget.enforce(fits), Ok(()));
+
+        let over = FootprintMeasurement {
+            image_compressed_bytes: budget.image_compressed_bytes + 1024,
+            idle_ram_bytes: budget.idle_ram_bytes + 1,
+            ..fits
+        };
+        let excess = budget.enforce(over).expect_err("over budget");
+        assert_eq!(excess.len(), 2);
+        assert_eq!(excess[0].budget, "image_compressed");
+        assert_eq!(excess[0].overage_bytes(), 1024);
+        assert_eq!(excess[1].budget, "idle_ram");
+    }
+}
+
+// ── Footprint headroom report (#1062) ────────────────────────────
+
+/// Per-budget headroom for a fitting measurement: how much room
+/// each budget has left and which is tightest, so growth is
+/// visible before it becomes an enforcement failure.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FootprintHeadroom {
+    pub budget: &'static str,
+    pub headroom_bytes: u64,
+}
+
+impl FootprintBudget {
+    /// Headroom rows in table order; `None` when the measurement
+    /// does not fit (callers use `enforce` for the failure list).
+    pub fn headroom(self, measured: FootprintMeasurement) -> Option<[FootprintHeadroom; 3]> {
+        self.enforce(measured).ok()?;
+        Some([
+            FootprintHeadroom {
+                budget: "image_compressed",
+                headroom_bytes: self.image_compressed_bytes - measured.image_compressed_bytes,
+            },
+            FootprintHeadroom {
+                budget: "image_uncompressed",
+                headroom_bytes: self.image_uncompressed_bytes - measured.image_uncompressed_bytes,
+            },
+            FootprintHeadroom {
+                budget: "idle_ram",
+                headroom_bytes: self.idle_ram_bytes - measured.idle_ram_bytes,
+            },
+        ])
+    }
+
+    /// The tightest (least headroom) budget for a fitting
+    /// measurement.
+    pub fn tightest(self, measured: FootprintMeasurement) -> Option<FootprintHeadroom> {
+        self.headroom(measured)?
+            .into_iter()
+            .min_by_key(|row| row.headroom_bytes)
+    }
+}
+
+#[cfg(test)]
+mod footprint_headroom_tests {
+    use super::*;
+
+    #[test]
+    fn headroom_and_tightest() {
+        let budget = FootprintBudget::EMBEDDED;
+        let measured = FootprintMeasurement {
+            image_compressed_bytes: budget.image_compressed_bytes - 10,
+            image_uncompressed_bytes: budget.image_uncompressed_bytes - 20,
+            idle_ram_bytes: budget.idle_ram_bytes - 5,
+        };
+        let rows = budget.headroom(measured).expect("fits");
+        assert_eq!(rows[0].headroom_bytes, 10);
+        assert_eq!(
+            budget.tightest(measured).map(|r| r.budget),
+            Some("idle_ram")
+        );
+        let over = FootprintMeasurement {
+            idle_ram_bytes: budget.idle_ram_bytes + 1,
+            ..measured
+        };
+        assert_eq!(budget.headroom(over), None);
+        assert_eq!(budget.tightest(over), None);
+    }
+}
+
+/// Config row admission shared by the fan-out and module lanes: an unknown
+/// key is a hard error, an m row for a registration-only crate is refused,
+/// a boot-critical driver may not be modularised before autoload-before-
+/// root is proven, and an m row without CI build-module coverage is
+/// incomplete.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleConfigRowInput {
+    /// key known.
+    pub key_known: bool,
+    /// value is m.
+    pub value_is_m: bool,
+    /// real datapath.
+    pub real_datapath: bool,
+    /// ci covered.
+    pub ci_covered: bool,
+    /// boot critical.
+    pub boot_critical: bool,
+}
+
+/// Outcome of the module row admission decision core.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleConfigRowDecision {
+    /// Accept.
+    Accept,
+    /// RefuseUnknownKey.
+    RefuseUnknownKey,
+    /// RefuseRegistrationOnly.
+    RefuseRegistrationOnly,
+    /// RefuseBootCritical.
+    RefuseBootCritical,
+    /// RequireCiCoverage.
+    RequireCiCoverage,
+}
+
+/// Decide the module config row outcome. Rules are ordered: the first
+/// matching guard wins, so refusal and deferral states take precedence over
+/// the admitting outcome.
+#[allow(dead_code)]
+pub fn decide_module_config_row(input: ModuleConfigRowInput) -> ModuleConfigRowDecision {
+    if !input.key_known {
+        return ModuleConfigRowDecision::RefuseUnknownKey;
+    }
+    if input.value_is_m && !input.real_datapath {
+        return ModuleConfigRowDecision::RefuseRegistrationOnly;
+    }
+    if input.value_is_m && input.boot_critical {
+        return ModuleConfigRowDecision::RefuseBootCritical;
+    }
+    if input.value_is_m && !input.ci_covered {
+        return ModuleConfigRowDecision::RequireCiCoverage;
+    }
+    ModuleConfigRowDecision::Accept
+}
+
+/// Stable numeric code for logging and fixture comparison.
+#[allow(dead_code)]
+pub fn module_config_row_decision_code(decision: ModuleConfigRowDecision) -> u32 {
+    match decision {
+        ModuleConfigRowDecision::Accept => 0,
+        ModuleConfigRowDecision::RefuseUnknownKey => 1,
+        ModuleConfigRowDecision::RefuseRegistrationOnly => 2,
+        ModuleConfigRowDecision::RefuseBootCritical => 3,
+        ModuleConfigRowDecision::RequireCiCoverage => 4,
+    }
+}
+
+/// Whether the decision refuses the request outright.
+#[allow(dead_code)]
+pub fn module_config_row_is_refusal(decision: ModuleConfigRowDecision) -> bool {
+    matches!(
+        decision,
+        ModuleConfigRowDecision::RefuseUnknownKey
+            | ModuleConfigRowDecision::RefuseRegistrationOnly
+            | ModuleConfigRowDecision::RefuseBootCritical
+    )
+}
+
+#[cfg(test)]
+mod module_config_row_wave3700_tests {
+    use super::*;
+
+    #[test]
+    fn module_config_row_decision_table() {
+        assert_eq!(
+            decide_module_config_row(ModuleConfigRowInput {
+                key_known: false,
+                value_is_m: true,
+                real_datapath: true,
+                ci_covered: true,
+                boot_critical: false
+            }),
+            ModuleConfigRowDecision::RefuseUnknownKey
+        );
+        assert_eq!(
+            decide_module_config_row(ModuleConfigRowInput {
+                key_known: true,
+                value_is_m: true,
+                real_datapath: false,
+                ci_covered: true,
+                boot_critical: false
+            }),
+            ModuleConfigRowDecision::RefuseRegistrationOnly
+        );
+        assert_eq!(
+            decide_module_config_row(ModuleConfigRowInput {
+                key_known: true,
+                value_is_m: true,
+                real_datapath: true,
+                ci_covered: true,
+                boot_critical: true
+            }),
+            ModuleConfigRowDecision::RefuseBootCritical
+        );
+        assert_eq!(
+            decide_module_config_row(ModuleConfigRowInput {
+                key_known: true,
+                value_is_m: true,
+                real_datapath: true,
+                ci_covered: false,
+                boot_critical: false
+            }),
+            ModuleConfigRowDecision::RequireCiCoverage
+        );
+        assert_eq!(
+            decide_module_config_row(ModuleConfigRowInput {
+                key_known: true,
+                value_is_m: true,
+                real_datapath: true,
+                ci_covered: true,
+                boot_critical: false
+            }),
+            ModuleConfigRowDecision::Accept
+        );
+        assert_eq!(
+            decide_module_config_row(ModuleConfigRowInput {
+                key_known: true,
+                value_is_m: false,
+                real_datapath: false,
+                ci_covered: false,
+                boot_critical: true
+            }),
+            ModuleConfigRowDecision::Accept
+        );
+        assert_eq!(
+            module_config_row_decision_code(ModuleConfigRowDecision::Accept),
+            0
+        );
+        assert!(module_config_row_is_refusal(
+            ModuleConfigRowDecision::RefuseUnknownKey
+        ));
     }
 }

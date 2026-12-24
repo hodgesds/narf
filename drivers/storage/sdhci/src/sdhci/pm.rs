@@ -73,18 +73,21 @@
 //!   known hardening follow-up.
 //! - No wake-on-card-insert: the Wakeup Control register (§2.2.12)
 //!   is untouched — NARF has no wakeup framework wired for SDHCI.
-//! - No hot-insert detection: a card inserted after boot (or after
-//!   a resume-absent unpublish) is never identified — pre-existing
-//!   gap, out of scope for this lane.
+//! - No card-detect while runtime-gated: the 500 ms poll neither
+//!   counts as I/O for the idle timer nor ungates the controller
+//!   (#3940), so insertion/removal under the gate is reconciled at
+//!   the next ungate (block I/O re-identifies and identity-checks,
+//!   system resume publishes/unpublishes). An empty slot is never
+//!   idle-gated, so insertion into it stays detectable.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_power::device_pm::{register_device_pm, DeviceSuspendError};
 
 use super::{
-    probed_sdhci, publish_card, SdCard, Sdhci, SdhciError, CLK_INTERNAL_EN, CLK_INTERNAL_STABLE,
-    CLK_SD_EN, POWER_3V3, POWER_ON, PSTATE_CARD_INSERTED, REG_CLOCK_CONTROL, REG_POWER_CONTROL,
-    REG_PRESENT_STATE, REG_SOFT_RESET, REG_TIMEOUT_CTRL, SRST_ALL,
+    apply_resume_action, probed_sdhci, SdCard, Sdhci, SdhciError, CLK_INTERNAL_EN,
+    CLK_INTERNAL_STABLE, CLK_SD_EN, POWER_3V3, POWER_ON, PSTATE_CARD_INSERTED, REG_CLOCK_CONTROL,
+    REG_POWER_CONTROL, REG_PRESENT_STATE, REG_SOFT_RESET, REG_TIMEOUT_CTRL, SRST_ALL,
 };
 use crate::req_gate::ReqGate;
 
@@ -225,30 +228,39 @@ fn reinit_and_identify(ctrl: &Sdhci) -> Result<SdCard, SdhciError> {
     unsafe { ctrl.identify_sequence() }
 }
 
-/// Withdraw the stale `sdhci0` block device + its partition children
-/// (mirrors the RTSX `unregister_card` dance): the card is gone, so
-/// the name must not keep resolving to a phantom.
-fn unpublish_card() {
-    let children: alloc::vec::Vec<&'static str> = narf_block::registry::block_devices()
-        .iter()
-        .filter(|e| e.parent == Some("sdhci0"))
-        .map(|e| e.name)
-        .collect();
-    for child in children {
-        narf_block::registry::unregister_block_device(child);
-    }
-    narf_block::registry::unregister_block_device("sdhci0");
+/// Block-registry work a resume decided but must not perform
+/// itself (#3940). Publishing scans the partition table, and the
+/// scan reads LBA 0 through `with_controller`, which re-acquires
+/// the (non-reentrant) request gate the resume caller holds — and,
+/// on the system-resume path, refuses I/O outright while
+/// `SYSTEM_SUSPENDED` is still set, so the partitions of a card
+/// inserted during suspend were silently never registered. The
+/// caller therefore applies the action only after dropping the
+/// gate (`super::apply_resume_action`), by which point the resume
+/// has also cleared the powered-down flags.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ResumeAction {
+    /// Nothing to register or withdraw.
+    None,
+    /// A card was found where none was held; publish it (with its
+    /// partitions) once the gate is dropped.
+    Publish(SdCard),
+    /// The held card is gone; withdraw its `sdhci0` registration
+    /// once the gate is dropped. Carries the withdrawn card's
+    /// identity so a stale action cannot unregister a newer card.
+    Unpublish(SdCard),
 }
 
 /// Resume with the request gate already held. Shared by the
 /// system-resume handler and the runtime-ungate path in
 /// `with_controller` — both hold the gate, so no transfer can
-/// interleave with the re-init + re-identify below.
+/// interleave with the re-init + re-identify below. Returns the
+/// [`ResumeAction`] the caller must apply after dropping the gate.
 ///
 /// # Precondition
 ///
 /// Callers hold `ctrl`'s request gate.
-pub fn resume_locked(ctrl: &Sdhci) -> Result<(), DeviceSuspendError> {
+pub fn resume_locked(ctrl: &Sdhci) -> Result<ResumeAction, DeviceSuspendError> {
     let old = *ctrl.card.lock();
     match reinit_and_identify(ctrl) {
         Ok(fresh) => {
@@ -256,36 +268,45 @@ pub fn resume_locked(ctrl: &Sdhci) -> Result<(), DeviceSuspendError> {
             // swap under a suspended system: keep the controller
             // suspended and fail rather than serve a stranger's card
             // under the old name (the AHCI #981 contract).
-            if let Some(old_card) = old {
-                if !card_identity_matches(&old_card, &fresh) {
-                    return Err(DeviceSuspendError::DriverError);
+            let action = match old {
+                Some(old_card) => {
+                    if !card_identity_matches(&old_card, &fresh) {
+                        return Err(DeviceSuspendError::DriverError);
+                    }
+                    ResumeAction::None
                 }
-            } else {
                 // No card was held (a previous resume-absent
                 // unpublished it, and one has since appeared): the
                 // freshly identified card needs publishing, exactly
                 // as at probe — otherwise the driver would hold a
-                // card no block device reaches.
-                publish_card(fresh.capacity_blocks);
-            }
+                // card no block device reaches. Deferred to the
+                // caller: publishing here would re-enter the gate
+                // (and, system-resume, read against the still-set
+                // suspended flag).
+                None => ResumeAction::Publish(fresh),
+            };
             *ctrl.card.lock() = Some(fresh);
             // A runtime gate (if any) is subsumed by the resume.
             RUNTIME_GATED.store(false, Ordering::Release);
             SYSTEM_SUSPENDED.store(false, Ordering::Release);
             mark_busy();
-            Ok(())
+            Ok(action)
         }
         Err(SdhciError::NoCard) => {
             // Card removed while suspended: withdraw the stale block
             // device instead of leaving a phantom `sdhci0` behind.
             // The slot is empty and re-armed; resume reports `Ok`.
-            if old.is_some() {
-                unpublish_card();
-            }
+            // The withdrawal itself is deferred past the gate drop
+            // like publishing, so registry mutation is always
+            // serialised by the publish gate, never done under the
+            // request gate while a scan may be waiting on it.
             *ctrl.card.lock() = None;
             RUNTIME_GATED.store(false, Ordering::Release);
             SYSTEM_SUSPENDED.store(false, Ordering::Release);
-            Ok(())
+            Ok(match old {
+                Some(old_card) => ResumeAction::Unpublish(old_card),
+                None => ResumeAction::None,
+            })
         }
         Err(_) => Err(DeviceSuspendError::DriverError),
     }
@@ -330,8 +351,14 @@ fn resume_all() -> Result<(), DeviceSuspendError> {
     if !is_powered_down() {
         return Ok(());
     }
-    let _gate = ReqGate::acquire(&ctrl.req_gate);
-    resume_locked(ctrl)
+    // Publish/unpublish only after the gate drops (#3940): the
+    // partition scan re-enters `with_controller` for its LBA 0 read.
+    let action = {
+        let _gate = ReqGate::acquire(&ctrl.req_gate);
+        resume_locked(ctrl)?
+    };
+    apply_resume_action(action);
+    Ok(())
 }
 
 /// One idle-gate attempt at time `now_ns` (production passes
@@ -340,8 +367,12 @@ fn resume_all() -> Result<(), DeviceSuspendError> {
 /// runtime-gated. Skips when system-suspended, already gated, no
 /// controller installed, not yet idle, or I/O is in flight (the
 /// gate is taken with `try_acquire` — never spun on from the
-/// monitor; a busy controller is retried on the next tick).
-/// Returns true when the controller was gated by this call.
+/// monitor; a busy controller is retried on the next tick). An
+/// empty slot (no SD card and no eMMC known) is never gated: the
+/// card-detect poll does not ungate (#3940), so gating an empty
+/// slot would make a later insertion undetectable, and there is
+/// no card whose power gating would save. Returns true when the
+/// controller was gated by this call.
 pub fn try_idle_gate_at(now_ns: u64) -> bool {
     if is_powered_down() {
         return false;
@@ -355,6 +386,11 @@ pub fn try_idle_gate_at(now_ns: u64) -> bool {
     let Some(_gate) = ReqGate::try_acquire(&ctrl.req_gate) else {
         return false;
     };
+    // Checked under the gate, where card bindings change, so an
+    // insertion the poll just completed is seen.
+    if ctrl.card.lock().is_none() && ctrl.emmc.lock().is_none() {
+        return false;
+    }
     power_off(ctrl);
     RUNTIME_GATED.store(true, Ordering::Release);
     true
@@ -397,8 +433,8 @@ mod tests {
 
     use super::super::fixture_tests::FixtureTransport;
     use super::super::{
-        __install_for_test, __reset_for_test as reset_controller, probed_sdhci, publish_card,
-        SdhciTransport, PSTATE_DAT_INHIBIT,
+        __install_for_test, __reset_for_test as reset_controller, poll_card_slot, probed_sdhci,
+        publish_card, SdhciTransport, PSTATE_DAT_INHIBIT,
     };
     use super::*;
 
@@ -677,6 +713,13 @@ mod tests {
             if narf_block::registry::find_block_device("sdhci0").is_none() {
                 return Err("sdhci0 must re-register on the resume that finds a card");
             }
+            // #3940: the partitions must register too. Publishing
+            // used to run under the request gate with
+            // SYSTEM_SUSPENDED still set, so the partition scan's
+            // LBA 0 read refused and sdhci0 came back partitionless.
+            if narf_block::registry::find_block_device("sdhci0p1").is_none() {
+                return Err("sdhci0p1 must register on the resume that finds a card");
+            }
             if read_sdhci0_block(2048).is_err() {
                 return Err("I/O must work after the re-publish resume");
             }
@@ -830,5 +873,87 @@ mod tests {
     kernel_test_in!(
         "drivers/storage/sdhci/pm",
         fixture_pm_runtime_gate_skips_busy_controller
+    );
+
+    /// #3940: the 500 ms card-detect poll must not count as I/O
+    /// for the idle timer (it kept the 5 s gate from ever firing),
+    /// and must not ungate a gated controller to look at the slot.
+    fn fixture_pm_poll_neither_marks_busy_nor_ungates() -> TestResult {
+        let (transport, saved) = install(partitioned_image());
+        let result = (|| {
+            identify_and_publish()?;
+            // Poll with the card known: a no-op service step that
+            // must leave the idle timestamp alone, so the gate
+            // still fires on synthetic time.
+            __set_last_busy_for_test(0);
+            poll_card_slot();
+            if !try_idle_gate_at(5_000_000_000) {
+                return Err("idle gate must fire despite the card-detect poll");
+            }
+            if !is_runtime_gated() {
+                return Err("gated flag must be set after gating");
+            }
+            // Polling while gated must not power the card back up.
+            poll_card_slot();
+            if !is_runtime_gated() {
+                return Err("poll must not ungate a runtime-gated controller");
+            }
+            if transport.read8(REG_POWER_CONTROL) != 0 {
+                return Err("poll must not restore card power while gated");
+            }
+            // Real I/O still ungates and works.
+            if read_sdhci0_block(2048).is_err() {
+                return Err("I/O must ungate and work after the gated polls");
+            }
+            if is_runtime_gated() {
+                return Err("gated flag must clear after the ungating I/O");
+            }
+            Ok(())
+        })();
+        restore(saved);
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(m) => TestResult::Fail(m),
+        }
+    }
+    kernel_test_in!(
+        "drivers/storage/sdhci/pm",
+        fixture_pm_poll_neither_marks_busy_nor_ungates
+    );
+
+    /// #3940: an empty slot is never idle-gated — the poll does
+    /// not ungate, so gating it would make insertion undetectable.
+    /// The fixture card is present but not yet identified, which
+    /// is exactly the boot-with-empty-slot-then-insert shape.
+    fn fixture_pm_empty_slot_never_idle_gates() -> TestResult {
+        let (_transport, saved) = install(partitioned_image());
+        let result = (|| {
+            __set_last_busy_for_test(0);
+            if try_idle_gate_at(60_000_000_000) {
+                return Err("must not idle-gate a slot with no known card");
+            }
+            if is_runtime_gated() {
+                return Err("gated flag must stay clear for an empty slot");
+            }
+            // Insertion is therefore still detected and published
+            // with its partitions.
+            poll_card_slot();
+            if narf_block::registry::find_block_device("sdhci0").is_none() {
+                return Err("poll must publish the inserted card");
+            }
+            if narf_block::registry::find_block_device("sdhci0p1").is_none() {
+                return Err("poll must publish the inserted card's partitions");
+            }
+            Ok(())
+        })();
+        restore(saved);
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(m) => TestResult::Fail(m),
+        }
+    }
+    kernel_test_in!(
+        "drivers/storage/sdhci/pm",
+        fixture_pm_empty_slot_never_idle_gates
     );
 }

@@ -937,7 +937,10 @@ fn navi22_stage_order_matches_linux_firmware_path() -> TestResult {
         // replay, then SOS loads — a replay before the reset would train
         // state the reset discards, and after SOS would train under a
         // running bootloader.
-        || at(Stage::ResetOnInit) + 1 != at(Stage::MemoryTraining)
+        // NBIO ASPM (`nv_common_hw_init`) runs between them, as the COMMON
+        // block's hw_init precedes PSP's memory training in Linux.
+        || at(Stage::ResetOnInit) + 1 != at(Stage::Common)
+        || at(Stage::Common) + 1 != at(Stage::MemoryTraining)
         || at(Stage::MemoryTraining) + 1 != at(Stage::Sos)
     {
         return TestResult::Fail("firmware stage order diverges from Linux");

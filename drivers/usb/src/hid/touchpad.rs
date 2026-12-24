@@ -226,7 +226,21 @@ pub struct PtpTouchpad {
     /// relative motion. `None` until the first in-range contact.
     last_xy: IrqSafeSpinLock<Option<(i32, i32)>>,
     /// Last seen mechanical button state, for press/release diff.
-    last_button: IrqSafeSpinLock<bool>,
+    /// Last PointerButtons bits (LEFT = Button1|Button2,
+    /// RIGHT = Button3; issue #2804).
+    last_button: IrqSafeSpinLock<u8>,
+    /// Transport-error recovery policy (issue #2806,
+    /// `hid_mt_transport_recovery`): consecutive-error
+    /// streak + fault count driving release/re-arm/unbind.
+    recovery: IrqSafeSpinLock<narf_input_driver::hid_mt_transport_recovery::TransportRecovery>,
+    /// Suspend plan recorded by `suspend_touchpads` (issue
+    /// #2806), consumed by `resume_touchpads` for its
+    /// obligations; `None` while running.
+    suspend_plan: IrqSafeSpinLock<Option<narf_input_driver::hid_mt_usb_suspend::MtSuspendPlan>>,
+    /// Whether the MT mode set at probe is still applied
+    /// (issue #2806): cleared on suspend, re-applied flag
+    /// on resume (`usb_resume_action`).
+    mode_applied: IrqSafeSpinLock<bool>,
     /// evdev ROUTER device id — for unregister on detach.
     pub(crate) evdev_id: DeviceId,
     /// evdev DeviceNode — pointer events dispatched here.
@@ -284,6 +298,8 @@ pub fn find_hid_interface(cfg: &[u8]) -> Option<(u8, usize, EndpointConfig)> {
                                 max_packet: mps,
                                 kind: EndpointKind::InterruptIn,
                                 interval: cfg[i + 6],
+
+                                companion: None,
                             },
                         ));
                     }
@@ -365,6 +381,15 @@ pub async fn try_bind_touchpad_already_addressed(
         .await
         .map_err(HidError::Xhci)?;
 
+    // Descriptor fixups before parse (issue #2800, Linux
+    // `mt_fix_const_fields` runs for every MT device): the
+    // generic const-Contact-ID fix applies here; the
+    // VID/PID-keyed patches need the device identity, which
+    // this bind resolves later, so they are not forced.
+    let _fixup_report = narf_input_driver::hid_mt_descriptor_fixup::apply_fixups(
+        &mut blob,
+        narf_input_driver::hid_mt_descriptor_fixup::fixups_for(0, 0),
+    );
     let parsed: ReportDescriptor = descriptor::parse(&blob).map_err(|_| HidError::NoInterruptIn)?;
     let profile = ptp::detect(&parsed).ok_or(HidError::NoInterruptIn)?;
 
@@ -501,7 +526,7 @@ pub async fn try_bind_touchpad_already_addressed(
     {
         apply_identity(&mut caps, &id);
     }
-    let mut caps = i2c_hid_touch::build_ptp_caps(&profile, &caps);
+    let mut caps = i2c_hid_touch::build_ptp_caps(&profile, &caps, mt_features.button_type);
     // Win8 hovers: declare the ABS_MT_DISTANCE axis the evdev MT
     // pump reports per slot (issue #2803).
     i2c_hid_touch::add_mt_distance_axis(&mut caps);
@@ -517,11 +542,16 @@ pub async fn try_bind_touchpad_already_addressed(
         profile,
         mt,
         last_xy: IrqSafeSpinLock::new(None),
-        last_button: IrqSafeSpinLock::new(false),
+        last_button: IrqSafeSpinLock::new(0),
         ptp_evdev: IrqSafeSpinLock::new(PtpPumpState::new(
             contacts_max,
             hid_multitouch::lookup_class(MtClass::Win8).quirks,
         )),
+        recovery: IrqSafeSpinLock::new(
+            narf_input_driver::hid_mt_transport_recovery::TransportRecovery::new(),
+        ),
+        suspend_plan: IrqSafeSpinLock::new(None),
+        mode_applied: IrqSafeSpinLock::new(true),
         evdev_id,
         evdev_node,
     });
@@ -529,12 +559,51 @@ pub async fn try_bind_touchpad_already_addressed(
     Ok(())
 }
 
+/// Consecutive transport errors before a USB touchpad
+/// binding is given up (issue #2806).
+pub const TRANSPORT_ERROR_LIMIT: u32 = 3;
+
+/// What the pump does after a transport error (issue
+/// #2806): Linux relies on hid-core transport recovery
+/// plus `mt_reset_resume`; NARF's pump silently broke its
+/// loop, leaving the binding registered with held
+/// contacts. Re-arm for transient errors, escalate to
+/// release-and-unregister at the cap so a dead endpoint
+/// cannot leave ghost fingers bound forever.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TransportErrorAction {
+    Rearm,
+    ReleaseAndUnregister,
+}
+
+/// Decide the recovery action for the `consecutive`-th
+/// transport error in a row (1-based; a successful report
+/// resets the count).
+pub fn transport_error_action(consecutive: u32) -> TransportErrorAction {
+    if consecutive >= TRANSPORT_ERROR_LIMIT {
+        TransportErrorAction::ReleaseAndUnregister
+    } else {
+        TransportErrorAction::Rearm
+    }
+}
+
 /// Unregister a touchpad's evdev DeviceNode from the ROUTER.
-/// Call when the device is detached / unplugged.
+/// Call when the device is detached / unplugged. Held contacts
+/// are released first (issue #2806, Linux `mt_remove` ->
+/// `mt_release_contacts`): controller recovery and detach must
+/// not leave ghost fingers or a stuck button in userspace, and
+/// the MT class device's slots are freed the same way.
 pub fn unregister_touchpad_evdev(controller: u8, slot_id: u8) {
     let mut g = TOUCHPADS.of(controller).lock();
     if let Some(pos) = g.iter().position(|p| p.slot_id == slot_id) {
         let pad = g.remove(pos);
+        drop(g);
+        pad.ptp_evdev.lock().release_all(&pad.evdev_node);
+        if let Some(mt) = &pad.mt {
+            mt.release_contacts();
+        }
+        *pad.last_xy.lock() = None;
+        *pad.last_button.lock() = 0;
         ROUTER.unregister_device(pad.evdev_id);
     }
 }
@@ -551,6 +620,99 @@ pub fn unregister_all_touchpads(controller: u8) {
     for slot in slots {
         unregister_touchpad_evdev(controller, slot);
     }
+}
+
+/// USB power hook, suspend half (issue #2806): execute the
+/// merged `hid_mt_usb_suspend` plan for every pad on
+/// `controller` — release live contacts before sleep, record
+/// the plan for resume obligations, and mark the MT mode
+/// dropped so resume re-applies it. Returns how many pads
+/// the plan allows to autosuspend. Linux `mt_suspend` runs
+/// through the HID core the same way; the xHCI port suspend
+/// itself stays with the hub supervisor.
+pub fn suspend_touchpads(controller: u8, system: bool) -> usize {
+    use narf_input_driver::hid_mt_usb_suspend::{plan_mt_suspend, MtPowerInputs, MtSuspendFlavour};
+    let pads: Vec<Arc<PtpTouchpad>> = TOUCHPADS.of(controller).lock().clone();
+    let mut allowed = 0;
+    for pad in &pads {
+        let held = pad.last_xy.lock().is_some() || *pad.last_button.lock() != 0;
+        // Translate class quirks into the suspend plan's
+        // bit numbering (the two tables number differently).
+        let class_quirks = hid_multitouch::lookup_class(MtClass::Win8).quirks;
+        let mut quirks = 0u32;
+        if class_quirks.contains(hid_multitouch::MtQuirks::DISABLE_WAKEUP) {
+            quirks |= narf_input_driver::hid_mt_usb_suspend::MT_QUIRK_DISABLE_WAKEUP;
+        }
+        if class_quirks.contains(hid_multitouch::MtQuirks::KEEP_LATENCY_ON_CLOSE) {
+            quirks |= narf_input_driver::hid_mt_usb_suspend::MT_QUIRK_KEEP_LATENCY_ON_CLOSE;
+        }
+        let plan = plan_mt_suspend(MtPowerInputs {
+            quirks,
+            flavour: if system {
+                MtSuspendFlavour::System
+            } else {
+                MtSuspendFlavour::Runtime
+            },
+            wake_requested: system,
+            wake_capable: false,
+            live_contacts: u32::from(held),
+            low_latency: true,
+        });
+        if plan.release_contacts {
+            pad.ptp_evdev.lock().release_all(&pad.evdev_node);
+            if let Some(mt) = &pad.mt {
+                mt.release_contacts();
+            }
+            *pad.last_xy.lock() = None;
+            *pad.last_button.lock() = 0;
+        }
+        if plan.allow_autosuspend {
+            allowed += 1;
+        }
+        *pad.mode_applied.lock() = false;
+        *pad.suspend_plan.lock() = Some(plan);
+    }
+    allowed
+}
+
+/// USB power hook, resume half (issue #2806): derive the
+/// resume obligations from the recorded suspend plan and
+/// the `usb_resume_action` decision — release anything
+/// still held on a reset-resume, re-apply the MT mode flag
+/// (the feature write itself rides the next probe/mode
+/// pass; the flag is what the pump consults), and clear
+/// the recorded plan. Returns pads resumed.
+pub fn resume_touchpads(controller: u8, reset_resume: bool) -> usize {
+    use narf_input_driver::hid_mt_usb_suspend::resume_obligations;
+    let pads: Vec<Arc<PtpTouchpad>> = TOUCHPADS.of(controller).lock().clone();
+    let mut resumed = 0;
+    for pad in &pads {
+        let Some(plan) = pad.suspend_plan.lock().take() else {
+            continue;
+        };
+        let obligations = resume_obligations(&plan);
+        let held = pad.last_xy.lock().is_some() || *pad.last_button.lock() != 0;
+        match usb_resume_action(reset_resume, *pad.mode_applied.lock(), held) {
+            UsbResumeAction::ReleaseAndReapplyMode => {
+                pad.ptp_evdev.lock().release_all(&pad.evdev_node);
+                if let Some(mt) = &pad.mt {
+                    mt.release_contacts();
+                }
+                *pad.last_xy.lock() = None;
+                *pad.last_button.lock() = 0;
+                *pad.mode_applied.lock() = true;
+            }
+            UsbResumeAction::ReapplyMode => {
+                *pad.mode_applied.lock() = true;
+            }
+            UsbResumeAction::None => {}
+        }
+        if obligations.resync_contacts {
+            pad.ptp_evdev.lock().release_all(&pad.evdev_node);
+        }
+        resumed += 1;
+    }
+    resumed
 }
 
 /// Hub contexts of all live touchpad bindings (root-attached
@@ -583,6 +745,7 @@ pub fn pump_all(xhci_dev: &Xhci) -> usize {
             match xhci_dev.poll_interrupt_in(pad.slot_id, pad.interrupt_in_dci, &mut buf) {
                 Ok(Some(_)) => {
                     reports += 1;
+                    pad.recovery.lock().on_clean_frame();
                     if let Ok(decoded) = ptp::decode_input(&pad.profile, &buf) {
                         // MT class driver (issue #2799): the decoded
                         // report flows through `mt_report` — slot-B
@@ -617,7 +780,45 @@ pub fn pump_all(xhci_dev: &Xhci) -> usize {
                     }
                 }
                 Ok(None) => break,
-                Err(_) => break,
+                Err(_) => {
+                    // Transport error (issue #2806): the pump
+                    // used to break silently, leaving held
+                    // contacts bound forever. Execute the
+                    // merged recovery plan: release live
+                    // state, re-arm the endpoint for transient
+                    // errors, and release+unregister once the
+                    // consecutive-error budget is spent (the
+                    // local TRANSPORT_ERROR_LIMIT ladder and
+                    // the plan's unbind agree at the cap).
+                    use narf_input_driver::hid_mt_transport_recovery::{LiveState, TransportFault};
+                    let held = pad.last_xy.lock().is_some() || *pad.last_button.lock() != 0;
+                    let plan = pad.recovery.lock().on_fault(
+                        TransportFault::TransferError,
+                        LiveState {
+                            live_slots: if held { 1 } else { 0 },
+                            buttons: *pad.last_button.lock(),
+                            tool_down: held,
+                        },
+                    );
+                    if plan.release_slots != 0 || plan.release_buttons || plan.release_tool {
+                        pad.ptp_evdev.lock().release_all(&pad.evdev_node);
+                        if let Some(mt) = &pad.mt {
+                            mt.release_contacts();
+                        }
+                        *pad.last_xy.lock() = None;
+                        *pad.last_button.lock() = 0;
+                    }
+                    if plan.unbind {
+                        unregister_touchpad_evdev(xhci_dev.id(), pad.slot_id);
+                    } else if plan.restart_pump {
+                        let _ = xhci_dev.arm_interrupt_in(
+                            pad.slot_id,
+                            pad.interrupt_in_dci,
+                            PTP_REPORT_BUF_BYTES as u32,
+                        );
+                    }
+                    break;
+                }
             }
         }
         // Completed interrupt-IN transfers are activity on the
@@ -665,11 +866,13 @@ fn emit_events(pad: &PtpTouchpad, r: DecodedReport) -> usize {
         .find(|c| c.in_range && c.confidence);
     let mut emitted = 0usize;
 
-    let buttons = if r.button1 {
-        PointerButtons::LEFT
-    } else {
-        PointerButtons::from_bits_truncate(0)
-    };
+    let mut buttons = PointerButtons::from_bits_truncate(0);
+    if r.button1 || r.button2 {
+        buttons |= PointerButtons::LEFT;
+    }
+    if r.button3 {
+        buttons |= PointerButtons::RIGHT;
+    }
 
     // Pointer motion based on first-contact xy diff.
     if let Some(c) = primary {
@@ -696,8 +899,8 @@ fn emit_events(pad: &PtpTouchpad, r: DecodedReport) -> usize {
     // Button transition.
     {
         let mut last_btn = pad.last_button.lock();
-        if *last_btn != r.button1 {
-            *last_btn = r.button1;
+        if *last_btn != buttons.bits() {
+            *last_btn = buttons.bits();
             // Legacy ring.
             push_global(InputEvent::Pointer(PointerEvent {
                 dx: 0,
@@ -859,7 +1062,11 @@ pub(crate) mod tests {
         let mut base = DeviceCaps::new();
         base.add_rel(rel::REL_X);
         base.add_rel(rel::REL_Y);
-        let caps = i2c_hid_touch::build_ptp_caps(&profile, &base);
+        let caps = i2c_hid_touch::build_ptp_caps(
+            &profile,
+            &base,
+            narf_input_driver::hid_mt_features::ButtonType::Unknown,
+        );
         if !caps.has(EventType::Rel, rel::REL_X) || !caps.has(EventType::Rel, rel::REL_Y) {
             return TestResult::Fail("USB PTP caps must keep REL_X/REL_Y for the cursor feed");
         }
@@ -903,7 +1110,10 @@ pub(crate) mod tests {
                 .iter()
                 .any(|e| e.type_ == type_ && e.code == code && e.value == value)
         };
-        let ok = has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 9)
+        // Tracking ids count up from 0 (Linux `input_mt_new_trkid`); the
+        // device's own contact ids (7 and 9) do not reach userspace.
+        let ok = has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 0)
+            && has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 1)
             && has(EventType::Abs, abs::ABS_MT_POSITION_X, 300)
             && has(EventType::Abs, abs::ABS_X, 100)
             && has(EventType::Key, key::BTN_TOUCH, 1)
@@ -945,6 +1155,74 @@ pub(crate) mod tests {
         smoke_usb_touchpad_evdev_mt_frame
     );
 
+    fn smoke_usb_touchpad_release_all_on_unregister() -> TestResult {
+        // Issue #2806: unregistering (detach / controller
+        // recovery) releases held contacts instead of leaving
+        // ghost fingers on the evdev node.
+        use narf_input::abs;
+        use narf_input::evdev::{key, DeviceCaps, EventType, ROUTER};
+
+        let blob = narf_hid::ptp::__ptp_descriptor_blob();
+        let parsed = match descriptor::parse(blob) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("PTP blob parse"),
+        };
+        let profile = match ptp::detect(&parsed) {
+            Some(p) => p,
+            None => return TestResult::Fail("PTP detect rejected the blob"),
+        };
+        let caps = i2c_hid_touch::build_ptp_caps(
+            &profile,
+            &DeviceCaps::new(),
+            narf_input_driver::hid_mt_features::ButtonType::Unknown,
+        );
+        let (id, node) = ROUTER.register_device(caps);
+        let reader = match ROUTER.open_reader(id) {
+            Some(r) => r,
+            None => {
+                ROUTER.unregister_device(id);
+                return TestResult::Fail("could not open reader on USB PTP node");
+            }
+        };
+        let mut state = PtpPumpState::new(
+            profile.contacts_max,
+            hid_multitouch::lookup_class(MtClass::Win8).quirks,
+        );
+        let down = hid_multitouch::__build_ptp_decoded_for_test(
+            &[(7, true, 100, 200), (9, true, 300, 400)],
+            true,
+        );
+        let _ = i2c_hid_touch::__pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &down);
+        while reader.poll_event().is_some() {}
+        // The unregister path: release everything still held.
+        if state.release_all(&node) != 2 {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("release_all must release both held contacts");
+        }
+        let mut events = Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            events.push(ev);
+        }
+        let releases = events
+            .iter()
+            .filter(|e| {
+                e.type_ == EventType::Abs && e.code == abs::ABS_MT_TRACKING_ID && e.value == -1
+            })
+            .count();
+        let touch_up = events
+            .iter()
+            .any(|e| e.type_ == EventType::Key && e.code == key::BTN_TOUCH && e.value == 0);
+        ROUTER.unregister_device(id);
+        if releases != 2 || !touch_up {
+            return TestResult::Fail("release_all frame missing tracking -1 / BTN_TOUCH 0");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/touchpad",
+        smoke_usb_touchpad_release_all_on_unregister
+    );
+
     // Lock-in: the relative feed is first-contact-only by design
     // (issue #2809). A two-contact frame anchors on contact 7; the
     // next frame moves both contacts, and only contact 7's delta
@@ -972,11 +1250,16 @@ pub(crate) mod tests {
             profile,
             mt: None,
             last_xy: IrqSafeSpinLock::new(None),
-            last_button: IrqSafeSpinLock::new(false),
+            last_button: IrqSafeSpinLock::new(0),
             ptp_evdev: IrqSafeSpinLock::new(PtpPumpState::new(
                 contacts_max,
                 hid_multitouch::lookup_class(MtClass::Win8).quirks,
             )),
+            recovery: IrqSafeSpinLock::new(
+                narf_input_driver::hid_mt_transport_recovery::TransportRecovery::new(),
+            ),
+            suspend_plan: IrqSafeSpinLock::new(None),
+            mode_applied: IrqSafeSpinLock::new(true),
             evdev_id,
             evdev_node,
         });
@@ -1050,4 +1333,72 @@ pub(crate) mod tests {
         "drivers/usb/hid/touchpad",
         smoke_usb_touchpad_relative_feed_is_first_contact_only
     );
+
+    fn smoke_usb_touchpad_transport_error_action() -> TestResult {
+        // Issue #2806: re-arm transient errors, give up at cap.
+        if transport_error_action(1) != TransportErrorAction::Rearm
+            || transport_error_action(TRANSPORT_ERROR_LIMIT - 1) != TransportErrorAction::Rearm
+        {
+            return TestResult::Fail("transient errors must re-arm");
+        }
+        if transport_error_action(TRANSPORT_ERROR_LIMIT)
+            != TransportErrorAction::ReleaseAndUnregister
+            || transport_error_action(TRANSPORT_ERROR_LIMIT + 5)
+                != TransportErrorAction::ReleaseAndUnregister
+        {
+            return TestResult::Fail("errors at/over cap must release+unregister");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/touchpad",
+        smoke_usb_touchpad_transport_error_action
+    );
+}
+
+/// What a USB touchpad resume must do (issue #2806): Linux
+/// `mt_resume` / `mt_reset_resume` re-apply the MT mode, and
+/// a reset-resume (device lost state) must also release held
+/// contacts first so no ghost fingers survive. A plain
+/// resume with the mode still applied does nothing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum UsbResumeAction {
+    ReleaseAndReapplyMode,
+    ReapplyMode,
+    None,
+}
+
+/// Decide the resume action from whether this is a
+/// reset-resume, whether the mode survived, and whether
+/// contacts are held.
+pub fn usb_resume_action(
+    reset_resume: bool,
+    mode_applied: bool,
+    held_contacts: bool,
+) -> UsbResumeAction {
+    if reset_resume && held_contacts {
+        UsbResumeAction::ReleaseAndReapplyMode
+    } else if reset_resume || !mode_applied {
+        UsbResumeAction::ReapplyMode
+    } else {
+        UsbResumeAction::None
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod flood2_2806_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_usb_touchpad_resume_action() -> TestResult {
+        if usb_resume_action(true, false, true) != UsbResumeAction::ReleaseAndReapplyMode
+            || usb_resume_action(true, true, false) != UsbResumeAction::ReapplyMode
+            || usb_resume_action(false, false, true) != UsbResumeAction::ReapplyMode
+            || usb_resume_action(false, true, true) != UsbResumeAction::None
+        {
+            return TestResult::Fail("reset-resume releases + reapplies; plain resume is a no-op");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/touchpad", smoke_usb_touchpad_resume_action);
 }

@@ -38,9 +38,12 @@ extern crate alloc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use narf_capabilities::{Cap, Write};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::addr::BusAddr;
+use crate::device::BusDevice;
+use crate::registry::BusDeviceCap;
 
 /// What kind of error the Root Port / DPC port saw. Mirrors Linux's
 /// `pci_channel_state_t`.
@@ -215,6 +218,49 @@ pub fn lookup_error_callback(bdf: BusAddr) -> Option<Arc<dyn ErrorCallback>> {
     tbl.iter().find(|e| e.addr == bdf).map(|e| e.cb.clone())
 }
 
+/// Addresses with a registered error callback, in registration
+/// order. The AER/DPC owners intersect this with the downstream
+/// bus range to build the recovery subtree (#1844/#1845).
+pub fn registered_callback_addrs() -> Vec<BusAddr> {
+    CALLBACKS.lock().iter().map(|e| e.addr).collect()
+}
+
+/// The recovery subtree for one AER/DPC event (#1844/#1845):
+/// the source function the hardware named, plus every other
+/// callback-registered function on the port's downstream buses
+/// (`secondary..=subordinate` in `segment`), in enumeration
+/// order. Linux `pcie_do_recovery` broadcasts to every device
+/// under the port; functions with no registered callback are
+/// excluded here rather than voting `NoAerDriver` and poisoning
+/// a recovery the participating drivers could complete — the
+/// source itself is always included, so an unregistered source
+/// still yields the honest `NoDriver` outcome. A `None` bus
+/// range (port is not a bridge / range unreadable) keeps the
+/// single-source subtree.
+pub fn recovery_subtree(
+    source: BusAddr,
+    segment: u16,
+    bus_range: Option<(u8, u8)>,
+    enumerated: &[BusAddr],
+    registered: &[BusAddr],
+) -> Vec<BusAddr> {
+    let mut subtree = alloc::vec![source];
+    let Some((secondary, subordinate)) = bus_range else {
+        return subtree;
+    };
+    for addr in enumerated {
+        if *addr == source || !registered.contains(addr) {
+            continue;
+        }
+        if let BusAddr::Pcie(p) = addr {
+            if p.segment == segment && (secondary..=subordinate).contains(&p.bus) {
+                subtree.push(*addr);
+            }
+        }
+    }
+    subtree
+}
+
 /// Test helper — clear all registered callbacks.
 #[doc(hidden)]
 pub fn __clear_error_callbacks() {
@@ -340,4 +386,77 @@ pub fn do_recovery(
     }
 
     RecoveryOutcome::Recovered
+}
+
+/// [`do_recovery`] with the reset arm backed by Function-Level Reset
+/// (#1850): when the broadcast votes `NeedReset` (or the channel is
+/// `Frozen`), every function in `subtree` is FLR'd through
+/// [`crate::pci_express::function_level_reset`] — PCIe Base §6.6.2,
+/// Linux `pcie_flr` (drivers/pci/pci.c) as the reset primitive under
+/// `pcie_do_recovery`'s slot-reset phase.
+///
+/// `devices` is the caller's addr → [`BusDevice`] lookup table for
+/// the subtree (the registry snapshot the AER/DPC owner enumerated);
+/// a subtree address with no device record fails the reset honestly
+/// ([`RecoveryOutcome::ResetFailed`]) rather than reporting a reset
+/// that never happened, as does an FLR-unsupported function or an
+/// FLR timeout. Devices are reset in subtree order and the first
+/// failure stops the sequence — later functions are not reset into
+/// a subtree already declared permanently failed.
+///
+/// FLR is per-function, not per-slot: the caller names exactly the
+/// functions to reset in `subtree`. A bridge whose link itself is
+/// wedged still wants the DPC/link-retrain reset, not this one.
+pub fn do_recovery_with_flr(
+    subtree: &[BusAddr],
+    severity: PciErrSeverity,
+    state: PciChannelState,
+    cap: &Cap<BusDeviceCap, Write>,
+    devices: &[BusDevice],
+) -> RecoveryOutcome {
+    do_recovery(subtree, severity, state, &mut || {
+        for addr in subtree {
+            let Some(device) = devices.iter().find(|d| d.addr == *addr) else {
+                return ResetResult::Failed;
+            };
+            if crate::pci_express::function_level_reset(cap, device).is_err() {
+                return ResetResult::Failed;
+            }
+        }
+        ResetResult::Recovered
+    })
+}
+
+#[cfg(feature = "kernel-test")]
+mod subtree_tests {
+    use super::*;
+    use crate::addr::PcieAddr;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_recovery_subtree_widens_downstream() -> TestResult {
+        let a = |seg, bus, dev| BusAddr::Pcie(PcieAddr::new(seg, bus, dev, 0));
+        let source = a(0, 2, 0);
+        let sibling = a(0, 3, 0);
+        let unregistered = a(0, 2, 1);
+        let other_segment = a(1, 2, 0);
+        let above = a(0, 9, 0);
+        let enumerated = [source, sibling, unregistered, other_segment, above];
+        let registered = [sibling, other_segment, above];
+        // Source first (even unregistered), then registered
+        // downstream functions in enumeration order; unregistered,
+        // other-segment and out-of-range functions excluded.
+        let got = recovery_subtree(source, 0, Some((2, 4)), &enumerated, &registered);
+        if got != alloc::vec![source, sibling] {
+            return TestResult::Fail("subtree widening mismatch");
+        }
+        // No bus range: single-source subtree, as before.
+        if recovery_subtree(source, 0, None, &enumerated, &registered) != alloc::vec![source] {
+            return TestResult::Fail("no-range subtree must stay single-source");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "bus/pcie_recovery",
+        smoke_recovery_subtree_widens_downstream
+    );
 }

@@ -611,7 +611,7 @@ fn reweight_for_cgroup_change(slot: &mut crate::TaskSlot, cpu: usize, new_cgroup
         slot.fold_direct_runtime();
         slot.vruntime = crate::eevdf::reweight_vruntime(
             slot.vruntime,
-            crate::vfloor(cpu),
+            crate::vfloor(cpu, slot.spec.class),
             old_weight,
             new_weight,
         );

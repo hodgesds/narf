@@ -14,7 +14,12 @@ fn ready() -> Engine<Fake> {
     e.io.commands.clear();
     e
 }
-fn dcn401_runtime_admission_checks_each_die_and_releases_legacy_fabric_floor() -> TestResult {
+/// dcn401_update_clocks on both dies and either side of
+/// dcn401_is_ppclk_idle_dpm_enabled's PMFW version: FCLK P-state support is
+/// DML's answer (or no planes) and no FCLK hard minimum is ever sent, as
+/// Linux's sequence leaves it out ("automatically set based on DCFCLK").
+/// Older PMFW, without the active/idle pairs, gets no FCLK message at all.
+fn dcn401_runtime_fabric_follows_dml_on_every_pmfw() -> TestResult {
     for chip in [
         crate::amdgpu_rdna4::Rdna4Chip::Navi48,
         crate::amdgpu_rdna4::Rdna4Chip::Navi44,
@@ -26,28 +31,25 @@ fn dcn401_runtime_admission_checks_each_die_and_releases_legacy_fabric_floor() -
                 chip.idle_dpm_min_smu() - u32::from(legacy);
             run(e.admit_dynamic_power(&|_| false)).unwrap();
             run(e.update_bandwidth(pstate_bw(), true, &|_| false)).unwrap();
-            assert_eq!(e.status.bandwidth.fclk_pstate, !legacy);
-            assert_eq!(
-                e.status.bandwidth.fclk_khz,
-                if legacy { 2_500_000 } else { 300_000 }
-            );
-            if legacy {
-                assert!(e.io.commands.contains(&(9, 3 << 16 | 2500)));
-            }
+            assert!(e.status.bandwidth.fclk_pstate);
+            assert_eq!(e.status.bandwidth.fclk_khz, 300_000);
             let none = run(e.release()).unwrap();
             assert_eq!(none.request.displays, 0);
             assert_eq!(none.memory_floor_khz, 96_000);
             assert_eq!(e.status.bandwidth.fclk_khz, 300_000);
-            if legacy {
-                assert!(e.io.commands.contains(&(9, 3 << 16 | 300)));
-            }
+            // PPCLK_FCLK (3) never gets a hard minimum.
+            assert!(!e.io.commands.iter().any(|&(m, a)| m == 9 && a >> 16 == 3));
+            assert_eq!(
+                e.io.commands.iter().any(|&(m, _)| matches!(m, 0x18 | 0x19)),
+                !legacy
+            );
         }
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/rdna4-policy",
-    dcn401_runtime_admission_checks_each_die_and_releases_legacy_fabric_floor
+    dcn401_runtime_fabric_follows_dml_on_every_pmfw
 );
 fn dcn401_dynamic_admission_replays_pinned_floors_then_allows_dml_lowering() -> TestResult {
     let mut e = ready();

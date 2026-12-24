@@ -52,11 +52,17 @@
 //! already owned — the Navi22 native display path's `serve_hpd` holds
 //! the exclusive subscription whenever display engines are requested,
 //! and two owners of one HPD source would double-handle every plug.
-//! Which host should start this task on a given boot (legacy KMS vs
-//! native display ownership of HPD, and the Phoenix IH bring-up the
-//! APU path still lacks) is the #1785 wiring remainder: the drainer,
-//! the service entry point and the task are all here and
-//! fixture-validated, but nothing spawns the task yet.
+//! Ownership (#1855): `amdgpu_navi22_platform::start_hotplug`
+//! spawns this task on boots where the native display path is not
+//! requested; when display engines are requested the native
+//! `serve_hpd` owns the source and this task is not started. The
+//! exclusive subscription enforces never-both. The APU path has
+//! its own IH bring-up: Phoenix/Strix OSSSYS6 rings
+//! (`amdgpu_ih_phoenix::Rings`, constructed and initialized in
+//! Phoenix ColdBoot) are drain-based with no subscribe API, so
+//! they neither need nor can take this subscription; this
+//! legacy-controller drainer is the Navi22 live-host task
+//! #1855 asked for.
 //!
 //! ## Timestamp source
 //!
@@ -233,15 +239,17 @@ pub async fn serve_ih_hpd(mut subscription: Subscription) {
     loop {
         let mut batch = [Iv::default(); DRAIN_BATCH];
         let mut count = 0;
-        loop {
+        // Stop at a full batch BEFORE pulling the next IV: pulling
+        // first and breaking on overflow consumed and discarded
+        // the 33rd cookie (#1855) — a plug event in that slot was
+        // lost until the next tick's poll, or forever for a sink
+        // IRQ. Anything past the batch stays queued for the next
+        // pass.
+        while count < DRAIN_BATCH {
             match subscription.try_next() {
                 Ok(Some(iv)) => {
-                    if count < DRAIN_BATCH {
-                        batch[count] = iv;
-                        count += 1;
-                    } else {
-                        break;
-                    }
+                    batch[count] = iv;
+                    count += 1;
                 }
                 Ok(None) => break,
                 Err(_) => {

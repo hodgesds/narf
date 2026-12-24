@@ -123,6 +123,7 @@ fn us_domain(max_bandwidth_mhz: u32) -> narf_wireless::reg::RegulatoryDomain {
         max_bandwidth_mhz,
         max_power_dbm: 23,
         flags: narf_wireless::reg::RegFlags::empty(),
+        dfs_cac_ms: 0,
     };
     narf_wireless::reg::RegulatoryDomain {
         country_code: *b"US",
@@ -244,7 +245,8 @@ fn smoke_ath10k_2ghz_ht40_occupied_edges_and_stricter_overlap_power() -> TestRes
         freq_end_mhz: 2482,
         max_bandwidth_mhz: 40,
         max_power_dbm: 17,
-        flags: narf_wireless::reg::RegFlags::empty()
+        flags: narf_wireless::reg::RegFlags::empty(),
+        dfs_cac_ms: 0,
     }];
     for primary in (2412..=2462u16).step_by(5) {
         for secondary in [primary.saturating_sub(20), primary + 20] {
@@ -279,6 +281,7 @@ fn smoke_ath10k_2ghz_ht40_occupied_edges_and_stricter_overlap_power() -> TestRes
             max_bandwidth_mhz: width,
             max_power_dbm: power,
             flags,
+            dfs_cac_ms: 0,
         });
         if Permission::from_factory_width(factory, &tightened, 2412, Some(2432), false).is_ok() {
             return TestResult::Fail("extension-edge restriction erased by broad40 rule");
@@ -291,6 +294,7 @@ fn smoke_ath10k_2ghz_ht40_occupied_edges_and_stricter_overlap_power() -> TestRes
         max_bandwidth_mhz: 40,
         max_power_dbm: 8,
         flags: narf_wireless::reg::RegFlags::empty(),
+        dfs_cac_ms: 0,
     });
     if Permission::from_factory_width(factory, &limited, 2412, Some(2432), false)
         .map(|p| p.half_dbm)
@@ -329,6 +333,7 @@ fn smoke_ath10k_80p80_split_power_gap_and_second_span_current_receipt() -> TestR
         max_bandwidth_mhz: 20,
         max_power_dbm: 0,
         flags: narf_wireless::reg::RegFlags::DFS | narf_wireless::reg::RegFlags::NO_IR,
+        dfs_cac_ms: 0,
     });
     if receipt.check(&gap).is_err() {
         return TestResult::Fail("80+80 invented occupancy/DFS authority across the gap");
@@ -340,6 +345,7 @@ fn smoke_ath10k_80p80_split_power_gap_and_second_span_current_receipt() -> TestR
         max_bandwidth_mhz: 80,
         max_power_dbm: 9,
         flags: narf_wireless::reg::RegFlags::NO_IR,
+        dfs_cac_ms: 0,
     });
     if receipt.check(&denied).is_ok() {
         return TestResult::Fail("second80 edge revocation erased by first80 permission");
