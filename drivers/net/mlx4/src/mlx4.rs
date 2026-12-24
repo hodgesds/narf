@@ -2092,13 +2092,23 @@ impl narf_net::Interface for Mlx4NetIface {
 
 #[cfg(feature = "builtin")]
 fn spawn_pumps(device: Arc<Mlx4Eth>, tx_cons: Consumer<Frame, TX_RING_N>) {
+    // The CQ is polled, without an interrupt that would name a CPU. The TX
+    // pump reaps the same CQ when the send queue is full, received frames
+    // included, so it stays on the CPU of the RX pump.
+    let spec = narf_net::napi::polled_pump_spec();
     let d1 = device.clone();
-    narf_scheduler::spawn(async move {
-        mlx4_rx_pump(d1).await;
-    });
-    narf_scheduler::spawn(async move {
-        mlx4_tx_pump(device, tx_cons).await;
-    });
+    narf_scheduler::spawn_with_spec(
+        async move {
+            mlx4_rx_pump(d1).await;
+        },
+        spec,
+    );
+    narf_scheduler::spawn_with_spec(
+        async move {
+            mlx4_tx_pump(device, tx_cons).await;
+        },
+        spec,
+    );
 }
 
 #[cfg(feature = "builtin")]

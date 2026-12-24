@@ -1474,9 +1474,13 @@ pub fn probe(
 
 fn spawn_pumps(device: Arc<Vmxnet3Nic>, tx_cons: Consumer<Frame, TX_RING_N>) {
     let d1 = device.clone();
-    narf_scheduler::spawn(async move {
-        vmxnet3_rx_pump(d1).await;
-    });
+    // The chip is polled, without an interrupt that would name a CPU.
+    narf_scheduler::spawn_with_spec(
+        async move {
+            vmxnet3_rx_pump(d1).await;
+        },
+        narf_net::napi::polled_pump_spec(),
+    );
 
     let d2 = device;
     narf_scheduler::spawn(async move {

@@ -813,6 +813,9 @@ pub struct Rtl8127Nic {
     /// Set by `suspend`, cleared by `resume`: the datapath gates
     /// refuse TX and RX while this is set (issue #793).
     suspended: AtomicBool,
+    /// Keeps the receive pump off the device while `suspend`, `resume` and
+    /// the like reprogram it, on whatever CPUs the two run.
+    poll_gate: narf_net::napi::PollGate,
     /// IDT vector wired to MSI-X entry 0, when MSI-X is enabled.
     pub irq_vector: Option<u8>,
     /// IDT vector per MSI-X entry (entry q → vector), when MSI-X
@@ -1119,6 +1122,7 @@ impl Rtl8127Nic {
             wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
             link_up,
             suspended: AtomicBool::new(false),
+            poll_gate: narf_net::napi::PollGate::new(),
             irq_vector: None,
             irq_vectors: alloc::vec::Vec::new(),
             msix: None,
@@ -1657,6 +1661,7 @@ impl Rtl8127Nic {
         if self.suspended.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        let _stopped = self.poll_gate.stop();
         crate::pm::suspend_plan(&crate::pm::MmioBank::new(&self.mmio), crate::pm::IMR_WIDE);
         crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
         Ok(())
@@ -1673,6 +1678,7 @@ impl Rtl8127Nic {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
+        let _stopped = self.poll_gate.stop();
         let phy = crate::phy_access::PhyAccess::new(&self.mmio);
         if let Ok(bmcr) = phy.phyar_read(crate::phy_access::MII_BMCR_REG) {
             if let Some(word) = crate::phy_access::bmcr_restart_value(bmcr) {
@@ -1803,6 +1809,8 @@ impl Rtl8127Nic {
         // — the epoch lets it report `TxTimeout` instead of a
         // success it did not earn.
         self.tx_epoch.fetch_add(1, Ordering::Release);
+        // `rtl8169_cleanup` disables NAPI first.
+        let _stopped = self.poll_gate.stop();
         let result = self.reset_work();
         self.recovering.store(false, Ordering::Release);
         if result.is_ok() {
@@ -2086,6 +2094,8 @@ pub fn configure_phy_late() {
     // other controller user.
     let controllers = CONTROLLERS.lock().clone();
     for controller in controllers {
+        // The pump of queue 0 reads the PHY through the same OCP window.
+        let _stopped = controller.poll_gate.stop();
         configure_phy(&controller.mmio);
     }
 }
@@ -2406,11 +2416,17 @@ fn spawn_pumps(device: Arc<Rtl8127Nic>, tx_cons: Consumer<Frame, TX_RING_N>) {
     // One RX pump per queue; every pump fans into the single
     // mirror producer installed on the NIC by `probe`. Queue 0
     // keeps the link-sample duty; the other pumps drain only.
+    // The queues are polled, without interrupts that would name their
+    // CPUs. Every such pump keeps its CPU busy, so all share one.
+    let spec = narf_net::napi::polled_pump_spec();
     for q in 0..device.rx_queues.len() {
         let d = device.clone();
-        narf_scheduler::spawn(async move {
-            rtl8127_rx_pump(d, q).await;
-        });
+        narf_scheduler::spawn_with_spec(
+            async move {
+                rtl8127_rx_pump(d, q).await;
+            },
+            spec,
+        );
     }
     // `dev_watchdog`: a timer every `watchdog_timeo` (5 s) that
     // queues the reset when a transmit is stuck; it stops with
@@ -2437,26 +2453,35 @@ async fn rtl8127_rx_pump(device: Arc<Rtl8127Nic>, queue: usize) {
     // `rtl8127_link_sample_with_phy`): the exact-rate decode
     // runs only when the byte changes, so the per-pass hot path
     // stays one MMIO byte read, as before.
+    // Probe published the first sample; the PHY is asked again at the first
+    // change, inside the gate.
     let mut last_status = device.phy_status();
-    let mut last_sample = rtl8127_link_sample_with_phy(&device, last_status);
+    let mut last_sample = None;
     loop {
+        // Out while a reset or the PHY program runs, which use the same rings
+        // and the same OCP window (`napi_disable`).
+        let Some(pass) = device.poll_gate.enter() else {
+            narf_scheduler::yield_now().await;
+            continue;
+        };
         if queue == 0 {
             let status = device.phy_status();
             if status != last_status {
                 last_status = status;
                 let sample = rtl8127_link_sample_with_phy(&device, status);
-                if sample != last_sample {
-                    last_sample = sample;
+                if last_sample != Some(sample) {
+                    last_sample = Some(sample);
                     crate::publish::publish_link(device.ifname(), sample);
                 }
             }
         }
         // An empty buffer is a consumed invalid descriptor (Linux
         // `release_descriptor`): nothing to deliver.
-        if let Some((pkt, csum, _hash)) = device
+        let received = device
             .receive_on_queue(queue)
-            .filter(|(pkt, _, _)| !pkt.is_empty())
-        {
+            .filter(|(pkt, _, _)| !pkt.is_empty());
+        drop(pass);
+        if let Some((pkt, csum, _hash)) = received {
             // Allocation failure drops the frame (Linux `rtl_rx`
             // counts `rx_dropped`); it must not panic the pump.
             let Ok(dma_buf) = alloc_coherent(pkt.len(), DomainId::DRIVER_0) else {
