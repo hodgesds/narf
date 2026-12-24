@@ -1383,7 +1383,9 @@ fn smoke_vt_activate_pos() -> TestResult {
         return TestResult::Fail("active VT should follow VT_ACTIVATE");
     }
     // /sys/class/tty/tty0/active must agree with VT_GETSTATE's view.
-    if crate::vt::active_sysfs() != "tty3\n" {
+    let active = crate::vt::active_sysfs();
+    crate::vt::__reset_for_test();
+    if active != "tty3\n" {
         return TestResult::Fail("sysfs active attr must be 'tty3\\n'");
     }
     TestResult::Pass
@@ -1406,22 +1408,41 @@ fn smoke_vt_activate_neg() -> TestResult {
 }
 kernel_test_in!("filesystem/vt", smoke_vt_activate_neg);
 
-fn smoke_vt_openqry_allocates_increasing() -> TestResult {
+/// `VT_OPENQRY` answers with the lowest VT that nobody has open
+/// (`vt_in_use`): the same one until somebody opens it, the next one while it is
+/// open, and it again after the close. `VT_GETSTATE` counts the same way.
+fn smoke_vt_openqry_finds_a_vt_nobody_has_open() -> TestResult {
+    use crate::console_tty::{vt_port, OpenTty};
+    use crate::vt::{in_use_mask, is_allocated, openqry};
     crate::vt::__reset_for_test();
-    // VT_OPENQRY hands out the lowest free VT and marks it allocated, so a
-    // display manager that queries repeatedly gets distinct VTs.
-    if crate::vt::openqry() != Some(1) {
-        return TestResult::Fail("first VT_OPENQRY should be VT 1");
+    let Some(first) = openqry() else {
+        return TestResult::Fail("every VT is in use");
+    };
+    if openqry() != Some(first) {
+        return TestResult::Fail("asking for a free VT used it up");
     }
-    if crate::vt::openqry() != Some(2) {
-        return TestResult::Fail("second VT_OPENQRY should be VT 2");
+    let bit = 1u16.checked_shl(first).unwrap_or(0);
+    let before = in_use_mask();
+    let files = [first; 2].map(|n| OpenTty::new(vt_port(n)));
+    let (open, during, exists) = (openqry(), in_use_mask(), is_allocated(first));
+    let [one, two] = files;
+    drop(one);
+    let still = openqry();
+    drop(two);
+    let after = openqry();
+    crate::vt::__reset_for_test();
+    if open.is_some_and(|n| n <= first) || still != open || !exists {
+        return TestResult::Fail("a VT that is open was handed out");
     }
-    if crate::vt::openqry() != Some(3) {
-        return TestResult::Fail("third VT_OPENQRY should be VT 3");
+    if after != Some(first) {
+        return TestResult::Fail("a VT stayed in use after its last close");
+    }
+    if before & bit != 0 || during != before | bit || before & 1 == 0 {
+        return TestResult::Fail("VT_GETSTATE does not count the open VTs");
     }
     TestResult::Pass
 }
-kernel_test_in!("filesystem/vt", smoke_vt_openqry_allocates_increasing);
+kernel_test_in!("filesystem/vt", smoke_vt_openqry_finds_a_vt_nobody_has_open);
 
 fn smoke_vt_owner_default_and_chown() -> TestResult {
     crate::vt::__reset_for_test();

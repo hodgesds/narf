@@ -659,6 +659,107 @@ fn smoke_abi_pty_console_job_control() -> TestResult {
 }
 kernel_test_in!("syscall_abi/pty", smoke_abi_pty_console_job_control);
 
+/// Each `/dev/tty<n>` is a terminal of its own: a session has one while
+/// another has the next, with a foreground group of its own. A session that has
+/// a terminal keeps it (`tiocsctty`) until CAP_SYS_ADMIN takes it with a
+/// `TIOCSCTTY` argument of 1, and then nobody in that session has it.
+fn smoke_abi_pty_each_vt_has_its_own_session() -> TestResult {
+    with_setup(|| {
+        const FIRST: u64 = 0x6B20_0001;
+        const SECOND: u64 = 0x6B20_0002;
+        const THIEF: u64 = 0x6B20_0003;
+        const MEMBER: u64 = 0x6B20_0004;
+        const TASKS: [u64; 4] = [FIRST, SECOND, THIEF, MEMBER];
+        const CAP_SYS_ADMIN: u64 = 1 << 21;
+        // Whoever a test before this gave a VT to does not have it.
+        narf_filesystem::vt::__reset_for_test();
+        let ports = [1, 2].map(narf_filesystem::console_tty::vt_port);
+        let saved = ports.map(|port| port.fg_pgrp());
+        for task in TASKS {
+            crate::task::release_task(task);
+            let _ = crate::task::Task::new_registered(task, task);
+            crate::handlers::register_task_to_pid(task, task);
+            crate::handlers::register_pid_task_mapping(task, task);
+            crate::handlers::__test_set_sid(task, task);
+            crate::handlers::__test_set_pgid(task, task);
+            crate::handlers::detach_controlling_tty(task);
+            crate::handlers::__test_set_caps(task, 0, 0);
+        }
+        crate::handlers::__test_set_sid(MEMBER, FIRST);
+        crate::handlers::__test_set_caps(THIEF, CAP_SYS_ADMIN, CAP_SYS_ADMIN);
+        let outcome = vt_sessions(FIRST, SECOND, THIEF, MEMBER);
+        set_task(FAKE_TASK);
+        for (port, pgrp) in ports.into_iter().zip(saved) {
+            port.set_fg_pgrp(pgrp);
+        }
+        narf_filesystem::vt::__reset_for_test();
+        for task in TASKS {
+            crate::task::release_task(task);
+        }
+        outcome
+    })
+}
+kernel_test_in!("syscall_abi/pty", smoke_abi_pty_each_vt_has_its_own_session);
+
+fn vt_sessions(first: u64, second: u64, thief: u64, member: u64) -> Result<(), &'static str> {
+    const TIOCSCTTY: u64 = 0x540E;
+    const TIOCGPGRP: u64 = 0x540F;
+
+    let acquire = |fd: u64, arg: u64| call(Syscall::Ioctl.raw(), a2(fd, TIOCSCTTY, arg));
+    let foreground = |fd: u64| {
+        let mut id = -1i32;
+        call(
+            Syscall::Ioctl.raw(),
+            a2(fd, TIOCGPGRP, &mut id as *mut i32 as u64),
+        )
+        .map(|rc| if rc == 0 { i64::from(id) } else { rc })
+    };
+    let open = |path: &core::ffi::CStr| {
+        call_open(path.as_ptr() as u64, O_RDWR | O_NOCTTY)
+            .and_then(|fd| u64::try_from(fd).ok())
+            .ok_or("open of a virtual terminal failed")
+    };
+
+    set_task(first);
+    let one = open(c"/dev/tty1")?;
+    if acquire(one, 0) != Some(0) {
+        return Err("a session leader could not acquire a free tty1");
+    }
+    crate::handlers::ctty_fork(first, member);
+
+    set_task(second);
+    let two = open(c"/dev/tty2")?;
+    if acquire(two, 0) != Some(0) || foreground(two) != Some(second as i64) {
+        return Err("tty2 was not free while another session has tty1");
+    }
+    if foreground(open(c"/dev/tty1")?) != Some(ENOTTY) {
+        return Err("tty1 passed for the terminal of a session that has tty2");
+    }
+
+    set_task(thief);
+    let taken = open(c"/dev/tty1")?;
+    if acquire(taken, 0) != Some(EPERM) {
+        return Err("a held terminal changed hands without an argument of 1");
+    }
+    if acquire(taken, 1) != Some(0) || foreground(taken) != Some(thief as i64) {
+        return Err("CAP_SYS_ADMIN could not take a held terminal");
+    }
+
+    set_task(first);
+    if foreground(one) != Some(ENOTTY) {
+        return Err("the session that lost its terminal still has it");
+    }
+    set_task(member);
+    if call_open(c"/dev/tty".as_ptr() as u64, O_RDWR) != Some(ENXIO) {
+        return Err("/dev/tty still opened a terminal the session lost");
+    }
+    set_task(second);
+    if foreground(two) != Some(second as i64) {
+        return Err("a change on tty1 reached the session on tty2");
+    }
+    Ok(())
+}
+
 fn console_job_control(
     owner: u64,
     other: u64,

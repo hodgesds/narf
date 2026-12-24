@@ -1036,11 +1036,12 @@ of its processes is stopped gets `SIGHUP` and `SIGCONT`
 A console tty follows the same rules for the same ioctls. A session has it
 through its leader, and loses it when the leader gives it up or exits; a
 process that never had a terminal recorded keeps the boot console until a
-session acquires it. All `/dev/ttyN` are one terminal, so `CAP_SYS_ADMIN`
-acquires a console tty that another session holds (or through an unreadable
-fd) whatever the argument, and leaves it to both. Opening a tty other than
-`/dev/console`, `/dev/tty0` and a pty master for reading without `O_NOCTTY`,
-by path or with `TIOCGPTPEER`, acquires it for a session leader that has no
+session acquires it. Each `/dev/tty<n>` is a terminal of its own, recorded
+under `narf_filesystem::tty_id_vt(n)`. `CAP_SYS_ADMIN` acquires a console tty
+through an unreadable fd, and with a `TIOCSCTTY` argument of 1 one that another
+session holds, whose processes then have no terminal. Opening a tty other than
+`/dev/console`, `/dev/tty0` and a pty master for reading without `O_NOCTTY`, by
+path or with `TIOCGPTPEER`, acquires it for a session leader that has no
 terminal, if no session holds it. A read from the background is checked with
 the same test of ownership, and `TIOCNOTTY` on a console tty that is not the
 caller's terminal is `ENOTTY`. When a session leader exits, the foreground

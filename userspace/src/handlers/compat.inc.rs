@@ -12457,7 +12457,7 @@ fn proc_stat_tty(tid: u64) -> (u64, i64) {
     // process group (tpgid). `task_ctty` resolves the boot-console default and
     // the setsid-detached state; the fg pgrp is TASK-space, rendered in the
     // reader's namespace like pgrp/session. No ctty → tty_nr 0, tpgid -1
-    // (Linux). Linux dev_t = (major << 8) | minor: tty1 (4,1); ttyS0 (4,64); pts/N
+    // (Linux). Linux dev_t = (major << 8) | minor: tty<N> (4,N); ttyS0 (4,64); pts/N
     // (136,N).
     match task_ctty(tid) {
         None => (0, -1),

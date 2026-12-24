@@ -2,17 +2,18 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! The kernel console ttys: the VT tty and the 8250 UART's tty (`ttyS0`).
+//! The kernel console ttys: the VTs' (`tty1..tty63`) and the 8250 UART's
+//! (`ttyS0`).
 //!
 //! Linux gives the serial port and the virtual terminals separate
 //! `tty_struct`s. `ttyS0` (4:64) has its own termios, line discipline, input
 //! buffer, session and foreground process group; it reads the UART and writes
 //! the UART. The VTs (`tty1..N`, 4:1..) draw on the framebuffer console and
 //! read the keyboard. Neither sees the other's input or output; only the
-//! kernel log (printk) goes to every registered console. NARF models the VTs
-//! with one shared tty (one physical screen, one keyboard; see `vt.rs`), so
-//! there are exactly two registered console ttys here, [`VT`] and
-//! [`SERIAL`], each a [`TtyPort`].
+//! kernel log (printk) goes to every registered console. Every VT is a tty of
+//! its own too ([`vt_port`]), with all of the above to itself; what they share
+//! is the keyboard, whose keys go to the VT in the foreground (`route_keys`).
+//! Each of these ttys is a [`TtyPort`].
 //!
 //! Probed UARTs beyond the console UART get data ttys on the same
 //! machinery: one `/dev/ttyS<N>` (N >= 1, char 4:64+N) per probed
@@ -29,6 +30,8 @@
 //! `/dev/console` (5:1) is whichever of them the kernel command line names
 //! last with `console=` ([`console`]), and `/sys/class/tty/console/active`
 //! lists every registered console with that one last ([`active_sysfs`]).
+//! `/dev/tty0`, and `/dev/console` under `console=tty0`, are the foreground VT
+//! of the moment they are opened; the open file stays with that VT.
 //!
 //! Each port owns its terminal state and line discipline; every front-end
 //! (fd 0/1/2's `ConsoleFile`, `/dev/console`, `/dev/tty0`, `/dev/ttyN`,
@@ -47,12 +50,14 @@
 //!
 //! Linux ref: `drivers/tty/n_tty.c` (`n_tty_receive_buf`, `n_tty_read`),
 //! `drivers/tty/serial/serial_core.c` (`uart_write`), `drivers/tty/vt/vt.c`
-//! (`con_write`), `kernel/printk/printk.c` (`console=`, `console_setup`),
+//! (`con_write`), `drivers/tty/vt/keyboard.c` (`put_queue`),
+//! `kernel/printk/printk.c` (`console=`, `console_setup`),
 //! `drivers/tty/tty_io.c` (`show_cons_active`, `tty_lookup_driver`).
 
 use crate::devfs_pty::{Termios, WinSize};
 use crate::ntty::{self, LineState, OutputState};
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -62,8 +67,9 @@ use narf_lib::sync::IrqSafeSpinLock;
 /// Which device a [`TtyPort`] drives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PortKind {
-    /// The VT tty: keyboard in, framebuffer console out.
-    Vt,
+    /// `/dev/tty<n>` (n >= 1): keyboard in while VT n is in the foreground,
+    /// framebuffer console out.
+    Vt(u32),
     /// `ttyS0`: UART in, UART out.
     Serial,
     /// `/dev/ttyS<n>` (n >= 1): a probed non-console UART, driven by a
@@ -94,12 +100,18 @@ pub struct TtyPort {
     /// `ttyS0`, which those readers treat the same way.
     winsize: IrqSafeSpinLock<WinSize>,
     discipline: IrqSafeSpinLock<LineState>,
+    /// A VT's typed characters that no read has taken through the line
+    /// discipline yet (the `tty_port`'s flip buffers): what was pressed while
+    /// the VT was in the foreground. Always empty for a UART.
+    keys: IrqSafeSpinLock<VecDeque<u8>>,
     output: IrqSafeSpinLock<OutputState>,
     /// Foreground process group (job control), 0 when unset. Shared by every
     /// front-end of this port, so a `tcsetpgrp` through `/dev/console` is
     /// visible to fd 0 when both name this port, and the SIGTTIN/SIGTTOU
     /// background check sees one value.
     fg_pgrp: AtomicU64,
+    /// How many files are open on the tty (`tty->count`): see [`OpenTty`].
+    opens: AtomicUsize,
 }
 
 impl core::fmt::Debug for TtyPort {
@@ -125,8 +137,10 @@ impl TtyPort {
             termios: IrqSafeSpinLock::new(None),
             winsize: IrqSafeSpinLock::new(DEFAULT_WINSIZE),
             discipline: IrqSafeSpinLock::new(LineState::new()),
+            keys: IrqSafeSpinLock::new(VecDeque::new()),
             output: IrqSafeSpinLock::new(OutputState::new()),
             fg_pgrp: AtomicU64::new(0),
+            opens: AtomicUsize::new(0),
         }
     }
 
@@ -135,21 +149,36 @@ impl TtyPort {
         self.kind
     }
 
+    /// The VT this port is the tty of; `None` for a UART.
+    pub fn vt(&self) -> Option<u32> {
+        match self.kind {
+            PortKind::Vt(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// The VT that the VT ioctls on an open file of this port are about: the
+    /// port's own, or the foreground one through a `/dev/console` that is a
+    /// UART.
+    pub fn ioctl_vt(&self) -> u32 {
+        self.vt().unwrap_or_else(crate::vt::active_vt)
+    }
+
     /// The port's stable [`crate::FileOps::tty_id`].
     pub fn tty_id(&self) -> u32 {
         match self.kind {
-            PortKind::Vt => crate::TTY_ID_CONSOLE,
+            PortKind::Vt(n) => crate::tty_id_vt(n),
             PortKind::Serial => crate::TTY_ID_SERIAL0,
             PortKind::SerialPort(_, n) => crate::tty_id_serial(n),
         }
     }
 
-    /// Linux `dev_t` of the port's own node (`/dev/tty1` for the VT tty, as
-    /// a VT session's `tty_nr`; `/dev/ttyS0` for the UART; `/dev/ttyS<n>`
-    /// is char 4:64+n, as on Linux).
+    /// Linux `dev_t` of the port's own node (`/dev/tty<n>` is char 4:n, a VT
+    /// session's `tty_nr`; `/dev/ttyS0` for the UART; `/dev/ttyS<n>` is char
+    /// 4:64+n, as on Linux).
     pub fn rdev(&self) -> u64 {
         match self.kind {
-            PortKind::Vt => (4 << 8) | 1,
+            PortKind::Vt(n) => (4 << 8) | u64::from(n),
             PortKind::Serial => (4 << 8) | 64,
             PortKind::SerialPort(_, n) => (4 << 8) | (64 + n as u64),
         }
@@ -256,7 +285,7 @@ impl TtyPort {
                     uart.write_byte(b);
                 }
             }
-            PortKind::Vt => narf_console::write_fb_raw(&processed),
+            PortKind::Vt(_) => narf_console::write_fb_raw(&processed),
         }
     }
 
@@ -296,7 +325,7 @@ impl TtyPort {
     }
 
     /// Pull the device's next input byte: the UART's received bytes for
-    /// `ttyS0`, translated key presses for the VT, a polled read of
+    /// `ttyS0`, the characters typed on a VT, a polled read of
     /// the port's own UART for a probed-UART tty. `None` when dry.
     ///
     /// The polled read has no IRQ wake: unlike `ttyS0`'s IRQ-fed ring,
@@ -307,27 +336,22 @@ impl TtyPort {
         match self.kind {
             PortKind::Serial => narf_input::pop_ascii_byte(),
             PortKind::SerialPort(uart, _) => uart.read_byte(),
-            PortKind::Vt => {
-                // Drain key events until one yields a byte (key-ups and
-                // modifier presses translate to None and are skipped).
-                while let Some(k) = narf_input::pop_key() {
-                    if k.pressed {
-                        if let Some(b) = narf_input::key_to_ascii(k.code, k.modifiers) {
-                            return Some(b);
-                        }
-                    }
-                }
-                None
-            }
+            PortKind::Vt(_) => self.keys.lock().pop_front(),
         }
     }
 
-    /// Unthrottle serial receive: bytes the RX interrupt left in the UART
-    /// because the byte ring was full are pulled in now that the reader is
-    /// consuming (see `narf_input::refill_byte_ring`). This is `ttyS0`
-    /// only: a probed-UART tty has no ring — its reads poll the UART
-    /// directly — so there is nothing to refill.
+    /// Bring input to the port that waits further out. For a VT these are the
+    /// key events the keyboard drivers queued ([`route_keys`]).
+    ///
+    /// For `ttyS0` it unthrottles serial receive: bytes the RX interrupt left
+    /// in the UART because the byte ring was full are pulled in now that the
+    /// reader is consuming (see `narf_input::refill_byte_ring`). A probed-UART
+    /// tty has no ring — its reads poll the UART directly — so there is
+    /// nothing to refill.
     fn refill(&self) {
+        if self.vt().is_some() {
+            route_keys();
+        }
         if self.kind == PortKind::Serial {
             narf_input::refill_byte_ring(narf_console::try_read_byte);
             // Unthrottle the console PL011's RX sources: its handler
@@ -432,6 +456,23 @@ impl TtyPort {
         state.drain_into(buf)
     }
 
+    /// `TCIFLUSH`: drop the input that no read has taken yet
+    /// (`n_tty_flush_buffer`, `tty_buffer_flush`).
+    pub fn flush_input(&self) {
+        self.refill();
+        let mut state = self.discipline.lock();
+        state.ready.clear();
+        state.line.clear();
+        state.eof = false;
+        // As much as a port's queue holds: a sender that goes on does not hold
+        // the caller up.
+        for _ in 0..VT_KEYS_MAX {
+            if self.next_input_byte().is_none() {
+                break;
+            }
+        }
+    }
+
     /// Should a `read` that produced 0 bytes park (vs. return EOF)? True
     /// when no completed input is buffered and no EOF is pending.
     pub fn block_on_input(&self) -> bool {
@@ -455,7 +496,7 @@ impl TtyPort {
 
     /// Whether this port's input can arrive with no wake: a probed `ttyS1+`
     /// UART is read by polling its LSR and raises no interrupt NARF services
-    /// (see [`Self::next_input_byte`]). `ttyS0` and the VT are interrupt-fed
+    /// (see [`Self::next_input_byte`]). `ttyS0` and the VTs are interrupt-fed
     /// and wake [`narf_input::CONSOLE_INPUT_WAIT`] on every input event.
     pub fn input_unnotified(&self) -> bool {
         matches!(self.kind, PortKind::SerialPort(..))
@@ -506,7 +547,10 @@ impl TtyPort {
     pub fn readable_bytes(&self) -> usize {
         let queued = match self.kind {
             PortKind::Serial => narf_input::pending_bytes(),
-            PortKind::Vt => narf_input::pending_keys(),
+            PortKind::Vt(_) => {
+                self.refill();
+                self.keys.lock().len()
+            }
             // A polled port reports at most one byte queued: DR set
             // means a read would return at once. This peeks at LSR
             // without consuming the byte.
@@ -523,6 +567,7 @@ impl TtyPort {
 
     fn reset_cooked(&self) {
         *self.discipline.lock() = LineState::new();
+        self.keys.lock().clear();
         *self.winsize.lock() = WinSize::default();
         *self.termios.lock() = Some(Termios::default());
         self.fg_pgrp.store(0, Ordering::Release);
@@ -530,6 +575,7 @@ impl TtyPort {
 
     fn reset_raw(&self) {
         *self.discipline.lock() = LineState::new();
+        self.keys.lock().clear();
         let mut t = Termios::default();
         // Clear ISIG|ICANON|ECHO in c_lflag (wire offset 12).
         let mut lf = u32::from_ne_bytes(t.raw[12..16].try_into().unwrap());
@@ -550,16 +596,117 @@ fn ends_canonical_line(t: &Termios, b: u8) -> bool {
             .any(|i| t.cc(i) != 0 && t.cc(i) == b)
 }
 
-/// The VT tty (`/dev/tty0`, `/dev/ttyN`).
-pub static VT: TtyPort = TtyPort::new(PortKind::Vt);
+/// VT 1's tty, `/dev/tty1`: the foreground VT at boot.
+pub static VT: TtyPort = TtyPort::new(PortKind::Vt(1));
+
+macro_rules! vt_ttys {
+    ($($n:literal)*) => { [$(TtyPort::new(PortKind::Vt($n))),*] };
+}
+
+/// The ttys of the VTs from 2 on, in order.
+static OTHER_VTS: [TtyPort; crate::vt::MAX_VT as usize - 1] = vt_ttys![
+    2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17
+    18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33
+    34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49
+    50 51 52 53 54 55 56 57 58 59 60 61 62 63
+];
+
+/// The tty of VT `n`, `/dev/tty<n>` (`1..=MAX_VT`).
+pub fn vt_port(n: u32) -> &'static TtyPort {
+    (n as usize)
+        .checked_sub(2)
+        .and_then(|i| OTHER_VTS.get(i))
+        .unwrap_or(&VT)
+}
+
+/// Every VT's tty.
+fn vt_ports() -> impl Iterator<Item = &'static TtyPort> {
+    core::iter::once(&VT).chain(OTHER_VTS.iter())
+}
+
+/// An open file on a console tty. It counts in the tty's number of open files
+/// for as long as it lives, and `/dev/vcs<n>` exists once VT n's tty was opened
+/// (`con_install` -> `vc_allocate`).
+#[derive(Debug)]
+pub struct OpenTty {
+    port: &'static TtyPort,
+}
+
+impl OpenTty {
+    /// Open `port`.
+    pub fn new(port: &'static TtyPort) -> Self {
+        port.opens.fetch_add(1, Ordering::AcqRel);
+        if let Some(n) = port.vt() {
+            crate::vt::allocate(n);
+        }
+        Self { port }
+    }
+
+    /// The tty the file is on.
+    pub fn port(&self) -> &'static TtyPort {
+        self.port
+    }
+}
+
+impl Drop for OpenTty {
+    fn drop(&mut self) {
+        self.port.opens.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// `vt_in_use`: a file is open on VT `n`'s tty. Init's descriptors 0, 1 and 2
+/// are not counted there: the VT they are on is always in use.
+pub(crate) fn vt_in_use(n: u32) -> bool {
+    let port = vt_port(n);
+    port.opens.load(Ordering::Acquire) != 0 || core::ptr::eq(port, boot_console())
+}
+
+/// How many typed characters wait for a VT's readers ahead of the line
+/// discipline; more are dropped. As much as the serial line's byte ring holds.
+const VT_KEYS_MAX: usize = narf_input::BYTE_RING_CAPACITY;
+
+/// Give the key events queued so far to the VT in the foreground.
+///
+/// Linux's keyboard handler puts each key into `vc_cons[fg_console]`'s tty
+/// when it arrives (`put_queue`). NARF's keyboard drivers queue the event, and
+/// it reaches its VT here: before a VT tty is read or polled, and before
+/// anything that decides where a key goes changes (the VT in the foreground,
+/// its keyboard mode).
+pub(crate) fn route_keys() {
+    crate::vt::with_active(deliver_keys);
+}
+
+/// [`route_keys`] with the VT state locked: `active` is in the foreground.
+pub(crate) fn deliver_keys(active: u32) {
+    if narf_input::pending_keys() == 0 {
+        return;
+    }
+    // `kbd_keycode`: the keyboard is off, its keys type nothing here.
+    let off = crate::vt::kbd_mode(active) == crate::vt::K_OFF;
+    let mut keys = vt_port(active).keys.lock();
+    // What is queued now: a key that comes later wakes the readers again.
+    for _ in 0..narf_input::pending_keys() {
+        let Some(k) = narf_input::pop_key() else {
+            break;
+        };
+        if off || !k.pressed || keys.len() >= VT_KEYS_MAX {
+            continue;
+        }
+        if let Some(b) = narf_input::key_to_ascii(k.code, k.modifiers) {
+            keys.push_back(b);
+        }
+    }
+}
 
 /// The UART's tty (`/dev/ttyS0`).
 pub static SERIAL: TtyPort = TtyPort::new(PortKind::Serial);
 
 /// The port behind a console tty id, or `None` for a PTY.
 pub fn port_by_id(id: u32) -> Option<&'static TtyPort> {
+    if let Some(n) = crate::vt_of_tty_id(id) {
+        return Some(vt_port(n));
+    }
     match id {
-        crate::TTY_ID_CONSOLE => Some(&VT),
         crate::TTY_ID_SERIAL0 => Some(&SERIAL),
         id if crate::is_console_tty_id(id) => serial_port_by_index(crate::TTY_ID_SERIAL0 - id),
         _ => None,
@@ -689,7 +836,8 @@ pub enum ConsoleName {
 impl ConsoleName {
     fn port(self) -> &'static TtyPort {
         match self {
-            ConsoleName::Vt(_) => &VT,
+            ConsoleName::Vt(0) => vt_port(crate::vt::active_vt()),
+            ConsoleName::Vt(n) => vt_port(n),
             ConsoleName::Serial(_) => &SERIAL,
         }
     }
@@ -831,9 +979,20 @@ pub fn __test_swap_config(cfg: Option<ConsoleConfig>) -> Option<ConsoleConfig> {
     core::mem::replace(&mut *CONFIG.lock(), cfg)
 }
 
-/// The tty `/dev/console` is: the preferred `console=`.
+/// The tty an open of `/dev/console` gets: the preferred `console=`, and for
+/// `tty0` the VT in the foreground (`vt_console_device`).
 pub fn console() -> &'static TtyPort {
     config().preferred.port()
+}
+
+/// The tty that init's descriptors 0, 1 and 2 are open on, and the terminal a
+/// process starts out with: [`console`] as it was at boot
+/// (`console_on_rootfs`), when VT 1 is in the foreground.
+pub fn boot_console() -> &'static TtyPort {
+    match config().preferred {
+        ConsoleName::Vt(0) => &VT,
+        name => name.port(),
+    }
 }
 
 /// `/sys/class/tty/console/active`: the registered consoles, the preferred
@@ -900,11 +1059,11 @@ static CTTY_DETACH_HOOK: AtomicUsize = AtomicUsize::new(0);
 static SID_QUERY_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// Install the console controlling-tty hooks (`TIOCSCTTY` acquire of a tty
-/// id through a descriptor that is readable or not, whether a tty id is the
-/// caller's controlling terminal, `TIOCNOTTY` detach, `TIOCGSID` session-id
-/// query). Called once at boot.
+/// id, with the ioctl's argument and whether the descriptor is readable;
+/// whether a tty id is the caller's controlling terminal, `TIOCNOTTY` detach,
+/// `TIOCGSID` session-id query). Called once at boot.
 pub fn install_ctty_hooks(
-    set: fn(u32, bool) -> Result<(), crate::FsError>,
+    set: fn(u32, usize, bool) -> Result<(), crate::FsError>,
     owns: fn(u32) -> bool,
     detach: fn(),
     sid: fn() -> u64,
@@ -916,17 +1075,19 @@ pub fn install_ctty_hooks(
 }
 
 /// `TIOCSCTTY` on a console tty: make `port` the caller's controlling
-/// terminal, if the installed hook lets it (no-op if uninstalled). `readable`
-/// is the descriptor's `FMODE_READ`.
-pub fn tiocsctty(port: &TtyPort, readable: bool) -> Result<(), crate::FsError> {
+/// terminal, if the installed hook lets it (no-op if uninstalled). `arg` is
+/// the ioctl's argument, 1 to take the terminal from a session that has it,
+/// and `readable` the descriptor's `FMODE_READ`.
+pub fn tiocsctty(port: &TtyPort, arg: usize, readable: bool) -> Result<(), crate::FsError> {
     let raw = CTTY_SET_HOOK.load(Ordering::Acquire);
     if raw == 0 {
         return Ok(());
     }
     // SAFETY: `raw` was stored from a function of this type by
     // `install_ctty_hooks`; fn pointers and usize share size/alignment.
-    let hook: fn(u32, bool) -> Result<(), crate::FsError> = unsafe { core::mem::transmute(raw) };
-    hook(port.tty_id(), readable)
+    let hook: fn(u32, usize, bool) -> Result<(), crate::FsError> =
+        unsafe { core::mem::transmute(raw) };
+    hook(port.tty_id(), arg, readable)
 }
 
 /// `current->signal->tty == tty`. Without session tables (early boot) the
@@ -994,32 +1155,34 @@ pub fn tiocgsid() -> u64 {
 
 /// The framebuffer console's text grid changed (installed by the userspace
 /// crate as `narf_console`'s grid hook). Linux's `vc_do_resize` does the
-/// same for the VT: rows and columns become its winsize, and the foreground
+/// same for each VT: rows and columns become its winsize, and its foreground
 /// process group gets SIGWINCH. The serial line is unaffected.
 pub fn grid_changed(cols: u16, rows: u16) {
-    VT.resize(WinSize {
-        rows,
-        cols,
-        xpixel: 0,
-        ypixel: 0,
-    });
+    for port in vt_ports() {
+        port.resize(WinSize {
+            rows,
+            cols,
+            xpixel: 0,
+            ypixel: 0,
+        });
+    }
 }
 
-/// Test-only: clear both ports' line disciplines and set them to a canonical
-/// (cooked) termios. The ports are process-global, so console tests reset
-/// them before exercising a specific mode.
+/// Test-only: clear the line disciplines of `ttyS0` and the VTs and set them
+/// to a canonical (cooked) termios. The ports are process-global, so console
+/// tests reset them before exercising a specific mode.
 #[doc(hidden)]
 pub fn __test_reset_cooked() {
-    VT.reset_cooked();
+    vt_ports().for_each(TtyPort::reset_cooked);
     SERIAL.reset_cooked();
 }
 
-/// Test-only: clear both disciplines and set a RAW termios (ICANON / ECHO /
+/// Test-only: clear the disciplines and set a RAW termios (ICANON / ECHO /
 /// ISIG cleared) so input surfaces byte-at-a-time with no echo or signal
 /// interception — the behaviour the byte-drain tests assert.
 #[doc(hidden)]
 pub fn __test_reset_raw() {
-    VT.reset_raw();
+    vt_ports().for_each(TtyPort::reset_raw);
     SERIAL.reset_raw();
 }
 
@@ -1092,7 +1255,7 @@ fn smoke_console_log_replay_does_not_generate_kernel_records() -> narf_kernel_te
     let prior = narf_console::take_fb_hook();
     narf_console::set_fb_hook(capture_hook);
     let mut passed = true;
-    for kind in [PortKind::Vt, PortKind::Serial] {
+    for kind in [PortKind::Vt(1), PortKind::Serial] {
         let tty = TtyPort::new(kind);
         klog::emit(klog::LOG_KERN, 6, b"narf-tty-kmsg-replay-regression");
         let mut cursor = klog::next_seq() - 1;
@@ -1180,6 +1343,153 @@ narf_kernel_test::kernel_test_in!(
     "filesystem/console",
     smoke_console_serial_and_vt_are_separate_ttys
 );
+
+/// Every VT is a tty of its own: an id and a device number that no other
+/// console tty has, and a termios, a window size and a foreground group that a
+/// change on another VT leaves alone.
+fn smoke_console_vts_are_separate_ttys() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let mut ids = Vec::new();
+    for n in 1..=crate::vt::MAX_VT {
+        let port = vt_port(n);
+        let id = port.tty_id();
+        if port.kind() != PortKind::Vt(n) || port.rdev() != (4 << 8) | u64::from(n) {
+            return TestResult::Fail("/dev/tty<n> is not VT n's tty");
+        }
+        if !crate::is_console_tty_id(id)
+            || !port_by_id(id).is_some_and(|found| core::ptr::eq(found, port))
+        {
+            return TestResult::Fail("a VT's tty id does not lead back to it");
+        }
+        ids.push(id);
+    }
+    ids.extend((0..=crate::MAX_EXTRA_SERIAL_TTYS).map(crate::tty_id_serial));
+    let all = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.len() != all {
+        return TestResult::Fail("two console ttys share an id");
+    }
+
+    __test_reset_cooked();
+    let (one, two) = (vt_port(1), vt_port(2));
+    one.resize(WinSize {
+        rows: 30,
+        cols: 90,
+        xpixel: 0,
+        ypixel: 0,
+    });
+    one.set_fg_pgrp(51);
+    two.set_fg_pgrp(52);
+    let mut t = one.termios();
+    t[0] ^= 0x40;
+    one.set_termios(t);
+    let shared = one.termios() == two.termios()
+        || one.winsize() == two.winsize()
+        || (one.fg_pgrp(), two.fg_pgrp()) != (51, 52);
+    __test_reset_cooked();
+    if shared {
+        return TestResult::Fail("two VTs share a termios, a window size or a foreground group");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("filesystem/console", smoke_console_vts_are_separate_ttys);
+
+/// A key goes to the VT that is in the foreground when it is pressed and stays
+/// there across a switch, whichever VT is read first. While the keyboard of
+/// that VT is `K_OFF` its keys go nowhere.
+fn smoke_console_keys_go_to_the_foreground_vt() -> narf_kernel_test::TestResult {
+    use narf_input::{InputEvent, KeyCode, KeyEvent, Modifiers};
+    use narf_kernel_test::TestResult;
+    narf_input::init_global_ring(64);
+    narf_input::__reset_global_ring_for_test();
+    crate::vt::__reset_for_test();
+    __test_reset_raw();
+    let press = |code| {
+        let _ = narf_input::push_global(InputEvent::Key(KeyEvent {
+            code,
+            pressed: true,
+            modifiers: Modifiers::EMPTY,
+        }));
+    };
+    let read = |n: u32| {
+        let mut buf = [0u8; 8];
+        let len = vt_port(n).read_into(&mut buf);
+        buf[..len].to_vec()
+    };
+    press(KeyCode::A);
+    let idle = vt_port(2).poll_readable();
+    let mut ok = crate::vt::activate(2).is_ok();
+    press(KeyCode::B);
+    let (two, one) = (read(2), read(1));
+    // Off, then on again: only what was typed while it was on arrives.
+    press(KeyCode::C);
+    ok &= crate::vt::set_kbd_mode(2, crate::vt::K_OFF).is_ok();
+    press(KeyCode::D);
+    ok &= crate::vt::set_kbd_mode(2, crate::vt::K_UNICODE).is_ok();
+    press(KeyCode::E);
+    let switched = read(2);
+    crate::vt::__reset_for_test();
+    __test_reset_cooked();
+    if idle {
+        return TestResult::Fail("a key press made a background VT readable");
+    }
+    if one != b"a" || two != b"b" {
+        return TestResult::Fail("a key did not reach the VT it was pressed on");
+    }
+    if !ok || switched != b"ce" {
+        return TestResult::Fail("K_OFF did not decide by when the key was pressed");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "filesystem/console",
+    smoke_console_keys_go_to_the_foreground_vt
+);
+
+/// `tcflush(TCIFLUSH)` drops what was typed and not read, the part of a line
+/// that is being edited too, on that VT alone.
+fn smoke_console_flush_drops_unread_input() -> narf_kernel_test::TestResult {
+    use narf_input::{InputEvent, KeyCode, KeyEvent, Modifiers};
+    use narf_kernel_test::TestResult;
+    narf_input::init_global_ring(64);
+    narf_input::__reset_global_ring_for_test();
+    crate::vt::__reset_for_test();
+    __test_reset_cooked();
+    let press = |code| {
+        let _ = narf_input::push_global(InputEvent::Key(KeyEvent {
+            code,
+            pressed: true,
+            modifiers: Modifiers::EMPTY,
+        }));
+    };
+    let read = |n: u32| {
+        let mut buf = [0u8; 8];
+        let len = vt_port(n).read_into(&mut buf);
+        buf[..len].to_vec()
+    };
+    press(KeyCode::A);
+    press(KeyCode::Enter);
+    let other = crate::vt::activate(2).is_ok();
+    // Half of it in the line discipline, half on its way there.
+    press(KeyCode::B);
+    let idle = vt_port(2).poll_readable();
+    press(KeyCode::C);
+    vt_port(2).flush_input();
+    press(KeyCode::D);
+    press(KeyCode::Enter);
+    let (two, one) = (read(2), read(1));
+    crate::vt::__reset_for_test();
+    __test_reset_cooked();
+    if !other || idle || two != b"d\n" {
+        return TestResult::Fail("a flush did not drop what was typed before it");
+    }
+    if one != b"a\n" {
+        return TestResult::Fail("a flush on one VT dropped the input of another");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("filesystem/console", smoke_console_flush_drops_unread_input);
 
 /// More input than n_tty's 4 KiB buffer is held back, not lost: the line
 /// discipline stops at `N_TTY_BUF_SIZE` - 1 bytes and the rest waits in the
@@ -1333,7 +1643,7 @@ fn smoke_console_cmdline_selects_dev_console() -> narf_kernel_test::TestResult {
     let both_active = active_sysfs();
     let both_console = console().kind();
     let _ = __test_swap_config(saved);
-    if vt_active != "ttyS0 tty0\n" || vt_console != PortKind::Vt {
+    if vt_active != "ttyS0 tty0\n" || vt_console != PortKind::Vt(1) {
         return TestResult::Fail("console=ttyS0 console=tty0: /dev/console must be the VT");
     }
     if both_active != "tty0 ttyS0\n" || both_console != PortKind::Serial {

@@ -3198,7 +3198,7 @@ fn open_impl_reserved(
         let selected: Arc<dyn narf_filesystem::FileOps> = match task_ctty(task) {
             Some(id) if narf_filesystem::is_console_tty_id(id) => {
                 match narf_filesystem::devfs::console_tty_node(id) {
-                    Some(node) => node,
+                    Some(node) => node.open_instance().unwrap_or(node),
                     None => ops.clone(),
                 }
             }
@@ -20777,10 +20777,10 @@ pub fn sid_fork(parent: u64, child: u64) {
 static CTTY_TABLE: narf_lib::sync::IrqSafeSpinLock<Option<BTreeMap<u64, u32>>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
 
-/// CTTY_TABLE sentinel: the boot console (`/dev/console`). Equals
-/// `narf_filesystem::TTY_ID_CONSOLE` so a task's ctty value can be
-/// compared directly against a FileOps `tty_id()`. PTY entries store the
-/// small `/dev/pts/<N>` index, which never collides with this.
+/// CTTY_TABLE value for `/dev/tty1`. A console tty is recorded by its
+/// FileOps `tty_id()` (`narf_filesystem::tty_id_vt` for the other VTs), so a
+/// task's ctty value can be compared directly against that. PTY entries store
+/// the small `/dev/pts/<N>` index, which never collides with those.
 pub const CTTY_CONSOLE: u32 = narf_filesystem::TTY_ID_CONSOLE;
 
 /// CTTY_TABLE value for `/dev/ttyS0`, the UART's tty.
@@ -20799,9 +20799,8 @@ static TTY_OLD_PGRP: narf_lib::sync::IrqSafeSpinLock<BTreeMap<u64, u64>> =
 
 /// The controlling terminal of `task`, resolved against the boot default:
 /// absent → the boot console (every task starts attached to it);
-/// `CTTY_DETACHED` → none (setsid'd, not yet re-acquired); `CTTY_CONSOLE`
-/// → the console; any other value → that PTY index. `None` means the task
-/// has no controlling terminal.
+/// `CTTY_DETACHED` → none (setsid'd, not yet re-acquired); any other value →
+/// the tty of that id. `None` means the task has no controlling terminal.
 pub fn task_ctty(task: u64) -> Option<u32> {
     let task = process_state_key(task);
     match CTTY_TABLE
@@ -20809,7 +20808,7 @@ pub fn task_ctty(task: u64) -> Option<u32> {
         .as_ref()
         .and_then(|m| m.get(&task).copied())
     {
-        None => Some(narf_filesystem::console_tty::console().tty_id()),
+        None => Some(narf_filesystem::console_tty::boot_console().tty_id()),
         Some(CTTY_DETACHED) => None,
         Some(v) => Some(v),
     }
@@ -20818,10 +20817,10 @@ pub fn task_ctty(task: u64) -> Option<u32> {
 /// Record the boot console as `task`'s controlling terminal — the console
 /// `TIOCSCTTY` path (mirrors `set_controlling_tty` for PTY slaves).
 pub fn set_controlling_tty_console(task: u64) {
-    set_controlling_console_tty(task, narf_filesystem::console_tty::console().tty_id());
+    set_controlling_console_tty(task, narf_filesystem::console_tty::boot_console().tty_id());
 }
 
-/// Record the console tty `tty_id` (the VT tty or `ttyS0`) as `task`'s
+/// Record the console tty `tty_id` (a VT's or `ttyS0`) as `task`'s
 /// controlling terminal — the `TIOCSCTTY` path of those ttys' nodes.
 pub fn set_controlling_console_tty(task: u64, tty_id: u32) {
     let task = process_state_key(task);
@@ -20886,8 +20885,7 @@ fn hang_up_pgrp(pgrp: u64, wake: bool, exiting: Option<u64>) {
 /// The foreground process group is told.
 ///
 /// LINUX-GAP: the files that are still open on a console tty are not hung up
-/// when its session leader exits (`tty_vhangup_session`). All `/dev/ttyN` are
-/// one terminal here, so that would hang up those of the others too.
+/// when its session leader exits (`tty_vhangup_session`).
 pub(crate) fn disassociate_ctty(leader: u64, on_exit: bool) {
     let exiting = on_exit.then_some(leader);
     let old_pgrp = TTY_OLD_PGRP.lock().remove(&leader);
@@ -20902,12 +20900,9 @@ pub(crate) fn disassociate_ctty(leader: u64, on_exit: bool) {
         Some(tty_id) => match narf_filesystem::console_tty::port_by_id(tty_id) {
             Some(port) => {
                 session_clear_tty(leader, tty_id);
-                // The foreground group may be of a session on another VT.
                 let pgrp = port.fg_pgrp();
-                if session_of_pgrp(pgrp) == Some(leader) {
-                    port.set_fg_pgrp(0);
-                    hang_up_pgrp(pgrp, !on_exit, exiting);
-                }
+                port.set_fg_pgrp(0);
+                hang_up_pgrp(pgrp, !on_exit, exiting);
             }
             None => {
                 let pgrp = narf_filesystem::devfs_pty::pty_release_session(tty_id, leader);
@@ -21093,11 +21088,10 @@ pub fn set_controlling_tty(
     Ok((sid, pgid))
 }
 
-/// Whether a session other than `task`'s own holds the console tty `tty_id`
-/// (`tty->ctrl.session`): its leader is alive and has it as its controlling
-/// terminal.
-fn console_held_by_other(task: u64, tty_id: u32) -> bool {
-    let holders: alloc::vec::Vec<u64> = CTTY_TABLE
+/// The leaders of the sessions other than `task`'s whose controlling terminal
+/// is the console tty `tty_id`.
+fn console_other_leaders(task: u64, tty_id: u32) -> alloc::vec::Vec<u64> {
+    let mut holders: alloc::vec::Vec<u64> = CTTY_TABLE
         .lock()
         .as_ref()
         .map(|m| {
@@ -21107,9 +21101,17 @@ fn console_held_by_other(task: u64, tty_id: u32) -> bool {
         })
         .unwrap_or_default();
     let own = read_sid(task);
-    holders.into_iter().any(|holder| {
-        holder != own && read_sid(holder) == holder && crate::task::task_get(holder).is_some()
-    })
+    holders.retain(|&holder| holder != own && read_sid(holder) == holder);
+    holders
+}
+
+/// Whether a session other than `task`'s own holds the console tty `tty_id`
+/// (`tty->ctrl.session`): its leader is alive and has it as its controlling
+/// terminal.
+fn console_held_by_other(task: u64, tty_id: u32) -> bool {
+    console_other_leaders(task, tty_id)
+        .into_iter()
+        .any(|leader| crate::task::task_get(leader).is_some())
 }
 
 /// Whether the console tty `tty_id` is `task`'s controlling terminal
@@ -21151,13 +21153,14 @@ fn console_proc_set_tty(task: u64, tty_id: u32) {
 
 /// `tiocsctty` on a console tty (installed in `boot_init`): a session leader
 /// without a controlling terminal acquires one that no session holds, through
-/// a descriptor it can read.
-///
-/// LINUX-GAP: all `/dev/ttyN` are one terminal here, so the one another
-/// session holds may be a different one on Linux (a login on tty2 while tty1
-/// has a getty). CAP_SYS_ADMIN therefore acquires a held terminal without
-/// `arg == 1`, and the session that held it is not cut off from it.
-fn console_tiocsctty(tty_id: u32, readable: bool) -> Result<(), narf_filesystem::FsError> {
+/// a descriptor it can read. With CAP_SYS_ADMIN it may also use one it cannot
+/// read, and with an `arg` of 1 take the terminal away from the session that
+/// holds it.
+fn console_tiocsctty(
+    tty_id: u32,
+    arg: usize,
+    readable: bool,
+) -> Result<(), narf_filesystem::FsError> {
     let task = process_state_key(current_task_id());
     let leader = read_sid(task) == task;
     let current = ctty_for(task).filter(|&id| id != CTTY_DETACHED);
@@ -21167,8 +21170,14 @@ fn console_tiocsctty(tty_id: u32, readable: bool) -> Result<(), narf_filesystem:
     if !leader || current.is_some() {
         return Err(narf_filesystem::FsError::OperationNotPermitted);
     }
-    if (!readable || console_held_by_other(task, tty_id)) && !capable(CAP_SYS_ADMIN) {
+    let held = console_held_by_other(task, tty_id);
+    if (held && arg as i32 != 1) || ((held || !readable) && !capable(CAP_SYS_ADMIN)) {
         return Err(narf_filesystem::FsError::OperationNotPermitted);
+    }
+    if held {
+        for leader in console_other_leaders(task, tty_id) {
+            session_clear_tty(leader, tty_id);
+        }
     }
     console_proc_set_tty(task, tty_id);
     Ok(())
