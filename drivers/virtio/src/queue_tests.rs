@@ -20,6 +20,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::id::DomainId;
 
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
+use crate::rng_pci::EntropyQueue;
 
 const CAPACITY: u16 = 8;
 
@@ -285,4 +286,82 @@ fn smoke_virtqueue_event_idx_window_survives_wrap() -> TestResult {
 kernel_test_in!(
     "drivers/virtio/queue",
     smoke_virtqueue_event_idx_window_survives_wrap
+);
+
+/// Complete descriptor `id` with `len` written bytes, as the device does:
+/// used element `slot`, then the used index past it.
+fn complete(buf: &DmaBuffer, slot: u16, id: u32, len: u32) -> bool {
+    let Some(layout) = VirtqueueLayout::new(CAPACITY, buf.dma_addr().raw()) else {
+        return false;
+    };
+    let used = narf_memory::PhysAddr::new(layout.used_ring);
+    let at = 4 + usize::from(slot % CAPACITY) * 8;
+    // SAFETY: the used ring lies inside the DMA page `buf` owns, with
+    // CAPACITY 8-byte elements after its 4-byte header.
+    unsafe {
+        let ring = used.kernel_mut_ptr::<u8>();
+        core::ptr::write_volatile(ring.add(at).cast::<[u32; 2]>(), [id, len]);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        core::ptr::write_volatile(ring.add(2).cast::<u16>(), slot.wrapping_add(1));
+    }
+    true
+}
+
+/// The entropy buffer stays with the queue while the device has the request,
+/// however long that takes, and the request serves whoever reads next.
+fn smoke_virtio_rng_request_outlives_its_reader() -> TestResult {
+    let Some((ring, queue)) = make_queue() else {
+        return TestResult::Skip("alloc_coherent failed");
+    };
+    let Ok(buf) = alloc_coherent(4096, DomainId::DRIVER_0) else {
+        return TestResult::Skip("alloc_coherent failed");
+    };
+    let entropy = buf.dma_addr().raw();
+    let mut rng = EntropyQueue::new(queue, buf);
+    let mut kicks = 0;
+    let mut out = [0u8; 8];
+    // The first poll makes the request, the others wait for it.
+    for _ in 0..4 {
+        if !matches!(rng.poll(&mut out, || kicks += 1), Ok(None)) {
+            return TestResult::Fail("a read did not wait for the device");
+        }
+    }
+    let request = read_desc(&ring, 0);
+    if kicks != 1 || request.addr != entropy || request.len != 8 {
+        return TestResult::Fail("a waiting read posted another request");
+    }
+
+    // The device answers after the reader gave up, and claims too much.
+    // SAFETY: the entropy buffer is a page that `rng` owns.
+    unsafe {
+        narf_memory::PhysAddr::new(entropy)
+            .kernel_mut_ptr::<[u8; 8]>()
+            .write_volatile([0xa5; 8]);
+    }
+    if !complete(&ring, 0, 0, 9999) {
+        return TestResult::Fail("layout");
+    }
+    let mut next = [0u8; 16];
+    if !matches!(rng.poll(&mut next, || kicks += 1), Ok(Some(8)))
+        || next[..8] != [0xa5; 8]
+        || next[8..] != [0; 8]
+        || kicks != 1
+    {
+        return TestResult::Fail("the late answer did not serve the next read");
+    }
+
+    // Its descriptor is free again, and so is the buffer.
+    if !matches!(rng.poll(&mut out, || kicks += 1), Ok(None))
+        || kicks != 2
+        || read_desc(&ring, 0).addr != entropy
+        || !complete(&ring, 1, 0, 3)
+        || !matches!(rng.poll(&mut out, || kicks += 1), Ok(Some(3)))
+    {
+        return TestResult::Fail("a second request");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/virtio/rng-pci",
+    smoke_virtio_rng_request_outlives_its_reader
 );
