@@ -358,7 +358,7 @@ fn smoke_rcu_offload_queues_rearm_independently() -> TestResult {
     let after_second = DROPS.load(Ordering::Relaxed);
     let idle = !FIRST.needs_wake() && !SECOND.needs_wake();
 
-    if !(wake_first && coalesced && wake_second) || !REARMED.load(Ordering::Relaxed) {
+    if !(wake_first && coalesced && wake_second && REARMED.load(Ordering::Relaxed)) {
         return TestResult::Fail("worker wake was lost, uncoalesced, or shared across queues");
     }
     if (ran_first, ran_second) != (3, 1) || (after_first, after_second) != (9, 13) || !idle {
