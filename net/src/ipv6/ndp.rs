@@ -353,8 +353,9 @@ pub fn neigh_lookup(iface: &str, ip: &[u8; 16]) -> Option<[u8; 6]> {
 /// whether it still has it (`neigh_event_send`, RFC 4861 §7.3.3).
 pub fn neigh_lookup_in(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> Option<[u8; 6]> {
     // `IFF_NOARP` (`ndisc_constructor`: NUD_NOARP).
-    if let Some(ha) =
-        crate::wireguard::device::noarp_ha(iface).or_else(|| crate::xfrm::dev::noarp_ha(iface))
+    if let Some(ha) = crate::wireguard::device::noarp_ha(iface)
+        .or_else(|| crate::xfrm::dev::noarp_ha(iface))
+        .or_else(|| crate::tun_pi::noarp_ha(iface))
     {
         return Some(ha);
     }
@@ -695,6 +696,10 @@ pub fn on_ns_in(
     let addrs = addrs::list_iface_in(net_ns_id, iface);
     if let Some(local) = addrs.iter().find(|a| a.addr == target) {
         use super::addrs::AddrState;
+        if local.state == AddrState::Duplicate {
+            // It is the other node's to answer for.
+            return NdRxResult::Ignored;
+        }
         if local.state == AddrState::Tentative {
             // A peer's DAD probe for the same address is a conflict; our own
             // that the link returned is not, and any other solicitation is

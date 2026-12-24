@@ -138,6 +138,7 @@ pub const IFA_LOCAL: u16 = 2;
 pub const IFA_LABEL: u16 = 3;
 pub const IFA_CACHEINFO: u16 = 6;
 pub const IFA_FLAGS: u16 = 8;
+pub const IFA_RT_PRIORITY: u16 = 9;
 
 // ── IFA_F_* address flags (if_addr.h) ───────────────────────────────────
 
@@ -631,15 +632,9 @@ fn build_newaddr_v6(
     body.extend_from_slice(&ifindex.to_ne_bytes());
     push_rtattr(&mut body, IFA_ADDRESS, &addr.addr);
     // `inet6_fill_ifaddr` order: IFA_ADDRESS, IFA_CACHEINFO, IFA_FLAGS.
-    let (preferred, valid) = if flags & IFA_F_PERMANENT != 0 {
-        (INFINITY_LIFE_TIME, INFINITY_LIFE_TIME)
-    } else {
-        let now = narf_scheduler::narf_time::monotonic_ns();
-        (
-            remaining_lifetime(addr.preferred_deadline_ns, now),
-            remaining_lifetime(addr.valid_deadline_ns, now),
-        )
-    };
+    let now = narf_scheduler::narf_time::monotonic_ns();
+    let preferred = remaining_lifetime(addr.preferred_deadline_ns, now);
+    let valid = remaining_lifetime(addr.valid_deadline_ns, now);
     push_rtattr(&mut body, IFA_CACHEINFO, &ifa_cacheinfo(preferred, valid));
     push_rtattr(&mut body, IFA_FLAGS, &flags.to_ne_bytes());
     frame_message(RTM_NEWADDR, NLM_F_MULTI, seq, pid, &body)
@@ -3006,7 +3001,37 @@ fn apply_mutation(
                     *msg = Some("ipv6: Invalid prefix length");
                     return Err(EINVAL);
                 }
-                return admin.add_ipv6(addr, prefix_len).map_err(admin_errno);
+                // `inet6_rtm_newaddr`: IFA_FLAGS instead of `ifa_flags` when
+                // present.
+                let word = |raw: &[u8], at: usize| {
+                    let bytes: Option<[u8; 4]> =
+                        raw.get(at..at + 4).and_then(|v| v.try_into().ok());
+                    bytes.map(u32::from_ne_bytes)
+                };
+                let lifetimes = find_attr(request, 8, IFA_CACHEINFO);
+                let lifetime = |at: usize| {
+                    lifetimes
+                        .and_then(|raw| word(raw, at))
+                        .unwrap_or(INFINITY_LIFE_TIME)
+                };
+                let config = crate::ipv6::addrs::Ifa6Config {
+                    flags: find_attr(request, 8, IFA_FLAGS)
+                        .and_then(|raw| word(raw, 0))
+                        .unwrap_or(u32::from(request[NLMSG_HDRLEN + 2])),
+                    // `struct ifa_cacheinfo`.
+                    preferred_lft: lifetime(0),
+                    valid_lft: lifetime(4),
+                    rt_priority: find_attr(request, 8, IFA_RT_PRIORITY)
+                        .and_then(|raw| word(raw, 0))
+                        .unwrap_or(0),
+                };
+                if config.valid_lft == 0 || config.preferred_lft > config.valid_lft {
+                    *msg = Some("ipv6: address lifetime invalid");
+                    return Err(EINVAL);
+                }
+                return admin
+                    .add_ipv6(addr, prefix_len, config)
+                    .map_err(admin_errno);
             }
             // `inet6_addr_del` matches prefix length and address.
             if !configured(admin.iface_name())
@@ -3562,6 +3587,46 @@ pub fn rtmsg_ifinfo(net_ns_id: u64, name: &str, msg_type: u16) {
     }
 }
 
+/// `RTNLGRP_IPV6_IFADDR` as a legacy group mask.
+const IPV6_IFADDR_GROUP: u32 = 1 << (9 - 1);
+
+/// `inet6_ifa_notify`: `addr` as it is now, kernel-originated.
+fn ifaddr6_message(addr: &crate::ipv6::addrs::Ipv6IfAddr, ifindex: u32) -> Vec<u8> {
+    let mut message = build_newaddr_v6(addr, ifindex, 0, 0);
+    clear_multipart(&mut message);
+    message
+}
+
+/// Multicast the state of an IPv6 address the kernel changed on its own, as
+/// `msg_type` (RTM_NEWADDR, RTM_DELADDR): the end of its duplicate address
+/// detection. NetworkManager waits for it.
+pub(crate) fn rtmsg_ifaddr6(net_ns_id: u64, msg_type: u16, addr: &crate::ipv6::addrs::Ipv6IfAddr) {
+    let Some(sink) = *ROUTE_EVENT_SINK.lock() else {
+        return;
+    };
+    if let Some(ifindex) = ifindex_for_name_in(net_ns_id, &addr.iface) {
+        let mut message = ifaddr6_message(addr, ifindex);
+        message[4..6].copy_from_slice(&msg_type.to_ne_bytes());
+        sink(net_ns_id, IPV6_IFADDR_GROUP, &message);
+    }
+}
+
+/// The address an RTM_NEWADDR `request` for IPv6 configured, with the flags
+/// and lifetimes it has now.
+fn configured_ifaddr6(net_ns_id: u64, request: &[u8]) -> Option<Vec<u8>> {
+    let ifindex = u32::from_ne_bytes(
+        request
+            .get(NLMSG_HDRLEN + 4..NLMSG_HDRLEN + 8)?
+            .try_into()
+            .ok()?,
+    );
+    let addr = find_attr(request, 8, IFA_LOCAL).or_else(|| find_attr(request, 8, IFA_ADDRESS))?;
+    let iface = iface_name_for_index_in(net_ns_id, ifindex)?;
+    let known = crate::ipv6::addrs::list_iface_in(net_ns_id, &iface);
+    let entry = known.iter().find(|a| addr.get(..16) == Some(&a.addr[..]))?;
+    Some(ifaddr6_message(entry, ifindex))
+}
+
 fn cap_acknowledgement(message: &mut Vec<u8>) {
     let Some(hdr) = parse_hdr(message) else {
         return;
@@ -3682,6 +3747,11 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
         }
         _ => return None,
     };
+    if hdr.msg_type == RTM_NEWADDR && family == AF_INET6 {
+        if let Some(message) = configured_ifaddr6(net_ns_id, request) {
+            return Some((group, message));
+        }
+    }
     let mut message = if matches!(hdr.msg_type, RTM_NEWLINK | RTM_SETLINK) {
         let requested_ifindex = request
             .get(20..24)

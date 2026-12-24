@@ -1633,6 +1633,159 @@ narf_kernel_test::kernel_test_in!(
     delegated_admin_can_add_and_delete_ipv6_address_and_route
 );
 
+/// `inet6_ifa_notify`: the event of a new address says that it is tentative
+/// still, and another follows when its duplicate address detection ends.
+fn ipv6_address_events_follow_duplicate_detection() -> narf_kernel_test::TestResult {
+    fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
+        Ok(())
+    }
+    static CAPTURED: narf_lib::sync::IrqSafeSpinLock<Vec<(u32, Vec<u8>)>> =
+        narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+    fn capture(_net_ns_id: u64, group_mask: u32, message: &[u8]) {
+        CAPTURED.lock().push((group_mask, message.to_vec()));
+    }
+    const TENTATIVE: u32 = IFA_F_TENTATIVE | IFA_F_PERMANENT;
+    const FAILED: u32 = TENTATIVE | 0x08;
+    let name = "rtnl-v6-dad0";
+    crate::iface::register(name, [0x02, 0, 0, 0, 6, 2], discard);
+    let ifindex = crate::iface::ifindex_of(name).unwrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
+    let addr = [0x20, 1, 0x0d, 0xb8, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let mut body = vec![AF_INET6, 64, 0, 0];
+    body.extend_from_slice(&ifindex.to_ne_bytes());
+    push_rtattr(&mut body, IFA_ADDRESS, &addr);
+    let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+    let request = frame_message(RTM_NEWADDR, flags, 214, 1, &body);
+    let replies = build_replies_authorized(&request, Some(&admin)).unwrap_or_default();
+    let added = successful_mutation_notifications(&request, &replies);
+    CAPTURED.lock().clear();
+    let prior = install_event_sink(capture);
+    crate::ipv6::slaac::dad_failed(name, &addr);
+    match prior {
+        Some(sink) => {
+            install_event_sink(sink);
+        }
+        None => clear_event_sink(),
+    }
+    crate::iface::unregister(name);
+    // The IFA_FLAGS of each event about the address.
+    let states = |events: &[(u32, Vec<u8>)]| -> Vec<Option<Vec<u8>>> {
+        events
+            .iter()
+            .filter(|(group, m)| {
+                *group == 1 << (9 - 1)
+                    && hdr_of(m).1 == RTM_NEWADDR
+                    && find_rtattr(m, 8, IFA_ADDRESS).as_deref() == Some(&addr[..])
+            })
+            .map(|(_, m)| find_rtattr(m, 8, IFA_FLAGS))
+            .collect()
+    };
+    let ended = core::mem::take(&mut *CAPTURED.lock());
+    if states(&added) != [Some(TENTATIVE.to_ne_bytes().to_vec())] {
+        return narf_kernel_test::TestResult::Fail("a new address is not announced as tentative");
+    }
+    if states(&ended) != [Some(FAILED.to_ne_bytes().to_vec())] {
+        return narf_kernel_test::TestResult::Fail("a duplicate address is not announced");
+    }
+    narf_kernel_test::TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "net/netlink_route",
+    ipv6_address_events_follow_duplicate_detection
+);
+
+/// `addrconf_dad_completed`: an autoconfigured address that is used without
+/// duplicate address detection is announced too, once. `inet6_rtm_newaddr`
+/// takes the lifetimes of IFA_CACHEINFO.
+fn ipv6_address_used_at_once_is_announced() -> narf_kernel_test::TestResult {
+    use narf_lib::sysctl::ipv6::{all, set_all, set_device, Key};
+    static CAPTURED: narf_lib::sync::IrqSafeSpinLock<Vec<Vec<u8>>> =
+        narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+    fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
+        Ok(())
+    }
+    fn capture(_net_ns_id: u64, _group_mask: u32, message: &[u8]) {
+        CAPTURED.lock().push(message.to_vec());
+    }
+    let name = "rtnl-v6-dad1";
+    let mac = [0x02, 0, 0, 0, 6, 3];
+    crate::iface::register(name, mac, discard);
+    let accept_all = all(Key::AcceptDad);
+    set_all(Key::AcceptDad, 0);
+    set_device(name, Key::AcceptDad, 0);
+    let prefix = [0x20, 1, 0x0d, 0xb8, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let pio = crate::ipv6::ndp::RaPrefix {
+        prefix,
+        prefix_len: 64,
+        on_link: true,
+        autonomous: true,
+        valid_lifetime_s: 86_400,
+        preferred_lifetime_s: 3600,
+    };
+    let cfg = crate::ipv6::slaac::SlaacConfig {
+        privacy_extensions: false,
+        ..Default::default()
+    };
+    CAPTURED.lock().clear();
+    let prior = install_event_sink(capture);
+    let now = narf_scheduler::narf_time::monotonic_ns();
+    let _ = crate::ipv6::slaac::process_pio(name, mac, &pio, cfg, now);
+    for _ in 0..2 {
+        let _ = crate::ipv6::addrs::dad_pass(now);
+    }
+    match prior {
+        Some(sink) => {
+            install_event_sink(sink);
+        }
+        None => clear_event_sink(),
+    }
+    set_all(Key::AcceptDad, accept_all);
+    let ifindex = crate::iface::ifindex_of(name).unwrap();
+    let cap = narf_capabilities::Cap::<crate::AdminCap, narf_capabilities::Invoke>::bootstrap();
+    let admin = crate::AdminHandle::new(cap, alloc::string::String::from(name));
+    let lasting = [0x20, 1, 0x0d, 0xb8, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7];
+    let ask = |preferred: u32, valid: u32| {
+        let mut body = vec![AF_INET6, 64, 0, 0];
+        body.extend_from_slice(&ifindex.to_ne_bytes());
+        push_rtattr(&mut body, IFA_ADDRESS, &lasting);
+        push_rtattr(&mut body, IFA_CACHEINFO, &ifa_cacheinfo(preferred, valid));
+        let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+        let request = frame_message(RTM_NEWADDR, flags, 215, 1, &body);
+        let replies = build_replies_authorized(&request, Some(&admin)).unwrap_or_default();
+        replies
+            .first()
+            .and_then(|r| <[u8; 4]>::try_from(r.get(NLMSG_HDRLEN..NLMSG_HDRLEN + 4)?).ok())
+            .map(i32::from_ne_bytes)
+    };
+    let refused = ask(61, 60);
+    let taken = ask(30, 60);
+    let ends = crate::ipv6::addrs::list_iface(name)
+        .iter()
+        .find(|a| a.addr == lasting)
+        .is_some_and(|a| {
+            a.preferred_deadline_ns < a.valid_deadline_ns && a.valid_deadline_ns != u64::MAX
+        });
+    crate::iface::unregister(name);
+    narf_lib::sysctl::ipv6::forget_device_conf(name);
+    let announced: Vec<Option<Vec<u8>>> = core::mem::take(&mut *CAPTURED.lock())
+        .iter()
+        .filter(|m| {
+            hdr_of(m).1 == RTM_NEWADDR
+                && find_rtattr(m, 8, IFA_ADDRESS).is_some_and(|a| a.starts_with(&prefix[..8]))
+        })
+        .map(|m| find_rtattr(m, 8, IFA_FLAGS))
+        .collect();
+    if announced != [Some(0u32.to_ne_bytes().to_vec())] {
+        return narf_kernel_test::TestResult::Fail("want one event for an address in use at once");
+    }
+    if refused != Some(-EINVAL) || taken != Some(0) || !ends {
+        return narf_kernel_test::TestResult::Fail("the lifetimes of a new address were not taken");
+    }
+    narf_kernel_test::TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("net/netlink_route", ipv6_address_used_at_once_is_announced);
+
 fn delegated_admin_can_add_and_delete_ipv4_neighbor() -> narf_kernel_test::TestResult {
     fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
         Ok(())
