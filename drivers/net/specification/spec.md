@@ -966,6 +966,11 @@ except r8169.
   part, less what its management engine locks), groups in the hash table (4096
   bits, 1024 on a PCH part). More addresses than slots set UPE. A promiscuous
   device filters no VLANs.
+- **i40e** (`i40e_sync_vsi_filters`): `add_macvlan` and `remove_macvlan` for what
+  changed, and `set_vsi_promiscuous_modes`. An address the firmware has no filter
+  for makes the VSI promiscuous until fewer than three quarters of the filters are
+  left. A mode set while the Admin Queue is in use or the PF is rebuilt is not
+  refused; the admin pump passes it on within 100 ms.
 
 ### Wired module bring-up (RTL8125 / RTL8127 / ConnectX-3 / vmxnet3)
 

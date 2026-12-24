@@ -46,6 +46,11 @@ struct Firmware {
     key_commands: usize,
     lut_commands: usize,
     mapping_commands: usize,
+    /// The addresses with a filter, how many the VSI can have, and its
+    /// promiscuous modes.
+    filters: Vec<[u8; 6]>,
+    filter_space: usize,
+    promiscuous: u16,
 }
 impl Firmware {
     fn step(&mut self) {
@@ -70,6 +75,8 @@ impl Firmware {
                     self.csr.write32(irq::reg_pfint_lnklstn(q), 0);
                 }
                 self.properties.fill(0);
+                self.filters.clear();
+                self.promiscuous = 0;
                 return;
             }
             for q in 0..self.queues {
@@ -150,7 +157,51 @@ impl Firmware {
                     d.params[4..8].copy_from_slice(&4u32.to_le_bytes());
                     d.datalen = 128;
                 }
-                0x0250 => buf[12] = 0,
+                0x0250 => {
+                    let count = usize::from(u16::from_le_bytes([d.params[0], d.params[1]]));
+                    for element in buf[..count * 16].chunks_exact_mut(16) {
+                        let mut addr = [0; 6];
+                        addr.copy_from_slice(&element[..6]);
+                        // PERFECT_MATCH | IGNORE_VLAN, and USE_SHARED_MAC for
+                        // a group.
+                        let shared = addr[0] & 1 != 0 && addr != vsi::BROADCAST_MAC;
+                        let flags = if shared { 0x15 } else { 0x05 };
+                        if d.params[2..4] != 0x8007u16.to_le_bytes() || element[8] != flags {
+                            d.retval = 14;
+                        } else if self.filters.len() < self.filter_space {
+                            self.filters.push(addr);
+                            element[12] = 1;
+                        } else {
+                            element[12] = vsi::MACVLAN_MM_ERR_NO_RES;
+                            d.retval = 16;
+                        }
+                    }
+                }
+                0x0251 => {
+                    let count = usize::from(u16::from_le_bytes([d.params[0], d.params[1]]));
+                    for element in buf[..count * 16].chunks_exact(16) {
+                        match self
+                            .filters
+                            .iter()
+                            .position(|addr| addr[..] == element[..6])
+                        {
+                            // PERFECT_MATCH | IGNORE_VLAN.
+                            Some(at) if element[8] == 0x09 => {
+                                self.filters.remove(at);
+                            }
+                            _ => d.retval = 2,
+                        }
+                    }
+                }
+                0x0254 => {
+                    let word = |at: usize| u16::from_le_bytes([d.params[at], d.params[at + 1]]);
+                    let (flags, valid, seid) = (word(0), word(2), word(4));
+                    if seid == 7 {
+                        self.promiscuous = (self.promiscuous & !valid) | (flags & valid);
+                    } else {
+                        d.retval = 14;
+                    }
+                }
                 0x0607 => {
                     d.params[0] = AQ_LSE_IS_ENABLED as u8;
                     d.params[4] = LINK_INFO_LINK_UP | LINK_INFO_MEDIA_AVAILABLE;
@@ -247,6 +298,9 @@ impl Fixture {
             key_commands: 0,
             lut_commands: 0,
             mapping_commands: 0,
+            filters: Vec::new(),
+            filter_space: usize::MAX,
+            promiscuous: 0,
         });
         let hardware = Hardware {
             csr,
@@ -276,6 +330,7 @@ impl Fixture {
                     .collect(),
             ),
             mtu: IrqSafeSpinLock::new(mtu::STD_MTU),
+            synced: IrqSafeSpinLock::new(rx_mode::Synced::default()),
             rss: rss::RssConfig::default(),
             reset_discarded: 0,
             interrupts: Some(interrupts::Interrupts::simulated(csr, queues)),
@@ -765,6 +820,123 @@ fn recover_to<F: Future>(
         narf_time::Deadline::after_ms(1000),
     )
 }
+
+/// `i40e_set_rx_mode` and `i40e_sync_vsi_filters`: what the stack wants to
+/// receive reaches the firmware, at once or when the Admin Queue is free, and
+/// again after a reset. More addresses than there are filters open the VSI
+/// (`__I40E_VSI_OVERFLOW_PROMISC`) until fewer than three quarters are left.
+fn smoke_i40e_rx_mode_reaches_firmware() -> TestResult {
+    use narf_net::iface::{DeviceConfig, DeviceControl, HwAddr};
+    const OWN: [u8; 6] = [2, 0, 0, 0, 0, 1];
+    /// The promiscuous modes, and the filters beside those of bring-up.
+    fn told(fixture: &mut Fixture) -> (u16, Vec<[u8; 6]>) {
+        fixture.edit(|fw| {
+            let mut filters = fw.filters.clone();
+            filters.retain(|addr| *addr != OWN && *addr != vsi::BROADCAST_MAC);
+            filters.sort_unstable();
+            (fw.promiscuous, filters)
+        })
+    }
+    const UNICAST: u16 = 0x8001;
+    const MULTICAST: u16 = 0x0002;
+    const GROUP: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0];
+    let other = |i: u8| [2, 0, 0, 0, 1, i];
+    let mut fixture = Fixture::new(1, I40E_DEV_SFP_XL710);
+    let hw = fixture.hardware.as_mut().unwrap();
+    if hw.initialize(false).is_err() {
+        return TestResult::Fail("model PF initialization failed");
+    }
+    let (_rx_prod, rx_cons) = channel();
+    let (tx_prod, _tx_cons) = channel();
+    let device = Arc::new(I40eNic::new(
+        fixture.hardware.take().unwrap(),
+        rx_cons,
+        tx_prod,
+    ));
+    let control = super::super::I40eMtuControl {
+        nic: device.clone(),
+    };
+    let set = |promiscuous, all_multicast, addrs: &[[u8; 6]]| {
+        let address = |addr: &[u8; 6]| HwAddr {
+            addr: *addr,
+            unicast: addr[0] & 1 == 0,
+            refcount: 1,
+        };
+        let config = DeviceConfig {
+            mac: OWN,
+            mtu: 1500,
+            promiscuous,
+            all_multicast,
+            addresses: addrs.iter().map(address).collect(),
+        };
+        control.configure(&config).is_ok()
+    };
+    let quiet = if ALWAYS_ALL_MULTICAST { MULTICAST } else { 0 };
+    let nine: Vec<[u8; 6]> = (1..=9).map(other).collect();
+    for (promiscuous, all_multicast, addrs, want) in [
+        (true, false, &nine[..1], UNICAST | MULTICAST),
+        (true, true, &nine[..2], UNICAST | MULTICAST),
+        (false, true, &[GROUP, other(1)][..], MULTICAST),
+        (false, false, &nine[1..3], quiet),
+        // The own address is no news, and stays.
+        (false, false, &[OWN][..], quiet),
+        (false, false, &nine[..0], quiet),
+    ] {
+        let mut filters = addrs.to_vec();
+        filters.retain(|addr| *addr != OWN);
+        filters.sort_unstable();
+        if !set(promiscuous, all_multicast, addrs) || told(&mut fixture) != (want, filters) {
+            return TestResult::Fail("the firmware was not told the receive mode");
+        }
+    }
+
+    // Another command is on its way: the change is not refused, and the admin
+    // pump makes it later.
+    let (hw, _) = device.lease().unwrap();
+    hw.atq_busy.store(true, Ordering::Release);
+    let taken = set(true, false, &[GROUP]);
+    let early = told(&mut fixture);
+    hw.atq_busy.store(false, Ordering::Release);
+    device.sync_rx_mode();
+    if !taken
+        || early != (quiet, Vec::new())
+        || told(&mut fixture) != (UNICAST | MULTICAST, alloc::vec![GROUP])
+    {
+        return TestResult::Fail("a receive mode set on a busy PF was refused or lost");
+    }
+
+    // A reset clears the firmware's filters.
+    hw.irq().fail();
+    drop(hw);
+    let mut cx = Context::from_waker(Waker::noop());
+    {
+        let mut recovery = pin!(recovery_pump(device.clone()));
+        if !recover_to(&device, 1, &mut recovery, &mut cx) {
+            return TestResult::Fail("the PF was not rebuilt");
+        }
+    }
+    if told(&mut fixture) != (UNICAST | MULTICAST, alloc::vec![GROUP]) {
+        return TestResult::Fail("a rebuilt PF lost the receive mode");
+    }
+
+    // Room for eight addresses beside the own one and broadcast.
+    if !set(false, false, &[]) {
+        return TestResult::Fail("the receive mode was refused");
+    }
+    fixture.edit(|fw| fw.filter_space = 10);
+    for (addrs, want, got) in [
+        (9, UNICAST | MULTICAST, 8),
+        (6, UNICAST | MULTICAST, 6),
+        (4, quiet, 4),
+    ] {
+        let taken = set(false, false, &nine[..addrs]);
+        if !taken || told(&mut fixture) != (want, nine[..got].to_vec()) {
+            return TestResult::Fail("the VSI does not open when it has too few filters");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/i40e", smoke_i40e_rx_mode_reaches_firmware);
 
 /// A resume whose queue re-enable fails (here: a fatal cause latched
 /// in ICR0) must fail the PF into recovery, and the rebuilt
