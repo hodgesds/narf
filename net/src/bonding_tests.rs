@@ -2333,7 +2333,8 @@ fn find_attr(raw: &[u8], kind: u16) -> Option<Vec<u8>> {
 fn slave_data(name: &str) -> Result<Vec<u8>, &'static str> {
     use crate::netlink_route::link_ops as ops;
     let ifindex = iface::ifindex_of(name).ok_or("slave index")?;
-    let info = find_attr(&ops::fill_link(name, ifindex), ops::IFLA_LINKINFO).ok_or("linkinfo")?;
+    let link = ops::fill_link(name, ifindex, true);
+    let info = find_attr(&link, ops::IFLA_LINKINFO).ok_or("linkinfo")?;
     if find_attr(&info, ops::IFLA_INFO_SLAVE_KIND).as_deref() != Some(&b"bond\0"[..]) {
         return Err("a slave's link message without IFLA_INFO_SLAVE_KIND");
     }
@@ -2439,6 +2440,38 @@ fn smoke_bond_slave_netlink() -> TestResult {
             || actor.is_none_or(|state| state[0] & bonding::LACP_STATE_AGGREGATION == 0)
         {
             return Err("the port's state is not in the slave data");
+        }
+        // `bond_fill_info`: the actor's settings only for CAP_NET_ADMIN, the
+        // aggregator for everyone. Through a dump, as a reader gets it.
+        let bond_data = |net_admin: bool| {
+            use crate::netlink_route as rt;
+            let ifindex = iface::ifindex_of(BOND)?;
+            let mut msg = alloc::vec![0u8; 32];
+            msg[0] = 32;
+            msg[4..6].copy_from_slice(&rt::RTM_GETLINK.to_ne_bytes());
+            msg[6] = 1; // NLM_F_REQUEST
+            msg[20..24].copy_from_slice(&ifindex.to_ne_bytes());
+            let options = rt::ReplyOptions {
+                net_admin,
+                ..Default::default()
+            };
+            let link = rt::build_replies_with_options(&msg, None, options).ok()?;
+            let info = find_attr(link.first()?.get(32..)?, rt::link_ops::IFLA_LINKINFO)?;
+            find_attr(&info, rt::link_ops::IFLA_INFO_DATA)
+        };
+        for net_admin in [true, false] {
+            let data = bond_data(net_admin).ok_or("RTM_GETLINK of the bond")?;
+            for (kind, shown) in [
+                (bonding::IFLA_BOND_AD_ACTOR_SYS_PRIO, net_admin),
+                (bonding::IFLA_BOND_AD_USER_PORT_KEY, net_admin),
+                (bonding::IFLA_BOND_AD_ACTOR_SYSTEM, net_admin),
+                (bonding::IFLA_BOND_AD_INFO, true),
+                (bonding::IFLA_BOND_LACP_STRICT, true),
+            ] {
+                if find_attr(&data, kind).is_some() != shown {
+                    return Err("the actor's settings do not follow CAP_NET_ADMIN");
+                }
+            }
         }
         // The new priority is told to the partner.
         let _ = slow_frames(&TX0);

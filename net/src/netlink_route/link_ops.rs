@@ -95,6 +95,9 @@ pub struct RtnlSlaveOps {
     /// `ops->fill_slave_info(skb, dev, slave_dev)`: the
     /// `IFLA_INFO_SLAVE_DATA` attributes.
     pub fill_slave_info: fn(&str, &str) -> Option<Vec<u8>>,
+    /// The attributes `ops->fill_info` leaves out for a reader without
+    /// `capable(CAP_NET_ADMIN)`.
+    pub admin_info: &'static [u16],
 }
 
 /// The kinds that have them.
@@ -169,13 +172,30 @@ fn push(body: &mut Vec<u8>, ty: u16, data: &[u8]) {
     body.resize((body.len() + 3) & !3, 0);
 }
 
+/// The attributes of `raw` except those of `types`.
+fn without_attrs(raw: &[u8], types: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut rest = raw;
+    while rest.len() >= 4 {
+        let len = usize::from(u16::from_ne_bytes([rest[0], rest[1]])).max(4);
+        let ty = u16::from_ne_bytes([rest[2], rest[3]]);
+        let (attr, tail) = rest.split_at(((len + 3) & !3).min(rest.len()));
+        if !types.contains(&ty) {
+            out.extend_from_slice(attr);
+        }
+        rest = tail;
+    }
+    out
+}
+
 /// `rtnl_fill_link_ifindex` + `rtnl_link_fill` for device `name`
 /// (`ifindex`): `IFLA_LINK` when the device has another link, then
 /// `IFLA_LINKINFO { IFLA_INFO_KIND, IFLA_INFO_DATA }`, with
 /// `IFLA_INFO_SLAVE_KIND` and `IFLA_INFO_SLAVE_DATA` for a device with a
 /// master (`rtnl_link_slave_info_fill`). Empty for a device of no registered
 /// kind without a master of one.
-pub fn fill_link(name: &str, ifindex: u32) -> Vec<u8> {
+/// A reader without `net_admin` does not get [`RtnlSlaveOps::admin_info`].
+pub fn fill_link(name: &str, ifindex: u32, net_admin: bool) -> Vec<u8> {
     let mut out = Vec::new();
     let mut info = Vec::new();
     let push_kind = |info: &mut Vec<u8>, ty: u16, kind: &str| {
@@ -188,7 +208,10 @@ pub fn fill_link(name: &str, ifindex: u32) -> Vec<u8> {
             push(&mut out, IFLA_LINK, &iflink.to_ne_bytes());
         }
         push_kind(&mut info, IFLA_INFO_KIND, ops.kind);
-        if let Some(data) = (ops.fill_info)(name) {
+        if let Some(mut data) = (ops.fill_info)(name) {
+            if let Some(ops) = slave_ops_of(ops.kind).filter(|_| !net_admin) {
+                data = without_attrs(&data, ops.admin_info);
+            }
             push(&mut info, IFLA_INFO_DATA, &data);
         }
     }

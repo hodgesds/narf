@@ -648,6 +648,8 @@ struct Dump<'a> {
     family: u8,
     seq: u32,
     strict: bool,
+    /// The reader's `CAP_NET_ADMIN`.
+    net_admin: bool,
     net_ns_id: u64,
     answer_flags: u16,
     extack: ExtAck,
@@ -673,7 +675,13 @@ impl Dump<'_> {
 /// Build the complete reply for a dump request: `NLMSG_ERROR(-EOPNOTSUPP)`
 /// when no dumpit is registered, otherwise the dump's messages terminated by
 /// `NLMSG_DONE` carrying the dumpit's return value.
-pub fn run(net_ns_id: u64, req: &[u8], strict: bool, ext_ack: bool) -> Vec<Vec<u8>> {
+pub fn run(
+    net_ns_id: u64,
+    req: &[u8],
+    strict: bool,
+    ext_ack: bool,
+    net_admin: bool,
+) -> Vec<Vec<u8>> {
     let Some(hdr) = parse_hdr(req) else {
         return Vec::new();
     };
@@ -687,6 +695,7 @@ pub fn run(net_ns_id: u64, req: &[u8], strict: bool, ext_ack: bool) -> Vec<Vec<u
         family,
         seq: hdr.seq,
         strict,
+        net_admin,
         net_ns_id,
         answer_flags: 0,
         extack: ExtAck::default(),
@@ -897,7 +906,7 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
         if kind_ops.is_some_and(|kind| link.kind != Some(kind)) {
             continue;
         }
-        d.push(build_newlink(link, d.seq, 0), flags);
+        d.push(build_newlink(link, d.seq, 0, d.net_admin), flags);
     }
     d.links = links;
     Ok(())
@@ -925,7 +934,7 @@ fn dump_inet6_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
     // IFLA_PROTINFO (IFLA_INET6_*); NARF emits its AF_UNSPEC link shape.
     let links = core::mem::take(&mut d.links);
     for link in &links {
-        d.push(build_newlink(link, d.seq, 0), 0);
+        d.push(build_newlink(link, d.seq, 0, d.net_admin), 0);
     }
     d.links = links;
     Ok(())

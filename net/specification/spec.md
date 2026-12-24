@@ -3295,7 +3295,8 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   while the device is a slave: `install_slave_sysfs_hook`) and
   `/proc/net/bonding/<bond>` report the state in Linux's formats; sysfs
   and procfs show the LACP identities of both ends to a reader with
-  `CAP_NET_ADMIN` only.
+  `CAP_NET_ADMIN` only, and so does netlink for the actor's settings
+  (`RtnlSlaveOps::admin_info`).
 
 ### Dummy devices (`dummy`, Linux `drivers/net/dummy.c`)
 

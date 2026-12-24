@@ -659,6 +659,11 @@ pub static BOND_SLAVE_OPS: RtnlSlaveOps = RtnlSlaveOps {
     kind: "bond",
     slave_changelink: netlink::bond_slave_changelink,
     fill_slave_info: netlink::bond_fill_slave_info,
+    admin_info: &[
+        IFLA_BOND_AD_ACTOR_SYS_PRIO,
+        IFLA_BOND_AD_USER_PORT_KEY,
+        IFLA_BOND_AD_ACTOR_SYSTEM,
+    ],
 };
 
 fn bond_dellink(name: &str) -> Result<(), i32> {
