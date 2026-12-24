@@ -276,13 +276,20 @@ pub fn guard_irq_stack() {
     const GUARDED_IRQ_STACK_BYTES: usize = 16 * 1024;
     match narf_memory::kstack::KernelStack::alloc(GUARDED_IRQ_STACK_BYTES) {
         Ok(stack) => {
-            let top = stack.top() - 8; // Linux top-8 convention, as `init_*`
+            let (base, stack_top) = (stack.base(), stack.top());
+            let top = stack_top - 8; // Linux top-8 convention, as `init_*`
             core::mem::forget(stack); // per-CPU, lives as long as the CPU
                                       // SAFETY: CPL0 with kernel GS (boot / AP bring-up); gs:[24] is
                                       // `irq_stack_top`, read only by this CPU's IRQ shim.
             unsafe {
                 core::arch::asm!("mov gs:[24], {t}", t = in(reg) top, options(nostack, preserves_flags));
             }
+            narf_memory::kstack::set_cpu_stack(
+                narf_memory::kstack::CpuStack::Irq,
+                0,
+                base,
+                stack_top,
+            );
         }
         Err(e) => {
             use core::fmt::Write;

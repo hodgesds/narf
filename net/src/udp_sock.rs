@@ -233,7 +233,7 @@ pub fn icmp_err_convert(icmp_type: u8, icmp_code: u8) -> Option<(i32, bool)> {
 /// userspace socket registry directly, so that layer installs a hook at init
 /// and the ICMP input path delivers every UDP error here, in addition to the
 /// in-kernel `UdpSocket` err_queue.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct UdpIcmpError {
     pub net_ns_id: u64,
     /// Local (source) address/port of the datagram that triggered the error —
@@ -252,6 +252,9 @@ pub struct UdpIcmpError {
     pub info: u32,
     /// The router/host that sent the ICMP error (`sock_extended_err` offender).
     pub offender_ip: [u8; 4],
+    /// As much of the datagram's payload as the error quotes, which
+    /// `recvmsg(MSG_ERRQUEUE)` returns.
+    pub payload: Vec<u8>,
 }
 
 type UdpIcmpHook = fn(&UdpIcmpError);
@@ -479,8 +482,9 @@ pub fn udp_copy_passes(
 /// Hand one frame of a datagram — the whole of it, a fragment, or a GSO
 /// segment — to `neigh_output`: it waits on `neighbor`'s own queue until ARP
 /// answers, and the send succeeds meanwhile (`neigh_resolve_output`). `frame`
-/// is complete but for its destination MAC. A frame dropped from a full queue,
-/// or because resolution gave up, is not reported to the sender.
+/// is complete but for its destination MAC. When resolution gives up the
+/// sender hears of it as of an ICMP error ([`link_failure`]); a frame dropped
+/// from a full queue is not reported.
 fn queue_udp4(
     net_ns_id: u64,
     iface: &iface::NetIfaceSnapshot,
@@ -493,6 +497,7 @@ fn queue_udp4(
     let len = frame.len();
     let send: crate::arp_cache::NeighCont = Box::new(move |mac| {
         let Some(mac) = mac else {
+            link_failure(net_ns_id, &frame[ETH_HDR_LEN..]);
             return;
         };
         let Some(iface) = iface::lookup_in(net_ns_id, &device) else {
@@ -508,6 +513,29 @@ fn queue_udp4(
         );
     });
     crate::tcp_stack::neigh_output_on(net_ns_id, &iface.name, neighbor, len, send);
+}
+
+/// `arp_error_report` → `ipv4_link_failure`: this host tells itself that the
+/// destination of the datagram `packet` is an unreachable host (`icmp_send`).
+#[inline(never)]
+fn link_failure(net_ns_id: u64, packet: &[u8]) {
+    /// RFC 1812 §4.3.2.3: the error is 576 bytes at most.
+    const MAX_QUOTED: usize = 576 - IPV4_HDR_LEN - 8;
+    let ihl = packet.first().map_or(0, |b| usize::from(b & 0x0f) * 4);
+    if ihl < IPV4_HDR_LEN || packet.len() < ihl + UDP_HDR_LEN {
+        return;
+    }
+    let quoted = &packet[..packet.len().min(MAX_QUOTED)];
+    // Only a first fragment has the ports.
+    if u16::from_be_bytes([quoted[6], quoted[7]]) & 0x1fff != 0 {
+        return;
+    }
+    const DEST_UNREACH: u8 = 3;
+    const HOST_UNREACH: u8 = 1;
+    let mut icmp = alloc::vec![DEST_UNREACH, HOST_UNREACH, 0, 0, 0, 0, 0, 0];
+    icmp.extend_from_slice(quoted);
+    let this_host = [quoted[12], quoted[13], quoted[14], quoted[15]];
+    crate::icmp_sock::deliver_error_in(net_ns_id, this_host, DEST_UNREACH, HOST_UNREACH, &icmp);
 }
 
 /// Bind a new UDP socket to `local`. If `local.port == 0`, an

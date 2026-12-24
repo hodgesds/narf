@@ -444,6 +444,41 @@ impl Harness {
         let mut r = self.device.radio.try_lock().unwrap();
         operation(&mut r.htt.wmi.htc.transport)
     }
+    /// The AP side of a further association on the same radio.
+    fn rearm(&self) {
+        let channel = self.request().channel as u8;
+        self.model(|m| {
+            let mut fixture = Fixture::on_channel(self.secured, channel);
+            fixture.automatic = true;
+            m.data = Some(fixture);
+            m.station = None;
+            m.teardown = None;
+            m.associated = None;
+            m.ps_default_off = false;
+        });
+    }
+    /// Scan, associate and move a packet again on the same radio.
+    fn join_again(&self) -> Result<(), &'static str> {
+        self.rearm();
+        self.scan()?;
+        if !matches!(
+            drive(self.device.associate_for_test(self.request(), [0x73; 32])),
+            Poll::Ready(Ok(()))
+        ) || !self.device.link_up()
+        {
+            return Err("the same radio did not associate again");
+        }
+        self.uplink()
+    }
+    fn uplink(&self) -> Result<(), &'static str> {
+        let (up, _) = packets();
+        narf_net::iface::send_on(&self.name, &up).map_err(|_| "uplink after a new join")?;
+        self.pump();
+        if !self.model(|m| m.data.as_ref().unwrap().uplink.contains(&up)) {
+            return Err("packet lost after a new join");
+        }
+        Ok(())
+    }
     fn closed(&self) -> bool {
         !self.device.link_up()
             && narf_net::iface::lookup(&self.name).is_some_and(|i| {

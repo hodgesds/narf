@@ -16,6 +16,20 @@ use super::GpeBlockInfo;
 
 const MAX_GPES: usize = 128;
 
+/// How a GPE is dispatched and cleared (ACPICA's `ACPI_GPE_DISPATCH_TYPE` and
+/// `ACPI_GPE_XRUPT_TYPE_MASK`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GpeDispatch {
+    /// A handler that keeps the GPE enabled and has its status cleared before
+    /// it looks at the device (`ACPI_GPE_DISPATCH_RAW_HANDLER`): the EC's.
+    Raw,
+    /// An `_Exx` method: off while the method runs, status cleared before it.
+    Edge,
+    /// An `_Lxx` method, a notify list, or nothing: off while it is served,
+    /// status cleared after that.
+    Level,
+}
+
 #[derive(Copy, Clone, Debug)]
 struct Slot {
     claimed: bool,
@@ -28,6 +42,10 @@ struct Slot {
     /// ACPICA `mask_for_run` ([`acpi_mask_gpe`]): run-time enable-register
     /// writes are skipped, so the GPE stays off whatever its references.
     masked: bool,
+    /// ACPICA `disable_for_dispatch`: the SCI handler turned the GPE off and
+    /// [`finish_dispatch`] has not turned it on again. The kind is the one
+    /// the SCI handler went by.
+    dispatching: Option<GpeDispatch>,
 }
 
 impl Slot {
@@ -37,6 +55,7 @@ impl Slot {
         run_refs: 0,
         wake: false,
         masked: false,
+        dispatching: None,
     };
 
     /// Whether the GPE is enabled while the system runs (ACPICA
@@ -54,8 +73,6 @@ impl Slot {
 
 static CONTROL: IrqSafeSpinLock<[Slot; MAX_GPES]> = IrqSafeSpinLock::new([Slot::EMPTY; MAX_GPES]);
 static ARMED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-/// `Slot::masked` for the SCI handler, which may not take CONTROL.
-static MASKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 // FADT parsing is a boot-time operation. Tokens also retain the exact block
 // identity so a reparse can never make cleanup target a different register.
 
@@ -217,9 +234,10 @@ pub unsafe fn claim_with_prepare(
         unsafe {
             let old = read_port(enable_port);
             // An ACPI wakeup reference owns the bit it set; it is not a
-            // runtime enable the release must later restore. A masked GPE's
-            // bit is off whatever its runtime enable.
-            if slot.run_refs == 0 && !slot.masked {
+            // runtime enable the release must later restore. The bit of a
+            // GPE that is masked or being served is off whatever its
+            // runtime enable.
+            if slot.run_refs == 0 && !slot.masked && slot.dispatching.is_none() {
                 slot.runtime_enabled = old & bit != 0;
             }
             slot.claimed = true;
@@ -293,10 +311,11 @@ pub unsafe fn release_with_complete(
             // claim.
             unsafe {
                 let old = read_port(enable_port);
-                let keep = slot.runtime_enabled || slot.run_refs > 0;
-                let new = if keep { old | bit } else { old & !bit };
+                // While it is served, finish_dispatch turns it on again.
+                let on = (slot.runtime_enabled || slot.run_refs > 0) && slot.dispatching.is_none();
+                let new = if on { old | bit } else { old & !bit };
                 write_port(enable_port, new);
-                if (read_port(enable_port) & bit != 0) != keep {
+                if (read_port(enable_port) & bit != 0) != on {
                     return Err(WakeGpeError::Readback);
                 }
             }
@@ -458,8 +477,6 @@ pub fn acpi_mask_gpe(number: u32, masked: bool) -> Result<(), WakeGpeError> {
     if slot.masked == masked {
         return Err(WakeGpeError::Stale);
     }
-    let word = number as usize / 64;
-    let bit_mask = 1u64 << (number % 64);
     if masked {
         // acpi_hw_low_set_gpe(DISABLE) before the mask bit is set.
         #[cfg(target_arch = "x86_64")]
@@ -472,13 +489,9 @@ pub fn acpi_mask_gpe(number: u32, masked: bool) -> Result<(), WakeGpeError> {
             }
         }
         slot.masked = true;
-        MASKED[word].fetch_or(bit_mask, Ordering::Release);
     } else {
         slot.masked = false;
-        MASKED[word].fetch_and(!bit_mask, Ordering::Release);
-        // NARF never disables a GPE for dispatch, so ACPICA's
-        // `!disable_for_dispatch` always holds.
-        if slot.runtime_enabled || slot.run_refs > 0 || slot.claimed {
+        if slot.runs() && slot.dispatching.is_none() {
             #[cfg(target_arch = "x86_64")]
             {
                 let (_, enable_port, bit) = ports(descriptor, number);
@@ -553,22 +566,101 @@ pub fn gpe_status(number: u32) -> Option<u32> {
     Some(flags)
 }
 
-/// Hard-IRQ read for the SCI handler: `number` in `block` is masked and its
-/// enable bit is off, so ACPICA would not dispatch it (`acpi_ev_detect_gpe`
-/// takes status & enable) and its status stays latched for the unmask.
+/// The SCI handler's look at one GPE: `acpi_ev_detect_gpe` and the register
+/// half of `acpi_ev_gpe_dispatch`. Hard IRQ; `block` passed
+/// `gpe_byte_ports_valid` and holds `number`.
+///
+/// `None` when there is nothing to do for it. `Some` when it is to be served,
+/// with whether its enable bit was set, that is, whether it can have raised
+/// the interrupt. Unless `kind` is [`GpeDispatch::Raw`] the GPE is off from
+/// here until [`finish_dispatch`]: a level source that stays asserted would
+/// otherwise raise the interrupt again at once, before the task that serves it
+/// can run.
+///
+/// ACPICA serves only GPEs whose enable bit is set. NARF does not enable every
+/// GPE with a method at boot (`acpi_update_all_gpes`), so a latched GPE that
+/// is off is served too, unless it is masked or being served already.
 #[cfg(target_arch = "x86_64")]
-pub fn masked_and_disabled_irq(block: GpeBlockInfo, number: u32) -> bool {
-    if number >= MAX_GPES as u32
-        || MASKED[number as usize / 64].load(Ordering::Acquire) & (1 << (number % 64)) == 0
-        || number < block.base_gsi
-        || number - block.base_gsi >= u32::from(block.byte_count / 2) * 8
-    {
-        return false;
+pub fn begin_dispatch_irq(block: GpeBlockInfo, number: u32, kind: GpeDispatch) -> Option<bool> {
+    let (status_port, enable_port, bit) = ports(block, number);
+    let mut slots = CONTROL.lock();
+    // SAFETY: the caller's block bounds both ports; CONTROL serializes the
+    // enable byte with every other writer; status is W1C.
+    unsafe {
+        let enable = read_port(enable_port);
+        let enabled = enable & bit != 0;
+        if read_port(status_port) & bit == 0 {
+            return None;
+        }
+        let Some(slot) = slots.get_mut(number as usize) else {
+            // Nothing serves a GPE this high: off for good.
+            if !enabled {
+                return None;
+            }
+            write_port(enable_port, enable & !bit);
+            write_port(status_port, bit);
+            return Some(true);
+        };
+        if !enabled && (slot.masked || slot.dispatching.is_some()) {
+            return None;
+        }
+        if kind != GpeDispatch::Raw {
+            if enabled {
+                if !slot.runs() {
+                    // The firmware left it on: that is its runtime enable.
+                    slot.runtime_enabled = true;
+                }
+                write_port(enable_port, enable & !bit);
+            }
+            slot.dispatching = Some(kind);
+        }
+        if kind != GpeDispatch::Level {
+            write_port(status_port, bit);
+        }
+        Some(enabled)
     }
-    let (_, enable_port, bit) = ports(block, number);
-    // SAFETY: the caller's block passed gpe_byte_ports_valid; a read has no
-    // side effects.
-    unsafe { read_port(enable_port) & bit == 0 }
+}
+
+/// ACPICA `acpi_ev_finish_gpe`, once the method or the notify handlers have
+/// run: clear a level GPE's status and turn the GPE on again if it still has a
+/// runtime enable. Does nothing for a GPE [`begin_dispatch_irq`] did not turn
+/// off.
+///
+/// `claimed` is false when nothing serves the GPE. It then stays off, so that
+/// a pointless event does not keep firing, unless an ACPI reference or a wake
+/// lease wants it. Returns whether it was left off for that reason.
+pub fn finish_dispatch(number: u32, claimed: bool) -> bool {
+    let Some(descriptor) = block(number) else {
+        return false;
+    };
+    let mut slots = CONTROL.lock();
+    let slot = &mut slots[number as usize];
+    let Some(kind) = slot.dispatching else {
+        return false;
+    };
+    let off = !claimed && slot.run_refs == 0 && !slot.claimed;
+    if off {
+        slot.runtime_enabled = false;
+    } else {
+        slot.dispatching = None;
+    }
+    let on = slot.runs() && !slot.masked;
+    #[cfg(target_arch = "x86_64")]
+    {
+        let (status_port, enable_port, bit) = ports(descriptor, number);
+        // SAFETY: as acpi_enable_gpe.
+        unsafe {
+            if kind == GpeDispatch::Level {
+                write_port(status_port, bit);
+            }
+            if on {
+                write_port(enable_port, read_port(enable_port) | bit);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (descriptor, kind, on);
+    off
 }
 
 /// The runtime reference count of `number` (`gpe_event_info->runtime_count`).
@@ -722,7 +814,6 @@ pub struct TestGpeRegisters<'a> {
     blocks: [Option<GpeBlockInfo>; 2],
     slots: [Slot; MAX_GPES],
     armed: [u64; 2],
-    masked: [u64; 2],
 }
 
 #[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
@@ -778,10 +869,6 @@ pub unsafe fn __test_registers(
         ARMED[0].load(Ordering::Acquire),
         ARMED[1].load(Ordering::Acquire),
     ];
-    let old_masked = [
-        MASKED[0].swap(0, Ordering::AcqRel),
-        MASKED[1].swap(0, Ordering::AcqRel),
-    ];
     *slots = [Slot::EMPTY; MAX_GPES];
     *registration = Some(TestPorts {
         base: block.address as u16,
@@ -799,7 +886,6 @@ pub unsafe fn __test_registers(
         blocks: old_blocks,
         slots: old_slots,
         armed: old_armed,
-        masked: old_masked,
     })
 }
 
@@ -811,8 +897,6 @@ impl Drop for TestGpeRegisters<'_> {
         *super::GPE1_BLOCK.lock() = self.blocks[1];
         ARMED[0].store(self.armed[0], Ordering::Release);
         ARMED[1].store(self.armed[1], Ordering::Release);
-        MASKED[0].store(self.masked[0], Ordering::Release);
-        MASKED[1].store(self.masked[1], Ordering::Release);
         *TEST_PORTS.lock() = None;
     }
 }

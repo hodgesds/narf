@@ -618,6 +618,51 @@ struct PtyControl {
     fg_pgrp: u64,
 }
 
+/// `tty->atomic_write_lock`: a `write(2)` holds it until its last byte is in
+/// the other end's queue, so two writes that wait for room do not mix.
+#[derive(Debug)]
+pub struct WriteLock {
+    held: AtomicBool,
+    wait: narf_lib::readiness::WaitQueue,
+}
+
+impl WriteLock {
+    const fn new() -> Self {
+        Self {
+            held: AtomicBool::new(false),
+            wait: narf_lib::readiness::WaitQueue::new(),
+        }
+    }
+
+    /// `mutex_trylock`.
+    pub fn try_lock(&self) -> bool {
+        self.held
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    /// Release the lock and wake whoever waits for it.
+    pub fn unlock(&self) {
+        self.held.store(false, Ordering::Release);
+        self.wait.wake(crate::POLL_OUT);
+    }
+
+    /// Whether the lock is free, for a waiter to try again.
+    pub fn is_free(&self) -> bool {
+        !self.held.load(Ordering::Acquire)
+    }
+
+    /// Have `waker` woken when the lock is released, for the waiter `id`.
+    pub fn arm(&self, id: u64, waker: &core::task::Waker) {
+        let _ = self.wait.arm(id, crate::POLL_OUT, waker, || 0);
+    }
+
+    /// Forget the waiter `id`.
+    pub fn disarm(&self, id: u64) {
+        self.wait.disarm(id);
+    }
+}
+
 /// Shared state for one pseudoterminal pair.
 ///
 /// Linux ref: `drivers/tty/pty.c` `struct tty_struct` (paired)
@@ -765,6 +810,10 @@ pub struct Pty {
     /// `pty.c`: `tty->link->packet`. KDE's KPtyDevice (konsole) enables this
     /// and relies on the framing; without it its read loop desyncs.
     pub(crate) packet: AtomicBool,
+
+    /// One `write(2)` at a time on each end.
+    master_writer: WriteLock,
+    slave_writer: WriteLock,
 }
 
 impl core::fmt::Debug for Pty {
@@ -848,9 +897,7 @@ impl Pty {
                 st.held() + Self::MASTER_WRITE_MIN_ROOM <= PTY_INPUT_MAX,
             )
         };
-        // With no slave open a write into a full queue fails instead of
-        // waiting, so it does not block either.
-        if room || self.slave_opens.load(Ordering::Acquire) == 0 {
+        if room {
             mask |= crate::POLL_OUT;
         }
         if !stopped && self.slave_tx_to_master.len() > 0 {
@@ -1575,6 +1622,8 @@ impl Pty {
             slave_ever_opened: AtomicBool::new(false),
             master_closed: AtomicBool::new(false),
             packet: AtomicBool::new(false),
+            master_writer: WriteLock::new(),
+            slave_writer: WriteLock::new(),
         }
     }
 }
@@ -2483,12 +2532,12 @@ impl FileOps for PtyMaster {
         // wake konsole's shell needs) and echoed bytes to the MASTER reader.
         self.pty.sync_slave_readiness();
         self.pty.sync_master_readiness();
+        // It makes no difference whether a slave is open. `n_tty_write` fails
+        // with EIO when `!tty->link->count`, but `pty_common_install` counts
+        // the master in the slave's `count`: input written before the slave is
+        // opened waits for it, and one that is opened later makes room.
         let result = if n > 0 || buf.is_empty() {
             Ok(n)
-        } else if self.pty.slave_opens.load(Ordering::Acquire) == 0 {
-            // `n_tty_write`: `if (tty->link && !tty->link->count)` is -EIO.
-            // Nobody holds the slave, so waiting for it to read has no end.
-            Err(FsError::Io(narf_block::BlockError::IOError))
         } else {
             Err(FsError::WouldBlock)
         };
@@ -2530,6 +2579,10 @@ impl FileOps for PtyMaster {
 
     fn tty_fg_pgrp(&self) -> Option<u64> {
         Some(self.pty.ctrl.lock().fg_pgrp)
+    }
+
+    fn tty_write_lock(&self) -> Option<&WriteLock> {
+        Some(&self.pty.master_writer)
     }
 
     fn tty_session(&self) -> Option<u64> {
@@ -3363,6 +3416,10 @@ impl FileOps for PtySlave {
     /// Job control: this PTY's foreground process group (0 = unset).
     fn tty_fg_pgrp(&self) -> Option<u64> {
         Some(self.pty.ctrl.lock().fg_pgrp)
+    }
+
+    fn tty_write_lock(&self) -> Option<&WriteLock> {
+        Some(&self.pty.slave_writer)
     }
 
     fn tty_session(&self) -> Option<u64> {

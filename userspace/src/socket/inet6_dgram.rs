@@ -677,6 +677,10 @@ impl SocketFile {
             Ok(e) => e,
             Err(e) => return SocketOpResult::Err(e),
         };
+        // `sock_alloc_send_pskb`: a pending error first, then EPIPE.
+        if let Some(e) = self.take_pending_error() {
+            return SocketOpResult::Err(e);
+        }
         if self.sk_shutdown() & inet_dgram::SEND_SHUTDOWN != 0 {
             return SocketOpResult::Err(SockError::Pipe);
         }
@@ -1159,6 +1163,67 @@ pub(super) fn sends(
         })
     };
     found.is_some()
+}
+
+/// `__udp6_lib_err`: tell the socket that sent a datagram of an ICMPv6 error
+/// about it. With IPV6_RECVERR it is queued for `recvmsg(MSG_ERRQUEUE)`;
+/// without, only a connected socket hears of it, and only of a hard error.
+/// Either way it is the socket's pending error.
+pub(super) fn deliver_icmp_error(e: &narf_net::ipv6_stack::Udp6IcmpError) {
+    const PACKET_TOO_BIG: u8 = 2;
+    const IPV6_PMTUDISC_DONT: u32 = 0;
+    const IPV6_PMTUDISC_INTERFACE: u32 = 4;
+    const IPV6_PMTUDISC_OMIT: u32 = 5;
+    let found = {
+        let guard = INET6_DGRAM_BOUND.lock();
+        guard.as_ref().and_then(|map| {
+            lookup(
+                map,
+                e.net_ns_id,
+                e.peer_ip,
+                e.peer_port,
+                e.local_ip,
+                e.local_port,
+                e.ifindex,
+            )
+        })
+    };
+    let Some(sock) = found else {
+        return;
+    };
+    let (recverr, pmtudisc) = {
+        let options = sock.options.lock();
+        (options.ipv6_recverr, options.ipv6_mtu_discover)
+    };
+    let mut hard = e.fatal;
+    if e.icmp_type == PACKET_TOO_BIG {
+        // `ip6_sk_accept_pmtu`.
+        if matches!(pmtudisc, IPV6_PMTUDISC_INTERFACE | IPV6_PMTUDISC_OMIT) {
+            return;
+        }
+        hard = pmtudisc != IPV6_PMTUDISC_DONT;
+    }
+    let connected = state_view(&sock).is_some_and(|(_, _, peer)| peer.is_some());
+    let told = recverr || (hard && connected);
+    if !told {
+        return;
+    }
+    if recverr {
+        sock.push_err_entry(super::ErrQueueEntry::Ext6(super::ExtSockError6 {
+            errno: e.errno as u32,
+            icmp_type: e.icmp_type,
+            icmp_code: e.icmp_code,
+            info: e.info,
+            ifindex: e.ifindex,
+            offender_ip: e.offender_ip,
+            name_ip: e.peer_ip,
+            name_port: e.peer_port,
+            payload: e.payload.clone(),
+        }));
+    }
+    sock.set_pending_error(SockError::Stack(e.errno));
+    sock.dgram_readiness.notify(narf_filesystem::POLL_ERR);
+    narf_net::readiness::notify(0);
 }
 
 #[allow(clippy::too_many_arguments)]

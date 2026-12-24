@@ -46,10 +46,17 @@ const AP_EXECUTOR_STACK_BYTES: usize = 64 * 1024;
 pub fn run_executor_on_guarded_stack() -> ! {
     match narf_memory::kstack::KernelStack::alloc(AP_EXECUTOR_STACK_BYTES) {
         Ok(stack) => {
+            let base = stack.base();
             let top = stack.top() & !0xF;
             core::mem::forget(stack); // the CPU's executor stack, never freed
-                                      // SAFETY: `top` is the 16-byte-aligned top of a fresh, mapped,
-                                      // exclusively owned stack; the entry never returns.
+            narf_memory::kstack::set_cpu_stack(
+                narf_memory::kstack::CpuStack::Executor,
+                0,
+                base,
+                top,
+            );
+            // SAFETY: `top` is the 16-byte-aligned top of a fresh, mapped,
+            // exclusively owned stack; the entry never returns.
             unsafe { switch_stack_and_run(top) }
         }
         Err(_) => narf_scheduler::run_forever(),

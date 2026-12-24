@@ -2848,29 +2848,6 @@ pub fn gpe_block_status_irq(b: GpeBlockInfo) -> ([u8; 32], usize) {
     (buf, count)
 }
 
-/// Clear a single GPE status bit by writing 1 to its status-register
-/// position (W1C). No-op if `gpe_num` is outside both blocks.
-#[cfg(target_arch = "x86_64")]
-pub fn gpe_status_clear_bit(gpe_num: u32) {
-    let block = gpe0_block()
-        .filter(|b| gpe_num >= b.base_gsi && gpe_num < b.base_gsi + (b.byte_count as u32 * 4))
-        .or_else(|| {
-            gpe1_block().filter(|b| {
-                gpe_num >= b.base_gsi && gpe_num < b.base_gsi + (b.byte_count as u32 * 4)
-            })
-        });
-    if let Some(b) = block.filter(|b| gpe_byte_ports_valid(*b)) {
-        let bit = gpe_num - b.base_gsi;
-        let reg_idx = bit / 8;
-        let reg_bit = bit % 8;
-        let port = (b.address + reg_idx as u64) as u16;
-        // SAFETY: GPE block address from a checksummed FADT. W1C
-        // means writing other bits as 0 leaves them untouched.
-        // SAFETY: Valid memory or trusted environment
-        unsafe { gpe_wake::write_port(port, 1 << reg_bit) };
-    }
-}
-
 // ── ECDT (Embedded Controller Boot Resources Table) ──────────────────
 
 /// Descriptor for the ACPI Embedded Controller.

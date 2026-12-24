@@ -1868,7 +1868,9 @@ the hop limit it leaves with, LOCAL_OUT and POST_ROUTING before IPsec and before
 it is cut into fragments. That holds for TCP, UDP, ICMPv6 and neighbour
 discovery and for a packet that IPsec made or unwrapped. The output hooks come
 before the neighbour is looked up: nobody is asked for the address of a packet
-that a rule drops, and one that waits for a neighbour has passed them. ICMP and
+that a rule drops, and one that waits for a neighbour has passed them, as has a
+packet in transit that waits for its next hop: the answer sends it, whole or in
+fragments, without asking them again. ICMP and
 ICMPv6 errors that this host sends meet them like any packet of its own.
 
 A UDP datagram, or an ICMPv6 message of a raw socket, that the socket layer
@@ -1880,11 +1882,11 @@ makes the copy behind LOCAL_OUT. A UDP, ICMP or raw send that a rule drops on
 its way out is `EPERM` (`nf_hook_slow`); one that is dropped on its way in is
 not reported.
 
-A TCP connection of a host to itself (127.0.0.0/8, `::1`, an address of its own
-that a socket listens on) joins two sockets without segments. The hooks of `lo`
+A TCP connection of a host to itself (127.0.0.0/8, `::1`, an IPv6 address of its
+own, an IPv4 one that a socket listens on) joins two sockets without segments. The hooks of `lo`
 see its handshake (`loopback_handshake_passes`): the SYN and the SYN-ACK, or the
-reset where nothing listens on 127.0.0.0/8, each out and in. When one of them is
-dropped, nobody hears the SYN: it is sent `TCP_SYNCNT` times more, to the hooks
+reset where nothing listens on 127.0.0.0/8 or an IPv6 address of the host, each
+out and in. When one of them is dropped, nobody hears the SYN: it is sent `TCP_SYNCNT` times more, to the hooks
 only, and the connect is `ETIMEDOUT`, or `EINPROGRESS` first in a socket that
 does not block. The rules so decide once for the connection. What Linux does for
 each segment does not happen: no rule counts or limits the ACK, data and FIN of
@@ -2046,6 +2048,12 @@ socket's pending-reply queue and readiness state under its own lock; it never
 holds a registry lock while waking a waiter. This permits unrelated echo flows
 to complete concurrently on distinct RX CPUs while retaining namespace-safe
 lookup when a flow moves between NIC queues.
+`icmp_sock::ping_group_range(ns)` is the namespace's `net.ipv4.ping_group_range`,
+nobody (`1 0`) by default. `socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)` is
+`EACCES` unless the caller's effective or a supplementary group is in it,
+whatever its capabilities (`ping_init_sock`). The 0644 file shows and takes ids
+of the caller's user namespace: one that has no group there is `EINVAL`, and an
+upper bound below the lower one means nobody (`ipv4_ping_group_range`).
 `icmp_sock::icmp_echo_open()` / `icmp_echo_open_in(ns)` return `None` when
 every identifier of the namespace is held (`ping_get_port`); identifier 0 is
 never given out. The socket ABI reports that as `EADDRINUSE` from bind(2) and
@@ -2188,7 +2196,8 @@ and reports success without blocking. Learning the neighbor MAC patches and
 transmits every queued frame after releasing the queue lock. A frame the full
 queue drops is not reported to the sender. Interface unregister, interface
 movement between network namespaces, and network namespace teardown discard
-their pending frames; resolution giving up discards them too.
+their pending frames. Resolution giving up discards them too, and the socket
+hears of it as of an ICMP host unreachable (`arp_error_report`).
 ICMP errors quoting a UDP datagram reach sockets bound to the exact source
 address or to `INADDR_ANY` (`__udp4_lib_lookup`), and Parameter Problem is
 delivered like Destination Unreachable and Time Exceeded.
@@ -2205,10 +2214,15 @@ payloads above `icmp_sock::ICMP_ECHO_MAX_PAYLOAD` fail
 Native IPv6 UDP transmission enforces the minimum of the interface MTU,
 socket `IPV6_MTU`, and learned destination PMTU. An ICMPv6 Packet Too Big
 message sets the last one when it quotes a packet that a UDP socket of the
-namespace sends (`install_udp6_socket_hook`, `__udp6_lib_err`) or a WireGuard
-device's, and reports an MTU of at least 1280 that is smaller than the known
+namespace sends (`install_udp6_socket_hook`, `__udp6_lib_err`), a WireGuard
+device's, a TCP segment on its way (`tcp::core::packet_too_big6`,
+`tcp_v6_err`) or one of the last 64 ICMPv6 messages above 1280 bytes that are
+no echo replies, and
+reports an MTU of at least 1280 that is smaller than the known
 one. It lasts ten minutes (`ip6_rt_mtu_expires`), for at most 5120
-destinations per namespace; the oldest makes room.
+destinations per namespace; the oldest makes room. An IPv6 TCP connection
+sends segments that fit it and its device's MTU, and sends those on their way
+again in the new size without counting a timeout (`tcp_v6_mtu_reduced`).
 Datagrams exceeding that MTU return `EMSGSIZE` when `IPV6_DONTFRAG` is set
 or the discovery mode preserves DF semantics; modes for which Linux
 `ip6_sk_ignore_df` permits source fragmentation emit RFC 8200 Fragment
@@ -2238,8 +2252,8 @@ queues are keyed by (namespace, saddr, daddr, id), and by the arrival
 interface for a link-local or multicast destination. Overlapping fragments
 discard the datagram (RFC 5722); a packet that is whole despite its Fragment
 header is not queued (RFC 6946). Over `IPV6_FRAG_HIGH_THRESH` (4 MiB per
-namespace) every fragment is refused. After 60 s a queue is freed by the IPv6
-timer or the namespace's next fragment, sending ICMPv6 Time Exceeded code 1 by
+namespace) every fragment is refused. A queue is freed 60 s after its first
+fragment, sending ICMPv6 Time Exceeded code 1 by
 the interface the fragments came from when offset 0 had arrived.
 `ip_fragment::stats_in(ns)` returns the ReasmReqds / ReasmOKs /
 ReasmFails / ReasmTimeout counters `/proc/net/snmp` reports.
@@ -3502,11 +3516,26 @@ padding, broadcast modes, `SOL_CAN_ISOTP` options) and
 `CAN_J1939` (static and NAME-claimed addressing, bind/connect/
 filter/promisc, TP BAM/RTS-CTS and ETP transport, `SOL_CAN_J1939`
 options), all with Linux delivery semantics and one shared
-protocol timer (`can::tick`). A J1939 clear-to-send for packet 0 cancels the
+protocol timer (`can::tick`). A J1939 clear-to-send for packet 0, or for more
+packets at once than the message has (255 of an extended one), cancels the
 transfer: the peer gets an abort with reason 5 (`J1939_XTP_ABORT_FAULT`) and
-the sender's socket `ENOTRECOVERABLE`. A socket holds one J1939 receive session
-per address pair and transport, a later request-to-send replacing the earlier
-(`j1939_session_match`). The in-tree controller is Bosch M_CAN
+the sender's socket `ENOTRECOVERABLE`. One on top of another that nothing was
+sent for cancels it too, with reason 8 (`J1939_XTP_ABORT_DUP_SEQ`) and `EPROTO`;
+one for no packets holds the transfer for 550 ms. A clear-to-send for a message
+that is not being sent is refused with reason 14 and changes nothing
+(`j1939_xtp_rx_cts_one`, `j1939_xtp_rx_cmd_bad_pgn`). A receiver grants what is
+left of the message, at most what the request-to-send allows and 255 packets,
+and an extended grant names its first packet. A sender whose transfer the peer
+aborts, or that times out, gets the errno of the reason
+(`j1939_xtp_abort_to_errno`). A socket holds one J1939 receive session per
+address pair and transport (`j1939_session_match`): while it runs, a
+request-to-send for another message is refused with reason 1, and one for the
+same message ends it (`j1939_xtp_rx_rts_session_active`). Messages of up to 1785
+bytes take TP and longer ones ETP; a request for the wrong one is refused with
+reason 5. Protocol frames that the controller has no room for (`ENOBUFS`) wait
+in their order and are tried again every millisecond, for up to a second; then
+they are dropped and the interface's J1939 sends end with `ENETUNREACH`
+(`j1939_tp_txtimer`). The in-tree controller is Bosch M_CAN
 (`drivers/net/src/m_can.rs`, DT `bosch,m_can`).
 
 ### WireGuard devices (`wireguard`, Linux `drivers/net/wireguard`)
@@ -4114,17 +4143,32 @@ References (public-only, all IETF documents):
   neighbour's queue and emitted when the Neighbor Advertisement updates the
   cache. The queues have the limits of the IPv4 ones
   (`arp_cache::UNRES_QLEN_BYTES` per neighbour, oldest packet dropped first and
-  not reported to the sender; `arp_cache::GC_THRESH3` neighbours). A neighbour
-  that has not answered within 3 s loses its queue and its `Incomplete` entry
-  by the next IPv6 packet that has to wait, or by the neighbour table's
-  periodic collection.
+  not reported to the sender; `arp_cache::GC_THRESH3` neighbours). TCP
+  segments and forwarded packets wait there too (`neigh_output6`). When the
+  third solicitation has gone unanswered for a second the packets are dropped
+  (`ndisc_error_report`): a UDP socket hears of an unreachable address
+  (`EHOSTUNREACH`, a soft error), `connect(2)` fails with `EHOSTUNREACH`, the
+  raw ICMPv6 sockets read a Destination Unreachable code 3 about an ICMPv6
+  message, and the sender of a forwarded packet gets one. The packets of a
+  neighbour that makes room for another are freed without a word
+  (`neigh_destroy`). `connect6_start_in` to an address of this host is
+  `ECONNREFUSED`: its caller has looked for a listener there.
+- ICMPv6 errors that quote a UDP datagram reach the AF_INET6 socket that sent
+  it (`install_udp6_error_hook`, `__udp6_lib_err`) with the errno of
+  `icmpv6_err_convert`: queued for `MSG_ERRQUEUE` under `IPV6_RECVERR`, with
+  what it quotes of the datagram's payload, else reported to a connected socket
+  if the error is a hard one.
 - `ipv6::icmp6_sock::open_in(ns, echo_id)` opens a raw ICMPv6 socket in a
   namespace and `set_net_ns(id, ns)` moves it; `on_rx` / `on_rx_on` take the
   namespace a message arrived in and deliver to that namespace's sockets
   only (`raw_v6_match`).
 - `ipv6_stack::send_icmp6_in` is the ICMPv6 transmit entry point
   (`#1536`): it resolves the link-layer destination (RFC 2464 §7
-  multicast mapping for ff00::/8, neighbor-cache lookup otherwise),
+  multicast mapping for ff00::/8, neighbor-cache lookup of the first hop
+  otherwise), sends a message above the path MTU in fragments (with
+  `IPV6_DONTFRAG` or a DF-preserving `IPV6_MTU_DISCOVER` a raw socket gets
+  `EMSGSIZE`; `Icmp6Mtu`: from `IPV6_PMTUDISC_PROBE` on the device's MTU counts
+  and not the path's),
   stamps the RFC 4443 §2.3 pseudo-header checksum, and emits the
   Ethernet + IPv6 frame through the interface's device path. A unicast
   cache miss queues the complete message on the neighbour's queue (the one
@@ -4174,13 +4218,14 @@ References (public-only, all IETF documents):
   neighbour, or by a Neighbor Solicitation for one of our addresses, a Router
   Advertisement or an accepted Redirect that carries the sender's or target's
   link-layer address. A neighbour is asked three times, a second apart, and
-  removed without an answer; an address not confirmed for 30 s is asked for
-  again five seconds after its next use. The table holds at most
+  is `NUD_FAILED` without an answer; an address not confirmed for 30 s is asked
+  for again five seconds after its next use. One work, due at the earliest of
+  their deadlines, asks again, gives up, ends address lifetimes and frees
+  incomplete reassemblies. The table holds at most
   `ndp::GC_THRESH3` = 1024 neighbours machine-wide; at the limit the namespace
   that holds the most loses the one of least use. With 128 or more, idle ones
-  that are no default router leave after 60 s. `connect(2)` to an unknown
-  neighbour asks for it before it fails with `EHOSTUNREACH`, and so does a TCP
-  segment that is to be answered, whose retransmission is answered then.
+  that are no default router leave after 60 s, and failed ones at the next
+  collection.
 - `ndp::on_redirect(iface, src_ip, body)` takes a Redirect only from the
   current first hop of its destination, to another router on the link or to the
   destination itself, while the interface does not forward and

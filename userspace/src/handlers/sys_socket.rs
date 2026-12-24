@@ -162,7 +162,8 @@ fn task_net_admin_capable(task: u64) -> bool {
 ///   - `inet_create`: protocol outside `[0, IPPROTO_MAX)` → -EINVAL; no
 ///     `inetsw` entry for the type → -ESOCKTNOSUPPORT; no entry for the
 ///     protocol (STREAM+UDP, RAW with protocol 0, …) → -EPROTONOSUPPORT;
-///     SOCK_RAW without CAP_NET_RAW → -EPERM.
+///     SOCK_RAW without CAP_NET_RAW → -EPERM; DGRAM+ICMP by a task with no
+///     group in `net.ipv4.ping_group_range` → -EACCES.
 ///   - `netlink_create`: a type other than RAW/DGRAM → -ESOCKTNOSUPPORT;
 ///     protocol outside `[0, MAX_LINKS)` → -EPROTONOSUPPORT.
 ///   - `pfkey_create`: no CAP_NET_ADMIN over the network namespace →
@@ -249,6 +250,8 @@ pub(super) fn validate_socket_create(
                 },
                 SOCK_DGRAM => match protocol {
                     0 | IPPROTO_UDP => Ok((domain, kind, IPPROTO_UDP)),
+                    // `ping_init_sock`, privileged or not.
+                    IPPROTO_ICMP if !crate::ping_group::may_open_ping_socket() => Err(EACCES),
                     IPPROTO_ICMP | IPPROTO_DCCP => Ok((domain, kind, protocol)),
                     _ => Err(EPROTONOSUPPORT),
                 },

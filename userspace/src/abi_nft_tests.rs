@@ -479,9 +479,11 @@ fn smoke_abi_nft_filters_connections_of_the_host_to_itself() -> TestResult {
             close(listener);
         }
         // Where nothing listens.
-        let [(family, addr), _] = loopback(47_124);
-        connects(family, &addr, ECONNREFUSED)?;
-        while_dropping(LOCAL_IN, || connects(family, &addr, EINPROGRESS))
+        for (family, addr) in loopback(47_124) {
+            connects(family, &addr, ECONNREFUSED)?;
+            while_dropping(LOCAL_IN, || connects(family, &addr, EINPROGRESS))?;
+        }
+        Ok(())
     })
 }
 kernel_test_in!(

@@ -1118,11 +1118,6 @@ pub enum SockError {
     AfNoSupport,
     /// `ENETUNREACH` — no route to the destination.
     NetUnreach,
-    /// `EHOSTUNREACH` — SCO connect to an undiscovered peer
-    /// (Linux `sco_connect`: `hci_get_route` failure). NARF
-    /// never pages blind, so an unknown peer is a routing
-    /// failure, not a page attempt.
-    HostUnreach,
     /// `EBUSY` — a SCO link (or its setup) is already owned by
     /// another socket (Linux `sco_chan_add` on an owned conn).
     Busy,
@@ -1183,7 +1178,6 @@ impl SockError {
             Self::Access => errno::EACCES as i32,
             Self::AfNoSupport => errno::EAFNOSUPPORT as i32,
             Self::NetUnreach => errno::ENETUNREACH as i32,
-            Self::HostUnreach => errno::EHOSTUNREACH as i32,
             Self::Busy => errno::EBUSY as i32,
             Self::NoProtoOpt => errno::ENOPROTOOPT as i32,
             Self::TooManyRefs => errno::ETOOMANYREFS as i32,
@@ -1198,7 +1192,7 @@ impl SockError {
 /// PMTU discovery reads these to learn the path MTU) or a local send failure
 /// (`ip_local_error`). Delivered by the `net`-layer ICMP hook or the send
 /// path; drained by `recvmsg(MSG_ERRQUEUE)`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ExtSockError {
     /// `ee_errno` (e.g. EMSGSIZE for fragmentation-needed).
     pub errno: u32,
@@ -1218,12 +1212,63 @@ pub(crate) struct ExtSockError {
     /// `serr->port` — the errored datagram's destination address and port.
     pub name_ip: [u8; 4],
     pub name_port: u16,
+    /// What the ICMP error quotes of the datagram's payload; empty for a
+    /// local error (`ip_local_error`).
+    pub payload: Vec<u8>,
 }
 
 /// `SO_EE_ORIGIN_LOCAL` (`include/uapi/linux/errqueue.h`).
 pub(crate) const SO_EE_ORIGIN_LOCAL: u8 = 1;
 /// `SO_EE_ORIGIN_ICMP` (`include/uapi/linux/errqueue.h`).
 pub(crate) const SO_EE_ORIGIN_ICMP: u8 = 2;
+
+/// [`ExtSockError`] of an AF_INET6 datagram socket: an ICMPv6 error
+/// (`ipv6_icmp_error`).
+#[derive(Clone, Debug)]
+pub(crate) struct ExtSockError6 {
+    pub errno: u32,
+    pub icmp_type: u8,
+    pub icmp_code: u8,
+    /// `ee_info`: the ICMPv6 header's second word.
+    pub info: u32,
+    /// The interface the error arrived on, the scope of a link-local address.
+    pub ifindex: u32,
+    /// Who sent the error.
+    pub offender_ip: [u8; 16],
+    /// `msg_name`: where the errored datagram went.
+    pub name_ip: [u8; 16],
+    pub name_port: u16,
+    /// What the error quotes of the datagram's payload.
+    pub payload: Vec<u8>,
+}
+
+impl ExtSockError6 {
+    /// `ipv6_iface_scope_id`.
+    pub(crate) fn scope_of(&self, addr: &[u8; 16]) -> u32 {
+        if addr[0] == 0xfe && addr[1] & 0xc0 == 0x80 {
+            self.ifindex
+        } else {
+            0
+        }
+    }
+
+    /// The `IPV6_RECVERR` control message: `struct sock_extended_err`, then the
+    /// offender's `sockaddr_in6` (`ipv6_recv_error`).
+    pub(crate) fn cmsg(&self) -> (i32, i32, Vec<u8>) {
+        const SO_EE_ORIGIN_ICMP6: u8 = 3;
+        const SOL_IPV6: i32 = 41;
+        let mut data = Vec::with_capacity(44);
+        data.extend_from_slice(&self.errno.to_ne_bytes());
+        data.extend_from_slice(&[SO_EE_ORIGIN_ICMP6, self.icmp_type, self.icmp_code, 0]);
+        data.extend_from_slice(&self.info.to_ne_bytes());
+        data.extend_from_slice(&[0; 4]); // ee_data
+        data.extend_from_slice(&AF_INET6.to_ne_bytes());
+        data.extend_from_slice(&[0; 6]); // sin6_port, sin6_flowinfo
+        data.extend_from_slice(&self.offender_ip);
+        data.extend_from_slice(&self.scope_of(&self.offender_ip).to_ne_bytes());
+        (SOL_IPV6, IPV6_RECVERR as i32, data)
+    }
+}
 
 /// The output device and source address an `IP_PKTINFO` / `IPV6_PKTINFO`
 /// send control message (`sendmsg`) names. QUIC uses the address to pin a
@@ -2026,6 +2071,12 @@ pub fn udp6_socket_sends(
     )
 }
 
+/// Tell the AF_INET6 datagram socket that sent a datagram of an ICMPv6 error
+/// about it (`__udp6_lib_err`). Installed into `narf_net::ipv6_stack` at boot.
+pub fn deliver_udp6_icmp_error(e: &narf_net::ipv6_stack::Udp6IcmpError) {
+    inet6_dgram::deliver_icmp_error(e);
+}
+
 /// Deliver a UDP datagram that arrived from the wire to a bound AF_INET or
 /// AF_INET6 datagram socket. Address slices are exactly 4 or 16 bytes.
 ///
@@ -2381,6 +2432,7 @@ impl SocketFile {
         // `sk->sk_max_pacing_rate` (`SO_MAX_PACING_RATE` set before
         // connect): the EDT pacing ceiling.
         let _ = narf_net::tcp::core::set_max_pacing_rate(id, opts.ext.max_pacing_rate);
+        narf_net::tcp::core::set_pmtudisc6(id, opts.ipv6_mtu_discover);
     }
 
     pub fn new(domain: u16, kind: u32) -> Arc<Self> {
@@ -2719,6 +2771,21 @@ impl SocketFile {
             // when a peer opens a socket-claimable channel or stages
             // data on one (issue #814).
             narf_filesystem::bluetooth::install_bt_channel_sink(Self::wake_bt_channel_event);
+            // `sock_init_data` and `rfcomm_sock_alloc`.
+            let (sndbuf, rcvbuf) = if protocol == BTPROTO_RFCOMM {
+                let both = narf_filesystem::bluetooth::RFCOMM_SOCKET_BUFFER;
+                (both, both)
+            } else {
+                (
+                    narf_filesystem::procfs::sys_net::wmem_default(),
+                    narf_filesystem::procfs::sys_net::rmem_default(),
+                )
+            };
+            {
+                let mut options = socket.options.lock();
+                options.sndbuf = sndbuf as u32;
+                options.rcvbuf = rcvbuf as u32;
+            }
             BLUETOOTH_SOCKETS.lock().push(Arc::downgrade(&socket));
         }
         if domain == AF_INET || domain == AF_INET6 {
@@ -3843,10 +3910,19 @@ impl SocketFile {
     /// (`POLLERR`). Bounded so a flood of ICMP errors can't grow it without
     /// limit.
     pub(crate) fn push_inet_err(&self, e: ExtSockError) {
+        self.push_err_entry(ErrQueueEntry::Ext(e));
+    }
+
+    /// [`Self::push_inet_err`] for any ICMP or local error. What it quotes is
+    /// charged to the receive buffer (`sock_queue_err_skb`).
+    pub(crate) fn push_err_entry(&self, entry: ErrQueueEntry) {
         const MAX_ERRQ: usize = 64;
+        let rcvbuf = self.options.lock().rcvbuf as usize;
+        let charge = entry.charge();
         let mut q = self.inet_err_queue.lock();
-        if q.len() < MAX_ERRQ {
-            q.push_back(ErrQueueEntry::Ext(e));
+        if q.len() < MAX_ERRQ && self.err_rmem.load(Ordering::Acquire) + charge < rcvbuf {
+            self.err_rmem.fetch_add(charge, Ordering::AcqRel);
+            q.push_back(entry);
         }
     }
 
@@ -3869,6 +3945,7 @@ impl SocketFile {
             offender_ip: [0; 4],
             name_ip: daddr.to_be_bytes(),
             name_port: port,
+            payload: Vec::new(),
         });
         self.dgram_readiness.notify(narf_filesystem::POLL_ERR);
         narf_net::readiness::notify(0);
@@ -6453,30 +6530,20 @@ impl SocketFile {
                         0
                     }
                 } else if let Some(ch) = channel {
-                    // A link that has gone is writable, so that the send
+                    let ready = narf_filesystem::bluetooth::bt_channel_ready(
+                        ch.dev,
+                        ch.handle,
+                        ch.local_cid,
+                        ch.dlci,
+                    );
+                    // A channel that has gone is writable, so that the send
                     // can say so.
-                    let mut bits = if narf_filesystem::bluetooth::bt_link_state(ch.dev, ch.handle)
-                        .is_none_or(|link| link.tx_ready)
-                    {
+                    let mut bits = if ready.is_none_or(|r| r.writable) {
                         narf_filesystem::POLL_OUT
                     } else {
                         0
                     };
-                    let staged = !rx.is_empty()
-                        || if self.protocol == BTPROTO_RFCOMM {
-                            narf_filesystem::bluetooth::bt_rfcomm_rx_pending(
-                                ch.dev,
-                                ch.handle,
-                                ch.local_cid,
-                                ch.dlci,
-                            )
-                        } else {
-                            narf_filesystem::bluetooth::bt_channel_rx_pending(
-                                ch.dev,
-                                ch.handle,
-                                ch.local_cid,
-                            )
-                        };
+                    let staged = !rx.is_empty() || ready.is_some_and(|r| r.readable);
                     if staged {
                         bits |= narf_filesystem::POLL_IN;
                     }
@@ -8014,6 +8081,7 @@ impl SocketFile {
                 *sec_level = parent_level;
             }
         }
+        child.bt_buffers_changed();
         // Reconcile the durable accept cell against the post-claim
         // pending state, so it clears once accept drains the last
         // pending channel.
@@ -8098,8 +8166,7 @@ impl SocketFile {
     /// ACL link and the channel-open exchange run; a later
     /// `connect()` on the same socket (or poll for writability)
     /// completes it into `channel`. A refused open is
-    /// ECONNREFUSED; a failed link is ENETUNREACH; an undiscovered
-    /// BR/EDR peer (no inquiry data to page with) is ENETUNREACH.
+    /// ECONNREFUSED; a failed link is ENETUNREACH.
     /// SOCK_STREAM only; an already-connected socket is EISCONN
     /// and a listening socket is EBADFD.
     fn bt_connect(self: &Arc<Self>, addr: &SockAddr) -> SocketOpResult {
@@ -8234,7 +8301,7 @@ impl SocketFile {
                 self.bt_connect_clear();
                 SocketOpResult::Err(SockError::ConnectionRefused)
             }
-            BtConnectStatus::Failed | BtConnectStatus::UnknownPeer => {
+            BtConnectStatus::Failed => {
                 self.bt_connect_clear();
                 SocketOpResult::Err(SockError::NetUnreach)
             }
@@ -8259,6 +8326,7 @@ impl SocketFile {
                 *connect = None;
             }
         }
+        self.bt_buffers_changed();
         SocketOpResult::Ok(0)
     }
 
@@ -8360,9 +8428,9 @@ impl SocketFile {
     }
 
     /// Recv on an accepted L2CAP/RFCOMM channel (issue #814).
-    /// Drains the pump into the local queue once that is empty — what
-    /// nobody reads stays in the pump, which holds the peer to a limit
-    /// — then returns one SDU (SEQPACKET/DGRAM) or a STREAM prefix — a partial STREAM
+    /// Takes the next frame from the pump once the local queue is empty
+    /// — what nobody reads stays in the pump, which holds the peer to a
+    /// limit — then returns one SDU (SEQPACKET/DGRAM) or a STREAM prefix — a partial STREAM
     /// read leaves the remainder staged at the front. MSG_PEEK does
     /// not consume. Empty → EAGAIN; no channel → ENOTCONN.
     fn bt_recv(self: &Arc<Self>, buf: &mut [u8], flags: u32) -> SocketOpResult {
@@ -8615,6 +8683,8 @@ impl SocketFile {
                         dev_class,
                     });
                 }
+                drop(state);
+                self.bt_buffers_changed();
                 SocketOpResult::Ok(0)
             }
             narf_filesystem::bluetooth::BtScoConnectResult::NoPump
@@ -8623,9 +8693,6 @@ impl SocketFile {
             }
             narf_filesystem::bluetooth::BtScoConnectResult::Busy => {
                 SocketOpResult::Err(SockError::WouldBlock)
-            }
-            narf_filesystem::bluetooth::BtScoConnectResult::UnknownPeer => {
-                SocketOpResult::Err(SockError::HostUnreach)
             }
             narf_filesystem::bluetooth::BtScoConnectResult::AlreadyConnected => {
                 SocketOpResult::Err(SockError::BadFdState)
@@ -8667,6 +8734,8 @@ impl SocketFile {
                         dev_class,
                     });
                 }
+                drop(state);
+                self.bt_buffers_changed();
                 SocketOpResult::Ok(0)
             }
             narf_filesystem::bluetooth::BtScoConnectResult::Pending
@@ -8677,10 +8746,6 @@ impl SocketFile {
             | narf_filesystem::bluetooth::BtScoConnectResult::Transport => {
                 self.bt_sco_clear_pending();
                 SocketOpResult::Err(SockError::NoDevice)
-            }
-            narf_filesystem::bluetooth::BtScoConnectResult::UnknownPeer => {
-                self.bt_sco_clear_pending();
-                SocketOpResult::Err(SockError::HostUnreach)
             }
             narf_filesystem::bluetooth::BtScoConnectResult::AlreadyConnected => {
                 self.bt_sco_clear_pending();
@@ -8791,7 +8856,7 @@ impl SocketFile {
         let Some(link) = *sco_link else {
             return SocketOpResult::Err(SockError::NotConnected);
         };
-        // Drain once the local queue is empty, as `bt_recv` does (the
+        // Take the next once the local queue is empty, as `bt_recv` does (the
         // drain does no transport I/O, so holding the state lock across
         // it is fine).
         if rx.is_empty() {
@@ -9650,6 +9715,9 @@ impl SocketFile {
                 }
                 Err(crate::xdp_socket::XdpOpError::NoMemory) => {
                     SocketOpResult::Err(SockError::NoMemory)
+                }
+                Err(crate::xdp_socket::XdpOpError::LockLimit) => {
+                    SocketOpResult::Err(SockError::NoBufs)
                 }
                 Err(_) => SocketOpResult::Err(SockError::InvalidArg),
             };
@@ -11315,6 +11383,14 @@ impl SocketFile {
                         buf,
                         hop_limit,
                         self.send_priority(),
+                        narf_net::ipv6_stack::Icmp6Mtu {
+                            // `ip6_sk_ignore_df`: IPV6_PMTUDISC_DO, PROBE and
+                            // INTERFACE keep a message whole.
+                            dontfrag: options.ipv6_dontfrag
+                                || matches!(options.ipv6_mtu_discover, 2..=4),
+                            // PROBE, INTERFACE and OMIT.
+                            device: options.ipv6_mtu_discover >= 3,
+                        },
                     ) {
                         Ok(()) | Err(narf_net::ipv6_stack::Icmp6SendError::NeighborPending) => {
                             SocketOpResult::Ok(buf.len() as u64)
@@ -14026,6 +14102,41 @@ impl SocketFile {
                 let listener = match listener {
                     Some(l) => l,
                     None => {
+                        // A reset answers for a port of this host where nothing
+                        // listens, if the netfilter hooks let it.
+                        let ns = self.net_ns_id();
+                        let dst_ip = if ip == [0u8; 16] {
+                            IN6ADDR_LOOPBACK
+                        } else {
+                            ip
+                        };
+                        if narf_net::tcp_stack::loopback_is_hooked(ns, dst_ip.into())
+                            && (dst_ip == IN6ADDR_LOOPBACK
+                                || narf_net::ipv6::addrs::is_local_in(ns, &dst_ip))
+                        {
+                            let (src_ip, src_port, claimed) =
+                                match self.inet6_loopback_source(dst_ip) {
+                                    Ok(source) => source,
+                                    Err(e) => return SocketOpResult::Err(e),
+                                };
+                            let from = (src_ip, src_port).into();
+                            let unheard = self.inet_connect_hooks(
+                                from,
+                                (dst_ip, port).into(),
+                                false,
+                                |tcb_id| SocketState::Inet6Wired {
+                                    tcb_id,
+                                    peer_addr: dst_ip,
+                                    peer_port: port,
+                                },
+                            );
+                            if claimed {
+                                self.inet6_release_port();
+                            }
+                            if let Some(result) = unheard {
+                                return result;
+                            }
+                        }
                         let syn_retries = self.options.lock().tcp_syncnt as u8;
                         match narf_net::tcp_stack::connect6_start_in(
                             self.net_ns_id(),
@@ -14633,6 +14744,32 @@ impl SocketFile {
         tx.set_sndbuf(sndbuf);
     }
 
+    /// Hold the channel or SCO link of a connected Bluetooth socket to its
+    /// SO_SNDBUF and SO_RCVBUF.
+    pub(crate) fn bt_buffers_changed(&self) {
+        if self.domain != AF_BLUETOOTH {
+            return;
+        }
+        let (dev, handle, cid, dlci) = match &*self.state.lock() {
+            SocketState::BluetoothConn {
+                channel: Some(ch), ..
+            } => (ch.dev, ch.handle, ch.local_cid, ch.dlci),
+            SocketState::BluetoothConn {
+                sco_link: Some(link),
+                ..
+            } => (link.dev, link.handle, 0, 0),
+            _ => return,
+        };
+        let buffers = {
+            let options = self.options.lock();
+            narf_filesystem::bluetooth::BtBuffers {
+                snd: options.sndbuf as usize,
+                rcv: options.rcvbuf as usize,
+            }
+        };
+        narf_filesystem::bluetooth::bt_set_buffers(dev, handle, cid, dlci, buffers);
+    }
+
     /// The ring a blocking read (`POLL_IN`) or write (`POLL_OUT`) of this
     /// connected AF_UNIX stream sleeps on — Linux `sk_sleep(sk)` of the
     /// socket whose queue the caller waits for. `None` for every other
@@ -14805,8 +14942,8 @@ const UNIX_DEFAULT_SNDBUF: usize = 212_992;
 
 /// Largest transfer that takes the synchronous handoff on the AF_UNIX
 /// fast path: a token-sized send/recv routes the selected exclusive
-/// waiter through `wake_urgent_task` (modelled on Linux `WF_SYNC`; pipes
-/// no longer do this, see `pipe_queue::Transfer`). Bulk transfers keep the
+/// waiter through `narf_scheduler::SyncWakes` (Linux `WF_SYNC`; pipes do it
+/// for every size, see `pipe_queue::publish`). Bulk transfers keep the
 /// ordinary wake so the running endpoint can batch.
 const UNIX_URGENT_HANDOFF_MAX: usize = 4096;
 
@@ -15327,8 +15464,8 @@ impl RingBuf {
     /// samples by their number and takes the level only from the newest, so
     /// a reader and a writer that overtake each other between sampling and
     /// publishing cannot leave the older level behind
-    /// (`Readiness::publish_sample`). The wake therefore runs holding the
-    /// cell's lock and nothing else: Linux calls `sk_data_ready` /
+    /// (`Readiness::publish_sample`). The wake therefore runs holding at most
+    /// the cell's lock: Linux calls `sk_data_ready` /
     /// `sk_write_space` after `unix_state_unlock`, and `__wake_up` holds
     /// only the wait-queue lock (net/unix/af_unix.c, net/core/sock.c).
     ///
@@ -15341,11 +15478,12 @@ impl RingBuf {
     /// do.
     ///
     /// `urgent` routes the selected exclusive waiter through the
-    /// scheduler's WF_SYNC-shaped handoff (`wake_urgent_task`) so a small
-    /// send/recv co-locates its consumer instead of running the placement
-    /// scan; bulk transfers
-    /// keep the ordinary wake so the running endpoint can batch. Closed
-    /// rings always wake all and never take the urgent route.
+    /// scheduler's synchronous wake (`WF_SYNC`), after the cell's lock
+    /// (`narf_scheduler::SyncWakes`): the consumer of a small send/recv comes
+    /// to a sender that is about to block, or to an idle CPU of the sender's
+    /// cache, and is placed like any other wakee when neither fits. Bulk
+    /// transfers keep the ordinary wake so the running endpoint can batch.
+    /// Closed rings always wake all and never take the urgent route.
     fn publish_sampled(&self, event: u32, sample: RingSample, urgent: bool) {
         let RingSample {
             seq,
@@ -15408,21 +15546,16 @@ impl RingBuf {
             // `wake_up_interruptible_sync_poll`. The selected sleeper is
             // handed to the scheduler as a synchronous wake, which does not
             // ask to preempt the task that is still sending.
+            let mut wakes = narf_scheduler::SyncWakes::new();
             let _ = self.readiness.publish_sample_with_exclusive_wake(
                 seq,
                 add,
                 clear,
                 event,
-                |task_id, waker| {
-                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                    narf_scheduler::wake_urgent_task(waker, task_id);
-                    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                    {
-                        let _ = task_id;
-                        waker.wake_by_ref();
-                    }
-                },
+                |task_id, waker| wakes.add(task_id, waker),
             );
+            // The cell's lock is gone: wake what was selected.
+            drop(wakes);
         } else {
             self.readiness.publish_sample(seq, add, clear, event);
         }
@@ -18508,7 +18641,9 @@ kernel_test_in!(
 
 /// Linux calls `sk_data_ready` after `unix_state_unlock`, and `__wake_up`
 /// holds only the wait-queue lock. A send must wake its reader with neither
-/// the sender's state lock nor the ring's own lock held.
+/// the sender's state lock nor the ring's own lock held. The sleeping reader is
+/// woken after the wait-queue lock as well, with interrupts enabled, so that
+/// the scheduler looks for an idle CPU for it.
 fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
     use core::sync::atomic::{AtomicU32, Ordering};
     use narf_lib::readiness::WaitNode;
@@ -18518,6 +18653,7 @@ fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
         ring: Arc<RingBuf>,
         free: AtomicU32,
         held: AtomicU32,
+        open: AtomicU32,
     }
     impl alloc::task::Wake for Probe {
         fn wake(self: Arc<Self>) {
@@ -18531,9 +18667,13 @@ fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
             } else {
                 self.held.fetch_add(1, Ordering::Relaxed);
             }
+            if narf_arch::interrupts_enabled() {
+                self.open.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
+    let masked = !narf_arch::interrupts_enabled();
     let tx = Arc::new(RingBuf::new());
     let sender = SocketFile::new(AF_UNIX, SOCK_STREAM);
     *sender.state.lock() = SocketState::UnixConnected {
@@ -18546,6 +18686,7 @@ fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
         ring: tx.clone(),
         free: AtomicU32::new(0),
         held: AtomicU32::new(0),
+        open: AtomicU32::new(0),
     });
     let interest = narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP;
     // A sleeping reader, and an observer such as poll keeps on the ring.
@@ -18574,6 +18715,9 @@ fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
     }
     if probe.free.load(Ordering::Relaxed) != 2 {
         return TestResult::Fail("the send did not wake the sleeper and the observer");
+    }
+    if !masked && probe.open.load(Ordering::Relaxed) != 1 {
+        return TestResult::Fail("the send woke the sleeper with interrupts masked");
     }
     TestResult::Pass
 }

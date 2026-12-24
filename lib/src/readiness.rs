@@ -601,7 +601,9 @@ impl Readiness {
     /// [`set_event`](Self::set_event), allowing the provider to perform the
     /// selected exclusive wake through a specialized scheduler path. The
     /// callback runs at most once, under the readiness lock, and must wake the
-    /// supplied waker by reference. Non-exclusive observers retain the normal
+    /// supplied waker by reference, or keep a clone and wake that as soon as
+    /// the lock is gone (Linux `wake_q_add`): the waiter is off the queue, so
+    /// no other event wakes it. Non-exclusive observers retain the normal
     /// wake path. This keeps provider-specific handoff policy out of the
     /// readiness primitive while preserving the single selected waiter.
     pub fn set_event_with_exclusive_wake(

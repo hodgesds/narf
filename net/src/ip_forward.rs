@@ -684,9 +684,8 @@ pub static IP6_PACKET_TOO_BIG_COUNT: core::sync::atomic::AtomicU64 =
 /// Time Exceeded (hop limit) errors originated in transit.
 pub static IP6_TIME_EXCEEDED_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
-/// Forwardable packets dropped for an unresolved next hop (an NS
-/// was originated; Linux queues on the neighbour, NARF has no v6
-/// neighbour queue yet, so the sender's retransmit is the retry).
+/// Forwardable packets whose next hop was not resolved yet: they wait on the
+/// neighbour's queue while it is asked for.
 pub static IP6_FORWARD_NEIGH_MISS_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
@@ -745,8 +744,8 @@ fn ip6_forward_error(
 /// `ip6_forward` path (#2034).
 ///
 /// Returns `true` if the packet was handled: forwarded, answered
-/// with an ICMPv6 error, or dropped after originating neighbour
-/// resolution. `false` means the caller drops it silently, which
+/// with an ICMPv6 error, or queued until its neighbour is
+/// resolved. `false` means the caller drops it silently, which
 /// is also what happens whenever forwarding is disabled on the
 /// ingress interface (`net.ipv6.conf.<dev>.forwarding`, default
 /// off as in Linux).
@@ -856,35 +855,57 @@ pub fn try_forward6(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
                     return true;
                 }
             }
-            let Some(mac) = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &egress_name, &next_hop)
+            let mac = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &egress_name, &next_hop);
+            let Some(frame) =
+                ip6_forward_frame(packet, hop_limit, mac.unwrap_or([0; 6]), egress.mac)
             else {
-                // Unresolved next hop: ask for it, unless that is under
-                // way, and drop this packet. Linux queues it on the
-                // neighbour; NARF's v6 neighbour table has no
-                // queue yet, and the sender's retransmit (or the
-                // next packet) forwards once the NA lands.
-                IP6_FORWARD_NEIGH_MISS_COUNT.fetch_add(1, Ordering::Relaxed);
-                if let Some(src) =
-                    crate::ipv6::addrs::pick_source_in(net_ns_id, &egress_name, &next_hop)
-                {
-                    crate::ipv6_stack::start_neighbor_resolution(
-                        net_ns_id,
-                        &egress_name,
-                        src,
-                        next_hop,
-                    );
-                }
-                return true;
-            };
-            let Some(frame) = ip6_forward_frame(packet, hop_limit, mac, egress.mac) else {
                 return false;
             };
+            if mac.is_none() {
+                IP6_FORWARD_NEIGH_MISS_COUNT.fetch_add(1, Ordering::Relaxed);
+                ip6_forward_queue(net_ns_id, iface_in, egress_name, next_hop, frame);
+                return true;
+            }
             if iface::send_on(&egress_name, &frame).is_ok() {
                 IP6_FORWARDED_COUNT.fetch_add(1, Ordering::Relaxed);
             }
             true
         }
     }
+}
+
+/// `ip6_finish_output2` for a transit packet whose next hop is not known:
+/// `frame`, which lacks only the destination MAC, waits for the neighbour. If
+/// that does not answer, the sender is told (`ndisc_error_report`).
+#[inline(never)]
+fn ip6_forward_queue(
+    net_ns_id: u64,
+    iface_in: &str,
+    egress: alloc::string::String,
+    next_hop: [u8; 16],
+    mut frame: Vec<u8>,
+) {
+    let Some(src) = crate::ipv6::addrs::pick_source_in(net_ns_id, &egress, &next_hop) else {
+        return;
+    };
+    let (iface_in, out) = (alloc::string::String::from(iface_in), egress.clone());
+    let len = frame.len();
+    let cont: crate::arp_cache::NeighCont = alloc::boxed::Box::new(move |mac| {
+        let Some(mac) = mac else {
+            ip6_forward_error(
+                net_ns_id,
+                &iface_in,
+                &frame[ETH_HDR_LEN..],
+                crate::ipv6_stack::Icmp6ErrorKind::DestinationUnreachable(3),
+            );
+            return;
+        };
+        frame[..6].copy_from_slice(&mac);
+        if iface::send_on(&out, &frame).is_ok() {
+            IP6_FORWARDED_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    crate::ipv6_stack::neigh_output6(net_ns_id, &egress, src, next_hop, len, cont);
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
