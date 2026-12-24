@@ -209,6 +209,11 @@ pub use classic_pairing::{
     classic_user_passkey, ClassicPairError,
 };
 
+#[path = "pump_buffers.rs"]
+mod buffers;
+pub use buffers::{channel_ready, read_channel, read_rfcomm, read_sco, set_buffers};
+use buffers::{HeldSend, SocketRequest, SocketTx, TxOwner, MAX_SERVICE_CHANNELS};
+
 // ── Production SMP crypto ───────────────────────────────────────────
 
 /// Production [`smp::SmpCrypto`] backed by `narf-crypto`: P-256 ECDH
@@ -511,16 +516,16 @@ impl OutboundOpen {
 
 // ── Per-connection state ────────────────────────────────────────────
 
-/// Most data one link queues for transmission before a socket's send has
-/// to wait: Linux's default `sk_sndbuf` (`net.core.wmem_default`), with
-/// each packet charged [`TX_PACKET_OVERHEAD`] beside its bytes. The
-/// pump's own answers have a limit of their own, twice as much.
+/// The pump's own answers may queue twice this for transmission on one
+/// link, with each packet charged [`TX_PACKET_OVERHEAD`] beside its bytes:
+/// Linux's default for a socket. What sockets queue has limits of its own
+/// (see `pump_buffers.rs`).
 const TX_QUEUE_LIMIT: usize = 212_992;
 
 /// Linux's `sk_buff` truesize overhead.
 const TX_PACKET_OVERHEAD: usize = narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD;
 
-/// What a queued ACL packet counts for against [`TX_QUEUE_LIMIT`].
+/// What a queued ACL packet counts for against its owner's limit.
 fn tx_charge(packet: &[u8]) -> usize {
     packet.len() + TX_PACKET_OVERHEAD
 }
@@ -529,8 +534,7 @@ fn tx_charge(packet: &[u8]) -> usize {
 #[derive(Debug)]
 struct QueuedAcl {
     packet: Vec<u8>,
-    /// The pump's own, not a socket's data.
-    answer: bool,
+    owner: TxOwner,
 }
 
 /// The connection handle an encoded ACL packet is for (§5.4.2).
@@ -585,16 +589,15 @@ struct Connection {
     cipher: LinkCipher,
     /// SABMs waiting for the link's security.
     held_dlcs: Vec<HeldDlc>,
-    /// Charge of this link's packets in `PumpCore::pending_acl` (see
+    /// Send buffers of the sockets on this link.
+    tx: Vec<SocketTx>,
+    /// What sockets send on DLCs that their peer has stopped.
+    held_sends: Vec<HeldSend>,
+    /// Charge of the pump's own answers in `PumpCore::pending_acl` (see
     /// [`TX_QUEUE_LIMIT`]).
-    tx_queued: usize,
-    /// What of `tx_queued` is the pump's own answers.
     tx_answers: usize,
     /// This link's share of `PumpCore::acl_in_flight`.
     tx_in_flight: u32,
-    /// The queue has been full; a channel event is due once it has room
-    /// again.
-    tx_blocked: bool,
     /// The peer made this side queue answers beyond any use it has for
     /// them: the link is to be dropped.
     tx_overrun: bool,
@@ -619,10 +622,10 @@ impl Connection {
             encrypted: false,
             cipher: LinkCipher::default(),
             held_dlcs: Vec::new(),
-            tx_queued: 0,
+            tx: Vec::new(),
+            held_sends: Vec::new(),
             tx_answers: 0,
             tx_in_flight: 0,
-            tx_blocked: false,
             tx_overrun: false,
             cid_alloc: CidAllocator::new(),
             channels: Vec::new(),
@@ -833,6 +836,9 @@ pub struct PumpCore {
     /// channel-removal site releases, so a reused CID is never
     /// shadowed by a stale claim.
     claimed: Vec<(u16, u16, u8)>,
+    /// Claims whose channel, or whole link, ended before their socket has
+    /// closed. It still names them, so they are not given to anybody else.
+    ended: Vec<(u16, u16, u8)>,
     /// In-flight outbound channel-opens (issue #1532), driven by
     /// HCI events and signalling responses; see [`OutboundOpen`].
     outbound: Vec<OutboundOpen>,
@@ -930,6 +936,7 @@ impl PumpCore {
             bond_sealing_key: None,
             sealed_bonds: None,
             claimed: Vec::new(),
+            ended: Vec::new(),
             outbound: Vec::new(),
             next_signal_ident: 0,
             pending_acl: VecDeque::new(),
@@ -970,21 +977,36 @@ impl PumpCore {
     }
 
     /// Release every socket claim on (`handle`, `local_cid`) — all
-    /// DLCIs. Call whenever the channel goes away.
+    /// DLCIs. Call whenever the channel goes away. Its CID stays unused
+    /// until the sockets have closed too (see `PumpCore::socket_closed`).
     fn release_claims(&mut self, handle: u16, local_cid: u16) {
-        self.claimed
-            .retain(|(h, c, _)| !(*h == handle && *c == local_cid));
+        self.end_claims(|(h, c, _)| (h, c) == (handle, local_cid));
+        self.forget_socket_tx(handle, local_cid, None);
     }
 
-    /// Release every socket claim on a connection (connection gone).
+    /// Release every socket claim on a connection (connection gone). A
+    /// later link may have its handle, so the CIDs stay unused as above.
     fn release_handle_claims(&mut self, handle: u16) {
-        self.claimed.retain(|(h, _, _)| *h != handle);
+        self.end_claims(|(h, _, _)| h == handle);
+    }
+
+    /// The channels under these claims are gone, their sockets not yet.
+    fn end_claims(&mut self, gone: impl Fn((u16, u16, u8)) -> bool) {
+        let ended = &mut self.ended;
+        self.claimed.retain(|claim| {
+            let ends = gone(*claim);
+            if ends {
+                ended.push(*claim);
+            }
+            !ends
+        });
     }
 
     /// Release one RFCOMM DLC claim (DLCI closed, mux survives).
     fn release_dlc_claim(&mut self, handle: u16, local_cid: u16, dlci: u8) {
         self.claimed
             .retain(|(h, c, d)| !(*h == handle && *c == local_cid && *d == dlci));
+        self.forget_socket_tx(handle, local_cid, Some(dlci));
     }
 
     /// Claim the oldest unclaimed socket-claimable channel opened by
@@ -1073,9 +1095,13 @@ impl PumpCore {
             Some(p) => p,
             None => return Err(BtSendError::NoChannel),
         };
-        if self.tx_full(conn_idx) {
+        if self.connections[conn_idx].tx_full(local_cid, 0) {
             return Err(BtSendError::Busy);
         }
+        let owner = TxOwner::Socket {
+            cid: local_cid,
+            dlci: 0,
+        };
         match &mut self.connections[conn_idx].channels[pos] {
             Channel::Le(ch) => {
                 let peer_cid = ch.peer_cid;
@@ -1092,7 +1118,7 @@ impl PumpCore {
                     }
                 };
                 for frame in frames {
-                    self.queue_acl(handle, le, &BFrame::new(peer_cid, frame), false);
+                    self.queue_acl(handle, le, &BFrame::new(peer_cid, frame), owner);
                 }
             }
             Channel::BrEdr(ch) => match &ch.service {
@@ -1103,7 +1129,7 @@ impl PumpCore {
                     }
                     let peer_cid = ch.peer_cid;
                     let frame = BFrame::new(peer_cid, payload.to_vec());
-                    self.queue_acl(handle, le, &frame, false);
+                    self.queue_acl(handle, le, &frame, owner);
                 }
                 // Service channels are never socket-held; a stale
                 // socket that kept one must not inject into the
@@ -1256,15 +1282,16 @@ impl PumpCore {
             Some(p) => p,
             None => return Err(BtSendError::NoChannel),
         };
-        if self.tx_full(conn_idx) {
+        if self.connections[conn_idx].tx_full(local_cid, dlci) {
             return Err(BtSendError::Busy);
         }
-        let (peer_cid, open, initiator) = match &self.connections[conn_idx].channels[pos] {
+        let (peer_cid, open, initiator, stopped) = match &self.connections[conn_idx].channels[pos] {
             Channel::BrEdr(ch) => match &ch.service {
                 ChannelService::Rfcomm(session) => (
                     ch.peer_cid,
                     session.is_dlc_open(dlci),
                     session.is_dlc_initiator(dlci),
+                    !session.peer_takes_data(dlci),
                 ),
                 _ => return Err(BtSendError::WrongService),
             },
@@ -1274,7 +1301,18 @@ impl PumpCore {
             return Err(BtSendError::NoChannel);
         }
         let frame = crate::rfcomm::Frame::uih(dlci, initiator, payload.to_vec());
-        self.queue_acl(handle, le, &BFrame::new(peer_cid, frame.encode()), false);
+        let frame = BFrame::new(peer_cid, frame.encode());
+        // The peer's MSC or FCOff said to hold data back until it takes
+        // that back, and what waits already goes first.
+        if stopped || self.connections[conn_idx].holds_sends(local_cid, dlci) {
+            self.hold_send(conn_idx, local_cid, dlci, frame);
+            return Ok(payload.len());
+        }
+        let owner = TxOwner::Socket {
+            cid: local_cid,
+            dlci,
+        };
+        self.queue_acl(handle, le, &frame, owner);
         self.flush_acl();
         Ok(payload.len())
     }
@@ -1346,17 +1384,23 @@ impl PumpCore {
     /// the reading frees for the peer are queued here and leave with
     /// the next pump step: the caller may hold the registry lock.
     pub fn drain_channel_rx(&mut self, handle: u16, cid: u16) -> Option<Vec<Vec<u8>>> {
+        self.take_channel_rx(handle, cid, usize::MAX)
+    }
+
+    /// [`Self::drain_channel_rx`] for no more than `most` SDUs. The rest
+    /// goes on counting against the socket's `SO_RCVBUF`.
+    pub fn take_channel_rx(&mut self, handle: u16, cid: u16, most: usize) -> Option<Vec<Vec<u8>>> {
         let conn = self.connection_mut(handle)?;
         let pos = conn.channel_pos(cid)?;
         match &mut conn.channels[pos] {
             Channel::Le(ch) => {
-                let sdus = ch.take_rx();
+                let sdus = ch.take_rx_up_to(most);
                 let credits = ch.take_top_up();
                 self.grant_le_credits(handle, cid, credits);
                 Some(sdus)
             }
             Channel::BrEdr(ch) => match &mut ch.service {
-                ChannelService::Generic { rx } => Some(rx.take()),
+                ChannelService::Generic { rx } => Some(rx.take_up_to(most)),
                 ChannelService::Sdp | ChannelService::Rfcomm(_) => Some(Vec::new()),
             },
         }
@@ -1381,12 +1425,23 @@ impl PumpCore {
     /// was told to stop is told to go on; like credits in
     /// [`Self::drain_channel_rx`], that frame is only queued here.
     pub fn drain_rfcomm_rx(&mut self, handle: u16, cid: u16, dlci: u8) -> Option<Vec<Vec<u8>>> {
+        self.take_rfcomm_rx(handle, cid, dlci, usize::MAX)
+    }
+
+    /// [`Self::drain_rfcomm_rx`] for no more than `most` payloads.
+    pub fn take_rfcomm_rx(
+        &mut self,
+        handle: u16,
+        cid: u16,
+        dlci: u8,
+        most: usize,
+    ) -> Option<Vec<Vec<u8>>> {
         let conn = self.connection_mut(handle)?;
         let peer_cid = conn.channels[conn.channel_pos(cid)?].peer_cid();
         let Some(session) = conn.rfcomm_session_mut(cid) else {
             return Some(Vec::new());
         };
-        let staged = session.drain_rx(dlci);
+        let staged = session.drain_rx_up_to(dlci, most);
         if let Some(resume) = session.take_flow_resume(dlci) {
             self.queue_frame(handle, false, &BFrame::new(peer_cid, resume.encode()));
         }
@@ -1500,9 +1555,6 @@ impl PumpCore {
         } else {
             match self.classic_connect(addr6) {
                 Ok(()) => {}
-                Err(ClassicError::UnknownPeer) => {
-                    return BtConnectStatus::UnknownPeer;
-                }
                 Err(ClassicError::WrongPhase) | Err(ClassicError::Transport) => {
                     return BtConnectStatus::Busy;
                 }
@@ -1572,6 +1624,7 @@ impl PumpCore {
             // A client-opened L2CAP channel is ours alone.
             self.disconnect_channel(rec.handle, rec.local_cid);
         }
+        self.socket_closed(rec.handle, rec.local_cid, rec.dlci);
         true
     }
 
@@ -1599,15 +1652,23 @@ impl PumpCore {
                 }
             }
             OutboundState::Refused(result) => {
-                self.outbound.remove(pos);
+                self.forget_outbound(pos);
                 BtConnectStatus::Refused(result)
             }
             OutboundState::Failed => {
-                self.outbound.remove(pos);
+                self.forget_outbound(pos);
                 BtConnectStatus::Failed
             }
             _ => BtConnectStatus::Pending,
         }
+    }
+
+    /// The outbound open at `pos` ended without a channel for its socket,
+    /// which no longer names the one it may have had.
+    fn forget_outbound(&mut self, pos: usize) {
+        let rec = self.outbound.remove(pos);
+        let claim = (rec.handle, rec.local_cid, rec.dlci);
+        self.ended.retain(|ended| *ended != claim);
     }
 
     /// Drive one outbound record whose ACL link exists: wait for the
@@ -1640,7 +1701,7 @@ impl PumpCore {
         let le = self.connections[conn_idx].le;
         match kind {
             OutboundKind::LeCoc { psm } => {
-                let Some(local_cid) = self.connections[conn_idx].cid_alloc.alloc_le() else {
+                let Some(local_cid) = self.alloc_cid(conn_idx) else {
                     self.outbound[pos].state = OutboundState::Failed;
                     return;
                 };
@@ -1662,16 +1723,10 @@ impl PumpCore {
                 rec.state = OutboundState::RequestSent;
             }
             OutboundKind::BrEdr { psm } => {
-                let Some(local_cid) = self.connections[conn_idx].cid_alloc.alloc_bredr() else {
+                let Some(local_cid) = self.alloc_cid(conn_idx) else {
                     self.outbound[pos].state = OutboundState::Failed;
                     return;
                 };
-                // The BR/EDR allocator wraps without tracking the
-                // open set: refuse rather than alias an open channel.
-                if self.connections[conn_idx].channel_pos(local_cid).is_some() {
-                    self.outbound[pos].state = OutboundState::Failed;
-                    return;
-                }
                 let ident = self.next_signal_ident();
                 let cmd = l2cap::build_connection_request(ident, psm, local_cid);
                 let mut payload = Vec::new();
@@ -1726,14 +1781,10 @@ impl PumpCore {
                 rec.state = OutboundState::MuxSabmSent;
             }
             None => {
-                let Some(local_cid) = self.connections[conn_idx].cid_alloc.alloc_bredr() else {
+                let Some(local_cid) = self.alloc_cid(conn_idx) else {
                     self.outbound[pos].state = OutboundState::Failed;
                     return;
                 };
-                if self.connections[conn_idx].channel_pos(local_cid).is_some() {
-                    self.outbound[pos].state = OutboundState::Failed;
-                    return;
-                }
                 let ident = self.next_signal_ident();
                 let cmd = l2cap::build_connection_request(ident, l2cap::PSM_RFCOMM, local_cid);
                 let mut payload = Vec::new();
@@ -2253,15 +2304,14 @@ impl PumpCore {
                 self.outbound[pos].state = OutboundState::Failed;
             }
             (OutboundState::DlcSabmSent, FRAME_UA) => {
+                let msc = self
+                    .connection_mut(handle)
+                    .and_then(|c| c.rfcomm_session_mut(local_cid))
+                    .map(|session| session.dlc_opened(fr.dlci));
+                if let Some(msc) = msc {
+                    self.queue_frame(handle, le, &BFrame::new(peer_cid, msc.encode()));
+                }
                 if let Some(conn_idx) = self.connections.iter().position(|c| c.handle == handle) {
-                    if let Some(ch_pos) = self.connections[conn_idx].channel_pos(local_cid) {
-                        if let Channel::BrEdr(ch) = &mut self.connections[conn_idx].channels[ch_pos]
-                        {
-                            if let ChannelService::Rfcomm(session) = &mut ch.service {
-                                session.dlc_opened(fr.dlci);
-                            }
-                        }
-                    }
                     let sec_level = self.outbound[pos].sec_level;
                     self.raise_channel_level(conn_idx, local_cid, sec_level);
                 }
@@ -2468,10 +2518,8 @@ impl PumpCore {
     /// Start an outbound SCO setup to `peer` (issue #814). When an
     /// ACL connection to the peer already exists the Setup Sync
     /// command goes out immediately; otherwise the peer is paged
-    /// first (it must have been discovered — `classic_connect`
-    /// refuses an unknown peer rather than paging blind) and the
-    /// setup follows on Connection Complete. `Connected` only when
-    /// a link to this peer already exists and is unclaimed.
+    /// first and the setup follows on Connection Complete. `Connected`
+    /// only when a link to this peer already exists and is unclaimed.
     pub fn sco_connect(&mut self, peer: [u8; 6], voice_setting: u16) -> BtScoConnectResult {
         // Transparent air coding is mSBC wideband speech: lawful
         // only when userspace enabled it (mgmt SET_WIDEBAND_SPEECH
@@ -2524,7 +2572,6 @@ impl PumpCore {
                 });
                 BtScoConnectResult::Pending
             }
-            Err(ClassicError::UnknownPeer) => BtScoConnectResult::UnknownPeer,
             Err(_) => BtScoConnectResult::Busy,
         }
     }
@@ -2616,8 +2663,13 @@ impl PumpCore {
     /// Drain staged inbound SCO payloads for the open link
     /// (`handle`). `None` when no such link exists.
     pub fn drain_sco_rx(&mut self, handle: u16) -> Option<Vec<Vec<u8>>> {
+        self.take_sco_rx(handle, usize::MAX)
+    }
+
+    /// [`Self::drain_sco_rx`] for no more than `most` frames.
+    pub fn take_sco_rx(&mut self, handle: u16, most: usize) -> Option<Vec<Vec<u8>>> {
         let link = self.sco_links.iter_mut().find(|l| l.handle == handle)?;
-        Some(link.rx.take())
+        Some(link.rx.take_up_to(most))
     }
 
     /// Whether staged inbound SCO frames await on the open link
@@ -2710,34 +2762,22 @@ impl PumpCore {
             conn.tx_overrun = true;
             return;
         }
-        self.queue_acl(handle, le, frame, true);
+        self.queue_acl(handle, le, frame, TxOwner::Pump);
     }
 
     /// Queue one B-frame, wrapped into ACL packets sized to the
     /// controller's ACL MTU. A socket's frame comes straight here: its
-    /// send has looked at [`Self::tx_full`], and an SDU goes out whole.
-    fn queue_acl(&mut self, handle: u16, le: bool, frame: &BFrame, answer: bool) {
+    /// send has looked at `Connection::tx_full`, and an SDU goes out whole.
+    fn queue_acl(&mut self, handle: u16, le: bool, frame: &BFrame, owner: TxOwner) {
         let mtu = self.acl_mtu();
         let Some(conn) = self.connections.iter_mut().find(|c| c.handle == handle) else {
             return;
         };
         for packet in l2cap::wrap_frame_into_acl(handle, frame, mtu, le) {
             let packet = packet.encode();
-            let charge = tx_charge(&packet);
-            conn.tx_queued += charge;
-            if answer {
-                conn.tx_answers += charge;
-            }
-            self.pending_acl.push_back(QueuedAcl { packet, answer });
+            conn.tx_queue(owner, tx_charge(&packet));
+            self.pending_acl.push_back(QueuedAcl { packet, owner });
         }
-        // Whoever finds the queue full from here on, a send or a poll, is
-        // woken by `flush_acl`.
-        conn.tx_blocked |= conn.tx_queued >= TX_QUEUE_LIMIT;
-    }
-
-    /// Whether a socket has to wait before it queues more on this link.
-    fn tx_full(&self, conn_idx: usize) -> bool {
-        self.connections[conn_idx].tx_queued >= TX_QUEUE_LIMIT
     }
 
     /// Drop links whose peer keeps asking for answers it does not take.
@@ -2794,16 +2834,7 @@ impl PumpCore {
                     if let Some(conn) = self.connection_mut(handle) {
                         let charge = tx_charge(&queued.packet);
                         conn.tx_in_flight += 1;
-                        conn.tx_queued = conn.tx_queued.saturating_sub(charge);
-                        if queued.answer {
-                            conn.tx_answers = conn.tx_answers.saturating_sub(charge);
-                        }
-                        // Like Linux's `sock_writeable`, a waiting sender
-                        // is woken at half the limit.
-                        if conn.tx_blocked && conn.tx_queued < TX_QUEUE_LIMIT / 2 {
-                            conn.tx_blocked = false;
-                            room = true;
-                        }
+                        room |= conn.tx_sent(queued.owner, charge);
                     }
                 }
                 Err(_) => {
@@ -4168,9 +4199,8 @@ pub enum ClassicError {
     WrongPhase,
     /// The transport rejected the HCI command.
     Transport,
-    /// `classic_connect` for an address no inquiry ever reported.
-    /// Paging blind would use guessed PSRM/clock-offset values;
-    /// discover first.
+    /// A name request for an address no inquiry has reported: there is
+    /// no record to keep the name in.
     UnknownPeer,
     /// `classic_write_scan_enable` mode outside 0..=3 (§7.3.18).
     BadScanMode,
@@ -4239,23 +4269,28 @@ impl PumpCore {
         Ok(())
     }
 
-    /// Page a discovered peer (§7.1.5). From Inquiring this first
+    /// How to page `bd_addr`: with what its inquiry result said, and
+    /// otherwise as Linux's `hci_acl_create_connection` pages a peer it has
+    /// not seen, with repetition mode R2 and no clock offset.
+    fn page_request(&self, bd_addr: [u8; 6]) -> classic::PageRequest {
+        let (page_scan_repetition_mode, clock_offset) = self
+            .classic
+            .peer(&bd_addr)
+            .map_or((0x02, 0), |p| (p.page_scan_repetition_mode, p.clock_offset));
+        classic::PageRequest {
+            bd_addr,
+            page_scan_repetition_mode,
+            clock_offset,
+        }
+    }
+
+    /// Page a peer (§7.1.5). From Inquiring this first
     /// issues Inquiry_Cancel and defers Create_Connection until
     /// Inquiry Complete arrives; from Idle it issues
     /// Create_Connection directly. Forbidden while a page is
     /// already in flight or a classic connection is established.
-    /// The PSRM + clock offset come from the peer's inquiry
-    /// result — never guessed.
     pub fn classic_connect(&mut self, bd_addr: [u8; 6]) -> Result<(), ClassicError> {
-        let peer = self
-            .classic
-            .peer(&bd_addr)
-            .ok_or(ClassicError::UnknownPeer)?;
-        let page = classic::PageRequest {
-            bd_addr,
-            page_scan_repetition_mode: peer.page_scan_repetition_mode,
-            clock_offset: peer.clock_offset,
-        };
+        let page = self.page_request(bd_addr);
         match self.classic.phase {
             ClassicPhase::Inquiring => {
                 self.send_command_obj(&classic::build_inquiry_cancel())
@@ -6538,7 +6573,7 @@ impl PumpCore {
                 // LE channels stage SDUs regardless of kind today;
                 // kinds exist so future LE profiles can attach
                 // handlers to the registry.
-                (Some(listener), None) => match self.connections[conn_idx].cid_alloc.alloc_le() {
+                (Some(listener), None) => match self.alloc_cid(conn_idx) {
                     None => result = l2cap::LE_COC_RESULT_NO_RESOURCES,
                     Some(cid) => {
                         local_cid = cid;
@@ -6743,6 +6778,10 @@ struct PumpSlot {
     /// completions, by any API call that touches the slot (new outbound
     /// work) and by a stop or unpark.
     waker: Option<core::task::Waker>,
+    /// What sockets told the pump while a step had the core.
+    requests: Vec<SocketRequest>,
+    /// A socket found the core gone: it is to look again once that is back.
+    missed: bool,
 }
 
 static PUMPS: IrqSafeSpinLock<Vec<PumpSlot>> = IrqSafeSpinLock::new(Vec::new());
@@ -6784,6 +6823,8 @@ pub fn notify_controller_ready(index: usize) {
             task_running: false,
             active: false,
             waker: None,
+            requests: Vec::new(),
+            missed: false,
         });
     }
     start_task_if_enabled(index);
@@ -7082,14 +7123,7 @@ pub fn take_pending_channel(dev: u16, psm: u16, le: bool) -> Option<(u16, u16, u
 /// Whether an unclaimed channel to `psm` is pending on controller
 /// `dev` (non-consuming peek for poll/accept readiness).
 pub fn pending_channel(dev: u16, psm: u16, le: bool) -> bool {
-    let pumps = PUMPS.lock();
-    let Some(slot) = pumps.iter().find(|s| s.index == dev as usize) else {
-        return false;
-    };
-    slot.core
-        .as_ref()
-        .map(|c| c.pending_channel(psm, le))
-        .unwrap_or(false)
+    buffers::reach(dev, |core| Some(core.pending_channel(psm, le))).unwrap_or(false)
 }
 
 /// Send one SDU on the open channel (`handle`, `cid`) of controller
@@ -7114,10 +7148,17 @@ pub fn channel_rx_pending(dev: u16, handle: u16, cid: u16) -> bool {
 
 /// Tear down the open channel (`handle`, `cid`) on controller `dev`
 /// (see `PumpCore::disconnect_channel`). `false` when no such
-/// channel exists, or the core is busy with a pump step (the claim
-/// then survives until the peer or the connection releases it).
+/// channel exists, or the core is busy with a pump step: the channel
+/// goes when that is over.
 pub fn disconnect_channel(dev: u16, handle: u16, cid: u16) -> bool {
-    with_core(dev as usize, |core| core.disconnect_channel(handle, cid)).unwrap_or(false)
+    buffers::ask(
+        dev,
+        SocketRequest::Close {
+            handle,
+            cid,
+            dlci: 0,
+        },
+    )
 }
 
 // ── SCO socket backend (issue #814) ──────────────────────────────────
@@ -7161,28 +7202,22 @@ pub fn drain_sco_rx(dev: u16, handle: u16) -> Option<Vec<Vec<u8>>> {
 /// Whether staged inbound SCO frames await on the open link
 /// (`handle`) — non-consuming peek for poll.
 pub fn sco_rx_pending(dev: u16, handle: u16) -> bool {
-    let pumps = PUMPS.lock();
-    let Some(slot) = pumps.iter().find(|s| s.index == dev as usize) else {
-        return false;
-    };
-    slot.core
-        .as_ref()
-        .map(|c| c.sco_rx_pending(handle))
-        .unwrap_or(false)
+    buffers::reach(dev, |core| Some(core.sco_rx_pending(handle))).unwrap_or(false)
 }
 
 /// Tear down the open SCO link (`handle`) on controller `dev`
 /// (see `PumpCore::disconnect_sco`). `false` when no such link
-/// exists, or the core is busy with a pump step.
+/// exists, or the core is busy with a pump step: the link goes when
+/// that is over.
 pub fn disconnect_sco(dev: u16, handle: u16) -> bool {
-    with_core(dev as usize, |core| core.disconnect_sco(handle)).unwrap_or(false)
+    buffers::ask(dev, SocketRequest::CloseSco { handle })
 }
 
 /// Cancel an in-flight outbound SCO setup to `peer` (see
 /// `PumpCore::cancel_sco_connect`). No-op when no pump exists or
 /// no setup is in flight for this peer.
 pub fn cancel_sco_connect(dev: u16, peer: [u8; 6]) {
-    let _ = with_core(dev as usize, |core| core.cancel_sco_connect(peer));
+    buffers::ask(dev, SocketRequest::CancelScoConnect { peer });
 }
 
 /// Claim the oldest unclaimed SCO link on controller `dev` for a
@@ -7197,11 +7232,7 @@ pub fn take_pending_sco(dev: u16) -> Option<(u16, [u8; 6], u16, [u8; 3])> {
 /// Whether an accept-claimable SCO link is pending on controller
 /// `dev` (non-consuming peek for poll/accept readiness).
 pub fn pending_sco(dev: u16) -> bool {
-    let pumps = PUMPS.lock();
-    let Some(slot) = pumps.iter().find(|s| s.index == dev as usize) else {
-        return false;
-    };
-    slot.core.as_ref().map(|c| c.pending_sco()).unwrap_or(false)
+    buffers::reach(dev, |core| Some(core.pending_sco())).unwrap_or(false)
 }
 
 /// Claim the oldest unclaimed RFCOMM DLC opened by a peer to server
@@ -7216,14 +7247,7 @@ pub fn take_pending_rfcomm(dev: u16, channel: u8) -> Option<(u16, u16, u16, u8, 
 /// Whether an unclaimed RFCOMM DLC to server `channel` is pending on
 /// controller `dev` (non-consuming peek for poll/accept readiness).
 pub fn pending_rfcomm(dev: u16, channel: u8) -> bool {
-    let pumps = PUMPS.lock();
-    let Some(slot) = pumps.iter().find(|s| s.index == dev as usize) else {
-        return false;
-    };
-    slot.core
-        .as_ref()
-        .map(|c| c.pending_rfcomm(channel))
-        .unwrap_or(false)
+    buffers::reach(dev, |core| Some(core.pending_rfcomm(channel))).unwrap_or(false)
 }
 
 /// Send one UIH frame on the open RFCOMM DLC (`handle`, `cid`,
@@ -7256,12 +7280,10 @@ pub fn rfcomm_rx_pending(dev: u16, handle: u16, cid: u16, dlci: u8) -> bool {
 
 /// Close the open RFCOMM DLC (`handle`, `cid`, `dlci`) on controller
 /// `dev` (see `PumpCore::close_rfcomm_dlc`). `false` when no such
-/// DLC exists, or the core is busy with a pump step.
+/// DLC exists, or the core is busy with a pump step: the DLC goes when
+/// that is over.
 pub fn close_rfcomm_dlc(dev: u16, handle: u16, cid: u16, dlci: u8) -> bool {
-    with_core(dev as usize, |core| {
-        core.close_rfcomm_dlc(handle, cid, dlci)
-    })
-    .unwrap_or(false)
+    buffers::ask(dev, SocketRequest::Close { handle, cid, dlci })
 }
 
 /// Drain staged channel payloads (see `PumpCore::drain_channel_rx`).
@@ -7347,23 +7369,25 @@ pub fn connect(dev: u16, peer: [u8; 7], psm: u16, le: bool, rfcomm: bool) -> BtC
 /// Whether an outbound open to `peer` has ended, well or not, and its
 /// outcome is ready to take (non-consuming peek for poll writability).
 pub fn connect_ready(dev: u16, peer: [u8; 7], psm: u16, le: bool, rfcomm: bool) -> bool {
-    let pumps = PUMPS.lock();
-    let Some(slot) = pumps.iter().find(|s| s.index == dev as usize) else {
-        return false;
-    };
-    slot.core
-        .as_ref()
-        .map(|c| c.connect_outbound_ready(peer, psm, le, rfcomm))
-        .unwrap_or(false)
+    buffers::reach(dev, |core| {
+        Some(core.connect_outbound_ready(peer, psm, le, rfcomm))
+    })
+    .unwrap_or(false)
 }
 
 /// Abandon an in-flight outbound open to `peer` (socket close).
-/// See [`PumpCore::cancel_outbound`].
+/// See [`PumpCore::cancel_outbound`]. While a pump step has the core this
+/// is left for when that is over.
 pub fn cancel_connect(dev: u16, peer: [u8; 7], psm: u16, le: bool, rfcomm: bool) -> bool {
-    with_core(dev as usize, |core| {
-        core.cancel_outbound(peer, psm, le, rfcomm)
-    })
-    .unwrap_or(false)
+    buffers::ask(
+        dev,
+        SocketRequest::CancelConnect {
+            peer,
+            psm,
+            le,
+            rfcomm,
+        },
+    )
 }
 
 /// Whether a pump slot is registered for controller `dev` (a slot
@@ -7399,10 +7423,7 @@ fn with_pump_core<T>(index: usize, f: impl FnOnce(&mut PumpCore) -> T) -> Result
         }
     };
     let out = f(&mut core);
-    let mut pumps = PUMPS.lock();
-    if let Some(slot) = find_slot_mut(&mut pumps, index) {
-        slot.core = Some(core);
-    }
+    give_back(index, core);
     Ok(out)
 }
 
@@ -7497,10 +7518,7 @@ fn with_pump_core_periodic<T>(
         }
     };
     let out = f(&mut core);
-    let mut pumps = PUMPS.lock();
-    if let Some(slot) = find_slot_mut(&mut pumps, index) {
-        slot.core = Some(core);
-    }
+    give_back(index, core);
     Ok(out)
 }
 
@@ -7769,7 +7787,7 @@ pub fn classic_cancel_inquiry(index: usize) -> Result<(), ClassicError> {
     with_pump_core(index, |core| core.classic_cancel_inquiry())?
 }
 
-/// Page a discovered peer from controller `index`. From Inquiring
+/// Page a peer from controller `index`. From Inquiring
 /// the inquiry is cancelled first and Create_Connection follows on
 /// Inquiry Complete; from Idle the page is issued directly.
 pub fn classic_connect(index: usize, bd_addr: [u8; 6]) -> Result<(), ClassicError> {
@@ -7846,6 +7864,28 @@ pub fn classic_inquiry_mode(index: usize) -> Option<u8> {
         .as_ref()
         .map(|c| c.classic.inquiry_mode)
 }
+
+/// Put controller `index`'s core back into its slot after a call. What
+/// sockets asked for meanwhile is done first, so that nothing overtakes
+/// it. The driver task looks for work that the call queued, and sockets
+/// that found the core gone look again.
+fn give_back(index: usize, mut core: PumpCore) {
+    let missed = loop {
+        let requests = match find_slot_mut(&mut PUMPS.lock(), index) {
+            Some(slot) if slot.requests.is_empty() => {
+                slot.core = Some(core);
+                break core::mem::take(&mut slot.missed);
+            }
+            Some(slot) => core::mem::take(&mut slot.requests),
+            None => return,
+        };
+        core.serve_all(requests);
+    };
+    if missed {
+        narf_filesystem::bluetooth::publish_bt_channel_event();
+    }
+}
+
 /// Run `f` against controller `index`'s core, taken out of its slot
 /// for the call (same discipline as [`pump_once`]: no
 /// `IrqSafeSpinLock` held across transport I/O). Returns `None`
@@ -7857,10 +7897,7 @@ fn with_core<R>(index: usize, f: impl FnOnce(&mut PumpCore) -> R) -> Option<R> {
         slot.core.take()?
     };
     let r = f(&mut core);
-    let mut pumps = PUMPS.lock();
-    if let Some(slot) = find_slot_mut(&mut pumps, index) {
-        slot.core = Some(core);
-    }
+    give_back(index, core);
     Some(r)
 }
 
@@ -8042,10 +8079,7 @@ fn with_client_core<T>(
         }
     };
     let out = f(&mut core);
-    let mut pumps = PUMPS.lock();
-    if let Some(slot) = find_slot_mut(&mut pumps, index) {
-        slot.core = Some(core);
-    }
+    give_back(index, core);
     Ok(out)
 }
 
@@ -8493,13 +8527,27 @@ pub fn pump_once(index: usize) -> PumpStep {
     }
     if !parked {
         core.drop_overrun_links();
+        step.acl_sent += core.release_held_sends();
     }
+    // As in `give_back`.
+    let mut pumps = loop {
+        let mut pumps = PUMPS.lock();
+        let requests = find_slot_mut_quiet(&mut pumps, index)
+            .map(|slot| core::mem::take(&mut slot.requests))
+            .unwrap_or_default();
+        if requests.is_empty() {
+            break pumps;
+        }
+        drop(pumps);
+        core.serve_all(requests);
+    };
     step.commands_sent = (core.stats.commands_sent - commands_before) as u32;
 
     let final_stats = core.stats;
-    let mut pumps = PUMPS.lock();
+    let mut missed = false;
     if let Some(slot) = find_slot_mut_quiet(&mut pumps, index) {
         slot.core = Some(core);
+        missed = core::mem::take(&mut slot.missed);
         // Merge this step's fan-out drops into the cumulative total
         // before publishing the slot stats. `final_stats` comes from
         // the core, which never observes fan-out drops (the core's
@@ -8525,7 +8573,7 @@ pub fn pump_once(index: usize) -> PumpStep {
         slot.stats = merged;
     }
     drop(pumps);
-    if !step.is_idle() {
+    if missed || !step.is_idle() {
         // Whoever a step woke before its core was back in the slot saw no
         // controller there: let them look again.
         narf_filesystem::bluetooth::publish_bt_channel_event();
@@ -11448,11 +11496,6 @@ mod tests {
         let mut peer = [0u8; 7];
         peer[0] = 0; // BR/EDR public
         peer[1..7].copy_from_slice(&peer6);
-        // Undiscovered peer: no paging parameters, honest refusal.
-        if connect(0, peer, 0x1001, false, false) != BtConnectStatus::UnknownPeer {
-            reset_all();
-            return TestResult::Fail("undiscovered BR/EDR peer should report UnknownPeer");
-        }
         // Discover the peer: GIAC inquiry, one result, complete.
         if classic_start_inquiry(0, [0x33, 0x8B, 0x9E], 8, 0).is_err() {
             reset_all();
@@ -12792,10 +12835,18 @@ mod tests {
         ));
         let _ = pump_once(0);
         let frames = fake.sent_acl_frames();
-        if last_on(&frames, 0x0040) != Some(alloc::vec![0x09, 0x73, 0x01, 0xF3]) {
+        let ua = alloc::vec![0x09, 0x73, 0x01, 0xF3];
+        // Our MSC follows it: DLCI 2 may send (TS 07.10 §5.4.6.3.7).
+        let msc = crate::rfcomm::Frame::uih(0, false, alloc::vec![0xE3, 0x05, 0x0B, 0x8D]);
+        if !frames
+            .iter()
+            .any(|(_, f)| f.cid == 0x0040 && f.payload == ua)
+            || last_on(&frames, 0x0040) != Some(msc.encode())
+        {
             reset_all();
             return TestResult::Fail("RFCOMM DLC SABM response bytes mismatch");
         }
+        replenish(&fake, handle);
         // UIH data -> staged, no response frame.
         let before = fake
             .sent_acl_frames()
@@ -14571,8 +14622,8 @@ mod tests {
     /// #1315: connecting while inquiring cancels the inquiry and
     /// defers the page until Inquiry Complete — the controller is
     /// never asked to page while it is still inquiring. A rejected
-    /// page returns to Idle with no connection, and paging an
-    /// undiscovered address is refused without issuing a command.
+    /// page returns to Idle with no connection, and an undiscovered
+    /// address is paged with the default parameters.
     fn smoke_pump_classic_inquiry_cancel_deferred_page() -> TestResult {
         reset_all();
         let fake = Arc::new(ScriptedTransport::new());
@@ -14637,18 +14688,21 @@ mod tests {
             reset_all();
             return TestResult::Fail("rejected page did not return to Idle");
         }
-        // Undiscovered address: refused, no command issued.
-        let unknown = [0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5];
-        let before = fake.sent_command_params().len();
-        if classic_connect(0, unknown) != Err(ClassicError::UnknownPeer) {
+        // Undiscovered address: repetition mode R2, no clock offset.
+        let expect_create: [u8; 13] = [
+            0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0x18, 0xCC, 0x02, 0x00, 0x00, 0x00, 0x01,
+        ];
+        if classic_connect(0, [0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5]) != Ok(())
+            || fake
+                .sent_command_params()
+                .last()
+                .map(|(o, p)| (*o, p.as_slice()))
+                != Some((op::HCI_CREATE_CONNECTION, expect_create.as_slice()))
+        {
             reset_all();
-            return TestResult::Fail("connect to undiscovered peer did not fail UnknownPeer");
+            return TestResult::Fail("an undiscovered peer was not paged with the defaults");
         }
-        if fake.sent_command_params().len() != before {
-            reset_all();
-            return TestResult::Fail("unknown-peer connect issued a command");
-        }
-        // Cancel from Idle is a wrong-phase call.
+        // Cancel while paging is a wrong-phase call.
         let ok = classic_cancel_inquiry(0) == Err(ClassicError::WrongPhase);
         reset_all();
         if !ok {
@@ -15496,7 +15550,7 @@ mod tests {
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_sco_connect_pages_first);
 
-    /// #814: SCO connect refusals — no pump, undiscovered peer,
+    /// #814: SCO connect refusals — no pump, no ACL link yet (paged),
     /// controller-refused setup (Page Timeout surfaces as
     /// Refused(0x04) and a retry re-issues the setup) — and a
     /// transport with no isoch endpoints fails SCO send closed.
@@ -15515,19 +15569,13 @@ mod tests {
             reset_all();
             return TestResult::Fail(e);
         }
-        // 2. Undiscovered peer: refused without issuing a command.
-        let before = fake.sent_command_params().len();
+        // 2. A peer that no inquiry has reported is paged first.
         if sco_connect(0, peer, crate::classic::SCO_VOICE_SETTING_CVSD)
-            != BtScoConnectResult::UnknownPeer
+            != BtScoConnectResult::Pending
+            || fake.sent_opcodes().last() != Some(&op::HCI_CREATE_CONNECTION)
         {
             reset_all();
-            return TestResult::Fail(
-                "sco_connect to an undiscovered peer did not report UnknownPeer",
-            );
-        }
-        if fake.sent_command_params().len() != before {
-            reset_all();
-            return TestResult::Fail("sco_connect to an undiscovered peer issued a command");
+            return TestResult::Fail("sco_connect to an undiscovered peer did not page it");
         }
         // 3. Controller refuses the setup: Page Timeout surfaces.
         fake.enqueue_event(classic_connection_complete(0x0042, peer));
@@ -20937,6 +20985,7 @@ mod tests {
                 (2, Frame::ua(2, false)),
                 (3, Frame::dm(3, false)),
             ] {
+                let before = fake.sent_acl_frames().len();
                 fake.enqueue_acl(acl_packet(
                     SEC_HANDLE,
                     &BFrame::new(0x0040, Frame::sabm(dlci, true).encode()),
@@ -20944,8 +20993,8 @@ mod tests {
                 let _ = pump_once(0);
                 replenish(&fake, SEC_HANDLE);
                 let frames = fake.sent_acl_frames();
-                let last = frames.iter().rev().find(|(_, f)| f.cid == 0x0051);
-                if last.map(|(_, f)| f.payload.clone()) != Some(want.encode()) {
+                let answer = frames[before..].iter().find(|(_, f)| f.cid == 0x0051);
+                if answer.map(|(_, f)| f.payload.clone()) != Some(want.encode()) {
                     return Err("a SABM was not answered as its listener asks");
                 }
             }
@@ -21006,7 +21055,7 @@ mod tests {
             while pump_once(0).acl_received != 0 {}
             let kept = drain_channel_rx(0, SEC_HANDLE, 0x0040).map_or(0, |v| v.len());
             let each = LEN + narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD;
-            if kept != crate::l2cap_server::RX_QUEUE_LIMIT.div_ceil(each) {
+            if kept != narf_filesystem::procfs::sys_net::rmem_default().div_ceil(each) {
                 return Err("an unread channel did not stop at its limit");
             }
             let dropped = stats(0).map_or(0, |s| s.frames_dropped_rx_full);
@@ -21023,9 +21072,10 @@ mod tests {
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_unread_channel_is_bounded);
 
-    /// A socket's sends wait once the link has a full transmit queue; a
-    /// peer that keeps asking for answers it never takes loses the link,
-    /// and the next link finds the controller's buffers free.
+    /// A socket's sends wait once its send buffer is full, and a poll does
+    /// once half of it is; a peer that keeps asking for answers it never
+    /// takes loses the link, and the next link finds the controller's
+    /// buffers free.
     fn smoke_pump_transmit_queue_is_bounded() -> TestResult {
         run_fixture(|| {
             let fake = Arc::new(ScriptedTransport::new());
@@ -21036,16 +21086,18 @@ mod tests {
             if !peer_configure_bredr(&fake, SEC_HANDLE, 0x0040, 0x0051, 1691) {
                 return Err("inbound channel Configure Request missing");
             }
-            let ready = || link_state(0, SEC_HANDLE).is_some_and(|s| s.tx_ready);
+            let sends = narf_filesystem::procfs::sys_net::wmem_default() / 1000;
+            let ready = || channel_ready(0, SEC_HANDLE, 0x0040, 0).is_some_and(|r| r.writable);
             let wakes = || {
                 with_core(0, |core| {
-                    core.connection(SEC_HANDLE).is_some_and(|c| c.tx_blocked)
+                    core.connection(SEC_HANDLE)
+                        .is_some_and(|c| c.tx.iter().any(|t| t.blocked))
                 }) == Some(true)
             };
             // The controller gives no buffer back from here on. No send is
             // refused: it is a poll that finds the queue full.
             let fill = || {
-                for _ in 0..TX_QUEUE_LIMIT / 1000 {
+                for _ in 0..sends {
                     if !ready() {
                         break;
                     }
@@ -21059,7 +21111,7 @@ mod tests {
                 Ok(())
             };
             fill()?;
-            for _ in 0..TX_QUEUE_LIMIT / 1000 {
+            for _ in 0..sends {
                 if !wakes() {
                     break;
                 }
@@ -21069,8 +21121,13 @@ mod tests {
                 return Err("a queue that drained should be writable again");
             }
             fill()?;
-            if send_channel(0, SEC_HANDLE, 0x0040, &[0x5A; 1000]) != Err(BtSendError::Busy)
-                || link_state(0, SEC_HANDLE).is_none_or(|s| s.tx_ready)
+            // Half of the buffer is left for sends that do not poll.
+            let more = (0..sends)
+                .take_while(|_| send_channel(0, SEC_HANDLE, 0x0040, &[0x5A; 1000]) == Ok(1000))
+                .count();
+            if more == 0
+                || send_channel(0, SEC_HANDLE, 0x0040, &[0x5A; 1000]) != Err(BtSendError::Busy)
+                || ready()
             {
                 return Err("a full transmit queue should make a sender wait");
             }
@@ -21137,6 +21194,336 @@ mod tests {
         })
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_large_sdu_keeps_the_link);
+
+    /// Each socket has its own SO_RCVBUF and SO_SNDBUF: one with small
+    /// buffers keeps and queues less, and the one beside it on the link
+    /// neither. Sizes set while a step has the core count after it, the last
+    /// ones of each socket.
+    fn smoke_pump_sockets_have_their_own_buffers() -> TestResult {
+        run_fixture(|| {
+            const LEN: usize = 1000;
+            let fake = Arc::new(ScriptedTransport::new());
+            classic_link(&fake)?;
+            encrypt_classic(&fake, SEC_HANDLE, 16);
+            let _ = register_psm(0, 0x1001, false);
+            for (ident, local, peer) in [(1, 0x0040, 0x0051), (2, 0x0041, 0x0052)] {
+                peer_opens(&fake, ident, 0x1001, peer);
+                if !peer_configure_bredr(&fake, SEC_HANDLE, local, peer, 1691) {
+                    return Err("inbound channel Configure Request missing");
+                }
+            }
+            let mut sizes = narf_filesystem::bluetooth::BtBuffers {
+                snd: 4608,
+                rcv: 2304,
+            };
+            let left = with_core(0, |_| {
+                let first = narf_filesystem::bluetooth::BtBuffers {
+                    rcv: 100_000,
+                    ..sizes
+                };
+                set_buffers(0, SEC_HANDLE, 0x0040, 0, first);
+                set_buffers(0, SEC_HANDLE, 0x0040, 0, sizes);
+                find_slot_mut_quiet(&mut PUMPS.lock(), 0).map(|slot| slot.requests.len())
+            });
+            if left != Some(Some(1)) {
+                return Err("sizes for one socket piled up");
+            }
+            for cid in [0x0040, 0x0041] {
+                for _ in 0..5 {
+                    let frame = BFrame::new(cid, alloc::vec![0x5A; LEN]);
+                    fake.enqueue_acl(acl_packet(SEC_HANDLE, &frame));
+                }
+            }
+            while pump_once(0).acl_received != 0 {}
+            // A read takes one SDU, and the others go on counting.
+            let queued = || {
+                with_core(0, |core| {
+                    let conn = core.connection(SEC_HANDLE)?;
+                    match &conn.channels[conn.channel_pos(0x0041)?] {
+                        Channel::BrEdr(BrEdrChannel {
+                            service: ChannelService::Generic { rx },
+                            ..
+                        }) => Some(rx.bytes()),
+                        _ => None,
+                    }
+                })
+                .flatten()
+            };
+            if queued() != Some(5 * LEN)
+                || read_channel(0, SEC_HANDLE, 0x0041).map(|v| v.len()) != Some(1)
+                || queued() != Some(4 * LEN)
+            {
+                return Err("a read took more than its SDU");
+            }
+            let kept = |cid| drain_channel_rx(0, SEC_HANDLE, cid).map_or(0, |v| v.len());
+            let each = LEN + TX_PACKET_OVERHEAD;
+            if kept(0x0040) != sizes.rcv.div_ceil(each) || kept(0x0041) != 4 {
+                return Err("SO_RCVBUF did not bound its own socket alone");
+            }
+
+            // The controller gives no buffer back from here on.
+            let send = |cid| send_channel(0, SEC_HANDLE, cid, &[0x5A; LEN]);
+            let writable = |cid| channel_ready(0, SEC_HANDLE, cid, 0).is_some_and(|r| r.writable);
+            if !(0..32).any(|_| send(0x0040) == Err(BtSendError::Busy)) || writable(0x0040) {
+                return Err("SO_SNDBUF did not bound its socket");
+            }
+            if !writable(0x0041) || send(0x0041) != Ok(LEN) {
+                return Err("another socket's full buffer made this one wait");
+            }
+            sizes.snd = narf_filesystem::procfs::sys_net::wmem_default();
+            set_buffers(0, SEC_HANDLE, 0x0040, 0, sizes);
+            if !writable(0x0040) || send(0x0040) != Ok(LEN) {
+                return Err("a larger SO_SNDBUF should take more at once");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_sockets_have_their_own_buffers);
+
+    /// What a socket sends while its peer has stopped the DLC waits in its
+    /// send buffer, and goes out in order once the peer lets it.
+    fn smoke_pump_rfcomm_send_follows_the_peer() -> TestResult {
+        run_fixture(|| {
+            let fake = Arc::new(ScriptedTransport::new());
+            classic_link(&fake)?;
+            encrypt_classic(&fake, SEC_HANDLE, 16);
+            let _ = listen_rfcomm(1, BT_SECURITY_LOW, 0);
+            peer_opens(&fake, 1, l2cap::PSM_RFCOMM, 0x0051);
+            if !peer_configure_bredr(&fake, SEC_HANDLE, 0x0040, 0x0051, 1691) {
+                return Err("RFCOMM channel Configure Request missing");
+            }
+            let peer = |frame: crate::rfcomm::Frame| {
+                let frame = BFrame::new(0x0040, frame.encode());
+                fake.enqueue_acl(acl_packet(SEC_HANDLE, &frame));
+                let _ = pump_once(0);
+            };
+            // The peer's MSC for DLCI 2, with or without FC.
+            let msc = |signals| {
+                crate::rfcomm::Frame::uih(0, true, alloc::vec![0xE3, 0x05, 0x0B, signals])
+            };
+            let send = |byte| send_rfcomm(0, SEC_HANDLE, 0x0040, 2, &[byte]);
+            let writable = || channel_ready(0, SEC_HANDLE, 0x0040, 2).is_some_and(|r| r.writable);
+            // The bytes that have gone out on the DLC.
+            let sent = || {
+                replenish(&fake, SEC_HANDLE);
+                let frames = fake.sent_acl_frames();
+                let ours = frames.iter().filter(|(_, f)| f.cid == 0x0051);
+                ours.filter_map(|(_, f)| crate::rfcomm::Frame::decode(&f.payload).ok())
+                    .filter(|(f, _)| f.dlci == 2 && f.frame_type == crate::rfcomm::FRAME_UIH)
+                    .flat_map(|(f, _)| f.info)
+                    .collect::<Vec<u8>>()
+            };
+            peer(crate::rfcomm::Frame::sabm(0, true));
+            peer(crate::rfcomm::Frame::sabm(2, true));
+            if send(1) != Ok(1) || sent() != [1] {
+                return Err("an open DLC should send");
+            }
+            peer(msc(0x8F));
+            if send(2) != Ok(1) || send(3) != Ok(1) || sent() != [1] || !writable() {
+                return Err("sends should wait for a peer that stopped the DLC");
+            }
+            peer(msc(0x8D));
+            if sent() != [1, 2, 3] || send(4) != Ok(1) || sent() != [1, 2, 3, 4] {
+                return Err("sends did not go on with the peer");
+            }
+            // What waits fills the send buffer.
+            peer(msc(0x8F));
+            let taken = (0..200).take_while(|_| send(5) == Ok(1)).count();
+            let each = TX_PACKET_OVERHEAD;
+            if taken == 200
+                || taken < narf_filesystem::bluetooth::RFCOMM_SOCKET_BUFFER / (2 * each)
+                || send(5) != Err(BtSendError::Busy)
+                || writable()
+            {
+                return Err("SO_SNDBUF did not bound what waits");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_rfcomm_send_follows_the_peer);
+
+    /// A DLC that its peer closed and opened again waits for `accept` once
+    /// the socket that had it has closed.
+    fn smoke_pump_reopened_dlc_is_accepted() -> TestResult {
+        run_fixture(|| {
+            let fake = Arc::new(ScriptedTransport::new());
+            classic_link(&fake)?;
+            encrypt_classic(&fake, SEC_HANDLE, 16);
+            let _ = listen_rfcomm(1, BT_SECURITY_LOW, 0);
+            peer_opens(&fake, 1, l2cap::PSM_RFCOMM, 0x0051);
+            let peer = |frame: crate::rfcomm::Frame| {
+                let frame = BFrame::new(0x0040, frame.encode());
+                fake.enqueue_acl(acl_packet(SEC_HANDLE, &frame));
+                let _ = pump_once(0);
+                replenish(&fake, SEC_HANDLE);
+            };
+            peer(crate::rfcomm::Frame::sabm(0, true));
+            peer(crate::rfcomm::Frame::sabm(2, true));
+            if take_pending_rfcomm(0, 1).map(|c| c.3) != Some(2) {
+                return Err("the DLC was not accepted");
+            }
+            peer(crate::rfcomm::Frame::disc(2, true));
+            let _ = close_rfcomm_dlc(0, SEC_HANDLE, 0x0040, 2);
+            peer(crate::rfcomm::Frame::sabm(2, true));
+            if take_pending_rfcomm(0, 1).map(|c| c.3) != Some(2) {
+                return Err("a DLC that opened again was never accepted");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_reopened_dlc_is_accepted);
+
+    /// A socket that closes while a step has the core closes its channel
+    /// when that is over, and one whose link ended keeps the ID from the
+    /// next link with that handle until it closes.
+    fn smoke_pump_closed_sockets_give_channels_back() -> TestResult {
+        run_fixture(|| {
+            let fake = Arc::new(ScriptedTransport::new());
+            classic_link(&fake)?;
+            encrypt_classic(&fake, SEC_HANDLE, 16);
+            let _ = register_psm(0, 0x1001, false);
+            // The peer opens a channel, and `accept` takes it: our CID.
+            let accept = |ident: u8, peer_cid: u16| {
+                peer_opens(&fake, ident, 0x1001, peer_cid);
+                let local = with_core(0, |core| {
+                    let conn = core.connection(SEC_HANDLE)?;
+                    let channel = conn.channels.iter().find(|c| c.peer_cid() == peer_cid)?;
+                    Some(channel.local_cid())
+                })
+                .flatten()?;
+                if !peer_configure_bredr(&fake, SEC_HANDLE, local, peer_cid, 672) {
+                    return None;
+                }
+                replenish(&fake, SEC_HANDLE);
+                take_pending_channel(0, 0x1001, false).map(|c| c.1)
+            };
+            let Some(first) = accept(1, 0x0051) else {
+                return Err("the first channel was not accepted");
+            };
+            let _ = with_core(0, |_| disconnect_channel(0, SEC_HANDLE, first));
+            let _ = pump_once(0);
+            if drain_channel_rx(0, SEC_HANDLE, first).is_some() {
+                return Err("a channel outlived its socket");
+            }
+
+            let Some(second) = accept(2, 0x0052) else {
+                return Err("the second channel was not accepted");
+            };
+            let named = || with_core(0, |core| core.ended.clone());
+            let [lo, hi] = SEC_HANDLE.to_le_bytes();
+            fake.enqueue_event(Event {
+                code: EventCode::DisconnectionComplete as u8,
+                params: alloc::vec![0x00, lo, hi, 0x13],
+            });
+            fake.enqueue_event(classic_connection_complete(SEC_HANDLE, SEC_PEER));
+            let _ = pump_once(0);
+            if named() != Some(alloc::vec![(SEC_HANDLE, second, 0)]) {
+                return Err("a socket's channel ended without a trace");
+            }
+            // Have the next link's IDs start where the socket's is.
+            let ids = with_core(0, |core| {
+                let conn_idx = core.connections.iter().position(|c| !c.le)?;
+                (0..3)
+                    .map(|_| core.alloc_cid(conn_idx))
+                    .collect::<Option<Vec<u16>>>()
+            });
+            if ids.flatten().is_none_or(|ids| ids.contains(&second)) {
+                return Err("the next link was given the ID of an open socket");
+            }
+            let _ = disconnect_channel(0, SEC_HANDLE, second);
+            if named() != Some(Vec::new()) {
+                return Err("a closed socket kept its ID");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "bluetooth/pump",
+        smoke_pump_closed_sockets_give_channels_back
+    );
+
+    /// A peer may open as many of a socket's channels as its backlog takes.
+    fn smoke_pump_socket_channels_have_no_count_limit() -> TestResult {
+        run_fixture(|| {
+            let fake = Arc::new(ScriptedTransport::new());
+            classic_link(&fake)?;
+            encrypt_classic(&fake, SEC_HANDLE, 16);
+            let _ = register_psm(0, 0x1001, false);
+            for ident in 1..=70u8 {
+                peer_opens(&fake, ident, 0x1001, 0x0100 + u16::from(ident));
+                if open_answers(&fake, ident) != [OPEN_OK] {
+                    return Err("a channel within the backlog was refused");
+                }
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "bluetooth/pump",
+        smoke_pump_socket_channels_have_no_count_limit
+    );
+
+    /// A link does not run out of channel IDs: those of ended channels are
+    /// used again, but never one that is open or that a socket still names.
+    fn smoke_pump_channel_ids_are_used_again() -> TestResult {
+        run_fixture(|| {
+            let fake = Arc::new(ScriptedTransport::new());
+            central_bring_up(fake.clone())?;
+            fake.enqueue_event(le_connection_complete(SMP888_HANDLE, SMP888_PEER6));
+            let _ = pump_once(0);
+            register_le_psm(0, 0x0080);
+            let signal = |cmd: l2cap::SignallingCommand| {
+                let mut payload = Vec::new();
+                cmd.encode(&mut payload);
+                let frame = BFrame::new(CID_LE_SIGNALLING, payload);
+                fake.enqueue_acl(acl_packet(SMP888_HANDLE, &frame));
+                let _ = pump_once(0);
+                replenish(&fake, SMP888_HANDLE);
+            };
+            // Open a channel from the peer's CID, and tell which ID it got.
+            let open = |peer_cid: u16| {
+                signal(l2cap::build_le_credit_based_connection_request(
+                    7, 0x0080, peer_cid, 1024, 256, 8,
+                ));
+                with_core(0, |core| {
+                    let conn = core.connection(SMP888_HANDLE)?;
+                    let channel = conn.channels.iter().find(|c| c.peer_cid() == peer_cid)?;
+                    Some(channel.local_cid())
+                })
+                .flatten()
+            };
+            let close = |cid, peer_cid| {
+                signal(l2cap::build_disconnection_request(8, cid, peer_cid));
+            };
+            let Some(held) = open(0x0041) else {
+                return Err("the first channel did not open");
+            };
+            if take_pending_channel(0, 0x0080, true).map(|c| c.1) != Some(held) {
+                return Err("the first channel was not claimed");
+            }
+            close(held, 0x0041);
+            let Some(kept) = open(0x0042) else {
+                return Err("the second channel did not open");
+            };
+            for _ in 0..100 {
+                match open(0x0043) {
+                    Some(cid) if cid != held && cid != kept => close(cid, 0x0043),
+                    Some(_) => return Err("a channel ID in use was used again"),
+                    None => return Err("the link ran out of channel IDs"),
+                }
+            }
+            let _ = disconnect_channel(0, SMP888_HANDLE, held);
+            for _ in 0..64 {
+                match open(0x0043) {
+                    Some(cid) if cid == held => return Ok(()),
+                    Some(cid) => close(cid, 0x0043),
+                    None => return Err("the link ran out of channel IDs"),
+                }
+            }
+            Err("the ID of a closed socket was never used again")
+        })
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_channel_ids_are_used_again);
 
     /// A peer that connects to us while a connect of our own is in flight
     /// is a peripheral-role link, and not that connect's outcome.

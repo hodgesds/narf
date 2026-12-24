@@ -26,7 +26,8 @@ use narf_filesystem::bluetooth::{
 };
 
 use super::{
-    BtRegisterStatus, Connection, OutboundKind, OutboundState, PumpCore, SmpSession, TX_QUEUE_LIMIT,
+    BtRegisterStatus, Connection, OutboundKind, OutboundState, PumpCore, SmpSession,
+    MAX_SERVICE_CHANNELS,
 };
 use crate::bond_store::FULL_KEY_SIZE;
 use crate::classic_security::{LinkKey, LK_AUTH_COMBINATION_P256};
@@ -48,9 +49,6 @@ const ENCRYPTED_AES_CCM: u8 = 0x02;
 /// HCI Unknown HCI Command: a controller without Read Encryption Key
 /// Size.
 const STATUS_UNKNOWN_COMMAND: u8 = 0x01;
-/// Most dynamic channels one BR/EDR link has open: as many as the LE CID
-/// range (0x0040..=0x007F) allows an LE link.
-const MAX_LINK_CHANNELS: usize = 64;
 
 /// The encryption of one link, as services see it.
 #[derive(Debug, Default)]
@@ -276,7 +274,6 @@ impl PumpCore {
             (BT_SECURITY_LOW, 0)
         };
         Some(BtLinkState {
-            tx_ready: conn.tx_queued < TX_QUEUE_LIMIT,
             sec_level,
             key_size,
         })
@@ -661,17 +658,21 @@ impl PumpCore {
         // A peer must not reuse the source CID of an open channel; no
         // classic result code this stack sends names that case.
         let channels = &self.connections[conn_idx].channels;
+        let services = channels
+            .iter()
+            .filter(|c| match c {
+                Channel::BrEdr(c) => !matches!(c.service, ChannelService::Generic { .. }),
+                Channel::Le(_) => false,
+            })
+            .count();
         if channels.iter().any(|c| c.peer_cid() == source_cid)
-            || channels.len() >= MAX_LINK_CHANNELS
+            || (listener.kind != ServerKind::Generic && services >= MAX_SERVICE_CHANNELS)
             || self.backlog_full(ServiceSpace::BrEdr, psm, &listener)
         {
             return refuse(l2cap::CONN_RESULT_REFUSED_NO_RESOURCES, out);
         }
-        // The BR/EDR allocator wraps and reuses CIDs without tracking the
-        // open set: refuse rather than aliasing an open channel.
-        let local_cid = match self.connections[conn_idx].cid_alloc.alloc_bredr() {
-            Some(cid) if self.connections[conn_idx].channel_pos(cid).is_none() => cid,
-            _ => return refuse(l2cap::CONN_RESULT_REFUSED_NO_RESOURCES, out),
+        let Some(local_cid) = self.alloc_cid(conn_idx) else {
+            return refuse(l2cap::CONN_RESULT_REFUSED_NO_RESOURCES, out);
         };
         let mut channel = BrEdrChannel::new(local_cid, source_cid, psm, listener.kind);
         channel.sec_level = listener.sec_level;

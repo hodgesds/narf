@@ -581,15 +581,7 @@ impl PumpCore {
     /// peer's inquiry data is used when known, the defaults Linux
     /// uses otherwise (R2, no clock offset).
     fn page_for_pair(&mut self, bd: [u8; 6]) -> Result<(), ClassicPairError> {
-        let (psrm, clock) = self
-            .classic
-            .peer(&bd)
-            .map_or((0x02, 0), |p| (p.page_scan_repetition_mode, p.clock_offset));
-        let page = classic::PageRequest {
-            bd_addr: bd,
-            page_scan_repetition_mode: psrm,
-            clock_offset: clock,
-        };
+        let page = self.page_request(bd);
         match self.classic.phase {
             ClassicPhase::Idle => self
                 .issue_page(page)

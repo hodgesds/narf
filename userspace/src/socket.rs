@@ -1111,11 +1111,6 @@ pub enum SockError {
     AfNoSupport,
     /// `ENETUNREACH` — no route to the destination.
     NetUnreach,
-    /// `EHOSTUNREACH` — SCO connect to an undiscovered peer
-    /// (Linux `sco_connect`: `hci_get_route` failure). NARF
-    /// never pages blind, so an unknown peer is a routing
-    /// failure, not a page attempt.
-    HostUnreach,
     /// `EBUSY` — a SCO link (or its setup) is already owned by
     /// another socket (Linux `sco_chan_add` on an owned conn).
     Busy,
@@ -1173,7 +1168,6 @@ impl SockError {
             Self::Access => errno::EACCES as i32,
             Self::AfNoSupport => errno::EAFNOSUPPORT as i32,
             Self::NetUnreach => errno::ENETUNREACH as i32,
-            Self::HostUnreach => errno::EHOSTUNREACH as i32,
             Self::Busy => errno::EBUSY as i32,
             Self::NoProtoOpt => errno::ENOPROTOOPT as i32,
             Self::TooManyRefs => errno::ETOOMANYREFS as i32,
@@ -2700,6 +2694,21 @@ impl SocketFile {
             // when a peer opens a socket-claimable channel or stages
             // data on one (issue #814).
             narf_filesystem::bluetooth::install_bt_channel_sink(Self::wake_bt_channel_event);
+            // `sock_init_data` and `rfcomm_sock_alloc`.
+            let (sndbuf, rcvbuf) = if protocol == BTPROTO_RFCOMM {
+                let both = narf_filesystem::bluetooth::RFCOMM_SOCKET_BUFFER;
+                (both, both)
+            } else {
+                (
+                    narf_filesystem::procfs::sys_net::wmem_default(),
+                    narf_filesystem::procfs::sys_net::rmem_default(),
+                )
+            };
+            {
+                let mut options = socket.options.lock();
+                options.sndbuf = sndbuf as u32;
+                options.rcvbuf = rcvbuf as u32;
+            }
             BLUETOOTH_SOCKETS.lock().push(Arc::downgrade(&socket));
         }
         if domain == AF_INET || domain == AF_INET6 {
@@ -6480,30 +6489,20 @@ impl SocketFile {
                         0
                     }
                 } else if let Some(ch) = channel {
-                    // A link that has gone is writable, so that the send
+                    let ready = narf_filesystem::bluetooth::bt_channel_ready(
+                        ch.dev,
+                        ch.handle,
+                        ch.local_cid,
+                        ch.dlci,
+                    );
+                    // A channel that has gone is writable, so that the send
                     // can say so.
-                    let mut bits = if narf_filesystem::bluetooth::bt_link_state(ch.dev, ch.handle)
-                        .is_none_or(|link| link.tx_ready)
-                    {
+                    let mut bits = if ready.is_none_or(|r| r.writable) {
                         narf_filesystem::POLL_OUT
                     } else {
                         0
                     };
-                    let staged = !rx.is_empty()
-                        || if self.protocol == BTPROTO_RFCOMM {
-                            narf_filesystem::bluetooth::bt_rfcomm_rx_pending(
-                                ch.dev,
-                                ch.handle,
-                                ch.local_cid,
-                                ch.dlci,
-                            )
-                        } else {
-                            narf_filesystem::bluetooth::bt_channel_rx_pending(
-                                ch.dev,
-                                ch.handle,
-                                ch.local_cid,
-                            )
-                        };
+                    let staged = !rx.is_empty() || ready.is_some_and(|r| r.readable);
                     if staged {
                         bits |= narf_filesystem::POLL_IN;
                     }
@@ -8034,6 +8033,7 @@ impl SocketFile {
                 *sec_level = parent_level;
             }
         }
+        child.bt_buffers_changed();
         // Reconcile the durable accept cell against the post-claim
         // pending state, so it clears once accept drains the last
         // pending channel.
@@ -8118,8 +8118,7 @@ impl SocketFile {
     /// ACL link and the channel-open exchange run; a later
     /// `connect()` on the same socket (or poll for writability)
     /// completes it into `channel`. A refused open is
-    /// ECONNREFUSED; a failed link is ENETUNREACH; an undiscovered
-    /// BR/EDR peer (no inquiry data to page with) is ENETUNREACH.
+    /// ECONNREFUSED; a failed link is ENETUNREACH.
     /// SOCK_STREAM only; an already-connected socket is EISCONN
     /// and a listening socket is EBADFD.
     fn bt_connect(self: &Arc<Self>, addr: &SockAddr) -> SocketOpResult {
@@ -8254,7 +8253,7 @@ impl SocketFile {
                 self.bt_connect_clear();
                 SocketOpResult::Err(SockError::ConnectionRefused)
             }
-            BtConnectStatus::Failed | BtConnectStatus::UnknownPeer => {
+            BtConnectStatus::Failed => {
                 self.bt_connect_clear();
                 SocketOpResult::Err(SockError::NetUnreach)
             }
@@ -8279,6 +8278,7 @@ impl SocketFile {
                 *connect = None;
             }
         }
+        self.bt_buffers_changed();
         SocketOpResult::Ok(0)
     }
 
@@ -8380,9 +8380,9 @@ impl SocketFile {
     }
 
     /// Recv on an accepted L2CAP/RFCOMM channel (issue #814).
-    /// Drains the pump into the local queue once that is empty — what
-    /// nobody reads stays in the pump, which holds the peer to a limit
-    /// — then returns one SDU (SEQPACKET/DGRAM) or a STREAM prefix — a partial STREAM
+    /// Takes the next frame from the pump once the local queue is empty
+    /// — what nobody reads stays in the pump, which holds the peer to a
+    /// limit — then returns one SDU (SEQPACKET/DGRAM) or a STREAM prefix — a partial STREAM
     /// read leaves the remainder staged at the front. MSG_PEEK does
     /// not consume. Empty → EAGAIN; no channel → ENOTCONN.
     fn bt_recv(self: &Arc<Self>, buf: &mut [u8], flags: u32) -> SocketOpResult {
@@ -8635,6 +8635,8 @@ impl SocketFile {
                         dev_class,
                     });
                 }
+                drop(state);
+                self.bt_buffers_changed();
                 SocketOpResult::Ok(0)
             }
             narf_filesystem::bluetooth::BtScoConnectResult::NoPump
@@ -8643,9 +8645,6 @@ impl SocketFile {
             }
             narf_filesystem::bluetooth::BtScoConnectResult::Busy => {
                 SocketOpResult::Err(SockError::WouldBlock)
-            }
-            narf_filesystem::bluetooth::BtScoConnectResult::UnknownPeer => {
-                SocketOpResult::Err(SockError::HostUnreach)
             }
             narf_filesystem::bluetooth::BtScoConnectResult::AlreadyConnected => {
                 SocketOpResult::Err(SockError::BadFdState)
@@ -8687,6 +8686,8 @@ impl SocketFile {
                         dev_class,
                     });
                 }
+                drop(state);
+                self.bt_buffers_changed();
                 SocketOpResult::Ok(0)
             }
             narf_filesystem::bluetooth::BtScoConnectResult::Pending
@@ -8697,10 +8698,6 @@ impl SocketFile {
             | narf_filesystem::bluetooth::BtScoConnectResult::Transport => {
                 self.bt_sco_clear_pending();
                 SocketOpResult::Err(SockError::NoDevice)
-            }
-            narf_filesystem::bluetooth::BtScoConnectResult::UnknownPeer => {
-                self.bt_sco_clear_pending();
-                SocketOpResult::Err(SockError::HostUnreach)
             }
             narf_filesystem::bluetooth::BtScoConnectResult::AlreadyConnected => {
                 self.bt_sco_clear_pending();
@@ -8811,7 +8808,7 @@ impl SocketFile {
         let Some(link) = *sco_link else {
             return SocketOpResult::Err(SockError::NotConnected);
         };
-        // Drain once the local queue is empty, as `bt_recv` does (the
+        // Take the next once the local queue is empty, as `bt_recv` does (the
         // drain does no transport I/O, so holding the state lock across
         // it is fine).
         if rx.is_empty() {
@@ -14569,6 +14566,32 @@ impl SocketFile {
             _ => return,
         };
         tx.set_sndbuf(sndbuf);
+    }
+
+    /// Hold the channel or SCO link of a connected Bluetooth socket to its
+    /// SO_SNDBUF and SO_RCVBUF.
+    pub(crate) fn bt_buffers_changed(&self) {
+        if self.domain != AF_BLUETOOTH {
+            return;
+        }
+        let (dev, handle, cid, dlci) = match &*self.state.lock() {
+            SocketState::BluetoothConn {
+                channel: Some(ch), ..
+            } => (ch.dev, ch.handle, ch.local_cid, ch.dlci),
+            SocketState::BluetoothConn {
+                sco_link: Some(link),
+                ..
+            } => (link.dev, link.handle, 0, 0),
+            _ => return,
+        };
+        let buffers = {
+            let options = self.options.lock();
+            narf_filesystem::bluetooth::BtBuffers {
+                snd: options.sndbuf as usize,
+                rcv: options.rcvbuf as usize,
+            }
+        };
+        narf_filesystem::bluetooth::bt_set_buffers(dev, handle, cid, dlci, buffers);
     }
 
     /// The ring a blocking read (`POLL_IN`) or write (`POLL_OUT`) of this

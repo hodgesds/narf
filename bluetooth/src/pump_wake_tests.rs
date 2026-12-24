@@ -97,6 +97,8 @@ fn smoke_pump_parks_until_completion_api_or_stop() -> TestResult {
         task_running: true,
         active: true,
         waker: None,
+        requests: Vec::new(),
+        missed: false,
     });
     let woken = Arc::new(Count(AtomicUsize::new(0)));
     let waker = Waker::from(woken.clone());
