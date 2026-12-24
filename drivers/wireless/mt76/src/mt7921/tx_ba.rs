@@ -213,7 +213,8 @@ impl Agreement {
         {
             return false;
         }
-        if frame[25] == 1 && frame.len() == 33 {
+        // An HE peer's answer ends with the ADDBA Extension element.
+        if frame[25] == 1 && frame.len() >= 33 {
             let parameters = u16::from_le_bytes([frame[29], frame[30]]);
             if parameters >> 2 & 15 != u16::from(self.tid) {
                 return false;
@@ -240,7 +241,7 @@ impl Agreement {
             return true;
         }
         if frame[25] == 2
-            && frame.len() == 30
+            && frame.len() >= 30
             && u16::from_le_bytes([frame[26], frame[27]]) == u16::from(self.tid) << 12
             && frame[28..30] != [0, 0]
         {

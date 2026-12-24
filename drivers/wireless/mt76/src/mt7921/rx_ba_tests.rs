@@ -1007,9 +1007,27 @@ fn no_session() -> Result<(), &'static str> {
         {
             return Err("unexpected aggregation did not send exactly one recipient DELBA (38)");
         }
+        // A BlockAckReq without a session is refused once per TID as well.
+        let before = session.backend.frames.len();
+        for _ in 0..2 {
+            session.backend.packets.push_back(bar(3, 9));
+        }
+        consume(&mut session, "BlockAckReq without a session")?;
+        run(session.service_keys()).map_err(|_| "BlockAckReq DELBA service")?;
+        let sent = &session.backend.frames[before..];
+        if sent.len() != 1 || sent[0].1.get(24..30) != Some(&[3, 2, 0, 0x30, 38, 0][..]) {
+            return Err("a BlockAckReq without a session was not refused once");
+        }
         // After the peer's DELBA retires the agreement, its subframes are
-        // still delivered.
-        establish(&mut session, 0, 20, 0)?;
+        // still delivered. The request may end with elements.
+        let mut extended = request_frame(0, 20, 32, 0);
+        extended.extend_from_slice(&[159, 1, 1]);
+        session.backend.packets.push_back(wrap(&extended, 6));
+        consume(&mut session, "extended ADDBA request")?;
+        run(session.service_keys()).map_err(|_| "extended ADDBA request service")?;
+        if !session.station.rx_ba.active(0) {
+            return Err("an ADDBA request with an extension element was ignored");
+        }
         session.backend.packets.push_back(delba(0));
         consume(&mut session, "peer DELBA fixture")?;
         run(session.service_keys()).map_err(|_| "peer DELBA retirement")?;
