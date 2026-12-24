@@ -4869,7 +4869,7 @@ fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
     // took the interrupt: the service loop follows the vector. Without one
     // (AHB lines, no MSI) it runs on any CPU.
     let d = dev.clone();
-    let service = async move { d.run().await };
+    let service = Box::pin(async move { d.run().await });
     match vector {
         Some(vector) => {
             narf_interrupts::irq_thread::spawn_irq_thread(vector, service);

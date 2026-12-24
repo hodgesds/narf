@@ -536,9 +536,9 @@ pub async fn attach_runtime<R: Fullmac + 'static>(
     let worker = device.clone();
     crate::brcmfmac::irq::spawn_service(
         wake.as_ref().map(|(signal, _)| signal.as_ref()),
-        async move {
+        Box::pin(async move {
             worker.receive_worker().await;
-        },
+        }),
     );
     Ok(device)
 }

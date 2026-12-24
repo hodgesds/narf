@@ -1735,42 +1735,46 @@ fn publish_with_mac(
         // NAPI-equivalent service: wait for a CE/firmware vector, a host TX
         // or power-save kick, or the bounded backstop; re-run at once while
         // a drain made progress (Linux `napi_schedule` when work remains).
-        super::irq::spawn_service(&signal.clone(), async move {
-            loop {
-                if worker.service_offchannel().await.is_err() {
-                    super::pci::scan_cleanup_failed(worker.radio.clone());
-                    break;
-                }
-                match worker.cleanup_worker_step().await {
-                    Ok(false) => {
-                        if worker.rejoin.swap(false, Ordering::AcqRel) {
-                            spawn_replay(worker.clone());
-                        }
-                    }
-                    Ok(true) => break,
-                    Err(_) => {
+        super::irq::spawn_service(
+            &signal.clone(),
+            Box::pin(async move {
+                loop {
+                    if worker.service_offchannel().await.is_err() {
                         super::pci::scan_cleanup_failed(worker.radio.clone());
                         break;
                     }
+                    match worker.cleanup_worker_step().await {
+                        Ok(false) => {
+                            if worker.rejoin.swap(false, Ordering::AcqRel) {
+                                spawn_replay(worker.clone());
+                            }
+                        }
+                        Ok(true) => break,
+                        Err(_) => {
+                            super::pci::scan_cleanup_failed(worker.radio.clone());
+                            break;
+                        }
+                    }
+                    let seen = signal.count();
+                    // One vector serves both netdevs: events this drain parks in
+                    // the P2P client slot are that netdev's worker's to deliver.
+                    p2p_client::kick_for(&worker.radio);
+                    p2p_go::kick_for(&worker.radio);
+                    worker.service_monitor().await;
+                    let progressed = worker.drain();
+                    let _ = worker.flush_management().await;
+                    let _ = worker.apply_power_save().await;
+                    if progressed {
+                        narf_scheduler::yield_now().await;
+                        continue;
+                    }
+                    let ms = super::irq::fallback_ms(delivered);
+                    let timer =
+                        narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(ms * 1_000_000));
+                    signal.wait(seen, core::pin::pin!(timer)).await;
                 }
-                let seen = signal.count();
-                // One vector serves both netdevs: events this drain parks in
-                // the P2P client slot are that netdev's worker's to deliver.
-                p2p_client::kick_for(&worker.radio);
-                p2p_go::kick_for(&worker.radio);
-                worker.service_monitor().await;
-                let progressed = worker.drain();
-                let _ = worker.flush_management().await;
-                let _ = worker.apply_power_save().await;
-                if progressed {
-                    narf_scheduler::yield_now().await;
-                    continue;
-                }
-                let ms = super::irq::fallback_ms(delivered);
-                let timer = narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(ms * 1_000_000));
-                signal.wait(seen, core::pin::pin!(timer)).await;
-            }
-        });
+            }),
+        );
         Ok(device)
     })
 }

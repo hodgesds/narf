@@ -777,9 +777,9 @@ fn spawn_pumps(
     tx_cons: Consumer<Frame, TX_RING_N>,
 ) {
     let d1 = device.clone();
-    let rx = async move {
+    let rx = alloc::boxed::Box::pin(async move {
         iwl_rx_pump(d1, rx_prod).await;
-    };
+    });
     // `iwl_pcie_irq_handler` and NAPI: on the CPU that takes the vector.
     match device.irq_vector {
         Some(vector) => {

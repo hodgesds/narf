@@ -192,7 +192,7 @@ impl Native {
         *device.ap_host.wake.signal.lock() = Some(signal.clone());
         *slot = Some(device.clone());
         drop(slot);
-        super::super::irq::spawn_service(&wake, serve(device.clone(), signal, delivered));
+        super::super::irq::spawn_service(&wake, Box::pin(serve(device.clone(), signal, delivered)));
         Ok(device)
     }
 

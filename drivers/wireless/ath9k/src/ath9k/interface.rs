@@ -1721,62 +1721,67 @@ pub(super) fn publish(radio: super::RetainedRadio) -> Result<Arc<Native>, Error>
     };
     *device.wake.lock() = signal.clone();
     let worker = device.clone();
-    super::irq::spawn_service(signal, async move {
-        loop {
-            // Snapshot before servicing so a vector raised mid-pass is seen.
-            let signal = match worker.radio.try_lock() {
-                Some(radio) => {
-                    let signal = radio.interrupt();
-                    *worker.wake.lock() = signal.clone();
-                    signal
+    super::irq::spawn_service(
+        signal,
+        Box::pin(async move {
+            loop {
+                // Snapshot before servicing so a vector raised mid-pass is seen.
+                let signal = match worker.radio.try_lock() {
+                    Some(radio) => {
+                        let signal = radio.interrupt();
+                        *worker.wake.lock() = signal.clone();
+                        signal
+                    }
+                    None => worker.wake.lock().clone(),
+                };
+                let seen = signal.as_ref().map(|s| s.count());
+                #[cfg(feature = "builtin")]
+                if let Some(transition) = worker.monitor_transition() {
+                    // Cold retune to the selected monitor channel; the
+                    // successor generation resumes capture from shared state.
+                    let _ = transition.await;
                 }
-                None => worker.wake.lock().clone(),
-            };
-            let seen = signal.as_ref().map(|s| s.count());
-            #[cfg(feature = "builtin")]
-            if let Some(transition) = worker.monitor_transition() {
-                // Cold retune to the selected monitor channel; the
-                // successor generation resumes capture from shared state.
-                let _ = transition.await;
-            }
-            if worker.service().is_none() {
-                // Another caller has the turn. Work on what it leaves after it.
-                worker.receive_free().await;
-                continue;
-            }
-            if worker.closed.load(Ordering::Acquire) || !worker.current() {
-                // One more pass already stopped and parked the radio.
-                while worker.service().is_none() {
+                if worker.service().is_none() {
+                    // Another caller has the turn. Work on what it leaves after it.
                     worker.receive_free().await;
+                    continue;
                 }
-                break;
-            }
-            // Sample after drain: it may have consumed a BT profile GPM
-            // or started a new period. Release the radio lock before await.
-            let coex_wait = worker.radio.try_lock().and_then(|r| r.coex_wait_us());
-            let wait_ns = coex_wait.map_or(HOUSEKEEPING_NS, |us| {
-                us.saturating_mul(1000).clamp(1000, HOUSEKEEPING_NS)
-            });
-            match (signal, seen) {
-                // Input is left. A wait would be over at once, so let the
-                // other tasks run.
-                (Some(signal), Some(seen)) if signal.count() != seen => {
-                    narf_scheduler::yield_now().await;
+                if worker.closed.load(Ordering::Acquire) || !worker.current() {
+                    // One more pass already stopped and parked the radio.
+                    while worker.service().is_none() {
+                        worker.receive_free().await;
+                    }
+                    break;
                 }
-                (Some(signal), Some(seen)) => {
-                    // MCI duty edges can precede the housekeeping tick.
-                    let tick = Box::pin(narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(
-                        wait_ns,
-                    )));
-                    signal.wait(seen, tick).await;
-                }
-                _ => {
-                    narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(wait_ns.min(1_000_000)))
+                // Sample after drain: it may have consumed a BT profile GPM
+                // or started a new period. Release the radio lock before await.
+                let coex_wait = worker.radio.try_lock().and_then(|r| r.coex_wait_us());
+                let wait_ns = coex_wait.map_or(HOUSEKEEPING_NS, |us| {
+                    us.saturating_mul(1000).clamp(1000, HOUSEKEEPING_NS)
+                });
+                match (signal, seen) {
+                    // Input is left. A wait would be over at once, so let the
+                    // other tasks run.
+                    (Some(signal), Some(seen)) if signal.count() != seen => {
+                        narf_scheduler::yield_now().await;
+                    }
+                    (Some(signal), Some(seen)) => {
+                        // MCI duty edges can precede the housekeeping tick.
+                        let tick = Box::pin(narf_time::sleep_cycles(
+                            narf_time::wall::ns_to_cycles(wait_ns),
+                        ));
+                        signal.wait(seen, tick).await;
+                    }
+                    _ => {
+                        narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(
+                            wait_ns.min(1_000_000),
+                        ))
                         .await;
+                    }
                 }
             }
-        }
-    });
+        }),
+    );
     Ok(device)
 }
 /// [`Activity`] of the published netdev: the original controller's
