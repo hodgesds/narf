@@ -9031,6 +9031,16 @@ fn signal_return_needs_work(uctx: &crate::user_task::UserTaskCtx) -> bool {
     uctx.sigpending.load(Ordering::Acquire) || uctx.signal_delivery_notified.load(Ordering::Acquire)
 }
 
+/// Whether `task` has a signal, stop or trap to take (`recalc_sigpending`). The
+/// hint that [`signal_return_needs_work`] tests starts out set, so for a task
+/// that has not been in user mode it says nothing.
+pub(crate) fn has_work_before_user_mode(task: u64, uctx: &crate::user_task::UserTaskCtx) -> bool {
+    uctx.signal_delivery_notified.load(Ordering::Acquire)
+        || signal_pending_private(task) & !signal_mask_of(task) != 0
+        || crate::jobctl::pending(task)
+        || crate::group_exec::condemned(task)
+}
+
 #[cfg(feature = "kernel-test")]
 pub(crate) fn __test_signal_return_needs_work(task: u64) -> Option<bool> {
     crate::task::with_task_ref(task, |t| signal_return_needs_work(&t.uctx))

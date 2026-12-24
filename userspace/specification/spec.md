@@ -1921,7 +1921,8 @@ keeps the thread stopped but not in a trap the tracer can use, until the group
 stop changes, which traps it again. A child that a thread of `PTRACE_SEIZE`
 creates while its tracer asked for the event (`PTRACE_O_TRACEFORK`, `VFORK`,
 `CLONE`) is seized too and traps with `PTRACE_EVENT_STOP` before it runs; with
-`PTRACE_ATTACH` it gets SIGSTOP instead. A signal that the tracer resumes a
+`PTRACE_ATTACH` it gets SIGSTOP instead. A new task takes whatever is pending for
+it before its first instruction in user mode (`interrupt_first_entry`). A signal that the tracer resumes a
 thread with which is blocked by then, or while SIGKILL is pending, goes back to
 the pending set it came from, with its siginfo. When the tracer exits, or
 detaches, the thread leaves its trap, takes part in a stop of its process, and is

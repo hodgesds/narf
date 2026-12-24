@@ -224,6 +224,7 @@ pub fn install_tlb_shootdown_bridge();
 #[cfg(target_arch = "x86_64")]
 pub fn install_resched_ipi(); // notification-only; no queue work in hard IRQ
 pub fn rcu_expedite_ipi();     // expedited-RCU request -> resched_current()
+pub fn interrupt_self() -> bool; // resched IPI/SGI to this CPU, pending on return; call with IRQs off
 
 /// `pages` 4 KiB pages from `va`. No address is special, 0 included; only a
 /// range of no pages sends nothing.

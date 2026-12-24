@@ -18081,6 +18081,17 @@ pub fn __test_stage_pending_exit_with_signal(
     }
 }
 
+/// The wait status that `parent` would reap the exited process `child` with.
+#[doc(hidden)]
+pub fn __test_pending_exit_status(parent: u64, child: u64) -> Option<i32> {
+    let g = PENDING_EXITS[pending_exit_shard(parent)].map.lock();
+    let exits = g.as_ref()?.get(&parent)?;
+    exits
+        .iter()
+        .find(|exit| exit.child_pid == child)
+        .map(|exit| exit.status)
+}
+
 /// Drop every staged pending-exit for `parent`. Teardown counterpart to
 /// `__test_stage_pending_exit` for tests whose asserted path (e.g. an ECHILD
 /// early-return) intentionally does NOT reap the entry it staged.
