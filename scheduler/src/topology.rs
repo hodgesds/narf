@@ -315,6 +315,7 @@ pub(crate) fn register_current_cpu(llc: Option<u64>) {
     // have completed: rebuild rather than extend.
     TOPOLOGY.set_nodes(|cpu| narf_acpi::cpu_node(cpu as u32));
     TOPOLOGY.set_node_distances(|from, to| u32::from(narf_acpi::node_distance(from, to)));
+    crate::core_sched::topology_changed();
     // Linux `init_amd_zen_common`: two hops are near enough on Zen.
     #[cfg(target_arch = "x86_64")]
     {

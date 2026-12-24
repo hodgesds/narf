@@ -386,6 +386,44 @@ fn smoke_timekeeping_suspend_injects_boottime() -> TestResult {
 }
 kernel_test_in!("time/hrtimer", smoke_timekeeping_suspend_injects_boottime);
 
+/// A panic while timekeeping is suspended: the clock goes on from where it
+/// stopped, on the panicking CPU only, so its waits end.
+fn smoke_panic_thaws_the_suspended_clock() -> TestResult {
+    narf_lib::sync::without_interrupts(|| {
+        let before = crate::suspended_cycles();
+        crate::timekeeping_suspend();
+        let frozen = crate::now_cycles();
+        // No CPU has this id.
+        narf_lib::panic_cpu::__test_set_panic_cpu(Some(narf_lib::percpu::MAX_CPUS));
+        let still = crate::now_cycles() == frozen;
+        narf_lib::panic_cpu::__test_set_panic_cpu(Some(narf_lib::percpu::current_cpu()));
+        let first = crate::now_cycles();
+        let deadline = crate::Deadline::after_us(10);
+        // Bounded by the counter itself, should the clock stand still.
+        let start = crate::raw_cycles();
+        let bound = crate::ns_to_cycles(1_000_000_000);
+        while !deadline.expired() && crate::raw_cycles().wrapping_sub(start) < bound {
+            core::hint::spin_loop();
+        }
+        let expired = deadline.expired();
+        narf_lib::panic_cpu::__test_set_panic_cpu(None);
+        // Drop the time asleep, as if the clock had never stopped.
+        let resumed = crate::timekeeping_resume();
+        crate::SUSPENDED_CYCLES.store(before, Ordering::Release);
+        if !still {
+            return TestResult::Fail("another CPU's panic moved the suspended clock");
+        }
+        if first < frozen || first - frozen > bound {
+            return TestResult::Fail("the clock did not go on from where it stopped");
+        }
+        if !expired || resumed != 0 {
+            return TestResult::Fail("a wait of the panicking CPU never ends");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!("time/hrtimer", smoke_panic_thaws_the_suspended_clock);
+
 /// `alarm_bases[]` by another name: [`hrtimer::next_alarm`] finds the first
 /// alarm timer of a clock on any of its bases, soft or hard, and only while it
 /// is queued. No earlier timer that is not an alarm counts, and

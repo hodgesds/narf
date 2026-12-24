@@ -128,6 +128,8 @@ pub const IFLA_XDP_DRV_PROG_ID: u16 = 5;
 pub const IFLA_XDP_SKB_PROG_ID: u16 = 6;
 pub const IFLA_XDP_HW_PROG_ID: u16 = 7;
 pub const IFLA_XDP_EXPECTED_FD: u16 = 8;
+/// `IFLA_EVENT`: the `IFLA_EVENT_*` a notification reports.
+pub const IFLA_EVENT: u16 = 44;
 pub const IF_OPER_UP: u8 = 6;
 pub const IF_OPER_DOWN: u8 = 2;
 
@@ -1052,16 +1054,18 @@ fn enumerate() -> (Vec<LinkInfo>, Vec<AddrInfo>) {
     enumerate_in(0)
 }
 
-/// Interface `iface`'s IPv4 addresses in list order, `lo`'s built-in
-/// 127.0.0.1/8 first — the `in_dev->ifa_list` the address handlers walk.
+/// The IPv4 address list used by both RTM_GETADDR and address changes.
+/// The initial loopback defaults to 127.0.0.1/8 before registration.
+/// Once registered, respect a primary changed or cleared by devinet_ioctl.
 fn ipv4_addrs_of(iface: &str) -> Vec<([u8; 4], u8)> {
-    let mut addrs: Vec<([u8; 4], u8)> = Vec::new();
+    let mut addrs: Vec<_> = crate::iface::get_addrs(iface)
+        .into_iter()
+        .map(|(addr, prefix)| (addr.0, prefix))
+        .collect();
     if iface == "lo" {
-        addrs.push(([127, 0, 0, 1], 8));
-    }
-    for (addr, prefix_len) in crate::iface::get_addrs(iface) {
-        if !addrs.contains(&(addr.0, prefix_len)) {
-            addrs.push((addr.0, prefix_len));
+        let primary = crate::iface::lookup(iface).map_or([127, 0, 0, 1], |lo| lo.ipv4);
+        if primary != [0; 4] && !addrs.iter().any(|(addr, _)| *addr == primary) {
+            addrs.insert(0, (primary, 8));
         }
     }
     addrs
@@ -1114,7 +1118,7 @@ fn enumerate_in(net_ns_id: u64) -> (Vec<LinkInfo>, Vec<AddrInfo>) {
 }
 
 /// The initial namespace's `lo`: ifindex 1, IFF_UP|IFF_LOOPBACK|IFF_RUNNING,
-/// ARPHRD_LOOPBACK, MTU 65536, address 127.0.0.1/8.
+/// ARPHRD_LOOPBACK, MTU 65536, initially 127.0.0.1/8.
 fn push_initial_loopback(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut Vec<AddrInfo>) {
     links.push(LinkInfo {
         ifindex: 1,
@@ -1133,12 +1137,14 @@ fn push_initial_loopback(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut 
         kind: None,
         qdisc: "noqueue",
     });
-    addrs.push(AddrInfo {
-        ifindex: 1,
-        prefix_len: 8,
-        addr: [127, 0, 0, 1],
-        label: alloc::string::String::from("lo"),
-    });
+    for (addr, prefix_len) in ipv4_addrs_of("lo") {
+        addrs.push(AddrInfo {
+            ifindex: 1,
+            prefix_len,
+            addr,
+            label: alloc::string::String::from("lo"),
+        });
+    }
 }
 
 /// Every device of `net_ns_id` except its `lo`, in registration order.
@@ -2484,7 +2490,8 @@ fn resolve_link(
 /// "Unknown device type" -EOPNOTSUPP; the kind's `newlink` creates the
 /// device (CAP_NET_ADMIN only: a delegated handle names an existing
 /// interface), which moves to `target` when the request names a namespace,
-/// then `rtnl_configure_link` applies the header's flags.
+/// then `rtnl_configure_link` applies the header's flags and `IFLA_MASTER`
+/// enslaves it.
 fn rtnl_newlink_create(
     request: &[u8],
     ops: Option<&'static link_ops::RtnlLinkOps>,
@@ -2498,13 +2505,14 @@ fn rtnl_newlink_create(
     if find_attr(request, 16, 12).is_some() || find_attr(request, 16, 14).is_some() {
         return Err(EOPNOTSUPP);
     }
-    // Creating a device already enslaved (`IFLA_MASTER` on the create
-    // request) is not wired; enslave it after creation instead.
-    if find_attr(request, 16, IFLA_MASTER)
-        .is_some_and(|raw| raw.get(..4).is_some_and(|v| v != [0, 0, 0, 0]))
-    {
-        return Err(EOPNOTSUPP);
-    }
+    const ERANGE: i32 = 34;
+    let master = match find_attr(request, 16, IFLA_MASTER) {
+        Some(raw) => {
+            let raw: [u8; 4] = raw.get(..4).ok_or(ERANGE)?.try_into().map_err(|_| ERANGE)?;
+            Some(u32::from_ne_bytes(raw))
+        }
+        None => None,
+    };
     let Some(ops) = ops else {
         *msg = Some("Unknown device type");
         return Err(EOPNOTSUPP);
@@ -2535,7 +2543,52 @@ fn rtnl_newlink_create(
         }
         return Err(e);
     }
+    if let Some(master) = master {
+        // One of the namespace that the device is in now.
+        let net_ns_id = target.map_or(authority.net_ns_id, |net| net.net_ns_id);
+        if let Err(e) = do_set_master(net_ns_id, &name, master) {
+            *msg = link_ops::take_extack();
+            if let Some(dellink) = ops.dellink {
+                let _ = dellink(&name);
+            }
+            return Err(e);
+        }
+    }
     Ok(name)
+}
+
+/// `do_set_master`: a device that has another master leaves it first
+/// (`ndo_del_slave`); then the new one takes it (`ndo_add_slave`). Index 0 is
+/// `nomaster`. -EINVAL for a master that does not exist, -EOPNOTSUPP for a
+/// device that takes no slaves, both after the old master let go.
+#[inline(never)]
+fn do_set_master(net_ns_id: u64, name: &str, master: u32) -> Result<(), i32> {
+    let _rtnl = crate::rtnl::rtnl_lock();
+    let dev = crate::iface::lookup(name).ok_or(ENODEV)?;
+    if let Some(upper) = crate::netdev_adj::netdev_master_upper_dev_get(dev.ifindex) {
+        if upper == master {
+            return Ok(());
+        }
+        if let Some(bond) = crate::bonding::bond_of_slave(name) {
+            crate::bonding::release_slave(&bond, name)?;
+        } else if let Some(bridge) = crate::bridge::bridge_of_port(name) {
+            crate::bridge::remove_port(&bridge, name)?;
+        } else {
+            return Err(EOPNOTSUPP);
+        }
+    }
+    if master == 0 {
+        return Ok(());
+    }
+    let upper = iface_name_for_index_in(net_ns_id, master).ok_or(EINVAL)?;
+    if crate::bonding::is_bond_master(&upper) {
+        crate::bonding::enslave(&upper, name)
+    } else if crate::bridge::is_bridge_master(&upper) {
+        crate::bridge::add_port(&upper, name)
+    } else {
+        link_ops::set_extack("master device is not a bond or bridge");
+        Err(EOPNOTSUPP)
+    }
 }
 
 /// `rtnl_configure_link` for a new device whose request has `IFF_UP`.
@@ -2866,43 +2919,15 @@ fn apply_mutation(
                 admin = crate::stack::kernel_admin(&iface_name).ok_or(ENODEV)?;
             }
             let device_ns = target_ns.unwrap_or(authority.net_ns_id);
-            // `IFLA_MASTER` (`rtnl_setlink` → `netdev_master_upper_dev_link`
-            // through the master's `ndo_add_slave`): enslave to a bond, or
-            // release with index 0 (`nomaster`). Before the flags, so one
-            // request can enslave a down slave and bring it up. A master
-            // that is not a bond is -EOPNOTSUPP, never a silent no-op.
+            // `IFLA_MASTER`: before the flags, so one request can enslave a
+            // down slave and bring it up.
             if let Some(raw) = find_attr(request, 16, IFLA_MASTER) {
                 if !authority.net_admin {
                     return Err(EPERM);
                 }
                 let master: [u8; 4] = raw.get(..4).ok_or(EINVAL)?.try_into().unwrap();
                 let master = u32::from_ne_bytes(master);
-                let current = crate::bonding::bond_of_slave(&iface_name)
-                    .or_else(|| crate::bridge::bridge_of_port(&iface_name));
-                if master == 0 {
-                    if let Some(bond) = crate::bonding::bond_of_slave(&iface_name) {
-                        crate::bonding::release_slave(&bond, &iface_name)?;
-                    } else if let Some(bridge) = crate::bridge::bridge_of_port(&iface_name) {
-                        crate::bridge::remove_port(&bridge, &iface_name)?;
-                    }
-                } else {
-                    let bond = iface_name_for_index_in(device_ns, master).ok_or(ENODEV)?;
-                    if current.as_deref() != Some(bond.as_str()) {
-                        let _ = link_ops::take_extack();
-                        if crate::bonding::is_bond_master(&bond) {
-                            crate::bonding::enslave(&bond, &iface_name).inspect_err(|_| {
-                                *msg = link_ops::take_extack();
-                            })?;
-                        } else if crate::bridge::is_bridge_master(&bond) {
-                            crate::bridge::add_port(&bond, &iface_name).inspect_err(|_| {
-                                *msg = link_ops::take_extack();
-                            })?;
-                        } else {
-                            *msg = Some("master device is not a bond or bridge");
-                            return Err(EOPNOTSUPP);
-                        }
-                    }
-                }
+                with_extack(msg, || do_set_master(device_ns, &iface_name, master))?;
             }
             let flags = u32::from_ne_bytes(request[24..28].try_into().map_err(|_| EINVAL)?);
             let change = u32::from_ne_bytes(request[28..32].try_into().map_err(|_| EINVAL)?);
@@ -3719,6 +3744,43 @@ pub fn rtmsg_ifinfo(net_ns_id: u64, name: &str, msg_type: u16) {
     if let Some((group_mask, message)) = link_message(net_ns_id, name, msg_type) {
         sink(net_ns_id, group_mask, &message);
     }
+}
+
+/// Linux `rtnetlink_event`: the `RTM_NEWLINK` for `event` on `dev`, a call to
+/// which goes with one of the notifier chain. Events outside its list send
+/// nothing; `IFLA_EVENT` says which one it was where it has a number of its
+/// own (`rtnl_get_event`).
+pub(crate) fn rtnetlink_event(event: u32, dev: &crate::iface::NetIfaceSnapshot) {
+    use crate::netdev_notifier as nn;
+    let ifla_event: u32 = match event {
+        nn::NETDEV_REBOOT => 1,
+        nn::NETDEV_FEAT_CHANGE => 2,
+        nn::NETDEV_BONDING_FAILOVER => 3,
+        nn::NETDEV_NOTIFY_PEERS => 4,
+        nn::NETDEV_RESEND_IGMP => 5,
+        nn::NETDEV_CHANGEINFODATA => 6,
+        nn::NETDEV_CHANGEMTU
+        | nn::NETDEV_CHANGEADDR
+        | nn::NETDEV_CHANGENAME
+        | nn::NETDEV_POST_TYPE_CHANGE
+        | nn::NETDEV_CHANGEUPPER
+        | nn::NETDEV_CHANGELOWERSTATE
+        | nn::NETDEV_CHANGE_TX_QUEUE_LEN => 0,
+        _ => return,
+    };
+    let Some(sink) = *ROUTE_EVENT_SINK.lock() else {
+        return;
+    };
+    let Some((group_mask, mut message)) = link_message(dev.net_ns_id, &dev.name, RTM_NEWLINK)
+    else {
+        return;
+    };
+    if ifla_event != 0 {
+        push_rtattr(&mut message, IFLA_EVENT, &ifla_event.to_ne_bytes());
+        let len = message.len() as u32;
+        message[0..4].copy_from_slice(&len.to_ne_bytes());
+    }
+    sink(dev.net_ns_id, group_mask, &message);
 }
 
 /// `RTNLGRP_IPV6_IFADDR` as a legacy group mask.

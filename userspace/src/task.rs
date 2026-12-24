@@ -511,6 +511,21 @@ pub fn task_ids() -> alloc::vec::Vec<u64> {
     ids
 }
 
+/// [`task_ids`] into the room that `ids` has, for a caller that holds a lock
+/// and must not allocate, in no order. `false` if there are more tasks than
+/// that.
+pub(crate) fn task_ids_into(ids: &mut Vec<u64>) -> bool {
+    ids.clear();
+    TASKS.iter().all(|shard| {
+        let tasks = shard.tasks.lock();
+        let fits = tasks.len() <= ids.capacity() - ids.len();
+        if fits {
+            ids.extend(tasks.keys().copied());
+        }
+        fits
+    })
+}
+
 pub fn task_get(tid: u64) -> Option<Arc<Task>> {
     task_registry_shard(tid).tasks.lock().get(&tid).cloned()
 }

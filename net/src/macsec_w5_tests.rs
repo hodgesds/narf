@@ -739,3 +739,99 @@ fn smoke_macsec_netns() -> TestResult {
     r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!("net/macsec", smoke_macsec_netns);
+
+/// A receive mode set while somebody else holds rtnl does not wait for it, as
+/// it may come from a poll pass that the holder waits for: the lower device
+/// gets it once rtnl is free.
+fn smoke_macsec_rx_mode_does_not_wait_for_rtnl() -> TestResult {
+    const GROUP: [u8; 6] = [0x33, 0x33, 0, 0, 0, 0x79];
+    let lower = Lower::new(0x5E5F, [2, 0x5e, 5, 0, 0, 0x5f], 0, 0);
+    let has_group = |ifindex: u32| {
+        let addrs = crate::iface::dev_hw_addrs(0, ifindex);
+        addrs.iter().any(|a| a.addr == GROUP)
+    };
+    let r = (|| {
+        crate::iface::set_link_state(&lower.name, true);
+        let d = newlink(&lower, LinkData::default()).map_err(|_| "newlink")?;
+        let r = (|| {
+            dev::dev_change_up(&d, true).map_err(|_| "macsec up")?;
+            let other = crate::rtnl::__lock_as_other_for_test().ok_or("rtnl is taken")?;
+            let set = crate::iface::dev_hw_addr_add(0, d.ifindex, GROUP, false);
+            let early = has_group(lower.ifindex());
+            drop(other);
+            if set.is_err() || !has_group(d.ifindex) {
+                return Err("the group address was refused while rtnl was taken");
+            }
+            if early {
+                return Err("the lower device was changed without rtnl");
+            }
+            if !crate::rx_mode::__run_for_test() || !has_group(lower.ifindex()) {
+                return Err("the lower device did not get the group address");
+            }
+            Ok(())
+        })();
+        dev::macsec_dellink(&d);
+        if r.is_ok() && has_group(lower.ifindex()) {
+            return Err("the lower device kept the group address");
+        }
+        r
+    })();
+    drop(lower);
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/macsec", smoke_macsec_rx_mode_does_not_wait_for_rtnl);
+
+/// A lower device in the middle of another change gets the MACsec device's
+/// receive mode later and keeps nothing after the MACsec device went down;
+/// the groups go down again when it comes up.
+fn smoke_macsec_busy_lower_gets_the_rx_mode_later() -> TestResult {
+    const GROUP: [u8; 6] = [0x33, 0x33, 0, 0, 0, 0x7b];
+    let lower = Lower::new(0x5E60, [2, 0x5e, 5, 0, 0, 0x60], 0, 0);
+    let index = lower.ifindex();
+    let has_group = || {
+        let addrs = crate::iface::dev_hw_addrs(0, index);
+        addrs.iter().any(|a| a.addr == GROUP)
+    };
+    let r = (|| {
+        crate::iface::set_link_state(&lower.name, true);
+        let d = newlink(&lower, LinkData::default()).map_err(|_| "newlink")?;
+        let driver = Arc::new(crate::rx_mode::BusyDriver::default());
+        crate::iface::set_device_control(&lower.name, driver.clone());
+        // The lower device refused once, and got the mode after that.
+        let passed_on =
+            || driver.0.load(Ordering::Relaxed) == 0 && crate::rx_mode::__run_for_test();
+        let r = (|| {
+            dev::dev_change_up(&d, true).map_err(|_| "macsec up")?;
+            driver.0.store(1, Ordering::Relaxed);
+            crate::iface::dev_hw_addr_add(0, d.ifindex, GROUP, false).map_err(|_| "join")?;
+            if !passed_on() || !has_group() {
+                return Err("a busy lower device did not get the group later");
+            }
+            driver.0.store(1, Ordering::Relaxed);
+            crate::iface::dev_hw_addr_del(0, d.ifindex, GROUP, false).map_err(|_| "leave")?;
+            if !passed_on() || has_group() {
+                return Err("a busy lower device kept the group");
+            }
+            crate::iface::dev_hw_addr_add(0, d.ifindex, GROUP, false).map_err(|_| "again")?;
+            if !passed_on() || !has_group() {
+                return Err("the lower device did not get the group again");
+            }
+            driver.0.store(2, Ordering::Relaxed);
+            dev::dev_change_up(&d, false).map_err(|_| "macsec down")?;
+            let left = crate::iface::dev_hw_addrs(0, index);
+            if has_group() || left.iter().any(|a| a.unicast) {
+                return Err("a busy lower device kept addresses of a closed device");
+            }
+            dev::dev_change_up(&d, true).map_err(|_| "macsec up again")?;
+            if !passed_on() || !has_group() {
+                return Err("the group did not go down with the open");
+            }
+            Ok(())
+        })();
+        dev::macsec_dellink(&d);
+        r
+    })();
+    drop(lower);
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/macsec", smoke_macsec_busy_lower_gets_the_rx_mode_later);

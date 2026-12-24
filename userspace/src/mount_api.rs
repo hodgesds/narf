@@ -2179,7 +2179,7 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
             current_fs_arc_at(&path).map(|fs| MountObject {
                 fs,
                 descendants: alloc::vec::Vec::new(),
-                flags: flags & !(mnt_flags::LOCKED | mnt_flags::LEFT_BEHIND),
+                flags: flags & !(mnt_flags::LOCKED | mnt_flags::LEFT_BEHIND | mnt_flags::PIVOTED),
                 devname: current_mount_devname_at(&path),
                 propagation: MountPropagation::default(),
             })

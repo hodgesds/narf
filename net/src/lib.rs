@@ -92,7 +92,6 @@ pub mod arp_cache;
 #[cfg(any(test, feature = "kernel-test"))]
 mod bench;
 pub mod bonding;
-pub mod bonding_sysfs;
 #[cfg(any(test, feature = "kernel-test"))]
 mod bonding_tests;
 pub mod bridge;
@@ -176,6 +175,7 @@ pub mod rps;
 pub mod rss;
 pub mod rtnl;
 pub mod rx_core;
+pub mod rx_mode;
 pub mod sock_tstamp;
 // The scaling harness reads the slab counters, so it follows the feature
 // that pulls `narf-memory` in rather than `cfg(test)`.
