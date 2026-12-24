@@ -2648,7 +2648,12 @@ fn smoke_fd_lookup_no_hook_returns_none() -> TestResult {
         task: 1,
         ino: 0,
     };
-    match dir.lookup("0") {
+    // The tests of the syscalls install one.
+    let prev = super::__test_fd_path_hook_snapshot();
+    super::__test_fd_path_hook_restore(0);
+    let found = dir.lookup("0");
+    super::__test_fd_path_hook_restore(prev);
+    match found {
         None => TestResult::Pass,
         Some(_) => TestResult::Fail("fd lookup without hook should return None"),
     }

@@ -1119,6 +1119,9 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   the same number (FAT, exFAT, minix, devpts, `/proc/<pid>`), and `dev` tells
   the layers of an overlay apart. An `ino` of 0 says that the filesystem
   cannot name its inodes. Landlock rules are kept by this key.
+- `write_count::WriteCount` is one open for writing or one run of a regular file
+  (`i_writecount`), by its `InodeKey` in a table that its `SuperActive` has. A file
+  that is run is refused to a writer, and the other way round (`TextFileBusy`).
 - `SuperActive::hold_inode` keeps an inode in use, and so its key from naming
   another, until the `InodeHold` is dropped. It does not keep the superblock
   active: the shutdown lets every held inode go before its final sync, as
@@ -2838,9 +2841,11 @@ because uaccess does no pointer masking, and the x86-only issues read
 from the CPU's CLIDR plus DT-only unified levels; geometry, `id` and sharing
 from the DT `next-level-cache` chain; and the `use_arch_info` fallback
 (no geometry, L1 private, other levels shared by all online CPUs) when that
-description is missing or incomplete. `cpu<N>/cpu_capacity` is
-`capacity-dmips-mhz` from the CPUs `cpu-map` references, scaled to 1024,
-else 1024. The global `cpufreq/` exists with no driver.
+description is missing or incomplete. `cpu<N>/cpu_capacity`, on both
+architectures, is the capacity that the scheduler uses
+(`narf_scheduler::cpu_capacity`), 1024 for the best CPU and for equal ones. On
+arm64 it is `capacity-dmips-mhz` from the CPUs `cpu-map` references, scaled to
+1024. The global `cpufreq/` exists with no driver.
 
 On x86, `/sys/devices/system/cpu/speculation_control` reports `protected`,
 `disabled`, `unsupported`, `failed`, `unconfigured`, or `mixed` from the online

@@ -72,7 +72,7 @@ pub(crate) fn openat_path(
             let denied = if flags & crate::fd::O_PATH as u64 != 0 {
                 Ok(0)
             } else {
-                may_reopen(task, &*ops, &source, flags)
+                may_reopen(task, &ops, &source, flags)
                     .and_then(|()| crate::landlock::detached_open(task, &*ops))
             };
             let denied = match denied {

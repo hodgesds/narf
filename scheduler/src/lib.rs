@@ -98,6 +98,7 @@ pub mod cache_aware;
 mod cache_tests;
 #[cfg(feature = "cgroup")]
 pub mod cgroup;
+pub mod cpu_capacity;
 pub mod cpu_lifecycle;
 pub mod cputime;
 #[cfg(feature = "kernel-test")]
@@ -856,6 +857,8 @@ fn node_under_reclaim_pressure() -> bool {
 /// workqueue pool exists yet (pre-boot). `exit_mm` (process exit) keeps the
 /// inline path.
 fn mmput_deferred(space: &Arc<AddressSpace>) {
+    // `exec_mmap` is done with the old files before the new program starts.
+    space.release_unused();
     let previous = DEFERRED_AS_TEARDOWNS.fetch_add(1, Ordering::AcqRel);
     if previous >= MAX_DEFERRED_AS_TEARDOWNS || node_under_reclaim_pressure() {
         DEFERRED_AS_TEARDOWNS.fetch_sub(1, Ordering::AcqRel);
@@ -1763,6 +1766,10 @@ pub(crate) struct WakeCell {
     /// `user_rt`, so the raw-waker path can place an RT wake without
     /// taking the home queue lock to find the slot's spec.
     rt_priority: core::sync::atomic::AtomicI8,
+    /// How big a CPU a deadline task needs
+    /// ([`DeadlineParams::needed_capacity`]), 0 for every other task. Written
+    /// with `rt_priority`, for the same reader.
+    dl_capacity: AtomicU32,
     /// Excludes executor dispatch/work stealing while another task is directly
     /// running this continuation. Protected by the home run-queue lock when it
     /// transitions false->true; cleared before control returns to the executor.
@@ -1946,6 +1953,19 @@ fn sync_wake_affine_wanted(source: usize, current: usize, wakee: &WakeCell) -> b
         && !isolation::is_isolated(current)
         && !isolation::is_isolated(source)
         && !wake_affine::current_wakes_wide(current, wakee)
+        && wakee_fits_cpu(current, wakee)
+}
+
+/// Linux `asym_fits_cpu`: on CPUs of unequal capacity, whether `cpu` is big
+/// enough for what `wakee` used of late. Any CPU is for a realtime task.
+#[inline]
+fn wakee_fits_cpu(cpu: usize, wakee: &WakeCell) -> bool {
+    if !topology::current().asym_capacity() || wakee.user_rt.load(Ordering::Acquire) {
+        return true;
+    }
+    let util = wakee.cputime.as_deref().map_or(0, TaskCputime::util_est);
+    let capacity = cpu_capacity::capacity_of(cpu, narf_time::now_cycles());
+    cpu_capacity::fits_capacity(util, capacity)
 }
 
 /// Linux `WF_SYNC` wake affinity for an exact sleeping partner: it moves to
@@ -2322,12 +2342,14 @@ pub(crate) fn activate_direct_task(
     Ok(previous)
 }
 
+/// For a new task without a user part. It starts with the load that every new
+/// task has, a kernel thread included (`sched_fork`, `wake_up_new_task`).
 fn new_wake_cell(id: TaskId, cpu: u32, direct_eligible: bool) -> Arc<WakeCell> {
     new_wake_cell_with_cputime(
         id,
         cpu,
         direct_eligible,
-        Arc::new(cputime::TaskCputime::new()),
+        Arc::new(cputime::TaskCputime::new_child()),
     )
 }
 
@@ -2355,6 +2377,7 @@ fn new_wake_cell_with_cputime(
         stackful: AtomicPtr::new(core::ptr::null_mut()),
         user_rt: AtomicBool::new(false),
         rt_priority: core::sync::atomic::AtomicI8::new(0),
+        dl_capacity: AtomicU32::new(0),
         idle_worker: AtomicBool::new(false),
         direct_eligible: AtomicBool::new(direct_eligible),
         direct_claimed: AtomicBool::new(false),
@@ -3226,18 +3249,19 @@ static ACTIVE_BALANCE: [ActiveBalance; narf_lib::percpu::MAX_CPUS] = [const {
 
 /// The tick's half of active balancing, on the CPU `cpu` it interrupted.
 ///
-/// Costs three loads of read-mostly flags on a machine with neither SMT, a core
-/// ranking nor a second last-level cache, and this CPU's own line otherwise,
-/// until a pass is due: once per balance interval, which is Linux's for an idle
-/// CPU at the multi-core level, one millisecond per CPU of the span while it
-/// finds an imbalance and twice that while it does not (`sd->min_interval`,
-/// `sd->max_interval`).
+/// Costs four loads of read-mostly flags on a machine with neither SMT, a core
+/// ranking, CPUs of unequal capacity nor a second last-level cache, and this
+/// CPU's own line otherwise, until a pass is due: once per balance interval,
+/// which is Linux's for an idle CPU at the multi-core level, one millisecond per
+/// CPU of the span while it finds an imbalance and twice that while it does not
+/// (`sd->min_interval`, `sd->max_interval`).
 /// A pass reads the task's affinity under a `try_lock` and other CPUs' halted
 /// flags and priorities; it takes no queue lock and sends no IPI.
 fn active_balance_from_tick(cpu: usize) {
     let topology = topology::current();
     let by_cache = cache_aware::active();
-    if !topology.asym_packing() && !topology.smt_active() && !by_cache {
+    let by_capacity = topology.asym_capacity();
+    if !topology.asym_packing() && !topology.smt_active() && !by_cache && !by_capacity {
         return;
     }
     let task = CURRENT_TASK[cpu].0.load(Ordering::Acquire);
@@ -3306,12 +3330,18 @@ fn active_balance_from_tick(cpu: usize) {
     } else {
         with_placement_view(|view| {
             let push = topology.active_balance_target(cpu, candidates, view);
-            if !by_cache || push.is_some_and(|push| push.immediate) {
+            if push.is_some_and(|push| push.immediate) {
                 return push;
             }
-            // `group_classify`: `group_llc_balance` comes after asym packing
-            // (`llc_balance`) and before `group_smt_balance`.
-            cache_aware::push_target(cpu, candidates, now, view).or(push)
+            let misfit = || misfit_push(cpu, candidates, now, view);
+            if !by_cache {
+                return push.or_else(misfit);
+            }
+            // `llc_balance`: asym packing and a task that is too big for its CPU
+            // come first. `group_classify`: `group_smt_balance` comes after.
+            misfit()
+                .or_else(|| cache_aware::push_target(cpu, candidates, now, view))
+                .or(push)
         })
     };
     let Some(push) = push else {
@@ -3332,6 +3362,27 @@ fn active_balance_from_tick(cpu: usize) {
     state.task.store(task, Ordering::Relaxed);
     state.push_cpu.store(push.dst as u32 + 1, Ordering::Release);
     NEED_RESCHED[cpu].store(true, Ordering::Release);
+}
+
+/// Where the task running alone on `cpu`, this CPU, goes when it needs a bigger
+/// one (Linux `check_misfit_status` in `nohz_balancer_kick`, and what the
+/// balance pass that it asks for then does).
+fn misfit_push(
+    cpu: usize,
+    candidates: CpuMask,
+    now: u64,
+    view: &topology::CpuView<'_>,
+) -> Option<ActivePush> {
+    let topology = topology::current();
+    if !topology.asym_capacity() {
+        return None;
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let util = stackful::current_fair_util()?;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let util = 0;
+    let capacity_of = |cpu: usize| cpu_capacity::capacity_of(cpu, now);
+    topology.misfit_target(cpu, util, candidates, &capacity_of, view)
 }
 
 /// Whether a push is pending on `cpu` for its running task `current`: the
@@ -5676,6 +5727,8 @@ pub fn last_level_caches_differ() -> bool {
 struct ExecLoad {
     load: u64,
     util: u64,
+    /// What it needs of a CPU, where they are of unequal capacity.
+    util_est: u64,
 }
 
 /// Linux `select_task_rq`: [`fork_balance::find_dst_cpu`] from the CPU `from`,
@@ -5696,8 +5749,15 @@ fn select_balanced_cpu(
     };
     let here = narf_lib::percpu::current_cpu();
     let now = narf_time::now_cycles();
+    let topology = topology::current();
+    let capacity_of = |cpu: usize| cpu_capacity::capacity_of(cpu, now);
+    let capacities = topology.asym_capacity().then(|| fork_balance::Capacities {
+        // A child has used nothing yet (`init_entity_runnable_average`).
+        util: exec.map_or(0, |own| own.util_est),
+        capacity_of: &capacity_of,
+    });
     let cpu = fork_balance::find_dst_cpu(&fork_balance::Request {
-        topology: topology::current(),
+        topology,
         domain: isolation::balanced(schedulable_cpu_bits(CpuSet::ALL)),
         allowed: allowed.mask(),
         cpu: from,
@@ -5708,6 +5768,7 @@ fn select_balanced_cpu(
         footprint,
         size_bias_pct: tunables::llc_size_bias_pct(),
         run_queue: &|cpu| balance_run_queue(cpu, here, exec, now),
+        capacities,
     });
     if eligible.contains(cpu) {
         return Some(CpuId(cpu as u32));
@@ -5738,7 +5799,15 @@ pub fn sched_exec(node: Option<u32>) -> bool {
     };
     let here = narf_lib::percpu::current_cpu();
     let first = CpuId(here as u32);
-    let exec = Some(ExecLoad { load, util });
+    let util_est = match topology::current().asym_capacity() {
+        true => stackful::current_fair_util().unwrap_or(0),
+        false => 0,
+    };
+    let exec = Some(ExecLoad {
+        load,
+        util,
+        util_est,
+    });
     // Nothing is known yet about the memory of the new program.
     match select_balanced_cpu(here, affinity.allowed, first, node, None, exec) {
         Some(target) if target != first => stackful::migrate_current(target.0),
@@ -8847,8 +8916,10 @@ unsafe fn wake_by_ref_impl(data: *const (), urgent_task: Option<u64>) -> bool {
         // A provider dequeued this exact exclusive waiter, and the waker is
         // expected to sleep soon (Linux `WF_SYNC`). A wakee of this CPU stays,
         // and one of another CPU comes here if the wake is affine.
+        // One that is too big for this CPU is not kept for the waker's sake.
         let local = if home as usize == narf_lib::percpu::current_cpu() {
-            Some(home)
+            // SAFETY: the caller's live Waker pins `ptr` through this call.
+            wakee_fits_cpu(home as usize, unsafe { &*ptr }).then_some(home)
         } else if prev_awake {
             None
         } else {
@@ -8944,10 +9015,21 @@ pub fn wake_preempt_task(waker: Waker, expected_task: u64) {
 /// runnable and dispatchable (not throttled), affinity-permitted, its
 /// published scheduling still current, a user task only under user-task
 /// SMP, and never an admitted reservation (pinned to its admission CPU).
+/// A deadline task leaves only a CPU that is too small for it
+/// ([`wake_deadline_task`]).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn wakee_migratable(slot: &TaskSlot, dest: CpuId) -> bool {
+    let by_class = match slot.spec.class {
+        SchedClass::Realtime => true,
+        SchedClass::Deadline => {
+            let home = slot.awake.cpu.load(Ordering::Acquire) as usize;
+            let needed = slot.awake.dl_capacity.load(Ordering::Acquire);
+            !topology::current().fits_deadline_task(home, needed)
+        }
+        _ => false,
+    };
     direct_handoff_slot_eligible(slot, dest)
-        || (slot.spec.class == SchedClass::Realtime
+        || (by_class
             && slot.rt_reservation.is_none()
             && user_policy::up_to_date(slot)
             && slot.spec.affinity.allowed.contains(dest)
@@ -9088,6 +9170,9 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
             // again (`stackful::try_direct_handoff`).
             .is_some_and(|slot| slot.0.load(Ordering::SeqCst) == task)
     {
+        return;
+    }
+    if topology::current().asym_capacity() && wake_by_capacity(cell, home, task, notified) {
         return;
     }
     let h = home as usize;
@@ -9270,6 +9355,152 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     }
 }
 
+/// [`wake_place_and_kick`] on CPUs of unequal capacity, for a wakee that should
+/// not stay at `home`: Linux `select_idle_sibling` with `asym_fits_cpu` and
+/// `select_idle_capacity`. An idle `home` is no place for a task that is too big
+/// for it, and a task that leaves a busy `home` goes to an idle CPU that it
+/// fits. Returns whether the wake is dealt with. When it is not, `home` suits
+/// the task, or no other CPU is better, and the placement for equal CPUs goes
+/// on.
+///
+/// The core decides this for the policies that leave the placement to it
+/// ([`policy::uses_core_placement`]): `select_task_rq` does not learn how big
+/// the task is.
+#[inline(never)]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn wake_by_capacity(cell: *const WakeCell, home: u32, task: u64, notified: Option<u32>) -> bool {
+    let h = home as usize;
+    // The conditions under which the placement for equal CPUs moves nothing.
+    if task == TaskId::NONE.raw()
+        || !STEAL_ENABLED.load(Ordering::Acquire)
+        || h >= CPU_HALTED.len()
+        || isolation::is_isolated(h)
+        || !narf_arch::current::asm::interrupts_enabled()
+    {
+        return false;
+    }
+    // SAFETY: a wake with a task has a cell, which the caller of
+    // `wake_place_and_kick` pins for that call.
+    let wakee = unsafe { &*cell };
+    let topology = topology::current();
+    if wakee.user_rt.load(Ordering::Acquire) {
+        // `rt_task_fits_capacity`: a realtime task runs on any CPU.
+        let needed = wakee.dl_capacity.load(Ordering::Acquire);
+        return !topology.fits_deadline_task(h, needed)
+            && wake_deadline_task(wakee, home, needed, notified);
+    }
+    // A policy with a placement of its own is asked for it, as on equal CPUs.
+    // One that cannot be looked at now is taken for such.
+    if policy::try_with_scheduler(CpuId(home), policy::uses_core_placement) != Some(true) {
+        return false;
+    }
+    let Some(util) = wakee.cputime.as_deref().map(TaskCputime::util_est) else {
+        return false;
+    };
+    let me = narf_lib::percpu::current_cpu();
+    let now = narf_time::now_cycles();
+    let capacity_of = |cpu: usize| cpu_capacity::capacity_of(cpu, now);
+    let not_rescheduling = h != me && cpu_not_rescheduling(h, now);
+    // Idle but for this wake, which is staged there already.
+    let home_idle = CPU_HALTED[h].load(Ordering::SeqCst)
+        || (!not_rescheduling
+            && CURRENT_TASK[h].0.load(Ordering::Acquire) == TaskId::NONE.raw()
+            && WAKE_PRESSURE[h].load(Ordering::Acquire) < 2);
+    // `asym_fits_cpu`.
+    let home_fits = cpu_capacity::fits_capacity(util, capacity_of(h))
+        && (!topology.smt_active() || topology.is_core_idle(h, &cpu_sibling_idle));
+    if home_fits && (home_idle || h == me) {
+        return false;
+    }
+    let allowed = task_affinity(TaskId(task));
+    let usable = |cpu: usize| {
+        cpu_schedulable(cpu)
+            && !isolation::is_isolated(cpu)
+            && allowed.is_none_or(|set| set.contains(CpuId(cpu as u32)))
+    };
+    let idle = |cpu: usize| {
+        if cpu == h {
+            home_idle
+        } else if cpu == me {
+            waker_cpu_idle(me)
+        } else {
+            cpu_available_idle(cpu)
+        }
+    };
+    let target = topology.select_idle_capacity(
+        h,
+        &cpu_capacity::CapacityScan {
+            util,
+            usable: &usable,
+            idle: &idle,
+            sibling_idle: &cpu_sibling_idle,
+            capacity_of: &capacity_of,
+        },
+    );
+    let Some(target) = target.filter(|&target| target != h) else {
+        return false;
+    };
+    if !move_wakee(wakee, home, target as u32) {
+        // As in `wake_place_and_kick` when the move cannot be made from here.
+        notify_wake_cpu_once(home, notified);
+        if not_rescheduling {
+            notify_wake_cpu_once(target as u32, notified);
+            note_wake_placement(WakePlacement::PullKick);
+        }
+    }
+    true
+}
+
+/// [`try_migrate_wakee_to`], counted.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn move_wakee(wakee: &WakeCell, home: u32, target: u32) -> bool {
+    let moved = try_migrate_wakee_to(home, target, wakee);
+    if moved {
+        note_wake_placement(WakePlacement::Moved);
+        let me = narf_lib::percpu::current_cpu() as u32;
+        schedstat::note_ttwu_move(home, target, target == me);
+    }
+    moved
+}
+
+/// Linux `select_task_rq_dl` with `dl_task_fits_capacity`: a deadline task that
+/// needs more than its CPU `home` has goes to a CPU that is big enough and runs
+/// no deadline task, and preempts what runs there. Always deals with the wake.
+///
+/// When every CPU that it may use runs a deadline task, it stays. Linux would
+/// then take the CPU whose task has the latest deadline (`cpudl_maximum`), if
+/// this one's is earlier.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn wake_deadline_task(wakee: &WakeCell, home: u32, needed: u32, notified: Option<u32>) -> bool {
+    let me = narf_lib::percpu::current_cpu();
+    let allowed = task_affinity(TaskId(wakee.task)).map_or(CpuMask::FULL, |set| set.mask());
+    let free: CpuMask = allowed
+        .iter()
+        .filter(|&cpu| {
+            cpu_schedulable(cpu)
+                && !isolation::is_isolated(cpu)
+                && priority_outranks(
+                    SchedClass::Deadline,
+                    Priority::NORMAL,
+                    current_priority(cpu),
+                )
+        })
+        .collect();
+    let idle = |cpu: usize| match cpu == me {
+        true => waker_cpu_idle(me),
+        false => cpu_available_idle(cpu),
+    };
+    let target = topology::current().deadline_target(home as usize, needed, &free, &idle);
+    let target = target.filter(|&target| target != home as usize);
+    match target {
+        Some(target) if move_wakee(wakee, home, target as u32) => {
+            user_policy::note_rt_wake(wakee, target as u32);
+        }
+        _ => notify_wake_cpu_once(home, notified),
+    }
+    true
+}
+
 /// Whether the waking CPU `cpu` is idle in Linux's `available_idle_cpu` sense:
 /// its executor runs no task (the wake comes from executor-context timer,
 /// deferred-IRQ or maintenance work), no other runnable task or staged wake is
@@ -9393,7 +9624,8 @@ fn update_idle_scan(topology: &topology::SchedTopology, cpu: usize, now: u64) {
             let accounted = times.total().saturating_sub(times.steal);
             let idle = times.idle.saturating_add(times.iowait);
             let (util, capacity) = if compared {
-                (pelt::QUEUES[cpu].averages(now).1, topology::CAPACITY_SCALE)
+                let util = pelt::QUEUES[cpu].averages(now).1;
+                (util, cpu_capacity::capacity_of(cpu, now))
             } else {
                 (0, 0)
             };
@@ -9418,17 +9650,36 @@ fn update_idle_scan(topology: &topology::SchedTopology, cpu: usize, now: u64) {
 /// idle thread of a busy core, and under asym packing the most preferred
 /// idle core ([`topology::SchedTopology::idle_pull_target`], Linux
 /// `should_we_balance`). Without SMT or a ranking, the nearest
-/// higher-numbered one ([`idle_balance_kick_target`]).
+/// higher-numbered one ([`idle_balance_kick_target`]). Of CPUs of unequal
+/// capacity, one that is not smaller than `victim` if there is one, so that the
+/// task does not have to move again when it needs what it had.
 fn idle_puller_target(
     victim: usize,
     candidates: CpuMask,
     ready: impl Fn(usize) -> bool,
 ) -> Option<u32> {
     let topology = topology::current();
+    if topology.asym_capacity() {
+        let big_enough = topology.no_smaller(&candidates, victim);
+        if big_enough != candidates {
+            return equal_puller_target(victim, big_enough, &ready)
+                .or_else(|| equal_puller_target(victim, candidates, &ready));
+        }
+    }
+    equal_puller_target(victim, candidates, &ready)
+}
+
+/// [`idle_puller_target`] whatever the capacity of the CPUs.
+fn equal_puller_target(
+    victim: usize,
+    candidates: CpuMask,
+    ready: &dyn Fn(usize) -> bool,
+) -> Option<u32> {
+    let topology = topology::current();
     if !topology.smt_active() && !topology.asym_packing() {
         return idle_balance_kick_target(victim, candidates, ready);
     }
-    with_placement_view(|view| topology.idle_pull_target(victim, candidates, &ready, view))
+    with_placement_view(|view| topology.idle_pull_target(victim, candidates, ready, view))
         .map(|cpu| cpu as u32)
 }
 
@@ -13243,6 +13494,7 @@ fn block_on_inner<F: Future>(mut fut: F, allow_halt: bool) -> F::Output {
         stackful: AtomicPtr::new(core::ptr::null_mut()),
         user_rt: AtomicBool::new(false),
         rt_priority: core::sync::atomic::AtomicI8::new(0),
+        dl_capacity: AtomicU32::new(0),
         idle_worker: AtomicBool::new(false),
         direct_eligible: AtomicBool::new(false),
         direct_claimed: AtomicBool::new(false),

@@ -41,9 +41,11 @@
 //! everywhere the **size** of its last-level cache, which the CPUs of one
 //! machine need not have in common.
 //!
-//! And one number per CPU: its **core priority** (Linux
+//! And two numbers per CPU: its **core priority** (Linux
 //! `sched_core_priority`, `arch_asym_cpu_priority`), which the cpufreq
-//! driver sets from the platform's preferred-core ranking.
+//! driver sets from the platform's preferred-core ranking, and its
+//! **capacity** (Linux `cpu_scale`), of which [`crate::cpu_capacity`] tells
+//! what it is for.
 //!
 //! Placement reads them the way Linux's fair class does:
 //!
@@ -116,6 +118,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, 
 use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 
 use crate::affinity::CpuId;
+use crate::cpu_capacity::CpuCapacities;
 
 /// The number of CPUs a topology mask can name (`narf_lib`'s `MAX_CPUS`).
 /// Masks never hold CPUs at or above this bound.
@@ -177,7 +180,7 @@ const RECLAIM_DISTANCE: u32 = 30;
 const NOT_MEASURED: u32 = u32::MAX;
 
 /// Linux `SCHED_CAPACITY_SCALE`.
-pub(crate) const CAPACITY_SCALE: u64 = 1024;
+const CAPACITY_SCALE: u64 = 1024;
 
 /// Linux `sd->imbalance_pct` of an LLC domain (`sd_init`, `SD_SHARE_LLC`).
 const LLC_IMBALANCE_PCT: u64 = 117;
@@ -307,6 +310,8 @@ pub struct SchedTopology {
     /// The size of each CPU's last-level cache in bytes (`get_cpu_cacheinfo_llc`
     /// as that CPU reports it); zero when it is unknown.
     llc_bytes: [AtomicU64; MAX_CPUS],
+    /// Linux `cpu_scale`, see [`crate::cpu_capacity`].
+    pub(crate) capacities: CpuCapacities,
     /// Indexed by the lowest CPU of the LLC.
     shared: [LlcShared; MAX_CPUS],
     /// Linux `sched_smt_present`: some core has more than one thread.
@@ -372,6 +377,7 @@ pub(crate) fn register_current_cpu(llc: Option<u64>) {
             TOPOLOGY.reclaim_distance.store(32, Ordering::Release);
         }
     }
+    TOPOLOGY.rebuild_capacity_domains();
 }
 
 /// Record one identity and link the CPUs that share it. Concurrent
@@ -430,6 +436,7 @@ impl SchedTopology {
             cluster_id: [const { AtomicU64::new(UNKNOWN) }; MAX_CPUS],
             cluster: [const { AtomicCpuMask::new() }; MAX_CPUS],
             llc_bytes: [const { AtomicU64::new(0) }; MAX_CPUS],
+            capacities: CpuCapacities::new(),
             shared: [const {
                 LlcShared {
                     has_idle_cores: AtomicBool::new(false),
@@ -773,14 +780,20 @@ impl SchedTopology {
         }
     }
 
+    /// Every CPU that ever registered.
+    #[inline]
+    pub(crate) fn registered_cpus(&self) -> CpuMask {
+        self.registered.load(Ordering::Relaxed)
+    }
+
     /// The CPU ids worth scanning when no span narrows a search: every CPU
     /// that registered, plus every id below `cpu_id_bound` (Linux
     /// `nr_cpu_ids`: each id the firmware reported or that was ever marked
     /// online). Walking the complement of a span over all `MAX_CPUS` ids
     /// instead would cost a closure call per absent CPU on a wake.
     #[inline]
-    fn present_ids(&self) -> CpuMask {
-        self.registered.load(Ordering::Relaxed) | CpuMask::first_n(narf_lib::smp::cpu_id_bound())
+    pub(crate) fn present_ids(&self) -> CpuMask {
+        self.registered_cpus() | CpuMask::first_n(narf_lib::smp::cpu_id_bound())
     }
 
     /// Linux `sched_smt_active()`.
@@ -841,7 +854,7 @@ impl SchedTopology {
 
     /// The scan bound of `cpu`'s LLC, [`NOT_MEASURED`] without one.
     #[inline]
-    fn nr_idle_scan(&self, cpu: usize) -> u32 {
+    pub(crate) fn nr_idle_scan(&self, cpu: usize) -> u32 {
         self.llc_shared(cpu).map_or(NOT_MEASURED, |shared| {
             shared.nr_idle_scan.load(Ordering::Relaxed)
         })
@@ -1392,6 +1405,7 @@ impl SchedTopology {
         for priority in &self.priority {
             priority.store(0, Ordering::SeqCst);
         }
+        self.capacities.reset();
         for shared in &self.shared {
             shared.has_idle_cores.store(false, Ordering::SeqCst);
             shared.nr_idle_scan.store(NOT_MEASURED, Ordering::SeqCst);

@@ -533,3 +533,16 @@ fn smoke_ssbd_follows_the_running_task() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("scheduler/speculation", smoke_ssbd_follows_the_running_task);
+
+/// `init_entity_runnable_average`: a kernel task is new like any other one, and
+/// counts as a heavy task until it is known better. It used to count as nothing.
+fn smoke_cputime_kernel_task_starts_heavy() -> TestResult {
+    let id = crate::alloc_task_id();
+    let cell = crate::new_wake_cell(id, 0, false);
+    let load = cell.cputime.as_deref().map(TaskCputime::contribution);
+    match load {
+        Some((1024, _)) => TestResult::Pass,
+        _ => TestResult::Fail("a new kernel task does not have the load of a new task"),
+    }
+}
+kernel_test_in!("scheduler/cputime", smoke_cputime_kernel_task_starts_heavy);

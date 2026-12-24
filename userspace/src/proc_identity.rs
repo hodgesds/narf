@@ -167,6 +167,8 @@ pub(crate) fn inherit(parent: u64, child: u64) {
     drop(retired);
 }
 
+/// An exiting thread runs no program any more, so its file may be written to. The
+/// last one of a process comes here before the parent is told.
 pub(crate) fn clear(tid: u64) {
     // Unlike an update, cleanup must not create a missing owner.
     let retired = read_owner(tid, |owner| core::mem::take(&mut *owner.state.lock()));
