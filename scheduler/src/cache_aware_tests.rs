@@ -299,6 +299,7 @@ fn smoke_cache_aware_never_queues_beside_idle_cpus() -> TestResult {
         usage: (Usage::default(), Usage::default()),
         idle: Cell::new(Some(CpuMask::from_u64(idle))),
         left_to: Cell::new(CpuMask::EMPTY),
+        left_cookie: Cell::new(0),
     };
     let any = |cpus: CpuMask| cpus;
     let held = AtomicU64::new(0);

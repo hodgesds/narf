@@ -1996,7 +1996,10 @@ fn wakee_fits_cpu(cpu: usize, wakee: &WakeCell) -> bool {
 }
 
 /// [`SchedTopology::select_idle_capacity`] from `start` on, for `wakee`, which
-/// uses `util`.
+/// uses `util`. A CPU whose core runs another cookie than the wakee's is not
+/// idle for it. Linux asks that (`sched_cpu_cookie_match`) only on equal CPUs,
+/// in `__select_idle_cpu`, and here the wakee would wait on a CPU that is forced
+/// idle.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn select_idle_by_capacity(
     start: usize,
@@ -2006,6 +2009,8 @@ fn select_idle_by_capacity(
 ) -> Option<usize> {
     let now = narf_time::now_cycles();
     let allowed = task_affinity(TaskId(wakee.task));
+    let cookie = wakee.core_cookie.load(Ordering::Relaxed);
+    let idle = |cpu: usize| idle(cpu) && core_sched::accepts(cpu).admits(cookie);
     let usable = |cpu: usize| {
         cpu_schedulable(cpu)
             && !isolation::is_isolated(cpu)
@@ -2016,7 +2021,7 @@ fn select_idle_by_capacity(
         &cpu_capacity::CapacityScan {
             util,
             usable: &usable,
-            idle,
+            idle: &idle,
             sibling_idle: &cpu_sibling_idle,
             capacity_of: &|cpu| cpu_capacity::capacity_of(cpu, now),
         },
@@ -3560,7 +3565,8 @@ fn take_active_push(cpu: usize, task: Option<u64>) -> Option<(u64, usize)> {
 /// an idle core, so two sources that chose it do not both land there. The
 /// task passes what an idle thief's steal requires of it, except the
 /// cache-hot test, which a running task always fails and Linux's active
-/// balance skips (`LBF_ACTIVE_LB`).
+/// balance skips (`LBF_ACTIVE_LB`). An idle core takes a task of any cookie
+/// (`sched_core_cookie_match`).
 fn active_push_allowed(
     slot: &TaskSlot,
     dst: usize,
@@ -4802,6 +4808,27 @@ fn idle_pull_mask(cpu: usize) -> CpuMask {
     staged_pull_mask(cpu) | ready_pull_mask(cpu)
 }
 
+/// Add to `mask` the CPUs that may pull `slot`: those of its hard affinity, if
+/// it is runnable and may leave its CPU. While there are cookies, only the idle
+/// ones whose core lets them run it, for a kick of another one finds nothing to
+/// take.
+fn add_pullers(mask: &mut CpuMask, slot: &TaskSlot, user_smp: bool) {
+    if !slot.awake.executor_runnable() || (slot.awake.mm.is_user() && !user_smp) {
+        return;
+    }
+    let allowed = slot.spec.affinity.allowed.mask();
+    if !core_sched::enabled() {
+        *mask |= allowed;
+        return;
+    }
+    let idle = allowed
+        .and_not(mask)
+        .iter()
+        .filter(|&cpu| cpu_halted_and_schedulable(cpu))
+        .collect();
+    *mask |= core_sched::accepting(idle, slot.awake.core_cookie.load(Ordering::Relaxed));
+}
+
 /// The ready-queue half of [`idle_pull_mask`]: the hard affinity masks of the
 /// runnable tasks among the first [`STAGED_STEAL_SCAN`] of `READY[cpu]`,
 /// with the same user-task rule as [`staged_pull_mask`]. `try_lock`: from the
@@ -4814,9 +4841,7 @@ fn ready_pull_mask(cpu: usize) -> CpuMask {
     if let Some(ready) = READY.get(cpu).and_then(|ready| ready.try_lock()) {
         if let Some(queue) = ready.as_ref() {
             for slot in queue.iter().take(STAGED_STEAL_SCAN) {
-                if slot.awake.executor_runnable() && (user_smp || !slot.awake.mm.is_user()) {
-                    mask |= slot.spec.affinity.allowed.mask();
-                }
+                add_pullers(&mut mask, slot, user_smp);
             }
         }
     }
@@ -4861,11 +4886,7 @@ fn staged_kick_backoff(state: u64, staged: u32) -> (u64, bool) {
 fn staged_pull_mask(cpu: usize) -> CpuMask {
     let user_smp = user_task_smp_enabled();
     let mut mask = CpuMask::EMPTY;
-    let mut consider = |slot: &TaskSlot| {
-        if slot.awake.executor_runnable() && (user_smp || !slot.awake.mm.is_user()) {
-            mask |= slot.spec.affinity.allowed.mask();
-        }
-    };
+    let mut consider = |slot: &TaskSlot| add_pullers(&mut mask, slot, user_smp);
     if let Some(inbox) = WAKE_INBOX[cpu].try_lock() {
         for (slot, _) in inbox.iter().take(STAGED_STEAL_SCAN) {
             consider(slot);
@@ -6573,9 +6594,7 @@ fn core_refused(cpu: usize, slot: TaskSlot, core_cookie: u64) -> Option<u64> {
         return Some(core_cookie);
     }
     if pullable {
-        kick_idle_puller_if(cpu, allowed.without(cpu), |target| {
-            core_sched::accepts(target).admits(cookie)
-        });
+        kick_idle_puller(cpu, allowed.without(cpu), cookie);
     }
     None
 }
@@ -7013,7 +7032,8 @@ fn masked_wake_pulled(cpu: usize, cell: &WakeCell) -> bool {
         return false;
     }
     let allowed = task_affinity(TaskId(cell.task)).map_or(CpuMask::FULL, |set| set.mask());
-    if !kick_idle_puller(cpu, allowed.without(cpu)) {
+    let cookie = cell.core_cookie.load(Ordering::Relaxed);
+    if !kick_idle_puller(cpu, allowed.without(cpu), cookie) {
         return false;
     }
     WAKE_PENDING[cpu].store(true, Ordering::SeqCst);
@@ -7496,7 +7516,8 @@ fn deadline_enqueue_target(cpu: usize, slot: &mut TaskSlot) -> Option<usize> {
 }
 
 /// [`topology::SchedTopology::deadline_target`] among the CPUs of `allowed` that
-/// run no deadline task now.
+/// run no deadline task now. The task's cookie has no say, as in Linux
+/// (`find_later_rq`): a deadline task takes the core from every other class.
 fn find_deadline_cpu(home: usize, allowed: CpuMask, needed: u32) -> Option<usize> {
     let me = narf_lib::percpu::current_cpu();
     let free: CpuMask = allowed
@@ -7659,6 +7680,7 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
         policy::CpuState::Active | policy::CpuState::Idle
     );
     let allowed = pullers_for(cpu, &slot);
+    let cookie = slot.awake.core_cookie.load(Ordering::Relaxed);
     let pullable = user_task_smp_enabled() || !slot.awake.mm.is_user();
     if cpu != me && cpu < narf_lib::percpu::MAX_CPUS && target_drains {
         // A target that is awake but not rescheduling drains its inbox only
@@ -7671,7 +7693,7 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
         wake_list_push(cpu, slot, reason);
         if pullable
             && cpu_not_rescheduling(cpu, narf_time::now_cycles())
-            && kick_idle_puller(cpu, allowed.without(cpu))
+            && kick_idle_puller(cpu, allowed.without(cpu), cookie)
         {
             resched_remote(cpu as u32);
             return;
@@ -7712,7 +7734,7 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
         && pullable
         && victim_has_stealable_surplus(cpu_running_task(CpuId(cpu as u32)), qlen)
     {
-        let _ = kick_idle_puller(cpu, allowed.without(cpu));
+        let _ = kick_idle_puller(cpu, allowed.without(cpu), cookie);
     }
 }
 
@@ -9982,14 +10004,10 @@ fn equal_puller_target(
 /// would wait for it. IPI a halted, schedulable, allowed CPU whose last kick
 /// has been consumed ([`idle_puller_target`]), so its steal pass pulls the
 /// task (Linux `nohz_balancer_kick` → `kick_ilb`, issued here by the enqueuer
-/// because the victim's own tick may never come). Returns whether a CPU was
-/// kicked.
-fn kick_idle_puller(victim: usize, allowed: CpuMask) -> bool {
-    kick_idle_puller_if(victim, allowed, |_| true)
-}
-
-/// [`kick_idle_puller`] among the CPUs that `fits` accepts.
-fn kick_idle_puller_if(victim: usize, allowed: CpuMask, fits: impl Fn(usize) -> bool) -> bool {
+/// because the victim's own tick may never come). `cookie` is the task's: a CPU
+/// whose core runs another one would not take it (`can_migrate_task`). Returns
+/// whether a CPU was kicked.
+fn kick_idle_puller(victim: usize, allowed: CpuMask, cookie: u64) -> bool {
     if !STEAL_ENABLED.load(Ordering::Acquire)
         || victim >= narf_lib::percpu::MAX_CPUS
         || isolation::is_isolated(victim)
@@ -10000,7 +10018,7 @@ fn kick_idle_puller_if(victim: usize, allowed: CpuMask, fits: impl Fn(usize) -> 
     let ready = |target: usize| {
         cpu_halted_and_schedulable(target)
             && !NEED_RESCHED[target].load(Ordering::Relaxed)
-            && fits(target)
+            && core_sched::accepts(target).admits(cookie)
     };
     match idle_puller_target(victim, candidates, ready) {
         Some(target) => {

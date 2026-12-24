@@ -746,6 +746,7 @@ mod tests {
                 size_bias_pct: 0,
                 fits,
                 run_queue: &|_| RunQueue::default(),
+                capacities: None,
             })
         };
         if place(&|cpu| cpu == 6) != 6 {

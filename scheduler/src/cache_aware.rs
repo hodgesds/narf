@@ -639,6 +639,8 @@ pub(crate) struct Pull {
     idle: Cell<Option<CpuMask>>,
     /// Those of them that may run the task that was refused.
     left_to: Cell<CpuMask>,
+    /// That task's `core_sched` cookie.
+    left_cookie: Cell<u64>,
 }
 
 impl Pull {
@@ -657,6 +659,7 @@ impl Pull {
             usage: Usage::of_both(topology::current(), src, dst, now)?,
             idle: Cell::new(None),
             left_to: Cell::new(CpuMask::EMPTY),
+            left_cookie: Cell::new(0),
         })
     }
 
@@ -672,11 +675,21 @@ impl Pull {
     pub(crate) fn refuses(&self, slot: &crate::TaskSlot) -> bool {
         !matches!(slot.spec.class, SchedClass::Realtime | SchedClass::Deadline)
             && self.verdict(slot) == Verdict::Forbid
-            && self.holds(
-                slot.spec.affinity.allowed.mask(),
-                |cpus| self.big_enough(cpus, slot),
-                &slot.awake.cache_held,
-            )
+            && self.keeps(slot)
+    }
+
+    /// [`Self::holds`] for `slot`, and what [`Self::hand_over`] needs of it.
+    fn keeps(&self, slot: &crate::TaskSlot) -> bool {
+        let kept = self.holds(
+            slot.spec.affinity.allowed.mask(),
+            |cpus| self.big_enough(cpus, slot),
+            &slot.awake.cache_held,
+        );
+        if kept {
+            let cookie = slot.awake.core_cookie.load(Ordering::Relaxed);
+            self.left_cookie.set(cookie);
+        }
+        kept
     }
 
     /// Whether a task that should stay with its cache may be kept there now: an
@@ -756,7 +769,7 @@ impl Pull {
     pub(crate) fn hand_over(&self) {
         let there = self.left_to.get();
         if !there.is_empty() {
-            crate::kick_idle_puller(self.src, there);
+            crate::kick_idle_puller(self.src, there, self.left_cookie.get());
         }
     }
 }
