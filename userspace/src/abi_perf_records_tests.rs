@@ -601,3 +601,167 @@ kernel_test_in!(
     "syscall_abi/perf_records",
     smoke_abi_perf_breakpoint_hits_of_a_thread
 );
+
+/// `perf_callchain_deferred_output`: an event of the task gets the frames under
+/// their cookie, and so does one of its CPU that is among `pmu_sb_events`.
+fn smoke_abi_perf_deferred_callchain_record() -> TestResult {
+    use narf_linux_perf_uapi::{PERF_ATTR_FLAG_DEFER_OUTPUT, PERF_RECORD_CALLCHAIN_DEFERRED};
+    const COOKIE: u64 = 0x5_0000_0001;
+    with_setup(|| {
+        let cpu = narf_lib::percpu::current_cpu() as i32;
+        let own = open_fd(&dummy(PERF_ATTR_FLAG_DEFER_OUTPUT), 0, -1, -1)?;
+        let own_ring = map(own)?;
+        let wide_attr = dummy(PERF_ATTR_FLAG_DEFER_OUTPUT | PERF_ATTR_FLAG_NAMESPACES);
+        let heard = PerfEventAttr {
+            flags: PERF_ATTR_FLAG_DEFER_OUTPUT | PERF_ATTR_FLAG_KSYMBOL,
+            ..wide_attr
+        };
+        let wide = open_fd(&heard, -1, cpu, -1)?;
+        let wide_ring = map(wide)?;
+        // attr.namespaces is not one of the bits of is_sb_event.
+        let deaf = open_fd(&wide_attr, -1, cpu, -1)?;
+        let deaf_ring = map(deaf)?;
+        crate::perf_event::deferred::tell_for_test(COOKIE, &[0x40_1000, 0x40_2000]);
+        let record = |ring: &MmapBacking| {
+            let words = [8, 16, 24, 32].map(|at| word(ring, 1, at));
+            (header(ring, 0), words, head(ring))
+        };
+        let expected = (
+            (
+                PERF_RECORD_CALLCHAIN_DEFERRED,
+                narf_linux_perf_uapi::PERF_RECORD_MISC_USER,
+                40,
+            ),
+            [COOKIE, 2, 0x40_1000, 0x40_2000],
+            40,
+        );
+        let found = (record(&own_ring), record(&wide_ring), head(&deaf_ring));
+        drop((own_ring, wide_ring, deaf_ring));
+        for fd in [own, wide, deaf] {
+            close(fd);
+        }
+        if found.0 != expected {
+            return Err("a task's event did not get its deferred call chain");
+        }
+        if (found.1, found.2) != (expected, 0) {
+            return Err("a deferred call chain went to the wrong events of the CPU");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf_records",
+    smoke_abi_perf_deferred_callchain_record
+);
+
+/// `perf_event_text_poke_output`: the address, both lengths and both texts,
+/// filled up to a whole word.
+fn smoke_abi_perf_text_poke_record() -> TestResult {
+    use narf_linux_perf_uapi::{
+        PERF_ATTR_FLAG_TEXT_POKE, PERF_RECORD_MISC_KERNEL, PERF_RECORD_TEXT_POKE,
+    };
+    const ADDR: u64 = 0xffff_ffff_8000_1000;
+    with_setup(|| {
+        let fd = open_fd(&dummy(PERF_ATTR_FLAG_TEXT_POKE), 0, -1, -1)?;
+        let ring = map(fd)?;
+        let other = open_fd(&dummy(0), 0, -1, -1)?;
+        let other_ring = map(other)?;
+        crate::perf_event::text_poke_for_test(ADDR, &[1, 2, 3, 4], &[5, 6, 7, 8]);
+        let found = (
+            header(&ring, 0),
+            [8, 16, 24].map(|at| word(&ring, 1, at)),
+            head(&ring),
+        );
+        let unasked = head(&other_ring);
+        drop((ring, other_ring));
+        close(fd);
+        close(other);
+        let expected = (
+            (PERF_RECORD_TEXT_POKE, PERF_RECORD_MISC_KERNEL, 32),
+            [ADDR, 0x0403_0201_0004_0004, 0x0807_0605],
+            32,
+        );
+        if found != expected || unasked != 0 {
+            return Err("PERF_RECORD_TEXT_POKE is not laid out as Linux's");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf_records", smoke_abi_perf_text_poke_record);
+
+/// `perf_try_init_event` looks at the registers once the PMU has the event: a
+/// tracepoint that does not exist is `EINVAL` first, and the bits count whether
+/// they are sampled or not.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_perf_extended_registers_come_last() -> TestResult {
+    use narf_linux_perf_uapi::{PERF_SAMPLE_BRANCH_ANY, PERF_SAMPLE_BRANCH_STACK};
+    const XMM0: u64 = 1 << 32;
+    /// No tracepoint has this id.
+    const MISSING: u64 = 0xffff;
+    with_setup(|| {
+        let extended = PerfEventAttr {
+            sample_regs_intr: XMM0,
+            ..dummy(0)
+        };
+        let missing = PerfEventAttr {
+            sample_regs_intr: XMM0,
+            ..attr_of(narf_linux_perf_uapi::PERF_TYPE_TRACEPOINT, MISSING, 0)
+        };
+        let branches = PerfEventAttr {
+            sample_type: PERF_SAMPLE_BRANCH_STACK,
+            branch_sample_type: PERF_SAMPLE_BRANCH_ANY,
+            ..missing
+        };
+        for (attr, errno) in [
+            (&extended, crate::errno::EOPNOTSUPP),
+            (&missing, crate::errno::EINVAL),
+            (&branches, crate::errno::EOPNOTSUPP),
+        ] {
+            if open(attr, 0, -1, -1) != Some(-errno) {
+                return Err("extended registers were refused in another order than Linux's");
+            }
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "syscall_abi/perf_records",
+    smoke_abi_perf_extended_registers_come_last
+);
+
+/// `find_get_context`: a target that has given up its events is `ESRCH`, also
+/// for an event that does not fit its group.
+fn smoke_abi_perf_exited_target_comes_first() -> TestResult {
+    use narf_linux_perf_uapi::PERF_ATTR_FLAG_USE_CLOCKID;
+    const CLOCK_MONOTONIC: i32 = 1;
+    with_setup(|| {
+        let leader = open_fd(&dummy(0), 0, -1, -1)?;
+        let other_clock = PerfEventAttr {
+            clockid: CLOCK_MONOTONIC,
+            ..dummy(PERF_ATTR_FLAG_USE_CLOCKID)
+        };
+        if open(&other_clock, 0, -1, leader as i32) != Some(-crate::errno::EINVAL) {
+            close(leader);
+            return Err("a group took an event with another clock");
+        }
+        let exited = |on: bool| {
+            crate::task::with_task_ref(FAKE_TASK, |task| {
+                task.perf_exited
+                    .store(on, core::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let marked = exited(true);
+        let result = open(&other_clock, 0, -1, leader as i32);
+        let _ = exited(false);
+        close(leader);
+        if marked.is_some() && result != Some(-crate::errno::ESRCH) {
+            return Err("a target that has exited was not ESRCH");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf_records",
+    smoke_abi_perf_exited_target_comes_first
+);

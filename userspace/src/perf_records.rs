@@ -3,20 +3,22 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The side-band records that are not about a sample: which files are mapped
-//! where, which task runs, in which namespaces it is, and which BPF programs
-//! there are.
+//! where, which task runs, in which namespaces it is, which BPF programs there
+//! are, what changes in the kernel's text, and the call chains that come after
+//! their samples.
 //!
 //! # Linux references (GPL-2.0-or-later)
 //!
 //! - `kernel/events/core.c`: `perf_event_pid`, `perf_event_mmap_output`,
 //!   `perf_event_switch_output`, `perf_event_namespaces_output`,
-//!   `perf_event_ksymbol_output`, `perf_event_bpf_output`
+//!   `perf_event_ksymbol_output`, `perf_event_bpf_output`,
+//!   `perf_event_text_poke_output`, `perf_callchain_deferred_output`
 //! - `kernel/fork.c`, `kernel/nsproxy.c`: when a task's namespaces are told
 //! - `lib/buildid.c`: `parse_build_id`, `get_build_id_64`
 //! - `mm/mprotect.c`: `mprotect_fixup`
 
 use super::{
-    claim_pending_sample, context, current_task_id, perf_hook_idle, perf_task_identity,
+    claim_pending_sample, context, current_task_id, deferred, perf_hook_idle, perf_task_identity,
     queue_sample_drain, record_event_loss, PerfEventFile, RecordIdentity, SampleIdTrailer,
     ACTIVE_PERF_EVENTS, PERF_EVENT_REGISTRY, SAMPLE_CPU_SLOTS,
 };
@@ -31,11 +33,13 @@ use narf_linux_perf_uapi::{
     PerfEventAttr, PERF_ATTR_FLAG_BPF_EVENT, PERF_ATTR_FLAG_BUILD_ID,
     PERF_ATTR_FLAG_CONTEXT_SWITCH, PERF_ATTR_FLAG_KSYMBOL, PERF_ATTR_FLAG_MMAP,
     PERF_ATTR_FLAG_MMAP2, PERF_ATTR_FLAG_MMAP_DATA, PERF_ATTR_FLAG_NAMESPACES,
-    PERF_BPF_EVENT_PROG_LOAD, PERF_BPF_EVENT_PROG_UNLOAD, PERF_RECORD_BPF_EVENT,
-    PERF_RECORD_KSYMBOL, PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER, PERF_RECORD_KSYMBOL_TYPE_BPF,
+    PERF_ATTR_FLAG_TEXT_POKE, PERF_BPF_EVENT_PROG_LOAD, PERF_BPF_EVENT_PROG_UNLOAD,
+    PERF_RECORD_BPF_EVENT, PERF_RECORD_CALLCHAIN_DEFERRED, PERF_RECORD_KSYMBOL,
+    PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER, PERF_RECORD_KSYMBOL_TYPE_BPF, PERF_RECORD_MISC_KERNEL,
     PERF_RECORD_MISC_MMAP_BUILD_ID, PERF_RECORD_MISC_MMAP_DATA, PERF_RECORD_MISC_SWITCH_OUT,
     PERF_RECORD_MISC_SWITCH_OUT_PREEMPT, PERF_RECORD_MISC_USER, PERF_RECORD_MMAP,
     PERF_RECORD_MMAP2, PERF_RECORD_NAMESPACES, PERF_RECORD_SWITCH, PERF_RECORD_SWITCH_CPU_WIDE,
+    PERF_RECORD_TEXT_POKE,
 };
 
 const PROT_READ: u32 = 1;
@@ -918,6 +922,95 @@ pub(super) fn flush_bpf_notes() {
     if !BPF_NOTES.lock().is_empty() {
         let _ = output_bpf_notes();
     }
+}
+
+// ── call chains that come later ──────────────────────────────────
+
+/// `perf_unwind_deferred_callback`: the user's `frames` that samples of the
+/// running task `task` with `cookie` refer to.
+pub(super) fn on_deferred_callchain(task: u64, cookie: u64, frames: &[u64]) {
+    let cpu = narf_lib::percpu::current_cpu();
+    let events = side_band_events(task, cpu, deferred::wants_output);
+    if events.is_empty() {
+        return;
+    }
+    let mut body = Vec::with_capacity(16 + 8 * frames.len());
+    body.extend_from_slice(&cookie.to_ne_bytes());
+    body.extend_from_slice(&(frames.len() as u64).to_ne_bytes());
+    for frame in frames {
+        body.extend_from_slice(&frame.to_ne_bytes());
+    }
+    for event in events {
+        // `pmu_sb_events` has a CPU's event only if it is one of side-band
+        // records of another kind (`is_sb_event`).
+        let of_task = event.target_task() != u64::MAX && !event.is_cgroup_event();
+        if of_task || deferred::is_side_band(&event.attr) {
+            let _ = event.side_band(
+                PERF_RECORD_CALLCHAIN_DEFERRED,
+                PERF_RECORD_MISC_USER,
+                &body,
+                event.identity_of(task),
+                cpu,
+            );
+        }
+    }
+}
+
+// ── kernel text ──────────────────────────────────────────────────
+
+/// Registered events with `attr.text_poke` (`nr_text_poke_events`).
+static TEXT_POKE_EVENTS: AtomicUsize = AtomicUsize::new(0);
+
+/// An event with `attr.text_poke` is there from now on, or (`opened` is false)
+/// no longer.
+pub(super) fn count_text_poke_event(opened: bool) {
+    if opened {
+        narf_tracing::install_text_poke_observer(on_text_poke);
+        TEXT_POKE_EVENTS.fetch_add(1, Ordering::Release);
+    } else {
+        TEXT_POKE_EVENTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// `perf_event_text_poke`: the kernel's text at `addr` changes from `old` to
+/// `new`. In process context, with no lock held.
+fn on_text_poke(addr: u64, old: &[u8], new: &[u8]) {
+    if TEXT_POKE_EVENTS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let task = current_task_id();
+    let cpu = narf_lib::percpu::current_cpu();
+    let body = text_poke_body(addr, old, new);
+    let wants = |attr: &PerfEventAttr| attr.flags & PERF_ATTR_FLAG_TEXT_POKE != 0;
+    for event in side_band_events(task, cpu, wants) {
+        let _ = event.side_band(
+            PERF_RECORD_TEXT_POKE,
+            PERF_RECORD_MISC_KERNEL,
+            &body,
+            event.identity_of(task),
+            cpu,
+        );
+    }
+}
+
+/// `perf_event_text_poke_output` between the header and the sample id: the
+/// address, both lengths, both texts and zeros up to a whole word.
+fn text_poke_body(addr: u64, old: &[u8], new: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(20 + old.len() + new.len());
+    body.extend_from_slice(&addr.to_ne_bytes());
+    body.extend_from_slice(&(old.len() as u16).to_ne_bytes());
+    body.extend_from_slice(&(new.len() as u16).to_ne_bytes());
+    body.extend_from_slice(old);
+    body.extend_from_slice(new);
+    let padded = body.len().next_multiple_of(8);
+    body.resize(padded, 0);
+    body
+}
+
+/// [`on_text_poke`] as the running code of a test.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn text_poke_for_test(addr: u64, old: &[u8], new: &[u8]) {
+    on_text_poke(addr, old, new);
 }
 
 /// `parse_build_id`: the first GNU build id of an ELF image's notes, past notes

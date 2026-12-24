@@ -37,6 +37,8 @@ mod callchain;
 mod context;
 #[path = "perf_cross_cpu.rs"]
 mod cross_cpu;
+#[path = "perf_deferred.rs"]
+pub(crate) mod deferred;
 #[path = "perf_hotplug.rs"]
 pub(crate) mod hotplug;
 #[path = "perf_inherit.rs"]
@@ -64,6 +66,8 @@ mod swevent;
 pub(crate) mod trace;
 use callchain::{Needs, PendingContext, SampledContext};
 use cross_cpu::EventOp;
+pub use deferred::finish_user_return;
+pub(crate) use deferred::Unwind;
 #[cfg(target_arch = "x86_64")]
 use narf_arch::x86_64::pmu_lbr::BranchFilter;
 #[cfg(target_arch = "aarch64")]
@@ -80,28 +84,31 @@ use narf_linux_perf_uapi::{
     PERF_ATTR_FLAG_INHERIT, PERF_ATTR_FLAG_INHERIT_STAT, PERF_ATTR_FLAG_INHERIT_THREAD,
     PERF_ATTR_FLAG_MMAP, PERF_ATTR_FLAG_MMAP2, PERF_ATTR_FLAG_MMAP_DATA, PERF_ATTR_FLAG_PINNED,
     PERF_ATTR_FLAG_REMOVE_ON_EXEC, PERF_ATTR_FLAG_SAMPLE_ID_ALL, PERF_ATTR_FLAG_SIGTRAP,
-    PERF_ATTR_FLAG_TASK, PERF_ATTR_FLAG_USE_CLOCKID, PERF_ATTR_FLAG_WATERMARK,
-    PERF_ATTR_FLAG_WRITE_BACKWARD, PERF_AUX_ACTION_PAUSE, PERF_AUX_ACTION_RESUME,
-    PERF_AUX_ACTION_START_PAUSED, PERF_COUNT_SW_ALIGNMENT_FAULTS, PERF_COUNT_SW_CGROUP_SWITCHES,
-    PERF_COUNT_SW_CONTEXT_SWITCHES, PERF_COUNT_SW_CPU_CLOCK, PERF_COUNT_SW_CPU_MIGRATIONS,
-    PERF_COUNT_SW_PAGE_FAULTS, PERF_COUNT_SW_PAGE_FAULTS_MAJ, PERF_COUNT_SW_PAGE_FAULTS_MIN,
-    PERF_COUNT_SW_TASK_CLOCK, PERF_FLAG_FD_CLOEXEC, PERF_FLAG_FD_NO_GROUP, PERF_FLAG_FD_OUTPUT,
-    PERF_FLAG_PID_CGROUP, PERF_FORMAT_GROUP, PERF_FORMAT_ID, PERF_FORMAT_LOST,
-    PERF_FORMAT_TOTAL_TIME_ENABLED, PERF_FORMAT_TOTAL_TIME_RUNNING, PERF_RECORD_COMM,
-    PERF_RECORD_EXIT, PERF_RECORD_FORK, PERF_RECORD_LOST, PERF_RECORD_MISC_COMM_EXEC,
-    PERF_RECORD_MISC_KERNEL, PERF_RECORD_MISC_USER, PERF_RECORD_SAMPLE, PERF_RECORD_SWITCH,
-    PERF_SAMPLE_ADDR, PERF_SAMPLE_AUX, PERF_SAMPLE_BRANCH_STACK, PERF_SAMPLE_CALLCHAIN,
-    PERF_SAMPLE_CGROUP, PERF_SAMPLE_CODE_PAGE_SIZE, PERF_SAMPLE_CPU, PERF_SAMPLE_DATA_PAGE_SIZE,
-    PERF_SAMPLE_DATA_SRC, PERF_SAMPLE_ID, PERF_SAMPLE_IDENTIFIER, PERF_SAMPLE_IP,
-    PERF_SAMPLE_PERIOD, PERF_SAMPLE_PHYS_ADDR, PERF_SAMPLE_RAW, PERF_SAMPLE_READ,
-    PERF_SAMPLE_REGS_ABI_64, PERF_SAMPLE_REGS_ABI_NONE, PERF_SAMPLE_REGS_INTR,
-    PERF_SAMPLE_REGS_USER, PERF_SAMPLE_STACK_USER, PERF_SAMPLE_STREAM_ID, PERF_SAMPLE_TID,
-    PERF_SAMPLE_TIME, PERF_SAMPLE_TRANSACTION, PERF_SAMPLE_WEIGHT, PERF_SAMPLE_WEIGHT_STRUCT,
-    PERF_TYPE_BREAKPOINT, PERF_TYPE_HARDWARE, PERF_TYPE_HW_CACHE, PERF_TYPE_RAW,
-    PERF_TYPE_SOFTWARE, PERF_TYPE_TRACEPOINT,
+    PERF_ATTR_FLAG_TASK, PERF_ATTR_FLAG_TEXT_POKE, PERF_ATTR_FLAG_USE_CLOCKID,
+    PERF_ATTR_FLAG_WATERMARK, PERF_ATTR_FLAG_WRITE_BACKWARD, PERF_AUX_ACTION_PAUSE,
+    PERF_AUX_ACTION_RESUME, PERF_AUX_ACTION_START_PAUSED, PERF_COUNT_SW_ALIGNMENT_FAULTS,
+    PERF_COUNT_SW_CGROUP_SWITCHES, PERF_COUNT_SW_CONTEXT_SWITCHES, PERF_COUNT_SW_CPU_CLOCK,
+    PERF_COUNT_SW_CPU_MIGRATIONS, PERF_COUNT_SW_PAGE_FAULTS, PERF_COUNT_SW_PAGE_FAULTS_MAJ,
+    PERF_COUNT_SW_PAGE_FAULTS_MIN, PERF_COUNT_SW_TASK_CLOCK, PERF_FLAG_FD_CLOEXEC,
+    PERF_FLAG_FD_NO_GROUP, PERF_FLAG_FD_OUTPUT, PERF_FLAG_PID_CGROUP, PERF_FORMAT_GROUP,
+    PERF_FORMAT_ID, PERF_FORMAT_LOST, PERF_FORMAT_TOTAL_TIME_ENABLED,
+    PERF_FORMAT_TOTAL_TIME_RUNNING, PERF_RECORD_COMM, PERF_RECORD_EXIT, PERF_RECORD_FORK,
+    PERF_RECORD_LOST, PERF_RECORD_MISC_COMM_EXEC, PERF_RECORD_MISC_KERNEL, PERF_RECORD_MISC_USER,
+    PERF_RECORD_SAMPLE, PERF_RECORD_SWITCH, PERF_SAMPLE_ADDR, PERF_SAMPLE_AUX,
+    PERF_SAMPLE_BRANCH_STACK, PERF_SAMPLE_CALLCHAIN, PERF_SAMPLE_CGROUP,
+    PERF_SAMPLE_CODE_PAGE_SIZE, PERF_SAMPLE_CPU, PERF_SAMPLE_DATA_PAGE_SIZE, PERF_SAMPLE_DATA_SRC,
+    PERF_SAMPLE_ID, PERF_SAMPLE_IDENTIFIER, PERF_SAMPLE_IP, PERF_SAMPLE_PERIOD,
+    PERF_SAMPLE_PHYS_ADDR, PERF_SAMPLE_RAW, PERF_SAMPLE_READ, PERF_SAMPLE_REGS_ABI_64,
+    PERF_SAMPLE_REGS_ABI_NONE, PERF_SAMPLE_REGS_INTR, PERF_SAMPLE_REGS_USER,
+    PERF_SAMPLE_STACK_USER, PERF_SAMPLE_STREAM_ID, PERF_SAMPLE_TID, PERF_SAMPLE_TIME,
+    PERF_SAMPLE_TRANSACTION, PERF_SAMPLE_WEIGHT, PERF_SAMPLE_WEIGHT_STRUCT, PERF_TYPE_BREAKPOINT,
+    PERF_TYPE_HARDWARE, PERF_TYPE_HW_CACHE, PERF_TYPE_RAW, PERF_TYPE_SOFTWARE,
+    PERF_TYPE_TRACEPOINT,
 };
 use pmu_sample::PmuSample;
 pub use pmus::register_perf_pmus;
+#[cfg(feature = "kernel-test")]
+pub(crate) use records::text_poke_for_test;
 pub(crate) use records::{on_bpf_load, on_bpf_unload, on_mmap, on_namespaces, ProtectionChange};
 use records::{BuildId, EventNs, PerfMapping};
 use sched::{SchedState, Slot, NO_TASK};
@@ -849,6 +856,9 @@ fn publish_perf_event(registry: &mut EventRegistry, file: &Arc<PerfEventFile>) {
     if file.attr.flags & PERF_ATTR_FLAG_CONTEXT_SWITCH != 0 {
         records::SWITCH_EVENTS.fetch_add(1, Ordering::Release);
     }
+    if file.attr.flags & PERF_ATTR_FLAG_TEXT_POKE != 0 {
+        records::count_text_poke_event(true);
+    }
     if ACTIVE_PERF_EVENTS.fetch_add(1, Ordering::Release) == 0 {
         narf_lib::perf::set_enabled(true);
     }
@@ -920,6 +930,9 @@ fn unpublish_perf_event(file: &PerfEventFile) -> bool {
     drop(inherited);
     if file.attr.flags & PERF_ATTR_FLAG_CONTEXT_SWITCH != 0 {
         records::SWITCH_EVENTS.fetch_sub(1, Ordering::AcqRel);
+    }
+    if file.attr.flags & PERF_ATTR_FLAG_TEXT_POKE != 0 {
+        records::count_text_poke_event(false);
     }
     if ACTIVE_PERF_EVENTS.fetch_sub(1, Ordering::AcqRel) == 1
         && !RDPMC_SWITCH_HOLD.load(Ordering::Acquire)
@@ -5090,6 +5103,10 @@ pub(crate) fn exit_task(pid: u64, tid: u64) {
             on_task_switch_tracked(tid, true, cpu);
         });
     }
+    // unwind_deferred_task_exit, while the task still has its address space.
+    if current_task_id() == tid {
+        deferred::tell_frames();
+    }
 }
 
 pub(crate) fn on_thread_exit(pid: u64, tid: u64) {
@@ -7335,9 +7352,18 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     };
     #[cfg(not(target_arch = "x86_64"))]
     let breakpoint = None;
+    // perf_try_init_event looks at the registers when the PMU has the event.
+    if is_software_type(attr.type_) {
+        open_try!(ctx, attr_rules::check_extended_regs(&attr));
+    }
     #[cfg(target_arch = "x86_64")]
     let core_event = {
         let resolved = match resolve_core_event(&attr) {
+            // x86_pmu_hw_config: "may be collected in PEBS on some platforms".
+            Some(Ok(_)) if attr_rules::has_extended_regs(&attr) => {
+                ctx.set_return(errno_ret(EINVAL));
+                return;
+            }
             Some(resolved) => Some(open_try!(ctx, resolved)),
             None => None,
         };
@@ -7347,7 +7373,6 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             check_core_event_open(resolved.as_ref(), &attr, cpu, leader)
         );
         if let Some(event) = &resolved {
-            open_try!(ctx, attr_rules::check_sampled_state(&attr));
             // An event that cannot be scheduled at all is refused here; one
             // that finds its PMU busy waits for its turn.
             open_try!(
@@ -7424,6 +7449,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         return;
     }
     let clock = open_try!(ctx, PerfClock::for_event(&attr));
+    deferred::note_open(&attr);
 
     // "We must hold exec_update_lock across this and any potential
     // perf_install_in_context() call for this new event to serialize against
@@ -7442,6 +7468,17 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     };
     if has_task && !attr_rules::may_profile(&attr, task, target_task) {
         ctx.set_return(errno_ret(EACCES));
+        return;
+    }
+    // find_get_context: "If it has already passed perf_event_exit_task(), we
+    // must see PF_EXITING". Before anything that is wrong with the group.
+    let target_exited = || match &target {
+        Some(target) => target.perf_exited.load(Ordering::SeqCst),
+        // It was gone before there was a reference to take.
+        None => has_task && pid != 0 && !target_is_known(task, pid, target_task),
+    };
+    if target_exited() {
+        ctx.set_return(errno_ret(ESRCH));
         return;
     }
     // `cpuctx->online`
@@ -7735,16 +7772,11 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         // Publish registry membership and the fast-path gate as one serialized
         // transition, with the event in its group.
         publish_perf_event(&mut registry, &file);
-        // find_get_context: "If it has already passed perf_event_exit_task(), we
-        // must see PF_EXITING": ESRCH. `exit_task` marks the task and then looks
-        // for its events; here the event is published and then the mark is read.
+        // "if (ctx->task == TASK_TOMBSTONE)": the target may have exited since
+        // the look above. `exit_task` marks the task and then looks for its
+        // events; here the event is published and then the mark is read.
         core::sync::atomic::fence(Ordering::SeqCst);
-        let exited = match &target {
-            Some(target) => target.perf_exited.load(Ordering::SeqCst),
-            // It was gone before there was a reference to take.
-            None => has_task && pid != 0 && !target_is_known(task, pid, target_task),
-        };
-        if exited {
+        if target_exited() {
             if unpublish_perf_event(&file) {
                 registry.remove(&file);
             }
@@ -8215,7 +8247,7 @@ fn trace_event_is_guarded(attr: &PerfEventAttr, has_task: bool) -> bool {
 /// CPU's counters. Those of the counters follow (`resolve_core_event`).
 fn check_event_init(attr: &PerfEventAttr, has_task: bool) -> Result<(), i64> {
     if is_software_type(attr.type_) {
-        attr_rules::check_sampled_state(attr)?;
+        attr_rules::check_branches(attr)?;
     }
     if !is_supported_event(attr) {
         return Err(unsupported_event_errno(attr));

@@ -80,8 +80,8 @@ Gaps:
   needs ptrace access (`EACCES`).
 - Remaining gaps include `PERF_TYPE_BREAKPOINT` on aarch64 and on kernel
   addresses, branch stacks (`PERF_SAMPLE_BRANCH_STACK`) on other CPUs than
-  AMD's from Zen 4 on, kprobe/uprobe PMUs, Intel's uncore PMUs, PEBS, Intel PT,
-  and the records of `text_poke`. Kernel and user frame-pointer
+  AMD's from Zen 4 on, kprobe/uprobe PMUs, Intel's uncore PMUs, PEBS and Intel
+  PT. Kernel and user frame-pointer
   callchains and DWARF via `STACK_USER`+`REGS_USER` work.
 
 ## Accuracy findings

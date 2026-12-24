@@ -28,7 +28,8 @@ use super::*;
 use core::cell::UnsafeCell;
 use narf_interrupts::InterruptedUserState;
 use narf_linux_perf_uapi::{
-    PERF_CONTEXT_KERNEL, PERF_CONTEXT_USER, PERF_RECORD_MISC_EXACT_IP, PERF_SAMPLE_REGS_ABI_32,
+    PERF_ATTR_FLAG_DEFER_CALLCHAIN, PERF_CONTEXT_KERNEL, PERF_CONTEXT_USER,
+    PERF_CONTEXT_USER_DEFERRED, PERF_RECORD_MISC_EXACT_IP, PERF_SAMPLE_REGS_ABI_32,
 };
 use narf_memory::AddressSpace;
 
@@ -134,7 +135,7 @@ impl Buffer {
 pub(super) fn ensure_buffers(needs: Needs) -> bool {
     // Events that share an overflow share the sample, each part of its chain as
     // long as the one that wants most of it. This covers that if each does it.
-    let longest = usize::from(needs.kernel_frames.max(needs.user_frames));
+    let longest = usize::from(needs.settled(0).user_frames.max(needs.kernel_frames));
     let chain = (2 * longest).min(RECORD_FRAMES);
     let chain = (chain > INLINE_FRAMES).then_some(chain * 8);
     let stack = (needs.user_stack != 0).then_some(usize::from(needs.user_stack));
@@ -183,6 +184,9 @@ pub(super) struct Needs {
     kernel_frames: u16,
     /// Frames of the user's part.
     user_frames: u16,
+    /// Frames of the user's part that [`deferred`] walks later if it can, at
+    /// most [`RECORD_FRAMES`].
+    deferred_frames: u16,
     /// Bytes of the user stack.
     user_stack: u16,
     /// The registers that the task entered the kernel with.
@@ -200,9 +204,18 @@ impl Needs {
                 0
             }
         };
+        let user_frames = frames(PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_USER);
+        // perf_callchain: "defer_user".
+        let (user_frames, deferred_frames) =
+            if deferred::ENABLED && attr.flags & PERF_ATTR_FLAG_DEFER_CALLCHAIN != 0 {
+                (0, user_frames.min(RECORD_FRAMES as u16))
+            } else {
+                (user_frames, 0)
+            };
         Self {
             kernel_frames: frames(PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_KERNEL),
-            user_frames: frames(PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_USER),
+            user_frames,
+            deferred_frames,
             user_stack: if sampled(PERF_SAMPLE_STACK_USER) {
                 attr.sample_stack_user as u16
             } else {
@@ -222,6 +235,7 @@ impl Needs {
         Self {
             kernel_frames: self.kernel_frames.max(other.kernel_frames),
             user_frames: self.user_frames.max(other.user_frames),
+            deferred_frames: self.deferred_frames.max(other.deferred_frames),
             user_stack: self.user_stack.max(other.user_stack),
             user_regs: self.user_regs || other.user_regs,
         }
@@ -237,8 +251,30 @@ impl Needs {
     pub(super) fn without_user(self) -> Self {
         Self {
             user_frames: 0,
+            deferred_frames: 0,
             user_stack: 0,
             user_regs: false,
+            ..self
+        }
+    }
+
+    /// The cookie of the user's part if some event wants it later, 0 when it is
+    /// to be taken now after all. For the running task, which has a user mode.
+    fn request_deferred(self) -> u64 {
+        if self.deferred_frames == 0 {
+            0
+        } else {
+            deferred::request()
+        }
+    }
+
+    /// What is to be taken now, when the user's part comes later under `cookie`
+    /// or, with 0, does not.
+    fn settled(self, cookie: u64) -> Self {
+        let now = if cookie == 0 { self.deferred_frames } else { 0 };
+        Self {
+            user_frames: self.user_frames.max(now),
+            deferred_frames: 0,
             ..self
         }
     }
@@ -249,6 +285,7 @@ impl Needs {
             | (u64::from(self.user_frames) << 16)
             | (u64::from(self.user_stack) << 32)
             | (u64::from(self.user_regs) << 48)
+            | (u64::from(self.deferred_frames) << 49)
     }
 
     /// The inverse of [`Self::pack`].
@@ -257,7 +294,8 @@ impl Needs {
             kernel_frames: word as u16,
             user_frames: (word >> 16) as u16,
             user_stack: (word >> 32) as u16,
-            user_regs: word >> 48 != 0,
+            user_regs: (word >> 48) & 1 != 0,
+            deferred_frames: (word >> 49) as u16,
         }
     }
 
@@ -284,6 +322,8 @@ struct StagedContext {
     kernel_frames: u16,
     user_frames: u16,
     stack_bytes: u32,
+    /// Under which the user's part of the chain comes later, 0 without one.
+    cookie: u64,
     /// The interrupt came in user mode, whatever [`Self::interrupted`] says
     /// since [`Self::set_ip`].
     chain_user: bool,
@@ -357,6 +397,7 @@ impl PendingContext {
                 .or(staged.has_user.then_some(&staged.user)),
             kernel_frames,
             user_frames: &rest[..usize::from(staged.user_frames)],
+            deferred: cookie_part(&staged.cookie),
             user_stack,
             chain_user: staged.chain_user,
             exact: staged.exact,
@@ -419,6 +460,12 @@ impl StagedContext {
             None
         };
 
+        self.cookie = if user.is_some() {
+            needs.request_deferred()
+        } else {
+            0
+        };
+        let needs = needs.settled(self.cookie);
         let wanted = needs.chain_frames(kernel_mode);
         if wanted > INLINE_FRAMES {
             match Buffer::claim(cpu, wanted * 8) {
@@ -601,6 +648,8 @@ pub(super) struct TraceContext {
     kernel_frames: usize,
     user_frames: usize,
     dump_bytes: usize,
+    /// Under which the user's part comes later, 0 without one.
+    cookie: u64,
     /// The kernel's part and right after it the user's.
     frames: [u64; RECORD_FRAMES],
     dump: [u64; DUMP_WORDS],
@@ -614,6 +663,8 @@ pub(super) struct Share<'a> {
     pub(super) user: Option<&'a InterruptedUserState>,
     pub(super) kernel_frames: &'a [u64],
     pub(super) user_frames: &'a [u64],
+    /// As [`cookie_part`] has it.
+    pub(super) deferred: &'a [u64],
     pub(super) user_stack: &'a [u8],
 }
 
@@ -623,8 +674,18 @@ impl Share<'_> {
         user: None,
         kernel_frames: &[],
         user_frames: &[],
+        deferred: &[],
         user_stack: &[],
     };
+}
+
+/// The cookie of a user's part that comes later, or nothing for 0.
+pub(super) fn cookie_part(cookie: &u64) -> &[u64] {
+    if *cookie == 0 {
+        &[]
+    } else {
+        core::slice::from_ref(cookie)
+    }
 }
 
 /// How many words [`state_words`] makes.
@@ -672,6 +733,7 @@ impl TraceContext {
         self.kernel_frames = 0;
         self.user_frames = 0;
         self.dump_bytes = 0;
+        self.cookie = 0;
         self.has_user = false;
         self.interrupted = site.caller_regs(ip);
         if let Some(user) = running_user_regs(site.frame) {
@@ -695,6 +757,8 @@ impl TraceContext {
         if !self.has_user {
             return;
         }
+        self.cookie = needs.request_deferred();
+        let needs = needs.settled(self.cookie);
         let user_limit = (len + usize::from(needs.user_frames)).min(RECORD_FRAMES);
         if user_limit == len && needs.user_stack == 0 {
             return;
@@ -745,6 +809,12 @@ impl TraceContext {
         if !needs.user_regs {
             return Share::EMPTY;
         }
+        let deferred: &[u64] = if needs.deferred_frames == 0 {
+            &[]
+        } else {
+            cookie_part(&self.cookie)
+        };
+        let needs = needs.settled(self.cookie);
         let kernel = self.kernel_frames.min(usize::from(needs.kernel_frames));
         let user = self.user_frames.min(usize::from(needs.user_frames));
         // SAFETY: `capture` wrote these bytes, which are all in `dump`.
@@ -759,13 +829,14 @@ impl TraceContext {
             user: self.has_user.then_some(&self.user),
             kernel_frames: &self.frames[..kernel],
             user_frames: &self.frames[self.kernel_frames..][..user],
+            deferred,
             user_stack: dump,
         }
     }
 }
 
 /// The frame pointer among `state`'s registers.
-fn frame_pointer(state: &InterruptedUserState) -> u64 {
+pub(super) fn frame_pointer(state: &InterruptedUserState) -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
         state.regs[6]
@@ -778,7 +849,7 @@ fn frame_pointer(state: &InterruptedUserState) -> u64 {
 
 /// Whether the user mode that `state` is of runs 32-bit code (Linux
 /// `!user_64bit_mode`).
-fn is_compat(state: &InterruptedUserState) -> bool {
+pub(super) fn is_compat(state: &InterruptedUserState) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         state.regs[10] != u64::from(narf_arch::x86_64::segments::USER_CS)
@@ -875,6 +946,8 @@ pub(super) struct SampledContext<'a> {
     user: Option<&'a InterruptedUserState>,
     kernel_frames: &'a [u64],
     user_frames: &'a [u64],
+    /// As [`cookie_part`] has it.
+    deferred: &'a [u64],
     user_stack: &'a [u8],
     /// Whether the call chain is one of user mode alone.
     chain_user: bool,
@@ -899,6 +972,7 @@ impl<'a> SampledContext<'a> {
             user: None,
             kernel_frames: core::slice::from_ref(ip),
             user_frames: &[],
+            deferred: &[],
             user_stack: &[],
             chain_user: false,
             exact: false,
@@ -916,6 +990,7 @@ impl<'a> SampledContext<'a> {
             user: share.user,
             kernel_frames: share.kernel_frames,
             user_frames: share.user_frames,
+            deferred: share.deferred,
             user_stack: share.user_stack,
             // As get_perf_callchain has it from the same registers.
             chain_user: share.interrupted.is_some_and(|state| state.user),
@@ -985,7 +1060,9 @@ impl<'a> SampledContext<'a> {
     /// The parts of the event's call chain (`get_perf_callchain`): each a mark
     /// and the addresses it is for. Marks count towards `max_contexts` and
     /// addresses, both parts together, towards `sample_max_stack`. After a mark
-    /// that has no room come no more addresses either.
+    /// that has no room come no more addresses either. In place of the user's
+    /// part, an event with `defer_callchain` gets the cookie of the record that
+    /// will have it, which counts as a mark.
     ///
     /// The user's part is always that of the sampled task: a sample taken while
     /// another task than the event's ran is not this event's to report, so
@@ -1003,9 +1080,20 @@ impl<'a> SampledContext<'a> {
                 return None;
             }
             contexts -= 1;
-            let frames = &frames[..frames.len().min(room)];
-            room -= frames.len();
+            let left = if mark == PERF_CONTEXT_USER_DEFERRED {
+                &mut contexts
+            } else {
+                &mut room
+            };
+            let frames = &frames[..frames.len().min(*left)];
+            *left -= frames.len();
             Some((mark, frames))
+        };
+        let defers = attr.flags & PERF_ATTR_FLAG_DEFER_CALLCHAIN != 0 && !self.deferred.is_empty();
+        let (user_mark, user_frames) = if defers {
+            (PERF_CONTEXT_USER_DEFERRED, self.deferred)
+        } else {
+            (PERF_CONTEXT_USER, self.user_frames)
         };
         [
             part(
@@ -1015,8 +1103,8 @@ impl<'a> SampledContext<'a> {
             ),
             part(
                 self.user.is_some() && included(PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_USER),
-                PERF_CONTEXT_USER,
-                self.user_frames,
+                user_mark,
+                user_frames,
             ),
         ]
     }
@@ -1226,6 +1314,7 @@ mod tests {
             user: Some(&user),
             kernel_frames: &[1, 2, 3],
             user_frames: &[4, 5, 6],
+            deferred: &[],
             user_stack: &[],
             chain_user: false,
             exact: false,
@@ -1349,6 +1438,60 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("syscall_abi/perf", smoke_perf_user_stack_size);
+
+    /// `defer_callchain`: the event gets the mark and the cookie, both of which
+    /// count as marks, while others get the frames; without a cookie the frames
+    /// are taken after all.
+    fn smoke_perf_callchain_deferred_parts() -> TestResult {
+        const COOKIE: u64 = 0x5_0000_0001;
+        let deferring = attr(PERF_ATTR_FLAG_DEFER_CALLCHAIN, 300, 0);
+        let needs = Needs::of(&deferring).and(Needs::of(&attr(0, 100, 0)));
+        let user_frames = if deferred::ENABLED { 100 } else { 300 };
+        if Needs::unpack(needs.pack()) != needs
+            || needs.settled(COOKIE).user_frames != user_frames
+            || needs.settled(0).user_frames != 300
+            || needs.kernel_frames != 300
+            || Needs::of(&attr(PERF_ATTR_FLAG_DEFER_CALLCHAIN, u16::MAX, 0))
+                .settled(0)
+                .chain_frames(false)
+                != RECORD_FRAMES
+        {
+            return TestResult::Fail("a deferred chain is not taken as long as it has to be");
+        }
+        let user = user_state(0x1000, 0);
+        let mut kernel = user;
+        kernel.user = false;
+        let share = Share {
+            interrupted: Some(&kernel),
+            user: Some(&user),
+            kernel_frames: &[1, 2],
+            user_frames: &[4],
+            deferred: cookie_part(&COOKIE),
+            user_stack: &[],
+        };
+        let sample = SampledContext::of_share(1, share);
+        let kernel_part: ChainPart<'_> = Some((PERF_CONTEXT_KERNEL, &[1, 2]));
+        let later: ChainPart<'_> = Some((PERF_CONTEXT_USER_DEFERRED, &[COOKIE]));
+        let cut: ChainPart<'_> = Some((PERF_CONTEXT_USER_DEFERRED, &[]));
+        let now: [ChainPart<'_>; 2] = [kernel_part, Some((PERF_CONTEXT_USER, &[4]))];
+        let not_deferred = SampledContext::of_share(
+            1,
+            Share {
+                deferred: cookie_part(&0),
+                ..share
+            },
+        );
+        if sample.callchain(&deferring, 8) != [kernel_part, later]
+            || sample.callchain(&deferring, 2) != [kernel_part, cut]
+            || sample.callchain(&deferring, 1) != [kernel_part, None]
+            || sample.callchain(&attr(0, 100, 0), 8) != now
+            || not_deferred.callchain(&deferring, 8) != now
+        {
+            return TestResult::Fail("a deferred chain is not announced as in get_perf_callchain");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("syscall_abi/perf", smoke_perf_callchain_deferred_parts);
 
     /// Each buffer has one owner, and a pool without a free one says so.
     fn smoke_perf_sample_buffers() -> TestResult {

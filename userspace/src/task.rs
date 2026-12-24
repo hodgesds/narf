@@ -187,6 +187,9 @@ pub struct Task {
     /// `task->perf_event_ctxp` is `TASK_TOMBSTONE`: the task is past
     /// `perf_event_exit_task` and no perf event can be opened on it.
     pub(crate) perf_exited: AtomicBool,
+    /// `task_struct::unwind_info`: the user's frames that samples of the task
+    /// in the kernel leave for its return to user mode.
+    pub(crate) unwind: crate::perf_event::Unwind,
 
     /// An exec or exit of the whole group, shared by its threads.
     pub(crate) group_exec: Arc<crate::group_exec::GroupExec>,
@@ -334,6 +337,7 @@ impl Task {
             rlimits_rebound: AtomicBool::new(false),
             group_exiting: core::sync::atomic::AtomicBool::new(false),
             perf_exited: AtomicBool::new(false),
+            unwind: crate::perf_event::Unwind::new(),
             group_exec,
             seccomp_work: AtomicU8::new(crate::seccomp::SECCOMP_WORK_UNKNOWN),
             spec_flags: AtomicU8::new(0),
@@ -749,6 +753,20 @@ pub(crate) fn refresh_cgroup_id(tid: u64) -> bool {
         id = now;
         task.cgroup_id.store(id, Ordering::Release);
     }
+}
+
+/// Pass `f` the task that this CPU executes. `None` for a kernel task, and
+/// between two tasks. Takes no lock and may run in an NMI.
+pub(crate) fn with_running_task<R>(f: impl FnOnce(&Task) -> R) -> Option<R> {
+    let ptr = narf_scheduler::stackful::current_user_context().cast::<Task>();
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `publish_current_task` installs `Arc::as_ptr(task)`, and the
+    // future of the task that this CPU executes retains that Arc. The caller
+    // runs on the task's stack or has interrupted it, so it stays that long.
+    let task = unsafe { &*ptr };
+    (task.tid == narf_scheduler::current_task_id().raw()).then(|| f(task))
 }
 
 /// The cgroup id of `tid` ([`Task::cgroup_id`]) while it is what this CPU

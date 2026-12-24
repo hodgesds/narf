@@ -1914,6 +1914,12 @@ pub extern "C" fn rust_trap_handler(frame: &mut TrapFrame) {
         // SAFETY: dispatch dropped IRQ guards and returned to the task stack;
         // common_trap keeps IRQs masked until its atomic return to user mode.
         unsafe { narf_scheduler::stackful::finish_user_return() };
+        // SAFETY: as above, before and after what perf has to do for the task,
+        // which takes interrupts.
+        while unsafe { narf_userspace::perf_event::finish_user_return() } {
+            // SAFETY: as above.
+            unsafe { narf_scheduler::stackful::finish_user_return() };
+        }
     }
 }
 

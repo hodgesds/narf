@@ -3393,9 +3393,12 @@ an event whose task has exited), the task
 (`ESRCH`), a leader that inherits differently, the CPU, `sigtrap` without a
 task, the event's memory (`ENOMEM`), and what the event's PMU refuses
 (`perf_event_alloc`): `ENOENT` if no PMU takes the event, `EOPNOTSUPP` for a
-branch stack, for registers past the ordinary ones and for a `precise_ip` above
-the PMU's (0), and `EINVAL` for a period or config that it cannot have. Then the
-clock, the cgroup, the right to profile the task (`EACCES`), a CPU that is off
+branch stack and for a `precise_ip` above the PMU's (0), and `EINVAL` for a
+period or config that it cannot have. Registers past the ordinary ones, sampled
+or not, are looked at when the PMU has taken the event (`perf_try_init_event`):
+`EOPNOTSUPP`, or `EINVAL` from a core PMU (`x86_pmu_hw_config`). Then the
+clock, the cgroup, the right to profile the task (`EACCES`), a task that has
+given up its events (`ESRCH`), a CPU that is off
 (`ENODEV`), the group (`EINVAL`) and the size of its reads (`E2BIG`). Of the
 paranoid levels, `perf_allow_kernel` and `perf_allow_cpu` answer `EACCES` and
 `perf_allow_tracepoint`, for the raw samples of a tracepoint other than a task's
@@ -3705,8 +3708,11 @@ gives `PERF_RECORD_NAMESPACES` at fork, `unshare` and `setns`. `ksymbol` and
 `bpf_event` give a record for each BPF program that is loaded or goes. With
 `inherit` and `inherit_stat`, a thread that inherited the event leaves its own
 count in a `PERF_RECORD_READ` when it exits, or its counts for the whole group
-with `PERF_FORMAT_GROUP`. `text_poke` is accepted, and nothing makes its record:
-no NARF code is patched while it runs.
+with `PERF_FORMAT_GROUP`. `text_poke` gives a `PERF_RECORD_TEXT_POKE` with the
+address, the old and the new bytes of kernel code that is about to be patched in
+place; in NARF that is a probe site that `narf_tracing::arm` or `disarm` changes.
+As in Linux, only x86 has these records, and code that is loaded has none, for
+which there is `ksymbol`.
 All of them name tasks by their numbers in the pid namespace of the task that
 opened the event (`perf_event_pid`, `perf_event_tid`), 0 for a task outside it.
 Variable records are eight-byte aligned;
@@ -3791,8 +3797,16 @@ A `sample_max_stack` of 0 is `kernel.perf_event_max_stack`, and one above it is
 `EOVERFLOW` for an event that samples call chains; such an event keeps both
 limits from being changed (`PerfCallchainUser`). The kernel's part of a chain,
 like a physical address, needs what sampling the kernel needs, also for an event
-that excludes the kernel. `defer_callchain` and `defer_output` are accepted as in
-Linux without `CONFIG_UNWIND_USER`: the user's frames are in the sample itself.
+that excludes the kernel. With `defer_callchain` on x86, the user's part is
+`PERF_CONTEXT_USER_DEFERRED` and a cookie, which count as marks, and its frames
+follow when the task goes back to user mode, exits or is about to get a signal
+(`perf_deferred.rs`, Linux `kernel/unwind/deferred.c`). All samples of one stay in
+the kernel share a cookie. The stack is walked once for it, with page faults, as
+`unwind_user` does: up to 510 frames, only upwards and aligned. One
+`PERF_RECORD_CALLCHAIN_DEFERRED` with the cookie and the frames goes to each event
+with `defer_output` of the task, and of its CPU if the event is one that hears
+other side-band records (`is_sb_event`). aarch64 accepts both flags as Linux does
+without `CONFIG_UNWIND_USER`: the user's frames are in the sample itself.
 The exporter translates the compact x86 trap register image to Linux indices:
 AX..SS at 0..11, R8..R15 at 16..23 (mask `0xff0fff`); DS/ES/FS/GS and XMM
 registers remain unsupported. Register records carry Linux's

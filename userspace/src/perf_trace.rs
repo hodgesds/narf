@@ -31,7 +31,8 @@
 //! or from whoever wants to see them in their rings ([`drain`]).
 
 use super::callchain::{
-    running_user_regs, state_of_words, state_words, Share, Site, TraceContext, STATE_WORDS,
+    cookie_part, running_user_regs, state_of_words, state_words, Share, Site, TraceContext,
+    STATE_WORDS,
 };
 use super::*;
 #[cfg(feature = "kernel-test")]
@@ -1115,7 +1116,7 @@ const HAS_INTERRUPTED: u32 = 1 << 4;
 const HAS_USER: u32 = 1 << 5;
 
 /// The words of a staged sample before its registers.
-const HEAD_WORDS: usize = 13;
+const HEAD_WORDS: usize = 14;
 /// In place of a sample: go on at the start of the ring.
 const WRAP: u64 = 0;
 
@@ -1214,6 +1215,7 @@ impl Staged<'_> {
             user,
             kernel_frames,
             user_frames,
+            deferred,
             user_stack,
         } = self.share;
         let mut flags = self.flags;
@@ -1263,6 +1265,7 @@ impl Staged<'_> {
                 pair(kernel_frames.len() as u32, user_frames.len() as u32),
                 user_stack.len() as u64,
                 self.raw.len() as u64,
+                deferred.first().copied().unwrap_or(0),
             ]);
             for state in [interrupted, user].into_iter().flatten() {
                 to.words(&state_words(state));
@@ -1495,11 +1498,11 @@ fn drain_cpu(cpu: usize, files: &mut Files) -> bool {
 /// record went to a ring or the event ended.
 fn deliver(cpu: usize, sample: &[u64], files: &mut Files) -> bool {
     let mut rest = sample;
-    let Some(&[_, id, task, ids, time, clock_time, cgroup, period, what, ip, frames, dump, raw]) =
-        take(&mut rest, HEAD_WORDS).first_chunk::<HEAD_WORDS>()
-    else {
+    let Some(head) = take(&mut rest, HEAD_WORDS).first_chunk::<HEAD_WORDS>() else {
         return false;
     };
+    let &[_, id, task, ids, time, clock_time, cgroup, period, what, ip, frames, dump, raw, cookie] =
+        head;
     let Some(event) = files.find(id) else {
         return false;
     };
@@ -1540,6 +1543,7 @@ fn deliver(cpu: usize, sample: &[u64], files: &mut Files) -> bool {
             user: user.as_ref(),
             kernel_frames,
             user_frames,
+            deferred: cookie_part(&cookie),
             user_stack,
         },
     );
