@@ -35,7 +35,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::arp_cache::{PendingTable, RETRANS_TIME_NS};
+use crate::arp_cache::{NeighCont, PendingTable};
 use crate::ipv6::{icmp6_sock, ndp, slaac};
 use crate::pkt::{ip_checksum, write_eth_header, ETHERTYPE_IPV6, ETH_HDR_LEN};
 use crate::pkt_ipv6::{
@@ -392,7 +392,7 @@ pub(crate) fn process_fragment_in(
     }
 
     let mut expired = Vec::new();
-    let mut started = false;
+    let mut started = None;
     let done = {
         let mut all = FRAGS.lock();
         let frags = all.entry(net_ns_id).or_default();
@@ -409,7 +409,9 @@ pub(crate) fn process_fragment_in(
             None
         } else {
             if let alloc::collections::btree_map::Entry::Vacant(slot) = frags.queues.entry(key) {
-                started = true;
+                let deadline_ns = narf_scheduler::narf_time::monotonic_ns()
+                    .saturating_add(FRAG_REASSEMBLY_TIMEOUT_NS);
+                started = Some(deadline_ns);
                 let age = frags.next_age;
                 frags.next_age += 1;
                 let mem = core::mem::size_of::<FragBuf>();
@@ -421,8 +423,7 @@ pub(crate) fn process_fragment_in(
                     meat: 0,
                     nh: 0,
                     first_ns: now_ns,
-                    deadline_ns: narf_scheduler::narf_time::monotonic_ns()
-                        .saturating_add(FRAG_REASSEMBLY_TIMEOUT_NS),
+                    deadline_ns,
                     first_in: false,
                     last_in: false,
                     iface: String::new(),
@@ -435,8 +436,8 @@ pub(crate) fn process_fragment_in(
             queue_fragment(frags, &key, &fragment, nh, offset, end, more)
         }
     };
-    if started {
-        crate::ipv6::timer::arm_tick();
+    if let Some(deadline_ns) = started {
+        crate::ipv6::timer::arm_at(deadline_ns);
     }
     (done, expired)
 }
@@ -507,18 +508,21 @@ fn queue_fragment(
 }
 
 /// `ip6_frag_expire`: abandon every reassembly that has not completed within
-/// 60 seconds and tell its sender. Returns whether any is left.
-pub(crate) fn expire_reassemblies(now_ns: u64) -> bool {
+/// 60 seconds and tell its sender. Returns when the next one is due.
+pub(crate) fn expire_reassemblies(now_ns: u64) -> Option<u64> {
     let mut expired = Vec::new();
-    let left = {
+    let next = {
         let mut all = FRAGS.lock();
         for (net_ns_id, frags) in all.iter_mut() {
             frags.expire(*net_ns_id, |b| now_ns >= b.deadline_ns, &mut expired);
         }
-        all.values().any(|frags| !frags.queues.is_empty())
+        all.values()
+            .filter_map(|frags| frags.queues.get(frags.by_age.values().next()?))
+            .map(|oldest| oldest.deadline_ns)
+            .min()
     };
     send_reassembly_timeouts(&expired);
-    left
+    next
 }
 
 /// #1727(c): Time Exceeded code 1 for each reassembly that timed out (Linux
@@ -712,24 +716,22 @@ struct PendingUdp6 {
 }
 
 /// A packet on a neighbour's queue.
-#[derive(Debug)]
 enum Pending6 {
     Udp(PendingUdp6),
     Icmp(PendingIcmp6),
+    /// What its sender does once the neighbour answers, or does not
+    /// ([`neigh_output6`]).
+    Cont(NeighCont),
 }
 
 /// `nd_tbl`'s waiting packets, with the limits of `arp_tbl`'s.
 static PENDING6: IrqSafeSpinLock<PendingTable<[u8; 16], Pending6>> =
     IrqSafeSpinLock::new(PendingTable::new());
 
-/// How long a neighbour has to answer: MCAST_PROBES (3) solicitations,
-/// `RETRANS_TIME` apart.
-const ND_RESOLVE_NS: u64 = 3 * RETRANS_TIME_NS;
-
-/// Queue `packet`, of `len` bytes, on `neighbor` until it is resolved
-/// (`__neigh_event_send`). Neighbours that did not answer in time go first.
+/// Queue `packet`, of `len` bytes, on `neighbor` until it answers
+/// ([`neighbor_resolved`]) or is given up ([`neighbor_failed`]): the caller
+/// starts its resolution next (`__neigh_event_send`).
 fn queue_pending6(net_ns_id: u64, iface: &str, neighbor: [u8; 16], len: usize, packet: Pending6) {
-    expire_unresolved(narf_scheduler::narf_time::monotonic_ns());
     let key = (net_ns_id, String::from(iface), neighbor);
     let (dropped, overflowed) = PENDING6.lock().push(key, len, packet);
     drop(dropped);
@@ -738,15 +740,124 @@ fn queue_pending6(net_ns_id: u64, iface: &str, neighbor: [u8; 16], len: usize, p
     }
 }
 
-/// `neigh_invalidate`: a neighbour that has not answered by `now_ns` loses
-/// its queue and its unresolved entry; the next packet asks for it anew.
-pub(crate) fn expire_unresolved(now_ns: u64) {
-    let gone = PENDING6
+/// `neigh_output` for a caller that builds its own frames: run `cont` with the
+/// link-layer address of `neighbor` now if it is known, else queue it, `len`
+/// bytes, and ask for the address from `source`. The answer runs it; so does
+/// the neighbour's failure, with `None`.
+#[inline(never)]
+pub(crate) fn neigh_output6(
+    net_ns_id: u64,
+    iface_name: &str,
+    source: [u8; 16],
+    neighbor: [u8; 16],
+    len: usize,
+    cont: NeighCont,
+) {
+    if let Some(mac) = ndp::neigh_lookup_in(net_ns_id, iface_name, &neighbor) {
+        cont(Some(mac));
+        return;
+    }
+    queue_pending6(net_ns_id, iface_name, neighbor, len, Pending6::Cont(cont));
+    start_neighbor_resolution(net_ns_id, iface_name, source, neighbor);
+}
+
+/// Whether a packet waits for `neighbor`.
+pub(crate) fn has_pending6(net_ns_id: u64, iface_name: &str, neighbor: [u8; 16]) -> bool {
+    PENDING6
         .lock()
-        .remove_older(now_ns.saturating_sub(ND_RESOLVE_NS));
-    for ((ns, name, ip), queue) in gone {
-        drop(queue);
-        ndp::neigh_forget_incomplete_in(ns, &name, &ip);
+        .contains(&(net_ns_id, String::from(iface_name), neighbor))
+}
+
+/// `neigh_destroy`: the packets that wait for `neighbor` are freed
+/// (`arp_queue`), and nobody is told.
+pub(crate) fn drop_pending6(net_ns_id: u64, iface_name: String, neighbor: [u8; 16]) {
+    let queue = PENDING6.lock().remove(&(net_ns_id, iface_name, neighbor));
+    drop(queue);
+}
+
+/// The Destination Unreachable about an ICMPv6 message whose neighbour is
+/// silent, to this host's raw ICMPv6 sockets (`rawv6_local_deliver`): `ping`
+/// reads it there. There is none about an ICMPv6 error (`is_ineligible`).
+#[inline(never)]
+fn report_unreachable_icmp6(net_ns_id: u64, ifindex: u32, packet: PendingIcmp6) {
+    const INFORMATIONAL: u8 = 0x80;
+    let checksummed = |destination: [u8; 16], mut message: Vec<u8>| {
+        if let Some(field) = message.get_mut(2..4) {
+            field.copy_from_slice(&[0, 0]);
+        }
+        let sum = pseudo_checksum(packet.source, destination, NEXT_HEADER_ICMPV6, &message);
+        if let Some(field) = message.get_mut(2..4) {
+            field.copy_from_slice(&sum.to_be_bytes());
+        }
+        message
+    };
+    if packet
+        .body
+        .first()
+        .is_none_or(|typ| typ & INFORMATIONAL == 0)
+    {
+        return;
+    }
+    let mut quoted = Ipv6Header {
+        version: 6,
+        payload_length: packet.body.len() as u16,
+        next_header: NEXT_HEADER_ICMPV6,
+        hop_limit: packet.hop_limit,
+        src_ip: packet.source,
+        dst_ip: packet.destination,
+        ..Default::default()
+    }
+    .encode()
+    .to_vec();
+    quoted.extend_from_slice(&checksummed(packet.destination, packet.body));
+    let code = crate::pkt_ipv6::ICMPV6_DU_ADDR_UNREACHABLE;
+    let error = checksummed(
+        packet.source,
+        crate::pkt_ipv6::destination_unreachable(code, &quoted),
+    );
+    icmp6_sock::on_rx_on(
+        net_ns_id,
+        ifindex,
+        64,
+        packet.source,
+        packet.source,
+        ICMPV6_DESTINATION_UNREACHABLE,
+        code,
+        &error,
+    );
+}
+
+/// `neigh_invalidate`: `neighbor` did not answer, or was removed. The packets
+/// that wait for it are dropped and their sockets told (`ndisc_error_report` →
+/// `ip6_link_failure`: Destination Unreachable, address unreachable, from this
+/// host to itself).
+#[inline(never)]
+pub(crate) fn neighbor_failed(net_ns_id: u64, iface_name: &str, neighbor: [u8; 16]) {
+    /// What an ICMPv6 error quotes of a packet behind its IPv6 header.
+    const MAX_QUOTED: usize = crate::pkt_ipv6::ICMPV6_MAX_INVOKING_LEN - IPV6_HDR_LEN;
+    let key = (net_ns_id, String::from(iface_name), neighbor);
+    let queue = PENDING6.lock().remove(&key);
+    let Some(queue) = queue else {
+        return;
+    };
+    let ifindex = crate::iface::lookup_in(net_ns_id, iface_name).map_or(0, |entry| entry.ifindex);
+    for packet in queue.into_frames() {
+        match packet {
+            Pending6::Udp(packet) => notify_udp6_error(
+                net_ns_id,
+                ifindex,
+                packet.source,
+                [
+                    ICMPV6_DESTINATION_UNREACHABLE,
+                    crate::pkt_ipv6::ICMPV6_DU_ADDR_UNREACHABLE,
+                ],
+                0,
+                (packet.source, packet.destination),
+                &packet.udp[..packet.udp.len().min(MAX_QUOTED)],
+            ),
+            Pending6::Icmp(packet) => report_unreachable_icmp6(net_ns_id, ifindex, packet),
+            Pending6::Cont(cont) => cont(None),
+        }
     }
 }
 
@@ -788,6 +899,7 @@ pub fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8; 16], m
                     packet.priority,
                 );
             }
+            Pending6::Cont(cont) => cont(Some(mac)),
         }
     }
 }
@@ -1227,21 +1339,6 @@ pub(crate) fn start_neighbor_resolution(
         ndp::Resolution::Known(mac) => neighbor_resolved(net_ns_id, iface_name, target, mac),
         ndp::Resolution::UnderWay => {}
     }
-}
-
-/// The link-layer address of `neighbor`, for a caller that does not queue its
-/// packet: an unknown one is asked for, so that a later try finds it.
-pub(crate) fn neigh_resolve(
-    net_ns_id: u64,
-    iface_name: &str,
-    source: [u8; 16],
-    neighbor: [u8; 16],
-) -> Option<[u8; 6]> {
-    let known = ndp::neigh_lookup_in(net_ns_id, iface_name, &neighbor);
-    if known.is_none() {
-        start_neighbor_resolution(net_ns_id, iface_name, source, neighbor);
-    }
-    known
 }
 
 /// `ndisc_solicit`: send the solicitation a neighbour is due, to its known
@@ -2551,6 +2648,7 @@ fn handle_icmp6(
                     }
                 }
             }
+            notify_quoted_udp6(iface, src_ip, body);
             deliver_raw();
             true
         }
@@ -2558,6 +2656,7 @@ fn handle_icmp6(
             if let Some(net_ns_id) = crate::iface::lookup(iface).map(|entry| entry.net_ns_id) {
                 update_path_mtu(net_ns_id, iface, ifindex, body);
             }
+            notify_quoted_udp6(iface, src_ip, body);
             deliver_raw();
             true
         }
@@ -2735,6 +2834,135 @@ fn handle_icmp6(
             true
         }
     }
+}
+
+// ── Errors for UDP sockets (`__udp6_lib_err`) ───────────────────────
+
+/// An ICMPv6 error about a UDP datagram that `local` sent to `peer`.
+#[derive(Clone, Debug)]
+pub struct Udp6IcmpError {
+    pub net_ns_id: u64,
+    /// The interface the error arrived on, 0 if unknown.
+    pub ifindex: u32,
+    /// Who sent the error.
+    pub offender_ip: [u8; 16],
+    pub local_ip: [u8; 16],
+    pub local_port: u16,
+    pub peer_ip: [u8; 16],
+    pub peer_port: u16,
+    pub icmp_type: u8,
+    pub icmp_code: u8,
+    /// The error's second word: the MTU of a Packet Too Big, the pointer of a
+    /// Parameter Problem (`ee_info`).
+    pub info: u32,
+    /// See [`icmpv6_err_convert`].
+    pub errno: i32,
+    pub fatal: bool,
+    /// As much of the datagram's payload as the error quotes, which
+    /// `recvmsg(MSG_ERRQUEUE)` returns.
+    pub payload: Vec<u8>,
+}
+
+/// `icmpv6_err_convert`: the errno of an ICMPv6 error, and whether a connected
+/// socket hears of it without asking for errors (`IPV6_RECVERR`).
+pub fn icmpv6_err_convert(icmp_type: u8, icmp_code: u8) -> (i32, bool) {
+    use narf_lib::errno as e;
+    let (errno, fatal) = match (icmp_type, icmp_code) {
+        (ICMPV6_DESTINATION_UNREACHABLE, 0) => (e::ENETUNREACH, false),
+        (ICMPV6_DESTINATION_UNREACHABLE, 2 | 3) => (e::EHOSTUNREACH, false),
+        (ICMPV6_DESTINATION_UNREACHABLE, 4) => (e::ECONNREFUSED, true),
+        (ICMPV6_DESTINATION_UNREACHABLE, 1 | 5 | 6) => (e::EACCES, true),
+        (ICMPV6_DESTINATION_UNREACHABLE | ICMPV6_PARAMETER_PROBLEM, _) => (e::EPROTO, true),
+        (ICMPV6_PACKET_TOO_BIG, _) => (e::EMSGSIZE, false),
+        (ICMPV6_TIME_EXCEEDED, _) => (e::EHOSTUNREACH, false),
+        _ => (e::EPROTO, false),
+    };
+    (errno as i32, fatal)
+}
+
+/// Tells the userspace layer's AF_INET6 datagram sockets of an error.
+pub type Udp6ErrorHook = fn(&Udp6IcmpError);
+
+static UDP6_ERROR_HOOK: IrqSafeSpinLock<Option<Udp6ErrorHook>> = IrqSafeSpinLock::new(None);
+
+/// Install the userspace layer's error input. Called once at boot.
+pub fn install_udp6_error_hook(hook: Udp6ErrorHook) {
+    *UDP6_ERROR_HOOK.lock() = Some(hook);
+}
+
+/// Take the hook out again. Test-only.
+#[doc(hidden)]
+pub fn __take_udp6_error_hook_for_test() -> Option<Udp6ErrorHook> {
+    UDP6_ERROR_HOOK.lock().take()
+}
+
+/// Tell the socket that sent `udp`, a UDP header and what follows it, from the
+/// first address of `flow` to the second, of the error `[type, code]`.
+fn notify_udp6_error(
+    net_ns_id: u64,
+    ifindex: u32,
+    offender_ip: [u8; 16],
+    [icmp_type, icmp_code]: [u8; 2],
+    info: u32,
+    flow: ([u8; 16], [u8; 16]),
+    udp: &[u8],
+) {
+    let hook = *UDP6_ERROR_HOOK.lock();
+    let (Some(hook), Some(ports)) = (hook, udp.get(..4)) else {
+        return;
+    };
+    let (errno, fatal) = icmpv6_err_convert(icmp_type, icmp_code);
+    hook(&Udp6IcmpError {
+        net_ns_id,
+        ifindex,
+        offender_ip,
+        local_ip: flow.0,
+        local_port: u16::from_be_bytes([ports[0], ports[1]]),
+        peer_ip: flow.1,
+        peer_port: u16::from_be_bytes([ports[2], ports[3]]),
+        icmp_type,
+        icmp_code,
+        info,
+        errno,
+        fatal,
+        payload: udp.get(8..).unwrap_or_default().to_vec(),
+    });
+}
+
+/// `icmpv6_notify`: if the packet that the ICMPv6 error `body` from
+/// `offender_ip` quotes is a UDP datagram, tell the socket that sent it.
+#[inline(never)]
+fn notify_quoted_udp6(iface: &str, offender_ip: [u8; 16], body: &[u8]) {
+    let (Some(entry), Some(quoted)) = (crate::iface::lookup(iface), body.get(8..)) else {
+        return;
+    };
+    let Ok(sent) = Ipv6Header::decode(quoted) else {
+        return;
+    };
+    let payload = &quoted[IPV6_HDR_LEN..];
+    if sent.next_header == NEXT_HEADER_FRAGMENT
+        && payload
+            .get(2..4)
+            .is_none_or(|word| u16::from_be_bytes([word[0], word[1]]) & 0xFFF8 != 0)
+    {
+        // Only a first fragment has the ports.
+        return;
+    }
+    let udp = skip_extension_headers(sent.next_header, payload)
+        .filter(|l4| l4.proto == NEXT_HEADER_UDP)
+        .and_then(|l4| payload.get(l4.offset..));
+    let Some(udp) = udp else {
+        return;
+    };
+    notify_udp6_error(
+        entry.net_ns_id,
+        entry.ifindex,
+        offender_ip,
+        [body[0], body[1]],
+        u32::from_be_bytes([body[4], body[5], body[6], body[7]]),
+        (sent.src_ip, sent.dst_ip),
+        udp,
+    );
 }
 
 // ── Path MTU (`ip6_rt_update_pmtu`) ─────────────────────────────────
