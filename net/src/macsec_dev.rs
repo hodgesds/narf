@@ -876,7 +876,10 @@ pub(crate) fn macsec_dellink(dev: &Arc<MacsecDev>) {
     common_dellink_locked(dev, None);
 }
 
-/// `macsec_common_dellink`; `gone` as for [`macsec_unlink`].
+/// `macsec_common_dellink`; `gone` as for [`macsec_unlink`]. It and
+/// [`crate::iface::unregister`] lead to each other for a device on top of this
+/// one, so both are out of line and neither calls itself.
+#[inline(never)]
 fn common_dellink_locked(dev: &Arc<MacsecDev>, gone: Option<&crate::iface::NetIfaceSnapshot>) {
     if dev.dead.swap(true, Ordering::AcqRel) {
         return;

@@ -279,7 +279,7 @@ fn neigh_del_timer(name: &str, ip: [u8; 4]) {
 }
 
 /// Every resolution timer on `name` stops (the interface is going away).
-/// Out of line: the caller is on a deep device teardown path.
+/// Out of line: `iface::unregister` is on a deep device teardown path.
 #[inline(never)]
 pub(crate) fn neigh_del_timers_on(name: &str) {
     let gone: alloc::vec::Vec<alloc::sync::Arc<NeighTimer>> = {
