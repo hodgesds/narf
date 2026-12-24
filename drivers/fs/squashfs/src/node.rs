@@ -58,7 +58,7 @@ impl<B: BlockDevice + 'static> SquashfsNode<B> {
     /// lossy `Stat::mtime_cycles`. Linux's `squashfs_new_inode` sets atime
     /// and ctime to the inode's mtime (SquashFS stores no other time).
     fn attrs(&self) -> narf_filesystem::InodeAttrs {
-        let ns = self.inode.mtime_ns();
+        let ns = self.inode.mtime_ns().into();
         narf_filesystem::InodeAttrs {
             atime_ns: ns,
             ctime_ns: ns,
@@ -165,7 +165,11 @@ impl<B: BlockDevice + 'static> FileOps for SquashfsNode<B> {
         Box::pin(async { Err(FsError::ReadOnly) })
     }
 
-    fn set_times(&self, _atime_ns: Option<u64>, _mtime_ns: Option<u64>) -> Result<(), FsError> {
+    fn set_times(
+        &self,
+        _atime_ns: Option<narf_filesystem::WallNs>,
+        _mtime_ns: Option<narf_filesystem::WallNs>,
+    ) -> Result<(), FsError> {
         Err(FsError::ReadOnly)
     }
 
@@ -319,8 +323,8 @@ impl<B: BlockDevice + 'static> DirOps for SquashfsNode<B> {
     /// The directory inode's on-disk mtime. Without it every SquashFS
     /// directory stat'd as the epoch, so fontconfig judged every font cache
     /// stale and rescanned all fonts on application start.
-    fn dir_mtime_ns(&self) -> u64 {
-        self.inode.mtime_ns()
+    fn dir_mtime_ns(&self) -> narf_filesystem::WallNs {
+        self.inode.mtime_ns().into()
     }
 
     fn unlink<'a>(&'a self, _name: &'a str) -> FsFuture<'a, ()> {

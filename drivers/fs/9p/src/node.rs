@@ -122,9 +122,9 @@ impl NinepNode {
         let t = (*self.times.lock()).unwrap_or_default();
         narf_filesystem::InodeAttrs {
             dev: self.session.dev(),
-            atime_ns: t.atime_ns,
-            ctime_ns: t.ctime_ns,
-            mtime_ns: t.mtime_ns,
+            atime_ns: t.atime_ns.into(),
+            ctime_ns: t.ctime_ns.into(),
+            mtime_ns: t.mtime_ns.into(),
             ..Default::default()
         }
     }
@@ -565,8 +565,8 @@ impl DirOps for NinepNode {
     }
 
     /// The directory's mtime from its last `Rstat`, not the epoch.
-    fn dir_mtime_ns(&self) -> u64 {
-        self.times.lock().map_or(0, |t| t.mtime_ns)
+    fn dir_mtime_ns(&self) -> narf_filesystem::WallNs {
+        self.times.lock().map_or(0, |t| t.mtime_ns.into())
     }
 
     fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {

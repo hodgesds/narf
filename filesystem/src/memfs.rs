@@ -31,7 +31,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
@@ -40,8 +40,8 @@ use crate::posix_acl::{
 };
 use crate::{
     CacheStat, DirEntry, DirOps, FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture,
-    FsInstance, FsStat, InodeAttrs, Mode, QuotaKind, Stat, IIF_BGRACE, IIF_FLAGS, IIF_IGRACE,
-    QIF_ALL, QIF_BLIMITS, QIF_BTIME, QIF_ILIMITS, QIF_INODES, QIF_ITIME, QIF_SPACE,
+    FsInstance, FsStat, InodeAttrs, Mode, QuotaKind, Stat, WallNs, IIF_BGRACE, IIF_FLAGS,
+    IIF_IGRACE, QIF_ALL, QIF_BLIMITS, QIF_BTIME, QIF_ILIMITS, QIF_INODES, QIF_ITIME, QIF_SPACE,
 };
 
 const PAGE_SIZE: u64 = 4096;
@@ -1240,15 +1240,20 @@ use crate::inode_id::alloc_anon_dev;
 
 /// Wall-clock nanoseconds since the epoch, the unit every inode timestamp
 /// is stored in.
-fn wall_now_ns() -> u64 {
-    let w = narf_time::now_wall();
-    (w.secs.max(0) as u64).saturating_mul(1_000_000_000) + w.nanos as u64
+fn wall_now_ns() -> i64 {
+    stored_ns(narf_time::now_wall().as_nanos())
+}
+
+/// LINUX-GAP: tmpfs takes any 64-bit second. An `i64` of nanoseconds ends in
+/// the years 1677 and 2262, so a time outside them is stored as the nearest.
+fn stored_ns(ns: WallNs) -> i64 {
+    ns.clamp(i64::MIN.into(), i64::MAX.into()) as i64
 }
 
 /// Linux `RELATIME_DISCARD_SECS`-equivalent: relatime refreshes an atime
 /// that is more than a day stale even when nothing else changed
 /// (`fs/inode.c::relatime_need_update`).
-const RELATIME_STALE_NS: u64 = 24 * 60 * 60 * 1_000_000_000;
+const RELATIME_STALE_NS: i64 = 24 * 60 * 60 * 1_000_000_000;
 
 /// An inode's three timestamps, in wall-clock nanoseconds.
 ///
@@ -1259,9 +1264,9 @@ const RELATIME_STALE_NS: u64 = 24 * 60 * 60 * 1_000_000_000;
 /// synchronisation point.
 #[derive(Debug)]
 struct Times {
-    atime_ns: AtomicU64,
-    mtime_ns: AtomicU64,
-    ctime_ns: AtomicU64,
+    atime_ns: AtomicI64,
+    mtime_ns: AtomicI64,
+    ctime_ns: AtomicI64,
 }
 
 impl Times {
@@ -1270,9 +1275,9 @@ impl Times {
     fn now() -> Self {
         let now = wall_now_ns();
         Self {
-            atime_ns: AtomicU64::new(now),
-            mtime_ns: AtomicU64::new(now),
-            ctime_ns: AtomicU64::new(now),
+            atime_ns: AtomicI64::new(now),
+            mtime_ns: AtomicI64::new(now),
+            ctime_ns: AtomicI64::new(now),
         }
     }
 
@@ -1315,16 +1320,33 @@ impl Times {
         }
     }
 
-    fn atime(&self) -> u64 {
-        self.atime_ns.load(Ordering::Relaxed)
+    /// `simple_setattr` for a timestamp change: `None` leaves a time alone.
+    fn set(&self, atime_ns: Option<WallNs>, mtime_ns: Option<WallNs>) {
+        // `notify_change` with ATTR_ATIME/ATTR_MTIME also sets ctime:
+        // "For the ATTR_*TIME cases the caller ... setattr_copy() updates
+        // the ctime". So an explicit utimensat leaves a ctime of now, not
+        // the time it set.
+        if let Some(ns) = atime_ns {
+            self.atime_ns.store(stored_ns(ns), Ordering::Relaxed);
+        }
+        if let Some(ns) = mtime_ns {
+            self.mtime_ns.store(stored_ns(ns), Ordering::Relaxed);
+        }
+        if atime_ns.is_some() || mtime_ns.is_some() {
+            self.touch_ctime();
+        }
     }
 
-    fn mtime(&self) -> u64 {
-        self.mtime_ns.load(Ordering::Relaxed)
+    fn atime(&self) -> WallNs {
+        self.atime_ns.load(Ordering::Relaxed).into()
     }
 
-    fn ctime(&self) -> u64 {
-        self.ctime_ns.load(Ordering::Relaxed)
+    fn mtime(&self) -> WallNs {
+        self.mtime_ns.load(Ordering::Relaxed).into()
+    }
+
+    fn ctime(&self) -> WallNs {
+        self.ctime_ns.load(Ordering::Relaxed).into()
     }
 }
 
@@ -2409,20 +2431,8 @@ impl FileOps for MemFile {
         })
     }
 
-    fn set_times(&self, atime_ns: Option<u64>, mtime_ns: Option<u64>) -> Result<(), FsError> {
-        // `notify_change` with ATTR_ATIME/ATTR_MTIME also sets ctime:
-        // "For the ATTR_*TIME cases the caller ... setattr_copy() updates
-        // the ctime". So an explicit utimensat leaves a ctime of now, not
-        // the time it set.
-        if let Some(ns) = atime_ns {
-            self.times.atime_ns.store(ns, Ordering::Relaxed);
-        }
-        if let Some(ns) = mtime_ns {
-            self.times.mtime_ns.store(ns, Ordering::Relaxed);
-        }
-        if atime_ns.is_some() || mtime_ns.is_some() {
-            self.times.touch_ctime();
-        }
+    fn set_times(&self, atime_ns: Option<WallNs>, mtime_ns: Option<WallNs>) -> Result<(), FsError> {
+        self.times.set(atime_ns, mtime_ns);
         Ok(())
     }
 
@@ -2479,7 +2489,7 @@ impl FileOps for MemFile {
             // `* cycles_per_ns()` here and `/ cycles_per_ns()` there,
             // self-cancelling ONLY while both were the same truncated
             // integer.
-            mtime_cycles: narf_time::ns_to_cycles(self.times.mtime()),
+            mtime_cycles: crate::wall_ns_to_cycles(self.times.mtime()),
         }
     }
 
@@ -2944,6 +2954,11 @@ impl FileOps for MemSymlink {
         })
     }
 
+    fn set_times(&self, atime_ns: Option<WallNs>, mtime_ns: Option<WallNs>) -> Result<(), FsError> {
+        self.times.set(atime_ns, mtime_ns);
+        Ok(())
+    }
+
     fn inode_attrs(&self) -> InodeAttrs {
         InodeAttrs {
             // A symlink is never hard-linked by NARF's namespace ops.
@@ -3057,6 +3072,11 @@ impl FileOps for MemSpecial {
         self.rdev
     }
 
+    fn set_times(&self, atime_ns: Option<WallNs>, mtime_ns: Option<WallNs>) -> Result<(), FsError> {
+        self.times.set(atime_ns, mtime_ns);
+        Ok(())
+    }
+
     fn inode_attrs(&self) -> InodeAttrs {
         InodeAttrs {
             nlink: 1,
@@ -3135,6 +3155,11 @@ impl FileOps for MemFifo {
 
     fn fifo_shared(&self) -> Option<Arc<crate::fifo::FifoShared>> {
         self.node.fifo_shared()
+    }
+
+    fn set_times(&self, atime_ns: Option<WallNs>, mtime_ns: Option<WallNs>) -> Result<(), FsError> {
+        self.times.set(atime_ns, mtime_ns);
+        Ok(())
     }
 
     fn inode_attrs(&self) -> InodeAttrs {
@@ -3993,7 +4018,16 @@ impl DirOps for MemDir {
         })
     }
 
-    fn dir_mtime_ns(&self) -> u64 {
+    fn set_dir_times_async<'a>(
+        &'a self,
+        atime_ns: Option<WallNs>,
+        mtime_ns: Option<WallNs>,
+    ) -> FsFuture<'a, ()> {
+        self.times.set(atime_ns, mtime_ns);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn dir_mtime_ns(&self) -> WallNs {
         self.times.mtime()
     }
 

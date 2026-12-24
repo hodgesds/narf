@@ -644,7 +644,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if let Some(perms) = mode {
             inode.mode = (inode.mode & 0xF000) | (perms & 0o7777);
         }
-        inode.touch_ctime(Self::now_secs());
+        inode.touch_ctime(self.current_time());
         // Overlay the authoritative inode on the raw slot. `encode_into`
         // writes neither `i_file_acl` nor the in-inode region, so the
         // attribute bytes laid out above survive; `i_file_acl` is then

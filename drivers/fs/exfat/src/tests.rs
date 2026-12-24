@@ -933,13 +933,13 @@ fn smoke_exfat_file_reports_exact_times() -> TestResult {
     };
     let want_m = (1_700_000_000 - 7200) * NS + 570_000_000;
     let attrs = file.inode_attrs();
-    if attrs.mtime_ns != want_m {
+    if attrs.mtime_ns != want_m.into() {
         return TestResult::Fail("file mtime_ns is not LastModified in UTC with 10 ms");
     }
-    if attrs.ctime_ns != want_m {
+    if attrs.ctime_ns != want_m.into() {
         return TestResult::Fail("exFAT ctime must equal mtime (exfat_fill_inode)");
     }
-    if attrs.atime_ns != 1_700_006_400 * NS {
+    if attrs.atime_ns != (1_700_006_400 * NS).into() {
         return TestResult::Fail("file atime_ns is not LastAccessed");
     }
     if file.stat().mtime_cycles != narf_time::ns_to_cycles(want_m) {
@@ -968,22 +968,22 @@ fn smoke_exfat_dir_reports_mtime() -> TestResult {
         (exfat_ts(2000, 2, 29, 0, 0, 0), 0x80),
     );
     let device = RamBlockDevice::from_image(LBS as u32, img);
-    let before = narf_time::now_wall().as_nanos().max(0) as u64;
+    let before = narf_time::now_wall().as_nanos().max(0);
     let volume = match poll_once(ExfatVolume::mount(device, DomainId::DRIVER_0)) {
         Some(Ok(v)) => v,
         _ => return TestResult::Fail("mount failed"),
     };
-    let after = narf_time::now_wall().as_nanos().max(0) as u64;
+    let after = narf_time::now_wall().as_nanos().max(0);
     let root = volume.root();
     let sub = match poll_once(root.lookup_dir_async("sub")) {
         Some(Ok(d)) => d,
         _ => return TestResult::Fail("lookup_dir sub failed"),
     };
-    if sub.dir_mtime_ns() != 951_827_696 * NS {
+    if sub.dir_mtime_ns() != (951_827_696 * NS).into() {
         return TestResult::Fail("subdirectory dir_mtime_ns is not LastModified");
     }
     let attrs = sub.inode_attrs();
-    if attrs.mtime_ns != 951_827_696 * NS || attrs.atime_ns != 951_782_400 * NS {
+    if attrs.mtime_ns != (951_827_696 * NS).into() || attrs.atime_ns != (951_782_400 * NS).into() {
         return TestResult::Fail("subdirectory InodeAttrs times are not exact");
     }
     let rm = root.dir_mtime_ns();
@@ -993,8 +993,9 @@ fn smoke_exfat_dir_reports_mtime() -> TestResult {
     if rm % 10_000_000 != 0 || root.inode_attrs().mtime_ns != rm {
         return TestResult::Fail("root mtime not truncated to the 10 ms granularity");
     }
-    let rs = rm / NS;
-    if root.inode_attrs().atime_ns != (rs - rs % 2) * NS {
+    let ns = narf_filesystem::WallNs::from(NS);
+    let rs = rm / ns;
+    if root.inode_attrs().atime_ns != (rs - rs % 2) * ns {
         return TestResult::Fail("root atime not rounded down to 2 seconds");
     }
     TestResult::Pass
@@ -1235,11 +1236,11 @@ fn smoke_exfat_write_path_round_trip() -> TestResult {
 
     // set-times and set-perms (READ_ONLY bit) round-trip.
     let when = 1_700_000_000_000_000_000u64;
-    match poll_once(file.set_times_async(Some(when), Some(when))) {
+    match poll_once(file.set_times_async(Some(when.into()), Some(when.into()))) {
         Some(Ok(())) => {}
         _ => return TestResult::Fail("set_times failed"),
     }
-    if file.inode_attrs().mtime_ns != when {
+    if file.inode_attrs().mtime_ns != when.into() {
         return TestResult::Fail("set_times mtime not reported");
     }
     match poll_once(file.set_perms(0o444)) {

@@ -115,14 +115,9 @@ fn itype_file_type(t: u8) -> FileType {
     }
 }
 
-/// A timestamp in nanoseconds; times before 1970 read as 1970.
-fn ts_ns((sec, nsec): (i64, u32)) -> u64 {
-    if sec < 0 {
-        return 0;
-    }
-    (sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(u64::from(nsec))
+/// A timestamp in nanoseconds.
+fn ts_ns((sec, nsec): (i64, u32)) -> narf_filesystem::WallNs {
+    narf_filesystem::wall_ns(sec, nsec)
 }
 
 impl UbifsNode {
@@ -486,7 +481,7 @@ impl FileOps for UbifsNode {
                 file_type: file_type(self.inode.mode),
                 perms: (self.inode.mode & 0o7777) as u16,
             },
-            mtime_cycles: narf_time::ns_to_cycles(ts_ns(self.inode.mtime)),
+            mtime_cycles: narf_filesystem::wall_ns_to_cycles(ts_ns(self.inode.mtime)),
         }
     }
 
@@ -538,7 +533,7 @@ impl DirOps for UbifsNode {
         (self.inode.uid, self.inode.gid)
     }
 
-    fn dir_mtime_ns(&self) -> u64 {
+    fn dir_mtime_ns(&self) -> narf_filesystem::WallNs {
         ts_ns(self.inode.mtime)
     }
 

@@ -1223,7 +1223,7 @@ fn smoke_ext2_write_updates_times_on_overwrite() -> TestResult {
     if !matches!(poll_once(volume.write_inode(12, &inode)), Some(Ok(()))) {
         return TestResult::Fail("could not backdate the file inode");
     }
-    if file.inode_attrs().mtime_ns != (OLD as u64) * 1_000_000_000 {
+    if file.inode_attrs().mtime_ns != narf_filesystem::wall_ns(OLD.into(), 0) {
         return TestResult::Fail("the backdated mtime did not reach the node");
     }
     // In-place overwrite: one byte at offset 0, no size or block change.
@@ -1243,7 +1243,10 @@ fn smoke_ext2_write_updates_times_on_overwrite() -> TestResult {
     {
         return TestResult::Fail("the overwrite did not move mtime and ctime to now");
     }
-    // ...and on disk, not just in the cache.
+    // ...and on disk after a sync, not just in the cache.
+    if !matches!(poll_once(file.syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("syncfs failed");
+    }
     let inode = match poll_once(volume.read_inode(12)) {
         Some(Ok(i)) => i,
         _ => return TestResult::Fail("could not re-read the file inode"),
@@ -1351,7 +1354,7 @@ fn smoke_ext2_mmap_store_updates_times() -> TestResult {
     if !matches!(poll_once(volume.write_inode(12, &inode)), Some(Ok(()))) {
         return TestResult::Fail("could not backdate the file inode");
     }
-    if file.inode_attrs().mtime_ns != (OLD as u64) * 1_000_000_000 {
+    if file.inode_attrs().mtime_ns != narf_filesystem::wall_ns(OLD.into(), 0) {
         return TestResult::Fail("the backdated mtime did not reach the node");
     }
     // Fault the first page in, as MAP_SHARED does: clean, so not writable.
@@ -6773,7 +6776,10 @@ fn smoke_ext2_inode_touch_ctime_only() -> TestResult {
     // touch_ctime must not change mtime.
     let mut inode = Inode::new_regular(0o644);
     inode.mtime = 1_000;
-    inode.touch_ctime(9_999);
+    inode.touch_ctime(crate::inode::InodeTime::new(
+        narf_filesystem::wall_ns(9_999, 0),
+        256,
+    ));
     if inode.ctime != 9_999 {
         return TestResult::Fail("touch_ctime did not update ctime");
     }
@@ -9014,14 +9020,14 @@ fn smoke_ext2_extra_timestamps_round_trip() -> TestResult {
     let Some(mut inode) = Inode::parse(&buf) else {
         return TestResult::Fail("256-byte inode did not parse");
     };
-    let want = u64::from(MTIME) * 1_000_000_000 + u64::from(NSEC);
+    let want = narf_filesystem::wall_ns(MTIME.into(), NSEC);
     if inode.mtime_ns() != want {
         return TestResult::Fail("i_mtime_extra nanoseconds were not decoded");
     }
-    if inode.atime_ns() != (u64::from(MTIME) + (1 << 32)) * 1_000_000_000 + 7 {
+    if inode.atime_ns() != narf_filesystem::wall_ns(i64::from(MTIME) + (1 << 32), 7) {
         return TestResult::Fail("i_atime_extra epoch bits were not applied");
     }
-    if inode.ctime_ns() != u64::from(MTIME) * 1_000_000_000 {
+    if inode.ctime_ns() != narf_filesystem::wall_ns(MTIME.into(), 0) {
         return TestResult::Fail("a zero i_ctime_extra did not decode as whole seconds");
     }
     // Unchanged seconds: the extra word is written back as-is.
@@ -9033,7 +9039,7 @@ fn smoke_ext2_extra_timestamps_round_trip() -> TestResult {
     }
     // Rewritten at seconds precision: the old fraction must not survive.
     inode.mtime = MTIME + 5;
-    if inode.mtime_ns() != u64::from(MTIME + 5) * 1_000_000_000 {
+    if inode.mtime_ns() != narf_filesystem::wall_ns((MTIME + 5).into(), 0) {
         return TestResult::Fail("a rewritten i_mtime kept the old nanoseconds");
     }
     inode.encode_into(&mut out);
@@ -9044,12 +9050,161 @@ fn smoke_ext2_extra_timestamps_round_trip() -> TestResult {
     let Some(small) = Inode::parse(&buf[..128]) else {
         return TestResult::Fail("128-byte inode did not parse");
     };
-    if small.mtime_ns() != u64::from(MTIME) * 1_000_000_000 {
+    if small.mtime_ns() != narf_filesystem::wall_ns(MTIME.into(), 0) {
         return TestResult::Fail("a 128-byte inode reported sub-second time");
     }
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext2_extra_timestamps_round_trip);
+
+/// `utimensat` stores atime and mtime of any inode as Linux does
+/// (`ext4_setattr`, `timestamp_truncate`, `ext4_encode_extra_time`): to the
+/// nanosecond, before 1970 and past 2038, held to what the inode has room for,
+/// with ctime moved to now. A remount reads back the same.
+fn smoke_ext4_set_times_reaches_the_disk() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{wall_ns, FsInstance, InodeAttrs, WallNs};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    // (inode size, time given, time stored)
+    const LAST: i64 = (3 << 32) + i32::MAX as i64;
+    let cases: [(u16, (i64, u32), (i64, u32)); 9] = [
+        (
+            256,
+            (1_700_000_000, 123_456_789),
+            (1_700_000_000, 123_456_789),
+        ),
+        (256, (0, 0), (0, 0)),
+        (256, (-315_619_200, 5), (-315_619_200, 5)), // 1960
+        (
+            256,
+            (4_102_444_800, 999_999_999),
+            (4_102_444_800, 999_999_999),
+        ), // 2100
+        (256, (i64::MAX, 7), (LAST, 0)),
+        (256, (i64::MIN, 7), (i32::MIN.into(), 0)),
+        // No room for nanoseconds or for the years past 2038.
+        (128, (1_700_000_000, 123_456_789), (1_700_000_000, 0)),
+        (128, (-315_619_200, 5), (-315_619_200, 0)),
+        (128, (4_102_444_800, 1), (i32::MAX.into(), 0)),
+    ];
+    let other = wall_ns(1_600_000_000, 0);
+    for (inode_size, (secs, nanos), (want_secs, want_nanos)) in cases {
+        let (given, want) = (wall_ns(secs, nanos), wall_ns(want_secs, want_nanos));
+        let device =
+            RamBlockDevice::from_image(512, build_ext4_extent_image_sized(b"data", inode_size));
+        let Some(Ok(volume)) = poll_once(Ext2Volume::mount(device.clone(), DomainId::DRIVER_0))
+        else {
+            return TestResult::Fail("ext4 fixture did not mount");
+        };
+        let root = volume.root();
+        if !matches!(poll_once(root.mkdir("dir")), Some(Ok(_)))
+            || !matches!(poll_once(root.symlink("link", "data")), Some(Ok(_)))
+        {
+            return TestResult::Fail("could not make a directory and a symlink");
+        }
+        let times = |a: InodeAttrs| -> (WallNs, WallNs) { (a.atime_ns, a.mtime_ns) };
+        for name in ["data", "dir", "link"] {
+            let Some(Ok(node)) = poll_once(root.lookup_async(name)) else {
+                return TestResult::Fail("lookup failed");
+            };
+            if !matches!(
+                poll_once(node.set_times_async(Some(other), Some(given))),
+                Some(Ok(()))
+            ) {
+                return TestResult::Fail("ext4 refused to set a time");
+            }
+            if times(node.inode_attrs()) != (other, want) {
+                return TestResult::Fail("stat does not show the times just set");
+            }
+            // `UTIME_OMIT` leaves the other one alone.
+            if !matches!(
+                poll_once(node.set_times_async(Some(given), None)),
+                Some(Ok(()))
+            ) || times(node.inode_attrs()) != (want, want)
+            {
+                return TestResult::Fail("setting atime alone went wrong");
+            }
+            if [given, want, other].contains(&node.inode_attrs().ctime_ns) && want != 0 {
+                return TestResult::Fail("ctime took the time given instead of now");
+            }
+        }
+        // A directory by its `DirOps`.
+        let Some(Ok(dir)) = poll_once(root.lookup_dir_async("dir")) else {
+            return TestResult::Fail("lookup_dir failed");
+        };
+        if !matches!(
+            poll_once(dir.set_dir_times_async(None, Some(other))),
+            Some(Ok(()))
+        ) || dir.dir_mtime_ns() != other
+        {
+            return TestResult::Fail("a directory's mtime was not set");
+        }
+        if !matches!(poll_once(volume.sync_filesystem()), Some(Ok(()))) {
+            return TestResult::Fail("sync failed");
+        }
+        drop((dir, root, volume));
+        let Some(Ok(again)) = poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) else {
+            return TestResult::Fail("remount failed");
+        };
+        for (name, mtime) in [("data", want), ("dir", other), ("link", want)] {
+            let Some(Ok(node)) = poll_once(again.root().lookup_async(name)) else {
+                return TestResult::Fail("lookup after the remount failed");
+            };
+            if times(node.inode_attrs()) != (want, mtime) {
+                return TestResult::Fail("the times did not survive a remount");
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_set_times_reaches_the_disk);
+
+/// The times ext4 stamps itself have nanoseconds too (`current_time`), and a
+/// run of writes within one tick changes them once, as on Linux.
+fn smoke_ext4_stamps_have_nanoseconds() -> TestResult {
+    use crate::inode::{Inode, InodeTime};
+
+    let at = |ns| InodeTime::new(narf_filesystem::wall_ns(1_700_000_000, ns), 256);
+    let mut inode = Inode::new_regular(0o644);
+    inode.update_times_for_write(at(5_000_001));
+    let first = narf_filesystem::wall_ns(1_700_000_000, 5_000_001);
+    if inode.mtime_ns() != first || inode.ctime_ns() != first {
+        return TestResult::Fail("a write's times lost their nanoseconds");
+    }
+    inode.update_times_for_write(at(5_999_999));
+    if inode.mtime_ns() != first {
+        return TestResult::Fail("a write in the same tick moved mtime");
+    }
+    inode.update_times_for_write(at(6_000_000));
+    if inode.mtime_ns() == first || inode.ctime_ns() == first {
+        return TestResult::Fail("a write in the next tick left the times");
+    }
+    // A chmod in the same tick moved ctime, and a write leaves both.
+    inode.touch_ctime(at(6_500_000));
+    inode.update_times_for_write(at(6_600_000));
+    if inode.mtime_ns() != narf_filesystem::wall_ns(1_700_000_000, 6_000_000) {
+        return TestResult::Fail("a write moved mtime within its tick");
+    }
+    // 2038 comes: a small `i_extra_isize` leaves no room for the epoch bits.
+    let late = InodeTime::new(narf_filesystem::wall_ns(1 << 32, 9), 256);
+    inode.set_mtime(late);
+    let mut raw = alloc::vec![0u8; 256];
+    inode.encode_into(&mut raw);
+    match Inode::parse(&raw) {
+        Some(back) if back.mtime_ns() == narf_filesystem::wall_ns(i32::MAX.into(), 0) => {}
+        _ => return TestResult::Fail("a time with no room for its epoch was not held to 2038"),
+    }
+    put_u16(&mut raw, 128, 32);
+    inode.encode_into(&mut raw);
+    match Inode::parse(&raw) {
+        Some(back) if back.mtime_ns() == inode.mtime_ns() => TestResult::Pass,
+        _ => TestResult::Fail("the epoch bits did not reach the inode"),
+    }
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_stamps_have_nanoseconds);
 
 /// A directory on ext2/ext4 stats with its on-disk `i_mtime`, not the epoch:
 /// `DirOps::dir_mtime_ns` is what the stat path reads for directories, and
@@ -9071,7 +9226,7 @@ fn smoke_ext2_dir_reports_mtime() -> TestResult {
         _ => return TestResult::Fail("mount failed"),
     };
     let root = volume.root();
-    let want = u64::from(ROOT_MTIME) * 1_000_000_000;
+    let want = narf_filesystem::wall_ns(ROOT_MTIME.into(), 0);
     if root.dir_mtime_ns() != want {
         return TestResult::Fail("ext2 directory did not report its on-disk mtime");
     }

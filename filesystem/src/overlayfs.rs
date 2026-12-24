@@ -26,7 +26,7 @@ use crate::overlay_redirect::{parse_redirect, Redirect, REDIRECT_MAX};
 pub use crate::overlay_redirect::{OverlayOpts, OverlayRequest, RedirectMode};
 use crate::{
     AclType, DirEntry, DirOps, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance,
-    FsIoctlReply, FsMappingRange, FsStatx, InodeAttrs, InodeKey, Stat, FS_PRIVILEGED_FL,
+    FsIoctlReply, FsMappingRange, FsStatx, InodeAttrs, InodeKey, Stat, WallNs, FS_PRIVILEGED_FL,
 };
 
 /// Prefix used by NARF's backing-store whiteout representation.
@@ -633,16 +633,17 @@ impl UpperDir {
                             return Err(FsError::Overflow);
                         }
                         self.mount.access.give((uid, gid))?;
-                        Some(((uid, gid), lower.dir_mode()))
+                        Some(((uid, gid), lower.dir_mode(), dir_times(lower.as_ref())))
                     }
                     None => None,
                 };
                 self.mount.access.modify(parent_dir.as_ref()).await?;
+                let parent_times = dir_times(parent_dir.as_ref());
                 let created = match parent_dir.mkdir(name).await {
                     Ok(dir) => {
                         let copied = match lower {
-                            Some((owners, mode)) => {
-                                set_dir_metadata(dir.as_ref(), owners, mode).await
+                            Some((owners, mode, times)) => {
+                                set_dir_metadata(dir.as_ref(), owners, mode, times).await
                             }
                             None => Ok(()),
                         };
@@ -660,6 +661,11 @@ impl UpperDir {
                         .map_err(|_| FsError::Busy)?,
                     Err(error) => return Err(error),
                 };
+                // Copying up changes nothing that the overlay shows
+                // (`ovl_copy_up_one`: "Restore timestamps on parent").
+                if slot.lower_metadata.is_some() {
+                    let _ = set_dir_times(parent_dir.as_ref(), parent_times).await;
+                }
                 parent_dir = slot.publish(created);
                 self.mount.copied();
             }
@@ -845,11 +851,47 @@ async fn set_dir_metadata(
     dir: &dyn DirOps,
     (uid, gid): (u32, u32),
     mode: u16,
+    times: Option<LayerTimes>,
 ) -> Result<(), FsError> {
     // The owners first: until it has them, an ID mapping may not let the mode
     // be set.
     dir.set_dir_owners_async(uid, gid).await?;
-    dir.set_dir_mode_async(mode).await
+    dir.set_dir_mode_async(mode).await?;
+    set_dir_times(dir, times).await
+}
+
+/// The atime and mtime of an inode in a layer.
+type LayerTimes = (WallNs, WallNs);
+
+/// The times `attrs` has, if its filesystem keeps them.
+fn exact_times(attrs: InodeAttrs) -> Option<LayerTimes> {
+    (attrs.ctime_ns != 0).then_some((attrs.atime_ns, attrs.mtime_ns))
+}
+
+fn dir_times(dir: &dyn DirOps) -> Option<LayerTimes> {
+    exact_times(dir.inode_attrs())
+}
+
+/// `ovl_set_timestamps`. A layer that keeps no times is left alone.
+async fn set_dir_times(dir: &dyn DirOps, times: Option<LayerTimes>) -> Result<(), FsError> {
+    let Some((atime, mtime)) = times else {
+        return Ok(());
+    };
+    match dir.set_dir_times_async(Some(atime), Some(mtime)).await {
+        Ok(()) | Err(FsError::Unsupported) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// What an overlay shows of the times of an inode that `attrs` describes.
+/// LINUX-GAP: `st_dev` and `st_nlink` are not the overlay's own yet.
+fn shown_times(attrs: InodeAttrs) -> InodeAttrs {
+    InodeAttrs {
+        atime_ns: attrs.atime_ns,
+        ctime_ns: attrs.ctime_ns,
+        mtime_ns: attrs.mtime_ns,
+        ..InodeAttrs::default()
+    }
 }
 
 /// The owners of a copy. `ovl_copy_up_one` is `EOVERFLOW` for an inode that
@@ -2244,6 +2286,27 @@ impl DirOps for OverlayDir {
         }
     }
 
+    fn inode_attrs(&self) -> InodeAttrs {
+        self.top_dir()
+            .map_or_else(InodeAttrs::default, |dir| shown_times(dir.inode_attrs()))
+    }
+
+    fn dir_mtime_ns(&self) -> WallNs {
+        self.top_dir().map_or(0, |dir| dir.dir_mtime_ns())
+    }
+
+    fn set_dir_times_async<'a>(
+        &'a self,
+        atime_ns: Option<WallNs>,
+        mtime_ns: Option<WallNs>,
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let upper = self.upper.ensure().await?;
+            self.mount.access.own(upper.dir_owners())?;
+            upper.set_dir_times_async(atime_ns, mtime_ns).await
+        })
+    }
+
     fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let upper = self.upper.ensure().await?;
@@ -2770,7 +2833,7 @@ impl OverlayFile {
 
         // Writing may change what the file has already, also when it fails.
         let perms = upper.stat_async().await?.mode.perms;
-        let mtime_ns = exact_mtime_ns(upper.as_ref());
+        let times = file_times(upper.as_ref());
         let caps = optional_xattr(upper.as_ref(), XATTR_NAME_CAPS).await?;
         let size = self.lower.stat().size;
         let lower = self.lower.as_ref();
@@ -2784,7 +2847,7 @@ impl OverlayFile {
         if let Some(caps) = caps {
             upper.set_xattr(XATTR_NAME_CAPS, &caps, 0).await?;
         }
-        set_exact_mtime(upper.as_ref(), mtime_ns).await?;
+        set_file_times(upper.as_ref(), times).await?;
         copied?;
         match upper.fsync(false).await {
             // A FUSE server may have none.
@@ -2817,6 +2880,7 @@ impl OverlayFile {
         if let Some(existing) = probe_file_async(upper, name).await? {
             return self.adopt(existing);
         }
+        let parent_times = dir_times(upper);
         let file = match self.create_in(upper, name).await {
             Err(FsError::Busy) => {
                 return self.adopt(upper.lookup_async(name).await?);
@@ -2827,6 +2891,8 @@ impl OverlayFile {
             let _ = self.mount.discard(upper, name, file.as_ref()).await;
             return Err(error);
         }
+        // Copying up changes nothing that the overlay shows.
+        let _ = set_dir_times(upper, parent_times).await;
         Ok(file)
     }
 
@@ -2890,13 +2956,15 @@ impl OverlayFile {
     /// `owners`, which are the lower one's as they were checked.
     async fn fill(&self, upper: &dyn FileOps, owners: (u32, u32)) -> Result<(), FsError> {
         let stat = self.lower.stat();
+        // Reading the data may move atime.
+        let times = file_times(self.lower.as_ref());
         if stat.mode.file_type == FileType::File {
             Self::copy_regular_data(self.lower.as_ref(), upper, stat.size).await?;
         }
         upper.set_owners(owners.0, owners.1).await?;
         upper.set_perms(stat.mode.perms).await?;
-        set_exact_mtime(upper, exact_mtime_ns(self.lower.as_ref())).await?;
-        self.copy_xattrs(upper, owners).await
+        self.copy_xattrs(upper, owners).await?;
+        set_file_times(upper, times).await
     }
 }
 
@@ -2924,27 +2992,26 @@ fn with_data_of(inode: Stat, data: Stat) -> Stat {
     }
 }
 
-/// The mtime of `file`, if it keeps one.
+/// The times of `file`, if it keeps any.
 ///
-/// `ovl_set_timestamps` copies the lower inode's mtime exactly. Prefer the
-/// filesystem's own nanoseconds: `mtime_cycles` is a calibrated ns→cycles
-/// projection, and the mult/shift pair is not an exact inverse, so a round
-/// trip through it could move the copied mtime by a few nanoseconds.
-fn exact_mtime_ns(file: &dyn FileOps) -> Option<u64> {
-    let attrs = file.inode_attrs();
-    if attrs.tracked && attrs.mtime_ns != 0 {
-        return Some(attrs.mtime_ns);
-    }
-    let cycles = file.stat().mtime_cycles;
-    (cycles != 0).then(|| narf_time::cycles_to_ns(cycles))
+/// `ovl_set_timestamps` copies the lower inode's atime and mtime exactly.
+/// Prefer the filesystem's own nanoseconds: `mtime_cycles` is a calibrated
+/// ns→cycles projection, and the mult/shift pair is not an exact inverse, so a
+/// round trip through it could move the copied mtime by a few nanoseconds.
+fn file_times(file: &dyn FileOps) -> Option<LayerTimes> {
+    exact_times(file.inode_attrs()).or_else(|| {
+        let cycles = file.stat().mtime_cycles;
+        let ns = WallNs::from(narf_time::cycles_to_ns(cycles));
+        (cycles != 0).then_some((ns, ns))
+    })
 }
 
-async fn set_exact_mtime(file: &dyn FileOps, mtime_ns: Option<u64>) -> Result<(), FsError> {
-    if mtime_ns.is_none() {
+/// [`set_dir_times`] for anything but a directory.
+async fn set_file_times(file: &dyn FileOps, times: Option<LayerTimes>) -> Result<(), FsError> {
+    let Some((atime, mtime)) = times else {
         return Ok(());
-    }
-    match file.set_times_async(None, mtime_ns).await {
-        // ext4 cannot store one yet, and `utimensat` lets that pass too.
+    };
+    match file.set_times_async(Some(atime), Some(mtime)).await {
         Ok(()) | Err(FsError::Unsupported) => Ok(()),
         Err(error) => Err(error),
     }
@@ -3005,7 +3072,7 @@ impl FileOps for OverlayFile {
     fn inode_attrs(&self) -> InodeAttrs {
         match &self.metacopy {
             Some(upper) => upper.inode_attrs(),
-            None => InodeAttrs::default(),
+            None => shown_times(self.active().inode_attrs()),
         }
     }
 
@@ -3048,6 +3115,17 @@ impl FileOps for OverlayFile {
 
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
         Box::pin(async move { self.ensure_copied_up().await?.set_perms(perms).await })
+    }
+
+    fn set_times_async<'a>(
+        &'a self,
+        atime_ns: Option<WallNs>,
+        mtime_ns: Option<WallNs>,
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let upper = self.ensure_copied_up().await?;
+            upper.set_times_async(atime_ns, mtime_ns).await
+        })
     }
 
     fn flush<'a>(&'a self, lock_owner: u64) -> FsFuture<'a, ()> {

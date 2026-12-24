@@ -65,8 +65,11 @@ fn secs_ns(s: u32) -> u64 {
     u64::from(s) * 1_000_000_000
 }
 
-fn ns_secs(ns: u64) -> u32 {
-    (ns / 1_000_000_000) as u32
+/// `s_time_min` 0 and `s_time_max` U32_MAX (`jffs2_do_fill_super`): a time
+/// outside them is clamped, as `timestamp_truncate` does.
+fn ns_secs(ns: narf_filesystem::WallNs) -> u32 {
+    let (secs, _) = narf_filesystem::wall_ns_split(ns);
+    secs.clamp(0, i64::from(u32::MAX)) as u32
 }
 
 /// A userspace `dev_t` (glibc's packing) as `(major, minor)`.
@@ -119,9 +122,9 @@ impl Jffs2Node {
         InodeAttrs {
             nlink: st.nlink,
             dev: self.vol.dev,
-            atime_ns: secs_ns(st.atime),
-            ctime_ns: secs_ns(st.ctime),
-            mtime_ns: secs_ns(st.mtime),
+            atime_ns: secs_ns(st.atime).into(),
+            ctime_ns: secs_ns(st.ctime).into(),
+            mtime_ns: secs_ns(st.mtime).into(),
             tracked: true,
         }
     }
@@ -264,7 +267,11 @@ impl FileOps for Jffs2Node {
         })
     }
 
-    fn set_times(&self, atime_ns: Option<u64>, mtime_ns: Option<u64>) -> Result<(), FsError> {
+    fn set_times(
+        &self,
+        atime_ns: Option<narf_filesystem::WallNs>,
+        mtime_ns: Option<narf_filesystem::WallNs>,
+    ) -> Result<(), FsError> {
         let mut fs = self.vol.fs.try_lock().ok_or(FsError::WouldBlock)?;
         fs.setattr(
             self.ino,
@@ -282,8 +289,8 @@ impl FileOps for Jffs2Node {
 
     fn set_times_async<'a>(
         &'a self,
-        atime_ns: Option<u64>,
-        mtime_ns: Option<u64>,
+        atime_ns: Option<narf_filesystem::WallNs>,
+        mtime_ns: Option<narf_filesystem::WallNs>,
     ) -> FsFuture<'a, ()> {
         Box::pin(async move {
             self.setattr(SetAttr {
@@ -319,6 +326,14 @@ impl DirOps for Jffs2Node {
         (self.current().mode & 0o7777) as u16
     }
 
+    fn set_dir_times_async<'a>(
+        &'a self,
+        atime_ns: Option<narf_filesystem::WallNs>,
+        mtime_ns: Option<narf_filesystem::WallNs>,
+    ) -> FsFuture<'a, ()> {
+        FileOps::set_times_async(self, atime_ns, mtime_ns)
+    }
+
     fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
         Box::pin(async move {
             self.setattr(SetAttr {
@@ -338,8 +353,8 @@ impl DirOps for Jffs2Node {
         FileOps::set_owners(self, uid, gid)
     }
 
-    fn dir_mtime_ns(&self) -> u64 {
-        secs_ns(self.current().mtime)
+    fn dir_mtime_ns(&self) -> narf_filesystem::WallNs {
+        secs_ns(self.current().mtime).into()
     }
 
     fn inode_attrs(&self) -> InodeAttrs {

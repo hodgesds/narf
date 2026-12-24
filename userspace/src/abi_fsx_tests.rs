@@ -7074,11 +7074,14 @@ fn smoke_abi_fsx_stat_reports_exact_mtime_ns() -> TestResult {
     };
     for (ns, sec, nsec) in [
         (
-            1_700_000_000_123_456_789u64,
+            1_700_000_000_123_456_789i128,
             1_700_000_000i64,
             123_456_789i64,
         ),
         (1_650_000_123_000_000_000, 1_650_000_123, 0),
+        // Before the epoch `tv_nsec` still counts forward.
+        (-1, -1, 999_999_999),
+        (-315_619_199_999_999_995, -315_619_200, 5),
     ] {
         let attrs = narf_filesystem::InodeAttrs {
             mtime_ns: ns,

@@ -17,6 +17,8 @@
 //! No non-GPL source was consulted for the original 128-byte layout;
 //! the flag constants are from the public kernel UAPI header.
 
+use narf_filesystem::WallNs;
+
 /// 12 direct block pointers + 1 single + 1 double + 1 triple
 /// indirect = 15 entries total in `i_block[]`.
 pub const N_DIRECT: usize = 12;
@@ -65,6 +67,9 @@ pub struct TimeExtra {
 
 const EXT4_EPOCH_MASK: u32 = 0b11;
 const EXT4_GOOD_OLD_INODE_SIZE: usize = 128;
+const I_ATIME_OFF: usize = 8;
+const I_CTIME_OFF: usize = 12;
+const I_MTIME_OFF: usize = 16;
 const I_CTIME_EXTRA_OFF: usize = 132;
 const I_MTIME_EXTRA_OFF: usize = 136;
 const I_ATIME_EXTRA_OFF: usize = 140;
@@ -90,21 +95,57 @@ fn read_time_extra(buf: &[u8], off: usize, seconds: u32) -> Option<TimeExtra> {
     })
 }
 
-/// Wall-clock nanoseconds for an inode timestamp. The extra word only
-/// applies while the seconds are still the ones it was stored with: a
-/// timestamp NARF rewrote at seconds precision carries no nanoseconds.
-/// Times before the epoch clamp to 0 (`InodeAttrs` is unsigned).
-pub fn timestamp_ns(seconds: u32, extra: Option<TimeExtra>) -> u64 {
+/// Wall-clock nanoseconds for an inode timestamp (`ext4_decode_extra_time`).
+/// The extra word only applies while the seconds are still the ones it was
+/// stored with.
+pub fn timestamp_ns(seconds: u32, extra: Option<TimeExtra>) -> WallNs {
     let mut secs = i64::from(seconds as i32);
-    let mut nsec = 0u64;
+    let mut nsec = 0;
     if let Some(e) = extra.filter(|e| e.seconds == seconds) {
         secs += i64::from(e.extra & EXT4_EPOCH_MASK) << 32;
-        nsec = u64::from(e.extra >> 2);
+        nsec = e.extra >> 2;
     }
-    if secs < 0 {
-        return 0;
+    narf_filesystem::wall_ns(secs, nsec)
+}
+
+/// `EXT4_TIMESTAMP_MIN`, `EXT4_EXTRA_TIMESTAMP_MAX` and
+/// `EXT4_NON_EXTRA_TIMESTAMP_MAX`: December 1901, May 2446 and January 2038.
+const TIME_MIN: i64 = i32::MIN as i64;
+const TIME_MAX_EXTRA: i64 = (3 << 32) + i32::MAX as i64;
+const TIME_MAX: i64 = i32::MAX as i64;
+
+/// A time as an inode keeps it. [`InodeTime::new`] holds it to what the
+/// volume can store, so what `stat` shows now is what it shows after a
+/// remount.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct InodeTime {
+    secs: i64,
+    nanos: u32,
+}
+
+impl InodeTime {
+    /// `timestamp_truncate` to the limits `ext4_fill_super` gives a volume
+    /// with inodes of `inode_size` bytes: only larger ones than the first 128
+    /// have the `*_extra` words, with the nanoseconds and the two seconds bits
+    /// past 2038.
+    pub fn new(ns: WallNs, inode_size: usize) -> Self {
+        let (secs, nanos) = narf_filesystem::wall_ns_split(ns);
+        let extra = inode_size >= I_ATIME_EXTRA_OFF + 4;
+        let max = if extra { TIME_MAX_EXTRA } else { TIME_MAX };
+        let inside = extra && secs > TIME_MIN && secs < max;
+        Self {
+            secs: secs.clamp(TIME_MIN, max),
+            nanos: if inside { nanos } else { 0 },
+        }
     }
-    (secs as u64) * 1_000_000_000 + nsec
+
+    /// `i_*time` and `ext4_encode_extra_time`.
+    fn encode(self) -> (u32, Option<TimeExtra>) {
+        let seconds = self.secs as u32;
+        let epoch = ((self.secs - i64::from(seconds as i32)) >> 32) as u32 & EXT4_EPOCH_MASK;
+        let extra = epoch | (self.nanos << 2);
+        (seconds, Some(TimeExtra { seconds, extra }))
+    }
 }
 
 /// Decoded subset of an on-disk inode.
@@ -347,25 +388,25 @@ impl Inode {
     }
 
     /// `st_atim` in wall-clock nanoseconds, including ext4's extra field.
-    pub fn atime_ns(&self) -> u64 {
+    pub fn atime_ns(&self) -> WallNs {
         timestamp_ns(self.atime, self.atime_extra)
     }
 
     /// `st_ctim` in wall-clock nanoseconds, including ext4's extra field.
-    pub fn ctime_ns(&self) -> u64 {
+    pub fn ctime_ns(&self) -> WallNs {
         timestamp_ns(self.ctime, self.ctime_extra)
     }
 
     /// `st_mtim` in wall-clock nanoseconds, including ext4's extra field.
     /// fontconfig keys its cache validity on a font directory's exact
     /// `st_mtim`, so the nanoseconds must round-trip from disk.
-    pub fn mtime_ns(&self) -> u64 {
+    pub fn mtime_ns(&self) -> WallNs {
         timestamp_ns(self.mtime, self.mtime_extra)
     }
 
     /// `stx_btime` in wall-clock nanoseconds, including ext4's extra
     /// field; 0 when the inode carries no `i_crtime`.
-    pub fn crtime_ns(&self) -> u64 {
+    pub fn crtime_ns(&self) -> WallNs {
         timestamp_ns(self.crtime, self.crtime_extra)
     }
 
@@ -385,28 +426,35 @@ impl Inode {
         // and a shrink below it clears the stale high half.
         buf[4..8].copy_from_slice(&(self.size as u32).to_le_bytes());
         buf[108..112].copy_from_slice(&((self.size >> 32) as u32).to_le_bytes());
-        buf[8..12].copy_from_slice(&self.atime.to_le_bytes());
-        buf[12..16].copy_from_slice(&self.ctime.to_le_bytes());
-        buf[16..20].copy_from_slice(&self.mtime.to_le_bytes());
-        // A large inode's `*_extra` word belongs to the seconds it was stored
-        // with. Keep it while those seconds are unchanged; a timestamp NARF
-        // rewrote at seconds precision gets nanoseconds 0 and epoch 0 rather
-        // than the old timestamp's fraction.
-        for (off, seconds, extra) in [
-            (I_ATIME_EXTRA_OFF, self.atime, self.atime_extra),
-            (I_CTIME_EXTRA_OFF, self.ctime, self.ctime_extra),
-            (I_MTIME_EXTRA_OFF, self.mtime, self.mtime_extra),
-            (I_CRTIME_EXTRA_OFF, self.crtime, self.crtime_extra),
+        // `EXT4_INODE_SET_XTIME`. An `*_extra` word belongs to the seconds it
+        // was stored with; seconds set without one get nanoseconds 0 and
+        // epoch 0.
+        for (off, extra_off, seconds, extra) in [
+            (I_ATIME_OFF, I_ATIME_EXTRA_OFF, self.atime, self.atime_extra),
+            (I_CTIME_OFF, I_CTIME_EXTRA_OFF, self.ctime, self.ctime_extra),
+            (I_MTIME_OFF, I_MTIME_EXTRA_OFF, self.mtime, self.mtime_extra),
+            (
+                I_CRTIME_OFF,
+                I_CRTIME_EXTRA_OFF,
+                self.crtime,
+                self.crtime_extra,
+            ),
         ] {
-            if extra_field_fits(buf, off) {
-                let word = extra
-                    .filter(|e| e.seconds == seconds)
-                    .map_or(0, |e| e.extra);
-                buf[off..off + 4].copy_from_slice(&word.to_le_bytes());
+            if off == I_CRTIME_OFF && !extra_field_fits(buf, off) {
+                continue;
             }
-        }
-        if extra_field_fits(buf, I_CRTIME_OFF) {
-            buf[I_CRTIME_OFF..I_CRTIME_OFF + 4].copy_from_slice(&self.crtime.to_le_bytes());
+            let word = extra
+                .filter(|e| e.seconds == seconds)
+                .map_or(0, |e| e.extra);
+            let mut stored = seconds;
+            if extra_field_fits(buf, extra_off) {
+                buf[extra_off..extra_off + 4].copy_from_slice(&word.to_le_bytes());
+            } else if word & EXT4_EPOCH_MASK != 0 {
+                // A small `i_extra_isize` in a large inode: no room for the
+                // bits past 2038.
+                stored = i32::MAX as u32;
+            }
+            buf[off..off + 4].copy_from_slice(&stored.to_le_bytes());
         }
         buf[20..24].copy_from_slice(&self.dtime.to_le_bytes());
         buf[24..26].copy_from_slice(&(self.gid as u16).to_le_bytes());
@@ -546,17 +594,40 @@ impl Inode {
         }
     }
 
-    /// Update both `ctime` and `mtime` to `now_secs`. Call on any
-    /// mutation that changes directory or file data content.
-    pub fn touch_ctime_mtime(&mut self, now_secs: u32) {
-        self.ctime = now_secs;
-        self.mtime = now_secs;
+    pub fn set_atime(&mut self, time: InodeTime) {
+        (self.atime, self.atime_extra) = time.encode();
     }
 
-    /// Update only `ctime` to `now_secs`. Call on link-count or
-    /// mode changes that don't alter data content (hardlink, unlink,
-    /// rename, chmod).
-    pub fn touch_ctime(&mut self, now_secs: u32) {
-        self.ctime = now_secs;
+    pub fn set_mtime(&mut self, time: InodeTime) {
+        (self.mtime, self.mtime_extra) = time.encode();
+    }
+
+    pub fn set_crtime(&mut self, time: InodeTime) {
+        (self.crtime, self.crtime_extra) = time.encode();
+    }
+
+    /// Update both `ctime` and `mtime` to `now`. Call on any
+    /// mutation that changes directory or file data content.
+    pub fn touch_ctime_mtime(&mut self, now: InodeTime) {
+        self.touch_ctime(now);
+        self.set_mtime(now);
+    }
+
+    /// Update only `ctime` to `now`. Call on link-count, mode or
+    /// timestamp changes that don't alter data content (hardlink, unlink,
+    /// rename, chmod, utimensat).
+    pub fn touch_ctime(&mut self, now: InodeTime) {
+        (self.ctime, self.ctime_extra) = now.encode();
+    }
+
+    /// `file_update_time` for a write. Linux takes `now` from a clock that
+    /// moves once a tick, so that a run of small writes does not change the
+    /// inode each time: a write in the tick of the last one leaves the times.
+    pub fn update_times_for_write(&mut self, now: InodeTime) {
+        let tick = |ns: WallNs| ns.div_euclid(narf_time::TICK_NSEC.into());
+        let now_ns = narf_filesystem::wall_ns(now.secs, now.nanos);
+        if tick(self.mtime_ns()) != tick(now_ns) || tick(self.ctime_ns()) != tick(now_ns) {
+            self.touch_ctime_mtime(now);
+        }
     }
 }

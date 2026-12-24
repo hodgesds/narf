@@ -732,13 +732,13 @@ fn smoke_minix_file_reports_exact_times() -> TestResult {
         _ => return TestResult::Fail("lookup hi.txt failed"),
     };
     let attrs = file.inode_attrs();
-    if attrs.mtime_ns != u64::from(MTIME) * NS {
+    if attrs.mtime_ns != (u64::from(MTIME) * NS).into() {
         return TestResult::Fail("file mtime_ns is not the on-disk i_mtime");
     }
-    if attrs.atime_ns != u64::from(ATIME) * NS {
+    if attrs.atime_ns != (u64::from(ATIME) * NS).into() {
         return TestResult::Fail("file atime_ns is not the on-disk i_atime");
     }
-    if attrs.ctime_ns != u64::from(CTIME) * NS {
+    if attrs.ctime_ns != (u64::from(CTIME) * NS).into() {
         return TestResult::Fail("file ctime_ns is not the on-disk i_ctime");
     }
     let stat = file.stat();
@@ -774,11 +774,11 @@ fn smoke_minix_dir_reports_mtime() -> TestResult {
     };
     let root = volume.root();
     let want = u64::from(ROOT_MTIME) * NS;
-    if root.dir_mtime_ns() != want {
+    if root.dir_mtime_ns() != want.into() {
         return TestResult::Fail("root dir_mtime_ns is not the on-disk i_mtime");
     }
     let attrs = root.inode_attrs();
-    if attrs.mtime_ns != want || attrs.ctime_ns != u64::from(ROOT_CTIME) * NS {
+    if attrs.mtime_ns != want.into() || attrs.ctime_ns != (u64::from(ROOT_CTIME) * NS).into() {
         return TestResult::Fail("root InodeAttrs times are not exact");
     }
     // mkdir rewrites the root inode; a fresh root() must still carry real
@@ -795,10 +795,10 @@ fn smoke_minix_dir_reports_mtime() -> TestResult {
         Some(Ok(d)) => d,
         _ => return TestResult::Fail("lookup_dir sub failed"),
     };
-    if looked_up.dir_mtime_ns() != sub.dir_mtime_ns() {
+    if looked_up.dir_mtime_ns() != (sub.dir_mtime_ns()).into() {
         return TestResult::Fail("looked-up subdirectory mtime differs from created");
     }
-    if volume.root().dir_mtime_ns() != want {
+    if volume.root().dir_mtime_ns() != want.into() {
         return TestResult::Fail("root() after a root-inode write lost its mtime");
     }
     TestResult::Pass
@@ -2877,12 +2877,14 @@ fn smoke_minix_mknod_and_metadata() -> TestResult {
     }
     let when_ns = 1_700_000_000u64 * 1_000_000_000;
     if !matches!(
-        poll_once(file.set_times_async(Some(when_ns), Some(when_ns))),
+        poll_once(file.set_times_async(Some(when_ns.into()), Some(when_ns.into()))),
         Some(Ok(()))
     ) {
         return TestResult::Fail("set_times failed");
     }
-    if file.inode_attrs().mtime_ns != when_ns || file.inode_attrs().atime_ns != when_ns {
+    if file.inode_attrs().mtime_ns != when_ns.into()
+        || file.inode_attrs().atime_ns != when_ns.into()
+    {
         return TestResult::Fail("times not persisted");
     }
     // An id the 16-bit format cannot hold is refused, not truncated.

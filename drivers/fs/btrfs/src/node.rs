@@ -1499,7 +1499,7 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
             },
             // The on-disk `btrfs_timespec`, not 0 (every btrfs file claimed
             // 1970). The exact value travels in `InodeAttrs::mtime_ns`.
-            mtime_cycles: narf_time::ns_to_cycles(self.inode().mtime_ns()),
+            mtime_cycles: narf_filesystem::wall_ns_to_cycles(self.inode().mtime_ns()),
         }
     }
 
@@ -1585,8 +1585,8 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
     /// `utimensat`/`futimens` (`None` = `UTIME_OMIT`). ctime moves.
     fn set_times_async<'a>(
         &'a self,
-        atime_ns: Option<u64>,
-        mtime_ns: Option<u64>,
+        atime_ns: Option<narf_filesystem::WallNs>,
+        mtime_ns: Option<narf_filesystem::WallNs>,
     ) -> FsFuture<'a, ()> {
         Box::pin(self.change_attrs(crate::write::AttrChange {
             atime_ns,
@@ -1599,7 +1599,11 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
     /// update by spinning, which is safe from inside an executor poll where
     /// `block_on` is not. The update completes without waiting unless
     /// another CPU is mid-operation on this filesystem.
-    fn set_times(&self, atime_ns: Option<u64>, mtime_ns: Option<u64>) -> Result<(), FsError> {
+    fn set_times(
+        &self,
+        atime_ns: Option<narf_filesystem::WallNs>,
+        mtime_ns: Option<narf_filesystem::WallNs>,
+    ) -> Result<(), FsError> {
         narf_filesystem::wait_sync(self.set_times_async(atime_ns, mtime_ns))
     }
 
@@ -2274,6 +2278,14 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         self.inode().perms()
     }
 
+    fn set_dir_times_async<'a>(
+        &'a self,
+        atime_ns: Option<narf_filesystem::WallNs>,
+        mtime_ns: Option<narf_filesystem::WallNs>,
+    ) -> FsFuture<'a, ()> {
+        FileOps::set_times_async(self, atime_ns, mtime_ns)
+    }
+
     fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
         <Self as FileOps>::set_perms(self, perms)
     }
@@ -2293,7 +2305,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
     /// The directory inode's on-disk mtime. Without it every btrfs directory
     /// stat'd as the epoch, so fontconfig judged each font cache stale and
     /// rescanned every font on application start.
-    fn dir_mtime_ns(&self) -> u64 {
+    fn dir_mtime_ns(&self) -> narf_filesystem::WallNs {
         self.inode().mtime_ns()
     }
 

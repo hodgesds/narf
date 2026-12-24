@@ -57,7 +57,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use super::dir::{
     entry_type, file_attr, finalize_set_checksum, name_hash, stream_flags, unix_ns_to_exfat,
     verify_set_checksum, ExfatTimes, FileDirectoryEntry, FileNameEntry, StreamExtensionEntry,
-    DIR_ENTRY_SIZE, EXFAT_TZ_VALID,
+    DIR_ENTRY_SIZE, EXFAT_TZ_VALID, MAX_SEC, MIN_SEC,
 };
 use super::fat;
 use super::volume::ExfatVolume;
@@ -152,6 +152,17 @@ const MAX_DIR_SLOTS: u32 = 1 << 20;
 
 fn io_err() -> FsError {
     FsError::Io(narf_block::BlockError::IOError)
+}
+
+/// A wall-clock time held to what exFAT can store, as `timestamp_truncate`
+/// holds it to `s_time_min` and `s_time_max`.
+fn clamp_ns(ns: narf_filesystem::WallNs) -> u64 {
+    let (secs, nanos) = narf_filesystem::wall_ns_split(ns);
+    match u64::try_from(secs) {
+        Ok(s) if s >= MAX_SEC => MAX_SEC * 1_000_000_000,
+        Ok(s) if s >= MIN_SEC => s * 1_000_000_000 + u64::from(nanos),
+        _ => MIN_SEC * 1_000_000_000,
+    }
 }
 
 fn now_ns() -> u64 {
@@ -305,9 +316,9 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
         let t = self.state.lock().times;
         narf_filesystem::InodeAttrs {
             dev: self.volume.dev,
-            atime_ns: t.atime_ns,
-            ctime_ns: t.mtime_ns,
-            mtime_ns: t.mtime_ns,
+            atime_ns: t.atime_ns.into(),
+            ctime_ns: t.mtime_ns.into(),
+            mtime_ns: t.mtime_ns.into(),
             ..Default::default()
         }
     }
@@ -1193,9 +1204,10 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
 
     async fn set_times_locked(
         &self,
-        atime_ns: Option<u64>,
-        mtime_ns: Option<u64>,
+        atime_ns: Option<narf_filesystem::WallNs>,
+        mtime_ns: Option<narf_filesystem::WallNs>,
     ) -> Result<(), FsError> {
+        let (atime_ns, mtime_ns) = (atime_ns.map(clamp_ns), mtime_ns.map(clamp_ns));
         self.refresh_locked().await?;
         if self.state.lock().entry_index.is_none() {
             return Ok(()); // root times are the mount time
@@ -1709,8 +1721,8 @@ impl<B: BlockDevice + 'static> FileOps for ExfatNode<B> {
 
     fn set_times_async<'a>(
         &'a self,
-        atime_ns: Option<u64>,
-        mtime_ns: Option<u64>,
+        atime_ns: Option<narf_filesystem::WallNs>,
+        mtime_ns: Option<narf_filesystem::WallNs>,
     ) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let _guard = self.volume.write_lock.lock().await;
@@ -1855,6 +1867,14 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
         self.state.lock().stat.mode.perms
     }
 
+    fn set_dir_times_async<'a>(
+        &'a self,
+        atime_ns: Option<narf_filesystem::WallNs>,
+        mtime_ns: Option<narf_filesystem::WallNs>,
+    ) -> FsFuture<'a, ()> {
+        FileOps::set_times_async(self, atime_ns, mtime_ns)
+    }
+
     fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let _guard = self.volume.write_lock.lock().await;
@@ -1892,8 +1912,8 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
 
     /// The file entry's LastModified time, exactly (10 ms resolution,
     /// UTC-offset applied); the root reports its mount time, as on Linux.
-    fn dir_mtime_ns(&self) -> u64 {
-        self.state.lock().times.mtime_ns
+    fn dir_mtime_ns(&self) -> narf_filesystem::WallNs {
+        self.state.lock().times.mtime_ns.into()
     }
 
     fn rcu_walkable(&self) -> bool {
