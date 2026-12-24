@@ -1198,6 +1198,9 @@ pub trait FileOps {
     fn mmap_is_ram(&self) -> bool;
     fn supports_mmap_fault(&self) -> bool;
     fn prepare_shared_writable_mmap(&self) -> Option<FsFuture<'_, ()>>; // default None
+    /// Linux `mapping_map_writable`: a writable shared mapping is counted
+    /// while what this returns is held, or refused.
+    fn mmap_map_writable(&self) -> Result<Option<Arc<dyn MmapLifetime>>, FsError>; // default Ok(None)
     fn prepare_shared_mmap(&self, offset: u64, len: usize) -> Option<FsFuture<'_, ()>>; // default None
     fn mmap_pinned_file(&self, own: Arc<dyn FileOps>) -> Arc<dyn FileOps>;
     fn mmap_backing_identity(&self) -> usize;

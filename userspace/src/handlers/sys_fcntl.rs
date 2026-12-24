@@ -1172,6 +1172,7 @@ pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
                 Ok(()) => SyscallReturn::ok(0),
                 Err(crate::linux_compat::SealError::Invalid) => errno_ret(EINVAL),
                 Err(crate::linux_compat::SealError::Denied) => errno_ret(EPERM),
+                Err(crate::linux_compat::SealError::Busy) => errno_ret(EBUSY),
             };
             ctx.set_return(r);
             return;
