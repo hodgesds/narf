@@ -600,7 +600,8 @@ fn smoke_perf_deferred_drain_liveness() -> TestResult {
         }
         ops.disarm_readiness(FAKE_TASK);
         // Closing the fd must also work while a consumer still retains the
-        // event. Its disabled, queued sample is discarded before final drop.
+        // event. The sample it took before it was disabled is in the ring by
+        // the time the ioctl returns.
         irq.fire(fd, true);
         if call(
             Syscall::Ioctl.raw(),
@@ -610,9 +611,12 @@ fn smoke_perf_deferred_drain_liveness() -> TestResult {
         {
             return Err("closing a sampled event failed");
         }
+        if read_word(frames[0], 1024) != 48 {
+            return Err("disabling an event lost the sample it had taken");
+        }
         crate::perf_event::drain_irq_samples();
-        if read_word(frames[0], 1024) != 32 {
-            return Err("disabled event emitted its queued sample after close");
+        if read_word(frames[0], 1024) != 48 {
+            return Err("a closed event emitted another record");
         }
         Ok(())
     })
@@ -621,6 +625,178 @@ fn smoke_perf_deferred_drain_liveness() -> TestResult {
 kernel_test_in!(
     "syscall_abi/perf_software_clock",
     smoke_perf_deferred_drain_liveness
+);
+
+/// `kernel.perf_event_max_sample_rate` bounds the frequency an event may ask
+/// for, and how many overflows it has in a tick: then its group is throttled
+/// until the next one, with a record of both, and an event that starts again is
+/// not throttled any more.
+#[cfg(feature = "kernel-test")]
+fn smoke_perf_throttle_records_and_refresh() -> TestResult {
+    use narf_lib::perf_limits::LIMITS;
+    use narf_linux_perf_uapi::{PERF_RECORD_THROTTLE, PERF_RECORD_UNTHROTTLE};
+
+    struct Rate(i32);
+    impl Drop for Rate {
+        fn drop(&mut self) {
+            let _ = LIMITS.set_max_sample_rate(self.0);
+        }
+    }
+
+    /// The types of the records in a ring, whose words are all checked.
+    fn records(frames: &[u64], id: u64) -> Result<alloc::vec::Vec<u32>, &'static str> {
+        let head = read_word(frames[0], 1024);
+        if head > 4096 {
+            return Err("more records than the test makes");
+        }
+        let mut types = alloc::vec::Vec::new();
+        let mut at = 0;
+        while at < head {
+            let header = read_word(frames[1], at);
+            let kind = header as u32;
+            let size = header >> 48;
+            let valid = if kind == PERF_RECORD_SAMPLE {
+                size == 16 && read_word(frames[1], at + 8) == 0x1234_5678
+            } else {
+                size == 32
+                    && (header >> 32) as u16 == 0
+                    && read_word(frames[1], at + 8) != 0
+                    && read_word(frames[1], at + 16) == id
+                    && read_word(frames[1], at + 24) == id
+            };
+            if !valid {
+                return Err("wrong layout of a sample or throttle record");
+            }
+            types.push(kind);
+            at += size;
+        }
+        Ok(types)
+    }
+
+    with_setup(|| {
+        let irq = TestIrq::new()?;
+        let _restore = Rate(LIMITS.max_sample_rate());
+        let mut attr = PerfEventAttr {
+            type_: PERF_TYPE_SOFTWARE,
+            size: core::mem::size_of::<PerfEventAttr>() as u32,
+            config: PERF_COUNT_SW_CPU_CLOCK,
+            sample_period_or_freq: 2_001,
+            sample_type: PERF_SAMPLE_IP,
+            flags: PERF_ATTR_FLAG_DISABLED | PERF_ATTR_FLAG_FREQ,
+            ..PerfEventAttr::default()
+        };
+        let open = |attr: &PerfEventAttr| {
+            call(
+                Syscall::PerfEventOpen.raw(),
+                a3(attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
+            )
+        };
+        if LIMITS.set_max_sample_rate(2_000).is_err() {
+            return Err("kernel.perf_event_max_sample_rate took no new value");
+        }
+        if open(&attr) != Some(EINVAL) {
+            return Err("a frequency above kernel.perf_event_max_sample_rate was admitted");
+        }
+        // One overflow a tick.
+        if LIMITS.set_max_sample_rate(1_000).is_err() {
+            return Err("kernel.perf_event_max_sample_rate took no new value");
+        }
+        attr.flags = PERF_ATTR_FLAG_DISABLED;
+        attr.sample_period_or_freq = 4_000_000_000;
+        let fd = match open(&attr) {
+            Some(fd) if fd >= 0 => fd as u32,
+            _ => return Err("clock open failed"),
+        };
+        let ioctl = |cmd: u64, arg: u64| call(Syscall::Ioctl.raw(), a2(fd as u64, cmd, arg));
+        let mut id = 0u64;
+        if ioctl(PERF_EVENT_IOC_ID, &mut id as *mut _ as u64) != Some(0) {
+            return Err("PERF_EVENT_IOC_ID failed");
+        }
+        let ops = crate::fd::with_table(FAKE_TASK, |table| {
+            table.get(fd).map(|entry| entry.ops.clone())
+        })
+        .flatten()
+        .ok_or("clock fd missing")?;
+        let ring = ops
+            .mmap_backing(0, 2 * 4096)
+            .map_err(|_| "clock mmap failed")?;
+        let frames = ring.frames.clone();
+        if ioctl(PERF_EVENT_IOC_ENABLE, 0) != Some(0) {
+            return Err("clock enable failed");
+        }
+        for _ in 0..4 {
+            irq.fire(fd, true);
+        }
+        crate::perf_event::drain_irq_samples();
+        let types = records(&frames, id)?;
+        // A slow run can have a tick between two expiries, which ends the
+        // throttle and lets the next one overflow.
+        let mut throttled = false;
+        let mut previous = PERF_RECORD_UNTHROTTLE;
+        for &kind in &types {
+            let expected = match previous {
+                PERF_RECORD_UNTHROTTLE => PERF_RECORD_THROTTLE,
+                PERF_RECORD_THROTTLE => PERF_RECORD_SAMPLE,
+                _ => PERF_RECORD_UNTHROTTLE,
+            };
+            if kind != expected {
+                return Err("an overflow, its throttle and the tick are out of order");
+            }
+            throttled |= kind == PERF_RECORD_THROTTLE;
+            previous = kind;
+        }
+        if !throttled {
+            return Err("an event with all its overflows of a tick was not throttled");
+        }
+        crate::perf_event::end_tick_for_test();
+        crate::perf_event::drain_irq_samples();
+        if records(&frames, id)?.last() != Some(&PERF_RECORD_UNTHROTTLE) {
+            return Err("the tick did not end the throttle");
+        }
+        irq.fire(fd, true);
+        if ioctl(PERF_EVENT_IOC_DISABLE, 0) != Some(0) {
+            return Err("clock disable failed");
+        }
+        let stopped = records(&frames, id)?;
+        // Whether the throttle was still on is up to the ticks since.
+        if ioctl(PERF_EVENT_IOC_ENABLE, 0) != Some(0) {
+            return Err("clock enable failed");
+        }
+        crate::perf_event::drain_irq_samples();
+        let started = records(&frames, id)?;
+        if stopped.last() == Some(&PERF_RECORD_SAMPLE)
+            && started.last() != Some(&PERF_RECORD_UNTHROTTLE)
+        {
+            return Err("a throttled event that started again was not unthrottled");
+        }
+
+        // PERF_EVENT_IOC_REFRESH: the overflow that ends the budget disables
+        // the event.
+        if LIMITS.set_max_sample_rate(100_000).is_err()
+            || ioctl(PERF_EVENT_IOC_DISABLE, 0) != Some(0)
+            || ioctl(PERF_EVENT_IOC_REFRESH, 2) != Some(0)
+            || crate::perf_event::event_refresh_state_for_test(fd) != Some((true, 2, false))
+        {
+            return Err("PERF_EVENT_IOC_REFRESH did not give the clock a budget");
+        }
+        irq.fire(fd, true);
+        crate::perf_event::drain_irq_samples();
+        if crate::perf_event::event_refresh_state_for_test(fd) != Some((true, 1, false)) {
+            return Err("an overflow did not take one off the budget");
+        }
+        irq.fire(fd, true);
+        crate::perf_event::drain_irq_samples();
+        if crate::perf_event::event_refresh_state_for_test(fd) != Some((false, 0, true)) {
+            return Err("the last overflow of the budget did not disable the event");
+        }
+        let _ = call(Syscall::Close.raw(), a0(fd as u64));
+        Ok(())
+    })
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "syscall_abi/perf_software_clock",
+    smoke_perf_throttle_records_and_refresh
 );
 
 #[cfg(target_arch = "x86_64")]

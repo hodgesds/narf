@@ -2072,6 +2072,9 @@ fn dispatch_trap(frame: &mut TrapFrame) {
             if (frame.cs & 3) == 3 {
                 narf_scheduler::rcu_user_tick();
             }
+            // The interrupted task's events are still on their counters here;
+            // the preemption below may switch them out.
+            narf_userspace::perf_event::on_timer_tick();
             // Preemption hook for stackful kernel tasks. Runs AFTER
             // EOI so that yielding to the executor doesn't leave
             // the LAPIC's in-service bit set; subsequent timer

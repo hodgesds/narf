@@ -87,6 +87,9 @@ struct ClockTimer {
     stack_bytes: usize,
     /// `event->clock`.
     perf_clock: PerfClock,
+    /// The overflows of the tick and, while the clock runs here, what is left
+    /// of the event's `PERF_EVENT_IOC_REFRESH` budget.
+    meter: rate::ClockMeter,
 }
 
 impl ClockTimer {
@@ -120,26 +123,42 @@ fn clock_expired(timer: &HrTimer) -> HrtimerRestart {
     let task = clock.task.load(Ordering::Acquire);
     let ip = narf_interrupts::interrupted_ip();
     let user = narf_interrupts::interrupted_user_state().is_some_and(|state| state.user);
+    let mut interval = full_interval(clock.period.load(Ordering::Acquire));
     // A broadcast timer or executor-side expiry has no valid interrupted
     // context for a remote CPU. Never attribute its callback IP to the target.
-    if cpu == clock.cpu
-        && ip != 0
-        && (task == u64::MAX || task == current)
-        && !excluded(clock.flags, user, current == 0)
-    {
-        capture_clock_sample(
+    if cpu == clock.cpu && ip != 0 && (task == u64::MAX || task == current) {
+        let overflow = clock.meter.overflow(
             cpu,
-            clock.event_id,
-            clock.last_period,
-            clock.stack_bytes,
-            clock.perf_clock,
+            narf_time::local_clock(),
+            excluded(clock.flags, user, current == 0),
         );
-        queue_sample_drain(cpu);
+        if let Some(spent) = overflow.sample {
+            let staged = capture_clock_sample(
+                cpu,
+                clock.event_id,
+                clock.last_period,
+                spent,
+                clock.stack_bytes,
+                clock.perf_clock,
+            );
+            queue_sample_drain(cpu);
+            if spent && staged {
+                // The drain disables the event.
+                return HrtimerRestart::NoRestart;
+            }
+            if spent {
+                // With no room for the sample nothing would: the next one is
+                // the last.
+                clock.meter.limit.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        if let Some(held) = overflow.held_ns {
+            // A throttled clock starts a whole interval at the tick
+            // (`perf_event_unthrottle` -> `perf_swevent_start_hrtimer`).
+            interval = interval.saturating_add(held);
+        }
     }
-    timer.forward(
-        narf_time::monotonic_ns(),
-        full_interval(clock.period.load(Ordering::Acquire)),
-    );
+    timer.forward(narf_time::monotonic_ns(), interval);
     if clock.active.load(Ordering::Acquire) {
         HrtimerRestart::Restart
     } else {
@@ -160,6 +179,11 @@ pub(super) struct SoftwareClock {
     // never by a switch or IRQ. It follows the task across CPU migration,
     // independently of descendants.
     remaining: IrqSafeSpinLock<Vec<(u64, i64)>>,
+    event_id: u64,
+    /// `event->event_limit` while no timer of the event runs.
+    limit: AtomicU32,
+    /// The clock leads a group that was throttled when it stopped.
+    throttled: AtomicBool,
 }
 
 impl SoftwareClock {
@@ -169,9 +193,16 @@ impl SoftwareClock {
     }
 
     /// A clock with a timer for each CPU id below `cpus`
-    /// (`narf_lib::smp::cpu_id_bound()`, every CPU the firmware reported).
-    /// `None` when there is no memory for it.
-    pub(super) fn try_new(id: u64, target: u64, attr: &PerfEventAttr, cpus: usize) -> Option<Self> {
+    /// (`narf_lib::smp::cpu_id_bound()`, every CPU the firmware reported), for
+    /// the event `id` in the group that the event `group` leads. `None` when
+    /// there is no memory for it.
+    pub(super) fn try_new(
+        id: u64,
+        group: u64,
+        target: u64,
+        attr: &PerfEventAttr,
+        cpus: usize,
+    ) -> Option<Self> {
         let period = period(attr);
         let stack_bytes = user_stack_capture_bytes(attr);
         // perf_event_open checked the clock before the event got here.
@@ -195,6 +226,7 @@ impl SoftwareClock {
                 flags: attr.flags,
                 stack_bytes,
                 perf_clock,
+                meter: rate::ClockMeter::new(group),
             });
         }
         Some(Self {
@@ -202,6 +234,9 @@ impl SoftwareClock {
             timers,
             period: AtomicU64::new(period),
             remaining: IrqSafeSpinLock::new(alloc::vec![(target, period as i64)]),
+            event_id: id,
+            limit: AtomicU32::new(0),
+            throttled: AtomicBool::new(false),
         })
     }
 
@@ -251,6 +286,11 @@ impl SoftwareClock {
         };
         let interval = first_interval(core::mem::take(left), clock.period.load(Ordering::Acquire));
         clock.task.store(task, Ordering::Relaxed);
+        let limit = self.limit.swap(0, Ordering::AcqRel);
+        clock.meter.limit.fetch_add(limit, Ordering::AcqRel);
+        if self.throttled.swap(false, Ordering::AcqRel) {
+            rate::unthrottled_by_start(cpu, self.event_id);
+        }
         clock.active.store(true, Ordering::Release);
         clock.arm(interval);
     }
@@ -268,6 +308,11 @@ impl SoftwareClock {
         let now = narf_time::monotonic_ns() as i64;
         let left = (clock.timer.expires() as i64).wrapping_sub(now);
         hrtimer::hrtimer_cancel(&clock.timer);
+        let limit = clock.meter.limit.swap(0, Ordering::AcqRel);
+        self.limit.fetch_add(limit, Ordering::AcqRel);
+        if clock.meter.leave(cpu, self.event_id) {
+            self.throttled.store(true, Ordering::Release);
+        }
         let task = clock.task.load(Ordering::Acquire);
         if let Some(entry) = self
             .remaining
@@ -309,6 +354,18 @@ impl SoftwareClock {
         for (_, left) in self.remaining.lock().iter_mut() {
             *left = 0;
         }
+    }
+
+    /// `event->event_limit`: with the timer that runs, or here. An event with a
+    /// budget is not inherited, so at most one runs.
+    pub(super) fn with_limit<T>(&self, f: impl FnOnce(&AtomicU32) -> T) -> T {
+        for clock in &self.timers {
+            let _control = clock.control.lock();
+            if clock.active.load(Ordering::Acquire) {
+                return f(&clock.meter.limit);
+            }
+        }
+        f(&self.limit)
     }
 
     /// What is left of the interval that runs on `cpu`, in ns.

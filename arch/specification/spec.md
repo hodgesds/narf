@@ -579,31 +579,65 @@ pub unsafe fn pmu::alloc_counter_filtered(
     os: bool,
     usr: bool,
 ) -> Result<pmu::PmuCounter, pmu::PmuError>;
+// Sampling (pmu_sampling.rs): `hw_perf_event`'s sample_period, period_left,
+// last_period, prev_count and count for each counter of a CPU, by sample slot
+// (GP N = N, fixed N = 8 + N). x86_perf_event_set_period: periods longer than
+// the counter are loaded in parts, `left < 2` becomes 2, and the CPU model's
+// limit_period hook applies. Arming, pausing and reading run on the counter's
+// CPU with interrupts masked.
+#[cfg(target_arch = "x86_64")]
+pub struct pmu::SamplePeriod { period: u64, left: i64, last: u64 }
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn pmu::arm_sampling(
     counter: &pmu::PmuCounter,
     period: u64,
 ) -> Result<(), pmu::PmuError>;
+#[cfg(target_arch = "x86_64")]
 pub unsafe fn pmu::arm_sampling_with_reload(
     counter: &pmu::PmuCounter,
-    initial_period: u64,
-    reload_period: u64,
+    state: pmu::SamplePeriod,
 ) -> Result<(), pmu::PmuError>;
-pub unsafe fn pmu::sampling_period_left(
-    counter: &pmu::PmuCounter,
-) -> Result<u64, pmu::PmuError>;
 #[cfg(target_arch = "x86_64")]
-pub unsafe fn pmu::handle_sampling_overflow() -> u8;
+pub fn pmu::check_sample_period(event: &HwEvent, period: u64) -> Result<(), pmu::PmuError>;
+// The counter stands still afterwards; count and state say where.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn pmu::pause_sampling(
     counter: &pmu::PmuCounter,
 ) -> Result<(), pmu::PmuError>;
 #[cfg(target_arch = "x86_64")]
-pub fn pmu::update_sampling_period(counter: &pmu::PmuCounter, period: u64);
+pub unsafe fn pmu::sampling_count(counter: &pmu::PmuCounter) -> Result<u64, pmu::PmuError>;
 #[cfg(target_arch = "x86_64")]
-pub fn pmu::last_overflow_period(cpu: usize, counter: usize) -> u64; // counter = sample slot
+pub unsafe fn pmu::sampling_state(
+    counter: &pmu::PmuCounter,
+) -> Result<pmu::SamplePeriod, pmu::PmuError>;
 #[cfg(target_arch = "x86_64")]
-pub unsafe fn pmu::handle_sampling_overflow_slots() -> u32; // GP bits 0-7, fixed N bit 8+N
+pub fn pmu::disarm_sampling(counter: &pmu::PmuCounter);
+// x86_pmu.handle_irq: acknowledges, loads the next period and passes each
+// ended one to `client`, with the counters standing still where the PMU has a
+// global control (Intel perfmon 2, AMD PerfMonV2). LVT-PC is unmasked early,
+// in the middle or late as the CPU model needs. NMI-safe.
+#[cfg(target_arch = "x86_64")]
+pub trait pmu::PmiClient { unmask(), overflow(slot, last_period), deliver() }
+#[cfg(target_arch = "x86_64")]
+pub struct pmu::PmiOutcome { handled: u32, late_nmis: bool }
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn pmu::handle_overflow_interrupt(client: &mut impl pmu::PmiClient) -> pmu::PmiOutcome;
+#[cfg(target_arch = "x86_64")]
+pub fn pmu::take_loop_stuck() -> bool;   // "perfevents: irq loop stuck!"
+// By slot of the current CPU, with interrupts masked or in the overflow
+// interrupt; the same functions are in aarch64::pmu::sampling (slot 0 = cycle
+// counter, slot N + 1 = PMEVCNTRn), which also has note_overflow for the
+// handler to report what a counter counted.
+pub fn disable_all() -> u64;             // perf_pmu_disable; the value for:
+pub fn enable_all(control: u64);         // perf_pmu_enable
+pub fn in_interrupt<T>(f: impl FnOnce() -> T) -> T;
+pub fn stop_slot(slot: usize);           // pmu->stop, the event keeps the counter
+pub fn start_slot(slot: usize);          // pmu->start
+pub fn restart_slot(slot: usize, period: Option<u64>) -> bool; // __perf_event_period
+pub fn set_slot_period(slot: usize, period: u64);              // perf_adjust_period
+pub fn slot_period(cpu: usize, slot: usize) -> u64;            // sample_period
+pub fn slot_last_period(cpu: usize, slot: usize) -> u64;       // last_period
+pub fn slot_count(cpu: usize, slot: usize) -> u64;             // event->count
 // The RDPMC index of a live counter (Linux `hwc->event_base_rdpmc`, and
 // `INTEL_PMC_FIXED_RDPMC_METRICS` for a PERF_METRICS field): GP N = N, fixed
 // N = N | 1 << 30, metrics = 1 << 29.

@@ -3418,7 +3418,11 @@ readiness callbacks, refresh expiry or reference destruction. It emits
 poll/epoll readers.
 If that IRQ ring is full, loss is aggregated by the event ID active on each
 overflowed physical counter, so later counter reuse cannot transfer loss to a
-different event.
+different event. Staged samples are written oldest first, to the event that
+took them even if it was disabled or its task has exited since:
+`PERF_EVENT_IOC_DISABLE` and `PERF_EVENT_IOC_REFRESH` have them in the ring
+before they return, and a thread's exit has them there before its
+`PERF_RECORD_EXIT` and its events' `POLLHUP`.
 Task-scoped samples are admitted by task/inheritance ownership; system-wide
 samples are admitted by the pending slot's source CPU matching the event's
 owning CPU, without requiring a synthetic target task.
@@ -3478,9 +3482,10 @@ that was itself sent elsewhere passes its ring on. The redirect lasts while
 that ring stays attached to the event it belongs to; after its last mapping
 records go nowhere and the event may map a ring of its own.
 `PERF_EVENT_IOC_REFRESH` is accepted only for non-inherited sampling events.
-Its argument adds real-overflow credits and enables the event; each hardware
-overflow or admitted timer sample consumes one credit, and consuming the last
-credit synchronously stops the event source and leaves `POLL_HUP` for the
+Its argument adds real-overflow credits (`event_limit`) and enables the event;
+each hardware overflow or admitted timer sample consumes one credit. The
+overflow that takes the last one stops the counter or timer at once, in the
+interrupt; the drain then disables the event and leaves `POLL_HUP` for the
 SIGIO of its O_ASYNC owners (`poll` does not report it, as in Linux). A later
 refresh adds a new budget. A zero argument retains Linux's effectively
 unlimited behavior.
@@ -3516,11 +3521,14 @@ private scheduler TaskIds remain internal to event matching and memory lookup.
 task's registered address-space mapping and reports its real 4 KiB, 2 MiB, or
 1 GiB hardware leaf size (or `0` when the IP is unmapped). The two weight
 union views are mutually exclusive.
-On x86_64, `PERF_EVENT_IOC_PERIOD` synchronously validates and installs a new
-nonzero hardware sampling period while the event is disabled. Updating a live
-or remotely active x86_64 event returns an error until a synchronous cross-CPU
-PMU control path exists; NARF does not defer the update and report false
-success.
+`PERF_EVENT_IOC_PERIOD` (`_perf_event_period`) works on any sampling event,
+disabled or running on whatever CPU, where a call on that CPU
+(`smp_call::call_on_cpu`) starts a whole period at once and ends a throttle. An
+event with a frequency takes a new frequency, up to
+`kernel.perf_event_max_sample_rate`; any other a new period. `EINVAL` is for an
+event that does not sample, 0, a frequency above the limit, a period with its
+top bit set, and one that the CPU's `limit_period` hook would lengthen; `EFAULT`
+for a bad pointer.
 On aarch64, fixed-period `PERF_COUNT_HW_CPU_CYCLES` sampling uses the
 architectural 64-bit cycle counter, a firmware-discovered level-sensitive
 PMUv3 PPI, and the same deferred mmap-ring producer. The end-to-end QEMU gate
@@ -3529,12 +3537,6 @@ visible mmap sample. Instructions, cache misses, branch instructions, branch
 misses, and raw architectural event numbers are admitted only when the
 corresponding PMCEID bit proves that the PMUv3 implementation supports them.
 Their programmable-counter overflows use the same PPI and deferred producer.
-Frequency mode adjusts the real next-overflow reload period from observed
-overflow timing. `PERF_EVENT_IOC_PERIOD` synchronously rearms an active
-current-CPU aarch64 counter or validates a disabled/switched-out event against
-a temporary real counter. A remotely active event returns an error until a
-synchronous IPI rendezvous exists. Sampling periods below 10,000 events return
-an error to prevent an interrupt storm.
 Successful `mmap(2)` commits emit `PERF_RECORD_MMAP` or `MMAP2` for executable
 and/or data VMAs selected by `mmap`, `mmap2`, and `mmap_data`. File mappings
 carry the fd's recorded path and stable filesystem inode; anonymous mappings
@@ -3642,17 +3644,34 @@ scheduled time, sum every live descendant, and retire each final value before
 the exit sweep removes those ledgers, so short-lived threads remain in the
 terminal count. Live reads include the current un-folded slice
 and syscall span; timer preemption folds the slice and pauses the syscall span
-across the off-CPU interval. Frequency mode
-starts from the calibrated TSC-rate estimate and, after each real overflow,
-adjusts the following reload period from observed elapsed time toward
-`sample_freq`; each correction is bounded to fourfold to prevent a delayed
-drain from creating an interrupt storm. `PERF_SAMPLE_PERIOD` reports the period
+across the off-CPU interval. Frequency mode, the throttle and the refresh budget work in the overflow
+interrupt itself (`perf_sample_rate.rs`, Linux `__perf_event_account_interrupt`),
+from per-CPU atomics that the scheduling code fills before a counter starts; the
+handler refers to no event. An event with a frequency starts with the period 1.
+At each overflow less than two ticks after the last, and once a tick
+(`perf_event_task_tick`, called from the timer interrupt before the preemption
+point), its period goes an eighth of the way to
+`count * 10^9 / (nsec * sample_freq)` (`perf_adjust_period`). Nothing else bounds
+it: a period may be as short as asked for, because an event that has
+`max_samples_per_tick` overflows in a tick is throttled. Its whole group stops
+until the next tick, or until its leader is scheduled in again or gets a new
+period, and the leader gets a `PERF_RECORD_THROTTLE` and then a
+`PERF_RECORD_UNTHROTTLE` (`time`, `id`, `stream_id`, the `sample_id_all`
+trailer) in the order of the samples. `max_samples_per_tick` is
+`kernel.perf_event_max_sample_rate` over the tick rate, and
+`perf_sample_event_took` lowers both when the overflow interrupts take more of
+the CPU than `kernel.perf_cpu_time_max_percent` allows; the drain prints
+Linux's line about it. `perf_event_open` refuses a frequency above the limit
+with `EINVAL`. `PERF_SAMPLE_PERIOD` reports the period
 that caused that overflow, not the next adaptive period.
 `PERF_TYPE_TRACEPOINT` subscribes to real `narf-tracing` typed events and
 dynamic-probe fires by numeric ID. Producers enter a bounded allocation-free
 per-CPU queue; payloads up to 256 bytes become `PERF_SAMPLE_RAW`, while
 oversize/full-queue events increment the matching event's loss count. Upstream
 perf discovers this source as `narf_trace` and selects it with `id=<config>`.
+Which hits make a sample follows `perf_swevent_event`: none for an event
+without a period, each one (with the period 1) for an event that samples its
+period and has no frequency, else every `sample_period`th.
 Arbitrary Linux kprobe/uprobe PMU types remain unsupported and fail explicitly;
 NARF does not patch a probe merely because an event fd was opened.
 `sigtrap` sampling requires a task target plus `remove_on_exec`; each overflow
