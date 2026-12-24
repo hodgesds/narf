@@ -204,6 +204,7 @@ mod abi_faultaround_tests;
 mod abi_fdio2_tests;
 mod abi_fdio_tests;
 mod abi_filemap_tests;
+mod abi_fsnotify_ns_tests;
 mod abi_fsx2_tests;
 mod abi_fsx_tests;
 mod abi_futex_pi_tests;

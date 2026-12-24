@@ -412,6 +412,30 @@ also consult upstream Linux GPL sources.
   device is never dropped by this branch. The generic HID pump is
   wired into the supervisor's pump cycle so fallback bindings
   actually deliver reports.
+  Every return to ATTN mode (a mouse-mode report, or the pump's
+  recovery ladder) also writes each RMI function's configuration
+  again, as Linux `rmi_reset_attn_mode` does through the driver's
+  reset handler: the control registers and the interrupt mask are
+  lost with the mode.
+- USB touchpad system sleep (issue #2806): `hid::touchpad` registers
+  the `usb-hid-touchpad` async system-PM hook. Prepare, before the
+  controllers halt, writes a Precision Touchpad's modes as Linux
+  `mt_suspend` does (high latency, no reports, contacts lifted) and
+  puts F$01 of an RMI4 pad into sensor sleep (`rmi_f01_suspend`,
+  which saves NOSLEEP). Resume, once the controllers run, sends
+  `SET_IDLE(0, 0)` and the normal modes (`mt_resume`), and for RMI4
+  sets ATTN mode, configures every function and restores NOSLEEP
+  (`rmi_post_resume`). A pad that has to be enumerated again gets its
+  modes at the bind. A refused report is logged and stops nothing. Both
+  pumps skip a pad from before its first suspend report until after its last
+  resume one (`hid::pump_gate::PumpGate`): a register read of an RMI4 pad
+  waits for its answer on the endpoint that the pump polls.
+- RMI4 reset (Linux `rmi_reset_work`): a mouse-mode report, a button report
+  with motion in it, or a pump that failed too often asks for it, at most
+  every 500 ms for the reports (`MouseRecoveryGate`), and a work item puts the
+  pad back in ATTN mode and configures it with interrupts on and the pump
+  away. Touch and button reports that come in during a register read are kept
+  (`Rmi4Transport::take_aside`, 16 of them) and delivered after it.
 - NIC idle-suspend (#1256): the USB NIC drivers (r8152, CDC-NCM,
   CDC-ECM) participate in hub idle-suspend through a class
   suspend-hook registry (`class_registry::register_suspend_hook`,
@@ -1127,7 +1151,8 @@ also consult upstream Linux GPL sources.
   error propagates. `VIDIOC_STREAMOFF` awaits the reverse teardown
   (`deactivate_video_stream`: capture-pump stop request, then
   `SET_INTERFACE` to alternate setting 0) before local buffer state is
-  reset. The composition (bind, negotiate, activate, deactivate, pump)
+  reset, and so does the last close of the open that has the buffer queue.
+  The composition (bind, negotiate, activate, deactivate, pump)
   is generic over the narrow `UvcTransport` seam (control in/out,
   endpoint configuration, isochronous receive, bulk receive); production implements
   it on `Xhci`, and the end-to-end kernel fixture

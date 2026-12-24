@@ -324,6 +324,10 @@ impl QdiscStats {
 pub(crate) struct QdiscSkb {
     pub(crate) frame: crate::Frame,
     pub(crate) meta: crate::TxMeta,
+    /// `qdisc_skb_cb(skb)->pkt_len` and `pkt_segs`
+    /// ([`qdisc_pkt_len_segs`]): what the qdisc's counters charge.
+    pub(crate) pkt_len: u32,
+    pub(crate) pkt_segs: u32,
     pub(crate) priority: u32,
     /// `skb->tstamp` EDT (monotonic ns, 0 = due now); read by `fq`.
     pub(crate) edt_ns: u64,
@@ -331,6 +335,27 @@ pub(crate) struct QdiscSkb {
     pub(crate) protocol: u16,
     /// The sending packet socket, skipped by its own tap (`skb_loop_sk`).
     pub(crate) origin: Option<Weak<crate::raw_sock::PacketSock>>,
+}
+
+/// `qdisc_pkt_len_segs_init`: the bytes and packets a qdisc counts for a
+/// frame. A TSO frame counts one packet per segment (`gso_segs`), and each
+/// segment after the first adds the headers it repeats on the wire.
+pub(crate) fn qdisc_pkt_len_segs(frame: &[u8], meta: &crate::TxMeta) -> (u32, u32) {
+    let len = frame.len() as u32;
+    let Some(mss) = meta.tso_mss.filter(|m| *m != 0) else {
+        return (len, 1);
+    };
+    let Some(hdr) = crate::gso::tcp_header_len(frame) else {
+        return (len, 1);
+    };
+    let segs = (frame.len() - hdr).div_ceil(usize::from(mss)).max(1) as u32;
+    (len + (segs - 1) * hdr as u32, segs)
+}
+
+/// `psched_mtu`: `dev->mtu + dev->hard_header_len`; the snapshot carries no
+/// `hard_header_len`, so Ethernet's 14 stands in for it.
+pub(crate) fn psched_mtu(dev: &crate::iface::NetIfaceSnapshot) -> u32 {
+    dev.mtu.saturating_add(14)
 }
 
 /// The device a qdisc transmits on (`qdisc_dev`), looked up again on every
@@ -434,6 +459,8 @@ pub struct TxQueue {
     qdisc_kind: core::sync::atomic::AtomicU8,
     qdisc_handle: AtomicU32,
     fifo_limit: AtomicU32,
+    /// `TCQ_F_CAN_BYPASS` of a `sch_fifo` kind, as `__fifo_init` last set it.
+    fifo_can_bypass: AtomicBool,
     /// `bstats` (frames that left the qdisc) and `qstats.backlog`.
     bstats_bytes: AtomicU64,
     bstats_packets: AtomicU64,
@@ -505,6 +532,7 @@ impl TxQueue {
             qdisc_kind: core::sync::atomic::AtomicU8::new(QdiscKind::PfifoFast as u8),
             qdisc_handle: AtomicU32::new(0),
             fifo_limit: AtomicU32::new(0),
+            fifo_can_bypass: AtomicBool::new(false),
             bstats_bytes: AtomicU64::new(0),
             bstats_packets: AtomicU64::new(0),
             backlog: AtomicU64::new(0),
@@ -818,7 +846,7 @@ impl TxQueue {
         if kind == QdiscKind::Fq {
             return self.fq_enqueue(dev, queue, skb);
         }
-        // `pfifo_enqueue` / `pfifo_head_drop_enqueue` / `bfifo_enqueue`
+        // `pfifo_enqueue` / `pfifo_tail_enqueue` / `bfifo_enqueue`
         // (`sch_fifo.c`): one FIFO (band 0) counted with the requeued
         // ones (`sch->q.qlen` / `sch->qstats.backlog`).
         let (band, full) = match kind {
@@ -835,7 +863,7 @@ impl TxQueue {
                 return Err(skb);
             }
         };
-        let len = u64::from(skb.frame.len());
+        let len = u64::from(skb.pkt_len);
         let mut state = self.qdisc.lock();
         let over = match (kind, full) {
             // `bfifo_enqueue`: the byte backlog, this frame included,
@@ -848,22 +876,19 @@ impl TxQueue {
         };
         let mut head_dropped = None;
         if over {
-            // `pfifo_head_drop_enqueue`: at a full queue with a nonzero
-            // limit the head frame is dropped (`qdisc_drop`) and the new
-            // frame queues (`NET_XMIT_CN`); the head is the requeued
-            // frame when one waits, else band 0's front. A zero limit
-            // drops the arriving frame, as `pfifo` does.
-            if kind == QdiscKind::PfifoHeadDrop && full.is_some_and(|limit| limit > 0) {
-                head_dropped = state
-                    .requeued
-                    .pop_front()
-                    .or_else(|| state.bands[0].pop_front());
-            }
-            if head_dropped.is_none() {
+            // `pfifo_tail_enqueue`: at a full queue with a nonzero limit
+            // the head of `sch->q` is dropped (`__qdisc_queue_drop_head`)
+            // and the new frame queues (`NET_XMIT_CN`). A requeued frame
+            // (`gso_skb`) is not on `sch->q`: it stays, and when nothing
+            // else waits the new frame queues past the limit, still counted
+            // as a drop. A zero limit drops the arriving frame, as `pfifo`
+            // does.
+            self.qdisc_drops.fetch_add(1, Ordering::Relaxed);
+            if kind != QdiscKind::PfifoHeadDrop || full == Some(0) {
                 drop(state);
-                self.qdisc_drops.fetch_add(1, Ordering::Relaxed);
                 return Err(skb);
             }
+            head_dropped = state.bands[0].pop_front();
         }
         Self::note_dev(&mut state, dev, queue);
         state.bands[band].push_back(skb);
@@ -871,8 +896,7 @@ impl TxQueue {
         if let Some(dropped) = head_dropped {
             self.qlen.fetch_sub(1, Ordering::SeqCst);
             self.backlog
-                .fetch_sub(u64::from(dropped.frame.len()), Ordering::Relaxed);
-            self.qdisc_drops.fetch_add(1, Ordering::Relaxed);
+                .fetch_sub(u64::from(dropped.pkt_len), Ordering::Relaxed);
             dev.tx_return(dropped.frame);
         }
         self.qlen.fetch_add(1, Ordering::SeqCst);
@@ -900,7 +924,7 @@ impl TxQueue {
             0
         };
         let hash = crate::rps::skb_get_hash_symmetric(payload, 14, ethertype);
-        let len = skb.frame.len();
+        let len = skb.pkt_len;
         let now_ms = narf_scheduler::narf_time::monotonic_ns() / 1_000_000;
         let dropped = {
             let mut state = self.qdisc.lock();
@@ -917,7 +941,7 @@ impl TxQueue {
         self.qlen.fetch_add(1, Ordering::SeqCst);
         self.backlog.fetch_add(u64::from(len), Ordering::Relaxed);
         if !dropped.is_empty() {
-            let bytes: u64 = dropped.iter().map(|d| u64::from(d.frame.len())).sum();
+            let bytes: u64 = dropped.iter().map(|d| u64::from(d.pkt_len)).sum();
             self.qlen.fetch_sub(dropped.len() as u32, Ordering::SeqCst);
             self.backlog.fetch_sub(bytes, Ordering::Relaxed);
             self.qdisc_drops
@@ -965,7 +989,7 @@ impl TxQueue {
             0
         };
         let hash = crate::rps::skb_get_hash_symmetric(payload, 14, ethertype);
-        let len = skb.frame.len();
+        let len = skb.pkt_len;
         let (priority, edt_ns) = (skb.priority, skb.edt_ns);
         let now_ns = narf_scheduler::narf_time::monotonic_ns();
         let result = {
@@ -1061,11 +1085,14 @@ impl TxQueue {
             overlimits: self.qdisc_overlimits.load(Ordering::Relaxed),
         }
     }
-    /// `qdisc_bstats_update`: a frame left the qdisc (bypass or dequeue).
-    pub(crate) fn bstats_update(&self, len: u32) {
+    /// `qdisc_bstats_update` (`bstats_update`): a frame left the qdisc
+    /// (bypass or dequeue); `pkt_len` and `pkt_segs` are
+    /// [`qdisc_pkt_len_segs`]'s.
+    pub(crate) fn bstats_update(&self, pkt_len: u32, pkt_segs: u32) {
         self.bstats_bytes
-            .fetch_add(u64::from(len), Ordering::Relaxed);
-        self.bstats_packets.fetch_add(1, Ordering::Relaxed);
+            .fetch_add(u64::from(pkt_len), Ordering::Relaxed);
+        self.bstats_packets
+            .fetch_add(u64::from(pkt_segs), Ordering::Relaxed);
     }
     /// `dev_graft_qdisc`: `kind` (handle, `pfifo` limit) replaces the
     /// queue's qdisc; the old one is reset (`qdisc_reset`, its frames
@@ -1085,7 +1112,7 @@ impl TxQueue {
         self.bstats_bytes.store(0, Ordering::Relaxed);
         self.bstats_packets.store(0, Ordering::Relaxed);
         self.backlog.store(0, Ordering::Relaxed);
-        self.fifo_limit.store(limit, Ordering::SeqCst);
+        self.fifo_init(dev, kind, limit);
         self.qdisc_handle.store(handle, Ordering::SeqCst);
         self.qdisc_kind.store(kind as u8, Ordering::SeqCst);
         if kind != QdiscKind::FqCodel {
@@ -1120,7 +1147,7 @@ impl TxQueue {
             stale
         };
         if !stale.is_empty() {
-            let bytes: u64 = stale.iter().map(|d| u64::from(d.frame.len())).sum();
+            let bytes: u64 = stale.iter().map(|d| u64::from(d.pkt_len)).sum();
             self.qlen.fetch_sub(stale.len() as u32, Ordering::SeqCst);
             self.backlog.fetch_sub(bytes, Ordering::Relaxed);
             self.qdisc_drops
@@ -1154,7 +1181,7 @@ impl TxQueue {
             stale
         };
         if !stale.is_empty() {
-            let bytes: u64 = stale.iter().map(|d| u64::from(d.frame.len())).sum();
+            let bytes: u64 = stale.iter().map(|d| u64::from(d.pkt_len)).sum();
             self.qlen.fetch_sub(stale.len() as u32, Ordering::SeqCst);
             self.backlog.fetch_sub(bytes, Ordering::Relaxed);
             self.qdisc_drops
@@ -1210,7 +1237,7 @@ impl TxQueue {
         if !force && self.qdisc_kind() == kind {
             // `pfifo`'s limit follows the device's current tx_queue_len.
             if matches!(kind, QdiscKind::Pfifo | QdiscKind::PfifoHeadDrop) {
-                self.qdisc_set_limit(tx_queue_len);
+                self.fifo_init(dev, kind, tx_queue_len);
             }
             return;
         }
@@ -1222,11 +1249,9 @@ impl TxQueue {
             QdiscKind::Pfifo | QdiscKind::PfifoHeadDrop => {
                 self.qdisc_graft(dev, kind, 0, tx_queue_len)
             }
-            // `__fifo_init` for `bfifo`: `tx_queue_len * psched_mtu(dev)`;
-            // the snapshot carries no `hard_header_len`, so Ethernet's 14
-            // stands in for it.
+            // `__fifo_init` for `bfifo`: `tx_queue_len * psched_mtu(dev)`.
             QdiscKind::Bfifo => {
-                let psched_mtu = dev.map_or(1514, |d| d.mtu.saturating_add(14));
+                let psched_mtu = dev.map_or(1514, psched_mtu);
                 self.qdisc_graft(dev, kind, 0, tx_queue_len.saturating_mul(psched_mtu))
             }
             _ => self.qdisc_graft(dev, QdiscKind::PfifoFast, 0, 0),
@@ -1234,8 +1259,25 @@ impl TxQueue {
     }
 
     /// `fifo_init` as the `sch_fifo` kinds' `change`: a new `limit`.
-    pub(crate) fn qdisc_set_limit(&self, limit: u32) {
+    pub(crate) fn qdisc_set_limit(&self, dev: &crate::iface::NetIfaceSnapshot, limit: u32) {
+        self.fifo_init(Some(dev), self.qdisc_kind(), limit);
+    }
+
+    /// `__fifo_init`: the limit, and `TCQ_F_CAN_BYPASS` when it admits one
+    /// frame: a full-sized one for `bfifo`, any for the other kinds.
+    fn fifo_init(&self, dev: Option<&crate::iface::NetIfaceSnapshot>, kind: QdiscKind, limit: u32) {
+        let one_frame = match kind {
+            QdiscKind::Bfifo => dev.map_or(1514, psched_mtu),
+            _ => 1,
+        };
         self.fifo_limit.store(limit, Ordering::SeqCst);
+        self.fifo_can_bypass
+            .store(limit >= one_frame, Ordering::SeqCst);
+    }
+
+    /// `TCQ_F_CAN_BYPASS` of a `sch_fifo` kind.
+    pub(crate) fn fifo_can_bypass(&self) -> bool {
+        self.fifo_can_bypass.load(Ordering::SeqCst)
     }
 
     /// `dev_requeue_skb`: a frame the driver refused goes back ahead of the
@@ -1248,7 +1290,7 @@ impl TxQueue {
         queue: u16,
         skb: QdiscSkb,
     ) {
-        let len = u64::from(skb.frame.len());
+        let len = u64::from(skb.pkt_len);
         {
             let mut state = self.qdisc.lock();
             Self::note_dev(&mut state, dev, queue);
@@ -1267,7 +1309,7 @@ impl TxQueue {
     fn qdisc_requeue_list(&self, mut list: VecDeque<QdiscSkb>) {
         let n = list.len();
         if n != 0 {
-            let bytes: u64 = list.iter().map(|s| u64::from(s.frame.len())).sum();
+            let bytes: u64 = list.iter().map(|s| u64::from(s.pkt_len)).sum();
             self.backlog.fetch_add(bytes, Ordering::Relaxed);
             let mut state = self.qdisc.lock();
             while let Some(skb) = list.pop_back() {
@@ -1477,7 +1519,7 @@ impl TxQueue {
             drop(state);
             self.qlen.fetch_sub(1, Ordering::SeqCst);
             self.backlog
-                .fetch_sub(u64::from(skb.frame.len()), Ordering::Relaxed);
+                .fetch_sub(u64::from(skb.pkt_len), Ordering::Relaxed);
             return Some((skb, VecDeque::new()));
         }
         if self.xmit_stopped() {
@@ -1516,7 +1558,7 @@ impl TxQueue {
                 crate::fq_codel::ecn_mark_ce(skb.frame.payload_mut())
             });
             if !out.dropped.is_empty() {
-                let bytes: u64 = out.dropped.iter().map(|d| u64::from(d.frame.len())).sum();
+                let bytes: u64 = out.dropped.iter().map(|d| u64::from(d.pkt_len)).sum();
                 self.qlen
                     .fetch_sub(out.dropped.len() as u32, Ordering::SeqCst);
                 self.backlog.fetch_sub(bytes, Ordering::Relaxed);
@@ -1527,8 +1569,8 @@ impl TxQueue {
             let skb = out.pkt?;
             self.qlen.fetch_sub(1, Ordering::SeqCst);
             self.backlog
-                .fetch_sub(u64::from(skb.frame.len()), Ordering::Relaxed);
-            self.bstats_update(skb.frame.len());
+                .fetch_sub(u64::from(skb.pkt_len), Ordering::Relaxed);
+            self.bstats_update(skb.pkt_len, skb.pkt_segs);
             return Some(skb);
         }
         if self.qdisc_kind() == QdiscKind::Fq {
@@ -1548,8 +1590,8 @@ impl TxQueue {
             let skb = out.pkt?;
             self.qlen.fetch_sub(1, Ordering::SeqCst);
             self.backlog
-                .fetch_sub(u64::from(skb.frame.len()), Ordering::Relaxed);
-            self.bstats_update(skb.frame.len());
+                .fetch_sub(u64::from(skb.pkt_len), Ordering::Relaxed);
+            self.bstats_update(skb.pkt_len, skb.pkt_segs);
             return Some(skb);
         }
         self.pfifo_fast_dequeue(state)
@@ -1564,8 +1606,8 @@ impl TxQueue {
                 self.qlen.fetch_sub(1, Ordering::SeqCst);
                 // `qdisc_update_stats_at_dequeue`.
                 self.backlog
-                    .fetch_sub(u64::from(skb.frame.len()), Ordering::Relaxed);
-                self.bstats_update(skb.frame.len());
+                    .fetch_sub(u64::from(skb.pkt_len), Ordering::Relaxed);
+                self.bstats_update(skb.pkt_len, skb.pkt_segs);
                 return Some(skb);
             }
             if need_retry
@@ -1949,7 +1991,7 @@ pub fn dev_qdisc_change_tx_queue_len(dev: &crate::iface::NetIfaceSnapshot) {
                 }
             }
         }
-        let bytes: u64 = freed.iter().map(|s| u64::from(s.frame.len())).sum();
+        let bytes: u64 = freed.iter().map(|s| u64::from(s.pkt_len)).sum();
         q.qlen.fetch_sub(freed.len() as u32, Ordering::SeqCst);
         q.backlog.fetch_sub(bytes, Ordering::Relaxed);
         for skb in freed {

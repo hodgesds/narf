@@ -15291,7 +15291,8 @@ paths; only the tables differ.
   (opaque `SyncobjFile` fds and EXPORT/IMPORT_SYNC_FILE), WAIT, RESET,
   SIGNAL and, when `timeline` (amdgpu; EOPNOTSUPP otherwise),
   TIMELINE_WAIT, QUERY, TRANSFER, TIMELINE_SIGNAL and EVENTFD, with
-  `drm_syncobj.c`'s errnos. amdgpu reports `DRM_CAP_SYNCOBJ_TIMELINE` = 1
+  `drm_syncobj.c`'s errnos. The task that waits for a fence to signal an
+  eventfd runs on any CPU. amdgpu reports `DRM_CAP_SYNCOBJ_TIMELINE` = 1
   (`drm_ioctl_bridge::amdgpu_cap_value` / `amdgpu_get_cap`). Without a submitter, CS parses and is refused as before
   and GEM_WAIT_IDLE reports idle. `pm4::Pm4Builder::vm_flush` builds the in-ring VM flush
   (shared by GMC 11 and 12).

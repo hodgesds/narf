@@ -1512,6 +1512,33 @@ pub fn validate_va(
     Ok(va)
 }
 
+/// `amdgpu_vm_verify_parameters`: MAP, REPLACE and CLEAR take whole GPU
+/// pages, at least one, that lie inside the buffer when one is named.
+///
+/// Mapping records are kept to the byte and page-table entries to the page.
+/// A record that starts or ends inside a page would leave the two disagreeing
+/// about that page, so none is ever made: every entry stays covered by the
+/// record that holds its buffer. `validate_va` has checked the top of the
+/// range against the address space (Linux's `max_pfn` test here).
+fn verify_parameters(
+    object_len: Option<u64>,
+    va: u64,
+    offset: u64,
+    size: u64,
+) -> Result<(), FsError> {
+    if (va | offset | size) & (GPU_PAGE_SIZE - 1) != 0 {
+        return Err(FsError::InvalidData);
+    }
+    if size == 0 || va.checked_add(size).is_none() {
+        return Err(FsError::InvalidData);
+    }
+    let end = offset.checked_add(size).ok_or(FsError::InvalidData)?;
+    if object_len.is_some_and(|len| end > len) {
+        return Err(FsError::InvalidData);
+    }
+    Ok(())
+}
+
 /// `DRM_IOCTL_AMDGPU_GEM_VA` for one open.
 pub fn dispatch(
     cmd: u32,
@@ -1795,9 +1822,7 @@ fn dispatch_inner(
         uapi::AMDGPU_VA_OP_MAP | uapi::AMDGPU_VA_OP_REPLACE
             if flags & uapi::AMDGPU_VM_PAGE_PRT != 0 =>
         {
-            if size == 0 || va & (GPU_PAGE_SIZE - 1) != 0 || size & (GPU_PAGE_SIZE - 1) != 0 {
-                return Err(FsError::InvalidData);
-            }
+            verify_parameters(None, va, offset, size)?;
             let replace = operation == uapi::AMDGPU_VA_OP_REPLACE;
             if replace {
                 vm.dematerialise(va, size);
@@ -1821,17 +1846,7 @@ fn dispatch_inner(
             // fit inside it: `offset + size` past the end would map pages the
             // buffer does not own.
             let object = gem.object(handle).ok_or(FsError::InvalidData)?;
-            let span = offset.checked_add(size).ok_or(FsError::InvalidData)?;
-            if span > object.byte_len {
-                return Err(FsError::InvalidData);
-            }
-            if size == 0
-                || va & (GPU_PAGE_SIZE - 1) != 0
-                || size & (GPU_PAGE_SIZE - 1) != 0
-                || offset & (GPU_PAGE_SIZE - 1) != 0
-            {
-                return Err(FsError::InvalidData);
-            }
+            verify_parameters(Some(object.byte_len), va, offset, size)?;
             // The buffer's bytes are not known to be its own. A clear given
             // up later stops the space's jobs (`VmInner::clear_abandoned`).
             if object.clear_abandoned() {
@@ -1885,6 +1900,7 @@ fn dispatch_inner(
             vm.retire_range(va, size, removed);
         }
         uapi::AMDGPU_VA_OP_CLEAR => {
+            verify_parameters(None, va, 0, size)?;
             let removed = vm.clear(va, size)?;
             vm.retire_range(va, size, removed);
         }
