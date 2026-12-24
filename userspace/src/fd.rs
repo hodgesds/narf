@@ -250,7 +250,7 @@ impl Drop for OpenFileDescription {
         let flags = self.status_flags.load(Ordering::Acquire);
         // The file stops being listed under its name either way; an unlinked
         // one has no name left for the event to carry.
-        if let Some(name) = names::unbind(self).filter(|name| !name.deleted) {
+        if let Some(name) = names::unbind(self).filter(|name| name.leads_there()) {
             if flags & O_PATH == 0 {
                 let accmode = flags & O_ACCMODE;
                 let writable = accmode == O_WRONLY || accmode == O_RDWR;
@@ -261,6 +261,18 @@ impl Drop for OpenFileDescription {
 }
 
 pub(crate) type Description = Arc<OpenFileDescription>;
+
+/// An open file that no descriptor leads to: the one a program runs from
+/// (`mm->exe_file`). It has no name until it is bound to one, and like an
+/// `O_PATH` file it sends no close event.
+pub(crate) fn open_without_descriptor(ops: &Arc<dyn FileOps>) -> Description {
+    FdTable::new_description(&FdEntry {
+        ops: Arc::clone(ops),
+        offset: 0,
+        flags: 0,
+        status_flags: O_PATH,
+    })
+}
 
 const APPEND_LOCK_SHARDS: usize = 64;
 static APPEND_LOCKS: [narf_lib::mutex::Mutex<()>; APPEND_LOCK_SHARDS] =

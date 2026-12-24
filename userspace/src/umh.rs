@@ -231,6 +231,7 @@ fn prepare_quietly(
     crate::handlers::register_pid_task_mapping(pid.raw(), tid.raw());
     #[cfg(feature = "cgroup")]
     narf_filesystem::cgroupfs::attach_to_root(pid.raw());
+    crate::handlers::set_proc_exe_at(tid.raw(), &rooted_path(root.as_deref(), argv[0]));
     crate::handlers::set_proc_argv(tid.raw(), argv);
     crate::handlers::set_proc_environ(tid.raw(), envp);
     let comm = argv[0].rsplit('/').next().unwrap_or(argv[0]);

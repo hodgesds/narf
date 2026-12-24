@@ -5351,10 +5351,11 @@ pub enum PinnedTarget {
         name: alloc::string::String,
         symlink: bool,
     },
-    /// A proc-style magic link (`/proc/self/fd/N`, `/dev/fd/N`) whose
-    /// readlink text is not a pathname (`pipe:[12345]`): the walk stops
-    /// at the link so the caller can jump to the fd's own file instead
-    /// of spelling a path that does not exist. [`PinnedWalk::dir`] is
+    /// A proc-style magic link: to an open file (`/proc/self/fd/N`,
+    /// `/dev/fd/N`), whose readlink text need not be a pathname
+    /// (`pipe:[12345]`), or to the file a program runs from
+    /// (`/proc/<pid>/exe`). The walk stops at the link so the caller can jump
+    /// to that file instead of to whatever the text names. [`PinnedWalk::dir`] is
     /// the link's parent, `name` the link's spelling.
     MagicLink { name: alloc::string::String },
     /// A final `/proc/[pid]/exe` link the walk stopped at (see
@@ -6992,13 +6993,18 @@ pub fn resolve_pinned_async<'a>(
                 // spliced): the readlink text describes the fd's file
                 // and for a pathless descriptor names nothing, so the
                 // walk stops here and the caller jumps to the fd's own
-                // file (`nd_jump_link`). Under a scope that forbids it the
-                // link is a refusal, not a jump, as are the
-                // `/proc/<pid>/{root,cwd,exe}` links, whose text is walked.
+                // file (`nd_jump_link`). So does it at `/proc/<pid>/exe`,
+                // which leads to the file that runs, whatever has its name.
+                // Under a scope that forbids it the link is a refusal, not a
+                // jump, as are the `/proc/<pid>/{root,cwd}` links, whose text
+                // is walked.
                 let is_fd_link =
                     (f.as_any()).is_some_and(|node| node.is::<procfs::pid_ext::ProcFdFile>());
-                let is_magic = is_fd_link
-                    || (f.as_any()).is_some_and(|node| node.is::<procfs::pid_ext::PidExtFile>());
+                let is_exe = (f.as_any())
+                    .and_then(|node| node.downcast_ref::<procfs::pid_ext::PidExtFile>())
+                    .map(procfs::pid_ext::PidExtFile::is_exe);
+                let is_magic = is_fd_link || is_exe.is_some();
+                let is_exe = is_exe == Some(true);
                 if let Some(refused) = scope.refused_jump().filter(|_| is_magic) {
                     // `proc_pid_get_link` asks whether the caller may follow it
                     // before it jumps, and reading it asks the same.
@@ -7006,7 +7012,23 @@ pub fn resolve_pinned_async<'a>(
                     remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
                     return outcome(current, current_mount, remaining, Some(error), None);
                 }
-                if is_fd_link {
+                // A final `/proc/[pid]/exe` link, when the caller asked to
+                // stop at it: the link node itself owes the
+                // `ptrace_may_access` check, which following it would
+                // silently skip. Only final links stop here; an exe link
+                // mid-path is not a thing the stat retry ever meets.
+                if is_exe && scope.stop_at_exe && is_final {
+                    return outcome(
+                        current,
+                        current_mount,
+                        remaining,
+                        None,
+                        Some(PinnedTarget::ExeLink {
+                            name: seg.clone().into_owned(),
+                        }),
+                    );
+                }
+                if is_fd_link || is_exe {
                     return outcome(
                         current,
                         current_mount,
@@ -7026,30 +7048,6 @@ pub fn resolve_pinned_async<'a>(
                         Some(FsError::SymlinkLoop),
                         None,
                     );
-                }
-                // A final `/proc/[pid]/exe` link, when the caller asked to
-                // stop at it: the link node itself owes the
-                // `ptrace_may_access` check, which following it would
-                // silently skip. Only final links stop here; an exe link
-                // mid-path is not a thing the stat retry ever meets.
-                if scope.stop_at_exe && is_final {
-                    let is_exe = f
-                        .as_any()
-                        .and_then(|node| node.downcast_ref::<procfs::pid_ext::PidExtFile>())
-                        .is_some_and(|link| {
-                            matches!(link.field, procfs::pid_ext::PidExtField::Exe)
-                        });
-                    if is_exe {
-                        return outcome(
-                            current,
-                            current_mount,
-                            remaining,
-                            None,
-                            Some(PinnedTarget::ExeLink {
-                                name: seg.clone().into_owned(),
-                            }),
-                        );
-                    }
                 }
                 symlinks_followed += 1;
                 // Read the target. POSIX symlink targets are bounded
@@ -7126,7 +7124,7 @@ pub fn resolve_pinned_async<'a>(
                 // Push in reverse so the first target component pops
                 // off the queue next.
                 let target_component_count = target.split('/').filter(|s| !s.is_empty()).count();
-                // `/proc/<pid>/{root,cwd,exe}` jump to what they name
+                // `/proc/<pid>/{root,cwd}` jump to what they name
                 // (`nd_jump_link`). It is walked to by name here, which
                 // Linux does not do, so the way there is not checked.
                 if let Some(search) = search.as_deref_mut() {

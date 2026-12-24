@@ -40,8 +40,9 @@ fn try_raw_region_backing(
 /// `anon_inodefs` file (perf events, eventfd, io_uring, bpf maps) and a
 /// `memfd_secret` file are on such a superblock. A file opened by path is on
 /// the superblock its description holds ([`narf_filesystem::SuperActive`])
-/// and the mount it was opened through (`FileName::mount_id`); a mount no
-/// longer in the namespace is looked up by the file's path instead.
+/// and the mount it was opened through (`FileName::mount_id`), in whichever
+/// namespace that is; a mount that is gone is looked up by the file's path
+/// instead.
 pub(crate) fn path_noexec(
     ops: &dyn narf_filesystem::FileOps,
     description: Option<&fd::OpenFileDescription>,
@@ -66,11 +67,7 @@ pub(crate) fn path_noexec(
     };
     let mount_flags = name
         .mount_id
-        .and_then(|id| match current_mount_namespace() {
-            Some(ns) => ns.mount_by_id(id),
-            None => narf_filesystem::registry().mount_by_id(id),
-        })
-        .map(|link| link.flags)
+        .and_then(narf_filesystem::mount_flags_of)
         .or_else(|| name.path.starts_with('/').then(|| current_mount_flags_at(&name.path)));
     mount_flags.is_some_and(|flags| flags & narf_filesystem::mnt_flags::NOEXEC != 0)
 }

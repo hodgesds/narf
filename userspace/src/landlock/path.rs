@@ -244,8 +244,12 @@ fn file_nodes(path: &str, file: &dyn FileOps) -> Option<Vec<Node>> {
     Some(nodes)
 }
 
-/// The nodes for the file `ops`, open as `description`, that has no name any
-/// more: the file, the directory it was in and those above that.
+/// The nodes for the file `ops`, open as `description`, whose name is gone, or
+/// covered by a mount: the file, the directory it is or was in and those above
+/// that.
+///
+/// LINUX-GAP: `None` where that directory is covered itself, or is not in the
+/// caller's mount namespace. Linux goes up from the file's own mount.
 pub(super) fn nodes_of_deleted(
     description: &crate::fd::OpenFileDescription,
     ops: &dyn FileOps,
@@ -256,11 +260,15 @@ pub(super) fn nodes_of_deleted(
         let (dentry, mount) = walked.above.first()?;
         // The directory may just have moved, and another be in its place, of this
         // filesystem or of one that is mounted there.
-        let parent = name.parent?;
+        let dir = dentry.directory()?;
+        let is_there = match &name.parent {
+            Some(parent) => dir.inode_key() == parent.key,
+            None => !name.deleted && is_at(&*dir, last_of(&name.path), ops),
+        };
         let is_same_mount = description
             .mount_reference()
             .is_none_or(|active| Arc::ptr_eq(&active, &mount.active));
-        if walked.file_mount || !is_same_mount || dentry.directory()?.inode_key() != parent.key {
+        if walked.file_mount || !is_same_mount || !is_there {
             return None;
         }
         let mut nodes = directory_nodes(&walked.above);

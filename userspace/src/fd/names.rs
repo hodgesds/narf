@@ -104,6 +104,10 @@ pub(crate) struct FileName {
     /// no longer leads to the file. It keeps naming a place in the same
     /// directory (`d_parent`), also when that is moved.
     pub(crate) deleted: bool,
+    /// The file was opened through a link to an open file, while its name led
+    /// the opener to something else: what is mounted over it, or what another
+    /// mount namespace has there. It is the name to show, not one to go by.
+    pub(crate) covered: bool,
     /// The directory that a `deleted` file was in is removed itself, so `path`
     /// is in no directory any more, or in one that was made there since.
     pub(crate) orphan: bool,
@@ -179,6 +183,13 @@ fn unlist(name: &FileName, file: *const OpenFileDescription) {
     }
 }
 
+impl FileName {
+    /// Whether the path is one to reach the file by.
+    pub(crate) fn leads_there(&self) -> bool {
+        !self.deleted && !self.covered
+    }
+}
+
 impl OpenFileDescription {
     /// What this file names, if it was opened by path.
     pub(crate) fn name(&self) -> Option<FileName> {
@@ -204,6 +215,7 @@ pub(crate) fn bind(
         mount_root,
         is_dir,
         deleted: false,
+        covered: false,
         orphan: false,
         parent: None,
     });
@@ -232,20 +244,26 @@ pub(crate) fn bind_unlinked(
         mount_root: false,
         is_dir: false,
         deleted: true,
+        covered: false,
         orphan: false,
         parent: Some(parent),
     });
     insert(key, Arc::downgrade(file));
 }
 
-/// `file` was opened again through a descriptor of `source`, which has lost its
-/// name: it is, or was, in the same place.
+/// `file` was opened again through a link to `source`, whose name does not lead
+/// to it, or not for the caller: it is, or was, in the same place.
 pub(crate) fn bind_again(file: &Arc<OpenFileDescription>, source: &OpenFileDescription) {
     file.hold_mount(source.mount_reference());
-    let Some(name) = source.name().filter(|name| name.deleted) else {
+    let Some(mut name) = source.name() else {
         return;
     };
-    let key = (!name.orphan).then(|| deleted_key(&name.path));
+    name.covered |= !name.deleted;
+    let key = if name.deleted {
+        (!name.orphan).then(|| deleted_key(&name.path))
+    } else {
+        Some(Arc::clone(&name.path))
+    };
     *file.name.lock() = Some(name);
     if let Some(key) = key {
         insert(key, Arc::downgrade(file));

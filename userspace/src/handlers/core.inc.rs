@@ -2258,7 +2258,11 @@ fn open_impl_reserved(
     // it and calling `open_impl` again would let a CLONE_FILES sibling steal
     // the lowest free number while this task is resolving the target.
     let proc_fd_magic = if mnt_len == 0 && follow_final {
-        parse_proc_fd_magic_link(task, path).or_else(|| path_owned.fd_link())
+        parse_proc_fd_magic_link(task, path)
+            .filter(|_| path_owned.is_in_procfs())
+            .map(|(owner, n)| (owner, OpenLink::Fd(n)))
+            .or_else(|| path_owned.link_at_end())
+            .filter(|&(owner, link)| link != OpenLink::Exe || !runs_by_name(owner))
     } else {
         None
     };
@@ -2266,7 +2270,7 @@ fn open_impl_reserved(
         ctx.set_return(errno_ret(ELOOP)); // -ELOOP
         return;
     }
-    if let Some((owner, n)) = proc_fd_magic {
+    if let Some((owner, link)) = proc_fd_magic {
         // `/proc/<pid>/fd/N` is the PID's descriptor N. Resolving N in the
         // caller's own table reopened whatever the caller happened to hold
         // there (its stdin, say), so a diagnostic that opened another
@@ -2277,11 +2281,7 @@ fn open_impl_reserved(
             ctx.set_return(errno_ret(EACCES)); // -EACCES
             return;
         }
-        let source = fd::with_table(owner, |table| {
-            Some((table.get(n)?.ops.clone(), table.description(n)?))
-        })
-        .flatten();
-        let Some((ops, source)) = source else {
+        let Some((ops, source)) = linked_file(owner, link) else {
             // A stale proc fd link is a dangling link, not EBADF from an
             // operation on a caller-supplied descriptor.
             ctx.set_return(errno_ret(ENOENT));
@@ -2318,7 +2318,14 @@ fn open_impl_reserved(
             ctx.set_return(errno_ret(ELOOP));
             return;
         }
-        let named = linked_fd_path(task, owner, n).filter(|target| {
+        // `do_dentry_open`: `get_write_access` after `may_open`. Nobody writes to
+        // a program that runs.
+        if link == OpenLink::Exe && !opath && (opens_w || flags & 0o1000 != 0) {
+            let refused = may_reopen(task, &*ops, &source, flags).err();
+            ctx.set_return(errno_ret(refused.unwrap_or(ETXTBSY)));
+            return;
+        }
+        let named = linked_path(task, owner, link).filter(|target| {
             // An `O_PATH` open asks no permission of the file, but a walk to
             // it by name does of the filesystem it is on.
             let admitted = !opath || ops.admits_caller();
@@ -2337,7 +2344,7 @@ fn open_impl_reserved(
                 | if want_dir { 0o200000 } else { 0 }
                 | if is_link { O_NOFOLLOW } else { 0 };
             // `nd_jump_link` lands on the file: there is no way to it.
-            let start = WalkStart::at(&target, fd_inode(owner, n));
+            let start = WalkStart::at(&target, linked_inode(owner, link));
             // Asked again with the file in hand, as below.
             if owner != task && !ptrace_may_access_mode(task, owner, PtraceCreds::Fs) {
                 ctx.set_return(errno_ret(EACCES));
@@ -2407,9 +2414,10 @@ fn open_impl_reserved(
         return;
     }
 
-    // `/proc/<pid>/{root,cwd,exe}` are magic links too, and following one has
+    // `/proc/<pid>/{root,cwd}` are magic links too, and following one has
     // to restart the walk at the TASK's root rather than inside procfs — see
-    // `proc_task_link_target`. Checked after the fd links (whose targets may
+    // `proc_task_link_target`. So has an `exe` link of which only the name is
+    // known. Checked after the fd links (whose targets may
     // be anonymous and have no pathname at all) and only when the final
     // component is actually being followed.
     if mnt_len == 0 && follow_final {
@@ -3658,6 +3666,18 @@ fn inode_flags_refuse_open(
             && ((want_w && flags & O_APPEND == 0) || flags & O_TRUNC != 0))
 }
 
+/// The flags of the mount that a file named `name` was opened on. 0 for one that
+/// was opened on none, or on one that is mounted nowhere any more.
+fn mount_flags_of_name(name: Option<&crate::fd::names::FileName>) -> u64 {
+    if !narf_filesystem::any_restricted_mounts() {
+        return 0;
+    }
+    name.map_or(0, |name| match name.mount_id {
+        Some(id) => narf_filesystem::mount_flags_of(id).unwrap_or(0),
+        None => current_mount_flags_at(&name.path),
+    })
+}
+
 /// `may_open` and `mnt_want_write` for the open file `source` that is opened
 /// again through its descriptor when no path leads to it: its name is gone, or
 /// it never had one. Its inode, its mount and the device controller are asked
@@ -3692,8 +3712,10 @@ fn may_reopen(
     }
     may_open_inode(task, ops, want_r, may_write)?;
     if stored && (truncates || crate::fd::opened_for_writing(access_mode as u32)) {
-        if let Some(name) = &name {
-            mnt_want_write(&name.path).map_err(|errno| -errno)?;
+        // The mount that it was opened on, which the path need not lead to. What
+        // is left of one that was detached is the superblock.
+        if mount_flags_of_name(name.as_ref()) & narf_filesystem::mnt_flags::READONLY != 0 {
+            return Err(EROFS);
         }
         // `sb_permission`: a read-only superblock.
         let superblock = source.mount_reference();
@@ -3702,9 +3724,7 @@ fn may_reopen(
         }
     }
     if device {
-        let mnt = name
-            .as_ref()
-            .map_or(0, |name| current_mount_flags_at(&name.path));
+        let mnt = mount_flags_of_name(name.as_ref());
         if mnt & narf_filesystem::mnt_flags::NODEV != 0 {
             return Err(EACCES);
         }
@@ -6549,7 +6569,7 @@ pub(crate) fn may_link_from_fd(task: u64, src_fd: u32) -> Result<(), i64> {
     }
 }
 
-/// Materialise the anonymous inode held by `src_fd` at the absolute path
+/// Materialise the anonymous inode that `link` leads to at the absolute path
 /// `new_path`, i.e. give an `O_TMPFILE` inode its first name. The fd keeps
 /// its own reference; the new name aliases the same inode via the target
 /// directory's `DirOps::link_node`. Returns the Linux errno / 0 the caller
@@ -6561,22 +6581,18 @@ pub(crate) fn may_link_from_fd(task: u64, src_fd: u32) -> Result<(), i64> {
 /// [`link_impl`] does for a source named by path: naming the source by
 /// descriptor changes nothing about the directory that gains the name.
 ///
-/// `owner` is the task whose table holds `src_fd`: the caller, or the process
-/// a `/proc/<pid>/fd/N` link belongs to.
+/// `owner` is the task that `link` belongs to: the caller, or the process of a
+/// `/proc/<pid>/fd/N` or `/proc/<pid>/exe` link.
 fn link_fd_node_impl(
     task: u64,
     owner: u64,
-    src_fd: u32,
+    link: OpenLink,
     new_path: &str,
     new_last: LastComponent,
 ) -> i64 {
     // Pull the fd's backing node out of the table (keeping its Arc alive),
     // with the description that says which mount it was opened through.
-    let source = fd::with_table(owner, |t| {
-        Some((t.get(src_fd)?.ops.clone(), t.description(src_fd)?))
-    })
-    .flatten();
-    let Some((node, description)) = source else {
+    let Some((node, description)) = linked_file(owner, link) else {
         return -EBADF;
     };
     // The caller asked before it looked up the new name. Again with the file in
@@ -10097,7 +10113,7 @@ const XATTR_REPLACE: u64 = 2;
 fn xattr_fd_key(fd: u32) -> Option<alloc::string::String> {
     let task = current_task_id();
     match crate::mqueue::fd_name(task, fd) {
-        Some(name) if !name.deleted => Some(alloc::string::String::from(&*name.path)),
+        Some(name) if name.leads_there() => Some(alloc::string::String::from(&*name.path)),
         _ => fd_path_string_of(task, fd),
     }
 }
