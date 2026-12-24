@@ -212,7 +212,8 @@ struct Bridge {
 }
 
 impl Bridge {
-    /// `br_dev_setup` for a bridge with address `mac`.
+    /// `br_dev_setup`. The identifier has the address `mac`: zero until the
+    /// first port joins, whatever the device has, unless one was given.
     fn new(id: u64, name: &str, mac: [u8; 6]) -> Self {
         let mut bridge_id = [0u8; 8];
         bridge_id[..2].copy_from_slice(&DEFAULT_PRIORITY.to_be_bytes());
@@ -577,7 +578,8 @@ fn bridge_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32>
     });
     {
         let mut g = BRIDGES.lock();
-        g.push(Bridge::new(id, &name, mac));
+        // `br_dev_newlink`: only IFLA_ADDRESS goes into the identifier.
+        g.push(Bridge::new(id, &name, req.address.unwrap_or_default()));
         NR_BRIDGES.store(g.len(), Ordering::Release);
     }
     sysfs::sync(&name);
@@ -600,10 +602,11 @@ fn bridge_changelink(name: &str, data: Option<&[u8]>) -> Result<(), i32> {
     Ok(())
 }
 
+/// `br_dev_delete`: the ports leave, and the bridge keeps its address.
 fn bridge_dellink(name: &str) -> Result<(), i32> {
     let bridge = bridge_by_name(name).ok_or(ENODEV)?;
     for port in &bridge.ports {
-        let _ = remove_port(name, &port.name);
+        let _ = del_nbp(name, &port.name, true);
     }
     {
         let mut g = BRIDGES.lock();

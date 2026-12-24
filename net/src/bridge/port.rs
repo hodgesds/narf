@@ -1280,4 +1280,59 @@ mod kernel_smoke {
         })())
     }
     kernel_test_in!("net/bridge", smoke_bridge_address_follows_ports);
+
+    /// How often the bridge's address changed.
+    static ADDRESSES: IrqSafeSpinLock<Vec<[u8; 6]>> = IrqSafeSpinLock::new(Vec::new());
+
+    fn note_address(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
+        if event == nn::NETDEV_CHANGEADDR && info.dev.name == BRIDGE {
+            ADDRESSES.lock().push(info.dev.mac);
+        }
+        nn::NOTIFY_DONE
+    }
+
+    static ADDRESS_NOTIFIER: nn::NotifierBlock = nn::NotifierBlock {
+        notifier_call: note_address,
+        priority: 0,
+    };
+
+    /// `br_dev_setup`: the identifier of a bridge has no address before the
+    /// first port joins, unless one was given (`br_dev_newlink`).
+    /// `br_dev_delete`: a bridge that goes does not change its address.
+    fn smoke_bridge_id_of_a_new_bridge() -> TestResult {
+        result((|| {
+            clean();
+            let create = |address| {
+                let req = link_ops::LinkReq {
+                    ifname: Some(BRIDGE),
+                    address,
+                    ..link_ops::LinkReq::default()
+                };
+                (BRIDGE_LINK_OPS.newlink)(&req, None).map_err(|_| "no bridge")
+            };
+            let id = || get_bridge(super::super::IFLA_BR_BRIDGE_ID);
+            create(None)?;
+            if id()? != [0x80, 0, 0, 0, 0, 0, 0, 0] || get_bridge(IFLA_BR_ROOT_ID)? != id()? {
+                return Err("a bridge without ports has an address in its identifier");
+            }
+            if iface::lookup(BRIDGE).is_none_or(|dev| dev.mac == [0; 6]) {
+                return Err("the device has no address");
+            }
+            let _ = bridge_dellink(BRIDGE);
+            create(Some(STATION))?;
+            if id()?[2..] != STATION {
+                return Err("the identifier does not have the address that was given");
+            }
+            setup()?;
+            ADDRESSES.lock().clear();
+            let registered = nn::register_netdevice_notifier(&ADDRESS_NOTIFIER);
+            let _ = bridge_dellink(BRIDGE);
+            let _ = nn::unregister_netdevice_notifier(&ADDRESS_NOTIFIER);
+            if registered.is_err() || !ADDRESSES.lock().is_empty() {
+                return Err("a bridge that goes changed its address");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", smoke_bridge_id_of_a_new_bridge);
 }

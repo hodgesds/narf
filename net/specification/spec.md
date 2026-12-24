@@ -3465,10 +3465,10 @@ above 63 or a short attribute, -EINVAL for no state, -EBUSY for a state while
 STP runs, -ENETDOWN for one of a port that is down. Without `cost` a port's
 cost follows its link's speed (`port_cost`). Ports are numbered from 1; a port
 identifier is the priority in the upper 6 bits and the number in the lower 10.
-A bridge that was given no address has the lowest one of its ports. A port is
-promiscuous and takes all multicast while it is one; a device that is not
-Ethernet or has no valid address cannot be one (-EINVAL), nor can a bridge
-(-ELOOP).
+A bridge that was given no address has the lowest one of its ports; before the
+first one joins, its identifier has none. A port is promiscuous and takes all
+multicast while it is one; a device that is not Ethernet or has no valid address
+cannot be one (-EINVAL), nor can a bridge (-ELOOP).
 
 Frames to the reserved group addresses 01-80-C2-00-00-0X are not forwarded; the
 port's own stack gets them (802.1X, LLDP). BPDUs are forwarded while STP is off,
