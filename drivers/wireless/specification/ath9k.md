@@ -160,6 +160,16 @@ acceptance remain separate.
   RF-silent GPIO state; metadata and packet publication share terminal closure.
   Disconnect, cancellation, peer loss, policy loss or ambiguous completion
   closes the initial profile permanently and retains every published mapping.
+- Missed beacons alone never end an open link. `station.rs` runs
+  `narf_wireless::conn_monitor` (mac80211's `ieee80211_mgd_probe_ap`): seven
+  missed beacons, or 30 s without a frame to this station or an ACK, make it
+  send a Null frame at the basic rate, on an HT link a QoS Null frame of TID 7
+  (QCU of AC_VO under the QoS program). `Packet::submit` admits exactly that
+  Null form. An ACK for any frame, a beacon or a probe response keeps the link.
+  Two unanswered Null frames, or 500 ms without a TX status, close the
+  generation as `Error::ConnectionLost`, reported as reason 4. The start of a
+  poll after missed beacons is reported as the CQM beacon-loss event, by the
+  module through `OP_CQM`. The four-way handshake keeps its own 5 s deadline.
 
 ### 3.1 Optional AR9285 revision2 HT20 continuation
 
@@ -3121,7 +3131,7 @@ TSF2 enable clear and a TSF2 timer (index 8..15) was allocated. RX DMA, which `a
 restarted by the in-place reset with the association kept: Linux reaches
 it through `ath_restart_work` -> `ath_hw_rx_inactive_check` about 5 s
 later; here `wow_resume` queues `ResetType::RxInactive` directly (RX is
-known stopped) and restarts the link-loss clock, so the access-proved
+known stopped) and restarts the connection monitor, so the access-proved
 packet path never runs against the WoW-sleeping chip and the 5 s
 link-loss window cannot expire first. Not done: PCI PME_En / D-state
 (platform-owned; `narf_bus::pci_pme::arm` has no driver caller) and the
