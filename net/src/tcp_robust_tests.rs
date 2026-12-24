@@ -4465,3 +4465,62 @@ fn smoke_timeout_marks_as_linux() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tcp/robust", smoke_timeout_marks_as_linux);
+
+/// A segment the local queue drops was not sent (`tcp_write_xmit` stops at the
+/// error): it is in no retransmit queue, and with nothing in flight the probe
+/// timer sends it (`tcp_check_probe_timer`, `tcp_write_wakeup`). On a device
+/// without a carrier it counts as sent (`noop_qdisc`).
+fn smoke_locally_dropped_segment_stays_unsent() -> TestResult {
+    use ::core::sync::atomic::Ordering;
+    const PORT: u16 = 40_232;
+    let local = [10, 99, 0, 1];
+    let (id, _, mss) = sack_conn("tcpunsent", local, PORT);
+    iface::register("tcpunsent", [0x02, 0, 0, 0, 0, 0x32], refusable_send);
+    iface::set_link_state("tcpunsent", true);
+    let state = |id| {
+        __with_tcb(id, |t| {
+            (
+                t.snd_nxt - 0x10000,
+                t.send_buf.unsent_len(),
+                t.retx_queue.len(),
+                t.persist_deadline_cycles != 0,
+            )
+        })
+    };
+    CAPTURE_REFUSES.store(true, Ordering::SeqCst);
+    let _ = send(id, &pattern(2 * mss + 100));
+    let dropped = state(id);
+    // The probe is dropped as well, and the timer runs on.
+    let _ = __with_tcb_mut(id, |t| t.persist_deadline_cycles = 1);
+    tick(id);
+    let again = state(id);
+    CAPTURE_REFUSES.store(false, Ordering::SeqCst);
+    if dropped != Some((0, 2 * mss + 100, 0, true)) || again != dropped {
+        return TestResult::Fail("a dropped segment was taken for sent, or nothing will send it");
+    }
+    if __with_tcb(id, |t| (t.loss.probes_out, t.loss.high_seq)) != Some((1, 0x10000)) {
+        return TestResult::Fail("want one probe counted and CWR to end with the next ACK");
+    }
+    let _ = drain();
+    let _ = __with_tcb_mut(id, |t| t.persist_deadline_cycles = 1);
+    tick(id);
+    let sent: usize = data_sent().iter().map(|(_, len)| len).sum();
+    if sent != 2 * mss + 100 || state(id) != Some((sent as u32, 0, 3, false)) {
+        return TestResult::Fail("the probe timer did not send the data");
+    }
+
+    let (id, _, mss) = sack_conn("tcpnolink", local, PORT + 1);
+    iface::register("tcpnolink", [0x02, 0, 0, 0, 0, 0x33], refusable_send);
+    // The connection finds its device with the first segment.
+    let _ = send(id, &pattern(mss));
+    ack_of(id, mss as u32, Vec::new());
+    iface::set_link_state("tcpnolink", false);
+    CAPTURE_REFUSES.store(true, Ordering::SeqCst);
+    let _ = send(id, &pattern(mss));
+    CAPTURE_REFUSES.store(false, Ordering::SeqCst);
+    if state(id) != Some((2 * mss as u32, 0, 1, false)) {
+        return TestResult::Fail("a segment lost without a carrier does not count as sent");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_locally_dropped_segment_stays_unsent);

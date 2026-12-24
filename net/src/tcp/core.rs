@@ -649,8 +649,8 @@ fn emit_tcb_frame(
 /// `charge` attaches the connection's TSQ charge to an owned frame.
 /// Without `queued` the interface's ordinary hook is used: the driver takes
 /// the frame while it has descriptors and otherwise drops it, reported as
-/// [`TxRefusal::Dropped`]. A frame a netfilter rule discarded or the
-/// neighbour layer queued counts as taken.
+/// [`TxRefusal::Dropped`]. A frame a netfilter rule discarded, the
+/// neighbour layer queued or a device without a link lost counts as taken.
 fn emit_tcb_frame_on(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
     dev: &iface::NetIfaceSnapshot,
@@ -849,6 +849,16 @@ fn emit_tcb_frame_on(
                 TcpState::SynSent | TcpState::SynReceived | TcpState::TimeWait | TcpState::Closed
             ) {
                 recovery::enter_cwr(&mut t);
+            }
+            drop(t);
+            // A device that is down or has no carrier has `noop_qdisc`, whose
+            // answer is `NET_XMIT_CN`: lost, but sent as far as the sender is
+            // concerned (`net_xmit_eval`). It retransmits with back-off, for
+            // as long as `tcp_retries2` allows.
+            let running = iface::by_index_in(net_ns_id, dev.ifindex)
+                .is_some_and(|dev| dev.link_up && (dev.carrier || !dev.carrier_known));
+            if !running {
+                return Ok(());
             }
         }
         Ok(()) => {}
@@ -4438,7 +4448,9 @@ fn segment_urgent_ptr(t: &Tcb, seq: u32, payload_len: usize) -> u16 {
 
 /// Build & send one segment of new data carrying `payload` from sequence
 /// number `seq`. Honours options (timestamps when negotiated) and
-/// updates the retransmit queue.
+/// updates the retransmit queue. `false` if the local queue or device
+/// dropped it: it is not sent then, and in no retransmit queue
+/// (`tcp_write_xmit` stops at an error of `tcp_transmit_skb`).
 fn send_data(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
     seq: u32,
@@ -4446,7 +4458,7 @@ fn send_data(
     extra_flags: u8,
     tso_mss: Option<u16>,
     more: bool,
-) {
+) -> bool {
     if !payload.is_empty() {
         rxtx_note_tx();
     }
@@ -4455,7 +4467,7 @@ fn send_data(
     // the first segment, then reuse — keeping those locks off the hot path.
     let egress = match cached_egress_for_tcb(arc) {
         Some(egress) => egress,
-        None => return,
+        None => return false,
     };
     let (ack, window, opt_bytes) = {
         let mut t = arc.lock();
@@ -4485,18 +4497,24 @@ fn send_data(
         csum_off,
         urgent_ptr,
     );
-    emit_tcb_frame(
+    let sent = emit_tcb_frame_on(
         arc,
         &egress.dev,
         frame,
         offload_meta(&egress.dev, tso, more),
+        None,
+        false,
     );
+    if sent.is_err() {
+        return false;
+    }
     let mut t = arc.lock();
     let mut seq_len = payload.len() as u32;
     if extra_flags & FLAG_FIN != 0 {
         seq_len = seq_len.saturating_add(1);
     }
     queue_retransmit(&mut t, seq, seq_len, FLAG_ACK | extra_flags);
+    true
 }
 
 /// Payload bytes per segment: Linux `tcp_current_mss`. The MSS the peer
@@ -4990,13 +5008,17 @@ fn fire_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         }
         ProbeAction::Probe => {}
     }
+    let iface = iface_for_tcb(&arc.lock());
     if open {
-        // Data fits: it is the probe. Still unsent, the device refused it.
+        // Data fits: it is the probe. Still unsent, the device dropped it. As
+        // for a retransmission, only a device with a transmit queue is known
+        // to do that for want of room; any other may be unable to send for a
+        // while, and the interval backs off.
+        let congested = iface.is_some_and(|iface| iface.tx_backpressure().is_some());
         pump_send(arc);
-        recovery::probe_sent(&mut arc.lock(), true);
+        recovery::probe_sent(&mut arc.lock(), congested);
         return;
     }
-    let iface = iface_for_tcb(&arc.lock());
     let (seq, window, opt_bytes, ack) = {
         let mut t = arc.lock();
         // Counted before it is sent: the answer may be processed before the
@@ -5039,7 +5061,7 @@ fn fire_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         false,
     )
     .is_err();
-    if refused {
+    if refused && iface.tx_backpressure().is_some() {
         recovery::probe_refused(&mut arc.lock());
     }
 }
@@ -5264,15 +5286,17 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         if chunks.is_empty() {
             if fin_flag != 0 {
                 // Pure FIN segment.
-                send_data(arc, seq, &[], FLAG_FIN, None, false);
+                let sent = send_data(arc, seq, &[], FLAG_FIN, None, false)
+                    || !take_back(arc, seq, &[], true);
                 if probe {
-                    recovery::loss_probe_sent(&mut arc.lock(), true);
+                    recovery::loss_probe_sent(&mut arc.lock(), sent);
                 }
                 break;
             }
             break;
         }
         let mut cur_seq = seq;
+        let mut sent = true;
         for (i, c) in chunks.iter().enumerate() {
             let last = i == chunks.len() - 1;
             let extra = if last && fin_flag != 0 {
@@ -5285,13 +5309,18 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             // for a TSO-capable egress, so a single-MSS chunk or a non-TSO
             // egress sends normally.
             let seg_tso = tso_arg.filter(|&m| c.len() > m as usize);
-            send_data(arc, cur_seq, c, extra, seg_tso, !last);
+            if !send_data(arc, cur_seq, c, extra, seg_tso, !last)
+                && take_back(arc, cur_seq, &chunks[i..], fin_flag != 0)
+            {
+                sent = false;
+                break;
+            }
             cur_seq = cur_seq.wrapping_add(c.len() as u32);
         }
         if probe {
-            recovery::loss_probe_sent(&mut arc.lock(), true);
+            recovery::loss_probe_sent(&mut arc.lock(), sent);
         }
-        if fin_flag != 0 {
+        if fin_flag != 0 || !sent {
             break;
         }
     }
@@ -5299,6 +5328,26 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     if !writable_before && writable_after {
         crate::readiness::notify(id as u64);
     }
+}
+
+/// The local queue dropped the first of `chunks`, which start at `seq` and
+/// were marked sent together, with the FIN after them if `fin`: all of them
+/// are unsent again. The next ACK sends them, or with nothing in flight the
+/// probe timer. `false` if another sender has gone on from their end
+/// meanwhile: then the first one counts as sent, and is repaired as if the
+/// network had lost it.
+fn take_back(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32, chunks: &[Vec<u8>], fin: bool) -> bool {
+    let mut t = arc.lock();
+    let len: u32 = chunks.iter().map(|c| c.len() as u32).sum();
+    if unsend(&mut t, seq, len, fin) {
+        recovery::check_probe_timer(&mut t);
+        return true;
+    }
+    match chunks.first() {
+        Some(c) => queue_retransmit(&mut t, seq, c.len() as u32, FLAG_ACK | FLAG_PSH),
+        None => queue_retransmit(&mut t, seq, 1, FLAG_ACK | FLAG_FIN),
+    }
+    false
 }
 
 // ── Sending through a transmit queue that can push back ─────────────
@@ -5351,10 +5400,10 @@ fn pump_send_queued_once(
     egress: &CachedEgress,
     driver: &dyn crate::txq::TxBackpressure,
 ) {
-    // Segments the device refused during this call. One immediate re-offer
-    // is allowed, for a wake that raced the refusal; after that the sender
-    // parks whatever the queue's flag says and is resumed by the wake pass
-    // or the probe timer. It never re-offers in a loop.
+    // Segments the device refused or dropped during this call. One immediate
+    // re-offer is allowed, for a wake that raced the refusal; after that the
+    // sender parks whatever the queue's flag says and is resumed by the wake
+    // pass or the probe timer. It never re-offers in a loop.
     let mut refusals = 0u32;
     loop {
         let marked = {
@@ -5476,13 +5525,17 @@ fn pump_send_queued_once(
             (false, false) => FLAG_PSH,
         };
         let sent = send_data_queued(arc, egress, driver, &marked, flags);
+        if marked.probe {
+            recovery::loss_probe_sent(&mut arc.lock(), sent.is_ok());
+        }
+        if sent.is_err() {
+            let mut t = arc.lock();
+            let len = marked.payload.len() as u32;
+            let _ = unsend(&mut t, marked.seq, len, marked.fin);
+            refusals += 1;
+        }
         if sent == Err(TxRefusal::Busy) {
             let mut t = arc.lock();
-            unsend(&mut t, &marked);
-            if marked.probe {
-                recovery::loss_probe_sent(&mut t, false);
-            }
-            refusals += 1;
             t.tx_refused_in_row = t.tx_refused_in_row.saturating_add(1);
             if t.tx_refused_in_row % TX_REFUSALS_REPORT == 0 {
                 crate::txq::stats::REOFFER_STORMS.fetch_add(1, Ordering::Relaxed);
@@ -5510,19 +5563,21 @@ fn pump_send_queued_once(
             }
             continue;
         }
-        if marked.probe {
-            recovery::loss_probe_sent(&mut arc.lock(), true);
-        }
         if sent == Err(TxRefusal::Dropped) {
-            // A queue index the driver no longer has is dropped every time:
-            // re-select instead of sending the rest of the stream into it.
             let mut t = arc.lock();
+            // A queue index the driver no longer has is dropped every time:
+            // select a queue again and offer the segment once more.
             if t.tx_bind
                 .as_ref()
                 .is_some_and(|bind| !binding_current(driver, bind))
             {
                 t.tx_bind = None;
+                if refusals == 1 {
+                    continue;
+                }
             }
+            recovery::check_probe_timer(&mut t);
+            return;
         }
         if marked.fin {
             return;
@@ -5586,27 +5641,27 @@ fn binding_current(driver: &dyn crate::txq::TxBackpressure, bind: &TxBinding) ->
         .is_some_and(|queue| Arc::ptr_eq(&queue, bind.account.queue()))
 }
 
-/// Undo `pump_send_queued_once`'s mark for a segment the device refused: it
-/// was never sent, so it is unsent again, and `snd_nxt` goes back over it.
-/// There is one sender at a time, so nothing was sent after it.
+/// `len` bytes from `seq` on, and the FIN after them if `fin`, were marked
+/// sent and the device did not take them: they are unsent again, and `snd_nxt`
+/// goes back over them. Not (`false`) if something was sent after them, which
+/// two senders at once can do where the device has no transmit queue.
 ///
 /// A peer can acknowledge up to `snd_nxt` while the segment is being offered,
 /// bytes it cannot have received included. What it acknowledged is gone from
 /// the send buffer; the rest starts at `snd_una`.
-fn unsend(t: &mut Tcb, marked: &Marked) {
-    let len = marked.payload.len() as u32;
-    let data_end = marked.seq.wrapping_add(len);
-    let end = data_end.wrapping_add(u32::from(marked.fin));
+fn unsend(t: &mut Tcb, seq: u32, len: u32, fin: bool) -> bool {
+    let data_end = seq.wrapping_add(len);
+    let end = data_end.wrapping_add(u32::from(fin));
     if t.snd_nxt != end {
-        return;
+        return false;
     }
-    let start = if seq_lt(marked.seq, t.snd_una) {
+    let start = if seq_lt(seq, t.snd_una) {
         t.snd_una
     } else {
-        marked.seq
+        seq
     };
     if !seq_lt(start, end) {
-        return;
+        return true;
     }
     t.snd_nxt = start;
     if seq_lt(start, data_end) {
@@ -5617,6 +5672,7 @@ fn unsend(t: &mut Tcb, marked: &Marked) {
     if seq_lt(start, t.loss.high_seq) {
         t.loss.high_seq = start;
     }
+    true
 }
 
 /// The connection's transmit-queue binding, made from the first frame it
@@ -5713,12 +5769,13 @@ fn send_data_queued(
         }
         return result;
     }
-    // Taken, or dropped by a device that cannot send at all: either way it
-    // is in flight as far as loss recovery is concerned. The caller learns
-    // of a drop, to select its queue again.
+    // Taken or dropped, the device does not keep the connection waiting.
     t.tx_wait_since_cycles = 0;
     t.tx_wait_start_cycles = 0;
     t.tx_refused_in_row = 0;
+    if result.is_err() {
+        return result;
+    }
     let mut seq_len = payload.len() as u32;
     if extra_flags & FLAG_FIN != 0 {
         seq_len = seq_len.saturating_add(1);

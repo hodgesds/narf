@@ -2911,8 +2911,10 @@ lost, oldest first, as far as the congestion window allows, ahead of new data.
 
 A segment the local queue or device drops puts the connection in CWR
 (`tcp_enter_cwr`), with one reduction until data sent later is acknowledged.
-A new segment counts as in flight and is repaired as any lost one; a
-retransmission stays to be resent.
+It was not sent: new data stays unsent and a retransmission stays to be
+resent, until the next ACK, or with nothing in flight the probe timer. A device
+that is down or has no carrier is no such case (`noop_qdisc`, `NET_XMIT_CN`):
+the segment counts as sent and is repaired with back-off.
 
 With `tcp_frto` the sender first tests after a timeout whether it was
 spurious (`tcp_process_loss`): the first ACK that advances is answered with
