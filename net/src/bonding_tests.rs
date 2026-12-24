@@ -98,6 +98,19 @@ fn newlink(data: &[u8]) -> Result<(), i32> {
     (ops.newlink)(&req(BOND), Some(data)).map(|_| ())
 }
 
+/// `ip link add link bondt0 name <name> type vlan id <vid>`.
+fn add_vlan(name: &str, vid: u16) -> Result<(), i32> {
+    let mut data = Vec::new();
+    attr(&mut data, 1, &vid.to_ne_bytes());
+    let ops = rtnl_link_ops_get("vlan").ok_or(-1)?;
+    let req = LinkReq {
+        ifname: Some(name),
+        link: iface::ifindex_of(BOND),
+        ..LinkReq::default()
+    };
+    (ops.newlink)(&req, Some(&data)).map(|_| ())
+}
+
 fn teardown() {
     bonding::__reset_for_test();
     bonding::__set_manual_works_for_test(false);
@@ -638,16 +651,7 @@ fn smoke_bond_tagged_frame_reaches_vlan() -> TestResult {
         setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
         enslave_and_up()?;
         crate::tcp_stack::init();
-        // ip link add link bondt0 name bondt0.100 type vlan id 100
-        let mut data = Vec::new();
-        attr(&mut data, 1, &100u16.to_ne_bytes());
-        let ops = rtnl_link_ops_get("vlan").ok_or("vlan kind not registered")?;
-        let vreq = LinkReq {
-            ifname: Some(VLAN),
-            link: iface::ifindex_of(BOND),
-            ..LinkReq::default()
-        };
-        (ops.newlink)(&vreq, Some(&data)).map_err(|_| "vlan newlink")?;
+        add_vlan(VLAN, 100).map_err(|_| "vlan newlink")?;
         if !iface::set_link_state(VLAN, true) {
             return Err("vlan up");
         }
@@ -1211,3 +1215,74 @@ fn smoke_bond_namespace() -> TestResult {
     })())
 }
 kernel_test_in!("net/bonding", smoke_bond_namespace);
+
+/// `rtnetlink_event`: a failover is an `RTM_NEWLINK` with its `IFLA_EVENT` for
+/// the bond and for the VLAN device on it; enslaving and releasing
+/// (`NETDEV_JOIN`, `NETDEV_RELEASE`) send none of their own.
+fn smoke_bond_link_messages() -> TestResult {
+    use crate::netdev_notifier as nn;
+    use crate::netlink_route::{self, IFLA_EVENT, RTM_NEWLINK};
+    const VLAN: &str = "bondt0.101";
+    // The device and the event of each message; 0 for none.
+    static SEEN: IrqSafeSpinLock<Vec<(&'static str, u8)>> = IrqSafeSpinLock::new(Vec::new());
+    fn sink(_net_ns_id: u64, _group_mask: u32, message: &[u8]) {
+        let kind = u16::from_ne_bytes([message[4], message[5]]);
+        let about = |name: &str| {
+            message
+                .windows(name.len() + 1)
+                .any(|w| w[..name.len()] == *name.as_bytes() && w[name.len()] == 0)
+        };
+        let Some(name) = [VLAN, BOND].into_iter().find(|name| about(name)) else {
+            return;
+        };
+        let mut tail = Vec::new();
+        attr(&mut tail, IFLA_EVENT, &0u32.to_ne_bytes());
+        let (head, value) = message.split_at(message.len() - 4);
+        let mut event = 0;
+        if head.ends_with(&tail[..4]) {
+            event = value.iter().copied().max().unwrap_or(0);
+        }
+        if kind == RTM_NEWLINK {
+            SEEN.lock().push((name, event));
+        }
+    }
+    let prior = netlink_route::install_event_sink(sink);
+    let r = (|| {
+        iface::unregister(VLAN);
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        enslave_and_up()?;
+        add_vlan(VLAN, 101).map_err(|_| "vlan newlink")?;
+        SEEN.lock().clear();
+        carrier(S0, false);
+        poll(1)?;
+        for name in [BOND, VLAN] {
+            // IFLA_EVENT_BONDING_FAILOVER.
+            if !SEEN.lock().contains(&(name, 3)) {
+                return Err("no RTM_NEWLINK for a failover");
+            }
+        }
+        let dev = iface::lookup(BOND).ok_or("bond gone")?;
+        SEEN.lock().clear();
+        for (event, want) in [
+            (nn::NETDEV_JOIN, 0),
+            (nn::NETDEV_RELEASE, 0),
+            (nn::NETDEV_UP, 0),
+            (nn::NETDEV_CHANGEADDR, 1),
+        ] {
+            netlink_route::rtnetlink_event(event, &dev);
+            if SEEN.lock().len() != want {
+                return Err("wrong events are RTM_NEWLINK messages");
+            }
+        }
+        Ok(())
+    })();
+    match prior {
+        Some(prior) => {
+            netlink_route::install_event_sink(prior);
+        }
+        None => netlink_route::clear_event_sink(),
+    }
+    iface::unregister(VLAN);
+    result(r)
+}
+kernel_test_in!("net/bonding", smoke_bond_link_messages);

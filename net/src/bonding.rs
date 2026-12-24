@@ -42,6 +42,9 @@
 //! traffic. ARP monitoring and the LACP settings without a state machine
 //! behind them are checked as Linux checks them, then refused
 //! (-EOPNOTSUPP), never stored and ignored.
+//!
+//! `resend_igmp` raises `NETDEV_RESEND_IGMP` as Linux does, but NARF's IPv4
+//! stack sends no IGMP reports, so no frame follows from it.
 
 extern crate alloc;
 
@@ -437,22 +440,14 @@ fn dev_valid_name(name: &str) -> bool {
             .any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace())
 }
 
-/// `call_netdevice_notifiers(event, dev)` and what `rtnetlink_event` makes of
-/// it: an `RTM_NEWLINK` for the device, with `IFLA_EVENT` where the event has
-/// a number of its own (`rtnl_get_event`).
+/// `call_netdevice_notifiers(event, dev)`, with the `RTM_NEWLINK` that
+/// `rtnetlink_event` makes of it.
 fn netdev_event(name: &str, event: u32) {
     let Some(dev) = iface::lookup(name) else {
         return;
     };
     nn::call_netdevice_notifiers(event, &dev);
-    let ifla_event = match event {
-        nn::NETDEV_BONDING_FAILOVER => 3,
-        nn::NETDEV_NOTIFY_PEERS => 4,
-        nn::NETDEV_RESEND_IGMP => 5,
-        nn::NETDEV_CHANGEINFODATA => 6,
-        _ => 0,
-    };
-    crate::netlink_route::rtmsg_ifinfo_event(dev.net_ns_id, name, ifla_event);
+    crate::netlink_route::rtnetlink_event(event, &dev);
 }
 
 /// `bond_newlink` / `bond_create`: `register_netdevice`, `bond_init`, then

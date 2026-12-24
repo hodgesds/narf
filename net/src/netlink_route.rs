@@ -3582,21 +3582,41 @@ pub fn rtmsg_ifinfo(net_ns_id: u64, name: &str, msg_type: u16) {
     }
 }
 
-/// Linux `rtmsg_ifinfo_event` as `rtnetlink_event` uses it: an
-/// `RTM_NEWLINK` that says with `IFLA_EVENT` what happened, unless `event` is
-/// 0 (`IFLA_EVENT_NONE`).
-pub(crate) fn rtmsg_ifinfo_event(net_ns_id: u64, name: &str, event: u32) {
+/// Linux `rtnetlink_event`: the `RTM_NEWLINK` for `event` on `dev`, a call to
+/// which goes with one of the notifier chain. Events outside its list send
+/// nothing; `IFLA_EVENT` says which one it was where it has a number of its
+/// own (`rtnl_get_event`).
+pub(crate) fn rtnetlink_event(event: u32, dev: &crate::iface::NetIfaceSnapshot) {
+    use crate::netdev_notifier as nn;
+    let ifla_event: u32 = match event {
+        nn::NETDEV_REBOOT => 1,
+        nn::NETDEV_FEAT_CHANGE => 2,
+        nn::NETDEV_BONDING_FAILOVER => 3,
+        nn::NETDEV_NOTIFY_PEERS => 4,
+        nn::NETDEV_RESEND_IGMP => 5,
+        nn::NETDEV_CHANGEINFODATA => 6,
+        nn::NETDEV_CHANGEMTU
+        | nn::NETDEV_CHANGEADDR
+        | nn::NETDEV_CHANGENAME
+        | nn::NETDEV_POST_TYPE_CHANGE
+        | nn::NETDEV_CHANGEUPPER
+        | nn::NETDEV_CHANGELOWERSTATE
+        | nn::NETDEV_CHANGE_TX_QUEUE_LEN => 0,
+        _ => return,
+    };
     let Some(sink) = *ROUTE_EVENT_SINK.lock() else {
         return;
     };
-    if let Some((group_mask, mut message)) = link_message(net_ns_id, name, RTM_NEWLINK) {
-        if event != 0 {
-            push_rtattr(&mut message, IFLA_EVENT, &event.to_ne_bytes());
-            let len = message.len() as u32;
-            message[0..4].copy_from_slice(&len.to_ne_bytes());
-        }
-        sink(net_ns_id, group_mask, &message);
+    let Some((group_mask, mut message)) = link_message(dev.net_ns_id, &dev.name, RTM_NEWLINK)
+    else {
+        return;
+    };
+    if ifla_event != 0 {
+        push_rtattr(&mut message, IFLA_EVENT, &ifla_event.to_ne_bytes());
+        let len = message.len() as u32;
+        message[0..4].copy_from_slice(&len.to_ne_bytes());
     }
+    sink(dev.net_ns_id, group_mask, &message);
 }
 
 fn cap_acknowledgement(message: &mut Vec<u8>) {

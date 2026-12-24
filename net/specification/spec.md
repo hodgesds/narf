@@ -3222,7 +3222,12 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   priority, else the one whose up delay ends first. A change moves the
   bond's promiscuity, allmulti and address lists, applies `fail_over_mac`
   and raises `NETDEV_BONDING_FAILOVER`, `NETDEV_RESEND_IGMP`
-  (`resend_igmp` times) and `RTM_NEWLINK` with `IFLA_EVENT`.
+  (`resend_igmp` times). The events of `rtnetlink_event`
+  (`netlink_route::rtnetlink_event`) go out as `RTM_NEWLINK`, with
+  `IFLA_EVENT` where they have a number, also for the VLAN devices on the
+  bond; `NETDEV_JOIN` and `NETDEV_RELEASE` do not. NARF's IPv4 stack sends
+  no IGMP reports, so nothing on the wire follows `NETDEV_RESEND_IGMP` and
+  `resend_igmp` has no other effect.
 - After a failover the peers are told (`NETDEV_NOTIFY_PEERS`)
   `num_peer_notif` times, `peer_notif_delay` apart: a gratuitous ARP
   request per IPv4 address and an unsolicited neighbour advertisement per

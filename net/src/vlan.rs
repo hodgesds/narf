@@ -1596,6 +1596,7 @@ fn vlan_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
             for v in on_real(info.dev.ifindex) {
                 if let Some(dev) = iface::lookup(&v.name) {
                     nn::call_netdevice_notifiers(event, &dev);
+                    crate::netlink_route::rtnetlink_event(event, &dev);
                 }
             }
         }
