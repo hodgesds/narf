@@ -36,8 +36,9 @@
 //! command, go-idle returning the device to `CTRL_STS.tpmIdle`
 //! and locality relinquish clearing `LOC_STATE.locAssigned`
 //! (PTP §6.5.2 — the per-command release the production submit
-//! path performs, #942); TIS locality request/grant, EXPECT-gated
-//! FIFO writes, GO execution, DATA_AVAIL drain, the commandReady
+//! path performs, #942); TIS locality request/grant, burstCount,
+//! EXPECT until a command's last byte, a chip that loses bytes,
+//! GO execution, DATA_AVAIL drain, the commandReady
 //! discipline (the TPM clears commandReady when a command is
 //! taken; the host must re-assert it before the next command —
 //! TIS §5.6, and the behaviour Linux's `tpm_tis_ready`
@@ -129,6 +130,8 @@ const TIS_STS_GO: u8 = 1 << 5;
 const TIS_STS_DATA_AVAIL: u8 = 1 << 4;
 const TIS_STS_EXPECT: u8 = 1 << 3;
 const TIS_STS_VALID: u8 = 1 << 7;
+/// `TPM_STS.burstCount`: the bytes the model's FIFO takes at once.
+const TIS_BURST_COUNT: u32 = 8;
 
 // ── TPM_RC values (Part 1 §39, Part 2 §6.6) ───────────────────────
 
@@ -438,6 +441,9 @@ struct DeviceState {
     tis_rx: Vec<u8>,
     tis_tx: Vec<u8>,
     tis_tx_pos: usize,
+    /// Transfers of a command left that the chip loses a part of: it
+    /// expects no more bytes after the first ones.
+    tis_lossy: u32,
 }
 
 impl DeviceState {
@@ -509,6 +515,7 @@ impl FakeTpmDevice {
             tis_rx: Vec::new(),
             tis_tx: Vec::new(),
             tis_tx_pos: 0,
+            tis_lossy: 0,
         };
         if tis {
             // INTF_ID: type 0xF (TIS-only), version 1. DID_VID:
@@ -599,6 +606,13 @@ impl FakeTpmDevice {
     /// Whether the TIS locality is currently held by the host.
     fn tis_locality(&self) -> bool {
         self.state.lock().tis_locality
+    }
+    /// Lose a part of the next `transfers` commands on their way.
+    fn set_tis_lossy(&self, transfers: u32) {
+        self.state.lock().tis_lossy = transfers;
+    }
+    fn tis_lossy(&self) -> u32 {
+        self.state.lock().tis_lossy
     }
     /// Whether `TPM2_SelfTest` has run in this power cycle.
     fn self_test_done(&self) -> bool {
@@ -1646,9 +1660,19 @@ impl FakeTpmDevice {
         let mut s = TIS_STS_VALID;
         if st.tis_cmd_ready {
             s |= TIS_STS_CMD_READY;
-            // EXPECT follows the command's first byte; a TPM that is
+            // EXPECT follows the command's first byte and is there until
+            // the last one, by the size in its header; a TPM that is
             // merely ready does not set it (TIS §5.6).
-            if st.tis_locality && st.tis_tx.is_empty() && !st.tis_rx.is_empty() {
+            let whole = st.tis_rx.get(2..6).is_some_and(|size| {
+                let size = size.iter().fold(0usize, |n, b| (n << 8) | usize::from(*b));
+                st.tis_rx.len() >= size
+            });
+            if st.tis_locality
+                && st.tis_tx.is_empty()
+                && !st.tis_rx.is_empty()
+                && !whole
+                && st.tis_lossy == 0
+            {
                 s |= TIS_STS_EXPECT;
             }
         }
@@ -1661,7 +1685,11 @@ impl FakeTpmDevice {
 
 impl CrbRegs for FakeTpmDevice {
     fn rd32(&self, offset: u64) -> u32 {
-        self.state.lock().get32(offset)
+        let st = self.state.lock();
+        if self.tis && offset == tpm::REG_TIS_STS {
+            return u32::from(self.tis_sts(&st)) | (TIS_BURST_COUNT << 8);
+        }
+        st.get32(offset)
     }
 
     fn wr32(&self, offset: u64, value: u32) {
@@ -1780,6 +1808,9 @@ impl CrbRegs for FakeTpmDevice {
                             // next command (and aborts any
                             // partially-written one).
                             st.tis_cmd_ready = true;
+                            if !st.tis_rx.is_empty() {
+                                st.tis_lossy = st.tis_lossy.saturating_sub(1);
+                            }
                             st.tis_rx.clear();
                             st.tis_tx.clear();
                             st.tis_tx_pos = 0;
@@ -2192,7 +2223,7 @@ fn map_transport_err(e: tpm::TpmError) -> HighLevelTpmError {
         tpm::TpmError::LocalityTimeout => HighLevelTpmError::LocalityTimeout,
         tpm::TpmError::BusyTimeout => HighLevelTpmError::BusyTimeout,
         tpm::TpmError::NoCommandBuffer => HighLevelTpmError::NoCommandBuffer,
-        tpm::TpmError::BufferAlloc => HighLevelTpmError::HardwareError,
+        tpm::TpmError::BufferAlloc | tpm::TpmError::Io => HighLevelTpmError::HardwareError,
         tpm::TpmError::BadResponse => HighLevelTpmError::BadResponse,
     }
 }
@@ -4503,4 +4534,39 @@ fn smoke_tpm_tis_first_byte_does_not_wait() -> TestResult {
 kernel_test_in!(
     "drivers/platform/tpm-ops",
     smoke_tpm_tis_first_byte_does_not_wait
+);
+
+#[inline(never)]
+fn lossy_tis_chip(transfers: u32) -> Arc<FakeTpmDevice> {
+    let dev = Arc::new(FakeTpmDevice::tis());
+    dev.set_tis_lossy(transfers);
+    dev
+}
+
+/// Linux `tpm_tis_send_data` and `tpm_tis_send_main`: a chip that stops
+/// expecting bytes in the middle of a command lost some. The command is
+/// sent again at once, and given up after `TPM_RETRY` (50) times.
+fn smoke_tpm_tis_lost_bytes_are_sent_again() -> TestResult {
+    let startup = narf_tpm::tpm2::startup(narf_tpm::tpm2::TPM_SU_CLEAR);
+    let dev = lossy_tis_chip(2);
+    let resp = narf_scheduler::block_on_spin(tpm::submit_tis_over(dev.as_ref(), &startup));
+    if !matches!(&resp, Ok(r) if r.len() == 10) || !dev.is_started() {
+        return TestResult::Fail("a command that was lost twice did not get through");
+    }
+    let dev = lossy_tis_chip(1_000);
+    let resp = narf_scheduler::block_on_spin(tpm::submit_tis_over(dev.as_ref(), &startup));
+    if resp != Err(tpm::TpmError::Io) {
+        return TestResult::Fail("a chip that loses every command reported no I/O error");
+    }
+    if dev.tis_lossy() != 950 {
+        return TestResult::Fail("a lost command was not sent 50 times");
+    }
+    if dev.is_started() || dev.tis_locality() {
+        return TestResult::Fail("a lost command ran, or left the locality held");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/tpm-ops",
+    smoke_tpm_tis_lost_bytes_are_sent_again
 );

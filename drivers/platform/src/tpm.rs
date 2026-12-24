@@ -158,6 +158,16 @@ const TIS_STS_CMD_READY: u8 = 1 << 6;
 const TIS_STS_DATA_AVAIL: u8 = 1 << 4;
 const TIS_STS_GO: u8 = 1 << 5;
 const TIS_STS_EXPECT: u8 = 1 << 3;
+/// `TPM_STS_READ_ZERO`: bits that read as zero, unless nobody answers
+/// (a locality that is not held reads 0xFF).
+const TIS_STS_READ_ZERO: u8 = 0x23;
+
+/// `TPM2_TIMEOUT_A`, `_B` and `_C` (include/linux/tpm_command.h).
+const TIMEOUT_A_MS: u64 = 750;
+const TIMEOUT_B_MS: u64 = 4_000;
+const TIMEOUT_C_MS: u64 = 200;
+/// `TPM_RETRY`: how often a command that got lost on its way is sent.
+const TPM_RETRY: u32 = 50;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TpmKind {
@@ -179,6 +189,8 @@ pub enum TpmError {
     /// failed.
     BufferAlloc,
     BadResponse,
+    /// The chip lost part of a command on its way (`-EIO`).
+    Io,
 }
 
 /// `usleep_range` between two looks at a CRB control register
@@ -604,9 +616,9 @@ impl Tpm {
     /// polls until the start bit clears, reads the response from
     /// the host-owned response buffer.
     ///
-    /// TIS path: writes byte-by-byte into the data FIFO with
-    /// EXPECT/VALID flow control, sets STS.GO, drains the FIFO
-    /// when DATA_AVAIL asserts.
+    /// TIS path: writes into the data FIFO, as many bytes at a time
+    /// as it takes, checking EXPECT after each lot, sets STS.GO,
+    /// drains the FIFO when DATA_AVAIL asserts.
     ///
     /// Async-shaped because the worst-case CRB / TIS poll budgets
     /// run up to 5 s on real silicon (RSA keygen, AMD PSP fTPM
@@ -677,7 +689,7 @@ fn high_level_error(e: TpmError) -> HighLevelTpmError {
         TpmError::LocalityTimeout => HighLevelTpmError::LocalityTimeout,
         TpmError::BusyTimeout => HighLevelTpmError::BusyTimeout,
         TpmError::NoCommandBuffer => HighLevelTpmError::NoCommandBuffer,
-        TpmError::BufferAlloc => HighLevelTpmError::HardwareError,
+        TpmError::BufferAlloc | TpmError::Io => HighLevelTpmError::HardwareError,
         TpmError::BadResponse => HighLevelTpmError::BadResponse,
     }
 }
@@ -868,9 +880,8 @@ async fn crb_release<R: CrbRegs>(regs: &R) {
 }
 
 /// The TIS submit sequence (TIS v1.21) over an abstract register
-/// window: request locality 0, assert STS.commandReady and observe
-/// it set, push the command into DATA_FIFO under EXPECT flow
-/// control, issue STS.GO, then drain the response FIFO while
+/// window: request locality 0, push the command into DATA_FIFO
+/// ([`tis_send`]), issue STS.GO, then drain the response FIFO while
 /// DATA_AVAIL asserts, and release the locality — the step the
 /// pre-#942 path omitted (the function ended after the drain,
 /// holding locality 0 across commands, which on real TIS silicon
@@ -882,53 +893,20 @@ async fn crb_release<R: CrbRegs>(regs: &R) {
 pub(crate) async fn submit_tis_over<R: CrbRegs>(regs: &R, cmd: &[u8]) -> Result<Vec<u8>, TpmError> {
     // 1. Request locality 0.
     regs.wr8(REG_TIS_ACCESS, TIS_ACCESS_REQUEST_USE);
-    // 750 ms TIMEOUT_A — locality acknowledgement.
-    let _ = poll_sleeping_until(
+    let granted = poll_sleeping_until(
         || regs.rd8(REG_TIS_ACCESS) & TIS_ACCESS_ACTIVE != 0,
-        narf_time::Deadline::after_ms(750),
+        narf_time::Deadline::after_ms(TIMEOUT_A_MS),
         TIS_POLL_US,
     )
     .await;
-    // 2. Assert commandReady (TIS §5.6). A powered-on TPM presents
-    //    commandReady set, but the device clears it when it takes a
-    //    command at GO; from the second command on, the host must
-    //    re-assert it and observe it set before the FIFO writes, or
-    //    the device drops the bytes and the command cannot complete
-    //    (Linux `tpm_tis_ready`, called at the head of every send;
-    //    the `drivers/tpm` reference flow documents the same step).
-    //    The neighbouring polls ignore their timeouts, but this one
-    //    cannot: proceeding without commandReady is exactly the
-    //    byte-drop failure, so surface the typed timeout instead
-    //    (#942).
-    regs.wr8(REG_TIS_STS, TIS_STS_CMD_READY);
-    let ready = poll_sleeping_until(
-        || regs.rd8(REG_TIS_STS) & TIS_STS_CMD_READY != 0,
-        narf_time::Deadline::after_ms(750),
-        TIS_POLL_US,
-    )
-    .await;
-    if !ready {
-        // No command was written, but the locality was
-        // requested: release it before reporting (#942).
+    if !granted {
         tis_release(regs);
-        return Err(TpmError::BusyTimeout);
+        return Err(TpmError::LocalityTimeout);
     }
-    // 3. Write command into the FIFO.
-    for (i, b) in cmd.iter().enumerate() {
-        // Wait for STS.EXPECT before each byte but the first: a TPM
-        // that is ready sets EXPECT when the command's first byte
-        // arrives, and Linux's tpm_tis_send_data looks at it only
-        // after a write. 750 ms TIMEOUT_A — typical
-        // sub-microsecond on real TPMs.
-        if i != 0 {
-            let _ = poll_sleeping_until(
-                || regs.rd8(REG_TIS_STS) & TIS_STS_EXPECT != 0,
-                narf_time::Deadline::after_ms(750),
-                TIS_POLL_US,
-            )
-            .await;
-        }
-        regs.wr8(REG_TIS_DATA_FIFO, *b);
+    // 2.-3. Write the command into the FIFO.
+    if let Err(e) = tis_send(regs, cmd).await {
+        tis_release(regs);
+        return Err(e);
     }
     // 4. Issue STS.GO.
     regs.wr8(REG_TIS_STS, TIS_STS_GO);
@@ -936,7 +914,7 @@ pub(crate) async fn submit_tis_over<R: CrbRegs>(regs: &R, cmd: &[u8]) -> Result<
     // TIMEOUT_C / TIMEOUT_D worst cases (RSA keygen etc.).
     let done = poll_sleeping_until(
         || {
-            let s = regs.rd8(REG_TIS_STS);
+            let s = tis_status(regs);
             s & (TIS_STS_VALID | TIS_STS_DATA_AVAIL) == (TIS_STS_VALID | TIS_STS_DATA_AVAIL)
         },
         narf_time::Deadline::after_ms(5_000),
@@ -944,6 +922,8 @@ pub(crate) async fn submit_tis_over<R: CrbRegs>(regs: &R, cmd: &[u8]) -> Result<
     )
     .await;
     if !done {
+        // `tpm_chip_cancel`: commandReady aborts the command.
+        regs.wr8(REG_TIS_STS, TIS_STS_CMD_READY);
         tis_release(regs);
         return Err(TpmError::BusyTimeout);
     }
@@ -968,6 +948,113 @@ pub(crate) async fn submit_tis_over<R: CrbRegs>(regs: &R, cmd: &[u8]) -> Result<
     // later command.
     tis_release(regs);
     Ok(out)
+}
+
+/// Write `cmd` into the FIFO, from the start again if the chip lost a
+/// part of it (Linux `tpm_tis_send_main`, up to its GO).
+async fn tis_send<R: CrbRegs>(regs: &R, cmd: &[u8]) -> Result<(), TpmError> {
+    for _ in 0..TPM_RETRY {
+        match tis_send_data(regs, cmd).await {
+            Err(TpmError::Io) => narf_time::usleep_range(TIS_POLL_US.0, TIS_POLL_US.1).await,
+            sent => return sent,
+        }
+    }
+    Err(TpmError::Io)
+}
+
+/// One attempt of [`tis_send`] (Linux `tpm_tis_send_data`). One that
+/// failed leaves the chip ready, the bytes it got thrown away.
+async fn tis_send_data<R: CrbRegs>(regs: &R, cmd: &[u8]) -> Result<(), TpmError> {
+    let sent = tis_fill_fifo(regs, cmd).await;
+    if sent.is_err() {
+        regs.wr8(REG_TIS_STS, TIS_STS_CMD_READY);
+    }
+    sent
+}
+
+async fn tis_fill_fifo<R: CrbRegs>(regs: &R, cmd: &[u8]) -> Result<(), TpmError> {
+    let Some((last, head)) = cmd.split_last() else {
+        return Err(TpmError::BadResponse);
+    };
+    // Assert commandReady (TIS §5.6). A powered-on TPM presents
+    // commandReady set, but the device clears it when it takes a command
+    // at GO; from the second command on, the host must re-assert it and
+    // observe it set before the FIFO writes, or the device drops the
+    // bytes (#942).
+    regs.wr8(REG_TIS_STS, TIS_STS_CMD_READY);
+    tis_wait_status(regs, TIS_STS_CMD_READY, TIMEOUT_B_MS).await?;
+    // As many bytes at a time as the chip has room for. After each lot
+    // it says whether it expects more: EXPECT must stay set up to the
+    // last byte, which clears it. Anything else means that bytes were
+    // lost, and waiting does not bring them back.
+    let mut rest = head;
+    while !rest.is_empty() {
+        let burst = tis_burst_count(regs).await?;
+        let (lot, later) = rest.split_at(burst.min(rest.len()));
+        for b in lot {
+            regs.wr8(REG_TIS_DATA_FIFO, *b);
+        }
+        rest = later;
+        tis_check_expect(regs, true).await?;
+    }
+    regs.wr8(REG_TIS_DATA_FIFO, *last);
+    tis_check_expect(regs, false).await
+}
+
+/// Linux `tpm_tis_status`: STS, or 0 where nobody answers.
+fn tis_status<R: CrbRegs>(regs: &R) -> u8 {
+    let status = regs.rd8(REG_TIS_STS);
+    if status & TIS_STS_READ_ZERO != 0 {
+        0
+    } else {
+        status
+    }
+}
+
+/// Linux `wait_for_tpm_stat`: wait for every bit of `mask` in STS.
+async fn tis_wait_status<R: CrbRegs>(regs: &R, mask: u8, timeout_ms: u64) -> Result<(), TpmError> {
+    let set = poll_sleeping_until(
+        || tis_status(regs) & mask == mask,
+        narf_time::Deadline::after_ms(timeout_ms),
+        TIS_POLL_US,
+    )
+    .await;
+    if set {
+        Ok(())
+    } else {
+        Err(TpmError::BusyTimeout)
+    }
+}
+
+/// Whether the chip expects more bytes of the command, as `more` says it
+/// must.
+async fn tis_check_expect<R: CrbRegs>(regs: &R, more: bool) -> Result<(), TpmError> {
+    tis_wait_status(regs, TIS_STS_VALID, TIMEOUT_C_MS).await?;
+    if (tis_status(regs) & TIS_STS_EXPECT != 0) == more {
+        Ok(())
+    } else {
+        Err(TpmError::Io)
+    }
+}
+
+/// Linux `get_burstcount`: how many bytes the FIFO takes at once (bytes 1
+/// and 2 of STS), waiting until it takes any.
+async fn tis_burst_count<R: CrbRegs>(regs: &R) -> Result<usize, TpmError> {
+    let mut burst = 0;
+    let any = poll_sleeping_until(
+        || {
+            burst = (regs.rd32(REG_TIS_STS) >> 8) & 0xFFFF;
+            burst != 0
+        },
+        narf_time::Deadline::after_ms(TIMEOUT_A_MS),
+        TIS_POLL_US,
+    )
+    .await;
+    if any {
+        Ok(burst as usize)
+    } else {
+        Err(TpmError::BusyTimeout)
+    }
 }
 
 /// Release TIS locality 0: write `TPM_ACCESS.activeLocality`,
