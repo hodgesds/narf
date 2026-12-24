@@ -355,6 +355,8 @@ fn navi4_gang_follower_reserved_below_watermark_stays_pending() -> TestResult {
     assert!(!ledger.done(u64::from(leader), done));
     ledger.retire(done);
     assert!(ledger.busy());
+    // A later job of the leader's ring still has this gang before it.
+    assert!(ledger.holds_up_to(u64::from(leader) + 1) && !ledger.holds_up_to((1 << 32) | 9));
     watches[1].submitted(follower, 11, job, health, 2);
     completed[1] = watches[1].progress(11, 3);
     let done = |t| ticket_retired(&watches, completed, t);

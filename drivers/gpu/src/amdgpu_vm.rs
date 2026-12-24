@@ -742,6 +742,9 @@ pub(crate) async fn relocate(
     } else {
         if let Some(engine) = crate::amdgpu_cs::submitter(card) {
             for ticket in jobs {
+                if engine.gone(ticket) {
+                    continue;
+                }
                 if !engine.wait(ticket, deadline).await? {
                     return Err(FsError::Busy);
                 }
@@ -749,7 +752,7 @@ pub(crate) async fn relocate(
                     return Err(error);
                 }
             }
-            crate::amdgpu_cs::retire(card, &|ticket| engine.retired(ticket));
+            crate::amdgpu_cs::retire(card, &|ticket| engine.gone(ticket));
         } else if !jobs.is_empty() {
             return Err(FsError::NoDevice);
         }
@@ -970,8 +973,8 @@ impl VmInner {
     }
 
     /// Allocate lifetime tracking before queue admission. On first use of a
-    /// new entity, reclaim closed contexts only after their actual hardware
-    /// fences retired. Backend callbacks run outside the VM lock.
+    /// new entity, reclaim closed contexts only after their last jobs are
+    /// gone. Backend callbacks run outside the VM lock.
     pub(crate) fn entity_receipt(
         &self,
         timeline: u64,
@@ -994,7 +997,7 @@ impl VmInner {
             r.ticket() == 0
                 || r.engine
                     .upgrade()
-                    .is_some_and(|engine| engine.retired(r.ticket()))
+                    .is_some_and(|engine| engine.gone(r.ticket()))
         });
         let mut entities = self.entities.lock();
         for (key, _) in &closed {
@@ -1545,7 +1548,7 @@ pub fn dispatch(
     };
     if let Some(MappingDependencies { engine, jobs }) = mapping_dependencies(vm, &bytes)? {
         for ticket in jobs {
-            if !engine.retired(ticket) {
+            if !engine.gone(ticket) {
                 return Err(engine.error(ticket).unwrap_or(FsError::Busy));
             }
         }
@@ -1599,7 +1602,7 @@ pub async fn dispatch_async(
             if let Some(MappingDependencies { engine, jobs }) = mapping_dependencies(vm, &bytes)? {
                 let deadline = narf_time::monotonic_ns().saturating_add(5_000_000_000);
                 for ticket in jobs {
-                    if engine.retired(ticket) {
+                    if engine.gone(ticket) {
                         continue;
                     }
                     let result = engine.wait(ticket, deadline).await;
@@ -1607,7 +1610,7 @@ pub async fn dispatch_async(
                     // stopped using the mapping. Only retirement permits edits.
                     // Conversely, a completed queue reset may retire an errored
                     // job: allow cleanup in that case.
-                    if !engine.retired(ticket) {
+                    if !engine.gone(ticket) {
                         result?;
                         return Err(engine.error(ticket).unwrap_or(FsError::Busy));
                     }

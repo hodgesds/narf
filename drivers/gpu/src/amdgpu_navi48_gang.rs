@@ -115,6 +115,12 @@ impl Ledger {
                 .get(&ticket)
                 .is_none_or(|&follower| retired(follower))
     }
+    /// Whether a gang led by `ticket` or an earlier one of its ring is left.
+    pub(super) fn holds_up_to(&self, ticket: u64) -> bool {
+        self.0.keys().any(|&leader| {
+            leader >> 32 == ticket >> 32 && (ticket as u32).wrapping_sub(leader as u32) as i32 >= 0
+        })
+    }
     pub(super) fn error(
         &self,
         ticket: u64,
@@ -155,6 +161,14 @@ impl Submitter {
         let gangs = self.gangs.lock();
         let watches = self.watch.lock();
         gangs.done(ticket, |t| ticket_retired(&watches, completed, t))
+    }
+    /// `Submitter::gone`: complete, or never emitted with neither a job nor
+    /// a gang before it left on its ring.
+    pub(super) fn complete_or_past(&self, completed: [u32; RINGS], ticket: u64) -> bool {
+        let gangs = self.gangs.lock();
+        let watches = self.watch.lock();
+        gangs.done(ticket, |t| ticket_retired(&watches, completed, t))
+            || (ticket_past(&watches, ticket) && !gangs.holds_up_to(ticket))
     }
     /// Stop every ledger and persist errors for already-finished leaders.
     /// A failed constituent is never replayed independently of its peer.

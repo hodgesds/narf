@@ -585,6 +585,15 @@ pub trait Submitter: Send + Sync {
     fn retired(&self, ticket: u64) -> bool {
         self.signalled(ticket) && self.error(ticket).is_none()
     }
+    /// Whether what waits for job `ticket` may go: it retired, or it never
+    /// reached the hardware and nothing before it on its ring is left. An
+    /// address space keeps only the last ticket of each context, so a job
+    /// that failed before it was emitted answers for those before it. The
+    /// jobs of an earlier engine ended with the reset that came before this
+    /// one was registered.
+    fn gone(&self, ticket: u64) -> bool {
+        self.retired(ticket)
+    }
     /// How job `ticket` ended if not by completing: `TimedOut` when it hung
     /// its ring, `Canceled` when it was abandoned behind such a job.
     fn error(&self, _ticket: u64) -> Option<FsError> {
