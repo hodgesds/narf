@@ -249,6 +249,9 @@ pub struct OutSeg {
     pub flags: u8,
     /// `tx.delivered`: `tp->delivered` when the segment was sent.
     pub delivered: u32,
+    /// `tcp_skb_seglen`: the data of the longest packet it last went out in. A
+    /// super-frame that the device cut counts as one packet.
+    pub seglen: u32,
 }
 
 impl OutSeg {

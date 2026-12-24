@@ -502,6 +502,10 @@ pub struct UserTaskCtx {
     /// trap/syscall register frame lives while it is parked, Linux's
     /// `task_pt_regs()`. Written once, the first time the task runs.
     pub kernel_stack_top: AtomicU64,
+    /// The task goes to user mode from the top of its own kernel stack, or has
+    /// done so: from its first entry into the kernel on, the registers of that
+    /// entry lie there. Before, the frames of its first poll do.
+    entered_user: AtomicBool,
     /// The polling future's `UserProcess`, published by its first poll (the
     /// future is pinned in its task for the task's life). An own-stack exec
     /// never returns to that poll, so it installs the new address space here
@@ -1197,6 +1201,7 @@ impl UserTaskCtx {
             sleeps_interruptible: core::sync::atomic::AtomicBool::new(false),
             yield_site: core::sync::atomic::AtomicUsize::new(0),
             kernel_stack_top: AtomicU64::new(0),
+            entered_user: AtomicBool::new(false),
             process: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             flock_key: core::sync::atomic::AtomicUsize::new(0),
             sigwait_set: AtomicU64::new(0),
@@ -1317,6 +1322,146 @@ fn publish_current_task(task: &alloc::sync::Arc<crate::task::Task>) {
     // enclosing stackful KernelTask, exactly the lifetime required by the
     // scheduler's opaque-context slot.
     unsafe { narf_scheduler::stackful::set_current_user_context(ptr.cast()) };
+}
+
+/// The user registers of the running task as it entered the kernel (Linux
+/// `task_pt_regs(current)`), for an interrupt or NMI handler that interrupted
+/// the kernel with its stack pointer at `sp`. `None` for a kernel task, for one
+/// that has not been in user mode, and while `sp` says that the entry is still
+/// saving the registers or already restoring them (`perf_get_regs_user`,
+/// `arch/x86/kernel/perf_regs.c`).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn interrupted_task_user_regs(sp: u64) -> Option<narf_interrupts::InterruptedUserState> {
+    let task = current_task_owner_ptr();
+    if task.is_null() {
+        return None;
+    }
+    // SAFETY: the running task's own object, which its stack keeps alive, and
+    // the interrupted task cannot go while this handler runs.
+    let task = unsafe { &*task };
+    if task.tid != narf_scheduler::current_task_id().raw()
+        || !task.uctx.entered_user.load(Ordering::Acquire)
+    {
+        return None;
+    }
+    let top = task.uctx.kernel_stack_top.load(Ordering::Acquire);
+    if top == 0 {
+        return None;
+    }
+    // SAFETY: `top` is the top of the running task's own, mapped stack, and the
+    // task has gone to user mode from there.
+    unsafe { user_regs_below(top, sp) }
+}
+
+/// The user registers that the entry on the kernel stack that ends at `top`
+/// saved, unless the interrupted stack pointer `sp` lies among them.
+///
+/// # Safety
+/// `top` is the top of a mapped kernel stack of the running task that has one
+/// of the frames of [`UserTaskCtx::blocked_syscall`] there.
+#[cfg(target_arch = "x86_64")]
+unsafe fn user_regs_below(top: u64, sp: u64) -> Option<narf_interrupts::InterruptedUserState> {
+    use narf_arch::x86_64::segments::{USER_CS, USER_DS};
+    use narf_arch::x86_64::trap_frame::TrapFrame;
+    use narf_arch::x86_64::user_mode::UserState as X86State;
+    const FLAGS_IF: u64 = 1 << 9;
+    // Linux's entry code puts -ENOSYS in `pt_regs.ax` until the call returns
+    // (`PUSH_AND_CLEAR_REGS rax=$-ENOSYS`, `do_int80_emulation`).
+    const AX_IN_SYSCALL: u64 = (-38_i64) as u64;
+    let saved_at = |size: usize| {
+        let at = top - size as u64;
+        (sp <= at || sp > top).then_some(at)
+    };
+    let mut regs = [0; 34];
+    // SAFETY: the caller's contract. SYSCALL entries leave a zero word here and
+    // a trap frame its SS.
+    let last = unsafe { core::ptr::read_volatile((top - 8) as *const u64) };
+    let (ip, user_sp) = if last & 3 == 3 && last <= 0xffff {
+        let at = saved_at(core::mem::size_of::<TrapFrame>())?;
+        // SAFETY: a trap frame ends at `top`.
+        let t = unsafe { core::ptr::read_volatile(at as *const TrapFrame) };
+        if t.cs & 3 != 3 {
+            return None;
+        }
+        let ax = if t.vector == 0x80 {
+            AX_IN_SYSCALL
+        } else {
+            t.rax
+        };
+        regs[..20].copy_from_slice(&[
+            ax, t.rbx, t.rcx, t.rdx, t.rsi, t.rdi, t.rbp, t.rsp, t.rip, t.rflags, t.cs, t.ss, t.r8,
+            t.r9, t.r10, t.r11, t.r12, t.r13, t.r14, t.r15,
+        ]);
+        (t.rip, t.rsp)
+    } else {
+        let at = saved_at(24 + core::mem::size_of::<X86State>())?;
+        // SAFETY: a SYSCALL entry's snapshot starts there.
+        let s = unsafe { core::ptr::read_volatile(at as *const X86State) };
+        if !matches!(s.valid, 1 | 2) || s.rflags & FLAGS_IF == 0 {
+            return None;
+        }
+        // SYSCALL leaves the user's RIP in RCX and its RFLAGS in R11.
+        regs[..20].copy_from_slice(&[
+            AX_IN_SYSCALL,
+            s.rbx,
+            s.rip,
+            s.rdx,
+            s.rsi,
+            s.rdi,
+            s.rbp,
+            s.rsp,
+            s.rip,
+            s.rflags,
+            u64::from(USER_CS),
+            u64::from(USER_DS),
+            s.r8,
+            s.r9,
+            s.r10,
+            s.rflags,
+            s.r12,
+            s.r13,
+            s.r14,
+            s.r15,
+        ]);
+        (s.rip, s.rsp)
+    };
+    Some(narf_interrupts::InterruptedUserState {
+        user: true,
+        abi: 1,
+        ip,
+        sp: user_sp,
+        regs,
+    })
+}
+
+/// aarch64 counterpart of the x86_64 decoder above.
+///
+/// # Safety
+/// As for the x86_64 version.
+#[cfg(target_arch = "aarch64")]
+unsafe fn user_regs_below(top: u64, sp: u64) -> Option<narf_interrupts::InterruptedUserState> {
+    use narf_arch::aarch64::trap_frame::TrapFrame;
+    let at = top - core::mem::size_of::<TrapFrame>() as u64;
+    if sp > at && sp <= top {
+        return None;
+    }
+    // SAFETY: the caller's contract; the vector entry's frame ends at `top`.
+    let t = unsafe { core::ptr::read_volatile(at as *const TrapFrame) };
+    if t.spsr & 0xF != 0 {
+        return None;
+    }
+    let regs = [
+        t.x0, t.x1, t.x2, t.x3, t.x4, t.x5, t.x6, t.x7, t.x8, t.x9, t.x10, t.x11, t.x12, t.x13,
+        t.x14, t.x15, t.x16, t.x17, t.x18, t.x19, t.x20, t.x21, t.x22, t.x23, t.x24, t.x25, t.x26,
+        t.x27, t.x28, t.x29, t.x30, t.sp_el0, t.elr, t.spsr,
+    ];
+    Some(narf_interrupts::InterruptedUserState {
+        user: true,
+        abi: 1,
+        ip: t.elr,
+        sp: t.sp_el0,
+        regs,
+    })
 }
 
 #[inline]
@@ -1759,6 +1904,7 @@ fn park_while_stopped(waker: &core::task::Waker) -> bool {
 /// Call it with interrupts masked, before the switch to user mode.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn interrupt_first_entry(uctx: &UserTaskCtx) {
+    uctx.entered_user.store(true, Ordering::Release);
     if crate::handlers::has_work_before_user_mode(crate::handlers::current_task_id(), uctx) {
         let _ = narf_interrupts::interrupt_self();
     }

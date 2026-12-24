@@ -3135,6 +3135,7 @@ fn smoke_tx_ack_before_record_leaves_no_stale_retransmit_timer() -> TestResult {
             sacked: false,
             flags: FLAG_ACK,
             delivered: 1,
+            seglen: 300,
         });
     });
     for _ in 0..20 {
@@ -4648,6 +4649,64 @@ fn smoke_retransmission_leaves_sacked_marks_alone() -> TestResult {
 kernel_test_in!(
     "net/tcp/robust",
     smoke_retransmission_leaves_sacked_marks_alone
+);
+
+/// `tcp_simple_retransmit`: when the path turns out to take smaller segments,
+/// those that are longer are lost and are resent in pieces, a short one is not.
+/// The window stays the same number of segments, and no undo goes with it.
+fn smoke_smaller_path_mtu_resends_only_what_is_too_long() -> TestResult {
+    const PORT: u16 = 40_236;
+    const SMALLER: u32 = 1000;
+    let local = [10, 114, 0, 1];
+    let (id, mss) = five_in_flight("tcpsimple", local, PORT);
+    if mss <= SMALLER {
+        return TestResult::Fail("setup: the segments are small already");
+    }
+    let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 6 * t.cong.mss);
+    if send(id, &pattern(100)) != Ok(100) || data_sent().len() != 1 {
+        return TestResult::Fail("setup: the short segment was not sent");
+    }
+    let found = __with_tcb_mut(id, |t| {
+        t.loss.mtup_mss = SMALLER;
+        let resend = crate::tcp::recovery::simple_retransmit(t, SMALLER);
+        let lost: Vec<bool> = t.retx_queue.iter().map(|r| r.lost).collect();
+        (resend, lost, t.loss.ca_state, t.cong.cwnd / t.cong.mss)
+    });
+    let lost = vec![true, true, true, true, true, false];
+    if found != Some((true, lost, CaState::Loss, 6)) {
+        return TestResult::Fail("want the long segments lost and the window kept");
+    }
+    // The next ACK has them resent.
+    ack_of(
+        id,
+        0,
+        sack_option(0x10000 + 5 * mss, 0x10000 + 5 * mss + 100),
+    );
+    let sent = data_sent();
+    let pieces = [
+        (0x10000, SMALLER as usize),
+        (0x10000 + SMALLER, (mss - SMALLER) as usize),
+    ];
+    if !sent.starts_with(&pieces) || sent.iter().any(|&(_, len)| len > SMALLER as usize) {
+        return TestResult::Fail("want each long segment resent in two pieces");
+    }
+    ack_of(id, 5 * mss + 100, Vec::new());
+    let done = __with_tcb(id, |t| {
+        (
+            t.loss.ca_state,
+            t.retx_queue.len(),
+            t.cong.ssthresh,
+            t.rto_count,
+        )
+    });
+    if done != Some((CaState::Open, 0, u32::MAX, 0)) {
+        return TestResult::Fail("want the recovery over and the threshold not lowered");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_smaller_path_mtu_resends_only_what_is_too_long
 );
 
 /// `__sk_dst_reset` forgets the transmit queue along with the route

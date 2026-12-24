@@ -10,8 +10,8 @@ use super::*;
 /// open file of the slave is hung up and the session loses it
 /// (`tty_vhangup_self` -> `tty_vhangup`).
 ///
-/// LINUX-GAP: all `/dev/ttyN` are one terminal, and their open files cannot be
-/// hung up. On a console this does nothing, and the caller keeps its files.
+/// LINUX-GAP: the open files of a console tty cannot be hung up. There this does
+/// nothing, and the caller keeps its files.
 ///
 /// Linux `fs/open.c::sys_vhangup` gates on `capable(CAP_SYS_TTY_CONFIG)`
 /// returning `-EPERM` when unprivileged.

@@ -304,6 +304,12 @@ pub struct Tcb {
     pub tx_wait_since_cycles: u64,
     /// Refusals since the connection last got a segment into its device.
     pub tx_refused_in_row: u32,
+    /// The path MTU to an IPv6 peer that a Packet Too Big told us, and when
+    /// it is forgotten (monotonic ns).
+    pub path_mtu6: Option<(u32, u64)>,
+    /// `!ip6_sk_accept_pmtu`: IPV6_PMTUDISC_{INTERFACE,OMIT} is set, and no
+    /// Packet Too Big is believed.
+    pub ignores_path_mtu: bool,
     /// When the current wait for the device began (cycles); 0 when not
     /// waiting. Unlike `tx_wait_since_cycles` the probe does not restart it.
     pub tx_wait_start_cycles: u64,
@@ -720,9 +726,12 @@ fn emit_tcb_frame_on(
     // frame on the neighbour instead of waiting for it.
     let unresolved = {
         let tcb = arc.lock();
-        (!tcb.is_ipv6 && tcb.remote_mac == [0u8; 6]).then_some(tcb.nexthop)
+        (tcb.remote_mac == [0u8; 6]).then_some((
+            tcb.nexthop,
+            tcb.is_ipv6.then_some((tcb.local_addr6, tcb.remote_addr6)),
+        ))
     };
-    if let Some(nexthop) = unresolved {
+    if let Some((nexthop, flow6)) = unresolved {
         let mut v = match frame {
             TxFrame::Owned(v) => v,
             // A DMA pool buffer must not sit on a neighbour queue: the queue
@@ -750,7 +759,13 @@ fn emit_tcb_frame_on(
             }
             None => neigh_failed(&tcb, &v),
         });
-        crate::tcp_stack::neigh_output_on(net_ns_id, &device, nexthop, len, cont);
+        match flow6 {
+            None => crate::tcp_stack::neigh_output_on(net_ns_id, &device, nexthop, len, cont),
+            Some((local, remote)) => {
+                let nexthop = nexthop6(net_ns_id, &device, remote);
+                crate::ipv6_stack::neigh_output6(net_ns_id, &device, local, nexthop, len, cont);
+            }
+        }
         return Ok(());
     }
     // `netif_xmit_frozen_or_stopped`: a stopped queue is not offered the
@@ -872,20 +887,30 @@ fn emit_tcb_frame_on(
     result
 }
 
-/// `arp_error_report` → `ipv4_link_failure`: a segment whose next hop could
-/// not be resolved comes back to its socket as an ICMP host unreachable
-/// (`tcp_v4_err`): fatal in SYN-SENT (connect fails with EHOSTUNREACH), a
-/// soft error once established.
+/// The neighbour that packets for `remote` go to on `device`.
+fn nexthop6(net_ns_id: u64, device: &str, remote: [u8; 16]) -> [u8; 16] {
+    match crate::ipv6::route::lookup_in(net_ns_id, &remote, Some(device)) {
+        crate::ipv6::route::NextHop::Gateway { iface, gateway } if iface == device => gateway,
+        _ => remote,
+    }
+}
+
+/// `arp_error_report` → `ipv4_link_failure`, `ndisc_error_report` →
+/// `ip6_link_failure`: a segment whose next hop could not be resolved comes
+/// back to its socket as an ICMP host, or ICMPv6 address, unreachable
+/// (`tcp_v4_err`, `tcp_v6_err`): fatal in SYN-SENT (connect fails with
+/// EHOSTUNREACH), a soft error once established.
 fn neigh_failed(arc: &Arc<IrqSafeSpinLock<Tcb>>, frame: &[u8]) {
     const ICMP_DEST_UNREACH: u8 = 3;
     const ICMP_HOST_UNREACH: u8 = 1;
-    let tcp = crate::pkt::ETH_HDR_LEN + crate::pkt::IPV4_HDR_LEN;
-    let Some(seq) = frame
-        .get(tcp + 4..tcp + 8)
-        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-    else {
+    let v6 = arc.lock().is_ipv6;
+    let Some((seq, ..)) = segment_span(frame, v6) else {
         return;
     };
+    if v6 {
+        apply_icmp_error(arc, errno::EHOSTUNREACH as i32, seq);
+        return;
+    }
     let (ns, remote, rport, local, lport) = {
         let t = arc.lock();
         (
@@ -1178,6 +1203,8 @@ impl Tcb {
             xmit_again: false,
             tx_wait_since_cycles: 0,
             tx_refused_in_row: 0,
+            path_mtu6: None,
+            ignores_path_mtu: false,
             tx_wait_start_cycles: 0,
             rtt: recovery::init_rtt(),
             retx_queue: VecDeque::new(),
@@ -1289,6 +1316,9 @@ impl Tcb {
 
     pub fn with_net_ns(mut self, net_ns_id: u64) -> Self {
         self.net_ns_id = net_ns_id;
+        if self.is_ipv6 {
+            self.path_mtu6 = crate::ipv6_stack::path_mtu_to(net_ns_id, &self.remote_addr6);
+        }
         self
     }
 
@@ -2302,7 +2332,7 @@ pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
         snd_mss: send_mss(&t),
         rcv_mss: t.opts.our_mss as u32,
         unacked: t.retx_queue.len().min(u32::MAX as usize) as u32,
-        pmtu: 1500,
+        pmtu: mtu6(&t).unwrap_or(1500),
         rtt_us: (t.rtt.srtt_ns / 1_000).min(u32::MAX as u64) as u32,
         // `tp->mdev_us >> 2`.
         rttvar_us: (t.rtt.mdev_ns / 4_000).min(u32::MAX as u64) as u32,
@@ -2965,6 +2995,14 @@ pub fn connect6_start_in(
     remote_port: u16,
     options: ConnectOptions,
 ) -> Result<u32, i32> {
+    // The caller has looked for a listener on this host's own addresses: what
+    // it asks for here is a closed port. No neighbour answers for them.
+    if remote_addr == [0; 16]
+        || remote_addr == crate::ipv6::addrs::LOOPBACK
+        || crate::ipv6::addrs::is_local_in(net_ns_id, &remote_addr)
+    {
+        return Err(errno::ECONNREFUSED as i32);
+    }
     let next_hop = crate::ipv6::route::lookup_in(net_ns_id, &remote_addr, None);
     let (iface_name, neighbor) = match next_hop {
         crate::ipv6::route::NextHop::Direct(iface) => (iface, remote_addr),
@@ -2976,8 +3014,10 @@ pub fn connect6_start_in(
     }
     let local_addr = crate::ipv6::addrs::pick_source_in(net_ns_id, &iface_name, &remote_addr)
         .ok_or(errno::EADDRNOTAVAIL as i32)?;
-    let mac = crate::ipv6_stack::neigh_resolve(net_ns_id, &iface_name, local_addr, neighbor)
-        .ok_or(errno::EHOSTUNREACH as i32)?;
+    // An unknown neighbour is asked for when the SYN is sent, which waits for
+    // its answer; the connect fails when there is none.
+    let mac =
+        crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &iface_name, &neighbor).unwrap_or([0; 6]);
     let id = fresh_tcb_id();
     let (id, arc) = {
         let _bind = CONNECT_BIND_LOCK.lock();
@@ -4533,14 +4573,40 @@ fn send_data(
 /// next segment will carry. Sending `peer_mss` bytes of payload WITH those
 /// options built 1512-byte IPv4 packets on a 1500-byte path: a real switch
 /// or NIC drops them, and the connection stalls into RTO.
+///
+/// Over IPv6, whose routers do not fragment, the MTU of the way to the peer
+/// bounds it too (`tcp_sync_mss`).
 pub(crate) fn send_mss(t: &Tcb) -> u32 {
     let mut mss = u32::from(t.opts.peer_mss.max(super::options::MIN_MSS));
+    if let Some(mtu) = mtu6(t) {
+        mss = mss.min(mtu_to_mss6(mtu));
+    }
     if t.loss.mtup_mss != 0 {
         // `tcp_sync_mss`: at most `icsk_mtup.search_low` while probing.
         mss = mss.min(t.loss.mtup_mss);
     }
     let opts = super::options::data_options_len(&t.opts, t.sack_book.pending()) as u32;
     mss.saturating_sub(opts).max(1)
+}
+
+/// `tcp_mtu_to_mss` over IPv6, options included.
+fn mtu_to_mss6(mtu: u32) -> u32 {
+    mtu.saturating_sub(40 + TCP_HDR_MIN as u32)
+        .max(u32::from(MIN_MSS))
+}
+
+/// `dst_mtu` of an IPv6 connection: the MTU of its device, or of the path if a
+/// Packet Too Big said that this is smaller.
+fn mtu6(t: &Tcb) -> Option<u32> {
+    if !t.is_ipv6 {
+        return None;
+    }
+    let link = t.egress.as_ref().map(|egress| egress.dev.mtu);
+    let path = t
+        .path_mtu6
+        .filter(|(_, expires_ns)| narf_scheduler::narf_time::monotonic_ns() < *expires_ns)
+        .map(|(mtu, _)| mtu);
+    link.into_iter().chain(path).min()
 }
 
 fn effective_advertised_window(t: &mut Tcb) -> u16 {
@@ -4634,6 +4700,8 @@ fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8) {
     // everything it covers; a record added now would never be released,
     // and with nothing left to acknowledge its timer would fire with
     // nothing to resend.
+    let phantom = u32::from(flags & (FLAG_SYN | FLAG_FIN) != 0);
+    let seglen = seq_len.saturating_sub(phantom);
     let end = seq.wrapping_add(seq_len);
     if seq_len == 0 || seq_leq(end, t.snd_una) {
         return;
@@ -4647,6 +4715,9 @@ fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8) {
     t.flightsize = t.flightsize.saturating_add(seq_len);
     recovery::count_prr_out(t, seq_len);
     if share_record(t, seq, seq_len, flags, now) {
+        if let Some(back) = t.retx_queue.back_mut() {
+            back.seglen = back.seglen.max(seglen);
+        }
         recovery::new_data_sent(t, false);
         return;
     }
@@ -4662,6 +4733,7 @@ fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8) {
         sacked: t.scoreboard.covers(seq, end),
         flags,
         delivered: t.loss.delivered,
+        seglen,
     };
     // In sequence order, as `tcp_rtx_queue`: two CPUs that send at once may
     // get here in either order.
@@ -4874,13 +4946,15 @@ fn dst_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             crate::ipv6::route::NextHop::Gateway { iface, gateway } => (iface, gateway),
             crate::ipv6::route::NextHop::Unreachable => return,
         };
-        if let Some(mac) = crate::ipv6::ndp::neigh_lookup_in(ns, &name, &neighbor) {
-            let mut t = arc.lock();
-            t.remote_mac = mac;
-            // The queue belongs to the device (`sk_tx_queue_clear`).
-            t.tx_bind = None;
-            t.egress = None;
-        }
+        // The segment that is sent next asks for an unknown neighbour.
+        let mac = crate::ipv6::ndp::neigh_lookup_in(ns, &name, &neighbor).unwrap_or([0; 6]);
+        // Its MTU bounds the segment that is resent next.
+        let egress = iface::lookup_in(ns, &name).map(CachedEgress::from);
+        let mut t = arc.lock();
+        t.remote_mac = mac;
+        // The queue belongs to the device (`sk_tx_queue_clear`).
+        t.tx_bind = None;
+        t.egress = egress;
         return;
     }
     let Ok(iface::Ipv4Egress { dev, nexthop, .. }) =
@@ -6012,13 +6086,9 @@ fn send_stateless_rst6(
     let Some(iface) = iface::lookup_in(net_ns_id, &iface_name) else {
         return;
     };
-    // An unknown neighbour is asked for; the peer's retransmission finds it.
-    let Some(mac) = crate::ipv6_stack::neigh_resolve(net_ns_id, &iface_name, dst, neighbor) else {
-        return;
-    };
-    let frame = build_frame6(
+    let mut frame = build_frame6(
         iface.mac,
-        mac,
+        [0; 6],
         dst,
         src,
         hdr.dst_port,
@@ -6032,7 +6102,15 @@ fn send_stateless_rst6(
         false,
         0,
     );
-    let _ = iface.xmit(&frame);
+    // It waits for an unknown neighbour, as every packet does.
+    let cont: crate::arp_cache::NeighCont = Box::new(move |mac| {
+        if let Some(mac) = mac {
+            frame[..6].copy_from_slice(&mac);
+            let _ = iface.xmit(&frame);
+        }
+    });
+    let len = crate::pkt::ETH_HDR_LEN + 40 + TCP_HDR_MIN;
+    crate::ipv6_stack::neigh_output6(net_ns_id, &iface_name, dst, neighbor, len, cont);
 }
 
 /// Answer a segment that matches no connection with a reset, per RFC 9293
@@ -6260,10 +6338,9 @@ fn accept_into_listen6(
         crate::ipv6::route::NextHop::Gateway { iface, gateway } => (iface, gateway),
         crate::ipv6::route::NextHop::Unreachable => return,
     };
-    // An unknown neighbour is asked for; the peer's retransmission finds it.
-    let Some(mac) = crate::ipv6_stack::neigh_resolve(net_ns_id, &iface_name, dst, neighbor) else {
-        return;
-    };
+    // The SYN-ACK waits for an unknown neighbour (`emit_tcb_frame_on`).
+    let mac =
+        crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &iface_name, &neighbor).unwrap_or([0; 6]);
     // Same per-listener SYN-RECEIVED bound as IPv4: drop past it.
     let Some(parent_listener) = claim_syn_slot(listen_arc) else {
         return;
@@ -8224,6 +8301,59 @@ pub(crate) fn signal_icmp6_error_in(
         _ => return,
     } as i32;
     apply_icmp_error(&arc, err, seq);
+}
+
+/// `IPV6_MTU_DISCOVER` on a connection (`ip6_sk_accept_pmtu`).
+pub fn set_pmtudisc6(id: u32, pmtudisc: u32) {
+    const IPV6_PMTUDISC_INTERFACE: u32 = 4;
+    if let Some(arc) = lookup_tcb(id) {
+        arc.lock().ignores_path_mtu = pmtudisc >= IPV6_PMTUDISC_INTERFACE;
+    }
+}
+
+/// A Packet Too Big quotes the segment `seq` of the connection `flow`:
+/// (namespace, remote address and port, local address and port). If that
+/// segment can be on its way (`between(seq, snd_una, snd_nxt)` in
+/// `tcp_v6_err`) and `mtu` makes the segments smaller, the connection takes it
+/// until `expires_ns` and resends what went out in larger ones
+/// (`tcp_v6_mtu_reduced`). Returns whether it did: only then does the path MTU
+/// change (`inet6_csk_update_pmtu`).
+#[inline(never)]
+pub(crate) fn packet_too_big6(flow: ConnKey6, seq: u32, mtu: u32, expires_ns: u64) -> bool {
+    let Some(arc) = conn_index6_lookup(flow) else {
+        return false;
+    };
+    let resend = {
+        let mut t = arc.lock();
+        // "We are not interested in TCP_LISTEN and open_requests (SYN-ACKs send
+        // out by Linux are always <576bytes so they should go through
+        // unfragmented)."
+        let half_open_child = t.state == TcpState::SynReceived && t.in_syn_queue;
+        if t.ignores_path_mtu
+            || half_open_child
+            || matches!(
+                t.state,
+                TcpState::Closed | TcpState::Listen | TcpState::TimeWait
+            )
+            || !(seq_geq(seq, t.snd_una) && seq_leq(seq, t.snd_nxt))
+            || mtu6(&t).is_some_and(|known| known <= mtu)
+        {
+            return false;
+        }
+        let before = send_mss(&t);
+        let known = t.path_mtu6.replace((mtu, expires_ns));
+        // "Drop requests trying to increase our current mss." In SYN-SENT the
+        // peer has not said yet what bounds it.
+        if t.state != TcpState::SynSent && send_mss(&t) >= before {
+            t.path_mtu6 = known;
+            return false;
+        }
+        t.state != TcpState::SynSent && recovery::simple_retransmit(&mut t, mtu_to_mss6(mtu))
+    };
+    if resend {
+        retransmit_lost(&arc);
+    }
+    true
 }
 
 fn apply_icmp_error(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, seq: u32) {

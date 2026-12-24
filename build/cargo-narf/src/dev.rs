@@ -7108,6 +7108,13 @@ fn kernel_rustflags(root: &Path, arch: Arch, board: Board) -> Vec<String> {
         // targets; modules resolve them through KSYMTAB.
         "-Z",
         "stack-protector=strong",
+        // A frame record in every function (Linux
+        // CONFIG_FRAME_POINTER's KBUILD_RUSTFLAGS), which perf's
+        // kernel call chains and the panic backtrace follow
+        // (scheduler/src/unwind.rs). Without it LLVM uses RBP / X29
+        // as an ordinary register on both kernel targets.
+        "-C",
+        "force-frame-pointers=yes",
         // Compiler frame accounting for the stack-frame budget gate
         // (dev/frame_budget.rs): LLVM records every function's frame
         // size in a non-alloc .stack_sizes section. Both arches, so
@@ -11445,6 +11452,7 @@ fn musl_demo_cmd(args: &MuslDemoArgs) -> Result<()> {
         ("inode_identity_glibc", "inode-identity-ok"),
         ("tty_poll_timeout_smoke", "tty-poll-timeout-ok"),
         ("tty_poll_timeout_glibc", "tty-poll-timeout-ok"),
+        ("pty_write_smoke", "pty-write-ok"),
         ("pty_wake_smoke", "pty-wake-ok"),
         ("pty_wake_glibc", "pty-wake-ok"),
         ("proc_fd_magiclink_smoke", "proc-fd-magiclink-ok"),

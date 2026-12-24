@@ -593,6 +593,7 @@ impl TimerFd {
                 break s;
             }
             drop(s);
+            narf_lib::sync::service_masked_spin();
             core::hint::spin_loop();
         };
         let now = self.now();

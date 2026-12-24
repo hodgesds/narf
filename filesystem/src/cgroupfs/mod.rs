@@ -2104,6 +2104,27 @@ fn parse_writer_id(text: &str, caller: impl FnOnce() -> Option<u64>) -> Result<u
     }
 }
 
+/// Linux `cgroup_procs_write_start`: a kernel task whose CPUs are the kernel's
+/// decision (`PF_NO_SETAFFINITY`), one bound to a CPU or a workqueue worker,
+/// does not leave the root cgroup, where a cpuset could not confine it. Kernel
+/// tasks are known by their scheduler id only, so an id that names a process or
+/// a thread of one is not looked up as such.
+fn refuse_bound_kernel_task(id: u64) -> Result<(), FsError> {
+    if narf_scheduler::task_affinity_is_bound(narf_scheduler::TaskId(id)) && !names_a_process(id) {
+        Err(FsError::InvalidData)
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether `id` is that of a process or of a thread of one.
+pub(crate) fn names_a_process(id: u64) -> bool {
+    // One lock at a time.
+    let placed = { TASK_CGROUP.lock().contains_key(&id) };
+    let thread = { THREAD_TGID.lock().contains_key(&id) };
+    placed || thread || narf_scheduler::cgroup::task_id_for_process(id).is_some()
+}
+
 /// `cgroup.threads` write: move one thread (Linux `__cgroup_procs_write`
 /// with `threadgroup=false`). The thread may only move within its threaded
 /// domain; moving the leader moves just the leader.
@@ -2240,6 +2261,7 @@ fn store_core(cg: &Arc<Cgroup>, f: CoreFile, buf: &[u8], mover: &Mover) -> Resul
             // Linux: writing "0" moves the writing process itself — the
             // form systemd's cg_attach uses to place PID 1.
             let id = parse_writer_id(text, caller_pid)?;
+            refuse_bound_kernel_task(id)?;
             // A non-leader tid names its whole thread group, as Linux's
             // `cgroup_procs_write_start` takes `group_leader`.
             let pid = THREAD_TGID.lock().get(&id).copied().unwrap_or(id);
@@ -2254,6 +2276,7 @@ fn store_core(cg: &Arc<Cgroup>, f: CoreFile, buf: &[u8], mover: &Mover) -> Resul
                     .and_then(resolve_pid)
                     .or_else(caller_pid)
             })?;
+            refuse_bound_kernel_task(tid)?;
             write_thread(cg, tid, mover)?;
             Ok(buf.len())
         }

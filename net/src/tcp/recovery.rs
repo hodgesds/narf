@@ -35,7 +35,7 @@ use core::sync::atomic::Ordering;
 
 use crate::pkt_tcp::FLAG_FIN;
 
-use super::congestion::{seq_gt, seq_lt};
+use super::congestion::{rescale_window, seq_gt, seq_lt};
 use super::core::{send_mss, tsval_now, Tcb, MAX_RECORDS};
 use super::mib::{self, Mib};
 use super::rack::{Rack, NO_DUPTHRESH, STATIC_REO_WND};
@@ -946,11 +946,11 @@ pub(crate) fn rack_reo_timeout(t: &mut Tcb) -> bool {
     true
 }
 
-/// `tcp_limit_reno_sacked` and `tcp_check_reno_reordering`: more duplicate
-/// ACKs than segments in flight mean that some were only reordered.
-fn check_reno_reordering(t: &mut Tcb, addend: u32) {
+/// `tcp_limit_reno_sacked`: no more duplicate ACKs count than segments can have
+/// arrived. Whether there were more.
+fn limit_reno_sacked(t: &mut Tcb) -> bool {
     if t.loss.reno_sacked == 0 {
-        return;
+        return false;
     }
     let packets_out = packets_out(t);
     let mss = send_mss(t);
@@ -961,9 +961,19 @@ fn check_reno_reordering(t: &mut Tcb, addend: u32) {
         .fold(0u32, |n, r| n.saturating_add(segs_of(r.len, mss)));
     let holes = lost_out.max(1).min(packets_out);
     if t.loss.reno_sacked.saturating_add(holes) <= packets_out {
-        return;
+        return false;
     }
     t.loss.reno_sacked = packets_out - holes;
+    true
+}
+
+/// `tcp_check_reno_reordering`: more duplicate ACKs than segments in flight
+/// mean that some were only reordered.
+fn check_reno_reordering(t: &mut Tcb, addend: u32) {
+    if !limit_reno_sacked(t) {
+        return;
+    }
+    let packets_out = packets_out(t);
     let max = sysctl::TCP_MAX_REORDERING.load(Ordering::Relaxed);
     t.rack.reordering = packets_out.saturating_add(addend).min(max);
     t.rack.reord_seen = t.rack.reord_seen.saturating_add(1);
@@ -1775,6 +1785,46 @@ fn enter_loss(t: &mut Tcb) {
     t.loss.tlp_high_seq = None;
 }
 
+/// `tcp_simple_retransmit`: a router said that the path does not take packets as
+/// long as before, so what went out in longer ones is lost. `mss` is what a
+/// segment can carry now, options included (`tcp_sync_mss`). Whether there is
+/// something to resend.
+///
+/// This is no sign of congestion (`tcp_non_congestion_loss_retransmit`): the
+/// state is Loss, but the windows stay as they are, no undo and no F-RTO goes
+/// with it, and no timeout is counted.
+pub(crate) fn simple_retransmit(t: &mut Tcb, mss: u32) -> bool {
+    let old = t.cong.mss;
+    t.cong.shrink_mss(mss.min(old));
+    let new = t.cong.mss;
+    t.loss.prior_cwnd = rescale_window(t.loss.prior_cwnd, old, new);
+    t.loss.prior_ssthresh = rescale_window(t.loss.prior_ssthresh, old, new);
+    let mss = send_mss(t);
+    for i in 0..t.retx_queue.len() {
+        if t.retx_queue[i].seglen > mss {
+            mark_lost(t, i);
+        }
+    }
+    if !any_lost(t) {
+        return false;
+    }
+    if !t.opts.sack_active {
+        limit_reno_sacked(t);
+    }
+    if t.loss.ca_state != CaState::Loss {
+        t.loss.high_seq = t.snd_nxt;
+        t.cong.ssthresh = current_ssthresh(t);
+        t.loss.prior_ssthresh = 0;
+        t.loss.undo_marker = None;
+        t.loss.frto = false;
+        t.loss.ca_state = CaState::Loss;
+        t.cong.in_recovery = false;
+        let cycles_per_ms = ns_to_cycles(1_000_000).max(1);
+        t.cong.loss_state_entered(now_cycles(), cycles_per_ms);
+    }
+    true
+}
+
 /// `tcp_current_ssthresh`.
 fn current_ssthresh(t: &Tcb) -> u32 {
     if matches!(t.loss.ca_state, CaState::Cwr | CaState::Recovery) {
@@ -1942,6 +1992,8 @@ fn fragment(t: &mut Tcb, at: u32) {
     head.flags &= !FLAG_FIN;
     tail.seq = at;
     tail.len -= head.len;
+    head.seglen = head.seglen.min(head.len);
+    tail.seglen = tail.seglen.min(tail.len);
     t.retx_queue[i] = head;
     t.retx_queue.insert(i + 1, tail);
 }
@@ -2056,6 +2108,8 @@ pub(crate) fn note_retransmit(t: &mut Tcb, start: u32, end: u32, probe: bool) {
     fragment(t, end);
     let now = now_cycles();
     let delivered = t.loss.delivered;
+    let fin = t.fin_sent && end == t.fin_seq.wrapping_add(1);
+    let seglen = end.wrapping_sub(start).saturating_sub(u32::from(fin));
     for r in t.retx_queue.iter_mut() {
         // What the peer has is neither lost nor resent.
         if seq_lt(r.seq, end) && seq_gt(r.end_seq(), start) && !r.sacked {
@@ -2063,6 +2117,7 @@ pub(crate) fn note_retransmit(t: &mut Tcb, start: u32, end: u32, probe: bool) {
             r.sent_at_cycles = now;
             r.spread_cycles = 0;
             r.delivered = delivered;
+            r.seglen = seglen;
             if !probe {
                 // Small segments resent along with a lost one are lost ones.
                 r.lost = true;

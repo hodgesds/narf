@@ -290,6 +290,35 @@ impl CcState {
         self.mss = mss.max(536);
     }
 
+    /// The path takes segments of `mss` bytes only. Linux counts the windows
+    /// in segments and leaves them alone: "we do not increase amount of _data_
+    /// in network, but units changed and effective cwnd/ssthresh really reduced
+    /// now" (`tcp_simple_retransmit`). In bytes that is the same share of each.
+    pub fn shrink_mss(&mut self, mss: u32) {
+        let old = self.mss;
+        self.set_mss(mss);
+        let new = self.mss;
+        for bytes in [
+            &mut self.cwnd,
+            &mut self.ssthresh,
+            &mut self.w_max,
+            &mut self.bytes_acked_in_window,
+            &mut self.bbr.prior_cwnd,
+            &mut self.bbr.round_cwnd,
+        ] {
+            *bytes = rescale_window(*bytes, old, new);
+        }
+        self.cwnd = self.cwnd.max(new);
+    }
+
+    /// `icsk_ca_ops->set_state(TCP_CA_Loss)` without a reduction of the window:
+    /// CUBIC's curve starts from the window as it is (`bictcp_reset`), and BBR
+    /// looks for the full bandwidth again (`bbr_set_state`).
+    pub fn loss_state_entered(&mut self, now_cycles: u64, cycles_per_ms: u64) {
+        self.start_epoch(self.cwnd, 0, now_cycles, cycles_per_ms);
+        self.bbr.full_bw_bps = 0;
+    }
+
     /// Record a duplicate-ACK. Returns true on the *third* dup-ACK,
     /// which the caller treats as the fast-retransmit trigger.
     pub fn on_dup_ack(&mut self) -> bool {
@@ -958,6 +987,16 @@ pub fn default_cc() -> Box<dyn CongestionControl> {
 }
 
 // ── Sequence-space helpers ─────────────────────────────────────────
+
+/// `bytes` of window in segments of `old` bytes, for as many of `new` bytes. A
+/// threshold that is not set (`TCP_INFINITE_SSTHRESH`) stays so.
+pub(crate) fn rescale_window(bytes: u32, old: u32, new: u32) -> u32 {
+    if bytes == u32::MAX {
+        return bytes;
+    }
+    let scaled = u64::from(bytes) * u64::from(new) / u64::from(old.max(1));
+    scaled.min(u64::from(u32::MAX)) as u32
+}
 
 /// 32-bit sequence-space compare: `a >= b` modulo 2^32.
 #[inline]

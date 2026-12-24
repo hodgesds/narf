@@ -188,55 +188,35 @@ pub(super) const ENTRIES: &[Entry] = &[
     Entry {
         name: "console",
         file_type: FileType::Special,
-        file: || {
-            Some(Arc::new(DevConsole {
-                kind: ConsoleNodeKind::Console,
-            }))
-        },
+        file: || Some(Arc::new(DevConsole::node(ConsoleNodeKind::Console))),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "tty",
         file_type: FileType::Special,
-        file: || {
-            Some(Arc::new(DevConsole {
-                kind: ConsoleNodeKind::CurrentTty,
-            }))
-        },
+        file: || Some(Arc::new(DevConsole::node(ConsoleNodeKind::CurrentTty))),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "tty0",
         file_type: FileType::Special,
-        file: || {
-            Some(Arc::new(DevConsole {
-                kind: ConsoleNodeKind::Virtual(0),
-            }))
-        },
+        file: || Some(Arc::new(DevConsole::node(ConsoleNodeKind::Virtual(0)))),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "tty1",
         file_type: FileType::Special,
-        file: || {
-            Some(Arc::new(DevConsole {
-                kind: ConsoleNodeKind::Virtual(1),
-            }))
-        },
+        file: || Some(Arc::new(DevConsole::node(ConsoleNodeKind::Virtual(1)))),
         directory: || None,
         visible: || true,
     },
     Entry {
         name: "ttyS0",
         file_type: FileType::Special,
-        file: || {
-            Some(Arc::new(DevConsole {
-                kind: ConsoleNodeKind::Serial(0),
-            }))
-        },
+        file: || Some(Arc::new(DevConsole::node(ConsoleNodeKind::Serial(0)))),
         directory: || None,
         visible: || true,
     },

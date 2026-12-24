@@ -313,6 +313,19 @@ fn write_uint_atomic(a: &'static AtomicU32, s: &str) -> Result<(), FsError> {
     Ok(())
 }
 
+/// Smallest socket buffers, the `extra1` of `net.core.{r,w}mem_*`: Linux's
+/// `SOCK_MIN_RCVBUF` and `SOCK_MIN_SNDBUF`.
+const SOCK_MIN_RCVBUF: u32 = 2304;
+const SOCK_MIN_SNDBUF: u32 = 4608;
+
+/// [`write_uint_atomic`] for a socket buffer size of at least `least`.
+fn write_sock_buffer(a: &'static AtomicU32, s: &str, least: u32) -> Result<(), FsError> {
+    if parse_u32(s)? < least {
+        return Err(FsError::InvalidData);
+    }
+    write_uint_atomic(a, s)
+}
+
 /// A key Linux bounds to 0..=1 (`extra1 = SYSCTL_ZERO, extra2 = SYSCTL_ONE`).
 fn write_bool_atomic(a: &'static AtomicU32, s: &str) -> Result<(), FsError> {
     write_u8_minmax(a, s, 0, 1)
@@ -325,6 +338,20 @@ fn write_bool_atomic(a: &'static AtomicU32, s: &str) -> Result<(), FsError> {
 #[inline]
 pub fn optmem_max() -> usize {
     OPTMEM_MAX.load(Ordering::Relaxed) as usize
+}
+
+/// `net.core.rmem_default` in bytes: the receive buffer a new socket
+/// starts with.
+#[inline]
+pub fn rmem_default() -> usize {
+    RMEM_DEFAULT.load(Ordering::Relaxed) as usize
+}
+
+/// `net.core.wmem_default` in bytes: the send buffer a new socket starts
+/// with.
+#[inline]
+pub fn wmem_default() -> usize {
+    WMEM_DEFAULT.load(Ordering::Relaxed) as usize
 }
 
 /// True iff IP forwarding is globally enabled.
@@ -380,25 +407,25 @@ pub fn register_all() {
     register_sysctl(SysctlEntry {
         path: "net/core/rmem_default",
         read: || read_atomic(&RMEM_DEFAULT),
-        write: Some(|s| write_atomic(&RMEM_DEFAULT, s)),
+        write: Some(|s| write_sock_buffer(&RMEM_DEFAULT, s, SOCK_MIN_RCVBUF)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/core/rmem_max",
         read: || read_atomic(&RMEM_MAX),
-        write: Some(|s| write_atomic(&RMEM_MAX, s)),
+        write: Some(|s| write_sock_buffer(&RMEM_MAX, s, SOCK_MIN_RCVBUF)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/core/wmem_default",
         read: || read_atomic(&WMEM_DEFAULT),
-        write: Some(|s| write_atomic(&WMEM_DEFAULT, s)),
+        write: Some(|s| write_sock_buffer(&WMEM_DEFAULT, s, SOCK_MIN_SNDBUF)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
         path: "net/core/wmem_max",
         read: || read_atomic(&WMEM_MAX),
-        write: Some(|s| write_atomic(&WMEM_MAX, s)),
+        write: Some(|s| write_sock_buffer(&WMEM_MAX, s, SOCK_MIN_SNDBUF)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -1599,6 +1626,44 @@ fn smoke_default_and_core_sysctls_registered() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_net",
     smoke_default_and_core_sysctls_registered
+);
+
+/// `net.core.{r,w}mem_default` reach the sockets that take them, and are
+/// refused where a socket may not have so little.
+fn smoke_core_mem_defaults_reach_sockets() -> TestResult {
+    register_all();
+    for (name, value, too_small, least) in [
+        (
+            "rmem_default",
+            rmem_default as fn() -> usize,
+            b"2303\n",
+            b"2304\n",
+        ),
+        (
+            "wmem_default",
+            wmem_default as fn() -> usize,
+            b"4607\n",
+            b"4608\n",
+        ),
+    ] {
+        let Some(ProcNodeSnapshot::File(file)) = lookup_registry(&["sys", "net", "core", name])
+        else {
+            return TestResult::Fail("net.core.{r,w}mem_default not registered");
+        };
+        let before = file.read();
+        let raised = file.write(b"300000\n").is_ok() && value() == 300_000;
+        let bounded =
+            file.write(too_small).is_err() && value() == 300_000 && file.write(least).is_ok();
+        let restored = file.write(&before).is_ok();
+        if !raised || !bounded || !restored {
+            return TestResult::Fail("a socket's default buffer did not follow the sysctl");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_net",
+    smoke_core_mem_defaults_reach_sockets
 );
 
 /// `net.ipv6.conf.{all,default,<dev>}` carries the keys NetworkManager

@@ -32,8 +32,9 @@ initialization returns without reconnecting regions or replacing the EC.
 executor and state providers. Wireless drivers receive no ambient Power grant.
 
 `ec::dispatch_sci` reads real fixed-FADT status and calls the allocation-free
-`power::pci_wake::note_gpe_irq` for each observed GPE before W1C-clear/deferred
-dispatch. Ordinary EC/AML/subscriber work retains its task-context path;
+`power::pci_wake::note_gpe_irq` for each observed GPE before its deferred
+dispatch. It turns the GPE off until the task has served it, and the handler
+reports `IrqStatus::None` when no enabled event was found. Ordinary EC/AML/subscriber work retains its task-context path;
 entering a parked CPU does not depend on that task being scheduled.
 
 Platform suspend/freeze service actions schedule the corresponding async
@@ -48,7 +49,8 @@ running, `Some(Ok(()))` only after actual successful resume, or
 `Some(Err(SuspendError))` for refusal/failure. Each task owns its exact Arc,
 so a later request cannot replace the completion seen by an earlier reader.
 Failures are also logged to the platform console. Current capability and
-actual S3/s2idle support are validated before spawn; a refused request
+whether the state can be entered now (`s3_available` / `s2idle_available`:
+supported and armed) are validated before spawn; a refused request
 completes immediately with its error and queues no task. The same captured
 Invoke capability is rechecked by the coordinator across pending preparation.
 
