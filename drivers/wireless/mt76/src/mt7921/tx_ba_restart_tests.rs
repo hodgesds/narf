@@ -158,6 +158,64 @@ fn restart() -> Result<(), &'static str> {
     }
     Ok(())
 }
+/// `mt76_connac2_tx_check_aggr` and `ieee80211_start_tx_ba_session`: traffic
+/// starts a session per TID, and a request that fails is repeated.
+fn on_traffic() -> Result<(), &'static str> {
+    let mut session = joined(false)?;
+    session.station.tx_ba_on_traffic = true;
+    if session.start_ethernet(&frame(2)) != Err(Error::Busy) || !session.keys_pending() {
+        return Err("the first frame of a TID did not ask for a session");
+    }
+    run(Box::pin(session.service_keys())).map_err(|_| "session on traffic")?;
+    if !session.station.tx_ba.active_tid(2)
+        || session.station.tx_ba.active_tid(0)
+        || session.keys_pending()
+    {
+        return Err("traffic did not start the session of its own TID");
+    }
+    run(session.send_ethernet(&frame(2))).map_err(|_| "data of a started session")?;
+    if session.backend.data_aggregation.last() != Some(&true) {
+        return Err("data of a started session was not aggregated");
+    }
+    // No answer: one frame goes out, then the next one asks again. After four
+    // requests in a row the TID waits 15 seconds.
+    session.backend.tx_ba_offer = None;
+    if session.start_ethernet(&frame(4)) != Err(Error::Busy) {
+        return Err("another TID did not ask for its own session");
+    }
+    run(Box::pin(session.service_keys())).map_err(|_| "request without an answer")?;
+    if session.station.tx_ba.active_tid(4) || !matches!(session.state, State::Associated { .. }) {
+        return Err("a request without an answer started a session or ended the link");
+    }
+    run(session.send_ethernet(&frame(4))).map_err(|_| "data after a failed request")?;
+    if session.start_ethernet(&frame(4)) != Err(Error::Busy) {
+        return Err("a failed request was not repeated");
+    }
+    let now = session.backend.now_ns();
+    let agreement = session.station.tx_ba.get_mut(4).map_err(|_| "TID 4")?;
+    while agreement.may_request(now) {
+        agreement.count_request(now);
+    }
+    if agreement.may_request(now + 14_999_999_999) || !agreement.may_request(now + 15_000_000_000) {
+        return Err("the pause after a burst of requests is not 15 seconds");
+    }
+    for _ in 0..12 {
+        agreement.count_request(now);
+    }
+    if agreement.may_request(u64::MAX) {
+        return Err("requests without success never end");
+    }
+    session.station.tx_ba_wanted = None;
+    run(session.send_ethernet(&frame(4))).map_err(|_| "data without a session")?;
+    Ok(())
+}
+fn mt76_traffic_starts_an_originator_session_per_tid_and_repeats_it() -> TestResult {
+    on_traffic().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/tx_ba",
+    mt76_traffic_starts_an_originator_session_per_tid_and_repeats_it
+);
 fn mt76_midstream_restart_uses_real_native_sequence_all_tids_without_invented_packets() -> TestResult
 {
     restart().map_or_else(TestResult::Fail, |()| TestResult::Pass)
@@ -183,12 +241,18 @@ fn errors() -> Result<(), &'static str> {
         } else {
             session.backend.tx_status.push_back(txs(3, 2, 123));
         }
-        let error = if timeout {
-            Error::Timeout
-        } else {
-            Error::MalformedEvent
-        };
-        if run(Box::pin(session.service_keys())) != Err(error)
+        let result = run(Box::pin(session.service_keys()));
+        if timeout {
+            // A lost TX status costs the session, not the link (mt76
+            // `mt76_tx_status_skb_get`, `MT_TX_STATUS_SKB_TIMEOUT`).
+            if result != Ok(())
+                || !matches!(session.state, State::Associated { .. })
+                || session.station.tx_restart.is_some()
+                || session.station.tx_ba.active_tid(3)
+            {
+                return Err("a missing TXS ended the link or invented a sequence");
+            }
+        } else if result != Err(Error::MalformedEvent)
             || !matches!(session.state, State::Failed { .. })
             || session.receive_current(epoch) != Ok(false)
             || session.backend.receive_open

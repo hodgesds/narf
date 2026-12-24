@@ -117,14 +117,28 @@ impl<B: Backend> Session<B> {
         if !self.data_pending.is_empty() {
             return Ok(());
         }
-        if self.backend.now_ns().saturating_sub(since) >= 3_000_000_000 {
-            return Err(self.fail_data(Error::Timeout));
+        if self.backend.now_ns().saturating_sub(since) >= 250_000_000 {
+            // mt76 forgets a frame whose status is missing after
+            // `MT_TX_STATUS_SKB_TIMEOUT`. Without the status the sequence
+            // number is unknown, so the TID goes on without a session.
+            self.cancel_transmit_ba_restart();
+            self.station.tx_ba.get_mut(request.tid)?.give_up();
+            return Ok(());
         }
         if self.data_controls_pending() {
             return Ok(());
         }
         let observed = match self.backend.poll_transmit_sequence(request.tid) {
             Ok(value) => value,
+            Err(Error::Rejected(_)) => {
+                // The sampled frame got no ACK. Try again with a later one.
+                self.cancel_transmit_ba_restart();
+                let now = self.backend.now_ns();
+                let agreement = self.station.tx_ba.get_mut(request.tid)?;
+                agreement.count_request(now);
+                self.station.tx_ba_failed = Some(request.tid);
+                return Ok(());
+            }
             Err(error) => return Err(self.fail_data(error)),
         };
         let Some(observed) = observed else {
@@ -138,6 +152,9 @@ impl<B: Backend> Session<B> {
             .negotiate_transmit_ba_tid_at(associated, restore, request.tid, Some(next))
             .await;
         self.station.tx_restart = None;
-        result.map(|_| ())
+        if !result? {
+            self.station.tx_ba_failed = Some(request.tid);
+        }
+        Ok(())
     }
 }

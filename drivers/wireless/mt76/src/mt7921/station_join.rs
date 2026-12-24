@@ -1183,6 +1183,7 @@ impl<B: Backend> Session<B> {
                 || !station.control_pending.is_empty()
                 || station.rx_ba.pending(self.backend.now_ns())
                 || station.tx_ba.pending(self.backend.now_ns())
+                || station.tx_ba_wanted.is_some()
                 || station
                     .tx_restart
                     .is_some_and(|request| request.waiting_receipt())
@@ -1296,6 +1297,9 @@ impl<B: Backend> Session<B> {
     async fn service_keys_in(&mut self, associated: State, restore: State) -> Result<(), Error> {
         self.service_transmit_ba_restart(associated, restore)
             .await?;
+        if self.station.tx_ba_wanted.is_some() {
+            alloc::boxed::Box::pin(self.service_transmit_ba_start(associated, restore)).await?;
+        }
         self.service_control_in(associated, restore).await?;
         let State::Associated { info, peer, .. } = associated else {
             return Ok(());
@@ -2235,6 +2239,10 @@ impl<B: Backend> Session<B> {
         if self.restart_blocks(tid) {
             return Err(Error::Busy);
         }
+        if self.wants_transmit_ba(tid) {
+            self.station.tx_ba_wanted = Some(tid);
+            return Err(Error::Busy);
+        }
         // wcid->amsdu: set by the STA_REC_HW_AMSDU record of an HT peer and
         // cleared by a TX BA agreement without the A-MSDU bit.
         let amsdu = self.station.wmm.is_some()
@@ -2284,6 +2292,9 @@ impl<B: Backend> Session<B> {
         self.note_sequence_publication(tid);
         if self.station.wmm.is_some() {
             self.station.used_tids |= 1 << tid;
+        }
+        if self.station.tx_ba_failed == Some(tid) {
+            self.station.tx_ba_failed = None;
         }
         self.station.tx_ba.touch_tid(tid, self.backend.now_ns());
         Ok(())
@@ -2356,6 +2367,9 @@ impl<B: Backend> Session<B> {
         self.note_sequence_publication(tid);
         if self.station.wmm.is_some() {
             self.station.used_tids |= 1 << tid;
+        }
+        if self.station.tx_ba_failed == Some(tid) {
+            self.station.tx_ba_failed = None;
         }
         Ok(())
     }
@@ -2871,6 +2885,8 @@ impl<B: Backend> Session<B> {
         }
         self.renew_receive_epoch()?;
         self.station.used_tids = 0;
+        self.station.tx_ba_wanted = None;
+        self.station.tx_ba_failed = None;
 
         self.station.management_rate = plan.management_rate();
         // Discard idle receive preparation. Any HT activation below must be

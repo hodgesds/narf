@@ -2209,6 +2209,13 @@ struct StationLink {
     security: Option<join::StationSecurity>,
     management_rate: crate::mt7921::association::LegacyRate,
     used_tids: u8,
+    /// Start originator sessions on traffic, as
+    /// `mt76_connac2_tx_check_aggr` does.
+    tx_ba_on_traffic: bool,
+    /// The TID whose waiting frame wants a session first.
+    tx_ba_wanted: Option<u8>,
+    /// The TID whose last request failed: one frame goes out before the next.
+    tx_ba_failed: Option<u8>,
     tx_ba: tx_ba::Owner,
     tx_restart: Option<tx_ba_restart::Request>,
     peer_lost: bool,
@@ -2300,6 +2307,9 @@ impl StationLink {
             security: None,
             management_rate: crate::mt7921::association::LegacyRate::ONE_MBPS,
             used_tids: 0,
+            tx_ba_on_traffic: false,
+            tx_ba_wanted: None,
+            tx_ba_failed: None,
             tx_ba: tx_ba::Owner::default(),
             tx_restart: None,
             peer_lost: false,

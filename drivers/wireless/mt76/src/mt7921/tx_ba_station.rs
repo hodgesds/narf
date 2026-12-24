@@ -72,6 +72,8 @@ impl<B: Backend> Session<B> {
         if !started {
             return Ok(false);
         }
+        let now = self.backend.now_ns();
+        self.station.tx_ba.get_mut(tid)?.count_request(now);
         self.station
             .tx_ba
             .get_mut(tid)?
@@ -211,6 +213,55 @@ impl<B: Backend> Session<B> {
         }
         self.state = running;
         result
+    }
+    /// Whether `tid` should ask for a session before its next frame goes out
+    /// (`mt76_connac2_tx_check_aggr`).
+    pub(super) fn wants_transmit_ba(&self, tid: u8) -> bool {
+        self.station.tx_ba_on_traffic
+            && self.station.ht20_profile.is_some()
+            && self.station.wmm.is_some()
+            && self.station.tx_restart.is_none()
+            && self.station.tx_ba_failed != Some(tid)
+            && self
+                .station
+                .tx_ba
+                .get(tid)
+                .is_ok_and(|agreement| agreement.may_request(self.backend.now_ns()))
+    }
+    /// Ask for the session that a waiting frame wants. mac80211 keeps the
+    /// frames of the TID in `tid_tx->pending` until the answer or
+    /// `ADDBA_RESP_INTERVAL` (1 s); here the frame stays with its sender.
+    pub(super) async fn service_transmit_ba_start(
+        &mut self,
+        associated: State,
+        restore: State,
+    ) -> Result<(), Error> {
+        // A frame that still waits sets this again.
+        let Some(tid) = self.station.tx_ba_wanted.take() else {
+            return Ok(());
+        };
+        if associated != restore || !self.data_pending.is_empty() || self.data_controls_pending() {
+            return Ok(());
+        }
+        if self.station.used_tids & (1 << tid) == 0 {
+            // The hardware sequence of an unused TID starts at 0.
+            let active = self
+                .negotiate_transmit_ba_tid_at(associated, restore, tid, Some(0))
+                .await?;
+            if !active {
+                self.station.tx_ba_failed = Some(tid);
+            }
+            return Ok(());
+        }
+        match self.request_transmit_ba_restart_tid(tid).await {
+            Err(Error::Busy) => Ok(()),
+            // No free packet identity to sample the sequence number with.
+            Err(Error::EventOverflow) if self.state == associated => {
+                self.station.tx_ba.get_mut(tid)?.give_up();
+                Ok(())
+            }
+            other => other,
+        }
     }
     pub(super) async fn service_transmit_ba(&mut self) -> Result<(), Error> {
         self.station.tx_ba.tick(self.backend.now_ns());

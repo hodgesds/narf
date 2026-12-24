@@ -41,6 +41,10 @@ pub(super) struct Agreement {
     /// MT7925 (CONNAC3): the agreement is programmed with one UNI
     /// `STA_REC_BA` (`mt7925_mcu_uni_tx_ba`), never a WTBL TLV.
     uni: bool,
+    /// Requests since the last accepted one (`ampdu_mlme.addba_req_num`).
+    requests: u8,
+    /// Time of the last request (`ampdu_mlme.last_addba_req_time`).
+    requested_at: u64,
 }
 impl Default for Agreement {
     fn default() -> Self {
@@ -61,10 +65,35 @@ impl Default for Agreement {
             tid: 0,
             ssn: 0,
             uni: false,
+            requests: 0,
+            requested_at: 0,
         }
     }
 }
 impl Agreement {
+    /// `ieee80211_start_tx_ba_session`: more than `HT_AGG_BURST_RETRIES`
+    /// requests without success leave `HT_AGG_RETRIES_PERIOD` before the next,
+    /// and more than `HT_AGG_MAX_RETRIES` end them for this connection.
+    pub fn may_request(&self, now: u64) -> bool {
+        const MAX_RETRIES: u8 = 15;
+        const BURST_RETRIES: u8 = 3;
+        const RETRIES_PERIOD_NS: u64 = 15_000_000_000;
+        matches!(self.phase, Phase::Fresh | Phase::Fallback)
+            && !self.published
+            && !self.remote
+            && self.next_dialog <= 255
+            && self.requests <= MAX_RETRIES
+            && (self.requests <= BURST_RETRIES
+                || now.saturating_sub(self.requested_at) >= RETRIES_PERIOD_NS)
+    }
+    pub fn count_request(&mut self, now: u64) {
+        self.requests = self.requests.saturating_add(1);
+        self.requested_at = now;
+    }
+    /// No more requests on this connection.
+    pub fn give_up(&mut self) {
+        self.requests = u8::MAX;
+    }
     pub fn begin_connection(&mut self) -> bool {
         if self.published || self.remote {
             return false;
@@ -237,6 +266,7 @@ impl Agreement {
         }
         self.phase = Phase::Active;
         self.activity = now;
+        self.requests = 0;
         Ok(())
     }
     pub fn touch(&mut self, now: u64) {
@@ -400,7 +430,10 @@ impl Owner {
         if self.published() || self.remote() {
             return false;
         }
-        self.agreements.iter_mut().all(Agreement::begin_connection)
+        self.agreements.iter_mut().all(|agreement| {
+            agreement.requests = 0;
+            agreement.begin_connection()
+        })
     }
     pub fn active(&self) -> bool {
         self.active_tid(0)
