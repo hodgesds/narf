@@ -1917,6 +1917,9 @@ fn write_unit(
 // that AML's typical usage (read register N, modify, write)
 // doesn't flip the NMI-mask state. Reference: Linux
 // `arch/x86/kernel/rtc.c` and IBM PC AT spec.
+//
+// `acpi_cmos_rtc_space_handler` holds `rtc_lock` over the access; the RTC
+// driver selects registers through the same pair on other CPUs.
 
 #[cfg(target_arch = "x86_64")]
 const CMOS_INDEX_PORT: u16 = 0x70;
@@ -1925,6 +1928,7 @@ const CMOS_DATA_PORT: u16 = 0x71;
 
 #[cfg(target_arch = "x86_64")]
 fn cmos_read(offset: u64, width: usize) -> u64 {
+    let _ports = narf_arch::x86_64::rtc::RTC_LOCK.lock();
     let mut acc = 0u64;
     for i in 0..width.min(8) {
         let idx = (offset + i as u64) as u8;
@@ -1946,6 +1950,7 @@ fn cmos_read(offset: u64, width: usize) -> u64 {
 
 #[cfg(target_arch = "x86_64")]
 fn cmos_write(offset: u64, width: usize, val: u64) {
+    let _ports = narf_arch::x86_64::rtc::RTC_LOCK.lock();
     for i in 0..width.min(8) {
         let idx = (offset + i as u64) as u8;
         let b = ((val >> (i * 8)) & 0xff) as u8;
