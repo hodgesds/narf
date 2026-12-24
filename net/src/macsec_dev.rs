@@ -52,6 +52,7 @@
 //!   initial one and moved (NETDEV_UNREGISTER / NETDEV_REGISTER there).
 use super::*;
 use crate::rx_mode::{note_result, retry_busy};
+use alloc::boxed::Box;
 use core::sync::atomic::AtomicU8;
 
 /// The MACsec core's `rtnl_lock()`: the shared [`crate::rtnl`] lock, which
@@ -663,13 +664,24 @@ fn unregister_locked(dev: &Arc<MacsecDev>) {
 /// a device `iface::unregister` already took out of the registry: the
 /// lower device or this one.
 fn macsec_unlink(dev: &MacsecDev, gone: Option<&crate::iface::NetIfaceSnapshot>) {
-    let find = |ifindex: u32| {
-        gone.filter(|g| g.ifindex == ifindex)
-            .cloned()
-            .or_else(|| crate::iface::lookup_ifindex(ifindex))
-    };
-    if let (Some(real), Some(me)) = (find(dev.real_ifindex), find(dev.ifindex)) {
+    let real = snapshot_of(dev.real_ifindex, gone);
+    let me = snapshot_of(dev.ifindex, gone);
+    if let (Some(real), Some(me)) = (real, me) {
         crate::netdev_adj::netdev_upper_dev_unlink(&real, &me);
+    }
+}
+
+/// Device `ifindex` as it is, or as it was when it is `gone`. On the heap and
+/// out of line: a snapshot is large, and [`macsec_unlink`] is on the kernel's
+/// deepest call path.
+#[inline(never)]
+fn snapshot_of(
+    ifindex: u32,
+    gone: Option<&crate::iface::NetIfaceSnapshot>,
+) -> Option<Box<crate::iface::NetIfaceSnapshot>> {
+    match gone {
+        Some(gone) if gone.ifindex == ifindex => Some(Box::new(gone.clone())),
+        _ => crate::iface::lookup_ifindex(ifindex).map(Box::new),
     }
 }
 

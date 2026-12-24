@@ -1568,8 +1568,9 @@ fn judge_raw(psock: &Psock, data: Vec<u8>) -> RxOut {
 /// its item budget, or is too deep in a redirect chain, leaves the rest to
 /// the work item.
 ///
-/// This and [`deliver_redirect`] call each other, a step per psock of a
-/// redirect chain. Both are out of line, so that neither calls itself.
+/// It runs again for the next psock of a redirect chain, from
+/// [`deliver_redirect`], and for the psocks parked on this one, from
+/// [`drain_lanes`]. All three are out of line, so that none calls itself.
 #[inline(never)]
 fn drain(psock: &Arc<Psock>, depth: u32) {
     if depth > MAX_REDIRECT_DEPTH {
@@ -1601,6 +1602,7 @@ fn drain(psock: &Arc<Psock>, depth: u32) {
 }
 
 /// One drainer's work: each queue as far as it goes, until none moves.
+#[inline(never)]
 fn drain_lanes(psock: &Arc<Psock>, sock: &dyn PsockSocket, depth: u32, budget: &mut usize) {
     loop {
         let sent = drain_egress(psock, sock, depth, budget);

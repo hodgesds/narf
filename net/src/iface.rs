@@ -10,6 +10,7 @@
 //! Stage-1: single global iface keyed by name. Multi-NIC routing
 //! lands when a real consumer needs it.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -1762,10 +1763,11 @@ pub(crate) fn forget_configuration(name: &str) {
 }
 
 /// Take the device `name` off the interface list (`unlist_netdevice`) and end
-/// its native packet paths. Returns the device as it was. Like the other parts
-/// of [`unregister`], it is out of line for the depth of that function's stack.
+/// its native packet paths. Returns the device as it was, on the heap. Like the
+/// other parts of [`unregister`], it is out of line for the depth of that
+/// function's stack.
 #[inline(never)]
-fn unlist(name: &str) -> Option<NetIfaceSnapshot> {
+fn unlist(name: &str) -> Option<Box<NetIfaceSnapshot>> {
     let _capture = monitor::PUBLISH.lock();
     let mut g = IFACES.lock();
     let entries = g.as_mut()?;
@@ -1777,10 +1779,10 @@ fn unlist(name: &str) -> Option<NetIfaceSnapshot> {
     let old = entries
         .iter()
         .find(|entry| entry.name == name)
-        .map(snapshot);
+        .map(|entry| Box::new(snapshot(entry)));
     entries.retain(|entry| entry.name != name);
     drop(g);
-    if let Some(old) = old.as_ref() {
+    if let Some(old) = old.as_deref() {
         monitor::invalidate(old);
     }
     drop(_capture);
@@ -1819,6 +1821,7 @@ fn notify_unregister(dev: &NetIfaceSnapshot) {
 ///
 /// On the kernel's deepest call path: the work is in functions of its own,
 /// whose stack is given back before the next one runs.
+#[inline(never)]
 pub fn unregister(name: &str) -> bool {
     let Some(old) = unlist(name) else {
         return false;
