@@ -69,6 +69,13 @@ fn ctx_load(size: Size, off: i16) -> Vec<Insn> {
     asm(&[ldx_size(size, 0, 1, off), EXIT])
 }
 
+/// `r2 = *(size *)(r1 + off); return 1`: the access alone. `data` and
+/// `data_end` are pointers, and a program may not return one
+/// (`returning_a_pointer_from_the_program_is_rejected` in the verifier).
+fn ctx_access(size: Size, off: i16) -> Vec<Insn> {
+    asm(&[ldx_size(size, 2, 1, off), mov_imm(0, 1), EXIT])
+}
+
 /// A socket that takes everything; the map tests only need a psock.
 struct Sink;
 
@@ -129,7 +136,7 @@ fn smoke_sockmap_context_access_rules() -> TestResult {
         (Size::W, 64),
         (Size::W, 68),
     ] {
-        if msg_prog(ctx_load(size, off)).is_err() {
+        if msg_prog(ctx_access(size, off)).is_err() {
             return TestResult::Fail("an SK_MSG context load Linux admits was rejected");
         }
     }
@@ -142,7 +149,7 @@ fn smoke_sockmap_context_access_rules() -> TestResult {
         (Size::W, 72),
         (Size::Dw, 72),
     ] {
-        if msg_prog(ctx_load(size, off)).is_ok() {
+        if msg_prog(ctx_access(size, off)).is_ok() {
             return TestResult::Fail("an SK_MSG context load Linux refuses was admitted");
         }
     }
@@ -158,12 +165,12 @@ fn smoke_sockmap_context_access_rules() -> TestResult {
         (Size::H, 36),
         (Size::W, 68),
     ] {
-        if skb_prog(ctx_load(size, off)).is_err() {
+        if skb_prog(ctx_access(size, off)).is_err() {
             return TestResult::Fail("an SK_SKB context load was rejected");
         }
     }
     for (size, off) in [(Size::W, 72), (Size::W, 18), (Size::Dw, 4)] {
-        if skb_prog(ctx_load(size, off)).is_ok() {
+        if skb_prog(ctx_access(size, off)).is_ok() {
             return TestResult::Fail("an out-of-range or misaligned SK_SKB load was admitted");
         }
     }
