@@ -123,6 +123,9 @@ pub(crate) struct OpenFileDescription {
     atomic_pos: AtomicU8,
     /// Index into the bounded inode/FileOps append-lock shard table.
     append_lock_index: usize,
+    /// What [`file_caps_given`] was when the file was seen to have no
+    /// capabilities; 0 before. See [`OpenFileDescription::without_file_caps`].
+    no_file_caps: AtomicU64,
     /// Linux `file::f_owner` analogue. Ownership, configured signal and the
     /// fd reported in `siginfo_t` are properties of the open description, so
     /// dup/fork/SCM_RIGHTS aliases observe one shared value.
@@ -326,10 +329,66 @@ fn append_lock_index(ops: &Arc<dyn FileOps>) -> usize {
     key % APPEND_LOCK_SHARDS
 }
 
+const FILE_CAPS_SHARDS: usize = 64;
+/// How often a file was given `security.capability`, by inode number, so that
+/// giving it to one file has few others looked at again.
+static FILE_CAPS_GIVEN: [AtomicU64; FILE_CAPS_SHARDS] =
+    [const { AtomicU64::new(1) }; FILE_CAPS_SHARDS];
+
+fn file_caps_shard(ino: u64) -> usize {
+    ((ino ^ (ino >> 17) ^ (ino >> 9)) % FILE_CAPS_SHARDS as u64) as usize
+}
+
+/// The file with this inode number, or one that is not known, has just been
+/// given `security.capability`.
+pub(crate) fn note_file_caps_given(ino: Option<u64>) {
+    let given = match ino {
+        Some(ino) => core::slice::from_ref(&FILE_CAPS_GIVEN[file_caps_shard(ino)]),
+        None => &FILE_CAPS_GIVEN[..],
+    };
+    for count in given {
+        count.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Changes whenever `file` is given `security.capability`; never 0. It has the
+/// shard in it, as a file of an overlay gets another inode when it is copied up.
+/// `None` for a file without an inode number.
+fn file_caps_given(file: &dyn FileOps) -> Option<u64> {
+    let ino = Some(file.ino()).filter(|&ino| ino != 0)?;
+    let shard = file_caps_shard(ino);
+    let given = FILE_CAPS_GIVEN[shard].load(Ordering::Acquire);
+    Some(given.wrapping_mul(FILE_CAPS_SHARDS as u64) | shard as u64)
+}
+
 impl OpenFileDescription {
     /// What a lock on `ops`, the file that this description has open, is on.
     pub(crate) fn lock_key(&self, ops: &Arc<dyn FileOps>) -> locks::FileKey {
         locks::FileKey::of(ops, self.mount_reference().as_ref())
+    }
+
+    /// Call `drop_caps`, which takes the capabilities from `file`, the one that
+    /// is open here, and says whether it surely has none now, unless that is
+    /// known already: what Linux keeps as `S_NOSEC` in the inode, so that a write
+    /// need not look for an attribute that hardly any file has.
+    ///
+    /// LINUX-GAP: a FUSE server may give a file capabilities by itself, so
+    /// Linux has no `S_NOSEC` there and asks it at every write.
+    pub(crate) fn without_file_caps<E>(
+        &self,
+        file: &dyn FileOps,
+        drop_caps: impl FnOnce() -> Result<bool, E>,
+    ) -> Result<(), E> {
+        // Read ahead of the look, which may miss what is given after it.
+        let given = file_caps_given(file);
+        if given.is_some_and(|given| self.no_file_caps.load(Ordering::Relaxed) == given) {
+            return Ok(());
+        }
+        if drop_caps()? {
+            self.no_file_caps
+                .store(given.unwrap_or(0), Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// This description is about to ask for a lock of its own on `file`, the
@@ -976,6 +1035,7 @@ impl FdTable {
             position_lock: narf_lib::mutex::Mutex::new(()),
             atomic_pos: AtomicU8::new(0),
             append_lock_index: append_lock_index(&entry.ops),
+            no_file_caps: AtomicU64::new(0),
             fasync: IrqSafeSpinLock::new(FasyncConfig {
                 owner: FasyncOwner::None,
                 owner_type: 0,

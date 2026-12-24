@@ -544,6 +544,10 @@ impl FileOps for MemFdFile {
         })
     }
 
+    fn fallocate_modes(&self) -> u32 {
+        self.file.fallocate_modes()
+    }
+
     fn fallocate<'a>(&'a self, mode: u32, offset: u64, len: u64) -> FsFuture<'a, ()> {
         Box::pin(async move {
             const KEEP_SIZE: u32 = 0x01;

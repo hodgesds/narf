@@ -68,13 +68,9 @@ pub(super) fn write_at(
     // why a single copy the size of the request is not an option.
     const CHUNK: usize = 64 * 1024;
     let mut total = 0usize;
-    let mut offset = offset;
-    // RLIMIT_FSIZE against the EXPLICIT offset — pwrite never appends, so
-    // there is no i_size to consult.
-    swapfile_check(endpoint.ops.as_ref())?;
-    let count = fsize_check_write(task, offset, count, || {
-        endpoint.ops.stat().mode.file_type == narf_filesystem::FileType::File
-    })?;
+    let append = appends(endpoint, 0);
+    let _append_guard = lock_append(endpoint, append)?;
+    let (mut offset, count) = begin_write_at(task, endpoint, offset, count, append)?;
     while total < count {
         let want = core::cmp::min(CHUNK, count - total);
         // SAFETY: the complete source range passed validate_rw_user_range;
@@ -93,8 +89,7 @@ pub(super) fn write_at(
             endpoint.description.status_flags(),
         )
         .with_sb_flags(endpoint.description.sb_flags());
-        let outcome = match crate::killable_wait::write(&endpoint.ops, offset, &mut payload, sync)
-        {
+        let outcome = match write_step(endpoint, task, offset, &mut payload, sync) {
             Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
             Err(crate::killable_wait::Killed) => return Err(EINTR),
         };

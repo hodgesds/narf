@@ -246,16 +246,13 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
             }
         }
     };
-    let _append_guard = if endpoint.append() {
-        match poll_blocking(endpoint.description.append_lock().lock()) {
-            Some(guard) => Some(guard),
-            None => {
-                ctx.set_return(errno_ret(EIO));
-                return;
-            }
+    let append = appends(&endpoint, 0);
+    let _append_guard = match lock_append(&endpoint, append) {
+        Ok(guard) => guard,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
         }
-    } else {
-        None
     };
     // rw_verify_area(WRITE, file, &f_pos, count) runs in vfs_write before
     // the filesystem sees the write: f_pos + count past LLONG_MAX is -EINVAL.
@@ -272,17 +269,20 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
         }
     }
 
-    // `inode_permission`'s "Nobody gets write access to an immutable
-    // file", and the append-only half: the data may grow but never be
-    // rewritten, so only an O_APPEND write is allowed through.
-    if immutable_check(endpoint.ops.inode_flags(), true, endpoint.append()).is_err() {
+    // `ext4_generic_write_checks`: "if (unlikely(IS_IMMUTABLE(inode))) return
+    // -EPERM;". On tmpfs and Btrfs Linux has no such line, and a descriptor from
+    // before the flag was set goes on writing; here the flag holds on every
+    // filesystem. Append-only is for `may_open` to ask alone, so such a
+    // descriptor goes on writing.
+    if immutable_check(endpoint.ops.inode_flags(), false).is_err() {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
     // `vfs_write` -> `file_remove_privs`: a write strips the set-user-ID
     // bit (and set-group-ID, when it is a privilege rather than the
-    // mandatory-locking marker). Without this, anyone who can write a
-    // set-user-ID-root binary keeps it set-user-ID-root.
+    // mandatory-locking marker) and the file's capabilities. Without this,
+    // anyone who can write a set-user-ID-root binary keeps it
+    // set-user-ID-root.
     // The starting position is needed BEFORE `file_remove_privs`: Linux
     // reaches `generic_write_checks` (and its RLIMIT_FSIZE test) from inside
     // `generic_file_write_iter`, ahead of the `file_modified` that strips
@@ -293,7 +293,7 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
     // For an O_APPEND write the position is `i_size`, read under the append
     // lock taken above, so the limit is tested against the offset the write
     // will actually use.
-    let mut offset = if endpoint.append() {
+    let mut offset = if append {
         endpoint.ops.stat().size
     } else {
         endpoint.description.offset()
@@ -312,7 +312,10 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
         }
     };
 
-    file_remove_privs(endpoint.ops.as_ref(), task);
+    if let Err(error) = endpoint_remove_privs(&endpoint, task) {
+        ctx.set_return(errno_ret(copy_fs_errno(error)));
+        return;
+    }
 
     const CHUNK: usize = 64 * 1024;
     let mut total = 0usize;
@@ -391,7 +394,7 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
                 });
                 return;
             }
-            if endpoint.append() {
+            if append {
                 offset = endpoint.ops.stat().size;
             }
             // `generic_perform_write`: a fatal signal ends the wait; the
@@ -401,7 +404,7 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
                 endpoint.description.status_flags(),
             )
             .with_sb_flags(endpoint.description.sb_flags());
-            match crate::killable_wait::write(&endpoint.ops, offset, &mut payload, sync) {
+            match write_step(&endpoint, task, offset, &mut payload, sync) {
                 Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
                 Err(crate::killable_wait::Killed) => {
                     ctx.set_return(errno_ret(EINTR));

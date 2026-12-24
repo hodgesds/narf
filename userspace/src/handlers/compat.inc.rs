@@ -22317,6 +22317,7 @@ mod aio {
             return Ok(0);
         }
         super::transfer_iovecs_at(tid, file, &iovecs, count, offset, is_write, 0)
+            .map(|(_, moved)| moved)
     }
 
     /// `eventfd_ctx_fdget(aio_resfd)`: only an eventfd can be told of a

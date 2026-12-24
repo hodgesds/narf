@@ -3903,7 +3903,9 @@ SETLK, and SETLKW with the daemon file handle; local filesystems retain
 the kernel advisory-lock table fallback.
 
 `FileOps::fallocate`, `seek`, and `copy_file_range_to` expose native
-range operations. FUSE maps these to FALLOCATE, LSEEK (for SEEK_DATA /
+range operations. `FileOps::fallocate_modes` names the `FALLOC_FL_*` flags that
+`fallocate` knows: the syscall layer answers any other with `EOPNOTSUPP` before
+it changes anything of the file. FUSE maps these to FALLOCATE, LSEEK (for SEEK_DATA /
 SEEK_HOLE), and COPY_FILE_RANGE when both files share one connection;
 the syscall layer retains truncate/zero, generic seek, and buffered-copy
 fallbacks for filesystems that return `Unsupported`.

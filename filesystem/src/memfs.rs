@@ -2670,6 +2670,11 @@ impl FileOps for MemFile {
         })
     }
 
+    fn fallocate_modes(&self) -> u32 {
+        // KEEP_SIZE | PUNCH_HOLE
+        0x03
+    }
+
     fn fallocate<'a>(&'a self, mode: u32, offset: u64, len: u64) -> FsFuture<'a, ()> {
         Box::pin(async move {
             const KEEP_SIZE: u32 = 0x01;

@@ -122,6 +122,14 @@ pub(crate) fn fchown_fd(
         ctx.set_return(errno_ret(errno));
         return;
     }
+    let changes = requested_uid != u32::MAX || requested_gid != u32::MAX;
+    let name = crate::mqueue::fd_name(task, fd);
+    let key = name.and_then(|name| xattr_name_key(&name, Some(&ops)));
+    let old = (old_uid, old_gid);
+    if let Err(errno) = chown_kill_privs(task, &*ops, key.as_deref(), old, changes) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     let uid = if requested_uid == u32::MAX {
         old_uid
     } else {

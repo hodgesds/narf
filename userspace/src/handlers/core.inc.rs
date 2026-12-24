@@ -2441,7 +2441,8 @@ fn open_impl_reserved(
             match crate::landlock::reopen(task, &source, &*ops, landlock_open) {
                 Ok(denied) => {
                     if flags & 0o1000 != 0 {
-                        match truncate_on_open(task, &ops, source.mount_reference(), denied) {
+                        let active = source.mount_reference();
+                        match truncate_on_open(task, &ops, None, active, denied) {
                             Ok(true) => crate::mqueue::notify_modify_nameless(&*ops),
                             Ok(false) => {}
                             Err(errno) => {
@@ -3473,7 +3474,13 @@ fn open_impl_reserved(
     // backend without a size op (`Unsupported` — synthetic attribute files
     // written with `echo > …`) keeps opening as before.
     if flags & 0o1000 != 0 && !created {
-        match truncate_on_open(task, &ops, mount_active_at(task, path), landlock_denied) {
+        match truncate_on_open(
+            task,
+            &ops,
+            Some(path),
+            mount_active_at(task, path),
+            landlock_denied,
+        ) {
             Ok(true) => crate::mqueue::notify_modify_path(path),
             Ok(false) => {}
             Err(errno) => {
@@ -3724,13 +3731,15 @@ fn inode_flags_refuse_open(
             && ((want_w && flags & O_APPEND == 0) || flags & O_TRUNC != 0))
 }
 
-/// `handle_truncate` for an `O_TRUNC` open of the file `ops` on the superblock
-/// `active`, which [`crate::landlock`] denied the rights `denied` with. Returns
-/// whether there was anything to cut off. Errors are POSITIVE errnos.
+/// `handle_truncate` for an `O_TRUNC` open of the file `ops`, which is at `path`
+/// if it has a name, on the superblock `active`, and which [`crate::landlock`]
+/// denied the rights `denied` with. Returns whether the file was truncated.
+/// Errors are POSITIVE errnos.
 #[inline(never)]
 fn truncate_on_open(
     task: u64,
     ops: &Arc<dyn narf_filesystem::FileOps>,
+    path: Option<&str>,
     active: Option<Arc<narf_filesystem::SuperActive>>,
     denied: u32,
 ) -> Result<bool, i64> {
@@ -3743,20 +3752,19 @@ fn truncate_on_open(
     if denied & crate::landlock::access_fs::TRUNCATE != 0 {
         return Err(EACCES);
     }
-    if stat.size == 0 {
-        return Ok(false);
-    }
     swapfile_check(ops.as_ref())?;
+    file_remove_privs(ops.as_ref(), path, task).map_err(copy_fs_errno)?;
+    // An empty file is truncated like any other, with nothing to cut off.
+    if stat.size == 0 {
+        return Ok(true);
+    }
     // Excluded from writeback, and followed by the cache invalidation:
     // see `mapped_file::size_change_serialized`.
     let outcome =
         crate::mapped_file::size_change_serialized(ops, || poll_blocking(ops.truncate(0)));
     // `None`: killed while waiting for the file's writeback lock.
     match outcome.ok_or(EINTR)? {
-        Some(Ok(())) => {
-            file_remove_privs(ops.as_ref(), task);
-            Ok(true)
-        }
+        Some(Ok(())) => Ok(true),
         Some(Err(narf_filesystem::FsError::Unsupported)) | None => Ok(false),
         Some(Err(error)) => Err(copy_fs_errno(error)),
     }
@@ -7681,6 +7689,18 @@ fn copy_fd_to_fd(
     let use_off_ptr = explicit_in_off.is_some();
     let use_out_off_ptr = explicit_out_off.is_some();
     let same_description = Arc::ptr_eq(&input.description, &output.description);
+    let task = current_task_id();
+    // `iter_file_splice_write` ends in the file's `->write_iter`, which on ext4
+    // checks the inode's flags (see `sys_write`), and calls `file_modified` once
+    // there are bytes.
+    if !output.ops.is_stream()
+        && count != 0
+        && output.ops.inode_flags() & narf_filesystem::FS_IMMUTABLE_FL != 0
+    {
+        return Err(CopyFdError::Fs(
+            narf_filesystem::FsError::OperationNotPermitted,
+        ));
+    }
     // `sendfile`/`splice` read the source through the page cache on Linux,
     // so they see a `MAP_SHARED` store that has not been written back. The
     // pipe paths below hand out the filesystem's own pages; commit the
@@ -7776,6 +7796,7 @@ fn copy_fd_to_fd(
             } else {
                 let mut sink_off = step_out_off;
                 crate::pipe::splice_to_sink(input_ops.as_ref(), want, |bytes| {
+                    endpoint_remove_privs(output, task)?;
                     let stamp = crate::mapped_file::write_stamp_for(output_ops.as_ref());
                     // The payload mutex is sleepable. Keep the source prefix
                     // until the sink accepts it, including an asynchronous sink.
@@ -7814,6 +7835,12 @@ fn copy_fd_to_fd(
             };
             kbuf.truncate(n);
             if n == 0 {
+                break;
+            }
+            if let Err(error) = endpoint_remove_privs(output, task) {
+                if total == 0 {
+                    return Err(CopyFdError::Fs(error));
+                }
                 break;
             }
             let stamp = crate::mapped_file::write_stamp_for(output_ops.as_ref());
@@ -9820,13 +9847,12 @@ pub(crate) const CAP_LINUX_IMMUTABLE: u32 = 9;
 /// `write` selects `inode_permission`'s rule — "Nobody gets write access
 /// to an immutable file" — which holds for root as well; that is the
 /// whole point of `chattr +i`. Append-only is the weaker form: the data
-/// may grow but never be rewritten, so a non-appending write is refused
-/// while an appending one is not.
-fn immutable_check(flags: u32, write: bool, appending: bool) -> Result<(), i64> {
+/// may grow but never be rewritten.
+fn immutable_check(flags: u32, write: bool) -> Result<(), i64> {
     if flags & narf_filesystem::FS_IMMUTABLE_FL != 0 {
         return Err(-EPERM); // -EPERM
     }
-    if write && !appending && flags & narf_filesystem::FS_APPEND_FL != 0 {
+    if write && flags & narf_filesystem::FS_APPEND_FL != 0 {
         return Err(-EPERM);
     }
     Ok(())
@@ -9865,8 +9891,76 @@ fn path_inode_flags(path: &str) -> u32 {
         .unwrap_or(0)
 }
 
-/// `fs/attr.c::setattr_should_drop_suidgid`, applied by
-/// `file_remove_privs` on every write and by `do_truncate`:
+/// `security_inode_need_killpriv` and `security_inode_killpriv`: take
+/// `security.capability` from `file`, which is at `path` if it has a name.
+/// Whoever changes the file does not leave it the capabilities that somebody
+/// gave to what was in it before, whatever the caller's own are. Returns
+/// whether the file surely has none now.
+#[inline(never)]
+fn drop_file_caps(
+    file: &dyn narf_filesystem::FileOps,
+    path: Option<&str>,
+) -> Result<bool, narf_filesystem::FsError> {
+    use narf_filesystem::FsError;
+    if let Some(path) = path {
+        xattr_side_remove(path, XATTR_NAME_CAPS);
+    }
+    match poll_blocking(file.get_xattr(XATTR_NAME_CAPS)) {
+        Some(Ok(value)) if !value.is_empty() => {}
+        Some(Ok(_) | Err(FsError::Unsupported | FsError::NotFound | FsError::NoData)) => {
+            return Ok(true)
+        }
+        // `cap_inode_need_killpriv`: "return error > 0;".
+        Some(Err(_)) | None => return Ok(false),
+    }
+    match poll_blocking(file.remove_xattr(XATTR_NAME_CAPS)) {
+        Some(Ok(()) | Err(FsError::Unsupported | FsError::NotFound | FsError::NoData)) => Ok(true),
+        Some(Err(error)) => Err(error),
+        None => Err(FsError::Interrupted),
+    }
+}
+
+/// `fs/inode.c::file_remove_privs`, and what `do_truncate` asks of
+/// `notify_change` for the same reason: a regular file whose contents change
+/// loses its capabilities, and its set-user-ID and set-group-ID bits
+/// ([`kill_suidgid`]). `path` is where the file is, if it has a name.
+#[inline(never)]
+fn file_remove_privs(
+    file: &dyn narf_filesystem::FileOps,
+    path: Option<&str>,
+    task: u64,
+) -> Result<(), narf_filesystem::FsError> {
+    let mode = file.stat().mode;
+    // "!S_ISREG(inode->i_mode)" — only regular files carry these as
+    // privilege, and only they are stripped.
+    if mode.file_type != narf_filesystem::FileType::File {
+        return Ok(());
+    }
+    drop_file_caps(file, path)?;
+    kill_suidgid(file, mode.perms, task)
+}
+
+/// [`file_remove_privs`] for a write through `endpoint`.
+#[inline(never)]
+fn endpoint_remove_privs(
+    endpoint: &CopyFdEndpoint,
+    task: u64,
+) -> Result<(), narf_filesystem::FsError> {
+    let file = endpoint.ops.as_ref();
+    let mode = file.stat().mode;
+    if mode.file_type != narf_filesystem::FileType::File {
+        return Ok(());
+    }
+    endpoint.description.without_file_caps(file, || {
+        let name = endpoint.description.name();
+        let key = name.and_then(|name| xattr_name_key(&name, Some(&endpoint.ops)));
+        drop_file_caps(file, key.as_deref())
+    })?;
+    kill_suidgid(file, mode.perms, task)
+}
+
+/// `fs/attr.c::setattr_should_drop_suidgid`, and `ATTR_KILL_SUID` and
+/// `ATTR_KILL_SGID` in `notify_change`, for a regular file of mode `mode`:
 ///
 /// ```text
 /// /* suid always must be killed */
@@ -9893,34 +9987,37 @@ fn path_inode_flags(path: &str) -> u32 {
 /// working: without it, anyone who can write a set-user-ID-root binary
 /// keeps it set-user-ID-root, which turns "can modify this file" into
 /// "can become root".
-fn file_remove_privs(file: &dyn narf_filesystem::FileOps, task: u64) {
-    let stat = file.stat();
-    // "!S_ISREG(inode->i_mode)" — only regular files carry these as
-    // privilege, and only they are stripped.
-    if stat.mode.file_type != narf_filesystem::FileType::File {
-        return;
-    }
-    let mode = stat.mode.perms;
-    if mode & 0o6000 == 0 {
-        return;
-    }
-    let (uid, gid) = file.owners();
-    let mut kill = 0u16;
-    if mode & 0o4000 != 0 {
-        kill |= 0o4000;
-    }
-    if mode & 0o2000 != 0 && (mode & 0o010 != 0 || !in_group_or_capable(task, uid, gid)) {
-        kill |= 0o2000;
-    }
-    if kill == 0 {
-        return;
-    }
+fn kill_suidgid(
+    file: &dyn narf_filesystem::FileOps,
+    mode: u16,
+    task: u64,
+) -> Result<(), narf_filesystem::FsError> {
+    let kill = droppable_suidgid(file, mode, task);
     // A CAP_FSETID holder keeps the bits — that is the capability's entire
     // definition.
-    if capable_wrt_inode(task, uid, gid, CAP_FSETID) {
-        return;
+    if kill == 0 || task_capable(task, CAP_FSETID) {
+        return Ok(());
     }
-    let _ = poll_blocking(file.set_perms(mode & !kill));
+    match poll_blocking(file.set_perms(mode & !kill)) {
+        // A filesystem that cannot change a mode shows one that no write
+        // could take away.
+        Some(Ok(()) | Err(narf_filesystem::FsError::Unsupported)) => Ok(()),
+        Some(Err(error)) => Err(error),
+        None => Err(narf_filesystem::FsError::Interrupted),
+    }
+}
+
+/// Which of the set-user-ID and set-group-ID bits in `mode` a change to `file`
+/// takes away.
+fn droppable_suidgid(file: &dyn narf_filesystem::FileOps, mode: u16, task: u64) -> u16 {
+    let mut kill = mode & 0o4000;
+    if mode & 0o2000 != 0 {
+        let (uid, gid) = file.owners();
+        if mode & 0o010 != 0 || !in_group_or_capable(task, uid, gid) {
+            kill |= 0o2000;
+        }
+    }
+    kill
 }
 
 /// `fs/inode.c::in_group_or_capable` — is the caller in the file's group,
@@ -10317,12 +10414,22 @@ fn xattr_fd_key(
     ops: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
 ) -> Option<alloc::string::String> {
     let task = current_task_id();
-    match crate::mqueue::fd_name(task, fd) {
-        Some(name) if ops.is_some_and(|ops| leads_to(&name, ops, false)) => {
-            Some(alloc::string::String::from(&*name.path))
-        }
-        Some(name) if name.leads_there() => Some(alloc::format!("covered:{}", name.path)),
-        _ => fd_path_string_of(task, fd),
+    crate::mqueue::fd_name(task, fd)
+        .and_then(|name| xattr_name_key(&name, ops))
+        .or_else(|| fd_path_string_of(task, fd))
+}
+
+/// [`xattr_fd_key`] of the open file `ops`, which was opened as `name`. `None`
+/// once that name is gone.
+fn xattr_name_key(
+    name: &crate::fd::names::FileName,
+    ops: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
+) -> Option<alloc::string::String> {
+    if ops.is_some_and(|ops| leads_to(name, ops, false)) {
+        Some(alloc::string::String::from(&*name.path))
+    } else {
+        name.leads_there()
+            .then(|| alloc::format!("covered:{}", name.path))
     }
 }
 
@@ -10746,6 +10853,47 @@ fn chown_drop_sgid(task: u64, file: &dyn narf_filesystem::FileOps, (uid, gid): (
         return;
     }
     let _ = poll_blocking(file.set_perms(mode.perms & !0o2000));
+}
+
+/// What `chown_common` asks for beside the new owners of `file`, at `path`,
+/// which is no directory and belongs to `owners`:
+///
+/// ```text
+/// newattrs.ia_valid |= ATTR_KILL_SUID | ATTR_KILL_PRIV |
+///                      setattr_should_drop_sgid(idmap, inode);
+/// ```
+///
+/// Taking mode bits away is an ATTR_MODE change, so `setattr_prepare` wants the
+/// owner of the file or CAP_FOWNER for it, whatever ids were asked for. The
+/// filesystem's `set_owners` does it. The capabilities go here, ahead of the
+/// change. `changes` says whether an id was asked for: from someone who may not
+/// change the file, a chown that asks for none leaves it as it is.
+///
+/// Returns a positive errno.
+#[inline(never)]
+fn chown_kill_privs(
+    task: u64,
+    file: &dyn narf_filesystem::FileOps,
+    path: Option<&str>,
+    (uid, gid): (u32, u32),
+    changes: bool,
+) -> Result<(), i64> {
+    let mode = file.stat().mode;
+    if mode.file_type == narf_filesystem::FileType::Dir {
+        return Ok(());
+    }
+    if !setattr_forced(file) && !inode_owner_or_capable(task, uid, gid) {
+        if droppable_suidgid(file, mode.perms, task) != 0 {
+            return Err(EPERM);
+        }
+        if !changes {
+            return Ok(());
+        }
+    }
+    match drop_file_caps(file, path) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(copy_fs_errno(error)),
+    }
 }
 
 /// `fs/attr.c::notify_change` + `setattr_prepare` for a chown. `new_uid` /
@@ -11313,6 +11461,9 @@ fn xattr_set_core(
             // behind would resurrect through the read fallback the
             // moment the real value is removed.
             xattr_side_remove(&path, &name);
+            if name == XATTR_NAME_CAPS {
+                note_caps_given(target.as_ref());
+            }
             ctx.set_return(SyscallReturn::ok(0));
             return;
         }
@@ -11359,8 +11510,22 @@ fn xattr_set_core(
         ctx.set_return(SyscallReturn::ok(XE_NODATA as u64));
         return;
     }
+    if key.1 == XATTR_NAME_CAPS {
+        note_caps_given(target.as_ref());
+    }
     m.insert(key, value);
     ctx.set_return(SyscallReturn::ok(0));
+}
+
+/// `target` has just been given `security.capability`: a file whose attribute
+/// was looked for before may have it now.
+fn note_caps_given(target: Option<&XattrTarget>) {
+    match target {
+        Some(XattrTarget::File(file)) => crate::fd::note_file_caps_given(Some(file.ino())),
+        // A directory loses nothing when it is changed.
+        Some(XattrTarget::Dir(_)) => {}
+        None => crate::fd::note_file_caps_given(None),
+    }
 }
 
 /// `getxattr` / `lgetxattr` / `fgetxattr` core (name at arg1, value at
@@ -13587,8 +13752,6 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
         const RWF_DSYNC: u64 = 0x02;
         const RWF_SYNC: u64 = 0x04;
         const RWF_NOWAIT: u64 = 0x08;
-        const RWF_APPEND: u64 = 0x10;
-        const RWF_NOAPPEND: u64 = 0x20;
         const RWF_ATOMIC: u64 = 0x40;
         const RWF_DONTCACHE: u64 = 0x80;
         const RWF_NOSIGNAL: u64 = 0x100;
@@ -13626,35 +13789,30 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
                 ctx.set_return(errno_ret(EOPNOTSUPP)); // -EOPNOTSUPP
                 return;
             }
-            // LINUX-GAP, and deliberately loud. These three change where the
-            // bytes land or whether a signal is raised, and NARF cannot
-            // express any of them on this path:
-            //
-            //   RWF_APPEND   `generic_write_checks_count` does
-            //                `iocb->ki_pos = i_size_read(inode)`, so the flag
-            //                OVERRIDES the explicit offset and writes at EOF.
-            //                Accepting it and writing at `pos` anyway puts the
-            //                caller's bytes somewhere else entirely.
-            //   RWF_NOAPPEND negates the description's O_APPEND for this one
-            //                I/O; the `pos == -1` path below delegates to
-            //                writev, which honours O_APPEND and cannot be
-            //                told not to.
-            //   RWF_NOSIGNAL sets IOCB_NOSIGNAL, which is what suppresses the
-            //                `send_sig(SIGPIPE, ...)` in `pipe_write` and
-            //                `sock_sendmsg`. Ignoring it delivers a signal the
-            //                caller explicitly asked to be spared — and the
-            //                default action for SIGPIPE kills the process.
-            //
-            // Silently ignoring any of them is a data-placement or
-            // signal-delivery divergence that surfaces far from its cause.
-            // -EOPNOTSUPP is a documented answer for a file that cannot honour
-            // an RWF_ bit, and callers already branch on it.
-            if flags & (RWF_APPEND | RWF_NOAPPEND | RWF_NOSIGNAL) != 0 {
+            // LINUX-GAP, and deliberately loud. RWF_NOSIGNAL sets
+            // IOCB_NOSIGNAL, which is what suppresses the
+            // `send_sig(SIGPIPE, ...)` in `pipe_write` and `sock_sendmsg`,
+            // and NARF cannot express it on this path. Ignoring it delivers
+            // a signal the caller explicitly asked to be spared — and the
+            // default action for SIGPIPE kills the process. -EOPNOTSUPP is a
+            // documented answer for a file that cannot honour an RWF_ bit,
+            // and callers already branch on it.
+            if flags & RWF_NOSIGNAL != 0 {
                 ctx.set_return(errno_ret(EOPNOTSUPP)); // -EOPNOTSUPP
                 return;
             }
-            // What remains is honoured below: RWF_DSYNC / RWF_SYNC promise
-            // the write reaches stable storage before returning
+            // "if ((flags & RWF_NOAPPEND) && (ki->ki_flags & IOCB_APPEND)) {
+            //  if (IS_APPEND(file_inode(ki->ki_filp))) return -EPERM;"
+            if flags & RWF_NOAPPEND != 0
+                && endpoint.append()
+                && endpoint.ops.inode_flags() & narf_filesystem::FS_APPEND_FL != 0
+            {
+                ctx.set_return(errno_ret(EPERM)); // -EPERM
+                return;
+            }
+            // What remains is honoured below: RWF_APPEND and RWF_NOAPPEND
+            // decide where the write goes (`appends`), RWF_DSYNC / RWF_SYNC
+            // promise the write reaches stable storage before returning
             // (`generic_write_sync`, in `killable_wait::write`), and
             // RWF_HIPRI is a scheduling hint.
         }
@@ -13670,6 +13828,7 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
     // RWF_DONTCACHE survived the flag checks above, so the file honours it:
     // the transfer is ordinary buffered I/O followed by dropbehind.
     let dontcache = v2 && a.arg5 & 0x80 != 0;
+    let rwf = if v2 { a.arg5 } else { 0 };
     if use_current_pos {
         // Hand the whole call to readv/writev, which own the position lock,
         // the blocking/EAGAIN rules and partial-progress reporting. They
@@ -13677,11 +13836,11 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
         // the I/O and keeps one implementation of those rules.
         let before = endpoint.description.offset();
         if is_write {
-            handler_sys_writev::sys_writev(ctx);
+            handler_sys_writev::writev(ctx, rwf);
         } else {
             handler_sys_readv::sys_readv(ctx);
         }
-        // The range is where the shared position moved. For an O_APPEND
+        // The range is where the shared position moved. For an appending
         // write it can start below the bytes written; dropbehind only ever
         // drops clean, unmapped pages, so the wider range costs nothing.
         let after = endpoint.description.offset();
@@ -13691,9 +13850,9 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
         return;
     }
 
-    let rwf = if v2 { a.arg5 } else { 0 };
-    let total = match transfer_iovecs_at(task, &endpoint, &iovecs, count, pos, is_write, rwf) {
-        Ok(total) => total,
+    let moved = transfer_iovecs_at(task, &endpoint, &iovecs, count, pos, is_write, rwf);
+    let (start, total) = match moved {
+        Ok(moved) => moved,
         Err(errno) => {
             ctx.set_return(errno_ret(errno));
             return;
@@ -13702,16 +13861,99 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
     // Dropbehind is best effort: the transfer already happened and is what
     // the caller is told about.
     if dontcache && total != 0 {
-        let _ = poll_blocking(endpoint.ops.drop_behind(pos, total as u64));
+        let _ = poll_blocking(endpoint.ops.drop_behind(start, total as u64));
     }
     ctx.set_return(SyscallReturn::ok(total as u64));
+}
+
+/// [`killable_wait::write`] of one part of a write through `endpoint`, with
+/// [`file_remove_privs`] right before it. Linux has the inode locked from there
+/// to the last byte; here the file may have been given privileges while the
+/// caller waited for the bytes, or wrote the part before.
+///
+/// [`killable_wait::write`]: crate::killable_wait::write
+#[track_caller]
+fn write_step(
+    endpoint: &CopyFdEndpoint,
+    task: u64,
+    offset: u64,
+    payload: &mut alloc::vec::Vec<u8>,
+    sync: crate::killable_wait::WriteSync,
+) -> crate::killable_wait::Waited<usize> {
+    if let Err(error) = endpoint_remove_privs(endpoint, task) {
+        return Ok(Some(Err(error)));
+    }
+    crate::killable_wait::write(&endpoint.ops, offset, payload, sync)
+}
+
+/// `RWF_APPEND`: this write appends, whatever the file was opened with.
+const RWF_APPEND: u64 = 0x10;
+/// `RWF_NOAPPEND`: this write does not append, although the file was opened with
+/// O_APPEND.
+const RWF_NOAPPEND: u64 = 0x20;
+
+/// `IOCB_APPEND` for a write through `endpoint` with the `RWF_*` flags `rwf`,
+/// which `generic_write_checks` asks for. Only a regular file is written by way
+/// of that: a device has no end that a write could go to.
+fn appends(endpoint: &CopyFdEndpoint, rwf: u64) -> bool {
+    let asked = if endpoint.append() {
+        rwf & RWF_NOAPPEND == 0
+    } else {
+        rwf & RWF_APPEND != 0
+    };
+    asked && endpoint.ops.stat().mode.file_type == narf_filesystem::FileType::File
+}
+
+/// Keep other appending writes out for as long as the returned guard lives, if
+/// this one is to `append`. The errno is positive.
+fn lock_append(
+    endpoint: &CopyFdEndpoint,
+    append: bool,
+) -> Result<Option<narf_lib::mutex::MutexGuard<'static, ()>>, i64> {
+    if !append {
+        return Ok(None);
+    }
+    poll_blocking(endpoint.description.append_lock().lock())
+        .map(Some)
+        .ok_or(EIO)
+}
+
+/// What comes before the first byte of a write of `count` bytes at the caller's
+/// own position `pos`: the inode's flags, `generic_write_checks` and
+/// `file_modified`. Returns where the write goes and how long it may be.
+///
+/// ```text
+/// if (iocb->ki_flags & IOCB_APPEND)
+///         iocb->ki_pos = i_size_read(inode);
+/// ```
+///
+/// `append` is what [`appends`] said. A file opened with O_APPEND has it, so
+/// pwrite(2) appends there and its position counts for nothing. The caller holds
+/// [`lock_append`]. The errno is positive.
+#[inline(never)]
+fn begin_write_at(
+    task: u64,
+    endpoint: &CopyFdEndpoint,
+    pos: u64,
+    count: usize,
+    append: bool,
+) -> Result<(u64, usize), i64> {
+    let file = endpoint.ops.as_ref();
+    // As in `sys_write`.
+    immutable_check(file.inode_flags(), false).map_err(|errno| -errno)?;
+    let is_regular = || file.stat().mode.file_type == narf_filesystem::FileType::File;
+    let pos = if append { file.stat().size } else { pos };
+    swapfile_check(file)?;
+    let count = fsize_check_write(task, pos, count, is_regular)?;
+    endpoint_remove_privs(endpoint, task).map_err(copy_fs_errno)?;
+    Ok((pos, count))
 }
 
 /// The transfer of `vfs_readv`/`vfs_writev` at the caller's own position:
 /// `count` bytes, the length of `iovecs`, through a descriptor whose access
 /// mode and `rw_verify_area` the caller has checked. An `io_submit(2)` PREADV
-/// or PWRITEV is the same transfer, so it runs here too. The result is the
-/// bytes moved or a positive errno.
+/// or PWRITEV is the same transfer, so it runs here too. The result is where
+/// the transfer started and the bytes moved, or a positive errno.
 fn transfer_iovecs_at(
     task: u64,
     endpoint: &CopyFdEndpoint,
@@ -13720,26 +13962,28 @@ fn transfer_iovecs_at(
     pos: u64,
     is_write: bool,
     rwf: u64,
-) -> Result<usize, i64> {
+) -> Result<(u64, usize), i64> {
     // Bounded staging, as in readv/writev: `import_rw_iovecs` caps the whole
     // vector at MAX_RW_COUNT, but a SINGLE iovec may still be far larger than
     // NARF's 16-MiB copy limit, so each one is transferred a chunk at a time.
     const CHUNK: usize = 64 * 1024;
     let mut off = pos;
     let mut total = 0usize;
-    // RLIMIT_FSIZE, against the explicit offset. The limit bounds the whole
+    // RLIMIT_FSIZE, against where the write goes. The limit bounds the whole
     // transfer rather than any one iovec, so it becomes a budget on the
     // staged list below: entries past it are dropped and the one straddling
     // it is trimmed, which is how `generic_write_checks` shortening `count`
     // manifests for a vectored write.
+    let append = is_write && appends(endpoint, rwf);
+    let _append_guard = lock_append(endpoint, append)?;
     let budget = if is_write {
-        swapfile_check(endpoint.ops.as_ref())?;
-        fsize_check_write(task, off, count, || {
-            endpoint.ops.stat().mode.file_type == narf_filesystem::FileType::File
-        })?
+        let (at, budget) = begin_write_at(task, endpoint, off, count, append)?;
+        off = at;
+        budget
     } else {
         count
     };
+    let start = off;
     let mut pending: alloc::vec::Vec<ImportedRwIovec> = alloc::vec::Vec::new();
     let mut staged = 0usize;
     'stage: for iovec in iovecs {
@@ -13780,7 +14024,7 @@ fn transfer_iovecs_at(
             )
             .with_sb_flags(endpoint.description.sb_flags())
             .with_rwf(rwf);
-            match crate::killable_wait::write(&endpoint.ops, off, &mut payload, sync) {
+            match write_step(endpoint, task, off, &mut payload, sync) {
                 Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
                 Err(crate::killable_wait::Killed) => return Err(EINTR),
             }
@@ -13855,7 +14099,7 @@ fn transfer_iovecs_at(
     if is_write && total != 0 {
         crate::mqueue::notify_modify_description(&endpoint.description, &*endpoint.ops);
     }
-    Ok(total)
+    Ok((start, total))
 }
 
 // ── FB syscalls ────────────────────────────────────────────────────

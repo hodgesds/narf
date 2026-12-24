@@ -949,6 +949,10 @@ impl FileOps for IdmappedFile {
         self.inner.set_lock(owner, lock, wait)
     }
 
+    fn fallocate_modes(&self) -> u32 {
+        self.inner.fallocate_modes()
+    }
+
     fn fallocate<'a>(&'a self, mode: u32, offset: u64, len: u64) -> FsFuture<'a, ()> {
         self.inner.fallocate(mode, offset, len)
     }
