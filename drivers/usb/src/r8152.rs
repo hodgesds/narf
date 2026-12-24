@@ -7536,7 +7536,8 @@ fn probe(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<(), UsbPr
     // control transfers — spawn it (xpad precedent). The hub
     // context rides into bind so the record can participate in
     // hub idle-suspend (#1256).
-    narf_scheduler::spawn_stackful(async move {
+    let key = (device.controller_id(), device.slot_id());
+    crate::class_registry::spawn_probe(key, async move {
         use core::fmt::Write;
         if bind(device, hub_port).await.is_err() {
             let _ = writeln!(

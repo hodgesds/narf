@@ -1045,6 +1045,7 @@ pub async fn detach_slot(xhci_dev: &Xhci, slot_id: u8) {
 /// entry. The slot stays.
 pub(crate) async fn unbind_device(xhci_dev: &Xhci, slot_id: u8) {
     let controller = xhci_dev.id();
+    crate::class_registry::wait_for_probes(controller, Some(slot_id)).await;
     // 1. Class bindings.
     unbind_classes(controller, slot_id);
     hid::raw::detach(controller, slot_id);

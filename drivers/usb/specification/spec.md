@@ -881,6 +881,12 @@ also consult upstream Linux GPL sources.
   `module_usb_token(controller, slot)` (tag `0x55` in bits 63:56,
   controller in 15:8, slot in 7:0; opaque to the module). 0 claims the
   device; any negative errno tries the next entry.
+- A class driver's asynchronous bind goes through
+  `class_registry::spawn_probe`. Detach of a slot, on every path, first waits
+  in `wait_for_probes` until no bind of that slot runs, and the wholesale
+  detach until none of the controller does, as `device_lock` keeps probe and
+  disconnect of an interface apart in Linux. So a bind cannot publish an
+  interface that its detach has already passed.
 - Module datapath (`module_datapath`, the `narf_bus::module_usb::Datapath`
   backend behind the `narf_usb_*` kernel-ABI exports, installed with the
   registration host):

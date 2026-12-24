@@ -951,7 +951,8 @@ const MATCHES: &[UsbClassMatch] = &[UsbClassMatch::vid_pid(0x0B95, 0x1790)];
 fn probe(device: Arc<USBDevice>, _hub_port: Option<(u8, u8)>) -> Result<(), UsbProbeError> {
     // The registry probe is synchronous, but bind needs async
     // control transfers — spawn it (xpad precedent, same as r8152).
-    narf_scheduler::spawn_stackful(async move {
+    let key = (device.controller_id(), device.slot_id());
+    crate::class_registry::spawn_probe(key, async move {
         use core::fmt::Write;
         if bind(device).await.is_err() {
             let _ = writeln!(

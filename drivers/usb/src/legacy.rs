@@ -3472,6 +3472,7 @@ async fn detach_bound(
         }
         // Drop HID binding (keyboard drop unregisters evdev).
         b.hid = None;
+        crate::class_registry::wait_for_probes(controller.id, Some(slot)).await;
         crate::class_registry::dispatch_unbind(controller.id, slot);
         controller.remove_device(slot).await;
         log_line(format_args!(

@@ -644,6 +644,10 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                         last_epoch,
                         epoch
                     );
+                    // Binds in tasks of their own fail now that their
+                    // slots are gone; what they published until then has
+                    // to be there for the detach to find.
+                    class_registry::wait_for_probes(c.id(), None).await;
                     attach::detach_all_bindings(c.id());
                     claimed_root = 0;
                     root_fail_count = [0u8; 128];
