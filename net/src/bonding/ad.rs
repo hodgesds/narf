@@ -1385,19 +1385,25 @@ pub(super) fn adapter_speed_duplex_changed(slave: &mut Slave) {
     update_actor_keys(slave, false);
 }
 
-/// `bond_3ad_handle_link_change` for slave number `at`; `up` are the slaves
-/// whose device is up.
-pub(super) fn handle_link_change(
+/// `bond_3ad_handle_link_change` for each of `changes`: a slave's number, and
+/// whether its link is up now. `up` are the slaves whose device is up.
+pub(super) fn handle_link_changes(
     s: &mut BondState,
-    at: usize,
-    link_up: bool,
+    changes: &[(usize, bool)],
     up: &UpSet,
     actions: &mut Actions,
 ) {
-    s.slaves[at].ad.port.is_enabled = link_up;
-    update_actor_keys(&mut s.slaves[at], !link_up);
-    Machines::new(s, up, actions).agg_selection_logic();
-    actions.update_slave_arr = true;
+    if changes.is_empty() {
+        return;
+    }
+    let mut machines = Machines::new(s, up, actions);
+    for (at, link_up) in changes {
+        let slave = &mut machines.slaves[*at];
+        slave.ad.port.is_enabled = *link_up;
+        update_actor_keys(slave, !*link_up);
+        machines.agg_selection_logic();
+        machines.actions.update_slave_arr = true;
+    }
 }
 
 /// `bond_3ad_initiate_agg_selection(bond, 1)` of `bond_open`.

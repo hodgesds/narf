@@ -612,7 +612,7 @@ pub(super) fn bond_change_active_slave(bond: &Arc<BondDev>, new_active: u32) {
             }
         }
         if let (Some(at), BOND_MODE_8023AD) = (came_up, s.params.mode) {
-            ad::handle_link_change(s, at, true, &up, &mut actions);
+            ad::handle_link_changes(s, &[(at, true)], &up, &mut actions);
         }
         if s.params.is_lb() && old_active != 0 {
             s.alb.primary_is_promisc = false;

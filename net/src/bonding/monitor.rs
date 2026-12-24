@@ -315,7 +315,7 @@ fn bond_miimon_inspect(s: &mut BondState, up: &UpSet) -> bool {
 /// (`up`: the slaves whose device is up), choose another active slave where
 /// that calls for it, and set the bond's carrier. rtnl held.
 fn bond_miimon_commit(bond: &Arc<BondDev>, up: &UpSet) {
-    let devs: Vec<iface::NetIfaceSnapshot> = {
+    let mut devs: Vec<iface::NetIfaceSnapshot> = {
         let ids: Vec<u32> = {
             let s = bond.state.lock();
             s.slaves
@@ -326,6 +326,7 @@ fn bond_miimon_commit(bond: &Arc<BondDev>, up: &UpSet) {
         };
         ids.into_iter().filter_map(iface::lookup_ifindex).collect()
     };
+    devs.sort_unstable_by_key(|dev| dev.ifindex);
     let mut actions = ad::Actions::default();
     let mut lb_changes: Vec<(u32, bool)> = Vec::new();
     let (do_failover, hashes, changed) = {
@@ -333,6 +334,7 @@ fn bond_miimon_commit(bond: &Arc<BondDev>, up: &UpSet) {
         let s = &mut *guard;
         let mut do_failover = false;
         let mut changed: Vec<String> = Vec::new();
+        let mut ad_changes: Vec<(usize, bool)> = Vec::new();
         let mode = s.params.mode;
         let active_prio = s.slave(s.curr_active).map(|sl| sl.prio);
         for at in 0..s.slaves.len() {
@@ -347,7 +349,8 @@ fn bond_miimon_commit(bond: &Arc<BondDev>, up: &UpSet) {
             };
             let before = (sl.link, sl.backup);
             if new == BOND_LINK_UP {
-                let dev = devs.iter().find(|d| d.ifindex == sl.ifindex);
+                let dev = devs.binary_search_by_key(&sl.ifindex, |dev| dev.ifindex);
+                let dev = dev.ok().map(|at| &devs[at]);
                 if !update_speed_duplex(sl, dev) && s.params.needs_speed_duplex() {
                     // "failed to get link speed/duplex": a slave in use goes
                     // through the whole down path, another stays down.
@@ -399,10 +402,11 @@ fn bond_miimon_commit(bond: &Arc<BondDev>, up: &UpSet) {
                 if s.params.is_lb() {
                     lb_changes.push((sl.ifindex, link_up));
                 } else if mode == BOND_MODE_8023AD {
-                    ad::handle_link_change(s, at, link_up, up, &mut actions);
+                    ad_changes.push((at, link_up));
                 }
             }
         }
+        ad::handle_link_changes(s, &ad_changes, up, &mut actions);
         (do_failover, s.params.can_use_xmit_hash(), changed)
     };
     actions.run(bond);

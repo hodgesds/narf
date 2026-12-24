@@ -92,16 +92,28 @@ pub fn proc_dev_show(name: &str, net_admin: bool) -> String {
     };
     let carrier = bond.dev().is_some_and(|d| d.carrier);
     let _ = writeln!(out, "Ethernet Channel Bonding Driver: v{UTS_RELEASE}\n");
-    let s = bond.state.lock();
-    let ad = s.params.mode == BOND_MODE_8023AD;
-    let _ = show_master(&mut out, &s, carrier);
-    if ad {
-        let _ = show_ad_master(&mut out, name, &s, net_admin);
-    }
-    for slave in &s.slaves {
-        let _ = show_slave(&mut out, slave);
+    let (ad, slaves) = {
+        let s = bond.state.lock();
+        let ad = s.params.mode == BOND_MODE_8023AD;
+        let _ = show_master(&mut out, &s, carrier);
         if ad {
-            let _ = show_ad_slave(&mut out, &s, slave, net_admin);
+            let _ = show_ad_master(&mut out, name, &s, net_admin);
+        }
+        let slaves: Vec<u32> = s.slaves.iter().map(|sl| sl.ifindex).collect();
+        (ad, slaves)
+    };
+    // One slave at a time: the lock keeps interrupts off.
+    for ifindex in slaves {
+        let (slave, aggregator) = {
+            let s = bond.state.lock();
+            let Some(slave) = s.slave(ifindex) else {
+                continue;
+            };
+            (slave.clone(), ad::aggregator_id(&s.slaves, slave))
+        };
+        let _ = show_slave(&mut out, &slave);
+        if ad {
+            let _ = show_ad_slave(&mut out, &slave, aggregator, net_admin);
         }
     }
     out
@@ -229,14 +241,15 @@ fn show_ad_master(
     writeln!(out, "\tPartner Mac Address: {}", Mac(&info.partner_system))
 }
 
-/// The 802.3ad part of `bond_info_show_slave`.
+/// The 802.3ad part of `bond_info_show_slave`; `aggregator` is the identifier
+/// of the slave's.
 fn show_ad_slave(
     out: &mut String,
-    s: &BondState,
     slave: &Slave,
+    aggregator: Option<u16>,
     net_admin: bool,
 ) -> core::fmt::Result {
-    let Some(id) = ad::aggregator_id(&s.slaves, slave) else {
+    let Some(id) = aggregator else {
         return writeln!(out, "Aggregator ID: N/A");
     };
     let port = &slave.ad.port;
