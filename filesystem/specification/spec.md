@@ -4536,6 +4536,9 @@ The address column is masked and the reference count reports native socket
 ownership, excluding the temporary reference used for enumeration.
 `procfs::net::register_private_table` registers such a table with mode
 0600 (`/proc/net/vlan/config`).
+`procfs::net::register_named_table` registers the file of one device
+(`/proc/net/bonding/<bond>`) with the device's network namespace
+(`ProcFile::net_ns_id`); readers in another one neither list nor find it.
 All network tables registered with `procfs::net::register_table` appear under
 `/proc/net`, `/proc/<pid>/net` and the corresponding thread directories.
 `ProcFile::net_view` binds the open file to the calling thread (`None`) or
