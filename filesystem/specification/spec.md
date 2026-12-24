@@ -4410,7 +4410,11 @@ RTM, PERF_CAPABILITIES, CPUID 0x23) and the core-PMU topology
   `generic_arch_v*` fallback) and `max_precise` (0: NARF has no PEBS).
   Non-hybrid model-specific `format/` and `events/` extras, `caps/branches`
   and the PMU-root `freeze_on_smi` control are not published.
-- Non-Intel: `cpu` (`type` 4) with the architectural raw-event fields.
+- Non-Intel: `cpu` (`type` 4) as `amd_pmu_init` has it: `amd_format_attr`
+  (`event` in `config:0-7,32-35`), the aliases of the family's
+  `amd_event_map` with the 12-bit event number, `caps/max_precise` (0), and
+  `caps/branches`, the depth of the branch records, where the CPU has version 2
+  of them.
 - Every core PMU above, hybrid or not, Intel or not, has the PMU-root
   `rdpmc` control of `x86_pmu_attr_group`, mode 0600.
 

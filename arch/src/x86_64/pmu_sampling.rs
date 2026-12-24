@@ -36,6 +36,7 @@ use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use super::super::pmu_events::{PmuModel, INTEL_ARCH_EVENT_MASK, INTEL_PMC_IDX_FIXED};
 use super::super::pmu_hybrid::{CorePmu, HwEvent};
 use super::super::pmu_ibs::{self, IbsUnit};
+use super::super::pmu_lbr;
 use super::super::probe::nested_register_access;
 use super::super::tsc;
 use super::{
@@ -87,6 +88,9 @@ impl SamplePeriod {
     }
 }
 
+/// [`PeriodLimit::raw`] of a branch stack without a depth.
+const BRANCH_STACK_LIMIT: u32 = 0x100;
+
 /// The `x86_pmu.limit_period` hook of the CPU models that have one, for one
 /// event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,12 +103,15 @@ enum PeriodLimit {
     /// `bdw_limit_period` with `erratum_hsw11`: at least 128, and a multiple
     /// of 64.
     Broadwell,
+    /// `amd_pmu_limit_period` for an event with a branch stack of this depth:
+    /// so much earlier, "to get the last N taken branches".
+    BranchStack(u8),
 }
 
 impl PeriodLimit {
-    /// The hook of `model` for the event select `evtsel`. `glc_limit_period`
-    /// is for precise events only, and `amd_pmu_limit_period` for branch
-    /// stacks, which NARF's counters have neither of.
+    /// The hook of `model` for the event select `evtsel` without a branch stack.
+    /// `glc_limit_period` is for precise events only, which NARF's counters have
+    /// none of.
     fn of(model: PmuModel, evtsel: u64) -> Self {
         if model.amd || model.family != 6 {
             return Self::None;
@@ -132,7 +139,8 @@ impl PeriodLimit {
             Self::Min32 if left < 32 => 32,
             Self::Min128 | Self::Broadwell if left < 128 => 128,
             Self::Broadwell => left & !0x3f,
-            Self::None | Self::Min32 | Self::Min128 => left,
+            Self::BranchStack(depth) if left > depth as u64 => left - depth as u64,
+            Self::None | Self::Min32 | Self::Min128 | Self::BranchStack(_) => left,
         }
     }
 
@@ -141,6 +149,7 @@ impl PeriodLimit {
             1 => Self::Min32,
             2 => Self::Min128,
             3 => Self::Broadwell,
+            BRANCH_STACK_LIMIT.. => Self::BranchStack((raw - BRANCH_STACK_LIMIT) as u8),
             _ => Self::None,
         }
     }
@@ -151,6 +160,7 @@ impl PeriodLimit {
             Self::Min32 => 1,
             Self::Min128 => 2,
             Self::Broadwell => 3,
+            Self::BranchStack(depth) => BRANCH_STACK_LIMIT + depth as u32,
         }
     }
 }
@@ -598,6 +608,7 @@ fn stop_sampling(cpu: usize, slot: usize) {
         }
         SAMPLING_MASK[cpu].fetch_and(!bit, Ordering::AcqRel);
         let _ = update(&backend, &COUNTERS[cpu][slot], slot);
+        pmu_lbr::remove(cpu, slot);
     }
     STOPPED_MASK[cpu].fetch_and(!bit, Ordering::AcqRel);
 }
@@ -661,14 +672,18 @@ pub unsafe fn arm_sampling_with_reload(
     counter_off(&backend, slot);
     let sampler = &COUNTERS[cpu][slot];
     sampler.set_sample_period(state);
-    sampler.limit.store(
-        PeriodLimit::of(PmuModel::current(), select.encode()).raw(),
-        Ordering::Relaxed,
-    );
+    let limit = match counter.branches {
+        Some(_) => PeriodLimit::BranchStack(pmu_lbr::depth() as u8),
+        None => PeriodLimit::of(PmuModel::current(), select.encode()),
+    };
+    sampler.limit.store(limit.raw(), Ordering::Relaxed);
     let _ = load_next(&backend, sampler, slot);
     // A status bit left from before would interrupt as soon as the counter
     // may; one that comes from here on is this event's.
     clear_slot_overflow_status(counter, slot);
+    if let Some(filter) = &counter.branches {
+        pmu_lbr::add(cpu, slot, filter);
+    }
     SAMPLING_MASK[cpu].fetch_or(1 << slot, Ordering::AcqRel);
     let control = if let Some(n) = counter.fixed_index() {
         let control = fixed_ring_bits(counter.os, counter.usr) | INTEL_FIXED_0_ENABLE_PMI;
@@ -996,6 +1011,10 @@ pub trait PmiClient {
     /// Clear the mask bit in LVT-PC (`apic_write(APIC_LVTPC, APIC_DM_NMI)`).
     /// Called once for each interrupt.
     fn unmask(&mut self);
+    /// Overflows are due, and the counters stand still: what is to be read
+    /// before anything else runs, the branch records, is to be read now
+    /// (`amd_pmu_lbr_read` in `amd_pmu_v2_handle_irq`).
+    fn begin(&mut self);
     /// `perf_event_overflow`: the period `last_period` of the event on the
     /// counter of `slot` ended, and the next one is loaded.
     fn overflow(&mut self, slot: usize, last_period: u64);
@@ -1141,6 +1160,7 @@ fn handle_amd_status(cpu: usize, backend: &Backend, client: &mut impl PmiClient)
     if status == 0 {
         return 0;
     }
+    client.begin();
     let mut handled = 0;
     for slot in 0..usize::from(backend.counters) {
         if active_mask(cpu) & (1 << slot) != 0 && status & (1 << slot) != 0 {
@@ -1300,11 +1320,14 @@ mod tests {
             && PeriodLimit::Broadwell.apply(100) == 128
             && PeriodLimit::Broadwell.apply(200) == 192
             && PeriodLimit::None.apply(2) == 2
+            && PeriodLimit::BranchStack(16).apply(100) == 84
+            && PeriodLimit::BranchStack(16).apply(16) == 16
             && [
                 PeriodLimit::None,
                 PeriodLimit::Min32,
                 PeriodLimit::Min128,
                 PeriodLimit::Broadwell,
+                PeriodLimit::BranchStack(16),
             ]
             .into_iter()
             .all(|limit| PeriodLimit::from_raw(limit.raw()) == limit);
@@ -1371,6 +1394,7 @@ mod tests {
             width: 48,
             fw: false,
             er: None,
+            branches: None,
         };
         // SAFETY: the counter names no CPU that exists, so each call refuses
         // it before it touches a register.

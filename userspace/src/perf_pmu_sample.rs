@@ -8,12 +8,16 @@
 // fills in (struct perf_sample_data) are adapted from those files.
 
 //! What a PMU tells of a sample besides that one is due (`perf_sample_data`
-//! with its `sample_flags`): the exact instruction, its memory access, and raw
-//! registers. A field that the PMU says nothing of has the value that
+//! with its `sample_flags`): the exact instruction, its memory access, the
+//! branches taken before it, and raw registers. A field that the PMU says nothing of has the value that
 //! `perf_prepare_sample` gives it.
 
 #[cfg(target_arch = "x86_64")]
 use narf_arch::x86_64::pmu_ibs::IbsSample;
+#[cfg(target_arch = "x86_64")]
+use narf_arch::x86_64::pmu_lbr::{BranchStack, MAX_BRANCHES};
+#[cfg(not(target_arch = "x86_64"))]
+const MAX_BRANCHES: usize = 1;
 
 /// The most bytes of `PERF_SAMPLE_RAW` that a PMU has.
 #[cfg(target_arch = "x86_64")]
@@ -26,6 +30,7 @@ const MEM_NA: u64 = 1 | (1 << 5) | (1 << 19) | (1 << 24) | (1 << 26) | (0xf << 3
 
 const HAS_IP: u32 = 1 << 0;
 const HAS_MEMORY: u32 = 1 << 1;
+const HAS_BRANCHES: u32 = 1 << 2;
 
 /// A PMU's part of a sample. All-zero bytes are one that says nothing.
 #[derive(Clone, Copy, Debug)]
@@ -41,6 +46,9 @@ pub(super) struct PmuSample {
     latency: u32,
     retire_latency: u16,
     raw: [u8; RAW_BYTES],
+    branch_count: u32,
+    /// `struct perf_branch_entry`: from, to and the flags.
+    branches: [[u64; 3]; MAX_BRANCHES],
 }
 
 impl PmuSample {
@@ -54,6 +62,8 @@ impl PmuSample {
         latency: 0,
         retire_latency: 0,
         raw: [0; RAW_BYTES],
+        branch_count: 0,
+        branches: [[0; 3]; MAX_BRANCHES],
     };
 
     /// `perf_ibs_parse_ld_st_data` and `perf_sample_save_raw_data`. NMI-safe.
@@ -80,6 +90,26 @@ impl PmuSample {
         }
         sample.raw_bytes = 4 * words.len() as u32;
         sample
+    }
+
+    /// `perf_sample_save_brstack`. NMI-safe.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn of_branches(stack: &BranchStack) -> Self {
+        let mut sample = Self::NONE;
+        sample.known = HAS_BRANCHES;
+        let entries = stack.entries();
+        for (branch, entry) in sample.branches.iter_mut().zip(entries) {
+            *branch = [entry.from, entry.to, entry.flags];
+        }
+        sample.branch_count = entries.len() as u32;
+        sample
+    }
+
+    /// `PERF_SAMPLE_BRANCH_STACK`, the last branch first, if the PMU recorded
+    /// any for the sample's event or another one of the same interrupt.
+    pub(super) fn branches(&self) -> Option<&[[u64; 3]]> {
+        (self.known & HAS_BRANCHES != 0)
+            .then(|| &self.branches[..(self.branch_count as usize).min(MAX_BRANCHES)])
     }
 
     /// The sampled instruction, if the PMU knows it (`PERF_EFLAGS_EXACT`).

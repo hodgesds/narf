@@ -1940,6 +1940,7 @@ pool with the workers it drops.
 
 ```rust
 pub fn unwind::walk_kernel(ip: u64, fp: u64, visit: impl FnMut(u64) -> bool);
+pub fn unwind::read_kernel_text(address: u64, buffer: &mut [u8]) -> usize;
 ```
 
 The kernel is built with frame pointers (`-C force-frame-pointers=yes`, Linux
@@ -1950,6 +1951,10 @@ interrupted on this CPU. It takes no lock, does not allocate and cannot fault:
 it reads the stacks of `kstack::cpu_stacks()` and the current task's own, only
 upwards in each, does not return to one it left, and stops at an address that is
 not kernel text.
+
+`read_kernel_text` copies the code at an address for such a handler that has to
+look at an instruction. It says how much of it there is, 0 for any address outside
+the image's text, so the address need not be trusted.
 
 ### Live Linux user-thread policies
 

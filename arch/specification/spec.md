@@ -673,6 +673,21 @@ pub fn pmu_ibs::lvt_offset() -> Option<u8>;
 pub fn pmu_ibs::handle_interrupt(user_mode: bool, client: &mut impl pmu_ibs::IbsClient) -> u32;
 pub fn pmu::hold_slot(slot: usize) -> bool;    // stop a unit for the tick, then start_slot
 pub fn pmu_extra::probe_msr(msr: u32, mask: u64, zero: bool) -> bool;  // perf_msr_probe
+// AMD's branch records, version 2 (pmu_lbr.rs). `PmuCounter::branches` has a
+// sampling counter use them: they run from `arm_sampling` to `pause_sampling`,
+// with the filter of the counter that was armed last, and `limit_period` ends
+// the period earlier by their depth. `PmiClient::begin` is the interrupt's
+// chance to read them (`read_stack`, NMI-safe if `read` is); the switch to a task
+// clears them (`on_switch_in`). What the hardware filter does not tell apart
+// comes from the branch instruction, which `read` copies; fused instructions
+// before it are stepped over by their length (insn_len.rs).
+pub fn pmu_lbr::depth() -> usize;    // 0 without them
+pub fn pmu_lbr::BranchFilter::new(branch_sample_type: u64)
+    -> Result<pmu_lbr::BranchFilter, pmu::PmuError>;
+pub fn pmu_lbr::in_use() -> bool;
+pub fn pmu_lbr::on_switch_in();
+pub fn pmu_lbr::read_stack(read: impl FnMut(u64, &mut [u8]) -> usize) -> pmu_lbr::BranchStack;
+pub fn insn_len::Instruction::new(code: &[u8]) -> Option<insn_len::Instruction<'_>>;
 
 // x86_64 hybrid core PMUs (Linux intel/core.c). pmu_hybrid: CorePmu
 // {Cpu, Core, Atom}, Topology/topology(), ResolveError, CounterClass,

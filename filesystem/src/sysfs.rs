@@ -5458,7 +5458,7 @@ pub(crate) mod perf_x86 {
     /// What `intel_pmu_init` (and `init_intel`) read from the boot CPU.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub(crate) struct X86PmuIdent {
-        /// `X86_VENDOR_INTEL`. Other vendors keep NARF's legacy `cpu` PMU.
+        /// `X86_VENDOR_INTEL`. Other vendors have AMD's `cpu` PMU.
         pub(crate) intel: bool,
         /// `boot_cpu_data.x86` (display family).
         pub(crate) family: u16,
@@ -5475,6 +5475,8 @@ pub(crate) mod perf_x86 {
         pub(crate) perfmon_ext: Option<PerfmonExt>,
         /// The logical CPU the leaves were read on.
         pub(crate) cpu: usize,
+        /// `x86_pmu.lbr_nr` of an AMD CPU, 0 without branch records.
+        pub(crate) branches: usize,
     }
 
     /// The part of CPUID leaf 0x23 (`ARCH_PERFMON_EXT_LEAF`) that reaches
@@ -5537,6 +5539,7 @@ pub(crate) mod perf_x86 {
                 perf_capabilities,
                 perfmon_ext,
                 cpu: narf_lib::percpu::current_cpu(),
+                branches: narf_arch::x86_64::pmu_lbr::depth(),
             }
         }
 
@@ -5725,9 +5728,9 @@ pub(crate) mod perf_x86 {
         map
     }
 
-    /// `x86_event_sysfs_show` (via `intel_event_sysfs_show`).
-    fn x86_event_sysfs_show(config: u64) -> String {
-        let mut out = format!("event=0x{:02x}", config & 0xff);
+    /// `x86_event_sysfs_show`, with the event number `event` of `config`.
+    fn x86_event_sysfs_show(config: u64, event: u64) -> String {
+        let mut out = format!("event=0x{event:02x}");
         let umask = (config >> 8) & 0xff;
         let cmask = (config >> 24) & 0xff;
         if umask != 0 {
@@ -6058,7 +6061,7 @@ pub(crate) mod perf_x86 {
             devices.remove_child(name);
         }
         if !ident.intel {
-            populate_legacy_cpu(devices);
+            populate_amd_cpu(devices, ident);
             return;
         }
         if !ident.has_intel_pmu() {
@@ -6167,7 +6170,12 @@ pub(crate) mod perf_x86 {
         let events_dir = get_or_create_child(dir, "events");
         for (name, &config) in GENERIC_EVENTS.into_iter().zip(events.iter()) {
             if config != 0 {
-                add_text(&events_dir, name, x86_event_sysfs_show(config));
+                // intel_event_sysfs_show
+                add_text(
+                    &events_dir,
+                    name,
+                    x86_event_sysfs_show(config, config & 0xff),
+                );
             }
         }
         let Some(attrs) = model.hybrid.filter(|_| topo.hybrid) else {
@@ -6192,22 +6200,45 @@ pub(crate) mod perf_x86 {
         }
     }
 
-    /// The `cpu` PMU NARF publishes for a non-Intel CPU: Linux's type and
-    /// Intel's architectural raw-event fields.
-    fn populate_legacy_cpu(devices: &Arc<Kobject>) {
+    /// The `cpu` PMU of an AMD CPU: `amd_format_attr`, `amd_event_map`'s events
+    /// as `amd_event_sysfs_show` prints them, and `amd_attr_update`.
+    fn populate_amd_cpu(devices: &Arc<Kobject>, ident: &X86PmuIdent) {
+        use narf_arch::x86_64::pmu_events::{resolve_hardware_on, PmuModel};
         let cpu = get_or_create_child(devices, "cpu");
         add_text(&cpu, "type", "4\n".to_string());
         add_rdpmc(&cpu);
         let format = get_or_create_child(&cpu, "format");
         for (name, text) in [
-            ("event", "config:0-7\n"),
+            ("event", "config:0-7,32-35\n"),
             ("umask", "config:8-15\n"),
             ("edge", "config:18\n"),
-            ("any", "config:21\n"),
             ("inv", "config:23\n"),
             ("cmask", "config:24-31\n"),
         ] {
             add_text(&format, name, text.to_string());
+        }
+        let events = get_or_create_child(&cpu, "events");
+        let model = PmuModel {
+            amd: true,
+            family: ident.family as u8,
+            model: ident.model as u8,
+            version: 0,
+            events_maskl: 0,
+        };
+        for (id, name) in (0u64..).zip(GENERIC_EVENTS) {
+            if let Ok(event) = resolve_hardware_on(model, CorePmu::Cpu, id) {
+                let config = event.evtsel;
+                // AMD64_EVENTSEL_EVENT
+                let number = (config & 0xff) | ((config >> 24) & 0xf00);
+                add_text(&events, name, x86_event_sysfs_show(config, number));
+            }
+        }
+        let caps = get_or_create_child(&cpu, "caps");
+        // x86_pmu_max_precise: the CPU's own PMU has no precise events; those
+        // are ibs_op's.
+        add_text(&caps, "max_precise", "0\n".to_string());
+        if ident.branches != 0 {
+            add_text(&caps, "branches", format!("{}\n", ident.branches));
         }
     }
 }

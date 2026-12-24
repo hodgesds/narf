@@ -85,6 +85,7 @@ use super::pmu_events::{
 use super::pmu_extra::{ExtraCounter, ExtraEvent};
 use super::pmu_hybrid::{CorePmu, CounterClass, HwEvent};
 use super::pmu_ibs::IbsUnit;
+use super::pmu_lbr::BranchFilter;
 use crate::x86_64::cpuid::cpuid;
 use crate::x86_64::msr::{rdmsr, rdmsr_or_gp, wrmsr_or_gp};
 
@@ -893,6 +894,9 @@ pub struct PmuCounter {
     pub(crate) fw: bool,
     /// The shared extra register (OFFCORE_RSP, ...) this event holds.
     pub(crate) er: Option<ExtraRegIdx>,
+    /// The branches that each sample of the event is to have
+    /// (`event->hw.branch_reg`).
+    pub branches: Option<BranchFilter>,
 }
 
 impl PmuCounter {
@@ -1372,6 +1376,7 @@ pub unsafe fn alloc_counter_filtered(
         width,
         fw,
         er: None,
+        branches: None,
     })
 }
 
@@ -1517,6 +1522,7 @@ pub unsafe fn alloc_event(
         width: inv.width,
         fw: inv.full_width_write,
         er: er.map(|got| got.idx),
+        branches: None,
     })
 }
 
@@ -1539,6 +1545,7 @@ pub unsafe fn alloc_extra(event: &ExtraEvent) -> Result<PmuCounter, PmuError> {
         width: 64,
         fw: false,
         er: None,
+        branches: None,
     })
 }
 
@@ -2462,6 +2469,7 @@ pub mod tests {
             width,
             fw: false,
             er: None,
+            branches: None,
         }
     }
 

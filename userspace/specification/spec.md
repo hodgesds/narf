@@ -3755,6 +3755,18 @@ that knows the linear but not the physical address leaves `PHYS_ADDR` 0.
 A sample that `swfilt`, `ldlat` or `fetchlat` leaves out counts towards the throttle
 and not as a sample.
 
+`PERF_SAMPLE_BRANCH_STACK` needs a CPU PMU that records branches, which among the
+supported ones AMD's from Zen 4 on is (`amd/lbr.c`); any other event with it is
+`EOPNOTSUPP`. `branch_sample_type` goes through `perf_copy_attr`: an undefined bit or
+no branch kind is `EINVAL`, the event's privilege levels apply if it names none,
+and branches of the kernel need `perf_allow_kernel` (`EACCES`). Transactions, the
+call-stack mode and leaving out flags or cycles are `EOPNOTSUPP` on AMD. The
+overflow interrupt reads and filters the records before the sample is staged; the
+record has the last branch first, at most `sample_max_stack` of them, after an index
+of 0 with `PERF_SAMPLE_BRANCH_HW_INDEX`. A branch whose instruction cannot be read
+at that moment is left out, and so are those from kernel modules and compiled BPF
+programs.
+
 On x86_64 there is also `msr` (`msr.c`): `tsc`, and of `aperf`, `mperf`, `pperf`,
 `smi`, `ptsc`, `irperf` and `cpu_thermal_margin` those that the machine has. It
 does not sample and takes no `exclude_*`. The thermal margin's count is what the

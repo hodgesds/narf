@@ -24,6 +24,8 @@ use narf_lib::perf_limits::LIMITS;
 use narf_lib::sync::IrqSafeSpinLock;
 #[cfg(feature = "cgroup")]
 use narf_memory::KernelCharge;
+#[path = "perf_branches.rs"]
+mod branches;
 #[path = "perf_callchain.rs"]
 mod callchain;
 #[path = "perf_mmap.rs"]
@@ -42,6 +44,8 @@ pub(crate) mod sched;
 #[path = "perf_software_clock.rs"]
 mod software_clock;
 use callchain::{Needs, PendingContext, SampledContext};
+#[cfg(target_arch = "x86_64")]
+use narf_arch::x86_64::pmu_lbr::BranchFilter;
 #[cfg(target_arch = "x86_64")]
 use narf_linux_perf_uapi::PERF_TYPE_HW_CACHE;
 use narf_linux_perf_uapi::{
@@ -1314,6 +1318,8 @@ struct CoreEvent {
     cpus: CpuMask,
     class: narf_arch::x86_64::pmu_hybrid::CounterClass,
     hw: narf_arch::x86_64::pmu_hybrid::HwEvent,
+    /// `hw.branch_reg`.
+    branches: Option<BranchFilter>,
 }
 
 /// `x86_pmu.cntval_bits`: the width `RDPMC` returns a counter in, 0 without
@@ -1342,7 +1348,10 @@ unsafe fn alloc_core_counter(
     user_rdpmc: bool,
 ) -> Result<narf_arch::x86_64::pmu::PmuCounter, narf_arch::x86_64::pmu::PmuError> {
     // SAFETY: forwarded caller contract.
-    unsafe { narf_arch::x86_64::pmu::alloc_event(&event.hw, os, usr, user_rdpmc) }
+    let mut counter =
+        unsafe { narf_arch::x86_64::pmu::alloc_event(&event.hw, os, usr, user_rdpmc) }?;
+    counter.branches = event.branches;
+    Ok(counter)
 }
 
 /// `intel_pmu_update_rdpmc_user_disable`, decided as the counter is
@@ -1740,6 +1749,7 @@ fn smoke_perf_remote_pmu_transport() -> narf_kernel_test::TestResult {
         cpus: topo.cpus_of(pmu),
         class: hw.class,
         hw,
+        branches: None,
     };
     match remote_pmu_call(cpu, RemotePmuCommand::AllocateCore(cycles, true, true)) {
         Ok(RemotePmuReply::Counter(Ok(counter))) => {
@@ -1825,6 +1835,7 @@ fn smoke_perf_raw_count_falls_back_on_remote_timeout() -> narf_kernel_test::Test
         cpus: topo.cpus_of(pmu),
         class: hw.class,
         hw,
+        branches: None,
     };
     let counter = match remote_pmu_call(cpu, RemotePmuCommand::AllocateCore(cycles, true, true)) {
         Ok(RemotePmuReply::Counter(Ok(counter))) => counter,
@@ -1966,6 +1977,7 @@ fn smoke_perf_release_pmu_on_ignores_remote_timeout() -> narf_kernel_test::TestR
         cpus: topo.cpus_of(pmu),
         class: hw.class,
         hw,
+        branches: None,
     };
     let counter = match remote_pmu_call(cpu, RemotePmuCommand::AllocateCore(cycles, true, true)) {
         Ok(RemotePmuReply::Counter(Ok(counter))) => counter,
@@ -4578,7 +4590,8 @@ impl PerfEventFile {
                     self.attr.sample_regs_intr.count_ones()
                 } else {
                     0
-                };
+                }
+                + branches::extra_words(&self.attr, pmu);
             let (size, stack) =
                 context.user_stack_dump(&self.attr, record.len() + 8 * words as usize);
             // perf_output_sample_ustack: the static size, that many bytes,
@@ -4593,10 +4606,7 @@ impl PerfEventFile {
             }
         }
         if sample_type & PERF_SAMPLE_BRANCH_STACK != 0 {
-            // Branch stack: nr entries. Without LBR/BRBE capture
-            // the stack is empty (nr=0) rather than fabricated;
-            // caps/branches stays 0 in sysfs to match.
-            push_u64(&mut record, 0);
+            branches::append(&mut record, &self.attr, pmu);
         }
         if sample_type & PERF_SAMPLE_WEIGHT != 0 {
             push_u64(&mut record, pmu.weight(false));
@@ -6032,11 +6042,12 @@ impl Overflows {
     }
 
     /// Stage a sample of what was added.
+    #[cfg(target_arch = "aarch64")]
     fn capture(&self, cpu: usize) {
         self.capture_with(cpu, None);
     }
 
-    /// [`Self::capture`] with what the PMU told of the sample.
+    /// Stage a sample of what was added, with what the PMU told of it.
     fn capture_with(&self, cpu: usize, pmu: Option<&PmuSample>) {
         if self.counters != 0 && !capture_sample(cpu, self, None, pmu) && self.spent != 0 {
             rate::defer_budget_end(cpu, self.spent);
@@ -6211,6 +6222,8 @@ struct PmiOverflows {
     cpu: usize,
     nmi: bool,
     overflows: Overflows,
+    /// The branches up to this interrupt, if some event wants them.
+    branches: Option<PmuSample>,
     staged: bool,
 }
 
@@ -6227,13 +6240,20 @@ impl narf_arch::x86_64::pmu::PmiClient for PmiOverflows {
         }
     }
 
+    fn begin(&mut self) {
+        if narf_arch::x86_64::pmu_lbr::in_use() {
+            self.branches = Some(PmuSample::of_branches(&branches::read_stack()));
+        }
+    }
+
     fn overflow(&mut self, slot: usize, last_period: u64) {
         self.overflows.add(self.cpu, slot, last_period);
     }
 
     fn deliver(&mut self) {
         self.staged |= self.overflows.counters != 0;
-        self.overflows.capture(self.cpu);
+        self.overflows
+            .capture_with(self.cpu, self.branches.as_ref());
         self.overflows = Overflows::new();
     }
 }
@@ -6269,6 +6289,7 @@ fn serve_pmi(nmi: bool) -> ServedPmi {
         cpu,
         nmi,
         overflows: Overflows::new(),
+        branches: None,
         staged: false,
     };
     // SAFETY: the handlers for LVT-PC call this at CPL0 on the CPU that took
@@ -7330,6 +7351,7 @@ pub(crate) fn on_task_switch(task: u64, running: bool) {
     #[cfg(target_arch = "x86_64")]
     if running {
         rdpmc::switch_in();
+        narf_arch::x86_64::pmu_lbr::on_switch_in();
     }
     // Gate on the live-event REFCOUNT, not the `enabled()` bool alone: the bool
     // can desync from the count (a stall-watchdog probe caught active_events=0
@@ -8121,6 +8143,20 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
+    // perf_allow_kernel
+    let may_see_kernel = || {
+        !perf_paranoid_denied(
+            narf_filesystem::procfs::sys_kernel::perf_event_paranoid(),
+            crate::handlers::capable(CAP_PERFMON) || crate::handlers::capable(CAP_SYS_ADMIN),
+            false,
+            false,
+            false,
+        )
+    };
+    if let Err(errno) = branches::check_attr(&mut attr, may_see_kernel) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
 
     #[cfg(target_arch = "x86_64")]
     let supported_user_regs = 0x00ff_0fffu64;
@@ -8370,6 +8406,10 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     let registered_pmu = extra_event.is_some();
     #[cfg(not(target_arch = "x86_64"))]
     let registered_pmu = false;
+    if !registered_pmu && !branches::pmu_has(&attr) {
+        ctx.set_return(errno_ret(EOPNOTSUPP));
+        return;
+    }
     // The event, with what it keeps for each CPU, is charged to the opener's
     // memory cgroup for as long as it exists. That is NARF's own: Linux takes
     // an event from `perf_event_cache` with plain GFP_KERNEL, charged to no
@@ -9128,16 +9168,15 @@ fn resolve_core_event(attr: &PerfEventAttr) -> Option<Result<CoreEvent, i64>> {
         PERF_TYPE_HW_CACHE => resolve_cache(pmu, config),
         _ => resolve_raw(pmu, config, attr.bp_addr_or_config1, attr.bp_len_or_config2),
     };
-    Some(
-        resolved
-            .map(|hw| CoreEvent {
-                pmu,
-                cpus: topo.cpus_of(pmu),
-                class: hw.class,
-                hw,
-            })
-            .map_err(sched::resolve_errno),
-    )
+    Some(resolved.map_err(sched::resolve_errno).and_then(|hw| {
+        Ok(CoreEvent {
+            pmu,
+            cpus: topo.cpus_of(pmu),
+            class: hw.class,
+            hw,
+            branches: branches::filter_of(attr)?,
+        })
+    }))
 }
 
 /// `resolve_core_event` as an errno: `None` for a non-core type, `Some(0)`
@@ -9672,189 +9711,6 @@ narf_kernel_test::kernel_test_in!(
     "syscall_abi/perf",
     group_member_enabled_after_leader_needs_sched_in
 );
-
-/// perf `branch_sample_type` validation + filtering (#4100; Linux
-/// `perf_branch_sample_type` / `branch_sample_priv`, kernel/events/
-/// core.c, and PERF_SAMPLE_BRANCH_* in perf_event.h): branch stack
-/// sampling needs a branch type filter, a privilege filter, and
-/// hardware that can capture it (LBR/BRS/BRBE). Invalid combinations
-/// are `-EINVAL` at open, not silently empty branch stacks.
-pub const PERF_SAMPLE_BRANCH_USER: u64 = 1 << 0;
-pub const PERF_SAMPLE_BRANCH_KERNEL: u64 = 1 << 1;
-pub const PERF_SAMPLE_BRANCH_HV: u64 = 1 << 2;
-pub const PERF_SAMPLE_BRANCH_ANY: u64 = 1 << 3;
-pub const PERF_SAMPLE_BRANCH_ANY_CALL: u64 = 1 << 4;
-pub const PERF_SAMPLE_BRANCH_ANY_RETURN: u64 = 1 << 5;
-pub const PERF_SAMPLE_BRANCH_IND_CALL: u64 = 1 << 6;
-pub const PERF_SAMPLE_BRANCH_ABORT_TX: u64 = 1 << 7;
-pub const PERF_SAMPLE_BRANCH_IN_TX: u64 = 1 << 8;
-pub const PERF_SAMPLE_BRANCH_NO_TX: u64 = 1 << 9;
-pub const PERF_SAMPLE_BRANCH_COND: u64 = 1 << 10;
-pub const PERF_SAMPLE_BRANCH_CALL_STACK: u64 = 1 << 11;
-pub const PERF_SAMPLE_BRANCH_IND_JUMP: u64 = 1 << 12;
-pub const PERF_SAMPLE_BRANCH_CALL: u64 = 1 << 13;
-pub const PERF_SAMPLE_BRANCH_NO_FLAGS: u64 = 1 << 14;
-pub const PERF_SAMPLE_BRANCH_NO_CYCLES: u64 = 1 << 15;
-pub const PERF_SAMPLE_BRANCH_TYPE_SAVE: u64 = 1 << 16;
-pub const PERF_SAMPLE_BRANCH_HW_INDEX: u64 = 1 << 17;
-pub const PERF_SAMPLE_BRANCH_PRIV_SAVE: u64 = 1 << 18;
-pub const PERF_SAMPLE_BRANCH_COUNTERS: u64 = 1 << 19;
-
-pub const PERF_SAMPLE_BRANCH_KNOWN: u64 = (1 << 20) - 1;
-pub const PERF_SAMPLE_BRANCH_PRIV_MASK: u64 =
-    PERF_SAMPLE_BRANCH_USER | PERF_SAMPLE_BRANCH_KERNEL | PERF_SAMPLE_BRANCH_HV;
-pub const PERF_SAMPLE_BRANCH_TYPE_MASK: u64 = PERF_SAMPLE_BRANCH_ANY
-    | PERF_SAMPLE_BRANCH_ANY_CALL
-    | PERF_SAMPLE_BRANCH_ANY_RETURN
-    | PERF_SAMPLE_BRANCH_IND_CALL
-    | PERF_SAMPLE_BRANCH_COND
-    | PERF_SAMPLE_BRANCH_IND_JUMP
-    | PERF_SAMPLE_BRANCH_CALL;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BranchSampleVerdict {
-    Admit,
-    /// Unknown bits set.
-    RefuseUnknownBits(u64),
-    /// No branch type selected (Linux requires a type filter).
-    RefuseNoType,
-    /// ANY combined with a specific type is contradictory.
-    RefuseAnyWithSpecific,
-    /// Privilege filter asks for kernel/hv branches the caller may
-    /// not see (paranoid / exclude_kernel conflict).
-    RefusePrivilege,
-    /// Hardware cannot capture branch stacks: `-EOPNOTSUPP`, and
-    /// sysfs caps/branches must report 0.
-    RefuseNoHardware,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct BranchSampleFacts {
-    pub hardware_supports: bool,
-    pub exclude_kernel: bool,
-    pub exclude_hv: bool,
-    pub may_see_kernel: bool,
-}
-
-pub fn perf_branch_sample_verdict(
-    branch_sample_type: u64,
-    facts: BranchSampleFacts,
-) -> BranchSampleVerdict {
-    let unknown = branch_sample_type & !PERF_SAMPLE_BRANCH_KNOWN;
-    if unknown != 0 {
-        return BranchSampleVerdict::RefuseUnknownBits(unknown);
-    }
-    let types = branch_sample_type & PERF_SAMPLE_BRANCH_TYPE_MASK;
-    if types == 0 {
-        return BranchSampleVerdict::RefuseNoType;
-    }
-    if types & PERF_SAMPLE_BRANCH_ANY != 0 && types != PERF_SAMPLE_BRANCH_ANY {
-        return BranchSampleVerdict::RefuseAnyWithSpecific;
-    }
-    let priv_bits = branch_sample_type & PERF_SAMPLE_BRANCH_PRIV_MASK;
-    if priv_bits & PERF_SAMPLE_BRANCH_KERNEL != 0 && (facts.exclude_kernel || !facts.may_see_kernel)
-    {
-        return BranchSampleVerdict::RefusePrivilege;
-    }
-    if priv_bits & PERF_SAMPLE_BRANCH_HV != 0 && facts.exclude_hv {
-        return BranchSampleVerdict::RefusePrivilege;
-    }
-    if !facts.hardware_supports {
-        return BranchSampleVerdict::RefuseNoHardware;
-    }
-    BranchSampleVerdict::Admit
-}
-
-/// Branch entry flag bits in a PERF_SAMPLE_BRANCH_STACK record
-/// (perf_branch_entry.flags): mispredict, predicted, in_tx, abort,
-/// cycles, type, spec, new_type, priv.
-pub const PERF_BRANCH_FLAG_MISPRED: u64 = 1 << 0;
-pub const PERF_BRANCH_FLAG_PREDICTED: u64 = 1 << 1;
-pub const PERF_BRANCH_FLAG_IN_TX: u64 = 1 << 2;
-pub const PERF_BRANCH_FLAG_ABORT: u64 = 1 << 3;
-pub const PERF_BRANCH_FLAG_CYCLES: u64 = 1 << 4;
-pub const PERF_BRANCH_FLAG_TYPE_MASK: u64 = 0xF << 5;
-pub const PERF_BRANCH_FLAG_SPEC_MASK: u64 = 0x3 << 9;
-pub const PERF_BRANCH_FLAG_NEW_TYPE_MASK: u64 = 0xF << 11;
-pub const PERF_BRANCH_FLAG_PRIV_MASK: u64 = 0x3 << 15;
-
-/// Decode the branch type field (PERF_BR_* : unknown, cond, uncond,
-/// ind, call, ind_call, ret, syscall, sysret, cond_call, cond_ret).
-pub const fn perf_branch_entry_type(flags: u64) -> u64 {
-    (flags & PERF_BRANCH_FLAG_NEW_TYPE_MASK) >> 11
-}
-
-pub const fn perf_branch_entry_priv(flags: u64) -> u64 {
-    (flags & PERF_BRANCH_FLAG_PRIV_MASK) >> 15
-}
-
-#[cfg(test)]
-mod wave3_perf_branch_sample_tests {
-    use super::*;
-
-    fn facts() -> BranchSampleFacts {
-        BranchSampleFacts {
-            hardware_supports: true,
-            exclude_kernel: false,
-            exclude_hv: false,
-            may_see_kernel: true,
-        }
-    }
-
-    #[test]
-    fn valid_filters_admitted() {
-        assert_eq!(
-            perf_branch_sample_verdict(PERF_SAMPLE_BRANCH_ANY | PERF_SAMPLE_BRANCH_USER, facts()),
-            BranchSampleVerdict::Admit
-        );
-        assert_eq!(
-            perf_branch_sample_verdict(
-                PERF_SAMPLE_BRANCH_ANY_CALL | PERF_SAMPLE_BRANCH_ANY_RETURN,
-                facts()
-            ),
-            BranchSampleVerdict::Admit
-        );
-    }
-
-    #[test]
-    fn invalid_combinations_refused() {
-        assert_eq!(
-            perf_branch_sample_verdict(PERF_SAMPLE_BRANCH_USER, facts()),
-            BranchSampleVerdict::RefuseNoType
-        );
-        assert_eq!(
-            perf_branch_sample_verdict(PERF_SAMPLE_BRANCH_ANY | PERF_SAMPLE_BRANCH_COND, facts()),
-            BranchSampleVerdict::RefuseAnyWithSpecific
-        );
-        assert!(matches!(
-            perf_branch_sample_verdict(1 << 40, facts()),
-            BranchSampleVerdict::RefuseUnknownBits(_)
-        ));
-    }
-
-    #[test]
-    fn privilege_and_hardware_gates() {
-        let mut f = facts();
-        f.exclude_kernel = true;
-        assert_eq!(
-            perf_branch_sample_verdict(PERF_SAMPLE_BRANCH_ANY | PERF_SAMPLE_BRANCH_KERNEL, f),
-            BranchSampleVerdict::RefusePrivilege
-        );
-        let mut f = facts();
-        f.hardware_supports = false;
-        assert_eq!(
-            perf_branch_sample_verdict(PERF_SAMPLE_BRANCH_ANY, f),
-            BranchSampleVerdict::RefuseNoHardware
-        );
-    }
-
-    #[test]
-    fn entry_flag_decode() {
-        let flags = PERF_BRANCH_FLAG_MISPRED | (4 << 11) | (1 << 15);
-        assert_eq!(perf_branch_entry_type(flags), 4);
-        assert_eq!(perf_branch_entry_priv(flags), 1);
-    }
-}
 
 /// `perf_event_task_sched_out` counts a cgroup switch where the outgoing and
 /// the incoming task differ in cgroup, and the idle task is in the root.

@@ -2534,6 +2534,7 @@ mod perf_x86_layout {
             perf_capabilities: 0,
             perfmon_ext: None,
             cpu: 0,
+            branches: 0,
         }
     }
 
@@ -2804,8 +2805,8 @@ mod perf_x86_layout {
     kernel_test_in!("filesystem/sysfs/perf", perf_x86_non_hybrid_layout);
 
     /// No architectural perfmon (a VM hiding leaf 0xA): Linux registers no
-    /// core PMU. A non-Intel CPU keeps NARF's legacy `cpu`, without
-    /// `cpumask`. A second populate reconciles the device set.
+    /// core PMU. An AMD CPU has AMD's `cpu`, without `cpumask`. A second
+    /// populate reconciles the device set.
     fn perf_x86_no_pmu_non_intel_and_repopulate() -> TestResult {
         let plain = topology_from(&[CpuType::Unknown; 4], false);
         let no_pmu = X86PmuIdent {
@@ -2825,9 +2826,31 @@ mod perf_x86_layout {
         let devices = layout(amd, plain);
         if children(&devices) != ["cpu"]
             || names(&devices, &["cpu"]) != ["rdpmc", "type"]
-            || read(&devices, &["cpu", "format"], "event").as_deref() != Some("config:0-7\n")
+            || names(&devices, &["cpu", "format"]) != ["cmask", "edge", "event", "inv", "umask"]
+            || read(&devices, &["cpu", "format"], "event").as_deref() != Some("config:0-7,32-35\n")
+            || names(&devices, &["cpu", "caps"]) != ["max_precise"]
         {
-            return TestResult::Fail("non-Intel cpu PMU layout changed");
+            return TestResult::Fail("AMD cpu PMU layout");
+        }
+        // amd_zen2_perfmon_event_map: PMCx076, and no reference cycles.
+        if read(&devices, &["cpu", "events"], "cpu-cycles").as_deref() != Some("event=0x76\n")
+            || read(&devices, &["cpu", "events"], "cache-references").as_deref()
+                != Some("event=0x60,umask=0xff\n")
+            || read(&devices, &["cpu", "events"], "ref-cycles").is_some()
+        {
+            return TestResult::Fail("AMD cpu PMU events");
+        }
+        let zen4 = X86PmuIdent {
+            model: 0x75,
+            branches: 16,
+            ..amd
+        };
+        let devices = layout(zen4, plain);
+        if read(&devices, &["cpu", "caps"], "branches").as_deref() != Some("16\n")
+            || read(&devices, &["cpu", "events"], "ref-cycles").as_deref()
+                != Some("event=0x120,umask=0x01\n")
+        {
+            return TestResult::Fail("the AMD Zen 4 cpu PMU");
         }
         let devices = layout(i3_1220p(), i3_1220p_topology(12));
         let plain_intel = topology_from(&[CpuType::Unknown; 4], true);

@@ -77,11 +77,12 @@ Gaps:
   kernel-inclusive (> 1), CPU-wide (> 0) and `PERF_SAMPLE_RAW` (> -1)
   events for callers without `CAP_PERFMON`/`CAP_SYS_ADMIN`, and a named
   task needs ptrace access; refusals are `EACCES`.
-- Remaining gaps include `PERF_TYPE_BREAKPOINT`, branch-stack
-  (`PERF_SAMPLE_BRANCH_STACK`), `PERF_SAMPLE_REGS_INTR`,
+- Remaining gaps include `PERF_TYPE_BREAKPOINT`, branch stacks
+  (`PERF_SAMPLE_BRANCH_STACK`) on other CPUs than AMD's from Zen 4 on,
+  `PERF_SAMPLE_REGS_INTR`,
   `context_switch`/`namespaces`/`inherit_stat`/
   `exclude_idle` attr flags, kprobe/uprobe PMUs and tracefs event
-  projection for `perf trace`, uncore/IBS/PEBS precise sampling, and
+  projection for `perf trace`, uncore PMUs, PEBS, Intel PT, and
   deferred user callchains (`defer_callchain`). Kernel and user frame-pointer
   callchains and DWARF via `STACK_USER`+`REGS_USER` work.
 
