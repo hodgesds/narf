@@ -192,6 +192,11 @@ impl Device {
             core::hint::spin_loop();
         }
     }
+    fn try_lock(&self) -> bool {
+        self.busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
     fn unlock(&self) {
         self.busy.store(false, Ordering::Release);
     }
@@ -872,7 +877,16 @@ extern "C" fn on_event(cookie_value: u64) -> i32 {
     {
         return ENODEV; // Stale binding: never act on it.
     }
-    dev.lock();
+    if cookie_value & 0xff == EV_TICK {
+        // The poller may have taken the CPU from the probe while that holds the
+        // lock: waiting here would keep it from ever releasing it. The next
+        // tick is 1 ms away.
+        if !dev.try_lock() {
+            return 0;
+        }
+    } else {
+        dev.lock();
+    }
     let rc = match cookie_value & 0xff {
         EV_SETUP => {
             on_setup(dev, slot);
