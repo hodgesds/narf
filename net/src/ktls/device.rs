@@ -285,9 +285,14 @@ static TLS_DEV_NOTIFIER: nn::NotifierBlock = nn::NotifierBlock {
 
 /// `tls_device_init`: register the notifier, once at network init, before
 /// any device can advertise TLS offload. A second call changes nothing
-/// (`EEXIST`).
+/// (`EEXIST`). Linux's `tls_register` fails on any other error; NARF has no
+/// module to refuse, so it says that offload will not follow the devices.
 pub fn tls_device_init() {
-    let _ = nn::register_netdevice_notifier(&TLS_DEV_NOTIFIER);
+    match nn::register_netdevice_notifier(&TLS_DEV_NOTIFIER) {
+        Ok(()) => {}
+        Err(e) if e == narf_lib::errno::EEXIST as i32 => {}
+        Err(e) => narf_console::klog!("tls: netdevice notifier not registered: errno {}", e),
+    }
 }
 
 /// `tls_device_down`: every context bound to device `ifindex` stops
