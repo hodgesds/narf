@@ -4453,6 +4453,12 @@ the cyclic cursor. In a child pid namespace whose init has exited, allocation
 is `ENOMEM` after the per-level `EINVAL`/`EEXIST`/`EAGAIN` checks, as Linux's
 `PIDNS_ADDING` test is.
 
+Two tables map a task to its pid namespace and to the one of its future
+children (`task_active_pid_ns`, `nsproxy->pid_ns_for_children`). Each has a
+spinlock, and neither is taken with the other one held. A task that has no
+entry in the second table is looked up in the first after the second is
+unlocked. A namespace that an entry held is let go of with both unlocked.
+
 `/proc/sys/kernel/ns_last_pid` (mode 0666) reads `cursor - 1` of the caller's
 active pid namespace; a write requires `CAP_SYS_ADMIN` or
 `CAP_CHECKPOINT_RESTORE` in that namespace's owning user namespace (`EPERM`,
