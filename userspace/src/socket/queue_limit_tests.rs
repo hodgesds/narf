@@ -17,6 +17,7 @@ use core::task::Poll;
 
 use narf_filesystem::{FileOps, POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_net::netfilter::NetfilterAdminHandle;
 
 use super::netlink_queue::RunningDump;
 use super::send_room::SendRoom;
@@ -658,6 +659,14 @@ fn smoke_netlink_datagram_ends_at_a_malformed_message() -> TestResult {
     const NLM_F_CAPPED: u16 = 0x100;
     let run = |protocol| -> Result<(), &'static str> {
         let socket = SocketFile::with_protocol(AF_NETLINK, SOCK_RAW, protocol);
+        if protocol == super::NETLINK_NETFILTER {
+            // `nfnetlink_rcv` asks for CAP_NET_ADMIN before anything else.
+            let admin = NetfilterAdminHandle::for_request(socket.net_ns_id());
+            check(
+                socket.delegate_netfilter_admin(admin).is_ok(),
+                "no authority over netfilter",
+            )?;
+        }
         let message = |flags: u16, seq: u32| {
             let mut message = reply(KIND, flags);
             message[8..12].copy_from_slice(&seq.to_ne_bytes());
