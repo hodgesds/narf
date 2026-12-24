@@ -85,9 +85,8 @@ impl Entity {
     fn of(slot: &TaskSlot) -> Self {
         Self {
             task: slot.id.raw(),
-            // Pairs with the store in `UserControl::set_core_cookie`: whoever
-            // changes the cookie takes this core's lock next.
-            cookie: slot.awake.core_cookie.load(Ordering::SeqCst),
+            // `start` reads it under the core's lock.
+            cookie: 0,
             class: slot.spec.class,
             priority: slot.spec.priority,
             deadline: crate::user_policy::dl_abs_deadline(slot)
@@ -746,13 +745,17 @@ pub(crate) fn start(cpu: usize, slot: &TaskSlot, wait: bool) -> Result<(), u64> 
     let Some(table) = table() else {
         return Ok(());
     };
-    let entity = Entity::of(slot);
+    let mut entity = Entity::of(slot);
     let floors = crate::vfloors(cpu);
     let limits = Limits {
         turn: crate::tunables::base_slice_cycles() / SLICE_PARTS,
         recheck: narf_time::ns_to_cycles(RECHECK_NS),
     };
     let picked = table.with_core(cpu, |core, at| {
+        // Pairs with the store in `UserControl::set_core_cookie`: whoever
+        // changes the cookie takes this lock next, and finds the task in its
+        // seat if this load missed the change.
+        entity.cookie = slot.awake.core_cookie.load(Ordering::SeqCst);
         let now = narf_time::now_cycles();
         let decision = core.pick(at, entity, &floors, now, limits, wait);
         let state = &table.cpus[cpu];

@@ -9730,17 +9730,20 @@ pub fn poll_one_round() -> usize {
         // Inside a task's poll this is kernel work of that task, whose core it
         // is on. Otherwise the round needs the core's consent, and leaves no
         // claim if it does not get it: nobody may come back for it.
-        if core_sched::enabled()
+        // The flag is read once for both: see `run_until_empty`.
+        let awake = slot.awake.flag.load(Ordering::Acquire);
+        if awake
+            && core_sched::enabled()
             && current_task_slot().load(Ordering::Acquire) == TaskId::NONE.raw()
-            && slot.awake.flag.load(Ordering::Acquire)
         {
+            slot.settle_for_dispatch(cpu);
             if core_sched::start(cpu, &slot, false).is_err() {
                 enqueue_after_poll(cpu, slot);
                 continue;
             }
             seated = true;
         }
-        if !slot.awake.flag.swap(false, Ordering::Acquire) {
+        if !awake || !slot.awake.flag.swap(false, Ordering::Acquire) {
             enqueue_after_poll(cpu, slot);
             continue;
         }
@@ -10467,7 +10470,12 @@ pub fn run_until_empty() {
             // Core scheduling (Linux `pick_next_task`): the siblings may run a
             // task only together with others of its cookie. One relaxed load
             // while no task has a cookie.
-            if core_sched::enabled() && slot.awake.flag.load(Ordering::Acquire) {
+            // The flag is read once for all of this: a slot that a wake reaches
+            // after the core was not asked waits for the next round.
+            let awake = slot.awake.flag.load(Ordering::Acquire);
+            if awake && core_sched::enabled() {
+                // The task competes with the runtime it would be dispatched with.
+                slot.settle_for_dispatch(cpu);
                 if let Err(cookie) = core_sched::start(cpu, &slot, true) {
                     matching = core_refused(cpu, slot, cookie);
                     if matching.is_none() {
@@ -10480,7 +10488,7 @@ pub fn run_until_empty() {
 
             // Skip if no waker has fired since the last poll. The slot
             // stays in the queue, waiting for an external signal.
-            if !slot.awake.flag.swap(false, Ordering::Acquire) {
+            if !awake || !slot.awake.flag.swap(false, Ordering::Acquire) {
                 enqueue_after_poll(cpu, slot);
                 continue;
             }
