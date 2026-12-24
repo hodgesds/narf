@@ -1645,7 +1645,10 @@ pub struct TaskSpec {
   and without a ranking the choice is unchanged (the nearest halted CPU
   above the victim). On CPUs of unequal capacity one that is not smaller than
   the victim comes first, and a smaller one is asked when no such CPU is idle:
-  queued work never waits for a big CPU while another one idles.
+  queued work never waits for a big CPU while another one idles. Deadline tasks
+  are the exception: a thief leaves one that gets more done on the victim, even
+  when the victim runs another deadline task. Linux would then take a smaller
+  CPU that is free (`find_later_rq`).
 - **A task running alone is moved when a better core is idle** (active
   balance; Linux `need_active_balance` → `active_load_balance_cpu_stop`). A
   running task is in no queue, so no idle CPU can pull it. Its own CPU's tick

@@ -3093,6 +3093,52 @@ kernel_test_in!(
     smoke_scheduler_timer_wake_of_a_deadline_task_leaves_a_small_cpu
 );
 
+/// An idle CPU does not take a deadline task from a CPU that is bigger for it,
+/// neither one that is staged there nor one in its ready queue. An equal CPU
+/// does.
+fn smoke_scheduler_small_cpu_does_not_steal_a_deadline_task() -> TestResult {
+    reset_probes();
+    if crate::topology::current().asym_capacity() {
+        return TestResult::Skip("the CPUs are of unequal capacity as they are");
+    }
+    let Some(stuck) = StuckCpu::claim() else {
+        return TestResult::Skip("every CPU index has been online");
+    };
+    let me = narf_lib::percpu::current_cpu();
+    crate::spawn_with_spec(Probe { slot: 0, parks: 0 }, any_cpu_preferring(me));
+    let Some(mut slot) = crate::READY[me].lock().as_mut().and_then(|q| q.pop_front()) else {
+        stuck.release();
+        return TestResult::Fail("spawned probe not found on this CPU");
+    };
+    slot.spec.class = crate::SchedClass::Deadline;
+    slot.awake.dl_capacity.store(1024, Ordering::Release);
+    resize(&[(me, 512)]);
+    crate::enqueue_on(stuck.0, slot, TaskEnqueueReason::Requeued);
+    let staged = staged_enqueues(stuck.0) == 1;
+    let took_staged = pull(stuck.0, me);
+    crate::drain_wake_list(stuck.0);
+    let took_queued = pull(stuck.0, me);
+    resize(&[(me, 1024)]);
+    let took_as_equal = pull(stuck.0, me);
+    crate::poll_one_round();
+    let ran = polls(0);
+    stuck.release();
+    if !staged {
+        return TestResult::Fail("cross-CPU enqueue was not staged on the wake inbox");
+    }
+    if took_staged || took_queued {
+        return TestResult::Fail("a deadline task was stolen by a CPU that is too small for it");
+    }
+    if !took_as_equal || ran != 1 {
+        return TestResult::Fail("a deadline task was not stolen by a CPU that is big enough");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/capacity",
+    smoke_scheduler_small_cpu_does_not_steal_a_deadline_task
+);
+
 /// Which CPUs a synchronous wake brings its wakee to (Linux
 /// `select_task_rq_fair` and `wake_affine_idle` with `WF_SYNC`): this one while
 /// the waker is all it runs, unless it is isolated, or the wakee's CPU is, or

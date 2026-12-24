@@ -12113,20 +12113,28 @@ fn try_steal_from(victim: usize, cpu: usize, strategy: &dyn crate::steal::StealS
     try_steal_counted(victim, cpu, strategy).is_some()
 }
 
-/// Which tasks a steal/pull may take. `Any` is the idle thief's search.
+/// Which tasks a steal/pull may take. `Any` is the idle thief's search. It
+/// leaves a deadline task to a victim that is bigger for it than the thief.
 /// `RealtimePull` is a busy-but-weaker CPU pulling only an RT task that
 /// would preempt its current task (Linux `pull_rt_task`): taking a fair
 /// task there would just move queueing from one busy CPU to another.
 #[derive(Copy, Clone)]
 enum StealMode {
-    Any,
+    Any { victim: usize, thief: usize },
     RealtimePull(CurrentPriority),
 }
 
 impl StealMode {
     fn admits(self, slot: &TaskSlot) -> bool {
         match self {
-            StealMode::Any => true,
+            StealMode::Any { victim, thief } => {
+                slot.spec.class != SchedClass::Deadline
+                    || !topology::current().bigger_for_deadline_task(
+                        victim,
+                        thief,
+                        slot.awake.dl_capacity.load(Ordering::Acquire),
+                    )
+            }
             StealMode::RealtimePull(current) => {
                 slot.spec.class == SchedClass::Realtime
                     && priority_outranks(SchedClass::Realtime, slot.spec.priority, current)
@@ -12217,7 +12225,8 @@ fn try_steal_counted(
     cpu: usize,
     strategy: &dyn crate::steal::StealStrategy,
 ) -> Option<usize> {
-    try_steal_counted_mode(victim, cpu, strategy, StealMode::Any)
+    let mode = StealMode::Any { victim, thief: cpu };
+    try_steal_counted_mode(victim, cpu, strategy, mode)
 }
 
 fn try_steal_counted_mode(
