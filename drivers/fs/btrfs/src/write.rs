@@ -2731,10 +2731,10 @@ async fn flush_batch_closed<B: BlockDevice + 'static>(
 /// of their extents recorded. Until the commit publishes (the synchronous
 /// step in `commit_txn` that advances the in-memory superblock generation to
 /// the batch's), nothing it did is visible beyond fresh, unreferenced block
-/// writes and extra pins, so the untouched batch is put back and the next
-/// flush commits it again (allocating, and writing, the same blocks). After
-/// the publish there is nothing to undo here; the staged superblock has its
-/// own guard (`write_staged_super`). If the batch cannot be put back, the
+/// writes, so the untouched batch is put back and the next flush commits it
+/// again (allocating, and writing, the same blocks). After the publish there
+/// is nothing to undo here; the staged superblock has its own guard
+/// (`write_staged_super`). If the batch cannot be put back, the
 /// operations are lost as in a failed commit: the transaction is aborted
 /// and the roots put back.
 struct UnfinishedCommit<'a, B: BlockDevice + 'static> {
@@ -7098,18 +7098,6 @@ async fn commit_txn_inner<B: BlockDevice + 'static>(
     ))
     .await?;
 
-    // Pin everything this transaction freed BEFORE its replacement nodes go
-    // out. `pin_down_extent` does the same: a freed block stays unavailable
-    // until a superblock that no longer references it is durable, so a crash
-    // between here and the superblock write cannot find the committed tree
-    // pointing at reused space.
-    for &(addr, _) in &freed_meta {
-        vol.pin_extent(gen, addr, nodesize);
-    }
-    for &(bytenr, len) in &data_changes.released {
-        vol.pin_extent(gen, bytenr, len);
-    }
-
     // ── Freeze: every new node, stamped (extent-tree path-COW nodes here) ──
     let mut nodes: Vec<(u64, Vec<u8>)> = Vec::new();
     nodes.extend(fs_nodes);
@@ -7140,6 +7128,12 @@ async fn commit_txn_inner<B: BlockDevice + 'static>(
     // Dropped again if the commit fails before it publishes.
     let mut dirty = DirtyNodes::hold(vol, &nodes);
 
+    // Stand in for the superblock read below failing: the commit fails with
+    // its trees frozen and nothing published.
+    #[cfg(feature = "kernel-test")]
+    if vol.take_fail_before_publish() {
+        return Err(FsError::Io(narf_block::BlockError::IOError));
+    }
     let mut raw = vol.read_raw_superblock().await?;
     let old_gen = le64(&raw, 72)?;
     // Superblock `bytes_used` is the sum of every block group's `used`. The
@@ -7211,6 +7205,24 @@ async fn commit_txn_inner<B: BlockDevice + 'static>(
     })
     .await?;
     dirty.published();
+    // Pin everything this transaction freed (Linux `pin_down_extent`): a
+    // freed block stays unavailable until a superblock that no longer
+    // references it is durable, so a crash before that cannot find the
+    // committed tree pointing at reused space. This is soon enough: until the
+    // roots and the free-space view below are published, everything an
+    // allocator is built from still has these ranges in use.
+    //
+    // Not earlier: a commit that fails before it publishes frees nothing, and
+    // the filesystem can go on after it, when only the caller lost something
+    // (`FlushOrigin`; a subvolume delete). Pins it left behind would be
+    // released by the next commit's superblock and TRIMmed while the trees
+    // still use them.
+    for &(addr, _) in &freed_meta {
+        vol.pin_extent(gen, addr, nodesize);
+    }
+    for &(bytenr, len) in &data_changes.released {
+        vol.pin_extent(gen, bytenr, len);
+    }
     vol.set_bytes_used_summed(true);
 
     if let Some(f) = alloc.floor() {

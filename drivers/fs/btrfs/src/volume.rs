@@ -1888,8 +1888,16 @@ pub struct VolCore<B: BlockDevice> {
     /// Test-only: that crash happened; nothing more reaches the superblock.
     #[cfg(feature = "kernel-test")]
     crashed: core::sync::atomic::AtomicBool,
-    /// Extents freed by the in-flight transaction, withheld from allocation
-    /// until a superblock that no longer references them is durable.
+    /// Test-only: fail the next commit once its trees are frozen, before it
+    /// publishes them.
+    #[cfg(feature = "kernel-test")]
+    fail_before_publish: core::sync::atomic::AtomicBool,
+    /// Extents freed by published commits, withheld from allocation until a
+    /// superblock that no longer references them is durable. Until its commit
+    /// publishes, a freed extent needs no pin: the committed trees still
+    /// record it as used. Two kinds of range that no committed tree names are
+    /// pinned while the transaction runs: tree-log blocks, and an extent born
+    /// and dropped in one batch that a log may name.
     ///
     /// This is Linux's `trans->transaction->pinned_extents`. Freeing a block
     /// mid-transaction does NOT return it to the allocator
@@ -4403,6 +4411,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             crash_before_super: core::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "kernel-test")]
             crashed: core::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "kernel-test")]
+            fail_before_publish: core::sync::atomic::AtomicBool::new(false),
             pinned: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             data_inflight: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             reader_roots: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -5846,6 +5856,22 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             .store(true, core::sync::atomic::Ordering::Release);
     }
 
+    /// Test-only: make the next commit fail with an I/O error after freezing
+    /// its trees and before publishing them. The machine goes on, unlike
+    /// after [`Self::arm_crash_before_super`].
+    #[cfg(feature = "kernel-test")]
+    pub(crate) fn arm_fail_before_publish(&self) {
+        self.fail_before_publish
+            .store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Consume the armed failure, if any.
+    #[cfg(feature = "kernel-test")]
+    pub(crate) fn take_fail_before_publish(&self) -> bool {
+        self.fail_before_publish
+            .swap(false, core::sync::atomic::Ordering::AcqRel)
+    }
+
     /// Consume the armed crash, if any.
     #[cfg(feature = "kernel-test")]
     pub(crate) fn take_crash_before_super(&self) -> bool {
@@ -5862,6 +5888,12 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// Withhold `[start, start + len)`, freed by the transaction of
     /// generation `gen`, from allocation until a superblock of `gen` or later
     /// is durable ([`Self::unpin_through`]).
+    ///
+    /// Only for a range no tree will name once that superblock is durable:
+    /// the release may TRIM it. A commit therefore pins what it freed as it
+    /// publishes, not before. One that fails earlier leaves its generation
+    /// number to the next commit, whose superblock would release the range
+    /// with the committed trees still using it.
     pub(crate) fn pin_extent(&self, gen: u64, start: u64, len: u64) {
         if len != 0 {
             self.pinned.lock().push((gen, start, len));
