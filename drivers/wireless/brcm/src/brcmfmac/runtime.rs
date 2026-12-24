@@ -173,7 +173,7 @@ struct Resources<M: Memory> {
     ring_update: M,
     data: Option<Data<M>>,
 }
-const RX_BYTES: usize = 2048;
+const RX_BYTES: usize = super::vif_demux::RX_FRAME_MAX;
 const RX_POOL: usize = 32;
 const TX_PENDING: usize = 64;
 /// Linux v7.2 `msgbuf.c::brcmf_proto_msgbuf_attach` caps the firmware
@@ -1087,7 +1087,7 @@ impl<B: Bus> Runtime<B> {
         if self.down {
             return Err(Error::Busy);
         }
-        if source == [0; 6] || source[0] & 1 != 0 || destination == [0; 6] || priority > 7 {
+        if source == [0; 6] || source[0] & 1 != 0 || priority > 7 {
             return Err(Error::Protocol);
         }
         let Some(data) = self.resources.as_ref().unwrap().data.as_ref() else {
@@ -1346,8 +1346,7 @@ impl<B: Bus> Runtime<B> {
         if self.down {
             return Err(Error::Busy);
         }
-        if !(15..=1514).contains(&frame.len()) || u16::from_be_bytes([frame[12], frame[13]]) < 0x600
-        {
+        if !(14..=super::vif_demux::TX_FRAME_MAX).contains(&frame.len()) {
             return Err(Error::Bounds);
         }
         let data = self
@@ -1379,9 +1378,11 @@ impl<B: Bus> Runtime<B> {
         };
         let flow_ifidx = flow.ifidx;
         let id = self.next_id()?;
-        let mut memory = allocate(&mut self.bus, frame.len() - 14)?;
+        // A header without a payload still posts a mapped body address.
+        let extent = (frame.len() - 14).max(1);
+        let mut memory = allocate(&mut self.bus, extent)?;
         memory.write(0, &frame[14..])?;
-        memory.to_device(0, frame.len() - 14);
+        memory.to_device(0, extent);
         let descriptor = msgbuf::TxPost {
             hdr: CommonHdr {
                 msgtype: 0xf,
@@ -1491,18 +1492,14 @@ impl<B: Bus> Runtime<B> {
         if raw && (data.monitor.is_none() || complete.hdr.ifidx != 0) {
             return Err(Error::Protocol);
         }
-        let admitted_length = if raw {
-            (2..=RX_BYTES).contains(&length)
-        } else {
-            (14..=1514).contains(&length)
-        };
         if offset.checked_add(length).is_none_or(|end| end > RX_BYTES) {
             return Err(Error::Bounds);
         }
-        if !admitted_length {
+        let header = if raw { 2 } else { 14 };
+        if length < header {
             // The descriptor stays inside its buffer: how long a packet is
-            // was its sender's choice. The packet is dropped, the buffer
-            // goes back to the firmware and the device stays up.
+            // was its sender's choice. One without a whole header is dropped,
+            // the buffer goes back to the firmware and the device stays up.
             slot.posted = false;
             data.dropped += 1;
             return Ok(());
@@ -1528,14 +1525,10 @@ impl<B: Bus> Runtime<B> {
             return Ok(());
         }
         // The Ethernet header is packet content too, never a statement about
-        // the device: Linux hands every type and length to `eth_type_trans`.
-        // This shell carries Ethernet II, so an 802.3 length frame (bridge
-        // spanning tree, LLC) and a frame without a unicast source are
-        // dropped like any other packet nobody here takes.
-        if u16::from_be_bytes([frame[12], frame[13]]) < 0x600
-            || frame[6..12] == [0; 6]
-            || frame[6] & 1 != 0
-        {
+        // the device: as Linux `brcmf_netif_rx`, every type, length and
+        // source goes up, also an 802.3 length frame (bridge spanning tree,
+        // LLC) and a full-size packet with its VLAN tag.
+        if super::vif_demux::is_iapp(&frame) {
             data.dropped += 1;
             return Ok(());
         }

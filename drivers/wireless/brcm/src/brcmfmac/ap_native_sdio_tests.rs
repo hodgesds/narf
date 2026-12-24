@@ -1051,6 +1051,81 @@ kernel_test_in!(
     smoke_cyw_ap_ordinary_native_rx_final_ring_and_stack_boundaries
 );
 
+/// An AP carries any packet of a joined station both ways, as Linux does: an
+/// 802.3 length frame, a full MTU behind one VLAN tag, and the longest frame,
+/// which takes a fourth F2 block; also a packet for another address. The
+/// firmware's own 802.11f notice stays out.
+fn any_packet() -> Result<(), &'static str> {
+    let b = SdioBound::new()?;
+    b.start(false)?;
+    b.peer(false)?;
+    let longest = crate::brcmfmac::vif_demux::TX_FRAME_MAX;
+    for (kind, length, extent) in [
+        ([0, 0x26], 60, 512),
+        ([0x81, 0], 1518, 1536),
+        ([0x81, 0], longest, 2048),
+    ] {
+        let mut received = uplink();
+        received[12..14].copy_from_slice(&kind);
+        received.resize(length, 0x5a);
+        b.bus.change(|p| p.downlink.push_back(received.clone()));
+        ready(b.device.ap_worker())?;
+        b.device.ap_drain();
+        if !b.ring(&received) {
+            return Err("SDIO AP dropped a joined station's packet for its content");
+        }
+        let mut sent = ethernet();
+        sent[12..14].copy_from_slice(&kind);
+        sent.resize(length, 0x5a);
+        b.device
+            .enqueue(&sent)
+            .map_err(|()| "SDIO AP refused to send a packet for its content")?;
+        for _ in 0..8 {
+            b.device.ap_drain();
+        }
+        if !b.bus.change(|p| p.packets.contains(&sent))
+            || b.bus
+                .physical_packets()
+                .iter()
+                .rev()
+                .find(|p| p[5] == 2)
+                .map(Vec::len)
+                != Some(extent)
+        {
+            return Err("SDIO AP did not send the packet in one whole-block COMMAND");
+        }
+    }
+    let mut other = uplink();
+    other[..6].copy_from_slice(&[2, 9, 9, 9, 9, 9]);
+    b.bus.change(|p| p.downlink.push_back(other.clone()));
+    ready(b.device.ap_worker())?;
+    b.device.ap_drain();
+    if !b.ring(&other) {
+        return Err("SDIO AP kept a station's packet for another address from the stack");
+    }
+    let mut notice = uplink();
+    notice.truncate(20);
+    notice[..6].fill(0xff);
+    notice[12..].copy_from_slice(&[0, 6, 0, 1, 0xaf, 0x81, 1, 0]);
+    b.bus.change(|p| p.downlink.push_back(notice.clone()));
+    ready(b.device.ap_worker())?;
+    b.device.ap_drain();
+    if b.ring(&notice) || b.device.transport_failed() || !b.device.link_up() {
+        return Err("SDIO AP delivered the 802.11f notice, or failed over it");
+    }
+    Ok(())
+}
+fn smoke_cyw_ap_carries_any_packet_of_a_joined_station() -> TestResult {
+    match any_packet() {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "drivers/wireless/cyw43439/ap",
+    smoke_cyw_ap_carries_any_packet_of_a_joined_station
+);
+
 /// Secondary firmware-SME AP on the actual SDIO/BCDC CYW43439 stack beside
 /// the primary station (Linux 7.3-rc4 combo0: `brcmf_apsta_add_vif` on
 /// ifidx 1, then `brcmf_cfg80211_start_ap` on that vif). Every Program
