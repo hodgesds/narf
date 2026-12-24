@@ -756,11 +756,14 @@ pub(crate) fn push_target(
     }
     let topology = topology::current();
     let unequal = topology.asym_capacity();
-    let (mut node, mut util) = (None, 0);
+    // `None` where the tick interrupted no task: there is nothing to move then,
+    // and what is not known of a task must not pass for a small one.
+    let mut seen = None;
     crate::cputime::with_current_task(|task| {
-        node = task.numa_preferred();
-        util = if unequal { task.util_est() } else { 0 };
+        let util = if unequal { task.util_est() } else { 0 };
+        seen = Some((task.numa_preferred(), util));
     });
+    let (node, util) = seen?;
     let slot = crate::ACTIVE_USER_AS[src].slot.try_lock()?;
     let space = slot.as_ref()?;
     let group = space.sched_cache_group()?;
