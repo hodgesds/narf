@@ -16123,7 +16123,10 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // it. The generic AP-only user-task preference could stall a burst when
     // every AP is held by a parent entering __WCLONE wait4 and no child is
     // queued on the idle BSP, so every online allowed CPU counts.
-    if let Some(cpu) = handler_sys_fork::fork_cpu(child_spec.affinity.allowed, share_vm) {
+    // The CPUs of the creator's cpuset, which the child will be in as well.
+    let place = narf_scheduler::task_affinity(narf_scheduler::TaskId(parent_pid))
+        .unwrap_or(child_spec.affinity.allowed);
+    if let Some(cpu) = handler_sys_fork::fork_cpu(place, share_vm) {
         child_spec.affinity.preferred = Some(cpu);
     }
     let mut pending_child = match child_state {
@@ -17632,16 +17635,18 @@ fn cgroup_kill_hook(pid: u64) {
 fn cgroup_freeze_hook(tid: u64, freeze: bool) {
     // A thread not yet published (clone places it before its tid is mapped)
     // is caught by `cgroup_post_fork` before it first runs.
-    if let Some(task) = linux_tid_to_task_raw(tid).or_else(|| pid_to_task_raw(tid)) {
+    if let Some(task) = linux_id_to_task_raw(tid) {
         crate::jobctl::set_cgroup_freeze(task, freeze);
     }
 }
 
-/// `cgroup_post_fork`'s freezer part: a new thread or process whose cgroup
-/// is frozen starts frozen, before it runs a user instruction. Called after
-/// its ids are published and before it is spawned.
+/// `cgroup_post_fork`: a new thread or process has the CPUs and memory nodes
+/// of its cgroup, and one whose cgroup is frozen starts frozen, before it runs
+/// a user instruction. Called after its ids are published and before it is
+/// spawned.
 #[cfg(feature = "cgroup")]
 pub(crate) fn cgroup_post_fork(child_task: u64, child_tid: u64, child_tgid: u64) {
+    narf_filesystem::cgroupfs::post_fork(child_tid, child_tgid);
     if narf_filesystem::cgroupfs::thread_frozen(child_tid, child_tgid) {
         crate::jobctl::set_cgroup_freeze(child_task, true);
     }
@@ -19401,11 +19406,11 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
         .iter()
         .any(|&id| narf_scheduler::inheritable_task_affinity(id).is_some())
     {
-        if let Some(allowed) = narf_scheduler::task_affinity(ids[0]) {
-            let _ = narf_scheduler::set_task_affinity(ids[1], allowed);
-        }
+        // What the thread asked for itself: its cpuset is its cgroup's.
+        let allowed = narf_scheduler::inheritable_task_affinity(ids[0])
+            .unwrap_or(narf_scheduler::CpuSet::ALL);
+        let _ = narf_scheduler::set_task_affinity(ids[1], allowed);
     }
-    narf_scheduler::set_task_mems_allowed(leader, narf_scheduler::task_mems_allowed(task));
     for (from, to) in [
         (&from.uctx.timer_slack_ns, &to.uctx.timer_slack_ns),
         (
@@ -20079,6 +20084,14 @@ pub(crate) fn linux_tid_to_task_raw(tid_raw: u64) -> Option<u64> {
         .as_ref()
         .and_then(|m| m.get(&tid_raw).copied())
 }
+
+/// The task that a cgroup knows by the Linux id `id`: a process's leader by its
+/// pid, another thread by its tid. Installed into the scheduler at boot, so
+/// that what a cgroup asks of its tasks reaches every one of them.
+pub fn linux_id_to_task_raw(id: u64) -> Option<u64> {
+    linux_tid_to_task_raw(id).or_else(|| pid_to_task_raw(id))
+}
+
 /// Exit status of traced non-leader threads that left through `exit(2)`,
 /// keyed by TaskId, for [`notify_tracer_of_thread_exit`]. A thread taken down
 /// by its group's exit reports the group's status instead.

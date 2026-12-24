@@ -157,7 +157,8 @@ pub use cgroup::{
     cgroup_cycles_for, cgroup_forced_idle_for, cgroup_quota_stats, cgroup_set_affinity,
     clear_affinity, clear_cgroup_cpu, current_cgroup_pid, install_cgroup_affinity_hook,
     install_memory_pid_provider, install_memory_pid_resolver, install_process_task_resolver,
-    install_task_tid_resolver, set_cgroup_quota_group, AffinityHook, CgroupQuotaStats,
+    install_task_tid_resolver, set_cgroup_mems, set_cgroup_quota_group, AffinityHook,
+    CgroupQuotaStats,
 };
 pub use core_sched::{__test_assume_smt, core_sched_available};
 pub use cpu_lifecycle::{
@@ -6143,12 +6144,19 @@ pub fn set_task_cpuset_mask(id: TaskId, mask: CpuSet) -> bool {
             .iter_mut()
             .find(|entry| entry.id == id)
             .expect("cpuset entry just ensured");
+        if entry.cpuset_mask == mask {
+            return true;
+        }
         let affinity = effective_affinity(entry.user_mask, mask, entry.affinity.preferred);
         if entry.realtime_pinned && entry.affinity != affinity {
             return false;
         }
         entry.cpuset_mask = mask;
         entry.affinity = affinity;
+        if !entry.registered {
+            // Not in any queue yet: its registration takes this along.
+            return true;
+        }
         let generation = TASK_AFFINITY_GENERATION[shard]
             .fetch_add(1, Ordering::Release)
             .wrapping_add(1);
@@ -6266,6 +6274,16 @@ fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u6
 
     // The live slot is currently being polled (or is in the tiny
     // poll-return→requeue interval). Its requeue path reads TASK_AFFINITY.
+    // It may have no other reason to come back to its executor, so a CPU that
+    // it has to leave is told to switch (`affine_move_task`). The fence pairs
+    // with the one of the CPU that dispatches it: whoever comes second sees the
+    // other.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    for cpu in online_cpu_set().mask().iter() {
+        if current_task_id_on(cpu) == id && !affinity.allowed.contains(CpuId(cpu as u32)) {
+            user_policy::request_resched(cpu);
+        }
+    }
 }
 
 fn registered_affinity(id: TaskId) -> Option<Affinity> {
@@ -10716,6 +10734,15 @@ pub fn run_until_empty() {
                 // This retains the page tables for concurrent introspection
                 // without two refcount operations per dispatch.
                 *active = mm;
+            }
+            // `affine_move_task` under the rq lock: a mask that changed since the
+            // look above found this task in no queue and on no CPU. Either that
+            // change sees the task named here, or this sees the change.
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if slot.affinity_generation
+                != TASK_AFFINITY_GENERATION[task_affinity_shard(slot.id)].load(Ordering::Acquire)
+            {
+                user_policy::request_resched(cpu);
             }
             let poll_result = poll_with_domain(&mut slot, &mut ctx);
             // The polled task returned to the executor: a scheduling point.

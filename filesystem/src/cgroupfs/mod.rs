@@ -1504,6 +1504,28 @@ pub fn fork_inherit_thread(parent_tid: u64, parent_pid: u64, child_pid: u64) {
     place_forced(child_pid, || thread_cgroup_of(parent_tid, parent_pid));
 }
 
+/// The controllers' part of Linux `cgroup_post_fork`: the thread `tid` of the
+/// process `tgid` (`tid == tgid` for a leader) is in its cgroup, its ids are
+/// published and it has not run yet. Its placement came before that, when no
+/// controller could reach the task.
+pub fn post_fork(tid: u64, tgid: u64) {
+    #[cfg(feature = "cgroup-cpuset")]
+    {
+        // A cgroup without the controller is in the cpuset of the nearest one
+        // above it that has it.
+        let mut level = Some(thread_cgroup_of(tid, tgid));
+        while let Some(cg) = level {
+            if let Some(state) = snapshot_ctrl_state(&cg, "cpuset") {
+                state.post_fork(tid);
+                break;
+            }
+            level = cg.parent.clone();
+        }
+    }
+    #[cfg(not(feature = "cgroup-cpuset"))]
+    let _ = (tid, tgid);
+}
+
 /// Linux `cgrp->dom_cgrp`: the nearest cgroup at or above `cg` that is not
 /// threaded. That is the thread root for a threaded cgroup and the cgroup
 /// itself for any domain, "domain invalid" included.

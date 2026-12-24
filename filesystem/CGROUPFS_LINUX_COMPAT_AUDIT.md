@@ -85,14 +85,13 @@ conformance.
    `block_on`, page-cache fills, swap-in, `memory.high` throttling and IRQ
    pressure are not counted. Writable trigger registration, poll wakeups and
    per-open trigger lifetime are absent.
-4. **Cpuset memory descendants and invalid partitions.** CPU masks follow
-   the live ancestor chain, partition roots take their CPUs (from
+4. **Invalid cpuset partitions.** CPU and node masks follow the live
+   ancestor chain, partition roots take their CPUs (from
    `cpuset.cpus.exclusive` or `cpuset.cpus`) away from their parent and
-   siblings, and `isolated` partitions leave load balancing. A later
-   parent `cpuset.mems` narrowing still does not recompute existing
-   descendants. Where Linux keeps a partition and reports `root invalid
-   (...)`, NARF refuses the write that would invalidate it. Kernel tasks
-   outside every cgroup that already run on an isolated CPU stay there.
+   siblings, and `isolated` partitions leave load balancing. Where Linux
+   keeps a partition and reports `root invalid (...)`, NARF refuses the write
+   that would invalidate it. Kernel tasks outside every cgroup that already
+   run on an isolated CPU stay there.
 5. **HugeTLB fault-time charging.** NARF populates `MAP_HUGETLB` mappings
    at mmap time, so the fault and reservation counters are charged together
    and an over-limit mapping fails `mmap` with `ENOMEM` instead of raising

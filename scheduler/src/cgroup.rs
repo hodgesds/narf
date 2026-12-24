@@ -113,9 +113,10 @@ pub fn install_memory_pid_resolver(resolver: fn(u64) -> Option<u64>) {
     }
 }
 
-/// Install the reverse ProcessId-to-TaskId resolver used by cgroup controller
-/// updates. Cgroup membership is keyed by outer ProcessId, while READY slots
-/// are keyed by executor-private TaskId.
+/// Install the resolver of a Linux id to its TaskId, used by cgroup controller
+/// updates. Cgroup membership is keyed by Linux id: that of the process for
+/// its leader, and the tid for another thread. READY slots are keyed by
+/// executor-private TaskId.
 pub fn install_process_task_resolver(resolver: fn(u64) -> Option<u64>) {
     PROCESS_TASK_RESOLVER.store(resolver as usize, Ordering::Release);
 }
@@ -153,6 +154,8 @@ fn resolve_task_tid(task: u64) -> Option<u64> {
     resolve(task)
 }
 
+/// The task that a cgroup knows by the Linux id `pid`: a process's leader, or
+/// another thread of one.
 fn process_task(pid: u64) -> Option<TaskId> {
     let ptr = PROCESS_TASK_RESOLVER.load(Ordering::Acquire);
     if ptr == 0 {
@@ -175,7 +178,8 @@ pub fn task_id_for_process(pid: u64) -> Option<u64> {
 /// regression test exercises the cgroup seam, then restore the boot-time
 /// resolver. Kernel tests share one address space, so leaving a synthetic
 /// resolver installed would make later tests order-dependent.
-pub(crate) fn with_process_task_resolver_for_test<R>(
+#[doc(hidden)]
+pub fn with_process_task_resolver_for_test<R>(
     resolver: fn(u64) -> Option<u64>,
     test: impl FnOnce() -> R,
 ) -> R {
@@ -541,10 +545,14 @@ pub fn apply_cgroup_cpu_batch(updates: &[(u64, CgroupCpuConfig)]) -> bool {
     }
     // Main-thread slots that have not folded yet carry key 0; name them
     // through the pid->task resolver so the write reaches them now
-    // rather than at their next dispatch.
+    // rather than at their next dispatch. Another thread's slot takes its tid
+    // along with its pid when it folds.
     let mains: alloc::vec::Vec<(u64, CgroupCpuConfig)> = changed
         .iter()
-        .filter_map(|&(key, config)| process_task(key).map(|task| (task.raw(), config)))
+        .filter_map(|&(key, config)| {
+            let task = process_task(key)?.raw();
+            resolve_task_tid(task).is_none().then_some((task, config))
+        })
         .collect();
     for (cpu, q) in READY.iter().enumerate() {
         let mut g = q.lock();
@@ -746,8 +754,8 @@ pub(crate) fn cgroup_quota_view(slot: &crate::TaskSlot, now: u64) -> Option<Budg
     })
 }
 
-/// Apply a cpuset constraint to the task mapped from outer ProcessId
-/// `pid`.
+/// Apply a cpuset constraint to the task whose Linux id is `pid`: a process's
+/// leader or another thread of one.
 ///
 /// The mask becomes the task's cpuset mask only — a separate registry
 /// field from the user affinity mask — and the effective dispatch
@@ -768,12 +776,27 @@ pub fn apply_affinity(pid: u64, mask: &CpuMask) -> bool {
     process_task(pid).is_some_and(|task| set_task_cpuset_mask(task, cpus))
 }
 
-/// Drop the cpuset constraint from the task mapped from outer
-/// ProcessId `pid`, restoring its user affinity mask as the
+/// Drop the cpuset constraint from the task whose Linux id is
+/// `pid`, restoring its user affinity mask as the
 /// effective mask. The detach half of [`apply_affinity`]. Returns
 /// `true` if a matching live task was updated.
 pub fn clear_affinity(pid: u64) -> bool {
     process_task(pid).is_some_and(clear_task_cpuset_mask)
+}
+
+/// Let the task whose Linux id is `pid` have memory of the nodes in `mask` only
+/// (`cpuset.mems.effective` of its cgroup); [`crate::ALL_NUMA_NODES`] lifts the
+/// constraint. Returns `true` if there is such a task.
+pub fn set_cgroup_mems(pid: u64, mask: u64) -> bool {
+    let Some(task) = process_task(pid) else {
+        return false;
+    };
+    if mask == crate::ALL_NUMA_NODES {
+        crate::clear_task_mems_allowed(task.raw());
+    } else {
+        crate::set_task_mems_allowed(task.raw(), mask);
+    }
+    true
 }
 
 /// Sum of measured CPU cycles spent by scheduler-owned tasks whose raw ids

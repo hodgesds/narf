@@ -24,14 +24,14 @@ use narf_console as console;
 /// init_per_task_state) have run.
 #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 pub fn install_all_hooks() {
-    // Cgroup membership is keyed by userspace ProcessId, whereas the executor
+    // Cgroup membership is keyed by Linux pid and tid, whereas the executor
     // only knows its private TaskId. Install the translation before any cgroup
     // controller activates allocator charging, so memory.max observes the
     // same process identity as cgroup.procs.
     #[cfg(feature = "cgroup")]
     narf_scheduler::install_memory_pid_resolver(narf_userspace::handlers::task_to_pid_raw);
     #[cfg(feature = "cgroup")]
-    narf_scheduler::install_process_task_resolver(narf_userspace::handlers::pid_to_task_raw);
+    narf_scheduler::install_process_task_resolver(narf_userspace::handlers::linux_id_to_task_raw);
     #[cfg(feature = "cgroup")]
     narf_scheduler::install_task_tid_resolver(narf_userspace::handlers::task_to_linux_tid_raw);
     install_console_signal_hook();

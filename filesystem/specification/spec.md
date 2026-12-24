@@ -1899,10 +1899,15 @@ surface is `MqueueFs`, `MqueueOpenOptions`, `MqueueAttr`,
 effective CPUs are the live online set (`narf_scheduler::online_cpu_set`,
 from AP bring-up), resolved when read, not the scheduler's hot-plug
 counter; a child inherits the root's set at creation.
-`cpuset.mems.effective` is the parent-effective/requested intersection
-and is pushed into the scheduler's per-task allowed-node table on attach
-and every local policy update. Empty requests inherit the parent; an
-explicit request with an empty intersection is rejected.
+`cpuset.mems.effective` is the parent-effective/requested intersection,
+worked out from the live ancestor chain; a request that is empty or has none
+of the parent's nodes inherits the parent, and one that names a node the
+machine does not have is refused. It is pushed into the scheduler's per-task
+allowed-node table on attach and on a write at the task's level or above it.
+Both masks reach the leader and the other threads of a process alike, by their
+Linux ids (`install_process_task_resolver`). A new thread or process is placed
+before its ids are published, so `cgroupfs::post_fork(tid, tgid)` gives it the
+masks of its cgroup before it first runs (`cpuset_fork`).
 The legacy cgroup-v1 `cpuset.memory_migrate` file is not exposed on the
 cgroup-v2 mount. Effective-memory-mask changes affect subsequent placement;
 they do not implicitly migrate already-resident pages.
