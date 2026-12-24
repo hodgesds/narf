@@ -234,6 +234,47 @@ pub mod ipv4 {
     /// default 4 MiB.
     pub static TCP_LIMIT_OUTPUT_BYTES: AtomicU32 = AtomicU32::new(4 << 20);
 
+    /// `net.ipv4.tcp_retries1`: unanswered retransmissions after which the
+    /// route is looked up again and the segment size doubted. Default 3.
+    pub static TCP_RETRIES1: AtomicU32 = AtomicU32::new(3);
+
+    /// `net.ipv4.tcp_retries2`: unanswered retransmissions an established
+    /// connection gets, taken as the time they need when the timeout starts
+    /// at 200 ms and doubles. Default 15, which is 924.6 s.
+    pub static TCP_RETRIES2: AtomicU32 = AtomicU32::new(15);
+
+    /// `net.ipv4.tcp_orphan_retries`: the same for a connection its
+    /// application closed. Default 0, which stands for 8.
+    pub static TCP_ORPHAN_RETRIES: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.tcp_syn_retries`: SYN retransmissions of an active open,
+    /// unless `TCP_SYNCNT` sets them. Default 6.
+    pub static TCP_SYN_RETRIES: AtomicU32 = AtomicU32::new(6);
+
+    /// `net.ipv4.tcp_synack_retries`: SYN-ACK retransmissions of a passive
+    /// open, unless the listener's `TCP_SYNCNT` sets them. Default 5.
+    pub static TCP_SYNACK_RETRIES: AtomicU32 = AtomicU32::new(5);
+
+    /// `net.ipv4.tcp_syn_linear_timeouts`: SYN timeouts before the back-off
+    /// starts, on top of `tcp_syn_retries`. Default 4.
+    pub static TCP_SYN_LINEAR_TIMEOUTS: AtomicU32 = AtomicU32::new(4);
+
+    /// `net.ipv4.tcp_thin_linear_timeouts`: no back-off for thin streams,
+    /// as `TCP_THIN_LINEAR_TIMEOUTS` asks for one connection. Default 0.
+    pub static TCP_THIN_LINEAR_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.ipv4.tcp_rto_min_us`: a new connection's `icsk_rto_min`.
+    /// Default 200 ms.
+    pub static TCP_RTO_MIN_US: AtomicU32 = AtomicU32::new(200_000);
+
+    /// `net.ipv4.tcp_rto_max_ms`: a new connection's `icsk_rto_max`.
+    /// Default 120 s, which is also the most.
+    pub static TCP_RTO_MAX_MS: AtomicU32 = AtomicU32::new(120_000);
+
+    /// `net.ipv4.tcp_mtu_probing`: non-zero lets a connection whose
+    /// segments never get through try smaller ones. Default 0.
+    pub static TCP_MTU_PROBING: AtomicU32 = AtomicU32::new(0);
+
     /// `net.ipv4.tcp_moderate_rcvbuf`. Linux default 1: grow the receive
     /// buffer to match what the application reads per round trip.
     pub static TCP_MODERATE_RCVBUF: AtomicU32 = AtomicU32::new(1);
@@ -440,6 +481,16 @@ pub mod ipv4 {
         TCP_WMEM_MAX.store(4_194_304, Ordering::Relaxed);
         TCP_MODERATE_RCVBUF.store(1, Ordering::Relaxed);
         TCP_LIMIT_OUTPUT_BYTES.store(4 << 20, Ordering::Relaxed);
+        TCP_RETRIES1.store(3, Ordering::Relaxed);
+        TCP_RETRIES2.store(15, Ordering::Relaxed);
+        TCP_ORPHAN_RETRIES.store(0, Ordering::Relaxed);
+        TCP_SYN_RETRIES.store(6, Ordering::Relaxed);
+        TCP_SYNACK_RETRIES.store(5, Ordering::Relaxed);
+        TCP_SYN_LINEAR_TIMEOUTS.store(4, Ordering::Relaxed);
+        TCP_THIN_LINEAR_TIMEOUTS.store(0, Ordering::Relaxed);
+        TCP_RTO_MIN_US.store(200_000, Ordering::Relaxed);
+        TCP_RTO_MAX_MS.store(120_000, Ordering::Relaxed);
+        TCP_MTU_PROBING.store(0, Ordering::Relaxed);
         SEND_REDIRECTS_ALL.store(1, Ordering::Relaxed);
         SEND_REDIRECTS_DEFAULT.store(1, Ordering::Relaxed);
         RP_FILTER_ALL.store(0, Ordering::Relaxed);

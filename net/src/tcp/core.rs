@@ -70,6 +70,7 @@ use super::options::{
     encode_data_options, encode_syn_options, OptionsState, ParsedOptions, SynOptionPolicy,
     DEFAULT_WSCALE, MIN_MSS,
 };
+use super::recovery::{self, CaState, LossState, RtoAction};
 use super::retransmit::{OutSeg, RttEstimator};
 
 // ── RX→TX in-guest latency instrument (boot flag `rxtx_hist`) ───────────
@@ -200,6 +201,8 @@ pub const TCP_DEFER_ACCEPT: i32 = 9;
 pub const TCP_THIN_LINEAR_TIMEOUTS: i32 = 16;
 pub const TCP_THIN_DUPACK: i32 = 17;
 pub const TCP_NOTSENT_LOWAT: i32 = 25;
+pub const TCP_RTO_MAX_MS: i32 = 44;
+pub const TCP_RTO_MIN_US: i32 = 45;
 
 // ── TCB ─────────────────────────────────────────────────────────────
 
@@ -309,8 +312,12 @@ pub struct Tcb {
     /// Cycles at which the retransmit timer should fire. 0 = no
     /// timer armed.
     pub retx_deadline_cycles: u64,
-    /// Number of back-to-back RTOs without a fresh ACK.
+    /// Number of back-to-back RTOs without a fresh ACK (Linux
+    /// `icsk_retransmits`).
     pub rto_count: u32,
+    /// The congestion state machine and the transmit timer
+    /// ([`super::recovery`]).
+    pub loss: LossState,
     /// Segments retransmitted over the connection's lifetime (Linux
     /// `tp->total_retrans`, `tcpi_total_retrans`): RTO, fast retransmit and
     /// the go-back-N resends after an RTO.
@@ -394,6 +401,8 @@ pub struct Tcb {
     /// `TCP_LINGER2` (`tp->linger2`, seconds): orphan FIN-WAIT-2
     /// lifetime; negative disables the timeout.
     pub linger2_secs: i32,
+    /// `icsk_syn_retries` (`TCP_SYNCNT`): SYN and SYN-ACK retransmissions; 0
+    /// takes `tcp_syn_retries` / `tcp_synack_retries`.
     pub syn_retries: u8,
     pub notsent_lowat: u32,
     pub thin_linear_timeouts: bool,
@@ -579,10 +588,6 @@ pub struct TxBinding {
 /// device itself. A liveness bound for a wake that never arrives, not a
 /// rate: a waiting connection costs one refused offer per interval.
 const TX_WAIT_PROBE_NS: u64 = 10_000_000;
-
-/// Linux `TCP_RESOURCE_PROBE_INTERVAL` (HZ/2): how soon a retransmission
-/// the local device refused is tried again.
-const TCP_RESOURCE_PROBE_INTERVAL_NS: u64 = 500_000_000;
 
 /// An egress frame the stack built, either as a plain `Vec` (classic copy TX)
 /// or directly in a DMA buffer from the iface's TX pool (zero-copy TX, P-F).
@@ -1033,22 +1038,6 @@ impl Tcb {
                 .tx_wait_since_cycles
                 .saturating_add(narf_scheduler::narf_time::ns_to_cycles(TX_WAIT_PROBE_NS)));
         }
-        // `TCP_USER_TIMEOUT` (`icsk_user_timeout`): unacked data may
-        // not outlive the timeout without ACK progress. The clock
-        // starts at the later of the last ACK progress
-        // (`icsk_ack.lrcvtime`) and the oldest unacked segment's
-        // first transmission, so data queued after a long idle gets
-        // its full timeout. `tick_user_timeout` acts on this.
-        if self.user_timeout_ns != 0 {
-            if let Some(oldest) = self.retx_queue.front() {
-                let base = self.last_progress_cycles.max(oldest.sent_at_cycles);
-                at(base
-                    .saturating_add(narf_scheduler::narf_time::ns_to_cycles(
-                        self.user_timeout_ns,
-                    ))
-                    .max(1));
-            }
-        }
         // Linux `tcp_keepalive_timer` probes ESTABLISHED and
         // CLOSE-WAIT alike: a half-closed connection whose peer then
         // dies is still detected.
@@ -1177,10 +1166,11 @@ impl Tcb {
             rewind_epoch: 0,
             tx_refused_in_row: 0,
             tx_wait_start_cycles: 0,
-            rtt: RttEstimator::new(),
+            rtt: recovery::init_rtt(),
             retx_queue: VecDeque::new(),
             retx_deadline_cycles: 0,
             rto_count: 0,
+            loss: LossState::new(iss),
             total_retrans: 0,
             snd_high: iss,
             cong: CcState::default(),
@@ -1213,7 +1203,7 @@ impl Tcb {
             quickack_left: 0,
             user_timeout_ns: 0,
             linger2_secs: 60,
-            syn_retries: 6,
+            syn_retries: 0,
             notsent_lowat: u32::MAX,
             thin_linear_timeouts: false,
             defer_accept_secs: 0,
@@ -1982,6 +1972,7 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     for id in ids {
         remove_tcb(id);
     }
+    super::mib::remove_namespace(net_ns_id);
 }
 
 // ── Dead-connection tombstones ──────────────────────────────────────
@@ -2235,7 +2226,8 @@ pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
         unacked: t.retx_queue.len().min(u32::MAX as usize) as u32,
         pmtu: 1500,
         rtt_us: (t.rtt.srtt_ns / 1_000).min(u32::MAX as u64) as u32,
-        rttvar_us: (t.rtt.rttvar_ns / 1_000).min(u32::MAX as u64) as u32,
+        // `tp->mdev_us >> 2`.
+        rttvar_us: (t.rtt.mdev_ns / 4_000).min(u32::MAX as u64) as u32,
         snd_ssthresh: if t.cong.ssthresh == u32::MAX {
             u32::MAX
         } else {
@@ -2540,6 +2532,7 @@ pub fn connect_in(net_ns_id: u64, remote_addr: [u8; 4], remote_port: u16) -> Res
 
 #[derive(Copy, Clone, Debug)]
 pub struct ConnectOptions {
+    /// `TCP_SYNCNT`; 0 takes `net.ipv4.tcp_syn_retries`.
     pub syn_retries: u8,
     /// `inet->inet_saddr` of a bound socket; `None` takes the route's.
     pub local_addr: Option<[u8; 4]>,
@@ -2559,7 +2552,7 @@ pub struct ConnectOptions {
 impl Default for ConnectOptions {
     fn default() -> Self {
         Self {
-            syn_retries: 6,
+            syn_retries: 0,
             local_addr: None,
             local_port: 0,
             oif: 0,
@@ -2662,7 +2655,7 @@ pub fn connect_start_in(
         tcb.priority = options.priority;
         tcb.egress = Some(iface.into());
         tcb.state = TcpState::SynSent;
-        tcb.syn_retries = options.syn_retries.clamp(1, 127);
+        tcb.syn_retries = options.syn_retries.min(127);
         install_tcb(tcb)
     };
 
@@ -2672,8 +2665,8 @@ pub fn connect_start_in(
 }
 
 /// The blocking wait of an in-kernel caller: drive RX and the SYN timer
-/// until the handshake ends. Linux TCP_SYNCNT counts SYN retransmits; the
-/// deadline follows the same exponentially backed-off 1 s initial RTO.
+/// until the handshake ends. Linux TCP_SYNCNT counts SYN retransmits, which
+/// `tcp_syn_linear_timeouts` adds to.
 /// Userspace `connect(2)` does not come here: it parks on the socket's
 /// readiness instead (`inet_wait_for_connect`), so the CPU idles.
 pub fn connect_wait(id: u32, options: ConnectOptions) -> Result<u32, i32> {
@@ -2683,14 +2676,11 @@ pub fn connect_wait(id: u32, options: ConnectOptions) -> Result<u32, i32> {
             _ => Err(errno::ECONNABORTED as i32),
         };
     };
-    let mut timeout_secs = 1u64;
-    let mut rto_secs = 1u64;
-    for _ in 0..options.syn_retries {
-        rto_secs = rto_secs.saturating_mul(2).min(60);
-        timeout_secs = timeout_secs.saturating_add(rto_secs);
-    }
-    let deadline =
-        narf_scheduler::narf_time::Deadline::after_ns(timeout_secs.saturating_mul(1_000_000_000));
+    // The SYN timer ends the attempt (`tcp_write_timeout`). This bound is
+    // for a caller whose timers do not run, so it leaves a second over.
+    let deadline = narf_scheduler::narf_time::Deadline::after_ns(
+        recovery::syn_timeout_ns(options.syn_retries).saturating_add(1_000_000_000),
+    );
     let _ = narf_scheduler::responsive_spin_until(
         || {
             while iface::drain_pump() {}
@@ -2916,7 +2906,7 @@ pub fn connect6_start_in(
         .with_net_ns(net_ns_id);
         tcb.priority = options.priority;
         tcb.state = TcpState::SynSent;
-        tcb.syn_retries = options.syn_retries.clamp(1, 127);
+        tcb.syn_retries = options.syn_retries.min(127);
         install_tcb(tcb)
     };
     send_syn(&arc, false);
@@ -3614,7 +3604,21 @@ pub fn setsockopt_int(id: u32, opt: i32, val: i32) -> Result<(), ()> {
         TCP_CORK => {
             t.cork_enabled = val != 0;
         }
-        TCP_SYNCNT => t.syn_retries = val.clamp(1, 127) as u8,
+        // 0 is a socket that did not set it (`icsk_syn_retries`).
+        TCP_SYNCNT => t.syn_retries = val.clamp(0, 127) as u8,
+        TCP_RTO_MAX_MS => {
+            if !(1_000..=120_000).contains(&val) {
+                return Err(());
+            }
+            t.rtt.rto_max_ns = val as u64 * 1_000_000;
+        }
+        TCP_RTO_MIN_US => {
+            // At least `TCP_TIMEOUT_MIN`, two jiffies.
+            if !(2_000..=200_000).contains(&val) {
+                return Err(());
+            }
+            t.rtt.rto_min_ns = val as u64 * 1_000;
+        }
         TCP_DEFER_ACCEPT => t.defer_accept_secs = val.max(0) as u32,
         TCP_THIN_LINEAR_TIMEOUTS => t.thin_linear_timeouts = val != 0,
         // Current Linux retains this legacy option as an accepted no-op.
@@ -3698,7 +3702,12 @@ pub fn getsockopt_int(id: u32, opt: i32) -> Result<i32, ()> {
         TCP_MAXSEG => t.opts.our_mss as i32,
         TCP_QUICKACK => (t.quickack_left > 0) as i32,
         TCP_CORK => t.cork_enabled as i32,
-        TCP_SYNCNT => t.syn_retries as i32,
+        TCP_SYNCNT => match t.syn_retries {
+            0 => narf_lib::sysctl::ipv4::TCP_SYN_RETRIES.load(Ordering::Relaxed) as i32,
+            n => i32::from(n),
+        },
+        TCP_RTO_MAX_MS => (t.rtt.rto_max_ns / 1_000_000) as i32,
+        TCP_RTO_MIN_US => (t.rtt.rto_min_ns / 1_000) as i32,
         TCP_DEFER_ACCEPT => t.defer_accept_secs as i32,
         TCP_THIN_LINEAR_TIMEOUTS => t.thin_linear_timeouts as i32,
         TCP_THIN_DUPACK => 0,
@@ -4234,9 +4243,10 @@ fn send_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool) {
     // re-triggers retransmit.
     let mut t = arc.lock();
     let iss = t.iss;
+    let old_high = t.snd_high;
     t.snd_nxt = iss.wrapping_add(1);
     note_sent(&mut t);
-    queue_retransmit(&mut t, iss, 1, flags);
+    queue_retransmit(&mut t, iss, 1, flags, old_high);
     arm_retransmit_timer(&mut t);
 }
 
@@ -4347,13 +4357,14 @@ fn segment_urgent_ptr(t: &Tcb, seq: u32, payload_len: usize) -> u16 {
 
 /// Build & send one data segment carrying `payload` from sequence
 /// number `seq`. Honours options (timestamps when negotiated) and
-/// updates the retransmit queue.
+/// updates the retransmit queue; `old_high` is `snd_high` from before the
+/// segment was marked sent.
 fn send_data(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
     seq: u32,
     payload: &[u8],
     extra_flags: u8,
-    record_retx: bool,
+    old_high: u32,
     tso_mss: Option<u16>,
     more: bool,
 ) {
@@ -4401,16 +4412,13 @@ fn send_data(
         frame,
         offload_meta(&egress.dev, tso, more),
     );
-    if record_retx {
-        let mut t = arc.lock();
-        let payload_len = payload.len() as u32;
-        let mut seq_len = payload_len;
-        if extra_flags & FLAG_FIN != 0 {
-            seq_len = seq_len.saturating_add(1);
-        }
-        queue_retransmit(&mut t, seq, seq_len, FLAG_ACK | extra_flags);
-        arm_retransmit_timer(&mut t);
+    let mut t = arc.lock();
+    let mut seq_len = payload.len() as u32;
+    if extra_flags & FLAG_FIN != 0 {
+        seq_len = seq_len.saturating_add(1);
     }
+    queue_retransmit(&mut t, seq, seq_len, FLAG_ACK | extra_flags, old_high);
+    arm_retransmit_timer(&mut t);
 }
 
 /// Payload bytes per segment: Linux `tcp_current_mss`. The MSS the peer
@@ -4421,7 +4429,11 @@ fn send_data(
 /// options built 1512-byte IPv4 packets on a 1500-byte path: a real switch
 /// or NIC drops them, and the connection stalls into RTO.
 pub(crate) fn send_mss(t: &Tcb) -> u32 {
-    let mss = u32::from(t.opts.peer_mss.max(super::options::MIN_MSS));
+    let mut mss = u32::from(t.opts.peer_mss.max(super::options::MIN_MSS));
+    if t.loss.mtup_mss != 0 {
+        // `tcp_sync_mss`: at most `icsk_mtup.search_low` while probing.
+        mss = mss.min(t.loss.mtup_mss);
+    }
     let opts = super::options::data_options_len(&t.opts, t.sack_book.blocks().len()) as u32;
     mss.saturating_sub(opts).max(1)
 }
@@ -4502,27 +4514,42 @@ fn rcv_rtt_measure_ts(t: &mut Tcb, tsecr: u32, segment_len: usize) {
     );
 }
 
-fn tsval_now() -> u32 {
+pub(crate) fn tsval_now() -> u32 {
     // 1 ms resolution, wrapping at 32 bits.
     (narf_scheduler::narf_time::monotonic_ns() / 1_000_000) as u32
 }
 
 // ── Retransmit queue ────────────────────────────────────────────────
 
-fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8) {
+/// Record a segment the device was given (`tcp_event_new_data_sent`, or
+/// `tcp_retransmit_skb` for what lies below `old_high`, the highest sequence
+/// number sent before it was marked).
+fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8, old_high: u32) {
     // The record is made after the frame was handed to the device, without
     // the connection lock. An ACK that got in first has already released
     // everything it covers; a record added now would never be released,
     // and with nothing left to acknowledge its timer would fire with
     // nothing to resend.
-    if seq_leq(seq.wrapping_add(seq_len), t.snd_una) {
+    let end = seq.wrapping_add(seq_len);
+    if seq_leq(end, t.snd_una) {
         return;
     }
-    let now = narf_scheduler::narf_time::now_cycles();
+    // Resent bytes have their record already.
+    let seq = if seq_lt(seq, old_high) {
+        let upto = if seq_lt(old_high, end) { old_high } else { end };
+        recovery::note_retransmit(t, seq, upto);
+        upto
+    } else {
+        seq
+    };
+    let seq_len = end.wrapping_sub(seq);
+    if seq_len == 0 {
+        return;
+    }
     let seg = OutSeg {
         seq,
         len: seq_len,
-        sent_at_cycles: now,
+        sent_at_cycles: narf_scheduler::narf_time::now_cycles(),
         retransmitted: false,
         flags,
     };
@@ -4542,11 +4569,14 @@ fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8) {
                 return;
             }
         }
-        if let Some(old) = t.retx_queue.pop_front() {
-            t.flightsize = t.flightsize.saturating_sub(old.len);
-        }
     }
-    t.retx_queue.push_back(seg);
+    // In sequence order, as `tcp_rtx_queue`: two CPUs that send at once may
+    // get here in either order.
+    let mut at = t.retx_queue.len();
+    while at > 0 && seq_gt(t.retx_queue[at - 1].seq, seq) {
+        at -= 1;
+    }
+    t.retx_queue.insert(at, seg);
 }
 
 /// What to resend from the head of the unacknowledged range: up to one MSS
@@ -4785,8 +4815,6 @@ pub fn tick_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     // A connection still waiting on its device after the probe interval
     // tries again by itself.
     tick_tx_wait(arc);
-    // TCP_USER_TIMEOUT bound on unacked data.
-    tick_user_timeout(arc);
     // Also pump delayed ACKs that timed out.
     tick_delayed_ack(arc);
     // Persist timer for zero-window probing.
@@ -4798,172 +4826,163 @@ pub fn tick_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     tick_time_wait(arc);
 }
 
-fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let oldest = {
-        let t = arc.lock();
-        t.retx_queue.front().copied()
-    };
-    let Some(seg) = oldest else { return };
-
-    // Back-off; tear down if exceeded.
-    let (backoff_ok, before_backoff) = {
+/// `__sk_dst_reset`: the route has not worked for a while, look it up again.
+/// Another path may have come up since the connection was made.
+fn dst_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    let (ns, is_ipv6, remote, remote6, oif, mark) = {
         let mut t = arc.lock();
-        let before_backoff = (t.rtt.rto_ns, t.rtt.backoff_count);
-        let limit = if matches!(t.state, TcpState::SynSent | TcpState::SynReceived) {
-            t.syn_retries as u32
-        } else {
-            super::retransmit::MAX_RETRANSMITS
-        };
-        let thin = t.thin_linear_timeouts && t.flightsize <= t.cong.mss.saturating_mul(4);
-        let attempt = t.rto_count.saturating_add(1);
-        let ok = t.rtt.back_off_for_attempt(attempt, limit, thin);
-        if ok {
-            t.rto_count = attempt;
-            let now = narf_scheduler::narf_time::now_cycles();
-            let cpm = narf_scheduler::narf_time::ns_to_cycles(1_000_000).max(1);
-            let flight = t.flightsize;
-            // Split-borrow the guard: `cc` is `&Box<dyn …>` (immutable
-            // self) while `cong` is the `&mut CcState` target. Going
-            // through a `&mut Tcb` lets the compiler see the two fields
-            // as disjoint borrows.
-            {
-                let tcb: &mut Tcb = &mut t;
-                tcb.cc.on_rto(&mut tcb.cong, flight, now, cpm);
-            }
-            // RTO recovery entry clears RACK/TLP state (RFC 8985
-            // §6.1/§7.1; Linux `tcp_rack_reset`).
-            t.rack.reset();
-            t.rack_deadline_cycles = 0;
-            t.tlp_deadline_cycles = 0;
-            // Mark every outstanding segment as retransmitted —
-            // Karn's algorithm.
-            for s in t.retx_queue.iter_mut() {
-                s.retransmitted = true;
-            }
-            // Reset the sender to retransmit from snd_una.
-            t.send_buf.rewind_for_retransmit();
-            t.snd_nxt = t.snd_una;
-            t.rewind_epoch = t.rewind_epoch.wrapping_add(1);
-        }
-        (ok, before_backoff)
+        t.loss.route_stale = false;
+        (
+            t.net_ns_id,
+            t.is_ipv6,
+            t.remote_addr,
+            t.remote_addr6,
+            t.oif,
+            t.mark,
+        )
     };
-    if !backoff_ok {
-        // Linux `tcp_write_err`: the soft (ICMP) error if one was seen,
-        // else ETIMEDOUT.
-        let err = write_err(&arc.lock());
-        abort_tcb(arc, err, DropCause::RetransmitGiveUp);
-        return;
-    }
-    // Rebuild & send the oldest segment.
-    if seg.flags & FLAG_SYN != 0 {
-        // Resend the initial SYN.
-        let (ack_too, _) = {
-            let t = arc.lock();
-            (t.state == TcpState::SynReceived, t.rcv_nxt)
+    if is_ipv6 {
+        let (name, neighbor) = match crate::ipv6::route::lookup_in(ns, &remote6, None) {
+            crate::ipv6::route::NextHop::Direct(iface) => (iface, remote6),
+            crate::ipv6::route::NextHop::Gateway { iface, gateway } => (iface, gateway),
+            crate::ipv6::route::NextHop::Unreachable => return,
         };
-        // Pop the existing SYN entry before sending so we don't
-        // double-record it.
-        {
+        if let Some(mac) = crate::ipv6::ndp::neigh_lookup_in(ns, &name, &neighbor) {
             let mut t = arc.lock();
-            t.retx_queue.pop_front();
-            t.flightsize = t.flightsize.saturating_sub(seg.len);
-            // Roll back snd_nxt so send_syn re-installs the
-            // retransmit record at the correct seq.
-            t.snd_nxt = t.iss;
-            t.total_retrans = t.total_retrans.saturating_add(1);
+            t.remote_mac = mac;
+            t.egress = None;
         }
-        send_syn(arc, ack_too);
         return;
     }
-    // Otherwise it's data (possibly with FIN): resend the head of the
-    // unacknowledged range.
+    let Ok(iface::Ipv4Egress { dev, nexthop, .. }) =
+        ipv4_tcp_route_marked(ns, remote, oif, 0, mark)
+    else {
+        return;
+    };
+    let mac = crate::arp_cache::lookup(&dev.name, nexthop).unwrap_or([0; 6]);
+    let mut t = arc.lock();
+    let same_dev = t
+        .egress
+        .as_ref()
+        .is_some_and(|egress| egress.dev.ifindex == dev.ifindex);
+    if same_dev && t.nexthop == nexthop {
+        return;
+    }
+    t.nexthop = nexthop;
+    t.remote_mac = mac;
+    if !same_dev {
+        t.tx_bind = None;
+        t.egress = Some(dev.into());
+    }
+}
+
+/// `tcp_retransmit_timer`: resend the oldest segment and back off, or give
+/// the connection up. The decisions are in `tcp::recovery`.
+fn fire_retransmit(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+    let (action, una, syn, stale) = {
+        let mut t = arc.lock();
+        let action = recovery::retransmit_timer(&mut t);
+        t.rack_deadline_cycles = 0;
+        t.tlp_deadline_cycles = 0;
+        let syn = t
+            .retx_queue
+            .front()
+            .is_some_and(|head| head.flags & FLAG_SYN != 0);
+        (action, t.snd_una, syn, t.loss.route_stale)
+    };
+    match action {
+        RtoAction::Idle => return,
+        RtoAction::GiveUp => {
+            let err = {
+                let t = arc.lock();
+                // A listener's half-open child is dropped without a word.
+                match t.state == TcpState::SynReceived && t.parent_listener.is_some() {
+                    true => 0,
+                    false => write_err(&t),
+                }
+            };
+            abort_tcb(arc, err, DropCause::RetransmitGiveUp);
+            return;
+        }
+        RtoAction::Retransmit => {}
+    }
+    if stale {
+        dst_reset(arc);
+    }
+    if syn {
+        let ack_too = {
+            let mut t = arc.lock();
+            t.total_retrans = t.total_retrans.saturating_add(1);
+            t.state == TcpState::SynReceived
+        };
+        send_syn(arc, ack_too);
+        recovery::rto_sent(&mut arc.lock(), una, false);
+        return;
+    }
+    // Data, a FIN, or both: resend the head of the unacknowledged range.
     let (seq, payload, fin, ack, window, opt_bytes) = {
         let mut t = arc.lock();
         let (seq, payload, fin) = retransmit_head(&t);
+        if payload.is_empty() && fin == 0 {
+            recovery::rearm_rto(&mut t);
+            return;
+        }
+        // Recorded before it is sent: the ACK may be processed before the
+        // connection is locked again.
+        let end = seq
+            .wrapping_add(payload.len() as u32)
+            .wrapping_add(u32::from(fin != 0));
+        recovery::note_retransmit(&mut t, seq, end);
+        t.total_retrans = t.total_retrans.saturating_add(1);
         let blocks: Vec<SackBlock> = t.sack_book.blocks().to_vec();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
         let window = effective_advertised_window(&mut t);
         (seq, payload, fin, t.rcv_nxt, window, opts)
     };
-    if payload.is_empty() && fin == 0 {
-        // Nothing is outstanding, so the record that fired is stale.
-        // Returning here left the deadline in the past: the timer fired
-        // again on every tick, each firing counted as a retransmission, and
-        // the eighth reset an idle, fully acknowledged connection.
-        let mut t = arc.lock();
-        let una = t.snd_una;
-        t.retx_queue.retain(|f| !seq_leq(f.end_seq(), una));
-        t.flightsize = t
-            .retx_queue
-            .iter()
-            .fold(0u32, |sum, f| sum.saturating_add(f.len));
-        t.rtt.undo_back_off(before_backoff);
-        t.rto_count = t.rto_count.saturating_sub(1);
-        arm_retransmit_timer(&mut t);
-        return;
+    let iface = iface_for_tcb(&arc.lock());
+    // Without a route nothing is sent, and the timer backs off as if it had
+    // been (`tcp_retransmit_skb` returns a negative error).
+    let refused = iface.is_some_and(|iface| {
+        let frame = build_tcb_frame(
+            &iface,
+            &arc.lock(),
+            iface.mac,
+            seq,
+            ack,
+            FLAG_ACK | FLAG_PSH | fin,
+            window,
+            opt_bytes,
+            &payload,
+            iface.offloads.tx_checksum,
+            0,
+        );
+        emit_tcb_frame_on(
+            arc,
+            &iface,
+            frame,
+            offload_meta(&iface, None, false),
+            None,
+            false,
+        )
+        .is_err()
+            && iface.tx_backpressure().is_some()
+    });
+    let mut t = arc.lock();
+    // The buffer was rewound to snd_una: advance past what we resent so
+    // pump_send continues after it rather than double-sending. The lock
+    // was released since the rewind, though. If a sender or an ACK moved
+    // `snd_nxt` meanwhile, it also kept the send-buffer offset in step;
+    // marking and setting `snd_nxt` here regardless left the two apart
+    // (a range marked sent and never transmitted) or `snd_nxt` below
+    // `snd_una`. What was resent is then just a duplicate.
+    if t.snd_nxt == seq {
+        t.send_buf.mark_sent(payload.len());
+        t.snd_nxt = seq
+            .wrapping_add(payload.len() as u32)
+            .wrapping_add((fin != 0) as u32);
+        note_sent(&mut t);
     }
-    let iface = match iface_for_tcb(&arc.lock()) {
-        Some(i) => i,
-        None => return,
-    };
-    let frame = build_tcb_frame(
-        &iface,
-        &arc.lock(),
-        iface.mac,
-        seq,
-        ack,
-        FLAG_ACK | FLAG_PSH | fin,
-        window,
-        opt_bytes,
-        &payload,
-        iface.offloads.tx_checksum,
-        0,
-    );
-    let refused = emit_tcb_frame_on(
-        arc,
-        &iface,
-        frame,
-        offload_meta(&iface, None, false),
-        None,
-        false,
-    )
-    .is_err()
-        && iface.tx_backpressure().is_some();
-    {
-        let mut t = arc.lock();
-        // The buffer was rewound to snd_una: advance past what we resent so
-        // pump_send continues after it rather than double-sending. The lock
-        // was released since the rewind, though. If a sender or an ACK moved
-        // `snd_nxt` meanwhile, it also kept the send-buffer offset in step;
-        // marking and setting `snd_nxt` here regardless left the two apart
-        // (a range marked sent and never transmitted) or `snd_nxt` below
-        // `snd_una`. What was resent is then just a duplicate.
-        if t.snd_nxt == seq {
-            t.send_buf.mark_sent(payload.len());
-            t.snd_nxt = seq
-                .wrapping_add(payload.len() as u32)
-                .wrapping_add((fin != 0) as u32);
-            note_sent(&mut t);
-        }
-        t.total_retrans = t.total_retrans.saturating_add(1);
-        arm_retransmit_timer(&mut t);
-        if refused && t.retx_deadline_cycles != 0 {
-            // `tcp_retransmit_timer`: "Retransmission failed because of
-            // local congestion, let senders fight for local resources
-            // conservatively" — retry after TCP_RESOURCE_PROBE_INTERVAL,
-            // or the RTO if that is sooner. Linux leaves before
-            // `icsk_backoff++`: the peer never saw this attempt, so it
-            // neither doubles the RTO nor counts toward giving up. Counting
-            // it reset a healthy connection after eight probes — 3.5 s of a
-            // stalled or down device.
-            t.rtt.undo_back_off(before_backoff);
-            t.rto_count = t.rto_count.saturating_sub(1);
-            let probe = t.rtt.current_rto().min(TCP_RESOURCE_PROBE_INTERVAL_NS);
-            t.retx_deadline_cycles = narf_scheduler::narf_time::now_cycles()
-                .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(probe));
-            t.tcp_timer_reduce();
-        }
-    }
+    recovery::rto_sent(&mut t, una, refused);
 }
 
 fn tick_delayed_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
@@ -5026,33 +5045,6 @@ fn send_persist_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         0,
     );
     emit_tcb_frame(arc, &iface, frame, offload_meta(&iface, None, false));
-}
-
-/// `TCP_USER_TIMEOUT` enforcement (Linux `tcp_retransmit_timer`:
-/// when the time since the last ACK progress exceeds
-/// `icsk_user_timeout` while data is unacked, `tcp_write_err`
-/// aborts the connection instead of waiting out the retransmit
-/// give-up). The clock base matches `next_timer_cycles`: the later
-/// of last ACK progress and the oldest unacked segment's first
-/// transmission.
-fn tick_user_timeout(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
-    let err = {
-        let t = arc.lock();
-        if t.user_timeout_ns == 0 {
-            return;
-        }
-        let Some(oldest) = t.retx_queue.front() else {
-            return;
-        };
-        let base = t.last_progress_cycles.max(oldest.sent_at_cycles);
-        let deadline =
-            base.saturating_add(narf_scheduler::narf_time::ns_to_cycles(t.user_timeout_ns));
-        if narf_scheduler::narf_time::now_cycles() < deadline {
-            return;
-        }
-        write_err(&t)
-    };
-    abort_tcb(arc, err, DropCause::RetransmitGiveUp);
 }
 
 fn tick_keepalive(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
@@ -5151,6 +5143,22 @@ fn note_sent(t: &mut Tcb) {
     }
 }
 
+/// `tcp_check_probe_timer`: probe a closed receive window while data waits
+/// for it. With segments outstanding their retransmissions are the probes
+/// (`tcp_retransmit_timer`), so this timer runs only without any.
+fn check_probe_timer(t: &mut Tcb) {
+    if t.snd_wnd == 0
+        && t.retx_queue.is_empty()
+        && t.persist_deadline_cycles == 0
+        && (!t.send_buf.is_empty() || (t.fin_sent && t.snd_nxt == t.fin_seq))
+    {
+        t.persist_backoff_ns = PERSIST_INITIAL_NS;
+        t.persist_deadline_cycles = narf_scheduler::narf_time::now_cycles()
+            .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(PERSIST_INITIAL_NS));
+        t.tcp_timer_reduce();
+    }
+}
+
 pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     let (id, writable_before) = {
         let t = arc.lock();
@@ -5175,8 +5183,9 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         return;
     }
     loop {
-        let (chunks, seq, fin_flag, tso_arg, drained_all) = {
+        let (chunks, seq, fin_flag, tso_arg, old_high) = {
             let mut t = arc.lock();
+            let old_high = t.snd_high;
             let usable = t.usable_send_window();
             let mss = send_mss(&t);
             // TSO: if the memoized egress can segment, build one super-frame of
@@ -5205,15 +5214,7 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                 // not a zero-window condition — ACKs for the data in flight
                 // re-open it, and the RTO covers their loss. Arming here
                 // sent probes in the middle of fast recovery.
-                if t.snd_wnd == 0
-                    && t.persist_deadline_cycles == 0
-                    && (!t.send_buf.is_empty() || (t.fin_sent && t.snd_nxt == t.fin_seq))
-                {
-                    t.persist_backoff_ns = PERSIST_INITIAL_NS;
-                    t.persist_deadline_cycles = narf_scheduler::narf_time::now_cycles()
-                        .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(PERSIST_INITIAL_NS));
-                    t.tcp_timer_reduce();
-                }
+                check_probe_timer(&mut t);
                 break;
             }
             let unsent = t.send_buf.unsent_len() as u32;
@@ -5233,7 +5234,7 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                     }
                     t.snd_nxt = t.snd_nxt.wrapping_add(1);
                     note_sent(&mut t);
-                    (Vec::<Vec<u8>>::new(), seq, flags, None, true)
+                    (Vec::<Vec<u8>>::new(), seq, flags, None, old_high)
                 } else {
                     break;
                 }
@@ -5279,14 +5280,14 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                     starting_seq,
                     if attach_fin { FLAG_FIN } else { 0 },
                     tso_arg,
-                    drained,
+                    old_high,
                 )
             }
         };
         if chunks.is_empty() {
             if fin_flag != 0 {
                 // Pure FIN segment.
-                send_data(arc, seq, &[], FLAG_FIN, true, None, false);
+                send_data(arc, seq, &[], FLAG_FIN, old_high, None, false);
                 break;
             }
             break;
@@ -5304,10 +5305,9 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             // for a TSO-capable egress, so a single-MSS chunk or a non-TSO
             // egress sends normally.
             let seg_tso = tso_arg.filter(|&m| c.len() > m as usize);
-            send_data(arc, cur_seq, c, extra, true, seg_tso, !last);
+            send_data(arc, cur_seq, c, extra, old_high, seg_tso, !last);
             cur_seq = cur_seq.wrapping_add(c.len() as u32);
         }
-        let _ = drained_all;
         if fin_flag != 0 {
             break;
         }
@@ -5395,15 +5395,7 @@ fn pump_send_queued_once(
             if usable == 0 {
                 // Same rule as the batch sender: persist only for a closed
                 // receive window.
-                if t.snd_wnd == 0
-                    && t.persist_deadline_cycles == 0
-                    && (!t.send_buf.is_empty() || (t.fin_sent && t.snd_nxt == t.fin_seq))
-                {
-                    t.persist_backoff_ns = PERSIST_INITIAL_NS;
-                    t.persist_deadline_cycles = narf_scheduler::narf_time::now_cycles()
-                        .wrapping_add(narf_scheduler::narf_time::ns_to_cycles(PERSIST_INITIAL_NS));
-                    t.tcp_timer_reduce();
-                }
+                check_probe_timer(&mut t);
                 return;
             }
             let unsent = t.send_buf.unsent_len() as u32;
@@ -5517,6 +5509,7 @@ fn pump_send_queued_once(
             &marked.payload,
             flags,
             marked.tso,
+            marked.prev_high,
         );
         if sent == Err(TxRefusal::Busy) {
             let mut t = arc.lock();
@@ -5707,6 +5700,7 @@ fn send_data_queued(
     payload: &[u8],
     extra_flags: u8,
     tso_mss: Option<u16>,
+    old_high: u32,
 ) -> Result<(), TxRefusal> {
     if !payload.is_empty() {
         rxtx_note_tx();
@@ -5767,7 +5761,7 @@ fn send_data_queued(
     if extra_flags & FLAG_FIN != 0 {
         seq_len = seq_len.saturating_add(1);
     }
-    queue_retransmit(&mut t, seq, seq_len, FLAG_ACK | extra_flags);
+    queue_retransmit(&mut t, seq, seq_len, FLAG_ACK | extra_flags, old_high);
     arm_retransmit_timer(&mut t);
     Ok(())
 }
@@ -6055,6 +6049,34 @@ fn send_stateless_rst(
     }
 }
 
+/// The timer options a child takes over from its listener
+/// (`inet_csk_clone_lock` copies the whole `inet_connection_sock`).
+#[derive(Copy, Clone)]
+struct InheritedTimers {
+    syn_retries: u8,
+    rto_min_ns: u64,
+    rto_max_ns: u64,
+    user_timeout_ns: u64,
+}
+
+impl InheritedTimers {
+    fn of(listener: &Tcb) -> Self {
+        Self {
+            syn_retries: listener.syn_retries,
+            rto_min_ns: listener.rtt.rto_min_ns,
+            rto_max_ns: listener.rtt.rto_max_ns,
+            user_timeout_ns: listener.user_timeout_ns,
+        }
+    }
+
+    fn apply(self, child: &mut Tcb) {
+        child.syn_retries = self.syn_retries;
+        child.rtt.rto_min_ns = self.rto_min_ns;
+        child.rtt.rto_max_ns = self.rto_max_ns;
+        child.user_timeout_ns = self.user_timeout_ns;
+    }
+}
+
 fn accept_into_listen(
     listen_arc: &Arc<IrqSafeSpinLock<Tcb>>,
     src: [u8; 4],
@@ -6066,13 +6088,14 @@ fn accept_into_listen(
     // Only a SYN drives passive open. An ACK reaching a listener belongs to
     // no connection we know (e.g. one already torn down) — reset it
     // (RFC 9293 §3.10.7.2); anything else is silently dropped.
-    let (oif, net_ns_id, priority, max_pacing_rate) = {
+    let (oif, net_ns_id, priority, max_pacing_rate, timers) = {
         let listener = listen_arc.lock();
         (
             listener.oif,
             listener.net_ns_id,
             listener.priority,
             listener.max_pacing_rate,
+            InheritedTimers::of(&listener),
         )
     };
     if hdr.flags & FLAG_SYN == 0 {
@@ -6113,6 +6136,7 @@ fn accept_into_listen(
     child.priority = priority;
     child.max_pacing_rate = max_pacing_rate;
     child.oif = oif;
+    timers.apply(&mut child);
     child.egress = Some(dev.into());
     child.parent_listener = Some(parent_listener);
     child.in_syn_queue = true;
@@ -6160,9 +6184,14 @@ fn accept_into_listen6(
         &[]
     };
     let parsed = ParsedOptions::parse(opts);
-    let (net_ns_id, priority, max_pacing_rate) = {
+    let (net_ns_id, priority, max_pacing_rate, timers) = {
         let l = listen_arc.lock();
-        (l.net_ns_id, l.priority, l.max_pacing_rate)
+        (
+            l.net_ns_id,
+            l.priority,
+            l.max_pacing_rate,
+            InheritedTimers::of(&l),
+        )
     };
     let next_hop = crate::ipv6::route::lookup_in(net_ns_id, &src, None);
     let (iface_name, neighbor) = match next_hop {
@@ -6183,6 +6212,7 @@ fn accept_into_listen6(
         Tcb::new_active6(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss).with_net_ns(net_ns_id);
     child.priority = priority;
     child.max_pacing_rate = max_pacing_rate;
+    timers.apply(&mut child);
     child.parent_listener = Some(parent_listener);
     child.in_syn_queue = true;
     child.state = TcpState::SynReceived;
@@ -6301,7 +6331,7 @@ fn process_in_state(
     let state = arc.lock().state;
     match state {
         TcpState::SynSent => handle_in_syn_sent(arc, hdr, &parsed, payload),
-        TcpState::SynReceived => handle_in_syn_received(arc, hdr, payload),
+        TcpState::SynReceived => handle_in_syn_received(arc, hdr, &parsed, payload),
         TcpState::Established => handle_in_established(arc, hdr, &parsed, payload),
         TcpState::FinWait1 => handle_in_fin_wait1(arc, hdr, &parsed, payload),
         TcpState::FinWait2 => handle_in_fin_wait2(arc, hdr, &parsed, payload),
@@ -6677,17 +6707,8 @@ fn handle_in_syn_sent(
             do_shutdown(&mut t, Shutdown::Write);
         }
         t.tcp_timer_reduce();
-        // Take an RTT sample from the SYN's queue entry.
-        if let Some(seg) = t.retx_queue.pop_front() {
-            if !seg.retransmitted {
-                let elapsed =
-                    narf_scheduler::narf_time::now_cycles().wrapping_sub(seg.sent_at_cycles);
-                let rtt_ns = narf_scheduler::narf_time::cycles_to_ns(elapsed);
-                t.rtt.sample(rtt_ns);
-            }
-            t.flightsize = t.flightsize.saturating_sub(seg.len);
-        }
-        t.retx_deadline_cycles = 0;
+        // An RTT sample from the SYN's queue entry.
+        recovery::syn_acked(&mut t, parsed.timestamps.map(|(_, tsecr)| tsecr));
         t.last_progress_cycles = narf_scheduler::narf_time::now_cycles();
         t.tcp_timer_reduce();
     }
@@ -6703,7 +6724,12 @@ fn handle_in_syn_sent(
     crate::readiness::notify(id);
 }
 
-fn handle_in_syn_received(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload: &[u8]) {
+fn handle_in_syn_received(
+    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    hdr: &TcpHeader,
+    parsed: &ParsedOptions,
+    payload: &[u8],
+) {
     // Expecting ACK of our SYN.
     if hdr.flags & FLAG_ACK == 0 {
         return;
@@ -6732,16 +6758,7 @@ fn handle_in_syn_received(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payl
             do_shutdown(&mut t, Shutdown::Write);
         }
         t.tcp_timer_reduce();
-        if let Some(seg) = t.retx_queue.pop_front() {
-            if !seg.retransmitted {
-                let elapsed =
-                    narf_scheduler::narf_time::now_cycles().wrapping_sub(seg.sent_at_cycles);
-                let rtt_ns = narf_scheduler::narf_time::cycles_to_ns(elapsed);
-                t.rtt.sample(rtt_ns);
-            }
-            t.flightsize = t.flightsize.saturating_sub(seg.len);
-        }
-        t.retx_deadline_cycles = 0;
+        recovery::syn_acked(&mut t, parsed.timestamps.map(|(_, tsecr)| tsecr));
         t.last_progress_cycles = narf_scheduler::narf_time::now_cycles();
         t.tcp_timer_reduce();
     }
@@ -7287,7 +7304,8 @@ fn handle_ack(
         if let Some(sent_at) = sample {
             let rtt_ns = narf_scheduler::narf_time::cycles_to_ns(now.wrapping_sub(sent_at));
             if rtt_ns > 0 {
-                t.rtt.sample(rtt_ns);
+                let high = t.snd_high;
+                t.rtt.sample_acked(rtt_ns, ack, high);
                 sample_rtt_ns = Some(rtt_ns);
             }
         }
@@ -7325,6 +7343,11 @@ fn handle_ack(
             }
         }
         t.rto_count = 0;
+        if seq_geq(ack, t.loss.high_seq) {
+            // What the timeout found missing has arrived.
+            t.loss.ca_state = CaState::Open;
+            t.loss.retrans_stamp = None;
+        }
         t.tlp_probes_out = 0;
         t.keepalive_probes_sent = 0;
         t.last_progress_cycles = now;

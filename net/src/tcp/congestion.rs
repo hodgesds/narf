@@ -440,6 +440,21 @@ pub trait CongestionControl: Send + Sync + 'static {
     /// `cwnd ← MSS`, exit recovery.
     fn on_rto(&self, state: &mut CcState, in_flight: u32, now_cycles: u64, cycles_per_ms: u64);
 
+    /// `icsk_ca_ops->ssthresh`: set the slow-start threshold a window
+    /// reduction ends at, from the window as it is now. The caller moves the
+    /// window there (`tcp_init_cwnd_reduction`, `tcp_enter_loss`).
+    fn recalc_ssthresh(&self, state: &mut CcState, now_cycles: u64, cycles_per_ms: u64) {
+        state.note_loss_epoch(now_cycles, cycles_per_ms);
+        state.ssthresh = core::cmp::max(state.cwnd / 2, 2 * state.mss);
+    }
+
+    /// Whether the algorithm sets the window itself in every state
+    /// (`icsk_ca_ops->cong_control`, BBR), so that a congestion event does
+    /// not reduce it.
+    fn has_cong_control(&self) -> bool {
+        false
+    }
+
     /// Snapshot the current congestion window.
     fn cwnd(&self, state: &CcState) -> u32 {
         state.cwnd
@@ -838,6 +853,16 @@ impl CongestionControl for Bbr {
         // so recovery-exit deflation (`clear_recovery_if_passed`)
         // and the generic pacing fallback see no phantom slow start.
         state.ssthresh = state.cwnd;
+    }
+
+    fn recalc_ssthresh(&self, state: &mut CcState, now_cycles: u64, cycles_per_ms: u64) {
+        // `bbr_ssthresh` keeps the window.
+        state.note_loss_epoch(now_cycles, cycles_per_ms);
+        state.ssthresh = state.cwnd;
+    }
+
+    fn has_cong_control(&self) -> bool {
+        true
     }
 
     fn pacing_rate(&self, state: &CcState) -> Option<u64> {

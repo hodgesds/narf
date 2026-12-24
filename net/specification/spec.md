@@ -2007,7 +2007,9 @@ RTO and delayed-ACK deadline, congestion window, and slow-start threshold.
 metrics, MSS/window values, queue depth, and retransmission state. Metrics the
 stack does not track are omitted and the socket ABI reports them as zero.
 Per-TCB transport controls are effective, not passive metadata:
-`TCP_SYNCNT` selects the SYN retransmit limit and blocking-connect deadline;
+`TCP_SYNCNT` selects the SYN retransmit limit and blocking-connect deadline
+(0, a socket that never set it, takes `net.ipv4.tcp_syn_retries`);
+`TCP_RTO_MAX_MS` / `TCP_RTO_MIN_US` bound the retransmission timeout;
 `TCP_NOTSENT_LOWAT` backpressures writes at the unsent-byte threshold;
 `TCP_THIN_LINEAR_TIMEOUTS` suppresses exponential RTO growth for thin flights;
 `TCP_THIN_DUPACK` is retained as Linux's accepted no-op (and reads back zero);
@@ -2743,7 +2745,7 @@ hook (or, for a driver with `tx_uses_picked_queue`, `try_xmit_copy` /
 `try_xmit_requeue` on the picked queue). If the device refuses it there and
 has not stopped its queue: a pure ACK stays owed and is retried from the
 delayed-ACK timer (`__tcp_send_ack`'s fallback); an RTO retransmission is
-retried after `min(RTO, TCP_RESOURCE_PROBE_INTERVAL)`; SYN, FIN and fast
+retried after `TCP_RESOURCE_PROBE_INTERVAL` (500 ms); SYN, FIN and fast
 retransmissions are covered by their retransmission timers; RST and non-TCP
 frames are dropped and counted. A refusal from a driver that stopped its
 queue is requeued in the qdisc (`dev_requeue_skb`). A run of the qdisc that
@@ -2782,11 +2784,31 @@ neighbour table's periodic GC (`neigh_periodic_work`: every 15 s once the
 table holds `gc_thresh1` entries, drop FAILED entries and unused ones past
 `GC_STALETIME`). No sleep pump scans connections, queues or neighbours.
 
-A TCP connection's retransmission limit counts consecutive timeouts without
-an advancing acknowledgment. An ACK that advances `SND.UNA` renews the retry
-budget, including when it acknowledges retransmitted data. The backed-off
-timer interval remains in effect until a usable RTT measurement arrives
-(RFC 6298 §3 and §5).
+### TCP retransmission timeout (`tcp::retransmit`, `tcp::recovery`)
+
+The estimator is `tcp_rtt_estimator`: `RTO = SRTT + rttvar`, where `rttvar`
+follows four mean deviations up at once, comes down a quarter of the way per
+round trip and never goes under `tcp_rto_min_us` (200 ms). So the timeout is
+at least 200 ms above the round-trip time. Back-off doubles it up to
+`tcp_rto_max_ms` (120 s) and lasts until a usable RTT measurement arrives.
+
+`tcp_retransmit_timer` / `tcp_write_timeout` decide when to give up. The
+limits are times, not counts: a connection ends when its first unanswered
+retransmission is as old as `tcp_retries2` (15) retransmissions would take
+starting from 200 ms, 924.6 s; an orphan gets `tcp_orphan_retries` (0 stands
+for 8, 102.2 s); `TCP_USER_TIMEOUT` replaces the time, and the timer is
+brought forward to it. After `tcp_retries1` (3) the route is looked up again
+and, with `tcp_mtu_probing`, the segment size lowered (nothing searches back
+up). An ACK that advances `SND.UNA` renews the budget. An active open gets
+`tcp_syn_linear_timeouts` (4) timeouts of 1 s and then `tcp_syn_retries` (6)
+that back off; a SYN-ACK gets `tcp_synack_retries` (5). A handshake that
+resent its SYN starts with an unreduced `ssthresh`, and with a timeout of 3 s
+if no round trip could be measured.
+
+When the peer closes its window over data in flight, the retransmissions are
+its window probes: they back off, count as no timeout, and end the connection
+only after `2 * tcp_rto_max_ms` without any ACK. The separate zero-window
+probe timer runs only with nothing in flight.
 
 ### Receive batches
 

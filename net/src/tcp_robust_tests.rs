@@ -2754,7 +2754,7 @@ kernel_test_in!(
 /// every RTO retransmission. Linux retries those every
 /// TCP_RESOURCE_PROBE_INTERVAL without counting them (`tcp_retransmit_timer`
 /// leaves before `icsk_backoff++`). Counting them reset the connection after
-/// eight probes, 3.5 s into the stall.
+/// eight probes, 3.5 s into the stall. Giving up is a matter of time.
 fn smoke_tx_refused_rto_retransmission_is_not_an_attempt() -> TestResult {
     let (_nic, id, _) = backpressure_conn("txbp7", [10, 101, 0, 1], 7_928);
     let Some(arc) = lookup_tcb(id) else {
@@ -2817,7 +2817,7 @@ fn smoke_ack_progress_renews_retransmit_budget() -> TestResult {
     let Some(arc) = lookup_tcb(id) else {
         return TestResult::Fail("connection missing");
     };
-    for index in 0..=crate::tcp::retransmit::MAX_RETRANSMITS {
+    for index in 0..20u32 {
         if send(id, &[1]) != Ok(1) {
             return TestResult::Fail("write failed after previous data was acknowledged");
         }
@@ -3561,3 +3561,145 @@ fn smoke_late_tick_runs_probe_or_rto() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tcp/robust", smoke_late_tick_runs_probe_or_rto);
+
+/// Seconds before now, as a cycle stamp.
+fn seconds_ago(secs: u64) -> u64 {
+    narf_scheduler::narf_time::now_cycles().wrapping_sub(narf_scheduler::narf_time::ns_to_cycles(
+        secs * 1_000_000_000,
+    ))
+}
+
+/// Let the retransmission timer of `id` fire now.
+fn force_rto(id: u32) {
+    let _ = __with_tcb_mut(id, |t| t.retx_deadline_cycles = 1);
+    tick(id);
+}
+
+/// `tcp_syn_linear_timeouts`: the first four SYN timeouts do not back off
+/// and come on top of `TCP_SYNCNT` (`tcp_write_timeout`,
+/// `tcp_retransmit_timer`).
+fn smoke_syn_timeouts_are_linear_then_back_off() -> TestResult {
+    let local = [10, 80, 0, 1];
+    let peer = reset("tcp-syn-lin", local);
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    let options = tcp_core::ConnectOptions {
+        syn_retries: 1,
+        ..Default::default()
+    };
+    let Ok(id) = tcp_core::connect_start_in(0, peer, 80, options) else {
+        return TestResult::Fail("the SYN was not sent");
+    };
+    let mut rtos = Vec::new();
+    for _ in 0..5 {
+        force_rto(id);
+        match __with_tcb(id, |t| t.rtt.current_rto() / 1_000_000) {
+            Some(ms) => rtos.push(ms),
+            None => return TestResult::Fail("the open was given up too early"),
+        }
+    }
+    if rtos != [1_000, 1_000, 1_000, 1_000, 2_000] {
+        return TestResult::Fail("SYN timeouts: want four of 1 s, then back-off");
+    }
+    let syns = tcp_frames(&drain())
+        .iter()
+        .filter(|f| frame_flags(f) & FLAG_SYN != 0)
+        .count();
+    if syns != 6 {
+        return TestResult::Fail("want one SYN and five retransmissions");
+    }
+    force_rto(id);
+    if lookup_tcb(id).is_some() {
+        return TestResult::Fail("the open outlived TCP_SYNCNT plus the linear timeouts");
+    }
+    if tcp_core::take_sock_error(id) != narf_lib::errno::ETIMEDOUT as i32 {
+        return TestResult::Fail("the open did not end with ETIMEDOUT");
+    }
+    tcp_core::release(id);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_syn_timeouts_are_linear_then_back_off
+);
+
+/// The peer closed its window over data in flight. Its retransmissions are
+/// window probes then: they back off, but are not timeouts, and the
+/// connection lives while the peer answers (`tcp_retransmit_timer`,
+/// `tcp_rtx_probe0_timed_out`).
+fn smoke_rto_with_a_closed_window_keeps_probing() -> TestResult {
+    const PORT: u16 = 40_210;
+    let local = [10, 81, 0, 1];
+    let peer = reset("tcp-rtx-wnd0", local);
+    let id = established(local, PORT, peer, 80);
+    if send(id, &[9; 400]) != Ok(400) {
+        return TestResult::Fail("setup: send failed");
+    }
+    let shut = || {
+        inject(Seg {
+            flags: FLAG_ACK,
+            ack: 0x10000,
+            window: 0,
+            ..syn(local, PORT, peer, 80, 0x20000)
+        });
+    };
+    shut();
+    let _ = drain();
+    for _ in 0..20 {
+        force_rto(id);
+        shut();
+    }
+    // Longer than `tcp_retries2` allows without an answer.
+    let _ = __with_tcb_mut(id, |t| t.loss.retrans_stamp = Some(seconds_ago(1_000)));
+    let _ = drain();
+    force_rto(id);
+    if __with_tcb(id, |t| {
+        (t.snd_wnd, t.rto_count, t.rtt.current_rto() / 1_000_000)
+    }) != Some((0, 0, 120_000))
+    {
+        return TestResult::Fail(
+            "closed-window probes were counted as timeouts or did not back off",
+        );
+    }
+    if !drain().iter().any(|f| frame_payload_len(f) == 400) {
+        return TestResult::Fail("the segment was not resent into the closed window");
+    }
+    // Silence for more than twice `tcp_rto_max`.
+    let _ = __with_tcb_mut(id, |t| t.last_progress_cycles = seconds_ago(241));
+    force_rto(id);
+    if lookup_tcb(id).is_some() {
+        return TestResult::Fail("a peer silent for 240 s kept the connection");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_rto_with_a_closed_window_keeps_probing
+);
+
+/// A connection no socket owns gets `tcp_orphan_retries` (0 stands for 8:
+/// 102.2 s), and none once its timeout reached the maximum
+/// (`tcp_orphan_retries`).
+fn smoke_orphan_gives_up_sooner() -> TestResult {
+    const PORT: u16 = 40_211;
+    let local = [10, 82, 0, 1];
+    let peer = reset("tcp-orphan-rto", local);
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    let id = established(local, PORT, peer, 80);
+    if send(id, &[9; 400]) != Ok(400) {
+        return TestResult::Fail("setup: send failed");
+    }
+    let _ = __with_tcb_mut(id, |t| t.orphan = true);
+    force_rto(id);
+    let _ = __with_tcb_mut(id, |t| t.loss.retrans_stamp = Some(seconds_ago(102)));
+    force_rto(id);
+    if __with_tcb(id, |t| t.rto_count) != Some(2) {
+        return TestResult::Fail("the orphan was given up before 102.2 s");
+    }
+    let _ = __with_tcb_mut(id, |t| t.loss.retrans_stamp = Some(seconds_ago(103)));
+    force_rto(id);
+    if lookup_tcb(id).is_some() {
+        return TestResult::Fail("the orphan outlived tcp_orphan_retries");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_orphan_gives_up_sooner);

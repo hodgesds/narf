@@ -7050,7 +7050,8 @@ fn smoke_tcp_rtt_first_sample_seeds() -> TestResult {
     if e.srtt_ns != 100_000_000 {
         return TestResult::Fail("SRTT should = R on first measurement");
     }
-    if e.rttvar_ns != 50_000_000 {
+    // `mdev` is four deviations, as `tp->mdev_us`.
+    if e.mdev_ns / 4 != 50_000_000 {
         return TestResult::Fail("RTTVAR should = R/2 on first measurement");
     }
     if e.current_rto() != 300_000_000 {
@@ -7090,20 +7091,30 @@ fn smoke_tcp_rto_doubles_on_backoff() -> TestResult {
 }
 kernel_test_in!("net/tcp", smoke_tcp_rto_doubles_on_backoff);
 
-fn smoke_tcp_rto_gives_up_after_seven() -> TestResult {
-    use crate::tcp::retransmit::{RttEstimator, MAX_RETRANSMITS};
-    let mut e = RttEstimator::new();
-    for _ in 0..MAX_RETRANSMITS {
-        if !e.back_off() {
-            return TestResult::Fail("back_off shouldn't give up before MAX_RETRANSMITS");
+/// `net.ipv4.tcp_retries2` counts time, not retransmissions
+/// (`retransmits_timed_out`): 15 retries from 200 ms are 924.6 s.
+fn smoke_tcp_retries_are_a_time_bound() -> TestResult {
+    use crate::tcp::recovery::model_timeout_ns;
+    const MS: u64 = 1_000_000;
+    for (retries, base_ms, want_ms) in [
+        (0, 200, 200),
+        (3, 200, 3_000),
+        (8, 200, 102_200),
+        (9, 200, 204_600),
+        (15, 200, 924_600),
+        (6, 1_000, 127_000),
+    ] {
+        if model_timeout_ns(retries, base_ms * MS, 120_000 * MS) != want_ms * MS {
+            return TestResult::Fail("tcp_model_timeout differs from Linux");
         }
     }
-    if e.back_off() {
-        return TestResult::Fail("back_off must return false after MAX_RETRANSMITS");
+    // The ceiling is `tcp_rto_max_ms`.
+    if model_timeout_ns(4, 200 * MS, 1_000 * MS) != 2_400 * MS {
+        return TestResult::Fail("tcp_model_timeout ignores the RTO ceiling");
     }
     TestResult::Pass
 }
-kernel_test_in!("net/tcp", smoke_tcp_rto_gives_up_after_seven);
+kernel_test_in!("net/tcp", smoke_tcp_retries_are_a_time_bound);
 
 fn smoke_tcp_cong_starts_with_iw10() -> TestResult {
     use crate::tcp::congestion::CcState;

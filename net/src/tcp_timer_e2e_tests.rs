@@ -11,7 +11,7 @@
 //!
 //! - RTT sampling / EWMA (RFC 6298 §2)
 //! - RTO floor / ceiling clamping
-//! - RTO exponential back-off + 7-strike give-up
+//! - RTO exponential back-off + give-up after the time of tcp_retries2
 //! - Karn's algorithm — no RTT sample on retransmitted segments
 //! - CUBIC slow-start, ssthresh halving, cubic-curve growth
 //! - Fast retransmit on 3 dup-ACKs + fast-recovery exit
@@ -75,7 +75,7 @@ use crate::tcp::core::{
     lookup_tcb, send, send_errno, shutdown, tick_retransmit, ConnectOptions, KEEPALIVE_IDLE_NS,
     PERSIST_INITIAL_NS, PERSIST_MAX_NS,
 };
-use crate::tcp::retransmit::{RttEstimator, MAX_RETRANSMITS, RTO_MAX_NS, RTO_MIN_NS};
+use crate::tcp::retransmit::{RttEstimator, RTO_MAX_NS, RTO_MIN_NS};
 use crate::tcp::sack::{SackBlock, SackBook, SenderScoreboard};
 use crate::tcp::state_machine::{Shutdown, TcpState};
 
@@ -313,7 +313,7 @@ fn establish_server_side(
 // After the very first sample of R ms:
 //   SRTT   = R
 //   RTTVAR = R / 2
-//   RTO    = SRTT + 4 * RTTVAR = 3 * R  (clamped to RTO_MIN if too small)
+//   RTO    = SRTT + max(4 * RTTVAR, RTO_MIN)
 
 fn smoke_rtt_first_sample_seeds_srtt_and_rttvar() -> TestResult {
     let mut e = RttEstimator::new();
@@ -327,10 +327,11 @@ fn smoke_rtt_first_sample_seeds_srtt_and_rttvar() -> TestResult {
     if e.srtt_ns != 100_000_000 {
         return TestResult::Fail("SRTT not 100ms after first sample");
     }
-    if e.rttvar_ns != 50_000_000 {
+    // `mdev` is four deviations, as `tp->mdev_us`.
+    if e.mdev_ns / 4 != 50_000_000 {
         return TestResult::Fail("RTTVAR not 50ms (R/2) after first sample");
     }
-    // RTO = SRTT + max(G, 4*RTTVAR) = 100ms + 200ms = 300ms.
+    // RTO = SRTT + max(RTO_MIN, 4*RTTVAR) = 100ms + 200ms = 300ms.
     if e.current_rto() != 300_000_000 {
         return TestResult::Fail("RTO not 300ms after first sample");
     }
@@ -379,52 +380,35 @@ kernel_test_in!("net/tcp/timer", smoke_rtt_ewma_smoothing_across_samples);
 fn smoke_rto_floor_200ms() -> TestResult {
     let mut e = RttEstimator::new();
     e.sample(5_000_000); // 5 ms RTT
-    let rto = e.current_rto();
-    if rto < RTO_MIN_NS {
-        return TestResult::Fail("RTO below 200ms floor after tiny RTT sample");
-    }
-    if rto != RTO_MIN_NS {
-        // RTO = SRTT + 4*RTTVAR = 5ms + 4*(2.5ms) = 15ms < 200ms → clamp.
-        // We just require it's at the floor, not above it by much.
-        if rto > RTO_MIN_NS * 2 {
-            return TestResult::Fail("RTO not clamped close to floor");
-        }
+                         // `rttvar` has the floor, so the RTO is 200 ms above the round trip.
+    if e.current_rto() != RTO_MIN_NS + 5_000_000 {
+        return TestResult::Fail("RTO is not SRTT + 200ms after tiny RTT sample");
     }
     TestResult::Pass
 }
 kernel_test_in!("net/tcp/timer", smoke_rto_floor_200ms);
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Smoke 4 — RTO ceiling clamp after 8 back-offs: capped at 60s
+// Smoke 4 — RTO ceiling clamp after back-offs: capped at 120s
 // ═══════════════════════════════════════════════════════════════════════════
 //
-// RFC 6298 §2.5: RTO must not exceed 60 seconds regardless of back-off.
-// Linux: `TCP_RTO_MAX` = 120s by default; we use 60s.
+// Linux: `TCP_RTO_MAX` = 120s, the default `net.ipv4.tcp_rto_max_ms`.
 
-fn smoke_rto_ceiling_60s_after_back_offs() -> TestResult {
+fn smoke_rto_ceiling_120s_after_back_offs() -> TestResult {
     let mut e = RttEstimator::new();
     // Seed with a modest RTT so back-off starts from a real value.
     e.sample(200_000_000); // 200 ms
 
-    // Apply 8 back-offs.
-    let mut i = 0;
-    while i < 8 {
-        if !e.back_off() {
-            break;
-        }
-        i += 1;
+    // 600 ms doubled eight times is 153.6 s.
+    for _ in 0..8 {
+        e.back_off();
     }
-    let rto = e.current_rto();
-    if rto > RTO_MAX_NS {
-        return TestResult::Fail("RTO exceeded 60s ceiling after 8 back-offs");
-    }
-    // Must also not be 0.
-    if rto < RTO_MIN_NS {
-        return TestResult::Fail("RTO below floor after 8 back-offs");
+    if e.current_rto() != RTO_MAX_NS {
+        return TestResult::Fail("RTO not at the 120s ceiling after 8 back-offs");
     }
     TestResult::Pass
 }
-kernel_test_in!("net/tcp/timer", smoke_rto_ceiling_60s_after_back_offs);
+kernel_test_in!("net/tcp/timer", smoke_rto_ceiling_120s_after_back_offs);
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Smoke 5 — RTO fires retransmit of oldest unACKed segment
@@ -607,11 +591,8 @@ fn smoke_rto_exponential_back_off_three_rounds() -> TestResult {
     // Manually set rto_ns to the clamped minimum for precision.
     let rto_initial = e.current_rto();
 
-    for i in 0..3 {
-        if !e.back_off() {
-            return TestResult::Fail("back_off returned false before 3 rounds");
-        }
-        let _ = i;
+    for _ in 0..3 {
+        e.back_off();
     }
     let rto_after = e.current_rto();
     // Must be 8× the initial value, capped to RTO_MAX.
@@ -624,13 +605,15 @@ fn smoke_rto_exponential_back_off_three_rounds() -> TestResult {
 kernel_test_in!("net/tcp/timer", smoke_rto_exponential_back_off_three_rounds);
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Smoke 8 — 7-strike give-up: connection dropped after MAX_RETRANSMITS
+// Smoke 8 — Give-up after the time tcp_retries2 stands for
 // ═══════════════════════════════════════════════════════════════════════════
 //
-// Linux: `net.ipv4.tcp_retries2` = 15 by default; NARF uses 7.
-// `tcp_retransmit_timer` → `tcp_write_err` after `icsk_retransmits > R2`.
+// Linux: `net.ipv4.tcp_retries2` = 15 is not a count. `tcp_write_timeout`
+// gives up once the first retransmission is as old as 15 of them would be
+// with the timeout doubling from 200 ms to 120 s: 924.6 s. (NARF used to
+// drop the connection after seven retransmissions, under a minute.)
 
-fn smoke_seven_strike_give_up() -> TestResult {
+fn smoke_gives_up_after_the_time_of_retries2() -> TestResult {
     const IFACE: &str = "tcp-timer-s8";
     const LOCAL_IP: [u8; 4] = [10, 0, 53, 1];
     const GW: [u8; 4] = [10, 0, 53, 1];
@@ -648,34 +631,40 @@ fn smoke_seven_strike_give_up() -> TestResult {
     // Queue some data (to arm the retransmit timer).
     match send(child_id, &[0xDDu8; 20]) {
         Ok(n) if n > 0 => {}
-        _ => return TestResult::Fail("send(20) failed in 7-strike smoke"),
+        _ => return TestResult::Fail("send(20) failed in give-up smoke"),
     }
     let _ = timer_drain_captured();
-
-    // Fire RTO 7+1 times (MAX_RETRANSMITS + 1 to trigger give-up).
-    for _round in 0..=(MAX_RETRANSMITS as usize) {
-        // Force deadline expiry.
+    let fire = |age_ms: u64| {
         if let Some(arc) = lookup_tcb(child_id) {
             let mut t = arc.lock();
+            if age_ms != 0 {
+                let now = narf_scheduler::narf_time::now_cycles();
+                let age = narf_scheduler::narf_time::ns_to_cycles(age_ms * 1_000_000);
+                t.loss.retrans_stamp = Some(now.wrapping_sub(age));
+            }
             t.retx_deadline_cycles = 1;
             drop(t);
-            drop(arc);
-            if let Some(arc2) = lookup_tcb(child_id) {
-                tick_retransmit(&arc2);
-            }
+            tick_retransmit(&arc);
         }
         let _ = timer_drain_captured();
+    };
+    // Any number of timeouts that took no time.
+    for _ in 0..20 {
+        fire(0);
     }
-
-    // After MAX_RETRANSMITS+1 give-ups, the TCB should be gone.
+    fire(924_000);
+    if __with_tcb(child_id, |t| (t.rto_count, t.rtt.current_rto())) != Some((21, RTO_MAX_NS)) {
+        return TestResult::Fail("gave up before the time of tcp_retries2, or RTO not at 120 s");
+    }
+    fire(925_000);
     if lookup_tcb(child_id).is_some() {
-        return TestResult::Fail("TCB still alive after 7-strike give-up");
+        return TestResult::Fail("TCB still alive after the time of tcp_retries2");
     }
 
     let _ = close(listen_id);
     TestResult::Pass
 }
-kernel_test_in!("net/tcp/timer", smoke_seven_strike_give_up);
+kernel_test_in!("net/tcp/timer", smoke_gives_up_after_the_time_of_retries2);
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Smoke 9 — Slow start: cwnd grows by ~1 MSS per ACK'd MSS
@@ -1058,8 +1047,10 @@ fn smoke_zero_window_persist_timer() -> TestResult {
     }
     let _ = timer_drain_captured();
 
-    // Advertise window = 0 from the peer — pump_send must arm the persist timer.
-    let snd_una = __with_tcb(child_id, |t| t.snd_una).unwrap_or(0);
+    // The peer acknowledges the data and closes its window; what is written
+    // next must arm the persist timer. (With data still outstanding Linux
+    // leaves the probing to its retransmission, `tcp_check_probe_timer`.)
+    let snd_nxt = __with_tcb(child_id, |t| t.snd_nxt).unwrap_or(0);
     let client_seq: u32 = 0x1500_0001;
     let zero_win = build_tcp_seg(TcpSegSpec {
         src_ip: LOCAL_IP,
@@ -1067,12 +1058,15 @@ fn smoke_zero_window_persist_timer() -> TestResult {
         src_port: CLIENT_PORT,
         dst_port: SERVER_PORT,
         seq: client_seq,
-        ack: snd_una,
+        ack: snd_nxt,
         flags: FLAG_ACK,
         window: 0, // window = 0
         payload: &[],
     });
     handle_segment(LOCAL_IP, LOCAL_IP, &zero_win[ETH_HDR_LEN + IPV4_HDR_LEN..]);
+    if send(child_id, &[0xEFu8; 100]) != Ok(100) {
+        return TestResult::Fail("the write into the closed window was not queued");
+    }
     let _ = timer_drain_captured();
 
     // Verify persist timer was armed.
@@ -1251,8 +1245,11 @@ fn smoke_keepalive_close_wait() -> TestResult {
 }
 kernel_test_in!("net/tcp/timer", smoke_keepalive_close_wait);
 
-// Smoke 17c — TCP_USER_TIMEOUT aborts unacked data (#4083 item 1):
-// stored-only before; now the retransmit timer bounds it.
+// Smoke 17c — TCP_USER_TIMEOUT aborts unacked data (#4083 item 1).
+// `tcp_write_timeout` measures it from the first retransmission, and
+// `tcp_clamp_rto_to_user_timeout` brings the timer forward so that it fires
+// when the time is up. (NARF used to count from the last ACK and to abort
+// without a single retransmission.)
 fn smoke_tcp_user_timeout_aborts_unacked() -> TestResult {
     const IFACE: &str = "tcp-timer-s17c";
     const LOCAL_IP: [u8; 4] = [10, 0, 56, 3];
@@ -1266,26 +1263,34 @@ fn smoke_tcp_user_timeout_aborts_unacked() -> TestResult {
     if send(child_id, &[0xABu8; 10]).is_err() {
         return TestResult::Fail("send failed");
     }
-    if __with_tcb(child_id, |t| t.retx_queue.is_empty()).unwrap_or(true) {
-        return TestResult::Fail("no unacked segment queued");
-    }
-    // 1 s user timeout; last ACK progress and the oldest unacked
-    // segment are both 2 s old, so the next tick must abort rather
-    // than retransmit.
-    let now_cyc = narf_scheduler::narf_time::now_cycles();
-    let two_sec = narf_scheduler::narf_time::ns_to_cycles(2_000_000_000);
-    __with_tcb_mut(child_id, |t| {
+    let Some(arc) = lookup_tcb(child_id) else {
+        return TestResult::Fail("connection vanished");
+    };
+    let ns = narf_scheduler::narf_time::ns_to_cycles;
+    // The first timeout retransmits, whatever the data's age.
+    {
+        let mut t = arc.lock();
         t.user_timeout_ns = 1_000_000_000;
-        t.last_progress_cycles = now_cyc.wrapping_sub(two_sec);
-        if let Some(seg) = t.retx_queue.front_mut() {
-            seg.sent_at_cycles = now_cyc.wrapping_sub(two_sec);
-        }
-        // Keep the RTO itself from firing first in this tick.
-        t.retx_deadline_cycles = now_cyc.saturating_add(two_sec);
-    });
-    if let Some(arc) = lookup_tcb(child_id) {
-        tick_retransmit(&arc);
+        // A back-off that would pass the user timeout.
+        t.rtt.rto_ns = 5_000_000_000;
+        t.retx_deadline_cycles = 1;
     }
+    tick_retransmit(&arc);
+    let now_cyc = narf_scheduler::narf_time::now_cycles();
+    let Some((count, deadline)) = __with_tcb(child_id, |t| (t.rto_count, t.retx_deadline_cycles))
+    else {
+        return TestResult::Fail("TCP_USER_TIMEOUT aborted before a retransmission");
+    };
+    if count != 1 || deadline.saturating_sub(now_cyc) > ns(1_000_000_000) {
+        return TestResult::Fail("the RTO was not brought forward to the user timeout");
+    }
+    {
+        let mut t = arc.lock();
+        t.loss.retrans_stamp =
+            Some(narf_scheduler::narf_time::now_cycles().wrapping_sub(ns(1_000_000_000)));
+        t.retx_deadline_cycles = 1;
+    }
+    tick_retransmit(&arc);
     if lookup_tcb(child_id).is_some() {
         return TestResult::Fail("TCP_USER_TIMEOUT did not abort the connection");
     }
