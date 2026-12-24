@@ -779,7 +779,7 @@ pub fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8; 16], m
                 );
             }
             Pending6::Icmp(packet) => {
-                let _ = emit_icmp6_frame_prio(
+                let _ = xmit_icmp6(
                     &iface,
                     mac,
                     packet.source,
@@ -1022,6 +1022,22 @@ pub fn send_udp_tstamped(
         udps.push(udp);
     }
     let hop_limit = if hop_limit == 0 { 64 } else { hop_limit };
+    // Before the neighbour is looked up: nobody is asked for the address of a
+    // datagram that does not go out, and what waits for one has passed.
+    let passes = udps.iter().all(|udp| {
+        passes_out(
+            &iface,
+            source,
+            destination,
+            NEXT_HEADER_UDP,
+            hop_limit,
+            traffic_class,
+            udp,
+        )
+    });
+    if !passes {
+        return Err(Udp6SendError::NotPermitted);
+    }
     let destination_mac = if destination[0] == 0xff {
         [
             0x33,
@@ -1197,6 +1213,7 @@ fn passes_loopback(net_ns_id: u64, header: Ipv6Header, body: &[u8]) -> Option<bo
     passes(&crate::netfilter::HOOKS_OUT, "", "lo").then(|| passes(&HOOKS_IN, "lo", ""))
 }
 
+/// Send a UDP datagram that the netfilter hooks have let out ([`passes_out`]).
 #[allow(clippy::too_many_arguments)]
 fn emit_udp6(
     iface: &crate::iface::NetIfaceSnapshot,
@@ -1217,17 +1234,6 @@ fn emit_udp6(
         rx_queue: None,
         edt_ns,
     };
-    if !passes_out(
-        iface,
-        source,
-        destination,
-        NEXT_HEADER_UDP,
-        hop_limit,
-        traffic_class,
-        udp,
-    ) {
-        return Err(Udp6SendError::NotPermitted);
-    }
     if crate::xfrm::active()
         && crate::xfrm::output::local_out6(
             iface.net_ns_id,
@@ -1498,11 +1504,8 @@ pub enum Icmp6SendError {
     RateLimited,
 }
 
-/// Emit one ICMPv6 message on an already-resolved interface: stamp
-/// the pseudo-header checksum (bytes 2..4 are zeroed first, so a body
-/// whose checksum a builder already filled is re-stamped, not
-/// double-counted), build the Ethernet + IPv6 frame, and hand it to
-/// the device.
+/// Emit one ICMPv6 message on an already-resolved interface: make it
+/// ([`icmp6_out`]) and hand its frame to the device ([`xmit_icmp6`]).
 fn emit_icmp6_frame(
     iface: &crate::iface::NetIfaceSnapshot,
     dst_mac: [u8; 6],
@@ -1511,19 +1514,21 @@ fn emit_icmp6_frame(
     hop_limit: u8,
     body: &[u8],
 ) -> Result<(), Icmp6SendError> {
-    emit_icmp6_frame_prio(iface, dst_mac, src_ip, dst_ip, hop_limit, body, 0)
+    let body = icmp6_out(iface, src_ip, dst_ip, hop_limit, body)?;
+    xmit_icmp6(iface, dst_mac, src_ip, dst_ip, hop_limit, &body, 0)
 }
 
-/// [`emit_icmp6_frame`] with `skb->priority`.
-fn emit_icmp6_frame_prio(
+/// An ICMPv6 message that may leave through `iface`: with its pseudo-header
+/// checksum (bytes 2..4 are zeroed first, so a body whose checksum a builder
+/// already filled is re-stamped, not double-counted), and let out by the
+/// netfilter hooks.
+fn icmp6_out(
     iface: &crate::iface::NetIfaceSnapshot,
-    dst_mac: [u8; 6],
     src_ip: [u8; 16],
     dst_ip: [u8; 16],
     hop_limit: u8,
     body: &[u8],
-    priority: u32,
-) -> Result<(), Icmp6SendError> {
+) -> Result<Vec<u8>, Icmp6SendError> {
     if body.len() < ICMPV6_HDR_LEN || ETH_HDR_LEN + IPV6_HDR_LEN + body.len() > iface.mtu as usize {
         return Err(Icmp6SendError::MessageTooLong);
     }
@@ -1547,6 +1552,19 @@ fn emit_icmp6_frame_prio(
     ) {
         return Err(Icmp6SendError::NotPermitted);
     }
+    Ok(body)
+}
+
+/// Send what [`icmp6_out`] made, with `skb->priority`.
+fn xmit_icmp6(
+    iface: &crate::iface::NetIfaceSnapshot,
+    dst_mac: [u8; 6],
+    src_ip: [u8; 16],
+    dst_ip: [u8; 16],
+    hop_limit: u8,
+    body: &[u8],
+    priority: u32,
+) -> Result<(), Icmp6SendError> {
     if crate::xfrm::active()
         && crate::xfrm::output::local_out6(
             iface.net_ns_id,
@@ -1555,7 +1573,7 @@ fn emit_icmp6_frame_prio(
             NEXT_HEADER_ICMPV6,
             hop_limit,
             0,
-            &body,
+            body,
             iface.mtu,
         )
     {
@@ -1570,7 +1588,7 @@ fn emit_icmp6_frame_prio(
             dst_ip,
             next_header: NEXT_HEADER_ICMPV6,
             hop_limit,
-            body: &body,
+            body,
         },
         0,
         crate::iface::TxSkbInfo {
@@ -1589,7 +1607,8 @@ fn emit_icmp6_frame_prio(
 /// destination with no cache entry queues the complete message and
 /// starts neighbor resolution (RFC 4861 §7.2.2); the caller gets
 /// `NeighborPending` and the message is emitted when the NA arrives.
-/// `body` carries a zero checksum field — it is stamped here.
+/// `body` carries a zero checksum field — it is stamped here. What the
+/// netfilter hooks drop is `NotPermitted`, and then nobody is solicited.
 pub fn send_icmp6(
     iface_name: &str,
     src_ip: [u8; 16],
@@ -1627,9 +1646,8 @@ pub fn send_icmp6_prio_in(
 ) -> Result<(), Icmp6SendError> {
     let iface =
         crate::iface::lookup_in(net_ns_id, iface_name).ok_or(Icmp6SendError::NetworkUnreachable)?;
-    if ETH_HDR_LEN + IPV6_HDR_LEN + body.len() > iface.mtu as usize {
-        return Err(Icmp6SendError::MessageTooLong);
-    }
+    // Before the neighbour is looked up, as in `send_udp_tstamped`.
+    let body = icmp6_out(&iface, src_ip, dst_ip, hop_limit, body)?;
     let dst_mac = if dst_ip[0] == 0xff {
         // RFC 2464 §7: multicast IPv6 → 33:33:<low 32 bits>.
         [0x33, 0x33, dst_ip[12], dst_ip[13], dst_ip[14], dst_ip[15]]
@@ -1638,24 +1656,19 @@ pub fn send_icmp6_prio_in(
     } else {
         // No cache entry: queue the message and solicit the neighbor
         // (as `send_udp` does).
+        let len = body.len();
         let packet = PendingIcmp6 {
             source: src_ip,
             destination: dst_ip,
             hop_limit,
-            body: body.to_vec(),
+            body,
             priority,
         };
-        queue_pending6(
-            net_ns_id,
-            iface_name,
-            dst_ip,
-            body.len(),
-            Pending6::Icmp(packet),
-        );
+        queue_pending6(net_ns_id, iface_name, dst_ip, len, Pending6::Icmp(packet));
         start_neighbor_resolution(net_ns_id, iface_name, src_ip, dst_ip);
         return Err(Icmp6SendError::NeighborPending);
     };
-    emit_icmp6_frame_prio(&iface, dst_mac, src_ip, dst_ip, hop_limit, body, priority)
+    xmit_icmp6(&iface, dst_mac, src_ip, dst_ip, hop_limit, &body, priority)
 }
 
 /// Originate an ICMPv6 Echo Request (RFC 4443 §4.1) to `dst` from the

@@ -3448,6 +3448,20 @@ fn smoke_v6_netfilter_hooks_see_every_packet() -> TestResult {
         }
         wrong |= answers() != seen;
     }
+    // A message that the output chain drops does not wait for a neighbour, and
+    // the neighbour is not asked for (`__ip6_local_out` comes first).
+    let mut cold = PEER_IP;
+    cold[15] = 0x97;
+    let ask = || {
+        let waiting = ipv6_stack::__pending_icmp6_test_count(0);
+        let sent = ipv6_stack::send_icmp6(IFACE, ll, cold, &body, 64);
+        (sent, ipv6_stack::__pending_icmp6_test_count(0) - waiting)
+    };
+    filter::__reset_for_test();
+    wrong |= !drop_all(0, NFPROTO_INET, 3);
+    wrong |= ask() != (Err(ipv6_stack::Icmp6SendError::NotPermitted), 0);
+    filter::__reset_for_test();
+    wrong |= ask() != (Err(ipv6_stack::Icmp6SendError::NeighborPending), 1);
     crate::netfilter::__reset_all_for_test();
     iface::unregister(IFACE);
     if wrong {

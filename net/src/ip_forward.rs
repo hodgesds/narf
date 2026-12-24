@@ -436,6 +436,12 @@ fn send_icmp_error_with(
     );
     crate::pkt::set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + MIN_HDR]);
     frame[ETH_HDR_LEN + MIN_HDR..].copy_from_slice(&icmp_body);
+    // `icmp_push_reply` → `ip_local_out`, `ip_output`.
+    let packet = &mut frame[ETH_HDR_LEN..];
+    let verdict = crate::tcp_stack::nf_tx_filter_in(net_ns_id, &egress.name, packet);
+    if verdict != crate::netfilter::Verdict::Accept {
+        return;
+    }
     let len = frame.len();
     let name = egress.name.clone();
     crate::tcp_stack::neigh_output_on(
