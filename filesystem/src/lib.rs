@@ -158,6 +158,7 @@ mod debugfs_tests;
 mod devfs_block_tests;
 mod devfs_pty_tests;
 mod devfs_uhid_tests;
+mod devfs_vhost_tests;
 mod e2e_tests;
 mod fs_mount_e2e_tests;
 mod hidraw_tests;
