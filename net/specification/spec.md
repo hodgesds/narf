@@ -1949,8 +1949,9 @@ or a bare ACK (`nf_conntrack_tcp_loose`), an ICMP or ICMPv6 request, any other
 protocol. Multicast listener, neighbour and multicast router discovery have no
 flow and are `untracked` (`nf_conntrack_icmpv6_error`).
 `ct state` is `established` for every packet of a flow whose responder answered
-and for every answer, `related` for an ICMP error to the sender of the packet
-of a known flow that it quotes (`nf_conntrack_inet_error`), `new` for a packet
+and for every answer, `related` for an ICMP error, or a Redirect from the link,
+to the sender of the packet of a known flow that it quotes
+(`nf_conntrack_inet_error`, `nf_conntrack_icmpv6_redirect`), `new` for a packet
 that may begin a flow, and `invalid` otherwise. Expired entries are not found,
 and each insertion looks at eight entries and drops the expired ones. A
 namespace tracks at most `nf_conntrack_max` flows, IPv4 and IPv6 together, sized

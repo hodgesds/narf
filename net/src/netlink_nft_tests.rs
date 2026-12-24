@@ -1302,6 +1302,20 @@ fn nft_ipv6_connection_state() -> TestResult {
     kt_assert_eq!(state_of(&too_big(&ping)), 4);
     let other = ipv6(58, &[128, 0, 0, 0, 0, 8, 0, 1]);
     kt_assert_eq!(state_of(&too_big(&other)), 1);
+    // A Redirect quotes the packet in an option, and counts only from the link.
+    let redirect = |hop_limit: u8, quoted: &[u8]| {
+        let mut body = alloc::vec![0u8; 48];
+        body[0] = 137;
+        (body[40], body[41]) = (4, 7);
+        body.extend_from_slice(quoted);
+        let mut packet = back(ipv6(58, &body));
+        packet[7] = hop_limit;
+        (packet[8], packet[9]) = (0xfe, 0x80);
+        packet
+    };
+    kt_assert_eq!(state_of(&redirect(255, &ping)), 4);
+    kt_assert_eq!(state_of(&redirect(64, &ping)), 1);
+    kt_assert_eq!(state_of(&redirect(255, &other)), 1);
 
     // Behind destination options and an atomic fragment header, the same
     // flow; a later fragment does not show it.

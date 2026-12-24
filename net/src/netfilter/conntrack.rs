@@ -848,17 +848,24 @@ fn track<A: Address>(
 /// The flow an ICMP error reports on: the one of the packet it quotes
 /// (`nf_conntrack_inet_error`).
 fn quoted_tuple<A: Address>(packet: &[u8], tuple: &Tuple<A>) -> Option<Tuple<A>> {
-    let error = match (tuple.proto, tuple.src_port >> 8) {
-        (1, kind) => matches!(kind, 3 | 4 | 5 | 11 | 12),
-        // `nf_conntrack_icmpv6_error`.
-        (ICMPV6, kind) => kind < 128,
-        _ => false,
-    };
-    if !error {
-        return None;
-    }
     let (_, l4, _) = A::transport(packet)?;
-    A::tuple(packet.get(l4 + 8..)?)
+    let header = match (tuple.proto, tuple.src_port.to_be_bytes()) {
+        (1, [3 | 4 | 5 | 11 | 12, _]) => 8,
+        // `nf_conntrack_icmpv6_error`.
+        (ICMPV6, [0..=127, _]) => 8,
+        (ICMPV6, [137, 0]) if quotes_in_redirect(packet, l4) => 48,
+        _ => return None,
+    };
+    A::tuple(packet.get(l4 + header..)?)
+}
+
+/// `nf_conntrack_icmpv6_redirect`: whether an ICMPv6 Redirect, whose header is
+/// at `l4`, comes from a router on the link and has the packet it is about as
+/// its first option (`ND_OPT_REDIRECT_HDR`).
+fn quotes_in_redirect(packet: &[u8], l4: usize) -> bool {
+    let from_link = packet.get(7) == Some(&255)
+        && matches!(packet.get(8..10), Some([0xfe, second]) if second & 0xc0 == 0x80);
+    from_link && matches!(packet.get(l4 + 40..l4 + 42), Some([4, length]) if *length != 0)
 }
 
 /// Whether an IPv6 packet is one that has no connection by design
