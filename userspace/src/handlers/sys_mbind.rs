@@ -140,7 +140,15 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
                     .and_then(|ranges| mbind_policy_at(ranges, at));
                 !mpol_equal(current, new_policy, allowed)
             });
-        let end = refused.map_or(end, |cut| cut.base.max(addr));
+        let mut end = refused.map_or(end, |cut| cut.base.max(addr));
+        let mut stopped = refused.map(|_| EINVAL);
+        // `vma_replace_policy` first hands it to `vm_ops->set_policy`: shared
+        // memory keeps it for every process that maps the file.
+        let shared = new_policy.map(StoredPolicy::to_range);
+        if let Err(at) = crate::mapped_file::set_shared_policy(scope, addr, end, shared) {
+            end = at;
+            stopped = Some(ENOMEM);
+        }
         if addr < end {
             // Publish possibility before the table mutation. Readers may take the
             // slow path before this binding is visible, but cannot skip it after
@@ -155,24 +163,15 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
                 ranges.push((addr, end - addr, policy));
             }
             ranges.sort_by_key(|&(start, _, _)| start);
-            drop(g);
-            // `vma_replace_policy` also hands it to `vm_ops->set_policy`:
-            // shared memory keeps it for every process that maps the file.
-            crate::mapped_file::set_shared_policy(
-                scope,
-                addr,
-                end,
-                new_policy.map(StoredPolicy::to_range),
-            );
         }
-        Ok(refused.is_some())
+        Ok(stopped)
     };
-    let refused = match &space {
+    let stopped = match &space {
         Some(space) => space.with_vma_transaction(bind),
         None => bind(),
     };
-    let refused = match refused {
-        Ok(refused) => refused,
+    let stopped = match stopped {
+        Ok(stopped) => stopped,
         Err(errno) => {
             ctx.set_return(errno_ret(errno));
             return;
@@ -183,7 +182,7 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
         if let Some(space) = &space {
             // A refused split leaves the pages where they are; those outside
             // the mask still count for MPOL_MF_STRICT.
-            let moves = flags & (MPOL_MF_MOVE | MPOL_MF_MOVE_ALL) != 0 && !refused;
+            let moves = flags & (MPOL_MF_MOVE | MPOL_MF_MOVE_ALL) != 0 && stopped.is_none();
             // Going back to the default policy, pages go where the task's
             // own policy puts them.
             let target = new_policy.unwrap_or_else(|| task_policy(task));
@@ -201,13 +200,11 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
         }
     }
     // `if (nr_failed && (flags & MPOL_MF_STRICT)) err = -EIO;` comes last
-    // and wins over the split's EINVAL.
+    // and wins over what `mbind_range` stopped at.
     ctx.set_return(if nr_failed != 0 && flags & MPOL_MF_STRICT != 0 {
         errno_ret(EIO)
-    } else if refused {
-        errno_ret(EINVAL)
     } else {
-        SyscallReturn::ok(0)
+        stopped.map_or(SyscallReturn::ok(0), errno_ret)
     });
 }
 

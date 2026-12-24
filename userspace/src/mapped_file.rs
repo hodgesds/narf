@@ -154,8 +154,9 @@ impl FileOps for AnonymousSharedFile {
         true
     }
 
-    fn shared_policy(&self) -> Option<&narf_memory::SharedPolicy> {
-        Some(&self.policy)
+    fn with_shared_policy(&self, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool {
+        f(&self.policy);
+        true
     }
 
     fn supports_mmap_fault(&self) -> bool {
@@ -936,32 +937,51 @@ pub(crate) fn shared_policy_at(
     let bucket = existing_mapping_owners(address_space_id)?;
     let owners = bucket.lock();
     let mapping = find_owner(&owners, va)?;
-    let policy = mapping.ops.shared_policy()?;
-    Some(policy.at(mapping.file_offset.wrapping_add(va - mapping.base) >> 12))
+    let index = mapping.file_offset.wrapping_add(va - mapping.base) >> 12;
+    let mut policy = None;
+    let shared = mapping
+        .ops
+        .with_shared_policy(&mut |shared| policy = shared.at(index));
+    shared.then_some(policy)
 }
 
 /// Give the files mapped in `[start, end)` that keep their own policies the
-/// policy `policy` for the pages mapped there (`shmem_set_policy`).
+/// policy `policy` for the pages mapped there (`shmem_set_policy`). A file that
+/// has no room for another policy ends it: the error is the address of its
+/// mapping there, and the ones before it are done. The caller holds the VMA
+/// transaction.
 pub(crate) fn set_shared_policy(
     address_space_id: u64,
     start: u64,
     end: u64,
     policy: Option<narf_memory::RangePolicy>,
-) {
+) -> Result<(), u64> {
     let Some(bucket) = existing_mapping_owners(address_space_id) else {
-        return;
+        return Ok(());
     };
-    for mapping in bucket.lock().iter() {
-        let from = mapping.base.max(start);
-        let to = mapping.base.saturating_add(mapping.len).min(end);
-        if from >= to {
-            continue;
-        }
-        if let Some(shared) = mapping.ops.shared_policy() {
-            let first = mapping.file_offset.wrapping_add(from - mapping.base) >> 12;
-            shared.set(first, first.saturating_add((to - from) >> 12), policy);
-        }
+    let mut at = start;
+    while at < end {
+        // One mapping at a time, and its file with the owners let go.
+        let next = {
+            let owners = bucket.lock();
+            let index = owners.partition_point(|m| m.base.saturating_add(m.len) <= at);
+            owners.get(index).filter(|m| m.base < end).map(|m| {
+                let from = m.base.max(at);
+                let first = m.file_offset.wrapping_add(from - m.base) >> 12;
+                let to = m.base.saturating_add(m.len).min(end);
+                (Arc::clone(&m.ops), from, to, first)
+            })
+        };
+        let Some((ops, from, to, first)) = next else {
+            break;
+        };
+        let last = first.saturating_add((to - from) >> 12);
+        let mut done = Ok(());
+        ops.with_shared_policy(&mut |shared| done = shared.set(first, last, policy));
+        done.map_err(|narf_memory::SharedPolicyFull| from)?;
+        at = to;
     }
+    Ok(())
 }
 
 /// Retain the actual owner for mmap identity tests, outside the futex hot path.

@@ -95,8 +95,10 @@ fn set_home_node(scope: u64, start: u64, end: u64, home_node: u32) -> i64 {
                 updated.extend(iter);
                 *ranges = updated;
                 drop(table);
-                share_home_node(scope, &shared);
-                return EOPNOTSUPP;
+                return match share_home_node(scope, &shared) {
+                    Ok(()) => EOPNOTSUPP,
+                    Err(errno) => errno,
+                };
             }
             let overlap_start = range_start.max(start);
             let overlap_end = range_end.min(walk_end);
@@ -115,8 +117,9 @@ fn set_home_node(scope: u64, start: u64, end: u64, home_node: u32) -> i64 {
         *ranges = updated;
     }
     drop(table);
-    share_home_node(scope, &shared);
-    if refused.is_some() {
+    if let Err(errno) = share_home_node(scope, &shared) {
+        errno
+    } else if refused.is_some() {
         EINVAL
     } else if changed {
         0
@@ -125,9 +128,12 @@ fn set_home_node(scope: u64, start: u64, end: u64, home_node: u32) -> i64 {
     }
 }
 
-/// `mbind_range` also hands the changed policy to `vm_ops->set_policy`.
-fn share_home_node(scope: u64, changed: &[(u64, u64, StoredPolicy)]) {
+/// `mbind_range` also hands the changed policy to `vm_ops->set_policy`, which
+/// can run out of memory.
+fn share_home_node(scope: u64, changed: &[(u64, u64, StoredPolicy)]) -> Result<(), i64> {
     for &(start, end, policy) in changed {
-        crate::mapped_file::set_shared_policy(scope, start, end, Some(policy.to_range()));
+        crate::mapped_file::set_shared_policy(scope, start, end, Some(policy.to_range()))
+            .map_err(|_| ENOMEM)?;
     }
+    Ok(())
 }

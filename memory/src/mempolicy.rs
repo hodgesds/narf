@@ -38,7 +38,8 @@
 //! that never sets a policy leaves the slot at `MPOL_DEFAULT`, which
 //! reproduces today's local-first behavior exactly.
 
-use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use crate::frame::{self, AllocContext, FrameAllocError, PhysFrame, MAX_NUMA_NODES};
@@ -688,62 +689,137 @@ pub struct RangePolicy {
     pub home_node: u32,
 }
 
+/// Pages `[start, end)` of a shared-memory file and their policy.
+#[derive(Copy, Clone, Debug)]
+struct PolicyRange {
+    start: u64,
+    end: u64,
+    policy: RangePolicy,
+}
+
 /// The policies of a shared-memory file (Linux `struct shared_policy`), by
 /// page. `mbind` of a mapping of the file sets them, every mapping of it in
 /// any process follows them, and they last as long as the file does.
 #[derive(Debug)]
 pub struct SharedPolicy {
-    /// First page → (the page after the last, the policy). Never overlapping.
-    ranges: narf_lib::sync::IrqSafeSpinLock<BTreeMap<u64, (u64, RangePolicy)>>,
+    /// In file order, never overlapping, and neighbours differ. A change
+    /// makes a new list with interrupts on and only puts it here under the lock.
+    ranges: narf_lib::sync::IrqSafeSpinLock<Option<Arc<Vec<PolicyRange>>>>,
 }
 
+/// A shared-memory file cannot take another policy: there is no memory for it,
+/// or the file has [`SharedPolicy::MAX_RANGES`] (`-ENOMEM`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SharedPolicyFull;
+
 impl SharedPolicy {
+    /// How many ranges with a policy of their own a file can have. Linux takes
+    /// what the kernel's memory holds, at one range for each mapping that
+    /// `mbind` has split, of which a process has `vm.max_map_count` (65530).
+    pub const MAX_RANGES: usize = 65536;
+
     pub const fn new() -> Self {
         Self {
-            ranges: narf_lib::sync::IrqSafeSpinLock::new(BTreeMap::new()),
+            ranges: narf_lib::sync::IrqSafeSpinLock::new(None),
         }
     }
 
     /// The policy of page `index` (`mpol_shared_policy_lookup`).
     pub fn at(&self, index: u64) -> Option<RangePolicy> {
-        let ranges = self.ranges.lock();
-        let (_, &(end, policy)) = ranges.range(..=index).next_back()?;
-        (index < end).then_some(policy)
+        let guard = self.ranges.lock();
+        let ranges = guard.as_ref()?;
+        let found = ranges.partition_point(|range| range.end <= index);
+        ranges
+            .get(found)
+            .filter(|range| range.start <= index)
+            .map(|range| range.policy)
     }
 
     /// Give pages `[start, end)` the policy `policy`, or none
     /// (`mpol_set_shared_policy`).
-    pub fn set(&self, start: u64, end: u64, policy: Option<RangePolicy>) {
+    pub fn set(
+        &self,
+        start: u64,
+        end: u64,
+        policy: Option<RangePolicy>,
+    ) -> Result<(), SharedPolicyFull> {
         if start >= end {
-            return;
-        }
-        let mut ranges = self.ranges.lock();
-        let before = ranges
-            .range(..start)
-            .next_back()
-            .map(|(&from, &(to, old))| (from, to, old));
-        if let Some((from, to, old)) = before.filter(|&(_, to, _)| to > start) {
-            ranges.insert(from, (start, old));
-            if to > end {
-                ranges.insert(end, (to, old));
-            }
+            return Ok(());
         }
         loop {
-            let within = ranges
-                .range(start..end)
-                .next()
-                .map(|(&from, &(to, old))| (from, to, old));
-            let Some((from, to, old)) = within else {
-                break;
+            let old = self.ranges.lock().clone();
+            let next = match &old {
+                Some(ranges) => Self::with_range(ranges, start, end, policy)?,
+                None => Self::with_range(&[], start, end, policy)?,
             };
-            ranges.remove(&from);
-            if to > end {
-                ranges.insert(end, (to, old));
+            let next = (!next.is_empty()).then(|| Arc::new(next));
+            let mut current = self.ranges.lock();
+            let unchanged = match (current.as_ref(), old.as_ref()) {
+                (Some(current), Some(old)) => Arc::ptr_eq(current, old),
+                (None, None) => true,
+                _ => false,
+            };
+            if unchanged {
+                let replaced = core::mem::replace(&mut *current, next);
+                // The list is freed with the lock let go.
+                drop(current);
+                drop(replaced);
+                return Ok(());
+            }
+            // Another `mbind` came first: apply this one to its result.
+        }
+    }
+
+    /// How many ranges of pages have a policy.
+    #[doc(hidden)]
+    pub fn range_count(&self) -> usize {
+        self.ranges.lock().as_ref().map_or(0, |ranges| ranges.len())
+    }
+
+    /// `ranges` with `[start, end)` given to `policy`: what it overlaps is cut
+    /// (`shared_policy_replace`), and equal neighbours become one.
+    fn with_range(
+        ranges: &[PolicyRange],
+        start: u64,
+        end: u64,
+        policy: Option<RangePolicy>,
+    ) -> Result<Vec<PolicyRange>, SharedPolicyFull> {
+        let first = ranges.partition_point(|range| range.end <= start);
+        let last = ranges.partition_point(|range| range.start < end);
+        let cut = &ranges[first..last];
+        let left = cut
+            .first()
+            .filter(|range| range.start < start)
+            .map(|range| PolicyRange {
+                end: start,
+                ..*range
+            });
+        let right = cut
+            .last()
+            .filter(|range| range.end > end)
+            .map(|range| PolicyRange {
+                start: end,
+                ..*range
+            });
+        let own = policy.map(|policy| PolicyRange { start, end, policy });
+        let mut next: Vec<PolicyRange> = Vec::new();
+        next.try_reserve_exact(ranges.len() - cut.len() + 3)
+            .map_err(|_| SharedPolicyFull)?;
+        next.extend_from_slice(&ranges[..first]);
+        let after = ranges.get(last).copied();
+        for range in [left, own, right, after].into_iter().flatten() {
+            match next.last_mut() {
+                Some(before) if before.end == range.start && before.policy == range.policy => {
+                    before.end = range.end;
+                }
+                _ => next.push(range),
             }
         }
-        if let Some(policy) = policy {
-            ranges.insert(start, (end, policy));
+        next.extend_from_slice(ranges.get(last + 1..).unwrap_or_default());
+        if next.len() > Self::MAX_RANGES {
+            return Err(SharedPolicyFull);
         }
+        Ok(next)
     }
 }
 

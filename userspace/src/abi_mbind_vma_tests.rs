@@ -555,6 +555,81 @@ kernel_test_in!(
     smoke_abi_mbind_shared_memory_policy_is_the_files
 );
 
+/// A memfd is a tmpfs file with a policy of its own: bound through one mapping
+/// it holds for another, in the file and not in the mapping.
+fn smoke_abi_mbind_memfd_policy_is_the_files() -> TestResult {
+    const MPOL_F_ADDR: u64 = 1 << 1;
+    with_space(|| {
+        let name = b"policy\0";
+        let fd = match call(Syscall::MemfdCreate.raw(), a1(name.as_ptr() as u64, 0)) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("memfd_create failed"),
+        };
+        if call(Syscall::Ftruncate.raw(), a1(fd, 4 * PAGE)) != Some(0) {
+            return Err("ftruncate failed");
+        }
+        let first = mmap(0, 4, MAP_SHARED, fd)?;
+        let second = mmap(0, 4, MAP_SHARED, fd)?;
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        if mbind(first + PAGE, 2, MPOL_BIND, NODE0) != Some(0) {
+            return Err("mbind of a memfd failed");
+        }
+        let mode_at = |va: u64| {
+            let mut mode = -1;
+            let done = get_mempolicy(&mut mode, 0, 0, va, MPOL_F_ADDR);
+            (done == Some(0)).then_some(mode)
+        };
+        if mode_at(second) != Some(0)
+            || mode_at(second + PAGE) != Some(MPOL_BIND as i32)
+            || mode_at(second + 2 * PAGE) != Some(MPOL_BIND as i32)
+            || mode_at(second + 3 * PAGE) != Some(0)
+        {
+            return Err("another mapping of the memfd must follow its policy, by page");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mbind_memfd_policy_is_the_files);
+
+/// Equal neighbours are one range, however they came about, so binding a file
+/// page by page takes no more memory than binding it in one go; and a range
+/// over many others replaces them all.
+fn smoke_shared_policy_joins_equal_neighbours() -> TestResult {
+    let policy = |nodemask| {
+        Some(narf_memory::RangePolicy {
+            mode: MPOL_BIND as u32,
+            nodemask,
+            home_node: u32::MAX,
+        })
+    };
+    let file = narf_memory::SharedPolicy::new();
+    for index in (0..64).step_by(2).chain((1..64).step_by(2)) {
+        if file.set(index, index + 1, policy(1)).is_err() {
+            return TestResult::Fail("setting a page's policy failed");
+        }
+    }
+    if file.range_count() != 1 {
+        return TestResult::Fail("equal neighbours must become one range");
+    }
+    for index in (0..64).step_by(2) {
+        if file.set(index, index + 1, policy(2)).is_err() {
+            return TestResult::Fail("setting a page's policy failed");
+        }
+    }
+    if file.range_count() != 64 {
+        return TestResult::Fail("every other page must be a range of its own");
+    }
+    if file.set(1, 63, None).is_err() || file.range_count() != 2 {
+        return TestResult::Fail("taking the policies away must leave the two ends");
+    }
+    let ends = [0, 1, 62, 63].map(|index| file.at(index).map(|p| p.nodemask));
+    if ends != [Some(2), None, None, Some(1)] {
+        return TestResult::Fail("the ends must keep their policies");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("syscall_abi", smoke_shared_policy_joins_equal_neighbours);
+
 /// `mpol_set_shared_policy` cuts what it overlaps and nothing else.
 fn smoke_shared_policy_ranges() -> TestResult {
     let policy = |nodemask| {
@@ -565,10 +640,15 @@ fn smoke_shared_policy_ranges() -> TestResult {
         })
     };
     let file = narf_memory::SharedPolicy::new();
-    file.set(0, 10, policy(1));
-    file.set(20, 30, policy(2));
-    file.set(4, 6, policy(4));
-    file.set(8, 22, None);
+    let set = [
+        file.set(0, 10, policy(1)),
+        file.set(20, 30, policy(2)),
+        file.set(4, 6, policy(4)),
+        file.set(8, 22, None),
+    ];
+    if set.iter().any(Result::is_err) {
+        return TestResult::Fail("setting a policy failed");
+    }
     let seen: [Option<u64>; 8] =
         [0, 3, 4, 5, 6, 8, 21, 22].map(|index| file.at(index).map(|p| p.nodemask));
     if seen

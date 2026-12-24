@@ -2833,8 +2833,9 @@ impl FileOps for MemFile {
         true
     }
 
-    fn shared_policy(&self) -> Option<&narf_memory::SharedPolicy> {
-        Some(&self.policy)
+    fn with_shared_policy(&self, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool {
+        f(&self.policy);
+        true
     }
 
     fn supports_mmap_fault(&self) -> bool {

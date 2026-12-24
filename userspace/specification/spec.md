@@ -2754,7 +2754,8 @@ cycle, then takes a page from any node, where Linux would run its OOM killer. A 
 policy on tmpfs, memfd or shared anonymous memory is kept on the file, by page
 (`shmem_set_policy`): every process that maps the file follows it, reads it
 with `get_mempolicy` and shows it in `numa_maps`, and it lasts as long as the
-file. The tmpfs `mpol=` mount option is not parsed yet;
+file. An overlay hands the policy to the file it shows. `mbind` is `ENOMEM` for
+a file with 65536 ranges of different policies, the mappings before it bound. The tmpfs `mpol=` mount option is not parsed yet;
 `get_mempolicy(MPOL_F_MEMS_ALLOWED)` reports that effective constraint.
 Until either a task policy/range binding or restrictive cpuset mask has ever
 been published, monotonic gates prove the default fault placement without

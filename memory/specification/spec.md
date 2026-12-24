@@ -325,10 +325,18 @@ pub enum PolicyOf {
 /// A policy as `mbind` was given it, and the ones a shared-memory file keeps
 /// by page (Linux `struct shared_policy`).
 pub struct RangePolicy { pub mode: u32, pub nodemask: u64, pub home_node: u32 }
+/// A change makes a new list with interrupts on and swaps it in; equal
+/// neighbours are one range, and a file has at most `MAX_RANGES` of them.
 impl SharedPolicy {
+    pub const MAX_RANGES: usize = 65536;
     pub const fn new() -> Self;
     pub fn at(&self, index: u64) -> Option<RangePolicy>;
-    pub fn set(&self, start: u64, end: u64, policy: Option<RangePolicy>);
+    pub fn set(
+        &self,
+        start: u64,
+        end: u64,
+        policy: Option<RangePolicy>,
+    ) -> Result<(), SharedPolicyFull>;
 }
 pub fn install_policy_hook(f: fn(PolicyOf) -> Mempolicy);
 /// Allocations under a policy try one node at a time, nearest first: its
