@@ -718,14 +718,17 @@ fn smoke_perf_x86_dwarf_register_record() -> TestResult {
         }
         irq.fire(fd, false);
         crate::perf_event::drain_irq_samples();
-        if read_word(frames[0], 1024) != 280
-            || read_word(frames[1], 216) >> 48 != 64
+        // `get_perf_callchain` stores PERF_CONTEXT_KERNEL ahead of the kernel
+        // frames, and counts it in the chain's length.
+        if read_word(frames[0], 1024) != 288
+            || read_word(frames[1], 216) >> 48 != 72
             || read_word(frames[1], 232) != 1_000_000_000 / 99
-            || read_word(frames[1], 240) != 1 // kernel IP retained
-            || read_word(frames[1], 248) != 0x1234_5678
-            || read_word(frames[1], 256) != 0 // ABI_NONE, no register words
-            || read_word(frames[1], 264) != 0 // empty stack
-            || read_word(frames[1], 272) != 0
+            || read_word(frames[1], 240) != 2
+            || read_word(frames[1], 248) != -128i64 as u64 // PERF_CONTEXT_KERNEL
+            || read_word(frames[1], 256) != 0x1234_5678 // kernel IP retained
+            || read_word(frames[1], 264) != 0 // ABI_NONE, no register words
+            || read_word(frames[1], 272) != 0 // empty stack
+            || read_word(frames[1], 280) != 0
         // weight
         {
             return Err("DWARF dropped or malformed a kernel-context sample");
