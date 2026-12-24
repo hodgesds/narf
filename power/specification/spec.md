@@ -774,8 +774,10 @@ Flow of `suspend_async` and the s2idle equivalent (`suspend_frozen`):
 4. Save the remaining CPU state, suspend the timekeeper and enter the
    low-power state (arch-specific). For S3 the wake sources' interrupts stay on
    until then, and a wakeup event that has come by then ends the suspend.
-5. On wake: restore the arch state, resume the timekeeper with the length of
-   the sleep, then the devices, and undo steps 2 and 1.
+5. On wake: restore the arch state, interrupt remapping and the IOAPIC
+   entries saved before the sleep (`ioapic_resume`), resume the timekeeper
+   with the length of the sleep, restart the HPET and its tick broadcast
+   (`timer_pump::resume`), then the devices, and undo steps 2 and 1.
 
 The synchronous entries `suspend` and `suspend_to_idle` start at step 3. A
 wakeup event during any of steps 1 to 3 (`pm_wakeup_pending()`) aborts the

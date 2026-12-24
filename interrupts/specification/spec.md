@@ -67,7 +67,13 @@ when `timer_pump::update_broadcast()` (run by `timer_pump::init` after
 `clockevent::select_primary`) finds that some CPU cannot rely on its own LAPIC:
 no one-shot LAPIC primary, or no ARAT (the LAPIC timer stops in deep C-states,
 Linux `CLOCK_EVT_FEAT_C3STOP`). ARAT follows CPUID.06H:EAX[2] plus Linux's
-vendor rule (AMD family 12h+, every Hygon part). With a one-shot ARAT LAPIC,
+vendor rule (AMD family 12h+, every Hygon part). Choosing the earliest event
+and programming the comparator happen under one lock (`tick_broadcast_lock`),
+so a CPU never replaces an earlier event with one it chose before.
+`timer_pump::resume()` brings the HPET back after S3 or a restored hibernation
+image: `hpet::resume()` (`hpet_resume_counter`: comparators off, the counter
+from zero), the periodic tick when the HPET is the primary clock event, then
+the broadcast (`tick_resume_broadcast`). With a one-shot ARAT LAPIC,
 `uses_hpet_fallback()` is false and HPET takes no interrupts. The aarch64 generic timer runs
 `hrtimer_interrupt` each tick and re-arms for `min(period, next event)`. Local
 timer transitions serialize against their ISR with IRQ masking and restore the
