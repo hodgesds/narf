@@ -199,10 +199,11 @@ pub fn clear_task_mems_allowed(task: u64);
 pub fn install_memory_pid_resolver(resolve: fn(task: u64) -> Option<u64>);
 pub fn install_process_task_resolver(resolve: fn(pid: u64) -> Option<u64>);
 pub fn online_cpu_set() -> CpuSet;
-/// Best-effort initial placement for a new task (Linux `WF_FORK`). Samples
-/// allowed, online run queues without blocking; `first` breaks ties.
+/// Best-effort initial placement for a new kernel task (Linux `WF_FORK`).
+/// Samples allowed, online run queues without blocking; `first` breaks ties.
 pub fn select_fork_cpu(allowed: CpuSet, first: CpuId) -> Option<CpuId>;
-/// The same for a task whose memory NUMA balancing found on `node`.
+/// The same for a child of the running user task, whose memory NUMA balancing
+/// found on `node`.
 pub fn select_fork_cpu_near(allowed: CpuSet, first: CpuId, node: Option<u32>)
     -> Option<CpuId>;
 /// Move the running task, which is about to exec, to the best CPU for it.
@@ -1792,7 +1793,8 @@ them, as Linux's kernel threads are.
 - **Balancing** (`sched_core_cookie_match`): a CPU steals, and an idle CPU is
   woken for, only a task that its core lets it run. Fork and exec placement
   skips groups and CPUs that the task does not fit (`sched_group_cookie_match`,
-  `fork_balance::Request::fits`). A forced idle CPU is not an
+  `fork_balance::Request::fits`). A kernel task is placed without a cookie,
+  whoever spawns it, as Linux forks it from `kthreadd`. A forced idle CPU is not an
   idle one to placement, its only task may be stolen, and it asks an idle CPU
   that fits to come for it.
 - **Forced idle time** is charged to the tasks that ran meanwhile

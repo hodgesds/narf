@@ -5845,8 +5845,10 @@ pub fn online_cpu_set() -> CpuSet {
     CpuSet::from_mask(narf_lib::smp::online_bitmap())
 }
 
-/// Select a CPU for a new task: Linux `select_task_rq` with `WF_FORK`, for a
-/// child of the task that runs here. `None` when no allowed CPU is online.
+/// Select a CPU for a new kernel task: Linux `select_task_rq` with `WF_FORK`.
+/// `None` when no allowed CPU is online. Linux forks such a task from
+/// `kthreadd`, so it has neither the core-scheduling cookie nor the idle policy
+/// of the task that runs here.
 ///
 /// The search ([`fork_balance`]) goes from the nodes over the caches and cores
 /// to the idlest CPU, and stays with this CPU unless another place is really
@@ -5860,14 +5862,31 @@ pub fn online_cpu_set() -> CpuSet {
 /// lifecycle checks remain authoritative when the task is admitted.
 pub fn select_fork_cpu(allowed: CpuSet, first: CpuId) -> Option<CpuId> {
     let here = narf_lib::percpu::current_cpu();
-    select_balanced_cpu(here, allowed, first, None, None)
+    select_balanced_cpu(here, allowed, first, None, None, None)
 }
 
-/// [`select_fork_cpu`] for a task that shares the memory of its parent, which
-/// NUMA balancing prefers to have on `node` (`p->numa_preferred_nid`).
+/// [`select_fork_cpu`] for a child of the user task that runs here. One that
+/// shares the memory of its parent prefers to be on `node`, where NUMA
+/// balancing found most of it (`p->numa_preferred_nid`).
 pub fn select_fork_cpu_near(allowed: CpuSet, first: CpuId, node: Option<u32>) -> Option<CpuId> {
     let here = narf_lib::percpu::current_cpu();
-    select_balanced_cpu(here, allowed, first, node, None)
+    select_balanced_cpu(here, allowed, first, node, Some(current_task_id()), None)
+}
+
+/// The task that a new one with `spec` is forked from: the task that runs here
+/// for a user task, and none for a kernel task, which Linux forks from
+/// `kthreadd`.
+fn fork_parent(spec: &TaskSpec) -> Option<TaskId> {
+    (spec.work_kind == WorkKind::UserThread).then(current_task_id)
+}
+
+/// The core-scheduling cookie of `parent`, which its child has as well
+/// (`sched_core_fork`). None without a parent ([`fork_parent`]), or while no
+/// task has a cookie.
+fn placement_cookie(parent: Option<TaskId>) -> u64 {
+    parent
+        .filter(|_| core_sched::enabled())
+        .map_or(0, core_sched_cookie)
 }
 
 /// What the task that execs adds to the averages of its CPU.
@@ -5878,14 +5897,17 @@ struct ExecLoad {
 }
 
 /// Linux `select_task_rq`: [`fork_balance::find_dst_cpu`] from the CPU `from`,
-/// and `select_fallback_rq` when its answer is not allowed. `exec` is the load
-/// of the running task when that task itself is to be placed (`WF_EXEC`).
+/// and `select_fallback_rq` when its answer is not allowed. `parent` is the task
+/// whose cookie and policy the placed one has, if any: [`fork_parent`], or the
+/// task that execs. `exec` is the load of the running task when that task itself
+/// is to be placed (`WF_EXEC`).
 #[inline(never)]
 fn select_balanced_cpu(
     from: usize,
     allowed: CpuSet,
     first: CpuId,
     numa_preferred: Option<u32>,
+    parent: Option<TaskId>,
     exec: Option<ExecLoad>,
 ) -> Option<CpuId> {
     let eligible = match schedulable_cpu_bits(allowed) {
@@ -5894,12 +5916,7 @@ fn select_balanced_cpu(
     };
     let here = narf_lib::percpu::current_cpu();
     let now = narf_time::now_cycles();
-    // The task that execs, or the parent, whose cookie the child has.
-    let cookie = if core_sched::enabled() {
-        core_sched_cookie(current_task_id())
-    } else {
-        0
-    };
+    let cookie = placement_cookie(parent);
     let cpu = fork_balance::find_dst_cpu(&fork_balance::Request {
         topology: topology::current(),
         domain: isolation::balanced(schedulable_cpu_bits(CpuSet::ALL)),
@@ -5907,7 +5924,7 @@ fn select_balanced_cpu(
         cpu: from,
         first: first.0 as usize,
         // A child has its parent's policy.
-        idle_policy: current_is_sched_idle(here),
+        idle_policy: parent.is_some() && current_is_sched_idle(here),
         numa_preferred,
         fits: &|cpu| core_sched::fits(cpu, cookie),
         run_queue: &|cpu| balance_run_queue(cpu, here, exec, now),
@@ -5936,13 +5953,14 @@ pub fn sched_exec(node: Option<u32>) -> bool {
     let Some((load, util)) = stackful::current_fair_contribution() else {
         return false;
     };
-    let Some(affinity) = registered_affinity(current_task_id()) else {
+    let me = current_task_id();
+    let Some(affinity) = registered_affinity(me) else {
         return false;
     };
     let here = narf_lib::percpu::current_cpu();
     let first = CpuId(here as u32);
     let exec = Some(ExecLoad { load, util });
-    match select_balanced_cpu(here, affinity.allowed, first, node, exec) {
+    match select_balanced_cpu(here, affinity.allowed, first, node, Some(me), exec) {
         Some(target) if target != first => stackful::migrate_current(target.0),
         _ => false,
     }
@@ -6669,8 +6687,9 @@ fn nth_set_cpu(mask: &CpuMask, ordinal: usize) -> Option<CpuId> {
 /// spawning CPU. Falls back to the current CPU, then any allowed one.
 ///
 /// A spawner may hold locks and may have interrupts masked: the search only
-/// tries the run queues' locks, takes no other, and reads each CPU a few times
-/// at most. Linux searches with interrupts masked as well
+/// tries the run queues' locks and reads each CPU a few times at most. With core
+/// scheduling on it takes each core's lock for a moment, and for a user task the
+/// one of the cookies. Linux searches with interrupts masked as well
 /// (`wake_up_new_task`). In a hard interrupt, where Linux creates no task but
 /// can queue work, the task starts on the interrupted CPU
 /// (`wq_select_unbound_cpu`), and an idle one takes it if that CPU is busy.
@@ -6702,7 +6721,9 @@ fn target_cpu(spec: &TaskSpec) -> usize {
                     here
                 };
                 let allowed = spec.affinity.allowed;
-                if let Some(chosen) = select_balanced_cpu(from, allowed, first, None, None) {
+                let parent = fork_parent(spec);
+                if let Some(chosen) = select_balanced_cpu(from, allowed, first, None, parent, None)
+                {
                     return chosen.0 as usize;
                 }
             }
