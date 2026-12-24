@@ -13,7 +13,7 @@
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -64,6 +64,8 @@ type Endpoint = ([u8; 4], u16);
 #[derive(Debug)]
 pub struct Nat {
     rules: IrqSafeSpinLock<Vec<MasqRule>>,
+    /// Whether `rules` holds any.
+    has_rules: AtomicBool,
     /// `(nat_src_ip, nat_src_port, proto) → (orig_src_ip, orig_src_port)`.
     egress_map: IrqSafeSpinLock<BTreeMap<EgressKey, Endpoint>>,
     /// Conntrack id → allocated `(nat_src_ip, nat_src_port)` so the
@@ -83,6 +85,7 @@ impl Nat {
     pub const fn new() -> Self {
         Self {
             rules: IrqSafeSpinLock::new(Vec::new()),
+            has_rules: AtomicBool::new(false),
             egress_map: IrqSafeSpinLock::new(BTreeMap::new()),
             by_ct: IrqSafeSpinLock::new(BTreeMap::new()),
             next_port: AtomicU16::new(NAT_PORT_RANGE_LO),
@@ -91,12 +94,22 @@ impl Nat {
 
     /// Install a masquerade rule.
     pub fn masquerade_add(&self, rule: MasqRule) {
-        self.rules.lock().push(rule);
+        let mut rules = self.rules.lock();
+        rules.push(rule);
+        self.has_rules.store(true, Ordering::Release);
     }
 
     /// Remove a masquerade rule by iface name.
     pub fn masquerade_remove(&self, iface: &str) {
-        self.rules.lock().retain(|r| r.iface != iface);
+        let mut rules = self.rules.lock();
+        rules.retain(|r| r.iface != iface);
+        self.has_rules.store(!rules.is_empty(), Ordering::Release);
+    }
+
+    /// Whether any flow may need translating, which takes connection
+    /// tracking.
+    pub(crate) fn has_rules(&self) -> bool {
+        self.has_rules.load(Ordering::Acquire)
     }
 
     /// Find the rule for an outbound packet, if any.
@@ -173,6 +186,7 @@ impl Nat {
     #[doc(hidden)]
     pub fn __reset_for_test(&self) {
         self.rules.lock().clear();
+        self.has_rules.store(false, Ordering::Release);
         self.egress_map.lock().clear();
         self.by_ct.lock().clear();
         self.next_port.store(NAT_PORT_RANGE_LO, Ordering::Relaxed);
@@ -458,9 +472,9 @@ pub fn snat_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
     };
     // Find / create conntrack entry.
     let now = narf_scheduler::narf_time::monotonic_ns();
-    let entry = ct
-        .lookup(&tuple)
-        .unwrap_or_else(|| ct.insert_new(tuple, now));
+    let Some(entry) = ct.lookup(&tuple).or_else(|| ct.insert_new(tuple, now)) else {
+        return Verdict::Drop; // the table is full
+    };
     let id = entry.lock().id;
     ctx.conntrack_id = Some(id);
 
@@ -494,9 +508,8 @@ pub fn snat_postrouting(ctx: &mut PktCtx<'_>) -> Verdict {
         proto: tuple.proto,
     };
     {
-        let old_reply = entry.lock().reply;
         entry.lock().set_nat_reply(new_reply);
-        ct.update_reply_tuple(id, old_reply, new_reply);
+        ct.add_reply_tuple(id, new_reply);
     }
 
     // Rewrite the packet in place.

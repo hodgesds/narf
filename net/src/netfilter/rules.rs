@@ -11,8 +11,11 @@
 //! 5-tuple + iface + conntrack-state predicate matrix that covers
 //! the common filter/NAT use cases.
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::conntrack::CtState;
 use super::{HookPoint, Tuple, Verdict};
@@ -115,11 +118,35 @@ impl Match {
     }
 }
 
+/// Packets and bytes a rule's `counter` expression saw. Every copy of the
+/// ruleset shares it, so replacing the ruleset loses no count.
+#[derive(Debug, Default)]
+pub struct RuleCounter {
+    packets: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl RuleCounter {
+    /// `nft_counter_do_eval`.
+    pub fn add(&self, bytes: u32) {
+        self.packets.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(u64::from(bytes), Ordering::Relaxed);
+    }
+
+    /// `(packets, bytes)` so far.
+    pub fn read(&self) -> (u64, u64) {
+        (
+            self.packets.load(Ordering::Relaxed),
+            self.bytes.load(Ordering::Relaxed),
+        )
+    }
+}
+
 /// One rule: a match predicate paired with the verdict to apply on
-/// match. Rules installed through nfnetlink (#4097) additionally
-/// carry their nft expression list; when `exprs` is non-empty the
-/// expression evaluator decides (payload/meta/cmp/range/lookup/
-/// counter/verdict) and `m`/`verdict` are the rendered summary.
+/// match. Rules installed through nfnetlink (#4097) have a `handle` and
+/// carry their nft expression list instead: the expression evaluator
+/// decides (payload/meta/cmp/range/lookup/counter/verdict) and
+/// `m`/`verdict` are the rendered summary.
 #[derive(Clone, Debug)]
 pub struct Rule {
     pub m: Match,
@@ -129,8 +156,7 @@ pub struct Rule {
     /// nfnetlink rule handle (0 = internal rule).
     pub handle: u64,
     /// Counter expression accounting (packets / bytes matched).
-    pub counter_pkts: u64,
-    pub counter_bytes: u64,
+    pub counter: Arc<RuleCounter>,
 }
 
 impl Rule {
@@ -140,27 +166,57 @@ impl Rule {
             verdict,
             exprs: Vec::new(),
             handle: 0,
-            counter_pkts: 0,
-            counter_bytes: 0,
+            counter: Arc::default(),
         }
+    }
+
+    /// Whether the rule reads connection-tracking state, which is then
+    /// needed for the namespace's packets (`nf_ct_netns_get`).
+    pub fn uses_conntrack(&self) -> bool {
+        use crate::nft_expr::{Expr, Field};
+        self.m.ct_state.is_some()
+            || self.exprs.iter().any(|expr| {
+                matches!(
+                    expr,
+                    Expr::Cmp {
+                        field: Field::CtState,
+                        ..
+                    } | Expr::Range {
+                        field: Field::CtState,
+                        ..
+                    } | Expr::Lookup {
+                        field: Field::CtState,
+                        ..
+                    }
+                )
+            })
     }
 }
 
-/// A chain — ordered list of rules + which hook point the chain is
-/// bound to + a default policy (applied if no rule matches).
+/// Where a base chain runs (`nf_hook_ops`): the chains of a hook run in
+/// ascending priority.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BaseHook {
+    pub hook: HookPoint,
+    pub priority: i32,
+}
+
+/// A chain — ordered list of rules. A base chain is bound to a hook point
+/// and has a default policy (applied if no rule matches); a regular chain
+/// has no hook and runs only when a rule jumps to it.
 #[derive(Clone, Debug)]
 pub struct Chain {
     pub name: String,
-    pub hook: HookPoint,
+    pub base: Option<BaseHook>,
     pub policy: Verdict,
     pub rules: Vec<Rule>,
 }
 
 impl Chain {
-    pub fn new(name: String, hook: HookPoint) -> Self {
+    pub fn new(name: String, base: Option<BaseHook>) -> Self {
         Self {
             name,
-            hook,
+            base,
             policy: Verdict::Accept,
             rules: Vec::new(),
         }
@@ -204,7 +260,7 @@ impl Chain {
         in_set: &dyn Fn(u32, u64) -> bool,
     ) -> Verdict {
         for r in &self.rules {
-            if r.exprs.is_empty() {
+            if r.handle == 0 {
                 if r.m.matches(t, iface_in, iface_out, ct_state) {
                     return r.verdict;
                 }
@@ -232,7 +288,7 @@ pub struct NftSet {
     pub key_len: u32,
     /// `NFTA_SET_FLAGS`.
     pub flags: u32,
-    pub elements: Vec<u64>,
+    pub elements: BTreeSet<u64>,
 }
 
 /// A table — collection of chains, in the spirit of nftables tables.
@@ -252,21 +308,16 @@ impl Table {
         }
     }
 
+    /// Get-or-create a chain for in-kernel rules: one named after a hook is
+    /// that hook's base chain.
     pub fn chain(&mut self, name: &str) -> &mut Chain {
         let idx = self.chains.iter().position(|c| c.name == name);
         match idx {
             Some(i) => &mut self.chains[i],
             None => {
-                // Auto-create with a default hook based on chain name.
-                let hook = match name {
-                    "prerouting" => HookPoint::PreRouting,
-                    "input" => HookPoint::LocalIn,
-                    "forward" => HookPoint::Forward,
-                    "output" => HookPoint::LocalOut,
-                    "postrouting" => HookPoint::PostRouting,
-                    _ => HookPoint::LocalIn,
-                };
-                self.chains.push(Chain::new(name.into(), hook));
+                let base =
+                    HookPoint::from_chain_name(name).map(|hook| BaseHook { hook, priority: 0 });
+                self.chains.push(Chain::new(name.into(), base));
                 self.chains.last_mut().unwrap()
             }
         }

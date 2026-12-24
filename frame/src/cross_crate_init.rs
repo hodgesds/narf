@@ -368,6 +368,9 @@ fn install_net_stack() {
     // async kernel task that drains the NIC RX ring. Inline drain
     // via `iface::drain_pump` covers the syscall-context busy
     // wait; this background task picks up frames between syscalls.
+    narf_net::netfilter::conntrack::set_max_from_ram(
+        narf_memory::frame::stats().total as u64 * narf_memory::PAGE_SIZE,
+    );
     narf_net::tcp_stack::init();
 
     // The IPv4 ID generator (`__ip_select_ident`) and the `inet_id` seed
