@@ -158,7 +158,10 @@ administration permission for hardware binding and truthful `XDP_OPTIONS`.
 `XDP_UMEM_REG` takes a range that is all memory the caller may write
 (`xdp_umem_pin_pages`), faults it in and keeps its contents; `EFAULT` if the
 first page is not such memory and `ENOMEM` if a later one is not, after which
-the socket still has no UMEM.
+the socket still has no UMEM. Its pages count against the `RLIMIT_MEMLOCK` of
+the caller's user (`xdp_umem_account_pages`, `ENOBUFS`; not with
+`CAP_IPC_LOCK`) and are charged to the caller's memory cgroup, until the socket
+and every mapping of them is gone.
 
 `AF_ALG` (38, `SOCK_SEQPACKET`, protocol 0; `crypto.af_alg_restrict` 2 →
 `EAFNOSUPPORT`) binds a `sockaddr_alg` of type `hash`, `skcipher`, `aead` or

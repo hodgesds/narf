@@ -9651,6 +9651,9 @@ impl SocketFile {
                 Err(crate::xdp_socket::XdpOpError::NoMemory) => {
                     SocketOpResult::Err(SockError::NoMemory)
                 }
+                Err(crate::xdp_socket::XdpOpError::LockLimit) => {
+                    SocketOpResult::Err(SockError::NoBufs)
+                }
                 Err(_) => SocketOpResult::Err(SockError::InvalidArg),
             };
         }
