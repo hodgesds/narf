@@ -8729,6 +8729,7 @@ fn uac1_headset_config() -> alloc::vec::Vec<u8> {
     // FORMAT_TYPE_I: mono, subframe 2, 16-bit, {48000}
     add(&[11, 0x24, 0x02, 0x01, 1, 2, 16, 1, 0x80, 0xBB, 0x00]);
     add(&[9, 0x05, 0x82, 0x05, 96, 0x00, 1, 0, 0]); // EP IN 96 B
+    add(&[7, 0x25, 0x01, 0x01, 0, 0x00, 0x00]); // CS_ENDPOINT freq ctl
     v
 }
 
@@ -9003,9 +9004,20 @@ fn smoke_uac_bind_plan_uac2_clock() -> TestResult {
     let choice = crate::uac::choose_stream_default(&topo.streams[0], topo.version).expect("choice");
     let plan = build_bind_plan(&topo, 1, &[choice]);
     // SET_CONFIGURATION, SET_INTERFACE, GET_RANGE, SET_CUR clock,
-    // GET_MIN, GET_MAX, GET_RES, SET_CUR vol, SET_CUR mute.
-    if plan.len() != 9 {
-        return TestResult::Fail("UAC2 plan length = 9");
+    // GET_RANGE vol, SET_CUR vol, SET_CUR mute.
+    if plan.len() != 7 {
+        return TestResult::Fail("UAC2 plan length = 7");
+    }
+    let vol = &plan[4];
+    if vol.request != crate::uac::REQ_RANGE
+        || vol.request_type != 0xA1
+        || vol.value != crate::uac::fu_wvalue(crate::uac::FU_CS_VOLUME, 0)
+        || vol.index != crate::uac::fu_windex(2, 0)
+        || !matches!(vol.data, StepData::In(8))
+        || vol.slot != (ResponseSlot::FuVolumeRange { capture: false })
+        || vol.fatal
+    {
+        return TestResult::Fail("plan[4] = non-fatal GET_RANGE of the FU 2 volume");
     }
     let rng = &plan[2];
     if rng.request != crate::uac::REQ_RANGE || rng.request_type != 0xA1 || rng.fatal {
@@ -9245,6 +9257,282 @@ kernel_test_in!(
     smoke_uac_topology_walk_uac2_mixer_clock_selector
 );
 
+/// Only a whole class-specific endpoint descriptor says that an endpoint has a
+/// sampling-frequency control, and the walk goes on after a shorter one. An
+/// endpoint without the control is not asked for a rate.
+fn smoke_uac_short_cs_endpoint_descriptor() -> TestResult {
+    use crate::uac::{build_bind_plan, BindOutcome, UacTopology};
+    use crate::uac_card::UacCardState;
+
+    const CS_ENDPOINT: [u8; 7] = [7, 0x25, 0x01, 0x01, 0, 0x00, 0x00];
+    let whole = uac1_headset_config();
+    let Some(at) = whole.windows(7).position(|w| w == CS_ENDPOINT) else {
+        return TestResult::Fail("no class-specific endpoint in the fixture");
+    };
+    let cases: [(&[u8], bool); 7] = [
+        (&CS_ENDPOINT, true),
+        (&[7, 0x25, 0x01, 0x00, 0, 0x00, 0x00], false),
+        (&[6, 0x25, 0x01, 0x01, 0, 0x00], false),
+        (&[4, 0x25, 0x01, 0x01], false),
+        (&[3, 0x25, 0x01], false),
+        (&[2, 0x25], false),
+        (&[], false),
+    ];
+    for (descriptor, freq_control) in cases {
+        let mut cfg = whole[..at].to_vec();
+        cfg.extend_from_slice(descriptor);
+        cfg.extend_from_slice(&whole[at + 7..]);
+        let Ok(topo) = UacTopology::parse(&cfg) else {
+            return TestResult::Fail("the configuration did not parse");
+        };
+        if topo.streams.len() != 2
+            || topo.streams[0].alts.len() != 2
+            || topo.streams[0].alts[1].ep_freq_control != freq_control
+        {
+            return TestResult::Fail("wrong streams, or wrong sampling-frequency control");
+        }
+        let Some(choice) = crate::uac::choose_stream_default(&topo.streams[0], topo.version) else {
+            return TestResult::Fail("no choice for the stream");
+        };
+        let asked = build_bind_plan(&topo, 1, &[choice])
+            .iter()
+            .any(|step| step.request_type == 0x22);
+        if asked != freq_control {
+            return TestResult::Fail("wrong rate request in the bind plan");
+        }
+        if !freq_control {
+            // There is no device to answer one.
+            let card = UacCardState::from_bind(7, &topo, &[choice], &BindOutcome::default());
+            let rate = card.playback.as_ref().map(|dir| card.set_rate(dir, 44_100));
+            if rate != Some(Ok(44_100)) {
+                return TestResult::Fail("a card asked for a rate that it cannot set");
+            }
+        }
+        // One that ends the configuration.
+        cfg.truncate(at + descriptor.len());
+        if UacTopology::parse(&cfg).is_err() {
+            return TestResult::Fail("a configuration that ends there did not parse");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/uac", smoke_uac_short_cs_endpoint_descriptor);
+
+/// A mixer finds the channels of its source behind any number of selector
+/// units, and stops where they lead back to themselves.
+fn smoke_uac_mixer_behind_selector_chain() -> TestResult {
+    use crate::uac::UacTopology;
+
+    const LAST: u8 = 250;
+    let config = |last_source: u8| {
+        let mut cfg = alloc::vec![9, 0x04, 0, 0, 0, 0x01, 0x01, 0x00, 0];
+        for id in 1..=LAST {
+            let source = if id == LAST { last_source } else { id + 1 };
+            cfg.extend_from_slice(&[7, 0x24, 0x05, id, 1, source, 0]);
+        }
+        // Stereo input terminal 251, and mixer 252 fed by selector 1.
+        cfg.extend_from_slice(&[12, 0x24, 0x02, 251, 0x01, 0x01, 0, 2, 0x03, 0x00, 0, 0]);
+        cfg.extend_from_slice(&[12, 0x24, 0x04, 252, 1, 1, 2, 0x03, 0x00, 0, 0xF0, 0]);
+        cfg
+    };
+    for (last_source, channels) in [(251, 2), (1, 0), (253, 0)] {
+        let Ok(topo) = UacTopology::parse(&config(last_source)) else {
+            return TestResult::Fail("the configuration did not parse");
+        };
+        if topo.selectors.len() != usize::from(LAST) || topo.mixers.len() != 1 {
+            return TestResult::Fail("units went missing");
+        }
+        let mixer = &topo.mixers[0];
+        if mixer.nr_in_channels != channels || mixer.gains.len() != usize::from(channels) * 2 {
+            return TestResult::Fail("wrong input channels of a mixer behind selectors");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/uac", smoke_uac_mixer_behind_selector_chain);
+
+/// A Feature Unit whose volume range is empty or inverted has no volume
+/// control, and keeps its mute.
+fn smoke_uac_invalid_volume_range_has_no_control() -> TestResult {
+    use crate::uac::{BindOutcome, UacTopology};
+    use crate::uac_card::{UacCardState, UsbAudioCard};
+    use narf_drivers_sound::hardware::PcmDevice;
+    use narf_drivers_sound::mixer::{ControlId, ControlKind};
+
+    let topo = UacTopology::parse(&uac1_headset_config()).expect("topo");
+    let choice = crate::uac::choose_stream_default(&topo.streams[0], topo.version).expect("choice");
+    // The bind sets a volume only where there is a control for it.
+    let plan = crate::uac::build_bind_plan(&topo, 1, &[choice]);
+    for step in &plan {
+        let sets_volume = step.request == crate::uac::REQ_SET_CUR
+            && step.value == crate::uac::fu_wvalue(crate::uac::FU_CS_VOLUME, 0);
+        if step.only_with_volume != sets_volume.then_some(false) {
+            return TestResult::Fail("wrong condition on a step of the bind plan");
+        }
+    }
+    for (range, has_volume) in [
+        (None, true),
+        (Some((-8192, 0, 256)), true),
+        (Some((0, 0, 256)), false),
+        (Some((0, -8192, 256)), false),
+    ] {
+        let mut outcome = BindOutcome::default();
+        outcome.volume_range[0] = range;
+        let card = UacCardState::from_bind(7, &topo, &[choice], &outcome);
+        let Some(fu) = card.playback.as_ref().and_then(|dir| dir.fu.as_ref()) else {
+            return TestResult::Fail("no Feature Unit on the playback path");
+        };
+        if fu.has_volume() != has_volume || !fu.has_mute() {
+            return TestResult::Fail("wrong controls for a volume range");
+        }
+        if outcome.has_volume(false) != has_volume {
+            return TestResult::Fail("the bind and the card differ on the volume");
+        }
+        let volume = ControlId {
+            index: 0,
+            kind: ControlKind::MasterVolume,
+        };
+        let card: &dyn PcmDevice = &UsbAudioCard(card.clone());
+        if card.controls().contains(&volume) != has_volume
+            || card.control_info(volume).is_ok() != has_volume
+        {
+            return TestResult::Fail("the mixer does not go by the volume range");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/uac",
+    smoke_uac_invalid_volume_range_has_no_control
+);
+
+/// UAC2 has two bits per control, and only a control that the host can program
+/// is used.
+fn smoke_uac2_feature_unit_control_bits() -> TestResult {
+    use crate::uac::{FeatureUnit2, FEATURE_MUTE, FEATURE_VOLUME};
+    for (bits, controls) in [
+        (0x00, 0),
+        (0x03, FEATURE_MUTE),
+        (0x0C, FEATURE_VOLUME),
+        (0x0F, FEATURE_MUTE | FEATURE_VOLUME),
+        // Read-only, and other controls.
+        (0x05, 0),
+        (0xF0, 0),
+    ] {
+        let unit = [10, 0x24, 0x06, 2, 1, bits, 0, 0, 0, 0];
+        match FeatureUnit2::parse(&unit) {
+            Ok(unit) if unit.master_controls() == controls => {}
+            _ => return TestResult::Fail("wrong master controls of a UAC2 Feature Unit"),
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/uac", smoke_uac2_feature_unit_control_bits);
+
+/// A device that refuses its rate, volume or mute binds without it. The volume
+/// that the bind sets is in the range that the device has, however that was
+/// read.
+fn smoke_uac_bind_goes_on_after_a_refused_control() -> TestResult {
+    use crate::uac::{record_refusal, record_response, BindOutcome, ResponseSlot, UacTopology};
+    use crate::uac_card::UacCardState;
+
+    type Answers<'a> = &'a [(ResponseSlot, &'a [u8])];
+
+    for cfg in [uac1_headset_config(), uac2_dac_config()] {
+        let topo = UacTopology::parse(&cfg).expect("topo");
+        let choice =
+            crate::uac::choose_stream_default(&topo.streams[0], topo.version).expect("choice");
+        let plan = crate::uac::build_bind_plan(&topo, 1, &[choice]);
+        // The rate, the volume and the mute; not the configuration and the
+        // alternate setting.
+        let sets: alloc::vec::Vec<_> = plan.iter().filter(|s| s.request == 0x01).collect();
+        if sets.len() != 3 || sets.iter().any(|s| s.fatal) {
+            return TestResult::Fail("a refused control stops the bind");
+        }
+        let rate = ResponseSlot::RateSet { capture: false };
+        if sets[0].slot != rate {
+            return TestResult::Fail("a refused rate is not noted");
+        }
+        // The first prepare finds another rate than it wants, and sends it.
+        for (refused, hz) in [(false, 48_000), (true, 0)] {
+            let mut outcome = BindOutcome::default();
+            if refused {
+                record_refusal(&mut outcome, rate);
+            }
+            let card = UacCardState::from_bind(7, &topo, &[choice], &outcome);
+            if card.playback.as_ref().map(|d| *d.current_rate_hz.lock()) != Some(hz) {
+                return TestResult::Fail("wrong rate after the bind");
+            }
+        }
+    }
+
+    let min = ResponseSlot::FuVolumeMin { capture: false };
+    let max = ResponseSlot::FuVolumeMax { capture: false };
+    let range = ResponseSlot::FuVolumeRange { capture: false };
+    let read = |answers: Answers<'_>| {
+        let mut outcome = BindOutcome::default();
+        for (slot, data) in answers {
+            record_response(&mut outcome, *slot, data);
+        }
+        (outcome.has_volume(false), outcome.bind_volume(false))
+    };
+    let cases: [(Answers<'_>, (bool, i32)); 7] = [
+        (&[], (true, 0)),
+        // -96 to -1 dB, then 1 to 2 dB.
+        (&[(min, &[0x00, 0xA0]), (max, &[0x00, 0xFF])], (true, -256)),
+        (&[(min, &[0x00, 0x01]), (max, &[0x00, 0x02])], (true, 256)),
+        // A minimum alone does not make the range a wrong one.
+        (&[(min, &[0x00, 0x01])], (true, 256)),
+        (&[(min, &[0x00, 0x00]), (max, &[0x00, 0x00])], (false, 0)),
+        // One subrange of a UAC2 unit, -96 to -1 dB, and a short answer.
+        (
+            &[(range, &[1, 0, 0x00, 0xA0, 0x00, 0xFF, 0x00, 0x01])],
+            (true, -256),
+        ),
+        (&[(range, &[1, 0, 0x00, 0xA0, 0x00, 0xFF])], (true, 0)),
+    ];
+    for (answers, want) in cases {
+        if read(answers) != want {
+            return TestResult::Fail("wrong volume for what the device answered");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/uac",
+    smoke_uac_bind_goes_on_after_a_refused_control
+);
+
+/// The devices whose descriptors are wrong about the rate control.
+fn smoke_uac_rate_control_quirks() -> TestResult {
+    use crate::uac::UacTopology;
+    let has = |ids: (u16, u16), says: u8| {
+        let mut cfg = uac1_headset_config();
+        for at in 0..cfg.len() - 7 {
+            if cfg[at..].starts_with(&[7, 0x25, 0x01, 0x01]) {
+                cfg[at + 3] = says;
+            }
+        }
+        let mut topo = UacTopology::parse(&cfg).expect("topo");
+        topo.apply_rate_control_quirk(ids.0, ids.1);
+        let alts = &topo.streams[0].alts;
+        (alts[0].ep_freq_control, alts[1].ep_freq_control)
+    };
+    for (ids, says, want) in [
+        ((0x1234, 0x5678), 1, true),
+        ((0x1234, 0x5678), 0, false),
+        ((0x0A92, 0x0053), 1, false),
+        ((0x041E, 0x3020), 0, true),
+        ((0x0763, 0x2003), 0, true),
+    ] {
+        if has(ids, says) != (false, want) {
+            return TestResult::Fail("wrong rate control for a device");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/uac", smoke_uac_rate_control_quirks);
+
 fn smoke_uac_bind_plan_uac2_clock_selector() -> TestResult {
     use crate::uac::{build_bind_plan, ResponseSlot, StepData, UacTopology};
     let cfg = uac2_selector_clock_mixer_config();
@@ -9252,10 +9540,10 @@ fn smoke_uac_bind_plan_uac2_clock_selector() -> TestResult {
     let choice = crate::uac::choose_stream_default(&topo.streams[0], topo.version).expect("choice");
     let plan = build_bind_plan(&topo, 1, &[choice]);
     // SET_CONFIGURATION, SET_INTERFACE, GET_CUR selector, SET_CUR
-    // selector, GET_RANGE, SET_CUR clock, GET_MIN, GET_MAX,
-    // GET_RES, SET_CUR vol, SET_CUR mute.
-    if plan.len() != 11 {
-        return TestResult::Fail("UAC2 selector plan length = 11");
+    // selector, GET_RANGE, SET_CUR clock, GET_RANGE vol, SET_CUR
+    // vol, SET_CUR mute.
+    if plan.len() != 9 {
+        return TestResult::Fail("UAC2 selector plan length = 9");
     }
     let get = &plan[2];
     if get.request_type != 0xA1
@@ -9295,9 +9583,9 @@ fn smoke_uac_bind_plan_uac2_clock_selector() -> TestResult {
     if set_rate.request != crate::uac::REQ_CUR || set_rate.index != (9 << 8) {
         return TestResult::Fail("plan[5] = SET_CUR rate on source 9");
     }
-    let vol = &plan[9];
+    let vol = &plan[7];
     if vol.index != crate::uac::fu_windex(2, 0) {
-        return TestResult::Fail("plan[9] targets FU 2 behind the mixer");
+        return TestResult::Fail("plan[7] targets FU 2 behind the mixer");
     }
     TestResult::Pass
 }
@@ -9351,18 +9639,18 @@ fn smoke_uac_bind_plan_uac2_clock_selector_skips() -> TestResult {
     };
     // Single-pin selector: nothing to switch — no selector steps.
     let single = plan_for(&[9], 0x03);
-    if single.len() != 9 || single[2].request != crate::uac::REQ_RANGE {
-        return TestResult::Fail("single-pin selector: plan = plain 9, no switch");
+    if single.len() != 7 || single[2].request != crate::uac::REQ_RANGE {
+        return TestResult::Fail("single-pin selector: plan = plain 7, no switch");
     }
     // Selector control absent (bmControls 0x00): no selector steps.
     let absent = plan_for(&[11, 9], 0x00);
-    if absent.len() != 9 || absent[2].request != crate::uac::REQ_RANGE {
-        return TestResult::Fail("absent selector control: plan = plain 9");
+    if absent.len() != 7 || absent[2].request != crate::uac::REQ_RANGE {
+        return TestResult::Fail("absent selector control: plan = plain 7");
     }
     // Read-only control (0x01): GET_CUR only, never a SET_CUR.
     let ro = plan_for(&[11, 9], 0x01);
-    if ro.len() != 10 {
-        return TestResult::Fail("read-only selector: plan length = 10");
+    if ro.len() != 8 {
+        return TestResult::Fail("read-only selector: plan length = 8");
     }
     if ro[2].slot != (ResponseSlot::ClockSelectorCur { capture: false })
         || ro[3].request != crate::uac::REQ_RANGE
@@ -9420,6 +9708,7 @@ fn uac1_mixer_selector_config() -> alloc::vec::Vec<u8> {
     add(&[7, 0x24, 0x01, 6, 0, 0x01, 0x00]);
     add(&[11, 0x24, 0x02, 0x01, 1, 2, 16, 1, 0x80, 0xBB, 0x00]); // mono 48 kHz
     add(&[9, 0x05, 0x82, 0x05, 96, 0x00, 1, 0, 0]); // EP IN 96 B
+    add(&[7, 0x25, 0x01, 0x01, 0, 0x00, 0x00]); // CS_ENDPOINT freq ctl
     v
 }
 
@@ -10744,6 +11033,7 @@ fn webcam_with_mic_config() -> Vec<u8> {
     add(&[7, 0x24, 0x01, 2, 0, 0x01, 0x00]);
     add(&[11, 0x24, 0x02, 0x01, 1, 2, 16, 1, 0x80, 0xBB, 0x00]); // FORMAT_TYPE_I
     add(&[9, 0x05, 0x82, 0x05, 96, 0x00, 1, 0, 0]); // EP IN 96 B
+    add(&[7, 0x25, 0x01, 0x01, 0, 0x00, 0x00]); // CS_ENDPOINT freq ctl
     let total = cfg.len() as u16;
     cfg[2..4].copy_from_slice(&total.to_le_bytes());
     cfg
