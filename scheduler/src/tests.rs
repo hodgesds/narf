@@ -4119,23 +4119,6 @@ kernel_test_in!(
 
 // ── TaskSpec ───────────────────────────────────────────────────────
 
-fn smoke_scheduler_task_spec_unthrottled_bsp_pinned() -> TestResult {
-    use crate::affinity::CpuId;
-    use crate::TaskSpec;
-    let s = TaskSpec::unthrottled();
-    if s.affinity.preferred != Some(CpuId::BOOT) {
-        return TestResult::Fail("unthrottled not BSP-pinned");
-    }
-    if s.budget_cap.is_some() {
-        return TestResult::Fail("unthrottled carries a budget cap");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "scheduler",
-    smoke_scheduler_task_spec_unthrottled_bsp_pinned
-);
-
 fn smoke_scheduler_task_spec_realtime_shape() -> TestResult {
     use crate::priority::{Priority, SchedClass};
     use crate::TaskSpec;

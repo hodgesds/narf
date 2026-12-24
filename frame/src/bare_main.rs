@@ -3609,6 +3609,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         let _ = writeln!(console::Writer, "  steal_policy: {name}");
                     }
                 }
+                init_kthreads_default();
                 narf_scheduler::init();
                 // Explicit boot delegation: Linux RT syscalls spend these
                 // bounded per-CPU grants; they never mint runtime authority.
@@ -4225,6 +4226,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         let _ = writeln!(console::Writer, "  steal_policy: {name}");
                     }
                 }
+                init_kthreads_default();
                 narf_scheduler::init();
                 // Explicit boot delegation: Linux RT syscalls spend these
                 // bounded per-CPU grants; they never mint runtime authority.
@@ -6658,6 +6660,32 @@ fn init_hpet_and_calibrate_tsc() {
     }
 }
 
+/// `kthreads=any|boot`: where a kernel task runs whose spawner names no CPU
+/// ([`narf_scheduler::set_kthreads_default`]). To be read before the first
+/// spawn.
+///
+/// A kernel-test boot takes `boot` unless told otherwise. Tests run their own
+/// CPU's queue by hand and look at what they spawned there, also where they
+/// turn work stealing on, and none of them expects the tasks that the drivers
+/// spawned at boot to run on another CPU meanwhile.
+#[inline(never)]
+fn init_kthreads_default() {
+    let default = if cfg!(feature = "kernel-test") {
+        "boot"
+    } else {
+        "any"
+    };
+    let name = narf_boot::args().value("kthreads").unwrap_or(default);
+    if narf_scheduler::set_kthreads_default(name) {
+        if name != default {
+            let _ = writeln!(console::Writer, "  kthreads: {name}");
+        }
+    } else {
+        let _ = writeln!(console::Writer, "  kthreads: unknown value {name}");
+        let _ = narf_scheduler::set_kthreads_default(default);
+    }
+}
+
 #[cfg(not(any(
     feature = "kernel-test",
     feature = "boot-smoke",
@@ -7314,16 +7342,16 @@ fn boot_userspace_init() {
             pid.raw(),
             entry
         );
-        // Boot-init's initial user tasks (init / getty / the login
-        // shell) stay BOOT-pinned: they live on the console / tty /
-        // job-control path, which isn't SMP-hardened (un-locked shared
-        // state, output-ordering the gates assert on). Their fork/exec
-        // CHILDREN — the actual workload — spawn with `user_task()` and
-        // migrate freely (see do_clone3 / sys_fork). `unthrottled()` is
-        // the BOOT-pinned spec.
+        // On the boot CPU, which is still in this function: the task must not
+        // run before its pid, cgroup and name are registered below, and the
+        // in-tree init has to have printed its report before getty prints the
+        // prompt that `smoke musl-demo` waits for on the same serial line. An
+        // installed init has neither need and runs on any CPU
+        // (`spawn_rooted_pid1`), and so do the children of these tasks
+        // (`do_clone3`, `sys_fork`).
         let tid = narf_userspace::user_task::spawn_user_process(
             proc,
-            narf_scheduler::TaskSpec::unthrottled(),
+            narf_scheduler::TaskSpec::boot_cpu(),
         );
         // Register PID <-> TID mapping so syscalls like kill(pid) work.
         narf_userspace::handlers::register_pid_task_mapping(pid.raw(), tid.raw());

@@ -132,6 +132,8 @@ mod pmu;
 #[cfg(feature = "instruction-quantum")]
 mod instructions;
 
+#[cfg(feature = "kernel-test")]
+mod default_affinity_tests;
 mod idle_poll_tests;
 mod strand_tests;
 mod tests;
@@ -5122,7 +5124,7 @@ fn poll_with_domain(slot: &mut TaskSlot, ctx: &mut Context<'_>) -> Poll<()> {
 /// `Cap<CpuBudget, Spend>` makes the executor `check_live`-gate every
 /// poll; revoking the cap takes the task off the scheduler in O(1) on
 /// the next round.
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug)]
 pub struct TaskSpec {
     pub affinity: Affinity,
     pub budget: ResourceBudget,
@@ -5146,6 +5148,47 @@ pub struct TaskSpec {
     pub smt: SmtSharePolicy,
 }
 
+/// Boot argument `kthreads=boot`: a kernel task whose spawner names no CPU
+/// runs on the boot CPU. Off, it runs on any CPU, as in Linux.
+static KTHREADS_ON_BOOT_CPU: AtomicBool = AtomicBool::new(false);
+
+/// Choose where a kernel task runs whose spawner names no CPU
+/// ([`TaskSpec::unthrottled`] and every `spawn*` without a spec), by the value
+/// of the boot argument `kthreads=`: `any` (the default) or `boot`. Returns
+/// whether `name` is one of them; anything else changes nothing.
+///
+/// With `boot` two kernel tasks never run at once unless they ask for it, so
+/// one boot tells whether a freeze or a lost wake comes from that. A spawner
+/// that names CPUs, or any CPU ([`TaskSpec::kernel_any`]), gets those either
+/// way, and tasks that exist already stay as they are.
+pub fn set_kthreads_default(name: &str) -> bool {
+    let boot = match name {
+        "any" => false,
+        "boot" => true,
+        _ => return false,
+    };
+    KTHREADS_ON_BOOT_CPU.store(boot, Ordering::Release);
+    true
+}
+
+/// Test-only hook: run `f` with the default of [`set_kthreads_default`] as
+/// `kthreads=boot` (`on_boot_cpu`) or `kthreads=any` has it, then put the old
+/// one back. A kernel-test boot runs with `boot`.
+#[doc(hidden)]
+pub fn __with_kthreads_default_for_test<R>(on_boot_cpu: bool, f: impl FnOnce() -> R) -> R {
+    let before = KTHREADS_ON_BOOT_CPU.swap(on_boot_cpu, Ordering::AcqRel);
+    let result = f();
+    KTHREADS_ON_BOOT_CPU.store(before, Ordering::Release);
+    result
+}
+
+impl Default for TaskSpec {
+    /// [`TaskSpec::unthrottled`].
+    fn default() -> Self {
+        Self::unthrottled()
+    }
+}
+
 impl TaskSpec {
     /// Return this spec with descriptive work classification changed. The
     /// value affects policy selection only; it does not change the task's
@@ -5155,34 +5198,31 @@ impl TaskSpec {
         self
     }
 
-    /// Default: BSP-pinned, unthrottled, no cap gate. Pinning to
-    /// the boot CPU is a load-bearing safety property today —
-    /// most spawn-and-forget tasks (FB drain, USB-HID supervisor,
-    /// virtio-input pump, …) were written assuming single-CPU
-    /// execution and reach into shared state without locks. Until
-    /// each is audited for SMP safety, the default keeps them on
-    /// CPU0 even when work-stealing is enabled and APs are alive.
-    /// Linux binds no kthread by default. A task that meets the
-    /// conditions in `scheduler/specification/spec.md` §3.3 ("Kernel
-    /// tasks and the boot CPU") is spawned with
-    /// [`kernel_any`](Self::kernel_any) instead.
-    pub const fn unthrottled() -> Self {
+    /// The default: any CPU, unthrottled, no cap gate. Linux binds no kthread
+    /// either unless its creator asks (`kthread_run`, `kthread_bind`), so what
+    /// a task shares with others has to hold when both run at once: see
+    /// `scheduler/specification/spec.md` §3.3 ("Kernel tasks run on any CPU").
+    /// A task that needs the boot CPU says so with [`boot_cpu`](Self::boot_cpu).
+    ///
+    /// Not `const`: the boot argument `kthreads=boot`
+    /// ([`set_kthreads_default`]) binds these tasks to the boot CPU.
+    pub fn unthrottled() -> Self {
+        let affinity = if KTHREADS_ON_BOOT_CPU.load(Ordering::Acquire) {
+            Affinity::pinned(crate::affinity::CpuId::BOOT)
+        } else {
+            Affinity::any()
+        };
         Self {
-            affinity: Affinity::pinned(crate::affinity::CpuId::BOOT),
-            budget: ResourceBudget::unthrottled(),
-            budget_cap: None,
+            affinity,
             work_kind: WorkKind::AsyncTask,
-            class: SchedClass::Normal,
-            priority: Priority::NORMAL,
-            cgroup: priority::CgroupCpuConfig::DEFAULT,
-            smt: SmtSharePolicy::Avoid,
+            ..Self::kernel_any()
         }
     }
 
-    /// Like [`unthrottled`](Self::unthrottled), bound to the boot CPU. For a
-    /// task that needs that CPU, with the reason at the call: suspend and
-    /// reboot, ACPI events whose firmware expects it, a device whose driver
-    /// cannot run on two CPUs at once.
+    /// Bound to the boot CPU, whatever `kthreads=` says. For a task that needs
+    /// that CPU, with the reason at the call: suspend and reboot, ACPI events
+    /// whose firmware expects it, a device whose driver cannot run on two CPUs
+    /// at once.
     pub const fn boot_cpu() -> Self {
         Self {
             affinity: Affinity::pinned(crate::affinity::CpuId::BOOT),
@@ -5190,16 +5230,9 @@ impl TaskSpec {
         }
     }
 
-    /// Like `unthrottled()` but eligible to run on ANY online CPU
-    /// (`Affinity::any()`) instead of BOOT-pinned. Use this ONLY for
-    /// kernel-side tasks that have been audited SMP-safe: leaf tasks
-    /// touching only `IrqSafeSpinLock`-guarded state, no per-CPU MMIO,
-    /// and never on the serial/console/framebuffer/USB path (whose
-    /// output ordering the boot-smoke / musl-demo gates assert on).
-    /// A task spawned with this spec can be work-stolen onto an AP.
-    /// `unthrottled()` intentionally stays BOOT-pinned — that pin is a
-    /// load-bearing safety property for the un-audited spawn-and-forget
-    /// tasks and for user tasks; do not collapse the two.
+    /// Any CPU, whatever `kthreads=` says: [`unthrottled`](Self::unthrottled)
+    /// for a task that has to get off a stuck boot CPU, or that says itself
+    /// which CPUs it takes, and for tests that run tasks on several.
     pub const fn kernel_any() -> Self {
         Self {
             affinity: Affinity::any(),
@@ -5216,13 +5249,10 @@ impl TaskSpec {
     /// Spec for a USER task (one carrying an address space, spawned
     /// via [`spawn_user`]). Eligible to run on any online CPU when
     /// user-task SMP is enabled ([`enable_user_task_smp`] — set at
-    /// boot iff cross-CPU TLB shootdown is wired), otherwise BOOT-
-    /// pinned exactly like [`unthrottled`](Self::unthrottled). Unlike
-    /// `unthrottled()` (which stays pinned to protect un-audited
-    /// kernel spawn-and-forget tasks), user tasks are SMP-safe to
-    /// migrate: their per-in-flight state is per-CPU (`CURRENT`,
-    /// `CURRENT_TASK`, `ACTIVE_USER_AS`, the executor jmpbuf) and the
-    /// rest is per-task-keyed; the shared-AS TLB hazard is covered by
+    /// boot iff cross-CPU TLB shootdown is wired), otherwise bound to
+    /// the boot CPU. User tasks are SMP-safe to migrate: their
+    /// per-in-flight state is per-CPU (`CURRENT`, `CURRENT_TASK`,
+    /// `ACTIVE_USER_AS`, the executor jmpbuf) and the rest is per-task-keyed; the shared-AS TLB hazard is covered by
     /// the broadcast shootdown that gates the enable flag.
     ///
     /// Not `const`: the affinity depends on the runtime enable flag.
@@ -5250,17 +5280,13 @@ impl TaskSpec {
     }
 
     /// Budgeted spec: charge every poll against `budget`, and
-    /// `check_live` the cap each round.
-    pub const fn budgeted(budget: ResourceBudget, cap: Cap<CpuBudget, Spend>) -> Self {
+    /// `check_live` the cap each round. Runs where
+    /// [`unthrottled`](Self::unthrottled) does.
+    pub fn budgeted(budget: ResourceBudget, cap: Cap<CpuBudget, Spend>) -> Self {
         Self {
-            affinity: Affinity::pinned(crate::affinity::CpuId::BOOT),
             budget,
             budget_cap: Some(cap),
-            work_kind: WorkKind::AsyncTask,
-            class: SchedClass::Normal,
-            priority: Priority::NORMAL,
-            cgroup: priority::CgroupCpuConfig::DEFAULT,
-            smt: SmtSharePolicy::Avoid,
+            ..Self::unthrottled()
         }
     }
 
@@ -5490,9 +5516,10 @@ pub fn __take_urgent_wake_waker_for_test(cpu: usize) -> Option<Waker> {
 
 /// Test-only hook: run `start`, then wait up to `ns` nanoseconds for `done`
 /// while this CPU polls no task, as if one long poll held it. Placement and
-/// work stealing are as after boot meanwhile, so what `start` spawns has to
-/// finish on another CPU: a task bound to this one never does. Where no other
-/// CPU came up, this one polls the tasks. Returns the last answer of `done`.
+/// work stealing are as after boot meanwhile, with `kthreads=any`, so what
+/// `start` spawns has to finish on another CPU: a task bound to this one never
+/// does. Where no other CPU came up, this one polls the tasks. Returns the last
+/// answer of `done`.
 #[doc(hidden)]
 pub fn __wait_off_this_cpu_for_test(
     start: impl FnOnce(),
@@ -5508,6 +5535,7 @@ pub fn __wait_off_this_cpu_for_test(
         }
     }
     let stealing = STEAL_ENABLED.swap(!peers.is_empty(), Ordering::AcqRel);
+    let on_boot_cpu = KTHREADS_ON_BOOT_CPU.swap(false, Ordering::AcqRel);
     start();
     let deadline = narf_time::Deadline::after_ns(ns);
     let finished = loop {
@@ -5523,6 +5551,7 @@ pub fn __wait_off_this_cpu_for_test(
         }
         core::hint::spin_loop();
     };
+    KTHREADS_ON_BOOT_CPU.store(on_boot_cpu, Ordering::Release);
     STEAL_ENABLED.store(stealing, Ordering::Release);
     finished
 }
@@ -6479,9 +6508,8 @@ pub(crate) fn drain_cpu_queue(cpu: CpuId) -> bool {
     true
 }
 
-/// Rotating round-robin tie-breaker for unpreferred initial placement of
-/// `TaskSpec::kernel_any()` / `preferred: None` tasks across least-loaded
-/// schedulable CPUs.
+/// Rotating round-robin tie-breaker for the initial placement of tasks that
+/// prefer no CPU across least-loaded schedulable CPUs.
 static NEXT_KERNEL_CPU: AtomicU32 = AtomicU32::new(0);
 
 /// Mask of online CPUs within `allowed` whose policy state accepts queued work.
@@ -6514,6 +6542,13 @@ fn nth_set_cpu(mask: &CpuMask, ordinal: usize) -> Option<CpuId> {
 /// ([`select_fork_cpu`], breaking ties round-robin) instead of piling onto the
 /// spawning CPU. Falls back to the current CPU, then any allowed one.
 ///
+/// A spawner may hold locks and may have interrupts masked: the search only
+/// tries the run queues' locks, takes no other, and reads each CPU a few times
+/// at most. Linux searches with interrupts masked as well
+/// (`wake_up_new_task`). In a hard interrupt, where Linux creates no task but
+/// can queue work, the task starts on the interrupted CPU
+/// (`wq_select_unbound_cpu`), and an idle one takes it if that CPU is busy.
+///
 /// Out of line: every generic `spawn*` instance calls this, and inlining the
 /// load scan into each would grow every spawning caller's stack frame.
 #[inline(never)]
@@ -6525,6 +6560,8 @@ fn target_cpu(spec: &TaskSpec) -> usize {
         && (spec.work_kind != WorkKind::UserThread || user_task_smp_enabled())
         && STEAL_ENABLED.load(Ordering::Acquire)
         && narf_lib::smp::online_count() > 1
+        && !narf_lib::context::in_irq()
+        && !narf_lib::context::in_trap_handler()
     {
         let schedulable = schedulable_cpu_bits(spec.affinity.allowed);
         if schedulable.count() > 1 {
@@ -6599,7 +6636,7 @@ pub fn reserve_rx_forwarder_cores(n: u32) {
 /// a two-CPU system), `allowed` left wide open** (every CPU). A soft
 /// initial-placement hint, not a pin.
 ///
-/// The virtio RX forwarder and other kernel housekeeping tasks are BSP-pinned.
+/// The boot CPU serves the virtio RX forwarder and most device interrupts.
 /// A user task spawned with `Affinity::any()` can land on any CPU, the BSP
 /// included, and be re-polled there before an idle AP steals it. Steering the
 /// initial placement to an AP establishes the intended forwarder(BSP) ↔
@@ -7515,7 +7552,8 @@ fn notify_cpu_active(cpu: usize) {
     policy::notify_cpu_executor_state(CpuId(cpu as u32), CpuState::Active, None);
 }
 
-/// Queue a new task on the ready queue. Requires `init()` to have run.
+/// Queue a new task, which may run on any CPU ([`TaskSpec::unthrottled`]) and
+/// can start before this returns. Requires `init()` to have run.
 ///
 /// Returns the `TaskId` stamped on the newly-created task — `donate_to`
 /// and future `cancel`/`join` primitives name the task by this id.
@@ -7705,8 +7743,8 @@ where
 }
 
 /// Spawn a task that runs on its own dedicated kernel stack
-/// (16 KiB default). The future's `poll` is driven via
-/// `kernel_switch` so the LAPIC timer ISR can preempt it on
+/// ([`stackful::DEFAULT_KERNEL_STACK_BYTES`]) and, like [`spawn`], may
+/// run on any CPU. The future's `poll` is driven via `kernel_switch` so the LAPIC timer ISR can preempt it on
 /// slice expiry — see `scheduler/specification/preemption.md`.
 ///
 /// Phase 2 lossy preemption is now active: a kernel async task
@@ -7717,9 +7755,8 @@ where
 /// progress isn't lost, only the intermediate stack frames of
 /// the abandoned poll.
 ///
-/// Migrate suspect-busy-loop kernel tasks (FB cursor pump,
-/// drain task, USB HID supervisor, etc.) from `spawn()` to this
-/// to immunise the executor against their wedges.
+/// Use this instead of `spawn()` for a kernel task that may loop for long, so
+/// that it cannot hold its executor.
 ///
 /// Same return + queueing semantics as `spawn()` — caller gets
 /// back a TaskId. For per-task preemption tuning (slice size,
@@ -7769,8 +7806,7 @@ pub struct StackfulOptions {
     /// counter, while still time-slicing syscall-free userspace.
     pub user_preempt: bool,
     /// Per-task kernel stack size. Must be ≥ 4 KiB and 16-byte
-    /// aligned. Default `stackful::DEFAULT_KERNEL_STACK_BYTES`
-    /// (16 KiB).
+    /// aligned. Default `stackful::DEFAULT_KERNEL_STACK_BYTES`.
     pub stack_bytes: usize,
     /// Active domain the task reports (`current_domain()`) while it
     /// runs — the stackful `KernelTask::domain_byte` init. Default
@@ -7841,25 +7877,20 @@ where
 /// Spawn a stackful task HARD-pinned to `cpu` (otherwise default
 /// preemption options). Used by the virtio-net per-queue RX forwarders
 /// to spread RX dispatch across cores instead of funneling every queue
-/// through the boot CPU. The task MUST be SMP-safe — touch only
-/// `IrqSafeSpinLock`-guarded state — since it runs off the BSP (see
-/// `TaskSpec::unthrottled`'s note on why spawn-and-forget tasks are
-/// BSP-pinned by default). `cpu == 0` pins to the BSP, i.e. identical to
-/// `spawn_stackful`.
+/// through one CPU.
 pub fn spawn_stackful_pinned<F>(f: F, cpu: u32) -> TaskId
 where
     F: Future<Output = ()> + Send + 'static,
 {
     let spec = TaskSpec {
         affinity: Affinity::pinned(crate::affinity::CpuId(cpu)),
-        work_kind: WorkKind::KernelThread,
-        ..TaskSpec::unthrottled()
+        ..TaskSpec::kernel_any()
     };
     spawn_with_spec(stackful::StackfulAdapter::new(f), spec)
 }
 
-/// Shorthand: spawn a task with a budget cap + the default everywhere-
-/// affinity.
+/// Shorthand: spawn a task with a budget cap and the default affinity
+/// ([`TaskSpec::budgeted`]).
 pub fn spawn_budgeted<F>(f: F, budget: ResourceBudget, cap: Cap<CpuBudget, Spend>) -> TaskId
 where
     F: Future<Output = ()> + Send + 'static,

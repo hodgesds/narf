@@ -1540,29 +1540,30 @@ pub struct TaskSpec {
   `sched_setaffinity(2)` and a cgroup move refuse them with `EINVAL` before any
   permission check (`PF_NO_SETAFFINITY`). The kernel itself can still move one,
   as an interrupt thread follows its interrupt.
-- **Kernel tasks and the boot CPU.** A Linux kthread runs anywhere unless
-  something binds it. `spawn`, `spawn_stackful` and `TaskSpec::unthrottled`
-  still bind a kernel task to CPU 0, because most were written for one CPU: no
-  two of them run at once, and what they share may count on that. A task leaves
-  CPU 0 one by one, at its spawn site, with `TaskSpec::kernel_any()`, once these
-  hold for it:
+- **Kernel tasks run on any CPU.** A Linux kthread runs anywhere unless
+  something binds it, and so does a kernel task here: `spawn`, `spawn_stackful`,
+  `spawn_stackful_with_options`, `spawn_budgeted`, `TaskSpec::unthrottled`,
+  `TaskSpec::budgeted` and `TaskSpec::default` allow every CPU and prefer none.
+  Placement at spawn is that of a fork (below), except in a hard interrupt,
+  where the task starts on the interrupted CPU, as unbound work queued there
+  does (`wq_select_unbound_cpu`); so a spawner may hold locks and may have
+  interrupts masked. A task spawned before the other CPUs run starts on the boot
+  CPU and is free to leave it. A CPU that goes offline hands its unbound tasks
+  on; one that is bound there keeps the CPU online.
+
+  These hold for every such task:
   - Everything it shares with another task or with an interrupt handler is
     behind a lock or an atomic, and nothing depends on two tasks taking turns:
     no unlocked state that is only consistent between two `.await`s, no order
     of two tasks that comes from their order in one queue.
-  - A waker is stored before the condition is looked at again. On one CPU
-    nothing runs between the two; from another CPU the wake can fall there.
-  - Two spinlocks are always taken in the same order. On one CPU the two orders
-    never meet, on two CPUs they deadlock.
+  - A waker is stored before the condition is looked at again. The wake can
+    come from another CPU between the two.
+  - Two spinlocks are always taken in the same order.
   - It keeps nothing of one CPU (`current_cpu()`, per-CPU state, registers)
-    across an `.await`, and does not have to run where an interrupt is
-    delivered or on CPU 0. Linux runs the work of ACPI GPEs on CPU 0
-    (`acpi_os_execute`), because the SMI it can cause corrupts memory elsewhere
-    on some machines.
+    across an `.await`.
   - One side that clears a flag and then looks for work, and another that adds
     work and then looks at the flag, use `SeqCst` on both sides. A release
-    store and a later acquire load may change places, on x86_64 too, which one
-    CPU never shows.
+    store and a later acquire load may change places, on x86_64 too.
   - Its spawner needs nothing done before the task starts: it can start before
     the spawning function returns.
   - It may run while the devices sleep. A suspend runs on CPU 0 without a turn
@@ -1570,16 +1571,24 @@ pub struct TaskSpec {
     device stops for the suspend itself (Linux: a freezable kthread or a PM
     notifier). No poll of it takes long: a CPU has 100 ms to come between two
     polls when it is parked.
-  - Its deepest poll fits in 64 KiB. A task without a stack of its own is polled
-    on the executor's, which is 128 KiB on the boot CPU of aarch64 and 64 KiB
-    on every other CPU.
+  - Its deepest poll fits the executor's stack, unless it has one of its own:
+    64 KiB on x86_64, 128 KiB on aarch64, the same on every CPU.
 
-  Code that a system call runs too meets these on x86_64, where user tasks run
-  on every CPU on stacks of 64 KiB. aarch64 keeps user tasks on CPU 0, so there
-  the kernel task that moves is the first to run it elsewhere. A test uses
-  `__wait_off_this_cpu_for_test` to show that such a task needs no turn on the
-  boot CPU; kernel tests otherwise run with work stealing off, where every task
-  stays on the CPU that spawned it.
+  A task for which one of them cannot hold names its CPU, with the reason at the
+  call: `TaskSpec::boot_cpu`, `spawn_on_boot_cpu` and `spawn_stackful_on_boot_cpu`
+  for the boot CPU, `spawn_irq_thread` (`interrupts/`) for the CPU of an
+  interrupt. Linux runs the work of ACPI GPEs on CPU 0 (`acpi_os_execute`),
+  because the SMI it can cause corrupts memory elsewhere on some machines. Such
+  a task is bound: it stays there whatever is isolated or taken offline.
+
+  The boot argument `kthreads=boot` (`set_kthreads_default`) puts the tasks whose
+  spawner names no CPU back on the boot CPU, so that one boot tells whether a
+  freeze comes from two of them at once. It does not touch tasks spawned with an
+  affinity or with `TaskSpec::kernel_any`, which means any CPU whatever the
+  argument says. A kernel-test boot takes `boot` by default, and also runs with
+  work stealing off, where every task stays on the CPU that spawned it. A test
+  uses `__wait_off_this_cpu_for_test` to show that a task needs no turn on the
+  boot CPU; default and work stealing are as after a normal boot meanwhile.
 - **Fork placement** (`scheduler/src/fork_balance.rs`) is Linux's slow path of
   `select_task_rq_fair`, for a new process and a new thread alike
   (`wake_up_new_task` passes `WF_FORK` for both) and for unpreferred kernel
