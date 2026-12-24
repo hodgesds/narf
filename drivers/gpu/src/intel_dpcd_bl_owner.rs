@@ -21,10 +21,12 @@ use core::{
 };
 use narf_drivers_backlight::{BacklightDevice, BacklightKind, Ownership};
 use narf_filesystem::FsError;
-use narf_lib::mutex::Mutex;
+use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
 
 const NAME: &str = "intel_aux_backlight";
+/// How long a power step waits for the worker's DPCD conversation.
+const CLAIM_WAIT_MS: u64 = 100;
 const MODE: u32 = 0x721;
 /// `BACKLIGHT_MODE` (0x721) control-mode field (Linux b90c984d
 /// `drm_dp.h`: `DP_EDP_BACKLIGHT_CONTROL_MODE_MASK`).
@@ -481,11 +483,27 @@ impl<C: ControlledChannel + 'static> Vesa<C> {
         }
         standing
     }
+    /// The state for a power step, which has no retry of its own. The worker
+    /// holds it for one DPCD conversation, never across an await, and may be
+    /// in one on another CPU (a dimmed panel right before suspend). Linux
+    /// sleeps on `backlight.lock` and `connection_mutex` here.
+    fn claim(&self) -> Result<MutexGuard<'_, State<C>>, AuxError> {
+        let deadline = narf_time::Deadline::after_ms(CLAIM_WAIT_MS);
+        loop {
+            if let Some(state) = self.state.try_lock() {
+                return Ok(state);
+            }
+            if deadline.expired() {
+                return Err(AuxError::Deferred);
+            }
+            core::hint::spin_loop();
+        }
+    }
     fn prepare_relight(&self) -> Result<(), AuxError> {
         if !self.elected() {
             return Ok(());
         }
-        let mut state = self.state.try_lock().ok_or(AuxError::Deferred)?;
+        let mut state = self.claim()?;
         state.parked = true;
         state.relight = None;
         // Superseding video preparation invalidates an older suspend waiter's
@@ -500,7 +518,7 @@ impl<C: ControlledChannel + 'static> Vesa<C> {
     }
     fn suspend(&self) -> Result<(), AuxError> {
         let elected = self.elected();
-        let mut state = self.state.try_lock().ok_or(AuxError::Deferred)?;
+        let mut state = self.claim()?;
         state.parked = true; // retained even if disable/access is uncertain
         state.relight = None;
         state.off_deadline = None;
@@ -557,7 +575,7 @@ impl<C: ControlledChannel + 'static> Vesa<C> {
         if !self.elected() {
             return Ok(());
         }
-        let mut state = self.state.try_lock().ok_or(AuxError::Deferred)?;
+        let mut state = self.claim()?;
         if state.relight.is_some() {
             if !state.channel.available() {
                 return Err(AuxError::ShortReply);
