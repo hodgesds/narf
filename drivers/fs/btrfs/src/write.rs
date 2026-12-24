@@ -8511,12 +8511,13 @@ pub async fn mkdir_dir<B: BlockDevice + 'static>(
 /// exactly like `btrfs_symlink` (inode `size`/`nbytes`/`ram_bytes` all the target
 /// length). Linux requires the complete item to fit one leaf and also requires
 /// the target to be shorter than `sectorsize`; Btrfs has no regular-extent
-/// symlink representation.
+/// symlink representation. The link is born `uid:gid`'s.
 pub async fn symlink_node<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     parent_ino: u64,
     name: &str,
     target: &str,
+    (uid, gid): (u32, u32),
 ) -> Result<(u64, InodeItem), FsError> {
     // BTRFS_MAX_INLINE_DATA_SIZE = nodesize - sizeof(header) -
     // sizeof(item) - BTRFS_FILE_EXTENT_INLINE_DATA_START (21).
@@ -8524,8 +8525,11 @@ pub async fn symlink_node<B: BlockDevice + 'static>(
         .nodesize()
         .checked_sub(HEADER_SIZE + LEAF_ITEM_SIZE + 21)
         .ok_or(FsError::Unsupported)?;
-    if target.is_empty() || target.len() > max_inline || target.len() >= vol.sectorsize() as usize {
+    if target.is_empty() {
         return Err(FsError::Unsupported);
+    }
+    if target.len() > max_inline || target.len() >= vol.sectorsize() as usize {
+        return Err(FsError::NameTooLong);
     }
     create_node(
         vol,
@@ -8533,8 +8537,8 @@ pub async fn symlink_node<B: BlockDevice + 'static>(
         name,
         NewNode {
             mode: 0o120777, // S_IFLNK | 0777
-            uid: 0,
-            gid: 0,
+            uid,
+            gid,
             ftype: format::FT_SYMLINK,
             rdev: 0,
             inline: Some(target.as_bytes()),

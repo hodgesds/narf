@@ -679,7 +679,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
     /// an id the format cannot hold is refused rather than
     /// truncated into a different owner.
     async fn apply_owners(&self, uid: u32, gid: u32) -> Result<(), FsError> {
-        let (uid, gid) = self.disk_ids(uid, gid).ok_or(FsError::InvalidData)?;
+        let (uid, gid) = self.disk_ids(uid, gid).ok_or(FsError::Overflow)?;
         let _update = self.volume.lock_updates().await;
         let mut inode = self.ensure_inode().await?;
         inode.uid = uid;
@@ -1414,6 +1414,17 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
     }
 
     fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.symlink_with_owner(name, target, 0, 0)
+    }
+
+    /// `minix_symlink`, as [`Self::create_with_attrs`] with the owner.
+    fn symlink_with_owner<'a>(
+        &'a self,
+        name: &'a str,
+        target: &'a str,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             if name.is_empty() || name.contains('/') || name == "." || name == ".." {
@@ -1426,8 +1437,15 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             if find_entry(self.volume.sb.name_len, &bytes, name).is_some() {
                 return Err(FsError::Busy);
             }
+            // The target and its NUL fit into one block.
+            if target.len() >= self.volume.sb.block_size as usize {
+                return Err(FsError::NameTooLong);
+            }
+            let (uid, gid) = self.disk_ids(uid, gid).ok_or(FsError::Overflow)?;
             let new_ino = self.volume.alloc_inode().await?;
             let mut link_inode = Inode::new_symlink(dir_inode.mtime);
+            link_inode.uid = uid;
+            link_inode.gid = gid;
             // The target text is the symlink's body.
             self.add_new_inode(
                 &mut dir_inode,

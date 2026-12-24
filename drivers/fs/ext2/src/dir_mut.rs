@@ -1865,7 +1865,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         name: &[u8],
         target: &[u8],
     ) -> Result<u32, FsError> {
-        self.dir_create_symlink_crypt(parent_inode_no, name, target, None)
+        self.dir_create_symlink_crypt(parent_inode_no, name, target, (0, 0), None)
             .await
             .map(|node| node.inode_no)
     }
@@ -1873,16 +1873,17 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// [`Self::dir_create_symlink`] for an encrypted symlink: `name` is
     /// the on-disk name, `crypt_ctx` the link's fscrypt context, and
     /// `target` the plaintext, encrypted once the inode number its IVs may
-    /// need exists (`fscrypt_encrypt_symlink`).
+    /// need exists (`fscrypt_encrypt_symlink`). The link is born `owner`'s.
     pub(crate) async fn dir_create_symlink_crypt(
         &self,
         parent_inode_no: u32,
         name: &[u8],
         target: &[u8],
+        owner: (u32, u32),
         crypt_ctx: Option<&[u8]>,
     ) -> Result<Arc<Ext2Node<B>>, FsError> {
         self.retry_alloc(|| {
-            self.try_dir_create_symlink_crypt(parent_inode_no, name, target, crypt_ctx)
+            self.try_dir_create_symlink_crypt(parent_inode_no, name, target, owner, crypt_ctx)
         })
         .await
     }
@@ -1892,6 +1893,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         parent_inode_no: u32,
         name: &[u8],
         target: &[u8],
+        (uid, gid): (u32, u32),
         crypt_ctx: Option<&[u8]>,
     ) -> Result<Arc<Ext2Node<B>>, FsError> {
         let _update = self.lock_inode_updates().await?;
@@ -1933,6 +1935,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             },
         };
         let mut new_inode = Inode::new_symlink(0o777);
+        new_inode.uid = uid;
+        new_inode.gid = gid;
         if crypt_ctx.is_some() {
             new_inode.flags |= super::volume::fscrypt::EXT4_ENCRYPT_FL;
         }

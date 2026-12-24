@@ -5274,6 +5274,11 @@ fn smoke_btrfs_new_file_is_born_with_owner_and_mode() -> TestResult {
             _ => return TestResult::Fail("the new node has another owner or mode"),
         }
     }
+    let root = vol.root();
+    match poll_once(root.symlink_with_owner("link", "own", 1000, 1001)) {
+        Some(Ok(link)) if link.owners() == (1000, 1001) => {}
+        _ => return TestResult::Fail("the new symlink has another owner"),
+    }
     let _ = poll_once(vol.sync_to_disk());
     let again = match poll_once(BtrfsVolume::mount(device, DomainId::DRIVER_0)) {
         Some(Ok(v)) => v,
@@ -5284,6 +5289,7 @@ fn smoke_btrfs_new_file_is_born_with_owner_and_mode() -> TestResult {
         ("own", 0o4750),
         ("fifo", 0o620),
         ("sock", 0o620),
+        ("link", 0o777),
     ];
     for (name, perms) in names {
         match poll_once(again.root().lookup_async(name)) {
@@ -7826,7 +7832,7 @@ fn smoke_btrfs_symlink_inline_limit() -> TestResult {
     let rejected = "y".repeat(max + 1);
     if !matches!(
         poll_once(vol.root().symlink("too-long", &rejected)),
-        Some(Err(FsError::Unsupported))
+        Some(Err(FsError::NameTooLong))
     ) {
         return TestResult::Fail("oversized symlink target was accepted");
     }

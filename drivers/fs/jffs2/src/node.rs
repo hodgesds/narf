@@ -569,9 +569,19 @@ impl DirOps for Jffs2Node {
     }
 
     fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.symlink_with_owner(name, target, 0, 0)
+    }
+
+    fn symlink_with_owner<'a>(
+        &'a self,
+        name: &'a str,
+        target: &'a str,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             Ok(self
-                .create_node(name, NewKind::Symlink(target.as_bytes()), 0o777, 0, 0)
+                .create_node(name, NewKind::Symlink(target.as_bytes()), 0o777, uid, gid)
                 .await? as Arc<dyn FileOps>)
         })
     }

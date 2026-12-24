@@ -2638,6 +2638,21 @@ impl DirOps for OverlayDir {
         })
     }
 
+    fn symlink_with_owner<'a>(
+        &'a self,
+        name: &'a str,
+        target: &'a str,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let at = self.new_name(name).await?;
+            let created = at.upper.symlink_with_owner(name, target, uid, gid).await?;
+            self.created(at, name).await;
+            Ok(created)
+        })
+    }
+
     fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
         Box::pin(self.rename_entry(old_name, self, new_name, 0))
     }
