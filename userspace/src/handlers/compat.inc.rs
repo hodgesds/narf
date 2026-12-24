@@ -5601,7 +5601,6 @@ pub(crate) fn exec_commit(
         // This jump skips the syscall return path: its last look at who may
         // share the core, its CPU-time hook, and the end of the mark that a
         // call restarted after a wait leaves.
-        #[cfg(target_arch = "x86_64")]
         // SAFETY: this task's stack at the end of its exec, with no lock held;
         // the jump below restores the user's interrupt state.
         unsafe {

@@ -4606,6 +4606,12 @@ impl core::future::Future for UserTaskFuture {
             narf_scheduler::stackful::set_current_user_tls_base(tls_base);
         }
 
+        // Core scheduling: see the x86_64 poll.
+        // SAFETY: the task's own stack with no lock held, and what the task has
+        // published above is what a switch restores. Interrupts stay masked
+        // until the `eret`, which takes EL0's DAIF from SPSR.
+        unsafe { narf_scheduler::stackful::settle_core_before_user_entry() };
+
         // CPU time: start the user span (see the x86_64 poll). Before
         // setjmp, so the legacy longjmp return lands in kernel context.
         narf_scheduler::cputime::user_enter();
