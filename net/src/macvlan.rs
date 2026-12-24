@@ -31,6 +31,7 @@ use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
+const EBUSY: i32 = 16;
 const EEXIST: i32 = 17;
 const EADDRNOTAVAIL: i32 = 99;
 
@@ -73,6 +74,12 @@ pub fn lower_ifindex(name: &str) -> Option<u32> {
         .iter()
         .find(|m| m.name == name)
         .map(|m| m.lower_ifindex)
+}
+
+/// `netif_is_macvlan_port`: whether a macvlan is on the device `ifindex`.
+/// Its `rx_handler` is taken on Linux; here the macvlan registers none.
+pub(crate) fn is_macvlan_port(ifindex: u32) -> bool {
+    active() && MACVLANS.lock().iter().any(|m| m.lower_ifindex == ifindex)
 }
 
 fn valid_mode(mode: u32) -> bool {
@@ -152,6 +159,11 @@ fn macvlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32
     let lower_ifindex = req.link.ok_or(EINVAL)?;
     let lower = iface::lookup_ifindex(lower_ifindex).ok_or(ENODEV)?;
     let mode = parse_mode(data)?;
+    // `macvlan_port_create`: `netdev_is_rx_handler_busy`, a slave of a bond or
+    // bridge or a device with MACsec on it.
+    if !is_macvlan_port(lower.ifindex) && iface::netdev_rx_handler(&lower.name).is_some() {
+        return Err(EBUSY);
+    }
     let pattern = match req.ifname {
         Some(name) => String::from(name),
         None => String::from("macvlan%d"),

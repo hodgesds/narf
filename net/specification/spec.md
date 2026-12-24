@@ -3189,7 +3189,8 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   bond, and none is queued once the bond is closed.
 - Enslave (`bonding::enslave`; `IFLA_MASTER`; `+<slave>` in
   `bonding/slaves`): -EPERM for an up slave, the bond itself or a CAN
-  device, -EBUSY for a device with another master or `rx_handler`,
+  device, -EBUSY for a device with another master, an `rx_handler` or a
+  macvlan on it,
   -EOPNOTSUPP for another device that is not Ethernet, -EINVAL across
   namespaces. The first slave gives the bond its address
   (`NET_ADDR_STOLEN`) unless one was set. The slave gets the bond's MTU,

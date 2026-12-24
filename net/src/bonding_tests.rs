@@ -1286,3 +1286,40 @@ fn smoke_bond_link_messages() -> TestResult {
     result(r)
 }
 kernel_test_in!("net/bonding", smoke_bond_link_messages);
+
+/// `netdev_is_rx_handler_busy`: a device with a macvlan on it cannot be
+/// enslaved, and a slave takes no macvlan.
+fn smoke_bond_macvlan_port_is_busy() -> TestResult {
+    const MACVLAN: &str = "bondtmv0";
+    fn add_macvlan() -> Result<(), i32> {
+        let ops = rtnl_link_ops_get("macvlan").ok_or(-1)?;
+        let req = LinkReq {
+            ifname: Some(MACVLAN),
+            link: iface::ifindex_of(S0),
+            ..LinkReq::default()
+        };
+        (ops.newlink)(&req, None).map(|_| ())
+    }
+    fn del_macvlan() {
+        if let Some(dellink) = rtnl_link_ops_get("macvlan").and_then(|ops| ops.dellink) {
+            let _ = dellink(MACVLAN);
+        }
+    }
+    del_macvlan();
+    let r = (|| {
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        add_macvlan().map_err(|_| "macvlan newlink")?;
+        if bonding::enslave(BOND, S0) != Err(16) {
+            return Err("enslaving a device with a macvlan not -EBUSY");
+        }
+        del_macvlan();
+        bonding::enslave(BOND, S0).map_err(|_| "enslave s0")?;
+        if add_macvlan() != Err(16) {
+            return Err("a macvlan on a slave not -EBUSY");
+        }
+        Ok(())
+    })();
+    del_macvlan();
+    result(r)
+}
+kernel_test_in!("net/bonding", smoke_bond_macvlan_port_is_busy);
