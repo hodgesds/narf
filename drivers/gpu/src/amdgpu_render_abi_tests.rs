@@ -138,7 +138,9 @@ impl Submitter for Instant {
 }
 
 /// One CS on DRM card `card` whose FENCE chunk names byte 16 of `fence_bo`,
-/// run to retirement: the ioctl's result and the handle it returned.
+/// on an engine that completes it at once: the ioctl's result and the handle
+/// it returned. Nothing samples the engine after the ioctl, so what the
+/// buffer holds then is what the ioctl stored.
 fn submit_with_user_fence(card: u32, gem: &GemState, fence_bo: u32) -> (Result<u64, FsError>, u64) {
     let vm = crate::amdgpu_vm::VmState::new();
     let ctxs = crate::amdgpu_ctx::CtxState::new();
@@ -206,7 +208,6 @@ fn submit_with_user_fence(card: u32, gem: &GemState, fence_bo: u32) -> (Result<u
         },
     ));
     let ticket = u64::from_le_bytes(cs[0..8].try_into().unwrap());
-    crate::amdgpu_cs::retire(card, &|_| true);
     crate::amdgpu_cs::unregister_submitter(card);
     (result, ticket)
 }

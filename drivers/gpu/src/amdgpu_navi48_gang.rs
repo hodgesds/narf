@@ -330,16 +330,6 @@ impl Submitter {
                     pair.ibs[ring][0].flags & crate::amdgpu_uapi::AMDGPU_IB_FLAG_EMIT_MEM_SYNC != 0;
                 vmids.commit(requests[ring], grant, tickets[ring]);
             }
-            // The ring writes the user fence after the leader's job fence
-            // when the slot is 8-byte aligned (a 64-bit RELEASE_MEM needs
-            // it); otherwise the CPU fallback writes on retire. The
-            // leader's ticket is already reserved above, so the packet
-            // carries exactly the ticket the ioctl returns.
-            if admitted {
-                if let Some(address) = submission.aligned_user_fence() {
-                    jobs[pair.leader].user_fence = Some((address, tickets[pair.leader]));
-                }
-            }
             let prepared = if admitted {
                 // SAFETY: OWNER excludes every queue publisher/reset; both
                 // jobs use this retained client's root and PASID grants.

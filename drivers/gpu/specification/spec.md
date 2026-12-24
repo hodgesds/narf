@@ -5043,6 +5043,13 @@ handles, PRIME exports and BO lists do not pin placement by themselves.
 its constructors now allocate shared state at runtime. `amdgpu_vm::relocate`
 requires the card's placement guard: it waits for every affected VM's last job
 on each ring and for reservation fences before releasing GPU address leases.
+A move by the card's transfer engine waits for KERNEL fences alone; its
+replaced backing is then kept (`amdgpu_cs::hold_for_jobs`) until the last job
+of every space that maps the buffer is gone (`Submitter::gone`), whether or
+not a job listed the buffer. A strict VRAM allocation waits for those jobs, up
+to five seconds under the card's gate, before it takes the range of a buffer
+it evicted; after that it evicts only buffers no job can reach. When no engine
+takes a move after all, the CPU copy is refused while such a job is left.
 Wait failure or cancellation leaves mappings untouched. CPU-visible copying and PTE
 rewriting run synchronously under admission exclusion; errors restore
 leases to unchanged backing. Existing table allocations and virtual addresses
@@ -9710,7 +9717,9 @@ monitor behind a separate
 async mutex. The final framebuffer handoff starts its executor task; HDMI scans
 and firmware/display owner locks cannot delay its draining. The worker snapshots
 the IRQ counter before draining, releases its lock before all waits/yields, and
-uses a 100 ms watchdog drain in MSI mode. Unsupported/unavailable MSI keeps
+uses a 100 ms watchdog drain in MSI mode. After a pass that found vectors it
+samples the client rings (`amdgpu_navi48_platform::fence_interrupt`), so what
+finished jobs held goes at the interrupt. Unsupported/unavailable MSI keeps
 diagnosed polling at 1 ms. Partial setup is disabled where authority permits;
 an IH arming error fails the handoff with its owners retained. ARM hardware MSI
 is explicitly refused until ITS has real ITT backing; register models still
@@ -15306,7 +15315,8 @@ Dependencies must name a ring the engine serves and a handle of that ring.
 A `FENCE` chunk (`Submission::user_fence`: handle, offset) names a
 one-page GEM buffer of the open with the 8 bytes at `offset` inside it
 (EINVAL otherwise, as amdgpu_cs_p1_user_fence); the job's handle is stored
-there by the CPU when a fence read retires the job (`GemMapping` retains
+there by the CPU when a fence interrupt or read finds the job gone, on every
+engine that takes the chunk (`GemMapping` retains
 the exact placement through `defer_until`), never replacing a newer handle of the same ring.
 
 Timeouts (`amdgpu_ring_watch`): `Submitter::submit` takes the submitting

@@ -2179,14 +2179,6 @@ impl Submitter {
                     Err(_) => return Err(FsError::NoDevice),
                 }
             }
-            // The ring writes the user fence after the job fence when the
-            // slot is 8-byte aligned (a 64-bit RELEASE_MEM / two SDMA
-            // writes need it); otherwise the CPU fallback writes on
-            // retire. The ticket was reserved at queue time, so the packet
-            // carries exactly the ticket the ioctl returns.
-            if let Some(address) = submission.aligned_user_fence() {
-                job.user_fence = Some((address, ticket));
-            }
             // SAFETY: OWNER, the granted hub VMID and generic CS's
             // retained resource list cover synchronous publication.
             let result = unsafe { media_clients::publish_client(boot, ring, job) };
@@ -2215,6 +2207,16 @@ impl Submitter {
             let _ = self.progress();
             return Ok(());
         }
+    }
+}
+
+/// `amdgpu_fence_process` from the interrupt worker: the holds of a finished
+/// job go, and its user fence is stored, at the interrupt and not when a
+/// client next asks.
+pub(crate) fn fence_interrupt() {
+    let submitter = SUBMITTER.lock().clone();
+    if let Some(submitter) = submitter {
+        let _ = submitter.progress();
     }
 }
 
@@ -2470,9 +2472,6 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                 crate::amdgpu_fence_navi22::wait_change(observed, cap).await;
             }
         })
-    }
-    fn writes_user_fence(&self, submission: &crate::amdgpu_cs::Submission) -> bool {
-        submission.aligned_user_fence().is_some()
     }
 }
 
