@@ -1056,10 +1056,9 @@ fn smoke_abi_socket_errno_socketpair_order() -> TestResult {
         if sys(Syscall::SocketPair, a3(AF_INET, 12, 0, svp)) != Some(EINVAL) {
             return Err("socketpair type >= SOCK_MAX must be EINVAL");
         }
-        if sys(Syscall::SocketPair, a3(AF_INET, SOCK_SEQPACKET, 0, svp))
-            != Some(ESOCKTNOSUPPORT_ERR)
-        {
-            return Err("socketpair(AF_INET, SEQPACKET) must fail inet_create first");
+        const SOCK_RDM: u64 = 4;
+        if sys(Syscall::SocketPair, a3(AF_INET, SOCK_RDM, 0, svp)) != Some(ESOCKTNOSUPPORT_ERR) {
+            return Err("socketpair(AF_INET, RDM) must fail inet_create first");
         }
         if sys(Syscall::SocketPair, a3(AF_UNIX, SOCK_STREAM, 2, svp)) != Some(EPROTONOSUPPORT_ERR) {
             return Err("socketpair(AF_UNIX) with a foreign protocol must be EPROTONOSUPPORT");
