@@ -359,6 +359,7 @@ pub enum gic::SpiError { OutOfRange(u32) }
 
 pub fn vector::reserve(vector: u8) -> Result<(), VectorError>; // claim one fixed slot
 pub fn vector::alloc() -> Result<u8, VectorError>;
+pub fn vector::alloc_for_cpus() -> Result<u8, VectorError>; // no device's: runs during a system sleep
 pub fn vector::alloc_block(n: u8) -> Result<u8, VectorError>;
 pub fn vector::alloc_block_aligned(n: u8, align: u8) -> Result<u8, VectorError>;
 pub fn vector::free(vector: u8) -> Result<(), VectorError>;
@@ -671,11 +672,13 @@ GICv3), so arming programs no controller state.
 The system-PM owner calls `suspend_device_irqs()` before the devices' noirq
 suspend and `resume_device_irqs()` after their noirq resume. In between no
 device line (a vector `vector::allocatable` admits) runs a handler or a waker;
-the CPUs' own interrupts, the local timer and the IPIs, always do, and so does a
-line marked with `set_no_suspend(vector, true)` (`IRQF_NO_SUSPEND`: the HPET
-broadcast; a new owner of the vector starts without it). The first call returns
-once every handler that ran already is done: `on_irq` counts a delivery in
-`in_flight` before it looks at the line's state. A delivery in that time is
+the CPUs' own interrupts, the local timer, the IPIs and the vectors of
+`vector::alloc_for_cpus()` (calls to another CPU, the PMU's overflow), always do,
+and so does a line marked with `set_no_suspend(vector, true)`
+(`IRQF_NO_SUSPEND`: the HPET broadcast; a new owner of the vector starts without
+it). The first call returns once every handler that ran already is done:
+`on_irq` counts a delivery in `in_flight` before it looks at the line's state. A
+delivery in that time is
 remembered (`IRQS_PENDING`) and the line masked at its source (the vector's
 `HwMask`, else its IO-APIC entries or GIC SPI), again on each delivery. On an
 armed line the first one also records the vector and calls the
@@ -684,7 +687,9 @@ armed line the first one also records the vector and calls the
 it. `is_wakeup_armed(vector)` is then false until `rearm_wake_irq(vector)`, for an
 owner that goes back to sleep. That and `resume_device_irqs` unmask a line that
 was delivered and send its edge once more (`check_irq_resend`), so the handlers
-run after the resume; a level line still asserted is delivered by itself. One
+run after the resume; a level line still asserted is delivered by itself. The
+edge is sent also when the vector has no handler or waker at that moment: it
+moves the fire count, which `WaitForIrq` compares. One
 lock per line, Linux's `desc->lock`, covers its state and its mask at the source.
 LINUX-GAP: aarch64 sends no edge again. `last_wakeup()` is Linux `pm_wakeup_irq`,
 and `pm_wakeup_clear(irq)` forgets it. `oneshot::Line::set_wake(on)` is the

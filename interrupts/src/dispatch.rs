@@ -1137,13 +1137,13 @@ pub(crate) fn mask_source(vector: u8, masked: bool) {
 
 /// Linux `check_irq_resend`: deliver an edge again whose handlers did not run,
 /// and whose source may have been off meanwhile. A level line raises its
-/// interrupt itself, and a vector that nobody handles or waits for needs none.
+/// interrupt itself. A vector without a handler or a waker is only counted, and
+/// it needs that: a task between its check of [`fire_count`] and its waker finds
+/// out by it.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn resend_edge(vector: u8) {
-    let s = &SLOTS[vector as usize];
-    let wanted = !s.handlers.lock().is_empty() || !s.wakers.lock().is_empty();
     // SAFETY: as in `mask_source`; this only reads.
-    if wanted && !unsafe { narf_acpi::ioapic::vector_is_level(vector) } {
+    if !unsafe { narf_acpi::ioapic::vector_is_level(vector) } {
         narf_lib::sync::without_interrupts(|| crate::x86_64::apic::raise_on_self(vector));
     }
 }

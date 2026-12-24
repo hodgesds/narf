@@ -26,8 +26,9 @@
 //! (`check_irq_resend`): a device that raises no second interrupt before its
 //! first is served would otherwise stay silent for good.
 //!
-//! The interrupts of the CPUs themselves (the local timer, IPIs) are no device
-//! lines and always run, as does a line marked with [`set_no_suspend`].
+//! The interrupts of the CPUs themselves (the local timer, IPIs, vectors from
+//! [`crate::vector::alloc_for_cpus`]) are no device lines and always run, as
+//! does a line marked with [`set_no_suspend`].
 //!
 //! Whether the platform then actually resumes from a given sleep state is
 //! not decided here: an s2idle park keeps the CPU powered so the armed
@@ -133,8 +134,7 @@ pub fn wake_armed(vector: u8) -> bool {
     DEPTH[usize::from(vector)].load(Ordering::Acquire) != 0
 }
 
-/// Every wake-armed vector, for the mask that S3 sets right before its sleep.
-/// Scans the whole slot space: on aarch64 slots 0-31 are
+/// Every wake-armed vector. Scans the whole slot space: on aarch64 slots 0-31 are
 /// interrupts like any other (see [`is_interrupt`]), and on x86_64
 /// they can never be armed, so no exception vector can appear here.
 pub fn armed_vectors() -> alloc::vec::Vec<u8> {

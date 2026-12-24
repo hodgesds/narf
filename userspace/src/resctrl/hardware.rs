@@ -103,7 +103,7 @@ fn call(cpu: usize, op: u8, arg: u64) -> Result<u64, FsError> {
     let vector = match *vector {
         Some(v) => v,
         None => {
-            let v = narf_interrupts::vector::alloc().map_err(|_| FsError::NoSpace)?;
+            let v = narf_interrupts::vector::alloc_for_cpus().map_err(|_| FsError::NoSpace)?;
             narf_interrupts::install_handler_named(v, "resctrl-l3", 0, handle);
             *vector = Some(v);
             v

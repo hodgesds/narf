@@ -78,16 +78,19 @@ fn smoke_irq_wake_ends_the_sleep_before_the_handlers() -> TestResult {
     // The line is off: what still arrives is part of the same event.
     crate::on_irq(VECTOR);
     let again = counts();
-    // The owner found no reason to wake up. Without the handler the rearmed
-    // line has no edge to send once more, and none reaches later tests.
+    // The owner found no reason to wake up. The edge that is sent once more
+    // waits until this CPU takes interrupts, and is part of the second event.
     crate::remove_handler(VECTOR, "wake-test", 0);
     pm_wakeup_clear(Some(VECTOR));
-    rearm_wake_irq(VECTOR);
-    let rearmed = last_wakeup().is_none() && is_wakeup_armed(VECTOR);
-    crate::on_irq(VECTOR);
-    let second = (counts(), last_wakeup());
+    let (rearmed, second) = narf_lib::sync::without_interrupts(|| {
+        rearm_wake_irq(VECTOR);
+        let rearmed = last_wakeup().is_none() && is_wakeup_armed(VECTOR);
+        crate::on_irq(VECTOR);
+        (rearmed, (counts(), last_wakeup()))
+    });
     resume_device_irqs();
     let kept = last_wakeup() == Some(VECTOR) && !is_wakeup_armed(VECTOR);
+    take_pending();
 
     let _ = disable_irq_wake(VECTOR);
     pm_wakeup_clear(None);
@@ -183,30 +186,22 @@ fn smoke_irq_suspended_line_is_replayed() -> TestResult {
     });
     let resumed = masks();
     // The interrupt sent above comes as soon as this CPU takes interrupts.
-    let enabled = narf_arch::interrupts_enabled();
-    // SAFETY: task context that holds no lock; the state is put back below.
-    unsafe { narf_arch::enable_interrupts() };
-    for _ in 0..100_000 {
-        if !sent || HANDLED.load(Ordering::SeqCst) != 0 {
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    if !enabled {
-        // SAFETY: the caller's state.
-        unsafe { narf_arch::disable_interrupts() };
-    }
+    take_pending();
     let replayed = HANDLED.load(Ordering::SeqCst);
 
-    // A driver that has its line disabled still wakes the system by it.
+    // A driver that has its line disabled still wakes the system by it. Nobody
+    // handles or awaits it at the resume, but it is counted then.
     let armed = enable_irq_wake(VECTOR).is_ok();
     crate::remove_handler(VECTOR, "wake-test", 0);
     crate::disable_irq(VECTOR);
     suspend_device_irqs();
     crate::on_irq(VECTOR);
     let woke = last_wakeup();
-    resume_device_irqs();
     crate::enable_irq(VECTOR);
+    let before = crate::fire_count(VECTOR);
+    resume_device_irqs();
+    take_pending();
+    let counted = crate::fire_count(VECTOR) - before;
     let _ = disable_irq_wake(VECTOR);
 
     // A timer's line runs on.
@@ -238,6 +233,9 @@ fn smoke_irq_suspended_line_is_replayed() -> TestResult {
     if !armed || woke != Some(VECTOR) {
         return TestResult::Fail("a disabled wake line did not wake the system");
     }
+    if cfg!(target_arch = "x86_64") && counted != 1 {
+        return TestResult::Fail("an edge that nobody waited for yet was not counted");
+    }
     if timer != 1 {
         return TestResult::Fail("a line that never suspends lost an interrupt");
     }
@@ -245,7 +243,62 @@ fn smoke_irq_suspended_line_is_replayed() -> TestResult {
 }
 kernel_test_in!("interrupts/wake", smoke_irq_suspended_line_is_replayed);
 
-/// Whether `vector` is pending at this CPU, with interrupts disabled.
+/// Let this CPU take the interrupt that was sent for [`VECTOR`], if any, so that
+/// none reaches a later test.
+fn take_pending() {
+    let enabled = narf_arch::interrupts_enabled();
+    // SAFETY: task context that holds no lock; the state is put back below.
+    unsafe { narf_arch::enable_interrupts() };
+    for _ in 0..100_000 {
+        if !pending_here(VECTOR) {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !enabled {
+        // SAFETY: the caller's state.
+        unsafe { narf_arch::disable_interrupts() };
+    }
+}
+
+/// Calls to another CPU use an allocated vector, but it is no device line: it
+/// is answered during a sleep as well. The next owner of the vector is a device
+/// again.
+fn smoke_irq_calls_to_cpus_are_never_held_back() -> TestResult {
+    fn handler(_: u64) -> crate::IrqStatus {
+        HANDLED.fetch_add(1, Ordering::SeqCst);
+        crate::IrqStatus::Handled
+    }
+    let Ok(vector) = crate::vector::alloc_for_cpus() else {
+        return TestResult::Fail("no free vector");
+    };
+    crate::install_handler_named(vector, "wake-test", 0, handler);
+    HANDLED.store(0, Ordering::SeqCst);
+    suspend_device_irqs();
+    crate::on_irq(vector);
+    let handled = HANDLED.load(Ordering::SeqCst);
+    resume_device_irqs();
+    crate::remove_handler(vector, "wake-test", 0);
+    let _ = crate::vector::free(vector);
+    if handled != 1 {
+        return TestResult::Fail("a call to another CPU was held back during a sleep");
+    }
+    if crate::vector::reserve(vector).is_err() {
+        return TestResult::Pass;
+    }
+    let device = !NO_SUSPEND[usize::from(vector)].load(Ordering::Acquire);
+    let _ = crate::vector::free(vector);
+    if !device {
+        return TestResult::Fail("a device got a vector that never suspends");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "interrupts/wake",
+    smoke_irq_calls_to_cpus_are_never_held_back
+);
+
+/// Whether `vector` is pending at this CPU.
 fn pending_here(vector: u8) -> bool {
     #[cfg(target_arch = "x86_64")]
     {

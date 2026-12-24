@@ -1316,7 +1316,7 @@ fn ensure_remote_pmu_vector() -> Result<u8, narf_arch::x86_64::pmu::PmuError> {
     if let Some(vector) = *slot {
         return Ok(vector);
     }
-    let vector = narf_interrupts::vector::alloc()
+    let vector = narf_interrupts::vector::alloc_for_cpus()
         .map_err(|_| narf_arch::x86_64::pmu::PmuError::NoFreeCounter)?;
     narf_interrupts::install_handler_named(vector, "perf-remote-pmu", 0, remote_pmu_handler);
     *slot = Some(vector);
@@ -5791,7 +5791,7 @@ fn ensure_pmi_route_on(cpu: usize) -> Result<(), ()> {
     let vector = if let Some(vector) = *slot {
         vector
     } else {
-        let vector = narf_interrupts::vector::alloc().map_err(|_| ())?;
+        let vector = narf_interrupts::vector::alloc_for_cpus().map_err(|_| ())?;
         narf_interrupts::install_handler_named(vector, "perf-pmi", 0, pmi_handler);
         PMI_VECTOR_NMI.store(vector, Ordering::Release);
         // Before any CPU is routed: every LVT-PC is then programmed the same.
