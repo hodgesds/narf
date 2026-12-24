@@ -831,6 +831,8 @@ pub mod debugreg {
     pub fn armed() -> u64;      // everything
     /// Arm them again after a guest ran here: #VMEXIT leaves none enabled.
     pub unsafe fn rearm();
+    /// Load all of them again on a CPU that comes back from a reset.
+    pub unsafe fn restore(cpu: usize);
     pub unsafe fn user_trap_cleared_btf();
     pub unsafe fn read_reset_dr6() -> u64;
     /// A kernel-mode #DB's reasons (DR6 read and reset), with the trap bits

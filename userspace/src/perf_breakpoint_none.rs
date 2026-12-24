@@ -66,6 +66,10 @@ pub(super) fn settle() {}
 
 pub(super) fn settle_here() {}
 
+pub(super) fn on_cpu_down(_: usize) {}
+
+pub(super) fn on_cpu_up(_: usize) {}
+
 pub(super) fn on_switch(_: u64, _: bool, _: usize) {}
 
 pub(super) fn on_cgroup_switch(_: u64, _: usize) {}

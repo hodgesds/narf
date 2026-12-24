@@ -547,3 +547,57 @@ fn smoke_abi_perf_breakpoints() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("syscall_abi/perf_records", smoke_abi_perf_breakpoints);
+
+/// Each task that inherited a breakpoint has its own count of the hits, for the
+/// `PERF_RECORD_READ` at its end.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_perf_breakpoint_hits_of_a_thread() -> TestResult {
+    use narf_linux_perf_uapi::{HW_BREAKPOINT_W, PERF_TYPE_BREAKPOINT};
+    with_setup(|| {
+        let cpu = narf_lib::percpu::current_cpu() as i32;
+        let child = FAKE_TASK + 1;
+        let attr = PerfEventAttr {
+            bp_type: HW_BREAKPOINT_W,
+            bp_addr_or_config1: 0x1_0000,
+            bp_len_or_config2: 8,
+            ..attr_of(
+                PERF_TYPE_BREAKPOINT,
+                0,
+                PERF_ATTR_FLAG_INHERIT | PERF_ATTR_FLAG_INHERIT_STAT,
+            )
+        };
+        let fd = open_fd(&attr, 0, cpu, -1)?;
+        let ring = map(fd)?;
+        crate::perf_event::on_fork(FAKE_TASK, child, FAKE_TASK, child);
+        let state = narf_scheduler::UserState::default();
+        narf_lib::sync::without_interrupts(|| {
+            let hit = || {
+                let _ = crate::perf_event::on_user_breakpoints(1, false, &state);
+            };
+            hit();
+            crate::perf_event::on_task_switch(FAKE_TASK, false);
+            crate::perf_event::on_task_switch(child, true);
+            hit();
+            hit();
+            crate::perf_event::on_task_switch(child, false);
+            crate::perf_event::on_task_switch(FAKE_TASK, true);
+        });
+        crate::perf_event::on_thread_exit(child, child);
+        let found = (header(&ring, 0), word(&ring, 1, 16));
+        let total = read_words::<1>(fd);
+        drop(ring);
+        close(fd);
+        if found != ((PERF_RECORD_READ, 0, 24), 2) {
+            return Err("a thread's hits are not in its PERF_RECORD_READ");
+        }
+        if total != Some([3]) {
+            return Err("a breakpoint does not count the hits of every task");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "syscall_abi/perf_records",
+    smoke_abi_perf_breakpoint_hits_of_a_thread
+);

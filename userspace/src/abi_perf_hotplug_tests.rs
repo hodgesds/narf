@@ -132,3 +132,57 @@ kernel_test_in!(
     "syscall_abi/perf",
     smoke_abi_perf_sleeping_cpu_keeps_its_events
 );
+
+/// A CPU that is down has no breakpoint armed. Those of its events are armed again
+/// when it is back, unless it was unplugged.
+#[cfg(target_arch = "x86_64")]
+fn smoke_abi_perf_breakpoints_of_a_cpu_that_comes_back() -> TestResult {
+    use narf_arch::x86_64::debugreg;
+    use narf_linux_perf_uapi::{HW_BREAKPOINT_W, PERF_TYPE_BREAKPOINT};
+    const ADDR: u64 = 0x1_0000;
+    with_setup(|| {
+        let cpu = narf_lib::percpu::current_cpu();
+        let attr = PerfEventAttr {
+            type_: PERF_TYPE_BREAKPOINT,
+            size: core::mem::size_of::<PerfEventAttr>() as u32,
+            bp_type: HW_BREAKPOINT_W,
+            bp_addr_or_config1: ADDR,
+            bp_len_or_config2: 8,
+            ..PerfEventAttr::default()
+        };
+        let fd = match call(
+            Syscall::PerfEventOpen.raw(),
+            a3(
+                &attr as *const _ as u64,
+                -1i64 as u64,
+                cpu as u64,
+                -1i32 as u64,
+            ),
+        ) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("could not open a breakpoint of a CPU"),
+        };
+        let armed = || {
+            let enabled = debugreg::enabled(debugreg::armed());
+            (0..4).any(|n| enabled & (1 << n) != 0 && debugreg::__test_read_dr(n) == ADDR)
+        };
+        let mut seen = [armed(), false, false, false, false];
+        for (step, unplug) in [(1, false), (3, true)] {
+            let down = Down(cpu);
+            cpu_down_for_test(cpu, unplug);
+            seen[step] = armed();
+            drop(down);
+            seen[step + 1] = armed();
+        }
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        if seen != [true, false, true, false, false] {
+            return Err("the breakpoints of a CPU do not follow it down and up");
+        }
+        Ok(())
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_abi_perf_breakpoints_of_a_cpu_that_comes_back
+);

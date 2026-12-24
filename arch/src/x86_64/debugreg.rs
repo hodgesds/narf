@@ -390,6 +390,25 @@ pub unsafe fn rearm() {
     }
 }
 
+/// Load the debug registers of CPU `cpu` again (`hw_breakpoint_restore`), which a
+/// reset may have cleared since: all of DR0..DR3, DR7 and the address masks.
+///
+/// # Safety
+/// CPL0, on CPU `cpu`, with interrupts masked, and not from the #DB handler.
+pub unsafe fn restore(cpu: usize) {
+    for (n, mask) in WANTED[cpu].mask.iter().enumerate() {
+        // The registers have this one or, after a reset, none.
+        if mask.swap(0, Ordering::Relaxed) != 0 {
+            set_address_mask(n, 0);
+        }
+    }
+    // SAFETY: the caller's contract.
+    unsafe {
+        let _ = read_reset_dr6();
+        reload(cpu);
+    }
+}
+
 /// The processor cleared `DEBUGCTL.BTF` for a #DB from user mode (SDM:
 /// "The processor clears the BTF flag when it generates a debug
 /// exception"); make sure, and record it.

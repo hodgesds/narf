@@ -611,6 +611,9 @@ fn remove_here(core: u64) -> u64 {
 /// masked meanwhile.
 fn breakpoints_of(contexts: &context::Contexts, cpu: usize, wait: bool) -> Option<List> {
     let mut list: List = [const { None }; REGISTERS];
+    if hotplug::is_down(cpu) {
+        return Some(list);
+    }
     let mut len = 0;
     for event in contexts.all() {
         let Some(breakpoint) = &event.breakpoint else {
@@ -675,6 +678,18 @@ fn sync_here(_: u64) -> u64 {
     0
 }
 
+/// [`sync_here`] on a CPU that may have lost its registers.
+fn restore_here(arg: u64) -> u64 {
+    let cpu = narf_lib::percpu::current_cpu();
+    if IN_HITS[cpu].load(Ordering::Acquire) {
+        return cross_cpu::AGAIN;
+    }
+    // SAFETY: a call runs at CPL0 on its CPU with interrupts masked, and not in
+    // the middle of the #DB handler.
+    unsafe { debugreg::restore(cpu) };
+    sync_here(arg)
+}
+
 /// An event was enabled, disabled or changed: have every CPU's registers follow
 /// before this returns. Call it with no lock held.
 pub(super) fn settle() {
@@ -697,6 +712,20 @@ pub(super) fn settle_here() {
         let cpu = narf_lib::percpu::current_cpu();
         let _ = cross_cpu::cpu_function_call(cpu, sync_here, 0);
     }
+}
+
+/// The CPU `cpu`, which [`hotplug::is_down`], gives up its breakpoints.
+pub(super) fn on_cpu_down(cpu: usize) {
+    if OPEN.load(Ordering::Acquire) != 0 {
+        // One that is off already has nothing to give up.
+        let _ = cross_cpu::cpu_function_call(cpu, sync_here, 0);
+    }
+}
+
+/// The CPU `cpu` runs again, maybe after a reset of its registers.
+pub(super) fn on_cpu_up(cpu: usize) {
+    // One that does not answer follows when it next switches tasks.
+    let _ = cross_cpu::cpu_function_call(cpu, restore_here, 0);
 }
 
 /// `task` starts (`running`) or stops running on this CPU, `cpu`, after its

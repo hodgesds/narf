@@ -1968,19 +1968,22 @@ kernel_test_in!(
 fn smoke_abi_perf_hooks_need_no_registry() -> TestResult {
     with_setup(|| {
         narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
-        let open = |config: u64| {
+        let open = |attr: PerfEventAttr| {
             let attr = PerfEventAttr {
-                type_: PERF_TYPE_SOFTWARE,
-                config,
                 size: core::mem::size_of::<PerfEventAttr>() as u32,
-                ..PerfEventAttr::default()
+                ..attr
             };
             call(
                 Syscall::PerfEventOpen.raw(),
                 a3(&attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
             )
             .filter(|&fd| fd >= 0)
-            .ok_or("could not open a software event")
+            .ok_or("could not open an event")
+        };
+        let software = |config: u64| PerfEventAttr {
+            type_: PERF_TYPE_SOFTWARE,
+            config,
+            ..PerfEventAttr::default()
         };
         let read = |fd: i64| {
             let mut count = 0u64;
@@ -1992,8 +1995,24 @@ fn smoke_abi_perf_hooks_need_no_registry() -> TestResult {
             .map(|_| count)
             .ok_or("a software event did not read as one word")
         };
-        let faults = open(PERF_COUNT_SW_PAGE_FAULTS)?;
-        let switches = open(PERF_COUNT_SW_CONTEXT_SWITCHES)?;
+        let faults = open(PerfEventAttr {
+            sample_period_or_freq: 1,
+            sample_type: narf_linux_perf_uapi::PERF_SAMPLE_IP,
+            ..software(PERF_COUNT_SW_PAGE_FAULTS)
+        })?;
+        let switches = open(PerfEventAttr {
+            flags: narf_linux_perf_uapi::PERF_ATTR_FLAG_CONTEXT_SWITCH,
+            ..software(PERF_COUNT_SW_CONTEXT_SWITCHES)
+        })?;
+        // The breakpoints of a task come and go with it.
+        #[cfg(target_arch = "x86_64")]
+        let watch = open(PerfEventAttr {
+            type_: narf_linux_perf_uapi::PERF_TYPE_BREAKPOINT,
+            bp_type: narf_linux_perf_uapi::HW_BREAKPOINT_W,
+            bp_addr_or_config1: 0x1_0000,
+            bp_len_or_config2: 8,
+            ..PerfEventAttr::default()
+        })?;
         let before = (read(faults)?, read(switches)?);
         crate::perf_event::with_registry_locked_for_test(|| {
             narf_lib::perf::note_sw_event(FAKE_TASK, PERF_COUNT_SW_PAGE_FAULTS);
@@ -2004,6 +2023,8 @@ fn smoke_abi_perf_hooks_need_no_registry() -> TestResult {
         for fd in [faults, switches] {
             let _ = call(Syscall::Close.raw(), a0(fd as u64));
         }
+        #[cfg(target_arch = "x86_64")]
+        let _ = call(Syscall::Close.raw(), a0(watch as u64));
         if after.0 != before.0 + 1 || after.1 != before.1 + 1 {
             return Err("an event was passed over while the registry was locked");
         }

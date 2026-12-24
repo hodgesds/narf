@@ -12,7 +12,8 @@
 //!
 //! What a CPU keeps in its registers does not have to last. Its first sampling
 //! event after it came back routes the overflow interrupt again, and each event
-//! writes all of a counter when it goes on it.
+//! writes all of a counter when it goes on it. The debug registers are loaded
+//! again as soon as it runs.
 //!
 //! # Linux references (GPL-2.0-or-later)
 //!
@@ -21,6 +22,7 @@
 //!   `__perf_remove_from_context`, `perf_group_detach`.
 //! - `arch/x86/events/core.c`: `x86_pmu_dying_cpu`, `x86_pmu_starting_cpu`,
 //!   `perf_events_lapic_init`.
+//! - `arch/x86/kernel/hw_breakpoint.c`: `hw_breakpoint_restore`.
 //! - `drivers/perf/arm_pmu.c`: `cpu_pm_pmu_notify`, `arm_perf_starting_cpu`.
 
 use super::*;
@@ -70,6 +72,7 @@ fn down(cpu: usize, unplug: bool) {
     }
     // One that is off already has nothing to leave.
     let _ = cross_cpu::cpu_function_call(cpu, leave_counters, 0);
+    breakpoint::on_cpu_down(cpu);
     // Whoever was about to start the timer has done it by the time this has the
     // lock, and from then on nobody does.
     drop(PERF_MUX_LOCK[cpu].lock());
@@ -131,6 +134,7 @@ fn up(cpu: usize) {
     #[cfg(target_arch = "aarch64")]
     let _ = cross_cpu::cpu_function_call(cpu, reset_pmu, 0);
     DOWN.clear(cpu, Ordering::Release);
+    breakpoint::on_cpu_up(cpu);
     if ACTIVE_PERF_EVENTS.load(Ordering::Acquire) != 0 {
         perf_mux_kick(cpu);
     }

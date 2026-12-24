@@ -3415,8 +3415,10 @@ type, length, `disabled` and `sig_data` of such an event and nothing else;
 `sig_data` changes even if the rest is refused (`perf_event_modify_copy_attr`).
 The registers of a CPU change only while none of its breakpoints is armed and its
 #DB handler is not going through them. They hold the breakpoints of the CPU's own
-events and of those of the task that runs there. With `inherit`, each task's hits
-count for it when it leaves the CPU. On aarch64 the type is `ENOENT`.
+events and of those of the task that runs there, are empty while the CPU is down,
+and are loaded again when it is back (`debugreg::restore`, Linux
+`hw_breakpoint_restore`). With `inherit`, each task's hits count for it when it
+leaves the CPU. On aarch64 the type is `ENOENT`.
 
 Pinned task groups are scheduled atomically before flexible groups and are
 never multiplexed; failure to place the complete group enters Linux's
