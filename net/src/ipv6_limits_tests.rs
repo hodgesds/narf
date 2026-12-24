@@ -19,7 +19,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_scheduler::narf_time::monotonic_ns;
 
 use crate::iface;
-use crate::ipv6::addrs::{self, AddrState, Ipv6IfAddr};
+use crate::ipv6::addrs::{self, AddrState, Ifa6Config, Ipv6IfAddr};
 use crate::ipv6::exception::{ExceptionTable, MAX_EXCEPTIONS};
 use crate::ipv6::ndp::{self, NdRxResult, Neigh, NeighState, RaPrefix, Resolution};
 use crate::ipv6::route::{self, NextHop, Route};
@@ -855,6 +855,231 @@ fn smoke_v6_duplicate_address_detection() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_limits", smoke_v6_duplicate_address_detection);
+
+/// `addrconf_dad_begin`: `dad_transmits` probes, a second apart, before an
+/// address is used, and none at all where `accept_dad` is 0 for the device and
+/// for all. The address is no source and no local one meanwhile.
+fn smoke_v6_dad_follows_its_sysctls() -> TestResult {
+    use narf_lib::sysctl::ipv6::{all, set_all, set_device, Key};
+    let accept_all = all(Key::AcceptDad);
+    let outcome = with_iface("v6lim-dadn", |iface| {
+        iface::set_link_state(iface, true);
+        let (asked, unasked) = (global(23, 1), global(23, 2));
+        let state = |addr: [u8; 16]| {
+            addrs::list_iface(iface)
+                .iter()
+                .find(|a| a.addr == addr)
+                .map(|a| a.state)
+        };
+        let now = monotonic_ns();
+        // The stack's own timer takes part: it may send the first probe.
+        let pass = |seconds: u64| {
+            let (probes, _) = addrs::dad_pass(now + 10 * SECOND_NS + seconds * SECOND_NS);
+            probes.iter().any(|p| p.target == asked)
+        };
+        set_all(Key::AcceptDad, 0);
+        set_device(iface, Key::DadTransmits, 3);
+        addrs::configure_in(0, iface, asked, 64, Ifa6Config::default());
+        if state(asked) != Some(AddrState::Tentative)
+            || addrs::is_local(&asked)
+            || addrs::pick_source(iface, &global(23, 9)).is_some()
+        {
+            return Err("an address was used before anybody was asked");
+        }
+        let _ = pass(0);
+        if !pass(1) || state(asked) != Some(AddrState::Tentative) {
+            return Err("a second probe was not sent");
+        }
+        let _ = pass(2);
+        if pass(3) || state(asked) != Some(AddrState::Preferred) || !addrs::is_local(&asked) {
+            return Err("an address nobody claims was not used after the last probe");
+        }
+        set_device(iface, Key::AcceptDad, 0);
+        addrs::configure_in(0, iface, unasked, 64, Ifa6Config::default());
+        if state(unasked) != Some(AddrState::Preferred) {
+            return Err("detection ran although it is turned off");
+        }
+        Ok(())
+    });
+    set_all(Key::AcceptDad, accept_all);
+    outcome
+}
+kernel_test_in!("net/ipv6_limits", smoke_v6_dad_follows_its_sysctls);
+
+/// `addrconf_dad_stop`: a configured address that another node has stays with
+/// the interface, marked and unused. Detection waits for the link
+/// (`addrconf_dad_run`), and `IFA_F_NODAD` skips it.
+fn smoke_v6_configured_duplicate_is_marked() -> TestResult {
+    with_iface("v6lim-dup", |iface| {
+        let (addr, sure, peer) = (global(24, 1), global(24, 2), link_local(2));
+        let flags = |addr: [u8; 16]| {
+            addrs::list_iface(iface)
+                .iter()
+                .find(|a| a.addr == addr)
+                .map(addrs::ifa_flags)
+        };
+        let asks = |at: u64| {
+            let (probes, _) = addrs::dad_pass(at);
+            probes.iter().any(|p| p.target == addr)
+        };
+        iface::set_link_state(iface, false);
+        let nodad = Ifa6Config {
+            flags: addrs::IFA_F_NODAD,
+            ..Ifa6Config::default()
+        };
+        addrs::configure_in(0, iface, addr, 64, Ifa6Config::default());
+        addrs::configure_in(0, iface, sure, 64, nodad);
+        if flags(sure) != Some(0x80) {
+            return Err("IFA_F_NODAD did not skip the detection");
+        }
+        let now = monotonic_ns();
+        if asks(now) || asks(now + 5 * SECOND_NS) || flags(addr) != Some(0xC0) {
+            return Err("detection did not wait for the link");
+        }
+        iface::set_link_state(iface, true);
+        // The stack's own timer may ask first; one more second, and the
+        // address would be in use.
+        let _ = asks(monotonic_ns());
+        let claim = neighbor_advertisement(NA_FLAG_OVERRIDE, addr, &lladdr(2, peer_mac(2)));
+        let group = addrs::ALL_NODES_MULTICAST;
+        ipv6_stack::rx_frame(iface, &icmp6_packet(addr, group, 255, &claim));
+        if flags(addr) != Some(0xC8) {
+            return Err("a duplicate is not marked as one");
+        }
+        let _ = asks(now + 60 * SECOND_NS);
+        if flags(addr) != Some(0xC8) || addrs::is_local(&addr) {
+            return Err("a duplicate came into use");
+        }
+        let question = ndp::build_ns(addr, peer_mac(3));
+        if ndp::on_ns(iface, peer, None, &question) != NdRxResult::Ignored {
+            return Err("we answered for an address that another node has");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_limits", smoke_v6_configured_duplicate_is_marked);
+
+/// `inet6_addr_add`: a configured address ends with the lifetime it was given.
+/// Its prefix is on the link while an address in it needs that, unless the
+/// address came with IFA_F_NOPREFIXROUTE.
+fn smoke_v6_configured_address_has_lifetimes_and_a_prefix_route() -> TestResult {
+    with_iface("v6lim-lft", |iface| {
+        let (ends, stays, bare) = (global(26, 1), global(26, 2), global(27, 1));
+        // The deadline of the route to a /64, 0 for none.
+        let route_to = |net: u8| {
+            route::list_all()
+                .iter()
+                .find(|r| {
+                    r.iface == iface
+                        && r.prefix == global(net, 0)
+                        && (r.prefix_len, r.metric) == (64, 256)
+                })
+                .map(|r| r.valid_deadline_ns)
+        };
+        let state = |addr: [u8; 16]| {
+            addrs::list_iface(iface)
+                .iter()
+                .find(|a| a.addr == addr)
+                .map(|a| a.state)
+        };
+        let forever = Ifa6Config {
+            flags: addrs::IFA_F_NODAD,
+            ..Ifa6Config::default()
+        };
+        let lasting = Ifa6Config {
+            preferred_lft: 0,
+            valid_lft: 60,
+            ..forever
+        };
+        addrs::configure_in(0, iface, ends, 64, lasting);
+        if state(ends) != Some(AddrState::Deprecated) || route_to(26).is_none_or(|at| at == 0) {
+            return Err("an address or its prefix route has not the lifetime it was given");
+        }
+        if route::lookup_in(0, &global(26, 9), None) != NextHop::Direct(String::from(iface)) {
+            return Err("the prefix of a configured address is not on the link");
+        }
+        addrs::configure_in(0, iface, stays, 64, forever);
+        if state(stays) != Some(AddrState::Preferred) || route_to(26) != Some(0) {
+            return Err("an address without an end did not make its prefix route last");
+        }
+        addrs::remove(iface, &stays);
+        if route_to(26).is_none_or(|at| at == 0) {
+            return Err("the prefix route does not end with the last address that needs it");
+        }
+        addrs::configure_in(0, iface, ends, 64, forever);
+        addrs::remove(iface, &ends);
+        if route_to(26).is_some() {
+            return Err("the prefix route outlived its last address");
+        }
+        let noprefixroute = Ifa6Config {
+            flags: addrs::IFA_F_NODAD | addrs::IFA_F_NOPREFIXROUTE,
+            ..Ifa6Config::default()
+        };
+        addrs::configure_in(0, iface, bare, 64, noprefixroute);
+        if route_to(27).is_some() {
+            return Err("IFA_F_NOPREFIXROUTE did not keep the prefix route away");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "net/ipv6_limits",
+    smoke_v6_configured_address_has_lifetimes_and_a_prefix_route
+);
+
+/// `ipv6_create_tempaddr`: another random address replaces a temporary one that
+/// is taken while `use_tempaddr` asks for them; after the third taken one the
+/// device makes no more.
+fn smoke_v6_taken_temporary_address_is_replaced() -> TestResult {
+    use narf_lib::sysctl::ipv6::{set_device, Key};
+    with_iface("v6lim-tmp", |iface| {
+        set_device(iface, Key::UseTempaddr, 2);
+        let pio = RaPrefix {
+            prefix: global(25, 0),
+            prefix_len: 64,
+            on_link: true,
+            autonomous: true,
+            valid_lifetime_s: 86_400,
+            preferred_lifetime_s: 3600,
+        };
+        let cfg = SlaacConfig::default(); // with temporary addresses
+        let _ = slaac::process_pio(iface, MAC, &pio, cfg, monotonic_ns());
+        let temporary = || {
+            addrs::list_iface(iface)
+                .into_iter()
+                .find(|a| a.temporary)
+                .map(|a| a.addr)
+        };
+        let mut seen: Vec<[u8; 16]> = Vec::new();
+        for _ in 0..3 {
+            let Some(addr) = temporary() else {
+                return Err("a taken temporary address was not replaced");
+            };
+            if seen.contains(&addr) || addr[..8] != pio.prefix[..8] {
+                return Err("the replacement is no new address in the prefix");
+            }
+            seen.push(addr);
+            slaac::dad_failed(iface, &addr);
+        }
+        if temporary().is_some() || narf_lib::sysctl::ipv6::use_tempaddr(iface) != -1 {
+            return Err("the search for a free address did not end");
+        }
+        // A setting of 0 ends it with the first one.
+        let _ = slaac::process_pio(iface, MAC, &pio, cfg, monotonic_ns());
+        set_device(iface, Key::UseTempaddr, 0);
+        if let Some(addr) = temporary() {
+            slaac::dad_failed(iface, &addr);
+        }
+        if temporary().is_some() {
+            return Err("a temporary address was replaced although they are turned off");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "net/ipv6_limits",
+    smoke_v6_taken_temporary_address_is_replaced
+);
 
 /// `max_addresses`: an interface takes that many addresses from
 /// advertisements. A repeated one refreshes the addresses it has.
