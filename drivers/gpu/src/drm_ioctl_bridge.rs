@@ -8044,7 +8044,7 @@ type PlaneRects = ((i32, i32, u32, u32), (u32, u32, u32, u32));
 /// scaling or positioning a plane cannot do with EINVAL, and a framebuffer
 /// smaller than its viewport with ENOSPC (drm_crtc_check_viewport).
 /// `Ok` on cards without native planes.
-fn check_native_plane(
+pub(crate) fn check_native_plane(
     card: &crate::drm::card::Card,
     fb_id: u32,
     mode: Option<crate::Mode>,
@@ -8055,6 +8055,16 @@ fn check_native_plane(
         return Ok(());
     };
     let fb = card.framebuffer(fb_id).map_err(|_| FsError::NotFound)?;
+    // ADDFB2 creates independent objects, including small cursor buffers.
+    // The inherited Phoenix pipe's geometry is a scanout requirement:
+    // reject it here before SETCRTC/atomic preparation can pin the BO.
+    #[cfg(feature = "amdgpu")]
+    if crate::amdgpu_native_kms::linear_gem_card(card)
+        && crate::amdgpu_phoenix_kms::registered()
+        && !crate::amdgpu_phoenix_kms::framebuffer_admitted(fb.pitch, fb.width, fb.height)
+    {
+        return Err(invalid_at(line!()));
+    }
     if !formats.contains(&(fb.format as u32)) {
         return Err(invalid_at(line!()));
     }
@@ -8858,6 +8868,16 @@ fn handle_page_flip_decoded(
                 |at: u32, len: u32, max: u32| at.checked_add(len).is_some_and(|end| end <= max);
             within(p.src.0, p.src.2, fb.width) && within(p.src.1, p.src.3, fb.height)
         }));
+        // A committed viewport fitting inside the new BO does not prove
+        // Phoenix's exact inherited extent/pitch. Check that even when
+        // flip_fits or the synthesized placement would skip the usual
+        // native-plane validation below, before pins or CRTC state change.
+        #[cfg(feature = "amdgpu")]
+        if crate::amdgpu_native_kms::linear_gem_card(&card)
+            && crate::amdgpu_phoenix_kms::registered()
+        {
+            check_native_plane(&card, req.fb_id, mode, (x, y), None)?;
+        }
         match fits {
             Some(true) => {}
             Some(false) => return Err(FsError::NoSpace),

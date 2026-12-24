@@ -332,3 +332,82 @@ fn smoke_i2c_acpi_register_devices() -> TestResult {
     result(r)
 }
 kernel_test_in!("drivers-i2c/acpi", smoke_i2c_acpi_register_devices);
+
+/// SYNA8018-shaped failure: early enumeration sees address zero, then
+/// the device owner runs _INI and retries with its initialized _CRS.
+fn smoke_i2c_acpi_register_initialized_device() -> TestResult {
+    let _isolation = crate::registry::__isolate_for_test();
+    let bus: Arc<dyn I2cBus> = Arc::new(CompanionBus {
+        name: String::from("\\_SB.NRFA"),
+    });
+    result((|| {
+        let adapter = crate::registry::add_adapter(bus.clone()).ok_or("adapter refused")?;
+        let dev = device(
+            "XXXX0000:00",
+            "\\_SB.NRFA.TPD0",
+            &["XXXX0000", "PNP0C50"],
+            0x0f,
+        );
+        let resolve = |_: &str, path: &str| Some(String::from(path));
+        let early = [serial_bus(0, "\\_SB.NRFA"), gpio_int(9, true)];
+        check(
+            lookup(&dev, &early, resolve).is_none(),
+            "uninitialized address must not create a client",
+        )?;
+        register_devices_from(&adapter, &[]);
+        check(
+            crate::client::find_acpi_client("\\_SB.NRFA.TPD0").is_none(),
+            "early enumeration unexpectedly made a client",
+        )?;
+        let ready = [serial_bus(0x2c, "\\_SB.NRFA"), gpio_int(9, true)];
+        let client = register_device_from(&dev, &ready, resolve)
+            .ok_or("initialized device still hidden by early enumeration")?;
+        check(
+            client.addr() == 0x2c
+                && client.kind() == "XXXX0000:00"
+                && client.acpi_handle() == Some("\\_SB.NRFA.TPD0")
+                && crate::registry::same_bus(client.bus(), &bus),
+            "retry lost the stable ACPI name, handle, adapter or new address",
+        )?;
+        check(
+            client.acpi_irq()
+                == Some(&AcpiIrq::Gpio {
+                    controller: String::from("\\_SB.GPIO"),
+                    pin: 9,
+                    wake_capable: true,
+                }),
+            "retry lost the refreshed IRQ",
+        )?;
+        let again = register_device_from(&dev, &early, resolve).ok_or("existing client lost")?;
+        check(
+            Arc::ptr_eq(&client, &again) && crate::client::clients_of(&bus).len() == 1,
+            "retry replaced or duplicated an existing client",
+        )?;
+        let mut other = device("NRFT0001:00", "\\_SB.NRFA.D001", &["NRFT0001"], 0x0f);
+        for items in [
+            vec![serial_bus(0, "\\_SB.NRFA")],
+            vec![serial_bus(0x80, "\\_SB.NRFA")],
+            vec![serial_bus(0x2d, "\\_SB.NRFB")],
+            vec![serial_bus(0x2c, "\\_SB.NRFA")],
+        ] {
+            check(
+                register_device_from(&other, &items, resolve).is_none(),
+                "retry bypassed address, adapter or occupied-address checks",
+            )?;
+        }
+        other.status = 0;
+        check(
+            register_device_from(&other, &[serial_bus(0x2d, "\\_SB.NRFA")], resolve).is_none(),
+            "retry admitted an absent nonfunctional device",
+        )?;
+        check(
+            crate::client::clients_of(&bus).len() == 1,
+            "refusal created a client",
+        )?;
+        Ok(())
+    })())
+}
+kernel_test_in!(
+    "drivers-i2c/acpi",
+    smoke_i2c_acpi_register_initialized_device
+);

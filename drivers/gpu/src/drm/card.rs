@@ -3163,16 +3163,11 @@ impl Card {
             return Err(CardError::BadGemHandle);
         }
         let info = m::check_fb_cmd(cmd).map_err(|_| CardError::InvalidDimensions)?;
-        if linear
-            && crate::amdgpu_phoenix_kms::registered()
-            && !crate::amdgpu_phoenix_kms::framebuffer_admitted(
-                cmd.pitches[0],
-                cmd.width,
-                cmd.height,
-            )
-        {
-            return Err(CardError::InvalidDimensions);
-        }
+        // Linux creates a framebuffer independently of the CRTC that may
+        // eventually scan it out (amdgpu_display_user_framebuffer_create).
+        // KWin also creates small cursor framebuffers on a fixed-mode card.
+        // Phoenix's inherited pitch/extent are checked at plane admission,
+        // before any scanout pin or hardware write, not at ADDFB2.
         let dcc = object.flags & u64::from(crate::amdgpu_uapi::AMDGPU_GEM_CREATE_GFX12_DCC) != 0;
         let formats = self.all_plane_formats();
         // The linear-primary card is GFX10.3 (Navi22): its BOs carry the
