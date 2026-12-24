@@ -339,24 +339,28 @@ impl AdminHandle {
         Ok(())
     }
 
-    pub fn add_ipv6(&self, addr: [u8; 16], prefix_len: u8) -> Result<(), AdminError> {
+    /// Configure an address, which is tentative until duplicate address
+    /// detection ends, and the on-link route to its prefix, as `config` asks.
+    pub fn add_ipv6(
+        &self,
+        addr: [u8; 16],
+        prefix_len: u8,
+        config: crate::ipv6::addrs::Ifa6Config,
+    ) -> Result<(), AdminError> {
         self.check_live()?;
         if prefix_len > 128 {
             return Err(AdminError::InvalidPrefix);
         }
-        if crate::iface::lookup(&self.iface_name).is_none() {
+        let Some(iface) = crate::iface::lookup(&self.iface_name) else {
             return Err(AdminError::NoIface);
-        }
-        crate::ipv6::addrs::add(crate::ipv6::addrs::Ipv6IfAddr {
-            iface: self.iface_name.clone(),
+        };
+        crate::ipv6::addrs::configure_in(
+            iface.net_ns_id,
+            &self.iface_name,
             addr,
             prefix_len,
-            state: crate::ipv6::addrs::AddrState::Preferred,
-            scope: crate::ipv6::addrs::scope_of(&addr),
-            preferred_deadline_ns: u64::MAX,
-            valid_deadline_ns: u64::MAX,
-            temporary: false,
-        });
+            config,
+        );
         Ok(())
     }
 
