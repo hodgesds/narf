@@ -85,6 +85,9 @@ impl<T> History<T> {
 #[derive(Debug)]
 pub(crate) struct Jobs<const RING_IDS: usize> {
     epoch: u64,
+    /// A reset stopped every engine that ran a job of an older epoch, so
+    /// what those jobs held can be freed.
+    older_stopped: bool,
     retirements: u64,
     last_sweep: Option<(u64, u64)>,
     rings: [RingJobs; RING_IDS],
@@ -264,6 +267,42 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/amdgpu/fence-errors",
         rdna2_queue_reset_cancels_the_ring_behind_the_guilty_job
+    );
+    /// `amdgpu_ring_set_fence_errors_and_reemit`: a queue reset fails the
+    /// timed-out job and cancels what else its context has on that ring. The
+    /// jobs of other contexts stay pending for their repeated fences.
+    fn rdna3_queue_reset_keeps_the_jobs_of_other_contexts() -> TestResult {
+        let mut jobs = Jobs::new(6);
+        let (guilty, innocent) = (Arc::new(Health::default()), Arc::new(Health::default()));
+        let on = |ring, seq| ticket(6, ring, seq);
+        for (t, h) in [
+            (on(1, 4), &guilty),
+            (on(1, 5), &innocent),
+            (on(1, 6), &guilty),
+            (on(0, 6), &guilty),
+        ] {
+            jobs.queued(t, h);
+            jobs.published(t, t, 1);
+        }
+        jobs.ring_reset(1, on(1, 4), |hw| hw != 5);
+        assert_eq!(jobs.terminal, None);
+        assert_eq!(jobs.error(on(1, 4)), Some(FsError::TimedOut));
+        assert_eq!(jobs.error(on(1, 6)), Some(FsError::Canceled));
+        assert_eq!(guilty.error(), Some(FsError::TimedOut));
+        for t in [on(1, 5), on(0, 6)] {
+            assert_eq!(jobs.error(t), None);
+            assert!(!jobs.retired(t));
+        }
+        assert_eq!(innocent.error(), None);
+        jobs.observe_ring(1, 5);
+        assert_eq!(jobs.ticket_result(on(1, 5)), Some(Ok(true)));
+        assert_eq!(jobs.ticket_result(on(1, 4)), Some(Err(FsError::TimedOut)));
+        assert_eq!(jobs.oldest(1), Some((on(1, 6), 1)));
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/phoenix-client",
+        rdna3_queue_reset_keeps_the_jobs_of_other_contexts
     );
     /// `amdgpu_vcn_reset_engine` force-completes every unsignalled fence of
     /// the reset instance's rings with `-ECANCELED`
@@ -613,6 +652,7 @@ impl<const RING_IDS: usize> Jobs<RING_IDS> {
     pub fn new(epoch: u64) -> Self {
         Self {
             epoch,
+            older_stopped: false,
             retirements: 0,
             last_sweep: None,
             rings: core::array::from_fn(|_| RingJobs::default()),
@@ -622,6 +662,15 @@ impl<const RING_IDS: usize> Jobs<RING_IDS> {
             never_emitted: TicketMap::default(),
             timed_out: Default::default(),
             signalled_at: History::new(SIGNAL_TIMES),
+        }
+    }
+
+    /// The ledger of the queues built after a reset that stopped every
+    /// engine of the older epochs.
+    pub fn after_reset(epoch: u64) -> Self {
+        Self {
+            older_stopped: true,
+            ..Self::new(epoch)
         }
     }
 
@@ -678,11 +727,11 @@ impl<const RING_IDS: usize> Jobs<RING_IDS> {
     }
 
     pub fn retired(&self, ticket: u64) -> bool {
-        let index = (ticket >> 32) as u32;
-        if index & !15 != ring_index(self.epoch, 0)
-            || self.pending.contains_key(&ticket)
-            || self.never_emitted.contains_key(&ticket)
-        {
+        let (base, own) = ((ticket >> 32) as u32 & !15, ring_index(self.epoch, 0));
+        if base != own {
+            return self.older_stopped && base < own;
+        }
+        if self.pending.contains_key(&ticket) || self.never_emitted.contains_key(&ticket) {
             return false;
         }
         self.rings
@@ -855,6 +904,25 @@ impl<const RING_IDS: usize> Jobs<RING_IDS> {
         self.recovered(ticket);
         for (&other, job) in &mut self.pending {
             if other != ticket && ring_id(other) == ring {
+                job.error.get_or_insert(FsError::Canceled);
+            }
+        }
+    }
+
+    /// The queue of ring `id` was reset because of job `guilty`. That one timed
+    /// out. The others whose hardware fence is `lost` are canceled with their
+    /// contexts, and the rest go on.
+    pub fn ring_reset(&mut self, id: usize, guilty: u64, lost: impl Fn(u32) -> bool) {
+        for &(ticket, hw) in &self.rings[id].emitted {
+            let job = self
+                .pending
+                .get_mut(&ticket)
+                .expect("published ticket must be live");
+            if ticket == guilty {
+                job.health.mark_guilty();
+                job.error.get_or_insert(FsError::TimedOut);
+            } else if lost(hw) {
+                job.health.mark_canceled();
                 job.error.get_or_insert(FsError::Canceled);
             }
         }
