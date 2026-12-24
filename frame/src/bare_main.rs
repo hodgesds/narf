@@ -6994,13 +6994,12 @@ fn run_async_demo() -> ! {
         let _ = writeln!(console::Writer, "  timer IRQs delivered: {} ticks", ticks);
     }
 
-    // Interactive boot (FB up → cursor pump + USB HID supervisor
-    // are alive): switch to run_forever so timer/IRQ wakes resume
-    // polling instead of exiting. Without this the kernel would
-    // proceed to the exit-kernel path and tear down still-live
-    // tasks. Headless boots (no FB) fall through to the existing
-    // 5 s pause + exit_kernel path.
-    if interactive {
+    // `run_until_empty` returns when nothing is left on THIS CPU. The tasks
+    // of a running system (init, drivers, reclaim workers) may all live on
+    // others just now, so go on as Linux's `cpu_startup_entry` does while any
+    // task lives, and wait for work here. Only a boot without any falls
+    // through to the 5 s pause and `exit_kernel`.
+    if interactive || narf_scheduler::total_task_count() > 0 {
         let _ = writeln!(
             console::Writer,
             "  Stage 1 exit-gate demo complete; entering interactive run_forever"
