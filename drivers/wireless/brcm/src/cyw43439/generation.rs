@@ -32,8 +32,12 @@ pub type Publish<R> = Box<
         + Send
         + Sync,
 >;
-/// Generations one function may reset through before it stays terminal
-/// (a firmware that halts on every boot must not loop forever).
+/// Generations in a row that may end without one completed scan, association
+/// or AP start before the function stays terminal (a firmware that halts on
+/// every boot must not loop forever). A generation that worked starts the
+/// count again, so a card that works is never retired for the resets of a
+/// long uptime or for joins that fail; Linux `brcmf_fw_crashed` has no limit
+/// at all.
 pub const MAX_RESETS: u32 = 64;
 
 /// Outcome of [`Generation::remove`].
@@ -63,6 +67,8 @@ pub struct Generation<R: Fullmac> {
     /// A generation retired without a proof: its mappings stay pinned.
     pinned: AtomicBool,
     resets: core::sync::atomic::AtomicU32,
+    /// Resets since a generation last worked ([`MAX_RESETS`]).
+    unproven: core::sync::atomic::AtomicU32,
     publish: Option<Publish<R>>,
 }
 impl<R: Fullmac> core::fmt::Debug for Generation<R> {
@@ -79,6 +85,7 @@ impl<R: Fullmac + 'static> Generation<R> {
             removed: AtomicBool::new(false),
             pinned: AtomicBool::new(false),
             resets: core::sync::atomic::AtomicU32::new(0),
+            unproven: core::sync::atomic::AtomicU32::new(0),
             publish: None,
         }
     }
@@ -92,6 +99,11 @@ impl<R: Fullmac + 'static> Generation<R> {
     /// Completed transport resets.
     pub fn resets(&self) -> u32 {
         self.resets.load(Ordering::Acquire)
+    }
+    /// Test fixture: as many resets in a row as [`MAX_RESETS`] allows.
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub fn spend_resets_for_test(&self) {
+        self.unproven.store(MAX_RESETS, Ordering::Release);
     }
     /// Reset the transport and republish the station (see module docs).
     /// Serialized with [`Self::remove`]: a removal requested meanwhile is
@@ -113,6 +125,9 @@ impl<R: Fullmac + 'static> Generation<R> {
         current.take();
         old.withdraw();
         let request = old.lifecycle.request.lock().take();
+        if old.lifecycle.worked.load(Ordering::Acquire) {
+            self.unproven.store(0, Ordering::Release);
+        }
         let mut fresh = {
             let mut state = old.state.lock().await;
             state.clear_transmit();
@@ -125,7 +140,7 @@ impl<R: Fullmac + 'static> Generation<R> {
                 }
                 return Err(Error::Failed);
             }
-            if self.resets.load(Ordering::Acquire) >= MAX_RESETS {
+            if self.unproven.load(Ordering::Acquire) >= MAX_RESETS {
                 runtime.release_transport();
                 return Err(Error::Failed);
             }
@@ -138,6 +153,7 @@ impl<R: Fullmac + 'static> Generation<R> {
             runtime.take_generation().ok_or(Error::Failed)?
         };
         self.resets.fetch_add(1, Ordering::AcqRel);
+        self.unproven.fetch_add(1, Ordering::AcqRel);
         if self.removed() {
             // `brcmf_bus_cancel_reset_work`: removal won the race. The fresh
             // generation never publishes; stop and release it now.

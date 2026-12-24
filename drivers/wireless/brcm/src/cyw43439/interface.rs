@@ -226,6 +226,9 @@ pub(crate) struct Lifecycle {
     /// Cleared by a disconnect. Host-supplicant (`External`) associations
     /// are not retained: their keys live in userspace.
     request: IrqSafeSpinLock<Option<AssociateRequest>>,
+    /// This generation completed a scan, an association of any kind or an AP
+    /// start, whether or not it still stands: its firmware booted and works.
+    worked: AtomicBool,
     ap: ap::Host,
     monitor: monitor::Host,
     /// The primary's own `narf_net` registration handle: the typed parent
@@ -244,6 +247,7 @@ impl Default for Lifecycle {
             receive_waiting: IrqSafeSpinLock::new(None),
             receive_left: AtomicBool::new(false),
             request: IrqSafeSpinLock::new(None),
+            worked: AtomicBool::new(false),
             ap: ap::Host::new(),
             monitor: monitor::Host::new(),
             registration: IrqSafeSpinLock::new(None),
@@ -1827,12 +1831,16 @@ impl<R: Fullmac + 'static> WirelessNetIface for Device<R> {
             let (Some(owner), Some(device)) = (vif.as_mut(), p2p.as_mut()) else {
                 return Err(WirelessError::Denied);
             };
-            return station
+            let results = station
                 .p2p_scan(owner, device, go, request)
                 .await
-                .map_err(wireless_error);
+                .map_err(wireless_error)?;
+            self.lifecycle.worked.store(true, Ordering::Release);
+            return Ok(results);
         }
-        state.station.scan(request).await.map_err(wireless_error)
+        let results = state.station.scan(request).await.map_err(wireless_error)?;
+        self.lifecycle.worked.store(true, Ordering::Release);
+        Ok(results)
     }
     async fn associate(&self, request: AssociateRequest) -> Result<(), WirelessError> {
         if self.ap_mode() != 2 {
@@ -1877,6 +1885,7 @@ impl<R: Fullmac + 'static> WirelessNetIface for Device<R> {
         }
         if result.is_ok() {
             *self.lifecycle.request.lock() = retained;
+            self.lifecycle.worked.store(true, Ordering::Release);
         }
         result.map_err(wireless_error)
     }
