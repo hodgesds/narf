@@ -64,13 +64,12 @@ fn file_attr_at_flags_ok(at_flags: u32) -> Result<(), i64> {
 /// too, but path resolution hands back `DirOps` for one, hence
 /// [`XattrTarget`] rather than a bare `FileOps`.
 ///
-/// Returns the target and, for the path form, the path (`mnt_want_write`
-/// needs it).
+/// Returns the target and what `mnt_want_write(filepath.mnt)` says.
 fn file_attr_target(
     dfd: i64,
     path_ptr: u64,
     at_flags: u32,
-) -> Result<(XattrTarget, Option<CheckedPath>), i64> {
+) -> Result<(XattrTarget, Result<(), i64>), i64> {
     const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
     const AT_EMPTY_PATH: u32 = 0x1000;
     const AT_FDCWD: i64 = -100;
@@ -97,16 +96,16 @@ fn file_attr_target(
         } else if dfd < 0 {
             return Err(-EBADF);
         } else {
-            let ops = crate::fd::with_table(task, |t| {
+            let (ops, file) = crate::fd::with_table(task, |t| {
                 let entry = t.get(dfd as u32)?;
                 if t.status_flags(dfd as u32).unwrap_or(0) & crate::fd::O_PATH != 0 {
                     return None;
                 }
-                Some(entry.ops.clone())
+                Some((entry.ops.clone(), t.description(dfd as u32)?))
             })
             .flatten()
             .ok_or(-EBADF)?;
-            return Ok((XattrTarget::File(ops), None));
+            return Ok((XattrTarget::File(ops), mnt_want_write_file(&file)));
         }
     } else {
         &raw
@@ -128,7 +127,7 @@ fn file_attr_target(
         .map(XattrTarget::File)
         .or_else(|| resolve_dir_absolute(&resolved).map(XattrTarget::Dir));
     match target {
-        Some(target) => Ok((target, Some(resolved))),
+        Some(target) => Ok((target, mnt_want_write(&resolved))),
         // `filename_lookup`'s own errno: ENOENT, ENOTDIR, ELOOP, EACCES.
         None => Err(-path_lookup_errno(&resolved, None)),
     }
@@ -294,7 +293,7 @@ pub(crate) fn sys_file_setattr(ctx: &mut dyn TrapContext) {
         requested |= narf_filesystem::FS_APPEND_FL;
     }
 
-    let (target, path) = match file_attr_target(dfd, path_ptr, at_flags) {
+    let (target, writable) = match file_attr_target(dfd, path_ptr, at_flags) {
         Ok(found) => found,
         Err(errno) => {
             ctx.set_return(SyscallReturn::ok(errno as u64));
@@ -303,11 +302,9 @@ pub(crate) fn sys_file_setattr(ctx: &mut dyn TrapContext) {
     };
     // `mnt_want_write(filepath.mnt)` before `vfs_fileattr_set`: a read-only
     // mount is EROFS (probed on Linux 6.18).
-    if let Some(path) = path.as_deref() {
-        if let Err(errno) = mnt_want_write(path) {
-            ctx.set_return(SyscallReturn::ok(errno as u64));
-            return;
-        }
+    if let Err(errno) = writable {
+        ctx.set_return(SyscallReturn::ok(errno as u64));
+        return;
     }
     // `vfs_fileattr_set`: no `fileattr_set` op is -EOPNOTSUPP, ahead of the
     // ownership test.

@@ -1247,6 +1247,8 @@ pub enum InstallFdError { NoDescriptor /* EMFILE */, Report(FsError) }
 
 // IoctlContext additions (defaults: None / Err / false):
 fn fsuid(&self) -> Option<u32>;  // current_fsuid(): fscrypt v2 key claims
+fn want_write(&self) -> Result<(), FsError>; // mnt_want_write_file: ReadOnly
+                                 // where the descriptor's mount is (default: Ok)
 fn euid(&self) -> Option<u32>;   // current_euid()
 fn in_egroup(&self, gid: u32) -> bool; // in_egroup_p
 fn make_kuid(&self, uid: u32) -> Option<u32>; // None: no mapping; also make_kgid

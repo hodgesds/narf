@@ -3055,6 +3055,11 @@ checked is the one whose socket is looked for. A send without an address looks
 nothing up: it reaches the connected peer alone, by a pathname or an abstract
 name, and is `ECONNREFUSED` once that is gone. A core file is not written to a
 read-only mount.
+`fchmod`, `fchown`, `futimens`, `FS_IOC_SETFLAGS`, `FS_IOC_SET_ENCRYPTION_POLICY`
+and `file_setattr` on a descriptor are `EROFS` when the mount it was opened on is
+read-only by now (`mnt_want_write_file`), as they are by path. A policy that is
+wrong or an inode of somebody else comes first, and an id without a mapping
+(`EINVAL`) last, for `fchownat` too.
 `open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
 namespace, except for a namespace handle, which has nsfs's own rule. A file
 handle carries a path that is not confined to `mount_fd`'s mount, so Linux's

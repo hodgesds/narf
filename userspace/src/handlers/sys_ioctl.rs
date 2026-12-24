@@ -172,6 +172,8 @@ pub(super) struct DeviceIoctlContext {
     nonblocking: bool,
     /// The descriptor's access mode allows writing (`FMODE_WRITE`).
     writable: bool,
+    /// The mount that the descriptor was opened on takes no changes.
+    mount_read_only: bool,
     /// Non-zero once the driver asked for an interruptible restart
     /// ([`narf_filesystem::IoctlContext::restart_after`]): the
     /// `CLOCK_MONOTONIC` re-poll deadline of the park.
@@ -185,6 +187,7 @@ impl DeviceIoctlContext {
         Self {
             nonblocking: status_flags & crate::fd::O_NONBLOCK != 0,
             writable: crate::fd::opened_for_writing(status_flags),
+            mount_read_only: false,
             restart_deadline_ns: core::sync::atomic::AtomicU64::new(0),
             restart_hint: narf_lib::sync::IrqSafeSpinLock::new(None),
         }
@@ -192,6 +195,12 @@ impl DeviceIoctlContext {
 }
 
 impl narf_filesystem::IoctlContext for DeviceIoctlContext {
+    fn want_write(&self) -> Result<(), narf_filesystem::FsError> {
+        if self.mount_read_only {
+            return Err(narf_filesystem::FsError::ReadOnly);
+        }
+        Ok(())
+    }
     fn read_u64_acquire(&self, address: u64) -> Result<u64, narf_filesystem::FsError> {
         validate_user_range(address, 8).map_err(|_| narf_filesystem::FsError::BadAddress)?;
         if address & 7 != 0 {
@@ -1347,6 +1356,8 @@ fn fuse_backing_open(
 
 /// `BTRFS_IOCTL_MAGIC`, the type of every btrfs ioctl.
 const BTRFS_IOCTL_MAGIC: u32 = 0x94;
+/// `'f'`, the type of `FS_IOC_*`.
+const FS_IOCTL_MAGIC: u32 = 0x66;
 const BTRFS_IOC_SUBVOL_CREATE: u32 = 0x5000_940e;
 const BTRFS_IOC_SUBVOL_CREATE_V2: u32 = 0x5000_9418;
 const BTRFS_IOC_SUBVOL_SETFLAGS: u32 = 0x4008_941a;
@@ -1376,8 +1387,8 @@ fn btrfs_ioctl_target(file: Option<&crate::fd::OpenFileDescription>) -> BtrfsIoc
     }
 }
 
-/// `mnt_want_write_file` for a btrfs ioctl. The error is a positive errno.
-fn btrfs_want_write(file: Option<&crate::fd::OpenFileDescription>) -> Result<(), i64> {
+/// `mnt_want_write_file` for an ioctl. The error is a positive errno.
+fn file_want_write(file: Option<&crate::fd::OpenFileDescription>) -> Result<(), i64> {
     file.map_or(Ok(()), |file| {
         mnt_want_write_file(file).map_err(|errno| -errno)
     })
@@ -1441,11 +1452,11 @@ fn btrfs_ioctl_permission(
             if !inode_owner_or_capable(task, uid, gid) {
                 return Err(EPERM);
             }
-            btrfs_want_write(file)
+            file_want_write(file)
         }
         BTRFS_IOC_SUBVOL_CREATE | BTRFS_IOC_SUBVOL_CREATE_V2 => {
             let dir = ops.as_dir().ok_or(ENOTDIR)?;
-            btrfs_want_write(file)?;
+            file_want_write(file)?;
             may_create_in(&*dir, task).map_err(|errno| -errno)
         }
         BTRFS_IOC_SNAP_DESTROY | BTRFS_IOC_SNAP_DESTROY_V2 => {
@@ -1456,7 +1467,7 @@ fn btrfs_ioctl_permission(
             let name_offset = if v2 { 56 } else { 8 };
             let raw_name = input.get(name_offset..).ok_or(EINVAL)?;
             let by_id = v2 && flags & BTRFS_SUBVOL_SPEC_BY_ID != 0;
-            btrfs_want_write(file)?;
+            file_want_write(file)?;
             let dir = ops.as_dir().ok_or(ENOTDIR)?;
             let admin = task_capable(task, CAP_SYS_ADMIN);
             if by_id {
@@ -1509,7 +1520,7 @@ fn btrfs_ioctl_permission(
             return Ok(Some(victim.dcache_identity().1));
         }
         // Those that change quotas.
-        _ => btrfs_want_write(file),
+        _ => file_want_write(file),
     };
     allowed.map(|()| None)
 }
@@ -1575,7 +1586,7 @@ fn btrfs_snapshot_permission(
         BtrfsIoctlTarget::Server => return Ok(()),
         BtrfsIoctlTarget::Other => return Err(EOPNOTSUPP),
     }
-    btrfs_want_write(file)?;
+    file_want_write(file)?;
     let (uid, gid) = source.dir_owners();
     if !inode_owner_or_capable(task, uid, gid) {
         return Err(EPERM);
@@ -1602,18 +1613,19 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         let no_device_ioctl = t
             .description(fd)
             .is_some_and(|file| file.landlock_denies(crate::landlock::access_fs::IOCTL_DEV));
-        // A btrfs ioctl goes by the mount that this very file was opened on.
-        let btrfs_file = if (cmd >> 8) & 0xff == BTRFS_IOCTL_MAGIC {
+        // One that changes a filesystem goes by the mount that this very file
+        // was opened on.
+        let changed_file = if matches!((cmd >> 8) & 0xff, BTRFS_IOCTL_MAGIC | FS_IOCTL_MAGIC) {
             t.description(fd)
         } else {
             None
         };
         t.get(fd).map(|e| {
             let status_flags = t.status_flags(fd).unwrap_or(e.status_flags);
-            (e.ops.clone(), status_flags, no_device_ioctl, btrfs_file)
+            (e.ops.clone(), status_flags, no_device_ioctl, changed_file)
         })
     });
-    let (ops, status_flags, no_device_ioctl, btrfs_file) = match entry {
+    let (ops, status_flags, no_device_ioctl, changed_file) = match entry {
         Some(Some(entry)) => entry,
         _ => {
             ctx.set_return(errno_ret(EBADF));
@@ -1781,6 +1793,11 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             return;
         }
         let requested = u32::from_ne_bytes(raw);
+        // `ioctl_setflags`.
+        if let Err(errno) = file_want_write(changed_file.as_deref()) {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
         // `vfs_fileattr_set` -> `may_fileattr_set` requires ownership:
         // "Verify that we are the owner or have CAP_FOWNER".
         let (uid, gid) = ops.owners();
@@ -1945,7 +1962,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             return;
         };
         if let Err(errno) =
-            btrfs_snapshot_permission(task, btrfs_file.as_deref(), &*source, &*destination)
+            btrfs_snapshot_permission(task, changed_file.as_deref(), &*source, &*destination)
         {
             ctx.set_return(errno_ret(errno));
             return;
@@ -2611,7 +2628,8 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         }
     }
 
-    let ioctl_context = DeviceIoctlContext::new(status_flags);
+    let mut ioctl_context = DeviceIoctlContext::new(status_flags);
+    ioctl_context.mount_read_only = file_want_write(changed_file.as_deref()).is_err();
     let ioctl_result = poll_blocking(ops.ioctl_user(cmd, arg as u64, &ioctl_context))
         .unwrap_or(Err(narf_filesystem::FsError::WouldBlock));
     // An interruptible driver wait (-ERESTARTSYS): park, then re-execute the
@@ -2766,7 +2784,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             // `btrfs_ioctl_subvol_setflags` asks before it reads the flags.
             if cmd == BTRFS_IOC_SUBVOL_SETFLAGS {
                 if let Err(errno) =
-                    btrfs_ioctl_permission(task, &*ops, btrfs_file.as_deref(), cmd, &[])
+                    btrfs_ioctl_permission(task, &*ops, changed_file.as_deref(), cmd, &[])
                 {
                     ctx.set_return(errno_ret(errno));
                     return;
@@ -2883,7 +2901,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             }
             let mut subvolume = None;
             if cmd != BTRFS_IOC_SUBVOL_SETFLAGS {
-                match btrfs_ioctl_permission(task, &*ops, btrfs_file.as_deref(), cmd, &input) {
+                match btrfs_ioctl_permission(task, &*ops, changed_file.as_deref(), cmd, &input) {
                     Ok(checked) => subvolume = checked,
                     Err(errno) => {
                         ctx.set_return(errno_ret(errno));
@@ -3253,6 +3271,7 @@ mod pin_tests {
                 let context = DeviceIoctlContext {
                     nonblocking: false,
                     writable: true,
+                    mount_read_only: false,
                     restart_deadline_ns: core::sync::atomic::AtomicU64::new(0),
                     restart_hint: narf_lib::sync::IrqSafeSpinLock::new(None),
                 };
