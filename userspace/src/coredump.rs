@@ -1319,37 +1319,16 @@ fn dump_to_file(
     let dont_dump = crate::mapped_file::dont_dump_ranges(as_ref.identity());
     let filters = crate::proc_task::proc_coredump_filter_of(pid);
 
-    let mut path = resolve_from_pin(task, name);
+    let path = resolve_from_pin(task, name);
 
-    // Open/Create core file. Fallback (#2402): if the
-    // cwd-relative parent cannot resolve on the live
-    // rootfs (the hardware failure mode), retry at the
-    // filesystem root with the same leaf name rather than
-    // writing nothing.
-    let (parent, leaf) = match resolve_parent_dir_async(&path) {
-        Some(x) => x,
-        None => {
-            let leaf_name = String::from(path.rsplit('/').next().unwrap_or(name));
-            let mut fallback = String::from("/");
-            fallback.push_str(&leaf_name);
-            match resolve_parent_dir_async(&fallback) {
-                Some(x) => {
-                    let _ = writeln!(
-                        narf_console::Writer,
-                        "coredump: pid={pid} parent {path} unresolvable; falling back to {fallback}"
-                    );
-                    path = fallback;
-                    x
-                }
-                None => {
-                    let _ = writeln!(
-                        narf_console::Writer,
-                        "coredump: pid={pid} cannot resolve core file parent directory; skipping core dump"
-                    );
-                    return;
-                }
-            }
-        }
+    // `coredump_file`: the name is looked up as the crashing task would, and
+    // where that fails there is no core. No other place is tried.
+    let Some((parent, leaf)) = resolve_parent_dir_async(&path) else {
+        let _ = writeln!(
+            narf_console::Writer,
+            "coredump: pid={pid} cannot resolve core file parent directory; skipping core dump"
+        );
+        return;
     };
     if dump_interrupted(task) {
         let _ = writeln!(
