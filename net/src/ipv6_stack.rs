@@ -54,6 +54,8 @@ pub struct L4 {
     pub proto: u8,
     /// Offset of the L4 header within the original payload.
     pub offset: usize,
+    /// The chain has a Fragment header.
+    pub fragmented: bool,
 }
 
 /// Walk the next-header chain. Returns `Some` with the final L4 proto
@@ -62,6 +64,7 @@ pub struct L4 {
 pub fn skip_extension_headers(initial_nh: u8, payload: &[u8]) -> Option<L4> {
     let mut nh = initial_nh;
     let mut off = 0usize;
+    let mut fragmented = false;
     loop {
         match nh {
             NEXT_HEADER_HBH | NEXT_HEADER_DESTINATION_OPTIONS | NEXT_HEADER_ROUTING => {
@@ -87,12 +90,14 @@ pub fn skip_extension_headers(initial_nh: u8, payload: &[u8]) -> Option<L4> {
                 let next = payload[off];
                 nh = next;
                 off += 8;
+                fragmented = true;
             }
             // ESP (50) and AH (51) end the chain for the xfrm hook.
             NEXT_HEADER_TCP | NEXT_HEADER_UDP | NEXT_HEADER_ICMPV6 | 50 | 51 => {
                 return Some(L4 {
                     proto: nh,
                     offset: off,
+                    fragmented,
                 });
             }
             _ => return None,
@@ -100,28 +105,42 @@ pub fn skip_extension_headers(initial_nh: u8, payload: &[u8]) -> Option<L4> {
     }
 }
 
-/// Fragment reassembly key.
+/// Fragment reassembly key (`struct frag_v6_compare_key`), within one network
+/// namespace.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct FragKey {
     src: [u8; 16],
     dst: [u8; 16],
     id: u32,
+    /// The arrival interface when the destination means something else on
+    /// another one (link-local, multicast), else 0 (`fq_find`).
+    iif: u32,
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 struct FragBuf {
-    /// Each fragment as a `(offset, data)` pair.
-    pieces: Vec<(u16, Vec<u8>)>,
-    /// Total length when complete (set when last fragment arrives).
-    total: Option<u16>,
+    /// The fragments, joined where they touch, by offset.
+    runs: Vec<crate::ip_fragment::Run>,
+    /// The datagram's length as far as it is known (`q.len`).
+    len: usize,
+    /// Bytes queued (`q.meat`).
+    meat: usize,
     /// Final next-header value (carried in the first fragment).
     nh: u8,
     /// Monotonic time the first-arriving fragment was received.
     first_ns: u64,
+    /// When the timer abandons the reassembly.
+    deadline_ns: u64,
     /// Whether the offset-0 (first) fragment arrived (Linux
     /// `INET_FRAG_FIRST_IN`). Only reassemblies with this set get a
     /// Time Exceeded on timeout.
     first_in: bool,
+    /// Whether the last fragment arrived (`INET_FRAG_LAST_IN`): `len` is
+    /// final.
+    last_in: bool,
+    /// The interface the latest fragment arrived on (`fq->iif`), which an
+    /// error leaves by.
+    iface: String,
     /// The offset-0 fragment's full IPv6 packet as received (header +
     /// Fragment header + payload), capped at the minimum IPv6 MTU:
     /// the §2.4(c) quote bound (1232 bytes) never needs more. This is
@@ -131,6 +150,59 @@ struct FragBuf {
     /// A queued fragment was not `CHECKSUM_UNNECESSARY`, so the
     /// reassembled datagram is `CHECKSUM_NONE` (`inet_frag_reasm_finish`).
     csum_none: bool,
+    /// This reassembly's share of [`Frags6::mem`].
+    mem: usize,
+    /// Its key in [`Frags6::by_age`].
+    age: u64,
+}
+
+/// One network namespace's reassemblies (`net->ipv6.fqdir`).
+#[derive(Debug, Default)]
+struct Frags6 {
+    queues: BTreeMap<FragKey, FragBuf>,
+    /// The reassemblies in the order they started, which is the order they
+    /// time out in.
+    by_age: BTreeMap<u64, FragKey>,
+    next_age: u64,
+    /// Memory in use (`fqdir->mem`).
+    mem: usize,
+}
+
+impl Frags6 {
+    fn remove(&mut self, key: &FragKey) -> Option<FragBuf> {
+        let buf = self.queues.remove(key)?;
+        self.by_age.remove(&buf.age);
+        self.mem = self.mem.saturating_sub(buf.mem);
+        Some(buf)
+    }
+
+    /// `ip6_frag_expire`: abandon the reassemblies `due` picks, oldest first
+    /// up to one that is not, and add to `expired` those whose first
+    /// (offset-0) fragment arrived. Linux sends no error for the others.
+    fn expire(
+        &mut self,
+        net_ns_id: u64,
+        due: impl Fn(&FragBuf) -> bool,
+        expired: &mut Vec<ExpiredReassembly>,
+    ) {
+        while let Some(key) = self.by_age.values().next().copied() {
+            if !self.queues.get(&key).is_some_and(&due) {
+                return;
+            }
+            let Some(buf) = self.remove(&key) else {
+                return;
+            };
+            if buf.first_in && !buf.invoking.is_empty() {
+                expired.push(ExpiredReassembly {
+                    net_ns_id,
+                    iface: buf.iface,
+                    src: key.src,
+                    dst: key.dst,
+                    invoking: buf.invoking,
+                });
+            }
+        }
+    }
 }
 
 /// A reassembly abandoned by the 60 s timeout whose sender is owed a
@@ -140,6 +212,9 @@ struct FragBuf {
 /// segment did not arrive.
 #[derive(Debug)]
 pub struct ExpiredReassembly {
+    /// The network namespace and interface its fragments arrived on.
+    pub net_ns_id: u64,
+    pub iface: String,
     /// Source of the timed-out datagram (the error's destination).
     pub src: [u8; 16],
     /// Destination of the timed-out datagram (the error's source).
@@ -148,9 +223,29 @@ pub struct ExpiredReassembly {
     pub invoking: Vec<u8>,
 }
 
-static FRAGS: IrqSafeSpinLock<BTreeMap<FragKey, FragBuf>> = IrqSafeSpinLock::new(BTreeMap::new());
-static PMTU: IrqSafeSpinLock<BTreeMap<(u64, [u8; 16]), u32>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+/// Each network namespace's reassemblies.
+static FRAGS: IrqSafeSpinLock<BTreeMap<u64, Frags6>> = IrqSafeSpinLock::new(BTreeMap::new());
+
+/// `net->ipv6.fqdir->high_thresh` (IPV6_FRAG_HIGH_THRESH): a namespace whose
+/// reassemblies use more memory than this takes no further fragment until
+/// some of them complete or time out.
+pub const IPV6_FRAG_HIGH_THRESH: usize = 4 * 1024 * 1024;
+
+/// A learned path MTU (`rt6_do_update_pmtu`).
+#[derive(Copy, Clone, Debug)]
+struct PathMtu {
+    mtu: u32,
+    expires_ns: u64,
+}
+
+/// Path MTUs below the interface's, by namespace and destination.
+static PMTU: IrqSafeSpinLock<crate::ipv6::exception::ExceptionTable<PathMtu>> =
+    IrqSafeSpinLock::new(crate::ipv6::exception::ExceptionTable::new());
+
+/// `net->ipv6.sysctl.ip6_rt_mtu_expires`: a path MTU is forgotten after ten
+/// minutes, and the path tried with the interface's again (RFC 8201 §5.3).
+const PMTU_EXPIRES_NS: u64 = 600 * 1_000_000_000;
+
 static NEXT_FRAGMENT_ID: AtomicU32 = AtomicU32::new(1);
 
 /// RFC 8200 §4.5: reassembly not complete within 60 seconds of the
@@ -219,130 +314,243 @@ pub fn process_fragment_csum_at(
     invoking_packet: &[u8],
     csum_unnecessary: bool,
 ) -> (Option<ReassembledCsum>, Vec<ExpiredReassembly>) {
-    if frag_hdr.len() < 8 {
+    process_fragment_in(
+        now_ns,
+        Fragment6 {
+            net_ns_id: 0,
+            iface: "",
+            ifindex: 0,
+            src,
+            dst,
+            header: frag_hdr,
+            payload: fragment_payload,
+            invoking: invoking_packet,
+            csum_unnecessary,
+        },
+    )
+}
+
+/// A received fragment.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Fragment6<'a> {
+    /// The network namespace and interface it arrived on.
+    pub(crate) net_ns_id: u64,
+    pub(crate) iface: &'a str,
+    pub(crate) ifindex: u32,
+    pub(crate) src: [u8; 16],
+    pub(crate) dst: [u8; 16],
+    /// The Fragment header, and what follows it.
+    pub(crate) header: &'a [u8],
+    pub(crate) payload: &'a [u8],
+    /// The whole packet, for a later Time Exceeded; empty for none.
+    pub(crate) invoking: &'a [u8],
+    pub(crate) csum_unnecessary: bool,
+}
+
+/// `ipv6_frag_rcv`, `ip6_frag_queue` and `ip6_frag_reasm`.
+#[inline(never)]
+pub(crate) fn process_fragment_in(
+    now_ns: u64,
+    fragment: Fragment6<'_>,
+) -> (Option<ReassembledCsum>, Vec<ExpiredReassembly>) {
+    let Fragment6 {
+        net_ns_id,
+        header,
+        payload,
+        ..
+    } = fragment;
+    if header.len() < 8 {
         return (None, Vec::new());
     }
-    let nh = frag_hdr[0];
-    let offset_word = u16::from_be_bytes([frag_hdr[2], frag_hdr[3]]);
+    let nh = header[0];
+    let offset_word = u16::from_be_bytes([header[2], header[3]]);
     // Offset is in 8-octet units (top 13 bits); bit 0 = more-fragments.
-    let frag_offset = offset_word & 0xFFF8;
+    let offset = usize::from(offset_word & 0xFFF8);
     let more = (offset_word & 0x0001) != 0;
-    let id = u32::from_be_bytes([frag_hdr[4], frag_hdr[5], frag_hdr[6], frag_hdr[7]]);
-    let key = FragKey { src, dst, id };
+    // RFC 6946 §4: a packet that is whole despite its Fragment header is
+    // taken by itself, whatever is being reassembled under the same key.
+    if offset == 0 && !more {
+        let whole = (nh, payload.to_vec(), fragment.csum_unnecessary);
+        return (Some(whole), Vec::new());
+    }
+    // `fq_find`: only these addresses are the interface's own.
+    let link_scoped = fragment.dst[0] == 0xff
+        || crate::ipv6::addrs::scope_of(&fragment.dst) == crate::ipv6::addrs::AddrScope::LinkLocal;
+    let key = FragKey {
+        src: fragment.src,
+        dst: fragment.dst,
+        id: u32::from_be_bytes([header[4], header[5], header[6], header[7]]),
+        iif: if link_scoped { fragment.ifindex } else { 0 },
+    };
 
     // RFC 8200 §4.5: a fragment whose offset + length exceeds 65535 is
     // discarded, and so is a non-final fragment whose length is not a
-    // multiple of 8 octets. The first check also keeps `offset + len` from
-    // overflowing the u16 arithmetic below.
-    let end = frag_offset as usize + fragment_payload.len();
-    if end > u16::MAX as usize || (more && fragment_payload.len() % 8 != 0) {
+    // multiple of 8 octets.
+    let end = offset + payload.len();
+    if end > usize::from(u16::MAX) || (more && payload.len() % 8 != 0) {
         return (None, Vec::new());
     }
-    let end = end as u16;
 
-    let mut g = FRAGS.lock();
-    // Abandon reassemblies that outlived the 60 s window. Without this, a
-    // datagram that never completes pins its fragments forever.
-    // Reassemblies whose first (offset-0) fragment arrived are reported
-    // so the caller can originate Time Exceeded (code 1) for them —
-    // Linux `ip6_expire_frag_queue` sends no error if the first
-    // segment did not arrive. The rest are dropped silently.
-    // Deviation, stated plainly: Linux expires on a timer; NARF has no
-    // reassembly timer, so expiry — and its error — happen lazily when
-    // the next fragment for any key arrives.
     let mut expired = Vec::new();
-    g.retain(|key, b| {
-        if now_ns.saturating_sub(b.first_ns) < FRAG_REASSEMBLY_TIMEOUT_NS {
-            return true;
+    let mut started = false;
+    let done = {
+        let mut all = FRAGS.lock();
+        let frags = all.entry(net_ns_id).or_default();
+        // Abandon reassemblies that outlived the 60 s window; the timer
+        // ([`expire_reassemblies`]) does the same when no fragment comes.
+        frags.expire(
+            net_ns_id,
+            |b| now_ns.saturating_sub(b.first_ns) >= FRAG_REASSEMBLY_TIMEOUT_NS,
+            &mut expired,
+        );
+        // `inet_frag_find`: over the threshold nothing is looked up or
+        // created.
+        if frags.mem > IPV6_FRAG_HIGH_THRESH {
+            None
+        } else {
+            if let alloc::collections::btree_map::Entry::Vacant(slot) = frags.queues.entry(key) {
+                started = true;
+                let age = frags.next_age;
+                frags.next_age += 1;
+                let mem = core::mem::size_of::<FragBuf>();
+                frags.mem += mem;
+                frags.by_age.insert(age, key);
+                slot.insert(FragBuf {
+                    runs: Vec::new(),
+                    len: 0,
+                    meat: 0,
+                    nh: 0,
+                    first_ns: now_ns,
+                    deadline_ns: narf_scheduler::narf_time::monotonic_ns()
+                        .saturating_add(FRAG_REASSEMBLY_TIMEOUT_NS),
+                    first_in: false,
+                    last_in: false,
+                    iface: String::new(),
+                    invoking: Vec::new(),
+                    csum_none: false,
+                    mem,
+                    age,
+                });
+            }
+            queue_fragment(frags, &key, &fragment, nh, offset, end, more)
         }
-        if b.first_in && !b.invoking.is_empty() {
-            expired.push(ExpiredReassembly {
-                src: key.src,
-                dst: key.dst,
-                invoking: core::mem::take(&mut b.invoking),
-            });
-        }
-        false
-    });
-    let buf = g.entry(key).or_insert_with(|| FragBuf {
-        first_ns: now_ns,
-        ..FragBuf::default()
-    });
-    // RFC 5722 / RFC 8200 §4.5: overlapping fragments abandon the whole
-    // reassembly. An exact duplicate may instead simply be dropped.
-    let mut duplicate = false;
-    for (off, data) in &buf.pieces {
-        let o_end = *off as usize + data.len();
-        if *off == frag_offset && data.as_slice() == fragment_payload {
-            duplicate = true;
-            break;
-        }
-        if (frag_offset as usize) < o_end && (*off as usize) < end as usize {
-            g.remove(&key);
-            return (None, expired);
-        }
-    }
-    if duplicate {
-        return (None, expired);
-    }
-    // A last fragment that disagrees with an earlier one about where the
-    // datagram ends, or a piece reaching past a known end, cannot belong to
-    // one consistent datagram.
-    let max_end = buf
-        .pieces
-        .iter()
-        .map(|(off, data)| *off as usize + data.len())
-        .max()
-        .unwrap_or(0);
-    let inconsistent = match buf.total {
-        Some(total) => end > total || (!more && end != total),
-        None => !more && max_end > end as usize,
     };
-    if inconsistent {
-        g.remove(&key);
-        return (None, expired);
+    if started {
+        crate::ipv6::timer::arm_tick();
     }
-    if frag_offset == 0 {
-        buf.nh = nh;
-        // First fragment arrived: retain its full packet (capped at
-        // the minimum IPv6 MTU — the §2.4(c) quote bound never needs
-        // more) as the invoking packet for a later Time Exceeded.
-        buf.first_in = true;
-        if buf.invoking.is_empty() {
-            let cap = invoking_packet.len().min(crate::pkt_ipv6::ICMPV6_MIN_MTU);
-            buf.invoking = invoking_packet[..cap].to_vec();
-        }
-    }
-    buf.pieces.push((frag_offset, fragment_payload.to_vec()));
-    buf.csum_none |= !csum_unnecessary;
-    if !more {
-        buf.total = Some(end);
-    }
+    (done, expired)
+}
 
-    // Have we got everything? Sum the piece lengths and compare to
-    // the declared total.
-    let total = match buf.total {
-        Some(t) => t,
-        None => return (None, expired),
+/// `ip6_frag_queue`: enter `fragment`, the bytes `offset..end` of the
+/// datagram `key`, and take the datagram when that completes it.
+fn queue_fragment(
+    frags: &mut Frags6,
+    key: &FragKey,
+    fragment: &Fragment6<'_>,
+    nh: u8,
+    offset: usize,
+    end: usize,
+    more: bool,
+) -> Option<ReassembledCsum> {
+    let buf = frags.queues.get_mut(key)?;
+    // A last fragment that disagrees with an earlier one about where the
+    // datagram ends or ends before data already here, a piece reaching past
+    // a known end, and an empty one cannot belong to one consistent datagram.
+    let inconsistent = if more {
+        buf.last_in && end > buf.len
+    } else {
+        end < buf.len || (buf.last_in && end != buf.len)
     };
-    let mut sorted = buf.pieces.clone();
-    sorted.sort_by_key(|p| p.0);
-    let mut assembled = Vec::with_capacity(total as usize);
-    let mut next_expected = 0u16;
-    for (off, data) in sorted {
-        if off != next_expected {
-            return (None, expired); // Hole — wait for more.
+    if inconsistent || end == offset {
+        frags.remove(key);
+        return None;
+    }
+    match crate::ip_fragment::queue_insert(&mut buf.runs, offset, end, fragment.payload) {
+        crate::ip_fragment::Insert::Ok => {}
+        crate::ip_fragment::Insert::Dup => return None,
+        // RFC 5722 / RFC 8200 §4.5: overlapping fragments abandon the whole
+        // reassembly.
+        crate::ip_fragment::Insert::Overlap => {
+            frags.remove(key);
+            return None;
         }
-        assembled.extend_from_slice(&data);
-        next_expected = next_expected.saturating_add(data.len() as u16);
     }
-    if next_expected != total {
-        return (None, expired);
+    buf.last_in |= !more;
+    buf.len = buf.len.max(end);
+    buf.meat += end - offset;
+    buf.csum_none |= !fragment.csum_unnecessary;
+    if buf.iface != fragment.iface {
+        buf.iface = String::from(fragment.iface);
     }
-    let nh = buf.nh;
-    let csum_unnecessary = !buf.csum_none;
-    g.remove(&key);
-    (Some((nh, assembled, csum_unnecessary)), expired)
+    let mut charge = IPV6_HDR_LEN + 8 + (end - offset) + crate::raw_sock::SKB_TRUESIZE_OVERHEAD;
+    if offset == 0 {
+        buf.nh = nh;
+        buf.first_in = true;
+        // Retain the first fragment's full packet (capped at the minimum
+        // IPv6 MTU — the §2.4(c) quote bound never needs more) as the
+        // invoking packet for a later Time Exceeded.
+        let cap = fragment.invoking.len().min(crate::pkt_ipv6::ICMPV6_MIN_MTU);
+        buf.invoking = fragment.invoking[..cap].to_vec();
+        charge += cap;
+    }
+    buf.mem += charge;
+    frags.mem += charge;
+    if !(buf.first_in && buf.last_in && buf.meat == buf.len) {
+        return None;
+    }
+    let buf = frags.remove(key)?;
+    let mut assembled = Vec::with_capacity(buf.len);
+    for run in &buf.runs {
+        assembled.extend_from_slice(&run.data);
+    }
+    Some((buf.nh, assembled, !buf.csum_none))
+}
+
+/// `ip6_frag_expire`: abandon every reassembly that has not completed within
+/// 60 seconds and tell its sender. Returns whether any is left.
+pub(crate) fn expire_reassemblies(now_ns: u64) -> bool {
+    let mut expired = Vec::new();
+    let left = {
+        let mut all = FRAGS.lock();
+        for (net_ns_id, frags) in all.iter_mut() {
+            frags.expire(*net_ns_id, |b| now_ns >= b.deadline_ns, &mut expired);
+        }
+        all.values().any(|frags| !frags.queues.is_empty())
+    };
+    send_reassembly_timeouts(&expired);
+    left
+}
+
+/// #1727(c): Time Exceeded code 1 for each reassembly that timed out (Linux
+/// `ip6_expire_frag_queue`), in the namespace and by the interface its
+/// fragments came from. Each goes through `send_icmp6_error_in` (§2.4(e)/(f)
+/// apply). Failures drop silently — the fragments are already gone.
+#[inline(never)]
+fn send_reassembly_timeouts(expired: &[ExpiredReassembly]) {
+    for e in expired {
+        let _ = send_icmp6_error_in(
+            e.net_ns_id,
+            &e.iface,
+            e.dst,
+            Icmp6ErrorKind::TimeExceeded(1),
+            &e.invoking,
+        );
+    }
+}
+
+/// `fqdir_exit`: a dead namespace's reassemblies are freed without an error.
+pub(crate) fn remove_namespace_reassemblies(net_ns_id: u64) {
+    let gone = FRAGS.lock().remove(&net_ns_id);
+    drop(gone);
+}
+
+/// Unfinished reassemblies in `net_ns_id` and the memory they use.
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn reassembly_usage_in(net_ns_id: u64) -> (usize, usize) {
+    FRAGS
+        .lock()
+        .get(&net_ns_id)
+        .map_or((0, 0), |frags| (frags.queues.len(), frags.mem))
 }
 
 /// Addressing and L4 payload for an outbound IPv6 frame.
@@ -763,10 +971,7 @@ pub fn send_udp_tstamped(
     if payload.len() > u16::MAX as usize - 8 {
         return Err(Udp6SendError::MessageTooLong);
     }
-    let path_mtu = PMTU
-        .lock()
-        .get(&(net_ns_id, destination))
-        .copied()
+    let path_mtu = learned_path_mtu(net_ns_id, &destination)
         .unwrap_or(iface.mtu)
         .min(iface.mtu)
         .min(socket_mtu.unwrap_or(u32::MAX).max(1280));
@@ -997,32 +1202,78 @@ pub fn __fragment_udp6_for_test(udp: &[u8], mtu: u32, id: u32) -> Option<Vec<Vec
     fragment_udp6(udp, mtu, id).ok()
 }
 
-fn start_neighbor_resolution(net_ns_id: u64, iface_name: &str, source: [u8; 16], target: [u8; 16]) {
-    let now = narf_scheduler::narf_time::monotonic_ns();
-    if let Some(existing) = crate::ipv6::ndp::neigh_list_in(net_ns_id)
-        .into_iter()
-        .find(|entry| entry.iface == iface_name && entry.ip == target)
-    {
-        if existing.mac.is_some() || existing.deadline_ns == 0 || now < existing.deadline_ns {
-            return;
+/// Ask for the link-layer address of `target` unless that is under way:
+/// `__neigh_event_send`. The timer repeats the solicitation.
+pub(crate) fn start_neighbor_resolution(
+    net_ns_id: u64,
+    iface_name: &str,
+    source: [u8; 16],
+    target: [u8; 16],
+) {
+    match ndp::begin_resolution(net_ns_id, iface_name, target) {
+        // The solicitation itself goes out through the ICMPv6 transmit
+        // surface (same frame as before: solicited-node multicast dst,
+        // hop limit 255, Source LL Address option).
+        ndp::Resolution::Started => {
+            let _ = send_ns_in(net_ns_id, iface_name, source, target);
         }
-        crate::ipv6::ndp::neigh_remove_in(net_ns_id, iface_name, &target);
+        // It answered since the caller looked: send what was queued.
+        ndp::Resolution::Known(mac) => neighbor_resolved(net_ns_id, iface_name, target, mac),
+        ndp::Resolution::UnderWay => {}
     }
-    crate::ipv6::ndp::neigh_upsert_in(
-        net_ns_id,
-        crate::ipv6::ndp::Neigh {
-            iface: alloc::string::String::from(iface_name),
-            ip: target,
-            mac: None,
-            state: crate::ipv6::ndp::NeighState::Incomplete,
-            is_router: false,
-            deadline_ns: now.saturating_add(1_000_000_000),
-        },
+}
+
+/// The link-layer address of `neighbor`, for a caller that does not queue its
+/// packet: an unknown one is asked for, so that a later try finds it.
+pub(crate) fn neigh_resolve(
+    net_ns_id: u64,
+    iface_name: &str,
+    source: [u8; 16],
+    neighbor: [u8; 16],
+) -> Option<[u8; 6]> {
+    let known = ndp::neigh_lookup_in(net_ns_id, iface_name, &neighbor);
+    if known.is_none() {
+        start_neighbor_resolution(net_ns_id, iface_name, source, neighbor);
+    }
+    known
+}
+
+/// `ndisc_solicit`: send the solicitation a neighbour is due, to its known
+/// address or to its solicited-node group.
+pub(crate) fn send_neigh_probe(probe: &ndp::NeighProbe) {
+    let Some(source) =
+        crate::ipv6::addrs::pick_source_in(probe.net_ns_id, &probe.iface, &probe.target)
+    else {
+        return;
+    };
+    let Some(mac) = probe.mac else {
+        let _ = send_ns_in(probe.net_ns_id, &probe.iface, source, probe.target);
+        return;
+    };
+    if let Some(iface) = crate::iface::lookup_in(probe.net_ns_id, &probe.iface) {
+        let body = ndp::build_ns(probe.target, iface.mac);
+        let _ = emit_icmp6_frame(
+            &iface,
+            mac,
+            source,
+            probe.target,
+            ICMPV6_ND_HOP_LIMIT,
+            &body,
+        );
+    }
+}
+
+/// `ndisc_send_ns` from `addrconf_dad_work`: ask the link whether another node
+/// has the tentative address.
+pub(crate) fn send_dad_probe(probe: &crate::ipv6::addrs::DadProbe) {
+    let _ = send_icmp6_in(
+        probe.net_ns_id,
+        &probe.iface,
+        [0; 16],
+        crate::ipv6::addrs::solicited_node_multicast(&probe.target),
+        &ndp::build_dad_ns_nonce(probe.target, probe.nonce),
+        ICMPV6_ND_HOP_LIMIT,
     );
-    // The solicitation itself goes out through the ICMPv6 transmit
-    // surface (same frame as before: solicited-node multicast dst,
-    // hop limit 255, Source LL Address option).
-    let _ = send_ns_in(net_ns_id, iface_name, source, target);
 }
 
 /// Build an ICMPv6 Echo Request, set the checksum, return the body.
@@ -1890,36 +2141,30 @@ fn rx_frame_l2_at_csum(
         if payload.len() < 8 {
             return false;
         }
-        let frag_payload = &payload[8..];
-        let (assembled, expired) = process_fragment_csum_at(
+        let (net_ns_id, ifindex) = crate::iface::lookup(iface)
+            .map(|entry| (entry.net_ns_id, entry.ifindex))
+            .unwrap_or((0, 0));
+        let (assembled, expired) = process_fragment_in(
             now_ns,
-            ip.src_ip,
-            ip.dst_ip,
-            &payload[..8],
-            frag_payload,
-            frame_after_eth,
-            csum_unnecessary,
+            Fragment6 {
+                net_ns_id,
+                iface,
+                ifindex,
+                src: ip.src_ip,
+                dst: ip.dst_ip,
+                header: &payload[..8],
+                payload: &payload[8..],
+                // A frame received as link-layer multicast or broadcast is
+                // owed no error (§2.4(e.4)/(e.5)).
+                invoking: if l2_dst == L2Dst::Multicast {
+                    &[]
+                } else {
+                    frame_after_eth
+                },
+                csum_unnecessary,
+            },
         );
-        // #1727(c): Time Exceeded code 1 for each reassembly that
-        // timed out (Linux `ip6_expire_frag_queue`). Each goes
-        // through `send_icmp6_error_in` (§2.4(e)/(f) apply); a
-        // link-layer multicast/broadcast frame suppresses, per
-        // §2.4(e.4)/(e.5). Failures drop silently — the fragments
-        // are already gone.
-        if l2_dst != L2Dst::Multicast {
-            let net_ns_id = crate::iface::lookup(iface)
-                .map(|entry| entry.net_ns_id)
-                .unwrap_or(0);
-            for e in &expired {
-                let _ = send_icmp6_error_in(
-                    net_ns_id,
-                    iface,
-                    e.dst,
-                    Icmp6ErrorKind::TimeExceeded(1),
-                    &e.invoking,
-                );
-            }
-        }
+        send_reassembly_timeouts(&expired);
         let (next_nh, body, reasm_csum_unnecessary) = match assembled {
             Some(t) => t,
             None => return true, // got the fragment, waiting for more
@@ -1946,6 +2191,7 @@ fn rx_frame_l2_at_csum(
                 invoking: &invoking,
                 l2_dst,
                 csum_unnecessary: reasm_csum_unnecessary,
+                fragmented: true,
             },
         );
     }
@@ -1968,6 +2214,7 @@ fn rx_frame_l2_at_csum(
             invoking,
             l2_dst,
             csum_unnecessary,
+            fragmented: l4.fragmented,
         },
     )
 }
@@ -1985,6 +2232,8 @@ struct Icmp6ErrorCtx<'a> {
     /// The driver set `CHECKSUM_UNNECESSARY` (never for a reassembled
     /// datagram): the L4 handlers skip their checksum.
     csum_unnecessary: bool,
+    /// The packet had a Fragment header (`IP6SKB_FRAGMENTED`).
+    fragmented: bool,
 }
 
 fn dispatch_l4(
@@ -2005,7 +2254,7 @@ fn dispatch_l4(
         }
     }
     match proto {
-        NEXT_HEADER_ICMPV6 => handle_icmp6(iface, src_ip, dst_ip, meta.ttl, l4, csum_unnecessary),
+        NEXT_HEADER_ICMPV6 => handle_icmp6(iface, src_ip, dst_ip, meta.ttl, l4, &err_ctx),
         NEXT_HEADER_UDP => handle_udp6(iface, src_ip, dst_ip, meta, l4, err_ctx),
         NEXT_HEADER_TCP => handle_tcp6(iface, src_ip, dst_ip, l4, csum_unnecessary),
         _ => false,
@@ -2114,8 +2363,14 @@ fn handle_icmp6(
     dst_ip: [u8; 16],
     hop_limit: u8,
     body: &[u8],
-    csum_unnecessary: bool,
+    ctx: &Icmp6ErrorCtx<'_>,
 ) -> bool {
+    // `ndisc_rcv`: neighbour discovery with a hop limit other than 255 came
+    // through a router, so its sender is not on this link (RFC 4861 §6.1,
+    // §7.1, §8.1), and it is never fragmented (RFC 6980 §5). The raw sockets
+    // that read router messages see them even so (`raw6_local_deliver`) and
+    // check the hop limit themselves.
+    let from_link = hop_limit == ICMPV6_ND_HOP_LIMIT && !ctx.fragmented;
     // Raw ICMPv6 sockets learn the ingress device and hop limit
     // (`inet6_iif(skb)`, `ipv6_hdr(skb)->hop_limit`).
     let ifindex = crate::iface::ifindex_of(iface).unwrap_or(0);
@@ -2125,7 +2380,7 @@ fn handle_icmp6(
     };
     // Validate the upper-layer checksum (`icmpv6_rcv` →
     // `skb_checksum_validate`: skipped under `CHECKSUM_UNNECESSARY`).
-    let computed = if csum_unnecessary {
+    let computed = if ctx.csum_unnecessary {
         0
     } else {
         pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_ICMPV6, body)
@@ -2177,20 +2432,8 @@ fn handle_icmp6(
             true
         }
         ICMPV6_PACKET_TOO_BIG => {
-            // ICMPv6 error body: type/code/checksum, 32-bit MTU, then the
-            // invoking packet. The quoted IPv6 destination identifies the
-            // route cache entry whose PMTU is reduced.
-            if body.len() < 48 || body[8] >> 4 != 6 {
-                return true;
-            }
-            let advertised = u32::from_be_bytes(body[4..8].try_into().unwrap()).max(1280);
-            let destination: [u8; 16] = body[32..48].try_into().unwrap();
             if let Some(net_ns_id) = crate::iface::lookup(iface).map(|entry| entry.net_ns_id) {
-                let mut cache = PMTU.lock();
-                cache
-                    .entry((net_ns_id, destination))
-                    .and_modify(|mtu| *mtu = (*mtu).min(advertised))
-                    .or_insert(advertised);
+                update_path_mtu(net_ns_id, iface, ifindex, body);
             }
             deliver_raw();
             true
@@ -2244,6 +2487,18 @@ fn handle_icmp6(
             deliver_raw();
             true
         }
+        ICMPV6_NEIGHBOR_SOLICITATION | ICMPV6_NEIGHBOR_ADVERTISEMENT | ICMPV6_REDIRECT
+            if !from_link =>
+        {
+            true
+        }
+        // RFC 4861 §7.1.1: a DAD probe goes to the solicited-node group.
+        ICMPV6_NEIGHBOR_SOLICITATION
+            if src_ip == [0; 16]
+                && dst_ip != crate::ipv6::addrs::solicited_node_multicast(&dst_ip) =>
+        {
+            true
+        }
         ICMPV6_NEIGHBOR_SOLICITATION => match ndp::on_ns(iface, src_ip, None, body) {
             ndp::NdRxResult::SendBody {
                 body: na_body,
@@ -2294,6 +2549,16 @@ fn handle_icmp6(
             }
             ndp::NdRxResult::Ignored => false,
         },
+        // RFC 4861 §7.1.2: an advertisement to a group answers nobody's
+        // solicitation.
+        ICMPV6_NEIGHBOR_ADVERTISEMENT
+            if dst_ip[0] == 0xff
+                && body.get(4).is_some_and(|flags| {
+                    (u32::from(*flags) << 24) & crate::pkt_ipv6::NA_FLAG_SOLICITED != 0
+                }) =>
+        {
+            true
+        }
         ICMPV6_NEIGHBOR_ADVERTISEMENT => match ndp::on_na(iface, body) {
             ndp::NdRxResult::DadConflict(addr) => {
                 slaac::dad_failed(iface, &addr);
@@ -2307,7 +2572,7 @@ fn handle_icmp6(
             // (`ipv6_accept_ra`). NetworkManager turns it off on the
             // devices it manages and reads the RA itself, from the raw
             // socket below.
-            if narf_lib::sysctl::ipv6::accept_ra(iface) {
+            if from_link && narf_lib::sysctl::ipv6::accept_ra(iface) {
                 let now = narf_scheduler::narf_time::monotonic_ns();
                 if let Some(info) = ndp::on_ra(iface, src_ip, body, now) {
                     // `addrconf_prefix_rcv`: SLAAC over each autonomous
@@ -2339,7 +2604,7 @@ fn handle_icmp6(
             true
         }
         ICMPV6_REDIRECT => {
-            let _ = ndp::on_redirect(iface, body);
+            let _ = ndp::on_redirect(iface, src_ip, body);
             true
         }
         _ => {
@@ -2347,6 +2612,122 @@ fn handle_icmp6(
             true
         }
     }
+}
+
+// ── Path MTU (`ip6_rt_update_pmtu`) ─────────────────────────────────
+
+/// `fn(net_ns_id, local_ip, local_port, peer_ip, peer_port, ifindex) -> bool`:
+/// whether a UDP socket of the userspace layer sends from the first endpoint
+/// to the second (`__udp6_lib_lookup` in `__udp6_lib_err`).
+pub type Udp6SocketHook = fn(u64, [u8; 16], u16, [u8; 16], u16, u32) -> bool;
+
+static UDP6_SOCKET_HOOK: IrqSafeSpinLock<Option<Udp6SocketHook>> = IrqSafeSpinLock::new(None);
+
+/// Install the userspace layer's socket lookup, which keeps the AF_INET6
+/// port table this crate cannot see. Called once at boot.
+pub fn install_udp6_socket_hook(hook: Udp6SocketHook) {
+    *UDP6_SOCKET_HOOK.lock() = Some(hook);
+}
+
+/// Take the hook out again. Test-only.
+#[doc(hidden)]
+pub fn __take_udp6_socket_hook_for_test() -> Option<Udp6SocketHook> {
+    UDP6_SOCKET_HOOK.lock().take()
+}
+
+/// The path MTU a Packet Too Big told us for `destination`, while it lasts.
+fn learned_path_mtu(net_ns_id: u64, destination: &[u8; 16]) -> Option<u32> {
+    let key = (net_ns_id, *destination);
+    let mut table = PMTU.lock();
+    let learned = *table.get_mut(&key)?;
+    if narf_scheduler::narf_time::monotonic_ns() < learned.expires_ns {
+        return Some(learned.mtu);
+    }
+    table.remove(&key);
+    None
+}
+
+/// `icmpv6_notify` for a Packet Too Big: the quoted packet has to be one
+/// that a UDP socket here sent. Then its destination's path MTU is the one
+/// reported, if that is smaller than before, for the next ten minutes. Only
+/// UDP reads the table, so nothing else is entered.
+#[inline(never)]
+fn update_path_mtu(net_ns_id: u64, iface: &str, ifindex: u32, body: &[u8]) {
+    // ICMPv6 error body: type/code/checksum, 32-bit MTU, then the invoking
+    // packet.
+    let Some(quoted) = body.get(8..) else {
+        return;
+    };
+    let Ok(sent) = Ipv6Header::decode(quoted) else {
+        return;
+    };
+    let mtu = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+    // RFC 8201 §4: no path has a smaller MTU than IPv6 needs.
+    if mtu < crate::pkt_ipv6::ICMPV6_MIN_MTU as u32 {
+        return;
+    }
+    let payload = &quoted[IPV6_HDR_LEN..];
+    if sent.next_header == NEXT_HEADER_FRAGMENT
+        && payload
+            .get(2..4)
+            .is_none_or(|word| u16::from_be_bytes([word[0], word[1]]) & 0xFFF8 != 0)
+    {
+        // Only a first fragment has the ports.
+        return;
+    }
+    let Some(l4) = skip_extension_headers(sent.next_header, payload) else {
+        return;
+    };
+    let Some(ports) = payload.get(l4.offset..l4.offset + 4) else {
+        return;
+    };
+    if l4.proto != NEXT_HEADER_UDP {
+        return;
+    }
+    let source_port = u16::from_be_bytes([ports[0], ports[1]]);
+    let destination_port = u16::from_be_bytes([ports[2], ports[3]]);
+    if !crate::ipv6::addrs::is_local_in(net_ns_id, &sent.src_ip) {
+        return;
+    }
+    let hook = *UDP6_SOCKET_HOOK.lock();
+    let ours = crate::wireguard::device::owns_udp_port(net_ns_id, source_port)
+        || hook.is_some_and(|sends| {
+            sends(
+                net_ns_id,
+                sent.src_ip,
+                source_port,
+                sent.dst_ip,
+                destination_port,
+                ifindex,
+            )
+        });
+    if !ours {
+        return;
+    }
+    let out = match crate::ipv6::route::lookup_in(net_ns_id, &sent.dst_ip, Some(iface)) {
+        crate::ipv6::route::NextHop::Direct(out)
+        | crate::ipv6::route::NextHop::Gateway { iface: out, .. } => out,
+        crate::ipv6::route::NextHop::Unreachable => return,
+    };
+    let Some(link_mtu) = crate::iface::lookup_in(net_ns_id, &out).map(|entry| entry.mtu) else {
+        return;
+    };
+    if mtu >= learned_path_mtu(net_ns_id, &sent.dst_ip).unwrap_or(link_mtu) {
+        return;
+    }
+    PMTU.lock().insert(
+        (net_ns_id, sent.dst_ip),
+        PathMtu {
+            mtu,
+            expires_ns: narf_scheduler::narf_time::monotonic_ns().saturating_add(PMTU_EXPIRES_NS),
+        },
+    );
+}
+
+/// Destinations with a learned path MTU in `net_ns_id`.
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn path_mtus_held_in(net_ns_id: u64) -> usize {
+    PMTU.lock().held_in(net_ns_id)
 }
 
 /// Compute the IPv6 + ICMPv6 pseudo checksum the caller will stamp

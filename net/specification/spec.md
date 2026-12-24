@@ -1964,8 +1964,12 @@ payloads above `icmp_sock::ICMP_ECHO_MAX_PAYLOAD` fail
 `IcmpError2::MsgTooLong` (Linux `EMSGSIZE`).
 
 Native IPv6 UDP transmission enforces the minimum of the interface MTU,
-socket `IPV6_MTU`, and learned destination PMTU. ICMPv6 Packet Too Big
-messages monotonically reduce the namespace-scoped destination cache.
+socket `IPV6_MTU`, and learned destination PMTU. An ICMPv6 Packet Too Big
+message sets the last one when it quotes a packet that a UDP socket of the
+namespace sends (`install_udp6_socket_hook`, `__udp6_lib_err`) or a WireGuard
+device's, and reports an MTU of at least 1280 that is smaller than the known
+one. It lasts ten minutes (`ip6_rt_mtu_expires`), for at most 5120
+destinations per namespace; the oldest makes room.
 Datagrams exceeding that MTU return `EMSGSIZE` when `IPV6_DONTFRAG` is set
 or the discovery mode preserves DF semantics; modes for which Linux
 `ip6_sk_ignore_df` permits source fragmentation emit RFC 8200 Fragment
@@ -1990,7 +1994,14 @@ Option<Reassembled { packet, csum_unnecessary }>` carries each fragment's
 checksum state: as in `inet_frag_reasm_finish`, the datagram keeps
 `CHECKSUM_UNNECESSARY` only when every queued fragment had it, else its
 transport checksum is verified in software over the whole payload. IPv6
-reassembly (`ipv6_stack::process_fragment_csum_at`) follows the same rule.
+reassembly (`ipv6_stack::process_fragment_in`) follows the same rule. Its
+queues are keyed by (namespace, saddr, daddr, id), and by the arrival
+interface for a link-local or multicast destination. Overlapping fragments
+discard the datagram (RFC 5722); a packet that is whole despite its Fragment
+header is not queued (RFC 6946). Over `IPV6_FRAG_HIGH_THRESH` (4 MiB per
+namespace) every fragment is refused. After 60 s a queue is freed by the IPv6
+timer or the namespace's next fragment, sending ICMPv6 Time Exceeded code 1 by
+the interface the fragments came from when offset 0 had arrived.
 `ip_fragment::stats_in(ns)` returns the ReasmReqds / ReasmOKs /
 ReasmFails / ReasmTimeout counters `/proc/net/snmp` reports.
 
@@ -3902,6 +3913,42 @@ References (public-only, all IETF documents):
   enabled. Control records use Linux `put_cmsg` truncation: a record prefix is
   copied when its header fits, `msg_controllen` reports consumed bytes, and
   `MSG_CTRUNC` reports omitted data.
+- Neighbour discovery is taken only with hop limit 255 and unfragmented
+  (RFC 4861 §7.1, RFC 6980). A Neighbor Advertisement updates an entry of the
+  neighbour table and creates none; it replaces a known address only with the
+  Override flag (`__neigh_update`). An entry is created when a packet needs the
+  neighbour, or by a Neighbor Solicitation for one of our addresses, a Router
+  Advertisement or an accepted Redirect that carries the sender's or target's
+  link-layer address. A neighbour is asked three times, a second apart, and
+  removed without an answer; an address not confirmed for 30 s is asked for
+  again five seconds after its next use. The table holds at most
+  `ndp::GC_THRESH3` = 1024 neighbours machine-wide; at the limit the namespace
+  that holds the most loses the one of least use. With 128 or more, idle ones
+  that are no default router leave after 60 s. `connect(2)` to an unknown
+  neighbour asks for it before it fails with `EHOSTUNREACH`, and so does a TCP
+  segment that is to be answered, whose retransmission is answered then.
+- `ndp::on_redirect(iface, src_ip, body)` takes a Redirect only from the
+  current first hop of its destination, to another router on the link or to the
+  destination itself, while the interface does not forward and
+  `net.ipv6.conf.<dev>.accept_redirects` is not 0. It is kept beside the FIB,
+  for at most 5120 destinations per namespace, until the destination's route
+  has another gateway or no packet has used it for 60 s.
+- Routes from Router Advertisements stand beside configured ones; a
+  configured route to the same prefix and interface replaces them until the
+  next advertisement. An interface keeps `route::MAX_LEARNED` = 16 default
+  routers and as many on-link prefixes, each until its lifetime ends; lifetime
+  0 removes it. Among routes that are as good, the one learned first is used
+  until its router does not answer three solicitations
+  (`route::neighbours_failed`); then it goes behind the others. The router
+  preference (RFC 4191) is reported and does not influence the choice. SLAAC
+  stops at `net.ipv6.conf.<dev>.max_addresses` addresses
+  (16), refreshes the lifetimes of those it has without changing their state
+  (RFC 4862 §5.5.3 e), and adds a temporary address only when none in the
+  prefix is still preferred. A new address is tentative until its duplicate
+  address detection ends (`addrs::dad_pass`, RFC 4862 §5.4): one probe within a
+  second, with a nonce (RFC 7527), and a second for an answer. Another node's
+  probe or advertisement for the address removes it. Expired routes and addresses leave within 30 s
+  (`ip6_rt_gc_interval`).
 - IPv6 address and route registries are keyed by immutable network-namespace
   ID internally. Source selection, local-address tests, route lookup,
   rtnetlink/proc snapshots, and final namespace teardown use the caller's

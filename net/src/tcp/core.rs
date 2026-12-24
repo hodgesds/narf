@@ -2896,7 +2896,7 @@ pub fn connect6_start_in(
     }
     let local_addr = crate::ipv6::addrs::pick_source_in(net_ns_id, &iface_name, &remote_addr)
         .ok_or(errno::EADDRNOTAVAIL as i32)?;
-    let mac = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &iface_name, &neighbor)
+    let mac = crate::ipv6_stack::neigh_resolve(net_ns_id, &iface_name, local_addr, neighbor)
         .ok_or(errno::EHOSTUNREACH as i32)?;
     let id = fresh_tcb_id();
     let (id, arc) = {
@@ -5960,7 +5960,8 @@ fn send_stateless_rst6(
     let Some(iface) = iface::lookup_in(net_ns_id, &iface_name) else {
         return;
     };
-    let Some(mac) = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &iface_name, &neighbor) else {
+    // An unknown neighbour is asked for; the peer's retransmission finds it.
+    let Some(mac) = crate::ipv6_stack::neigh_resolve(net_ns_id, &iface_name, dst, neighbor) else {
         return;
     };
     let frame = build_frame6(
@@ -6144,8 +6145,9 @@ fn accept_into_listen6(
 ) {
     if hdr.flags & FLAG_SYN == 0 {
         if hdr.flags & FLAG_ACK != 0 {
+            let net_ns_id = listen_arc.lock().net_ns_id;
             send_stateless_rst6(
-                listen_arc.lock().net_ns_id,
+                net_ns_id,
                 src,
                 dst,
                 hdr,
@@ -6170,7 +6172,8 @@ fn accept_into_listen6(
         crate::ipv6::route::NextHop::Gateway { iface, gateway } => (iface, gateway),
         crate::ipv6::route::NextHop::Unreachable => return,
     };
-    let Some(mac) = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &iface_name, &neighbor) else {
+    // An unknown neighbour is asked for; the peer's retransmission finds it.
+    let Some(mac) = crate::ipv6_stack::neigh_resolve(net_ns_id, &iface_name, dst, neighbor) else {
         return;
     };
     // Same per-listener SYN-RECEIVED bound as IPv4: drop past it.
