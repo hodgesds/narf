@@ -1749,7 +1749,8 @@ fn qbuf(
     };
     // For DMABUF, resolve the imported file's frames before taking the lock.
     let imported = if memory == V4L2_MEMORY_DMABUF {
-        let file = ctx.file(fd_val)?;
+        // `__prepare_dmabuf`: EINVAL for a descriptor that is not a dma-buf.
+        let file = ctx.file(fd_val).map_err(|_| FsError::InvalidData)?;
         let len = dev.lock().format.sizeimage() as usize;
         match file.mmap_frames(0, len.div_ceil(PAGE) * PAGE) {
             Ok(addrs) => Some(

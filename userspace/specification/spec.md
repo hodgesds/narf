@@ -253,7 +253,8 @@ EAGAIN (11), ENOTTY (25) and EFAULT
 See [sound §3.1](../../drivers/sound/specification/spec.md#31-linux-alsa-pcm-and-control-abi)
 for implemented requests and compatibility limits.
 
-Seccomp supports strict mode and classic-BPF filter chains, including TSYNC,
+Seccomp, through `seccomp(2)` (317 on x86_64, 277 on arm64) and `prctl(2)`,
+supports strict mode and classic-BPF filter chains, including TSYNC,
 `RET_ERRNO`, `RET_TRAP`, `RET_TRACE`, and `RET_USER_NOTIF`. A user-notify
 action without an attached listener returns `ENOSYS`; installing the filter
 with `SECCOMP_FILTER_FLAG_NEW_LISTENER` returns one listener fd for that filter
@@ -1151,6 +1152,8 @@ so a closed descriptor returns `EBADF` even for an unknown command; an unknown
 command on a live non-`O_PATH` descriptor returns `EINVAL`. An `O_PATH`
 description accepts only Linux's path-safe command whitelist; other commands
 return `EBADF`. `F_GETFL` reads status from the shared open-file description.
+An `ioctl(2)` whose argument names a descriptor returns `EBADF` when that one is
+not open, unless Linux gives another errno for the request.
 Ordinary single-fd resolution uses a lazily initialized RCU directory of
 direct-indexed descriptor slots, including for tables shared by `CLONE_FILES`.
 Each task has a separate, cache-line-isolated ownership binding to its table;
