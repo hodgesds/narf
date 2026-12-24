@@ -246,6 +246,7 @@ impl SocketFile {
         }
         let cookie = self.sock_cookie();
         let tx = self.loopback_rings().map(|(_, tx)| tx);
+        let tcb = if listener { None } else { self.kernel_tcb_id() };
         let psock = {
             let mut g = self.psock.psock.lock();
             if let Some(p) = g.as_ref().filter(|p| p.is_live()) {
@@ -254,23 +255,24 @@ impl SocketFile {
             let me: Weak<SocketFile> = Arc::downgrade(self);
             let me: Weak<dyn PsockSocket> = me;
             let p = Psock::new(me, cookie, listener);
+            // The receive and send paths know the psock before another
+            // update can find it here and link its programs (Linux holds the
+            // socket's lock from `sk_psock_init` to `sk_psock_start_verdict`).
+            if let Some(tx) = tx {
+                tx.psock.set_writer(&p);
+            }
+            if let Some(tcb) = tcb {
+                narf_net::tcp_bpf::attach(tcb, &p);
+            }
             *g = Some(Arc::clone(&p));
             self.psock.on.store(true, Ordering::Release);
             p
         };
-        if let Some(tx) = tx {
-            tx.psock.set_writer(&psock);
-        }
-        if !listener {
-            if let Some(tcb) = self.kernel_tcb_id() {
-                narf_net::tcp_bpf::attach(tcb, &psock);
-            }
-            // Linux adds the socket under its lock. A connection that ended
-            // before the psock was in place was not unhashed.
-            if !self.psock_tcp_state().0 {
-                skmsg::release(&psock);
-                return Err(EOPNOTSUPP);
-            }
+        // Linux adds the socket under its lock. A connection that ended before
+        // the psock was in place was not unhashed.
+        if !listener && !self.psock_tcp_state().0 {
+            skmsg::release(&psock);
+            return Err(EOPNOTSUPP);
         }
         Ok(psock)
     }
