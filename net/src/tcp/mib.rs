@@ -9,6 +9,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -55,6 +56,27 @@ pub enum Mib {
 /// Number of counters.
 pub const COUNT: usize = Mib::AbortOnTimeout as usize + 1;
 
+/// Their names in `/proc/net/netstat`, in the order of [`Mib`].
+const NAMES: [&str; COUNT] = [
+    "TCPTimeouts",
+    "TCPLossProbes",
+    "TCPLossProbeRecovery",
+    "TCPRenoRecovery",
+    "TCPSackRecovery",
+    "TCPLostRetransmit",
+    "TCPSpuriousRTOs",
+    "TCPFullUndo",
+    "TCPPartialUndo",
+    "TCPDSACKUndo",
+    "TCPLossUndo",
+    "TCPRenoFailures",
+    "TCPSackFailures",
+    "TCPLossFailures",
+    "TCPRenoRecoveryFail",
+    "TCPSackRecoveryFail",
+    "TCPAbortOnTimeout",
+];
+
 static TABLE: IrqSafeSpinLock<BTreeMap<u64, Box<[u64; COUNT]>>> =
     IrqSafeSpinLock::new(BTreeMap::new());
 
@@ -75,7 +97,52 @@ pub fn get(net_ns_id: u64, counter: Mib) -> u64 {
         .map_or(0, |set| set[counter as usize])
 }
 
+/// Every counter of namespace `net_ns_id` with its name.
+pub fn snapshot(net_ns_id: u64) -> Vec<(&'static str, u64)> {
+    let table = TABLE.lock();
+    let set = table.get(&net_ns_id);
+    NAMES
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (*name, set.map_or(0, |set| set[i])))
+        .collect()
+}
+
 /// The namespace is gone, and its counters with it.
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     TABLE.lock().remove(&net_ns_id);
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests {
+    use super::*;
+
+    /// A counter shows under its own name, in its own namespace.
+    fn counters_are_per_namespace_and_named() -> narf_kernel_test::TestResult {
+        // Not a namespace any test creates.
+        const NS: u64 = u64::MAX - 7;
+        let named = |name: &str| {
+            snapshot(NS)
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, value)| *value)
+        };
+        inc(NS, Mib::Timeouts);
+        inc(NS, Mib::AbortOnTimeout);
+        inc(NS, Mib::AbortOnTimeout);
+        inc(NS, Mib::SpuriousRtos);
+        let seen = [
+            named("TCPTimeouts"),
+            named("TCPAbortOnTimeout"),
+            named("TCPSpuriousRTOs"),
+            named("TCPLossUndo"),
+        ];
+        let other = get(NS - 1, Mib::Timeouts);
+        remove_namespace(NS);
+        narf_kernel_test::kt_assert_eq!(seen, [Some(1), Some(2), Some(1), Some(0)]);
+        narf_kernel_test::kt_assert_eq!(other, 0);
+        narf_kernel_test::kt_assert_eq!(get(NS, Mib::Timeouts), 0);
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/mib", counters_are_per_namespace_and_named);
 }

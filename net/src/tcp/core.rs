@@ -4670,8 +4670,8 @@ fn arm_rack_timer(t: &mut Tcb, now_cycles: u64, now_ns: u64) -> bool {
 
 /// The first segment RACK finds lost (RFC 8985 §6.2 step 2, Linux
 /// `tcp_rack_detect_loss`): not SACKed, sent before a segment that was
-/// delivered, and the reordering window is over. Its sequence number.
-fn next_lost(t: &Tcb, now_cycles: u64, now_ns: u64) -> Option<u32> {
+/// delivered, and the reordering window is over.
+fn next_lost(t: &Tcb, now_cycles: u64, now_ns: u64) -> Option<OutSeg> {
     if t.rtt.min_rtt_ns == 0 {
         return None;
     }
@@ -4684,7 +4684,7 @@ fn next_lost(t: &Tcb, now_cycles: u64, now_ns: u64) -> Option<u32> {
                 t.rtt.min_rtt_ns,
             ) && !t.scoreboard.covers(f.seq, f.end_seq())
         })
-        .map(|f| f.seq)
+        .copied()
 }
 
 /// `tcp_rack_reo_timeout`: the reordering window is over.
@@ -7541,17 +7541,21 @@ fn retransmit_lost(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         let seq = {
             let t = arc.lock();
             let now = narf_scheduler::narf_time::now_cycles();
-            let lost = next_lost(&t, now, narf_scheduler::narf_time::monotonic_ns());
-            // Three duplicate ACKs, or a partial one, condemn the head
-            // before its reordering window is over.
-            lost.or(
-                (first && !t.retx_queue.is_empty() && !t.scoreboard.is_sacked(t.snd_una))
-                    .then_some(t.snd_una),
-            )
+            match next_lost(&t, now, narf_scheduler::narf_time::monotonic_ns()) {
+                // `tcp_mark_skb_lost`: a retransmission that is lost too.
+                Some(seg) => Some((seg.seq, seg.retransmitted)),
+                // Three duplicate ACKs, or a partial one, condemn the head
+                // before its reordering window is over.
+                None => (first && !t.retx_queue.is_empty() && !t.scoreboard.is_sacked(t.snd_una))
+                    .then_some((t.snd_una, false)),
+            }
         };
-        let Some(seq) = seq else {
+        let Some((seq, lost_again)) = seq else {
             break;
         };
+        if lost_again {
+            super::mib::inc(arc.lock().net_ns_id, super::mib::Mib::LostRetransmit);
+        }
         if !resend_segment(arc, seq, false) {
             break;
         }

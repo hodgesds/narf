@@ -275,6 +275,9 @@ pub struct SnmpMib {
     pub tcp_in_errs: u64,
     pub tcp_out_rsts: u64,
     pub tcp_in_csum_errors: u64,
+    /// The `TcpExt` counters the stack keeps (`net::tcp::mib`), by their
+    /// name in `/proc/net/netstat`.
+    pub tcp_ext: Vec<(&'static str, u64)>,
 
     // UDP
     pub udp_in_datagrams: u64,
@@ -809,19 +812,175 @@ fn render_sockstat6(namespace: u64) -> Vec<u8> {
     s.into_bytes()
 }
 
+/// `snmp4_net_list` (`net/ipv4/proc.c`): the `TcpExt` columns in order.
+const TCP_EXT_NAMES: &[&str] = &[
+    "SyncookiesSent",
+    "SyncookiesRecv",
+    "SyncookiesFailed",
+    "EmbryonicRsts",
+    "PruneCalled",
+    "RcvPruned",
+    "OfoPruned",
+    "OutOfWindowIcmps",
+    "LockDroppedIcmps",
+    "ArpFilter",
+    "TW",
+    "TWRecycled",
+    "TWKilled",
+    "PAWSActive",
+    "PAWSEstab",
+    "BeyondWindow",
+    "TSEcrRejected",
+    "PAWSOldAck",
+    "PAWSTimewait",
+    "DelayedACKs",
+    "DelayedACKLocked",
+    "DelayedACKLost",
+    "ListenOverflows",
+    "ListenDrops",
+    "TCPHPHits",
+    "TCPPureAcks",
+    "TCPHPAcks",
+    "TCPRenoRecovery",
+    "TCPSackRecovery",
+    "TCPSACKReneging",
+    "TCPSACKReorder",
+    "TCPRenoReorder",
+    "TCPTSReorder",
+    "TCPFullUndo",
+    "TCPPartialUndo",
+    "TCPDSACKUndo",
+    "TCPLossUndo",
+    "TCPLostRetransmit",
+    "TCPRenoFailures",
+    "TCPSackFailures",
+    "TCPLossFailures",
+    "TCPFastRetrans",
+    "TCPSlowStartRetrans",
+    "TCPTimeouts",
+    "TCPLossProbes",
+    "TCPLossProbeRecovery",
+    "TCPRenoRecoveryFail",
+    "TCPSackRecoveryFail",
+    "TCPRcvCollapsed",
+    "TCPBacklogCoalesce",
+    "TCPDSACKOldSent",
+    "TCPDSACKOfoSent",
+    "TCPDSACKRecv",
+    "TCPDSACKOfoRecv",
+    "TCPAbortOnData",
+    "TCPAbortOnClose",
+    "TCPAbortOnMemory",
+    "TCPAbortOnTimeout",
+    "TCPAbortOnLinger",
+    "TCPAbortFailed",
+    "TCPMemoryPressures",
+    "TCPMemoryPressuresChrono",
+    "TCPSACKDiscard",
+    "TCPDSACKIgnoredOld",
+    "TCPDSACKIgnoredNoUndo",
+    "TCPSpuriousRTOs",
+    "TCPMD5NotFound",
+    "TCPMD5Unexpected",
+    "TCPMD5Failure",
+    "TCPSackShifted",
+    "TCPSackMerged",
+    "TCPSackShiftFallback",
+    "TCPBacklogDrop",
+    "PFMemallocDrop",
+    "TCPMinTTLDrop",
+    "TCPDeferAcceptDrop",
+    "IPReversePathFilter",
+    "TCPTimeWaitOverflow",
+    "TCPReqQFullDoCookies",
+    "TCPReqQFullDrop",
+    "TCPRetransFail",
+    "TCPRcvCoalesce",
+    "TCPOFOQueue",
+    "TCPOFODrop",
+    "TCPOFOMerge",
+    "TCPChallengeACK",
+    "TCPSYNChallenge",
+    "TCPFastOpenActive",
+    "TCPFastOpenActiveFail",
+    "TCPFastOpenPassive",
+    "TCPFastOpenPassiveFail",
+    "TCPFastOpenListenOverflow",
+    "TCPFastOpenCookieReqd",
+    "TCPFastOpenBlackhole",
+    "TCPSpuriousRtxHostQueues",
+    "BusyPollRxPackets",
+    "TCPAutoCorking",
+    "TCPFromZeroWindowAdv",
+    "TCPToZeroWindowAdv",
+    "TCPWantZeroWindowAdv",
+    "TCPSynRetrans",
+    "TCPOrigDataSent",
+    "TCPHystartTrainDetect",
+    "TCPHystartTrainCwnd",
+    "TCPHystartDelayDetect",
+    "TCPHystartDelayCwnd",
+    "TCPACKSkippedSynRecv",
+    "TCPACKSkippedPAWS",
+    "TCPACKSkippedSeq",
+    "TCPACKSkippedFinWait2",
+    "TCPACKSkippedTimeWait",
+    "TCPACKSkippedChallenge",
+    "TCPWinProbe",
+    "TCPKeepAlive",
+    "TCPMTUPFail",
+    "TCPMTUPSuccess",
+    "TCPDelivered",
+    "TCPDeliveredCE",
+    "TCPAckCompressed",
+    "TCPZeroWindowDrop",
+    "TCPRcvQDrop",
+    "TCPWqueueTooBig",
+    "TCPFastOpenPassiveAltKey",
+    "TcpTimeoutRehash",
+    "TcpDuplicateDataRehash",
+    "TCPDSACKRecvSegs",
+    "TCPDSACKIgnoredDubious",
+    "TCPMigrateReqSuccess",
+    "TCPMigrateReqFailure",
+    "TCPPLBRehash",
+    "TCPAORequired",
+    "TCPAOBad",
+    "TCPAOKeyNotFound",
+    "TCPAOGood",
+    "TCPAODroppedIcmps",
+    "TCPRcvCollapseSkipped",
+];
+
+/// The two `TcpExt` rows: every column of Linux, 0 for what NARF does not
+/// count.
+fn render_tcp_ext(counters: &[(&'static str, u64)]) -> String {
+    use core::fmt::Write as _;
+    let mut names = String::from("TcpExt:");
+    let mut values = String::from("TcpExt:");
+    for name in TCP_EXT_NAMES {
+        let value = counters
+            .iter()
+            .find(|(counter, _)| counter == name)
+            .map_or(0, |(_, value)| *value);
+        let _ = write!(names, " {name}");
+        let _ = write!(values, " {value}");
+    }
+    alloc::format!("{names}\n{values}\n")
+}
+
 fn render_netstat(namespace: u64) -> Vec<u8> {
     let m = snmp_snapshot(namespace);
     // Linux emits each MIB family as a header row followed by a value row.
     // Keep the two lists positionally identical: iproute2 and procps parse
     // them by zipping fields rather than by accepting ad-hoc key/value text.
     alloc::format!(
-        "TcpExt: SyncookiesSent SyncookiesRecv SyncookiesFailed EmbryonicRsts PruneCalled RcvPruned OfoPruned OutOfWindowIcmps LockDroppedIcmps TW TWRecycled TWKilled PAWSActive PAWSEstab DelayedACKs DelayedACKLocked DelayedACKLost ListenOverflows ListenDrops TCPTimeouts TCPRetransFail\n\
-TcpExt: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {} 0\n\
+        "{}\
 IpExt: InNoRoutes InTruncatedPkts InMcastPkts OutMcastPkts InBcastPkts OutBcastPkts InOctets OutOctets InNoECTPkts InECT1Pkts InECT0Pkts InCEPkts\n\
 IpExt: {} 0 0 0 0 0 0 0 0 0 0 0\n\
 MPTcpExt: MPCapableSYNRX MPCapableSYNTX MPCapableSYNACKRX MPCapableACKRX\n\
 MPTcpExt: 0 0 0 0\n",
-        m.tcp_attempt_fails,
+        render_tcp_ext(&m.tcp_ext),
         m.ip_out_no_routes,
     )
     .into_bytes()
@@ -1494,6 +1653,33 @@ fn smoke_sockstat_linux_shape_and_counts() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/net",
     smoke_sockstat_linux_shape_and_counts
+);
+
+/// A counter stands under its own column, and a failed connect is no
+/// `TCPTimeouts`.
+fn smoke_netstat_places_tcp_ext_counters() -> TestResult {
+    let rows = render_tcp_ext(&[("TCPLossProbes", 7), ("TCPSpuriousRTOs", 3)]);
+    let mut lines = rows.lines();
+    let (Some(names), Some(values)) = (lines.next(), lines.next()) else {
+        return TestResult::Fail("want a header and a value row");
+    };
+    let mut pairs = names.split(' ').zip(values.split(' ')).skip(1);
+    let wrong = pairs.any(|(name, value)| {
+        value
+            != match name {
+                "TCPLossProbes" => "7",
+                "TCPSpuriousRTOs" => "3",
+                _ => "0",
+            }
+    });
+    if wrong || names.split(' ').count() != TCP_EXT_NAMES.len() + 1 {
+        return TestResult::Fail("a TcpExt counter is under another column");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/net",
+    smoke_netstat_places_tcp_ext_counters
 );
 
 fn smoke_netstat_has_paired_linux_mib_rows() -> TestResult {

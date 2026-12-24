@@ -783,6 +783,7 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
         tcp_rto_min: 200,
         tcp_rto_max: 120_000,
         tcp_max_conn: -1i64 as u64, // unbounded
+        tcp_ext: narf_net::tcp::mib::snapshot(net_ns_id),
         ..Default::default()
     }
 }

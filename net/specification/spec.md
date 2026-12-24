@@ -2836,6 +2836,10 @@ new data, and an ACK of data that was never resent ends the recovery. That,
 an echoed timestamp from before the retransmission, or a D-SACK for every
 retransmission restores the window and `ssthresh` (`tcp_try_undo_*`).
 
+`tcp::mib` counts these events per network namespace under Linux's names;
+`/proc/net/netstat` shows all of Linux's `TcpExt` columns, 0 where NARF
+counts nothing.
+
 When the peer closes its window over data in flight, the retransmissions are
 its window probes: they back off, count as no timeout, and end the connection
 only after `2 * tcp_rto_max_ms` without any ACK. The separate zero-window
