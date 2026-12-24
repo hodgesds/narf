@@ -224,6 +224,16 @@ impl Needs {
         }
     }
 
+    /// Without what lies in the memory of the program, for when its address
+    /// space is not in place any more.
+    pub(super) fn without_user(self) -> Self {
+        Self {
+            user_frames: 0,
+            user_stack: 0,
+            ..self
+        }
+    }
+
     /// In one word, for an atomic that the interrupt reads.
     pub(super) fn pack(self) -> u64 {
         u64::from(self.kernel_frames)
@@ -314,6 +324,7 @@ impl PendingContext {
         let interrupted = staged.has_interrupted.then_some(&staged.interrupted);
         SampledContext {
             ip,
+            addr: 0,
             interrupted,
             user: interrupted
                 .filter(|state| state.user)
@@ -555,6 +566,9 @@ fn return_address(address: u64) -> u64 {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SampledContext<'a> {
     ip: u64,
+    /// `perf_sample_data::addr`: the address that the event is about, 0 for an
+    /// event without one.
+    addr: u64,
     /// The registers at the sample, of the kernel or of user mode.
     interrupted: Option<&'a InterruptedUserState>,
     /// The registers of the task's user mode (`perf_sample_data::regs_user`);
@@ -573,12 +587,23 @@ impl<'a> SampledContext<'a> {
     pub(super) fn kernel_at(ip: &'a u64) -> Self {
         Self {
             ip: *ip,
+            addr: 0,
             interrupted: None,
             user: None,
             kernel_frames: core::slice::from_ref(ip),
             user_frames: &[],
             user_stack: &[],
         }
+    }
+
+    /// The same for an event about `addr`.
+    pub(super) fn with_addr(self, addr: u64) -> Self {
+        Self { addr, ..self }
+    }
+
+    /// `perf_sample_data::addr`
+    pub(super) fn addr(&self) -> u64 {
+        self.addr
     }
 
     /// Whether the sample was taken in user mode (Linux `user_mode(regs)`).
@@ -850,6 +875,7 @@ mod tests {
         kernel.user = false;
         let in_kernel = SampledContext {
             ip: 1,
+            addr: 0,
             interrupted: Some(&kernel),
             user: Some(&user),
             kernel_frames: &[1, 2, 3],

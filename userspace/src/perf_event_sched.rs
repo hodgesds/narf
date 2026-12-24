@@ -417,23 +417,6 @@ pub(crate) fn group_needs_sched_in(
             .any(|(enabled, active)| enabled && !active)
 }
 
-/// Whether an event starts enabled at `perf_event_open`: the `disabled`
-/// bit alone decides, leader or sibling. The perf CLI opens a metric
-/// group with the leader `disabled=1` and every sibling `disabled=0`,
-/// then enables only the leader; a sibling is INACTIVE from open and
-/// goes on the PMU with its group (`group_sched_in`), it does not wait
-/// for an enable of its own. Treating a sibling as disabled until a
-/// group-flag enable left it never scheduled in system-wide runs —
-/// leaders rotated alone through the counters (~6 of 10 groups on a
-/// 6-counter PMU) while members such as instructions counted exactly
-/// zero. A non-slot sibling (software, tracepoint, or a sampling CPU
-/// event owning its counter from open) keeps the old leader-only rule:
-/// it has no group scheduling to wait behind, so enabling it at open
-/// would count before its leader is enabled.
-pub(crate) fn initially_enabled(disabled: bool, is_leader: bool, is_slot_event: bool) -> bool {
-    !disabled && (is_leader || is_slot_event)
-}
-
 /// Whether the mux hrtimer handler re-arms for another interval: the
 /// pass left a flexible group waiting (`rotations`), or a
 /// `perf_mux_hrtimer_restart` landed during the pass and set the rotate

@@ -65,6 +65,23 @@ extern "C" fn narf_cputime_sync_el0_return(frame: &TrapFrame) {
     unsafe { narf_scheduler::cputime::user_enter_irqs_off() }
 }
 
+/// `perf_sw_event` with the registers of `frame` and the address `addr`: run
+/// `note`, which notes a software event, so that a sample of it has both.
+fn note_fault_event(frame: &TrapFrame, addr: u64, note: impl FnOnce()) {
+    if !narf_lib::perf::enabled() {
+        return note();
+    }
+    let state = interrupted_state(frame);
+    narf_interrupts::with_interrupted_state(frame.elr, Some(&state), || {
+        narf_lib::perf::with_event_address(addr, note);
+    });
+}
+
+/// Count a page fault of the running task that was healed without I/O.
+fn account_minor_fault() {
+    narf_lib::kstat::account_fault(narf_userspace::handlers::current_task_id(), false);
+}
+
 fn interrupted_state(frame: &TrapFrame) -> narf_interrupts::InterruptedUserState {
     let user = frame.spsr & 0xF == 0;
     // The kernel's own SP is not in the frame: it was where the frame ends.
@@ -513,16 +530,18 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // x86's #PF-entry bump), and any task-bound page-faults event
         // tracking the task is attributed through the hook. MIN/MAJ are
         // counted at the resolution site, once the fault is known healed.
-        narf_lib::perf::note_sw_event(
-            narf_userspace::handlers::current_task_id(),
-            narf_lib::perf::SW_PAGE_FAULTS,
-        );
         // SAFETY: FAR_EL1 read at EL1 is always defined.
         let far = unsafe { sysreg::read_far_el1() };
+        note_fault_event(frame, far, || {
+            narf_lib::perf::note_sw_event(
+                narf_userspace::handlers::current_task_id(),
+                narf_lib::perf::SW_PAGE_FAULTS,
+            );
+        });
         // Demand paging / stack grow / COW split for the EL0 fault. On
         // success we `eret` back to the faulting user instruction — or, for an
         // instruction abort, to the instruction that could not be fetched.
-        match try_heal_user_abort(esr, far, true) {
+        match try_heal_user_abort(frame, esr, far, true) {
             HealOutcome::Healed => return,
             HealOutcome::Refused => {
                 let mut ctx = Aarch64TrapContext::from_svc(frame);
@@ -564,10 +583,12 @@ fn dispatch_sync(frame: &mut TrapFrame) {
             // or SP misalignment) is a real fault for the task whether or
             // not a signal handler is installed: count it before delivery.
             if vector == 17 {
-                narf_lib::perf::note_sw_event(
-                    narf_userspace::handlers::current_task_id(),
-                    narf_lib::perf::SW_ALIGNMENT_FAULTS,
-                );
+                note_fault_event(frame, addr, || {
+                    narf_lib::perf::note_sw_event(
+                        narf_userspace::handlers::current_task_id(),
+                        narf_lib::perf::SW_ALIGNMENT_FAULTS,
+                    );
+                });
             }
             if let Some(hook) = narf_userspace::sync_signal_hook() {
                 let info = narf_userspace::SyncFaultInfo {
@@ -597,10 +618,12 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // not-yet-backed page): count it like the EL0 case. A kernel-half
         // abort is a kernel bug, not a task's fault.
         if in_user_half(far) {
-            narf_lib::perf::note_sw_event(
-                narf_userspace::handlers::current_task_id(),
-                narf_lib::perf::SW_PAGE_FAULTS,
-            );
+            note_fault_event(frame, far, || {
+                narf_lib::perf::note_sw_event(
+                    narf_userspace::handlers::current_task_id(),
+                    narf_lib::perf::SW_PAGE_FAULTS,
+                );
+            });
         }
 
         // HEAL FIRST. A guarded kernel↔user copy (`uaccess::copy_user_guarded`)
@@ -619,7 +642,7 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // A Bus outcome is not healed: the guarded copy's fixup below turns
         // it into -EFAULT, as Linux's copy_*_user does over a SIGBUS page.
         let healed =
-            in_user_half(far) && try_heal_user_abort(esr, far, false) == HealOutcome::Healed;
+            in_user_half(far) && try_heal_user_abort(frame, esr, far, false) == HealOutcome::Healed;
         if let Some(s) = suspended {
             narf_arch::aarch64::uaccess::resume_guarded_copy(s);
         }
@@ -686,8 +709,9 @@ fn in_user_half(a: u64) -> bool {
 /// take the COW arm — matching Linux, which sets `vm_flags = VM_EXEC` without
 /// `FAULT_FLAG_WRITE` for `ESR_ELx_EC_IABT_LOW`.
 ///
-/// `from_el0`: the abort was taken from user mode.
-fn try_heal_user_abort(esr: u64, far: u64, from_el0: bool) -> HealOutcome {
+/// `from_el0`: the abort was taken from user mode. `frame`: what it interrupted,
+/// for the software events of a fault.
+fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) -> HealOutcome {
     // ISS field for a Data Abort (Arm ARM DDI0487 D5.4):
     //   bit  6  (WnR)  : 0 = read, 1 = write
     //   bits [5:0] DFSC: fault status code. Top 4 bits 0b0011 indicate a
@@ -710,7 +734,7 @@ fn try_heal_user_abort(esr: u64, far: u64, from_el0: bool) -> HealOutcome {
     if is_translation_fault {
         if narf_userspace::handlers::handle_numa_hint_fault(far) {
             // A NUMA hinting fault heals without I/O: a minor fault.
-            narf_lib::kstat::account_fault(narf_userspace::handlers::current_task_id(), false);
+            note_fault_event(frame, far, account_minor_fault);
             return HealOutcome::Healed;
         }
         if let Some(as_arc) = narf_userspace::active_user_as() {
@@ -744,10 +768,7 @@ fn try_heal_user_abort(esr: u64, far: u64, from_el0: bool) -> HealOutcome {
                 }
                 if grown.is_ok() {
                     // Stack growth heals without I/O: a minor fault.
-                    narf_lib::kstat::account_fault(
-                        narf_userspace::handlers::current_task_id(),
-                        false,
-                    );
+                    note_fault_event(frame, far, account_minor_fault);
                     return HealOutcome::Healed;
                 }
             }
@@ -767,10 +788,7 @@ fn try_heal_user_abort(esr: u64, far: u64, from_el0: bool) -> HealOutcome {
                 let remap_ok = unsafe { as_arc.remap_page(v) }.is_ok();
                 if remap_ok {
                     // A COW split heals without I/O: a minor fault.
-                    narf_lib::kstat::account_fault(
-                        narf_userspace::handlers::current_task_id(),
-                        false,
-                    );
+                    note_fault_event(frame, far, account_minor_fault);
                     if from_el0 {
                         drop(as_arc);
                         crate::bare::reclaim_wait::throttle_over_high();

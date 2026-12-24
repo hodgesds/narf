@@ -13,6 +13,10 @@
 //! scheduler's per-task state when it leaves a stop
 //! ([`narf_scheduler::stackful::with_current_user_debug`]), which arms them on
 //! the CPU that runs it.
+//!
+//! A thread shares the four registers with the perf events that watch it or its
+//! CPU (`perf_breakpoint.rs`): a breakpoint that finds none left is `ENOSPC`, as
+//! `reserve_bp_slot` has it.
 
 use super::*;
 use narf_arch::x86_64::debugreg::{DR6_RESERVED, DR_STEP, DR_TRAP_BITS};
@@ -129,6 +133,12 @@ fn encode(n: usize, len: u32, ty: u32) -> u64 {
 }
 
 impl Thread {
+    /// How many registers it has spoken for. A disabled breakpoint keeps its
+    /// own.
+    fn count(&self) -> usize {
+        self.bps.iter().flatten().count()
+    }
+
     /// `ptrace_get_dr7`: the DR7 of the breakpoints that are enabled, which
     /// is what the CPU runs the thread with.
     fn dr7(&self) -> u64 {
@@ -154,8 +164,11 @@ impl Thread {
     }
 
     /// `ptrace_set_breakpoint_addr`: a new breakpoint is a disabled one-byte
-    /// write breakpoint.
-    fn set_addr(&mut self, n: usize, addr: u64) -> Result<(), i64> {
+    /// write breakpoint. The thread can have `room` breakpoints in all.
+    fn set_addr(&mut self, n: usize, addr: u64, room: usize) -> Result<(), i64> {
+        if self.bps[n].is_none() && self.count() >= room {
+            return Err(ENOSPC);
+        }
         let bp = self.bps[n].unwrap_or(Bp {
             addr,
             len: LEN_1,
@@ -169,8 +182,9 @@ impl Thread {
 
     /// `ptrace_write_dr7`: each breakpoint gets the length, type and enable
     /// of its bits. A breakpoint a disabled slot has not is not made; one
-    /// that does not check out undoes the write.
-    fn write_dr7(&mut self, data: u64) -> Result<(), i64> {
+    /// that does not check out undoes the write, and so does one more than the
+    /// `room` breakpoints that the thread can have.
+    fn write_dr7(&mut self, data: u64, room: usize) -> Result<(), i64> {
         let data = data & !DR_CONTROL_RESERVED;
         let old = self.dr7();
         let mut pass = |dr7: u64| -> Result<(), i64> {
@@ -178,6 +192,7 @@ impl Thread {
                 let (len, ty, enabled) = decode(dr7, n);
                 let addr = match self.bps[n] {
                     None if !enabled => continue,
+                    None if self.count() >= room => return Err(ENOSPC),
                     None => 0,
                     Some(bp) => bp.addr,
                 };
@@ -213,12 +228,15 @@ pub(super) fn peek(tid: u64, n: u64, dr6: u64) -> u64 {
 /// `ptrace_set_debugreg` of DR0..DR3 or DR7 of thread `tid`: EIO for the
 /// others (DR6 is the stop's).
 pub(super) fn poke(tid: u64, n: u64, val: u64) -> Result<(), i64> {
+    let room = crate::perf_event::room_for_ptrace_breakpoints(tid);
     let mut threads = THREADS.lock();
     let mut thread = threads.get(&tid).copied().unwrap_or_default();
     // A DR7 write that fails keeps what its undo leaves, as Linux's does.
     let rc = match n {
-        0..=3 => thread.set_addr(n as usize, val),
-        7 => thread.write_dr7(val).map(|()| thread.ptrace_dr7 = val),
+        0..=3 => thread.set_addr(n as usize, val, room),
+        7 => thread
+            .write_dr7(val, room)
+            .map(|()| thread.ptrace_dr7 = val),
         _ => return Err(EIO),
     };
     threads.insert(tid, thread);
@@ -255,6 +273,15 @@ pub(crate) fn flush_current(tid: u64) {
         d.set_breakpoints([0; 4], 0);
         d.set_virtual_dr6(0);
     });
+}
+
+/// How many breakpoints each thread that has any has.
+pub(crate) fn breakpoints() -> BTreeMap<u64, usize> {
+    let threads = THREADS.lock();
+    (threads.iter())
+        .map(|(&tid, thread)| (tid, thread.count()))
+        .filter(|&(_, count)| count != 0)
+        .collect()
 }
 
 /// Thread `tid` is gone.
@@ -314,31 +341,46 @@ pub(crate) fn user_trap(dr6: u64, dr7: u64) -> UserTrap {
 }
 
 /// The #DB the running thread took in user mode, first thing: DR6 read and
-/// reset, the thread's virtual DR6 and block stepping updated, RF set for an
-/// instruction breakpoint. Returns the `si_code` of the SIGTRAP to raise, or
-/// None when there is none.
+/// reset, the perf events' breakpoints among its reasons counted, the thread's
+/// virtual DR6 and block stepping updated, RF set for an instruction breakpoint.
+/// Returns the `si_code` of the SIGTRAP to raise, or None when there is none.
 pub(crate) fn user_trap_now(ctx: &mut dyn TrapContext) -> Option<i32> {
+    use narf_arch::x86_64::debugreg;
     // SAFETY: CPL0, in the #DB handler of a user-mode trap, interrupts masked
     // by its gate.
-    let dr6 = unsafe { narf_arch::x86_64::debugreg::read_reset_dr6() };
+    let dr6 = unsafe { debugreg::read_reset_dr6() };
     // SAFETY: as above.
-    unsafe { narf_arch::x86_64::debugreg::user_trap_cleared_btf() };
-    let trap = user_trap(dr6, narf_arch::x86_64::debugreg::armed());
+    unsafe { debugreg::user_trap_cleared_btf() };
+    let (perf, bits) = debugreg::perf_hits(dr6);
+    let own = dr6 & !bits;
+    let trap = if own == 0 && bits != 0 {
+        // Nothing but perf events' breakpoints: no signal, and not an icebp.
+        UserTrap {
+            virtual_dr6: 0,
+            code: None,
+            resume: false,
+        }
+    } else {
+        user_trap(own, debugreg::task_dr7())
+    };
+    if perf != 0 || trap.resume {
+        const RF: u64 = 1 << 16;
+        let mut state = crate::user_task::UserState::default();
+        // SAFETY: `state` is a whole UserState, which the call writes from the
+        // running thread's own frame.
+        unsafe { ctx.save_user_state(&mut state as *mut _ as *mut u8) };
+        let step = dr6 & DR_STEP != 0;
+        let resume = perf != 0 && crate::perf_event::on_user_breakpoints(perf, step, &state);
+        if resume || trap.resume {
+            state.rflags |= RF;
+            // SAFETY: as above, back into the same frame.
+            let _ = unsafe { ctx.load_user_state(&state as *const _ as *const u8) };
+        }
+    }
     let _ = narf_scheduler::stackful::with_current_user_debug(|d| {
         d.set_virtual_dr6(trap.virtual_dr6);
         d.set_blockstep(false);
     });
-    if trap.resume {
-        const RF: u64 = 1 << 16;
-        let mut state = crate::user_task::UserState::default();
-        // SAFETY: `state` is a whole UserState, which both calls read or
-        // write; the frame is the running thread's own.
-        unsafe {
-            ctx.save_user_state(&mut state as *mut _ as *mut u8);
-            state.rflags |= RF;
-            let _ = ctx.load_user_state(&state as *const _ as *const u8);
-        }
-    }
     trap.code
 }
 

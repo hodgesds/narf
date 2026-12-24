@@ -16269,7 +16269,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // Threads are not waitpid-reapable, but perf inheritance still observes
     // them as tasks in the parent's process.
     let parent_visible_pid = task_to_pid_raw(parent_pid).unwrap_or(parent_pid);
-    crate::perf_event::on_fork(
+    crate::perf_event::on_clone(
         parent_visible_pid,
         if share_thread {
             parent_visible_pid
@@ -16278,6 +16278,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         },
         parent_pid,
         child_tid.raw(),
+        flags & CLONE_CLEAR_SIGHAND != 0,
     );
 
     // Return: parent sees child TID (== visible-pid for !THREAD,
