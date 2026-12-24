@@ -20,7 +20,7 @@ use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
-use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
@@ -59,9 +59,21 @@ const ACTIVE_CT6: u16 = 1 << 14;
 const ACTIVE_IPV4: u16 = (1 << HookPoint::NUM) - 1;
 const ACTIVE_IPV6: u16 = ACTIVE_IPV4 << HookPoint::NUM;
 
-/// Some namespace has had chains for IPv6 packets. Until then they need not
-/// ask for their namespace's ruleset.
-static IPV6_CHAINS: AtomicBool = AtomicBool::new(false);
+/// How many namespaces have chains that IPv4 packets meet. Without any, a
+/// packet need not ask for the ruleset of its own.
+static IPV4_FILTERS: AtomicUsize = AtomicUsize::new(0);
+/// The same for IPv6 packets.
+static IPV6_FILTERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether any namespace has chains that packets of family `nfproto` meet.
+fn any_filters(nfproto: u8) -> bool {
+    let filters = if nfproto == NFPROTO_IPV6 {
+        &IPV6_FILTERS
+    } else {
+        &IPV4_FILTERS
+    };
+    filters.load(Ordering::Acquire) != 0
+}
 
 /// The bit in [`Filter::active`] for the connections of `nfproto`.
 fn conntrack_bit(nfproto: u8) -> u16 {
@@ -195,9 +207,6 @@ impl Ruleset {
                 let priority = chain.base.map_or(0, |base| base.priority);
                 (priority, Reverse(chain.registered))
             });
-        }
-        if active & ACTIVE_IPV6 != 0 {
-            IPV6_CHAINS.store(true, Ordering::Release);
         }
         let tables = self.tables.clone();
         (Arc::new(Live { tables, order }), active)
@@ -516,6 +525,18 @@ impl Filter {
         }
     }
 
+    /// Set what the ruleset needs of each packet, with `inner` locked.
+    fn set_active(&self, active: u16) {
+        let old = self.active.swap(active, Ordering::AcqRel);
+        for (mask, filters) in [(ACTIVE_IPV4, &IPV4_FILTERS), (ACTIVE_IPV6, &IPV6_FILTERS)] {
+            match (old & mask != 0, active & mask != 0) {
+                (false, true) => filters.fetch_add(1, Ordering::AcqRel),
+                (true, false) => filters.fetch_sub(1, Ordering::AcqRel),
+                _ => 0,
+            };
+        }
+    }
+
     /// Whether a base chain runs at `hook` for packets of family `nfproto`.
     fn runs_at(&self, nfproto: u8, hook: HookPoint) -> bool {
         self.active.load(Ordering::Acquire) & (1 << slot(nfproto, hook)) != 0
@@ -542,7 +563,7 @@ impl Filter {
         ruleset.generation = next_generation(ruleset.generation);
         let (live, active) = ruleset.index();
         let old = core::mem::replace(&mut current.live, live);
-        self.active.store(active, Ordering::Release);
+        self.set_active(active);
         drop(current);
         retire(old);
     }
@@ -604,7 +625,7 @@ impl Filter {
             if current.ruleset.generation != base {
                 return false;
             }
-            self.active.store(active, Ordering::Release);
+            self.set_active(active);
             core::mem::replace(&mut *current, new)
         };
         // Freed outside the lock.
@@ -617,7 +638,7 @@ impl Filter {
     pub(super) fn clear(&self) {
         let old = {
             let mut current = self.inner.lock();
-            self.active.store(0, Ordering::Release);
+            self.set_active(0);
             core::mem::replace(&mut *current, Current::new())
         };
         drop(old.ruleset);
@@ -627,6 +648,12 @@ impl Filter {
     /// Reset to empty. Test-only.
     #[doc(hidden)]
     pub fn __reset_for_test(&self) {
+        self.clear();
+    }
+}
+
+impl Drop for Filter {
+    fn drop(&mut self) {
         self.clear();
     }
 }
@@ -676,6 +703,9 @@ pub fn nf_table_set_policy_in(net_ns_id: u64, table: &str, chain: &str, v: Verdi
 
 fn filter_for(hook: HookPoint, ctx: &mut PktCtx<'_>) -> Verdict {
     let ipv6 = ctx.l3_proto == L3Proto::Ipv6;
+    if !any_filters(if ipv6 { NFPROTO_IPV6 } else { NFPROTO_IPV4 }) {
+        return Verdict::Accept;
+    }
     if ctx.net_ns_id == 0 {
         return if ipv6 {
             filter_ipv6(filter(), conntrack::ct6(), hook, ctx)
@@ -693,7 +723,7 @@ fn filter_for(hook: HookPoint, ctx: &mut PktCtx<'_>) -> Verdict {
 /// What the ruleset of namespace `net_ns_id` needs of IPv6 packets: whether
 /// they meet any chain there, and whether their connections are tracked.
 fn ipv6_needs(net_ns_id: u64) -> (bool, bool) {
-    if !IPV6_CHAINS.load(Ordering::Acquire) {
+    if !any_filters(NFPROTO_IPV6) {
         return (false, false);
     }
     let needs = |filter: &Filter| {
@@ -706,11 +736,6 @@ fn ipv6_needs(net_ns_id: u64) -> (bool, bool) {
     super::namespace::lookup(net_ns_id).map_or((false, false), |ns| needs(&ns.filter))
 }
 
-/// Whether some namespace may have chains for IPv6 packets.
-pub(crate) fn has_ipv6_chains() -> bool {
-    IPV6_CHAINS.load(Ordering::Acquire)
-}
-
 /// Whether IPv6 packets meet a chain in namespace `net_ns_id`. Their
 /// connections are tracked for the chains only.
 pub(crate) fn meets_ipv6(net_ns_id: u64) -> bool {
@@ -719,6 +744,9 @@ pub(crate) fn meets_ipv6(net_ns_id: u64) -> bool {
 
 /// Whether IPv4 packets meet a chain in namespace `net_ns_id`.
 pub(crate) fn meets_ipv4(net_ns_id: u64) -> bool {
+    if !any_filters(NFPROTO_IPV4) {
+        return false;
+    }
     let meets = |filter: &Filter| filter.active.load(Ordering::Acquire) & ACTIVE_IPV4 != 0;
     if net_ns_id == 0 {
         return meets(filter());
@@ -799,9 +827,9 @@ fn filter_with(
                     offset: l4,
                     later_fragment: ipv4_is_later_fragment(packet),
                 }),
-                iif: crate::iface::ifindex_of(ctx.iface_in).unwrap_or(0),
+                iif: crate::iface::ifindex_of_in(ctx.net_ns_id, ctx.iface_in).unwrap_or(0),
                 iifname: ctx.iface_in,
-                oif: crate::iface::ifindex_of(ctx.iface_out).unwrap_or(0),
+                oif: crate::iface::ifindex_of_in(ctx.net_ns_id, ctx.iface_out).unwrap_or(0),
                 oifname: ctx.iface_out,
                 ct_state: ct_state_bit(ct_state),
             },
@@ -849,9 +877,9 @@ fn filter_ipv6(
                 data,
                 nfproto: NFPROTO_IPV6,
                 transport,
-                iif: crate::iface::ifindex_of(ctx.iface_in).unwrap_or(0),
+                iif: crate::iface::ifindex_of_in(ctx.net_ns_id, ctx.iface_in).unwrap_or(0),
                 iifname: ctx.iface_in,
-                oif: crate::iface::ifindex_of(ctx.iface_out).unwrap_or(0),
+                oif: crate::iface::ifindex_of_in(ctx.net_ns_id, ctx.iface_out).unwrap_or(0),
                 oifname: ctx.iface_out,
                 ct_state,
             },
