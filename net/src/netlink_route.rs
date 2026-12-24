@@ -1052,16 +1052,18 @@ fn enumerate() -> (Vec<LinkInfo>, Vec<AddrInfo>) {
     enumerate_in(0)
 }
 
-/// Interface `iface`'s IPv4 addresses in list order, `lo`'s built-in
-/// 127.0.0.1/8 first — the `in_dev->ifa_list` the address handlers walk.
+/// The IPv4 address list used by both RTM_GETADDR and address changes.
+/// The initial loopback defaults to 127.0.0.1/8 before registration.
+/// Once registered, respect a primary changed or cleared by devinet_ioctl.
 fn ipv4_addrs_of(iface: &str) -> Vec<([u8; 4], u8)> {
-    let mut addrs: Vec<([u8; 4], u8)> = Vec::new();
+    let mut addrs: Vec<_> = crate::iface::get_addrs(iface)
+        .into_iter()
+        .map(|(addr, prefix)| (addr.0, prefix))
+        .collect();
     if iface == "lo" {
-        addrs.push(([127, 0, 0, 1], 8));
-    }
-    for (addr, prefix_len) in crate::iface::get_addrs(iface) {
-        if !addrs.contains(&(addr.0, prefix_len)) {
-            addrs.push((addr.0, prefix_len));
+        let primary = crate::iface::lookup(iface).map_or([127, 0, 0, 1], |lo| lo.ipv4);
+        if primary != [0; 4] && !addrs.iter().any(|(addr, _)| *addr == primary) {
+            addrs.insert(0, (primary, 8));
         }
     }
     addrs
@@ -1114,7 +1116,7 @@ fn enumerate_in(net_ns_id: u64) -> (Vec<LinkInfo>, Vec<AddrInfo>) {
 }
 
 /// The initial namespace's `lo`: ifindex 1, IFF_UP|IFF_LOOPBACK|IFF_RUNNING,
-/// ARPHRD_LOOPBACK, MTU 65536, address 127.0.0.1/8.
+/// ARPHRD_LOOPBACK, MTU 65536, initially 127.0.0.1/8.
 fn push_initial_loopback(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut Vec<AddrInfo>) {
     links.push(LinkInfo {
         ifindex: 1,
@@ -1133,12 +1135,14 @@ fn push_initial_loopback(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut 
         kind: None,
         qdisc: "noqueue",
     });
-    addrs.push(AddrInfo {
-        ifindex: 1,
-        prefix_len: 8,
-        addr: [127, 0, 0, 1],
-        label: alloc::string::String::from("lo"),
-    });
+    for (addr, prefix_len) in ipv4_addrs_of("lo") {
+        addrs.push(AddrInfo {
+            ifindex: 1,
+            prefix_len,
+            addr,
+            label: alloc::string::String::from("lo"),
+        });
+    }
 }
 
 /// Every device of `net_ns_id` except its `lo`, in registration order.

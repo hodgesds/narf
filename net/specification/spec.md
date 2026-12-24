@@ -1010,6 +1010,7 @@ pub fn set_link(admin: &AdminHandle, up: bool) -> Result<(), AdminError>;
 pub fn set_mtu (admin: &AdminHandle, mtu: u32) -> Result<(), AdminError>;
 pub fn set_mac (admin: &AdminHandle, mac: [u8; 6]) -> Result<(), AdminError>;
 pub fn add_ipv4(admin: &AdminHandle, addr: [u8; 4], prefix: u8) -> Result<(), AdminError>;
+pub fn set_primary_ipv4(admin: &AdminHandle, addr: [u8; 4], prefix: u8) -> Result<(), AdminError>;
 pub fn del_ipv4(admin: &AdminHandle, addr: [u8; 4], prefix: u8) -> Result<(), AdminError>;
 pub fn add_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8, config: Ifa6Config) -> Result<(), AdminError>;
 pub fn del_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8) -> Result<(), AdminError>;
@@ -1025,6 +1026,12 @@ pub fn stats   (iface: &Cap<NetIface, Read>) -> IfaceStats;
 Admin is deliberately separate from Rx/Tx: a stack daemon needs Rx+Tx but
 usually not Admin. `AdminHandle` binds the revocable authority to exactly one
 interface; every operation checks current cap validity before mutation.
+
+`set_primary_ipv4` replaces the transmit address and prefix under RTNL.
+It preserves secondary bindings and the primary's prefix-route policy,
+updates the connected routes for the affected prefixes, and leaves the
+gateway unchanged. A non-initial namespace stores its own loopback primary
+through `LoopbackChange::SetPrimaryIpv4`.
 
 The legacy Linux-compatibility registry retains the `register_netdevice`
 metadata that sysfs and rtnetlink expose: name/address assignment types,

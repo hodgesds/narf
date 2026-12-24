@@ -4402,20 +4402,31 @@ requested, as `ip6_datagram_recv_ctl` does — what NetworkManager's ndisc
 
 Internet sockets implement the legacy network-device ioctl ABI for
 `SIOCGIFNAME`, `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFMTU`,
-`SIOCGIFHWADDR`, and `SIOCGIFINDEX`. `SIOCGIFNAME` consumes `ifr_ifindex` and
+`SIOCGIFHWADDR`, `SIOCGIFINDEX`, and `SIOCGIFTXQLEN`. The latter reports the
+device transmit queue length in `ifr_qlen`. `SIOCGIFNAME` consumes `ifr_ifindex` and
 writes the matching NUL-terminated interface name; an absent or nonpositive
 index is `ENODEV`. The other getters consume the interface name. Each consumes
 and returns the native
 64-bit 40-byte `struct ifreq`, resolves the interface in the socket's network
 namespace, returns `ENODEV` for an unknown name and `EFAULT` for an invalid
 ifreq pointer, and reports the same registry fields used by rtnetlink.
-`SIOCSIFFLAGS`, `SIOCSIFMTU`, and `SIOCSIFHWADDR` invoke the same typed
+`SIOCSIFFLAGS`, `SIOCSIFADDR`, `SIOCSIFNETMASK`, `SIOCSIFMTU`, and
+`SIOCSIFHWADDR` invoke the same typed
 interface-control operations as rtnetlink. As in Linux `dev_ioctl`, they
 require `ns_capable(net->user_ns, CAP_NET_ADMIN)` for the caller, checked
 before the device lookup (a refused caller gets `EPERM` even for an unknown
 name); a live, namespace-and-interface-matched delegated `AdminHandle` also
 authorizes its one device. Invalid MTU, hardware type, or address values
 return `EINVAL`.
+
+The IPv4 setters take an `AF_INET` sockaddr with the address or contiguous
+netmask in network byte order. `SIOCSIFADDR` assigns the Linux classful
+prefix to a new address, preserves the prefix on a repeated address, and
+removes the primary on `0.0.0.0`. `SIOCSIFNETMASK` changes its prefix and
+connected route. Both getters report the configured binding. Reading either
+field or setting the mask without an address returns `EADDRNOTAVAIL`.
+A wrong sockaddr family, multicast address, or noncontiguous mask returns
+`EINVAL` without changing the binding.
 
 Device-backed MTU/MAC changes invoke the driver's `iface::DeviceControl`
 callback before publishing new metadata. A busy hardware transaction returns

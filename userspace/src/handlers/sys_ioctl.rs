@@ -2997,6 +2997,10 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         Err(narf_filesystem::FsError::NotATty) => ctx.set_return(errno_ret(ENOTTY)),
         Err(narf_filesystem::FsError::Protocol) => ctx.set_return(errno_ret(71)),
         Err(narf_filesystem::FsError::Overflow) => ctx.set_return(errno_ret(75)),
+        // devinet_ioctl: no primary address to read or apply a mask to.
+        Err(narf_filesystem::FsError::NoData) if matches!(cmd, 0x8915 | 0x891b | 0x891c) => {
+            ctx.set_return(errno_ret(crate::errno::EADDRNOTAVAIL));
+        }
         Err(narf_filesystem::FsError::NoData) => ctx.set_return(errno_ret(61)),
         Err(narf_filesystem::FsError::HostUnreachable) => ctx.set_return(errno_ret(113)),
         Err(narf_filesystem::FsError::IsADirectory) => ctx.set_return(errno_ret(21)),
@@ -3035,12 +3039,15 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                     | 0x8913
                     | 0x8914
                     | 0x8915
+                    | 0x8916
                     | 0x891b
+                    | 0x891c
                     | 0x8921
                     | 0x8922
                     | 0x8924
                     | 0x8927
                     | 0x8933
+                    | 0x8942
                     | 0x8946
             ) =>
         {
@@ -3058,12 +3065,15 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                     | 0x8913
                     | 0x8914
                     | 0x8915
+                    | 0x8916
                     | 0x891b
+                    | 0x891c
                     | 0x8921
                     | 0x8922
                     | 0x8924
                     | 0x8927
                     | 0x8933
+                    | 0x8942
             ) =>
         {
             ctx.set_return(errno_ret(EFAULT));
