@@ -4530,6 +4530,11 @@ reference. Each open keeps it through namespace changes and target exit.
 Renderers receive the selected network table ID, including zero for the
 initial namespace. Reads at offset zero refresh the table. Short reads
 at subsequent offsets continue the same snapshot.
+A `net.*` sysctl with a value for each network namespace is bound the same way
+when a lookup finds it. `ProcFile::owners` names its owner, and
+`FileOps::grants_owner_mode` gives open(2) and access(2) by a task that
+administers the namespace the owner's mode bits (`net_ctl_permissions`).
+`ProcFile::write_at` tells a file at which offset it is written.
 The raw IPv4 and IPv6 tables enumerate raw IP sockets with their creator UID,
 inode and IP protocol in the local port column. The multicast tables show
 interface indices, group addresses and device membership counts for the
