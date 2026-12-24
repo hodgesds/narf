@@ -567,6 +567,8 @@ pub fn capture() {
 // (after `watchdog-bcm2835`), Device drops `watchdog-bridge`.
 // DELTA (2026-12-22, pvpanic): Subsys gains `pvpanic` (after `tpm`),
 // Device gains `pvpanic-acpi` (before `intel-pmc-core`).
+// DELTA (2026-12-24, sleep states): PostCore gains `sleep-state-gates`
+// (after `cpu-idle`).
 //
 // The recording is reality, not an ideal: `itco_wdt`,
 // `usb-r8152`, `usb-ax88179` and `usb-lan95xx` each register twice at
@@ -594,8 +596,13 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "ntp-second-timer",
         "dmi-scan",
     ], // core: 4
-    &["cpu-idle", "syscore-ops", "thermal-registry"], // postcore: 3
-    &["mce"],                                         // arch: 1
+    &[
+        "cpu-idle",
+        "sleep-state-gates",
+        "syscore-ops",
+        "thermal-registry",
+    ], // postcore: 4
+    &["mce"], // arch: 1
     &[
         "modules-abi",
         "modules-initramfs-autoload",

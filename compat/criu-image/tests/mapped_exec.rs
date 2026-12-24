@@ -79,6 +79,8 @@ fn base_plan(mapped: MappedFilePlan, ghosts: &[(u32, GhostFile)]) -> RestorePlan
                 family: 2,
                 shutdown: 0,
             },
+            sock_flags: 0,
+            v6only: None,
         }],
     };
     extend_with_mapped_files_sockets_and_seams(

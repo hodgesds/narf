@@ -1732,8 +1732,9 @@ unsafe fn write_user_termios2(uptr: u64, src: [u8; 60]) -> Result<(), FsError> {
     unsafe { crate::handlers::copy_to_user(uptr, &k) }.map_err(|_| FsError::BadAddress)
 }
 
-/// The boot console behind fd 0/1/2: `/dev/console`, i.e. the tty the
-/// kernel command line's last `console=` names (`ttyS0` or the VT). Stateless:
+/// The boot console behind fd 0/1/2: `/dev/console` as it was at boot, i.e. the
+/// tty the kernel command line's last `console=` names (`ttyS0` or a VT; VT 1
+/// for `tty0`), whatever VT is in the foreground later. Stateless:
 /// that tty's terminal attributes (termios, winsize) and job-control
 /// foreground pgrp live in its `narf_filesystem::console_tty` port, shared
 /// with `/dev/console` (`DevConsole`) and the port's own node. A `tcsetpgrp`
@@ -1754,7 +1755,7 @@ pub fn console_input_ready(tty_id: u32) -> bool {
 
 /// The tty behind fd 0/1/2.
 fn console_port() -> &'static narf_filesystem::console_tty::TtyPort {
-    narf_filesystem::console_tty::console()
+    narf_filesystem::console_tty::boot_console()
 }
 
 /// `/dev/console`'s device number, `MKDEV(TTYAUX_MAJOR, 1)` in Linux's
@@ -1824,8 +1825,7 @@ pub const TCSBRK: u32 = 0x5409;
 /// control on the singleton console — accepted as a no-op.
 pub const TCXONC: u32 = 0x540A;
 /// `ioctl(fd, TCFLSH, int)` — flush pending input/output (tcflush).
-/// Best-effort: input is drained through the shared discipline; output
-/// is unbuffered, so this succeeds without further work.
+/// Output is unbuffered, so only the input has anything to flush.
 pub const TCFLSH: u32 = 0x540B;
 /// `ioctl(fd, TIOCGWINSZ, &winsize)` — query window dimensions.
 pub const TIOCGWINSZ: u32 = 0x5413;
@@ -1848,7 +1848,7 @@ pub const KDSKBMODE: u32 = 0x4B45;
 /// no VT kbrequest source to route through it).
 pub const KDSIGACCEPT: u32 = 0x4B4E;
 /// `ioctl(fd, KDGETMODE, &int)` — query the VT graphics/text mode. agetty
-/// on a Linux VT probes this; NARF has no VT, so it reports `KD_TEXT` (0).
+/// on a Linux VT probes this.
 pub const KDGETMODE: u32 = 0x4B3B;
 /// `ioctl(fd, VT_OPENQRY, &int)` — first free VT index, forwarded to the
 /// VT layer like the other VT ioctls on this fd (see `ConsoleFile::ioctl`).
@@ -1877,9 +1877,9 @@ pub struct Winsize {
     pub ws_ypixel: u16,
 }
 
-/// Query the console window size. fd 0/1/2 and `/dev/console` share the
-/// one `console_tty` winsize, so a TIOCSWINSZ through either is visible to
-/// both, and both follow the framebuffer console's text grid.
+/// Query the console window size: that of its `console_tty` port, which
+/// `/dev/console` shares, so a TIOCSWINSZ through either is visible to both. A
+/// VT's follows the framebuffer console's text grid.
 pub fn console_winsize() -> Winsize {
     let ws = console_port().winsize();
     Winsize {
@@ -2023,8 +2023,8 @@ impl FileOps for ConsoleFile {
     fn tty_fg_pgrp(&self) -> Option<u64> {
         Some(console_port().fg_pgrp())
     }
-    fn tty_acquire_controlling(&self, _arg: usize, readable: bool) -> Result<bool, FsError> {
-        narf_filesystem::console_tty::tiocsctty(console_port(), readable)?;
+    fn tty_acquire_controlling(&self, arg: usize, readable: bool) -> Result<bool, FsError> {
+        narf_filesystem::console_tty::tiocsctty(console_port(), arg, readable)?;
         Ok(true)
     }
     /// Job control: TOSTOP from the shared console termios.
@@ -2054,6 +2054,9 @@ impl FileOps for ConsoleFile {
                 // and /dev/console alike.
                 // SAFETY: `arg` is the validated user `struct termios *`.
                 let raw = unsafe { read_user_termios(arg as u64)? };
+                if cmd == TCSETSF {
+                    console_port().flush_input();
+                }
                 console_port().set_termios(raw);
                 Ok(0)
             }
@@ -2066,6 +2069,9 @@ impl FileOps for ConsoleFile {
             TCSETS2 | TCSETSW2 | TCSETSF2 => {
                 // SAFETY: `arg` is the validated user `struct termios2 *`.
                 let raw = unsafe { read_user_termios2(arg as u64)? };
+                if cmd == TCSETSF2 {
+                    console_port().flush_input();
+                }
                 console_port().set_termios(raw);
                 Ok(0)
             }
@@ -2074,7 +2080,7 @@ impl FileOps for ConsoleFile {
                 // Needed after setsid() (which detaches): a getty/login that
                 // claims the console as its session's ctty records it here so
                 // the job-control SIGTTIN/SIGTTOU check recognises it.
-                narf_filesystem::console_tty::tiocsctty(console_port(), true)?;
+                narf_filesystem::console_tty::tiocsctty(console_port(), arg, true)?;
                 Ok(0)
             }
             TIOCNOTTY => {
@@ -2113,6 +2119,9 @@ impl FileOps for ConsoleFile {
                 // malformed queue selector had flushed something.
                 if arg > 2 {
                     return Err(FsError::InvalidData);
+                }
+                if arg != 1 {
+                    console_port().flush_input();
                 }
                 Ok(0)
             }
@@ -2231,14 +2240,14 @@ impl FileOps for ConsoleFile {
                 if !narf_filesystem::console_tty::vt_perm(console_port()) {
                     return Err(FsError::OperationNotPermitted);
                 }
-                narf_filesystem::vt::set_kbd_mode(narf_filesystem::vt::active_vt(), arg as u32)
+                narf_filesystem::vt::set_kbd_mode(console_port().ioctl_vt(), arg as u32)
                     .map(|()| 0)
                     .map_err(|()| FsError::InvalidData)
             }
             KDGKBMODE => {
                 // `vt_do_kdgkbmode` for the console's VT. This used to report
                 // 0 — which is `K_RAW`, not `K_XLATE`. `arg` is an `int *`.
-                let mode = narf_filesystem::vt::kbd_mode(narf_filesystem::vt::active_vt()) as i32;
+                let mode = narf_filesystem::vt::kbd_mode(console_port().ioctl_vt()) as i32;
                 let bytes = mode.to_le_bytes();
                 // SAFETY: `copy_to_user` validates `arg` as a user address
                 // through the SMAP window; the length is the fixed 4-byte
@@ -2250,9 +2259,12 @@ impl FileOps for ConsoleFile {
                 Ok(0)
             }
             KDGETMODE => {
-                // VT graphics/text mode. No VT layer → always text (`KD_TEXT`
-                // = 0). `arg` is an `int *` out-parameter.
-                let bytes = 0i32.to_le_bytes();
+                // `vc->vc_mode`; text on a UART. `arg` is an `int *`
+                // out-parameter.
+                let mode = console_port()
+                    .vt()
+                    .map_or(narf_filesystem::vt::KD_TEXT, narf_filesystem::vt::kd_mode);
+                let bytes = (mode as i32).to_le_bytes();
                 // SAFETY: `copy_to_user` validates `arg` through the SMAP
                 // window; the length is the fixed 4-byte `int` encoding.
                 if unsafe { crate::handlers::copy_to_user(arg as u64, &bytes) }.is_err() {
@@ -2260,18 +2272,29 @@ impl FileOps for ConsoleFile {
                 }
                 Ok(0)
             }
-            // ── VT layer (logical, single-console) ───────────────────
+            narf_filesystem::devfs_pty::KDSETMODE => {
+                let Some(vt) = console_port().vt() else {
+                    return Err(FsError::Unsupported);
+                };
+                if !narf_filesystem::console_tty::vt_perm(console_port()) {
+                    return Err(FsError::OperationNotPermitted);
+                }
+                let mode = u32::try_from(arg).map_err(|_| FsError::InvalidData)?;
+                narf_filesystem::vt::set_kd_mode(vt, mode)
+                    .map(|()| 0)
+                    .map_err(|()| FsError::InvalidData)
+            }
+            // ── VT layer ─────────────────────────────────────────────
             // fds 0/1/2 ARE /dev/console, so the VT ioctls forward to the
             // VT layer exactly as the devfs console node does (#2137):
-            // the switch is a logical operation (`vt::activate` only flips
-            // the active-VT number and notifies), no UART hardware is
-            // involved, and the per-fd ops apply to the active VT — "the
-            // current console". The old arm answered all of these -ENOTTY
+            // no UART hardware is involved in a switch, and the per-fd ops
+            // apply to the console's own VT, or to the active one when the
+            // console is the UART. The old arm answered all of these -ENOTTY
             // on the grounds that NARF had no VT layer; the layer is real
             // now (modes, controllers, sysfs `tty0/active`), so the
             // rejection only stranded VT switching from the serial console.
             VT_OPENQRY => {
-                // Lowest free VT the DM will run its session on (or -1).
+                // The lowest VT that nobody has open, or -1.
                 let n = narf_filesystem::vt::openqry()
                     .map(|n| n as i32)
                     .unwrap_or(-1);
@@ -2286,9 +2309,7 @@ impl FileOps for ConsoleFile {
             }
             VT_GETSTATE => {
                 let active = narf_filesystem::vt::active_vt() as u16;
-                // v_state is a bitmask of in-use VTs; logind only reads
-                // v_active, so a minimal mask (active VT + VT1) is enough.
-                let state = (1u16 << active.min(15)) | 0x0002;
+                let state = narf_filesystem::vt::in_use_mask();
                 let mut bytes = [0u8; 6];
                 bytes[0..2].copy_from_slice(&active.to_le_bytes());
                 bytes[2..4].copy_from_slice(&0u16.to_le_bytes());
@@ -2327,7 +2348,7 @@ impl FileOps for ConsoleFile {
                 }
             }
             VT_GETMODE => {
-                let m = narf_filesystem::vt::get_mode(narf_filesystem::vt::active_vt());
+                let m = narf_filesystem::vt::get_mode(console_port().ioctl_vt());
                 let mut bytes = [0u8; 8];
                 bytes[0] = m.mode;
                 bytes[1] = m.waitv;
@@ -2362,7 +2383,7 @@ impl FileOps for ConsoleFile {
                     acqsig: i16::from_le_bytes([bytes[4], bytes[5]]),
                     frsig: i16::from_le_bytes([bytes[6], bytes[7]]),
                 };
-                narf_filesystem::vt::set_mode(narf_filesystem::vt::active_vt(), mode)
+                narf_filesystem::vt::set_mode(console_port().ioctl_vt(), mode)
                     .map(|()| 0)
                     .map_err(|()| FsError::InvalidData)
             }
@@ -2370,7 +2391,7 @@ impl FileOps for ConsoleFile {
                 if !narf_filesystem::console_tty::vt_perm(console_port()) {
                     return Err(FsError::OperationNotPermitted);
                 }
-                narf_filesystem::vt::release_display(narf_filesystem::vt::active_vt(), arg as u64)
+                narf_filesystem::vt::release_display(console_port().ioctl_vt(), arg as u64)
                     .map(|()| 0)
                     .map_err(|()| FsError::InvalidData)
             }
@@ -2512,9 +2533,16 @@ fn release_closed(task: u64, file: ClosedFile) {
     }
     release_registration(task, &file.ops);
     crate::socket::note_close(&file.ops);
-    // `__fput` drops the description's locks before it calls `->release`.
+    // `__fput` drops the description's locks before it calls `->release`, and
+    // the mount last (`mntput`): the shutdown of its superblock has to find an
+    // inode that this was the last file of.
+    let mount = file
+        .description
+        .as_ref()
+        .and_then(|file| file.mount_reference());
     drop(file.description);
     drop(file.ops);
+    drop(mount);
 }
 
 /// Release what a socket holds globally (a bound unix name, a listening or

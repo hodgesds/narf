@@ -1751,7 +1751,9 @@ impl Controller {
     /// [`Self::resume_pm`] must re-validate, Flush + CC.SHN via
     /// [`Self::shutdown`], then stop the controller and release its
     /// queues via [`Self::disable_after_failure`]. The caller holds the
-    /// slot's request gate (the drain), so no command is in flight.
+    /// slot's request gate and the slot's new requests, and has given the
+    /// commands in flight time to finish; one still out is requeued by the
+    /// teardown.
     ///
     /// On success the controller is disabled with `suspended` set and
     /// I/O refused (`dead`) until `resume_pm`. Failure leaves the
@@ -1802,8 +1804,8 @@ impl Controller {
     /// An identity mismatch is permanent — a different disk woke up
     /// under this instance's registrations — so the controller is torn
     /// back down, unmarked, and the error propagates: the disk stays
-    /// down (remove + re-probe is the way back; that lifecycle trigger
-    /// is #929's work) rather than serving the wrong device.
+    /// down rather than serving the wrong device. [`resume_slot`] removes
+    /// the slot and its block devices then; a re-probe is the way back.
     pub fn resume_pm(&mut self, cap: &Cap<BusDeviceCap, Write>) -> Result<(), NvmeError> {
         if !self.suspended {
             return Ok(());
@@ -1872,6 +1874,17 @@ impl Controller {
     /// to `irq_vector` for a controller set up without `bring_up`.)
     fn aer_wait_vector(&self) -> Option<u8> {
         self.admin_irq_vector.or(self.irq_vector)
+    }
+
+    /// Whether no I/O command is at the device. Takes completions that no
+    /// interrupt has delivered yet.
+    fn io_drained(&self) -> bool {
+        self.io_queues.iter().all(|q| {
+            if q.cq_has_fresh() {
+                q.process_cq(false);
+            }
+            q.in_flight() == 0
+        })
     }
 
     /// `true` once `bring_up` has completed.
@@ -5150,7 +5163,80 @@ struct InstalledController {
     /// `Controller::io_path`), published by `ControllerGuard::drop`. Held
     /// only to clone the `Arc` out.
     io_path: IrqSafeSpinLock<Option<Arc<req::IoPath>>>,
+    /// Holds new requests back while the controller is suspended.
+    held: HeldRequests,
     ctrl: UnsafeCell<Controller>,
+}
+
+/// Requests that arrive between a controller's suspend and its resume wait
+/// here (Linux `nvme_start_freeze` and `nvme_quiesce_io_queues`, until
+/// `nvme_unquiesce_io_queues` and `nvme_unfreeze`). Resume lets them go on
+/// whatever its outcome: they are served, or fail on a controller that did
+/// not come back.
+///
+/// Whoever runs the device transition must not wait, since the resume waits
+/// for it (`narf_power::device_pm::in_transition`): its requests fail.
+struct HeldRequests {
+    held: AtomicBool,
+    waiters: IrqSafeSpinLock<Vec<core::task::Waker>>,
+}
+
+impl HeldRequests {
+    const fn new() -> Self {
+        Self {
+            held: AtomicBool::new(false),
+            waiters: IrqSafeSpinLock::new(Vec::new()),
+        }
+    }
+
+    /// Hold requests from now on. Whether they were held already.
+    fn hold(&self) -> bool {
+        self.held.swap(true, Ordering::AcqRel)
+    }
+
+    fn is_held(&self) -> bool {
+        self.held.load(Ordering::Acquire)
+    }
+
+    /// Let every request go on.
+    fn release(&self) {
+        self.held.store(false, Ordering::Release);
+        let waiters = core::mem::take(&mut *self.waiters.lock());
+        for waker in waiters {
+            waker.wake();
+        }
+    }
+
+    /// Have `waker` woken by the next [`Self::release`]. `false` when
+    /// requests are not held.
+    fn wait(&self, waker: &core::task::Waker) -> bool {
+        let mut waiters = self.waiters.lock();
+        // Looked at under the lock: a release that this misses has yet to
+        // take the list.
+        if !self.is_held() {
+            return false;
+        }
+        if !waiters.iter().any(|w| w.will_wake(waker)) {
+            waiters.push(waker.clone());
+        }
+        true
+    }
+
+    /// [`Self::wait`] for a caller that cannot return: yield until the
+    /// release. [`NvmeError::NotReady`] where the caller must not or cannot
+    /// sleep.
+    fn wait_sync(&self) -> Result<(), NvmeError> {
+        while self.is_held() {
+            if narf_power::device_pm::in_transition()
+                || !narf_memory::context::irqs_enabled()
+                || narf_lib::context::in_irq()
+                || !narf_scheduler::cooperative_yield()
+            {
+                return Err(NvmeError::NotReady);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl InstalledController {
@@ -5217,6 +5303,7 @@ fn leak_slot(
         scratch: IrqSafeSpinLock::new(None),
         shutdown_regs: IrqSafeSpinLock::new(shutdown_regs),
         io_path: IrqSafeSpinLock::new(io_path),
+        held: HeldRequests::new(),
         ctrl: UnsafeCell::new(ctrl),
     }))
 }
@@ -5264,6 +5351,8 @@ pub(crate) fn install_controller(ctrl: Controller) -> u32 {
     };
     drop(g);
     if let Some(old) = superseded {
+        // Its requests go to the replacement.
+        old.held.release();
         // A holder that took the old slot before the swap finishes first.
         if let Ok(mut old) = acquire(old) {
             let _ = old.msix.take();
@@ -5563,6 +5652,37 @@ fn acquire(slot: &'static InstalledController) -> Result<ControllerGuard, NvmeEr
     }
 }
 
+/// [`acquire`] for a request: wait while the controller is suspended, and
+/// recover it if an earlier request left it dead (its replays ran out, or the
+/// reset at the timeout failed). What the caller resolves under the guard it
+/// must resolve afresh: a recovery may have changed the namespace set.
+fn acquire_for_io(
+    slot: &'static InstalledController,
+) -> Result<ControllerGuard, narf_block::BlockIoError> {
+    let mut recovered = false;
+    loop {
+        slot.held.wait_sync().map_err(map_nvme_sync_err)?;
+        let ctrl = acquire(slot).map_err(map_nvme_sync_err)?;
+        if slot.removed.load(Ordering::Acquire) {
+            return Err(narf_block::BlockIoError::DeviceRemoved);
+        }
+        if ctrl.is_suspended() && slot.held.is_held() {
+            // The suspend came first.
+            continue;
+        }
+        if recovered || !ctrl.is_dead() {
+            return Ok(ctrl);
+        }
+        // Recovery takes the gate itself.
+        drop(ctrl);
+        match recover_slot(slot.instance) {
+            Err(_) if slot.held.is_held() => {}
+            Err(e) => return Err(map_nvme_sync_err(e)),
+            Ok(()) => recovered = true,
+        }
+    }
+}
+
 /// Exclusive access to controller `instance`, or `None` if it is not
 /// installed (or was removed), or its gate could not be taken
 /// ([`NvmeError::GateTimeout`]).
@@ -5724,24 +5844,7 @@ fn sync_io(
     // serialises the controller's scratch, so acquire it BEFORE touching
     // the buffer.
     let slot = slot_of(instance).ok_or(BlockIoError::DeviceRemoved)?;
-    let mut ctrl = acquire(slot).map_err(map_nvme_sync_err)?;
-    if slot.removed.load(Ordering::Acquire) {
-        return Err(BlockIoError::DeviceRemoved);
-    }
-    if ctrl.is_dead() {
-        // An earlier request left the controller dead (its replays ran
-        // out, or the reset at the timeout failed). Try the reset again
-        // (dropping the guard first — recovery takes the gate itself),
-        // then re-acquire and resolve the namespace geometry fresh: the
-        // recovery re-scan may have changed it, and an identity mismatch
-        // will have removed the slot.
-        drop(ctrl);
-        recover_slot(instance).map_err(map_nvme_sync_err)?;
-        ctrl = acquire(slot).map_err(map_nvme_sync_err)?;
-        if slot.removed.load(Ordering::Acquire) {
-            return Err(BlockIoError::DeviceRemoved);
-        }
-    }
+    let ctrl = acquire_for_io(slot)?;
     let ns = geom(&ctrl, nsid).ok_or(BlockIoError::DeviceRemoved)?;
     let lba_bytes = ns.lba_bytes as usize;
     let need = n_blocks as usize * lba_bytes;
@@ -6037,19 +6140,7 @@ impl narf_block::BlockDeviceSync for NvmeBlockSync {
 /// Flush namespace `nsid` (`None` = primary) of controller `instance`.
 fn sync_flush(instance: u32, nsid: Option<u32>) -> Result<(), narf_block::BlockIoError> {
     let slot = slot_of(instance).ok_or(narf_block::BlockIoError::DeviceRemoved)?;
-    let mut ctrl = acquire(slot).map_err(map_nvme_sync_err)?;
-    if slot.removed.load(Ordering::Acquire) {
-        return Err(narf_block::BlockIoError::DeviceRemoved);
-    }
-    if ctrl.is_dead() {
-        // Same dead-controller recovery as the I/O path.
-        drop(ctrl);
-        recover_slot(instance).map_err(map_nvme_sync_err)?;
-        ctrl = acquire(slot).map_err(map_nvme_sync_err)?;
-        if slot.removed.load(Ordering::Acquire) {
-            return Err(narf_block::BlockIoError::DeviceRemoved);
-        }
-    }
+    let ctrl = acquire_for_io(slot)?;
     let ns = geom(&ctrl, nsid).ok_or(narf_block::BlockIoError::DeviceRemoved)?;
     run_with_replay(slot, ctrl, "flush", |ctrl| ctrl.flush_nsid(ns.nsid)).map_err(map_nvme_sync_err)
 }
@@ -6077,19 +6168,7 @@ fn sync_trim(
     n_blocks: u64,
 ) -> Result<(), narf_block::BlockIoError> {
     let slot = slot_of(instance).ok_or(narf_block::BlockIoError::DeviceRemoved)?;
-    let mut ctrl = acquire(slot).map_err(map_nvme_sync_err)?;
-    if slot.removed.load(Ordering::Acquire) {
-        return Err(narf_block::BlockIoError::DeviceRemoved);
-    }
-    if ctrl.is_dead() {
-        // Same dead-controller recovery as the I/O path.
-        drop(ctrl);
-        recover_slot(instance).map_err(map_nvme_sync_err)?;
-        ctrl = acquire(slot).map_err(map_nvme_sync_err)?;
-        if slot.removed.load(Ordering::Acquire) {
-            return Err(narf_block::BlockIoError::DeviceRemoved);
-        }
-    }
+    let ctrl = acquire_for_io(slot)?;
     let ns = geom(&ctrl, nsid).ok_or(narf_block::BlockIoError::DeviceRemoved)?;
     run_with_replay(slot, ctrl, "discard", |ctrl| {
         ctrl.dataset_mgmt_ns(
@@ -6384,6 +6463,7 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
 pub fn remove_controller(instance: u32, cap: &Cap<BusDeviceCap, Write>) -> Option<bool> {
     let slot = slot_of(instance)?;
     slot.removed.store(true, Ordering::Release);
+    slot.held.release();
     withdraw_controller_publications(instance);
     // The slot is already refusing new requests. If the in-flight one
     // never releases the gate the controller cannot be touched safely:
@@ -6576,7 +6656,8 @@ fn recover_held(
         // Suspend wins over recovery: a suspended controller is
         // `dead` because the PM teardown put it down, not because
         // a command wedged it, and resurrecting it here would
-        // serve I/O the suspend window exists to refuse.
+        // undo the suspend. A block request does not come this far
+        // while a resume is to come: it waits (`HeldRequests`).
         // Recovery of a suspended controller is deferred to
         // resume (`resume_slot` re-inits it); refuse the caller
         // instead. Checked before the not-dead early return so
@@ -6600,11 +6681,6 @@ fn recover_held(
         }
     );
     let outcome = ctrl.reset_recover(&cap);
-    if matches!(outcome, Err(NvmeError::IdentityChanged)) {
-        // Before the gate is released, so no racing caller can adopt
-        // the foreign device.
-        slot.removed.store(true, Ordering::Release);
-    }
     match outcome {
         Ok(report) => {
             if report.namespaces_changed {
@@ -6623,13 +6699,7 @@ fn recover_held(
             }
         }
         Err(NvmeError::IdentityChanged) => {
-            drop(ctrl);
-            withdraw_controller_publications(instance);
-            let _ = writeln!(
-                narf_console::Writer,
-                "nvme: {name}: ERROR: a different controller answered after reset; \
-                 treating the slot as removed (the new device binds on the next probe)"
-            );
+            retire_foreign(slot, ctrl, "reset");
             Err(NvmeError::IdentityChanged)
         }
         Err(e) => {
@@ -6640,6 +6710,25 @@ fn recover_held(
             Err(e)
         }
     }
+}
+
+/// A different controller answered in `slot` after `event`, and is stopped
+/// again: the slot counts as removed from here on. No request may reach the
+/// new device under the old one's names, and a later re-probe, which reuses
+/// the instance, must find none of them left.
+fn retire_foreign(slot: &'static InstalledController, ctrl: ControllerGuard, event: &str) {
+    use core::fmt::Write as _;
+    // Before the gate is released, so no racing caller can adopt the
+    // foreign device.
+    slot.removed.store(true, Ordering::Release);
+    drop(ctrl);
+    withdraw_controller_publications(slot.instance);
+    let _ = writeln!(
+        narf_console::Writer,
+        "nvme: {}: ERROR: a different controller answered after {event}; \
+         treating the slot as removed (the new device binds on the next probe)",
+        ns::controller_name(slot.instance)
+    );
 }
 
 // ── AER supervisor (#928) ────────────────────────────────────────────
@@ -6945,7 +7034,25 @@ pub enum SlotResume {
 /// suspend orchestrator aborts the system suspend (its documented
 /// `Busy` contract) rather than powering down under live DMA. `wait`
 /// is [`pm_drain_wait`] in production and a model in tests.
+///
+/// New requests are held back first ([`HeldRequests`]), and stay so until
+/// [`resume_slot`] when the controller ends up suspended.
 fn suspend_slot(
+    slot: &'static InstalledController,
+    cap: &Cap<BusDeviceCap, Write>,
+    drain_ms: u64,
+    wait: &mut dyn FnMut(&mut dyn FnMut() -> bool, u64) -> bool,
+) -> SlotSuspend {
+    let was_held = slot.held.hold();
+    let outcome = do_suspend_slot(slot, cap, drain_ms, wait);
+    if !was_held && !matches!(outcome, SlotSuspend::Suspended(_)) {
+        slot.held.release();
+    }
+    outcome
+}
+
+/// [`suspend_slot`] once new requests are held back.
+fn do_suspend_slot(
     slot: &'static InstalledController,
     cap: &Cap<BusDeviceCap, Write>,
     drain_ms: u64,
@@ -6962,6 +7069,11 @@ fn suspend_slot(
     if !ctrl.is_ready() {
         return SlotSuspend::NotReady;
     }
+    // `nvme_wait_freeze_timeout`: what is at the device may finish. The
+    // teardown requeues the rest, which then waits for the resume.
+    if !ctrl.is_dead() {
+        let _ = wait(&mut || ctrl.io_drained(), drain_ms);
+    }
     match ctrl.suspend_pm(cap) {
         Ok(outcome) => SlotSuspend::Suspended(outcome),
         Err(_) => SlotSuspend::Failed,
@@ -6974,7 +7086,25 @@ fn suspend_slot(
 /// success the slot's copied-out shutdown registers are refreshed:
 /// the re-init replaced the controller's BAR mapping, and the final
 /// shutdown's forced path must not write CC.SHN through the stale one.
+///
+/// The requests held back since the suspend go on, on the rebuilt queues or,
+/// after a failure, into their error.
 fn resume_slot(
+    slot: &'static InstalledController,
+    cap: &Cap<BusDeviceCap, Write>,
+    drain_ms: u64,
+    wait: &mut dyn FnMut(&mut dyn FnMut() -> bool, u64) -> bool,
+) -> SlotResume {
+    // Its guard is gone when this returns, so the new I/O path is published.
+    let outcome = do_resume_slot(slot, cap, drain_ms, wait);
+    if outcome != SlotResume::NotSuspended {
+        slot.held.release();
+    }
+    outcome
+}
+
+/// [`resume_slot`] without the release of the held requests.
+fn do_resume_slot(
     slot: &'static InstalledController,
     cap: &Cap<BusDeviceCap, Write>,
     drain_ms: u64,
@@ -6993,7 +7123,15 @@ fn resume_slot(
             *slot.shutdown_regs.lock() = shutdown_regs_of(&ctrl);
             SlotResume::Resumed
         }
-        Err(_) => SlotResume::Failed,
+        Err(_) => {
+            if !ctrl.suspended {
+                // Another controller answered. No request, the held ones
+                // least of all, may reach it: a later recovery would take
+                // its identity for the slot's own.
+                retire_foreign(slot, ctrl, "the resume");
+            }
+            SlotResume::Failed
+        }
     }
 }
 

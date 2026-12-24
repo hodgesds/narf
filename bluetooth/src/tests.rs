@@ -1726,17 +1726,19 @@ kernel_test_in!(
 );
 
 fn smoke_l2cap_cid_allocator_le() -> TestResult {
-    use crate::l2cap::{CidAllocator, CID_DYNAMIC_LE_FIRST};
+    use crate::l2cap::{CidAllocator, CID_DYNAMIC_LE_FIRST, CID_DYNAMIC_LE_LAST};
     let mut a = CidAllocator::new();
-    let c0 = a.alloc_le().expect("first LE alloc");
-    let c1 = a.alloc_le().expect("second LE alloc");
-    if c0 != CID_DYNAMIC_LE_FIRST || c1 != CID_DYNAMIC_LE_FIRST + 1 {
-        return TestResult::Fail("LE allocator did not start at 0x0040");
+    for want in CID_DYNAMIC_LE_FIRST..=CID_DYNAMIC_LE_LAST {
+        if a.alloc_le(|_| false) != Some(want) {
+            return TestResult::Fail("LE CIDs should be handed out in turn");
+        }
     }
-    a.free_le(c0);
-    let c2 = a.alloc_le().expect("realloc after free");
-    if c2 != c0 {
-        return TestResult::Fail("freed slot should be re-handed out");
+    // Round again, past the ones that are still open.
+    if a.alloc_le(|cid| cid < 0x0043) != Some(0x0043) {
+        return TestResult::Fail("a CID in use was handed out again");
+    }
+    if a.alloc_le(|_| true).is_some() {
+        return TestResult::Fail("a full CID range should hand out nothing");
     }
     TestResult::Pass
 }

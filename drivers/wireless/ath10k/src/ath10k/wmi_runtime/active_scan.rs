@@ -216,7 +216,10 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
                 }
             }
             self.failed = true;
+            self.channels_stale = true;
         }
+        // The list restored beside a link keeps that link's wide rows.
+        self.channels_stale |= plan.station.is_some();
         result
     }
 }

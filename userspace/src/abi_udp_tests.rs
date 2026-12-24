@@ -733,7 +733,11 @@ type ErrQueueRecv = (i64, [u8; 16], u32, [u8; 64]);
 
 /// `recvmsg(MSG_ERRQUEUE)` with a 16-byte name and a 64-byte control buffer.
 fn recv_errqueue(fd: &Fd) -> Result<ErrQueueRecv, &'static str> {
-    let mut data = [0u8; 8];
+    recv_errqueue_data(fd, &mut [0u8; 8])
+}
+
+/// [`recv_errqueue`], and the bytes it returned in `data`.
+fn recv_errqueue_data(fd: &Fd, data: &mut [u8; 8]) -> Result<ErrQueueRecv, &'static str> {
     let mut from = [0xAAu8; 16];
     let mut control = [0u8; 64];
     let iov: [u64; 2] = [data.as_mut_ptr() as u64, data.len() as u64];
@@ -833,6 +837,169 @@ fn smoke_abi_udp_emsgsize_queues_local_error() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/udp", smoke_abi_udp_emsgsize_queues_local_error);
+
+const IPPROTO_IPV6: u64 = 41;
+const IPV6_RECVERR: u64 = 25;
+const SO_EE_ORIGIN_ICMP6: u8 = 3;
+
+/// `__udp4_lib_err`: an unreachable host is a soft error, which a connected
+/// socket hears of with IP_RECVERR only; a closed port is a hard one. What the
+/// error queue is read of is no longer the pending error
+/// (`sock_dequeue_err_skb`).
+fn smoke_abi_udp_soft_errors_need_recverr() -> TestResult {
+    const PORT: u16 = 41094;
+    with_setup(|| {
+        let tx = udp()?;
+        if connect(&tx, LO, PORT)? != 0 {
+            return Err("connect failed");
+        }
+        let local_port = local_port(&tx)?;
+        let unreachable = |code: u8, errno: i64| {
+            crate::socket::SocketFile::deliver_udp_icmp_error(&narf_net::udp_sock::UdpIcmpError {
+                net_ns_id: 0,
+                local_ip: LO,
+                local_port,
+                peer_ip: LO,
+                peer_port: PORT,
+                icmp_type: 3,
+                icmp_code: code,
+                errno: (-errno) as u32,
+                info: 0,
+                offender_ip: LO,
+                payload: b"query".to_vec(),
+            });
+            getsockopt_int(&tx, SOL_SOCKET, SO_ERROR).map(i64::from)
+        };
+        if unreachable(1, EHOSTUNREACH)? != 0 {
+            return Err("an unreachable host was reported without IP_RECVERR");
+        }
+        if unreachable(3, ECONNREFUSED)? != -ECONNREFUSED {
+            return Err("a closed port was not reported");
+        }
+        if setsockopt_int(&tx, IPPROTO_IP, IP_RECVERR, 1)? != 0 {
+            return Err("setsockopt(IP_RECVERR) failed");
+        }
+        if unreachable(1, EHOSTUNREACH)? != -EHOSTUNREACH {
+            return Err("an unreachable host was not reported with IP_RECVERR");
+        }
+        let _ = unreachable(3, ECONNREFUSED)?;
+        let mut data = [0u8; 8];
+        if recv_errqueue_data(&tx, &mut data)?.0 != 5 || data[..5] != *b"query" {
+            return Err("the error queue did not return the datagram the error quotes");
+        }
+        if i64::from(getsockopt_int(&tx, SOL_SOCKET, SO_ERROR)?) != -ECONNREFUSED {
+            return Err("the next error in the queue is not the pending one");
+        }
+        if recv_errqueue(&tx)?.0 != 5 || getsockopt_int(&tx, SOL_SOCKET, SO_ERROR)? != 0 {
+            return Err("an error that was read is still pending");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/udp", smoke_abi_udp_soft_errors_need_recverr);
+
+/// `__udp6_lib_err`, `ipv6_recv_error`: with IPV6_RECVERR an AF_INET6 socket
+/// reads the ICMPv6 errors about its datagrams from its error queue: the errno,
+/// the type and code, who sent the error and where the datagram went.
+fn smoke_abi_udp6_reads_icmpv6_errors() -> TestResult {
+    const PORT: u16 = 41093;
+    const LO6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    const PEER: [u8; 16] = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 9];
+    const ROUTER: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5];
+    with_setup(|| {
+        let tx = match call(
+            Syscall::SocketOpen.raw(),
+            a2(u64::from(AF_INET6), SOCK_DGRAM | SOCK_NONBLOCK, 0),
+        ) {
+            Some(fd) if fd >= 0 => Fd(fd as u64),
+            _ => return Err("socket(AF_INET6, SOCK_DGRAM) failed"),
+        };
+        let mut local = [0u8; 28];
+        local[..2].copy_from_slice(&AF_INET6.to_ne_bytes());
+        local[2..4].copy_from_slice(&PORT.to_be_bytes());
+        local[8..24].copy_from_slice(&LO6);
+        if call(
+            Syscall::SocketBind.raw(),
+            a2(tx.0, local.as_ptr() as u64, 28),
+        ) != Some(0)
+        {
+            return Err("bind(::1) failed");
+        }
+        let unreachable = || {
+            crate::socket::deliver_udp6_icmp_error(&narf_net::ipv6_stack::Udp6IcmpError {
+                net_ns_id: 0,
+                ifindex: 7,
+                offender_ip: ROUTER,
+                local_ip: LO6,
+                local_port: PORT,
+                peer_ip: PEER,
+                peer_port: 53,
+                icmp_type: 1,
+                icmp_code: 3,
+                info: 0,
+                errno: (-EHOSTUNREACH) as i32,
+                fatal: false,
+                payload: b"a question".to_vec(),
+            });
+        };
+        unreachable();
+        if recv_errqueue(&tx)?.0 != EAGAIN || getsockopt_int(&tx, SOL_SOCKET, SO_ERROR)? != 0 {
+            return Err("an unconnected socket heard of an error it did not ask for");
+        }
+        if setsockopt_int(&tx, IPPROTO_IPV6, IPV6_RECVERR, 1)? != 0 {
+            return Err("setsockopt(IPV6_RECVERR) failed");
+        }
+        unreachable();
+        let mut data = [0u8; 8];
+        let (r, to, flags, control) = recv_errqueue_data(&tx, &mut data)?;
+        if r != 8 || flags & (MSG_ERRQUEUE | MSG_TRUNC) as u32 != (MSG_ERRQUEUE | MSG_TRUNC) as u32
+        {
+            return Err("recvmsg(MSG_ERRQUEUE) did not return the error");
+        }
+        if data != *b"a questi" {
+            return Err("the error queue did not return the datagram the error quotes");
+        }
+        // As much of `sockaddr_in6` as the buffer holds.
+        if to[..2] != AF_INET6.to_ne_bytes() || port_of(&to) != 53 || to[8..] != PEER[..8] {
+            return Err("msg_name is not where the datagram went");
+        }
+        let mut want = [0u8; 64];
+        want[..8].copy_from_slice(&60u64.to_ne_bytes());
+        want[8..12].copy_from_slice(&(IPPROTO_IPV6 as i32).to_ne_bytes());
+        want[12..16].copy_from_slice(&(IPV6_RECVERR as i32).to_ne_bytes());
+        want[16..20].copy_from_slice(&((-EHOSTUNREACH) as u32).to_ne_bytes());
+        want[20..23].copy_from_slice(&[SO_EE_ORIGIN_ICMP6, 1, 3]);
+        want[32..34].copy_from_slice(&AF_INET6.to_ne_bytes());
+        want[40..56].copy_from_slice(&ROUTER);
+        want[56..60].copy_from_slice(&7u32.to_ne_bytes());
+        if control != want {
+            return Err("the control message does not say what failed, and where");
+        }
+        if recv_errqueue(&tx)?.0 != EAGAIN || getsockopt_int(&tx, SOL_SOCKET, SO_ERROR)? != 0 {
+            return Err("an error that was read is still there");
+        }
+        // `sock_alloc_send_pskb`: a sender that never reads hears of it too.
+        unreachable();
+        let send = || {
+            call(
+                Syscall::SocketSend.raw(),
+                SyscallArgs {
+                    arg0: tx.0,
+                    arg1: local.as_ptr() as u64,
+                    arg2: 1,
+                    arg3: 0,
+                    arg4: local.as_ptr() as u64,
+                    arg5: 28,
+                },
+            )
+        };
+        if send() != Some(EHOSTUNREACH) || send() != Some(1) {
+            return Err("the next send did not report the pending error once");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/udp", smoke_abi_udp6_reads_icmpv6_errors);
 
 /// IP_PMTUDISC_DO limits a datagram to the path MTU. To a local address
 /// that path is lo (MTU 65536), so even the largest UDP datagram is

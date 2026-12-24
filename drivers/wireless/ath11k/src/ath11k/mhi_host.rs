@@ -73,6 +73,24 @@
 //! slice, not only on MSI: with no serial console on the target a lost
 //! MSI must not look like a dead device. [`MhiStats`] counts events
 //! that were found without an interrupt so the console shows it.
+//!
+//! The rings are host memory, so polling them never touches the device.
+//! The MHI registers are different: in M2 the device sleeps, and Linux
+//! notes that reading them then can hang the system (ath11k
+//! `ath11k_pci_start`). As in Linux, MHISTATUS and the execution
+//! environment are therefore read only for a taken `irq[0]` interrupt
+//! ([`MhiController::service_interrupts`]). The one poll of them runs
+//! inside [`MhiController::sync_power_up`], where ASPM is off and MSI
+//! delivery is not proven yet.
+//!
+//! After that a crash which only `irq[0]` reports (SYS_ERR, then RDDM) is
+//! missed if that interrupt is lost, as in Linux. `irq[0]` is an edge
+//! latched in the bus's pending mask until it is taken, and the device
+//! sends it with the message data of its own MSI capability, so it does
+//! not depend on the data the host hands to the CE and DP rings. Until
+//! SYS_ERR is seen, state changes and an RDDM event on the control ring are
+//! still found by the ring poll without any interrupt. After it the rings
+//! are no longer processed, as in Linux, and only `irq[0]` reports RDDM.
 
 #![allow(dead_code)]
 
@@ -232,6 +250,11 @@ pub trait MhiBus {
     fn irqs_pending(&self) -> bool {
         false
     }
+    /// `true` while the BHI / intvec interrupt (`irq[0]`) is waiting for
+    /// [`Self::take_irqs`]: the device has something to say in MHISTATUS.
+    fn intvec_pending(&self) -> bool {
+        false
+    }
     /// The PCI side of `ath11k_pci_power_down` / `ath11k_pci_power_up`
     /// around the MHI stop / start ([`MhiController::power_cycle`]).
     fn hif_power(&self, _step: HifPower) {}
@@ -287,6 +310,50 @@ pub struct WakeVote {
 /// ([`MhiController::dev_wake_handle`]).
 pub struct DevWake {
     vote: IrqSafeSpinLock<WakeVote>,
+    /// The control event ring, on which the device reports M0. `None`
+    /// while the controller has no rings.
+    ctrl_ring: IrqSafeSpinLock<Option<CtrlRingView>>,
+}
+
+/// A read-only look at the control event ring for a waiter which is not the
+/// controller's owner. It shares the ring memory, so it stays valid while a
+/// power-down drops the controller's own handle.
+struct CtrlRingView {
+    er_ctxt: Arc<Dma>,
+    /// Offset of the ring's context in `er_ctxt`.
+    ctxt_off: usize,
+    /// The ring's memory and geometry. Its `rp` / `wp` are not kept up to
+    /// date: the positions come from the shared context.
+    ring: Ring,
+}
+
+impl CtrlRingView {
+    /// The first M0 or SYS_ERR state change the device has posted and the
+    /// controller has not handed back yet.
+    fn pending_state_change(&self) -> Option<MhiState> {
+        let dev_rp = self.er_ctxt.rd64(self.ctxt_off + CTXT_RP);
+        let host_wp = self.er_ctxt.rd64(self.ctxt_off + CTXT_WP);
+        if !self.ring.valid_ptr(dev_rp) || !self.ring.valid_ptr(host_wp) {
+            return None;
+        }
+        // Read the elements only after the pointer that publishes them.
+        super::hal::dma_rmb();
+        let end = self.ring.to_off(dev_rp);
+        // The context WP is the last element handed back, so the next one
+        // is the oldest unprocessed.
+        let mut off = self.ring.next(self.ring.to_off(host_wp));
+        while off != end {
+            let el = self.ring.el(off);
+            if el.ev_type() == pkt::STATE_CHANGE_EVENT {
+                let state = MhiState(el.ev_state());
+                if matches!(state, MhiState::M0 | MhiState::SYS_ERR) {
+                    return Some(state);
+                }
+            }
+            off = self.ring.next(off);
+        }
+        None
+    }
 }
 
 impl fmt::Debug for DevWake {
@@ -303,6 +370,7 @@ impl DevWake {
                 timeout_ms,
                 ..WakeVote::default()
             }),
+            ctrl_ring: IrqSafeSpinLock::new(None),
         }
     }
 
@@ -311,7 +379,19 @@ impl DevWake {
     pub fn __for_test(vote: WakeVote) -> Self {
         DevWake {
             vote: IrqSafeSpinLock::new(vote),
+            ctrl_ring: IrqSafeSpinLock::new(None),
         }
+    }
+
+    /// Publish the control event ring, or withdraw it. The old view is
+    /// dropped outside the lock because it may free the ring memory.
+    fn set_ctrl_ring(&self, view: Option<CtrlRingView>) {
+        let old = core::mem::replace(&mut *self.ctrl_ring.lock(), view);
+        drop(old);
+    }
+
+    fn pending_state_change(&self) -> Option<MhiState> {
+        self.ctrl_ring.lock().as_ref()?.pending_state_change()
     }
 
     /// A snapshot of the vote.
@@ -377,13 +457,21 @@ impl DevWake {
     /// the caller must not [`Self::device_put`].
     ///
     /// Linux waits (up to `timeout_ms`) on `state_event` for the host
-    /// `pm_state` to read M0, which its event worker sets when the device
-    /// reports M0. The register accessor is synchronous and that worker is
-    /// the controller owner's, so in M2 — the state the DEV_WAKE doorbell
-    /// moves the device out of — this observes the device's own
-    /// `MHISTATUS.MHISTATE` instead (an always-accessible register below
-    /// 0xFE0), sampled every `delay_ms(1)` for up to `timeout_ms`; the
-    /// controller's next service pass processes the M0 state change.
+    /// `pm_state` to read M0, which `mhi_pm_m0_transition` sets when the
+    /// device posts its M0 state change, or for an error state. The register
+    /// accessor is synchronous, and often runs in the very task that owns
+    /// the controller, so the event may have to be seen before that task can
+    /// process it. In M2, the state the DEV_WAKE doorbell moves the device
+    /// out of, this looks at the control event ring in host memory every
+    /// `delay_ms(1)` for up to `timeout_ms`. It never polls a device
+    /// register: the device is asleep until the event says otherwise. An
+    /// unprocessed M0 event is proof enough, because only the controller can
+    /// send the device back to M2 and it processes that event first. The
+    /// controller's next service pass runs `mhi_pm_m0_transition`.
+    ///
+    /// A crash ends the wait as in Linux: a SYS_ERR state change on the
+    /// ring, or MHISTATUS read once for a pending `irq[0]` interrupt. Both
+    /// are left for the controller to process.
     /// LINUX-GAP: in any other non-M0 state (DISABLE, POR, M3 — NARF has no
     /// runtime PM, so no `mhi_trigger_resume`) nothing can move the host to
     /// M0 during a synchronous access, and this fails at once where Linux
@@ -402,23 +490,35 @@ impl DevWake {
             return Err(MhiError::new(step::M0_TIMEOUT, pm_state, errno::EIO));
         }
         self.assert(bus, true);
-        if pm_state == pm::M0 {
-            return Ok(());
-        }
-        if pm_state == pm::M2 {
-            let mut waited = 0u32;
-            loop {
-                let state = field_get(MHISTATUS_MHISTATE_MASK, bus.read32(MHISTATUS));
-                if MhiState(state) == MhiState::M0 {
-                    return Ok(());
-                }
-                if waited >= timeout_ms {
-                    break;
-                }
-                delay_ms(1);
-                waited += 1;
+        let mut waited = 0u32;
+        let mut intvec_read = false;
+        let pm_state = loop {
+            // The controller may run on another CPU and get there first.
+            let pm_state = self.vote().pm_state;
+            if pm_state == pm::M0 {
+                return Ok(());
             }
-        }
+            if pm_state != pm::M2 {
+                break pm_state;
+            }
+            match self.pending_state_change() {
+                Some(MhiState::M0) => return Ok(()),
+                Some(_) => break pm::SYS_ERR_DETECT,
+                None => {}
+            }
+            if !intvec_read && bus.intvec_pending() {
+                intvec_read = true;
+                let state = field_get(MHISTATUS_MHISTATE_MASK, bus.read32(MHISTATUS));
+                if MhiState(state) == MhiState::SYS_ERR {
+                    break pm::SYS_ERR_DETECT;
+                }
+            }
+            if waited >= timeout_ms {
+                break pm_state;
+            }
+            delay_ms(1);
+            waited += 1;
+        };
         self.deassert(bus, false);
         Err(MhiError::new(step::M0_TIMEOUT, pm_state, errno::EIO))
     }
@@ -593,8 +693,9 @@ fn dma_wmb() {
 /// `struct mhi_ring` for a DMA ring: `pre_aligned` = `mem`,
 /// `iommu_base` = aligned DMA address, `rp`/`wp` as byte offsets from
 /// `base`.
+#[derive(Clone)]
 struct Ring {
-    mem: Dma,
+    mem: Arc<Dma>,
     base_off: usize,
     iommu_base: u64,
     len: usize,
@@ -622,7 +723,7 @@ impl Ring {
             rp: 0,
             wp: 0,
             db_addr: 0,
-            mem,
+            mem: Arc::new(mem),
         })
     }
     fn el(&self, off: usize) -> MhiRingElement {
@@ -755,7 +856,7 @@ pub struct MhiController<B: MhiBus> {
     sw_ev_rings: u32,
     /// `mhi_ctxt`: channel / event / command context arrays.
     chan_ctxt: Option<Dma>,
-    er_ctxt: Option<Dma>,
+    er_ctxt: Option<Arc<Dma>>,
     cmd_ctxt: Option<Dma>,
     cmd_ring: Option<Ring>,
     bhi: u32,
@@ -784,7 +885,8 @@ pub struct MhiController<B: MhiBus> {
     /// reason so the panel can show it).
     pub failure: Option<MhiError>,
     /// Inside [`Self::sync_power_up`]'s wait, where a SYS_ERR ends bring-up
-    /// even though an RDDM-capable controller skips the SYS_ERROR callback.
+    /// even though an RDDM-capable controller skips the SYS_ERROR callback,
+    /// and where [`Self::service_interrupts`] polls the MHI registers.
     in_sync_power_up: bool,
     pub stats: MhiStats,
     rx: VecDeque<DlPacket>,
@@ -1174,7 +1276,7 @@ impl<B: MhiBus> MhiController<B> {
             ch.ch_state = ch_state::DISABLED;
         }
 
-        let er_ctxt = Dma::alloc(CTXT_SIZE * self.events.len(), mask)?;
+        let er_ctxt = Arc::new(Dma::alloc(CTXT_SIZE * self.events.len(), mask)?);
         for ev in self.events.iter_mut() {
             if ev.offload_ev {
                 continue;
@@ -1203,6 +1305,15 @@ impl<B: MhiBus> MhiController<B> {
         cmd_ctxt.wr64(CTXT_WP, ring.iommu_base);
         cmd_ctxt.wr64(CTXT_RLEN, ring.len as u64);
         dma_wmb();
+        let ctrl = self.events.iter().find_map(|ev| {
+            let ring = ev.ring.as_ref()?;
+            (ev.data_type == ErDataType::Ctrl).then(|| CtrlRingView {
+                er_ctxt: er_ctxt.clone(),
+                ctxt_off: ev.er_index as usize * CTXT_SIZE,
+                ring: ring.clone(),
+            })
+        });
+        self.wake.set_ctrl_ring(ctrl);
         self.cmd_ring = Some(ring);
         self.chan_ctxt = Some(chan_ctxt);
         self.er_ctxt = Some(er_ctxt);
@@ -1297,6 +1408,7 @@ impl<B: MhiBus> MhiController<B> {
     }
 
     fn deinit_dev_ctxt(&mut self) {
+        self.wake.set_ctrl_ring(None);
         self.cmd_ring = None;
         for ev in self.events.iter_mut() {
             ev.ring = None;
@@ -1603,8 +1715,13 @@ impl<B: MhiBus> MhiController<B> {
     // ── interrupt work ───────────────────────────────────────────
 
     /// What the MSI handlers + tasklets do between waits. Every ring is
-    /// examined on every call (see the module doc); `irqs` only feeds
-    /// the statistics and the intvec decision.
+    /// examined on every call: the rings are host memory (see the module
+    /// doc). The intvec handler reads device registers, so it runs only when
+    /// `irq[0]` was taken. This is also called on a timer, and the device
+    /// may be asleep in M2 then. The exception is
+    /// [`Self::sync_power_up`]: ASPM is off for all of it, and a lost MSI
+    /// must not hide a failed boot. With one shared MSI every interrupt
+    /// counts as `irq[0]`, as in Linux; ASPM stays off for that case.
     fn service_interrupts(&mut self) {
         let irqs = self.bus.take_irqs();
         for i in 0..4 {
@@ -1613,7 +1730,9 @@ impl<B: MhiBus> MhiController<B> {
             }
         }
         // mhi_intvec_handler → mhi_intvec_threaded_handler.
-        self.intvec_threaded_handler();
+        if irqs & 1 != 0 || self.in_sync_power_up {
+            self.intvec_threaded_handler();
+        }
         for i in 0..self.events.len() {
             if self.events[i].offload_ev {
                 continue;
@@ -1633,18 +1752,6 @@ impl<B: MhiBus> MhiController<B> {
         }
         let state = self.get_mhi_state();
         let ee = self.get_exec_env();
-        // A first SYS_ERR interrupt can race the firmware's EE transition
-        // to RDDM. Once the PM state is SYS_ERR_DETECT, Linux's generic
-        // transition table will not re-enter that state; recognise the
-        // subsequent RDDM interrupt directly so it still owns the single
-        // ath11k dump-and-reset request.
-        if state == MhiState::SYS_ERR && ee == MhiEe::RDDM && self.rddm_image.is_some() {
-            if self.is_active() {
-                self.status_cb(MhiNotify::EeRddm);
-                self.ee = ee;
-            }
-            return;
-        }
         let mut pm_state = 0;
         if state == MhiState::SYS_ERR {
             mlog!(self, "mhi: system error detected (EE {})", ee.name());
@@ -1717,14 +1824,7 @@ impl<B: MhiBus> MhiController<B> {
         // Reached only without an RDDM image (its allocation failed); WCN6855
         // normally has one and recovers through EE_RDDM above.
         self.reset_request.get_or_insert(MhiNotify::SysError);
-        let st = self.read_reg(0, MHISTATUS);
-        mlog!(
-            self,
-            "mhi: SYS_ERR in EE {} ({:#x}), MHISTATUS {:#x}",
-            ee.name(),
-            ee.0,
-            st
-        );
+        mlog!(self, "mhi: SYS_ERR in EE {} ({:#x})", ee.name(), ee.0);
         self.fail(MhiError::new(step::SYS_ERR, (ee.0 << 8) | 0xff, errno::EIO));
     }
 
@@ -1781,8 +1881,7 @@ impl<B: MhiBus> MhiController<B> {
                 pm_state = self.tryset_pm_state(pm::SYS_ERR_DETECT);
             }
             if pm_state == pm::SYS_ERR_DETECT {
-                let ee = self.get_exec_env();
-                self.sys_err_handler(ee);
+                self.sys_err_handler(self.ee);
             }
         }
         ret.unwrap_or(0)
@@ -1897,8 +1996,7 @@ impl<B: MhiBus> MhiController<B> {
                     MhiState::SYS_ERR => {
                         let pm_state = self.tryset_pm_state(pm::SYS_ERR_DETECT);
                         if pm_state == pm::SYS_ERR_DETECT {
-                            let ee = self.get_exec_env();
-                            self.sys_err_handler(ee);
+                            self.sys_err_handler(self.ee);
                         }
                     }
                     _ => mlog!(self, "mhi: invalid state: {}", new_state.name()),
@@ -3024,9 +3122,10 @@ impl<B: MhiBus> MhiController<B> {
     }
 
     /// The controller after mission mode, from the runtime (on an MHI
-    /// interrupt, and every 100 ms otherwise): the intvec handler (SYS_ERR,
-    /// RDDM), the control event ring (M0 / M1 → M2 / M3 state changes, EE
-    /// events, command completions) and the IPCR rings. A crash shows up
+    /// interrupt, and every 100 ms otherwise): the control event ring (M0 /
+    /// M1 → M2 / M3 state changes, EE events, command completions), the IPCR
+    /// rings and, only if `irq[0]` was taken, the intvec handler (SYS_ERR,
+    /// RDDM). The periodic call reads no device register. A crash shows up
     /// in [`Self::take_reset_request`].
     ///
     /// `mhi_pm_st_worker` items queued now (an EE event re-announcing
