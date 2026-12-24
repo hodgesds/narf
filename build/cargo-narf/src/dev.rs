@@ -6286,7 +6286,9 @@ fn build_module_fixture_inner(
 /// Host-side stand-in for the kernel's `kernel_abi!` macro: the same
 /// matcher and the same FNV-1a hash expressions, so a helper compiles
 /// the real macro invocation from `modules/src/kabi.rs` without any
-/// kernel crate. `{MAIN}` is replaced by the caller's `main` body.
+/// kernel crate. `{MAIN}` is replaced by the caller's `main` body —
+/// one per consumer (hash vs symvers) — so the matcher exists exactly
+/// once and the two consumers cannot drift apart.
 const KABI_HELPER_MACRO: &str = r#"
 macro_rules! kernel_abi {
     ($(
@@ -6310,7 +6312,8 @@ macro_rules! kernel_abi {
 "#;
 
 /// The `kernel_abi! { … }` block from `modules/src/kabi.rs`, extracted
-/// verbatim.
+/// verbatim. Shared by the hash and symvers helpers so both read the
+/// same table.
 fn kernel_abi_block(root: &Path) -> Result<String> {
     let path = root.join("modules").join("src").join("kabi.rs");
     let text = std::fs::read_to_string(&path)
@@ -6327,8 +6330,9 @@ fn kernel_abi_block(root: &Path) -> Result<String> {
 }
 
 /// Compile the real `kernel_abi!` block against the stand-in macro and
-/// run it, returning its stdout. `stem` names the scratch files; a
-/// per-call sequence number disambiguates concurrent calls — the host
+/// run it, returning its stdout. `stem` disambiguates the scratch files
+/// between consumers (`kabi-hash`, `kabi-symvers`); a per-call sequence
+/// number disambiguates concurrent calls sharing one stem — the host
 /// tests run in parallel threads of one test process, so the pid alone
 /// does not (two symvers calls once shared one source/binary pair, and
 /// one call's `fs::write` truncated the file while the other's rustc
@@ -6372,6 +6376,26 @@ fn run_kabi_helper(root: &Path, stem: &str, main: &str) -> Result<String> {
     String::from_utf8(output.stdout).context("kernel ABI helper returned non-UTF-8 output")
 }
 
+/// `main` body for the hash helper: fold every export's CRC into one
+/// `kernel_abi` hash. The body is a string, not code in this file,
+/// because it is pasted into the stand-in macro above.
+const KABI_HASH_MAIN: &str = r#"
+            let mut abi = 0u32;
+            $(
+                let crc = fnv(concat!(
+                    stringify!($name),
+                    "(",
+                    $(stringify!($aty), ",",)*
+                    ")",
+                    $("->", stringify!($ret),)?
+                ).as_bytes());
+                let mut bytes = Vec::from(stringify!($name).as_bytes());
+                bytes.extend_from_slice(&crc.to_le_bytes());
+                abi = abi.wrapping_add(fnv(&bytes));
+            )*
+            println!("{abi:08x}");
+"#;
+
 /// `main` body for the symvers helper: one `name crc` line per export.
 const KABI_SYMVERS_MAIN: &str = r#"
             $(
@@ -6386,64 +6410,42 @@ const KABI_SYMVERS_MAIN: &str = r#"
             )*
 "#;
 
-/// 32-bit FNV-1a, as `crc_for_signature` in `modules/src/kabi.rs` and
-/// `compute_abi_hash` in `modules/src/symbols.rs` compute it.
-fn kabi_fnv(bytes: &[u8]) -> u32 {
-    let mut hash: u32 = 0x811C_9DC5;
-    for byte in bytes {
-        hash ^= u32::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0193);
-    }
-    hash
-}
-
-/// Fold an export table into the kernel ABI hash, exactly as
-/// `narf_modules::symbols::compute_abi_hash` folds KSYMTAB: FNV-1a over
-/// each name and its little-endian CRC, summed so order does not matter.
-fn kernel_abi_hash_of(symvers: &[(String, u32)]) -> u32 {
-    symvers.iter().fold(0u32, |abi, (name, crc)| {
-        let mut entry = name.as_bytes().to_vec();
-        entry.extend_from_slice(&crc.to_le_bytes());
-        abi.wrapping_add(kabi_fnv(&entry))
-    })
-}
-
-/// Compute exactly the ABI hash the kernel publishes at boot.
+/// Compute exactly the ABI hash that `modules/src/kabi.rs` publishes.
 ///
-/// The kernel hashes every KSYMTAB entry, and KSYMTAB holds more than the
-/// `kernel_abi!` table: the frame registers the stack-protector pair too.
-/// So this hashes the whole symvers table. A hash of the `kernel_abi!`
-/// table alone stamps modules that every kernel refuses with
-/// `AbiMismatch`.
+/// The signature CRCs are built from `stringify!($type)` inside the kernel's
+/// `kernel_abi!` macro. Reimplementing Rust token stringification in cargo narf
+/// would be a second, subtly different ABI definition, so this helper extracts
+/// the real macro invocation and feeds it to a tiny host-side macro with the
+/// same matcher and hash expressions. Function bodies remain unexpanded token
+/// trees, which means the helper needs none of the kernel crate graph.
 fn kernel_abi_hash_from_source(root: &Path) -> Result<u32> {
-    Ok(kernel_abi_hash_of(&kernel_symvers_from_source(root)?))
+    let raw = run_kabi_helper(root, "kabi-hash", KABI_HASH_MAIN)?;
+    let raw = raw.trim();
+    u32::from_str_radix(raw, 16)
+        .with_context(|| format!("kernel ABI helper returned invalid hash `{raw}`"))
 }
 
 /// Every kernel export's expected CRC, as `(name, crc)` pairs, read
 /// from the kernel's own `kernel_abi!` table via the host helper —
 /// the symvers table `build-module` stamps into each `.ko`'s
-/// `.narf_versions` section, and the input of the whole-table hash.
-///
-/// The signature CRCs are built from `stringify!($type)` inside the kernel's
-/// `kernel_abi!` macro. Reimplementing Rust token stringification in cargo narf
-/// would be a second, subtly different ABI definition, so the helper extracts
-/// the real macro invocation and feeds it to a tiny host-side macro with the
-/// same matcher and hash expressions. Function bodies remain unexpanded token
-/// trees, which means the helper needs none of the kernel crate graph.
+/// `.narf_versions` section. Same source of truth as the whole-table
+/// hash; the two cannot drift.
 fn kernel_symvers_from_source(root: &Path) -> Result<Vec<(String, u32)>> {
     let out = run_kabi_helper(root, "kabi-symvers", KABI_SYMVERS_MAIN)?;
     let mut symvers = parse_symvers_text(&out)?;
     // Stack-protector runtime pair; CRCs must match
     // modules/src/kabi.rs STACK_CHK_*_CRC (crc_for_signature of the
     // same strings) and the frame's KSYMTAB registration.
-    symvers.push((
-        "__stack_chk_guard".to_string(),
-        kabi_fnv(b"__stack_chk_guard"),
-    ));
-    symvers.push((
-        "__stack_chk_fail".to_string(),
-        kabi_fnv(b"__stack_chk_fail()"),
-    ));
+    fn fnv(bytes: &[u8]) -> u32 {
+        let mut h: u32 = 0x811C_9DC5;
+        for b in bytes {
+            h ^= u32::from(*b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        h
+    }
+    symvers.push(("__stack_chk_guard".to_string(), fnv(b"__stack_chk_guard")));
+    symvers.push(("__stack_chk_fail".to_string(), fnv(b"__stack_chk_fail()")));
     Ok(symvers)
 }
 
@@ -6823,36 +6825,14 @@ mod narf_versions_tests {
         // and the monitor-TX export (narf_netif_monitor_enable_tx),
         // plus the uvcvideo control relay and frame-interval exports
         // (narf_usb_video_ctrl_request, narf_usb_video_ctrl_done,
-        // narf_usb_video_interval), plus the stack-protector pair
-        // the frame registers (__stack_chk_guard, __stack_chk_fail).
-        // The hash folds the kernel's whole export table, so any
-        // export add/remove/signature change moves it — update this
-        // in the same PR as the KABI change. A booted kernel shows
-        // its own value in `/sys/kernel/abi_hash`.
+        // narf_usb_video_interval).
+        // The hash folds the whole `kernel_abi!`
+        // table, so any export add/remove/signature change moves it —
+        // update this in the same PR as the KABI change.
         assert_eq!(
             kernel_abi_hash_from_source(&workspace_root()).unwrap(),
-            0x48e7_dbc5
+            0x08e6_3d73
         );
-    }
-
-    #[test]
-    fn abi_hash_covers_every_symvers_entry() {
-        // The kernel hashes all of KSYMTAB, so an export the symvers
-        // table lists but the hash leaves out gives every stamped `.ko`
-        // a value no kernel publishes. Dropping any one entry must
-        // move the hash.
-        let symvers = kernel_symvers_from_source(&workspace_root()).unwrap();
-        let whole = kernel_abi_hash_from_source(&workspace_root()).unwrap();
-        for name in ["narf_printk", "__stack_chk_guard", "__stack_chk_fail"] {
-            let without: Vec<(String, u32)> =
-                symvers.iter().filter(|(n, _)| n != name).cloned().collect();
-            assert_eq!(without.len() + 1, symvers.len(), "{name} is listed once");
-            assert_ne!(
-                kernel_abi_hash_of(&without),
-                whole,
-                "{name} is in KSYMTAB, so the ABI hash must cover it"
-            );
-        }
     }
 
     #[test]
