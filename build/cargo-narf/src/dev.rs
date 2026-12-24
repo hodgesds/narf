@@ -10823,6 +10823,63 @@ fn musl_case_group(cmd: &str) -> &'static str {
 // legacy adapter's 1024x768 console mode.
 const VIRTIO_MODETEST_CASE: (&str, &str) = ("modetest -M virtio_gpu", "(1280x800)");
 
+/// How long the console has to stay silent, with the shell's prompt back,
+/// before a program that has not printed its success line counts as ended.
+///
+/// The shell waits for the program that it runs, so nothing should follow the
+/// prompt. The silence is for a program that leaves a child behind, which may
+/// still have something to print.
+const DEMO_QUIET: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// What the console did while a demo runs.
+struct DemoProgress {
+    /// How much output there was at the last look.
+    seen: usize,
+    /// When it last grew, since the program was started.
+    grew_at: std::time::Duration,
+}
+
+impl DemoProgress {
+    fn new(seen: usize) -> Self {
+        Self {
+            seen,
+            grew_at: std::time::Duration::ZERO,
+        }
+    }
+
+    /// With `len` bytes of output after `elapsed`: is the program over, and
+    /// nothing more to come from it?
+    fn ended(&mut self, len: usize, prompt_is_back: bool, elapsed: std::time::Duration) -> bool {
+        if len != self.seen {
+            self.seen = len;
+            self.grew_at = elapsed;
+        }
+        prompt_is_back && elapsed.saturating_sub(self.grew_at) >= DEMO_QUIET
+    }
+}
+
+#[cfg(test)]
+mod demo_progress_tests {
+    use super::{DemoProgress, DEMO_QUIET};
+    use std::time::Duration;
+
+    #[test]
+    fn a_demo_ends_after_a_silence_at_the_prompt() {
+        let second = Duration::from_secs(1);
+        let mut progress = DemoProgress::new(10);
+        // Silent without a prompt: it still runs.
+        assert!(!progress.ended(10, false, DEMO_QUIET * 5));
+        // The failure and the prompt come together. The silence starts there.
+        let at = DEMO_QUIET * 6;
+        assert!(!progress.ended(50, true, at));
+        assert!(!progress.ended(50, true, at + DEMO_QUIET - second));
+        // Output after the prompt starts it again.
+        assert!(!progress.ended(60, true, at + DEMO_QUIET));
+        assert!(!progress.ended(60, true, at + DEMO_QUIET * 2 - second));
+        assert!(progress.ended(60, true, at + DEMO_QUIET * 2));
+    }
+}
+
 /// Boot a single musl-demo case up to `attempts` times, returning true once
 /// it passes. Retries on BOTH an assertion miss and a boot-level error
 /// (e.g. "QEMU EOF before login" — GHA's TCG occasionally dies before the
@@ -15903,7 +15960,8 @@ fn stress_bench_cmd(args: &BuildArgs) -> Result<()> {
 /// pairs in that single VM, rather than one boot per command. Each
 /// command is typed at the `narf> ` prompt; it passes when its
 /// `expect` token appears (CR/LF-terminated) before the echo timeout
-/// and the shell returns to a prompt afterward. Returns
+/// and the shell returns to a prompt afterward. It fails early when the
+/// prompt is back without the token ([`DEMO_QUIET`]). Returns
 /// `(passed, failed)`.
 ///
 /// This keeps the full multi-vCPU/NUMA machine (so concurrency bugs
@@ -16232,7 +16290,27 @@ fn run_interactive_multi(
             break;
         }
 
-        match wait_for(pre, expect.as_bytes(), true, echo_to) {
+        // A program that fails says so and exits. Waiting the whole
+        // `echo_to` for it, in CI half of the job's time limit, kept the
+        // cases after the second failure from running at all. One that hangs
+        // gets all of it.
+        let started = std::time::Instant::now();
+        let mut progress = DemoProgress::new(pre);
+        let mut ended = false;
+        let reply = loop {
+            match wait_for(pre, expect.as_bytes(), true, Duration::from_millis(500)) {
+                Wait::TimedOut => {}
+                done => break done,
+            }
+            let len = captured.lock().map(|g| g.len()).unwrap_or(pre);
+            let prompt_is_back = scan(pre, b"narf> ", false).is_some();
+            ended = progress.ended(len, prompt_is_back, started.elapsed());
+            if ended || started.elapsed() >= echo_to {
+                break Wait::TimedOut;
+            }
+        };
+        let hangs = matches!(reply, Wait::TimedOut) && !ended;
+        match reply {
             Wait::Found(_) => {
                 passed += 1;
                 println!("cargo narf smoke musl-demo: ok — `{cmdline}` saw `{expect}`");
@@ -16240,9 +16318,13 @@ fn run_interactive_multi(
             Wait::TimedOut => {
                 failed += 1;
                 failed_cases.push((cmdline.to_string(), expect.to_string()));
-                eprintln!(
-                    "musl-demo: `{cmdline}` failed: did not see `{expect}` within {echo_secs}s"
-                );
+                if ended {
+                    eprintln!("musl-demo: `{cmdline}` failed: it ended without `{expect}`");
+                } else {
+                    eprintln!(
+                        "musl-demo: `{cmdline}` failed: did not see `{expect}` within {echo_secs}s"
+                    );
+                }
             }
             Wait::Died(why) => {
                 failed += 1;
@@ -16260,11 +16342,19 @@ fn run_interactive_multi(
         // child's output, so the next prompt can land on either side
         // of the token. From `pre` (just after the previous prompt)
         // the first `narf> ` is unambiguously this command's prompt.
-        match wait_for(pre, b"narf> ", false, prompt_to) {
+        // A program that used up its time without giving it back hangs: a
+        // second long wait would not change that.
+        let prompt_wait = if hangs {
+            prompt_to.min(DEMO_QUIET)
+        } else {
+            prompt_to
+        };
+        match wait_for(pre, b"narf> ", false, prompt_wait) {
             Wait::Found(end) => cursor = end,
             Wait::TimedOut => {
                 aborted = Some(format!(
-                    "shell did not return to a prompt within {prompt_secs}s after `{cmdline}`"
+                    "shell did not return to a prompt within {}s after `{cmdline}`",
+                    prompt_wait.as_secs()
                 ));
                 break;
             }
