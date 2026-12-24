@@ -504,6 +504,74 @@ fn smoke_abi_ptrace_sigkill_ends_trap_and_stop() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_ptrace_sigkill_ends_trap_and_stop);
 
+/// [`SIB_TASK`] makes a timer that sends SIGKILL as `notify` says, and it
+/// expires while the harness task runs.
+fn kill_by_timer(notify: i32, tid: u64) -> Result<(), &'static str> {
+    set_task(SIB_TASK);
+    let armed = crate::abi_timer_signal_tests::create(SIGKILL, notify, tid, 0).and_then(|id| {
+        let soon = [0u64, 0, 0, 1];
+        let set = call(
+            Syscall::TimerSettime.raw(),
+            a3(id, 0, soon.as_ptr() as u64, 0),
+        );
+        (set == Some(0)).then_some(()).ok_or("timer_settime failed")
+    });
+    set_task(FAKE_TASK);
+    armed?;
+    let killed = || task_fatal_signal_pending(SIB_TASK);
+    if crate::abi_time_tests::let_timers_run(500_000_000, killed) {
+        Ok(())
+    } else {
+        Err("the timer did not send its SIGKILL")
+    }
+}
+
+/// So does a SIGKILL from a timer, which is sent from an interrupt: to a thread
+/// in a trap, and to a process that is stopped.
+fn smoke_abi_ptrace_timer_sigkill_ends_trap_and_stop() -> TestResult {
+    const SIGEV_SIGNAL: i32 = 0;
+    const SIGEV_THREAD_ID: i32 = 4;
+    let trapped = with_tracee(|| {
+        trap_seized(0)?;
+        kill_by_timer(SIGEV_THREAD_ID, SIB_TID)?;
+        if jobctl::flags(SIB_TASK) & jobctl::TRACED != 0 {
+            return Err("a timer's SIGKILL left the thread in its trap");
+        }
+        Ok(())
+    });
+    if !matches!(trapped, TestResult::Pass) {
+        return trapped;
+    }
+    with_tracee(|| {
+        for task in [LEADER_TASK, SIB_TASK] {
+            jobctl::__test_update(task, 0, jobctl::STOPPED);
+        }
+        kill_by_timer(SIGEV_SIGNAL, 0)?;
+        // One thread takes it and ends the process.
+        let next = |task| crate::handlers::pick_deliverable(task, u64::MAX);
+        let woken = [LEADER_TASK, SIB_TASK].into_iter().any(|task| {
+            jobctl::flags(task) & jobctl::STOPPED == 0
+                && next(task).is_some_and(|(signum, _)| signum == SIGKILL)
+        });
+        if !woken {
+            return Err("a timer's SIGKILL left the process stopped");
+        }
+        // The thread that it was for exits instead of taking it.
+        for task in [LEADER_TASK, SIB_TASK] {
+            jobctl::__test_update(task, 0, jobctl::STOPPED);
+        }
+        crate::handlers::retarget_shared_pending(LEADER_TASK, u64::MAX);
+        if jobctl::flags(SIB_TASK) & jobctl::STOPPED != 0 {
+            return Err("a SIGKILL that another thread left behind did not end the stop");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_ptrace_timer_sigkill_ends_trap_and_stop
+);
+
 /// SIGKILL is the next signal that a thread takes, before one with a lower
 /// number (`get_signal`): a tracee that was trapped for a SIGABRT ends by the
 /// SIGKILL, with that SIGABRT pending again.
