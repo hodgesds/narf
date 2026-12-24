@@ -236,8 +236,14 @@ softirq-context pump (net spec §3, "Receive pumps in softirq context"):
 Interactive class, one bounded `softirq_run` per interrupt, the vector
 re-enabled (ITR update, then EIMS) only when a poll leaves the ring empty,
 and a Default-class deferral task on the same CPU for work left after the
-softirq bound. igb (vector on the probe CPU) and e1000 (vector on the boot
-CPU) receive pumps follow the same model. The frame-ring transmit consumer and the 10 ms
+softirq bound. The igb, e1000, e100, genet and Atlantic (its PTP queue too) receive
+pumps follow the same model. The pump of a NIC with a vector but
+without softirq bounds (i40e, r8169, rtl8125) is an irq thread of that vector;
+the pumps of a NIC that polls (atheros, forcedeth, ixgbe, mlx4, mlx5, rtl8126,
+rtl8127, rtl8139, tg3, vmxnet3) share one CPU for the device, picked when it
+comes up. `narf_net::napi::PollGate` keeps a pump out while reset, suspend or
+resume runs on another CPU. Transmit consumers, link, service and recovery
+tasks run on any CPU. The frame-ring transmit consumer and the 10 ms
 maintenance worker have no queue locality and are spawned with
 `TaskSpec::kernel_any()`, never on the boot CPU by default.
 

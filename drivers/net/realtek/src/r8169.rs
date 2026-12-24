@@ -549,6 +549,9 @@ pub struct RtlNic {
     /// Set by `suspend`, cleared by `resume`: the datapath gates
     /// refuse TX and RX while this is set (issue #793).
     suspended: AtomicBool,
+    /// Keeps the receive pump off the device while `suspend`, `resume` and
+    /// the like reprogram it, on whatever CPUs the two run.
+    poll_gate: narf_net::napi::PollGate,
     /// IDT vector wired to MSI-X entry 0, when MSI-X is enabled.
     irq_vector: IrqSafeSpinLock<Option<u8>>,
     /// Live MSI-X table — kept alive so the device's MSI-X enable
@@ -722,6 +725,7 @@ impl RtlNic {
             wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
             link_up: false,
             suspended: AtomicBool::new(false),
+            poll_gate: narf_net::napi::PollGate::new(),
             irq_vector: IrqSafeSpinLock::new(None),
             msix: IrqSafeSpinLock::new(None),
             msi: IrqSafeSpinLock::new(None),
@@ -1739,6 +1743,9 @@ impl RtlNic {
         // — the epoch lets it report `TxTimeout` instead of a
         // success it did not earn.
         self.tx_epoch.fetch_add(1, Ordering::Release);
+        // `rtl8169_cleanup` disables NAPI first, `rtl_reset_work` enables it
+        // again once the rings are fresh.
+        let _stopped = self.poll_gate.stop();
         let result = self.reset_work().await;
         self.recovering.store(false, Ordering::Release);
         if result.is_ok() {
@@ -1901,6 +1908,7 @@ impl RtlNic {
             return Ok(());
         }
         if self.is_up() {
+            let _stopped = self.poll_gate.stop();
             run_sync(self.down());
         }
         crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
@@ -1917,6 +1925,7 @@ impl RtlNic {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
+        let _stopped = self.poll_gate.stop();
         let ver = self.ver();
         let mut regs = crate::features::MmioRegs(&self.mmio);
         // SAFETY: this controller owns BAR2.
@@ -1990,6 +1999,7 @@ impl RtlNic {
     /// bus layer owns PCI power states).
     pub fn shutdown(&self) {
         if self.is_up() {
+            let _stopped = self.poll_gate.stop();
             run_sync(self.down());
         }
         let mut regs = crate::features::MmioRegs(&self.mmio);
@@ -2325,10 +2335,16 @@ fn spawn_pumps(
     rx_prod: Producer<Frame, RX_RING_N>,
     tx_cons: Consumer<Frame, TX_RING_N>,
 ) {
-    let d1 = device.clone();
-    narf_scheduler::spawn(async move {
-        r8169_napi_pump(d1, rx_prod).await;
-    });
+    // NAPI polls on the CPU that takes the interrupt.
+    let pump = r8169_napi_pump(device.clone(), rx_prod);
+    match device.irq_vector() {
+        Some(vector) => {
+            narf_interrupts::irq_thread::spawn_irq_thread(vector, pump);
+        }
+        None => {
+            narf_scheduler::spawn_with_spec(pump, narf_net::napi::polled_pump_spec());
+        }
+    }
 
     let d2 = device.clone();
     narf_scheduler::spawn(async move {
@@ -2368,6 +2384,12 @@ async fn r8169_napi_pump(device: Arc<RtlNic>, mut rx_prod: Producer<Frame, RX_RI
         let waiter = device.irq_vector().map(|v| {
             narf_interrupts::wait_for_irq_until(v, narf_time::Deadline::after_ms(IDLE_WAIT_MS))
         });
+        // Out while a reset, suspend or resume runs on another CPU: those
+        // rewrite the rings and use the same OCP window.
+        let Some(pass) = device.poll_gate.enter() else {
+            narf_time::sleep_ms(1).await;
+            continue;
+        };
         let status = device.ack_isr();
         if status == 0xffff {
             // `(status & 0xffff) == 0xffff` -> IRQ_NONE: not our chip
@@ -2376,6 +2398,7 @@ async fn r8169_napi_pump(device: Arc<RtlNic>, mut rx_prod: Producer<Frame, RX_RI
                 last_sample = crate::publish::LinkSample::DOWN;
                 crate::publish::publish_link(device.ifname(), last_sample);
             }
+            drop(pass);
             narf_time::sleep_ms(IDLE_WAIT_MS).await;
             continue;
         }
@@ -2399,6 +2422,7 @@ async fn r8169_napi_pump(device: Arc<RtlNic>, mut rx_prod: Producer<Frame, RX_RI
             work += 1;
             deliver_rx(&device, &mut rx_prod, pkt, csum);
         }
+        drop(pass);
         if work == NAPI_BUDGET {
             // Budget exhausted: poll again before sleeping.
             drop(waiter);
@@ -3248,6 +3272,7 @@ mod tests {
                 wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
                 link_up: true,
                 suspended: AtomicBool::new(false),
+                poll_gate: narf_net::napi::PollGate::new(),
                 irq_vector: IrqSafeSpinLock::new(None),
                 msix: IrqSafeSpinLock::new(None),
                 msi: IrqSafeSpinLock::new(None),
