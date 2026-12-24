@@ -4757,7 +4757,9 @@ fn smoke_dsack_is_sent_once() -> TestResult {
         tick(id);
         sacks_of(&drain())
     };
-    let steps: [(usize, usize, &[(u32, u32)]); 8] = [
+    // From, to, and the blocks of the answer.
+    type Step<'a> = (usize, usize, &'a [(u32, u32)]);
+    let steps: [Step<'_>; 8] = [
         (0, 100, &[]),
         // All of it again.
         (0, 100, &[(0, 100)]),
@@ -4937,4 +4939,24 @@ fn smoke_segment_still_in_its_device_queue_is_not_resent() -> TestResult {
 kernel_test_in!(
     "net/tcp/robust",
     smoke_segment_still_in_its_device_queue_is_not_resent
+);
+
+/// A device that never says that it is done with a segment does not keep the
+/// connection from resending it.
+fn smoke_segment_long_in_its_device_queue_is_resent() -> TestResult {
+    let (nic, id, _) = backpressure_conn("txbp17", [10, 111, 0, 1], 7_938);
+    if send(id, &pattern(1000)) != Ok(1000) || nic.held().len() != 1 {
+        return TestResult::Fail("setup: the device does not hold the segment");
+    }
+    let _ = __with_tcb_mut(id, |t| age(t, 1, 2_000));
+    force_rto(id);
+    let held = nic.held();
+    if held.len() != 2 || tcp_parts(&held[1]).0 != 0x10000 {
+        return TestResult::Fail("a segment the device never completed was not resent");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_segment_long_in_its_device_queue_is_resent
 );

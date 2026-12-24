@@ -1969,6 +1969,10 @@ pub(crate) fn resend_len(t: &Tcb, seq: u32, mss: u32) -> u32 {
     }
 }
 
+/// How long a segment can wait in its device queue: more than any driver takes
+/// to report a frame that it has sent.
+const HOST_QUEUE_MAX_NS: u64 = 1_000_000_000;
+
 /// `skb_still_in_host_queue`: the device has not transmitted the segment at
 /// `seq` yet. "In this case, there is very little point doing a retransmit";
 /// the wake pass resumes the connection when the device is done with some of
@@ -1978,9 +1982,14 @@ pub(crate) fn resend_len(t: &Tcb, seq: u32, mss: u32) -> u32 {
 /// this one if it holds as much as this one and all after it make. Only new
 /// data is charged to the connection, so of a segment resent before nothing
 /// is known, as with a device that has no transmit queue of its own.
+///
+/// Linux asks for each skb. Here the bytes are counted for the connection, and
+/// a device may complete frames out of order or lose a completion, so after
+/// [`HOST_QUEUE_MAX_NS`] a segment counts as sent.
 fn still_in_host_queue(t: &Tcb, seq: u32) -> bool {
-    /// The least an Ethernet, an IPv4 and a TCP header take.
-    const HEADERS: u64 = 54;
+    // An Ethernet, an IP and a TCP header.
+    let fixed: u64 = if t.is_ipv6 { 74 } else { 54 };
+    let headers = fixed + super::options::data_options_len(&t.opts, 0) as u64;
     let Some(bind) = t.tx_bind.as_ref() else {
         return false;
     };
@@ -1992,13 +2001,17 @@ fn still_in_host_queue(t: &Tcb, seq: u32) -> bool {
         // A FIN alone is not charged.
         let data = r.len.saturating_sub(u32::from(r.flags & FLAG_FIN != 0));
         if data != 0 {
-            held += u64::from(data) + HEADERS;
+            held += u64::from(data) + headers;
         }
         if seq_gt(r.seq, seq) {
             continue;
         }
         let least = u32::try_from(held).unwrap_or(u32::MAX);
-        if data == 0 || r.retransmitted || !bind.account.throttle(least - 1) {
+        if data == 0
+            || r.retransmitted
+            || elapsed_ns(r.sent_at_cycles) >= HOST_QUEUE_MAX_NS
+            || !bind.account.throttle(least - 1)
+        {
             return false;
         }
         stat(t, Mib::SpuriousRtxHostQueues);

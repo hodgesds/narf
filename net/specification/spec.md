@@ -2992,7 +2992,9 @@ round trip of a delivered part from the oldest, so it never finds a loss early.
 
 A segment that is still in the transmit queue of its device is not resent
 (`skb_still_in_host_queue`); the connection goes on when the device has sent
-some of what it holds. A device without `TxBackpressure` does not tell.
+some of what it holds. A device without `TxBackpressure` does not tell. The
+bytes are counted for the connection, not for each segment, so a second after a
+segment was given to the device it counts as sent.
 
 A segment the local queue or device drops puts the connection in CWR
 (`tcp_enter_cwr`), with one reduction until data sent later is acknowledged.
