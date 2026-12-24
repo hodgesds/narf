@@ -100,11 +100,14 @@ memory-window ownership and do not use this control-register path.
   kernel-stack setting.
 - An RX forwarder runs on the CPU that its pair's MSI-X vector is delivered to
   (Linux runs `virtnet_poll` on the CPU that took the interrupt) and moves with
-  the vector (`/proc/irq/<n>/smp_affinity`, CPU hotplug). Pairs without a vector
+  the vector (`/proc/irq/<n>/smp_affinity`, CPU hotplug), between two rounds, so
+  that GRO holds no segment on the old CPU. Pairs without a vector
   poll beside the first pair that has one; a device without any polls on
-  `napi::polled_pump_cpu()`. New user tasks are placed off these CPUs
-  (`narf_scheduler::reserve_rx_forwarder_cores`). In kernel-test builds the
-  forwarders stay on the CPU that registered the device.
+  `napi::polled_pump_cpu()`. New user tasks are placed off the CPUs where the
+  forwarders start (`narf_scheduler::reserve_rx_forwarder_cores`); this is a
+  hint, and it does not follow a vector that moves later. In kernel-test builds
+  (the crate's `kernel-test` feature, which `frame`'s enables) the forwarders
+  stay on the CPU that registered the device.
 - virtio-gpu exposes `offered_features()`, `host_offers_virgl()`, and
   `virgl_enabled()`. The first two report the pre-negotiation host offer;
   `virgl_enabled()` is true only after immutable negotiation accepts

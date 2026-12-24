@@ -100,23 +100,26 @@ pub(crate) fn place_rx_forwarders(
 
 /// `irq_thread_check_affinity` for a forwarder: when the placement of
 /// `vector` changed since `seen`, bind the running task to the CPU that the
-/// vector is delivered to now.
-fn follow_rx_vector(vector: u8, seen: &mut Option<u32>) {
+/// vector is delivered to now. Whether the task still has to go there, which
+/// it does at its next switch.
+fn follow_rx_vector(vector: u8, seen: &mut Option<u32>) -> bool {
+    use narf_scheduler::affinity::{CpuId, CpuSet};
     if cfg!(feature = "kernel-test") {
-        return;
+        return false;
     }
     let generation = narf_interrupts::affinity::thread_affinity_generation(vector);
     if *seen == Some(generation) {
-        return;
+        return false;
     }
     *seen = Some(generation);
-    if let Some(cpu) = narf_interrupts::affinity::irq_effective_cpu(vector) {
-        use narf_scheduler::affinity::{CpuId, CpuSet};
-        let _ = narf_scheduler::set_task_affinity(
-            narf_scheduler::current_task_id(),
-            CpuSet::single(CpuId(cpu as u32)),
-        );
-    }
+    let Some(cpu) = narf_interrupts::affinity::irq_effective_cpu(vector) else {
+        return false;
+    };
+    let bound = narf_scheduler::set_task_affinity(
+        narf_scheduler::current_task_id(),
+        CpuSet::single(CpuId(cpu as u32)),
+    );
+    bound.is_ok() && narf_lib::percpu::current_cpu() != cpu
 }
 
 /// Account one RX polling round and report whether the fast-poll quantum has
@@ -2155,9 +2158,9 @@ impl VirtioNetPci {
     /// segments fanned across queues 0,1,0,1… — the host re-steered its RX
     /// every round and the flow never settled on one forwarder/CPU. Hashing
     /// the 4-tuple keeps a flow pinned to one TX queue → one RX queue → one
-    /// forwarder (pair K → CPU K), i.e. the connection becomes sticky to a
-    /// core (Linux RSS+RFS). Falls back to round-robin for ARP / IPv6 /
-    /// non-TCP-UDP, which are low-volume and don't need affinity.
+    /// forwarder, on the CPU of that queue's interrupt, i.e. the connection
+    /// becomes sticky to a core (Linux RSS+RFS). Falls back to round-robin for
+    /// ARP / IPv6 / non-TCP-UDP, which are low-volume and don't need affinity.
     ///
     /// `frame` is the Ethernet frame (no virtio header). The hash is
     /// symmetric in (src,dst) so it composes with later worker co-location.
@@ -4124,10 +4127,13 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
                 loop {
                     // The interrupt was moved (`/proc/irq`, irqbalance, a CPU
                     // that went offline): go with it, as
-                    // `irq_thread_check_affinity` does. The move is at the
-                    // next wait, after this round's GRO flush.
-                    if let Some(vector) = irq {
-                        follow_rx_vector(vector, &mut placement);
+                    // `irq_thread_check_affinity` does. The last round's GRO
+                    // flush left nothing behind here, and this one starts on
+                    // the new CPU: a switch in the middle of it would leave the
+                    // segments that GRO holds on the old one.
+                    if irq.is_some_and(|vector| follow_rx_vector(vector, &mut placement)) {
+                        narf_scheduler::yield_now().await;
+                        continue;
                     }
                     // The GUEST_CSUM verdict and the native XDP program
                     // (`rq->xdp_prog`, read once per NAPI poll) for this
