@@ -43,8 +43,8 @@ use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use crate::fuse::*;
 use crate::{
     DirEntry, DirOps, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance, FsIoctlReply,
-    FsMappingRange, FsStat, FsStatx, FsStatxTimestamp, MessageOps, Mode, ModeCheck, NsOwner, Stat,
-    POLL_IN, POLL_OUT,
+    FsMappingRange, FsStat, FsStatx, FsStatxTimestamp, MessageFetch, MessageOps, Mode, ModeCheck,
+    NsOwner, Stat, POLL_IN, POLL_OUT,
 };
 
 /// A completed reply from the daemon: the `error` field of the
@@ -65,10 +65,6 @@ struct FuseReplySlot {
     /// [`answer_sizes`] of the request.
     sizes: (usize, usize),
 }
-
-/// The part of a message from an offset on, as the daemon passes it with a
-/// write of `/dev/fuse`.
-type Fetch<'a> = dyn FnMut(usize, &mut [u8]) -> Result<(), FsError> + 'a;
 
 /// The most forgets that one read takes. They are collected under the lock of
 /// the queue.
@@ -126,7 +122,7 @@ fn answer_sizes(opcode: FuseOpcode, body: &[u8]) -> (usize, usize) {
 }
 
 /// `len` bytes from `at` on, for which there may be no memory.
-fn fetch_bytes(at: usize, len: usize, fetch: &mut Fetch<'_>) -> Result<Vec<u8>, FsError> {
+fn fetch_bytes(at: usize, len: usize, fetch: &mut MessageFetch<'_>) -> Result<Vec<u8>, FsError> {
     /// The most that one call of `fetch` is asked for.
     const PIECE: usize = 1024 * 1024;
     let mut bytes = Vec::new();
@@ -1335,7 +1331,7 @@ impl FuseConnection {
     /// have. It has answered it, or the connection is gone. The header decides,
     /// and is fetched once; what follows it is fetched when it is known to be
     /// asked for.
-    fn write_message(&self, len: usize, fetch: &mut Fetch<'_>) -> Result<usize, FsError> {
+    fn write_message(&self, len: usize, fetch: &mut MessageFetch<'_>) -> Result<usize, FsError> {
         /// `-ERESTARTSYS`, which no server may answer.
         const FIRST_KERNEL_ERROR: i32 = 512;
         const EIO: i32 = 5;
@@ -1393,7 +1389,7 @@ impl FuseConnection {
         unique: u64,
         error: i32,
         len: usize,
-        fetch: &mut Fetch<'_>,
+        fetch: &mut MessageFetch<'_>,
     ) -> Result<Vec<u8>, FsError> {
         let (least, most) = if error != 0 || self.background_active.lock().contains(&unique) {
             // Only a success has anything after the header, and a RELEASE has
@@ -1415,7 +1411,7 @@ impl FuseConnection {
 
     /// `fuse_notify`: a message of the daemon's own, with its kind and the length
     /// of what follows the header. EINVAL if it is malformed.
-    fn notified(&self, kind: i32, len: usize, fetch: &mut Fetch<'_>) -> Result<(), FsError> {
+    fn notified(&self, kind: i32, len: usize, fetch: &mut MessageFetch<'_>) -> Result<(), FsError> {
         // The structure in front, or as much of it as there is. None is longer.
         const FIXED_MAX: usize = 32;
         let front = fetch_bytes(0, len.min(FIXED_MAX), fetch)?;
@@ -2014,11 +2010,7 @@ impl MessageOps for DevFuse {
 
     /// Daemon write: parse a reply (`fuse_out_header` + body) and complete
     /// the matching in-flight request, waking its parked VFS caller.
-    fn write_message(
-        &self,
-        len: usize,
-        fetch: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), FsError>,
-    ) -> Result<usize, FsError> {
+    fn write_message(&self, len: usize, fetch: &mut MessageFetch<'_>) -> Result<usize, FsError> {
         // `fuse_get_dev`: nothing is mounted on it yet.
         if !self.conn.installed.load(Ordering::Acquire) {
             return Err(FsError::OperationNotPermitted);

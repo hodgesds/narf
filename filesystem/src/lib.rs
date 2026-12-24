@@ -1328,6 +1328,10 @@ pub trait UserIo {
     fn write_user(&self, buf: u64, count: usize, context: &dyn IoctlContext) -> Result<u64, i64>;
 }
 
+/// Copies the part of a message that begins at an offset, for
+/// [`MessageOps::write_message`].
+pub type MessageFetch<'a> = dyn FnMut(usize, &mut [u8]) -> Result<(), FsError> + 'a;
+
 /// `read(2)` and `write(2)` of a device that passes whole messages, one in each
 /// call, like `/dev/fuse`. The syscall layer cuts nothing up on the way and
 /// fills no buffer for a message longer than the next one.
@@ -1344,11 +1348,7 @@ pub trait MessageOps {
     /// Take a message of `len` bytes whole, or refuse it. `fetch` copies the
     /// part of it that begins at its first argument. A device looks at the front
     /// before it finds room for the rest.
-    fn write_message(
-        &self,
-        len: usize,
-        fetch: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), FsError>,
-    ) -> Result<usize, FsError>;
+    fn write_message(&self, len: usize, fetch: &mut MessageFetch<'_>) -> Result<usize, FsError>;
 }
 
 /// Fault-contained userspace access for device ioctls, including nested
