@@ -92,7 +92,7 @@ pub(super) fn types() -> Vec<FileSystemType> {
         Ok(Arc::new(crate::securityfs::SecurityFs::new()))
     }));
     types.push(FileSystemType::new("tracefs", |_| {
-        Ok(Arc::new(crate::MemFs::new("tracefs")))
+        Ok(Arc::new(crate::tracefs::TraceFs::new()))
     }));
     types.push(FileSystemType::new("configfs", |_| {
         Ok(Arc::new(crate::MemFs::new("configfs")))

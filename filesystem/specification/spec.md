@@ -105,11 +105,25 @@ registers `DebugDir::set_refresh(owner, fn())`: the hooks run, with no
 tree lock held, before the VFS looks up or lists that directory, and only
 make idempotent builder calls. `debugfs::register_dir(name: &'static str,
 dir: Arc<dyn DirOps>)` (Linux `debugfs_create_dir(name, NULL)`; a taken name
-or `sched` is `AlreadyExists`) and `debugfs::unregister_dir(name)` keep
+or `sched` or `tracing` is `AlreadyExists`) and `debugfs::unregister_dir(name)` keep
 working for hand-written top-level directories. Every entry carries
 `debugfs::attrs()` (the superblock identity) and an inode number from
 `debugfs::alloc_ino()` / `alloc_ino_range(count)` (`get_next_ino()`), which
 never collides with the fixed `sched/` tree.
+`tracing/` shows `tracefs` (`tracefs::TraceFs`), which has one superblock and is
+mounted at `/sys/kernel/tracing`, an empty directory of sysfs for that.
+It describes the tracepoints of `narf_lib::tracepoint`: `available_events`,
+`events/<system>/<event>/id` (`attr.config` of a `PERF_TYPE_TRACEPOINT` event)
+and `format` (the text of its records' layout), and what `perf record` copies
+into its file: `events/header_page`, `events/header_event`, an empty
+`events/ftrace/`, `printk_formats` and `saved_cmdlines`. Directories are 0750,
+files 0440 and the root 0700, as in Linux. `available_tracers` and
+`current_tracer` say `nop`. There is no trace buffer, so no file that reads,
+fills or filters one (`trace`, `trace_pipe`, `tracing_on`, `enable`, `filter`,
+`trigger`, `set_event`), and there are no kprobes and uprobes, so neither
+`kprobe_events` and `uprobe_events` nor their PMUs under
+`/sys/bus/event_source/devices`. `tracefs::kernel_function(symbol)` is
+`kallsyms_lookup_name` and `kallsyms_lookup_size_offset`, for event filters.
 The DRM core fills `dri/` (see `drivers/gpu/specification/spec.md`).
 `wakeup_sources` (0444) prints `narf_bus::wakeup::wakeup_sources_stats_text()`
 (`wakeup_sources_stats_seq_show`'s table).

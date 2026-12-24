@@ -432,7 +432,7 @@ pub fn alloc_ino_range(count: u64) -> u64 {
 
 /// `debugfs_create_dir(name, NULL)` for a hand-written directory: `dir`
 /// appears as `/sys/kernel/debug/<name>` in every debugfs mount. A name
-/// already present (or `sched`) is `AlreadyExists`.
+/// already present (or `sched` or `tracing`) is `AlreadyExists`.
 pub fn register_dir(name: &'static str, dir: Arc<dyn DirOps>) -> Result<(), FsError> {
     DebugDir::root().mount(name, dir)
 }
@@ -442,7 +442,11 @@ pub fn unregister_dir(name: &str) {
     DebugDir::root().remove(name)
 }
 
-/// `/sys/kernel/debug` — `sched/`, then the entry tree's root entries.
+/// The directory that shows [`crate::tracefs`].
+const TRACING: &str = "tracing";
+
+/// `/sys/kernel/debug` — `sched/`, `tracing/`, then the entry tree's root
+/// entries.
 #[derive(Debug)]
 struct DebugRoot;
 
@@ -460,7 +464,7 @@ impl DirOps for DebugRoot {
         debugfs_attrs()
     }
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
-        if name == "sched" {
+        if name == "sched" || name == TRACING {
             return None;
         }
         Self::tree().lookup(name)
@@ -469,19 +473,26 @@ impl DirOps for DebugRoot {
         if name == "sched" {
             return Some(Arc::new(SchedDir) as Arc<dyn DirOps>);
         }
+        // trace_automount: tracefs, where it was before it had its own place.
+        if name == TRACING {
+            return Some(crate::tracefs::root());
+        }
         Self::tree().lookup_dir(name)
     }
     fn entry_ino(&self, name: &str) -> Option<u64> {
         if name == "sched" {
             return Some(DEBUGFS_SCHED_INO);
         }
+        if name == TRACING {
+            return Some(crate::tracefs::root().ino());
+        }
         Self::tree().entry_ino(name)
     }
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
-        let mut entries = alloc::vec![DirEntry {
-            name: "sched".into(),
+        let mut entries = alloc::vec::Vec::from(["sched", TRACING].map(|name| DirEntry {
+            name: name.into(),
             file_type: FileType::Dir,
-        }];
+        }));
         entries.extend(
             Self::tree()
                 .list()

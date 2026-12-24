@@ -79,6 +79,11 @@ fn of_id(id: u16) -> Option<(&'static Call, bool)> {
     Some((call(u32::from(index / 2))?, index % 2 == 0))
 }
 
+/// Whether `id` is that of a single system call's event.
+pub fn is_id(id: u16) -> bool {
+    of_id(id).is_some()
+}
+
 pub(super) fn users(id: u16) -> Option<&'static AtomicU32> {
     of_id(id)?;
     USERS.get(usize::from(id - FIRST_ID))
