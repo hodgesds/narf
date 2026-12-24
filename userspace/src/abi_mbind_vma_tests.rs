@@ -555,6 +555,51 @@ kernel_test_in!(
     smoke_abi_mbind_shared_memory_policy_is_the_files
 );
 
+/// `strictly_unmovable`: MPOL_MF_STRICT without a MOVE flag refuses a range
+/// with a page outside the mask with EIO, and binds none of it. A page inside
+/// the mask, or none yet, is no reason to refuse.
+fn smoke_abi_mbind_strict_binds_all_or_nothing() -> TestResult {
+    const MPOL_MF_STRICT: u64 = 1;
+    const MAP_POPULATE: u64 = 0x8000;
+    with_space(|| {
+        let strict = |base: u64, mode: u64, mask: &[u64; 1]| {
+            call(
+                Syscall::Mbind.raw(),
+                SyscallArgs {
+                    arg0: base,
+                    arg1: 3 * PAGE,
+                    arg2: mode,
+                    arg3: mask.as_ptr() as u64,
+                    arg4: 64,
+                    arg5: MPOL_MF_STRICT,
+                },
+            )
+        };
+        let every = [(1u64 << narf_memory::FRAME_MAX_NUMA_NODES) - 1];
+        // MPOL_LOCAL comes without nodes, so any page is outside its mask.
+        let empty = anon(0, 3, false)?;
+        if strict(empty, MPOL_LOCAL, &[0]) != Some(0) || !bound(empty) {
+            return Err("a range without pages has none in the wrong place");
+        }
+        let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE;
+        let base = mmap(0, 3, flags, u64::MAX)?;
+        if strict(base, MPOL_PREFERRED, &every) != Some(0) || !bound(base) {
+            return Err("pages inside the mask must not refuse the call");
+        }
+        if mbind(base, 3, MPOL_DEFAULT, 0) != Some(0) {
+            return Err("taking the policy away failed");
+        }
+        if strict(base, MPOL_LOCAL, &[0]) != Some(EIO) {
+            return Err("a page outside the mask must be EIO");
+        }
+        if bound(base) || bound(base + PAGE) || bound(base + 2 * PAGE) {
+            return Err("a refused mbind must bind nothing");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mbind_strict_binds_all_or_nothing);
+
 /// A memfd is a tmpfs file with a policy of its own: bound through one mapping
 /// it holds for another, in the file and not in the mapping.
 fn smoke_abi_mbind_memfd_policy_is_the_files() -> TestResult {

@@ -2810,7 +2810,8 @@ range: an interleaved page goes to the node its place in the mapping names,
 by weight under weighted interleave, any other to the policy's nearest node,
 and the rest of the binding, or of the cpuset for any other mode, is the
 fallback (`alloc_migration_target_by_mpol`). `MPOL_MF_STRICT` reports what stays
-outside the mask as `EIO`. `MPOL_MF_MOVE_ALL` needs `CAP_SYS_NICE`; it moves
+outside the mask as `EIO`; without a MOVE flag one page outside it is enough,
+and then nothing is bound (`strictly_unmovable`). `MPOL_MF_MOVE_ALL` needs `CAP_SYS_NICE`; it moves
 what `MPOL_MF_MOVE` moves (Linux also moves pages other processes map).
 A range policy is Linux's `vma->vm_policy` and lives as long as the VMA
 under it: `munmap`, `shmdt`, a `brk` shrink and a `mremap` shrink drop the

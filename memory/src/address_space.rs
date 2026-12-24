@@ -3159,6 +3159,28 @@ impl MremapLimits {
 /// first, and the mask of nodes to fall back on.
 pub type PlacePage<'a> = dyn Fn(VirtAddr, Option<u64>) -> (usize, u64) + 'a;
 
+/// What [`AddressSpace::conform_range_to_nodes`] does with a page on the wrong
+/// node.
+#[derive(Copy, Clone)]
+pub enum Conform<'a> {
+    /// Count it.
+    Audit,
+    /// Count it if it cannot be moved, and move none.
+    CountUnmovable,
+    /// Move it, or count it if that fails.
+    Move(&'a PlacePage<'a>),
+}
+
+impl core::fmt::Debug for Conform<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Audit => "Audit",
+            Self::CountUnmovable => "CountUnmovable",
+            Self::Move(_) => "Move",
+        })
+    }
+}
+
 /// Outcome of one serialized `brk(2)` address-space transaction.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BrkUpdateResult {
@@ -16596,9 +16618,8 @@ impl AddressSpace {
     /// backing lies outside `keep_nodes` (Linux `queue_pages_range` with
     /// `MPOL_MF_INVERT`, then `migrate_pages`). Holes are passed over.
     ///
-    /// Without `place` this is a placement audit and the return value is the
-    /// number of such pages. With it, private pages are migrated and the
-    /// return value is the number that stayed.
+    /// The return value is the number of base pages counted ([`Conform`]).
+    /// Only private pages can be moved.
     ///
     /// # Safety
     /// Same address-space and direct-map prerequisites as
@@ -16608,12 +16629,14 @@ impl AddressSpace {
         start: VirtAddr,
         len: u64,
         keep_nodes: u64,
-        place: Option<&PlacePage<'_>>,
+        conform: Conform<'_>,
     ) -> usize {
         let begin = start.as_u64();
         let end = begin.saturating_add(len);
         let mut candidates: Vec<(VirtAddr, Option<u64>, usize)> = Vec::new();
         let mut failed = 0usize;
+        let audit = matches!(conform, Conform::Audit);
+        let moves = matches!(conform, Conform::Move(_));
         self.regions
             .lock()
             .for_each_overlapping(begin, end, |region| {
@@ -16634,9 +16657,9 @@ impl AddressSpace {
                     if (keep_nodes >> node) & 1 != 0 {
                         continue;
                     }
-                    if region.perms.contains(RegionPerms::SHARED) {
+                    if audit || region.perms.contains(RegionPerms::SHARED) {
                         failed += 1;
-                    } else {
+                    } else if moves {
                         candidates.push((VirtAddr::new(rbase + (idx as u64) * 4096), None, 1));
                     }
                 }
@@ -16662,17 +16685,17 @@ impl AddressSpace {
                 let covered_lo = lo.max(rbase + index * page_size);
                 let covered_hi = hi.min(rbase + (index + 1) * page_size);
                 let pages = ((covered_hi - covered_lo + 4095) >> 12) as usize;
-                if region.perms.contains(RegionPerms::SHARED) {
+                if audit || region.perms.contains(RegionPerms::SHARED) {
                     failed += pages;
-                } else {
+                } else if moves {
                     let va = VirtAddr::new(rbase + index * page_size);
                     candidates.push((va, Some(index), pages));
                 }
             }
         }
 
-        let Some(place) = place else {
-            return failed + candidates.iter().map(|&(_, _, pages)| pages).sum::<usize>();
+        let Conform::Move(place) = conform else {
+            return failed;
         };
         for (va, index, pages) in candidates {
             let (first, others) = place(va, index);

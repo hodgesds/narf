@@ -118,7 +118,7 @@ pub use address_space::{
     install_shared_frame_hooks, install_shared_page_write_hooks, max_map_count, pagemap,
     set_max_map_count, with_address_space_shared_mapping_transaction,
     with_shared_mapping_transaction, AddressSpace, AddressSpaceError, BrkUpdateResult, ClearRefs,
-    FileFaultError, FixedRelocationError, FutureLockPolicy, HugeRegion, MappingReceipt,
+    Conform, FileFaultError, FixedRelocationError, FutureLockPolicy, HugeRegion, MappingReceipt,
     MemSizeStats, MmUser, MmapPlacement, MremapLimits, NumaRegionSnapshot, PageView, PlacePage,
     Region, RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode,
     StackGrowthLimits, ZapOutcome, DEFAULT_MAX_MAP_COUNT,

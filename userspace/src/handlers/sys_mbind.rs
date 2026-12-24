@@ -4,6 +4,7 @@
 
 #[allow(unused_imports)]
 use super::*;
+use narf_memory::Conform;
 
 /// `mbind(addr, len, mode, nodemask, maxnode, flags)` — bind a range to
 /// a NUMA policy. Stored per (address space, range); the fault path
@@ -106,6 +107,7 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
         install_mempolicy_hooks();
     }
     let space = current_address_space();
+    let moves = flags & (MPOL_MF_MOVE | MPOL_MF_MOVE_ALL) != 0;
     // Asked and bound under the VMA transaction, as Linux's `do_mbind` does
     // both under `mmap_write_lock`: a CLONE_VM sibling cannot map a ring into
     // the range's ends in between, or unmap a part of it.
@@ -122,6 +124,17 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
             };
             if !walked {
                 return Err(EFAULT);
+            }
+            // `strictly_unmovable`: without a MOVE flag one page outside the
+            // mask ends the walk with EIO, and nothing is bound.
+            if flags & MPOL_MF_STRICT != 0 && !moves {
+                // SAFETY: the current task uses this live address space, and
+                // an audit changes nothing.
+                let misplaced =
+                    unsafe { space.conform_range_to_nodes(base, len, nodemask, Conform::Audit) };
+                if misplaced != 0 {
+                    return Err(EIO);
+                }
             }
         }
         // `mbind_range`, VMA by VMA in address order: one whose policy differs
@@ -178,24 +191,23 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
         }
     };
     let mut nr_failed = 0usize;
-    if flags & (MPOL_MF_STRICT | MPOL_MF_MOVE | MPOL_MF_MOVE_ALL) != 0 {
+    if moves {
         if let Some(space) = &space {
-            // A refused split leaves the pages where they are; those outside
-            // the mask still count for MPOL_MF_STRICT.
-            let moves = flags & (MPOL_MF_MOVE | MPOL_MF_MOVE_ALL) != 0 && stopped.is_none();
             // Going back to the default policy, pages go where the task's
             // own policy puts them.
             let target = new_policy.unwrap_or_else(|| task_policy(task));
             let place =
                 |va: VirtAddr, index: Option<u64>| mpol_target_nodes(target, allowed, va, index);
+            // A range that was not bound to its end leaves the pages where they
+            // are; those that could not have moved still count.
+            let conform = if stopped.is_none() {
+                Conform::Move(&place)
+            } else {
+                Conform::CountUnmovable
+            };
             // SAFETY: the current task owns/uses this live address space.
             nr_failed = unsafe {
-                space.conform_range_to_nodes(
-                    VirtAddr::new(addr),
-                    len,
-                    nodemask,
-                    moves.then_some(&place as &narf_memory::PlacePage<'_>),
-                )
+                space.conform_range_to_nodes(VirtAddr::new(addr), len, nodemask, conform)
             };
         }
     }
