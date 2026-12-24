@@ -669,6 +669,9 @@ pub unsafe fn pmu::alloc_extra(event: &pmu_extra::ExtraEvent)
 // The energy counters (pmu_rapl.rs, rapl.c): `init` finds, by the CPU's model or
 // on AMD by CPUID, the registers behind `power` and `power_core` and their units.
 pub fn pmu_rapl::init() -> Option<pmu_rapl::Rapl>;
+// The idle-state residencies (pmu_cstate.rs, intel/cstate.c), by the CPU's model
+// and never under a hypervisor.
+pub fn pmu_cstate::init() -> Option<pmu_cstate::Cstates>;
 // AMD IBS (pmu_ibs.rs): the fetch and the op unit are the sampling slots after
 // the core PMU's, for every function above that takes a slot. `init` finds the
 // units, `IbsModel::resolve` is perf_ibs_init, and `handle_interrupt` serves this

@@ -66,6 +66,7 @@ pub mod pku;
 pub mod pm_msr;
 pub mod pmi;
 pub mod pmu;
+pub mod pmu_cstate;
 pub mod pmu_events;
 pub mod pmu_extra;
 pub mod pmu_hybrid;

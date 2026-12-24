@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux sources for portions of this file:
 // - arch/x86/events/amd/ibs.c (GPL-2.0-only)
+// - arch/x86/events/intel/cstate.c (GPL-2.0)
 // - arch/x86/events/msr.c (GPL-2.0)
 // - arch/x86/events/rapl.c (GPL-2.0-only)
 // - kernel/events/core.c (GPL-2.0)
@@ -35,8 +36,8 @@ mod update;
 enum Driver {
     Ibs(IbsUnit, IbsModel),
     Msr,
-    /// `power`, `power_core`: registers that count by themselves and that CPUs
-    /// share.
+    /// `power`, `power_core`, `cstate_*`: registers that count by themselves and
+    /// that CPUs share.
     Shared(FreeEvents),
 }
 
@@ -81,6 +82,7 @@ pub(super) fn register_pmus() {
     register_rapl();
     register_ibs();
     register_msr();
+    register_cstate();
 }
 
 /// The `cpumask` attribute of a PMU that the CPUs of a `scope` share.
@@ -325,6 +327,65 @@ fn register_msr() {
     );
 }
 
+/// `cstate_init`.
+fn register_cstate() {
+    let Some(cstates) = narf_arch::x86_64::pmu_cstate::init() else {
+        return;
+    };
+    let core = [
+        PmuAttr::event("c1-residency", "event=0x00"),
+        PmuAttr::event("c3-residency", "event=0x01"),
+        PmuAttr::event("c6-residency", "event=0x02"),
+        PmuAttr::event("c7-residency", "event=0x03"),
+    ];
+    let package = [
+        PmuAttr::event("c2-residency", "event=0x00"),
+        PmuAttr::event("c3-residency", "event=0x01"),
+        PmuAttr::event("c6-residency", "event=0x02"),
+        PmuAttr::event("c7-residency", "event=0x03"),
+        PmuAttr::event("c8-residency", "event=0x04"),
+        PmuAttr::event("c9-residency", "event=0x05"),
+        PmuAttr::event("c10-residency", "event=0x06"),
+    ];
+    let module = [PmuAttr::event("c6-residency", "event=0x00")];
+    // "CLX-AP is multi-die and the cstate is die-scope"
+    let (package_name, package_scope) = if scope::several_dies() {
+        ("cstate_die", Scope::Die)
+    } else {
+        ("cstate_pkg", Scope::Package)
+    };
+    for (name, scope, events, files) in [
+        ("cstate_core", Scope::Core, cstates.core, &core[..]),
+        (package_name, package_scope, cstates.package, &package[..]),
+        ("cstate_module", Scope::Cluster, cstates.module, &module[..]),
+    ] {
+        if events.is_empty() {
+            continue;
+        }
+        let mut attrs = vec![PmuAttr::format("event", "config:0-63")];
+        attrs.extend(
+            (0u64..)
+                .zip(files)
+                .filter(|&(event, _)| events.get(event).is_some())
+                .map(|(_, file)| file.clone()),
+        );
+        register(
+            Driver::Shared(events),
+            PmuDescription {
+                name: String::from(name),
+                context: PmuContext::Uncore,
+                caps: PmuCaps {
+                    no_interrupt: true,
+                    no_exclude: true,
+                },
+                attrs,
+                groups: &["events", "format"],
+                cpumask: cpumask_of(scope),
+            },
+        );
+    }
+}
+
 /// `event_has_any_exclude_flag`.
 const ANY_EXCLUDE: u64 = PERF_ATTR_FLAG_EXCLUDE_USER
     | PERF_ATTR_FLAG_EXCLUDE_KERNEL
@@ -459,7 +520,7 @@ fn msr_event_init(attr: &PerfEventAttr) -> Result<MsrEvent, i64> {
         .ok_or(EINVAL)
 }
 
-/// `rapl_pmu_event_init`: an event that this machine has, of a CPU and without
+/// `rapl_pmu_event_init`, `cstate_pmu_event_init`: an event that this machine has, of a CPU and without
 /// sampling.
 fn shared_event_init(
     events: &FreeEvents,

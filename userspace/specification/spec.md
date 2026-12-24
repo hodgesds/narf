@@ -3779,6 +3779,11 @@ CPU for each package, die or core. The registers have 32 bits and no interrupt, 
 a timer of each CPU with such an event looks at them at the interval of
 `rapl_timer_ms`, and at least once a minute.
 
+`cstate_core`, `cstate_pkg` (`cstate_die` with several dies in a package) and
+`cstate_module` (`intel/cstate.c`) have the idle-state residencies that an Intel CPU
+of the model counts, on the machine itself and not under a hypervisor. The rules
+are those of `power`.
+
 On x86_64 the core PMUs come from `pmu_hybrid::topology()`: `cpu` on a
 non-hybrid part, `cpu_core` (`PERF_TYPE_RAW`) and `cpu_atom` (its dynamic
 type) on a hybrid one. `perf_event_open` routes `PERF_TYPE_HARDWARE` and
