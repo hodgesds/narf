@@ -386,6 +386,8 @@ pub struct Tcb {
     pub nagle_enabled: bool,
     pub cork_enabled: bool,
     pub quickack_left: u8,
+    /// `ICSK_ACK_NOW`: the ACK for the segment in hand is not delayed.
+    pub ack_now: bool,
     pub user_timeout_ns: u64,
     /// `TCP_LINGER2` (`tp->linger2`, seconds): orphan FIN-WAIT-2
     /// lifetime; negative disables the timeout.
@@ -1209,6 +1211,7 @@ impl Tcb {
             nagle_enabled: true,
             cork_enabled: false,
             quickack_left: 0,
+            ack_now: false,
             user_timeout_ns: 0,
             linger2_secs: 60,
             syn_retries: 0,
@@ -7656,8 +7659,12 @@ fn enqueue_recv(
     let twice = arrived_before(&t, seq, end);
     // `tp->rx_opt.dsack = 0`: a D-SACK is about the latest segment.
     t.sack_book.set_dsack(None);
+    let gap = !t.sack_book.is_empty();
     let new_rcv = t.recv_buf.accept(seq, payload, before);
     if new_rcv != before {
+        // "RFC5681. 4.2. SHOULD send immediate ACK, when gap in queue is
+        // filled", in part too (`__tcp_ack_snd_check`).
+        t.ack_now = gap;
         // Contiguous bytes advanced — clear SACK ranges fully
         // covered.
         t.sack_book.prune_to(new_rcv);
@@ -7809,7 +7816,7 @@ fn schedule_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>, need: AckNeed) {
         AckNeed::Data => {
             let mut t = arc.lock();
             let full_frame = t.rcv_nxt.wrapping_sub(t.rcv_wup) > rcv_mss(&t);
-            if full_frame {
+            if core::mem::take(&mut t.ack_now) || full_frame {
                 true
             } else if t.quickack_left > 0 {
                 t.quickack_left = t.quickack_left.saturating_sub(1);

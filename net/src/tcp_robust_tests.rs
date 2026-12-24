@@ -4791,3 +4791,43 @@ fn smoke_dsack_is_sent_once() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tcp/robust", smoke_dsack_is_sent_once);
+
+/// Data that fills a gap, or part of one, is acknowledged at once (RFC 5681
+/// §4.2, `tcp_data_queue`): the sender is in recovery and waits for it.
+fn smoke_filled_gap_is_acknowledged_at_once() -> TestResult {
+    const PORT: u16 = 40_237;
+    let local = [10, 116, 0, 1];
+    let (id, peer, _) = sack_conn("tcpgap", local, PORT);
+    let data = pattern(600);
+    // What the ACKs that answer the peer's bytes `[from, to)` acknowledge.
+    let arrive = |from: usize, to: usize| -> Vec<u32> {
+        // Less than a full segment by any count.
+        let _ = __with_tcb_mut(id, |t| t.rcv_mss_seen = 1460);
+        let _ = drain();
+        inject(Seg {
+            flags: FLAG_ACK,
+            ack: 0x10000,
+            payload: &data[from..to],
+            ..syn(local, PORT, peer, 80, 0x20000 + from as u32)
+        });
+        drain()
+            .iter()
+            .filter(|f| ethertype(f) == 0x0800)
+            .map(|f| frame_seq_ack(f).1.wrapping_sub(0x20000))
+            .collect()
+    };
+    let _ = arrive(0, 100);
+    let _ = arrive(200, 300);
+    let _ = arrive(400, 500);
+    if arrive(100, 200) != [300] {
+        return TestResult::Fail("the ACK for half of the gap was delayed");
+    }
+    if arrive(300, 400) != [500] {
+        return TestResult::Fail("the ACK for the rest of the gap was delayed");
+    }
+    if !arrive(500, 600).is_empty() {
+        return TestResult::Fail("without a gap the ACK is delayed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_filled_gap_is_acknowledged_at_once);
