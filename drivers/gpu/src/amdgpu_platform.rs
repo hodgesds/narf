@@ -1598,6 +1598,7 @@ pub(crate) async fn recover() -> Result<(), RecoveryError> {
     unsafe { old.mode2_reset(&device) }
         .await
         .map_err(RecoveryError::Reset)?;
+    loader.confirm_reset();
     // 4. Re-initialization.
     loader
         .boot(Default::default())
@@ -1771,6 +1772,7 @@ async fn recover_phoenix(display: &mut Display) -> Result<(), RecoveryError> {
     old.mode2_reset()
         .await
         .map_err(RecoveryError::ResetPhoenix)?;
+    loader.confirm_reset();
     // 4. Re-initialization.
     loader
         .boot(Default::default())
@@ -2261,6 +2263,7 @@ async fn resume_graphics() {
             unsafe { old.mode2_reset(&device) }
                 .await
                 .map_err(RecoveryError::Reset)?;
+            loader.confirm_reset();
             loader
                 .boot(Default::default())
                 .await
@@ -3528,10 +3531,14 @@ pub(crate) fn suspend() -> bool {
             };
             // SAFETY: quiesced at prepare and the TMR released just above;
             // the resume rebuilds every engine.
-            narf_scheduler::block_on_spin(alloc::boxed::Box::pin(unsafe {
+            let done = narf_scheduler::block_on_spin(alloc::boxed::Box::pin(unsafe {
                 graphics.mode2_reset(&device)
             }))
-            .is_ok()
+            .is_ok();
+            if done {
+                loader.confirm_reset();
+            }
+            done
         };
         let (next, proceed) = after_psp_stop(*graphics_pm, stopped, reset);
         *graphics_pm = next;
@@ -3600,6 +3607,10 @@ pub(crate) fn resume() -> bool {
             return false;
         }
     } else if narf_scheduler::block_on_spin(async {
+        if *graphics_pm == GraphicsPm::Stopped {
+            // S3 powered off every engine that ran from the TMR.
+            loader.confirm_reset();
+        }
         loader.boot(Default::default()).await?;
         loader.enable_notifications().await
     })

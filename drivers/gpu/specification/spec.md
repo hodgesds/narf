@@ -16595,8 +16595,11 @@ elapsed-time waits. Cancellation/timeout leaves command storage spent until
 reset, preventing a late completion from satisfying a new command. Reset
 teardown destroys the TMR before the PSP ring (`psp_suspend`) and keeps its
 memory: the TMR of the restarted session takes the same region, as Linux keeps
-`tmr_bo`, so a mode 2 reset of Phoenix or Raphael costs no TMR. PSP ring
-destruction alone does not authorize any other use of that memory. What a
+`tmr_bo`, so a mode 2 reset of Phoenix or Raphael costs no TMR. That needs
+`Loader::confirm_reset` after the reset (or the power-off of S3) succeeded.
+Without it the RLC and CP may still run from the region, and a session that is
+started takes other memory. PSP ring destruction alone does not authorize any
+other use of that memory. What a
 Phoenix reset does keep is the replaced owner's rings, descriptors and IH ring,
 well below 1 MiB.
 

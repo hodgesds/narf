@@ -719,6 +719,7 @@ fn psp_reset_reuses_the_tmr_memory() -> TestResult {
         assert_eq!(session.engine.io.submissions.last().unwrap()[2], 7);
         assert!(session.tmr.is_none() && !session.tmr_ready);
         assert_eq!(pool.available(), available);
+        session.confirm_reset();
         run(session.engine.start()).unwrap();
         run(session.setup_tmr_payload(None)).unwrap();
         assert_eq!(session.engine.io.tmr_address, address);
@@ -729,6 +730,7 @@ fn psp_reset_reuses_the_tmr_memory() -> TestResult {
     // excluded, since nothing proved that every engine left it.
     // SAFETY: as above.
     unsafe { run(session.stop_inner(false)) }.unwrap();
+    session.confirm_reset();
     run(session.engine.start()).unwrap();
     session.engine.io.tmr_size = 1 << 20;
     run(session.setup_tmr_payload(Some(&[1, 2, 3, 4]))).unwrap();
@@ -736,6 +738,27 @@ fn psp_reset_reuses_the_tmr_memory() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/gpu/psp-ring", psp_reset_reuses_the_tmr_memory);
+
+/// A reset that failed leaves engines that may still run from the released
+/// TMR. A session started then sets its TMR up in other memory.
+fn psp_failed_reset_keeps_the_tmr_memory_untouched() -> TestResult {
+    let (_small_pool, mut session) = session_fixture();
+    let pool = session.pool.clone();
+    run(session.engine.start()).unwrap();
+    run(session.setup_tmr_payload(None)).unwrap();
+    let (address, available) = (session.engine.io.tmr_address, pool.available());
+    // SAFETY: Fake has no hardware firmware consumers.
+    unsafe { run(session.stop_inner(false)) }.unwrap();
+    run(session.engine.start()).unwrap();
+    run(session.setup_tmr_payload(None)).unwrap();
+    assert!(session.engine.io.tmr_address >= address + DEFAULT_TMR_SIZE);
+    assert_eq!(pool.available(), available - DEFAULT_TMR_SIZE);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/psp-ring",
+    psp_failed_reset_keeps_the_tmr_memory_untouched
+);
 
 /// Phoenix's RLC status register differs from discrete GC11.0.0 even
 /// though both use the same BOOTLOAD_COMPLETE bit.
