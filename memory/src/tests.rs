@@ -7965,6 +7965,41 @@ fn smoke_context_initial_state_sleepable() -> TestResult {
 }
 kernel_test_in!("memory/context", smoke_context_initial_state_sleepable);
 
+/// With interrupts off a lock held is seen, on aarch64 by the count of locks,
+/// because a system call has them off there without a lock.
+fn smoke_context_sees_a_held_spinlock() -> TestResult {
+    use crate::context::may_hold_spinlock;
+    use narf_lib::sync::{irq_safe_locks_held, IrqSafeSpinLock, IrqSafeTicketSpinLock};
+
+    let lock = IrqSafeSpinLock::new(());
+    let ticket_lock = IrqSafeTicketSpinLock::new(());
+    narf_lib::sync::without_interrupts(|| {
+        let before = irq_safe_locks_held();
+        let more = |locks: u32| before.map(|held| held + locks);
+        if cfg!(target_arch = "aarch64") != before.is_some() {
+            return TestResult::Fail("locks are counted where a system call has interrupts off");
+        }
+        if may_hold_spinlock() != (before != Some(0)) {
+            return TestResult::Fail("no lock is held, but one was seen");
+        }
+        let guard = lock.lock();
+        let ticket_guard = ticket_lock.lock();
+        if !may_hold_spinlock() || irq_safe_locks_held() != more(2) {
+            return TestResult::Fail("a held lock was not seen");
+        }
+        if lock.try_lock().is_some() || irq_safe_locks_held() != more(2) {
+            return TestResult::Fail("a refused try_lock counted as a lock");
+        }
+        drop(guard);
+        drop(ticket_guard);
+        if irq_safe_locks_held() != before {
+            return TestResult::Fail("a lock let go is still counted");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!("memory/context", smoke_context_sees_a_held_spinlock);
+
 fn smoke_context_enter_exit_round_trip() -> TestResult {
     // enter_irq increments, in_irq becomes true, is_sleepable
     // becomes false, exit_irq restores. The depth counter

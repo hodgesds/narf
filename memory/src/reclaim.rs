@@ -1167,14 +1167,8 @@ pub fn wait_to_retry(error: crate::FrameAllocError, waits: u32) -> bool {
     let crate::FrameAllocError::ReservePressure(ticket) = error else {
         return false;
     };
-    let hook = LIMIT_WAIT_HOOK.load(Ordering::Acquire);
-    // With interrupts off, somebody up the call chain holds a spinlock.
-    if hook == 0 || !crate::context::irqs_enabled() {
-        return false;
-    }
-    // SAFETY: only `set_limit_wait_hook` stores, a `LimitWaitHook`.
-    let hook: LimitWaitHook = unsafe { core::mem::transmute(hook) };
-    hook(ticket, waits)
+    // The hook looks at the rest of what keeps a task from sleeping.
+    !crate::context::may_hold_spinlock() && wait_for_cycle(ticket, waits)
 }
 
 /// `fn(ticket, waits) -> again`: wait for the cycle of `ticket` to complete, after

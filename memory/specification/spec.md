@@ -3314,7 +3314,8 @@ breakdown. Modules in tree:
 - `atomic_pool.rs` — driver-side `AtomicPool<T>` fixed-capacity
   pool for IRQ-critical paths that can't tolerate even
   `try_alloc_atomic` failure.
-- `context.rs` — `is_sleepable()`, `irqs_enabled()`,
+- `context.rs` — `is_sleepable()`, `irqs_enabled()`, `may_hold_spinlock()`
+  (IRQs off, and on aarch64 a held IRQ-safe lock too),
   `AllocContext` enum, debug assert at slab-alloc entry.
 
 Stage 2 / 4 still owe: domain tagging through `SlabOpts` and per-domain
