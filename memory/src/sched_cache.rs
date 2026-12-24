@@ -20,8 +20,10 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use narf_lib::cpumask::AtomicCpuMask;
 
 /// Linux `struct sched_cache_time`: how long the process ran on one CPU. Only
-/// that CPU writes it.
+/// that CPU writes it, with every tick, so each has a cache line of its own
+/// (`alloc_percpu`).
 #[derive(Debug, Default)]
+#[repr(align(64))]
 pub struct SchedCacheTime {
     /// In nanoseconds, halved with every epoch.
     pub runtime: AtomicU64,
@@ -49,19 +51,23 @@ pub struct SchedCacheGroup {
 }
 
 impl SchedCacheGroup {
-    /// For CPU ids below `cpus`; `None` without memory.
-    pub fn new(cpus: usize) -> Option<Self> {
+    /// For CPU ids below `cpus`; `None` without memory. An array of one,
+    /// because a vector is what can be allocated without a panic.
+    pub fn allocate(cpus: usize) -> Option<Box<[Self; 1]>> {
         let mut pcpu = Vec::new();
         pcpu.try_reserve_exact(cpus).ok()?;
         pcpu.resize_with(cpus, SchedCacheTime::default);
-        Some(Self {
+        let mut group = Vec::new();
+        group.try_reserve_exact(1).ok()?;
+        group.push(Self {
             pcpu: pcpu.into_boxed_slice(),
             visited: AtomicCpuMask::new(),
             epoch: AtomicU64::new(0),
             nr_running_avg: AtomicU64::new(0),
             footprint: AtomicU64::new(0),
             preferred: AtomicU32::new(0),
-        })
+        });
+        group.try_into().ok()
     }
 
     /// A CPU of the last-level cache that the process should run on.

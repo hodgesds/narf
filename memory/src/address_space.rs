@@ -3267,7 +3267,7 @@ pub struct AddressSpace {
     deferred_flush: IrqSafeSpinLock<DeferredFlush>,
     /// Linux `mm->sched_cache_grp`; empty until the process has a second
     /// thread.
-    sched_cache: narf_lib::sync::OnceLock<Box<crate::sched_cache::SchedCacheGroup>>,
+    sched_cache: narf_lib::sync::OnceLock<Box<[crate::sched_cache::SchedCacheGroup; 1]>>,
     /// Per-AS mmap cursor: next free virt for a no-hint mmap.
     /// Lives here (not on a single global) so each process gets its
     /// own monotonically-increasing arena instead of a shared race.
@@ -3755,7 +3755,7 @@ impl AddressSpace {
     /// `mm->sched_cache_grp`).
     #[inline]
     pub fn sched_cache_group(&self) -> Option<&crate::sched_cache::SchedCacheGroup> {
-        self.sched_cache.get().map(|group| &**group)
+        self.sched_cache.get().map(|group| &group[0])
     }
 
     /// Linux `mm_init_sched`, for CPU ids below `cpus`. Here it runs when the
@@ -3763,9 +3763,9 @@ impl AddressSpace {
     /// a process with one. Without memory the process goes without.
     pub fn init_sched_cache_group(&self, cpus: usize) {
         if self.sched_cache.get().is_none() {
-            if let Some(group) = crate::sched_cache::SchedCacheGroup::new(cpus) {
+            if let Some(group) = crate::sched_cache::SchedCacheGroup::allocate(cpus) {
                 // A thread that got here first has made the same.
-                let _ = self.sched_cache.set(Box::new(group));
+                let _ = self.sched_cache.set(group);
             }
         }
     }

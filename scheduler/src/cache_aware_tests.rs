@@ -25,7 +25,9 @@ fn two_caches(first: u64, second: u64) -> Box<SchedTopology> {
 }
 
 fn group() -> Option<SchedCacheGroup> {
-    SchedCacheGroup::new(8)
+    let boxed = SchedCacheGroup::allocate(8)?;
+    let [group] = *boxed;
+    Some(group)
 }
 
 /// What each CPU ran of all processes, 1000 ns in `epoch`.
