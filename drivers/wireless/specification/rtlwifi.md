@@ -762,7 +762,14 @@ instead of polling every 1 ms; stack TX (`enqueue`) is the second wake
 source. Without a vector (no MSI capability, allocation failure, refused
 enable) every mask stays clear and the worker keeps the 1 ms polled
 service, so the polling-fallback goldens (`HIMR`/`HIMRE` = 0 after
-`start_packets`) are unchanged.
+`start_packets`) are unchanged. The worker is an irq thread of that vector and
+runs on the CPU that takes the interrupt, as `_rtl_pci_interrupt` and its
+tasklet do; polled, it stays on one CPU, whichever. A recovery gives the vector
+back and arms another: the worker then ends and starts its successor
+(`spawn_worker`), so there is never more than one. The watchdog and senders run
+on any CPU; one that holds the owner while received frames are delivered costs
+none of them, as each frame's publication token says whether it is still
+current.
 
 On the first service pass after `start_packets` with a bound vector, the
 owner runs `rtl88ee_enable_interrupt` exactly: `HIMR` = `irq_mask[0]`
