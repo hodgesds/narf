@@ -217,6 +217,7 @@ fn snapshot_and_write(
     tpm: Option<&TpmAnchor>,
 ) -> Result<(), HibernateError> {
     let mut prealloc = snapshot::preallocate().map_err(HibernateError::Snapshot)?;
+    let _transition = device_pm::TransitionTask::enter();
     // `platform_begin` (`acpi_hibernation_begin`): with the ACPI platform
     // ops (HIBERNATION_PLATFORM), S4 is the ACPI target from the freeze
     // until `platform_end` after the thaw.
@@ -664,6 +665,7 @@ fn resume_from(device: &str, offset: u64, live: bool) -> ResumeSkip {
         return ResumeSkip::Store;
     }
     // `resume_target_kernel`: quiesce, interrupts off, jump.
+    let _transition = device_pm::TransitionTask::enter();
     if !device_pm::freeze_all_devices().ok() {
         recover();
         loader.abandon();

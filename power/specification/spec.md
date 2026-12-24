@@ -912,7 +912,18 @@ suspend. A report has one outcome per device whose callbacks ran: the first
 error of any of its phases. A pending wakeup (`pm_wakeup_pending()`) ends the
 normal and the late pass before the next device, as in `device_suspend` and
 `device_suspend_late`; the report says so in `wakeup_pending`, with no device at
-fault.
+fault. A callback that fails, on either side, is logged as `pm_dev_err` does,
+at `KERN_ERR`: `<name>: PM: failed to resume async: error -5` (`late`, `early`,
+`noirq` for the other phases, `async` for an async device; an asynchronous
+system-PM hook's failed resume likewise). The errno is `DeviceSuspendError::errno`:
+`DriverError` -5, `Busy` -16, `NotImplemented` -95. A resume goes on after it.
+
+`device_pm::in_transition()` is `true` in a task that runs the transition: the
+coordinator from its first suspend callback to its last resume one, and any
+task while it runs a callback (`TransitionTask`). A block driver whose device
+is suspended holds requests until the resume, and must fail those of such a
+task instead: the resume waits for that task. A driver that can hold requests
+this way is `nvme` (its spec, "System suspend / resume").
 
 Asynchronous suspend (`dpm_async`, `pm_async_enabled()` at 1, the default):
 a registration made while `narf_bus::driver_match::probe_all` probes a
