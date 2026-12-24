@@ -28,8 +28,9 @@ use crate::pkt::{ETH_HDR_LEN, IPV4_HDR_LEN};
 use crate::pkt_tcp::{ipv4_pseudo_checksum, TcpHeader, FLAG_ACK, FLAG_FIN, FLAG_RST, FLAG_SYN};
 use crate::route;
 use crate::tcp::core::{
-    self, __install_test_tcb, __with_tcb, __with_tcb_mut, close, handle_segment, listen,
-    lookup_tcb, queue_ioctl, recv_errno, recv_peek_errno, send, tick_retransmit, TcpQueueIoctl,
+    self as tcp_core, __install_test_tcb, __with_tcb, __with_tcb_mut, close, handle_segment,
+    listen, lookup_tcb, queue_ioctl, recv_errno, recv_peek_errno, send, tick_retransmit,
+    TcpQueueIoctl,
 };
 use crate::tcp::options::{encode_data_options, OptionsState, MAX_TCP_OPTION_SPACE};
 use crate::tcp::sack::SackBlock;
@@ -49,7 +50,7 @@ fn drain() -> Vec<Vec<u8>> {
 /// Fresh stack with one capture interface `name` at `local`/24; the peer is
 /// `local` with last octet 2.
 fn reset(name: &'static str, local: [u8; 4]) -> [u8; 4] {
-    core::__reset_for_test();
+    tcp_core::__reset_for_test();
     route::__reset_for_test();
     arp_cache::__reset_for_test();
     crate::ifaddr::__reset_for_test();
@@ -151,10 +152,10 @@ fn smoke_connect_ports_stay_in_range_and_unique() -> TestResult {
     // repeats a port still in use, and then reports exhaustion.
     let mut used = BTreeSet::new();
     loop {
-        let Some(p) = core::__pick_local_port_with_for_test(|p| used.contains(&p)) else {
+        let Some(p) = tcp_core::__pick_local_port_with_for_test(|p| used.contains(&p)) else {
             break;
         };
-        if !(core::LOCAL_PORT_LOW..=core::LOCAL_PORT_HIGH).contains(&p) {
+        if !(tcp_core::LOCAL_PORT_LOW..=tcp_core::LOCAL_PORT_HIGH).contains(&p) {
             return TestResult::Fail("connect port outside ip_local_port_range");
         }
         if !used.insert(p) {
@@ -164,16 +165,22 @@ fn smoke_connect_ports_stay_in_range_and_unique() -> TestResult {
             return TestResult::Fail("the allocator never reported exhaustion");
         }
     }
-    let span = (core::LOCAL_PORT_HIGH - core::LOCAL_PORT_LOW) as usize + 1;
+    let span = (tcp_core::LOCAL_PORT_HIGH - tcp_core::LOCAL_PORT_LOW) as usize + 1;
     if used.len() != span {
         return TestResult::Fail("connect did not use the whole range before EADDRNOTAVAIL");
     }
     // A TIME-WAIT connection holds its tuple: after a reset the first
     // candidate is the range's low end, which TIME-WAIT now occupies.
-    core::__reset_for_test();
-    let _tw = __install_test_tcb(local, core::LOCAL_PORT_LOW, peer, 80, TcpState::TimeWait);
-    match core::__pick_local_port4_for_test(0, local, peer, 80) {
-        Some(p) if p == core::LOCAL_PORT_LOW => {
+    tcp_core::__reset_for_test();
+    let _tw = __install_test_tcb(
+        local,
+        tcp_core::LOCAL_PORT_LOW,
+        peer,
+        80,
+        TcpState::TimeWait,
+    );
+    match tcp_core::__pick_local_port4_for_test(0, local, peer, 80) {
+        Some(p) if p == tcp_core::LOCAL_PORT_LOW => {
             TestResult::Fail("connect reused the tuple of a TIME-WAIT connection")
         }
         Some(_) => TestResult::Pass,
@@ -277,21 +284,21 @@ fn isn_clock_tick() {
 /// namespaces) get unrelated offsets.
 fn smoke_isn_monotonic_per_tuple() -> TestResult {
     let (a, b) = ([10, 0, 2, 15], [10, 0, 2, 2]);
-    let mut prev = core::__secure_tcp_seq_for_test(0, a, b, 32_819, 17_782);
+    let mut prev = tcp_core::__secure_tcp_seq_for_test(0, a, b, 32_819, 17_782);
     for _ in 0..64 {
         isn_clock_tick();
-        let next = core::__secure_tcp_seq_for_test(0, a, b, 32_819, 17_782);
+        let next = tcp_core::__secure_tcp_seq_for_test(0, a, b, 32_819, 17_782);
         if (next.wrapping_sub(prev) as i32) <= 0 {
             return TestResult::Fail("an ISN for the same 4-tuple did not increase");
         }
         prev = next;
     }
-    let base = core::__secure_tcp_seq_for_test(0, a, b, 32_819, 17_782);
+    let base = tcp_core::__secure_tcp_seq_for_test(0, a, b, 32_819, 17_782);
     let others = [
-        core::__secure_tcp_seq_for_test(0, a, b, 32_820, 17_782),
-        core::__secure_tcp_seq_for_test(0, a, b, 32_819, 17_783),
-        core::__secure_tcp_seq_for_test(0, b, a, 32_819, 17_782),
-        core::__secure_tcp_seq_for_test(1, a, b, 32_819, 17_782),
+        tcp_core::__secure_tcp_seq_for_test(0, a, b, 32_820, 17_782),
+        tcp_core::__secure_tcp_seq_for_test(0, a, b, 32_819, 17_783),
+        tcp_core::__secure_tcp_seq_for_test(0, b, a, 32_819, 17_782),
+        tcp_core::__secure_tcp_seq_for_test(1, a, b, 32_819, 17_782),
     ];
     // The clock advances them all alike, so tuples apart by only a few ticks
     // would mean the hash ignored the tuple.
@@ -305,9 +312,9 @@ fn smoke_isn_monotonic_per_tuple() -> TestResult {
         [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
         [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
     );
-    let first = core::__secure_tcpv6_seq_for_test(a6, b6, 40_000, 443);
+    let first = tcp_core::__secure_tcpv6_seq_for_test(a6, b6, 40_000, 443);
     isn_clock_tick();
-    let second = core::__secure_tcpv6_seq_for_test(a6, b6, 40_000, 443);
+    let second = tcp_core::__secure_tcpv6_seq_for_test(a6, b6, 40_000, 443);
     if (second.wrapping_sub(first) as i32) <= 0 {
         return TestResult::Fail("an IPv6 ISN for the same 4-tuple did not increase");
     }
@@ -361,7 +368,8 @@ fn smoke_connect_queues_syn_on_unresolved_neighbour() -> TestResult {
     let peer = [10, 0, 99, 7];
     let peer_mac = [0x52, 0x54, 0, 0, 0, 7];
     let t0 = narf_scheduler::narf_time::monotonic_ns();
-    let Ok(id) = core::connect_start_in(0, peer, 80, core::ConnectOptions::default()) else {
+    let Ok(id) = tcp_core::connect_start_in(0, peer, 80, tcp_core::ConnectOptions::default())
+    else {
         return TestResult::Fail("connect_start_in failed for an on-link peer");
     };
     if narf_scheduler::narf_time::monotonic_ns() - t0 > 200_000_000 {
@@ -400,32 +408,34 @@ fn smoke_connect_fails_ehostunreach_when_arp_gives_up() -> TestResult {
     let local = [10, 0, 99, 1];
     let _ = reset("tcp-rob-neigh-fail", local);
     let peer = [10, 0, 99, 8];
-    let Ok(id) = core::connect_start_in(0, peer, 80, core::ConnectOptions::default()) else {
+    let Ok(id) = tcp_core::connect_start_in(0, peer, 80, tcp_core::ConnectOptions::default())
+    else {
         return TestResult::Fail("connect_start_in failed");
     };
     let mut requests = arp_requests_for(&drain(), peer);
     // `connect_status` takes the error (`sock_error`), so keep what it said.
-    let mut status = core::connect_status(id);
+    let mut status = tcp_core::connect_status(id);
     for _ in 0..16 {
-        if status != core::ConnectStatus::InProgress {
+        if status != tcp_core::ConnectStatus::InProgress {
             break;
         }
         crate::arp_cache::__force_retrans_due("tcp-rob-neigh-fail", peer);
         crate::tcp_stack::neigh_tick();
         requests += arp_requests_for(&drain(), peer);
-        status = core::connect_status(id);
+        status = tcp_core::connect_status(id);
     }
     if requests != 6 {
         return TestResult::Fail("want the full probe budget (6 requests) before giving up");
     }
-    if status != core::ConnectStatus::Failed(narf_lib::errno::EHOSTUNREACH as i32) {
+    if status != tcp_core::ConnectStatus::Failed(narf_lib::errno::EHOSTUNREACH as i32) {
         return TestResult::Fail("a connect whose neighbour failed must be EHOSTUNREACH");
     }
     if crate::arp_cache::__pending_count("tcp-rob-neigh-fail", peer) != 0 {
         return TestResult::Fail("the failed neighbour kept its queue");
     }
-    core::release(id);
-    let Ok(retry) = core::connect_start_in(0, peer, 80, core::ConnectOptions::default()) else {
+    tcp_core::release(id);
+    let Ok(retry) = tcp_core::connect_start_in(0, peer, 80, tcp_core::ConnectOptions::default())
+    else {
         return TestResult::Fail("a new connect could not retry the failed neighbour");
     };
     if arp_requests_for(&drain(), peer) != 1 {
@@ -439,7 +449,7 @@ fn smoke_connect_fails_ehostunreach_when_arp_gives_up() -> TestResult {
     {
         return TestResult::Fail("the recovered neighbour did not release the new SYN");
     }
-    core::release(retry);
+    tcp_core::release(retry);
     TestResult::Pass
 }
 kernel_test_in!(
@@ -455,7 +465,7 @@ fn smoke_neigh_timer_retransmits_from_the_wheel() -> TestResult {
     let _ = reset("tcp-rob-neigh-wheel", local);
     let peer = [10, 0, 98, 9];
     let peer_mac = [0x02, 0, 0, 0, 0, 0x98];
-    let Ok(_) = core::connect_start_in(0, peer, 80, core::ConnectOptions::default()) else {
+    let Ok(_) = tcp_core::connect_start_in(0, peer, 80, tcp_core::ConnectOptions::default()) else {
         return TestResult::Fail("connect_start_in failed");
     };
     let mut requests = arp_requests_for(&drain(), peer);
@@ -571,7 +581,7 @@ fn smoke_passive_open_uses_egress_neighbour() -> TestResult {
         ack: iss.wrapping_add(1),
         ..syn(local, 22, peer, 45000, 101)
     });
-    if !matches!(core::accept(id), Ok(Some(_))) {
+    if !matches!(tcp_core::accept(id), Ok(Some(_))) {
         return TestResult::Fail("SSH peer could not complete handshake");
     }
     TestResult::Pass
@@ -589,11 +599,11 @@ fn smoke_bound_listeners_reply_and_accept_on_their_device() -> TestResult {
     arp_cache::insert("listen-b", peer, peer_mac);
     let a = iface::ifindex_of("listen-a").unwrap();
     let b = iface::ifindex_of("listen-b").unwrap();
-    let listen_a = core::listen_on_in(0, [0; 4], 22, 1, a).unwrap();
-    let listen_b = core::listen_on_in(0, [0; 4], 22, 1, b).unwrap();
+    let listen_a = tcp_core::listen_on_in(0, [0; 4], 22, 1, a).unwrap();
+    let listen_b = tcp_core::listen_on_in(0, [0; 4], 22, 1, b).unwrap();
     let _ = drain();
     let segment = |seq| syn(local_b, 22, peer, 45000, seq);
-    core::handle_segment_on(0, peer, local_b, &tcp_bytes(segment(100)), b);
+    tcp_core::handle_segment_on(0, peer, local_b, &tcp_bytes(segment(100)), b);
     let frames = drain();
     let replies = tcp_frames(&frames);
     let [reply] = replies.as_slice() else {
@@ -609,11 +619,11 @@ fn smoke_bound_listeners_reply_and_accept_on_their_device() -> TestResult {
         ack: iss.wrapping_add(1),
         ..segment(101)
     });
-    core::handle_segment_on(0, peer, local_b, &ack, b);
-    let Ok(Some(child)) = core::accept(listen_b) else {
+    tcp_core::handle_segment_on(0, peer, local_b, &ack, b);
+    let Ok(Some(child)) = tcp_core::accept(listen_b) else {
         return TestResult::Fail("bound listener did not receive the connection");
     };
-    if __with_tcb(child, |t| t.oif) != Some(b) || core::accept(listen_a) != Ok(None) {
+    if __with_tcb(child, |t| t.oif) != Some(b) || tcp_core::accept(listen_a) != Ok(None) {
         return TestResult::Fail("accepted connection lost its device binding");
     }
     TestResult::Pass
@@ -663,7 +673,7 @@ fn smoke_half_open_child_takes_only_the_exact_ack() -> TestResult {
             payload: b"early",
             ..syn(local, PORT, peer, 45_100, 101)
         });
-        if core::listen_has_pending(listener) {
+        if tcp_core::listen_has_pending(listener) {
             return TestResult::Fail("a wrong acknowledgement completed the handshake");
         }
         let frames = drain();
@@ -710,7 +720,9 @@ fn smoke_half_open_child_takes_only_the_exact_ack() -> TestResult {
         ..syn(local, PORT, peer, 45_100, 100)
     });
     let _ = drain();
-    if core::listen_has_pending(listener) || __with_tcb(listener, |t| t.syn_queue_len) != Some(1) {
+    if tcp_core::listen_has_pending(listener)
+        || __with_tcb(listener, |t| t.syn_queue_len) != Some(1)
+    {
         return TestResult::Fail("a refused reset or a repeated SYN disturbed the half-open child");
     }
 
@@ -721,15 +733,15 @@ fn smoke_half_open_child_takes_only_the_exact_ack() -> TestResult {
         payload: b"hi",
         ..syn(local, PORT, peer, 45_100, 101)
     });
-    let Ok(Some(child)) = core::accept(listener) else {
+    let Ok(Some(child)) = tcp_core::accept(listener) else {
         return TestResult::Fail("the exact acknowledgement did not complete the handshake");
     };
     let mut buf = [0u8; 8];
     if recv_errno(child, &mut buf) != Ok(2) || buf[..2] != *b"hi" {
         return TestResult::Fail("data on the handshake's last ACK was not delivered");
     }
-    core::remove_tcb(child);
-    core::remove_tcb(listener);
+    tcp_core::remove_tcb(child);
+    tcp_core::remove_tcb(listener);
     let _ = drain();
     iface::unregister(IFACE);
     TestResult::Pass
@@ -760,7 +772,7 @@ fn smoke_half_open_child_reset_by_its_peer() -> TestResult {
     if __with_tcb(listener, |t| t.syn_queue_len) != Some(0) {
         return TestResult::Fail("the peer's reset did not end the half-open child");
     }
-    core::remove_tcb(listener);
+    tcp_core::remove_tcb(listener);
     let _ = drain();
     iface::unregister(IFACE);
     TestResult::Pass
@@ -776,7 +788,8 @@ fn smoke_syn_sent_takes_only_the_answer_to_its_syn() -> TestResult {
     const TSVAL: u32 = 0x9000_0000;
     let local = [10, 0, 122, 1];
     let peer = reset(IFACE, local);
-    let Ok(id) = core::connect_start_in(0, peer, 80, core::ConnectOptions::default()) else {
+    let Ok(id) = tcp_core::connect_start_in(0, peer, 80, tcp_core::ConnectOptions::default())
+    else {
         return TestResult::Fail("setup: connect_start_in failed");
     };
     let (lport, iss) = __with_tcb(id, |t| (t.local_port, t.iss)).unwrap_or((0, 0));
@@ -825,7 +838,7 @@ fn smoke_syn_sent_takes_only_the_answer_to_its_syn() -> TestResult {
     if recv_errno(id, &mut buf) != Ok(2) || buf[..2] != *b"hi" {
         return TestResult::Fail("the peer's first data was not delivered");
     }
-    core::remove_tcb(id);
+    tcp_core::remove_tcb(id);
     let _ = drain();
     iface::unregister(IFACE);
     TestResult::Pass
@@ -917,7 +930,7 @@ fn smoke_refused_segment_changes_nothing() -> TestResult {
     if __with_tcb(id, |t| t.opts.ts_recent) != Some(1_001) {
         return TestResult::Fail("the peer's own segment did not advance ts_recent");
     }
-    core::remove_tcb(id);
+    tcp_core::remove_tcb(id);
     let _ = drain();
     iface::unregister(IFACE);
     TestResult::Pass
@@ -950,7 +963,7 @@ fn smoke_smaller_receive_buffer_keeps_the_advertised_window() -> TestResult {
     // the whole buffer, then the smaller one.
     inject(segment(RCV + 100, UNA, b"a"));
     let full = __with_tcb(id, |t| t.rcv_wnd).unwrap_or(0);
-    if core::set_buffer_limits(id, None, Some(8_192)).is_err() {
+    if tcp_core::set_buffer_limits(id, None, Some(8_192)).is_err() {
         return TestResult::Fail("setup: SO_RCVBUF was rejected");
     }
     inject(segment(RCV + 200, UNA, b"b"));
@@ -970,7 +983,7 @@ fn smoke_smaller_receive_buffer_keeps_the_advertised_window() -> TestResult {
     if una() != Some(UNA + 100) {
         return TestResult::Fail("an ACK inside the window advertised before was refused");
     }
-    core::remove_tcb(id);
+    tcp_core::remove_tcb(id);
     let _ = drain();
     iface::unregister(IFACE);
     TestResult::Pass
@@ -1025,7 +1038,7 @@ fn smoke_late_ack_still_delivers_its_data() -> TestResult {
     if __with_tcb(id, |t| (t.snd_una, t.opts.ts_recent)) != Some((UNA + 3_000, 1_002)) {
         return TestResult::Fail("a late acknowledgement moved the sender or ts_recent");
     }
-    core::remove_tcb(id);
+    tcp_core::remove_tcb(id);
     let _ = drain();
     iface::unregister(IFACE);
     TestResult::Pass
@@ -1062,7 +1075,7 @@ fn smoke_simultaneous_open_takes_only_the_exact_reset() -> TestResult {
     if lookup_tcb(id).is_some() {
         return TestResult::Fail("the exact reset did not end the open");
     }
-    core::release(id);
+    tcp_core::release(id);
     let _ = drain();
     iface::unregister(IFACE);
     TestResult::Pass
@@ -1114,7 +1127,7 @@ fn smoke_ack_after_rto_is_in_the_peers_window() -> TestResult {
     if ack_seq(0x20000 + 200, 0x10000 + 1_000, 1_000) != [0x10000 + 2_000] {
         return TestResult::Fail("the ACK is not in the window the peer shrank");
     }
-    core::remove_tcb(id);
+    tcp_core::remove_tcb(id);
     let _ = drain();
     iface::unregister(IFACE);
     TestResult::Pass
@@ -1396,7 +1409,7 @@ fn smoke_keepalive_answered_probe_keeps_connection() -> TestResult {
     if recv_errno(id, &mut [0u8; 4]) != Err(narf_lib::errno::ETIMEDOUT as i32) {
         return TestResult::Fail("a keepalive timeout must report ETIMEDOUT");
     }
-    core::release(id);
+    tcp_core::release(id);
     TestResult::Pass
 }
 kernel_test_in!(
@@ -1478,7 +1491,7 @@ fn smoke_exact_rst_accepted_with_zero_window() -> TestResult {
     if end != Err(narf_lib::errno::ECONNRESET as i32) {
         return TestResult::Fail("the reset was not reported as ECONNRESET");
     }
-    core::release(id);
+    tcp_core::release(id);
     TestResult::Pass
 }
 kernel_test_in!("net/tcp/robust", smoke_exact_rst_accepted_with_zero_window);
@@ -1761,7 +1774,7 @@ fn smoke_zero_linger_close_resets() -> TestResult {
     let peer = reset("tcp-rob-linger", local);
     let id = established(local, 40_008, peer, 80);
     let _ = drain();
-    let _ = core::close_linger(id, true);
+    let _ = tcp_core::close_linger(id, true);
     let sent = drain();
     if sent.iter().any(|f| frame_flags(f) & FLAG_FIN != 0)
         || !sent.iter().any(|f| frame_flags(f) & FLAG_RST != 0)
@@ -1809,7 +1822,7 @@ fn smoke_queue_ioctls_count_bytes() -> TestResult {
     if queue_ioctl(id, TcpQueueIoctl::OutqNsd) != Ok(3000) {
         return TestResult::Fail("SIOCOUTQNSD does not count the unsent bytes");
     }
-    let listener = match core::listen(local, 40_010, 4) {
+    let listener = match tcp_core::listen(local, 40_010, 4) {
         Ok(l) => l,
         Err(()) => return TestResult::Fail("listen failed"),
     };
@@ -1980,7 +1993,7 @@ fn smoke_receive_buffer_autotunes_past_default() -> TestResult {
 
     // SO_RCVBUF (SOCK_RCVBUF_LOCK) pins the buffer through the same traffic.
     let locked = established(local, 7_902, peer, 80);
-    if core::set_buffer_limits(locked, None, Some(2 * DEFAULT_RCV_BUF as u32)).is_err() {
+    if tcp_core::set_buffer_limits(locked, None, Some(2 * DEFAULT_RCV_BUF as u32)).is_err() {
         return TestResult::Fail("SO_RCVBUF was rejected");
     }
     for _ in 0..2 {
@@ -2012,7 +2025,7 @@ fn smoke_send_buffer_expands_with_congestion_window() -> TestResult {
     let data = vec![0x33u8; DEFAULT_SND_BUF + 4096];
     for (port, lock) in [(7_911u16, false), (7_912, true)] {
         let id = established(local, port, peer, 80);
-        if lock && core::set_buffer_limits(id, Some(DEFAULT_SND_BUF as u32), None).is_err() {
+        if lock && tcp_core::set_buffer_limits(id, Some(DEFAULT_SND_BUF as u32), None).is_err() {
             return TestResult::Fail("SO_SNDBUF was rejected");
         }
         let _ = __with_tcb_mut(id, |t| {
@@ -2078,7 +2091,7 @@ fn refusable_send(frame: &[u8], meta: crate::TxMeta) -> Result<(), ()> {
     }
     let id = PLAIN_REENTER.swap(0, ::core::sync::atomic::Ordering::SeqCst);
     if id != 0 {
-        core::tx_resume(id);
+        tcp_core::tx_resume(id);
     }
     capture_send(frame, meta)
 }
@@ -2205,7 +2218,7 @@ impl FakeNic {
         }
         let id = self.reenter.swap(0, ::core::sync::atomic::Ordering::SeqCst);
         if id != 0 {
-            core::tx_resume(id);
+            tcp_core::tx_resume(id);
         }
         Ok(())
     }
@@ -2283,7 +2296,7 @@ fn backpressure_conn(
     port: u16,
 ) -> (Arc<FakeNic>, u32, [u8; 4]) {
     CAPTURE_REFUSES.store(false, ::core::sync::atomic::Ordering::SeqCst);
-    core::__reset_for_test();
+    tcp_core::__reset_for_test();
     route::__reset_for_test();
     arp_cache::__reset_for_test();
     crate::ifaddr::__reset_for_test();
@@ -2459,7 +2472,7 @@ fn smoke_tx_refusal_with_ack_inside_segment_unsends_the_rest() -> TestResult {
     let Some(arc) = lookup_tcb(id) else {
         return TestResult::Fail("connection vanished");
     };
-    let mss = __with_tcb(id, core::send_mss).unwrap_or(0) as usize;
+    let mss = __with_tcb(id, tcp_core::send_mss).unwrap_or(0) as usize;
     if mss < 200 {
         return TestResult::Fail("unexpected MSS");
     }
@@ -2593,7 +2606,7 @@ fn smoke_tx_wake_skips_a_connection_closed_while_waiting() -> TestResult {
     if send(id, &pattern(120_000)) != Ok(120_000) {
         return TestResult::Fail("the send buffer did not take the burst");
     }
-    core::remove_tcb(id);
+    tcp_core::remove_tcb(id);
     nic.complete(nic.held().len());
     if nic.queue.run_wakeups() != 1 {
         return TestResult::Fail("the closed connection was not on the wake list");
