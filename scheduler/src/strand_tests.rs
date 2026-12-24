@@ -2942,6 +2942,50 @@ fn resize(cpus: &[(usize, u64)]) {
     crate::cpu_capacity::rebuild_sched_domains();
 }
 
+/// `asym_fits_cpu`: a synchronous wake brings its wakee to a CPU only if that is
+/// big enough for it.
+fn smoke_scheduler_sync_wake_spares_a_small_cpu() -> TestResult {
+    reset_probes();
+    if live_aps().is_empty() || crate::topology::current().asym_capacity() {
+        return TestResult::Skip("needs a second CPU, and CPUs that are equal");
+    }
+    let Some(stuck) = StuckCpu::claim() else {
+        return TestResult::Skip("every CPU index has been online");
+    };
+    let me = narf_lib::percpu::current_cpu();
+    // A new task counts as using half of what is left of this CPU.
+    let partner = crate::new_wake_cell(TaskId(u64::MAX - 1), stuck.0 as u32, true);
+    let needs = partner.cputime.as_deref().map_or(0, |time| time.util_est());
+    let wanted = || {
+        narf_lib::sync::without_interrupts(|| {
+            crate::CURRENT_TASK[me].store(u64::MAX, Ordering::Release);
+            crate::publish_runnable_peer(me, false);
+            let wanted = crate::sync_wake_affine_wanted(stuck.0, me, &partner);
+            crate::CURRENT_TASK[me].store(0, Ordering::Release);
+            wanted
+        })
+    };
+    let whole = wanted();
+    resize(&[(me, 1)]);
+    let tiny = wanted();
+    resize(&[(me, 1024)]);
+    stuck.release();
+    if needs == 0 {
+        return TestResult::Skip("this CPU has nothing left for a new task");
+    }
+    if !whole {
+        return TestResult::Fail("a waker alone on its CPU did not want its partner there");
+    }
+    if tiny {
+        return TestResult::Fail("a synchronous wake moved a task to a CPU that is too small");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/capacity",
+    smoke_scheduler_sync_wake_spares_a_small_cpu
+);
+
 /// `select_task_rq_dl`: a deadline task that wakes up on a CPU that is too small
 /// for it runs on a bigger one.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

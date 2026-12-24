@@ -1946,6 +1946,19 @@ fn sync_wake_affine_wanted(source: usize, current: usize, wakee: &WakeCell) -> b
         && !isolation::is_isolated(current)
         && !isolation::is_isolated(source)
         && !wake_affine::current_wakes_wide(current, wakee)
+        && wakee_fits_cpu(current, wakee)
+}
+
+/// Linux `asym_fits_cpu`: on CPUs of unequal capacity, whether `cpu` is big
+/// enough for what `wakee` used of late. Any CPU is for a realtime task.
+#[inline]
+fn wakee_fits_cpu(cpu: usize, wakee: &WakeCell) -> bool {
+    if !topology::current().asym_capacity() || wakee.user_rt.load(Ordering::Acquire) {
+        return true;
+    }
+    let util = wakee.cputime.as_deref().map_or(0, TaskCputime::util_est);
+    let capacity = cpu_capacity::capacity_of(cpu, narf_time::now_cycles());
+    cpu_capacity::fits_capacity(util, capacity)
 }
 
 /// Linux `WF_SYNC` wake affinity for an exact sleeping partner: it moves to
@@ -8859,8 +8872,10 @@ unsafe fn wake_by_ref_impl(data: *const (), urgent_task: Option<u64>) -> bool {
         // A provider dequeued this exact exclusive waiter, and the waker is
         // expected to sleep soon (Linux `WF_SYNC`). A wakee of this CPU stays,
         // and one of another CPU comes here if the wake is affine.
+        // One that is too big for this CPU is not kept for the waker's sake.
         let local = if home as usize == narf_lib::percpu::current_cpu() {
-            Some(home)
+            // SAFETY: the caller's live Waker pins `ptr` through this call.
+            wakee_fits_cpu(home as usize, unsafe { &*ptr }).then_some(home)
         } else if prev_awake {
             None
         } else {

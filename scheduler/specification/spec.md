@@ -465,7 +465,9 @@ of Linux `select_task_rq_fair` and `wake_affine_idle(..., sync)`:
   CPUs (`wake_wide`; each task counts how often a synchronous wake of it goes to
   another partner than the last one, halved once a second, `record_wakee`);
 - neither CPU is isolated, the waker's CPU is online and `Active` or `Idle`, and
-  it is inside the wakee's live hard-affinity mask.
+  it is inside the wakee's live hard-affinity mask;
+- where CPUs are of unequal capacity, the waker's CPU is big enough for the
+  wakee (`asym_fits_cpu`).
 
 The source policy and ready-queue locks must also be immediately available, and
 both CPUs must use built-in direct-handoff policies. The slot is
@@ -1485,6 +1487,8 @@ pub struct TaskSpec {
   enough beside a busy one, then to any, and among equals to the one with the
   most capacity. When no other CPU is better, the rules here go on. The policy
   is not asked, because `select_task_rq` does not say how big the task is.
+  A synchronous wake brings the wakee to the waker's CPU, or keeps it there, only
+  if that CPU is big enough for it.
   `home` is told of a parked wakee before this (`parked_wake_push`), so a halted
   `home` may run it once although it is too small; if the task stays busy there,
   the misfit balance below moves it.
