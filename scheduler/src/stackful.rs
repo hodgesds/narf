@@ -1799,31 +1799,22 @@ pub(crate) fn rearm_wake_after_preempt(task: &KernelTask) {
     }
 }
 
-/// Ask the currently-running direct-eligible task to requeue on `target_cpu`
-/// after its normal poll/yield boundary. This is the off-queue half of Linux's
-/// synchronous wake-affinity shape: the raw wake path cannot move the running
-/// slot itself, so it publishes a one-shot hint that the executor validates
-/// against the task's live affinity and CPU topology before migrating it.
+/// Run `f` on the wake cell of the task running on this CPU. `None` when no
+/// task runs on a stack of its own here.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) fn request_current_sync_requeue(target_cpu: u32) {
-    let cpu = this_cpu();
-    if target_cpu as usize == cpu || target_cpu as usize >= narf_lib::percpu::MAX_CPUS {
-        return;
-    }
-    let task = CURRENT_STACKFUL_TASK.inner[cpu].load(Ordering::Acquire);
-    if task.is_null() {
-        return;
-    }
-    // SAFETY: CURRENT names the synchronously running task. Its in-flight
-    // poll pins both KernelTask and the Arc stored in `wake_cell` until this
-    // function returns.
-    let task = unsafe { &*task };
-    let Some(cell) = task_wake_cell(task) else {
-        return;
-    };
-    if cell.direct_eligible.load(Ordering::Acquire) {
-        cell.sync_requeue_cpu.store(target_cpu, Ordering::Release);
-    }
+pub(crate) fn with_current_wake_cell<R>(f: impl FnOnce(&crate::WakeCell) -> R) -> Option<R> {
+    // With interrupts masked the caller is not preempted, so this CPU's current
+    // task stays the one that runs here.
+    narf_lib::sync::without_interrupts(|| {
+        let task = CURRENT_STACKFUL_TASK.inner[this_cpu()].load(Ordering::Acquire);
+        if task.is_null() {
+            return None;
+        }
+        // SAFETY: CURRENT names the synchronously running task. Its in-flight
+        // poll pins both KernelTask and the Arc stored in `wake_cell` until
+        // this function returns.
+        task_wake_cell(unsafe { &*task }).map(f)
+    })
 }
 
 /// The running task's [`crate::cputime::TaskCputime::contribution`], which is
