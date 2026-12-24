@@ -1829,7 +1829,8 @@ at. Of what a batch replaced, the sender frees the first thousand rules, element
 and the like, and a worker the rest (`nf_tables_trans_destroy_work`). After an
 error in any message, or without the end, nothing is changed. A batch without its end (`nft -c`) hears of jumps that go
 too far all the same (`NFNL_ABORT_VALIDATE`). The answers are errors, of every
-message that has one, and the acknowledgements asked for. Jumps that go too far
+message that has one, and the acknowledgements asked for. An error quotes its
+message, or the header of it with `NETLINK_CAP_ACK`. Jumps that go too far
 are the error of the message that makes them so and of each behind it that adds
 a rule or an element to the same table (`NFT_VALIDATE_DO`). A batch in
 which another begins, or a message is cut short, is not answered.

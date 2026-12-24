@@ -73,6 +73,21 @@ fn acknowledge(request: &[u8], errno: i64, cap: bool, portid: u32) -> Vec<u8> {
     message
 }
 
+/// `netlink_ack` for a socket with `NETLINK_CAP_ACK`: errors among `replies`
+/// come with the header of their request only.
+pub(super) fn cap_errors(replies: &mut [Vec<u8>]) {
+    /// `struct nlmsghdr` and `struct nlmsgerr`.
+    const CAPPED: usize = NLMSG_HDRLEN + 4 + NLMSG_HDRLEN;
+    for reply in replies {
+        let (kind, flags) = type_and_flags(reply);
+        if kind == NLMSG_ERROR && reply.len() > CAPPED {
+            reply.truncate(CAPPED);
+            reply[0..4].copy_from_slice(&(CAPPED as u32).to_ne_bytes());
+            reply[6..8].copy_from_slice(&(flags | NLM_F_CAPPED).to_ne_bytes());
+        }
+    }
+}
+
 /// The messages of one datagram from the socket at `portid`, one at a time as
 /// `netlink_rcv_skb` handles them, so that the replies to one are charged
 /// before the next is looked at. They end where no valid header follows, and

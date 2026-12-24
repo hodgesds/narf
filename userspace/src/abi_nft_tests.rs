@@ -222,6 +222,57 @@ fn smoke_abi_nfnetlink_one_dump_at_a_time() -> TestResult {
 }
 kernel_test_in!("syscall_abi/nft", smoke_abi_nfnetlink_one_dump_at_a_time);
 
+/// `netlink_ack`: an error comes with the whole request, or with its header
+/// where `NETLINK_CAP_ACK` is set.
+fn smoke_abi_nfnetlink_errors_are_capped_on_request() -> TestResult {
+    const SOL_NETLINK: u64 = 270;
+    const NETLINK_CAP_ACK: u64 = 10;
+    const ENOENT: i32 = 2;
+    with_setup(|| {
+        let fd = open()?;
+        // NFTA_TABLE_NAME of a table that is not there.
+        let name = [
+            &9u16.to_ne_bytes()[..],
+            &1u16.to_ne_bytes(),
+            b"none\0\0\0\0",
+        ]
+        .concat();
+        let request = message(GETTABLE, 0, 0, &name);
+        let error = |len: usize, flags: u16| {
+            let args = a3(fd, request.as_ptr() as u64, request.len() as u64, 0);
+            if call(Syscall::SocketSend.raw(), args) != Some(request.len() as i64) {
+                return Err("an nfnetlink request was not taken");
+            }
+            let mut reply = [0u8; 128];
+            let args = a3(fd, reply.as_mut_ptr() as u64, 128, MSG_DONTWAIT);
+            let got = call(Syscall::SocketRecv.raw(), args);
+            let right = got == Some(len as i64)
+                && reply[..4] == (len as u32).to_ne_bytes()
+                && reply[4..6] == NLMSG_ERROR.to_ne_bytes()
+                && reply[6..8] == flags.to_ne_bytes()
+                && reply[16..20] == (-ENOENT).to_ne_bytes()
+                && reply[20..len] == request[..len - 20];
+            right
+                .then_some(())
+                .ok_or("an error does not quote what it should")
+        };
+        error(20 + request.len(), 0)?;
+        let one = 1u32.to_ne_bytes();
+        let args = a4(fd, SOL_NETLINK, NETLINK_CAP_ACK, one.as_ptr() as u64, 4);
+        if call(Syscall::SocketSetSockOpt.raw(), args) != Some(0) {
+            return Err("NETLINK_CAP_ACK failed");
+        }
+        // NLM_F_CAPPED.
+        error(36, 0x100)?;
+        close(fd);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/nft",
+    smoke_abi_nfnetlink_errors_are_capped_on_request
+);
+
 /// `nf_tables_table_notify`, `nf_tables_gen_notify`: a member of
 /// NFNLGRP_NFTABLES hears of a change by another socket, and one that asks
 /// with NLM_F_ECHO hears of its own before the acknowledgement.

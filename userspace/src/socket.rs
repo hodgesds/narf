@@ -9217,6 +9217,9 @@ impl SocketFile {
                             continue;
                         }
                     };
+                    if self.netlink_cap_ack.load(Ordering::Acquire) {
+                        netlink_queue::cap_errors(&mut replies);
+                    }
                     Self::stamp_netlink_reply_portid(&mut replies, dest_portid);
                     if let Err(error) = self.queue_netlink_replies(request, replies) {
                         return SocketOpResult::Err(error);
