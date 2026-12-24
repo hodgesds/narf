@@ -2892,7 +2892,12 @@ replacing `MAP_FIXED`, `shmat`, `brk` growth) starts without one; `mremap`
 carries a moved VMA's policies to the new place (`copy_vma` →
 `vma_dup_policy`), keeps the source's under `MREMAP_DONTUNMAP`, and gives
 the grown part of a VMA the policy of its old end (`vma_expand`); a fork
-child gets no policy of a `VM_DONTCOPY` mapping. Those changes are made under
+child gets no policy of a `VM_DONTCOPY` mapping. Neighbouring ranges with one
+policy are one range, and an address space has at most `vm.max_map_count` of
+them: one more is `ENOMEM`, as splitting the VMA is, and a fork without the
+memory to copy them fails. The `mseal(2)` seals of an address space are kept and
+limited in the same way (`userspace/src/range_map.rs`), and a fork child's
+mappings are sealed as the parent's are. Those changes are made under
 the VMA transaction of the change, or right after an `mmap` that publishes
 outside it. `mbind` leaves a range whose policy `mpol_equal` finds equal to
 the new one unchanged, which matters for a mapping that refuses splits:
@@ -2900,9 +2905,8 @@ the new one unchanged, which matters for a mapping that refuses splits:
 nodemask under `MPOL_F_STATIC_NODES` or `MPOL_F_RELATIVE_NODES`, and, for
 every mode but `MPOL_LOCAL`, the nodes in use (the user's mask against the
 caller's cpuset, its first node for `MPOL_PREFERRED`); `MPOL_PREFERRED`
-without nodes is `MPOL_LOCAL`. Unlike Linux, `mbind` of a range with no
-mapping records a policy there (`EFAULT` in Linux); the next mapping made
-there drops it.
+without nodes is `MPOL_LOCAL`. `mbind` of a range with a hole is `EFAULT`;
+`MPOL_DEFAULT` allows one if anything is mapped in the range.
 `set_mempolicy_home_node(2)` updates the distance anchor of existing
 MPOL_BIND or MPOL_PREFERRED_MANY ranges and returns `ENOENT` when no
 eligible policy overlaps. As Linux's VMA walk, it stops with `EOPNOTSUPP` at

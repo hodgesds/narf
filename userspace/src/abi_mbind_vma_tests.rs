@@ -106,6 +106,40 @@ fn smoke_abi_mbind_policy_goes_with_the_vma() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_mbind_policy_goes_with_the_vma);
 
+/// `queue_pages_range`: a hole in the range is `EFAULT`, which `MPOL_DEFAULT`
+/// is only for a range with nothing mapped. Neighbours with one policy are one
+/// range, whatever the order they were bound in.
+fn smoke_abi_mbind_needs_a_mapping_and_joins() -> TestResult {
+    const MPOL_DEFAULT: u64 = 0;
+    with_space(|| {
+        let base = anon(0, 8, false)?;
+        for page in [0, 2, 1, 5, 4, 3, 7, 6] {
+            if mbind(base + page * PAGE, 1, MPOL_BIND, NODE0) != Some(0) {
+                return Err("mbind of a mapped page failed");
+            }
+        }
+        let scope = crate::handlers::__test_mbind_scope();
+        if crate::handlers::__test_mbind_range_count(scope) != 1 {
+            return Err("neighbours with one policy were not joined");
+        }
+        if call(Syscall::Munmap.raw(), a1(base + 4 * PAGE, 4 * PAGE)) != Some(0) {
+            return Err("munmap failed");
+        }
+        if mbind(base, 5, MPOL_BIND, NODE0) != Some(EFAULT) || bound(base + 4 * PAGE) {
+            return Err("mbind of a range with a hole was not EFAULT");
+        }
+        if mbind(base + 4 * PAGE, 1, MPOL_DEFAULT, 0) != Some(EFAULT) {
+            return Err("MPOL_DEFAULT with nothing mapped was not EFAULT");
+        }
+        if mbind(base, 5, MPOL_DEFAULT, 0) != Some(0) || bound(base) {
+            return Err("MPOL_DEFAULT across a hole failed");
+        }
+        let _ = call(Syscall::Munmap.raw(), a1(base, 4 * PAGE));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mbind_needs_a_mapping_and_joins);
+
 /// `mremap` carries a VMA's policy with it: a move copies it to the new
 /// place (`copy_vma` → `vma_dup_policy`) and closes the old VMA, growth in
 /// place extends the VMA and its policy, a shrink unmaps the tail's, and

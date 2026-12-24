@@ -1813,7 +1813,10 @@ impl AddressSpace {
 /// Callers that create SHARED mappings without EXTERNAL_REFS must either
 /// install this hook or guarantee that the backing intrinsically outlives all
 /// address-space aliases.
-pub fn install_address_space_fork_hook(fork: fn(parent: &AddressSpace, child: &AddressSpace));
+/// An error ends the fork.
+pub fn install_address_space_fork_hook(
+    fork: fn(parent: &AddressSpace, child: &AddressSpace) -> Result<(), AddressSpaceError>,
+);
 /// Retire upper-layer VMA ownership after the final address-space reference
 /// has invalidated all leaves and released their backing.
 pub fn install_address_space_drop_hook(drop: fn(address_space_id: u64));

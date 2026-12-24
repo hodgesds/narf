@@ -175,6 +175,19 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
     // both under `mmap_write_lock`: a CLONE_VM sibling cannot map a ring into
     // the range's ends in between.
     let bind = || {
+        // `queue_pages_range`: EFAULT for a hole in the range, or, "if we are
+        // using the default policy", for a range that is nothing but a hole.
+        if let Some(space) = current_address_space() {
+            let base = VirtAddr::new(addr);
+            let mapped = if new_policy.is_some() {
+                space.range_fully_mapped(base, len)
+            } else {
+                space.range_has_mapping(base, len)
+            };
+            if !mapped {
+                return Err(EFAULT);
+            }
+        }
         // `mbind_range`, VMA by VMA in address order: one whose policy differs
         // (`mpol_equal`) takes the new one, split at the range's ends. A driver's
         // `vm_ops->may_split` can refuse (`perf_mmap_may_split` always does):
@@ -188,7 +201,7 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
                     .lock()
                     .as_ref()
                     .and_then(|m| m.get(&scope))
-                    .and_then(|ranges| mbind_policy_at(ranges, at));
+                    .and_then(|ranges| ranges.at(at));
                 !mpol_equal(current, new_policy, allowed)
             });
         let end = refused.map_or(end, |cut| cut.base.max(addr));
@@ -199,19 +212,25 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
             CUSTOM_MEMPOLICY_POSSIBLE.store(true, core::sync::atomic::Ordering::Release);
             let mut g = MBIND_TABLE.lock();
             let map = g.get_or_insert_with(alloc::collections::BTreeMap::new);
-            let ranges = map.entry(scope).or_default();
-            mbind_remove_range(ranges, addr, end);
-            if let Some(policy) = new_policy {
+            let ranges = map.entry(scope).or_insert_with(MbindRanges::new);
+            match new_policy {
+                Some(policy) => ranges.set(addr, end, policy).map_err(|_| ENOMEM)?,
                 // MPOL_DEFAULT removes the range binding (Linux semantics).
-                ranges.push((addr, end - addr, policy));
+                None => ranges.remove(addr, end),
             }
-            ranges.sort_by_key(|&(start, _, _)| start);
         }
-        refused
+        Ok(refused)
     };
-    let refused = match current_address_space() {
+    let bound = match current_address_space() {
         Some(space) => space.with_vma_transaction(bind),
         None => bind(),
+    };
+    let refused = match bound {
+        Ok(refused) => refused,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
     };
     // `if (nr_failed && (flags & MPOL_MF_STRICT)) err = -EIO;` comes last
     // and wins over the split's EINVAL.
