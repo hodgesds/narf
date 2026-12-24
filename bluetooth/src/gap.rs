@@ -687,13 +687,14 @@ impl Central {
             }
             return;
         }
-        self.peers.push(DiscoveredPeer {
+        let peer = DiscoveredPeer {
             address_type,
             address,
             last_rssi: rssi,
             event_type,
             ad_data: ad_data.to_vec(),
-        });
+        };
+        remember_peer(&mut self.peers, peer);
     }
 
     /// Mark phase after the host has just emitted Set_Scan_Parameters.
@@ -1951,6 +1952,23 @@ pub const EXT_EVT_DATA_STATUS_MASK: u16 = 0x0060;
 
 // ── Extended scanner state machine ────────────────────────────────
 
+/// Most data one extended advertisement carries over all its fragments
+/// (Core Specification Vol 4 Part E §7.8.54).
+const MAX_EXT_ADV_DATA: usize = 1650;
+
+/// Most peers one discovery table remembers. A device can advertise
+/// under any number of addresses, so the table does not grow with them.
+const MAX_DISCOVERED_PEERS: usize = 512;
+
+/// Add a newly discovered peer to `peers`, forgetting the one known
+/// longest when the table is full.
+pub(crate) fn remember_peer<T>(peers: &mut Vec<T>, peer: T) {
+    if peers.len() >= MAX_DISCOVERED_PEERS {
+        peers.remove(0);
+    }
+    peers.push(peer);
+}
+
 /// Phases the extended scanner walks during discovery.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum ExtendedScannerPhase {
@@ -2024,7 +2042,7 @@ impl ExtendedScanner {
         let idx = match pos {
             Some(i) => i,
             None => {
-                self.peers.push(ExtendedDiscoveredPeer {
+                let peer = ExtendedDiscoveredPeer {
                     address_type: r.address_type,
                     address: r.address,
                     primary_phy: r.primary_phy,
@@ -2038,7 +2056,8 @@ impl ExtendedScanner {
                     data_truncated: false,
                     reassembling: false,
                     pending_fragments: Vec::new(),
-                });
+                };
+                remember_peer(&mut self.peers, peer);
                 self.peers.len() - 1
             }
         };
@@ -2049,7 +2068,17 @@ impl ExtendedScanner {
         peer.periodic_interval = r.periodic_interval;
         peer.last_rssi = r.rssi;
         peer.event_type = r.event_type;
-        match r.data_status() {
+        let status = match r.data_status() {
+            // More than one advertisement can hold: what arrived is all
+            // that is kept of it.
+            Some(crate::event::ExtAdvDataStatus::IncompleteMoreToCome)
+                if peer.pending_fragments.len() + r.data.len() > MAX_EXT_ADV_DATA =>
+            {
+                None
+            }
+            status => status,
+        };
+        match status {
             Some(crate::event::ExtAdvDataStatus::IncompleteMoreToCome) => {
                 peer.pending_fragments.extend_from_slice(&r.data);
                 peer.reassembling = true;

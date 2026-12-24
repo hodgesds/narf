@@ -1642,7 +1642,7 @@ fn e2e_driver_module_drives_device() -> TestResult {
     match narf_bus::driver_match::__module_thunk_for_test(E1000_VENDOR, E1000_DEV_82540EM) {
         Some(thunk) => {
             // A bogus token (no device context) must be rejected, not claimed.
-            if thunk(0, 0) == 0 {
+            if probe_like_the_bus(&module, thunk) == 0 {
                 return TestResult::Fail("module probe_c claimed success for an unknown device");
             }
         }
@@ -2418,6 +2418,15 @@ fn e2e_igc_module_unload_and_reload() -> TestResult {
 }
 kernel_test_in!("modules/e2e/igc", e2e_igc_module_unload_and_reload);
 
+/// Offer `module`'s own `probe` a token that names no device, through the gate
+/// the bus uses. A bare call would run module text in the FRAME domain, where
+/// `narf_kmalloc` refuses, and a driver that allocates before it looks at the
+/// token (`uvcvideo.ko`) then aborts the kernel. The gate answers `-ENODEV` for
+/// a module that is not Live, so callers check that state too.
+fn probe_like_the_bus(module: &crate::loader::Module, probe: narf_bus::ModuleProbeFn) -> i32 {
+    crate::call_in_module_context(module.id.0, || probe(0, 0))
+}
+
 /// Copy a staged fixture with `abi` written over its `kernel_abi=` placeholder.
 ///
 /// The large driver fixtures are staged as `NRFCMOD` LZ4 envelopes
@@ -2798,7 +2807,8 @@ fn e2e_ccp_module_registration() -> TestResult {
             .iter()
             .all(|&id| __module_thunk_for_test(0x1022, id).is_none());
     // No device context: refused before any device access.
-    let bogus = __module_thunk_for_test(0x1022, 0x1456).map(|probe| probe(0, 0));
+    let bogus =
+        __module_thunk_for_test(0x1022, 0x1456).map(|probe| probe_like_the_bus(&module, probe));
     drop(module);
     let unloaded = sys_delete_module("ccp").is_ok();
 
@@ -2881,7 +2891,8 @@ fn e2e_ath11k_module_registration() -> TestResult {
         && __module_thunk_for_test(QCOM, 0x1101).is_none()
         && __module_thunk_for_test(QCOM, 0x1104).is_none();
     // A bogus token (no device context): the identity read fails first.
-    let refused = __module_thunk_for_test(QCOM, WCN6855).is_some_and(|thunk| thunk(0, 0) != 0);
+    let refused = __module_thunk_for_test(QCOM, WCN6855)
+        .is_some_and(|thunk| probe_like_the_bus(&module, thunk) != 0);
     drop(module);
     if sys_delete_module("ath11k").is_err() {
         return TestResult::Fail("could not unload ath11k.ko");
@@ -2966,7 +2977,8 @@ fn e2e_mt76_module_registration() -> TestResult {
         // The ITTIM vendor id only carries the MT7922 SKU.
         && __module_thunk_for_test(ITTIM, 0x7925).is_none();
     // A bogus token (no device context): the identity read fails first.
-    let refused = __module_thunk_for_test(MTK, 0x7922).is_some_and(|thunk| thunk(0, 0) != 0);
+    let refused = __module_thunk_for_test(MTK, 0x7922)
+        .is_some_and(|thunk| probe_like_the_bus(&module, thunk) != 0);
     drop(module);
     if sys_delete_module("mt76").is_err() {
         return TestResult::Fail("could not unload mt76.ko");
@@ -3046,7 +3058,8 @@ fn e2e_ath10k_module_registration() -> TestResult {
         && __module_thunk_for_test(ATHEROS, AR9462).is_none();
     // A bogus token (no device context): the identity read fails first.
     let (vendor, device) = CLAIMED[0];
-    let refused = __module_thunk_for_test(vendor, device).is_some_and(|thunk| thunk(0, 0) != 0);
+    let refused = __module_thunk_for_test(vendor, device)
+        .is_some_and(|thunk| probe_like_the_bus(&module, thunk) != 0);
     drop(module);
     if sys_delete_module("ath10k").is_err() {
         return TestResult::Fail("could not unload ath10k.ko");
@@ -3134,9 +3147,10 @@ fn e2e_ath9k_module_registration() -> TestResult {
             .iter()
             .all(|&id| __module_thunk_for_test(ATHEROS, id).is_none());
     // A bogus token (no device context): the identity read fails first.
-    let refused = CLAIMED
-        .iter()
-        .all(|&id| __module_thunk_for_test(ATHEROS, id).is_some_and(|thunk| thunk(0, 0) != 0));
+    let refused = CLAIMED.iter().all(|&id| {
+        __module_thunk_for_test(ATHEROS, id)
+            .is_some_and(|thunk| probe_like_the_bus(&module, thunk) != 0)
+    });
     drop(module);
     if sys_delete_module("ath9k").is_err() {
         return TestResult::Fail("could not unload ath9k.ko");
@@ -3229,7 +3243,8 @@ fn e2e_brcmfmac_module_registration() -> TestResult {
         // Not a Broadcom FullMAC PCIe id: the SoftMAC BCM4313.
         && __module_thunk_for_test(BROADCOM, 0x4727).is_none();
     // A bogus token (no device context): the identity read fails first.
-    let refused = __module_thunk_for_test(BROADCOM, 0x43BA).is_some_and(|thunk| thunk(0, 0) != 0);
+    let refused = __module_thunk_for_test(BROADCOM, 0x43BA)
+        .is_some_and(|thunk| probe_like_the_bus(&module, thunk) != 0);
     drop(module);
     if sys_delete_module("brcm").is_err() {
         return TestResult::Fail("could not unload brcmfmac.ko");
@@ -3326,7 +3341,7 @@ fn e2e_rtw88_module_registration() -> TestResult {
         && __module_thunk_for_test(REALTEK, 0xc821).is_some()
         && __module_thunk_for_test(REALTEK, 0x8852).is_some();
     // A bogus token (no USB context): the configuration read fails first.
-    let refused = probe_8821cu.is_some_and(|(_, probe)| probe(0, 0) != 0);
+    let refused = probe_8821cu.is_some_and(|(_, probe)| probe_like_the_bus(&module, probe) != 0);
     drop(module);
     if sys_delete_module("rtw").is_err() {
         return TestResult::Fail("could not unload rtw88.ko");
@@ -3451,7 +3466,7 @@ fn e2e_rtl_module_registration() -> TestResult {
     let refused = PCI_DEVICES
         .iter()
         .filter_map(|&did| __module_thunk_for_test(PCI_VENDOR, did))
-        .all(|thunk| thunk(0, 0) != 0);
+        .all(|thunk| probe_like_the_bus(&module, thunk) != 0);
     let usb_claims = !usb_stack
         || (USB_IDS
             .iter()
@@ -3555,9 +3570,10 @@ fn e2e_iwlwifi_module_registration() -> TestResult {
             .iter()
             .all(|&did| __module_thunk_for_test(INTEL, did).is_none());
     // A bogus token (no device context): the identity read fails first.
-    let refused = CLAIMED
-        .iter()
-        .all(|&did| __module_thunk_for_test(INTEL, did).is_some_and(|thunk| thunk(0, 0) != 0));
+    let refused = CLAIMED.iter().all(|&did| {
+        __module_thunk_for_test(INTEL, did)
+            .is_some_and(|thunk| probe_like_the_bus(&module, thunk) != 0)
+    });
     drop(module);
     if sys_delete_module("iwlwifi").is_err() {
         return TestResult::Fail("could not unload iwlwifi.ko");
@@ -3611,9 +3627,10 @@ fn e2e_btintel_pcie_module_registration() -> TestResult {
     let ok = module.name() == "btintel_pcie"
         && *module.state.lock() == crate::lifecycle::ModuleState::Live
         && count() == before + IDS.len()
-        && IDS
-            .iter()
-            .all(|&id| __module_thunk_for_test(INTEL, id).is_some_and(|probe| probe(0, 0) == -19))
+        && IDS.iter().all(|&id| {
+            __module_thunk_for_test(INTEL, id)
+                .is_some_and(|probe| probe_like_the_bus(&module, probe) == -19)
+        })
         && __module_thunk_for_test(INTEL, 0xe340).is_none();
     drop(module);
     if sys_delete_module("btintel_pcie").is_err()
@@ -3705,7 +3722,7 @@ fn e2e_btusb_module_registration() -> TestResult {
         && __module_probe_for_test(0x1234, 0x5678, &bluetooth).is_some()
         && __module_probe_for_test(0x0a12, 0x0001, &usb_config(0x08, 0x06, 0x50)).is_none();
     // A bogus token (no USB context): the configuration read fails first.
-    let refused = probe.is_some_and(|(_, probe)| probe(0, 0) != 0);
+    let refused = probe.is_some_and(|(_, probe)| probe_like_the_bus(&module, probe) != 0);
     drop(module);
     if sys_delete_module("btusb").is_err() {
         return TestResult::Fail("could not unload btusb.ko");
@@ -3765,8 +3782,9 @@ fn e2e_uvcvideo_module_registration() -> TestResult {
         && __module_probe_for_test(0x1234, 0x5678, &video_control).is_some()
         && __module_probe_for_test(0x046d, 0x0825, &usb_config(0x0e, 0x02, 0x00)).is_none()
         && __module_probe_for_test(0x046d, 0x0825, &usb_config(0x01, 0x01, 0x00)).is_none();
-    // A bogus token (no USB context): the configuration read fails first.
-    let refused = probe.is_some_and(|(_, probe)| probe(0, 0) != 0);
+    // A bogus token (no USB context): the probe allocates its buffer from the
+    // module's heap, and then the configuration read fails.
+    let refused = probe.is_some_and(|(_, probe)| probe_like_the_bus(&module, probe) == -19);
     drop(module);
     if sys_delete_module("uvcvideo").is_err() {
         return TestResult::Fail("could not unload uvcvideo.ko");
@@ -3822,12 +3840,15 @@ fn e2e_intel_npu_module_registration() -> TestResult {
     let Ok(module) = sys_init_module_with_params(&image, "") else {
         return TestResult::Fail("Intel NPU module failed to load");
     };
+    let live = *module.state.lock() == crate::lifecycle::ModuleState::Live;
     let valid = module.name() == "intel_npu"
+        && live
         && count() == before + IDS.len()
         && narf_accel::registry::list().len() == accelerators
-        && IDS
-            .iter()
-            .all(|&id| __module_thunk_for_test(VENDOR, id).is_some_and(|probe| probe(0, 0) == -19));
+        && IDS.iter().all(|&id| {
+            __module_thunk_for_test(VENDOR, id)
+                .is_some_and(|probe| probe_like_the_bus(&module, probe) == -19)
+        });
     drop(module);
     if sys_delete_module("intel_npu").is_err()
         || count() != before
@@ -3970,9 +3991,8 @@ fn e2e_wired_module_images() -> TestResult {
             && *module.state.lock() == crate::lifecycle::ModuleState::Live;
         let claims = count() == before + matches.len() - saved.0.len()
             && matches.iter().all(|&(vendor, id, _)| {
-                __module_thunk_for_test(vendor, id).is_some_and(|probe| {
-                    crate::call_in_module_context(module.id.0, || probe(0, 0)) == -19
-                })
+                __module_thunk_for_test(vendor, id)
+                    .is_some_and(|probe| probe_like_the_bus(&module, probe) == -19)
             });
         drop(module);
         if sys_delete_module(name).is_err() {
@@ -4160,7 +4180,8 @@ fn e2e_aqc1xx_module_registration() -> TestResult {
         .all(|&id| __module_thunk_for_test(VENDOR, id).is_some());
     // A token with no device context: the probe's identity read fails and
     // the function is offered on (`-ENODEV`).
-    let declined = __module_thunk_for_test(VENDOR, 0x04C0).is_some_and(|probe| probe(0, 0) == -19);
+    let declined = __module_thunk_for_test(VENDOR, 0x04C0)
+        .is_some_and(|probe| probe_like_the_bus(&module, probe) == -19);
     drop(module);
     if sys_delete_module("aqc1xx").is_err() {
         return TestResult::Fail("aqc1xx module unload failed");

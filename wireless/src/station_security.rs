@@ -735,8 +735,13 @@ impl Security {
         if b[1] & 0x40 == 0 {
             return Ok((!decrypted).then(|| b.to_vec()));
         }
-        let wire = b.get(length..).ok_or(Error::Protocol)?;
-        let key_id = wire.get(3).ok_or(Error::Protocol)? >> 6;
+        // Nothing in the frame is authenticated yet. One too short to carry
+        // the CCMP header is dropped like any other that fails to decrypt
+        // (mac80211 `ieee80211_crypto_ccmp_decrypt`); the session stands.
+        let wire = &b[length..];
+        let Some(key_id) = wire.get(3).map(|octet| octet >> 6) else {
+            return Ok(None);
+        };
         if decrypted && !self.offloaded((b[4] & 1 != 0).then_some(key_id)) {
             // The device may still hold an older key for this slot.
             return Ok(None);

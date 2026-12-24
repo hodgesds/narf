@@ -388,6 +388,18 @@ fn smoke_ath10k_vht80_changed_ap_vht_operation_closes_without_relabel() -> TestR
     let result = (|| {
         let h = harness(5180, 2)?;
         h.join()?;
+        // The AP adds a second segment beside the 80 MHz in use.
+        h.model(|m| {
+            let v = m.data.as_mut().unwrap().ht_offer.as_mut().unwrap();
+            let second = v.len() - 3;
+            v[second] = 50;
+            let beacon = m.data.as_ref().unwrap().beacon();
+            management_frame(m, beacon);
+        });
+        h.pump();
+        if h.closed() || !h.device.link_up() {
+            return Err("AP segment outside the width in use closed the station");
+        }
         h.model(|m| {
             let v = m.data.as_mut().unwrap().ht_offer.as_mut().unwrap();
             let op = v.len() - 5;

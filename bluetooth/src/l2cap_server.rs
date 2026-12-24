@@ -13,7 +13,9 @@
 //!   LE length prefix; later K-frames carry raw segments).
 //!   <https://www.bluetooth.com/specifications/specs/core-specification/>
 //!
-//! No GPL Linux source consulted.
+//! The receive-queue limit, the listener backlog and the security
+//! levels follow Linux `net/bluetooth` (`l2cap_core.c`,
+//! `l2cap_sock.c`).
 //!
 //! ## Credit convention (grounded, not guessed)
 //!
@@ -32,7 +34,12 @@
 //!   (256): largest single K-frame accepted. `LE_COC_INITIAL_CREDITS`
 //!   (16): credits granted at open; when the remaining grant falls
 //!   to `LE_COC_TOP_UP_THRESHOLD` (4) the pump tops it back up to
-//!   16, so a well-behaved peer never stalls.
+//!   16, as far as the receive queue has room for what the credits
+//!   allow. A peer whose reader keeps up never stalls; one whose
+//!   reader stopped is granted nothing until the queue is read.
+//! - Received data that waits for a reader is charged like Linux's
+//!   socket buffers and held to its default `sk_rcvbuf`
+//!   ([`RX_QUEUE_LIMIT`]).
 //! - An SDU whose declared length exceeds MTU, a K-frame larger than
 //!   MPS, or a segment run that overruns the declared length is a
 //!   peer protocol violation: the channel is dropped (the pump
@@ -50,6 +57,72 @@
 use alloc::vec::Vec;
 
 use crate::rfcomm_session::RfcommSession;
+use narf_filesystem::bluetooth::{BT_SECURITY_LOW, BT_SECURITY_SDP};
+
+/// Most data one channel holds for its reader: Linux's default
+/// `sk_rcvbuf` (`net.core.rmem_default`).
+pub const RX_QUEUE_LIMIT: usize = 212_992;
+
+/// Charge of one queued frame beside its bytes, so that empty and
+/// one-byte frames count too: Linux's `sk_buff` truesize overhead.
+const RX_FRAME_OVERHEAD: usize = narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD;
+
+/// Frames received on one channel, waiting for its reader. The charge
+/// is each frame's length plus [`RX_FRAME_OVERHEAD`]; like Linux's
+/// `sock_queue_rcv_skb`, a frame is taken while the charge is below the
+/// limit and dropped once it has reached it.
+#[derive(Debug, Default)]
+pub struct RxQueue {
+    frames: Vec<Vec<u8>>,
+    charge: usize,
+}
+
+impl RxQueue {
+    pub const fn new() -> Self {
+        Self {
+            frames: Vec::new(),
+            charge: 0,
+        }
+    }
+
+    /// Queue `frame` while the charge is below [`RX_QUEUE_LIMIT`].
+    /// False when it was dropped instead.
+    pub fn push(&mut self, frame: Vec<u8>) -> bool {
+        self.push_below(frame, RX_QUEUE_LIMIT)
+    }
+
+    /// [`Self::push`] against another limit, for a protocol that stops
+    /// its peer at [`RX_QUEUE_LIMIT`] and still takes what was already
+    /// on its way.
+    pub fn push_below(&mut self, frame: Vec<u8>, limit: usize) -> bool {
+        if self.charge >= limit {
+            return false;
+        }
+        self.charge += frame.len() + RX_FRAME_OVERHEAD;
+        self.frames.push(frame);
+        true
+    }
+
+    /// The limit is reached: the peer should stop sending.
+    pub fn is_full(&self) -> bool {
+        self.charge >= RX_QUEUE_LIMIT
+    }
+
+    /// Charge still free below [`RX_QUEUE_LIMIT`].
+    pub fn room(&self) -> usize {
+        RX_QUEUE_LIMIT.saturating_sub(self.charge)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    /// Hand every queued frame to the reader.
+    pub fn take(&mut self) -> Vec<Vec<u8>> {
+        self.charge = 0;
+        core::mem::take(&mut self.frames)
+    }
+}
 
 /// What a registered PSM serves.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -62,12 +135,44 @@ pub enum ServerKind {
     Generic,
 }
 
+/// One registered service: what it serves, what it asks of the link
+/// first, and how many channels may wait to be accepted.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Listener {
+    pub kind: ServerKind,
+    /// Weakest `BT_SECURITY_*` level a link may have to open a channel.
+    pub sec_level: u8,
+    /// `listen(2)` backlog. Like Linux's `sk_acceptq_is_full`, a channel
+    /// is refused once more than this many wait.
+    pub backlog: u32,
+}
+
+impl Listener {
+    /// A service the pump answers itself: nothing waits for `accept`.
+    fn service(kind: ServerKind) -> Self {
+        Self {
+            kind,
+            // SDP is how a peer finds out what it would pair for, so it
+            // is open to a link without security, as in Linux;
+            // everything else is not.
+            sec_level: if kind == ServerKind::Sdp {
+                BT_SECURITY_SDP
+            } else {
+                BT_SECURITY_LOW
+            },
+            backlog: u32::MAX,
+        }
+    }
+}
+
 /// PSM → server registry. BR/EDR and LE PSMs live in separate
-/// namespaces (LE PSMs are the SPSM values of §4.22).
+/// namespaces (LE PSMs are the SPSM values of §4.22), and RFCOMM server
+/// channels in a third.
 #[derive(Debug)]
 pub struct ServerRegistry {
-    bredr: Vec<(u16, ServerKind)>,
-    le: Vec<(u16, ServerKind)>,
+    bredr: Vec<(u16, Listener)>,
+    le: Vec<(u16, Listener)>,
+    rfcomm: Vec<(u16, Listener)>,
 }
 
 impl Default for ServerRegistry {
@@ -76,62 +181,72 @@ impl Default for ServerRegistry {
     }
 }
 
+/// Which of the registry's namespaces a number is in.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ServiceSpace {
+    BrEdr,
+    Le,
+    /// RFCOMM server channels, 1..=30.
+    Rfcomm,
+}
+
 impl ServerRegistry {
     /// Default registry: SDP + RFCOMM on BR/EDR, nothing on LE
-    /// (LE services register explicitly via [`register_le`]).
+    /// (LE services register explicitly via [`Self::register`]).
     pub fn new() -> Self {
         Self {
             bredr: alloc::vec![
-                (crate::l2cap::PSM_SDP, ServerKind::Sdp),
-                (crate::l2cap::PSM_RFCOMM, ServerKind::Rfcomm),
+                (crate::l2cap::PSM_SDP, Listener::service(ServerKind::Sdp)),
+                (
+                    crate::l2cap::PSM_RFCOMM,
+                    Listener::service(ServerKind::Rfcomm)
+                ),
             ],
             le: Vec::new(),
+            rfcomm: Vec::new(),
         }
     }
 
-    pub fn register_bredr(&mut self, psm: u16, kind: ServerKind) {
-        if let Some(slot) = self.bredr.iter_mut().find(|(p, _)| *p == psm) {
-            slot.1 = kind;
+    fn space(&self, space: ServiceSpace) -> &Vec<(u16, Listener)> {
+        match space {
+            ServiceSpace::BrEdr => &self.bredr,
+            ServiceSpace::Le => &self.le,
+            ServiceSpace::Rfcomm => &self.rfcomm,
+        }
+    }
+
+    fn space_mut(&mut self, space: ServiceSpace) -> &mut Vec<(u16, Listener)> {
+        match space {
+            ServiceSpace::BrEdr => &mut self.bredr,
+            ServiceSpace::Le => &mut self.le,
+            ServiceSpace::Rfcomm => &mut self.rfcomm,
+        }
+    }
+
+    /// Register `listener` for `number`, replacing an earlier one.
+    pub fn register(&mut self, space: ServiceSpace, number: u16, listener: Listener) {
+        let entries = self.space_mut(space);
+        if let Some(slot) = entries.iter_mut().find(|(p, _)| *p == number) {
+            slot.1 = listener;
         } else {
-            self.bredr.push((psm, kind));
+            entries.push((number, listener));
         }
     }
 
-    pub fn register_le(&mut self, psm: u16, kind: ServerKind) {
-        if let Some(slot) = self.le.iter_mut().find(|(p, _)| *p == psm) {
-            slot.1 = kind;
-        } else {
-            self.le.push((psm, kind));
-        }
-    }
-
-    pub fn lookup_bredr(&self, psm: u16) -> Option<ServerKind> {
-        self.bredr
+    pub fn lookup(&self, space: ServiceSpace, number: u16) -> Option<Listener> {
+        self.space(space)
             .iter()
-            .find(|(p, _)| *p == psm)
-            .map(|(_, kind)| *kind)
-    }
-
-    pub fn lookup_le(&self, psm: u16) -> Option<ServerKind> {
-        self.le
-            .iter()
-            .find(|(p, _)| *p == psm)
-            .map(|(_, kind)| *kind)
+            .find(|(p, _)| *p == number)
+            .map(|(_, listener)| *listener)
     }
 
     /// Release a `Generic` (socket-listener) registration. Service
     /// entries (SDP/RFCOMM) are never removed: a socket that
     /// listened on a service PSM was refused at registration, so
     /// there is no Generic entry to remove for them.
-    pub fn unregister_bredr(&mut self, psm: u16) {
-        self.bredr
-            .retain(|(p, kind)| !(*p == psm && *kind == ServerKind::Generic));
-    }
-
-    /// Release a `Generic` (socket-listener) LE registration.
-    pub fn unregister_le(&mut self, psm: u16) {
-        self.le
-            .retain(|(p, kind)| !(*p == psm && *kind == ServerKind::Generic));
+    pub fn unregister(&mut self, space: ServiceSpace, number: u16) {
+        self.space_mut(space)
+            .retain(|(p, listener)| !(*p == number && listener.kind == ServerKind::Generic));
     }
 }
 
@@ -175,8 +290,10 @@ pub struct LeCocChannel {
     pub peer_credits: u16,
     /// Credits we granted the peer (their send budget).
     pub local_credits: u16,
+    /// Level the link had to have for this channel.
+    pub sec_level: u8,
     /// Completed SDUs awaiting drain.
-    pub rx: Vec<Vec<u8>>,
+    pub rx: RxQueue,
     /// In-progress SDU reassembly buffer (segments so far, without
     /// the 2-byte length prefix).
     reassembly: Vec<u8>,
@@ -205,7 +322,8 @@ impl LeCocChannel {
             peer_mps,
             peer_credits,
             local_credits: LE_COC_INITIAL_CREDITS,
-            rx: Vec::new(),
+            sec_level: BT_SECURITY_LOW,
+            rx: RxQueue::new(),
             reassembly: Vec::new(),
             reassembly_expected: None,
             top_up_due: 0,
@@ -268,9 +386,29 @@ impl LeCocChannel {
         Some(frames)
     }
 
-    /// Drain completed SDUs (clears the queue).
+    /// Drain completed SDUs (clears the queue). The room this makes may
+    /// leave a top-up due; the pump checks [`Self::take_top_up`].
     pub fn take_rx(&mut self) -> Vec<Vec<u8>> {
-        core::mem::take(&mut self.rx)
+        let sdus = self.rx.take();
+        self.restock();
+        sdus
+    }
+
+    /// Bring a grant that has run low back up to
+    /// [`LE_COC_INITIAL_CREDITS`], or to as many K-frames as the receive
+    /// queue has room for. Every credit handed out is backed by room, so
+    /// nothing a peer sends within its grant has to be dropped.
+    fn restock(&mut self) {
+        if self.local_credits > LE_COC_TOP_UP_THRESHOLD {
+            return;
+        }
+        let room = self.rx.room().saturating_sub(self.reassembly.len());
+        let fits = room / (LE_COC_MPS as usize + RX_FRAME_OVERHEAD);
+        let target = fits.min(LE_COC_INITIAL_CREDITS as usize) as u16;
+        if target > self.local_credits {
+            self.top_up_due += target - self.local_credits;
+            self.local_credits = target;
+        }
     }
 
     /// Feed one K-frame payload. Credit is consumed per K-frame,
@@ -281,10 +419,13 @@ impl LeCocChannel {
             return LeReceiveOutcome::DroppedNoCredit;
         }
         self.local_credits -= 1;
-        if self.local_credits <= LE_COC_TOP_UP_THRESHOLD {
-            self.top_up_due = LE_COC_INITIAL_CREDITS - self.local_credits;
-            self.local_credits = LE_COC_INITIAL_CREDITS;
-        }
+        let outcome = self.reassemble(kframe);
+        self.restock();
+        outcome
+    }
+
+    /// Append one K-frame to the SDU in progress.
+    fn reassemble(&mut self, kframe: &[u8]) -> LeReceiveOutcome {
         if kframe.len() > LE_COC_MPS as usize {
             return LeReceiveOutcome::Violation;
         }
@@ -311,7 +452,7 @@ impl LeCocChannel {
         if self.reassembly.len() == expected {
             let sdu = core::mem::take(&mut self.reassembly);
             self.reassembly_expected = None;
-            self.rx.push(sdu);
+            let _ = self.rx.push(sdu);
             return LeReceiveOutcome::ConsumedSdu;
         }
         LeReceiveOutcome::Consumed
@@ -327,7 +468,7 @@ pub enum ChannelService {
     /// RFCOMM responder session.
     Rfcomm(RfcommSession),
     /// Staged payloads for a consumer.
-    Generic { rx: Vec<Vec<u8>> },
+    Generic { rx: RxQueue },
 }
 
 /// One BR/EDR dynamic channel endpoint.
@@ -348,6 +489,22 @@ pub struct BrEdrChannel {
     /// The peer's receive MTU: the largest SDU we may send. The
     /// BR/EDR default applies until the peer's request names one.
     pub peer_mtu: u16,
+    /// The peer's Connection Request that is still waiting for the
+    /// link's security, with the level it needs. Such a channel is not
+    /// open, is not configured and takes no data.
+    pub held: Option<HeldOpen>,
+    /// Level the link had to have for this channel, or for a DLC on it.
+    pub sec_level: u8,
+}
+
+/// A peer's Connection Request answered "pending" (§4.3 result 0x0001).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct HeldOpen {
+    /// Signalling identifier the final response repeats.
+    pub ident: u8,
+    pub sec_level: u8,
+    /// The link was already asked for that level once.
+    pub asked: bool,
 }
 
 impl BrEdrChannel {
@@ -355,7 +512,7 @@ impl BrEdrChannel {
         let service = match kind {
             ServerKind::Sdp => ChannelService::Sdp,
             ServerKind::Rfcomm => ChannelService::Rfcomm(RfcommSession::new()),
-            ServerKind::Generic => ChannelService::Generic { rx: Vec::new() },
+            ServerKind::Generic => ChannelService::Generic { rx: RxQueue::new() },
         };
         Self {
             local_cid,
@@ -366,13 +523,15 @@ impl BrEdrChannel {
             out_ident: None,
             out_done: false,
             peer_mtu: crate::l2cap::BREDR_DEFAULT_MTU,
+            held: None,
+            sec_level: BT_SECURITY_LOW,
         }
     }
 
     /// Both directions configured (§6.1.1): the channel is OPEN and
     /// may carry data.
     pub fn is_open(&self) -> bool {
-        self.configured && self.out_done
+        self.configured && self.out_done && self.held.is_none()
     }
 }
 
@@ -533,22 +692,32 @@ mod tests {
     /// entries; service entries survive unregister.
     fn server_registry_unregister_keeps_services() -> TestResult {
         let mut reg = ServerRegistry::new();
-        if reg.lookup_bredr(crate::l2cap::PSM_SDP) != Some(ServerKind::Sdp) {
+        let kind = |reg: &ServerRegistry, space, number| {
+            reg.lookup(space, number).map(|listener| listener.kind)
+        };
+        let generic = Listener::service(ServerKind::Generic);
+        let (sdp, rfcomm) = (crate::l2cap::PSM_SDP, crate::l2cap::PSM_RFCOMM);
+        if kind(&reg, ServiceSpace::BrEdr, sdp) != Some(ServerKind::Sdp) {
             return TestResult::Fail("SDP should be pre-registered");
         }
-        reg.register_bredr(0x0101, ServerKind::Generic);
-        reg.register_le(0x0080, ServerKind::Generic);
-        reg.unregister_bredr(crate::l2cap::PSM_SDP);
-        reg.unregister_bredr(crate::l2cap::PSM_RFCOMM);
-        reg.unregister_bredr(0x0101);
-        reg.unregister_le(0x0080);
-        if reg.lookup_bredr(crate::l2cap::PSM_SDP) != Some(ServerKind::Sdp) {
+        reg.register(ServiceSpace::BrEdr, 0x0101, generic);
+        reg.register(ServiceSpace::Le, 0x0080, generic);
+        reg.register(ServiceSpace::Rfcomm, 5, generic);
+        reg.unregister(ServiceSpace::BrEdr, sdp);
+        reg.unregister(ServiceSpace::BrEdr, rfcomm);
+        reg.unregister(ServiceSpace::BrEdr, 0x0101);
+        reg.unregister(ServiceSpace::Le, 0x0080);
+        reg.unregister(ServiceSpace::Rfcomm, 5);
+        if kind(&reg, ServiceSpace::BrEdr, sdp) != Some(ServerKind::Sdp) {
             return TestResult::Fail("unregister must not remove SDP");
         }
-        if reg.lookup_bredr(crate::l2cap::PSM_RFCOMM) != Some(ServerKind::Rfcomm) {
+        if kind(&reg, ServiceSpace::BrEdr, rfcomm) != Some(ServerKind::Rfcomm) {
             return TestResult::Fail("unregister must not remove RFCOMM");
         }
-        if reg.lookup_bredr(0x0101).is_some() || reg.lookup_le(0x0080).is_some() {
+        if reg.lookup(ServiceSpace::BrEdr, 0x0101).is_some()
+            || reg.lookup(ServiceSpace::Le, 0x0080).is_some()
+            || reg.lookup(ServiceSpace::Rfcomm, 5).is_some()
+        {
             return TestResult::Fail("Generic entries should be released");
         }
         TestResult::Pass
@@ -557,4 +726,56 @@ mod tests {
         "bluetooth/l2cap-server",
         server_registry_unregister_keeps_services
     );
+
+    /// A receive queue takes frames up to its limit, counts empty ones,
+    /// and takes them again once it was read.
+    fn rx_queue_holds_to_its_limit() -> TestResult {
+        for len in [0usize, 1000] {
+            let mut q = RxQueue::new();
+            let mut taken = 0usize;
+            while q.push(alloc::vec![0; len]) {
+                taken += 1;
+                if taken > RX_QUEUE_LIMIT {
+                    return TestResult::Fail("the queue never filled");
+                }
+            }
+            let each = len + RX_FRAME_OVERHEAD;
+            if taken != RX_QUEUE_LIMIT.div_ceil(each) || !q.is_full() || q.room() != 0 {
+                return TestResult::Fail("the queue did not stop at its limit");
+            }
+            if q.take().len() != taken || !q.is_empty() || !q.push(alloc::vec![0; len]) {
+                return TestResult::Fail("a read queue should take frames again");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/l2cap-server", rx_queue_holds_to_its_limit);
+
+    /// A peer that uses every credit it is given never overruns the
+    /// receive queue: the grant runs dry while nothing reads, and comes
+    /// back when the queue is read.
+    fn le_coc_credits_follow_the_reader() -> TestResult {
+        let mut ch = LeCocChannel::new(0x0040, 0x0041, 0x0080, 1024, 256, 8);
+        let mut granted = LE_COC_INITIAL_CREDITS as usize;
+        let mut sent = 0usize;
+        while ch.receive(&[0x01, 0x00, b'x']) == LeReceiveOutcome::ConsumedSdu {
+            sent += 1;
+            granted += ch.take_top_up() as usize;
+            if sent > RX_QUEUE_LIMIT {
+                return TestResult::Fail("credits were granted without end");
+            }
+        }
+        if sent != granted || ch.local_credits != 0 || ch.rx.is_full() {
+            return TestResult::Fail("the grant did not stay within the queue");
+        }
+        if ch.take_rx().len() != sent {
+            return TestResult::Fail("an SDU sent within the grant was lost");
+        }
+        if ch.take_top_up() != LE_COC_INITIAL_CREDITS || ch.local_credits != LE_COC_INITIAL_CREDITS
+        {
+            return TestResult::Fail("reading the queue did not renew the grant");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/l2cap-server", le_coc_credits_follow_the_reader);
 }

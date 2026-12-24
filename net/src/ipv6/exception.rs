@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! What one destination does differently from its route: a path MTU, or
+//! another first hop. Linux keeps these beside the route
+//! (`rt6_insert_exception`, `net/ipv6/route.c`), with a fixed number of
+//! places, and so does this table: a new destination takes the place of the
+//! one that was entered longest ago.
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+
+/// The destinations one network namespace holds in one table:
+/// `FIB6_EXCEPTION_BUCKET_SIZE` (1024) buckets of `FIB6_MAX_DEPTH` (5).
+pub(crate) const MAX_EXCEPTIONS: usize = 1024 * 5;
+
+/// A network namespace and a destination in it.
+type Key = (u64, [u8; 16]);
+
+#[derive(Debug)]
+pub(crate) struct ExceptionTable<V> {
+    /// Each destination's age (its key in `by_age`) and value.
+    entries: BTreeMap<Key, (u64, V)>,
+    /// (Namespace, age) to destination: each namespace's oldest comes first.
+    by_age: BTreeMap<(u64, u64), [u8; 16]>,
+    /// Destinations per namespace.
+    held: BTreeMap<u64, usize>,
+    next_age: u64,
+}
+
+impl<V> ExceptionTable<V> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            by_age: BTreeMap::new(),
+            held: BTreeMap::new(),
+            next_age: 0,
+        }
+    }
+
+    /// Enter `value` for `key` as its namespace's newest, in place of what
+    /// `key` had, or of the namespace's oldest once it holds
+    /// [`MAX_EXCEPTIONS`].
+    pub(crate) fn insert(&mut self, key: Key, value: V) {
+        self.remove(&key);
+        let ns = key.0;
+        if self.held.get(&ns).is_some_and(|n| *n >= MAX_EXCEPTIONS) {
+            let oldest = self
+                .by_age
+                .range((ns, 0)..=(ns, u64::MAX))
+                .next()
+                .map(|(_, dst)| (ns, *dst));
+            if let Some(oldest) = oldest {
+                self.remove(&oldest);
+            }
+        }
+        let age = self.next_age;
+        self.next_age += 1;
+        self.entries.insert(key, (age, value));
+        self.by_age.insert((ns, age), key.1);
+        *self.held.entry(ns).or_insert(0) += 1;
+    }
+
+    pub(crate) fn get_mut(&mut self, key: &Key) -> Option<&mut V> {
+        self.entries.get_mut(key).map(|(_, value)| value)
+    }
+
+    pub(crate) fn remove(&mut self, key: &Key) {
+        let Some((age, _)) = self.entries.remove(key) else {
+            return;
+        };
+        self.by_age.remove(&(key.0, age));
+        if let Some(held) = self.held.get_mut(&key.0) {
+            *held -= 1;
+            if *held == 0 {
+                self.held.remove(&key.0);
+            }
+        }
+    }
+
+    /// Keep the entries `keep` picks.
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Key, &V) -> bool) {
+        let mut gone = Vec::new();
+        for (key, (_, value)) in &self.entries {
+            if !keep(key, value) {
+                gone.push(*key);
+            }
+        }
+        for key in gone {
+            self.remove(&key);
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.by_age.clear();
+        self.held.clear();
+    }
+
+    /// Destinations held for `net_ns_id`.
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub(crate) fn held_in(&self, net_ns_id: u64) -> usize {
+        self.held.get(&net_ns_id).copied().unwrap_or(0)
+    }
+}

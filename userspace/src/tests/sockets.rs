@@ -2559,8 +2559,8 @@ type FakeScoLink = (u16, [u8; 6], u16, [u8; 3]);
 struct FakeBt {
     /// The fixture controller's bdaddr (hci_dev_info bytes 10..16).
     dev_bdaddr: [u8; 6],
-    /// Registered listening PSMs: (dev, psm, le).
-    registered: alloc::vec::Vec<(u16, u16, bool)>,
+    /// Registered listeners: (dev, listener).
+    registered: alloc::vec::Vec<(u16, narf_filesystem::bluetooth::BtListener)>,
     /// Peer-opened channels awaiting accept: (dev, psm, le, channel).
     pending: alloc::vec::Vec<(u16, u16, bool, narf_filesystem::bluetooth::BtPendingChannel)>,
     /// Peer-opened RFCOMM DLCs awaiting accept: (dev, channel, dlc).
@@ -2612,6 +2612,10 @@ struct FakeBt {
     sco_no_pump: bool,
     /// SCO MTU the fake controller reports (64, like the pump fixture).
     sco_mtu: u16,
+    /// Security level of each outbound-connect call.
+    connect_levels: alloc::vec::Vec<u8>,
+    /// What the fake reports of any link.
+    link: narf_filesystem::bluetooth::BtLinkState,
 }
 
 impl FakeBt {
@@ -2640,6 +2644,12 @@ impl FakeBt {
             disconnected_sco: alloc::vec::Vec::new(),
             sco_no_pump: false,
             sco_mtu: 64,
+            connect_levels: alloc::vec::Vec::new(),
+            link: narf_filesystem::bluetooth::BtLinkState {
+                tx_ready: true,
+                sec_level: narf_filesystem::bluetooth::BT_SECURITY_MEDIUM,
+                key_size: 16,
+            },
         }
     }
 }
@@ -2666,32 +2676,51 @@ fn fake_bt_hci_dev_power(_dev: u16, _on: bool) -> bool {
     true
 }
 
+/// Whether two listeners are for the same service.
+fn fake_bt_same_service(
+    a: &narf_filesystem::bluetooth::BtListener,
+    b: &narf_filesystem::bluetooth::BtListener,
+) -> bool {
+    (a.psm, a.le, a.rfcomm) == (b.psm, b.le, b.rfcomm)
+}
+
 fn fake_bt_register_psm(
     dev: u16,
-    psm: u16,
-    le: bool,
+    listener: narf_filesystem::bluetooth::BtListener,
 ) -> narf_filesystem::bluetooth::BtRegisterStatus {
     use narf_filesystem::bluetooth::BtRegisterStatus;
-    if psm == 0x0001 || psm == 0x0003 {
+    if !listener.rfcomm && (listener.psm == 0x0001 || listener.psm == 0x0003) {
         return BtRegisterStatus::InUse;
     }
     let mut fake = FAKE_BT.lock();
     if fake
         .registered
         .iter()
-        .any(|(d, p, l)| *d == dev && *p == psm && *l == le)
+        .any(|(d, l)| *d == dev && fake_bt_same_service(l, &listener))
     {
         return BtRegisterStatus::InUse;
     }
-    fake.registered.push((dev, psm, le));
+    fake.registered.push((dev, listener));
     BtRegisterStatus::Registered
 }
 
-fn fake_bt_unregister_psm(dev: u16, psm: u16, le: bool) {
+fn fake_bt_unregister_psm(dev: u16, listener: narf_filesystem::bluetooth::BtListener) {
     FAKE_BT
         .lock()
         .registered
-        .retain(|(d, p, l)| !(*d == dev && *p == psm && *l == le));
+        .retain(|(d, l)| !(*d == dev && fake_bt_same_service(l, &listener)));
+}
+
+fn fake_bt_update_listener(dev: u16, listener: narf_filesystem::bluetooth::BtListener) {
+    for (d, l) in FAKE_BT.lock().registered.iter_mut() {
+        if *d == dev && fake_bt_same_service(l, &listener) {
+            *l = listener;
+        }
+    }
+}
+
+fn fake_bt_link_state(_dev: u16, _handle: u16) -> Option<narf_filesystem::bluetooth::BtLinkState> {
+    Some(FAKE_BT.lock().link)
 }
 
 fn fake_bt_take_pending_channel(
@@ -2868,10 +2897,12 @@ fn fake_bt_connect(
     psm: u16,
     le: bool,
     rfcomm: bool,
+    sec_level: u8,
 ) -> narf_filesystem::bluetooth::BtConnectStatus {
     use narf_filesystem::bluetooth::BtConnectStatus;
     let mut fake = FAKE_BT.lock();
     fake.connect_calls.push((dev, peer, psm, le, rfcomm));
+    fake.connect_levels.push(sec_level);
     let idx = fake.connect_script.iter().position(|(d, p, s, l, r, _)| {
         *d == dev && *p == peer && *s == psm && *l == le && *r == rfcomm
     });
@@ -3134,6 +3165,10 @@ fn install_fake_bt_bridge() -> FakeBtBridge {
         fake_bt_connect,
         fake_bt_connect_ready,
         fake_bt_cancel_connect,
+    );
+    narf_filesystem::bluetooth::install_bt_link_handlers(
+        fake_bt_update_listener,
+        fake_bt_link_state,
     );
     narf_filesystem::bluetooth::install_bt_sco_handlers(
         fake_bt_sco_connect,
@@ -3602,7 +3637,14 @@ fn smoke_bt_l2cap_drop_teardown() -> TestResult {
         ) {
             return TestResult::Fail("listen for the drop case failed");
         }
-        if !FAKE_BT.lock().registered.contains(&(0u16, 0x0080u16, true)) {
+        let listener = narf_filesystem::bluetooth::BtListener {
+            psm: 0x0080,
+            le: true,
+            rfcomm: false,
+            sec_level: narf_filesystem::bluetooth::BT_SECURITY_LOW,
+            backlog: 8,
+        };
+        if !FAKE_BT.lock().registered.contains(&(0u16, listener)) {
             return TestResult::Fail("listen did not register the PSM");
         }
         fake_bt_script_channel(0x0080, true, 0x0041, 0x0040, 0x0041);
@@ -3623,13 +3665,150 @@ fn smoke_bt_l2cap_drop_teardown() -> TestResult {
         .lock()
         .registered
         .iter()
-        .any(|(_, p, _)| *p == 0x0080)
+        .any(|(_, l)| l.psm == 0x0080)
     {
         return TestResult::Fail("dropping the listener did not unregister the PSM");
     }
     TestResult::Pass
 }
 kernel_test_in!("userspace", smoke_bt_l2cap_drop_teardown);
+
+/// `BT_SECURITY`, `L2CAP_LM` and `RFCOMM_LM` store the level a service
+/// asks of its links, hand it to the listener and to connects, and refuse
+/// what Linux refuses.
+fn smoke_bt_socket_security_level() -> TestResult {
+    use crate::socket::{
+        SockError, SocketFile, SocketOp, SocketOpResult, AF_BLUETOOTH, BTPROTO_L2CAP,
+        BTPROTO_RFCOMM, BT_LINK_MODE, BT_SECURITY, SOCK_DGRAM, SOCK_STREAM, SOL_BLUETOOTH,
+        SOL_L2CAP, SOL_RFCOMM,
+    };
+    use narf_filesystem::FileOps;
+    let _bridge = install_fake_bt_bridge();
+    let set = |s: &alloc::sync::Arc<SocketFile>, level: u32, name: u32, value: &[u8]| match s
+        .dispatch_op(SocketOp::SetSockOpt { level, name, value })
+    {
+        SocketOpResult::Ok(_) => Ok(()),
+        SocketOpResult::Err(e) => Err(e),
+        _ => Err(SockError::NoProtoOpt),
+    };
+    // Four bytes of room: `n` says how many the option has.
+    let get = |s: &alloc::sync::Arc<SocketFile>, level: u32, name: u32| {
+        let mut buf = [0xFFu8; 4];
+        match s.dispatch_op(SocketOp::GetSockOpt {
+            level,
+            name,
+            buf: &mut buf,
+        }) {
+            SocketOpResult::OptValue { n } => Some((buf, n)),
+            _ => None,
+        }
+    };
+    let invalid = |r: Result<(), SockError>| matches!(r, Err(SockError::InvalidArg));
+
+    let l2cap = SocketFile::with_protocol(AF_BLUETOOTH, SOCK_STREAM, BTPROTO_L2CAP);
+    if get(&l2cap, SOL_BLUETOOTH, BT_SECURITY) != Some(([1, 0, 0xFF, 0xFF], 2)) {
+        return TestResult::Fail("a new socket should be at BT_SECURITY_LOW");
+    }
+    // LOW..=FIPS for L2CAP, and the whole structure.
+    if !invalid(set(&l2cap, SOL_BLUETOOTH, BT_SECURITY, &[0, 0]))
+        || !invalid(set(&l2cap, SOL_BLUETOOTH, BT_SECURITY, &[5, 0]))
+        || !invalid(set(&l2cap, SOL_BLUETOOTH, BT_SECURITY, &[2]))
+        || set(&l2cap, SOL_BLUETOOTH, BT_SECURITY, &[4, 0]).is_err()
+    {
+        return TestResult::Fail("L2CAP BT_SECURITY took the wrong levels");
+    }
+    let dgram = SocketFile::with_protocol(AF_BLUETOOTH, SOCK_DGRAM, BTPROTO_L2CAP);
+    if !invalid(set(&dgram, SOL_BLUETOOTH, BT_SECURITY, &[2, 0]))
+        || get(&dgram, SOL_BLUETOOTH, BT_SECURITY).is_some()
+    {
+        return TestResult::Fail("a datagram socket should have no BT_SECURITY");
+    }
+    // ENCRYPT asks for MEDIUM; FIPS is not a mode to ask for.
+    if set(&l2cap, SOL_L2CAP, BT_LINK_MODE, &6u32.to_ne_bytes()).is_err()
+        || !invalid(set(&l2cap, SOL_L2CAP, BT_LINK_MODE, &0x40u32.to_ne_bytes()))
+        || get(&l2cap, SOL_L2CAP, BT_LINK_MODE) != Some((6u32.to_ne_bytes(), 4))
+        || get(&l2cap, SOL_BLUETOOTH, BT_SECURITY) != Some(([2, 0, 0xFF, 0xFF], 2))
+    {
+        return TestResult::Fail("L2CAP_LM and BT_SECURITY should name one level");
+    }
+
+    // The listener carries it, and follows a change.
+    let addr = bt_l2cap_addr(0x0080, [0; 6], 1);
+    if !matches!(
+        l2cap.dispatch_op(SocketOp::Bind { addr }),
+        SocketOpResult::Ok(_)
+    ) || !matches!(
+        l2cap.dispatch_op(SocketOp::Listen { backlog: 3 }),
+        SocketOpResult::Ok(_)
+    ) {
+        return TestResult::Fail("bind and listen for the security case failed");
+    }
+    let listening = |level: u8| {
+        FAKE_BT
+            .lock()
+            .registered
+            .iter()
+            .any(|(_, l)| (l.psm, l.sec_level, l.backlog) == (0x0080, level, 3))
+    };
+    if !listening(2) {
+        return TestResult::Fail("the listener was not registered at its level");
+    }
+    if set(&l2cap, SOL_BLUETOOTH, BT_SECURITY, &[3, 0]).is_err() || !listening(3) {
+        return TestResult::Fail("a listening socket's new level did not reach the listener");
+    }
+
+    // An accepted channel reports its link, and can ask for what that
+    // gives but not for more.
+    fake_bt_script_channel(0x0080, true, 0x0041, 0x0040, 0x0041);
+    let child = match l2cap.dispatch_op(SocketOp::Accept) {
+        SocketOpResult::Accepted { socket, .. } => socket,
+        _ => return TestResult::Fail("accept for the security case failed"),
+    };
+    if get(&child, SOL_BLUETOOTH, BT_SECURITY) != Some(([2, 16, 0xFF, 0xFF], 2)) {
+        return TestResult::Fail("a connected socket should report its link");
+    }
+    if set(&child, SOL_BLUETOOTH, BT_SECURITY, &[2, 0]).is_err()
+        || !matches!(
+            set(&child, SOL_BLUETOOTH, BT_SECURITY, &[4, 0]),
+            Err(SockError::NotSupported)
+        )
+    {
+        return TestResult::Fail("a connected socket's level went the wrong way");
+    }
+    FAKE_BT.lock().link.sec_level = 3;
+    if set(&child, SOL_BLUETOOTH, BT_SECURITY, &[3, 0]).is_err() {
+        return TestResult::Fail("a connected socket could not ask for what its link gives");
+    }
+
+    // RFCOMM stops at HIGH, and connects with its level.
+    let rfcomm = SocketFile::with_protocol(AF_BLUETOOTH, SOCK_STREAM, BTPROTO_RFCOMM);
+    if !invalid(set(&rfcomm, SOL_BLUETOOTH, BT_SECURITY, &[4, 0]))
+        || set(&rfcomm, SOL_RFCOMM, BT_LINK_MODE, &0x26u32.to_ne_bytes()).is_err()
+        || get(&rfcomm, SOL_BLUETOOTH, BT_SECURITY) != Some(([3, 0, 0xFF, 0xFF], 2))
+    {
+        return TestResult::Fail("RFCOMM security options took the wrong levels");
+    }
+    let addr = crate::socket::SockAddr {
+        family: AF_BLUETOOTH,
+        body: alloc::vec![0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 5],
+    };
+    let _ = rfcomm.dispatch_op(SocketOp::Connect { addr });
+    if FAKE_BT.lock().connect_levels != [3] {
+        return TestResult::Fail("connect did not carry the socket's level");
+    }
+
+    // A full transmit queue is not writable.
+    FAKE_BT.lock().link.tx_ready = false;
+    if child.poll_readiness() & narf_filesystem::POLL_OUT != 0 {
+        return TestResult::Fail("a full transmit queue should not poll writable");
+    }
+    FAKE_BT.lock().link.tx_ready = true;
+    if child.poll_readiness() & narf_filesystem::POLL_OUT == 0 {
+        return TestResult::Fail("an empty transmit queue should poll writable");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace", smoke_bt_socket_security_level);
 
 /// #1532: L2CAP LE CoC connect — first call EINPROGRESS, readiness
 /// flips when the peer answers, the retry completes into the

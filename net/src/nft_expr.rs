@@ -54,6 +54,9 @@ pub struct Packet {
     pub sport: u16,
     /// Destination port.
     pub dport: u16,
+    /// There is no transport header to read the ports from: a later
+    /// fragment, or a packet cut short.
+    pub no_ports: bool,
     /// Input interface index.
     pub iif: u32,
     /// Output interface index.
@@ -66,20 +69,37 @@ pub struct Packet {
     pub mark: u32,
 }
 
+impl Field {
+    /// Bytes the expression loads into its register.
+    pub fn size(self) -> usize {
+        match self {
+            Field::Protocol => 1,
+            Field::Sport | Field::Dport => 2,
+            _ => 4,
+        }
+    }
+}
+
 impl Packet {
-    fn field(&self, field: Field) -> u64 {
-        match field {
+    /// Load `field` into a register: its bytes, first byte first, as one
+    /// number, which is how the operands of a rule are read as well.
+    /// Header fields are in network order, `meta` and `ct` values in the
+    /// host's. `None` when the packet does not have the field.
+    fn load(&self, field: Field) -> Option<u64> {
+        let host = |value: u32| u64::from(u32::from_be_bytes(value.to_ne_bytes()));
+        Some(match field {
             Field::Saddr4 => u64::from(self.saddr4),
             Field::Daddr4 => u64::from(self.daddr4),
             Field::Protocol => u64::from(self.protocol),
+            Field::Sport | Field::Dport if self.no_ports => return None,
             Field::Sport => u64::from(self.sport),
             Field::Dport => u64::from(self.dport),
-            Field::Iif => u64::from(self.iif),
-            Field::Oif => u64::from(self.oif),
-            Field::Len => u64::from(self.len),
-            Field::CtState => u64::from(self.ct_state),
-            Field::Mark => u64::from(self.mark),
-        }
+            Field::Iif => host(self.iif),
+            Field::Oif => host(self.oif),
+            Field::Len => host(self.len),
+            Field::CtState => host(self.ct_state),
+            Field::Mark => host(self.mark),
+        })
     }
 }
 
@@ -191,9 +211,10 @@ pub enum RuleOutcome {
 }
 
 /// Evaluate one rule: `Some(outcome)` when a verdict/jump/return
-/// expression is reached, `None` when a match fails (break to
-/// next rule). A rule with no verdict expression continues. NAT
-/// and mark expressions mutate `packet` in place.
+/// expression is reached, `None` when a match fails or the packet lacks
+/// a field to load (`NFT_BREAK`: on to the next rule). A rule with no
+/// verdict expression continues. NAT and mark expressions mutate `packet`
+/// in place.
 pub fn eval_rule(exprs: &[Expr], packet: &Packet) -> Option<Verdict> {
     let mut pkt = *packet;
     match eval_rule_outcome(exprs, &mut pkt, &|_, _| false) {
@@ -231,12 +252,12 @@ pub fn eval_rule_outcome(
                 op,
                 value,
             } => {
-                if !op.apply(packet.field(*field) & mask, *value) {
+                if !op.apply(packet.load(*field)? & mask, *value) {
                     return None;
                 }
             }
             Expr::Range { field, lo, hi } => {
-                let v = packet.field(*field);
+                let v = packet.load(*field)?;
                 if v < *lo || v > *hi {
                     return None;
                 }
@@ -247,7 +268,7 @@ pub fn eval_rule_outcome(
                 set_id,
                 invert,
             } => {
-                if in_set(*set_id, packet.field(*field)) == *invert {
+                if in_set(*set_id, packet.load(*field)?) == *invert {
                     return None;
                 }
             }

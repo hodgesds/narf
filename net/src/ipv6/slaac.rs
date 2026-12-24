@@ -95,14 +95,19 @@ pub fn link_local(iface: &str, mac: [u8; 6], now_ns: u64) -> Ipv6IfAddr {
     entry
 }
 
-/// Process one PIO (Prefix Information Option) from an RA. Returns
-/// every address the SLAAC engine wants to bring up. RFC 4862 §5.5.3.
+/// Process one PIO (Prefix Information Option) from an RA
+/// (`addrconf_prefix_rcv`, RFC 4862 §5.5.3): the interface takes a stable
+/// address from the prefix, or refreshes the lifetimes of the one it has,
+/// and takes a temporary one when none it has there is still preferred.
+/// Returns the addresses it took or refreshed; it takes no more than
+/// `max_addresses` in all.
 ///
 /// Skipped silently when:
 /// - `pio.autonomous == false` (A=0)
 /// - `pio.prefix_len != 64` (RFC 7421: SLAAC requires /64)
 /// - `pio.preferred_lifetime_s > pio.valid_lifetime_s` (malformed)
-/// - The prefix is link-local (must not be auto-configured this way)
+/// - The prefix is link-local or multicast (must not be auto-configured
+///   this way)
 pub fn process_pio(
     iface: &str,
     mac: [u8; 6],
@@ -117,53 +122,69 @@ pub fn process_pio(
     if pio.prefix_len != 64 {
         return out;
     }
-    if pio.preferred_lifetime_s > pio.valid_lifetime_s {
+    if !pio.usable() {
         return out;
     }
-    if pio.prefix[0] == 0xFE && (pio.prefix[1] & 0xC0) == 0x80 {
-        return out;
-    }
+    let net_ns_id = addrs::iface_namespace(iface);
+    let max_addresses = narf_lib::sysctl::ipv6::max_addresses(iface);
+    let deadline = |lifetime_s: u32| {
+        now_ns.saturating_add(u64::from(lifetime_s).saturating_mul(1_000_000_000))
+    };
+    // The registry holds a new address as Tentative until DAD passes
+    // (`addrs::dad_pass`).
+    let install = |a: &SlaacAddress| {
+        addrs::autoconf_in(
+            net_ns_id,
+            Ipv6IfAddr {
+                iface: String::from(iface),
+                addr: a.addr,
+                prefix_len: a.prefix_len,
+                state: AddrState::Tentative,
+                scope: addrs::scope_of(&a.addr),
+                preferred_deadline_ns: deadline(a.preferred_lifetime_s),
+                valid_deadline_ns: deadline(a.valid_lifetime_s),
+                temporary: a.temporary,
+            },
+            max_addresses,
+            now_ns,
+        )
+    };
     // Stable: EUI-64 IID.
-    let stable = slaac_compose(&pio.prefix, pio.prefix_len, &eui64_from_mac(mac));
-    out.push(SlaacAddress {
-        addr: stable,
+    let stable = SlaacAddress {
+        addr: slaac_compose(&pio.prefix, pio.prefix_len, &eui64_from_mac(mac)),
         prefix_len: pio.prefix_len,
         preferred_lifetime_s: pio.preferred_lifetime_s,
         valid_lifetime_s: pio.valid_lifetime_s,
         temporary: false,
-    });
+    };
+    if !install(&stable) {
+        return out;
+    }
+    out.push(stable);
+    let has_temporary = addrs::refresh_temporary_in(
+        net_ns_id,
+        iface,
+        &pio.prefix,
+        deadline(pio.preferred_lifetime_s),
+        deadline(pio.valid_lifetime_s),
+        now_ns,
+    );
     // Temporary: random IID, possibly with shorter lifetimes
     // (RFC 8981 §3.3 — caps the lifetimes at TEMP_*_LIFETIME).
-    if cfg.privacy_extensions {
+    if cfg.privacy_extensions && !has_temporary && pio.preferred_lifetime_s != 0 {
         let seed = now_ns.rotate_left(13)
             ^ u64::from_be_bytes([mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0, 0]);
         let iid = random_iid(seed);
-        let temp = slaac_compose(&pio.prefix, pio.prefix_len, &iid);
-        let temp_valid = pio.valid_lifetime_s.min(cfg.temp_valid_lifetime_s);
-        let temp_preferred = pio.preferred_lifetime_s.min(cfg.temp_preferred_lifetime_s);
-        out.push(SlaacAddress {
-            addr: temp,
+        let temporary = SlaacAddress {
+            addr: slaac_compose(&pio.prefix, pio.prefix_len, &iid),
             prefix_len: pio.prefix_len,
-            preferred_lifetime_s: temp_preferred,
-            valid_lifetime_s: temp_valid,
+            preferred_lifetime_s: pio.preferred_lifetime_s.min(cfg.temp_preferred_lifetime_s),
+            valid_lifetime_s: pio.valid_lifetime_s.min(cfg.temp_valid_lifetime_s),
             temporary: true,
-        });
-    }
-    // Install each as Tentative in the addr registry. Real-HW DAD is
-    // wired by the dispatch layer (ipv6_stack); the registry holds
-    // them as Tentative until DAD passes.
-    for a in &out {
-        addrs::add(Ipv6IfAddr {
-            iface: String::from(iface),
-            addr: a.addr,
-            prefix_len: a.prefix_len,
-            state: AddrState::Tentative,
-            scope: addrs::scope_of(&a.addr),
-            preferred_deadline_ns: now_ns
-                .saturating_add((a.preferred_lifetime_s as u64) * 1_000_000_000),
-            valid_deadline_ns: now_ns.saturating_add((a.valid_lifetime_s as u64) * 1_000_000_000),
-            temporary: a.temporary,
-        });
+        };
+        if install(&temporary) {
+            out.push(temporary);
+        }
     }
     out
 }

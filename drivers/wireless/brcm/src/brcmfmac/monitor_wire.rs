@@ -39,12 +39,14 @@ pub(super) fn flagged_radiotap(capabilities: &[u8]) -> Result<bool, Error> {
 /// verbatim; absent signal/rate/FCS/decryption metadata stays absent.
 /// CHANNEL is mandatory for this bounded owner: configured RF state alone
 /// cannot label a packet left in a private firmware FIFO before retuning.
-pub(super) fn packet(bytes: &[u8], frequency: u16) -> Result<Vec<u8>, Error> {
-    if !(18..=2048).contains(&bytes.len()) || bytes[..2] != [0, 0] {
+/// The MPDU behind a valid native header is whatever was on the air: one
+/// without a complete MAC header is `None` (dropped), not a device fault.
+pub(super) fn packet(bytes: &[u8], frequency: u16) -> Result<Option<Vec<u8>>, Error> {
+    if !(12..=2048).contains(&bytes.len()) || bytes[..2] != [0, 0] {
         return Err(Error::Malformed);
     }
     let header = usize::from(u16::from_le_bytes([bytes[2], bytes[3]]));
-    if !(12..=512).contains(&header) || header >= bytes.len() {
+    if !(12..=512).contains(&header) || header > bytes.len() {
         return Err(Error::Malformed);
     }
     let first = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
@@ -97,6 +99,8 @@ pub(super) fn packet(bytes: &[u8], frequency: u16) -> Result<Vec<u8>, Error> {
     if observed != frequency || flags & 0x0180 != band {
         return Err(Error::Malformed);
     }
-    narf_wireless::monitor::header_len(&bytes[header..]).ok_or(Error::Malformed)?;
-    Ok(bytes.to_vec())
+    if narf_wireless::monitor::header_len(&bytes[header..]).is_none() {
+        return Ok(None);
+    }
+    Ok(Some(bytes.to_vec()))
 }

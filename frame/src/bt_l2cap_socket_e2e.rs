@@ -195,8 +195,8 @@ fn e2e_bt_l2cap_socket_over_real_pump() -> TestResult {
     // The REAL broker handlers — the same fns the `bluetooth-mgmt`
     // initcall installs at bring-up.
     narf_filesystem::bluetooth::install_bt_l2cap_handlers(
-        narf_bluetooth::pump::register_psm,
-        narf_bluetooth::pump::unregister_psm,
+        narf_bluetooth::pump::register_listener,
+        narf_bluetooth::pump::unregister_listener,
         narf_bluetooth::pump::take_pending_channel,
         narf_bluetooth::pump::pending_channel,
         narf_bluetooth::pump::send_channel,

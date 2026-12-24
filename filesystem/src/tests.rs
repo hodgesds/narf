@@ -4456,9 +4456,9 @@ fn smoke_fs_fuse_notifications_are_bounded() -> TestResult {
     let large = alloc::vec![0xa5u8; 32 * 4096];
     if conn.complete_reply(&store(999, &large)).is_err()
         || conn.complete_reply(&retrieve(999)).is_err()
-        || !conn
+        || conn
             .dequeue_request()
-            .is_some_and(|reply| reply.len() == fixed)
+            .is_none_or(|reply| reply.len() != fixed)
     {
         return TestResult::Fail("a store left older data in its place");
     }

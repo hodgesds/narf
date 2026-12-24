@@ -486,8 +486,11 @@ impl<R: Fullmac> Station<R> {
                         continue;
                     }
                     if event.header.status == 8 {
-                        // BRCMF_E_STATUS_PARTIAL.
-                        let (event_id, bss) = parse_scan_result(&event.payload)?;
+                        // BRCMF_E_STATUS_PARTIAL. A record holds what one
+                        // beacon said: one that does not parse is skipped.
+                        let Ok((event_id, bss)) = parse_scan_result(&event.payload) else {
+                            continue;
+                        };
                         if event_id != id {
                             continue;
                         }

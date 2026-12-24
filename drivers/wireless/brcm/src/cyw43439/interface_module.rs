@@ -34,7 +34,8 @@
 //!   does it (Linux `brcmf_fw_crashed` -> `brcmf_pcie_reset`): carrier off,
 //!   the confirmed stop, the device reset and a fresh signed download, a
 //!   re-initialized station on the same netdev, then a rejoin of the
-//!   retained association. At most [`MAX_RESETS`] times.
+//!   retained association. At most [`MAX_RESETS`] times in a row without a
+//!   completed scan or association in between.
 //!
 //! Not carried (built-in only): AP, monitor, P2P and virtual interfaces,
 //! WoWL and system PM, power-save control, the host supplicant
@@ -129,8 +130,8 @@ const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
 const ENOBUFS: i32 = -105;
 const EOPNOTSUPP: i32 = -95;
-/// Generations one function may reset through before it stays down
-/// (`generation::MAX_RESETS`).
+/// Generations in a row that may end without one completed scan or
+/// association before the function stays down (`generation::MAX_RESETS`).
 const MAX_RESETS: u32 = 64;
 
 /// The last association's request, kept for the rejoin after a reset (the
@@ -206,6 +207,8 @@ pub struct ModuleNetdev {
     /// A reset failed (or the limit was reached): nothing is serviced.
     dead: AtomicBool,
     resets: AtomicU32,
+    /// Resets since a generation last worked ([`MAX_RESETS`]).
+    unproven: AtomicU32,
     retained: IrqSafeSpinLock<Option<Retained>>,
     tx: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     /// What the service loop sleeps on: the runtime's interrupt signal, or one
@@ -355,7 +358,7 @@ impl ModuleNetdev {
                 runtime.release_transport();
                 return Err(Error::Failed);
             }
-            if self.resets.load(Ordering::Acquire) >= MAX_RESETS {
+            if self.unproven.load(Ordering::Acquire) >= MAX_RESETS {
                 runtime.release_transport();
                 return Err(Error::Failed);
             }
@@ -365,6 +368,7 @@ impl ModuleNetdev {
             }
             let fresh = runtime.take_generation().ok_or(Error::Failed)?;
             self.resets.fetch_add(1, Ordering::AcqRel);
+            self.unproven.fetch_add(1, Ordering::AcqRel);
             let rebuilt = ModuleStation::initialize_live(
                 alloc::boxed::Box::new(fresh),
                 &[],
@@ -416,6 +420,8 @@ impl ModuleNetdev {
         }
         let mut station = self.station.lock().await;
         let results = station.scan(request).await?;
+        // This generation works: the resets before it no longer count.
+        self.unproven.store(0, Ordering::Release);
         Ok(results
             .into_iter()
             .map(|bss| {
@@ -487,6 +493,7 @@ impl ModuleNetdev {
         station.check_connection_policy()?;
         let bssid = station.bssid.ok_or(Error::Failed)?;
         *self.retained.lock() = retained;
+        self.unproven.store(0, Ordering::Release);
         self.link_up(bssid, frequency);
         Ok((bssid, frequency))
     }
@@ -968,6 +975,7 @@ pub async fn attach(adapter: ModuleAdapter) -> Result<(), &'static str> {
         failed: AtomicBool::new(false),
         dead: AtomicBool::new(false),
         resets: AtomicU32::new(0),
+        unproven: AtomicU32::new(0),
         retained: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(VecDeque::new()),
         service: IrqSafeSpinLock::new(Signal::new()),

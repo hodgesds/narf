@@ -148,7 +148,9 @@ impl Armed {
         if self.original().current().is_err() {
             return Ok(None);
         }
-        let bytes = monitor_wire::packet(bytes, self.original().frequency)?;
+        let Some(bytes) = monitor_wire::packet(bytes, self.original().frequency)? else {
+            return Ok(None);
+        };
         self.original().current()?;
         Ok(Some(Received::new(bytes, self.original().clone())))
     }
