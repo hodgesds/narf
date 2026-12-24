@@ -502,6 +502,7 @@ async fn scan_directory<B: BlockDevice + 'static>(
             u64::from(extent_lba) + (offset / SECTOR_SIZE) as u64,
             (offset % SECTOR_SIZE) as u64,
         );
+        out.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
         out.push((name, record, pos));
         offset += length_byte as usize;
     }

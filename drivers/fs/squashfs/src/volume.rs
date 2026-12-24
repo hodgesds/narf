@@ -623,7 +623,9 @@ impl<B: BlockDevice + 'static> SquashfsVolume<B> {
             return Err(FsError::InvalidData);
         }
         let raw = self.read_metadata(cursor, blocks as usize * 4).await?;
-        let mut out = Vec::with_capacity(blocks as usize);
+        let mut out = Vec::new();
+        out.try_reserve_exact(blocks as usize)
+            .map_err(|_| FsError::OutOfMemory)?;
         for off in (0..raw.len()).step_by(4) {
             let encoded = le32(&raw, off)?;
             if encoded >> 25 != 0 {
@@ -736,6 +738,7 @@ impl<B: BlockDevice + 'static> SquashfsVolume<B> {
                     .ok_or(FsError::InvalidData)?;
                 let inode_type = le16(&entry, 4)?;
                 let file_type = directory_file_type(inode_type)?;
+                records.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
                 records.push(DirectoryRecord {
                     name,
                     inode_ref: InodeRef {
@@ -1005,9 +1008,22 @@ async fn read_index_table<B: BlockDevice + 'static>(
         return Err(FsError::InvalidData);
     }
     let byte_len = count.checked_mul(8).ok_or(FsError::InvalidData)?;
-    let mut raw = vec![0u8; byte_len];
+    // The table lies inside the image: its size is known to be real before
+    // anything is allocated for it.
+    if start
+        .checked_add(byte_len as u64)
+        .is_none_or(|end| end > bytes_used)
+    {
+        return Err(FsError::InvalidData);
+    }
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(byte_len)
+        .map_err(|_| FsError::OutOfMemory)?;
+    raw.resize(byte_len, 0u8);
     read_exact_from(device, io, bytes_used, start, &mut raw).await?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::new();
+    out.try_reserve_exact(count)
+        .map_err(|_| FsError::OutOfMemory)?;
     for off in (0..byte_len).step_by(8) {
         out.push(le64(&raw, off)?);
     }
@@ -1122,7 +1138,8 @@ async fn read_metadata_from<B: BlockDevice + 'static>(
     if cursor.offset >= METADATA_SIZE || len as u64 > bytes_used {
         return Err(FsError::InvalidData);
     }
-    let mut out = Vec::with_capacity(len);
+    // `len` comes from the disk: the buffer grows with the data that is there.
+    let mut out = Vec::new();
     while out.len() < len {
         let (block, next) =
             read_metadata_block_from(device, io, bytes_used, compression, cursor.block).await?;
@@ -1133,6 +1150,7 @@ async fn read_metadata_from<B: BlockDevice + 'static>(
         if copy == 0 {
             return Err(FsError::InvalidData);
         }
+        out.try_reserve(copy).map_err(|_| FsError::OutOfMemory)?;
         out.extend_from_slice(&block[cursor.offset..cursor.offset + copy]);
         cursor.offset += copy;
         if cursor.offset == block.len() {

@@ -270,6 +270,31 @@ fn smoke_9p_rread_decode_count_prefix() -> TestResult {
 }
 kernel_test_in!("drivers/fs/9p", smoke_9p_rread_decode_count_prefix);
 
+fn smoke_9p_reply_sizes_are_bounded_by_the_client() -> TestResult {
+    // A count beyond the bytes that follow it is a short reply.
+    let mut buf = [0u8; 8];
+    buf[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    if decode_rread(&mut WireRead::new(&buf)).is_ok() {
+        return TestResult::Fail("Rread accepted more data than the reply holds");
+    }
+    // version(5): the server may lower the proposed msize, not raise it.
+    let session = P9Session::new();
+    let proposed = session.msize();
+    session.set_msize(u32::MAX);
+    if session.msize() != proposed {
+        return TestResult::Fail("a reply raised msize above the proposal");
+    }
+    session.set_msize(proposed / 2);
+    if session.msize() != proposed / 2 {
+        return TestResult::Fail("a reply could not lower msize");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/9p",
+    smoke_9p_reply_sizes_are_bounded_by_the_client
+);
+
 fn smoke_9p_tread_encode_layout() -> TestResult {
     // Tread body: fid[4] offset[8] count[4] = 16 bytes.
     let mut buf = [0u8; 16];

@@ -436,17 +436,25 @@ impl<B: BlockDevice + 'static> FsInstance for Iso9660Volume<B> {
 // ── Helpers reachable to siblings (`node.rs`, tests) ───────────────
 
 /// Read a contiguous run of `n_sectors` starting at `lba` into a
-/// freshly-allocated `Vec<u8>`. Used by directory enumeration to
-/// pull a whole extent into RAM at once. The vec is sized exactly
-/// `n_sectors * SECTOR_SIZE`.
+/// freshly-allocated `Vec<u8>` of exactly `n_sectors * SECTOR_SIZE`
+/// bytes. Used by directory enumeration to pull a whole extent into
+/// RAM at once. The size comes from the disk: the buffer grows with
+/// the sectors that are there, and an extent that runs past the end
+/// of the device is `EIO`.
 pub(crate) async fn read_extent<B: BlockDevice + 'static>(
     volume: &Iso9660Volume<B>,
     lba: u64,
     n_sectors: u32,
 ) -> Result<Vec<u8>, FsError> {
-    let mut out = vec![0u8; n_sectors as usize * SECTOR_SIZE];
+    if lba + u64::from(n_sectors) > volume.device.capacity_blocks() {
+        return Err(FsError::Io(BlockError::IOError));
+    }
+    let mut out = Vec::new();
     for i in 0..n_sectors {
         let off = i as usize * SECTOR_SIZE;
+        out.try_reserve(SECTOR_SIZE)
+            .map_err(|_| FsError::OutOfMemory)?;
+        out.resize(off + SECTOR_SIZE, 0u8);
         volume
             .read_sector(lba + i as u64, &mut out[off..off + SECTOR_SIZE])
             .await?;
