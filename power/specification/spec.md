@@ -1311,7 +1311,9 @@ current state alone, `off`; a written `mem` becomes the `mem_sleep` choice;
 `reboot`, `suspend`, `test_resume`; `[disabled]` / `EPERM` without
 hibernation; `system::current_hibernation_mode` drives the S4 power-down:
 `suspend` restarts the secondary CPUs after the write and runs the
-`mem_sleep` suspend core inside the hibernation's claim, a wake drops the
+`mem_sleep` suspend core inside the hibernation's claim, with the async
+prepare bracket resumed from S4 and prepared again for that state (and for S4
+again if the suspend fails); a wake drops the
 image and a failure powers down as `platform`/`shutdown`, which stays the
 mode; `test_resume` reads the written image back through the resume path
 (`resume_from` with the CPUs already stopped) and restores it without a
