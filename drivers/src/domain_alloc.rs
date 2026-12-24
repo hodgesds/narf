@@ -218,7 +218,7 @@ pub unsafe fn release(domain: u8, va_base: u64, len: usize) -> Result<(), Domain
         // SAFETY: pml4_phys identity-mapped; va was previously mapped.
         let _ = unsafe { narf_memory::paging::unmap_4kb(PhysAddr::new(pml4_phys), va) };
     }
-    // Single range broadcast — receiver loops INVLPG once.
+    // Single range broadcast.
     // SAFETY: pages just unmapped locally.
     unsafe {
         narf_memory::paging::invlpg_global_range(VirtAddr::new(va_base), pages as u64);

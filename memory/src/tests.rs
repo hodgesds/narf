@@ -1862,6 +1862,47 @@ kernel_test_in!(
     smoke_aarch64_freed_page_table_is_out_of_the_walk_caches
 );
 
+/// A range as long as Linux's `MAX_DVM_OPS` is invalidated by one `TLBI` of
+/// everything instead of one per page.
+#[cfg(all(target_arch = "aarch64", feature = "kernel-test"))]
+fn smoke_aarch64_long_range_is_one_tlbi() -> TestResult {
+    use crate::aarch64::paging::{
+        __all_level_tlbi_for_test, free_user_ttbr0_tree, map_4kb, unmap_4kb_range, PageTable,
+        PtFlags, TLB_SINGLE_PAGE_FLUSH_CEILING,
+    };
+    use crate::{alloc_frame, FrameAllocError, PhysAddr, VirtAddr};
+
+    let root = match alloc_frame() {
+        Ok(frame) => frame.start_address(),
+        Err(FrameAllocError::Uninitialised) => {
+            return TestResult::Skip("frame allocator not initialised")
+        }
+        Err(_) => return TestResult::Fail("alloc_frame failed"),
+    };
+    // SAFETY: the fresh frame is exclusively owned and direct-map reachable.
+    unsafe { core::ptr::write_bytes(root.kernel_mut_ptr::<PageTable>(), 0, 1) };
+    let va = VirtAddr::new(0x5a7b_0000);
+    let flags = PtFlags::AP_RW_EL0 | PtFlags::UXN | PtFlags::PXN;
+    // SAFETY: this test exclusively owns the root, no CPU installs it, and the
+    // synthetic backing is never dereferenced.
+    let mapped = unsafe { map_4kb(root, va, PhysAddr::new(0x1236_0000), flags) }.is_ok();
+    let before = __all_level_tlbi_for_test();
+    // SAFETY: as above.
+    let removed = unsafe { unmap_4kb_range(root, va, TLB_SINGLE_PAGE_FLUSH_CEILING + 1) };
+    let whole = __all_level_tlbi_for_test() != before;
+    // SAFETY: no CPU has ever installed this isolated root.
+    unsafe { free_user_ttbr0_tree(root) };
+    if !mapped || removed != Ok(1) {
+        return TestResult::Fail("the page was not mapped and unmapped");
+    }
+    if !whole {
+        return TestResult::Fail("a long range was invalidated page by page");
+    }
+    TestResult::Pass
+}
+#[cfg(all(target_arch = "aarch64", feature = "kernel-test"))]
+kernel_test_in!("memory", smoke_aarch64_long_range_is_one_tlbi);
+
 #[cfg(all(target_arch = "aarch64", feature = "kernel-test"))]
 fn smoke_aarch64_paging_root_locks_are_sharded() -> TestResult {
     use crate::aarch64::paging::pt_lock_for;
@@ -11588,6 +11629,69 @@ fn smoke_vmalloc_valloc_maps_scattered_and_reclaims() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_vmalloc_valloc_maps_scattered_and_reclaims);
+
+/// `unmap_kernel_pages` hands out each frame of the range once and in order,
+/// skips a page that is already gone, and has unmapped a page before it
+/// releases its frame. A page table that still holds a frame to release is not
+/// freed under it.
+fn smoke_memory_kernel_unmap_releases_every_frame_once() -> TestResult {
+    use crate::{PhysAddr, VirtAddr};
+    use alloc::vec::Vec;
+
+    const PAGES: usize = 70;
+    const HOLE: usize = 40;
+    let Some(root) = crate::bpf_text::kernel_root_for_mapping() else {
+        return TestResult::Skip("no kernel root");
+    };
+    let Some(ptr) = crate::vmalloc::valloc(PAGES * 4096) else {
+        return TestResult::Skip("vmalloc window exhausted");
+    };
+    let page = |i: usize| VirtAddr::new(ptr.as_ptr() as u64 + i as u64 * 4096);
+    // SAFETY: a read-only walk of the live kernel root.
+    let frame_at = |i: usize| unsafe { crate::paging::translate(root, page(i)) };
+    let mut want: Vec<PhysAddr> = (0..PAGES).filter_map(frame_at).collect();
+    let all_mapped = want.len() == PAGES;
+    let mut hole = None;
+    // SAFETY: our own page, which nothing uses.
+    unsafe { crate::paging::unmap_kernel_pages(root, page(HOLE), 1, &mut |pa| hole = Some(pa)) };
+    let hole_ok = all_mapped && hole == Some(want.remove(HOLE));
+    let mut got: Vec<PhysAddr> = Vec::with_capacity(PAGES);
+    let (mut unmapped, mut table_kept) = (true, true);
+    // SAFETY: our own pages, which nothing uses.
+    let removed = unsafe {
+        crate::paging::unmap_kernel_pages(root, page(0), PAGES as u64, &mut |pa| {
+            if got.is_empty() {
+                unmapped = frame_at(0).is_none();
+                table_kept = !crate::paging::free_empty_pt(root, page(PAGES - 1));
+            }
+            got.push(pa);
+        })
+    };
+    let released = got == want && removed == want.len() as u64;
+    for pa in got.into_iter().chain(hole) {
+        crate::frame::free_frame(crate::frame::PhysFrame::new(pa));
+    }
+    // SAFETY: allocated above with this size. No page of it is mapped now, so
+    // this gives back its page tables and addresses.
+    unsafe { crate::vmalloc::vfree(ptr, PAGES * 4096) };
+    if !hole_ok {
+        return TestResult::Fail("unmapping one page did not return its frame");
+    }
+    if !released {
+        return TestResult::Fail("a kernel unmap lost, repeated or invented a frame");
+    }
+    if !unmapped {
+        return TestResult::Fail("a frame was released while its page was still mapped");
+    }
+    if !table_kept {
+        return TestResult::Fail("a page table was freed with frames still in it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory",
+    smoke_memory_kernel_unmap_releases_every_frame_once
+);
 
 /// `unmap_region` clears the bookkeeping AND tears down the PTEs
 /// — a `translate` on the just-unmapped vaddr must return None.

@@ -115,17 +115,7 @@ pub fn iface_add_addr_with(iface_name: &str, addr: Ipv4Addr, prefix_len: u8, pre
     let ns = crate::iface::lookup(iface_name).map_or(0, |dev| dev.net_ns_id);
     let address = IfaceAddr { addr, prefix_len };
     let mut g = IFACE_ADDRS.lock();
-    let idx = g
-        .iter()
-        .position(|ia| ia.iface_name == iface_name)
-        .unwrap_or_else(|| {
-            g.push(IfaceAddrs {
-                iface_name: String::from(iface_name),
-                addrs: Vec::new(),
-            });
-            g.len() - 1
-        });
-    let ia = &mut g[idx];
+    let ia = get_or_create(&mut g, iface_name);
     let old = ia.prefix_source(address);
     if let Some(b) = ia.addrs.iter_mut().find(|b| b.address == address) {
         b.prefix_route = prefix_route;
@@ -136,6 +126,55 @@ pub fn iface_add_addr_with(iface_name: &str, addr: Ipv4Addr, prefix_len: u8, pre
         });
     }
     crate::route::update_connected_route(ns, iface_name, address, old, ia.prefix_source(address));
+}
+
+fn get_or_create<'a>(g: &'a mut Vec<IfaceAddrs>, iface_name: &str) -> &'a mut IfaceAddrs {
+    let idx = g
+        .iter()
+        .position(|ia| ia.iface_name == iface_name)
+        .unwrap_or_else(|| {
+            g.push(IfaceAddrs {
+                iface_name: String::from(iface_name),
+                addrs: Vec::new(),
+            });
+            g.len() - 1
+        });
+    &mut g[idx]
+}
+
+/// Replace the primary in place. A delete followed by an append would
+/// promote a secondary and choose it as the connected route's source.
+/// Uses the prefix-source rules of hodgesds/narf net/src/ifaddr.rs @ 100d233d6.
+pub(crate) fn replace_primary(ns: u64, name: &str, current: Ipv4Addr, address: IfaceAddr) {
+    let mut g = IFACE_ADDRS.lock();
+    let ia = get_or_create(&mut g, name);
+    let old = ia.addrs.iter().find(|b| b.address.addr == current);
+    let prefix_route = old.is_none_or(|b| b.prefix_route);
+    let previous = old.map(|b| b.address);
+    let before = ia.prefix_source(address);
+    let prior_source = previous.and_then(|a| ia.prefix_source(a));
+    // A boot-time address may exist only in the device snapshot.
+    ia.addrs
+        .retain(|b| Some(b.address) != previous && b.address != address);
+    ia.addrs.insert(
+        0,
+        Binding {
+            address,
+            prefix_route,
+        },
+    );
+    if let Some(prev) = previous {
+        if prev.prefix_len != address.prefix_len || !prev.covers(address.addr) {
+            crate::route::update_connected_route(
+                ns,
+                name,
+                prev,
+                prior_source,
+                ia.prefix_source(prev),
+            );
+        }
+    }
+    crate::route::update_connected_route(ns, name, address, before, ia.prefix_source(address));
 }
 
 /// Remove an address, promoting the first remaining address in its prefix

@@ -22,7 +22,8 @@ Rust trait objects across the module boundary.
 `TaskSpec::unthrottled()` work is pinned to the boot CPU because many
 spawn-and-forget kernel tasks have not been audited for migration. Use
 `TaskSpec::kernel_any()` only for a kernel task whose shared state and device
-access are known to be SMP-safe. `TaskSpec::user_task()` selects an
+access are known to be SMP-safe; `scheduler/specification/spec.md` §3.3 lists
+what has to hold. `TaskSpec::user_task()` selects an
 architecture-safe user affinity according to whether user-task SMP was enabled
 at boot.
 

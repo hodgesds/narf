@@ -26,6 +26,8 @@
 
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
+use narf_lib::sync::IrqSafeSpinLock;
+
 /// Total HPET-clockevent IRQ deliveries observed by our ISR.
 static HPET_TICKS: AtomicU64 = AtomicU64::new(0);
 
@@ -36,6 +38,46 @@ static HPET_TICK_VECTOR: AtomicU8 = AtomicU8::new(0);
 /// Comparator index armed in periodic mode. Stored so the ISR
 /// can clear the level-status latch for THIS comparator.
 static HPET_COMPARATOR: AtomicU8 = AtomicU8::new(0xFF);
+
+/// How the running periodic tick was armed, for [`resume`].
+#[derive(Copy, Clone)]
+enum Armed {
+    Msi {
+        n: u8,
+        addr: u32,
+        data: u32,
+        period: u64,
+    },
+    Gsi {
+        n: u8,
+        gsi: u8,
+        period: u64,
+    },
+}
+
+static ARMED: IrqSafeSpinLock<Option<Armed>> = IrqSafeSpinLock::new(None);
+
+/// `hpet_clkevt_set_state_periodic` from the clock event's resume: the
+/// sleep lost the comparator's programming; the handler and the route are
+/// still there. Called by [`super::timer_pump::resume`] once the counter
+/// runs again.
+pub(super) fn resume() {
+    let armed = *ARMED.lock();
+    // SAFETY: `arm_periodic` succeeded with these arguments, and the
+    // handler it installed stays.
+    let _ = unsafe {
+        match armed {
+            Some(Armed::Msi {
+                n,
+                addr,
+                data,
+                period,
+            }) => narf_time::hpet::arm_periodic_msi(n, addr, data, period),
+            Some(Armed::Gsi { n, gsi, period }) => narf_time::hpet::arm_periodic(n, gsi, period),
+            None => return,
+        }
+    };
+}
 
 /// ISR for HPET periodic ticks. Increments tick counter, clears
 /// the level-mode status latch (HPET spec §3.2.3), calls
@@ -166,7 +208,15 @@ impl narf_time::clockevent::ClockEvent for HpetClockEvent {
             // SAFETY: Valid memory or trusted environment
             match unsafe { narf_time::hpet::arm_periodic_msi(n, msi_addr, msi_data, period_ticks) }
             {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    *ARMED.lock() = Some(Armed::Msi {
+                        n,
+                        addr: msi_addr,
+                        data: msi_data,
+                        period: period_ticks,
+                    });
+                    return Ok(());
+                }
                 Err(_) => {
                     HPET_COMPARATOR.store(0xFF, Ordering::Release);
                     HPET_TICK_VECTOR.store(0, Ordering::Release);
@@ -192,7 +242,14 @@ impl narf_time::clockevent::ClockEvent for HpetClockEvent {
         // installed; HPET MMIO is live.
         // SAFETY: Valid memory or trusted environment
         match unsafe { narf_time::hpet::arm_periodic(n, gsi, period_ticks) } {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                *ARMED.lock() = Some(Armed::Gsi {
+                    n,
+                    gsi,
+                    period: period_ticks,
+                });
+                Ok(())
+            }
             Err(_) => {
                 HPET_COMPARATOR.store(0xFF, Ordering::Release);
                 HPET_TICK_VECTOR.store(0, Ordering::Release);
@@ -206,6 +263,7 @@ impl narf_time::clockevent::ClockEvent for HpetClockEvent {
         if n == 0xFF {
             return;
         }
+        *ARMED.lock() = None;
         // SAFETY: caller upholds CPL=0; HPET MMIO live.
         unsafe {
             let _ = narf_time::hpet::disarm(n);

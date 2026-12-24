@@ -446,6 +446,63 @@ fn smoke_sockmap_update_lookup_delete() -> TestResult {
 }
 kernel_test_in!("net/sockmap", smoke_sockmap_update_lookup_delete);
 
+/// `sock_map_unhash`: sockets that stay open leave their map when their
+/// connection ends (both FINs sent, or `connect(AF_UNSPEC)` and a close with
+/// unread data, which reset the peer), and a listener when it is shut
+/// down. One FIN is not enough.
+fn smoke_sockmap_leaves_map_at_tcp_close() -> TestResult {
+    const SHUT_RD: u64 = 0;
+    const SHUT_WR: u64 = 1;
+    let shut = |fd: &Fd, how: u64| call(Syscall::SocketShutdown.raw(), a1(fd.0, how));
+    with_setup(|| {
+        let map = sockmap(8, 4)?;
+        let in_map = |k: u32| lookup(&map, k).is_ok();
+        let (listener, client, server) = tcp_pair(47_612)?;
+        if update(&map, 0, client.0, 0) != Some(0)
+            || update(&map, 1, server.0, 0) != Some(0)
+            || update(&map, 2, listener.0, 0) != Some(0)
+        {
+            return Err("setup failed");
+        }
+        if shut(&client, SHUT_WR) != Some(0) || !in_map(0) || !in_map(1) {
+            return Err("a half-closed connection left its map");
+        }
+        if shut(&server, SHUT_WR) != Some(0) || in_map(0) || in_map(1) {
+            return Err("a connection both ends finished stayed in its map");
+        }
+        if shut(&listener, SHUT_WR) != Some(0) || !in_map(2) {
+            return Err("shutdown(SHUT_WR) of a listener took it out of its map");
+        }
+        if shut(&listener, SHUT_RD) != Some(0) || in_map(2) {
+            return Err("a stopped listener stayed in its map");
+        }
+
+        let (_l, client, server) = tcp_pair(47_613)?;
+        if update(&map, 0, client.0, 0) != Some(0) || update(&map, 1, server.0, 0) != Some(0) {
+            return Err("setup of the disconnected pair failed");
+        }
+        let unspec = [0u8; 16];
+        let _ = call(
+            Syscall::SocketConnect.raw(),
+            a2(client.0, unspec.as_ptr() as u64, 16),
+        );
+        if in_map(0) || in_map(1) {
+            return Err("connect(AF_UNSPEC) left a socket in its map");
+        }
+
+        let (_l, client, server) = tcp_pair(47_614)?;
+        if update(&map, 1, server.0, 0) != Some(0) || send(&server, b"unread") != Some(6) {
+            return Err("setup of the reset pair failed");
+        }
+        drop(client);
+        if in_map(1) {
+            return Err("a socket reset by its peer stayed in its map");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/sockmap", smoke_sockmap_leaves_map_at_tcp_close);
+
 /// The SK_MSG verdict on `send`: pass, drop (`EACCES`), redirect to another
 /// socket's egress and ingress, `bpf_msg_apply_bytes` and
 /// `bpf_msg_cork_bytes`, each on a fresh connection.
@@ -532,6 +589,90 @@ fn smoke_sockmap_msg_verdicts_over_tcp() -> TestResult {
     })
 }
 kernel_test_in!("net/sockmap", smoke_sockmap_msg_verdicts_over_tcp);
+
+/// Whether poll(2) reports `fd` writable now.
+fn pollout(fd: &Fd) -> bool {
+    const POLLOUT: u16 = 4;
+    let mut pfd = [0u8; 8];
+    pfd[0..4].copy_from_slice(&(fd.0 as i32).to_ne_bytes());
+    pfd[4..6].copy_from_slice(&POLLOUT.to_ne_bytes());
+    let r = call(Syscall::Poll.raw(), a2(pfd.as_mut_ptr() as u64, 1, 0));
+    r == Some(1) && u16::from_ne_bytes([pfd[6], pfd[7]]) & POLLOUT != 0
+}
+
+/// A proxy between two loopback connections whose receiver does not read at
+/// first: the sender is stopped and not writable until the receiver reads,
+/// its close is not reported while judged and unjudged bytes still wait, and
+/// every byte arrives.
+fn smoke_sockmap_slow_redirect_over_loopback() -> TestResult {
+    with_setup(|| {
+        let (_l1, c1, s1) = tcp_pair(47_650)?;
+        let (_l2, c2, s2) = tcp_pair(47_651)?;
+        let map = sockmap(8, 4)?;
+        let verdict = redirect("bpf_sk_redirect_map", &map, 1, 0);
+        let _p = map_with(&map, &[(BPF_SK_SKB_STREAM_VERDICT, &verdict)], &[&s1, &s2])?;
+        const LIMIT: usize = 4 * 1024 * 1024;
+        let byte = |i: usize| (i ^ (i >> 8) ^ (i >> 16)) as u8;
+        let mut sent = 0;
+        while sent < LIMIT {
+            let chunk: Vec<u8> = (sent..sent + 16 * 1024).map(byte).collect();
+            match send(&c1, &chunk) {
+                Some(n) if n > 0 => sent += n as usize,
+                Some(EAGAIN) => break,
+                _ => return Err("a send towards a slow redirect failed"),
+            }
+        }
+        if sent >= LIMIT {
+            return Err("a slow redirect target did not stop the sender");
+        }
+        if pollout(&c1) {
+            return Err("a sender stopped by a slow redirect is still writable");
+        }
+        let mut buf = vec![0u8; 16 * 1024];
+        let mut got = 0;
+        // Read from the receiver until `done`. A work item on another CPU may
+        // be the one that moves the rest, so a pause is not the end.
+        let mut read_until = |done: &dyn Fn(usize) -> bool| -> Result<usize, &'static str> {
+            let end = narf_time::monotonic_ns() + 5_000_000_000;
+            while !done(got) {
+                let r = call(
+                    Syscall::SocketRecv.raw(),
+                    a4(c2.0, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0),
+                )
+                .unwrap_or(EIO);
+                if r <= 0 {
+                    if narf_time::monotonic_ns() > end {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                    continue;
+                }
+                let n = r as usize;
+                if (got..got + n).zip(&buf[..n]).any(|(i, b)| byte(i) != *b) {
+                    return Err("a slow redirect changed the stream");
+                }
+                got += n;
+            }
+            Ok(got)
+        };
+        let read = read_until(&|got| got == sent || pollout(&c1))?;
+        if read == sent || !pollout(&c1) {
+            return Err("a sender is not writable again once the receiver reads");
+        }
+        drop(c1);
+        if recv_all(&s1) != Err(EAGAIN) {
+            return Err("end of stream before the last byte was judged");
+        }
+        if read_until(&|got| got == sent)? != sent {
+            return Err("a slow redirect lost bytes");
+        }
+        if recv_all(&s1) != Ok(Vec::new()) {
+            return Err("no end of stream after the last byte");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/sockmap", smoke_sockmap_slow_redirect_over_loopback);
 
 /// The receive side between two loopback connections: a stream parser and
 /// verdict on one socket redirect what its peer writes to the other

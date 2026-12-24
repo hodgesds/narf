@@ -86,6 +86,7 @@ impl New {
             numa_preferred: None,
             footprint: self.footprint,
             size_bias_pct: self.size_bias_pct,
+            fits: &|_| true,
             run_queue: &|cpu| match (busy >> cpu) & 1 {
                 0 => RunQueue::default(),
                 _ => RunQueue {

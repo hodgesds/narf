@@ -235,14 +235,20 @@ pub fn rng_reseed(r: &mut Rng, cap: &Cap<Rng, Reseed>);
   0 means the default, 1024):
 
   ```rust
-  pub trait HwRng: Send + Sync { /* read(buf, wait), init, cleanup */ }
+  pub trait HwRng: Send + Sync { /* read(buf, wait), ready, init, cleanup */ }
   pub fn register(name: &str, quality: u16, rng: Arc<dyn HwRng>) -> Result<(), HwRngError>;
   pub fn unregister(name: &str) -> bool;
-  pub fn read(buf: &mut [u8], wait: bool) -> Result<usize, HwRngError>; // /dev/hwrng
+  pub fn read(buf: &mut [u8], wait: bool) -> Result<usize, HwRngError>;
+  pub async fn read_async(buf: &mut [u8], wait: bool) -> Result<usize, HwRngError>; // /dev/hwrng
   pub fn store_current(name: &str) -> Result<(), HwRngError>;            // rng_current
   pub fn store_quality(quality: u16) -> Result<(), HwRngError>;          // rng_quality
   pub fn set_entropy_sink(sink: EntropySink);
   ```
+
+  A source whose device raises an interrupt when it has data (virtio-rng)
+  returns a future from `ready`: `read_async` and the feeder sleep on it, a
+  reader for as long as the device takes. Any other source does a bounded
+  wait in `read`.
 
   The best-quality source is current unless the user chose one. A
   feeder task moves the current source's output into the kernel pool

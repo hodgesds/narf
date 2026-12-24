@@ -18,7 +18,6 @@
 <narf_ctap2::cbor::Value as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
 <narf_ctap2::cbor::Value as core::cmp::PartialEq>::eq # equality of a recursive value; depth is the value nesting depth
 <narf_drivers_qcom_soc::fixtures::Node as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
-<narf_drivers_wireless_ath10k::ath10k::firmware_source::Step<T> as narf_capabilities::CapOp<narf_firmware::FirmwareBlob,narf_capabilities::Read>>::execute # firmware source step chain; depth is the source fallback chain length
 <narf_drivers_wireless_rtw::rtw88::ht::Request as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
 <narf_filesystem::overlayfs::UpperDir as core::ops::drop::Drop>::drop # frees a chain of parents in a loop; depth is one, since each parent's place is taken before it drops
 x86_64 <narf_net::xfrm::ipcomp::TunnelRef as core::ops::drop::Drop>::drop # tunnel SA teardown re-entry via state_delete/delete_tunnel; depth is IPComp tunnel-SA nesting
@@ -71,7 +70,6 @@ narf_drivers_storage_mtd::partitions::del_partitions # MTD partition list teardo
 narf_drivers_thunderbolt::xdomain::format_dir # Thunderbolt property-directory nesting from the peer; depth is directory nesting in the block
 narf_drivers_thunderbolt::xdomain::parse_dir # Thunderbolt property-directory nesting from the peer; depth is directory nesting in the block, at most 8
 narf_drivers_thunderbolt::xdomain::prop_block_len::total # Thunderbolt property-directory nesting from the peer; depth is directory nesting in the block
-narf_drivers_wireless_ath10k::ath10k::firmware_source::walk # firmware source step chain; depth is the source fallback chain length
 narf_drivers_wireless_ath10k::ath10k::wmi_runtime::ap_wire::Plan::new_role # AP wire plan role construction; depth is the role nesting in the plan
 narf_drivers_wireless_iwlwifi::iwlwifi::sc_security::Profile::negotiate # security profile negotiation fallback chain; depth is the profile candidate count
 narf_filesystem::sysfs::coldplug_walk # device-tree coldplug walk; depth is device nesting
