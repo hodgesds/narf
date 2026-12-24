@@ -82,6 +82,8 @@ pub(crate) struct Request<'a> {
 enum Level {
     /// The threads of a core.
     Smt,
+    /// The cores that share an L2 (Linux `SD_CLUSTER`).
+    Cluster,
     /// The CPUs of a last-level cache.
     Llc,
     /// The CPUs of a NUMA node.
@@ -156,7 +158,7 @@ fn adjust_numa_imbalance(imbalance: u32, dst_running: u32, imb_numa_nr: u32) -> 
 const fn imbalance_pct(level: Level) -> u64 {
     match level {
         Level::Smt => 110,
-        Level::Llc | Level::Node | Level::Numa(_) => 117,
+        Level::Cluster | Level::Llc | Level::Node | Level::Numa(_) => 117,
     }
 }
 
@@ -200,7 +202,9 @@ impl Request<'_> {
     /// Linux `sched_domain_span(sd)`.
     fn span(&self, cpu: usize, level: Level) -> CpuMask {
         let mut span = self.topology.smt_mask(cpu);
-        if level != Level::Smt {
+        if level == Level::Cluster {
+            span |= self.topology.cluster_span(cpu);
+        } else if level != Level::Smt {
             span |= self.topology.llc_peers(cpu);
         }
         if matches!(level, Level::Node | Level::Numa(_)) {
@@ -216,7 +220,8 @@ impl Request<'_> {
     fn group_span(&self, cpu: usize, level: Level) -> CpuMask {
         match level {
             Level::Smt => CpuMask::single(cpu),
-            Level::Llc => self.span(cpu, Level::Smt),
+            Level::Cluster => self.span(cpu, Level::Smt),
+            Level::Llc => self.span(cpu, self.below_llc()),
             Level::Node => self.span(cpu, Level::Llc),
             Level::Numa(distance) => match distance.checked_sub(1) {
                 Some(nearer) => self.span(cpu, Level::Numa(nearer)),
@@ -225,11 +230,23 @@ impl Request<'_> {
         }
     }
 
+    /// The level below the last-level cache. A cluster that is only the threads
+    /// of its core, or the whole cache, makes one group there and is passed
+    /// over, as Linux drops such a domain (`sd_parent_degenerate`).
+    fn below_llc(&self) -> Level {
+        if self.topology.cluster_active() {
+            Level::Cluster
+        } else {
+            Level::Smt
+        }
+    }
+
     /// `sd->child`.
     fn child(&self, cpu: usize, level: Level) -> Option<Level> {
         match level {
             Level::Smt => None,
-            Level::Llc => Some(Level::Smt),
+            Level::Cluster => Some(Level::Smt),
+            Level::Llc => Some(self.below_llc()),
             Level::Node => Some(Level::Llc),
             Level::Numa(distance) => Some(
                 self.numa_level_below(cpu, distance)
