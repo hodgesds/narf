@@ -1259,10 +1259,11 @@ mod tests {
         register_address_space_resolver(&LIST_AS_RESOLVER);
 
         let result = (|| {
-            // Pinned after the fork, so the frame stays COW-shared.
-            let Some(pin) = parent.pin_user_page(va) else {
-                return TestResult::Fail("pin refused");
-            };
+            // Pinned as a frame and not at an address, which would give the
+            // parent a page of its own first.
+            // SAFETY: both spaces map this allocator frame, which nothing
+            // releases meanwhile.
+            let pin = unsafe { crate::address_space::UserPagePin::retain_ram(p) };
             if crate::rmap::owner_count(p) != 2 || cow::count(p) != 3 || !cow::is_pinned(p) {
                 return TestResult::Fail("setup: a pinned frame with two owners");
             }

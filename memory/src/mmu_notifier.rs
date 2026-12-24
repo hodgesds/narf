@@ -24,7 +24,7 @@
 //! | `mremap` move / `MREMAP_DONTUNMAP`: the source range (`relocate_*`, `dontunmap_*`) | `Unmap` |
 //! | OOM reaper (`reap_anonymous_owned`) | `Unmap` |
 //! | `unmap_mapping_range` truncate zap, `MADV_DONTNEED`, `MADV_GUARD_INSTALL` | `Clear` |
-//! | COW break (`cow_split_mode`, reached by write faults and `FOLL_WRITE` pins) | `Clear` |
+//! | COW break (`cow_split_mode`, reached by write faults and pins) | `Clear` |
 //! | swap-out, `MADV_FREE` lazy discard | `Clear` |
 //! | `mprotect`/`change_perms_range` that removes READ or WRITE | `ProtectionVma` |
 //! | page migration that installs a new frame (`relocate_leaf`, huge migration, multi-owner `repoint_shared_page`) | `Migrate` |

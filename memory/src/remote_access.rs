@@ -93,10 +93,11 @@ fn vma_admits(perms: RegionPerms, access: RemoteAccess) -> bool {
 /// Whether a write to the resident `phys` of a region with `perms` must
 /// first give the target a private copy — exactly when the owner's own write
 /// would take the COW fault. A `VM_WRITE` private page is split only while
-/// fork still shares it (`COW` and a refcount above one, the
+/// fork still shares it (`COW` and more than one sharer, the
 /// `user_page_writable` rule the hardware leaf follows). A forced write to a
 /// read-only private page (text, a `PROT_NONE` page) splits whenever any
 /// other reference exists, since that page carries no COW marker at all.
+/// A page pinned for a device is written in place in both cases.
 /// `SHARED` frames are the mapped object itself and are written in place.
 fn write_needs_private_copy(perms: RegionPerms, phys: PhysAddr) -> bool {
     if perms.contains(RegionPerms::SHARED) {
@@ -105,7 +106,7 @@ fn write_needs_private_copy(perms: RegionPerms, phys: PhysAddr) -> bool {
     if perms.contains(RegionPerms::WRITE) && !perms.contains(RegionPerms::COW) {
         return false;
     }
-    crate::frame::cow::count(phys) > 1
+    crate::frame::cow::sharers(phys) > 1
 }
 
 /// Instruction-cache maintenance after a write into a page that may hold

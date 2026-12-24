@@ -213,6 +213,10 @@ pub(crate) unsafe fn free_unique_frame_batch(frames: &[PhysFrame]);
 pub fn cow::inc_ref_batch(frames: &[PhysAddr]);
 /// Return counts in input order while locking each touched shard once.
 pub fn cow::count_batch(frames: &[PhysAddr]) -> Vec<u32>;
+/// The count that decides whether a private page is written in place: one for
+/// a pinned page, which is a single mapping's, and `count` otherwise.
+pub(crate) fn cow::sharers(phys: PhysAddr) -> u32;
+pub(crate) fn cow::sharers_batch(frames: &[PhysAddr]) -> Vec<u32>;
 /// Internal physical lifetime holds, separate from fork's COW transition.
 pub(crate) fn cow::pin_ref(phys: PhysAddr);
 pub(crate) fn cow::unpin_ref(phys: PhysAddr);
@@ -723,11 +727,18 @@ impl UserPagePin {
 /// parent's leaf exclusive (and writable if it was), so a DMA/GPU pin
 /// keeps aliasing the parent's memory and never a frame shared with the child,
 /// even across a later mprotect(PROT_WRITE).
+/// A pinned private page belongs to one mapping (Linux PageAnonExclusive). A
+/// pin of a page that fork or KSM still shares copies it first, also for a
+/// device that only reads (gup_must_unshare), and nothing starts sharing a
+/// pinned page. So its write faults, remote writes and further pins use the
+/// page itself, whatever its reference count is (cow::sharers): a copy would
+/// part the process from what the device reads and writes.
 /// A page held with get_user_page (FOLL_GET, a vmsplice'd pipe buffer) is not
 /// copied: fork shares it and write-protects the parent's leaf, whatever the
 /// frame's owner count was. The holder is one more owner, so a write on either
 /// side goes to a copy and the holder keeps the page as it was
-/// (wp_can_reuse_anon_folio). Everything below holds for it as for a pin.
+/// (wp_can_reuse_anon_folio). On a page that is pinned as well, the pin
+/// decides. Everything below holds for it as for a pin.
 /// LINUX-GAP: this is for base pages. A held private huge page is still copied
 /// for the child, and the parent's leaf stays writable; Linux copies on the
 /// parent's write while the child has the page mapped (hugetlb_wp).
@@ -1372,7 +1383,9 @@ impl AddressSpace {
         -> usize;
     /// Retain resident readable RAM under its mapping lock. Returns None for
     /// holes, lazy pages, unreadable mappings and special/device mappings.
-    /// The caller faults lazy pages through guarded user access first.
+    /// The caller faults lazy pages through guarded user access first. A
+    /// private page that fork or KSM shares is copied first, which fires a
+    /// `Clear` to MMU notifiers.
     pub fn pin_user_page(&self, vaddr: VirtAddr) -> Option<UserPagePin>;
     /// pin_user_page without the pin (FOLL_GET), for a holder of the bytes
     /// and not of the address: vmsplice. Fork shares the page.

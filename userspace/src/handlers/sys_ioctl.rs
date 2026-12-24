@@ -19,8 +19,7 @@ impl narf_filesystem::RemoteMm for GrabbedMm {
     /// `get_user_pages_remote` under the contract of the syscall-context
     /// [`narf_filesystem::IoctlContext::pin_user_pages`]: each page is faulted
     /// in through the remote demand path (`access_remote`, a one-byte read
-    /// that never forces), its COW copy resolved for a write pin, then
-    /// pinned. All-or-nothing.
+    /// that never forces), its COW copy resolved, then pinned. All-or-nothing.
     fn pin_user_pages(
         &self,
         address: u64,
