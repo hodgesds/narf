@@ -694,9 +694,7 @@ fn create_and_graft(
         }
         b"pfifo" | b"pfifo_head_drop" | b"bfifo" => {
             // `__fifo_init`: no options means `tx_queue_len` frames, or
-            // `tx_queue_len * psched_mtu(dev)` bytes for `bfifo` (the
-            // snapshot carries no `hard_header_len`; Ethernet's 14
-            // stands in).
+            // `tx_queue_len * psched_mtu(dev)` bytes for `bfifo`.
             let kind = match kind {
                 b"pfifo" => QdiscKind::Pfifo,
                 b"pfifo_head_drop" => QdiscKind::PfifoHeadDrop,
@@ -706,7 +704,7 @@ fn create_and_graft(
                 None if kind == QdiscKind::Bfifo => t
                     .dev
                     .tx_queue_len
-                    .saturating_mul(t.dev.mtu.saturating_add(14)),
+                    .saturating_mul(crate::txq::psched_mtu(&t.dev)),
                 None => t.dev.tx_queue_len,
                 Some(opt) if opt.len() < 4 => return Err(EINVAL),
                 Some(opt) => u32::from_ne_bytes(opt[..4].try_into().map_err(|_| EINVAL)?),
@@ -826,8 +824,8 @@ fn change(t: &Tree, q: &Node, options: Option<&[u8]>) -> Result<(), i32> {
     }
     let limit = u32::from_ne_bytes(opt[..4].try_into().map_err(|_| EINVAL)?);
     match q.slot {
-        Slot::Root => t.txqs.iter().for_each(|x| x.qdisc_set_limit(limit)),
-        Slot::Class(n) => t.txqs[usize::from(n)].qdisc_set_limit(limit),
+        Slot::Root => t.txqs.iter().for_each(|x| x.qdisc_set_limit(&t.dev, limit)),
+        Slot::Class(n) => t.txqs[usize::from(n)].qdisc_set_limit(&t.dev, limit),
     }
     Ok(())
 }

@@ -343,6 +343,18 @@ fn usage_usec(_members: &[u64]) -> u64 {
     0
 }
 
+/// Linux `cgroup_force_idle_show`: the time SMT siblings were forced idle by
+/// core scheduling while the tasks `members` ran.
+#[cfg(feature = "cgroup")]
+pub(super) fn members_forced_idle_usec(members: &[u64]) -> u64 {
+    narf_scheduler::cgroup_forced_idle_for(members) / CYCLES_PER_USEC
+}
+
+#[cfg(not(feature = "cgroup"))]
+pub(super) fn members_forced_idle_usec(_members: &[u64]) -> u64 {
+    0
+}
+
 /// Aggregate scheduler usage for an arbitrary pid set — the data
 /// source for the core base `cpu.stat` (present on cgroups where the
 /// cpu controller is not enabled; see `render_cpu_stat_base`).
@@ -378,6 +390,7 @@ impl ControllerState for CpuState {
             "cpu.stat" => {
                 let members: Vec<u64> = self.members.lock().iter().copied().collect();
                 let usage = usage_usec(&members);
+                let forced_idle = members_forced_idle_usec(&members);
                 // user_usec/system_usec: the cooperative executor does
                 // not split per-task user vs kernel cycles, so report
                 // the total under usage_usec and leave the split at 0.
@@ -396,7 +409,7 @@ impl ControllerState for CpuState {
                 #[cfg(not(feature = "cgroup"))]
                 let (nr_periods, nr_throttled, throttled_usec) = (0, 0, 0);
                 format!(
-                    "usage_usec {usage}\nuser_usec 0\nsystem_usec 0\nnr_periods {nr_periods}\nnr_throttled {nr_throttled}\nthrottled_usec {throttled_usec}\n"
+                    "usage_usec {usage}\nuser_usec 0\nsystem_usec 0\ncore_sched.force_idle_usec {forced_idle}\nnr_periods {nr_periods}\nnr_throttled {nr_throttled}\nthrottled_usec {throttled_usec}\n"
                 )
             }
             "cpu.weight" => format!("{}\n", *self.weight.lock()),

@@ -445,3 +445,69 @@ kernel_test_in!(
     "drivers/gpu/amdgpu/rdna2",
     rdna2_cpu_mappings_revoke_rebind_and_refuse_pins
 );
+
+/// The kernel's mapping of a dma-buf writes the buffer where it lies, in VRAM
+/// and after a move in system memory, and only inside it.
+fn rdna2_dma_buf_kernel_mapping_follows_the_buffer() -> TestResult {
+    struct Restore(Option<narf_filesystem::mmap_relocation::RelocationHook>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            narf_filesystem::mmap_relocation::replace(self.0.take());
+            crate::amdgpu_cs::retire(CARD, &|_| true);
+            unregister_vram_heap(CARD);
+        }
+    }
+    let mut memory = alloc::vec![0u8; 5 * 4096];
+    let bar = narf_bus::MmioRegion {
+        phys: narf_memory::PhysAddr::new(0xb100_0000),
+        virt: memory.as_mut_ptr() as u64,
+        len: memory.len() as u64,
+        kind: narf_bus::BarKind::Mmio64 { prefetchable: true },
+    };
+    // SAFETY: this test exclusively owns memory until the registered heap and
+    // every object have been dropped; no hardware accesses these mappings.
+    let pool = unsafe { crate::amdgpu_vram::Pool::from_owned_range(bar, 0x8_0000_0000) }.unwrap();
+    register_vram_heap(
+        CARD,
+        VramHeap {
+            pool,
+            fb_base: 0x8_0000_0000,
+            fb_offset: 0x9_0000_0000,
+            unmapped: None,
+        },
+    );
+    let _restore = Restore(narf_filesystem::mmap_relocation::replace(Some(hook)));
+    let state = GemState::for_card(CARD);
+    let handle = create(&state, 2 * 4096, u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM));
+    let object = state.object(handle).unwrap();
+    let prime = crate::drm_devfs_bridge::amdgpu_dma_buf_file(object.clone()).unwrap();
+    let Ok(map) = narf_scheduler::block_on_spin(prime.dma_buf_vmap().unwrap()) else {
+        return TestResult::Fail("no kernel mapping of a buffer in VRAM");
+    };
+    if object.system() || map.write(4092, &[7; 8]).is_err() {
+        return TestResult::Fail("write to VRAM");
+    }
+    if relocate(&object, false).is_err() || !object.system() {
+        return TestResult::Fail("the kernel mapping pinned the buffer");
+    }
+    if map.write(0, &[9; 8]).is_err() || map.write(8190, &[1; 4]).is_ok() {
+        return TestResult::Fail("write to system memory");
+    }
+    let mut bytes = [0u8; 8];
+    let mut at = |offset| {
+        object.placement().read_bytes(offset, &mut bytes);
+        bytes
+    };
+    if at(4092) != [7; 8] || at(0) != [9; 8] || at(8184) != [0; 8] {
+        return TestResult::Fail("the bytes of the buffer");
+    }
+    drop(map);
+    if live_backing(&object) {
+        return TestResult::Fail("the mapping was not given back");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/rdna2",
+    rdna2_dma_buf_kernel_mapping_follows_the_buffer
+);
