@@ -66,6 +66,7 @@ pub mod numa_tier;
 pub mod oom;
 pub mod pageattr;
 pub mod pager;
+pub mod panic_reserve;
 pub mod per_domain_root;
 pub mod pkeys;
 pub mod reclaim;

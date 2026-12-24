@@ -79,6 +79,9 @@ pub const LATE_FLUSH_MS: u64 = 5_000;
 pub const QUIET_MARK_MS: u64 = 30_000;
 /// Bytes exported from the log store per file write.
 const CHUNK: usize = 16 * 1024;
+/// Heap memory set aside for the flush of a panic: the exported text, sector
+/// buffers and the futures of the filesystem and the USB driver.
+const PANIC_RESERVE_BYTES: usize = 1 << 20;
 /// Upper bound on one final (panic/reboot) flush.
 const FINAL_FLUSH_MS: u64 = 3_000;
 /// Consecutive write failures before the session is abandoned.
@@ -414,7 +417,8 @@ fn poll_bounded<F: core::future::Future>(
 
 /// `narf_console::PersistHook`: final bounded flush on panic (the log store
 /// ends with the report, or it comes along) and before a deliberate
-/// reboot/power-off.
+/// reboot/power-off. In a panic it allocates from the memory that arming the
+/// session set aside.
 fn persist_hook(why: narf_console::PersistFlush<'_>) {
     use narf_console::PersistFlush;
     let deadline = narf_time::Deadline::after_ms(FINAL_FLUSH_MS);
@@ -527,6 +531,12 @@ async fn run(token: String) {
         cursor: 0,
         device,
     });
+    if !narf_memory::panic_reserve::reserve(PANIC_RESERVE_BYTES) {
+        let _ = writeln!(
+            Writer,
+            "bootlog: no memory to set aside; a panic may not reach the log"
+        );
+    }
     narf_console::set_persist_hook(persist_hook);
     let armed_at = narf_time::Deadline::after_ms(EARLY_WINDOW_MS);
     let selftest_panic = narf_boot::args().value(SELFTEST_ARG) == Some("panic");

@@ -2836,6 +2836,12 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   key across a concurrent resize), and single-owner migration reads its owner
   with the allocation-free `rmap::sole_owner`. Compaction migrates only
   single-owner frames; a COW-shared frame leaves its block uncompacted.
+- **Panic reserve** (`panic_reserve::reserve(bytes) -> bool`). A panic hook
+  that has to allocate sets memory aside when it is installed. While the kernel
+  panics, `GlobalAlloc` on the panicking CPU serves requests from that memory
+  without a lock and frees nothing to the backend, since a stopped CPU may hold
+  the backend's locks. The reserve is a stack: freeing its newest block makes
+  room again. A request that does not fit goes to the backend.
 - `GlobalAlloc` invokes its selected backend exactly once. On failure it
   publishes a bounded per-node reclaim request, wakes kswapd, and returns null;
   it never invokes a shrinker, sleeps, or retries while its caller may hold an

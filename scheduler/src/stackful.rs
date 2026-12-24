@@ -5389,6 +5389,10 @@ unsafe fn yield_current_stackful_from(
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[track_caller]
 pub fn cooperative_yield() -> bool {
+    if narf_lib::panic_cpu::on_this_cpu() {
+        // No task runs any more after a panic.
+        return false;
+    }
     let stay = preempt_disable();
     let cpu = this_cpu();
     let p = CURRENT_STACKFUL_TASK.inner[cpu].load(Ordering::Acquire);
