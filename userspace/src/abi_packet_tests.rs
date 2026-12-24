@@ -2061,11 +2061,21 @@ fn smoke_abi_packet_device_ioctls() -> TestResult {
 }
 kernel_test_in!("syscall_abi/packet", smoke_abi_packet_device_ioctls);
 
+/// A device whose `ndo_set_mac_address` refuses.
+#[derive(Debug)]
+struct FixedAddress;
+impl narf_net::iface::DeviceControl for FixedAddress {
+    fn configure(&self, _: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
+        Err(narf_lib::errno::EADDRNOTAVAIL as i32)
+    }
+}
+
 /// `dev_ioctl` → `bond_do_ioctl`: the requests of the old `ifenslave`, under
 /// `SIOCBOND*` and under their `SIOCDEVPRIVATE` numbers, on any socket.
 fn smoke_abi_packet_bond_ioctls() -> TestResult {
     const BOND: &str = "bondabi0";
     const SLAVE: &str = "bondabis0";
+    const FIXED: &str = "bondabis1";
     const SIOCBONDENSLAVE: u64 = 0x8990;
     const SIOCBONDRELEASE: u64 = 0x8991;
     const SIOCBONDSLAVEINFOQUERY: u64 = 0x8993;
@@ -2075,6 +2085,7 @@ fn smoke_abi_packet_bond_ioctls() -> TestResult {
     let clean = || {
         let _ = narf_net::bonding::masters_store(0, b"-bondabi0");
         narf_net::iface::unregister(SLAVE);
+        narf_net::iface::unregister(FIXED);
     };
     clean();
     let result = with_setup(|| {
@@ -2101,6 +2112,12 @@ fn smoke_abi_packet_bond_ioctls() -> TestResult {
             request(SIOCBONDENSLAVE, BOND, SLAVE.as_bytes()) == Some(0)
                 && narf_net::bonding::bond_of_slave(SLAVE).as_deref() == Some(BOND),
             "SIOCBONDENSLAVE",
+        )?;
+        narf_net::iface::register(FIXED, [0x02, 0, 0, 0, 0xb1, 0x02], capture_send);
+        narf_net::iface::set_device_control(FIXED, alloc::sync::Arc::new(FixedAddress));
+        expect(
+            request(SIOCBONDENSLAVE, BOND, FIXED.as_bytes()) == Some(EADDRNOTAVAIL),
+            "a slave that refuses the bond's address: its driver's errno",
         )?;
         expect(
             request(SIOCBONDRELEASE, BOND, NIC.as_bytes()) == Some(EINVAL),

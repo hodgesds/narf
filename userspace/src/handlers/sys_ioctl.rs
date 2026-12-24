@@ -2948,8 +2948,10 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         Err(narf_filesystem::FsError::StreamSuspended) => ctx.set_return(errno_ret(86)),
         Err(narf_filesystem::FsError::NoSpace) => ctx.set_return(errno_ret(28)),
         Err(narf_filesystem::FsError::NoDeviceAddress) => ctx.set_return(errno_ret(6)),
-        // EMLINK and EOPNOTSUPP: a device ioctl (`bond_do_ioctl`).
+        // EMLINK, EADDRNOTAVAIL and EOPNOTSUPP: a device ioctl
+        // (`bond_do_ioctl`).
         Err(narf_filesystem::FsError::TooManyLinks) => ctx.set_return(errno_ret(31)),
+        Err(narf_filesystem::FsError::AddressNotAvailable) => ctx.set_return(errno_ret(99)),
         Err(narf_filesystem::FsError::OperationNotSupported) => {
             ctx.set_return(errno_ret(EOPNOTSUPP));
         }

@@ -2187,12 +2187,14 @@ fn bond_ioctl_error(errno: i32) -> FsError {
         1 => FsError::OperationNotPermitted,
         12 => FsError::OutOfMemory,
         13 => FsError::PermissionDenied,
+        14 => FsError::BadAddress,
         16 => FsError::Busy,
         17 => FsError::AlreadyExists,
         19 => FsError::NoDevice,
         31 => FsError::TooManyLinks,
         34 => FsError::OutOfRange,
         95 => FsError::OperationNotSupported,
+        99 => FsError::AddressNotAvailable,
         _ => FsError::InvalidData,
     }
 }

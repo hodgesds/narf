@@ -1091,6 +1091,10 @@ pub enum FsError {
     /// What the request would start is there already: a second device on one
     /// `/dev/uhid` file. Linux returns `-EALREADY`. Maps to `EALREADY`.
     AlreadyStarted,
+    /// An address the device cannot take: a slave that refuses the bond's
+    /// (`bond_enslave`). Linux returns `-EADDRNOTAVAIL`. Maps to
+    /// `EADDRNOTAVAIL`.
+    AddressNotAvailable,
 }
 
 impl FsError {
