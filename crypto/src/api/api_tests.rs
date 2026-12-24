@@ -152,6 +152,62 @@ fn smoke_crypto_api_hash_and_hmac() -> TestResult {
 }
 kernel_test_in!("crypto", smoke_crypto_api_hash_and_hmac);
 
+/// [`HashTfm::stream`] gives the digest of the whole message however the
+/// message is split, and a clone goes on on its own.
+fn smoke_crypto_api_hash_stream() -> TestResult {
+    /// Names and the key lengths to try, 0 for an unkeyed hash.
+    const HASHES: [(&str, &[usize]); 11] = [
+        ("md5", &[0]),
+        ("sha1", &[0]),
+        ("sha224", &[0]),
+        ("sha256", &[0]),
+        ("sha384", &[0]),
+        ("sha512", &[0]),
+        ("hmac(md5)", &[4, 64, 100]),
+        ("hmac(sha1)", &[4, 64, 100]),
+        ("hmac(sha256)", &[4, 64, 100]),
+        ("hmac(sha512)", &[4, 128, 200]),
+        ("cmac(aes)", &[16, 24, 32]),
+    ];
+    let message: Vec<u8> = (0..700u32).map(|i| (i * 7) as u8).collect();
+    for (name, keys) in HASHES {
+        for &key in keys {
+            let Ok(mut tfm) = alloc_hash(name) else {
+                return TestResult::Fail("a hash with a stream is not registered");
+            };
+            if key != 0 {
+                kt_assert!(matches!(tfm.stream(), Some(Err(CryptoError::NoKey))));
+                kt_assert_eq!(tfm.setkey(&message[..key]), Ok(()));
+            }
+            for len in [0usize, 1, 15, 16, 17, 64, 111, 112, 128, 700] {
+                for step in [1usize, 16, 63, 700] {
+                    let Some(Ok(mut stream)) = tfm.stream() else {
+                        return TestResult::Fail("no stream for a library hash");
+                    };
+                    let mut branch = None;
+                    for piece in message[..len].chunks(step) {
+                        if branch.is_none() {
+                            branch = Some(stream.clone());
+                        }
+                        stream.update(piece);
+                    }
+                    kt_assert_eq!(Some(stream.finish()), tfm.digest_sync(&message[..len]).ok());
+                    if let Some(mut branch) = branch {
+                        branch.update(b"other");
+                        kt_assert_eq!(Some(branch.finish()), tfm.digest_sync(b"other").ok());
+                    }
+                }
+            }
+        }
+    }
+    let Ok(sha3) = alloc_hash("sha3-256") else {
+        return TestResult::Fail("sha3-256 not found");
+    };
+    kt_assert!(sha3.stream().is_none());
+    TestResult::Pass
+}
+kernel_test_in!("crypto", smoke_crypto_api_hash_stream);
+
 fn smoke_crypto_api_skcipher() -> TestResult {
     let Ok(mut c) = alloc_skcipher("cbc(aes)") else {
         return TestResult::Fail("cbc(aes) not found");

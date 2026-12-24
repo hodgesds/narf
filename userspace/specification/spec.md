@@ -172,7 +172,10 @@ the bound socket takes `ALG_SET_KEY` (bounded by `net.core.optmem_max`,
 operation socket exists. `accept` returns an operation socket (`ECONNABORTED`
 when an address is requested); accepted before the key, it answers `ENOKEY`
 until the parent is keyed. Hash sockets stream with `MSG_MORE`, truncate a
-short `recv` with `MSG_TRUNC`, and clone partial state on `accept`. Cipher
+short `recv` with `MSG_TRUNC`, and clone partial state on `accept`. An open
+digest keeps the running state of the hash (`narf_crypto::api::HashStream`) and
+none of its input; a hash without one keeps its input, up to the queue limit
+of a cipher socket (`ENOMEM` past it). Cipher
 sockets take `ALG_SET_OP` / `ALG_SET_IV` / `ALG_SET_AEAD_ASSOCLEN` control
 messages, queue up to `max(sk_sndbuf & PAGE_MASK, PAGE_SIZE)` (a send past it
 is short; a full queue is `EAGAIN`/blocks), process whole chunks while
