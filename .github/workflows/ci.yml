@@ -801,6 +801,9 @@ jobs:
         with:
           components: rust-src llvm-tools-preview
 
+      - name: Add swap for the largest crates
+        uses: ./.github/actions/add-swap
+
       - name: Install host build deps
         run: |
           sudo apt-get update
@@ -1399,6 +1402,9 @@ jobs:
         with:
           components: rust-src llvm-tools-preview
 
+      - name: Add swap for the largest crates
+        uses: ./.github/actions/add-swap
+
       - name: Install host build deps
         # The kernel-test image pulls the verification crate, whose
         # build.rs compiles the musl-demo smokes.
@@ -1418,6 +1424,10 @@ jobs:
       # since the #4035 census.
       - name: Build kernel-test image (${{ matrix.arch }})
         run: |
+          # Memory use, to explain a runner that dies in this step.
+          while sleep 60 > /dev/null 2>&1; do free -m | awk '/^Mem/ {m = $7} /^Swap/ {s = $3}
+            END {print "memory: " m " MiB available, " s " MiB of swap used"}'; done &
+          trap 'kill "$!"' EXIT
           cargo narf build build --arch=${{ matrix.arch }} \
             --features cgroup-all,container,kernel-test,module-allow-unsigned,narf-modules/firmware-test
 
@@ -1941,6 +1951,9 @@ jobs:
         with:
           components: rust-src llvm-tools-preview
 
+      - name: Add swap for the largest crates
+        uses: ./.github/actions/add-swap
+
       - name: Install host build deps
         run: |
           sudo apt-get update
@@ -1986,6 +1999,9 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           components: rust-src llvm-tools-preview
+
+      - name: Add swap for the largest crates
+        uses: ./.github/actions/add-swap
 
       - name: Install host build deps
         run: |
@@ -2038,6 +2054,9 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           components: rust-src llvm-tools-preview
+
+      - name: Add swap for the largest crates
+        uses: ./.github/actions/add-swap
 
       - name: Install host build deps
         run: |
