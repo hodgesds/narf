@@ -121,9 +121,9 @@ pub use bar::{
 pub use device::{BusDevice, BusKind, DeviceId};
 pub use driver_match::{
     bound_count as bound_pci_devices, bound_devices as bound_pci_devices_snapshot,
-    call_module_wireless_event, detach as detach_pci_device, module_bar_map,
-    module_context_retired, module_device_live, module_dma_addr, module_dma_alloc, module_dma_free,
-    module_dma_read, module_dma_wait8, module_dma_write, module_irq_set_handler,
+    call_module_wireless_event, detach as detach_pci_device, failed_count as failed_pci_devices,
+    module_bar_map, module_context_retired, module_device_live, module_dma_addr, module_dma_alloc,
+    module_dma_free, module_dma_read, module_dma_wait8, module_dma_write, module_irq_set_handler,
     module_mmio_read32, module_mmio_wait32, module_mmio_write32, module_msix_claim,
     module_msix_enable, module_netif_link_state, module_netif_monitor_begin,
     module_netif_monitor_enable_tx, module_netif_monitor_end, module_netif_monitor_frame,

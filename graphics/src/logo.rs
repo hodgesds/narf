@@ -7,31 +7,26 @@
 //! The kernel carries no image decoder (deliberate: a PNG decoder in
 //! Ring 0 is attack surface for no benefit at boot). The artwork is
 //! decoded at authoring time by `graphics/tools/gen_boot_logo.py`
-//! from `graphics/assets/narf-sloth-grid.png` into raw RGB565
+//! from `graphics/assets/narf-sloth-lying.png` into raw RGB565
 //! little-endian pixel blobs, which this module `include_bytes!`s.
 //! Regenerate with the script; `--check` verifies the checked-in
 //! blobs match a fresh regeneration byte-for-byte.
 //!
-//! Two assets:
-//! * `BOOT_TILE` — the "lying" sloth, 80x45, with the `narf` wordmark
-//!   cut away and its ground transparent. One tile per online CPU,
-//!   Tux-style, tiled left-to-right across the top of the end-of-boot
-//!   panel (`splash::render`). `BootInfo::cpu_count` drives the count.
-//! * `SPLASH_CIRCLE` — the orange-circle quadrant, 256x256. Single
-//!   centered logo for the virtio-gpu early splash, where no CPU
-//!   count is in play yet.
+//! Two sizes of the same lying sloth, both on a transparent ground:
+//! * `BOOT_TILE` — 80x41. One tile per online CPU, Tux-style, tiled
+//!   left-to-right across the top of the end-of-boot panel
+//!   (`splash::render`). `BootInfo::cpu_count` drives the count.
+//! * `SPLASH_SLOTH` — 352x182. Single centered logo for the virtio-gpu
+//!   early splash, where no CPU count is in play yet.
 //!
 //! Transparency is a colour key, not alpha: pixels equal to
-//! `TRANSPARENT_KEY` are skipped by the blit, so the tile's sloth sits
-//! straight on the panel background the way the Linux penguins do.
-//! The key is applied at authoring time (the generator cuts the sloth
-//! out by flood fill from the edges, so its enclosed cream face is
-//! kept), and the circle, whose black ground is part of the art,
-//! carries no key pixels at all.
+//! `TRANSPARENT_KEY` are skipped by the blit, so the sloth sits
+//! straight on the background the way the Linux penguins do. The key
+//! is applied at authoring time, from the source art's own alpha.
 //!
 //! Cost: the blit is one pass of per-pixel volatile writes, the same
-//! shape as `Framebuffer::fill_row_unchecked` — once at boot, ~7 KiB
-//! per tile and 128 KiB for the circle, the same order as a dozen
+//! shape as `Framebuffer::fill_row_unchecked` — once at boot, ~6 KiB
+//! per tile and 125 KiB for the splash, the same order as a dozen
 //! console lines the boot already pays.
 
 use crate::{Framebuffer, Pixel32};
@@ -45,18 +40,18 @@ pub struct Logo {
     pub pixels: &'static [u8],
 }
 
-/// Per-CPU tile: the lying sloth, text-free, 80x45. 7,200 bytes.
+/// Per-CPU tile: the lying sloth, 80x41. 6,560 bytes.
 pub const BOOT_TILE: Logo = Logo {
     width: TILE_WIDTH,
     height: TILE_HEIGHT,
     pixels: include_bytes!("../assets/boot-tile.rgb565"),
 };
 
-/// Centered early-splash logo: the orange circle, 256x256. 131,072 bytes.
-pub const SPLASH_CIRCLE: Logo = Logo {
-    width: 256,
-    height: 256,
-    pixels: include_bytes!("../assets/splash-circle.rgb565"),
+/// Centered early-splash logo: the lying sloth, 352x182. 128,128 bytes.
+pub const SPLASH_SLOTH: Logo = Logo {
+    width: 352,
+    height: 182,
+    pixels: include_bytes!("../assets/splash-sloth.rgb565"),
 };
 
 /// Width of one CPU tile, in pixels. Tux-scale (the Linux penguin is
@@ -64,7 +59,7 @@ pub const SPLASH_CIRCLE: Logo = Logo {
 /// that a 1024-wide framebuffer fits 11 of them.
 pub const TILE_WIDTH: u32 = 80;
 /// Height of one CPU tile, in pixels: the lying sloth's aspect.
-pub const TILE_HEIGHT: u32 = 45;
+pub const TILE_HEIGHT: u32 = 41;
 /// RGB565 colour key for transparent pixels (magenta). The blit skips
 /// them. `gen_boot_logo.py` writes it and keeps every art pixel off it.
 pub const TRANSPARENT_KEY: u16 = 0xF81F;
