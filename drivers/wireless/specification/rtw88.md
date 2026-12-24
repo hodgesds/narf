@@ -1933,11 +1933,10 @@ remain physical/firmware acceptance work.
 Only the current bound, established HT/WMM peer can request a recipient
 agreement. An exact33-byte immediate-policy request carries the actual SSN,
 dialog, TID0..7, timeout and window; zero window means64, and the signed maximum
-may narrow it. This profile requires request A-MSDU bit1 and emits bound
-response bit1: native RX does not expose reliable aggregate-membership facts,
-so admitting a no-A-MSDU agreement would make a mandatory standalone original
-indistinguishable from an excluded in-A-MPDU original. Requests without that
-bit retain status37 and standalone3839 reception. No delayed/multi-TID BA,
+may narrow it. The request's A-MSDU bit is not an admission condition, as in
+mac80211 `__ieee80211_start_rx_ba_session`; the response always carries our own
+A-MSDU capability (`ieee80211_send_addba_resp`). A TID outside the signed mask
+retains status37 and standalone3839 reception. No delayed/multi-TID BA,
 TID8..15 session, fragmentation or firmware-deaggregated piece is admitted.
 
 Each TID has one bounded window and at most one pending proposal. Same-dialog
@@ -4176,7 +4175,7 @@ Remaining software ledger:
 | Fixed awake ch1 radio/DACK/IQK/OTP/qualified power | Implemented for the explicit version2 CCK/control-response profile; real signed measured envelope remains a deployment gate |
 | C21/C22 legacy12 DATA/WMM BE-TID0 | Separate N21L/N22L exact-chip identities/current signed measurements and host-policy gates; bound response rates/parameters, source EDCA/RA/RRSR, each chip's actual gain readbacks, native fixed legacy DATA, raw QoS/CCMP and Open/WPA2 DHCP/IP composition implemented. Base N21S/N22Cv2 alone retain CCK1; full AC/TID scheduling is the separate N2xQ program |
 | C21/C22 HT20/one stream/SGI20 | Distinct N21H/N22H static measured contracts/current source gates; source-native absolute/reference-difference MCS gains, typed original offer/request/response, actual RA/TXD/RXD, authenticated whole3839-byte A-MSDU, native ADDBA-decline/CCX and Open/WPA2 DHCP/IP. Real assets/physical acceptance remain external; wider PHY is the HT40/VHT80 continuations |
-| C21/C22 recipient RX BA | Distinct exact-H N21R/N22R contract; actual bound ADDBA success/CCX/idle, explicit SSN, TIDs0..7/window<=64 with A-MSDU permission, source RAW/PHY admission, opaque originals before CCMP/PN, BAR20/DELBA/hole/TU timers and key/publication epochs implemented. Real measured assets/automatic BA/over-air acceptance remain external |
+| C21/C22 recipient RX BA | Distinct exact-H N21R/N22R contract; actual bound ADDBA success/CCX/idle, explicit SSN, TIDs0..7/window<=64, source RAW/PHY admission, opaque originals before CCMP/PN, BAR20/DELBA/hole/TU timers and key/publication epochs implemented. Real measured assets/automatic BA/over-air acceptance remain external |
 | C21/C22 originator TX BA | Distinct exact-H or R-over-H N21T/N22T contract; bound on-air request/response/current SSN, genuine CCX/RX-idle/MAC-FIFO proof, four independent native DMA originals, source AGGEN/density/MAXAGG and per-MPDU status, current-SSN BAR20/DELBA/key drains implemented. Measured assets/real MAC aggregation and over-air behavior remain external |
 | C21/C22 RTS threshold | Separate N21X/N22X over exact current H/R/T; native24Mbps RTS descriptor/control program, actual response-rate admission, drained current-authority setting, CCX/immutable-DMA/FIFO completion and EAPOL exclusion implemented. Twelve native cases cover it; real measured X assets/RTS-CTS/physical acceptance remain external |
 | C21/C22 HT TX coding (LDPC/STBC) | N2xC continuation: base RX STBC1 (+C22 RX LDPC) advertisement, qualified TX LDPC (both) / TX STBC (C22) intersected with the peer, W5 bit7/bits9:8, RA_INFO bit26, revocation downgrade. Real N2xC measurement external |
