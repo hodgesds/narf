@@ -1487,14 +1487,15 @@ jobs:
 
       # One group, one verdict file for the aggregate. --split
       # boots once per include entry, each capped by
-      # XTASK_QEMU_GROUP_TIMEOUT_SECS (900s, unchanged: the
-      # btrfs group measures ~15 min guest on x86_64). The empty-
+      # XTASK_QEMU_GROUP_TIMEOUT_SECS. The x86_64 btrfs group needs
+      # about 22 min on these runners, more on a slow one; a hang
+      # ends at the 600s silence limit, well before this cap. The empty-
       # include core group boots once with only its exclude list.
       # --kernel-tests-only: phase 2 lives in the aggregate.
       - name: kernel-test group ${{ matrix.group.label }} (${{ matrix.arch }})
         env:
           XTASK_QEMU_TIMEOUT_SECS: "2400"
-          XTASK_QEMU_GROUP_TIMEOUT_SECS: "900"
+          XTASK_QEMU_GROUP_TIMEOUT_SECS: "1800"
           XTASK_BOOT_SMOKE_TIMEOUT_SECS: "1200"
           GROUP_LABEL: ${{ matrix.group.label }}
           GROUP_SUBSYSTEMS: ${{ matrix.group.subsystems }}
