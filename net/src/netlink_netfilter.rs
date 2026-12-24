@@ -509,8 +509,7 @@ fn answer_message(
         }
         NFNL_SUBSYS_CTNETLINK if message.kind == IPCTNL_MSG_CT_GET => {
             if message.flags & NLM_F_DUMP != 0 {
-                let of =
-                    |family| matches!(message.family, NFPROTO_UNSPEC) || message.family == family;
+                let of = |family| message.family == family || message.family == NFPROTO_UNSPEC;
                 let listed = Listed::Flows {
                     net_ns_id,
                     ipv4: of(NFPROTO_IPV4),
@@ -661,7 +660,8 @@ fn first_too_far(ruleset: &Ruleset, rest: &[u8], sender: &dyn Sender) -> usize {
 /// `nfnetlink_rcv_skb_batch` and `nfnetlink_rcv_batch`: the messages behind
 /// `begin` change a private copy of the ruleset, which replaces the ruleset at
 /// the batch's end. Without that end, or after any error, nothing is changed.
-/// The answers are errors and acknowledgements only.
+/// The answers are errors and acknowledgements only; what changed is told by
+/// way of [`Sender::notify`].
 fn run_batch(
     net_ns_id: u64,
     begin: &Request<'_>,

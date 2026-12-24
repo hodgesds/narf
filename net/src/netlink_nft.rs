@@ -1107,23 +1107,18 @@ impl Transaction {
     /// `nf_tables_cb`).
     pub fn change(&mut self, message: Message<'_>) -> Result<(), i32> {
         match message.kind {
-            NFT_MSG_NEWTABLE => self.new_table(message),
-            NFT_MSG_DELTABLE => self.del_table(message),
-            NFT_MSG_NEWCHAIN => self.new_chain(message),
-            NFT_MSG_DELCHAIN => self.del_chain(message),
-            NFT_MSG_NEWRULE => self.new_rule(message),
-            NFT_MSG_DELRULE => self.del_rule(message),
-            NFT_MSG_NEWSET => self.new_set(message),
-            NFT_MSG_DELSET => self.del_set(message),
-            NFT_MSG_NEWSETELEM => self.new_elements(message),
-            NFT_MSG_DELSETELEM => self.del_elements(message),
             // `NFT_MSG_DESTROY*`: what is not there needs no deleting. The
             // table, and the set of an element, have to be.
-            NFT_MSG_DESTROYTABLE => self.del_table(message),
-            NFT_MSG_DESTROYCHAIN => self.del_chain(message),
-            NFT_MSG_DESTROYRULE => self.del_rule(message),
-            NFT_MSG_DESTROYSET => self.del_set(message),
-            NFT_MSG_DESTROYSETELEM => self.del_elements(message),
+            NFT_MSG_NEWTABLE => self.new_table(message),
+            NFT_MSG_DELTABLE | NFT_MSG_DESTROYTABLE => self.del_table(message),
+            NFT_MSG_NEWCHAIN => self.new_chain(message),
+            NFT_MSG_DELCHAIN | NFT_MSG_DESTROYCHAIN => self.del_chain(message),
+            NFT_MSG_NEWRULE => self.new_rule(message),
+            NFT_MSG_DELRULE | NFT_MSG_DESTROYRULE => self.del_rule(message),
+            NFT_MSG_NEWSET => self.new_set(message),
+            NFT_MSG_DELSET | NFT_MSG_DESTROYSET => self.del_set(message),
+            NFT_MSG_NEWSETELEM => self.new_elements(message),
+            NFT_MSG_DELSETELEM | NFT_MSG_DESTROYSETELEM => self.del_elements(message),
             NFT_MSG_NEWOBJ
             | NFT_MSG_DELOBJ
             | NFT_MSG_DESTROYOBJ
