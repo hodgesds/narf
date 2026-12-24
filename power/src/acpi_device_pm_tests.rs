@@ -744,3 +744,140 @@ kernel_test_in!(
     "power/acpi",
     smoke_power_acpi_wake_notify_and_implicit_notify
 );
+
+/// [`Model`] whose `_OFF` does not end before it is told to.
+struct SlowOff {
+    model: Arc<Model>,
+    hold: core::sync::atomic::AtomicBool,
+}
+
+impl AcpiFirmware for SlowOff {
+    fn devices(&self) -> Vec<String> {
+        self.model.devices()
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.model.exists(path)
+    }
+    fn evaluate(&self, path: &str) -> Result<Option<Value>, ()> {
+        self.model.evaluate(path)
+    }
+    fn execute(&self, path: &str, args: &[Value]) -> Result<bool, ()> {
+        if path.ends_with("._OFF") {
+            while self.hold.load(Ordering::Acquire) && narf_scheduler::cooperative_yield() {}
+        }
+        self.model.execute(path, args)
+    }
+    fn power_resource(&self, path: &str) -> Option<(u8, u16)> {
+        self.model.power_resource(path)
+    }
+    fn setup_gpe_for_wake(&self, gpe: u32) -> bool {
+        self.model.setup_gpe_for_wake(gpe)
+    }
+    fn enable_gpe(&self, gpe: u32) -> bool {
+        self.model.enable_gpe(gpe)
+    }
+    fn disable_gpe(&self, gpe: u32) {
+        self.model.disable_gpe(gpe);
+    }
+    fn set_gpe_wake_mask(&self, gpe: u32, enable: bool) {
+        self.model.set_gpe_wake_mask(gpe, enable);
+    }
+    fn disable_all_gpes(&self) {
+        self.model.disable_all_gpes();
+    }
+}
+
+/// Two devices share a power resource. While one runs the `_OFF` of the last
+/// reference, the other wants it back: it waits, and its `_ON` comes last
+/// (`resource_lock`).
+fn smoke_power_acpi_shared_resource_on_waits_for_off() -> TestResult {
+    use core::sync::atomic::{AtomicBool, AtomicI32};
+
+    const A: &str = "\\_SB.DEVA";
+    const B: &str = "\\_SB.DEVB";
+    const RES: &str = "\\_SB.PR01";
+    const PENDING: i32 = i32::MIN;
+
+    if narf_lib::percpu::current_cpu() != 0
+        || narf_scheduler::current_task_id() != narf_scheduler::TaskId::NONE
+    {
+        return TestResult::Skip("must run on the boot CPU outside any task");
+    }
+    let model = Model::new(
+        &[
+            (A, Obj::Device),
+            ("\\_SB.DEVA._PR0", pkg(&[path(RES)])),
+            (B, Obj::Device),
+            ("\\_SB.DEVB._PR0", pkg(&[path(RES)])),
+            ("\\_SB.PR01._STA", int(1)),
+            ("\\_SB.PR01._ON", Obj::Method),
+            ("\\_SB.PR01._OFF", Obj::Method),
+        ],
+        &[(RES, 0, 0)],
+    );
+    let slow = Arc::new(SlowOff {
+        model: model.clone(),
+        hold: AtomicBool::new(true),
+    });
+    let pm = Arc::new(AcpiPm::new(slow.clone()));
+    let (Some(a), Some(b)) = (pm.device(A), pm.device(B)) else {
+        return TestResult::Fail("device lookup failed");
+    };
+    if pm.acpi_device_set_power(&b, ACPI_STATE_D3_HOT) != 0
+        || pm.resource(RES).map(|r| r.ref_count) != Some(1)
+    {
+        return TestResult::Fail("one of two references was not dropped");
+    }
+    let _ = model.taken();
+
+    let spawn = |dev: Arc<AcpiDevice>, state: u8| {
+        let result = Arc::new(AtomicI32::new(PENDING));
+        let (pm, out) = (pm.clone(), result.clone());
+        narf_scheduler::spawn_stackful(async move {
+            // The harness masks interrupts; a kernel task runs with them on.
+            // SAFETY: a task on its own stack holding no lock. The switch back
+            // to the harness restores the harness's own mask.
+            unsafe { narf_arch::enable_interrupts() };
+            out.store(pm.acpi_device_set_power(&dev, state), Ordering::Release);
+        });
+        result
+    };
+    let poll = |done: &dyn Fn() -> bool| {
+        for _ in 0..64 {
+            if done() {
+                break;
+            }
+            narf_scheduler::poll_one_round();
+        }
+        done()
+    };
+    let off = spawn(a.clone(), ACPI_STATE_D3_HOT);
+    let in_off = poll(&|| pm.resource(RES).map(|r| r.ref_count) == Some(0));
+    let on = spawn(b.clone(), ACPI_STATE_D0);
+    let early = poll(&|| on.load(Ordering::Acquire) != PENDING);
+    let early_calls = model.taken();
+    slow.hold.store(false, Ordering::Release);
+    let finished =
+        poll(&|| off.load(Ordering::Acquire) != PENDING && on.load(Ordering::Acquire) != PENDING);
+
+    if !in_off {
+        return TestResult::Fail("the last reference did not start _OFF");
+    }
+    if early || !early_calls.is_empty() {
+        return TestResult::Fail("a device was on while the _OFF of its power resource ran");
+    }
+    if !finished || off.load(Ordering::Acquire) != 0 || on.load(Ordering::Acquire) != 0 {
+        return TestResult::Fail("a power transition failed or did not end");
+    }
+    if model.taken() != [exec("\\_SB.PR01._OFF", &[]), exec("\\_SB.PR01._ON", &[])] {
+        return TestResult::Fail("_ON did not come after _OFF");
+    }
+    match pm.resource(RES) {
+        Some(r) if r.ref_count == 1 && r.state == RES_ON => TestResult::Pass,
+        _ => TestResult::Fail("the power resource of a device in D0 is not on"),
+    }
+}
+kernel_test_in!(
+    "power/acpi",
+    smoke_power_acpi_shared_resource_on_waits_for_off
+);
