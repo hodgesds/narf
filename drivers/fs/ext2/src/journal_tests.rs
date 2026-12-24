@@ -3040,3 +3040,84 @@ kernel_test_in!(
     "drivers/fs/ext2/journal",
     smoke_ext4_orphan_del_uses_the_current_next_orphan
 );
+
+/// A full volume with file "f" on it: its four extents fill the root, and
+/// the last maps blocks 8..48. A transaction takes one chunk of a block.
+#[allow(clippy::type_complexity)]
+fn full_volume_with_full_root() -> Option<(Arc<Ext2Volume<RamBlockDevice>>, Arc<dyn FileOps>)> {
+    const BS: u64 = FS_BS as u64;
+    let (_, volume) = journaled_volume(crate::superblock::incompat::EXTENTS)?;
+    let file = run(volume.root().create("f")).ok()?;
+    for at in [0, 2, 4] {
+        run(file.write(at * BS, &[1; FS_BS])).ok()?;
+    }
+    if run(file.write(8 * BS, &[0x53; 40 * FS_BS])) != Ok(40 * FS_BS) {
+        return None;
+    }
+    run(volume.root().syncfs()).ok()?;
+    fill_volume(&volume)?;
+    run(volume.root().syncfs()).ok()?;
+    volume.__test_set_transaction_limit(4);
+    Some((volume, file))
+}
+
+/// Freeing blocks needs none: on a full volume a file whose extent root is
+/// full can be cut in the middle of its last extent, in as many journal
+/// transactions as it takes (`ext4_ext_remove_space`, from the end
+/// backwards), and a hole that starts or ends with its extent can be
+/// punched. The bytes cut off do not come back. A truncate to the same size
+/// gives back what is allocated past it.
+fn smoke_ext4_shrink_on_a_full_volume() -> TestResult {
+    const BS: u64 = FS_BS as u64;
+    const KEEP_SIZE: u32 = 0x01;
+    const PUNCH_HOLE: u32 = 0x02;
+    for (what, from) in [
+        ("punching out the end of an extent needs no block", 40),
+        ("punching out the front of an extent needs no block", 8),
+    ] {
+        let Some((_, file)) = full_volume_with_full_root() else {
+            return TestResult::Fail("filling the volume failed");
+        };
+        let blocks = file.stat().blocks;
+        if run(file.fallocate(PUNCH_HOLE | KEEP_SIZE, from * BS, 8 * BS)) != Ok(())
+            || file.stat().blocks != blocks - 8 * 2
+        {
+            return TestResult::Fail(what);
+        }
+    }
+    let Some((volume, file)) = full_volume_with_full_root() else {
+        return TestResult::Fail("filling the volume failed");
+    };
+    let blocks = file.stat().blocks;
+    let tid = volume.journal_running_tid();
+    if run(file.truncate(20 * BS + 100)) != Ok(()) {
+        return TestResult::Fail("a shrink on a full volume must not need a block");
+    }
+    if volume.journal_running_tid() == tid {
+        return TestResult::Fail("the shrink was to take several transactions");
+    }
+    if file.stat().size != 20 * BS + 100 || file.stat().blocks != blocks - 27 * 2 {
+        return TestResult::Fail("the shrink did not free every block past the end");
+    }
+    if run(file.truncate(48 * BS)) != Ok(()) {
+        return TestResult::Fail("growing the file failed");
+    }
+    let mut got = vec![0xFFu8; 28 * FS_BS - 100];
+    if run(file.read(20 * BS + 100, &mut got)) != Ok(got.len()) || got.iter().any(|&b| b != 0) {
+        return TestResult::Fail("the bytes cut off came back");
+    }
+    if run(volume.root().syncfs()).is_err()
+        || run(file.fallocate(KEEP_SIZE, 48 * BS, 4 * BS)) != Ok(())
+    {
+        return TestResult::Fail("allocating past the end failed");
+    }
+    let blocks = file.stat().blocks;
+    if run(file.truncate(48 * BS)) != Ok(()) || file.stat().blocks != blocks - 4 * 2 {
+        return TestResult::Fail("a truncate to the same size kept the blocks past it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2/journal",
+    smoke_ext4_shrink_on_a_full_volume
+);

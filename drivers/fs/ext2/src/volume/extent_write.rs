@@ -1180,6 +1180,41 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         })
     }
 
+    /// The last extent that starts below logical `stop`: its first block and
+    /// the block after its last, which can lie past `stop`. `None` when there
+    /// is none. A leaf that holds no extent there although its key is below
+    /// `stop` counts as one block at that key, so a caller going backwards
+    /// passes it, and removes it if it is empty.
+    pub(super) async fn extent_before(
+        &self,
+        inode_no: u32,
+        inode: &Inode,
+        stop: u64,
+    ) -> Result<Option<(u64, u64)>, FsError> {
+        let Some(at) = stop.checked_sub(1) else {
+            return Ok(None);
+        };
+        // Nothing is mapped at or past 2^32.
+        let at = u32::try_from(at).unwrap_or(u32::MAX);
+        let path = self.extent_path(inode_no, inode, at).await?;
+        let leaf = &path.last().ok_or_else(corrupt)?.bytes;
+        let hdr = ExtentHeader::parse(leaf).ok_or_else(corrupt)?;
+        let entries = decode_leaves(leaf, &hdr)?;
+        if let Some(e) = entries.iter().rfind(|e| e.logical <= at) {
+            let head = u64::from(e.logical);
+            return Ok(Some((head, head + u64::from(e.len))));
+        }
+        let Some(above) = path.len().checked_sub(2).map(|k| &path[k].bytes) else {
+            return Ok(None);
+        };
+        let hdr = ExtentHeader::parse(above).ok_or_else(corrupt)?;
+        let slot = path[path.len() - 1].slot_in_parent;
+        let key = decode_indexes(above, &hdr)?.get(slot).map(|i| i.logical);
+        Ok(key
+            .filter(|&key| key <= at)
+            .map(|key| (u64::from(key), u64::from(key) + 1)))
+    }
+
     /// `ext4_ext_remove_space(inode, first, end - 1)`: free every block
     /// mapped at logical `first..end` (`end = u64::MAX` for "to the end of
     /// the file"). An extent wholly inside the range is freed, one crossing
