@@ -1716,13 +1716,14 @@ pub struct TaskSpec {
     comes first.
   - *Nothing waits on one cache while only CPUs of others are idle.* An idle CPU
     of another cache leaves a waiting thread that `can_migrate_llc` keeps where
-    it is only while another CPU of the thread's cache is idle and in its
-    affinity. It then wakes such a CPU for the thread. It does so for at most
-    10 ms, counted from the first time and not from when the thread began to
-    wait, since each of two busy threads that share a CPU is dispatched every
-    few milliseconds; for the 70 ms after that any CPU may take the thread. A
-    CPU that does not reschedule keeps nothing. Linux refuses as long as the
-    averages say so (`LBF_LLC_PINNED` keeps `nr_balance_failed` from growing).
+    it is only while another CPU of the thread's cache is idle, in its affinity
+    and, where CPUs are of unequal capacity, big enough for it. It then wakes
+    such a CPU for the thread. It does so for at most 10 ms, counted from the
+    first time and not from when the thread began to wait, since each of two
+    busy threads that share a CPU is dispatched every few milliseconds; for the
+    70 ms after that any CPU may take the thread. A CPU that does not reschedule
+    keeps nothing. Linux refuses as long as the averages say so
+    (`LBF_LLC_PINNED` keeps `nr_balance_failed` from growing).
   - On CPUs of unequal capacity a thread that fits its CPU neither goes to the
     preferred cache on a CPU that is too small for it, nor is it taken by one
     while its own cache has an idle CPU for it (`task_misfits_asym_cpu`, within

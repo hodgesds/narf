@@ -664,21 +664,31 @@ impl Pull {
     /// looks for work may otherwise take, stays with its cache. The caller holds
     /// the lock of the queue that `slot` is in.
     ///
-    /// Only while another CPU of that cache is idle and may run the task, and
-    /// not for long ([`may_hold`]): no task waits on one cache while only CPUs
-    /// of others are idle. Linux lets such a task wait until the averages of the
-    /// two caches have moved, since a refusal does not count as a failure there
-    /// (`LBF_LLC_PINNED`).
+    /// Only while another CPU of that cache is idle, big enough for the task and
+    /// allowed to run it, and not for long ([`may_hold`]): no task waits on one
+    /// cache while only CPUs of others are idle. Linux lets such a task wait until
+    /// the averages of the two caches have moved, since a refusal does not count
+    /// as a failure there (`LBF_LLC_PINNED`).
     pub(crate) fn refuses(&self, slot: &crate::TaskSlot) -> bool {
         !matches!(slot.spec.class, SchedClass::Realtime | SchedClass::Deadline)
             && self.verdict(slot) == Verdict::Forbid
-            && self.holds(slot.spec.affinity.allowed.mask(), &slot.awake.cache_held)
+            && self.holds(
+                slot.spec.affinity.allowed.mask(),
+                |cpus| self.big_enough(cpus, slot),
+                &slot.awake.cache_held,
+            )
     }
 
-    /// Whether a task that should stay with its cache may be kept there now: a
-    /// CPU of `allowed` could run it, and [`may_hold`] says so of `held`.
-    fn holds(&self, allowed: CpuMask, held: &AtomicU64) -> bool {
-        let there = self.idle_beside_src() & allowed;
+    /// Whether a task that should stay with its cache may be kept there now: an
+    /// idle CPU of `allowed` that is `big_enough` for it could run it, and
+    /// [`may_hold`] says so of `held`.
+    fn holds(
+        &self,
+        allowed: CpuMask,
+        big_enough: impl FnOnce(CpuMask) -> CpuMask,
+        held: &AtomicU64,
+    ) -> bool {
+        let there = big_enough(self.idle_beside_src() & allowed);
         if there.is_empty() || !may_hold(held, self.now) {
             return false;
         }
@@ -686,15 +696,24 @@ impl Pull {
         true
     }
 
-    fn verdict(&self, slot: &crate::TaskSlot) -> Verdict {
-        let time = slot.awake.cputime.as_deref();
-        if topology::current().asym_capacity() {
-            let util = time.map_or(0, TaskCputime::util_est);
-            let dst = CpuMask::single(self.dst);
-            if fitting(dst, self.src, util, &|cpu| capacity_of(cpu, self.now)).is_empty() {
-                return Verdict::Forbid;
-            }
+    /// Those of `cpus` to which `slot` may go for its cache ([`fitting`]).
+    fn big_enough(&self, cpus: CpuMask, slot: &crate::TaskSlot) -> CpuMask {
+        if !topology::current().asym_capacity() {
+            return cpus;
         }
+        let util = slot
+            .awake
+            .cputime
+            .as_deref()
+            .map_or(0, TaskCputime::util_est);
+        fitting(cpus, self.src, util, &|cpu| capacity_of(cpu, self.now))
+    }
+
+    fn verdict(&self, slot: &crate::TaskSlot) -> Verdict {
+        if self.big_enough(CpuMask::single(self.dst), slot).is_empty() {
+            return Verdict::Forbid;
+        }
+        let time = slot.awake.cputime.as_deref();
         let verdict = slot.awake.mm.with(|space| {
             let group = space.sched_cache_group()?;
             let topology = topology::current();

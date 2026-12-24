@@ -300,31 +300,42 @@ fn smoke_cache_aware_never_queues_beside_idle_cpus() -> TestResult {
         idle: Cell::new(Some(CpuMask::from_u64(idle))),
         left_to: Cell::new(CpuMask::EMPTY),
     };
+    let any = |cpus: CpuMask| cpus;
     let held = AtomicU64::new(0);
     let none_idle = pull(0, 0);
-    if none_idle.holds(CpuMask::FULL, &held) || !none_idle.left_to.get().is_empty() {
+    if none_idle.holds(CpuMask::FULL, any, &held) || !none_idle.left_to.get().is_empty() {
         return TestResult::Fail("a thread waits though its cache has no idle CPU");
     }
     let one_idle = pull(0, 0b1000);
-    if one_idle.holds(CpuMask::FULL.without(3), &held) {
+    if one_idle.holds(CpuMask::FULL.without(3), any, &held) {
         return TestResult::Fail("a thread waits for a CPU that it may not use");
     }
-    if !one_idle.holds(CpuMask::FULL, &held) || one_idle.left_to.get() != CpuMask::single(3) {
+    // CPU 3 is too small for it.
+    let capacity = |cpu: usize| -> u64 { [1024, 400][usize::from(cpu == 3)] };
+    let big_enough = |cpus: CpuMask| fitting(cpus, 1, 600, &capacity);
+    if one_idle.holds(CpuMask::FULL, big_enough, &held) || !one_idle.left_to.get().is_empty() {
+        return TestResult::Fail("a thread waits for a CPU that is too small for it");
+    }
+    if held.load(Ordering::Relaxed) != 0 {
+        return TestResult::Fail("a thread that did not wait used up its time");
+    }
+    if !one_idle.holds(CpuMask::FULL, any, &held) || one_idle.left_to.get() != CpuMask::single(3) {
         return TestResult::Fail("the thread was not left to the idle CPU of its cache");
     }
     one_idle.forget_refused();
     if !one_idle.left_to.get().is_empty() {
         return TestResult::Fail("a CPU is woken for a task that its CPU keeps");
     }
-    if !pull(9, 0b1000).holds(CpuMask::FULL, &held) {
+    if !pull(9, 0b1000).holds(CpuMask::FULL, any, &held) {
         return TestResult::Fail("the thread was given up too early");
     }
     for after_ms in [11, 40, 79] {
-        if pull(after_ms, 0b1000).holds(CpuMask::FULL, &held) {
+        if pull(after_ms, 0b1000).holds(CpuMask::FULL, any, &held) {
             return TestResult::Fail("the thread is held for ever");
         }
     }
-    if !pull(81, 0b1000).holds(CpuMask::FULL, &held) || pull(92, 0b1000).holds(CpuMask::FULL, &held)
+    if !pull(81, 0b1000).holds(CpuMask::FULL, any, &held)
+        || pull(92, 0b1000).holds(CpuMask::FULL, any, &held)
     {
         return TestResult::Fail("the thread is not held again later");
     }
