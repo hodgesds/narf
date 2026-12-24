@@ -293,6 +293,7 @@ mod abi_umount_sync_tests;
 mod abi_unix_stream_tests;
 mod abi_user_limits_tests;
 mod abi_vconsole_tests;
+mod abi_xattr_store_tests;
 mod exec_load_tests;
 mod hotpath_bench;
 mod mount_e2e_tests;

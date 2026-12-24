@@ -1008,3 +1008,52 @@ fn smoke_overlay_removed_dir_takes_nothing() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem", smoke_overlay_removed_dir_takes_nothing);
+
+/// The extended attributes of a merged directory are those of the directory
+/// that is uppermost, and are changed in the upper layer alone. The overlay's
+/// own are neither shown nor taken.
+fn smoke_overlay_dir_xattrs_are_in_its_layers() -> TestResult {
+    let (lower, upper) = (layer("ovr-lower"), layer("ovr-upper"));
+    seed(&lower, &["low/", "both/"]);
+    seed(&upper, &["both/"]);
+    let get =
+        |root: &Arc<dyn DirOps>, path: &str, name: &str| now(dir_at(root, path)?.get_xattr(name));
+    let set = |root: &Arc<dyn DirOps>, path: &str, name: &str, value: &[u8]| {
+        now(dir_at(root, path)?.set_xattr(name, value, 0))
+    };
+    let root = overlay(&upper, core::slice::from_ref(&lower), "");
+    check!(
+        set(&lower, "low", "user.k", b"low").is_ok()
+            && set(&upper, "both", "trusted.overlay.k", b"own").is_ok(),
+        "the layers take no attributes"
+    );
+    check!(
+        get(&root, "low", "user.k").as_deref() == Ok(b"low".as_slice()),
+        "a lower directory does not show its attribute"
+    );
+    check!(
+        set(&root, "both", "user.k", b"new").is_ok()
+            && set(&root, "low", "user.other", b"new").is_ok(),
+        "a merged directory takes no attribute"
+    );
+    check!(
+        get(&root, "both", "user.k").as_deref() == Ok(b"new".as_slice())
+            && get(&upper, "both", "user.k").as_deref() == Ok(b"new".as_slice())
+            && get(&upper, "low", "user.other").as_deref() == Ok(b"new".as_slice())
+            && get(&lower, "low", "user.other").is_err(),
+        "the attribute did not go to the upper layer"
+    );
+    let both = dir_at(&root, "both").expect("merged directory");
+    check!(
+        now(both.list_xattr()).as_deref() == Ok(b"user.k\0".as_slice())
+            && now(both.get_xattr("trusted.overlay.k")) == Err(FsError::Unsupported)
+            && now(both.set_xattr("trusted.overlay.k", b"", 0)) == Err(FsError::Unsupported),
+        "the overlay's own attributes are not its own"
+    );
+    check!(
+        now(both.remove_xattr("user.k")).is_ok() && get(&upper, "both", "user.k").is_err(),
+        "a removed attribute is still in the upper layer"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_overlay_dir_xattrs_are_in_its_layers);

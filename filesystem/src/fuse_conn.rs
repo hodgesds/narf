@@ -1386,6 +1386,71 @@ impl FuseConnection {
             .await
     }
 
+    /// `fuse_setxattr`, of a file or a directory as those below.
+    async fn set_xattr(
+        self: &Arc<Self>,
+        nodeid: u64,
+        name: &str,
+        value: &[u8],
+        flags: u32,
+    ) -> Result<(), FsError> {
+        let mut body = pod_as_bytes(&FuseSetxattrIn {
+            size: value.len() as u32,
+            flags,
+            ..Default::default()
+        });
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(value);
+        self.request(FuseOpcode::Setxattr, nodeid, body)
+            .await
+            .map(|_| ())
+    }
+
+    /// `fuse_getxattr`: the size first, then as much.
+    async fn get_xattr(self: &Arc<Self>, nodeid: u64, name: &str) -> Result<Vec<u8>, FsError> {
+        self.sized_xattr_request(FuseOpcode::Getxattr, nodeid, Some(name))
+            .await
+    }
+
+    /// `fuse_listxattr`.
+    async fn list_xattr(self: &Arc<Self>, nodeid: u64) -> Result<Vec<u8>, FsError> {
+        self.sized_xattr_request(FuseOpcode::Listxattr, nodeid, None)
+            .await
+    }
+
+    async fn sized_xattr_request(
+        self: &Arc<Self>,
+        opcode: FuseOpcode,
+        nodeid: u64,
+        name: Option<&str>,
+    ) -> Result<Vec<u8>, FsError> {
+        let body = |size: u32| {
+            let mut body = pod_as_bytes(&FuseGetxattrIn { size, padding: 0 });
+            if let Some(name) = name {
+                body.extend_from_slice(name.as_bytes());
+                body.push(0);
+            }
+            body
+        };
+        let reply = self.request(opcode, nodeid, body(0)).await?;
+        let out: FuseGetxattrOut = pod_from_bytes(&reply).ok_or(FsError::InvalidData)?;
+        // A request with size 0 asks for the size again.
+        if out.size == 0 {
+            return Ok(Vec::new());
+        }
+        self.request(opcode, nodeid, body(out.size)).await
+    }
+
+    /// `fuse_removexattr`.
+    async fn remove_xattr(self: &Arc<Self>, nodeid: u64, name: &str) -> Result<(), FsError> {
+        let mut body = name.as_bytes().to_vec();
+        body.push(0);
+        self.request(FuseOpcode::Removexattr, nodeid, body)
+            .await
+            .map(|_| ())
+    }
+
     /// `fuse_sync_fs`. A `/dev/fuse` mount sends nothing (`fc->sync_fs` is not
     /// set for it): whoever serves it must not hold sync(2) up with this.
     pub(crate) async fn request_syncfs(self: &Arc<Self>) -> Result<(), FsError> {
@@ -2171,75 +2236,19 @@ impl FileOps for FuseFile {
     }
 
     fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], flags: u32) -> FsFuture<'a, ()> {
-        Box::pin(async move {
-            let mut body = pod_as_bytes(&FuseSetxattrIn {
-                size: value.len() as u32,
-                flags,
-                ..Default::default()
-            });
-            body.extend_from_slice(name.as_bytes());
-            body.push(0);
-            body.extend_from_slice(value);
-            self.conn
-                .request(FuseOpcode::Setxattr, self.attr.nodeid, body)
-                .await
-                .map(|_| ())
-        })
+        Box::pin(self.conn.set_xattr(self.attr.nodeid, name, value, flags))
     }
 
     fn get_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, Vec<u8>> {
-        Box::pin(async move {
-            let probe = pod_as_bytes(&FuseGetxattrIn::default());
-            let mut probe = probe;
-            probe.extend_from_slice(name.as_bytes());
-            probe.push(0);
-            let size_reply = self
-                .conn
-                .request(FuseOpcode::Getxattr, self.attr.nodeid, probe)
-                .await?;
-            let size: FuseGetxattrOut = pod_from_bytes(&size_reply).ok_or(FsError::InvalidData)?;
-            let mut body = pod_as_bytes(&FuseGetxattrIn {
-                size: size.size,
-                padding: 0,
-            });
-            body.extend_from_slice(name.as_bytes());
-            body.push(0);
-            self.conn
-                .request(FuseOpcode::Getxattr, self.attr.nodeid, body)
-                .await
-        })
+        Box::pin(self.conn.get_xattr(self.attr.nodeid, name))
     }
 
     fn list_xattr<'a>(&'a self) -> FsFuture<'a, Vec<u8>> {
-        Box::pin(async move {
-            let probe = pod_as_bytes(&FuseGetxattrIn::default());
-            let size_reply = self
-                .conn
-                .request(FuseOpcode::Listxattr, self.attr.nodeid, probe)
-                .await?;
-            let size: FuseGetxattrOut = pod_from_bytes(&size_reply).ok_or(FsError::InvalidData)?;
-            self.conn
-                .request(
-                    FuseOpcode::Listxattr,
-                    self.attr.nodeid,
-                    pod_as_bytes(&FuseGetxattrIn {
-                        size: size.size,
-                        padding: 0,
-                    }),
-                )
-                .await
-        })
+        Box::pin(self.conn.list_xattr(self.attr.nodeid))
     }
 
     fn remove_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        Box::pin(async move {
-            let mut body = name.as_bytes().to_vec();
-            body.push(0);
-            self.conn
-                .request(FuseOpcode::Removexattr, self.attr.nodeid, body)
-                .await
-                .map(|_| ())
-        })
+        Box::pin(self.conn.remove_xattr(self.attr.nodeid, name))
     }
 
     fn access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
@@ -3021,6 +3030,22 @@ impl DirOps for FuseDir {
 
     fn dir_access<'a>(&'a self, mask: u32, real_ids: bool) -> FsFuture<'a, ()> {
         Box::pin(async move { self.conn.request_access(self.nodeid, mask, real_ids).await })
+    }
+
+    fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], flags: u32) -> FsFuture<'a, ()> {
+        Box::pin(self.conn.set_xattr(self.nodeid, name, value, flags))
+    }
+
+    fn get_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, Vec<u8>> {
+        Box::pin(self.conn.get_xattr(self.nodeid, name))
+    }
+
+    fn list_xattr<'a>(&'a self) -> FsFuture<'a, Vec<u8>> {
+        Box::pin(self.conn.list_xattr(self.nodeid))
+    }
+
+    fn remove_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
+        Box::pin(self.conn.remove_xattr(self.nodeid, name))
     }
 
     /// As for a file: no FUSE_POSIX_ACL.

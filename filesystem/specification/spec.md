@@ -1847,6 +1847,9 @@ by descendants. Kernel-side content changes cross the filesystem/userspace
 dependency boundary through `set_modify_notifier(fn(&str))`; the boot-installed
 notifier queues the event for watches on the absolute `cgroup.events` path.
 The callback runs after the filesystem notifier lock is released.
+A cgroup's directory and files keep `trusted.*`, `security.*` and `user.*`
+extended attributes in memory until the cgroup is removed, `user.*` ones within
+the limits of `simple_xattr`.
 
 `cgroup.subtree_control` validates a write atomically, applies repeated
 controller operations in input order (the last operation wins), enforces the
@@ -3748,10 +3751,20 @@ directory inode into `fuse_rename_in.newdir` / the `FUSE_LINK` request
 node and uses `FUSE_RENAME2` when Linux `RENAME_*` flags are present.
 Operations spanning distinct connections or mounts report `EXDEV`.
 
-`FileOps` exposes set/get/list/remove extended-attribute operations.
-FUSE uses the Linux two-request size-probe convention for GETXATTR and
-LISTXATTR and preserves XATTR_CREATE/XATTR_REPLACE flags. Filesystems
-without native xattrs retain the userspace side-table fallback.
+`FileOps` and `DirOps` expose set/get/list/remove extended-attribute
+operations. FUSE uses the Linux two-request size-probe convention for GETXATTR and
+LISTXATTR, for files and directories, and preserves XATTR_CREATE/XATTR_REPLACE
+flags. On a filesystem that answers `Unsupported`, as 9P does, setting one is
+`EOPNOTSUPP`. LINUX-GAP: sysfs and devtmpfs answer that and still take
+`trusted.*` and `security.*`, which the syscall layer keeps by path. It also
+leaves `trusted.*` out of a list for a caller without CAP_SYS_ADMIN, on every
+filesystem.
+`simple_xattr` holds what Linux allows one inode where nothing else limits it:
+`MAX_USER_XATTRS` (128) `user.*` attributes with `MAX_USER_XATTR_BYTES` (128 KiB)
+of values, one more being `NoSpace` (`simple_xattr_set_limited`). They apply to
+cgroupfs and to memfds. LINUX-GAP: Linux charges those of a memfd to the memory
+cgroup instead, which counts no kernel memory here. A
+mounted tmpfs charges attributes to its `nr_inodes=`.
 
 `FileOps::access` carries Linux R_OK/W_OK/X_OK bits to filesystems that
 perform daemon-side authorization. FUSE translates it to `FUSE_ACCESS`;
@@ -4562,6 +4575,10 @@ refuse. With a mounter:
   `security.*` refuses the copy (EPERM) unless the mounter has the host's
   CAP_SYS_ADMIN;
 - `DirOps::can_own` says whether both ids have a mapping there.
+
+A merged directory shows the xattrs of the uppermost directory it is made of,
+and a change to them is made in the upper layer as the mounter, after copying
+the directory up. LINUX-GAP: its POSIX ACLs are neither shown nor taken.
 
 The overlay's own xattrs (`trusted.overlay.*`, or `user.overlay.*` with
 `userxattr`) are never copied. A name that turns up in the upper layer without

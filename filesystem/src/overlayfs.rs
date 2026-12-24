@@ -25,8 +25,8 @@ use crate::overlay_access::{LayerAccess, OverlayMounter, XATTR_NAME_CAPS};
 use crate::overlay_redirect::{parse_redirect, Redirect, REDIRECT_MAX};
 pub use crate::overlay_redirect::{OverlayOpts, OverlayRequest, RedirectMode};
 use crate::{
-    DirEntry, DirOps, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance, FsIoctlReply,
-    FsMappingRange, FsStatx, InodeAttrs, InodeKey, Stat, FS_PRIVILEGED_FL,
+    AclType, DirEntry, DirOps, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance,
+    FsIoctlReply, FsMappingRange, FsStatx, InodeAttrs, InodeKey, Stat, FS_PRIVILEGED_FL,
 };
 
 /// Prefix used by NARF's backing-store whiteout representation.
@@ -1088,6 +1088,31 @@ impl fmt::Debug for OverlayDir {
 impl OverlayDir {
     fn upper_dir(&self) -> Option<Arc<dyn DirOps>> {
         self.upper.get()
+    }
+
+    /// The directory whose attributes the merged one has.
+    fn top_dir(&self) -> Option<Arc<dyn DirOps>> {
+        self.upper_dir()
+            .or_else(|| self.lowers.first().map(|lower| Arc::clone(&lower.dir)))
+    }
+
+    /// Whether the xattr `name` of the real directory is one of this directory
+    /// too. The overlay's own are not (`ovl_own_xattr_get`). LINUX-GAP: nor are
+    /// POSIX ACLs.
+    fn shows_xattr(&self, name: &str) -> bool {
+        !name.starts_with(self.mount.private_xattrs()) && AclType::from_xattr_name(name).is_none()
+    }
+
+    /// The upper directory, to change its xattr `name` as the mounter
+    /// (`ovl_xattr_set`). LINUX-GAP: the xattrs that a lower directory has are
+    /// not copied up with it.
+    async fn upper_for_xattr(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+        if !self.shows_xattr(name) {
+            return Err(FsError::Unsupported);
+        }
+        let upper = self.upper.ensure().await?;
+        self.mount.access.modify(upper.as_ref()).await?;
+        Ok(upper)
     }
 
     /// The upper directory, to make or remove names in, for a caller that
@@ -2251,6 +2276,48 @@ impl DirOps for OverlayDir {
             let upper = self.upper.ensure().await?;
             self.mount.access.chown(upper.dir_owners(), (uid, gid))?;
             upper.set_dir_owners_async(uid, gid).await
+        })
+    }
+
+    fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], flags: u32) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let upper = self.upper_for_xattr(name).await?;
+            let owners = upper.dir_owners();
+            let value = self.mount.access.xattr(name, value.to_vec(), owners)?;
+            let value = value.ok_or(FsError::OperationNotPermitted)?;
+            upper.set_xattr(name, &value, flags).await
+        })
+    }
+
+    fn get_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            if !self.shows_xattr(name) {
+                return Err(FsError::Unsupported);
+            }
+            let dir = self.top_dir().ok_or(FsError::NotFound)?;
+            dir.get_xattr(name).await
+        })
+    }
+
+    fn list_xattr<'a>(&'a self) -> FsFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            let dir = self.top_dir().ok_or(FsError::NotFound)?;
+            let names = dir.list_xattr().await?;
+            let mut shown = Vec::with_capacity(names.len());
+            for name in names.split_inclusive(|byte| *byte == 0) {
+                let text = core::str::from_utf8(name).unwrap_or_default();
+                if self.shows_xattr(text.trim_end_matches('\0')) {
+                    shown.extend_from_slice(name);
+                }
+            }
+            Ok(shown)
+        })
+    }
+
+    fn remove_xattr<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let upper = self.upper_for_xattr(name).await?;
+            upper.remove_xattr(name).await
         })
     }
 

@@ -141,6 +141,7 @@ pub mod rw_refusal;
 pub mod scsi_generic;
 pub mod scsi_ioctl;
 pub mod securityfs;
+pub mod simple_xattr;
 pub mod super_active;
 pub mod super_magic;
 pub mod super_owner;
@@ -4051,9 +4052,9 @@ pub trait DirOps: Send + Sync {
     // could not express that, because path resolution hands back a
     // `DirOps` for a directory and there is no `FileOps` to ask.
     //
-    // Default `Unsupported`, which the syscall layer reads as "this
-    // filesystem has no xattr store" and answers from its generic
-    // side-table — the behaviour every directory had before.
+    // Default `Unsupported`: this filesystem has no xattr store. Setting one
+    // is then -EOPNOTSUPP, but on sysfs and devtmpfs, for which the syscall
+    // layer keeps what a privileged caller sets.
 
     fn set_xattr<'a>(&'a self, _name: &'a str, _value: &'a [u8], _flags: u32) -> FsFuture<'a, ()> {
         Box::pin(async { Err(FsError::Unsupported) })
