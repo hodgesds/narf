@@ -477,18 +477,40 @@ async fn spawn_burst() {
     }
 }
 
-/// Tasks that another CPU spawns while this one releases are either free from
-/// the start or found by the release: none stays held, none is lost.
+/// Where another CPU runs, a released task needs no turn on the boot CPU. Tasks
+/// that another CPU spawns while this one releases are either free from the
+/// start or found by the release: none stays held, none is lost.
 fn smoke_spawn_during_the_release_is_not_lost() -> TestResult {
     const LONG: u64 = 2_000_000_000;
     let me = narf_lib::percpu::current_cpu();
     if me != 0 {
         return TestResult::Skip("runs on the boot CPU");
     }
-    crate::__reset_queues_for_test();
-    for count in [&SPAWNED, &FINISHED, &STILL_HELD] {
-        count.store(0, Ordering::Release);
+    let clear = || {
+        crate::__reset_queues_for_test();
+        for count in [&SPAWNED, &FINISHED, &STILL_HELD] {
+            count.store(0, Ordering::Release);
+        }
+    };
+    clear();
+    let left = crate::__wait_off_this_cpu_for_test(
+        || {
+            crate::__hold_boot_tasks_for_test();
+            crate::spawn(note_hold());
+            crate::release_boot_tasks();
+        },
+        || FINISHED.load(Ordering::Acquire) != 0,
+        LONG,
+    );
+    if !left {
+        crate::__reset_queues_for_test();
+        return TestResult::Fail("a released task waited for the boot CPU");
     }
+    if STILL_HELD.load(Ordering::Acquire) != 0 {
+        crate::__reset_queues_for_test();
+        return TestResult::Fail("a released task ran with the CPUs of a held one");
+    }
+    clear();
     // This CPU polls nothing before the release, so a task that is held then
     // has not run yet.
     let _ = crate::__wait_off_this_cpu_for_test(
