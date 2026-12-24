@@ -157,6 +157,7 @@ pub mod writeback;
 mod cgroupfs_tests;
 mod debugfs_tests;
 mod devfs_block_tests;
+mod devfs_kvm_tests;
 mod devfs_pty_tests;
 mod devfs_uhid_tests;
 mod devfs_vhost_tests;

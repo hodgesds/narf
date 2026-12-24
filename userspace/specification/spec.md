@@ -2962,6 +2962,12 @@ checked is the one whose socket is looked for. A send without an address looks
 nothing up: it reaches the connected peer alone, by a pathname or an abstract
 name, and is `ECONNREFUSED` once that is gone. A core file is not written to a
 read-only mount.
+The handle of a file on cgroupfs is its 64-bit id with the type `FILEID_KERNFS`
+and nothing else, however large the buffer is (`kernfs_encode_fh`); a buffer
+under 8 bytes is `EOVERFLOW` with the size and the mount id written, and one over
+`MAX_HANDLE_SZ` is `EINVAL`. `open_by_handle_at` on a directory of a cgroupfs
+mount opens the cgroup with that id, `ESTALE` once it is removed. LINUX-GAP: not
+the files in it.
 `open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
 namespace, except for a namespace handle, which has nsfs's own rule. A file
 handle carries a path that is not confined to `mount_fd`'s mount, so Linux's
@@ -3249,10 +3255,30 @@ new event's records to the ring of the event `group_fd` names, as
 event's group; `group_fd` must still be a perf event (`EBADF`).
 `PERF_FLAG_PID_CGROUP` with `pid` or `cpu` -1 is `EINVAL` among the attr
 checks. Otherwise `perf_cgroup_connect` takes `pid` as the descriptor of a
-cgroup directory (`EBADF` if it is none), and `PERF_SAMPLE_CGROUP` samples the
-id of the task's cgroup. A kernel built without the `cgroup` feature answers
-as Linux without `CONFIG_CGROUP_PERF`: both are `EINVAL`. A member must
-inherit as its leader does (`EINVAL`).
+cgroup directory (`EBADF` if it is none, `ENOENT` once the cgroup is removed),
+and `PERF_SAMPLE_CGROUP` samples the id of the task's cgroup. A kernel built
+without the `cgroup` feature answers as Linux without `CONFIG_CGROUP_PERF`: both
+are `EINVAL`. A member that names a cgroup must name its leader's (`EINVAL`);
+one that is an event of the CPU joins the group of a cgroup event and counts
+with it, though its `time_enabled` is that of the CPU and goes on while no task of
+the cgroup runs (`perf_event_time`). A member must inherit as its leader does
+(`EINVAL`).
+
+An event of the root cgroup is an event of its CPU: every task and the idle task
+are in the root. An event of another cgroup is on while a task of that cgroup or
+of one below it runs on the event's CPU. The task-switch hook switches it, and
+so does the CPU's mux timer, at once, when a running task is moved to another
+cgroup (`perf_cgroup_attach`) and when the event is enabled from another CPU.
+
+The overflow handler takes no lock for the cgroup id. Each task holds a copy of
+the id of its cgroup (`Task::cgroup_id`), which every move of the task renews,
+and the handler reads that of the task its CPU executes. For a kernel task, or
+between two tasks, it leaves the id open and the drain looks it up; a kernel
+task is in the root. `attr.cgroup` asks for a `PERF_RECORD_CGROUP` with the id
+and the path of each cgroup as it is made (`perf_event_cgroup`), on the events of
+the CPU that makes it and on those of the task. `name_to_handle_at` on a cgroup
+directory gives the same id in an 8-byte handle, by which perf finds the cgroups
+that exist already.
 
 Errors come in Linux's order. First what `perf_copy_attr` and the syscall
 check on the attr alone (size, reserved words, `sample_type` past
@@ -3292,18 +3318,22 @@ same scheduled time. Hardware `exclude_kernel` and
 `exclude_user` selectors program x86 USR/OS or aarch64 PMCCFILTR/PMEVTYPER
 P/U exclusions on allocation and preserve them across overflow rearming.
 Software CPU/task-clock sampling uses pinned hard hrtimers independently of
-PMU overflow support. Frequency requests convert once to nanoseconds
-(`1_000_000_000 / Hz`, with Linux's 10 microsecond minimum timer interval).
+PMU overflow support. Frequency requests convert once, at open, to a period in
+nanoseconds (`1_000_000_000 / Hz`, `perf_swevent_init_hrtimer`). The timer goes
+on by that period or 10 microseconds, whichever is longer, while
+`PERF_SAMPLE_PERIOD` reports the period of the open as it was given. A start
+runs the timer for what was left of the interval at the last stop, or 10
+microseconds when the timer was late then (`perf_swevent_start_hrtimer`).
 Task timers stop off-CPU and retain each task's remaining interval across
 migration; inherited descendants have independent intervals. Per-CPU timers
 remain attached to the requested CPU. Timer callbacks capture the interrupted
 IP, privilege, CPU, registers and bounded resident user stack into the existing
 deferred sample queue; callbacks without an interrupted context never invent
-one. Privilege exclusions filter samples, while clock counts retain the
+one. Privilege exclusions and `exclude_idle` filter samples, while clock counts retain the
 scheduled-time semantics above. Disable and final close cancel timers before
-their stable storage is freed. `PERF_EVENT_IOC_PERIOD` updates a disabled
-software sampler (interpreting the value as Hz for frequency-mode events);
-updating a live sampler returns an error.
+their stable storage is freed. `PERF_EVENT_IOC_PERIOD` on a clock takes
+nanoseconds, also when the event was opened with a frequency, and works on a
+running one: its timer starts a whole interval of the new period at once.
 Pinned task groups are scheduled atomically before flexible groups and are
 never multiplexed; failure to place the complete group enters Linux's
 observable error state, for which `read(2)` returns EOF. Only a group leader
@@ -3461,9 +3491,17 @@ distance between the counter user space reads and the kernel's
 On x86_64, sampled hardware events arm the owned GP counter for
 interrupt-on-overflow and route LVT-PC through the normal IRQ dispatcher. The
 hard-IRQ handler acknowledges/reloads the counter and captures task, IP, time,
-the native user register snapshot, up to 8 KiB of resident user
-stack, counter identity, and the overflow's exact period into a bounded
-64-entry per-CPU ring without allocation or user faults. A dedicated task is
+the interrupted registers, the call chain, the block of user stack that a
+`STACK_USER` event asks for, counter identity, and the overflow's exact period
+into a bounded 64-entry per-CPU ring without allocation or user faults
+(`perf_callchain.rs`). A slot holds chains of up to 127 kernel and 127 user
+frames itself; longer ones and stack copies take a buffer (8 to 64 KiB, 512 KiB
+of each size per CPU, allocated by the first event that can need the size and
+kept). A sample for which no buffer is free is lost and counted. All of it is
+captured before the counters go on, where the PMU has a global control. The locks
+involved, those of the running address space, are only tried, in the clock and
+PMI interrupts as in an NMI: when one is held, the user chain is the interrupted
+address alone and the stack copy is empty. A dedicated task is
 woken through an IRQ-safe readiness cell; timer and PMI callbacks do not call
 the allocating global I/O-waiter wake hook. Tracepoint producers, including
 loss-only publications, wake the same task. A release/acquire CPU mask limits
@@ -3473,12 +3511,20 @@ references under the registry lock, then releases it before record encoding,
 readiness callbacks, refresh expiry or reference destruction. It emits
 `PERF_RECORD_SAMPLE`/`LOST`, advances `data_head` with release ordering, and wakes
 poll/epoll readers.
-If that IRQ ring is full, loss is aggregated by the event ID active on each
-overflowed physical counter, so later counter reuse cannot transfer loss to a
-different event.
-Task-scoped samples are admitted by task/inheritance ownership; system-wide
-samples are admitted by the pending slot's source CPU matching the event's
-owning CPU, without requiring a synthetic target task.
+If that IRQ ring is full, or no buffer is free, loss is aggregated by the event
+ID active on each overflowed physical counter, so later counter reuse cannot
+transfer loss to a different event; 256 events, and as many tracepoints, can lose records on one
+CPU between two drains and have each loss counted. Staged samples are written
+oldest first, to the event that took them even if it was disabled or its task
+has exited since: `PERF_EVENT_IOC_DISABLE`, `PERF_EVENT_IOC_REFRESH`, an enable
+of an event that is on, and the close of an event's descriptor have them in the
+ring before they return. An exiting thread's events leave its CPU first, then
+what they took goes to the ring, and only then its `PERF_RECORD_EXIT` and its
+events' `POLLHUP` (`perf_event_exit_task_context`).
+A tracepoint record names no event. It is for each event of that tracepoint that
+was enabled when the record was made: a task's event if it tracks the task, a
+system-wide one if the record was made on its CPU, and a cgroup event if, on its
+CPU, the task was in its cgroup then or is in one below it.
 On x86_64, remote counter allocation/control uses fixed IPIs in both x2APIC
 and permanently mapped xAPIC mode; xAPIC alone is not a reason to reject a
 system-wide hardware event.
@@ -3535,9 +3581,10 @@ that was itself sent elsewhere passes its ring on. The redirect lasts while
 that ring stays attached to the event it belongs to; after its last mapping
 records go nowhere and the event may map a ring of its own.
 `PERF_EVENT_IOC_REFRESH` is accepted only for non-inherited sampling events.
-Its argument adds real-overflow credits and enables the event; each hardware
-overflow or admitted timer sample consumes one credit, and consuming the last
-credit synchronously stops the event source and leaves `POLL_HUP` for the
+Its argument adds real-overflow credits (`event_limit`) and enables the event;
+each hardware overflow or admitted timer sample consumes one credit. The
+overflow that takes the last one stops the counter or timer at once, in the
+interrupt; the drain then disables the event and leaves `POLL_HUP` for the
 SIGIO of its O_ASYNC owners (`poll` does not report it, as in Linux). A later
 refresh adds a new budget. A zero argument retains Linux's effectively
 unlimited behavior.
@@ -3550,21 +3597,42 @@ Sample records also serialize `ADDR`, `CALLCHAIN`, `RAW`, `REGS_USER`,
 field order. In particular, `ID`, `STREAM_ID`, `CPU` and `PERIOD` precede the
 variable-length `READ` and `CALLCHAIN` blocks, regardless of sample-bit order.
 Counting PMUs provide no sampled memory address or load/store
-metadata, so those fields carry Linux's unavailable value (`0`). Callchains
-start at the exact interrupted IP and walk validated, monotonically increasing
-x86 RBP or aarch64 X29 frames only within the captured stack. The register and
-stack payload also gives upstream perf the real input needed for offline DWARF
-and symbol unwind; mapping records name the corresponding ELF images.
+metadata, so those fields carry Linux's unavailable value (`0`).
+A call chain is Linux's `get_perf_callchain`: for a sample of the kernel,
+`PERF_CONTEXT_KERNEL`, the interrupted IP and the return addresses that
+`narf_scheduler::unwind::walk_kernel` finds; then, for every task that has a user
+mode, `PERF_CONTEXT_USER`, its user IP (of the entry into the kernel, for a
+sample of the kernel) and its callers by frame pointer. The addresses of both
+parts together are at most `sample_max_stack`, the marks at most
+`kernel.perf_event_max_contexts_per_stack`. User frames are read in the
+interrupt, two words each, up to the first that cannot be read; x86 follows RBP
+wherever it points, 32-bit tasks with the bases of their CS and SS, and aarch64
+follows X29 only upwards and strips pointer authentication codes. The register
+and stack payload also gives upstream perf the real input needed for offline
+DWARF and symbol unwind; mapping records name the corresponding ELF images.
+A `sample_max_stack` of 0 is `kernel.perf_event_max_stack`, and one above it is
+`EOVERFLOW` for an event that samples call chains; such an event keeps both
+limits from being changed (`PerfCallchainUser`). The kernel's part of a chain,
+like a physical address, needs what sampling the kernel needs, also for an event
+that excludes the kernel. `defer_callchain` and `defer_output` are accepted as in
+Linux without `CONFIG_UNWIND_USER`: the user's frames are in the sample itself.
 The exporter translates the compact x86 trap register image to Linux indices:
 AX..SS at 0..11, R8..R15 at 16..23 (mask `0xff0fff`); DS/ES/FS/GS and XMM
-registers remain unsupported. Native 64-bit register records use Linux's
-`PERF_SAMPLE_REGS_ABI_64` tag (2). Without a captured user image, the record
-contains `ABI_NONE` (0) and no register words, preserving the kernel sample.
+registers remain unsupported. Register records carry Linux's
+`PERF_SAMPLE_REGS_ABI_64` tag (2), or `ABI_32` (1) for a task in 32-bit code and,
+as x86's `perf_reg_abi` goes by the user CS, for an x86 kernel thread.
+`REGS_USER` of a kernel sample are the registers the task entered the kernel
+with; a task without a user mode has `ABI_NONE` (0) and no register words.
+`REGS_INTR` are the interrupted registers, the kernel's too. An event that
+excludes the kernel but whose interrupt arrives there reports IP 0 and
+`ABI_NONE` for them.
 Callchain user/kernel exclusions suppress only the selected callchain context,
 independently of register/stack collection and counting exclusions. In
 particular, DWARF's `exclude_callchain_user` keeps the requested user register
-and stack payload. Stack records never exceed `sample_stack_user`; an empty
-stack omits Linux's conditional `dyn_size` word.
+and stack payload. `sample_stack_user` is a multiple of 8 below 65535, else
+`EINVAL`. The dump has that size, less what lies past the end of the address
+space or does not fit a record's 16-bit size; bytes past `dyn_size`, which could
+not be read, are zero. An empty dump omits the `dyn_size` word, as in Linux.
 Sample headers identify user versus kernel context through `misc`, and their
 CPU field identifies the captured source CPU even when another CPU drains it.
 Sample and COMM/MMAP/FORK/EXIT records export Linux process/thread IDs;
@@ -3573,11 +3641,15 @@ private scheduler TaskIds remain internal to event matching and memory lookup.
 task's registered address-space mapping and reports its real 4 KiB, 2 MiB, or
 1 GiB hardware leaf size (or `0` when the IP is unmapped). The two weight
 union views are mutually exclusive.
-On x86_64, `PERF_EVENT_IOC_PERIOD` synchronously validates and installs a new
-nonzero hardware sampling period while the event is disabled. Updating a live
-or remotely active x86_64 event returns an error until a synchronous cross-CPU
-PMU control path exists; NARF does not defer the update and report false
-success.
+`PERF_EVENT_IOC_PERIOD` (`_perf_event_period`) works on any sampling event,
+disabled or running on whatever CPU, where a call on that CPU
+(`smp_call::call_on_cpu`) starts a whole period at once and ends a throttle; a
+counter that the event leaves meanwhile keeps nothing of the old period. An
+event with a frequency takes a new frequency, up to
+`kernel.perf_event_max_sample_rate`; any other a new period. `EINVAL` is for an
+event that does not sample, 0, a frequency above the limit, a period with its
+top bit set, and one that the CPU's `limit_period` hook would lengthen; `EFAULT`
+for a bad pointer.
 On aarch64 an event is one of an `ArmPmu` (`armpmu_event_init`,
 `__armv8_pmuv3_map_event`). `perf_event_open` finds it by the PMU's own type, by
 the type in the upper half of a hardware or cache `config`, or, as
@@ -3595,15 +3667,16 @@ An open takes no counter. Every event of a CPU or a task is given one by the
 scheduler of the CPU it counts on, and a failed open, a disable or a close
 leaves none behind. Disabling, reading, resetting, closing and
 `PERF_EVENT_IOC_PERIOD` act on the counter where it is, on another CPU through
-a synchronous call; a new period begins at once, or for an event that is off
-when it next counts. The counter's own 64-bit count has every period, so a
+a synchronous call. The counter's own 64-bit count has every period, so a
 sample adds none. The PMU interrupt has its handler from the first open on
 (`arm_pmu.c` requests it when it registers the PMU). It is an ordinary
 interrupt, as on Linux unless booted with `irqchip.gicv3_pseudo_nmi=1`: an
 overflow while interrupts are masked, which in NARF includes system calls, is
-sampled where they are unmasked. A frequency starts from 10^9 events a second.
-Fixed periods below 10,000 events are `EOPNOTSUPP` (`EINVAL` from
-`PERF_EVENT_IOC_PERIOD`), where Linux takes them and throttles.
+sampled where they are unmasked. Periods, frequencies, the throttle and their
+records are those of x86_64 below: any period from 1 to 2^63 - 1 is taken, and
+`armpmu_event_set_period` loads a long one in parts. The page of an event that
+user space reads is brought up to date after every interrupt, tick or new period
+that programmed its counter.
 Successful `mmap(2)` commits emit `PERF_RECORD_MMAP` or `MMAP2` for executable
 and/or data VMAs selected by `mmap`, `mmap2`, and `mmap_data`. File mappings
 carry the fd's recorded path and stable filesystem inode; anonymous mappings
@@ -3713,17 +3786,37 @@ scheduled time, sum every live descendant, and retire each final value before
 the exit sweep removes those ledgers, so short-lived threads remain in the
 terminal count. Live reads include the current un-folded slice
 and syscall span; timer preemption folds the slice and pauses the syscall span
-across the off-CPU interval. Frequency mode
-starts from the calibrated TSC-rate estimate and, after each real overflow,
-adjusts the following reload period from observed elapsed time toward
-`sample_freq`; each correction is bounded to fourfold to prevent a delayed
-drain from creating an interrupt storm. `PERF_SAMPLE_PERIOD` reports the period
+across the off-CPU interval. Frequency mode, the throttle and the refresh budget work in the overflow
+interrupt itself (`perf_sample_rate.rs`, Linux `__perf_event_account_interrupt`),
+from per-CPU atomics that the scheduling code fills before a counter starts; the
+handler refers to no event. An event with a frequency starts with the period 1.
+At each overflow less than two ticks after the last, and once a tick
+(`perf_event_task_tick`, called from the timer interrupt before the preemption
+point), its period goes an eighth of the way to
+`count * 10^9 / (nsec * sample_freq)` (`perf_adjust_period`). Nothing else bounds
+it: a period may be as short as asked for, because an event that has
+`max_samples_per_tick` overflows in a tick is throttled. Its whole group stops
+until the next tick, or until its leader is scheduled in again or gets a new
+period, and the leader gets a `PERF_RECORD_THROTTLE` and then a
+`PERF_RECORD_UNTHROTTLE` (`time`, `id`, `stream_id`, the `sample_id_all`
+trailer) in the order of the samples. The tick is `TICK_NSEC`: aarch64, whose
+periodic timer is slower, has a pinned hard-IRQ hrtimer for it on each CPU, which
+runs from an overflow there to the next tick, and on while an event is throttled
+or one with a frequency has a counter there. `max_samples_per_tick` is
+`kernel.perf_event_max_sample_rate` over the tick rate, and
+`perf_sample_event_took` lowers both when the overflow interrupts take more of
+the CPU than `kernel.perf_cpu_time_max_percent` allows; the drain prints
+Linux's line about it. `perf_event_open` refuses a frequency above the limit
+with `EINVAL`. `PERF_SAMPLE_PERIOD` reports the period
 that caused that overflow, not the next adaptive period.
 `PERF_TYPE_TRACEPOINT` subscribes to real `narf-tracing` typed events and
 dynamic-probe fires by numeric ID. Producers enter a bounded allocation-free
 per-CPU queue; payloads up to 256 bytes become `PERF_SAMPLE_RAW`, while
 oversize/full-queue events increment the matching event's loss count. Upstream
 perf discovers this source as `narf_trace` and selects it with `id=<config>`.
+Which hits make a sample follows `perf_swevent_event`: none for an event
+without a period, each one (with the period 1) for an event that samples its
+period and has no frequency, else every `sample_period`th.
 Arbitrary Linux kprobe/uprobe PMU types remain unsupported and fail explicitly;
 NARF does not patch a probe merely because an event fd was opened.
 `sigtrap` sampling requires a task target plus `remove_on_exec`; each overflow
@@ -3773,8 +3866,10 @@ ledgers), and `PERF_COUNT_SW_PAGE_FAULTS`, `PERF_COUNT_SW_CONTEXT_SWITCHES`,
 `PERF_COUNT_SW_CGROUP_SWITCHES` (per-CPU counters in `narf_lib::perf` for
 CPU-wide events, direct attribution to task-bound events through the
 `note_sw_event` hook — fault entry for page faults, trap-handler heal sites
-for minor/major, the switch hook for context switches and migrations, the
-cgroup move commit for cgroup switches). All seven are counting-only:
+for minor/major, the switch hook for context switches, migrations and cgroup
+switches). A cgroup switch is a context switch between tasks of different
+cgroups, counted for the outgoing one; the idle task is in the root, and moving
+a task counts nothing (`perf_event_task_sched_out`). All seven are counting-only:
 sampling one declines as EOPNOTSUPP. `PERF_COUNT_SW_EMULATION_FAULTS` has
 no countable source (no instruction-emulation path in the tree) and
 `PERF_COUNT_SW_BPF_OUTPUT` is a sink, not a counter (no PERF_EVENT_ARRAY

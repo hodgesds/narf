@@ -11,7 +11,11 @@
 use super::*;
 use narf_arch::aarch64::{pmu, sysreg};
 use narf_filesystem::MmapBacking;
-use narf_linux_perf_uapi::{PERF_TYPE_HARDWARE, PERF_TYPE_HW_CACHE, PERF_TYPE_RAW};
+use narf_lib::perf_limits::{LIMITS, TICK_NSEC};
+use narf_linux_perf_uapi::{
+    PERF_RECORD_SAMPLE, PERF_RECORD_THROTTLE, PERF_RECORD_UNTHROTTLE, PERF_SAMPLE_IP,
+    PERF_SAMPLE_PERIOD, PERF_TYPE_HARDWARE, PERF_TYPE_HW_CACHE, PERF_TYPE_RAW,
+};
 
 const PAGE: usize = 4096;
 /// `perf_event_attr::flags`.
@@ -102,6 +106,35 @@ fn head(fd: u32) -> u64 {
     crate::perf_event::user_page_word_for_test(fd, 1024).unwrap_or(0)
 }
 
+/// The type and the third word of each record in the ring of the event at `fd`,
+/// which nobody has read: the period of a sample of `IP | PERIOD`.
+fn records(ring: &MmapBacking, fd: u32) -> alloc::vec::Vec<(u32, u64)> {
+    let word = |at: usize| {
+        // SAFETY: `ring` keeps the pages of the buffer. The callers stay below
+        // `data_head`, which is within the two data pages while nothing is
+        // read, at multiples of 8.
+        unsafe {
+            core::ptr::read_volatile(
+                narf_memory::PhysAddr::new(ring.frames[1 + at / PAGE] + (at % PAGE) as u64)
+                    .kernel_ptr::<u64>(),
+            )
+        }
+    };
+    let head = (head(fd) as usize).min(2 * PAGE);
+    let mut records = alloc::vec::Vec::new();
+    let mut at = 0;
+    while at + 16 < head {
+        let header = word(at);
+        let size = (header >> 48) as usize;
+        if size < 8 {
+            break;
+        }
+        records.push((header as u32, word(at + 16)));
+        at += size;
+    }
+    records
+}
+
 fn this_cpu() -> usize {
     narf_lib::percpu::current_cpu()
 }
@@ -162,8 +195,15 @@ fn wait_until(mut done: impl FnMut() -> bool) -> bool {
 
 /// [`wait_until`] with interrupts on, handing over the samples of the PMU
 /// interrupt as they come. The kernel tests run with interrupts masked.
+///
+/// An interrupt takes long under emulation, for which the kernel lowers
+/// `kernel.perf_event_max_sample_rate`; it is put back for the other tests.
 fn wait_with_interrupts(mut done: impl FnMut() -> bool) -> Result<bool, &'static str> {
     let _ = crate::perf_event::set_pmi_budget_for_test(INTERRUPT_BUDGET);
+    let rate = LIMITS.max_sample_rate();
+    // A throttle ends with a tick, which needs a timer that somebody started.
+    let ticks = narf_time::hrtimer::arm_callback_installed();
+    let mut ticked = narf_time::monotonic_ns();
     let masked = !narf_arch::interrupts_enabled();
     if masked {
         // SAFETY: the PMU interrupt has its handler since the event was
@@ -172,12 +212,18 @@ fn wait_with_interrupts(mut done: impl FnMut() -> bool) -> Result<bool, &'static
     }
     let result = wait_until(|| {
         crate::perf_event::drain_irq_samples();
+        let now = narf_time::monotonic_ns();
+        if !ticks && now.saturating_sub(ticked) >= TICK_NSEC {
+            ticked = now;
+            crate::perf_event::end_tick_for_test();
+        }
         done()
     });
     if masked {
         // SAFETY: the state the test was entered in.
         unsafe { narf_arch::disable_interrupts() };
     }
+    let _ = LIMITS.set_max_sample_rate(rate);
     if crate::perf_event::set_pmi_budget_for_test(u32::MAX) {
         return Err("the PMU interrupts without end");
     }
@@ -301,7 +347,8 @@ kernel_test_in!(
     smoke_abi_perf_pmuv3_programmable_overflow_record
 );
 
-/// A frequency makes samples, one after another.
+/// An event with a frequency starts with the period 1 (`perf_event_alloc`), and
+/// `perf_adjust_period` moves it towards the one that the frequency asks for.
 fn smoke_abi_perf_pmuv3_frequency_record() -> TestResult {
     with_setup(|| {
         if own_pmu().filter(|pmu| pmu.has_irq).is_none() {
@@ -310,7 +357,7 @@ fn smoke_abi_perf_pmuv3_frequency_record() -> TestResult {
         let fd = open(
             &PerfEventAttr {
                 sample_period_or_freq: 100,
-                sample_type: 1,
+                sample_type: PERF_SAMPLE_IP | PERF_SAMPLE_PERIOD,
                 flags: DISABLED | PERF_ATTR_FLAG_FREQ,
                 ..attr(PERF_TYPE_HARDWARE, HW_CPU_CYCLES)
             },
@@ -319,17 +366,155 @@ fn smoke_abi_perf_pmuv3_frequency_record() -> TestResult {
         )?;
         let ring = map(fd)?;
         ioctl(fd, PERF_EVENT_IOC_ENABLE, 0)?;
-        // Two records of 16 bytes.
-        let sampled = wait_with_interrupts(|| head(fd) >= 32)?;
+        let sample = |&(kind, _): &(u32, u64)| kind == PERF_RECORD_SAMPLE;
+        // 100 samples a second of a CPU that does 10^7 cycles a second.
+        let grown = wait_with_interrupts(|| {
+            (records(&ring, fd).iter()).any(|record| sample(record) && record.1 >= 100_000)
+        })?;
+        let first = records(&ring, fd).into_iter().find(sample);
         drop(ring);
         close(fd);
-        if !sampled {
-            return Err("an event with a frequency makes no samples");
+        match first {
+            Some((_, 1)) if grown => Ok(()),
+            Some((_, 1)) => Err("the period of an event with a frequency does not grow"),
+            Some(_) => Err("an event with a frequency does not start with the period 1"),
+            None => Err("an event with a frequency makes no samples"),
+        }
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_pmuv3_frequency_record);
+
+/// The shortest period is taken, as on Linux, and the event throttled: it stands
+/// still from its last sample of a tick to the next tick, with a record of both.
+fn smoke_abi_perf_pmuv3_short_period_is_throttled() -> TestResult {
+    with_setup(|| {
+        if own_pmu().filter(|pmu| pmu.has_irq).is_none() {
+            return Ok(());
+        }
+        let fd = open(
+            &PerfEventAttr {
+                sample_period_or_freq: 1,
+                sample_type: PERF_SAMPLE_IP,
+                flags: DISABLED,
+                ..attr(PERF_TYPE_HARDWARE, HW_CPU_CYCLES)
+            },
+            0,
+            -1,
+        )?;
+        let ring = map(fd)?;
+        let has = |wanted: u32| (records(&ring, fd).iter()).any(|&(kind, _)| kind == wanted);
+        // The samples of a tick come with no time for a drain between them. So
+        // few are staged without a loss.
+        let rate = LIMITS.max_sample_rate();
+        let _ = LIMITS.set_max_sample_rate(10_000);
+        let throttled = (|| {
+            ioctl(fd, PERF_EVENT_IOC_ENABLE, 0)?;
+            wait_with_interrupts(|| {
+                has(PERF_RECORD_SAMPLE) && has(PERF_RECORD_THROTTLE) && has(PERF_RECORD_UNTHROTTLE)
+            })
+        })();
+        let _ = LIMITS.set_max_sample_rate(rate);
+        drop(ring);
+        close(fd);
+        if !throttled? {
+            return Err("an event with too many samples is not throttled until the next tick");
         }
         Ok(())
     })
 }
-kernel_test_in!("syscall_abi/perf", smoke_abi_perf_pmuv3_frequency_record);
+kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_abi_perf_pmuv3_short_period_is_throttled
+);
+
+/// A CPU-wide event that is turned off and on again goes on in its period: it
+/// samples although it never runs for a whole one.
+fn smoke_abi_perf_pmuv3_period_outlasts_a_disable() -> TestResult {
+    with_setup(|| {
+        if own_pmu().filter(|pmu| pmu.has_irq).is_none() {
+            return Ok(());
+        }
+        let fd = open(
+            &PerfEventAttr {
+                sample_period_or_freq: PERIOD,
+                sample_type: PERF_SAMPLE_IP,
+                flags: DISABLED,
+                ..attr(PERF_TYPE_HARDWARE, HW_CPU_CYCLES)
+            },
+            -1,
+            this_cpu() as i32,
+        )?;
+        let ring = map(fd)?;
+        let result = (|| {
+            // Three periods in stretches of 0.4. An overflow whose interrupt
+            // comes late, after the event is off, makes no sample.
+            for _ in 0..8 {
+                let before = count_of(fd)?;
+                ioctl(fd, PERF_EVENT_IOC_ENABLE, 0)?;
+                let ran = wait_with_interrupts(|| {
+                    head(fd) != 0
+                        || count_of(fd)
+                            .is_ok_and(|count| count.saturating_sub(before) >= PERIOD * 2 / 5)
+                })?;
+                ioctl(fd, PERF_EVENT_IOC_DISABLE, 0)?;
+                if !ran {
+                    return Err("an event that is on does not count");
+                }
+                if head(fd) != 0 {
+                    return Ok(());
+                }
+            }
+            Err("a disable drops what the event counted of its period")
+        })();
+        drop(ring);
+        close(fd);
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_abi_perf_pmuv3_period_outlasts_a_disable
+);
+
+/// `_perf_event_period` of an event that runs, on this CPU or another: the new
+/// period begins there at once, and not after the old one.
+fn smoke_abi_perf_pmuv3_new_period_on_each_cpu() -> TestResult {
+    with_setup(|| {
+        for cpu in narf_lib::smp::online_bitmap().iter() {
+            let own = pmu::pmus().find(|pmu| pmu.has_irq && pmu.cpus.contains(cpu));
+            let Some(own) = own else {
+                continue;
+            };
+            let fd = open(
+                &PerfEventAttr {
+                    sample_period_or_freq: 1 << 50,
+                    sample_type: PERF_SAMPLE_IP,
+                    ..attr(own.type_, CPU_CYCLES)
+                },
+                -1,
+                cpu as i32,
+            )?;
+            let ring = map(fd)?;
+            let result = (|| {
+                if !wait_until(|| count_of(fd).is_ok_and(|count| count != 0)) {
+                    return Err("an event of a CPU does not count there");
+                }
+                set_period(fd, PERIOD)?;
+                wait_with_interrupts(|| head(fd) != 0)
+            })();
+            drop(ring);
+            close(fd);
+            if !result? {
+                return Err("a new period does not begin on the CPU of the event");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_abi_perf_pmuv3_new_period_on_each_cpu
+);
 
 /// However often events come and go, the PMU interrupt has its handler once.
 fn smoke_abi_perf_pmuv3_one_interrupt_handler() -> TestResult {
@@ -433,8 +618,20 @@ fn smoke_abi_perf_pmuv3_no_counter_while_off() -> TestResult {
                 _ => Err("a PMU without an interrupt takes a sampling event"),
             };
         }
+        // `armpmu_event_set_period` takes any period that is one.
+        for period in [1, 9_999, i64::MAX as u64] {
+            let any = PerfEventAttr {
+                sample_period_or_freq: period,
+                ..sampling
+            };
+            close(open(&any, 0, -1)?);
+        }
         let fd = open(&sampling, -1, this_cpu() as i32)?;
-        set_period(fd, 1 << 39)?;
+        if set_period(fd, 1 << 63).is_ok() || set_period(fd, 0).is_ok() {
+            close(fd);
+            return Err("PERF_EVENT_IOC_PERIOD takes a period that is none");
+        }
+        set_period(fd, 1)?;
         let changed = pmu::used_counters(this_cpu());
         let count = count_of(fd)?;
         close(fd);
@@ -637,9 +834,8 @@ kernel_test_in!(
 );
 
 /// `time_zero` for the counter frequencies of real machines, with a counter
-/// that started before and after the kernel's clock; and the first period of an
-/// event with a frequency, which has nothing to do with them.
-fn smoke_abi_perf_pmuv3_time_zero_and_first_period() -> TestResult {
+/// that started before and after the kernel's clock.
+fn smoke_abi_perf_pmuv3_time_zero() -> TestResult {
     for hz in [19_200_000u32, 24_000_000, 54_000_000, 62_500_000] {
         // clocks_calc_mult_shift for a range of an hour.
         let shift = 24u32;
@@ -656,26 +852,6 @@ fn smoke_abi_perf_pmuv3_time_zero_and_first_period() -> TestResult {
             }
         }
     }
-    let frequency = |hz: u64| {
-        crate::perf_event::arm_sample_period(&PerfEventAttr {
-            sample_period_or_freq: hz,
-            flags: PERF_ATTR_FLAG_FREQ,
-            ..attr(PERF_TYPE_HARDWARE, HW_CPU_CYCLES)
-        })
-    };
-    if frequency(1_000) != 1_000_000 || frequency(1_000_000) != pmu::minimum_sample_period() {
-        return TestResult::Fail("the first period of a frequency is not for 10^9 events a second");
-    }
-    let fixed = PerfEventAttr {
-        sample_period_or_freq: 123_457,
-        ..attr(PERF_TYPE_HARDWARE, HW_CPU_CYCLES)
-    };
-    if crate::perf_event::arm_sample_period(&fixed) != 123_457 {
-        return TestResult::Fail("a fixed period is not the one the event asked for");
-    }
     TestResult::Pass
 }
-kernel_test_in!(
-    "syscall_abi/perf",
-    smoke_abi_perf_pmuv3_time_zero_and_first_period
-);
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_pmuv3_time_zero);

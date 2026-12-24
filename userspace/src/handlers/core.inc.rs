@@ -664,6 +664,7 @@ static KILL_HOOKS: narf_filesystem::killable::KillHooks = narf_filesystem::killa
     current: crate::killable_wait::hook_current,
     pending: crate::killable_wait::hook_pending,
     interrupted: has_interrupting_signal,
+    freezing: narf_power::freezer::freezing,
     interruptible: |task| {
         let _ = crate::task::with_task_ref(task, |t| {
             t.uctx
@@ -4315,6 +4316,11 @@ fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
         poll_blocking(narf_filesystem::resolve_async_dentry(root, rel))?.ok()
     })
     .flatten()
+    // A directory that is no file to its filesystem, such as a cgroup.
+    .or_else(|| {
+        let dir = resolve_dir_absolute(abs)?;
+        Some(Arc::new(DirFdFile { dir }) as Arc<dyn narf_filesystem::FileOps>)
+    })
     .ok_or(ESTALE)?;
     // `do_open_by_handle_at` opens through `path_openat`, with its
     // `security_file_open`.
@@ -4343,6 +4349,18 @@ fn fanotify_open_object(task: u64, abs: &str) -> Result<u32, i64> {
 // NARF marker so a foreign handle is rejected with ESTALE.
 
 const NARF_HANDLE_TYPE: i32 = 0x4e41; // "NA"
+
+/// `FILEID_KERNFS` (`include/linux/exportfs.h`): a handle on cgroupfs, which is
+/// the "64 bit unique kernfs id" of the file and nothing else. The id of a
+/// directory is its cgroup's.
+const FILEID_KERNFS: i32 = 0xfe;
+
+/// Whether the file at `path` has a [`FILEID_KERNFS`] handle. cgroupfs is the
+/// one kernfs that makes handles (`KERNFS_ROOT_SUPPORT_EXPORTOP`).
+fn has_kernfs_handle(path: &str) -> bool {
+    current_fs_arc_at(path)
+        .is_some_and(|fs| fs.magic() == narf_filesystem::super_magic::CGROUP2_SUPER_MAGIC)
+}
 
 // ── Dup family + fcntl ─────────────────────────────────────────────
 //
@@ -17388,6 +17406,7 @@ pub fn wait_init() {
         narf_filesystem::cgroupfs::install_kill_hook(cgroup_kill_hook);
         narf_filesystem::cgroupfs::install_freeze_hook(cgroup_freeze_hook);
         narf_filesystem::cgroupfs::install_current_cred_hook(cgroup_current_cred);
+        crate::perf_event::install_cgroup_hooks();
     }
     // Let the layers below the syscall boundary ask Linux's `capable()`
     // question. `narf_filesystem::caller_capable` has existed, and failed
@@ -19816,7 +19835,7 @@ pub fn pid_task_map_reset() {
 /// boot spawn_one for every user task that gets a user-visible ProcessId.
 /// Records both directions simultaneously so all translations are O(1).
 pub fn register_pid_task_mapping(pid_raw: u64, task_raw: u64) {
-    let _mutation = PID_TASK_MUTATION.lock();
+    let mutation = PID_TASK_MUTATION.lock();
     // Capture the incoming leader's owner before changing its group. A real
     // exec/de-thread preserves its shared process limits; a replacement leader
     // from another process retains that process's existing keyed object.
@@ -19836,6 +19855,9 @@ pub fn register_pid_task_mapping(pid_raw: u64, task_raw: u64) {
         rlimit_bind_task_locked(member, limits.clone());
         true
     });
+    drop(mutation);
+    #[cfg(feature = "cgroup")]
+    crate::task::refresh_cgroup_id(task_raw);
 }
 
 pub fn register_task_to_pid(task_raw: u64, pid_raw: u64) {
@@ -19846,7 +19868,7 @@ pub fn register_task_to_pid(task_raw: u64, pid_raw: u64) {
 /// Register all Linux identity views for a non-leader thread. Linux TIDs and
 /// process IDs share one allocator; TaskId remains scheduler-private.
 fn register_thread_task_mapping(tid_raw: u64, task_raw: u64, tgid_raw: u64) {
-    let _mutation = PID_TASK_MUTATION.lock();
+    let mutation = PID_TASK_MUTATION.lock();
     set_task_pid_locked(task_raw, tgid_raw);
     TASK_TO_LINUX_TID[pid_task_shard(task_raw)]
         .map
@@ -19858,6 +19880,9 @@ fn register_thread_task_mapping(tid_raw: u64, task_raw: u64, tgid_raw: u64) {
         .lock()
         .get_or_insert_with(BTreeMap::new)
         .insert(tid_raw, task_raw);
+    drop(mutation);
+    #[cfg(feature = "cgroup")]
+    crate::task::refresh_cgroup_id(task_raw);
 }
 
 #[doc(hidden)]

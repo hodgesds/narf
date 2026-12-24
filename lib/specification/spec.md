@@ -538,8 +538,13 @@ Linux `smp_call_function_single(cpu, func, info, 1)`, the base of
 membarrier IPI on the target. The target runs `func` with interrupts masked
 from `smp::service_pending_barriers`, which the IPI handler and the lock spin
 paths already call, and then hands back the result. A call on the caller's
-own CPU runs inline with interrupts masked. A waiting caller services its own
-mailbox, so two CPUs that call each other cannot deadlock. If the target
+own CPU runs inline. Interrupts stay masked until the result is in: the
+mailbox's owner must not be preempted or interrupted by another caller. It
+waits with `sync::service_masked_spin`, which serves its own mailbox,
+`membarrier` rendezvous and TLB shootdowns, so two CPUs that wait for each
+other cannot deadlock. Every wait for another CPU that can run with
+interrupts masked must serve all three, as `smp::remote_barrier`, the
+shootdown sender, `hrtimer_cancel` and `del_timer_sync` do. If the target
 never picks the call up, the caller withdraws it after `PENDING_SPIN_LIMIT`
 polls (`Timeout`). A call the target has already claimed is always waited
 for. `func` runs in interrupt context, possibly on top of a lock spin, so it
@@ -662,6 +667,35 @@ mix of words from two writers' updates, as with Linux's cpumask bitops.
 Scans over per-CPU state stop at `cpu_id_bound()`, not `MAX_CPUS`.
 Per-CPU state that is large per CPU is allocated at boot or on first use
 for `cpu_id_bound()` CPUs rather than declared as a `[T; MAX_CPUS]` static.
+
+### 3.16 Perf sampling limits (`perf_limits`)
+
+```rust
+pub const HZ: u64;                        // the timer's, 1000
+pub const TICK_NSEC: u64;
+pub static LIMITS: Limits;
+impl Limits {
+    pub fn max_sample_rate(&self) -> i32;          // boots 100_000
+    pub fn cpu_time_max_percent(&self) -> i32;     // boots 25
+    pub fn max_samples_per_tick(&self) -> u64;
+    pub fn set_max_sample_rate(&self, rate: i32) -> Result<(), InvalidLimit>;
+    pub fn set_cpu_time_max_percent(&self, percent: i32) -> Result<bool, InvalidLimit>;
+    pub fn take_report(&self) -> Option<TookTooLong>;
+}
+pub fn sample_event_took(cpu: usize, sample_len_ns: u64) -> bool; // NMI-safe
+```
+
+What `kernel/events/core.c` keeps behind `kernel.perf_event_max_sample_rate`
+and `kernel.perf_cpu_time_max_percent` (`filesystem/` serves the files,
+`userspace/` samples). `max_samples_per_tick` is the rate over `HZ`, rounded up.
+`sample_event_took` keeps a decaying average of the last 128 overflow interrupts
+of each CPU. When it is over `10^9 / rate * percent / 100` ns, that allowed
+length becomes the average and a quarter, and the rate what fits the CPU share
+with it, at least one sample a tick; `take_report` has it printed later. The
+percentages 0 and 100 switch this off, and the rate then takes no write. One
+write of either value is served at a time, and an average that was over an
+allowed length which a write has replaced meanwhile changes nothing. What the
+interrupt uses is atomic.
 
 ## 4. Invariants & safety properties
 

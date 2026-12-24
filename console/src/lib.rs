@@ -946,8 +946,8 @@ pub fn panic_sink(info: &core::panic::PanicInfo<'_>) -> ! {
     // notifier and nowhere else; the boot log deliberately does not carry
     // it. Early in the report so the fixed-size buffer cannot cut it off.
     let _ = writeln!(buf, "{}", narf_memory::kaslr::KernelOffset::current());
-    // Best-effort RBP-chain walk. Rust kernels keep frame pointers
-    // by default; each frame is `[saved_rbp, return_addr]`. Stop at
+    // Best-effort RBP-chain walk. The kernel is built with frame
+    // pointers; each frame is `[saved_rbp, return_addr]`. Stop at
     // null / unaligned / outside [0xffff_8000_0000_0000, 0xffff_ffff_ffff_ffff]
     // to avoid a fault during panic.
     #[cfg(target_arch = "x86_64")]
@@ -1000,12 +1000,11 @@ pub fn panic_sink(info: &core::panic::PanicInfo<'_>) -> ! {
             }
             rbp = next_rbp;
         }
-        // Stack-scan fallback: release builds omit frame pointers (rbp==0
-        // above), so also scan the stack from rsp for words that land in the
-        // kernel .text — approximate return addresses to symbolize with
-        // addr2line (`+off` from __text_start). Same technique as the trap
-        // handler; the only backtrace that works after a Rust panic! in a
-        // frame-pointer-less build.
+        // Stack-scan fallback for a chain that ends early (assembly, a frame
+        // that was overwritten): also scan the stack from rsp for words that
+        // land in the kernel .text — approximate return addresses to symbolize
+        // with addr2line (`+off` from __text_start). Same technique as the
+        // trap handler.
         extern "C" {
             static __text_start: u8;
             static __text_end: u8;

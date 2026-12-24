@@ -6134,6 +6134,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             } else {
                 narf_init::set_initcall_hook(init_depth::hook);
             }
+            #[cfg(target_arch = "x86_64")]
+            x86_64::boot_stack::register();
+            #[cfg(target_arch = "aarch64")]
+            aarch64::boot_stack::register();
             let init_depth =
                 narf_scheduler::stackful::run_on_kernel_stack(INIT_STACK_BYTES, move || {
                     // Run stages one at a time.

@@ -519,9 +519,10 @@ pub fn remote_barrier(targets: &CpuMask) -> bool {
     // Two senders that pick each other as targets would otherwise wait
     // forever: both spin with IRQs masked, so neither can take the other's
     // IPI. Servicing our own inbox inside the spin breaks that cycle —
-    // the same reason the TLB shootdown sender polls.
+    // the same reason the TLB shootdown sender polls. A target may also be
+    // such a sender, so its shootdown is served here as well.
     while BARRIER_ACKED[source].load(Ordering::Acquire) < want {
-        service_pending_barriers();
+        crate::sync::service_masked_spin();
         core::hint::spin_loop();
     }
 
@@ -543,37 +544,42 @@ pub fn remote_barrier(targets: &CpuMask) -> bool {
 /// cannot take the IPI, and unlike a shootdown the sender here never gives
 /// up, so a stranded request would hang it.
 ///
-/// Migrating between claiming the batch and acknowledging it is harmless.
-/// `target` is read once and names the same CPU on both sides, and a
-/// migration is a context switch, which is itself a full barrier on the CPU
-/// being left — so the barrier the source asked for did happen, after its
-/// request was published. This is the same property Linux leans on when it
-/// skips the current CPU in `membarrier_global_expedited`.
+/// The caller may have interrupts on. The request is claimed and
+/// acknowledged with them masked, so both happen on the CPU the source named,
+/// as Linux runs `ipi_mb` on the target.
 pub fn service_pending_barriers() {
     // The same IPI and spin paths carry `smp_call`'s single-CPU calls.
     crate::smp_call::service_pending_calls();
-    let target = crate::percpu::current_cpu().min(MAX_CPUS - 1);
-    let sources = BARRIER_PENDING[target].take();
-    if sources.is_empty() {
+    // Unmasked hint first, so a wait's polls pay one load. After a migration
+    // this only skips one pass; the IPI handler runs masked.
+    let hint = crate::percpu::current_cpu().min(MAX_CPUS - 1);
+    if BARRIER_PENDING[hint].is_empty() {
         return;
     }
+    crate::sync::without_interrupts(|| {
+        let target = crate::percpu::current_cpu().min(MAX_CPUS - 1);
+        let sources = BARRIER_PENDING[target].take();
+        if sources.is_empty() {
+            return;
+        }
 
-    // THE barrier. Claiming the batch above and acknowledging below must
-    // sandwich a full fence, or an ack could be observed by the source
-    // before this CPU's prior accesses are globally visible.
-    core::sync::atomic::fence(Ordering::SeqCst);
+        // THE barrier. Claiming the batch above and acknowledging below must
+        // sandwich a full fence, or an ack could be observed by the source
+        // before this CPU's prior accesses are globally visible.
+        core::sync::atomic::fence(Ordering::SeqCst);
 
-    // Counted BEFORE the acknowledgements, not after. The ack is what
-    // releases the sender, so a counter bumped afterwards can still be
-    // invisible to it when `remote_barrier` returns — the release/acquire
-    // pair on BARRIER_ACKED is what publishes this store. Ordering it the
-    // other way made the rendezvous smoke fail on aarch64 and pass on
-    // x86_64, which is the signature of exactly this mistake.
-    BARRIER_SERVICED.fetch_add(1, Ordering::Relaxed);
+        // Counted BEFORE the acknowledgements, not after. The ack is what
+        // releases the sender, so a counter bumped afterwards can still be
+        // invisible to it when `remote_barrier` returns — the release/acquire
+        // pair on BARRIER_ACKED is what publishes this store. Ordering it the
+        // other way made the rendezvous smoke fail on aarch64 and pass on
+        // x86_64, which is the signature of exactly this mistake.
+        BARRIER_SERVICED.fetch_add(1, Ordering::Relaxed);
 
-    for source in sources.iter() {
-        BARRIER_ACKED[source].fetch_add(1, Ordering::Release);
-    }
+        for source in sources.iter() {
+            BARRIER_ACKED[source].fetch_add(1, Ordering::Release);
+        }
+    });
 }
 
 /// Completed [`remote_barrier`] rendezvous since boot.

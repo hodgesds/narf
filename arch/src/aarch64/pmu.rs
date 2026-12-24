@@ -19,6 +19,11 @@
 //! count and starts it again ([`handle_irq`]). A counter that wraps loses
 //! nothing, and an interrupt touches only the counters that overflowed.
 //!
+//! What happens to an overflow is up to the perf core ([`OverflowClient`]): it
+//! counts the event's interrupts, throttles it, moves its period and records
+//! the sample, with the functions of [`sampling`], while the counters stand
+//! still.
+//!
 //! A CPU's registers are only ever touched on that CPU with interrupts
 //! masked. The functions that take a [`Counter`] may be called on any CPU
 //! unless they say otherwise; for a counter of another CPU they run there
@@ -40,13 +45,13 @@ use super::pmu_events::{
 };
 use super::{cpu, cpu_facts, sysreg};
 
+#[path = "pmu_sampling.rs"]
+pub mod sampling;
+
 /// Counters a CPU can have, by number: the event counters 0..31 and the cycle
 /// counter, [`CYCLE_IDX`]. The bit of a counter in the masks here is the one it
 /// has in the PMU's registers.
 pub const MAX_COUNTERS: usize = 32;
-
-/// The shortest period frequency control may choose.
-const MIN_SAMPLE_PERIOD: u64 = 10_000;
 
 /// `ARMV8_PMU_PMCR_E`: enable the counters.
 const PMCR_E: u64 = 1 << 0;
@@ -151,6 +156,9 @@ const RUNNING: u32 = 1 << 6;
 const DEFERRED: u32 = 1 << 7;
 /// [`cpu_pm_enter`] stopped the counter.
 const SUSPENDED: u32 = 1 << 8;
+/// [`stop`] stopped the counter for its event to leave it: only [`start`] lets
+/// it run again, and not the end of a throttle.
+const LEAVING: u32 = 1 << 9;
 
 /// `arm_pmu_event_max_period`.
 const fn max_period(flags: u32) -> u64 {
@@ -190,9 +198,35 @@ pub(crate) fn next_period(left: i64, period: i64, max_period: u64) -> (i64, u64,
     (left, (left as u64).min(max_period >> 1), ended)
 }
 
+/// Where an event is in its period (`struct hw_perf_event`): what a counter
+/// starts with, and what the event takes along when it leaves the counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SamplePeriod {
+    /// `hwc->sample_period`, 0 for an event that only counts.
+    pub period: u64,
+    /// `hwc->period_left`: nothing or less, and the next period begins with the
+    /// start of the counter.
+    pub left: i64,
+    /// `hwc->last_period`: the period that is running.
+    pub last: u64,
+}
+
+impl SamplePeriod {
+    /// An event that does not sample.
+    pub const COUNTING: Self = Self::new(0);
+
+    /// The start of a whole period.
+    pub const fn new(period: u64) -> Self {
+        Self {
+            period,
+            left: period as i64,
+            last: period,
+        }
+    }
+}
+
 /// The state of one counter (`struct hw_perf_event` of the event it counts).
-/// Written on its CPU with interrupts masked; other CPUs only read it, except
-/// for `period`.
+/// Written on its CPU with interrupts masked; other CPUs only read it.
 struct CounterState {
     /// Changes with every owner, so that an old [`Counter`] is not taken for
     /// the present one.
@@ -210,8 +244,6 @@ struct CounterState {
     period: AtomicU64,
     /// `hwc->last_period`.
     last_period: AtomicU64,
-    /// The period of the overflow being handled (`data->period`).
-    overflow_period: AtomicU64,
     /// `count` less what EL0 reads in the counter: `userpg->offset`'s part of
     /// it. Changes only when the counter is programmed.
     user_base: AtomicU64,
@@ -228,7 +260,6 @@ impl CounterState {
             left: AtomicU64::new(0),
             period: AtomicU64::new(0),
             last_period: AtomicU64::new(0),
-            overflow_period: AtomicU64::new(0),
             user_base: AtomicU64::new(0),
         }
     }
@@ -245,6 +276,9 @@ struct CpuPmu {
     users: AtomicU32,
     /// EL0 has access now.
     user_access: AtomicBool,
+    /// A counter that EL0 reads was programmed anew, and the user page of its
+    /// event does not have that yet ([`take_user_pages`]).
+    user_pages: AtomicBool,
     counters: [CounterState; MAX_COUNTERS],
 }
 
@@ -255,6 +289,7 @@ impl CpuPmu {
             used: AtomicU64::new(0),
             users: AtomicU32::new(0),
             user_access: AtomicBool::new(false),
+            user_pages: AtomicBool::new(false),
             counters: [const { CounterState::new() }; MAX_COUNTERS],
         }
     }
@@ -369,7 +404,7 @@ impl CpuPmu {
         ended
     }
 
-    /// `armpmu_start`.
+    /// `armpmu_start`. The PMU itself is on or off as it was.
     fn start(&self, idx: u8) {
         let state = &self.counters[idx as usize];
         self.set_period(idx);
@@ -383,7 +418,6 @@ impl CpuPmu {
                 sysreg::write_pmcntenset_el0(counter_mask(idx, flags));
             }
         }
-        self.resume_all();
     }
 
     /// `armpmu_stop`.
@@ -396,6 +430,24 @@ impl CpuPmu {
         disable_counters(counter_mask(idx, flags));
         self.update(idx);
         state.flags.fetch_and(!RUNNING, Ordering::AcqRel);
+    }
+
+    /// A counter with these `flags` was programmed anew, and not by [`start`],
+    /// whose caller brings the user page of the event up to date.
+    fn programmed(&self, flags: u32) {
+        if flags & USER != 0 {
+            self.user_pages.store(true, Ordering::Release);
+        }
+    }
+
+    /// `armv8pmu_stop`: every counter stands still. Whether they ran.
+    fn stop_all(&self) -> bool {
+        // SAFETY: as in `read_counter`.
+        unsafe {
+            let pmcr = sysreg::read_pmcr_el0();
+            write_pmcr(pmcr & !PMCR_E);
+            pmcr & PMCR_E != 0
+        }
     }
 
     /// `armv8pmu_start`: let the counters run, with EL0's access as the events
@@ -448,8 +500,7 @@ impl CpuPmu {
     /// without events stays off.
     fn settle(&self) {
         if self.used.load(Ordering::Acquire) == 0 {
-            // SAFETY: as in `read_counter`.
-            unsafe { write_pmcr(sysreg::read_pmcr_el0() & !PMCR_E) };
+            self.stop_all();
         }
         self.set_user_access();
     }
@@ -513,10 +564,6 @@ pub fn available() -> bool {
 fn pmu_version() -> u8 {
     // SAFETY: ID_AA64DFR0_EL1 is an EL1 feature-identification register.
     ((unsafe { sysreg::read_id_aa64dfr0_el1() } >> 8) & 0xf) as u8
-}
-
-pub const fn minimum_sample_period() -> u64 {
-    MIN_SAMPLE_PERIOD
 }
 
 /// `armv8pmu_reset` for this CPU: "The counter and interrupt enable registers
@@ -675,6 +722,11 @@ pub struct Counter {
 }
 
 impl Counter {
+    /// The counter's place among those of its CPU, for [`sampling`].
+    pub const fn sample_slot(&self) -> usize {
+        self.idx as usize
+    }
+
     fn state(&self) -> Option<(&'static CpuPmu, &'static CounterState)> {
         let pmu = cpu_pmu(self.cpu as usize)?;
         Some((pmu, pmu.owned(self.idx, self.serial)?))
@@ -737,28 +789,31 @@ pub fn alloc(config: &EventConfig) -> Result<Counter, PmuError> {
     })
 }
 
-/// `armpmu_start` of a counter of the current CPU. A sampling event passes its
-/// `sample_period` and the `period_left` (signed) of the current one; a period
-/// of 0 is a counting event, whose period is half of what the counter holds:
-/// "That way, the new counter value is far less likely to overtake the
+/// `armpmu_start` of a counter of the current CPU, for an event that is where
+/// `period` says. A counting event has a period too, half of what the counter
+/// holds: "That way, the new counter value is far less likely to overtake the
 /// previous one".
-pub fn start(counter: &Counter, period_left: u64, sample_period: u64) -> Result<(), PmuError> {
+pub fn start(counter: &Counter, period: SamplePeriod) -> Result<(), PmuError> {
     without_interrupts(|| {
         let (pmu, state) = counter.state().ok_or(PmuError::Stale)?;
         if current_cpu() != counter.cpu as usize {
             return Err(PmuError::Stale);
         }
-        let (left, period) = if sample_period == 0 {
-            let half = max_period(state.flags.load(Ordering::Relaxed)) >> 1;
-            (half, half)
+        let flags = state.flags.fetch_and(!LEAVING, Ordering::AcqRel);
+        let period = if period.period == 0 {
+            SamplePeriod::new(max_period(flags) >> 1)
         } else {
             state.flags.fetch_or(SAMPLING, Ordering::AcqRel);
-            (period_left, valid_period(sample_period))
+            SamplePeriod {
+                period: valid_period(period.period),
+                ..period
+            }
         };
-        state.left.store(left, Ordering::Relaxed);
-        state.period.store(period, Ordering::Release);
-        state.last_period.store(period, Ordering::Relaxed);
+        state.left.store(period.left as u64, Ordering::Relaxed);
+        state.period.store(period.period, Ordering::Release);
+        state.last_period.store(period.last, Ordering::Relaxed);
         pmu.start(counter.idx);
+        pmu.resume_all();
         Ok(())
     })
 }
@@ -773,12 +828,10 @@ fn valid_period(period: u64) -> u64 {
 enum Op {
     Update = 0,
     Stop = 1,
-    /// `__perf_event_period`: stop, begin a new period, start.
-    Restart = 2,
     /// `armpmu_del`.
-    Release = 3,
+    Release = 2,
     /// [`CpuPmu::settle`]; names no counter.
-    Settle = 4,
+    Settle = 3,
 }
 
 /// Run `op` on the CPU and counter of `counter`. Interrupt context there, on
@@ -795,22 +848,16 @@ fn run_op(arg: u64) -> u64 {
     let Some(state) = pmu.owned(idx, serial) else {
         return 0;
     };
-    let running = state.flags.load(Ordering::Relaxed) & RUNNING != 0;
     if op == Op::Update as u8 {
-        if running {
+        if state.flags.load(Ordering::Relaxed) & RUNNING != 0 {
             pmu.update(idx);
         }
-    } else if op == Op::Stop as u8 {
-        pmu.stop(idx);
-    } else if op == Op::Release as u8 {
-        pmu.stop(idx);
-        pmu.give_back(idx);
-        pmu.settle();
     } else {
         pmu.stop(idx);
-        state.left.store(0, Ordering::Relaxed);
-        if running {
-            pmu.start(idx);
+        state.flags.fetch_or(LEAVING, Ordering::AcqRel);
+        if op == Op::Release as u8 {
+            pmu.give_back(idx);
+            pmu.settle();
         }
     }
     1
@@ -858,38 +905,25 @@ pub fn user_base(counter: &Counter) -> u64 {
         .map_or(0, |(_, state)| state.user_base.load(Ordering::Acquire))
 }
 
-/// `hwc->period_left` of a stopped counter, signed.
-pub fn period_left(counter: &Counter) -> Option<u64> {
+/// Where the event of a stopped counter is in its period. `None` for a released
+/// counter.
+pub fn sampling_state(counter: &Counter) -> Option<SamplePeriod> {
     let (_, state) = counter.state()?;
-    Some(state.left.load(Ordering::Acquire))
+    Some(SamplePeriod {
+        period: state.period.load(Ordering::Acquire),
+        left: state.left.load(Ordering::Acquire) as i64,
+        last: state.last_period.load(Ordering::Acquire),
+    })
 }
 
-/// `armpmu_stop`: the counter keeps its count and its period.
+/// `armpmu_stop` as part of `armpmu_del`: the counter keeps its count and its
+/// period, for its event to take along. It stands still until [`start`].
 pub fn stop(counter: &Counter) -> Result<(), PmuError> {
     let (_, state) = counter.state().ok_or(PmuError::Stale)?;
-    if state.flags.load(Ordering::Acquire) & RUNNING == 0 {
+    if state.flags.load(Ordering::Acquire) & LEAVING != 0 {
         return Ok(());
     }
     call(counter.cpu as usize, Op::Stop, counter.idx, counter.serial)
-}
-
-/// The period to reload from the next overflow on (`hwc->sample_period`, as
-/// `perf_adjust_period` changes it).
-pub fn update_period(counter: &Counter, period: u64) {
-    if let Some((_, state)) = counter.state() {
-        state.period.store(valid_period(period), Ordering::Release);
-    }
-}
-
-/// `__perf_event_period`: begin a period of `period` now.
-pub fn restart_with_period(counter: &Counter, period: u64) -> Result<(), PmuError> {
-    update_period(counter, period);
-    call(
-        counter.cpu as usize,
-        Op::Restart,
-        counter.idx,
-        counter.serial,
-    )
 }
 
 /// `armpmu_del`: stop the counter and give it back, on its own CPU. When this
@@ -919,26 +953,27 @@ fn settle(cpu: usize) {
     let _ = call(cpu, Op::Settle, 0, 0);
 }
 
-/// What an interrupt did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Interrupt {
-    /// A counter had overflowed (`IRQ_HANDLED`).
-    pub handled: bool,
-    /// A counter that EL0 reads was programmed again, so its event's user page
-    /// has to follow.
-    pub user_pages: bool,
+/// What the PMU interrupt leaves to the perf core. The counters stand still
+/// while either function runs.
+pub trait OverflowClient {
+    /// `perf_event_overflow`: the period `last_period` of the sampling event on
+    /// the counter `slot` of this CPU ended, and the next one is programmed.
+    fn overflow(&mut self, slot: usize, last_period: u64);
+    /// The overflows of this interrupt have all been passed.
+    fn deliver(&mut self);
 }
 
 /// `armv8pmu_handle_irq`: the PMU interrupt of this CPU. With the counters
 /// stopped, "to prevent skews in group events", every counter that overflowed
-/// is updated and programmed for its next period, and `overflow` gets the
-/// counters of the sampling events whose period ended.
+/// is updated and programmed for its next period, and `client` gets those of
+/// sampling events whose period ended. Whether a counter had overflowed
+/// (`IRQ_HANDLED`).
 ///
 /// The overflow of a counter nobody owns is acknowledged and otherwise
 /// ignored: "Ignore if we don't have an event".
-pub fn handle_irq(overflow: impl FnOnce(u32)) -> Interrupt {
+pub fn handle_irq(client: &mut impl OverflowClient) -> bool {
     if !available() {
-        return Interrupt::default();
+        return false;
     }
     // armv8pmu_getreset_flags.
     // SAFETY: the CPU has a PMUv3 and this is its interrupt, at EL1.
@@ -948,48 +983,45 @@ pub fn handle_irq(overflow: impl FnOnce(u32)) -> Interrupt {
         flags
     };
     if overflowed == 0 {
-        return Interrupt::default();
+        return false;
     }
-    let mut interrupt = Interrupt {
-        handled: true,
-        user_pages: false,
-    };
     let Some(pmu) = cpu_pmu(current_cpu()) else {
-        return interrupt;
+        return true;
     };
-    // SAFETY: as above.
-    unsafe { write_pmcr(sysreg::read_pmcr_el0() & !PMCR_E) };
-    let mut samples = 0u32;
+    pmu.stop_all();
     for (idx, state) in pmu.counters.iter().enumerate() {
+        // The event may have been throttled with its group a moment ago, for
+        // the overflow of another one: its own still counts.
         let flags = state.flags.load(Ordering::Acquire);
-        let live = OWNED | RUNNING;
-        if overflowed & (1u64 << idx) == 0 || flags & live != live {
+        if overflowed & (1u64 << idx) == 0 || flags & OWNED == 0 {
             continue;
         }
         pmu.update(idx as u8);
         let last_period = state.last_period.load(Ordering::Relaxed);
         let ended = pmu.set_period(idx as u8);
-        interrupt.user_pages |= flags & USER != 0;
+        pmu.programmed(flags);
         if ended && flags & SAMPLING != 0 {
-            state.overflow_period.store(last_period, Ordering::Relaxed);
-            samples |= 1 << idx;
+            client.overflow(idx, last_period);
         }
     }
-    if samples != 0 {
-        overflow(samples);
-    }
+    client.deliver();
     if pmu.used.load(Ordering::Acquire) != 0 {
         pmu.resume_all();
     }
-    interrupt
+    true
 }
 
-/// The period that ended with the last overflow of a counter of `cpu`
-/// (`data->period`).
-pub fn last_overflow_period(cpu: usize, idx: usize) -> u64 {
-    cpu_pmu(cpu)
-        .and_then(|pmu| pmu.counters.get(idx))
-        .map_or(0, |state| state.overflow_period.load(Ordering::Relaxed))
+/// Whether a counter of `cpu` that EL0 reads was programmed anew since
+/// [`take_user_pages`], by the interrupt, the end of a throttle or a change of
+/// its period.
+pub fn user_pages_stale(cpu: usize) -> bool {
+    cpu_pmu(cpu).is_some_and(|pmu| pmu.user_pages.load(Ordering::Acquire))
+}
+
+/// [`user_pages_stale`], for a caller that brings the pages of the events on
+/// `cpu` up to date now.
+pub fn take_user_pages(cpu: usize) -> bool {
+    cpu_pmu(cpu).is_some_and(|pmu| pmu.user_pages.swap(false, Ordering::AcqRel))
 }
 
 /// The counters of `cpu` that events have (`used_mask`).
@@ -1026,7 +1058,11 @@ pub fn cpu_pm_exit() {
             let flags = state.flags.fetch_and(!SUSPENDED, Ordering::AcqRel);
             if flags & SUSPENDED != 0 {
                 pmu.start(idx as u8);
+                pmu.programmed(flags);
             }
+        }
+        if pmu.used.load(Ordering::Acquire) != 0 {
+            pmu.resume_all();
         }
     });
 }

@@ -83,48 +83,6 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
         {
             return Err("perf multiplex timer quantum boundary is incorrect");
         }
-        if crate::perf_event::remaining_sample_period_for_test(100_000, 25_000) != 75_000
-            || crate::perf_event::remaining_sample_period_for_test(100_000, 100_000) != 1
-            || crate::perf_event::remaining_sample_period_for_test(100_000, 125_000) != 1
-        {
-            return Err("perf sampled period-left accounting is incorrect");
-        }
-        let mut regs = [0; 34];
-        #[cfg(target_arch = "x86_64")]
-        {
-            regs[6] = 0x1010;
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            regs[29] = 0x1010;
-        }
-        let unwind_state = narf_interrupts::InterruptedUserState {
-            user: true,
-            abi: 1,
-            ip: 0x999,
-            sp: 0x1000,
-            regs,
-        };
-        let mut unwind_stack = [0u8; 48];
-        unwind_stack[16..24].copy_from_slice(&0x1020u64.to_ne_bytes());
-        unwind_stack[24..32].copy_from_slice(&0xaaau64.to_ne_bytes());
-        unwind_stack[32..40].copy_from_slice(&0u64.to_ne_bytes());
-        unwind_stack[40..48].copy_from_slice(&0xbbbu64.to_ne_bytes());
-        if crate::perf_event::unwind_user_callchain_for_test(0x999, &unwind_state, &unwind_stack)
-            != [0x999, 0xaaa, 0xbbb]
-        {
-            return Err("perf frame-pointer unwind did not recover caller symbols");
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        {
-            if crate::perf_event::frequency_period(20_000, 100_000, 10_000) != 20_000
-                || crate::perf_event::frequency_period(20_000, 100_000, 40_000) != 5_000
-                || crate::perf_event::frequency_period(20_000, 100_000, 2_500) != 80_000
-            {
-                return Err("perf frequency controller ratio or slew bounds are wrong");
-            }
-        }
         if core::mem::size_of::<PerfEventAttr>() != 144
             || core::mem::offset_of!(PerfEventAttr, config) != 8
             || core::mem::offset_of!(PerfEventAttr, flags) != 40
@@ -365,23 +323,21 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             _ => return Err("perf_event_open(unknown flags) did not return EINVAL"),
         }
 
-        let oversized_stack = PerfEventAttr {
-            sample_period_or_freq: 1000,
-            sample_type: 1 << 13,
-            sample_stack_user: 8193,
-            ..attr
-        };
-        match call(
-            Syscall::PerfEventOpen.raw(),
-            a3(
-                &oversized_stack as *const _ as u64,
-                0,
-                -1i32 as u64,
-                -1i32 as u64,
-            ),
-        ) {
-            Some(E2BIG) => {}
-            _ => return Err("perf_event_open did not reject an unbounded IRQ stack snapshot"),
+        // A stack dump is of whole words and fits a record's 16-bit size.
+        for sample_stack_user in [12, u32::from(u16::MAX), 1 << 16] {
+            let bad_stack = PerfEventAttr {
+                sample_period_or_freq: 1000,
+                sample_type: 1 << 13,
+                sample_stack_user,
+                ..attr
+            };
+            match call(
+                Syscall::PerfEventOpen.raw(),
+                a3(&bad_stack as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
+            ) {
+                Some(EINVAL) => {}
+                _ => return Err("perf_event_open took a stack size that Linux refuses"),
+            }
         }
 
         // PERF_SAMPLE_WEIGHT and PERF_SAMPLE_WEIGHT_STRUCT are two views of
@@ -1268,10 +1224,9 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
                 Some(fd) if fd >= 0 => fd as u32,
                 _ => return Err("disabled hardware sampling event was not admitted"),
             };
-            #[cfg(target_arch = "x86_64")]
-            let new_period = 4096u64;
-            #[cfg(target_arch = "aarch64")]
-            let new_period = 1u64 << 39;
+            // Too long to end while the test runs: the overflows below are its
+            // own.
+            let new_period = 1u64 << 40;
             if call(
                 Syscall::Ioctl.raw(),
                 a2(
@@ -1283,17 +1238,18 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
             {
                 return Err("PERF_EVENT_IOC_PERIOD rejected an exact disabled update");
             }
-            let zero_period = 0u64;
-            if call(
-                Syscall::Ioctl.raw(),
-                a2(
-                    period_fd as u64,
-                    PERF_EVENT_IOC_PERIOD,
-                    &zero_period as *const u64 as u64,
-                ),
-            ) != Some(EINVAL)
-            {
-                return Err("PERF_EVENT_IOC_PERIOD accepted a zero period");
+            let set_period = |period: u64| {
+                call(
+                    Syscall::Ioctl.raw(),
+                    a2(
+                        period_fd as u64,
+                        PERF_EVENT_IOC_PERIOD,
+                        &period as *const u64 as u64,
+                    ),
+                )
+            };
+            if set_period(0) != Some(EINVAL) || set_period(1 << 63) != Some(EINVAL) {
+                return Err("PERF_EVENT_IOC_PERIOD accepted a period that is none");
             }
 
             if call(
@@ -1304,6 +1260,12 @@ fn smoke_abi_perf_event_open_validation() -> TestResult {
                     != Some((true, 2, false))
             {
                 return Err("PERF_EVENT_IOC_REFRESH did not arm two overflows");
+            }
+            if set_period(1 << 41) != Some(0)
+                || crate::perf_event::event_refresh_state_for_test(period_fd)
+                    != Some((true, 2, false))
+            {
+                return Err("PERF_EVENT_IOC_PERIOD failed on a running event");
             }
             let task = crate::handlers::current_task_id();
             crate::perf_event::sample_from_irq_for_test(task, 0x1111);
@@ -1886,8 +1848,9 @@ fn smoke_perf_software_switch_migration() -> TestResult {
 }
 kernel_test_in!("syscall_abi/perf", smoke_perf_software_switch_migration);
 
-/// An explicit cgroup move counts one cgroup switch for the moved task;
-/// a same-cgroup write counts nothing.
+/// A context switch to a task of another cgroup counts one cgroup switch, for
+/// the task that leaves the CPU (`perf_event_task_sched_out`). A switch within
+/// a cgroup counts none, nor does moving a task to another one.
 #[cfg(feature = "cgroup")]
 fn smoke_perf_software_cgroup_switch_counts() -> TestResult {
     with_setup(|| {
@@ -1934,14 +1897,29 @@ fn smoke_perf_software_cgroup_switch_counts() -> TestResult {
             }
             narf_filesystem::cgroupfs::attach_by_path("/t_perf_cg", FAKE_TASK)
                 .map_err(|_| "attaching the test task to the perf test cgroup failed")?;
-            if read_count()? != base + 1 {
-                return Err("explicit cgroup move did not count exactly one switch");
+            if read_count()? != base {
+                return Err("moving a task to another cgroup counted a cgroup switch");
             }
-            // A same-cgroup write is not a move: no count.
-            narf_filesystem::cgroupfs::attach_by_path("/t_perf_cg", FAKE_TASK)
-                .map_err(|_| "re-attaching to the same cgroup failed")?;
+            // `next` runs on this CPU after `prev`. With interrupts off, no
+            // switch of the scheduler's own comes in between.
+            let switch = |prev: u64, next: u64| {
+                narf_lib::sync::without_interrupts(|| {
+                    crate::perf_event::on_task_switch(prev, false);
+                    crate::perf_event::on_task_switch(next, true);
+                });
+            };
+            switch(FAKE_TASK, FAKE_TASK);
+            if read_count()? != base {
+                return Err("a switch within a cgroup counted a cgroup switch");
+            }
+            // The other task is in the root.
+            switch(FAKE_TASK, FAKE_TASK + 1);
             if read_count()? != base + 1 {
-                return Err("same-cgroup write counted a switch");
+                return Err("a switch to another cgroup did not count for the outgoing task");
+            }
+            switch(FAKE_TASK + 1, FAKE_TASK);
+            if read_count()? != base + 1 {
+                return Err("a switch from another cgroup counted for the incoming task");
             }
             Ok(())
         })();
@@ -2502,94 +2480,6 @@ kernel_test_in!(
     smoke_abi_perf_events_end_at_an_exec_that_is_not_dumpable
 );
 
-#[cfg(target_arch = "aarch64")]
-fn smoke_abi_perf_pmuv3_frequency_adaptation_gate() -> TestResult {
-    with_setup(|| {
-        // #987: the frequency-adaptation decision for cycle-counter
-        // events, exercised through the same pure composition
-        // adjust_frequency_period applies. Reference rate shaped like
-        // QEMU virt's CNTFRQ; target 1000 Hz, so the architectural
-        // anchor period is 62_500 ticks and the backend floor 10_000.
-        const REF_HZ: u64 = 62_500_000;
-        const FREQ: u64 = 1_000;
-        const MINIMUM: u64 = 10_000;
-        const ANCHOR: u64 = REF_HZ / FREQ;
-        let gated = |current: u64, loaded: u64, elapsed: u64| {
-            crate::perf_event::frequency_next_period(
-                current, loaded, FREQ, elapsed, REF_HZ, MINIMUM,
-            )
-        };
-        // The pre-fix composition: raw ratio + floor, no consistency
-        // gate. Included so the fixture proves its distorted inputs
-        // really are the livelock inputs.
-        let ungated = |current: u64, elapsed: u64| {
-            crate::perf_event::frequency_period(current, FREQ, elapsed).max(MINIMUM)
-        };
-
-        // Consistency predicate: implied rate exactly at reference / 4
-        // is still consistent; one ns past it is not. A pair with no
-        // recorded period carries no evidence.
-        if !crate::perf_event::frequency_elapsed_consistent(ANCHOR, 4_000_000, REF_HZ)
-            || crate::perf_event::frequency_elapsed_consistent(ANCHOR, 4_000_001, REF_HZ)
-            || crate::perf_event::frequency_elapsed_consistent(0, 1_000_000, REF_HZ)
-        {
-            return Err("perf frequency consistency bound is wrong");
-        }
-
-        // Clocks agree: steady state, a legitimate shrink from a grown
-        // period back to the anchor, a growth step, and a shrink at the
-        // consistency boundary all reproduce the pre-fix values exactly.
-        if gated(ANCHOR, ANCHOR, 1_000_000) != ungated(ANCHOR, 1_000_000)
-            || gated(250_000, 250_000, 4_000_000) != ungated(250_000, 4_000_000)
-            || gated(ANCHOR, ANCHOR, 250_000) != ungated(ANCHOR, 250_000)
-            || gated(ANCHOR, ANCHOR, 4_000_000) != ungated(ANCHOR, 4_000_000)
-            || gated(ANCHOR, ANCHOR, 1_000_000) != ANCHOR
-            || gated(250_000, 250_000, 4_000_000) != ANCHOR
-        {
-            return Err("perf frequency gate changed matched-clock adaptation");
-        }
-
-        // Mismatched clocks: the pair claims the counter needed 8 ms to
-        // advance one anchor period (implied rate REF_HZ / 8). The raw
-        // composition shrinks a full 4x step on it; the gate holds.
-        if ungated(ANCHOR, 8_000_000) != ANCHOR / 4 || gated(ANCHOR, ANCHOR, 8_000_000) != ANCHOR {
-            return Err("perf frequency gate did not refuse a distorted shrink");
-        }
-
-        // A persistent distortion collapses the ungated composition to
-        // the 10_000 floor within a few samples — the #987 livelock
-        // state — while the gated composition never moves.
-        let mut raw = ANCHOR;
-        let mut held = ANCHOR;
-        for _ in 0..100 {
-            raw = ungated(raw, 8_000_000);
-            held = gated(held, held, 8_000_000);
-        }
-        if raw != MINIMUM || held != ANCHOR {
-            return Err("perf frequency gate did not stop the walk to the floor");
-        }
-
-        // The floor binds even when a consistent pair demands less
-        // (100 kHz target against a 62.5 MHz counter anchors at 625),
-        // and an uncalibrated reference (0 Hz) fails open to the
-        // pre-fix composition rather than wedging adaptation.
-        if crate::perf_event::frequency_next_period(
-            MINIMUM, MINIMUM, 100_000, 160_000, REF_HZ, MINIMUM,
-        ) != MINIMUM
-            || crate::perf_event::frequency_next_period(ANCHOR, ANCHOR, FREQ, 8_000_000, 0, MINIMUM)
-                != ungated(ANCHOR, 8_000_000)
-        {
-            return Err("perf frequency floor or uncalibrated-reference path is wrong");
-        }
-        Ok(())
-    })
-}
-#[cfg(target_arch = "aarch64")]
-kernel_test_in!(
-    "syscall_abi/perf",
-    smoke_abi_perf_pmuv3_frequency_adaptation_gate
-);
-
 /// `perf_check_permission`: paranoid gates kernel/CPU-wide/raw events and
 /// a named task needs ptrace access. The sysctl used to be stored but
 /// never consulted by `perf_event_open`, so an unprivileged task could
@@ -2638,6 +2528,23 @@ fn smoke_abi_perf_paranoid_permission() -> TestResult {
         if open(&dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, 0), -1, 0) != Some(EACCES) {
             return Err("paranoid 2 admitted a CPU-wide event unprivileged");
         }
+        // Kernel addresses: in a call chain, unless its kernel part is excluded
+        // too, and physical ones.
+        const CALLCHAIN: u64 = 1 << 5;
+        const PHYS_ADDR: u64 = 1 << 19;
+        const EXCLUDE_CALLCHAIN_KERNEL: u64 = 1 << 21;
+        for sample_type in [CALLCHAIN, PHYS_ADDR] {
+            if open(&dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, sample_type), 0, -1) != Some(EACCES) {
+                return Err("paranoid 2 admitted samples of kernel addresses unprivileged");
+            }
+        }
+        let user_chain = PERF_ATTR_FLAG_EXCLUDE_KERNEL | EXCLUDE_CALLCHAIN_KERNEL;
+        match open(&dummy(user_chain, CALLCHAIN), 0, -1) {
+            Some(fd) if fd >= 0 => {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            _ => return Err("paranoid 2 refused a user-only call chain"),
+        }
         // Raw samples refused at every level above -1.
         if open(&dummy(PERF_ATTR_FLAG_EXCLUDE_KERNEL, 1 << 10), 0, -1) != Some(EACCES) {
             return Err("paranoid 2 admitted PERF_SAMPLE_RAW unprivileged");
@@ -2669,3 +2576,56 @@ fn smoke_abi_perf_paranoid_permission() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/perf", smoke_abi_perf_paranoid_permission);
+
+/// `get_callchain_buffers`: an event may not ask for longer call chains than
+/// `kernel.perf_event_max_stack`, and one that samples none may ask for
+/// anything. `defer_callchain` is accepted, as in Linux.
+fn smoke_abi_perf_sample_max_stack() -> TestResult {
+    with_setup(|| {
+        use narf_filesystem::procfs::sys_kernel::perf_event_max_stack;
+        use narf_linux_perf_uapi::{PERF_ATTR_FLAG_DEFER_CALLCHAIN, PERF_ATTR_FLAG_DEFER_OUTPUT};
+        const CALLCHAIN: u64 = 1 << 5;
+        const EOVERFLOW: i64 = -crate::errno::EOVERFLOW;
+        let limit = u16::try_from(perf_event_max_stack());
+        let Some(limit) = limit.ok().filter(|&limit| limit < u16::MAX) else {
+            return Err("kernel.perf_event_max_stack is above every sample_max_stack");
+        };
+        let open = |sample_type: u64, sample_max_stack: u16, flags: u64| {
+            let attr = PerfEventAttr {
+                type_: PERF_TYPE_SOFTWARE,
+                size: core::mem::size_of::<PerfEventAttr>() as u32,
+                config: PERF_COUNT_SW_DUMMY,
+                sample_type,
+                sample_max_stack,
+                flags,
+                ..PerfEventAttr::default()
+            };
+            let result = call(
+                Syscall::PerfEventOpen.raw(),
+                a3(&attr as *const _ as u64, 0, -1i32 as u64, -1i32 as u64),
+            );
+            if let Some(fd) = result.filter(|&fd| fd >= 0) {
+                let _ = call(Syscall::Close.raw(), a0(fd as u64));
+            }
+            result
+        };
+        let admitted = |result: Option<i64>| result.is_some_and(|fd| fd >= 0);
+        if open(CALLCHAIN, limit + 1, 0) != Some(EOVERFLOW)
+            || open(CALLCHAIN, u16::MAX, 0) != Some(EOVERFLOW)
+        {
+            return Err("perf_event_open took a chain longer than perf_event_max_stack");
+        }
+        if !admitted(open(CALLCHAIN, limit, 0)) || !admitted(open(CALLCHAIN, 0, 0)) {
+            return Err("perf_event_open refused a chain within perf_event_max_stack");
+        }
+        if !admitted(open(0, u16::MAX, 0)) {
+            return Err("sample_max_stack was checked without PERF_SAMPLE_CALLCHAIN");
+        }
+        let deferred = PERF_ATTR_FLAG_DEFER_CALLCHAIN | PERF_ATTR_FLAG_DEFER_OUTPUT;
+        if !admitted(open(CALLCHAIN, 0, deferred)) {
+            return Err("perf_event_open refused defer_callchain");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_sample_max_stack);

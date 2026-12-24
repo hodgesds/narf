@@ -192,9 +192,12 @@ pub unsafe fn write_icc_eoir1_el1(iar: u64) {
 #[inline]
 pub unsafe fn write_icc_sgi1r_el1(value: u64) {
     compiler_fence(Ordering::SeqCst);
+    // Linux `gic_ipi_send_mask`: `dsb(ishst)` so that the target sees what was
+    // stored for it before the interrupt, `isb` so that the write takes effect
+    // now.
     // SAFETY: caller-asserted SGI dispatch.
     unsafe {
-        asm!("msr icc_sgi1r_el1, {v}", v = in(reg) value,
+        asm!("dsb ishst", "msr icc_sgi1r_el1, {v}", "isb", v = in(reg) value,
              options(nostack, preserves_flags));
     }
     compiler_fence(Ordering::SeqCst);
@@ -357,8 +360,8 @@ pub unsafe fn read_tcr_el1() -> u64 {
 /// doesn't enable by default.
 ///
 /// # Safety
-/// On CPUs without MTE (ID_AA64PFR1_EL1.MTE == 0), this raises #UD.
-/// Callers must gate on `Features::probe().mte > 0`.
+/// On CPUs below MTE level 2 (ID_AA64PFR1_EL1.MTE < 2), this raises #UD.
+/// Callers must gate on `Features::probe().mte >= 2`.
 #[inline]
 pub unsafe fn write_gcr_el1(value: u64) {
     compiler_fence(Ordering::SeqCst);

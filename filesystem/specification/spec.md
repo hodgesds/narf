@@ -4818,7 +4818,19 @@ pub fn set_perf_event_paranoid(n: i32) -> Result<(), FsError>; // -1..=3, else I
 pub const PERF_EVENT_MLOCK_KB_DEFAULT: i32;                     // 512 + PAGE_SIZE / 1024 = 516
 pub fn perf_event_mlock_kb() -> i32;     // live kernel.perf_event_mlock_kb
 pub fn set_perf_event_mlock_kb(kb: i32);
+pub fn perf_event_max_stack() -> i32;    // live kernel.perf_event_max_stack; boots 127
+pub fn perf_event_max_contexts_per_stack() -> i32; // boots 8
+pub struct PerfCallchainUser;            // an event that samples call chains
+impl PerfCallchainUser {
+    pub fn new(max_stack: i32) -> Option<Self>; // None (EOVERFLOW) above the limit
+    pub fn max_contexts(&self) -> i32;
+}
 ```
+
+`kernel.perf_event_max_stack` (0 to 655360) and
+`kernel.perf_event_max_contexts_per_stack` (0 to 1000) are Linux's
+`callchain_sysctl_table`: 0644 `proc_dointvec_minmax` ints. A value out of range
+is `EINVAL`; one in range is `EBUSY` while any `PerfCallchainUser` lives.
 
 `kernel.perf_user_access` (aarch64 with a PMU; 0644, 0 or 1, else `EINVAL`;
 boots 0) lets user space read the counters of events that ask for it
@@ -4830,6 +4842,13 @@ page). Any int is accepted, a negative one included (Linux shifts and widens
 it to an unsigned long, an effectively unlimited allowance); text that is not
 an int is `EINVAL`. Perf charges each user up to that many KiB of ring buffer
 per online CPU before charging the mapping address space (`userspace/` §3.1).
+
+`kernel.perf_event_max_sample_rate` and `kernel.perf_cpu_time_max_percent` are
+0644 `proc_dointvec_minmax` ints over `narf_lib::perf_limits::LIMITS`, which boot
+at 100000 and 25. The rate is at least 1 and refuses a write (`EINVAL`) while the
+percentage is 0 or 100, which switch the time throttle off with Linux's warning;
+the percentage is 0 to 100, and a write of either recomputes the allowed length
+of a sample. Both can be given on the command line as `sysctl.kernel.*`.
 
 `kallsyms_show_value` is `kernel/ksyms_common.c`'s: `kptr_restrict` 0 shows
 values when `perf_event_paranoid <= 1`, else falls through to 1; 1 shows them
@@ -4849,7 +4868,7 @@ file mode allowed) and anything else is `EINVAL`. It boots at **0** and
 user profiles its own tasks in user mode and reads zeros from
 `/proc/kallsyms`; kernel samples need `CAP_PERFMON`, addresses `CAP_SYSLOG`.
 `sysctl.kernel.perf_event_paranoid=1` on the kernel command line
-(`do_sysctl_args`; `apply_boot_args` reads this one name) or a write of 1
+(`do_sysctl_args`; `apply_boot_args` reads this name and the two above) or a write of 1
 lets every user profile the kernel for its own tasks and, at
 `kptr_restrict` 0, read the addresses that takes.
 `kernel.dmesg_restrict` is a read-only 1, the value of a Linux built with

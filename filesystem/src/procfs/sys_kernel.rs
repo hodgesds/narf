@@ -664,6 +664,109 @@ pub fn set_perf_event_mlock_kb(kb: i32) {
     PERF_EVENT_MLOCK_KB.store(kb, Ordering::Release);
 }
 
+/// Boot value of `kernel.perf_event_max_stack` (`PERF_MAX_STACK_DEPTH`).
+pub const PERF_EVENT_MAX_STACK_DEFAULT: i32 = 127;
+/// Boot value of `kernel.perf_event_max_contexts_per_stack`
+/// (`PERF_MAX_CONTEXTS_PER_STACK`).
+pub const PERF_EVENT_MAX_CONTEXTS_DEFAULT: i32 = 8;
+
+/// The limits of perf's call chains and the events they hold for
+/// (`kernel/events/callchain.c`).
+struct PerfCallchain {
+    /// `nr_callchain_events`.
+    events: usize,
+    /// `sysctl_perf_event_max_stack`.
+    max_stack: i32,
+    /// `sysctl_perf_event_max_contexts_per_stack`.
+    max_contexts: i32,
+}
+
+/// `callchain_mutex` and what it guards.
+static PERF_CALLCHAIN: IrqSafeSpinLock<PerfCallchain> = IrqSafeSpinLock::new(PerfCallchain {
+    events: 0,
+    max_stack: PERF_EVENT_MAX_STACK_DEFAULT,
+    max_contexts: PERF_EVENT_MAX_CONTEXTS_DEFAULT,
+});
+
+/// The live `kernel.perf_event_max_stack`: how many addresses a call chain
+/// has at most, and what an event that names no limit gets.
+pub fn perf_event_max_stack() -> i32 {
+    PERF_CALLCHAIN.lock().max_stack
+}
+
+/// The live `kernel.perf_event_max_contexts_per_stack`: how many context
+/// markers a call chain has at most.
+pub fn perf_event_max_contexts_per_stack() -> i32 {
+    PERF_CALLCHAIN.lock().max_contexts
+}
+
+/// An event that samples call chains (`get_callchain_buffers`,
+/// `put_callchain_buffers` on drop). While there is one, neither limit can be
+/// changed.
+#[derive(Debug)]
+pub struct PerfCallchainUser {
+    max_contexts: i32,
+}
+
+impl PerfCallchainUser {
+    /// For an event of up to `max_stack` addresses; `None` if the limit is
+    /// lower, which `perf_event_open` reports as `EOVERFLOW`.
+    pub fn new(max_stack: i32) -> Option<Self> {
+        let mut callchain = PERF_CALLCHAIN.lock();
+        if max_stack > callchain.max_stack {
+            return None;
+        }
+        callchain.events += 1;
+        Some(Self {
+            max_contexts: callchain.max_contexts,
+        })
+    }
+
+    /// `kernel.perf_event_max_contexts_per_stack`, for as long as this lives.
+    pub fn max_contexts(&self) -> i32 {
+        self.max_contexts
+    }
+}
+
+impl Drop for PerfCallchainUser {
+    fn drop(&mut self) {
+        PERF_CALLCHAIN.lock().events -= 1;
+    }
+}
+
+/// `perf_event_max_stack_handler`: the value is checked first, and a good one
+/// is still refused, with `EBUSY`, while an event samples call chains.
+fn write_perf_callchain_limit(
+    v: &str,
+    max: i64,
+    limit: impl FnOnce(&mut PerfCallchain) -> &mut i32,
+) -> Result<(), FsError> {
+    let new = parse_dointvec_minmax(v, 0, max)?;
+    let mut guard = PERF_CALLCHAIN.lock();
+    let callchain: &mut PerfCallchain = &mut guard;
+    if callchain.events != 0 {
+        return Err(FsError::Busy);
+    }
+    *limit(callchain) = new as i32;
+    Ok(())
+}
+
+fn read_perf_event_max_stack() -> String {
+    format!("{}\n", perf_event_max_stack())
+}
+/// `extra1 = SYSCTL_ZERO`, `extra2 = &six_hundred_forty_kb`.
+fn write_perf_event_max_stack(v: &str) -> Result<(), FsError> {
+    write_perf_callchain_limit(v, 640 * 1024, |callchain| &mut callchain.max_stack)
+}
+
+fn read_perf_event_max_contexts_per_stack() -> String {
+    format!("{}\n", perf_event_max_contexts_per_stack())
+}
+/// `extra1 = SYSCTL_ZERO`, `extra2 = SYSCTL_ONE_THOUSAND`.
+fn write_perf_event_max_contexts_per_stack(v: &str) -> Result<(), FsError> {
+    write_perf_callchain_limit(v, 1000, |callchain| &mut callchain.max_contexts)
+}
+
 fn read_kptr_restrict() -> String {
     format!("{}\n", kptr_restrict())
 }
@@ -694,8 +797,10 @@ fn write_perf_event_paranoid(v: &str) -> Result<(), FsError> {
     set_perf_event_paranoid(n)
 }
 
-/// `do_sysctl_args` for `sysctl.kernel.perf_event_paranoid=` on the kernel
-/// command line, once at boot. A value the file refuses changes nothing.
+/// `do_sysctl_args` for `sysctl.kernel.perf_event_paranoid=`,
+/// `sysctl.kernel.perf_event_max_sample_rate=` and
+/// `sysctl.kernel.perf_cpu_time_max_percent=` on the kernel command line, once
+/// at boot. A value the file refuses changes nothing.
 fn apply_boot_args() {
     static APPLIED: AtomicBool = AtomicBool::new(false);
     if APPLIED.swap(true, Ordering::AcqRel) {
@@ -703,6 +808,12 @@ fn apply_boot_args() {
     }
     if let Some(value) = narf_boot::args().value("sysctl.kernel.perf_event_paranoid") {
         let _ = write_perf_event_paranoid(value.trim());
+    }
+    if let Some(value) = narf_boot::args().value("sysctl.kernel.perf_event_max_sample_rate") {
+        let _ = write_perf_event_max_sample_rate(value.trim());
+    }
+    if let Some(value) = narf_boot::args().value("sysctl.kernel.perf_cpu_time_max_percent") {
+        let _ = write_perf_cpu_time_max_percent(value.trim());
     }
 }
 
@@ -725,6 +836,37 @@ fn read_perf_event_mlock_kb() -> String {
 fn write_perf_event_mlock_kb(v: &str) -> Result<(), FsError> {
     let kb = parse_dointvec_minmax(v, i64::from(i32::MIN), i64::from(i32::MAX))?;
     set_perf_event_mlock_kb(kb as i32);
+    Ok(())
+}
+
+/// `perf_event_max_sample_rate_handler` (`kernel/events/core.c`). The rate
+/// also falls by itself when the samples take too long
+/// ([`narf_lib::perf_limits::sample_event_took`]).
+fn read_perf_event_max_sample_rate() -> String {
+    format!("{}\n", narf_lib::perf_limits::LIMITS.max_sample_rate())
+}
+/// A `proc_dointvec_minmax` from 1 (`SYSCTL_ONE`), refused with `EINVAL` while
+/// `kernel.perf_cpu_time_max_percent` is 0 or 100.
+fn write_perf_event_max_sample_rate(v: &str) -> Result<(), FsError> {
+    let rate = parse_dointvec_minmax(v, 1, i64::from(i32::MAX))?;
+    narf_lib::perf_limits::LIMITS
+        .set_max_sample_rate(rate as i32)
+        .map_err(|_| FsError::InvalidData)
+}
+
+fn read_perf_cpu_time_max_percent() -> String {
+    format!("{}\n", narf_lib::perf_limits::LIMITS.cpu_time_max_percent())
+}
+/// `perf_cpu_time_max_percent_handler`: a `proc_dointvec_minmax` from 0 to 100,
+/// either of which switches the throttle off, with Linux's warning.
+fn write_perf_cpu_time_max_percent(v: &str) -> Result<(), FsError> {
+    let percent = parse_dointvec_minmax(v, 0, 100)?;
+    let throttle = narf_lib::perf_limits::LIMITS
+        .set_cpu_time_max_percent(percent as i32)
+        .map_err(|_| FsError::InvalidData)?;
+    if !throttle {
+        narf_console::klog!("perf: Dynamic interrupt throttling disabled, can hang your system!");
+    }
     Ok(())
 }
 
@@ -1113,6 +1255,31 @@ pub fn register_all() {
         path: "kernel/perf_event_mlock_kb",
         read: read_perf_event_mlock_kb,
         write: Some(write_perf_event_mlock_kb),
+        perms: 0o644,
+    });
+    // `kernel/events/callchain.c::callchain_sysctl_table`.
+    register_sysctl(SysctlEntry {
+        path: "kernel/perf_event_max_stack",
+        read: read_perf_event_max_stack,
+        write: Some(write_perf_event_max_stack),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/perf_event_max_contexts_per_stack",
+        read: read_perf_event_max_contexts_per_stack,
+        write: Some(write_perf_event_max_contexts_per_stack),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/perf_event_max_sample_rate",
+        read: read_perf_event_max_sample_rate,
+        write: Some(write_perf_event_max_sample_rate),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/perf_cpu_time_max_percent",
+        read: read_perf_cpu_time_max_percent,
+        write: Some(write_perf_cpu_time_max_percent),
         perms: 0o644,
     });
     // drivers/perf/arm_pmuv3.c `armv8_pmu_sysctl_table`, registered with the
@@ -1626,6 +1793,139 @@ fn smoke_kernel_perf_event_mlock_kb() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_kernel",
     smoke_kernel_perf_event_mlock_kb
+);
+
+/// perf_event_max_sample_rate and perf_cpu_time_max_percent are 0644 files
+/// with Linux's bounds, and a share of 0 or 100 makes the rate read-only.
+fn smoke_kernel_perf_sampling_limits() -> TestResult {
+    use narf_lib::perf_limits::LIMITS;
+    register_all();
+    let (rate_before, percent_before) = (LIMITS.max_sample_rate(), LIMITS.cpu_time_max_percent());
+    let verdict = (|| {
+        let rate = lookup_sys("kernel/perf_event_max_sample_rate")
+            .ok_or("perf_event_max_sample_rate not found")?;
+        let percent = lookup_sys("kernel/perf_cpu_time_max_percent")
+            .ok_or("perf_cpu_time_max_percent not found")?;
+        if rate.perms() != 0o644
+            || percent.perms() != 0o644
+            || !rate.writable()
+            || !percent.writable()
+        {
+            return Err("the perf sampling limits are not writable 0644 files");
+        }
+        if percent.write(b"25\n").is_err() || rate.write(b"50000\n").is_err() {
+            return Err("a perf sampling limit refused a valid value");
+        }
+        if read_sys("kernel/perf_event_max_sample_rate").as_deref() != Some("50000\n")
+            || read_sys("kernel/perf_cpu_time_max_percent").as_deref() != Some("25\n")
+        {
+            return Err("a perf sampling limit does not read back");
+        }
+        let refused = |file: &dyn super::ProcFile, text: &[u8]| {
+            matches!(file.write(text), Err(FsError::InvalidData))
+        };
+        if !refused(&*rate, b"0\n")
+            || !refused(&*rate, b"-1\n")
+            || !refused(&*rate, b"2147483648\n")
+            || !refused(&*percent, b"101\n")
+            || !refused(&*percent, b"-1\n")
+        {
+            return Err("a perf sampling limit took a value out of its range");
+        }
+        for off in [b"0\n".as_slice(), b"100\n".as_slice()] {
+            if percent.write(off).is_err() || !refused(&*rate, b"60000\n") {
+                return Err("the sample rate could be written with the throttle off");
+            }
+        }
+        if LIMITS.max_sample_rate() != 50_000 {
+            return Err("a refused write changed the sample rate");
+        }
+        Ok(())
+    })();
+    let _ = LIMITS.set_cpu_time_max_percent(narf_lib::perf_limits::DEFAULT_CPU_TIME_MAX_PERCENT);
+    let _ = LIMITS.set_max_sample_rate(rate_before);
+    let _ = LIMITS.set_cpu_time_max_percent(percent_before);
+    match verdict {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_perf_sampling_limits
+);
+
+/// The call-chain limits boot at 127 and 8, take 0 to 640 Ki and 0 to 1000,
+/// and refuse a change with EBUSY, after the range check, while an event
+/// samples call chains. An event over the limit is refused.
+fn smoke_kernel_perf_callchain_limits() -> TestResult {
+    register_all();
+    if PERF_CALLCHAIN.lock().events != 0 {
+        return TestResult::Skip("an event samples call chains");
+    }
+    let before = (perf_event_max_stack(), perf_event_max_contexts_per_stack());
+    let verdict = (|| {
+        if before
+            != (
+                PERF_EVENT_MAX_STACK_DEFAULT,
+                PERF_EVENT_MAX_CONTEXTS_DEFAULT,
+            )
+        {
+            return Err("the call-chain limits do not boot at 127 and 8");
+        }
+        for (path, top) in [
+            ("kernel/perf_event_max_stack", 655_360),
+            ("kernel/perf_event_max_contexts_per_stack", 1000),
+        ] {
+            let f = lookup_sys(path).ok_or("a call-chain limit is missing")?;
+            if f.perms() != 0o644 || !f.writable() {
+                return Err("a call-chain limit is not a writable 0644 file");
+            }
+            let over = format!("{}\n", top + 1);
+            if !matches!(f.write(over.as_bytes()), Err(FsError::InvalidData))
+                || !matches!(f.write(b"-1\n"), Err(FsError::InvalidData))
+            {
+                return Err("a call-chain limit took a value out of range");
+            }
+            let top = format!("{top}\n");
+            if f.write(b"0\n").is_err()
+                || f.write(top.as_bytes()).is_err()
+                || read_sys(path).as_deref() != Some(top.as_str())
+            {
+                return Err("a call-chain limit did not take the ends of its range");
+            }
+            if f.write(b"5\n").is_err() {
+                return Err("a call-chain limit did not take 5");
+            }
+            let user = PerfCallchainUser::new(5).ok_or("an event within the limit was refused")?;
+            if !matches!(f.write(b"6\n"), Err(FsError::Busy))
+                || !matches!(f.write(b"-1\n"), Err(FsError::InvalidData))
+                || read_sys(path).as_deref() != Some("5\n")
+            {
+                return Err("a call-chain limit changed under an event");
+            }
+            if PerfCallchainUser::new(perf_event_max_stack() + 1).is_some() {
+                return Err("an event over the limit was let in");
+            }
+            drop(user);
+            if f.write(b"6\n").is_err() {
+                return Err("a call-chain limit stayed busy after its last event");
+            }
+        }
+        Ok(())
+    })();
+    {
+        let mut callchain = PERF_CALLCHAIN.lock();
+        (callchain.max_stack, callchain.max_contexts) = before;
+    }
+    match verdict {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_perf_callchain_limits
 );
 
 /// domainname reads back the boot default, "(none)\n".

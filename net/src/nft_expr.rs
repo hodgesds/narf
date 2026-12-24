@@ -13,8 +13,24 @@
 //! expression ends the chain. The nfnetlink rule/set plumbing in
 //! `netlink_netfilter` wires it to userspace.
 
-use alloc::string::String;
 use alloc::vec::Vec;
+
+use crate::netfilter::rules::RuleCounter;
+
+/// `IFNAMSIZ`: bytes of an interface name in a register.
+pub const IFNAMSIZ: u8 = 16;
+
+/// The name of an interface as a register holds it: padded with zeros
+/// (`nft_meta_store_ifname`), as one number, first byte first. No interface
+/// is the empty name.
+pub fn ifname(name: &str) -> u128 {
+    let mut bytes = [0u8; IFNAMSIZ as usize];
+    // The last byte is the terminator.
+    for (to, from) in bytes[..IFNAMSIZ as usize - 1].iter_mut().zip(name.bytes()) {
+        *to = from;
+    }
+    u128::from_be_bytes(bytes)
+}
 
 /// A packet field a payload/meta expression can load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +39,11 @@ pub enum Field {
     Saddr4,
     /// IPv4 destination address (host order).
     Daddr4,
+    /// So many first bytes of the source address, 1 to 3: how nft compares
+    /// with a network of 8, 16 or 24 bits.
+    SaddrNet(u8),
+    /// The same of the destination address.
+    DaddrNet(u8),
     /// IP protocol number.
     Protocol,
     /// Transport source port.
@@ -33,6 +54,11 @@ pub enum Field {
     Iif,
     /// Output interface index (meta oif).
     Oif,
+    /// So many first bytes of the input interface's name (meta iifname):
+    /// [`IFNAMSIZ`], or fewer to compare with the beginning of a name.
+    IifName(u8),
+    /// The same of the output interface's name (meta oifname).
+    OifName(u8),
     /// Packet length in bytes (meta len).
     Len,
     /// Conntrack state bits (meta ct state, simplified).
@@ -61,6 +87,10 @@ pub struct Packet {
     pub iif: u32,
     /// Output interface index.
     pub oif: u32,
+    /// Input interface name ([`ifname`]).
+    pub iifname: u128,
+    /// Output interface name.
+    pub oifname: u128,
     /// Length bytes.
     pub len: u32,
     /// Conntrack state bits.
@@ -75,6 +105,10 @@ impl Field {
         match self {
             Field::Protocol => 1,
             Field::Sport | Field::Dport => 2,
+            Field::SaddrNet(bytes)
+            | Field::DaddrNet(bytes)
+            | Field::IifName(bytes)
+            | Field::OifName(bytes) => usize::from(bytes),
             _ => 4,
         }
     }
@@ -85,17 +119,26 @@ impl Packet {
     /// number, which is how the operands of a rule are read as well.
     /// Header fields are in network order, `meta` and `ct` values in the
     /// host's. `None` when the packet does not have the field.
-    fn load(&self, field: Field) -> Option<u64> {
-        let host = |value: u32| u64::from(u32::from_be_bytes(value.to_ne_bytes()));
+    fn load(&self, field: Field) -> Option<u128> {
+        let host = |value: u32| u128::from(u32::from_be_bytes(value.to_ne_bytes()));
+        // The first `bytes` of a value of `size` bytes.
+        let first = |value: u128, size: u8, bytes: u8| {
+            let dropped = 8 * u32::from(size.saturating_sub(bytes));
+            value.checked_shr(dropped).unwrap_or(0)
+        };
         Some(match field {
-            Field::Saddr4 => u64::from(self.saddr4),
-            Field::Daddr4 => u64::from(self.daddr4),
-            Field::Protocol => u64::from(self.protocol),
+            Field::Saddr4 => u128::from(self.saddr4),
+            Field::Daddr4 => u128::from(self.daddr4),
+            Field::SaddrNet(bytes) => first(u128::from(self.saddr4), 4, bytes),
+            Field::DaddrNet(bytes) => first(u128::from(self.daddr4), 4, bytes),
+            Field::Protocol => u128::from(self.protocol),
             Field::Sport | Field::Dport if self.no_ports => return None,
-            Field::Sport => u64::from(self.sport),
-            Field::Dport => u64::from(self.dport),
+            Field::Sport => u128::from(self.sport),
+            Field::Dport => u128::from(self.dport),
             Field::Iif => host(self.iif),
             Field::Oif => host(self.oif),
+            Field::IifName(bytes) => first(self.iifname, IFNAMSIZ, bytes),
+            Field::OifName(bytes) => first(self.oifname, IFNAMSIZ, bytes),
             Field::Len => host(self.len),
             Field::CtState => host(self.ct_state),
             Field::Mark => host(self.mark),
@@ -121,7 +164,7 @@ pub enum CmpOp {
 }
 
 impl CmpOp {
-    fn apply(self, lhs: u64, rhs: u64) -> bool {
+    fn apply(self, lhs: u128, rhs: u128) -> bool {
         match self {
             CmpOp::Eq => lhs == rhs,
             CmpOp::Neq => lhs != rhs,
@@ -161,38 +204,38 @@ pub enum Expr {
         /// Field to load.
         field: Field,
         /// Mask applied before comparing (all-ones = none).
-        mask: u64,
+        mask: u128,
         /// Operator.
         op: CmpOp,
         /// Value compared against.
-        value: u64,
+        value: u128,
     },
     /// Inclusive range match (nft range expression).
     Range {
         /// Field to load.
         field: Field,
         /// Low end, inclusive.
-        lo: u64,
+        lo: u128,
         /// High end, inclusive.
-        hi: u64,
+        hi: u128,
     },
     /// Terminal verdict expression.
     Verdict(Verdict),
     /// Set lookup (nft `lookup`): the field value must be an
-    /// element of set `set_id` (or must not, when `invert`).
+    /// element of `set` (or must not, when `invert`).
     Lookup {
         /// Field to load.
         field: Field,
-        /// Filter-owned set id (see netfilter::filter::Filter).
-        set_id: u32,
+        /// The set, by its handle in the rule's table.
+        set: u64,
         /// `NFT_LOOKUP_F_INV`.
         invert: bool,
     },
-    /// Counter expression: counts packets/bytes reaching it;
-    /// evaluation continues (accounting lives in the chain).
+    /// Counter expression: counts packets/bytes reaching it (in the rule's
+    /// counter); evaluation continues.
     Counter,
-    /// Jump/goto to a regular chain in the same table.
-    Jump { chain: String, goto: bool },
+    /// Jump/goto to a regular chain in the same table, by its handle.
+    Jump { chain: u64, goto: bool },
     /// Return from a regular chain (or break to policy at base).
     Return,
     /// NAT rewrite: masquerade (addr 0 = egress address chosen by
@@ -203,10 +246,10 @@ pub enum Expr {
 }
 
 /// Outcome of evaluating one rule.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleOutcome {
     Verdict(Verdict),
-    Jump { chain: String, goto: bool },
+    Jump { chain: u64, goto: bool },
     Return,
 }
 
@@ -217,32 +260,21 @@ pub enum RuleOutcome {
 /// in place.
 pub fn eval_rule(exprs: &[Expr], packet: &Packet) -> Option<Verdict> {
     let mut pkt = *packet;
-    match eval_rule_outcome(exprs, &mut pkt, &|_, _| false) {
+    match eval_rule_outcome(exprs, &mut pkt, &|_, _| false, None) {
         Some(RuleOutcome::Verdict(v)) => Some(v),
         Some(_) => Some(Verdict::Continue),
         None => None,
     }
 }
 
-/// [`eval_rule`] with set membership resolved by `in_set(set_id, value)`.
-pub fn eval_rule_with_sets(
-    exprs: &[Expr],
-    packet: &Packet,
-    in_set: &dyn Fn(u32, u64) -> bool,
-) -> Option<Verdict> {
-    let mut pkt = *packet;
-    match eval_rule_outcome(exprs, &mut pkt, in_set) {
-        Some(RuleOutcome::Verdict(v)) => Some(v),
-        Some(_) => Some(Verdict::Continue),
-        None => None,
-    }
-}
-
-/// Full rule evaluation with jump/goto/return and packet mutation.
+/// Full rule evaluation with jump/goto/return and packet mutation. Set
+/// membership is `in_set(set, value)`; the rule's `counter` expression counts
+/// in `counter`.
 pub fn eval_rule_outcome(
     exprs: &[Expr],
     packet: &mut Packet,
-    in_set: &dyn Fn(u32, u64) -> bool,
+    in_set: &dyn Fn(u64, u128) -> bool,
+    counter: Option<&RuleCounter>,
 ) -> Option<RuleOutcome> {
     for expr in exprs {
         match expr {
@@ -263,19 +295,19 @@ pub fn eval_rule_outcome(
                 }
             }
             Expr::Verdict(verdict) => return Some(RuleOutcome::Verdict(*verdict)),
-            Expr::Lookup {
-                field,
-                set_id,
-                invert,
-            } => {
-                if in_set(*set_id, packet.load(*field)?) == *invert {
+            Expr::Lookup { field, set, invert } => {
+                if in_set(*set, packet.load(*field)?) == *invert {
                     return None;
                 }
             }
-            Expr::Counter => {}
+            Expr::Counter => {
+                if let Some(counter) = counter {
+                    counter.add(packet.len);
+                }
+            }
             Expr::Jump { chain, goto } => {
                 return Some(RuleOutcome::Jump {
-                    chain: chain.clone(),
+                    chain: *chain,
                     goto: *goto,
                 });
             }
@@ -329,9 +361,8 @@ mod tests {
             sport: 40000,
             dport: 443,
             iif: 2,
-            oif: 0,
             len: 1200,
-            ct_state: 0,
+            ..Packet::default()
         }
     }
 
@@ -340,7 +371,7 @@ mod tests {
         let rule = [
             Expr::Cmp {
                 field: Field::Dport,
-                mask: u64::MAX,
+                mask: u128::MAX,
                 op: CmpOp::Eq,
                 value: 443,
             },
@@ -378,7 +409,7 @@ mod tests {
                 },
                 Expr::Cmp {
                     field: Field::Protocol,
-                    mask: u64::MAX,
+                    mask: u128::MAX,
                     op: CmpOp::Eq,
                     value: 17,
                 },
@@ -404,7 +435,7 @@ mod kernel_smoke {
         let rule = [
             Expr::Cmp {
                 field: Field::Dport,
-                mask: u64::MAX,
+                mask: u128::MAX,
                 op: CmpOp::Eq,
                 value: 22,
             },

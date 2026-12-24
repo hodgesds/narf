@@ -1,0 +1,1177 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-FileCopyrightText: NARF contributors
+// Copyright (C) 2015 ARM Limited
+// Linux sources for portions of this file:
+// - kernel/events/callchain.c (GPL-2.0)
+// - kernel/events/core.c (GPL-2.0)
+// - arch/x86/events/core.c (GPL-2.0-only)
+// - arch/arm64/kernel/stacktrace.c (GPL-2.0-only)
+//   Derived work from Linux v7.3
+// Modified for NARF, 2026-12-24. The order, marks and limits of a call chain
+// (get_perf_callchain), the walks of the user's frames (perf_callchain_user,
+// perf_callchain_user32, arch_stack_walk_user) and the size of a stack dump
+// (perf_sample_ustack_size) are adapted from those files. Linux writes the
+// sample from the interrupt; NARF stages what only the interrupt can see and
+// writes the record in the drain task.
+
+//! What a sample needs of the interrupted context: the registers, the call
+//! chain and the copy of the user stack.
+//!
+//! [`PendingContext::capture`] runs in the interrupt, or on x86 in the NMI. It
+//! takes locks only by trying them, allocates nothing and cannot fault. Both
+//! chains are walked by frame pointer, up to the most frames that an event of
+//! the overflow asks for. A user frame costs a read of its two words; only
+//! `PERF_SAMPLE_STACK_USER` copies a block. The drain then gives each event its
+//! share ([`SampledContext::callchain`], [`SampledContext::user_stack_dump`]).
+
+use super::*;
+use narf_interrupts::InterruptedUserState;
+use narf_linux_perf_uapi::{PERF_CONTEXT_KERNEL, PERF_CONTEXT_USER, PERF_SAMPLE_REGS_ABI_32};
+use narf_memory::AddressSpace;
+
+/// The addresses that a staged sample holds in itself: the kernel's and the
+/// user's part at the default `kernel.perf_event_max_stack`.
+const INLINE_FRAMES: usize = 254;
+
+/// The most addresses of one sample. The size in a record's header has 16 bits,
+/// and this many leave room for the other fields.
+const RECORD_FRAMES: usize = 8000;
+
+/// The smallest of the buffers for longer chains and for stack copies.
+const SMALLEST_BUFFER: usize = 8 * 1024;
+/// Buffer sizes, each twice the one before; the last is the most that a record
+/// can hold.
+const BUFFER_SIZES: usize = 4;
+/// Every pool has this much memory, so fewer buffers of a larger size.
+const POOL_BYTES: usize = 64 * SMALLEST_BUFFER;
+
+/// One CPU's buffers of one size. The memory comes with the first event that
+/// can need it and stays, as the staging rings do.
+struct BufferPool {
+    memory: AtomicPtr<u64>,
+    /// A bit for each buffer that a staged sample owns.
+    taken: AtomicU64,
+}
+
+static BUFFER_POOLS: [[BufferPool; BUFFER_SIZES]; SAMPLE_CPU_SLOTS] = [const {
+    [const {
+        BufferPool {
+            memory: AtomicPtr::new(core::ptr::null_mut()),
+            taken: AtomicU64::new(0),
+        }
+    }; BUFFER_SIZES]
+}; SAMPLE_CPU_SLOTS];
+
+/// The size class of a buffer for `bytes`.
+fn size_class(bytes: usize) -> Option<usize> {
+    (0..BUFFER_SIZES).find(|&class| bytes <= SMALLEST_BUFFER << class)
+}
+
+/// A buffer out of one CPU's pools, or none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Buffer(u16);
+
+impl Buffer {
+    /// All-zero bytes, as in a slot that was never used.
+    const NONE: Self = Self(0);
+
+    /// Take a buffer for `bytes`, or a larger one, from the pools of `cpu`, the
+    /// running CPU. Lock-free: an interrupt and an NMI over it may both be here.
+    fn claim(cpu: usize, bytes: usize) -> Option<Self> {
+        let pools = BUFFER_POOLS.get(cpu)?;
+        (size_class(bytes)?..BUFFER_SIZES).find_map(|class| Self::claim_from(&pools[class], class))
+    }
+
+    /// Take a buffer from `pool`, which has those of `class`.
+    fn claim_from(pool: &BufferPool, class: usize) -> Option<Self> {
+        if pool.memory.load(Ordering::Acquire).is_null() {
+            return None;
+        }
+        let all = u64::MAX >> (64 - (64 >> class));
+        loop {
+            let free = !pool.taken.load(Ordering::Relaxed) & all;
+            if free == 0 {
+                return None;
+            }
+            let index = free.trailing_zeros();
+            let bit = 1u64 << index;
+            if pool.taken.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+                return Some(Self((class * 64) as u16 + index as u16 + 1));
+            }
+        }
+    }
+
+    /// `(size class, index in the pool)`.
+    fn place(self) -> Option<(usize, usize)> {
+        let place = usize::from(self.0.checked_sub(1)?);
+        Some((place / 64, place % 64))
+    }
+
+    /// Where the buffer starts and how many words it has.
+    fn words(self, cpu: usize) -> Option<(*mut u64, usize)> {
+        let (class, index) = self.place()?;
+        let memory = BUFFER_POOLS.get(cpu)?[class].memory.load(Ordering::Acquire);
+        let words = (SMALLEST_BUFFER << class) / 8;
+        // `claim` found the pool's memory, which is never taken back.
+        (!memory.is_null()).then(|| (memory.wrapping_add(index * words), words))
+    }
+
+    /// Give the buffer back to the pools of `cpu`.
+    fn release(self, cpu: usize) {
+        if let (Some((class, index)), Some(pools)) = (self.place(), BUFFER_POOLS.get(cpu)) {
+            pools[class]
+                .taken
+                .fetch_and(!(1u64 << index), Ordering::Release);
+        }
+    }
+}
+
+/// Allocate, on every CPU that can run, the buffers that samples for `needs`
+/// take. For `perf_event_open`; `false` when there is no memory.
+pub(super) fn ensure_buffers(needs: Needs) -> bool {
+    // Events that share an overflow share the sample, each part of its chain as
+    // long as the one that wants most of it. This covers that if each does it.
+    let longest = usize::from(needs.kernel_frames.max(needs.user_frames));
+    let chain = (2 * longest).min(RECORD_FRAMES);
+    let chain = (chain > INLINE_FRAMES).then_some(chain * 8);
+    let stack = (needs.user_stack != 0).then_some(usize::from(needs.user_stack));
+    [chain, stack]
+        .into_iter()
+        .flatten()
+        .all(|bytes| size_class(bytes).is_some_and(ensure_pools))
+}
+
+/// Allocate every CPU's pool of one size class.
+fn ensure_pools(class: usize) -> bool {
+    let Ok(layout) = core::alloc::Layout::from_size_align(POOL_BYTES, 8) else {
+        return false;
+    };
+    for pools in BUFFER_POOLS.iter().take(narf_lib::smp::cpu_id_bound()) {
+        let slot = &pools[class].memory;
+        if !slot.load(Ordering::Acquire).is_null() {
+            continue;
+        }
+        // SAFETY: `layout` has a non-zero size.
+        let memory = unsafe { alloc::alloc::alloc_zeroed(layout) }.cast::<u64>();
+        if memory.is_null() {
+            return false;
+        }
+        if slot
+            .compare_exchange(
+                core::ptr::null_mut(),
+                memory,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            // SAFETY: allocated above with `layout`, never published.
+            unsafe { alloc::alloc::dealloc(memory.cast(), layout) };
+        }
+    }
+    true
+}
+
+/// What the samples of an event, or of all the events that share an overflow,
+/// take from the interrupted context.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Needs {
+    /// Frames of the kernel's part of the chain, 0 without one.
+    kernel_frames: u16,
+    /// Frames of the user's part.
+    user_frames: u16,
+    /// Bytes of the user stack.
+    user_stack: u16,
+    /// The registers that the task entered the kernel with.
+    user_regs: bool,
+}
+
+impl Needs {
+    /// What the samples of an event with this `attr` hold.
+    pub(super) fn of(attr: &PerfEventAttr) -> Self {
+        let sampled = |bit: u64| attr.sample_type & bit != 0;
+        let frames = |exclusion: u64| {
+            if sampled(PERF_SAMPLE_CALLCHAIN) && attr.flags & exclusion == 0 {
+                attr.sample_max_stack
+            } else {
+                0
+            }
+        };
+        Self {
+            kernel_frames: frames(PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_KERNEL),
+            user_frames: frames(PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_USER),
+            user_stack: if sampled(PERF_SAMPLE_STACK_USER) {
+                attr.sample_stack_user as u16
+            } else {
+                0
+            },
+            user_regs: sampled(
+                PERF_SAMPLE_CALLCHAIN
+                    | PERF_SAMPLE_REGS_USER
+                    | PERF_SAMPLE_REGS_INTR
+                    | PERF_SAMPLE_STACK_USER,
+            ),
+        }
+    }
+
+    /// Both this and `other`.
+    pub(super) fn and(self, other: Self) -> Self {
+        Self {
+            kernel_frames: self.kernel_frames.max(other.kernel_frames),
+            user_frames: self.user_frames.max(other.user_frames),
+            user_stack: self.user_stack.max(other.user_stack),
+            user_regs: self.user_regs || other.user_regs,
+        }
+    }
+
+    /// In one word, for an atomic that the interrupt reads.
+    pub(super) fn pack(self) -> u64 {
+        u64::from(self.kernel_frames)
+            | (u64::from(self.user_frames) << 16)
+            | (u64::from(self.user_stack) << 32)
+            | (u64::from(self.user_regs) << 48)
+    }
+
+    /// The inverse of [`Self::pack`].
+    pub(super) fn unpack(word: u64) -> Self {
+        Self {
+            kernel_frames: word as u16,
+            user_frames: (word >> 16) as u16,
+            user_stack: (word >> 32) as u16,
+            user_regs: word >> 48 != 0,
+        }
+    }
+
+    /// The addresses to keep for a sample of the kernel or of user mode.
+    fn chain_frames(self, kernel_mode: bool) -> usize {
+        let kernel = if kernel_mode {
+            usize::from(self.kernel_frames)
+        } else {
+            0
+        };
+        (kernel + usize::from(self.user_frames)).min(RECORD_FRAMES)
+    }
+}
+
+/// The interrupted context of a staged sample. All-zero bytes are a valid,
+/// empty one.
+struct StagedContext {
+    interrupted: InterruptedUserState,
+    /// The registers of the interrupted task's user mode, when the kernel was
+    /// interrupted.
+    user: InterruptedUserState,
+    has_interrupted: bool,
+    has_user: bool,
+    kernel_frames: u16,
+    user_frames: u16,
+    stack_bytes: u32,
+    /// Where the chain is, if not in `chain`.
+    chain_buffer: Buffer,
+    stack_buffer: Buffer,
+    chain: [u64; INLINE_FRAMES],
+}
+
+/// The context of a [`PendingSample`].
+pub(super) struct PendingContext(UnsafeCell<StagedContext>);
+
+// SAFETY: PendingSample::state grants one producer or consumer exclusive
+// access; the content is published by its Release transition to state 2.
+unsafe impl Sync for PendingContext {}
+
+impl PendingContext {
+    /// Fill in the context that the interrupt or NMI being handled on `cpu`,
+    /// the running CPU, interrupted. `false`, and nothing is kept, when no
+    /// buffer is free for it.
+    ///
+    /// # Safety
+    /// The caller owns the slot (state 1).
+    pub(super) unsafe fn capture(&self, cpu: usize, needs: Needs) -> bool {
+        // SAFETY: the caller's contract makes this the only reference.
+        unsafe { &mut *self.0.get() }.capture(cpu, needs, narf_scheduler::try_current_address_space)
+    }
+
+    /// The staged context, taken on `cpu` at `ip`.
+    ///
+    /// # Safety
+    /// The caller owns the slot (state 1) while the result lives, with a
+    /// context that [`Self::capture`] filled in and not given back yet.
+    pub(super) unsafe fn view(&self, cpu: usize, ip: u64) -> SampledContext<'_> {
+        // SAFETY: the caller's contract: nothing writes to it meanwhile.
+        let staged = unsafe { &*self.0.get() };
+        let frames = match staged.chain_buffer.words(cpu) {
+            // SAFETY: the staged sample owns the buffer, with this many words.
+            Some((start, words)) => unsafe { core::slice::from_raw_parts(start, words) },
+            None => &staged.chain[..],
+        };
+        let (kernel_frames, rest) = frames.split_at(usize::from(staged.kernel_frames));
+        let user_stack = match staged.stack_buffer.words(cpu) {
+            // SAFETY: as above; `capture` copied no more than fits.
+            Some((start, _)) => unsafe {
+                core::slice::from_raw_parts(start.cast::<u8>(), staged.stack_bytes as usize)
+            },
+            None => &[],
+        };
+        let interrupted = staged.has_interrupted.then_some(&staged.interrupted);
+        SampledContext {
+            ip,
+            interrupted,
+            user: interrupted
+                .filter(|state| state.user)
+                .or(staged.has_user.then_some(&staged.user)),
+            kernel_frames,
+            user_frames: &rest[..usize::from(staged.user_frames)],
+            user_stack,
+        }
+    }
+
+    /// Give back the buffers of a context taken on `cpu`.
+    ///
+    /// # Safety
+    /// The caller owns the slot (state 1), and no [`Self::view`] is left.
+    pub(super) unsafe fn release(&self, cpu: usize) {
+        // SAFETY: the caller's contract makes this the only reference.
+        unsafe { &mut *self.0.get() }.release(cpu);
+    }
+}
+
+impl StagedContext {
+    fn release(&mut self, cpu: usize) {
+        for buffer in [&mut self.chain_buffer, &mut self.stack_buffer] {
+            core::mem::replace(buffer, Buffer::NONE).release(cpu);
+        }
+    }
+
+    /// [`PendingContext::capture`], with the running task's address space from
+    /// `current_space`, which is asked only when something is to be read there.
+    fn capture(
+        &mut self,
+        cpu: usize,
+        needs: Needs,
+        current_space: impl FnOnce() -> Option<Arc<AddressSpace>>,
+    ) -> bool {
+        self.chain_buffer = Buffer::NONE;
+        self.stack_buffer = Buffer::NONE;
+        self.kernel_frames = 0;
+        self.user_frames = 0;
+        self.stack_bytes = 0;
+        self.has_interrupted = false;
+        self.has_user = false;
+        if let Some(state) = narf_interrupts::interrupted_state() {
+            self.interrupted = state;
+            self.has_interrupted = true;
+        }
+        let kernel_mode = !(self.has_interrupted && self.interrupted.user);
+        if kernel_mode && needs.user_regs && self.has_interrupted {
+            if let Some(user) = crate::user_task::interrupted_task_user_regs(self.interrupted.sp) {
+                self.user = user;
+                self.has_user = true;
+            }
+        }
+        let user = if !kernel_mode {
+            Some(&self.interrupted)
+        } else if self.has_user {
+            Some(&self.user)
+        } else {
+            None
+        };
+
+        let wanted = needs.chain_frames(kernel_mode);
+        if wanted > INLINE_FRAMES {
+            match Buffer::claim(cpu, wanted * 8) {
+                Some(buffer) => self.chain_buffer = buffer,
+                None => return false,
+            }
+        }
+        if user.is_some() && needs.user_stack != 0 {
+            match Buffer::claim(cpu, usize::from(needs.user_stack)) {
+                Some(buffer) => self.stack_buffer = buffer,
+                None => {
+                    self.release(cpu);
+                    return false;
+                }
+            }
+        }
+
+        let frames = match self.chain_buffer.words(cpu) {
+            // SAFETY: claimed above, so this sample's own.
+            Some((start, words)) => unsafe { core::slice::from_raw_parts_mut(start, words) },
+            None => &mut self.chain[..],
+        };
+        let frames = &mut frames[..wanted];
+        let mut len = 0;
+        let kernel_limit = usize::from(needs.kernel_frames).min(wanted);
+        if kernel_mode && kernel_limit != 0 {
+            let fp = if self.has_interrupted {
+                frame_pointer(&self.interrupted)
+            } else {
+                0
+            };
+            narf_scheduler::unwind::walk_kernel(narf_interrupts::interrupted_ip(), fp, |address| {
+                frames[len] = address;
+                len += 1;
+                len < kernel_limit
+            });
+        }
+        let kernel_len = len;
+        self.kernel_frames = kernel_len as u16;
+        let Some(user) = user else {
+            return true;
+        };
+        let user_limit = (kernel_len + usize::from(needs.user_frames)).min(wanted);
+        if user_limit == kernel_len && needs.user_stack == 0 {
+            return true;
+        }
+        // Interrupts, not only NMIs, may have landed on a holder of the locks
+        // that this takes: a lock that is not free leaves the walk at its first
+        // address and the copy empty. The space is the running task's, which
+        // cannot go meanwhile, so the reference is not the last one.
+        let space = current_space();
+        let mut reader = space.as_deref().and_then(AddressSpace::nofault_reader);
+        if user_limit != kernel_len {
+            walk_user(
+                user,
+                &mut |at, frame| {
+                    reader
+                        .as_mut()
+                        .is_some_and(|reader| reader.read(at, frame) == frame.len())
+                },
+                &mut |address| {
+                    frames[len] = address;
+                    len += 1;
+                    len < user_limit
+                },
+            );
+            self.user_frames = (len - kernel_len) as u16;
+        }
+        if let (Some((start, _)), Some(reader)) = (self.stack_buffer.words(cpu), reader.as_mut()) {
+            // SAFETY: claimed above for this many bytes, so this sample's own.
+            let stack = unsafe {
+                core::slice::from_raw_parts_mut(start.cast::<u8>(), usize::from(needs.user_stack))
+            };
+            self.stack_bytes = reader.read(user.sp, stack) as u32;
+        }
+        true
+    }
+}
+
+/// The frame pointer among `state`'s registers.
+fn frame_pointer(state: &InterruptedUserState) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        state.regs[6]
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        state.regs[29]
+    }
+}
+
+/// Whether the user mode that `state` is of runs 32-bit code (Linux
+/// `!user_64bit_mode`).
+fn is_compat(state: &InterruptedUserState) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        state.regs[10] != u64::from(narf_arch::x86_64::segments::USER_CS)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = state;
+        false
+    }
+}
+
+/// Pass `visit` the call chain of the user mode that `user` holds the registers
+/// of, the interrupted instruction first, until it returns `false`. `read` fills
+/// its buffer from a user address, or returns `false` and ends the walk.
+///
+/// The frames come from the program, so they may well form a loop: `visit` has
+/// to end the walk at some number of them.
+fn walk_user(
+    user: &InterruptedUserState,
+    read: &mut dyn FnMut(u64, &mut [u8]) -> bool,
+    visit: &mut dyn FnMut(u64) -> bool,
+) {
+    if !visit(user.ip) {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if is_compat(user) {
+        // perf_callchain_user32. The program may have its stack in a TLS
+        // segment, whose descriptors are this CPU's while the task runs.
+        use narf_arch::x86_64::segments;
+        let tls = segments::cpu_tls();
+        let code = segments::segment_base(user.regs[10] as u16, &tls);
+        let stack = segments::segment_base(user.regs[11] as u16, &tls);
+        let mut fp = stack.wrapping_add(frame_pointer(user)) as u32;
+        let mut frame = [0u8; 8];
+        while read(u64::from(fp), &mut frame) {
+            let [n0, n1, n2, n3, r0, r1, r2, r3] = frame;
+            if !visit(code + u64::from(u32::from_ne_bytes([r0, r1, r2, r3]))) {
+                return;
+            }
+            fp = (stack as u32).wrapping_add(u32::from_ne_bytes([n0, n1, n2, n3]));
+        }
+        return;
+    }
+    let mut fp = frame_pointer(user);
+    let mut frame = [[0u8; 8]; 2];
+    loop {
+        // arch_stack_walk_user: "while (fp && !(fp & 0x7))". x86 takes any.
+        if cfg!(target_arch = "aarch64") && (fp == 0 || fp & 7 != 0) {
+            return;
+        }
+        if !read(fp, frame.as_flattened_mut()) {
+            return;
+        }
+        let [next, address] = frame.map(u64::from_ne_bytes);
+        if !visit(return_address(address)) {
+            return;
+        }
+        // unwind_user_frame: "Frame pointers should strictly progress back up
+        // the stack (towards higher addresses)." x86 has no such rule.
+        if cfg!(target_arch = "aarch64") && next <= fp {
+            return;
+        }
+        fp = next;
+    }
+}
+
+/// A return address out of a frame record, without the pointer authentication
+/// code it may be signed with (Linux `ptrauth_strip_user_insn_pac`).
+fn return_address(address: u64) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // GENMASK(54, vabits_actual), with 48-bit user addresses.
+        const PAC: u64 = 0x7F << 48;
+        address & !PAC
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        address
+    }
+}
+
+/// What a sample says of the context that it was taken in.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SampledContext<'a> {
+    ip: u64,
+    /// The registers at the sample, of the kernel or of user mode.
+    interrupted: Option<&'a InterruptedUserState>,
+    /// The registers of the task's user mode (`perf_sample_data::regs_user`);
+    /// `None` for a task without one.
+    user: Option<&'a InterruptedUserState>,
+    kernel_frames: &'a [u64],
+    user_frames: &'a [u64],
+    user_stack: &'a [u8],
+}
+
+/// Whose addresses, and the addresses.
+type ChainPart<'a> = Option<(u64, &'a [u64])>;
+
+impl<'a> SampledContext<'a> {
+    /// Kernel code at `ip`, of which nothing else is known.
+    pub(super) fn kernel_at(ip: &'a u64) -> Self {
+        Self {
+            ip: *ip,
+            interrupted: None,
+            user: None,
+            kernel_frames: core::slice::from_ref(ip),
+            user_frames: &[],
+            user_stack: &[],
+        }
+    }
+
+    /// Whether the sample was taken in user mode (Linux `user_mode(regs)`).
+    fn user_mode(&self) -> bool {
+        self.interrupted.is_some_and(|state| state.user)
+    }
+
+    /// `perf_misc_flags`: which mode the sample is of.
+    pub(super) fn misc(&self) -> u16 {
+        if self.user_mode() {
+            PERF_RECORD_MISC_USER
+        } else {
+            PERF_RECORD_MISC_KERNEL
+        }
+    }
+
+    /// `perf_instruction_pointer`: 0 when an event that excludes the kernel
+    /// overflowed there after all, as its interrupt came late.
+    pub(super) fn reported_ip(&self, attr: &PerfEventAttr) -> u64 {
+        if self.hides_kernel(attr) {
+            0
+        } else {
+            self.ip
+        }
+    }
+
+    /// Whether the interrupted registers are the kernel's and `attr` excludes
+    /// the kernel.
+    fn hides_kernel(&self, attr: &PerfEventAttr) -> bool {
+        attr.flags & PERF_ATTR_FLAG_EXCLUDE_KERNEL != 0 && !self.user_mode()
+    }
+
+    /// The parts of the event's call chain (`get_perf_callchain`): each a mark
+    /// and the addresses it is for. Marks count towards `max_contexts` and
+    /// addresses, both parts together, towards `sample_max_stack`. After a mark
+    /// that has no room come no more addresses either.
+    ///
+    /// The user's part is always that of the sampled task: a sample taken while
+    /// another task than the event's ran is not this event's to report, so
+    /// Linux's `crosstask` cannot be.
+    pub(super) fn callchain(
+        &self,
+        attr: &PerfEventAttr,
+        max_contexts: usize,
+    ) -> [ChainPart<'a>; 2] {
+        let included = |exclusion: u64| attr.flags & exclusion == 0;
+        let mut room = usize::from(attr.sample_max_stack).min(RECORD_FRAMES);
+        let mut contexts = max_contexts;
+        let mut part = |present: bool, mark: u64, frames: &'a [u64]| {
+            if !present || contexts == 0 {
+                return None;
+            }
+            contexts -= 1;
+            let frames = &frames[..frames.len().min(room)];
+            room -= frames.len();
+            Some((mark, frames))
+        };
+        [
+            part(
+                !self.user_mode() && included(PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_KERNEL),
+                PERF_CONTEXT_KERNEL,
+                self.kernel_frames,
+            ),
+            part(
+                self.user.is_some() && included(PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_USER),
+                PERF_CONTEXT_USER,
+                self.user_frames,
+            ),
+        ]
+    }
+
+    /// `PERF_SAMPLE_REGS_USER`: the ABI and the registers, `None` for a task
+    /// without a user mode (`PERF_SAMPLE_REGS_ABI_NONE`).
+    pub(super) fn regs_user(&self) -> Option<(u64, &'a InterruptedUserState)> {
+        self.user.map(|state| (self.regs_abi(), state))
+    }
+
+    /// `PERF_SAMPLE_REGS_INTR`: the ABI and the registers at the sample, the
+    /// kernel's too unless `attr` excludes the kernel (`perf_sample_regs_intr`).
+    pub(super) fn regs_intr(
+        &self,
+        attr: &PerfEventAttr,
+    ) -> Option<(u64, &'a InterruptedUserState)> {
+        self.interrupted
+            .filter(|_| !self.hides_kernel(attr))
+            .map(|state| (self.regs_abi(), state))
+    }
+
+    /// `perf_reg_abi`: that of the task's user mode. x86 goes by the CS that
+    /// the task entered the kernel with. A kernel thread's is 0, which is not
+    /// that of 64-bit code.
+    fn regs_abi(&self) -> u64 {
+        let compat = match self.user {
+            Some(user) => is_compat(user),
+            None => cfg!(target_arch = "x86_64"),
+        };
+        if compat {
+            PERF_SAMPLE_REGS_ABI_32
+        } else {
+            PERF_SAMPLE_REGS_ABI_64
+        }
+    }
+
+    /// `PERF_SAMPLE_STACK_USER`: how many bytes the dump takes in the record,
+    /// and the bytes that could be read, for a record that has `other_bytes`
+    /// besides the dump and its two sizes.
+    pub(super) fn user_stack_dump(
+        &self,
+        attr: &PerfEventAttr,
+        other_bytes: usize,
+    ) -> (usize, &'a [u8]) {
+        let Some(user) = self.user else {
+            return (0, &[]);
+        };
+        let size = user_stack_size(attr.sample_stack_user as usize, other_bytes, user);
+        (size, &self.user_stack[..self.user_stack.len().min(size)])
+    }
+}
+
+/// `perf_sample_ustack_size`: the `requested` size, less what lies beyond the
+/// end of the address space and what the 16-bit size of a record with
+/// `other_bytes` more has no room for.
+fn user_stack_size(requested: usize, other_bytes: usize, user: &InterruptedUserState) -> usize {
+    const RECORD_MAX: usize = u16::MAX as usize;
+    /// The static size before the dump and the dynamic size after it.
+    const SIZES: usize = 16;
+    // perf_ustack_task_size.
+    let task_size = if is_compat(user) {
+        AddressSpace::COMPAT32_TASK_SIZE
+    } else {
+        AddressSpace::USER_HALF_END
+    };
+    if user.sp == 0 || user.sp >= task_size {
+        return 0;
+    }
+    let below_end = usize::try_from(task_size - user.sp).unwrap_or(RECORD_MAX);
+    // Whole words, so that the record stays aligned for a stack pointer that
+    // is not.
+    let size = requested.min(below_end) & !7;
+    if size + other_bytes + SIZES <= RECORD_MAX {
+        return size;
+    }
+    RECORD_MAX.saturating_sub(other_bytes + SIZES) & !7
+}
+
+// ── Tests ───────────────────────────────────────────────────────────
+
+#[cfg(feature = "kernel-test")]
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_memory::{Region, RegionPerms, VirtAddr};
+
+    const BASE: u64 = 0x0000_0071_3500_0000;
+    const IP: u64 = 0x40_0000;
+
+    /// User registers at [`IP`] with this stack and frame pointer.
+    fn user_state(sp: u64, fp: u64) -> InterruptedUserState {
+        let mut regs = [0; 34];
+        #[cfg(target_arch = "x86_64")]
+        {
+            regs[6] = fp;
+            regs[7] = sp;
+            regs[8] = IP;
+            regs[10] = u64::from(narf_arch::x86_64::segments::USER_CS);
+            regs[11] = u64::from(narf_arch::x86_64::segments::USER_DS);
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            regs[29] = fp;
+            regs[31] = sp;
+            regs[32] = IP;
+        }
+        InterruptedUserState {
+            user: true,
+            abi: 1,
+            ip: IP,
+            sp,
+            regs,
+        }
+    }
+
+    fn attr(flags: u64, max_stack: u16, stack: u32) -> PerfEventAttr {
+        PerfEventAttr {
+            sample_type: PERF_SAMPLE_CALLCHAIN | PERF_SAMPLE_STACK_USER,
+            sample_max_stack: max_stack,
+            sample_stack_user: stack,
+            flags,
+            ..PerfEventAttr::default()
+        }
+    }
+
+    /// The walk of `user` over the words of `memory` at `base`, as far as
+    /// `limit` addresses.
+    fn walk(user: &InterruptedUserState, base: u64, memory: &[u8], limit: usize) -> Vec<u64> {
+        let mut found = Vec::new();
+        walk_user(
+            user,
+            &mut |at, frame| {
+                let bytes = at
+                    .checked_sub(base)
+                    .and_then(|from| usize::try_from(from).ok())
+                    .and_then(|from| memory.get(from..from.checked_add(frame.len())?));
+                bytes.map(|bytes| frame.copy_from_slice(bytes)).is_some()
+            },
+            &mut |address| {
+                found.push(address);
+                found.len() < limit
+            },
+        );
+        found
+    }
+
+    /// The user's frames are followed to the first that cannot be read, and a
+    /// loop of them ends at the limit.
+    fn smoke_perf_callchain_user_walk() -> TestResult {
+        let mut memory = [0u8; 0x40];
+        for (word, value) in [0x1020, 0xAAA, 0, 0, 0x1100, 0xBBB].into_iter().enumerate() {
+            memory[word * 8..word * 8 + 8].copy_from_slice(&u64::to_ne_bytes(value));
+        }
+        let user = user_state(0x1000, 0x1000);
+        if walk(&user, 0x1000, &memory, 127) != [IP, 0xAAA, 0xBBB] {
+            return TestResult::Fail("the callers are not the return addresses of the frames");
+        }
+        if walk(&user, 0x1000, &memory, 2) != [IP, 0xAAA] {
+            return TestResult::Fail("a walk went past its limit");
+        }
+        if walk(&user_state(0x1000, 0x1038), 0x1000, &memory, 127) != [IP] {
+            return TestResult::Fail("half a frame was used");
+        }
+        // Back to the first frame: arm64 only goes up, x86 goes round.
+        memory[0x20..0x28].copy_from_slice(&0x1000u64.to_ne_bytes());
+        let round = walk(&user, 0x1000, &memory, 6);
+        let expected: &[u64] = if cfg!(target_arch = "x86_64") {
+            &[IP, 0xAAA, 0xBBB, 0xAAA, 0xBBB, 0xAAA]
+        } else {
+            &[IP, 0xAAA, 0xBBB]
+        };
+        if round != expected {
+            return TestResult::Fail("a loop of frames was not walked as Linux does");
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            use narf_arch::x86_64::segments::USER32_CS;
+            let mut memory = [0u8; 0x20];
+            for (word, value) in [0x1010u32, 0xAAA, 0, 0, 0, 0xBBB].into_iter().enumerate() {
+                memory[word * 4..word * 4 + 4].copy_from_slice(&value.to_ne_bytes());
+            }
+            let mut user = user_state(0x1000, 0x1000);
+            user.regs[10] = u64::from(USER32_CS);
+            if walk(&user, 0x1000, &memory, 127) != [IP, 0xAAA, 0xBBB] {
+                return TestResult::Fail("a 32-bit task's frames were not walked");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("syscall_abi/perf", smoke_perf_callchain_user_walk);
+
+    /// Marks, exclusions and limits of the chain that an event gets.
+    fn smoke_perf_callchain_parts() -> TestResult {
+        // perf_reg_abi of a kernel thread, by its CS on x86.
+        const KERNEL_THREAD_ABI: u64 = if cfg!(target_arch = "x86_64") {
+            PERF_SAMPLE_REGS_ABI_32
+        } else {
+            PERF_SAMPLE_REGS_ABI_64
+        };
+        let user = user_state(0x1000, 0);
+        let mut kernel = user;
+        kernel.user = false;
+        let in_kernel = SampledContext {
+            ip: 1,
+            interrupted: Some(&kernel),
+            user: Some(&user),
+            kernel_frames: &[1, 2, 3],
+            user_frames: &[4, 5, 6],
+            user_stack: &[],
+        };
+        let in_user = SampledContext {
+            interrupted: Some(&user),
+            kernel_frames: &[],
+            ..in_kernel
+        };
+        let kernel_thread = SampledContext {
+            user: None,
+            user_frames: &[],
+            ..in_kernel
+        };
+        const NO_KERNEL: u64 = PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_KERNEL;
+        const NO_USER: u64 = PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_USER;
+        const K: u64 = PERF_CONTEXT_KERNEL;
+        const U: u64 = PERF_CONTEXT_USER;
+        type Case<'a> = (&'a SampledContext<'a>, u64, u16, usize, [ChainPart<'a>; 2]);
+        let cases: [Case<'_>; 13] = [
+            (
+                &in_kernel,
+                0,
+                127,
+                8,
+                [Some((K, &[1, 2, 3])), Some((U, &[4, 5, 6]))],
+            ),
+            (&in_kernel, NO_USER, 127, 8, [Some((K, &[1, 2, 3])), None]),
+            (&in_kernel, NO_KERNEL, 127, 8, [None, Some((U, &[4, 5, 6]))]),
+            (&in_kernel, NO_KERNEL | NO_USER, 127, 8, [None, None]),
+            // Addresses count together, marks do not.
+            (
+                &in_kernel,
+                0,
+                4,
+                8,
+                [Some((K, &[1, 2, 3])), Some((U, &[4]))],
+            ),
+            (&in_kernel, 0, 2, 8, [Some((K, &[1, 2])), Some((U, &[]))]),
+            (&in_kernel, NO_KERNEL, 2, 8, [None, Some((U, &[4, 5]))]),
+            (&in_kernel, 0, 0, 8, [Some((K, &[])), Some((U, &[]))]),
+            // No address without its mark.
+            (&in_kernel, 0, 127, 1, [Some((K, &[1, 2, 3])), None]),
+            (&in_kernel, 0, 127, 0, [None, None]),
+            (&in_user, 0, 127, 8, [None, Some((U, &[4, 5, 6]))]),
+            (&in_user, NO_USER, 127, 8, [None, None]),
+            (&kernel_thread, 0, 127, 8, [Some((K, &[1, 2, 3])), None]),
+        ];
+        for (context, flags, max_stack, max_contexts, expected) in cases {
+            if context.callchain(&attr(flags, max_stack, 0), max_contexts) != expected {
+                return TestResult::Fail("a call chain is not what get_perf_callchain gives");
+            }
+        }
+        let no_kernel = attr(PERF_ATTR_FLAG_EXCLUDE_KERNEL, 127, 0);
+        if in_kernel.reported_ip(&no_kernel) != 0
+            || in_kernel.regs_intr(&no_kernel).is_some()
+            || in_kernel.regs_user().is_none()
+            || in_kernel.misc() != PERF_RECORD_MISC_KERNEL
+            || in_user.reported_ip(&no_kernel) != 1
+            || in_user.regs_intr(&no_kernel).is_none()
+            || in_user.misc() != PERF_RECORD_MISC_USER
+            || in_kernel.regs_intr(&attr(0, 127, 0)).is_none()
+            || kernel_thread.regs_user().is_some()
+            || !matches!(
+                kernel_thread.regs_intr(&attr(0, 127, 0)),
+                Some((KERNEL_THREAD_ABI, _))
+            )
+        {
+            return TestResult::Fail("the registers and the IP are not those of the right mode");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("syscall_abi/perf", smoke_perf_callchain_parts);
+
+    /// `perf_sample_ustack_size`, and what an event needs of a sample.
+    fn smoke_perf_user_stack_size() -> TestResult {
+        let end = AddressSpace::USER_HALF_END;
+        for (requested, other_bytes, sp, expected) in [
+            (4096, 200, 0x1000, 4096),
+            (4096, 200, 0, 0),
+            (4096, 200, end, 0),
+            (4096, 200, end - 64, 64),
+            (4096, 200, end - 60, 56),
+            // Up to a record of 65528 bytes with the two sizes.
+            (65528, 0, 0x1000, 65512),
+            (65528, 200, 0x1000, 65312),
+            (65304, 200, 0x1000, 65304),
+            (8, 65520, 0x1000, 0),
+            (8, 80_000, 0x1000, 0),
+        ] {
+            if user_stack_size(requested, other_bytes, &user_state(sp, 0)) != expected {
+                return TestResult::Fail("a stack dump has the wrong size");
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut user = user_state(AddressSpace::COMPAT32_TASK_SIZE - 16, 0);
+            if user_stack_size(4096, 0, &user) != 4096 {
+                return TestResult::Fail("a 64-bit task's stack ended at 4 GiB");
+            }
+            user.regs[10] = u64::from(narf_arch::x86_64::segments::USER32_CS);
+            if user_stack_size(4096, 0, &user) != 16 {
+                return TestResult::Fail("a 32-bit task's stack did not end at 4 GiB");
+            }
+        }
+        let long = Needs::of(&attr(PERF_ATTR_FLAG_EXCLUDE_CALLCHAIN_KERNEL, 300, 16));
+        let short = Needs::of(&attr(0, 100, 4096));
+        let both = long.and(short);
+        if both.kernel_frames != 100
+            || both.user_frames != 300
+            || both.user_stack != 4096
+            || !both.user_regs
+            || Needs::unpack(both.pack()) != both
+            || Needs::unpack(0) != Needs::of(&PerfEventAttr::default())
+        {
+            return TestResult::Fail("events that share an overflow do not share its sample");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("syscall_abi/perf", smoke_perf_user_stack_size);
+
+    /// Each buffer has one owner, and a pool without a free one says so.
+    fn smoke_perf_sample_buffers() -> TestResult {
+        const LARGEST: usize = SMALLEST_BUFFER << (BUFFER_SIZES - 1);
+        let cpu = narf_lib::percpu::current_cpu();
+        if !ensure_pools(BUFFER_SIZES - 1) {
+            return TestResult::Skip("no memory for the buffers");
+        }
+        if Buffer::claim(cpu, LARGEST + 1).is_some() || Buffer::NONE.words(cpu).is_some() {
+            return TestResult::Fail("a buffer that does not exist was found");
+        }
+        let taken: Vec<_> = core::iter::from_fn(|| Buffer::claim(cpu, LARGEST)).collect();
+        let mut starts: Vec<_> = (taken.iter())
+            .filter_map(|buffer| buffer.words(cpu))
+            .map(|(start, words)| (start as usize, words))
+            .collect();
+        starts.sort_unstable();
+        let apart = (starts.windows(2)).all(|pair| pair[1].0 - pair[0].0 >= LARGEST);
+        let sized = starts.iter().all(|&(_, words)| words * 8 == LARGEST);
+        for buffer in &taken {
+            buffer.release(cpu);
+        }
+        if taken.len() != POOL_BYTES / LARGEST || !apart || !sized {
+            return TestResult::Fail("the pool did not give out all its buffers, each once");
+        }
+        let Some(again) = Buffer::claim(cpu, LARGEST) else {
+            return TestResult::Fail("a buffer that was given back is not free");
+        };
+        again.release(cpu);
+        TestResult::Pass
+    }
+    kernel_test_in!("syscall_abi/perf", smoke_perf_sample_buffers);
+
+    /// A never-used context, as [`ensure_sample_rings`] allocates it.
+    fn empty_context() -> Option<Box<PendingContext>> {
+        let layout = core::alloc::Layout::new::<PendingContext>();
+        // SAFETY: the layout has a non-zero size.
+        let context = unsafe { alloc::alloc::alloc_zeroed(layout) }.cast::<PendingContext>();
+        // SAFETY: from the global allocator with the type's own layout, and
+        // all-zero bytes are an empty context.
+        (!context.is_null()).then(|| unsafe { Box::from_raw(context) })
+    }
+
+    /// An address space with one page at [`BASE`] that holds two frames, the
+    /// second of which leads to the page after it.
+    fn stack_space() -> Option<Arc<AddressSpace>> {
+        // The second is signed on arm64, by a program that uses PAC.
+        let signature = if cfg!(target_arch = "aarch64") {
+            0x35 << 48
+        } else {
+            0
+        };
+        let phys = narf_memory::alloc_frame().ok()?.start_address();
+        for word in 0..512u64 {
+            let value = match word {
+                0x40 => BASE + 0x300,
+                0x41 => 0x40_1000,
+                0x60 => BASE + 0x1000,
+                0x61 => 0x40_2000 | signature,
+                _ => word,
+            };
+            // SAFETY: the fresh frame is exclusively owned and direct-mapped.
+            unsafe { phys.kernel_mut_ptr::<u64>().add(word as usize).write(value) };
+        }
+        // SAFETY: paging and the frame allocator are live in the kernel suite.
+        let space = unsafe { AddressSpace::new_for_user() }.ok()?;
+        // The region owns the frame from here on and frees it.
+        space
+            .map_region(Region {
+                base: VirtAddr::new(BASE),
+                len: 4096,
+                perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::ANON_MERGEABLE,
+                phys: alloc::vec![phys].into(),
+            })
+            .ok()?;
+        Some(Arc::new(space))
+    }
+
+    /// A sample of user mode holds its frames and as much of its stack as is
+    /// there; one whose space is locked, the interrupted address alone; and a
+    /// buffer goes back when the sample is done with.
+    fn smoke_perf_callchain_capture() -> TestResult {
+        let cpu = narf_lib::percpu::current_cpu();
+        let (Some(context), Some(space)) = (empty_context(), stack_space()) else {
+            return TestResult::Skip("no memory for the fixture");
+        };
+        // Longer than a slot holds, and more stack than the page has.
+        let event = attr(0, 300, 16 * 1024);
+        let needs = Needs::of(&event);
+        if !ensure_buffers(needs) {
+            return TestResult::Skip("no memory for the buffers");
+        }
+        let state = user_state(BASE + 0x100, BASE + 0x200);
+        let capture = |space: Option<Arc<AddressSpace>>| {
+            narf_interrupts::with_interrupted_state(IP, Some(&state), || {
+                // SAFETY: nothing else has a reference to the test's context.
+                unsafe { &mut *context.0.get() }.capture(cpu, needs, || space)
+            })
+        };
+        let check = |frames: &[u64], stack_bytes: usize| {
+            // SAFETY: captured above, and not given back yet.
+            let sample = unsafe { context.view(cpu, IP) };
+            let (size, stack) = sample.user_stack_dump(&event, 0);
+            sample.callchain(&event, 8) == [None, Some((PERF_CONTEXT_USER, frames))]
+                && size == 16 * 1024
+                && stack.len() == stack_bytes
+                && stack
+                    .chunks_exact(8)
+                    .next()
+                    .is_none_or(|word| word == 0x20u64.to_ne_bytes())
+                && sample.regs_user().is_some_and(|(abi, state)| {
+                    abi == PERF_SAMPLE_REGS_ABI_64 && state.sp == BASE + 0x100
+                })
+        };
+        let mut verdict = TestResult::Pass;
+        if !capture(Some(Arc::clone(&space))) || !check(&[IP, 0x40_1000, 0x40_2000], 0xF00) {
+            verdict = TestResult::Fail("a sample does not hold the user's frames and stack");
+        }
+        // SAFETY: as above; no view is left.
+        unsafe { context.release(cpu) };
+        let locked = space.nofault_reader();
+        if locked.is_none() || !capture(Some(Arc::clone(&space))) || !check(&[IP], 0) {
+            verdict = TestResult::Fail("a sample waited for, or went without, the region lock");
+        }
+        drop(locked);
+        // SAFETY: as above.
+        unsafe { context.release(cpu) };
+        // SAFETY: nothing else has a reference to the test's context.
+        let staged = unsafe { &*context.0.get() };
+        if staged.chain_buffer != Buffer::NONE || staged.stack_buffer != Buffer::NONE {
+            verdict = TestResult::Fail("a sample kept its buffers");
+        }
+        verdict
+    }
+    kernel_test_in!("syscall_abi/perf", smoke_perf_callchain_capture);
+
+    /// A sample for which no buffer is free is lost, and counted for the event
+    /// that took it. The buffer of a staged one is free again once the drain is
+    /// done with it, also when its event is gone.
+    fn smoke_perf_sample_without_buffer_is_lost() -> TestResult {
+        const LARGEST: usize = SMALLEST_BUFFER << (BUFFER_SIZES - 1);
+        // No event has this id.
+        const ID: u64 = u64::MAX - 1;
+        if !ensure_sample_rings() || !ensure_pools(BUFFER_SIZES - 1) {
+            return TestResult::Skip("no memory for the samples");
+        }
+        let needs = Needs {
+            user_stack: 65528,
+            ..Needs::default()
+        };
+        let state = user_state(BASE, BASE);
+        // On one CPU, and with no drain of its samples but the test's own.
+        narf_lib::sync::without_interrupts(|| {
+            let cpu = narf_lib::percpu::current_cpu();
+            let Some(rings) = sample_rings(cpu) else {
+                return TestResult::Fail("the running CPU has no ring for samples");
+            };
+            let sample = || {
+                narf_interrupts::with_interrupted_state(IP, Some(&state), || {
+                    capture_clock_sample(cpu, ID, 1, false, needs, PerfClock::Local)
+                })
+            };
+            let lost = || {
+                let mut lost = 0;
+                rings.sample_losses.take(|id, count| {
+                    if id == ID {
+                        lost += count;
+                    }
+                });
+                lost
+            };
+            let claim_all =
+                || -> Vec<_> { core::iter::from_fn(|| Buffer::claim(cpu, LARGEST)).collect() };
+            let release_all = |buffers: &[Buffer]| {
+                for buffer in buffers {
+                    buffer.release(cpu);
+                }
+                buffers.len()
+            };
+
+            let taken = claim_all();
+            let staged = sample();
+            let free = release_all(&taken);
+            if free == 0 {
+                return TestResult::Skip("samples of other events have all the buffers");
+            }
+            if staged || lost() != 1 {
+                return TestResult::Fail("a sample without a buffer was not counted as lost");
+            }
+            let staged = sample() && lost() == 0;
+            let left = release_all(&claim_all());
+            drain_irq_samples_active(&CpuMask::single(cpu));
+            if !staged || left + 1 != free {
+                return TestResult::Fail("a sample with a free buffer was not staged in it");
+            }
+            if release_all(&claim_all()) != free {
+                return TestResult::Fail("a sample that was drained kept its buffer");
+            }
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!("syscall_abi/perf", smoke_perf_sample_without_buffer_is_lost);
+}

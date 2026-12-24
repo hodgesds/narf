@@ -45,6 +45,7 @@ pub mod kstat;
 pub mod mutex;
 pub mod percpu;
 pub mod perf;
+pub mod perf_limits;
 pub mod readiness;
 pub mod smp;
 pub mod smp_call;

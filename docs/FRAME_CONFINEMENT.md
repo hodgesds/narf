@@ -144,6 +144,8 @@ Decision owed (Daniel): (a) build the lower-half domain windows,
 or (b) declare non-MTE aarch64 unsupported for isolation claims.
 Until then the honest state is already what the code reports:
 boot selects `DomainBackend::Unenforced` without MTE, entry is
-bookkeeping only, and no document should claim otherwise. This
+bookkeeping only, and no document should claim otherwise. Module
+allocations are served there without protection rather than refused
+(`memory::domain_heap`), which claims no isolation either way. This
 change updates DOMAIN_BACKENDS to say exactly that instead of
 "planned".

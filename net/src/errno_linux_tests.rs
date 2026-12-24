@@ -742,7 +742,14 @@ fn nft(
     for (kind, payload) in attrs {
         push_attr(&mut body, *kind, payload);
     }
-    let req = nlmsg(NFT_SUBSYS | msg, flags, 60, &body);
+    // `NFNL_MSG_BATCH_BEGIN` and `END`: only a batch changes a ruleset.
+    let mark = |kind: u16| nlmsg(kind, NLM_F_REQUEST, 0, &[0, 0, 0, 10]);
+    let req = [
+        mark(0x10),
+        nlmsg(NFT_SUBSYS | msg, flags, 60, &body),
+        mark(0x11),
+    ]
+    .concat();
     let replies = crate::netlink_netfilter::build_replies_authorized(ns, &req, Some(admin)).ok()?;
     first_errno(&replies)
 }
