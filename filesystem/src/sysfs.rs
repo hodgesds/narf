@@ -7325,9 +7325,16 @@ impl FileOps for SysAttrFile {
     ///
     /// Delegates to the store callback registered via
     /// `kobject_add_writable_attr`.  Returns `FsError::ReadOnly` for
-    /// read-only attributes (no store callback registered).
+    /// read-only attributes (no store callback registered) and
+    /// `FsError::PermissionDenied` for one declared without a write bit,
+    /// whoever writes: a boot parameter with mode 0444 has a store for the
+    /// command line alone (Linux `kernfs_fop_open`).
     /// Linux ref: `sysfs_kf_write` (fs/sysfs/file.c:160).
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        let mode = self.kobj.attr_mode(self.attr_name);
+        if mode.is_some_and(|mode| mode & 0o222 == 0) {
+            return Box::pin(async { Err(FsError::PermissionDenied) });
+        }
         match self.kobj.attr_store(self.attr_name, buf) {
             Some(Ok(())) => {
                 let n = buf.len();

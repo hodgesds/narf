@@ -8,7 +8,10 @@
 //! emulation and injects through three doors, all modelled here:
 //!
 //! - `KVM_INTERRUPT` on a vCPU fd: queue a vector for delivery
-//!   at the next entry (or wake a halted vCPU).
+//!   at the next entry (or wake a halted vCPU). One waits at a
+//!   time: the VMM is the interrupt controller. What comes
+//!   through the other doors is a bit per vector
+//!   ([`PendingIrqs`]).
 //! - `KVM_IRQFD` on a VM fd: bind an eventfd to a GSI; when the
 //!   eventfd is signalled the GSI is asserted through the
 //!   routing table. Resample mode (level-triggered) is recorded
@@ -56,10 +59,12 @@ use crate::abi::{
 /// guest IDT sort it out. We match that bound exactly.
 pub const MAX_VECTOR: u32 = 255;
 
-/// One queued interrupt for a vCPU.
+/// One interrupt for a vCPU.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PendingIrq {
     Vector(u8),
+    /// The vector of a `KVM_INTERRUPT`.
+    External(u8),
     Nmi,
     /// Raw MSI message, for a future in-kernel LAPIC model
     /// to decode at delivery. The userspace-irqchip path
@@ -71,6 +76,111 @@ pub enum PendingIrq {
         address_hi: u32,
         data: u32,
     },
+}
+
+/// The interrupts waiting for one vCPU: a bit per vector, as in
+/// a local APIC's IRR, the one vector of `KVM_INTERRUPT`, and a
+/// count of NMIs. Signalling a vector that is already waiting
+/// merges with it, so what waits never grows, however often it
+/// is signalled and whether or not the vCPU runs.
+///
+/// The vector of `KVM_INTERRUPT` goes first where the guest can
+/// take one: the VMM's interrupt controller chose it. An NMI is
+/// next and then the highest other vector
+/// (`apic_find_highest_irr`), as in Linux
+/// `kvm_check_and_inject_events`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingIrqs {
+    /// Bit `v % 64` of word `v / 64` is vector `v`.
+    vectors: [u64; 4],
+    external: Option<u8>,
+    nmis: u8,
+}
+
+impl PendingIrqs {
+    /// NMIs that can wait: one to deliver and one behind it
+    /// (Linux `process_nmi`).
+    pub const MAX_NMIS: u8 = 2;
+
+    pub fn push(&mut self, irq: PendingIrq) {
+        let vector = match irq {
+            PendingIrq::Nmi => {
+                self.nmis = (self.nmis + 1).min(Self::MAX_NMIS);
+                return;
+            }
+            // It takes the place of one that was not delivered
+            // yet (Linux `kvm_queue_interrupt`).
+            PendingIrq::External(vector) => {
+                self.external = Some(vector);
+                return;
+            }
+            PendingIrq::Vector(vector) => vector,
+            PendingIrq::Msi { data, .. } => (data & 0xff) as u8,
+        };
+        self.vectors[usize::from(vector / 64)] |= 1 << (vector % 64);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nmis == 0 && self.vector().is_none()
+    }
+
+    /// NMIs and vectors waiting.
+    pub fn len(&self) -> usize {
+        usize::from(self.nmis)
+            + usize::from(self.external.is_some())
+            + self
+                .vectors
+                .iter()
+                .map(|word| word.count_ones() as usize)
+                .sum::<usize>()
+    }
+
+    /// Whether the vector of a `KVM_INTERRUPT` waits.
+    pub fn external(&self) -> bool {
+        self.external.is_some()
+    }
+
+    /// Whether an NMI waits.
+    pub fn nmi(&self) -> bool {
+        self.nmis != 0
+    }
+
+    /// While the guest is in its NMI handler one more waits, not
+    /// [`Self::MAX_NMIS`] (Linux `process_nmi`).
+    pub fn nmi_in_progress(&mut self) {
+        self.nmis = self.nmis.min(1);
+    }
+
+    /// The vector to deliver next.
+    pub fn vector(&self) -> Option<u8> {
+        self.external.or_else(|| self.highest_vector())
+    }
+
+    fn highest_vector(&self) -> Option<u8> {
+        self.vectors
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, word)| **word != 0)
+            .map(|(i, word)| (i * 64 + 63 - word.leading_zeros() as usize) as u8)
+    }
+
+    /// One NMI was delivered.
+    pub fn take_nmi(&mut self) {
+        self.nmis = self.nmis.saturating_sub(1);
+    }
+
+    /// `vector`, the next one, was delivered.
+    pub fn take_vector(&mut self, vector: u8) {
+        if self.external.take().is_some() {
+            return;
+        }
+        self.vectors[usize::from(vector / 64)] &= !(1 << (vector % 64));
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// Where a decoded MSI goes: the vCPU whose APIC ID the
@@ -500,6 +610,36 @@ mod tests {
             pad: 0,
             u,
         }
+    }
+
+    #[test]
+    fn pending_merges_and_orders() {
+        let mut pending = PendingIrqs::default();
+        assert!(pending.is_empty());
+        for _ in 0..1000 {
+            pending.push(PendingIrq::Vector(0x41));
+            pending.push(PendingIrq::Vector(0xff));
+            pending.push(PendingIrq::Nmi);
+        }
+        pending.push(PendingIrq::Msi {
+            address_lo: 0xfee0_0000,
+            address_hi: 0,
+            data: 0x40,
+        });
+        // KVM_INTERRUPT: one waits, the last.
+        pending.push(PendingIrq::External(0x60));
+        pending.push(PendingIrq::External(0x30));
+        assert_eq!(pending.len(), 6);
+        assert!(pending.nmi());
+        pending.nmi_in_progress();
+        pending.take_nmi();
+        assert!(!pending.nmi());
+        for want in [0x30, 0xff, 0x41, 0x40] {
+            assert_eq!(pending.vector(), Some(want));
+            pending.take_vector(want);
+        }
+        assert_eq!(pending.vector(), None);
+        assert!(pending.is_empty());
     }
 
     #[test]

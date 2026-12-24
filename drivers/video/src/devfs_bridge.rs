@@ -1539,6 +1539,7 @@ pub mod v4l2_tests {
                 frame_index: 1,
                 width: 1920,
                 height: 1080,
+                max_frame_bytes: 0,
                 frame_intervals: alloc::vec![333_333], // 30 fps in 100 ns units
                 continuous_min: None,
                 continuous_max: None,
@@ -1583,6 +1584,87 @@ pub mod v4l2_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/video/v4l2", register_with_formats_advertises_real);
+
+    /// `sizeimage` and the buffers have room for as much as the camera says a
+    /// compressed frame has, up to `MAX_FRAME_BYTES`. An uncompressed frame is
+    /// as long as its picture.
+    fn compressed_frames_fit_their_buffers() -> TestResult {
+        use crate::uvc::{FrameMode, PixelFmt, StreamFormat, MAX_FRAME_BYTES};
+        const HD: u32 = 1280 * 720 * 2;
+        let format = |format_index, pixel_fmt, width, height, max_frame_bytes| StreamFormat {
+            format_index,
+            pixel_fmt,
+            guid_format: None,
+            default_frame_index: 1,
+            frames: alloc::vec![FrameMode {
+                frame_index: 1,
+                width,
+                height,
+                max_frame_bytes,
+                frame_intervals: alloc::vec![333_333],
+                continuous_min: None,
+                continuous_max: None,
+                continuous_step: None,
+                default_frame_interval: 333_333,
+            }],
+        };
+        for (pixel_fmt, width, height, told, want) in [
+            (PixelFmt::Mjpeg, 1280, 720, HD + 589, HD + 589),
+            (PixelFmt::Mjpeg, 1280, 720, 1000, HD),
+            (PixelFmt::Mjpeg, 1280, 720, 0, HD),
+            (PixelFmt::Mjpeg, 1280, 720, u32::MAX, MAX_FRAME_BYTES),
+            (PixelFmt::Yuyv, 1280, 720, u32::MAX, HD),
+            (PixelFmt::Nv12, 1280, 720, u32::MAX, HD / 4 * 3),
+            (PixelFmt::Yuyv, u16::MAX, u16::MAX, 0, MAX_FRAME_BYTES),
+        ] {
+            __reset_for_test();
+            let formats = [format(1, pixel_fmt, width, height, told)];
+            let idx = register_video_with_formats(
+                "SizeCam",
+                crate::v4l2_ioctl::uvc_to_v4l2_formats(&formats),
+            );
+            let dev = get_device(idx).unwrap();
+            let m = Mock::new(true);
+            m.put_u32(0, 1);
+            if ioctl(&dev, &m, ioc(DIR_WR, 4, 208)) != 0 || m.get_u32(28) != want {
+                return TestResult::Fail("G_FMT reports a wrong sizeimage");
+            }
+            let fourcc = pixel_fmt.v4l2_fourcc().unwrap_or(0);
+            for nr in [64, 5] {
+                m.put_u32(0, 1);
+                m.put_u32(8, u32::from(width));
+                m.put_u32(12, u32::from(height));
+                m.put_u32(16, fourcc);
+                m.put_u32(28, 0);
+                if ioctl(&dev, &m, ioc(DIR_WR, nr, 208)) != 0 || m.get_u32(28) != want {
+                    return TestResult::Fail("TRY_FMT or S_FMT reports a wrong sizeimage");
+                }
+            }
+            if want == MAX_FRAME_BYTES {
+                // Not to take that much memory here.
+                continue;
+            }
+            m.put_u32(0, 1);
+            m.put_u32(4, 1);
+            m.put_u32(8, 1);
+            if ioctl(&dev, &m, ioc(DIR_WR, 8, 20)) != 0 {
+                return TestResult::Fail("REQBUFS should succeed");
+            }
+            let length = dev.lock().buffers.first().map(|b| b.length);
+            if length != Some(want.div_ceil(4096) * 4096) {
+                return TestResult::Fail("a buffer is not as long as sizeimage");
+            }
+            m.put_u32(0, 0);
+            m.put_u32(4, 1);
+            m.put_u32(8, 1);
+            if ioctl(&dev, &m, ioc(DIR_WR, 8, 20)) != 0 {
+                return TestResult::Fail("REQBUFS(0) should free the pool");
+            }
+        }
+        __reset_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", compressed_frames_fit_their_buffers);
 
     /// Boolean and menu controls behave as their V4L2 type says: QUERYCTRL
     /// and QUERY_EXT_CTRL report the type, QUERYMENU names only the items
@@ -1771,6 +1853,7 @@ pub mod v4l2_tests {
                 frame_index: 1,
                 width: 1280,
                 height: 720,
+                max_frame_bytes: 0,
                 frame_intervals: alloc::vec::Vec::new(),
                 // 60 fps to 5 fps in 1/60 s steps.
                 continuous_min: Some(166_666),

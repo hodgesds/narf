@@ -157,8 +157,10 @@ pub mod writeback;
 mod cgroupfs_tests;
 mod debugfs_tests;
 mod devfs_block_tests;
+mod devfs_kvm_tests;
 mod devfs_pty_tests;
 mod devfs_uhid_tests;
+mod devfs_vhost_tests;
 mod e2e_tests;
 mod fs_mount_e2e_tests;
 mod hidraw_tests;
@@ -1150,6 +1152,8 @@ impl<T: core::any::Any + Send + Sync> MmapLifetime for T {}
 /// both under one lock, preventing reconfiguration between an ownership
 /// lookup and a frame lookup.
 pub struct MmapBacking {
+    /// One physical address for each page. For a `MAP_SHARED` mapping 0 is a
+    /// page the device has nothing for: an access there is `SIGBUS`.
     pub frames: Vec<u64>,
     pub lifetime: Option<Arc<dyn MmapLifetime>>,
     /// Memory type the device asks for its user leaves — the typed form of
@@ -1715,24 +1719,35 @@ pub async fn readdir_by_ordinal<D: DirOps + ?Sized>(
     pos: u64,
     max: usize,
 ) -> Result<Vec<ReaddirEntry>, FsError> {
-    let first = pos.max(DIR_POS_FIRST);
-    if first >= DIR_POS_MAX {
+    let Some(ordinal) = dir_ordinal(pos) else {
         return Ok(Vec::new());
-    }
-    let ordinal = usize::try_from(first - DIR_POS_FIRST).unwrap_or(usize::MAX);
+    };
     let entries = match dir.enumerate_async(ordinal, max).await {
         Err(FsError::Unsupported) => dir.enumerate(ordinal, max),
         other => other?,
     };
-    Ok(entries
+    Ok(entries_from_ordinal(ordinal, entries))
+}
+
+/// The ordinal that [`readdir_by_ordinal`] lists from at position `pos`;
+/// `None` past the last position.
+pub fn dir_ordinal(pos: u64) -> Option<usize> {
+    let first = pos.max(DIR_POS_FIRST);
+    (first < DIR_POS_MAX).then(|| usize::try_from(first - DIR_POS_FIRST).unwrap_or(usize::MAX))
+}
+
+/// `entries`, the first of them the `ordinal`-th of its directory, with the
+/// positions of [`readdir_by_ordinal`].
+pub fn entries_from_ordinal(ordinal: usize, entries: Vec<(String, FileType)>) -> Vec<ReaddirEntry> {
+    entries
         .into_iter()
-        .zip(first + 1..)
+        .zip(DIR_POS_FIRST + ordinal as u64 + 1..)
         .map(|((name, file_type), next)| ReaddirEntry {
             name,
             file_type,
             next: next.min(DIR_POS_MAX),
         })
-        .collect())
+        .collect()
 }
 
 /// What an open directory keeps between reads — Linux's `file->private_data`
@@ -3696,7 +3711,9 @@ pub trait DirOps: Send + Sync {
     ///   position is therefore NOT an ordinal: it must survive the removal
     ///   of the entries before it (POSIX `readdir`, Linux btrfs
     ///   `DIR_INDEX` offsets, tmpfs `simple_offset`, ext2/FAT byte offsets).
-    /// - Fewer than `max` entries means the listing is exhausted.
+    /// - Fewer than `max` entries means the listing is exhausted, or that
+    ///   the directory is damaged after them: the call at the last `next`
+    ///   returns the error.
     /// - Any position a `next` named stays valid after the entry it followed
     ///   is removed (`telldir`/`seekdir` round-trip).
     ///

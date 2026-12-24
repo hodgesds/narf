@@ -55,7 +55,7 @@ const _: () = assert!(EBADF == -9 && EPERM == -1 && EDQUOT == -122);
 // conventions returned +9, which userspace reads as a successful
 // `quotactl_fd` that wrote nothing.
 use crate::errno::wire::{
-    E2BIG, EBADF, EDQUOT, EFAULT, EINVAL, EIO, ENODEV, ENOENT, ENOSPC, EPERM, ESRCH,
+    E2BIG, EBADF, EDQUOT, EFAULT, EINVAL, EIO, ENODEV, ENOENT, ENOSPC, ENOSYS, EPERM, ESRCH,
 };
 
 /// Map a filesystem error to the `quotactl(2)` errno. The quota fs methods only
@@ -187,10 +187,10 @@ fn quotactl_dispatch(subcmd: u32, type_: u32, special: u64, id: u32, addr: u64) 
     let Some(kind) = quota_kind(type_) else {
         return EINVAL;
     };
-    if let Err(e) = check_quotactl_permission(subcmd, kind, id) {
-        return e;
+    match check_quotactl_permission(subcmd, kind, id) {
+        Ok(id) => quotactl_on_fs(subcmd, kind, fs, id, addr),
+        Err(e) => e,
     }
-    quotactl_on_fs(subcmd, kind, fs, id, addr)
 }
 
 /// `fs/quota/quota.c::check_quotactl_permission`, which `do_quotactl` runs
@@ -200,38 +200,43 @@ fn quotactl_dispatch(subcmd: u32, type_: u32, special: u64, id: u32, addr: u64) 
 /// switch (cmd) {
 /// case Q_GETFMT: case Q_SYNC: case Q_GETINFO: ...  break;
 /// case Q_GETQUOTA: ...
-///         if ((type == USRQUOTA && uid_eq(current_euid(), id)) ||
-///             (type == GRPQUOTA && in_egroup_p(id)))
+///         if ((type == USRQUOTA &&
+///              uid_eq(current_euid(), make_kuid(current_user_ns(), id))) ||
+///             (type == GRPQUOTA &&
+///              in_egroup_p(make_kgid(current_user_ns(), id))))
 ///                 break;
 ///         fallthrough;
 /// default:
-///         if (!ns_capable(sb->s_user_ns, CAP_SYS_ADMIN)) return -EPERM;
+///         if (!capable(CAP_SYS_ADMIN)) return -EPERM;
 /// }
 /// ```
 ///
-/// Neither `quotactl` form checked privilege at all, so any task could set
-/// any user's limits. Note the `default` arm covers unknown commands too:
-/// an unprivileged unknown subcommand is -EPERM, a privileged one -EINVAL
-/// (probed on 6.18). `sb->s_user_ns` is approximated by the mount
-/// namespace's owner, as `mount_admin` does for `may_mount`.
-fn check_quotactl_permission(subcmd: u32, kind: QuotaKind, id: u32) -> Result<(), i64> {
+/// Note the `default` arm covers unknown commands too: an unprivileged unknown
+/// subcommand is -EPERM, a privileged one -EINVAL (probed on 6.18). It asks for
+/// the capability in the initial user namespace: the limits and the usage are
+/// those of the filesystem's users, whatever mount namespace it is seen from.
+///
+/// Returns `id` as the filesystem numbers it. With the capability, the caller's
+/// numbers are the filesystem's.
+fn check_quotactl_permission(subcmd: u32, kind: QuotaKind, id: u32) -> Result<u32, i64> {
     let task = current_task_id();
     match subcmd {
-        Q_GETFMT | Q_SYNC | Q_GETINFO => return Ok(()),
+        Q_GETFMT | Q_SYNC | Q_GETINFO => return Ok(id),
         Q_GETQUOTA => {
             let ids = read_uidgid(task);
             let own = match kind {
-                QuotaKind::User => ids.euid == id,
-                QuotaKind::Group => ids.egid == id || in_supplementary_groups(task, id),
+                QuotaKind::User => uid_from_user(task, id).filter(|&uid| ids.euid == uid),
+                QuotaKind::Group => gid_from_user(task, id)
+                    .filter(|&gid| ids.egid == gid || in_supplementary_groups(task, gid)),
             };
-            if own {
-                return Ok(());
+            if let Some(id) = own {
+                return Ok(id);
             }
         }
         _ => {}
     }
-    if mount_admin(task) {
-        Ok(())
+    if task_capable(task, CAP_SYS_ADMIN) {
+        Ok(id)
     } else {
         Err(EPERM)
     }
@@ -363,23 +368,26 @@ pub(crate) fn sys_quotactl_fd(ctx: &mut dyn TrapContext) {
     // `fd_empty(f)` comes FIRST — before the type is looked at — so a closed
     // descriptor is -EBADF whatever else is wrong with the call.
     let task = current_task_id();
-    let open = crate::fd::with_table(task, |t| t.get(fd).is_some()).unwrap_or(false);
-    if !open {
+    let open = crate::fd::with_table(task, |t| t.description(fd)).flatten();
+    let Some(description) = open else {
         ctx.set_return(SyscallReturn::ok(EBADF as u64));
         return;
-    }
+    };
     // `if (type >= MAXQUOTAS) return -EINVAL;` — the bound only; PRJQUOTA
     // passes here and is refused by `do_quotactl` after the write check.
     if type_ >= MAXQUOTAS {
         ctx.set_return(SyscallReturn::ok(EINVAL as u64));
         return;
     }
-    let Some(path) = fd_path_for_task(task, fd) else {
-        ctx.set_return(SyscallReturn::ok(EBADF as u64));
-        return;
-    };
-    let Some(fs) = current_fs_arc_at(&path) else {
-        ctx.set_return(SyscallReturn::ok(EBADF as u64));
+    // `fd_file(f)->f_path.mnt->mnt_sb`: the filesystem that the open file is on,
+    // whatever its path leads to in the caller's root by now.
+    let fs = description
+        .mount_reference()
+        .and_then(|superblock| superblock.filesystem().cloned());
+    // `do_quotactl`: "if (!sb->s_qcop) return -ENOSYS;", ahead of the rest. A
+    // pipe, a socket and a memfd are on the kernel's own mounts, which have none.
+    let Some(fs) = fs else {
+        ctx.set_return(SyscallReturn::ok(ENOSYS as u64));
         return;
     };
     // `quotactl_cmd_write(cmds)` -> `mnt_want_write`, before `do_quotactl`
@@ -390,7 +398,7 @@ pub(crate) fn sys_quotactl_fd(ctx: &mut dyn TrapContext) {
     // handler checked only SETQUOTA/SETINFO/QUOTAOFF and answered Q_QUOTAON
     // with -EINVAL ahead of the -EROFS.
     if !matches!(subcmd, Q_GETFMT | Q_GETINFO | Q_SYNC) {
-        if let Err(errno) = mnt_want_write(&path) {
+        if let Err(errno) = mnt_want_write_file(&description) {
             ctx.set_return(SyscallReturn::ok(errno as u64));
             return;
         }
@@ -399,10 +407,13 @@ pub(crate) fn sys_quotactl_fd(ctx: &mut dyn TrapContext) {
         ctx.set_return(SyscallReturn::ok(EINVAL as u64));
         return;
     };
-    if let Err(errno) = check_quotactl_permission(subcmd, kind, id) {
-        ctx.set_return(SyscallReturn::ok(errno as u64));
-        return;
-    }
+    let id = match check_quotactl_permission(subcmd, kind, id) {
+        Ok(id) => id,
+        Err(errno) => {
+            ctx.set_return(SyscallReturn::ok(errno as u64));
+            return;
+        }
+    };
     // `Q_QUOTAON` has no quota-file path in this form.
     if subcmd == Q_QUOTAON {
         ctx.set_return(SyscallReturn::ok(EINVAL as u64));

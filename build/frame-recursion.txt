@@ -69,7 +69,7 @@ narf_drivers_gpu::intel_gpu_scanout::View::footprint # scanout view tree footpri
 narf_drivers_nvme::imp::mq::IoQueue::poll_cmd # NVMe completion poll re-entry on queue refill; depth is the refill chain
 narf_drivers_storage_mtd::partitions::del_partitions # MTD partition list teardown; depth is the partition chain length
 narf_drivers_thunderbolt::xdomain::format_dir # Thunderbolt property-directory nesting from the peer; depth is directory nesting in the block
-narf_drivers_thunderbolt::xdomain::parse_dir # Thunderbolt property-directory nesting from the peer; depth is directory nesting in the block
+narf_drivers_thunderbolt::xdomain::parse_dir # Thunderbolt property-directory nesting from the peer; depth is directory nesting in the block, at most 8
 narf_drivers_thunderbolt::xdomain::prop_block_len::total # Thunderbolt property-directory nesting from the peer; depth is directory nesting in the block
 narf_drivers_wireless_ath10k::ath10k::firmware_source::walk # firmware source step chain; depth is the source fallback chain length
 narf_drivers_wireless_ath10k::ath10k::wmi_runtime::ap_wire::Plan::new_role # AP wire plan role construction; depth is the role nesting in the plan

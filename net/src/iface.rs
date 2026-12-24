@@ -1085,6 +1085,22 @@ pub fn install_dev_conf_hook(register: DevConfFn) {
     DEV_CONF_HOOK.store(register as usize, Ordering::Release);
 }
 
+/// `fn(name)`: whether device `name` belongs to a registered wiphy.
+pub type WirelessDevFn = fn(&str) -> bool;
+static WIRELESS_DEV_HOOK: IrqSafeSpinLock<Option<WirelessDevFn>> = IrqSafeSpinLock::new(None);
+
+/// Install the wireless layer's answer to [`is_wireless`]. Idempotent.
+pub fn install_wireless_dev_hook(hook: WirelessDevFn) {
+    *WIRELESS_DEV_HOOK.lock() = Some(hook);
+}
+
+/// `dev->ieee80211_ptr`: a wiphy owns device `name`.
+pub(crate) fn is_wireless(name: &str) -> bool {
+    let hook = *WIRELESS_DEV_HOOK.lock();
+    hook.is_some_and(|owns| owns(name))
+        || lookup(name).is_some_and(|dev| dev.link_layer == LinkLayer::Ieee80211Radiotap)
+}
+
 /// Sysfs publication event for post-boot interface lifecycle transitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetSysfsEvent<'a> {
@@ -1719,7 +1735,7 @@ fn register_inner(
 /// neighbours (`inetdev_destroy`, `addrconf_ifdown`). Not part of
 /// [`unregister`], which is on the kernel's deepest call path.
 #[inline(never)]
-fn forget_configuration(name: &str) {
+pub(crate) fn forget_configuration(name: &str) {
     if let Some(bridge) = crate::bridge::bridge_of_port(name) {
         let _ = crate::bridge::remove_port(&bridge, name);
     }

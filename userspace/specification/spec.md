@@ -1624,11 +1624,23 @@ at a time. Socket sends and receives (at most 16 MiB per buffer), `move_pages`,
 `bpf` map lookups, the `execve` argument arrays and the imported `pollfd` array
 use a buffer whose allocation can fail with `ENOMEM`.
 
+The `mq_*` calls take a descriptor of a queue from `mq_open(2)` or from a mounted
+mqueue filesystem and go by the access it was opened for: sending needs one open
+for writing and receiving one open for reading, and an `O_PATH` descriptor is no
+queue (`EBADF`). `O_NONBLOCK` is the open file's as well.
+
 The NARF-only `sock_register_buf` and `sock_send_zc` follow io_uring's rules for
 registered buffers. A buffer has a non-null base in the user half and 1 byte to
 1 GiB, else `EFAULT`. A task has at most 16384 (`IORING_MAX_REG_BUFFERS`), else
 `EINVAL`, and they are dropped when it exits. A send copies at most 16 MiB of a
 registered buffer, as `send(2)` does.
+
+`quotactl(2)` and `quotactl_fd(2)` ask for CAP_SYS_ADMIN in the initial user
+namespace, whoever owns the mount namespace. Without it a caller may ask for the
+usage of its own effective uid or of a group it is in, numbered as in its user
+namespace, and for what concerns no user. `quotactl_fd` acts on the filesystem
+that the descriptor was opened on, and one that is on no mount has no quotas
+(`ENOSYS`).
 
 The native send-family preserves Linux validation and errno ordering.
 Fallible socket queue growth reports `ENOMEM` without publishing a partial
