@@ -648,7 +648,8 @@ kernel_test_in!("syscall_abi/async", smoke_abi_async_epoll_ctl_neg);
 //
 // With no live user task (the harness has none), epoll_wait can't park —
 // it does one non-blocking readiness pass. An empty instance → 0.
-// Null events ptr OR maxevents==0 → the -1 sentinel.
+// maxevents==0 is -EINVAL. A null events ptr is -EFAULT only once there is
+// an event to copy out; with none ready it is 0 like any other buffer.
 // ════════════════════════════════════════════════════════════════════
 
 fn smoke_abi_async_epoll_wait_pos() -> TestResult {
@@ -674,13 +675,29 @@ fn smoke_abi_async_epoll_wait_neg() -> TestResult {
             Some(fd) if fd >= 0 => fd as u64,
             _ => return Err("epoll_create1 failed"),
         };
-        // Null events pointer → fail.
-        // `do_epoll_wait` checks the events buffer with `access_ok` before
-        // it waits, so a NULL buffer with maxevents > 0 is -EFAULT.
+        // `ep_check_params` looks at the events buffer with `access_ok`,
+        // which only asks whether the range is in user space: address 0 is.
+        // So a NULL buffer is no error while there is nothing to write,
         let args = a3(epfd, 0, 1, 0);
+        if call(Syscall::EpollWait.raw(), args) != Some(0) {
+            return Err("epoll_wait(NULL events) with nothing ready must be 0");
+        }
+        // and -EFAULT from the copy in `ep_send_events` once there is.
+        let ready = call(Syscall::Eventfd.raw(), a1(1, 0))
+            .filter(|fd| *fd >= 0)
+            .ok_or("eventfd failed")? as u64;
+        let mut ev = [0u8; 16];
+        ev[0..4].copy_from_slice(&EPOLLIN_EV.to_ne_bytes());
+        if call(
+            Syscall::EpollCtl.raw(),
+            a3(epfd, EPOLL_CTL_ADD, ready, ev.as_ptr() as u64),
+        ) != Some(0)
+        {
+            return Err("epoll_ctl(ADD eventfd) failed");
+        }
         match call(Syscall::EpollWait.raw(), args) {
             Some(v) if v == EFAULT => Ok(()),
-            _ => Err("epoll_wait(NULL events) must be -EFAULT"),
+            _ => Err("epoll_wait(NULL events) with an event ready must be -EFAULT"),
         }
     })
 }
@@ -1016,6 +1033,7 @@ kernel_test_in!(
 
 const FUTEX_WAIT: u64 = 0;
 const FUTEX_WAKE: u64 = 1;
+const FUTEX_REQUEUE: u64 = 3;
 const FUTEX_CMP_REQUEUE: u64 = 4;
 const FUTEX_WAIT_BITSET: u64 = 9;
 const FUTEX_WAKE_BITSET: u64 = 10;
@@ -1343,10 +1361,10 @@ kernel_test_in!("syscall_abi/async", smoke_abi_async_futex_wake_pos);
 
 fn smoke_abi_async_futex_wake_null() -> TestResult {
     with_setup(|| {
-        // `futex_wake` resolves the key BEFORE the zero-count shortcut, so
-        // a null address is -EFAULT. This asserted 0 on the grounds that "a
-        // valid-but-empty key wakes nobody" — but Linux never reaches a key
-        // for a null address; get_futex_key's access_ok fails first.
+        // Without FUTEX2_PRIVATE `get_futex_key` looks up the page
+        // (`get_user_pages_fast`), and nothing is mapped at address 0.
+        // That takes a process with an address space, as every caller is.
+        install_test_address_space()?;
         let args = a3(0, FUTEX_BITSET_MATCH_ANY, 5, FUTEX2_SIZE_U32);
         match call(Syscall::FutexWake.raw(), args) {
             Some(-14) => Ok(()),
@@ -3155,24 +3173,30 @@ kernel_test_in!(
 );
 
 // ─────────────────────────────────────────────────────────────────────
-// CLASS TEST: no futex entry point may accept a null user word
+// CLASS TEST: every futex entry point treats a null user word alike
 //
-// `get_futex_key` resolves every futex address through `access_ok` before
-// the operation runs, so a null word is -EFAULT on EVERY op — there is no
-// "empty wait queue" or "spurious wake" shortcut anywhere in Linux.
+// `get_futex_key` resolves every futex address before the operation runs.
+// `access_ok` lets a null address through, because it is in user space. A
+// shared op then looks up the page there and fails with -EFAULT. A private op
+// keys on the address alone, so it only fails once it reads the word: a wait
+// and a compare do. A wake and a plain requeue (`cmpval` NULL) do not: they
+// find nobody and return 0.
 //
-// NARF had that shortcut in THREE places (the classic FUTEX_WAIT arm, the
-// shared `futex_block` the FUTEX2 path uses, and `futex_wake`'s
-// zero-count arm), each added separately and each justified by its own
-// comment. Fixing one left the others, because nothing tied them together.
+// NARF had its own shortcut for a null word in THREE places (the classic
+// FUTEX_WAIT arm, the shared `futex_block` the FUTEX2 path uses, and
+// `futex_wake`'s zero-count arm), each added separately and each justified by
+// its own comment. Fixing one left the others, because nothing tied them
+// together.
 //
 // This test is that tie. It enumerates every futex entry point rather than
 // spot-checking one, so a new op — or a new shortcut added to an existing
 // one — fails here rather than shipping a fourth copy of the same bug.
 // ─────────────────────────────────────────────────────────────────────
 
-fn smoke_abi_async_futex_null_word_is_always_efault() -> TestResult {
+fn smoke_abi_async_futex_null_word() -> TestResult {
     with_setup(|| {
+        // A shared op looks the page up in the caller's address space.
+        install_test_address_space()?;
         // `futex(uaddr, op, ...)` — every op that takes a user word, with
         // and without the PRIVATE bit, since the private path is a separate
         // branch in the handler.
@@ -3185,6 +3209,7 @@ fn smoke_abi_async_futex_null_word_is_always_efault() -> TestResult {
         for base in [
             FUTEX_WAIT,
             FUTEX_WAKE,
+            FUTEX_REQUEUE,
             FUTEX_CMP_REQUEUE,
             FUTEX_WAIT_BITSET,
             FUTEX_WAKE_BITSET,
@@ -3198,9 +3223,17 @@ fn smoke_abi_async_futex_null_word_is_always_efault() -> TestResult {
                     arg4: 0,
                     arg5: FUTEX_BITSET_MATCH_ANY,
                 };
+                // `futex_wake` never reads the word, and `futex_requeue`
+                // does only to compare it.
+                let unread = op & FUTEX_PRIVATE != 0
+                    && matches!(base, FUTEX_WAKE | FUTEX_WAKE_BITSET | FUTEX_REQUEUE);
+                let want = if unread { 0 } else { EFAULT };
                 match call(Syscall::Futex.raw(), args) {
-                    Some(v) if v == EFAULT => {}
+                    Some(v) if v == want => {}
                     Some(0) => return Err("a futex op accepted a null word and reported success"),
+                    _ if unread => return Err(
+                        "a private wake or requeue on a null word must find nobody and return 0",
+                    ),
                     _ => return Err("a futex op on a null word did not report -EFAULT"),
                 }
             }
@@ -3237,6 +3270,19 @@ fn smoke_abi_async_futex_null_word_is_always_efault() -> TestResult {
             Some(v) if v == EFAULT => {}
             _ => return Err("futex_wake(NULL) must be -EFAULT"),
         }
+        // Private, it keys on the address alone, as the classic op does.
+        if call(
+            Syscall::FutexWake.raw(),
+            a3(
+                0,
+                FUTEX_BITSET_MATCH_ANY,
+                1,
+                FUTEX2_SIZE_U32 | FUTEX_PRIVATE,
+            ),
+        ) != Some(0)
+        {
+            return Err("a private futex_wake(NULL) must wake nobody and return 0");
+        }
 
         // And a zero count must NOT excuse the null address: Linux resolves
         // the key first and only then honours the FLAGS_STRICT shortcut, so
@@ -3252,10 +3298,7 @@ fn smoke_abi_async_futex_null_word_is_always_efault() -> TestResult {
         }
     })
 }
-kernel_test_in!(
-    "syscall_abi/async",
-    smoke_abi_async_futex_null_word_is_always_efault
-);
+kernel_test_in!("syscall_abi/async", smoke_abi_async_futex_null_word);
 
 fn smoke_abi_async_futex_valid_word_still_works() -> TestResult {
     with_setup(|| {

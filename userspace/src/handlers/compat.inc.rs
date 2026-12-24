@@ -14616,9 +14616,11 @@ pub(crate) fn get_futex_key_flags(
         return Err(EINVAL);
     }
     // `access_ok(uaddr, size)`. A null address is not special-cased here;
-    // it passes range validation, as in Linux, and the futex access
-    // below faults on it — which is exactly how Linux rejects it and
-    // why no separate `uaddr == 0` arm should ever be written again.
+    // it passes range validation, as in Linux. A shared op faults on it
+    // below, where it looks up the page. A private op gets a key for it, and
+    // faults only if it goes on to read the word: a private wake or plain
+    // requeue does not, and finds nobody. So no separate `uaddr == 0` arm
+    // should ever be written again.
     if validate_user_range(uaddr, span as usize).is_err() {
         return Err(EFAULT);
     }
