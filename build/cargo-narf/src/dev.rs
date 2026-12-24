@@ -2823,10 +2823,7 @@ impl Arch {
             Arch::Aarch64 => {
                 let mut args = vec![
                     "-machine".into(),
-                    format!(
-                        "virt,gic-version={},mte=on,highmem-ecam=off",
-                        aarch64_gic_version()
-                    ),
+                    aarch64_virt_machine(aarch64_gic_version(), aarch64_acpi_off()),
                     "-cpu".into(),
                     "max".into(),
                     "-smp".into(),
@@ -3120,8 +3117,10 @@ fn qemu_virt_dtb_path_with_cmdline(cmdline: &str, initrd: Option<&Path>) -> Path
     // GICv2 trees get their own names: the dumped tree describes the
     // interrupt controller, so a v3 blob must never be loaded into a v2
     // machine (or vice versa). v3 keeps the historical names.
-    let gic = match aarch64_gic_version() {
-        "2" => "-gicv2",
+    let gic = match (aarch64_gic_version(), aarch64_acpi_off()) {
+        ("2", true) => "-gicv2-acpioff",
+        ("2", false) => "-gicv2",
+        (_, true) => "-acpioff",
         _ => "",
     };
     // The dumped tree's /memory node is the guest's RAM size, so the size is
@@ -3165,8 +3164,8 @@ fn qemu_virt_dtb_path_with_cmdline(cmdline: &str, initrd: Option<&Path>) -> Path
         let _ = Command::new("qemu-system-aarch64")
             .arg("-machine")
             .arg(format!(
-                "virt,gic-version={},mte=on,highmem-ecam=off,dumpdtb={}",
-                aarch64_gic_version(),
+                "{},dumpdtb={}",
+                aarch64_virt_machine(aarch64_gic_version(), aarch64_acpi_off()),
                 path.display()
             ))
             .args(if cmdline.is_empty() && initrd.is_none() {
@@ -3288,6 +3287,27 @@ fn aarch64_gic_version() -> &'static str {
         Ok("2") => "2",
         Ok(other) => panic!("NARF_GIC_VERSION={other:?}: expected 2 or 3"),
     }
+}
+
+/// `NARF_QEMU_ACPI_OFF=1`: boot QEMU `virt` with `acpi=off`, so the
+/// guest sees no ACPI tables and must enumerate from the Devicetree
+/// alone (issue #1048's programme endpoint). The dumped DTB is
+/// generated under the same machine string, so the tree the guest
+/// receives is the ACPI-absent one, not a cached ACPI-on tree.
+fn aarch64_acpi_off() -> bool {
+    matches!(
+        std::env::var("NARF_QEMU_ACPI_OFF").as_deref(),
+        Ok("1") | Ok("true")
+    )
+}
+
+/// The aarch64 QEMU `virt` machine string, shared by the kernel boot
+/// and the DTB dump so both describe the same machine.
+fn aarch64_virt_machine(gic_version: &str, acpi_off: bool) -> String {
+    format!(
+        "virt,gic-version={gic_version},mte=on,highmem-ecam=off{}",
+        if acpi_off { ",acpi=off" } else { "" }
+    )
 }
 
 /// The plain device tree, with no kernel command line.
@@ -7343,6 +7363,20 @@ mod board_profile_tests {
         assert!(!flags(Arch::X86_64, Board::Generic)
             .join(" ")
             .contains("lse"));
+    }
+
+    #[test]
+    fn virt_machine_acpi_off_is_explicit() {
+        // #1048: the DT boot leg must not silently inherit QEMU's
+        // ACPI default; acpi=off is in the machine string itself.
+        assert_eq!(
+            aarch64_virt_machine("3", false),
+            "virt,gic-version=3,mte=on,highmem-ecam=off"
+        );
+        assert_eq!(
+            aarch64_virt_machine("3", true),
+            "virt,gic-version=3,mte=on,highmem-ecam=off,acpi=off"
+        );
     }
 
     #[test]
