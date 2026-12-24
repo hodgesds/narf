@@ -2602,11 +2602,17 @@ fn module_irq_wait_if_unchanged(
 type UpcallTurn = Arc<Mutex<()>>;
 static UPCALL_TURNS: IrqSafeSpinLock<Vec<(u64, UpcallTurn)>> = IrqSafeSpinLock::new(Vec::new());
 
-/// The lock that the pollers and interrupt tasks of module `owner` hold for
-/// one upcall. These tasks run on any CPUs, but a module sees them one at a
-/// time: its executor turns a second caller away, and its callbacks share
-/// state without a lock of their own. Not held across a wait between upcalls.
-/// Transmit and control upcalls come from system calls and do not take it.
+/// The lock that the pollers, the interrupt tasks and the USB completion tasks
+/// of module `owner` hold for one upcall. These tasks run on any CPUs, but a
+/// module sees them one at a time: its executor turns a second caller away,
+/// and its callbacks share state without a lock of their own. Not held across
+/// a wait between upcalls.
+/// The callbacks inside a call of the module or a system call do not take it,
+/// since their caller may hold it: probe, transmit and control upcalls, the
+/// completion of a request that the module cancels, a serial or video node's
+/// kick, and the receive drain of a network wait
+/// ([`module_netif_set_rx_drain`]).
+/// They come from any CPU at any time.
 pub fn module_upcall_turn(owner: u64) -> Arc<Mutex<()>> {
     let mut turns = UPCALL_TURNS.lock();
     if let Some((_, turn)) = turns.iter().find(|(o, _)| *o == owner) {

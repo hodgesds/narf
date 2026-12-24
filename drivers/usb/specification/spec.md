@@ -915,7 +915,11 @@ also consult upstream Linux GPL sources.
     completion (`-EBUSY`). Retirement stops posted bulk TDs the same way
     and never calls module text.
   - Completion callbacks run outside every datapath lock, only through
-    `call_module_usb_callback`.
+    `call_module_usb_callback`. A completion task records the result, then
+    takes the module's turn (`narf_bus::driver_match::module_upcall_turn`) for
+    the callback, as the module's pollers and interrupt tasks do, and drops
+    the callback when the context has gone meanwhile. `cancel` and the kicks
+    of a serial or video node run inside their caller and take no turn.
   - `serial_register` publishes `/dev/ttyUSB<N>` (family code 0 ch341,
     1 ftdi_sio, 2 pl2303, 3 cp210x) backed by the context: a writer's
     bytes queue in the node's TX ring and run the module's kick callback;

@@ -41,13 +41,15 @@
 //!   bridge transport seam below.
 //!
 //! Lock order: `CONTEXTS` → xHCI-internal locks. No lock is held across an
-//! `.await` or a module callback.
+//! `.await` or a module callback, except the module's turn
+//! ([`module_upcall_turn`]) around the callback of a completion task.
 
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use narf_bus::driver_match::module_upcall_turn;
 use narf_bus::module_usb::{self, Completion, Datapath};
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -183,6 +185,24 @@ fn find(contexts: &mut [Context], owner: u64, token: u64) -> Result<&mut Context
 fn fire(owner: u64, done: Completion) {
     if let Some(callback) = done.callback {
         let _ = module_usb::call_module_usb_callback(owner, callback, done.cookie);
+    }
+}
+
+/// [`fire`] from a completion task. It takes the module's turn, as its
+/// pollers and interrupt tasks do ([`module_upcall_turn`]), so a completion
+/// never meets one of them or another completion on a second CPU. The
+/// callbacks that run inside a call of the module or a system call
+/// ([`cancel`], [`serial_kick`], the video requests) do not take it: their
+/// caller may hold it.
+async fn fire_in_turn(owner: u64, token: u64, done: Completion) {
+    if done.callback.is_none() {
+        return;
+    }
+    let turn = module_upcall_turn(owner);
+    let _upcall = turn.lock().await;
+    // The device may have gone while this waited for its turn.
+    if context_live(owner, token) {
+        fire(owner, done);
     }
 }
 
@@ -377,7 +397,7 @@ fn configure(owner: u64, token: u64, endpoints: &[u8], done: Completion) -> Resu
             }
             Err(e) => errno(e),
         };
-        finish(owner, token, id, status, 0, Vec::new());
+        finish(owner, token, id, status, 0, Vec::new()).await;
     });
     Ok(id)
 }
@@ -494,7 +514,7 @@ fn set_interface(owner: u64, token: u64, iface: u8, alt: u8, done: Completion) -
     };
     narf_scheduler::spawn(async move {
         let status = set_interface_task(&device, owner, token, iface, alt, &old, &new).await;
-        finish(owner, token, id, status, 0, Vec::new());
+        finish(owner, token, id, status, 0, Vec::new()).await;
     });
     Ok(id)
 }
@@ -593,17 +613,17 @@ fn control(
                 Ok(n) => {
                     buf.truncate(n.min(w_length));
                     let actual = buf.len();
-                    finish(owner, token, id, 0, actual, buf);
+                    finish(owner, token, id, 0, actual, buf).await;
                 }
-                Err(e) => finish(owner, token, id, errno(e), 0, Vec::new()),
+                Err(e) => finish(owner, token, id, errno(e), 0, Vec::new()).await,
             }
         } else {
             match device
                 .control_out(bm_request_type, b_request, w_value, w_index, &out)
                 .await
             {
-                Ok(n) => finish(owner, token, id, 0, n, Vec::new()),
-                Err(e) => finish(owner, token, id, errno(e), 0, Vec::new()),
+                Ok(n) => finish(owner, token, id, 0, n, Vec::new()).await,
+                Err(e) => finish(owner, token, id, errno(e), 0, Vec::new()).await,
             }
         }
     });
@@ -707,8 +727,10 @@ fn transfer(
     Ok(id)
 }
 
-/// Record a future's terminal result and fire its completion callback.
-fn finish(owner: u64, token: u64, id: u64, status: i32, actual: usize, data: Vec<u8>) {
+/// Record a future's terminal result and fire its completion callback. The
+/// result comes first: the module may poll for it in the upcall that the
+/// callback waits for.
+async fn finish(owner: u64, token: u64, id: u64, status: i32, actual: usize, data: Vec<u8>) {
     let done = {
         let mut contexts = CONTEXTS.lock();
         let Ok(ctx) = find(&mut contexts, owner, token) else {
@@ -724,7 +746,7 @@ fn finish(owner: u64, token: u64, id: u64, status: i32, actual: usize, data: Vec
         };
         urb.done
     };
-    fire(owner, done);
+    fire_in_turn(owner, token, done).await;
 }
 
 /// Poll one pending bulk/interrupt request once. `Some((status, actual,
@@ -824,7 +846,7 @@ async fn pump(owner: u64, token: u64) {
             return;
         };
         for done in fired {
-            fire(owner, done);
+            fire_in_turn(owner, token, done).await;
         }
         if !still_pending {
             return;
@@ -908,7 +930,7 @@ fn cancel(owner: u64, token: u64, id: u64) -> i32 {
                 Ok(()) => ECANCELED,
                 Err(e) => errno(e),
             };
-            finish(owner, token, id, status, 0, Vec::new());
+            finish(owner, token, id, status, 0, Vec::new()).await;
         });
     }
     0
