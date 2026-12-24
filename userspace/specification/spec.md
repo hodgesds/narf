@@ -4121,6 +4121,20 @@ connections arriving on the interface it is bound to, whether bound before or
 after `listen`. A connection to `::1` arrives on `lo`, and one to another
 address of this host on the interface that has the address.
 
+Two stream sockets share a port, for AF_INET and AF_INET6 alike, when they are
+bound to distinct interfaces, when both have `SO_REUSEPORT` and one uid
+(`sk_uid`), or when both have `SO_REUSEADDR` and the other one does not listen
+(`inet_bind_conflict`, `socket/inet_listen.rs`). The options count as they are
+at the time of the test, for both sockets. A port that the kernel picks is shared
+with none of them (`inet_csk_find_open_port`). `listen` asks again: `EADDRINUSE`
+when another socket began to listen on the port since the bind
+(`inet_csk_listen_start`); the socket stays bound. The listeners of an
+`SO_REUSEPORT` group share the connections that arrive over loopback. A listener
+holds one of those more than its backlog (`sk_acceptq_is_full`). A blocking
+`connect` then waits for room as long as Linux would send the SYN again
+(`TCP_SYNCNT`), or for `SO_SNDTIMEO`; after that, and at once for a non-blocking
+socket, it is `ETIMEDOUT`.
+
 The TCP socket-option compatibility surface validates and round-trips Linux
 `TCP_SYNCNT`, `TCP_LINGER2`, `TCP_DEFER_ACCEPT`, `TCP_WINDOW_CLAMP`,
 `TCP_THIN_LINEAR_TIMEOUTS`, `TCP_THIN_DUPACK`, `TCP_FASTOPEN_NO_COOKIE`,
