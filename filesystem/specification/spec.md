@@ -86,6 +86,10 @@ bool`). They parse as the `u32` files do, but a value outside the file's range
 fails with `EINVAL` and changes nothing: none is truncated or clamped. The files
 exist under every policy, and only the boost policy uses them. What each does is
 in `scheduler/specification/scheduling-policies.md` §5.1.
+`sched/llc_balancing/` is Linux's directory for cache-aware scheduling
+(`narf_scheduler::cache_aware`): `enabled` (`%d`, `kstrtobool`) and the
+`debugfs_create_u32` files `aggr_tolerance`, `epoch_period`,
+`epoch_affinity_timeout`, `overaggr_pct` and `imb_pct`, all 0644.
 Instruction-mode admission and limits are defined in
 `scheduler/specification/spec.md` §3.1.1.
 

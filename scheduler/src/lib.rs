@@ -93,6 +93,7 @@ pub mod bootstrap_slot_plan;
 pub mod budget;
 #[cfg(target_arch = "x86_64")]
 pub mod cache_allocation;
+pub mod cache_aware;
 #[cfg(feature = "kernel-test")]
 mod cache_tests;
 #[cfg(feature = "cgroup")]
@@ -3160,9 +3161,11 @@ pub(crate) fn clear_need_resched(cpu: usize) {
 // ── Active balance (Linux `need_active_balance` → `active_load_balance_cpu_stop`) ──
 //
 // A task that runs alone on its CPU is in no queue, so no idle CPU can pull
-// it. Linux moves it all the same in two cases: a more preferred idle core
-// exists (asym packing, `asym_active_balance`), or the task shares its core
-// with another running task while a whole core is idle (`group_smt_balance`).
+// it. Linux moves it all the same in three cases: a more preferred idle core
+// exists (asym packing, `asym_active_balance`), its process prefers another
+// last-level cache that has an idle core (`group_llc_balance`, `cache_aware`),
+// or the task shares its core with another running task while a whole core is
+// idle (`group_smt_balance`).
 // There the idle CPU's balance pass finds nothing to detach and has the busy
 // CPU's stopper push its running task (`rq->active_balance`, `rq->push_cpu`).
 //
@@ -3202,16 +3205,18 @@ static ACTIVE_BALANCE: [ActiveBalance; narf_lib::percpu::MAX_CPUS] = [const {
 
 /// The tick's half of active balancing, on the CPU `cpu` it interrupted.
 ///
-/// Costs two loads of read-mostly flags on a machine with neither SMT nor a
-/// core ranking, and this CPU's own line otherwise, until a pass is due: once
-/// per balance interval, which is Linux's for an idle CPU at the multi-core
-/// level, one millisecond per CPU of the span while it finds an imbalance
-/// and twice that while it does not (`sd->min_interval`, `sd->max_interval`).
+/// Costs three loads of read-mostly flags on a machine with neither SMT, a core
+/// ranking nor a second last-level cache, and this CPU's own line otherwise,
+/// until a pass is due: once per balance interval, which is Linux's for an idle
+/// CPU at the multi-core level, one millisecond per CPU of the span while it
+/// finds an imbalance and twice that while it does not (`sd->min_interval`,
+/// `sd->max_interval`).
 /// A pass reads the task's affinity under a `try_lock` and other CPUs' halted
 /// flags and priorities; it takes no queue lock and sends no IPI.
 fn active_balance_from_tick(cpu: usize) {
     let topology = topology::current();
-    if !topology.asym_packing() && !topology.smt_active() {
+    let by_cache = cache_aware::active();
+    if !topology.asym_packing() && !topology.smt_active() && !by_cache {
         return;
     }
     let task = CURRENT_TASK[cpu].0.load(Ordering::Acquire);
@@ -3278,7 +3283,15 @@ fn active_balance_from_tick(cpu: usize) {
     let push = if candidates.is_empty() {
         None
     } else {
-        with_placement_view(|view| topology.active_balance_target(cpu, candidates, view))
+        with_placement_view(|view| {
+            let push = topology.active_balance_target(cpu, candidates, view);
+            if !by_cache || push.is_some_and(|push| push.immediate) {
+                return push;
+            }
+            // `group_classify`: `group_llc_balance` comes after asym packing
+            // (`llc_balance`) and before `group_smt_balance`.
+            cache_aware::push_target(cpu, candidates, now, view).or(push)
+        })
     };
     let Some(push) = push else {
         // Linux `out_balanced`.
@@ -4502,8 +4515,10 @@ pub(crate) fn kick_idle_balance_from_tick() {
     }
     // A task running alone is moved by its own CPU ([`active_balance_from_tick`]);
     // the rest of this function offers queued work to an idle CPU.
+    let now = narf_time::now_cycles();
+    cache_aware::tick(cpu, now);
     active_balance_from_tick(cpu);
-    refresh_idle_scan(cpu, narf_time::now_cycles());
+    refresh_idle_scan(cpu, now);
     if !idle_balance_work_held(cpu) {
         return;
     }
@@ -11934,6 +11949,8 @@ fn try_steal_counted_mode(
         // hot task once balancing on its behalf keeps failing,
         // `nr_balance_failed > cache_nice_tries`).
         let stalled = cpu_not_rescheduling(victim, now);
+        // A victim that runs its queue may keep what belongs to its cache.
+        let pull = cache_aware::Pull::between(victim, cpu, now).filter(|_| !stalled);
         let mut dispatchable = 0usize;
         let mut pos: Option<(usize, StealKey)> = None;
         for (index, slot) in q.iter().enumerate() {
@@ -11947,7 +11964,10 @@ fn try_steal_counted_mode(
             dispatchable += 1;
             // RT tasks are exempt from the cache-hot window
             // ([`migration_hot_for`]); a stalled victim lifts it for all.
-            if !mode.admits(slot) || (!stalled && migration_hot_for(slot, now, migration_cost)) {
+            if !mode.admits(slot)
+                || (!stalled && migration_hot_for(slot, now, migration_cost))
+                || pull.as_ref().is_some_and(|pull| pull.refuses(slot))
+            {
                 continue;
             }
             let key = steal_key(slot, eligibility, victim);
@@ -12197,7 +12217,9 @@ fn try_steal_staged(
     // its behalf keeps failing, `nr_balance_failed > cache_nice_tries`).
     // RT tasks are exempt either way ([`migration_hot_for`]). Returns the
     // slot's steal key when it may be taken, so each holding place yields
-    // its best candidate rather than its first.
+    // its best candidate rather than its first. The preference for a cache is
+    // lifted the same way.
+    let pull = cache_aware::Pull::between(victim, cpu, now).filter(|_| !stalled);
     let stealable = |slot: &TaskSlot| -> Option<StealKey> {
         if !slot.awake.executor_runnable() || !mode.admits(slot) {
             return None;
@@ -12205,6 +12227,7 @@ fn try_steal_staged(
         let eligibility = user_policy::budget_view(slot, now).eligibility;
         if eligibility == BudgetEligibility::Throttled
             || (!stalled && migration_hot_for(slot, now, migration_cost))
+            || pull.as_ref().is_some_and(|pull| pull.refuses(slot))
             || !strategy.allow_steal(thief, &crate::policy::TaskMeta::from_slot_at(slot, now))
         {
             return None;

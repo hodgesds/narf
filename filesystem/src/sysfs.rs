@@ -4367,7 +4367,7 @@ fn kstrtouint10(buf: &[u8]) -> Result<u32, crate::FsError> {
 }
 
 /// `lib/kstrtox.c::kstrtobool` — the first character (two for `on`/`of`).
-fn kstrtobool(buf: &[u8]) -> Result<bool, crate::FsError> {
+pub(crate) fn kstrtobool(buf: &[u8]) -> Result<bool, crate::FsError> {
     match buf.first() {
         Some(b'e' | b'E' | b'y' | b'Y' | b't' | b'T' | b'1') => Ok(true),
         Some(b'd' | b'D' | b'n' | b'N' | b'f' | b'F' | b'0') => Ok(false),

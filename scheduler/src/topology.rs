@@ -296,6 +296,11 @@ pub struct SchedTopology {
     shared: [LlcShared; MAX_CPUS],
     /// Linux `sched_smt_present`: some core has more than one thread.
     smt_present: AtomicBool,
+    /// Linux `cpu_smt_num_threads`: the most threads that a core has.
+    smt_threads: AtomicU32,
+    /// Linux `sched_cache_present`: a last-level cache of several CPUs is not
+    /// the only one.
+    several_llcs: AtomicBool,
     /// Linux `sched_cluster_active`: some L2 is shared by several cores.
     cluster_active: AtomicBool,
     /// Two last-level caches of different size are known. Everything that
@@ -421,6 +426,8 @@ impl SchedTopology {
                 }
             }; MAX_CPUS],
             smt_present: AtomicBool::new(false),
+            smt_threads: AtomicU32::new(0),
+            several_llcs: AtomicBool::new(false),
             cluster_active: AtomicBool::new(false),
             llc_sizes_differ: AtomicBool::new(false),
             itmt_capable: AtomicBool::new(false),
@@ -479,6 +486,19 @@ impl SchedTopology {
         link(&self.llc_id, &self.llc, cpu, llc);
         if !self.llc_span(cpu).is_empty() {
             self.with_llc.set(cpu, Ordering::Release);
+        }
+        let threads = self.smt_mask(cpu).count() as u32;
+        self.smt_threads.fetch_max(threads, Ordering::Release);
+        // `sd_in_multi_llcs`: "it does not make sense to aggregate to 1 CPU".
+        if !self.several_llcs.load(Ordering::Relaxed) {
+            let cpus = self.registered.load(Ordering::Acquire);
+            let several = |cpu: usize| {
+                let llc = self.llc_span(cpu);
+                llc.count() > 1 && !cpus.is_subset_of(&llc)
+            };
+            if cpus.iter().any(several) {
+                self.several_llcs.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -627,6 +647,27 @@ impl SchedTopology {
         self.cluster
             .get(cpu)
             .map_or(CpuMask::EMPTY, |mask| mask.load(Ordering::Relaxed))
+    }
+
+    /// Linux `cpu_smt_num_threads`.
+    #[inline]
+    pub(crate) fn smt_threads(&self) -> u32 {
+        self.smt_threads.load(Ordering::Relaxed).max(1)
+    }
+
+    /// Linux `sched_cache_present`: there is more than one last-level cache,
+    /// and one of several CPUs.
+    #[inline]
+    pub(crate) fn several_llcs(&self) -> bool {
+        self.several_llcs.load(Ordering::Relaxed)
+    }
+
+    /// Linux `cpus_share_cache(a, b)`; false when a cache is not known.
+    #[inline]
+    pub(crate) fn share_llc(&self, a: usize, b: usize) -> bool {
+        self.llc
+            .get(a)
+            .is_some_and(|mask| mask.contains(b, Ordering::Relaxed))
     }
 
     /// Linux `sched_cluster_active`: some cores share an L2.
@@ -1300,6 +1341,8 @@ impl SchedTopology {
         for bytes in &self.llc_bytes {
             bytes.store(0, Ordering::SeqCst);
         }
+        self.smt_threads.store(0, Ordering::SeqCst);
+        self.several_llcs.store(false, Ordering::SeqCst);
         self.cluster_active.store(false, Ordering::SeqCst);
         self.llc_sizes_differ.store(false, Ordering::SeqCst);
         for id in &self.node_id {

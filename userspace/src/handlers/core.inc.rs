@@ -15888,6 +15888,8 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // fallible step separates this from the spawn, so it can't leak.
     if share_thread {
         thread_group_live_inc(child_visible_pid);
+        // `mm_init_sched`, when there is a second thread to keep together.
+        narf_scheduler::cache_aware::prepare(&child_as);
     }
     // Reserve and register the child now, but do not enqueue it until all
     // inherited state below has been installed.  A vfork/posix_spawn child may

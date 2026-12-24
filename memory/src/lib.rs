@@ -72,6 +72,7 @@ pub mod reclaim;
 pub mod region_backing;
 pub mod rmap;
 pub mod ro_after_init;
+pub mod sched_cache;
 pub mod stack_highwater;
 // The slab writes intrusive free-list links + per-block canaries INTO freed
 // blocks; under KASAN those blocks are poisoned, so the slab's own accesses

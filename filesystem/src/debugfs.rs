@@ -57,6 +57,8 @@
 //!   (`narf_scheduler::tunables`): 0, off, to 100, else `EINVAL`. NARF's own.
 //! - `boost/` — a directory with the values of the boost policy that can be
 //!   tuned (`sched_boost`).
+//! - `llc_balancing/` — Linux's directory for cache-aware scheduling
+//!   (`sched_llc`).
 //!
 //! Drivers build their directories and files with the entry tree
 //! ([`DebugDir`], [`DebugFile`]: Linux `debugfs_create_dir` /
@@ -75,6 +77,7 @@ use alloc::sync::Arc;
 mod blk_mq;
 mod sched_boost;
 mod sched_linux;
+mod sched_llc;
 mod tree;
 pub use sched_linux::sched_base_slice_ns;
 pub use tree::{copy_at, DebugDir, DebugFile, ReadAtFn, ShowAsyncFn, ShowFn, StoreFn, WriteAtFn};
@@ -508,7 +511,8 @@ impl DirOps for DebugRoot {
     }
 }
 
-/// `/sys/kernel/debug/sched` — enumerates [`SCHED_KNOBS`], then `boost/`.
+/// `/sys/kernel/debug/sched` — enumerates [`SCHED_KNOBS`], then `boost/` and
+/// `llc_balancing/`.
 #[derive(Debug)]
 struct SchedDir;
 
@@ -526,15 +530,20 @@ impl DirOps for SchedDir {
             .map(|k| Arc::new(KnobFile { knob: k }) as Arc<dyn FileOps>)
     }
     fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
-        (name == "boost").then(|| Arc::new(sched_boost::BoostDir) as Arc<dyn DirOps>)
+        match name {
+            "boost" => Some(Arc::new(sched_boost::BoostDir)),
+            sched_llc::NAME => Some(Arc::new(sched_llc::LlcDir)),
+            _ => None,
+        }
     }
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
         let knobs = SCHED_KNOBS.iter().map(|k| DirEntry {
             name: k.name.into(),
             file_type: FileType::File,
         });
-        Box::new(knobs.chain(core::iter::once(DirEntry {
-            name: "boost".into(),
+        let dirs = ["boost", sched_llc::NAME].into_iter();
+        Box::new(knobs.chain(dirs.map(|name| DirEntry {
+            name: name.into(),
             file_type: FileType::Dir,
         })))
     }

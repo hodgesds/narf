@@ -3265,6 +3265,9 @@ pub struct AddressSpace {
     /// per page up to Linux's `tlb_single_page_flush_ceiling` and one full
     /// flush past it (`x86_64::paging::invalidate_local_range`).
     deferred_flush: IrqSafeSpinLock<DeferredFlush>,
+    /// Linux `mm->sched_cache_grp`; empty until the process has a second
+    /// thread.
+    sched_cache: narf_lib::sync::OnceLock<Box<crate::sched_cache::SchedCacheGroup>>,
     /// Per-AS mmap cursor: next free virt for a no-hint mmap.
     /// Lives here (not on a single global) so each process gets its
     /// own monotonically-increasing arena instead of a shared race.
@@ -3570,6 +3573,7 @@ impl AddressSpace {
             huge_regions: IrqSafeSpinLock::new(Vec::new()),
             vma_transaction: vma_lock::VmaLock::new(),
             deferred_flush: IrqSafeSpinLock::new(DeferredFlush::default()),
+            sched_cache: narf_lib::sync::OnceLock::new(),
             mmap_cursor: core::sync::atomic::AtomicU64::new(floor),
             mmap_floor: core::sync::atomic::AtomicU64::new(floor),
             mmap_placements: IrqSafeSpinLock::new(Vec::new()),
@@ -3745,6 +3749,37 @@ impl AddressSpace {
             .map(|_| MmUser {
                 space: self.clone(),
             })
+    }
+
+    /// What cache-aware scheduling knows about the process (Linux
+    /// `mm->sched_cache_grp`).
+    #[inline]
+    pub fn sched_cache_group(&self) -> Option<&crate::sched_cache::SchedCacheGroup> {
+        self.sched_cache.get().map(|group| &**group)
+    }
+
+    /// Linux `mm_init_sched`, for CPU ids below `cpus`. Here it runs when the
+    /// process gets its second thread, because the scheduler does not look at
+    /// a process with one. Without memory the process goes without.
+    pub fn init_sched_cache_group(&self, cpus: usize) {
+        if self.sched_cache.get().is_none() {
+            if let Some(group) = crate::sched_cache::SchedCacheGroup::new(cpus) {
+                // A thread that got here first has made the same.
+                let _ = self.sched_cache.set(Box::new(group));
+            }
+        }
+    }
+
+    /// The resident memory in bytes, for a caller in an interrupt: `None` while
+    /// a lock is taken, and of the huge mappings only the first ones.
+    pub fn try_resident_bytes(&self) -> Option<u64> {
+        const HUGE_REGIONS: usize = 32;
+        let base = self.regions.try_lock()?.acct.resident_pages << 12;
+        let huge = self.huge_regions.try_lock()?;
+        Some(huge.iter().take(HUGE_REGIONS).fold(base, |sum, region| {
+            let frame = region.frames.first().map_or(0, |frame| frame.size_bytes());
+            sum.saturating_add((region.frames.len() as u64).saturating_mul(frame))
+        }))
     }
 
     /// Users of this address space (Linux `mm_users`): scheduler tasks which
@@ -4747,6 +4782,7 @@ impl AddressSpace {
             huge_regions: IrqSafeSpinLock::new(Vec::new()),
             vma_transaction: vma_lock::VmaLock::new(),
             deferred_flush: IrqSafeSpinLock::new(DeferredFlush::default()),
+            sched_cache: narf_lib::sync::OnceLock::new(),
             mmap_cursor: core::sync::atomic::AtomicU64::new(floor),
             mmap_floor: core::sync::atomic::AtomicU64::new(floor),
             mmap_placements: IrqSafeSpinLock::new(Vec::new()),
@@ -4803,6 +4839,7 @@ impl AddressSpace {
             huge_regions: IrqSafeSpinLock::new(Vec::new()),
             vma_transaction: vma_lock::VmaLock::new(),
             deferred_flush: IrqSafeSpinLock::new(DeferredFlush::default()),
+            sched_cache: narf_lib::sync::OnceLock::new(),
             mmap_cursor: core::sync::atomic::AtomicU64::new(floor),
             mmap_floor: core::sync::atomic::AtomicU64::new(floor),
             mmap_placements: IrqSafeSpinLock::new(Vec::new()),
