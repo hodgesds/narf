@@ -610,11 +610,12 @@ mod tests {
                 return result;
             }
         }
-        TestResult::Fail("something else sets the rate every 100 ms")
+        TestResult::Fail("no 100 ms without a re-anchor or a stalled CPU")
     }
 
     /// One try of [`smoke_steer_kernel_time_follows_the_rate`]: `None` if the
-    /// timekeeper was re-anchored behind its back.
+    /// timekeeper was re-anchored behind its back, or the CPU stood still
+    /// between two clocks.
     fn kernel_time_at_a_tenth_slower() -> Option<TestResult> {
         const MS: u64 = 1_000_000;
         const SLOWER: i64 = -(100_000_000 << 32);
@@ -626,14 +627,17 @@ mod tests {
         let sample = || {
             narf_lib::sync::without_interrupts(|| {
                 let raw = crate::local_clock();
-                (raw, monotonic_ns(), crate::timer::jiffies())
+                let clocks = (raw, monotonic_ns(), crate::timer::jiffies());
+                // A CPU that lost its host in between read them at different
+                // times.
+                (crate::local_clock() - raw < MS / 10).then_some(clocks)
             })
         };
-        let start = sample();
+        let start = sample()?;
         while crate::local_clock() < start.0 + 100 * MS {
             core::hint::spin_loop();
         }
-        let end = sample();
+        let end = sample()?;
         // Where 90 ms from now is on the counter, with the counter read on
         // either side of that now: a CPU that loses its host in between
         // widens the range the answer may be in, and does not move it.

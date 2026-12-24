@@ -439,7 +439,10 @@ fn smoke_klog_trap_caller_does_not_extend_task_line() -> TestResult {
         return TestResult::Fail("trap text merged into, or broke the flags of, a task line");
     }
     // Nor does any other caller take over the cut line's LOG_CONT.
-    for other in (1..CALLER_IDS).step_by(127).chain([64, 128, 256]) {
+    for other in (1..CALLER_IDS)
+        .step_by(127)
+        .chain([64, 128, 256, CALLER_IDS - 1])
+    {
         let mut st = Store::boxed();
         st.append(4, 0, task_caller(0), b"half ");
         st.append(4, 0, other, b"other\n");
