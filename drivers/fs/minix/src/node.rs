@@ -291,6 +291,55 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         }
         Ok(())
     }
+
+    /// `minix_lookup`, which every new name goes through: one that the format
+    /// has no room for is refused before anything is written.
+    fn check_name_len(&self, name: &str) -> Result<(), FsError> {
+        if name.len() > self.volume.sb.name_len.bytes() {
+            return Err(FsError::NameTooLong);
+        }
+        Ok(())
+    }
+
+    /// `add_nondir`, and the same steps of `minix_mkdir` and `minix_symlink`:
+    /// write the new inode `ino` with its contents and give it its name. If that
+    /// fails there is no inode either (`inode_dec_link_count`, `iput`).
+    async fn add_new_inode(
+        &self,
+        dir_inode: &mut Inode,
+        dir_bytes: &mut Vec<u8>,
+        name: &str,
+        ino: u32,
+        inode: &mut Inode,
+        contents: &[u8],
+    ) -> Result<(), FsError> {
+        let mut added = Ok(());
+        if !contents.is_empty() {
+            added = self.volume.write_file(inode, 0, contents).await.map(|_| ());
+        }
+        if added.is_ok() {
+            added = self.volume.write_inode(ino, inode).await;
+        }
+        // The inode number may be recycled from a freed file: issue the new
+        // file's instance generation now, so pages the previous tenant left in
+        // the shared page cache can never validate against this file.
+        self.volume.bump_cache_generation(ino);
+        if added.is_ok() {
+            added = self
+                .append_dir_entry(dir_inode, dir_bytes, ino as u16, name)
+                .await;
+        }
+        if added.is_err() {
+            // A device inode has its number where a zone would be.
+            let ifmt = inode.mode & mode::IFMT;
+            if ifmt != mode::IFCHR && ifmt != mode::IFBLK {
+                let _ = self.volume.truncate_inode(inode).await;
+            }
+            let _ = self.volume.free_inode(ino).await;
+        }
+        added
+    }
+
     /// Place `ino` under `name` in a directory body already in
     /// memory: reuse the first free slot or extend the body. The
     /// caller writes the body back.
@@ -341,9 +390,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
             if name.is_empty() || name.contains('/') || name == "." || name == ".." {
                 return Err(FsError::InvalidPath);
             }
-            if name.len() > self.volume.sb.name_len.bytes() {
-                return Err(FsError::InvalidPath);
-            }
+            self.check_name_len(name)?;
         }
         let nl = self.volume.sb.name_len;
         let same_dir = new_parent == self.ino;
@@ -570,9 +617,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
                 return Err(FsError::InvalidPath);
             }
         }
-        if new_name.len() > self.volume.sb.name_len.bytes() {
-            return Err(FsError::InvalidPath);
-        }
+        self.check_name_len(new_name)?;
         let nl = self.volume.sb.name_len;
         let _update = self.volume.lock_updates().await;
         let old_dir = self.live_dir().await?;
@@ -617,24 +662,26 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         Ok(())
     }
 
+    /// The owner as an inode of this volume holds it, if it can.
+    fn disk_ids(&self, uid: u32, gid: u32) -> Option<(u16, u16)> {
+        let gid = u16::try_from(gid).ok()?;
+        if self.volume.sb.version == super::MinixVersion::V1 && gid > u16::from(u8::MAX) {
+            return None;
+        }
+        Some((u16::try_from(uid).ok()?, gid))
+    }
+
     /// `minix_setattr` ownership half: persist uid/gid, killing
     /// setuid/setgid on non-directories as Linux chown does, and
     /// stamp `i_ctime`. MINIX ids are 16-bit (V1 gid is 8-bit);
     /// an id the format cannot hold is refused rather than
     /// truncated into a different owner.
     async fn apply_owners(&self, uid: u32, gid: u32) -> Result<(), FsError> {
-        let gid_max = if self.volume.sb.version == super::MinixVersion::V1 {
-            u32::from(u8::MAX)
-        } else {
-            u32::from(u16::MAX)
-        };
-        if uid > u32::from(u16::MAX) || gid > gid_max {
-            return Err(FsError::InvalidData);
-        }
+        let (uid, gid) = self.disk_ids(uid, gid).ok_or(FsError::InvalidData)?;
         let _update = self.volume.lock_updates().await;
         let mut inode = self.ensure_inode().await?;
-        inode.uid = uid as u16;
-        inode.gid = gid as u16;
+        inode.uid = uid;
+        inode.gid = gid;
         if !inode.is_dir() {
             inode.mode &= !0o6000;
         }
@@ -689,6 +736,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         if name.is_empty() || name.contains('/') || name == "." || name == ".." {
             return Err(FsError::InvalidPath);
         }
+        self.check_name_len(name)?;
         let _update = self.volume.lock_updates().await;
         let mut dir_inode = self.live_dir().await?;
         let mut bytes = self.volume.read_dir_bytes(&dir_inode).await?;
@@ -696,10 +744,8 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
             return Err(FsError::AlreadyExists);
         }
         let new_ino = self.volume.alloc_inode().await?;
-        let inode = Inode::new_special(ifmt, perms, rdev, dir_inode.mtime);
-        self.volume.write_inode(new_ino, &inode).await?;
-        self.volume.bump_cache_generation(new_ino);
-        self.append_dir_entry(&mut dir_inode, &mut bytes, new_ino as u16, name)
+        let mut inode = Inode::new_special(ifmt, perms, rdev, dir_inode.mtime);
+        self.add_new_inode(&mut dir_inode, &mut bytes, name, new_ino, &mut inode, &[])
             .await?;
         self.volume.write_inode(self.ino, &dir_inode).await?;
         self.inode.store(dir_inode);
@@ -1174,11 +1220,25 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
     }
 
     fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.create_with_attrs(name, 0o644, 0, 0)
+    }
+
+    /// `minix_create`: the inode is written with its owner and mode before a
+    /// directory entry names it. An owner that the format cannot hold is
+    /// refused, as in [`Self::apply_owners`].
+    fn create_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             if name.is_empty() || name.contains('/') || name == "." || name == ".." {
                 return Err(FsError::InvalidPath);
             }
+            self.check_name_len(name)?;
             let _update = self.volume.lock_updates().await;
             let mut dir_inode = self.live_dir().await?;
             // Refuse duplicate.
@@ -1186,18 +1246,21 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             if find_entry(self.volume.sb.name_len, &bytes, name).is_some() {
                 return Err(FsError::Busy);
             }
+            let (uid, gid) = self.disk_ids(uid, gid).ok_or(FsError::Overflow)?;
             // Allocate inode + initialise as a regular file.
             let new_ino = self.volume.alloc_inode().await?;
-            let file_inode = Inode::new_regular(0o644, dir_inode.mtime);
-            self.volume.write_inode(new_ino, &file_inode).await?;
-            // The inode number may be recycled from a freed file:
-            // issue the new file's instance generation now, so pages
-            // the previous tenant left in the shared page cache can
-            // never validate against this file.
-            self.volume.bump_cache_generation(new_ino);
-            // Append entry to the directory body.
-            self.append_dir_entry(&mut dir_inode, &mut bytes, new_ino as u16, name)
-                .await?;
+            let mut file_inode = Inode::new_regular(perms, dir_inode.mtime);
+            file_inode.uid = uid;
+            file_inode.gid = gid;
+            self.add_new_inode(
+                &mut dir_inode,
+                &mut bytes,
+                name,
+                new_ino,
+                &mut file_inode,
+                &[],
+            )
+            .await?;
             self.volume.write_inode(self.ino, &dir_inode).await?;
             self.inode.store(dir_inode);
             Ok(Arc::new(MinixNode::new_with_inode(
@@ -1214,6 +1277,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             if name.is_empty() || name.contains('/') || name == "." || name == ".." {
                 return Err(FsError::InvalidPath);
             }
+            self.check_name_len(name)?;
             let _update = self.volume.lock_updates().await;
             let mut dir_inode = self.live_dir().await?;
             let mut bytes = self.volume.read_dir_bytes(&dir_inode).await?;
@@ -1241,15 +1305,17 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             }
             .encode(nl, &mut child_bytes, entry_sz);
             let body_size = 2 * entry_sz;
-            // Write into the child directory.
-            self.volume
-                .write_file(&mut child_inode, 0, &child_bytes[..body_size])
-                .await?;
-            self.volume.write_inode(new_ino, &child_inode).await?;
-            // Append entry in the parent. Bumps parent nlinks by 1
-            // (the child's ".." references parent).
-            self.append_dir_entry(&mut dir_inode, &mut bytes, new_ino as u16, name)
-                .await?;
+            // The entry in the parent bumps its nlinks by 1 (the child's ".."
+            // references parent).
+            self.add_new_inode(
+                &mut dir_inode,
+                &mut bytes,
+                name,
+                new_ino,
+                &mut child_inode,
+                &child_bytes[..body_size],
+            )
+            .await?;
             dir_inode.nlinks = dir_inode.nlinks.saturating_add(1);
             self.volume.write_inode(self.ino, &dir_inode).await?;
             self.inode.store(dir_inode);
@@ -1328,6 +1394,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             if name.is_empty() || name.contains('/') || name == "." || name == ".." {
                 return Err(FsError::InvalidPath);
             }
+            self.check_name_len(name)?;
             let _update = self.volume.lock_updates().await;
             let mut dir_inode = self.live_dir().await?;
             let mut bytes = self.volume.read_dir_bytes(&dir_inode).await?;
@@ -1336,13 +1403,16 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             }
             let new_ino = self.volume.alloc_inode().await?;
             let mut link_inode = Inode::new_symlink(dir_inode.mtime);
-            // Persist the target text as the symlink body.
-            self.volume
-                .write_file(&mut link_inode, 0, target.as_bytes())
-                .await?;
-            self.volume.write_inode(new_ino, &link_inode).await?;
-            self.append_dir_entry(&mut dir_inode, &mut bytes, new_ino as u16, name)
-                .await?;
+            // The target text is the symlink's body.
+            self.add_new_inode(
+                &mut dir_inode,
+                &mut bytes,
+                name,
+                new_ino,
+                &mut link_inode,
+                target.as_bytes(),
+            )
+            .await?;
             self.volume.write_inode(self.ino, &dir_inode).await?;
             self.inode.store(dir_inode);
             Ok(Arc::new(MinixNode::new_with_inode(

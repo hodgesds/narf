@@ -5221,6 +5221,55 @@ fn smoke_btrfs_create_file() -> TestResult {
 
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_create_file);
 
+/// `btrfs_create_new_inode` after `btrfs_new_inode_prepare`: the operation
+/// that names a new file also gives it its owner and its whole mode, and they
+/// are there after a remount.
+fn smoke_btrfs_new_file_is_born_with_owner_and_mode() -> TestResult {
+    use narf_filesystem::FsInstance;
+
+    let vol = match mount_sparse(FIXTURE_FST_SPARSE) {
+        Ok(v) => v,
+        Err(_) => return TestResult::Fail("fst fixture failed to mount"),
+    };
+    let device = vol.device.clone();
+    // The inode item that is stored in the same transaction as the name.
+    let parent = vol.root().ino();
+    let made = crate::write::create_file(&vol, parent, "item", 0o600, (1000, 1001));
+    match poll_once(made) {
+        Some(Ok((_, inode)))
+            if (inode.uid, inode.gid) == (1000, 1001) && inode.mode == 0o100600 => {}
+        _ => return TestResult::Fail("the new inode item has another owner or mode"),
+    }
+    let own = match poll_once(vol.root().create_with_attrs("own", 0o4750, 1000, 1001)) {
+        Some(Ok(file)) => file,
+        _ => return TestResult::Fail("create_with_attrs failed"),
+    };
+    if own.owners() != (1000, 1001) || own.stat().mode.perms != 0o4750 {
+        return TestResult::Fail("the new file has another owner or mode");
+    }
+    // The ordinary create, for callers inside the kernel.
+    match poll_once(vol.root().create("plain")) {
+        Some(Ok(file)) if file.owners() == (0, 0) && file.stat().mode.perms == 0o644 => {}
+        _ => return TestResult::Fail("a plain create is not root's 0644 file"),
+    }
+    let _ = poll_once(vol.sync_to_disk());
+    let again = match poll_once(BtrfsVolume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("remount failed"),
+    };
+    for (name, perms) in [("item", 0o600), ("own", 0o4750)] {
+        match poll_once(again.root().lookup_async(name)) {
+            Some(Ok(file)) if file.owners() == (1000, 1001) && file.stat().mode.perms == perms => {}
+            _ => return TestResult::Fail("the disk has another owner or mode"),
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/btrfs",
+    smoke_btrfs_new_file_is_born_with_owner_and_mode
+);
+
 /// A `create`d empty file is then writable: the write allocates the file's first
 /// data extent (inserting a fresh `EXTENT_DATA`), and after a remount the content
 /// and size read back. Proves `create` + `write` compose end to end.
