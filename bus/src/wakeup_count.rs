@@ -147,9 +147,18 @@ pub fn pm_system_wakeup() {
     }
 }
 
+/// `pm_system_cancel_wakeup()`: take back one [`pm_system_wakeup`], which turned
+/// out to be no reason to wake up.
+pub fn pm_system_cancel_wakeup() {
+    let _ = ABORT_SUSPEND.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+}
+
 /// `pm_wakeup_clear(0)`: a new suspend begins, which the earlier
-/// [`pm_system_wakeup`]s do not end.
+/// [`pm_system_wakeup`]s do not end. An interrupt of an armed line ends it from
+/// here on (`pm_system_irq_wakeup`).
 pub fn pm_wakeup_clear() {
+    narf_interrupts::wake::set_wakeup_hook(pm_system_wakeup);
+    narf_interrupts::wake::pm_wakeup_clear(None);
     ABORT_SUSPEND.store(0, Ordering::SeqCst);
 }
 

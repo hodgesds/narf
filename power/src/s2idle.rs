@@ -277,7 +277,6 @@ pub fn wake_event_pending() -> bool {
     WAKE_LATCH.load(Ordering::Acquire)
         || narf_bus::wakeup_count::pm_wakeup_pending()
         || crate::pci_wake::wake_event_pending()
-        || narf_interrupts::wake::wakeup_pending()
 }
 
 /// The most recent source passed to [`note_wake_event`], if any.

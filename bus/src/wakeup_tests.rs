@@ -470,3 +470,44 @@ fn smoke_bus_wakeup_hard_event() -> TestResult {
     }
 }
 kernel_test_in!("bus/wakeup", smoke_bus_wakeup_hard_event);
+
+/// `acpi_pm_wakeup_event` wakes the system only while suspend-to-idle handles
+/// ACPI events (`acpi_s2idle_wakeup`), and `pm_system_cancel_wakeup` takes back
+/// one wakeup, not two.
+fn smoke_bus_acpi_wakeup_event_in_s2idle() -> TestResult {
+    use crate::wakeup_count::{
+        pm_system_cancel_wakeup, pm_system_wakeup, pm_wakeup_clear, pm_wakeup_pending,
+    };
+    const NAME: &str = "NARFTEST:01";
+    let armed = wakeup::events_check_enabled();
+    let saved_hook = wakeup::__test_swap_class_hook(None);
+    wakeup::set_events_check_enabled(false);
+    pm_wakeup_clear();
+    let _ = wakeup::acpi_device_init_wakeup(NAME, true);
+    wakeup::acpi_pm_wakeup_event(NAME);
+    let awake = pm_wakeup_pending();
+    wakeup::set_acpi_s2idle_wakeup(true);
+    wakeup::acpi_pm_wakeup_event(NAME);
+    let asleep = pm_wakeup_pending();
+    wakeup::set_acpi_s2idle_wakeup(false);
+    pm_system_wakeup();
+    pm_system_cancel_wakeup();
+    let one_left = pm_wakeup_pending();
+    pm_system_cancel_wakeup();
+    pm_system_cancel_wakeup();
+    let none_left = !pm_wakeup_pending();
+    pm_system_wakeup();
+    let counts_from_zero = pm_wakeup_pending();
+    pm_wakeup_clear();
+    let _ = wakeup::acpi_device_init_wakeup(NAME, false);
+    wakeup::__test_swap_class_hook(saved_hook);
+    wakeup::set_events_check_enabled(armed);
+    if awake || !asleep {
+        return TestResult::Fail("an ACPI wakeup event must be hard only in suspend-to-idle");
+    }
+    if !one_left || !none_left || !counts_from_zero {
+        return TestResult::Fail("a cancel must take back exactly one wakeup");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bus/wakeup", smoke_bus_acpi_wakeup_event_in_s2idle);

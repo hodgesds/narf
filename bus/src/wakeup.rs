@@ -281,16 +281,28 @@ pub fn acpi_device_init_wakeup(name: &str, enable: bool) -> Option<WakeupDevice>
     Some(device)
 }
 
+/// `s2idle_wakeup` (`drivers/acpi/sleep.c`).
+static ACPI_S2IDLE_WAKEUP: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// `acpi_s2idle_wakeup()`: ACPI events are handled for suspend-to-idle now, so
+/// those of a wakeup source end it.
+pub fn acpi_s2idle_wakeup() -> bool {
+    ACPI_S2IDLE_WAKEUP.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Set [`acpi_s2idle_wakeup`]: `acpi_s2idle_prepare` and `acpi_s2idle_restore`.
+pub fn set_acpi_s2idle_wakeup(on: bool) {
+    ACPI_S2IDLE_WAKEUP.store(on, core::sync::atomic::Ordering::Release);
+}
+
 /// `acpi_pm_wakeup_event(&adev->dev)` for the ACPI device object named `name`:
-/// `pm_wakeup_dev_event(dev, 0, acpi_s2idle_wakeup())`. NARF runs no ACPI
-/// event handling inside the suspend-to-idle loop (there is no
-/// `acpi_s2idle_wake` window, so `acpi_s2idle_wakeup()` is always false) and
-/// the event is never hard: it ends a suspend only when userspace saved the
-/// wakeup count, as in Linux outside that window. Nothing for a device
-/// without a source.
+/// `pm_wakeup_dev_event(dev, 0, acpi_s2idle_wakeup())`. In suspend-to-idle it
+/// wakes the system; at any other time it ends a suspend only when userspace
+/// saved the wakeup count. Nothing for a device without a source.
 pub fn acpi_pm_wakeup_event(name: &str) {
     if let Some(device) = acpi_wakeup_device(name) {
-        pm_wakeup_dev_event(device, 0, false);
+        pm_wakeup_dev_event(device, 0, acpi_s2idle_wakeup());
     }
 }
 

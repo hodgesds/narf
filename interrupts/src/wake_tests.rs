@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 use super::*;
+use core::sync::atomic::AtomicU32;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 /// A dispatch vector no in-tree owner arms during kernel tests.
@@ -45,43 +46,88 @@ fn smoke_irq_wake_depth_is_balanced() -> TestResult {
 }
 kernel_test_in!("interrupts/wake", smoke_irq_wake_depth_is_balanced);
 
-fn smoke_irq_wake_latches_only_inside_suspend_window() -> TestResult {
-    if enable_irq_wake(VECTOR).is_err() {
-        return TestResult::Fail("arm failed");
+static HANDLED: AtomicU32 = AtomicU32::new(0);
+static WOKEN: AtomicU32 = AtomicU32::new(0);
+
+/// An armed line inside the suspend window wakes the system once and keeps its
+/// handlers for the resume; rearming makes it wake again, and an unarmed line
+/// or one outside the window is an ordinary interrupt.
+fn smoke_irq_wake_ends_the_sleep_before_the_handlers() -> TestResult {
+    fn count_wake() {
+        WOKEN.fetch_add(1, Ordering::SeqCst);
     }
-    // Ordinary runtime delivery is not a system wakeup.
-    set_suspend_window(false);
-    note_delivery(VECTOR);
-    let outside = wakeup_pending();
+    fn handler(_: u64) -> crate::IrqStatus {
+        HANDLED.fetch_add(1, Ordering::SeqCst);
+        crate::IrqStatus::Handled
+    }
+    let counts = || (WOKEN.load(Ordering::SeqCst), HANDLED.load(Ordering::SeqCst));
+    HANDLED.store(0, Ordering::SeqCst);
+    WOKEN.store(0, Ordering::SeqCst);
+    let hook = WAKEUP_HOOK.swap(0, Ordering::AcqRel);
+    set_wakeup_hook(count_wake);
+    pm_wakeup_clear(None);
+    crate::install_handler_named(VECTOR, "wake-test", 0, handler);
+    let armed = enable_irq_wake(VECTOR).is_ok();
+
+    crate::on_irq(VECTOR);
+    let outside = counts();
     set_suspend_window(true);
-    // An unarmed vector inside the window is not a wakeup either.
-    note_delivery(VECTOR.wrapping_add(1));
-    let unarmed = wakeup_pending();
-    note_delivery(VECTOR);
-    let latched = wakeup_pending() && last_wakeup() == Some(VECTOR);
+    let ready = is_wakeup_armed(VECTOR);
+    crate::on_irq(VECTOR);
+    let woken = (counts(), last_wakeup(), is_wakeup_armed(VECTOR));
+    // The line is off: what still arrives is part of the same event.
+    crate::on_irq(VECTOR);
+    let again = counts();
+    // The owner found no reason to wake up. Without the handler the rearmed
+    // line has no edge to send once more, and none reaches later tests.
+    crate::remove_handler(VECTOR, "wake-test", 0);
+    pm_wakeup_clear(Some(VECTOR));
+    rearm_wake_irq(VECTOR);
+    let rearmed = last_wakeup().is_none() && is_wakeup_armed(VECTOR);
+    crate::on_irq(VECTOR);
+    let second = (counts(), last_wakeup());
     set_suspend_window(false);
-    // Resuming consumes the latch but keeps the reason.
-    let consumed = !wakeup_pending() && last_wakeup() == Some(VECTOR);
-    // Opening a new window clears the stale reason.
-    set_suspend_window(true);
-    let cleared = !wakeup_pending() && last_wakeup().is_none();
-    set_suspend_window(false);
+    let kept = last_wakeup() == Some(VECTOR) && !is_wakeup_armed(VECTOR);
+
     let _ = disable_irq_wake(VECTOR);
-    if outside || unarmed {
-        return TestResult::Fail("delivery outside the armed window latched a wakeup");
+    pm_wakeup_clear(None);
+    WAKEUP_HOOK.store(hook, Ordering::Release);
+    if !armed || !ready || outside != (0, 1) {
+        return TestResult::Fail("an interrupt outside the window is an ordinary one");
     }
-    if !latched {
-        return TestResult::Fail("armed delivery inside the window did not latch");
+    if woken != ((1, 1), Some(VECTOR), false) || again != (1, 1) {
+        return TestResult::Fail("an armed line must wake once and leave its handlers alone");
     }
-    if !consumed {
-        return TestResult::Fail("resume did not consume the latch or lost the reason");
+    if !rearmed || second != ((2, 1), Some(VECTOR)) {
+        return TestResult::Fail("a rearmed line must wake the system again");
     }
-    if !cleared {
-        return TestResult::Fail("a new suspend window kept the stale wakeup");
+    if !kept {
+        return TestResult::Fail("the resume lost the interrupt that woke the system");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "interrupts/wake",
-    smoke_irq_wake_latches_only_inside_suspend_window
+    smoke_irq_wake_ends_the_sleep_before_the_handlers
 );
+
+/// `pm_system_irq_wakeup` keeps two interrupts, and clearing the first one
+/// moves the second up (`pm_wakeup_clear`).
+fn smoke_irq_wake_remembers_two_interrupts() -> TestResult {
+    let hook = WAKEUP_HOOK.swap(0, Ordering::AcqRel);
+    pm_wakeup_clear(None);
+    pm_system_irq_wakeup(VECTOR);
+    pm_system_irq_wakeup(VECTOR + 1);
+    pm_system_irq_wakeup(VECTOR + 2);
+    let first = last_wakeup();
+    pm_wakeup_clear(first);
+    let second = last_wakeup();
+    pm_wakeup_clear(second);
+    let none = last_wakeup();
+    WAKEUP_HOOK.store(hook, Ordering::Release);
+    if (first, second, none) != (Some(VECTOR), Some(VECTOR + 1), None) {
+        return TestResult::Fail("wakeup interrupts not kept as pm_wakeup_irq does");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("interrupts/wake", smoke_irq_wake_remembers_two_interrupts);

@@ -575,6 +575,11 @@ fn dispatch_irq(vector: u8) {
         MASKED_ARRIVALS[current_cpu_index()].fetch_add(1, Ordering::Relaxed);
         return;
     }
+    // Linux `irq_pm_check_wakeup`: a wake line's handlers run once the system
+    // has resumed.
+    if crate::wake::handle_wakeup(vector) {
+        return;
+    }
 
     narf_lib::context::enter_irq();
     narf_lib::context::set_current_irq_vector(vector);
@@ -1094,6 +1099,45 @@ fn mask_in_hardware(vector: u8) -> &'static str {
         }
     }
     "no hardware mask known; soft-disabled only"
+}
+
+/// Mask or unmask `vector`'s source in hardware, as [`mask_in_hardware`] finds
+/// it, for the line alone: the soft mask stays as it is.
+pub(crate) fn mask_source(vector: u8, masked: bool) {
+    if let Some(m) = HW_MASK[vector as usize].try_lock().and_then(|g| *g) {
+        (m.mask)(m.cookie, masked);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the IOAPICs are mapped once the MADT is parsed (an unparsed MADT
+    // lists none); the system-PM owner turns these lines off and on again.
+    unsafe {
+        narf_acpi::ioapic::set_vector_masked(vector, masked);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // A wired line's slot is its INTID; anything else is out of range.
+        let intid = u32::from(vector);
+        let _ = if masked {
+            crate::aarch64::gic::mask_spi(intid)
+        } else {
+            crate::aarch64::gic::unmask_spi(intid)
+        };
+    }
+}
+
+/// Linux `check_irq_resend`: deliver an edge again that came while `vector`'s
+/// source was off or whose handlers did not run. A level line raises its
+/// interrupt itself, and a vector without a handler has nobody to run it for.
+pub(crate) fn resend_edge(vector: u8) {
+    if SLOTS[vector as usize].handlers.lock().is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: as in `mask_source`; this only reads.
+    if !unsafe { narf_acpi::ioapic::vector_is_level(vector) } {
+        narf_lib::sync::without_interrupts(|| crate::x86_64::apic::raise_on_self(vector));
+    }
 }
 
 /// Whether the unhandled-IRQ detector disabled `vector`.

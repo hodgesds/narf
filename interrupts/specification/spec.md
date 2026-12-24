@@ -640,17 +640,24 @@ without an enable, `Err(Unsupported)` on an architecture without a backend).
 Both in-tree controllers are `IRQCHIP_SKIP_SET_WAKE` in Linux (IO-APIC,
 GICv3), so arming programs no controller state. `armed_vectors()` is the
 allowlist the system-PM owner keeps unmasked across a suspend; it holds
-`set_suspend_window(true)` around the park, during which a delivery on an
-armed vector (`note_delivery`, called by the oneshot hard half) latches
-`wakeup_pending()` and records `last_wakeup()` (Linux `pm_system_irq_wakeup`
-/ `pm_wakeup_irq`); closing the window consumes the latch. Outside the window
-deliveries latch nothing. `oneshot::Line::set_wake(on)` is the per-owner,
+`set_suspend_window(true)` from the devices' noirq suspend to their noirq
+resume. The first delivery of an armed vector in the window runs no handler and
+no waker (Linux `irq_pm_handle_wakeup`): `on_irq` masks the line at its source
+(the vector's `HwMask`, else its IO-APIC entries or GIC SPI), records it and
+calls the `set_wakeup_hook` function (`pm_system_irq_wakeup`; `narf-bus`
+installs `pm_system_wakeup`). `is_wakeup_armed(vector)` is then false until
+`rearm_wake_irq(vector)`, for an owner that goes back to sleep, or until the
+window closes. Both unmask the line and send an edge once more
+(`check_irq_resend`), so the handlers run after the resume; a level line still
+asserted is delivered by itself. `last_wakeup()` is Linux `pm_wakeup_irq`, and
+`pm_wakeup_clear(irq)` forgets it. Outside the window a delivery is an ordinary
+interrupt. `oneshot::Line::set_wake(on)` is the per-owner,
 idempotent wrapper (one wake user per line); `Drop` disarms it. Whether a
 given sleep state then resumes on that vector is the platform's: the
-`narf-power` s2idle park consumes the latch (x86_64), ACPI S3 wake is
+`narf-power` s2idle loop does (x86_64), ACPI S3 wake is
 firmware-owned GPE/PME routing (`narf-power` `pci_wake`), and an aarch64
-system-PM owner must keep armed SPIs enabled and consume the latch the same
-way before it offers a wake-capable sleep state.
+system-PM owner must keep armed SPIs enabled the same way before it offers a
+wake-capable sleep state.
 
 **Soft-mask arrivals** (`dispatch`, for the stall watchdog's hard-IRQ share).
 

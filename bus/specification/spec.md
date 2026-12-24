@@ -1145,7 +1145,12 @@ Such an event ends a suspend only if userspace saved the event count before
 (`wakeup_count::pm_system_wakeup`): it counts in `pm_abort_suspend`, which
 `pm_wakeup_pending()` reads and `pm_wakeup_clear()` resets when a suspend begins,
 and calls the hook of `set_s2idle_wake`, which wakes the CPU that waits in
-suspend-to-idle.
+suspend-to-idle. An interrupt of a wake-armed line does the same
+(`pm_system_irq_wakeup`; `pm_wakeup_clear()` installs the hook in
+`narf_interrupts::wake`). `pm_system_cancel_wakeup()` takes one wakeup back.
+`acpi_pm_wakeup_event(name)` is a hard event only while `acpi_s2idle_wakeup()`
+is set, that is, while suspend-to-idle handles ACPI events
+(`set_acpi_s2idle_wakeup`).
 
 `wakeup_show` / `wakeup_store` are `power/wakeup`
 (`enabled` / `disabled`, an empty line or `-EINVAL` without the
