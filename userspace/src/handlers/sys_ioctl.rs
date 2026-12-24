@@ -2419,6 +2419,11 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 }
                 return;
             }
+            // `pidfd_ioctl`: a task without an `nsproxy`.
+            if flavour.is_some() && crate::task::task_has_exited(target_task) {
+                ctx.set_return(errno_ret(ESRCH));
+                return;
+            }
         }
         // Not a pidfd / unmodelled flavour: fall through → generic
         // ENOTTY, which systemd tolerates (pre-pidfs kernel shape).
@@ -2977,6 +2982,13 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         // arm it would fold into the blanket -EINVAL below.
         Err(narf_filesystem::FsError::ArgumentListTooLong) => {
             ctx.set_return(errno_ret(E2BIG));
+        }
+        // VHOST_SET_FEATURES with a bit that was not offered, and
+        // VHOST_SET_MEM_TABLE with padding set.
+        Err(narf_filesystem::FsError::OperationNotSupported)
+            if matches!(cmd, 0x4008_af00 | 0x4008_af03) =>
+        {
+            ctx.set_return(errno_ret(EOPNOTSUPP));
         }
         Err(narf_filesystem::FsError::NotFound)
             if matches!(

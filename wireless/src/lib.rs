@@ -2860,6 +2860,7 @@ pub mod registry;
 pub fn register_initcalls() {
     narf_net::install_trusted_net_authority(narf_net::bootstrap_authority());
     let _ = nl80211::register();
+    narf_net::iface::install_wireless_dev_hook(registry::owns_netdev);
     // The native wireless family host (family WIFI, version 1): without
     // it every `narf_wireless_open` fails and no Wi-Fi `.ko` can publish
     // a wiphy. Registered here, at boot, before any module can load.

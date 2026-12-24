@@ -151,13 +151,16 @@ pub mod sysfs;
 pub mod uaccess;
 pub mod uevent;
 pub mod vt;
+pub mod write_count;
 pub mod writeback;
 
 mod cgroupfs_tests;
 mod debugfs_tests;
 mod devfs_block_tests;
+mod devfs_kvm_tests;
 mod devfs_pty_tests;
 mod devfs_uhid_tests;
+mod devfs_vhost_tests;
 mod e2e_tests;
 mod fs_mount_e2e_tests;
 mod hidraw_tests;
@@ -1149,6 +1152,8 @@ impl<T: core::any::Any + Send + Sync> MmapLifetime for T {}
 /// both under one lock, preventing reconfiguration between an ownership
 /// lookup and a frame lookup.
 pub struct MmapBacking {
+    /// One physical address for each page. For a `MAP_SHARED` mapping 0 is a
+    /// page the device has nothing for: an access there is `SIGBUS`.
     pub frames: Vec<u64>,
     pub lifetime: Option<Arc<dyn MmapLifetime>>,
     /// Memory type the device asks for its user leaves — the typed form of
@@ -1714,24 +1719,35 @@ pub async fn readdir_by_ordinal<D: DirOps + ?Sized>(
     pos: u64,
     max: usize,
 ) -> Result<Vec<ReaddirEntry>, FsError> {
-    let first = pos.max(DIR_POS_FIRST);
-    if first >= DIR_POS_MAX {
+    let Some(ordinal) = dir_ordinal(pos) else {
         return Ok(Vec::new());
-    }
-    let ordinal = usize::try_from(first - DIR_POS_FIRST).unwrap_or(usize::MAX);
+    };
     let entries = match dir.enumerate_async(ordinal, max).await {
         Err(FsError::Unsupported) => dir.enumerate(ordinal, max),
         other => other?,
     };
-    Ok(entries
+    Ok(entries_from_ordinal(ordinal, entries))
+}
+
+/// The ordinal that [`readdir_by_ordinal`] lists from at position `pos`;
+/// `None` past the last position.
+pub fn dir_ordinal(pos: u64) -> Option<usize> {
+    let first = pos.max(DIR_POS_FIRST);
+    (first < DIR_POS_MAX).then(|| usize::try_from(first - DIR_POS_FIRST).unwrap_or(usize::MAX))
+}
+
+/// `entries`, the first of them the `ordinal`-th of its directory, with the
+/// positions of [`readdir_by_ordinal`].
+pub fn entries_from_ordinal(ordinal: usize, entries: Vec<(String, FileType)>) -> Vec<ReaddirEntry> {
+    entries
         .into_iter()
-        .zip(first + 1..)
+        .zip(DIR_POS_FIRST + ordinal as u64 + 1..)
         .map(|((name, file_type), next)| ReaddirEntry {
             name,
             file_type,
             next: next.min(DIR_POS_MAX),
         })
-        .collect())
+        .collect()
 }
 
 /// What an open directory keeps between reads — Linux's `file->private_data`
@@ -3695,7 +3711,9 @@ pub trait DirOps: Send + Sync {
     ///   position is therefore NOT an ordinal: it must survive the removal
     ///   of the entries before it (POSIX `readdir`, Linux btrfs
     ///   `DIR_INDEX` offsets, tmpfs `simple_offset`, ext2/FAT byte offsets).
-    /// - Fewer than `max` entries means the listing is exhausted.
+    /// - Fewer than `max` entries means the listing is exhausted, or that
+    ///   the directory is damaged after them: the call at the last `next`
+    ///   returns the error.
     /// - Any position a `next` named stays valid after the entry it followed
     ///   is removed (`telldir`/`seekdir` round-trip).
     ///
@@ -7482,8 +7500,9 @@ pub struct Mount {
     id: u64,
     /// Per-mount VFS flags — Linux's `mnt_flags`, the `MNT_*` set that
     /// `path_mount` derives from the caller's `MS_*`. An atomic because
-    /// `mount -o remount` changes them in place on a live mount.
-    flags: core::sync::atomic::AtomicU64,
+    /// `mount -o remount` changes them in place on a live mount. Shared with the
+    /// [`MountView`]s, which still have them when the mount is gone.
+    flags: Arc<core::sync::atomic::AtomicU64>,
     /// Peer group, master and `MNT_UNBINDABLE` — Linux's `mnt_group_id`,
     /// `mnt_share`, `mnt_master` and `mnt_slave` (see [`propagation`]).
     /// Changed under the table's lock, through `&mut`.
@@ -7836,7 +7855,7 @@ impl Mount {
             parent: self.parent,
             handle: Cap::<MountPoint, Write>::bootstrap(),
             id: alloc_mount_id(),
-            flags: core::sync::atomic::AtomicU64::new(self.flags()),
+            flags: Arc::new(core::sync::atomic::AtomicU64::new(self.flags())),
             propagation: self.propagation.clone(),
             devname: self.devname.clone(),
             // A reattachment shares the source mount's hold on its
@@ -8247,6 +8266,8 @@ fn path_is_proper_descendant(path: &str, ancestor: &str) -> bool {
 pub struct MountView {
     root: Arc<Dentry>,
     superblock: Weak<super_active::SuperActive>,
+    /// The `MNT_*` flags of the mount, which a remount changes here as well.
+    flags: Arc<core::sync::atomic::AtomicU64>,
     /// The length of the mountpoint's path.
     at: usize,
 }
@@ -8265,8 +8286,21 @@ impl MountView {
         Some(Self {
             root: mount.root.upgrade()?,
             superblock: Weak::clone(&mount.active),
+            flags: Arc::clone(&mount.flags),
             at: mount.path.len(),
         })
+    }
+
+    /// The flags of the mount ([`Mount::effective_flags`]), also once it is
+    /// mounted nowhere: then they are what they were last.
+    pub fn flags(&self) -> u64 {
+        let flags = self.flags.load(core::sync::atomic::Ordering::Acquire);
+        let superblock = self.superblock.upgrade();
+        if superblock.is_some_and(|active| active.sb_flags() & sb_flags::RDONLY != 0) {
+            flags | mnt_flags::READONLY
+        } else {
+            flags
+        }
     }
 
     /// Whether a path that is on both mounts is one place because the mounts
@@ -8294,9 +8328,9 @@ impl MountView {
 
 /// Immutable mount-routing state published to pathname readers with QSBR.
 ///
-/// The authoritative [`Mount`] keeps mutable flags, propagation state and the
-/// unmount capability. Path walking needs only these three fields. Keeping the
-/// read copy this small also makes it impossible for a reader to mutate mount
+/// The authoritative [`Mount`] keeps the propagation state and the unmount
+/// capability, and shares its flags for a [`MountView`]. Keeping the read copy
+/// this small also makes it impossible for a reader to mutate mount
 /// topology without taking [`VfsRegistry::inner`].
 #[derive(Clone)]
 struct MountLookup {
@@ -8306,6 +8340,7 @@ struct MountLookup {
     id: u64,
     devname: Option<Arc<str>>,
     active: Weak<super_active::SuperActive>,
+    flags: Arc<core::sync::atomic::AtomicU64>,
 }
 
 struct MountLookupTable {
@@ -8333,6 +8368,7 @@ impl MountLookupTable {
                     id: mount.id,
                     devname: mount.devname.clone(),
                     active: Arc::downgrade(&mount.active),
+                    flags: Arc::clone(&mount.flags),
                 })
                 .collect(),
         }
@@ -9045,11 +9081,11 @@ impl MountNamespace {
                 // mount to the one it is on (`lock_mnt_tree`).
                 // LINUX-GAP: the first one is on nothing. On Linux it is on the
                 // rootfs, and locked to that.
-                flags: core::sync::atomic::AtomicU64::new(if same_user_ns {
+                flags: Arc::new(core::sync::atomic::AtomicU64::new(if same_user_ns {
                     m.flags()
                 } else {
                     mnt_flags::locked(m.flags(), on.is_some())
-                }),
+                })),
                 // Propagation: a copy in the same user namespace is a peer of
                 // a shared mount, and a slave of the same master as a slave
                 // (`clone_mnt`). This is what makes a service sandbox's /run
@@ -10818,7 +10854,7 @@ impl VfsRegistry {
             })
         };
         let mut originals = Vec::new();
-        let mut root_copy = match bind_root {
+        let root_copy = match bind_root {
             Some((fs, devname, active)) => Mount {
                 path: String::from(put_old),
                 root: pathwalk::Dentry::root(fs.root()),
@@ -10827,9 +10863,9 @@ impl VfsRegistry {
                 parent: put_old_parent,
                 handle: Cap::<MountPoint, Write>::bootstrap(),
                 id: alloc_mount_id(),
-                flags: core::sync::atomic::AtomicU64::new(
+                flags: Arc::new(core::sync::atomic::AtomicU64::new(
                     covering_mount(&q[..], old_root).map_or(0, Mount::flags),
-                ),
+                )),
                 propagation: propagation::MountPropagation::default(),
                 devname,
                 // The reattached old root shares the covering mount's
@@ -10859,7 +10895,9 @@ impl VfsRegistry {
             }
         };
         if root_copy.is_locked() {
-            *root_copy.flags.get_mut() &= !mnt_flags::LOCKED;
+            root_copy
+                .flags
+                .fetch_and(!mnt_flags::LOCKED, core::sync::atomic::Ordering::AcqRel);
             if let Some(top) = new_top {
                 let flags = &q[top].flags;
                 flags.fetch_or(mnt_flags::LOCKED, core::sync::atomic::Ordering::AcqRel);

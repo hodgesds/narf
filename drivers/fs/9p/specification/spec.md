@@ -27,7 +27,7 @@ The driver implements the `FileSystem` trait from `narf-filesystem`.
 - **Tag Uniqueness:** Every pending T-message must have a unique 16-bit tag within the session.
 - **Fid Lifecycle:** Every fid allocated via `attach` or `walk` must eventually be released via `clunk`.
 - **Atomic Walk:** Multi-segment path traversal should ideally use a single `Twalk` message when supported.
-- **Reply sizes:** The session's msize never exceeds the one the client proposed, and a count in a reply never exceeds the bytes that follow it.
+- **Reply sizes:** The session's msize never exceeds the one the client proposed, a server that answers with less than 4096 is refused (`RemoteIo`, `EREMOTEIO`), and a count in a reply never exceeds the bytes that follow it.
 
 ## 5. Architecture notes
 

@@ -228,8 +228,8 @@ pub enum MarshalPlan {
     CreatesFd(FdKind),
     /// `KVM_RUN`: scalar arg (must be 0), blocks in the run
     /// loop, exit state is already in the shared run area —
-    /// no copy at all. A signal or forced exit ends it with
-    /// `EINTR`/`KVM_EXIT_INTR` per #3544's run loop.
+    /// no copy at all. A signal ends it with `EINTR`; a host
+    /// interrupt or a forced exit does not end it.
     Run,
 }
 

@@ -497,6 +497,12 @@ and the ELF `AT_RANDOM` aux vector. The pool's entropy contract (issue
   (4096 seeded, 0 unseeded) rather than constants. The read-only
   `/proc/sys/kernel/random/poolsize` reports that capacity in bits
   independently of readiness, so seedrng can size its saved seed.
+- `/proc/sys/kernel/random/uuid` (a new version 4 UUID per read) and
+  `boot_id` (one per boot, drawn at the first read) are pool output, as in
+  Linux's `proc_do_uuid`, and always answer: `csprng::random_id_bytes` is
+  for identifiers only. While the pool is unseeded it answers from a hash
+  chain over the clocks, the device timings and the CPU's random
+  instruction, which is not credited and never reaches the pool.
 
 ### 3.0b Inode timestamps
 
@@ -589,7 +595,9 @@ attribute with a mode other than the default 0444 (0644 with a store)
 `sysfs::kobject_add_sized_bin_attr(kobj, name, mode, size, read)` a binary one
 with its `bin_attribute` mode and size, which `stat` reports
 (`sysfs::bin_blob_read(bytes)` reads a fixed blob). sysfs nodes are owned by
-root, so the open path's mode check keeps a 0400 attribute root-only.
+root, so the open path's mode check keeps a 0400 attribute root-only. A write
+to an attribute whose declared mode has no write bit is `PermissionDenied`
+even when it has a store, which is then the boot command line's alone.
 
 `sysfs::publish_dmi(&RawTable)` projects an SMBIOS table as Linux's
 `dmi-id.c` and `dmi_scan.c::dmi_init` do, and the built-in `dmi` provider
@@ -1114,6 +1122,9 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   the same number (FAT, exFAT, minix, devpts, `/proc/<pid>`), and `dev` tells
   the layers of an overlay apart. An `ino` of 0 says that the filesystem
   cannot name its inodes. Landlock rules are kept by this key.
+- `write_count::WriteCount` is one open for writing or one run of a regular file
+  (`i_writecount`), by its `InodeKey` in a table that its `SuperActive` has. A file
+  that is run is refused to a writer, and the other way round (`TextFileBusy`).
 - `SuperActive::hold_inode` keeps an inode in use, and so its key from naming
   another, until the `InodeHold` is dropped. It does not keep the superblock
   active: the shutdown lets every held inode go before its final sync, as
@@ -1594,7 +1605,9 @@ to ENXIO (6), `StreamSuspended` to ESTRPIPE (86), and `StreamXrun` to EPIPE
 
 `mmap_backing` returns physical frames and an optional `Arc<dyn MmapLifetime>`
 together. Providers with replaceable storage must acquire both under the same
-lock. `MmapBacking { frames, lifetime, memory_type }`: `memory_type:
+lock. `MmapBacking { frames, lifetime, memory_type }`: a 0 in `frames` of a
+`MAP_SHARED` mapping is a page the device has nothing for, where an access is
+`SIGBUS`; `memory_type:
 narf_memory::MemoryType` is the device's typed request for its user leaves
 (Linux `pgprot_writecombine` / `pgprot_noncached` on `vm_page_prot`);
 `WriteBack` keeps today's mapping. `sys_mmap` records it in the VMA and the
@@ -2272,6 +2285,8 @@ pub struct ReaddirEntry { pub name: String, pub file_type: FileType, pub next: u
 pub trait DirOps {
     // `->iterate_shared` from directory position `pos` (>= DIR_POS_FIRST):
     // up to `max` entries, each with the position that resumes after it.
+    // Fewer than `max` entries may mean that damage follows: the call at the
+    // position after them returns the error.
     fn readdir_async(&self, pos: u64, max: usize) -> FsFuture<'_, Vec<ReaddirEntry>>;
     // The same for an open directory whose per-open state is `stream`
     // (`file->private_data`); default: `readdir_async`.

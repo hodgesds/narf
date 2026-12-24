@@ -2982,6 +2982,8 @@ impl Owner {
             return;
         };
         let mut reconfiguration_power = None;
+        // What the client gate was last told about `Phase::Failed`.
+        let mut client_gate_failed = false;
         // intel_hpd_poll_enable while an integrated function is runtime-
         // suspended, and the wakeref of a polled detect, held until the
         // resumed GT is running again (its restart is not synchronous).
@@ -3298,6 +3300,11 @@ impl Owner {
                     }
                 }
                 settled = matches!(state.phase, Phase::Running | Phase::Failed | Phase::Stopped);
+                let failed = state.phase == Phase::Failed;
+                if client_gate_failed != failed {
+                    client_gate_failed = failed;
+                    crate::intel_gpu_ccs_control::owner_failed(self.pending.index, failed);
+                }
             }
             if let Some(epoch) = display_formats_pending {
                 if crate::intel_gpu_kms::refresh_formats_after_publication(&self.pending.bar, epoch)

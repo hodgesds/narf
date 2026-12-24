@@ -188,6 +188,22 @@ impl FileName {
     pub(crate) fn leads_there(&self) -> bool {
         !self.deleted && !self.covered
     }
+
+    /// The `MNT_*` flags of the mount that the file was opened on, in whichever
+    /// namespace that is, also once it is mounted nowhere. 0 for a file on none.
+    pub(crate) fn mount_flags(&self) -> u64 {
+        use narf_filesystem::mnt_flags::{NODEV, READONLY};
+        if !narf_filesystem::any_restricted_mounts() {
+            return 0;
+        }
+        let Some(id) = self.mount_id else {
+            return crate::handlers::current_mount_flags_at(&self.path);
+        };
+        // A mount that was gone before the file had its name tells nothing.
+        (self.view.as_ref().map(MountView::flags))
+            .or_else(|| narf_filesystem::mount_flags_of(id))
+            .unwrap_or(READONLY | NODEV)
+    }
 }
 
 impl OpenFileDescription {
