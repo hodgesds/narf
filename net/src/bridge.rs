@@ -47,7 +47,11 @@ use crate::rx_mode::retry_busy;
 
 mod port;
 mod stp;
+mod sysfs;
 pub(crate) use port::{default_pvid, port_info, set_port_attrs, set_port_state};
+pub use sysfs::{
+    brport_sysfs_show, brport_sysfs_store, install_port_sysfs_hook, BRPORT_SYSFS_ATTRS,
+};
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
@@ -576,6 +580,7 @@ fn bridge_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32>
         g.push(Bridge::new(id, &name, mac));
         NR_BRIDGES.store(g.len(), Ordering::Release);
     }
+    sysfs::sync(&name);
     if parsed {
         if let Err(e) = bridge_changelink(&name, data) {
             let _ = bridge_dellink(&name);
@@ -833,6 +838,7 @@ pub fn add_port(bridge_name: &str, port_name: &str) -> Result<(), i32> {
         leave();
         return Err(e);
     }
+    sysfs::sync(port_name);
     recalculate_address(bridge_name);
     port::carrier_check(port.ifindex);
     crate::netlink_route::bridge::ifinfo_notify(crate::netlink_route::RTM_NEWLINK, port.ifindex);
@@ -865,6 +871,7 @@ pub fn remove_port(bridge_name: &str, port_name: &str) -> Result<(), i32> {
     );
     let (fdb, rx) = gone.ok_or(ENODEV)?;
     fdb.retain(|e| e.dst != ifindex);
+    sysfs::sync(port_name);
     iface::netdev_rx_handler_unregister(port_name);
     if let Some(port) = iface::lookup_ifindex(ifindex) {
         if let Some(bridge_dev) = iface::lookup(bridge_name) {

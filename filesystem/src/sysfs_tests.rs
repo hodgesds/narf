@@ -3856,3 +3856,94 @@ fn smoke_sysfs_net_adjacency_links() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/sysfs", smoke_sysfs_net_adjacency_links);
+
+/// `brport/` comes when a device becomes a bridge's port, with links to and
+/// from the bridge, and goes when it leaves.
+fn smoke_sysfs_bridge_port_dir() -> TestResult {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::sysfs::{BridgePortHooks, NetIfaceInfo};
+
+    static PORT: AtomicBool = AtomicBool::new(false);
+
+    fn devices() -> Vec<NetIfaceInfo> {
+        ["br0", "port0"]
+            .into_iter()
+            .map(|name| NetIfaceInfo {
+                name: name.to_string(),
+                mtu: 1500,
+                ..NetIfaceInfo::default()
+            })
+            .collect()
+    }
+
+    crate::sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    crate::sysfs::install_net_snapshot_hook(devices);
+    let installed = crate::sysfs::install_bridge_port_attrs(Some(BridgePortHooks {
+        is_bridge: |name| name == "br0",
+        bridge_of: |name| {
+            (name == "port0" && PORT.load(Ordering::Relaxed)).then(|| "br0".to_string())
+        },
+        attrs: &[("state", 0o444), ("flush", 0o200), ("priority", 0o644)],
+        show: |port, attr| (attr != "flush").then(|| alloc::format!("{port} {attr}\n")),
+        store: |_, attr, _| match attr {
+            "flush" => Ok(()),
+            _ => Err(crate::FsError::OutOfRange),
+        },
+    }));
+    PORT.store(false, Ordering::Relaxed);
+    crate::sysfs::sync_net_iface("br0", false);
+    crate::sysfs::sync_net_iface("port0", false);
+
+    let result = (|| {
+        let net = crate::sysfs::get_root()
+            .get_child("devices")
+            .and_then(|d| d.get_child("virtual"))
+            .and_then(|v| v.get_child("net"))
+            .ok_or("no net devices")?;
+        let port = net.get_child("port0").ok_or("the port has no directory")?;
+        let bridge = net.get_child("br0").ok_or("the bridge has no directory")?;
+        let brif = bridge.get_child("brif").ok_or("a bridge without brif")?;
+        if port.get_child("brport").is_some() {
+            return Err("brport under a device that is no port");
+        }
+        PORT.store(true, Ordering::Relaxed);
+        crate::sysfs::sync_bridge_port("port0");
+        let dir = port.get_child("brport").ok_or("no brport")?;
+        if dir.attr_show("state").as_deref() != Some("port0 state\n")
+            || dir.attr_show("flush").is_some()
+        {
+            return Err("the files of brport do not read as they should");
+        }
+        if !matches!(dir.attr_store("flush", b"1"), Some(Ok(())))
+            || !matches!(
+                dir.attr_store("priority", b"64"),
+                Some(Err(crate::FsError::OutOfRange))
+            )
+            || dir.attr_store("state", b"1").is_some()
+        {
+            return Err("the files of brport do not store as they should");
+        }
+        if dir.get_symlink("bridge").as_deref() != Some("../../br0")
+            || brif.get_symlink("port0").as_deref() != Some("../../port0/brport")
+        {
+            return Err("the port and the bridge do not lead to each other");
+        }
+        PORT.store(false, Ordering::Relaxed);
+        crate::sysfs::sync_bridge_port("port0");
+        if port.get_child("brport").is_some() || brif.get_symlink("port0").is_some() {
+            return Err("brport stays when the port leaves");
+        }
+        Ok(())
+    })();
+    let _ = crate::sysfs::install_bridge_port_attrs(installed);
+    crate::sysfs::install_net_snapshot_hook(Vec::new);
+    crate::sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(message) => TestResult::Fail(message),
+    }
+}
+kernel_test_in!("filesystem/sysfs", smoke_sysfs_bridge_port_dir);

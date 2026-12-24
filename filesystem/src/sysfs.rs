@@ -2885,6 +2885,90 @@ pub fn sync_bonding_slave(name: &str) {
     }
 }
 
+/// `/sys/class/net/<port>/brport/*` hooks (frame wires these to `narf-net`'s
+/// bridge).
+#[derive(Clone, Copy, Debug)]
+pub struct BridgePortHooks {
+    pub is_bridge: fn(&str) -> bool,
+    /// The bridge that a device is a port of.
+    pub bridge_of: fn(&str) -> Option<String>,
+    /// The files (`brport_attrs`), each with its mode.
+    pub attrs: &'static [(&'static str, u16)],
+    /// `None` for a file that cannot be read.
+    pub show: fn(&str, &str) -> Option<String>,
+    pub store: fn(&str, &str, &[u8]) -> Result<(), crate::FsError>,
+}
+
+static BRIDGE_PORT_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<BridgePortHooks>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Install the bridge port sysfs hooks, returning the ones before them.
+pub fn install_bridge_port_attrs(hooks: Option<BridgePortHooks>) -> Option<BridgePortHooks> {
+    core::mem::replace(&mut *BRIDGE_PORT_HOOKS.lock(), hooks)
+}
+
+fn bridge_port_hooks() -> Option<BridgePortHooks> {
+    *BRIDGE_PORT_HOOKS.lock()
+}
+
+/// `br_sysfs_addbr` (its `brif`), `br_sysfs_addif` and the end of a port: the
+/// directory `brport` of a port with a link to its bridge, and a link to it in
+/// the bridge's `brif`.
+fn publish_bridge_port(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, name: &str) {
+    let Some(hooks) = bridge_port_hooks() else {
+        return;
+    };
+    if (hooks.is_bridge)(name) {
+        let _ = get_or_create_child(kobj, "brif");
+    }
+    let Some(bridge) = (hooks.bridge_of)(name) else {
+        kobj.remove_child("brport");
+        return;
+    };
+    let dir = get_or_create_child(kobj, "brport");
+    for &(attr, mode) in hooks.attrs {
+        dir.modes.lock().insert(attr, mode);
+        let port = String::from(name);
+        let show = move || {
+            bridge_port_hooks()
+                .and_then(|hooks| (hooks.show)(&port, attr))
+                .ok_or(FsError::InvalidData)
+        };
+        if mode & 0o200 == 0 {
+            kobject_add_fallible_attr(&dir, attr, show);
+            continue;
+        }
+        let port = String::from(name);
+        kobject_add_fallible_writable_attr(&dir, attr, show, move |buf: &[u8]| {
+            let hooks = bridge_port_hooks().ok_or(FsError::NoDevice)?;
+            (hooks.store)(&port, attr, buf)
+        });
+    }
+    for (_, bridge) in find_net_kobjects(devices, &bridge) {
+        dir.add_symlink("bridge", relative_path(&dir.path(), &bridge.path()));
+        let brif = get_or_create_child(&bridge, "brif");
+        brif.add_symlink(name, relative_path(&brif.path(), &dir.path()));
+    }
+}
+
+/// Device `name` became a bridge or a bridge port, or stopped being one.
+pub fn sync_bridge_port(name: &str) {
+    let _publication = NET_PUBLICATION.lock();
+    let Some(devices) = get_root().get_child("devices") else {
+        return;
+    };
+    // The device may be gone, and its former bridge is not known.
+    for dir in net_dirs(&devices) {
+        let devices = dir.children.lock().clone();
+        for brif in devices.iter().filter_map(|dev| dev.get_child("brif")) {
+            brif.remove_symlink(name);
+        }
+    }
+    for (_, kobj) in find_net_kobjects(&devices, name) {
+        publish_bridge_port(&devices, &kobj, name);
+    }
+}
+
 /// Hook type: the adjacency links of a device (`upper_<name>`,
 /// `lower_<name>`, `master`), each with the device it leads to.
 type NetLinksFn = fn(&str) -> Vec<(String, String)>;
@@ -3130,6 +3214,7 @@ fn publish_net_iface_entry(
     class_net.add_symlink(name_owned.clone(), class_target);
     publish_bonding_attrs(&kobj, &name_owned);
     publish_bonding_slave(&kobj, &name_owned);
+    publish_bridge_port(devices, &kobj, &name_owned);
     publish_net_links(devices, &kobj, &name_owned);
 
     if info.is_wireless {

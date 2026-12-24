@@ -3508,6 +3508,12 @@ options from `IFLA_PROTINFO`, or a state from one that is not nested
 its `IFLA_BRIDGE_MODE`, as no driver has one. So are changes of a port's VLANs,
 `RTM_DELLINK` of this family included: NARF keeps one VLAN per port.
 
+`/sys/class/net/<port>/brport/` has the options and the state of a port
+(`br_sysfs_if.c`) with a link `bridge`, and the bridge's `brif/` a link to it;
+options NARF does not have get no file. A write needs CAP_NET_ADMIN, takes a
+number as `simple_strtoul` does (-EINVAL without a digit) and has the limits of
+the netlink option. The bridge's own directory `bridge/` is missing.
+
 ### TUN/TAP devices (`tun_pi`, Linux `drivers/net/tun.c`)
 
 `tun_set_iff(name, flags, &TunCaller) -> (id, name)` runs under `rtnl_lock` in

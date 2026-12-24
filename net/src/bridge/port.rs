@@ -72,7 +72,7 @@ pub(super) const BR_HAIRPIN_MODE: u32 = 1 << 0;
 pub(super) const BR_BPDU_GUARD: u32 = 1 << 1;
 pub(super) const BR_ROOT_BLOCK: u32 = 1 << 2;
 /// Without effect here: a leave always ends the membership at once.
-const BR_MULTICAST_FAST_LEAVE: u32 = 1 << 3;
+pub(super) const BR_MULTICAST_FAST_LEAVE: u32 = 1 << 3;
 pub(super) const BR_LEARNING: u32 = 1 << 5;
 pub(super) const BR_FLOOD: u32 = 1 << 6;
 pub(super) const BR_MCAST_FLOOD: u32 = 1 << 11;
@@ -356,17 +356,23 @@ pub(super) fn slave_changelink(bridge: &str, port: &str, raw: &[u8]) -> Result<(
             return Err(EOPNOTSUPP);
         }
     }
+    set(bridge, port, &tb)?;
+    Ok(())
+}
+
+/// `br_setport` for device `port`, a port of `bridge`: its interface index.
+pub(super) fn set(bridge: &str, port: &str, tb: &BTreeMap<u16, u32>) -> Result<u32, i32> {
     let dev = iface::lookup(port).ok_or(ENODEV)?;
     let fdb = stp::with(
         |b| b.name == bridge,
-        |stp| set_port(stp, &dev, &tb).map(|()| stp.br.fdb.clone()),
+        |stp| set_port(stp, &dev, tb).map(|()| stp.br.fdb.clone()),
     )
     .ok_or(ENODEV)??;
     if tb.contains_key(&IFLA_BRPORT_FLUSH) {
         // `br_fdb_cleanup_by_dst`.
         fdb.retain(|e| e.is_static || e.dst != dev.ifindex);
     }
-    Ok(())
+    Ok(dev.ifindex)
 }
 
 /// `br_port_fill_slave_info`: the attributes of `br_port_fill_attrs`.
@@ -1128,6 +1134,58 @@ mod kernel_smoke {
         })())
     }
     kernel_test_in!("net/bridge", smoke_bridge_stp_times);
+
+    /// `brport/` in sysfs.
+    fn smoke_bridge_port_sysfs() -> TestResult {
+        use crate::bridge::{brport_sysfs_show as show, brport_sysfs_store as store};
+        result((|| {
+            setup()?;
+            for (file, want) in [
+                ("path_cost", "100\n"),
+                ("priority", "32\n"),
+                ("port_id", "0x8001\n"),
+                ("port_no", "0x1\n"),
+                ("designated_bridge", "8000.020000fe0001\n"),
+                ("designated_port", "32769\n"),
+                ("state", "3\n"),
+                ("hold_timer", "0\n"),
+                ("learning", "1\n"),
+                ("hairpin_mode", "0\n"),
+            ] {
+                if show(P0, file).as_deref() != Some(want) {
+                    return Err("a file of brport has another value");
+                }
+            }
+            for (file, value, result) in [
+                ("hairpin_mode", "7\n", Ok(())),
+                ("path_cost", "0x10\n", Ok(())),
+                ("priority", "010", Ok(())),
+                ("path_cost", "65536", Err(ERANGE)),
+                ("path_cost", "0x100000001", Err(ERANGE)),
+                ("priority", "64", Err(ERANGE)),
+                ("learning", "on", Err(EINVAL)),
+                ("state", "1", Err(EINVAL)),
+            ] {
+                if store(P0, file, value.as_bytes()) != result {
+                    return Err("a store has another result");
+                }
+            }
+            if get(P0, IFLA_BRPORT_MODE)? != [1]
+                || get(P0, IFLA_BRPORT_COST)? != 16u32.to_ne_bytes()
+                || show(P0, "priority").as_deref() != Some("8\n")
+            {
+                return Err("a store does not set the option");
+            }
+            if !learns(1)? || store(P0, "flush", b"1").is_err() || !fdb_dump(BRIDGE).is_empty() {
+                return Err("flush left learned addresses");
+            }
+            if show(P0, "flush").is_some() || show(BRIDGE, "state").is_some() {
+                return Err("a file reads that must not");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", smoke_bridge_port_sysfs);
 
     /// `br_add_if` and `del_nbp`: a port hears everything while it is one, and
     /// a bridge or a device without an Ethernet address is none.
