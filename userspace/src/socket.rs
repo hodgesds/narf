@@ -11238,6 +11238,21 @@ impl SocketFile {
                 };
                 const LOOPBACK_V6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
                 if dest.0 == LOOPBACK_V6 {
+                    match narf_net::ipv6_stack::raw_passes_loopback(
+                        self.net_ns_id(),
+                        LOOPBACK_V6,
+                        protocol as u8,
+                        64,
+                        buf,
+                    ) {
+                        Ok(true) => {}
+                        // Dropped on its way in, which the sender does not see.
+                        Ok(false) => return SocketOpResult::Ok(buf.len() as u64),
+                        Err(narf_net::ipv6_stack::Icmp6SendError::MessageTooLong) => {
+                            return SocketOpResult::Err(SockError::MsgSize);
+                        }
+                        Err(_) => return SocketOpResult::Err(SockError::PermDenied),
+                    }
                     if protocol == IPPROTO_ICMPV6 && buf.len() >= 2 {
                         narf_net::ipv6::icmp6_sock::on_rx(
                             self.net_ns_id(),
@@ -12451,6 +12466,30 @@ impl SocketFile {
                                 }
                             }
                         }
+                        // A reset answers, if the netfilter hooks let it.
+                        let ns = self.net_ns_id();
+                        let to = ip.to_be_bytes();
+                        if narf_net::tcp_stack::loopback_is_hooked(ns, to.into()) {
+                            let (src_ip, src_port, claimed) = match self.inet_loopback_source(ip) {
+                                Ok(source) => source,
+                                Err(e) => return SocketOpResult::Err(e),
+                            };
+                            let from = (src_ip.to_be_bytes(), src_port).into();
+                            let unheard =
+                                self.inet_connect_hooks(from, (to, port).into(), false, |tcb_id| {
+                                    SocketState::InetWired {
+                                        tcb_id,
+                                        peer_addr: ip,
+                                        peer_port: port,
+                                    }
+                                });
+                            if claimed {
+                                self.inet_tcp_release_port();
+                            }
+                            if let Some(result) = unheard {
+                                return result;
+                            }
+                        }
                         return SocketOpResult::Err(SockError::ConnectionRefused);
                     }
                 };
@@ -12476,6 +12515,20 @@ impl SocketFile {
                     Ok(source) => source,
                     Err(e) => return SocketOpResult::Err(e),
                 };
+                let from = (src_ip.to_be_bytes(), src_port).into();
+                let to = (dst_ip.to_be_bytes(), port).into();
+                let unheard =
+                    self.inet_connect_hooks(from, to, true, |tcb_id| SocketState::InetWired {
+                        tcb_id,
+                        peer_addr: dst_ip,
+                        peer_port: port,
+                    });
+                if let Some(result) = unheard {
+                    if claimed {
+                        self.inet_tcp_release_port();
+                    }
+                    return result;
+                }
                 let a_to_b = Arc::new(RingBuf::new());
                 let b_to_a = Arc::new(RingBuf::new());
                 let server_end = SocketFile::with_protocol_in(
@@ -12719,6 +12772,38 @@ impl SocketFile {
         // the stack's notify reaches this socket's cell and its owner only.
         crate::handlers::set_tcb_owner(tcb_id, crate::handlers::current_task_id());
         SocketOpResult::Err(SockError::InProgress)
+    }
+
+    /// A connect of this host to itself, whose two ends are joined without
+    /// segments: the netfilter hooks see its handshake as it would pass `lo`.
+    /// `None` when they let it through. One that they drop is a handshake that
+    /// nobody hears: the socket is SS_CONNECTING with the TCB that `wired`
+    /// puts into its state, and ends with ETIMEDOUT.
+    fn inet_connect_hooks(
+        &self,
+        from: core::net::SocketAddr,
+        to: core::net::SocketAddr,
+        listening: bool,
+        wired: impl FnOnce(u32) -> SocketState,
+    ) -> Option<SocketOpResult> {
+        let ns = self.net_ns_id();
+        if narf_net::tcp_stack::loopback_handshake_passes(ns, from, to, listening) {
+            return None;
+        }
+        let options = {
+            let o = self.options.lock();
+            narf_net::tcp_stack::ConnectOptions {
+                syn_retries: o.tcp_syncnt as u8,
+                priority: o.ext.priority,
+                ..Default::default()
+            }
+        };
+        Some(
+            match narf_net::tcp_stack::connect_unheard_in(ns, from, to, options) {
+                Ok(tcb_id) => self.inet_connect_begun(tcb_id, wired(tcb_id)),
+                Err(e) => SocketOpResult::Err(SockError::from_stack(e)),
+            },
+        )
     }
 
     /// `__inet_stream_connect`'s SS_UNCONNECTED + TCP_CLOSE case: a fresh or
@@ -14051,6 +14136,20 @@ impl SocketFile {
                     Ok(source) => source,
                     Err(e) => return SocketOpResult::Err(e),
                 };
+                let from = (src_ip, src_port).into();
+                let to = (dst_ip, port).into();
+                let unheard =
+                    self.inet_connect_hooks(from, to, true, |tcb_id| SocketState::Inet6Wired {
+                        tcb_id,
+                        peer_addr: dst_ip,
+                        peer_port: port,
+                    });
+                if let Some(result) = unheard {
+                    if claimed {
+                        self.inet6_release_port();
+                    }
+                    return result;
+                }
                 let a_to_b = Arc::new(RingBuf::new());
                 let b_to_a = Arc::new(RingBuf::new());
                 let server_end = SocketFile::with_protocol_in(

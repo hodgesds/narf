@@ -1806,10 +1806,24 @@ An IPv6 packet meets the same five hooks as an IPv4 one: PRE_ROUTING before the
 routing decision and LOCAL_IN before its protocol, FORWARD and POST_ROUTING with
 the hop limit it leaves with, LOCAL_OUT and POST_ROUTING before IPsec and before
 it is cut into fragments. That holds for TCP, UDP, ICMPv6 and neighbour
-discovery and for a packet that IPsec made or unwrapped. A UDP datagram that the
-socket layer hands to a socket of the same host meets the hooks of `lo`, out and
-in, in both versions of IP. A UDP, ICMP or raw send that a rule drops on its way
-out is `EPERM` (`nf_hook_slow`). Fragments meet the hooks one by one, and where IPv6
+discovery and for a packet that IPsec made or unwrapped. A UDP datagram, or an
+ICMPv6 message of a raw socket, that the socket layer hands to a socket of the
+same host meets the hooks of `lo`, out and in, in both versions of IP. A UDP, ICMP or raw send that a rule drops on its way
+out is `EPERM` (`nf_hook_slow`).
+
+A TCP connection of a host to itself (127.0.0.0/8, `::1`, an address of its own
+that a socket listens on) joins two sockets without segments. The hooks of `lo`
+see its handshake (`loopback_handshake_passes`): the SYN and the SYN-ACK, or the
+reset where nothing listens on 127.0.0.0/8, each out and in. When one of them is
+dropped, nobody hears the SYN: it is sent `TCP_SYNCNT` times more, to the hooks
+only, and the connect is `ETIMEDOUT`, or `EINPROGRESS` first in a socket that
+does not block. The rules so decide once for the connection. What Linux does for
+each segment does not happen: no rule counts or limits the ACK, data and FIN of
+such a connection, a rule added later does not stop it, one taken away later does
+not complete a connect that is already waiting, and connection tracking forgets
+it after the time for `SYN_RECV`.
+
+Fragments meet the hooks one by one, and where IPv6
 connections are tracked as the datagram they make up (`ipv6_defrag`), unless they
 are forwarded.
 

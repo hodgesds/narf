@@ -37,7 +37,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::arp_cache::{PendingTable, RETRANS_TIME_NS};
 use crate::ipv6::{icmp6_sock, ndp, slaac};
-use crate::netfilter::HookPoint;
+use crate::netfilter::HOOKS_IN;
 use crate::pkt::{ip_checksum, write_eth_header, ETHERTYPE_IPV6, ETH_HDR_LEN};
 use crate::pkt_ipv6::{
     pseudo_checksum, Icmpv6Header, Ipv6Header, ICMPV6_DESTINATION_UNREACHABLE, ICMPV6_ECHO_REPLY,
@@ -1158,15 +1158,43 @@ pub fn udp_passes_loopback(
         src_ip: source,
         dst_ip: destination,
     };
-    let mut packet = header.encode().to_vec();
-    packet.extend_from_slice(&udp);
-    let out = &crate::netfilter::HOOKS_OUT;
-    if !crate::netfilter::ipv6_passes(net_ns_id, out, "", "lo", &packet) {
-        return Err(Udp6SendError::NotPermitted);
+    passes_loopback(net_ns_id, header, &udp).ok_or(Udp6SendError::NotPermitted)
+}
+
+/// [`udp_passes_loopback`] for what a raw socket sends from `address` to
+/// itself.
+pub fn raw_passes_loopback(
+    net_ns_id: u64,
+    address: [u8; 16],
+    next_header: u8,
+    hop_limit: u8,
+    body: &[u8],
+) -> Result<bool, Icmp6SendError> {
+    if !crate::netfilter::filter::meets_ipv6(net_ns_id) {
+        return Ok(true);
     }
-    Ok(crate::netfilter::ipv6_passes(
-        net_ns_id, &HOOKS_IN, "lo", "", &packet,
-    ))
+    let header = Ipv6Header {
+        version: 6,
+        traffic_class: 0,
+        flow_label: 0,
+        payload_length: u16::try_from(body.len()).map_err(|_| Icmp6SendError::MessageTooLong)?,
+        next_header,
+        hop_limit,
+        src_ip: address,
+        dst_ip: address,
+    };
+    passes_loopback(net_ns_id, header, body).ok_or(Icmp6SendError::NotPermitted)
+}
+
+/// Whether the netfilter hooks let a packet out of `lo`, `None` when not, and
+/// back in.
+fn passes_loopback(net_ns_id: u64, header: Ipv6Header, body: &[u8]) -> Option<bool> {
+    let mut packet = header.encode().to_vec();
+    packet.extend_from_slice(body);
+    let passes = |points: &[crate::netfilter::HookPoint], iface_in: &str, iface_out: &str| {
+        crate::netfilter::ipv6_passes(net_ns_id, points, iface_in, iface_out, &packet)
+    };
+    passes(&crate::netfilter::HOOKS_OUT, "", "lo").then(|| passes(&HOOKS_IN, "lo", ""))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2216,10 +2244,6 @@ pub fn rx_frame_l2(iface: &str, frame_after_eth: &[u8], l2_dst: L2Dst) -> bool {
 pub fn rx_frame_l2_at(iface: &str, frame_after_eth: &[u8], l2_dst: L2Dst, now_ns: u64) -> bool {
     rx_frame_l2_at_csum(iface, frame_after_eth, l2_dst, now_ns, false)
 }
-
-/// Where a packet for this host meets the netfilter hooks (`ipv6_rcv`,
-/// `ip6_input`).
-const HOOKS_IN: [HookPoint; 2] = [HookPoint::PreRouting, HookPoint::LocalIn];
 
 fn rx_frame_l2_at_csum(
     iface: &str,

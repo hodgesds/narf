@@ -629,8 +629,40 @@ pub(crate) fn ipv6_passes(
     })
 }
 
+/// [`ipv6_passes`] for an IPv4 packet. Its checksums need not be right: it is
+/// not sent.
+pub(crate) fn ipv4_passes(
+    net_ns_id: u64,
+    points: &[HookPoint],
+    iface_in: &str,
+    iface_out: &str,
+    packet: &[u8],
+) -> bool {
+    points.iter().all(|point| {
+        let mut ctx =
+            PktCtx::new_ipv4_ref(*point, iface_in, iface_out, packet).with_net_ns(net_ns_id);
+        nf_dispatch(&mut ctx) == Verdict::Accept
+    })
+}
+
 /// Where a packet that this host sends meets the hooks.
 pub(crate) const HOOKS_OUT: [HookPoint; 2] = [HookPoint::LocalOut, HookPoint::PostRouting];
+/// Where a packet for this host meets them.
+pub(crate) const HOOKS_IN: [HookPoint; 2] = [HookPoint::PreRouting, HookPoint::LocalIn];
+
+/// Whether the hooks let a packet of this host to itself out of `lo` and back
+/// in.
+pub(crate) fn loopback_passes(net_ns_id: u64, packet: &[u8]) -> bool {
+    let is_ipv6 = packet.first().is_some_and(|byte| byte >> 4 == 6);
+    let passes = |points: &[HookPoint], iface_in: &str, iface_out: &str| {
+        if is_ipv6 {
+            ipv6_passes(net_ns_id, points, iface_in, iface_out, packet)
+        } else {
+            ipv4_passes(net_ns_id, points, iface_in, iface_out, packet)
+        }
+    };
+    passes(&HOOKS_OUT, "", "lo") && passes(&HOOKS_IN, "lo", "")
+}
 
 /// Fixed IPv4 header offsets. These precede any options, so they hold for
 /// every IHL; the L4 header's offset does not — see [`ipv4_l4_offset`].

@@ -4,8 +4,8 @@
 // net/netfilter/nf_tables_api.c (nf_tables_newtable).
 // Linux kernel credits: see LICENSES.md.
 
-//! Linux syscall ABI conformance — who may use an nfnetlink socket, and who
-//! pays for the rules.
+//! Linux syscall ABI conformance — who may use an nfnetlink socket, who pays
+//! for the rules, and what they do to the sockets of the host itself.
 
 use alloc::vec::Vec;
 
@@ -32,6 +32,7 @@ const NFTABLES: u16 = 10;
 const NEWTABLE: u16 = NFTABLES << 8;
 const GETTABLE: u16 = NEWTABLE | 1;
 const DELTABLE: u16 = NEWTABLE | 2;
+const NEWCHAIN: u16 = NEWTABLE | 3;
 const NEWGEN: u16 = NEWTABLE | 15;
 const GETGEN: u16 = NEWTABLE | 16;
 
@@ -203,6 +204,138 @@ fn smoke_abi_nfnetlink_in_an_own_network_namespace() -> TestResult {
 kernel_test_in!(
     "syscall_abi/nft",
     smoke_abi_nfnetlink_in_an_own_network_namespace
+);
+
+/// An attribute.
+fn attr(kind: u16, value: &[u8]) -> Vec<u8> {
+    let mut out = (4 + value.len() as u16).to_ne_bytes().to_vec();
+    out.extend_from_slice(&kind.to_ne_bytes());
+    out.extend_from_slice(value);
+    out.resize(out.len().next_multiple_of(4), 0);
+    out
+}
+
+/// `table inet abi { chain c { type filter hook <hook> priority 0; policy
+/// drop; } }`.
+fn drop_all(hook: u32) -> Vec<u8> {
+    let place = [attr(1, &hook.to_be_bytes()), attr(2, &[0; 4])].concat();
+    let chain = [
+        attr(1, b"abi\0"),
+        attr(3, b"c\0"),
+        attr(4, &place),
+        attr(5, &[0; 4]),
+        attr(7, b"filter\0"),
+    ]
+    .concat();
+    let mut table = message(NEWTABLE, NLM_F_CREATE, 0, &attr(1, b"abi\0"));
+    let mut chain = message(NEWCHAIN, NLM_F_CREATE, 0, &chain);
+    // NFPROTO_INET.
+    (table[16], chain[16]) = (1, 1);
+    [
+        message(NFNL_MSG_BATCH_BEGIN, 0, NFTABLES, &[]),
+        table,
+        chain,
+        message(NFNL_MSG_BATCH_END, 0, NFTABLES, &[]),
+    ]
+    .concat()
+}
+
+/// Delete what [`drop_all`] made.
+fn accept_all() -> Vec<u8> {
+    let mut request = batch(DELTABLE, 0);
+    // The second message, behind the first of 20 bytes.
+    request[20 + 16] = 1;
+    request
+}
+
+/// Run `check` while a chain at `hook` drops everything.
+fn while_dropping(
+    hook: u32,
+    check: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let nft = open()?;
+    if !ask(nft, &drop_all(hook))?.is_empty() {
+        return Err("a chain that drops everything was refused");
+    }
+    let outcome = check();
+    let deleted = ask(nft, &accept_all())?;
+    close(nft);
+    outcome?;
+    if deleted.last() != Some(&(NLMSG_ERROR, 0)) {
+        return Err("the table was not deleted");
+    }
+    Ok(())
+}
+
+const LOCAL_IN: u32 = 1;
+const LOCAL_OUT: u32 = 3;
+
+/// 127.0.0.1 and ::1 with `port`, each with its address family.
+fn loopback(port: u16) -> [(u64, Vec<u8>); 2] {
+    let mut sin = alloc::vec![0u8; 16];
+    sin[..2].copy_from_slice(&2u16.to_ne_bytes());
+    sin[2..4].copy_from_slice(&port.to_be_bytes());
+    sin[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    let mut sin6 = alloc::vec![0u8; 28];
+    sin6[..2].copy_from_slice(&10u16.to_ne_bytes());
+    sin6[2..4].copy_from_slice(&port.to_be_bytes());
+    sin6[23] = 1;
+    [(2, sin), (10, sin6)]
+}
+
+/// A socket of `kind` that does not block.
+fn socket(family: u64, kind: u64, protocol: u64) -> Result<u64, &'static str> {
+    const SOCK_NONBLOCK: u64 = 0x800;
+    let args = a2(family, kind | SOCK_NONBLOCK, protocol);
+    call(Syscall::SocketOpen.raw(), args)
+        .and_then(|fd| u64::try_from(fd).ok())
+        .ok_or("a socket did not open")
+}
+
+/// `tcp_v4_connect` and `tcp_v6_connect` to the host itself: the handshake
+/// meets the hooks on `lo`. A SYN that is dropped is not answered, by a
+/// listener or by a reset, so the connect goes on.
+fn smoke_abi_nft_filters_connections_of_the_host_to_itself() -> TestResult {
+    const SOCK_STREAM: u64 = 1;
+    let on = |call_nr: Syscall, fd: u64, addr: &[u8]| {
+        call(
+            call_nr.raw(),
+            a2(fd, addr.as_ptr() as u64, addr.len() as u64),
+        )
+    };
+    let connects = |family: u64, addr: &[u8], expected: i64| {
+        let fd = socket(family, SOCK_STREAM, 0)?;
+        let result = on(Syscall::SocketConnect, fd, addr);
+        close(fd);
+        if result != Some(expected) {
+            return Err("a connect to the host itself does not end as its rules say");
+        }
+        Ok(())
+    };
+    with_setup(|| {
+        for (family, addr) in loopback(47_123) {
+            let listener = socket(family, SOCK_STREAM, 0)?;
+            if on(Syscall::SocketBind, listener, &addr) != Some(0)
+                || call(Syscall::SocketListen.raw(), a1(listener, 8)) != Some(0)
+            {
+                return Err("listening on the loopback address failed");
+            }
+            connects(family, &addr, 0)?;
+            for hook in [LOCAL_IN, LOCAL_OUT] {
+                while_dropping(hook, || connects(family, &addr, EINPROGRESS))?;
+            }
+            connects(family, &addr, 0)?;
+            close(listener);
+        }
+        // Where nothing listens.
+        let [(family, addr), _] = loopback(47_124);
+        connects(family, &addr, ECONNREFUSED)?;
+        while_dropping(LOCAL_IN, || connects(family, &addr, EINPROGRESS))
+    })
+}
+kernel_test_in!(
+    "syscall_abi/nft",
+    smoke_abi_nft_filters_connections_of_the_host_to_itself
 );
 
 /// Who pays, which needs memory cgroups.

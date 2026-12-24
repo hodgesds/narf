@@ -4070,6 +4070,11 @@ without a packet on `lo`, but meets the netfilter hooks that the packet would
 (`udp_passes_loopback` of `narf-net`): dropped on its way out, the send is
 `EPERM`; dropped on its way in, it is lost and the send succeeds.
 
+A TCP connect to a listener of the same host joins the two sockets only when the
+netfilter hooks let the handshake through as it would pass `lo`
+(`loopback_handshake_passes`). Otherwise the socket is connecting, as if nobody
+answered: `EINPROGRESS` where it does not block, and `ETIMEDOUT` in the end.
+
 AF_INET and AF_NETLINK sockets retain the creator's network-namespace object,
 not only its numeric id. Accepted sockets inherit that same object.
 Task exit removes the task-table reference, while namespace fds and sockets

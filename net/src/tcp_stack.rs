@@ -42,9 +42,10 @@ pub use crate::tcp::core::fin_wait2_timeout_ns;
 pub use crate::tcp::core::{
     accept, at_urgent_mark, close, close_linger, close_linger_wait, connect, connect6_errno_in,
     connect6_errno_with_options_in, connect6_start_in, connect_errno_in, connect_in,
-    connect_start_in, connect_status, connect_wait, endpoints, endpoints6, getsockopt_cong,
-    getsockopt_int, has_peer_name, listen, listen6_in, listen_has_pending, listen_in, listen_on_in,
-    lookup_tcb, poll_err_hup, poll_rdhup, poll_state, readable, recv, recv_errno, recv_oob_errno,
+    connect_start_in, connect_status, connect_unheard_in, connect_wait, endpoints, endpoints6,
+    getsockopt_cong, getsockopt_int, has_peer_name, listen, listen6_in, listen_has_pending,
+    listen_in, listen_on_in, lookup_tcb, loopback_handshake_passes, loopback_is_hooked,
+    poll_err_hup, poll_rdhup, poll_state, readable, recv, recv_errno, recv_oob_errno,
     recv_peek_errno, release, remove_tcb, send, send_errno, send_oob_errno, set_oobinline,
     setsockopt_int, setsockopt_str, shutdown, shutdown_errno, take_sigurg, take_sock_error,
     tick_retransmit, writable, ConnectStatus, PollState, Tcb, TCP_CONGESTION, TCP_CORK,
