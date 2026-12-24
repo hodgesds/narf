@@ -1858,7 +1858,7 @@ kernel_test_in!(
 /// return 0;
 /// ```
 fn smoke_tmpfs_timestamps_are_three_distinct_stamps() -> TestResult {
-    const SECOND: u64 = 1_000_000_000;
+    const SECOND: crate::WallNs = 1_000_000_000;
     let fs = match TmpFs::from_options_with_total("size=1M,nr_inodes=16", 4096, 0, 0) {
         Ok(fs) => fs,
         Err(_) => return TestResult::Fail("tmpfs construction failed"),
@@ -1919,7 +1919,7 @@ fn smoke_tmpfs_timestamps_are_three_distinct_stamps() -> TestResult {
     // Now plant an atime far AHEAD of both other stamps: relatime must
     // leave it alone, which is the whole point of the policy — a read loop
     // over a warm file does not keep dirtying the inode.
-    let far = after_read.saturating_add(3600 * SECOND);
+    let far = after_read + 3600 * SECOND;
     if file.set_times(Some(far), Some(2 * SECOND)).is_err() {
         return TestResult::Fail("set_times failed");
     }

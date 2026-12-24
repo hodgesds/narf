@@ -931,6 +931,20 @@ impl Superblock {
         self.inode_size as usize
     }
 
+    /// `s_want_extra_isize` as `ext4_fill_super` works it out: the size of the
+    /// fields after the first 128 bytes that Linux knows, or more if the volume
+    /// asks for it. 0 for 128-byte inodes.
+    pub fn new_extra_isize(&self) -> u16 {
+        const KNOWN: u16 = 32;
+        if self.inode_size <= GOOD_OLD_INODE_SIZE {
+            0
+        } else if self.feature_ro_compat & ro_compat::EXTRA_ISIZE != 0 {
+            KNOWN.max(self.want_extra_isize).max(self.min_extra_isize)
+        } else {
+            KNOWN
+        }
+    }
+
     /// First non-reserved inode number for fresh allocations
     /// (`EXT4_FIRST_INO`): `EXT4_GOOD_OLD_FIRST_INO` (11) on a rev-0
     /// volume, `s_first_ino` otherwise.

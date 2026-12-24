@@ -7389,9 +7389,8 @@ pub struct AttrChange {
     pub perms: Option<u16>,
     pub uid: Option<u32>,
     pub gid: Option<u32>,
-    /// Wall-clock nanoseconds since the epoch.
-    pub atime_ns: Option<u64>,
-    pub mtime_ns: Option<u64>,
+    pub atime_ns: Option<narf_filesystem::WallNs>,
+    pub mtime_ns: Option<narf_filesystem::WallNs>,
 }
 
 /// Apply `change` to inode `ino` (`btrfs_setattr` -> `setattr_copy` ->
@@ -7445,7 +7444,7 @@ async fn set_inode_attrs_once<B: BlockDevice + 'static>(
             }
         }
         item[52..56].copy_from_slice(&mode.to_le_bytes());
-        let ts = |ns: u64| ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32);
+        let ts = narf_filesystem::wall_ns_split;
         if let Some(ns) = change.atime_ns {
             put_time(&mut item, INODE_ATIME, ts(ns));
         }

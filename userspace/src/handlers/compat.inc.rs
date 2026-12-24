@@ -3968,7 +3968,7 @@ fn stat_ino_path_dir_aware_depth(
                     file_type: narf_filesystem::FileType::Dir,
                     perms: dir.dir_mode(),
                 },
-                mtime_cycles: narf_time::ns_to_cycles(dir_mtime),
+                mtime_cycles: narf_filesystem::wall_ns_to_cycles(dir_mtime),
             },
             dir.ino(),
             0,
@@ -4105,7 +4105,7 @@ impl narf_filesystem::FileOps for DirFdFile {
                 perms: self.dir.dir_mode(),
             },
             // The same mtime a path stat reports (`stat_ino_path_dir_aware_ext`).
-            mtime_cycles: narf_time::ns_to_cycles(self.dir.dir_mtime_ns()),
+            mtime_cycles: narf_filesystem::wall_ns_to_cycles(self.dir.dir_mtime_ns()),
         }
     }
     fn owners(&self) -> (u32, u32) {
@@ -4116,6 +4116,13 @@ impl narf_filesystem::FileOps for DirFdFile {
     }
     fn set_perms<'a>(&'a self, perms: u16) -> narf_filesystem::FsFuture<'a, ()> {
         self.dir.set_dir_mode_async(perms)
+    }
+    fn set_times_async<'a>(
+        &'a self,
+        atime_ns: Option<narf_filesystem::WallNs>,
+        mtime_ns: Option<narf_filesystem::WallNs>,
+    ) -> narf_filesystem::FsFuture<'a, ()> {
+        self.dir.set_dir_times_async(atime_ns, mtime_ns)
     }
     fn as_dir(&self) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
         Some(self.dir.clone())
