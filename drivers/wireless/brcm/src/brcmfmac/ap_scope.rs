@@ -164,7 +164,7 @@ impl Capture {
         matches!(self.purpose, Use::Lifecycle)
     }
     pub(crate) fn transmit(&self, bytes: &[u8]) -> bool {
-        if !(14..=1514).contains(&bytes.len())
+        if !(14..=super::vif_demux::TX_FRAME_MAX).contains(&bytes.len())
             || self
                 .target
                 .as_ref()
@@ -180,7 +180,7 @@ impl Capture {
         }
         let protocol = u16::from_be_bytes([bytes[12], bytes[13]]);
         match self.purpose {
-            Use::Data => protocol >= 0x600 && !matches!(protocol, 0x888e | 0x88c7),
+            Use::Data => !matches!(protocol, 0x888e | 0x88c7),
             Use::Control => {
                 matches!(protocol, 0x888e | 0x88c7)
                     && bytes[6..12] == self.own
