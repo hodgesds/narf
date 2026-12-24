@@ -420,9 +420,14 @@ impl PumpCore {
 
     /// The controller refused Authentication Requested or Set Connection
     /// Encryption outright, so the completion event those steps wait for
-    /// never comes. A Command Status names no link: every link at that
-    /// step fails, and their handles are returned.
-    pub(super) fn classic_security_refused(&mut self, opcode: u16, status: u8) -> Vec<u16> {
+    /// never comes. The links at that step that this `concerns` fail, and
+    /// their handles are returned.
+    pub(super) fn classic_security_refused(
+        &mut self,
+        opcode: u16,
+        status: u8,
+        concerns: impl Fn(u16) -> bool,
+    ) -> Vec<u16> {
         let auth = opcode == op::HCI_AUTHENTICATION_REQUESTED;
         if !auth && opcode != op::HCI_SET_CONNECTION_ENCRYPTION {
             return Vec::new();
@@ -432,6 +437,7 @@ impl PumpCore {
             .iter()
             .filter(|p| p.encrypt_pending && p.auth_pending == auth)
             .filter_map(|p| p.handle.map(|h| (p.bd_addr, h)))
+            .filter(|(_, handle)| concerns(*handle))
             .collect();
         for (bd, _) in &failed {
             self.fail_classic_pair(*bd, sec::mgmt_status_for(status));
