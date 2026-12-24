@@ -521,56 +521,92 @@ pub(crate) fn publish_msi_chip(device: &BusDevice, domain: &str, vector: u8, ind
     }
 }
 
-/// Kernel VA of the Mask Bits register of the MSI function each vector was
-/// programmed on, and the vector's bit in it (Linux `msi_desc::pci.mask_pos`
-/// and the vector's bit of `msi_mask`).
-static MSI_MASK_VA: [core::sync::atomic::AtomicU64; 256] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 256];
-static MSI_MASK_BIT: [core::sync::atomic::AtomicU8; 256] =
-    [const { core::sync::atomic::AtomicU8::new(0) }; 256];
+/// The Mask Bits register behind one vector (Linux `msi_desc::pci`).
+#[derive(Clone, Copy)]
+struct Maskbit {
+    /// Configuration address of the register (`mask_pos`), 0 for none.
+    reg: u64,
+    /// The function's first vector. The vector's bit counts from it.
+    first: u8,
+    /// `msi_mask`: what the register holds, kept with the first vector only.
+    mask: u32,
+}
+
+/// By vector. The lock is `dev->msi_lock`, one for all functions: the vectors
+/// of a multi-message function share the register, and each may be masked at
+/// another CPU.
+static MASKBITS: narf_lib::sync::IrqSafeSpinLock<[Maskbit; 256]> =
+    narf_lib::sync::IrqSafeSpinLock::new(
+        [Maskbit {
+            reg: 0,
+            first: 0,
+            mask: 0,
+        }; 256],
+    );
 
 /// Register the per-vector mask of every vector `cfg` delivers (`base_irq`
-/// + i), for the unhandled-IRQ detector (Linux `pci_msi_mask_irq`).
+/// + i), for whoever masks a line at its source (Linux `pci_msi_mask_irq`).
+/// They start unmasked, as `irq_startup` leaves them.
 fn register_maskbits(cfg: &MsiConfig, base_irq: u8) {
     let mask_off = cfg.cap_offset + if cfg.is_64bit { 0x10 } else { 0x0C };
-    let Some(va) = crate::ecam::ptr_for(cfg.cfg_phys, mask_off) else {
-        return;
-    };
-    for i in 0..cfg.vectors_enabled().min(32) {
-        let Some(vector) = base_irq.checked_add(i as u8) else {
-            break;
-        };
-        MSI_MASK_BIT[vector as usize].store(i as u8, Ordering::Relaxed);
-        MSI_MASK_VA[vector as usize].store(va as u64, Ordering::Release);
+    let reg = cfg.cfg_phys.raw() + mask_off;
+    let count = cfg.vectors_enabled().min(32);
+    {
+        let mut maskbits = MASKBITS.lock();
+        // Vectors that the function had before are not its own any more.
+        for old in maskbits.iter_mut().filter(|m| m.reg == reg) {
+            old.reg = 0;
+        }
+        // SAFETY: `per_vec_mask` was read from the function's Message Control,
+        // so its capability has the register.
+        let mask = unsafe { cfg_read32(cfg.cfg_phys, mask_off) };
+        maskbits[usize::from(base_irq)].mask = mask & !(u32::MAX >> (32 - count));
+        for vector in (base_irq..=u8::MAX).take(usize::from(count)) {
+            let maskbit = &mut maskbits[usize::from(vector)];
+            maskbit.reg = reg;
+            maskbit.first = base_irq;
+        }
+        write_maskbits(&maskbits, base_irq);
+    }
+    for vector in (base_irq..=u8::MAX).take(usize::from(count)) {
         narf_interrupts::dispatch::set_hw_mask(
             vector,
             narf_interrupts::dispatch::HwMask {
                 kind: "msi-maskbit",
                 mask: msi_maskbit,
-                cookie: vector as u64,
+                cookie: u64::from(vector),
             },
         );
     }
 }
 
-/// [`narf_interrupts::dispatch::HwMask`] for one MSI vector: set or clear
-/// its bit in the function's Mask Bits register. `cookie` is the vector.
+/// Write the Mask Bits register of the function whose first vector is `first`.
+fn write_maskbits(maskbits: &[Maskbit; 256], first: u8) {
+    let Maskbit { reg, mask, .. } = maskbits[usize::from(first)];
+    // SAFETY: `register_maskbits` recorded this function's Mask Bits register.
+    unsafe { cfg_write32(PhysAddr::new(reg), 0, mask) };
+}
+
+/// [`narf_interrupts::dispatch::HwMask`] for one MSI vector, Linux
+/// `pci_msi_update_mask`: set or clear its bit in the function's Mask Bits
+/// register. `cookie` is the vector. The register is never read back: another
+/// vector's bit could be on its way there, and a function without power reads
+/// as all ones.
 fn msi_maskbit(cookie: u64, masked: bool) {
-    let vector = (cookie & 0xFF) as usize;
-    let va = MSI_MASK_VA[vector].load(Ordering::Acquire);
-    if va == 0 {
+    let vector = cookie as u8;
+    let mut maskbits = MASKBITS.lock();
+    let Maskbit { reg, first, .. } = maskbits[usize::from(vector)];
+    if reg == 0 {
         return;
     }
-    let bit = 1u32 << MSI_MASK_BIT[vector].load(Ordering::Relaxed);
-    compiler_fence(Ordering::SeqCst);
-    // SAFETY: `register_maskbits` stored the ECAM VA of this function's
-    // 4-byte-aligned Mask Bits register, which stays mapped.
-    unsafe {
-        let p = va as *mut u32;
-        let cur = core::ptr::read_volatile(p);
-        core::ptr::write_volatile(p, if masked { cur | bit } else { cur & !bit });
+    let bit = 1u32 << (vector - first);
+    let mask = &mut maskbits[usize::from(first)].mask;
+    if masked {
+        *mask |= bit;
+    } else {
+        *mask &= !bit;
     }
-    compiler_fence(Ordering::SeqCst);
+    write_maskbits(&maskbits, first);
 }
 
 /// Flip the MSI Enable bit (Message Control bit 0). Also writes the
@@ -710,8 +746,10 @@ pub fn save_msi(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> Result<Sa
 /// `pci_restore_state` -> `__pci_restore_msi_state`: MSI enable off,
 /// address/data and the per-vector mask rewritten, then Message Control
 /// (Multi-Message Enable and Enable) last; the capability is read back
-/// and must equal the snapshot. Cap-gated; the caller owns the function's
-/// configuration space and has returned it to D0.
+/// and must equal the snapshot, but for the mask of a function whose vectors
+/// are registered here: that is the one they have now, not the one of the
+/// snapshot. Cap-gated; the caller owns the function's configuration space and
+/// has returned it to D0.
 pub fn restore_msi(
     cap: &Cap<BusDeviceCap, Write>,
     device: &BusDevice,
@@ -723,6 +761,17 @@ pub fn restore_msi(
         return Err(MsiError::CapabilityNotFound);
     }
     let (data_off, mask_off) = msi_offsets(saved.control);
+    // Held to the end, so that no vector's mask changes meanwhile.
+    let maskbits = MASKBITS.lock();
+    let reg = cfg.raw() + cap_off + mask_off;
+    let mut saved = *saved;
+    let live = maskbits
+        .iter()
+        .enumerate()
+        .find(|(vector, m)| m.reg == reg && usize::from(m.first) == *vector);
+    if let (Some(mask), Some((_, live))) = (saved.mask.as_mut(), live) {
+        *mask = live.mask;
+    }
     // SAFETY: as in `read_msi`; the caller owns configuration space.
     unsafe {
         let current = cfg_read16(cfg, cap_off + 2);
@@ -738,7 +787,7 @@ pub fn restore_msi(
         let control = (current & !(1 | 0x7 << 4)) | (saved.control & (1 | 0x7 << 4));
         cfg_write16(cfg, cap_off + 2, control);
     }
-    if read_msi(cfg, cap_off) != *saved {
+    if read_msi(cfg, cap_off) != saved {
         return Err(MsiError::Unsupported);
     }
     Ok(())
@@ -797,3 +846,7 @@ unsafe fn cfg_read32(cfg: PhysAddr, off: u64) -> u32 {
     compiler_fence(Ordering::SeqCst);
     v
 }
+
+#[cfg(feature = "kernel-test")]
+#[path = "msi_tests.rs"]
+mod tests;

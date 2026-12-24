@@ -142,6 +142,13 @@ layout), mask, then Multi-Message Enable and Enable last; it reads the whole
 capability back and fails unless it equals the snapshot. Drivers use it after
 a D3hot->D0 transition that kept the function owner (e.g. rtw89 WoW).
 
+The vectors of a multi-message function share one Mask Bits register. The bus
+layer keeps what each register holds (Linux `msi_desc::pci.msi_mask`) and
+changes it under one lock (`dev->msi_lock`): masking or unmasking a vector
+writes that value and never reads the register back. `restore_msi` writes it
+too, in place of the snapshot's mask, for a function whose vectors
+`activate_msi` set up. The vectors start unmasked.
+
 The bus layer keeps every mapped MSI-X table reachable (Linux
 `dev->msix_base` + the MSI descriptors): the first `MsixTable` access that
 maps the table BAR registers it by bus address; dropping the table forgets
