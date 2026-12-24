@@ -2977,6 +2977,12 @@ root binary run by non-root with file capabilities gets no root sets. A legacy
 `EPERM`, a malformed value with `EINVAL`. A nosuid mount or the
 `no_file_caps` boot parameter disables them; `/sys/kernel/fscaps` reports the
 switch.
+An exec gets no other user's ids and no more capabilities than the caller has
+while another process shares the caller's root, working directory and umask
+(`LSM_UNSAFE_SHARE`), unless the caller holds CAP_SETUID in its own user
+namespace, which keeps it the ids. The caller's threads are no such process.
+Until those are gone or the exec has failed, `clone(CLONE_FS)` by one of them is
+`EAGAIN` (`fs->in_exec`).
 Procfs map descriptors pin their target namespace and opener credentials.
 Map authorization checks the opener's target CAP_SYS_ADMIN; privileged ranges
 require both opener and current writer CAP_SETUID/GID in the parent. The
