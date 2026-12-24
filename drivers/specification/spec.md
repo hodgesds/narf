@@ -846,7 +846,9 @@ wakeup event, which ends a suspend that has begun, in the handler itself
 because the CPU that waits in s2idle runs no task. `cmos_suspend` turns the
 alarm interrupt off if `rtc0/device/power/wakeup` is `disabled`, and
 `cmos_resume` puts back the alarm and its interrupt if the firmware changed
-them. The class core keeps its own REALTIME
+them. The clock is `pm_trace`'s store as well (`power/`): the driver hands it
+the time found at boot and writes its traces, and `cmos_read_time` fails with
+`EIO` while the clock holds one. The class core keeps its own REALTIME
 hrtimer for the same instant, so an alarm is delivered at runtime even
 where `FIXED_RTC` keeps the RTC out of PM1. `name` reads
 `rtc_cmos rtc_cmos` (the platform-device name; NARF has no PNP bus).

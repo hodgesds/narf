@@ -1340,13 +1340,31 @@ offers `none freezer devices platform core`, and takes `processors` with more
 than one CPU online — the abort points of the S3 core; the s2idle core has
 those up to `platform` — waits 5 s at the level, unwinds and reports
 success; `pm_print_times` times device-PM callbacks, `pm_debug_messages`
-gates the PM core's extra console lines).
+gates the PM core's extra console lines), and `pm_trace` / `pm_trace_dev_match`
+(`pm_trace`).
+
+`pm_trace` (off by default; `drivers/base/power/trace.c`) leaves a trace of a
+suspend in the CMOS RTC's date and time, which a hard reset keeps. While it is
+on, each device callback of a suspend or resume writes a user part (0 before it,
+its error after it, modulo 16), a hash of the step (modulo 997) and a hash of
+the device's registered name (modulo 1009), in Linux's encoding; the devices
+then suspend one after the other. Suspend-to-idle adds steps of its own between
+the devices' suspend and resume, which Linux does not have: the platform's
+prepare and restore, the LPS0 entry and exit, the other CPUs, each wakeup check
+and each halt. The next boot prints `Magic number: user:step:device`, a
+`hash matches file:line` with the step's name for the line in `pm_trace.rs`, and
+the devices with the hash, which `pm_trace_dev_match` lists too. It has to start
+within three minutes of the hang. From the first trace to the end of the suspend
+the RTC is no clock: reading it is `EIO`, so no alarm can be set, and the
+persistent clock is absent. The driver of the CMOS RTC provides the clock
+(`pm_trace::init`); without one nothing is traced.
 
 ```rust
 pub fn mem_sleep::current() -> MemSleep;  pub fn mem_sleep::set(MemSleep) -> Result<(), ()>;
 pub fn suspend_stats::pm_report_hw_sleep_time(us: u64);  pub fn suspend_stats::pm_report_max_hw_sleep(us: u64);
 pub async fn pm_sync::pm_sleep_fs_sync() -> Result<(), ()>;  pub fn pm_sync::{sync_on_suspend_enabled, pm_async_enabled};
 pub fn pm_debug::{test_level, set_test_level, suspend_test, print_times, debug_messages};
+pub fn pm_trace::{enabled, rtc_valid}() -> bool;  pub fn pm_trace::init(time: &MagicTime, write: fn(&MagicTime));
 pub fn hibernate::snapshot::{image_size, reserved_size, set_image_size, set_reserved_size, image_target};
 pub fn narf_bus::wakeup_count::{pm_get_wakeup_count, pm_save_wakeup_count, pm_wakeup_pending};
 pub fn narf_bus::wakeup_count::{arm_wait, disarm_wait}(id: u64 /* , &Waker */);

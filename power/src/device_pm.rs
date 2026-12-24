@@ -458,10 +458,11 @@ impl DevicePmEntry {
         if crate::pm_debug::debug_messages() {
             narf_console::write_str(&alloc::format!("PM: {} {} ...\n", phase.label(), self.name));
         }
-        crate::pm_debug::trace_device(&self.name, phase.label());
+        crate::pm_trace::device_begin(&self.name, phase.label());
         let _transition = TransitionTask::enter();
         let start = narf_time::wall::monotonic_ns();
         let result = self.run_inner(phase);
+        crate::pm_trace::device_done(phase.label(), result.map_or_else(|e| e.errno(), |()| 0));
         crate::pm_debug::show_device_time(
             &self.name,
             phase.label(),
@@ -1001,8 +1002,13 @@ fn complete_prepared(snap: &[DevicePmEntry]) {
     }
 }
 
+/// `is_async`: the trace knows one device at a time.
+fn async_allowed() -> bool {
+    crate::pm_sync::pm_async_enabled() != 0 && !crate::pm_trace::enabled()
+}
+
 fn suspend_transition(t: Transition) -> FanoutReport {
-    if crate::pm_sync::pm_async_enabled() != 0 {
+    if async_allowed() {
         if let Some(report) = dpm_async::suspend_transition(t) {
             return report;
         }
@@ -1091,7 +1097,7 @@ fn suspend_transition(t: Transition) -> FanoutReport {
 }
 
 fn resume_transition(t: Transition) -> FanoutReport {
-    if crate::pm_sync::pm_async_enabled() != 0 {
+    if async_allowed() {
         if let Some(report) = dpm_async::resume_transition(t) {
             return report;
         }

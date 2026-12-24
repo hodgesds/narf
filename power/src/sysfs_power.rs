@@ -18,7 +18,7 @@
 //! | `suspend_stats/*` (ro) | [`crate::suspend_stats`] |
 //! | `pm_test` (rw) | [`crate::pm_debug`]: suspend test level |
 //! | `pm_print_times`, `pm_debug_messages` (rw) | [`crate::pm_debug`] |
-//! | `pm_trace`, `pm_trace_dev_match` (rw) | [`crate::pm_debug`] |
+//! | `pm_trace` (rw), `pm_trace_dev_match` (ro) | [`crate::pm_trace`] |
 //! | `autosleep` (rw) | [`crate::autosleep`]: opportunistic suspend state |
 //! | `wake_lock`, `wake_unlock` (rw) | [`crate::autosleep`] wake-lock registry |
 //!
@@ -91,12 +91,7 @@ pub fn populate(power: &Arc<Kobject>) {
         pm_debug_messages_store,
     );
     kobject_add_writable_attr(power, "pm_trace", pm_trace_show, pm_trace_store);
-    kobject_add_writable_attr(
-        power,
-        "pm_trace_dev_match",
-        pm_trace_dev_match_show,
-        pm_trace_dev_match_store,
-    );
+    kobject_add_attr(power, "pm_trace_dev_match", crate::pm_trace::dev_match);
     kobject_add_writable_attr(power, "autosleep", autosleep_show, autosleep_store);
     kobject_add_writable_attr(power, "wake_lock", wake_lock_show, wake_lock_store);
     kobject_add_writable_attr(power, "wake_unlock", wake_lock_show, wake_unlock_store);
@@ -630,23 +625,12 @@ fn pm_debug_messages_store(data: &[u8]) -> Result<(), FsError> {
 
 /// `kernel/power/main.c::pm_trace_show`.
 fn pm_trace_show() -> String {
-    format!("{}\n", u8::from(crate::pm_debug::trace()))
+    format!("{}\n", u8::from(crate::pm_trace::enabled()))
 }
 
-/// `kernel/power/main.c::pm_trace_store` (0/1 switch).
+/// `kernel/power/main.c::pm_trace_store`: any number, and all but 0 turn it on.
 fn pm_trace_store(data: &[u8]) -> Result<(), FsError> {
-    crate::pm_debug::set_trace(parse_switch(data)? == 1);
-    Ok(())
-}
-
-/// `kernel/power/main.c::pm_trace_dev_match_show`.
-fn pm_trace_dev_match_show() -> String {
-    format!("{}\n", u8::from(crate::pm_debug::trace_dev_match()))
-}
-
-/// `kernel/power/main.c::pm_trace_dev_match_store` (0/1 switch).
-fn pm_trace_dev_match_store(data: &[u8]) -> Result<(), FsError> {
-    crate::pm_debug::set_trace_dev_match(parse_switch(data)? == 1);
+    crate::pm_trace::set_enabled(narf_filesystem::sysfs::param_set_int(data)? != 0);
     Ok(())
 }
 

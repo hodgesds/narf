@@ -599,12 +599,7 @@ fn smoke_sysfs_power_pm_debug_knobs() -> TestResult {
                 return Err("an unoffered pm_test level must be EINVAL");
             }
         }
-        for file in [
-            "pm_print_times",
-            "pm_debug_messages",
-            "pm_trace",
-            "pm_trace_dev_match",
-        ] {
+        for file in ["pm_print_times", "pm_debug_messages"] {
             if power.attr_show(file).as_deref() != Some("0\n")
                 || power.attr_store(file, b"1\n") != Some(Ok(()))
                 || power.attr_show(file).as_deref() != Some("1\n")
@@ -613,16 +608,27 @@ fn smoke_sysfs_power_pm_debug_knobs() -> TestResult {
                 return Err("pm debug switches must be 0/1");
             }
         }
-        if !crate::pm_debug::print_times()
-            || !crate::pm_debug::debug_messages()
-            || !crate::pm_debug::trace()
-            || !crate::pm_debug::trace_dev_match()
-        {
+        if !crate::pm_debug::print_times() || !crate::pm_debug::debug_messages() {
             return Err("the writes must reach the switches");
+        }
+        if power.attr_show("pm_trace").as_deref() != Some("0\n")
+            || power.attr_store("pm_trace", b"5\n") != Some(Ok(()))
+            || power.attr_show("pm_trace").as_deref() != Some("1\n")
+            || !crate::pm_trace::enabled()
+            || power.attr_store("pm_trace", b"on") != Some(Err(FsError::InvalidData))
+        {
+            return Err("pm_trace must take a number");
+        }
+        if power
+            .attr_store("pm_trace_dev_match", b"1")
+            .is_some_and(|r| r.is_ok())
+        {
+            return Err("pm_trace_dev_match must be read-only");
         }
         Ok(())
     })();
     crate::pm_debug::__reset_for_test();
+    crate::pm_trace::__reset_for_test();
     match r {
         Ok(()) => TestResult::Pass,
         Err(e) => TestResult::Fail(e),

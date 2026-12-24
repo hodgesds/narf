@@ -417,6 +417,9 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
 /// [`claim_suspend_transition`]: the s2idle path walks the identical
 /// phase progression and must publish to the same observable.
 pub(crate) fn set_phase(phase: SuspendPhase) {
+    if phase == SuspendPhase::Idle {
+        crate::pm_trace::post_suspend();
+    }
     PHASE.store(phase as u8, Ordering::Release);
 }
 

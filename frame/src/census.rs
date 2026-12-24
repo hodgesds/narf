@@ -568,7 +568,8 @@ pub fn capture() {
 // DELTA (2026-12-22, pvpanic): Subsys gains `pvpanic` (after `tpm`),
 // Device gains `pvpanic-acpi` (before `intel-pmc-core`).
 // DELTA (2026-12-24, sleep states): PostCore gains `sleep-state-gates`
-// (after `cpu-idle`).
+// (after `cpu-idle`), Late gains `pm-trace` (after
+// `suspend-stats-debugfs`).
 //
 // The recording is reality, not an ideal: `itco_wdt`,
 // `usb-r8152`, `usb-ax88179` and `usb-lan95xx` each register twice at
@@ -952,6 +953,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "bluetooth-sysfs",
         "bluetooth-mgmt",
         "suspend-stats-debugfs",
+        "pm-trace",
         "hibernate-resume",
         "hibernate-e2e",
         "power-monitor",

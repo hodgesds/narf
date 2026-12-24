@@ -66,6 +66,7 @@ pub mod pci_wake;
 pub mod pcie_aspm_param;
 pub mod pm_debug;
 pub mod pm_sync;
+pub mod pm_trace;
 pub mod power_supply_ext;
 pub mod psci;
 #[cfg(target_arch = "aarch64")]
@@ -260,6 +261,11 @@ pub fn register_initcalls() {
     // `pm_debugfs_init`: /sys/kernel/debug/suspend_stats.
     narf_init::register(Stage::Late, "suspend-stats-debugfs", || {
         suspend_stats::debugfs::register();
+        InitResult::Ok
+    });
+    // `late_resume_init`, once the drivers have registered their devices.
+    narf_init::register(Stage::Late, "pm-trace", || {
+        pm_trace::report();
         InitResult::Ok
     });
     narf_init::register(Stage::PostCore, "cpu-idle", || {

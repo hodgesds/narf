@@ -234,6 +234,7 @@ fn active_ops() -> Option<S2idleOps> {
 /// `platform_suspend_prepare_late` and `suspend_device_irqs` for the armed
 /// lines; the park masks the others.
 fn platform_prepare() {
+    crate::pm_trace::s2idle("s2idle platform prepare");
     if let Some(ops) = active_ops() {
         (ops.prepare)();
     }
@@ -242,6 +243,7 @@ fn platform_prepare() {
 
 /// `resume_device_irqs` and `platform_resume_early`.
 fn platform_restore() {
+    crate::pm_trace::s2idle("s2idle platform restore");
     narf_interrupts::wake::set_suspend_window(false);
     if let Some(ops) = active_ops() {
         (ops.restore)();
@@ -606,20 +608,26 @@ fn s2idle_devices(max_halts: Option<u64>) -> (Result<(), SuspendError>, ParkExit
 fn s2idle_platform(max_halts: Option<u64>) -> (Result<(), SuspendError>, ParkExit) {
     // `acpi_s2idle_prepare_late_lps0`: screen off, LPS0 entry, then the
     // registered handlers' prepare (the AMD PMC's S0i3 OS hint).
+    crate::pm_trace::s2idle("s2idle LPS0 entry");
     crate::lps0::prepare_late();
     // Suspend-to-idle has no syscore phase: the CPU, its interrupts and its
     // clock stay.
     let result = if crate::pm_debug::suspend_test(crate::pm_debug::PmTestLevel::Platform) {
         (Ok(()), ParkExit::NotParked)
-    } else if crate::nonboot_cpu::disable_nonboot_cpus().is_err() {
-        (Err(SuspendError::Aborted), ParkExit::NotParked)
     } else {
-        let result = s2idle_park(max_halts);
-        crate::nonboot_cpu::enable_nonboot_cpus();
-        result
+        crate::pm_trace::s2idle("s2idle CPUs off");
+        if crate::nonboot_cpu::disable_nonboot_cpus().is_err() {
+            (Err(SuspendError::Aborted), ParkExit::NotParked)
+        } else {
+            let result = s2idle_park(max_halts);
+            crate::pm_trace::s2idle("s2idle CPUs on");
+            crate::nonboot_cpu::enable_nonboot_cpus();
+            result
+        }
     };
     // `acpi_s2idle_restore_early_lps0`: the handlers' restore, LPS0 exit
     // and screen on, before any device resumes.
+    crate::pm_trace::s2idle("s2idle LPS0 exit");
     crate::lps0::restore_early();
     result
 }
@@ -674,6 +682,7 @@ fn s2idle_loop(max_halts: Option<u64>) -> ParkExit {
     loop {
         // Wakeups during the noirq suspend of devices may be spurious, so the
         // platform is asked before the first halt too.
+        crate::pm_trace::s2idle("s2idle wakeup check");
         let platform_wakes = match active_ops() {
             Some(ops) => (ops.wake)(),
             None => narf_bus::wakeup_count::pm_wakeup_pending(),
@@ -687,6 +696,7 @@ fn s2idle_loop(max_halts: Option<u64>) -> ParkExit {
         }
         crate::lps0::check();
         invoke_park_step_hook();
+        crate::pm_trace::s2idle("s2idle halt");
         s2idle_enter(max_halts.is_none());
         halts += 1;
     }

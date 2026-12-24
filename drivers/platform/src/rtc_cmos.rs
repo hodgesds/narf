@@ -31,7 +31,7 @@
 
 use alloc::sync::Arc;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use narf_arch::x86_64::rtc as cmos;
 use narf_bus::wakeup::{self, WakeupDevice};
@@ -43,6 +43,7 @@ use narf_filesystem::rtc_class::{
 };
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_power::device_pm::{self, DevicePmError, DevicePmOps};
+use narf_power::pm_trace::{self, MagicTime};
 
 const EIO: i32 = 5;
 const ETIMEDOUT: i32 = 110;
@@ -117,8 +118,12 @@ impl CmosRtc {
         }
     }
 
-    /// `cmos_read_time` in seconds of the CMOS calendar.
+    /// `cmos_read_time` in seconds of the CMOS calendar. EIO while the clock
+    /// holds a trace of a suspend (`pm_trace_rtc_valid`).
     fn read_time(&self) -> Result<i64, i32> {
+        if !pm_trace::rtc_valid() {
+            return Err(EIO);
+        }
         let _g = CMOS_LOCK.lock();
         // SAFETY: CMOS_LOCK serialises the index/data ports.
         unsafe { cmos::read_now_fadt(self.century) }
@@ -402,6 +407,44 @@ pub fn rtc_handler() {
     }
 }
 
+/// The CMOS index of the century byte, for [`write_trace`].
+static CENTURY: AtomicU8 = AtomicU8::new(0);
+
+/// `mc146818_set_time` for `pm_trace`, also in the middle of a suspend.
+fn write_trace(at: &MagicTime) {
+    let time = cmos::RtcTime {
+        year: at.year,
+        month: at.month,
+        day: at.day,
+        hour: at.hour,
+        minute: at.minute,
+        second: 0,
+    };
+    let _g = CMOS_LOCK.lock();
+    // SAFETY: CMOS_LOCK serialises the index/data ports.
+    let _ = unsafe { cmos::set_fadt(&time, CENTURY.load(Ordering::Acquire)) };
+}
+
+/// Hand `pm_trace` the clock, and what it holds from before the boot.
+fn init_trace(century: u8) {
+    CENTURY.store(century, Ordering::Release);
+    let time = {
+        let _g = CMOS_LOCK.lock();
+        // SAFETY: CMOS_LOCK serialises the index/data ports.
+        unsafe { cmos::read_now_fadt(century) }
+    };
+    if let Ok(time) = time {
+        let time = MagicTime {
+            year: time.year,
+            month: time.month,
+            day: time.day,
+            hour: time.hour,
+            minute: time.minute,
+        };
+        pm_trace::init(&time, write_trace);
+    }
+}
+
 /// Probe: an FADT that does not say "no CMOS RTC", and a clock that
 /// answers. Turns off whatever interrupts firmware left on, takes the RTC
 /// event, makes the device one that wakes the system and registers the alarm
@@ -420,6 +463,7 @@ pub fn init() -> bool {
     if rtc.read_time().is_err() {
         return false;
     }
+    init_trace(fadt.century);
     {
         let _g = CMOS_LOCK.lock();
         // SAFETY: CMOS_LOCK serialises the index/data ports.
