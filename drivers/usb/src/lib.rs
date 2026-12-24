@@ -845,7 +845,7 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
             // cycle. Snapshot the (route, tier, root_port, hub_slot,
             // num_ports) tuples up front so the registry lock isn't
             // held across the per-port enumeration attempts.
-            let walks: alloc::vec::Vec<(u32, u32, u8, u8, u8, u64)> = {
+            let walks: alloc::vec::Vec<(xhci::Route, u32, u8, u8, u8, u64)> = {
                 let g = hubs.lock();
                 g.iter()
                     .map(|h| {

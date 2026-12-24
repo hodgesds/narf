@@ -348,6 +348,8 @@ pub enum HubError {
     Xhci(xhci::XhciError),
     BadDescriptor,
     PortResetTimeout,
+    /// The hub sits at `MAX_TOPO_LEVEL` (Linux `hub_probe`: -E2BIG).
+    TooDeep,
 }
 
 impl From<xhci::XhciError> for HubError {
@@ -576,8 +578,11 @@ impl UsbHub {
         device_protocol: u8,
         speed: PortSpeed,
         config: &[u8],
-        route: u32,
+        route: xhci::Route,
     ) -> Result<Self, HubError> {
+        if crate::attach::route_level(route) >= crate::attach::MAX_TOPO_LEVEL {
+            return Err(HubError::TooDeep);
+        }
         let (mut interface_alt, mut interface_protocol) =
             hub_interface_mode(config, iface_num, device_protocol, speed)?;
         if interface_alt != 0
@@ -627,9 +632,6 @@ impl UsbHub {
         if superspeed {
             // The external hub directly on the root port uses route nibble zero.
             let depth = crate::attach::route_tier(route);
-            if depth >= 5 {
-                return Err(HubError::BadDescriptor);
-            }
             transport
                 .write(
                     slot_id,
@@ -839,7 +841,7 @@ impl UsbHub {
     /// high-speed and faster children use only the route string.
     pub(crate) fn child_topology(
         &self,
-        parent_route: u32,
+        parent_route: xhci::Route,
         parent_tier: u32,
         hub_port: u8,
         child_speed: PortSpeed,

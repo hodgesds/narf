@@ -256,6 +256,9 @@ also consult upstream Linux GPL sources.
   the driver requests the 12-byte `0x2a` descriptor and sends `SET_HUB_DEPTH`
   before port power. The xHCI route supplies the depth, zero for an external
   hub connected directly to a root port. A failed depth request aborts attach.
+  A hub at level 6 (Linux `MAX_TOPO_LEVEL`, five hubs above it) is refused at
+  every speed and on every host controller, before it is asked anything
+  (`HubError::TooDeep`); it stays configured without a driver.
   `port_speed` uses USB 2 low/high flags only on USB 2 hubs. Children of
   SuperSpeed hubs use SuperSpeed. On SuperSpeedPlus hubs the driver reads
   extended port status and matches its RX speed ID and lane count against the
@@ -430,6 +433,12 @@ also consult upstream Linux GPL sources.
 - `Xhci::address_device_with(..., Topology)` retains the topology for later
   Evaluate Context operations; marking a downstream device as a hub must not
   erase its route string or parent-TT fields.
+- `xhci::Route` (`Topology::route_string`, `HubBinding`, `UsbDev`, `Placement`)
+  is the xHCI route string in bits 0 to 19, where a hub port from 15 up reads 15
+  (xHCI 4.5.2), and above it what each port number has past 15. Only the low
+  part goes to the controller. Lookups, `devpath` and authorization use the
+  whole, so two ports of a hub never share a route. `xhci::route_port` reads the
+  port at one tier.
 - `EndpointConfig` retains raw USB `wMaxPacketSize` and `bInterval` values.
   `Xhci::configure_endpoints` translates USB 2.0 periodic endpoints into xHCI
   Max Packet, Max Burst, Interval, CErr, and Max ESIT Payload fields using the
