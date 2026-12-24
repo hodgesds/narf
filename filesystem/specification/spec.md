@@ -1777,9 +1777,12 @@ system-wide by `tty_id()` / `as_pty_master_id()` (`pty_by_id`, `pty_index`),
 since indices repeat across instances. Boot mounts one instance at
 `/dev/pts` with systemd's `mode=620,gid=5` (`boot_devpts`).
 A pty holds at most `PTY_INPUT_MAX` bytes of input for its slave (n_tty's
-buffer plus Linux's 8192-byte flip-buffer limit): a master write returns the
-count it had room for, then `FsError::WouldBlock` until the slave reads
-(`POLL_OUT` returns with 256 bytes of room), or `EIO` when no slave is open.
+buffer plus Linux's 8192-byte flip-buffer limit), whether a slave is open or
+not: `FileOps::write` on the master returns the count it had room for, then
+`FsError::WouldBlock` until a slave reads (`POLL_OUT` returns with 256 bytes of
+room). `FileOps::tty_write_lock` is `Some` for both ends of a pty and tells
+`write(2)`/`writev(2)` to go on, waiting for room, until all of the buffer is
+written, and to hold the end's `WriteLock` for that long. Wrappers forward it.
 `DirOps::entry_ino(name)` is the inode number readdir reports for an entry
 (`d_ino`), equal to that entry's `st_ino`; it must not open the entry, and
 the default `None` leaves the readdir handler's placeholder. A devpts root
@@ -1813,7 +1816,21 @@ A completed switch also notifies the installed VT-switch repaint hook
 state lock is released, so the framebuffer console redraws its character
 grid over the previous scanout owner's pixels; with no hook installed the
 notification is a no-op.
-Rejection leaves the old VT active. A dead controller reverts to VT_AUTO.
+Rejection leaves the old VT active. A dead controller reverts to VT_AUTO, and
+its VT to `KD_TEXT` and the default keyboard mode. A VT_AUTO VT in `KD_GRAPHICS`
+is not left: `VT_ACTIVATE` is 0 and changes nothing. An open file of a console
+tty holds a `console_tty::OpenTty`, by which `VT_OPENQRY` finds the lowest VT
+that nobody has open and `VT_GETSTATE` the VTs in use.
+Each VT is a tty of its own (`console_tty::vt_port(n)`, id `tty_id_vt(n)`,
+device 4:n): termios, window size, line discipline, foreground group, and
+through its id the session. Queued key events go to the VT in the foreground
+before a VT tty is read or polled, and before the foreground VT or its keyboard
+mode changes; in mode `K_OFF` they are dropped. `/dev/tty0`, and
+`/dev/console` when that is `tty0`, name the foreground VT when they are opened,
+and the open file stays with that VT (`FileOps::open_instance`);
+`console_tty::boot_console()` is the tty of init's fds 0, 1 and 2, VT 1 for
+`tty0`. The VT and KD ioctls act on the VT of the open file; `KDSETMODE` sets
+its mode (`vt::kd_mode`), and `EINVAL` is anything but the four `KD_*` values.
 `VT_WAITACTIVE` through `FileOps::ioctl_user` sleeps on a registered wake and
 unregisters on cancellation; the direct synchronous ioctl returns WouldBlock
 until the target is active. `/dev/tty` forwards this async ioctl contract.
@@ -1839,15 +1856,15 @@ process/PTY transaction and publishes session plus foreground group together;
 record to the Linux-compat syscall policy. A console tty implements
 `tty_acquire_controlling` and `tty_fg_pgrp` over its port; which session holds
 it lives with the syscall layer's tables, reached through the hooks of
-`console_tty::install_ctty_hooks` (acquire, is-it-the-caller's, detach, session
-id). Other objects retain the default `None`/`false` behavior. The VT ioctls
-that change something (`VT_ACTIVATE`, `VT_WAITACTIVE`, `VT_SETMODE`,
-`VT_RELDISP`, `KDSETMODE`, `KDSKBMODE`, `KDSKBDIACR`, `KDSKBDIACRUC`,
-`KDSIGACCEPT` and every `KDFONTOP` but the get) need `console_tty::vt_perm`: the
-terminal is the caller's controlling one, or `CAP_SYS_TTY_CONFIG`, else `EPERM`.
-`KDSIGACCEPT` needs `CAP_KILL` as well, and `KDSKBENT` and `KDSKBSENT`, whose
-tables every VT shares, need `CAP_SYS_TTY_CONFIG` itself. `KDSKBMETA` needs
-neither.
+`console_tty::install_ctty_hooks` (acquire with the ioctl's argument,
+is-it-the-caller's, detach, session id). Other objects retain the default
+`None`/`false` behavior. The VT ioctls that change something (`VT_ACTIVATE`,
+`VT_WAITACTIVE`, `VT_SETMODE`, `VT_RELDISP`, `KDSETMODE`, `KDSKBMODE`,
+`KDSKBDIACR`, `KDSKBDIACRUC`, `KDSIGACCEPT` and every `KDFONTOP` but the get)
+need `console_tty::vt_perm`: the terminal is the caller's controlling one, or
+`CAP_SYS_TTY_CONFIG`, else `EPERM`. `KDSIGACCEPT` needs `CAP_KILL` as well, and
+`KDSKBENT` and `KDSKBSENT`, whose tables every VT shares, need
+`CAP_SYS_TTY_CONFIG` itself. `KDSKBMETA` needs neither.
 
 With `linux-compat`, `MqueueFs::new(ipc_namespace_id)` exposes the same live
 queue objects used by `mq_open`/`mq_unlink`/send/receive/notify/getsetattr.

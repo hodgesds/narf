@@ -1045,11 +1045,12 @@ of its processes is stopped gets `SIGHUP` and `SIGCONT`
 A console tty follows the same rules for the same ioctls. A session has it
 through its leader, and loses it when the leader gives it up or exits; a
 process that never had a terminal recorded keeps the boot console until a
-session acquires it. All `/dev/ttyN` are one terminal, so `CAP_SYS_ADMIN`
-acquires a console tty that another session holds (or through an unreadable
-fd) whatever the argument, and leaves it to both. Opening a tty other than
-`/dev/console`, `/dev/tty0` and a pty master for reading without `O_NOCTTY`,
-by path or with `TIOCGPTPEER`, acquires it for a session leader that has no
+session acquires it. Each `/dev/tty<n>` is a terminal of its own, recorded
+under `narf_filesystem::tty_id_vt(n)`. `CAP_SYS_ADMIN` acquires a console tty
+through an unreadable fd, and with a `TIOCSCTTY` argument of 1 one that another
+session holds, whose processes then have no terminal. Opening a tty other than
+`/dev/console`, `/dev/tty0` and a pty master for reading without `O_NOCTTY`, by
+path or with `TIOCGPTPEER`, acquires it for a session leader that has no
 terminal, if no session holds it. A read from the background is checked with
 the same test of ownership, and `TIOCNOTTY` on a console tty that is not the
 caller's terminal is `ENOTTY`. When a session leader exits, the foreground
@@ -1085,6 +1086,14 @@ them in the same order and then wants an allocated key or -1 (`EINVAL`). A load
 or store that the thread's PKRU forbids is SIGSEGV with `SEGV_PKUERR` and
 `si_pkey`, and `EFAULT` where a system call does it. `mmap(PROT_NONE)` makes a
 mapping that nothing can access.
+
+A blocking `write(2)` or `writev(2)` to either end of a pty waits until all of
+it is written; `O_NONBLOCK`, a signal, a hangup or a fault ends it with the
+count so far, or, when that is 0, with `EAGAIN`, the restart of an interrupted
+call, `EIO` or `EFAULT`. One such call at a time writes to an end. A write to
+any tty with `TOSTOP` set asks first whether the caller's group may change it
+(`tty_check_change`), a pty for each 2048 bytes, the part that is copied in and
+written at once.
 
 `msync(2)` validates its complete rounded VMA coverage without allocating a
 residency bitmap or consulting page tables. It rejects unknown flags and the

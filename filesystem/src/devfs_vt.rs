@@ -235,16 +235,16 @@ pub(crate) fn vt_keyboard_ioctl(
             crate::vt::set_accents(table);
             Ok(0)
         }
-        KDFONTOP => font_op(port, arg),
+        KDFONTOP => font_op(port, vt, arg),
         _ => Err(FsError::Unsupported),
     }
 }
 
 /// `KDFONTOP` -> `con_font_op` for a console driver that has no font
-/// operations (`vc_sw->con_font_get/set/default == NULL`), the VT always in
-/// `KD_TEXT`. `struct console_font_op { u32 op, flags, width, height,
-/// charcount; u8 *data; }` — 32 bytes on LP64, `data` at offset 24.
-fn font_op(port: &TtyPort, arg: usize) -> Result<u64, FsError> {
+/// operations (`vc_sw->con_font_get/set/default == NULL`). `struct
+/// console_font_op { u32 op, flags, width, height, charcount; u8 *data; }` —
+/// 32 bytes on LP64, `data` at offset 24.
+fn font_op(port: &TtyPort, vt: u32, arg: usize) -> Result<u64, FsError> {
     let mut raw = [0u8; 32];
     // SAFETY: `arg` is the caller's `struct console_font_op *`.
     unsafe { copy_in(arg, &mut raw)? };
@@ -255,6 +255,15 @@ fn font_op(port: &TtyPort, arg: usize) -> Result<u64, FsError> {
     if op != KD_FONT_OP_GET && !vt_perm(port) {
         return Err(FsError::OperationNotPermitted);
     }
+    // `if (vc->vc_mode != KD_TEXT) return -EINVAL;` comes before the missing
+    // driver operation.
+    let no_font_ops = || {
+        Err(if crate::vt::kd_mode(vt) == crate::vt::KD_TEXT {
+            FsError::NotImplemented
+        } else {
+            FsError::InvalidData
+        })
+    };
     match op {
         KD_FONT_OP_SET | KD_FONT_OP_SET_TALL => {
             // `con_font_set`'s argument checks come first.
@@ -273,7 +282,7 @@ fn font_op(port: &TtyPort, arg: usize) -> Result<u64, FsError> {
             {
                 return Err(FsError::InvalidData);
             }
-            Err(FsError::NotImplemented)
+            no_font_ops()
         }
         KD_FONT_OP_GET | KD_FONT_OP_GET_TALL => {
             // `if (vpitch > max_font_height) return -EINVAL;`
@@ -285,9 +294,9 @@ fn font_op(port: &TtyPort, arg: usize) -> Result<u64, FsError> {
             if vpitch > MAX_FONT_HEIGHT {
                 return Err(FsError::InvalidData);
             }
-            Err(FsError::NotImplemented)
+            no_font_ops()
         }
-        KD_FONT_OP_SET_DEFAULT => Err(FsError::NotImplemented),
+        KD_FONT_OP_SET_DEFAULT => no_font_ops(),
         // "was buggy and never really used"
         KD_FONT_OP_COPY => Err(FsError::InvalidData),
         _ => Err(FsError::NotImplemented),
