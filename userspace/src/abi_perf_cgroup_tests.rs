@@ -225,7 +225,8 @@ fn smoke_perf_cgroup_event_counts_members() -> TestResult {
 kernel_test_in!("syscall_abi/perf", smoke_perf_cgroup_event_counts_members);
 
 /// A cgroup `cpu-clock` counts the time its tasks run on its CPU: nothing
-/// while the enabling task is outside the cgroup, and time once it is in.
+/// while the enabling task is outside the cgroup, and time once it is in. A
+/// reset that a switch-out overlaps leaves it at 0.
 fn smoke_perf_cgroup_event_clock_follows_members() -> TestResult {
     with_cgroups(|cg| {
         let cpu = narf_lib::percpu::current_cpu() as i64;
@@ -283,6 +284,34 @@ fn smoke_perf_cgroup_event_clock_follows_members() -> TestResult {
             }
             if count > running {
                 return Err("a cgroup clock counted more than its running time");
+            }
+
+            // A switch-out reads the clock, a reset comes in, and only then
+            // does the context leave: the running time ends before the reset.
+            let switched_at = narf_time::local_clock();
+            spin();
+            if call(
+                Syscall::Ioctl.raw(),
+                a2(inside as u64, PERF_EVENT_IOC_RESET, 0),
+            ) != Some(0)
+            {
+                return Err("PERF_EVENT_IOC_RESET failed");
+            }
+            if !crate::perf_event::cgroup_ctx_out_at_for_test(inside as u32, switched_at) {
+                return Err("no task context held the cgroup clock");
+            }
+            if read3(inside)?[0] != 0 {
+                return Err("a cgroup clock wrapped below its reset");
+            }
+            if call(
+                Syscall::Ioctl.raw(),
+                a2(inside as u64, PERF_EVENT_IOC_DISABLE, 0),
+            ) != Some(0)
+            {
+                return Err("PERF_EVENT_IOC_DISABLE failed");
+            }
+            if read3(inside)?[0] != 0 {
+                return Err("disabling a cgroup clock folded a wrapped count");
             }
             Ok(())
         })();
