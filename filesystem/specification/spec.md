@@ -2027,9 +2027,10 @@ tmpfs/shmem pages, charged to the memory cgroup of the task that allocates
 them. Kernel memory — the heap, page tables, driver and filesystem buffers —
 is charged to no cgroup when it is allocated, so no kernel allocation can be
 refused by a cgroup limit. The owner of an object that a task has the kernel
-make may charge it (`narf_memory::KernelCharge`, today a perf event); that is
-`kernel` in `memory.stat`. Every memory cgroup has a `MemcgId` (Linux `mem_cgroup_id`,
-1..=65535); the allocator records it on each charged frame, and the frame's
+make may charge it (`narf_memory::KernelCharge`: perf events, BPF maps and
+programs, a running netlink dump, the UMEM of an XDP socket); that is `kernel`
+in `memory.stat`. Every memory cgroup has a `MemcgId` (Linux
+`mem_cgroup_id`, 1..=65535); the allocator records it on each charged frame, and the frame's
 final free uncharges that cgroup and its ancestors, never whichever task is
 running at the time. `memory.current` therefore equals the user memory and the
 charged objects that a cgroup's tasks allocated and still hold. A cgroup removed (rmdir, or `memory`

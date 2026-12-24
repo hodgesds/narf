@@ -788,6 +788,13 @@ uninitialised) into room reserved behind each message
 `narf_net::skmsg::PsockProg`; `BpfProg::run_hook` is the run path, and
 raw-context execution and `BPF_PROG_TEST_RUN` refuse both program types.
 
+### 3.22 Memory cgroup charge
+
+A map (its footprint) and a program (its object and instructions, in whole
+pages) are charged to the memory cgroup of the task that makes them until they
+go, whichever task drops them. Past `memory.max` the call is `ENOMEM`
+(`MapError::NoMemory`, `LoadError::NoMemory`), before a program is verified.
+
 ## 4. Invariants
 
 Numbered for cross-reference from PR safety arguments. **This subsystem touches
