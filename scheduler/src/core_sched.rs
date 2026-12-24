@@ -421,8 +421,14 @@ impl Core {
         wake
     }
 
-    /// Which tasks fit the seat `at` (Linux `sched_core_cookie_match`): any
-    /// while the siblings are idle, else those of the core's cookie.
+    /// Whether a task of `cookie` may join what the core does (Linux
+    /// `sched_core_cookie_match`).
+    fn fits(&self, cookie: u64) -> bool {
+        self.cookie == cookie || self.seats.iter().all(|seat| seat.state == State::Idle)
+    }
+
+    /// Which tasks the seat `at`, whose CPU is free, may run: any while the
+    /// siblings are idle, else those of the core's cookie.
     fn accepts(&self, at: usize) -> Accepts {
         let idle = self
             .seats
@@ -972,8 +978,18 @@ pub(crate) fn switched_to(cpu: usize, cell: &crate::WakeCell) {
     }
 }
 
-/// What `cpu` could run now without an eviction (Linux
-/// `sched_core_cookie_match`), for a thief or a waker.
+/// Linux `sched_core_cookie_match`, for the placement of a new task on a CPU
+/// that may be busy: the core of `cpu` is idle, or runs `cookie`.
+#[inline]
+pub(crate) fn fits(cpu: usize, cookie: u64) -> bool {
+    !enabled()
+        || table()
+            .and_then(|table| table.with_core(cpu, |core, _| core.fits(cookie)))
+            .unwrap_or(true)
+}
+
+/// What `cpu`, which is free, could run now without an eviction, for a thief or
+/// a waker.
 #[inline]
 pub(crate) fn accepts(cpu: usize) -> Accepts {
     if !enabled() {
@@ -1100,7 +1116,10 @@ mod tests {
             if !first.run || !second.run || first.evict | second.evict != 0 {
                 return TestResult::Fail("two tasks of one cookie did not run together");
             }
-            if core.accepts(0) != Accepts::Cookie(cookie) {
+            if core.accepts(0) != Accepts::Cookie(cookie)
+                || !core.fits(cookie)
+                || core.fits(cookie + 1)
+            {
                 return TestResult::Fail("the core does not say what it runs");
             }
         }

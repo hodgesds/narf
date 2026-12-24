@@ -1651,15 +1651,16 @@ them, as Linux's kernel threads are.
   (`MIN_NR_TASKS_DURING_FORCEIDLE`), and every 100 ms. It needs no tick of the
   sibling, so a sibling without a tick starves nobody.
 - **Balancing** (`sched_core_cookie_match`): a CPU steals, and an idle CPU is
-  woken for, only a task that its core lets it run. A forced idle CPU is not an
+  woken for, only a task that its core lets it run. Fork and exec placement
+  skips groups and CPUs that the task does not fit (`sched_group_cookie_match`,
+  `fork_balance::Request::fits`). A forced idle CPU is not an
   idle one to placement, its only task may be stolen, and it asks an idle CPU
   that fits to come for it.
 - **Forced idle time** is charged to the tasks that ran meanwhile
   (`__sched_core_account_forceidle`), read through `cgroup_forced_idle_for`.
 
-SMT siblings are known on x86_64. Fork and exec placement does not look at
-cookies (Linux `sched_group_cookie_match`): the pull above moves a task that was
-placed badly.
+SMT siblings are known on x86_64, so elsewhere no core has two threads. A CPU
+that starts later joins its core with `topology::register_current_cpu`.
 
 ### 3.4 Resource accounting (CPU share)
 
@@ -2208,7 +2209,8 @@ contract.
   Every start of a task asks the core: both executor rounds under the core's
   lock, and a direct handoff by going only to a task of the cookie that the CPU
   holds. A CPU marked `must_leave` does not enter user mode: `finish_user_return`,
-  the first entry of a task and the entry after an exec look at the mark with
+  the first entry of a task and the entry after an exec
+  (`stackful::settle_core_before_user_entry`) look at the mark with
   interrupts masked, and the eviction sends its interrupt after setting it. The
   mark is cleared only by the CPU's own next pick. A cookie that changes evicts
   the task if it runs. Kernel code is not covered, as in Linux: a system call of

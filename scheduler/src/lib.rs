@@ -5684,6 +5684,12 @@ fn select_balanced_cpu(
     };
     let here = narf_lib::percpu::current_cpu();
     let now = narf_time::now_cycles();
+    // The task that execs, or the parent, whose cookie the child has.
+    let cookie = if core_sched::enabled() {
+        core_sched_cookie(current_task_id())
+    } else {
+        0
+    };
     let cpu = fork_balance::find_dst_cpu(&fork_balance::Request {
         topology: topology::current(),
         domain: isolation::balanced(schedulable_cpu_bits(CpuSet::ALL)),
@@ -5693,6 +5699,7 @@ fn select_balanced_cpu(
         // A child has its parent's policy.
         idle_policy: current_is_sched_idle(here),
         numa_preferred,
+        fits: &|cpu| core_sched::fits(cpu, cookie),
         run_queue: &|cpu| balance_run_queue(cpu, here, exec, now),
     });
     if eligible.contains(cpu) {
