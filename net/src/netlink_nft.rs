@@ -1032,6 +1032,9 @@ pub(crate) struct Transaction {
     /// Rules made by the batch by their `NFTA_RULE_ID`: handles of table and
     /// rule.
     rules: SetIds,
+    /// By the handles of table and set, the element that began a range and was
+    /// given again (`start_rbe_cookie`).
+    starts: BTreeMap<(u64, u64), Option<ElemKey>>,
     /// `NFT_VALIDATE_DO`: look at the jumps after each message that adds a
     /// rule or an element, not only at the end.
     strict: bool,
@@ -1043,6 +1046,7 @@ impl Transaction {
             ruleset,
             sets: SetIds::new(),
             rules: SetIds::new(),
+            starts: BTreeMap::new(),
             strict,
         }
     }
@@ -1498,7 +1502,12 @@ impl Transaction {
     fn new_elements(&mut self, message: Message<'_>) -> Result<(), i32> {
         let attrs = parse(message.attrs, &ELEM_LIST)?;
         let list = attrs[NFTA_SET_ELEM_LIST_ELEMENTS].ok_or(EINVAL)?;
-        let Self { ruleset, sets, .. } = self;
+        let Self {
+            ruleset,
+            sets,
+            starts,
+            ..
+        } = self;
         let table = ruleset
             .table_mut(message.family, name(attrs[NFTA_SET_ELEM_LIST_TABLE])?)
             .ok_or(ENOENT)?;
@@ -1511,57 +1520,9 @@ impl Transaction {
         if set.bindings != 0 && set.flags & (NFT_SET_CONSTANT | NFT_SET_ANONYMOUS) != 0 {
             return Err(EBUSY);
         }
-        let mut new = Vec::new();
-        let mut more = 0;
-        for (_, raw) in entries(list) {
-            let (key, elem) = read_element(table, set, raw)?;
-            // The nodes of the tree are between half and all full.
-            more += 3 * core::mem::size_of::<(ElemKey, Elem)>() / 2;
-            more += elem.userdata.as_ref().map_or(0, |data| data.len());
-            new.push((key, elem));
-        }
-        let charge = account::<Elem>(more).ok_or(ENOMEM)?;
         let handle = set.handle;
-        let set = table.set_mut(handle).ok_or(ENOENT)?;
-        let ranges = set.flags & NFT_SET_INTERVAL != 0;
-        let elements = Arc::make_mut(&mut set.elements);
-        let mut jumps = Vec::new();
-        let last = new.last().map(|(key, _)| *key);
-        let mut added = Vec::with_capacity(new.len());
-        for (key, mut elem) in new {
-            if let Some(existing) = elements.get(&key) {
-                if existing.data != elem.data || message.flags & NLM_F_EXCL != 0 {
-                    return Err(EEXIST);
-                }
-                continue;
-            }
-            if let Some(ElemData::Verdict(verdict)) = elem.data {
-                jumps.push(verdict);
-            }
-            elem._charge = Some(charge.clone());
-            elements.insert(key, elem);
-            added.push(key);
-        }
-        // `nft_set_maxsize`: a range is two elements, and one that only says
-        // where the first range has not begun yet is not counted.
-        let limit = match (set.size, ranges) {
-            (0, _) => usize::MAX,
-            (size, false) => size as usize,
-            (size, true) => {
-                let nul = elements.contains_key(&([0; KEY_BYTES], false));
-                (size as usize).saturating_mul(2) + usize::from(nul)
-            }
-        };
-        if elements.len() > limit {
-            return Err(ENFILE);
-        }
-        if ranges && added.iter().any(|key| overlaps(elements, key, last)) {
-            return Err(EEXIST);
-        }
-        for verdict in jumps {
-            table.count_jump(verdict, false);
-        }
-        Ok(())
+        let start = starts.entry((table.handle, handle)).or_default();
+        entries(list).try_for_each(|(_, raw)| add_element(table, handle, raw, message.flags, start))
     }
 
     /// `nf_tables_delsetelem`: the elements named, or all.
@@ -1850,21 +1811,116 @@ fn read_element(table: &Table, set: &NftSet, raw: &[u8]) -> Result<(ElemKey, Ele
     Ok((key, elem))
 }
 
-/// Whether the range that begins at `key` lies in another, or another begins
-/// in it before it ends. `last` is the last element of the message: the end
-/// of its range may come with the next one.
-fn overlaps(elements: &BTreeMap<ElemKey, Elem>, key: &ElemKey, last: Option<ElemKey>) -> bool {
-    let begins = |neighbour: Option<(&ElemKey, &Elem)>| neighbour.is_some_and(|((_, b), _)| *b);
-    if !key.1 {
-        return false;
+/// Whether an element can go into its set (`nft_setelem_insert`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Free,
+    /// An element with this key is there.
+    Taken,
+    /// `ECANCELED`: so is the end that only says where the first range has not
+    /// begun yet.
+    Null,
+}
+
+/// `__nft_rbtree_insert`, up to putting the element in: whether `key` may
+/// begin or end a range in `set`. Ranges that overlap are `EEXIST`. `start` is
+/// `start_rbe_cookie`, by which a range that is given again has the end that
+/// it had.
+fn range_place(set: &NftSet, key: &ElemKey, start: &mut Option<ElemKey>) -> Result<Place, i32> {
+    let elements = &set.elements;
+    let (bytes, begins) = *key;
+    let null = !begins && bytes == [0; KEY_BYTES];
+    // `rbe_le` and `rbe_ge`.
+    let below = elements.range(..=(bytes, false)).next_back();
+    let above = elements.range((bytes, true)..).next();
+    let (below, above) = (below.map(|(key, _)| *key), above.map(|(key, _)| *key));
+    let ends = |neighbour: Option<ElemKey>| neighbour.is_some_and(|(_, begins)| !begins);
+    if null || begins {
+        *start = None;
     }
-    begins(elements.range(..*key).next_back())
-        || (last != Some(*key)
-            && begins(
-                elements
-                    .range((Bound::Excluded(*key), Bound::Unbounded))
-                    .next(),
-            ))
+    if begins {
+        if above == Some(*key) {
+            *start = above;
+            return Ok(Place::Taken);
+        }
+        // Where one range of an anonymous set ends and the next begins, only
+        // the beginning is given.
+        if below.is_some_and(|(_, begins)| begins) && (!set.is_anonymous() || ends(above)) {
+            return Err(EEXIST);
+        }
+        return Ok(Place::Free);
+    }
+    if below == Some(*key) {
+        if null {
+            return Ok(Place::Null);
+        }
+        let begun = elements.range(..*key).next_back().map(|(key, _)| *key);
+        return match start.take() {
+            Some(start) if begun != Some(start) => Err(EEXIST),
+            _ => Ok(Place::Taken),
+        };
+    }
+    if ends(below) || ends(above) {
+        return Err(EEXIST);
+    }
+    Ok(Place::Free)
+}
+
+/// `nft_add_set_elem`: put the element that `raw` describes into the set with
+/// handle `set`. See [`range_place`] for `start`.
+fn add_element(
+    table: &mut Table,
+    set: u64,
+    raw: &[u8],
+    flags: u16,
+    start: &mut Option<ElemKey>,
+) -> Result<(), i32> {
+    let found = crate::nft_expr::find_set(&table.sets, set).ok_or(ENOENT)?;
+    let (key, mut elem) = read_element(table, found, raw)?;
+    let ranges = found.flags & NFT_SET_INTERVAL != 0;
+    let existing = found.elements.get(&key);
+    let place = match existing {
+        _ if ranges => range_place(found, &key, start)?,
+        Some(_) => Place::Taken,
+        None => Place::Free,
+    };
+    match place {
+        Place::Free => {}
+        Place::Null => return Ok(()),
+        Place::Taken => {
+            let same = existing.is_some_and(|existing| existing.data == elem.data);
+            return if same && flags & NLM_F_EXCL == 0 {
+                Ok(())
+            } else {
+                Err(EEXIST)
+            };
+        }
+    }
+    // `nft_set_maxsize`: a range is two elements, and one that only says
+    // where the first range has not begun yet is not counted.
+    let limit = match (found.size, ranges) {
+        (0, _) => usize::MAX,
+        (size, false) => size as usize,
+        (size, true) => {
+            let null = found.elements.contains_key(&([0; KEY_BYTES], false));
+            (size as usize).saturating_mul(2) + usize::from(null)
+        }
+    };
+    let full = found.elements.len() >= limit;
+    // The nodes of the tree are between half and all full.
+    let more = core::mem::size_of::<(ElemKey, Elem)>() / 2
+        + elem.userdata.as_ref().map_or(0, |data| data.len());
+    elem._charge = Some(account::<(ElemKey, Elem)>(more).ok_or(ENOMEM)?);
+    let data = elem.data;
+    let set = table.set_mut(set).ok_or(ENOENT)?;
+    Arc::make_mut(&mut set.elements).insert(key, elem);
+    if let Some(ElemData::Verdict(verdict)) = data {
+        table.count_jump(verdict, false);
+    }
+    if full {
+        return Err(ENFILE);
+    }
+    Ok(())
 }
 
 // ── Listing ──────────────────────────────────────────────────────────

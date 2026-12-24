@@ -289,7 +289,7 @@ pub struct Elem {
     pub data: Option<ElemData>,
     /// `NFTA_SET_ELEM_USERDATA`.
     pub userdata: Option<Arc<[u8]>>,
-    /// Shared by the elements of one message.
+    /// Shared by the copies of the element.
     pub(crate) _charge: Option<Arc<Charge>>,
 }
 

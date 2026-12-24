@@ -952,13 +952,83 @@ fn nft_anonymous_sets_ranges_and_maps() -> TestResult {
     );
     kt_assert_eq!(add(80, 90), 0);
     kt_assert_eq!(add(80, 90), 0);
-    for (from, to) in [(85, 95), (70, 100), (85, 86)] {
+    // An end alone shortens and lengthens none either.
+    for (from, to) in [(85, 95), (70, 100), (85, 86), (80, 85), (80, 100)] {
         kt_assert_eq!(add(from, to), EEXIST);
     }
     kt_assert_eq!(add(90, 100), 0);
+    // Both elements are there, of two ranges.
+    kt_assert_eq!(add(80, 100), EEXIST);
+    kt_assert_eq!(add(90, 100), 0);
+    // The end before the first range is no element of its own.
+    for flags in [0, NLM_F_EXCL, NLM_F_EXCL] {
+        let null = elements("r", 0, &[range_end(&port(0))]);
+        kt_assert_eq!(nft.call(NFT_MSG_NEWSETELEM, flags, &null), 0);
+    }
     TestResult::Pass
 }
 kernel_test_in!("net/netlink_nft", nft_anonymous_sets_ranges_and_maps);
+
+/// `udp dport vmap { 53 : accept, 54-60 : drop }`: of two ranges side by side
+/// in an anonymous set nft sends no end of the first (`__nft_rbtree_insert`).
+fn nft_ranges_side_by_side() -> TestResult {
+    let nft = Nft::with_input(0x7566_7720);
+    let port = |port: u16| port.to_be_bytes();
+    // NFT_SET_ANONYMOUS | NFT_SET_CONSTANT | NFT_SET_INTERVAL | NFT_SET_MAP,
+    // and a named one.
+    let map = |name: &str, flags: u32| {
+        set(name, 1, flags, 2)
+            .num(NFTA_SET_DATA_TYPE, NFT_DATA_VERDICT)
+            .num(NFTA_SET_DATA_LEN, 16)
+    };
+    let starts =
+        |from: u16, code: i32| element(&port(from)).verdict(NFTA_SET_ELEM_DATA, code, None);
+    let list = [
+        range_end(&port(0)),
+        starts(53, NF_ACCEPT),
+        starts(54, NF_DROP),
+        range_end(&port(61)),
+    ];
+    let vmap = Attrs::new().str(1, "__map%d").num(2, 1).num(3, 0).num(4, 1);
+    let look = rule("in", &[load(2, 2, 2), expr("lookup", vmap)]);
+    let send = |list: &[Attrs]| {
+        nft.send(&[
+            (NFT_MSG_NEWSET, NLM_F_CREATE, map("__map%d", 15)),
+            (
+                NFT_MSG_NEWSETELEM,
+                NLM_F_CREATE,
+                elements("__map%d", 1, list),
+            ),
+            (NFT_MSG_NEWRULE, APPEND, look.clone()),
+        ])
+    };
+    kt_assert!(send(&list).is_empty());
+    for (dport, dropped) in [
+        (52, false),
+        (53, false),
+        (54, true),
+        (60, true),
+        (61, false),
+    ] {
+        let reached = nft.eval(HookPoint::LocalIn, &tcp(dport)) == Verdict::Drop;
+        kt_assert_eq!(reached, dropped);
+    }
+    // One that begins inside a range that has ended is an overlap here too.
+    let inside = [
+        starts(53, NF_ACCEPT),
+        range_end(&port(61)),
+        starts(54, NF_DROP),
+    ];
+    kt_assert_eq!(send(&inside), alloc::vec![(2, EEXIST)]);
+    // In a named set every range has its end.
+    let named = nft.send(&[
+        (NFT_MSG_NEWSET, NLM_F_CREATE, map("m", 12)),
+        (NFT_MSG_NEWSETELEM, NLM_F_CREATE, elements("m", 1, &list)),
+    ]);
+    kt_assert_eq!(named, alloc::vec![(2, EEXIST)]);
+    TestResult::Pass
+}
+kernel_test_in!("net/netlink_nft", nft_ranges_side_by_side);
 
 /// What `nft -f` sends for
 /// `table <family> filter { chain input { type filter hook input priority
