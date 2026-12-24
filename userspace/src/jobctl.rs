@@ -458,22 +458,33 @@ pub(crate) fn join(parent: u64, child: u64) {
 ///
 /// A thread looks for a SIGKILL with the lock held before it stops, so that it
 /// either finds this one or has its state changed here.
+///
+/// A timer interrupt comes here too, so nothing is allocated: [`Wakes`] would.
 pub(crate) fn killed(task: u64) {
-    with_group(task, |t, _, wakes| {
-        if t.clear_jobctl_pending(PENDING_MASK) {
-            wakes.trapped.push(task);
-        }
-        if !t.has_jobctl(FROZEN) && t.has_jobctl(STOPPED | TRACED) {
-            t.update_jobctl(STOPPED | TRACED, 0);
-            wakes.threads.push(task);
-        }
+    let (trapped, held) = {
+        let Some(t) = crate::task::task_get_local(task) else {
+            return;
+        };
+        let _group = t.group_exec.stop.lock();
+        let trapped = t.clear_jobctl_pending(PENDING_MASK);
         // A fatal signal ends the sleep in the cgroup freezer: `get_signal`
         // takes it before `do_freezer_trap`.
-        if t.has_jobctl(CGROUP_FROZEN) {
-            t.update_jobctl(CGROUP_FROZEN, 0);
-            wakes.threads.push(task);
-        }
-    });
+        let ends = if t.has_jobctl(FROZEN) {
+            CGROUP_FROZEN
+        } else {
+            CGROUP_FROZEN | STOPPED | TRACED
+        };
+        let held = t.has_jobctl(ends);
+        t.update_jobctl(ends, 0);
+        (trapped, held)
+    };
+    if held {
+        crate::handlers::wake_signal(task);
+        narf_scheduler::kick_task(task);
+    }
+    if trapped {
+        crate::ptrace::wake_tracer_of(task);
+    }
 }
 
 /// `cgroup_freeze_task`: the cgroup of the thread `task` was frozen or

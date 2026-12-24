@@ -16953,6 +16953,10 @@ fn wants_signal(t: u64, signum: u32) -> bool {
 /// set: wake ONE thread that wants it — `target` itself first, else any other
 /// thread of the group. When no thread wants it (all block it), it stays
 /// queued until one unblocks it or sigwaits for it.
+///
+/// A SIGKILL is in the shared set only if a timer sent it: `raise_group_signal`
+/// gives every thread its own. The chosen thread leaves its stop or trap, takes
+/// it, and ends the others.
 pub(crate) fn complete_group_signal(target: u64, signum: u32) {
     let chosen = if wants_signal(target, signum) {
         Some(target)
@@ -16969,8 +16973,17 @@ pub(crate) fn complete_group_signal(target: u64, signum: u32) {
         found
     };
     if let Some(t) = chosen {
-        signal_wake_up(t, true);
-        narf_scheduler::kick_task(t);
+        wake_for_shared(t, signum);
+    }
+}
+
+/// `t` is to take `signum` from the shared set of its process. A SIGKILL there
+/// ends its stop or trap too.
+fn wake_for_shared(t: u64, signum: u32) {
+    signal_wake_up(t, true);
+    narf_scheduler::kick_task(t);
+    if signum == 9 {
+        crate::jobctl::killed(t);
     }
 }
 
@@ -16992,8 +17005,7 @@ pub(crate) fn retarget_shared_pending(task: u64, newly_unwanted: u64) {
             .copied()
             .find(|&t| t != task && wants_signal(t, signum))
         {
-            signal_wake_up(t, true);
-            narf_scheduler::kick_task(t);
+            wake_for_shared(t, signum);
         }
     }
 }
