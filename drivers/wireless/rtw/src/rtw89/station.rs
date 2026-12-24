@@ -2323,7 +2323,8 @@ impl State {
     }
     /// `ieee80211_sta_work` for an open link: ask an access point that has gone
     /// quiet with a Null frame, and give up only when that gets no ACK.
-    fn connection_poll(&mut self, io: &mut impl Io, now: u64) -> Result<(), Error> {
+    /// `idle`: this step has read all that the ring held.
+    fn connection_poll(&mut self, io: &mut impl Io, now: u64, idle: bool) -> Result<(), Error> {
         // `ieee80211_is_csa_in_progress`. The switch restarts the monitor.
         if self.csa.is_some_and(|csa| !csa.switched) {
             return Ok(());
@@ -2331,6 +2332,10 @@ impl State {
         let Some(monitor) = &mut self.monitor else {
             return Ok(());
         };
+        // The report of the Null frame may lie behind frames still unread.
+        if !idle && monitor.status_may_be_unread(now) {
+            return Ok(());
+        }
         match monitor.run(now) {
             conn_monitor::Action::Idle => return Ok(()),
             conn_monitor::Action::Lost => return Err(Error::ConnectionLost),
@@ -2739,7 +2744,7 @@ impl State {
             return Err(Error::Timeout);
         }
         if self.established {
-            self.connection_poll(io, now)?;
+            self.connection_poll(io, now, idle)?;
         }
         self.rx_left = !idle || !self.incoming.is_empty() && !self.receive_blocked();
         // Without `idle` the receive loop used its whole budget or stopped for a
