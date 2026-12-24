@@ -1568,6 +1568,10 @@ impl FsInstance for IdmappedFs {
         self.inner.backing_identity()
     }
 
+    fn inode_identity(&self) -> usize {
+        self.inner.inode_identity()
+    }
+
     fn always_read_only(&self) -> bool {
         self.inner.always_read_only()
     }

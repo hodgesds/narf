@@ -39,6 +39,8 @@ pub(in crate::rtw88) struct Controls {
     pub(in crate::rtw88) fifo_stuck: AtomicBool,
     pub(in crate::rtw88) fifo_invalid: AtomicBool,
     pub(in crate::rtw88) rts_failure: AtomicBool,
+    /// The next frame gets no ACK.
+    pub(in crate::rtw88) nack: AtomicBool,
     pub(in crate::rtw88) incoming: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     pub(in crate::rtw88) incoming_profiles: IrqSafeSpinLock<VecDeque<(Vec<u8>, u8, u8)>>,
 }
@@ -52,6 +54,7 @@ impl Default for Controls {
             fifo_stuck: AtomicBool::new(false),
             fifo_invalid: AtomicBool::new(false),
             rts_failure: AtomicBool::new(false),
+            nack: AtomicBool::new(false),
             incoming: IrqSafeSpinLock::new(VecDeque::new()),
             incoming_profiles: IrqSafeSpinLock::new(VecDeque::new()),
         }
@@ -407,7 +410,8 @@ unsafe impl Port for Model {
                     let i = Self::ring(submission.queue);
                     self.indices[i] = self.indices[i] & 0xffff | u32::from(submission.next) << 16;
                     if let Some(sequence) = submission.report {
-                        self.report(sequence, true);
+                        let acknowledged = !self.controls.nack.swap(false, Ordering::AcqRel);
+                        self.report(sequence, acknowledged);
                     }
                 }
             }
@@ -657,6 +661,20 @@ fn check_native_failure_policy_and_actual_payload() -> Result<(), &'static str> 
             }
         }
         let result = core.poll(&mut model);
+        if mode == 3 {
+            // `rtw_tx_report_tx_status`: no ACK ends the frame, not the queue.
+            let receipt = result
+                .map_err(|_| "a frame without an ACK stopped the queue")?
+                .receipt
+                .ok_or("no receipt for a frame without an ACK")?;
+            if receipt.radio_acknowledged
+                || receipt.bytes != bytes
+                || core.submit(&mut model, &bytes, true).is_err()
+            {
+                return Err("a frame without an ACK left the queue unusable");
+            }
+            continue;
+        }
         if mode == 5 {
             let receipt = result
                 .map_err(|_| "modified native payload")?
@@ -914,6 +932,31 @@ fn native_batch_failures() -> Result<(), &'static str> {
             }
         }
         let result = core.poll(&mut model);
+        if mode == 2 {
+            if result
+                .map_err(|_| "a frame without an ACK stopped its batch")?
+                .receipt
+                .is_some()
+            {
+                return Err("receipts of a batch out of order");
+            }
+            let mut acknowledged = Vec::new();
+            for sequence in [0, 4, 8] {
+                model.report(sequence, true);
+                for _ in 0..2 {
+                    let step = core
+                        .poll(&mut model)
+                        .map_err(|_| "the rest of a batch without one ACK")?;
+                    if let Some(r) = step.receipt {
+                        acknowledged.push(r.radio_acknowledged);
+                    }
+                }
+            }
+            if acknowledged != [true, true, true, false] || !core.ready() {
+                return Err("a batch lost the outcome of a frame");
+            }
+            continue;
+        }
         if mode == 5 {
             let r = result
                 .map_err(|_| "actual modified batch receipt")?

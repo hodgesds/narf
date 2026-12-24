@@ -7488,6 +7488,20 @@ where
     spawn_with_spec_in_domain(adapter, spec, opts.domain)
 }
 
+/// [`spawn_stackful_with_spec`] for work that can do without the task: `f`
+/// comes back, unpolled, when there is no memory for a kernel stack.
+pub fn try_spawn_stackful_with_spec<F>(
+    f: F,
+    spec: TaskSpec,
+    opts: StackfulOptions,
+) -> Result<TaskId, F>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let adapter = stackful::StackfulAdapter::try_with_options(f, opts)?;
+    Ok(spawn_with_spec_in_domain(adapter, spec, opts.domain))
+}
+
 /// Spawn a stackful task HARD-pinned to `cpu` (otherwise default
 /// preemption options). Used by the virtio-net per-queue RX forwarders
 /// to spread RX dispatch across cores instead of funneling every queue

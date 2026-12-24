@@ -31,8 +31,7 @@
 //! fallocate, create/mkdir/unlink/rmdir/rename (same-directory,
 //! cross-directory, `RENAME_NOREPLACE`, `RENAME_EXCHANGE`),
 //! set-times and the READ_ONLY attribute bit. `volume.rs` carries
-//! the §7.1 bitmap allocator, FAT edits, the mount-time writable
-//! verdict (dirty / TexFAT / checksum failures mount read-only),
+//! the §7.1 bitmap allocator, FAT edits, the checks at mount,
 //! `VolumeDirty` stamping, and the publish-order barriers;
 //! `node.rs` carries the §7.4 / §7.6 / §7.7 entry-group edit
 //! path. Symlinks, hard links, device nodes, xattrs, and
@@ -58,6 +57,8 @@ pub mod mount_opts;
 pub mod node;
 #[cfg(feature = "builtin")]
 pub mod upcase;
+#[cfg(feature = "builtin")]
+pub mod upcase_table;
 #[cfg(feature = "builtin")]
 pub mod volume;
 

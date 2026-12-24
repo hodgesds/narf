@@ -1197,9 +1197,10 @@ kernel_test_in!(
     "drivers/wireless/brcmfmac",
     smoke_brcmf_full_receive_queue_keeps_eapol
 );
-/// What a packet holds is its sender's choice and never ends the transport
-/// (Linux hands it to `eth_type_trans`): each buffer below is retired and
-/// reposted, and the ordinary packet behind them is delivered.
+/// What a packet holds is its sender's choice and never ends the transport:
+/// each buffer below is retired and reposted. As from Linux `brcmf_netif_rx`,
+/// any type, length and source is delivered; only a packet without a whole
+/// header and the firmware's 802.11f notice are dropped.
 fn smoke_brcmf_rx_packet_content_never_ends_the_transport() -> TestResult {
     let (bus, s) = model();
     let mut owner = runtime::Runtime::attach(booted(bus)).unwrap();
@@ -1217,10 +1218,21 @@ fn smoke_brcmf_rx_packet_content_never_ends_the_transport() -> TestResult {
     nobody[6..12].fill(0);
     let mut group = good.to_vec();
     group[6] |= 1;
+    let mut iapp = good[..20].to_vec();
+    iapp[..6].fill(0xff);
+    iapp[12..].copy_from_slice(&[0, 6, 0, 1, 0xaf, 0x81, 1, 0]);
+    let delivered = [
+        bridge.clone(),
+        tagged.clone(),
+        nobody.clone(),
+        group.clone(),
+        good.to_vec(),
+    ];
     let packets = [
         bridge,
         tagged,
         good[..13].to_vec(),
+        iapp,
         nobody,
         group,
         good.to_vec(),
@@ -1250,8 +1262,9 @@ fn smoke_brcmf_rx_packet_content_never_ends_the_transport() -> TestResult {
     if reposted != posted + packets.len() as u32 {
         return TestResult::Fail("a dropped packet kept its receive buffer");
     }
-    if owner.pop_received().as_deref() != Some(good.as_slice()) || owner.pop_received().is_some() {
-        return TestResult::Fail("ordinary packet lost, or a refused one delivered");
+    let received: Vec<_> = core::iter::from_fn(|| owner.pop_received()).collect();
+    if received != delivered {
+        return TestResult::Fail("a packet was lost for its content, or a refused one delivered");
     }
     TestResult::Pass
 }

@@ -59,16 +59,20 @@
 //! - **poll**: `POLLIN` only with a whole record buffered (or a decrypted
 //!   one waiting), never for a partial one (`tls_sk_poll`).
 //!
-//! A blocking receive cannot sleep inside the socket operation here: the
-//! syscall layer parks on readiness and re-dispatches. A receive that would
-//! have to wait mid-way (`MSG_WAITALL`, `SO_RCVLOWAT`) therefore consumes
-//! nothing, returns `WouldBlock`, and leaves a mark so readiness reports
-//! `POLLIN` only once another whole record has arrived.
+//! A blocking receive cannot sleep inside the socket operation here. The
+//! syscall layer runs it as a row of passes ([`SocketFile::ktls_recv_pass`]):
+//! each takes the records that are there, their bytes go to the user, and
+//! the next runs at once or after a sleep on readiness. A receive that
+//! cannot keep bytes between passes (one that peeks, one message of a
+//! `recvmmsg`, one that does not come from the syscall layer) and would have
+//! to wait mid-way (`MSG_WAITALL`, `SO_RCVLOWAT`) consumes nothing, returns
+//! `WouldBlock`, and leaves a mark so readiness reports `POLLIN` only once
+//! another whole record has arrived.
 //!
-//! Decrypted records wait in `list` only up to `SO_RCVBUF` (or what the
-//! receive at hand asks for). Past that, records stay encrypted in `raw` and
-//! then in TCP's queue, which closes the window; a run of empty data records
-//! takes the place of one.
+//! Decrypted records wait in `list` only up to `SO_RCVBUF` (or, for a receive
+//! that leaves them there, what it asks for). Past that, records stay
+//! encrypted in `raw` and then in TCP's queue, which closes the window; a run
+//! of empty data records takes the place of one.
 //!
 //! Keys, IVs and decrypted plaintext live in `Zeroizing` buffers, scrubbed
 //! when the context is dropped (socket close) or a direction is rekeyed.
@@ -171,6 +175,27 @@ struct RecvMeta {
     record_type: Option<u8>,
     /// `MSG_EOR`: a whole record was returned.
     eor: bool,
+}
+
+/// A receive of `len` bytes that runs in passes, `done` bytes in.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TlsRecv {
+    pub(crate) len: usize,
+    pub(crate) done: usize,
+    pub(crate) flags: u32,
+    pub(crate) nonblock: bool,
+}
+
+/// What one pass of a [`TlsRecv`] did.
+#[derive(Debug)]
+pub(crate) enum TlsPass {
+    /// It got `n` bytes and the receive goes on with another pass, with
+    /// `wait` only once the socket is readable.
+    More { n: usize, wait: bool },
+    /// It got `n` bytes and the receive is complete.
+    Done(usize),
+    /// It got nothing: the receive ends with what it has, or with this error.
+    Failed(SockError),
 }
 
 /// One decrypted record.
@@ -400,6 +425,13 @@ impl RxState {
             Ok(None) => false,
             Err(_) => true,
         }
+    }
+
+    /// Whether more records may follow the decrypted ones at once: `raw`
+    /// starts with a whole one, or was `full` when it was last filled, so
+    /// that TCP can hold the rest of the next.
+    fn more_undecrypted(&self, full: bool) -> bool {
+        self.stop == RxStop::More && !self.ku_blocked && (full || self.raw_ready())
     }
 
     /// `tls_strp_msg_ready` past the decrypted records a reader walked.
@@ -1201,41 +1233,113 @@ impl SocketFile {
             && ctx.sk_err.load(Ordering::Acquire) == 0
     }
 
-    /// The kernel memory decrypted records may hold while a receive of `len`
-    /// bytes runs: `sk_rcvbuf`, or twice what was asked for, since a receive
-    /// that waits (`MSG_WAITALL`) or peeks leaves its records in the list.
+    /// The kernel memory decrypted records may hold: `sk_rcvbuf`, or twice
+    /// the `len` bytes of a receive that leaves its records in the list while
+    /// it waits (`MSG_WAITALL`) or peeks.
     fn ktls_rx_limit(&self, len: usize) -> usize {
         (self.options.lock().rcvbuf as usize)
             .max(len.saturating_mul(2))
             .max(1)
     }
 
-    /// `tls_sw_recvmsg`.
+    /// `tls_sw_recvmsg` in one step, for a receive that keeps nothing between
+    /// attempts.
     fn ktls_recv(&self, ctx: &Ktls, buf: &mut [u8], flags: u32) -> Result<usize, SockError> {
+        let call = TlsRecv {
+            len: buf.len(),
+            done: 0,
+            flags,
+            nonblock: flags & MSG_DONTWAIT_ != 0 || self.is_nonblock(),
+        };
+        match self.ktls_recv_with(ctx, buf, call, false) {
+            TlsPass::More { n, .. } | TlsPass::Done(n) => Ok(n),
+            TlsPass::Failed(e) => Err(e),
+        }
+    }
+
+    /// One pass of the receive `call` into `buf`, which holds at most what is
+    /// left of it. The caller keeps the bytes; `MSG_PEEK` is not for passes.
+    pub(crate) fn ktls_recv_pass(&self, buf: &mut [u8], call: TlsRecv) -> TlsPass {
+        let Some(ctx) = self.ktls() else {
+            return TlsPass::Failed(SockError::InvalidArg);
+        };
+        let _ = self.ktls_flush(&ctx);
+        self.ktls_recv_with(&ctx, buf, call, true)
+    }
+
+    /// Take back `bytes`, what the last pass got and the user could not be
+    /// given (`put_on_rx_list_err`): the next receive starts with them. One
+    /// pass gets records of one type only.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ktls_recv_undo(&self, bytes: &[u8]) {
+        let Some(ctx) = self.ktls() else {
+            return;
+        };
+        let task = crate::handlers::current_task_id();
+        let content_type = ctx
+            .recv_meta
+            .lock()
+            .get(&task)
+            .and_then(|meta| meta.record_type)
+            .unwrap_or(k::TLS_RECORD_TYPE_DATA);
+        let rec = RxRec {
+            content_type,
+            data: Zeroizing::new(bytes.to_vec()),
+            off: 0,
+            listed: true,
+            key_update: false,
+            seen: true,
+        };
+        let mut rx = ctx.rx.lock();
+        rx.held += rec.charge();
+        rx.list.push_front(rec);
+    }
+
+    /// `tls_sw_recvmsg`, as one pass of `call` when it `keeps` the bytes it
+    /// gets, else as all of it.
+    fn ktls_recv_with(&self, ctx: &Ktls, buf: &mut [u8], call: TlsRecv, keeps: bool) -> TlsPass {
+        let TlsRecv {
+            done,
+            flags,
+            nonblock,
+            ..
+        } = call;
         let task = crate::handlers::current_task_id();
         let room = ctx.recv_room.lock().remove(&task);
         ctx.recv_meta.lock().remove(&task);
         // `tls_sw_recvmsg`: no TLS reads through a psock.
         if self.ktls_psock_attached() {
-            return Err(SockError::InvalidArg);
+            return TlsPass::Failed(SockError::InvalidArg);
         }
         let peek = flags & MSG_PEEK != 0;
-        let nonblock = flags & MSG_DONTWAIT_ != 0 || self.is_nonblock();
         let len = buf.len();
-        let target = self.ktls_target(len, flags & MSG_WAITALL_ != 0);
-        let limit = self.ktls_rx_limit(len);
+        // What the receive is still short of.
+        let target = self
+            .ktls_target(call.len, flags & MSG_WAITALL_ != 0)
+            .saturating_sub(done);
+        let limit = self.ktls_rx_limit(if keeps { 0 } else { len });
         let mut rx = ctx.rx.lock();
         rx.wait_mark = None;
         self.ktls_pull(&mut rx);
+        // TCP may hold more than fits beside the socket.
+        let full = rx.raw.len() >= RAW_CAP;
+        let records = rx.records;
         Self::ktls_prefetch(ctx, &mut rx, limit);
+        let fresh = rx.records != records;
         if len == 0 {
-            return Ok(0);
+            return TlsPass::Done(0);
         }
-        if !nonblock && Self::ktls_would_wait(ctx, &rx, target, limit) {
+        if !keeps && !nonblock && Self::ktls_would_wait(ctx, &rx, target, limit) {
             rx.wait_mark = Some(rx.records);
-            return Err(SockError::WouldBlock);
+            return TlsPass::Failed(SockError::WouldBlock);
         }
         let mut meta = RecvMeta::default();
+        if done > 0 {
+            // Every pass before this one ended at least one data record.
+            meta.record_type = Some(k::TLS_RECORD_TYPE_DATA);
+            meta.eor = true;
+        }
         // `tls_record_content_type` with `put_cmsg` into `room`.
         let control_ok = room.is_some_and(|r| r >= CMSG_LEN_1);
         let content = |meta: &mut RecvMeta, ty: u8| -> Result<bool, SockError> {
@@ -1291,20 +1395,27 @@ impl SocketFile {
             if meta.record_type.is_some() {
                 ctx.recv_meta.lock().insert(task, meta);
             }
-            return Err(e);
+            return TlsPass::Failed(e);
         }
-        if copied >= len || more || control.is_some_and(|c| c != k::TLS_RECORD_TYPE_DATA) {
+        if more || control.is_some_and(|c| c != k::TLS_RECORD_TYPE_DATA) {
             ctx.recv_meta.lock().insert(task, meta);
-            return Ok(copied);
+            return TlsPass::Done(copied);
         }
         // The decrypt loop: fresh records, while short of `target` or while
         // another whole record is ready.
         let mut j = i;
         let mut decrypted = 0usize;
         let mut eor = false;
+        // Whether something ended the receive, whatever it is short of.
+        let mut over = false;
         while copied + decrypted < len && (copied + decrypted < target || rx.msg_ready_after(j)) {
-            let has_copied = copied + decrypted > 0;
+            let has_copied = done + copied + decrypted > 0;
             if j >= rx.list.len() {
+                if keeps && (fresh || copied + decrypted > 0) && rx.more_undecrypted(full) {
+                    // Another pass has room for them.
+                    break;
+                }
+                over = true;
                 // `tls_rx_rec_wait`.
                 if rx.key_update_pending {
                     failure = Some(err(errno::EKEYEXPIRED));
@@ -1354,6 +1465,7 @@ impl SocketFile {
                 }
                 if !rx.eof {
                     failure = Some(SockError::WouldBlock);
+                    over = false;
                 }
                 break;
             }
@@ -1374,10 +1486,12 @@ impl SocketFile {
                     if !has_copied {
                         failure = Some(e);
                     }
+                    over = true;
                     break;
                 }
                 Ok(false) => {
                     rec.listed = true;
+                    over = true;
                     break;
                 }
                 Ok(true) => {}
@@ -1398,18 +1512,27 @@ impl SocketFile {
                 eor = true;
             }
             if ty != k::TLS_RECORD_TYPE_DATA {
+                over = true;
                 break;
             }
         }
         meta.eor |= eor;
         let total = copied + decrypted;
         ctx.recv_meta.lock().insert(task, meta);
-        if total > 0 {
-            return Ok(total);
+        if keeps && !over && done + total < call.len {
+            // Linux reads on while a record is ready, and waits for the next
+            // one while short of the target.
+            let ready = j < rx.list.len() || ((fresh || total > 0) && rx.more_undecrypted(full));
+            if ready || (total < target && !nonblock) {
+                return TlsPass::More {
+                    n: total,
+                    wait: !ready,
+                };
+            }
         }
         match failure {
-            Some(e) => Err(e),
-            None => Ok(0),
+            Some(e) if total == 0 => TlsPass::Failed(e),
+            _ => TlsPass::Done(total),
         }
     }
 

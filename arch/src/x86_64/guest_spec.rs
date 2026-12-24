@@ -210,7 +210,7 @@ impl Barriers {
         let mut features = SpecCtrlFeatures::probe();
         // A hypervisor may enumerate IA32_FLUSH_CMD and refuse the write.
         // Find out here, where the fault is caught: `flush_l1d` runs with
-        // the guest's TSC_AUX loaded and cannot catch one.
+        // guest state loaded, where no fault may be taken.
         features.l1d_flush =
             features.l1d_flush && wrmsr_or_gp(MSR_IA32_FLUSH_CMD, FLUSH_CMD_L1D).is_ok();
         Self::needed(
@@ -294,8 +294,7 @@ impl GuestEntry {
     /// this CPU ran another vCPU last.
     ///
     /// # Safety
-    /// CPL 0, pinned to this CPU until [`Self::finish`], with the host's
-    /// `TSC_AUX` loaded: the CPU number is read from it.
+    /// CPL 0, pinned to this CPU until [`Self::finish`].
     pub(crate) unsafe fn begin(vcpu: VcpuTag) -> Self {
         let cpu = crate::narf_arch_cpu_id();
         let barriers = Barriers::needed_here(cpu).selected(crate::mitigations::selected());

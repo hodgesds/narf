@@ -35,13 +35,14 @@ is flushed before the entry group that makes it reachable, and a group is
 tombstoned and flushed before its clusters are freed, so a cut leaks
 clusters rather than dangling a name. The first mutation stamps
 `VolumeDirty` in both boot sectors; `sync` clears it and restamps
-`PercentInUse`. A volume that mounts dirty, fails its boot-region or
-up-case checksum, lacks an allocation bitmap, is longer than its device, or
-sits on a read-only device mounts read-only. Symlinks, hard links, device nodes, xattrs, and
+`PercentInUse`, but leaves a volume that was dirty at mount marked for fsck. A
+volume that fails its boot-region checksum or lacks an allocation bitmap does
+not mount, and one on a read-only device mounts read-only. A
+volume without a valid up-case table gets the recommended one. Symlinks, hard links, device nodes, xattrs, and
 tmpfiles have no exFAT on-disk form and are refused, as on Linux.
 
 Every layout detail, magic value, and algorithm traces to the public Microsoft
 exFAT specification (opened for implementation in 2019) and the OSDev Wiki
-narrative; no GPL/LGPL exFAT source was consulted. The crate is `#![no_std]`
+narrative, except where a file's header credits the Linux source it follows. The crate is `#![no_std]`
 and hardware-independent above the block-device interface, so it runs the same
 on x86_64 and aarch64.

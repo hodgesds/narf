@@ -10,6 +10,13 @@ struct Case {
     e: Extended,
     cap: Cap<FirmwareBlob, Read>,
 }
+fn smoke_rtw8821ce_tx_ba_all_tids_busy_receive_ring_starts_the_session() -> TestResult {
+    check(crate::rtw88::tx_ba_tid_tests::busy_ring::<Case>)
+}
+kernel_test_in!(
+    "drivers/wireless/rtw88/tx_ba_all_tids/rtl8821c",
+    smoke_rtw8821ce_tx_ba_all_tids_busy_receive_ring_starts_the_session
+);
 fn smoke_rtw8821ce_tx_ba_all_tids_wrong_tid_response_and_held_native_control() -> TestResult {
     check(crate::rtw88::tx_ba_tid_tests::wrong_tid_held_control::<Case>)
 }
@@ -583,6 +590,27 @@ kernel_test_in!(
     "drivers/wireless/rtw88/rx_ba/rtl8821c",
     smoke_rtw8821ce_rx_ba_receive_backlog_keeps_the_connection
 );
+fn smoke_rtw8821ce_rx_ba_repeats_and_refusals_keep_the_session() -> TestResult {
+    check(crate::rtw88::rx_ba_tests::repeats_and_refusals::<Case>)
+}
+kernel_test_in!(
+    "drivers/wireless/rtw88/rx_ba/rtl8821c",
+    smoke_rtw8821ce_rx_ba_repeats_and_refusals_keep_the_session
+);
+fn smoke_rtw8821ce_rx_ba_busy_ring_starts_the_session() -> TestResult {
+    check(crate::rtw88::rx_ba_tests::busy_ring::<Case>)
+}
+kernel_test_in!(
+    "drivers/wireless/rtw88/rx_ba/rtl8821c",
+    smoke_rtw8821ce_rx_ba_busy_ring_starts_the_session
+);
+fn smoke_rtw8821ce_rx_ba_fragments_are_put_together() -> TestResult {
+    check(crate::rtw88::rx_ba_tests::fragments::<Case>)
+}
+kernel_test_in!(
+    "drivers/wireless/rtw88/rx_ba/rtl8821c",
+    smoke_rtw8821ce_rx_ba_fragments_are_put_together
+);
 fn smoke_rtw8821ce_rx_ba_controls_wait_for_the_data_ahead() -> TestResult {
     check(crate::rtw88::rx_ba_tests::controls_behind_data::<Case>)
 }
@@ -611,12 +639,19 @@ kernel_test_in!(
     "drivers/wireless/rtw88/rx_ba/rtl8821c",
     smoke_rtw8821ce_rx_ba_current_sources_cancel_and_uncertain_dma
 );
-fn smoke_rtw8821ce_rx_ba_real_group_reply_retires_old_key_window() -> TestResult {
+fn smoke_rtw8821ce_rx_ba_unacknowledged_control_frames_keep_the_link() -> TestResult {
+    check(crate::rtw88::rx_ba_tests::unacknowledged::<Case>)
+}
+kernel_test_in!(
+    "drivers/wireless/rtw88/rx_ba/rtl8821c",
+    smoke_rtw8821ce_rx_ba_unacknowledged_control_frames_keep_the_link
+);
+fn smoke_rtw8821ce_rx_ba_group_rekey_keeps_the_session() -> TestResult {
     check(crate::rtw88::rx_ba_tests::key_epoch::<Case>)
 }
 kernel_test_in!(
     "drivers/wireless/rtw88/rx_ba/rtl8821c",
-    smoke_rtw8821ce_rx_ba_real_group_reply_retires_old_key_window
+    smoke_rtw8821ce_rx_ba_group_rekey_keeps_the_session
 );
 fn smoke_rtw8821ce_ht_native_wpa2_lgi_sgi_dhcp_ip() -> TestResult {
     check(|| cases::composition::<Case>(true))

@@ -3308,6 +3308,9 @@ impl crate::FsInstance for CgroupFs {
     fn name(&self) -> &str {
         "cgroup2"
     }
+    fn inode_identity(&self) -> usize {
+        crate::shared_inodes::CGROUP2
+    }
 
     fn show_options(&self) -> String {
         root_flags::show_options()

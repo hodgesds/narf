@@ -169,14 +169,15 @@ impl crate::DomainPrimitive for Mte {
 // inline asm gates the encoding behind `.arch_extension memtag`. Tag
 // bits live in bits 59:56 of the virtual address (ARM DDI0487 D6.2).
 
-/// MTE level reported by `ID_AA64PFR1_EL1.MTE` ≥ 1, i.e. tagging
-/// instructions are usable. Level 2 additionally permits checked
-/// loads/stores; the per-pointer surface below only needs level 1.
+/// Whether this CPU can keep tags in memory and check them:
+/// `ID_AA64PFR1_EL1.MTE` ≥ 2, the gate boot and Linux (`ARM64_MTE`) use. Level 1
+/// has the tagging instructions only: no tag storage, no tagged memory type, and
+/// no `GCR_EL1`, which entering a domain reads.
 #[inline]
 pub fn supported() -> bool {
     // SAFETY: MRS ID_AA64PFR1_EL1 is always legal at EL1.
     let feats = unsafe { crate::aarch64::Features::probe() };
-    feats.mte >= 1
+    feats.mte >= 2
 }
 
 /// IRG — Insert Random Tag (ARM DDI0487 C6.2.IRG).
