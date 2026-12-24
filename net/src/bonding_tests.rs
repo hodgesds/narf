@@ -31,8 +31,19 @@ const MAC0: [u8; 6] = [0x02, 0, 0, 0, 0xb0, 0x01];
 const MAC1: [u8; 6] = [0x02, 0, 0, 0, 0xb0, 0x02];
 const PEER: [u8; 6] = [0x02, 0, 0, 0, 0xb0, 0x09];
 
-static TX0: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
-static TX1: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+/// The other end of an 802.3ad bond: a second one, cabled S0 to P0 and S1 to
+/// P1 by [`lacp_ticks`].
+const PEER_BOND: &str = "bondt1";
+const P0: &str = "bondtp0";
+const P1: &str = "bondtp1";
+const PMAC0: [u8; 6] = [0x02, 0, 0, 0, 0xb0, 0x11];
+const PMAC1: [u8; 6] = [0x02, 0, 0, 0, 0xb0, 0x12];
+
+type Tx = IrqSafeSpinLock<Vec<Vec<u8>>>;
+static TX0: Tx = IrqSafeSpinLock::new(Vec::new());
+static TX1: Tx = IrqSafeSpinLock::new(Vec::new());
+static PTX0: Tx = IrqSafeSpinLock::new(Vec::new());
+static PTX1: Tx = IrqSafeSpinLock::new(Vec::new());
 
 fn capture0(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     TX0.lock().push(frame.to_vec());
@@ -40,6 +51,14 @@ fn capture0(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
 }
 fn capture1(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     TX1.lock().push(frame.to_vec());
+    Ok(())
+}
+fn peer_capture0(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
+    PTX0.lock().push(frame.to_vec());
+    Ok(())
+}
+fn peer_capture1(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
+    PTX1.lock().push(frame.to_vec());
     Ok(())
 }
 
@@ -93,9 +112,13 @@ fn setup_with(mode: u8, more: &[(u16, &[u8])]) -> Result<(), &'static str> {
 
 /// `ip link add bondt0 type bond ...`.
 fn newlink(data: &[u8]) -> Result<(), i32> {
+    newlink_as(BOND, data)
+}
+
+fn newlink_as(name: &str, data: &[u8]) -> Result<(), i32> {
     let ops = rtnl_link_ops_get("bond").ok_or(-1)?;
-    (ops.validate)(&req(BOND), Some(data))?;
-    (ops.newlink)(&req(BOND), Some(data)).map(|_| ())
+    (ops.validate)(&req(name), Some(data))?;
+    (ops.newlink)(&req(name), Some(data)).map(|_| ())
 }
 
 fn teardown() {
@@ -103,6 +126,8 @@ fn teardown() {
     bonding::__set_manual_works_for_test(false);
     iface::unregister(S0);
     iface::unregister(S1);
+    iface::unregister(P0);
+    iface::unregister(P1);
 }
 
 /// Report carrier, at 1000 Mbit/s full duplex, or its loss.
@@ -143,7 +168,7 @@ fn store(attr: &str, value: &str) -> Result<(), i32> {
 }
 
 fn show(attr: &str) -> String {
-    bonding::bonding_sysfs_show(BOND, attr).unwrap_or_default()
+    bonding::bonding_sysfs_show(BOND, attr, true).unwrap_or_default()
 }
 
 fn mac_of(name: &str) -> [u8; 6] {
@@ -272,7 +297,7 @@ fn smoke_bond_proc_dev_show() -> TestResult {
     result((|| {
         setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
         enslave_and_up()?;
-        let text = bonding::proc_dev_show(BOND);
+        let text = bonding::proc_dev_show(BOND, true);
         for want in [
             "Ethernet Channel Bonding Driver: v5.4.0",
             "Bonding Mode: fault-tolerance (active-backup)",
@@ -286,7 +311,7 @@ fn smoke_bond_proc_dev_show() -> TestResult {
                 return Err("proc bonding show missing a line");
             }
         }
-        if !bonding::proc_dev_show("no-such-bond").is_empty() {
+        if !bonding::proc_dev_show("no-such-bond", true).is_empty() {
             return Err("proc bonding show for missing bond not empty");
         }
         Ok(())
@@ -402,9 +427,9 @@ fn smoke_bond_unsupported_mode_refused() -> TestResult {
         bonding::__set_manual_works_for_test(true);
         bonding::__reset_for_test();
         iface::unregister(BOND);
-        // Every mode has a transmit path (802.3ad sends no LACPDU yet). The
-        // next number is no mode; the option table says so when the bond is
-        // made, and the bond goes again.
+        // Every mode has a transmit path. The next number is no mode; the
+        // option table says so when the bond is made, and the bond goes
+        // again.
         for mode in bonding::BOND_MODE_ROUNDROBIN..=bonding::BOND_MODE_ALB {
             newlink(&bond_data(mode)).map_err(|_| "a bonding mode was refused")?;
             bonding::__reset_for_test();
@@ -975,14 +1000,24 @@ fn smoke_bond_option_errnos() -> TestResult {
             ("lacp_rate", "2", EINVAL),
             ("ad_actor_sys_prio", "0", EINVAL),
             ("ad_actor_sys_prio", "65535", Ok(())),
-            ("ad_actor_sys_prio", "1", ENOTSUP),
+            // These were -EOPNOTSUPP while the bond did not negotiate.
+            ("ad_actor_sys_prio", "1", Ok(())),
             ("ad_user_port_key", "1024", EINVAL),
-            ("ad_user_port_key", "0", Ok(())),
+            ("ad_user_port_key", "1023", Ok(())),
             ("ad_actor_system", "01:00:00:00:00:01", EINVAL),
-            ("ad_actor_system", "02:00:00:00:00:01", ENOTSUP),
-            ("lacp_active", "off", ENOTSUP),
+            ("ad_actor_system", "02:00:00:00:00:01", Ok(())),
+            ("lacp_active", "off", Ok(())),
             ("lacp_active", "on", Ok(())),
+            ("coupled_control", "off", Ok(())),
+            ("lacp_strict", "on", Ok(())),
+            ("broadcast_neighbor", "on", Ok(())),
         ])?;
+        if show("ad_actor_system") != "02:00:00:00:00:01\n"
+            || show("ad_actor_sys_prio") != "1\n"
+            || show("ad_user_port_key") != "1023\n"
+        {
+            return Err("a stored 802.3ad option does not read back");
+        }
         // Up, and then with a slave.
         if !iface::set_link_state(BOND, true) {
             return Err("bond up");
@@ -1039,8 +1074,16 @@ fn smoke_bond_sysfs_files() -> TestResult {
         for mode in bonding::BOND_MODE_ROUNDROBIN..=bonding::BOND_MODE_ALB {
             setup(mode)?;
             enslave_and_up()?;
+            if mode == bonding::BOND_MODE_8023AD {
+                // Without a partner one port is used alone, from the first
+                // tick of the state machines on.
+                if show("mii_status") != "down\n" || show("ad_num_ports") != "0\n" {
+                    return Err("an 802.3ad bond has carrier without an aggregator");
+                }
+                bonding::__ad_work_for_test(BOND).ok_or("the state machines stopped")?;
+            }
             for &(attr, _) in bonding::BOND_SYSFS_ATTRS {
-                if bonding::bonding_sysfs_show(BOND, attr).is_none() {
+                if bonding::bonding_sysfs_show(BOND, attr, true).is_none() {
                     return Err(attr);
                 }
             }
@@ -1180,3 +1223,398 @@ fn smoke_bond_namespace() -> TestResult {
     })())
 }
 kernel_test_in!("net/bonding", smoke_bond_namespace);
+
+/// Take the LACPDUs, or other slow frames, off a capture queue.
+fn slow_frames(tx: &Tx) -> Vec<Vec<u8>> {
+    let mut frames = core::mem::take(&mut *tx.lock());
+    frames.retain(|f| f.get(12..14) == Some(&[0x88, 0x09][..]));
+    frames
+}
+
+/// A frame comes in on device `name`.
+fn receive(name: &str, mut frame: Vec<u8>) -> Result<iface::RxHandlerResult, &'static str> {
+    let dev = iface::lookup(name).ok_or("the receiving device is gone")?;
+    Ok(iface::run_rx_handler(
+        &dev,
+        &mut frame,
+        &crate::RxMeta::default(),
+        None,
+    ))
+}
+
+/// `n` ticks (100 ms) of the state machines of both ends, what they send
+/// going to the other end.
+fn lacp_ticks(n: usize) -> Result<(), &'static str> {
+    let _rtnl = crate::rtnl::rtnl_lock();
+    for _ in 0..n {
+        for bond in [BOND, PEER_BOND] {
+            bonding::__ad_work_for_test(bond).ok_or("the state machines stopped")?;
+        }
+        for (tx, to) in [(&TX0, P0), (&TX1, P1), (&PTX0, S0), (&PTX1, S1)] {
+            for frame in slow_frames(tx) {
+                if receive(to, frame)? != iface::RxHandlerResult::Consumed {
+                    return Err("a LACPDU was not consumed");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `n` ticks of [`BOND`] alone: its partner is silent.
+fn lonely_ticks(n: usize) -> Result<(), &'static str> {
+    let _rtnl = crate::rtnl::rtnl_lock();
+    for _ in 0..n {
+        bonding::__ad_work_for_test(BOND).ok_or("the state machines stopped")?;
+    }
+    Ok(())
+}
+
+/// Two 802.3ad bonds with the same options, cabled to each other and up.
+fn setup_lacp(more: &[(u16, &[u8])]) -> Result<(), &'static str> {
+    setup_with(bonding::BOND_MODE_8023AD, more)?;
+    iface::unregister(P0);
+    iface::unregister(P1);
+    PTX0.lock().clear();
+    PTX1.lock().clear();
+    iface::register(P0, PMAC0, peer_capture0);
+    iface::register(P1, PMAC1, peer_capture1);
+    let data = bond_data_with(bonding::BOND_MODE_8023AD, more);
+    newlink_as(PEER_BOND, &data).map_err(|_| "the peer's bond")?;
+    enslave_and_up()?;
+    for name in [P0, P1] {
+        carrier(name, true);
+        bonding::enslave(PEER_BOND, name).map_err(|_| "enslave to the peer")?;
+    }
+    if !iface::set_link_state(PEER_BOND, true) {
+        return Err("the peer up");
+    }
+    Ok(())
+}
+
+/// How often `line` stands in `/proc/net/bonding/bondt0`.
+fn proc_lines(line: &str) -> usize {
+    let text = bonding::proc_dev_show(BOND, true);
+    text.lines().filter(|l| l.trim_start() == line).count()
+}
+
+/// Two bonds negotiate one aggregator of two ports; each port ends at 0x3d:
+/// active, aggregatable, in sync, collecting, distributing.
+fn smoke_bond_8023ad_negotiates() -> TestResult {
+    result((|| {
+        setup_lacp(&[])?;
+        lacp_ticks(1)?;
+        // No partner yet: one port carries the bond alone.
+        if show("ad_num_ports") != "1\n" || show("mii_status") != "up\n" {
+            return Err("no port in use before a partner answers");
+        }
+        TX0.lock().clear();
+        TX1.lock().clear();
+        let mut first = Vec::new();
+        for _ in 0..10 {
+            lonely_ticks(1)?;
+            first = slow_frames(&TX1);
+            if !first.is_empty() {
+                break;
+            }
+        }
+        // 14 + 110 bytes to the group, from the slave's own address though
+        // it carries the bond's.
+        let Some(pdu) = first.first() else {
+            return Err("no LACPDU in the first second");
+        };
+        if pdu.len() != 124
+            || pdu[..6] != [0x01, 0x80, 0xc2, 0, 0, 0x02]
+            || pdu[6..12] != MAC1
+            || pdu[14..18] != [1, 1, 1, 20]
+            || pdu[36..38] != [2, 20]
+            || pdu[56..58] != [3, 16]
+        {
+            return Err("the LACPDU does not look like Linux's");
+        }
+        if mac_of(S1) != MAC0 {
+            return Err("the slave does not carry the bond's address");
+        }
+        let (actor, _) = bonding::lacp_pdu_decode(&pdu[14..]).ok_or("LACPDU decode")?;
+        // 1000 Mbit/s full duplex.
+        if actor.system != MAC0 || actor.key != 9 || actor.port != 2 || actor.port_priority != 255 {
+            return Err("the LACPDU names another port");
+        }
+        lacp_ticks(80)?;
+        if proc_lines("port state: 61") != 4 {
+            return Err("the ports and their partners are not all at 0x3d");
+        }
+        if show("ad_num_ports") != "2\n"
+            || show("ad_partner_mac") != "02:00:00:00:b0:11\n"
+            || show("ad_actor_key") != "9\n"
+            || show("ad_partner_key") != "9\n"
+        {
+            return Err("the active aggregator is not the one of both ports");
+        }
+        let used = |name: &str| {
+            bonding::slave_info(name).map(|(_, backup, inactive, _)| !backup && !inactive)
+        };
+        if used(S0) != Some(true) || used(S1) != Some(true) {
+            return Err("a distributing port is not in use");
+        }
+        // The identities are for administrators.
+        let text = bonding::proc_dev_show(BOND, false);
+        if !text.contains("802.3ad info") || text.contains("details actor lacp pdu") {
+            return Err("procfs shows an unprivileged reader too much or too little");
+        }
+        // ARP goes out on one port, with broadcast_neighbor on both.
+        let arps = || {
+            let mut f = frame([0xff; 6]);
+            f[12..14].copy_from_slice(&[0x08, 0x06]);
+            TX0.lock().clear();
+            TX1.lock().clear();
+            let sent = iface::lookup(BOND).is_some_and(|d| d.xmit(&f).is_ok());
+            (sent, TX0.lock().len() + TX1.lock().len())
+        };
+        if arps() != (true, 1) {
+            return Err("ARP was not sent on one port");
+        }
+        store("broadcast_neighbor", "on").map_err(|_| "broadcast_neighbor")?;
+        if arps() != (true, 2) {
+            return Err("broadcast_neighbor did not send ARP on both ports");
+        }
+        // `min_links`, and the port that lost its link.
+        store("min_links", "2").map_err(|_| "min_links")?;
+        if show("mii_status") != "up\n" {
+            return Err("no carrier with min_links ports");
+        }
+        carrier(S1, false);
+        poll(1)?;
+        if show("mii_status") != "down\n" || show("ad_num_ports") != "1\n" {
+            return Err("carrier with fewer ports than min_links");
+        }
+        store("min_links", "1").map_err(|_| "min_links")?;
+        if show("mii_status") != "up\n" {
+            return Err("no carrier with enough ports again");
+        }
+        // Back, it joins the aggregator again.
+        carrier(S1, true);
+        poll(1)?;
+        lacp_ticks(80)?;
+        if show("ad_num_ports") != "2\n" || used(S1) != Some(true) {
+            return Err("the port did not come back");
+        }
+        // A released slave says goodbye: out of sync, not aggregatable.
+        TX1.lock().clear();
+        bonding::release_slave(BOND, S1).map_err(|_| "release s1")?;
+        let last = slow_frames(&TX1).pop().ok_or("no LACPDU on release")?;
+        let (actor, _) = bonding::lacp_pdu_decode(&last[14..]).ok_or("LACPDU decode")?;
+        if actor.state & 0x3c != 0 {
+            return Err("the last LACPDU still aggregates");
+        }
+        lonely_ticks(1)?;
+        if show("ad_num_ports") != "1\n" || show("mii_status") != "up\n" {
+            return Err("the port that stays was lost with the released one");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_8023ad_negotiates);
+
+/// A silent partner times out after 90 s, or 3 s with `lacp_rate` fast; the
+/// port then expires, and 3 s later goes back to its defaults.
+fn smoke_bond_8023ad_partner_timeout() -> TestResult {
+    result((|| {
+        // (lacp_rate, port state, ticks within the timeout)
+        for (rate, state, within) in [(0u8, "port state: 61", 800), (1, "port state: 63", 10)] {
+            let rate = [rate];
+            let more: [(u16, &[u8]); 1] = [(bonding::IFLA_BOND_AD_LACP_RATE, &rate)];
+            setup_lacp(&more)?;
+            lacp_ticks(80)?;
+            if proc_lines(state) != 4 {
+                return Err("the bonds did not negotiate");
+            }
+            lonely_ticks(within)?;
+            if show("ad_num_ports") != "2\n" || proc_lines(state) != 4 {
+                return Err("the partner timed out early");
+            }
+            // At most 90 s (3 s), then 3 s, since the last LACPDU.
+            lonely_ticks(150)?;
+            if proc_lines(state) != 0
+                || show("ad_num_ports") != "1\n"
+                || show("ad_partner_mac") != "00:00:00:00:00:00\n"
+            {
+                return Err("a silent partner did not time out");
+            }
+            // The two in contact again.
+            lacp_ticks(80)?;
+            if proc_lines(state) != 4 {
+                return Err("the bonds did not find each other again");
+            }
+            teardown();
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_8023ad_partner_timeout);
+
+/// `n` ticks of [`BOND`], each slave with a partner of its own that agrees
+/// with whatever the port says.
+fn ticks_with_partners(n: usize, partners: [[u8; 6]; 2]) -> Result<(), &'static str> {
+    for _ in 0..n {
+        lonely_ticks(1)?;
+        for (tx, name, system) in [(&TX0, S0, partners[0]), (&TX1, S1, partners[1])] {
+            for frame in slow_frames(tx) {
+                let Some((port, _)) = bonding::lacp_pdu_decode(&frame[14..]) else {
+                    return Err("not a LACPDU");
+                };
+                let partner = bonding::LacpInfo {
+                    system_priority: 1,
+                    system,
+                    key: 5,
+                    port_priority: 1,
+                    port: port.port,
+                    state: 0x3d,
+                };
+                let mut answer = Vec::from(&[0x01, 0x80, 0xc2, 0, 0, 0x02][..]);
+                answer.extend_from_slice(&system);
+                answer.extend_from_slice(&[0x88, 0x09]);
+                answer.extend_from_slice(&bonding::lacp_pdu_encode(&partner, &port));
+                receive(name, answer)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ports of different partners make two aggregators, of which one is used;
+/// `ad_select` says which.
+fn smoke_bond_8023ad_two_aggregators() -> TestResult {
+    const A: [u8; 6] = [0x02, 0, 0, 0, 0xb1, 1];
+    const B: [u8; 6] = [0x02, 0, 0, 0, 0xb1, 2];
+    result((|| {
+        let backup = |name: &str| bonding::slave_info(name).map(|(_, backup, ..)| backup);
+        setup(bonding::BOND_MODE_8023AD)?;
+        enslave_and_up()?;
+        ticks_with_partners(60, [A, B])?;
+        if show("ad_num_ports") != "1\n" || proc_lines("Aggregator ID: 1") != 2 {
+            // One in the master's part, one in the first slave's.
+            return Err("not one port in the first aggregator");
+        }
+        if show("ad_partner_mac") != "02:00:00:00:b1:01\n"
+            || (backup(S0), backup(S1)) != (Some(false), Some(true))
+        {
+            return Err("the first aggregator is not the one in use");
+        }
+        // On the port that is not in use only link-local frames go on.
+        if receive(S1, frame(MAC0))? != iface::RxHandlerResult::Exact {
+            return Err("a frame on an inactive port was taken");
+        }
+        // "stable" changes only when the aggregator loses its last port.
+        iface::set_link_metadata(S1, true, Some(10_000), Some(iface::LinkDuplex::Full));
+        ticks_with_partners(60, [A, B])?;
+        if backup(S0) != Some(false) {
+            return Err("stable left a good aggregator");
+        }
+        carrier(S0, false);
+        poll(1)?;
+        ticks_with_partners(60, [A, B])?;
+        if show("ad_partner_mac") != "02:00:00:00:b1:02\n" || backup(S1) != Some(false) {
+            return Err("no other aggregator after the first lost its port");
+        }
+        if show("mii_status") != "up\n" {
+            return Err("no carrier on the second aggregator");
+        }
+        carrier(S0, true);
+        poll(1)?;
+        ticks_with_partners(60, [A, B])?;
+        if backup(S0) != Some(true) || backup(S1) != Some(false) {
+            return Err("stable went back to the first aggregator");
+        }
+        teardown();
+        // "bandwidth" goes to the faster one as soon as it is there.
+        setup_with(
+            bonding::BOND_MODE_8023AD,
+            &[(bonding::IFLA_BOND_AD_SELECT, &[1])],
+        )?;
+        enslave_and_up()?;
+        ticks_with_partners(60, [A, B])?;
+        if backup(S0) != Some(false) {
+            return Err("bandwidth: equal aggregators are not left as they are");
+        }
+        iface::set_link_metadata(S1, true, Some(10_000), Some(iface::LinkDuplex::Full));
+        ticks_with_partners(60, [A, B])?;
+        if (backup(S0), backup(S1)) != (Some(true), Some(false)) {
+            return Err("bandwidth did not choose the faster aggregator");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_8023ad_two_aggregators);
+
+/// The actor's identity by option, `lacp_active` off, and the answer to a
+/// marker PDU.
+fn smoke_bond_8023ad_actor_and_marker() -> TestResult {
+    result((|| {
+        let system = [0x02, 0, 0, 0, 0xb2, 7];
+        let key = 3u16.to_ne_bytes();
+        setup_with(
+            bonding::BOND_MODE_8023AD,
+            &[
+                (bonding::IFLA_BOND_AD_USER_PORT_KEY, &key),
+                (bonding::IFLA_BOND_AD_ACTOR_SYSTEM, &system),
+                (bonding::IFLA_BOND_AD_LACP_ACTIVE, &[0]),
+            ],
+        )?;
+        enslave_and_up()?;
+        let sent = || {
+            slow_frames(&TX0)
+                .pop()
+                .and_then(|f| bonding::lacp_pdu_decode(&f[14..]))
+                .map(|(actor, _)| actor)
+        };
+        lonely_ticks(10)?;
+        let actor = sent().ok_or("no LACPDU")?;
+        // The user's key above that of 1000 Mbit/s full duplex (3 * 64 + 9);
+        // not LACP_Activity.
+        if actor.system != system || actor.key != 201 || actor.state & 1 != 0 {
+            return Err("the LACPDU does not carry the options");
+        }
+        // Passive, it speaks only when spoken to.
+        lonely_ticks(40)?;
+        let _ = sent();
+        lonely_ticks(400)?;
+        if sent().is_some() {
+            return Err("a passive port with no partner keeps talking");
+        }
+        // A changed identity is told at once.
+        store("ad_actor_sys_prio", "100").map_err(|_| "ad_actor_sys_prio")?;
+        store("ad_actor_system", "00:00:00:00:00:00").map_err(|_| "ad_actor_system")?;
+        lonely_ticks(4)?;
+        let actor = sent().ok_or("no LACPDU for the new identity")?;
+        if actor.system != MAC0 || actor.system_priority != 100 {
+            return Err("the LACPDU has the old identity");
+        }
+        // `ad_marker_info_received`: the same PDU back as a response.
+        let mut marker = Vec::from(&[0x01, 0x80, 0xc2, 0, 0, 0x02][..]);
+        marker.extend_from_slice(&PEER);
+        marker.extend_from_slice(&[0x88, 0x09, 2, 1, 1, 16]);
+        marker.resize(124, 0x5a);
+        if receive(S1, marker.clone())? != iface::RxHandlerResult::Consumed {
+            return Err("a marker PDU was not consumed");
+        }
+        let mut want = marker.clone();
+        want[6..12].copy_from_slice(&MAC1);
+        want[16] = 2;
+        if slow_frames(&TX1).pop() != Some(want) {
+            return Err("the marker was not answered");
+        }
+        // Another slow protocol, or a short PDU, is not the bond's.
+        marker[14] = 3;
+        if receive(S1, marker.clone())? == iface::RxHandlerResult::Consumed {
+            return Err("an OAM PDU was consumed");
+        }
+        marker[14] = 1;
+        marker.truncate(100);
+        if receive(S1, marker)? == iface::RxHandlerResult::Consumed {
+            return Err("a short LACPDU was consumed");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_8023ad_actor_and_marker);

@@ -18,7 +18,7 @@ use super::main::{
     bond_set_carrier, slave_dev_is_up,
 };
 use super::{
-    dev_valid_name, monitor, BondDev, BOND_DEFAULT_MIIMON, BOND_LINK_UP, BOND_MAX_ARP_TARGETS,
+    ad, dev_valid_name, monitor, BondDev, BOND_DEFAULT_MIIMON, BOND_LINK_UP, BOND_MAX_ARP_TARGETS,
     BOND_MODE_8023AD, BOND_MODE_ACTIVEBACKUP, BOND_MODE_ALB, BOND_MODE_ROUNDROBIN, BOND_MODE_TLB,
     BOND_TX_QUEUES, EACCES, EBUSY, EINVAL, ENODEV, ENOTEMPTY, EOPNOTSUPP, EPERM,
 };
@@ -449,12 +449,23 @@ fn set_value(bond: &Arc<BondDev>, id: Opt, val: u64) -> Result<(), i32> {
         Opt::ArpInterval | Opt::ArpValidate | Opt::ArpAllTargets if val != 0 => {
             return unsupported();
         }
-        // No LACP state machine: only what the bond does without one.
-        Opt::LacpActive | Opt::CoupledControl if val != 1 => return unsupported(),
-        Opt::LacpStrict | Opt::BroadcastNeigh | Opt::AdUserPortKey if val != 0 => {
-            return unsupported();
+        Opt::LacpActive | Opt::LacpRate => {
+            let mut s = bond.state.lock();
+            if id == Opt::LacpActive {
+                s.params.lacp_active = byte;
+            } else {
+                s.params.lacp_fast = byte;
+            }
+            ad::update_lacp_state(&mut s);
         }
-        Opt::AdActorSysPrio if val != 65535 => return unsupported(),
+        Opt::LacpStrict => {
+            bond.state.lock().params.lacp_strict = byte;
+            bond_set_carrier(bond);
+        }
+        Opt::AdActorSysPrio => {
+            bond.state.lock().params.ad_actor_sys_prio = val as u16;
+            ad::update_ad_actor_settings(bond);
+        }
         _ => {
             let mut s = bond.state.lock();
             let p = &mut s.params;
@@ -463,7 +474,6 @@ fn set_value(bond: &Arc<BondDev>, id: Opt, val: u64) -> Result<(), i32> {
                 Opt::XmitHash => p.xmit_policy = byte,
                 Opt::FailOverMac => p.fail_over_mac = byte,
                 Opt::MissedMax => p.missed_max = byte,
-                Opt::LacpRate => p.lacp_fast = byte,
                 Opt::AdSelect => p.ad_select = byte,
                 Opt::NumPeerNotif => p.num_peer_notif = byte,
                 Opt::ResendIgmp => p.resend_igmp = word,
@@ -472,12 +482,10 @@ fn set_value(bond: &Arc<BondDev>, id: Opt, val: u64) -> Result<(), i32> {
                 Opt::ArpInterval => p.arp_interval = word,
                 Opt::ArpValidate => p.arp_validate = word,
                 Opt::ArpAllTargets => p.arp_all_targets = word,
-                Opt::LacpActive => p.lacp_active = byte,
-                Opt::LacpStrict => p.lacp_strict = byte,
                 Opt::CoupledControl => p.coupled_control = byte,
                 Opt::BroadcastNeigh => p.broadcast_neighbor = byte,
+                // Goes into the ports as slaves join (`bond_3ad_bind_slave`).
                 Opt::AdUserPortKey => p.ad_user_port_key = val as u16,
-                Opt::AdActorSysPrio => p.ad_actor_sys_prio = val as u16,
                 // Handled above or by `set_raw`.
                 _ => return Err(EINVAL),
             }
@@ -572,7 +580,7 @@ fn set_raw(bond: &Arc<BondDev>, id: Opt, input: Input<'_>) -> Result<(), i32> {
             }
             unsupported()
         }
-        (Opt::AdActorSystem, input) => ad_actor_system_set(input),
+        (Opt::AdActorSystem, input) => ad_actor_system_set(bond, input),
         (Opt::Primary, Input::Str(text)) => {
             primary_set(bond, text.split('\n').next().unwrap_or(""));
             Ok(())
@@ -632,8 +640,9 @@ fn arp_ip_target_set(bond: &BondDev, input: Input<'_>) -> Result<(), i32> {
     Ok(())
 }
 
-/// `bond_option_ad_actor_system_set`: not a multicast address.
-fn ad_actor_system_set(input: Input<'_>) -> Result<(), i32> {
+/// `bond_option_ad_actor_system_set`: not a multicast address; all zeroes is
+/// the bond's own.
+fn ad_actor_system_set(bond: &BondDev, input: Input<'_>) -> Result<(), i32> {
     let mut mac = [0u8; 6];
     match input {
         Input::Val(raw) => mac.copy_from_slice(&raw.to_ne_bytes()[..6]),
@@ -650,10 +659,8 @@ fn ad_actor_system_set(input: Input<'_>) -> Result<(), i32> {
     if mac[0] & 1 != 0 {
         return Err(EINVAL);
     }
-    // All zeroes is the default: the bond's own address.
-    if mac != [0; 6] {
-        return unsupported();
-    }
+    bond.state.lock().params.ad_actor_system = mac;
+    ad::update_ad_actor_settings(bond);
     Ok(())
 }
 

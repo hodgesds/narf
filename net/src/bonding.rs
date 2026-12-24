@@ -13,8 +13,8 @@
 //! slave, carrier), `xmit` (its transmit and receive paths), `hash` (its
 //! transmit hash), `monitor` (its works), `options` (`bond_options.c`),
 //! `netlink` (`bond_netlink.c`), `sysfs` (`bond_sysfs.c`), `proc`
-//! (`bond_procfs.c`), `ad` (the LACPDU codec of `bond_3ad.c`) and `alb`
-//! (the load accounting of `bond_alb.c`).
+//! (`bond_procfs.c`), `ad` (`bond_3ad.c`: LACP) and `alb` (the load
+//! accounting of `bond_alb.c`).
 //!
 //! # Locking
 //!
@@ -36,12 +36,9 @@
 //!
 //! # What is not here yet
 //!
-//! 802.3ad spreads its traffic by hash over every slave that is up, but does
-//! not negotiate; `balance-tlb` and `balance-alb` pick the
-//! least loaded slave per frame, and `balance-alb` does not balance received
-//! traffic. ARP monitoring and the LACP settings without a state machine
-//! behind them are checked as Linux checks them, then refused
-//! (-EOPNOTSUPP), never stored and ignored.
+//! `balance-tlb` and `balance-alb` pick the least loaded slave per frame, and
+//! `balance-alb` does not balance received traffic. ARP monitoring is checked
+//! as Linux checks it, then refused (-EOPNOTSUPP), never stored and ignored.
 
 extern crate alloc;
 
@@ -83,7 +80,10 @@ pub use sysfs::{
 };
 
 #[cfg(any(test, feature = "kernel-test"))]
-pub use monitor::{__mii_monitor_for_test, __set_manual_works_for_test, __works_pending_for_test};
+pub use monitor::{
+    __ad_work_for_test, __mii_monitor_for_test, __set_manual_works_for_test,
+    __works_pending_for_test,
+};
 
 /// `enum bond_mode` (include/uapi/linux/if_bonding.h).
 pub const BOND_MODE_ROUNDROBIN: u8 = 0;
@@ -268,6 +268,11 @@ struct Slave {
     backup: bool,
     /// Received frames are not the bond's (`bond_is_slave_inactive`).
     inactive: bool,
+    /// The 802.3ad port does not collect (`bond_is_slave_rx_disabled`).
+    rx_disabled: bool,
+    /// The role or `rx_disabled` changed and listeners were not told yet.
+    should_notify: bool,
+    should_notify_rx: bool,
     /// `None` is `SPEED_UNKNOWN` / `DUPLEX_UNKNOWN`.
     speed: Option<u32>,
     duplex: Option<LinkDuplex>,
@@ -278,6 +283,8 @@ struct Slave {
     rx: RxMode,
     /// Bytes sent through this slave (balance-tlb / balance-alb).
     tx_bytes: u64,
+    /// The port and aggregator of an 802.3ad bond's slave (`ad_info`).
+    ad: ad::AdSlave,
 }
 
 /// What `BondDev::state` guards.
@@ -299,6 +306,8 @@ struct BondState {
     send_peer_notif: u32,
     /// The bond device's own receive mode.
     rx_mode: RxMode,
+    /// `ad_info`: 802.3ad.
+    ad: ad::AdBond,
 }
 
 impl BondState {
@@ -324,6 +333,7 @@ struct BondDev {
     ifindex: u32,
     state: IrqSafeSpinLock<BondState>,
     mii_work: DelayedWork,
+    ad_work: DelayedWork,
     mcast_work: DelayedWork,
 }
 
@@ -522,8 +532,10 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
             igmp_retrans: 0,
             send_peer_notif: 0,
             rx_mode: RxMode::default(),
+            ad: ad::AdBond::default(),
         }),
         mii_work: monitor::mii_work(),
+        ad_work: monitor::ad_work(),
         mcast_work: monitor::mcast_work(),
     });
     {

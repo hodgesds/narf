@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use super::options::{bond_opt_set, Input, Opt};
 use super::{
-    bond_by_name, valid_ether_addr, BondDev, BOND_MODE_8023AD, EADDRNOTAVAIL, EINVAL, ENODEV,
+    ad, bond_by_name, valid_ether_addr, BondDev, BOND_MODE_8023AD, EADDRNOTAVAIL, EINVAL, ENODEV,
     ERANGE,
 };
 use crate::iface;
@@ -269,9 +269,10 @@ fn put_u32(out: &mut Vec<u8>, kind: u16, val: u32) {
 /// `bond_fill_info`: the `IFLA_INFO_DATA` attributes.
 pub(super) fn bond_fill_info(name: &str) -> Option<Vec<u8>> {
     let bond = bond_by_name(name)?;
-    let (p, active, primary) = {
+    let (p, active, primary, aggregator) = {
         let s = bond.state.lock();
-        (s.params.clone(), s.curr_active, s.primary)
+        let aggregator = ad::active_agg_info(&s.slaves);
+        (s.params.clone(), s.curr_active, s.primary, aggregator)
     };
     let mut out = Vec::new();
     put_u8(&mut out, IFLA_BOND_MODE, p.mode);
@@ -325,6 +326,21 @@ pub(super) fn bond_fill_info(name: &str) -> Option<Vec<u8>> {
         let key = p.ad_user_port_key.to_ne_bytes();
         put_attr(&mut out, IFLA_BOND_AD_USER_PORT_KEY, &key);
         put_attr(&mut out, IFLA_BOND_AD_ACTOR_SYSTEM, &p.ad_actor_system);
+        if let Some(info) = aggregator {
+            // IFLA_BOND_AD_INFO_AGGREGATOR, _NUM_PORTS, _ACTOR_KEY,
+            // _PARTNER_KEY, _PARTNER_MAC.
+            let mut nest = Vec::new();
+            for (kind, val) in [
+                (1, info.aggregator_id),
+                (2, info.ports),
+                (3, info.actor_key),
+                (4, info.partner_key),
+            ] {
+                put_attr(&mut nest, kind, &val.to_ne_bytes());
+            }
+            put_attr(&mut nest, 5, &info.partner_system);
+            put_attr(&mut out, IFLA_BOND_AD_INFO, &nest);
+        }
     }
     Some(out)
 }

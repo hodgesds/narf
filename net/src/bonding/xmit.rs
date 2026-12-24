@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use super::main::slave_dev_is_up;
 use super::{
-    alb, bond_by_id, bond_of_ifindex, hash, BondDev, BondState, BOND_LINK_UP, BOND_MODE_8023AD,
+    ad, alb, bond_by_id, bond_of_ifindex, hash, BondDev, BondState, BOND_LINK_UP, BOND_MODE_8023AD,
     BOND_MODE_ACTIVEBACKUP, BOND_MODE_ALB, BOND_MODE_BROADCAST, BOND_MODE_TLB, BOND_MODE_XOR,
     BOND_TX_QUEUES,
 };
@@ -189,19 +189,40 @@ fn roundrobin_slave_get(bond: &BondDev, frame: &[u8]) -> Option<NetIfaceSnapshot
     None
 }
 
-/// `bond_xmit_broadcast`: a copy on every slave whose link is up; one that
-/// took it is enough.
+/// `bond_should_broadcast_neighbor`: with `broadcast_neighbor` an 802.3ad
+/// bond sends ARP and IPv6 neighbour solicitations and advertisements on
+/// every port of the active aggregator.
+fn should_broadcast_neighbor(bond: &BondDev, frame: &[u8]) -> bool {
+    if bond.state.lock().params.broadcast_neighbor == 0 {
+        return false;
+    }
+    match frame[12..14] {
+        [0x08, 0x06] => true,
+        // IPPROTO_ICMPV6 with NDISC_NEIGHBOUR_SOLICITATION or
+        // NDISC_NEIGHBOUR_ADVERTISEMENT right behind the IPv6 header.
+        [0x86, 0xdd] => {
+            frame.get(ETH_HDR_LEN + 6) == Some(&58)
+                && matches!(frame.get(ETH_HDR_LEN + 40), Some(135 | 136))
+        }
+        _ => false,
+    }
+}
+
+/// `bond_xmit_broadcast`: a copy on every slave whose link is up
+/// (`usable_only`: of the usable ones); one that took it is enough.
 fn xmit_broadcast(
     bond: &BondDev,
     frame: &[u8],
     meta: crate::TxMeta,
     info: iface::TxSkbInfo,
+    usable_only: bool,
 ) -> Result<(), ()> {
     let slaves: Vec<u32> = {
         let s = bond.state.lock();
         s.slaves
             .iter()
             .filter(|sl| sl.link == BOND_LINK_UP)
+            .filter(|sl| !usable_only || s.usable.contains(&sl.ifindex))
             .map(|sl| sl.ifindex)
             .collect()
     };
@@ -243,7 +264,10 @@ pub(super) fn bond_hard_start_xmit(
     }
     let mode = bond.state.lock().params.mode;
     let slave = match mode {
-        BOND_MODE_BROADCAST => return xmit_broadcast(&bond, frame, meta, info),
+        BOND_MODE_BROADCAST => return xmit_broadcast(&bond, frame, meta, info, false),
+        BOND_MODE_8023AD if should_broadcast_neighbor(&bond, frame) => {
+            return xmit_broadcast(&bond, frame, meta, info, true);
+        }
         BOND_MODE_ACTIVEBACKUP => {
             let chosen = {
                 let s = bond.state.lock();
@@ -317,18 +341,15 @@ pub(super) fn bond_handle_frame(
     if frame.len() < ETH_HDR_LEN {
         return Consumed;
     }
-    let (mode, inactive) = {
+    let (mode, inactive, open) = {
         let s = bond.state.lock();
         let Some(sl) = s.slave(slave.ifindex) else {
             return Pass(None);
         };
-        (s.params.mode, sl.inactive)
+        (s.params.mode, sl.inactive, s.open)
     };
-    // `bond_3ad_lacpdu_recv`: slow protocols are not delivered up.
-    if mode == BOND_MODE_8023AD
-        && frame[12..14] == [0x88, 0x09]
-        && super::ad::lacp_pdu_decode(&frame[ETH_HDR_LEN..]).is_some()
-    {
+    // `bond->recv_probe`, set while the bond is up.
+    if open && mode == BOND_MODE_8023AD && ad::bond_3ad_lacpdu_recv(&bond, slave.ifindex, frame) {
         return Consumed;
     }
     let multicast = frame[0] & 1 != 0;

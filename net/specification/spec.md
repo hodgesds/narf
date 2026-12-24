@@ -3182,9 +3182,9 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
 - Locks: `rtnl_lock` serializes every change. `BondDev::state` is a short
   spinlock over the parameters and slaves, never held over a transmit, an
   interface setter, a notifier or the proc and sysfs hooks. Works
-  (`mii_work`, `mcast_work`, one ordered workqueue "bonding") only try rtnl
-  and come back after a jiffy; a pending work holds a reference on its
-  bond, and none is queued once the bond is closed.
+  (`mii_work`, `ad_work`, `mcast_work`, one ordered workqueue "bonding") only
+  try rtnl and come back after a jiffy; a pending work holds a reference on
+  its bond, and none is queued once the bond is closed.
 - Enslave (`bonding::enslave`; `IFLA_MASTER`; `+<slave>` in
   `bonding/slaves`): -EPERM for an up slave, the bond itself or a CAN
   device, -EBUSY for a device with another master or `rx_handler`,
@@ -3207,10 +3207,8 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   -ERANGE for an attribute shorter than its type. Not implemented, and
   therefore -EOPNOTSUPP after those checks unless set to what the bond does
   anyway: ARP and NS monitoring (`arp_interval`, `arp_validate`,
-  `arp_all_targets`, `arp_ip_target`, `ns_ip6_target`), `lacp_active` off,
-  `lacp_strict`, `coupled_control` off, `broadcast_neighbor`,
-  `ad_actor_sys_prio`, `ad_user_port_key`, `ad_actor_system`. `lacp_rate`,
-  `ad_select`, `arp_missed_max` and `lp_interval` are stored and reported.
+  `arp_all_targets`, `arp_ip_target`, `ns_ip6_target`). `arp_missed_max` and
+  `lp_interval` are stored and reported.
 - Link monitor (`bond_mii_monitor`, every `miimon` ms while the bond is
   up): a slave's link goes up, fail, down, back; `updelay`, `downdelay`
   and `peer_notif_delay` count its rounds. The up delay is ignored while no
@@ -3236,12 +3234,30 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   VLAN tag. On an inactive slave a link-local one (LLDP) stays with the
   slave (`RxHandlerResult::Pass`) and the rest reaches only packet sockets
   bound to the slave (`RxHandlerResult::Exact`), unless `all_slaves_active`.
-- Carrier while a slave's link is up; 802.3ad needs `min_links` of them.
-  Speed is the sum over the slaves that transmit, in broadcast the lowest.
-- 802.3ad does not negotiate yet: LACPDUs are checked and consumed, none is
-  sent. balance-alb does not balance received traffic yet.
+- Carrier while a slave's link is up; 802.3ad needs an active aggregator
+  with `min_links` enabled ports (`lacp_strict`: that collect and
+  distribute). Speed is the sum over the slaves that transmit, in broadcast
+  the lowest.
+- 802.3ad (`ad`, `bond_3ad.c`): each slave is a port and lends the bond one
+  aggregator. While the bond is up the receive, periodic, selection, mux,
+  transmit and churn machines run every 100 ms, and the receive machine for
+  each LACPDU. LACPDUs are 124 byte frames from the slave's own address to
+  01:80:c2:00:00:02, at most one per 300 ms, every 1 s or 30 s as the partner
+  asks (`lacp_active` off: only to a partner that is active). A partner times
+  out after 3 s (`lacp_rate` fast) or 90 s. A port of a partner that does not
+  answer is an aggregator of its own; one of them is used. `ad_select`
+  chooses the active aggregator: `stable` (kept until it has no port or
+  partner), `bandwidth`, `count`, `actor_port_prio`. Only its ports, once
+  they distribute, transmit; with `coupled_control` off a port collects
+  before it distributes. `broadcast_neighbor` sends ARP and IPv6 neighbour
+  discovery on all of them. `ad_actor_system`, `ad_actor_sys_prio` and
+  `ad_user_port_key` are the actor's identity. A marker PDU is answered on
+  the slave it came in on; other slow protocols are not touched.
+- balance-alb does not balance received traffic yet.
 - `bond_fill_info`, `/sys/class/net/<bond>/bonding/*` (`BOND_SYSFS_ATTRS`)
-  and `/proc/net/bonding/<bond>` report the state in Linux's formats.
+  and `/proc/net/bonding/<bond>` report the state in Linux's formats; sysfs
+  and procfs show the LACP identities of both ends to a reader with
+  `CAP_NET_ADMIN` only.
 
 ### Dummy devices (`dummy`, Linux `drivers/net/dummy.c`)
 

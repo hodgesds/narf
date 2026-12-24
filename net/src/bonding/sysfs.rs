@@ -12,7 +12,7 @@ use core::fmt::Write;
 
 use super::options::{bond_opt_set, opt_by_name, opt_val_name, Input, Opt};
 use super::{
-    bond_by_name, bond_destroy, bond_newlink, bonds_in, dev_valid_name, netdev_event,
+    ad, bond_by_name, bond_destroy, bond_newlink, bonds_in, dev_valid_name, netdev_event,
     BOND_MODE_8023AD, EINVAL, ENODEV, EPERM,
 };
 use crate::netdev_notifier as nn;
@@ -76,6 +76,19 @@ fn line_of(items: impl Iterator<Item = String>) -> String {
     out
 }
 
+/// "%pM\n".
+fn mac_line(m: &[u8; 6]) -> String {
+    alloc::format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\n",
+        m[0],
+        m[1],
+        m[2],
+        m[3],
+        m[4],
+        m[5]
+    )
+}
+
 /// `bonding_show_bonds`: the bonds of network namespace `net_ns_id`.
 pub fn masters_show(net_ns_id: u64) -> String {
     line_of(bonds_in(net_ns_id).iter().map(|b| b.name.clone()))
@@ -115,13 +128,17 @@ pub fn masters_store(net_ns_id: u64, buf: &[u8]) -> Result<(), i32> {
 }
 
 /// The `show` functions of `per_bond_attrs`; `None` for an unknown file or a
-/// bond that is gone.
-pub fn bonding_sysfs_show(bond_name: &str, attr: &str) -> Option<String> {
+/// bond that is gone. Without `net_admin`, the reader's
+/// `capable(CAP_NET_ADMIN)`, the keys, the partner's address and the actor's
+/// settings of 802.3ad read empty.
+pub fn bonding_sysfs_show(bond_name: &str, attr: &str, net_admin: bool) -> Option<String> {
     let bond = bond_by_name(bond_name)?;
     let carrier = bond.dev().is_some_and(|d| d.carrier);
     let s = bond.state.lock();
     let p = &s.params;
     let ad = p.mode == BOND_MODE_8023AD;
+    // `bond_3ad_get_active_agg_info`.
+    let active = ad::active_agg_info(&s.slaves);
     // "%s %d\n" of an option's value.
     let named = |opt: Opt, val: u8| alloc::format!("{} {}\n", opt_val_name(opt, val.into()), val);
     let slave = |ifindex: u32| {
@@ -163,21 +180,18 @@ pub fn bonding_sysfs_show(bond_name: &str, attr: &str) -> Option<String> {
         "mii_status" => {
             return Some(String::from(if carrier { "up\n" } else { "down\n" }));
         }
-        "ad_actor_system" if ad => {
-            let m = p.ad_actor_system;
-            let _ = writeln!(
-                out,
-                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                m[0], m[1], m[2], m[3], m[4], m[5]
-            );
-            return Some(out);
+        "ad_actor_system" if ad && net_admin => return Some(mac_line(&p.ad_actor_system)),
+        // 0, and no partner, without an active aggregator.
+        "ad_aggregator" if ad => active.map_or(0, |i| i.aggregator_id.into()),
+        "ad_num_ports" if ad => active.map_or(0, |i| i.ports.into()),
+        "ad_actor_key" if ad && net_admin => active.map_or(0, |i| i.actor_key.into()),
+        "ad_partner_key" if ad && net_admin => active.map_or(0, |i| i.partner_key.into()),
+        "ad_partner_mac" if ad && net_admin => {
+            return Some(active.map_or(out, |i| mac_line(&i.partner_system)));
         }
-        // `bond_3ad_get_active_agg_info` fails: there is no aggregator.
-        "ad_aggregator" | "ad_num_ports" | "ad_actor_key" | "ad_partner_key" if ad => 0,
-        "ad_actor_sys_prio" if ad => p.ad_actor_sys_prio.into(),
-        "ad_user_port_key" if ad => p.ad_user_port_key.into(),
-        // The files of another mode read empty, and so does the partner of no
-        // aggregator.
+        "ad_actor_sys_prio" if ad && net_admin => p.ad_actor_sys_prio.into(),
+        "ad_user_port_key" if ad && net_admin => p.ad_user_port_key.into(),
+        // The files of another mode, or of no administrator, read empty.
         "ad_aggregator" | "ad_num_ports" | "ad_actor_key" | "ad_partner_key" | "ad_partner_mac"
         | "ad_actor_sys_prio" | "ad_actor_system" | "ad_user_port_key" => return Some(out),
         "arp_interval" => p.arp_interval,

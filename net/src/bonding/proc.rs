@@ -14,9 +14,9 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::options::{opt_val_name, Opt};
 use super::{
-    bond_by_name, BondDev, BondState, Slave, BONDS, BOND_FOM_NONE, BOND_LINK_BACK, BOND_LINK_DOWN,
-    BOND_LINK_FAIL, BOND_LINK_UP, BOND_MODE_8023AD, BOND_MODE_ACTIVEBACKUP, BOND_MODE_ALB,
-    BOND_MODE_BROADCAST, BOND_MODE_ROUNDROBIN, BOND_MODE_TLB, BOND_MODE_XOR,
+    ad, bond_by_name, BondDev, BondState, Slave, BONDS, BOND_FOM_NONE, BOND_LINK_BACK,
+    BOND_LINK_DOWN, BOND_LINK_FAIL, BOND_LINK_UP, BOND_MODE_8023AD, BOND_MODE_ACTIVEBACKUP,
+    BOND_MODE_ALB, BOND_MODE_BROADCAST, BOND_MODE_ROUNDROBIN, BOND_MODE_TLB, BOND_MODE_XOR,
 };
 use crate::iface::LinkDuplex;
 
@@ -74,8 +74,10 @@ fn link_status(link: u8) -> &'static str {
     }
 }
 
-/// `bond_info_seq_show`: `/proc/net/bonding/<bond>`.
-pub fn proc_dev_show(name: &str) -> String {
+/// `bond_info_seq_show`: `/proc/net/bonding/<bond>`. `net_admin` is the
+/// reader's `capable(CAP_NET_ADMIN)`, without which the LACP identities of
+/// both ends stay out.
+pub fn proc_dev_show(name: &str, net_admin: bool) -> String {
     let mut out = String::new();
     let Some(bond) = bond_by_name(name) else {
         return out;
@@ -83,9 +85,16 @@ pub fn proc_dev_show(name: &str) -> String {
     let carrier = bond.dev().is_some_and(|d| d.carrier);
     let _ = writeln!(out, "Ethernet Channel Bonding Driver: v5.4.0\n");
     let s = bond.state.lock();
+    let ad = s.params.mode == BOND_MODE_8023AD;
     let _ = show_master(&mut out, &s, carrier);
+    if ad {
+        let _ = show_ad_master(&mut out, name, &s, net_admin);
+    }
     for slave in &s.slaves {
         let _ = show_slave(&mut out, slave);
+        if ad {
+            let _ = show_ad_slave(&mut out, &s, slave, net_admin);
+        }
     }
     out
 }
@@ -148,4 +157,88 @@ fn show_slave(out: &mut String, slave: &Slave) -> core::fmt::Result {
         m[0], m[1], m[2], m[3], m[4], m[5]
     )?;
     writeln!(out, "Slave queue ID: {}", slave.queue_id)
+}
+
+/// "%pM".
+struct Mac<'a>(&'a [u8; 6]);
+
+impl core::fmt::Display for Mac<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let m = self.0;
+        write!(
+            f,
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            m[0], m[1], m[2], m[3], m[4], m[5]
+        )
+    }
+}
+
+/// The 802.3ad part of `bond_info_show_master`.
+fn show_ad_master(
+    out: &mut String,
+    name: &str,
+    s: &BondState,
+    net_admin: bool,
+) -> core::fmt::Result {
+    let p = &s.params;
+    let on_off = |on: u8| if on != 0 { "on" } else { "off" };
+    writeln!(out, "\n802.3ad info")?;
+    writeln!(out, "LACP active: {}", on_off(p.lacp_active))?;
+    let rate = if p.lacp_fast != 0 { "fast" } else { "slow" };
+    writeln!(out, "LACP rate: {rate}")?;
+    writeln!(out, "Min links: {}", p.min_links)?;
+    let policy = opt_val_name(Opt::AdSelect, p.ad_select.into());
+    writeln!(out, "Aggregator selection policy (ad_select): {policy}")?;
+    if !net_admin {
+        return Ok(());
+    }
+    writeln!(out, "System priority: {}", s.ad.sys_priority)?;
+    writeln!(out, "System MAC address: {}", Mac(&s.ad.system))?;
+    let Some(info) = ad::active_agg_info(&s.slaves) else {
+        return writeln!(out, "bond {name} has no active aggregator");
+    };
+    writeln!(out, "Active Aggregator Info:")?;
+    writeln!(out, "\tAggregator ID: {}", info.aggregator_id)?;
+    writeln!(out, "\tNumber of ports: {}", info.ports)?;
+    writeln!(out, "\tActor Key: {}", info.actor_key)?;
+    writeln!(out, "\tPartner Key: {}", info.partner_key)?;
+    writeln!(out, "\tPartner Mac Address: {}", Mac(&info.partner_system))
+}
+
+/// The 802.3ad part of `bond_info_show_slave`.
+fn show_ad_slave(
+    out: &mut String,
+    s: &BondState,
+    slave: &Slave,
+    net_admin: bool,
+) -> core::fmt::Result {
+    let Some(id) = ad::aggregator_id(&s.slaves, slave) else {
+        return writeln!(out, "Aggregator ID: N/A");
+    };
+    let port = &slave.ad.port;
+    writeln!(out, "Aggregator ID: {id}")?;
+    writeln!(out, "Actor Churn State: {}", port.churn_actor_state.desc())?;
+    writeln!(
+        out,
+        "Partner Churn State: {}",
+        port.churn_partner_state.desc()
+    )?;
+    writeln!(out, "Actor Churned Count: {}", port.churn_actor_count)?;
+    writeln!(out, "Partner Churned Count: {}", port.churn_partner_count)?;
+    if !net_admin {
+        return Ok(());
+    }
+    for (title, key, info) in [
+        ("actor", "port key", &port.actor),
+        ("partner", "oper key", &port.partner),
+    ] {
+        writeln!(out, "details {title} lacp pdu:")?;
+        writeln!(out, "    system priority: {}", info.system_priority)?;
+        writeln!(out, "    system mac address: {}", Mac(&info.system))?;
+        writeln!(out, "    {key}: {}", info.key)?;
+        writeln!(out, "    port priority: {}", info.port_priority)?;
+        writeln!(out, "    port number: {}", info.port)?;
+        writeln!(out, "    port state: {}", info.state)?;
+    }
+    Ok(())
 }
