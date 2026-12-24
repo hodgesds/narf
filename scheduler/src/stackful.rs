@@ -2098,6 +2098,8 @@ unsafe fn try_direct_handoff(
             }
         };
 
+        crate::core_sched::switched_to(cpu, &target.cell);
+
         let root_sched = crate::current_sched_snapshot(cpu);
         // The root's slot stays in its executor's frame while the target
         // runs, so no run-queue scan finds it. Keep what a wake-preemption
@@ -5381,6 +5383,8 @@ unsafe fn yield_current_stackful_from(
     // SAFETY: p is the live current task and ctx its exclusive context save
     // slot; both remain pinned across the complete switch round trip.
     let direct = if masked_trap_park
+        // An evicted CPU picks again, whoever is next.
+        || crate::core_sched::must_leave(cpu)
         || unsafe { &*p }
             .user_scheduling
             .as_ref()
@@ -5767,7 +5771,8 @@ pub unsafe fn maybe_resched_syscall_exit() {
     // SAFETY: p is pinned by this CPU's in-flight own-stack poll.
     let deferred_resched = unsafe { consume_syscall_exit_hint(&(*p).need_resched) }
         | crate::user_policy::take_request(cpu)
-        | policy_resched;
+        | policy_resched
+        | crate::core_sched::must_leave(cpu);
     // Both hints are cold in the ordinary syscall path.  Avoid an
     // unconditional RMW when they are clear: the per-CPU byte arrays share
     // cache lines, so `swap(false)` made independent CPUs contend on every
@@ -5903,8 +5908,11 @@ pub unsafe fn finish_user_return() {
         unsafe { narf_arch::disable_interrupts() };
         let deferred = narf_lib::deferred_wake::has_pending_local();
         let mut notified = crate::wake_notification_pending(cpu);
-        let requested =
-            crate::need_resched_pending(cpu) || task.need_resched.load(Ordering::Acquire);
+        // The last word on who is in user mode beside whom (`core_sched`): with
+        // interrupts masked, an eviction after this load interrupts user mode.
+        let requested = crate::need_resched_pending(cpu)
+            || task.need_resched.load(Ordering::Acquire)
+            || crate::core_sched::must_leave(cpu);
         let reconsider_at = task.wake_preempt_at.load(Ordering::Acquire);
         let reconsider = reconsider_at != 0 && narf_time::now_cycles() >= reconsider_at;
         if !deferred && !notified && !requested && !reconsider {
@@ -5953,6 +5961,39 @@ pub unsafe fn finish_user_return() {
         // SAFETY: same completed own-stack return boundary as this function.
         unsafe { maybe_resched_syscall_exit() };
         // A switch can migrate this task. Re-read CPU and current ownership.
+    }
+}
+
+/// The part of [`finish_user_return`] for a task that enters user mode without
+/// returning to it: its first entry, and the entry into the program of an exec.
+/// A task that was evicted from its core since it was dispatched
+/// (`core_sched`) picks again first.
+///
+/// Returns with interrupts masked, and the caller enters user mode without
+/// unmasking them: an eviction from here on interrupts user mode.
+///
+/// # Safety
+/// As [`finish_user_return`].
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub unsafe fn settle_core_before_user_entry() {
+    loop {
+        // SAFETY: the caller goes on to an entry that restores the user's
+        // interrupt state.
+        unsafe { narf_arch::disable_interrupts() };
+        let cpu = this_cpu();
+        if !crate::core_sched::must_leave(cpu)
+            || !USE_OWN_STACK.load(Ordering::Acquire)
+            || CURRENT_STACKFUL_TASK.inner[cpu]
+                .load(Ordering::Acquire)
+                .is_null()
+        {
+            return;
+        }
+        // SAFETY: on the task's own stack with no lock held, per the contract.
+        unsafe {
+            narf_arch::enable_interrupts();
+            maybe_resched_syscall_exit();
+        }
     }
 }
 

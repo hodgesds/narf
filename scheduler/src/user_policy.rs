@@ -30,6 +30,7 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, 
 use narf_capabilities::{Cap, Spend};
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::core_sched::CoreCookie;
 use crate::{BudgetEligibility, BudgetView, CpuBudget, Priority, SchedClass, TaskId};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -202,6 +203,9 @@ pub(crate) struct UserControl {
     pub(crate) continuous_cycles: AtomicU64,
     /// SCHED_DEADLINE CBS state (inert for every other policy).
     dl: IrqSafeSpinLock<DlState>,
+    /// The task's core scheduling cookie. Its number is also in the wake cell,
+    /// where the dispatch reads it; both change under this lock.
+    core_cookie: IrqSafeSpinLock<Option<Arc<CoreCookie>>>,
 }
 
 /// One task's constant-bandwidth-server state. `abs_deadline == 0`
@@ -237,7 +241,31 @@ impl UserControl {
             waking: AtomicBool::new(false),
             continuous_cycles: AtomicU64::new(0),
             dl: IrqSafeSpinLock::new(DlState::default()),
+            core_cookie: IrqSafeSpinLock::new(None),
         }
+    }
+
+    /// Linux `sched_core_clone_cookie`.
+    fn core_cookie(&self) -> Option<Arc<CoreCookie>> {
+        self.core_cookie.lock().clone()
+    }
+
+    /// The exchange of Linux `__sched_core_set`. Returns whether the task has a
+    /// slot and another cookie than before: then the scheduler has to look at it
+    /// (`core_sched::cookies_changed`).
+    fn set_core_cookie(&self, cookie: Option<Arc<CoreCookie>>) -> bool {
+        let id = cookie.as_ref().map_or(0, |cookie| cookie.id());
+        let (old, cell) = {
+            let mut current = self.core_cookie.lock();
+            let cell = self.cell.lock().upgrade();
+            if let Some(cell) = cell.as_ref() {
+                cell.core_cookie.store(id, Ordering::SeqCst);
+            }
+            (core::mem::replace(&mut *current, cookie), cell)
+        };
+        // Both go here, outside the lock: either may be the last reference, and
+        // the last cookie turns core scheduling off.
+        cell.is_some() && old.map_or(0, |cookie| cookie.id()) != id
     }
 
     /// RT or DL: the policies whose dispatch is budget-gated and whose
@@ -356,6 +384,15 @@ pub fn inherit_user_scheduling(
         .and_then(|control| control.desired.lock().authority.clone());
     if config.policy.needs_authority() && parent_control.is_none() {
         return Err(UserSchedulingError::TaskNotFound);
+    }
+    // Linux `sched_core_fork`; `SCHED_RESET_ON_FORK` has no say in it. A child
+    // of an exec is the exec's own task, which may be running.
+    if crate::core_sched::enabled() {
+        if let Some(parent) = parent_control.as_ref() {
+            if child_control.set_core_cookie(parent.core_cookie()) {
+                crate::core_sched::cookies_changed(&[child.raw()]);
+            }
+        }
     }
     publish_with_control(
         child,
@@ -567,6 +604,49 @@ pub(crate) fn bind(user: &UserSlot, cell: &Arc<crate::WakeCell>) {
         Ordering::Release,
     );
     *user.control.cell.lock() = Arc::downgrade(cell);
+    // Given at fork, or since: `UserControl::set_core_cookie` holds this lock
+    // while it looks for the cell.
+    let cookie = user.control.core_cookie.lock();
+    cell.core_cookie.store(
+        cookie.as_ref().map_or(0, |cookie| cookie.id()),
+        Ordering::SeqCst,
+    );
+}
+
+/// The core scheduling cookie of the task `id` as `PR_SCHED_CORE_GET` reports
+/// it: zero for none, or a number that no other cookie has had.
+pub fn core_sched_cookie(id: TaskId) -> u64 {
+    let control = CONTROLS.lock().get(&id).cloned();
+    control
+        .and_then(|control| control.core_cookie())
+        .map_or(0, |cookie| cookie.id())
+}
+
+/// Give all of `tasks` one new cookie (`PR_SCHED_CORE_CREATE`).
+pub fn core_sched_create(tasks: &[TaskId]) {
+    set_core_cookies(tasks, Some(CoreCookie::alloc()));
+}
+
+/// Give each of `tasks` the cookie of `from`, or none if it has none
+/// (`PR_SCHED_CORE_SHARE_TO`, `PR_SCHED_CORE_SHARE_FROM`).
+pub fn core_sched_share(from: TaskId, tasks: &[TaskId]) {
+    let control = CONTROLS.lock().get(&from).cloned();
+    set_core_cookies(tasks, control.and_then(|control| control.core_cookie()));
+}
+
+/// The caller's `cookie` keeps core scheduling on until the CPUs have been told.
+fn set_core_cookies(tasks: &[TaskId], cookie: Option<Arc<CoreCookie>>) {
+    let mut changed: Vec<u64> = Vec::new();
+    for task in tasks {
+        let control = CONTROLS.lock().get(task).cloned();
+        if control.is_some_and(|control| control.set_core_cookie(cookie.clone())) {
+            changed.push(task.raw());
+        }
+    }
+    if !changed.is_empty() {
+        changed.sort_unstable();
+        crate::core_sched::cookies_changed(&changed);
+    }
 }
 
 pub(crate) fn note_rt_wake(cell: &crate::WakeCell, cpu: u32) {
@@ -586,7 +666,8 @@ pub(crate) fn note_rt_wake(cell: &crate::WakeCell, cpu: u32) {
 }
 
 pub fn release_user_scheduling(id: TaskId) {
-    CONTROLS.lock().remove(&id);
+    // Dropped after the lock: with the last cookie, core scheduling goes off.
+    let _control = CONTROLS.lock().remove(&id);
 }
 
 /// Last CPU (`0..`) a user task ran on, or its home CPU before its first slice.

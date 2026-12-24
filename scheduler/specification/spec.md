@@ -1602,6 +1602,56 @@ pub struct TaskSpec {
   `sched_setaffinity(2)` bridge authorises self/same-uid processes and calls
   the task-identity/online-mask checked scheduler path.
 
+### 3.3.1 Core scheduling (`core_sched`, Linux `CONFIG_SCHED_CORE`)
+
+```rust
+/// sched_smt_active(): some core has more than one thread, and user tasks have
+/// a kernel stack of their own.
+pub fn core_sched_available() -> bool;
+/// 0 for none, else a number no other cookie has had.
+pub fn core_sched_cookie(id: TaskId) -> u64;
+/// One new cookie for all of `tasks`.
+pub fn core_sched_create(tasks: &[TaskId]);
+/// The cookie of `from`, or none, for each of `tasks`.
+pub fn core_sched_share(from: TaskId, tasks: &[TaskId]);
+```
+
+A user task may carry a cookie (`UserControl`, mirrored in its wake cell). A
+child inherits it, an exec keeps it, and it ends with the last task that has it.
+While one thread of a core runs a task, the others run only tasks of the same
+cookie, or idle. Tasks without a cookie have cookie 0; kernel tasks are among
+them, as Linux's kernel threads are.
+
+- **Off** until the first cookie exists and after the last is gone: one relaxed
+  load per dispatch, per return to user mode, per direct handoff and per
+  placement question. Turning it on brings every CPU through its executor.
+- **The pick.** Each CPU picks with its own policy, then asks its core
+  (`core_sched::start`). A core has one seat per thread: idle, running, forced
+  idle, or evicted. The strongest of the caller's task and what the siblings run
+  or wait to run decides the cookie (`pick_next_task`, `prio_less`): class,
+  realtime priority or deadline, and among fair tasks (`SCHED_IDLE` included)
+  the virtual runtime past the CPU's floor. The floors stay as they were while
+  the core has a forced idle thread (`cfs_rq_fi_update`), so waiting counts.
+- **The caller's cookie wins:** siblings running another one are evicted. They
+  are marked (`must_leave`) and interrupted, and the caller goes on at once, as
+  in Linux. **Another cookie wins:** the caller runs its best queued task of that
+  cookie (`sched_core_find`), else it is forced idle and halts.
+- **A forced idle CPU** looks again when a sibling's seat changes in its favour,
+  when it is given a task, and at a deadline of its own: when its task's virtual
+  runtime is the lower one, not before the running task had half a slice
+  (`MIN_NR_TASKS_DURING_FORCEIDLE`), and every 100 ms. It needs no tick of the
+  sibling, so a sibling without a tick starves nobody.
+- **Balancing** (`sched_core_cookie_match`): a CPU steals, and an idle CPU is
+  woken for, only a task that its core lets it run. A forced idle CPU is not an
+  idle one to placement, its only task may be stolen, and it asks an idle CPU
+  that fits to come for it.
+- **Forced idle time** is charged to the tasks that ran meanwhile
+  (`__sched_core_account_forceidle`), read through `cgroup_forced_idle_for`.
+
+SMT siblings are known on x86_64. Fork and exec placement does not look at
+cookies (Linux `sched_group_cookie_match`): the pull above moves a task that was
+placed badly.
+
 ### 3.4 Resource accounting (CPU share)
 
 ```rust
@@ -2144,6 +2194,19 @@ contract.
   parked-set lock, so exactly one of them gets the slot. A pull never takes a
   running continuation or one under a direct-handoff claim, and takes every
   victim-side lock except the leaf inbox gate without blocking.
+- **Two threads of a core do not run user code of tasks with different core
+  scheduling cookies** (§3.3.1), but for the time an interrupt takes to arrive.
+  Every start of a task asks the core: both executor rounds under the core's
+  lock, and a direct handoff by going only to a task of the cookie that the CPU
+  holds. A CPU marked `must_leave` does not enter user mode: `finish_user_return`,
+  the first entry of a task and the entry after an exec look at the mark with
+  interrupts masked, and the eviction sends its interrupt after setting it. The
+  mark is cleared only by the CPU's own next pick. A cookie that changes evicts
+  the task if it runs. Kernel code is not covered, as in Linux: a system call of
+  an evicted task finishes beside the new one, and the kernel tasks that a nested
+  round polls inside a system call count as work of its task. For that reason no
+  CPU ever waits for a sibling, and nothing that spins in the kernel can deadlock
+  on it.
 - A woken or enqueued task never depends on a CPU that is not rescheduling to
   reach it: the waker or enqueuer moves it to an idle CPU or IPIs an idle CPU
   to pull it (§3.3), and every move is a whole-slot `enqueue_on(...,
