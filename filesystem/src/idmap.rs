@@ -40,8 +40,8 @@ use crate::{
     fifo, pipe_buffer, writeback, CacheStat, DirEntry, DirOps, DirStream, DrmFence, FileLock,
     FileOps, FileType, FsDqBlk, FsDqInfo, FsError, FsFuture, FsInstance, FsIoctlReply,
     FsMappingRange, FsQuotaInherit, FsStat, FsStatx, InodeAttrs, InodeKey, InstallFdError,
-    IoctlContext, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, PrivatePfnMap, QuotaKind,
-    ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, UserIo,
+    IoctlContext, MmapBacking, MmapLifetime, MmapVmFlags, ModeCheck, NewDirAttrs, PrivatePfnMap,
+    QuotaKind, ReadOptions, ReaddirEntry, RemoteMm, ReservedFd, Stat, UserIo,
 };
 
 /// `INVALID_UID` / `INVALID_GID`: the owner of an inode whose own id has no
@@ -475,6 +475,20 @@ impl DirOps for IdmappedDir {
         out_size: usize,
     ) -> FsFuture<'a, FsIoctlReply> {
         self.inner.ioctl_async(cmd, arg, input, out_size)
+    }
+
+    fn ioctl_new_dir_async<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        input: &'a [u8],
+        attrs: NewDirAttrs,
+    ) -> FsFuture<'a, FsIoctlReply> {
+        Box::pin(async move {
+            let (uid, gid) = self.map.owners_from(attrs.uid, attrs.gid)?;
+            let attrs = NewDirAttrs { uid, gid, ..attrs };
+            self.inner.ioctl_new_dir_async(cmd, arg, input, attrs).await
+        })
     }
 
     fn ioctl_user<'a>(

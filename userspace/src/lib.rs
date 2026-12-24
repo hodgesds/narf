@@ -179,6 +179,7 @@ mod abi_bpf_btf_tests;
 mod abi_bpf_cgroup_device_tests;
 mod abi_bpf_tests;
 mod abi_btrfs_loading_tests;
+mod abi_btrfs_subvol_tests;
 #[cfg(feature = "cgroup")]
 mod abi_cgroup_permission_tests;
 mod abi_close_tests;

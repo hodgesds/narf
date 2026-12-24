@@ -1337,6 +1337,244 @@ fn fuse_backing_open(
         })
 }
 
+/// `BTRFS_IOCTL_MAGIC`, the type of every btrfs ioctl.
+const BTRFS_IOCTL_MAGIC: u32 = 0x94;
+const BTRFS_IOC_SUBVOL_CREATE: u32 = 0x5000_940e;
+const BTRFS_IOC_SUBVOL_CREATE_V2: u32 = 0x5000_9418;
+const BTRFS_IOC_SUBVOL_SETFLAGS: u32 = 0x4008_941a;
+const BTRFS_IOC_SNAP_DESTROY: u32 = 0x5000_940f;
+const BTRFS_IOC_SNAP_DESTROY_V2: u32 = 0x5000_943f;
+/// `BTRFS_SUBVOL_SPEC_BY_ID`: the argument names a subvolume by its id.
+const BTRFS_SUBVOL_SPEC_BY_ID: u64 = 1 << 4;
+
+/// Who answers a btrfs ioctl on a file, by the superblock it was opened on.
+enum BtrfsIoctlTarget {
+    /// A btrfs, or a file that no superblock is known of.
+    Btrfs(Option<Arc<narf_filesystem::SuperActive>>),
+    /// A FUSE server, which answers the ioctls on its files itself.
+    Server,
+    /// A filesystem without such ioctls, whoever the caller is.
+    Other,
+}
+
+fn btrfs_ioctl_target(file: Option<&crate::fd::OpenFileDescription>) -> BtrfsIoctlTarget {
+    let superblock = file.and_then(crate::fd::OpenFileDescription::mount_reference);
+    match superblock.as_ref().and_then(|active| active.filesystem()) {
+        Some(fs) if fs.magic() == narf_filesystem::super_magic::FUSE_SUPER_MAGIC => {
+            BtrfsIoctlTarget::Server
+        }
+        Some(fs) if fs.name() != "btrfs" => BtrfsIoctlTarget::Other,
+        _ => BtrfsIoctlTarget::Btrfs(superblock),
+    }
+}
+
+/// `mnt_want_write_file` for a btrfs ioctl. The error is a positive errno.
+fn btrfs_want_write(file: Option<&crate::fd::OpenFileDescription>) -> Result<(), i64> {
+    file.map_or(Ok(()), |file| {
+        mnt_want_write_file(file).map_err(|errno| -errno)
+    })
+}
+
+/// What the btrfs ioctls that change subvolumes or quotas ask of the caller
+/// and of the mount, in the order of `fs/btrfs/ioctl.c`:
+///
+/// ```text
+/// btrfs_ioctl_subvol_setflags: inode_owner_or_capable -EPERM, mnt_want_write_file
+/// __btrfs_ioctl_snap_create:   S_ISDIR -ENOTDIR, mnt_want_write_file, btrfs_may_create
+/// btrfs_ioctl_snap_destroy:    mnt_want_write_file, S_ISDIR -ENOTDIR, the lookup;
+///                              without CAP_SYS_ADMIN: -EPERM unless mounted with
+///                              user_subvol_rm_allowed, MAY_WRITE | MAY_EXEC on the
+///                              subvolume; btrfs_may_delete
+/// btrfs_ioctl_quota_ctl, ...:  mnt_want_write_file (after CAP_SYS_ADMIN)
+/// ```
+///
+/// It is done here because `DirOps::ioctl_async` carries no credential. `file`
+/// is what `ops` belongs to, and `input` the argument (empty for SETFLAGS,
+/// which is checked before it is read). The error is a positive errno: ENOTTY
+/// where `file` is on a filesystem that has none of these ioctls. `Some` is the
+/// id of the one subvolume that the caller may delete, for [`relay_fs_ioctl`].
+#[inline(never)]
+fn btrfs_ioctl_permission(
+    task: u64,
+    ops: &dyn narf_filesystem::FileOps,
+    file: Option<&crate::fd::OpenFileDescription>,
+    cmd: u32,
+    input: &[u8],
+) -> Result<Option<u64>, i64> {
+    const QUOTA_CTL: u32 = 0xc010_9428;
+    const QGROUP_ASSIGN: u32 = 0x4018_9429;
+    const QGROUP_CREATE: u32 = 0x4010_942a;
+    const QGROUP_LIMIT: u32 = 0x8030_942b;
+    const QUOTA_RESCAN: u32 = 0x4040_942c;
+
+    if !matches!(
+        cmd,
+        BTRFS_IOC_SUBVOL_SETFLAGS
+            | BTRFS_IOC_SUBVOL_CREATE
+            | BTRFS_IOC_SUBVOL_CREATE_V2
+            | BTRFS_IOC_SNAP_DESTROY
+            | BTRFS_IOC_SNAP_DESTROY_V2
+            | QUOTA_CTL
+            | QGROUP_ASSIGN
+            | QGROUP_CREATE
+            | QGROUP_LIMIT
+            | QUOTA_RESCAN
+    ) {
+        return Ok(None);
+    }
+    let superblock = match btrfs_ioctl_target(file) {
+        BtrfsIoctlTarget::Btrfs(superblock) => superblock,
+        BtrfsIoctlTarget::Server => return Ok(None),
+        BtrfsIoctlTarget::Other => return Err(ENOTTY),
+    };
+    let allowed = match cmd {
+        BTRFS_IOC_SUBVOL_SETFLAGS => {
+            let (uid, gid) = ops.owners();
+            if !inode_owner_or_capable(task, uid, gid) {
+                return Err(EPERM);
+            }
+            btrfs_want_write(file)
+        }
+        BTRFS_IOC_SUBVOL_CREATE | BTRFS_IOC_SUBVOL_CREATE_V2 => {
+            let dir = ops.as_dir().ok_or(ENOTDIR)?;
+            btrfs_want_write(file)?;
+            may_create_in(&*dir, task).map_err(|errno| -errno)
+        }
+        BTRFS_IOC_SNAP_DESTROY | BTRFS_IOC_SNAP_DESTROY_V2 => {
+            // `struct btrfs_ioctl_vol_args`, `struct btrfs_ioctl_vol_args_v2`.
+            let v2 = cmd == BTRFS_IOC_SNAP_DESTROY_V2;
+            let flags = input.get(16..24).ok_or(EINVAL)?;
+            let flags = u64::from_ne_bytes(flags.try_into().map_err(|_| EINVAL)?);
+            let name_offset = if v2 { 56 } else { 8 };
+            let raw_name = input.get(name_offset..).ok_or(EINVAL)?;
+            let by_id = v2 && flags & BTRFS_SUBVOL_SPEC_BY_ID != 0;
+            btrfs_want_write(file)?;
+            let dir = ops.as_dir().ok_or(ENOTDIR)?;
+            let admin = task_capable(task, CAP_SYS_ADMIN);
+            if by_id {
+                // LINUX-GAP: only the driver finds the subvolume of an id, so
+                // its owner is not known here. Whoever names one by its id
+                // needs CAP_SYS_ADMIN whatever the mount options are, and in a
+                // sticky directory counts as its owner only by owning the
+                // directory.
+                if !admin {
+                    return Err(EPERM);
+                }
+                let (uid, gid) = dir.dir_owners();
+                return may_delete_in(&*dir, uid, gid, task)
+                    .map(|()| None)
+                    .map_err(|errno| -errno);
+            }
+            let end = raw_name.iter().position(|&byte| byte == 0).ok_or(EINVAL)?;
+            let name = core::str::from_utf8(&raw_name[..end]).map_err(|_| EINVAL)?;
+            if matches!(name, "" | "." | "..") || name.contains('/') {
+                return Err(EINVAL);
+            }
+            dir_search_permitted_resolved(&*dir, task).map_err(copy_fs_errno)?;
+            let victim = poll_blocking(dir.lookup_dir_async(name))
+                .ok_or(EIO)?
+                .map_err(copy_fs_errno)?;
+            if !admin {
+                let user_may = superblock
+                    .as_ref()
+                    .and_then(|active| active.filesystem())
+                    .is_some_and(|fs| {
+                        fs.show_options()
+                            .split(',')
+                            // The last options hold the path of the subvolume.
+                            .take_while(|option| !option.starts_with("subvol"))
+                            .any(|option| option == "user_subvol_rm_allowed")
+                    });
+                if !user_may {
+                    return Err(EPERM);
+                }
+                dir_write_access(&*victim, task).map_err(copy_fs_errno)?;
+            }
+            let (uid, gid) = victim.dir_owners();
+            may_delete_in(&*dir, uid, gid, task).map_err(|errno| -errno)?;
+            if admin {
+                return Ok(None);
+            }
+            // The namespace of a btrfs inode is its subvolume. A plain
+            // directory in the mounted one has 0, which the driver does not
+            // find.
+            return Ok(Some(victim.dcache_identity().1));
+        }
+        // Those that change quotas.
+        _ => btrfs_want_write(file),
+    };
+    allowed.map(|()| None)
+}
+
+/// Has the filesystem of `ops` answer `cmd`. A new subvolume belongs to the
+/// caller, whatever the directory is like: `btrfs_new_subvol_inode` runs
+/// `inode_init_owner(.., NULL, S_IFDIR | (~current_umask() & S_IRWXUGO))`, so it
+/// takes no group and no setgid bit from a setgid directory. The default access
+/// list of the directory narrows the mode (`posix_acl_create`), but "Subvolumes
+/// don't inherit ACLs" (`btrfs_create_new_inode`).
+///
+/// `subvolume` is what [`btrfs_ioctl_permission`] answered: the subvolume to
+/// delete in place of the one that has the name by now.
+#[inline(never)]
+fn relay_fs_ioctl(
+    ops: &dyn narf_filesystem::FileOps,
+    cmd: u32,
+    arg: u64,
+    input: &[u8],
+    out_size: usize,
+    subvolume: Option<u64>,
+) -> Option<Result<narf_filesystem::FsIoctlReply, narf_filesystem::FsError>> {
+    if matches!(cmd, BTRFS_IOC_SUBVOL_CREATE | BTRFS_IOC_SUBVOL_CREATE_V2) {
+        if let Some(dir) = ops.as_dir() {
+            let mode = (0o777 & !current_umask()) as u16;
+            let (uid, gid) = current_fs_ids();
+            let attrs = narf_filesystem::NewDirAttrs {
+                perms: inherit_acls_from_parent(&*dir, mode, true).mode & 0o777,
+                uid,
+                gid,
+            };
+            return poll_blocking(dir.ioctl_new_dir_async(cmd, arg, input, attrs));
+        }
+    }
+    if let Some(id) = subvolume {
+        // `struct btrfs_ioctl_vol_args_v2`: `flags` is at 16, `subvolid` at 56.
+        // Flags that the driver does not know are its to refuse.
+        let mut by_id = input.to_vec();
+        let mut flags = BTRFS_SUBVOL_SPEC_BY_ID;
+        if cmd == BTRFS_IOC_SNAP_DESTROY_V2 {
+            flags |= u64::from_ne_bytes(input[16..24].try_into().unwrap());
+        }
+        by_id[16..24].copy_from_slice(&flags.to_ne_bytes());
+        by_id[56..64].copy_from_slice(&id.to_ne_bytes());
+        return poll_blocking(ops.ioctl_async(BTRFS_IOC_SNAP_DESTROY_V2, arg, &by_id, 0));
+    }
+    poll_blocking(ops.ioctl_async(cmd, arg, input, out_size))
+}
+
+/// [`btrfs_ioctl_permission`] for a snapshot of `source` in `destination`,
+/// which `file` has open (`__btrfs_ioctl_snap_create`): "Subvolume creation is
+/// not restricted, but snapshots are limited to own subvolumes only". A
+/// filesystem without snapshots answers EOPNOTSUPP.
+#[inline(never)]
+fn btrfs_snapshot_permission(
+    task: u64,
+    file: Option<&crate::fd::OpenFileDescription>,
+    source: &dyn narf_filesystem::DirOps,
+    destination: &dyn narf_filesystem::DirOps,
+) -> Result<(), i64> {
+    match btrfs_ioctl_target(file) {
+        BtrfsIoctlTarget::Btrfs(_) => {}
+        BtrfsIoctlTarget::Server => return Ok(()),
+        BtrfsIoctlTarget::Other => return Err(EOPNOTSUPP),
+    }
+    btrfs_want_write(file)?;
+    let (uid, gid) = source.dir_owners();
+    if !inode_owner_or_capable(task, uid, gid) {
+        return Err(EPERM);
+    }
+    may_create_in(destination, task).map_err(|errno| -errno)
+}
+
 // `drivers/tty/pty.c::ptm_open_peer` ends in `FD_ADD`, which is
 // `FD_PREPARE` + `fd_publish` over `get_unused_fd_flags`: a descriptor table
 // at RLIMIT_NOFILE is -EMFILE (the shared `errno::EMFILE`). These arms only
@@ -1356,12 +1594,18 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         let no_device_ioctl = t
             .description(fd)
             .is_some_and(|file| file.landlock_denies(crate::landlock::access_fs::IOCTL_DEV));
+        // A btrfs ioctl goes by the mount that this very file was opened on.
+        let btrfs_file = if (cmd >> 8) & 0xff == BTRFS_IOCTL_MAGIC {
+            t.description(fd)
+        } else {
+            None
+        };
         t.get(fd).map(|e| {
             let status_flags = t.status_flags(fd).unwrap_or(e.status_flags);
-            (e.ops.clone(), status_flags, no_device_ioctl)
+            (e.ops.clone(), status_flags, no_device_ioctl, btrfs_file)
         })
     });
-    let (ops, status_flags, no_device_ioctl) = match entry {
+    let (ops, status_flags, no_device_ioctl, btrfs_file) = match entry {
         Some(Some(entry)) => entry,
         _ => {
             ctx.set_return(errno_ret(EBADF));
@@ -1567,6 +1811,14 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         ctx.set_return(SyscallReturn::ok(result as u64));
         return;
     }
+    // Every filesystem that trims starts with
+    // `if (!capable(CAP_SYS_ADMIN)) return -EPERM;` (`ext4_ioctl`,
+    // `btrfs_ioctl_fitrim`, `fat_ioctl_fitrim`, ...).
+    const FITRIM: u32 = 0xc018_5879;
+    if cmd == FITRIM && !capable(CAP_SYS_ADMIN) {
+        ctx.set_return(errno_ret(EPERM));
+        return;
+    }
 
     // Btrfs snapshot ioctls embed a source directory fd in their 4096-byte
     // argument. Resolve that process-local fd here, then pass a stable DirOps
@@ -1678,6 +1930,12 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(ENOTTY));
             return;
         };
+        if let Err(errno) =
+            btrfs_snapshot_permission(task, btrfs_file.as_deref(), &*source, &*destination)
+        {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
         let result = match quota {
             Some(quota) => {
                 poll_blocking(destination.snapshot_with_quota_async(source, name, readonly, quota))
@@ -2471,6 +2729,15 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 ctx.set_return(errno_ret(ENOTTY));
                 return;
             }
+            // `btrfs_ioctl_subvol_setflags` asks before it reads the flags.
+            if cmd == BTRFS_IOC_SUBVOL_SETFLAGS {
+                if let Err(errno) =
+                    btrfs_ioctl_permission(task, &*ops, btrfs_file.as_deref(), cmd, &[])
+                {
+                    ctx.set_return(errno_ret(errno));
+                    return;
+                }
+            }
             // Linux restricted FUSE ioctls derive their transfer buffers
             // solely from the command's _IOC direction and size fields.
             const IOC_WRITE: u32 = 1;
@@ -2517,7 +2784,6 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             // second userspace pointer. Flatten that bounded payload after the
             // 4096-byte ioctl struct so the filesystem driver never
             // dereferences process memory itself.
-            const BTRFS_IOC_SUBVOL_CREATE_V2: u32 = 0x5000_9418;
             const BTRFS_SUBVOL_QGROUP_INHERIT: u64 = 1 << 2;
             if cmd == BTRFS_IOC_SUBVOL_CREATE_V2
                 && input.len() == 4096
@@ -2581,12 +2847,22 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 ctx.set_return(errno_ret(EPERM));
                 return;
             }
+            let mut subvolume = None;
+            if cmd != BTRFS_IOC_SUBVOL_SETFLAGS {
+                match btrfs_ioctl_permission(task, &*ops, btrfs_file.as_deref(), cmd, &input) {
+                    Ok(checked) => subvolume = checked,
+                    Err(errno) => {
+                        ctx.set_return(errno_ret(errno));
+                        return;
+                    }
+                }
+            }
             // `fuse_ioctl_common`.
             if !ops.admits_caller() {
                 ctx.set_return(errno_ret(EACCES));
                 return;
             }
-            match poll_blocking(ops.ioctl_async(cmd, arg as u64, &input, out_size)) {
+            match relay_fs_ioctl(&*ops, cmd, arg as u64, &input, out_size, subvolume) {
                 Some(Ok(reply)) => {
                     if !reply.output.is_empty() {
                         // SAFETY: copy_to_user validates the whole range at
@@ -2802,6 +3078,54 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EINVAL));
         }
     }
+}
+
+#[cfg(feature = "kernel-test")]
+mod btrfs_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// The subvolume that the caller's permissions were checked on is the one
+    /// that goes, not the one that has its name when the driver looks.
+    fn smoke_ioctl_btrfs_deletes_the_checked_subvolume() -> TestResult {
+        crate::abi_test_support::with_setup(|| {
+            let volume = crate::abi_fault_write_tests::btrfs_volume_with_file_on(
+                crate::abi_fault_write_tests::BTRFS_FST_FIXTURE_SPARSE,
+                b"seed",
+            )?;
+            let dir = narf_filesystem::FsInstance::root(&*volume);
+            let file = DirFdFile { dir: dir.clone() };
+            let find = |name: &str| poll_blocking(dir.lookup_dir_async(name)).and_then(Result::ok);
+            for destroy in [BTRFS_IOC_SNAP_DESTROY, BTRFS_IOC_SNAP_DESTROY_V2] {
+                let relay = |cmd: u32, name: &str, checked: Option<u64>| {
+                    // `name` in the two forms of the argument.
+                    let at = if cmd == BTRFS_IOC_SNAP_DESTROY_V2 { 56 } else { 8 };
+                    let mut args = alloc::vec![0u8; 4096];
+                    args[at..at + name.len()].copy_from_slice(name.as_bytes());
+                    matches!(relay_fs_ioctl(&file, cmd, 0, &args, 0, checked), Some(Ok(_)))
+                };
+                for name in ["checked", "other"] {
+                    if find(name).is_none() && !relay(BTRFS_IOC_SUBVOL_CREATE, name, None) {
+                        return Err("creating a subvolume failed");
+                    }
+                }
+                let id = find("checked")
+                    .map(|dir| dir.dcache_identity().1)
+                    .ok_or("a new subvolume is missing")?;
+                if !relay(destroy, "other", Some(id)) {
+                    return Err("deleting the checked subvolume failed");
+                }
+                if find("checked").is_some() || find("other").is_none() {
+                    return Err("another subvolume than the checked one was deleted");
+                }
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "syscall_abi/btrfs",
+        smoke_ioctl_btrfs_deletes_the_checked_subvolume
+    );
 }
 
 #[cfg(feature = "kernel-test")]

@@ -118,8 +118,9 @@ real laptop's btrfs root looks like.
   bit and persistent read-only/writable transitions.
 - Legacy `BTRFS_IOC_SUBVOL_CREATE` and `BTRFS_IOC_SUBVOL_CREATE_V2` on a mounted
   directory, including read-only creation. The parent fs tree, new empty child
-  tree, UUID index, root refs/backrefs, extent/free-space accounting and
-  superblock are committed atomically.
+  tree with the owner and mode of its root directory, UUID index, root
+  refs/backrefs, extent/free-space accounting and superblock are committed
+  atomically.
 - **Full qgroup quota trees** already enabled on disk: every commit exactly
   recounts referenced/exclusive metadata and data across level-0 roots, then
   propagates union/exclusivity through higher-level parent relations. V2

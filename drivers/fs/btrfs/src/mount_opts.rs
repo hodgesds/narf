@@ -96,6 +96,10 @@ pub struct MountOptions {
     pub ssd: Option<bool>,
     /// `space_cache=v2` was requested (the free-space tree).
     pub space_cache_v2: bool,
+    /// `user_subvol_rm_allowed`: write and search permission on a subvolume
+    /// does for deleting it, in place of `CAP_SYS_ADMIN`. The syscall layer,
+    /// which has the caller's credential, reads it from `show_options`.
+    pub user_subvol_rm_allowed: bool,
     /// `commit=N` seconds.
     pub commit_secs: Option<u32>,
     /// `autodefrag` (`Some(true)`) / `noautodefrag` (`Some(false)`);
@@ -215,6 +219,7 @@ pub fn parse(options: &str) -> Result<MountOptions, FsError> {
             ("ssd" | "ssd_spread", None) => out.ssd = Some(true),
             ("nossd" | "nossd_spread", None) => out.ssd = Some(false),
             ("space_cache", Some("v2")) => out.space_cache_v2 = true,
+            ("user_subvol_rm_allowed", None) => out.user_subvol_rm_allowed = true,
             ("commit", Some(v)) => {
                 out.commit_secs = Some(v.parse().map_err(|_| FsError::InvalidData)?);
             }
@@ -228,16 +233,8 @@ pub fn parse(options: &str) -> Result<MountOptions, FsError> {
             // and `skip_balance` are accepted for fstab compatibility but
             // are not in force and are never rendered (module docs).
             (
-                "barrier"
-                | "nobarrier"
-                | "acl"
-                | "noacl"
-                | "user_subvol_rm_allowed"
-                | "enospc_debug"
-                | "noenospc_debug"
-                | "datacow"
-                | "datasum"
-                | "skip_balance",
+                "barrier" | "nobarrier" | "acl" | "noacl" | "enospc_debug" | "noenospc_debug"
+                | "datacow" | "datasum" | "skip_balance",
                 None,
             ) => {}
             ("thread_pool" | "max_inline" | "metadata_ratio" | "check_int_print_mask", Some(_)) => {
@@ -269,6 +266,8 @@ impl MountOptions {
         // `nospace_cache` is refused, so silence is the only way the
         // mounted request can be absent from a remount.
         self.space_cache_v2 |= current.space_cache_v2;
+        // There is no option that takes this one back.
+        self.user_subvol_rm_allowed |= current.user_subvol_rm_allowed;
         self.commit_secs = self.commit_secs.or(current.commit_secs);
         self.autodefrag = self.autodefrag.or(current.autodefrag);
         self.flush_on_commit = self.flush_on_commit.or(current.flush_on_commit);
@@ -311,6 +310,9 @@ impl MountOptions {
         // declares it; record only the explicit request.
         if self.space_cache_v2 {
             out.push_str(",space_cache=v2");
+        }
+        if self.user_subvol_rm_allowed {
+            out.push_str(",user_subvol_rm_allowed");
         }
         if let Some(commit) = self.commit_secs {
             let _ = write!(out, ",commit={commit}");

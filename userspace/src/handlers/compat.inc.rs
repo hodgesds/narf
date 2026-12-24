@@ -7290,6 +7290,28 @@ pub(crate) fn mnt_want_write(path: &str) -> Result<(), i64> {
     Ok(())
 }
 
+/// `mnt_want_write_file`: [`mnt_want_write`] for the mount that `file` was
+/// opened on, whichever mount namespace that is in and whatever the path leads
+/// to by now.
+pub(crate) fn mnt_want_write_file(file: &crate::fd::OpenFileDescription) -> Result<(), i64> {
+    if !narf_filesystem::any_restricted_mounts() {
+        return Ok(());
+    }
+    let Some(name) = file.name() else {
+        return Ok(());
+    };
+    let Some(id) = name.mount_id else {
+        return mnt_want_write(&name.path);
+    };
+    match narf_filesystem::mount_flags_of(id) {
+        Some(flags) if flags & narf_filesystem::mnt_flags::READONLY == 0 => Ok(()),
+        // LINUX-GAP: a mount that was detached (`umount -l`) took its flags with
+        // it. Linux still knows them, and lets a file on a writable one change
+        // the filesystem.
+        _ => Err(-EROFS),
+    }
+}
+
 /// `IS_DIRSYNC(dir)`: after a namespace change under `path` (create,
 /// unlink, rename, link, mkdir, rmdir, symlink, mknod) on a filesystem
 /// mounted `MS_DIRSYNC` — or `MS_SYNC`, whose synchronous-I/O promise

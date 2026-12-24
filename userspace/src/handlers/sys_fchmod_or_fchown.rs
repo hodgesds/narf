@@ -58,14 +58,17 @@ pub(crate) fn fchmod_fd(ctx: &mut dyn TrapContext, fd: u32, mode: u64, allow_pat
         ctx.set_return(errno_ret(errno));
         return;
     }
-    let (uid, gid) = ops.owners();
+    let owners = ops.owners();
     let is_symlink = ops.stat().mode.file_type == narf_filesystem::FileType::Symlink;
     let (iflags, forced) = (ops.inode_flags(), setattr_forced(&*ops));
-    if let Err(errno) = chmod_setattr_check(task, iflags, is_symlink, uid, gid, forced) {
-        ctx.set_return(errno_ret(errno));
-        return;
-    }
     let mode = (mode as u32 & 0o7777) as u16;
+    let mode = match chmod_setattr_check(task, iflags, is_symlink, owners, forced, mode) {
+        Ok(mode) => mode,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
+    };
     match poll_blocking(ops.set_perms(mode)) {
         Some(Ok(())) => {
             crate::mqueue::notify_attrib_fd(task, fd);
@@ -131,6 +134,7 @@ pub(crate) fn fchown_fd(
     };
     match poll_blocking(ops.set_owners(uid, gid)) {
         Some(Ok(())) => {
+            chown_drop_sgid(task, &*ops, (old_uid, old_gid));
             crate::mqueue::notify_attrib_fd(task, fd);
             ctx.set_return(SyscallReturn::ok(0));
         }

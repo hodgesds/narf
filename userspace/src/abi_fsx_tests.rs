@@ -2318,6 +2318,76 @@ fn smoke_abi_fsx_mknod_device_requires_cap_mknod() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx_mknod_device_requires_cap_mknod);
 
+/// `filename_create`: a name that exists is -EEXIST to mknod, whatever is
+/// there and whoever asks — an empty regular file too, which stays as it is.
+/// A new name goes on working.
+fn smoke_abi_fsx_mknod_never_replaces_a_name() -> TestResult {
+    const S_IFMT: u32 = 0o170000;
+    const S_IFREG: u32 = 0o100000;
+    const S_IFIFO: u64 = 0o010000;
+    const S_IFCHR: u64 = 0o020000;
+    const S_IFBLK: u64 = 0o060000;
+    with_memfs(
+        "/abi-mknod-excl",
+        "abi-mknod-excl",
+        &[("empty", b"")],
+        || {
+            let dir = b"/abi-mknod-excl\0";
+            let empty = b"/abi-mknod-excl/empty\0";
+            let fifo = b"/abi-mknod-excl/fifo\0";
+            let mknod = |path: &[u8], mode: u64, dev: u64| {
+                call(
+                    Syscall::Mknodat.raw(),
+                    a3(AT_FDCWD, path.as_ptr() as u64, mode | 0o600, dev),
+                )
+            };
+            let inode = |path: &[u8]| -> Option<(u64, u32)> {
+                let mut sb = [0u8; 144];
+                if call_stat(path.as_ptr() as u64, sb.as_mut_ptr() as u64) != Some(0) {
+                    return None;
+                }
+                // `st_ino` is at offset 8 on both architectures.
+                let ino = u64::from_ne_bytes(sb[8..16].try_into().ok()?);
+                Some((ino, stat_mode(&sb)))
+            };
+            if call_chmod(dir.as_ptr() as u64, 0o1777) != Some(0) {
+                return Err("chmod 01777 of the test directory failed");
+            }
+            let before = inode(empty).ok_or("stat of the seeded file failed")?;
+            if before.1 & S_IFMT != S_IFREG {
+                return Err("the seeded file is not a regular file");
+            }
+            for (mode, dev) in [(S_IFIFO, 0), (S_IFCHR, 0x0103), (S_IFBLK, 0x0700)] {
+                if mknod(empty, mode, dev) != Some(EEXIST) {
+                    return Err("mknod on an empty file must be -EEXIST");
+                }
+            }
+            if call(Syscall::Setresuid.raw(), a2(1000, 1000, 1000)) != Some(0) {
+                crate::handlers::__test_uidgid_reset();
+                return Err("setresuid(1000) setup failed");
+            }
+            let over = mknod(empty, S_IFIFO, 0);
+            let made = mknod(fifo, S_IFIFO, 0);
+            let again = mknod(fifo, S_IFIFO, 0);
+            crate::handlers::__test_uidgid_reset();
+            if over != Some(EEXIST) {
+                return Err("mkfifo on another user's empty file must be -EEXIST");
+            }
+            if inode(empty) != Some(before) {
+                return Err("a refused mknod changed what was there");
+            }
+            if made != Some(0) {
+                return Err("mkfifo of a new name failed");
+            }
+            if again != Some(EEXIST) {
+                return Err("mkfifo on an existing FIFO must be -EEXIST");
+            }
+            Ok(())
+        },
+    )
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_mknod_never_replaces_a_name);
+
 /// A setgid directory cannot be used to manufacture a set-group-ID binary.
 ///
 /// `vfs_prepare_mode` -> `fs/inode.c::mode_strip_sgid`:
@@ -2423,6 +2493,85 @@ kernel_test_in!(
     "syscall_abi",
     smoke_abi_fsx_setgid_dir_cannot_manufacture_setgid_binary
 );
+
+/// `setattr_prepare`: "Also check the setgid bit!"
+///
+/// ```text
+/// if (!in_group_or_capable(idmap, inode, vfsgid))
+///         attr->ia_mode &= ~S_ISGID;
+/// ```
+///
+/// An owner outside the file's group gets every bit it asks for but that one,
+/// by path, by descriptor and on a directory, and the chmod succeeds. A member
+/// of the group, and a holder of CAP_FSETID, get it too.
+fn smoke_abi_fsx_chmod_setgid_needs_the_group() -> TestResult {
+    const GROUP: u64 = 7700;
+    with_memfs(
+        "/abi-chmod-sgid",
+        "abi-chmod-sgid",
+        &[("other", b"x"), ("own", b"x")],
+        || {
+            let other = b"/abi-chmod-sgid/other\0";
+            let own = b"/abi-chmod-sgid/own\0";
+            let dir = b"/abi-chmod-sgid/dir\0";
+            let mode_of = |path: &[u8]| -> Option<u32> {
+                let mut sb = [0u8; 144];
+                if call_stat(path.as_ptr() as u64, sb.as_mut_ptr() as u64) != Some(0) {
+                    return None;
+                }
+                Some(stat_mode(&sb) & 0o7777)
+            };
+            if call_mkdir(dir.as_ptr() as u64, 0o755) != Some(0) {
+                return Err("mkdir failed");
+            }
+            // The caller below keeps group 0, so it is in the group of `own`
+            // alone.
+            for (path, gid) in [(&other[..], GROUP), (&dir[..], GROUP), (&own[..], 0)] {
+                if call_chown(path.as_ptr() as u64, 1000, gid) != Some(0) {
+                    return Err("chown setup failed");
+                }
+            }
+            if call(Syscall::Setresuid.raw(), a2(1000, 1000, 1000)) != Some(0) {
+                crate::handlers::__test_uidgid_reset();
+                return Err("setresuid(1000) setup failed");
+            }
+            let by_path = call_chmod(other.as_ptr() as u64, 0o2755);
+            let path_mode = mode_of(other);
+            let by_fd = open_memfs_fd(other).map(|fd| {
+                let ret = call(Syscall::Fchmod.raw(), a1(u64::from(fd), 0o6711));
+                let _ = call(Syscall::Close.raw(), a0(u64::from(fd)));
+                ret
+            });
+            let fd_mode = mode_of(other);
+            let on_dir = call_chmod(dir.as_ptr() as u64, 0o3770);
+            let dir_mode = mode_of(dir);
+            let member = call_chmod(own.as_ptr() as u64, 0o2755);
+            let member_mode = mode_of(own);
+            crate::handlers::__test_uidgid_reset();
+            crate::handlers::__test_caps_reset();
+
+            if by_path != Some(0) || by_fd != Ok(Some(0)) || on_dir != Some(0) {
+                return Err("a chmod by the owner must succeed whatever it asks for");
+            }
+            if path_mode != Some(0o755) || dir_mode != Some(0o1770) {
+                return Err("chmod gave the setgid bit to an owner outside the group");
+            }
+            if fd_mode != Some(0o4711) {
+                return Err("fchmod gave the setgid bit to an owner outside the group");
+            }
+            if member != Some(0) || member_mode != Some(0o2755) {
+                return Err("chmod kept the setgid bit from a member of the group");
+            }
+            if call_chmod(other.as_ptr() as u64, 0o2755) != Some(0)
+                || mode_of(other) != Some(0o2755)
+            {
+                return Err("chmod kept the setgid bit from a CAP_FSETID holder");
+            }
+            Ok(())
+        },
+    )
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_chmod_setgid_needs_the_group);
 
 /// `chattr +i` — an immutable file refuses every change, including by
 /// root.

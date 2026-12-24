@@ -4432,23 +4432,9 @@ fn mknod_common(raw_path: &str, start: WalkStart, mode: u64, dev: u64) -> Syscal
     let fmt = mode & S_IFMT;
     // `filename_create`: walk errors, then EEXIST for an existing name (or
     // `.`/`..`/`/`), then ENOENT for a trailing slash — all BEFORE the
-    // read-only, permission and CAP_MKNOD checks below. The one NARF-local
-    // exception is the empty regular-file placeholder a FIFO/device node
-    // may replace (see the unlink further down).
-    match filename_create_check(&path, last) {
-        Ok(()) => {}
-        Err(errno)
-            if errno == -EEXIST
-                && last == LastComponent::Norm
-                && (fmt == S_IFIFO || fmt == S_IFCHR || fmt == S_IFBLK)
-                && resolve_parent_dir_async(&path)
-                    .and_then(|(parent, leaf)| poll_blocking(parent.lookup_async(&leaf)))
-                    .and_then(Result::ok)
-                    .is_some_and(|entry| {
-                        entry.stat().mode.file_type == narf_filesystem::FileType::File
-                            && entry.stat().size == 0
-                    }) => {}
-        Err(errno) => return SyscallReturn::ok(errno as u64),
+    // read-only, permission and CAP_MKNOD checks below.
+    if let Err(errno) = filename_create_check(&path, last) {
+        return SyscallReturn::ok(errno as u64);
     }
     let path_ref: &str = &path;
     let (parent, leaf) = match resolve_parent_dir_async(path_ref) {
@@ -4548,7 +4534,8 @@ fn may_mknod(mode: u64) -> Result<(), i64> {
 }
 
 /// The node that a filesystem made, `None` for one that could not, or the
-/// errno where it says that the caller may not.
+/// errno where it says that the caller may not or that the name was taken
+/// since it was looked up.
 fn made_or_refused(
     made: Option<Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError>>,
 ) -> Result<Option<Arc<dyn narf_filesystem::FileOps>>, i64> {
@@ -4559,6 +4546,9 @@ fn made_or_refused(
             | narf_filesystem::FsError::OperationNotPermitted
             | narf_filesystem::FsError::Overflow),
         )) => Err(copy_fs_errno(error)),
+        Some(Err(narf_filesystem::FsError::Busy | narf_filesystem::FsError::AlreadyExists)) => {
+            Err(EEXIST)
+        }
         _ => Ok(None),
     }
 }
@@ -4577,16 +4567,9 @@ fn mknod_create(
     const S_IFBLK: u64 = 0o060000;
     const S_IFIFO: u64 = 0o010000;
     let leaf = alloc::string::String::from(leaf);
-    // Already exists → -EEXIST (Linux mknod semantics).
-    if let Some(Ok(entry)) = poll_blocking(parent.lookup_async(&leaf)) {
-        if (fmt == S_IFIFO || fmt == S_IFCHR || fmt == S_IFBLK)
-            && entry.stat().mode.file_type == narf_filesystem::FileType::File
-            && entry.stat().size == 0
-        {
-            let _ = poll_blocking(parent.unlink(&leaf));
-        } else {
-            return errno_ret(EEXIST); // -EEXIST
-        }
+    // Already exists → -EEXIST, whatever is there (Linux mknod semantics).
+    if let Some(Ok(_)) = poll_blocking(parent.lookup_async(&leaf)) {
+        return errno_ret(EEXIST); // -EEXIST
     }
     // S_IFDIR never reaches here: `may_mknod` rejected it with -EPERM above,
     // as Linux does. mkdir(2) is the only way to create a directory.
@@ -10426,19 +10409,23 @@ fn inode_owner_or_capable(task: u64, file_uid: u32, file_gid: u32) -> bool {
 /// may_setattr:     if (IS_IMMUTABLE(inode) || IS_APPEND(inode)) return -EPERM;
 /// notify_change:   if (S_ISLNK(inode->i_mode)) return -EOPNOTSUPP;
 /// setattr_prepare: if (!inode_owner_or_capable(idmap, inode)) return -EPERM;
+///                  /* Also check the setgid bit! */
+///                  if (!in_group_or_capable(idmap, inode, vfsgid))
+///                          attr->ia_mode &= ~S_ISGID;
 /// ```
 ///
-/// Returns a positive errno. Without the owner test any task that could
-/// name a file could re-permission it (Linux: EPERM for a non-owner). It is
-/// the server's where `forced` ([`setattr_forced`]).
+/// Returns the permission bits to store for the `mode` that was asked for, or
+/// a positive errno. Without the owner test any task that could
+/// name a file could re-permission it (Linux: EPERM for a non-owner). Both
+/// are the server's where `forced` ([`setattr_forced`]).
 fn chmod_setattr_check(
     task: u64,
     iflags: u32,
     is_symlink: bool,
-    uid: u32,
-    gid: u32,
+    (uid, gid): (u32, u32),
     forced: bool,
-) -> Result<(), i64> {
+    mode: u16,
+) -> Result<u16, i64> {
     if iflags & narf_filesystem::FS_PRIVILEGED_FL != 0 {
         return Err(EPERM);
     }
@@ -10450,10 +10437,40 @@ fn chmod_setattr_check(
     if narf_filesystem::has_unmapped_id((uid, gid)) {
         return Err(EOVERFLOW);
     }
-    if !forced && !inode_owner_or_capable(task, uid, gid) {
+    if forced {
+        return Ok(mode);
+    }
+    if !inode_owner_or_capable(task, uid, gid) {
         return Err(EPERM);
     }
-    Ok(())
+    if mode & 0o2000 != 0 && !in_group_or_capable(task, uid, gid) {
+        return Ok(mode & !0o2000);
+    }
+    Ok(mode)
+}
+
+/// `setattr_should_drop_sgid` in `chown_common`, for `file`, which belonged to
+/// `owners` until its owner was changed:
+///
+/// ```text
+/// if (!(mode & S_ISGID))  return 0;
+/// if (mode & S_IXGRP)     return ATTR_KILL_SGID;
+/// if (!in_group_or_capable(idmap, inode, i_gid_into_vfsgid(idmap, inode)))
+///                         return ATTR_KILL_SGID;
+/// ```
+///
+/// `set_owners` drops the bit of a file that its group may execute. It knows
+/// no caller, so the last case is settled here.
+fn chown_drop_sgid(task: u64, file: &dyn narf_filesystem::FileOps, (uid, gid): (u32, u32)) {
+    let mode = file.stat().mode;
+    if mode.file_type == narf_filesystem::FileType::Dir
+        || mode.perms & 0o2010 != 0o2000
+        || setattr_forced(file)
+        || in_group_or_capable(task, uid, gid)
+    {
+        return;
+    }
+    let _ = poll_blocking(file.set_perms(mode.perms & !0o2000));
 }
 
 /// `fs/attr.c::notify_change` + `setattr_prepare` for a chown. `new_uid` /

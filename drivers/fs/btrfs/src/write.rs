@@ -72,7 +72,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_block::BlockDevice;
-use narf_filesystem::FsError;
+use narf_filesystem::{FsError, NewDirAttrs};
 
 use crate::allocator::Allocator;
 
@@ -7708,15 +7708,21 @@ pub(crate) async fn create_subvolume<B: BlockDevice + 'static>(
     name: &str,
     readonly: bool,
 ) -> Result<u64, FsError> {
-    create_subvolume_with_qgroup(vol, parent_ino, name, readonly, None).await
+    let attrs = crate::node::SUBVOL_ROOT_ATTRS;
+    create_subvolume_with_qgroup(vol, parent_ino, name, readonly, None, attrs).await
 }
 
+/// Create an empty subvolume (see `create_subvolume`) that joins the quota
+/// groups of `inherit` and whose root directory is born with `attrs`. These are
+/// in the same commit, so a read-only subvolume has them, and one that is found
+/// after a crash.
 pub(crate) async fn create_subvolume_with_qgroup<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     parent_ino: u64,
     name: &str,
     readonly: bool,
     inherit: Option<QgroupInherit>,
+    attrs: NewDirAttrs,
 ) -> Result<u64, FsError> {
     let name_bytes = name.as_bytes();
     check_subvol_name(name)?;
@@ -7789,7 +7795,10 @@ pub(crate) async fn create_subvolume_with_qgroup<B: BlockDevice + 'static>(
     // The new fs tree starts as a single leaf containing its root inode and `..`.
     let child_addr = alloc.alloc_node(vol)?;
     let header = vol.read_node(fs_root).await?;
-    let child_inode = inode_item(gen, 0o040755, 0, 0, 1, 0, 0, 0, time_sec, time_nsec);
+    let child_mode = 0o040000 | u32::from(attrs.perms & 0o7777);
+    let child_inode = inode_item(
+        gen, child_mode, 0, 0, 1, attrs.uid, attrs.gid, 0, time_sec, time_nsec,
+    );
     let child_parent = inode_ref(0, b"..");
     let child_items = [
         (
