@@ -53,7 +53,9 @@ keep a runtime reference count (`runtime_count`, at most 255; `Busy` is
 `AE_LIMIT`, `Stale` a disable with no reference); the first reference clears a
 stale status of a GPE that was off and sets its enable bit, the last clears it
 unless a runtime enable or a lease still needs it. `acpi_set_gpe_wake_mask`
-sets `enable_for_wake`. A lease is both a runtime and a wake enable; a lease
+sets `enable_for_wake`, only of a GPE that `acpi_mark_gpe_for_wake` marked
+(`ACPI_GPE_CAN_WAKE`), as a device's `_PRW` does for its GPE; any other is
+`NotWake` (`AE_TYPE`). A lease is both a runtime and a wake enable; a lease
 release keeps the bit while a reference is held. `disable_all_gpes`
 (`acpi_hw_disable_all_gpes`: every enable byte 0, every status byte cleared),
 `enable_all_wakeup_gpes` (wake mask only), `enable_all_runtime_gpes` and
@@ -80,7 +82,9 @@ A GPE is off while it is served (`acpi_ev_gpe_dispatch`, `acpi_ev_finish_gpe`).
 that is latched and on, and returns whether it found it so, that is, whether the
 GPE can have raised the SCI. A GPE that is off is left alone.
 `finish_dispatch(number, claimed)`, after the method and its notify handlers,
-turns it on again if it still has a runtime enable, a reference or a lease. `GpeDispatch` is the kind, from `narf_aml::gpe::dispatch_kind`: `Edge`
+turns it on again if it still has a runtime enable, a reference or a lease.
+After `enable_all_wakeup_gpes` it turns only wake GPEs on again, until
+`enable_all_runtime_gpes`. `GpeDispatch` is the kind, from `narf_aml::gpe::dispatch_kind`: `Edge`
 (`_Exx`) has its status cleared before the method, `Level` (`_Lxx`, a notify
 list) after it, and `Raw` (a native handler, the EC's) is cleared at once and
 never turned off. A GPE nothing serves loses its runtime enable and stays off
@@ -145,3 +149,9 @@ PME wiring or physical wake behavior.
 External GPE devices, PowerResource packages, MMIO GAS and aarch64 wake
 delivery require their own source-backed owners. Native PCIe Root Port PME
 service is a separate path requiring explicit bridge authority and IRQ setup.
+
+`any_gpe_status_set(skip)` is `acpi_any_gpe_status_set`: whether a GPE other
+than `skip` is latched and on. `events::any_fixed_event_status_set()` is
+`acpi_any_fixed_event_status_set`, which needs the status and the enable bit of
+an event. Suspend-to-idle asks both what raised the SCI, whose handler does not
+run then.
