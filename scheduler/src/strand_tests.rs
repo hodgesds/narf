@@ -2874,36 +2874,65 @@ fn sync_wake_from(cpu: usize, waker: Waker, id: TaskId, hold: bool) {
     );
 }
 
+/// How often a test wakes a new partner before it gives up. A wake moves its
+/// wakee only if no lock on the way is taken and no other task waits on the
+/// waker's CPU, and other CPUs can interfere with both.
+const PARTNER_TRIES: usize = 50;
+
+/// Give the CPUs time to go idle again, or to drop a lock.
+fn before_next_try() {
+    narf_time::busy_wait_cycles(narf_time::ns_to_cycles(1_000_000));
+}
+
 /// A waker on a secondary CPU that sleeps after a synchronous wake gets its
 /// partner there, as one on the boot CPU does. A partner that may not run
 /// there stays on its CPU.
 fn smoke_scheduler_sync_wake_brings_partner_to_a_secondary_cpu() -> TestResult {
-    reset_probes();
     let me = narf_lib::percpu::current_cpu();
     let Some(ap) = live_aps().first() else {
         return TestResult::Skip("needs a second CPU that really came up");
     };
+    let mut came = false;
+    let mut ran_on = NO_CPU;
+    for _ in 0..PARTNER_TRIES {
+        // The reset ends stealing too. So no idle CPU is looked for, and only
+        // the waker's CPU can run the partner: this one does not poll.
+        reset_probes();
+        let Some((id, cell)) = sleeping_partner_on(0, me, None) else {
+            reset_probes();
+            return TestResult::Fail("could not park the partner on this CPU");
+        };
+        let Some(waker) = take_waker(0) else {
+            reset_probes();
+            return TestResult::Fail("the partner published no waker");
+        };
+        sync_wake_from(ap, waker, id, false);
+        if !wait_for(1_000_000_000, || PARTNER_WOKEN.load(Ordering::Acquire)) {
+            reset_probes();
+            return TestResult::Fail("the waker did not run on the secondary CPU");
+        }
+        came = cell.cpu.load(Ordering::Acquire) as usize == ap
+            && wait_for(1_000_000_000, || polls(0) == 2);
+        ran_on = PROBE_LAST_CPU[0].load(Ordering::Acquire);
+        // Let the waker finish before the queues are reset.
+        let _ = wait_for(1_000_000_000, || !crate::cpu_running_task(CpuId(ap as u32)));
+        if came {
+            break;
+        }
+        before_next_try();
+    }
     let pinned = Affinity::pinned(CpuId(me as u32));
-    let (Some((free, _)), Some((bound, _))) = (
-        sleeping_partner_on(0, me, None),
-        sleeping_partner_on(1, me, Some(pinned)),
-    ) else {
+    let bound = sleeping_partner_on(1, me, Some(pinned)).map(|(id, _)| id);
+    let (Some(bound), Some(waker)) = (bound, take_waker(1)) else {
         reset_probes();
-        return TestResult::Fail("could not park the partners on this CPU");
+        return TestResult::Fail("could not park the pinned partner on this CPU");
     };
-    let (Some(free_waker), Some(bound_waker)) = (take_waker(0), take_waker(1)) else {
-        reset_probes();
-        return TestResult::Fail("the partners published no waker");
-    };
-    // This CPU does not poll, so only the waker's CPU can run a partner.
-    sync_wake_from(ap, free_waker, free, false);
-    let came = wait_for(1_000_000_000, || polls(0) == 2);
-    let ran_on = PROBE_LAST_CPU[0].load(Ordering::Acquire);
-    sync_wake_from(ap, bound_waker, bound, false);
+    sync_wake_from(ap, waker, bound, false);
     let woken = wait_for(1_000_000_000, || PARTNER_WOKEN.load(Ordering::Acquire));
     let stayed = polls(1) == 1;
     crate::poll_one_round();
     let ran_here = polls(1) == 2 && PROBE_LAST_CPU[1].load(Ordering::Acquire) == me;
+    let _ = wait_for(1_000_000_000, || !crate::cpu_running_task(CpuId(ap as u32)));
     reset_probes();
     if !came || ran_on != ap {
         return TestResult::Fail("a waker on a secondary CPU did not get its partner there");
@@ -2921,32 +2950,44 @@ kernel_test_in!(
 /// A waker that goes on running after its synchronous wake does not keep the
 /// partner it brought over: a CPU with nothing to do takes it.
 fn smoke_scheduler_sync_waker_that_runs_on_gives_partner_up() -> TestResult {
-    reset_probes();
     let me = narf_lib::percpu::current_cpu();
     let Some(ap) = live_aps().first() else {
         return TestResult::Skip("needs a second CPU that really came up");
     };
-    let Some((id, cell)) = sleeping_partner_on(0, me, None) else {
+    let mut queued_there = false;
+    let mut taken = false;
+    let mut ran = false;
+    for _ in 0..PARTNER_TRIES {
         reset_probes();
-        return TestResult::Fail("could not park the partner on this CPU");
-    };
-    let Some(waker) = take_waker(0) else {
-        reset_probes();
-        return TestResult::Fail("the partner published no waker");
-    };
-    sync_wake_from(ap, waker, id, true);
-    let woken = wait_for(1_000_000_000, || PARTNER_WOKEN.load(Ordering::Acquire));
-    let queued_there = cell.cpu.load(Ordering::Acquire) as usize == ap && polls(0) == 1;
-    let_cool();
-    // What an idle CPU does (`try_steal_one`); no other CPU steals in this test.
-    let taken = wait_for(WAKE_BOUND_NS, || pull(ap, me));
-    crate::poll_one_round();
-    let ran = polls(0) == 2 && PROBE_LAST_CPU[0].load(Ordering::Acquire) == me;
-    PARTNER_WAKER_RELEASE.store(true, Ordering::Release);
-    // Let the waker finish before the next test resets the queues.
-    let _ = wait_for(1_000_000_000, || !crate::cpu_running_task(CpuId(ap as u32)));
+        let Some((id, cell)) = sleeping_partner_on(0, me, None) else {
+            reset_probes();
+            return TestResult::Fail("could not park the partner on this CPU");
+        };
+        let Some(waker) = take_waker(0) else {
+            reset_probes();
+            return TestResult::Fail("the partner published no waker");
+        };
+        sync_wake_from(ap, waker, id, true);
+        let woken = wait_for(1_000_000_000, || PARTNER_WOKEN.load(Ordering::Acquire));
+        queued_there = woken && cell.cpu.load(Ordering::Acquire) as usize == ap && polls(0) == 1;
+        if queued_there {
+            let_cool();
+            // What an idle CPU does (`try_steal_one`); no other CPU steals in
+            // this test.
+            taken = wait_for(WAKE_BOUND_NS, || pull(ap, me));
+            crate::poll_one_round();
+            ran = polls(0) == 2 && PROBE_LAST_CPU[0].load(Ordering::Acquire) == me;
+        }
+        PARTNER_WAKER_RELEASE.store(true, Ordering::Release);
+        // Let the waker finish before the queues are reset.
+        let _ = wait_for(1_000_000_000, || !crate::cpu_running_task(CpuId(ap as u32)));
+        if !woken || queued_there {
+            break;
+        }
+        before_next_try();
+    }
     reset_probes();
-    if !woken || !queued_there {
+    if !queued_there {
         return TestResult::Fail("the partner was not queued behind its running waker");
     }
     if !taken || !ran {
@@ -2958,16 +2999,6 @@ kernel_test_in!(
     "scheduler/wake",
     smoke_scheduler_sync_waker_that_runs_on_gives_partner_up
 );
-
-/// How often a test wakes a new partner before it gives up. A wake moves its
-/// wakee only if no lock on the way is taken and no other task waits on the
-/// waker's CPU, and other CPUs can interfere with both.
-const PARTNER_TRIES: usize = 50;
-
-/// Give the CPUs time to go idle again, or to drop a lock.
-fn before_next_try() {
-    narf_time::busy_wait_cycles(narf_time::ns_to_cycles(1_000_000));
-}
 
 /// The CPU on which a synchronous wake left its partner, as the waker saw it.
 static PARTNER_PLACED_ON: AtomicUsize = AtomicUsize::new(NO_CPU);
@@ -3005,6 +3036,53 @@ fn sync_wake_here(
     crate::poll_one_round();
     PARTNER_PLACED_ON.load(Ordering::Acquire)
 }
+
+/// An affine wake by a waker that will not switch to its partner directly, here
+/// a kernel future, takes the partner to an idle CPU of the waker's cache, not
+/// behind the waker (Linux `select_idle_sibling` after `wake_affine`).
+fn smoke_scheduler_sync_wake_prefers_an_idle_cpu_of_the_cache() -> TestResult {
+    reset_probes();
+    let me = narf_lib::percpu::current_cpu();
+    let near = live_aps() & crate::topology::current().llc_peers(me);
+    if near.is_empty() {
+        return TestResult::Skip("no other CPU shares this one's cache");
+    }
+    let Some(stuck) = StuckCpu::claim() else {
+        return TestResult::Skip("every CPU index has been online");
+    };
+    let mut placed_on = NO_CPU;
+    for _ in 0..PARTNER_TRIES {
+        PROBE_POLLS[0].store(0, Ordering::Release);
+        let Some((id, cell)) = sleeping_partner_on(0, stuck.0, None) else {
+            break;
+        };
+        let Some(waker) = take_waker(0) else {
+            break;
+        };
+        placed_on = sync_wake_here(waker, id, cell, None);
+        if near.contains(placed_on) {
+            break;
+        }
+        // No CPU was idle at that moment and it queued here: let it finish.
+        crate::poll_one_round();
+        before_next_try();
+    }
+    let ran = near.contains(placed_on) && wait_for(1_000_000_000, || polls(0) == 2);
+    let ran_on = PROBE_LAST_CPU[0].load(Ordering::Acquire);
+    stuck.release();
+    reset_probes();
+    if !near.contains(placed_on) {
+        return TestResult::Fail("an affine wake passed over the idle CPUs of the waker's cache");
+    }
+    if !ran || ran_on != placed_on {
+        return TestResult::Fail("the wakee did not run on the idle CPU it was moved to");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/wake",
+    smoke_scheduler_sync_wake_prefers_an_idle_cpu_of_the_cache
+);
 
 /// `WF_SYNC` does not keep a realtime wakee behind a waker of the same priority
 /// on its own CPU: it goes to a CPU where it can run now (Linux
