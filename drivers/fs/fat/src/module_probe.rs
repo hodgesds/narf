@@ -373,9 +373,6 @@ extern "C" fn mount(
         sector[done..done + take].copy_from_slice(&buf[within..within + take]);
         done += take;
     }
-    if u16::from_le_bytes([sector[510], sector[511]]) != 0xAA55 {
-        return fail(EINVAL);
-    }
     // SAFETY: packed BPB layout matches FATGEN §3; bytes owned.
     let bpb: Bpb = unsafe { core::ptr::read_unaligned(sector.as_ptr() as *const Bpb) };
     let bytes_per_sec = u32::from(bpb.bytes_per_sec);
