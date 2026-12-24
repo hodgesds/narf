@@ -4509,16 +4509,36 @@ pub(crate) fn dev_rx_mode_ref(
     allmulti: bool,
     inc: i32,
 ) -> Result<(), i32> {
-    let step = || {
-        if allmulti {
-            dev_set_allmulti(net_ns_id, ifindex, inc)
-        } else {
-            dev_set_promiscuity(net_ns_id, ifindex, inc)
-        }
-    };
+    let step = || dev_rx_mode_step(net_ns_id, ifindex, allmulti, inc);
     if crate::rx_mode::retry_busy(step).is_ok() {
         return Ok(());
     }
+    dev_rx_mode_count(net_ns_id, ifindex, allmulti, inc)
+}
+
+/// [`dev_rx_mode_ref`] that does not wait for a busy driver: it is told later.
+pub(crate) fn dev_rx_mode_ref_now(
+    net_ns_id: u64,
+    ifindex: u32,
+    allmulti: bool,
+    inc: i32,
+) -> Result<(), i32> {
+    if dev_rx_mode_step(net_ns_id, ifindex, allmulti, inc).is_ok() {
+        return Ok(());
+    }
+    dev_rx_mode_count(net_ns_id, ifindex, allmulti, inc)
+}
+
+fn dev_rx_mode_step(net_ns_id: u64, ifindex: u32, allmulti: bool, inc: i32) -> Result<(), i32> {
+    if allmulti {
+        dev_set_allmulti(net_ns_id, ifindex, inc)
+    } else {
+        dev_set_promiscuity(net_ns_id, ifindex, inc)
+    }
+}
+
+/// Count a reference that the driver did not take, and ask it later.
+fn dev_rx_mode_count(net_ns_id: u64, ifindex: u32, allmulti: bool, inc: i32) -> Result<(), i32> {
     {
         let mut g = IFACES.lock();
         let e = g

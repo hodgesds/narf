@@ -3238,9 +3238,11 @@ default `ETH_P_8021Q`), `IFLA_VLAN_FLAGS` (`{flags, mask}`) and the
 - Open / stop: opening needs the link up unless `LOOSE_BINDING`
   (the device's `ndo_open` → `vlan::vlan_dev_open_check`, `ENETDOWN`);
   an address other than the link's joins its unicast list while up; address
-  lists follow to the link while up, promiscuity / allmulti changes made
-  while up too (`vlan_dev_change_rx_flags`); stop takes the lists off and
-  carrier down (not with `BRIDGE_BINDING`).
+  lists follow to the link while up (`vlan_dev_set_rx_mode`), promiscuity and
+  allmulti also while down (`vlan_dev_change_rx_flags`); stop takes the lists
+  off and carrier down (not with `BRIDGE_BINDING`). A device that goes gives
+  its promiscuity and allmulti references back (`vlan_dev_uninit`). A link that
+  is in the middle of another change is told later (`rx_mode::defer_busy`).
 - MTU above the link's: `ERANGE` (`vlan_dev_change_mtu`). An invalid new
   address: `EADDRNOTAVAIL`.
 - The link's events (`vlan_device_event` on the netdev notifier chain,

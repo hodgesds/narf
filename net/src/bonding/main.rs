@@ -25,7 +25,6 @@ use super::{
 use crate::iface::{self, LinkDuplex, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops;
-use crate::raw_sock::errno::ENOENT;
 use crate::rtnl::{rtnl_is_held, rtnl_lock, rtnl_trylock};
 use crate::rx_mode::{self, note_result, retry_busy};
 
@@ -311,33 +310,8 @@ fn push_rx_mode(ifindex: u32, have: &mut RxMode, want: &RxMode) -> Result<(), i3
         }
         note_result(&mut result, r);
     }
-    // `dev_uc_unsync` / `dev_mc_unsync`, then `dev_uc_sync` / `dev_mc_sync`.
-    let mut kept = Vec::with_capacity(want.addrs.len());
-    for (addr, unicast) in core::mem::take(&mut have.addrs) {
-        if want.addrs.contains(&(addr, unicast)) {
-            kept.push((addr, unicast));
-            continue;
-        }
-        match iface::dev_hw_addr_del(ns, ifindex, addr, unicast) {
-            // -ENOENT: the device's lists were flushed (a namespace move).
-            Ok(()) | Err(ENOENT) => {}
-            r => {
-                kept.push((addr, unicast));
-                note_result(&mut result, r);
-            }
-        }
-    }
-    for (addr, unicast) in &want.addrs {
-        if kept.contains(&(*addr, *unicast)) {
-            continue;
-        }
-        let r = iface::dev_hw_addr_add(ns, ifindex, *addr, *unicast);
-        if r.is_ok() {
-            kept.push((*addr, *unicast));
-        }
-        note_result(&mut result, r);
-    }
-    have.addrs = kept;
+    let addrs = rx_mode::push_addrs(ns, ifindex, &mut have.addrs, &want.addrs);
+    note_result(&mut result, addrs);
     result
 }
 
