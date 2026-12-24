@@ -856,8 +856,12 @@ fn node_under_reclaim_pressure() -> bool {
 /// workqueue pool exists yet (pre-boot). `exit_mm` (process exit) keeps the
 /// inline path.
 fn mmput_deferred(space: &Arc<AddressSpace>) {
-    // `exec_mmap` is done with the old files before the new program starts.
-    space.release_unused();
+    // `exec_mmap` is done with the old files before the new program starts, and
+    // with a driver's buffers, which only an unmap gives back.
+    if space.release_unused() {
+        mmput(space);
+        return;
+    }
     let previous = DEFERRED_AS_TEARDOWNS.fetch_add(1, Ordering::AcqRel);
     if previous >= MAX_DEFERRED_AS_TEARDOWNS || node_under_reclaim_pressure() {
         DEFERRED_AS_TEARDOWNS.fetch_sub(1, Ordering::AcqRel);

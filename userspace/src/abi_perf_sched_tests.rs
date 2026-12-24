@@ -10,7 +10,7 @@
 
 use crate::perf_event::sched::{
     event_filter_match, group_needs_sched_in, mux_handler_rearms, rotated_pass_selects,
-    FlexibleSchedIn, SchedState, Slot, TimeLedger, NO_TASK,
+    FlexibleSchedIn, SchedState, Slot, TaskCount, TaskCounts, TimeLedger, NO_TASK,
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::cpumask::CpuMask;
@@ -126,6 +126,69 @@ fn perf_times_sum_children_and_rotation() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("syscall_abi/perf", perf_times_sum_children_and_rotation);
+
+/// `sync_child_event`: an inherited event keeps what each task counted, for a
+/// record about one of them. A child that exits leaves its count and its times
+/// with its parent (`child_count`, `child_total_time_*`), and
+/// `PERF_EVENT_IOC_RESET` zeroes the parent's own count and those of the live
+/// children, but not what was left.
+fn perf_inherited_counts_are_kept_by_task() -> TestResult {
+    const CHILD: u64 = TASK + 1;
+    let mut state = SchedState::<u8>::new(narf_lib::percpu::MAX_CPUS);
+    state.tasks = TaskCounts::of(TASK, false);
+    state.tasks.follow(CHILD);
+    state.task_ctx_in(0, TASK, T0, true);
+    state.install(0, slot(1), T0);
+    state.task_ctx_in(1, CHILD, T0, true);
+    state.install(1, slot(2), T0 + MS);
+    state.tasks.credit(TASK, 100);
+    state.tasks.credit(CHILD, 7);
+    state.tasks.credit(CHILD + 1, 1000);
+    let child = TaskCount {
+        count: 7,
+        enabled: 3 * MS,
+        running: 2 * MS,
+    };
+    if state.task_count(CHILD, T0 + 3 * MS) != Some(child)
+        || state.task_count(CHILD + 1, T0).is_some()
+    {
+        return TestResult::Fail("a live child's count or open interval is wrong");
+    }
+    if state.task_ctx_out(1, CHILD, T0 + 3 * MS) != Some(slot(2))
+        || state.tasks.sync_child(CHILD) != Some(child)
+        || state.tasks.exited() != child
+        || state.task_count(CHILD, T0 + 4 * MS).is_some()
+    {
+        return TestResult::Fail("an exited child did not leave its count with its parent");
+    }
+    if state.reset_tasks(T0 + 4 * MS) != 7
+        || state.task_count(TASK, T0 + 4 * MS)
+            != Some(TaskCount {
+                count: 0,
+                enabled: 4 * MS,
+                running: 4 * MS,
+            })
+        || state.times.read(T0 + 4 * MS) != (7 * MS, 6 * MS)
+    {
+        return TestResult::Fail("a reset changed the times or an exited child's count");
+    }
+
+    // A clock counts its running time.
+    let mut clock = SchedState::<u8>::new(narf_lib::percpu::MAX_CPUS);
+    clock.tasks = TaskCounts::of(TASK, true);
+    clock.task_ctx_in(0, TASK, T0, true);
+    clock.times.start_running(0, T0);
+    let counted = |state: &SchedState<u8>, at| state.task_count(TASK, at).map(|own| own.count);
+    if counted(&clock, T0 + 2 * MS) != Some(2 * MS)
+        || clock.reset_tasks(T0 + 3 * MS) != 0
+        || counted(&clock, T0 + 5 * MS) != Some(2 * MS)
+        || clock.times.read(T0 + 5 * MS) != (5 * MS, 5 * MS)
+    {
+        return TestResult::Fail("a clock's count is not its running time since the reset");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("syscall_abi/perf", perf_inherited_counts_are_kept_by_task);
 
 /// merge_sched_in walks the flexible groups in rotated order and stops
 /// adding hardware at the first group that does not fit (can_add_hw = 0),

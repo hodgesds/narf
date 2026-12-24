@@ -10,16 +10,15 @@
 //!
 //! - `kernel/events/core.c`: `perf_event_pid`, `perf_event_mmap_output`,
 //!   `perf_event_switch_output`, `perf_event_namespaces_output`,
-//!   `perf_event_ksymbol_output`, `perf_event_bpf_output`,
-//!   `perf_event_read_event`
+//!   `perf_event_ksymbol_output`, `perf_event_bpf_output`
 //! - `kernel/fork.c`, `kernel/nsproxy.c`: when a task's namespaces are told
 //! - `lib/buildid.c`: `parse_build_id`, `get_build_id_64`
 //! - `mm/mprotect.c`: `mprotect_fixup`
 
 use super::{
-    claim_pending_sample, current_task_id, perf_hook_idle, perf_task_identity, queue_sample_drain,
-    record_event_loss, PerfEventFile, RecordIdentity, SampleIdTrailer, ACTIVE_PERF_EVENTS,
-    PERF_EVENT_REGISTRY, SAMPLE_CPU_SLOTS,
+    claim_pending_sample, context, current_task_id, perf_hook_idle, perf_task_identity,
+    queue_sample_drain, record_event_loss, PerfEventFile, RecordIdentity, SampleIdTrailer,
+    ACTIVE_PERF_EVENTS, PERF_EVENT_REGISTRY, SAMPLE_CPU_SLOTS,
 };
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -36,8 +35,7 @@ use narf_linux_perf_uapi::{
     PERF_RECORD_KSYMBOL, PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER, PERF_RECORD_KSYMBOL_TYPE_BPF,
     PERF_RECORD_MISC_MMAP_BUILD_ID, PERF_RECORD_MISC_MMAP_DATA, PERF_RECORD_MISC_SWITCH_OUT,
     PERF_RECORD_MISC_SWITCH_OUT_PREEMPT, PERF_RECORD_MISC_USER, PERF_RECORD_MMAP,
-    PERF_RECORD_MMAP2, PERF_RECORD_NAMESPACES, PERF_RECORD_READ, PERF_RECORD_SWITCH,
-    PERF_RECORD_SWITCH_CPU_WIDE,
+    PERF_RECORD_MMAP2, PERF_RECORD_NAMESPACES, PERF_RECORD_SWITCH, PERF_RECORD_SWITCH_CPU_WIDE,
 };
 
 const PROT_READ: u32 = 1;
@@ -257,19 +255,6 @@ impl PerfEventFile {
         let identity = self.identity_of(current_task_id());
         let cpu = narf_lib::percpu::current_cpu();
         self.side_band(PERF_RECORD_NAMESPACES, 0, &body, identity, cpu)
-    }
-
-    /// `perf_event_read_event`: what `task`, which exits, counted for this
-    /// event, or for its group with `PERF_FORMAT_GROUP`, if the event keeps the
-    /// count of each thread that inherited it (`attr.inherit_stat`).
-    pub(super) fn read_record(&self, task: u64) -> bool {
-        let identity = self.identity_of(task);
-        let mut body = Vec::with_capacity(48);
-        body.extend_from_slice(&identity.pid.to_ne_bytes());
-        body.extend_from_slice(&identity.tid.to_ne_bytes());
-        self.append_read(&mut body, Some(task));
-        let cpu = narf_lib::percpu::current_cpu();
-        self.side_band(PERF_RECORD_READ, 0, &body, identity, cpu)
     }
 
     /// `perf_event_ksymbol_output` and `perf_event_bpf_output` for a program
@@ -747,7 +732,8 @@ pub(super) fn on_switch(task: u64, running: bool, cpu: usize) {
 }
 
 /// Stage `end` for the events with `attr.context_switch` that `takes` picks.
-/// Nothing is allocated here, in the middle of a switch.
+/// Nothing is allocated here, in the middle of a switch, and the registry is not
+/// locked.
 fn stage_for(
     cpu: usize,
     end: SwitchEnd,
@@ -756,12 +742,12 @@ fn stage_for(
     takes: impl Fn(&PerfEventFile) -> bool,
 ) -> bool {
     let mut staged = false;
-    let registry = PERF_EVENT_REGISTRY.lock();
-    for event in registry.visible_to(end.task, cpu).filter_map(Weak::upgrade) {
+    let contexts = context::lock(cpu, end.task);
+    for event in contexts.all() {
         // The record of a departure is made when the next task arrives.
         if event.attr.flags & PERF_ATTR_FLAG_CONTEXT_SWITCH != 0
             && event.was_enabled_at(time.0)
-            && takes(&event)
+            && takes(event)
             && event.takes_sideband(end.task, cpu)
         {
             stage(cpu, event.id, end, misc, time);

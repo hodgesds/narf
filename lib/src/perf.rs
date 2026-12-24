@@ -16,6 +16,7 @@
 //! "marginal-buddy" flake), so profiling state must stay out of it.
 
 use crate::percpu::{current_cpu, MAX_CPUS};
+use crate::sync::IrqSafeSpinLock;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Master gate. When `false` (the default — "not attached"), every
@@ -81,6 +82,9 @@ struct PerCpu {
     /// Switches between tasks of different cgroups
     /// (`PERF_COUNT_SW_CGROUP_SWITCHES`).
     cgroup_switches: AtomicU64,
+    /// The task whose slice began here last came from another CPU, and its
+    /// switch-in has not counted that yet (`task->sched_migrated`).
+    migrated: AtomicBool,
 }
 
 impl PerCpu {
@@ -98,6 +102,7 @@ impl PerCpu {
             align_faults: AtomicU64::new(0),
             emul_faults: AtomicU64::new(0),
             cgroup_switches: AtomicU64::new(0),
+            migrated: AtomicBool::new(false),
         }
     }
 }
@@ -150,6 +155,23 @@ pub fn tick(kernel: bool) {
     } else {
         &p.user_ticks
     });
+}
+
+/// The scheduler begins a slice of a task on this CPU, just before it switches
+/// to it. `migrated`: the task ran on another CPU before
+/// (`perf_event_task_migrate`).
+#[inline]
+pub fn slice_starts(migrated: bool) {
+    if ENABLED.load(Ordering::Relaxed) {
+        this().migrated.store(migrated, Ordering::Relaxed);
+    }
+}
+
+/// Whether the task that is being switched to on this CPU came from another one.
+/// Says so once.
+#[inline]
+pub fn take_migration() -> bool {
+    this().migrated.swap(false, Ordering::Relaxed)
 }
 
 /// Linux `PERF_COUNT_SW_*` config values for the software events this module
@@ -241,6 +263,42 @@ pub fn event_address() -> u64 {
     EVENT_ADDRESS
         .get(current_cpu())
         .map_or(0, |slot| slot.load(Ordering::Relaxed))
+}
+
+/// What perf does when a CPU stops and when it runs again: Linux
+/// `perf_event_exit_cpu` and `perf_event_init_cpu`. Each is called on any CPU
+/// that may take locks, with no lock held.
+#[derive(Clone, Copy, Debug)]
+pub struct CpuHooks {
+    /// The CPU is about to stop, and still takes interrupts. `true`: it is
+    /// unplugged, and its own events end. `false`: it only sleeps.
+    pub down: fn(usize, bool),
+    /// The CPU runs, maybe after a reset of all its registers.
+    pub up: fn(usize),
+}
+
+static CPU_HOOKS: IrqSafeSpinLock<Option<CpuHooks>> = IrqSafeSpinLock::new(None);
+
+/// Install perf's part in CPU hotplug and suspend. Only the userspace perf
+/// registry calls this, at boot.
+pub fn set_cpu_hooks(hooks: CpuHooks) {
+    *CPU_HOOKS.lock() = Some(hooks);
+}
+
+/// `cpu` is about to stop ([`CpuHooks::down`]).
+pub fn cpu_down(cpu: usize, unplug: bool) {
+    let hooks = *CPU_HOOKS.lock();
+    if let Some(hooks) = hooks {
+        (hooks.down)(cpu, unplug);
+    }
+}
+
+/// `cpu` runs again, or did not stop after all ([`CpuHooks::up`]).
+pub fn cpu_up(cpu: usize) {
+    let hooks = *CPU_HOOKS.lock();
+    if let Some(hooks) = hooks {
+        (hooks.up)(cpu);
+    }
 }
 
 /// Counters summed across all CPUs (a `perf_events`-style aggregate read).

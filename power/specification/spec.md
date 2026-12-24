@@ -2927,6 +2927,14 @@ a failure restarts them before thawing. The resume stops the boot kernel's
 own secondary CPUs before the jump, so none of them runs code the image
 overwrites.
 
+Every CPU leaves its perf counters before it loses them
+(`narf_lib::perf::cpu_down`): the boot CPU in the syscore phase of S3 and
+s2idle and around the capture and the jump of a hibernation, each secondary CPU
+before it stops. `cpu_up` puts its events back on counters. For S3 and
+hibernation the secondary CPUs are unplugged, which ends the perf events of
+those CPUs as Linux's CPU hotplug does; s2idle, where Linux keeps them online,
+keeps their events (`disable_nonboot_cpus(unplug)`).
+
 aarch64 has no restore yet: `SUPPORTED` is false there, and both entry
 points refuse up front.
 

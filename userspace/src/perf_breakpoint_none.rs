@@ -33,6 +33,18 @@ impl Breakpoint {
         match *self {}
     }
 
+    pub(super) fn hits_on(&self, _: usize) -> u64 {
+        match *self {}
+    }
+
+    pub(super) fn take_hits_on(&self, _: usize) -> u64 {
+        match *self {}
+    }
+
+    pub(super) fn forget_hits(&self) {
+        match *self {}
+    }
+
     pub(super) fn limit(&self) -> &AtomicU32 {
         match *self {}
     }
@@ -52,7 +64,8 @@ impl Breakpoint {
 
 pub(super) fn settle() {}
 
+pub(super) fn settle_here() {}
+
 pub(super) fn on_switch(_: u64, _: bool, _: usize) {}
 
-#[cfg(feature = "cgroup")]
-pub(super) fn on_cgroup_switch(_: &super::EventRegistry, _: u64, _: usize) {}
+pub(super) fn on_cgroup_switch(_: u64, _: usize) {}

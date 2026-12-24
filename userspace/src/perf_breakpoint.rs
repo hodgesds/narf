@@ -248,6 +248,9 @@ struct Core {
     /// The event is closed.
     closed: AtomicBool,
     count: AtomicU64,
+    /// With `attr.inherit`, the part of `count` by CPU that no task has been
+    /// credited with yet ([`Breakpoint::take_hits_on`]). Empty without.
+    hits: Vec<AtomicU64>,
     /// Taken by the #DB handler. Nothing that holds it can cause a #DB.
     meter: IrqSafeSpinLock<rate::TraceMeter>,
     /// `event->event_limit`.
@@ -283,6 +286,9 @@ impl Core {
             return false;
         }
         self.count.fetch_add(1, Ordering::AcqRel);
+        if let Some(hits) = self.hits.get(cpu) {
+            hits.fetch_add(1, Ordering::AcqRel);
+        }
         if self.attr.sample_period_or_freq == 0 {
             return false;
         }
@@ -356,6 +362,12 @@ impl Breakpoint {
         } else {
             0
         };
+        let cpus = narf_lib::smp::cpu_id_bound();
+        let mut hits = Vec::new();
+        if attr.flags & PERF_ATTR_FLAG_INHERIT != 0 {
+            hits.try_reserve_exact(cpus).map_err(|_| ENOMEM)?;
+            hits.resize_with(cpus, || AtomicU64::new(0));
+        }
         let core = Arc::try_new(Core {
             id: 0,
             clock: PerfClock::Local,
@@ -369,6 +381,7 @@ impl Breakpoint {
             spent: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             count: AtomicU64::new(0),
+            hits,
             meter: IrqSafeSpinLock::new(rate::TraceMeter::new(
                 attr.sample_period_or_freq,
                 frequency,
@@ -378,7 +391,6 @@ impl Breakpoint {
             cpus: AtomicCpuMask::new(),
         })
         .map_err(|_| ENOMEM)?;
-        let cpus = narf_lib::smp::cpu_id_bound();
         {
             let mut slots = SLOTS.lock();
             let ptrace = crate::ptrace::debugreg::breakpoints();
@@ -448,6 +460,24 @@ impl Breakpoint {
         self.core.count.load(Ordering::Acquire)
     }
 
+    /// What was counted on `cpu` for the task whose context is switched in there,
+    /// if children inherit the event.
+    pub(super) fn hits_on(&self, cpu: usize) -> u64 {
+        (self.core.hits.get(cpu)).map_or(0, |hits| hits.load(Ordering::Acquire))
+    }
+
+    /// [`Self::hits_on`], which the caller credits the task with.
+    pub(super) fn take_hits_on(&self, cpu: usize) -> u64 {
+        (self.core.hits.get(cpu)).map_or(0, |hits| hits.swap(0, Ordering::AcqRel))
+    }
+
+    /// `_perf_event_reset` of the parts of the tasks.
+    pub(super) fn forget_hits(&self) {
+        for hits in &self.core.hits {
+            hits.store(0, Ordering::Release);
+        }
+    }
+
     pub(super) fn limit(&self) -> &AtomicU32 {
         &self.core.limit
     }
@@ -480,7 +510,7 @@ impl Drop for Breakpoint {
         for cpu in self.core.cpus.load(Ordering::Acquire).iter() {
             // A CPU that does not answer keeps the entry until it installs
             // another list. It counts no more.
-            on_cpu(cpu, remove_here, core);
+            let _ = cross_cpu::cpu_function_call(cpu, remove_here, core);
         }
         SLOTS.lock().release(self.task, self.cpu);
         OPEN.fetch_sub(1, Ordering::AcqRel);
@@ -505,34 +535,11 @@ static INSTALLED_LEN: [AtomicUsize; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicUsize::new(0) }; narf_lib::percpu::MAX_CPUS];
 
 /// Whether each CPU is in [`hits`]. A CPU that waits for a lock runs the calls
-/// that others make to it ([`narf_lib::smp_call`]), so a call can come in the
-/// middle of the #DB handler: it leaves the list and the registers alone then,
-/// and answers [`AGAIN`].
+/// that others make to it ([`cross_cpu`]), so a call can come in the middle of the
+/// #DB handler: it leaves the list and the registers alone then, and answers
+/// [`cross_cpu::AGAIN`].
 static IN_HITS: [AtomicBool; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicBool::new(false) }; narf_lib::percpu::MAX_CPUS];
-
-/// The answer of [`sync_here`] and [`remove_here`] when they have to be called
-/// again.
-const AGAIN: u64 = 1;
-
-/// Have CPU `cpu` run `function` until it answers something else than
-/// [`AGAIN`], or not at all.
-fn on_cpu(cpu: usize, function: fn(u64) -> u64, arg: u64) {
-    loop {
-        let answer = narf_lib::sync::without_interrupts(|| {
-            if cpu == narf_lib::percpu::current_cpu() {
-                Ok(function(arg))
-            } else {
-                narf_lib::smp_call::call_on_cpu(cpu as u32, function, arg)
-            }
-        });
-        if answer != Ok(AGAIN) {
-            return;
-        }
-        narf_lib::sync::service_masked_spin();
-        core::hint::spin_loop();
-    }
-}
 
 /// Make `list` the breakpoints of this CPU, `cpu`. Interrupts are masked.
 fn apply(cpu: usize, list: List) {
@@ -571,11 +578,11 @@ fn apply(cpu: usize, list: List) {
 }
 
 /// Take the [`Core`] at `core` out of this CPU's registers. Takes no lock, for
-/// [`narf_lib::smp_call`]; the caller keeps the core. [`AGAIN`] in [`hits`].
+/// [`cross_cpu::cpu_function_call`]; the caller keeps the core.
 fn remove_here(core: u64) -> u64 {
     let cpu = narf_lib::percpu::current_cpu();
     if IN_HITS[cpu].load(Ordering::Acquire) {
-        return AGAIN;
+        return cross_cpu::AGAIN;
     }
     // SAFETY: this CPU's entry, with interrupts masked.
     let mut list = unsafe { &*INSTALLED[cpu].0.get() }.clone();
@@ -595,60 +602,77 @@ fn remove_here(core: u64) -> u64 {
     0
 }
 
-/// Give this CPU, `cpu`, the breakpoints of its own events and of those of
-/// `task`, which runs there, or [`NO_TASK`]. False, with nothing changed, if a
-/// lock is taken and `wait` is not set. Interrupts are masked.
-fn sync(registry: &EventRegistry, task: u64, cpu: usize, wait: bool) -> bool {
+/// The breakpoints that this CPU, `cpu`, is to have: those of its own events and
+/// of the ones that `contexts` has of the task there. `None` if a lock is taken
+/// and `wait` is not set.
+///
+/// [`install`] puts them in the registers once the locks of `contexts` are free
+/// again, since the last reference to a [`Core`] can go there. Interrupts stay
+/// masked meanwhile.
+fn breakpoints_of(contexts: &context::Contexts, cpu: usize, wait: bool) -> Option<List> {
     let mut list: List = [const { None }; REGISTERS];
     let mut len = 0;
-    let mut busy = false;
-    for event in registry.visible_to(task, cpu).filter_map(Weak::upgrade) {
-        if let Some(breakpoint) = &event.breakpoint {
-            let here = event.enabled.load(Ordering::Acquire)
-                && (event.target_cpu < 0 || event.target_cpu as usize == cpu)
-                && (!event.is_cgroup_event()
-                    || if wait {
-                        event.sched.lock().ctx_in(cpu)
-                    } else {
-                        event.sched.try_lock().map_or_else(
-                            || {
-                                busy = true;
-                                false
-                            },
-                            |state| state.ctx_in(cpu),
-                        )
-                    });
-            if here && len < REGISTERS {
-                list[len] = Some(Arc::clone(&breakpoint.core));
-                len += 1;
+    for event in contexts.all() {
+        let Some(breakpoint) = &event.breakpoint else {
+            continue;
+        };
+        if !event.enabled.load(Ordering::Acquire)
+            || event.is_detached()
+            || (event.target_cpu >= 0 && event.target_cpu as usize != cpu)
+        {
+            continue;
+        }
+        if event.is_cgroup_event() {
+            let on = if wait {
+                event.sched.lock().ctx_in(cpu)
+            } else {
+                event.sched.try_lock()?.ctx_in(cpu)
+            };
+            if !on {
+                continue;
             }
         }
-        irq_put(cpu, event);
+        if let Some(slot) = list.get_mut(len) {
+            *slot = Some(Arc::clone(&breakpoint.core));
+            len += 1;
+        }
     }
-    if busy {
-        return false;
-    }
-    if len != 0 || INSTALLED_LEN[cpu].load(Ordering::Acquire) != 0 {
-        apply(cpu, list);
-    }
-    true
+    Some(list)
 }
 
-/// [`sync`] for what runs on this CPU, as a [`narf_lib::smp_call`] function.
-/// [`AGAIN`] in [`hits`], and when a lock is taken.
+/// [`apply`], if this CPU, `cpu`, has breakpoints or gets some. Interrupts are
+/// masked, and no list of events is locked.
+fn install(cpu: usize, list: List) {
+    if list.iter().any(Option::is_some) || INSTALLED_LEN[cpu].load(Ordering::Acquire) != 0 {
+        apply(cpu, list);
+    }
+}
+
+/// Give this CPU, `cpu`, the breakpoints of its own events and of those of
+/// `task`, which runs there, or [`NO_TASK`].
+fn follow(task: u64, cpu: usize) {
+    narf_lib::sync::without_interrupts(|| {
+        let list = breakpoints_of(&context::lock(cpu, task), cpu, true);
+        if let Some(list) = list {
+            install(cpu, list);
+        }
+    });
+}
+
+/// [`follow`] for what runs on this CPU, for [`cross_cpu::cpu_function_call`]:
+/// not in [`hits`], nor when a lock is taken.
 fn sync_here(_: u64) -> u64 {
     let cpu = narf_lib::percpu::current_cpu();
     if IN_HITS[cpu].load(Ordering::Acquire) {
-        return AGAIN;
+        return cross_cpu::AGAIN;
     }
-    let Some(registry) = PERF_EVENT_REGISTRY.try_lock() else {
-        return AGAIN;
+    let list = context::try_lock(cpu, current_task_id())
+        .and_then(|contexts| breakpoints_of(&contexts, cpu, false));
+    let Some(list) = list else {
+        return cross_cpu::AGAIN;
     };
-    if sync(&registry, current_task_id(), cpu, false) {
-        0
-    } else {
-        AGAIN
-    }
+    install(cpu, list);
+    0
 }
 
 /// An event was enabled, disabled or changed: have every CPU's registers follow
@@ -657,30 +681,37 @@ pub(super) fn settle() {
     if OPEN.load(Ordering::Acquire) == 0 {
         return;
     }
-    let online = narf_lib::smp::online_bitmap();
-    for cpu in online.iter() {
+    // Not a CPU that only a test claims to be there.
+    let running = narf_lib::smp::online_bitmap() & narf_lib::smp::ever_online_bitmap();
+    for cpu in running.iter() {
         // A CPU that does not answer has its registers follow when it next
         // switches tasks.
-        on_cpu(cpu, sync_here, 0);
+        let _ = cross_cpu::cpu_function_call(cpu, sync_here, 0);
+    }
+}
+
+/// [`settle`] on this CPU alone, for events that only the running task had.
+pub(super) fn settle_here() {
+    if OPEN.load(Ordering::Acquire) != 0 {
+        // Wherever this runs, the CPU that the task leaves follows by itself.
+        let cpu = narf_lib::percpu::current_cpu();
+        let _ = cross_cpu::cpu_function_call(cpu, sync_here, 0);
     }
 }
 
 /// `task` starts (`running`) or stops running on this CPU, `cpu`, after its
 /// events were scheduled in or out.
 pub(super) fn on_switch(task: u64, running: bool, cpu: usize) {
-    if OPEN.load(Ordering::Acquire) == 0 && INSTALLED_LEN[cpu].load(Ordering::Acquire) == 0 {
-        return;
+    if OPEN.load(Ordering::Acquire) != 0 || INSTALLED_LEN[cpu].load(Ordering::Acquire) != 0 {
+        follow(if running { task } else { NO_TASK }, cpu);
     }
-    let registry = PERF_EVENT_REGISTRY.lock();
-    let _ = sync(&registry, if running { task } else { NO_TASK }, cpu, true);
 }
 
 /// The cgroup events of this CPU, `cpu`, followed `task`, which runs there, to
-/// another cgroup. In the mux timer's interrupt.
-#[cfg(feature = "cgroup")]
-pub(super) fn on_cgroup_switch(registry: &EventRegistry, task: u64, cpu: usize) {
+/// another cgroup. In the mux timer's interrupt, with no list of events locked.
+pub(super) fn on_cgroup_switch(task: u64, cpu: usize) {
     if OPEN.load(Ordering::Acquire) != 0 {
-        let _ = sync(registry, task, cpu, true);
+        follow(task, cpu);
     }
 }
 

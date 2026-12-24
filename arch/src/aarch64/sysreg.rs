@@ -52,6 +52,9 @@ macro_rules! pmu_write {
 }
 
 pmu_read!(read_id_aa64dfr0_el1, "id_aa64dfr0_el1");
+// PMMIR_EL1, from PMUv3p4 on.
+pmu_read!(read_pmmir_el1, "S3_0_C9_C14_6");
+pmu_read!(read_pmuserenr_el0, "pmuserenr_el0");
 pmu_read!(read_pmcr_el0, "pmcr_el0");
 pmu_read!(read_pmccntr_el0, "pmccntr_el0");
 pmu_read!(read_pmccfiltr_el0, "pmccfiltr_el0");
@@ -73,6 +76,8 @@ pmu_write!(write_pmcntenclr_el0, "pmcntenclr_el0");
 pmu_write!(write_pmintenset_el1, "pmintenset_el1");
 pmu_write!(write_pmintenclr_el1, "pmintenclr_el1");
 pmu_write!(write_pmovsclr_el0, "pmovsclr_el0");
+pmu_write!(write_pmovsset_el0, "pmovsset_el0");
+pmu_write!(write_pmuserenr_el0, "pmuserenr_el0");
 
 /// Write `VBAR_EL1` — the EL1 exception vector table base address.
 /// Takes effect immediately; subsequent exceptions dispatch through
