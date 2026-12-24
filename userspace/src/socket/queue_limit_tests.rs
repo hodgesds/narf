@@ -15,14 +15,18 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::Poll;
 
+use narf_filesystem::procfs::sys_net::{
+    socket_buffer_defaults, RMEM_DEFAULT, RMEM_MAX, UNIX_MAX_DGRAM_QLEN, WMEM_DEFAULT, WMEM_MAX,
+};
 use narf_filesystem::{FileOps, POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::send_room::SendRoom;
+use super::sockopt::SO_MEMINFO;
 use super::{
-    SockAddr, SockError, SocketFile, SocketOp, SocketOpResult, AF_NETLINK, AF_UNIX,
-    NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE, SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET, SOL_SOCKET,
-    SO_RCVBUF, SO_SNDBUFFORCE,
+    SockAddr, SockError, SocketFile, SocketOp, SocketOpResult, AF_INET, AF_NETLINK, AF_UNIX,
+    NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE, SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
+    SOL_SOCKET, SO_RCVBUF, SO_SNDBUF, SO_SNDBUFFORCE,
 };
 
 fn verdict(result: Result<(), &'static str>) -> TestResult {
@@ -55,6 +59,14 @@ fn receive(socket: &Arc<SocketFile>, buf: &mut [u8]) -> Result<usize, SockError>
         SocketOpResult::Err(error) => Err(error),
         _ => Err(SockError::InvalidArg),
     }
+}
+
+/// Run `run` with a sysctl of `narf_filesystem::procfs::sys_net` set to `value`.
+fn with_sysctl<T>(key: &AtomicU32, value: u32, run: impl FnOnce() -> T) -> T {
+    let saved = key.swap(value, Ordering::Relaxed);
+    let result = run();
+    key.store(saved, Ordering::Relaxed);
+    result
 }
 
 /// Send `buf` until there is no room; how often that went well.
@@ -126,6 +138,8 @@ kernel_test_in!(
 
 /// The same for datagrams to a name. A sender without room has a cell to wait
 /// on, which opens when enough was received and when the receiver goes.
+///
+/// The receiver's own limit, `net.unix.max_dgram_qlen`, is out of the way.
 fn smoke_unix_datagrams_are_charged_to_the_sender() -> TestResult {
     let run = || -> Result<(), &'static str> {
         let sender = SocketFile::new(AF_UNIX, SOCK_DGRAM);
@@ -191,7 +205,7 @@ fn smoke_unix_datagrams_are_charged_to_the_sender() -> TestResult {
             "closing the receiver did not give the sender its room back",
         )
     };
-    verdict(run())
+    verdict(with_sysctl(&UNIX_MAX_DGRAM_QLEN, 512, run))
 }
 kernel_test_in!(
     "userspace/socket",
@@ -222,7 +236,8 @@ fn with_receiver(
 /// no wake for the others. A receive, and a shutdown of either side, is one,
 /// also for a send that has not gone to sleep yet when another one fails.
 fn smoke_unix_datagram_sends_without_room_wake_nobody() -> TestResult {
-    const MANY: usize = super::UNIX_MAX_DGRAM_QLEN + 1;
+    const QLEN: u32 = 512;
+    const MANY: usize = QLEN as usize + 1;
     let run = |first: &Arc<SocketFile>,
                to_first: SockAddr,
                second: &Arc<SocketFile>,
@@ -305,14 +320,13 @@ fn smoke_unix_datagram_sends_without_room_wake_nobody() -> TestResult {
             "a datagram after shutdown(SHUT_WR) is not EPIPE",
         )
     };
-    verdict(with_receiver(
-        b"\0narf-test-dgram-full-1",
-        |first, to_first| {
+    verdict(with_sysctl(&UNIX_MAX_DGRAM_QLEN, QLEN, || {
+        with_receiver(b"\0narf-test-dgram-full-1", |first, to_first| {
             with_receiver(b"\0narf-test-dgram-full-2", |second, to_second| {
                 run(first, to_first, second, to_second)
             })
-        },
-    ))
+        })
+    }))
 }
 kernel_test_in!(
     "userspace/socket",
@@ -323,9 +337,8 @@ kernel_test_in!(
 /// it sent and nobody received.
 fn smoke_unix_unbound_datagram_socket_polls_its_room() -> TestResult {
     const WAITER: u64 = 0x5e4d;
-    verdict(with_receiver(
-        b"\0narf-test-dgram-unbound",
-        |receiver, to| {
+    let run = || {
+        with_receiver(b"\0narf-test-dgram-unbound", |receiver, to| {
             let sender = SocketFile::new(AF_UNIX, SOCK_DGRAM);
             let wakes = Arc::new(AtomicU32::new(0));
             let waker = super::counting_waker(&wakes);
@@ -348,12 +361,185 @@ fn smoke_unix_unbound_datagram_socket_polls_its_room() -> TestResult {
             }
             sender.disarm_readiness(WAITER);
             Ok(())
-        },
-    ))
+        })
+    };
+    verdict(with_sysctl(&UNIX_MAX_DGRAM_QLEN, 512, run))
 }
 kernel_test_in!(
     "userspace/socket",
     smoke_unix_unbound_datagram_socket_polls_its_room
+);
+
+/// `unix_create1` gives a socket the `net.unix.max_dgram_qlen` of the moment,
+/// which bounds its queue from then on. A datagram of the socket it is connected
+/// to does not wait for it (`unix_dgram_sendmsg`, `unix_dgram_poll`).
+fn smoke_unix_datagram_backlog_is_the_sysctl_at_creation() -> TestResult {
+    let connect = |from: &Arc<SocketFile>, to: SockAddr| {
+        let done = from.dispatch_op(SocketOp::Connect { addr: to });
+        check(matches!(done, SocketOpResult::Ok(0)), "connect failed")
+    };
+    let run = |receiver: &Arc<SocketFile>, to: SockAddr| -> Result<(), &'static str> {
+        with_receiver(b"\0narf-test-dgram-backlog-2", |sender, back| {
+            connect(sender, to)?;
+            UNIX_MAX_DGRAM_QLEN.store(30, Ordering::Relaxed);
+            check(
+                fill(sender, b"x", None).ok() == Some(4) && !writable(sender),
+                "a receiver does not take one more than its backlog",
+            )?;
+            check(
+                receive(receiver, &mut [0u8; 1]).ok() == Some(1)
+                    && fill(sender, b"x", None).ok() == Some(1),
+                "a receive did not make room for one datagram",
+            )?;
+            connect(receiver, back)?;
+            check(
+                writable(sender)
+                    && (0..8).all(|_| send(sender, b"x", None).is_ok())
+                    && writable(sender),
+                "a datagram waits for the queue of a socket connected to its sender",
+            )
+        })
+    };
+    verdict(with_sysctl(&UNIX_MAX_DGRAM_QLEN, 3, || {
+        with_receiver(b"\0narf-test-dgram-backlog-1", run)
+    }))
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_unix_datagram_backlog_is_the_sysctl_at_creation
+);
+
+/// `sock_init_data` and `sk_setsockopt`: a new socket has
+/// `net.core.{w,r}mem_default`, or the `tcp_{w,r}mem` ones if it is TCP, and
+/// asks for `net.core.{w,r}mem_max` at most.
+fn smoke_socket_buffers_follow_their_sysctls() -> TestResult {
+    let get = |socket: &Arc<SocketFile>, name| {
+        let mut value = [0u8; 4];
+        let done = socket.dispatch_op(SocketOp::GetSockOpt {
+            level: SOL_SOCKET,
+            name,
+            buf: &mut value,
+        });
+        matches!(done, SocketOpResult::OptValue { n: 4 }).then(|| u32::from_ne_bytes(value))
+    };
+    let ask = |socket: &Arc<SocketFile>, name| {
+        let _ = socket.dispatch_op(SocketOp::SetSockOpt {
+            level: SOL_SOCKET,
+            name,
+            value: &i32::MAX.to_ne_bytes(),
+        });
+        get(socket, name)
+    };
+    let sizes = |domain, kind| {
+        let socket = SocketFile::new(domain, kind);
+        (get(&socket, SO_SNDBUF), get(&socket, SO_RCVBUF))
+    };
+    let run = || -> Result<(), &'static str> {
+        check(
+            sizes(AF_UNIX, SOCK_DGRAM) == (Some(40_000), Some(30_000))
+                && sizes(AF_INET, SOCK_DGRAM) == (Some(40_000), Some(30_000)),
+            "a new socket does not have wmem_default and rmem_default",
+        )?;
+        let (wmem, rmem) = socket_buffer_defaults(true);
+        check(
+            sizes(AF_INET, SOCK_STREAM) == (Some(wmem), Some(rmem)),
+            "a new TCP socket does not have tcp_wmem[1] and tcp_rmem[1]",
+        )?;
+        let (sender, _receiver) = SocketFile::unix_pair(SOCK_SEQPACKET);
+        check(
+            fill(&sender, b"", None).ok() == Some(40_000usize.div_ceil(SMALL)),
+            "a send is not bound by wmem_default",
+        )?;
+        check(
+            ask(&sender, SO_SNDBUF) == Some(100_000) && ask(&sender, SO_RCVBUF) == Some(80_000),
+            "SO_SNDBUF and SO_RCVBUF go beyond wmem_max and rmem_max",
+        )
+    };
+    verdict(with_sysctl(&WMEM_DEFAULT, 40_000, || {
+        with_sysctl(&RMEM_DEFAULT, 30_000, || {
+            with_sysctl(&WMEM_MAX, 50_000, || with_sysctl(&RMEM_MAX, 40_000, run))
+        })
+    }))
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_socket_buffers_follow_their_sysctls
+);
+
+/// `unix_outq_len`: SIOCOUTQ is what an AF_UNIX socket is charged for all that
+/// it sent and nobody received, until the last byte is, or the receiver goes.
+fn smoke_unix_outq_is_what_waits_to_be_received() -> TestResult {
+    // The ioctl stores through a user pointer, here to this stack.
+    let _kernel_buffers = crate::handlers::kernel_buffers_guard();
+    let outq = |socket: &Arc<SocketFile>| {
+        let mut value = -1i32;
+        let done = socket.ioctl(super::SIOCOUTQ, &mut value as *mut i32 as usize);
+        done.ok().map(|_| value as usize)
+    };
+    let paired = |kind| -> Result<(), &'static str> {
+        let (sender, receiver) = SocketFile::unix_pair(kind);
+        check(outq(&sender) == Some(0), "a new socket has sent something")?;
+        for sent in 1..=3 {
+            check(
+                send(&sender, b"abcd", None).is_ok() && outq(&sender) == Some(sent * SMALL),
+                "what was sent is not in SIOCOUTQ",
+            )?;
+        }
+        let mut meminfo = [0u8; 36];
+        let _ = sender.dispatch_op(SocketOp::GetSockOpt {
+            level: SOL_SOCKET,
+            name: SO_MEMINFO,
+            buf: &mut meminfo,
+        });
+        check(
+            meminfo[8..12] == (3 * SMALL as u32).to_ne_bytes(),
+            "what was sent is not in SO_MEMINFO",
+        )?;
+        check(
+            receive(&receiver, &mut [0u8; 4]).ok() == Some(4)
+                && outq(&sender) == Some(2 * SMALL)
+                && outq(&receiver) == Some(0),
+            "what was received is still in SIOCOUTQ",
+        )?;
+        drop(receiver);
+        check(
+            outq(&sender) == Some(0),
+            "what a closed receiver discarded is still in SIOCOUTQ",
+        )
+    };
+    let named = |receiver: &Arc<SocketFile>, to: SockAddr| {
+        let sender = SocketFile::new(AF_UNIX, SOCK_DGRAM);
+        check(
+            send(&sender, b"abcd", Some(to)).is_ok() && outq(&sender) == Some(SMALL),
+            "a datagram to a name is not in SIOCOUTQ",
+        )?;
+        check(
+            receive(receiver, &mut [0u8; 4]).ok() == Some(4) && outq(&sender) == Some(0),
+            "a received datagram is still in SIOCOUTQ",
+        )
+    };
+    let partly = || -> Result<(), &'static str> {
+        let (sender, receiver) = SocketFile::unix_pair(SOCK_STREAM);
+        check(
+            send(&sender, b"abcd", None).is_ok()
+                && receive(&receiver, &mut [0u8; 3]).ok() == Some(3)
+                && outq(&sender) == Some(SMALL)
+                && receive(&receiver, &mut [0u8; 3]).ok() == Some(1)
+                && outq(&sender) == Some(0),
+            "a stream's charge does not last until its last byte",
+        )
+    };
+    verdict(
+        [SOCK_STREAM, SOCK_SEQPACKET, SOCK_DGRAM]
+            .into_iter()
+            .try_for_each(paired)
+            .and_then(|()| with_receiver(b"\0narf-test-outq", named))
+            .and_then(|()| partly()),
+    )
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_unix_outq_is_what_waits_to_be_received
 );
 
 fn netlink(protocol: u32, rcvbuf: i32) -> Result<Arc<SocketFile>, &'static str> {
