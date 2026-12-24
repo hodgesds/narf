@@ -10651,9 +10651,22 @@ fn smoke_abi_netlink_user_cred_and_group_metadata() -> TestResult {
         const GROUP_MASK: u32 = 1 << (GROUP - 1);
         const UID: u64 = 1200;
         const GID: u64 = 1300;
+        const NETLINK_USERSOCK: u64 = 2;
+        const THIRD_PORT: u32 = 71_110;
 
-        let sender = open_netlink(NETLINK_GENERIC)?;
-        let receiver = open_netlink(NETLINK_GENERIC)?;
+        // The one family whose sends to others need no capability. It has no
+        // kernel side, so the port id is that of a third socket.
+        let sender = open_netlink(NETLINK_USERSOCK)?;
+        let receiver = open_netlink(NETLINK_USERSOCK)?;
+        let third = open_netlink(NETLINK_USERSOCK)?;
+        let (third_addr, third_len) = netlink_sockaddr_port(THIRD_PORT);
+        if call(
+            Syscall::SocketBind.raw(),
+            a2(third, third_addr.as_ptr() as u64, third_len),
+        ) != Some(0)
+        {
+            return Err("netlink port bind failed");
+        }
         let (listen_addr, listen_len) = netlink_sockaddr(GROUP_MASK);
         if call(
             Syscall::SocketBind.raw(),
@@ -10688,7 +10701,8 @@ fn smoke_abi_netlink_user_cred_and_group_metadata() -> TestResult {
             return Err("could not establish non-root netlink sender identity");
         }
         let payload = b"user-netlink";
-        let (destination, destination_len) = netlink_sockaddr(GROUP_MASK);
+        let (mut destination, destination_len) = netlink_sockaddr(GROUP_MASK);
+        destination[4..8].copy_from_slice(&THIRD_PORT.to_ne_bytes());
         if call(
             Syscall::SocketSend.raw(),
             SyscallArgs {
@@ -10803,14 +10817,17 @@ kernel_test_in!(
 );
 
 fn smoke_abi_netlink_group_metadata_is_per_receiving_task() -> TestResult {
-    use crate::socket::{SockAddr, SocketFile, SocketOp, SocketOpResult, AF_NETLINK, SOCK_RAW};
+    use crate::socket::{
+        SockAddr, SocketFile, SocketOp, SocketOpResult, AF_NETLINK, NETLINK_KOBJECT_UEVENT,
+        SOCK_RAW,
+    };
     with_setup(|| {
         const GROUP_A: u32 = 5;
         const GROUP_B: u32 = 6;
         const RECEIVER_A: u64 = FAKE_TASK + 24;
         const RECEIVER_B: u64 = FAKE_TASK + 25;
-        let sender = SocketFile::with_protocol(AF_NETLINK, SOCK_RAW, 31);
-        let receiver = SocketFile::with_protocol(AF_NETLINK, SOCK_RAW, 31);
+        let sender = SocketFile::with_protocol(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT);
+        let receiver = SocketFile::with_protocol(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT);
         let addr = |groups: u32| {
             let mut body = alloc::vec![0u8; 10];
             body[6..10].copy_from_slice(&groups.to_ne_bytes());

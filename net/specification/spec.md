@@ -2121,15 +2121,24 @@ the full group-number bitmap. Joining (by `bind` too) and leaving a group needs
 CAP_NET_ADMIN over the socket's network namespace (EPERM), except for the
 families that NARF implements and Linux registers with `NL_CFG_F_NONROOT_RECV`:
 route, sock_diag, uevent and generic netlink, and audit, where a join needs CAP_AUDIT_READ
-(`audit_multicast_bind`). Explicit port IDs are unique within each netlink protocol.
+(`audit_multicast_bind`). Explicit port IDs are unique within each netlink protocol
+and network namespace (`EADDRINUSE`). A socket that asks for none gets the
+process ID, or when that is taken one below -4096 as a signed number
+(`netlink_autobind`).
 When `NETLINK_PKTINFO` is enabled, `recvmsg` emits a `SOL_NETLINK` /
 `NETLINK_PKTINFO` control message whose `nl_pktinfo.group` identifies the
 multicast group of the datagram actually dequeued (zero for unicast replies).
 `sendto` or connected send to a live userspace port delivers one datagram and
 reports the sender's port ID through `recvfrom`; a missing destination returns
-`ECONNREFUSED`. Userspace multicast is rejected because NARF does not infer
-Linux ambient broadcast authority; kernel protocol notifications still fan out
-to subscribed sockets. A protocol with no registered kernel responder retains
+`ECONNREFUSED`, and so does one that is connected to another port ID
+(`netlink_getsockbyportid`). A send to a group reaches its members, if any, and
+then goes to the port ID of its address as well, whose result is that of the call;
+port ID 0 is the kernel.
+Both stay in the sender's network namespace, and a destination other than the
+kernel, in `sendto` or `connect`, needs CAP_NET_ADMIN over it (`EPERM`) except
+for `NETLINK_USERSOCK` (`NL_CFG_F_NONROOT_SEND`). The notifications of a route
+request reach the subscribed sockets of the request's namespace.
+A protocol with no registered kernel responder retains
 user-to-user port-ID delivery, but a send to kernel port ID zero returns
 `ECONNREFUSED` instead of silently discarding the request. Kernel-originated
 messages use port ID zero. A send may contain
