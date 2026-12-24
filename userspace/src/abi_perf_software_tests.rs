@@ -239,26 +239,37 @@ fn smoke_perf_software_clock_irq_records_and_lifecycle() -> TestResult {
             if read_word(frames[0], 1024) != 48 {
                 return Err("disabled software clock emitted another record");
             }
-            let frequency = 250u64;
+            // A clock opened with a frequency has a fixed period from then on
+            // (`perf_swevent_init_hrtimer`), so the ioctl takes ns, and takes
+            // them while the event runs. Its samples go on reporting the
+            // period of the open.
             if call(
                 Syscall::Ioctl.raw(),
-                a2(
-                    fd as u64,
-                    PERF_EVENT_IOC_PERIOD,
-                    &frequency as *const _ as u64,
-                ),
+                a2(fd as u64, PERF_EVENT_IOC_ENABLE, 0),
             ) != Some(0)
-                || call(
-                    Syscall::Ioctl.raw(),
-                    a2(fd as u64, PERF_EVENT_IOC_ENABLE, 0),
-                ) != Some(0)
             {
-                return Err("software clock frequency update failed");
+                return Err("software clock did not enable again");
+            }
+            for (period, want) in [(0u64, EINVAL), (1 << 63, EINVAL), (4_000_000_000, 0)] {
+                if call(
+                    Syscall::Ioctl.raw(),
+                    a2(fd as u64, PERF_EVENT_IOC_PERIOD, &period as *const _ as u64),
+                ) != Some(want)
+                {
+                    return Err("wrong result of a software clock period ioctl");
+                }
+            }
+            if crate::perf_event::software_clock_left_for_test(fd)
+                .is_none_or(|left| !(1_000_000_000..=4_000_000_000).contains(&left))
+            {
+                return Err("a running software clock did not take its new period in ns");
             }
             irq.fire(fd, true);
             crate::perf_event::drain_irq_samples();
-            if read_word(frames[1], 48 + 40) != 4_000_000 {
-                return Err("software clock period ioctl did not convert Hz to ns");
+            if read_word(frames[0], 1024) != 96
+                || read_word(frames[1], 48 + 40) != 1_000_000_000 / 99
+            {
+                return Err("software clock lost its sample or its period after the ioctl");
             }
             let _ = call(
                 Syscall::Ioctl.raw(),
