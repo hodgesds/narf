@@ -319,6 +319,22 @@ pub fn register_ipmi_region_handler(handler: SerialRegionHandler) {
     *IPMI_REGION_HANDLER.lock() = Some(handler);
 }
 
+/// Call a region handler that is not one of ACPICA's own: it may sleep or
+/// evaluate AML, so the interpreter is released around it (evregion.c
+/// `acpi_ev_address_space_dispatch`).
+fn call_handler<T>(
+    handler: impl FnOnce() -> Result<T, FieldAccessError>,
+) -> Result<T, FieldAccessError> {
+    crate::interpreter::unlocked(handler).map_err(|_| FieldAccessError::Timeout)?
+}
+
+/// Hold the interpreter over one field access: ACPICA's "op_region access
+/// code assumes that the interpreter is locked" (nseval.c), which keeps the
+/// steps of an index/data pair, a bank select or a read-modify-write together.
+fn enter_interpreter() -> Result<crate::interpreter::Entered, FieldAccessError> {
+    crate::interpreter::enter().map_err(|_| FieldAccessError::Timeout)
+}
+
 fn serial_handler(space: RegionSpace) -> Option<(SerialRegionHandler, usize)> {
     match space {
         RegionSpace::SmBus => (*SMBUS_REGION_HANDLER.lock()).map(|h| (h, SMBUS_BUFFER_SIZE)),
@@ -357,7 +373,7 @@ fn serial_field_access(
         address,
         attrib: field_access_attrib(&field.path).unwrap_or_default(),
     };
-    Some(handler(region, access, &mut buffer).map(|()| buffer))
+    Some(call_handler(|| handler(region, access, &mut buffer)).map(|()| buffer))
 }
 
 /// `true` when `path` is a Field unit of an SMBus or IPMI region with a
@@ -501,7 +517,7 @@ fn pcc_write(
         return Ok(());
     };
     let mut buffer = snapshot;
-    handler(region, &mut buffer)?;
+    call_handler(|| handler(region, &mut buffer))?;
     with_pcc_buffer(region, |buf| *buf = buffer)
 }
 
@@ -919,23 +935,27 @@ fn ec_wait_obf_set() -> Result<(), FieldAccessError> {
 /// from EC offset `first`, run as a single gated (and, when multi-byte,
 /// burst) span. See [`ec_unit_span`].
 fn ec_read_unit(first: u64, width: usize) -> Result<u64, FieldAccessError> {
-    ec_unit_span(
-        width,
-        ec_burst_enable_under_gate,
-        ec_burst_disable_under_gate,
-        || ec_unit_read(first, width, ec_read_byte_under_gate),
-    )
+    call_handler(|| {
+        ec_unit_span(
+            width,
+            ec_burst_enable_under_gate,
+            ec_burst_disable_under_gate,
+            || ec_unit_read(first, width, ec_read_byte_under_gate),
+        )
+    })
 }
 
 /// One EmbeddedControl write access unit: `width` WR_EC transactions
 /// from EC offset `first`, as one span. See [`ec_unit_span`].
 fn ec_write_unit(first: u64, width: usize, val: u64) -> Result<(), FieldAccessError> {
-    ec_unit_span(
-        width,
-        ec_burst_enable_under_gate,
-        ec_burst_disable_under_gate,
-        || ec_unit_write(first, width, val, ec_write_byte_under_gate),
-    )
+    call_handler(|| {
+        ec_unit_span(
+            width,
+            ec_burst_enable_under_gate,
+            ec_burst_disable_under_gate,
+            || ec_unit_write(first, width, val, ec_write_byte_under_gate),
+        )
+    })
 }
 
 /// Run one EmbeddedControl access unit of `width` bytes as ONE span, as
@@ -1298,9 +1318,9 @@ fn resolve_pci_config_addr(region: &OpRegionInfo) -> Option<u64> {
         .checked_add(region.offset)
 }
 
-// Index/data transactions run in task context. The data register is plain
-// SystemIO/SystemMemory, so this gate cannot enclose an async bus transfer.
-static INDEX_ACCESS: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+/// An index/data transaction. The caller holds the interpreter, and both
+/// registers are plain SystemIO/SystemMemory, whose handlers keep it, so no
+/// other access comes between the index and the data.
 fn index_read_write(fi: &FieldInfo, write: Option<u64>) -> Result<u64, FieldAccessError> {
     let idx = fi
         .index_field
@@ -1324,7 +1344,6 @@ fn index_read_write(fi: &FieldInfo, write: Option<u64>) -> Result<u64, FieldAcce
     if !matches!(bits, 8 | 16 | 32 | 64) || fi.bit_length == 0 || fi.bit_length > 64 {
         return Err(FieldAccessError::Unsupported);
     }
-    let _gate = INDEX_ACCESS.lock();
     let first = fi.bit_offset / bits * (bits / 8);
     let shift = fi.bit_offset % bits;
     let count = (shift + fi.bit_length).div_ceil(bits);
@@ -1363,6 +1382,7 @@ pub const MAX_FIELD_VALUE_BYTES: usize = 64 * 1024;
 /// The byte buffer is little-endian, packed from bit zero, with unused high
 /// bits cleared. The existing scalar API continues to reject wide fields.
 pub fn read_field_value(path: &str) -> Result<crate::Value, FieldAccessError> {
+    let _interpreter = enter_interpreter()?;
     let field = field_for(path).ok_or(FieldAccessError::NoField)?;
     // ACPICA exfield.c: a PCC field reads the internal buffer, as an
     // Integer when it fits in one.
@@ -1500,17 +1520,14 @@ fn gpio_field_access(
             v & ((1u64 << bits) - 1)
         }
     });
-    Some(handler(
-        &field.region_path,
-        &template,
-        conn.pin_index,
-        bits,
-        value,
-    ))
+    Some(call_handler(|| {
+        handler(&field.region_path, &template, conn.pin_index, bits, value)
+    }))
 }
 
 /// Read a field that fits a u64. Larger Fields require read_field_value.
 pub fn read_field(path: &str) -> Result<u64, FieldAccessError> {
+    let _interpreter = enter_interpreter()?;
     let field = field_for(path).ok_or(FieldAccessError::NoField)?;
     if field.bit_length > 64 {
         return Err(FieldAccessError::TooWide);
@@ -1541,6 +1558,7 @@ pub fn read_field(path: &str) -> Result<u64, FieldAccessError> {
 /// commands, PCI-config registers (touchpad reset toggling,
 /// thermal-zone setpoints, etc.).
 pub fn write_field(path: &str, value: u64) -> Result<(), FieldAccessError> {
+    let _interpreter = enter_interpreter()?;
     let fi = field_for(path).ok_or(FieldAccessError::NoField)?;
     if fi.bit_length > 64 {
         return Err(FieldAccessError::TooWide);
@@ -1769,11 +1787,13 @@ fn read_unit(
         // Stage::Device) walks region.path → parent device →
         // I2cSerialBus _CRS → bus registry → block_on(transfer).
         // No dispatcher installed (test build, no I2C) → 0.
-        RegionSpace::GenericSerialBus => Ok(gsb_dispatch(
-            &region.path,
-            byte_offset_in_region,
-            GsbOp::Read { width },
-        )),
+        RegionSpace::GenericSerialBus => call_handler(|| {
+            Ok(gsb_dispatch(
+                &region.path,
+                byte_offset_in_region,
+                GsbOp::Read { width },
+            ))
+        }),
         // SystemCmos: x86 legacy CMOS RAM behind ports 0x70/0x71
         // (index/data). The region's byte offset IS the CMOS
         // index — AML never sees the underlying port pair.
@@ -1862,14 +1882,14 @@ fn write_unit(
         // A timed-out EC fails the write (see `ec_unit_write`).
         // One gated (burst, when multi-byte) span, as for reads.
         RegionSpace::EmbeddedCtl => ec_write_unit(byte_offset_in_region, width, val),
-        RegionSpace::GenericSerialBus => {
+        RegionSpace::GenericSerialBus => call_handler(|| {
             let _ = gsb_dispatch(
                 &region.path,
                 byte_offset_in_region,
                 GsbOp::Write { width, value: val },
             );
             Ok(())
-        }
+        }),
         // SystemCmos write — see read_unit for the dispatch
         // shape. AML region offset IS the CMOS index.
         RegionSpace::SystemCmos => {

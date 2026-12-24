@@ -22,13 +22,15 @@ pub(super) fn span<T>(
     if region.space != RegionSpace::EmbeddedCtl {
         return body();
     }
-    let _gate = super::try_acquire_ec_txn_gate().ok_or(FieldAccessError::Unsupported)?;
-    super::ec_burst_span(
-        bytes,
-        super::ec_burst_enable_under_gate,
-        super::ec_burst_disable_under_gate,
-        body,
-    )
+    super::call_handler(|| {
+        let _gate = super::try_acquire_ec_txn_gate().ok_or(FieldAccessError::Unsupported)?;
+        super::ec_burst_span(
+            bytes,
+            super::ec_burst_enable_under_gate,
+            super::ec_burst_disable_under_gate,
+            body,
+        )
+    })
 }
 
 /// One RD_EC transaction inside a [`span`] (the gate is already held).

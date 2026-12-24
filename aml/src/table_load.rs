@@ -71,18 +71,20 @@ pub(crate) struct LoadSerial;
 impl Drop for LoadSerial {
     fn drop(&mut self) {
         LOADING.store(false, Ordering::Release);
+        crate::sync::released();
     }
 }
 
-pub(crate) fn serialize() -> LoadSerial {
-    while LOADING
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        crate::sync::contention_yield();
-        core::hint::spin_loop();
-    }
-    LoadSerial
+/// Wait for a running load, which needs the interpreter to finish: this gives
+/// it up meanwhile.
+pub(crate) fn serialize() -> Result<LoadSerial, AmlError> {
+    let deadline = narf_time::Deadline::after_ms(crate::interpreter::WAIT_MS);
+    crate::sync::wait_until(u16::MAX, deadline, || {
+        Ok(LOADING
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok())
+    })?;
+    Ok(LoadSerial)
 }
 
 /// Register the install handler and return the tables installed before it,
@@ -292,7 +294,7 @@ fn set_loaded(found: Found, loaded: bool) {
 /// methods get their GPE handlers (`acpi_ev_update_gpes`).
 pub(crate) fn load(source: Vec<u8>) -> Result<(), AmlError> {
     let table = validate(source)?;
-    let serial = serialize();
+    let serial = serialize()?;
     let (found, report) = match duplicate(&table)? {
         Some(found) => (found, None),
         None => {
@@ -305,7 +307,7 @@ pub(crate) fn load(source: Vec<u8>) -> Result<(), AmlError> {
     drop(serial);
     // The table is installed whether or not its objects loaded.
     if let Some((hook, bytes)) = report {
-        hook(bytes);
+        crate::interpreter::unlocked(|| hook(bytes))?;
     }
     if result.is_ok() {
         crate::gpe::install_aml_handlers();
@@ -535,7 +537,9 @@ mod tests {
             return TestResult::Fail("a refused Load installs nothing");
         }
         // Install B and C without loading them, as after a rebuild.
-        let serial = serialize();
+        let Ok(serial) = serialize() else {
+            return TestResult::Fail("no other load may be running");
+        };
         let (b, _) = install(Arc::from(ssdt(b"DYNTBLB\0", b"DYNB", 7)));
         let (c, _) = install(Arc::from(ssdt(b"DYNTBLC\0", b"DYNC", 8)));
         let taken_back = match load_found(Found::Installed(b), "\\") {

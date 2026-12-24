@@ -2,14 +2,14 @@
 
 <!-- Linux reference: b90c984d615e8ce2af96f5b1411a962d83fed2ad,
 drivers/acpi/acpica/exmutex.c::{acpi_ex_acquire_mutex_object,
-acpi_ex_release_all_mutexes} and exsystem.c::acpi_ex_system_wait_mutex.
-The documented resource bound and Rust synchronization are NARF policy. -->
+acpi_ex_release_all_mutexes} and exsystem.c::acpi_ex_system_wait_mutex;
+exutils.c, evregion.c, dsmethod.c and evmisc.c for §3.1 to §3.3. The documented resource bound and Rust synchronization are NARF policy. -->
 
 ## 1. Purpose and scope
 
-The compatibility evaluator's named Mutex/Event runtime, real owner identity,
-recursive acquisition and terminal cleanup. This does not implement serialized
-method locks, SyncLevel ordering or the ACPI Global Lock.
+Who may evaluate AML when: the interpreter lock, the mutexes of Serialized
+methods, sync levels, the named Mutex/Event runtime with real owner identity,
+recursive acquisition and terminal cleanup, and when Notify handlers run.
 
 ## 2. Assumptions
 
@@ -56,6 +56,54 @@ OS-side mutex alone is the lock, as in ACPICA. NARF polls the lock dword
 where ACPICA sleeps until the `GBL` interrupt; the interrupt is still
 handled (cleared and counted).
 
+### 3.1 The interpreter lock (`interpreter::enter`, `interpreter::unlocked`)
+
+One owner evaluates AML at a time (ACPICA `ACPI_MTX_INTERPRETER`), in either
+evaluator, and an access to a Field from outside AML counts as an evaluation.
+The lock is given up, with all its levels, and taken back afterwards around:
+
+- `Sleep`; a wait for a Mutex, an Event, a method mutex or a running table
+  load (not around the first attempt, which does not wait);
+- a call of the EC, GPIO, GenericSerialBus, SMBus, IPMI or PCC region handler,
+  as ACPICA does for every handler that is not its own. SystemMemory, SystemIO,
+  PCI_Config and CMOS accesses keep it, and so do both halves of an IndexField
+  access and the parts of a read-modify-write on them;
+- the hook that reports an installed table.
+
+An evaluation by the owner itself does not wait: a region handler or a helper
+of the evaluator may evaluate a method. A task on its own stack sleeps until
+the lock is free. Plain kernel tasks, boot code and callers with interrupts or
+preemption off spin; for them the owner is not preempted and has no task polled
+on its stack while it holds the lock, so it always makes progress. A wait ends
+after 30 s (`ACPI_MAX_LOOP_TIMEOUT`) with `ExecutionLimit`; ACPICA has no
+limit. A caller must not hold a spinlock that a region handler takes. No
+interrupt handler evaluates AML.
+
+### 3.2 Serialized methods and sync levels
+
+A method with SerializeFlag has a mutex, held from its call to its return
+across every wait in between; so has a method whose body creates a named object
+(`acpi_ds_auto_serialize_method`). The owner may call it recursively. The wait
+is bounded as in §3.1. `Acquire` of a Mutex, or a call of a declared Serialized
+method, below the evaluation's current sync level, and `Release` of a Mutex
+that is not at it, abort with `AmlError::MutexOrder`. An auto-serialized method
+ignores the levels, and an evaluation from outside AML starts at level 0.
+
+A plain task that waits polls other tasks on its own stack. One of those that
+wants a method the task below it is running is let in, because the lower one
+cannot return before it. Tasks that evaluate AML regularly are stackful, so
+that they sleep and this does not happen to them.
+
+The strict evaluator still refuses Serialized methods.
+
+### 3.3 Notify
+
+`Notify` only queues, if the target has a handler. The handlers run when the
+owner's outermost evaluation has released its Mutexes and the interpreter, in
+order, before that call returns; ACPICA has `kacpi_notify_wq` run them. What a
+handler's own evaluation notifies joins the same queue. At most 256 run for one
+evaluation.
+
 ## 4. Invariants
 
 An owner is tagged `Task(TaskId)` or `BootCpu(cpu)`; boot IDs cannot collide
@@ -70,7 +118,7 @@ Architecture-neutral task/CPU identities and calibrated deadlines apply on
 x86_64 and aarch64. Existing scheduler `responsive_spin_until` drives waits;
 a caller may give its CPU away only with IRQs and preemption enabled and
 outside IRQ context. Contending for a Mutex, an Event, the global lock or the
-EC, a stackful caller then yields, and a plain kernel task, which is polled on
+EC, a stackful caller then sleeps, and a plain kernel task, which is polled on
 the executor's stack and cannot be switched out, polls its CPU's other kernel
 tasks (`poll_one_round_nested`, one level deep), so a holder that was preempted
 on that CPU gets to release. Early boot and IRQ-masked contexts keep bounded
@@ -88,9 +136,10 @@ IBF/OBF step of a transaction is polled for at most 100 ms. Linux sleeps in
 those steps and lets the holder be preempted, which needs every waiter to be
 able to sleep.
 
-Stall uses calibrated busy_wait_cycles at at most 255 microseconds. Sleep is
-clamped to ACPICA's two-second bound; a stackful caller yields, the others poll
-responsively. These sync paths are not a fully parked async interpreter.
+Stall uses calibrated busy_wait_cycles at at most 255 microseconds, with the
+interpreter held, as in ACPICA. Sleep is clamped to ACPICA's two-second bound.
+A stackful caller sleeps in Sleep, Acquire and Wait; the others poll
+responsively.
 
 ## 6. Dependencies
 
@@ -107,7 +156,7 @@ terminal indefinite-wait expiry and normal/error scope cleanup.
 
 ## 8. Open questions
 
-Serialized method ownership and SyncLevel ordering need a separate complete
-interpreter contract. The five-second indefinite-wait cap is an explicit
+The holder of the interpreter cannot be preempted, which ACPICA's can: that
+needs every caller to have a stack of its own. The five-second indefinite-wait cap is an explicit
 deviation from ACPICA's truly indefinite wait. A fully parked asynchronous
 interpreter would avoid responsive polling in plain executor contexts.
