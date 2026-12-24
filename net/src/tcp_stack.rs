@@ -1220,6 +1220,8 @@ pub fn init() {
     // POST_ROUTING. Idempotent — calling twice double-registers, so
     // `init()` is only run once at boot.
     crate::netfilter::filter::init_all_default_hooks();
+    // `tls_register` → `tls_device_init`.
+    crate::ktls::device::tls_device_init();
     if TIMER_PUMP_INSTALLED
         .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()

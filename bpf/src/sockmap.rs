@@ -975,6 +975,11 @@ impl SockMap {
                 if let Some(old) = old {
                     unref(&old, self.ident(), key);
                 }
+                // The connection ended while it was being added: its unhash
+                // looked for the entry before it was there.
+                if !psock.is_live() {
+                    self.unlink(key, psock);
+                }
                 Ok(())
             }
             Err(e) => {

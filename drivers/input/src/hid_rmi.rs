@@ -59,6 +59,7 @@
 
 extern crate alloc;
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use narf_hid::descriptor::{FieldKind, ReportDescriptor};
@@ -578,12 +579,15 @@ pub fn sanitize_report_len(data: &[u8]) -> usize {
 /// Outcome of feeding one polled input report to an in-flight
 /// RMI register read.
 enum ReadChunk {
-    /// Not read data (ATTN, mouse, sentinel-filled, or too
-    /// short to carry a header) — keep waiting within this
-    /// attempt. Linux never sees these in the read path:
-    /// `rmi_raw_event` routes them elsewhere or drops them
-    /// (`hid-rmi.c:395`, `:379`).
+    /// Sentinel-filled or too short to carry a header: dropped
+    /// (`rmi_raw_event`, `hid-rmi.c:379`) — keep waiting within this
+    /// attempt.
     Ignored,
+    /// Not read data but a report of its own (ATTN, mouse, buttons):
+    /// keep it for the pump and keep waiting. Linux never sees these
+    /// in the read path: `rmi_raw_event` and the HID core route them
+    /// as they come (`hid-rmi.c:395`).
+    Other,
     /// Read-data chunk consumed; the value is the total bytes
     /// now in `dst`.
     Advanced(usize),
@@ -609,7 +613,7 @@ fn consume_read_chunk(
     }
     let report = &report[..n];
     if report[0] != RMI_READ_DATA_REPORT_ID {
-        return Ok(ReadChunk::Ignored);
+        return Ok(ReadChunk::Other);
     }
     let chunk_len = report[1] as usize;
     if chunk_len == 0 {
@@ -621,6 +625,19 @@ fn consume_read_chunk(
     let take = body.len().min(want);
     dst[written..written + take].copy_from_slice(&body[..take]);
     Ok(ReadChunk::Advanced(written + take))
+}
+
+/// How many reports that came in during register reads a transport keeps
+/// for the pump.
+pub const RMI_ASIDE_MAX: usize = 16;
+
+/// Keep `report` for the pump. Past [`RMI_ASIDE_MAX`] the oldest goes: the
+/// newest say which buttons and fingers are down now.
+fn keep_aside(aside: &mut VecDeque<Vec<u8>>, report: &[u8]) {
+    if aside.len() >= RMI_ASIDE_MAX {
+        aside.pop_front();
+    }
+    aside.push_back(report.to_vec());
 }
 
 // ── HidIo callback the USB-HID layer wires up ──────────────────────
@@ -666,6 +683,8 @@ pub struct HidRmiTransport<H: HidIo> {
     /// flag is the observable half of that invariant, the
     /// borrow is the enforcing half.
     read_request_pending: bool,
+    /// Reports that came in during register reads, for the pump.
+    aside: VecDeque<Vec<u8>>,
     quirks: DeviceQuirks,
 }
 
@@ -679,6 +698,7 @@ impl<H: HidIo> HidRmiTransport<H> {
             output_report_size,
             current_page: None,
             read_request_pending: false,
+            aside: VecDeque::new(),
             quirks,
         }
     }
@@ -779,6 +799,10 @@ impl<H: HidIo> Rmi4Transport for HidRmiTransport<H> {
         self.current_page = None;
         self.read_request_pending = false;
     }
+
+    fn take_aside(&mut self) -> Option<Vec<u8>> {
+        self.aside.pop_front()
+    }
 }
 
 impl<H: HidIo> HidRmiTransport<H> {
@@ -805,6 +829,7 @@ impl<H: HidIo> HidRmiTransport<H> {
                             }
                         }
                         Ok(ReadChunk::Ignored) => {}
+                        Ok(ReadChunk::Other) => keep_aside(&mut self.aside, &buf[..n]),
                         Err(e) => {
                             last_err = e;
                             attempt_done = true;
@@ -1151,12 +1176,11 @@ impl PhysButtonMap {
 // F$12 decoders.
 //
 // Read-drain note: while waiting for a `RMI_READ_DATA_REPORT`
-// the session polls the input register; ATTN reports that arrive
-// interleaved are skipped — and therefore dropped — rather than
-// buffered. That loses at most one touch frame on a concurrent
-// button transition (the next ATTN carries current state); the
-// probe path never races the pump loop, so no frame is lost
-// there.
+// the session polls the input register. A report of another kind
+// that arrives meanwhile (ATTN, mouse, buttons) is kept, up to
+// `RMI_ASIDE_MAX` of them, and the pump takes it with
+// `take_aside` before it reads the next one: a button-up is sent
+// only once.
 
 /// Map an [`I2cHidError`] onto the transport error the RMI4 core
 /// reports. Bus timeouts stay timeouts; short / undersized
@@ -1200,6 +1224,8 @@ pub struct HidRmiSession<'d> {
     /// Linux `RMI_READ_REQUEST_PENDING` (`hid-rmi.c:31`) — see
     /// [`HidRmiTransport::read_request_pending`].
     read_request_pending: bool,
+    /// Reports that came in during register reads, for the pump.
+    aside: VecDeque<Vec<u8>>,
     quirks: DeviceQuirks,
 }
 
@@ -1220,6 +1246,7 @@ impl<'d> HidRmiSession<'d> {
             input_report_size: sizes.input_report_size,
             current_page: None,
             read_request_pending: false,
+            aside: VecDeque::new(),
             quirks,
         }
     }
@@ -1318,6 +1345,12 @@ impl<'d> HidRmiSession<'d> {
         result
     }
 
+    /// The oldest report that came in during a register read. The pump
+    /// takes these before it reads the next one.
+    pub fn take_aside(&mut self) -> Option<Vec<u8>> {
+        self.aside.pop_front()
+    }
+
     /// The attempt loop behind `read_block` — the async mirror
     /// of `HidRmiTransport::read_block_attempts`, polling the
     /// input register instead of the sync `HidIo` backend. An
@@ -1366,6 +1399,10 @@ impl<'d> HidRmiSession<'d> {
                         }
                     }
                     Ok(ReadChunk::Ignored) => {
+                        narf_scheduler::yield_now().await;
+                    }
+                    Ok(ReadChunk::Other) => {
+                        keep_aside(&mut self.aside, &buf[..n]);
                         narf_scheduler::yield_now().await;
                     }
                     Err(e) => {

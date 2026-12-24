@@ -27,77 +27,101 @@ use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
 pub const VIRTIO_RNG_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_RNG_PCI_DEVICE: u16 = 0x1044;
 
-/// The largest request, and the size of the buffer it is written into.
-const REQUEST_MAX: usize = 4096;
+/// The size of a request (Linux `virtrng_info::data`, which holds
+/// `SMP_CACHE_BYTES`): what the hwrng core reads at once.
+const REQUEST_LEN: usize = narf_crypto::hwrng::RNG_BUFFER_SIZE;
+
+/// How soon a waiting reader looks at the queue again: without an interrupt to
+/// wait for, and with one, should it be lost.
+const POLL_MS: u64 = 10;
+const LOST_IRQ_MS: u64 = 1_000;
 
 /// The request queue and the one buffer the device writes entropy into. The
-/// buffer lives as long as the controller (Linux `virtrng_info::data`): a
-/// request stays with the device when its reader gives up, and one that is
-/// answered later serves the next reader.
+/// buffer lives as long as the controller: the device always has a request for
+/// it, or its bytes wait there for whoever reads next.
 pub(crate) struct EntropyQueue {
     queue: Virtqueue,
     buf: DmaBuffer,
-    /// The request the device has: its descriptor and its length.
-    posted: Option<(u16, usize)>,
+    /// The descriptor of the request that the device has.
+    posted: Option<u16>,
+    /// The bytes of `buf` not yet read (`data_idx`, `data_avail`).
+    unread: core::ops::Range<usize>,
 }
 
 impl EntropyQueue {
-    /// `buf` is at least [`REQUEST_MAX`] bytes.
+    /// `buf` is at least [`REQUEST_LEN`] bytes.
     pub(crate) fn new(queue: Virtqueue, buf: DmaBuffer) -> Self {
         Self {
             queue,
             buf,
             posted: None,
+            unread: 0..0,
         }
     }
 
-    /// `request_entropy`: hand the buffer to the device for `len` bytes. The
-    /// device must not have it already.
-    fn post(&mut self, len: usize) -> Result<(), VirtioPciError> {
-        for i in 0..len {
-            // SAFETY: `len` is at most REQUEST_MAX, the size of `buf`, and the
-            // device has no request that names it.
+    /// `request_entropy`: hand the buffer to the device, which must not have
+    /// it already. The caller tells it.
+    fn post(&mut self) -> Result<(), VirtioPciError> {
+        for i in 0..REQUEST_LEN {
+            // SAFETY: `buf` has REQUEST_LEN bytes, and the device has no
+            // request that names it.
             unsafe { core::ptr::write_volatile(self.buf.cpu_mut_ptr_at::<u8>(i as u64), 0) };
         }
         let head = self
             .queue
             .add_buffer(&[VirtqDesc {
                 addr: self.buf.dma_addr().raw(),
-                len: len as u32,
+                len: REQUEST_LEN as u32,
                 flags: VIRTQ_DESC_F_WRITE,
                 next: 0,
             }])
             .ok_or(VirtioPciError::AddBufferFailed)?;
-        self.posted = Some((head, len));
+        self.posted = Some(head);
         Ok(())
     }
 
-    /// Move what the device has written into `out` and return its length.
-    /// `None` while the device still has the request; if it has none, one
-    /// for `out` is made first and `notify` tells it.
-    pub(crate) fn poll(
+    /// Whether there are bytes to read (`random_recv_done`). If not, the device
+    /// has a request on return, a new one if it answered the last with nothing;
+    /// `notify` tells it of one.
+    pub(crate) fn ready(&mut self, notify: impl FnOnce()) -> Result<bool, VirtioPciError> {
+        if let Some(head) = self.posted {
+            match self.queue.poll_used() {
+                Some((id, written)) if id == u32::from(head) => {
+                    self.queue.free_chain(id);
+                    self.posted = None;
+                    self.unread = 0..REQUEST_LEN.min(written as usize);
+                }
+                _ => return Ok(false),
+            }
+        }
+        if self.unread.is_empty() {
+            self.post()?;
+            notify();
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// `copy_data`: move unread bytes into `out` and return how many. When the
+    /// last are read, the device gets the next request.
+    pub(crate) fn read(
         &mut self,
         out: &mut [u8],
-        notify: impl FnOnce(),
-    ) -> Result<Option<usize>, VirtioPciError> {
-        let Some((head, len)) = self.posted else {
-            self.post(out.len().min(REQUEST_MAX))?;
-            notify();
-            return Ok(None);
-        };
-        let written = match self.queue.poll_used() {
-            Some((id, written)) if id == u32::from(head) => written as usize,
-            _ => return Ok(None),
-        };
-        self.queue.free_chain(u32::from(head));
-        self.posted = None;
-        let n = written.min(len).min(out.len());
-        for (i, slot) in out[..n].iter_mut().enumerate() {
-            // SAFETY: `n` is at most the length of the request, which fits
-            // `buf`.
-            *slot = unsafe { core::ptr::read_volatile(self.buf.cpu_ptr_at::<u8>(i as u64)) };
+        notify: impl Fn(),
+    ) -> Result<usize, VirtioPciError> {
+        if out.is_empty() || !self.ready(&notify)? {
+            return Ok(0);
         }
-        Ok(Some(n))
+        let n = out.len().min(self.unread.len());
+        for (slot, at) in out[..n].iter_mut().zip(&mut self.unread) {
+            // SAFETY: `unread` lies within the REQUEST_LEN bytes of `buf`.
+            *slot = unsafe { core::ptr::read_volatile(self.buf.cpu_ptr_at::<u8>(at as u64)) };
+        }
+        if self.unread.is_empty() {
+            self.post()?;
+            notify();
+        }
+        Ok(n)
     }
 }
 
@@ -171,13 +195,12 @@ impl VirtioRngPci {
 
         let q_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_0)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let entropy = narf_io::dma_alloc_coherent(&dma, REQUEST_MAX, DomainId::DRIVER_0)
+        let entropy = narf_io::dma_alloc_coherent(&dma, REQUEST_LEN, DomainId::DRIVER_0)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let layout = VirtqueueLayout::new(qsize, q_buf.dma_addr().raw())
             .ok_or(VirtioPciError::QueueTooSmall)?;
-        // VIRTIO_MSI_NO_VECTOR — explicitly tell the device we don't
-        // want MSI-X delivery on this queue, so it falls back to
-        // legacy / polled completion.
+        // VIRTIO_MSI_NO_VECTOR until `enable_msix`; the queue is polled
+        // when that fails.
         // SAFETY: caller-owned device; layout is coherent DMA.
         let queue_notify_off = unsafe { setup_queue(&common, 0, &layout, 0xFFFF) }?;
 
@@ -225,35 +248,24 @@ impl VirtioRngPci {
         self.queue.lock().queue.used_idx_snapshot()
     }
 
-    /// Read up to `out.len()` bytes of entropy. Polled, for at most a
-    /// second. The device may write fewer bytes than requested, and a
-    /// request left over from an earlier reader may have been shorter;
-    /// returns the actual count.
-    pub fn read_bytes(&self, out: &mut [u8]) -> Result<usize, VirtioPciError> {
-        if out.is_empty() {
-            return Ok(0);
-        }
+    /// Tell the device of a request.
+    fn kick(&self) {
         let off = (self.queue_notify_off as u64) * (self.notify_off_multiplier as u64);
-        let mut read = Err(VirtioPciError::CompletionTimeout);
-        // responsive_spin_until ticks sleep_pumps so cursor/FB stay alive
-        // while waiting for the device to complete the descriptor.
-        narf_scheduler::responsive_spin_until(
-            || {
-                let polled = self.queue.lock().poll(out, || {
-                    compiler_fence(Ordering::SeqCst);
-                    // SAFETY: identity-mapped notify region.
-                    unsafe { self.notify.write16(off, 0) };
-                });
-                match polled {
-                    Ok(None) => return false,
-                    Ok(Some(n)) => read = Ok(n),
-                    Err(e) => read = Err(e),
-                }
-                true
-            },
-            narf_time::Deadline::after_ms(1_000),
-        );
-        read
+        compiler_fence(Ordering::SeqCst);
+        // SAFETY: identity-mapped notify region.
+        unsafe { self.notify.write16(off, 0) };
+    }
+
+    /// Whether [`Self::read_bytes`] would return anything now. The device has a
+    /// request when it would not.
+    pub fn data_ready(&self) -> Result<bool, VirtioPciError> {
+        self.queue.lock().ready(|| self.kick())
+    }
+
+    /// Read up to `out.len()` bytes of the entropy the device has delivered,
+    /// without waiting for more; returns the count, 0 if there is none.
+    pub fn read_bytes(&self, out: &mut [u8]) -> Result<usize, VirtioPciError> {
+        self.queue.lock().read(out, || self.kick())
     }
 }
 
@@ -277,16 +289,47 @@ pub(crate) fn hwrng_read_from(
 }
 
 /// The probed controller as an hwrng source. Quality is left to the
-/// core's default (1024), as Linux's virtio-rng does. Reads are
-/// serialized by the controller lock and complete or time out within
-/// `read_bytes`'s one-second bound, with or without `wait`.
+/// core's default (1024), as Linux's virtio-rng does. The controller lock
+/// is held to look at the queue, never to wait.
 #[derive(Debug)]
 struct VirtioHwRng;
 
 impl narf_crypto::hwrng::HwRng for VirtioHwRng {
-    fn read(&self, buf: &mut [u8], _wait: bool) -> Result<usize, narf_crypto::hwrng::HwRngError> {
-        with_controller(|ctrl| hwrng_read_from(buf, &mut |b| ctrl.read_bytes(b)))
-            .unwrap_or(Err(narf_crypto::hwrng::HwRngError::NoDevice))
+    fn read(&self, buf: &mut [u8], wait: bool) -> Result<usize, narf_crypto::hwrng::HwRngError> {
+        let mut read = Ok(0);
+        let mut look = || {
+            read = with_controller(|ctrl| hwrng_read_from(buf, &mut |b| ctrl.read_bytes(b)))
+                .unwrap_or(Err(narf_crypto::hwrng::HwRngError::NoDevice));
+            read != Ok(0)
+        };
+        if !look() && wait {
+            narf_crypto::hwrng::wait_until(&mut look, 1_000);
+        }
+        read
+    }
+
+    /// `wait_for_completion_killable(&vi->have_data)`.
+    fn ready(&self) -> Option<narf_crypto::hwrng::Ready<'_>> {
+        Some(alloc::boxed::Box::pin(async {
+            loop {
+                // Counted before the look, so that an answer in between ends
+                // the wait.
+                let irq = with_controller(|ctrl| ctrl.irq_vector).flatten().map(|v| {
+                    let deadline = narf_time::Deadline::after_ms(LOST_IRQ_MS);
+                    narf_interrupts::wait_for_irq_until(v, deadline)
+                });
+                // An error, or no device, is for the read to report.
+                if !matches!(with_controller(VirtioRngPci::data_ready), Some(Ok(false))) {
+                    return;
+                }
+                match irq {
+                    Some(irq) => {
+                        let _ = irq.await;
+                    }
+                    None => narf_time::sleep_ms(POLL_MS).await,
+                }
+            }
+        }))
     }
 }
 
@@ -305,10 +348,14 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     )
     .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     // SAFETY: caller-authority.
-    let dev = match unsafe { VirtioRngPci::bring_up(&device, &cap) } {
+    let mut dev = match unsafe { VirtioRngPci::bring_up(&device, &cap) } {
         Ok(d) => d,
         Err(_) => return Err(narf_bus::ProbeError::BadDevice),
     };
+    // SAFETY: caller-authority. Without a vector, readers poll.
+    let _ = unsafe { dev.enable_msix(&cap, &device) };
+    // "We always have a pending entropy request" (`probe_common`).
+    let _ = dev.data_ready();
     *CONTROLLER.lock() = Some(dev);
     // Register with the hwrng core (Linux `virtrng_scan` →
     // `hwrng_register`): its feeder credits the bytes to the csprng

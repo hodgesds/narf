@@ -20,7 +20,7 @@
 
 use super::device::{OffloadDir, TlsDevCtx, TlsDevOps};
 use super::{Zeroizing, TLS_HEADER_SIZE};
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use narf_crypto::api::{alloc_aead_sync, AeadTfm};
 use narf_lib::{errno, sync::IrqSafeSpinLock};
 
@@ -385,6 +385,9 @@ pub struct ModelNic {
     rx: IrqSafeSpinLock<BTreeMap<u64, RxEngine>>,
     /// Make the next `tls_dev_add` fail with this errno.
     pub fail_add: core::sync::atomic::AtomicI32,
+    /// The interface to take down while the next `tls_dev_add` runs, and
+    /// whether it comes up again before that returns.
+    pub down_in_add: IrqSafeSpinLock<Option<(String, bool)>>,
 }
 
 impl core::fmt::Debug for ModelNic {
@@ -401,6 +404,7 @@ impl ModelNic {
             tx: IrqSafeSpinLock::new(BTreeMap::new()),
             rx: IrqSafeSpinLock::new(BTreeMap::new()),
             fail_add: core::sync::atomic::AtomicI32::new(0),
+            down_in_add: IrqSafeSpinLock::new(None),
         })
     }
 
@@ -464,6 +468,13 @@ impl TlsDevOps for ModelNic {
         self.calls
             .lock()
             .push(Call::Add(ctx.id(), dir, start_tcp_sn));
+        let down = self.down_in_add.lock().take();
+        if let Some((name, up_again)) = down {
+            let _ = crate::iface::try_set_link_state(&name, false);
+            if up_again {
+                let _ = crate::iface::try_set_link_state(&name, true);
+            }
+        }
         Ok(())
     }
 
