@@ -2299,6 +2299,41 @@ struct NetlinkUserPacket {
     group_mask: u32,
 }
 
+/// The options that a TCB takes as a number, as `options` stores them.
+fn tcb_int_options(opts: &SockOptions) -> [(i32, i32); 14] {
+    [
+        (narf_net::tcp_stack::TCP_NODELAY, opts.tcp_nodelay as i32),
+        (narf_net::tcp_stack::TCP_KEEPALIVE, opts.keepalive as i32),
+        (narf_net::tcp_stack::TCP_KEEPIDLE, opts.tcp_keepidle as i32),
+        (
+            narf_net::tcp_stack::TCP_KEEPINTVL,
+            opts.tcp_keepintvl as i32,
+        ),
+        (narf_net::tcp_stack::TCP_KEEPCNT, opts.tcp_keepcnt as i32),
+        (
+            narf_net::tcp_stack::TCP_USER_TIMEOUT,
+            opts.tcp_user_timeout as i32,
+        ),
+        (narf_net::tcp_stack::TCP_LINGER2, opts.tcp_linger2),
+        (narf_net::tcp_stack::TCP_MAXSEG, opts.tcp_maxseg as i32),
+        (narf_net::tcp_stack::TCP_CORK, opts.tcp_cork as i32),
+        (narf_net::tcp_stack::TCP_QUICKACK, opts.tcp_quickack as i32),
+        (narf_net::tcp_stack::TCP_SYNCNT, opts.tcp_syncnt as i32),
+        (
+            narf_net::tcp_stack::TCP_DEFER_ACCEPT,
+            opts.tcp_defer_accept as i32,
+        ),
+        (
+            narf_net::tcp_stack::TCP_THIN_LINEAR_TIMEOUTS,
+            opts.tcp_thin_linear_timeouts as i32,
+        ),
+        (
+            narf_net::tcp_stack::TCP_NOTSENT_LOWAT,
+            opts.tcp_notsent_lowat as i32,
+        ),
+    ]
+}
+
 impl SocketFile {
     // Serialize with listen and reread the current option in state -> options
     // lock order so concurrent binds cannot install an obsolete value.
@@ -2329,38 +2364,7 @@ impl SocketFile {
         crate::handlers::set_tcb_socket(id, self.sk_uid, self.inode.ino);
         narf_net::tcp_stack::set_rx_tstamp(id, self.rx_tstamp_wanted.load(Ordering::Acquire));
         let opts = self.options.lock();
-        let int_opts = [
-            (narf_net::tcp_stack::TCP_NODELAY, opts.tcp_nodelay as i32),
-            (narf_net::tcp_stack::TCP_KEEPALIVE, opts.keepalive as i32),
-            (narf_net::tcp_stack::TCP_KEEPIDLE, opts.tcp_keepidle as i32),
-            (
-                narf_net::tcp_stack::TCP_KEEPINTVL,
-                opts.tcp_keepintvl as i32,
-            ),
-            (narf_net::tcp_stack::TCP_KEEPCNT, opts.tcp_keepcnt as i32),
-            (
-                narf_net::tcp_stack::TCP_USER_TIMEOUT,
-                opts.tcp_user_timeout as i32,
-            ),
-            (narf_net::tcp_stack::TCP_LINGER2, opts.tcp_linger2),
-            (narf_net::tcp_stack::TCP_MAXSEG, opts.tcp_maxseg as i32),
-            (narf_net::tcp_stack::TCP_CORK, opts.tcp_cork as i32),
-            (narf_net::tcp_stack::TCP_QUICKACK, opts.tcp_quickack as i32),
-            (narf_net::tcp_stack::TCP_SYNCNT, opts.tcp_syncnt as i32),
-            (
-                narf_net::tcp_stack::TCP_DEFER_ACCEPT,
-                opts.tcp_defer_accept as i32,
-            ),
-            (
-                narf_net::tcp_stack::TCP_THIN_LINEAR_TIMEOUTS,
-                opts.tcp_thin_linear_timeouts as i32,
-            ),
-            (
-                narf_net::tcp_stack::TCP_NOTSENT_LOWAT,
-                opts.tcp_notsent_lowat as i32,
-            ),
-        ];
-        for (name, value) in int_opts {
+        for (name, value) in tcb_int_options(&opts) {
             let _ = narf_net::tcp_stack::setsockopt_int(id, name, value);
         }
         let _ = narf_net::tcp_stack::setsockopt_str(
@@ -2379,9 +2383,33 @@ impl SocketFile {
         // `sk->sk_priority`: every segment's `skb->priority`.
         let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
         let _ = narf_net::tcp::core::set_mark(id, opts.ext.mark);
+        narf_net::tcp_stack::set_oobinline(id, opts.ext.oobinline);
         // `sk->sk_max_pacing_rate` (`SO_MAX_PACING_RATE` set before
         // connect): the EDT pacing ceiling.
         let _ = narf_net::tcp::core::set_max_pacing_rate(id, opts.ext.max_pacing_rate);
+    }
+
+    /// Give the TCB of this connection or listener, if there is one, what
+    /// `options` says now. A `setsockopt` calls this once it has stored the
+    /// value. `state` stays locked meanwhile, as it does in
+    /// [`Self::inet_connect_begun`]: a connect that begins now has copied the
+    /// value itself, or its TCB is found here. Of two calls, the later value
+    /// is the one that stays. `give` must send nothing.
+    fn update_tcb(&self, give: impl FnOnce(u32, &SockOptions)) {
+        let state = self.state.lock();
+        if let SocketState::InetWired { tcb_id: id, .. }
+        | SocketState::Inet6Wired { tcb_id: id, .. }
+        | SocketState::InetListener {
+            listen_id: Some(id),
+            ..
+        }
+        | SocketState::Inet6Listener {
+            listen_id: Some(id),
+            ..
+        } = &*state
+        {
+            give(*id, &self.options.lock());
+        }
     }
 
     pub fn new(domain: u16, kind: u32) -> Arc<Self> {
@@ -4378,9 +4406,8 @@ impl SocketFile {
         // `dispatch_inet6_stream` Connect arms — whichever takes the
         // lock first wins, and a connect that enqueued first raced a
         // live listener. The registry locks are released before this
-        // lock is taken, so the LISTENERS→state order the connect
-        // paths use is preserved and no new lock order is introduced.
-        // The pending queue drops with the listener `Arc` once the
+        // lock is taken, because `state` comes before them. The
+        // pending queue drops with the listener `Arc` once the
         // racing connect's clone is released. Idempotent: a second
         // release re-runs the self-guarded unpublish above (it cannot
         // evict a new listener that rebound the address since — the
@@ -4411,11 +4438,9 @@ impl SocketFile {
         // the enqueue-time state check in `dispatch_unix_stream`
         // Connect — whichever takes the lock first wins, and a connect
         // that enqueued first raced a live listener. The registry locks
-        // are released before this lock is taken, so the
-        // LISTENERS→state order the connect path uses is preserved and
-        // no new lock order is introduced. The pending queue drops with
-        // the old state. Idempotent: a second release finds the dead
-        // state (the `Reg::None` path above) and skips this.
+        // are released before this lock is taken. The pending queue
+        // drops with the old state. Idempotent: a second release finds
+        // the dead state (the `Reg::None` path above) and skips this.
         let is_listener = matches!(&*self.state.lock(), SocketState::UnixListener { .. });
         if is_listener {
             // What was not accepted is closed after the lock is released.
@@ -4570,6 +4595,14 @@ pub(crate) fn inet_port_denied(port: u16) -> bool {
     port != 0
         && port < INET_PROT_SOCK
         && !crate::handlers::task_capable(crate::handlers::current_task_id(), CAP_NET_BIND_SERVICE)
+}
+
+/// The `int` of an option value; a shorter one is EINVAL.
+fn read_u32(value: &[u8]) -> Result<u32, SockError> {
+    value
+        .first_chunk()
+        .map(|int| u32::from_ne_bytes(*int))
+        .ok_or(SockError::InvalidArg)
 }
 
 /// `do_ip_setsockopt`'s int decode: a full int when `optlen >= 4`, else the
@@ -9634,12 +9667,6 @@ impl SocketFile {
                 Err(_) => SocketOpResult::Err(SockError::InvalidArg),
             };
         }
-        let read_u32 = |slot: &[u8]| -> Result<u32, SockError> {
-            if slot.len() < 4 {
-                return Err(SockError::InvalidArg);
-            }
-            Ok(u32::from_ne_bytes([slot[0], slot[1], slot[2], slot[3]]))
-        };
         // Linux `do_sock_setsockopt`: a non-SOL_SOCKET level on a family whose
         // proto_ops has no `setsockopt` (AF_UNIX) is -EOPNOTSUPP.
         if self.domain == AF_UNIX && level != SOL_SOCKET {
@@ -9718,37 +9745,24 @@ impl SocketFile {
             }
             return SocketOpResult::Ok(0);
         }
+        let result = self.store_sockopt(level, name, value);
+        if !matches!(result, SocketOpResult::Ok(_)) {
+            return result;
+        }
         // Kernel TCB pushdown: when the socket is bound to a real
         // narf_net::tcp_stack TCB, forward TCP-layer options through
         // the kernel API so the negotiation actually takes effect on
-        // the wire. Options we don't recognise here fall through and
-        // are stored in `self.options` for round-trip purposes.
+        // the wire. This comes after the value is stored: see
+        // `update_tcb`.
         if level == IPPROTO_TCP {
-            let tcb_id = {
-                let state = self.state.lock();
-                if let SocketState::InetWired { tcb_id, .. }
-                | SocketState::Inet6Wired { tcb_id, .. } = &*state
-                {
-                    Some(*tcb_id)
-                } else {
-                    None
-                }
-            };
-            if let Some(id) = tcb_id {
+            self.update_tcb(|id, opts| {
                 if name == TCP_CONGESTION {
-                    if let Ok(s) = core::str::from_utf8(value) {
-                        let name = s.trim_end_matches('\0');
-                        let _ = narf_net::tcp_stack::setsockopt_str(
-                            id,
-                            narf_net::tcp_stack::TCP_CONGESTION,
-                            name,
-                        );
-                    }
+                    let _ = narf_net::tcp_stack::setsockopt_str(
+                        id,
+                        narf_net::tcp_stack::TCP_CONGESTION,
+                        &opts.tcp_congestion,
+                    );
                 } else {
-                    let raw = match read_u32(value) {
-                        Ok(v) => v as i32,
-                        Err(_) => 0,
-                    };
                     let kid: Option<i32> = match name {
                         TCP_NODELAY => Some(narf_net::tcp_stack::TCP_NODELAY),
                         TCP_KEEPIDLE => Some(narf_net::tcp_stack::TCP_KEEPIDLE),
@@ -9769,34 +9783,33 @@ impl SocketFile {
                         _ => None,
                     };
                     if let Some(opt) = kid {
-                        let _ = narf_net::tcp_stack::setsockopt_int(id, opt, raw);
+                        let stored = tcb_int_options(opts)
+                            .into_iter()
+                            .find_map(|(o, v)| (o == opt).then_some(v));
+                        // One that `options` does not keep goes as it came.
+                        let value = stored.or_else(|| read_u32(value).ok().map(|v| v as i32));
+                        if let Some(value) = value {
+                            let _ = narf_net::tcp_stack::setsockopt_int(id, opt, value);
+                        }
                     }
                 }
-            }
+            });
         }
         if level == SOL_SOCKET && name == SO_KEEPALIVE {
-            let tcb_id = {
-                let state = self.state.lock();
-                if let SocketState::InetWired { tcb_id, .. }
-                | SocketState::Inet6Wired { tcb_id, .. } = &*state
-                {
-                    Some(*tcb_id)
-                } else {
-                    None
-                }
-            };
-            if let Some(id) = tcb_id {
-                let raw = match read_u32(value) {
-                    Ok(v) => v as i32,
-                    Err(_) => 0,
-                };
+            self.update_tcb(|id, opts| {
                 let _ = narf_net::tcp_stack::setsockopt_int(
                     id,
                     narf_net::tcp_stack::TCP_KEEPALIVE,
-                    raw,
+                    i32::from(opts.keepalive),
                 );
-            }
+            });
         }
+        result
+    }
+
+    /// Check an option of the levels that [`Self::handle_setsockopt`] leaves,
+    /// and store it in `options`.
+    fn store_sockopt(&self, level: u32, name: u32, value: &[u8]) -> SocketOpResult {
         if level == SOL_SOCKET && name == SO_ATTACH_FILTER {
             // Linux `copy_bpf_fprog_from_user` requires the native 16-byte
             // sock_fprog exactly: u16 len, six bytes padding, u64 filter.
@@ -9859,29 +9872,12 @@ impl SocketFile {
             o.classic_filter = None;
             return SocketOpResult::Ok(0);
         }
-        // `do_ipv6_setsockopt(IPV6_V6ONLY)` rejects a short integer and any
-        // socket that already owns a local port (`inet->inet_num`). Check
-        // before taking `options`: datagram bind lookup takes state before
-        // options, so reversing that order here would deadlock concurrent
-        // bind/setsockopt calls.
         if level == IPPROTO_IPV6 && name == IPV6_V6ONLY && self.domain == AF_INET6 {
-            if value.len() < 4 {
-                return SocketOpResult::Err(SockError::InvalidArg);
-            }
-            let bound = match &*self.state.lock() {
-                SocketState::Inet6Dgram { local_port, .. } => *local_port != 0,
-                SocketState::Inet6Listener { port, .. } => *port != 0,
-                _ => false,
+            return match read_u32(value) {
+                Ok(v) => self.set_ipv6_v6only(v != 0),
+                Err(e) => SocketOpResult::Err(e),
             };
-            if bound {
-                return SocketOpResult::Err(SockError::InvalidArg);
-            }
         }
-        // The connection `IP_TOS` re-prioritises, looked up before taking
-        // `options` (state before options, as above).
-        let tos_tcb = (level == IPPROTO_IP && name == IP_TOS)
-            .then(|| self.kernel_tcb_id())
-            .flatten();
         let mut opts = self.options.lock();
         match (level, name) {
             (SOL_SOCKET, SO_REUSEADDR) => match read_u32(value) {
@@ -10256,13 +10252,14 @@ impl SocketFile {
                     // `__ip_sock_set_tos`: a changed TOS also sets
                     // `sk->sk_priority = rt_tos2priority(tos)`.
                     if opts.ip_tos != tos {
+                        opts.ip_tos = tos;
                         opts.ext.priority = narf_net::txq::rt_tos2priority(tos as u8);
-                        if let Some(id) = tos_tcb {
+                        drop(opts);
+                        self.update_tcb(|id, opts| {
                             let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
                             let _ = narf_net::tcp::core::set_mark(id, opts.ext.mark);
-                        }
+                        });
                     }
-                    opts.ip_tos = tos;
                     SocketOpResult::Ok(0)
                 }
                 None => {
@@ -10288,13 +10285,6 @@ impl SocketFile {
                     _ => SocketOpResult::Err(SockError::InvalidArg),
                 }
             }
-            (IPPROTO_IPV6, IPV6_V6ONLY) if self.domain == AF_INET6 => match read_u32(value) {
-                Ok(v) => {
-                    opts.ipv6_v6only = v != 0;
-                    SocketOpResult::Ok(0)
-                }
-                Err(e) => SocketOpResult::Err(e),
-            },
             // Linux's protocol option handlers return ENOPROTOOPT from their
             // default arm. Never claim an unknown feature was enabled: doing
             // so is especially dangerous for transport/security offloads.
@@ -12685,14 +12675,18 @@ impl SocketFile {
     /// is SS_CONNECTING with its TCB, and this connect returns EINPROGRESS (a
     /// blocking caller then waits). A socket that stopped being connectable
     /// meanwhile keeps its state; the new TCB is aborted and it is EISCONN.
+    ///
+    /// `state` is locked before the options are copied and until the TCB can be
+    /// found by it, so an option that is set meanwhile is not lost (see
+    /// [`Self::update_tcb`]).
     fn inet_connect_begun(&self, tcb_id: u32, wired: SocketState) -> SocketOpResult {
-        self.apply_tcp_options_to_tcb(tcb_id);
         let mut state = self.state.lock();
         if !Self::inet_stream_connectable(&state) {
             drop(state);
             let _ = narf_net::tcp_stack::close_linger(tcb_id, true);
             return SocketOpResult::Err(SockError::AlreadyConnected);
         }
+        self.apply_tcp_options_to_tcb(tcb_id);
         *state = wired;
         self.inet_connecting.store(true, Ordering::Release);
         drop(state);

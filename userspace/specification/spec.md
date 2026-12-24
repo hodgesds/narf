@@ -4319,7 +4319,12 @@ not arise from truncating an IPv6 address into the IPv4 table. The
 reported on received datagrams, and used as the outbound interface selector.
 `IPV6_V6ONLY` requires a full integer option and may be changed only before
 the socket owns a local port, matching `do_ipv6_setsockopt`'s `inet_num`
-guard. With V6ONLY disabled, IPv4-mapped destinations use the canonical IPv4
+guard; connected stream sockets and raw sockets have one too. A datagram bind
+reads the option, and looks whether the socket is bound, with
+`INET6_DGRAM_BOUND` locked, and stores the port before it unlocks. The option is
+checked and stored with that lock and `state` held, so neither comes in the
+middle of the other. A connect autobinds first, and then checks the option
+against a mapped peer. With V6ONLY disabled, IPv4-mapped destinations use the canonical IPv4
 UDP route/ARP/checksum path and IPv4 receive fallback reports the peer as
 `::ffff:a.b.c.d`; V6ONLY rejects a mapped bind with `EINVAL` and mapped
 connect/send with `ENETUNREACH`.
@@ -4336,11 +4341,16 @@ socket's `state` (what it is bound and connected to, its queues) is taken
 before its `options` (what `setsockopt` stored), never with `options` held.
 The bound UDP sockets of a family (`INET_DGRAM_BOUND`, `INET6_DGRAM_BOUND`)
 come before both; TCP's listeners, and then its bind records, come after
-`state` and before `options`. A path that needs one lock after the other lets go of the
-first. An option that goes by the connection, such as `TCP_INFO`, `IP_MTU` or
-`TCP_WINDOW_CLAMP` with 0, looks at `state` first and keeps it until the value
-is read or stored, so that no `connect` or `listen` comes in between. A kTLS
-context's transmit side is taken before its receive side.
+`state` and before `options`. A path that needs one lock after the other lets
+go of the first. An option that goes by the connection, such as `TCP_INFO`,
+`IP_MTU`, `IPV6_V6ONLY` or `TCP_WINDOW_CLAMP` with 0, looks at `state` first and
+keeps it until the value is read or stored, so that no `connect` or `listen`
+comes in between. An option that a TCB has a copy of is stored in `options`
+first; then `state` is locked and the TCB that it names, if any, gets what
+`options` says (`SocketFile::update_tcb`). A connect keeps `state` locked from
+the copy of the options until the TCB is in it, so an option set meanwhile is in
+that copy or finds the TCB. A listener's TCB gets its options the same way. A
+kTLS context's transmit side is taken before its receive side.
 
 `AF_INET/SOCK_RAW` with `IPPROTO_ICMP` or `IPPROTO_UDP` transmits the
 caller’s transport header and payload on the selected IPv4 route. A raw UDP
