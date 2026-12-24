@@ -1534,6 +1534,42 @@ kernel_test_in!(
     smoke_writeback_iter_honours_the_control
 );
 
+/// A folio that a sync has tagged, and another pass takes and cannot write,
+/// is still written by that sync.
+fn smoke_writeback_redirtied_folio_stays_tagged() -> TestResult {
+    let fx = Fixture::new("wb-test-towrite");
+    let node = Node::new(&fx, 1);
+    if !node.write_pages(0..2, 0x61) {
+        return TestResult::Fail("could not write to the page cache");
+    }
+    let mut sync = WritebackControl::sync_range(0, u64::MAX);
+    let mut iter = node.mapping.writeback_iter();
+    let mut error = Ok(());
+    let Some(Some(first)) = poll(iter.next(&mut sync, &mut error)) else {
+        return TestResult::Fail("the sync found nothing to write");
+    };
+    let mut flush = WritebackControl::flush_range(PAGE, 2 * PAGE - 1);
+    let mut other = node.mapping.writeback_iter();
+    let mut other_error = Ok(());
+    let Some(Some(second)) = poll(other.next(&mut flush, &mut other_error)) else {
+        return TestResult::Fail("the other pass found nothing to write");
+    };
+    second.redirty(&mut flush);
+    first.end(Ok(()));
+    match poll(iter.next(&mut sync, &mut error)) {
+        Some(Some(folio)) if folio.page() == 1 => folio.end(Ok(())),
+        _ => return TestResult::Fail("the sync passed over a folio it had tagged"),
+    }
+    if !matches!(poll(iter.next(&mut sync, &mut error)), Some(None)) || error.is_err() {
+        return TestResult::Fail("the sync did not end after its folios");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_redirtied_folio_stays_tagged
+);
+
 /// A failed write is recorded on the mapping and on the superblock, each
 /// reported once (`fsync`, `syncfs`), and the folio is not left dirty to be
 /// retried for ever.

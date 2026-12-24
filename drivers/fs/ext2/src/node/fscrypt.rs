@@ -538,9 +538,14 @@ impl<B: BlockDevice + 'static> FscryptInode for Ext2Node<B> {
 
     fn set_context(&self, ctx: Vec<u8>) -> FsFuture<'_, ()> {
         Box::pin(async move {
-            let _update = self.volume.lock_inode_updates().await?;
+            let ctx = &ctx;
             self.volume
-                .set_crypt_context_locked(self.inode_no, &ctx)
+                .retry_alloc(|| async move {
+                    let _update = self.volume.lock_inode_updates().await?;
+                    self.volume
+                        .set_crypt_context_locked(self.inode_no, ctx)
+                        .await
+                })
                 .await
         })
     }

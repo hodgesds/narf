@@ -562,6 +562,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         in_block.sort_by(|a, b| {
             (a.index, a.name.len(), &a.name).cmp(&(b.index, b.name.len(), &b.name))
         });
+        // `ext4_xattr_block_set` lays the entries out before it allocates
+        // their block: a block taken only to be given back would look like
+        // space that a commit frees.
+        if !in_block.is_empty() {
+            let mut scratch = vec![0u8; self.block_size()];
+            if !layout(&mut scratch, BLOCK_HEADER_LEN, 0, &in_block) {
+                return Err(FsError::NoSpace);
+            }
+        }
         // The `i_blocks` this store will leave: the old block's sectors
         // come off when it goes away, a fresh block's go on when there
         // was none, a rewrite in place or a copy-on-write changes

@@ -643,6 +643,26 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     /// KEEP_SIZE, `i_size` grows to cover the range. Extent-mapped inodes
     /// only: "Indirect files do not support unwritten extents".
     async fn zero_range(&self, keep_size: bool, offset: u64, len: u64) -> Result<(), FsError> {
+        self.volume
+            .retry_alloc(|| async {
+                match self.try_zero_range(keep_size, offset, len).await {
+                    // Data that was lost for want of space: the next try
+                    // would find nothing dirty, and report nothing.
+                    Err(lost) => Ok(Err(lost)),
+                    Ok(zeroed) => zeroed.map(Ok),
+                }
+            })
+            .await?
+    }
+
+    /// One try of [`Self::zero_range`]. The outer error comes before the
+    /// range is touched.
+    async fn try_zero_range(
+        &self,
+        keep_size: bool,
+        offset: u64,
+        len: u64,
+    ) -> Result<Result<(), FsError>, FsError> {
         let end = offset.checked_add(len).ok_or(FsError::InvalidData)?;
         let bs = self.volume.block_size() as u64;
         let page = PAGE_SIZE as u64;
@@ -673,7 +693,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         inode.touch_ctime_mtime(Ext2Volume::<B>::now_secs());
         let persisted = self.volume.write_inode(inode_no, &inode).await;
         self.mapping.remove_range(first_page, end_page);
-        result.and(persisted)
+        Ok(result.and(persisted))
     }
 
     /// `vfs_fallocate`: past `s_maxbytes` is EFBIG, also for blocks that
@@ -684,6 +704,42 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             return Err(FsError::FileTooLarge);
         }
         Ok(())
+    }
+
+    /// `ext4_do_fallocate`: allocate `offset..offset + len`, and without
+    /// `keep_size` grow the file over it.
+    async fn try_preallocate(&self, keep_size: bool, offset: u64, len: u64) -> Result<(), FsError> {
+        let end = offset.checked_add(len).ok_or(FsError::InvalidData)?;
+        let _update = self.volume.lock_inode_updates().await?;
+        self.check_not_swapfile()?;
+        let inode_no = self.state.lock().inode_no;
+        let mut inode = self.load_inode().await?;
+        if inode.is_dir() || inode.is_special() {
+            return Err(FsError::InvalidPath);
+        }
+        self.check_allocation_end(&inode, end)?;
+        let new_size = (!keep_size && end > inode.size).then_some(end);
+        let bs = self.volume.block_size() as u64;
+        let allocated = self
+            .volume
+            .preallocate(inode_no, &mut inode, offset / bs, end.div_ceil(bs))
+            .await;
+        if let Err(FsError::Unsupported) = allocated {
+            // Block-mapped: nothing was touched.
+            return Err(FsError::Unsupported);
+        }
+        // `ext4_do_fallocate` -> `ext4_alloc_file_blocks`: the size moves
+        // only once the whole range is allocated; a partial allocation
+        // (ENOSPC) keeps its blocks but not a size covering them.
+        if allocated.is_ok() {
+            if let Some(size) = new_size {
+                inode.size = size;
+            }
+        }
+        // `file_modified`.
+        inode.touch_ctime_mtime(Ext2Volume::<B>::now_secs());
+        self.volume.write_inode(inode_no, &inode).await?;
+        allocated
     }
 
     async fn zero_range_blocks(
@@ -889,7 +945,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             return Ok(());
         };
         let mut wbc = WritebackControl::sync_range(start, end);
-        let written = self.writepages_locked(&mut wbc).await;
+        let written = self.writepages_locked(&mut wbc, false).await;
         written.and(self.wb.check_errors())
     }
 
@@ -997,7 +1053,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         }
         let mut wbc = WritebackControl::sync_range(start, end);
         // A failed page is recorded on the mapping for `fsync` to report.
-        let written = self.writepages_locked(&mut wbc).await;
+        let written = self.writepages_locked(&mut wbc, true).await;
         // `journal_finish_inode_data_buffers` (`filemap_fdatawait`): a
         // folio already under writeback when the commit started is not
         // dirty, so the walk above neither writes nor waits for it --
@@ -1024,13 +1080,37 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         }
     }
 
-    /// `->writepages` with `inode_update_lock` held by the caller.
-    async fn writepages_locked(&self, wbc: &mut WritebackControl) -> Result<(), FsError> {
+    /// `->writepages` with `inode_update_lock` held by the caller, which with
+    /// `commit` is about to commit the running transaction.
+    async fn writepages_locked(
+        &self,
+        wbc: &mut WritebackControl,
+        commit: bool,
+    ) -> Result<(), FsError> {
         let mut iter = self.mapping.writeback_iter();
         let mut error = Ok(());
+        let retry = self.volume.alloc_retry();
+        let mut full = false;
         while let Some(folio) = iter.next(wbc, &mut error).await {
-            error = self.write_folio(&folio).await;
-            folio.end(error);
+            if folio.mapped() && !full {
+                error = self.write_folio(&folio, true).await;
+                full = commit
+                    && error.is_err_and(|error| self.volume.should_retry_alloc(error, &retry));
+                if !full {
+                    folio.end(error);
+                    continue;
+                }
+            }
+            // A hole stored to through a mapping has no room until this very
+            // commit frees some, and nothing on disk refers to it. Write the
+            // blocks that exist, which is all that ordered data asks for, and
+            // leave the folio dirty for the hole.
+            error = self.write_folio(&folio, false).await;
+            if error.is_ok() && folio.mapped() {
+                folio.redirty(wbc);
+            } else {
+                folio.end(error);
+            }
         }
         error
     }
@@ -1041,9 +1121,10 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     /// persisted if that allocated anything. Blocks under bytes `write(2)`
     /// put there were allocated by the write; a hole is allocated here only
     /// under a folio a user mapping may have stored into, whose write fault
-    /// cannot allocate (Linux `block_page_mkwrite`). The caller holds
+    /// cannot allocate (Linux `block_page_mkwrite`): the caller passes that
+    /// as `allocate`, or a hole is skipped. The caller holds
     /// `inode_update_lock`.
-    async fn write_folio(&self, folio: &WritebackFolio) -> Result<(), FsError> {
+    async fn write_folio(&self, folio: &WritebackFolio, allocate: bool) -> Result<(), FsError> {
         let inode_no = self.inode_no;
         // From the cached inode, not the disk: a store through a mapping
         // moves the times in the cache (fault context cannot persist them),
@@ -1072,7 +1153,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                     &folio.folio(index),
                     0,
                     hi,
-                    folio.mapped(),
+                    allocate,
                     key.as_deref(),
                 )
                 .await;
@@ -1407,18 +1488,39 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for Ext2Node<B> {
         Box::pin(async move {
             let mut iter = self.mapping.writeback_iter();
             let mut error = Ok(());
+            // The first error, and the commits made for want of space: `iter`
+            // keeps the error itself, but is replaced after such a commit.
+            let mut failed_before = None;
+            let mut retry = self.volume.alloc_retry();
             loop {
                 let planned = {
                     let _update = self.volume.lock_inode_updates_writeback().await;
+                    if let Err(failed) = error {
+                        failed_before.get_or_insert(failed);
+                    }
                     let Some(folio) = iter.next(wbc, &mut error).await else {
-                        return error;
+                        return match failed_before {
+                            Some(failed) => Err(failed),
+                            None => error,
+                        };
                     };
                     match self.plan_folio(&folio).await {
-                        Ok(Some(segments)) => (folio, segments),
+                        Ok(Some(segments)) => Some((folio, segments)),
                         Ok(None) => {
-                            error = self.write_folio(&folio).await;
-                            folio.end(error);
-                            continue;
+                            error = self.write_folio(&folio, true).await;
+                            if error
+                                .is_err_and(|error| self.volume.should_retry_alloc(error, &retry))
+                            {
+                                // `ext4_writepages`: dirty again, and back
+                                // from the start of the range once a commit
+                                // has given back what was freed.
+                                folio.redirty(wbc);
+                                error = Ok(());
+                                None
+                            } else {
+                                folio.end(error);
+                                continue;
+                            }
                         }
                         Err(failed) => {
                             error = Err(failed);
@@ -1427,7 +1529,11 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for Ext2Node<B> {
                         }
                     }
                 };
-                let (folio, segments) = planned;
+                let Some((folio, segments)) = planned else {
+                    self.volume.next_alloc_try(&mut retry).await;
+                    iter = self.mapping.writeback_iter();
+                    continue;
+                };
                 error = self.write_planned(&folio, &segments).await;
                 folio.end(error);
             }
@@ -1534,13 +1640,19 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             let mut done = 0usize;
             loop {
                 let run = &buf[done..buf.len().min(done.saturating_add(WRITE_RUN))];
-                match self.write_run(offset + done as u64, run).await {
+                let written = self
+                    .volume
+                    .retry_alloc(|| self.write_run(offset + done as u64, run))
+                    .await;
+                match written {
                     Ok(n) => {
                         done += n;
                         if n != 0 {
                             balance_dirty_pages_ratelimited(&self.wb).await;
                         }
-                        if n < run.len() || done == buf.len() {
+                        // After a short run the next one finds out why: for
+                        // want of space it can be tried again.
+                        if n == 0 || done == buf.len() {
                             return Ok(done);
                         }
                     }
@@ -1838,37 +1950,9 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             if mode & !KEEP_SIZE != 0 {
                 return Err(FsError::Unsupported);
             }
-            let end = offset.checked_add(len).ok_or(FsError::InvalidData)?;
-            let _update = self.volume.lock_inode_updates().await?;
-            self.check_not_swapfile()?;
-            let inode_no = self.state.lock().inode_no;
-            let mut inode = self.load_inode().await?;
-            if inode.is_dir() || inode.is_special() {
-                return Err(FsError::InvalidPath);
-            }
-            self.check_allocation_end(&inode, end)?;
-            let new_size = (mode & KEEP_SIZE == 0 && end > inode.size).then_some(end);
-            let bs = self.volume.block_size() as u64;
-            let allocated = self
-                .volume
-                .preallocate(inode_no, &mut inode, offset / bs, end.div_ceil(bs))
-                .await;
-            if let Err(FsError::Unsupported) = allocated {
-                // Block-mapped: nothing was touched.
-                return Err(FsError::Unsupported);
-            }
-            // `ext4_do_fallocate` -> `ext4_alloc_file_blocks`: the size moves
-            // only once the whole range is allocated; a partial allocation
-            // (ENOSPC) keeps its blocks but not a size covering them.
-            if allocated.is_ok() {
-                if let Some(size) = new_size {
-                    inode.size = size;
-                }
-            }
-            // `file_modified`.
-            inode.touch_ctime_mtime(Ext2Volume::<B>::now_secs());
-            self.volume.write_inode(inode_no, &inode).await?;
-            allocated
+            self.volume
+                .retry_alloc(|| self.try_preallocate(mode & KEEP_SIZE != 0, offset, len))
+                .await
         })
     }
 
@@ -2707,6 +2791,17 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
 
     /// Set (`Some`) or remove (`None`) one attribute.
     async fn xattr_set(&self, name: &str, value: Option<&[u8]>, flags: u32) -> Result<(), FsError> {
+        self.volume
+            .retry_alloc(|| self.try_xattr_set(name, value, flags))
+            .await
+    }
+
+    async fn try_xattr_set(
+        &self,
+        name: &str,
+        value: Option<&[u8]>,
+        flags: u32,
+    ) -> Result<(), FsError> {
         use super::volume::xattr;
         use narf_filesystem::PosixAcl;
         let (index, suffix) = xattr::split_name(name).ok_or(FsError::Unsupported)?;

@@ -486,6 +486,13 @@ impl core::ops::Deref for BlockView {
     }
 }
 
+/// See [`Ext2Volume::alloc_retry`].
+pub(crate) struct AllocRetry {
+    left: u32,
+    /// The last transaction committed when the current try began.
+    committed: u32,
+}
+
 #[derive(Copy, Clone)]
 enum BitmapKind {
     Block,
@@ -2957,6 +2964,60 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok(())
     }
 
+    /// The tries an operation has when it finds no space, from just before
+    /// its first.
+    pub(crate) fn alloc_retry(&self) -> AllocRetry {
+        AllocRetry {
+            left: 3,
+            committed: self.journal_committed_tid(),
+        }
+    }
+
+    /// `ext4_should_retry_alloc`: whether an operation that ended with
+    /// `error` is worth another try, because blocks freed a moment ago wait
+    /// for their transaction, or have come free since this try began.
+    /// [`Self::next_alloc_try`] comes before that try.
+    pub(crate) fn should_retry_alloc(&self, error: FsError, retry: &AllocRetry) -> bool {
+        error == FsError::NoSpace
+            && retry.left > 0
+            && (self.frees_held() || self.journal_committed_tid() != retry.committed)
+    }
+
+    /// Commit the frees that wait. A commit already writing is waited for,
+    /// also when there is nothing new to commit. A failed one makes the next
+    /// try fail for good. Not to be called with `inode_update_lock` held.
+    pub(crate) async fn next_alloc_try(&self, retry: &mut AllocRetry) {
+        retry.left -= 1;
+        if self.frees_held() {
+            let update = self.inode_update_lock.lock().await;
+            let _ = self.journal_commit_released(update).await;
+        }
+        retry.committed = self.journal_committed_tid();
+    }
+
+    /// Run `op`, a whole operation that takes `inode_update_lock` itself and
+    /// that a failure for want of space leaves undone or resumable, again
+    /// for as long as [`Self::should_retry_alloc`] says: up to three times,
+    /// as other tasks can take the space first.
+    pub(crate) async fn retry_alloc<T, F, Fut>(&self, mut op: F) -> Result<T, FsError>
+    where
+        F: FnMut() -> Fut,
+        Fut: core::future::Future<Output = Result<T, FsError>>,
+    {
+        let mut retry = self.alloc_retry();
+        loop {
+            match op().await {
+                Err(error) if self.should_retry_alloc(error, &retry) => {
+                    if self.frees_held() {
+                        self.prewrite_ordered().await;
+                    }
+                    self.next_alloc_try(&mut retry).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// Allocate a free block anywhere ([`Self::alloc_block_locked`] with no
     /// goal). Returns the absolute block number.
     pub async fn alloc_block(&self) -> Result<u64, FsError> {
@@ -3294,81 +3355,56 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let single_max = direct_max + p;
         let double_max = single_max + p * p;
         let triple_max = double_max + p * p * p;
-        let bs = self.block_size();
-        let sectors_per_block = (bs / 512) as u32;
-        if logical < direct_max {
-            let slot = &mut inode.block[logical as usize];
-            if *slot == 0 {
-                let b = self.alloc_block().await? as u32;
-                *slot = b;
-                inode.blocks = inode.blocks.saturating_add(u64::from(sectors_per_block));
-                self.zero_fresh_block(b as u64).await?;
-            }
-            return Ok(*slot as u64);
-        }
-        if logical < single_max {
-            let mut allocated = 0u32;
-            let slot = &mut inode.block[super::inode::SINGLE_IND_IDX];
-            if *slot == 0 {
-                let b = self.alloc_block().await? as u32;
-                *slot = b;
-                allocated += 1;
-                self.zero_fresh_block(b as u64).await?;
-            }
-            let ind = *slot;
-            let idx = logical - direct_max;
-            let (block, made) = self.alloc_indirect_slot(ind as u64, idx).await?;
-            allocated += made as u32;
-            inode.blocks = inode
-                .blocks
-                .saturating_add(u64::from(allocated.saturating_mul(sectors_per_block)));
-            return Ok(block);
-        }
-        if logical < double_max {
-            let mut allocated = 0u32;
-            let slot = &mut inode.block[super::inode::DOUBLE_IND_IDX];
-            if *slot == 0 {
-                let b = self.alloc_block().await? as u32;
-                *slot = b;
-                allocated += 1;
-                self.zero_fresh_block(b as u64).await?;
-            }
-            let dbl = *slot;
+        // `ext4_block_to_path`: the slot in `i_block`, and the index into
+        // each indirect block below it.
+        let (slot, path) = if logical < direct_max {
+            (logical as usize, [None; 3])
+        } else if logical < single_max {
+            let l = logical - direct_max;
+            (super::inode::SINGLE_IND_IDX, [Some(l), None, None])
+        } else if logical < double_max {
             let l = logical - single_max;
-            let l1 = l / p;
-            let l0 = l % p;
-            let (mid, made_mid) = self.alloc_indirect_slot(dbl as u64, l1).await?;
-            let (block, made_block) = self.alloc_indirect_slot(mid, l0).await?;
-            allocated += made_mid as u32 + made_block as u32;
-            inode.blocks = inode
-                .blocks
-                .saturating_add(u64::from(allocated.saturating_mul(sectors_per_block)));
-            return Ok(block);
-        }
-        if logical < triple_max {
-            let mut allocated = 0u32;
-            let slot = &mut inode.block[super::inode::TRIPLE_IND_IDX];
-            if *slot == 0 {
-                let b = self.alloc_block().await? as u32;
-                *slot = b;
-                allocated += 1;
-                self.zero_fresh_block(b as u64).await?;
-            }
-            let tri = *slot;
+            (
+                super::inode::DOUBLE_IND_IDX,
+                [Some(l / p), Some(l % p), None],
+            )
+        } else if logical < triple_max {
             let l = logical - double_max;
-            let l2 = l / (p * p);
-            let l1 = (l / p) % p;
-            let l0 = l % p;
-            let (mid, made_mid) = self.alloc_indirect_slot(tri as u64, l2).await?;
-            let (leaf, made_leaf) = self.alloc_indirect_slot(mid, l1).await?;
-            let (block, made_block) = self.alloc_indirect_slot(leaf, l0).await?;
-            allocated += made_mid as u32 + made_leaf as u32 + made_block as u32;
-            inode.blocks = inode
-                .blocks
-                .saturating_add(u64::from(allocated.saturating_mul(sectors_per_block)));
-            return Ok(block);
+            (
+                super::inode::TRIPLE_IND_IDX,
+                [Some(l / (p * p)), Some((l / p) % p), Some(l % p)],
+            )
+        } else {
+            return Err(FsError::Io(narf_block::BlockError::InvalidRange));
+        };
+        // Each block counts from when the map holds it.
+        let sectors = (self.block_size() / 512) as u64;
+        let blocks = inode.blocks;
+        let mapped = async {
+            if inode.block[slot] == 0 {
+                let block = self.alloc_block().await?;
+                inode.block[slot] = block as u32;
+                inode.blocks = inode.blocks.saturating_add(sectors);
+                self.zero_fresh_block(block).await?;
+            }
+            let mut block = u64::from(inode.block[slot]);
+            for idx in path.into_iter().flatten() {
+                let (next, made) = self.alloc_indirect_slot(block, idx).await?;
+                if made {
+                    inode.blocks = inode.blocks.saturating_add(sectors);
+                }
+                block = next;
+            }
+            Ok(block)
         }
-        Err(FsError::Io(narf_block::BlockError::InvalidRange))
+        .await;
+        if mapped == Err(FsError::NoSpace) && inode.blocks != blocks {
+            // An indirect block is in place without a block for it to
+            // point at. The next try uses it, so the inode has to name it,
+            // also when the caller gives up here.
+            self.write_inode(inode_no, inode).await?;
+        }
+        mapped
     }
 
     /// Read pointer `idx` from indirect block `ind_block`. If zero,
