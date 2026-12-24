@@ -3187,6 +3187,14 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   (`mii_work`, `mcast_work`, one ordered workqueue "bonding") only try rtnl
   and come back after a jiffy; a pending work holds a reference on its
   bond, and none is queued once the bond is closed.
+- `DeviceControl::configure` of a bond or MACsec device does not wait for
+  `rtnl_lock`: a receive mode comes from the receive path or with a lock
+  held. It tries rtnl; while another owner has it the registry keeps the
+  mode and a work passes it on (`rx_mode::defer`). MTU and address setters
+  take rtnl before the transaction (`configures_under_rtnl`), and a
+  transaction commits only the fields it changed. `packet_mc_add` and
+  `packet_mc_drop` hold rtnl, not the socket's lock, while the device is
+  told.
 - Enslave (`bonding::enslave`; `IFLA_MASTER`; `+<slave>` in
   `bonding/slaves`): -EPERM for an up slave, the bond itself or a CAN
   device, -EBUSY for a device with another master, an `rx_handler` or a

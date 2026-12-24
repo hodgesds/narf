@@ -1439,3 +1439,42 @@ fn smoke_bond_vlan_id_refused_by_a_slave() -> TestResult {
     })())
 }
 kernel_test_in!("net/bonding", smoke_bond_vlan_id_refused_by_a_slave);
+
+/// A receive mode set while somebody else holds rtnl does not wait for it, as
+/// it may come from a poll pass that the holder waits for: the bond keeps it
+/// and the slave gets it once rtnl is free.
+fn smoke_bond_rx_mode_does_not_wait_for_rtnl() -> TestResult {
+    const GROUP: [u8; 6] = [0x33, 0x33, 0, 0, 0, 0x78];
+    result((|| {
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        enslave_and_up()?;
+        let index = iface::ifindex_of(BOND).ok_or("bond gone")?;
+        let slave = iface::ifindex_of(S0).ok_or("s0 gone")?;
+        let has_group = |ifindex: u32| {
+            let addrs = iface::dev_hw_addrs(0, ifindex);
+            addrs.iter().any(|a| a.addr == GROUP)
+        };
+        let other = crate::rtnl::__lock_as_other_for_test().ok_or("rtnl is taken")?;
+        let promisc = iface::dev_set_promiscuity(0, index, 1);
+        let group = iface::dev_hw_addr_add(0, index, GROUP, false);
+        let early = has_group(slave);
+        drop(other);
+        if promisc.is_err() || group.is_err() {
+            return Err("the receive mode was refused while rtnl was taken");
+        }
+        if early {
+            return Err("a slave was changed without rtnl");
+        }
+        if iface::dev_promisc_counts(0, index) != Some((1, 0)) || !has_group(index) {
+            return Err("the bond did not keep its receive mode");
+        }
+        if !crate::rx_mode::__run_for_test() {
+            return Err("the deferred receive mode was not passed on");
+        }
+        if iface::dev_promisc_counts(0, slave) != Some((1, 0)) || !has_group(slave) {
+            return Err("the slave did not get the receive mode");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/bonding", smoke_bond_rx_mode_does_not_wait_for_rtnl);

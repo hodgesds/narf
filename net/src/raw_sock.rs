@@ -660,8 +660,11 @@ impl PacketSock {
         (packets.wrapping_add(drops), drops)
     }
 
-    /// `packet_mc_add`.
+    /// `packet_mc_add`, under `rtnl_lock` like Linux's. The socket's own lock
+    /// is not held while the device is told: its operations may take locks
+    /// whose holder is on its way to this socket ([`netdev_event`]).
     pub fn mc_add(&self, mreq: &PacketMreq) -> Result<(), i32> {
+        let _rtnl = crate::rtnl::rtnl_lock();
         let Some(dev) = (mreq.ifindex > 0)
             .then(|| dev_by_index(self.net_ns_id, mreq.ifindex as u32))
             .flatten()
@@ -671,9 +674,8 @@ impl PacketSock {
         if usize::from(mreq.alen) > dev.addr_len() {
             return Err(errno::EINVAL);
         }
-        let mut g = self.inner.lock();
         let alen = usize::from(mreq.alen);
-        if let Some(ml) = g.mclist.iter_mut().find(|ml| {
+        if let Some(ml) = self.inner.lock().mclist.iter_mut().find(|ml| {
             ml.ifindex == mreq.ifindex
                 && ml.mr_type == mreq.mr_type
                 && ml.alen == mreq.alen
@@ -692,12 +694,13 @@ impl PacketSock {
             count: 1,
         };
         packet_dev_mc(&dev, &entry, true)?;
-        g.mclist.push(entry);
+        self.inner.lock().mclist.push(entry);
         Ok(())
     }
 
     /// `packet_mc_drop`: always succeeds; an unknown membership is ignored.
     pub fn mc_drop(&self, mreq: &PacketMreq) {
+        let _rtnl = crate::rtnl::rtnl_lock();
         let mut g = self.inner.lock();
         let alen = usize::from(mreq.alen).min(MAX_ADDR_LEN);
         let Some(pos) = g.mclist.iter().position(|ml| {

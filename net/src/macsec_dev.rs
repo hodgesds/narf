@@ -1185,20 +1185,29 @@ impl crate::iface::DeviceControl for MacsecControl {
     fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
         Some(self)
     }
+    fn configures_under_rtnl(&self) -> bool {
+        true
+    }
     fn configure(&self, c: &crate::iface::DeviceConfig) -> core::result::Result<(), i32> {
         if self.dev.dead.load(Ordering::Acquire) {
             return Err(ENODEV);
         }
         let dev = self.dev.clone();
-        let _rtnl = rtnl_lock();
+        // The MTU and the address change with rtnl held since before `c` was
+        // made; without it this is a receive mode, which does not wait here.
+        let setter = crate::rtnl::rtnl_is_held();
+        let Some(_rtnl) = crate::rtnl::rtnl_trylock() else {
+            crate::rx_mode::defer(dev.ifindex, 1);
+            return Ok(());
+        };
         let (mtu, mac, promisc, allmulti) = {
             let m = dev.rx_mode.lock();
             (m.mtu, m.mac, m.promisc, m.allmulti)
         };
-        if c.mtu != mtu {
+        if setter && c.mtu != mtu {
             macsec_change_mtu(&dev, c.mtu)?;
         }
-        if c.mac != mac {
+        if setter && c.mac != mac {
             macsec_set_mac_address(&dev, c.mac)?;
         }
         let real_ns = crate::iface::lookup_ifindex(dev.real_ifindex).map_or(0, |r| r.net_ns_id);

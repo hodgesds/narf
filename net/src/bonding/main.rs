@@ -13,6 +13,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use narf_scheduler::narf_time::timer::msecs_to_jiffies;
+
 use super::{
     bond_by_id, bond_by_name, bond_of_ifindex, eth_random_addr, netdev_event, valid_ether_addr,
     BondDev, BondParams, BondState, RxMode, Slave, BOND_FOM_ACTIVE, BOND_FOM_FOLLOW, BOND_FOM_NONE,
@@ -25,7 +27,8 @@ use super::{monitor, xmit};
 use crate::iface::{self, LinkDuplex, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops;
-use crate::rtnl::rtnl_lock;
+use crate::rtnl::{rtnl_is_held, rtnl_lock, rtnl_trylock};
+use crate::rx_mode;
 
 /// `bond_slave_is_up`: `netif_running && netif_carrier_ok`. A device that
 /// never reported carrier counts as having it.
@@ -256,7 +259,29 @@ fn push_rx_mode(ifindex: u32, have: &mut RxMode, want: &RxMode) -> Result<(), i3
 /// the bond's promiscuity and allmulti go to the active slave of a mode that
 /// has one, else to every slave; its address lists go there too while the
 /// bond is up (`bond_hw_addr_flush` in `bond_close`).
+///
+/// A driver that waits may run a poll pass on top of this one, with the same
+/// rtnl owner. A mode changed there is left to the call below it.
 pub(super) fn bond_sync_rx_mode(bond: &BondDev) -> Result<(), i32> {
+    {
+        let mut s = bond.state.lock();
+        if s.rx_syncing {
+            s.rx_changed = true;
+            return Ok(());
+        }
+        s.rx_syncing = true;
+    }
+    loop {
+        let result = bond_sync_rx_mode_once(bond);
+        let mut s = bond.state.lock();
+        if !core::mem::take(&mut s.rx_changed) {
+            s.rx_syncing = false;
+            return result;
+        }
+    }
+}
+
+fn bond_sync_rx_mode_once(bond: &BondDev) -> Result<(), i32> {
     let plan: Vec<(u32, RxMode, RxMode)> = {
         let s = bond.state.lock();
         let mut want = s.rx_mode.clone();
@@ -1019,15 +1044,25 @@ impl iface::DeviceControl for BondControl {
         Some(self)
     }
 
+    fn configures_under_rtnl(&self) -> bool {
+        true
+    }
+
+    /// Nothing waits here: a receive mode comes from the receive path too,
+    /// which an rtnl holder may be waiting for (`crate::rx_mode`).
     fn configure(&self, config: &iface::DeviceConfig) -> Result<(), i32> {
         let bond = bond_by_id(self.id).ok_or(ENODEV)?;
-        let _rtnl = rtnl_lock();
-        let dev = bond.dev().ok_or(ENODEV)?;
-        if config.mtu != dev.mtu {
-            bond_change_mtu(&bond, config.mtu, dev.mtu)?;
-        }
-        if config.mac != dev.mac {
-            bond_set_mac_address(&bond, config.mac, dev.mac)?;
+        // The MTU and the address change with rtnl held since before `config`
+        // was made. Without it only the receive mode is new, and the address
+        // in `config` may be an old one by now.
+        if rtnl_is_held() {
+            let dev = bond.dev().ok_or(ENODEV)?;
+            if config.mtu != dev.mtu {
+                bond_change_mtu(&bond, config.mtu, dev.mtu)?;
+            }
+            if config.mac != dev.mac {
+                bond_set_mac_address(&bond, config.mac, dev.mac)?;
+            }
         }
         let mode = RxMode {
             promisc: config.promiscuous,
@@ -1038,15 +1073,15 @@ impl iface::DeviceControl for BondControl {
                 .map(|a| (a.addr, a.unicast))
                 .collect(),
         };
-        let changed = {
-            let mut s = bond.state.lock();
-            let changed = s.rx_mode != mode;
-            s.rx_mode = mode;
-            changed
+        bond.state.lock().rx_mode = mode;
+        let Some(_rtnl) = rtnl_trylock() else {
+            rx_mode::defer(bond.ifindex, 1);
+            return Ok(());
         };
-        if changed {
-            // `ndo_change_rx_flags` and `ndo_set_rx_mode` return nothing.
-            let _ = bond_sync_rx_mode(&bond);
+        // `ndo_change_rx_flags` and `ndo_set_rx_mode` return nothing. A slave
+        // in the middle of another change is told later.
+        if bond_sync_rx_mode(&bond) == Err(EBUSY) {
+            rx_mode::defer(bond.ifindex, msecs_to_jiffies(100));
         }
         Ok(())
     }

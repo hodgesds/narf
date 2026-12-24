@@ -34,6 +34,13 @@
 //! `iface::unregister` raises where MACsec takes it too. Carrier events come
 //! from drivers and take nothing but the state lock.
 //!
+//! The bond's `DeviceControl::configure` never waits for rtnl. A receive mode
+//! is set from the receive path, for which an rtnl holder that closes a slave
+//! waits, and by code that holds locks a notifier takes. It tries rtnl, and
+//! when another owner has it, [`crate::rx_mode`] passes the mode on later.
+//! The MTU and the address are set with rtnl taken before the transaction
+//! starts (`DeviceControl::configures_under_rtnl`).
+//!
 //! # What is not here yet
 //!
 //! 802.3ad spreads its traffic by hash over every slave that is up, but does
@@ -304,6 +311,9 @@ struct BondState {
     send_peer_notif: u32,
     /// The bond device's own receive mode.
     rx_mode: RxMode,
+    /// `bond_sync_rx_mode` runs; it was called again meanwhile.
+    rx_syncing: bool,
+    rx_changed: bool,
 }
 
 impl BondState {
@@ -519,6 +529,8 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
             igmp_retrans: 0,
             send_peer_notif: 0,
             rx_mode: RxMode::default(),
+            rx_syncing: false,
+            rx_changed: false,
         }),
         mii_work: monitor::mii_work(),
         mcast_work: monitor::mcast_work(),

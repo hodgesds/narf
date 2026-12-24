@@ -154,6 +154,13 @@ pub fn rtnl_contended() -> u64 {
     CONTENDED.load(Ordering::Relaxed)
 }
 
+/// The lock as another task holds it, for tests; `None` while it is taken.
+#[cfg(any(test, feature = "kernel-test"))]
+#[doc(hidden)]
+pub fn __lock_as_other_for_test() -> Option<RtnlGuard> {
+    try_acquire(CPU_OWNER - 11)
+}
+
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
     use super::*;

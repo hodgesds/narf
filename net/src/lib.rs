@@ -174,6 +174,7 @@ pub mod rps;
 pub mod rss;
 pub mod rtnl;
 pub mod rx_core;
+pub mod rx_mode;
 pub mod sock_tstamp;
 // The scaling harness reads the slab counters, so it follows the feature
 // that pulls `narf-memory` in rather than `cfg(test)`.

@@ -116,6 +116,14 @@ pub struct DeviceConfig {
 
 pub trait DeviceControl: core::fmt::Debug + Send + Sync {
     fn configure(&self, config: &DeviceConfig) -> Result<(), i32>;
+    /// Whether [`Self::configure`] changes other devices, which needs
+    /// `rtnl_lock`. The MTU and address setters then take it before the
+    /// transaction starts. A receive mode is configured without it, from the
+    /// receive path or with a lock held, so `configure` must not wait for it
+    /// (see [`crate::rx_mode`]).
+    fn configures_under_rtnl(&self) -> bool {
+        false
+    }
     /// The address the device has after a successful [`Self::configure`]:
     /// the requested one, except where `ndo_set_mac_address` reports success
     /// and leaves `dev_addr` alone (`bond_set_mac_address` with
@@ -4176,6 +4184,20 @@ pub fn device_control(name: &str) -> Option<Arc<dyn DeviceControl>> {
         .map(|c| c.ops.clone())
 }
 
+/// The lock an MTU or address change of `name` is made under
+/// ([`DeviceControl::configures_under_rtnl`]).
+fn setter_rtnl(name: &str) -> Option<crate::rtnl::RtnlGuard> {
+    device_control(name)
+        .filter(|ops| ops.configures_under_rtnl())
+        .map(|_| crate::rtnl::rtnl_lock())
+}
+
+/// `__dev_set_rx_mode` of device `ifindex` with the mode it has:
+/// [`DeviceControl::configure`] passes on what it could not before.
+pub(crate) fn netif_rx_mode_sync(ifindex: u32) -> Result<(), i32> {
+    configure_device(|e| e.ifindex == ifindex, |_| Ok(()))
+}
+
 /// Change a device through its [`DeviceControl`], if it has one: `change`
 /// works on a copy of the entry, the driver is given the result, and what
 /// `change` changed is committed. The rest of the entry may have changed
@@ -4749,6 +4771,7 @@ pub(crate) fn netif_pre_changemtu(dev: &NetIfaceSnapshot) -> Result<(), i32> {
 /// notifies again (with the refused MTU as the old one) and is returned.
 pub(crate) fn netif_set_mtu_ext(name: &str, mtu: u32, checked: bool) -> Result<(), i32> {
     use crate::netdev_notifier as nn;
+    let _rtnl = setter_rtnl(name);
     let dev = lookup(name).ok_or(19)?;
     if dev.mtu == mtu {
         return Ok(());
@@ -4822,6 +4845,7 @@ pub(crate) fn netif_pre_changeaddr(dev: &NetIfaceSnapshot, mac: [u8; 6]) -> Resu
 /// `DeviceControl`, else the registry) only for a different address;
 /// `NET_ADDR_SET` and `NETDEV_CHANGEADDR` either way.
 pub(crate) fn netif_set_mac_address(name: &str, mac: [u8; 6], checked: bool) -> Result<(), i32> {
+    let _rtnl = setter_rtnl(name);
     let dev = lookup(name).ok_or(19)?;
     if !checked {
         netif_pre_changeaddr(&dev, mac)?;
