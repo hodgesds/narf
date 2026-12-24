@@ -791,6 +791,47 @@ kernel_test_in!(
     "drivers/wireless/ath9k/device",
     smoke_ar9285_native_device_entropy_and_peer_deadline_fail_closed
 );
+/// `ath9k_flush` before a WoW suspend: the Null frame of a connection poll in
+/// flight is waited for, since the suspend takes no station with one.
+fn smoke_ar9285_wow_flush_waits_for_a_connection_poll() -> TestResult {
+    let h = Harness::new(false);
+    h.join();
+    h.env.now.fetch_add(2000, Ordering::AcqRel);
+    {
+        let Some(mut radio) = h.device.radio.try_lock() else {
+            return TestResult::Fail("AR9285 radio lock");
+        };
+        // One step sends the Null frame, the next one would read its status.
+        if radio.poll().is_err() || !radio.connection_polled() {
+            return TestResult::Fail("AR9285 missed beacons did not start a poll");
+        }
+        let mut looks = 0;
+        radio.wow_flush(|| {
+            looks += 1;
+            looks > 64
+        });
+        if looks == 0 || looks > 64 || radio.connection_polled() || radio.terminal() {
+            return TestResult::Fail("AR9285 flush did not finish the Null frame");
+        }
+        // Nothing in flight: no step at all.
+        radio.wow_flush(|| {
+            looks = 0;
+            true
+        });
+        if looks == 0 {
+            return TestResult::Fail("AR9285 flush of an idle station waited");
+        }
+    }
+    h.pump();
+    if h.closed() || !h.device.link_up() || h.peer.lock().nulls.len() != 1 {
+        return TestResult::Fail("AR9285 flush cost the link");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath9k/device",
+    smoke_ar9285_wow_flush_waits_for_a_connection_poll
+);
 
 fn smoke_ar9285_native_rekey_missing_m3_expires_despite_fresh_beacons() -> TestResult {
     use narf_wireless::eapol::{KeyFrame, KI_KEY_MIC};

@@ -1470,12 +1470,24 @@ fn smoke_rtw8852b_missed_beacons_poll_the_access_point() -> TestResult {
             return TestResult::Fail("connection poll fixture association");
         }
         h.pump();
+        complete(h.device.apply_edca());
+        h.pump();
         // Seven beacons of 100 TU, rounded up to a whole second.
         for polls in 1..=3 {
             h.env.clock.fetch_add(2000, Ordering::AcqRel);
+            let settled = || {
+                let retained = h.lifecycle.retained.try_lock().unwrap();
+                retained.as_ref().unwrap().station_wow_settled()
+            };
+            h.device.drain();
+            let in_flight = !settled();
             h.pump();
             if h.closed() || !h.device.link_up() {
                 return TestResult::Fail("missed beacons ended a link whose AP still answers");
+            }
+            // A WoW suspend waits for the Null frame, not for more.
+            if !in_flight || !settled() {
+                return TestResult::Fail("a Null frame in flight and a settled station");
             }
             if h.peer.lock().nulls.len() != polls {
                 return TestResult::Fail("missed beacons did not send exactly one Null frame");

@@ -51,6 +51,11 @@ impl<I: Io> Owner<I> {
             .as_ref()
             .is_some_and(super::station::State::ready)
     }
+    pub(super) fn station_wow_settled(&self) -> bool {
+        self.station
+            .as_ref()
+            .is_some_and(super::station::State::wow_settled)
+    }
     pub(super) fn station_check(&mut self) -> Result<(), super::station::Error> {
         let station = self.station.as_ref().ok_or(super::station::Error::State)?;
         if !self.active

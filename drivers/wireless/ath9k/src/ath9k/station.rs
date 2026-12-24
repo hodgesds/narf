@@ -2122,6 +2122,27 @@ impl<P: Port, E: Environment, K: Engine> Radio<P, E, K> {
         }
         Ok(())
     }
+    /// `ath9k_flush`, which `__ieee80211_suspend` calls first: run the packet
+    /// path until the frame in flight is done, such as the Null frame of a
+    /// connection poll. What comes in meanwhile waits for the resume.
+    pub(super) fn wow_flush(&mut self, mut expired: impl FnMut() -> bool) {
+        let mut kept = Vec::new();
+        while (self.pending.is_some() || self.pair_pending.is_some())
+            && kept.len() < QUEUE_MAX / 2
+            && !expired()
+        {
+            match self.poll() {
+                Ok(frames) => kept.extend(frames),
+                Err(_) => break,
+            }
+            core::hint::spin_loop();
+        }
+        // Room for what the first step after the resume adds.
+        kept.truncate(QUEUE_MAX / 2);
+        for frame in kept.into_iter().rev() {
+            self.received.push_front(frame);
+        }
+    }
     /// A connection poll is under way.
     #[cfg(any(test, feature = "kernel-test"))]
     pub(super) fn connection_polled(&self) -> bool {

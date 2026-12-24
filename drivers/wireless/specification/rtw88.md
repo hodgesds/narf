@@ -3050,9 +3050,12 @@ shell by a cold system resume, as cfg80211 keeps `wiphy->wowlan_config`.
 (`rtw_ops_suspend`) holds the `lifecycle.retained` mutex for the whole
 sequence, re-checks a published, admitted, unwithdrawn `StationReady`
 shell with a linked peer and an acceptable plan (otherwise `Ok(None)`,
-nothing touched), then drops `admitted` (closing `control_ready`,
-`enqueue`, `progress`, `watchdog`; `set_rts_threshold` refuses `EBUSY`),
-clears the host TX rings and runs `Owner::wow_suspend` (WoW image from the
+nothing touched). Before that it gives a frame in flight, such as the Null
+frame of a connection poll, up to 100 ms with the mutex free, as
+`__ieee80211_suspend` flushes the queues first
+(`smoke_rtw8822ce_wow_suspend_waits_for_a_frame_in_flight`). It then drops
+`admitted` (closing `control_ready`, `enqueue`, `progress`, `watchdog`;
+`set_rts_threshold` refuses `EBUSY`), clears the host TX rings and runs `Owner::wow_suspend` (WoW image from the
 registry, `wow::suspend`). The interface stays published and the link
 metadata is untouched (no `withdraw_for_rebind`). `Device::wow_resume`
 (`rtw_ops_resume`) runs `Owner::wow_resume` (freshly registered normal

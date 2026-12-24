@@ -127,6 +127,8 @@ pub(in crate::rtw88) struct Peer {
     pub(in crate::rtw88) probes: Vec<Vec<u8>>,
     /// Null frames of connection polls.
     pub(in crate::rtw88) nulls: Vec<Vec<u8>>,
+    /// Null frames stay in flight until the model releases them.
+    hold_nulls: bool,
 }
 impl Peer {
     pub(in crate::rtw88) fn new(protected: bool) -> Self {
@@ -184,6 +186,7 @@ impl Peer {
             hold_data: false,
             probes: Vec::new(),
             nulls: Vec::new(),
+            hold_nulls: false,
         }
     }
     pub(in crate::rtw88) fn downlink(&mut self, ethernet: &[u8]) -> Result<Vec<u8>, &'static str> {
@@ -275,7 +278,7 @@ impl Peer {
                 return Err("native connection poll form/phase");
             }
             self.nulls.push(frame.to_vec());
-            return Ok((Vec::new(), false));
+            return Ok((Vec::new(), self.hold_nulls));
         }
         if frame[0] == 0xd0 {
             if frame.len() == 33 && frame[24..26] == [3, 0] {
@@ -1096,6 +1099,56 @@ fn smoke_rtw8822ce_channel_switch_polls_no_access_point_before_its_end() -> Test
 kernel_test_in!(
     "drivers/wireless/rtw88/station",
     smoke_rtw8822ce_channel_switch_polls_no_access_point_before_its_end
+);
+
+/// `__ieee80211_suspend` flushes the queues before the driver suspends. A Null
+/// frame in flight used to turn a WoW suspend into a cold one, without the
+/// link.
+fn smoke_rtw8822ce_wow_suspend_waits_for_a_frame_in_flight() -> TestResult {
+    let h = Harness::new(false);
+    h.join();
+    let config = narf_wireless::WowlanConfig {
+        disconnect: true,
+        magic_packet: true,
+        gtk_rekey_failure: false,
+        patterns: Vec::new(),
+        net_detect: None,
+    };
+    if h.device.set_wowlan(Some(config)).is_err() {
+        return TestResult::Fail("RTL8822CE WoW configuration");
+    }
+    h.peer.lock().hold_nulls = true;
+    h.env.clock.fetch_add(2000, Ordering::AcqRel);
+    h.pump();
+    if h.peer.lock().nulls.len() != 1 || !h.device.link_up() {
+        return TestResult::Fail("RTL8822CE connection poll before the suspend");
+    }
+    {
+        let mut suspend = Box::pin(h.device.wow_suspend());
+        if suspend
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+        {
+            return TestResult::Fail("RTL8822CE suspend did not wait for the Null frame");
+        }
+    }
+    // The worker is not locked out while the suspend waits.
+    h.peer.lock().hold_nulls = false;
+    h.model(|io| io.packets.controls.release.store(true, Ordering::Release));
+    h.pump();
+    let ready = {
+        let retained = h.lifecycle.retained.try_lock().unwrap();
+        retained.as_ref().unwrap().station_ready()
+    };
+    if !ready || !h.device.link_up() || h.peer.lock().nulls.len() != 1 {
+        return TestResult::Fail("RTL8822CE station not ready after the Null frame");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/rtw88/station",
+    smoke_rtw8822ce_wow_suspend_waits_for_a_frame_in_flight
 );
 
 fn smoke_rtw8822ce_native_rekey_missing_m3_expires_despite_fresh_beacons() -> TestResult {

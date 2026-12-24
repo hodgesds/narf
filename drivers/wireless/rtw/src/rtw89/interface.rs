@@ -214,6 +214,8 @@ impl<I: Io + 'static> narf_net::iface::OpenStopTarget for SleepTarget<I> {
         device.line.raise();
     }
 }
+/// The longest wait of a WoW suspend for frames in flight.
+const WOW_FLUSH_MS: u32 = 100;
 /// Polled-mode worker period (no MSI binding).
 const POLL_MS: u64 = 1;
 /// Interrupt-mode safety period. Station timers (authentication/association
@@ -665,10 +667,25 @@ impl<I: Io + 'static> Device<I> {
         }
         let identity = self.sleep_identity.lock().clone();
         let mut storage = self.lifecycle.retained.lock().await;
+        // `__ieee80211_suspend` flushes the queues first. A frame in flight,
+        // such as the Null frame of a connection poll, is done in a few ms.
+        // The worker goes on meanwhile.
+        for _ in 0..WOW_FLUSH_MS {
+            if self.closed()
+                || storage.as_ref().is_none_or(|owner| {
+                    owner.station_peer().is_none() || owner.station_wow_settled()
+                })
+            {
+                break;
+            }
+            drop(storage);
+            narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(1_000_000)).await;
+            storage = self.lifecycle.retained.lock().await;
+        }
         let Some(owner) = storage.as_mut() else {
             return Ok(false);
         };
-        if owner.station_peer().is_none() || !owner.station_ready() {
+        if self.closed() || !owner.station_wow_settled() {
             return Ok(false);
         }
         self.wow_armed.store(true, Ordering::Release);

@@ -272,6 +272,21 @@ impl<I: Io + 'static> Device<I> {
             return Ok(None);
         };
         let mut storage = self.lifecycle.retained.lock().await;
+        // `__ieee80211_suspend` flushes the queues first. A frame in flight,
+        // such as the Null frame of a connection poll, is done in a few ms.
+        // The worker goes on meanwhile.
+        for _ in 0..WOW_FLUSH_MS {
+            if self.closed()
+                || storage
+                    .as_ref()
+                    .is_none_or(|owner| owner.station_peer().is_none() || owner.station_ready())
+            {
+                break;
+            }
+            drop(storage);
+            narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(1_000_000)).await;
+            storage = self.lifecycle.retained.lock().await;
+        }
         if self.closed()
             || self.withdrawn()
             || !self.published.load(Ordering::Acquire)
@@ -1729,6 +1744,8 @@ pub(super) fn publish<I: Io + 'static>(device: Arc<Device<I>>) -> Result<(), Err
     Ok(())
 }
 
+/// The longest wait of a WoW suspend for frames in flight.
+const WOW_FLUSH_MS: u32 = 100;
 /// `RTW_WATCH_DOG_DELAY_TIME`: the watchdog period.
 const WATCHDOG_PERIOD_MS: u64 = 2000;
 

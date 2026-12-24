@@ -3109,7 +3109,9 @@ subsystems), and only then does the netdev advertise `wowlan_support`
 bytes, no offset; `set_wowlan`/`wowlan_config` keep a cfg80211-validated
 `WowlanConfig`). System suspend with a configuration, an associated
 station (`ATH_OP_PRIM_STA_VIF`), a non-zero `ath9k_wow_map_triggers` and a
-settled generation (Open, nothing in flight, no queued reset) takes
+settled generation (Open, nothing in flight, no queued reset; a frame in
+flight gets up to 20 ms, `Radio::wow_flush`, as `ath9k_flush` waits for it,
+`smoke_ar9285_wow_flush_waits_for_a_connection_poll`) takes
 `ar9300_owner::wow_suspend` (`wow.c::ath9k_suspend`): disassociate/
 deauthenticate patterns in slots 0/1, user patterns in slots 2.. (zero
 padded, cfg80211 mask bytes as is), `Radio::wow_suspend` (interrupt mask

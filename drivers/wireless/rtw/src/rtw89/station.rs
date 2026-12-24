@@ -1085,6 +1085,20 @@ impl State {
             && self.security.as_ref().is_none_or(|s| !s.handshake_active())
             && !self.track.due(self.environment.now_ms())
     }
+    /// Associated, with no handshake, CSA, scan or management/packet work in
+    /// flight: a WoW suspend can take the station as it is.
+    pub(super) fn wow_settled(&self) -> bool {
+        self.phase == Phase::Open
+            && self.peer().is_some()
+            && self.ready()
+            && self.pending.is_empty()
+            && self.csa.is_none()
+            && !self.scanning
+            && self.scan.is_none()
+            && self.mgmt_out.is_empty()
+            && self.ba_ops.is_empty()
+            && self.edca_pending.is_none()
+    }
     /// `rtw89_wow_suspend` inputs from the associated, settled station
     /// (no handshake, CSA, scan or management/packet work in flight): the
     /// current temporal keys and their PN floors, both `None` for an open
@@ -1098,17 +1112,7 @@ impl State {
         ),
         Error,
     > {
-        if self.phase != Phase::Open
-            || self.peer().is_none()
-            || !self.ready()
-            || !self.pending.is_empty()
-            || self.csa.is_some()
-            || self.scanning
-            || self.scan.is_some()
-            || !self.mgmt_out.is_empty()
-            || !self.ba_ops.is_empty()
-            || self.edca_pending.is_some()
-        {
+        if !self.wow_settled() {
             return Err(Error::State);
         }
         match self.security.as_ref() {
