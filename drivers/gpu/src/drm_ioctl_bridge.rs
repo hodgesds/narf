@@ -2516,44 +2516,44 @@ fn dispatch_card_for_file_inner(
         IoctlCmd::ModeGetFb => handle_getfb(&mode_state, arg, false),
         IoctlCmd::ModeGetFb2 => handle_getfb(&mode_state, arg, true),
         IoctlCmd::ModeRmFb => {
-            // drm_mode_rmfb: a framebuffer not on this file's list is ENOENT.
+            // The number is read once, and what it names is looked up, found to
+            // be the caller's and removed under one lock.
             // SAFETY: `arg` is the user drm_mode_rmfb pointer (a u32 fb id).
-            let rm_id = u32::from_le_bytes(unsafe { copy_in(arg, 4)? }[..4].try_into().unwrap());
-            if mode_state
-                .lock()
-                .framebuffer(rm_id)
+            let request = unsafe { copy_in(arg, 4)? };
+            let fb_id = u32::from_le_bytes(request[..4].try_into().unwrap());
+            let mut card = mode_state.lock();
+            // drm_mode_rmfb: a framebuffer not on this file's list is ENOENT.
+            if card
+                .framebuffer(fb_id)
                 .is_ok_and(|fb| fb.owner().is_some_and(|o| o != open_id))
             {
                 return Err(FsError::NotFound);
             }
-            // SAFETY: `arg` is the user drm_mode_rmfb pointer (a u32 fb id).
             #[cfg(feature = "amdgpu")]
-            let fb_id = u32::from_le_bytes(unsafe { copy_in(arg, 4)? }[..4].try_into().unwrap());
-            #[cfg(feature = "amdgpu")]
-            let shown: Vec<u32> = mode_state
-                .lock()
+            let shown: Vec<u32> = card
                 .crtcs
                 .iter()
                 .filter(|c| c.primary_fb == Some(fb_id))
                 .map(|c| c.id)
                 .collect();
             #[cfg(feature = "amdgpu")]
-            let overlaid: Vec<u32> = mode_state
-                .lock()
+            let overlaid: Vec<u32> = card
                 .native_planes
                 .iter()
                 .filter(|p| p.is_overlay() && p.fb_id == Some(fb_id))
                 .filter_map(|p| p.crtc_id)
                 .collect();
             #[cfg(feature = "amdgpu")]
-            let cursors: Vec<u32> = mode_state
-                .lock()
+            let cursors: Vec<u32> = card
                 .native_planes
                 .iter()
                 .filter(|p| p.is_cursor() && p.fb_id == Some(fb_id))
                 .filter_map(|p| p.crtc_id)
                 .collect();
-            let result = handle_generic(&mode_state, cmd, arg, &ctx, open_id);
+            let result = dispatch(&mut card, drm_uapi::ioc_nr(cmd), &request, &ctx)
+                .map(|_| 0)
+                .map_err(map_err);
+            drop(card);
             #[cfg(feature = "amdgpu")]
             if result.is_ok() && crate::drm_registry::driver_name(card_index) == Some("amdgpu") {
                 for crtc_id in shown {
@@ -9869,7 +9869,13 @@ fn handle_generic(
         if !ctx.is_render_client() && fb_of_unheld_dumb(&card, nr, &in_bytes, open_id) {
             return Err(FsError::NotFound);
         }
-        dispatch(&mut card, nr, &in_bytes, ctx).map_err(map_err)?
+        let result = dispatch(&mut card, nr, &in_bytes, ctx).map_err(map_err)?;
+        // On the caller's fb list (drm_framebuffer_init's filp_head) before
+        // anyone else can name it.
+        if let crate::drm::ioctl::DrmIoctlResult::AddFb2(fb_id) = &result {
+            card.set_fb_creator(*fb_id, open_id);
+        }
+        result
     };
     // Serialise the out-payload back to the user buffer for the ioctls
     // that carry one. GEM_CLOSE / RMFB / SyncObj have none → return 0.
@@ -9884,8 +9890,6 @@ fn handle_generic(
         }
         // fb_id is the first __u32 of both drm_mode_fb_cmd and fb_cmd2.
         crate::drm::ioctl::DrmIoctlResult::AddFb2(fb_id) if arg != 0 => {
-            // On the caller's fb list (drm_framebuffer_init's filp_head).
-            mode_state.lock().set_fb_creator(fb_id, open_id);
             // SAFETY: `arg` is the validated user framebuffer request pointer.
             unsafe { copy_out(arg, &fb_id.to_le_bytes())? };
         }
