@@ -123,7 +123,7 @@ impl HashImpl for Hmac {
 
 /// Multiply by `x` in GF(2^128) under the CMAC / XTS-style big-endian
 /// convention (SP 800-38B §6.1: shift left, reduce with `0x87`).
-pub(super) fn dbl_be(b: &[u8; 16]) -> [u8; 16] {
+fn dbl_be(b: &[u8; 16]) -> [u8; 16] {
     let v = u128::from_be_bytes(*b);
     let carry = (v >> 127) as u8;
     let mut out = (v << 1).to_be_bytes();
@@ -255,14 +255,14 @@ impl HashImpl for Polyval {
 
 // ── AES block modes ────────────────────────────────────────────────
 
-pub(super) enum Aes {
+enum Aes {
     K128(Box<Aes128>),
     K192(Box<Aes192>),
     K256(Box<Aes256>),
 }
 
 impl Aes {
-    pub(super) fn new(key: &[u8]) -> Result<Self, CryptoError> {
+    fn new(key: &[u8]) -> Result<Self, CryptoError> {
         Ok(match key.len() {
             16 => Aes::K128(Box::new(
                 Aes128::new_from_slice(key).map_err(|_| CryptoError::BadKey)?,
@@ -277,7 +277,7 @@ impl Aes {
         })
     }
 
-    pub(super) fn enc(&self, b: &mut [u8]) {
+    fn enc(&self, b: &mut [u8]) {
         let b = GenericArray::from_mut_slice(b);
         match self {
             Aes::K128(c) => c.encrypt_block(b),

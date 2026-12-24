@@ -21,6 +21,8 @@ pub(super) struct Peer {
     /// The association's station RSNE/RSNXE and SAE PMK (boxed: the
     /// composed data tests run near the aarch64 kernel-test stack limit).
     pub(super) rsn: Option<alloc::boxed::Box<pmf::Rsn>>,
+    /// Its teardown began; no command of it is sent twice.
+    retiring: bool,
 }
 impl Peer {
     /// A BSS peer created on `vdev` and mapped to HTT peer id `id` through
@@ -42,6 +44,7 @@ impl Peer {
             wmm: None,
             ht: None,
             rsn: None,
+            retiring: false,
         };
         let mut map = [3, vdev, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         map[2..4].copy_from_slice(&id.to_le_bytes());
@@ -503,12 +506,14 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
             })
             .map(|p| wmm::command(self.wire.dialect, p))
             .transpose()?;
+        // `ieee80211_set_wmm_default` when the next BSS has no WMM.
+        self.ap_dirty_wmm |= wmm.is_some();
         // Existing failed state precedes both publications and stays retained
         // if any command's waiter is dropped. CE receipt is no firmware ACK.
         for command in contention.iter().chain([&command, &up]) {
             self.send_station_command(command, validate).await?;
         }
-        self.ap_dirty_wmm = false;
+        self.ap_dirty_wmm = wmm.is_some();
         // Consume maps/unmaps/completions already received with the command
         // receipts before reporting the configured peer; never revive a lost
         // peer. Flood/cancellation keeps this same owner closed.
@@ -637,9 +642,13 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
                 self.wire
                     .station_ht40_channels(&permission, ht.is_some_and(|h| h.vht.is_some()))?,
             )
+        } else if self.channels_stale && !self.sibling_has_peer() {
+            Some(self.wire.channels(&self.channels)?)
         } else {
             None
         };
+        let own_channels = permission.secondary.is_some();
+        let stale_after = own_channels || self.channels_stale && inventory.is_none();
         let create = self.wire.peer(vdev, bssid)?;
         self.station.peer = Some(Peer {
             vdev,
@@ -651,8 +660,10 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
             wmm: None,
             ht,
             rsn: None,
+            retiring: false,
         });
 
+        self.channels_stale |= own_channels;
         // Even an unsent/ambiguous START cannot be retried under this owner.
         // The nested native mission transport retains all published DMA.
         self.failed = true;
@@ -663,6 +674,7 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
         {
             self.send_station_command(command, validate).await?;
         }
+        self.channels_stale = stale_after;
         let deadline = crate::ath10k::platform::time::Deadline::after_ms(5_000);
         let mut started = false;
         for _ in 0..65_536 {
@@ -942,6 +954,11 @@ impl<T: Hif + HostMemory + HttMemory> Radio<T> {
             return self.slot_event(event);
         }
         let event = self.htt.poll().await?;
+        // Without a live data owner nobody else answers 10.4 firmware asking
+        // for frames (`ath10k_htt_rx_tx_fetch_ind` answers at once).
+        if self.station.data.as_ref().is_none_or(data::State::lost) {
+            self.htt.refuse_pfc_fetches()?;
+        }
         self.station_event(event)
     }
     pub(super) fn station_event(&mut self, event: htt::Event) -> Result<htt::Event, Error> {

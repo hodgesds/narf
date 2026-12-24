@@ -500,6 +500,11 @@ static int nb_connect_checks(void) {
 }
 
 static int icmp_checks(void) {
+    // Ping sockets are for the groups an administrator names.
+    int range = open("/proc/sys/net/ipv4/ping_group_range", O_WRONLY);
+    if (range < 0 || write(range, "0 2147483647\n", 13) != 13)
+        return failf("cannot set ping_group_range", (unsigned long)errno, 0);
+    close(range);
     char m[128];
     long rtt;
     int gw = icmp_probe("10.0.2.2", 20, &rtt);

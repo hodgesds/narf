@@ -348,6 +348,43 @@ kernel_test_in!(
     smoke_ath10k_pfc_missed_fetch_unmap_and_oversized_suffix_retain_native_originals
 );
 
+/// A request for frames that is open when the station is disconnected gets an
+/// empty answer, the queued frame is freed, and nothing goes on the air but
+/// the deauthentication.
+fn smoke_ath10k_pfc_disconnect_answers_an_open_fetch_request() -> TestResult {
+    (|| {
+        let mut r = ready()?;
+        let (uplink, _) = packets();
+        r.begin_ethernet(&station_tests::policy(), &uplink)
+            .map_err(|_| "queued frame")?;
+        input(&mut r, &fetch(1, 17, 0, 1, u32::MAX));
+        teardown_tests::arm_data_disconnect(&mut r.htt.wmi.htc.transport, false);
+        // The model does not unmap this peer, so the teardown keeps waiting.
+        if matches!(drive(r.disconnect_station()), Poll::Ready(Ok(_))) {
+            return Err("disconnect finished before the peer was unmapped");
+        }
+        if response(&r).is_none_or(|b| b[4..6] != [1, 0] || b[14..20] != [0; 6]) || pending(&r) != 0
+        {
+            return Err("open fetch request got no empty answer, or its frame stayed");
+        }
+        let data = r.htt.wmi.htc.transport.data.as_ref().unwrap();
+        if !data.uplink.is_empty()
+            || data.management_tx.len() != 1
+            || data.management_tx[0].len() != 26
+            || data.management_tx[0][..2] != [0xc0, 0]
+            || data.management_tx[0][24..] != [3, 0]
+        {
+            return Err("disconnect sent a queued frame or no deauthentication");
+        }
+        Ok(())
+    })()
+    .map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/ath10k/pfc",
+    smoke_ath10k_pfc_disconnect_answers_an_open_fetch_request
+);
+
 #[cfg(feature = "kernel-test")]
 fn smoke_ath10k_pfc_current_original_source_is_required_after_fetch_before_publication(
 ) -> TestResult {

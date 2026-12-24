@@ -4328,7 +4328,8 @@ fn smoke_abi_fdio_setlkw_conflict_paths() -> TestResult {
         // path can't create a second owner).
         let key = crate::fd::with_table(crate::handlers::current_task_id(), |t| {
             t.get(fd as u32)
-                .map(|e| crate::fd::locks::FileKey::of(&e.ops))
+                .zip(t.description(fd as u32))
+                .map(|(e, description)| description.lock_key(&e.ops))
         })
         .flatten()
         .ok_or("fd should resolve to a file")?;
@@ -4400,7 +4401,8 @@ fn smoke_abi_fdio_getlk_reports_owner_visible_pid() -> TestResult {
         };
         let key = crate::fd::with_table(crate::handlers::current_task_id(), |t| {
             t.get(fd as u32)
-                .map(|e| crate::fd::locks::FileKey::of(&e.ops))
+                .zip(t.description(fd as u32))
+                .map(|(e, description)| description.lock_key(&e.ops))
         })
         .flatten()
         .ok_or("fd should resolve to a file")?;
@@ -5439,7 +5441,7 @@ fn smoke_abi_fdio_flock_close_during_acquire_keeps_description() -> TestResult {
         let closed = fd::lookup(FAKE_TASK, actor).is_none();
         let competed = flock_op(rival as u64, LOCK_EX_OP | LOCK_NB_OP);
         // Also clean the orphan created by the unfixed handler on a red run.
-        let key = fd::locks::FileKey::of(&wrapper.inner);
+        let key = fd::locks::FileKey::of(&wrapper.inner, None);
         let orphan = fd::locks::set(key, fd::locks::Lock::flock(owner, 0, fd::locks::F_UNLCK));
         debug_assert!(orphan.is_ok());
         if acquired != Some(0) || !closed {
@@ -5485,6 +5487,39 @@ fn smoke_abi_fdio_flock_two_opens_conflict() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_fdio_flock_two_opens_conflict);
+
+/// devtmpfs is one superblock on Linux, however often it is mounted: a lock on a
+/// device by one mount is in the way of one by another.
+fn smoke_abi_fdio_flock_meets_through_two_devtmpfs() -> TestResult {
+    with_setup(|| {
+        let authority = bootstrap_mount_authority();
+        let mount = |at| registry().mount(&authority, at, narf_filesystem::DevFs::new());
+        let one = mount("/flk-dev").map_err(|_| "could not mount a devtmpfs")?;
+        let result = (|| -> Result<_, &'static str> {
+            let two = mount("/flk-dev2").map_err(|_| "could not mount another devtmpfs")?;
+            let locked = (|| -> Result<_, &'static str> {
+                let a = open_fd(b"/flk-dev/null\0")? as u64;
+                let b = open_fd(b"/flk-dev2/null\0")? as u64;
+                let locked = [a, b].map(|fd| flock_op(fd, LOCK_EX_OP | LOCK_NB_OP));
+                for fd in [a, b] {
+                    let _ = call(Syscall::Close.raw(), a0(fd));
+                }
+                Ok(locked)
+            })();
+            let _ = registry().unmount(&two, "/flk-dev2");
+            locked
+        })();
+        let _ = registry().unmount(&one, "/flk-dev");
+        if result? != [Some(0), Some(EAGAIN)] {
+            return Err("a device was locked twice, by two mounts of devtmpfs");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fdio_flock_meets_through_two_devtmpfs
+);
 
 fn smoke_abi_fdio_flock_unlock_releases_only_own() -> TestResult {
     with_memfs("/flk", "flk", &[("f", b"hi")], || {

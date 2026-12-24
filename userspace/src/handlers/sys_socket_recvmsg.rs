@@ -5,6 +5,31 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Copy `bytes` into the destinations of `iovs`, an iovec array whose ranges
+/// were checked, from offset `at` of their total on.
+fn scatter_to_frozen_iovecs(iovs: &[u8], mut at: usize, mut bytes: &[u8]) -> bool {
+    for chunk in iovs.chunks_exact(16) {
+        if bytes.is_empty() {
+            break;
+        }
+        let base = u64::from_ne_bytes(chunk[..8].try_into().unwrap());
+        let len = u64::from_ne_bytes(chunk[8..].try_into().unwrap()) as usize;
+        if at >= len {
+            at -= len;
+            continue;
+        }
+        let take = core::cmp::min(len - at, bytes.len());
+        // SAFETY: a user range the caller validated; the guarded copy reports
+        // a racing unmap.
+        if unsafe { copy_to_user(base + at as u64, &bytes[..take]) }.is_err() {
+            return false;
+        }
+        bytes = &bytes[take..];
+        at = 0;
+    }
+    bytes.is_empty()
+}
+
 /// `recvmsg(fd, msghdr, flags)`. Reverse of sendmsg.
 pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
@@ -86,7 +111,9 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
     const MSG_DONTWAIT: u32 = 0x40;
     let nonblock = (flags & (MSG_DONTWAIT | crate::socket::MSG_ERRQUEUE)) != 0
         || socket_listener_nonblock(current_task_id(), fd, sock.as_ref());
-    let mut staging = match MessageBuffer::<128>::try_new(total_cap) {
+    // A kernel TLS receive goes to the user as it comes.
+    let tls = handler_sys_socket_recv::tls_receives_in_passes(ctx, &sock, flags, nonblock);
+    let mut staging = match MessageBuffer::<128>::try_new(if tls { 0 } else { total_cap }) {
         Ok(buffer) => buffer,
         Err(_) => {
             ctx.set_return(errno_ret(ENOMEM));
@@ -99,6 +126,28 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
     let mut resumed = resumed;
     let mut waited = false;
     let result = loop {
+        if tls {
+            // `msg_control` and `msg_controllen`.
+            let control = (field(32), field(40));
+            let result = handler_sys_socket_recv::tls_recv(
+                ctx,
+                &sock,
+                total_cap,
+                flags,
+                nonblock,
+                resumed,
+                control,
+                |at, bytes| scatter_to_frozen_iovecs(&iovs, at, bytes),
+            );
+            match result {
+                None => return,
+                Some(Ok(n)) => break crate::socket::SocketOpResult::Received { n, peer: None },
+                Some(Err(e)) => {
+                    ctx.set_return(SyscallReturn::ok((-(e.errno() as i64)) as u64));
+                    return;
+                }
+            }
+        }
         // SO_RCVLOWAT, as in `recv`: wait for the mark on a blocking
         // stream receive that already has some bytes buffered.
         if !nonblock && sock.stream_rcv_below_lowat(total_cap) {
@@ -158,7 +207,7 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
     match result {
         crate::socket::SocketOpResult::Received { n, peer } => {
             #[cfg(feature = "syscall-trace")]
-            crate::socket::dbg_dbus_peek("RX", &staging[..n]);
+            crate::socket::dbg_dbus_peek("RX", if tls { &[] } else { &staging[..n] });
             // Kernel output field: clear caller stack contents before
             // ancillary/data truncation paths OR their flags into it.
             write_user_u32(msg_ptr + 48, 0);
@@ -176,7 +225,7 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
                 ctx.set_return(errno_ret(errno));
             };
             // Scatter into iovec destinations under SMAP bracket.
-            let mut copied = 0;
+            let mut copied = if tls { n } else { 0 };
             // All descriptors were validated before dequeue. Scatter from
             // that same frozen array without a second parsed-vector allocation.
             for chunk in iovs.chunks_exact(16) {
@@ -276,6 +325,10 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
                             errqueue = true;
                             install_ipv4_errqueue(msg_ptr, ext)
                         }
+                        Some(crate::socket::ErrQueueEntry::Ext6(ext)) => {
+                            errqueue = true;
+                            put_cmsgs(msg_ptr, &[ext.cmsg()])
+                        }
                         // `ip_recv_error` for a timestamp report.
                         Some(crate::socket::ErrQueueEntry::Tstamp(skb)) => {
                             errqueue = true;
@@ -302,6 +355,10 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
                         Some(crate::socket::ErrQueueEntry::Ext(ext)) => {
                             errqueue = true;
                             install_ipv4_errqueue(msg_ptr, ext)
+                        }
+                        Some(crate::socket::ErrQueueEntry::Ext6(ext)) => {
+                            errqueue = true;
+                            put_cmsgs(msg_ptr, &[ext.cmsg()])
                         }
                         // `ipv6_recv_error` for a timestamp report.
                         Some(crate::socket::ErrQueueEntry::Tstamp(skb)) => {

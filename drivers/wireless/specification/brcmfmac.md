@@ -211,7 +211,8 @@ it before the create request, initializes its TCM indices, and returns a
 `FlowToken`. The token is Creating until a matching firmware create completion;
 only Open flows admit `send`. Source/destination and priority are immutable.
 
-`send` admits bounded Ethernet-II frames, copies the14-byte Ethernet header
+`send` admits frames of any type up to `vif_demux::TX_FRAME_MAX` (an MTU of
+1500 behind the Ethernet header and eight VLAN tags), copies the14-byte Ethernet header
 into the TX descriptor and publishes only the remaining body as DMA. At most64
 combined outstanding packets/receipts are retained. A matching request ID plus
 flow ID and metadata-free classic16-byte TX completion retire exactly one body
@@ -225,8 +226,8 @@ reusing that retained mapping and hardware ID; failed/timed-out deletes cannot.
 act on a recycled ID. Mappings remain allocated until whole-device quiescence;
 recycling does not free DMA based only on PCI command readback.
 
-RX classic32-byte completions validate posted ID, interface, status, Ethernet
-format, full16-bit offset/length and buffer bounds. Payload is copied before
+RX classic32-byte completions validate posted ID, interface, status,
+full16-bit offset/length and buffer bounds. Payload is copied before
 posting the same allocation under a fresh nonwrapping ID. `pop_received` returns
 owned Ethernet frames. The receive queue holds128 frames, two interface steps,
 and8 more for EAPOL; a frame that does not fit is dropped itself and its buffer
@@ -263,7 +264,7 @@ external CLM commands are sent. The base shared profile is Open or
 firmware-supported WPA2-PSK/CCMP with a fixed BSSID and roam_off=1; 5 GHz,
 PMF, SAE, AP and the other profiles below extend it. Missing firmware
 supplicant support rejects firmware-offload WPA2. Firmware MAC/channels,
-canonical RSN IE, key/link events, controlled-port Ethernet-II checks and
+canonical RSN IE, key/link events, controlled-port EAPOL checks and
 synchronous bounded network drains come from the same station implementation
 as CYW43439. No physical acceptance is implied.
 
@@ -904,12 +905,17 @@ removal starts. NARF performs the same sequence as a generation swap:
   counts scans and associations the same way), so only a firmware that never
   works ends terminal, not a card whose joins keep failing.
 - Packet content is not such an error. An RX completion is checked against
-  its posted buffer (id, interface, offset plus length); a packet of another
-  size than 14..=1514 octets, an 802.3 length frame (bridge spanning tree,
-  LLC) or one without a unicast source is counted and dropped, its buffer
-  reposted, and the transport stays up. Linux passes such frames to
-  `eth_type_trans`. The SDIO data channel does the same, also for the
-  firmware event EtherType. A captured MPDU without a complete MAC header,
+  its posted buffer (id, interface, offset plus length). As from Linux
+  `brcmf_netif_rx`, a packet of any type, length and address goes to the
+  netdev: also one for another unicast address (`PACKET_OTHERHOST`), an 802.3
+  length frame (bridge spanning tree, LLC), a full MTU that kept its VLAN tags,
+  and on the SDIO data channel the firmware event EtherType. A packet without a whole Ethernet header, one past Linux's
+  2048-octet receive buffer and the firmware's own 802.11f ADD frame
+  (`brcmf_skb_is_iapp`) are dropped, the buffer is reposted, and the
+  transport stays up. An AP session takes the same packets from an associated
+  station. The netdevs send any type too, up to `vif_demux::TX_FRAME_MAX`,
+  which every transport carries, and to any destination: a PCIe flow ring is
+  opened for the all-zero address too. A captured MPDU without a complete MAC header,
   down to a radiotap header alone, is dropped from the monitor. A scan result
   whose beacon does not parse is skipped.
 
@@ -917,6 +923,8 @@ Smokes: `smoke_brcmf_fwhalt_reset_reboots_replays_and_rejoins_same_netdev`,
 `smoke_brcmf_working_generation_restarts_the_reset_budget`,
 `smoke_brcmf_rx_packet_content_never_ends_the_transport`,
 `smoke_cyw_f2_packet_content_never_ends_the_session`,
+`smoke_brcmf_station_carries_any_packet_both_ways`,
+`smoke_cyw_ap_carries_any_packet_of_a_joined_station`,
 `smoke_brcmf_monitor_native_drops_captures_without_a_mac_header`,
 `smoke_brcmf_remove_racing_reset_never_republishes`,
 `smoke_brcmf_reset_failures_stay_terminal_or_pinned`.

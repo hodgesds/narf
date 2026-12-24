@@ -80,7 +80,8 @@ fn shape(header: &[u8]) -> Result<Shape, Error> {
         return Err(Error::Header);
     }
     if header[0] == 0x88 {
-        if header.len() != 26 || header[24] & 0xf0 != 0 || header[25] != 0 {
+        // mac80211 reads only the TID and the A-MSDU bit of QoS Control.
+        if header.len() != 26 || header[24] & 0x80 != 0 {
             return Err(Error::Header);
         }
         Ok(Shape {
@@ -223,6 +224,10 @@ struct Entry {
     last: u8,
     first: u64,
 }
+/// One fragment of a data frame: more follow it, or it is not the first.
+pub fn is_fragment(frame: &[u8]) -> bool {
+    frame.len() >= 24 && frame[0] & 0x0c == 8 && (frame[1] & 4 != 0 || frame[22] & 15 != 0)
+}
 /// Four-entry round-robin/two-second cache from mac80211 rx_h_defragment.
 /// Public input requires authenticated original fragments. Security's private
 /// plaintext EAPOL lane shares these same FOUR slots without gaining any
@@ -246,6 +251,14 @@ impl Default for Reassembly {
             entries: core::array::from_fn(|_| None),
             next: 0,
         }
+    }
+}
+impl Reassembly {
+    /// On the heap. Not inlined, so that a large caller, such as the receive
+    /// step of a driver, does not hold it in its stack frame.
+    #[inline(never)]
+    pub fn boxed() -> alloc::boxed::Box<Self> {
+        alloc::boxed::Box::default()
     }
 }
 /// A complete authenticated DATA or robust-management body with the first
@@ -317,6 +330,17 @@ impl Reassembly {
             now_ms,
         )
     }
+    /// One data fragment on a link without security, whose native owner has
+    /// proved its peer and channel. The last one returns the whole frame under
+    /// the first one's header, with More Fragments and the number cleared.
+    pub fn push_open(&mut self, frame: &[u8], now_ms: u64) -> Option<Vec<u8>> {
+        let length = if frame.first() == Some(&0x88) { 26 } else { 24 };
+        if !is_fragment(frame) || frame.len() <= length {
+            return None;
+        }
+        let (header, body) = frame.split_at(length);
+        self.push_plain(header, body, None, now_ms).ok().flatten()
+    }
     /// Crate-private plaintext input is usable only by the retained Security
     /// EAPOL verifier. It returns bytes, never an authenticated-fragment proof.
     pub(crate) fn push_plain(
@@ -336,7 +360,7 @@ impl Reassembly {
             return Err(Error::Header);
         }
         let index = if header[0] == 0x88 {
-            if header.len() != 26 || header[24] & 0xf0 != 0 || header[25] != 0 {
+            if header.len() != 26 || header[24] & 0x80 != 0 {
                 return Err(Error::Header);
             }
             usize::from(header[24] & 15)

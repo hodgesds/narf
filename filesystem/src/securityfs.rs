@@ -241,6 +241,9 @@ impl crate::FsInstance for SecurityFs {
     fn name(&self) -> &str {
         "securityfs"
     }
+    fn inode_identity(&self) -> usize {
+        crate::shared_inodes::SECURITYFS
+    }
 }
 
 /// `/sys/kernel/security`: the present root files, then the present

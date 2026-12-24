@@ -629,9 +629,13 @@ fn erp_protection(ies: &[u8]) -> Result<bool, Error> {
     }
     Ok(erp.unwrap_or(false))
 }
+/// The refusal of an ADDBA request, with the status of
+/// `__ieee80211_start_rx_ba_session`: 38 (`WLAN_STATUS_INVALID_QOS_PARAM`) for the
+/// delayed policy or an oversize buffer, else 37 (`WLAN_STATUS_REQUEST_DECLINED`).
 pub(super) fn decline(f: &[u8], own: [u8; 6], ap: [u8; 6]) -> Option<Vec<u8>> {
-    if f.len() != 33
-        || f[..2] != [0xd0, 0]
+    if f.len() < 33
+        || f[0] != 0xd0
+        || f[1] & !super::rx_ba::RESENT != 0
         || f[4..10] != own
         || f[10..16] != ap
         || f[16..22] != ap
@@ -641,14 +645,16 @@ pub(super) fn decline(f: &[u8], own: [u8; 6], ap: [u8; 6]) -> Option<Vec<u8>> {
         return None;
     }
     let p = u16::from_le_bytes([f[27], f[28]]);
-    if p & 2 == 0 || u16::from_le_bytes([f[31], f[32]]) & 15 != 0 {
-        return None;
-    }
+    let status = if p & 2 == 0 || p >> 6 > super::rx_ba::MAX_BUF {
+        38
+    } else {
+        37
+    };
     let mut out = alloc::vec![0xd0, 0, 0, 0];
     out.extend_from_slice(&ap);
     out.extend_from_slice(&own);
     out.extend_from_slice(&ap);
-    out.extend_from_slice(&[0, 0, 3, 1, f[26], 37, 0]);
+    out.extend_from_slice(&[0, 0, 3, 1, f[26], status, 0]);
     out.extend_from_slice(&((p & 0x3c) | 2).to_le_bytes());
     out.extend_from_slice(&[0, 0]);
     Some(out)

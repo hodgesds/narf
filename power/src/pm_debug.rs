@@ -18,12 +18,18 @@
 //! ACPI transition begun, framebuffer blanked — before the
 //! platform-off step), in both the S3 and s2idle cores.
 //!
-//! `core` is offered: both suspend cores run the syscore phase
-//! ([`crate::syscore`]) and test after it, as Linux does.
+//! A machine whose sleep states are not armed offers neither `freeze` nor
+//! `mem`. While a level is set it offers those it supports, so the test runs
+//! can be made there on purpose ([`testing`]); `none` withdraws them again.
+//!
+//! `core` is offered: the S3 core runs the syscore phase
+//! ([`crate::syscore`]) and tests after it, as Linux does.
 //! `processors` is offered whenever the nonboot-CPU disable
 //! phase can run ([`crate::nonboot_cpu::phase_available`]):
-//! both cores disable nonboot CPUs before syscore and test
-//! after it (#4086). The synchronous `suspend()` / `suspend_to_idle()`
+//! the S3 core disables nonboot CPUs before syscore and tests
+//! after it (#4086). Suspend-to-idle has neither test point: with one
+//! of these two levels it is refused with `-EAGAIN`, as in Linux
+//! ([`crate::s2idle`]). The synchronous `suspend()` / `suspend_to_idle()`
 //! entries do not freeze, so `freezer` fires only on the async
 //! entries, as in Linux where the freeze is `enter_state`'s.
 //!
@@ -158,6 +164,13 @@ pub fn test_level() -> PmTestLevel {
         5 => PmTestLevel::Core,
         _ => PmTestLevel::None,
     }
+}
+
+/// Whether a test level is set: a suspend then ends at its test point, or is
+/// refused, and never sleeps, so `freeze` and `mem` are offered for it even
+/// where the real state cannot be entered.
+pub fn testing() -> bool {
+    test_level() != PmTestLevel::None
 }
 
 pub fn set_test_level(level: PmTestLevel) {

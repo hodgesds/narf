@@ -985,6 +985,97 @@ fn smoke_overlay_lookup_overtaken_by_copy_up() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_overlay_lookup_overtaken_by_copy_up);
 
+/// A file that is held while it is copied up is one inode with what later
+/// lookups find, by its old name, a new one and a second one, and another than a
+/// new file at its name.
+fn smoke_overlay_copy_up_keeps_the_inode() -> TestResult {
+    let (lower, upper) = (layer("ovk-lower"), layer("ovk-upper"));
+    seed(&lower, &["f"]);
+    let root = overlay(&upper, core::slice::from_ref(&lower), "");
+    let key_at = |name| now(root.lookup_async(name)).map(|file| file.inode_key());
+
+    let Ok(held) = now(root.lookup_async("f")) else {
+        return TestResult::Fail("fixture: no lower file");
+    };
+    let key = held.inode_key();
+    check!(
+        now(held.set_perms(0o755)).is_ok() && held.inode_key() == key,
+        "a chmod of a lower file failed or made it another inode"
+    );
+    check!(
+        key_at("f") == Ok(key),
+        "a lookup after the copy-up found another inode"
+    );
+    check!(
+        now(root.link("f", "linked")).is_ok() && key_at("linked") == Ok(key),
+        "a link to the copy is another inode"
+    );
+    check!(
+        now(root.rename("f", "moved")).is_ok() && key_at("moved") == Ok(key),
+        "the renamed copy is another inode"
+    );
+    check!(
+        now(root.create("f")).is_ok() && key_at("f").is_ok_and(|other| other != key),
+        "a new file at the old name is the old inode"
+    );
+    drop(held);
+    check!(
+        key_at("moved").is_ok() && key_at("moved") == key_at("linked"),
+        "the copy is two inodes once nobody holds the file"
+    );
+    check!(
+        contents(&root, "moved").as_deref() == Ok("f"),
+        "the copy lost its data"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_overlay_copy_up_keeps_the_inode);
+
+/// `ovl_hash_bylower`: the names of a hard-linked lower file are inodes of their
+/// own, the same ones for every lookup.
+fn smoke_overlay_lower_hard_links_are_apart() -> TestResult {
+    let (lower, upper) = (layer("ovh-lower"), layer("ovh-upper"));
+    seed(&lower, &["a"]);
+    check!(now(lower.link("a", "b")).is_ok(), "fixture: no hard link");
+    let root = overlay(&upper, core::slice::from_ref(&lower), "");
+    let key_at = |name| now(root.lookup_async(name)).map(|file| file.inode_key());
+
+    let (a, b) = (key_at("a"), key_at("b"));
+    check!(
+        a.is_ok() && b.is_ok() && a != b,
+        "two names of a lower file are one inode"
+    );
+    check!(
+        key_at("a") == a && key_at("b") == b,
+        "a lower file is another inode at every lookup"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_overlay_lower_hard_links_are_apart);
+
+/// A file whose name was removed gets none by the copy that its holder writes to.
+fn smoke_overlay_removed_file_is_not_linked() -> TestResult {
+    let (lower, upper) = (layer("ovu-lower"), layer("ovu-upper"));
+    seed(&lower, &["f", "g"]);
+    let root = overlay(&upper, core::slice::from_ref(&lower), "");
+    let (Ok(written), Ok(idle)) = (now(root.lookup_async("f")), now(root.lookup_async("g"))) else {
+        return TestResult::Fail("fixture: no lower files");
+    };
+    check!(
+        now(root.unlink("f")).is_ok()
+            && now(root.unlink("g")).is_ok()
+            && now(written.write(0, b"new")).is_ok(),
+        "fixture: could not remove and write"
+    );
+    check!(
+        now(root.link_node("back", written)) == Err(FsError::NotFound)
+            && now(root.link_node("back", idle)) == Err(FsError::NotFound),
+        "a removed file got a name again"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_overlay_removed_file_is_not_linked);
+
 /// Nothing can be moved to, linked or made in a directory that was removed.
 fn smoke_overlay_removed_dir_takes_nothing() -> TestResult {
     let (lower, upper) = (layer("ovr-lower"), layer("ovr-upper"));

@@ -57,7 +57,8 @@ pub(crate) fn sys_socket_send(ctx: &mut dyn TrapContext) {
         match unsafe { copy_from_user_vec(buf_ptr, buf_len) } {
             Ok(b) => b,
             Err(errno) => {
-                ctx.set_return(SyscallReturn::ok((-(errno as i64)) as u64));
+                let errno = copy_errno(fd, buf_ptr, buf_len, addr_ptr, addr_len, errno as i64);
+                ctx.set_return(errno_ret(errno));
                 return;
             }
         }
@@ -118,6 +119,32 @@ pub(crate) fn sys_socket_send(ctx: &mut dyn TrapContext) {
         }
         // Send never yields Accepted/Received/Addr; keep the match total.
         _ => ctx.set_return(errno_ret(EINVAL)),
+    }
+}
+
+/// The errno of a `sendto` whose data could not be copied in, which failed with
+/// `errno`: an AF_PACKET socket judges the address and the length first, but not
+/// for data outside the user half (`import_ubuf`).
+#[cold]
+fn copy_errno(
+    fd: u32,
+    buf_ptr: u64,
+    len: usize,
+    addr_ptr: u64,
+    addr_len: u64,
+    errno: i64,
+) -> i64 {
+    if validate_user_range(buf_ptr, len).is_err() {
+        return errno;
+    }
+    match current_socket_result(fd) {
+        Ok(sock) if sock.domain == crate::socket::AF_PACKET => {
+            match import_sendto_addr(addr_ptr, addr_len) {
+                Ok(dest) => sock.packet_copy_errno(len, dest.as_ref(), errno),
+                Err(address) => address,
+            }
+        }
+        _ => errno,
     }
 }
 

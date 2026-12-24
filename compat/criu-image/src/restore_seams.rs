@@ -51,9 +51,9 @@
 //!
 //! Nothing here opens, maps, binds or writes: this module
 //! plans. [`crate::mapped_exec`] executes the mapped-file
-//! operations against a real OS binding; socket operations
-//! remain the socket executor's (#4262), and no process
-//! resume is claimed until the #4157 backend and a real
+//! operations and [`crate::socket_exec`] the socket
+//! operations against a real OS binding; no process resume
+//! is claimed until the #4157 backend and a real
 //! `criu dump` fixture land.
 
 extern crate alloc;
@@ -154,6 +154,7 @@ pub enum SeamOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocketKindTag {
     TcpListener,
+    TcpBound,
     TcpUnconnected,
     UdpBound,
     UdpUnbound,
@@ -165,6 +166,7 @@ impl SocketKindTag {
     fn of(kind: &PlannedSocketKind) -> Self {
         match kind {
             PlannedSocketKind::TcpListener { .. } => Self::TcpListener,
+            PlannedSocketKind::TcpBound { .. } => Self::TcpBound,
             PlannedSocketKind::TcpUnconnected { .. } => Self::TcpUnconnected,
             PlannedSocketKind::UdpBound { .. } => Self::UdpBound,
             PlannedSocketKind::UdpUnbound { .. } => Self::UdpUnbound,
@@ -176,7 +178,11 @@ impl SocketKindTag {
     fn binds(self) -> bool {
         matches!(
             self,
-            Self::TcpListener | Self::UdpBound | Self::UnixListener | Self::UnixBound
+            Self::TcpListener
+                | Self::TcpBound
+                | Self::UdpBound
+                | Self::UnixListener
+                | Self::UnixBound
         )
     }
 
@@ -188,6 +194,7 @@ impl SocketKindTag {
 fn socket_shutdown(kind: &PlannedSocketKind) -> u32 {
     match kind {
         PlannedSocketKind::TcpListener { shutdown, .. }
+        | PlannedSocketKind::TcpBound { shutdown, .. }
         | PlannedSocketKind::TcpUnconnected { shutdown, .. }
         | PlannedSocketKind::UdpBound { shutdown, .. }
         | PlannedSocketKind::UdpUnbound { shutdown, .. }
@@ -691,6 +698,8 @@ mod tests {
                             backlog: 128,
                             shutdown: 0,
                         },
+                        sock_flags: 0,
+                        v6only: None,
                     },
                     PlannedSocket {
                         fd: 4,
@@ -701,6 +710,8 @@ mod tests {
                             backlog: 16,
                             shutdown: 2,
                         },
+                        sock_flags: 0,
+                        v6only: None,
                     },
                 ],
             },

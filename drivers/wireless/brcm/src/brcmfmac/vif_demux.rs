@@ -48,6 +48,21 @@ pub const DATA_POLL_LIMIT: usize = QUEUE_DEPTH - DATA_POLL;
 /// Room for EAPOL in a queue that is full of data. Losing a key frame there
 /// would leave the peer to time out and end the connection.
 const EAPOL_ROOM: usize = 8;
+/// Longest frame either transport takes from the firmware: Linux's receive
+/// buffer (`msgbuf.c` `BRCMF_MSGBUF_MAX_PKT_SIZE`, `sdio.c` `MAX_RX_DATASZ`).
+/// What the packet in it is never decides: Linux hands every type and length
+/// to `eth_type_trans`.
+pub const RX_FRAME_MAX: usize = 2048;
+/// Longest frame the netdevs send: their MTU of 1500 behind an Ethernet header
+/// and as many VLAN tags as the stack nests. Every transport carries it, so a
+/// longer frame is refused at the netdev and never becomes a bus error.
+pub const TX_FRAME_MAX: usize = 14 + 8 * 4 + 1500;
+/// Linux `brcmf_skb_is_iapp`: the obsolete 802.11f ADD frame firmware sends to
+/// the interface whenever a station joins its AP. `brcmf_netif_rx` drops it
+/// unless the `iapp` module parameter (off by default) asks for it.
+pub fn is_iapp(frame: &[u8]) -> bool {
+    frame.len() == 20 && frame[0] & 1 != 0 && frame[14..] == [0x00, 0x01, 0xaf, 0x81, 0x01, 0x00]
+}
 /// Whether a queue of `queued` frames that holds data up to `bound` takes the
 /// Ethernet `frame` too. If not, `frame` itself is dropped, as in Linux
 /// `netif_rx` with a full backlog, and what is queued stays.

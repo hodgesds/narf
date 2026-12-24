@@ -61,8 +61,8 @@ pub(crate) fn schedule_sleep(action: PowerAction, cap: Cap<Power, Invoke>) -> Ar
         return request;
     }
     let supported = match action {
-        PowerAction::Suspend => narf_power::suspend::s3_supported(),
-        PowerAction::Freeze => narf_power::s2idle::s2idle_supported(),
+        PowerAction::Suspend => narf_power::suspend::s3_available(),
+        PowerAction::Freeze => narf_power::s2idle::s2idle_available(),
         PowerAction::Hibernate => narf_power::hibernate::available(),
         PowerAction::PowerOff => false,
     };
