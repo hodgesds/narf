@@ -335,6 +335,26 @@ pub unsafe extern "C" fn longjmp(buf: *const JmpBuf, val: u64) -> ! {
     );
 }
 
+/// The `iretq` that every return to user mode through an interrupt frame ends
+/// on: the exits of `trap_entry.S` and `syscall.rs` in `narf-frame`, and the
+/// entries below. RSP is at the frame (rip, cs, rflags, rsp, ss) and the
+/// user's GS base is already the live one.
+///
+/// It is one instruction at one address because it may fault, at CPL 0: the
+/// user chooses parts of that frame, and a RIP that is not canonical or a
+/// stack segment that is gone raises #GP, #SS or #NP here. `iret_fault_trap`
+/// knows the exception by this address and makes it the user's own (Linux
+/// `native_irq_return_iret` and `fixup_bad_iret`).
+///
+/// # Safety
+/// Never call this from Rust; it is only jumped to, with the CPU in the state
+/// above and interrupts masked.
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn narf_iretq_to_user() -> ! {
+    naked_asm!("iretq")
+}
+
 /// First-entry transfer into user mode. Builds a synthetic iretq
 /// frame `(ss, rsp, rflags, cs, rip)` and `iretq`s. Does not
 /// return — the only path back is a trap.
@@ -384,10 +404,11 @@ pub unsafe extern "C" fn enter_user_mode(rip: u64, rsp: u64) -> ! {
         "xor r13d, r13d",
         "xor r14d, r14d",
         "xor r15d, r15d",
-        "iretq",
+        "jmp {iret}",
         udata  = const UDATA_SEL,
         ucode  = const UCODE_SEL,
         rflags = const USER_RFLAGS,
+        iret = sym narf_iretq_to_user,
     );
 }
 
@@ -432,10 +453,11 @@ pub unsafe extern "C" fn enter_user_mode_with_arg(rip: u64, rsp: u64, arg: u64) 
         "xor r13d, r13d",
         "xor r14d, r14d",
         "xor r15d, r15d",
-        "iretq",
+        "jmp {iret}",
         udata  = const UDATA_SEL,
         ucode  = const UCODE_SEL,
         rflags = const USER_RFLAGS,
+        iret = sym narf_iretq_to_user,
     );
 }
 
@@ -481,9 +503,10 @@ pub unsafe extern "C" fn enter_user_mode_resume(state: *const UserState) -> ! {
         "mov rax, [rdi + 8*14]",
         "mov rdi, [rdi + 8*9]",
         "swapgs",
-        "iretq",
+        "jmp {iret}",
         udata = const UDATA_SEL,
         ucode = const UCODE_SEL,
+        iret = sym narf_iretq_to_user,
     );
 }
 
@@ -532,10 +555,11 @@ pub unsafe extern "C" fn enter_user_mode_at_top(rip: u64, user_rsp: u64, stack_t
         "xor r13d, r13d",
         "xor r14d, r14d",
         "xor r15d, r15d",
-        "iretq",
+        "jmp {iret}",
         udata  = const UDATA_SEL,
         ucode  = const UCODE_SEL,
         rflags = const USER_RFLAGS,
+        iret = sym narf_iretq_to_user,
     );
 }
 
@@ -581,10 +605,11 @@ pub unsafe extern "C" fn enter_user_mode_with_arg_at_top(
         "xor r13d, r13d",
         "xor r14d, r14d",
         "xor r15d, r15d",
-        "iretq",
+        "jmp {iret}",
         udata  = const UDATA_SEL,
         ucode  = const UCODE_SEL,
         rflags = const USER_RFLAGS,
+        iret = sym narf_iretq_to_user,
     );
 }
 
@@ -633,9 +658,10 @@ pub unsafe extern "C" fn enter_user_mode_resume_at_top(
         "mov rax, [rdi + 8*14]",
         "mov rdi, [rdi + 8*9]",
         "swapgs",
-        "iretq",
+        "jmp {iret}",
         udata = const UDATA_SEL,
         ucode = const UCODE_SEL,
+        iret = sym narf_iretq_to_user,
     );
 }
 
@@ -698,10 +724,11 @@ pub unsafe extern "C" fn enter_user_mode_compat_at_top(eip: u64, esp: u64, stack
         "xor r13d, r13d",
         "xor r14d, r14d",
         "xor r15d, r15d",
-        "iretq",
+        "jmp {iret}",
         udata   = const UDATA_SEL,
         ucode32 = const UCODE32_SEL,
         rflags  = const USER_RFLAGS,
+        iret = sym narf_iretq_to_user,
     );
 }
 
@@ -745,10 +772,11 @@ pub unsafe extern "C" fn enter_user_mode_compat(eip: u64, esp: u64) -> ! {
         "xor r13d, r13d",
         "xor r14d, r14d",
         "xor r15d, r15d",
-        "iretq",
+        "jmp {iret}",
         udata   = const UDATA_SEL,
         ucode32 = const UCODE32_SEL,
         rflags  = const USER_RFLAGS,
+        iret = sym narf_iretq_to_user,
     );
 }
 
@@ -792,9 +820,10 @@ pub unsafe extern "C" fn enter_user_mode_compat_resume_at_top(
         "mov rax, [rdi + 8*14]",
         "mov rdi, [rdi + 8*9]",
         "swapgs",
-        "iretq",
+        "jmp {iret}",
         udata   = const UDATA_SEL,
         ucode32 = const UCODE32_SEL,
+        iret = sym narf_iretq_to_user,
     );
 }
 
@@ -832,8 +861,9 @@ pub unsafe extern "C" fn enter_user_mode_compat_resume(state: *const UserState) 
         "mov rax, [rdi + 8*14]",
         "mov rdi, [rdi + 8*9]",
         "swapgs",
-        "iretq",
+        "jmp {iret}",
         udata   = const UDATA_SEL,
         ucode32 = const UCODE32_SEL,
+        iret = sym narf_iretq_to_user,
     );
 }

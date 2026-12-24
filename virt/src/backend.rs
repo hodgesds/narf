@@ -1759,7 +1759,8 @@ pub fn effective_guest_xcr0(stored: Option<u64>, host_mask: u64) -> Option<u64> 
 /// standard format would #GP; Linux stores the standard
 /// format for `kvm_xsave` too). The copied header's
 /// `xstate_bv` is masked to the effective XCR0 so XRSTOR
-/// never sees a component bit outside its RFBM; the
+/// never sees a component bit outside its RFBM, and its
+/// MXCSR to the bits this CPU has, for the same reason; the
 /// stored image itself is untouched.
 ///
 /// # Safety
@@ -1777,6 +1778,8 @@ pub(crate) unsafe fn sync_in_xsave(vcpu: &Vcpu, areas: XsaveAreas) -> KvmResult<
         core::ptr::copy_nonoverlapping(vcpu.xsave.image.as_ptr(), areas.guest, 4096);
         let bv = get_u64(&vcpu.xsave.image, 512) & xcr0;
         core::ptr::copy_nonoverlapping(bv.to_le_bytes().as_ptr(), areas.guest.add(512), 8);
+        let mxcsr = get_u32(&vcpu.xsave.image, 24) & xsave::mxcsr_mask();
+        core::ptr::copy_nonoverlapping(mxcsr.to_le_bytes().as_ptr(), areas.guest.add(24), 4);
     }
     Ok(xcr0)
 }
@@ -4177,6 +4180,7 @@ mod tests {
         let mut vcpu = Vcpu::new(0);
         vcpu.xsave.image[160] = 0x5a; // xmm0 low byte
         crate::abi::put_u64(&mut vcpu.xsave.image, 512, 0b1111);
+        crate::abi::put_u32(&mut vcpu.xsave.image, 24, u32::MAX);
         // SAFETY: boxed 4096-byte areas above.
         let xcr0 = unsafe { sync_in_xsave(&vcpu, areas) }.unwrap();
         assert_eq!(xcr0, 0b011, "reset XCR0 enters at the floor");
@@ -4185,6 +4189,14 @@ mod tests {
         // guest copy; the stored image is untouched.
         assert_eq!(get_u64(&guest, 512), 0b011);
         assert_eq!(vcpu.xsave.xstate_bv(), 0b1111);
+        // So is MXCSR, to the bits the CPU has; one it has
+        // enters as stored.
+        assert_eq!(get_u32(&guest, 24), xsave::mxcsr_mask());
+        assert_eq!(get_u32(&vcpu.xsave.image, 24), u32::MAX);
+        crate::abi::put_u32(&mut vcpu.xsave.image, 24, 0x1f80);
+        // SAFETY: as above.
+        assert_eq!(unsafe { sync_in_xsave(&vcpu, areas) }, Ok(0b011));
+        assert_eq!(get_u32(&guest, 24), 0x1f80);
         // Guest ran and XSETBV'd to AVX: sync-out lands
         // both the image and the live XCR0 in storage.
         guest[160] = 0xa5;

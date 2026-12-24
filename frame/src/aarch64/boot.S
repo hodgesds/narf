@@ -305,16 +305,6 @@ _start:
     msr  sctlr_el1, x0
     isb
 
-    /* Allow EL0 to read the virtual counter + frequency
-     * (CNTKCTL_EL1.EL0VCTEN, bit 1). The vDSO's __kernel_clock_gettime
-     * reads CNTVCT_EL0 from user mode; without this the MRS traps to EL1.
-     * (EL0PCTEN/bit 0 is left clear — the vDSO uses the virtual counter,
-     * which on QEMU equals the physical one.) */
-    mrs  x0, cntkctl_el1
-    orr  x0, x0, #(1 << 1)
-    msr  cntkctl_el1, x0
-    isb
-
     /* Paint the boot stack and the guard below it, so the kernel can tell how
      * deep the stack went (`boot_stack::usage`) and whether it ran off the
      * bottom. Done on the copy, after any physical relocation. */

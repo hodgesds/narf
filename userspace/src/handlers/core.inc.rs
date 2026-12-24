@@ -15149,6 +15149,11 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
                 return;
             }
             (segs, fs_base, gs_base)
+        } else if flags & CLONE_SETTLS != 0 && ca.tls >= AddressSpace::USER_HALF_END {
+            // `do_arch_prctl_64(p, ARCH_SET_FS, tls)`: at or above
+            // TASK_SIZE_MAX. The CPU takes no base that is not canonical.
+            ctx.set_return(errno_ret(EPERM));
+            return;
         } else {
             (segs, child_tls_base(flags, ca.tls), gs_base)
         }

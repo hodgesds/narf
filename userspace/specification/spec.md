@@ -1823,6 +1823,11 @@ it, the disposition is reset to default and the signal unblocked before ptrace
 sees it, so the task takes the default action instead of re-running the
 faulting instruction. The fault is charged to the user task running on the
 faulting CPU, whatever current-task lookup is installed.
+Every exception an x86_64 program can raise has Linux's signal: #BR and #TS
+SIGSEGV, #NP and #SS SIGBUS, #MF and #XM SIGFPE with the `si_code` of the
+exception the FPU holds (a spurious one retries the instruction). A handler,
+entry point or restored RIP that is not canonical is a SIGSEGV at that address.
+`rt_sigreturn` takes the arithmetic flags, TF and DF from the frame, not IF.
 Queued-signal syscalls import the complete native kernel `siginfo` prefix before
 publishing pending state. `rt_sigqueueinfo` and `rt_tgsigqueueinfo` require a
 readable non-null info pointer and preserve Linux's `EFAULT`-before-argument
@@ -1991,7 +1996,8 @@ components, `EINVAL`) and `NT_386_IOPERM` (`ENXIO`, no `set`:
 `EOPNOTSUPP`). An i386 thread's view has `user_regs_struct32` for
 `NT_PRSTATUS`, the i387 `NT_PRFPREG` (108 bytes, written whole),
 `NT_PRXFPREG`, `NT_X86_XSTATE`, `NT_386_TLS` and `NT_386_IOPERM`. A legacy
-region written must have an MXCSR the CPU has (`EINVAL`). PTRACE_GETFPREGS and
+region written must have an MXCSR the CPU has (`EINVAL`; the CPU's own mask
+decides, not the one in an image). PTRACE_GETFPREGS and
 PTRACE_SETFPREGS are the 64-bit legacy region; PTRACE_GET_THREAD_AREA and
 PTRACE_SET_THREAD_AREA a TLS descriptor (`EIO` for a negative slot, `EINVAL`
 out of 12..14), which also sets the FS or GS base a selector names;
@@ -4506,7 +4512,8 @@ compat32::tls::current_segments()`) and FS/GS bases. CLONE_SETTLS from an
 i386 call (`in_ia32_syscall()`, `set_new_tls`) installs the `struct
 user_desc` at `tls` through `compat32::tls::clone_settls` — an explicit
 slot, no allocation — and fails the clone with its EINVAL/EFAULT before any
-child state is built; from a 64-bit call `tls` stays the FS base.
+child state is built; from a 64-bit call `tls` stays the FS base, and one at
+or above `TASK_SIZE_MAX` is EPERM.
 
 **Events and nodes.** epoll_create (254), epoll_create1 (329), epoll_ctl
 (255), epoll_wait (256), epoll_pwait (319), epoll_pwait2 (441), eventfd

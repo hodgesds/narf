@@ -3504,6 +3504,13 @@ impl AddressSpace {
     /// paging layer can't legally install — x86_64 `map_4kb` returns
     /// `NonCanonical` for such a VA, which `materialize` treats as a
     /// can't-happen invariant violation and panics on.
+    ///
+    /// On x86_64 this is Linux's `TASK_SIZE_MAX`, one page below 1 << 47: an
+    /// instruction that ended at 1 << 47 would have a return address that is
+    /// not canonical, which `sysretq` and `iretq` fault on.
+    #[cfg(not(target_arch = "aarch64"))]
+    pub const USER_HALF_END: u64 = 0x0000_7FFF_FFFF_F000;
+    #[cfg(target_arch = "aarch64")]
     pub const USER_HALF_END: u64 = 0x0000_8000_0000_0000;
 
     /// Floor of the window where a *user-directed* fixed mapping may

@@ -126,6 +126,13 @@ pub(crate) fn build(
 }
 
 impl Program {
+    /// Have the program start at `entry` rather than at its first byte.
+    pub(crate) fn set_entry(&mut self, entry: u64) {
+        if let Some(process) = self.process.as_mut() {
+            process.entry = narf_userspace::EntryPoint(VirtAddr::new(entry));
+        }
+    }
+
     /// `N` result bytes at `off` of the data page; zeros past what [`run`]
     /// copied out.
     fn bytes_at<const N: usize>(&self, off: usize) -> [u8; N] {
@@ -492,7 +499,7 @@ impl Asm {
     }
 }
 
-const JNE: u8 = 0x75;
+pub(crate) const JNE: u8 = 0x75;
 const JMP: u8 = 0xEB;
 
 /// i386 `set_thread_area(ebx)`: `mov eax, 243; int 0x80`.
@@ -762,53 +769,105 @@ kernel_test_in!(
     smoke_ia32_tls_kept_per_task_across_switches
 );
 
-/// A TLS selector in SS must not take the kernel down when the task then
-/// empties that slot: the `int 0x80` return `iretq` reloads SS from the GDT,
-/// and a fault there would be at CPL 0. (Linux turns it into a SIGSEGV for
-/// the task through `fixup_bad_iret`; NARF hands the task `__USER_DS`.)
-/// The task loads SS = 0x63 over a flat slot-12 segment, empties slot 12
-/// with `set_thread_area`, and must come back to user mode and exit.
-fn smoke_ia32_emptied_ss_slot_does_not_fault_iret() -> TestResult {
-    let data = DATA_VADDR as u32;
+/// The signal that killed a forked i386 child that ran `body` (edi = DATA),
+/// or 0 if it lived to exit. `before` is run ahead of the fork.
+fn ia32_child_signal(
+    before: impl FnOnce(&mut Asm),
+    body: impl FnOnce(&mut Asm),
+    inputs: &[(usize, &[u8])],
+) -> Result<u32, &'static str> {
     let mut a = Asm(Vec::new());
-    a.op_imm(&[0xBF], data).op_imm(&[0xBB], data + INPUT as u32);
-    i386_set_thread_area(&mut a);
-    a.op(&[0x89, 0x07]) //                                 [edi] = ret
-        .op_imm(&[0xB8], 0x63)
-        .op(&[0x8E, 0xD0]) //                              mov ss, ax
-        .op_imm(&[0xBB], data + INPUT as u32 + 0x10);
-    i386_set_thread_area(&mut a); //                       empty slot 12
-    a.op(&[0x89, 0x47, 0x04]) //                           [edi+4] = ret
-        .op(&[0x31, 0xC0, 0x66, 0x8C, 0xD0]) //            mov ax, ss
-        .op(&[0x89, 0x47, 0x08]) //                        [edi+8]
-        .op_imm(&[0xC7, 0x47, 0x0C], 1); //                [edi+12] = 1: back in user
+    a.op_imm(&[0xBF], DATA_VADDR as u32); //               edi = DATA
+    before(&mut a);
+    i386_call(&mut a, 2); //                               fork
+    a.op(&[0x85, 0xC0]); //                                test eax, eax
+    let parent = a.branch_fwd(JNE);
+    body(&mut a);
     i386_exit(&mut a);
+    a.land(parent);
+    a.op(&[0x89, 0x47, 0x10]) //                           [edi+0x10] = pid
+        .op(&[0x89, 0xC3]) //                              ebx = pid
+        .op(&[0x8D, 0x4F, 0x20]) //                        ecx = &status
+        .op(&[0x31, 0xD2]); //                             edx = 0
+    i386_call(&mut a, 7); //                               waitpid
+    a.op(&[0x89, 0x47, 0x14]);
+    i386_exit(&mut a);
+    let mut programs = [build(&a.0, true, inputs)?];
+    run(&mut programs, false)?;
+    let p = &programs[0];
+    let pid = p.u32_at(0x10);
+    if pid as i32 <= 0 || p.u32_at(0x14) != pid {
+        return Err("the i386 program did not fork and reap its child");
+    }
+    Ok(p.u32_at(0x20) & 0x7f)
+}
+
+const SIGSEGV: u32 = 11;
+
+/// A task whose SS names a TLS slot that it then empties has no context left
+/// to return to: the `int 0x80` return cannot load that SS, and the task gets
+/// a SIGSEGV (Linux `fixup_bad_iret`). With the slot in place the same task
+/// makes its calls and exits.
+fn smoke_ia32_emptied_ss_slot_is_sigsegv() -> TestResult {
+    let desc = DATA_VADDR as u32 + INPUT as u32;
     // Slot 12 first: flat (base 0, 4 GiB) writable data, usable as a stack.
     let flat = user_desc(u32::MAX, 0, 0xF_FFFF, TLS_FLAGS);
     let empty = user_desc(12, 0, 0, EMPTY_FLAGS);
     let inputs = [(INPUT, flat.as_slice()), (INPUT + 0x10, empty.as_slice())];
-    let mut programs = match build(&a.0, true, &inputs) {
-        Ok(p) => [p],
-        Err(why) => return TestResult::Fail(why),
+    let signal = |empties: bool| {
+        ia32_child_signal(
+            |a| {
+                a.op_imm(&[0xBB], desc);
+                i386_set_thread_area(a);
+            },
+            |a| {
+                a.op_imm(&[0xB8], 0x63).op(&[0x8E, 0xD0]); //  mov ss, ax
+                if empties {
+                    a.op_imm(&[0xBB], desc + 0x10);
+                    i386_set_thread_area(a);
+                }
+                i386_call(a, 20); //                          getpid
+            },
+            &inputs,
+        )
     };
-    if let Err(why) = run(&mut programs, false) {
-        return TestResult::Fail(why);
+    match (signal(false), signal(true)) {
+        (Err(why), _) | (_, Err(why)) => TestResult::Fail(why),
+        (Ok(0), Ok(SIGSEGV)) => TestResult::Pass,
+        (Ok(0), Ok(_)) => TestResult::Fail("a task without a stack segment did not get SIGSEGV"),
+        (Ok(_), Ok(_)) => TestResult::Fail("a task with a TLS stack segment did not run"),
     }
-    let p = &programs[0];
-    if p.u32_at(0) != 0 || p.u32_at(4) != 0 {
-        return TestResult::Fail("set_thread_area failed");
-    }
-    if p.u32_at(12) != 1 {
-        return TestResult::Fail("the task did not return to user mode after emptying its SS slot");
-    }
-    if p.u32_at(8) != 0x2B {
-        return TestResult::Fail("the emptied SS selector was not replaced by __USER_DS");
-    }
-    TestResult::Pass
 }
 kernel_test_in!(
     "verification/ia32-tls-ss",
-    smoke_ia32_emptied_ss_slot_does_not_fault_iret
+    smoke_ia32_emptied_ss_slot_is_sigsegv
+);
+
+/// `bound` with an index out of range is #BR, a SIGSEGV (Linux `exc_bounds`),
+/// and with one in range nothing.
+fn smoke_ia32_bound_out_of_range_is_sigsegv() -> TestResult {
+    // Bounds 1 and 3.
+    let bounds = [1u8, 0, 0, 0, 3, 0, 0, 0];
+    let signal = |index: u32| {
+        ia32_child_signal(
+            |_| {},
+            |a| {
+                a.op_imm(&[0xB8], index) //                   mov eax, index
+                    .op_imm(&[0x62, 0x87], INPUT as u32); //  bound eax, [edi+INPUT]
+            },
+            &[(INPUT, bounds.as_slice())],
+        )
+    };
+    match (signal(2), signal(4)) {
+        (Err(why), _) | (_, Err(why)) => TestResult::Fail(why),
+        (Ok(0), Ok(SIGSEGV)) => TestResult::Pass,
+        (Ok(0), Ok(_)) => TestResult::Fail("an index out of bounds did not end in SIGSEGV"),
+        (Ok(_), Ok(_)) => TestResult::Fail("an index in bounds raised a signal"),
+    }
+}
+kernel_test_in!(
+    "verification/ia32-bound",
+    smoke_ia32_bound_out_of_range_is_sigsegv
 );
 
 // ── fork / vfork / clone from a compatibility-mode task ─────────────

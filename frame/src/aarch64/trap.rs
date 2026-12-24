@@ -305,6 +305,8 @@ const EC_ILLEGAL_STATE: u64 = 0b00_1110;
 const EC_PC_ALIGN: u64 = 0b10_0010;
 /// `ESR_ELx_EC_SP_ALIGN`: misaligned SP.
 const EC_SP_ALIGN: u64 = 0b10_0110;
+/// `ESR_ELx_EC_FP_EXC64`: a trapped floating-point exception.
+const EC_FP_EXC64: u64 = 0b10_1100;
 /// `ESR_ELx_EC_BRK64`: an AArch64 `BRK` instruction.
 const EC_BRK64: u64 = 0b11_1100;
 /// `ESR_ELx_EC_BREAKPT_LOW`: a hardware breakpoint, from EL0.
@@ -319,8 +321,8 @@ const FSC_ALIGNMENT: u64 = 0b10_0001;
 /// The user signal an EL0 synchronous exception raises, expressed as the
 /// generic sync-fault hook's vector (x86 numbering, which
 /// `narf_userspace::default_sync_signal_delivery` maps to signal and
-/// `si_code`) and the faulting address it reports. `None` keeps the
-/// exception on the fatal path.
+/// `si_code`) and the faulting address it reports. `None` is for the classes
+/// that are no fault of EL0: a system call, and an abort taken from EL1.
 ///
 /// Linux arm64 (`el0t_64_sync_handler`, `arch/arm64/kernel/entry-common.c`):
 /// - DABT/IABT_LOW → `do_mem_abort`: SIGSEGV (MAPERR/ACCERR by VMA), or
@@ -330,6 +332,10 @@ const FSC_ALIGNMENT: u64 = 0b10_0001;
 ///   address FAR / SP.
 /// - UNKNOWN → `do_el0_undef`, BTI → `do_el0_bti`, ILL → `el0_inv` →
 ///   `bad_el0_sync`: SIGILL/ILL_ILLOPC at the PC → vector 6.
+/// - FP_EXC64 → `do_fpsimd_exc`: SIGFPE at the PC → vector 16.
+/// - SYS64 (a register or instruction EL0 has no access to) →
+///   `do_el0_sys`, and SVE, SME, FPAC and every class without an entry of
+///   its own → `do_el0_undef` or `bad_el0_sync`: SIGILL at the PC → vector 6.
 /// - BRK64 → `do_el0_brk64`: SIGTRAP/TRAP_BRKPT at the PC → vector 3.
 /// - SOFTSTP_LOW → `single_step_handler`: SIGTRAP/TRAP_TRACE at the PC →
 ///   vector 1.
@@ -353,7 +359,9 @@ const fn el0_signal_route(ec: u64, esr: u64, far: u64, pc: u64, sp: u64) -> Opti
         EC_SOFTSTP_LOW => Some((1, pc)),
         EC_BREAKPT_LOW => Some((narf_userspace::SYNC_HW_BREAKPOINT, pc)),
         EC_WATCHPT_LOW => Some((narf_userspace::SYNC_HW_BREAKPOINT, far)),
-        _ => None,
+        EC_FP_EXC64 => Some((16, pc)),
+        EC_SVC_AARCH64 | EC_DATA_ABORT_CURRENT_EL => None,
+        _ => Some((6, pc)),
     }
 }
 
@@ -2114,7 +2122,7 @@ fn smoke_aarch64_el0_exceptions_route_to_linux_signals() -> TestResult {
     const FSC_PERMISSION_L3: u64 = 0b00_1111;
     /// (exception class, ISS fault-status bits, expected route, what).
     type Case = (u64, u64, Option<(u64, u64)>, &'static str);
-    let cases: [Case; 14] = [
+    let cases: [Case; 19] = [
         (
             EC_DATA_ABORT_LOWER_EL,
             FSC_TRANSLATION_L3,
@@ -2149,6 +2157,11 @@ fn smoke_aarch64_el0_exceptions_route_to_linux_signals() -> TestResult {
             Some((6, PC)),
             "illegal execution state",
         ),
+        (EC_FP_EXC64, 0, Some((16, PC)), "floating-point exception"),
+        (0x18, 0, Some((6, PC)), "trapped system register access"),
+        (0x19, 0, Some((6, PC)), "SVE without access"),
+        (0x1D, 0, Some((6, PC)), "SME without access"),
+        (0x3F, 0, Some((6, PC)), "unallocated class"),
         (EC_BRK64, 0, Some((3, PC)), "BRK"),
         (EC_SOFTSTP_LOW, 0, Some((1, PC)), "software step"),
         (
@@ -2180,6 +2193,19 @@ kernel_test_in!(
     "aarch64",
     smoke_aarch64_el0_exceptions_route_to_linux_signals
 );
+
+/// The CPU gives EL0 what Linux gives it: the instructions that `CTR_EL0`,
+/// cache maintenance and the vDSO's clock need, and not the interrupt masks,
+/// the timers or the PMU.
+fn smoke_aarch64_el0_controls_are_linux_defaults() -> TestResult {
+    // SAFETY: kernel tests run at EL1.
+    if unsafe { narf_arch::aarch64::el0_access::is_current_cpu_initialised() } {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("EL0's access to registers and cache instructions is not as set up")
+    }
+}
+kernel_test_in!("aarch64", smoke_aarch64_el0_controls_are_linux_defaults);
 
 /// SA_SIGINFO: handler receives x0 = signum, x1 = &siginfo,
 /// x2 = &ucontext; siginfo prefix bytes + mcontext.pc match the

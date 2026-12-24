@@ -6460,6 +6460,42 @@ fn smoke_arch_xsave_avx512_evex_no_ud() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("arch/xsave", smoke_arch_xsave_avx512_evex_no_ud);
 
+/// Which `si_code` a floating-point exception has, first match first, and
+/// that this CPU reports them as #MF and #XM.
+#[cfg(target_arch = "x86_64")]
+fn smoke_arch_fp_exception_codes_and_control_bits() -> TestResult {
+    use crate::x86_64::cr::{read_cr0, read_cr4};
+    use crate::x86_64::sse::fp_exception_code;
+
+    for (raised, code) in [
+        (0x00, None),
+        (0x01, Some(7)),
+        (0x02, Some(5)),
+        (0x04, Some(3)),
+        (0x08, Some(4)),
+        (0x10, Some(5)),
+        (0x20, Some(6)),
+        (0x24, Some(3)),
+        (0x3f, Some(7)),
+    ] {
+        if fp_exception_code(raised) != code {
+            return TestResult::Fail("a floating-point exception has the wrong si_code");
+        }
+    }
+    // SAFETY: MOV from CR0 and CR4 at CPL0.
+    let (cr0, cr4) = unsafe { (read_cr0(), read_cr4()) };
+    // MP and NE; OSFXSR and OSXMMEXCPT.
+    if cr0 & 0x22 != 0x22 || cr4 & 0x600 != 0x600 {
+        return TestResult::Fail("floating-point exceptions are not reported as #MF and #XM");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "arch/x86_64",
+    smoke_arch_fp_exception_codes_and_control_bits
+);
+
 #[cfg(target_arch = "x86_64")]
 fn smoke_arch_kernel_fpu_grant_matrix() -> TestResult {
     // Pure grant logic: every refusal tier and the AVX-512
