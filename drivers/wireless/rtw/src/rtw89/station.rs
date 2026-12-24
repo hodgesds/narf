@@ -2112,8 +2112,10 @@ impl State {
         if pending.id != delivery.id || pending.bytes != delivery.bytes {
             return Err(Error::State);
         }
+        // Without an ACK a key reply counts as sent, as in mac80211. The access
+        // point may have it all the same, or repeats its message.
         if !delivery.radio_acknowledged
-            && !matches!(pending.kind, Kind::Data | Kind::Action | Kind::Probe)
+            && matches!(pending.kind, Kind::Authentication | Kind::Association)
         {
             return Err(Error::State);
         }

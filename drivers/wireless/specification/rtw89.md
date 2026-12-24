@@ -5172,9 +5172,10 @@ unicast only. `tx_transport::prepare_header_ap` admits only FromDS data,
 QoS data with EOSP (no +HTC), Null/QoS-Null, the AP management subtypes
 and host CCMP on FromDS data/robust management; the station validator is
 untouched. RPQ releases match pending frames by MACID as well as WD
-sequence/queue; in the AP role a non-TX_DONE release is ordinary TX status
+sequence/queue; in both roles a non-TX_DONE release is ordinary TX status
 (`radio_acknowledged = false`, pci.c `rtw89_pci_tx_status`) instead of a
-failure. RX in the AP role reports the long-RXD `AX_RXD_MAC_ID` beside
+failure. A station that gets no ACK for data, a Block Ack action or a key reply
+goes on; only an authentication or association request ends its attempt. RX in the AP role reports the long-RXD `AX_RXD_MAC_ID` beside
 each frame (`Step::rx_mac_id`) for MACID classification of the peer.
 
 The interface, signed AP channel admission, `ap_ps` wiring and

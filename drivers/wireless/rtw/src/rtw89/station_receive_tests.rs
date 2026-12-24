@@ -217,22 +217,10 @@ fn frame_in_flight() -> Result<(), &'static str> {
     // The fixtures allow one live interface at a time.
     drop(h);
 
-    use narf_wireless::eapol::{KI_KEY_ACK, KI_KEY_TYPE_PAIRWISE, KI_VERSION_HMAC_SHA1_AES};
     let h = Harness::new(true);
     joined(&h)?;
     h.peer.lock().hold_data = true;
-    let mut m1 = KeyFrame::empty(16);
-    m1.key_information = KI_KEY_TYPE_PAIRWISE | KI_KEY_ACK | KI_VERSION_HMAC_SHA1_AES;
-    m1.key_length = 16;
-    m1.replay_counter = 3;
-    m1.key_nonce = [0xbb; 32];
-    let mut rekey = OWN.to_vec();
-    rekey.extend_from_slice(&AP);
-    rekey.extend_from_slice(&[0x88, 0x8e]);
-    rekey.extend_from_slice(&m1.into_eapol());
-    let wire = h.peer.lock().downlink(&rekey)?;
-    h.model(|io| io.packets.inject(&wire))
-        .map_err(|_| "rekey message 1 descriptor")?;
+    start_rekey(&h)?;
     h.pump();
     if !held(&h) {
         return Err("rekey message 2 was not held in flight");
@@ -249,6 +237,47 @@ fn frame_in_flight() -> Result<(), &'static str> {
     }
     Ok(())
 }
+/// Message 1 of a pairwise rekey.
+fn start_rekey(h: &Harness) -> Result<(), &'static str> {
+    use narf_wireless::eapol::{KI_KEY_ACK, KI_KEY_TYPE_PAIRWISE, KI_VERSION_HMAC_SHA1_AES};
+    let mut m1 = KeyFrame::empty(16);
+    m1.key_information = KI_KEY_TYPE_PAIRWISE | KI_KEY_ACK | KI_VERSION_HMAC_SHA1_AES;
+    m1.key_length = 16;
+    m1.replay_counter = 3;
+    m1.key_nonce = [0xbb; 32];
+    let mut rekey = OWN.to_vec();
+    rekey.extend_from_slice(&AP);
+    rekey.extend_from_slice(&[0x88, 0x8e]);
+    rekey.extend_from_slice(&m1.into_eapol());
+    let wire = h.peer.lock().downlink(&rekey)?;
+    h.model(|io| io.packets.inject(&wire))
+        .map_err(|_| "rekey message 1 descriptor")
+}
+/// `rtw89_pci_tx_status` reports a frame without an ACK. mac80211 does nothing
+/// about a key reply then: the access point has it, or repeats its message.
+fn unacknowledged() -> Result<(), &'static str> {
+    let h = Harness::new(true);
+    joined(&h)?;
+    h.model(|io| io.packets.controls.nack.store(true, Ordering::Release));
+    start_rekey(&h)?;
+    h.pump();
+    if h.model(|io| io.packets.controls.nack.load(Ordering::Acquire)) || h.device.closed() {
+        return Err("a key reply without an ACK was not sent or ended the connection");
+    }
+    let expected = traffic(&h, 3)?;
+    h.pump();
+    if h.received() != expected || h.device.closed() {
+        return Err("no data after a key reply without an ACK");
+    }
+    Ok(())
+}
+fn smoke_rtw8852b_receive_unacknowledged_key_reply_keeps_the_connection() -> TestResult {
+    unacknowledged().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/rtw89/receive",
+    smoke_rtw8852b_receive_unacknowledged_key_reply_keeps_the_connection
+);
 fn smoke_rtw8852b_receive_frame_in_flight_keeps_the_connection() -> TestResult {
     frame_in_flight().map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }

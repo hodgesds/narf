@@ -52,6 +52,8 @@ pub(in crate::rtw89) struct Controls {
     pub(in crate::rtw89) held: AtomicBool,
     pub(in crate::rtw89) release: AtomicBool,
     pub(in crate::rtw89) corrupt: AtomicBool,
+    /// The next frame gets no ACK.
+    pub(in crate::rtw89) nack: AtomicBool,
     pub(in crate::rtw89) incoming: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
 }
 impl Default for Controls {
@@ -60,6 +62,7 @@ impl Default for Controls {
             held: AtomicBool::new(false),
             release: AtomicBool::new(false),
             corrupt: AtomicBool::new(false),
+            nack: AtomicBool::new(false),
             incoming: IrqSafeSpinLock::new(VecDeque::new()),
         }
     }
@@ -447,7 +450,9 @@ impl Model {
                 self.consumed(submission);
             }
             if self.release {
-                self.report(submission, 0)?;
+                // `RTW89_TX_RETRY_LIMIT` is 1.
+                let status = self.controls.nack.swap(false, Ordering::AcqRel);
+                self.report(submission, u8::from(status))?;
             }
         }
         Ok(())
@@ -714,7 +719,7 @@ kernel_test_in!(
 );
 
 fn smoke_rtw89_b_packet_wrong_duplicate_and_stale_release_fail_closed() -> TestResult {
-    for fault in 0..6 {
+    for fault in [0, 1, 2, 3, 5] {
         let (mut core, mut model) = fixture().unwrap();
         core.submit(&mut model, &frame(), true).unwrap();
         let original = model.last.unwrap();
@@ -729,11 +734,10 @@ fn smoke_rtw89_b_packet_wrong_duplicate_and_stale_release_fail_closed() -> TestR
                     return TestResult::Fail("first release before RP");
                 }
             }
-            4 => model.consumed(original),
             5 => {}
             _ => unreachable!(),
         }
-        model.report(bad, if fault == 4 { 1 } else { 0 }).unwrap();
+        model.report(bad, 0).unwrap();
         if fault == 5 {
             model.consumed(original);
             if core.poll(&mut model).unwrap().receipt.is_none() {
@@ -747,9 +751,26 @@ fn smoke_rtw89_b_packet_wrong_duplicate_and_stale_release_fail_closed() -> TestR
             || core.submit(&mut model, &frame(), false) != Err(Error::State)
         {
             return TestResult::Fail(
-                "wrong/duplicate/stale/failed RPQ did not terminally close packet owner",
+                "wrong/duplicate/stale RPQ did not terminally close packet owner",
             );
         }
+    }
+    // `rtw89_pci_tx_status`: the retry limit ends the frame, not the queue.
+    let (mut core, mut model) = fixture().unwrap();
+    core.submit(&mut model, &frame(), true).unwrap();
+    let submission = model.last.unwrap();
+    model.consumed(submission);
+    model.report(submission, 1).unwrap();
+    let Ok(step) = core.poll(&mut model) else {
+        return TestResult::Fail("a frame without an ACK closed the packet owner");
+    };
+    if step
+        .receipt
+        .is_none_or(|receipt| receipt.radio_acknowledged)
+        || !core.ready()
+        || core.submit(&mut model, &frame(), true).is_err()
+    {
+        return TestResult::Fail("a frame without an ACK left the queue unusable");
     }
     TestResult::Pass
 }

@@ -928,14 +928,9 @@ impl Core {
         self.rings.iter().any(|ring| ring.kind == queue)
     }
     fn completed(&mut self, completion: tx_transport::Completion<Packet>) -> Result<(), Error> {
-        // All non-success release statuses are terminal; ownership is no longer
-        // ambiguous but the station must never consume a success receipt.
-        // AP role: pci.c `rtw89_pci_tx_status` maps any non-TX_DONE release
-        // (retry limit, lifetime, MACID drop) to a frame without
-        // IEEE80211_TX_STAT_ACK; it is ordinary peer TX status.
-        if completion.status != 0 && !self.ap {
-            return Err(Error::Packet);
-        }
+        // pci.c `rtw89_pci_tx_status` maps any non-TX_DONE release (retry limit,
+        // lifetime, MACID drop) to a frame without IEEE80211_TX_STAT_ACK. That
+        // is ordinary TX status: ownership is not ambiguous.
         let acknowledged = completion.status == 0;
         let packet = completion.resource;
         let index = self
