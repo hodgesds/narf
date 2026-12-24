@@ -181,7 +181,10 @@ fn smoke_i915_capture_registered_payload_live_policy_close_and_full_reset() -> T
         } else {
             alloc::format!("card{index}")
         };
-        let file = crate::drm_devfs_bridge::DriDir.lookup(&name).unwrap();
+        let file = crate::drm_devfs_bridge::DriDir
+            .lookup(&name)
+            .and_then(crate::drm_devfs_bridge::open_node)
+            .unwrap();
         let user = User::new();
         let mut query = [0; 16];
         put32(&mut query, 0, 45);
@@ -254,6 +257,7 @@ fn smoke_i915_capture_unselected_and_bounded_ranges_are_real_payload() -> TestRe
         let (mailbox, _, card) = registered(&mut gt, &w, GtPlatform::Battlemage);
         let file = crate::drm_devfs_bridge::DriDir
             .lookup(&alloc::format!("renderD{}", card + 128))
+            .and_then(crate::drm_devfs_bridge::open_node)
             .unwrap();
         let user = User::new();
         let handles = make_buffers(&user, |cmd| assert_eq!(node(&*file, &user, cmd), Ok(0)));
@@ -344,6 +348,7 @@ fn smoke_i915_capture_query_source_parameter_sizes_values_and_faults() -> TestRe
     let (mailbox, _, card) = registered(&mut gt, &w, GtPlatform::Battlemage);
     let file = crate::drm_devfs_bridge::DriDir
         .lookup(&alloc::format!("renderD{}", card + 128))
+        .and_then(crate::drm_devfs_bridge::open_node)
         .unwrap();
     let user = User::new();
     let original = mailbox.status.lock().unwrap();
@@ -568,6 +573,7 @@ fn smoke_i915_capture_shared_policy_all_engine_members_and_normal_state_save() -
         let (mailbox, _, card) = registered(&mut gt, &w, platform);
         let file = crate::drm_devfs_bridge::DriDir
             .lookup(&alloc::format!("card{card}"))
+            .and_then(crate::drm_devfs_bridge::open_node)
             .unwrap();
         let user = User::new();
         let handles = make_buffers(&user, |cmd| assert_eq!(node(&*file, &user, cmd), Ok(0)));
@@ -644,6 +650,7 @@ fn smoke_i915_capture_prime_async_cancel_and_exact_terminal_ownership() -> TestR
     let weak = objects.each_ref().map(Arc::downgrade);
     let file = crate::drm_devfs_bridge::DriDir
         .lookup(&alloc::format!("renderD{}", card + 128))
+        .and_then(crate::drm_devfs_bridge::open_node)
         .unwrap();
     let exported = objects
         .each_ref()
@@ -756,6 +763,7 @@ fn smoke_i915_capture_protected_bundle_includes_real_native_parallel_sources() -
     let (mailbox, _, card) = registered(&mut gt, &w, GtPlatform::Battlemage);
     let file = crate::drm_devfs_bridge::DriDir
         .lookup(&alloc::format!("renderD{}", card + 128))
+        .and_then(crate::drm_devfs_bridge::open_node)
         .unwrap();
     let user = User::new();
     let handles = make_buffers(&user, |cmd| assert_eq!(node(&*file, &user, cmd), Ok(0)));
@@ -889,6 +897,7 @@ fn smoke_i915_capture_actual_bundle_current_reader_admin_and_generation_gates() 
     let (mailbox, _, card) = registered(&mut gt, &w, GtPlatform::Battlemage);
     let file = crate::drm_devfs_bridge::DriDir
         .lookup(&alloc::format!("renderD{}", card + 128))
+        .and_then(crate::drm_devfs_bridge::open_node)
         .unwrap();
     let user = User::new();
     let handles = make_buffers(&user, |cmd| assert_eq!(node(&*file, &user, cmd), Ok(0)));

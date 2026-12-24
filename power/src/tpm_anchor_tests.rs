@@ -37,8 +37,9 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::suspend_service::{
-    AnchorError, AnchorKind, ImageStore, KeyCustodyAnchor, KeyEntropy, PolicyLevel, RecordedPolicy,
-    Secret32, ServiceError, SuspendService, TpmAnchor, UnwrapCtx, WrapCtx, WrappedSlot,
+    attempt_resume, AnchorError, AnchorKind, ConsolePrompt, ImageStore, KeyCustodyAnchor,
+    KeyEntropy, PolicyLevel, RecordedPolicy, ResumeRefusal, Secret32, ServiceError, SuspendService,
+    TpmAnchor, UnwrapCtx, WrapCtx, WrappedSlot,
 };
 
 // ── Scripted entropy seam (mirror of suspend_service_tests) ──────
@@ -561,4 +562,148 @@ fn smoke_tpm_anchor_nv_epoch() -> TestResult {
 kernel_test_in!(
     "power/suspend-service/tpm-anchor",
     smoke_tpm_anchor_nv_epoch
+);
+
+// ── (7) A slot does not choose the PCR selection ────────────────
+
+fn smoke_tpm_anchor_foreign_pcr_selection_refused() -> TestResult {
+    let tpm = started_fixture();
+    let transport: Arc<dyn TpmTransport> = tpm;
+    let anchor = TpmAnchor::with_transport(transport);
+    let secret = Secret32::mint([0x33; 32]);
+    let Ok(slot) = anchor.wrap(&WrapCtx { sms_epoch: 4 }, &secret) else {
+        return TestResult::Fail("wrap failed");
+    };
+    let uctx = UnwrapCtx { sms_epoch: 4 };
+    // No TPM answers this anchor (`Unavailable`), so `Failed` says that the
+    // record was turned away before the TPM saw any of it.
+    let absent = TpmAnchor::with_transport(Arc::new(DeadTransport));
+    if !matches!(absent.unwrap(&uctx, &slot), Err(AnchorError::Unavailable)) {
+        return TestResult::Fail("an ordinary slot did not reach the TPM");
+    }
+    for mask in [[0u8; 3], [0xFF, 0x00, 0x00], [0xFF, 0x06, 0x01]] {
+        let mut other = slot.clone();
+        other.params[3..6].copy_from_slice(&mask);
+        if !matches!(absent.unwrap(&uctx, &other), Err(AnchorError::Failed)) {
+            return TestResult::Fail("a slot naming another PCR selection was taken");
+        }
+    }
+    match anchor.unwrap(&uctx, &slot) {
+        Ok(s) if secret_eq(&s, &[0x33; 32]) => TestResult::Pass,
+        _ => TestResult::Fail("the ordinary slot no longer unwraps"),
+    }
+}
+kernel_test_in!(
+    "power/suspend-service/tpm-anchor",
+    smoke_tpm_anchor_foreign_pcr_selection_refused
+);
+
+// ── (8) Only the newest sealed image restores, and once ─────────
+
+/// Seal `image` as `hibernate` does: a new service, one slot.
+fn seal_as_hibernate(
+    anchor: &TpmAnchor,
+    store: &mut MemImageStore,
+    epoch: u64,
+    image: &[u8],
+) -> bool {
+    let mut svc = SuspendService::new(ScriptedEntropy::new(true));
+    svc.create_epoch_at(epoch) == Ok(epoch)
+        && svc.enroll(anchor).is_ok()
+        && svc.seal_image(store, tpm_policy(), image).is_ok()
+}
+
+/// Images were all numbered 1 before the counter was asked. A new counter
+/// shows 1 too, and vouches for none of them: it numbers its first image 2.
+fn smoke_tpm_anchor_uncounted_image_is_stale() -> TestResult {
+    use crate::hibernate::{image_epoch, may_restore, ResumeSkip};
+    let anchor = TpmAnchor::with_transport(started_fixture());
+    let mut store = MemImageStore::new(64 << 10);
+    if anchor.advance_epoch() != Ok(Some(1))
+        || !seal_as_hibernate(&anchor, &mut store, 1, &pattern_image(3000))
+    {
+        return TestResult::Fail("no image with the number 1");
+    }
+    let anchors: [&dyn KeyCustodyAnchor; 1] = [&anchor];
+    let Ok(image) = attempt_resume(&store, &anchors, &mut ConsolePrompt) else {
+        return TestResult::Fail("the image with the number 1 did not verify");
+    };
+    if !matches!(may_restore(image, Some(&anchor)), Err(ResumeSkip::Stale)) {
+        return TestResult::Fail("an image from before the counter may restore");
+    }
+    let new = TpmAnchor::with_transport(started_fixture());
+    if image_epoch(&new) != Ok(2) || image_epoch(&new) != Ok(3) {
+        return TestResult::Fail("a new counter does not number the first image 2");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/suspend-service/tpm-anchor",
+    smoke_tpm_anchor_uncounted_image_is_stale
+);
+
+fn smoke_tpm_anchor_newest_image_by_counter() -> TestResult {
+    use crate::hibernate::{image_epoch, may_restore, unmark, ResumeSkip};
+    let tpm = started_fixture();
+    let transport: Arc<dyn TpmTransport> = tpm;
+    let anchor = TpmAnchor::with_transport(transport);
+    let anchors: [&dyn KeyCustodyAnchor; 1] = [&anchor];
+    let image = pattern_image(3000);
+    let open = |store: &MemImageStore| attempt_resume(store, &anchors, &mut ConsolePrompt);
+    // Two images, sealed one after the other, numbered by the counter.
+    let mut stores = [MemImageStore::new(64 << 10), MemImageStore::new(64 << 10)];
+    for store in &mut stores {
+        let Ok(epoch) = image_epoch(&anchor) else {
+            return TestResult::Fail("the epoch counter did not advance");
+        };
+        if !seal_as_hibernate(&anchor, store, epoch, &image) {
+            return TestResult::Fail("no image with the counter's number");
+        }
+    }
+    let [older, newest] = &stores;
+    let (Ok(old), Ok(new), Ok(copy)) = (open(older), open(newest), open(newest)) else {
+        return TestResult::Fail("a sealed image did not verify");
+    };
+    if !matches!(may_restore(old, Some(&anchor)), Err(ResumeSkip::Stale)) {
+        return TestResult::Fail("an older image may restore");
+    }
+    if may_restore(new, Some(&anchor)).is_err() {
+        return TestResult::Fail("the newest image may not restore");
+    }
+    // The resume consumes it: neither the file nor a copy restores again.
+    if unmark(newest, Some(&anchor)).is_err() {
+        return TestResult::Fail("the image was not consumed");
+    }
+    if !matches!(open(newest), Err(ResumeRefusal::NoImage)) {
+        return TestResult::Fail("a consumed image is still there");
+    }
+    if !matches!(may_restore(copy, Some(&anchor)), Err(ResumeSkip::Stale)) {
+        return TestResult::Fail("a copy of a consumed image may restore");
+    }
+    // A counter that does not answer vouches for no image, and consuming
+    // one says so but still erases it.
+    let absent = TpmAnchor::with_transport(Arc::new(DeadTransport));
+    let Ok(old) = open(older) else {
+        return TestResult::Fail("the older image no longer verifies");
+    };
+    if !matches!(
+        may_restore(old, Some(&absent)),
+        Err(ResumeSkip::Refused(ResumeRefusal::Service(
+            ServiceError::Anchor(AnchorError::Unavailable)
+        )))
+    ) {
+        return TestResult::Fail("an image may restore without its counter");
+    }
+    if unmark(older, Some(&absent)).is_ok() || !matches!(open(older), Err(ResumeRefusal::NoImage)) {
+        return TestResult::Fail("the header outlived a counter that does not answer");
+    }
+    let mut svc = SuspendService::new(ScriptedEntropy::new(true));
+    if svc.create_epoch_at(0) != Err(ServiceError::EpochInUse) || svc.current_epoch().is_some() {
+        return TestResult::Fail("an epoch was made with a used number");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/suspend-service/tpm-anchor",
+    smoke_tpm_anchor_newest_image_by_counter
 );

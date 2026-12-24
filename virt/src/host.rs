@@ -56,13 +56,19 @@ use crate::vcpu::{
 /// not need more, and the limit can rise without ABI breakage.
 pub const MAX_VCPUS: u32 = 128;
 
-/// PV hypercalls serviced in-kernel per `KVM_RUN` before the
-/// exit is handed to the VMM anyway (#4171): bounds a guest
-/// hypercall loop inside one ioctl. Linux re-enters without
-/// bound but is preemptible by signals/`immediate_exit`; the
-/// bound here is the same fairness guarantee for the VMM
-/// thread, at a count no real IPI/kick burst approaches.
+/// PV hypercalls serviced in-kernel before `KVM_RUN` answers
+/// [`KVM_RUN_AGAIN`] (#4171): bounds how long a guest
+/// hypercall loop holds the CPU and the VM's lock.
 pub const MAX_PV_HYPERCALLS_PER_RUN: usize = 1024;
+
+/// What [`Vm::dispatch_vcpu`] answers to a `KVM_RUN` that ended
+/// for the host's own reasons (a host interrupt, a bound on the
+/// work done at once) with nothing for the VMM to do. The caller
+/// lets other tasks run and dispatches it again, unless a signal
+/// waits for the thread; only then does the VMM see `EINTR`
+/// (Linux `vcpu_run`, where a positive `vcpu_enter_guest` means
+/// the same).
+pub const KVM_RUN_AGAIN: i64 = 1;
 
 /// Capability token for opening `/dev/kvm`. Minted by the
 /// security layer for processes granted VM-host authority;
@@ -479,20 +485,15 @@ impl Vm {
 }
 
 impl Vm {
-    /// One `KVM_RUN`: enter the guest, servicing the PV
-    /// hypercalls this host claims (`KVM_HC_SEND_IPI` /
-    /// `KVM_HC_KICK_CPU`, #4171) in-kernel and re-entering,
-    /// exactly as Linux never exits to the VMM for them. Any
-    /// other exit — including a hypercall number we do not
-    /// claim — returns to the VMM with the exit image
-    /// marshalled as before. The re-entry loop is bounded: a
-    /// guest hypercalling in a tight loop gets its return
-    /// value written and the exit handed to the VMM after
-    /// [`MAX_PV_HYPERCALLS_PER_RUN`] services, so one vCPU
-    /// cannot starve the VMM thread inside a single ioctl
-    /// (the backend consumes `hypercall.ret` on the VMM's
-    /// next `KVM_RUN`, the same completion path as a
-    /// VMM-serviced hypercall). `immediate_exit` is re-checked
+    /// One `KVM_RUN`: enter the guest, answering its hypercalls
+    /// in-kernel ([`Self::service_pv_hypercall`]) and re-entering,
+    /// as Linux never exits to the VMM for them. Any other exit
+    /// returns to the VMM with the exit image marshalled. The
+    /// backend takes `hypercall.ret` from the run page on the next
+    /// entry. The re-entry loop is bounded: after
+    /// [`MAX_PV_HYPERCALLS_PER_RUN`] services a forced exit
+    /// finishes the last one and the answer is [`KVM_RUN_AGAIN`],
+    /// as after a host interrupt. `immediate_exit` is re-checked
     /// by `run_once` on every iteration.
     fn run_vcpu(
         &mut self,
@@ -517,8 +518,10 @@ impl Vm {
                     .ok_or(Errno::Einval)?;
                 vcpu.run_once(backend, memslots, now_ns)?
             };
-            if reason != ExitReason::Hypercall {
-                return Ok(0);
+            match reason {
+                ExitReason::Hypercall => {}
+                ExitReason::Intr => return Ok(KVM_RUN_AGAIN),
+                _ => return Ok(0),
             }
             let (nr, args) = {
                 let vcpu = self.vcpu_mut(vcpu_id).ok_or(Errno::Einval)?;
@@ -528,28 +531,26 @@ impl Vm {
                 }
                 (get_u64(&vcpu.run_area, HC_NR), args)
             };
-            let Some(ret) = self.service_pv_hypercall(nr, args) else {
-                // Unclaimed hypercall number: the VMM's, as
-                // before this slice.
-                return Ok(0);
-            };
+            let ret = self.service_pv_hypercall(nr, args);
             let vcpu = self.vcpu_mut(vcpu_id).ok_or(Errno::Einval)?;
             put_u64(&mut vcpu.run_area, HC_RET, ret as u64);
             serviced += 1;
             if serviced >= MAX_PV_HYPERCALLS_PER_RUN {
-                return Ok(0);
+                // The next `run_once` puts the answer in RAX and
+                // ends, so the registers are whole.
+                vcpu.forced_exit = true;
             }
         }
     }
 
-    /// Service one claimed PV hypercall, returning the guest
-    /// return value (negative = -errno), or `None` for a
-    /// number this host does not claim. Targets are named by
+    /// Service one PV hypercall, returning the guest return
+    /// value (negative = -errno; `-KVM_ENOSYS` for a number this
+    /// host does not know, as Linux). Targets are named by
     /// APIC id, resolved against vCPU id — the convention a
     /// VMM creates vCPUs under (QEMU: vCPU id == APIC id for
     /// the dense topologies this host advertises); a bit
     /// naming no vCPU is skipped, never delivered to vCPU 0.
-    fn service_pv_hypercall(&mut self, nr: u64, args: [u64; 4]) -> Option<i64> {
+    fn service_pv_hypercall(&mut self, nr: u64, args: [u64; 4]) -> i64 {
         match nr {
             KVM_HC_SEND_IPI => {
                 // args: bitmap low, bitmap high, min APIC id,
@@ -560,7 +561,7 @@ impl Vm {
                 // -EINVAL, not a silently different IPI.
                 let icr = args[3];
                 if icr & !0xff != 0 || args[2] > u64::from(u32::MAX) {
-                    return Some(-i64::from(Errno::Einval.code()));
+                    return -i64::from(Errno::Einval.code());
                 }
                 let vector = icr as u8;
                 let min = args[2] as u32;
@@ -574,11 +575,17 @@ impl Vm {
                         continue;
                     };
                     if let Some(vcpu) = self.vcpus.iter_mut().find(|v| v.id == target) {
-                        vcpu.inject(PendingIrq::Vector(vector));
+                        // Vectors below 16 are exceptions. A
+                        // local APIC takes such an interrupt
+                        // but never delivers it, so Linux
+                        // counts it and the guest sees none.
+                        if vector >= 16 {
+                            vcpu.inject(PendingIrq::Vector(vector));
+                        }
                         delivered += 1;
                     }
                 }
-                Some(delivered)
+                delivered
             }
             KVM_HC_KICK_CPU => {
                 // PV_UNHALT: wake the named vCPU if it is
@@ -587,14 +594,16 @@ impl Vm {
                 // the chardev wiring remainder (#4171).
                 let target = args[0];
                 let Some(vcpu) = self.vcpus.iter_mut().find(|v| u64::from(v.id) == target) else {
-                    return Some(-i64::from(Errno::Einval.code()));
+                    return -i64::from(Errno::Einval.code());
                 };
                 if vcpu.thread_state == crate::vcpu::VcpuThreadState::BlockedHlt {
                     vcpu.thread_state = crate::vcpu::VcpuThreadState::Runnable;
                 }
-                Some(0)
+                0
             }
-            _ => None,
+            // There is no VAPIC to poll.
+            KVM_HC_VAPIC_POLL_IRQ => 0,
+            _ => -KVM_ENOSYS,
         }
     }
 
@@ -619,9 +628,11 @@ impl Vm {
     ) -> KvmResult<i64> {
         // PV production anchor for this run (#4155).
         if cmd == KVM_RUN {
+            // Linux `kvm_vcpu_ioctl`: the argument has to be 0.
+            if arg != 0 {
+                return Err(Errno::Einval);
+            }
             backend.set_run_clock(self.clock, now_ns, self.host_tsc_khz);
-            // Linux ignores the argument (it is not a pointer
-            // or a flags word); do not EINVAL it.
             return self.run_vcpu(vcpu_id, backend, now_ns);
         }
         // Split borrow: `clock` stays bound for the
@@ -778,7 +789,7 @@ impl Vm {
                     return Err(Errno::Efault);
                 }
                 let vector = validate_vector(get_u32(buf, 0))?;
-                vcpu.inject(PendingIrq::Vector(vector));
+                vcpu.inject(PendingIrq::External(vector));
                 Ok(0)
             }
             KVM_NMI => {
@@ -1451,15 +1462,15 @@ mod tests {
             host.dispatch(Fd::System, 0x1234, 0, None),
             Err(Errno::Enotty)
         );
-        // RUN with no backend: ENOSYS, not fake success; the
-        // argument is ignored, as Linux does.
+        // RUN with no backend: ENOSYS, not fake success; an
+        // argument is EINVAL, as in Linux.
         assert_eq!(
             host.dispatch(Fd::Vcpu { vm, vcpu }, KVM_RUN, 0, None),
             Err(Errno::Enosys)
         );
         assert_eq!(
             host.dispatch(Fd::Vcpu { vm, vcpu }, KVM_RUN, 1, None),
-            Err(Errno::Enosys)
+            Err(Errno::Einval)
         );
         // CREATE_IRQCHIP: honest ENOSYS (userspace irqchip).
         assert_eq!(
@@ -1531,6 +1542,13 @@ mod tests {
         );
     }
 
+    /// What waits on a vCPU that was sent `irq` alone.
+    fn waiting(irq: PendingIrq) -> crate::irq::PendingIrqs {
+        let mut pending = crate::irq::PendingIrqs::default();
+        pending.push(irq);
+        pending
+    }
+
     #[test]
     fn userspace_irqchip_msi_delivery() {
         let (mut host, vm, _vcpu) = host_with_vm_vcpu();
@@ -1555,7 +1573,7 @@ mod tests {
             Ok(0)
         );
         assert!(pending(&mut host, 0).is_empty());
-        assert_eq!(pending(&mut host, 1), alloc::vec![PendingIrq::Vector(0x41)]);
+        assert_eq!(pending(&mut host, 1), waiting(PendingIrq::Vector(0x41)));
         // Destination naming no vCPU: ENXIO, nothing queued.
         put_u32(&mut msi, 0, 0xfee0_7000);
         assert_eq!(
@@ -1569,7 +1587,7 @@ mod tests {
             host.dispatch(Fd::Vm(vm), KVM_SIGNAL_MSI, 0, Some(&mut msi)),
             Ok(0)
         );
-        assert_eq!(pending(&mut host, 0), alloc::vec![PendingIrq::Vector(0x42)]);
+        assert_eq!(pending(&mut host, 0), waiting(PendingIrq::Vector(0x42)));
         assert_eq!(pending(&mut host, 1).len(), 2);
         // IRQ_LINE on an unrouted GSI: ENXIO, not fake success.
         let mut line = [0u8; 8];
@@ -2118,10 +2136,22 @@ mod tests {
     }
 
     /// Backend replaying a scripted exit sequence, recording
-    /// the `hypercall.ret` word visible at each entry.
+    /// the `hypercall.ret` word visible at each entry. Told to
+    /// stop, it takes the answer it waits for and enters no more.
     struct ScriptBackend {
         exits: alloc::vec::Vec<crate::vcpu::Exit>,
         rets_seen: alloc::vec::Vec<u64>,
+        owed: bool,
+    }
+
+    impl ScriptBackend {
+        fn new(exits: alloc::vec::Vec<crate::vcpu::Exit>) -> Self {
+            Self {
+                exits,
+                rets_seen: alloc::vec::Vec::new(),
+                owed: false,
+            }
+        }
     }
 
     impl VcpuBackend for ScriptBackend {
@@ -2131,7 +2161,17 @@ mod tests {
             _memslots: &MemslotRegistry,
         ) -> KvmResult<crate::vcpu::Exit> {
             self.rets_seen.push(get_u64(&vcpu.run_area, 88));
-            Ok(self.exits.remove(0))
+            if vcpu.stop_before_entry() {
+                self.owed = false;
+                return Ok(crate::vcpu::Exit::Intr);
+            }
+            let exit = self.exits.remove(0);
+            self.owed = matches!(exit, crate::vcpu::Exit::Hypercall { .. });
+            Ok(exit)
+        }
+
+        fn owes_completion(&self) -> bool {
+            self.owed
         }
     }
 
@@ -2153,29 +2193,28 @@ mod tests {
             );
         }
         vm.vcpus[2].thread_state = crate::vcpu::VcpuThreadState::BlockedHlt;
-        let mut backend = ScriptBackend {
-            exits: alloc::vec![
-                // SEND_IPI: bitmap bits 1,2 from min 0, vector
-                // 0x41 — vCPUs 1 and 2, not the sender.
-                hypercall_exit(KVM_HC_SEND_IPI, [0b110, 0, 0, 0x41]),
-                // KICK_CPU vCPU 2 (halted), then an ICR with a
-                // delivery-mode bit: -EINVAL, nothing injected.
-                hypercall_exit(KVM_HC_KICK_CPU, [2, 0, 0, 0]),
-                hypercall_exit(KVM_HC_SEND_IPI, [0b010, 0, 0, 0x41 | (1 << 8)]),
-                crate::vcpu::Exit::Hlt,
-            ],
-            rets_seen: alloc::vec::Vec::new(),
-        };
+        let mut backend = ScriptBackend::new(alloc::vec![
+            // SEND_IPI: bitmap bits 1,2 from min 0, vector
+            // 0x41 — vCPUs 1 and 2, not the sender.
+            hypercall_exit(KVM_HC_SEND_IPI, [0b110, 0, 0, 0x41]),
+            // KICK_CPU vCPU 2 (halted), then an ICR with a
+            // delivery-mode bit: -EINVAL, nothing injected.
+            hypercall_exit(KVM_HC_KICK_CPU, [2, 0, 0, 0]),
+            hypercall_exit(KVM_HC_SEND_IPI, [0b010, 0, 0, 0x41 | (1 << 8)]),
+            // An exception's vector: counted, never delivered.
+            hypercall_exit(KVM_HC_SEND_IPI, [0b010, 0, 0, 14]),
+            crate::vcpu::Exit::Hlt,
+        ]);
         assert_eq!(
             vm.dispatch_vcpu(0, KVM_RUN, 0, None, &mut backend, 0),
             Ok(0)
         );
-        // One KVM_RUN consumed all three hypercalls plus the
+        // One KVM_RUN consumed all four hypercalls plus the
         // HLT; each re-entry saw the previous return value.
-        assert_eq!(backend.rets_seen, alloc::vec![0, 2, 0, (-22i64) as u64]);
+        assert_eq!(backend.rets_seen, alloc::vec![0, 2, 0, (-22i64) as u64, 1]);
         assert!(vm.vcpus[0].pending.is_empty());
-        assert_eq!(vm.vcpus[1].pending, alloc::vec![PendingIrq::Vector(0x41)]);
-        assert_eq!(vm.vcpus[2].pending, alloc::vec![PendingIrq::Vector(0x41)]);
+        assert_eq!(vm.vcpus[1].pending, waiting(PendingIrq::Vector(0x41)));
+        assert_eq!(vm.vcpus[2].pending, waiting(PendingIrq::Vector(0x41)));
         // KICK woke the halted vCPU; the later HLT exit was
         // the sender's, not vCPU 2's.
         assert_eq!(
@@ -2184,26 +2223,52 @@ mod tests {
         );
     }
 
+    /// What only the host has to do is not an exit for the VMM,
+    /// and every hypercall is finished when the run ends for it.
     #[test]
-    fn unclaimed_hypercall_still_exits_to_vmm() {
+    fn host_side_ends_of_a_run_ask_for_another() {
         let mut vm = Vm::new(0);
         assert_eq!(
             vm.dispatch(KVM_CREATE_VCPU, 0, None, &NoPinValidator),
             Ok(0)
         );
-        let mut backend = ScriptBackend {
-            exits: alloc::vec![hypercall_exit(999, [1, 2, 3, 4])],
-            rets_seen: alloc::vec::Vec::new(),
-        };
+        let mut exits = alloc::vec![crate::vcpu::Exit::Intr];
+        for _ in 0..=MAX_PV_HYPERCALLS_PER_RUN {
+            exits.push(hypercall_exit(KVM_HC_SEND_IPI, [1, 0, 0, 0x41]));
+        }
+        exits.push(crate::vcpu::Exit::Hlt);
+        let mut backend = ScriptBackend::new(exits);
+        let mut run = || vm.dispatch_vcpu(0, KVM_RUN, 0, None, &mut backend, 0);
+        assert_eq!(run(), Ok(KVM_RUN_AGAIN));
+        assert_eq!(run(), Ok(KVM_RUN_AGAIN));
+        assert!(!backend.owes_completion());
+        assert_eq!(backend.rets_seen[1 + MAX_PV_HYPERCALLS_PER_RUN], 1);
+        assert_eq!(get_u32(&vm.vcpus[0].run_area, 8), 10); // KVM_EXIT_INTR
         assert_eq!(
             vm.dispatch_vcpu(0, KVM_RUN, 0, None, &mut backend, 0),
             Ok(0)
         );
-        // Exactly one entry; the exit image names the
-        // hypercall for the VMM to service.
-        assert_eq!(backend.rets_seen.len(), 1);
-        assert_eq!(get_u32(&vm.vcpus[0].run_area, 8), 3); // KVM_EXIT_HYPERCALL
-        assert_eq!(get_u64(&vm.vcpus[0].run_area, 32), 999);
+    }
+
+    #[test]
+    fn unknown_hypercall_is_enosys_for_the_guest() {
+        let mut vm = Vm::new(0);
+        assert_eq!(
+            vm.dispatch(KVM_CREATE_VCPU, 0, None, &NoPinValidator),
+            Ok(0)
+        );
+        let mut backend = ScriptBackend::new(alloc::vec![
+            hypercall_exit(999, [1, 2, 3, 4]),
+            hypercall_exit(KVM_HC_VAPIC_POLL_IRQ, [0; 4]),
+            crate::vcpu::Exit::Hlt,
+        ]);
+        assert_eq!(
+            vm.dispatch_vcpu(0, KVM_RUN, 0, None, &mut backend, 0),
+            Ok(0)
+        );
+        // The guest goes on with the answer; the VMM sees the HLT.
+        assert_eq!(backend.rets_seen, alloc::vec![0, (-1000i64) as u64, 0]);
+        assert_eq!(get_u32(&vm.vcpus[0].run_area, 8), 5); // KVM_EXIT_HLT
     }
 }
 
@@ -2407,9 +2472,14 @@ pub fn kvm_msrs_batch_processed(entries: &[(u32, u64)]) -> usize {
 /// non-canonical value #GPs on WRMSR in the guest and must be
 /// refused on restore.
 pub const fn msr_value_canonical(value: u64, linear_bits: u32) -> bool {
+    msr_value_sign_extended(value, linear_bits) == value
+}
+
+/// `value` with its bits above `linear_bits` made copies of the
+/// highest one below them (Linux `__canonical_address`).
+pub const fn msr_value_sign_extended(value: u64, linear_bits: u32) -> u64 {
     let shift = 64 - linear_bits;
-    let sign_extended = ((value << shift) as i64) >> shift;
-    sign_extended as u64 == value
+    (((value << shift) as i64) >> shift) as u64
 }
 
 #[cfg(test)]
@@ -2446,6 +2516,11 @@ mod wave3_kvm_msr_allowlist_tests {
         assert!(msr_value_canonical(0xFFFF_8000_0000_0000, 48));
         assert!(msr_value_canonical(0x0000_7FFF_FFFF_FFFF, 48));
         assert!(!msr_value_canonical(0x0000_8000_0000_0000, 48));
+        assert!(msr_value_canonical(0x0000_8000_0000_0000, 57));
+        assert_eq!(
+            msr_value_sign_extended(0x1234_8000_0000_0000, 48),
+            0xFFFF_8000_0000_0000
+        );
     }
 }
 

@@ -1438,9 +1438,9 @@ These in-place AF_UNIX stream waits sleep on the ring's readiness cell with
 the task's own wait entry (`narf_lib::readiness::WaitNode`, held in
 `UserTaskCtx::io_wait_node` so that a forced task exit unlinks it), queued
 exclusive. The peer's publication selects one such waiter per event, wakes
-it with the scheduler's synchronous handoff (Linux `sock_def_readable` /
+it with the scheduler's synchronous wake (Linux `sock_def_readable` /
 `unix_write_space`: `wake_up_interruptible_sync_poll`, which never asks to
-preempt the waker) and takes its entry off the ring, so later sends do not
+preempt the waker) after the cell's lock is released, and takes its entry off the ring, so later sends do not
 wake a reader that is already runnable. Because one event wakes one waiter,
 a woken waiter hands the wake on (`SocketFile::unix_stream_relay`) after it
 has taken what it wanted and when it leaves on a signal or timeout; the
@@ -1624,11 +1624,23 @@ at a time. Socket sends and receives (at most 16 MiB per buffer), `move_pages`,
 `bpf` map lookups, the `execve` argument arrays and the imported `pollfd` array
 use a buffer whose allocation can fail with `ENOMEM`.
 
+The `mq_*` calls take a descriptor of a queue from `mq_open(2)` or from a mounted
+mqueue filesystem and go by the access it was opened for: sending needs one open
+for writing and receiving one open for reading, and an `O_PATH` descriptor is no
+queue (`EBADF`). `O_NONBLOCK` is the open file's as well.
+
 The NARF-only `sock_register_buf` and `sock_send_zc` follow io_uring's rules for
 registered buffers. A buffer has a non-null base in the user half and 1 byte to
 1 GiB, else `EFAULT`. A task has at most 16384 (`IORING_MAX_REG_BUFFERS`), else
 `EINVAL`, and they are dropped when it exits. A send copies at most 16 MiB of a
 registered buffer, as `send(2)` does.
+
+`quotactl(2)` and `quotactl_fd(2)` ask for CAP_SYS_ADMIN in the initial user
+namespace, whoever owns the mount namespace. Without it a caller may ask for the
+usage of its own effective uid or of a group it is in, numbered as in its user
+namespace, and for what concerns no user. `quotactl_fd` acts on the filesystem
+that the descriptor was opened on, and one that is on no mount has no quotas
+(`ENOSYS`).
 
 The native send-family preserves Linux validation and errno ordering.
 Fallible socket queue growth reports `ENOMEM` without publishing a partial
@@ -2501,7 +2513,8 @@ poll and persistent epoll observers still wake. This mirrors Linux's
 thundering herd without changing readiness or errno semantics. Final endpoint
 closure uses the corresponding wake-all path so every blocked peer runs to
 observe EOF or `EPIPE`. A normal pipe event wakes the exact exclusive blocker
-selected by the readiness cell with an ordinary wake and no preemption request,
+selected by the readiness cell with a synchronous wake and no preemption request,
+after the locks of the pipe are released (`narf_scheduler::SyncWakes`),
 for every transfer size: Linux's `WF_SYNC` pipe wakeup does not preempt the
 waker while `NEXT_BUDDY` is off, so a streaming writer keeps the CPU and fills
 the ring before the reader runs. A blocked read or write does not set

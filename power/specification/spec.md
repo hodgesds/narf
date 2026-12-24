@@ -1347,6 +1347,8 @@ pub struct SuspendService<E: KeyEntropy> { /* … */ }
 impl SuspendService<HwKeyEntropy> { pub fn production() -> Self; }
 impl<E: KeyEntropy> SuspendService<E> {
     pub fn create_epoch(&mut self) -> Result<u64, ServiceError>;
+    /// Numbered by an anchor's counter; EpochInUse at or below a retained one.
+    pub fn create_epoch_at(&mut self, epoch: u64) -> Result<u64, ServiceError>;
     pub fn enroll(&mut self, anchor: &dyn KeyCustodyAnchor)
         -> Result<SlotRecord, ServiceError>;
     pub fn revoke_slot(&mut self, epoch: u64, kind: AnchorKind,
@@ -1511,9 +1513,10 @@ since sealing is the TPM's `TPM_RC_POLICY_FAIL`, surfaced as
 `AnchorError::Refused`, and every other failure — tampered blob
 parts, malformed params, wrong-epoch context — is the single
 no-oracle `AnchorError::Failed`. The slot `params` record the
-selection and the wrap-time SMS epoch; the anchor's monotonic
-epoch source is the NV counter index `0x0150_0003`, advanced
-only by `TPM2_NV_Increment`. Under a token+TPM policy the two
+selection and the wrap-time SMS epoch, and a slot that names any
+other selection is `Failed` before the TPM sees it; the anchor's
+monotonic epoch source is the NV counter index `0x0150_0003`,
+advanced only by `TPM2_NV_Increment`. Under a token+TPM policy the two
 factors' slots compose through the recorded slot set — each
 factor alone unwraps only its own wrapping of the SMS — and the
 TPM anchor is an alternative anchor under a TPM-only policy,
@@ -2749,8 +2752,10 @@ impl ImageFile { pub device: String; pub locator: Locator; pub fn resume_offset(
 This is Linux's swap-file hibernation, using a file of its own.
 
 `prepare` runs before the freeze:
-- it creates or grows the file: `fallocate`, or zeros on a block-mapped
-  ext2;
+- it creates the file 0600 and root's, or gives an existing one that owner
+  and takes every bit of the others from it; a filesystem that cannot
+  refuses the file;
+- it grows the file: `fallocate`, or zeros on a block-mapped ext2;
 - it maps every 4 KiB block with `bmap` (FIBMAP);
 - it finds the device: the mount's source when it names one, or else the
   one registered device holding what the filesystem wrote.
@@ -2777,7 +2782,7 @@ pub enum HibernateError { AuthorityRevoked, Busy, SecondaryCpus(u32), NoTpm, Ima
                           Devices, Snapshot(..), Arch(..), Seal(..) }
 pub async fn hibernate(cap: &Cap<Power, Invoke>) -> Result<(), HibernateError>;  // hibernate()
 pub enum ResumeSkip { NotConfigured, SecondaryCpus(u32), NoDevice(String), NoImage, Refused(..),
-                      Payload(..), MemoryMapChanged, Arch(..), Devices, Store }
+                      Payload(..), MemoryMapChanged, OffPolicyRefused, Stale, Arch(..), Devices, Store }
 pub fn software_resume() -> ResumeSkip;                      // a Stage::Late initcall
 // narf_power::hibernate::arch
 pub const SUPPORTED: bool;                                   // x86_64 today
@@ -2794,35 +2799,48 @@ pub unsafe fn jump(temp_cr3, loop_phys, first_pb_phys, entry_virt, image_pml4_ph
 
 `hibernate`, run by the power service for a `disk` write to
 `/sys/power/state`, follows Linux's `hibernate()`:
-1. Prepare the image file (§3.6.0e), sized from the frames in use.
+1. Prepare the image file (§3.6.0e), sized from the frames in use, and zero
+   the header of an image it may still hold.
 2. `freeze_processes`; the async system-PM prepare for S4;
    `freeze_kernel_threads`.
 3. `snapshot::preallocate`; `freeze_all_devices`.
 4. With interrupts off, `arch::capture` takes the snapshot.
 5. `thaw_all_devices` (amdgpu stays frozen); seal the payload under a
-   fresh epoch whose only slot the TPM wraps.
+   fresh epoch whose only slot the TPM wraps. The TPM's NV counter is
+   incremented and gives the epoch its number; 1 is skipped, the number of
+   every image sealed before the counter was asked.
 6. `poweroff_all_devices`; `hibernation_power_down`.
 
 A failure up to the snapshot thaws, recovering (`PMSG_RECOVER`: the
 devices whose freeze succeeded resume), and returns the error. A failed
 image write is Linux `hibernate()`'s `swsusp_write` error: no device
-callback runs, so the devices stay as the step 5 thaw left them. A failed
+callback runs, so the devices stay as the step 5 thaw left them, and what
+was written is consumed as below. A failed
 `poweroff_all_devices` restores the devices that powered off
 (`hibernation_platform_enter`'s `dpm_resume_end(PMSG_RESTORE)`); a Busy
-device then rolls the hibernation back with the image header zeroed
+device then rolls the hibernation back with the image consumed
 (`power_down`'s `swsusp_unmark`), any other failure powers off as
 `HIBERNATION_SHUTDOWN`. The restored image returns from step 4 with
 `Captured::Restored`. It frees its copy frames, runs `restore_all_devices`,
-thaws, zeroes the image header and returns `Ok(())`.
+thaws, consumes the image and returns `Ok(())`.
 
 `software_resume` is Linux's `software_resume`: a late initcall, reading
 through the normal block and TPM drivers. It follows `narf.resume=<device>
 narf.resume_offset=<block>` to the locator and runs `attempt_resume`, the
-whole-image verification under the recorded TPM policy. Then:
-1. `load_payload` streams the pages into frames no image page uses,
+whole-image verification under the recorded TPM policy. A sealed image
+whose epoch is not the TPM counter's value, or is 1, is refused (`Stale`):
+the keys derive from the epoch, so an image sealed earlier cannot claim a later one.
+A counter that does not answer refuses it too. Then:
+1. The image is consumed (`swsusp_unmark`; Linux's `swsusp_check` resets the
+   signature here too), whether it was refused above or not: the TPM's
+   counter is incremented and the image header is zeroed, so no copy of the
+   image restores again and a boot that goes on without it, or dies in the
+   restore, cold-boots next time. An accepted image whose consumption fails
+   is refused. An unsealed image this boot opted in to leaves the counter
+   alone.
+2. `load_payload` streams the pages into frames no image page uses,
    listing (copy, original) pairs (`restore_pblist`).
-2. A RAM-layout hash other than this boot's refuses the image.
-3. The image header is zeroed, so a restore that dies cold-boots next time.
+3. A RAM-layout hash other than this boot's refuses the image.
 4. Devices are quiesced (`freeze_all_devices`).
 5. With interrupts off, `arch::restore`.
 
@@ -2846,10 +2864,11 @@ as for S3: the CPU arrives holding the boot kernel's `IA32_SPEC_CTRL`,
 including the SSBD bit of whichever task that kernel was running.
 
 `narf.hibernate_policy=off` seals under the OFF policy instead of a TPM
-slot. That image is authenticated but readable from the disk, like a
-default Linux image, and the boot prints `OFF_POLICY_WARNING`. A resume
-refuses an OFF image (`OffPolicyRefused`) unless its own command line
-opts in too, so an unsealed image someone planted is never restored.
+slot. The key of that image is public: like a default Linux image, it can
+be read and replaced by whoever has the disk, and the boot prints
+`OFF_POLICY_WARNING`. A resume refuses an OFF image (`OffPolicyRefused`)
+unless its own command line opts in too, so an unsealed image someone
+planted is never restored.
 
 Both entry points run on the boot CPU (`NotBootCpu` otherwise), because
 the restore resumes the saved context there. The power service pins its

@@ -46,9 +46,11 @@ mod inet_listen;
 mod inet_port;
 mod inet_raw;
 mod ktls;
+mod netlink_port;
 mod netlink_queue;
 #[cfg(feature = "kernel-test")]
 mod queue_limit_tests;
+mod rtnl_net;
 mod scm;
 mod send_room;
 mod sockmap;
@@ -116,6 +118,9 @@ pub const NETLINK_GET_STRICT_CHK: u32 = 12;
 /// `socket(AF_NETLINK, SOCK_RAW, 0)` and send RTM_GETLINK/RTM_GETADDR dump
 /// requests; we answer them from `narf_net::netlink_route::build_dump`.
 pub const NETLINK_ROUTE: u32 = 0;
+/// `NETLINK_USERSOCK` — reserved for protocols between user programs; there is
+/// no kernel side.
+pub const NETLINK_USERSOCK: u32 = 2;
 /// `NETLINK_SOCK_DIAG` — Linux socket-table diagnostics used by `ss`.
 /// IPv4 TCP and UDP dumps are sourced from the kernel stack snapshots.
 pub const NETLINK_SOCK_DIAG: u32 = 4;
@@ -1467,6 +1472,8 @@ pub struct SocketFile {
     /// mirrors groups 1..=32; SOL_NETLINK can address higher group numbers.
     netlink_memberships: IrqSafeSpinLock<BTreeSet<u32>>,
     netlink_peer_portid: AtomicU32,
+    /// `sk->sk_state == NETLINK_CONNECTED`: only the peer may send to it.
+    netlink_connected: AtomicBool,
     netlink_peer_groups: AtomicU32,
     netlink_pktinfo: AtomicBool,
     netlink_broadcast_error: AtomicBool,
@@ -1503,6 +1510,10 @@ pub struct SocketFile {
     /// `file_ns_capable(file, &init_user_ns, ...)` half of Linux
     /// `netlink_capable`, which generic netlink's `GENL_ADMIN_PERM` ops use.
     opener_init_net_admin: AtomicBool,
+    /// The opener's credential, for `file_ns_capable` over the network
+    /// namespaces that a request names.
+    #[cfg(feature = "container")]
+    opener_cred: IrqSafeSpinLock<crate::handlers::CapCred>,
     netfilter_admin: IrqSafeSpinLock<Option<narf_net::netfilter::NetfilterAdminHandle>>,
     /// Userspace-to-userspace unicast datagrams, independent of each
     /// protocol's kernel reply queue so sender port IDs remain attributable.
@@ -1578,7 +1589,6 @@ struct IcmpEchoState {
     bound: bool,
 }
 
-static NEXT_NETLINK_PORTID: AtomicU32 = AtomicU32::new(1);
 static NETLINK_SOCKETS: IrqSafeSpinLock<Vec<Weak<SocketFile>>> = IrqSafeSpinLock::new(Vec::new());
 /// Open `AF_BLUETOOTH` sockets, tracked weakly so the mgmt/HCI event sink can
 /// fan asynchronous events (INDEX_ADDED, …) out to subscribed channels.
@@ -2656,6 +2666,7 @@ impl SocketFile {
             netlink_groups: AtomicU32::new(0),
             netlink_memberships: IrqSafeSpinLock::new(BTreeSet::new()),
             netlink_peer_portid: AtomicU32::new(0),
+            netlink_connected: AtomicBool::new(false),
             netlink_peer_groups: AtomicU32::new(0),
             netlink_pktinfo: AtomicBool::new(false),
             netlink_broadcast_error: AtomicBool::new(false),
@@ -2670,6 +2681,8 @@ impl SocketFile {
             netlink_controls: IrqSafeSpinLock::new(Vec::new()),
             opener_net_admin: AtomicBool::new(false),
             opener_init_net_admin: AtomicBool::new(false),
+            #[cfg(feature = "container")]
+            opener_cred: IrqSafeSpinLock::new(crate::handlers::CapCred::default()),
             netfilter_admin: IrqSafeSpinLock::new(None),
             netlink_user_inbox: IrqSafeSpinLock::new(VecDeque::new()),
             netlink_rmem: core::sync::atomic::AtomicUsize::new(0),
@@ -2731,6 +2744,10 @@ impl SocketFile {
             crate::handlers::task_capable(task, crate::handlers::CAP_NET_ADMIN),
             Ordering::Release,
         );
+        #[cfg(feature = "container")]
+        {
+            *self.opener_cred.lock() = crate::handlers::CapCred::of(task);
+        }
     }
 
     /// `ioctl(fd, SIOCETHTOOL, &ifreq)` — Linux `dev_ioctl` + `dev_ethtool`.
@@ -2970,37 +2987,12 @@ impl SocketFile {
         self.netlink_admin.lock().is_some()
     }
 
-    fn broadcast_netlink_route(group: u32, message: &[u8]) {
-        let mut sockets = NETLINK_SOCKETS.lock();
-        sockets.retain(|weak| {
-            let Some(socket) = weak.upgrade() else {
-                return false;
-            };
-            if socket.protocol != NETLINK_ROUTE
-                || socket.netlink_groups.load(Ordering::Acquire) & group == 0
-            {
-                return true;
-            }
-            socket.queue_netlink_message(group.trailing_zeros() + 1, message);
-            true
-        });
-        drop(sockets);
-        narf_net::readiness::notify(0);
-    }
-
     /// Kernel-originated `NETLINK_ROUTE` multicast (`rtnl_notify` →
     /// `netlink_broadcast`): queue `message` on every route socket of
-    /// `net_ns_id` that is a member of the group `group_mask` names. Unlike
-    /// a request's notifications, no sender's namespace scopes the event, so
-    /// the device's namespace does (`sock_net(sk) == net` in
-    /// `do_one_broadcast`).
+    /// `net_ns_id`, the device's namespace, that is a member of the group
+    /// `group_mask` names (`sock_net(sk) == net` in `do_one_broadcast`).
     fn broadcast_netlink_route_kernel(net_ns_id: u64, group_mask: u32, message: &[u8]) {
-        let targets: Vec<Arc<Self>> = {
-            let mut sockets = NETLINK_SOCKETS.lock();
-            sockets.retain(|weak| weak.strong_count() != 0);
-            sockets.iter().filter_map(Weak::upgrade).collect()
-        };
-        for socket in targets {
+        for socket in netlink_port::netlink_sockets() {
             if socket.protocol != NETLINK_ROUTE
                 || socket.net_ns_id() != net_ns_id
                 || socket.netlink_groups.load(Ordering::Acquire) & group_mask == 0
@@ -3060,36 +3052,14 @@ impl SocketFile {
         }
     }
 
-    fn ensure_netlink_portid(&self) -> u32 {
-        let current = self.netlink_portid.load(Ordering::Acquire);
-        if current != 0 {
-            return current;
-        }
-        let allocated = loop {
-            let candidate = NEXT_NETLINK_PORTID.fetch_add(1, Ordering::Relaxed).max(1);
-            if !self.netlink_port_in_use(candidate) {
-                break candidate;
-            }
-        };
-        match self.netlink_portid.compare_exchange(
-            0,
-            allocated,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => allocated,
-            Err(existing) => existing,
-        }
-    }
-
-    fn netlink_port_in_use(&self, portid: u32) -> bool {
-        let mut sockets = NETLINK_SOCKETS.lock();
-        sockets.retain(|weak| weak.strong_count() != 0);
-        sockets.iter().filter_map(Weak::upgrade).any(|socket| {
-            !core::ptr::eq(Arc::as_ptr(&socket), self)
-                && socket.protocol == self.protocol
-                && socket.netlink_portid.load(Ordering::Acquire) == portid
-        })
+    /// Whether the calling task may name another socket or a group as the
+    /// destination of what it sends: Linux `netlink_allowed(sock,
+    /// NL_CFG_F_NONROOT_SEND)`, asked by `netlink_sendmsg` for an address and
+    /// by `netlink_connect`. Of all families only NETLINK_USERSOCK registers
+    /// with that flag; every other one needs CAP_NET_ADMIN over the socket's
+    /// network namespace. Requests to the kernel need nothing here.
+    fn netlink_send_allowed(&self) -> bool {
+        self.protocol == NETLINK_USERSOCK || self.task_net_admin(crate::handlers::current_task_id())
     }
 
     /// Whether the calling task may change this socket's multicast groups:
@@ -3123,22 +3093,16 @@ impl SocketFile {
         if current != 0 && requested != current {
             return SocketOpResult::Err(SockError::InvalidArg);
         }
-        let portid = if current != 0 {
-            current
-        } else if requested == 0 {
-            loop {
-                let candidate = NEXT_NETLINK_PORTID.fetch_add(1, Ordering::Relaxed).max(1);
-                if !self.netlink_port_in_use(candidate) {
-                    break candidate;
-                }
-            }
+        if requested == 0 {
+            self.ensure_netlink_portid();
         } else {
-            if self.netlink_port_in_use(requested) {
-                return SocketOpResult::Err(SockError::AddrInUse);
+            match self.claim_netlink_portid(requested) {
+                Some(portid) if portid == requested => {}
+                // Another thread gave the socket a port id just now.
+                Some(_) => return SocketOpResult::Err(SockError::Busy),
+                None => return SocketOpResult::Err(SockError::AddrInUse),
             }
-            requested
-        };
-        self.netlink_portid.store(portid, Ordering::Release);
+        }
         self.netlink_groups.store(groups, Ordering::Release);
         // Joining group 1 on NETLINK_KOBJECT_UEVENT is what subscribes this
         // socket to the KERNEL uevent multicast (Linux: `netlink_bind` →
@@ -3177,6 +3141,10 @@ impl SocketFile {
                 self.netlink_peer_groups.load(Ordering::Acquire),
             )
         });
+        // The peer of a connected socket was checked by `connect_netlink`.
+        if explicit.is_some() && destination != (0, 0) && !self.netlink_send_allowed() {
+            return Some(SocketOpResult::Err(SockError::PermDenied));
+        }
         // Debug-feature only: udev's manager hands each device to a specific
         // worker by netlink UNICAST to that worker's autobound portid
         // (`device_monitor_send(monitor, &worker->address, dev)`). Log EVERY
@@ -3234,23 +3202,19 @@ impl SocketFile {
         // Linux does NOT refuse this. `netlink_sendmsg` gates multicast on
         // `netlink_allowed(sock, NL_CFG_F_NONROOT_SEND)` and fails with
         // EPERM, not EOPNOTSUPP — and udevd runs with CAP_NET_ADMIN, so it is
-        // allowed. Matching Linux's permission model properly is task #12's
-        // follow-up; refusing every sender was both the wrong errno and the
-        // wrong answer for the one sender that matters.
-        if destination.1 != 0 {
-            return Some(self.broadcast_netlink_user(buf, destination.1, sender_cred));
+        // allowed (`netlink_send_allowed` above).
+        //
+        // The group is not the whole destination: the message then goes to the
+        // port id too, which is the kernel's if it is 0, and what comes of
+        // that is the answer of the call.
+        if destination.0 == 0 {
+            self.broadcast_netlink_user(buf, destination, sender_cred);
+            return None;
         }
         let sender = self.ensure_netlink_portid();
         let last_wake = send_room::SendRoom::last_wake();
-        let mut sockets = NETLINK_SOCKETS.lock();
-        sockets.retain(|weak| weak.strong_count() != 0);
-        let target = sockets.iter().filter_map(Weak::upgrade).find(|socket| {
-            socket.protocol == self.protocol
-                && socket.netlink_portid.load(Ordering::Acquire) == destination.0
-        });
-        // Not held any more when `target` goes, which may close it.
-        drop(sockets);
-        let Some(target) = target else {
+        let Some(target) = self.netlink_peer(destination.0) else {
+            self.broadcast_netlink_user(buf, destination, sender_cred);
             return Some(SocketOpResult::Err(SockError::ConnectionRefused));
         };
         // `netlink_attachskb`: wait, or -EAGAIN, while the receiver's
@@ -3265,6 +3229,8 @@ impl SocketFile {
                 return Some(SocketOpResult::Err(SockError::WouldBlock));
             }
         }
+        // Not before there is room: a send that waits comes here once.
+        self.broadcast_netlink_user(buf, destination, sender_cred);
         target
             .netlink_user_inbox
             .lock()
@@ -3302,43 +3268,40 @@ impl SocketFile {
         if let Some(result) = self.send_netlink_user(buf, addr.as_ref(), Some(cred)) {
             result
         } else {
+            // What is left is for the kernel; a group has it already.
+            let addr = Some(Self::netlink_sockaddr(0, 0));
             self.dispatch_op(SocketOp::Send { buf, flags, addr })
         }
     }
 
     /// `sockaddr_nl.nl_groups` multicast send — Linux `netlink_broadcast`.
+    /// Nothing without a group in `destination` (port id, group mask).
     ///
-    /// `group_mask` is the raw `nl_groups` bitmask the sender supplied. Linux
+    /// The mask is the raw `nl_groups` bitmask the sender supplied. Linux
     /// derives the group NUMBER with `ffs()` (the index of the lowest set
     /// bit, 1-based) and reports it back to receivers re-encoded as a mask
     /// via `netlink_group_mask()`, so that round-trip is preserved here.
     ///
     /// Delivery is best-effort: Linux's `netlink_sendmsg` ignores
-    /// `netlink_broadcast`'s return value, so a broadcast with no subscribers
-    /// still succeeds. Returning an error for an empty listener set would
-    /// make udevd fail whenever nothing happened to be listening yet.
-    fn broadcast_netlink_user(
-        &self,
-        buf: &[u8],
-        group_mask: u32,
-        sender_cred: Ucred,
-    ) -> SocketOpResult {
+    /// `netlink_broadcast`'s return value.
+    fn broadcast_netlink_user(&self, buf: &[u8], destination: (u32, u32), sender_cred: Ucred) {
+        let (portid, group_mask) = destination;
+        if group_mask == 0 {
+            return;
+        }
         // Linux `ffs(addr->nl_groups)`.
         let group = group_mask.trailing_zeros() + 1;
         let sender = self.ensure_netlink_portid();
-        let targets: Vec<Arc<SocketFile>> = {
-            let mut sockets = NETLINK_SOCKETS.lock();
-            sockets.retain(|weak| weak.strong_count() != 0);
-            sockets.iter().filter_map(Weak::upgrade).collect()
-        };
         let mut delivered = 0usize;
-        for target in targets {
-            if target.protocol != self.protocol {
+        for target in netlink_port::netlink_sockets() {
+            if target.protocol != self.protocol || target.net_ns_id() != self.net_ns_id() {
                 continue;
             }
-            // Never loop a broadcast back to its sender (Linux skips
-            // `sk == ssk` in `do_one_broadcast`).
-            if target.netlink_portid.load(Ordering::Acquire) == sender {
+            // Never loop a broadcast back to its sender, and leave the socket
+            // that gets the message by its port id to that (`exclude_sk` and
+            // `portid` in `do_one_broadcast`).
+            let target_portid = target.netlink_portid.load(Ordering::Acquire);
+            if target_portid == sender || (portid != 0 && target_portid == portid) {
                 continue;
             }
             if !target.netlink_memberships.lock().contains(&group) {
@@ -3380,7 +3343,6 @@ impl SocketFile {
             // (see the per-target durable wake above).
             narf_net::readiness::notify(0);
         }
-        SocketOpResult::Ok(buf.len() as u64)
     }
 
     fn recv_netlink_user(&self, buf: &mut [u8], flags: u32) -> Option<SocketOpResult> {
@@ -3525,6 +3487,7 @@ impl SocketFile {
         // `netlink_connect`: AF_UNSPEC resets the default destination to the
         // kernel and succeeds.
         if addr.family == AF_UNSPEC {
+            self.netlink_connected.store(false, Ordering::Release);
             self.netlink_peer_portid.store(0, Ordering::Release);
             self.netlink_peer_groups.store(0, Ordering::Release);
             return SocketOpResult::Ok(0);
@@ -3533,9 +3496,13 @@ impl SocketFile {
             Some(v) => v,
             None => return SocketOpResult::Err(SockError::InvalidArg),
         };
+        if (portid, groups) != (0, 0) && !self.netlink_send_allowed() {
+            return SocketOpResult::Err(SockError::PermDenied);
+        }
         self.ensure_netlink_portid();
         self.netlink_peer_portid.store(portid, Ordering::Release);
         self.netlink_peer_groups.store(groups, Ordering::Release);
+        self.netlink_connected.store(true, Ordering::Release);
         SocketOpResult::Ok(0)
     }
 
@@ -8897,6 +8864,7 @@ impl SocketFile {
                                 cap_ack: self.netlink_cap_ack.load(Ordering::Acquire),
                                 strict_check: self.netlink_strict_check.load(Ordering::Acquire),
                                 net_admin: self.netlink_net_admin(),
+                                nets: Some(&**self),
                             },
                         ) {
                             Ok(out) => out,
@@ -8907,7 +8875,7 @@ impl SocketFile {
                         return SocketOpResult::Err(error);
                     }
                     for (group, message) in notifications {
-                        Self::broadcast_netlink_route(group, &message);
+                        Self::broadcast_netlink_route_kernel(self.net_ns_id(), group, &message);
                     }
                 }
                 narf_net::readiness::notify(0);
@@ -8979,15 +8947,11 @@ impl SocketFile {
     /// group). `false` when no such socket exists or its queue is full
     /// (`netlink_unicast` → -ECONNREFUSED / the dropped skb).
     fn unicast_netlink_generic(net_ns_id: u64, portid: u32, message: &[u8]) -> bool {
-        let target = {
-            let mut sockets = NETLINK_SOCKETS.lock();
-            sockets.retain(|weak| weak.strong_count() != 0);
-            sockets.iter().filter_map(Weak::upgrade).find(|socket| {
-                socket.protocol == NETLINK_GENERIC
-                    && socket.net_ns_id() == net_ns_id
-                    && socket.netlink_portid.load(Ordering::Acquire) == portid
-            })
-        };
+        let target = netlink_port::netlink_sockets().into_iter().find(|socket| {
+            socket.protocol == NETLINK_GENERIC
+                && socket.net_ns_id() == net_ns_id
+                && socket.netlink_portid.load(Ordering::Acquire) == portid
+        });
         let Some(socket) = target else {
             return false;
         };
@@ -14680,8 +14644,8 @@ const UNIX_DEFAULT_SNDBUF: usize = 212_992;
 
 /// Largest transfer that takes the synchronous handoff on the AF_UNIX
 /// fast path: a token-sized send/recv routes the selected exclusive
-/// waiter through `wake_urgent_task` (modelled on Linux `WF_SYNC`; pipes
-/// no longer do this, see `pipe_queue::Transfer`). Bulk transfers keep the
+/// waiter through `narf_scheduler::SyncWakes` (Linux `WF_SYNC`; pipes do it
+/// for every size, see `pipe_queue::publish`). Bulk transfers keep the
 /// ordinary wake so the running endpoint can batch.
 const UNIX_URGENT_HANDOFF_MAX: usize = 4096;
 
@@ -15202,8 +15166,8 @@ impl RingBuf {
     /// samples by their number and takes the level only from the newest, so
     /// a reader and a writer that overtake each other between sampling and
     /// publishing cannot leave the older level behind
-    /// (`Readiness::publish_sample`). The wake therefore runs holding the
-    /// cell's lock and nothing else: Linux calls `sk_data_ready` /
+    /// (`Readiness::publish_sample`). The wake therefore runs holding at most
+    /// the cell's lock: Linux calls `sk_data_ready` /
     /// `sk_write_space` after `unix_state_unlock`, and `__wake_up` holds
     /// only the wait-queue lock (net/unix/af_unix.c, net/core/sock.c).
     ///
@@ -15216,11 +15180,12 @@ impl RingBuf {
     /// do.
     ///
     /// `urgent` routes the selected exclusive waiter through the
-    /// scheduler's WF_SYNC-shaped handoff (`wake_urgent_task`) so a small
-    /// send/recv co-locates its consumer instead of running the placement
-    /// scan; bulk transfers
-    /// keep the ordinary wake so the running endpoint can batch. Closed
-    /// rings always wake all and never take the urgent route.
+    /// scheduler's synchronous wake (`WF_SYNC`), after the cell's lock
+    /// (`narf_scheduler::SyncWakes`): the consumer of a small send/recv comes
+    /// to a sender that is about to block, or to an idle CPU of the sender's
+    /// cache, and is placed like any other wakee when neither fits. Bulk
+    /// transfers keep the ordinary wake so the running endpoint can batch.
+    /// Closed rings always wake all and never take the urgent route.
     fn publish_sampled(&self, event: u32, sample: RingSample, urgent: bool) {
         let RingSample {
             seq,
@@ -15283,21 +15248,16 @@ impl RingBuf {
             // `wake_up_interruptible_sync_poll`. The selected sleeper is
             // handed to the scheduler as a synchronous wake, which does not
             // ask to preempt the task that is still sending.
+            let mut wakes = narf_scheduler::SyncWakes::new();
             let _ = self.readiness.publish_sample_with_exclusive_wake(
                 seq,
                 add,
                 clear,
                 event,
-                |task_id, waker| {
-                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                    narf_scheduler::wake_urgent_task(waker, task_id);
-                    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                    {
-                        let _ = task_id;
-                        waker.wake_by_ref();
-                    }
-                },
+                |task_id, waker| wakes.add(task_id, waker),
             );
+            // The cell's lock is gone: wake what was selected.
+            drop(wakes);
         } else {
             self.readiness.publish_sample(seq, add, clear, event);
         }
@@ -18392,7 +18352,9 @@ kernel_test_in!(
 
 /// Linux calls `sk_data_ready` after `unix_state_unlock`, and `__wake_up`
 /// holds only the wait-queue lock. A send must wake its reader with neither
-/// the sender's state lock nor the ring's own lock held.
+/// the sender's state lock nor the ring's own lock held. The sleeping reader is
+/// woken after the wait-queue lock as well, with interrupts enabled, so that
+/// the scheduler looks for an idle CPU for it.
 fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
     use core::sync::atomic::{AtomicU32, Ordering};
     use narf_lib::readiness::WaitNode;
@@ -18402,6 +18364,7 @@ fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
         ring: Arc<RingBuf>,
         free: AtomicU32,
         held: AtomicU32,
+        open: AtomicU32,
     }
     impl alloc::task::Wake for Probe {
         fn wake(self: Arc<Self>) {
@@ -18415,9 +18378,13 @@ fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
             } else {
                 self.held.fetch_add(1, Ordering::Relaxed);
             }
+            if narf_arch::interrupts_enabled() {
+                self.open.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
+    let masked = !narf_arch::interrupts_enabled();
     let tx = Arc::new(RingBuf::new());
     let sender = SocketFile::new(AF_UNIX, SOCK_STREAM);
     *sender.state.lock() = SocketState::UnixConnected {
@@ -18430,6 +18397,7 @@ fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
         ring: tx.clone(),
         free: AtomicU32::new(0),
         held: AtomicU32::new(0),
+        open: AtomicU32::new(0),
     });
     let interest = narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP;
     // A sleeping reader, and an observer such as poll keeps on the ring.
@@ -18458,6 +18426,9 @@ fn smoke_unix_send_wakes_holding_only_the_wait_lock() -> TestResult {
     }
     if probe.free.load(Ordering::Relaxed) != 2 {
         return TestResult::Fail("the send did not wake the sleeper and the observer");
+    }
+    if !masked && probe.open.load(Ordering::Relaxed) != 1 {
+        return TestResult::Fail("the send woke the sleeper with interrupts masked");
     }
     TestResult::Pass
 }
@@ -19224,7 +19195,7 @@ fn smoke_netlink_pktinfo_tracks_received_multicast_group() -> TestResult {
     ) {
         return TestResult::Fail("failed to configure netlink pktinfo smoke");
     }
-    SocketFile::broadcast_netlink_route(1 << (group - 1), b"route-event");
+    SocketFile::broadcast_netlink_route_kernel(0, 1 << (group - 1), b"route-event");
     let mut buf = [0u8; 32];
     let peer = match sock.dispatch_op(SocketOp::Recv {
         buf: &mut buf,

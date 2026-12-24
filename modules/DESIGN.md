@@ -198,11 +198,13 @@ Module text never runs in the FRAME hard-IRQ handler.
 **Status on x86_64: enforced, in one direction.** Every image page carries
 the selected protection key. Entry dispatches through the active
 `DomainPrimitive`: PKS narrows `IA32_PKRS`; PCID switches to the domain's
-PML4 clone. In either backend the kernel and selected module domain remain
-reachable while other driver domains fault.
+PML4 clone. Under PKS the kernel and the selected module domain remain
+reachable while other driver domains fault. PCID confines only the regions
+it gives a PML4 slot of their own (`docs/DOMAIN_BACKENDS.md`), and module
+images and module memory are not among them yet.
 
-So a module cannot reach another driver domain's memory — deliberately
-or by accident. Linux has no equivalent; a misbehaving driver there can
+So under PKS a module cannot reach another driver domain's memory —
+deliberately or by accident. Linux has no equivalent; a misbehaving driver there can
 corrupt anything.
 
 **What this does NOT do is wall a module off from kernel core.** Domain
@@ -225,6 +227,13 @@ instruction fetch and PC-relative rodata pointers do not carry allocation
 tags, so tagging the image makes ordinary compiler-generated ADRP references
 fault. The image is still private and W^X-sealed. Without MTE, aarch64 has no
 domain-enforcement fallback today.
+
+**Module memory without PKS or MTE.** `narf_kmalloc` still serves a module from
+its own domain's window, never from the kernel's heap, but nothing keeps other
+modules out of it. The first such allocation logs that. PCID does not change
+this: it confines whole PML4 slots, and the windows share one. A module's image
+and statics are in the same position there, so refusing the allocation would
+isolate nothing, and a Rust module traps when an allocation is refused.
 
 #### KABI bypass census closure (#4018)
 

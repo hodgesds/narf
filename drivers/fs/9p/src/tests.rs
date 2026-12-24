@@ -403,6 +403,38 @@ fn smoke_9p_loopback_mount_and_enumerate() -> TestResult {
 }
 kernel_test_in!("drivers/fs/9p", smoke_9p_loopback_mount_and_enumerate);
 
+/// A server that answers with an msize below 4096 is refused (`EREMOTEIO`), as
+/// by Linux `p9_client_version`; 4096 is enough to read a file through.
+fn smoke_9p_small_msize_is_refused() -> TestResult {
+    use narf_filesystem::FsError;
+
+    for (msize, accepted) in [(64, false), (4095, false), (4096, true)] {
+        let transport = LoopbackTransport::new(&[("file", b"hello 9p")]);
+        transport.set_server_msize(msize);
+        let t: Arc<dyn crate::session::Transport> = transport.clone();
+        match poll_once(NinepVolume::mount(t, DomainId::DRIVER_0)) {
+            Some(Err(FsError::RemoteIo)) if !accepted => {
+                // Nothing was asked of the server after its answer.
+                if transport.rpc_count() != 1 {
+                    return TestResult::Fail("a refused server was attached to");
+                }
+            }
+            Some(Ok(vol)) if accepted => {
+                let Some(Ok(file)) = poll_once(vol.root().lookup_async("file")) else {
+                    return TestResult::Fail("lookup failed");
+                };
+                let mut buf = [0u8; 16];
+                if poll_once(file.read(0, &mut buf)) != Some(Ok(8)) || &buf[..8] != b"hello 9p" {
+                    return TestResult::Fail("read failed");
+                }
+            }
+            _ => return TestResult::Fail("wrong answer to the server's msize"),
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/9p", smoke_9p_small_msize_is_refused);
+
 fn smoke_9p_loopback_lookup_missing_returns_notfound() -> TestResult {
     use narf_filesystem::FsError;
     let transport = LoopbackTransport::new(&[("present", b"x")]);

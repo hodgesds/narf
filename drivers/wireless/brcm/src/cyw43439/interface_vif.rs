@@ -864,7 +864,7 @@ impl<R: Fullmac + 'static> Device<R> {
                             let Some(frame) = runtime.pop_vif_data(entry.ifidx) else {
                                 break;
                             };
-                            if up && super::receive_admitted(&frame, shell.mac()) {
+                            if up && super::receive_admitted(&frame) {
                                 delivered.push((shell.clone(), frame));
                             }
                         }
